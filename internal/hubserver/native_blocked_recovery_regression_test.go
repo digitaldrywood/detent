@@ -410,7 +410,7 @@ func TestHubOwnedBlockedRecoveryR2ProviderClaim(t *testing.T) {
 	claim.ProviderCandidates[0].Revision = preview.Items[0].Revision
 	rejected := claim
 	rejected.ProviderCandidates = append([]tracker.NativeCapacityCandidate(nil), claim.ProviderCandidates...)
-	rejected.ProviderCandidates[0].Requirement.Model = "unavailable"
+	rejected.ProviderCandidates[0].Requirement.Backend = "unavailable"
 	response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, rejected)
 	if after := f.reload(t); response.Code == http.StatusOK || after.Revision != blocked.Revision || after.State != "Blocked" {
 		t.Errorf("unavailable provider returned HTTP %d and left %s at revision %d", response.Code, after.State, after.Revision)

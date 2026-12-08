@@ -272,7 +272,3 @@ func gitDeliveryState(ctx context.Context, workspacePath string, branch string, 
 func gitDiagnosticArgs(args ...string) []string {
 	return gitdiff.DiagnosticArgs(args...)
 }
-
-func workspaceRecoveryFingerprint(parts ...string) string {
-	return gitdiff.RecoveryFingerprint(parts...)
-}

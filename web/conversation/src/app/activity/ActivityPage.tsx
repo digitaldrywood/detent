@@ -55,6 +55,7 @@ import {
 
 import {
   activityKey,
+  cachedActivity,
   observeActivity,
   type ActivityState,
 } from "./activityResource.ts";
@@ -66,39 +67,50 @@ export function ActivityRoute() {
   const http = useWorkHttp();
   const [project, setProject] = useState("");
   const [live, setLive] = useState(false);
-  const [state, setState] = useState<ActivityState & { readonly api?: object }>(
-    { report: null, runners: [], pending: true, error: null },
+  const projects = (bootstrap?.projects ?? [])
+    .filter((row) => !project || row.id === project)
+    .map((row) => row.id);
+  const key = activityKey(project, projects);
+  const [state, setState] = useState<ActivityState & { readonly api?: object; readonly key?: string }>(
+    () => {
+      const cached = cachedActivity(api, key);
+      return cached === undefined
+        ? { report: null, runners: [], pending: true, error: null }
+        : { ...cached, api, key };
+    },
   );
   useEffect(() => {
-    const projects = (bootstrap?.projects ?? [])
-      .filter((row) => !project || row.id === project)
-      .map((row) => row.id);
     setLive(false);
     const resource = observeActivity(
       api,
-      activityKey(project, projects),
+      key,
       project,
       (next) =>
         setState((previous) =>
           next.report === null &&
           next.pending &&
           previous.api === api &&
+          previous.key === key &&
           previous.report !== null
             ? { ...previous, pending: true, error: null }
-            : { ...next, api },
+            : { ...next, api, key },
         ),
       http,
       projects,
       setLive,
     );
     return () => resource.close();
-  }, [api, bootstrap?.projects, http, project]);
+  }, [api, bootstrap?.projects, http, key, project]);
+  const currentState: ActivityState =
+    state.api === api && state.key === key
+      ? state
+      : (cachedActivity(api, key) ?? { report: null, runners: [], pending: true, error: null });
   return (
     <ActivityView
-      report={state.report}
-      runners={state.runners}
-      pending={state.pending && state.report === null}
-      error={state.error}
+      report={currentState.report}
+      runners={currentState.runners}
+      pending={currentState.pending && currentState.report === null}
+      error={currentState.error}
       projects={bootstrap?.projects ?? []}
       organizationName={bootstrap?.organization?.name}
       project={project}

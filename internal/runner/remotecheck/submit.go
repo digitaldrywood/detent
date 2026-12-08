@@ -19,6 +19,7 @@ type SubmitOptions struct {
 	PollInitial time.Duration
 	PollMax     time.Duration
 	Sleep       func(context.Context, time.Duration) error
+	OnPoll      func(context.Context, tracker.RemoteCheckJob)
 }
 
 func SubmitAndWait(ctx context.Context, client Client, req tracker.RemoteCheckJobSubmitRequest, opts SubmitOptions) (tracker.RemoteCheckJob, error) {
@@ -75,6 +76,9 @@ func SubmitAndWait(ctx context.Context, client Client, req tracker.RemoteCheckJo
 		consecutiveErrors = 0
 		if isTerminalStatus(current.Status) {
 			return current, nil
+		}
+		if opts.OnPoll != nil {
+			opts.OnPoll(ctx, current)
 		}
 		pollDelay = min(pollDelay*2, pollMax)
 	}

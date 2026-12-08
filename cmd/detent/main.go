@@ -103,10 +103,12 @@ func runCLIResultWithRestart(ctx context.Context, args []string, stdout io.Write
 	if err := cmd.ExecuteContext(ctx); err != nil {
 		if errors.Is(err, context.Canceled) {
 			slog.Info("shutdown requested")
+			stopSignals()
 			return cli.ExitSuccess, restartRequest.Binary()
 		}
 		return renderCommandError(cmd, err, stderr, format, formatErr), ""
 	}
+	stopSignals()
 	return cli.ExitSuccess, restartRequest.Binary()
 }
 

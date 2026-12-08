@@ -91,6 +91,7 @@ func runNativeRecordedDependencyAdmission(t *testing.T, factories scenariotest.C
 		{name: "configuration change permits dependency recovery", refusal: "policy"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			if test.transfer != "" {
 				runNativeDependencyTransfer(t, factories, test.transfer)
 				return
@@ -557,7 +558,7 @@ func runNativeRecordedDependencyAdmission(t *testing.T, factories scenariotest.C
 			}
 			var recovered, claimed int64
 			for _, event := range page.Items {
-				if event.Type == "workflow.transitioned" && strings.ReplaceAll(event.Data.ReasonDetail, " ", "_") == "dependency_auto_unblock" && event.Data.BlockerAttemptID == attempt.AttemptID {
+				if event.Type == "workflow.transitioned" && (strings.ReplaceAll(event.Data.ReasonDetail, " ", "_") == "dependency_auto_unblock" || event.Data.Reason == "dependency_ready") && event.Data.BlockerAttemptID == attempt.AttemptID {
 					recovered = event.AggregateSequence
 				}
 				if event.Type == "scheduler.decision" && event.Data.Decision != nil && event.Data.Decision.Outcome == "claimed" {

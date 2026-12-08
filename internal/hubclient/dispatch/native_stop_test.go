@@ -538,8 +538,10 @@ func testNativeStopDuringHostFinalization(t *testing.T, mode string) {
 }
 
 func TestNativeStopEffectBoundary(t *testing.T) {
+	t.Parallel()
 	for _, point := range []string{"before publication", "version committed", "push pending", "push committed", "push ambiguous", "PR pending", "PR committed", "PR ambiguous"} {
 		t.Run(point, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t, true)
 			if point != "before publication" {
 				h.descriptor.Gates.GitHubPullRequest = true

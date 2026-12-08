@@ -221,13 +221,6 @@ type checkRunOutput struct {
 	Text    string `json:"text"`
 }
 
-type restCheckRunAnnotation struct {
-	Path            string `json:"path"`
-	AnnotationLevel string `json:"annotation_level"`
-	Message         string `json:"message"`
-	RawDetails      string `json:"raw_details"`
-}
-
 type restWorkflowRun struct {
 	ID           int64      `json:"id"`
 	Status       string     `json:"status"`

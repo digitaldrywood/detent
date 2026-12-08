@@ -19,6 +19,7 @@ import (
 )
 
 func TestBillingEventMetadataRetainsReplayAndSnapshotSemantics(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, pool := pgstoretest.RepositoryFor(t, admin, postgres.PoolConfig{MaxConnections: 5, ServingConnections: 2, BackgroundConnections: 1})
 	content := eventstore.NewContent(pgstoretest.NewHistoryObjects())
@@ -178,6 +179,7 @@ func TestBillingEventMetadataRetainsReplayAndSnapshotSemantics(t *testing.T) {
 }
 
 func TestBillingEventMetadataCountsEventsByTenant(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	pgstoretest.SeedCore(t, admin)
 	for _, statement := range []string{

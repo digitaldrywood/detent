@@ -351,6 +351,11 @@ func (f hostedSecurityFixture) seedIssue(t *testing.T, number int) tracker.Nativ
 
 func (f hostedSecurityFixture) request(t *testing.T, user hostedSecurityUser, method, path string, body any) *httptest.ResponseRecorder {
 	t.Helper()
+	return f.requestWithContext(t, context.Background(), user, method, path, body)
+}
+
+func (f hostedSecurityFixture) requestWithContext(t *testing.T, ctx context.Context, user hostedSecurityUser, method, path string, body any) *httptest.ResponseRecorder {
+	t.Helper()
 	var reader io.Reader
 	contentType := ""
 	switch value := body.(type) {
@@ -366,7 +371,7 @@ func (f hostedSecurityFixture) request(t *testing.T, user hostedSecurityUser, me
 		reader = strings.NewReader(string(raw))
 		contentType = "application/json"
 	}
-	request := httptest.NewRequest(method, path, reader)
+	request := httptest.NewRequestWithContext(ctx, method, path, reader)
 	if user.token != "" {
 		request.AddCookie(&http.Cookie{Name: hostedCookie, Value: user.token})
 		request.Header.Set("X-CSRF-Token", hostedCSRF(user.token))

@@ -3,11 +3,8 @@ package postgres
 import (
 	"cmp"
 	"context"
-	"errors"
 	"slices"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/metricsstore"
@@ -219,43 +216,15 @@ func metricFromMinute(row pgquery.RequestMinute) metricsstore.Metric {
 func (r *Repository) RetainRequestMetrics(ctx context.Context, organization tracker.OrganizationID, now time.Time) error {
 	minuteCutoff := now.Add(-metricsstore.MinuteRetention).UTC().Truncate(time.Minute)
 	dayCutoff := now.Add(-metricsstore.DayRetention).UTC().Truncate(24 * time.Hour)
-	for range metricsstore.RetentionLimit {
-		more := false
-		err := r.transaction(ctx, organization, corestore.Background, false, func(s *session) error {
-			row, err := s.queries.TakeExpiredRequestMinute(ctx, pgquery.TakeExpiredRequestMinuteParams{
-				OrganizationID: organization,
-				Cutoff:         minuteCutoff,
-			})
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			more = true
-			day := row.Minute.UTC().Truncate(24 * time.Hour)
-			if day.Before(dayCutoff) {
-				return nil
-			}
-			return s.queries.MergeRequestDay(ctx, pgquery.MergeRequestDayParams{
-				OrganizationID: organization,
-				Day:            day,
-				Route:          row.Route,
-				CallerKind:     row.CallerKind,
-				StatusClass:    row.StatusClass,
-				Count:          row.Count,
-				SumMs:          row.SumMs,
-				MaxMs:          row.MaxMs,
-			})
-		})
-		if err != nil {
-			return err
-		}
-		if !more {
-			break
-		}
-	}
 	for _, expire := range []func(*session) error{
+		func(s *session) error {
+			_, err := s.queries.ExpireAndRollupRequestMinutes(ctx, pgquery.ExpireAndRollupRequestMinutesParams{
+				OrganizationID: organization,
+				MinuteCutoff:   minuteCutoff,
+				DayCutoff:      dayCutoff,
+			})
+			return err
+		},
 		func(s *session) error {
 			_, err := s.queries.ExpireRequestHours(ctx, pgquery.ExpireRequestHoursParams{
 				OrganizationID: organization,
@@ -275,7 +244,8 @@ func (r *Repository) RetainRequestMetrics(ctx context.Context, organization trac
 			return err
 		}
 	}
-	for range metricsstore.RetentionLimit {
+	const windowBatchLimit = 10
+	for range metricsstore.RetentionLimit / windowBatchLimit {
 		var expired int64
 		if err := r.transaction(ctx, organization, corestore.Background, false, func(s *session) error {
 			var err error
@@ -287,7 +257,7 @@ func (r *Repository) RetainRequestMetrics(ctx context.Context, organization trac
 		}); err != nil {
 			return err
 		}
-		if expired == 0 {
+		if expired < windowBatchLimit {
 			break
 		}
 	}

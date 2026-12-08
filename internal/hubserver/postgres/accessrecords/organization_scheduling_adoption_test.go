@@ -14,6 +14,7 @@ import (
 )
 
 func TestOrganizationSchedulingAdoptionPreservesSourceRevision(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	ctx := t.Context()
@@ -157,6 +158,7 @@ func TestOrganizationSchedulingAdoptionPreservesSourceRevision(t *testing.T) {
 }
 
 func TestOrganizationSchedulingRollbackRetainsAdoptedStateAcrossTenantRLS(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	ctx := t.Context()

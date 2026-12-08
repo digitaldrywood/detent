@@ -26,13 +26,23 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 	credential := caller.Credential
 	now := s.deps.Now().UTC()
 	out := operatortool.ActivityReport{OrganizationID: s.deps.Organization(), ObservedAt: now, Window: window, PopulationLimit: activitystore.PopulationLimit, Running: []operatortool.ActivityAttempt{}, Finished: []operatortool.ActivityAttempt{}, RunningIssues: []operatortool.ActivityIssue{}, FinishedIssues: []operatortool.ActivityIssue{}, TypicalDurations: []operatortool.ActivityTypicalDuration{}, IssueTypicalDurations: []operatortool.ActivityIssueTypical{}}
-	filter := activitystore.Filter{RunnerID: request.RunnerID, From: window.From, To: window.To, Now: now, Limit: activitystore.IssuePopulationLimit}
+	issuesOnly := request.View == operatortool.ActivityViewIssues
+	filter := activitystore.Filter{
+		RunnerID:     request.RunnerID,
+		From:         window.From,
+		To:           window.To,
+		Now:          now,
+		Limit:        activitystore.IssuePopulationLimit,
+		DisplayLimit: request.Limit,
+		IssuesOnly:   issuesOnly,
+	}
 	if credential.HostedRole == "reporter" {
 		filter.Principal = caller.Scope.Actor.PrincipalID
 		if filter.Principal == "" {
 			return out, operatortool.ErrAccessDenied
 		}
 	}
+	filter.UseTypicalRollups = activitystore.EligibleForTypicalRollups(window.From, window.To, now, filter.RunnerID, filter.Principal)
 	var snapshot activitystore.Snapshot
 	read := func(r tenantstore.Reader) error {
 		projects, partial, err := s.readableProjects(ctx, caller, r, request.ProjectID)
@@ -66,7 +76,7 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 	runs := map[string]tracker.NativeRunData{}
 	for index, value := range values {
 		if err := failures[index]; err != nil {
-			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, artifact.ErrMissing) {
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, artifact.ErrMissing) || errors.Is(err, artifact.ErrIntegrity) {
 				out.IssuesPartial = true
 				continue
 			}
@@ -86,18 +96,29 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 	missingAttemptTiming := map[int64]bool{}
 	typical := map[string][]activityDurationSample{}
 	timingPartial := map[string]bool{}
-	for _, fact := range snapshot.Durations {
-		project := string(fact.ProjectID)
-		typical[project] = append(typical[project], activityDurationSample{ID: fact.AttemptID, Status: fact.Status, Role: fact.Role, Seconds: fact.Seconds, Partial: fact.Partial})
-		timingPartial[project] = timingPartial[project] || fact.Partial
-		out.Partial = out.Partial || fact.Partial
+	if !issuesOnly {
+		for _, fact := range snapshot.Durations {
+			if fact.Status != "succeeded" && fact.Status != "failed" {
+				continue
+			}
+			project := string(fact.ProjectID)
+			typical[project] = append(typical[project], activityDurationSample{ID: fact.AttemptID, Status: fact.Status, Role: fact.Role, Seconds: fact.Seconds, Partial: fact.Partial})
+			timingPartial[project] = timingPartial[project] || fact.Partial
+			out.Partial = out.Partial || fact.Partial
+		}
 	}
 	for _, fact := range snapshot.Attempts {
 		run, hydrated := runs[fact.ID]
-		missingAttemptTiming[fact.IssueID] = missingAttemptTiming[fact.IssueID] || !hydrated
+		dbFinished := !hydrated && !fact.Live && fact.DurationComplete && fact.SkippedForObjectBudget
+		dbLive := !hydrated && fact.SkippedForObjectBudget && activitystore.LiveTimingComplete(fact, now)
+		dbTimed := dbFinished || dbLive
+		missingAttemptTiming[fact.IssueID] = missingAttemptTiming[fact.IssueID] || (!hydrated && !dbTimed)
 		role := fact.Role
 		if role == "" {
 			role = RunRole(run)
+		}
+		if role == "" {
+			role = fact.DurationRole
 		}
 		runner, session := fact.RunnerID, fact.SessionID
 		if runner == "" {
@@ -110,14 +131,16 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 		if fact.Live {
 			end = now
 		}
-		attempt := activityIssueAttempt{run: run, started: fact.StartedAt, ended: end, role: role, runner: runner, session: session, live: fact.Live}
+		attempt := activityIssueAttempt{run: run, started: fact.StartedAt, ended: end, role: role, runner: runner, session: session, live: fact.Live, durationSeconds: fact.DurationSeconds, durationComplete: dbTimed, livePhaseOpen: dbLive && fact.LiveTimingStatus == "open", phaseStartedAt: fact.PhaseStartedAt}
 		attemptsByIssue[fact.IssueID] = append(attemptsByIssue[fact.IssueID], attempt)
-		if !fact.Selected {
+		if issuesOnly || !fact.Selected {
 			continue
 		}
-		row := operatortool.ActivityAttempt{WorkItemID: string(fact.WorkItemID), Number: fact.Number, Title: fact.Title, ProjectID: string(fact.ProjectID), ProjectName: fact.ProjectName, RunnerID: runner, AttemptID: fact.ID, Stage: role, StartedAt: fact.StartedAt, SessionID: session, WorkspaceIDs: append([]string{}, factsByIssue[fact.IssueID].WorkspaceIDs...), Partial: !hydrated}
+		row := operatortool.ActivityAttempt{WorkItemID: string(fact.WorkItemID), Number: fact.Number, Title: fact.Title, ProjectID: string(fact.ProjectID), ProjectName: fact.ProjectName, RunnerID: runner, AttemptID: fact.ID, Stage: role, StartedAt: fact.StartedAt, SessionID: session, WorkspaceIDs: append([]string{}, factsByIssue[fact.IssueID].WorkspaceIDs...), Partial: !hydrated && !dbTimed}
 		if run.Runtime != nil {
 			row.Phase = run.Runtime.Phase
+		} else if dbLive {
+			row.Phase = fact.RuntimePhase
 		}
 		if run.Finalization != nil {
 			row.ChangeID = run.Finalization.ChangeID
@@ -135,23 +158,42 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 		if row.PullRequestURL == "" && row.ChangeID == issue.ChangeID {
 			row.PullRequestURL = issue.PublicationURL
 		}
-		phases, dropped := activityRunPhases(run)
-		row.Partial = row.Partial || dropped > 0
-		activityStageTiming(&row, phases, now, fact.Live)
+		if dbFinished {
+			if fact.DurationSeconds > 0 {
+				seconds := fact.DurationSeconds
+				row.StageDurationSeconds = &seconds
+			}
+			if row.Stage == "" || row.StageDurationSeconds == nil {
+				row.Partial = true
+			}
+		} else if dbLive {
+			start := fact.PhaseStartedAt
+			if !start.IsZero() && !start.After(now) {
+				row.StageStartedAt = &start
+				seconds := now.Sub(start).Seconds()
+				row.StageElapsedSeconds = &seconds
+			}
+			if row.Stage == "" || row.StageStartedAt == nil {
+				row.Partial = true
+			}
+		} else {
+			phases, dropped := activityRunPhases(run)
+			row.Partial = row.Partial || dropped > 0
+			activityStageTiming(&row, phases, now, fact.Live)
+		}
 		if fact.Live {
 			out.Running = append(out.Running, row)
-		} else {
-			if !fact.FinishedAt.Before(window.From) && fact.FinishedAt.Before(window.To) {
-				row.Outcome = fact.Status
-				if row.Outcome == "running" {
-					row.Outcome = "interrupted"
-				}
-				finished := fact.FinishedAt
-				row.FinishedAt = &finished
-				out.Finished = append(out.Finished, row)
+			out.Partial = out.Partial || row.Partial
+		} else if !fact.FinishedAt.Before(window.From) && fact.FinishedAt.Before(window.To) {
+			row.Outcome = fact.Status
+			if row.Outcome == "running" {
+				row.Outcome = "interrupted"
 			}
+			finished := fact.FinishedAt
+			row.FinishedAt = &finished
+			out.Finished = append(out.Finished, row)
+			out.Partial = out.Partial || row.Partial
 		}
-		out.Partial = out.Partial || row.Partial
 	}
 	transitions := map[int64][]activitystore.Transition{}
 	for _, transition := range snapshot.Transitions {
@@ -160,24 +202,7 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 	totals := map[string][]float64{}
 	laneValues := map[string]map[string][]float64{}
 	for _, fact := range snapshot.Issues {
-		history := transitions[fact.ID]
-		slices.SortFunc(history, func(a, b activitystore.Transition) int { return cmp.Compare(a.Sequence, b.Sequence) })
-		initial := fact.State
-		if len(history) > 0 {
-			initial = history[0].From
-		}
-		samples := []reportdata.ResidenceSample{{Sequence: 0, At: fact.CreatedAt, Created: fact.CreatedAt, Initial: initial, State: initial, Entered: fact.CreatedAt, Partial: fact.Partial || !snapshot.Created[fact.ID]}}
-		if !snapshot.Created[fact.ID] {
-			samples[0].Sequence = -1
-		}
-		for _, transition := range history {
-			samples = append(samples, reportdata.ResidenceSample{Sequence: transition.Sequence, At: transition.At, State: transition.To, Entered: transition.At})
-		}
-		issue := activityIssueResidence(operatortool.ActivityIssue{WorkItemID: string(fact.WorkItemID), Number: fact.Number, Title: fact.Title, ProjectID: string(fact.ProjectID), ProjectName: fact.ProjectName, CurrentLane: fact.State, Partial: fact.Partial, ChangeID: fact.ChangeID, PullRequestURL: fact.PublicationURL}, snapshot.States[fact.ProjectID], samples, now)
-		if issue.CurrentLane != fact.State {
-			issue.CurrentLane = fact.State
-			issue.Partial = true
-		}
+		issue := buildActivityIssueFromFact(fact, transitions[fact.ID], snapshot.States[fact.ProjectID], snapshot.Created[fact.ID], now)
 		live := activityIssueWork(&issue, attemptsByIssue[fact.ID], now)
 		issue.Partial = issue.Partial || missingAttemptTiming[fact.ID]
 		if request.RunnerID != "" && !slices.Contains(issue.RunnerIDs, request.RunnerID) {
@@ -192,7 +217,7 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 			continue
 		}
 		out.IssuesPartial = out.IssuesPartial || issue.Partial
-		if finished {
+		if finished && !snapshot.TypicalRollupsUsed {
 			totals[issue.ProjectID] = append(totals[issue.ProjectID], issue.TotalSeconds)
 			if laneValues[issue.ProjectID] == nil {
 				laneValues[issue.ProjectID] = map[string][]float64{}
@@ -204,15 +229,21 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 			}
 		}
 	}
-	for project, samples := range typical {
-		out.TypicalDurations = append(out.TypicalDurations, activityTypicalDurations(project, samples, snapshot.DurationsPartial || timingPartial[project])...)
-	}
-	for project, values := range totals {
-		item := operatortool.ActivityIssueTypical{ProjectID: project, Total: reportdata.Duration(values), Lanes: map[string]operatortool.AnalyticsDuration{}, Partial: out.IssuesPartial || snapshot.Partial}
-		for name, seconds := range laneValues[project] {
-			item.Lanes[name] = reportdata.Duration(seconds)
+	if !issuesOnly {
+		for project, samples := range typical {
+			out.TypicalDurations = append(out.TypicalDurations, activityTypicalDurations(project, samples, snapshot.DurationsPartial || timingPartial[project])...)
 		}
-		out.IssueTypicalDurations = append(out.IssueTypicalDurations, item)
+	}
+	if snapshot.TypicalRollupsUsed {
+		out.IssueTypicalDurations = buildIssueTypicalFromRollups(snapshot.TypicalRollups, out.Partial)
+	} else {
+		for project, values := range totals {
+			item := operatortool.ActivityIssueTypical{ProjectID: project, Total: reportdata.Duration(values), Lanes: map[string]operatortool.AnalyticsDuration{}, Partial: out.IssuesPartial || snapshot.Partial}
+			for name, seconds := range laneValues[project] {
+				item.Lanes[name] = reportdata.Duration(seconds)
+			}
+			out.IssueTypicalDurations = append(out.IssueTypicalDurations, item)
+		}
 	}
 	slices.SortFunc(out.Running, func(a, b operatortool.ActivityAttempt) int {
 		return cmp.Or(a.StartedAt.Compare(b.StartedAt), cmp.Compare(a.AttemptID, b.AttemptID))

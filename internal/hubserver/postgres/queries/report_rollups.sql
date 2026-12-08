@@ -212,3 +212,24 @@ WHERE organization_id = sqlc.arg(organization_id)
   AND bucket_start < sqlc.arg(range_to)
 GROUP BY actor_kind, actor_id
 ORDER BY actor_kind, actor_id;
+
+-- name: ListActivityTypicalRollups :many
+SELECT project_id, lane_name, sample_count, seconds_sum, p50_seconds, p90_seconds, partial, refreshed_at
+FROM report_activity_typical_rollups
+WHERE organization_id = sqlc.arg(organization_id)
+  AND project_id = ANY(sqlc.arg(project_ids)::text[])
+  AND window_days = sqlc.arg(window_days)
+ORDER BY project_id, lane_name;
+
+-- name: DeleteActivityTypicalRollups :exec
+DELETE FROM report_activity_typical_rollups
+WHERE organization_id = sqlc.arg(organization_id)
+  AND project_id = sqlc.arg(project_id)
+  AND window_days = sqlc.arg(window_days);
+
+-- name: InsertActivityTypicalRollup :exec
+INSERT INTO report_activity_typical_rollups (
+    organization_id, project_id, window_days, lane_name,
+    sample_count, seconds_sum, p50_seconds, p90_seconds, partial, refreshed_at
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10);

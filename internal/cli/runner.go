@@ -139,6 +139,7 @@ func withRunnerFactoryWithProjectTokens(
 		providerUsage = usage[0]
 	}
 	var hostCache atomic.Pointer[toolcache.Report]
+	activeCheckouts := remotecheck.NewActiveTracker()
 	return func(cfg globalconfig.Project) (*project.Project, error) {
 		projectSessionStore := sessionStore
 		var native *api.NativeClient
@@ -255,7 +256,7 @@ func withRunnerFactoryWithProjectTokens(
 			}
 		}
 		if projectDeps.CheckWorkerLoop == nil {
-			projectDeps.CheckWorkerLoop = projectCheckWorkerLoop(deps.Scheduling, cfg.ID, workflow.Config.Tracker.Repository, cfg.Workdir, gate.Effective(workflow.Config.Gate).Run, isolationPolicy, deps.Logger)
+			projectDeps.CheckWorkerLoop, projectDeps.CheckWorkerBeginDrain = projectCheckWorkerLoop(deps.Scheduling, cfg.ID, workflow.Config.Tracker.Repository, cfg.Workdir, gate.Effective(workflow.Config.Gate).Run, isolationPolicy, activeCheckouts, deps.Logger)
 		}
 
 		if load != nil {
@@ -364,33 +365,33 @@ func projectRemoteCheckClient(scheduling any, projectID string, isolationPolicy 
 	return source.RemoteCheckClient(projectID)
 }
 
-func projectCheckWorkerLoop(scheduling any, projectID, repository, projectWorkdir, approvedGateCommand string, isolationPolicy func() (isolation.Policy, error), logger *slog.Logger) func(context.Context) error {
+func projectCheckWorkerLoop(scheduling any, projectID, repository, projectWorkdir, approvedGateCommand string, isolationPolicy func() (isolation.Policy, error), activeCheckouts *remotecheck.ActiveTracker, logger *slog.Logger) (func(context.Context) error, func()) {
 	if strings.TrimSpace(os.Getenv("DETENT_CHECK_WORKER")) != "1" {
-		return nil
+		return nil, nil
 	}
 	approvedGateCommand = strings.TrimSpace(approvedGateCommand)
 	if approvedGateCommand == "" {
-		return nil
+		return nil, nil
 	}
 	if !allowsNativeTrustedRemoteChecks(scheduling, isolationPolicy) {
 		if logger != nil {
 			logger.Warn("refusing remote check-worker loop outside native-trusted isolation tier", "project_id", projectID)
 		}
-		return nil
+		return nil, nil
 	}
 	source, ok := scheduling.(interface {
 		RemoteCheckClient(string) remotecheck.Client
 	})
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	client := source.RemoteCheckClient(projectID)
 	if client == nil {
-		return nil
+		return nil, nil
 	}
 	remoteURL := remoteCheckRepoURL(repository)
 	if remoteURL == "" {
-		return nil
+		return nil, nil
 	}
 	runnerID := ""
 	if ident, ok := scheduling.(interface{ RunnerID() string }); ok {
@@ -398,21 +399,25 @@ func projectCheckWorkerLoop(scheduling any, projectID, repository, projectWorkdi
 	}
 	baseRoot := strings.TrimSpace(projectWorkdir)
 	if baseRoot == "" {
-		return nil
+		return nil, nil
 	}
 	checkRoot := filepath.Join(baseRoot, ".detent", "remote-check")
 	if err := os.MkdirAll(checkRoot, 0o700); err != nil {
 		if logger != nil {
 			logger.Warn("failed to prepare private remote check root", "project_id", projectID, "error", err)
 		}
-		return nil
+		return nil, nil
 	}
+	workspaceRoot := filepath.Dir(filepath.Clean(baseRoot))
 	checkout := &remotecheck.WarmCheckout{
-		Dir:          filepath.Join(checkRoot, "checkout", projectID),
-		RemoteURL:    remoteURL,
-		CacheBaseDir: filepath.Join(checkRoot, "cache", projectID),
-		GoMemLimit:   strings.TrimSpace(os.Getenv("DETENT_CHECK_GOMEMLIMIT")),
-		GoGC:         "30",
+		Dir:            filepath.Join(checkRoot, "checkout", projectID),
+		RemoteURL:      remoteURL,
+		CacheBaseDir:   filepath.Join(checkRoot, "cache", projectID),
+		WorkspaceRoot:  workspaceRoot,
+		SharedCacheDir: sharedRunnerCacheDir(workspaceRoot),
+		Active:         activeCheckouts,
+		GoMemLimit:     strings.TrimSpace(os.Getenv("DETENT_CHECK_GOMEMLIMIT")),
+		GoGC:           "30",
 	}
 	worker := &remotecheck.Worker{
 		Client:          client,
@@ -426,7 +431,22 @@ func projectCheckWorkerLoop(scheduling any, projectID, repository, projectWorkdi
 			logger.Info("starting remote check-worker loop", "project_id", projectID, "checkout_dir", checkout.Dir)
 		}
 		return worker.RunLoop(ctx, 2*time.Second)
+	}, worker.BeginDrain
+}
+
+func sharedRunnerCacheDir(workspaceRoot string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(workspaceRoot))
+	if cleaned == "" || cleaned == "." || cleaned == string(filepath.Separator) {
+		return ""
 	}
+	if filepath.Base(cleaned) != "work" {
+		return ""
+	}
+	parent := filepath.Dir(cleaned)
+	if parent == "" || parent == "." || parent == string(filepath.Separator) || parent == cleaned {
+		return ""
+	}
+	return filepath.Join(parent, "cache")
 }
 
 func remoteCheckRepoURL(repository string) string {

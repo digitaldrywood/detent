@@ -71,6 +71,7 @@ func (s *Scheduler) WorkerArtifacts() *WorkerArtifacts { return s.cfg.WorkerArti
 type Scheduler struct {
 	controlRestart     *controlRestart
 	enrolledReceipt    *runnerauth.UpdateReceipt
+	verifiedRunning    *runnerauth.BuildEvidence
 	enrolledStateValid bool
 	enrolledDiscovery  string
 	cfg                SchedulerConfig
@@ -135,7 +136,7 @@ func NewScheduler(cfg SchedulerConfig) (*Scheduler, error) {
 	if err != nil {
 		cfg.Logger.Warn("load automatic update state failed", "path", cfg.StatePath, "error", err)
 	}
-	stateValid := err == nil && (loadedState.EnrolledReceipt == nil || !loadedState.EnrolledReceipt.AdvancedFollowHubRelease())
+	stateValid := err == nil && !needsSignedReceiptVerification(cfg, loadedState.EnrolledReceipt)
 	if receipt := loadedState.EnrolledReceipt; stateValid && receipt != nil && receipt.FailureReason == "" && cfg.RunningBuild.Validate() == nil && !receipt.ExecutionReady() && (receipt.Running == nil || !cfg.RunningBuild.VerifiedRelease) {
 		switch {
 		case receipt.Status == "draining" || receipt.Status == "applying":
@@ -288,12 +289,16 @@ func (s *Scheduler) verifyEnrolledStateLocked(ctx context.Context) error {
 	valid := s.enrolledStateValid
 	receipt := cloneEnrolledReceipt(s.enrolledReceipt)
 	s.mu.RUnlock()
-	if !valid && receipt != nil && receipt.AdvancedFollowHubRelease() {
-		if err := verifyAdvancedEnrolledReceipt(ctx, s.cfg, receipt); err != nil {
+	if !valid && needsSignedReceiptVerification(s.cfg, receipt) {
+		if err := verifySignedEnrolledReceipt(ctx, s.cfg, receipt); err != nil {
 			return err
 		}
 		s.mu.Lock()
 		s.enrolledStateValid = true
+		if receipt.Applied != nil {
+			verified := *receipt.Applied
+			s.verifiedRunning = &verified
+		}
 		s.mu.Unlock()
 	}
 	return nil
@@ -794,9 +799,13 @@ func (s *Scheduler) recordCheckFailure(checkedAt time.Time, err error) error {
 }
 
 func (s *Scheduler) persistLastCheck(checkedAt time.Time) error {
-	status := s.Status()
 	receipt, _ := s.enrolledState()
-	state := schedulerState{LastCheckAt: checkedAt, EnrolledReceipt: receipt}
+	return s.persistState(checkedAt, receipt)
+}
+
+func (s *Scheduler) persistState(checkedAt time.Time, receipt *runnerauth.UpdateReceipt) error {
+	status := s.Status()
+	state := schedulerState{LastCheckAt: checkedAt, EnrolledReceipt: cloneEnrolledReceipt(receipt)}
 	if status.State == "pending_idle" && status.PendingSince != nil && strings.TrimSpace(status.AvailableVersion) != "" {
 		pendingSince := *status.PendingSince
 		state.AvailableVersion = status.AvailableVersion
@@ -814,15 +823,19 @@ func (s *Scheduler) persistLastCheck(checkedAt time.Time) error {
 }
 
 func (s *Scheduler) persistCurrentState() error {
+	receipt, _ := s.enrolledState()
+	return s.persistStateWithReceipt(receipt)
+}
+
+func (s *Scheduler) persistStateWithReceipt(receipt *runnerauth.UpdateReceipt) error {
 	status := s.Status()
 	if status.LastCheckAt == nil {
-		receipt, at := s.enrolledState()
 		if receipt != nil {
-			return s.persistLastCheck(at)
+			return s.persistState(receipt.ObservedAt, receipt)
 		}
 		return nil
 	}
-	return s.persistLastCheck(*status.LastCheckAt)
+	return s.persistState(*status.LastCheckAt, receipt)
 }
 
 func (s *Scheduler) nextCheck() (time.Duration, time.Time) {

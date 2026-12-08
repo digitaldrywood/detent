@@ -575,10 +575,11 @@ func TestClaimNextAPIIsAtomicAndFenced(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	otherIssue := other.create(t, "Other repository item")
+	otherIssue := patchLabels(t, other, other.create(t, "Other repository item"), "other-repo", []string{"other-repo"})
 	approveHubTestPolicy(t, service, other.base+"/policy", descriptor)
 	scoped := providerClaim(runner, otherIssue, "repository-session")
 	scoped.WorkItemID = ""
+	scoped.LabelInclude = []string{"other-repo"}
 	scopedResponse := performHubAPIRequest(t, service, http.MethodPost, other.base+"/claims", runner.redemption.Credential, scoped)
 	requireNativeStatus(t, scopedResponse, http.StatusOK)
 	var repositoryLease tracker.NativeLease

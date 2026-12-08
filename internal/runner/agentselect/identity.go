@@ -34,12 +34,12 @@ type RouteSelection struct {
 	RouteName string
 }
 
-type RoleRouter interface {
+type roleRouter interface {
 	HasRole(role string) bool
 }
 
 type Router interface {
-	RoleRouter
+	roleRouter
 	RouteForRole(issue connector.Issue, ctx selector.Context, role string) (RouteSelection, error)
 }
 
@@ -94,9 +94,37 @@ func hasExplicitStageBackend(modelSelection config.ModelSelection, role string) 
 	return ok && stage.Backend != nil && strings.TrimSpace(*stage.Backend) != ""
 }
 
-func selectReadOnlyFallback[B any](set BackendSet[B], selection RouteSelection, backend B, backendConfig config.AgentBackend) (RouteSelection, B, config.AgentBackend) {
+func selectReadOnlyRoute[B any](set BackendSet[B], issue connector.Issue, ctx selector.Context, role string) (RouteSelection, B, config.AgentBackend, bool) {
+	var zero B
+	if set.Router == nil {
+		return RouteSelection{}, zero, config.AgentBackend{}, false
+	}
+	normalized := normalizeRole(role)
+	if !set.Router.HasRole(normalized) {
+		return RouteSelection{}, zero, config.AgentBackend{}, false
+	}
+	routeSel, err := set.Router.RouteForRole(issue, ctx, normalized)
+	if err != nil {
+		return RouteSelection{}, zero, config.AgentBackend{}, false
+	}
+	routeSel, candidate, cfg, err := BackendForSelection(set, routeSel)
+	if err != nil || !BackendSupportsReadOnly(cfg) {
+		return RouteSelection{}, zero, config.AgentBackend{}, false
+	}
+	return routeSel, candidate, cfg, true
+}
+
+func selectReadOnlyFallback[B any](set BackendSet[B], issue connector.Issue, ctx selector.Context, role string, selection RouteSelection, backend B, backendConfig config.AgentBackend) (RouteSelection, B, config.AgentBackend) {
 	if BackendSupportsReadOnly(backendConfig) {
 		return selection, backend, backendConfig
+	}
+	if routeSel, candidate, cfg, ok := selectReadOnlyRoute(set, issue, ctx, role); ok {
+		return routeSel, candidate, cfg
+	}
+	if normalizeRole(role) != roleRoutine {
+		if routeSel, candidate, cfg, ok := selectReadOnlyRoute(set, issue, ctx, roleRoutine); ok {
+			return routeSel, candidate, cfg
+		}
 	}
 	ids := set.BackendOrder
 	if len(ids) == 0 {
@@ -123,18 +151,14 @@ func SelectReadOnlyBackend[B any](set BackendSet[B], issue connector.Issue, ctx 
 	if err != nil || BackendSupportsReadOnly(backendConfig) {
 		return role, selection, backend, backendConfig, err
 	}
+	if routeSel, candidate, cfg, ok := selectReadOnlyRoute(set, issue, ctx, role); ok {
+		return role, routeSel, candidate, cfg, nil
+	}
 	if routineSel, routineBackend, routineCfg, routineErr := SelectBackendForRole(set, issue, ctx, roleRoutine); routineErr == nil && BackendSupportsReadOnly(routineCfg) {
 		return roleRoutine, routineSel, routineBackend, routineCfg, nil
 	}
-	selection, backend, backendConfig = selectReadOnlyFallback(set, selection, backend, backendConfig)
+	selection, backend, backendConfig = selectReadOnlyFallback(set, issue, ctx, role, selection, backend, backendConfig)
 	return role, selection, backend, backendConfig, nil
-}
-
-func DefaultModelForRole(router interface{ DefaultModelForRole(string) string }, role string) string {
-	if router == nil {
-		return ""
-	}
-	return router.DefaultModelForRole(role)
 }
 
 func DefaultModelForSelection(router interface{ DefaultModelForRoleBackend(string, string) string }, role string, selection RouteSelection) string {
@@ -144,7 +168,7 @@ func DefaultModelForSelection(router interface{ DefaultModelForRoleBackend(strin
 	return router.DefaultModelForRoleBackend(role, selection.BackendID)
 }
 
-func EffectiveRunRole(router RoleRouter, modelSelection config.ModelSelection, role string) string {
+func effectiveRunRole(router roleRouter, modelSelection config.ModelSelection, role string) string {
 	role = normalizeRole(role)
 	if role == roleCode || (router != nil && router.HasRole(role)) {
 		return role
@@ -158,7 +182,7 @@ func EffectiveRunRole(router RoleRouter, modelSelection config.ModelSelection, r
 }
 
 func SelectBackendForRole[B any](set BackendSet[B], issue connector.Issue, ctx selector.Context, role string) (RouteSelection, B, config.AgentBackend, error) {
-	effectiveRole := EffectiveRunRole(set.Router, set.ModelSelection, role)
+	effectiveRole := effectiveRunRole(set.Router, set.ModelSelection, role)
 	explicitStage := hasExplicitStageBackend(set.ModelSelection, role)
 	explicitRole := set.Router != nil && set.Router.HasRole(role)
 	var (
@@ -186,7 +210,7 @@ func SelectBackendForRole[B any](set BackendSet[B], issue connector.Issue, ctx s
 		}
 	}
 	if !explicitStage && !explicitRole && isReadOnlyRole(role) {
-		selection, backend, backendConfig = selectReadOnlyFallback(set, selection, backend, backendConfig)
+		selection, backend, backendConfig = selectReadOnlyFallback(set, issue, ctx, role, selection, backend, backendConfig)
 	}
 	return selection, backend, backendConfig, nil
 }

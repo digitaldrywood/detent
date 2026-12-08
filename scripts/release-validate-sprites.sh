@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+branch="${1:-}"
+if [ "$#" -ne 1 ] || { [ "$branch" != develop ] && [[ ! "$branch" =~ ^release/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; }; then
+  echo "Usage: scripts/release-validate-sprites.sh develop|release/vX.Y" >&2
+  exit 1
+fi
+
+org="${DETENT_SPRITE_ORG:-detent-admin-sprites-2}"
+sprite_phase1="${DETENT_RELEASE_SPRITE_1:-detent-release-ci}"
+sprite_full1="${DETENT_RELEASE_SPRITE_2:-detent-release-ci-2}"
+sprite_full2="${DETENT_RELEASE_SPRITE_3:-detent-release-ci-3}"
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+root="$(cd "$script_dir/.." && git rev-parse --show-toplevel)"
+cd "$root"
+
+git fetch origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+sha="$(git rev-parse --verify "refs/remotes/origin/$branch^{commit}")"
+repository="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
+context=scheduled-full-ci
+if [ "$branch" = develop ]; then context=develop-full-ci; fi
+
+log_dir="$(mktemp -d "${TMPDIR:-/tmp}/detent-sprite-fanout.XXXXXX")"
+echo "Fan-out validating $branch @ $sha across 3 Sprites ($sprite_phase1, $sprite_full1, $sprite_full2)"
+echo "Logs: $log_dir"
+
+gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state=pending -f description="Sprite 3-way fan-out validation running" >/dev/null
+
+run_on_sprite() {
+  local sprite="$1" mode="$2" log_file="$3"
+  local remote_cmd
+  remote_cmd=$(cat <<'EOF'
+set -euo pipefail
+sudo mkdir -p /mnt/cgroup2
+if ! mountpoint -q /mnt/cgroup2; then
+  sudo mount -t cgroup2 none /mnt/cgroup2
+fi
+sudo mkdir -p /mnt/cgroup2/sprite-system/detent-release-ci/detent-runner
+echo "+memory +pids" | sudo tee /mnt/cgroup2/cgroup.subtree_control >/dev/null || true
+echo "+memory +pids" | sudo tee /mnt/cgroup2/sprite-system/cgroup.subtree_control >/dev/null || true
+echo "+memory +pids" | sudo tee /mnt/cgroup2/sprite-system/detent-release-ci/cgroup.subtree_control >/dev/null
+sudo chown -R sprite:sprite /mnt/cgroup2/sprite-system/detent-release-ci
+chmod 700 /home/sprite /home/sprite/detent 2>/dev/null || true
+
+export ORIG_PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+exec sudo --preserve-env=ORIG_PATH,DETENT_BRANCH,DETENT_SHA,DETENT_MODE unshare -m bash -c '
+  set -euo pipefail
+  umount /proc/sys/kernel/random/boot_id 2>/dev/null || true
+  echo $$ > /mnt/cgroup2/sprite-system/detent-release-ci/detent-runner/cgroup.procs
+  exec su -s /bin/bash sprite -c "exec bash -s" <<'\''INNER'\''
+set -euo pipefail
+umask 0022
+export PATH="$ORIG_PATH"
+export PLAYWRIGHT_BROWSERS_PATH=/home/sprite/.cache/ms-playwright
+export GOCACHE=/home/sprite/.cache/detent-validate/go-build
+export GOLANGCI_LINT_CACHE=/home/sprite/.cache/detent-validate/golangci-lint
+export DETENT_TOOLS_CACHE=/home/sprite/.cache/detent-validate/tools
+export XDG_CACHE_HOME=/home/sprite/.cache/detent-validate/xdg
+mkdir -p -m 700 "$GOCACHE" "$GOLANGCI_LINT_CACHE" "$DETENT_TOOLS_CACHE" "$XDG_CACHE_HOME" /home/sprite/detent/tmp
+cd /home/sprite/detent
+git fetch origin "+refs/heads/$DETENT_BRANCH:refs/remotes/origin/$DETENT_BRANCH"
+out=$(mktemp -d /home/sprite/detent/tmp/fanout.XXXXXX)
+chmod 700 "$out"
+wt="$out/source"
+export TMPDIR="$out/tmp"
+mkdir -p -m 700 "$TMPDIR"
+cleanup() {
+  git -C /home/sprite/detent worktree remove --force "$wt" >/dev/null 2>&1 || true
+  rm -rf "$out"
+}
+trap cleanup EXIT
+git worktree add --detach "$wt" "$DETENT_SHA"
+cd "$wt"
+case "$DETENT_MODE" in
+  phase1)
+    make build TEST_PROCS=12
+    DETENT_SKIP_FULL=true make check-release TEST_PROCS=12 ASSETS_PREPARED=true
+    ;;
+  full-1)
+    DETENT_FULL_SHARD=1/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 full
+    ;;
+  full-2)
+    DETENT_FULL_SHARD=2/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 full
+    ;;
+esac
+if [ "$(git rev-parse HEAD)" != "$DETENT_SHA" ] || [ -n "$(git status --porcelain)" ]; then
+  echo "Validation modified checkout at $DETENT_SHA" >&2
+  exit 1
+fi
+INNER
+'
+EOF
+)
+  fly sprites exec -o "$org" -s "$sprite" -- env DETENT_BRANCH="$branch" DETENT_SHA="$sha" DETENT_MODE="$mode" bash -lc "$remote_cmd" > "$log_file" 2>&1
+}
+
+started=$SECONDS
+run_on_sprite "$sprite_phase1" phase1 "$log_dir/phase1.log" &
+pid_p1=$!
+run_on_sprite "$sprite_full1" full-1 "$log_dir/full-1.log" &
+pid_f1=$!
+run_on_sprite "$sprite_full2" full-2 "$log_dir/full-2.log" &
+pid_f2=$!
+
+rc_p1=0; wait "$pid_p1" || rc_p1=$?
+echo "[$sprite_phase1 phase1] exit=$rc_p1 elapsed=$((SECONDS - started))s (log: $log_dir/phase1.log)"
+rc_f1=0; wait "$pid_f1" || rc_f1=$?
+echo "[$sprite_full1 full-1/2] exit=$rc_f1 elapsed=$((SECONDS - started))s (log: $log_dir/full-1.log)"
+rc_f2=0; wait "$pid_f2" || rc_f2=$?
+echo "[$sprite_full2 full-2/2] exit=$rc_f2 elapsed=$((SECONDS - started))s (log: $log_dir/full-2.log)"
+
+minutes=$(((SECONDS - started + 59) / 60))
+state=success
+if [ "$rc_p1" -ne 0 ] || [ "$rc_f1" -ne 0 ] || [ "$rc_f2" -ne 0 ]; then
+  state=failure
+fi
+
+description="Sprite 3-way fan-out on $org in ${minutes}m"
+if [ "$state" = failure ]; then
+  description="Sprite 3-way fan-out failed after ${minutes}m (p1=$rc_p1 f1=$rc_f1 f2=$rc_f2)"
+fi
+gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state="$state" -f description="${description:0:140}" >/dev/null
+echo "Posted $context=$state on $sha in ${minutes}m. Logs: $log_dir"
+
+if [ "$state" = failure ]; then
+  for f in "$log_dir/phase1.log" "$log_dir/full-1.log" "$log_dir/full-2.log"; do
+    echo "=== tail $f ===" >&2
+    grep -E '^--- FAIL|^FAIL[[:space:]]|Finished .*: exit=[1-9]' "$f" | tail -15 >&2 || true
+  done
+  exit 1
+fi
+
+if [ "$branch" != develop ]; then
+  gh workflow run release-finalize.yml --repo "$repository" --ref "$branch"
+  echo "Dispatched release-finalize.yml on $branch; it tags only when every required status is green on $sha."
+fi

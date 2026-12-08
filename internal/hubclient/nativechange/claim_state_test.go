@@ -166,3 +166,70 @@ func TestClaimStateDeadWorkerStopsLeaseRenewal(t *testing.T) {
 		})
 	}
 }
+
+func TestObserveRuntimeUpdatesLocalHeartbeatBeforeHubPublishWindow(t *testing.T) {
+	t0 := time.Date(2026, 12, 6, 22, 0, 0, 0, time.UTC)
+	now := t0
+	worker := tracker.NativeAttemptWorker{PID: 4242, PGID: 4242, StartedAt: t0}
+
+	origObserve := observeAttemptWorkers
+	t.Cleanup(func() { observeAttemptWorkers = origObserve })
+	observeAttemptWorkers = func(_ []procgroup.Identity) ([]procgroup.Observation, error) {
+		return []procgroup.Observation{{Alive: true, GroupObserved: true, ChildCount: 0}}, nil
+	}
+
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+
+	supported := true
+	workerCopy := worker
+	e := &nativeExecution{
+		scheduler: &executionAuthority{
+			leaseTTL: 90 * time.Minute,
+			now:      func() time.Time { return now },
+		},
+		worker:             &workerCopy,
+		cancel:             cancel,
+		supervisorCause:    func() error { return context.Cause(ctx) },
+		runtimeSupported:   &supported,
+		runtimePublishedAt: t0,
+		data: tracker.NativeRunData{
+			Runtime: &tracker.NativeRuntimeObservation{
+				Phase:       "validation",
+				HeartbeatAt: t0,
+				Phases:      []tracker.NativePhase{{Name: "validation", StartedAt: t0}},
+			},
+		},
+	}
+
+	if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{
+		Phase:       "validation",
+		HeartbeatAt: t0,
+	}); err != nil {
+		t.Fatalf("initial ObserveRuntime() error = %v", err)
+	}
+	e.runtimeDirty = false
+
+	now = t0.Add(4 * time.Minute)
+	if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{
+		Phase:       "validation",
+		HeartbeatAt: now,
+	}); err != nil {
+		t.Fatalf("ObserveRuntime() error = %v", err)
+	}
+	if e.runtimeDirty {
+		t.Fatal("expected heartbeat inside leaseTTL/3 window not to mark runtimeDirty for Hub publish")
+	}
+	if !e.data.Runtime.HeartbeatAt.Equal(now) {
+		t.Fatalf("Runtime.HeartbeatAt = %v, want %v", e.data.Runtime.HeartbeatAt, now)
+	}
+
+	now = t0.Add(6 * time.Minute)
+	state, err := e.ClaimState(t.Context())
+	if err != nil {
+		t.Fatalf("ClaimState() error = %v", err)
+	}
+	if state.Override != 1 || ctx.Err() != nil {
+		t.Fatalf("live worker waiting on remote check was reaped: override=%d cause=%v", state.Override, context.Cause(ctx))
+	}
+}

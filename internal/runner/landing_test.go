@@ -214,8 +214,6 @@ func TestRunnerLandingPreservesCodeAndOperatorOwners(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping slow runner landing test in -short mode")
 	}
-	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
-	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	for _, mode := range []string{"native", "pull-request", "external"} {
 		t.Run(mode, func(t *testing.T) {
 			external := mode == "external"
@@ -613,8 +611,7 @@ func TestLandNativeChangeKeepsAnUnreportedLanding(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping slow unreported landing test in -short mode")
 	}
-	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
-	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Parallel()
 	for _, test := range []struct {
 		name          string
 		cleanupStatus int
@@ -625,6 +622,7 @@ func TestLandNativeChangeKeepsAnUnreportedLanding(t *testing.T) {
 		{name: "reports the kept landing after cleanup 502 and a Hub outage", cleanupStatus: http.StatusBadGateway, reportFailure: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			source := initRunnerSourceRepo(t)
 			remote := filepath.Join(t.TempDir(), "origin.git")
 			runRunnerGit(t, source, "init", "--bare", "-b", "main", remote)

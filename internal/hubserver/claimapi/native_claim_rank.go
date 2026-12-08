@@ -295,7 +295,7 @@ func (d Deps) nativeClaimRankCompetitorClaimable(ctx context.Context, competitor
 			rows = recovered
 		}
 		plan, err := d.HydrateNativeClaimPlan(ctx, competitor.scope, competitor.request, now, rows, descriptor)
-		if errors.Is(err, ErrNoClaimableWork) {
+		if errors.Is(err, ErrNoClaimableWork) || errors.Is(err, corestore.ErrNotFound) {
 			continue
 		}
 		if err != nil {

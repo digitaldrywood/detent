@@ -117,6 +117,7 @@ export type ActivityFilters = {
   limit?: number;
   from?: string;
   to?: string;
+  view?: "full" | "issues";
 };
 
 export type ActivityIssue = typeof ActivityIssue.Type;

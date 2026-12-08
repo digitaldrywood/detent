@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/mcp"
@@ -54,7 +53,7 @@ func (b *AgentBackend) RunTurnWithTools(ctx context.Context, req runner.AgentTur
 		}
 		var images []operatortool.ImageContent
 		if response.ImageURL != "" {
-			image, imageErr := parseDataImageURL(response.ImageURL)
+			image, imageErr := operatortool.ParseDataImageURL(response.ImageURL)
 			if imageErr != nil {
 				return operatortool.Result{}, &operatortool.RequestError{Code: "worker_tool_refused", Message: imageErr.Error()}
 			}
@@ -120,19 +119,4 @@ func writeToolConfig(directory string, url string, token string) error {
 		return fmt.Errorf("write Antigravity tool config: %w", err)
 	}
 	return nil
-}
-
-func parseDataImageURL(raw string) (operatortool.ImageContent, error) {
-	rest, ok := strings.CutPrefix(raw, "data:")
-	if !ok {
-		return operatortool.ImageContent{}, errors.New("unsupported image attachment encoding")
-	}
-	mimeType, data, ok := strings.Cut(rest, ";base64,")
-	if !ok || data == "" || (mimeType != "image/png" && mimeType != "image/jpeg") {
-		return operatortool.ImageContent{}, errors.New("unsupported image attachment MIME type")
-	}
-	if len(data) > operatortool.MaxImageResultBytes {
-		return operatortool.ImageContent{}, errors.New("image attachment exceeds size limit")
-	}
-	return operatortool.ImageContent{Data: data, MIMEType: mimeType}, nil
 }

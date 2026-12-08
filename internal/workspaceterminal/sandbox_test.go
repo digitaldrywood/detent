@@ -3,7 +3,6 @@ package workspaceterminal
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -55,5 +54,3 @@ func TestSandboxEnvironment(t *testing.T) {
 		t.Fatalf("sandbox environment = %v", got)
 	}
 }
-
-func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }

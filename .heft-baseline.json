@@ -5,7 +5,7 @@
       "files": 114,
       "loc": 30890,
       "test-files": 147,
-      "test-funcs": 614
+      "test-funcs": 615
     },
     "github.com/digitaldrywood/detent/internal/cloudentry": {
       "files": 60,
@@ -16,9 +16,9 @@
     },
     "github.com/digitaldrywood/detent/internal/hubserver": {
       "files": 247,
-      "loc": 48568,
+      "loc": 48935,
       "test-files": 357,
-      "test-funcs": 912
+      "test-funcs": 914
     },
     "github.com/digitaldrywood/detent/internal/hubserver/postgres": {
       "files": 146,

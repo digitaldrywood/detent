@@ -332,7 +332,7 @@ func (m *Maintainer) maintainHealthRunner(ctx context.Context, organization trac
 	}
 	projects := []RateProject{}
 	capacityComplete := true
-	attemptsComplete := true
+	setupAttemptsComplete := true
 	var failures []error
 	for _, id := range runner.Projects {
 		value, err := m.ReadProjectSource(ctx, organization, tracker.ProjectID(id), runner.ID, now)
@@ -342,14 +342,14 @@ func (m *Maintainer) maintainHealthRunner(ctx context.Context, organization trac
 		if err != nil {
 			failures = append(failures, err)
 			capacityComplete = false
-			attemptsComplete = false
+			setupAttemptsComplete = false
 			continue
 		}
 		if !value.CapacityKnown || !value.AttemptsKnown || value.Rate.ResidencePartial {
 			capacityComplete = false
 		}
-		if !value.AttemptsKnown {
-			attemptsComplete = false
+		if !value.SetupAttemptsKnown {
+			setupAttemptsComplete = false
 		}
 		value.Rate.Runners = slices.DeleteFunc(value.Rate.Runners, func(selected Runner) bool { return selected.ID != runner.ID })
 		projects = append(projects, value.Rate)
@@ -373,7 +373,7 @@ func (m *Maintainer) maintainHealthRunner(ctx context.Context, organization trac
 				fingerprints[setupFingerprint] = true
 			}
 		}
-		if attemptsComplete {
+		if setupAttemptsComplete {
 			fingerprints[setupFingerprint] = true
 		}
 	}
@@ -387,15 +387,15 @@ func (m *Maintainer) maintainHealthRunner(ctx context.Context, organization trac
 }
 
 type ProjectSource struct {
-	Project                                                                    projectstore.Record
-	Observation                                                                Project
-	Rate                                                                       RateProject
-	Capacity                                                                   runnerstore.RuntimeCapacitySnapshot
-	Candidates                                                                 claimstore.CandidatePage
-	Diagnostics                                                                diagnosticstore.Snapshot
-	Residence                                                                  eventstore.AnalyticsResidencePage
-	Questions                                                                                    []healthstore.QuestionSource
-	CapacityKnown, AttemptsKnown, DependencyKnown, RefusalKnown, LandingsKnown, RemoteCheckKnown bool
+	Project                                                                                                          projectstore.Record
+	Observation                                                                                                      Project
+	Rate                                                                                                             RateProject
+	Capacity                                                                                                         runnerstore.RuntimeCapacitySnapshot
+	Candidates                                                                                                       claimstore.CandidatePage
+	Diagnostics                                                                                                      diagnosticstore.Snapshot
+	Residence                                                                                                        eventstore.AnalyticsResidencePage
+	Questions                                                                                                        []healthstore.QuestionSource
+	CapacityKnown, AttemptsKnown, SetupAttemptsKnown, DependencyKnown, RefusalKnown, LandingsKnown, RemoteCheckKnown bool
 }
 
 func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker.OrganizationID, projectID tracker.ProjectID, runnerID string, now time.Time) (ProjectSource, error) {
@@ -619,7 +619,12 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 		}
 		return *value.Data.Run, nil
 	})
+	setupWindowStart := now.Add(-healthShortWindow)
 	attemptsKnown := !diagnostics.AttemptsPartial && !startRefusalsPartial
+	setupAttemptsKnown := !startRefusalsPartial
+	if diagnostics.AttemptsPartial {
+		setupAttemptsKnown = setupAttemptsKnown && len(diagnostics.AttemptRecords) > 0 && diagnostics.AttemptRecords[len(diagnostics.AttemptRecords)-1].UpdatedAt.Before(setupWindowStart)
+	}
 	for _, receipt := range startRefusals {
 		rate.StartRefusals = append(rate.StartRefusals, RateStartRefusal{
 			LeaseID:    receipt.LeaseID,
@@ -686,10 +691,16 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 	for index, row := range diagnostics.AttemptRecords {
 		if row.Event.ID == "" {
 			attemptsKnown = false
+			if !row.UpdatedAt.Before(setupWindowStart) {
+				setupAttemptsKnown = false
+			}
 			continue
 		}
 		if err := attemptErrors[index]; errors.Is(err, artifact.ErrMissing) || errors.Is(err, fs.ErrNotExist) {
 			attemptsKnown = false
+			if !row.UpdatedAt.Before(setupWindowStart) {
+				setupAttemptsKnown = false
+			}
 			continue
 		}
 		if err := attemptErrors[index]; err != nil {
@@ -775,7 +786,7 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 			rate.BaselineCosts[string(cost.WorkItemID)] = ItemCost{Cost: cost.PriorCost, Known: true}
 		}
 	}
-	return ProjectSource{Project: project, Observation: p, Rate: rate, Capacity: capacity, Candidates: candidates, Diagnostics: diagnostics, Residence: residence, Questions: selectedQuestions, CapacityKnown: capacityKnown, AttemptsKnown: attemptsKnown, DependencyKnown: dependencyKnown, RefusalKnown: refusalKnown, LandingsKnown: landingsKnown, RemoteCheckKnown: remoteCheckKnown}, nil
+	return ProjectSource{Project: project, Observation: p, Rate: rate, Capacity: capacity, Candidates: candidates, Diagnostics: diagnostics, Residence: residence, Questions: selectedQuestions, CapacityKnown: capacityKnown, AttemptsKnown: attemptsKnown, SetupAttemptsKnown: setupAttemptsKnown, DependencyKnown: dependencyKnown, RefusalKnown: refusalKnown, LandingsKnown: landingsKnown, RemoteCheckKnown: remoteCheckKnown}, nil
 }
 
 func (m *Maintainer) maintainHealthProject(ctx context.Context, organization tracker.OrganizationID, after *tracker.ProjectID) error {
@@ -916,6 +927,9 @@ func (m *Maintainer) maintainHealthProject(ctx context.Context, organization tra
 				scope.Fingerprints[finding.Fingerprint] = true
 			}
 		}
+		if source.SetupAttemptsKnown {
+			scope.Fingerprints[healthFingerprint("runner_setup_failures", "project", p.ID)] = true
+		}
 		for _, signal := range []string{"retry_storm", "recovery_loop", "unproductive_attempts", "activity_without_delivery", "conflict_burn", "throughput_collapse", "stalled_active_item"} {
 			gaps = append(gaps, BaselineUnavailable{Project: p.ID, Signal: signal})
 		}
@@ -966,7 +980,7 @@ func (m *Maintainer) maintainHealthProject(ctx context.Context, organization tra
 			gaps = append(gaps, BaselineUnavailable{Project: p.ID, Signal: signal})
 		}
 	}
-	if !attemptsKnown {
+	if !source.SetupAttemptsKnown {
 		gaps = append(gaps, BaselineUnavailable{Project: p.ID, Signal: "runner_setup_failures"})
 	}
 	return m.publishHealthSourceBaselines(ctx, organization, project.Core.ID, gaps)

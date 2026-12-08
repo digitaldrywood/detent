@@ -155,7 +155,7 @@ func TestRunnerProviderProjectReports(t *testing.T) {
 				}
 				return globalconfig.Project{ID: name, Workflow: path}
 			}
-			cfg.Projects = []globalconfig.Project{write("code", "codex-code", "codex", "sol"), write("design", "claude-design", "claude_code", "opus")}
+			cfg.Projects = []globalconfig.Project{write("code", "codex-code", "codex", "sol"), write("design", "claude", "claude_code", "opus")}
 			projects := &runnerProjects{cfg: cfg, runtime: func() globalconfig.Config { return cfg }}
 			now := time.Now().UTC()
 			failedBackend := ""
@@ -193,7 +193,7 @@ func TestRunnerProviderProjectReports(t *testing.T) {
 				if err := providercapacity.Validate(reports); err != nil {
 					t.Fatalf("invalid project reports: %v", err)
 				}
-				for i, expected := range []struct{ backend, provider, model string }{{"codex-code", "openai", "sol"}, {"claude-design", "anthropic", designModel}} {
+				for i, expected := range []struct{ backend, provider, model string }{{"codex-code", "openai", "sol"}, {"claude", "anthropic", designModel}} {
 					index := slices.IndexFunc(reports, func(report providercapacity.Report) bool { return report.Backend == expected.backend })
 					if index < 0 {
 						t.Fatalf("missing backend %s: %+v", expected.backend, reports)
@@ -236,7 +236,7 @@ func TestRunnerProviderProjectReports(t *testing.T) {
 					wantBackend, wantModel := "codex-code", "sol"
 					switch selected.ID {
 					case "design":
-						wantBackend, wantModel = "claude-design", designModel
+						wantBackend, wantModel = "claude", designModel
 					case "other-code":
 						wantModel = otherModel
 					}
@@ -246,13 +246,13 @@ func TestRunnerProviderProjectReports(t *testing.T) {
 				}
 			}
 			check("opus")
-			for _, failed := range []string{"codex-code", "claude-design"} {
+			for _, failed := range []string{"codex-code", "claude"} {
 				failedBackend = failed
 				reports, err := source()
 				healthy := providercapacity.Requirement{Role: runner.RoleCode, Backend: "codex-code", Model: "sol"}
 				provider := "openai"
 				if failed == "codex-code" {
-					healthy.Backend, healthy.Model, provider = "claude-design", "opus", "anthropic"
+					healthy.Backend, healthy.Model, provider = "claude", "opus", "anthropic"
 				}
 				if err != nil || len(reports) != 1 || !reports[0].Supports(healthy) || reports[0].Provider != provider || reports[0].AccountAlias != "runner" || reports[0].Availability != "unknown" {
 					t.Fatalf("healthy report lost after %s catalog failure: reports=%+v err=%v", failed, reports, err)
@@ -272,7 +272,7 @@ func TestRunnerProviderProjectReports(t *testing.T) {
 			}
 			check("sonnet")
 			cfg.Projects = append([]globalconfig.Project(nil), cfg.Projects...)
-			cfg.Projects[1] = write("design", "claude-design", "claude_code", "haiku")
+			cfg.Projects[1] = write("design", "claude", "claude_code", "haiku")
 			check("haiku")
 			projects.cfg.Projects = append(projects.cfg.Projects, write("other-code", "codex-code", "codex", "sol"))
 			check("haiku")
@@ -332,7 +332,7 @@ func TestRunnerProviderProjectReports(t *testing.T) {
 						t.Fatal(err)
 					}
 					reports, err := source()
-					if err != nil || len(reports) != 2 || reports[0].Backend != "codex-code" || reports[1].Backend != "claude-design" {
+					if err != nil || len(reports) != 2 || reports[0].Backend != "codex-code" || reports[1].Backend != "claude" {
 						t.Fatalf("unrelated report after distinct identity=%+v, err=%v", reports, err)
 					}
 					if len(reports[0].LocalBackends) != 2 {

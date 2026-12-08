@@ -105,10 +105,8 @@ func testAssessRoundNeverBlocksOnMachineOrReviewFailure(t *testing.T) {
 				FinalMessage: blockedMessage,
 				NativeChange: &NativeChange{HeadSHA: head, Error: "publication failed"},
 			},
-			llmResponse:    `{"action":"human_action","next_phase":"","reason":"Ask human.","human_action":"Should we retry?"}`,
-			wantAction:     progresscheck.RoundContinue,
-			wantNextPhase:  "implement",
-			wantPhasesLine: "Available phases: implement\nNew human question allowed: false\n",
+			wantAction:    progresscheck.RoundContinue,
+			wantNextPhase: "implement",
 		},
 		{
 			name:  "native change version error surfaces refusal findings and continues in implement",
@@ -123,13 +121,11 @@ func testAssessRoundNeverBlocksOnMachineOrReviewFailure(t *testing.T) {
 			wantPhasesLine: "checkpoint could not be safely published: possible credential in selected content",
 		},
 		{
-			name:           "genuine blocked human action in implement stays human_action",
-			phase:          "implement",
-			result:         RunResult{FinalMessage: blockedMessage},
-			llmResponse:    `{"action":"human_action","next_phase":"","reason":"Needs human choice.","human_action":"Should we proceed?"}`,
-			wantAction:     progresscheck.RoundHumanAction,
-			wantNextPhase:  "",
-			wantPhasesLine: "Available phases: \nNew human question allowed: true\n",
+			name:          "genuine blocked human action in implement stays human_action",
+			phase:         "implement",
+			result:        RunResult{FinalMessage: blockedMessage},
+			wantAction:    progresscheck.RoundHumanAction,
+			wantNextPhase: "",
 		},
 		{
 			name:           "session ceiling in implement with prior evidence still permits human question",
@@ -167,7 +163,11 @@ func testAssessRoundNeverBlocksOnMachineOrReviewFailure(t *testing.T) {
 			if err != nil {
 				t.Fatalf("assessRound() error = %v", err)
 			}
-			if !strings.Contains(agent.prompt, tc.wantPhasesLine) {
+			if tc.wantPhasesLine == "" {
+				if agent.prompt != "" {
+					t.Fatalf("deterministic round unexpectedly invoked LLM:\n%s", agent.prompt)
+				}
+			} else if !strings.Contains(agent.prompt, tc.wantPhasesLine) {
 				t.Fatalf("prompt missing %q:\n%s", tc.wantPhasesLine, agent.prompt)
 			}
 			if assessment.Action != tc.wantAction || assessment.NextPhase != tc.wantNextPhase || input.Action != tc.wantAction || input.NextPhase != tc.wantNextPhase {

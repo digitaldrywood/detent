@@ -2,6 +2,7 @@ package runnerops
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -247,6 +248,144 @@ func TestRedactProviderAccountLabelsByRole(t *testing.T) {
 			}
 			if views[0].AccountLabel != "operator@example.com" {
 				t.Fatalf("original slice mutated: %q", views[0].AccountLabel)
+			}
+		})
+	}
+}
+
+func TestHostedFleetRunnerViewUpdateDiagnostics(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name            string
+		discovery       string
+		runningVersion  string
+		verifiedRelease bool
+		requestVersion  string
+		failureReason   string
+		supported       bool
+		wantUpdate      string
+		wantHealth      string
+	}{
+		{
+			name:           "stale refused receipt with up_to_date discovery and matching version clears warning",
+			discovery:      "up_to_date",
+			runningVersion: "1.2.4",
+			requestVersion: "1.2.4",
+			supported:      true,
+			wantUpdate:     "running",
+			wantHealth:     "online",
+		},
+		{
+			name:           "stale refused receipt with up_to_date discovery and v-prefixed version clears warning",
+			discovery:      "up_to_date",
+			runningVersion: "v1.2.4",
+			requestVersion: "1.2.4",
+			supported:      true,
+			wantUpdate:     "running",
+			wantHealth:     "online",
+		},
+		{
+			name:            "stale refused receipt with verified running release matching target clears warning",
+			discovery:       "unknown",
+			runningVersion:  "1.2.4",
+			verifiedRelease: true,
+			requestVersion:  "1.2.4",
+			supported:       true,
+			wantUpdate:      "running",
+			wantHealth:      "online",
+		},
+		{
+			name:           "genuine verification refusal on unverified matching version with up_to_date discovery surfaces in Diagnostics",
+			discovery:      "up_to_date",
+			runningVersion: "1.2.4",
+			requestVersion: "1.2.4",
+			failureReason:  "Release signature verification failed",
+			supported:      true,
+			wantUpdate:     "refused",
+			wantHealth:     "needs_attention",
+		},
+		{
+			name:            "genuine refusal while behind Hub version surfaces in Diagnostics",
+			discovery:       "up_to_date",
+			runningVersion:  "1.2.3",
+			verifiedRelease: true,
+			requestVersion:  "1.2.4",
+			supported:       true,
+			wantUpdate:      "refused",
+			wantHealth:      "needs_attention",
+		},
+		{
+			name:           "genuine refusal for unverified release while discovery is available surfaces in Diagnostics",
+			discovery:      "available",
+			runningVersion: "1.2.4",
+			requestVersion: "1.2.4",
+			supported:      true,
+			wantUpdate:     "refused",
+			wantHealth:     "needs_attention",
+		},
+		{
+			name:           "unsupported platform does not report running",
+			discovery:      "up_to_date",
+			runningVersion: "1.2.4",
+			requestVersion: "1.2.4",
+			supported:      false,
+			wantUpdate:     "unavailable",
+			wantHealth:     "online",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			failureReason := test.failureReason
+			if failureReason == "" {
+				failureReason = runnerauth.UpdateTargetNotApplicableReason
+			}
+			request := runnerauth.UpdateRequest{
+				RequestedAt:           now.Add(-time.Minute),
+				ID:                    "update_follow_hub",
+				Service:               "detent",
+				ExpectedBuildRevision: strings.Repeat("e", 64),
+				Version:               test.requestVersion,
+				Release:               true,
+				FromRelease:           true,
+				FollowHub:             true,
+			}
+			obs := &runnerauth.UpdateObservation{
+				Discovery: test.discovery,
+				Protocol:  1,
+				Service:   "detent",
+				Supported: test.supported,
+				Running: runnerauth.BuildEvidence{
+					Version:         test.runningVersion,
+					Commit:          strings.Repeat("a", 40),
+					Source:          "release",
+					SHA256:          strings.Repeat("b", 64),
+					OS:              "linux",
+					Architecture:    "amd64",
+					VerifiedRelease: test.verifiedRelease,
+					ObservedAt:      now,
+				},
+				Receipt: &runnerauth.UpdateReceipt{
+					Request:       request,
+					Status:        "refused",
+					FailureReason: failureReason,
+					ObservedAt:    now.Add(-30 * time.Second),
+				},
+				ObservedAt: now,
+				ReceivedAt: now,
+			}
+			obs.Revision = obs.BuildRevision()
+			runner := runnerauth.Runner{
+				Binding:          runnerauth.Binding{RunnerID: "runner_1", MachineID: "machine_1"},
+				Health:           "online",
+				ConnectionHealth: "online",
+				LastHeartbeatAt:  now,
+				Update:           obs,
+				Routing:          runnerauth.Routing{State: "active", UpdateRequest: &request},
+			}
+			view := hostedFleetRunnerView(runner, test.runningVersion, nil, now)
+			if view.Update.Status != test.wantUpdate || view.Health != test.wantHealth {
+				t.Fatalf("view update.status=%q health=%q, want update.status=%q health=%q", view.Update.Status, view.Health, test.wantUpdate, test.wantHealth)
 			}
 		})
 	}

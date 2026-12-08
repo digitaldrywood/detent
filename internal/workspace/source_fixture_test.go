@@ -3,16 +3,21 @@ package workspace
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/testenv"
+	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
 )
 
@@ -71,13 +76,205 @@ type landingFixture struct {
 	head    string
 }
 
+var (
+	landingFixtureSeedOnce sync.Once
+	landingFixtureSeedErr  error
+	landingFixtureSeed     struct {
+		root          string
+		infoRelPath   string
+		info          Info
+		issue         Issue
+		head          string
+		worktreeName  string
+		ownershipFile string
+	}
+)
+
+func buildLandingFixtureSeed() error {
+	rawRoot, err := os.MkdirTemp("", "workspace-landing-seed-")
+	if err != nil {
+		return err
+	}
+	seedRoot, err := filepath.EvalSymlinks(rawRoot)
+	if err != nil {
+		return err
+	}
+	source := filepath.Join(seedRoot, "source")
+	remote := filepath.Join(seedRoot, "remote", "origin.git")
+	workspaces := filepath.Join(seedRoot, "workspaces")
+	if err := os.MkdirAll(source, 0o700); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(remote, 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(source, "README.md"), []byte("source repo\n"), 0o600); err != nil {
+		return err
+	}
+	ctx := context.Background()
+	run := func(dir string, args ...string) (string, error) {
+		return gitexec.WithEnvCapture(ctx, dir, nil, false, args...)
+	}
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "core.autocrlf", "false"},
+		{"config", "user.name", "Test User"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "commit.gpgsign", "false"},
+		{"add", "README.md"},
+		{"commit", "-m", "initial"},
+	} {
+		if _, err := run(source, args...); err != nil {
+			return err
+		}
+	}
+	if _, err := run(remote, "init", "--bare", "-b", "main"); err != nil {
+		return err
+	}
+	if _, err := run(source, "remote", "add", "origin", remote); err != nil {
+		return err
+	}
+	if _, err := run(source, "push", "-u", "origin", "main"); err != nil {
+		return err
+	}
+	backend, err := NewBackend(KindLocalGit, LocalGitOptions{Root: workspaces, SourceRoot: source, AutoBranch: true})
+	if err != nil {
+		return err
+	}
+	local, ok := backend.(*LocalGit)
+	if !ok {
+		return fmt.Errorf("backend is %T, want *LocalGit", backend)
+	}
+	issue := Issue{Identifier: "DD-LAND"}
+	info, err := local.infoForIssue(issue)
+	if err != nil {
+		return err
+	}
+	if _, err := run(source, "worktree", "add", "-b", info.Branch, info.Path, "main"); err != nil {
+		return err
+	}
+	if err := local.recordCleanupOwnership(ctx, info, issue, true); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(info.Path, "feature.txt"), []byte("feature\n"), 0o600); err != nil {
+		return err
+	}
+	if _, err := run(info.Path, "add", "feature.txt"); err != nil {
+		return err
+	}
+	if _, err := run(info.Path, "commit", "-m", "feature one"); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(info.Path, "feature.txt"), []byte("feature\nmore\n"), 0o600); err != nil {
+		return err
+	}
+	if _, err := run(info.Path, "commit", "-am", "feature two"); err != nil {
+		return err
+	}
+	headOut, err := run(info.Path, "rev-parse", "HEAD")
+	if err != nil {
+		return err
+	}
+	infoRelPath, err := filepath.Rel(workspaces, info.Path)
+	if err != nil {
+		return err
+	}
+	wtEntries, err := os.ReadDir(filepath.Join(source, ".git", "worktrees"))
+	if err != nil || len(wtEntries) != 1 {
+		return fmt.Errorf("seed worktree entries = %d, err = %v", len(wtEntries), err)
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(info.Path)))
+	landingFixtureSeed.root = seedRoot
+	landingFixtureSeed.infoRelPath = infoRelPath
+	landingFixtureSeed.info = info
+	landingFixtureSeed.issue = issue
+	landingFixtureSeed.head = strings.TrimSpace(headOut)
+	landingFixtureSeed.worktreeName = wtEntries[0].Name()
+	landingFixtureSeed.ownershipFile = filepath.Join(".detent", "cleanup-ownership", hex.EncodeToString(sum[:])[:24]+".json")
+	return nil
+}
+
+func rewriteSeedFile(path, oldRoot, newRoot string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, bytes.ReplaceAll(raw, []byte(oldRoot), []byte(newRoot)), 0o600)
+}
+
+type landingSeedCopyFS struct{ fs.FS }
+
+func (f landingSeedCopyFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	entries, err := fs.ReadDir(f.FS, name)
+	if err != nil {
+		return nil, err
+	}
+	filtered := make([]fs.DirEntry, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".lock") {
+			continue
+		}
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".sample") && strings.HasSuffix(name, "hooks") {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered, nil
+}
+
 func newLandingFixture(t *testing.T) landingFixture {
 	t.Helper()
-	source := initSourceRepo(t)
-	remote := initBareRemote(t)
-	runGit(t, source, "remote", "add", "origin", remote)
-	runGit(t, source, "push", "-u", "origin", "main")
-	backend, err := NewBackend(KindLocalGit, LocalGitOptions{Root: filepath.Join(testenv.TempDir(t), "workspaces"), SourceRoot: source, AutoBranch: true})
+	if testing.Short() {
+		t.Skip("skipping Git subprocess integration test in -short mode")
+	}
+	landingFixtureSeedOnce.Do(func() {
+		landingFixtureSeedErr = buildLandingFixtureSeed()
+	})
+	if landingFixtureSeedErr != nil {
+		t.Fatalf("build landing fixture seed: %v", landingFixtureSeedErr)
+	}
+	rawDst := testenv.TempDir(t)
+	dstRoot, err := filepath.EvalSymlinks(rawDst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.CopyFS(dstRoot, landingSeedCopyFS{os.DirFS(landingFixtureSeed.root)}); err != nil {
+		t.Fatalf("copy landing fixture seed: %v", err)
+	}
+	source := filepath.Join(dstRoot, "source")
+	remote := filepath.Join(dstRoot, "remote", "origin.git")
+	workspaces := filepath.Join(dstRoot, "workspaces")
+	info := landingFixtureSeed.info
+	info.Path = filepath.Join(workspaces, landingFixtureSeed.infoRelPath)
+
+	for _, path := range []string{
+		filepath.Join(source, ".git", "config"),
+		filepath.Join(source, ".git", "worktrees", landingFixtureSeed.worktreeName, "gitdir"),
+		filepath.Join(info.Path, ".git"),
+	} {
+		if err := rewriteSeedFile(path, landingFixtureSeed.root, dstRoot); err != nil {
+			t.Fatalf("rewrite seed path %s: %v", path, err)
+		}
+	}
+	oldOwnership := filepath.Join(workspaces, landingFixtureSeed.ownershipFile)
+	if raw, err := os.ReadFile(oldOwnership); err == nil {
+		sum := sha256.Sum256([]byte(filepath.Clean(info.Path)))
+		newOwnership := filepath.Join(workspaces, ".detent", "cleanup-ownership", hex.EncodeToString(sum[:])[:24]+".json")
+		if err := os.WriteFile(newOwnership, bytes.ReplaceAll(raw, []byte(landingFixtureSeed.root), []byte(dstRoot)), 0o600); err != nil {
+			t.Fatalf("write ownership record: %v", err)
+		}
+		if newOwnership != oldOwnership {
+			if err := os.Remove(oldOwnership); err != nil {
+				t.Fatalf("remove seed ownership record: %v", err)
+			}
+		}
+	}
+
+	if _, err := gitexec.WithEnvCapture(t.Context(), info.Path, nil, false, "update-index", "-q", "--refresh"); err != nil {
+		t.Fatalf("refresh landing fixture index: %v", err)
+	}
+
+	backend, err := NewBackend(KindLocalGit, LocalGitOptions{Root: workspaces, SourceRoot: source, AutoBranch: true})
 	if err != nil {
 		t.Fatalf("NewBackend() error = %v", err)
 	}
@@ -85,26 +282,7 @@ func newLandingFixture(t *testing.T) landingFixture {
 	if !ok {
 		t.Fatalf("backend is %T, want *LocalGit", backend)
 	}
-	issue := Issue{Identifier: "DD-LAND"}
-	info, err := local.infoForIssue(issue)
-	if err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, source, "worktree", "add", "-b", info.Branch, info.Path, "main")
-	if err := local.recordCleanupOwnership(t.Context(), info, issue, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(info.Path, "feature.txt"), []byte("feature\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, info.Path, "add", "feature.txt")
-	runGit(t, info.Path, "commit", "-m", "feature one")
-	if err := os.WriteFile(filepath.Join(info.Path, "feature.txt"), []byte("feature\nmore\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, info.Path, "commit", "-am", "feature two")
-	head := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
-	return landingFixture{source: source, remote: remote, backend: local, issue: issue, info: info, head: head}
+	return landingFixture{source: source, remote: remote, backend: local, issue: landingFixtureSeed.issue, info: info, head: landingFixtureSeed.head}
 }
 
 func (f landingFixture) remoteMain(t *testing.T) string {

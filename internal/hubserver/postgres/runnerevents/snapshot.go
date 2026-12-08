@@ -182,13 +182,17 @@ AND (r.scope='organization' OR EXISTS (SELECT 1 FROM token_grants g WHERE g.orga
 		}
 		return err
 	})
-	b.Queue(`SELECT * FROM collaboration_events WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND id=ANY($4::text[])`, org, c.Project, c.WorkItem, c.EventIDs).Query(func(rows pgx.Rows) error {
-		values, err := pgx.CollectRows(rows, pgx.RowToStructByName[pgquery.CollaborationEvent])
-		for _, v := range values {
-			f.events[v.ID] = host.EventRecord(v)
-		}
-		return err
-	})
+	const snapshotEventsByIDsSQL = `SELECT e.* FROM (SELECT DISTINCT req.id FROM unnest($4::text[]) AS req(id)) req CROSS JOIN LATERAL (SELECT * FROM collaboration_events e WHERE e.organization_id=$1 AND e.id=req.id LIMIT 1) e WHERE e.project_id=$2 AND e.work_item_id=$3`
+
+	if len(c.EventIDs) > 0 {
+		b.Queue(snapshotEventsByIDsSQL, org, c.Project, c.WorkItem, c.EventIDs).Query(func(rows pgx.Rows) error {
+			values, err := pgx.CollectRows(rows, pgx.RowToStructByName[pgquery.CollaborationEvent])
+			for _, v := range values {
+				f.events[v.ID] = host.EventRecord(v)
+			}
+			return err
+		})
+	}
 	if c.Completion {
 		queueRunFact(b, &f.completionVersion, `SELECT v.* FROM collaboration_versions v JOIN issues i ON i.organization_id=v.organization_id AND i.project_id=v.project_id AND i.native_id=v.work_item_id AND v.record_id=i.native_id AND v.revision=i.revision WHERE i.organization_id=$1 AND i.project_id=$2 AND i.native_id=$3`, org, c.Project, c.WorkItem)
 		b.Queue(`SELECT EXISTS(SELECT 1 FROM attachments WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND evidence_attempt_id=$4)`, org, c.Project, c.WorkItem, c.AttemptID).QueryRow(func(row pgx.Row) error { return row.Scan(&f.hasEvidence) })

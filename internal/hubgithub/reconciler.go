@@ -13,7 +13,6 @@ import (
 
 	connectorgithub "github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/hubserver/githubcontract"
-	"github.com/digitaldrywood/detent/internal/reviewseverity"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -473,7 +472,6 @@ func summarizeReviews(reviews []restReview) tracker.ReviewSummary {
 	}
 	summary := tracker.ReviewSummary{}
 	var latest *restReview
-	blockingFinding := false
 	for _, review := range latestByAuthor {
 		state := strings.ToLower(strings.TrimSpace(review.State))
 		if state == "dismissed" {
@@ -487,21 +485,16 @@ func summarizeReviews(reviews []restReview) tracker.ReviewSummary {
 		case "commented":
 			summary.Comments++
 		}
-		if reviewseverity.Contains(review.Body, "P1") {
-			blockingFinding = true
-		}
 		if latest == nil || reviewAfter(review, *latest) {
 			value := review
 			latest = &value
 		}
 	}
-	if blockingFinding {
-		summary.State = "p1"
-	} else if latest != nil {
+	if latest != nil {
 		summary.State = strings.ToLower(strings.TrimSpace(latest.State))
 	}
 	switch {
-	case summary.ChangesRequested > 0 || blockingFinding:
+	case summary.ChangesRequested > 0:
 		summary.Decision = "changes_requested"
 	case summary.Approvals > 0:
 		summary.Decision = "approved"

@@ -83,47 +83,22 @@ func AwaitRoundAuthority(ctx context.Context, verify func(context.Context) error
 	}
 }
 
-const (
-	MaxRoundAttempts = 5
-	MaxRoundDuration = 3 * MaxDuration
-)
-
-func RunRound(ctx context.Context, retry func(error) error, verify func(context.Context) error, publish func(context.Context, RoundInput) error, assess func(context.Context) (RoundAssessment, RoundInput, error)) (RoundAssessment, error) {
-	overallCtx, overallCancel := context.WithTimeout(ctx, MaxRoundDuration)
-	defer overallCancel()
-	var assessment RoundAssessment
-	var input RoundInput
-	for attempt := 1; ; attempt++ {
-		if overallCtx.Err() != nil {
-			return RoundAssessment{}, context.Cause(overallCtx)
-		}
-		bounded, cancel := context.WithTimeout(overallCtx, MaxDuration)
-		var err error
-		if retry != nil {
-			err = verify(bounded)
-		}
-		if err == nil && input.RoundID == "" {
-			assessment, input, err = assess(bounded)
-		}
-		if err == nil {
-			if err = publish(bounded, input); err != nil {
-				if errors.Is(err, ErrRoundVerdictRejected) {
-					input = RoundInput{}
-				}
-				err = fmt.Errorf("publish round verdict: %w", err)
-			}
-		}
-		cancel()
-		if err == nil {
-			return assessment, nil
-		}
-		if retry == nil || errors.Is(err, ErrChecklistSuperseded) || attempt >= MaxRoundAttempts || overallCtx.Err() != nil {
+func RunRound(ctx context.Context, verify func(context.Context) error, publish func(context.Context, RoundInput) error, assess func(context.Context) (RoundAssessment, RoundInput, error)) (RoundAssessment, error) {
+	bounded, cancel := context.WithTimeout(ctx, MaxDuration)
+	defer cancel()
+	if verify != nil {
+		if err := verify(bounded); err != nil {
 			return RoundAssessment{}, err
 		}
-		if stop := retry(err); stop != nil {
-			return RoundAssessment{}, errors.Join(err, stop)
-		}
 	}
+	assessment, input, err := assess(bounded)
+	if err != nil {
+		return RoundAssessment{}, err
+	}
+	if err := publish(bounded, input); err != nil {
+		return RoundAssessment{}, fmt.Errorf("publish round verdict: %w", err)
+	}
+	return assessment, nil
 }
 
 func ProviderRoundOutcome(err, legacyDeadline, sessionDeadline error, assessment string) string {

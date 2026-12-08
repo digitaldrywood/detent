@@ -194,10 +194,8 @@ type Policy struct {
 	GraphQLURL           string
 	MinRemaining         int64
 	OrchestratorFloor    int64
-	PollInterval         time.Duration
 	HTTPClient           HTTPClient
 	ProbeContext         ProbeContextFactory
-	Poll                 <-chan time.Time
 	Logger               *slog.Logger
 	ProjectID            string
 	IssueIdentifier      string
@@ -356,7 +354,6 @@ func NewPolicy(ctx context.Context, cfg config.Config, projectID string, issueId
 			CredentialMode:    CredentialDisabled,
 			MinRemaining:      int64(cfg.Worker.GitHubRESTMinReserve),
 			OrchestratorFloor: int64(cfg.Tracker.GitHubRESTMinReserve),
-			PollInterval:      time.Duration(cfg.Worker.GitHubRESTPollIntervalMS) * time.Millisecond,
 			HTTPClient:        httpClient,
 			Logger:            logger,
 			ProjectID:         strings.TrimSpace(projectID),
@@ -399,7 +396,6 @@ func NewPolicy(ctx context.Context, cfg config.Config, projectID string, issueId
 		GraphQLURL:         graphQLURL,
 		MinRemaining:       int64(cfg.Worker.GitHubRESTMinReserve),
 		OrchestratorFloor:  int64(cfg.Tracker.GitHubRESTMinReserve),
-		PollInterval:       time.Duration(cfg.Worker.GitHubRESTPollIntervalMS) * time.Millisecond,
 		HTTPClient:         httpClient,
 		ProbeContext:       withProbeTimeout,
 		Logger:             logger,
@@ -728,76 +724,23 @@ func PrepareProcessEnvironment(ctx context.Context, workspacePath string, env pr
 	return tempDir, env, cleanup, nil
 }
 
-func StartGovernor(ctx context.Context, policy Policy, onRateLimits func(*telemetry.RateLimits) error) (context.Context, func() error, error) {
+func CheckLaunchBudget(ctx context.Context, policy Policy, onRateLimits func(*telemetry.RateLimits) error) error {
 	if !policy.Enabled {
-		return ctx, func() error { return nil }, nil
+		return nil
 	}
 	classified, err := policy.ClassifyCredential(ctx)
 	if err != nil {
-		return ctx, func() error { return nil }, err
+		return err
 	}
-	policy = classified
-	budget, err := policy.probe(ctx)
+	budget, err := classified.probe(ctx)
 	if err != nil {
-		policy.logProbeFailure("launch_probe", err)
-	} else {
-		if err := policy.observe(budget, onRateLimits); err != nil {
-			policy.logProbeFailure("launch_observation", err)
-		}
-		if err := policy.reserveError(budget); err != nil {
-			return ctx, func() error { return nil }, err
-		}
-	}
-
-	governedCtx, cancel := context.WithCancelCause(ctx)
-	done := make(chan struct{})
-	pollInterval := policy.PollInterval
-	if pollInterval <= 0 {
-		pollInterval = time.Minute
-	}
-	poll := policy.Poll
-	stopPoll := func() {}
-	if poll == nil {
-		ticker := time.NewTicker(pollInterval)
-		poll = ticker.C
-		stopPoll = ticker.Stop
-	}
-	go func() {
-		defer close(done)
-		defer stopPoll()
-		for {
-			select {
-			case <-governedCtx.Done():
-				return
-			case <-poll:
-				budget, probeErr := policy.probe(governedCtx)
-				if probeErr != nil {
-					if governedCtx.Err() == nil {
-						policy.logProbeFailure("periodic_probe", probeErr)
-					}
-					continue
-				}
-				if observeErr := policy.observe(budget, onRateLimits); observeErr != nil {
-					policy.logProbeFailure("periodic_observation", observeErr)
-				}
-				if reserveErr := policy.reserveError(budget); reserveErr != nil {
-					cancel(reserveErr)
-					return
-				}
-			}
-		}
-	}()
-
-	stop := func() error {
-		cause := context.Cause(governedCtx)
-		cancel(context.Canceled)
-		<-done
-		if errors.Is(cause, ErrRESTReserved) {
-			return cause
-		}
+		classified.logProbeFailure("launch_probe", err)
 		return nil
 	}
-	return governedCtx, stop, nil
+	if err := classified.observe(budget, onRateLimits); err != nil {
+		classified.logProbeFailure("launch_observation", err)
+	}
+	return classified.reserveError(budget)
 }
 
 func (p Policy) logProbeFailure(operation string, err error) {

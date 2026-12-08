@@ -940,13 +940,13 @@ func runAgentBackendTurnWithToolsUsingLimitPreservingScratch(
 				return nil
 			}
 		}
-		governedCtx, stopGovernor, err := startWorkerGitHubGovernor(turnCtx, request.workerGitHub, boundedUpdateHandler)
-		if err != nil {
+		if err := checkWorkerGitHubLaunchBudget(turnCtx, request.workerGitHub, boundedUpdateHandler); err != nil {
 			return AgentTurnResult{}, err
 		}
+		runCtx := turnCtx
 		if request.acknowledgeProcess != nil {
-			launchCtx := governedCtx
-			governedCtx = procgroup.WithStartAcknowledgement(governedCtx, func(identity procgroup.Identity) error {
+			launchCtx := runCtx
+			runCtx = procgroup.WithStartAcknowledgement(runCtx, func(identity procgroup.Identity) error {
 				updateMu.Lock()
 				defer updateMu.Unlock()
 				return request.acknowledgeProcess(launchCtx, identity, request.TempDir)
@@ -956,17 +956,16 @@ func runAgentBackendTurnWithToolsUsingLimitPreservingScratch(
 		var runErr error
 		if len(tools) > 0 {
 			if toolBackend, ok := backend.(AgentToolBackend); ok {
-				result, runErr = toolBackend.RunTurnWithTools(governedCtx, request, tools, toolHandler, boundedUpdateHandler)
+				result, runErr = toolBackend.RunTurnWithTools(runCtx, request, tools, toolHandler, boundedUpdateHandler)
 			} else {
-				result, runErr = backend.RunTurn(governedCtx, request, boundedUpdateHandler)
+				result, runErr = backend.RunTurn(runCtx, request, boundedUpdateHandler)
 			}
 		} else {
-			result, runErr = backend.RunTurn(governedCtx, request, boundedUpdateHandler)
+			result, runErr = backend.RunTurn(runCtx, request, boundedUpdateHandler)
 		}
-		runErr = preserveCancellation(governedCtx, runErr, "runner.agent_backend")
+		runErr = preserveCancellation(runCtx, runErr, "runner.agent_backend")
 		cancelTurn(nil)
 		memoryGovernorWG.Wait()
-		runErr = errors.Join(runErr, stopGovernor())
 		if cause := context.Cause(turnCtx); errors.Is(cause, ErrSessionMemoryCeilingExceeded) {
 			return result, errors.Join(cause, runErr)
 		}
@@ -1538,7 +1537,11 @@ func buildRunPrompt(workflow config.Workflow, req *RunRequest, mode string, prom
 
 func appendReworkPreparation(prompt string, preparation workspace.MergePrepareResult) string {
 	if preparation.Status != "" {
-		prompt += "\n\nThe runner owns native rebase preparation and finalization. Resolve source conflicts in this worktree and stage the resolved files with git add. Do not run rebase, rebase --continue, branch/ref updates, or signing workarounds. During a paused rebase, leave the resolved index for the runner to finalize; leave additional changes staged for the runner when no rebase is paused.\n" + preparation.Message
+		target := ""
+		if strings.TrimSpace(preparation.BaseSHA) != "" {
+			target = " Target base SHA: " + strings.TrimSpace(preparation.BaseSHA) + "."
+		}
+		prompt += "\n\nThe target base has been fetched into this worktree." + target + " If your branch does not yet include this target base or has conflicts, run normal git rebase, git merge, git rebase --continue/--abort, and git commit on this disposable attempt branch to integrate it and resolve conflicts.\n" + preparation.Message
 	}
 	return prompt
 }
@@ -1754,7 +1757,6 @@ type runnerRun struct {
 	orphanRecovery               bool
 	orphanRecoveryOutcome        string
 	orphanRecoveryFallbackReason string
-	checkpoint                   *workerCheckpoint
 	sessionID                    int64
 	sessionStarted               bool
 	sessionDuration              time.Duration
@@ -1853,13 +1855,12 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			run.retireItemLanding()
 		}
 	})
-	if usage, ok := run.runWorkspace.(workspace.Usage); ok {
-		release, err := usage.Use(ctx, run.workspaceIssue)
-		if err != nil {
-			return RunResult{}, err
-		}
-		run.addCleanup(release)
+	heldCtx, releaseUse, err := workspace.AcquireWorkspaceUse(ctx, run.runWorkspace, run.workspaceIssue)
+	if err != nil {
+		return RunResult{}, err
 	}
+	ctx = heldCtx
+	run.addCleanup(releaseUse)
 	r.logWorkerEvent(run.req.Issue, "worker_workspace_create_started", telemetry.WorkAttemptIDKey, run.req.WorkAttemptID)
 	if err := r.publishWorkspaceCreateStarted(run.req); err != nil {
 		return RunResult{}, err
@@ -2095,12 +2096,10 @@ func (s *runnerRun) prepareWorkspaceIssue(ctx context.Context) error {
 }
 
 func (s *runnerRun) prepareNativeLanding(ctx context.Context) (context.Context, RunResult, bool, error) {
-	initialTarget, initialErr := s.landing.LandingTarget(ctx)
-	if initialErr != nil && !errors.Is(initialErr, ErrLandingNotReviewed) {
+	if _, initialErr := s.landing.LandingTarget(ctx); initialErr != nil && !errors.Is(initialErr, ErrLandingNotReviewed) {
 		return ctx, RunResult{}, false, fmt.Errorf("resolve landing target: %w", initialErr)
 	}
-	deferLandingStart := initialErr == nil && initialTarget.MergeResolution && !initialTarget.GitHubPullRequest
-	if runtime, ok := s.req.Execution.(LandingRuntimeExecution); ok && !deferLandingStart {
+	if runtime, ok := s.req.Execution.(LandingRuntimeExecution); ok {
 		if err := runtime.StartLanding(ctx, s.req.WorkAttemptID, s.req.Generation); err != nil {
 			var refusal *workspace.LandRefusal
 			if errors.As(err, &refusal) {
@@ -2625,17 +2624,6 @@ func (s *runnerRun) finishNativeExecutionSetup(ctx context.Context) error {
 		}
 	}
 	s.afterRunPending = true
-	if freezer, ok := s.req.Execution.(interface {
-		FreezeExecutionChecklist(context.Context, tracker.ExecutionChecklist) error
-	}); ok && s.mode == RunModeImplement && s.req.phaseReceipts {
-		list, err := progresscheck.FreezeChecklist(s.req.Issue.Description, s.workflow.Config)
-		if err == nil {
-			err = freezer.FreezeExecutionChecklist(ctx, list)
-		}
-		if err != nil {
-			s.r.logger.WarnContext(ctx, "freeze execution checklist", "error", err, "issue_id", s.req.Issue.ID)
-		}
-	}
 	if artifacts, ok := s.req.Execution.(ArtifactExecution); ok {
 		if err := artifacts.PrepareArtifacts(ctx, s.info.Path); err != nil {
 			return err
@@ -2908,7 +2896,6 @@ func (s *runnerRun) acquireModelPermit(ctx context.Context) (RunResult, error) {
 }
 
 func (s *runnerRun) startTurnSession(ctx context.Context) error {
-	s.checkpoint = s.r.prepareWorkerCheckpoint(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue)
 	var err error
 	s.sessionID, s.sessionStarted, err = s.r.startSession(ctx, s.req, s.startedAt, s.runtimeIdentity, s.resumeState, s.orphanRecoveryOutcome, s.orphanRecoveryFallbackReason)
 	if err != nil {
@@ -3013,7 +3000,7 @@ func (s *runnerRun) prepareTurnRequest(sessionCtx context.Context) {
 		processRSS:            s.r.processRSS,
 	}
 	if s.mode == RunModePlan {
-		s.turnRequest.MaxTurns = 1
+		s.turnRequest.MaxTurns = s.workflow.Config.Agent.MaxTurns
 	}
 	if s.nativeImplement {
 		s.turnRequest.TurnTimeout = s.turnRequest.MaxDuration
@@ -3035,46 +3022,43 @@ func resumeThreadKey(resume AgentResume) string {
 	return strings.TrimSpace(resume.ThreadID) + "\x00" + strings.TrimSpace(resume.SessionID)
 }
 
-func (s *runnerRun) runWithCheckpoint(ctx context.Context, sessionCtx context.Context, request AgentTurnRequest, runReq RunRequest, identity agentidentity.Identity, costOffsetUSD float64) agentTurnExecution {
+func (s *runnerRun) runWithCheckpoint(_ context.Context, sessionCtx context.Context, request AgentTurnRequest, runReq RunRequest, identity agentidentity.Identity, costOffsetUSD float64) agentTurnExecution {
 	if cause := context.Cause(sessionCtx); cause != nil {
 		return agentTurnExecution{err: cause, result: RunResult{FinalState: finalStateForTurnError(cause)}}
 	}
-	return s.r.runCheckpointedTurn(ctx, sessionCtx, s.checkpoint, s.workflow.Config.Agent, s.backend, request, runReq, func(turnCtx context.Context, request AgentTurnRequest, runReq RunRequest) agentTurnExecution {
-		s.sessionUsageTurn++
-		runReq.sessionUsageTurn = s.sessionUsageTurn
-		runReq.sessionPriorTokens = s.sessionPriorTokens
-		runReq.resumedThreadBaseline = nil
-		if !agentResumeEmpty(request.Resume) {
-			if prior, ok := s.threadTokens[resumeThreadKey(request.Resume)]; ok {
-				runReq.resumedThreadBaseline = &prior
-			}
+	s.sessionUsageTurn++
+	runReq.sessionUsageTurn = s.sessionUsageTurn
+	runReq.sessionPriorTokens = s.sessionPriorTokens
+	runReq.resumedThreadBaseline = nil
+	if !agentResumeEmpty(request.Resume) {
+		if prior, ok := s.threadTokens[resumeThreadKey(request.Resume)]; ok {
+			runReq.resumedThreadBaseline = &prior
 		}
-		execution := s.r.runAgentTurn(turnCtx, s.backend, request, runReq, s.info, s.workspaceIssue, s.workflow.Config.Agent, s.workflow.Config.Gate.CITriggerLabel, s.targetRefObserver, s.runStartedAt, s.sessionID, identity, s.budgetProjection, costOffsetUSD, s.sessionModel, s.backendConfig.Kind)
-		costOffsetUSD += s.r.usageCostUSD(s.sessionModel, execution.result.Tokens.InputTokens, execution.result.Tokens.CachedInputTokens, execution.result.Tokens.OutputTokens, s.backendConfig.Kind)
-		s.sessionPriorTokens = addAgentTokenTotals(s.sessionPriorTokens, execution.result.Tokens)
-		completedResume := AgentResume{ThreadID: execution.turnResult.ThreadID, SessionID: execution.turnResult.SessionID}
-		if !agentResumeEmpty(completedResume) {
-			key := resumeThreadKey(completedResume)
-			var acc runobserve.AgentTokenCounts
-			if !agentResumeEmpty(request.Resume) && key == resumeThreadKey(request.Resume) {
-				acc = s.threadTokens[key]
-			}
-			acc.InputTokens += execution.result.Tokens.InputTokens
-			acc.CachedInputTokens += execution.result.Tokens.CachedInputTokens
-			acc.OutputTokens += execution.result.Tokens.OutputTokens
-			acc.ReasoningOutputTokens += execution.result.Tokens.ReasoningOutputTokens
-			acc.TotalTokens += execution.result.Tokens.TotalTokens
-			if execution.lastThreadTotal != nil {
-				acc.InputTokens = max(acc.InputTokens, execution.lastThreadTotal.InputTokens)
-				acc.CachedInputTokens = max(acc.CachedInputTokens, execution.lastThreadTotal.CachedInputTokens)
-				acc.OutputTokens = max(acc.OutputTokens, execution.lastThreadTotal.OutputTokens)
-				acc.ReasoningOutputTokens = max(acc.ReasoningOutputTokens, execution.lastThreadTotal.ReasoningOutputTokens)
-				acc.TotalTokens = max(acc.TotalTokens, execution.lastThreadTotal.TotalTokens)
-			}
-			s.threadTokens[key] = acc
+	}
+	execution := s.r.runAgentTurn(sessionCtx, s.backend, request, runReq, s.info, s.workspaceIssue, s.workflow.Config.Agent, s.workflow.Config.Gate.CITriggerLabel, s.targetRefObserver, s.runStartedAt, s.sessionID, identity, s.budgetProjection, costOffsetUSD, s.sessionModel, s.backendConfig.Kind)
+	s.sessionPriorTokens = addAgentTokenTotals(s.sessionPriorTokens, execution.result.Tokens)
+	completedResume := AgentResume{ThreadID: execution.turnResult.ThreadID, SessionID: execution.turnResult.SessionID}
+	if !agentResumeEmpty(completedResume) {
+		key := resumeThreadKey(completedResume)
+		var acc runobserve.AgentTokenCounts
+		if !agentResumeEmpty(request.Resume) && key == resumeThreadKey(request.Resume) {
+			acc = s.threadTokens[key]
 		}
-		return execution
-	})
+		acc.InputTokens += execution.result.Tokens.InputTokens
+		acc.CachedInputTokens += execution.result.Tokens.CachedInputTokens
+		acc.OutputTokens += execution.result.Tokens.OutputTokens
+		acc.ReasoningOutputTokens += execution.result.Tokens.ReasoningOutputTokens
+		acc.TotalTokens += execution.result.Tokens.TotalTokens
+		if execution.lastThreadTotal != nil {
+			acc.InputTokens = max(acc.InputTokens, execution.lastThreadTotal.InputTokens)
+			acc.CachedInputTokens = max(acc.CachedInputTokens, execution.lastThreadTotal.CachedInputTokens)
+			acc.OutputTokens = max(acc.OutputTokens, execution.lastThreadTotal.OutputTokens)
+			acc.ReasoningOutputTokens = max(acc.ReasoningOutputTokens, execution.lastThreadTotal.ReasoningOutputTokens)
+			acc.TotalTokens = max(acc.TotalTokens, execution.lastThreadTotal.TotalTokens)
+		}
+		s.threadTokens[key] = acc
+	}
+	return execution
 }
 
 func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context, cancelSession context.CancelFunc) (RunResult, error) {
@@ -3119,7 +3103,6 @@ func (s *runnerRun) runTurnLoop(ctx context.Context, sessionCtx context.Context,
 		if s.mode == RunModeImplement {
 			execution = s.r.reconcileFailedPushPublication(sessionCtx, s.runWorkspace, s.info, s.workspaceIssue, s.initialDeliverableState, execution, s.req)
 		}
-		s.recoverPullRequestDeliverable(ctx, sessionCtx, &execution)
 
 		turns := int64(execution.turnCount)
 		if execution.turnStarted && turns == 0 {
@@ -3282,73 +3265,6 @@ func (s *runnerRun) retryAfterResumeFailure(ctx context.Context, sessionCtx cont
 	execution.result.TurnStartRefused = resumeRefused && execution.result.TurnStartRefused
 	s.r.rememberPrompt(s.promptKey, s.prompt, *execution)
 	execution.err = classifyAgentCapacityError(s.backend, s.selection, s.backendConfig, execution.result.RuntimeIdentity, execution.err, execution.result.RateLimits, s.runStartedAt)
-}
-
-func (s *runnerRun) recoverPullRequestDeliverable(ctx context.Context, sessionCtx context.Context, execution *agentTurnExecution) {
-	deliverableErr, ok := recoverablePullRequestDeliverable(*execution)
-	if !ok {
-		return
-	}
-	branch := strings.TrimSpace(s.info.PublishBranch())
-	if branch == "" {
-		branch = strings.TrimSpace(s.req.Issue.BranchName)
-	}
-	s.r.logWorkerEvent(s.req.Issue, "worker_deliverable_recovery_started",
-		telemetry.WorkAttemptIDKey, s.req.WorkAttemptID,
-		telemetry.DetentSessionIDKey, s.sessionID,
-		"workspace_branch", branch,
-		"deliverable_command", deliverableErr.Operation,
-	)
-	recoveryRequest := s.turnRequest
-	recoveryRequest.Prompt = deliverableRecoveryPrompt(branch, s.req.Issue.PRRepository, deliverableErr)
-	recoveryRequest.Resume = AgentResume{
-		ThreadID:  execution.turnResult.ThreadID,
-		SessionID: execution.turnResult.SessionID,
-	}
-	recoveryRunRequest := s.req
-	recoveryRunRequest.deliverableRecoveryBranch = branch
-	recoveryRunRequest.sessionTurnOffset = execution.turnCount
-	budgetCostOffsetUSD := s.r.usageCostUSD(s.sessionModel, execution.result.Tokens.InputTokens, execution.result.Tokens.CachedInputTokens, execution.result.Tokens.OutputTokens, s.backendConfig.Kind)
-	if s.targetRefObserver != nil {
-		s.initialDeliverableState = s.r.observeWorkspaceDeliverableState(s.runWorkspace, sessionCtx, s.info, s.workspaceIssue, "deliverable_recovery_initial")
-	}
-	recoveryRunRequest.sessionTokenOffset = execution.result.Tokens.TotalTokens
-	recovery := s.runWithCheckpoint(ctx, sessionCtx, recoveryRequest, recoveryRunRequest, execution.result.RuntimeIdentity, budgetCostOffsetUSD)
-	recovery.err = classifyAgentCapacityError(s.backend, s.selection, s.backendConfig, recovery.result.RuntimeIdentity, recovery.err, recovery.result.RateLimits, s.runStartedAt)
-	initialErr := execution.err
-	*execution = mergeAgentTurnExecutions(*execution, recovery)
-	if recovery.err != nil {
-		if recoveryFailure, exhausted := PullRequestDeliverableFailure(recovery.err); exhausted {
-			execution.err = &DeliverableRecoveryError{Branch: branch, Err: errors.Join(initialErr, recovery.err)}
-			execution.result.FinalState = FinalStateNeedsHumanAttention
-			s.r.logWorkerEventLevel(slog.LevelWarn, s.req.Issue, "worker_deliverable_recovery_failed",
-				telemetry.WorkAttemptIDKey, s.req.WorkAttemptID,
-				telemetry.DetentSessionIDKey, s.sessionID,
-				"workspace_branch", branch,
-				"deliverable_command", recoveryFailure.Operation,
-				"error", execution.err,
-			)
-		} else {
-			execution.err = recovery.err
-			execution.result.FinalState = finalStateForTurnError(recovery.err)
-			s.r.logWorkerEventLevel(slog.LevelWarn, s.req.Issue, "worker_deliverable_recovery_interrupted",
-				telemetry.WorkAttemptIDKey, s.req.WorkAttemptID,
-				telemetry.DetentSessionIDKey, s.sessionID,
-				"workspace_branch", branch,
-				"deliverable_command", deliverableErr.Operation,
-				"error", execution.err,
-			)
-		}
-		return
-	}
-	execution.err = nil
-	execution.result.FinalState = FinalStateCompleted
-	s.r.logWorkerEvent(s.req.Issue, "worker_deliverable_recovery_succeeded",
-		telemetry.WorkAttemptIDKey, s.req.WorkAttemptID,
-		telemetry.DetentSessionIDKey, s.sessionID,
-		"workspace_branch", branch,
-		"deliverable_command", deliverableErr.Operation,
-	)
 }
 
 func (s *runnerRun) finalizeTurnExecution(ctx context.Context, cancelSession context.CancelFunc, execution agentTurnExecution, turns int64, verdictAttempted *bool) (RunResult, *workspace.DeliverableState, error) {
@@ -3692,13 +3608,6 @@ func (s *runnerRun) finishRunResult(ctx context.Context, result RunResult, turnE
 	return result, nil
 }
 
-func recoverablePullRequestDeliverable(execution agentTurnExecution) (*DeliverableCommandError, bool) {
-	if execution.err == nil || !execution.result.PullRequestHeadPushed {
-		return nil, false
-	}
-	return PullRequestDeliverableFailure(execution.err)
-}
-
 func (r *Runner) reconcileFailedPushPublication(
 	ctx context.Context,
 	backend workspace.Backend,
@@ -4036,10 +3945,6 @@ func cloneIntPointer(value *int) *int {
 	}
 	clone := *value
 	return &clone
-}
-
-func deliverableRecoveryPrompt(branch string, repository string, deliverableErr *DeliverableCommandError) string {
-	return runprogress.DeliverableRecoveryPrompt(branch, repository, deliverableErr)
 }
 
 func forgeRetryPrompt(retry ForgeRetry, issue connector.Issue) string {
@@ -4499,12 +4404,13 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 			return gate.ValidatorResult{}, fmt.Errorf("%w: native review requires the held item workspace", ErrValidatorInfrastructure)
 		}
 	}
-	if usage, ok := runWorkspace.(workspace.Usage); ok && req.retainedReview == nil {
-		release, err := usage.Use(ctx, workspaceIssue)
+	if req.retainedReview == nil {
+		heldCtx, releaseUse, err := workspace.AcquireWorkspaceUse(ctx, runWorkspace, workspaceIssue)
 		if err != nil {
 			return gate.ValidatorResult{}, err
 		}
-		defer release()
+		ctx = heldCtx
+		defer releaseUse()
 	}
 	r.logWorkerEvent(req.Issue, "worker_check_workspace_create_started")
 	ctx, stopHooks := runworkspace.WithHooks(ctx)
@@ -4614,7 +4520,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		if req.NativeVersion.Validation != nil {
 			tree = req.NativeVersion.Validation.TreeSHA
 		}
-		attachments = &validatorAttachments{continuation: req.EvidenceContinuation, item: req.Issue.ID, head: req.NativeVersion.HeadSHA, tree: tree, images: backendConfig.Kind == config.AgentBackendCodex || backendConfig.Kind == config.AgentBackendAntigravity, handle: req.EvidenceHandler}
+		attachments = &validatorAttachments{continuation: req.EvidenceContinuation, item: req.Issue.ID, head: req.NativeVersion.HeadSHA, tree: tree, handle: req.EvidenceHandler}
 		reads := validatorEvidenceTools(req.EvidenceTools, req.EvidenceContinuation != nil)
 		validationTools = append(validationTools, reads...)
 		commandHandler := validationHandler
@@ -4630,7 +4536,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	if override := strings.TrimSpace(validator.Model); override != "" && !req.implementationReview {
 		selectedModel = override
 	}
-	baseModel := agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForRole(agentRuntime.router, role))
+	baseModel := agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForSelection(agentRuntime.router, role, selection))
 	baseEnvironment := r.withGoBudget(ctx, info.Path, workerEnvironment(serviceapi.RestrictedEnvironment(), info, workspaceIssue))
 	processRequest, cleanupPreflight, err := prepareAgentProcessRequest(ctx, AgentProcessRequest{
 		Workspace:   info.Path,
@@ -5979,10 +5885,6 @@ func runprogressUpdate(update AgentUpdate) runprogress.Update {
 	}
 }
 
-func pullRequestLookupAdopts(update AgentUpdate, branch string) bool {
-	return runprogress.PullRequestLookupAdopts(runprogressUpdate(update), branch)
-}
-
 func (p *agentRunProgress) pullRequestUpdated() bool {
 	return p.PullRequestUpdated()
 }
@@ -6651,7 +6553,7 @@ func prepareAgentProcessRequest(ctx context.Context, process AgentProcessRequest
 	return process, cleanup, nil
 }
 
-func startWorkerGitHubGovernor(ctx context.Context, policy workergithub.Policy, onUpdate AgentUpdateHandler) (context.Context, func() error, error) {
+func checkWorkerGitHubLaunchBudget(ctx context.Context, policy workergithub.Policy, onUpdate AgentUpdateHandler) error {
 	var onRateLimits func(*telemetry.RateLimits) error
 	if onUpdate != nil {
 		onRateLimits = func(rateLimits *telemetry.RateLimits) error {
@@ -6661,5 +6563,5 @@ func startWorkerGitHubGovernor(ctx context.Context, policy workergithub.Policy, 
 			})
 		}
 	}
-	return workergithub.StartGovernor(ctx, policy, onRateLimits)
+	return workergithub.CheckLaunchBudget(ctx, policy, onRateLimits)
 }

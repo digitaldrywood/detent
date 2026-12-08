@@ -136,8 +136,8 @@ func (b *AgentBackend) readUsage(ctx context.Context, process runner.AgentProces
 	}
 	cmd.Dir = process.Workspace
 	procgroup.SetEnvironment(cmd, process.Environment)
-	if b.options.Home != "" {
-		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{"HOME": b.options.Home}})
+	if err := b.applyHomeEnvironment(cmd); err != nil {
+		return usageOutput{}, err
 	}
 	procgroup.SetTempDir(cmd, process.TempDir)
 	procgroup.Configure(ctx, cmd)
