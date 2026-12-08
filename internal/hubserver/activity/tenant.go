@@ -26,7 +26,7 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 	credential := caller.Credential
 	now := s.deps.Now().UTC()
 	out := operatortool.ActivityReport{OrganizationID: s.deps.Organization(), ObservedAt: now, Window: window, PopulationLimit: activitystore.PopulationLimit, Running: []operatortool.ActivityAttempt{}, Finished: []operatortool.ActivityAttempt{}, RunningIssues: []operatortool.ActivityIssue{}, FinishedIssues: []operatortool.ActivityIssue{}, TypicalDurations: []operatortool.ActivityTypicalDuration{}, IssueTypicalDurations: []operatortool.ActivityIssueTypical{}}
-	filter := activitystore.Filter{RunnerID: request.RunnerID, From: window.From, To: window.To, Now: now, Limit: activitystore.IssuePopulationLimit}
+	filter := activitystore.Filter{RunnerID: request.RunnerID, From: window.From, To: window.To, Now: now, Limit: activitystore.IssuePopulationLimit, DisplayLimit: request.Limit}
 	if credential.HostedRole == "reporter" {
 		filter.Principal = caller.Scope.Actor.PrincipalID
 		if filter.Principal == "" {

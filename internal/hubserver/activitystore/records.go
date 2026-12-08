@@ -75,6 +75,7 @@ type Filter struct {
 	Principal, RunnerID string
 	From, To, Now       time.Time
 	Limit               int
+	DisplayLimit        int
 }
 
 type Reader interface {

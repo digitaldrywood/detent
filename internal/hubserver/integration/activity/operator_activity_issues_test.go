@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -530,10 +531,25 @@ func TestActivityObjectLimitUsesProjectedTiming(t *testing.T) {
 		f.storeAttempt(t, issue, fmt.Sprintf("projected_live_%02d", i), "running", startedAt, now.Add(-time.Second), runtime, true)
 	}
 
+	var objectReads atomic.Int64
+	details := f.service.runDetailStore().(*memoryRunDetails)
+	details.mu.Lock()
+	prevRead := details.beforeRead
+	details.beforeRead = func(context.Context) error {
+		objectReads.Add(1)
+		return nil
+	}
+	details.mu.Unlock()
 	response := f.page(t, "owner", "/api/v2/organizations/"+string(f.organization)+"/activity?limit=100")
+	details.mu.Lock()
+	details.beforeRead = prevRead
+	details.mu.Unlock()
 	requireNativeStatus(t, response, http.StatusOK)
 	var report operatortool.ActivityReport
 	decodeHubResponse(t, response, &report)
+	if got := objectReads.Load(); got != liveCount {
+		t.Fatalf("object reads for healthy org with %d live and %d finished projected attempts = %d, want %d", liveCount, finishedCount, got, liveCount)
+	}
 
 	if report.Partial || report.IssuesPartial {
 		t.Fatalf("healthy org above ObjectLimit marked partial: partial=%t issues_partial=%t", report.Partial, report.IssuesPartial)
@@ -558,8 +574,8 @@ func TestActivityObjectLimitUsesProjectedTiming(t *testing.T) {
 			projectedFinishedCount++
 		}
 	}
-	if projectedFinishedCount != finishedCount+liveCount-activitystore.ObjectLimit {
-		t.Fatalf("projected finished attempts without fabricated StageStartedAt = %d, want %d", projectedFinishedCount, finishedCount+liveCount-activitystore.ObjectLimit)
+	if projectedFinishedCount != finishedCount {
+		t.Fatalf("projected finished attempts without fabricated StageStartedAt = %d, want %d", projectedFinishedCount, finishedCount)
 	}
 
 	t.Run("corrupt run detail marks partial without 500", func(t *testing.T) {
