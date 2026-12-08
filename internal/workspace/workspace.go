@@ -314,6 +314,8 @@ type LocalGit struct {
 	retentionCursorMu     sync.Mutex
 	attemptCheckoutCursor string
 	attemptExecCursor     string
+	reworkAfterResetHook  func(context.Context) error
+	reworkAfterRebaseHook func(context.Context) error
 }
 
 type PathError = workpath.PathError
