@@ -601,3 +601,17 @@ func TestFinishCLIUpdateRestart(t *testing.T) {
 		})
 	}
 }
+
+func TestNotifyShutdownRequestsDrainsQueuedSignalOnStop(t *testing.T) {
+	t.Parallel()
+	for range 50 {
+		signals := make(chan os.Signal, 2)
+		signals <- os.Interrupt
+		stub := &shutdownInterruptStub{requests: []cli.ShutdownRequest{cli.ShutdownRequestDrain}}
+		stop := notifyShutdownRequestsOnChannel(signals, nil, stub, func() {}, io.Discard, func(int) {})
+		stop()
+		if stub.calls != 1 {
+			t.Fatalf("queued signal dropped before stop: calls = %d, want 1", stub.calls)
+		}
+	}
+}

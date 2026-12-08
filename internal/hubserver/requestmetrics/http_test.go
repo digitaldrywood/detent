@@ -40,7 +40,7 @@ func TestRunnerRequestBudgetHTTP(t *testing.T) {
 			}
 			return response
 		}
-		for range 180 {
+		for range 420 {
 			if response := request(http.MethodGet, "/items"); response.Code != http.StatusOK {
 				t.Fatalf("within budget=%d", response.Code)
 			}

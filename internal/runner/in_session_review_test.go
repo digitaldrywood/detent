@@ -133,6 +133,9 @@ func TestInSessionRequestReviewSnapshotsWorkingTreeWithoutGitDir(t *testing.T) {
 	if agy.req.ReadOnly {
 		t.Fatalf("expected antigravity review to run with ReadOnly=false in standalone snapshot")
 	}
+	if agy.req.MaxTurns != cfg.Agent.MaxTurns {
+		t.Fatalf("review turn MaxTurns = %d, want %d", agy.req.MaxTurns, cfg.Agent.MaxTurns)
+	}
 	if agy.hasGitDir {
 		t.Fatalf("expected standalone snapshot to have no .git directory")
 	}
@@ -385,7 +388,7 @@ func TestInSessionRemoteCheckToolSubmitsCleanAndDirtySnapshots(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client.result = tc.job
-			receipt, runErr := r.runRemoteValidationCommand(t.Context(), workspace.Info{Path: work}, workspace.Issue{
+			receipt, runErr := r.runRemoteValidationCommand(t.Context(), req, workspace.Info{Path: work}, workspace.Issue{
 				ID:                 "item_1",
 				Identifier:         "example#42",
 				PullRequestHeadSHA: headSHA,
@@ -421,5 +424,58 @@ func TestInSessionRemoteCheckToolSubmitsCleanAndDirtySnapshots(t *testing.T) {
 		if _, err := remotecheck.ResolveTreeSHA(t.Context(), work, bad); err == nil {
 			t.Fatalf("ResolveTreeSHA(%q) succeeded, want error", bad)
 		}
+	}
+}
+
+type recordingHeartbeatExecution struct {
+	testExecution
+	observed []tracker.NativeRuntimeObservation
+	err      error
+}
+
+func (e *recordingHeartbeatExecution) ObserveRuntime(_ context.Context, obs tracker.NativeRuntimeObservation) error {
+	e.observed = append(e.observed, obs)
+	return e.err
+}
+
+func TestRemoteCheckPollHeartbeat(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 6, 22, 0, 0, 0, time.UTC)
+	now := base
+	r := &Runner{now: func() time.Time { return now }}
+
+	exec := &recordingHeartbeatExecution{}
+	req := &RunRequest{WorkAttemptID: 42, Generation: 3, Execution: exec}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	onPoll := r.remoteCheckPollHeartbeat(ctx, cancel, req, "validation")
+	if onPoll == nil {
+		t.Fatal("expected non-nil OnPoll callback")
+	}
+	if len(exec.observed) != 1 || exec.observed[0].Phase != "validation" || !exec.observed[0].HeartbeatAt.Equal(base) || exec.observed[0].LocalAttemptID != 42 || exec.observed[0].Generation != 3 {
+		t.Fatalf("unexpected initial observation: %+v", exec.observed)
+	}
+
+	now = base.Add(remoteCheckHeartbeatInterval - time.Second)
+	onPoll(ctx, tracker.RemoteCheckJob{Status: tracker.RemoteCheckJobStatusRunning})
+	if len(exec.observed) != 1 {
+		t.Fatalf("heartbeat emitted before interval elapsed: %+v", exec.observed)
+	}
+
+	now = base.Add(remoteCheckHeartbeatInterval)
+	onPoll(ctx, tracker.RemoteCheckJob{Status: tracker.RemoteCheckJobStatusRunning})
+	if len(exec.observed) != 2 || !exec.observed[1].HeartbeatAt.Equal(now) {
+		t.Fatalf("expected heartbeat after interval, got %+v", exec.observed)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("context cancelled unexpectedly: %v", ctx.Err())
+	}
+
+	exec.err = ErrExecutionAuthorityUnavailable
+	now = now.Add(remoteCheckHeartbeatInterval)
+	onPoll(ctx, tracker.RemoteCheckJob{Status: tracker.RemoteCheckJobStatusRunning})
+	if ctx.Err() == nil {
+		t.Fatal("expected context cancellation on ErrExecutionAuthorityUnavailable")
 	}
 }

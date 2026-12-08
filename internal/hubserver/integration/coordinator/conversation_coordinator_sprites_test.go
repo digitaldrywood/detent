@@ -42,7 +42,7 @@ func TestCoordinatorSpritePoolReplay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			action := chat.Action{Kind: "set_sprite_pool", ProjectID: string(f.Project.ID), RequestID: "coordinator-sharing", Arguments: raw}
+			action := chat.Action{Kind: "set_sprite_pool", ProjectID: string(f.Project.ID), RequestID: "coordinator-sharing", Arguments: raw, Status: chat.ActionApproved}
 			hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, actionsPath, hubfixture.AdminToken, action), http.StatusOK)
 
 			type spritePoolView struct {

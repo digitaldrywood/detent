@@ -16,18 +16,26 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+const RunnerProjectSkillsSQL = `WITH headers AS (
+			SELECT h.runner_id,h.reported_at
+			FROM runner_project_skill_reports h
+			JOIN runner_identities r ON r.organization_id=h.organization_id AND r.runner_id=h.runner_id
+			JOIN api_tokens t ON t.organization_id=r.organization_id AND t.id=r.token_id
+			WHERE h.organization_id=$1 AND h.project_id=$2 AND h.has_skills AND ($3='' OR h.runner_id=$3)
+			AND r.state='active' AND r.removed_at IS NULL AND r.expires_at>$4 AND t.revoked_at IS NULL AND t.created_at<=$4 AND (t.expires_at IS NULL OR t.expires_at>$4)
+			AND (r.scope='organization' OR EXISTS (SELECT 1 FROM token_grants g WHERE g.organization_id=h.organization_id AND g.token_id=t.id AND g.project_id=h.project_id))
+			ORDER BY h.reported_at DESC,h.runner_id LIMIT $5
+		)
+		SELECT s.runner_id,s.position,s.name,s.description,s.path,s.scope,s.enabled,s.user_invocable,s.invocation,h.reported_at
+		FROM headers h
+		JOIN runner_project_skills s ON s.organization_id=$1 AND s.project_id=$2 AND s.runner_id=h.runner_id
+		ORDER BY h.reported_at DESC,s.runner_id,s.position LIMIT $5`
+
 func RunnerProjectSkills(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, runnerID string, now time.Time, limit int) ([]runnerstore.ProjectSkill, bool, error) {
 	if project == "" || now.IsZero() || limit < 1 || limit > runnerstore.MaxProjectSkills {
 		return nil, false, corestore.ErrInvalidPage
 	}
-	rows, err := tx.DB.Query(ctx, `SELECT s.runner_id,s.position,s.name,s.description,s.path,s.scope,s.enabled,s.user_invocable,s.invocation,s.reported_at
-		FROM runner_project_skills s
-		JOIN runner_identities r ON r.organization_id=s.organization_id AND r.runner_id=s.runner_id
-		JOIN api_tokens t ON t.organization_id=r.organization_id AND t.id=r.token_id
-		WHERE s.organization_id=$1 AND s.project_id=$2 AND ($3='' OR s.runner_id=$3)
-		AND r.state='active' AND r.removed_at IS NULL AND r.expires_at>$4 AND t.revoked_at IS NULL AND t.created_at<=$4 AND (t.expires_at IS NULL OR t.expires_at>$4)
-		AND (r.scope='organization' OR EXISTS (SELECT 1 FROM token_grants g WHERE g.organization_id=s.organization_id AND g.token_id=t.id AND g.project_id=s.project_id))
-		ORDER BY s.reported_at DESC,s.runner_id,s.position LIMIT $5`, tx.Organization, project, runnerID, now, limit+1)
+	rows, err := tx.DB.Query(ctx, RunnerProjectSkillsSQL, tx.Organization, project, runnerID, now, limit+1)
 	if err != nil {
 		return nil, false, pgcore.MapError(ctx, err)
 	}
@@ -82,25 +90,36 @@ func ReplaceRunnerProjectSkills(ctx context.Context, tx pgcore.Transaction, runn
 		return err
 	}
 	rows := make([][]any, 0, len(report))
+	semanticRows := make([][]any, 0, len(report))
 	for position, skill := range report {
 		record := runnerstore.ProjectSkill{OrganizationID: tx.Organization, RunnerID: runnerID, ProjectID: project, Position: position, Skill: skill, ReportedAt: receivedAt}
 		if err := record.Validate(); err != nil {
 			return err
 		}
 		rows = append(rows, []any{tx.Organization, runnerID, project, position, skill.Name, skill.Description, skill.Path, skill.Scope, skill.Enabled, skill.UserInvocable, skill.Invocation, receivedAt})
+		semanticRows = append(semanticRows, []any{tx.Organization, runnerID, project, position, skill.Name, skill.Description, skill.Path, skill.Scope, skill.Enabled, skill.UserInvocable, skill.Invocation})
 	}
 	table := ReportRows{Name: "runner_project_skills", Columns: "organization_id,runner_id,project_id,position,name,description,path,scope,enabled,user_invocable,invocation,reported_at", Types: "text,text,text,integer,text,text,text,text,boolean,boolean,text,timestamptz", Rows: rows}
-	equal, err := ReportRowsMatch(ctx, tx, runnerID, project, []ReportRows{table})
+	hasSkills := len(rows) > 0
+	semantic := ReportRows{Name: "runner_project_skills", Columns: "organization_id,runner_id,project_id,position,name,description,path,scope,enabled,user_invocable,invocation", Types: "text,text,text,integer,text,text,text,text,boolean,boolean,text", Rows: semanticRows}
+	semanticEqual, err := ReportRowsMatch(ctx, tx, runnerID, project, []ReportRows{semantic})
 	if err != nil {
 		return err
 	}
-	if equal {
-		return nil
+	if !semanticEqual {
+		if _, err := tx.DB.Exec(ctx, `DELETE FROM runner_project_skills WHERE organization_id=$1 AND runner_id=$2 AND project_id=$3`, tx.Organization, runnerID, project); err != nil {
+			return pgcore.MapError(ctx, err)
+		}
+		if err := InsertCurrentRows(ctx, tx, table); err != nil {
+			return err
+		}
 	}
-	if _, err := tx.DB.Exec(ctx, `DELETE FROM runner_project_skills WHERE organization_id=$1 AND runner_id=$2 AND project_id=$3`, tx.Organization, runnerID, project); err != nil {
-		return pgcore.MapError(ctx, err)
-	}
-	return InsertCurrentRows(ctx, tx, table)
+	_, err = tx.DB.Exec(ctx, `INSERT INTO runner_project_skill_reports (organization_id,project_id,runner_id,reported_at,has_skills)
+		VALUES ($1,$2,$3,$4,$5)
+		ON CONFLICT (organization_id,project_id,runner_id) DO UPDATE SET reported_at=EXCLUDED.reported_at,has_skills=EXCLUDED.has_skills
+		WHERE (runner_project_skill_reports.reported_at,runner_project_skill_reports.has_skills) IS DISTINCT FROM (EXCLUDED.reported_at,EXCLUDED.has_skills)`,
+		tx.Organization, project, runnerID, receivedAt, hasSkills)
+	return pgcore.MapError(ctx, err)
 }
 
 func ReplaceRunnerCheckoutReport(ctx context.Context, tx pgcore.Transaction, report runnerstore.CheckoutReport, ensureRunner func() error) error {

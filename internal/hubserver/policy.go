@@ -1053,8 +1053,7 @@ func (s *Service) applyObservedTenantDefaultBranchPolicy(ctx context.Context, wr
 		}
 		return applyDefaultReviewPolicy(ctx, writer, review, previous.ApprovedBy, now)
 	}
-	autoAdopt := savedGuidance || carryover || (descriptor.Workflow != nil && !sourceUnavailable)
-	if !autoAdopt {
+	if !savedGuidance && !carryover {
 		return nil
 	}
 	actor := "repository-default-branch"

@@ -80,8 +80,8 @@ func TestAttemptAllowanceTriagePublication(t *testing.T) {
 			if !tt.interrupted && body != note {
 				t.Fatalf("triage note changed: %s", body)
 			}
-			if !validAttemptTriageNote(body) {
-				t.Fatalf("invalid note: %s", body)
+			if strings.TrimSpace(body) == "" {
+				t.Fatalf("empty note: %s", body)
 			}
 			if len(tracker.updates) != 0 || len(state.Blocked) != 0 {
 				t.Fatalf("triage changed executable lane: %+v", tracker.updates)
@@ -106,24 +106,22 @@ func newAttemptTriageLogicOrchestrator(cfg Config, tracker connector.Connector, 
 	}
 }
 
-func TestAttemptAllowanceNoteFormat(t *testing.T) {
+func TestAttemptAllowancePreservesFreeformNote(t *testing.T) {
 	t.Parallel()
-	valid := "## Why this stalled\nCI kept failing.\n## What is blocking\n- [CI](https://example.com/check) is red.\n## Options\n- Fix CI manually.\n- Close the issue."
-	for _, tt := range []struct {
-		name, note string
-		valid      bool
-	}{
-		{"valid", valid, true}, {"empty", "", false},
-		{"extra prose", "Here is the result:\n" + valid, false},
-		{"unlinked blocker", strings.ReplaceAll(valid, "[CI](https://example.com/check)", "CI"), false},
-		{"one option", strings.ReplaceAll(valid, "\n- Close the issue.", ""), false},
-		{"too many explanation lines", strings.ReplaceAll(valid, "CI kept failing.", "One.\nTwo.\nThree.\nFour."), false},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := validAttemptTriageNote(tt.note); got != tt.valid {
-				t.Fatalf("valid = %v, want %v", got, tt.valid)
-			}
-		})
+	now := time.Now().UTC()
+	issue := connector.Issue{ID: "issue", Identifier: "owner/repo#1", URL: "https://github.com/owner/repo/issues/1", State: "Rework"}
+	tracker := &attemptTriageConnector{implementProgressConnector: implementProgressConnector{refreshed: issue}}
+	cfg := laneMutationTestConfig()
+	orch := newAttemptTriageLogicOrchestrator(cfg, tracker, now)
+	state := newState(cfg)
+	state.Running[issue.ID] = Running{Issue: issue, WorkAttemptID: 1, Mode: runpkg.RunModeTriage}
+	const freeform = "CI kept failing due to a migration lock timeout."
+	orch.handleRunResult(t.Context(), &state, runpkg.Completion{IssueID: issue.ID, CompletedAt: now, Result: runpkg.RunResult{TurnStarted: true, Output: freeform}})
+	if len(tracker.comments) != 1 {
+		t.Fatalf("comments = %d, want 1", len(tracker.comments))
+	}
+	if got := strings.Split(tracker.comments[0].body, "\n\n<!--")[0]; got != freeform {
+		t.Fatalf("triage note = %q, want %q", got, freeform)
 	}
 }
 
@@ -335,7 +333,7 @@ func TestAttemptAllowanceTriageFallbackCompletion(t *testing.T) {
 		err    error
 		detail string
 	}{
-		{name: "invalid output", result: runpkg.RunResult{TurnStarted: true, Output: "bad format"}, detail: "invalid or missing output"},
+		{name: "empty output", result: runpkg.RunResult{TurnStarted: true, Output: "   "}, detail: "missing output"},
 		{name: "tool refused", result: runpkg.RunResult{TurnStarted: true}, err: runpkg.ErrSecurityAuditToolUse, detail: runpkg.ErrSecurityAuditToolUse.Error()},
 		{name: "interrupted turn", result: runpkg.RunResult{TurnStarted: true}, err: context.Canceled, detail: context.Canceled.Error()},
 		{name: "budget admission", result: runpkg.RunResult{BudgetRefusal: &runpkg.BudgetRefusal{Code: string(budget.ReasonPerDayMaxUSD), Message: "daily budget exhausted"}}, detail: "daily budget exhausted"},
@@ -354,7 +352,7 @@ func TestAttemptAllowanceTriageFallbackCompletion(t *testing.T) {
 				t.Fatalf("writes: comments=%+v updates=%+v", tracker.comments, tracker.updates)
 			}
 			note := strings.Split(tracker.comments[0].body, "<!--")[0]
-			if !validAttemptTriageNote(note) || !strings.Contains(note, tt.detail) {
+			if !strings.Contains(note, tt.detail) {
 				t.Fatalf("note = %s", note)
 			}
 			if len(state.Retry) != 1 || len(state.Blocked) != 0 {

@@ -135,6 +135,7 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 	// Antigravity cannot enforce ReadOnly mode; the standalone snapshot has no .git directory
 	// and is deleted immediately after the turn, protecting the caller's workspace and Git refs.
 	readOnly := agentselect.BackendSupportsReadOnly(backendCfg)
+	agentConfig := workflow.Config.Agent
 	reviewText, err := r.generateTextTurn(reviewCtx, backend, AgentTurnRequest{
 		Workspace:       snapshotDir,
 		TempDir:         os.TempDir(),
@@ -144,7 +145,7 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 		ServiceTier:     serviceTier,
 		ReasoningEffort: effort,
 		ReadOnly:        readOnly,
-		MaxTurns:        1,
+		MaxTurns:        agentConfig.MaxTurns,
 		TurnTimeout:     reviewTimeout,
 		MaxDuration:     reviewTimeout,
 	}, req.Execution, backendCfg.Kind, requestReviewMaxDiffBytes, nil)
@@ -287,8 +288,9 @@ func buildInSessionReviewPrompt(identifier, title, description, summary, focus, 
 }
 
 const (
-	runRemoteCheckToolName    = "run_remote_check"
-	runRemoteCheckDefaultTime = 20 * time.Minute
+	runRemoteCheckToolName       = "run_remote_check"
+	runRemoteCheckDefaultTime    = 20 * time.Minute
+	remoteCheckHeartbeatInterval = 15 * time.Second
 )
 
 var scratchRefUnsafe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
@@ -388,7 +390,9 @@ func (r *Runner) handleRunRemoteCheck(ctx context.Context, req *RunRequest, call
 		RequiredArch:       args.RequiredArch,
 		RequiredGoVersion:  args.RequiredGoVersion,
 		AllowReceiptReuse:  !snap.Dirty && args.RequiredOS != "" && args.RequiredArch != "",
-	}, remotecheck.SubmitOptions{})
+	}, remotecheck.SubmitOptions{
+		OnPoll: r.remoteCheckPollHeartbeat(checkCtx, cancel, req, nativeRuntimePhase(*req)),
+	})
 	if err != nil {
 		return AgentToolResult{Content: fmt.Sprintf("remote check job failed: %v", err), Success: false}, nil
 	}
@@ -413,7 +417,41 @@ func (r *Runner) handleRunRemoteCheck(ctx context.Context, req *RunRequest, call
 	return AgentToolResult{Content: string(encoded), Success: true}, nil
 }
 
-func (r *Runner) runRemoteValidationCommand(ctx context.Context, info workspace.Info, issue workspace.Issue, command string) (gate.CommandResult, error) {
+func (r *Runner) remoteCheckPollHeartbeat(ctx context.Context, cancel context.CancelFunc, req *RunRequest, phase string) func(context.Context, tracker.RemoteCheckJob) {
+	if req == nil || req.Execution == nil {
+		return nil
+	}
+	runtime, ok := req.Execution.(RuntimeExecution)
+	if !ok {
+		return nil
+	}
+	emit := func(obsCtx context.Context, at time.Time) {
+		if err := runtime.ObserveRuntime(obsCtx, tracker.NativeRuntimeObservation{
+			LocalAttemptID: req.WorkAttemptID,
+			Generation:     req.Generation,
+			Phase:          phase,
+			HeartbeatAt:    at,
+		}); errors.Is(err, ErrExecutionAuthorityUnavailable) && cancel != nil {
+			cancel()
+		}
+	}
+	nowFn := r.now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	lastBeat := nowFn()
+	emit(ctx, lastBeat)
+	return func(pollCtx context.Context, _ tracker.RemoteCheckJob) {
+		now := nowFn()
+		if now.Sub(lastBeat) < remoteCheckHeartbeatInterval {
+			return
+		}
+		lastBeat = now
+		emit(pollCtx, now)
+	}
+}
+
+func (r *Runner) runRemoteValidationCommand(ctx context.Context, req *RunRequest, info workspace.Info, issue workspace.Issue, command string) (gate.CommandResult, error) {
 	head := strings.TrimSpace(issue.PullRequestHeadSHA)
 	if head == "" {
 		return gate.CommandResult{}, errors.New("remote validation gate requires a head SHA")
@@ -450,7 +488,9 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, info workspace.
 		Command:            command,
 		RequiredCapability: "gate",
 		AllowReceiptReuse:  true,
-	}, remotecheck.SubmitOptions{})
+	}, remotecheck.SubmitOptions{
+		OnPoll: r.remoteCheckPollHeartbeat(checkCtx, cancel, req, "validation"),
+	})
 	if err != nil {
 		return gate.CommandResult{}, fmt.Errorf("remote validation gate: %w", err)
 	}

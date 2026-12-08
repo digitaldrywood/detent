@@ -48,9 +48,11 @@ func TestRetentionWorkspaceSetupRemoval(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		separateRunner bool
+		livePIDs       bool
 	}{
-		{name: "refuses pending setup without registry owner", separateRunner: true},
-		{name: "removes expired workspace with owned daemon and clears setup marker", separateRunner: false},
+		{name: "preserves workspace while live process is reported", separateRunner: true, livePIDs: true},
+		{name: "removes dead workspace with stale pending setup marker without registry owner", separateRunner: true, livePIDs: false},
+		{name: "removes expired workspace with owned daemon and clears setup marker", separateRunner: false, livePIDs: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			daemon := newHookDaemonFixture(t)
@@ -113,7 +115,11 @@ func TestRetentionWorkspaceSetupRemoval(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+				if tc.livePIDs {
+					restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return []int{id.PID}, nil }
+				} else {
+					restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+				}
 				sweeper = restarted
 				t.Cleanup(func() {
 					_ = backend.uses.Stop(context.Background(), info.Path)
@@ -128,36 +134,35 @@ func TestRetentionWorkspaceSetupRemoval(t *testing.T) {
 				},
 			}
 			totals, err := sweeper.SweepRetention(ctx, request)
-			if tc.separateRunner {
-				if !errors.Is(err, ErrWorkspacePreserved) {
-					t.Fatalf("sweep without registry owner error = %v, want ErrWorkspacePreserved", err)
-				}
+			if err != nil {
+				t.Fatalf("SweepRetention() error = %v", err)
+			}
+			if tc.livePIDs {
 				if totals.Workspaces.Count != 0 {
 					t.Fatalf("totals = %+v, want 0 removed", totals)
 				}
 				if _, statErr := os.Stat(info.Path); statErr != nil {
-					t.Fatalf("preserved workspace missing: %v", statErr)
+					t.Fatalf("live workspace missing: %v", statErr)
 				}
 				if alive, aliveErr := procgroup.Alive(id); aliveErr != nil || !alive {
-					t.Fatalf("unowned daemon stopped on refused sweep: alive=%t err=%v", alive, aliveErr)
+					t.Fatalf("live daemon stopped on skipped sweep: alive=%t err=%v", alive, aliveErr)
 				}
 				if alive, aliveErr := procgroup.Alive(siblingID); aliveErr != nil || !alive {
-					t.Fatalf("sibling daemon stopped on refused sweep: alive=%t err=%v", alive, aliveErr)
+					t.Fatalf("sibling daemon stopped on skipped sweep: alive=%t err=%v", alive, aliveErr)
 				}
 				return
 			}
 
-			if err != nil {
-				t.Fatalf("sweep with owned daemon error = %v", err)
-			}
 			if totals.Workspaces.Count != 1 {
 				t.Fatalf("totals = %+v, want 1 removed", totals)
 			}
 			if _, statErr := os.Stat(info.Path); !errors.Is(statErr, fs.ErrNotExist) {
 				t.Fatalf("expired workspace still present: %v", statErr)
 			}
-			if alive, aliveErr := procgroup.Alive(id); aliveErr != nil || alive {
-				t.Fatalf("owned daemon survived retention removal: alive=%t err=%v", alive, aliveErr)
+			if !tc.separateRunner {
+				if alive, aliveErr := procgroup.Alive(id); aliveErr != nil || alive {
+					t.Fatalf("owned daemon survived retention removal: alive=%t err=%v", alive, aliveErr)
+				}
 			}
 			if alive, aliveErr := procgroup.Alive(siblingID); aliveErr != nil || !alive {
 				t.Fatalf("sibling daemon stopped during retention removal: alive=%t err=%v", alive, aliveErr)

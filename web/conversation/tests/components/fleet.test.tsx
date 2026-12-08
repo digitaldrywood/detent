@@ -869,7 +869,7 @@ describe("shared host capacity", () => {
     expect(host.querySelectorAll('[data-slot-state="unavailable"]')).toHaveLength(0);
   });
 
-  it("renders one full-width row per host, deduplicates backend aliases, and shows signed-in account labels", () => {
+  it("renders dynamic provider columns per host, deduplicates backend aliases, and shows stacked bars with hover details", async () => {
     const now = Date.parse("2026-10-15T12:00:00Z");
     const observed = new Date(now - 30_000).toISOString();
     const reset = new Date(now + 3_600_000).toISOString();
@@ -879,7 +879,7 @@ describe("shared host capacity", () => {
         {
           ...FLEET.runners[0]!.provider_capacity[0]!,
           provider: "anthropic",
-          backend: "claude-design",
+          backend: "claude-alt",
           account_alias: "default",
           account_label: "owner@example.com",
           billing: "subscription" as const,
@@ -901,24 +901,60 @@ describe("shared host capacity", () => {
           account_alias: "default",
           account_label: "builder@example.com",
           billing: "subscription" as const,
-          usage_windows: [{ kind: "five_hour", percent_used: 50, observed_at: observed, reset_at: reset }],
+          usage_windows: [{ kind: "five_hour", percent_used: 70, observed_at: observed, reset_at: reset }],
         },
       ],
     };
-    render(<CapacityPanel runners={[runner]} onOpen={vi.fn()} now={now} />);
+    const siblingHost = {
+      ...active,
+      id: "runner_other_host",
+      machine_id: "machine_other_host",
+      display_name: "Other host",
+      provider_capacity: [
+        {
+          ...FLEET.runners[0]!.provider_capacity[0]!,
+          provider: "openai",
+          backend: "codex",
+          account_alias: "default",
+          account_label: "second@example.com",
+          billing: "subscription" as const,
+          usage_windows: [{ kind: "weekly", percent_used: 90, observed_at: observed, reset_at: reset }],
+        },
+      ],
+    };
+    render(<CapacityPanel runners={[runner, siblingHost]} onOpen={vi.fn()} now={now} />);
     const table = screen.getByRole("table");
     expect(table.className).toContain("w-full");
-    expect(screen.getAllByTestId("runner-capacity")).toHaveLength(1);
-    const items = screen.getAllByTestId("provider-capacity-item");
-    expect(items).toHaveLength(2);
-    expect(within(items[0]!).getByText("claude")).toBeTruthy();
-    expect(within(items[0]!).queryByText("claude-design")).toBeNull();
-    expect(within(items[0]!).getByLabelText("claude · Subscription · owner@example.com · Alias: claude-design")).toBeTruthy();
-    expect(within(items[0]!).getByLabelText("Signed in as owner@example.com")).toBeTruthy();
-    expect(within(items[0]!).getByText("20%")).toBeTruthy();
-    expect(within(items[0]!).getByText("35%")).toBeTruthy();
-    expect(within(items[1]!).getByText("codex")).toBeTruthy();
-    expect(within(items[1]!).getByLabelText("Signed in as builder@example.com")).toBeTruthy();
+    expect(screen.getByRole("columnheader", { name: "claude" })).toBeTruthy();
+    expect(screen.getByRole("columnheader", { name: "codex" })).toBeTruthy();
+    expect(screen.queryByRole("columnheader", { name: "claude-alt" })).toBeNull();
+    const rows = screen.getAllByTestId("runner-capacity");
+    expect(rows).toHaveLength(2);
+
+    const firstRowItems = within(rows[0]!).getAllByTestId("provider-capacity-item");
+    expect(firstRowItems).toHaveLength(2);
+    expect(firstRowItems[0]!.getAttribute("aria-label")).toBe("claude · Subscription · owner@example.com · Alias: claude-alt");
+    expect(within(firstRowItems[0]!).getByText("5h")).toBeTruthy();
+    expect(within(firstRowItems[0]!).getByText("20%")).toBeTruthy();
+    expect(within(firstRowItems[0]!).getByText("Wk")).toBeTruthy();
+    expect(within(firstRowItems[0]!).getByText("35%")).toBeTruthy();
+    expect(within(firstRowItems[0]!).getAllByRole("meter").map((m) => m.getAttribute("data-usage-tone"))).toEqual(["green", "green"]);
+
+    expect(firstRowItems[1]!.getAttribute("aria-label")).toBe("codex · Subscription · builder@example.com");
+    expect(within(firstRowItems[1]!).getByRole("meter").getAttribute("data-usage-tone")).toBe("yellow");
+
+    const secondRowCells = within(rows[1]!).getAllByRole("cell");
+    expect(within(secondRowCells[2]!).getByLabelText("Not configured")).toBeTruthy();
+    const secondRowItems = within(rows[1]!).getAllByTestId("provider-capacity-item");
+    expect(secondRowItems).toHaveLength(1);
+    expect(within(secondRowItems[0]!).getByRole("meter").getAttribute("data-usage-tone")).toBe("red");
+
+    fireEvent.focus(firstRowItems[0]!);
+    const popup = await screen.findByText("owner@example.com");
+    expect(popup).toBeTruthy();
+    expect(screen.getByText("Alias: claude-alt")).toBeTruthy();
+    expect(screen.getByText(/20% used/)).toBeTruthy();
+    expect(screen.getByText(/35% used/)).toBeTruthy();
   });
 
   it.each([
@@ -959,10 +995,12 @@ describe("shared host capacity", () => {
     const cells = within(row).getAllByRole("cell");
     const runnerCell = cells[0]!;
     const providersCell = cells[2]!;
+    expect(screen.getByRole("columnheader", { name: "codex" })).toBeTruthy();
+    expect(screen.queryByRole("columnheader", { name: "claude_code" })).toBeNull();
     expect(within(runnerCell).getAllByText("CI checks only")).toHaveLength(1);
     expect(within(providersCell).queryByText("CI checks only")).toBeNull();
     expect(within(providersCell).getAllByTestId("provider-capacity-item")).toHaveLength(1);
-    expect(within(providersCell).getByText("codex")).toBeTruthy();
+    expect(within(providersCell).getByLabelText("codex · Billing unknown")).toBeTruthy();
     expect(within(providersCell).queryByText("claude_code")).toBeNull();
   });
 });

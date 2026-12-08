@@ -40,6 +40,7 @@ const MaxRunnerProjectList = 2000
 const MaxRunnerProjectRanks = 100
 const MaxProjectDiagnosticAttempts = 256
 const MaxRunnerHostPruneBatch = 5000
+const MaxHostValidationSessionPruneBatch = 200
 const MaxProjectSkills = 2000
 
 type Enrollment struct {
@@ -426,6 +427,7 @@ type Writer interface {
 	AppendRunnerHostMetricSegments(context.Context, string, []hostmetrics.Summary, time.Time) ([]hostmetrics.Acknowledgment, error)
 	ReplaceRunnerAdmissionObservation(context.Context, string, tracker.ProjectID, tracker.NativeAdmissionObservation) error
 	PruneRunnerHostMetrics(context.Context, time.Time, int) error
+	PruneHostValidationSessions(context.Context, time.Time, int) (int, error)
 	RunnerProviderReportsMatch(context.Context, string, []providercapacity.Report) (bool, error)
 	ReplaceRunnerProviderReports(context.Context, string, []providercapacity.Report) error
 	LockRunnerProviderAccount(context.Context, ProviderAccountKey, time.Time) (ProviderAccountCapacity, error)

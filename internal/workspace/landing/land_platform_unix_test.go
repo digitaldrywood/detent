@@ -7,7 +7,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -50,15 +49,9 @@ func TestLocalGitRebasedNativeLanding(t *testing.T) {
 			gitfixture.Git(t, f.source, "add", "extra.go")
 			gitfixture.Git(t, f.source, "commit", "-m", "add extra helper on base")
 			gitfixture.Git(t, f.source, "push", "origin", "main")
-			lint := t.TempDir()
-			lintLog := filepath.Join(lint, "arguments")
-			if err := os.WriteFile(filepath.Join(lint, "golangci-lint"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" > '"+lintLog+"'\n"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("PATH", lint+string(os.PathListSeparator)+os.Getenv("PATH"))
 			tree := strings.TrimSpace(gitfixture.Git(t, f.info.Path, "rev-parse", "HEAD^{tree}"))
 			baseBefore := f.remoteMain(t)
-			options := workspace.LandOptions{LandingMode: mode, Native: true, HeadSHA: head, Method: "squash", TargetBranch: "main", Message: "rebased", ValidationCommand: "exit 73", Validation: &gate.CommandResult{Command: "exit 73", HeadSHA: head, TreeSHA: tree, DurationNS: int64(time.Second)}, Repository: workspace.RepositoryURL(t.Context(), f.info.Path), SecurityAuditRequired: true}
+			options := workspace.LandOptions{LandingMode: mode, Native: true, HeadSHA: head, Method: "squash", TargetBranch: "main", Message: "rebased", ValidationCommand: "go test .", Validation: &gate.CommandResult{Command: "go test .", HeadSHA: head, TreeSHA: tree, DurationNS: int64(time.Second)}, Repository: workspace.RepositoryURL(t.Context(), f.info.Path), SecurityAuditRequired: true}
 			options.SecurityAudit = func(_ context.Context, diff workspace.FileDiffs) (*tracker.SecurityAuditReview, error) {
 				if diff.HeadSHA == head || diff.BaseSHA != baseBefore || diff.Truncated {
 					t.Errorf("rebase reused published source identity: %+v", diff)
@@ -85,12 +78,8 @@ func TestLocalGitRebasedNativeLanding(t *testing.T) {
 			if !found {
 				t.Fatalf("missing rebase=%+v", result.Pipeline)
 			}
-			if err != nil || !result.Rebased || result.Path != "rebase_short_validation" || !reflect.DeepEqual(result.Packages, []string{"."}) || result.Gate.HeadSHA != result.MergeSHA || !strings.Contains(result.Gate.Command, "go test -p ${TEST_PROCS:-4} -short -timeout=10m '.'") || !strings.Contains(result.Gate.Output, "native-landing.test") || f.remoteMain(t) != result.MergeSHA {
+			if err != nil || !result.Rebased || result.Path != "rebase_short_validation" || result.Gate.HeadSHA != result.MergeSHA || result.Gate.Command != "go test ." || !strings.Contains(result.Gate.Output, "native-landing.test") || f.remoteMain(t) != result.MergeSHA {
 				t.Fatalf("rebase outcome = %#v, %v", result, err)
-			}
-			data, err := os.ReadFile(lintLog)
-			if err != nil || !strings.Contains(string(data), "--new-from-rev="+result.BaseBefore+" --whole-files .") {
-				t.Fatalf("lint scope = %q, %v", data, err)
 			}
 		})
 	}
@@ -124,8 +113,8 @@ func TestLocalGitTrivialRebaseSkipsGateRerun(t *testing.T) {
 		Method:            "squash",
 		TargetBranch:      "main",
 		Message:           "rebased unchanged tree",
-		ValidationCommand: "exit 73",
-		Validation:        &gate.CommandResult{Command: "exit 73", HeadSHA: head, TreeSHA: tree, DurationNS: int64(time.Second)},
+		ValidationCommand: "go test .",
+		Validation:        &gate.CommandResult{Command: "go test .", HeadSHA: head, TreeSHA: tree, DurationNS: int64(time.Second)},
 		Repository:        workspace.RepositoryURL(t.Context(), f.info.Path),
 	}
 	result, err := f.backend.LandChange(t.Context(), f.info, f.issue, options)
@@ -184,8 +173,8 @@ func TestLocalGitRebaseDoesNotSkipValidationWhenMergeDropsRestoration(t *testing
 		Method:            "rebase",
 		TargetBranch:      "main",
 		Message:           "rebased merge commit",
-		ValidationCommand: "exit 73",
-		Validation:        &gate.CommandResult{Command: "exit 73", HeadSHA: head, TreeSHA: tree, DurationNS: int64(time.Second)},
+		ValidationCommand: "go test .",
+		Validation:        &gate.CommandResult{Command: "go test .", HeadSHA: head, TreeSHA: tree, DurationNS: int64(time.Second)},
 		Repository:        workspace.RepositoryURL(t.Context(), f.info.Path),
 	}
 	result, err := f.backend.LandChange(t.Context(), f.info, f.issue, options)

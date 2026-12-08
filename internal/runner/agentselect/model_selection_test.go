@@ -668,3 +668,132 @@ func (r testRouter) HasRole(role string) bool { return normalizeRole(role) == ro
 func (r testRouter) RouteForRole(connector.Issue, selector.Context, string) (RouteSelection, error) {
 	return r.defaultSel, nil
 }
+
+type roleMapRouter struct {
+	routes map[string]RouteSelection
+}
+
+func (r roleMapRouter) HasRole(role string) bool {
+	_, ok := r.routes[normalizeRole(role)]
+	return ok
+}
+
+func (r roleMapRouter) RouteForRole(_ connector.Issue, _ selector.Context, role string) (RouteSelection, error) {
+	if sel, ok := r.routes[normalizeRole(role)]; ok {
+		return sel, nil
+	}
+	if sel, ok := r.routes[roleCode]; ok {
+		return sel, nil
+	}
+	return RouteSelection{}, ErrMissingAgentRoutes
+}
+
+func TestSelectReadOnlyFallbackRoutePrecedence(t *testing.T) {
+	t.Parallel()
+
+	backends := map[string]string{
+		"claude":      "claude-backend",
+		"antigravity": "agy-backend",
+		"codex":       "codex-backend",
+	}
+	configs := map[string]config.AgentBackend{
+		"claude":      {ID: "claude", Kind: config.AgentBackendClaudeCode},
+		"antigravity": {ID: "antigravity", Kind: config.AgentBackendAntigravity},
+		"codex":       {ID: "codex", Kind: config.AgentBackendCodex},
+	}
+	order := []string{"claude", "antigravity", "codex"}
+
+	for _, tt := range []struct {
+		name        string
+		role        string
+		routes      map[string]RouteSelection
+		stages      map[string]config.ModelSelectionStage
+		wantBackend string
+		wantModel   string
+	}{
+		{
+			name: "explicit plan route beats declaration order",
+			role: rolePlan,
+			routes: map[string]RouteSelection{
+				roleCode: {BackendID: "antigravity", Model: "gemini-4", RouteName: "code"},
+				rolePlan: {BackendID: "codex", Model: "gpt-5-plan", RouteName: "plan"},
+			},
+			stages: map[string]config.ModelSelectionStage{
+				rolePlan: {Backend: new("antigravity")},
+			},
+			wantBackend: "codex",
+			wantModel:   "gpt-5-plan",
+		},
+		{
+			name: "explicit routine route beats declaration order when target role has no read-only route",
+			role: rolePlan,
+			routes: map[string]RouteSelection{
+				roleCode:    {BackendID: "antigravity", RouteName: "code"},
+				roleRoutine: {BackendID: "codex", Model: "gpt-5-routine", RouteName: "routine"},
+			},
+			stages: map[string]config.ModelSelectionStage{
+				roleCode: {Backend: new("antigravity")},
+			},
+			wantBackend: "codex",
+			wantModel:   "gpt-5-routine",
+		},
+		{
+			name: "non-read-only explicit plan route is skipped in favor of routine route",
+			role: rolePlan,
+			routes: map[string]RouteSelection{
+				roleCode:    {BackendID: "antigravity", RouteName: "code"},
+				rolePlan:    {BackendID: "antigravity", RouteName: "plan"},
+				roleRoutine: {BackendID: "codex", Model: "gpt-5-routine", RouteName: "routine"},
+			},
+			wantBackend: "codex",
+			wantModel:   "gpt-5-routine",
+		},
+		{
+			name: "no explicit read-only route falls back to declaration order",
+			role: rolePlan,
+			routes: map[string]RouteSelection{
+				roleCode: {BackendID: "antigravity", RouteName: "code"},
+				rolePlan: {BackendID: "antigravity", RouteName: "plan"},
+			},
+			wantBackend: "claude",
+			wantModel:   "",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			selection := config.ModelSelection{}
+			if len(tt.stages) > 0 {
+				selection.Enabled = new(true)
+				selection.Stages = tt.stages
+			}
+			set := BackendSet[string]{
+				Backends:       backends,
+				BackendConfigs: configs,
+				BackendOrder:   order,
+				Router:         roleMapRouter{routes: tt.routes},
+				ModelSelection: selection,
+			}
+
+			gotSel, gotBackend, gotCfg := selectReadOnlyFallback(
+				set,
+				connector.Issue{State: "Rework"},
+				selector.Context{},
+				tt.role,
+				RouteSelection{BackendID: "antigravity"},
+				backends["antigravity"],
+				configs["antigravity"],
+			)
+			if gotSel.BackendID != tt.wantBackend || gotBackend != backends[tt.wantBackend] || gotCfg.ID != tt.wantBackend || gotSel.Model != tt.wantModel {
+				t.Fatalf("selectReadOnlyFallback() = sel %+v backend %q cfg %q, want backend %q model %q", gotSel, gotBackend, gotCfg.ID, tt.wantBackend, tt.wantModel)
+			}
+
+			_, roSel, roBackend, roCfg, err := SelectReadOnlyBackend(set, connector.Issue{State: "Rework"}, selector.Context{}, tt.role)
+			if err != nil {
+				t.Fatalf("SelectReadOnlyBackend() error = %v", err)
+			}
+			if roSel.BackendID != tt.wantBackend || roBackend != backends[tt.wantBackend] || roCfg.ID != tt.wantBackend || roSel.Model != tt.wantModel {
+				t.Fatalf("SelectReadOnlyBackend() = sel %+v backend %q cfg %q, want backend %q model %q", roSel, roBackend, roCfg.ID, tt.wantBackend, tt.wantModel)
+			}
+		})
+	}
+}

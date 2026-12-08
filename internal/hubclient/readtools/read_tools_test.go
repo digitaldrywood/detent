@@ -295,8 +295,8 @@ func runNativeExecutionReadToolsKeepHostAuthority(t *testing.T, factories scenar
 		t.Fatal("native execution omitted its read tools")
 	}
 	tools, handler := source.AgentTools()
-	if len(tools) != 14 {
-		t.Fatalf("native tools = %d, want 14", len(tools))
+	if len(tools) != 15 {
+		t.Fatalf("native tools = %d, want 15", len(tools))
 	}
 	diagnosticArgs, err := json.Marshal(map[string]any{"project_id": h.Project, "runner_id": file.Identity.RunnerID, "issue_id": issue.ID})
 	if err != nil {

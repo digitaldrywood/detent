@@ -22,6 +22,7 @@ import (
 )
 
 func TestArtifactReferencesAreImmutableAndTenantScoped(t *testing.T) {
+	t.Parallel()
 	repository, _ := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
 	organizations := make([]tracker.OrganizationID, 2)
@@ -106,6 +107,7 @@ func TestArtifactReferencesAreImmutableAndTenantScoped(t *testing.T) {
 }
 
 func TestViewedFilesUseTypedTenantRecords(t *testing.T) {
+	t.Parallel()
 	repository, _ := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	organizations := []tracker.OrganizationID{"org_first", "org_second"}
 	for _, organization := range organizations {
@@ -149,6 +151,7 @@ func TestViewedFilesUseTypedTenantRecords(t *testing.T) {
 }
 
 func TestHostedArtifactUsageEnforcesTenantIsolation(t *testing.T) {
+	t.Parallel()
 	db := pgstoretest.Template.Database(t)
 	pgstoretest.SeedCore(t, db)
 	organizations := []string{"org_first", "org_second"}
@@ -243,6 +246,7 @@ func TestHostedArtifactUsageEnforcesTenantIsolation(t *testing.T) {
 }
 
 func TestHostedArtifactPublisherLookupScopesService(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	pgstoretest.SeedCore(t, admin)
 	for _, organization := range []string{"org_first", "org_second"} {

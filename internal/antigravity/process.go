@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
@@ -60,6 +62,16 @@ func (b *AgentBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest,
 	if err != nil {
 		return result, err
 	}
+	attachmentDir, imagePaths, err := writeAttachmentImages(req.TempDir, runner.AttachmentImages(req.Attachments))
+	if err != nil {
+		return result, &infrastructureError{err: err, startup: true}
+	}
+	if attachmentDir != "" {
+		defer func() {
+			turnErr = errors.Join(turnErr, os.RemoveAll(attachmentDir))
+		}()
+		args = append(args[:len(args)-1], "--add-dir", attachmentDir, args[len(args)-1])
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := b.options.CommandFactory(ctx, args)
@@ -68,8 +80,8 @@ func (b *AgentBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest,
 	}
 	cmd.Dir = req.Workspace
 	procgroup.SetEnvironment(cmd, req.Environment)
-	if b.options.Home != "" {
-		procgroup.SetEnvironment(cmd, procgroup.Environment{Variables: map[string]string{"HOME": b.options.Home}})
+	if err := b.applyHomeEnvironment(cmd); err != nil {
+		return result, &infrastructureError{err: err, startup: true}
 	}
 	procgroup.SetTempDir(cmd, req.TempDir)
 
@@ -175,7 +187,7 @@ func (b *AgentBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest,
 	}
 
 	writeStarted = true
-	go func() { writeDone <- writePrompt(input, req) }()
+	go func() { writeDone <- writePrompt(input, req, imagePaths) }()
 	state = &turnState{req: req, emit: emit, lifetime: lifetime, provider: b.provider(req), effort: b.effort(req)}
 	err = b.exchange(ctx, records, writeDone, state)
 	result = state.result()
@@ -185,10 +197,20 @@ func (b *AgentBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest,
 	return result, err
 }
 
-func writePrompt(input *os.File, req runner.AgentTurnRequest) error {
+func writePrompt(input *os.File, req runner.AgentTurnRequest, imagePaths []string) error {
 	prompt := req.Prompt
 	if req.ToolInstructions != "" {
 		prompt += "\n\n" + req.ToolInstructions
+	}
+	if len(imagePaths) > 0 {
+		var b strings.Builder
+		b.WriteString(prompt)
+		b.WriteString("\n\nAttached image files (inspect directly with read_file):")
+		for _, path := range imagePaths {
+			b.WriteString("\n- ")
+			b.WriteString(path)
+		}
+		prompt = b.String()
 	}
 	record := map[string]any{"event": "user", "message": map[string]string{"role": "user", "content": prompt}}
 	if err := json.NewEncoder(input).Encode(record); err != nil {
@@ -198,6 +220,77 @@ func writePrompt(input *os.File, req runner.AgentTurnRequest) error {
 		return &infrastructureError{err: fmt.Errorf("close Antigravity prompt: %w", err), startup: true}
 	}
 	return nil
+}
+
+func writeAttachmentImages(tempDir string, images []runner.AgentAttachment) (string, []string, error) {
+	if len(images) == 0 {
+		return "", nil, nil
+	}
+	if tempDir == "" {
+		return "", nil, errors.New("antigravity image attachments require a worker scratch directory")
+	}
+	directory, err := os.MkdirTemp(tempDir, "antigravity-attachments-")
+	if err != nil {
+		return "", nil, fmt.Errorf("create Antigravity attachment directory: %w", err)
+	}
+	paths := make([]string, 0, len(images))
+	for index, image := range images {
+		name := sanitizeAttachmentFileName(image)
+		path := filepath.Join(directory, fmt.Sprintf("%02d-%s", index+1, name))
+		relative, relErr := filepath.Rel(directory, path)
+		if relErr != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || strings.ContainsRune(relative, filepath.Separator) {
+			return "", nil, errors.Join(fmt.Errorf("invalid attachment file name %q", image.Name), os.RemoveAll(directory))
+		}
+		if err := os.WriteFile(path, image.Content, 0o600); err != nil {
+			return "", nil, errors.Join(fmt.Errorf("write Antigravity image attachment: %w", err), os.RemoveAll(directory))
+		}
+		paths = append(paths, path)
+	}
+	return directory, paths, nil
+}
+
+func sanitizeAttachmentFileName(attachment runner.AgentAttachment) string {
+	base := filepath.Base(strings.TrimSpace(attachment.Name))
+	var b strings.Builder
+	for _, r := range base {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	name := strings.Trim(b.String(), "._")
+	if name == "" {
+		name = "image"
+	}
+	ext := filepath.Ext(name)
+	if ext == "" {
+		switch attachment.MIME {
+		case "image/jpeg":
+			ext = ".jpg"
+		case "image/webp":
+			ext = ".webp"
+		case "image/gif":
+			ext = ".gif"
+		default:
+			ext = ".png"
+		}
+		name += ext
+	}
+	const maxNameBytes = 128
+	if len(name) > maxNameBytes {
+		stem := strings.TrimSuffix(name, ext)
+		if len(ext) > 16 {
+			ext = ""
+		}
+		keep := max(maxNameBytes-len(ext), 1)
+		if len(stem) > keep {
+			stem = stem[:keep]
+		}
+		name = stem + ext
+	}
+	return name
 }
 
 func closePipe(file *os.File, result *error) {

@@ -14,7 +14,6 @@ import (
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
-	orchstaleness "github.com/digitaldrywood/detent/internal/orchestrator/staleness"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/provenance"
@@ -115,8 +114,6 @@ type State struct {
 	BudgetRefusals            map[string]BudgetRefusal
 	PriorAttempts             map[string]runpkg.PriorAttempt
 	DispatchRecoveries        map[string]DispatchRecovery
-	StalenessWarnings         map[string]StalenessWarning
-	stalenessReminders        map[string]time.Time
 	TrackerUnavailable        *TrackerCondition
 	trackerEvidence           map[string]trackerAvailabilityEvidence
 	deferredCompletions       map[string]deferredCompletion
@@ -142,8 +139,6 @@ type State struct {
 
 	workspaceCleanupInventoryCursor string
 }
-
-type StalenessWarning = orchstaleness.Warning
 
 func (s State) UnsettledWork() int {
 	ids := make(map[string]struct{}, len(s.Running)+len(s.Claimed)+len(s.deferredCompletions)+len(s.pendingClaimReleases))
@@ -418,8 +413,6 @@ func newState(cfg Config) State {
 		PriorAttempts:            map[string]runpkg.PriorAttempt{},
 
 		DispatchRecoveries:       map[string]DispatchRecovery{},
-		StalenessWarnings:        map[string]StalenessWarning{},
-		stalenessReminders:       map[string]time.Time{},
 		trackerEvidence:          map[string]trackerAvailabilityEvidence{},
 		deferredCompletions:      map[string]deferredCompletion{},
 		pendingClaimReleases:     map[string]pendingClaimRelease{},
@@ -523,8 +516,6 @@ func (s State) clone() State {
 		PriorAttempts:           clonePriorAttempts(s.PriorAttempts),
 
 		DispatchRecoveries:        cloneDispatchRecoveries(s.DispatchRecoveries),
-		StalenessWarnings:         maps.Clone(s.StalenessWarnings),
-		stalenessReminders:        maps.Clone(s.stalenessReminders),
 		TrackerUnavailable:        cloneTrackerCondition(s.TrackerUnavailable),
 		trackerEvidence:           maps.Clone(s.trackerEvidence),
 		deferredCompletions:       cloneDeferredCompletions(s.deferredCompletions),

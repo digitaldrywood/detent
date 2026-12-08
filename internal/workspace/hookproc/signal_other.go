@@ -3,3 +3,5 @@
 package hookproc
 
 type hookProcessInstances struct{}
+
+func (*hookProcessInstances) close() {}

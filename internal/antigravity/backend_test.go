@@ -65,6 +65,7 @@ func TestRunTurnStream(t *testing.T) {
 		capacity  bool
 	}{
 		{mode: "success"},
+		{mode: "image_attachment"},
 		{mode: "tools"},
 		{mode: "tools_image"},
 		{mode: "tools_image_invalid"},
@@ -98,6 +99,11 @@ func TestRunTurnStream(t *testing.T) {
 			defer cancel()
 			req := runner.AgentTurnRequest{Workspace: dir, TempDir: dir, Model: "fixture-model", Prompt: "hello\u2028world", ToolInstructions: "use tools", MaxTurns: 3, Environment: procgroup.Environment{Variables: map[string]string{"DETENT_ANTIGRAVITY_MARKER": "propagated"}}}
 			switch test.mode {
+			case "image_attachment":
+				req.Attachments = []runner.AgentAttachment{
+					{Name: "screen.png", MIME: "image/png", Content: []byte("png-bytes")},
+					{Name: "../photo.jpg", MIME: "image/jpeg", Content: []byte("jpg-bytes")},
+				}
 			case "turn_limit":
 				req.MaxTurns = 1
 			case "max_duration":
@@ -158,6 +164,9 @@ func TestRunTurnStream(t *testing.T) {
 			})
 			if leftovers, globErr := filepath.Glob(filepath.Join(dir, "antigravity-tools-*")); globErr != nil || len(leftovers) != 0 {
 				t.Fatalf("tool directories left behind: %v %v", leftovers, globErr)
+			}
+			if leftovers, globErr := filepath.Glob(filepath.Join(dir, "antigravity-attachments-*")); globErr != nil || len(leftovers) != 0 {
+				t.Fatalf("attachment directories left behind: %v %v", leftovers, globErr)
 			}
 			if command == nil || command.ProcessState == nil {
 				t.Fatalf("process was not waited: %#v", command)
@@ -289,7 +298,15 @@ func TestAntigravityProcess(t *testing.T) {
 			Content string `json:"content"`
 		} `json:"message"`
 	}
-	if err := json.Unmarshal(scanner.Bytes(), &input); err != nil || input.Event != "user" || input.Message.Content != "hello\u2028world\n\nuse tools" {
+	if err := json.Unmarshal(scanner.Bytes(), &input); err != nil || input.Event != "user" {
+		os.Exit(5)
+	}
+	if mode == "image_attachment" {
+		if !strings.HasPrefix(input.Message.Content, "hello\u2028world\n\nuse tools\n\nAttached image files (inspect directly with read_file):\n- ") {
+			fmt.Fprintf(os.Stderr, "unexpected attachment prompt: %q\n", input.Message.Content)
+			os.Exit(5)
+		}
+	} else if input.Message.Content != "hello\u2028world\n\nuse tools" {
 		os.Exit(5)
 	}
 	if scanner.Scan() {
@@ -309,7 +326,22 @@ func TestAntigravityProcess(t *testing.T) {
 	if index := slices.Index(os.Args, "--add-dir"); index >= 0 && index+1 < len(os.Args) {
 		toolDirectory = os.Args[index+1]
 	}
-	if (mode == "tools" || mode == "tools_image" || mode == "tools_image_invalid") != (toolDirectory != "") {
+	if mode == "image_attachment" {
+		if toolDirectory == "" {
+			fmt.Fprintln(os.Stderr, "fixture missing attachment --add-dir")
+			os.Exit(9)
+		}
+		first, err := os.ReadFile(filepath.Join(toolDirectory, "01-screen.png"))
+		if err != nil || string(first) != "png-bytes" {
+			fmt.Fprintf(os.Stderr, "fixture first image mismatch: %q %v\n", string(first), err)
+			os.Exit(9)
+		}
+		second, err := os.ReadFile(filepath.Join(toolDirectory, "02-photo.jpg"))
+		if err != nil || string(second) != "jpg-bytes" {
+			fmt.Fprintf(os.Stderr, "fixture second image mismatch: %q %v\n", string(second), err)
+			os.Exit(9)
+		}
+	} else if (mode == "tools" || mode == "tools_image" || mode == "tools_image_invalid") != (toolDirectory != "") {
 		fmt.Fprintln(os.Stderr, "fixture tool directory does not match the mode")
 		os.Exit(9)
 	}
@@ -507,7 +539,6 @@ func TestRestrictedRequestsNeverLaunchAntigravity(t *testing.T) {
 		{name: "resume thread", req: runner.AgentTurnRequest{Resume: runner.AgentResume{ThreadID: "thread"}}, want: runner.ErrAgentResumeUnsupported},
 		{name: "dynamic tools", req: runner.AgentTurnRequest{SupplementalTools: true}},
 		{name: "subscription auth", req: runner.AgentTurnRequest{RequireSubscriptionAuth: true}, want: runner.ErrSubscriptionAuthRequired},
-		{name: "image attachment", req: runner.AgentTurnRequest{Attachments: []runner.AgentAttachment{{Name: "screen.png", MIME: "image/png", Content: []byte("png")}}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			backend := newRestrictedBackend(t)

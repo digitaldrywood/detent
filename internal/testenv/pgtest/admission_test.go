@@ -41,6 +41,7 @@ func TestFixtureParentsWithParallelChildrenFinish(t *testing.T) {
 		{name: "attached server", selection: serverSelection(processTemplate.server)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			executable, err := os.Executable()
 			if err != nil {
 				t.Fatal(err)

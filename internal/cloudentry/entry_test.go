@@ -81,6 +81,7 @@ func newEntryFixtureOn(t *testing.T, database *sql.DB, logger *slog.Logger, conf
 	for _, configure := range configureEntry {
 		configure(&cfg)
 	}
+	hadBackground := cfg.Allocation != nil || cfg.Attachments != nil
 	if cfg.Storage.Backend == "" && database != nil {
 		entryPostgresConfig(t, database)(&cfg)
 	} else if cfg.Storage.Backend == "" {
@@ -91,6 +92,11 @@ func newEntryFixtureOn(t *testing.T, database *sql.DB, logger *slog.Logger, conf
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = service.Close() })
+	if !hadBackground {
+		if err := service.closeAllocator(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, tenant := range []struct {
 		fixture  tenantFixture
 		endpoint string

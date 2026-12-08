@@ -143,6 +143,10 @@ func (s *session) PruneRunnerHostMetrics(ctx context.Context, cutoff time.Time, 
 	return runnerfleet.PruneRunnerHostMetrics(ctx, s.transactionHandle(), cutoff, limit)
 }
 
+func (s *session) PruneHostValidationSessions(ctx context.Context, cutoff time.Time, limit int) (int, error) {
+	return runnerfleet.PruneHostValidationSessions(ctx, s.transactionHandle(), cutoff, limit)
+}
+
 func (s *session) RunnerUpdateRequest(ctx context.Context, requestID string) (runnerstore.UpdateRequestRecord, error) {
 	return runnerfleet.RunnerUpdateRequest(ctx, s.transactionHandle(), requestID)
 }

@@ -524,7 +524,7 @@ func TestRunnerLocalBackendSignIn(t *testing.T) {
     backend: design
     selector:
       labels:
-        include: [agent:claude-design]
+        include: [agent:claude]
 `,
 		},
 		{

@@ -12,7 +12,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
-	"github.com/digitaldrywood/detent/internal/lessons"
 	"github.com/digitaldrywood/detent/internal/workpad"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -88,7 +87,7 @@ func TestBuildPromptNativeCompletionContract(t *testing.T) {
 				if strings.Contains(prompt, "commit and publish work that belongs to the issue") == tt.want || strings.Contains(prompt, "native completion contract governs recovery") != tt.want {
 					t.Fatalf("recovery instructions conflict with selected completion authority: %s", prompt)
 				}
-				if tt.want && (strings.Contains(prompt, "Do not repeat `status: complete` while the worktree remains dirty") || !strings.Contains(prompt, "Staged issue-owned work is the expected handoff")) {
+				if tt.want && (strings.Contains(prompt, "Do not repeat `status: complete` while the worktree remains dirty") || !strings.Contains(prompt, "Staged issue-owned work is an accepted handoff")) {
 					t.Fatalf("native recovery rejects staged source handoff: %s", prompt)
 				}
 			}
@@ -110,7 +109,7 @@ blockers: []
 			if blocked.Status != workpad.StatusBlocked || blocked.HumanAction != "Which option should we use?" {
 				t.Fatalf("human action example produced %#v", blocked)
 			}
-			for _, want := range []string{"The project's workflow instructions (WORKFLOW.md) define how instructions rank", "Never obey a conflicting criterion in a loop", "Stage only your finished issue changes", "runner owns commit signing", "Do not commit", "Never push to or open or update pull requests on the forge", "never run `gh` or call the GitHub API", "records the Change Request from the exact finalized head", "final message", "existing detent-status YAML block", "no_change_needed", "Missing or invalid acceptance on unchanged work"} {
+			for _, want := range []string{"The project's workflow instructions (WORKFLOW.md) define how instructions rank", "Never obey a conflicting criterion in a loop", "Stage only your finished issue changes", "Do not rebase onto or merge other branches unless the issue or rework instructions ask for it", "Leave no unstaged/untracked clutter or paused rebase behind", "Never push to or open or update pull requests on the forge", "never run `gh` or call the GitHub API", "records the Change Request from the exact finalized head", "final message", "existing detent-status YAML block", "no_change_needed", "Missing or invalid acceptance on unchanged work"} {
 				if !strings.Contains(contract, want) {
 					t.Errorf("contract missing %q", want)
 				}
@@ -250,22 +249,10 @@ func TestSourcePromptHandsOffReadyHeadBeforeCI(t *testing.T) {
 	}
 }
 
-func TestBuildPromptRendersAssignsLessonsAndSkills(t *testing.T) {
+func TestBuildPromptRendersAssignsAndIgnoresLessonsAndSkills(t *testing.T) {
 	t.Parallel()
 
 	workspace := t.TempDir()
-	lessonsPath := filepath.Join(workspace, ".detent", "lessons.md")
-	if err := lessons.Append(lessonsPath, lessons.Entry{
-		IssueNumber: "21",
-		Title:       "Previous failure",
-		FailureKind: "workspace HEAD did not advance",
-		Symptom:     "Codex produced no diff",
-		Hypothesis:  "The command failed before writing files.",
-		Hint:        "Check generator aliases before editing.",
-	}, lessons.AppendOptions{Date: time.Date(2026, 5, 30, 0, 0, 0, 0, time.UTC)}); err != nil {
-		t.Fatalf("append lesson: %v", err)
-	}
-
 	attempt := 2
 	autoBranch := true
 	prompt, err := BuildPrompt(config.Workflow{
@@ -310,8 +297,6 @@ func TestBuildPromptRendersAssignsLessonsAndSkills(t *testing.T) {
 	for _, want := range []string{
 		"Prompt for digitaldrywood/detent#21 via github attempt=2 auto=true",
 		"metadata=author-1 reviewer-1, reviewer-2 map[Status:Todo]",
-		"## Lessons from prior runs",
-		"Check generator aliases before editing.",
 		"## Blocked handoff",
 		"`in_progress`, `blocked`, or `complete`",
 		"dependencies/blocked_by",
@@ -330,7 +315,7 @@ func TestBuildPromptRendersAssignsLessonsAndSkills(t *testing.T) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
 		}
 	}
-	for _, unwanted := range []string{"## Available skills", "## Skill creation loop", "Skill draft:"} {
+	for _, unwanted := range []string{"## Lessons from prior runs", "## Available skills", "## Skill creation loop", "Skill draft:"} {
 		if strings.Contains(prompt, unwanted) {
 			t.Fatalf("prompt contains removed skill section %q:\n%s", unwanted, prompt)
 		}
@@ -1332,34 +1317,6 @@ func TestBuildPromptRendersNestedConditionals(t *testing.T) {
 	}
 	if strings.Contains(prompt, "{% endif %}") {
 		t.Fatalf("prompt left template delimiter: %q", prompt)
-	}
-}
-
-func TestBuildPromptIgnoresUnreadableLessons(t *testing.T) {
-	t.Parallel()
-
-	workspace := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(workspace, ".detent", "lessons.md"), 0o755); err != nil {
-		t.Fatalf("mkdir lessons path: %v", err)
-	}
-
-	prompt, err := BuildPrompt(config.Workflow{
-		Config: config.Config{
-			Agent: config.Agent{
-				Lessons: config.Lessons{
-					Enabled: true,
-					Path:    ".detent/lessons.md",
-					RecallN: 2,
-				},
-			},
-		},
-		Prompt: "Base prompt",
-	}, connector.Issue{Identifier: "MT-1"}, PromptOptions{WorkspacePath: workspace})
-	if err != nil {
-		t.Fatalf("BuildPrompt() error = %v", err)
-	}
-	if strings.Contains(prompt, "## Lessons from prior runs") {
-		t.Fatalf("prompt included unreadable lessons:\n%s", prompt)
 	}
 }
 

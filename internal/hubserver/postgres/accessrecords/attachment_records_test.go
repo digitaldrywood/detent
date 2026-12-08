@@ -18,6 +18,7 @@ import (
 )
 
 func TestAttachmentReferenceBound(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	pgstoretest.SeedCore(t, admin)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
@@ -78,6 +79,7 @@ func TestAttachmentReferenceBound(t *testing.T) {
 }
 
 func TestAttachmentObjectLookupProtectsTenantHistory(t *testing.T) {
+	t.Parallel()
 	r, _ := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	keys := map[tracker.OrganizationID]string{}
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
@@ -121,7 +123,68 @@ func TestAttachmentObjectLookupProtectsTenantHistory(t *testing.T) {
 	}
 }
 
+func TestAttachmentObjectsExistBatchesTenantScopedIDs(t *testing.T) {
+	t.Parallel()
+	admin := pgstoretest.Template.Database(t)
+	pgstoretest.SeedCore(t, admin)
+	r, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
+	now := pgstoretest.HistoryAt()
+	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
+		pgstoretest.SeedTenantAccess(t, r, org)
+		if _, err := admin.ExecContext(t.Context(),
+			`INSERT INTO attachments (organization_id,project_id,id,uploader,name,content_type,size,sha256,created_at,deleted_at,object_deleted_at) VALUES
+			 ($1,'prj_shared',$2,'first','live.txt','text/plain',1,$4,$5,NULL,NULL),
+			 ($1,'prj_shared',$3,'first','deleted.txt','text/plain',1,$4,$5,$5,$5)`,
+			org, "att_live_"+string(org), "att_deleted_"+string(org), strings.Repeat("a", 64), now,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
+		other := tracker.OrganizationID("org_second")
+		if org == "org_second" {
+			other = "org_first"
+		}
+		if err := r.ReadTenant(t.Context(), org, corestore.Serving, func(reader tenantstore.Reader) error {
+			batch := []string{
+				"att_live_" + string(org),
+				"att_deleted_" + string(org),
+				"att_live_" + string(other),
+				"att_missing",
+				"att_live_" + string(org),
+			}
+			got, err := reader.AttachmentObjectsExist(t.Context(), batch)
+			if err != nil {
+				return err
+			}
+			want := []bool{true, false, false, false, true}
+			if len(got) != len(want) {
+				t.Fatalf("%s: got %d results, want %d", org, len(got), len(want))
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Errorf("%s: index %d (%s) = %v, want %v", org, i, batch[i], got[i], want[i])
+				}
+			}
+			if _, err := reader.AttachmentObjectsExist(t.Context(), nil); !errors.Is(err, attachment.ErrInvalid) {
+				t.Errorf("%s: empty batch err = %v, want %v", org, err, attachment.ErrInvalid)
+			}
+			oversized := make([]string, attachment.ReferenceBatchSize+1)
+			for i := range oversized {
+				oversized[i] = fmt.Sprintf("att_%08x", i)
+			}
+			if _, err := reader.AttachmentObjectsExist(t.Context(), oversized); !errors.Is(err, attachment.ErrInvalid) {
+				t.Errorf("%s: oversized batch err = %v, want %v", org, err, attachment.ErrInvalid)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestAttachmentReferencesFollowTheirSourceText(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	pgstoretest.SeedCore(t, admin)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())

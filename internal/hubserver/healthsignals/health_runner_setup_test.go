@@ -172,4 +172,29 @@ func TestHealthRunnerSetupFindings(t *testing.T) {
 			t.Fatalf("recovered receipt-only findings = %#v, want none", recovered)
 		}
 	})
+
+	t.Run("global capacity contention start refusals never raise runner_setup_failures", func(t *testing.T) {
+		t.Parallel()
+		for _, sig := range []string{"global_slot_unavailable", "global_capacity_full"} {
+			refusals := []RateStartRefusal{}
+			for i := range 6 {
+				runner := "runner-air"
+				if i%2 == 1 {
+					runner = "runner-mini"
+				}
+				refusals = append(refusals, RateStartRefusal{
+					LeaseID:    fmt.Sprintf("lease-%s-%d", sig, i),
+					EvidenceID: fmt.Sprintf("refusal-%s-%d", sig, i),
+					Item:       fmt.Sprintf("item-%d", i),
+					Runner:     runner,
+					Stage:      "dispatch",
+					Signature:  sig,
+					At:         now.Add(-time.Duration(10-i) * time.Minute),
+				})
+			}
+			if got := RunnerSetupFindings(now, []RateProject{{ID: "proj-1", StartRefusals: refusals}}); len(got) != 0 {
+				t.Fatalf("capacity contention %s raised runner_setup_failures: %#v", sig, got)
+			}
+		}
+	})
 }

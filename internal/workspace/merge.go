@@ -248,17 +248,6 @@ func (l *LocalGit) prepareResolvedMerge(ctx context.Context, info Info, issue Is
 		}
 		return MergePrepareResult{}, err
 	}
-	prHead := strings.TrimSpace(opts.ExpectedRemoteHead)
-	if prHead == "" {
-		prHead = remoteHead
-	}
-	findings, err := missingMergeGoDeclarations(ctx, info.Path, head, base, prHead, opts.IssueDescription)
-	if err != nil {
-		return MergePrepareResult{}, err
-	}
-	if len(findings) > 0 {
-		return MergePrepareResult{Status: MergePrepareStatusConflict, Message: "merge resolution removes unexplained Go declarations", Findings: findings}, nil
-	}
 	if err := l.validateMergeResolution(ctx, info, issue, opts.ValidationCommand); err != nil {
 		return MergePrepareResult{}, err
 	}
@@ -586,3 +575,25 @@ func (e *ValidationError) Error() string {
 	return fmt.Sprintf("%s gate failed: %v", stage, e.Err)
 }
 func (e *ValidationError) Unwrap() error { return e.Err }
+
+const mergeCommitSubjectLimit = 40
+
+func mergeTargetCommitSubjects(ctx context.Context, directory, head, target string, conflicts []string) ([]string, error) {
+	if len(conflicts) == 0 {
+		return nil, nil
+	}
+	args := []string{"--literal-pathspecs", "log", "--format=%s", "--max-count=41", head + ".." + target, "--"}
+	args = append(args, conflicts...)
+	out, err := runGitAt(ctx, directory, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read merge target commit subjects: %w", err)
+	}
+	if strings.TrimSpace(out) == "" {
+		return nil, nil
+	}
+	subjects := strings.Split(strings.TrimSpace(out), "\n")
+	if len(subjects) > mergeCommitSubjectLimit {
+		subjects = append(subjects[:mergeCommitSubjectLimit], "[additional target commits truncated]")
+	}
+	return subjects, nil
+}

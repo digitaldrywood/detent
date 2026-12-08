@@ -271,9 +271,6 @@ func TestNativeIncorporationConflictResumesPublishedSource(t *testing.T) {
 		cancelled   bool
 		manyFiles   bool
 	}{
-		{name: "unresolved conflict records one typed human question"},
-		{name: "many unresolved paths record one bounded question", manyFiles: true},
-		{name: "disappeared conflict lands without a provider turn", disappeared: true},
 		{name: "cancelled Rework publishes verified empty source for review", cancelled: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {

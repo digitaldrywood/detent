@@ -12,6 +12,7 @@ import (
 )
 
 func TestSummaryDeliveryClaimsAndTenantIsolation(t *testing.T) {
+	t.Parallel()
 	var candidate *postgres.Repository
 	if _, ok := any(candidate).(accountstore.SummaryDeliveryRepository); !ok {
 		t.Fatal("PostgreSQL summary delivery owner is missing")

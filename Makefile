@@ -19,7 +19,9 @@ TEMPL ?= go run github.com/a-h/templ/cmd/templ@$(TEMPL_VERSION)
 TAILWIND_INPUT ?= static/css/input.css
 TAILWIND_OUTPUT ?= static/css/output.css
 SQLC_VERSION := v1.31.1
-SQLC := go run github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION)
+SQLC_DIR = $(DETENT_TOOLS_CACHE)/sqlc/$(SQLC_VERSION)/$(GOLANGCI_LINT_TOOLCHAIN)
+SQLC_BINARY = $(SQLC_DIR)/sqlc
+SQLC = $(SQLC_BINARY)
 APP_DIR ?= web/conversation
 CHECK_LAND_BASE ?= origin/develop
 SQLC_CONFIG ?= internal/hubserver/postgres/sqlc.yaml
@@ -33,19 +35,21 @@ GOVULNCHECK ?= go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 GOSEC_VERSION ?= v2.30.0
 GOSEC_BINARY ?= tmp/gosec-$(GOSEC_VERSION)-deterministic
 GOSEC_PATCH ?= scripts/gosec-v2.30.0-deterministic.patch
-TEST_PROCS ?= 4
+TEST_PROCS ?= $(shell n=$$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4); if [ "$$n" -ge 16 ]; then echo 16; elif [ "$$n" -ge 8 ]; then echo 8; else echo 4; fi)
 GOMAXPROCS ?= $(TEST_PROCS)
 export GOMAXPROCS
 TEST_TIMEOUT ?= 10m
 RACE_TEST_TIMEOUT ?= 30m
-GO_TEST := env -u DETENT_API_TOKEN go test -p $(TEST_PROCS) -timeout=$(TEST_TIMEOUT)
+TEST_PARALLEL ?= $(TEST_PROCS)
+GO_TEST := env -u DETENT_API_TOKEN go test -p $(TEST_PROCS) -parallel $(TEST_PARALLEL) -timeout=$(TEST_TIMEOUT)
 GOLANGCI_LINT_VERSION_FILE := .golangci-version
 GOLANGCI_LINT_VERSION := $(shell cat $(GOLANGCI_LINT_VERSION_FILE))
 GOLANGCI_LINT_TOOLCHAIN := $(shell awk '/^toolchain / { print $$2 }' go.mod)
-GOLANGCI_LINT_DIR := $(CURDIR)/tmp/tools/golangci-lint/$(GOLANGCI_LINT_VERSION)/$(GOLANGCI_LINT_TOOLCHAIN)
+DETENT_TOOLS_CACHE ?= $(CURDIR)/tmp/tools
+GOLANGCI_LINT_DIR := $(DETENT_TOOLS_CACHE)/golangci-lint/$(GOLANGCI_LINT_VERSION)/$(GOLANGCI_LINT_TOOLCHAIN)
 GOLANGCI_LINT := $(GOLANGCI_LINT_DIR)/golangci-lint
 HEFT_VERSION := $(shell awk '/digitaldrywood\/heft$$/ { found = 1 } found && $$1 == "version:" { print $$2; exit }' .custom-gcl.yml 2>/dev/null)
-GOLANGCI_LINT_CUSTOM_DIR := $(CURDIR)/tmp/tools/golangci-lint-custom/$(GOLANGCI_LINT_VERSION)-heft-$(HEFT_VERSION)/$(GOLANGCI_LINT_TOOLCHAIN)
+GOLANGCI_LINT_CUSTOM_DIR := $(DETENT_TOOLS_CACHE)/golangci-lint-custom/$(GOLANGCI_LINT_VERSION)-heft-$(HEFT_VERSION)/$(GOLANGCI_LINT_TOOLCHAIN)
 GOLANGCI_LINT_CUSTOM := $(GOLANGCI_LINT_CUSTOM_DIR)/golangci-lint-custom
 GOLANGCI_LINT_RUN := $(if $(wildcard .custom-gcl.yml),$(GOLANGCI_LINT_CUSTOM),$(GOLANGCI_LINT))
 # G115: existing conversions are bounded or intentionally preserve platform/API widths.
@@ -83,8 +87,11 @@ generate-docs:
 check-migrations:
 	go run ./tools/migrationcheck
 
-check-generated: generate-docs
+check-generated: generate-docs $(SQLC_BINARY)
 	$(SQLC) diff -f "$(SQLC_CONFIG)"
+
+$(SQLC_BINARY):
+	@bash scripts/runner-setup.sh go-tool github.com/sqlc-dev/sqlc/cmd/sqlc $(SQLC_VERSION) "$(SQLC_BINARY)" "$(GOLANGCI_LINT_TOOLCHAIN)"
 
 css:
 	@if [ -f "$(TAILWIND_INPUT)" ]; then \
@@ -97,7 +104,7 @@ css:
 
 app:
 	@if [ -f "$(APP_DIR)/package.json" ]; then \
-		(cd "$(APP_DIR)" && npm ci && npm run build); \
+		bash scripts/runner-setup.sh node-deps "$(APP_DIR)" && (cd "$(APP_DIR)" && npm run build); \
 	else \
 		echo "No conversation client at $(APP_DIR); skipping app build."; \
 	fi
@@ -170,8 +177,9 @@ build: assets generate-docs
 	@mkdir -p tmp
 	go build -ldflags "$(LDFLAGS)" -o $(BINARY_PATH) $(CMD_PACKAGE)
 
+TEST_PKGS ?= ./...
 test: generate-docs
-	$(GO_TEST) ./...
+	$(GO_TEST) $(TEST_PKGS)
 
 test-fast: generate-docs
 	$(GO_TEST) -short -timeout=10m ./...
@@ -201,7 +209,7 @@ visual-e2e: build
 lint: $(GOLANGCI_LINT_RUN)
 	GOTOOLCHAIN="$(GOLANGCI_LINT_TOOLCHAIN)" "$(GOLANGCI_LINT_RUN)" run --allow-parallel-runners --concurrency=$(TEST_PROCS) --timeout=15m
 
-$(GOLANGCI_LINT_CUSTOM): .custom-gcl.yml $(GOLANGCI_LINT_VERSION_FILE) scripts/runner-setup.sh Makefile
+$(GOLANGCI_LINT_CUSTOM):
 	@grep -q '^version: $(GOLANGCI_LINT_VERSION)$$' .custom-gcl.yml || { echo ".custom-gcl.yml version must match $(GOLANGCI_LINT_VERSION_FILE) ($(GOLANGCI_LINT_VERSION))"; exit 1; }
 	@GOTOOLCHAIN="$(GOLANGCI_LINT_TOOLCHAIN)" TEST_PROCS="$(TEST_PROCS)" bash scripts/runner-setup.sh golangci-lint-custom "$(GOLANGCI_LINT_VERSION)" "$(HEFT_VERSION)" "$@"
 
@@ -226,7 +234,7 @@ check-landing:
 	bash scripts/check-landing.sh "$(CHECK_LAND_BASE)" "$(TEST_PROCS)" "$(GOLANGCI_LINT_RUN)"
 
 check-release:
-	bash scripts/check-release.sh "$(TEST_PROCS)"
+	ASSETS_PREPARED="$(ASSETS_PREPARED)" bash scripts/check-release.sh "$(TEST_PROCS)"
 
 modernize-check:
 	go fix -diff $(MODERNIZE_FIX_FLAGS) ./...
@@ -241,7 +249,7 @@ source-metadata: release-notes
 release-snapshot:
 	goreleaser release --snapshot --clean
 
-sqlc:
+sqlc: $(SQLC_BINARY)
 	@if [ -f "$(SQLC_CONFIG)" ]; then \
 		$(SQLC) generate -f "$(SQLC_CONFIG)"; \
 	else \

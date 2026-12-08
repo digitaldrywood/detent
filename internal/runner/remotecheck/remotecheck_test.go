@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/testenv"
@@ -305,7 +306,7 @@ func TestWorkerDoesNotCompleteCancelledJobAsSourceFailure(t *testing.T) {
 		RunnerOS:        "linux",
 		RunnerArch:      "amd64",
 		AllowedCommands: []string{"go test ./..."},
-		RenewInterval: 5 * time.Millisecond,
+		RenewInterval:   5 * time.Millisecond,
 		RunCommand: func(ctx context.Context, _ string, _ []string, _ string) (int, string, error) {
 			<-ctx.Done()
 			return 137, "killed", ctx.Err()
@@ -336,6 +337,53 @@ func TestSubmitAndWaitCancelsOnRepeatedPollErrors(t *testing.T) {
 	}
 	if len(hub.cancelledIDs) != 1 || hub.cancelledIDs[0] != "chk_fake" {
 		t.Fatalf("expected remote job cancellation after poll errors, got %v", hub.cancelledIDs)
+	}
+}
+
+type sequenceHubClient struct {
+	fakeHubClient
+	polls   int
+	results []tracker.RemoteCheckJob
+}
+
+func (s *sequenceHubClient) GetRemoteCheckJob(_ context.Context, _ string) (tracker.RemoteCheckJob, error) {
+	idx := s.polls
+	s.polls++
+	if idx >= len(s.results) {
+		return s.results[len(s.results)-1], nil
+	}
+	return s.results[idx], nil
+}
+
+func TestSubmitAndWaitInvokesOnPollWhileRunning(t *testing.T) {
+	t.Parallel()
+	hub := &sequenceHubClient{
+		results: []tracker.RemoteCheckJob{
+			{JobID: "chk_seq", Status: tracker.RemoteCheckJobStatusQueued},
+			{JobID: "chk_seq", Status: tracker.RemoteCheckJobStatusRunning},
+			{JobID: "chk_seq", Status: tracker.RemoteCheckJobStatusCompleted},
+		},
+	}
+	var seen []string
+	job, err := SubmitAndWait(t.Context(), hub, tracker.RemoteCheckJobSubmitRequest{
+		IdempotencyKey: "idem-poll-cb",
+		HeadSHA:        strings.Repeat("c", 40),
+		Command:        "make pr-gate",
+	}, SubmitOptions{
+		PollInitial: time.Millisecond,
+		Sleep:       func(context.Context, time.Duration) error { return nil },
+		OnPoll: func(_ context.Context, current tracker.RemoteCheckJob) {
+			seen = append(seen, current.Status)
+		},
+	})
+	if err != nil {
+		t.Fatalf("SubmitAndWait() error = %v", err)
+	}
+	if job.Status != tracker.RemoteCheckJobStatusCompleted {
+		t.Fatalf("job.Status = %q, want completed", job.Status)
+	}
+	if len(seen) != 2 || seen[0] != tracker.RemoteCheckJobStatusQueued || seen[1] != tracker.RemoteCheckJobStatusRunning {
+		t.Fatalf("OnPoll statuses = %v, want [queued running]", seen)
 	}
 }
 
@@ -494,5 +542,248 @@ func TestWarmCheckoutFetchesRemoteDefaultBranchForMergeBase(t *testing.T) {
 	}
 	if gotRenamedBase != baseSHA {
 		t.Fatalf("renamed merge-base = %s, want %s", gotRenamedBase, baseSHA)
+	}
+}
+
+func TestWorkerBeginDrainFinishesInFlightJobAndStopsClaiming(t *testing.T) {
+	t.Parallel()
+	bareDir, workDir := initTestRepo(t)
+	spriteDir := filepath.Join(t.TempDir(), "sprite-drain")
+	if _, err := runGit(t.Context(), filepath.Dir(spriteDir), nil, "clone", bareDir, spriteDir); err != nil {
+		t.Fatal(err)
+	}
+	headSHA, err := runGit(t.Context(), workDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := "refs/detent/checks/drain-test"
+	if err := PushScratchRef(t.Context(), workDir, "origin", headSHA, ref); err != nil {
+		t.Fatal(err)
+	}
+
+	hub := &fakeHubClient{
+		job: tracker.RemoteCheckJob{
+			JobID:               "chk_drain_run",
+			RequestedByRunnerID: "runner_req_1",
+			HeadSHA:             headSHA,
+			GitRef:              ref,
+			Command:             "go test ./...",
+			Status:              tracker.RemoteCheckJobStatusQueued,
+		},
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var runs int
+	worker := &Worker{
+		Client:          hub,
+		Checkout:        &WarmCheckout{Dir: spriteDir},
+		RunnerID:        "runner_sprite_1",
+		RunnerOS:        "linux",
+		RunnerArch:      "amd64",
+		AllowedCommands: []string{"go test ./..."},
+		RunCommand: func(ctx context.Context, _ string, _ []string, _ string) (int, string, error) {
+			runs++
+			close(started)
+			select {
+			case <-release:
+				return 0, "ok", nil
+			case <-ctx.Done():
+				return 137, "canceled", ctx.Err()
+			}
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- worker.RunLoop(t.Context(), time.Millisecond)
+	}()
+
+	<-started
+	worker.BeginDrain()
+	select {
+	case err := <-done:
+		t.Fatalf("RunLoop exited before in-flight job completed: %v", err)
+	default:
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("RunLoop() error = %v, want nil", err)
+	}
+	if runs != 1 {
+		t.Fatalf("runs = %d, want 1", runs)
+	}
+	if len(hub.completed) != 1 || hub.completed[0].ExitCode != 0 || hub.completed[0].FailureAttribution != "" {
+		t.Fatalf("completed = %+v, want single clean completion", hub.completed)
+	}
+}
+
+type blockingClaimHubClient struct {
+	fakeHubClient
+	claimEntered chan struct{}
+	claimRelease chan struct{}
+	claimCtx     context.Context
+	claims       int
+}
+
+func (b *blockingClaimHubClient) ClaimNextRemoteCheckJob(ctx context.Context, req tracker.RemoteCheckJobClaimRequest) (tracker.RemoteCheckJob, bool, error) {
+	b.claims++
+	if b.claims == 1 {
+		b.claimCtx = ctx
+		close(b.claimEntered)
+		select {
+		case <-b.claimRelease:
+		case <-ctx.Done():
+			return tracker.RemoteCheckJob{}, false, ctx.Err()
+		}
+		return b.fakeHubClient.ClaimNextRemoteCheckJob(ctx, req)
+	}
+	return tracker.RemoteCheckJob{}, false, nil
+}
+
+func TestWorkerBeginDrainDoesNotCancelInFlightClaim(t *testing.T) {
+	t.Parallel()
+	bareDir, workDir := initTestRepo(t)
+	spriteDir := filepath.Join(t.TempDir(), "sprite-claim-drain")
+	if _, err := runGit(t.Context(), filepath.Dir(spriteDir), nil, "clone", bareDir, spriteDir); err != nil {
+		t.Fatal(err)
+	}
+	headSHA, err := runGit(t.Context(), workDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := "refs/detent/checks/claim-drain-test"
+	if err := PushScratchRef(t.Context(), workDir, "origin", headSHA, ref); err != nil {
+		t.Fatal(err)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		hub := &blockingClaimHubClient{
+			fakeHubClient: fakeHubClient{
+				job: tracker.RemoteCheckJob{
+					JobID:               "chk_claim_drain",
+					RequestedByRunnerID: "runner_req_1",
+					HeadSHA:             headSHA,
+					GitRef:              ref,
+					Command:             "go test ./...",
+					Status:              tracker.RemoteCheckJobStatusQueued,
+				},
+			},
+			claimEntered: make(chan struct{}),
+			claimRelease: make(chan struct{}),
+		}
+		var runs int
+		worker := &Worker{
+			Client:          hub,
+			Checkout:        &WarmCheckout{Dir: spriteDir},
+			RunnerID:        "runner_sprite_1",
+			RunnerOS:        "linux",
+			RunnerArch:      "amd64",
+			AllowedCommands: []string{"go test ./..."},
+			RunCommand: func(_ context.Context, _ string, _ []string, _ string) (int, string, error) {
+				runs++
+				return 0, "ok", nil
+			},
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- worker.RunLoop(t.Context(), time.Millisecond)
+		}()
+
+		<-hub.claimEntered
+		worker.BeginDrain()
+		synctest.Wait()
+		if err := hub.claimCtx.Err(); err != nil {
+			t.Fatalf("BeginDrain canceled in-flight claim context: %v", err)
+		}
+		close(hub.claimRelease)
+
+		if err := <-done; err != nil {
+			t.Fatalf("RunLoop() error = %v, want nil", err)
+		}
+		if hub.claims != 1 || runs != 1 {
+			t.Fatalf("claims=%d runs=%d, want 1/1", hub.claims, runs)
+		}
+		if len(hub.completed) != 1 || hub.completed[0].ExitCode != 0 || hub.completed[0].FailureAttribution != "" {
+			t.Fatalf("completed = %+v, want single clean completion", hub.completed)
+		}
+	})
+}
+
+func TestWarmCheckoutPrunesCachesAndScratch(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	goTmp := filepath.Join(base, "gotmp")
+	goCache := filepath.Join(base, "gocache")
+	lintCache := filepath.Join(base, "golangci-lint-cache")
+
+	seed := func(t *testing.T, goCacheSize int) {
+		t.Helper()
+		for _, dir := range []string{goTmp, goCache, lintCache} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(goTmp, "leaked.tmp"), []byte("scratch"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(goCache, "blob"), make([]byte, goCacheSize), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(lintCache, "lint.db"), []byte("lint"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Within limits: gotmp is wiped, gocache and lint cache are preserved.
+	seed(t, 128)
+	wc := &WarmCheckout{
+		CacheBaseDir:    base,
+		MaxGoCacheBytes: 1024,
+		MinFreeBytes:    1024,
+		FreeBytes:       func(string) (uint64, error) { return 4096, nil },
+	}
+	wc.pruneCachesIfNeeded()
+	if _, err := os.Stat(filepath.Join(goTmp, "leaked.tmp")); !os.IsNotExist(err) {
+		t.Fatalf("gotmp leaked file still exists: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(goCache, "blob")); err != nil {
+		t.Fatalf("gocache should be preserved within limit: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(lintCache, "lint.db")); err != nil {
+		t.Fatalf("lint cache should be preserved when disk space is healthy: %v", err)
+	}
+
+	// Over MaxGoCacheBytes: gocache is pruned, lint cache preserved.
+	seed(t, 2048)
+	wc.pruneCachesIfNeeded()
+	if _, err := os.Stat(goCache); !os.IsNotExist(err) {
+		t.Fatalf("gocache should be pruned when exceeding MaxGoCacheBytes: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(lintCache, "lint.db")); err != nil {
+		t.Fatalf("lint cache should be preserved when disk space is healthy: %v", err)
+	}
+
+	// Low free disk space: both gocache and lint cache are pruned.
+	seed(t, 128)
+	wc.FreeBytes = func(string) (uint64, error) { return 512, nil }
+	wc.pruneCachesIfNeeded()
+	if _, err := os.Stat(goCache); !os.IsNotExist(err) {
+		t.Fatalf("gocache should be pruned under low free disk space: %v", err)
+	}
+	if _, err := os.Stat(lintCache); !os.IsNotExist(err) {
+		t.Fatalf("lint cache should be pruned under low free disk space: %v", err)
+	}
+
+	// CleanScratch removes gotmp after job completion.
+	if err := os.MkdirAll(goTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goTmp, "after.tmp"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wc.CleanScratch()
+	if _, err := os.Stat(goTmp); !os.IsNotExist(err) {
+		t.Fatalf("CleanScratch should remove gotmp: %v", err)
 	}
 }

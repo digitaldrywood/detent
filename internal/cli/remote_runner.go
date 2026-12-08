@@ -139,7 +139,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		ConnectorFactory: cfg.ConnectorFactory, Runner: cfg.Runner,
 	}
 	var inactiveCaches inactiveBuildCaches
-	if runtime.GOOS == "darwin" {
+	if runtime.GOOS != "windows" {
 		inactiveCaches.retiredRoot = workspace.ExistingExecutionScratchRoot
 	}
 	defer func() {

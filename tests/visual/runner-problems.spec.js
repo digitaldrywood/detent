@@ -41,7 +41,6 @@ test("runner problems stay concise on the list, filter by count, and clear on he
   await expect(page).toHaveURL(/health=needs_attention/);
   await page.reload();
   await expect(page.getByTestId("host-card")).toHaveCount(1);
-  await page.screenshot({ path: require("node:path").join(process.env.TMPDIR || process.env.TMP || process.env.TEMP, "runner-needs-attention.png") });
   await page.getByRole("link", { name: "All 2" }).click();
   await expect(page.getByTestId("host-card")).toHaveCount(2);
   await page.goto(`${url}?health=needs_attention`);
@@ -65,7 +64,7 @@ test("runner problems stay concise on the list, filter by count, and clear on he
   await expect(sheet).toContainText("Last check-in");
   await page.getByRole("link", { name: "Runners", exact: true }).click();
   await page.goto(new URL("/diagnostics", hub.fixture.url).toString());
-  await expect(page.getByRole("region", { name: "Capacity right now" })).toContainText("Offline");
+  await expect(page.getByRole("region", { name: "Capacity right now" }).getByRole("img", { name: "Offline" })).toBeVisible();
   await expect(attention).not.toContainText("Offline since");
   await page.unroute("**/api/v2/organizations/org_browser_preview/fleet");
   await page.goto(`${url}?health=needs_attention`);
@@ -76,12 +75,11 @@ test("runner problems stay concise on the list, filter by count, and clear on he
   });
   expect(heartbeat.status()).toBe(200);
   await page.reload();
-  await expect(page.getByText("No runners need attention.")).toBeVisible();
+  await expect(page.getByText("No local runners need attention.")).toBeVisible();
   await expect(page.getByRole("link", { name: "1 runner needs attention" })).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
   await page.getByRole("link", { name: "All 2" }).click();
   await expect(page.getByTestId("host-card")).toHaveCount(2);
-  await page.screenshot({ path: require("node:path").join(process.env.TMPDIR || process.env.TMP || process.env.TEMP, "runner-problems-cleared.png") });
   await page.goto(new URL("/diagnostics", hub.fixture.url).toString());
   await expect(page.getByRole("heading", { name: "Diagnostics", exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "Needs attention" })).not.toContainText("Configured agent backend is unavailable");

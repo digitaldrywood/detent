@@ -145,6 +145,12 @@ func TestCommandRejectsIsolationFailures(t *testing.T) {
 		{"missing policy", nil, isolation.Policy{}, errors.New("routing unavailable")},
 		{"unsupported tier", nil, isolation.Policy{Tier: "container"}, nil},
 		{"extra settings", []string{"--settings", "{}"}, isolation.Policy{Tier: isolation.Sandbox}, nil},
+		{"extra dangerously skip permissions", []string{"--dangerously-skip-permissions"}, isolation.Policy{Tier: isolation.Sandbox}, nil},
+		{"extra permission mode", []string{"--permission-mode", "bypassPermissions"}, isolation.Policy{Tier: isolation.Sandbox}, nil},
+		{"extra allowed tools", []string{"--allowedTools", "Bash"}, isolation.Policy{Tier: isolation.Sandbox}, nil},
+		{"extra disallowed tools", []string{"--disallowedTools", "Read"}, isolation.Policy{Tier: isolation.Sandbox}, nil},
+		{"extra tools", []string{"--tools", "Bash"}, isolation.Policy{Tier: isolation.Sandbox}, nil},
+		{"mixed safe and unsafe extra args", []string{"--max-turns", "30", "--dangerously-skip-permissions"}, isolation.Policy{Tier: isolation.Sandbox}, nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			called := false
@@ -154,6 +160,38 @@ func TestCommandRejectsIsolationFailures(t *testing.T) {
 			}
 			if _, err := backend.command(t.Context(), runner.AgentTurnRequest{Workspace: "/worktree"}); err == nil || called {
 				t.Fatalf("error = %v, factory called = %v", err, called)
+			}
+		})
+	}
+}
+
+func TestSandboxAllowsSafeExtraArgs(t *testing.T) {
+	if !isolation.SandboxAvailable() {
+		t.Skip("sandbox unavailable on this host")
+	}
+	for _, readOnly := range []bool{false, true} {
+		t.Run(map[bool]string{false: "writable", true: "readonly"}[readOnly], func(t *testing.T) {
+			backend, err := NewAgentBackend(Options{
+				ExtraArgs:       []string{"--max-turns", "30", "--fallback-model", "sonnet"},
+				CommandFactory:  func(ctx context.Context) *exec.Cmd { return exec.CommandContext(ctx, "claude") },
+				IsolationPolicy: func() (isolation.Policy, error) { return isolation.Policy{Tier: isolation.Sandbox}, nil },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd, _, err := backend.commandWithIsolation(t.Context(), runner.AgentTurnRequest{Workspace: t.TempDir(), TempDir: t.TempDir(), ReadOnly: readOnly, MaxTurns: 20})
+			if err != nil {
+				t.Fatalf("commandWithIsolation() error = %v", err)
+			}
+			joined := strings.Join(cmd.Args, " ")
+			if !strings.Contains(joined, "--max-turns 30") {
+				t.Fatalf("sandbox args missing --max-turns 30: %v", cmd.Args)
+			}
+			if strings.Count(joined, "--max-turns") != 1 {
+				t.Fatalf("sandbox args duplicated --max-turns: %v", cmd.Args)
+			}
+			if !strings.Contains(joined, "--fallback-model sonnet") {
+				t.Fatalf("sandbox args missing --fallback-model sonnet: %v", cmd.Args)
 			}
 		})
 	}

@@ -68,6 +68,7 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 		{"foreign landing yields while its shared provider is full", 0, false, "", "shared provider", false},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			t.Parallel()
 			hydrationAttempts := map[string]int{"hydration": 1, "hydration budget": 1}[scenario.contract]
 			now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
 			details := &memoryRunDetails{}
@@ -216,6 +217,17 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 			}
 			for _, f := range []nativeFixture{preferred, general} {
 				approveHubTestPolicy(t, preferred.service, f.base+"/policy", hubTestPolicy())
+			}
+			if scenario.contract == "" && !scenario.ready {
+				requireNativeStatus(t, performHubAPIRequest(t, preferred.service, http.MethodPut, preferred.base+"/model-selection", testHubAdminToken, map[string]any{
+					"idempotency_key":   "preferred-unavailable-backend",
+					"expected_revision": "1",
+					"selection": map[string]any{
+						"stages": map[string]any{
+							"code": map[string]any{"backend": "claude", "model": "claude-sonnet-4-6"},
+						},
+					},
+				}), http.StatusOK)
 			}
 			signedOutProject := scenario.contract == "sign in"
 			var providerCandidates []tracker.NativeCapacityCandidate

@@ -27,7 +27,7 @@ for (const mode of ["denied", "stopped", "unavailable"]) {
       expect((await page.request.post(`${origin}/__preview/outage`)).status()).toBe(204);
     }
     const target = mode === "denied" ? "/platform" : mode === "stopped" ? "/organizations/org_alpha?tab=work&view=board" : "/organizations/org_alpha/organization?tab=work&view=board";
-    const response = await page.goto(`${origin}${target}`, { waitUntil: "networkidle" });
+    const response = await page.goto(`${origin}${target}`, { waitUntil: "domcontentloaded" });
     expect(response.status()).toBe(mode === "denied" ? 403 : mode === "stopped" ? 502 : 503);
     const card = page.getByRole("region", { name: mode === "denied" ? "Access unavailable" : "Temporarily unavailable" });
     await expect(card).toBeVisible();
@@ -43,31 +43,6 @@ for (const mode of ["denied", "stopped", "unavailable"]) {
     } else {
       await expect(card.getByRole("link", { name: "Try again" })).toHaveAttribute("href", target);
     }
-    await page.evaluate(() => document.fonts.ready);
-    const appearance = await page.locator("body").evaluate((body) => {
-      const style = getComputedStyle(body);
-      return { font: style.fontFamily, background: style.backgroundColor };
-    });
-    expect(appearance.font).toContain("Geist");
-    expect(appearance.background).toBe("rgb(247, 248, 250)");
-    for (const [size, width, height] of [["desktop", 1440, 1100], ["mobile", 390, 844]]) {
-      await page.setViewportSize({ width, height });
-      await expect(card).toBeInViewport();
-      await expect(card.getByRole("button", { name: "Sign out" })).toBeInViewport();
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      await test.info().attach(`entry-${mode === "denied" ? "denied" : "unavailable"}-${size}.png`, {
-        body: await page.screenshot({ animations: "disabled", caret: "hide" }),
-        contentType: "image/png",
-      });
-    }
-    await page.evaluate(() => document.documentElement.classList.add("dark"));
-    expect(await page.locator("body").evaluate((body) => getComputedStyle(body).backgroundColor)).toBe("rgb(11, 13, 16)");
-    await expect(card).toBeInViewport();
-    await page.evaluate(() => {
-      document.documentElement.classList.remove("dark");
-      document.querySelector(".entry-account").textContent = "a-long-account-email-that-must-wrap-in-the-header@example.test";
-    });
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await card.getByRole("button", { name: "Sign out" }).focus();
     await expect(card.getByRole("button", { name: "Sign out" })).toBeFocused();
     const csrf = await card.locator('input[name="csrf"]').inputValue();

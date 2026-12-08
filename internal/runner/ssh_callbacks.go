@@ -226,7 +226,11 @@ func NewSSHCallbackHandler(request RunRequest, sessions SessionStore, checker Bu
 					Message  string
 					Eligible bool
 				}{message, eligible}, err
-			case "PhaseReceipts", "VerifyPhaseAuthority", "RecordPhaseReceipt", "StartPhased", "SetPhaseProvider", "LatestRoundVerdict", "RecordRoundVerdict", "FreezeExecutionChecklist", "ExecutionChecklist":
+			case "FreezeExecutionChecklist":
+				return nil, nil
+			case "ExecutionChecklist":
+				return (*tracker.ExecutionChecklist)(nil), nil
+			case "PhaseReceipts", "VerifyPhaseAuthority", "RecordPhaseReceipt", "StartPhased", "SetPhaseProvider", "LatestRoundVerdict", "RecordRoundVerdict":
 				if _, ok := request.Execution.(PhaseReceiptExecution); !ok && name == "PhaseReceipts" {
 					return (*tracker.NativePhaseContinuation)(nil), nil
 				}

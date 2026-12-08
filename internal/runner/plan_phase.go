@@ -98,7 +98,7 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 	if timeout <= 0 {
 		timeout = sessiontimeout.DefaultTurn
 	}
-	turn := AgentTurnRequest{Workspace: info.Path, ReadOnly: true, MaxTurns: 1, MaxDuration: timeout,
+	turn := AgentTurnRequest{Workspace: info.Path, ReadOnly: true, MaxTurns: agentConfig.MaxTurns, MaxDuration: timeout,
 		Model: model, ModelProvider: modelProvider, ServiceTier: tier, ReasoningEffort: effort, Environment: environment,
 		MaxRSSBytes: r.maxAgentRSSBytes, RSSPollInterval: r.rssPollInterval, processRSS: r.processRSS}
 	var totalTokens int64

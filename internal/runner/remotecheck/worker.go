@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -33,21 +34,64 @@ const (
 type CommandRunner func(ctx context.Context, dir string, env []string, command string) (exitCode int, output string, err error)
 
 type Worker struct {
-	Client        Client
-	Checkout      *WarmCheckout
-	RunnerID      string
-	RunnerOS      string
-	RunnerArch    string
+	Client          Client
+	Checkout        *WarmCheckout
+	RunnerID        string
+	RunnerOS        string
+	RunnerArch      string
 	GoVersion       string
 	Capabilities    []string
 	AllowedCommands []string
 	MaxOrgRunning   int
-	LeaseSeconds  int
-	RenewInterval time.Duration
-	RunCommand    CommandRunner
+	LeaseSeconds    int
+	RenewInterval   time.Duration
+	RunCommand      CommandRunner
+
+	drainMu sync.Mutex
+	drainCh chan struct{}
+}
+
+func (w *Worker) drainSignal() chan struct{} {
+	w.drainMu.Lock()
+	defer w.drainMu.Unlock()
+	if w.drainCh == nil {
+		w.drainCh = make(chan struct{})
+	}
+	return w.drainCh
+}
+
+func (w *Worker) BeginDrain() {
+	if w == nil {
+		return
+	}
+	w.drainMu.Lock()
+	defer w.drainMu.Unlock()
+	if w.drainCh == nil {
+		w.drainCh = make(chan struct{})
+	}
+	select {
+	case <-w.drainCh:
+	default:
+		close(w.drainCh)
+	}
+}
+
+func (w *Worker) draining() bool {
+	if w == nil {
+		return false
+	}
+	select {
+	case <-w.drainSignal():
+		return true
+	default:
+		return false
+	}
 }
 
 func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
+	if w.draining() {
+		return false, nil
+	}
 	runnerOS := strings.TrimSpace(w.RunnerOS)
 	if runnerOS == "" {
 		runnerOS = runtime.GOOS
@@ -133,27 +177,32 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		exitCode = 1
 		output = "refused untrusted remote check job requester or ref"
 		attribution = tracker.RemoteCheckFailureSource
-	} else if prep, prepErr := w.Checkout.Prepare(runCtx, job.HeadSHA, job.GitRef); prepErr != nil {
-		exitCode = 1
-		output = prepErr.Error()
-		attribution = tracker.RemoteCheckFailureInstance
 	} else {
-		execFn := w.RunCommand
-		if execFn == nil {
-			execFn = defaultShellCommandRunner
-		}
-		var execErr error
-		exitCode, output, execErr = execFn(runCtx, w.Checkout.Dir, prep.Env, job.Command)
-		if execErr != nil {
-			if output == "" {
-				output = execErr.Error()
+		releaseActive := w.Checkout.AcquireActive()
+		defer releaseActive()
+		defer w.Checkout.CleanScratch()
+		if prep, prepErr := w.Checkout.Prepare(runCtx, job.HeadSHA, job.GitRef); prepErr != nil {
+			exitCode = 1
+			output = prepErr.Error()
+			attribution = tracker.RemoteCheckFailureInstance
+		} else {
+			execFn := w.RunCommand
+			if execFn == nil {
+				execFn = defaultShellCommandRunner
 			}
-			if exitCode == 0 {
-				exitCode = 1
+			var execErr error
+			exitCode, output, execErr = execFn(runCtx, w.Checkout.Dir, prep.Env, job.Command)
+			if execErr != nil {
+				if output == "" {
+					output = execErr.Error()
+				}
+				if exitCode == 0 {
+					exitCode = 1
+				}
 			}
-		}
-		if exitCode != 0 {
-			attribution = classifyCheckFailure(output, execErr)
+			if exitCode != 0 {
+				attribution = classifyCheckFailure(output, execErr)
+			}
 		}
 	}
 
@@ -193,20 +242,34 @@ func (w *Worker) RunLoop(ctx context.Context, pollInterval time.Duration) error 
 	if pollInterval <= 0 {
 		pollInterval = 2 * time.Second
 	}
+	drainCh := w.drainSignal()
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if w.draining() {
+			return nil
 		}
 		handled, err := w.RunOnce(ctx)
 		if err != nil && ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if w.draining() {
+			return nil
+		}
 		if handled {
 			continue
 		}
 		jitter := cryptoJitter(pollInterval/4 + 1)
-		if err := sleepWithContext(ctx, pollInterval+jitter); err != nil {
-			return err
+		timer := time.NewTimer(pollInterval + jitter)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-drainCh:
+			timer.Stop()
+			return nil
+		case <-timer.C:
 		}
 	}
 }
@@ -285,6 +348,8 @@ func classifyCheckFailure(output string, err error) string {
 		"ext4-fs",
 		"nbd0:",
 		"read-only file system",
+		"no space left on device",
+		"enospc",
 		"storage not ready",
 		"input/output error",
 		"sigbus",

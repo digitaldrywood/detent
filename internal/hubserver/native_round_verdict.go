@@ -339,9 +339,13 @@ func (o nativeRoundOwner) assess(ctx context.Context, input progresscheck.Public
 		return record, err
 	}
 	criteria := contract.AcceptanceCriteria(issue.Body)
-	record.CriteriaRevision, err = hubapi.CommandHash(criteria)
+	record.CriteriaRevision, err = progresscheck.CriteriaRevision(criteria)
 	if err != nil {
 		return record, err
+	}
+	if (len(criteria) > 0 && input.CriteriaRevision != record.CriteriaRevision) ||
+		(len(criteria) == 0 && input.CriteriaRevision != "" && input.CriteriaRevision != record.CriteriaRevision) {
+		return record, &hubapi.NativeError{Code: "criteria_revision_mismatch", Status: http.StatusConflict, Message: "The issue acceptance criteria changed during the round", PublicMessage: true}
 	}
 
 	attempt, err := o.service.readNativeAttemptTenant(ctx, o.scope, string(o.item), input.AttemptID)
@@ -361,15 +365,6 @@ func (o nativeRoundOwner) assess(ctx context.Context, input progresscheck.Public
 		if record.Disposition == "" || command != nil && command.HeadSHA == input.HeadSHA && command.ExitCode != 0 {
 			return record, hubapi.NativePublicInvalid("Completed round requires verified landing or no-change evidence for its source")
 		}
-	}
-	list, err := o.service.readExecutionChecklist(ctx, o.scope, input.AttemptID)
-	if err != nil {
-		o.service.config.Logger.WarnContext(ctx, "read round checklist", "error", err, "attempt_id", input.AttemptID)
-	}
-	if err == nil && list != nil && list.Revision == progresscheck.ChecklistRevision(issue.Body, input.PolicyID) &&
-		(input.ChecklistRevision == "" || list.Revision == input.ChecklistRevision) {
-		record.ChecklistRevision = list.Revision
-		record.ChecklistChanges = progresscheck.ChecklistChanges(list.Checks, record, attempt.Runtime, attempt.Steps)
 	}
 
 	if !exactCommand || command.ReceiptID == "" {
@@ -396,7 +391,7 @@ func (o nativeRoundOwner) assess(ctx context.Context, input progresscheck.Public
 		}
 		previouslyVerified := statuses[entry.Criterion]
 		if command.ExitCode == 0 && entry.Kind == gate.EvidenceReceipt && entry.HeadSHA == input.HeadSHA &&
-			entry.TreeSHA == input.TreeSHA && strings.TrimSpace(entry.Behavior) != "" && strings.TrimSpace(entry.Reference) != "" {
+			entry.TreeSHA == input.TreeSHA {
 			if !slices.Contains(record.VerifiedCriteria, entry.Criterion) {
 				record.VerifiedCriteria = append(record.VerifiedCriteria, entry.Criterion)
 			}

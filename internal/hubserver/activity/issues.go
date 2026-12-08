@@ -18,6 +18,8 @@ type activityIssueAttempt struct {
 	started, ended        time.Time
 	role, runner, session string
 	live                  bool
+	durationSeconds       float64
+	durationComplete      bool
 }
 
 func activityLaneRole(lane tracker.NativeState) string {
@@ -150,7 +152,19 @@ func activityIssueWork(issue *operatortool.ActivityIssue, attempts []activityIss
 	all := []activityWorkInterval{}
 	live := false
 	slices.SortFunc(attempts, func(a, b activityIssueAttempt) int { return a.started.Compare(b.started) })
-	for _, attempt := range attempts {
+	overlapsOther := func(index int) bool {
+		cur := attempts[index]
+		for j, other := range attempts {
+			if j == index || other.ended.Before(issue.ClockStartedAt) || !other.started.Before(end) {
+				continue
+			}
+			if cur.started.Before(other.ended) && other.started.Before(cur.ended) {
+				return true
+			}
+		}
+		return false
+	}
+	for index, attempt := range attempts {
 		live = live || attempt.live
 		if attempt.ended.Before(issue.ClockStartedAt) || !attempt.started.Before(end) {
 			continue
@@ -180,6 +194,20 @@ func activityIssueWork(issue *operatortool.ActivityIssue, attempts []activityIss
 		roles[attempt.role] = role
 		runtime := attempt.run.Runtime
 		if runtime == nil || len(runtime.Phases) == 0 {
+			if attempt.durationComplete && !attempt.started.Before(issue.ClockStartedAt) && !attempt.ended.After(end) {
+				if overlapsOther(index) {
+					issue.Partial = true
+				}
+				if attempt.durationSeconds > 0 {
+					to := hubapi.MinTime(attempt.started.Add(time.Duration(attempt.durationSeconds*float64(time.Second))), attempt.ended)
+					if to.After(attempt.started) {
+						interval := activityWorkInterval{attempt.started, to}
+						all = append(all, interval)
+						byRole[attempt.role] = append(byRole[attempt.role], interval)
+					}
+				}
+				continue
+			}
 			issue.Partial = true
 			continue
 		}

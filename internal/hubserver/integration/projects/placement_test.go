@@ -97,6 +97,11 @@ func TestPlacementClaims(t *testing.T) {
 					capacity = 2
 				}
 				local = placementFixtureRunner(t, f, "local-runner", "local", false, capacity, models...)
+				if test.local == "incompatible" {
+					incompatible := hubfixture.CapacityReport(f.Hub.Config.Clock())
+					incompatible.Provider, incompatible.Backend, incompatible.Models, incompatible.MaxConcurrent, incompatible.SharedAccountAlias = "anthropic", "claude", []string{"claude-sonnet-4-6"}, capacity, "local"
+					hubfixture.PublishCapacity(t, f, local, incompatible)
+				}
 				if test.desired >= 0 {
 					other := placementFixtureRunner(t, f, "other-local", "other", false, 2, models...)
 					placementFixtureRunner(t, f, "idle-local", "idle", false, 1, models...)
@@ -329,6 +334,13 @@ func TestPlacementDemandAndCapacity(t *testing.T) {
 				runnerScope = "organization"
 			}
 			sprite := placementFixtureRunnerWithScope(t, f, "sprite-runner", "sprite", true, 1, runnerScope, "gpt-6.1-sol", "gpt-6-astra", "test-model")
+			if test.model == "gpt-6-astra" {
+				codexReport := hubfixture.CapacityReport(f.Hub.Config.Clock())
+				codexReport.Models, codexReport.MaxConcurrent, codexReport.SharedAccountAlias = []string{"gpt-6.1-sol", "gpt-6-astra", "test-model"}, 1, "sprite"
+				claudeReport := hubfixture.CapacityReport(f.Hub.Config.Clock())
+				claudeReport.Provider, claudeReport.Backend, claudeReport.Models, claudeReport.MaxConcurrent, claudeReport.SharedAccountAlias = "anthropic", "claude", []string{"claude-sonnet-4-6"}, 1, "sprite"
+				hubfixture.PublishCapacity(t, f, sprite, codexReport, claudeReport)
+			}
 			for i := range test.locals {
 				account := fmt.Sprintf("local%d", i)
 				if test.shared {
@@ -376,10 +388,13 @@ func TestPlacementDemandAndCapacity(t *testing.T) {
 			case "leased":
 				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/claims", sprite.Redemption.Credential, hubfixture.ProviderClaim(sprite, third, "leased")), http.StatusOK)
 			}
+			var overrides []tracker.NativeCapacityCandidate
 			if test.model != "" {
-				body := third.Body + "\n```detent-agent\nschema: 1\nmodel: " + test.model + "\n```"
-				response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPatch, f.Base+"/work-items/"+string(third.WorkItemID), f.Token, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: hubapi.NewID("model")}, ExpectedRevision: third.Revision, Body: &body})
-				hubfixture.RequireStatus(t, response, http.StatusOK)
+				overrides = []tracker.NativeCapacityCandidate{{
+					WorkItemID:  third.WorkItemID,
+					Revision:    third.Revision,
+					Requirement: providercapacity.Requirement{Role: "code", Backend: "claude", Model: "claude-sonnet-4-6"},
+				}}
 			}
 			if test.pending {
 				placementFixtureWrite(t, f, func(w tenantstore.Writer) error {
@@ -414,7 +429,7 @@ func TestPlacementDemandAndCapacity(t *testing.T) {
 			}
 
 			placement := testPlacementOps(f.Hub)
-			decision, err := placement.ReadPlacementSnapshot(t.Context(), scope, f.Hub.Config.Clock(), nil)
+			decision, err := placement.ReadPlacementSnapshot(t.Context(), scope, f.Hub.Config.Clock(), overrides)
 			if err != nil {
 				t.Fatal(err)
 			}
