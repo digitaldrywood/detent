@@ -1424,16 +1424,18 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 		t.Parallel()
 		complete := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
 		for _, tc := range []struct {
-			name                 string
-			retainedLease        bool
-			currentBaseWork      bool
-			interruptAfterRebase bool
-			retainedLostLocal    bool
-			dirtyPendingEdit     bool
-			staleFence           bool
-			wantAgentCalls       int
-			wantNextPhase        string
-			wantOnNewBase        bool
+			name                   string
+			retainedLease          bool
+			currentBaseWork        bool
+			interruptAfterRebase   bool
+			retainedLostLocal      bool
+			retainedMismatchedRefs bool
+			mergeOnlyFile          bool
+			dirtyPendingEdit       bool
+			staleFence             bool
+			wantAgentCalls         int
+			wantNextPhase          string
+			wantOnNewBase          bool
 		}{
 			{
 				name:           "ordinary resume with retained lease preserves phase commit and next phase",
@@ -1465,6 +1467,16 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				wantOnNewBase:        true,
 			},
 			{
+				name:                 "current-base rework with retained merge checkpoint interrupted after rebase preserves merge-only file",
+				retainedLease:        true,
+				currentBaseWork:      true,
+				mergeOnlyFile:        true,
+				interruptAfterRebase: true,
+				wantAgentCalls:       2,
+				wantNextPhase:        "implement",
+				wantOnNewBase:        true,
+			},
+			{
 				name:             "current-base rework with retained dirty edit preserves pending edit on current base",
 				retainedLease:    true,
 				currentBaseWork:  true,
@@ -1480,9 +1492,25 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				retainedLostLocal: true,
 			},
 			{
+				name:                   "current-base rework with retained checkout and mismatched phase-rebase refs refuses before agent",
+				retainedLease:          true,
+				currentBaseWork:        true,
+				retainedLostLocal:      true,
+				retainedMismatchedRefs: true,
+			},
+			{
 				name:            "current-base rework with replacement runner restores phase commit, rebases onto current base, and enters implement",
 				retainedLease:   false,
 				currentBaseWork: true,
+				wantAgentCalls:  1,
+				wantNextPhase:   "implement",
+				wantOnNewBase:   true,
+			},
+			{
+				name:            "current-base rework with replacement runner and pushed merge checkpoint preserves merge-only file at agent entry",
+				retainedLease:   false,
+				currentBaseWork: true,
+				mergeOnlyFile:   true,
 				wantAgentCalls:  1,
 				wantNextPhase:   "implement",
 				wantOnNewBase:   true,
@@ -1519,6 +1547,19 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				writeLocalProgressFile(t, seedInfo.Path, "phase-work.txt", "pushed phase commit\n")
 				runRunnerGit(t, seedInfo.Path, "add", "phase-work.txt")
 				runRunnerGit(t, seedInfo.Path, "commit", "-m", "pushed phase work")
+				if tc.mergeOnlyFile {
+					itemBranch := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "--abbrev-ref", "HEAD"))
+					runRunnerGit(t, seedInfo.Path, "checkout", "-b", "merge-side", oldBase)
+					writeLocalProgressFile(t, seedInfo.Path, "side-work.txt", "side branch commit\n")
+					runRunnerGit(t, seedInfo.Path, "add", "side-work.txt")
+					runRunnerGit(t, seedInfo.Path, "commit", "-m", "side branch work")
+					runRunnerGit(t, seedInfo.Path, "checkout", itemBranch)
+					runRunnerGit(t, seedInfo.Path, "merge", "--no-commit", "--no-ff", "merge-side")
+					writeLocalProgressFile(t, seedInfo.Path, "merge-only.txt", "merge-only content\n")
+					runRunnerGit(t, seedInfo.Path, "add", "merge-only.txt")
+					runRunnerGit(t, seedInfo.Path, "commit", "-m", "merge side with merge-only content")
+					runRunnerGit(t, seedInfo.Path, "branch", "-D", "merge-side")
+				}
 				phaseHead := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "HEAD"))
 				phaseTree := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "HEAD^{tree}"))
 				publishBranch := seedInfo.PublishBranch()
@@ -1530,6 +1571,10 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 
 				if tc.retainedLostLocal {
 					runRunnerGit(t, seedInfo.Path, "reset", "--hard", oldBase)
+					if tc.retainedMismatchedRefs {
+						runRunnerGit(t, seedInfo.Path, "update-ref", "--no-deref", "refs/worktree/detent-phase-rebase/from", phaseHead)
+						runRunnerGit(t, seedInfo.Path, "update-ref", "--no-deref", "refs/worktree/detent-phase-rebase/to", oldBase)
+					}
 				}
 				if tc.dirtyPendingEdit {
 					writeLocalProgressFile(t, seedInfo.Path, "README.md", "pending local edit\n")
@@ -1628,6 +1673,11 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					agentObservedBase = strings.TrimSpace(runRunnerGit(t, baseAgent.request.Workspace, "merge-base", "HEAD", newBase))
 					if got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "phase-work.txt")); got != "pushed phase commit\n" {
 						t.Fatalf("phase commit work lost after rebase: %q", got)
+					}
+					if tc.mergeOnlyFile {
+						if got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "merge-only.txt")); got != "merge-only content\n" {
+							t.Fatalf("merge-only file lost after rebase: %q", got)
+						}
 					}
 					if got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "develop-gate.sh")); got != "echo current-base\n" {
 						t.Fatalf("current base update missing after rebase: %q", got)

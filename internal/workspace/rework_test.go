@@ -615,15 +615,19 @@ func TestGitIndexChecksumDetectsChangeUnderSkipHash(t *testing.T) {
 func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 	t.Parallel()
 	staleFenceErr := errors.New("stale fencing token")
+	interruptedErr := errors.New("interrupted rework preparation")
 	for _, tc := range []struct {
 		name                      string
 		requireCurrentBase        bool
 		advanceBase               bool
 		itemCommit                bool
+		mergeCommitOnlyFile       bool
 		dirtyStaged               bool
 		dirtyUnstaged             bool
 		dirtyStagedDeleteReplaced bool
 		dirtyConflict             bool
+		interruptAfterReset       bool
+		interruptAfterRebase      bool
 		conflict                  bool
 		staleFence                bool
 		wantStatus                MergePrepareStatus
@@ -643,6 +647,24 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			itemCommit:         true,
 			wantStatus:         MergePrepareStatusClean,
 			wantRebased:        true,
+		},
+		{
+			name:                "stale base with merge checkpoint preserves merge-only file on current base",
+			requireCurrentBase:  true,
+			advanceBase:         true,
+			itemCommit:          true,
+			mergeCommitOnlyFile: true,
+			wantStatus:          MergePrepareStatusClean,
+			wantRebased:         true,
+		},
+		{
+			name:                "stale base with conflicting merge checkpoint reports conflict and preserves head",
+			requireCurrentBase:  true,
+			advanceBase:         true,
+			itemCommit:          true,
+			mergeCommitOnlyFile: true,
+			conflict:            true,
+			wantStatus:          MergePrepareStatusConflict,
 		},
 		{
 			name:               "stale base without item commits fast-forwards to current base",
@@ -670,11 +692,33 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			wantRebased:        true,
 		},
 		{
+			name:                "interrupted after reset before replay recovers staged and unstaged edits under same lease",
+			requireCurrentBase:  true,
+			advanceBase:         true,
+			itemCommit:          true,
+			dirtyStaged:         true,
+			dirtyUnstaged:       true,
+			interruptAfterReset: true,
+			wantStatus:          MergePrepareStatusDirty,
+			wantRebased:         true,
+		},
+		{
 			name:                      "stale base with staged deletion and untracked replacement preserves both index deletion and working-tree bytes",
 			requireCurrentBase:        true,
 			advanceBase:               true,
 			itemCommit:                true,
 			dirtyStagedDeleteReplaced: true,
+			wantStatus:                MergePrepareStatusDirty,
+			wantRebased:               true,
+		},
+		{
+			name:                      "interrupted after rebase before replay recovers staged deletion and untracked replacement under same lease",
+			requireCurrentBase:        true,
+			advanceBase:               true,
+			itemCommit:                true,
+			dirtyStaged:               true,
+			dirtyStagedDeleteReplaced: true,
+			interruptAfterRebase:      true,
 			wantStatus:                MergePrepareStatusDirty,
 			wantRebased:               true,
 		},
@@ -718,6 +762,19 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				writeCheckpointFile(t, f.info.Path, "feature.txt", "item work\n")
 				runGit(t, f.info.Path, "add", "feature.txt")
 				runGit(t, f.info.Path, "commit", "-m", "item work")
+				if tc.mergeCommitOnlyFile {
+					itemBranch := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "--abbrev-ref", "HEAD"))
+					runGit(t, f.info.Path, "checkout", "-b", "merge-side", oldBase)
+					writeCheckpointFile(t, f.info.Path, "side.txt", "side branch work\n")
+					runGit(t, f.info.Path, "add", "side.txt")
+					runGit(t, f.info.Path, "commit", "-m", "side work")
+					runGit(t, f.info.Path, "checkout", itemBranch)
+					runGit(t, f.info.Path, "merge", "--no-commit", "--no-ff", "merge-side")
+					writeCheckpointFile(t, f.info.Path, "merge-only.txt", "merge resolution file\n")
+					runGit(t, f.info.Path, "add", "merge-only.txt")
+					runGit(t, f.info.Path, "commit", "-m", "merge side with merge-only file")
+					runGit(t, f.info.Path, "branch", "-D", "merge-side")
+				}
 			} else {
 				runGit(t, f.info.Path, "reset", "--hard", oldBase)
 			}
@@ -766,6 +823,28 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				return ctx.Err()
 			}
 
+			if tc.interruptAfterReset || tc.interruptAfterRebase {
+				if tc.interruptAfterReset {
+					f.backend.reworkAfterResetHook = func(context.Context) error {
+						f.backend.reworkAfterResetHook = nil
+						return interruptedErr
+					}
+				}
+				if tc.interruptAfterRebase {
+					f.backend.reworkAfterRebaseHook = func(context.Context) error {
+						f.backend.reworkAfterRebaseHook = nil
+						return interruptedErr
+					}
+				}
+				_, firstErr := f.backend.PrepareRework(t.Context(), f.info, issue, MergePrepareOptions{TargetBranch: "main"}, validate)
+				if !errors.Is(firstErr, interruptedErr) {
+					t.Fatalf("first PrepareRework() err = %v, want %v", firstErr, interruptedErr)
+				}
+				if dirtyAfterInterrupt, dErr := reworkWorktreeDirty(t.Context(), f.info.Path); dErr != nil || dirtyAfterInterrupt {
+					t.Fatalf("expected clean worktree at post-reset interruption boundary: dirty=%t err=%v", dirtyAfterInterrupt, dErr)
+				}
+			}
+
 			result, err := f.backend.PrepareRework(t.Context(), f.info, issue, MergePrepareOptions{TargetBranch: "main"}, validate)
 			if tc.staleFence {
 				if !errors.Is(err, staleFenceErr) {
@@ -785,6 +864,9 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			if result.BaseSHA != currentBase {
 				t.Fatalf("PrepareRework() base = %q, want %q", result.BaseSHA, currentBase)
 			}
+			if _, pendingErr := runGitAt(t.Context(), f.info.Path, "rev-parse", "--verify", "--quiet", worktreeReworkPendingRef+"^{commit}"); pendingErr == nil {
+				t.Fatalf("PrepareRework() left %s ref behind after completion", worktreeReworkPendingRef)
+			}
 
 			headAfter := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
 			if tc.conflict {
@@ -800,6 +882,11 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				}
 				if headAfter != headBefore {
 					t.Fatalf("conflict changed HEAD from %s to %s", headBefore, headAfter)
+				}
+				if tc.mergeCommitOnlyFile {
+					if got := readFile(t, filepath.Join(f.info.Path, "merge-only.txt")); got != "merge resolution file\n" {
+						t.Fatalf("merge conflict lost merge-only file: %q", got)
+					}
 				}
 				if tc.dirtyConflict {
 					if got := readFile(t, filepath.Join(f.info.Path, "README.md")); got != "conflicting local edit\n" {
@@ -825,12 +912,23 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				if got := readFile(t, filepath.Join(f.info.Path, "feature.txt")); got != "item work\n" {
 					t.Fatalf("rebased worktree lost item work: %q", got)
 				}
+				if tc.mergeCommitOnlyFile {
+					if got := readFile(t, filepath.Join(f.info.Path, "side.txt")); got != "side branch work\n" {
+						t.Fatalf("rebased merge checkpoint lost side work: %q", got)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "merge-only.txt")); got != "merge resolution file\n" {
+						t.Fatalf("rebased merge checkpoint lost merge-only file: %q", got)
+					}
+				}
 				if got := readFile(t, filepath.Join(f.info.Path, "gate-update.txt")); got != "new gate script\n" {
 					t.Fatalf("rebased worktree missing current base update: %q", got)
 				}
 				if tc.dirtyStaged {
 					if got := runGit(t, f.info.Path, "show", ":staged-pending.txt"); got != "pending staged edit\n" {
 						t.Fatalf("rebased index lost staged edit: %q", got)
+					}
+					if got := readFile(t, filepath.Join(f.info.Path, "staged-pending.txt")); got != "pending staged edit\n" {
+						t.Fatalf("rebased worktree lost staged edit bytes: %q", got)
 					}
 				}
 				if tc.dirtyUnstaged {

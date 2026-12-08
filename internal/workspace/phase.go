@@ -13,8 +13,7 @@ import (
 )
 
 const (
-	worktreePhaseRebaseFromRef = "refs/worktree/detent-phase-rebase/from"
-	worktreePhaseRebaseToRef   = "refs/worktree/detent-phase-rebase/to"
+	worktreePhaseRebaseToRef = "refs/worktree/detent-phase-rebase/to"
 )
 
 var ErrItemPhaseSource = errors.New("item phase source requires recovery")
@@ -138,38 +137,18 @@ func verifyRetainedPhaseAncestry(ctx context.Context, path, target, head string,
 	if err == nil || !requireCurrentBase {
 		return err
 	}
-	if from, to, ok := readWorktreePhaseRebase(ctx, path); ok {
-		if verifyPublishedChangeAncestry(ctx, path, target, from) == nil &&
-			verifyPublishedChangeAncestry(ctx, path, to, head) == nil {
-			return nil
-		}
-	}
 	if rebasedCommitsPreserved(ctx, path, target, head) {
+		return nil
+	}
+	if rebasedTreePreserved(ctx, path, target, head) {
 		return nil
 	}
 	return err
 }
 
-func recordWorktreePhaseRebase(ctx context.Context, path, origHead, rebasedHead string, issue Issue) error {
-	if !gitexec.ValidHead(origHead) || !gitexec.ValidHead(rebasedHead) || origHead == rebasedHead {
+func recordWorktreePhaseRebase(ctx context.Context, path, rebasedHead string) error {
+	if !gitexec.ValidHead(rebasedHead) {
 		return nil
-	}
-	from := origHead
-	if existingFrom, existingTo, ok := readWorktreePhaseRebase(ctx, path); ok {
-		target := ""
-		if issue.PhaseSource != nil {
-			target = issue.PhaseSource.HeadSHA
-		}
-		if target == "" {
-			target = issue.PublishedChangeHeadSHA
-		}
-		if (target == "" || verifyPublishedChangeAncestry(ctx, path, target, origHead) != nil) &&
-			verifyPublishedChangeAncestry(ctx, path, existingTo, origHead) == nil {
-			from = existingFrom
-		}
-	}
-	if _, err := runGitAt(ctx, path, "-c", "core.hooksPath="+os.DevNull, "update-ref", "--no-deref", worktreePhaseRebaseFromRef, from); err != nil {
-		return fmt.Errorf("record phase rebase source: %w", err)
 	}
 	if _, err := runGitAt(ctx, path, "-c", "core.hooksPath="+os.DevNull, "update-ref", "--no-deref", worktreePhaseRebaseToRef, rebasedHead); err != nil {
 		return fmt.Errorf("record phase rebase head: %w", err)
@@ -177,24 +156,32 @@ func recordWorktreePhaseRebase(ctx context.Context, path, origHead, rebasedHead 
 	return nil
 }
 
-func readWorktreePhaseRebase(ctx context.Context, path string) (string, string, bool) {
-	fromOut, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", worktreePhaseRebaseFromRef+"^{commit}")
-	if err != nil {
-		return "", "", false
-	}
+func readWorktreePhaseRebaseTo(ctx context.Context, path string) (string, bool) {
 	toOut, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", worktreePhaseRebaseToRef+"^{commit}")
 	if err != nil {
-		return "", "", false
+		return "", false
 	}
-	from, to := strings.TrimSpace(fromOut), strings.TrimSpace(toOut)
-	if !gitexec.ValidHead(from) || !gitexec.ValidHead(to) {
-		return "", "", false
+	to := strings.TrimSpace(toOut)
+	if !gitexec.ValidHead(to) {
+		return "", false
 	}
-	return from, to, true
+	return to, true
 }
 
 func rebasedCommitsPreserved(ctx context.Context, path, target, head string) bool {
 	if !gitexec.ValidHead(target) || !gitexec.ValidHead(head) {
+		return false
+	}
+	mergeBaseOut, err := gitexec.ReadPublicationSource(ctx, path, "merge-base", target, head)
+	if err != nil {
+		return false
+	}
+	mergeBase := strings.TrimSpace(mergeBaseOut)
+	if !gitexec.ValidHead(mergeBase) {
+		return false
+	}
+	mergesOut, err := gitexec.ReadPublicationSource(ctx, path, "rev-list", "--merges", "--max-count=1", mergeBase+".."+target)
+	if err != nil || strings.TrimSpace(mergesOut) != "" {
 		return false
 	}
 	output, err := gitexec.ReadPublicationSource(ctx, path, "cherry", head, target)
@@ -212,6 +199,77 @@ func rebasedCommitsPreserved(ctx context.Context, path, target, head string) boo
 		sawEquivalent = true
 	}
 	return sawEquivalent
+}
+
+func rebasedTreePreserved(ctx context.Context, path, target, head string) bool {
+	if !gitexec.ValidHead(target) || !gitexec.ValidHead(head) {
+		return false
+	}
+	candidates := []string{head}
+	if to, ok := readWorktreePhaseRebaseTo(ctx, path); ok && to != head && verifyPublishedChangeAncestry(ctx, path, to, head) == nil {
+		candidates = append(candidates, to)
+	}
+	recordedBases := recordedWorktreeReworkBases(ctx, path)
+	for _, rebased := range candidates {
+		rebasedTreeOut, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", rebased+"^{tree}")
+		if err != nil {
+			continue
+		}
+		rebasedTree := strings.TrimSpace(rebasedTreeOut)
+		if !gitexec.ValidHead(rebasedTree) {
+			continue
+		}
+		bases := make([]string, 0, len(recordedBases)+1)
+		seen := make(map[string]struct{}, len(recordedBases)+1)
+		addBase := func(sha string) {
+			if !gitexec.ValidHead(sha) {
+				return
+			}
+			if _, ok := seen[sha]; ok {
+				return
+			}
+			seen[sha] = struct{}{}
+			bases = append(bases, sha)
+		}
+		for _, base := range recordedBases {
+			addBase(base)
+		}
+		if parentOut, err := gitexec.ReadPublicationSource(ctx, path, "rev-parse", "--verify", "--quiet", rebased+"^^{commit}"); err == nil {
+			addBase(strings.TrimSpace(parentOut))
+		}
+		for _, base := range bases {
+			if verifyPublishedChangeAncestry(ctx, path, base, rebased) != nil {
+				continue
+			}
+			if verifyPublishedChangeAncestry(ctx, path, target, base) == nil {
+				continue
+			}
+			mergedOut, err := runGitAt(ctx, path, "merge-tree", "--write-tree", base, target)
+			if err != nil {
+				continue
+			}
+			mergedTree := strings.TrimSpace(strings.SplitN(mergedOut, "\n", 2)[0])
+			if mergedTree != "" && mergedTree == rebasedTree {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func recordedWorktreeReworkBases(ctx context.Context, path string) []string {
+	out, err := gitexec.ReadPublicationSource(ctx, path, "for-each-ref", "--format=%(objectname)", strings.TrimSuffix(worktreeReworkBasePrefix, "/"))
+	if err != nil {
+		return nil
+	}
+	var bases []string
+	for line := range strings.SplitSeq(out, "\n") {
+		sha := strings.TrimSpace(line)
+		if gitexec.ValidHead(sha) {
+			bases = append(bases, sha)
+		}
+	}
+	return bases
 }
 
 func verifyPublishedChangeAncestry(ctx context.Context, path, published, head string) error {
