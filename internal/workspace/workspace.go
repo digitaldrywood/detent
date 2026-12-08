@@ -586,14 +586,17 @@ func (l *sourceOperationLock) acquire(ctx context.Context) (func(), error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-l.permit:
+		var once sync.Once
 		return func() {
-			l.permit <- struct{}{}
+			once.Do(func() {
+				l.permit <- struct{}{}
+			})
 		}, nil
 	}
 }
 
-func (l *LocalGit) acquireSourceOperation(ctx context.Context) (func(), error) {
-	key := l.sourceRoot
+func AcquireSourceOperation(ctx context.Context, sourceDir string) (func(), error) {
+	key := strings.TrimSpace(sourceDir)
 	if key != "" {
 		commonDir, err := gitCommonDir(ctx, key)
 		if err != nil {
@@ -602,6 +605,10 @@ func (l *LocalGit) acquireSourceOperation(ctx context.Context) (func(), error) {
 		key = commonDir
 	}
 	return sourceOperationLockFor(key).acquire(ctx)
+}
+
+func (l *LocalGit) acquireSourceOperation(ctx context.Context) (func(), error) {
+	return AcquireSourceOperation(ctx, l.sourceRoot)
 }
 
 type worktreeOperationLock struct {
