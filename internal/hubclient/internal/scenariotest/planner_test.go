@@ -486,7 +486,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	clockNow := h.Clock().UTC()
 	dependencies := orchestrator.Dependencies{Connector: h.Connector, Scheduling: h.Scheduler, Runner: runBackend, Now: func() time.Time { return clockNow }, Logger: slog.New(slog.NewTextHandler(logs, nil))}
 	released := make(chan error, 1)
-	releaseScheduler := &nativePlanReleaseScheduler{Scheduler: h.Scheduler}
+	releaseScheduler := newNativePlanReleaseScheduler(h.Scheduler, nil)
 	if failure == "workspace" {
 		releaseScheduler.released = released
 	}
@@ -527,7 +527,6 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	}
 	restart := func() {
 		stopOrchestrator()
-		releaseScheduler.fetched.Store(false)
 		h.Native.ApplyHeartbeatChanges(nil)
 		replacementSource := filepath.Join(t.TempDir(), "source")
 		NativeChangeGit(t, source, "clone", "--", remote, replacementSource)
@@ -677,6 +676,17 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 			t.Fatalf("native handoff did not finish: running=%v retry=%v blocked=%v lane=%s last_phase=%s last_attempt=(%s) events=%+v", len(state.Running), state.Retry, state.Blocked, recovery.Issue.State, lastPhase, lastAttempt, state.RecentEvents)
 		}
 	}
+	testenv.WaitUntil(t, t.Context(), func() error {
+		state, err := orch.State(t.Context())
+		if err != nil {
+			return err
+		}
+		if len(state.Running) != 0 {
+			return fmt.Errorf("orchestrator still has %d running workers", len(state.Running))
+		}
+		return nil
+	})
+	releaseScheduler.NotifyAndWaitFetch(t, orch)
 	changes := h.Changes(t, issue.ID)
 	if failure == "workspace" {
 		current, err := h.Admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
@@ -1044,19 +1054,64 @@ type nativePlanRunObservation struct {
 
 type nativePlanReleaseScheduler struct {
 	*Scheduler
-	released chan<- error
-	fetched  atomic.Bool
+	released   chan<- error
+	wake       chan struct{}
+	fetchCount atomic.Int64
+}
+
+func newNativePlanReleaseScheduler(scheduler *Scheduler, released chan<- error) *nativePlanReleaseScheduler {
+	return &nativePlanReleaseScheduler{
+		Scheduler: scheduler,
+		released:  released,
+		wake:      make(chan struct{}, 1),
+	}
 }
 
 func (s *nativePlanReleaseScheduler) FetchCandidateIssues(ctx context.Context, request orchestrator.SchedulingRequest) ([]connector.Issue, error) {
-	if !s.fetched.Swap(true) {
-		return s.Scheduler.FetchCandidateIssues(ctx, request)
-	}
-	return nil, nil
+	issues, err := s.Scheduler.FetchCandidateIssues(ctx, request)
+	s.fetchCount.Add(1)
+	return issues, err
 }
 
-func (s *nativePlanReleaseScheduler) WaitCandidateChanges(ctx context.Context, _ string, _ chan<- struct{}) {
-	<-ctx.Done()
+func (s *nativePlanReleaseScheduler) WaitCandidateChanges(ctx context.Context, _ string, changes chan<- struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.wake:
+			select {
+			case changes <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (s *nativePlanReleaseScheduler) NotifyAndWaitFetch(t *testing.T, orch *orchestrator.Orchestrator) {
+	t.Helper()
+	before := s.fetchCount.Load()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+	testenv.WaitUntil(t, t.Context(), func() error {
+		if s.fetchCount.Load() > before {
+			return nil
+		}
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
+		return errors.New("waiting for candidate fetch after notification")
+	})
+	state, err := orch.State(t.Context())
+	if err != nil {
+		t.Fatalf("read orchestrator state after candidate notification: %v", err)
+	}
+	if len(state.Running) != 0 {
+		t.Fatalf("candidate notification unexpectedly redispatched work: running=%+v", state.Running)
+	}
 }
 
 func (s *nativePlanReleaseScheduler) ReleaseClaim(ctx context.Context, id, reason string) error {

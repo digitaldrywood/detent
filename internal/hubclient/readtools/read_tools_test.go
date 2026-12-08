@@ -755,6 +755,11 @@ func runNativeChangeOversizedReviewRecovery(t *testing.T, factories scenariotest
 			if err != nil || next.Fragment == nil || next.Read.Sections["reviews"].Complete || len(next.Detail.Reviews) != 0 {
 				t.Fatalf("oversized continuation did not return a bounded fragment: %v", err)
 			}
+			var second operatortool.ChangeResult
+			err = h.Native.Transport().Request(t.Context(), http.MethodGet, h.Native.Scope()+path+"?view=bounded&section=reviews&cursor="+next.Read.Sections["reviews"].NextCursor, nil, &second)
+			if err != nil || second.Fragment == nil || second.Fragment.Offset == 0 || second.Detail == nil || !reflect.DeepEqual(second.Detail.Summary, first.Detail.Summary) {
+				t.Fatalf("nonzero-offset fragment did not preserve change summary: err=%v fragment=%+v got=%+v want=%+v", err, second.Fragment, second.Detail, first.Detail.Summary)
+			}
 			newer, err := h.Admin.CreateChange(t.Context(), fixture.item, tracker.CreateChange{Mutation: api.NativeMutationKey(), Title: "Newer independent Change"})
 			if err != nil {
 				t.Fatal(err)

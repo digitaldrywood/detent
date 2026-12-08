@@ -125,13 +125,11 @@ func (s *Reads) ReadBoundedChangeRecord(ctx context.Context, scope hubscope.Nati
 		}
 		detail.Versions = []tracker.ChangeVersion{s.deps.BoundedChangeVersion(version)}
 	}
-	if selection.Offset == 0 {
-		summary, err := s.readBoundedChangeSummary(ctx, scope, change, current, selection.EvidenceSequence)
-		if err != nil {
-			return result, err
-		}
-		detail.Summary = summary
+	summary, err := s.readBoundedChangeSummary(ctx, scope, change, current, selection.EvidenceSequence)
+	if err != nil {
+		return result, err
 	}
+	detail.Summary = summary
 	if err := s.deps.LoadChangeExternalRecord(ctx, scope, tracker.NativeWorkItemID(args.ItemID), &detail); err != nil {
 		return result, err
 	}
@@ -485,7 +483,7 @@ func (s *Reads) readBoundedChangeSummary(ctx context.Context, scope hubscope.Nat
 		if err != nil {
 			return tracker.ChangeSummary{}, err
 		}
-		if err := AppendBoundedChangeEvidence(&detail, row, raw, nil); err != nil {
+		if err := appendSummaryChangeEvidence(&detail, row, raw); err != nil {
 			return tracker.ChangeSummary{}, err
 		}
 	}
