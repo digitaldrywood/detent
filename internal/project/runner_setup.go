@@ -28,19 +28,24 @@ import (
 
 const (
 	runnerSetupOutputLimit    = 1500
+	runnerSetupPendingOverlap = 128
 	runnerSetupCleanupTimeout = 15 * time.Second
 	runnerSetupMaxSymlinkHops = 40
 )
 
 var (
 	runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
+	runnerSetupPEMBegin       = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`)
+	runnerSetupPEMEnd         = regexp.MustCompile(`-----END [A-Z ]*PRIVATE KEY-----`)
 	runnerSetupSourceLock     = workspace.AcquireSourceOperation
 )
 
 type runnerSetupOutput struct {
-	mu        sync.Mutex
-	data      []byte
-	truncated bool
+	mu           sync.Mutex
+	data         []byte
+	pending      []byte
+	inPrivateKey bool
+	truncated    bool
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
@@ -51,33 +56,116 @@ func (b *runnerSetupOutput) Write(p []byte) (int, error) {
 func (b *runnerSetupOutput) append(p []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(p) == 0 {
+	for len(p) > 0 {
+		limit := min(len(p), runnerSetupOutputLimit)
+		chunk := p[:limit]
+		if idx := bytes.IndexByte(chunk, '\n'); idx >= 0 {
+			line := p[:idx+1]
+			p = p[idx+1:]
+			if len(b.pending) > 0 {
+				b.pending = append(b.pending, line...)
+				line = b.pending
+				b.pending = b.pending[:0]
+			}
+			emitted, nextInKey := processRunnerSetupPEM(line, b.inPrivateKey)
+			b.inPrivateKey = nextInKey
+			b.data, b.truncated = appendRunnerSetupTail(b.data, b.truncated, emitted)
+			continue
+		}
+		b.pending = append(b.pending, chunk...)
+		p = p[limit:]
+		b.drainPending()
+	}
+}
+
+func (b *runnerSetupOutput) drainPending() {
+	for len(b.pending) > runnerSetupOutputLimit {
+		if b.inPrivateKey {
+			if loc := runnerSetupPEMEnd.FindIndex(b.pending); loc != nil {
+				b.inPrivateKey = false
+				b.pending = append(b.pending[:0], b.pending[loc[1]:]...)
+				continue
+			}
+			keep := b.pending[len(b.pending)-runnerSetupPendingOverlap:]
+			b.pending = append(b.pending[:0], keep...)
+			return
+		}
+		if loc := runnerSetupPEMBegin.FindIndex(b.pending); loc != nil {
+			b.data, b.truncated = appendRunnerSetupTail(b.data, b.truncated, b.pending[:loc[0]])
+			b.data, b.truncated = appendRunnerSetupTail(b.data, b.truncated, []byte("[redacted]"))
+			b.inPrivateKey = true
+			b.pending = append(b.pending[:0], b.pending[loc[1]:]...)
+			continue
+		}
+		flushLen := len(b.pending) - runnerSetupPendingOverlap
+		b.data, b.truncated = appendRunnerSetupTail(b.data, b.truncated, b.pending[:flushLen])
+		b.pending = append(b.pending[:0], b.pending[flushLen:]...)
 		return
+	}
+}
+
+func processRunnerSetupPEM(chunk []byte, inPrivateKey bool) ([]byte, bool) {
+	var out []byte
+	for len(chunk) > 0 {
+		if inPrivateKey {
+			loc := runnerSetupPEMEnd.FindIndex(chunk)
+			if loc == nil {
+				return out, true
+			}
+			inPrivateKey = false
+			chunk = chunk[loc[1]:]
+			continue
+		}
+		loc := runnerSetupPEMBegin.FindIndex(chunk)
+		if loc == nil {
+			out = append(out, chunk...)
+			return out, false
+		}
+		out = append(out, chunk[:loc[0]]...)
+		out = append(out, "[redacted]"...)
+		inPrivateKey = true
+		chunk = chunk[loc[1]:]
+	}
+	return out, inPrivateKey
+}
+
+func appendRunnerSetupTail(dst []byte, truncated bool, p []byte) ([]byte, bool) {
+	if len(p) == 0 {
+		return dst, truncated
 	}
 	if len(p) > runnerSetupOutputLimit {
-		b.data = append(b.data[:0], p[len(p)-runnerSetupOutputLimit:]...)
-		b.truncated = true
-		return
+		dst = append(dst[:0], p[len(p)-runnerSetupOutputLimit:]...)
+		return dst, true
 	}
-	if overflow := len(b.data) + len(p) - runnerSetupOutputLimit; overflow > 0 {
-		copy(b.data, b.data[overflow:])
-		b.data = b.data[:len(b.data)-overflow]
-		b.truncated = true
+	if overflow := len(dst) + len(p) - runnerSetupOutputLimit; overflow > 0 {
+		copy(dst, dst[overflow:])
+		dst = dst[:len(dst)-overflow]
+		truncated = true
 	}
-	b.data = append(b.data, p...)
+	return append(dst, p...), truncated
 }
 
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.data) == 0 {
-		if b.truncated {
+	raw := b.data
+	truncated := b.truncated
+	if len(b.pending) > 0 {
+		emitted, _ := processRunnerSetupPEM(b.pending, b.inPrivateKey)
+		if len(emitted) > 0 {
+			combined := make([]byte, len(raw), len(raw)+len(emitted))
+			copy(combined, raw)
+			combined, truncated = appendRunnerSetupTail(combined, truncated, emitted)
+			raw = combined
+		}
+	}
+	if len(raw) == 0 {
+		if truncated {
 			return "[output truncated]"
 		}
 		return ""
 	}
-	raw := b.data
-	if b.truncated {
+	if truncated {
 		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
 			raw = raw[idx+1:]
 		} else {
@@ -507,11 +595,17 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 	}
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
 		workflowDir := filepath.Dir(workflowPath)
-		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) || runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+		if workdir != "" && sameRunnerSetupDir(workflowDir, workdir) {
+			return workdir, nil
+		}
+		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) {
 			return workflowDir, nil
 		}
-		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && runnerSetupPathExists(filepath.Join(toplevel, script)) {
+		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" {
 			return toplevel, nil
+		}
+		if runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+			return workflowDir, nil
 		}
 		if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, script)) {
 			return workdir, nil
@@ -519,6 +613,15 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 		return workflowDir, nil
 	}
 	return workdir, nil
+}
+
+func sameRunnerSetupDir(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && filepath.Clean(ra) == filepath.Clean(rb)
 }
 
 func expandRunnerSetupPath(path string) (string, error) {
