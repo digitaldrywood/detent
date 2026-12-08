@@ -147,7 +147,7 @@ func RunnerSessionHistory(ctx context.Context, tx pgcore.Transaction, project tr
 	return result, pgcore.MapError(ctx, rows.Err())
 }
 
-const PruneHostValidationSessionsSQL = `SELECT s.id, s.project_id FROM runner_sessions s WHERE s.organization_id=$1 AND s.role='host_validation' AND s.completed_at IS NOT NULL AND s.completed_at<$2 AND s.worker_reaped_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM runner_process_receipts p WHERE p.organization_id=s.organization_id AND p.project_id=s.project_id AND p.session_id=s.id AND (p.reap_class<>'committed' OR p.reaped_at IS NULL)) ORDER BY s.completed_at, s.id LIMIT $3 FOR UPDATE OF s SKIP LOCKED`
+const PruneHostValidationSessionsSQL = `SELECT s.id, s.project_id FROM runner_sessions s WHERE s.organization_id=$1 AND s.role='host_validation' AND s.completed_at IS NOT NULL AND s.completed_at<$2 AND s.worker_reaped_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM runner_process_receipts p WHERE p.organization_id=s.organization_id AND p.project_id=s.project_id AND p.session_id=s.id AND p.reap_class NOT IN ('registered','committed')) ORDER BY s.completed_at, s.id LIMIT $3 FOR UPDATE OF s SKIP LOCKED`
 
 func PruneHostValidationSessions(ctx context.Context, tx pgcore.Transaction, cutoff time.Time, limit int) (int, error) {
 	if cutoff.IsZero() || limit < 1 || limit > runnerstore.MaxHostValidationSessionPruneBatch {

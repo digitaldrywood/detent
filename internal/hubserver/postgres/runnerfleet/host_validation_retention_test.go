@@ -112,14 +112,14 @@ func TestPruneHostValidationSessions(t *testing.T) {
 	recent := cutoff.Add(1 * time.Hour)
 
 	eligible1 := insertSession(first, "elig_1", "host_validation", &old1, &old1, "committed")
-	eligible2 := insertSession(first, "elig_2", "host_validation", &old2, &old2, "")
-	eligible3 := insertSession(first, "elig_3", "host_validation", &old3, &old3, "committed")
+	eligible2 := insertSession(first, "elig_2", "host_validation", &old2, &old2, "registered")
+	eligible3 := insertSession(first, "elig_3", "host_validation", &old3, &old3, "")
 
 	keepCode := insertSession(first, "keep_code", "code", &old1, &old1, "")
-	keepUnreaped := insertSession(first, "keep_unreaped", "host_validation", &old1, nil, "")
+	keepUnreaped := insertSession(first, "keep_unreaped", "host_validation", &old1, nil, "registered")
 	keepAtCutoff := insertSession(first, "keep_at_cutoff", "host_validation", &atCutoff, &atCutoff, "committed")
 	keepRecent := insertSession(first, "keep_recent", "host_validation", &recent, &recent, "committed")
-	keepActiveReceipt := insertSession(first, "keep_active_rcpt", "host_validation", &old1, &old1, "registered")
+	keepRejectedReceipt := insertSession(first, "keep_rejected_rcpt", "host_validation", &old1, &old1, "rejected")
 	keepUncertainReceipt := insertSession(first, "keep_uncertain_rcpt", "host_validation", &old1, &old1, "uncertain")
 
 	otherTenantEligible := insertSession(second, "other_elig", "host_validation", &old1, &old1, "committed")
@@ -174,7 +174,7 @@ func TestPruneHostValidationSessions(t *testing.T) {
 	}
 	assertSessionExists(first.org, eligible1, false, false, false)
 	assertSessionExists(first.org, eligible2, false, false, false)
-	assertSessionExists(first.org, eligible3, true, true, true)
+	assertSessionExists(first.org, eligible3, true, true, false)
 
 	if err := repository.WriteTenant(ctx, first.org, corestore.Background, func(w tenantstore.Writer) error {
 		var err error
@@ -189,10 +189,10 @@ func TestPruneHostValidationSessions(t *testing.T) {
 	assertSessionExists(first.org, eligible3, false, false, false)
 
 	assertSessionExists(first.org, keepCode, true, true, false)
-	assertSessionExists(first.org, keepUnreaped, true, true, false)
+	assertSessionExists(first.org, keepUnreaped, true, true, true)
 	assertSessionExists(first.org, keepAtCutoff, true, true, true)
 	assertSessionExists(first.org, keepRecent, true, true, true)
-	assertSessionExists(first.org, keepActiveReceipt, true, true, true)
+	assertSessionExists(first.org, keepRejectedReceipt, true, true, true)
 	assertSessionExists(first.org, keepUncertainReceipt, true, true, true)
 
 	assertSessionExists(second.org, otherTenantEligible, true, true, true)
