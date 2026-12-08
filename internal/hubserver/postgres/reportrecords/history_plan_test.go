@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgstoretest"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/reportrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -168,5 +169,165 @@ func TestAnalyticsResidenceIssuesShortCircuitsCreationLookup(t *testing.T) {
 		if !ok || val != want {
 			t.Errorf("initial state for %s = (%q, %v), want (%q, true)", id, val, ok, want)
 		}
+	}
+}
+
+func TestReportEventFactsPartialReworkIndexPlanGuard(t *testing.T) {
+	t.Parallel()
+	admin := pgstoretest.Template.Database(t)
+	ctx := t.Context()
+	org := tracker.OrganizationID("org_rework_plan")
+	project := tracker.ProjectID("prj_rework_plan")
+	now := time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC)
+
+	capture := &captureResidenceDB{}
+	_, _ = reportrecords.ReadHistoryIssueEvents(ctx, pgcore.Transaction{DB: capture, Organization: org}, project, "wi_1", reportstore.HistoryEventCursor{After: 0, Through: 2000}, 50)
+	if len(capture.queries) != 1 {
+		t.Fatalf("captured %d queries, want 1", len(capture.queries))
+	}
+	historyEventsSQL := capture.queries[0]
+
+	if _, err := admin.ExecContext(ctx, `INSERT INTO organizations(organization_id,name,local,created_at) VALUES($1,'Example Rework Plan',false,$2)`, org, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `INSERT INTO projects(organization_id,id,name,profile) VALUES($1,$2,'Example Project','native')`, org, project); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `INSERT INTO issues(organization_id,native_id,project_id,number,title,archived) VALUES($1,'wi_1',$2,1,'Example',false)`, org, project); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `INSERT INTO collaboration_events(organization_id,project_id,work_item_id,id,sequence,type,schema_version,actor_kind,actor_principal_id,from_state,to_state,recorded_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes,payload_format_version)
+		SELECT $1,$2,'wi_1','ev_'||n,n,'workflow.transitioned',1,'user','usr_1','Todo',CASE WHEN n<=10 THEN 'Rework' ELSE 'Done' END,$3,
+		       'orgs/'||$1||'/blobs/sha256/'||substr(lpad(to_hex(n),64,'0'),1,2)||'/'||lpad(to_hex(n),64,'0'),lpad(to_hex(n),64,'0'),2,2,1
+		FROM generate_series(1,2000) n`, org, project, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `INSERT INTO report_event_facts(organization_id,event_id,rework_class,rework_kind)
+		SELECT $1,'ev_'||n,
+		       CASE WHEN n=1 OR (n BETWEEN 3 AND 10) THEN 'review' ELSE '' END,
+		       CASE WHEN n BETWEEN 2 AND 10 THEN 'requested_changes' ELSE '' END
+		FROM generate_series(1,2000) n`, org); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE report_event_facts`); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := admin.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SET LOCAL ROLE detent_runtime_v2`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('detent.organization_id', $1, true)`, string(org)); err != nil {
+		t.Fatal(err)
+	}
+
+	const lateralHistorySQL = `SELECT e.work_item_id,e.id,e.version_id,e.recorded_at,e.type,e.from_state,e.to_state,coalesce(f.rework_class,''),coalesce(f.rework_kind,'')
+FROM unnest($2::text[],$3::text[]) AS item(project_id,work_item_id)
+CROSS JOIN LATERAL (SELECT e.organization_id,e.project_id,e.work_item_id,e.sequence,e.id,e.version_id,e.recorded_at,e.type,e.from_state,e.to_state FROM collaboration_events e
+ WHERE e.organization_id=$1 AND e.project_id=item.project_id AND e.work_item_id=item.work_item_id AND e.recorded_at<$4 AND e.type IN ('workflow.transitioned','scheduler.decision')
+ ORDER BY e.sequence LIMIT $5) e
+LEFT JOIN LATERAL (SELECT f.rework_class,f.rework_kind FROM report_event_facts f WHERE f.organization_id=e.organization_id AND f.event_id=e.id AND (f.rework_class<>'' OR f.rework_kind<>'') LIMIT 1) f ON true
+ORDER BY e.project_id,e.work_item_id,e.sequence LIMIT $5`
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{
+			name: "history_issue_events",
+			sql:  historyEventsSQL,
+			args: []any{string(org), string(project), "wi_1", 0, 2000, 50},
+		},
+		{
+			name: "workflow_history_lateral",
+			sql:  lateralHistorySQL,
+			args: []any{string(org), []string{string(project)}, []string{"wi_1"}, now.Add(time.Hour), 50},
+		},
+	} {
+		var raw string
+		if err := tx.QueryRowContext(ctx, `EXPLAIN (FORMAT JSON) `+tc.sql, tc.args...).Scan(&raw); err != nil {
+			t.Fatalf("%s explain: %v", tc.name, err)
+		}
+		var plans []struct {
+			Plan map[string]any `json:"Plan"`
+		}
+		if err := json.Unmarshal([]byte(raw), &plans); err != nil {
+			t.Fatal(err)
+		}
+		var foundPartial bool
+		var walk func(map[string]any)
+		walk = func(node map[string]any) {
+			if node["Relation Name"] == "report_event_facts" {
+				nodeType, _ := node["Node Type"].(string)
+				indexName, _ := node["Index Name"].(string)
+				if nodeType == "Seq Scan" || indexName == "report_event_facts_pkey" {
+					t.Fatalf("%s: expected report_event_facts_rework_idx, got %s on %s:\n%s", tc.name, nodeType, indexName, raw)
+				}
+				if indexName == "report_event_facts_rework_idx" && nodeType == "Index Only Scan" {
+					foundPartial = true
+				}
+			}
+			if children, ok := node["Plans"].([]any); ok {
+				for _, child := range children {
+					if m, ok := child.(map[string]any); ok {
+						walk(m)
+					}
+				}
+			}
+		}
+		for _, p := range plans {
+			walk(p.Plan)
+		}
+		if !foundPartial || !strings.Contains(raw, "report_event_facts_rework_idx") {
+			t.Fatalf("%s: expected Index Only Scan on report_event_facts_rework_idx:\n%s", tc.name, raw)
+		}
+	}
+
+	rows, err := tx.QueryContext(ctx, historyEventsSQL, string(org), string(project), "wi_1", 0, 20, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	reworkCount, emptyCount := 0, 0
+	for rows.Next() {
+		var seq int64
+		var id, versionID, eventType, fromState, toState, reworkClass, reworkKind string
+		var recordedAt time.Time
+		if err := rows.Scan(&seq, &id, &versionID, &recordedAt, &eventType, &fromState, &toState, &reworkClass, &reworkKind); err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case seq == 1:
+			if reworkClass != "review" || reworkKind != "" {
+				t.Errorf("seq 1 rework = (%q,%q), want (review,\"\")", reworkClass, reworkKind)
+			}
+			reworkCount++
+		case seq == 2:
+			if reworkClass != "" || reworkKind != "requested_changes" {
+				t.Errorf("seq 2 rework = (%q,%q), want (\"\",requested_changes)", reworkClass, reworkKind)
+			}
+			reworkCount++
+		case seq <= 10:
+			if reworkClass != "review" || reworkKind != "requested_changes" {
+				t.Errorf("seq %d rework = (%q,%q), want (review,requested_changes)", seq, reworkClass, reworkKind)
+			}
+			reworkCount++
+		default:
+			if reworkClass != "" || reworkKind != "" {
+				t.Errorf("seq %d rework = (%q,%q), want empty", seq, reworkClass, reworkKind)
+			}
+			emptyCount++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if reworkCount != 10 || emptyCount != 10 {
+		t.Fatalf("reworkCount=%d emptyCount=%d, want 10 and 10", reworkCount, emptyCount)
 	}
 }
