@@ -33,12 +33,12 @@ func (s *session) ActivitySnapshot(ctx context.Context, filter activitystore.Fil
 	if len(projects) == 0 {
 		return out, nil
 	}
-	rows, err := s.db.Query(ctx, `SELECT p.id,p.name,w.name,w.terminal,w.dispatchable,w.operator_only,coalesce(c.sequence,0)
+	rows, err := s.db.Query(ctx, `SELECT p.id,p.name,coalesce(w.name,''),coalesce(w.terminal,false),coalesce(w.dispatchable,false),coalesce(w.operator_only,false),coalesce(c.sequence,0)
  FROM projects p
- JOIN project_workflow_states w ON w.organization_id=p.organization_id AND w.project_id=p.id
+ LEFT JOIN project_workflow_states w ON w.organization_id=p.organization_id AND w.project_id=p.id
  LEFT JOIN project_event_cursors c ON c.organization_id=p.organization_id AND c.project_id=p.id
  WHERE p.organization_id=$1 AND p.id=ANY($2) AND p.deleted_at IS NULL
- ORDER BY w.project_id,w.board_rank`, s.organization, projects)
+ ORDER BY p.id,w.board_rank`, s.organization, projects)
 	if err != nil {
 		return out, mapError(ctx, err)
 	}
@@ -55,7 +55,9 @@ func (s *session) ActivitySnapshot(ctx context.Context, filter activitystore.Fil
 			activeProjects = append(activeProjects, string(project))
 			activeProjectIDs = append(activeProjectIDs, project)
 		}
-		out.States[project] = append(out.States[project], state)
+		if state.Name != "" {
+			out.States[project] = append(out.States[project], state)
+		}
 		out.Sequences[string(project)] = sequence
 		return nil
 	}); err != nil {

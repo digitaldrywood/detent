@@ -178,6 +178,7 @@ func TestCoordinatorRunnerTools(t *testing.T) {
 				action := coordinatorRunnerProposal(t, hub, user, path, test.tool)
 				if test.execute {
 					changeRunnerAuthority(t, hub, user, enrolled, test.name)
+					action.Status = chat.ActionApproved
 					hubfixture.RequireStatus(t, hub.Request(t, user, http.MethodPost, path+"/actions", action), test.status)
 				}
 			}
