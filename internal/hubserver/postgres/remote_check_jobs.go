@@ -21,6 +21,10 @@ func (s *session) CountClaimableRemoteCheckJobs(ctx context.Context, project tra
 	return runnerfleet.CountClaimableRemoteCheckJobs(ctx, s.transactionHandle(), project, runnerOS, now, maxCount)
 }
 
+func (s *session) CountOrgRunningRemoteCheckJobs(ctx context.Context, now time.Time) (int64, error) {
+	return runnerfleet.CountOrgRunningRemoteCheckJobs(ctx, s.transactionHandle(), now)
+}
+
 func (s *session) ListRemoteCheckRunners(ctx context.Context, runnerIDs []string) (map[string]bool, error) {
 	return runnerfleet.ListRemoteCheckRunners(ctx, s.transactionHandle(), runnerIDs)
 }

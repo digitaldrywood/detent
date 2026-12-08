@@ -434,6 +434,23 @@ func (s *SpriteService) SpritePoolSnapshot(ctx context.Context, scope hubscope.N
 	}
 	input.Ceiling = min(input.Ceiling, max(view.MaxRunners-otherMembers, 0))
 	input.Floor = min(input.Floor, input.Ceiling)
+	remoteCheckDemand, err := s.hasRemoteCheckDemand(ctx, scope, now)
+	if err != nil {
+		return input, nil, err
+	}
+	var remoteCheckRunners map[string]bool
+	if remoteCheckDemand {
+		var enrolledRunnerIDs []string
+		for _, member := range view.Members {
+			if member.State == "enrolled" && member.RunnerID != "" && member.AllocationProjectID == scope.Project {
+				enrolledRunnerIDs = append(enrolledRunnerIDs, member.RunnerID)
+			}
+		}
+		remoteCheckRunners, err = s.remoteCheckServingRunners(ctx, scope.Organization, enrolledRunnerIDs)
+		if err != nil {
+			return input, nil, err
+		}
+	}
 	idle := []SpritePoolMember{}
 	retirement := map[string]int{}
 	for _, member := range view.Members {
@@ -457,7 +474,8 @@ func (s *SpriteService) SpritePoolSnapshot(ctx context.Context, scope hubscope.N
 		if err != nil {
 			return input, nil, err
 		}
-		if runner.HostUsed > 0 || retained {
+		remoteCheckRetained := remoteCheckDemand && (runnerauth.HasCheckWorkerTag(runner.Tags) || remoteCheckRunners[member.RunnerID])
+		if runner.HostUsed > 0 || retained || remoteCheckRetained {
 			err := s.updateSpritePoolMember(ctx, scope, member.Name, func(current *runnerstore.SpriteMembership) error {
 				if current.EnrollmentID != member.EnrollmentID {
 					return corestore.ErrRevisionConflict
@@ -682,6 +700,61 @@ func (s *SpriteService) remoteCheckServingRunners(ctx context.Context, organizat
 		return err
 	})
 	return serving, err
+}
+
+func (s *SpriteService) hasRemoteCheckDemand(ctx context.Context, scope hubscope.NativeScope, now time.Time) (bool, error) {
+	demand := false
+	err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+		remoteStore, ok := r.(leasestore.RemoteCheckJobStore)
+		if !ok {
+			return nil
+		}
+		running, err := remoteStore.CountOrgRunningRemoteCheckJobs(ctx, now)
+		if err != nil {
+			return err
+		}
+		if running > 0 {
+			demand = true
+			return nil
+		}
+		if scope.Project != "" {
+			claimable, err := remoteStore.CountClaimableRemoteCheckJobs(ctx, scope.Project, "linux", now, 1)
+			if err != nil {
+				return err
+			}
+			demand = claimable > 0
+			return nil
+		}
+		after := tracker.ProjectID("")
+		for {
+			page, err := r.Projects(ctx, after, corestore.MaxPageSize)
+			if err != nil {
+				return err
+			}
+			for _, project := range page {
+				if project.Profile != "native" || project.DeletedAt != nil {
+					continue
+				}
+				claimable, err := remoteStore.CountClaimableRemoteCheckJobs(ctx, project.ID, "linux", now, 1)
+				if err != nil {
+					return err
+				}
+				if claimable > 0 {
+					demand = true
+					return nil
+				}
+			}
+			if len(page) < corestore.MaxPageSize {
+				return nil
+			}
+			next := page[len(page)-1].ID
+			if next <= after {
+				return corestore.ErrInvalidCursor
+			}
+			after = next
+		}
+	})
+	return demand, err
 }
 
 func spriteLoginSteps(checks runnerauth.LocalChecks, observed bool, problems []runnerauth.Problem, project tracker.ProjectID) []SpriteLoginStep {

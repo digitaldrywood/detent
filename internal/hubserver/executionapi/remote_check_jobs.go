@@ -130,8 +130,15 @@ func (h RemoteCheckJobs) Submit(c echo.Context) error {
 	if err != nil {
 		return h.NativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
-	if job.Status == tracker.RemoteCheckJobStatusQueued && h.StartSpritePoolForQueue != nil {
-		h.StartSpritePoolForQueue(ctx, scope)
+	switch job.Status {
+	case tracker.RemoteCheckJobStatusQueued:
+		if h.StartSpritePoolForQueue != nil {
+			h.StartSpritePoolForQueue(ctx, scope)
+		}
+	case tracker.RemoteCheckJobStatusRunning:
+		if strings.TrimSpace(job.ClaimedByRunnerID) != "" && h.WakePausedSpriteRunner != nil {
+			h.WakePausedSpriteRunner(ctx, scope, job.ClaimedByRunnerID)
+		}
 	}
 	return c.JSON(http.StatusOK, redactRemoteCheckLeaseToken(job))
 }
