@@ -44,15 +44,20 @@ type runnerSetupOutput struct {
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
+	b.append(p)
+	return len(p), nil
+}
+
+func (b *runnerSetupOutput) append(p []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(p) == 0 {
-		return 0, nil
+		return
 	}
 	if len(p) > runnerSetupOutputLimit {
 		b.data = append(b.data[:0], p[len(p)-runnerSetupOutputLimit:]...)
 		b.truncated = true
-		return len(p), nil
+		return
 	}
 	if overflow := len(b.data) + len(p) - runnerSetupOutputLimit; overflow > 0 {
 		copy(b.data, b.data[overflow:])
@@ -60,7 +65,6 @@ func (b *runnerSetupOutput) Write(p []byte) (int, error) {
 		b.truncated = true
 	}
 	b.data = append(b.data, p...)
-	return len(p), nil
 }
 
 func (b *runnerSetupOutput) String() string {
