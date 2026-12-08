@@ -60,15 +60,18 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		workspaceSupport = workspacerunner.DefaultSupport
 	}
 	support := workspaceSupport()
-	capabilities := workspaceLaneCapabilities(ctx, cfg.Global, support)
 	var serving atomic.Int64
+	var advertised atomic.Pointer[workspacesession.Capabilities]
 	var workspaceCapabilities func() workspacesession.Capabilities
 	if cfg.Global.Client.IdentityFile != "" {
 		workspaceCapabilities = func() workspacesession.Capabilities {
 			if serving.Load() == 0 {
 				return workspacesession.Capabilities{}
 			}
-			return capabilities
+			if capabilities := advertised.Load(); capabilities != nil {
+				return *capabilities
+			}
+			return workspacesession.Capabilities{}
 		}
 	}
 	scheduling, err = newScheduling(ctx, cfg.Global, cfg.Version, hubSchedulingOptions{
@@ -233,12 +236,17 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 			workers.Wait()
 		}()
 		workers.Go(func() { update.Run(runCtx) })
-		for _, lane := range newWorkspaceLanes(runCtx, cfg.Global, scheduling, logger, support) {
-			workspaceWorkers.Go(func() {
-				serving.Add(1)
-				defer serving.Add(-1)
-				runWorkspaceLane(runCtx, lane, logger)
-			})
+		current := selected.Current()
+		if lanes := newWorkspaceLanes(runCtx, current, scheduling, logger, support); len(lanes) > 0 {
+			capabilities := workspaceLaneCapabilities(runCtx, current, support)
+			advertised.Store(&capabilities)
+			for _, lane := range lanes {
+				workspaceWorkers.Go(func() {
+					serving.Add(1)
+					defer serving.Add(-1)
+					runWorkspaceLane(runCtx, lane, logger)
+				})
+			}
 		}
 		if observer, ok := scheduling.(interface {
 			RunHostMetrics(context.Context, string, time.Time)

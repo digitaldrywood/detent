@@ -18,6 +18,7 @@ import (
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -45,21 +46,34 @@ func TestRemoteRunnerWorkspaceLane(t *testing.T) {
 
 	var previousSession string
 	for _, test := range []struct {
-		name         string
-		serves       bool
-		userFallback bool
+		name            string
+		serves          bool
+		userFallback    bool
+		populateOnStart bool
 	}{
 		{name: "unresolvable workspace workflow"},
 		{name: "writable workspace served with user isolation fallback", serves: true, userFallback: true},
 		{name: "workspace served after restart", serves: true},
+		{name: "workspace served after startup checkout", serves: true, populateOnStart: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()
 			selected := writeWorkspaceLaneProject(t, "example")
 			selected.Weight = 1
 			runDoctorWorkflowSourceGit(t, selected.Workdir, "init")
-			runDoctorWorkflowSourceGit(t, selected.Workdir, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-m", "Initial commit")
+			runDoctorWorkflowSourceGit(t, selected.Workdir, "add", "WORKFLOW.md")
+			runDoctorWorkflowSourceGit(t, selected.Workdir, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "Initial commit")
 			head := runDoctorWorkflowSourceGit(t, selected.Workdir, "rev-parse", "HEAD")
+			schedulingFactory := newHubScheduling
+			if test.populateOnStart {
+				sourceDir := selected.Workdir
+				checkoutDir := filepath.Join(root, "checkout")
+				selected = globalconfig.Project{ID: selected.ID, Workdir: checkoutDir, Workflow: filepath.Join(checkoutDir, "WORKFLOW.md"), Weight: 1}
+				schedulingFactory = func(ctx context.Context, cfg globalconfig.Config, version string, opts ...hubSchedulingOptions) (orchestrator.SchedulingSource, error) {
+					runDoctorWorkflowSourceGit(t, root, "clone", sourceDir, checkoutDir)
+					return newHubScheduling(ctx, cfg, version, opts...)
+				}
+			}
 			if !test.serves {
 				selected.Workflow = filepath.Join(root, "missing", "WORKFLOW.md")
 			}
@@ -108,7 +122,7 @@ func TestRemoteRunnerWorkspaceLane(t *testing.T) {
 						return ticks, func() {}
 					},
 					remoteWorkspaceSupport: supportSource,
-				}, newHubScheduling)
+				}, schedulingFactory)
 			}()
 			t.Cleanup(func() {
 				cancel()
