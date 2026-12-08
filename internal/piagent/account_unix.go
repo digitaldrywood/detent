@@ -15,8 +15,8 @@ func openRegularAuthFile(path string) (*os.File, error) {
 	}
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		_ = file.Close()
-		return nil, errors.New("pi authentication source is not a regular file")
+		closeErr := file.Close()
+		return nil, errors.Join(errors.New("pi authentication source is not a regular file"), closeErr)
 	}
 	return file, nil
 }

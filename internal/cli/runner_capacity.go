@@ -15,7 +15,16 @@ import (
 	"github.com/digitaldrywood/detent/internal/toolcache"
 )
 
+type globalConfigMutator func(path string, mutate func(*globalconfig.Config, string) bool, opts ...globalconfig.Option) error
+
 func runnerCapacityOwner(selected globalconfig.Config, runtimeConfig func() globalconfig.Config) func(context.Context, *runnerauth.CapacityRequest) *runnerauth.CapacityConfig {
+	return runnerCapacityOwnerWithMutate(selected, runtimeConfig, globalconfig.Mutate)
+}
+
+func runnerCapacityOwnerWithMutate(selected globalconfig.Config, runtimeConfig func() globalconfig.Config, mutateConfig globalConfigMutator) func(context.Context, *runnerauth.CapacityRequest) *runnerauth.CapacityConfig {
+	if mutateConfig == nil {
+		mutateConfig = globalconfig.Mutate
+	}
 	enrolled, enrolledErr := runnerauth.Load(selected.Client.IdentityFile)
 	var mu sync.Mutex
 	var lastApplication *runnerauth.CapacityConfig
@@ -52,7 +61,7 @@ func runnerCapacityOwner(selected globalconfig.Config, runtimeConfig func() glob
 				return report
 			}
 			applied := false
-			err := globalconfig.Mutate(selected.Path, func(cfg *globalconfig.Config, revision string) bool {
+			err := mutateConfig(selected.Path, func(cfg *globalconfig.Config, revision string) bool {
 				report = runnerCapacityConfiguration(selected, runtimeConfig(), *cfg, revision, enrolled)
 				if report == nil || report.LocalLimit == request.Capacity && report.ClientLimit == request.Capacity {
 					return false

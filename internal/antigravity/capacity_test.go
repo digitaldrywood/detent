@@ -29,12 +29,12 @@ func TestReadCapacityAndBilling(t *testing.T) {
 		wantExhausted bool
 	}{
 		{
-			name:        "gemini 5h and weekly buckets",
-			raw:         `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.832,"reset_time":"2026-12-12T21:51:29Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.7465,"reset_time":"2026-12-06T17:51:29Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`,
-			wantBilling: "subscription",
-			want5h:      new(25.0),
-			wantWeekly:  new(17.0),
-			want5hReset: time.Date(2026, 12, 6, 17, 51, 29, 0, time.UTC),
+			name:          "gemini 5h and weekly buckets",
+			raw:           `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.832,"reset_time":"2026-12-12T21:51:29Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.7465,"reset_time":"2026-12-06T17:51:29Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`,
+			wantBilling:   "subscription",
+			want5h:        new(25.0),
+			wantWeekly:    new(17.0),
+			want5hReset:   time.Date(2026, 12, 6, 17, 51, 29, 0, time.UTC),
 			wantWeekReset: time.Date(2026, 12, 12, 21, 51, 29, 0, time.UTC),
 		},
 		{

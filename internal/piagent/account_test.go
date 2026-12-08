@@ -17,12 +17,12 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name        string
-		provider    string
-		authJSON    string
-		omitFile    bool
-		script      string
-		nilCmd      bool
+		name              string
+		provider          string
+		authJSON          string
+		omitFile          bool
+		script            string
+		nilCmd            bool
 		wantRunCmd        bool
 		wantErr           bool
 		wantBilling       string

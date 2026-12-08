@@ -84,6 +84,18 @@ func TestRunnerCapacityOwner(t *testing.T) {
 			}
 			state := newGlobalConfigState(cfg)
 			owner := runnerCapacityOwner(cfg, state.get)
+			if scenario == "immutable configuration" && os.Geteuid() == 0 {
+				owner = runnerCapacityOwnerWithMutate(cfg, state.get, func(p string, mutate func(*globalconfig.Config, string) bool, opts ...globalconfig.Option) error {
+					info, err := os.Stat(p)
+					if err != nil {
+						return err
+					}
+					if info.Mode().Perm()&0o200 == 0 {
+						return &os.PathError{Op: "open", Path: p, Err: os.ErrPermission}
+					}
+					return globalconfig.Mutate(p, mutate, opts...)
+				})
+			}
 			before := owner(t.Context(), nil)
 			if before == nil || !before.Manageable || before.RuntimeLimit != 2 {
 				t.Fatalf("before=%+v", before)
