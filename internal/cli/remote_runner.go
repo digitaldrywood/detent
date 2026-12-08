@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,6 +27,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 	detentupdate "github.com/digitaldrywood/detent/internal/update"
 	"github.com/digitaldrywood/detent/internal/workspace"
+	"github.com/digitaldrywood/detent/internal/workspacerunner"
+	"github.com/digitaldrywood/detent/internal/workspacesession"
 )
 
 func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(context.Context, globalconfig.Config, string, ...hubSchedulingOptions) (orchestrator.SchedulingSource, error)) error {
@@ -52,8 +55,29 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 			logger.Warn("close released scratch scans", "error", err)
 		}
 	}()
+	workspaceSupport := cfg.remoteWorkspaceSupport
+	if workspaceSupport == nil {
+		workspaceSupport = workspacerunner.DefaultSupport
+	}
+	support := workspaceSupport()
+	var serving atomic.Int64
+	var advertised atomic.Pointer[workspacesession.Capabilities]
+	var workspaceCapabilities func() workspacesession.Capabilities
+	if cfg.Global.Client.IdentityFile != "" {
+		workspaceCapabilities = func() workspacesession.Capabilities {
+			if serving.Load() == 0 {
+				return workspacesession.Capabilities{}
+			}
+			if capabilities := advertised.Load(); capabilities != nil {
+				return *capabilities
+			}
+			return workspacesession.Capabilities{}
+		}
+	}
 	scheduling, err = newScheduling(ctx, cfg.Global, cfg.Version, hubSchedulingOptions{
-		hubProcessReceipts: true,
+		hubProcessReceipts:    true,
+		workspaceSupport:      func() workspacerunner.Support { return support },
+		workspaceCapabilities: workspaceCapabilities,
 		applyProjectConfiguration: func(ctx context.Context, id string, desired runnerauth.ProjectConfiguration) runnerauth.ProjectConfiguration {
 			return selected.ApplyHubConfiguration(ctx, id, desired)
 		},
@@ -194,16 +218,36 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		cancel()
 		<-credentialWatchDone
 	}()
+	workspaceDone := make(chan struct{})
+	defer func() {
+		cancel()
+		<-workspaceDone
+	}()
 	return runWithShutdown(ctx, runningShutdownConfig{
 		Controller: cfg.Shutdown, Registry: manager.Registry(), Logger: logger,
 	}, func(parent context.Context) error {
 		runCtx, stop := context.WithCancel(parent)
 		var workers sync.WaitGroup
+		var workspaceWorkers sync.WaitGroup
 		defer func() {
 			stop()
+			workspaceWorkers.Wait()
+			close(workspaceDone)
 			workers.Wait()
 		}()
 		workers.Go(func() { update.Run(runCtx) })
+		current := selected.Current()
+		if lanes := newWorkspaceLanes(runCtx, current, scheduling, logger, support); len(lanes) > 0 {
+			capabilities := workspaceLaneCapabilities(runCtx, current, support)
+			advertised.Store(&capabilities)
+			for _, lane := range lanes {
+				workspaceWorkers.Go(func() {
+					serving.Add(1)
+					defer serving.Add(-1)
+					runWorkspaceLane(runCtx, lane, logger)
+				})
+			}
+		}
 		if observer, ok := scheduling.(interface {
 			RunHostMetrics(context.Context, string, time.Time)
 		}); ok {
