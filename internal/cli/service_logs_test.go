@@ -182,7 +182,7 @@ func TestServiceLogRetentionFiniteDefaults(t *testing.T) {
 
 func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"backup path", "symlink backup 1", "symlink backup 2", "hard link backup 1", "hard link backup 2", "copy", "copy dense slots", "close"} {
+	for _, scenario := range []string{"backup path", "symlink backup 1", "symlink backup 2", "hard link backup 1", "hard link backup 2", "copy", "copy dense slots", "copy dense slots second copy", "close"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "service.err.log")
@@ -243,14 +243,19 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 				if err := os.Link(foreign, rotatedLogPath(path, 2)); err != nil {
 					t.Fatal(err)
 				}
-			case "copy dense slots":
+			case "copy dense slots", "copy dense slots second copy":
 				rotation.MaxBackups = 33
 				for index := 1; index <= rotation.MaxBackups; index++ {
 					if err := os.WriteFile(rotatedLogPath(path, index), []byte(fmt.Sprintf("b%02d", index)), 0o600); err != nil {
 						t.Fatal(err)
 					}
 				}
+				copyCalls := 0
 				copySnapshot = func(writer io.Writer, reader io.Reader) (int64, error) {
+					copyCalls++
+					if scenario == "copy dense slots second copy" && copyCalls == 1 {
+						return io.Copy(writer, reader)
+					}
 					written, err := io.Copy(writer, io.LimitReader(reader, 2))
 					if err != nil {
 						return written, err
@@ -279,7 +284,32 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 				}
 			}
 			log := serviceLog{path: path, stream: stream}
+			if scenario == "copy dense slots second copy" {
+				if err := log.retainWithCopy(rotation, copySnapshot); err != nil {
+					t.Fatalf("pass 1 retainWithCopy() error = %v", err)
+				}
+				assertServiceLogText(t, path, "diagnostic stderr")
+				for index := 1; index <= rotation.MaxBackups; index++ {
+					assertServiceLogText(t, rotatedLogPath(path, index), fmt.Sprintf("b%02d", index))
+				}
+				if err := log.retainWithCopy(rotation, copySnapshot); err != nil {
+					t.Fatalf("pass 2 retainWithCopy() error = %v", err)
+				}
+				assertServiceLogText(t, path, "")
+				assertServiceLogText(t, rotatedLogPath(path, 1), "derr")
+				for index := 2; index <= rotation.MaxBackups; index++ {
+					assertServiceLogText(t, rotatedLogPath(path, index), fmt.Sprintf("b%02d", index-1))
+				}
+				if _, err := stream.WriteString("diagnostic stderr"); err != nil {
+					t.Fatal(err)
+				}
+			}
 			for range 3 {
+				if scenario == "copy dense slots" || scenario == "copy dense slots second copy" {
+					if err := log.retainWithCopy(rotation, copySnapshot); err != nil {
+						t.Fatalf("probe pass retainWithCopy() error = %v", err)
+					}
+				}
 				if err := log.retainWithCopy(rotation, copySnapshot); err == nil {
 					t.Fatal("retention succeeded with a snapshot failure")
 				}
@@ -307,6 +337,11 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 					for index := 1; index <= rotation.MaxBackups; index++ {
 						assertServiceLogText(t, rotatedLogPath(path, index), fmt.Sprintf("b%02d", index))
 					}
+				case "copy dense slots second copy":
+					assertServiceLogText(t, rotatedLogPath(path, 1), "derr")
+					for index := 2; index <= rotation.MaxBackups; index++ {
+						assertServiceLogText(t, rotatedLogPath(path, index), fmt.Sprintf("b%02d", index-1))
+					}
 				default:
 					assertServiceLogText(t, path+".1", "newer")
 					assertServiceLogText(t, path+".2", "older")
@@ -333,7 +368,7 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 				}
 				assertServiceLogText(t, path, "continued")
 			}
-			if scenario == "copy dense slots" {
+			if scenario == "copy dense slots" || scenario == "copy dense slots second copy" {
 				for range 4 {
 					if err := log.retain(rotation); err != nil {
 						t.Fatal(err)
@@ -348,8 +383,15 @@ func TestServiceLogRetentionSnapshotFailurePreservesOutput(t *testing.T) {
 				}
 				assertServiceLogText(t, path, "")
 				assertServiceLogText(t, rotatedLogPath(path, 1), "able")
-				for index := 2; index <= rotation.MaxBackups; index++ {
-					assertServiceLogText(t, rotatedLogPath(path, index), fmt.Sprintf("b%02d", index-1))
+				if scenario == "copy dense slots second copy" {
+					assertServiceLogText(t, rotatedLogPath(path, 2), "derr")
+					for index := 3; index <= rotation.MaxBackups; index++ {
+						assertServiceLogText(t, rotatedLogPath(path, index), fmt.Sprintf("b%02d", index-2))
+					}
+				} else {
+					for index := 2; index <= rotation.MaxBackups; index++ {
+						assertServiceLogText(t, rotatedLogPath(path, index), fmt.Sprintf("b%02d", index-1))
+					}
 				}
 				if _, err := os.Lstat(rotatedLogPath(path, rotation.MaxBackups+1)); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("unexpected backup %d after recovery: %v", rotation.MaxBackups+1, err)
@@ -520,6 +562,9 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 				}
 			}()
 			err := log.retainWithCopy(logRotation{MaxSizeBytes: 4, MaxBackups: maxBackups}, copySnapshot)
+			if scenario == "dense shift source replaced" && err == nil {
+				err = log.retainWithCopy(logRotation{MaxSizeBytes: 4, MaxBackups: maxBackups}, copySnapshot)
+			}
 			if scenario == "snapshot replaced on copy error" {
 				if !errors.Is(err, io.ErrShortWrite) {
 					t.Fatalf("retainWithCopy() error = %v, want %v", err, io.ErrShortWrite)
@@ -1844,7 +1889,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			maxBackups int
 			acrossPass bool
 		}{
-			{name: "same pass eviction", maxBackups: 33},
+			{name: "same pass eviction", maxBackups: serviceLogExcessBackupPassLimit + 1},
 			{name: "next pass eviction", maxBackups: serviceLogExcessBackupPassLimit, acrossPass: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1907,6 +1952,11 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 				if err := log.retain(rotation); err != nil {
 					t.Fatalf("first retain() error = %v", err)
 				}
+				if !tc.acrossPass {
+					if err := log.retain(rotation); err != nil {
+						t.Fatalf("second retain() error = %v", err)
+					}
+				}
 				if tc.acrossPass {
 					assertServiceLogText(t, errPath, activeBody)
 					assertServiceLogText(t, targetSlot, originalBody)
@@ -1944,10 +1994,17 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			expectEmptySlot int
 		}{
 			{
-				name:            "final pass shift",
-				maxBackups:      33,
+				name:         "final pass shift",
+				maxBackups:   33,
+				replaceSlot:  2,
+				passesBefore: 1,
+				passesAfter:  1,
+			},
+			{
+				name:            "multi-pass final shift",
+				maxBackups:      serviceLogExcessBackupPassLimit + 1,
 				replaceSlot:     2,
-				passesBefore:    1,
+				passesBefore:    2,
 				passesAfter:     1,
 				expectEmptySlot: 3,
 			},
@@ -2146,8 +2203,10 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 				t.Fatalf("close restarted serviceLog: %v", err)
 			}
 		}()
-		if err := restartedLog.retain(rotation); err != nil {
-			t.Fatalf("restart retain() error = %v", err)
+		for pass := 1; pass <= 2; pass++ {
+			if err := restartedLog.retain(rotation); err != nil {
+				t.Fatalf("restart pass %d retain() error = %v", pass, err)
+			}
 		}
 
 		assertServiceLogText(t, errPath, "")
@@ -2270,6 +2329,90 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 		}
 		assertServiceLogText(t, renamed, originalBody)
 		assertServiceLogText(t, errPath, activeBody)
+	})
+
+	t.Run("multi-pass shift refuses occupied destination", func(t *testing.T) {
+		t.Parallel()
+		for _, sentinelKind := range []string{"regular file", "symlink"} {
+			t.Run(sentinelKind, func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				configPath := filepath.Join(root, "global.yaml")
+				_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
+				stream := openServiceLogFixture(t, errPath)
+				defer stream.Close()
+
+				const maxBackups = serviceLogExcessBackupPassLimit + 1
+				for i := 1; i <= maxBackups; i++ {
+					if err := os.WriteFile(rotatedLogPath(errPath, i), []byte(fmt.Sprintf("slot-%03d", i)), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				activeBody := strings.Repeat("a", 32) + "ACTIVE-SENTINEL!"
+				if _, err := stream.WriteString(activeBody); err != nil {
+					t.Fatal(err)
+				}
+
+				foreign := filepath.Join(t.TempDir(), "foreign.txt")
+				if err := os.WriteFile(foreign, []byte("untouched"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				destSlot := rotatedLogPath(errPath, maxBackups)
+				sourceSlot := rotatedLogPath(errPath, maxBackups-1)
+				sourceBase := filepath.Base(sourceSlot)
+				placed := false
+				log := serviceLog{
+					path:   errPath,
+					stream: stream,
+					onBackupProbe: func(probed string) {
+						if placed || probed != sourceBase {
+							return
+						}
+						if _, err := os.Lstat(destSlot); !errors.Is(err, os.ErrNotExist) {
+							return
+						}
+						placed = true
+						if sentinelKind == "symlink" {
+							if err := os.Symlink(foreign, destSlot); err != nil {
+								t.Fatal(err)
+							}
+							return
+						}
+						if err := os.WriteFile(destSlot, []byte("sentinel"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					},
+				}
+				defer func() {
+					if err := log.close(); err != nil {
+						t.Fatalf("close serviceLog: %v", err)
+					}
+				}()
+
+				rotation := logRotation{MaxSizeBytes: 16, MaxBackups: maxBackups}
+				for pass := 1; pass <= 2; pass++ {
+					if err := log.retain(rotation); err != nil {
+						t.Fatalf("pass %d retain() error = %v", pass, err)
+					}
+				}
+				if !placed {
+					t.Fatalf("expected sentinel hook to fire while checking %s", sourceBase)
+				}
+
+				assertServiceLogText(t, errPath, activeBody)
+				assertServiceLogText(t, sourceSlot, fmt.Sprintf("slot-%03d", maxBackups-1))
+				if sentinelKind == "symlink" {
+					assertServiceLogSymlink(t, destSlot, foreign)
+					assertServiceLogText(t, foreign, "untouched")
+				} else {
+					assertServiceLogText(t, destSlot, "sentinel")
+				}
+				for i := 1; i < maxBackups-1; i++ {
+					assertServiceLogText(t, rotatedLogPath(errPath, i), fmt.Sprintf("slot-%03d", i))
+				}
+			})
+		}
 	})
 }
 

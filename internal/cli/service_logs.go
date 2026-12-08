@@ -320,7 +320,7 @@ func (log *serviceLog) rotateActiveInRoot(
 		neededForFinish++
 	}
 	if neededForFinish > remaining {
-		if remaining == 0 {
+		if remaining == 0 || neededForFinish <= serviceLogExcessBackupPassLimit {
 			return true, 0, 0, false, nil
 		}
 		if log.rotateEvictGap {
@@ -421,7 +421,10 @@ func (log *serviceLog) rotateActiveInRoot(
 			if expected == nil || !os.SameFile(info, expected) {
 				return false, shiftedMin, shiftedMax, removedMax, log.close()
 			}
-			if err := dirRoot.Rename(fromName, toName); err != nil {
+			if err := moveFileNoReplaceInRoot(dirRoot, fromName, toName); err != nil {
+				if errors.Is(err, os.ErrExist) || errors.Is(err, os.ErrNotExist) {
+					return false, shiftedMin, shiftedMax, removedMax, log.close()
+				}
 				log.resetRotateState()
 				return true, shiftedMin, shiftedMax, removedMax, err
 			}
@@ -491,7 +494,10 @@ func (log *serviceLog) rotateActiveInRoot(
 		}
 		return false, shiftedMin, shiftedMax, removedMax, log.close()
 	}
-	if err := dirRoot.Rename(backupName, rotatedLogPath(base, 1)); err != nil {
+	if err := moveFileNoReplaceInRoot(dirRoot, backupName, rotatedLogPath(base, 1)); err != nil {
+		if errors.Is(err, os.ErrExist) || errors.Is(err, os.ErrNotExist) {
+			return false, shiftedMin, shiftedMax, removedMax, log.close()
+		}
 		return true, shiftedMin, shiftedMax, removedMax, err
 	}
 	backupPublished = true
@@ -912,11 +918,24 @@ func rotateLogBackupsInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, b
 			}
 			return false, 0, false, nil
 		}
-		if err := dirRoot.Rename(from, to); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := moveFileNoReplaceInRoot(dirRoot, from, to); err != nil {
+			if errors.Is(err, os.ErrExist) || errors.Is(err, os.ErrNotExist) {
+				return false, 0, false, nil
+			}
 			return true, 0, false, err
 		}
 	}
 	return true, lastShiftIndex, removedMax, nil
+}
+
+func moveFileNoReplaceInRoot(dirRoot *os.Root, from, to string) error {
+	if err := dirRoot.Link(from, to); err != nil {
+		return err
+	}
+	if err := dirRoot.Remove(from); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func parseRotatedLogIndex(base, name string) (int, bool) {
