@@ -30,17 +30,22 @@ const (
 	runnerSetupOutputLimit    = 1500
 	runnerSetupCleanupTimeout = 15 * time.Second
 	runnerSetupMaxSymlinkHops = 40
+	runnerSetupPEMCarryLimit  = 128
+	runnerSetupPEMScanChunk   = 4096
 )
 
 var (
 	runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
+	runnerSetupPEMMarker      = regexp.MustCompile(`-----(?:BEGIN|END) [A-Z ]*PRIVATE KEY-----`)
 	runnerSetupSourceLock     = workspace.AcquireSourceOperation
 )
 
 type runnerSetupOutput struct {
-	mu        sync.Mutex
-	data      []byte
-	truncated bool
+	mu                  sync.Mutex
+	data                []byte
+	truncated           bool
+	evictedInPrivateKey bool
+	evictedPEMCarry     []byte
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
@@ -55,16 +60,54 @@ func (b *runnerSetupOutput) append(p []byte) {
 		return
 	}
 	if len(p) > runnerSetupOutputLimit {
+		b.evict(b.data)
+		b.evict(p[:len(p)-runnerSetupOutputLimit])
 		b.data = append(b.data[:0], p[len(p)-runnerSetupOutputLimit:]...)
 		b.truncated = true
 		return
 	}
 	if overflow := len(b.data) + len(p) - runnerSetupOutputLimit; overflow > 0 {
+		b.evict(b.data[:overflow])
 		copy(b.data, b.data[overflow:])
 		b.data = b.data[:len(b.data)-overflow]
 		b.truncated = true
 	}
 	b.data = append(b.data, p...)
+}
+
+func (b *runnerSetupOutput) evict(chunk []byte) {
+	b.evictedInPrivateKey, b.evictedPEMCarry = advanceRunnerSetupPEMState(b.evictedInPrivateKey, b.evictedPEMCarry, chunk)
+}
+
+func advanceRunnerSetupPEMState(inPrivateKey bool, carry []byte, chunk []byte) (bool, []byte) {
+	nextCarry := append([]byte(nil), carry...)
+	if len(chunk) == 0 {
+		return inPrivateKey, nextCarry
+	}
+	var window []byte
+	for len(chunk) > 0 {
+		step := min(len(chunk), runnerSetupPEMScanChunk)
+		part := chunk[:step]
+		chunk = chunk[step:]
+
+		window = append(window[:0], nextCarry...)
+		window = append(window, part...)
+		lastEnd := 0
+		for _, loc := range runnerSetupPEMMarker.FindAllIndex(window, -1) {
+			if bytes.HasPrefix(window[loc[0]:loc[1]], []byte("-----BEGIN ")) {
+				inPrivateKey = true
+			} else {
+				inPrivateKey = false
+			}
+			lastEnd = loc[1]
+		}
+		tail := window[lastEnd:]
+		if len(tail) > runnerSetupPEMCarryLimit {
+			tail = tail[len(tail)-runnerSetupPEMCarryLimit:]
+		}
+		nextCarry = append(nextCarry[:0], tail...)
+	}
+	return inPrivateKey, nextCarry
 }
 
 func (b *runnerSetupOutput) String() string {
@@ -78,13 +121,17 @@ func (b *runnerSetupOutput) String() string {
 	}
 	raw := b.data
 	if b.truncated {
-		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
-			raw = raw[idx+1:]
-		} else {
-			raw = nil
+		idx := bytes.IndexByte(raw, '\n')
+		if idx < 0 {
+			return "[output truncated]"
 		}
+		inPrivateKey, _ := advanceRunnerSetupPEMState(b.evictedInPrivateKey, b.evictedPEMCarry, raw[:idx+1])
+		raw = raw[idx+1:]
 		if len(raw) == 0 {
 			return "[output truncated]"
+		}
+		if inPrivateKey {
+			return "[output truncated]\n-----BEGIN PRIVATE KEY-----\n" + string(raw)
 		}
 		return "[output truncated]\n" + string(raw)
 	}
@@ -507,11 +554,14 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 	}
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
 		workflowDir := filepath.Dir(workflowPath)
-		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) || runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) {
 			return workflowDir, nil
 		}
-		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && runnerSetupPathExists(filepath.Join(toplevel, script)) {
+		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" {
 			return toplevel, nil
+		}
+		if runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+			return workflowDir, nil
 		}
 		if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, script)) {
 			return workdir, nil
