@@ -38,34 +38,44 @@ type conversationContentFixture struct {
 }
 
 func (s *conversationContentFixture) PublishContent(ctx context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
+	ref, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(content))
+	if err != nil {
+		return ref, err
+	}
+	if err := s.PublishContentReference(ctx, organization, ref, content); err != nil {
+		return attachment.ArchiveReference{}, err
+	}
+	return ref, nil
+}
+
+func (s *conversationContentFixture) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
 	if s.onContextIO != nil {
 		if err := s.onContextIO(ctx); err != nil {
-			return attachment.ArchiveReference{}, err
+			return err
 		}
 	}
 	if s.onIO != nil {
 		if err := s.onIO(); err != nil {
-			return attachment.ArchiveReference{}, err
+			return err
 		}
+	}
+	if ref.Validate(organization) != nil {
+		return attachment.ErrInvalid
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.publications++
 	if s.fail {
-		return attachment.ArchiveReference{}, errors.New("object store unavailable")
-	}
-	ref, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(content))
-	if err != nil {
-		return ref, err
+		return errors.New("object store unavailable")
 	}
 	if s.content == nil {
 		s.content = map[string][]byte{}
 	}
 	s.content[ref.Key] = bytes.Clone(content)
 	if s.commitThenFail {
-		return attachment.ArchiveReference{}, errors.New("upload response lost")
+		return errors.New("upload response lost")
 	}
-	return ref, nil
+	return nil
 }
 
 func (s *conversationContentFixture) ReadContent(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
