@@ -176,6 +176,32 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 					}); err != nil {
 						t.Fatal(err)
 					}
+					unofferedShutdown := next
+					unofferedShutdown.Sequence++
+					unofferedShutdown.State = runnerauth.LifecycleShuttingDown
+					unofferedShutdown.Reason = "update"
+					unofferedShutdown.TargetVersion = "1.2.4"
+					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], unofferedShutdown), http.StatusConflict)
+					if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+						owner := r.(runnerstore.LifecycleReader)
+						current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
+						if err != nil {
+							return err
+						}
+						if current == nil || current.ProcessID != "next-process" || current.Sequence != next.Sequence || current.State != runnerauth.LifecycleReady || current.Reason != "" || current.TargetVersion != "" {
+							t.Errorf("unoffered replacement shutdown changed current state: %+v", current)
+						}
+						history, err := owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
+						if err != nil {
+							return err
+						}
+						if len(history) != len(test.states)+1+64 || history[0].Refusal != runnerstore.LifecycleInvalidTransition || history[0].LifecycleReport != unofferedShutdown {
+							t.Errorf("expected recorded refusal for replacement update shutdown, history[0]=%+v len=%d", history[0], len(history))
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
 				}
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[1-index], runnerauth.LifecycleReport{ProcessID: "other", Sequence: 1, State: runnerauth.LifecycleStarting, Version: "1.2.3", BuildRevision: "revision"}), http.StatusUnauthorized)
 			}
@@ -233,6 +259,10 @@ func TestPostgresRunnerLifecycleHistoryIsBounded(t *testing.T) {
 		post(report, http.StatusNoContent)
 		if current := read(2); current.Sequence != 70 || !current.LastTransitionAt.Equal(ready.LastTransitionAt) {
 			t.Errorf("coalesced receipt moved the transition time or failed to advance the fence: %+v", current)
+		}
+		post(delayedReplay, http.StatusConflict)
+		if current := read(2); current.ProcessID != "first-process" || current.Sequence != 70 || current.State != runnerauth.LifecycleReady || !current.LastTransitionAt.Equal(ready.LastTransitionAt) {
+			t.Errorf("evicted coalesced replay changed owner, transition time or history: %+v", current)
 		}
 		for range 34 {
 			report.Sequence++

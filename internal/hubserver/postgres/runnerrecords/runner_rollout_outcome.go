@@ -9,16 +9,18 @@ import (
 const rolloutFailureThreshold = 3
 
 func (s *Store) recordRolloutOutcome(ctx context.Context, id string, previous, current *runnerLifecycle) error {
-	rollout := current.rollout
-	if !current.rolloutRestarting || current.Version != rollout.Version {
-		return nil
-	}
-	failed := current.State == runnerauth.LifecycleStartFailed && current.ConsecutiveFailedStarts >= rolloutFailureThreshold &&
+	failed := current.rolloutRestarting && current.Version == current.rollout.Version &&
+		current.State == runnerauth.LifecycleStartFailed && current.ConsecutiveFailedStarts >= rolloutFailureThreshold &&
 		(previous == nil || previous.Version != current.Version || previous.ConsecutiveFailedStarts < rolloutFailureThreshold)
-	recovered := current.State == runnerauth.LifecycleReady && previous != nil &&
+	recovered := previous != nil && previous.rolloutRestarting && current.Version == previous.rollout.Version &&
+		current.State == runnerauth.LifecycleReady &&
 		(previous.State == runnerauth.LifecycleStarting || previous.State == runnerauth.LifecycleStartFailed)
 	if !failed && !recovered {
 		return nil
+	}
+	rollout := current.rollout
+	if recovered {
+		rollout = previous.rollout
 	}
 	if err := s.LockOrganizationUpdateTarget(ctx, true); err != nil {
 		return err

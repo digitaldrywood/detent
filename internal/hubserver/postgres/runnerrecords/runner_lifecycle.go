@@ -83,6 +83,15 @@ func (s *Store) RunnerLifecycleReceipt(ctx context.Context, id string, r runnera
 }
 
 func (s *Store) RefuseRunnerLifecycle(ctx context.Context, id string, report runnerauth.LifecycleReport, digest string, refusal runnerstore.LifecycleRefusal, now time.Time) error {
+	if digest != "" {
+		current, err := s.currentLifecycle(ctx, id)
+		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+			return err
+		}
+		if current != nil && current.ProcessID == report.ProcessID && report.Sequence <= current.Sequence {
+			return nil
+		}
+	}
 	next := runnerLifecycle{Lifecycle: runnerauth.Lifecycle{LifecycleReport: report, LastTransitionAt: now}}
 	args := append(lifecycleArgs(string(s.organization), id, next), digest, refusal)
 	_, err := s.db.Exec(ctx, `INSERT INTO runner_lifecycle_transitions(organization_id,runner_id,`+lifecycleColumns+`,report_digest,refusal,refusal_slot)
@@ -118,8 +127,10 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
 	if old != nil {
 		next.acceptedHistorySlot = old.acceptedHistorySlot
 		next.processGeneration = old.processGeneration
-		next.rollout = old.rollout
-		next.rolloutRestarting = old.rolloutRestarting
+		if old.ProcessID == r.ProcessID || old.rolloutRestarting {
+			next.rollout = old.rollout
+			next.rolloutRestarting = old.rolloutRestarting
+		}
 	}
 	if old != nil && old.ProcessID == r.ProcessID {
 		if r.Sequence <= old.Sequence || r.Sequence <= old.refusedThroughSequence || old.Version != r.Version || old.BuildRevision != r.BuildRevision || !lifecycleTransition(old.State, r.State) {
@@ -129,10 +140,11 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
 		next.refusedThroughSequence = old.refusedThroughSequence
 		if r.State == runnerauth.LifecycleShuttingDown && r.Reason == "update" &&
 			(old.rollout.RequestID == "" || r.TargetVersion != old.rollout.Version ||
-				old.State != runnerauth.LifecycleUpdating &&
-					old.State != runnerauth.LifecycleReady &&
-					old.State != runnerauth.LifecycleDraining &&
-					(old.State != runnerauth.LifecycleShuttingDown || old.Reason != "update")) {
+				(old.State != runnerauth.LifecycleShuttingDown || old.Reason != "update") &&
+					(old.rolloutRestarting ||
+						old.State != runnerauth.LifecycleUpdating &&
+							old.State != runnerauth.LifecycleReady &&
+							old.State != runnerauth.LifecycleDraining)) {
 			return corestore.ErrRevisionConflict
 		}
 		switch {
@@ -141,7 +153,7 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
 			next.rolloutRestarting = false
 		case r.State == runnerauth.LifecycleShuttingDown && r.Reason == "update":
 			next.rolloutRestarting = true
-		case r.State == runnerauth.LifecycleReady && old.State == runnerauth.LifecycleUpdating:
+		case r.State == runnerauth.LifecycleReady && (old.State == runnerauth.LifecycleUpdating || old.rolloutRestarting && r.Version == old.rollout.Version && (old.State == runnerauth.LifecycleStarting || old.State == runnerauth.LifecycleStartFailed)):
 			next.rollout = runnerstore.Rollout{}
 			next.rolloutRestarting = false
 		case r.State == runnerauth.LifecycleReady && old.State == runnerauth.LifecycleShuttingDown && old.Reason == "update":
