@@ -25,6 +25,15 @@ func (s *session) ReferencedAttachmentObjects(ctx context.Context, keys []string
 	return result, mapError(ctx, err)
 }
 
+func (s *session) AttachmentObjectsExist(ctx context.Context, ids []string) ([]bool, error) {
+	if len(ids) == 0 || len(ids) > attachment.ReferenceBatchSize {
+		return nil, attachment.ErrInvalid
+	}
+	var result []bool
+	err := s.db.QueryRow(ctx, `SELECT ARRAY(SELECT EXISTS (SELECT 1 FROM attachments WHERE organization_id=$1 AND id=c.id AND object_deleted_at IS NULL) FROM unnest($2::text[]) WITH ORDINALITY AS c(id,n) ORDER BY c.n)`, s.organization, ids).Scan(&result)
+	return result, mapError(ctx, err)
+}
+
 const attachmentReferenced = `EXISTS (SELECT 1 FROM runner_session_history WHERE organization_id=$1 AND payload_object_key=c.key) OR
 EXISTS (SELECT 1 FROM runner_sessions WHERE organization_id=$1 AND payload_object_key=c.key) OR
 EXISTS (SELECT 1 FROM collaboration_events WHERE organization_id=$1 AND payload_object_key=c.key) OR
