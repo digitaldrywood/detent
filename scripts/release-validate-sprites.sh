@@ -31,7 +31,7 @@ gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state=
 run_on_sprite() {
   local sprite="$1" mode="$2" log_file="$3"
   local remote_cmd
-  remote_cmd=$(cat <<EOF
+  remote_cmd=$(cat <<'EOF'
 set -euo pipefail
 sudo mkdir -p /mnt/cgroup2
 if ! mountpoint -q /mnt/cgroup2; then
@@ -44,51 +44,56 @@ echo "+memory +pids" | sudo tee /mnt/cgroup2/sprite-system/detent-release-ci/cgr
 sudo chown -R sprite:sprite /mnt/cgroup2/sprite-system/detent-release-ci
 chmod 700 /home/sprite /home/sprite/detent 2>/dev/null || true
 
-ORIG_PATH="\$HOME/.local/bin:/usr/local/bin:\$PATH"
-exec sudo unshare -m bash -c '
+export ORIG_PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+exec sudo --preserve-env=ORIG_PATH,DETENT_BRANCH,DETENT_SHA,DETENT_MODE unshare -m bash -c '
+  set -euo pipefail
   umount /proc/sys/kernel/random/boot_id 2>/dev/null || true
-  echo \$\$ > /mnt/cgroup2/sprite-system/detent-release-ci/detent-runner/cgroup.procs
-  exec su -s /bin/bash sprite -c "
-    set -euo pipefail
-    umask 0077
-    export PATH=\"'"\$ORIG_PATH"'\"
-    export PLAYWRIGHT_BROWSERS_PATH=/home/sprite/.cache/ms-playwright
-    export GOCACHE=/home/sprite/.cache/detent-validate/go-build
-    export GOLANGCI_LINT_CACHE=/home/sprite/.cache/detent-validate/golangci-lint
-    export DETENT_TOOLS_CACHE=/home/sprite/.cache/detent-validate/tools
-    export XDG_CACHE_HOME=/home/sprite/.cache/detent-validate/xdg
-    mkdir -p -m 700 \"\$GOCACHE\" \"\$GOLANGCI_LINT_CACHE\" \"\$DETENT_TOOLS_CACHE\" \"\$XDG_CACHE_HOME\" /home/sprite/detent/tmp
-    cd /home/sprite/detent
-    git fetch origin \"+refs/heads/$branch:refs/remotes/origin/$branch\"
-    out=\\\$(mktemp -d /home/sprite/detent/tmp/fanout.XXXXXX)
-    chmod 700 \"\$out\"
-    wt=\"\$out/source\"
-    export TMPDIR=\"\$out/tmp\"
-    mkdir -p -m 700 \"\$TMPDIR\"
-    trap \"git -C /home/sprite/detent worktree remove --force \\\"\$wt\\\" >/dev/null 2>&1 || true; rm -rf \\\"\$out\\\"\" EXIT
-    git worktree add --detach \"\$wt\" \"$sha\"
-    cd \"\$wt\"
-    case \"$mode\" in
-      phase1)
-        make build TEST_PROCS=12
-        DETENT_SKIP_FULL=true make check-release TEST_PROCS=12 ASSETS_PREPARED=true
-        ;;
-      full-1)
-        DETENT_FULL_SHARD=1/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 full
-        ;;
-      full-2)
-        DETENT_FULL_SHARD=2/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 full
-        ;;
-    esac
-    if [ \"\\\$(git rev-parse HEAD)\" != \"$sha\" ] || [ -n \"\\\$(git status --porcelain)\" ]; then
-      echo \"Validation modified checkout at $sha\" >&2
-      exit 1
-    fi
-  "
+  echo $$ > /mnt/cgroup2/sprite-system/detent-release-ci/detent-runner/cgroup.procs
+  exec su -s /bin/bash sprite -c "exec bash -s" <<'\''INNER'\''
+set -euo pipefail
+umask 0022
+export PATH="$ORIG_PATH"
+export PLAYWRIGHT_BROWSERS_PATH=/home/sprite/.cache/ms-playwright
+export GOCACHE=/home/sprite/.cache/detent-validate/go-build
+export GOLANGCI_LINT_CACHE=/home/sprite/.cache/detent-validate/golangci-lint
+export DETENT_TOOLS_CACHE=/home/sprite/.cache/detent-validate/tools
+export XDG_CACHE_HOME=/home/sprite/.cache/detent-validate/xdg
+mkdir -p -m 700 "$GOCACHE" "$GOLANGCI_LINT_CACHE" "$DETENT_TOOLS_CACHE" "$XDG_CACHE_HOME" /home/sprite/detent/tmp
+cd /home/sprite/detent
+git fetch origin "+refs/heads/$DETENT_BRANCH:refs/remotes/origin/$DETENT_BRANCH"
+out=$(mktemp -d /home/sprite/detent/tmp/fanout.XXXXXX)
+chmod 700 "$out"
+wt="$out/source"
+export TMPDIR="$out/tmp"
+mkdir -p -m 700 "$TMPDIR"
+cleanup() {
+  git -C /home/sprite/detent worktree remove --force "$wt" >/dev/null 2>&1 || true
+  rm -rf "$out"
+}
+trap cleanup EXIT
+git worktree add --detach "$wt" "$DETENT_SHA"
+cd "$wt"
+case "$DETENT_MODE" in
+  phase1)
+    make build TEST_PROCS=12
+    DETENT_SKIP_FULL=true make check-release TEST_PROCS=12 ASSETS_PREPARED=true
+    ;;
+  full-1)
+    DETENT_FULL_SHARD=1/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 full
+    ;;
+  full-2)
+    DETENT_FULL_SHARD=2/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 full
+    ;;
+esac
+if [ "$(git rev-parse HEAD)" != "$DETENT_SHA" ] || [ -n "$(git status --porcelain)" ]; then
+  echo "Validation modified checkout at $DETENT_SHA" >&2
+  exit 1
+fi
+INNER
 '
 EOF
 )
-  fly sprites exec -o "$org" -s "$sprite" -- bash -lc "$remote_cmd" > "$log_file" 2>&1
+  fly sprites exec -o "$org" -s "$sprite" -- env DETENT_BRANCH="$branch" DETENT_SHA="$sha" DETENT_MODE="$mode" bash -lc "$remote_cmd" > "$log_file" 2>&1
 }
 
 started=$SECONDS
