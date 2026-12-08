@@ -2079,6 +2079,12 @@ func prepareWorkerScratch(ctx context.Context, workspacePath, validationBase str
 	}
 	base, scratchRoot := workerScratchBase(), WorkerScratchRoot(workspacePath)
 	if validationBase != "" {
+		group := workerScratchGroupIn(validationBase, filepath.Dir(workspacePath))
+		release, useErr := executionUses.Use(ctx, group)
+		if useErr != nil {
+			return "", fmt.Errorf("create worker scratch: %w", useErr)
+		}
+		defer release()
 		base, scratchRoot = validationBase, validationScratchRoot(validationBase, workspacePath)
 	}
 	key := AttemptWorkspaceFromContext(ctx).Key()
