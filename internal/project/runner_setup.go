@@ -1,6 +1,7 @@
 package project
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,12 +9,12 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
@@ -21,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/store"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 const (
@@ -28,53 +30,10 @@ const (
 	runnerSetupCleanupTimeout = 15 * time.Second
 )
 
-var runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
-
-type runnerSetupGitLock struct {
-	permit chan struct{}
-	refs   int
-}
-
-var runnerSetupGitLocks = struct {
-	mu     sync.Mutex
-	byPath map[string]*runnerSetupGitLock
-}{byPath: make(map[string]*runnerSetupGitLock)}
-
-func acquireRunnerSetupGitLock(ctx context.Context, commonDir string) (func(), error) {
-	key := filepath.Clean(commonDir)
-	runnerSetupGitLocks.mu.Lock()
-	lock, ok := runnerSetupGitLocks.byPath[key]
-	if !ok {
-		lock = &runnerSetupGitLock{permit: make(chan struct{}, 1)}
-		lock.permit <- struct{}{}
-		runnerSetupGitLocks.byPath[key] = lock
-	}
-	lock.refs++
-	runnerSetupGitLocks.mu.Unlock()
-
-	releaseRef := func() {
-		runnerSetupGitLocks.mu.Lock()
-		lock.refs--
-		if lock.refs == 0 && runnerSetupGitLocks.byPath[key] == lock {
-			delete(runnerSetupGitLocks.byPath, key)
-		}
-		runnerSetupGitLocks.mu.Unlock()
-	}
-
-	select {
-	case <-ctx.Done():
-		releaseRef()
-		return nil, ctx.Err()
-	case <-lock.permit:
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				lock.permit <- struct{}{}
-				releaseRef()
-			})
-		}, nil
-	}
-}
+var (
+	runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
+	runnerSetupSourceLock     = workspace.AcquireSourceOperation
+)
 
 type runnerSetupOutput struct {
 	mu        sync.Mutex
@@ -85,7 +44,10 @@ type runnerSetupOutput struct {
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(p) >= runnerSetupOutputLimit {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if len(p) > runnerSetupOutputLimit {
 		b.data = append(b.data[:0], p[len(p)-runnerSetupOutputLimit:]...)
 		b.truncated = true
 		return len(p), nil
@@ -103,12 +65,20 @@ func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(b.data) == 0 {
+		if b.truncated {
+			return "[output truncated]"
+		}
 		return ""
 	}
 	raw := b.data
 	if b.truncated {
-		for len(raw) > 0 && !utf8.RuneStart(raw[0]) {
-			raw = raw[1:]
+		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
+			raw = raw[idx+1:]
+		} else {
+			raw = nil
+		}
+		if len(raw) == 0 {
+			return "[output truncated]"
 		}
 		return "[output truncated]\n" + string(raw)
 	}
@@ -118,6 +88,63 @@ func (b *runnerSetupOutput) String() string {
 func sanitizeRunnerSetupOutput(raw string) string {
 	redacted := runnerSetupURLCredentials.ReplaceAllString(raw, "https://[redacted]@")
 	return runnerauth.SanitizeProblem(runnerauth.Problem{ErrorOutput: redacted}).ErrorOutput
+}
+
+func runRunnerSetupGit(ctx context.Context, dir string, args ...string) error {
+	cmd := exec.CommandContext(ctx, "git")
+	cmd.Args = append([]string{"git", "-C", dir}, args...)
+	cmd.WaitDelay = workflowGitWaitDelay
+	var output runnerSetupOutput
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Run(); err != nil {
+		return formatRunnerSetupGitError(ctx, args, err, output.String())
+	}
+	return nil
+}
+
+func runRunnerSetupGitOutput(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "git")
+	cmd.Args = append([]string{"git", "-C", dir}, args...)
+	cmd.WaitDelay = workflowGitWaitDelay
+	var stdout bytes.Buffer
+	var stderr runnerSetupOutput
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, formatRunnerSetupGitError(ctx, args, err, stderr.String())
+	}
+	return stdout.Bytes(), nil
+}
+
+func formatRunnerSetupGitError(ctx context.Context, args []string, err error, rawOutput string) error {
+	op := runnerSetupGitOp(args)
+	joined := errors.Join(err, ctx.Err())
+	detail := sanitizeRunnerSetupOutput(rawOutput)
+	switch {
+	case op != "" && detail != "":
+		return fmt.Errorf("git %s: %w: %s", op, joined, detail)
+	case op != "":
+		return fmt.Errorf("git %s: %w", op, joined)
+	case detail != "":
+		return fmt.Errorf("git: %w: %s", joined, detail)
+	default:
+		return fmt.Errorf("git: %w", joined)
+	}
+}
+
+func runnerSetupGitOp(args []string) string {
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-c" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(args[i], "-") {
+			continue
+		}
+		return args[i]
+	}
+	return ""
 }
 
 type RunnerSetup struct {
@@ -178,7 +205,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		cleanup      func()
 	)
 	if useWorkflowRef {
-		content, err = runWorkflowGit(ctx, cfg.Workdir, "show", workflow.Definition.Revision+":"+filepath.ToSlash(hooks.RunnerSetup))
+		content, err = runRunnerSetupGitOutput(ctx, cfg.Workdir, "show", workflow.Definition.Revision+":"+filepath.ToSlash(hooks.RunnerSetup))
 		if err != nil {
 			return fmt.Errorf("read runner project setup from workflow ref: %w", err)
 		}
@@ -221,7 +248,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 	}
 
 	if useWorkflowRef {
-		execDir, cleanup, err = prepareRunnerSetupRevisionCheckout(ctx, cfg.Workdir, gitCommonDir, workflow.Definition.Revision, hooks.RunnerSetup, s.logger)
+		execDir, cleanup, err = prepareRunnerSetupRevisionCheckout(ctx, cfg.Workdir, workflow.Definition.Revision, hooks.RunnerSetup, s.logger)
 		if err != nil {
 			return err
 		}
@@ -267,7 +294,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 }
 
 func runnerSetupGitCommonDir(ctx context.Context, dir string) (string, error) {
-	output, err := runWorkflowGit(ctx, dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	output, err := runRunnerSetupGitOutput(ctx, dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
 		return "", err
 	}
@@ -282,14 +309,14 @@ func runnerSetupGitCommonDir(ctx context.Context, dir string) (string, error) {
 }
 
 func runnerSetupGitToplevel(ctx context.Context, dir string) (string, error) {
-	output, err := runWorkflowGit(ctx, dir, "rev-parse", "--show-toplevel")
+	output, err := runRunnerSetupGitOutput(ctx, dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(string(output)), nil
 }
 
-func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonDir, revision, script string, logger *slog.Logger) (string, func(), error) {
+func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, revision, script string, logger *slog.Logger) (string, func(), error) {
 	parentDir, err := os.MkdirTemp("", "detent-runner-setup-*")
 	if err != nil {
 		return "", nil, fmt.Errorf("create runner project setup checkout: %w", err)
@@ -301,12 +328,15 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonD
 	}
 	worktreeDir := filepath.Join(parentDir, "checkout")
 
-	unlock, err := acquireRunnerSetupGitLock(ctx, gitCommonDir)
+	unlock, err := runnerSetupSourceLock(ctx, repoDir)
 	if err != nil {
 		removeTempDir()
-		return "", nil, fmt.Errorf("lock runner project repository: %w", err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", nil, fmt.Errorf("lock runner project repository: %w", err)
+		}
+		return "", nil, fmt.Errorf("lock runner project repository: %s", sanitizeRunnerSetupOutput(err.Error()))
 	}
-	_, addErr := runWorkflowGit(ctx, repoDir, "-c", "core.hooksPath="+os.DevNull, "worktree", "add", "--detach", worktreeDir, revision)
+	addErr := runRunnerSetupGit(ctx, repoDir, "-c", "core.hooksPath="+os.DevNull, "worktree", "add", "--detach", worktreeDir, revision)
 	unlock()
 	if addErr != nil {
 		removeTempDir()
@@ -316,17 +346,17 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonD
 	cleanup := func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), runnerSetupCleanupTimeout)
 		defer cancel()
-		unlockCleanup, lockErr := acquireRunnerSetupGitLock(cleanupCtx, gitCommonDir)
+		unlockCleanup, lockErr := runnerSetupSourceLock(cleanupCtx, repoDir)
 		if lockErr == nil {
-			if _, removeErr := runWorkflowGit(cleanupCtx, repoDir, "worktree", "remove", "--force", worktreeDir); removeErr != nil {
+			if removeErr := runRunnerSetupGit(cleanupCtx, repoDir, "worktree", "remove", "--force", worktreeDir); removeErr != nil {
 				removeTempDir()
-				if _, pruneErr := runWorkflowGit(cleanupCtx, repoDir, "worktree", "prune"); pruneErr != nil && logger != nil {
+				if pruneErr := runRunnerSetupGit(cleanupCtx, repoDir, "worktree", "prune"); pruneErr != nil && logger != nil {
 					logger.Warn("prune runner project setup worktree failed", "error", pruneErr)
 				}
 			}
 			unlockCleanup()
 		} else if logger != nil {
-			logger.Warn("lock runner project setup worktree cleanup failed", "error", lockErr)
+			logger.Warn("lock runner project setup worktree cleanup failed", "error", sanitizeRunnerSetupOutput(lockErr.Error()))
 		}
 		removeTempDir()
 	}
@@ -349,13 +379,19 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 		return expanded, nil
 	}
 	workdir := strings.TrimSpace(cfg.Workdir)
-	if workdir != "" && (runnerSetupPathExists(filepath.Join(workdir, ".git")) || runnerSetupPathExists(filepath.Join(workdir, script))) {
+	if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, ".git")) {
 		return workdir, nil
 	}
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
 		workflowDir := filepath.Dir(workflowPath)
-		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" {
+		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) || runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+			return workflowDir, nil
+		}
+		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && runnerSetupPathExists(filepath.Join(toplevel, script)) {
 			return toplevel, nil
+		}
+		if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, script)) {
+			return workdir, nil
 		}
 		return workflowDir, nil
 	}
