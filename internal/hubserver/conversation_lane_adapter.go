@@ -896,8 +896,11 @@ func (s *Service) postConversationAction(c echo.Context) error {
 	return s.actionHTTPDeps().Post(c)
 }
 
-func (s *Service) prepareCoordinatorAnswerComment(ctx context.Context, scope hubscope.NativeScope, item corestore.WorkItem, conversationID string, request tracker.Transition, now time.Time) (*coordinatorAnswerComment, error) {
-	comment, err := coordinator.PrepareAnswerComment(ctx, scope, item, conversationID, request, now, s.RunDetailStore())
+func (s *Service) prepareCoordinatorAnswerComment(ctx context.Context, scope hubscope.NativeScope, item corestore.WorkItem, conversationID string, request tracker.Transition, now time.Time, details attachment.DetailStore) (*coordinatorAnswerComment, error) {
+	if details == nil {
+		details = s.RunDetailStore()
+	}
+	comment, err := coordinator.PrepareAnswerComment(ctx, scope, item, conversationID, request, now, details)
 	if err != nil {
 		return nil, err
 	}

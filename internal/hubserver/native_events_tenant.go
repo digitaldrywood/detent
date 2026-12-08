@@ -1398,6 +1398,10 @@ func newRunEventArchiveProtector(base attachment.DetailStore, raw attachment.Det
 	}
 }
 
+func (p *runEventArchiveProtector) ReferencePublisher() attachment.ArchiveContentReferencePublisher {
+	return p.publisher
+}
+
 func (p *runEventArchiveProtector) StoreAttemptDetail(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
 	if p.publisher != nil {
 		expected, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(data))

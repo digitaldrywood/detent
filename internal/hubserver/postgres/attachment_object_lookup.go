@@ -69,6 +69,7 @@ EXISTS (SELECT 1 FROM policy_revisions WHERE organization_id=$1 AND payload_obje
 EXISTS (SELECT 1 FROM team_thread_posts WHERE organization_id=$1 AND body_object_key=c.key) OR
 EXISTS (SELECT 1 FROM health_findings WHERE organization_id=$1 AND evidence_object_key=c.key) OR
 EXISTS (SELECT 1 FROM linked_issue_sources WHERE organization_id=$1 AND snapshot_object_key=c.key) OR
+EXISTS (SELECT 1 FROM organizations WHERE organization_id=$1 AND model_selection_object_key=c.key) OR
 EXISTS (SELECT 1 FROM projects WHERE organization_id=$1 AND model_selection_object_key=c.key) OR
 EXISTS (SELECT 1 FROM projects WHERE organization_id=$1 AND states_object_key=c.key) OR
 EXISTS (SELECT 1 FROM projects WHERE organization_id=$1 AND workflow_object_key=c.key) OR

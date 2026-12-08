@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 
@@ -179,6 +181,48 @@ func ActionTools() []runner.AgentTool {
 	}
 }
 
+func resolveDetailReferencePublisher(store attachment.DetailStore) attachment.ArchiveContentReferencePublisher {
+	if owner, ok := store.(attachment.ArchiveContentReferencePublisher); ok {
+		return owner
+	}
+	if limited, ok := store.(interface {
+		ReferencePublisher() attachment.ArchiveContentReferencePublisher
+	}); ok {
+		return limited.ReferencePublisher()
+	}
+	return nil
+}
+
+func prepareAnswerCommentBody(ctx context.Context, organization tracker.OrganizationID, bodyRaw []byte, details attachment.DetailStore) (string, error) {
+	if publisher := resolveDetailReferencePublisher(details); publisher != nil {
+		expected, _, err := attachment.PrepareArchive(string(organization), 1, bytes.NewReader(bodyRaw))
+		if err != nil {
+			return "", err
+		}
+		scoped, err := attachment.ScopedArchiveReference(string(organization), expected, hubapi.NewID("blob"))
+		if err != nil {
+			return "", err
+		}
+		writeErr := publisher.PublishContentReference(ctx, string(organization), scoped, bodyRaw)
+		verified, readErr := details.ReadDetail(ctx, string(organization), scoped)
+		if readErr != nil {
+			if writeErr != nil {
+				return "", fmt.Errorf("store answer comment body: %w", errors.Join(writeErr, readErr))
+			}
+			return "", fmt.Errorf("verify answer comment body: %w", readErr)
+		}
+		if !bytes.Equal(verified, bodyRaw) {
+			return "", artifact.ErrIntegrity
+		}
+		return scoped.Key, nil
+	}
+	bodyRef, err := eventstore.NewContent(details).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: organization}, bodyRaw)
+	if err != nil {
+		return "", err
+	}
+	return bodyRef.PayloadObjectKey, nil
+}
+
 func PrepareAnswerComment(ctx context.Context, scope hubscope.NativeScope, item corestore.WorkItem, conversationID string, request tracker.Transition, now time.Time, details attachment.DetailStore) (*AnswerComment, error) {
 	content := eventstore.NewContent(details)
 	actor := scope.Actor()
@@ -189,7 +233,7 @@ func PrepareAnswerComment(ctx context.Context, scope hubscope.NativeScope, item 
 	if err != nil {
 		return nil, err
 	}
-	bodyRef, err := content.PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, bodyRaw)
+	bodyKey, err := prepareAnswerCommentBody(ctx, scope.Organization, bodyRaw, details)
 	if err != nil {
 		return nil, err
 	}
@@ -210,7 +254,7 @@ func PrepareAnswerComment(ctx context.Context, scope hubscope.NativeScope, item 
 		return nil, err
 	}
 	sourceKey := provenance.Provider + ":" + provenance.ExternalID
-	row := corestore.Comment{OrganizationID: scope.Organization, ID: comment.ID, ProjectID: scope.Project, WorkItemID: item.NativeID, Revision: 1, Sequence: comment.Sequence, BodyObjectKey: bodyRef.PayloadObjectKey, ActorKind: actor.Kind, ActorPrincipalID: actor.PrincipalID, ProvenanceProvider: &provenance.Provider, ProvenanceExternalID: &provenance.ExternalID, SourceKey: &sourceKey, SourceRevision: 1, SourceObservedAt: &now, CreatedAt: now, UpdatedAt: now}
+	row := corestore.Comment{OrganizationID: scope.Organization, ID: comment.ID, ProjectID: scope.Project, WorkItemID: item.NativeID, Revision: 1, Sequence: comment.Sequence, BodyObjectKey: bodyKey, ActorKind: actor.Kind, ActorPrincipalID: actor.PrincipalID, ProvenanceProvider: &provenance.Provider, ProvenanceExternalID: &provenance.ExternalID, SourceKey: &sourceKey, SourceRevision: 1, SourceObservedAt: &now, CreatedAt: now, UpdatedAt: now}
 	return &AnswerComment{comment: row, version: version, event: event}, nil
 }
 

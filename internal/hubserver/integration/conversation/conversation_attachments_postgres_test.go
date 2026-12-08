@@ -25,12 +25,14 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/entryauthority"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventbroker"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
@@ -39,6 +41,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
+	"github.com/digitaldrywood/detent/internal/hubserver/orgsettings"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -2235,70 +2238,129 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 		t.Fatalf("plain store read = %q, %v; want %q", plainReadBytes, err, plainMatchPayload)
 	}
 
-	plainDelayedPayload := []byte("plain-only delayed delete takeover payload")
-	rawPlainDelayedUpload, err := plainServer.CommandUploadAttachment(t.Context(), plainScope, fixtures[1].id, conversations.ConversationAttachmentUpload{
-		Name:    "plain-delayed.txt",
+	// Plain content store (DeleteContent without ArchiveContentReferencePublisher) safely reclaims deleted blobs, refunds once, and preserves concurrent replacements.
+	plainCollabBefore, plainArchiveBefore := readCharges(t, fixtures[1].org)
+	plainPayload := []byte("plain-only safe reclaim payload")
+	rawPlainReclaimUpload, err := plainServer.CommandUploadAttachment(t.Context(), plainScope, fixtures[1].id, conversations.ConversationAttachmentUpload{
+		Name:    "plain-reclaim.txt",
 		Media:   "text/plain",
 		Key:     hubapi.NewID("plain"),
-		Content: plainDelayedPayload,
+		Content: plainPayload,
 	})
 	if err != nil {
-		t.Fatalf("plain store delayed upload: %v", err)
+		t.Fatalf("plain store reclaim upload: %v", err)
 	}
-	var plainDelayedUploaded conversation.AttachmentUpload
-	if err := json.Unmarshal(rawPlainDelayedUpload, &plainDelayedUploaded); err != nil {
+	var plainReclaimUploaded conversation.AttachmentUpload
+	if err := json.Unmarshal(rawPlainReclaimUpload, &plainReclaimUploaded); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := plainServer.CommandDeleteAttachment(t.Context(), plainScope, fixtures[1].id, plainDelayedUploaded.ID); err != nil {
+	plainReclaimObj := readContentObject(t, fixtures[1], fixtures[1].id, plainReclaimUploaded.ID)
+	if collab, _ := readCharges(t, fixtures[1].org); collab != plainCollabBefore+int64(len(plainPayload)) {
+		t.Fatalf("plain store charged collaboration bytes = %d; want %d", collab, plainCollabBefore+int64(len(plainPayload)))
+	}
+	if _, err := plainServer.CommandDeleteAttachment(t.Context(), plainScope, fixtures[1].id, plainReclaimUploaded.ID); err != nil {
 		t.Fatalf("plain store delete: %v", err)
 	}
-	plainDelayedStarted := make(chan struct{})
-	plainDelayedResume := make(chan struct{})
-	plainDelayedDone := make(chan struct{})
-	plainDelayed := &plainOnlyDelayedContents{
-		base: &delayedDeleteContents{
-			base:    objects,
-			started: plainDelayedStarted,
-			resume:  plainDelayedResume,
-			done:    plainDelayedDone,
-		},
+	plainContents := plainOnlyContents{base: objects}
+	plainSweeper := newConversationSweeperWithContents(repository, fixtures[1].org, clock, plainContents)
+	if swept, err := plainSweeper.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("plain store reclaim sweep = %d, %v; want 1, nil", swept, err)
 	}
-	plainDelayedSweeper := newConversationSweeperWithContents(repository, fixtures[1].org, clock, plainDelayed)
-	if swept, err := plainDelayedSweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
-		t.Fatalf("plain store delayed sweep = %d, %v; want 0", swept, err)
+	if _, err := plainContents.ReadContent(t.Context(), string(fixtures[1].org), plainReclaimObj.Reference); err == nil {
+		t.Fatalf("plain store reclaimed blob %s remained readable", plainReclaimObj.Reference.Key)
 	}
-	select {
-	case <-plainDelayedStarted:
-		t.Fatal("plain-only content store dispatched physical blob deletion without scoped-reference publishing")
-	default:
+	if collab, arch := readCharges(t, fixtures[1].org); collab != plainCollabBefore || arch != plainArchiveBefore {
+		t.Fatalf("plain store post-reclaim charges = (%d, %d); want (%d, %d)", collab, arch, plainCollabBefore, plainArchiveBefore)
 	}
-	advanceClock(conversationstore.AttachmentReclaimLease)
-	plainTakeoverSweeper := newConversationSweeperWithContents(repository, fixtures[1].org, clock, plainOnlyContents{base: objects})
-	if swept, err := plainTakeoverSweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
-		t.Fatalf("plain store takeover sweep = %d, %v; want 0", swept, err)
+	if swept, err := plainSweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("plain store replayed reclaim sweep = %d, %v; want 0, nil", swept, err)
 	}
-	rawPlainRepl, err := plainServer.CommandUploadAttachment(t.Context(), plainScope, fixtures[1].id, conversations.ConversationAttachmentUpload{
-		Name:    "plain-delayed-repl.txt",
+	if collab, arch := readCharges(t, fixtures[1].org); collab != plainCollabBefore || arch != plainArchiveBefore {
+		t.Fatalf("plain store post-replay charges = (%d, %d); want (%d, %d)", collab, arch, plainCollabBefore, plainArchiveBefore)
+	}
+
+	// Plain content store concurrent replacement: upload during active reclaim lease is fenced; replacement after reclaim or before sweep remains readable.
+	rawPlainRaceOrig, err := plainServer.CommandUploadAttachment(t.Context(), plainScope, fixtures[1].id, conversations.ConversationAttachmentUpload{
+		Name:    "plain-race-orig.txt",
 		Media:   "text/plain",
 		Key:     hubapi.NewID("plain"),
-		Content: plainDelayedPayload,
+		Content: plainPayload,
 	})
 	if err != nil {
-		t.Fatalf("plain store replacement upload: %v", err)
+		t.Fatalf("plain store race original upload: %v", err)
+	}
+	var plainRaceOrig conversation.AttachmentUpload
+	if err := json.Unmarshal(rawPlainRaceOrig, &plainRaceOrig); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plainServer.CommandDeleteAttachment(t.Context(), plainScope, fixtures[1].id, plainRaceOrig.ID); err != nil {
+		t.Fatalf("plain store race original delete: %v", err)
+	}
+	var plainLeasePlan conversationstore.AttachmentReclaimPlan
+	if err := repository.WriteTenant(t.Context(), fixtures[1].org, corestore.Background, func(w tenantstore.Writer) error {
+		maintenance := w.(conversationstore.AttachmentMaintenanceWriter)
+		if _, err := maintenance.LockRetainedAttachmentConversation(t.Context(), fixtures[1].project, fixtures[1].id); err != nil {
+			return err
+		}
+		var err error
+		plainLeasePlan, err = maintenance.PlanDeletedConversationAttachmentReclaim(t.Context(), fixtures[1].project, fixtures[1].id, plainRaceOrig.ID, clock().UTC().Truncate(time.Microsecond))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if plainLeasePlan.Delete == nil {
+		t.Fatal("plain store reclaim lease did not plan blob delete")
+	}
+	if _, err := plainServer.CommandUploadAttachment(t.Context(), plainScope, fixtures[1].id, conversations.ConversationAttachmentUpload{
+		Name:    "plain-race-fenced.txt",
+		Media:   "text/plain",
+		Key:     hubapi.NewID("plain"),
+		Content: plainPayload,
+	}); err == nil {
+		t.Fatal("plain store replacement upload succeeded while reclaim lease was active")
+	}
+	advanceClock(conversationstore.AttachmentReclaimLease)
+	if swept, err := plainSweeper.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("plain store takeover sweep = %d, %v; want 1, nil", swept, err)
+	}
+	if collab, arch := readCharges(t, fixtures[1].org); collab != plainCollabBefore || arch != plainArchiveBefore {
+		t.Fatalf("plain store post-takeover charges = (%d, %d); want (%d, %d)", collab, arch, plainCollabBefore, plainArchiveBefore)
+	}
+	rawPlainRepl, err := plainServer.CommandUploadAttachment(t.Context(), plainScope, fixtures[1].id, conversations.ConversationAttachmentUpload{
+		Name:    "plain-race-repl.txt",
+		Media:   "text/plain",
+		Key:     hubapi.NewID("plain"),
+		Content: plainPayload,
+	})
+	if err != nil {
+		t.Fatalf("plain store replacement upload after reclaim: %v", err)
 	}
 	var plainRepl conversation.AttachmentUpload
 	if err := json.Unmarshal(rawPlainRepl, &plainRepl); err != nil {
 		t.Fatal(err)
 	}
-	if swept, err := plainTakeoverSweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
-		t.Fatalf("plain store post-replacement sweep = %d, %v; want 0", swept, err)
+	if _, err := plainServer.CommandDeleteAttachment(t.Context(), plainScope, fixtures[1].id, plainRepl.ID); err != nil {
+		t.Fatalf("plain store delete first replacement: %v", err)
 	}
-	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 1 {
-		t.Fatalf("shared-row cleanup sweep after plain store replacement = %d, %v; want 1", swept, err)
+	rawPlainRepl2, err := plainServer.CommandUploadAttachment(t.Context(), plainScope, fixtures[1].id, conversations.ConversationAttachmentUpload{
+		Name:    "plain-race-repl-2.txt",
+		Media:   "text/plain",
+		Key:     hubapi.NewID("plain"),
+		Content: plainPayload,
+	})
+	if err != nil {
+		t.Fatalf("plain store second replacement upload: %v", err)
 	}
-	_, plainReplBytes, err := plainServer.ReadAttachmentPG(t.Context(), plainScope, fixtures[1].id, plainRepl.ID)
-	if err != nil || !bytes.Equal(plainReplBytes, plainDelayedPayload) {
-		t.Fatalf("plain store replacement read = %q, %v; want %q", plainReplBytes, err, plainDelayedPayload)
+	var plainRepl2 conversation.AttachmentUpload
+	if err := json.Unmarshal(rawPlainRepl2, &plainRepl2); err != nil {
+		t.Fatal(err)
+	}
+	if swept, err := plainSweeper.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("plain store shared-row cleanup sweep = %d, %v; want 1, nil", swept, err)
+	}
+	_, plainReplBytes, err := plainServer.ReadAttachmentPG(t.Context(), plainScope, fixtures[1].id, plainRepl2.ID)
+	if err != nil || !bytes.Equal(plainReplBytes, plainPayload) {
+		t.Fatalf("plain store live replacement read = %q, %v; want %q", plainReplBytes, err, plainPayload)
 	}
 
 	// Duplicate upload rejected on revision conflict releases its conversation-upload reservation so deleting the original attachment reclaims bytes and charges.
@@ -2771,22 +2833,6 @@ func (p plainOnlyContents) ReadContent(ctx context.Context, organization string,
 }
 
 func (p plainOnlyContents) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
-	return p.base.DeleteContent(ctx, organization, ref)
-}
-
-type plainOnlyDelayedContents struct {
-	base *delayedDeleteContents
-}
-
-func (p *plainOnlyDelayedContents) PublishContent(ctx context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
-	return p.base.PublishContent(ctx, organization, content)
-}
-
-func (p *plainOnlyDelayedContents) ReadContent(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
-	return p.base.ReadContent(ctx, organization, ref)
-}
-
-func (p *plainOnlyDelayedContents) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
 	return p.base.DeleteContent(ctx, organization, ref)
 }
 
@@ -3864,6 +3910,93 @@ func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 			gotCommentRaw, err := shared.ReadDetail(t.Context(), string(org), commentRef)
 			if err != nil || !bytes.Equal(gotCommentRaw, commentBodyRaw) {
 				t.Fatalf("linked issue comment body after delayed legacy delete = %q, %v; want %q", gotCommentRaw, err, commentBodyRaw)
+			}
+
+			// Organization model_selection_object_key protects active settings payload from legacy attachment sweep.
+			orgScope := hubtest.Scope(t, hubtest.ScopeFacts{
+				Credential: hubtest.SeededCredential{Organization: org, ID: hubfixture.AdminCredentialID, Hash: apikey.HashToken(h.AdminToken())},
+				Admin:      true,
+				Now:        sweepClock,
+			})
+			orgSettings := orgsettings.New(orgsettings.Deps{
+				Repository:       repository,
+				AccessRepository: repository,
+				Details:          shared,
+				Now:              sweepClock,
+				Recheck: func(ctx context.Context) error {
+					return repository.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error { return orgScope.Authorize(ctx, r, true) })
+				},
+				Receipt: func(context.Context, string, string, string) (json.RawMessage, bool, error) { return nil, false, nil },
+			})
+			wantModel := fmt.Sprintf("%s-model-%d", org, i)
+			modelSelection := &config.ModelSelection{Enabled: new(true), Preset: new("sol_first"), NormalModel: new(wantModel)}
+			if _, err := orgSettings.UpdateModels(t.Context(), orgScope, "models", orgsettings.ModelRequest{
+				Mutation:  tracker.Mutation{IdempotencyKey: fmt.Sprintf("models-overlap-%d", i)},
+				Selection: modelSelection,
+			}); err != nil {
+				t.Fatalf("update organization models: %v", err)
+			}
+			modelRaw, err := json.Marshal(modelSelection)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, modelLegacyRef := seedDeletedLegacyAttachment(t, modelRaw)
+			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
+				t.Fatalf("sweep with organization model_selection_object_key = %d, %v; want 0, nil", swept, err)
+			}
+			if _, err := shared.ReadDetail(t.Context(), string(org), modelLegacyRef); err != nil {
+				t.Fatalf("organization model selection blob deleted by sweep: %v", err)
+			}
+			gotModels, err := orgSettings.ReadModels(t.Context(), org)
+			if err != nil || gotModels.Selection == nil || gotModels.Selection.NormalModel == nil || *gotModels.Selection.NormalModel != wantModel {
+				t.Fatalf("ReadModels after sweeping matching attachment = %+v, %v; want NormalModel=%q", gotModels, err, wantModel)
+			}
+
+			// Coordinator PrepareAnswerComment protects publication through commit against a sweep between prepare and commit.
+			answerText := fmt.Sprintf("coordinator answer overlap %d", i)
+			answerRaw, err := json.Marshal(answerText)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, answerLegacyRef := seedDeletedLegacyAttachment(t, answerRaw)
+			var itemRow corestore.WorkItem
+			if err := repository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				itemRow, err = r.WorkItem(t.Context(), native.Project.ID, leaseA.WorkItemID)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			answerScope := hubscope.NativeScope{
+				Organization: org,
+				Project:      native.Project.ID,
+				Credential:   hubapi.APICredential{ID: hubfixture.AdminCredentialID, Scope: hubapi.APIScopeAdmin},
+			}
+			answerComment, err := coordinator.PrepareAnswerComment(t.Context(), answerScope, itemRow, convID, tracker.Transition{
+				Mutation:     tracker.Mutation{IdempotencyKey: fmt.Sprintf("answer-overlap-%d", i)},
+				State:        "Todo",
+				ReasonDetail: answerText,
+			}, now, shared)
+			if err != nil {
+				t.Fatalf("PrepareAnswerComment: %v", err)
+			}
+			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 1 {
+				t.Fatalf("sweep between PrepareAnswerComment and commit = %d, %v; want 1, nil", swept, err)
+			}
+			if err := repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+				return answerComment.Write(t.Context(), w)
+			}); err != nil {
+				t.Fatalf("AnswerComment.Write after sweep: %v", err)
+			}
+			var committedKey string
+			if err := admin.QueryRowContext(t.Context(), `SELECT body_object_key FROM native_comments WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND source_key=$4`, org, native.Project.ID, leaseA.WorkItemID, "chat:"+convID+":"+fmt.Sprintf("answer-overlap-%d", i)).Scan(&committedKey); err != nil {
+				t.Fatalf("query committed answer comment: %v", err)
+			}
+			answerRef := answerLegacyRef
+			answerRef.Key = committedKey
+			gotAnswerRaw, err := shared.ReadDetail(t.Context(), string(org), answerRef)
+			if err != nil || !bytes.Equal(gotAnswerRaw, answerRaw) {
+				t.Fatalf("committed answer comment body after sweep = %q, %v; want %q", gotAnswerRaw, err, answerRaw)
 			}
 		})
 	}

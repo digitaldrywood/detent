@@ -612,9 +612,6 @@ func conversationAttachmentDeleter(store *ConversationStore) attachment.ArchiveC
 	if store == nil || store.Contents == nil {
 		return nil
 	}
-	if _, ok := store.Contents.(attachment.ArchiveContentReferencePublisher); !ok {
-		return nil
-	}
 	deleter, ok := store.Contents.(attachment.ArchiveContentDeleter)
 	if !ok {
 		return nil
