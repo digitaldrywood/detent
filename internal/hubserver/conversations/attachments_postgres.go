@@ -196,9 +196,11 @@ func (s *Server) commandUploadAttachmentPG(ctx context.Context, scope hubauth.In
 	}
 	published, err := s.conversations().Store.PublishPayloadReference(ctx, string(scope.Organization), archive, upload.Content)
 	if err != nil {
+		s.releaseConversationUploadStagePG(ctx, stage, archive)
 		return nil, err
 	}
 	if published != archive {
+		s.releaseConversationUploadStagePG(ctx, stage, archive)
 		return nil, ConversationContentUnavailable()
 	}
 	expires := now.Add(conversation.AttachmentTTL)
@@ -220,7 +222,7 @@ func (s *Server) commandUploadAttachmentPG(ctx context.Context, scope hubauth.In
 		if err == nil {
 			replay = true
 			if maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter); ok {
-				return maintenance.ReleaseConversationStagingOwner(ctx, stage, now)
+				return maintenance.ReleaseConversationStagingOwner(ctx, stage, archive, now)
 			}
 			return w.RemoveArchiveOwner(ctx, stage)
 		}
@@ -256,7 +258,7 @@ func (s *Server) commandUploadAttachmentPG(ctx context.Context, scope hubauth.In
 		return w.RemoveArchiveOwner(ctx, stage)
 	})
 	if err != nil {
-		s.releaseConversationUploadStagePG(ctx, stage)
+		s.releaseConversationUploadStagePG(ctx, stage, archive)
 		return nil, TranslateConversationError(err)
 	}
 	if replay {
@@ -265,7 +267,7 @@ func (s *Server) commandUploadAttachmentPG(ctx context.Context, scope hubauth.In
 	return json.Marshal(conversation.AttachmentUpload{Attachment: ConversationAttachmentFromStore(a).resource(), ExpiresAt: a.ExpiresAt})
 }
 
-func (s *Server) releaseConversationUploadStagePG(ctx context.Context, stage artifactstore.ArchiveOwner) {
+func (s *Server) releaseConversationUploadStagePG(ctx context.Context, stage artifactstore.ArchiveOwner, ref attachment.ArchiveReference) {
 	if stage.ArchiveID == "" || stage.OrganizationID == "" {
 		return
 	}
@@ -278,7 +280,7 @@ func (s *Server) releaseConversationUploadStagePG(ctx context.Context, stage art
 	defer cancel()
 	if err := repo.WriteTenant(cleanupCtx, stage.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
 		if maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter); ok {
-			return maintenance.ReleaseConversationStagingOwner(cleanupCtx, stage, now)
+			return maintenance.ReleaseConversationStagingOwner(cleanupCtx, stage, ref, now)
 		}
 		return w.RemoveArchiveOwner(cleanupCtx, stage)
 	}); err != nil && s.conversations() != nil && s.conversations().Logger != nil {

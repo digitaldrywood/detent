@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
@@ -28,6 +29,13 @@ const setAttemptClaimFactsSQL = `UPDATE native_attempts SET claim_disposition=$6
 WHERE organization_id=$1 AND id=$2 AND sequence=$3 AND payload_object_key=$4
 AND checkpoint_object_key IS NOT DISTINCT FROM $5 AND status=$7
 AND (NOT $8 OR claim_disposition IS NULL)`
+
+func attemptArchiveObjectID(org tracker.OrganizationID, ref attachment.ArchiveReference) string {
+	if ref.ExecutionScoped(string(org)) {
+		return "att_" + artifact.Digest([]byte(string(org) + "\n" + ref.Key))[:32]
+	}
+	return "archive_" + ref.SHA256
+}
 
 func attemptCheckpointBool(value *bool) pgtype.Bool {
 	if value == nil {
@@ -78,7 +86,7 @@ func (f *Session) RecordAttemptEvent(ctx context.Context, e leasestore.AttemptEv
 			return leasestore.Attempt{}, false, leasestore.ErrAttemptConflict
 		}
 		if e.PayloadReference != (attachment.ArchiveReference{}) {
-			if _, err := f.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: org, ID: "archive_" + e.PayloadReference.SHA256, Reference: e.PayloadReference, CreatedAt: f.now}); err != nil {
+			if _, err := f.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: org, ID: attemptArchiveObjectID(org, e.PayloadReference), Reference: e.PayloadReference, CreatedAt: f.now}); err != nil {
 				return leasestore.Attempt{}, false, err
 			}
 		}
@@ -180,7 +188,7 @@ func (f *Session) RecordAttemptEvent(ctx context.Context, e leasestore.AttemptEv
 		if ref == (attachment.ArchiveReference{}) {
 			continue
 		}
-		if _, err := f.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: org, ID: "archive_" + ref.SHA256, Reference: ref, CreatedAt: f.now}); err != nil {
+		if _, err := f.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: org, ID: attemptArchiveObjectID(org, ref), Reference: ref, CreatedAt: f.now}); err != nil {
 			return leasestore.Attempt{}, false, err
 		}
 	}

@@ -310,8 +310,8 @@ func (s *session) FinalizeDeletedConversationAttachmentReclaim(ctx context.Conte
 	return conversationrecords.FinalizeDeletedConversationAttachmentReclaim(ctx, s.transactionHandle(), s, project, conversationID, id, leaseStartedAt)
 }
 
-func (s *session) ReleaseConversationStagingOwner(ctx context.Context, owner artifactstore.ArchiveOwner, now time.Time) error {
-	return conversationrecords.ReleaseConversationStagingOwner(ctx, s.transactionHandle(), s, owner, now)
+func (s *session) ReleaseConversationStagingOwner(ctx context.Context, owner artifactstore.ArchiveOwner, ref attachment.ArchiveReference, now time.Time) error {
+	return conversationrecords.ReleaseConversationStagingOwner(ctx, s.transactionHandle(), s, owner, ref, now)
 }
 
 func (s *session) PlanExpiredConversationStagingOwnerReclaim(ctx context.Context, owner artifactstore.ArchiveOwner, now time.Time, allowDelete bool) (conversationstore.AttachmentReclaimPlan, error) {

@@ -50,7 +50,7 @@ type AttachmentMaintenanceWriter interface {
 	LockRetainedAttachmentConversation(context.Context, tracker.ProjectID, string) (Conversation, error)
 	PlanDeletedConversationAttachmentReclaim(context.Context, tracker.ProjectID, string, string, time.Time) (AttachmentReclaimPlan, error)
 	FinalizeDeletedConversationAttachmentReclaim(context.Context, tracker.ProjectID, string, string, time.Time) (bool, error)
-	ReleaseConversationStagingOwner(context.Context, artifactstore.ArchiveOwner, time.Time) error
+	ReleaseConversationStagingOwner(context.Context, artifactstore.ArchiveOwner, attachment.ArchiveReference, time.Time) error
 	PlanExpiredConversationStagingOwnerReclaim(context.Context, artifactstore.ArchiveOwner, time.Time, bool) (AttachmentReclaimPlan, error)
 	FinalizeExpiredConversationStagingOwnerReclaim(context.Context, artifactstore.ArchiveOwner, time.Time) (bool, error)
 }

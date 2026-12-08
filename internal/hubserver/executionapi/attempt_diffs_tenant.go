@@ -68,27 +68,48 @@ func (d DiffDeps) PostAttemptDiffTenant(ctx context.Context, scope hubscope.Nati
 	if err != nil {
 		return receipt, err
 	}
-	hasConversationContent, err := d.checkAttemptDiffStorageAdmission(ctx, scope, preparedRef)
-	if err != nil {
-		return receipt, err
-	}
+	store := d.Details()
+	var ref attachment.ArchiveReference
 	var stage artifactstore.ArchiveOwner
-	if hasConversationContent {
-		stage, err = d.stageAttemptDiffArchive(ctx, scope.Organization, preparedRef)
-		if err != nil {
-			return receipt, err
-		}
-	}
 	committed := false
 	defer func() {
 		if !committed && stage.ArchiveID != "" {
 			d.releaseAttemptDiffArchiveStage(ctx, scope.Organization, stage)
 		}
 	}()
-	store := d.Details()
-	ref, err := store.StoreDetail(ctx, string(scope.Organization), data)
-	if err != nil {
-		return receipt, fmt.Errorf("store attempt diff: %w", err)
+	var publisher attachment.ArchiveContentReferencePublisher
+	if direct, ok := store.(attachment.ArchiveContentReferencePublisher); ok {
+		publisher = direct
+	} else if limited, ok := store.(interface {
+		ReferencePublisher() attachment.ArchiveContentReferencePublisher
+	}); ok {
+		publisher = limited.ReferencePublisher()
+	}
+	if publisher != nil {
+		scoped, err := attachment.ScopedArchiveReference(string(scope.Organization), preparedRef, hubapi.NewID("blob"))
+		if err != nil {
+			return receipt, err
+		}
+		if err := publisher.PublishContentReference(ctx, string(scope.Organization), scoped, data); err != nil {
+			return receipt, fmt.Errorf("store attempt diff: %w", err)
+		}
+		preparedRef = scoped
+		ref = scoped
+	} else {
+		hasConversationContent, err := d.checkAttemptDiffStorageAdmission(ctx, scope, preparedRef)
+		if err != nil {
+			return receipt, err
+		}
+		if hasConversationContent {
+			stage, err = d.stageAttemptDiffArchive(ctx, scope.Organization, preparedRef)
+			if err != nil {
+				return receipt, err
+			}
+		}
+		ref, err = store.StoreDetail(ctx, string(scope.Organization), data)
+		if err != nil {
+			return receipt, fmt.Errorf("store attempt diff: %w", err)
+		}
 	}
 	if ref.Validate(string(scope.Organization)) != nil || ref.BindingID != "" || ref.CustomerOwned || ref.SchemaVersion != 1 || ref.UncompressedSize != int64(len(data)) {
 		return receipt, attachment.ErrInvalid

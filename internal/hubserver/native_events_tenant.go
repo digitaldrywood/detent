@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"log/slog"
 	"math"
 	"net/http"
@@ -176,12 +178,12 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 	if s.config.NativeRunEvents == nil || s.config.TenantRepository == nil || scope.Project == "" || item == "" {
 		return nil, hubapi.NativeRunEventStorageUnavailable()
 	}
-	store := s.RunDetailStore()
-	if store == nil {
+	rawStore := s.RunDetailStore()
+	if rawStore == nil {
 		return nil, hubcontent.ErrContentStorageUnconfigured
 	}
-	store = hubrecords.RunEventDetailStore{DetailStore: store}
-	protector := newRunEventArchiveProtector(store, s.config.TenantRepository, scope.Organization, s.config.Clock, s.config.Logger)
+	store := attachment.DetailStore(hubrecords.RunEventDetailStore{DetailStore: rawStore})
+	protector := newRunEventArchiveProtector(store, rawStore, s.config.TenantRepository, scope.Organization, s.config.Clock, s.config.Logger)
 	defer protector.Release(ctx)
 	store = protector
 	requestHash, err := hubapi.CommandHash(request)
@@ -604,7 +606,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				return nil, leasestore.ErrAttemptConflict
 			}
 		}
-		ref, err := store.StoreDetail(ctx, string(scope.Organization), data)
+		ref, err := protector.StoreAttemptDetail(ctx, string(scope.Organization), data)
 		if err != nil {
 			return nil, err
 		}
@@ -648,7 +650,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if err != nil {
 				return nil, err
 			}
-			checkpointRef, err := store.StoreDetail(ctx, string(scope.Organization), checkpoint)
+			checkpointRef, err := protector.StoreAttemptDetail(ctx, string(scope.Organization), checkpoint)
 			if err != nil {
 				return nil, err
 			}
@@ -665,7 +667,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if err != nil {
 				return nil, err
 			}
-			artifactRef, err := store.StoreDetail(ctx, string(scope.Organization), artifacts)
+			artifactRef, err := protector.StoreAttemptDetail(ctx, string(scope.Organization), artifacts)
 			if err != nil {
 				return nil, err
 			}
@@ -1270,7 +1272,9 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 	}
 	rows, attempts := snapshot.rows, snapshot.attempts
 
-	store := hubrecords.RunEventDetailStore{DetailStore: s.RunDetailStore()}
+	rawStore := s.RunDetailStore()
+	store := hubrecords.RunEventDetailStore{DetailStore: rawStore}
+	publisher := resolveDetailReferencePublisher(rawStore)
 	refs := make([]attachment.ArchiveReference, len(rows))
 	for i, row := range rows {
 		value, err := eventstore.NewContent(store).Event(ctx, row)
@@ -1285,9 +1289,39 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 		if err != nil {
 			return err
 		}
-		ref, err := store.Restore(ctx, string(scope.Organization), raw)
-		if err != nil {
-			return err
+		var ref attachment.ArchiveReference
+		if attempts[i].Sequence == run.Sequence && attempts[i].PayloadObjectKey != "" {
+			prepared, _, err := attachment.PrepareArchive(string(scope.Organization), 1, bytes.NewReader(raw))
+			if err != nil {
+				return err
+			}
+			target := prepared
+			target.Key = attempts[i].PayloadObjectKey
+			if target.Validate(string(scope.Organization)) != nil {
+				return artifact.ErrIntegrity
+			}
+			if target.ExecutionScoped(string(scope.Organization)) {
+				published, readErr := store.ReadDetail(ctx, string(scope.Organization), target)
+				if readErr == nil {
+					if !bytes.Equal(published, raw) {
+						return artifact.ErrIntegrity
+					}
+					ref = target
+				} else if (errors.Is(readErr, artifact.ErrMissing) || errors.Is(readErr, fs.ErrNotExist)) && publisher != nil {
+					if err := publisher.PublishContentReference(ctx, string(scope.Organization), target, raw); err != nil {
+						return hubcontent.ImmutableContentStorageError(err)
+					}
+					ref = target
+				} else {
+					return readErr
+				}
+			}
+		}
+		if ref == (attachment.ArchiveReference{}) {
+			ref, err = store.Restore(ctx, string(scope.Organization), raw)
+			if err != nil {
+				return err
+			}
 		}
 		if err := validateNativeDetailReference(ctx, store, scope.Organization, ref, raw); err != nil {
 			return err
@@ -1309,7 +1343,11 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 			return corestore.ErrRevisionConflict
 		}
 		for _, ref := range refs {
-			if _, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: scope.Organization, ID: "archive_" + ref.SHA256, Reference: ref, CreatedAt: receipt.CreatedAt}); err != nil {
+			archiveID := "archive_" + ref.SHA256
+			if ref.ExecutionScoped(string(scope.Organization)) {
+				archiveID = contentArchiveID(string(scope.Organization), ref)
+			}
+			if _, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: scope.Organization, ID: archiveID, Reference: ref, CreatedAt: receipt.CreatedAt}); err != nil {
 				return err
 			}
 		}
@@ -1319,6 +1357,7 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 
 type runEventArchiveProtector struct {
 	attachment.DetailStore
+	publisher attachment.ArchiveContentReferencePublisher
 	repo      tenantstore.Repository
 	org       tracker.OrganizationID
 	now       func() time.Time
@@ -1330,12 +1369,26 @@ type runEventArchiveProtector struct {
 	committed bool
 }
 
-func newRunEventArchiveProtector(base attachment.DetailStore, repo tenantstore.Repository, org tracker.OrganizationID, now func() time.Time, logger *slog.Logger) *runEventArchiveProtector {
+func resolveDetailReferencePublisher(store attachment.DetailStore) attachment.ArchiveContentReferencePublisher {
+	if owner, ok := store.(attachment.ArchiveContentReferencePublisher); ok {
+		return owner
+	}
+	if limited, ok := store.(interface {
+		ReferencePublisher() attachment.ArchiveContentReferencePublisher
+	}); ok {
+		return limited.ReferencePublisher()
+	}
+	return nil
+}
+
+func newRunEventArchiveProtector(base attachment.DetailStore, raw attachment.DetailStore, repo tenantstore.Repository, org tracker.OrganizationID, now func() time.Time, logger *slog.Logger) *runEventArchiveProtector {
 	if now == nil {
 		now = time.Now
 	}
+	publisher := resolveDetailReferencePublisher(raw)
 	return &runEventArchiveProtector{
 		DetailStore: base,
+		publisher:   publisher,
 		repo:        repo,
 		org:         org,
 		now:         now,
@@ -1343,6 +1396,32 @@ func newRunEventArchiveProtector(base attachment.DetailStore, repo tenantstore.R
 		checked:     map[string]struct{}{},
 		active:      true,
 	}
+}
+
+func (p *runEventArchiveProtector) StoreAttemptDetail(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
+	if p.publisher != nil {
+		expected, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(data))
+		if err != nil {
+			return attachment.ArchiveReference{}, err
+		}
+		scoped, err := attachment.ScopedArchiveReference(organization, expected, hubapi.NewID("blob"))
+		if err != nil {
+			return attachment.ArchiveReference{}, err
+		}
+		writeErr := p.publisher.PublishContentReference(ctx, organization, scoped, data)
+		if writeErr == nil {
+			return scoped, nil
+		}
+		published, readErr := p.ReadDetail(ctx, organization, scoped)
+		if readErr != nil {
+			return attachment.ArchiveReference{}, hubcontent.ImmutableContentStorageError(fmt.Errorf("reconcile run content upload: %w", errors.Join(writeErr, readErr)))
+		}
+		if !bytes.Equal(published, data) {
+			return attachment.ArchiveReference{}, artifact.ErrIntegrity
+		}
+		return scoped, nil
+	}
+	return p.StoreDetail(ctx, organization, data)
 }
 
 func (p *runEventArchiveProtector) StoreDetail(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {

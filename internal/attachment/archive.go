@@ -107,6 +107,10 @@ func (r ArchiveReference) Validate(organization string) error {
 	return nil
 }
 
+func ValidArchiveBlobKey(organization, key, digest string) bool {
+	return validArchiveBlobKey(organization, key, digest)
+}
+
 func validArchiveBlobKey(organization, key, digest string) bool {
 	plain, err := ArchiveKey(organization, digest)
 	if err != nil {

@@ -322,19 +322,43 @@ func conversationStagingBlobReferencedOutside(ctx context.Context, tx pgcore.Tra
 	return host.ExternalAttachmentObjectReferenced(ctx, ref.Key)
 }
 
-func ReleaseConversationStagingOwner(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, owner artifactstore.ArchiveOwner, now time.Time) error {
+func ReleaseConversationStagingOwner(ctx context.Context, tx pgcore.Transaction, host AttachmentHost, owner artifactstore.ArchiveOwner, ref attachment.ArchiveReference, now time.Time) error {
 	if err := tx.CheckOrganization(owner.OrganizationID); err != nil {
 		return err
 	}
 	if owner.ArchiveID == "" || !isConversationStagingOwnerKind(owner.Kind) || owner.ID == "" || now.IsZero() {
 		return corestore.ErrInvalidPage
 	}
+	if ref != (attachment.ArchiveReference{}) && (ref.Validate(string(tx.Organization)) != nil || ContentID(string(tx.Organization), ref) != owner.ArchiveID) {
+		return corestore.ErrInvalidPage
+	}
 	if err := host.LockArchiveAccounting(ctx); err != nil {
 		return err
 	}
-	ref, err := lockArchiveObjectReference(ctx, tx, owner.ArchiveID)
+	nowUTC := now.UTC().Truncate(time.Microsecond)
+	expiredAt := nowUTC.Add(-conversationstore.AttachmentReclaimLease)
+	storedRef, err := lockArchiveObjectReference(ctx, tx, owner.ArchiveID)
 	if errors.Is(err, corestore.ErrNotFound) {
-		return nil
+		if ref == (attachment.ArchiveReference{}) {
+			return nil
+		}
+		referenced, err := conversationStagingBlobReferencedOutside(ctx, tx, host, owner, ref)
+		if err != nil || referenced {
+			return err
+		}
+		object, err := host.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{
+			OrganizationID: tx.Organization,
+			ID:             owner.ArchiveID,
+			Reference:      ref,
+			CreatedAt:      nowUTC,
+		})
+		if err != nil {
+			return err
+		}
+		expiredOwner := owner
+		expiredOwner.ArchiveID = object.ID
+		expiredOwner.CreatedAt = expiredAt
+		return host.AddArchiveOwner(ctx, expiredOwner)
 	}
 	if err != nil {
 		return err
@@ -343,17 +367,21 @@ func ReleaseConversationStagingOwner(ctx context.Context, tx pgcore.Transaction,
 	if err := tx.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM archive_object_owners WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4)`, tx.Organization, owner.ArchiveID, owner.Kind, owner.ID).Scan(&exists); err != nil {
 		return pgcore.MapError(ctx, err)
 	}
-	if !exists {
-		return nil
-	}
-	referenced, err := conversationStagingBlobReferencedOutside(ctx, tx, host, owner, ref)
+	referenced, err := conversationStagingBlobReferencedOutside(ctx, tx, host, owner, storedRef)
 	if err != nil {
 		return err
+	}
+	if !exists {
+		if referenced || ref == (attachment.ArchiveReference{}) {
+			return nil
+		}
+		expiredOwner := owner
+		expiredOwner.CreatedAt = expiredAt
+		return host.AddArchiveOwner(ctx, expiredOwner)
 	}
 	if referenced {
 		return host.RemoveArchiveOwner(ctx, owner)
 	}
-	expiredAt := now.UTC().Truncate(time.Microsecond).Add(-conversationstore.AttachmentReclaimLease)
 	_, err = tx.DB.Exec(ctx, `UPDATE archive_object_owners SET created_at=LEAST(created_at,$5) WHERE organization_id=$1 AND archive_id=$2 AND owner_kind=$3 AND owner_id=$4`, tx.Organization, owner.ArchiveID, owner.Kind, owner.ID, expiredAt)
 	return pgcore.MapError(ctx, err)
 }

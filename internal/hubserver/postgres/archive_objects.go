@@ -39,13 +39,12 @@ func (s *session) ArchiveObject(ctx context.Context, id string) (artifactstore.A
 
 func (s *session) ArchiveObjectByKey(ctx context.Context, key string) (artifactstore.ArchiveObject, error) {
 	digest := path.Base(key)
-	expected, err := attachment.ArchiveKey(string(s.organization), digest)
-	if err != nil || expected != key {
+	if !attachment.ValidArchiveBlobKey(string(s.organization), key, digest) {
 		return artifactstore.ArchiveObject{}, artifact.ErrIntegrity
 	}
 	var object artifactstore.ArchiveObject
 	var ref attachment.ArchiveReference
-	err = s.db.QueryRow(ctx, `SELECT organization_id,id,object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned,created_at,collaboration_bytes FROM archive_objects WHERE organization_id=$1 AND object_key=$2 AND sha256=$3`, s.organization, key, digest).Scan(
+	err := s.db.QueryRow(ctx, `SELECT organization_id,id,object_key,sha256,compressed_size,uncompressed_size,codec,schema_version,kind,retention,binding_id,customer_owned,created_at,collaboration_bytes FROM archive_objects WHERE organization_id=$1 AND object_key=$2 AND sha256=$3`, s.organization, key, digest).Scan(
 		&object.OrganizationID, &object.ID, &ref.Key, &ref.SHA256, &ref.CompressedSize, &ref.UncompressedSize, &ref.Codec, &ref.SchemaVersion, &ref.Kind, &ref.Retention, &ref.BindingID, &ref.CustomerOwned, &object.CreatedAt, &object.CollaborationBytes)
 	if err != nil {
 		return artifactstore.ArchiveObject{}, mapError(ctx, err)

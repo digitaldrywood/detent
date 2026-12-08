@@ -28,6 +28,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/entryauthority"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -2477,6 +2478,12 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 		t.Fatalf("stale second overlapping upload unexpectedly succeeded after blob reclaim")
 	}
 	hubfixture.RequireStatus(t, secondSameKeyResp, http.StatusConflict)
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("sweep after stale overlapping upload settled = %d, %v; want 0", swept, err)
+	}
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("replayed sweep after stale overlapping upload settled = %d, %v; want 0", swept, err)
+	}
 	if collab, arch := readCharges(t, fixtures[1].org); collab != sameKeyCollabBefore || arch != sameKeyArchiveBefore {
 		t.Fatalf("charges after stale overlapping upload = (%d, %d); want (%d, %d)", collab, arch, sameKeyCollabBefore, sameKeyArchiveBefore)
 	}
@@ -2560,6 +2567,82 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	}
 	if collab, arch := readCharges(t, fixtures[0].org); collab != beforeWriteOtherCollabBefore || arch != beforeWriteOtherArchiveBefore {
 		t.Fatalf("other tenant charges after paused before-write overlap = (%d, %d); want (%d, %d)", collab, arch, beforeWriteOtherCollabBefore, beforeWriteOtherArchiveBefore)
+	}
+
+	// Overlapping same-key upload paused before object write across AttachmentReclaimLease expiry: maintenance removes the expired staging owner, deletes the blob and refunds charges, then resuming the paused upload re-writes the blob before failing with 409 Conflict; cleanup re-registers an expired staging owner so replayed maintenance removes the late-written blob and returns charges to baseline.
+	expiredWriteCollabBefore, expiredWriteArchiveBefore := readCharges(t, fixtures[1].org)
+	expiredWriteOtherCollabBefore, expiredWriteOtherArchiveBefore := readCharges(t, fixtures[0].org)
+	expiredWritePayload := []byte("overlapping same-key upload paused past reclaim lease payload")
+	expiredWriteID := hubapi.NewID("idem")
+	expiredWriteExpected, _, err := attachment.PrepareArchive(string(fixtures[1].org), 1, bytes.NewReader(expiredWritePayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredWritePaused := make(chan struct{})
+	resumeExpiredWrite := make(chan struct{})
+	var expiredWriteOnce sync.Once
+	objects.setBeforeWrite(func(key string, _ []byte) error {
+		if !strings.HasSuffix(key, "/"+expiredWriteExpected.SHA256) {
+			return nil
+		}
+		expiredWriteOnce.Do(func() {
+			close(expiredWritePaused)
+			<-resumeExpiredWrite
+		})
+		return nil
+	})
+	expiredWriteRespCh := make(chan *httptest.ResponseRecorder, 1)
+	var expiredWriteWG sync.WaitGroup
+	expiredWriteWG.Go(func() {
+		expiredWriteRespCh <- postConversationAttachment(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "overlap-expired-write.txt", "text/plain", expiredWritePayload, expiredWriteID)
+	})
+	t.Cleanup(func() {
+		objects.setBeforeWrite(nil)
+		select {
+		case <-resumeExpiredWrite:
+		default:
+			close(resumeExpiredWrite)
+		}
+		expiredWriteWG.Wait()
+	})
+	<-expiredWritePaused
+	objects.setBeforeWrite(nil)
+	firstExpiredWriteResp := postConversationAttachment(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "overlap-expired-write.txt", "text/plain", expiredWritePayload, expiredWriteID)
+	hubfixture.RequireStatus(t, firstExpiredWriteResp, http.StatusCreated)
+	var firstExpiredWrite conversation.AttachmentUpload
+	hubfixture.Decode(t, firstExpiredWriteResp, &firstExpiredWrite)
+	firstExpiredWriteObj := readContentObject(t, fixtures[1], fixtures[1].id, firstExpiredWrite.ID)
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, firstExpiredWrite.URL, h.AdminToken(), nil), http.StatusNoContent)
+	advanceClock(conversationstore.AttachmentReclaimLease)
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("sweep after reclaim lease expiry while upload paused = %d, %v; want 1", swept, err)
+	}
+	if _, err := objects.ReadContent(t.Context(), string(fixtures[1].org), firstExpiredWriteObj.Reference); err == nil {
+		t.Fatal("physical blob remained present after lease-expired sweep")
+	}
+	if collab, arch := readCharges(t, fixtures[1].org); collab != expiredWriteCollabBefore || arch != expiredWriteArchiveBefore {
+		t.Fatalf("charges after lease-expired sweep = (%d, %d); want (%d, %d)", collab, arch, expiredWriteCollabBefore, expiredWriteArchiveBefore)
+	}
+	close(resumeExpiredWrite)
+	expiredWriteResp := <-expiredWriteRespCh
+	hubfixture.RequireStatus(t, expiredWriteResp, http.StatusConflict)
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("sweep after paused upload resumed past lease expiry = %d, %v; want 0", swept, err)
+	}
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("replayed sweep after paused upload resumed past lease expiry = %d, %v; want 0", swept, err)
+	}
+	if _, err := objects.ReadContent(t.Context(), string(fixtures[1].org), firstExpiredWriteObj.Reference); err == nil {
+		t.Fatal("physical blob remained present after paused upload resumed past lease expiry and maintenance replayed")
+	}
+	if collab, arch := readCharges(t, fixtures[1].org); collab != expiredWriteCollabBefore || arch != expiredWriteArchiveBefore {
+		t.Fatalf("charges after paused upload resumed past lease expiry = (%d, %d); want (%d, %d)", collab, arch, expiredWriteCollabBefore, expiredWriteArchiveBefore)
+	}
+	if att, own, cnt, arc := countRefs(t, fixtures[1].org, firstExpiredWriteObj.ID, firstExpiredWriteObj.ArchiveID); att != 0 || own != 0 || cnt != 0 || arc != 0 {
+		t.Fatalf("refs after paused upload resumed past lease expiry = (%d,%d,%d,%d); want (0,0,0,0)", att, own, cnt, arc)
+	}
+	if collab, arch := readCharges(t, fixtures[0].org); collab != expiredWriteOtherCollabBefore || arch != expiredWriteOtherArchiveBefore {
+		t.Fatalf("other tenant charges after paused upload resumed past lease expiry = (%d, %d); want (%d, %d)", collab, arch, expiredWriteOtherCollabBefore, expiredWriteOtherArchiveBefore)
 	}
 
 	// Expired conversation-publication owners on a deleted attachment drain within the bounded per-tick sweep batch instead of deleting all owners inline during reclaim planning.
@@ -3124,6 +3207,29 @@ func (s *sharedRunEventArchiveStore) armReadPause(key string) (<-chan struct{}, 
 	}
 }
 
+func (s *sharedRunEventArchiveStore) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
+	if err := s.conversationContentFixture.PublishContentReference(ctx, organization, ref, content); err != nil {
+		return err
+	}
+	s.pauseMu.Lock()
+	shouldPause := !s.pausedOnce && s.pauseKey != "" && (s.pauseKey == ref.Key || strings.HasSuffix(ref.Key, "/"+s.pauseKey))
+	var done, resume chan struct{}
+	if shouldPause {
+		s.pausedOnce = true
+		done, resume = s.storeDone, s.resume
+	}
+	s.pauseMu.Unlock()
+	if shouldPause {
+		close(done)
+		select {
+		case <-resume:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
 func (s *sharedRunEventArchiveStore) StoreDetail(ctx context.Context, organization string, raw []byte) (attachment.ArchiveReference, error) {
 	ref, err := s.PublishContent(ctx, organization, raw)
 	if err != nil {
@@ -3154,7 +3260,7 @@ func (s *sharedRunEventArchiveStore) ReadDetail(ctx context.Context, organizatio
 		return nil, err
 	}
 	s.pauseMu.Lock()
-	shouldPause := !s.readPaused && s.pauseReadKey != "" && s.pauseReadKey == ref.Key
+	shouldPause := !s.readPaused && s.pauseReadKey != "" && (s.pauseReadKey == ref.Key || strings.HasSuffix(ref.Key, "/"+s.pauseReadKey))
 	var done, resume chan struct{}
 	if shouldPause {
 		s.readPaused = true
@@ -3175,11 +3281,18 @@ func (s *sharedRunEventArchiveStore) ReadDetail(ctx context.Context, organizatio
 func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 	t.Parallel()
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	var clockMu sync.Mutex
-	clock := func() time.Time {
-		clockMu.Lock()
-		defer clockMu.Unlock()
-		return now
+	clock := func() time.Time { return now }
+	var sweepClockMu sync.Mutex
+	sweepNow := now
+	sweepClock := func() time.Time {
+		sweepClockMu.Lock()
+		defer sweepClockMu.Unlock()
+		return sweepNow
+	}
+	advanceSweepClock := func(d time.Duration) {
+		sweepClockMu.Lock()
+		sweepNow = sweepNow.Add(d)
+		sweepClockMu.Unlock()
 	}
 	shared := &sharedRunEventArchiveStore{}
 	h := hubfixture.Open(t, hubfixture.Config{
@@ -3292,7 +3405,7 @@ func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 				return attID, ref
 			}
 
-			sweeper := newConversationSweeperWithContents(repository, org, clock, shared)
+			sweeper := newConversationSweeperWithContents(repository, org, sweepClock, shared)
 
 			dataA.Sequence = 2
 			dataA.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", LocalAttemptID: 1, HeartbeatAt: now}
@@ -3302,7 +3415,7 @@ func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 			}
 			_, refA := seedDeletedLegacyAttachment(t, payloadA)
 
-			storeDone, releasePause := shared.armPause(refA.Key)
+			storeDone, releasePause := shared.armPause(refA.SHA256)
 			eventA := tracker.NativeRunEvent{
 				Mutation:      tracker.Mutation{IdempotencyKey: "overlap_" + dataA.AttemptID},
 				Type:          "run.observed",
@@ -3325,123 +3438,137 @@ func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 				t.Fatalf("runner event finished before pause barrier: status=%d body=%s", resp.Code, resp.Body.String())
 			}
 
-			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
-				t.Fatalf("sweep during prepared runner event = %d, %v; want 0", swept, err)
+			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 1 {
+				t.Fatalf("sweep during prepared scoped runner event = %d, %v; want 1", swept, err)
 			}
-			if got, err := shared.ReadDetail(t.Context(), string(org), refA); err != nil || !bytes.Equal(got, payloadA) {
-				t.Fatalf("blob after overlapping sweep = %q, %v; want preserved payload", got, err)
+			if _, err := shared.ReadDetail(t.Context(), string(org), refA); err == nil {
+				t.Fatalf("reclaimed legacy blob %s remained readable", refA.Key)
 			}
 
 			releasePause()
 			respA := <-respCh
 			hubfixture.RequireStatus(t, respA, http.StatusOK)
 
-			var committedKeyA string
+			var committedRefA attachment.ArchiveReference
 			if err := repository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
 				attempt, err := r.Attempt(t.Context(), dataA.AttemptID)
 				if err != nil {
 					return err
 				}
-				committedKeyA = attempt.PayloadObjectKey
+				object, err := r.(interface {
+					ArchiveObjectByKey(context.Context, string) (artifactstore.ArchiveObject, error)
+				}).ArchiveObjectByKey(t.Context(), attempt.PayloadObjectKey)
+				if err != nil {
+					return err
+				}
+				committedRefA = object.Reference
 				return nil
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if committedKeyA != refA.Key {
-				t.Fatalf("committed attempt payload_object_key = %q; want %q", committedKeyA, refA.Key)
+			if !committedRefA.ExecutionScoped(string(org)) || committedRefA.Key == refA.Key {
+				t.Fatalf("committed attempt payload_object_key = %q; want scoped key distinct from %q", committedRefA.Key, refA.Key)
 			}
-			gotA, err := shared.ReadDetail(t.Context(), string(org), refA)
+			gotA, err := shared.ReadDetail(t.Context(), string(org), committedRefA)
 			if err != nil || !bytes.Equal(gotA, payloadA) {
 				t.Fatalf("committed event bytes through stored reference = %q, %v; want %q", gotA, err, payloadA)
-			}
-			var stagedLeft int
-			if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND owner_kind='conversation-publication'`, org).Scan(&stagedLeft); err != nil {
-				t.Fatal(err)
-			}
-			if stagedLeft != 0 {
-				t.Fatalf("conversation-publication owners remaining after commit = %d; want 0", stagedLeft)
 			}
 			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
 				t.Fatalf("post-commit sweep = %d, %v; want 0", swept, err)
 			}
-			if got, err := shared.ReadDetail(t.Context(), string(org), refA); err != nil || !bytes.Equal(got, payloadA) {
+			if got, err := shared.ReadDetail(t.Context(), string(org), committedRefA); err != nil || !bytes.Equal(got, payloadA) {
 				t.Fatalf("committed event bytes after post-commit sweep = %q, %v; want %q", got, err, payloadA)
 			}
 
+			// Hold a delayed legacy attachment delete through lease expiry, takeover finalization, and runner-event commit; releasing it afterwards must not delete the committed runner event's bytes.
 			dataB.Sequence = 2
 			dataB.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", LocalAttemptID: 1, HeartbeatAt: now}
 			payloadB, err := json.Marshal(dataB)
 			if err != nil {
 				t.Fatal(err)
 			}
-			attIDB, refB := seedDeletedLegacyAttachment(t, payloadB)
+			_, refB := seedDeletedLegacyAttachment(t, payloadB)
 
-			var planB conversationstore.AttachmentReclaimPlan
-			if err := repository.WriteTenant(t.Context(), org, corestore.Background, func(w tenantstore.Writer) error {
-				maintenance := w.(conversationstore.AttachmentMaintenanceWriter)
-				if _, err := maintenance.LockRetainedAttachmentConversation(t.Context(), native.Project.ID, convID); err != nil {
-					return err
+			runDeleteStarted := make(chan struct{})
+			runResumeDelete := make(chan struct{})
+			runDeliveryDone := make(chan struct{})
+			delayedShared := &delayedDeleteContents{
+				base:    &shared.conversationContentFixture,
+				started: runDeleteStarted,
+				resume:  runResumeDelete,
+				done:    runDeliveryDone,
+			}
+			delayedSweeper := newConversationSweeperWithContents(repository, org, sweepClock, delayedShared)
+			runSweepCtx, cancelRunSweep := context.WithCancel(t.Context())
+			runSweepDone := make(chan error, 1)
+			var runSweepWG sync.WaitGroup
+			runSweepWG.Go(func() {
+				_, err := delayedSweeper.SweepAttachments(runSweepCtx)
+				runSweepDone <- err
+			})
+			t.Cleanup(func() {
+				cancelRunSweep()
+				select {
+				case <-runResumeDelete:
+				default:
+					close(runResumeDelete)
 				}
-				var err error
-				planB, err = maintenance.PlanDeletedConversationAttachmentReclaim(t.Context(), native.Project.ID, convID, attIDB, clock().UTC().Truncate(time.Microsecond))
-				return err
-			}); err != nil {
-				t.Fatal(err)
+				runSweepWG.Wait()
+				delayedShared.wait()
+			})
+			select {
+			case <-runDeleteStarted:
+			case err := <-runSweepDone:
+				t.Fatalf("delayed sweep exited before starting delete: %v", err)
 			}
-			if planB.Delete == nil || planB.Delete.Key != refB.Key {
-				t.Fatalf("reclaim plan delete = %+v; want %s", planB.Delete, refB.Key)
+			cancelRunSweep()
+			if err := <-runSweepDone; !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled delayed sweep err = %v; want context.Canceled", err)
 			}
-			if err := shared.DeleteContent(t.Context(), string(org), *planB.Delete); err != nil {
-				t.Fatal(err)
+
+			advanceSweepClock(conversationstore.AttachmentReclaimLease)
+			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 1 {
+				t.Fatalf("takeover sweep after delayed legacy delete = %d, %v; want 1", swept, err)
+			}
+			if _, err := shared.ReadDetail(t.Context(), string(org), refB); err == nil {
+				t.Fatalf("reclaimed legacy blob %s remained readable before runner event commit", refB.Key)
 			}
 
 			eventB := tracker.NativeRunEvent{
-				Mutation:      tracker.Mutation{IdempotencyKey: "reclaim_fence_" + dataB.AttemptID},
+				Mutation:      tracker.Mutation{IdempotencyKey: "delayed_delete_" + dataB.AttemptID},
 				Type:          "run.observed",
 				SchemaVersion: 1,
 				Data:          dataB,
 			}
-			respDuringReclaim := h.Request(t, http.MethodPost, eventPathB, runner.Redemption.Credential, eventB)
-			if respDuringReclaim.Code == http.StatusOK {
-				t.Fatalf("runner event succeeded while reclaim lease was active: %s", respDuringReclaim.Body.String())
-			}
+			respAfterTakeover := h.Request(t, http.MethodPost, eventPathB, runner.Redemption.Credential, eventB)
+			hubfixture.RequireStatus(t, respAfterTakeover, http.StatusOK)
 
-			var finalized bool
-			if err := repository.WriteTenant(t.Context(), org, corestore.Background, func(w tenantstore.Writer) error {
-				maintenance := w.(conversationstore.AttachmentMaintenanceWriter)
-				if _, err := maintenance.LockRetainedAttachmentConversation(t.Context(), native.Project.ID, convID); err != nil {
-					return err
-				}
-				var err error
-				finalized, err = maintenance.FinalizeDeletedConversationAttachmentReclaim(t.Context(), native.Project.ID, convID, attIDB, planB.LeaseStartedAt)
-				return err
-			}); err != nil || !finalized {
-				t.Fatalf("finalize reclaim = %v, %v; want true, nil", finalized, err)
-			}
-			if _, err := shared.ReadDetail(t.Context(), string(org), refB); err == nil {
-				t.Fatalf("reclaimed blob %s remained readable before retry", refB.Key)
-			}
-
-			respAfterReclaim := h.Request(t, http.MethodPost, eventPathB, runner.Redemption.Credential, eventB)
-			hubfixture.RequireStatus(t, respAfterReclaim, http.StatusOK)
-
-			var committedKeyB string
+			var committedRefB attachment.ArchiveReference
 			if err := repository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
 				attempt, err := r.Attempt(t.Context(), dataB.AttemptID)
 				if err != nil {
 					return err
 				}
-				committedKeyB = attempt.PayloadObjectKey
+				object, err := r.(interface {
+					ArchiveObjectByKey(context.Context, string) (artifactstore.ArchiveObject, error)
+				}).ArchiveObjectByKey(t.Context(), attempt.PayloadObjectKey)
+				if err != nil {
+					return err
+				}
+				committedRefB = object.Reference
 				return nil
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if committedKeyB != refB.Key {
-				t.Fatalf("retried attempt payload_object_key = %q; want %q", committedKeyB, refB.Key)
+			if !committedRefB.ExecutionScoped(string(org)) || committedRefB.Key == refB.Key {
+				t.Fatalf("committed attempt payload_object_key = %q; want scoped key distinct from %q", committedRefB.Key, refB.Key)
 			}
-			gotB, err := shared.ReadDetail(t.Context(), string(org), refB)
+			close(runResumeDelete)
+			<-runDeliveryDone
+
+			gotB, err := shared.ReadDetail(t.Context(), string(org), committedRefB)
 			if err != nil || !bytes.Equal(gotB, payloadB) {
-				t.Fatalf("retried event bytes through stored reference = %q, %v; want %q", gotB, err, payloadB)
+				t.Fatalf("committed event bytes after delayed legacy delete = %q, %v; want %q", gotB, err, payloadB)
 			}
 
 			diffPath := native.Base + "/attempts/" + dataA.AttemptID + "/diff"
@@ -3453,7 +3580,7 @@ func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 			}
 			_, diffRefA := seedDeletedLegacyAttachment(t, diffPayloadA)
 
-			readDone, releaseReadPause := shared.armReadPause(diffRefA.Key)
+			readDone, releaseReadPause := shared.armReadPause(diffRefA.SHA256)
 			diffReqA := tracker.AttemptDiffRequest{
 				Producer:   tracker.DiffProducer{Kind: tracker.DiffSourceAttempt, ID: dataA.AttemptID, RunnerID: dataA.RunnerID, LeaseID: dataA.LeaseID, FencingToken: dataA.FencingToken},
 				Generation: tracker.DiffGeneration{Source: tracker.DiffSourceAttempt, Seq: 1},
@@ -3477,8 +3604,8 @@ func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 				t.Fatalf("attempt diff finished before read pause barrier: status=%d body=%s", resp.Code, resp.Body.String())
 			}
 
-			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
-				t.Fatalf("sweep during verified attempt diff = %d, %v; want 0", swept, err)
+			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 1 {
+				t.Fatalf("sweep during verified scoped attempt diff = %d, %v; want 1", swept, err)
 			}
 
 			releaseReadPause()
@@ -3496,13 +3623,6 @@ func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 			if storedDiffA.ID != diffReceiptA.DiffID || len(storedDiffA.Files) != 1 || storedDiffA.Files[0].Patch != "+overlap-a" {
 				t.Fatalf("committed attempt diff read = %+v; want diff %s with +overlap-a", storedDiffA, diffReceiptA.DiffID)
 			}
-			var diffStagedLeft int
-			if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM archive_object_owners WHERE organization_id=$1 AND owner_kind='conversation-publication'`, org).Scan(&diffStagedLeft); err != nil {
-				t.Fatal(err)
-			}
-			if diffStagedLeft != 0 {
-				t.Fatalf("conversation-publication owners remaining after attempt diff commit = %d; want 0", diffStagedLeft)
-			}
 			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 0 {
 				t.Fatalf("post-diff-commit sweep = %d, %v; want 0", swept, err)
 			}
@@ -3515,25 +3635,51 @@ func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			diffAttIDB, diffRefB := seedDeletedLegacyAttachment(t, diffPayloadB)
+			_, diffRefB := seedDeletedLegacyAttachment(t, diffPayloadB)
 
-			var diffPlanB conversationstore.AttachmentReclaimPlan
-			if err := repository.WriteTenant(t.Context(), org, corestore.Background, func(w tenantstore.Writer) error {
-				maintenance := w.(conversationstore.AttachmentMaintenanceWriter)
-				if _, err := maintenance.LockRetainedAttachmentConversation(t.Context(), native.Project.ID, convID); err != nil {
-					return err
+			diffDeleteStarted := make(chan struct{})
+			diffResumeDelete := make(chan struct{})
+			diffDeliveryDone := make(chan struct{})
+			diffDelayedShared := &delayedDeleteContents{
+				base:    &shared.conversationContentFixture,
+				started: diffDeleteStarted,
+				resume:  diffResumeDelete,
+				done:    diffDeliveryDone,
+			}
+			diffDelayedSweeper := newConversationSweeperWithContents(repository, org, sweepClock, diffDelayedShared)
+			diffSweepCtx, cancelDiffSweep := context.WithCancel(t.Context())
+			diffSweepDone := make(chan error, 1)
+			var diffSweepWG sync.WaitGroup
+			diffSweepWG.Go(func() {
+				_, err := diffDelayedSweeper.SweepAttachments(diffSweepCtx)
+				diffSweepDone <- err
+			})
+			t.Cleanup(func() {
+				cancelDiffSweep()
+				select {
+				case <-diffResumeDelete:
+				default:
+					close(diffResumeDelete)
 				}
-				var err error
-				diffPlanB, err = maintenance.PlanDeletedConversationAttachmentReclaim(t.Context(), native.Project.ID, convID, diffAttIDB, clock().UTC().Truncate(time.Microsecond))
-				return err
-			}); err != nil {
-				t.Fatal(err)
+				diffSweepWG.Wait()
+				diffDelayedShared.wait()
+			})
+			select {
+			case <-diffDeleteStarted:
+			case err := <-diffSweepDone:
+				t.Fatalf("delayed diff sweep exited before starting delete: %v", err)
 			}
-			if diffPlanB.Delete == nil || diffPlanB.Delete.Key != diffRefB.Key {
-				t.Fatalf("diff reclaim plan delete = %+v; want %s", diffPlanB.Delete, diffRefB.Key)
+			cancelDiffSweep()
+			if err := <-diffSweepDone; !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled delayed diff sweep err = %v; want context.Canceled", err)
 			}
-			if err := shared.DeleteContent(t.Context(), string(org), *diffPlanB.Delete); err != nil {
-				t.Fatal(err)
+
+			advanceSweepClock(conversationstore.AttachmentReclaimLease)
+			if swept, err := sweeper.SweepAttachments(t.Context()); err != nil || swept != 1 {
+				t.Fatalf("takeover sweep after delayed legacy diff delete = %d, %v; want 1", swept, err)
+			}
+			if _, err := shared.ReadDetail(t.Context(), string(org), diffRefB); err == nil {
+				t.Fatalf("reclaimed legacy diff blob %s remained readable before diff commit", diffRefB.Key)
 			}
 
 			diffReqB := tracker.AttemptDiffRequest{
@@ -3543,34 +3689,18 @@ func TestConversationAttachmentPostgresReclaimRunnerEventOverlap(t *testing.T) {
 				HeadSHA:    strings.Repeat("c", 40),
 				Files:      diffFilesB,
 			}
-			diffDuringReclaim := h.Request(t, http.MethodPost, diffPath, runner.Redemption.Credential, diffReqB)
-			if diffDuringReclaim.Code == http.StatusAccepted {
-				t.Fatalf("attempt diff succeeded while reclaim lease was active: %s", diffDuringReclaim.Body.String())
-			}
-
-			var diffFinalized bool
-			if err := repository.WriteTenant(t.Context(), org, corestore.Background, func(w tenantstore.Writer) error {
-				maintenance := w.(conversationstore.AttachmentMaintenanceWriter)
-				if _, err := maintenance.LockRetainedAttachmentConversation(t.Context(), native.Project.ID, convID); err != nil {
-					return err
-				}
-				var err error
-				diffFinalized, err = maintenance.FinalizeDeletedConversationAttachmentReclaim(t.Context(), native.Project.ID, convID, diffAttIDB, diffPlanB.LeaseStartedAt)
-				return err
-			}); err != nil || !diffFinalized {
-				t.Fatalf("finalize diff reclaim = %v, %v; want true, nil", diffFinalized, err)
-			}
-
-			diffAfterReclaim := h.Request(t, http.MethodPost, diffPath, runner.Redemption.Credential, diffReqB)
-			hubfixture.RequireStatus(t, diffAfterReclaim, http.StatusAccepted)
+			diffAfterTakeover := h.Request(t, http.MethodPost, diffPath, runner.Redemption.Credential, diffReqB)
+			hubfixture.RequireStatus(t, diffAfterTakeover, http.StatusAccepted)
 			var diffReceiptB tracker.AttemptDiffReceipt
-			hubfixture.Decode(t, diffAfterReclaim, &diffReceiptB)
+			hubfixture.Decode(t, diffAfterTakeover, &diffReceiptB)
+			close(diffResumeDelete)
+			<-diffDeliveryDone
 			diffReadB := h.Request(t, http.MethodGet, diffPath, runner.Redemption.Credential, nil)
 			hubfixture.RequireStatus(t, diffReadB, http.StatusOK)
 			var storedDiffB tracker.AttemptDiff
 			hubfixture.Decode(t, diffReadB, &storedDiffB)
 			if storedDiffB.ID != diffReceiptB.DiffID || len(storedDiffB.Files) != 1 || storedDiffB.Files[0].Patch != "+overlap-b" {
-				t.Fatalf("retried attempt diff read = %+v; want diff %s with +overlap-b", storedDiffB, diffReceiptB.DiffID)
+				t.Fatalf("attempt diff after delayed legacy delete = %+v; want diff %s with +overlap-b", storedDiffB, diffReceiptB.DiffID)
 			}
 		})
 	}
