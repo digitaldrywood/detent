@@ -627,6 +627,61 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 		t.Fatalf("restored backend_kinds code effort = %q, want %q", got, "high")
 	}
 
+	// Enabled legacy org with cleared backend_kinds and custom normal level preserves inherited model/effort when project pins code backend.
+	orgClearedCustomLevelRaw := []byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","backend_kinds":[],"default_level":"normal","levels":{"normal":{"model":"gpt-6-astra","effort":"medium"}},"stages":{"code":{"issue_complexity":true},"plan":{"issue_complexity":false}}}`)
+	orgClearedCustomLevel, err := UnmarshalStoredModelSelection(orgClearedCustomLevelRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection(orgClearedCustomLevel) error = %v", err)
+	}
+	if orgClearedCustomLevel.Active() {
+		t.Fatalf("org cleared custom level unexpectedly active: %+v", orgClearedCustomLevel)
+	}
+	projectPinnedCodeBackend, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"stages":{"code":{"backend":"codex"}}}`), orgClearedCustomLevelRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(projectPinnedCodeBackend) error = %v", err)
+	}
+	pinnedCodeEffective := ResolveCloudModelSelection(orgClearedCustomLevel, projectPinnedCodeBackend)
+	if problems := pinnedCodeEffective.Validate(); len(problems) > 0 {
+		t.Fatalf("pinned code effective invalid: %v", problems)
+	}
+	if !pinnedCodeEffective.Active() {
+		t.Fatalf("pinned code effective should be active: %+v", pinnedCodeEffective)
+	}
+	if got := selectionString(pinnedCodeEffective.Stages["code"].Backend); got != "codex" {
+		t.Fatalf("pinned code backend = %q, want %q", got, "codex")
+	}
+	if got := selectionString(pinnedCodeEffective.Stages["code"].Model); got != "gpt-6-astra" {
+		t.Fatalf("pinned code model = %q, want %q", got, "gpt-6-astra")
+	}
+	if got := selectionString(pinnedCodeEffective.Stages["code"].Effort); got != "medium" {
+		t.Fatalf("pinned code effort = %q, want %q", got, "medium")
+	}
+	if got := selectionString(pinnedCodeEffective.Stages["plan"].Model); got != "" {
+		t.Fatalf("unpinned plan model = %q, want empty", got)
+	}
+	if got := selectionString(pinnedCodeEffective.Stages["plan"].Effort); got != "" {
+		t.Fatalf("unpinned plan effort = %q, want empty", got)
+	}
+
+	// Non-empty legacy backend_kinds membership is preserved on read and stripped on v2 writes.
+	if !orgNoStageBackends.AppliesToBackendKind(AgentBackendCodex) {
+		t.Fatalf("codex-only legacy policy should apply to codex")
+	}
+	if orgNoStageBackends.AppliesToBackendKind(AgentBackendClaudeCode) {
+		t.Fatalf("codex-only legacy policy must not apply to claude_code")
+	}
+	marshaledV2, err := MarshalStoredModelSelection(orgNoStageBackends)
+	if err != nil {
+		t.Fatalf("MarshalStoredModelSelection() error = %v", err)
+	}
+	roundTrippedV2, err := UnmarshalStoredModelSelection(marshaledV2)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection(roundTrippedV2) error = %v", err)
+	}
+	if !roundTrippedV2.AppliesToBackendKind(AgentBackendClaudeCode) {
+		t.Fatalf("v2 stored policy must not persist legacy allowed_backends restriction")
+	}
+
 	// Current format_version rejects unknown versions, legacy fields, and trailing JSON data.
 	for _, bad := range []string{
 		`{"format_version":99,"enabled":true}`,

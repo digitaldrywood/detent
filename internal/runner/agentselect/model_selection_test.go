@@ -627,6 +627,41 @@ func testStageBackendRoutingAndNonCatalogBackend(t *testing.T) {
 	if sel.BackendID != "agy-review" || backend != agyBackend || backendCfg.Kind != config.AgentBackendAntigravity || sel.Model != "gemini-4-neon-medium" {
 		t.Fatalf("review exact-id selection = %+v backendCfg=%+v", sel, backendCfg)
 	}
+
+	// Legacy Codex-only policy applies to Codex routes, leaves unpinned Claude Code routes alone, and honors pinned stage backends.
+	legacyCodexOnly, err := config.UnmarshalStoredModelSelection([]byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","backend_kinds":["codex"],"default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"}},"stages":{"code":{"issue_complexity":true},"review":{"backend":"claude_code","model":"claude-fable-5-2"}}}`))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection(legacyCodexOnly) error = %v", err)
+	}
+	legacyCfg := config.Default()
+	legacyCfg.Agents.ModelSelection = legacyCodexOnly
+	codexSel := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+		Role:          roleCode,
+		Config:        legacyCfg,
+		BackendConfig: config.AgentBackend{ID: "codex-main", Kind: config.AgentBackendCodex},
+		Backend:       codexBackend,
+	})
+	if codexSel.Err != nil || codexSel.Model != "gpt-6.1-sol" || codexSel.Effort != "high" {
+		t.Fatalf("legacy Codex-only Code on Codex = %+v, want gpt-6.1-sol/high", codexSel)
+	}
+	claudeSel := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+		Role:          roleCode,
+		Config:        legacyCfg,
+		BackendConfig: config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode},
+		Backend:       &nonCatalogAgentBackend{},
+	})
+	if claudeSel.Err != nil || claudeSel.Model != "" || claudeSel.Effort != "" {
+		t.Fatalf("legacy Codex-only Code on Claude Code = %+v, want empty model and effort", claudeSel)
+	}
+	claudeReviewSel := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+		Role:          roleReview,
+		Config:        legacyCfg,
+		BackendConfig: config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode},
+		Backend:       &nonCatalogAgentBackend{},
+	})
+	if claudeReviewSel.Err != nil || claudeReviewSel.Model != "claude-fable-5-2" {
+		t.Fatalf("legacy Codex-only pinned Review on Claude Code = %+v, want claude-fable-5-2", claudeReviewSel)
+	}
 }
 
 func TestModelSelectionOverridesAndRouting(t *testing.T) {

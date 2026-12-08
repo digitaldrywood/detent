@@ -76,7 +76,6 @@ func (raw legacyModelSelection) hasLegacyFields() bool {
 func (raw legacyModelSelection) toCurrentModelSelection() ModelSelection {
 	p := ModelSelection{
 		Enabled: raw.Enabled,
-		Sources: raw.Sources,
 	}
 	if raw.Stages != nil {
 		p.Stages = make(map[string]ModelSelectionStage, len(raw.Stages))
@@ -92,6 +91,7 @@ func (raw legacyModelSelection) toCurrentModelSelection() ModelSelection {
 }
 
 func MarshalStoredModelSelection(p ModelSelection) ([]byte, error) {
+	p.Sources = nil
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return nil, err
@@ -247,6 +247,7 @@ func mergeLegacyModelSelection(base, overlay legacyModelSelection) legacyModelSe
 	}
 	merged.Stages = mergeLegacyStages(base.Stages, overlay.Stages)
 	if overlay.FormatVersion == storedModelSelectionFormatVersion {
+		merged.BackendKinds = nil
 		if st, ok := overlay.Stages["code"]; ok {
 			if candidate := selectionString(st.Model); candidate != "" {
 				merged.NormalModel = new(candidate)
@@ -264,7 +265,7 @@ func mergeLegacyModelSelection(base, overlay legacyModelSelection) legacyModelSe
 func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSelection) ModelSelection {
 	p := ModelSelection{
 		Enabled: raw.Enabled,
-		Sources: raw.Sources,
+		Sources: maps.Clone(raw.Sources),
 	}
 
 	rawPresetSolFirst := selectionString(raw.Preset) == "sol_first"
@@ -368,6 +369,29 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 		rawHasLegacyLadder = true
 	}
 
+	var effectiveBackendKinds []string
+	if raw.BackendKinds != nil {
+		effectiveBackendKinds = *raw.BackendKinds
+	} else if base != nil && base.BackendKinds != nil {
+		effectiveBackendKinds = *base.BackendKinds
+	} else if presetSolFirst {
+		effectiveBackendKinds = []string{AgentBackendCodex}
+	}
+	if !effectiveClearedBackendKinds && len(effectiveBackendKinds) > 0 {
+		allowed := make([]string, 0, len(effectiveBackendKinds))
+		for _, kind := range effectiveBackendKinds {
+			if trimmed := strings.TrimSpace(kind); trimmed != "" && !slices.Contains(allowed, trimmed) {
+				allowed = append(allowed, trimmed)
+			}
+		}
+		if len(allowed) > 0 {
+			if p.Sources == nil {
+				p.Sources = map[string]string{}
+			}
+			p.Sources["allowed_backends"] = strings.Join(allowed, ",")
+		}
+	}
+
 	flattenStage := func(name string, st legacyModelSelectionStage) ModelSelectionStage {
 		stage := ModelSelectionStage{
 			Backend: st.Backend,
@@ -389,7 +413,7 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 		}
 		reviewActivatedBackend := name == "review" && selectionString(st.Backend) != "" && selectionString(baseStage.Backend) == "" && !baseHasModel
 		reviewDeactivatedBackend := name == "review" && st.Backend != nil && selectionString(st.Backend) == "" && selectionString(baseStage.Backend) != "" && !baseHasModel
-		inheritLevelDefaults := base == nil || explicitLevel != "" || explicitLevelEmpty || rawHasLegacyLadder
+		inheritLevelDefaults := base == nil || explicitLevel != "" || explicitLevelEmpty || rawHasLegacyLadder || effectiveClearedBackendKinds
 		lvl := explicitLevel
 		if lvl == "" && (inheritLevelDefaults || explicitModelEmpty || explicitEffortEmpty || reviewActivatedBackend) {
 			if !explicitLevelEmpty {
@@ -604,6 +628,20 @@ func (p ModelSelection) Configured() bool {
 	return p.Enabled != nil || p.Stages != nil
 }
 
+func (p ModelSelection) AppliesToBackendKind(backendKind string) bool {
+	allowed := strings.TrimSpace(p.Sources["allowed_backends"])
+	if allowed == "" {
+		return true
+	}
+	kind := strings.TrimSpace(backendKind)
+	for candidate := range strings.SplitSeq(allowed, ",") {
+		if strings.TrimSpace(candidate) == kind {
+			return true
+		}
+	}
+	return false
+}
+
 func selectionString(value *string) string {
 	if value == nil {
 		return ""
@@ -627,6 +665,9 @@ func selectionOverride[T any](target **T, value *T, sources map[string]string, k
 
 func (p *ModelSelection) overlay(v ModelSelection, source string) {
 	selectionOverride(&p.Enabled, v.Enabled, p.Sources, "enabled", source)
+	if allowed := strings.TrimSpace(v.Sources["allowed_backends"]); allowed != "" {
+		p.Sources["allowed_backends"] = allowed
+	}
 	if v.Stages != nil {
 		p.Stages = maps.Clone(p.Stages)
 		if len(v.Stages) == 0 || p.Stages == nil {
