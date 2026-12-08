@@ -356,7 +356,7 @@ func (s dirtyWorktreeSnapshot) hasTracked() bool {
 	return s.stagedCommit != "" || s.unstagedCommit != ""
 }
 
-func captureDirtyWorktreeSnapshot(ctx context.Context, path, origHead string) (dirtyWorktreeSnapshot, error) {
+func captureDirtyWorktreeSnapshot(ctx context.Context, path, origHead string) (snap dirtyWorktreeSnapshot, retErr error) {
 	staged, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--cached", "--ignore-submodules=none", "--name-only", "-z")
 	if err != nil {
 		return dirtyWorktreeSnapshot{}, err
@@ -372,7 +372,7 @@ func captureDirtyWorktreeSnapshot(ctx context.Context, path, origHead string) (d
 	if err != nil {
 		return dirtyWorktreeSnapshot{}, err
 	}
-	snap := dirtyWorktreeSnapshot{
+	snap = dirtyWorktreeSnapshot{
 		origHead: origHead,
 		origTree: strings.TrimSpace(origTreeOut),
 	}
@@ -398,11 +398,15 @@ func captureDirtyWorktreeSnapshot(ctx context.Context, path, origHead string) (d
 			return dirtyWorktreeSnapshot{}, err
 		}
 		tmpIndexPath := tmpIndexFile.Name()
+		defer func() {
+			if removeErr := os.Remove(tmpIndexPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				retErr = errors.Join(retErr, removeErr)
+				snap = dirtyWorktreeSnapshot{}
+			}
+		}()
 		if err := tmpIndexFile.Close(); err != nil {
-			_ = os.Remove(tmpIndexPath)
 			return dirtyWorktreeSnapshot{}, err
 		}
-		defer func() { _ = os.Remove(tmpIndexPath) }()
 		if err := os.Remove(tmpIndexPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return dirtyWorktreeSnapshot{}, err
 		}
