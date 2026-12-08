@@ -42,9 +42,15 @@ context=scheduled-full-ci
 if [ "$branch" = develop ]; then context=develop-full-ci; fi
 
 log_dir="$(mktemp -d "${TMPDIR:-/tmp}/detent-sprite-fanout.XXXXXX")"
+passed_lanes="$(gh api "repos/$repository/commits/$sha/status" --jq '[.statuses[] | select(.state == "success") | .context] | .[]' 2>/dev/null || true)"
 echo "Fan-out validating $branch @ $sha across 9 Sprites:"
 for idx in "${!sprites[@]}"; do
-  echo "  ${sprites[$idx]} -> ${modes[$idx]}"
+  lane_ctx="sprite-ci/${modes[$idx]}"
+  if printf '%s\n' "$passed_lanes" | grep -Fxq "$lane_ctx"; then
+    echo "  ${sprites[$idx]} -> ${modes[$idx]} (SKIP: already green on $sha)"
+  else
+    echo "  ${sprites[$idx]} -> ${modes[$idx]}"
+  fi
 done
 echo "Logs: $log_dir"
 
@@ -128,10 +134,10 @@ case "$DETENT_MODE" in
     DETENT_HUBSERVER_SHARD=3/3 TEST_PARALLEL=12 bash scripts/check-release.sh 12 hubserver-shard
     ;;
   full-1)
-    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 full
+    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 bash scripts/check-release.sh 4 full
     ;;
   full-2)
-    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 full
+    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 bash scripts/check-release.sh 4 full
     ;;
 esac
 if [ "$(git rev-parse HEAD)" != "$DETENT_SHA" ] || [ -n "$(git status --porcelain)" ]; then
@@ -148,20 +154,38 @@ EOF
 started=$SECONDS
 pids=()
 logs=()
+skipped=()
 for idx in "${!sprites[@]}"; do
+  lane_ctx="sprite-ci/${modes[$idx]}"
   log_file="$log_dir/${modes[$idx]}.log"
   logs+=("$log_file")
-  run_on_sprite "${sprites[$idx]}" "${modes[$idx]}" "$log_file" &
-  pids+=($!)
+  if printf '%s\n' "$passed_lanes" | grep -Fxq "$lane_ctx"; then
+    skipped+=(1)
+    pids+=("")
+    : > "$log_file"
+  else
+    skipped+=(0)
+    run_on_sprite "${sprites[$idx]}" "${modes[$idx]}" "$log_file" &
+    pids+=($!)
+  fi
 done
 
 failed=0
 summary=()
 for idx in "${!sprites[@]}"; do
+  lane_ctx="sprite-ci/${modes[$idx]}"
+  if [ "${skipped[$idx]}" -eq 1 ]; then
+    echo "[${sprites[$idx]} ${modes[$idx]}] skipped (already green on $sha)"
+    continue
+  fi
   rc=0
   wait "${pids[$idx]}" || rc=$?
-  echo "[${sprites[$idx]} ${modes[$idx]}] exit=$rc elapsed=$((SECONDS - started))s (log: ${logs[$idx]})"
-  if [ "$rc" -ne 0 ]; then
+  lane_elapsed=$((SECONDS - started))
+  echo "[${sprites[$idx]} ${modes[$idx]}] exit=$rc elapsed=${lane_elapsed}s (log: ${logs[$idx]})"
+  if [ "$rc" -eq 0 ]; then
+    gh api -X POST "repos/$repository/statuses/$sha" -f context="$lane_ctx" -f state=success -f description="Passed on ${sprites[$idx]} in ${lane_elapsed}s" >/dev/null || true
+  else
+    gh api -X POST "repos/$repository/statuses/$sha" -f context="$lane_ctx" -f state=failure -f description="Failed on ${sprites[$idx]} (exit=$rc) after ${lane_elapsed}s" >/dev/null || true
     failed=1
     summary+=("${modes[$idx]}=$rc")
   fi

@@ -29,6 +29,7 @@ FULL_PRIORITY_PACKAGES = (
     "github.com/digitaldrywood/detent/internal/hubclient/publication",
     "github.com/digitaldrywood/detent/internal/cli",
     "github.com/digitaldrywood/detent/internal/workspace",
+    "github.com/digitaldrywood/detent/internal/workspace/validationcmd",
     "github.com/digitaldrywood/detent/internal/hubclient/dispatch",
     "github.com/digitaldrywood/detent/internal/hubclient/nochange",
     "github.com/digitaldrywood/detent/internal/hubclient/changesource",
