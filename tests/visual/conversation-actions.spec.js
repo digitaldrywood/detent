@@ -38,7 +38,7 @@ async function askLuna(page, text) {
   await page.getByRole("button", { name: "Send message", exact: true }).click();
 }
 
-test("workflow chat approval persists across a reload", async ({ page }, testInfo) => {
+test("workflow chat approval persists across a reload", async ({ page }) => {
   test.setTimeout(STARTUP_TIMEOUT_MS + 60_000);
   const workflowHub = await startHostedHub("conversation-workflow", {
     env: { DETENT_HOSTED_BROWSER_CHAT_WORKFLOW: "1" },
@@ -54,7 +54,6 @@ test("workflow chat approval persists across a reload", async ({ page }, testInf
     const approval = page.getByTestId("operator-action-card").last();
     await approval.scrollIntoViewIfNeeded();
     await expect(approval.getByText(/gates.github_pull_request: false → true/)).toBeVisible();
-    await approval.screenshot({ path: testInfo.outputPath("workflow-approval-preview.png") });
     await approval.getByRole("button", { name: "Approve", exact: true }).click();
     await expect(approval.getByText("Change completed.", { exact: true })).toBeVisible();
 
@@ -92,7 +91,7 @@ test("unavailable Hub PR mode is refused and the owner can retry a blocked issue
   await expect(page.getByText(/move item: succeeded/)).toBeVisible();
 });
 
-test("an issue split renders Markdown and grouped dependencies, cancels without filing, and confirms atomically", async ({ page }, testInfo) => {
+test("an issue split renders Markdown and grouped dependencies, cancels without filing, and confirms atomically", async ({ page }) => {
   await page.goto(hub.fixture.accounts.owner);
   await page.goto(`${hub.fixture.chat}/p/${hub.fixture.project_id}`);
   const workItems = () => readWorkItems(page);
@@ -130,7 +129,6 @@ test("an issue split renders Markdown and grouped dependencies, cancels without 
   await cancelled.getByText("Proposed change", { exact: true }).click();
   await expect(cancelled.locator("details pre")).toContainText(`#${parentBefore.number}: ${parentBefore.title}`);
   await cancelled.getByText("Proposed change", { exact: true }).click();
-  await proposal.screenshot({ path: testInfo.outputPath("issue-split-six-children.png") });
   expect((await workItems()).length).toBe(initial.length);
   await cancelled.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(page.getByText(/Cancelled\./).first()).toBeVisible();
