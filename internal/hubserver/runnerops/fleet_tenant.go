@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/changelanding"
@@ -362,9 +363,31 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 	}
 	spriteContext, cancelSprites := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelSprites()
-	for index, source := range sprites {
-		if err := s.hostedFleetSprite(ctx, spriteContext, credential, &result.Runners[index], source.runner, source.facts, visible); err != nil {
+	if len(sprites) == 1 {
+		if err := s.hostedFleetSprite(ctx, spriteContext, credential, &result.Runners[0], sprites[0].runner, sprites[0].facts, visible); err != nil {
 			return HostedFleetResponse{}, nil, fmt.Errorf("read runner sprite: %w", err)
+		}
+	} else if len(sprites) > 1 {
+		errs := make([]error, len(sprites))
+		jobs := make(chan int, len(sprites))
+		for index := range sprites {
+			jobs <- index
+		}
+		close(jobs)
+		var workers sync.WaitGroup
+		for range min(8, len(sprites)) {
+			workers.Go(func() {
+				for index := range jobs {
+					source := sprites[index]
+					errs[index] = s.hostedFleetSprite(ctx, spriteContext, credential, &result.Runners[index], source.runner, source.facts, visible)
+				}
+			})
+		}
+		workers.Wait()
+		for _, spriteErr := range errs {
+			if spriteErr != nil {
+				return HostedFleetResponse{}, nil, fmt.Errorf("read runner sprite: %w", spriteErr)
+			}
 		}
 	}
 	slices.SortFunc(result.Runners, func(a, b HostedFleetRunner) int {

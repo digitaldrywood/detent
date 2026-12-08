@@ -15,9 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/goleak"
+
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/testenv"
-	"go.uber.org/goleak"
 )
 
 func TestVerifyBinaryVersionTimeoutAndProcessGroupTermination(t *testing.T) {

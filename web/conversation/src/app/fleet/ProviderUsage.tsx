@@ -30,10 +30,30 @@ function countdown(iso: string, current: number): string {
   return hours < 48 ? `${hours}h` : `${Math.round(hours / 24)}d`;
 }
 
-const WINDOW_ORDER = ["five_hour", "weekly"];
-const WINDOW_LABELS: Record<string, string> = { five_hour: "5-hour", weekly: "Weekly" };
-const WINDOW_SHORT_LABELS: Record<string, string> = { five_hour: "5h", weekly: "Wk", seven_day: "7d" };
+const WINDOW_ORDER = ["five_hour", "weekly", "seven_day"];
+const WINDOW_LABELS: Record<string, string> = { five_hour: "5-hour", weekly: "Weekly", seven_day: "Weekly" };
+const WINDOW_SHORT_LABELS: Record<string, string> = { five_hour: "5h", weekly: "Wk", seven_day: "Wk" };
+const WINDOW_DURATION_MS: Record<string, number> = {
+  five_hour: 5 * 60 * 60 * 1000,
+  weekly: 7 * 24 * 60 * 60 * 1000,
+  weekly_opus: 7 * 24 * 60 * 60 * 1000,
+  weekly_sonnet: 7 * 24 * 60 * 60 * 1000,
+  seven_day: 7 * 24 * 60 * 60 * 1000,
+  seven_day_opus: 7 * 24 * 60 * 60 * 1000,
+  seven_day_sonnet: 7 * 24 * 60 * 60 * 1000,
+};
 const CANONICAL_BACKENDS = new Set(["claude", "claude_code", "codex", "antigravity", "opencode", "pi_agent", "gemini"]);
+
+export function windowElapsedPercent(window: Pick<UsageWindow, "kind" | "reset_at">, current: number): number | null {
+  const duration = WINDOW_DURATION_MS[window.kind];
+  if (!duration || !window.reset_at) return null;
+  const resetMs = Date.parse(window.reset_at);
+  if (!Number.isFinite(resetMs)) return null;
+  const remaining = resetMs - current;
+  if (remaining <= 0 || remaining > duration) return null;
+  const elapsed = (1 - remaining / duration) * 100;
+  return Math.round(Math.min(100, Math.max(0, elapsed)));
+}
 
 export interface DeduplicatedProviderCapacity {
   readonly capacity: ProviderCapacity;
@@ -236,6 +256,61 @@ function Hint({ label, children, className }: { readonly label: string; readonly
   </Tooltip>;
 }
 
+function UsageMeterBar({
+  percent,
+  displayPercent,
+  elapsed,
+  tone,
+  dimmed,
+  usage,
+  widthClass,
+}: {
+  readonly percent: number | undefined;
+  readonly displayPercent: number | undefined;
+  readonly elapsed: number | null;
+  readonly tone: UsageBarTone;
+  readonly dimmed: boolean;
+  readonly usage: string;
+  readonly widthClass: string;
+}): React.ReactElement {
+  return (
+    <span className={cn("relative inline-flex items-center", widthClass)}>
+      {displayPercent === undefined ? (
+        <span
+          aria-label={usage}
+          className="h-1.5 w-full overflow-hidden rounded-full bg-muted outline-1 outline-dashed outline-border"
+        />
+      ) : (
+        <span
+          role="meter"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={displayPercent}
+          aria-label={usage}
+          data-usage-tone={tone}
+          className={cn(
+            "h-1.5 w-full overflow-hidden rounded-full bg-muted",
+            dimmed && "outline-1 outline-dashed outline-border",
+          )}
+        >
+          <span
+            className={cn("block h-full rounded-full", BAR_TONE_CLASSES[tone])}
+            style={{ width: `${Math.min(100, Math.max(0, percent ?? 0))}%` }}
+          />
+        </span>
+      )}
+      {elapsed !== null ? (
+        <span
+          aria-hidden="true"
+          data-pace-marker={elapsed}
+          className="pointer-events-none absolute -top-0.5 -bottom-0.5 w-px -translate-x-1/2 bg-foreground/80"
+          style={{ left: `${elapsed}%` }}
+        />
+      ) : null}
+    </span>
+  );
+}
+
 export function UsageWindowCell({ capacity, kind, now, showLabel = false, compact = false }: {
   readonly capacity: ProviderCapacity;
   readonly kind: string;
@@ -250,19 +325,22 @@ export function UsageWindowCell({ capacity, kind, now, showLabel = false, compac
   const { stale, unknown, atRisk } = windowStatus(capacity, window, current);
   const percent = window.percent_used;
   const displayPercent = percent === undefined ? undefined : Math.round(percent);
+  const elapsed = windowElapsedPercent(window, current);
   const dimmed = stale || unknown;
   const tone = usageBarTone(percent, dimmed);
   const usage = `${kind.replaceAll("_", " ")} · ${displayPercent === undefined ? "Usage unknown" : `${displayPercent}% used`}${atRisk ? " · At risk" : stale ? " · Stale" : unknown ? " · Unknown" : ""}`;
   return <span className={cn(compact ? "inline-flex items-center gap-1.5" : "inline-grid grid-cols-[4rem_2.75rem_2.75rem] items-center gap-x-2", "text-muted-foreground")} data-usage-window={window.kind}>
     {showLabel ? <span className="text-muted-foreground/80">{usageWindowShortLabel(kind)}</span> : null}
     <Hint label={usage} className={compact ? "inline-flex items-center gap-1.5" : "col-span-2 grid grid-cols-subgrid"}>
-      {displayPercent === undefined ? (
-        <span aria-hidden="true" className={cn("h-1.5 overflow-hidden rounded-full bg-muted outline-1 outline-dashed outline-border", compact ? "w-12" : "w-16")} />
-      ) : (
-        <span role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={displayPercent} aria-label={usage} data-usage-tone={tone} className={cn("h-1.5 overflow-hidden rounded-full bg-muted", compact ? "w-12" : "w-16", dimmed && "outline-1 outline-dashed outline-border")}>
-          <span className={cn("block h-full rounded-full", BAR_TONE_CLASSES[tone])} style={{ width: `${Math.min(100, Math.max(0, percent ?? 0))}%` }} />
-        </span>
-      )}
+      <UsageMeterBar
+        percent={percent}
+        displayPercent={displayPercent}
+        elapsed={elapsed}
+        tone={tone}
+        dimmed={dimmed}
+        usage={usage}
+        widthClass={compact ? "w-12" : "w-16"}
+      />
       <span className={cn("text-right tabular-nums", TEXT_TONE_CLASSES[tone])}>{displayPercent === undefined ? "?" : `${displayPercent}%`}</span>
     </Hint>
     <Hint label={window.reset_at ? `Resets ${formatLocalTime(window.reset_at)}` : "Reset unknown"} className="justify-end tabular-nums">
@@ -334,6 +412,7 @@ export function ProviderCapacityCell({
               const { stale, unknown, atRisk } = windowStatus(capacity, window, current);
               const percent = window.percent_used;
               const displayPercent = percent === undefined ? undefined : Math.round(percent);
+              const elapsed = windowElapsedPercent(window, current);
               const dimmed = stale || unknown;
               const tone = usageBarTone(percent, dimmed);
               const usage = `${window.kind.replaceAll("_", " ")} · ${displayPercent === undefined ? "Usage unknown" : `${displayPercent}% used`}${atRisk ? " · At risk" : stale ? " · Stale" : unknown ? " · Unknown" : ""}`;
@@ -341,35 +420,23 @@ export function ProviderCapacityCell({
                 <div
                   key={window.kind}
                   data-usage-window={window.kind}
-                  className="grid grid-cols-[1.5rem_4rem_2rem] items-center gap-x-1.5 text-[11px] leading-tight"
+                  className="grid grid-cols-[1.5rem_4.5rem_2.25rem_2rem] items-center gap-x-1.5 text-[11px] leading-tight"
                 >
                   <span className="text-muted-foreground/80">{usageWindowShortLabel(window.kind)}</span>
-                  {displayPercent === undefined ? (
-                    <span
-                      aria-label={usage}
-                      className="h-1.5 w-full overflow-hidden rounded-full bg-muted outline-1 outline-dashed outline-border"
-                    />
-                  ) : (
-                    <span
-                      role="meter"
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      aria-valuenow={displayPercent}
-                      aria-label={usage}
-                      data-usage-tone={tone}
-                      className={cn(
-                        "h-1.5 w-full overflow-hidden rounded-full bg-muted",
-                        dimmed && "outline-1 outline-dashed outline-border",
-                      )}
-                    >
-                      <span
-                        className={cn("block h-full rounded-full", BAR_TONE_CLASSES[tone])}
-                        style={{ width: `${Math.min(100, Math.max(0, percent ?? 0))}%` }}
-                      />
-                    </span>
-                  )}
+                  <UsageMeterBar
+                    percent={percent}
+                    displayPercent={displayPercent}
+                    elapsed={elapsed}
+                    tone={tone}
+                    dimmed={dimmed}
+                    usage={usage}
+                    widthClass="w-full"
+                  />
                   <span className={cn("text-right tabular-nums", TEXT_TONE_CLASSES[tone])}>
                     {displayPercent === undefined ? "?" : `${displayPercent}%`}
+                  </span>
+                  <span data-reset-countdown="" className="text-right text-muted-foreground/80 tabular-nums">
+                    {window.reset_at ? countdown(window.reset_at, current) : "–"}
                   </span>
                 </div>
               );
@@ -415,6 +482,7 @@ export function ProviderCapacityCell({
               {windows.map((window) => {
                 const { stale, unknown, atRisk } = windowStatus(capacity, window, current);
                 const displayPercent = window.percent_used === undefined ? undefined : Math.round(window.percent_used);
+                const elapsed = windowElapsedPercent(window, current);
                 const statusText = atRisk ? "At risk" : stale ? "Stale" : unknown ? "Unknown" : null;
                 return (
                   <div key={window.kind} className="space-y-0.5">
@@ -429,6 +497,7 @@ export function ProviderCapacityCell({
                       {window.reset_at
                         ? `Resets in ${countdown(window.reset_at, current)} (${formatLocalTime(window.reset_at)})`
                         : "Reset unknown"}
+                      {elapsed !== null ? ` · Pace ${elapsed}%` : ""}
                     </div>
                   </div>
                 );

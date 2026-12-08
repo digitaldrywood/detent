@@ -172,14 +172,14 @@ func (w *WarmCheckout) Prepare(ctx context.Context, headSHA, gitRef string) (Pre
 	}, nil
 }
 
-func (w *WarmCheckout) CleanScratch() {
+func (w *WarmCheckout) CleanScratch(ctx context.Context) {
 	if w == nil {
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.touchActiveDirs()
-	w.pruneDisk(context.Background())
+	w.pruneDisk(ctx)
 }
 
 func (w *WarmCheckout) pruneCachesIfNeeded() {
