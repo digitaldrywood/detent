@@ -34,7 +34,10 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 	scenariotest.RepositoryRootOnce.Do(func() { scenariotest.NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	newNativeChangeHubWithStates := func(t *testing.T, review string, states []tracker.NativeState, details *scenariotest.ArchivedRunDetails, maintenance time.Duration) *scenariotest.NativeChangeHub {
 		fixedNow := time.Now().UTC().Truncate(time.Second)
-		return scenariotest.NewNativeChangeHubConfigured(t, review, states, false, false, hubserver.Config{InitialAdminToken: []byte(scenariotest.NativeChangeAdminToken), Clock: func() time.Time { return fixedNow }, RunDetails: details, WebhookMaintenanceInterval: maintenance}, factories)
+		if maintenance == 0 {
+			maintenance = time.Hour
+		}
+		return scenariotest.NewNativeChangeHubConfigured(t, review, states, true, false, hubserver.Config{InitialAdminToken: []byte(scenariotest.NativeChangeAdminToken), Clock: func() time.Time { return fixedNow }, RunDetails: details, WebhookMaintenanceInterval: maintenance}, factories)
 	}
 	t.Setenv("TMPDIR", t.TempDir())
 	scenariotest.IsolateNativeChangeGit(t)

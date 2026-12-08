@@ -3,6 +3,7 @@ package scenariotest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -101,7 +102,20 @@ func RunNativeCompletionBackend(t *testing.T, h *NativeChangeHub, backend *Nativ
 			t.Fatalf("native completion runner failed: result=%+v error=%v", completed.result, completed.Err)
 		}
 	case <-testenv.WaitContext(t, t.Context()).Done():
-		t.Fatal("native completion runner did not return")
+		state, _ := orch.State(t.Context())
+		itemID := request.Execution.Recovery().Issue.WorkItemID
+		receipts, _ := h.Admin.ItemPhaseReceipts(t.Context(), itemID)
+		recovery, _ := h.Admin.Recovery(t.Context(), itemID)
+		lastPhase := "none"
+		if len(receipts) > 0 {
+			lastPhase = receipts[len(receipts)-1].Phase
+		}
+		lastAttempt := "none"
+		if len(recovery.Attempts) > 0 {
+			a := recovery.Attempts[len(recovery.Attempts)-1]
+			lastAttempt = fmt.Sprintf("id=%s status=%s failure=%+v", a.AttemptID, a.Status, a.TerminalFailure)
+		}
+		t.Fatalf("native completion runner did not return: running=%v retry=%v blocked=%v lane=%s last_phase=%s last_attempt=(%s) events=%+v", len(state.Running), state.Retry, state.Blocked, recovery.Issue.State, lastPhase, lastAttempt, state.RecentEvents)
 	}
 	select {
 	case err := <-source.Released:

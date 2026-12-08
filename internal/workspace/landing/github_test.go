@@ -18,7 +18,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/forgeavailability"
 	"github.com/digitaldrywood/detent/internal/gate"
-	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/toolcache"
@@ -247,7 +246,18 @@ func runPausedGitHubLanding(t *testing.T, fixture landingFixture, opts workspace
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	if scenario == "bootstrap" {
-		ctx = isolation.WithPolicy(ctx, isolation.Policy{Tier: isolation.NativeTrusted})
+		t.Setenv("HOME", t.TempDir())
+		pinRoot, err := workspace.PrepareExecutionScratchRoot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+			defer cancel()
+			if err := workspace.CleanupScratchVolumes(cleanup, pinRoot); err != nil {
+				t.Error(err)
+			}
+		})
 		cache, err := toolcache.NewManaged(ctx, filepath.Join(t.TempDir(), "build-cache"), t.TempDir())
 		if err != nil {
 			t.Fatal(err)

@@ -31,8 +31,10 @@ func AppendBoundedChangeEvidence(detail *tracker.ChangeDetail, row eventstore.Ev
 				return eventstore.ErrInvalidRecord
 			}
 		}
-		value.Validator = boundReview(value.Validator)
-		value.ImplementationReview = boundReview(value.ImplementationReview)
+		if boundReview != nil {
+			value.Validator = boundReview(value.Validator)
+			value.ImplementationReview = boundReview(value.ImplementationReview)
+		}
 		detail.Reviews = append(detail.Reviews, value)
 	case "check":
 		var value tracker.ChangeCheck

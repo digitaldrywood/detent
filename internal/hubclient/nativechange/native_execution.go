@@ -1008,7 +1008,7 @@ func (e *nativeExecution) finalizationFailure(err error) *tracker.NativeTerminal
 	return &public
 }
 
-const terminalWorkerCloseTimeout = 30 * time.Second
+const terminalWorkerCloseTimeout = 10 * time.Second
 
 func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (err error) {
 	defer func() {

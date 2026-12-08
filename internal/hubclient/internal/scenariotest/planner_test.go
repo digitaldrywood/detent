@@ -30,6 +30,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
 	"github.com/digitaldrywood/detent/internal/hubclient/nativechange"
+	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
@@ -113,13 +114,19 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		states[1].Transitions = append(states[1].Transitions, "Blocked")
 		states = append(states, tracker.NativeState{Name: "Blocked", Transitions: []string{"Todo"}})
 	}
-	h := NewPlannerHub(t, "Human Review", states, factories)
+	fixedNow := time.Now().UTC().Truncate(time.Second)
+	h := NewNativeChangeHubConfigured(t, "Human Review", states, true, false, hubserver.Config{
+		InitialAdminToken:          []byte(NativeChangeAdminToken),
+		Clock:                      func() time.Time { return fixedNow },
+		WebhookMaintenanceInterval: time.Hour,
+	}, factories)
 	checkProvider := planReview == gate.PlanReviewAutomated && !loseLease && !legacy
 	if checkProvider {
 		fixture, _ := SchedulerFixtures.Load(h.Scheduler)
 		cfg := fixture.(*SchedulerFixture).Config
+		cfg.Now = h.Clock
 		cfg.ProviderReports = func() ([]providercapacity.Report, error) {
-			return []providercapacity.Report{{Provider: "openai", Backend: "codex", AccountAlias: "example", Models: []string{"provider_default"}, MaxConcurrent: 1, Availability: "available", ObservedAt: time.Now().UTC()}}, nil
+			return []providercapacity.Report{{Provider: "openai", Backend: "codex", AccountAlias: "example", Models: []string{"provider_default"}, MaxConcurrent: 1, Availability: "available", ObservedAt: h.Clock().UTC()}}, nil
 		}
 		var err error
 		h.Scheduler, err = NewTestScheduler(h.Native.Transport(), cfg)
@@ -656,7 +663,18 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 			}
 		case <-testenv.WaitContext(t, t.Context()).Done():
 			state, _ := orch.State(t.Context())
-			t.Fatalf("native handoff did not finish: running=%v retry=%v", len(state.Running), state.Retry)
+			receipts, _ := h.Admin.ItemPhaseReceipts(t.Context(), tracker.NativeWorkItemID(issue.ID))
+			recovery, _ := h.Admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
+			lastPhase := "none"
+			if len(receipts) > 0 {
+				lastPhase = receipts[len(receipts)-1].Phase
+			}
+			lastAttempt := "none"
+			if len(recovery.Attempts) > 0 {
+				a := recovery.Attempts[len(recovery.Attempts)-1]
+				lastAttempt = fmt.Sprintf("id=%s status=%s failure=%+v", a.AttemptID, a.Status, a.TerminalFailure)
+			}
+			t.Fatalf("native handoff did not finish: running=%v retry=%v blocked=%v lane=%s last_phase=%s last_attempt=(%s) events=%+v", len(state.Running), state.Retry, state.Blocked, recovery.Issue.State, lastPhase, lastAttempt, state.RecentEvents)
 		}
 	}
 	changes := h.Changes(t, issue.ID)
