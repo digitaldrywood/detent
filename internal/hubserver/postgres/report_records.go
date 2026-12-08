@@ -7,6 +7,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/accountstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/activitystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -375,4 +376,12 @@ func (s *session) RefreshReportShippedRollup(ctx context.Context, project tracke
 
 func (s *session) ReplaceReportHourlyRollups(ctx context.Context, project tracker.ProjectID, rangeFrom, rangeTo time.Time, rollups []reportstore.HourlyRollup, actors []reportstore.HourlyActor, coveredFrom, coveredTo, refreshedAt time.Time) (bool, error) {
 	return reportrecords.ReplaceReportHourlyRollups(ctx, s.transactionHandle(), project, rangeFrom, rangeTo, rollups, actors, coveredFrom, coveredTo, refreshedAt)
+}
+
+func (s *session) ListActivityTypicalRollups(ctx context.Context, projects []tracker.ProjectID, windowDays int) ([]activitystore.IssueTypicalRow, error) {
+	return reportrecords.ListActivityTypicalRollups(ctx, s.transactionHandle(), projects, windowDays)
+}
+
+func (s *session) ReplaceActivityTypicalRollups(ctx context.Context, project tracker.ProjectID, windowDays int, rows []activitystore.IssueTypicalRow, refreshedAt time.Time) error {
+	return reportrecords.ReplaceActivityTypicalRollups(ctx, s.transactionHandle(), project, windowDays, rows, refreshedAt)
 }

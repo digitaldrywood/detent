@@ -4777,6 +4777,19 @@ type RemoteCheckJob struct {
 	UpdatedAt           time.Time
 }
 
+type ReportActivityTypicalRollup struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	WindowDays     int32
+	LaneName       string
+	SampleCount    int32
+	SecondsSum     float64
+	P50Seconds     float64
+	P90Seconds     float64
+	Partial        bool
+	RefreshedAt    time.Time
+}
+
 type ReportAttemptFact struct {
 	OrganizationID tracker.OrganizationID
 	AttemptID      string

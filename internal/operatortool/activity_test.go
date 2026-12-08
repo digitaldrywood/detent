@@ -12,6 +12,10 @@ func TestDecodeActivity(t *testing.T) {
 		valid     bool
 	}{
 		{"default", `{}`, true},
+		{"issues view", `{"view":"issues"}`, true},
+		{"full view", `{"view":"full"}`, true},
+		{"invalid view", `{"view":"attempts"}`, false},
+		{"hourly with view", `{"hourly":true,"view":"issues","project_id":"prj_fixture","from":"2026-09-30T22:00:00Z","to":"2026-10-01T00:00:00Z"}`, false},
 		{"filters and dates", `{"project_id":"prj_fixture","runner_id":"runner_fixture","limit":2,"from":"2026-09-01","to":"2026-10-01"}`, true},
 		{"short window", `{"from":"2026-09-30T23:59:00Z"}`, true},
 		{"unknown field", `{"offset":1}`, false},

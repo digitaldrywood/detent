@@ -13,6 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/reportrecords"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -43,6 +44,7 @@ func (s *session) ActivitySnapshot(ctx context.Context, filter activitystore.Fil
 	}
 	projectNames := map[tracker.ProjectID]string{}
 	activeProjects := make([]string, 0, len(projects))
+	activeProjectIDs := make([]tracker.ProjectID, 0, len(projects))
 	var project tracker.ProjectID
 	var projectName string
 	var state tracker.NativeState
@@ -51,6 +53,7 @@ func (s *session) ActivitySnapshot(ctx context.Context, filter activitystore.Fil
 		if _, seen := projectNames[project]; !seen {
 			projectNames[project] = projectName
 			activeProjects = append(activeProjects, string(project))
+			activeProjectIDs = append(activeProjectIDs, project)
 		}
 		out.States[project] = append(out.States[project], state)
 		out.Sequences[string(project)] = sequence
@@ -61,8 +64,20 @@ func (s *session) ActivitySnapshot(ctx context.Context, filter activitystore.Fil
 	if len(activeProjects) == 0 {
 		return out, nil
 	}
-	if err := s.activityAttempts(ctx, filter, activeProjects, projectNames, displayLimit, &out); err != nil {
-		return out, err
+	if filter.UseTypicalRollups {
+		rollups, err := reportrecords.ListActivityTypicalRollups(ctx, s.transactionHandle(), activeProjectIDs, activitystore.TypicalWindowDays)
+		if err != nil {
+			return out, err
+		}
+		if activitystore.HasFreshTypicalRollups(rollups, activeProjectIDs, filter.Now) {
+			out.TypicalRollups = rollups
+			out.TypicalRollupsUsed = true
+		}
+	}
+	if !filter.TypicalOnly {
+		if err := s.activityAttempts(ctx, filter, activeProjects, projectNames, displayLimit, &out); err != nil {
+			return out, err
+		}
 	}
 	issues := map[int64]activitystore.Issue{}
 	liveIssues := map[int64]bool{}
@@ -86,13 +101,14 @@ func (s *session) ActivitySnapshot(ctx context.Context, filter activitystore.Fil
 	}
 	out.IssuesPartial = len(recent) > activitystore.PopulationLimit
 	recent = recent[:min(len(recent), activitystore.PopulationLimit)]
+	issueLimit := activitystore.IssueFetchLimit(filter.Limit, displayLimit, out.TypicalRollupsUsed)
 	if len(recent) > 0 {
 		rows, err = s.db.Query(ctx, `SELECT i.id,i.project_id,i.native_id,i.number,i.title,coalesce(i.workflow_state_name,''),i.native_created_at
  FROM (SELECT id FROM unnest($3::bigint[]) WITH ORDINALITY AS recent(id,ord) ORDER BY ord LIMIT $4) recent
  CROSS JOIN LATERAL (SELECT id,project_id,native_id,number,title,workflow_state_name,native_created_at,native_updated_at,archived,actor_principal_id FROM issues i WHERE i.organization_id=$1 AND i.id=recent.id LIMIT 1) i
  CROSS JOIN LATERAL (SELECT 1 FROM project_workflow_states w WHERE w.organization_id=$1 AND w.project_id=i.project_id AND w.name=i.workflow_state_name AND w.terminal LIMIT 1) w
  WHERE i.project_id=ANY($2) AND NOT i.archived AND ($5='' OR i.actor_principal_id=$5)
- ORDER BY i.native_updated_at DESC,i.native_id LIMIT $6`, s.organization, activeProjects, recent, activitystore.PopulationLimit, filter.Principal, filter.Limit+1)
+ ORDER BY i.native_updated_at DESC,i.native_id LIMIT $6`, s.organization, activeProjects, recent, activitystore.PopulationLimit, filter.Principal, issueLimit+1)
 		if err != nil {
 			return out, mapError(ctx, err)
 		}
@@ -100,7 +116,7 @@ func (s *session) ActivitySnapshot(ctx context.Context, filter activitystore.Fil
 		count := 0
 		if _, err := pgx.ForEachRow(rows, []any{&issue.ID, &issue.ProjectID, &issue.WorkItemID, &issue.Number, &issue.Title, &issue.State, &issue.CreatedAt}, func() error {
 			count++
-			if count <= filter.Limit {
+			if count <= issueLimit {
 				issue.ProjectName = projectNames[issue.ProjectID]
 				issues[issue.ID] = issue
 			} else {
@@ -119,7 +135,11 @@ func (s *session) ActivitySnapshot(ctx context.Context, filter activitystore.Fil
 	if len(ids) == 0 {
 		return out, nil
 	}
-	rows, err = s.db.Query(ctx, `SELECT id,project_id,native_id,coalesce(workflow_state_name,''),native_created_at,native_updated_at FROM issues WHERE organization_id=$1 AND id=ANY($2) ORDER BY native_updated_at DESC,native_id LIMIT $3`, s.organization, ids, filter.Limit)
+	selectLimit := filter.Limit
+	if out.TypicalRollupsUsed {
+		selectLimit = min(filter.Limit, len(liveIssues)+issueLimit)
+	}
+	rows, err = s.db.Query(ctx, `SELECT id,project_id,native_id,coalesce(workflow_state_name,''),native_created_at,native_updated_at FROM issues WHERE organization_id=$1 AND id=ANY($2) ORDER BY native_updated_at DESC,native_id LIMIT $3`, s.organization, ids, selectLimit)
 	if err != nil {
 		return out, mapError(ctx, err)
 	}
@@ -186,6 +206,12 @@ func (s *session) ActivitySnapshot(ctx context.Context, filter activitystore.Fil
 		return nil
 	}); err != nil {
 		return out, mapError(ctx, err)
+	}
+	if filter.TypicalOnly {
+		for _, id := range ids {
+			out.Issues = append(out.Issues, issues[id])
+		}
+		return out, nil
 	}
 	attemptIssueIDs := ids
 	linkIssueIDs := ids
@@ -328,34 +354,39 @@ func (s *session) activityAttempts(ctx context.Context, f activitystore.Filter, 
 	if err != nil {
 		return mapError(ctx, err)
 	}
-	terminalIDs := func(condition string, args ...any) ([]string, error) {
-		rows, err := s.db.Query(ctx, `SELECT id FROM native_attempts WHERE organization_id=$1 AND status<>'running' AND updated_at>=$2 `+condition+` ORDER BY updated_at DESC,id DESC LIMIT $3`, args...)
-		if err != nil {
-			return nil, mapError(ctx, err)
+	var finished []string
+	if f.IssuesOnly {
+		out.Partial = len(running) > limit
+		running = running[:min(len(running), limit)]
+	} else {
+		terminalIDs := func(condition string, args ...any) ([]string, error) {
+			rows, err := s.db.Query(ctx, `SELECT id FROM native_attempts WHERE organization_id=$1 AND status<>'running' AND updated_at>=$2 `+condition+` ORDER BY updated_at DESC,id DESC LIMIT $3`, args...)
+			if err != nil {
+				return nil, mapError(ctx, err)
+			}
+			ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			return ids, mapError(ctx, err)
 		}
-		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
-		return ids, mapError(ctx, err)
-	}
-	finished, err := terminalIDs("AND updated_at<$4", s.organization, f.From, limit+1, f.To)
-	if err != nil {
-		return err
-	}
-	out.Partial = len(running) > limit || len(finished) > limit
-	if len(projects) == 0 {
-		return nil
-	}
-	later, err := terminalIDs("", s.organization, f.To, limit+1)
-	if err != nil {
-		return err
-	}
-	out.DurationsPartial = len(later)+len(finished)+overlapping > limit || len(running) > limit
-	running = running[:min(len(running), limit)]
-	later = later[:min(len(later), limit)]
-	finished = finished[:min(len(finished), limit)]
+		finished, err = terminalIDs("AND updated_at<$4", s.organization, f.From, limit+1, f.To)
+		if err != nil {
+			return err
+		}
+		out.Partial = len(running) > limit || len(finished) > limit
+		if len(projects) == 0 {
+			return nil
+		}
+		later, err := terminalIDs("", s.organization, f.To, limit+1)
+		if err != nil {
+			return err
+		}
+		out.DurationsPartial = len(later)+len(finished)+overlapping > limit || len(running) > limit
+		running = running[:min(len(running), limit)]
+		later = later[:min(len(later), limit)]
+		finished = finished[:min(len(finished), limit)]
 
-	durationIDs := slices.Concat(later, finished[:min(len(finished), limit-len(later))])
-	if len(durationIDs) > 0 {
-		durationSQL := `WITH attempt_items AS MATERIALIZED (
+		durationIDs := slices.Concat(later, finished[:min(len(finished), limit-len(later))])
+		if len(durationIDs) > 0 {
+			durationSQL := `WITH attempt_items AS MATERIALIZED (
  SELECT a.id,a.lease_id,a.status,i.project_id
  FROM (SELECT id FROM unnest($2::text[]) AS wanted(id) LIMIT $7) selected
  CROSS JOIN LATERAL (SELECT id,issue_id,lease_id,status,started_at FROM native_attempts a WHERE a.organization_id=$1 AND a.id=selected.id LIMIT 1) a
@@ -365,9 +396,9 @@ func (s *session) activityAttempts(ctx context.Context, f activitystore.Filter, 
  FROM attempt_items a
  LEFT JOIN LATERAL (SELECT latest_event_id FROM report_attempt_facts af WHERE af.organization_id=$1 AND af.attempt_id=a.id AND a.status<>'running' LIMIT 1) af ON true
  LEFT JOIN LATERAL (SELECT f.role,f.duration_seconds,f.phase_timing_status FROM report_event_facts f JOIN collaboration_events e ON e.organization_id=f.organization_id AND e.id=f.event_id WHERE f.organization_id=$1 AND f.event_id=af.latest_event_id AND e.recorded_at<=$6 LIMIT 1) f ON true`
-		args := []any{s.organization, durationIDs, projects, f.To, f.Principal, f.Now, len(durationIDs)}
-		if f.RunnerID != "" {
-			durationSQL = `WITH attempt_items AS MATERIALIZED (
+			args := []any{s.organization, durationIDs, projects, f.To, f.Principal, f.Now, len(durationIDs)}
+			if f.RunnerID != "" {
+				durationSQL = `WITH attempt_items AS MATERIALIZED (
  SELECT a.id,a.lease_id,a.status,i.project_id
  FROM (SELECT id FROM unnest($2::text[]) AS wanted(id) LIMIT $7) selected
  CROSS JOIN LATERAL (SELECT id,issue_id,lease_id,status,started_at FROM native_attempts a WHERE a.organization_id=$1 AND a.id=selected.id LIMIT 1) a
@@ -378,26 +409,27 @@ func (s *session) activityAttempts(ctx context.Context, f activitystore.Filter, 
  FROM attempt_items a
  LEFT JOIN LATERAL (SELECT latest_event_id FROM report_attempt_facts af WHERE af.organization_id=$1 AND af.attempt_id=a.id AND a.status<>'running' LIMIT 1) af ON true
  LEFT JOIN LATERAL (SELECT f.role,f.duration_seconds,f.phase_timing_status FROM report_event_facts f JOIN collaboration_events e ON e.organization_id=f.organization_id AND e.id=f.event_id WHERE f.organization_id=$1 AND f.event_id=af.latest_event_id AND e.recorded_at<=$6 LIMIT 1) f ON true`
-			args = append(args, f.RunnerID)
-		}
-		rows, err := s.db.Query(ctx, durationSQL, args...)
-		if err != nil {
-			return mapError(ctx, err)
-		}
-		for rows.Next() {
-			var d activitystore.Duration
-			if err := rows.Scan(&d.ProjectID, &d.AttemptID, &d.Status, &d.Role, &d.Seconds, &d.Partial); err != nil {
-				rows.Close()
+				args = append(args, f.RunnerID)
+			}
+			rows, err := s.db.Query(ctx, durationSQL, args...)
+			if err != nil {
 				return mapError(ctx, err)
 			}
-			out.Durations = append(out.Durations, d)
+			for rows.Next() {
+				var d activitystore.Duration
+				if err := rows.Scan(&d.ProjectID, &d.AttemptID, &d.Status, &d.Role, &d.Seconds, &d.Partial); err != nil {
+					rows.Close()
+					return mapError(ctx, err)
+				}
+				out.Durations = append(out.Durations, d)
+			}
+			err = rows.Err()
+			rows.Close()
+			if err != nil {
+				return mapError(ctx, err)
+			}
+			slices.SortFunc(out.Durations, func(a, b activitystore.Duration) int { return cmp.Compare(a.AttemptID, b.AttemptID) })
 		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return mapError(ctx, err)
-		}
-		slices.SortFunc(out.Durations, func(a, b activitystore.Duration) int { return cmp.Compare(a.AttemptID, b.AttemptID) })
 	}
 
 	loadSelected := func(candidateIDs []string, maxRows int, preserveOrder bool) error {
@@ -458,6 +490,9 @@ func (s *session) activityAttempts(ctx context.Context, f activitystore.Filter, 
 				a.PhaseStartedAt = phaseStarted.Time.UTC()
 			}
 			a.ProjectName = projectNames[a.ProjectID]
+			if f.IssuesOnly && !a.Live {
+				continue
+			}
 			if !a.Live && (a.FinishedAt.Before(f.From) || !a.FinishedAt.Before(f.To)) {
 				continue
 			}
@@ -466,7 +501,7 @@ func (s *session) activityAttempts(ctx context.Context, f activitystore.Filter, 
 				continue
 			}
 			count++
-			a.Selected = true
+			a.Selected = !f.IssuesOnly
 			out.Attempts = append(out.Attempts, a)
 		}
 		return mapError(ctx, rows.Err())
@@ -475,8 +510,10 @@ func (s *session) activityAttempts(ctx context.Context, f activitystore.Filter, 
 	if err := loadSelected(running, f.Limit, false); err != nil {
 		return err
 	}
-	if err := loadSelected(finished, displayLimit, true); err != nil {
-		return err
+	if !f.IssuesOnly {
+		if err := loadSelected(finished, displayLimit, true); err != nil {
+			return err
+		}
 	}
 	return nil
 }
