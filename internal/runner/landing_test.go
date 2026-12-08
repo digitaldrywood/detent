@@ -214,10 +214,8 @@ func TestRunnerLandingPreservesCodeAndOperatorOwners(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping slow runner landing test in -short mode")
 	}
-	t.Parallel()
 	for _, mode := range []string{"native", "pull-request", "external"} {
 		t.Run(mode, func(t *testing.T) {
-			t.Parallel()
 			external := mode == "external"
 			native := mode == "native"
 			source := initRunnerSourceRepo(t)
