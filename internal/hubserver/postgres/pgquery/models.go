@@ -5237,36 +5237,31 @@ type RunnerLifecycle struct {
 	AcceptedHistorySlot     int16
 	LastReportDigest        string
 	RolloutRestarting       bool
-}
-
-type RunnerLifecycleReceipt struct {
-	OrganizationID tracker.OrganizationID
-	RunnerID       string
-	ReceiptSlot    int16
-	ProcessID      string
-	Sequence       int64
-	ReportDigest   string
+	RolloutGeneration       int64
+	CoalescedDigest         string
 }
 
 type RunnerLifecycleTransition struct {
-	OrganizationID          tracker.OrganizationID
-	RunnerID                string
-	ProcessID               string
-	Sequence                int64
-	State                   string
-	Version                 string
-	BuildRevision           string
-	TargetVersion           string
-	Reason                  string
-	ErrorCode               string
-	ConsecutiveFailedStarts int32
-	LastTransitionAt        time.Time
-	TransitionID            int64
-	ReportDigest            string
-	Refusal                 string
-	RolloutRequestID        string
-	RefusalSlot             pgtype.Int2
-	AcceptedSlot            pgtype.Int2
+	OrganizationID           tracker.OrganizationID
+	RunnerID                 string
+	ProcessID                string
+	Sequence                 int64
+	State                    string
+	Version                  string
+	BuildRevision            string
+	TargetVersion            string
+	Reason                   string
+	ErrorCode                string
+	ConsecutiveFailedStarts  int32
+	LastTransitionAt         time.Time
+	TransitionID             int64
+	ReportDigest             string
+	Refusal                  string
+	RolloutRequestID         string
+	RefusalSlot              pgtype.Int2
+	AcceptedSlot             pgtype.Int2
+	CoalescedThroughSequence int64
+	CoalescedDigest          string
 }
 
 type RunnerLocalCheck struct {
