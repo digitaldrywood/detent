@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { deduplicateProviderCapacities, ProviderUsage, usageBarTone, UsageWindowCell } from "../src/app/fleet/ProviderUsage";
+import { deduplicateProviderCapacities, ProviderFreshness, ProviderUsage, usageBarTone, UsageWindowCell } from "../src/app/fleet/ProviderUsage";
 import type { ProviderCapacity } from "../src/contracts/account";
 
 afterEach(() => {
@@ -104,5 +104,63 @@ describe("usageBarTone", () => {
     [undefined, false, "muted"],
   ] as const)("maps percent=%s dimmed=%s to %s", (percent, dimmed, expected) => {
     expect(usageBarTone(percent, dimmed)).toBe(expected);
+  });
+});
+
+describe("ProviderUsage hourly freshness", () => {
+  it("stays fresh between hourly polls with future reset and marks stale after a missed refresh or reset expiry", () => {
+    const betweenPolls = makeCapacity(42, {
+      observed_at: new Date(now - 55 * 60 * 1000).toISOString(),
+      usage_windows: [{
+        kind: "five_hour",
+        percent_used: 42,
+        observed_at: new Date(now - 55 * 60 * 1000).toISOString(),
+        reset_at: new Date(now + 2 * 60 * 60 * 1000).toISOString(),
+      }],
+    });
+    const { rerender } = render(<>
+      <UsageWindowCell capacity={betweenPolls} kind="five_hour" now={now} />
+      <ProviderFreshness capacity={betweenPolls} now={now} />
+      <ProviderUsage capacity={betweenPolls} now={now} />
+    </>);
+    expect(screen.getByRole("meter").getAttribute("aria-label")).toBe("five hour · 42% used");
+    expect(screen.getByLabelText("Observed 55 minutes ago")).toBeTruthy();
+    expect(screen.queryByText("Stale")).toBeNull();
+
+    const missedRefresh = makeCapacity(42, {
+      observed_at: new Date(now - 2 * 60 * 60 * 1000).toISOString(),
+      usage_windows: [{
+        kind: "five_hour",
+        percent_used: 42,
+        observed_at: new Date(now - 2 * 60 * 60 * 1000).toISOString(),
+        reset_at: new Date(now + 2 * 60 * 60 * 1000).toISOString(),
+      }],
+    });
+    rerender(<>
+      <UsageWindowCell capacity={missedRefresh} kind="five_hour" now={now} />
+      <ProviderFreshness capacity={missedRefresh} now={now} />
+      <ProviderUsage capacity={missedRefresh} now={now} />
+    </>);
+    expect(screen.getByRole("meter").getAttribute("aria-label")).toBe("five hour · 42% used · Stale");
+    expect(screen.getByLabelText("Stale · observed 2 hours ago")).toBeTruthy();
+    expect(screen.getByText("Stale")).toBeTruthy();
+
+    const resetExpired = makeCapacity(42, {
+      observed_at: new Date(now - 30 * 1000).toISOString(),
+      usage_windows: [{
+        kind: "five_hour",
+        percent_used: 42,
+        observed_at: new Date(now - 30 * 1000).toISOString(),
+        reset_at: new Date(now).toISOString(),
+      }],
+    });
+    rerender(<>
+      <UsageWindowCell capacity={resetExpired} kind="five_hour" now={now} />
+      <ProviderFreshness capacity={resetExpired} now={now} />
+      <ProviderUsage capacity={resetExpired} now={now} />
+    </>);
+    expect(screen.getByRole("meter").getAttribute("aria-label")).toBe("five hour · 42% used · Stale");
+    expect(screen.getByLabelText(/^Stale · observed/)).toBeTruthy();
+    expect(screen.getByText("Stale")).toBeTruthy();
   });
 });

@@ -50,6 +50,8 @@ type modelCatalogKey struct {
 type providerModelCatalog struct {
 	models     []AgentModel
 	observedAt time.Time
+	discovered bool
+	err        error
 }
 
 type ProviderUsageSnapshot struct {
@@ -165,11 +167,13 @@ func (u *ProviderUsage) PollProvider(ctx context.Context, cfg config.AgentBacken
 		identity := config.ProviderIdentity(cfg)
 		models, err := catalogProvider.ListModels(ctx, AgentProcessRequest{})
 		if err != nil {
+			u.ObserveModelCatalogError(cfg.ID, identity, err, now)
 			if isProviderAuthRequiredError(err) {
 				return err
 			}
 			catalogErr = err
 		} else if err := u.ObserveModels(cfg.ID, identity, models, now); err != nil {
+			u.ObserveModelCatalogError(cfg.ID, identity, err, now)
 			catalogErr = err
 		}
 	}
@@ -247,21 +251,91 @@ func (u *ProviderUsage) ObserveModels(backend, identity string, models []AgentMo
 	u.modelCatalogs[key] = providerModelCatalog{
 		models:     slices.Clone(models),
 		observedAt: observedAt,
+		discovered: true,
 	}
 	return nil
 }
 
+func (u *ProviderUsage) ObserveModelCatalogError(backend, identity string, err error, observedAt time.Time) {
+	if u == nil || backend == "" || err == nil {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.modelCatalogs == nil {
+		u.modelCatalogs = make(map[modelCatalogKey]providerModelCatalog)
+	}
+	key := modelCatalogKey{backend: backend, identity: identity}
+	if existing, exists := u.modelCatalogs[key]; exists {
+		if existing.discovered {
+			return
+		}
+	} else if len(u.modelCatalogs) >= 64 {
+		return
+	}
+	if !observedAt.IsZero() {
+		observedAt = observedAt.UTC()
+	}
+	u.modelCatalogs[key] = providerModelCatalog{
+		observedAt: observedAt,
+		err:        safeCatalogError(err),
+	}
+}
+
+func safeCatalogError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, ErrSubscriptionAuthRequired):
+		return ErrSubscriptionAuthRequired
+	case errors.Is(err, ErrInvalidModelCatalog):
+		return ErrInvalidModelCatalog
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	default:
+		return errors.New(SafeProviderErrorClass(err))
+	}
+}
+
 func (u *ProviderUsage) ModelCatalog(backend, identity string) ([]AgentModel, bool) {
+	models, ok, _ := u.ModelCatalogStatus(backend, identity)
+	return models, ok
+}
+
+func (u *ProviderUsage) ModelCatalogStatus(backend, identity string) ([]AgentModel, bool, error) {
 	if u == nil || backend == "" {
-		return nil, false
+		return nil, false, nil
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	entry, ok := u.modelCatalogs[modelCatalogKey{backend: backend, identity: identity}]
 	if !ok {
-		return nil, false
+		return nil, false, nil
 	}
-	return slices.Clone(entry.models), true
+	if entry.discovered {
+		return slices.Clone(entry.models), true, nil
+	}
+	return nil, false, entry.err
+}
+
+func (u *ProviderUsage) HasObservedUsage(backend string) bool {
+	if u == nil || backend == "" {
+		return false
+	}
+	snap := u.Snapshot(backend)
+	if len(snap.Windows) > 0 {
+		return true
+	}
+	if snap.Availability != "" && snap.Availability != "unknown" {
+		return true
+	}
+	if snap.AccountObserved && snap.AccountLabel != "" {
+		return true
+	}
+	return false
 }
 
 func isProviderAuthRequiredError(err error) bool {

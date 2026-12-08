@@ -741,6 +741,9 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 		if models, ok := usage.ModelCatalog(cfg.ID, identity); ok || len(models) != 0 {
 			t.Fatalf("ModelCatalog after auth error = (%+v, %t), want uncached", models, ok)
 		}
+		if _, ok, err := usage.ModelCatalogStatus(cfg.ID, identity); ok || !errors.Is(err, ErrSubscriptionAuthRequired) {
+			t.Fatalf("ModelCatalogStatus after auth error = (ok=%t, err=%v), want ErrSubscriptionAuthRequired", ok, err)
+		}
 
 		if err := usage.PollProvider(t.Context(), cfg, backend, base.Add(time.Minute)); !errors.Is(err, transientErr) {
 			t.Fatalf("transient PollProvider() err = %v, want %v", err, transientErr)
@@ -753,6 +756,9 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 		}
 		if models, ok := usage.ModelCatalog(cfg.ID, identity); ok || len(models) != 0 {
 			t.Fatalf("ModelCatalog after transient error = (%+v, %t), want uncached", models, ok)
+		}
+		if _, ok, err := usage.ModelCatalogStatus(cfg.ID, identity); ok || err == nil {
+			t.Fatalf("ModelCatalogStatus after transient error = (ok=%t, err=%v), want recorded error", ok, err)
 		}
 
 		if err := usage.PollProvider(t.Context(), cfg, backend, base.Add(2*time.Minute)); err != nil {
@@ -767,6 +773,9 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 		}
 		if models, ok := usage.ModelCatalog(cfg.ID, identity); !ok || len(models) != 1 || models[0].ID != "gpt-test" {
 			t.Fatalf("ModelCatalog after later transient failure = (%+v, %t), want prior valid catalog preserved", models, ok)
+		}
+		if models, ok, err := usage.ModelCatalogStatus(cfg.ID, identity); !ok || err != nil || len(models) != 1 || models[0].ID != "gpt-test" {
+			t.Fatalf("ModelCatalogStatus after later transient failure = (%+v, %t, %v), want prior valid catalog with nil error", models, ok, err)
 		}
 	})
 

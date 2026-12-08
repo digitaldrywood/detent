@@ -224,8 +224,14 @@ func runnerPublishesProviderReports(cfg globalconfig.Config) bool {
 
 func cachedProviderModels(usage *runner.ProviderUsage) func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 	return func(_ context.Context, cfg workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
-		models, _ := usage.ModelCatalog(cfg.ID, workflowconfig.ProviderIdentity(cfg))
-		return models, nil
+		models, ok, err := usage.ModelCatalogStatus(cfg.ID, workflowconfig.ProviderIdentity(cfg))
+		if ok {
+			return models, nil
+		}
+		if err != nil && !usage.HasObservedUsage(cfg.ID) {
+			return nil, err
+		}
+		return nil, nil
 	}
 }
 

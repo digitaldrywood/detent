@@ -30,6 +30,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"go.uber.org/goleak"
 )
 
 type fakePollerAccountBackend struct {
@@ -553,8 +554,11 @@ func TestProviderUsagePoller(t *testing.T) {
 				models: cachedProviderModels(usage),
 			}, usage)
 			reports, err := source()
-			if err != nil || len(reports) != 1 || reports[0].Backend != "codex" || reports[0].Availability != "unknown" {
-				t.Fatalf("source() after ListModels ResponseError = (%+v, %v), want non-failing unknown report", reports, err)
+			if !errors.Is(err, providercapacity.ErrCatalogUnavailable) || len(reports) != 0 {
+				t.Fatalf("source() after ListModels ResponseError = (%+v, %v), want ErrCatalogUnavailable with no reports", reports, err)
+			}
+			if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "Bearer") {
+				t.Fatalf("ErrCatalogUnavailable leaked provider error payload: %q", err.Error())
 			}
 
 			cancel()
@@ -972,12 +976,8 @@ func TestProviderUsagePoller(t *testing.T) {
 				models: cachedProviderModels(usage2),
 			}, usage2)
 			reports2, err := source2()
-			if err != nil || len(reports2) != 2 {
-				t.Fatalf("with one oversized backend and one healthy peer, source() = (%+v, %v), want 2 valid reports", reports2, err)
-			}
-			codexReport := findReportByBackend(t, reports2, "codex")
-			if codexReport.Availability != "unknown" || !slices.Equal(codexReport.Models, []string{"provider_default"}) {
-				t.Fatalf("codex report after oversized catalog = %+v, want unknown with only provider_default", codexReport)
+			if err != nil || len(reports2) != 1 {
+				t.Fatalf("with one oversized backend and one healthy peer, source() = (%+v, %v), want 1 healthy peer report", reports2, err)
 			}
 			claudeReport := findReportByBackend(t, reports2, "claude")
 			if claudeReport.Availability != "available" || !slices.Contains(claudeReport.Models, "claude-valid") {
@@ -1006,6 +1006,13 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 		{name: "both catalog and capacity fail on only backend keeps heartbeat healthy and logs once", failCatalog: true, failCapacity: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			ignore := goleak.IgnoreCurrent()
+			t.Cleanup(func() {
+				if transport, ok := http.DefaultTransport.(*http.Transport); ok {
+					transport.CloseIdleConnections()
+				}
+				goleak.VerifyNone(t, ignore)
+			})
 			var logMu sync.Mutex
 			var logBuf bytes.Buffer
 			prevLogger := slog.Default()
@@ -1192,13 +1199,11 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 						return errors.New("waiting for multiple post-poll heartbeats after total probe failure")
 					}
 					for _, batch := range received[beforePostPoll:] {
-						for _, report := range batch {
-							if report.Backend == "codex" && report.Availability == "unknown" {
-								return nil
-							}
+						if len(batch) == 0 {
+							return nil
 						}
 					}
-					return errors.New("waiting for non-empty unknown codex report after total probe failure")
+					return errors.New("waiting for post-poll heartbeat without advertised provider_default after catalog failure")
 				}
 				for _, batch := range received {
 					for _, report := range batch {
@@ -1221,8 +1226,8 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 				logMu.Lock()
 				logged := logBuf.String()
 				logMu.Unlock()
-				if strings.Contains(logged, "Hub runner heartbeat failed") {
-					t.Fatalf("probe failure caused heartbeat failure log: %q", logged)
+				if !tc.failCapacity && strings.Contains(logged, "Hub runner heartbeat failed") {
+					t.Fatalf("probe failure with live capacity caused heartbeat failure log: %q", logged)
 				}
 				if strings.Contains(logged, secret) || strings.Contains(logged, "Bearer") {
 					t.Fatalf("logs leaked ResponseError payload: %q", logged)
@@ -1234,6 +1239,77 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 					t.Fatalf("provider status poll failed log count = %d, want 1: %q", got, logged)
 				}
 			}
+		})
+	}
+}
+
+func TestProviderUsagePollerCancellationNoGoroutineLeak(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	cfg := globalconfig.Config{
+		Global: globalconfig.Settings{
+			MaxConcurrentAgents: 2,
+			Agents: workflowconfig.Agents{
+				Backends: []workflowconfig.AgentBackend{
+					{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
+				},
+			},
+		},
+	}
+
+	for _, tc := range []struct {
+		name         string
+		blockInProbe bool
+	}{
+		{name: "cancel while blocked in probe", blockInProbe: true},
+		{name: "cancel while waiting for next hourly tick", blockInProbe: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usage := &runner.ProviderUsage{}
+			probeEntered := make(chan struct{})
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				runProviderUsagePoller(ctx, providerUsagePoller{
+					configuration: func() globalconfig.Config { return cfg },
+					usage:         usage,
+					interval:      time.Hour,
+					timeout:       5 * time.Second,
+					jitter:        func(d time.Duration) time.Duration { return d },
+					buildBackend: func(workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+						return fakePollerCatalogAndCapacityBackend{
+							account: "codex-home",
+							list: func(probeCtx context.Context, _ runner.AgentProcessRequest) ([]runner.AgentModel, error) {
+								select {
+								case <-probeEntered:
+								default:
+									close(probeEntered)
+								}
+								if tc.blockInProbe {
+									<-probeCtx.Done()
+									return nil, probeCtx.Err()
+								}
+								return []runner.AgentModel{{ID: "gpt-test", Model: "gpt-test"}}, nil
+							},
+							read: func(context.Context) (runner.CapacityObservation, error) {
+								now := time.Now().UTC()
+								pct := 20.0
+								return runner.CapacityObservation{
+									Billing: "subscription",
+									RateLimits: &telemetry.RateLimits{
+										Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &pct, ObservedAt: &now},
+									},
+								}, nil
+							},
+						}, nil
+					},
+				})
+			}()
+
+			<-probeEntered
+			cancel()
+			<-done
 		})
 	}
 }
