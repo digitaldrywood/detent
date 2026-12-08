@@ -2055,16 +2055,18 @@ func (a *scaleUpCompleteFailArchive) PublishContent(ctx context.Context, organiz
 
 type scaleUpCompleteFailRepository struct {
 	*postgres.Repository
-	failCompleteOnce atomic.Bool
-	failedComplete   atomic.Bool
-	failFallbackOnce atomic.Bool
-	failedFallback   atomic.Bool
-	failedActor      string
-	failedKey        string
+	failCompleteOnce   atomic.Bool
+	failedComplete     atomic.Bool
+	failDispatchedOnce atomic.Bool
+	failedDispatched   atomic.Bool
+	failFallbackOnce   atomic.Bool
+	failedFallback     atomic.Bool
+	failedActor        string
+	failedKey          string
 }
 
 func (r *scaleUpCompleteFailRepository) WriteTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
-	if !r.failCompleteOnce.Load() && !r.failFallbackOnce.Load() {
+	if !r.failCompleteOnce.Load() && !r.failDispatchedOnce.Load() && !r.failFallbackOnce.Load() {
 		return r.Repository.WriteTenant(ctx, organization, workload, write)
 	}
 	return r.Repository.WriteTenant(ctx, organization, workload, func(w tenantstore.Writer) error {
@@ -2090,6 +2092,10 @@ type scaleUpCompleteFailWriter struct {
 }
 
 func (w scaleUpCompleteFailWriter) PutReceipt(ctx context.Context, record eventstore.Receipt) (eventstore.Receipt, error) {
+	if record.Operation == "scale_up_sprite_pool.dispatched" && w.repo.failDispatchedOnce.CompareAndSwap(true, false) {
+		w.repo.failedDispatched.Store(true)
+		return eventstore.Receipt{}, errors.New("injected scale_up_sprite_pool.dispatched receipt failure")
+	}
 	if record.Operation == conversations.ActionReceiptOperation && w.repo.failFallbackOnce.CompareAndSwap(true, false) {
 		w.repo.failedFallback.Store(true)
 		return eventstore.Receipt{}, errors.New("injected conversation.action fallback receipt failure")
@@ -2118,10 +2124,11 @@ func (w scaleUpCompleteFailWriter) AbandonReceipt(ctx context.Context, actor, op
 func TestConversationScaleUpSpritePoolPostDispatchOwnerCompletionFailure(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name          string
-		failPublish   bool
-		failFallback  bool
-		wantInitialOK bool
+		name           string
+		failPublish    bool
+		failFallback   bool
+		failDispatched bool
+		wantInitialOK  bool
 	}{
 		{
 			name:          "owner_completion_failed_transcript_published",
@@ -2138,6 +2145,11 @@ func TestConversationScaleUpSpritePoolPostDispatchOwnerCompletionFailure(t *test
 			failPublish:   true,
 			failFallback:  true,
 			wantInitialOK: false,
+		},
+		{
+			name:           "owner_completion_and_dispatched_proof_failed_uncertain",
+			failDispatched: true,
+			wantInitialOK:  false,
 		},
 	}
 	for _, tc := range cases {
@@ -2241,6 +2253,9 @@ func TestConversationScaleUpSpritePoolPostDispatchOwnerCompletionFailure(t *test
 			if tc.failFallback {
 				wrappedRepo.failFallbackOnce.Store(true)
 			}
+			if tc.failDispatched {
+				wrappedRepo.failDispatchedOnce.Store(true)
+			}
 			wrappedRepo.failCompleteOnce.Store(true)
 
 			resp := f.request(t, owner, http.MethodPost, actionsPath, scaleUpAction)
@@ -2248,11 +2263,18 @@ func TestConversationScaleUpSpritePoolPostDispatchOwnerCompletionFailure(t *test
 				if resp.Code != http.StatusOK {
 					t.Fatalf("initial scale_up_sprite_pool POST status = %d (%s), want 200", resp.Code, resp.Body.String())
 				}
+			} else if tc.failDispatched {
+				if resp.Code != http.StatusConflict {
+					t.Fatalf("initial scale_up_sprite_pool POST status with both owner receipt writes failed = %d (%s), want 409", resp.Code, resp.Body.String())
+				}
 			} else if resp.Code == http.StatusOK {
 				t.Fatalf("expected transcript publish interruption to fail initial POST, got 200 (%s)", resp.Body.String())
 			}
 			if !wrappedRepo.failedComplete.Load() {
 				t.Fatal("expected scale_up_sprite_pool CompleteReceipt failure to trigger once")
+			}
+			if tc.failDispatched && !wrappedRepo.failedDispatched.Load() {
+				t.Fatal("expected scale_up_sprite_pool.dispatched PutReceipt failure to trigger once")
 			}
 			if tc.failPublish && !archive.failedOnce.Load() {
 				t.Fatalf("expected transcript publish interruption to trigger once; got status=%d body=%s", resp.Code, resp.Body.String())
@@ -2262,7 +2284,7 @@ func TestConversationScaleUpSpritePoolPostDispatchOwnerCompletionFailure(t *test
 			}
 
 			// Verify owner receipt remained pending after the injected CompleteReceipt failure,
-			// and when fallback failed, only the dispatched proof receipt is completed.
+			// and check dispatched proof and fallback receipt states.
 			if err := repo.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
 				rec, err := r.Receipt(t.Context(), wrappedRepo.failedActor, "scale_up_sprite_pool", wrappedRepo.failedKey)
 				if err != nil {
@@ -2272,16 +2294,22 @@ func TestConversationScaleUpSpritePoolPostDispatchOwnerCompletionFailure(t *test
 					t.Fatalf("expected scale_up_sprite_pool receipt to remain pending after CompleteReceipt failure, got pending=%v", rec.ResponsePending)
 				}
 				dispatched, err := r.Receipt(t.Context(), wrappedRepo.failedActor, "scale_up_sprite_pool.dispatched", wrappedRepo.failedKey)
-				if err != nil {
-					return err
+				if tc.failDispatched {
+					if !errors.Is(err, corestore.ErrNotFound) {
+						t.Fatalf("expected no scale_up_sprite_pool.dispatched receipt when both owner receipt writes failed, got err=%v", err)
+					}
+				} else {
+					if err != nil {
+						return err
+					}
+					if dispatched.ResponsePending {
+						t.Fatalf("expected scale_up_sprite_pool.dispatched receipt to be completed, got pending=%v", dispatched.ResponsePending)
+					}
 				}
-				if dispatched.ResponsePending {
-					t.Fatalf("expected scale_up_sprite_pool.dispatched receipt to be completed, got pending=%v", dispatched.ResponsePending)
-				}
-				if tc.failFallback {
+				if tc.failFallback || tc.failDispatched {
 					_, err := r.Receipt(t.Context(), conversations.ActionReceiptActor(conv.Conversation.ID), conversations.ActionReceiptOperation, scaleUpAction.RequestID)
 					if !errors.Is(err, corestore.ErrNotFound) {
-						t.Fatalf("expected no conversation.action fallback receipt when fallback failed, got err=%v", err)
+						t.Fatalf("expected no conversation.action fallback receipt, got err=%v", err)
 					}
 				}
 				return nil
@@ -2295,7 +2323,7 @@ func TestConversationScaleUpSpritePoolPostDispatchOwnerCompletionFailure(t *test
 				t.Fatalf("timed out waiting for sprite pool lifecycle request: %v", t.Context().Err())
 			}
 
-			// First reload agrees on completion across clients (never falsely failed).
+			// First reload agrees across clients (completed when proof exists, pending/non-failed when uncertain).
 			snapshotResp := f.request(t, owner, http.MethodGet, conversationPath, nil)
 			if snapshotResp.Code != http.StatusOK {
 				t.Fatalf("reload status = %d (%s), want 200", snapshotResp.Code, snapshotResp.Body.String())
@@ -2304,27 +2332,39 @@ func TestConversationScaleUpSpritePoolPostDispatchOwnerCompletionFailure(t *test
 			if err := json.Unmarshal(snapshotResp.Body.Bytes(), &snapshot); err != nil {
 				t.Fatal(err)
 			}
-			foundCompleted := 0
+			foundActionMessages := 0
 			for _, message := range snapshot.Messages {
 				data, _ := message.Data.(map[string]any)
 				if data["operator_action_result"] == scaleUpAction.RequestID {
-					foundCompleted++
-					if data["operator_action_status"] != string(chat.ActionSucceeded) || message.Delivery != conversation.DeliveryCompleted {
+					foundActionMessages++
+					if tc.failDispatched {
+						if data["operator_action_status"] == string(chat.ActionFailed) {
+							t.Fatalf("unexpected definite failure on reload when both owner receipt writes failed: data=%#v delivery=%q", data, message.Delivery)
+						}
+						if data["operator_action_status"] != string(chat.ActionPending) || message.Delivery != conversation.DeliverySending {
+							t.Fatalf("unexpected first-reload message when both owner receipt writes failed: data=%#v delivery=%q", data, message.Delivery)
+						}
+					} else if data["operator_action_status"] != string(chat.ActionSucceeded) || message.Delivery != conversation.DeliveryCompleted {
 						t.Fatalf("unexpected first-reload message: data=%#v delivery=%q", data, message.Delivery)
 					}
 				}
 			}
-			if foundCompleted != 1 {
-				t.Fatalf("found %d messages on first reload, want 1", foundCompleted)
+			if foundActionMessages != 1 {
+				t.Fatalf("found %d messages on first reload, want 1", foundActionMessages)
 			}
 
-			// Cancellation conflicts and repeat approval is idempotent without a second dispatch.
+			// Cancellation conflicts and repeat approval never triggers a second dispatch.
 			cancelScaleUp := scaleUpAction
 			cancelScaleUp.Status = chat.ActionRejected
 			if cancelResp := f.request(t, owner, http.MethodPost, actionsPath, cancelScaleUp); cancelResp.Code != http.StatusConflict {
 				t.Fatalf("cancel status = %d (%s), want 409", cancelResp.Code, cancelResp.Body.String())
 			}
-			if retryResp := f.request(t, owner, http.MethodPost, actionsPath, scaleUpAction); retryResp.Code != http.StatusOK {
+			retryResp := f.request(t, owner, http.MethodPost, actionsPath, scaleUpAction)
+			if tc.failDispatched {
+				if retryResp.Code != http.StatusConflict {
+					t.Fatalf("repeat approve status with uncertain owner receipt = %d (%s), want 409", retryResp.Code, retryResp.Body.String())
+				}
+			} else if retryResp.Code != http.StatusOK {
 				t.Fatalf("repeat approve status = %d (%s), want 200", retryResp.Code, retryResp.Body.String())
 			}
 
