@@ -68,6 +68,7 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 		{"foreign landing yields while its shared provider is full", 0, false, "", "shared provider", false},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			t.Parallel()
 			hydrationAttempts := map[string]int{"hydration": 1, "hydration budget": 1}[scenario.contract]
 			now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
 			details := &memoryRunDetails{}

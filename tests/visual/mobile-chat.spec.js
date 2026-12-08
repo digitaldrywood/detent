@@ -29,7 +29,7 @@ async function theme(page, value) {
 test.describe("phone chat", () => {
   test.use({ isMobile: true, hasTouch: true });
 
-  test("Ask, menu and keyboard viewport at 375px in light", async ({ page }, testInfo) => {
+  test("Ask, menu and keyboard viewport at 375px in light", async ({ page }) => {
     const width = 375;
     const color = "light";
     await page.setViewportSize({ width, height: 844 });
@@ -44,7 +44,6 @@ test.describe("phone chat", () => {
       await expect(row).toBeVisible();
       expect((await row.boundingBox()).height).toBeGreaterThanOrEqual(44);
     }
-    await page.screenshot({ path: testInfo.outputPath(`ask-menu-${width}-${color}.png`) });
     await page.getByRole("menuitem", { name: /New issue/ }).click();
     await expect(page.getByRole("dialog", { name: "New issue" })).toBeVisible();
     await page.keyboard.press("Escape");
@@ -94,7 +93,6 @@ test.describe("phone chat", () => {
     await expect(answer).toHaveCount(2);
     await expect(page.getByTestId("pending-turn")).toHaveCount(0);
     await expect(page.getByText("Follow up from phone dictation", { exact: true })).toBeVisible();
-    await page.screenshot({ path: testInfo.outputPath(`chat-keyboard-${width}-${color}.png`) });
 
     await editor.fill(Array.from({ length: 40 }, (_, index) => `Phone question line ${index + 1}`).join("\n"));
     await assertComposer();

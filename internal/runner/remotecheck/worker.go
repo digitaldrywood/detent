@@ -178,6 +178,8 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		output = "refused untrusted remote check job requester or ref"
 		attribution = tracker.RemoteCheckFailureSource
 	} else {
+		releaseActive := w.Checkout.AcquireActive()
+		defer releaseActive()
 		defer w.Checkout.CleanScratch()
 		if prep, prepErr := w.Checkout.Prepare(runCtx, job.HeadSHA, job.GitRef); prepErr != nil {
 			exitCode = 1
@@ -346,6 +348,8 @@ func classifyCheckFailure(output string, err error) string {
 		"ext4-fs",
 		"nbd0:",
 		"read-only file system",
+		"no space left on device",
+		"enospc",
 		"storage not ready",
 		"input/output error",
 		"sigbus",

@@ -110,3 +110,7 @@ func (instances *hookProcessInstances) signal(pid int, sig syscall.Signal) error
 	}
 	return nil
 }
+
+func (instances *hookProcessInstances) close() {
+	clear(instances.tokens)
+}

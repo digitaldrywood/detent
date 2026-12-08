@@ -51,7 +51,6 @@ func (e *publishedChangePlanExecution) RecordStep(_ context.Context, step tracke
 
 type publishedChangePlanWorkspace struct {
 	*fakeWorkspaceBackend
-	itemPhaseWorkspace
 	head, tree string
 }
 

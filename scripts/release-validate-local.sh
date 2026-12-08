@@ -16,12 +16,19 @@ project="${DETENT_VALIDATE_PROJECT:-${repository#*/}}"
 config_args=()
 if [ -n "${DETENT_VALIDATE_CONFIG:-}" ]; then config_args=(--config "$DETENT_VALIDATE_CONFIG"); fi
 default_procs=4
-if cpus="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null)" && [[ "$cpus" =~ ^[0-9]+$ ]] && [ "$cpus" -ge 16 ]; then
-  default_procs=8
+if cpus="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null)" && [[ "$cpus" =~ ^[0-9]+$ ]]; then
+  if [ "$cpus" -ge 16 ]; then
+    default_procs=16
+  elif [ "$cpus" -ge 8 ]; then
+    default_procs=8
+  fi
 fi
 procs="${TEST_PROCS:-$default_procs}"
 export GOCACHE="${DETENT_VALIDATE_GOCACHE:-$HOME/.cache/detent-validate/go-build}"
-mkdir -p "$GOCACHE"
+golangci_lint_cache="${DETENT_VALIDATE_LINT_CACHE:-$HOME/.cache/detent-validate/golangci-lint}"
+tools_cache="${DETENT_VALIDATE_TOOLS_CACHE:-$HOME/.cache/detent-validate/tools}"
+xdg_cache="${DETENT_VALIDATE_XDG_CACHE:-$HOME/.cache/detent-validate/xdg}"
+mkdir -p "$GOCACHE" "$golangci_lint_cache" "$tools_cache" "$xdg_cache"
 context=scheduled-full-ci
 if [ "$branch" = develop ]; then context=develop-full-ci; fi
 mkdir -p "$root/tmp"
@@ -42,7 +49,11 @@ fail_setup() {
 gopath="$(go env GOPATH)" || fail_setup "Local validation could not read the Go environment on $host"
 gomodcache="$(go env GOMODCACHE)" || fail_setup "Local validation could not read the Go environment on $host"
 npm_cache="${npm_config_cache:-$HOME/.npm}"
-browsers="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/Library/Caches/ms-playwright}"
+default_browsers="$HOME/.cache/ms-playwright"
+if [ "$(uname -s)" = Darwin ]; then
+  default_browsers="$HOME/Library/Caches/ms-playwright"
+fi
+browsers="${PLAYWRIGHT_BROWSERS_PATH:-$default_browsers}"
 [ -n "${DETENT_VALIDATE_CONFIG:-}" ] || fail_setup "Local validation needs DETENT_VALIDATE_CONFIG on $host"
 validator_dir="$(mktemp -d "$root/tmp/release-validator.XXXXXX")"
 chmod 700 "$validator_dir"
@@ -69,15 +80,15 @@ if [ "$(uname -s)" = Darwin ] && [ -n "${HOME:-}" ] && [ -e "$HOME/Library/Keych
     fi
   done
 fi
-toolchain_env=(PATH="$PATH" LANG="${LANG:-en_US.UTF-8}" TMPDIR="$build_tmp" GOCACHE="$GOCACHE" GOPATH="$gopath" GOMODCACHE="$gomodcache" GOTOOLCHAIN="${GOTOOLCHAIN:-auto}" npm_config_cache="$npm_cache" PLAYWRIGHT_BROWSERS_PATH="$browsers" TEST_PROCS="$procs")
+toolchain_env=(PATH="$PATH" LANG="${LANG:-en_US.UTF-8}" TMPDIR="$build_tmp" GOCACHE="$GOCACHE" GOLANGCI_LINT_CACHE="$golangci_lint_cache" DETENT_TOOLS_CACHE="$tools_cache" XDG_CACHE_HOME="$xdg_cache" GOPATH="$gopath" GOMODCACHE="$gomodcache" GOTOOLCHAIN="${GOTOOLCHAIN:-auto}" npm_config_cache="$npm_cache" PLAYWRIGHT_BROWSERS_PATH="$browsers" TEST_PROCS="$procs")
 build_env=(env -i HOME="$build_home" "${toolchain_env[@]}")
 validator_env=(env -i HOME="$validator_home" "${toolchain_env[@]}")
-validation_command="make check-release TEST_PROCS=$procs"
+validation_command="make check-release TEST_PROCS=$procs ASSETS_PREPARED=true"
 if [ "${DETENT_RELEASE_REQUIRE_AUDIT:-false}" = true ]; then
   validation_command+=" DETENT_RELEASE_REQUIRE_AUDIT=true"
 fi
 started=$SECONDS
-if ! (cd "$worktree" && "${build_env[@]}" make app TEST_PROCS="$procs" && "${build_env[@]}" make build TEST_PROCS="$procs") >> "$log" 2>&1; then
+if ! (cd "$worktree" && "${build_env[@]}" make build TEST_PROCS="$procs") >> "$log" 2>&1; then
   fail_setup "Local validation could not build ${sha:0:7} on $host"
 fi
 if [ "$(shasum -a 256 "$validator" | cut -d' ' -f1)" != "$validator_digest" ]; then

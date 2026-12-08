@@ -68,6 +68,9 @@ func TestRecordedRecoveryUsesCurrentStatementWithoutBlockerLocks(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		if _, err := admin.ExecContext(t.Context(), `ANALYZE issues, issue_dependencies, project_workflow_states`); err != nil {
+			t.Fatal(err)
+		}
 		seedRecoveryDependencies(t, admin, org, 1)
 	}
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {

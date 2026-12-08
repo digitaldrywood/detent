@@ -20,10 +20,10 @@ func TestMain(m *testing.M) {
 	}))
 }
 func TestRunnerPublication(t *testing.T) {
+	t.Parallel()
 	scenariotest.Run(t, []scenariotest.Scenario{
 		{Name: "held publication reconciles lost create through new Runner lease", Publication: "lost_create", Rework: true, Formal: true},
 		{Name: "ambiguous retained PR push followed by third party advancement executes Rework", Publication: "lost_push", PublicationFault: "advanced_pr", Rework: true, Formal: true},
-		{Name: "first publication HEAD discovery failure retries infrastructure", Publication: "head_read", Rework: true, Formal: true},
 		{Name: "uncertain publication initial ref read failure retries infrastructure", Publication: "lost_push", PublicationFault: "initial_read", Rework: true, Formal: true},
 		{Name: "uncertain publication post push ref read failure retries infrastructure", Publication: "lost_push", PublicationFault: "post_push_read", Rework: true, Formal: true},
 		{Name: "held publication reconciles lost push through new Runner lease", Publication: "lost_push", Rework: true, Formal: true},
@@ -53,6 +53,12 @@ func TestRunnerPublication(t *testing.T) {
 		{Name: "held publication survives configuration change on new Runner lease", Publication: "lost_create", PublicationFault: "policy", Rework: true, Formal: true},
 		{Name: "held publication refuses lease on new Runner lease", Publication: "lost_create", PublicationFault: "lease", Rework: true, Formal: true},
 		{Name: "held publication refuses branch on new Runner lease", Publication: "lost_create", PublicationFault: "branch", Rework: true, Formal: true},
+	}, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution}, scenariotest.Checks{})
+}
+
+func TestRunnerPublicationHeadRead(t *testing.T) {
+	scenariotest.Run(t, []scenariotest.Scenario{
+		{Name: "first publication HEAD discovery failure retries infrastructure", Publication: "head_read", Rework: true, Formal: true},
 	}, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution}, scenariotest.Checks{})
 }
 

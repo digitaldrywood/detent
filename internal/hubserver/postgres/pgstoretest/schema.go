@@ -25,7 +25,7 @@ func (p ShortSkippingTemplate) Database(t *testing.T) *sql.DB {
 	return p.Template.Database(t)
 }
 
-var Template = ShortSkippingTemplate{pgtest.NewTemplate(func(ctx context.Context, db *sql.DB) error {
+var Template = ShortSkippingTemplate{pgtest.NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, postgres.RolesSQL()); err != nil {
 		return fmt.Errorf("provision PostgreSQL test roles: %w", err)
 	}

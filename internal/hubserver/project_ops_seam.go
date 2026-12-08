@@ -3,8 +3,8 @@ package hubserver
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/labstack/echo/v4"

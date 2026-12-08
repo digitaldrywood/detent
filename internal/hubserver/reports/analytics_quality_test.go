@@ -10,6 +10,7 @@ import (
 )
 
 func TestQualityEscapeHistories(t *testing.T) {
+	t.Parallel()
 	base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	at := func(hour int) time.Time { return base.Add(time.Duration(hour) * time.Hour) }
 	w := operatortool.AnalyticsWindow{From: base, To: at(48), Bucket: 24 * time.Hour}

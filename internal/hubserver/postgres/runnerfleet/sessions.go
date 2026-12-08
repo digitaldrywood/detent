@@ -87,7 +87,9 @@ func UpdateRunnerSession(ctx context.Context, tx pgcore.Transaction, record runn
 	return insertRunnerSessionHistory(ctx, tx, history)
 }
 
-const RunnerSessionProcessesSQL = `SELECT ` + SessionColumns + ` FROM runner_sessions WHERE organization_id=$1 AND project_id=$2 AND attempt_id IN (SELECT a.id FROM native_attempts a JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id WHERE a.organization_id=$1 AND l.machine_id=$3 AND ($4='' OR a.id=$4)) AND worker_reaped_at IS NULL AND (worker_pid>0 OR completed_at IS NULL) ORDER BY id LIMIT $5`
+const RunnerSessionProcessesSQL = `SELECT ` + SessionColumns + ` FROM runner_sessions WHERE organization_id=$1 AND project_id=$2 AND attempt_id IN (SELECT a.id FROM native_attempts a JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id WHERE a.organization_id=$1 AND l.machine_id=$3) AND worker_reaped_at IS NULL AND (worker_pid>0 OR completed_at IS NULL) ORDER BY id LIMIT $4`
+
+const RunnerSessionProcessesByAttemptSQL = `SELECT ` + SessionColumns + ` FROM runner_sessions WHERE organization_id=$1 AND project_id=$2 AND attempt_id=$4 AND EXISTS (SELECT 1 FROM native_attempts a JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id WHERE a.organization_id=$1 AND a.id=$4 AND l.machine_id=$3) AND worker_reaped_at IS NULL AND (worker_pid>0 OR completed_at IS NULL) ORDER BY id LIMIT $5`
 
 func RunnerSessionProcesses(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, machine, attempt string, sessionIDs []int64, limit int) ([]runnersession.Record, error) {
 	if limit < 1 || limit > 201 {
@@ -97,10 +99,15 @@ func RunnerSessionProcesses(ctx context.Context, tx pgcore.Transaction, project 
 		rows pgx.Rows
 		err  error
 	)
-	if len(sessionIDs) > 0 {
-		rows, err = tx.DB.Query(ctx, `SELECT `+SessionColumns+` FROM runner_sessions WHERE organization_id=$1 AND project_id=$2 AND id=ANY($6::bigint[]) AND attempt_id IN (SELECT a.id FROM native_attempts a JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id WHERE a.organization_id=$1 AND l.machine_id=$3 AND ($4='' OR a.id=$4)) AND worker_reaped_at IS NULL AND (worker_pid>0 OR completed_at IS NULL) ORDER BY id LIMIT $5`, tx.Organization, project, machine, attempt, limit, sessionIDs)
-	} else {
-		rows, err = tx.DB.Query(ctx, RunnerSessionProcessesSQL, tx.Organization, project, machine, attempt, limit)
+	switch {
+	case len(sessionIDs) > 0 && attempt != "":
+		rows, err = tx.DB.Query(ctx, `SELECT `+SessionColumns+` FROM runner_sessions WHERE organization_id=$1 AND project_id=$2 AND id=ANY($6::bigint[]) AND attempt_id=$4 AND EXISTS (SELECT 1 FROM native_attempts a JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id WHERE a.organization_id=$1 AND a.id=$4 AND l.machine_id=$3) AND worker_reaped_at IS NULL AND (worker_pid>0 OR completed_at IS NULL) ORDER BY id LIMIT $5`, tx.Organization, project, machine, attempt, limit, sessionIDs)
+	case len(sessionIDs) > 0:
+		rows, err = tx.DB.Query(ctx, `SELECT `+SessionColumns+` FROM runner_sessions WHERE organization_id=$1 AND project_id=$2 AND id=ANY($5::bigint[]) AND attempt_id IN (SELECT a.id FROM native_attempts a JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id WHERE a.organization_id=$1 AND l.machine_id=$3) AND worker_reaped_at IS NULL AND (worker_pid>0 OR completed_at IS NULL) ORDER BY id LIMIT $4`, tx.Organization, project, machine, limit, sessionIDs)
+	case attempt != "":
+		rows, err = tx.DB.Query(ctx, RunnerSessionProcessesByAttemptSQL, tx.Organization, project, machine, attempt, limit)
+	default:
+		rows, err = tx.DB.Query(ctx, RunnerSessionProcessesSQL, tx.Organization, project, machine, limit)
 	}
 	if err != nil {
 		return nil, pgcore.MapError(ctx, err)
@@ -147,7 +154,7 @@ func RunnerSessionHistory(ctx context.Context, tx pgcore.Transaction, project tr
 	return result, pgcore.MapError(ctx, rows.Err())
 }
 
-const PruneHostValidationSessionsSQL = `SELECT s.id, s.project_id FROM runner_sessions s WHERE s.organization_id=$1 AND s.role='host_validation' AND s.completed_at IS NOT NULL AND s.completed_at<$2 AND s.worker_reaped_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM runner_process_receipts p WHERE p.organization_id=s.organization_id AND p.project_id=s.project_id AND p.session_id=s.id AND (p.reap_class<>'committed' OR p.reaped_at IS NULL)) ORDER BY s.completed_at, s.id LIMIT $3 FOR UPDATE OF s SKIP LOCKED`
+const PruneHostValidationSessionsSQL = `SELECT s.id, s.project_id FROM runner_sessions s WHERE s.organization_id=$1 AND s.role='host_validation' AND s.completed_at IS NOT NULL AND s.completed_at<$2 AND s.worker_reaped_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM runner_process_receipts p WHERE p.organization_id=s.organization_id AND p.project_id=s.project_id AND p.session_id=s.id AND p.reap_class NOT IN ('registered','committed')) ORDER BY s.completed_at, s.id LIMIT $3 FOR UPDATE OF s SKIP LOCKED`
 
 func PruneHostValidationSessions(ctx context.Context, tx pgcore.Transaction, cutoff time.Time, limit int) (int, error) {
 	if cutoff.IsZero() || limit < 1 || limit > runnerstore.MaxHostValidationSessionPruneBatch {

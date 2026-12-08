@@ -34,6 +34,15 @@ func (s *session) ExternalAttachmentObjectReferenced(ctx context.Context, key st
 	return exists, mapError(ctx, err)
 }
 
+func (s *session) AttachmentObjectsExist(ctx context.Context, ids []string) ([]bool, error) {
+	if len(ids) == 0 || len(ids) > attachment.ReferenceBatchSize {
+		return nil, attachment.ErrInvalid
+	}
+	var result []bool
+	err := s.db.QueryRow(ctx, `SELECT ARRAY(SELECT EXISTS (SELECT 1 FROM attachments WHERE organization_id=$1 AND id=c.id AND object_deleted_at IS NULL) FROM unnest($2::text[]) WITH ORDINALITY AS c(id,n) ORDER BY c.n)`, s.organization, ids).Scan(&result)
+	return result, mapError(ctx, err)
+}
+
 const attachmentReferenced = externalAttachmentObjectReferenced + ` OR
 EXISTS (SELECT 1 FROM archive_objects WHERE organization_id=$1 AND object_key=c.key) OR
 EXISTS (SELECT 1 FROM conversation_content_objects WHERE organization_id=$1 AND object_key=c.key)`

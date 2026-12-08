@@ -1022,6 +1022,7 @@ func runNativeSourceResumesWithoutPreviousRuntime(t *testing.T, factories scenar
 		{name: "fresh runner without previous workspace", loseWorkspace: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t, true)
 			issue := h.CreateInProgress(t, "Resume published source")
 			h.Claim(t, issue.ID)

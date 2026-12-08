@@ -387,14 +387,14 @@ func (m *Maintainer) maintainHealthRunner(ctx context.Context, organization trac
 }
 
 type ProjectSource struct {
-	Project                                                                    projectstore.Record
-	Observation                                                                Project
-	Rate                                                                       RateProject
-	Capacity                                                                   runnerstore.RuntimeCapacitySnapshot
-	Candidates                                                                 claimstore.CandidatePage
-	Diagnostics                                                                diagnosticstore.Snapshot
-	Residence                                                                  eventstore.AnalyticsResidencePage
-	Questions                                                                                    []healthstore.QuestionSource
+	Project                                                                                                          projectstore.Record
+	Observation                                                                                                      Project
+	Rate                                                                                                             RateProject
+	Capacity                                                                                                         runnerstore.RuntimeCapacitySnapshot
+	Candidates                                                                                                       claimstore.CandidatePage
+	Diagnostics                                                                                                      diagnosticstore.Snapshot
+	Residence                                                                                                        eventstore.AnalyticsResidencePage
+	Questions                                                                                                        []healthstore.QuestionSource
 	CapacityKnown, AttemptsKnown, SetupAttemptsKnown, DependencyKnown, RefusalKnown, LandingsKnown, RemoteCheckKnown bool
 }
 

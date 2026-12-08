@@ -808,14 +808,15 @@ func TestNativeInterruptedCodeRecoversPersistedSession(t *testing.T) {
 			if test.edit != nil {
 				test.edit(execution, agent)
 			}
-			if test.foreign == "digest" {
+			switch test.foreign {
+			case "digest":
 				contents = []byte("foreign source\n")
 				if err := os.WriteFile(filepath.Join(info.Path, "README.md"), contents, 0o600); err != nil {
 					t.Fatal(err)
 				}
-			} else if test.foreign == "head" {
+			case "head":
 				runRunnerGit(t, info.Path, "commit", "--allow-empty", "-m", "foreign head")
-			} else if test.foreign == "branch" {
+			case "branch":
 				runRunnerGit(t, info.Path, "checkout", "-b", "foreign")
 			}
 			beforeRun, err := gitWorkspace.RecoveryState(ctx, info, runworkspace.Issue("native", issue))

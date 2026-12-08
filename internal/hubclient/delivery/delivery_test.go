@@ -125,6 +125,7 @@ func runReleaseDeliveryReconciliation(t *testing.T, factories scenariotest.Const
 		{name: "unmerged source cannot complete", delivered: true, unmerged: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			f := &releaseStatusTransport{t: t, directory: t.TempDir(), closed: test.closed, wrongPatch: test.wrongPatch, moved: test.moved, truncated: test.truncated}
 			f.git(t.Context(), "init", "-b", "develop")
 			file := filepath.Join(f.directory, "repair.txt")

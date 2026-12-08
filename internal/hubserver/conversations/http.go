@@ -327,6 +327,14 @@ func (h *HTTP) StreamEvents(c echo.Context) error {
 			if errors.Is(err, ErrConversationCursorExpired) {
 				return stream.Closed(ConversationClosedCursorExpired)
 			}
+			if StreamCloseReason(err) == ConversationClosedAccessRevoked && scope.Credential.Hosted != nil && scope.Credential.EntryKey == nil {
+				recheck, cancelRecheck := context.WithTimeout(ctx, h.deps.RequestBudget)
+				refreshErr := h.deps.RefreshStream(recheck, c, &scope)
+				cancelRecheck()
+				if refreshErr != nil {
+					err = refreshErr
+				}
+			}
 			return stream.Closed(StreamCloseReason(err))
 		}
 	wait:
@@ -358,7 +366,13 @@ func (h *HTTP) ReauthorizeStream(ctx context.Context, c echo.Context, scope *hub
 	if err := h.deps.RefreshStream(ctx, c, scope); err != nil {
 		return ConversationRecord{}, err
 	}
-	return h.server().ReadPGConversation(ctx, ScopeInput(*scope), conversationID)
+	record, err := h.server().ReadPGConversation(ctx, ScopeInput(*scope), conversationID)
+	if err != nil && StreamCloseReason(err) == ConversationClosedAccessRevoked && scope.Credential.Hosted != nil && scope.Credential.EntryKey == nil {
+		if refreshErr := h.deps.RefreshStream(ctx, c, scope); refreshErr != nil {
+			return ConversationRecord{}, refreshErr
+		}
+	}
+	return record, err
 }
 
 // StreamCloseReason tells a denial apart from a failure. A

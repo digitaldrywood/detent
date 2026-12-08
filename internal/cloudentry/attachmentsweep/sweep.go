@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -73,25 +74,74 @@ func (s Sweep) Run(ctx context.Context, organization, namespace string) error {
 	if namespace == "blobs/sha256/" {
 		return s.archives(ctx, prefix)
 	}
+	if namespace == "attachments/" {
+		return s.attachments(ctx, organization, prefix)
+	}
 	return s.Storage.Walk(ctx, prefix, func(object attachment.Object) error {
 		if !s.expired(object) {
 			return nil
 		}
 		input := attachment.ObjectLookup{Key: object.Key}
-		if namespace == "attachments/" {
-			id := strings.TrimPrefix(object.Key, prefix)
-			key, err := attachment.Key(organization, id)
-			if err != nil || key != object.Key {
-				return attachment.ErrInvalid
-			}
-			input = attachment.ObjectLookup{ID: id}
-		}
 		exists, err := s.exists(input)
 		if err != nil || exists {
 			return err
 		}
 		return s.remove(ctx, object.Key, input)
 	})
+}
+
+func (s Sweep) attachments(ctx context.Context, organization, prefix string) error {
+	type candidate struct {
+		key string
+		id  string
+	}
+	batch := make([]candidate, 0, attachment.ReferenceBatchSize)
+	ids := make([]string, 0, attachment.ReferenceBatchSize)
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		var existing []*bool
+		if err := s.lookup(attachment.ObjectLookup{IDs: slices.Clone(ids)}, &existing); err != nil {
+			return err
+		}
+		if len(existing) != len(batch) {
+			return errors.New("incomplete attachment existence response")
+		}
+		for i, exists := range existing {
+			if exists == nil {
+				return errors.New("missing attachment existence result")
+			}
+			if !*exists {
+				if err := s.remove(ctx, batch[i].key, attachment.ObjectLookup{ID: batch[i].id}); err != nil {
+					return err
+				}
+			}
+		}
+		batch = batch[:0]
+		ids = ids[:0]
+		return nil
+	}
+	err := s.Storage.Walk(ctx, prefix, func(object attachment.Object) error {
+		if !s.expired(object) {
+			return nil
+		}
+		id := strings.TrimPrefix(object.Key, prefix)
+		key, err := attachment.Key(organization, id)
+		if err != nil || key != object.Key {
+			return attachment.ErrInvalid
+		}
+		batch = append(batch, candidate{key: object.Key, id: id})
+		ids = append(ids, id)
+		if len(batch) == cap(batch) {
+			return flush()
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return flush()
 }
 
 func (s Sweep) archives(ctx context.Context, prefix string) error {

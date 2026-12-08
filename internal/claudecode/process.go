@@ -415,7 +415,7 @@ func (b *AgentBackend) argv(req runner.AgentTurnRequest) []string {
 	}
 	var safeExtra []string
 	var writableExtra []string
-	extraMaxTurns := 0
+	var extraMaxTurns int
 	if req.ReadOnly {
 		safeExtra, extraMaxTurns, _ = filterSafeReadOnlyExtraArgs(b.options.ExtraArgs)
 	} else {

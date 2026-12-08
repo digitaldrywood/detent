@@ -15,6 +15,7 @@ import (
 )
 
 func TestDeletionContractRefusesEachActiveFamilyIndependently(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	cases := []struct {
 		name    string
@@ -116,6 +117,7 @@ func TestDeletionContractRefusesEachActiveFamilyIndependently(t *testing.T) {
 }
 
 func TestProjectIdleIgnoresConversationsAndRefusesTheirRunLease(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	conversation := func(status, lease string) string {
 		return `INSERT INTO conversations(organization_id,id,project_id,owner_principal_id,origin,visibility,status,execution_status,execution_lease_id) SELECT org,'conv_'||project,project,'first','user','shared','active',` + status + `,` + lease + ` FROM seed`

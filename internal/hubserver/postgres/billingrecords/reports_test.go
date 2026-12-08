@@ -31,7 +31,9 @@ import (
 )
 
 func TestPostgresReportsReadTypedWorkItemFacts(t *testing.T) {
+	t.Parallel()
 	t.Run("analytics landing excludes corrupt request pointers", func(t *testing.T) {
+		t.Parallel()
 		admin := pgstoretest.Template.Database(t)
 		repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 		for _, org := range []tracker.OrganizationID{"org_landing_first", "org_landing_second"} {
@@ -94,6 +96,7 @@ func TestPostgresReportsReadTypedWorkItemFacts(t *testing.T) {
 		}
 	})
 	t.Run("analytics residence seeks selected project history before residuals", func(t *testing.T) {
+		t.Parallel()
 		admin := pgstoretest.Template.Database(t)
 		repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 		base := time.Now().UTC().Truncate(time.Microsecond).Add(time.Hour)
@@ -150,6 +153,7 @@ func TestPostgresReportsReadTypedWorkItemFacts(t *testing.T) {
 		}
 	})
 	t.Run("analytics usage seeks both sources before visibility and override residuals", func(t *testing.T) {
+		t.Parallel()
 		admin := pgstoretest.Template.Database(t)
 		repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 		base := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
@@ -280,6 +284,7 @@ func TestPostgresReportsReadTypedWorkItemFacts(t *testing.T) {
 		}
 	})
 	t.Run("analytics attempts retain start keyset and bounded residuals", func(t *testing.T) {
+		t.Parallel()
 		admin := pgstoretest.Template.Database(t)
 		r, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 		base := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
@@ -487,6 +492,7 @@ func TestPostgresReportsReadTypedWorkItemFacts(t *testing.T) {
 		}
 	})
 	t.Run("running overlap retains the ten thousand duration clip", func(t *testing.T) {
+		t.Parallel()
 		admin := pgstoretest.Template.Database(t)
 		r, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 		const org tracker.OrganizationID = "org_activity_cap"
@@ -645,6 +651,7 @@ func TestPostgresReportsReadTypedWorkItemFacts(t *testing.T) {
 		}
 	})
 	t.Run("activity duration population ignores presentation limit and preserves completeness", func(t *testing.T) {
+		t.Parallel()
 		admin := pgstoretest.Template.Database(t)
 		r, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 		objects := pgstoretest.NewHistoryObjects()
@@ -812,6 +819,7 @@ func TestPostgresReportsReadTypedWorkItemFacts(t *testing.T) {
 		}
 	})
 	t.Run("activity durations use current overlap projection", func(t *testing.T) {
+		t.Parallel()
 		admin := pgstoretest.Template.Database(t)
 		r, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 		objects := pgstoretest.NewHistoryObjects()

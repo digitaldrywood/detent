@@ -17,7 +17,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/knowledge"
 	"github.com/digitaldrywood/detent/internal/operatortool"
-	"github.com/digitaldrywood/detent/internal/pathsafe"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -1348,10 +1347,6 @@ func formatTemplateValue(value any) string {
 	default:
 		return fmt.Sprint(v)
 	}
-}
-
-func promptWorkspaceRelativePath(workspacePath string, relativePath string) (string, error) {
-	return pathsafe.WorkspaceRelative(workspacePath, relativePath)
 }
 
 func ValidatorMaxInlineDiffBytes(cfg gate.ValidatorConfig) int {

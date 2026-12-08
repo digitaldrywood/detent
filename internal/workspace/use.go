@@ -27,7 +27,10 @@ type workspaceUseHold struct {
 type workspaceUseHoldKey struct{}
 
 func withWorkspaceUseHold(ctx context.Context, path string) (context.Context, func()) {
-	parent, _ := ctx.Value(workspaceUseHoldKey{}).(*workspaceUseHold)
+	var parent *workspaceUseHold
+	if existing, ok := ctx.Value(workspaceUseHoldKey{}).(*workspaceUseHold); ok {
+		parent = existing
+	}
 	hold := &workspaceUseHold{path: filepath.Clean(path), parent: parent}
 	return context.WithValue(ctx, workspaceUseHoldKey{}, hold), func() {
 		hold.released.Store(true)
@@ -39,7 +42,11 @@ func contextHoldsWorkspaceUse(ctx context.Context, path string) bool {
 		return false
 	}
 	target := filepath.Clean(path)
-	for hold, _ := ctx.Value(workspaceUseHoldKey{}).(*workspaceUseHold); hold != nil; hold = hold.parent {
+	hold, ok := ctx.Value(workspaceUseHoldKey{}).(*workspaceUseHold)
+	if !ok {
+		return false
+	}
+	for ; hold != nil; hold = hold.parent {
 		if !hold.released.Load() && hold.path == target {
 			return true
 		}
