@@ -50,6 +50,7 @@ exec sudo unshare -m bash -c '
   echo \$\$ > /mnt/cgroup2/sprite-system/detent-release-ci/detent-runner/cgroup.procs
   exec su -s /bin/bash sprite -c "
     set -euo pipefail
+    umask 0077
     export PATH=\"'"\$ORIG_PATH"'\"
     export PLAYWRIGHT_BROWSERS_PATH=/home/sprite/.cache/ms-playwright
     export GOCACHE=/home/sprite/.cache/detent-validate/go-build
