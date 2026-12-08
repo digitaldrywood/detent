@@ -1,7 +1,6 @@
 package executionrecords_test
 
 import (
-	"errors"
 	"fmt"
 	"testing"
 
@@ -33,13 +32,12 @@ func TestClaimPreviewDistinguishesProvenanceFromLinkedSources(t *testing.T) {
 		name      string
 		sourceKey string
 		linked    bool
-		wantError bool
 	}{
-		{"native", "", false, false},
-		{"import provenance", "github:external_example", false, false},
-		{"progress check", "progress-check:example", false, false},
-		{"missing linked source", "github:https://github.com/example-org/example-project/issues/4", false, true},
-		{"present linked source", "github:https://github.com/example-org/example-project/issues/5", true, false},
+		{"native", "", false},
+		{"import provenance", "github:external_example", false},
+		{"progress check", "progress-check:example", false},
+		{"cutover github url without linked source", "github:https://github.com/example-org/example-project/issues/4", false},
+		{"present linked source", "github:https://github.com/example-org/example-project/issues/5", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			id := tracker.NativeWorkItemID(fmt.Sprintf("wi_example_%d", index))
@@ -72,11 +70,7 @@ func TestClaimPreviewDistinguishesProvenanceFromLinkedSources(t *testing.T) {
 				if len(rows) != 1 {
 					t.Fatalf("claim preview rows=%d, want 1", len(rows))
 				}
-				if test.wantError {
-					if !errors.Is(rows[0].Err, corestore.ErrNotFound) {
-						t.Errorf("missing linked source error=%v, want not found", rows[0].Err)
-					}
-				} else if rows[0].Err != nil {
+				if rows[0].Err != nil {
 					t.Errorf("claim preview error=%v", rows[0].Err)
 				}
 				if got := rows[0].LinkedSource != nil; got != test.linked {

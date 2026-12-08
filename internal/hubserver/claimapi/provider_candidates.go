@@ -251,6 +251,11 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 			rows = recovered
 		}
 		plan, err := d.HydrateNativeClaimPlan(ctx, scope, claim, now, rows, descriptor)
+		if errors.Is(err, corestore.ErrNotFound) {
+			d.reportIncompletePreviewCandidate(ctx, scope, rows.Candidate, err)
+			plans[index] = hubrecords.NativeClaimPlan{}
+			continue
+		}
 		if errors.Is(err, ErrNoClaimableWork) {
 			plans[index] = hubrecords.NativeClaimPlan{}
 			continue

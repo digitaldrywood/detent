@@ -104,11 +104,24 @@ func seedClaimPreviewRevision(t *testing.T, f hubfixture.Native, issue tracker.N
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, err := eventstore.NewContent(f.Hub.Config.RunDetails).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{
+	content := eventstore.NewContent(f.Hub.Config.RunDetails)
+	version, err := content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{
 		OrganizationID: f.Project.OrganizationID, ProjectID: f.Project.ID, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: int64(issue.Revision),
 	}, raw)
 	if err != nil {
 		t.Fatal(err)
+	}
+	var linked *eventstore.LinkedSource
+	if issue.LinkedSource != nil {
+		source := eventstore.LinkedSource{OrganizationID: f.Project.OrganizationID, ProjectID: f.Project.ID, WorkItemID: issue.WorkItemID, URL: issue.LinkedSource.URL}
+		if issue.LinkedSource.Snapshot != nil {
+			ref, err := content.PrepareLinkedIssueSnapshot(t.Context(), f.Project.OrganizationID, *issue.LinkedSource.Snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			source.SnapshotObjectKey, source.SnapshotSHA256, source.SnapshotBytes, source.SnapshotContentBytes = ref.Key, ref.SHA256, ref.CompressedSize, ref.UncompressedSize
+		}
+		linked = &source
 	}
 	if err := f.Hub.Repository.WriteTenant(t.Context(), f.Project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
 		row, err := w.WorkItem(t.Context(), f.Project.ID, issue.WorkItemID)
@@ -118,8 +131,14 @@ func seedClaimPreviewRevision(t *testing.T, f hubfixture.Native, issue tracker.N
 		if _, err := w.UpdateWorkItem(t.Context(), row); err != nil {
 			return err
 		}
-		_, err = w.CreateCollaborationVersion(t.Context(), version)
-		return err
+		if _, err := w.CreateCollaborationVersion(t.Context(), version); err != nil {
+			return err
+		}
+		if linked != nil {
+			_, err = w.CreateLinkedSource(t.Context(), *linked)
+			return err
+		}
+		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
