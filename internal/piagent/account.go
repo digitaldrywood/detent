@@ -160,7 +160,9 @@ func readPiAuthFile(ctx context.Context, path, configuredProvider string) (runne
 
 func readBoundedFile(ctx context.Context, file *os.File, limit int) ([]byte, error) {
 	if deadline, ok := ctx.Deadline(); ok {
-		_ = file.SetReadDeadline(deadline)
+		if err := file.SetReadDeadline(deadline); err != nil && !errors.Is(err, os.ErrNoDeadline) {
+			return nil, err
+		}
 	}
 	var out []byte
 	buf := make([]byte, 4096)

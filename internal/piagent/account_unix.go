@@ -15,13 +15,11 @@ func openRegularAuthFile(path string) (*os.File, error) {
 	}
 	file := os.NewFile(uintptr(fd), path)
 	if file == nil {
-		_ = syscall.Close(fd)
-		return nil, errors.New("pi authentication observation unavailable")
+		return nil, errors.Join(errors.New("pi authentication observation unavailable"), syscall.Close(fd))
 	}
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		_ = file.Close()
-		return nil, errors.New("pi authentication observation unavailable")
+		return nil, errors.Join(errors.New("pi authentication observation unavailable"), file.Close())
 	}
 	return file, nil
 }
