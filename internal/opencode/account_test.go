@@ -21,6 +21,7 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 		wantBilling string
 		wantLabel   string
 		wantKnown   bool
+		wantAuth    bool
 	}{
 		{
 			name:        "unauthenticated empty array",
@@ -34,6 +35,7 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 			wantBilling: "subscription",
 			wantLabel:   "opencode@example.com",
 			wantKnown:   true,
+			wantAuth:    true,
 		},
 		{
 			name:        "authenticated api key object map",
@@ -41,6 +43,7 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 			wantBilling: "api_key",
 			wantLabel:   "acct-api",
 			wantKnown:   true,
+			wantAuth:    true,
 		},
 		{
 			name:        "two-provider map selects configured oauth provider without mixing api key entry",
@@ -49,6 +52,7 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 			wantBilling: "subscription",
 			wantLabel:   "opencode@example.com",
 			wantKnown:   true,
+			wantAuth:    true,
 		},
 		{
 			name:        "two-provider map selects configured api key provider without borrowing oauth label",
@@ -57,6 +61,7 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 			wantBilling: "api_key",
 			wantLabel:   "",
 			wantKnown:   true,
+			wantAuth:    true,
 		},
 		{
 			name:        "two-provider map with unset provider records deterministic ambiguous result",
@@ -64,6 +69,7 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 			wantBilling: "unknown",
 			wantLabel:   "",
 			wantKnown:   true,
+			wantAuth:    true,
 		},
 		{
 			name:        "two-provider map with unmatched configured provider treats backend as unauthenticated",
@@ -119,8 +125,8 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 			if !slices.Equal(gotArgs, wantArgs) {
 				t.Fatalf("CommandFactory args = %v, want %v", gotArgs, wantArgs)
 			}
-			if info.Billing != tt.wantBilling || info.AccountLabel != tt.wantLabel || info.AccountKnown != tt.wantKnown {
-				t.Fatalf("AccountInfo() = %+v, want billing=%q label=%q known=%t", info, tt.wantBilling, tt.wantLabel, tt.wantKnown)
+			if info.Billing != tt.wantBilling || info.AccountLabel != tt.wantLabel || info.AccountKnown != tt.wantKnown || info.Authenticated != tt.wantAuth {
+				t.Fatalf("AccountInfo() = %+v, want billing=%q label=%q known=%t auth=%t", info, tt.wantBilling, tt.wantLabel, tt.wantKnown, tt.wantAuth)
 			}
 		})
 	}

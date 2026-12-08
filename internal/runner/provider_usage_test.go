@@ -874,6 +874,90 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 			t.Fatalf("snapshot after stale cross-account account poll = %+v, want acct-b preserved", snap)
 		}
 	})
+
+	t.Run("rounded 100 percent with available status stays available while zero balance reports exhausted", func(t *testing.T) {
+		t.Parallel()
+		usage := &ProviderUsage{}
+		t1 := base
+		t2 := base.Add(2 * time.Minute)
+		t3 := base.Add(4 * time.Minute)
+		reset5h := base.Add(30 * time.Minute)
+		resetWeekly := base.Add(48 * time.Hour)
+		full := 100.0
+		half := 50.0
+		cfg := config.AgentBackend{ID: "antigravity", Kind: config.AgentBackendAntigravity}
+
+		if err := usage.PollProvider(t.Context(), cfg, capacityReadBackend{
+			account: "agy-home",
+			read: func(context.Context) (CapacityObservation, error) {
+				return CapacityObservation{
+					Billing: "subscription",
+					Status:  CapacityStatus{Available: true},
+					RateLimits: &telemetry.RateLimits{
+						Primary: &telemetry.RateLimitBucket{
+							WindowKind:  "five_hour",
+							PercentUsed: &full,
+							Status:      telemetry.RateLimitStatusAvailable,
+							ResetAt:     &reset5h,
+							ObservedAt:  &t1,
+						},
+						Secondary: &telemetry.RateLimitBucket{
+							WindowKind:  "weekly",
+							PercentUsed: &half,
+							Status:      telemetry.RateLimitStatusAvailable,
+							ResetAt:     &resetWeekly,
+							ObservedAt:  &t1,
+						},
+					},
+				}, nil
+			},
+		}, t1); err != nil {
+			t.Fatalf("small positive balance PollProvider() = %v", err)
+		}
+		snap := usage.Snapshot("antigravity")
+		if snap.Availability != "available" || !snap.ResetAt.IsZero() {
+			t.Fatalf("small positive balance snapshot = %+v, want available with empty ResetAt", snap)
+		}
+
+		usage.Observe("antigravity", &telemetry.RateLimits{
+			Secondary: &telemetry.RateLimitBucket{
+				WindowKind:  "weekly",
+				PercentUsed: &half,
+				Status:      telemetry.RateLimitStatusAvailable,
+				ResetAt:     &resetWeekly,
+				ObservedAt:  &t2,
+			},
+		})
+		snap = usage.Snapshot("antigravity")
+		if snap.Availability != "available" || !snap.ResetAt.IsZero() {
+			t.Fatalf("after weekly-only merge snapshot = %+v, want available preserved", snap)
+		}
+
+		if err := usage.PollProvider(t.Context(), cfg, capacityReadBackend{
+			account: "agy-home",
+			read: func(context.Context) (CapacityObservation, error) {
+				return CapacityObservation{
+					Billing: "subscription",
+					Status:  CapacityStatus{Available: false, Exhausted: true},
+					RateLimits: &telemetry.RateLimits{
+						Primary: &telemetry.RateLimitBucket{
+							WindowKind:  "five_hour",
+							PercentUsed: &full,
+							Status:      telemetry.RateLimitStatusExhausted,
+							ResetAt:     &reset5h,
+							ObservedAt:  &t3,
+						},
+					},
+				}, nil
+			},
+		}, t3); err != nil {
+			t.Fatalf("zero balance PollProvider() = %v", err)
+		}
+		snap = usage.Snapshot("antigravity")
+		if snap.Availability != "exhausted" || !snap.ResetAt.Equal(reset5h) {
+			t.Fatalf("zero balance snapshot = %+v, want exhausted with ResetAt=%v", snap, reset5h)
+		}
+	})
 }
 
 type pollCatalogCapacityBackend struct {

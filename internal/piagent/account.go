@@ -38,20 +38,20 @@ func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProc
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	probeCtx, cancel := context.WithTimeout(ctx, accountProbeTimeout)
+	defer cancel()
+
 	authPath, err := b.resolveAuthPath(process)
 	if err != nil {
 		return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, nil
 	}
-	info, authenticated, err := readPiAuthFile(authPath, b.options.Provider)
+	info, authenticated, err := readPiAuthFile(probeCtx, authPath, b.options.Provider)
 	if err != nil {
 		return runner.AgentAccountInfo{Billing: "unknown"}, err
 	}
 	if !authenticated {
 		return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, nil
 	}
-
-	probeCtx, cancel := context.WithTimeout(ctx, accountProbeTimeout)
-	defer cancel()
 
 	cmd := b.options.CommandFactory(probeCtx, []string{"--version"})
 	if cmd == nil {
@@ -130,23 +130,60 @@ func (e piAuthEntry) accountLabel() string {
 	return ""
 }
 
-func readPiAuthFile(path, configuredProvider string) (runner.AgentAccountInfo, bool, error) {
-	file, err := os.Open(path) // #nosec G304 -- path is resolved from Pi's configured agent directory or HOME.
+func readPiAuthFile(ctx context.Context, path, configuredProvider string) (runner.AgentAccountInfo, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return runner.AgentAccountInfo{Billing: "unknown"}, false, err
+	}
+	file, err := openRegularAuthFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, false, nil
 		}
 		return runner.AgentAccountInfo{Billing: "unknown"}, false, errors.New("pi authentication observation unavailable")
 	}
-	raw, readErr := io.ReadAll(io.LimitReader(file, authFileMaxBytes+1))
+	raw, readErr := readBoundedFile(ctx, file, authFileMaxBytes+1)
 	closeErr := file.Close()
-	if readErr != nil || closeErr != nil {
+	if readErr != nil {
+		if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+			return runner.AgentAccountInfo{Billing: "unknown"}, false, readErr
+		}
+		return runner.AgentAccountInfo{Billing: "unknown"}, false, errors.New("pi authentication observation unavailable")
+	}
+	if closeErr != nil {
 		return runner.AgentAccountInfo{Billing: "unknown"}, false, errors.New("pi authentication observation unavailable")
 	}
 	if len(raw) > authFileMaxBytes {
 		return runner.AgentAccountInfo{Billing: "unknown"}, false, errors.New("pi authentication observation invalid")
 	}
 	return parsePiAuthJSON(raw, configuredProvider)
+}
+
+func readBoundedFile(ctx context.Context, file *os.File, limit int) ([]byte, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = file.SetReadDeadline(deadline)
+	}
+	var out []byte
+	buf := make([]byte, 4096)
+	for len(out) < limit {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		toRead := min(len(buf), limit-len(out))
+		n, err := file.Read(buf[:toRead])
+		if n > 0 {
+			out = append(out, buf[:n]...)
+		}
+		if err == io.EOF {
+			return out, nil
+		}
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func parsePiAuthJSON(raw []byte, configuredProvider string) (runner.AgentAccountInfo, bool, error) {
@@ -180,17 +217,27 @@ func parsePiAuthJSON(raw []byte, configuredProvider string) (runner.AgentAccount
 			matched = append(matched, mapped[key])
 		}
 	}
-	if len(matched) != 1 {
+	var valid []piAuthEntry
+	for _, entry := range matched {
+		if entry.billingBasis() != "unknown" {
+			valid = append(valid, entry)
+		}
+	}
+	if len(valid) == 0 {
 		return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, false, nil
 	}
-	selected := matched[0]
-	billing := selected.billingBasis()
-	if billing == "unknown" {
-		return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, false, nil
+	if len(valid) > 1 {
+		return runner.AgentAccountInfo{
+			Billing:       "unknown",
+			AccountKnown:  true,
+			Authenticated: true,
+		}, true, nil
 	}
+	selected := valid[0]
 	return runner.AgentAccountInfo{
-		Billing:      billing,
-		AccountLabel: selected.accountLabel(),
-		AccountKnown: true,
+		Billing:       selected.billingBasis(),
+		AccountLabel:  selected.accountLabel(),
+		AccountKnown:  true,
+		Authenticated: true,
 	}, true, nil
 }

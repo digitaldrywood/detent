@@ -817,6 +817,93 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			t.Fatalf("newer file + older poll = %+v, state=%q, want exhausted with ResetAt=%v ObservedAt=%v", reports[0], reports[0].State(heartbeatAt), fileResetAt, newerFileAt)
 		}
 	})
+
+	t.Run("antigravity rounded 100 percent available stays available in heartbeat while zero balance reports exhausted", func(t *testing.T) {
+		t.Parallel()
+		heartbeatAt := time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC)
+		resetAt := heartbeatAt.Add(30 * time.Minute)
+		full := 100.0
+		half := 50.0
+		cfg := workflowconfig.AgentBackend{ID: "antigravity", Kind: workflowconfig.AgentBackendAntigravity}
+
+		availableUsage := &runner.ProviderUsage{}
+		if err := availableUsage.PollProvider(t.Context(), cfg, fakeAntigravityCapacityBackend{
+			read: func(context.Context) (runner.CapacityObservation, error) {
+				return runner.CapacityObservation{
+					Billing: "subscription",
+					Status:  runner.CapacityStatus{Available: true},
+					RateLimits: &telemetry.RateLimits{
+						Primary: &telemetry.RateLimitBucket{
+							WindowKind:  "five_hour",
+							PercentUsed: &full,
+							Status:      telemetry.RateLimitStatusAvailable,
+							ResetAt:     &resetAt,
+							ObservedAt:  &heartbeatAt,
+						},
+						Secondary: &telemetry.RateLimitBucket{
+							WindowKind:  "weekly",
+							PercentUsed: &half,
+							Status:      telemetry.RateLimitStatusAvailable,
+							ObservedAt:  &heartbeatAt,
+						},
+					},
+				}, nil
+			},
+		}, heartbeatAt); err != nil {
+			t.Fatal(err)
+		}
+
+		availableReports := withProviderUsageAt([]providercapacity.Report{{
+			Provider:     "antigravity",
+			Backend:      "antigravity",
+			AccountAlias: "runner-alias",
+			Models:       []string{"provider_default"},
+			Availability: "unknown",
+			ObservedAt:   heartbeatAt,
+		}}, []*runner.ProviderUsage{availableUsage}, heartbeatAt)
+		if err := providercapacity.Validate(availableReports); err != nil {
+			t.Fatalf("Validate(available) = %v", err)
+		}
+		if availableReports[0].Availability != "available" || !availableReports[0].ResetAt.IsZero() || availableReports[0].State(heartbeatAt) != "available" {
+			t.Fatalf("small positive balance heartbeat report = %+v, want available with cleared ResetAt", availableReports[0])
+		}
+
+		exhaustedUsage := &runner.ProviderUsage{}
+		if err := exhaustedUsage.PollProvider(t.Context(), cfg, fakeAntigravityCapacityBackend{
+			read: func(context.Context) (runner.CapacityObservation, error) {
+				return runner.CapacityObservation{
+					Billing: "subscription",
+					Status:  runner.CapacityStatus{Available: false, Exhausted: true},
+					RateLimits: &telemetry.RateLimits{
+						Primary: &telemetry.RateLimitBucket{
+							WindowKind:  "five_hour",
+							PercentUsed: &full,
+							Status:      telemetry.RateLimitStatusExhausted,
+							ResetAt:     &resetAt,
+							ObservedAt:  &heartbeatAt,
+						},
+					},
+				}, nil
+			},
+		}, heartbeatAt); err != nil {
+			t.Fatal(err)
+		}
+
+		exhaustedReports := withProviderUsageAt([]providercapacity.Report{{
+			Provider:     "antigravity",
+			Backend:      "antigravity",
+			AccountAlias: "runner-alias",
+			Models:       []string{"provider_default"},
+			Availability: "unknown",
+			ObservedAt:   heartbeatAt,
+		}}, []*runner.ProviderUsage{exhaustedUsage}, heartbeatAt)
+		if err := providercapacity.Validate(exhaustedReports); err != nil {
+			t.Fatalf("Validate(exhausted) = %v", err)
+		}
+		if exhaustedReports[0].Availability != "exhausted" || !exhaustedReports[0].ResetAt.Equal(resetAt) || exhaustedReports[0].State(heartbeatAt) != "exhausted" {
+			t.Fatalf("zero balance heartbeat report = %+v, want exhausted with ResetAt=%v", exhaustedReports[0], resetAt)
+		}
+	})
 }
 
 type fakeAntigravityCapacityBackend struct {

@@ -28,6 +28,7 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 		wantBilling string
 		wantLabel   string
 		wantKnown   bool
+		wantAuth    bool
 	}{
 		{
 			name:        "missing auth file is unauthenticated without invoking CLI",
@@ -46,6 +47,7 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 			wantBilling: "subscription",
 			wantLabel:   "pi@example.com",
 			wantKnown:   true,
+			wantAuth:    true,
 		},
 		{
 			name:        "two-provider auth selects configured api_key provider without borrowing oauth label",
@@ -56,14 +58,17 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 			wantBilling: "api_key",
 			wantLabel:   "",
 			wantKnown:   true,
+			wantAuth:    true,
 		},
 		{
-			name:        "two-provider auth with unset provider is ambiguous and skips CLI",
+			name:        "two-provider auth with unset provider probes CLI and records ambiguous unknown observation",
 			authJSON:    `{"openai":{"type":"api_key","key":"sk-test"},"anthropic":{"type":"oauth","access":"tok","email":"pi@example.com"}}`,
-			wantRunCmd:  false,
+			script:      `printf 'pi 1.0.0\n'`,
+			wantRunCmd:  true,
 			wantBilling: "unknown",
 			wantLabel:   "",
 			wantKnown:   true,
+			wantAuth:    true,
 		},
 		{
 			name:        "unmatched configured provider is unauthenticated",
@@ -138,8 +143,8 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 			if tt.wantRunCmd && !slices.Equal(gotArgs, []string{"--version"}) {
 				t.Fatalf("CommandFactory args = %v, want [--version]", gotArgs)
 			}
-			if info.Billing != tt.wantBilling || info.AccountLabel != tt.wantLabel || info.AccountKnown != tt.wantKnown {
-				t.Fatalf("AccountInfo() = %+v, want billing=%q label=%q known=%t", info, tt.wantBilling, tt.wantLabel, tt.wantKnown)
+			if info.Billing != tt.wantBilling || info.AccountLabel != tt.wantLabel || info.AccountKnown != tt.wantKnown || info.Authenticated != tt.wantAuth {
+				t.Fatalf("AccountInfo() = %+v, want billing=%q label=%q known=%t auth=%t", info, tt.wantBilling, tt.wantLabel, tt.wantKnown, tt.wantAuth)
 			}
 			usage := &runner.ProviderUsage{}
 			obsAt := time.Date(2026, time.December, 7, 19, 0, 0, 0, time.UTC)
@@ -148,12 +153,20 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 				t.Fatalf("PollProvider() err = %v, wantErr = %v", pollErr, tt.wantErr)
 			}
 			snap := usage.Snapshot("pi")
-			if !tt.wantErr && tt.wantBilling != "unknown" {
+			if !tt.wantErr && tt.wantAuth {
 				if snap.Availability != "unknown" || !snap.StatusObservedAt.Equal(obsAt) || snap.Billing != tt.wantBilling || snap.AccountLabel != tt.wantLabel {
-					t.Fatalf("PollProvider() snapshot = %+v, want unknown availability at %v with billing=%q label=%q", snap, obsAt, tt.wantBilling, tt.wantLabel)
+					t.Fatalf("startup PollProvider() snapshot = %+v, want unknown availability at %v with billing=%q label=%q", snap, obsAt, tt.wantBilling, tt.wantLabel)
 				}
-			} else if !tt.wantErr && snap.Availability != "" {
-				t.Fatalf("unauthenticated PollProvider() snapshot = %+v, want empty availability", snap)
+				refreshAt := obsAt.Add(time.Hour)
+				if err := usage.PollProvider(t.Context(), config.AgentBackend{ID: "pi", Kind: config.AgentBackendPiAgent, Provider: tt.provider}, backend, refreshAt); err != nil {
+					t.Fatalf("hourly PollProvider() err = %v", err)
+				}
+				snap = usage.Snapshot("pi")
+				if snap.Availability != "unknown" || !snap.StatusObservedAt.Equal(refreshAt) || snap.Billing != tt.wantBilling || snap.AccountLabel != tt.wantLabel {
+					t.Fatalf("hourly PollProvider() snapshot = %+v, want unknown availability at %v with billing=%q label=%q", snap, refreshAt, tt.wantBilling, tt.wantLabel)
+				}
+			} else if !tt.wantErr && (snap.Availability != "" || !snap.StatusObservedAt.IsZero()) {
+				t.Fatalf("unauthenticated PollProvider() snapshot = %+v, want empty availability and zero observed timestamp", snap)
 			}
 		})
 	}
