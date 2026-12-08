@@ -483,8 +483,9 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	if failure == "" {
 		logs = t.Output()
 	}
-	clockNow := h.Clock().UTC()
-	dependencies := orchestrator.Dependencies{Connector: h.Connector, Scheduling: h.Scheduler, Runner: runBackend, Now: func() time.Time { return clockNow }, Logger: slog.New(slog.NewTextHandler(logs, nil))}
+	var clockNow atomic.Int64
+	clockNow.Store(h.Clock().UTC().UnixNano())
+	dependencies := orchestrator.Dependencies{Connector: h.Connector, Scheduling: h.Scheduler, Runner: runBackend, Now: func() time.Time { return time.Unix(0, clockNow.Load()).UTC() }, Logger: slog.New(slog.NewTextHandler(logs, nil))}
 	released := make(chan error, 1)
 	releaseScheduler := newNativePlanReleaseScheduler(h.Scheduler, nil)
 	if failure == "workspace" {
@@ -686,7 +687,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		}
 		return nil
 	})
-	releaseScheduler.NotifyAndWaitFetch(t, orch)
+	releaseScheduler.NotifyAndWaitFetch(t, orch, &clockNow, orchCfg.PollInterval)
 	changes := h.Changes(t, issue.ID)
 	if failure == "workspace" {
 		current, err := h.Admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
@@ -1054,22 +1055,30 @@ type nativePlanRunObservation struct {
 
 type nativePlanReleaseScheduler struct {
 	*Scheduler
-	released   chan<- error
-	wake       chan struct{}
-	fetchCount atomic.Int64
+	released chan<- error
+	wake     chan struct{}
+
+	mu          sync.Mutex
+	fetchResult chan error
 }
 
 func newNativePlanReleaseScheduler(scheduler *Scheduler, released chan<- error) *nativePlanReleaseScheduler {
 	return &nativePlanReleaseScheduler{
 		Scheduler: scheduler,
 		released:  released,
-		wake:      make(chan struct{}, 1),
+		wake:      make(chan struct{}),
 	}
 }
 
 func (s *nativePlanReleaseScheduler) FetchCandidateIssues(ctx context.Context, request orchestrator.SchedulingRequest) ([]connector.Issue, error) {
 	issues, err := s.Scheduler.FetchCandidateIssues(ctx, request)
-	s.fetchCount.Add(1)
+	s.mu.Lock()
+	ch := s.fetchResult
+	s.fetchResult = nil
+	s.mu.Unlock()
+	if ch != nil {
+		ch <- err
+	}
 	return issues, err
 }
 
@@ -1088,27 +1097,48 @@ func (s *nativePlanReleaseScheduler) WaitCandidateChanges(ctx context.Context, _
 	}
 }
 
-func (s *nativePlanReleaseScheduler) NotifyAndWaitFetch(t *testing.T, orch *orchestrator.Orchestrator) {
+func (s *nativePlanReleaseScheduler) NotifyAndWaitFetch(t *testing.T, orch *orchestrator.Orchestrator, clockNow *atomic.Int64, pollInterval time.Duration) {
 	t.Helper()
-	before := s.fetchCount.Load()
+	resultCh := make(chan error, 1)
+	s.mu.Lock()
+	s.fetchResult = resultCh
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if s.fetchResult == resultCh {
+			s.fetchResult = nil
+		}
+		s.mu.Unlock()
+	}()
+
+	nextAt := time.Unix(0, clockNow.Add(int64(time.Second))).UTC()
+	wantNextRefresh := nextAt.Add(pollInterval)
+	waitCtx := testenv.WaitContext(t, t.Context())
 	select {
 	case s.wake <- struct{}{}:
-	default:
+	case <-waitCtx.Done():
+		t.Fatal("candidate change waiter did not accept notification")
 	}
+	select {
+	case err := <-resultCh:
+		if err != nil {
+			t.Fatalf("FetchCandidateIssues after candidate notification: %v", err)
+		}
+	case <-waitCtx.Done():
+		t.Fatal("candidate fetch did not run after notification")
+	}
+	var state orchestrator.State
 	testenv.WaitUntil(t, t.Context(), func() error {
-		if s.fetchCount.Load() > before {
-			return nil
+		var err error
+		state, err = orch.State(t.Context())
+		if err != nil {
+			return err
 		}
-		select {
-		case s.wake <- struct{}{}:
-		default:
+		if state.NextRefreshAt.Before(wantNextRefresh) {
+			return fmt.Errorf("waiting for post-fetch tick to publish: next_refresh_at=%s want>=%s", state.NextRefreshAt, wantNextRefresh)
 		}
-		return errors.New("waiting for candidate fetch after notification")
+		return nil
 	})
-	state, err := orch.State(t.Context())
-	if err != nil {
-		t.Fatalf("read orchestrator state after candidate notification: %v", err)
-	}
 	if len(state.Running) != 0 {
 		t.Fatalf("candidate notification unexpectedly redispatched work: running=%+v", state.Running)
 	}
