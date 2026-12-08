@@ -331,3 +331,92 @@ ORDER BY e.project_id,e.work_item_id,e.sequence LIMIT $5`
 		t.Fatalf("reworkCount=%d emptyCount=%d, want 10 and 10", reworkCount, emptyCount)
 	}
 }
+
+func TestCostSourcesReportAttemptCoveringPlanGuard(t *testing.T) {
+	t.Parallel()
+	admin := pgstoretest.Template.Database(t)
+	ctx := t.Context()
+	org := tracker.OrganizationID("org_cost_cov")
+	project := tracker.ProjectID("prj_cost_cov")
+	now := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+
+	if _, err := admin.ExecContext(ctx, `INSERT INTO organizations(organization_id,name,local,created_at) VALUES($1,'Example Cost Cov',false,$2)`, org, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `INSERT INTO projects(organization_id,id,name,profile) VALUES($1,$2,'Example Project','native')`, org, project); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `INSERT INTO cost_sources(organization_id,source_key,project_id,provider,provider_account,resource_id,bucket,metric,period_start,period_end,revision,attribution_hash,payload_hash,amount_micros,currency,voided)
+		SELECT $1,'src_'||n,$2,'openai','acct','att_'||(n%400),'runner_api','cost',$3,$4,1,'attr_'||n,'pay_'||n,1000,'USD',false
+		FROM generate_series(1,2000) n`, org, project, now.Format(time.RFC3339), now.Add(time.Hour).Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE cost_sources`); err != nil {
+		t.Fatal(err)
+	}
+
+	var oldIndexCount int
+	if err := admin.QueryRowContext(ctx, `SELECT count(*) FROM pg_indexes WHERE tablename='cost_sources' AND indexname='cost_sources_report_attempt_idx'`).Scan(&oldIndexCount); err != nil {
+		t.Fatal(err)
+	}
+	if oldIndexCount != 0 {
+		t.Fatalf("expected superseded cost_sources_report_attempt_idx to be dropped, found %d", oldIndexCount)
+	}
+
+	tx, err := admin.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SET LOCAL ROLE detent_runtime_v2`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('detent.organization_id', $1, true)`, string(org)); err != nil {
+		t.Fatal(err)
+	}
+
+	var raw string
+	if err := tx.QueryRowContext(ctx, `EXPLAIN (FORMAT JSON)
+		SELECT c.source_key,c.project_id,c.revision
+		FROM cost_sources c
+		WHERE c.organization_id=$1 AND c.resource_id=$2 AND c.bucket='runner_api'
+		ORDER BY c.source_key LIMIT 1000`, string(org), "att_42").Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var plans []struct {
+		Plan map[string]any `json:"Plan"`
+	}
+	if err := json.Unmarshal([]byte(raw), &plans); err != nil {
+		t.Fatal(err)
+	}
+	var foundIndexOnly bool
+	var walk func(map[string]any)
+	walk = func(node map[string]any) {
+		nodeType, _ := node["Node Type"].(string)
+		if nodeType == "Sort" {
+			t.Fatalf("unexpected Sort node in cost_sources plan:\n%s", raw)
+		}
+		if node["Relation Name"] == "cost_sources" {
+			indexName, _ := node["Index Name"].(string)
+			if nodeType == "Seq Scan" {
+				t.Fatalf("unexpected Seq Scan on cost_sources:\n%s", raw)
+			}
+			if indexName == "cost_sources_report_attempt_cov_idx" && nodeType == "Index Only Scan" {
+				foundIndexOnly = true
+			}
+		}
+		if children, ok := node["Plans"].([]any); ok {
+			for _, child := range children {
+				if m, ok := child.(map[string]any); ok {
+					walk(m)
+				}
+			}
+		}
+	}
+	for _, p := range plans {
+		walk(p.Plan)
+	}
+	if !foundIndexOnly || !strings.Contains(raw, "cost_sources_report_attempt_cov_idx") {
+		t.Fatalf("expected Index Only Scan on cost_sources_report_attempt_cov_idx:\n%s", raw)
+	}
+}
