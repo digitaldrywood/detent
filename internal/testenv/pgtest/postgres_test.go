@@ -1339,16 +1339,34 @@ func TestPooledTemplateReusesAndResetsDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		if err := cleanup3(ctx); err != nil {
-			t.Error(err)
-		}
-	}()
 	var name3 string
 	if err := db3.QueryRowContext(ctx, `SELECT current_database()`).Scan(&name3); err != nil {
 		t.Fatal(err)
 	}
 	if name3 == name2 {
 		t.Fatalf("schema-mutated database %q was reused instead of dropped", name3)
+	}
+	if _, err := db3.ExecContext(ctx, `GRANT SELECT ON TABLE items TO PUBLIC`); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup3(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	db4, cleanup4, err := p.clone(ctx, func(context.Context, *sql.DB) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := cleanup4(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	var name4 string
+	if err := db4.QueryRowContext(ctx, `SELECT current_database()`).Scan(&name4); err != nil {
+		t.Fatal(err)
+	}
+	if name4 == name3 {
+		t.Fatalf("ACL-mutated database %q was reused instead of dropped", name4)
 	}
 }

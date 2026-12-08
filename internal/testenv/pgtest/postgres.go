@@ -73,6 +73,10 @@ type schemaFingerprint struct {
 	forceRLS    int
 	policies    int
 	procs       int
+	classACLs   string
+	procACLs    string
+	schemaACLs  string
+	databaseACL string
 }
 
 func readSchemaFingerprint(ctx context.Context, db *sql.DB) (schemaFingerprint, error) {
@@ -85,7 +89,13 @@ func readSchemaFingerprint(ctx context.Context, db *sql.DB) (schemaFingerprint, 
 		(SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relrowsecurity AND n.nspname NOT IN ('pg_catalog', 'information_schema')),
 		(SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relforcerowsecurity AND n.nspname NOT IN ('pg_catalog', 'information_schema')),
 		(SELECT count(*) FROM pg_policy),
-		(SELECT count(*) FROM pg_proc pr JOIN pg_namespace n ON n.oid = pr.pronamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema'))`).Scan(&fp.classes, &fp.attributes, &fp.constraints, &fp.triggers, &fp.rls, &fp.forceRLS, &fp.policies, &fp.procs)
+		(SELECT count(*) FROM pg_proc pr JOIN pg_namespace n ON n.oid = pr.pronamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')),
+		COALESCE((SELECT md5(string_agg(n.nspname || ':' || c.relname || ':' || c.relowner::text || ':' || COALESCE(c.relacl::text, ''), E'\n' ORDER BY n.nspname, c.relname)) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'), ''),
+		COALESCE((SELECT md5(string_agg(n.nspname || ':' || pr.proname || ':' || oidvectortypes(pr.proargtypes) || ':' || pr.proowner::text || ':' || COALESCE(pr.proacl::text, ''), E'\n' ORDER BY n.nspname, pr.proname, oidvectortypes(pr.proargtypes))) FROM pg_proc pr JOIN pg_namespace n ON n.oid = pr.pronamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'), ''),
+		COALESCE((SELECT md5(string_agg(n.nspname || ':' || n.nspowner::text || ':' || COALESCE(n.nspacl::text, ''), E'\n' ORDER BY n.nspname)) FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'), ''),
+		(SELECT d.datdba::text || ':' || COALESCE(d.datacl::text, '') FROM pg_database d WHERE d.datname = current_database())`).Scan(
+		&fp.classes, &fp.attributes, &fp.constraints, &fp.triggers, &fp.rls, &fp.forceRLS, &fp.policies, &fp.procs,
+		&fp.classACLs, &fp.procACLs, &fp.schemaACLs, &fp.databaseACL)
 	return fp, err
 }
 
