@@ -197,8 +197,11 @@ func validateWorkItemRecordCreateInput(ctx context.Context, scope hubscope.Nativ
 	if request.ScheduledFailure != nil || request.ScheduledValidation != nil {
 		return hubapi.NativeWorkItemStorageUnavailable()
 	}
-	if len(request.ChallengeToken) > 128 || len(request.NotDuplicateOf) > 5 || (request.ChallengeToken == "") != (len(request.NotDuplicateOf) == 0) {
-		return hubapi.NativePublicInvalid("Supply a duplicate challenge token and one to five issue numbers together")
+	if len(request.ChallengeToken) > 128 || len(request.NotDuplicateOf) > 5 || len(request.RelatedTo) > 5 {
+		return hubapi.NativePublicInvalid("Duplicate challenge confirmation accepts a token and up to five issue numbers per list")
+	}
+	if request.ChallengeToken == "" && (len(request.NotDuplicateOf) > 0 || len(request.RelatedTo) > 0) {
+		return hubapi.NativePublicInvalid("Supply a duplicate challenge token with not_duplicate_of or related_to")
 	}
 	if request.ChallengeToken != "" && (request.GitHubIssueURL != "" || request.Provenance != nil) {
 		return hubapi.NativePublicInvalid("Duplicate confirmation requires an unlinked native issue")
