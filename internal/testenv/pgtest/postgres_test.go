@@ -479,6 +479,7 @@ func TestBinaryStderrFloodAndCleanup(t *testing.T) {
 		{name: "expired deadline", expired: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ctx, finish := testContext(t)
 			defer finish()
 			p := NewTemplate(migrateFixture)

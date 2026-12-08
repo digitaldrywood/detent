@@ -57,6 +57,9 @@ func TestClassifyLandingPush(t *testing.T) {
 
 func TestLandingIncorporationRejectsForgedObjects(t *testing.T) {
 	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping Git subprocess integration test in -short mode")
+	}
 	source := gitfixture.SourceRepo(t)
 	base := strings.TrimSpace(gitfixture.Git(t, source, "rev-parse", "HEAD"))
 	gitfixture.Git(t, source, "checkout", "-b", "feature")
@@ -204,6 +207,9 @@ func TestLandingRemovalFailure(t *testing.T) {
 
 func testLandingRemovalFailure(t *testing.T, modes []string) {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping Git subprocess integration test in -short mode")
+	}
 	for _, mode := range modes {
 		t.Run(mode, func(t *testing.T) {
 			source := gitfixture.SourceRepo(t)
