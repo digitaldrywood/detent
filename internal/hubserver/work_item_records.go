@@ -1,6 +1,7 @@
 package hubserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
@@ -538,7 +540,38 @@ func (s *Service) planWorkItemRecord(ctx context.Context, scope hubscope.NativeS
 }
 
 func (s *Service) prepareWorkItemField(ctx context.Context, organization tracker.OrganizationID, raw []byte) (string, error) {
-	ref, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: organization}, raw)
+	store := s.RunDetailStore()
+	if publisher := resolveDetailReferencePublisher(store); publisher != nil {
+		var value json.RawMessage
+		if json.Unmarshal(raw, &value) != nil {
+			return "", eventstore.ErrInvalidRecord
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return "", fmt.Errorf("encode history payload: %w", eventstore.ErrInvalidRecord)
+		}
+		expected, _, err := attachment.PrepareArchive(string(organization), 1, bytes.NewReader(encoded))
+		if err != nil {
+			return "", err
+		}
+		scoped, err := attachment.ScopedArchiveReference(string(organization), expected, hubapi.NewID("blob"))
+		if err != nil {
+			return "", err
+		}
+		writeErr := publisher.PublishContentReference(ctx, string(organization), scoped, encoded)
+		verified, readErr := store.ReadDetail(ctx, string(organization), scoped)
+		if readErr != nil {
+			if writeErr != nil {
+				return "", fmt.Errorf("store history payload: %w", errors.Join(writeErr, readErr))
+			}
+			return "", fmt.Errorf("verify history payload: %w", readErr)
+		}
+		if !bytes.Equal(verified, encoded) {
+			return "", artifact.ErrIntegrity
+		}
+		return scoped.Key, nil
+	}
+	ref, err := eventstore.NewContent(store).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: organization}, raw)
 	return ref.PayloadObjectKey, err
 }
 
