@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/activitystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -196,12 +197,12 @@ func (s *session) ActivitySnapshot(ctx context.Context, filter activitystore.Fil
 		known[a.ID] = i
 	}
 	if len(attemptIssueIDs) > 0 {
-		rows, err = s.db.Query(ctx, `SELECT a.id,a.issue_id,coalesce(r.runner_id,''),l.session_id,coalesce(pr.requirement_role,''),a.status,a.started_at,CASE WHEN a.status='running' THEN least(coalesce(l.released_at,l.expires_at),l.expires_at) ELSE a.updated_at END,a.status='running' AND l.released_at IS NULL AND l.renewed_at<=$3 AND l.expires_at>$3,coalesce(f.role,''),coalesce(f.duration_seconds,0),a.status<>'running' AND coalesce(f.phase_timing_status,'')='complete'
+		rows, err = s.db.Query(ctx, `SELECT a.id,a.issue_id,coalesce(r.runner_id,''),l.session_id,coalesce(pr.requirement_role,''),a.status,a.started_at,CASE WHEN a.status='running' THEN least(coalesce(l.released_at,l.expires_at),l.expires_at) ELSE a.updated_at END,a.status='running' AND l.released_at IS NULL AND l.renewed_at<=$3 AND l.expires_at>$3,coalesce(f.role,''),coalesce(f.duration_seconds,0),a.status<>'running' AND coalesce(f.phase_timing_status,'')='complete',coalesce(f.runtime_phase,''),f.phase_started_at,coalesce(f.phases_dropped,0),coalesce(f.phase_timing_live,'')
  FROM (SELECT id FROM unnest($2::bigint[]) AS items(id) LIMIT $5)i
  CROSS JOIN LATERAL(SELECT organization_id,id,issue_id,lease_id,status,started_at,updated_at,fencing_token FROM native_attempts a WHERE a.organization_id=$1 AND a.issue_id=i.id ORDER BY a.fencing_token DESC LIMIT $4)a
  JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id LEFT JOIN runner_lease_assignments r ON r.organization_id=a.organization_id AND r.lease_id=a.lease_id LEFT JOIN provider_reservations pr ON pr.organization_id=a.organization_id AND pr.lease_id=a.lease_id
- LEFT JOIN LATERAL (SELECT latest_event_id FROM report_attempt_facts af WHERE af.organization_id=$1 AND af.attempt_id=a.id AND a.status<>'running' LIMIT 1) af ON true
- LEFT JOIN LATERAL (SELECT f.role,f.duration_seconds,f.phase_timing_status FROM report_event_facts f JOIN collaboration_events e ON e.organization_id=f.organization_id AND e.id=f.event_id WHERE f.organization_id=$1 AND f.event_id=af.latest_event_id AND e.recorded_at<=$3 LIMIT 1) f ON true
+ LEFT JOIN LATERAL (SELECT latest_event_id FROM report_attempt_facts af WHERE af.organization_id=$1 AND af.attempt_id=a.id LIMIT 1) af ON true
+ LEFT JOIN LATERAL (SELECT f.role,f.duration_seconds,f.phase_timing_status,f.runtime_phase,f.phase_started_at,f.phases_dropped,f.phase_timing_live FROM report_event_facts f JOIN collaboration_events e ON e.organization_id=f.organization_id AND e.id=f.event_id WHERE f.organization_id=$1 AND f.event_id=af.latest_event_id AND e.recorded_at<=$3 LIMIT 1) f ON true
  ORDER BY i.id,a.fencing_token DESC`, s.organization, attemptIssueIDs, filter.Now, activitystore.HistoryLimit+1, len(attemptIssueIDs))
 		if err != nil {
 			return out, mapError(ctx, err)
@@ -209,9 +210,13 @@ func (s *session) ActivitySnapshot(ctx context.Context, filter activitystore.Fil
 		attemptCount := map[int64]int{}
 		for rows.Next() {
 			var a activitystore.Attempt
-			if err := rows.Scan(&a.ID, &a.IssueID, &a.RunnerID, &a.SessionID, &a.Role, &a.Status, &a.StartedAt, &a.FinishedAt, &a.Live, &a.DurationRole, &a.DurationSeconds, &a.DurationComplete); err != nil {
+			var phaseStarted pgtype.Timestamptz
+			if err := rows.Scan(&a.ID, &a.IssueID, &a.RunnerID, &a.SessionID, &a.Role, &a.Status, &a.StartedAt, &a.FinishedAt, &a.Live, &a.DurationRole, &a.DurationSeconds, &a.DurationComplete, &a.RuntimePhase, &phaseStarted, &a.PhasesDropped, &a.LiveTimingStatus); err != nil {
 				rows.Close()
 				return out, mapError(ctx, err)
+			}
+			if phaseStarted.Valid {
+				a.PhaseStartedAt = phaseStarted.Time.UTC()
 			}
 			attemptCount[a.IssueID]++
 			if attemptCount[a.IssueID] > activitystore.HistoryLimit {
@@ -249,8 +254,8 @@ func (s *session) ActivitySnapshot(ctx context.Context, filter activitystore.Fil
 			}
 			return 1
 		}
-		aNeedsObject := activitystore.AttemptNeedsObject(a, issueWindows[a.IssueID], overlapsByAttempt[a.ID])
-		bNeedsObject := activitystore.AttemptNeedsObject(b, issueWindows[b.IssueID], overlapsByAttempt[b.ID])
+		aNeedsObject := activitystore.AttemptNeedsObject(a, issueWindows[a.IssueID], overlapsByAttempt[a.ID], filter.Now)
+		bNeedsObject := activitystore.AttemptNeedsObject(b, issueWindows[b.IssueID], overlapsByAttempt[b.ID], filter.Now)
 		if aNeedsObject != bNeedsObject {
 			if aNeedsObject {
 				return -1
@@ -262,7 +267,7 @@ func (s *session) ActivitySnapshot(ctx context.Context, filter activitystore.Fil
 	attemptIDs := []string{}
 	for i := range out.Attempts {
 		a := &out.Attempts[i]
-		if len(attemptIDs) >= activitystore.ObjectLimit || !activitystore.AttemptNeedsObject(*a, issueWindows[a.IssueID], overlapsByAttempt[a.ID]) {
+		if len(attemptIDs) >= activitystore.ObjectLimit || !activitystore.AttemptNeedsObject(*a, issueWindows[a.IssueID], overlapsByAttempt[a.ID], filter.Now) {
 			a.SkippedForObjectBudget = true
 			continue
 		}
@@ -404,7 +409,7 @@ func (s *session) activityAttempts(ctx context.Context, f activitystore.Filter, 
 		if preserveOrder {
 			query = `SELECT a.id,a.issue_id,i.project_id,i.native_id,i.number,i.title,coalesce(r.runner_id,''),l.session_id,coalesce(pr.requirement_role,''),a.status,a.started_at,
  a.updated_at AS finished_at,false,
- coalesce(f.role,''),coalesce(f.duration_seconds,0),coalesce(f.phase_timing_status,'')='complete'
+ coalesce(f.role,''),coalesce(f.duration_seconds,0),coalesce(f.phase_timing_status,'')='complete',coalesce(f.runtime_phase,''),f.phase_started_at,coalesce(f.phases_dropped,0),coalesce(f.phase_timing_live,'')
  FROM (SELECT id FROM unnest($2::text[]) WITH ORDINALITY AS wanted(id,ord) ORDER BY ord LIMIT $7) selected
  CROSS JOIN LATERAL (SELECT id,issue_id,lease_id,status,started_at,updated_at FROM native_attempts a WHERE a.organization_id=$1 AND a.id=selected.id LIMIT 1) a
  CROSS JOIN LATERAL (SELECT project_id,native_id,number,title,archived,actor_principal_id FROM issues i WHERE i.organization_id=$1 AND i.id=a.issue_id LIMIT 1) i
@@ -412,7 +417,7 @@ func (s *session) activityAttempts(ctx context.Context, f activitystore.Filter, 
  LEFT JOIN LATERAL (SELECT r.runner_id FROM runner_lease_assignments r WHERE r.organization_id=$1 AND r.lease_id=a.lease_id LIMIT 1) r ON true
  LEFT JOIN LATERAL (SELECT pr.requirement_role FROM provider_reservations pr WHERE pr.organization_id=$1 AND pr.lease_id=a.lease_id LIMIT 1) pr ON true
  LEFT JOIN LATERAL (SELECT latest_event_id FROM report_attempt_facts af WHERE af.organization_id=$1 AND af.attempt_id=a.id LIMIT 1) af ON true
- LEFT JOIN LATERAL (SELECT f.role,f.duration_seconds,f.phase_timing_status FROM report_event_facts f JOIN collaboration_events e ON e.organization_id=f.organization_id AND e.id=f.event_id WHERE f.organization_id=$1 AND f.event_id=af.latest_event_id AND e.recorded_at<=$4 LIMIT 1) f ON true
+ LEFT JOIN LATERAL (SELECT f.role,f.duration_seconds,f.phase_timing_status,f.runtime_phase,f.phase_started_at,f.phases_dropped,f.phase_timing_live FROM report_event_facts f JOIN collaboration_events e ON e.organization_id=f.organization_id AND e.id=f.event_id WHERE f.organization_id=$1 AND f.event_id=af.latest_event_id AND e.recorded_at<=$4 LIMIT 1) f ON true
  WHERE i.project_id=ANY($3) AND NOT i.archived AND ($5='' OR i.actor_principal_id=$5) AND ($6='' OR r.runner_id=$6)
  LIMIT $8`
 			args = []any{s.organization, candidateIDs, projects, f.Now, f.Principal, f.RunnerID, len(candidateIDs), maxRows + 1}
@@ -426,11 +431,13 @@ func (s *session) activityAttempts(ctx context.Context, f activitystore.Filter, 
 ) SELECT a.id,a.issue_id,a.project_id,a.native_id,a.number,a.title,coalesce(r.runner_id,''),l.session_id,coalesce(pr.requirement_role,''),a.status,a.started_at,
  least(coalesce(l.released_at,l.expires_at),l.expires_at) AS finished_at,
  l.released_at IS NULL AND l.renewed_at<=$4 AND l.expires_at>$4,
- '',0::double precision,false
+ coalesce(f.role,''),coalesce(f.duration_seconds,0),false,coalesce(f.runtime_phase,''),f.phase_started_at,coalesce(f.phases_dropped,0),coalesce(f.phase_timing_live,'')
  FROM attempt_items a
  CROSS JOIN LATERAL (SELECT l.session_id,l.released_at,l.renewed_at,l.expires_at FROM leases l WHERE l.organization_id=$1 AND l.lease_id=a.lease_id LIMIT 1) l
  LEFT JOIN LATERAL (SELECT r.runner_id FROM runner_lease_assignments r WHERE r.organization_id=$1 AND r.lease_id=a.lease_id LIMIT 1) r ON true
  LEFT JOIN LATERAL (SELECT pr.requirement_role FROM provider_reservations pr WHERE pr.organization_id=$1 AND pr.lease_id=a.lease_id LIMIT 1) pr ON true
+ LEFT JOIN LATERAL (SELECT latest_event_id FROM report_attempt_facts af WHERE af.organization_id=$1 AND af.attempt_id=a.id LIMIT 1) af ON true
+ LEFT JOIN LATERAL (SELECT f.role,f.duration_seconds,f.runtime_phase,f.phase_started_at,f.phases_dropped,f.phase_timing_live FROM report_event_facts f JOIN collaboration_events e ON e.organization_id=f.organization_id AND e.id=f.event_id WHERE f.organization_id=$1 AND f.event_id=af.latest_event_id AND e.recorded_at<=$4 LIMIT 1) f ON true
  WHERE ($6='' OR r.runner_id=$6)
  ORDER BY finished_at DESC,a.id DESC`
 			args = []any{s.organization, candidateIDs, projects, f.Now, f.Principal, f.RunnerID, len(candidateIDs)}
@@ -443,8 +450,12 @@ func (s *session) activityAttempts(ctx context.Context, f activitystore.Filter, 
 		count := 0
 		for rows.Next() {
 			var a activitystore.Attempt
-			if err := rows.Scan(&a.ID, &a.IssueID, &a.ProjectID, &a.WorkItemID, &a.Number, &a.Title, &a.RunnerID, &a.SessionID, &a.Role, &a.Status, &a.StartedAt, &a.FinishedAt, &a.Live, &a.DurationRole, &a.DurationSeconds, &a.DurationComplete); err != nil {
+			var phaseStarted pgtype.Timestamptz
+			if err := rows.Scan(&a.ID, &a.IssueID, &a.ProjectID, &a.WorkItemID, &a.Number, &a.Title, &a.RunnerID, &a.SessionID, &a.Role, &a.Status, &a.StartedAt, &a.FinishedAt, &a.Live, &a.DurationRole, &a.DurationSeconds, &a.DurationComplete, &a.RuntimePhase, &phaseStarted, &a.PhasesDropped, &a.LiveTimingStatus); err != nil {
 				return mapError(ctx, err)
+			}
+			if phaseStarted.Valid {
+				a.PhaseStartedAt = phaseStarted.Time.UTC()
 			}
 			a.ProjectName = projectNames[a.ProjectID]
 			if !a.Live && (a.FinishedAt.Before(f.From) || !a.FinishedAt.Before(f.To)) {

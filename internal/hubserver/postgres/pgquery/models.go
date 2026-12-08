@@ -4826,6 +4826,10 @@ type ReportEventFact struct {
 	PhaseTimingStatus       string
 	ActivityStage           string
 	ActivityNoChangeStatus  string
+	RuntimePhase            string
+	PhaseStartedAt          *time.Time
+	PhasesDropped           int32
+	PhaseTimingLive         string
 }
 
 type ReportHourlyActor struct {

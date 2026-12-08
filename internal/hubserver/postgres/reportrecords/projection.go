@@ -3,6 +3,7 @@ package reportrecords
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -37,7 +38,7 @@ func ValidateEventProjectionImports(records []EventProjectionImport) (tracker.Or
 		}
 		if record.Legacy != nil {
 			legacy := record.Legacy
-			if legacy.OrganizationID != organization || legacy.ProjectID != event.ProjectID || legacy.WorkItemID != event.WorkItemID || legacy.ID != event.ID || legacy.Report == nil || *legacy.Report != *event.Report || legacy.PayloadSHA256 == "" {
+			if legacy.OrganizationID != organization || legacy.ProjectID != event.ProjectID || legacy.WorkItemID != event.WorkItemID || legacy.ID != event.ID || legacy.Report == nil || !EventProjectionEqual(*legacy.Report, *event.Report) || legacy.PayloadSHA256 == "" {
 				return "", eventstore.ErrInvalidRecord
 			}
 		}
@@ -45,10 +46,10 @@ func ValidateEventProjectionImports(records []EventProjectionImport) (tracker.Or
 	return organization, nil
 }
 
-const reportEventProjectionColumns = "run_sequence,run_status,role,model,effort,failed,failure_class,failure_kind,landing_receipt,landed,landing_change_id,rework_class,rework_kind,duration_seconds,phase_timing_status,process_evidence_status,process_peak_memory_bytes,process_user_cpu_seconds,process_system_cpu_seconds,process_wall_seconds,process_lease_id,process_fencing_token,process_runner_id,process_machine_id,activity_stage,activity_no_change_status"
+const reportEventProjectionColumns = "run_sequence,run_status,role,model,effort,failed,failure_class,failure_kind,landing_receipt,landed,landing_change_id,rework_class,rework_kind,duration_seconds,phase_timing_status,process_evidence_status,process_peak_memory_bytes,process_user_cpu_seconds,process_system_cpu_seconds,process_wall_seconds,process_lease_id,process_fencing_token,process_runner_id,process_machine_id,activity_stage,activity_no_change_status,runtime_phase,phase_started_at,phases_dropped,phase_timing_live"
 
 const insertReportEventProjection = `INSERT INTO report_event_facts (organization_id,event_id,` + reportEventProjectionColumns + `)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)`
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)`
 
 const selectReportEventProjection = `SELECT ` + reportEventProjectionColumns + ` FROM report_event_facts WHERE organization_id=$1 AND event_id=$2`
 
@@ -84,7 +85,70 @@ func EventProjectionFields(p *reportstore.EventProjection) []any {
 		&p.ProcessMachineID,
 		&p.ActivityStage,
 		&p.ActivityNoChangeStatus,
+		&p.RuntimePhase,
+		&p.PhaseStartedAt,
+		&p.PhasesDropped,
+		&p.PhaseTimingLive,
 	}
+}
+
+func EventProjectionArgs(p *reportstore.EventProjection) []any {
+	var phaseStarted *time.Time
+	if p.PhaseStartedAt != nil && !p.PhaseStartedAt.IsZero() {
+		t := p.PhaseStartedAt.UTC().Truncate(time.Microsecond)
+		phaseStarted = &t
+	}
+	return []any{
+		p.RunSequence,
+		p.RunStatus,
+		p.Role,
+		p.Model,
+		p.Effort,
+		p.Failed,
+		p.FailureClass,
+		p.FailureKind,
+		p.LandingReceipt,
+		p.Landed,
+		p.LandingChangeID,
+		p.ReworkClass,
+		p.ReworkKind,
+		p.DurationSeconds,
+		p.PhaseTimingStatus,
+		p.ProcessEvidenceStatus,
+		p.ProcessPeakMemoryBytes,
+		p.ProcessUserCPUSeconds,
+		p.ProcessSystemCPUSeconds,
+		p.ProcessWallSeconds,
+		p.ProcessLeaseID,
+		p.ProcessFencingToken,
+		p.ProcessRunnerID,
+		p.ProcessMachineID,
+		p.ActivityStage,
+		p.ActivityNoChangeStatus,
+		p.RuntimePhase,
+		phaseStarted,
+		p.PhasesDropped,
+		p.PhaseTimingLive,
+	}
+}
+
+func ScanEventProjection(row interface{ Scan(...any) error }) (reportstore.EventProjection, error) {
+	var p reportstore.EventProjection
+	if err := row.Scan(EventProjectionFields(&p)...); err != nil {
+		return reportstore.EventProjection{}, err
+	}
+	if p.PhaseStartedAt != nil {
+		t := p.PhaseStartedAt.UTC().Truncate(time.Microsecond)
+		p.PhaseStartedAt = &t
+	}
+	return p, nil
+}
+
+func EventProjectionEqual(a, b reportstore.EventProjection) bool {
+	if a.PhaseStartedAt != nil && b.PhaseStartedAt != nil && a.PhaseStartedAt.Equal(*b.PhaseStartedAt) {
+		a.PhaseStartedAt = b.PhaseStartedAt
+	}
+	return a == b
 }
 
 func PutEventProjection(ctx context.Context, tx pgcore.Transaction, event eventstore.Event) error {
@@ -92,16 +156,15 @@ func PutEventProjection(ctx context.Context, tx pgcore.Transaction, event events
 		return nil
 	}
 	p := event.Report
-	_, err := tx.DB.Exec(ctx, insertReportEventProjection+` ON CONFLICT (organization_id,event_id) DO UPDATE SET activity_stage=CASE WHEN report_event_facts.activity_stage='' THEN EXCLUDED.activity_stage ELSE report_event_facts.activity_stage END,activity_no_change_status=CASE WHEN report_event_facts.activity_stage='' THEN EXCLUDED.activity_no_change_status ELSE report_event_facts.activity_no_change_status END,phase_timing_status=CASE WHEN report_event_facts.phase_timing_status='' THEN EXCLUDED.phase_timing_status ELSE report_event_facts.phase_timing_status END,process_evidence_status=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_evidence_status ELSE report_event_facts.process_evidence_status END,process_peak_memory_bytes=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_peak_memory_bytes ELSE report_event_facts.process_peak_memory_bytes END,process_user_cpu_seconds=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_user_cpu_seconds ELSE report_event_facts.process_user_cpu_seconds END,process_system_cpu_seconds=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_system_cpu_seconds ELSE report_event_facts.process_system_cpu_seconds END,process_wall_seconds=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_wall_seconds ELSE report_event_facts.process_wall_seconds END,process_lease_id=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_lease_id ELSE report_event_facts.process_lease_id END,process_fencing_token=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_fencing_token ELSE report_event_facts.process_fencing_token END,process_runner_id=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_runner_id ELSE report_event_facts.process_runner_id END,process_machine_id=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_machine_id ELSE report_event_facts.process_machine_id END WHERE (report_event_facts.process_evidence_status='unknown' AND EXCLUDED.process_evidence_status<>'unknown') OR (report_event_facts.phase_timing_status='' AND EXCLUDED.phase_timing_status<>'') OR (report_event_facts.activity_stage='' AND EXCLUDED.activity_stage<>'')`, append([]any{tx.Organization, event.ID}, EventProjectionFields(p)...)...)
+	_, err := tx.DB.Exec(ctx, insertReportEventProjection+` ON CONFLICT (organization_id,event_id) DO UPDATE SET activity_stage=CASE WHEN report_event_facts.activity_stage='' THEN EXCLUDED.activity_stage ELSE report_event_facts.activity_stage END,activity_no_change_status=CASE WHEN report_event_facts.activity_stage='' THEN EXCLUDED.activity_no_change_status ELSE report_event_facts.activity_no_change_status END,phase_timing_status=CASE WHEN report_event_facts.phase_timing_status='' THEN EXCLUDED.phase_timing_status ELSE report_event_facts.phase_timing_status END,runtime_phase=CASE WHEN report_event_facts.phase_timing_live='' THEN EXCLUDED.runtime_phase ELSE report_event_facts.runtime_phase END,phase_started_at=CASE WHEN report_event_facts.phase_timing_live='' THEN EXCLUDED.phase_started_at ELSE report_event_facts.phase_started_at END,phases_dropped=CASE WHEN report_event_facts.phase_timing_live='' THEN EXCLUDED.phases_dropped ELSE report_event_facts.phases_dropped END,phase_timing_live=CASE WHEN report_event_facts.phase_timing_live='' THEN EXCLUDED.phase_timing_live ELSE report_event_facts.phase_timing_live END,process_evidence_status=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_evidence_status ELSE report_event_facts.process_evidence_status END,process_peak_memory_bytes=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_peak_memory_bytes ELSE report_event_facts.process_peak_memory_bytes END,process_user_cpu_seconds=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_user_cpu_seconds ELSE report_event_facts.process_user_cpu_seconds END,process_system_cpu_seconds=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_system_cpu_seconds ELSE report_event_facts.process_system_cpu_seconds END,process_wall_seconds=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_wall_seconds ELSE report_event_facts.process_wall_seconds END,process_lease_id=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_lease_id ELSE report_event_facts.process_lease_id END,process_fencing_token=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_fencing_token ELSE report_event_facts.process_fencing_token END,process_runner_id=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_runner_id ELSE report_event_facts.process_runner_id END,process_machine_id=CASE WHEN report_event_facts.process_evidence_status='unknown' THEN EXCLUDED.process_machine_id ELSE report_event_facts.process_machine_id END WHERE (report_event_facts.process_evidence_status='unknown' AND EXCLUDED.process_evidence_status<>'unknown') OR (report_event_facts.phase_timing_status='' AND EXCLUDED.phase_timing_status<>'') OR (report_event_facts.activity_stage='' AND EXCLUDED.activity_stage<>'') OR (report_event_facts.phase_timing_live='' AND EXCLUDED.phase_timing_live<>'')`, append([]any{tx.Organization, event.ID}, EventProjectionArgs(p)...)...)
 	if err != nil {
 		return pgcore.MapError(ctx, err)
 	}
-	var actual reportstore.EventProjection
-	err = tx.DB.QueryRow(ctx, selectReportEventProjection, tx.Organization, event.ID).Scan(EventProjectionFields(&actual)...)
+	actual, err := ScanEventProjection(tx.DB.QueryRow(ctx, selectReportEventProjection, tx.Organization, event.ID))
 	if err != nil {
 		return pgcore.MapError(ctx, err)
 	}
-	if actual != *p {
+	if !EventProjectionEqual(actual, *p) {
 		return errors.Join(corestore.ErrRevisionConflict, errors.New("report projection differs from immutable source"))
 	}
 	if event.AttemptID != "" {

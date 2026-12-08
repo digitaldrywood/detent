@@ -14,7 +14,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
-	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -92,13 +91,20 @@ func (f *Session) AppendEvent(ctx context.Context, record eventstore.Event) (eve
 		f.pending.Queue(insertProjection+` ON CONFLICT (organization_id,event_id) DO UPDATE SET
 phase_timing_status=CASE WHEN report_event_facts.phase_timing_status='' THEN EXCLUDED.phase_timing_status ELSE report_event_facts.phase_timing_status END,
 activity_stage=CASE WHEN report_event_facts.activity_stage='' THEN EXCLUDED.activity_stage ELSE report_event_facts.activity_stage END,
-activity_no_change_status=CASE WHEN report_event_facts.activity_stage='' THEN EXCLUDED.activity_no_change_status ELSE report_event_facts.activity_no_change_status END
-WHERE (report_event_facts.phase_timing_status='' AND EXCLUDED.phase_timing_status<>'') OR (report_event_facts.activity_stage='' AND EXCLUDED.activity_stage<>'')`,
-			append([]any{org, record.ID}, f.host.ReportEventProjectionFields(p)...)...)
+activity_no_change_status=CASE WHEN report_event_facts.activity_stage='' THEN EXCLUDED.activity_no_change_status ELSE report_event_facts.activity_no_change_status END,
+runtime_phase=CASE WHEN report_event_facts.phase_timing_live='' THEN EXCLUDED.runtime_phase ELSE report_event_facts.runtime_phase END,
+phase_started_at=CASE WHEN report_event_facts.phase_timing_live='' THEN EXCLUDED.phase_started_at ELSE report_event_facts.phase_started_at END,
+phases_dropped=CASE WHEN report_event_facts.phase_timing_live='' THEN EXCLUDED.phases_dropped ELSE report_event_facts.phases_dropped END,
+phase_timing_live=CASE WHEN report_event_facts.phase_timing_live='' THEN EXCLUDED.phase_timing_live ELSE report_event_facts.phase_timing_live END
+WHERE (report_event_facts.phase_timing_status='' AND EXCLUDED.phase_timing_status<>'') OR (report_event_facts.activity_stage='' AND EXCLUDED.activity_stage<>'') OR (report_event_facts.phase_timing_live='' AND EXCLUDED.phase_timing_live<>'')`,
+			append([]any{org, record.ID}, f.host.ReportEventProjectionArgs(p)...)...)
 		f.pending.Queue(selectProjection, org, record.ID).QueryRow(func(row pgx.Row) error {
-			var actual reportstore.EventProjection
-			if err := row.Scan(f.host.ReportEventProjectionFields(&actual)...); err != nil {
+			actual, err := f.host.ScanReportEventProjection(row)
+			if err != nil {
 				return err
+			}
+			if actual.PhaseStartedAt != nil && p.PhaseStartedAt != nil && actual.PhaseStartedAt.Equal(*p.PhaseStartedAt) {
+				actual.PhaseStartedAt = p.PhaseStartedAt
 			}
 			if actual != *p {
 				return corestore.ErrRevisionConflict

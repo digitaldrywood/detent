@@ -97,7 +97,9 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 	}
 	for _, fact := range snapshot.Attempts {
 		run, hydrated := runs[fact.ID]
-		dbTimed := !hydrated && !fact.Live && fact.DurationComplete && fact.SkippedForObjectBudget
+		dbFinished := !hydrated && !fact.Live && fact.DurationComplete && fact.SkippedForObjectBudget
+		dbLive := !hydrated && fact.SkippedForObjectBudget && activitystore.LiveTimingComplete(fact, now)
+		dbTimed := dbFinished || dbLive
 		missingAttemptTiming[fact.IssueID] = missingAttemptTiming[fact.IssueID] || (!hydrated && !dbTimed)
 		role := fact.Role
 		if role == "" {
@@ -117,7 +119,7 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 		if fact.Live {
 			end = now
 		}
-		attempt := activityIssueAttempt{run: run, started: fact.StartedAt, ended: end, role: role, runner: runner, session: session, live: fact.Live, durationSeconds: fact.DurationSeconds, durationComplete: dbTimed}
+		attempt := activityIssueAttempt{run: run, started: fact.StartedAt, ended: end, role: role, runner: runner, session: session, live: fact.Live, durationSeconds: fact.DurationSeconds, durationComplete: dbTimed, livePhaseOpen: dbLive && fact.LiveTimingStatus == "open", phaseStartedAt: fact.PhaseStartedAt}
 		attemptsByIssue[fact.IssueID] = append(attemptsByIssue[fact.IssueID], attempt)
 		if !fact.Selected {
 			continue
@@ -125,6 +127,8 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 		row := operatortool.ActivityAttempt{WorkItemID: string(fact.WorkItemID), Number: fact.Number, Title: fact.Title, ProjectID: string(fact.ProjectID), ProjectName: fact.ProjectName, RunnerID: runner, AttemptID: fact.ID, Stage: role, StartedAt: fact.StartedAt, SessionID: session, WorkspaceIDs: append([]string{}, factsByIssue[fact.IssueID].WorkspaceIDs...), Partial: !hydrated && !dbTimed}
 		if run.Runtime != nil {
 			row.Phase = run.Runtime.Phase
+		} else if dbLive {
+			row.Phase = fact.RuntimePhase
 		}
 		if run.Finalization != nil {
 			row.ChangeID = run.Finalization.ChangeID
@@ -142,12 +146,22 @@ func (s *Service) Read(ctx context.Context, caller Caller, request operatortool.
 		if row.PullRequestURL == "" && row.ChangeID == issue.ChangeID {
 			row.PullRequestURL = issue.PublicationURL
 		}
-		if dbTimed {
+		if dbFinished {
 			if fact.DurationSeconds > 0 {
 				seconds := fact.DurationSeconds
 				row.StageDurationSeconds = &seconds
 			}
 			if row.Stage == "" || row.StageDurationSeconds == nil {
+				row.Partial = true
+			}
+		} else if dbLive {
+			start := fact.PhaseStartedAt
+			if !start.IsZero() && !start.After(now) {
+				row.StageStartedAt = &start
+				seconds := now.Sub(start).Seconds()
+				row.StageElapsedSeconds = &seconds
+			}
+			if row.Stage == "" || row.StageStartedAt == nil {
 				row.Partial = true
 			}
 		} else {

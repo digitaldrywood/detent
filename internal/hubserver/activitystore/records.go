@@ -37,6 +37,10 @@ type Attempt struct {
 	DurationRole                                          string
 	DurationSeconds                                       float64
 	DurationComplete                                      bool
+	RuntimePhase                                          string
+	PhaseStartedAt                                        time.Time
+	PhasesDropped                                         int
+	LiveTimingStatus                                      string
 	SkippedForObjectBudget                                bool
 	Event                                                 *eventstore.Event
 }
