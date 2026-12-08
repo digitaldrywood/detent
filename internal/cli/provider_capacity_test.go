@@ -26,10 +26,11 @@ import (
 func TestRunnerProviderReports(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name, account, alias       string
-		file, missing, fail, usage bool
-		billing                    string
-		billingFail                bool
+		name, account, alias                 string
+		file, missing, malformed, fail, usage bool
+		hubDecl                              bool
+		billing                              string
+		billingFail                          bool
 	}{
 		{name: "default and refresh", account: "macbook-pro-m1", alias: "macbook-pro-m1"},
 		{name: "normalized instance", account: "Owner's MacBook", alias: "owner-s-macbook"},
@@ -41,7 +42,9 @@ func TestRunnerProviderReports(t *testing.T) {
 		{name: "native API key with explicit file", file: true, billing: "api_key"},
 		{name: "native subscription with explicit file", file: true, billing: "subscription"},
 		{name: "unavailable native auth", file: true, billingFail: true},
-		{name: "explicit missing file does not fall back", file: true, missing: true},
+		{name: "missing explicit file falls back to live with hub declarations", account: "replacement", alias: "hub-account", file: true, missing: true, hubDecl: true},
+		{name: "missing explicit file with unavailable live provider fails", account: "replacement", file: true, missing: true, fail: true, hubDecl: true},
+		{name: "malformed explicit file does not fall back", file: true, malformed: true},
 		{name: "catalog failure remains instance owned", fail: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -50,7 +53,11 @@ func TestRunnerProviderReports(t *testing.T) {
 			explicit := providercapacity.Report{Billing: "unknown", Provider: "openai", Backend: "codex", AccountAlias: "example-runner", Models: []string{"configured-model"}, MaxConcurrent: 12, Availability: "available", ObservedAt: now}
 			if test.file {
 				cfg.Client.ProviderCapacityFile = filepath.Join(t.TempDir(), "capacity.json")
-				if !test.missing {
+				if test.malformed {
+					if err := os.WriteFile(cfg.Client.ProviderCapacityFile, []byte("not-json"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else if !test.missing {
 					raw, err := json.Marshal([]providercapacity.Report{explicit})
 					if err != nil {
 						t.Fatal(err)
@@ -86,21 +93,35 @@ func TestRunnerProviderReports(t *testing.T) {
 					explicit.Billing = test.billing
 				}
 			}
-			source := runnerProviderReports(t.Context(), func() globalconfig.Config { return cfg }, test.account, func() time.Time { return now }, func(_ context.Context, backend workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
-				if test.file {
-					t.Fatal("explicit file invoked the default reporter")
+			probes := providerReportProbes{
+				models: func(_ context.Context, backend workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+					if test.file && !test.missing {
+						t.Fatal("explicit file invoked the default reporter")
+					}
+					if backend.ID != "codex" || backend.Command != "codex app-server" {
+						t.Fatalf("backend=%+v", backend)
+					}
+					if test.fail {
+						return nil, catalogFailure
+					}
+					return []runner.AgentModel{{ID: "sol", Model: "sol"}, {ID: "astra", Model: "astra"}}, nil
+				},
+			}
+			if billing != nil {
+				probes.account = func(ctx context.Context, backend workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
+					observed, err := billing(ctx, backend)
+					return runner.AgentAccountInfo{Billing: observed}, err
 				}
-				if backend.ID != "codex" || backend.Command != "codex app-server" {
-					t.Fatalf("backend=%+v", backend)
+			}
+			if test.hubDecl {
+				probes.declarations = func() []providercapacity.Declaration {
+					return []providercapacity.Declaration{{Provider: "openai", Backend: "codex", AccountAlias: "hub-account", SharedAccountAlias: "shared-team", MaxConcurrent: 3}}
 				}
-				if test.fail {
-					return nil, catalogFailure
-				}
-				return []runner.AgentModel{{ID: "sol", Model: "sol"}, {ID: "astra", Model: "astra"}}, nil
-			}, billing, usage)
+			}
+			source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, test.account, func() time.Time { return now }, probes, usage)
 			for range 6 {
 				reports, err := source()
-				if test.missing || test.fail {
+				if test.malformed || test.fail {
 					if err == nil || test.fail && (!errors.Is(err, catalogFailure) || !errors.Is(err, providercapacity.ErrCatalogUnavailable)) {
 						t.Fatalf("source error=%v", err)
 					}
@@ -118,7 +139,7 @@ func TestRunnerProviderReports(t *testing.T) {
 				if test.usage && (reports[0].Billing != "subscription" || len(reports[0].UsageWindows) != 1 || reports[0].UsageWindows[0].PercentUsed == nil || *reports[0].UsageWindows[0].PercentUsed != 85 || !reports[0].UsageWindows[0].ObservedAt.Equal(observed)) {
 					t.Fatalf("usage changed during heartbeat: %+v", reports[0].UsageWindows)
 				}
-				if test.file {
+				if test.file && !test.missing {
 					public := reports[0]
 					public.LocalBackends = nil
 					if !reflect.DeepEqual(public, explicit) {
@@ -126,12 +147,20 @@ func TestRunnerProviderReports(t *testing.T) {
 					}
 				} else {
 					report := reports[0]
-					if report.Provider != "openai" || report.Backend != "codex" || report.AccountAlias != test.alias || report.MaxConcurrent != 0 || report.Availability != "unknown" || !report.ObservedAt.Equal(now) || !reflect.DeepEqual(report.Models, []string{"sol", "astra", "provider_default"}) {
+					wantMax := 0
+					wantShared := ""
+					if test.hubDecl {
+						wantMax = 3
+						wantShared = "shared-team"
+					}
+					if report.Provider != "openai" || report.Backend != "codex" || report.AccountAlias != test.alias || report.SharedAccountAlias != wantShared || report.MaxConcurrent != wantMax || report.Availability != "unknown" || !report.ObservedAt.Equal(now) || !reflect.DeepEqual(report.Models, []string{"sol", "astra", "provider_default"}) {
 						t.Fatalf("default report=%+v", report)
 					}
-					raw, err := json.Marshal(report)
-					if err != nil || strings.Contains(string(raw), "max_concurrent") {
-						t.Fatalf("default account limit was serialized: %s, %v", raw, err)
+					if !test.hubDecl {
+						raw, err := json.Marshal(report)
+						if err != nil || strings.Contains(string(raw), "max_concurrent") {
+							t.Fatalf("default account limit was serialized: %s, %v", raw, err)
+						}
 					}
 				}
 				now = now.Add(30 * time.Second)

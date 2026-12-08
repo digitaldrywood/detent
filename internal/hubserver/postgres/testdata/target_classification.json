@@ -129,6 +129,11 @@
     "ownership": "organization-owned",
     "scope": "project_policy_observations.organization_id; current runner policy and source reports are project scoped"
   },
+  "public/provider_capacity_declarations": {
+    "inline_payloads": [],
+    "ownership": "organization-owned",
+    "scope": "provider_capacity_declarations.organization_id; operator provider capacity declarations are tenant-scoped"
+  },
   "public/provider_reservation_model_efforts": {
     "inline_payloads": [],
     "ownership": "organization-owned",

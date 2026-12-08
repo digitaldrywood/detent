@@ -208,6 +208,12 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 		if err != nil {
 			reports = nil
 			reportErr = errors.Join(orchestrator.ErrSchedulingUnavailable, err)
+			problem := runnerauth.NewProblem("backend_probe_failed")
+			problem.Subject = "provider_capacity"
+			problem.Check = "provider capacity observation"
+			problem.ErrorOutput = err.Error()
+			problem.ReportedAt = s.now().UTC()
+			problems = append(problems, runnerauth.SanitizeProblem(problem))
 		}
 	}
 	var localChecks *runnerauth.LocalChecks
@@ -295,6 +301,11 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	machine.HostMetrics = nil
 	if reportErr == nil {
 		s.mu.Lock()
+		if s.providerReports != nil {
+			if declarations := s.client.ProviderCapacityDeclarations(); len(declarations) > 0 {
+				s.machine.ProviderReports = providercapacity.ApplyDeclarations(s.machine.ProviderReports, declarations)
+			}
+		}
 		s.nativeHeartbeats[project] = s.now()
 		if projectConfig != nil {
 			if s.configHeartbeats == nil {

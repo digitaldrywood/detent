@@ -34,6 +34,15 @@ func TestRunnerCapacityEvidence(t *testing.T) {
 			r.ProviderCapacity = append(r.ProviderCapacity, other)
 		}, -1, "unknown"},
 		{"provider exhaustion", func(r *Runner) { r.ProviderCapacity[0].State = "exhausted" }, 6, "applied"},
+		{"provider observation failure", func(r *Runner) {
+			r.ProviderCapacity = nil
+			p := NewProblem("backend_probe_failed")
+			p.Subject = "provider_capacity"
+			p.Check = "provider capacity observation"
+			p.ErrorOutput = "agent provider model catalog unavailable"
+			p.ReportedAt = now
+			r.Problems = []Problem{p}
+		}, -1, "unknown"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			r := Runner{Binding: Binding{RunnerID: "runner"}, Routing: Routing{CapacityLimit: 6}, HostCapacity: 6, ReportedCapacity: 6, LastHeartbeatAt: now, Health: "online", ConnectionHealth: "online",
@@ -44,6 +53,12 @@ func TestRunnerCapacityEvidence(t *testing.T) {
 			view := r.CapacityView("codex", now)
 			if view.Status != test.status || test.effective < 0 && view.Effective != nil || test.effective >= 0 && (view.Effective == nil || *view.Effective != test.effective) {
 				t.Fatalf("view=%+v", view)
+			}
+			if test.name == "provider observation failure" {
+				last := view.Limits[len(view.Limits)-1]
+				if last.Owner != "provider" || !strings.Contains(last.Constraint, "catalog unavailable") || !last.ObservedAt.Equal(now) {
+					t.Fatalf("provider failure limit = %+v", last)
+				}
 			}
 		})
 	}
