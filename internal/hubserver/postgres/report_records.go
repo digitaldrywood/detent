@@ -385,3 +385,7 @@ func (s *session) ListActivityTypicalRollups(ctx context.Context, projects []tra
 func (s *session) ReplaceActivityTypicalRollups(ctx context.Context, project tracker.ProjectID, windowDays int, rows []activitystore.IssueTypicalRow, refreshedAt time.Time) error {
 	return reportrecords.ReplaceActivityTypicalRollups(ctx, s.transactionHandle(), project, windowDays, rows, refreshedAt)
 }
+
+func (s *session) PruneSupersededReportEventFacts(ctx context.Context, cutoff time.Time, attemptLimit, eventLimit int) (int64, error) {
+	return reportrecords.PruneSupersededReportEventFacts(ctx, s.transactionHandle(), cutoff, attemptLimit, eventLimit)
+}

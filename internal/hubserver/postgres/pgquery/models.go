@@ -4791,11 +4791,12 @@ type ReportActivityTypicalRollup struct {
 }
 
 type ReportAttemptFact struct {
-	OrganizationID tracker.OrganizationID
-	AttemptID      string
-	FirstEventID   string
-	LatestEventID  string
-	OutcomeEventID *string
+	OrganizationID  tracker.OrganizationID
+	AttemptID       string
+	FirstEventID    string
+	LatestEventID   string
+	OutcomeEventID  *string
+	EventsCompacted bool
 }
 
 type ReportEscapeFact struct {
