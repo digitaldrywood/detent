@@ -10,11 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-)
-
-const (
-	defaultMinFreeBytes    uint64 = 3 << 30
-	defaultMaxGoCacheBytes uint64 = 2 << 30
+	"time"
 )
 
 var defaultLockfiles = []string{
@@ -25,20 +21,27 @@ var defaultLockfiles = []string{
 }
 
 type WarmCheckout struct {
-	mu                 sync.Mutex
-	Dir                string
-	Remote             string
-	RemoteURL          string
-	Lockfiles          []string
-	CacheBaseDir       string
-	GoMemLimit         string
-	GoGC               string
-	GoFlags            string
-	MinFreeBytes       uint64
-	MaxGoCacheBytes    uint64
-	FreeBytes          func(path string) (uint64, error)
-	OnLockfilesChanged func(ctx context.Context, dir string, env []string) error
-	lastLockDigest     string
+	mu                  sync.Mutex
+	Dir                 string
+	Remote              string
+	RemoteURL           string
+	Lockfiles           []string
+	CacheBaseDir        string
+	WorkspaceRoot       string
+	SharedCacheDir      string
+	GoMemLimit          string
+	GoGC                string
+	GoFlags             string
+	MinFreeBytes        uint64
+	MaxGoCacheBytes     uint64
+	MaxCacheBytes       uint64
+	MaxSharedCacheBytes uint64
+	StaleAge            time.Duration
+	Now                 func() time.Time
+	Active              *ActiveTracker
+	FreeBytes           func(path string) (uint64, error)
+	OnLockfilesChanged  func(ctx context.Context, dir string, env []string) error
+	lastLockDigest      string
 }
 
 type PrepareResult struct {
@@ -101,7 +104,7 @@ func (w *WarmCheckout) Prepare(ctx context.Context, headSHA, gitRef string) (Pre
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	w.pruneCachesIfNeeded()
+	w.pruneDisk(ctx)
 
 	remote := strings.TrimSpace(w.Remote)
 	if remote == "" {
@@ -161,17 +164,12 @@ func (w *WarmCheckout) Prepare(ctx context.Context, headSHA, gitRef string) (Pre
 		}
 	}
 	w.lastLockDigest = digest
+	w.touchActiveDirs()
 	return PrepareResult{
 		HeadSHA:          actualHead,
 		LockfilesChanged: changed,
 		Env:              env,
 	}, nil
-}
-
-func removeDirBestEffort(path string) {
-	if err := os.RemoveAll(path); err != nil {
-		return
-	}
 }
 
 func (w *WarmCheckout) CleanScratch() {
@@ -180,50 +178,12 @@ func (w *WarmCheckout) CleanScratch() {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	base := strings.TrimSpace(w.CacheBaseDir)
-	if base == "" {
-		return
-	}
-	removeDirBestEffort(filepath.Join(base, "gotmp"))
+	w.touchActiveDirs()
+	w.pruneDisk(context.Background())
 }
 
 func (w *WarmCheckout) pruneCachesIfNeeded() {
-	base := strings.TrimSpace(w.CacheBaseDir)
-	if base == "" {
-		return
-	}
-	goTmp := filepath.Join(base, "gotmp")
-	goCache := filepath.Join(base, "gocache")
-	lintCache := filepath.Join(base, "golangci-lint-cache")
-
-	removeDirBestEffort(goTmp)
-
-	maxGoCache := w.MaxGoCacheBytes
-	if maxGoCache == 0 {
-		maxGoCache = defaultMaxGoCacheBytes
-	}
-	if size, ok := dirSizeBytes(goCache, maxGoCache); ok && size > maxGoCache {
-		removeDirBestEffort(goCache)
-	}
-
-	minFree := w.MinFreeBytes
-	if minFree == 0 {
-		minFree = defaultMinFreeBytes
-	}
-	freeFn := w.FreeBytes
-	if freeFn == nil {
-		freeFn = filesystemFreeBytes
-	}
-	probePath := existingAncestor(base)
-	if probePath == "" {
-		probePath = existingAncestor(w.Dir)
-	}
-	if probePath != "" {
-		if free, err := freeFn(probePath); err == nil && free < minFree {
-			removeDirBestEffort(goCache)
-			removeDirBestEffort(lintCache)
-		}
-	}
+	w.pruneDisk(context.Background())
 }
 
 func existingAncestor(path string) string {
