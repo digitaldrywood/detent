@@ -192,21 +192,34 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 		if human && issue.LinkedSource != nil {
 			if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 				current, err := r.LinkedSource(ctx, scope.Project, issue.WorkItemID)
+				if errors.Is(err, corestore.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if current.OrganizationID != scope.Organization || current.ProjectID != scope.Project || current.WorkItemID != issue.WorkItemID {
+					return artifact.ErrIntegrity
+				}
 				linkedSource = &current
-				return err
+				return nil
 			}); err != nil {
 				return nil, err
 			}
-			issue.LinkedSource = &tracker.LinkedIssueSource{URL: linkedSource.URL, Status: "pending"}
-			if linkedSource.SnapshotObjectKey != "" {
-				snapshot, err := content.LinkedIssueSnapshot(ctx, scope.Organization, eventstore.Reference(linkedSource.SnapshotObjectKey, linkedSource.SnapshotSHA256, linkedSource.SnapshotBytes, linkedSource.SnapshotContentBytes))
-				if err != nil {
-					return nil, err
+			if linkedSource == nil {
+				issue.LinkedSource = nil
+			} else {
+				issue.LinkedSource = &tracker.LinkedIssueSource{URL: linkedSource.URL, Status: "pending"}
+				if linkedSource.SnapshotObjectKey != "" {
+					snapshot, err := content.LinkedIssueSnapshot(ctx, scope.Organization, eventstore.Reference(linkedSource.SnapshotObjectKey, linkedSource.SnapshotSHA256, linkedSource.SnapshotBytes, linkedSource.SnapshotContentBytes))
+					if err != nil {
+						return nil, err
+					}
+					if snapshot.URL != linkedSource.URL {
+						return nil, artifact.ErrIntegrity
+					}
+					issue.LinkedSource.Status, issue.LinkedSource.Snapshot = "complete", &snapshot
 				}
-				if snapshot.URL != linkedSource.URL {
-					return nil, artifact.ErrIntegrity
-				}
-				issue.LinkedSource.Status, issue.LinkedSource.Snapshot = "complete", &snapshot
 			}
 		}
 		project, err := s.ReadProjectRecord(ctx, scope)
@@ -538,6 +551,9 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 			activeLease := false
 			if human {
 				currentSource, sourceErr := w.LinkedSource(ctx, scope.Project, issue.WorkItemID)
+				if sourceErr == nil && (currentSource.OrganizationID != scope.Organization || currentSource.ProjectID != scope.Project || currentSource.WorkItemID != issue.WorkItemID) {
+					return artifact.ErrIntegrity
+				}
 				if sourceErr == nil && (linkedSource == nil || !sameNativeClaimLinkedSource(currentSource, *linkedSource)) || (errors.Is(sourceErr, corestore.ErrNotFound) || errors.Is(sourceErr, sql.ErrNoRows)) && linkedSource != nil {
 					return corestore.ErrSerializationFailure
 				}
