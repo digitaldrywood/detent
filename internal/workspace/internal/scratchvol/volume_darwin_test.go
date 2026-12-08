@@ -161,6 +161,25 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 			if err := os.WriteFile(imagePath, []byte("stale-or-owned"), 0o600); err != nil {
 				t.Fatal(err)
 			}
+			var nestedImagePath string
+			const nestedContent = "foreign-mounted-file"
+			if !tc.wantRemoved {
+				nestedImagePath = filepath.Join(mountPoint, "nested", ImageName)
+				if err := os.MkdirAll(filepath.Dir(nestedImagePath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(nestedImagePath, []byte(nestedContent), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			independentDir := filepath.Join(root, "attempt-2")
+			if err := os.MkdirAll(independentDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			independentImagePath := filepath.Join(independentDir, ImageName)
+			if err := os.WriteFile(independentImagePath, []byte("independent-owned"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 
 			origLimit := mountTableLimit
 			origGet := getMountTable
@@ -221,7 +240,7 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 				return DeviceImageRegistry{Devices: tc.iokitOwners, Images: images}, nil
 			}
 
-			err = Cleanup(t.Context(), scratchDir)
+			err = Cleanup(t.Context(), root)
 			if tc.wantErr && err == nil {
 				t.Fatal("Cleanup() = nil, want error")
 			}
@@ -237,6 +256,18 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 			}
 			if !tc.wantRemoved && statErr != nil {
 				t.Fatalf("backing file stat = %v, want preserved backing file", statErr)
+			}
+			if nestedImagePath != "" {
+				got, readErr := os.ReadFile(nestedImagePath)
+				if readErr != nil {
+					t.Fatalf("nested file inside preserved mount = %v, want surviving file", readErr)
+				}
+				if string(got) != nestedContent {
+					t.Fatalf("nested file content = %q, want %q", string(got), nestedContent)
+				}
+			}
+			if _, indErr := os.Lstat(independentImagePath); !errors.Is(indErr, os.ErrNotExist) {
+				t.Fatalf("independent backing file stat = %v, want ErrNotExist", indErr)
 			}
 		})
 	}

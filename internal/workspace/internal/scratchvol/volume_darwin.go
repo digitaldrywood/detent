@@ -142,6 +142,47 @@ func allocate(ctx context.Context, scratch string, size uint64) error {
 	return nil
 }
 
+type detachFailures struct {
+	images map[string]struct{}
+	mounts map[string]struct{}
+}
+
+func newDetachFailures() *detachFailures {
+	return &detachFailures{
+		images: make(map[string]struct{}),
+		mounts: make(map[string]struct{}),
+	}
+}
+
+func (f *detachFailures) addImage(imagePath string) {
+	if imagePath == "" {
+		return
+	}
+	f.images[imagePath] = struct{}{}
+	f.addMount(filepath.Join(filepath.Dir(imagePath), MountName))
+}
+
+func (f *detachFailures) addMount(mountPath string) {
+	if mountPath == "" {
+		return
+	}
+	if canonical, err := workpath.CanonicalExistingPath(mountPath); err == nil {
+		mountPath = canonical
+	} else {
+		mountPath = filepath.Clean(mountPath)
+	}
+	f.mounts[mountPath] = struct{}{}
+}
+
+func (f *detachFailures) clear() {
+	clear(f.images)
+	clear(f.mounts)
+}
+
+func (f *detachFailures) empty() bool {
+	return len(f.images) == 0 && len(f.mounts) == 0
+}
+
 func Cleanup(ctx context.Context, root string) (err error) {
 	if strings.TrimSpace(root) == "" {
 		return nil
@@ -153,9 +194,9 @@ func Cleanup(ctx context.Context, root string) (err error) {
 	if err != nil {
 		return err
 	}
-	failed := make(map[string]struct{})
-	cleanupErr := detachWithFailures(ctx, root, failed)
-	if cleanupErr != nil && len(failed) == 0 {
+	failures := newDetachFailures()
+	cleanupErr := detachWithFailures(ctx, root, failures)
+	if cleanupErr != nil && failures.empty() {
 		return cleanupErr
 	}
 	dir, openErr := os.OpenRoot(root)
@@ -173,10 +214,17 @@ func Cleanup(ctx context.Context, root string) (err error) {
 		if walkErr != nil {
 			return walkErr
 		}
-		if entry.IsDir() || entry.Name() != ImageName {
+		fullPath := filepath.Join(root, filepath.FromSlash(rel))
+		if entry.IsDir() {
+			if _, skip := failures.mounts[fullPath]; skip {
+				return fs.SkipDir
+			}
 			return nil
 		}
-		if _, skip := failed[filepath.Join(root, filepath.FromSlash(rel))]; skip {
+		if entry.Name() != ImageName {
+			return nil
+		}
+		if _, skip := failures.images[fullPath]; skip {
 			return nil
 		}
 		info, lstatErr := dir.Lstat(rel)
@@ -206,7 +254,7 @@ func Detach(ctx context.Context, root string) error {
 	return detachWithFailures(ctx, root, nil)
 }
 
-func detachWithFailures(ctx context.Context, root string, failed map[string]struct{}) error {
+func detachWithFailures(ctx context.Context, root string, failures *detachFailures) error {
 	root, err := workpath.CanonicalExistingPath(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -238,8 +286,8 @@ func detachWithFailures(ctx context.Context, root string, failed map[string]stru
 	if err := json.Unmarshal(data, &result); err != nil {
 		return fmt.Errorf("read attached scratch volumes: %w", err)
 	}
-	if failed == nil {
-		failed = make(map[string]struct{})
+	if failures == nil {
+		failures = newDetachFailures()
 	}
 	var detachErrors error
 	knownForeignMounts := make(map[string]struct{})
@@ -249,6 +297,9 @@ func detachWithFailures(ctx context.Context, root string, failed map[string]stru
 			for _, entity := range image.Entities {
 				if entity.Mount != "" {
 					knownForeignMounts[entity.Mount] = struct{}{}
+					if workpath.PathWithin(root, entity.Mount) {
+						failures.addMount(entity.Mount)
+					}
 				}
 				if entity.Device != "" {
 					knownForeignDevices[entity.Device] = struct{}{}
@@ -256,20 +307,28 @@ func detachWithFailures(ctx context.Context, root string, failed map[string]stru
 			}
 			continue
 		}
+		recordImageFailure := func() {
+			failures.addImage(image.Path)
+			for _, entity := range image.Entities {
+				if entity.Mount != "" {
+					failures.addMount(entity.Mount)
+				}
+			}
+		}
 		if err := validateBacking(image.Path); err != nil {
-			failed[image.Path] = struct{}{}
+			recordImageFailure()
 			detachErrors = errors.Join(detachErrors, err)
 			continue
 		}
 		if len(image.Entities) == 0 || !validDisk(image.Entities[0].Device) {
-			failed[image.Path] = struct{}{}
+			recordImageFailure()
 			detachErrors = errors.Join(detachErrors, errors.New("attached scratch image has no valid disk identity"))
 			continue
 		}
 		parent, outsideMount := filepath.Dir(image.Path), false
 		for _, entity := range image.Entities {
 			if entity.Mount != "" && entity.Mount != filepath.Join(parent, MountName) {
-				failed[image.Path] = struct{}{}
+				recordImageFailure()
 				detachErrors = errors.Join(detachErrors, errors.New("attached scratch image mounted outside its owned directory"))
 				outsideMount = true
 				break
@@ -277,14 +336,14 @@ func detachWithFailures(ctx context.Context, root string, failed map[string]stru
 		}
 		if !outsideMount {
 			if err := detachTarget(ctx, root, image.Path, image.Entities[0].Device); err != nil {
-				failed[image.Path] = struct{}{}
+				recordImageFailure()
 				detachErrors = errors.Join(detachErrors, err)
 			}
 		}
 	}
 	mounts, overflow, err := listMounts(root)
 	if err != nil || overflow {
-		clear(failed)
+		failures.clear()
 		if err == nil {
 			err = errors.New("verify scratch mounts: mount table truncated")
 		}
@@ -293,16 +352,19 @@ func detachWithFailures(ctx context.Context, root string, failed map[string]stru
 	var remaining []mountedVolume
 	for _, mount := range mounts {
 		imagePath := filepath.Join(filepath.Dir(mount.Mount), ImageName)
-		if _, skip := failed[imagePath]; skip {
+		if _, skip := failures.images[imagePath]; skip {
+			failures.addMount(mount.Mount)
 			continue
 		}
 		if _, foreign := knownForeignMounts[mount.Mount]; foreign {
-			failed[imagePath] = struct{}{}
+			failures.addImage(imagePath)
+			failures.addMount(mount.Mount)
 			detachErrors = errors.Join(detachErrors, errors.New("remaining scratch mount belongs to another disk image"))
 			continue
 		}
 		if _, foreign := knownForeignDevices[mount.Device]; foreign {
-			failed[imagePath] = struct{}{}
+			failures.addImage(imagePath)
+			failures.addMount(mount.Mount)
 			detachErrors = errors.Join(detachErrors, errors.New("remaining scratch mount belongs to another disk image"))
 			continue
 		}
@@ -314,31 +376,36 @@ func detachWithFailures(ctx context.Context, root string, failed map[string]stru
 	registry, lookupErr := LookupDeviceImages(ctx)
 	if lookupErr != nil {
 		for _, mount := range remaining {
-			failed[filepath.Join(filepath.Dir(mount.Mount), ImageName)] = struct{}{}
+			failures.addImage(filepath.Join(filepath.Dir(mount.Mount), ImageName))
+			failures.addMount(mount.Mount)
 		}
 		return errors.Join(detachErrors, fmt.Errorf("verify scratch mount ownership: %w", lookupErr))
 	}
 	for _, mount := range remaining {
 		imagePath := filepath.Join(filepath.Dir(mount.Mount), ImageName)
 		if err := validateBacking(imagePath); err != nil {
-			failed[imagePath] = struct{}{}
+			failures.addImage(imagePath)
+			failures.addMount(mount.Mount)
 			detachErrors = errors.Join(detachErrors, err)
 			continue
 		}
 		ownerPath, ok := registry.Devices[mount.Device]
 		if !ok {
-			failed[imagePath] = struct{}{}
+			failures.addImage(imagePath)
+			failures.addMount(mount.Mount)
 			detachErrors = errors.Join(detachErrors, errors.New("remaining scratch mount ownership is uncertain"))
 			continue
 		}
 		canonicalOwner, err := workpath.CanonicalExistingPath(ownerPath)
 		if err != nil || canonicalOwner != imagePath {
-			failed[imagePath] = struct{}{}
+			failures.addImage(imagePath)
+			failures.addMount(mount.Mount)
 			detachErrors = errors.Join(detachErrors, errors.Join(err, errors.New("remaining scratch mount does not belong to its owned image")))
 			continue
 		}
 		if err := detachTarget(ctx, root, imagePath, mount.Mount); err != nil {
-			failed[imagePath] = struct{}{}
+			failures.addImage(imagePath)
+			failures.addMount(mount.Mount)
 			detachErrors = errors.Join(detachErrors, err)
 		}
 	}
