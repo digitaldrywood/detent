@@ -43,9 +43,9 @@ LEFT JOIN LATERAL (
         SELECT e.recorded_at AS closed_at FROM collaboration_events e
         JOIN project_workflow_states destination ON destination.organization_id=e.organization_id AND destination.project_id=e.project_id AND destination.name=e.to_state AND destination.terminal
         JOIN project_workflow_states origin ON origin.organization_id=e.organization_id AND origin.project_id=e.project_id AND origin.name=e.from_state AND NOT origin.terminal
-        WHERE e.organization_id=target.organization_id AND e.project_id=target.project_id AND e.work_item_id=target.native_id
+        WHERE states.terminal AND e.organization_id=target.organization_id AND e.project_id=target.project_id AND e.work_item_id=target.native_id AND e.type='workflow.transitioned'
         ORDER BY e.sequence DESC LIMIT 1
-    ) closed(closed_at) ON states.terminal
+    ) closed(closed_at) ON true
 LEFT JOIN LATERAL (
         SELECT attempts.started_at FROM native_attempts attempts
         JOIN leases ON leases.organization_id=attempts.organization_id AND leases.lease_id=attempts.lease_id AND leases.fencing_token=attempts.fencing_token
@@ -74,25 +74,25 @@ WHERE r.organization_id=sqlc.arg(organization_id) AND r.second_project_id=sqlc.a
 -- name: RelationshipBatch :many
 WITH requested AS (
     SELECT DISTINCT unnest(sqlc.arg(work_item_ids)::text[]) AS native_id
-), candidates AS (
-    SELECT source.native_id AS work_item_id, 'dependency'::text AS relationship_type, 'blocked_by'::text AS direction, d.blocker_project_id AS related_project_id, d.blocker_issue_id AS related_issue_id, d.created_at
+), source_issues AS MATERIALIZED (
+    SELECT source.id, source.native_id, source.organization_id, source.project_id
     FROM requested
     JOIN issues source ON source.organization_id=sqlc.arg(organization_id) AND source.project_id=sqlc.arg(project_id) AND source.native_id=requested.native_id
+), candidates AS (
+    SELECT source.native_id AS work_item_id, 'dependency'::text AS relationship_type, 'blocked_by'::text AS direction, d.blocker_project_id AS related_project_id, d.blocker_issue_id AS related_issue_id, d.created_at
+    FROM source_issues source
     JOIN issue_dependencies d ON d.organization_id=source.organization_id AND d.dependent_project_id=source.project_id AND d.dependent_issue_id=source.id
     UNION ALL
     SELECT source.native_id, 'dependency'::text, 'blocks'::text, d.dependent_project_id, d.dependent_issue_id, d.created_at
-    FROM requested
-    JOIN issues source ON source.organization_id=sqlc.arg(organization_id) AND source.project_id=sqlc.arg(project_id) AND source.native_id=requested.native_id
+    FROM source_issues source
     JOIN issue_dependencies d ON d.organization_id=source.organization_id AND d.blocker_project_id=source.project_id AND d.blocker_issue_id=source.id
     UNION ALL
     SELECT source.native_id, 'related'::text, 'related'::text, r.second_project_id, r.second_issue_id, r.created_at
-    FROM requested
-    JOIN issues source ON source.organization_id=sqlc.arg(organization_id) AND source.project_id=sqlc.arg(project_id) AND source.native_id=requested.native_id
+    FROM source_issues source
     JOIN issue_relationships r ON r.organization_id=source.organization_id AND r.first_project_id=source.project_id AND r.first_issue_id=source.id
     UNION ALL
     SELECT source.native_id, 'related'::text, 'related'::text, r.first_project_id, r.first_issue_id, r.created_at
-    FROM requested
-    JOIN issues source ON source.organization_id=sqlc.arg(organization_id) AND source.project_id=sqlc.arg(project_id) AND source.native_id=requested.native_id
+    FROM source_issues source
     JOIN issue_relationships r ON r.organization_id=source.organization_id AND r.second_project_id=source.project_id AND r.second_issue_id=source.id
 )
 SELECT c.work_item_id,c.relationship_type,c.direction,c.related_project_id,target.native_id,c.created_at,target.number,target.title,target.workflow_state_name,COALESCE(states.terminal,false),COALESCE(states.dispatchable,false),target.actor_principal_id,COALESCE(organizations.slug,'') AS organization_slug,projects.slug AS project_slug,
@@ -108,9 +108,9 @@ LEFT JOIN LATERAL (
         SELECT e.recorded_at AS closed_at FROM collaboration_events e
         JOIN project_workflow_states destination ON destination.organization_id=e.organization_id AND destination.project_id=e.project_id AND destination.name=e.to_state AND destination.terminal
         JOIN project_workflow_states origin ON origin.organization_id=e.organization_id AND origin.project_id=e.project_id AND origin.name=e.from_state AND NOT origin.terminal
-        WHERE e.organization_id=target.organization_id AND e.project_id=target.project_id AND e.work_item_id=target.native_id
+        WHERE states.terminal AND e.organization_id=target.organization_id AND e.project_id=target.project_id AND e.work_item_id=target.native_id AND e.type='workflow.transitioned'
         ORDER BY e.sequence DESC LIMIT 1
-    ) closed(closed_at) ON states.terminal
+    ) closed(closed_at) ON true
 LEFT JOIN LATERAL (
         SELECT attempts.started_at FROM native_attempts attempts
         JOIN leases ON leases.organization_id=attempts.organization_id AND leases.lease_id=attempts.lease_id AND leases.fencing_token=attempts.fencing_token
