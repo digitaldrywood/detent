@@ -517,7 +517,9 @@ func (c *ConversationService) sweepExpiredPublicationOwnersPG(ctx context.Contex
 	}
 	var deleter attachment.ArchiveContentDeleter
 	if c.Store != nil && c.Store.Contents != nil {
-		deleter, _ = c.Store.Contents.(attachment.ArchiveContentDeleter)
+		if candidate, ok := c.Store.Contents.(attachment.ArchiveContentDeleter); ok {
+			deleter = candidate
+		}
 	}
 	for _, stage := range expired {
 		planNow := c.Server.config().Now().UTC().Truncate(time.Microsecond)
