@@ -92,7 +92,7 @@ func (l *LocalGit) PrepareRework(ctx context.Context, info Info, issue Issue, op
 	return l.prepareRework(ctx, info, issue, opts, validate)
 }
 
-func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, opts MergePrepareOptions, validate func(context.Context) error) (MergePrepareResult, error) {
+func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, opts MergePrepareOptions, validate func(context.Context) error) (res MergePrepareResult, retErr error) {
 	paused, err := l.verifyReworkBranch(ctx, info, issue)
 	if err != nil {
 		if active, stateErr := rebaseInProgress(ctx, info.Path); stateErr == nil && active {
@@ -141,7 +141,13 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 		return MergePrepareResult{}, err
 	}
 	head := strings.TrimSpace(headOut)
+	origHead := head
 	var dirtySnap dirtyWorktreeSnapshot
+	defer func() {
+		if cleanupErr := dirtySnap.cleanup(); cleanupErr != nil {
+			retErr = errors.Join(retErr, cleanupErr)
+		}
+	}()
 	if dirty {
 		needsBaseUpdate := false
 		if issue.RequireCurrentBase && !issue.NoChangeNeeded && gitexec.ValidHead(base) && head != base {
@@ -321,6 +327,9 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 						}, nil
 					}
 				}
+				if err := recordWorktreePhaseRebase(ctx, info.Path, origHead, head, issue); err != nil {
+					return MergePrepareResult{}, err
+				}
 			}
 		}
 	}
@@ -343,6 +352,14 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 	return MergePrepareResult{Status: MergePrepareStatusClean, BaseSHA: base, HeadSHA: head}, nil
 }
 
+type deletedWorktreeShadow struct {
+	relPath    string
+	mode       os.FileMode
+	isSymlink  bool
+	linkTarget string
+	backupPath string
+}
+
 type dirtyWorktreeSnapshot struct {
 	origHead       string
 	origTree       string
@@ -350,13 +367,33 @@ type dirtyWorktreeSnapshot struct {
 	stagedCommit   string
 	unstagedTree   string
 	unstagedCommit string
+	shadowDir      string
+	deletedShadows []deletedWorktreeShadow
 }
 
 func (s dirtyWorktreeSnapshot) hasTracked() bool {
 	return s.stagedCommit != "" || s.unstagedCommit != ""
 }
 
+func (s dirtyWorktreeSnapshot) cleanup() error {
+	if s.shadowDir == "" {
+		return nil
+	}
+	if err := os.RemoveAll(s.shadowDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 func captureDirtyWorktreeSnapshot(ctx context.Context, path, origHead string) (snap dirtyWorktreeSnapshot, retErr error) {
+	defer func() {
+		if retErr != nil {
+			if cleanupErr := snap.cleanup(); cleanupErr != nil {
+				retErr = errors.Join(retErr, cleanupErr)
+			}
+			snap = dirtyWorktreeSnapshot{}
+		}
+	}()
 	staged, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--cached", "--ignore-submodules=none", "--name-only", "-z")
 	if err != nil {
 		return dirtyWorktreeSnapshot{}, err
@@ -379,6 +416,12 @@ func captureDirtyWorktreeSnapshot(ctx context.Context, path, origHead string) (s
 	parent := origHead
 	indexTree := snap.origTree
 	if staged != "" {
+		shadowDir, shadows, err := captureDeletedWorktreeShadows(ctx, path)
+		if err != nil {
+			return dirtyWorktreeSnapshot{}, err
+		}
+		snap.shadowDir = shadowDir
+		snap.deletedShadows = shadows
 		treeOut, err := runGitAt(ctx, path, "write-tree")
 		if err != nil {
 			return dirtyWorktreeSnapshot{}, err
@@ -431,6 +474,123 @@ func captureDirtyWorktreeSnapshot(ctx context.Context, path, origHead string) (s
 	return snap, nil
 }
 
+func captureDeletedWorktreeShadows(ctx context.Context, path string) (shadowDir string, shadows []deletedWorktreeShadow, retErr error) {
+	defer func() {
+		if retErr != nil && shadowDir != "" {
+			if removeErr := os.RemoveAll(shadowDir); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				retErr = errors.Join(retErr, removeErr)
+			}
+			shadowDir = ""
+			shadows = nil
+		}
+	}()
+	deleted, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--cached", "--no-renames", "--diff-filter=D", "--ignore-submodules=none", "--name-only", "-z")
+	if err != nil || deleted == "" {
+		return "", nil, err
+	}
+	for rel := range strings.SplitSeq(strings.TrimSuffix(deleted, "\x00"), "\x00") {
+		if rel == "" {
+			continue
+		}
+		fullPath := filepath.Join(path, filepath.FromSlash(rel))
+		info, err := os.Lstat(fullPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", nil, &ReworkPreparationError{Reason: ReworkPreparationDirtyWorktree, Err: fmt.Errorf("staged deletion %s conflicts with working tree path: %w", rel, err)}
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(fullPath)
+			if err != nil {
+				return "", nil, err
+			}
+			shadows = append(shadows, deletedWorktreeShadow{relPath: rel, isSymlink: true, linkTarget: target})
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			return "", nil, &ReworkPreparationError{Reason: ReworkPreparationDirtyWorktree, Err: fmt.Errorf("staged deletion %s is shadowed by non-regular working tree entry", rel)}
+		}
+		if shadowDir == "" {
+			shadowDir, err = os.MkdirTemp("", "detent-rework-shadow-*")
+			if err != nil {
+				return "", nil, err
+			}
+		}
+		backupPath, err := copyFileToTemp(fullPath, shadowDir)
+		if err != nil {
+			return "", nil, err
+		}
+		shadows = append(shadows, deletedWorktreeShadow{relPath: rel, mode: info.Mode().Perm(), backupPath: backupPath})
+	}
+	return shadowDir, shadows, nil
+}
+
+func copyFileToTemp(srcPath, dir string) (dstPath string, retErr error) {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, src.Close())
+	}()
+	dst, err := os.CreateTemp(dir, "shadow-*")
+	if err != nil {
+		return "", err
+	}
+	dstPath = dst.Name()
+	if _, err := io.Copy(dst, src); err != nil {
+		return "", errors.Join(err, dst.Close())
+	}
+	if err := dst.Close(); err != nil {
+		return "", err
+	}
+	return dstPath, nil
+}
+
+func restoreDeletedWorktreeShadows(path string, shadows []deletedWorktreeShadow) error {
+	for _, shadow := range shadows {
+		fullPath := filepath.Join(path, filepath.FromSlash(shadow.relPath))
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+			return err
+		}
+		if err := os.Remove(fullPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if shadow.isSymlink {
+			if err := os.Symlink(shadow.linkTarget, fullPath); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := copyFileWithMode(shadow.backupPath, fullPath, shadow.mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyFileWithMode(srcPath, dstPath string, mode os.FileMode) (retErr error) {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, src.Close())
+	}()
+	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		return errors.Join(err, dst.Close())
+	}
+	if err := dst.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(dstPath, mode)
+}
+
 func restoreDirtyWorktreeSnapshot(ctx context.Context, path string, snap dirtyWorktreeSnapshot) error {
 	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
@@ -448,14 +608,14 @@ func restoreDirtyWorktreeSnapshot(ctx context.Context, path string, snap dirtyWo
 		if _, err := runGitAt(restoreCtx, path, "read-tree", targetIndex); err != nil {
 			return err
 		}
-		return nil
+		return restoreDeletedWorktreeShadows(path, snap.deletedShadows)
 	}
 	if snap.stagedTree != "" {
 		if _, err := runGitAt(restoreCtx, path, "read-tree", "--reset", "-u", snap.stagedTree); err != nil {
 			return err
 		}
 	}
-	return nil
+	return restoreDeletedWorktreeShadows(path, snap.deletedShadows)
 }
 
 func replayDirtyWorktreeSnapshot(ctx context.Context, path string, snap dirtyWorktreeSnapshot) ([]string, bool, error) {
@@ -500,6 +660,10 @@ func replayDirtyWorktreeSnapshot(ctx context.Context, path string, snap dirtyWor
 			restoreErr := restoreDirtyWorktreeSnapshot(ctx, path, snap)
 			return nil, false, errors.Join(err, restoreErr)
 		}
+	}
+	if err := restoreDeletedWorktreeShadows(path, snap.deletedShadows); err != nil {
+		restoreErr := restoreDirtyWorktreeSnapshot(ctx, path, snap)
+		return nil, false, errors.Join(err, restoreErr)
 	}
 	return nil, false, nil
 }

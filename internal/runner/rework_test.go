@@ -1253,9 +1253,17 @@ func (e *phaseReworkExecution) RecordRoundVerdict(context.Context, progresscheck
 type completingReworkAgent struct {
 	*resolvingReworkAgent
 	complete string
+	failErr  error
 }
 
 func (a *completingReworkAgent) RunTurn(ctx context.Context, req AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
+	if a.failErr != nil {
+		err := a.failErr
+		a.failErr = nil
+		a.calls++
+		a.request = req
+		return AgentTurnResult{}, err
+	}
 	res, err := a.resolvingReworkAgent.RunTurn(ctx, req, update)
 	if err != nil {
 		return res, err
@@ -1416,15 +1424,16 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 		t.Parallel()
 		complete := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
 		for _, tc := range []struct {
-			name              string
-			retainedLease     bool
-			currentBaseWork   bool
-			retainedLostLocal bool
-			dirtyPendingEdit  bool
-			staleFence        bool
-			wantAgentCalls    int
-			wantNextPhase     string
-			wantOnNewBase     bool
+			name                 string
+			retainedLease        bool
+			currentBaseWork      bool
+			interruptAfterRebase bool
+			retainedLostLocal    bool
+			dirtyPendingEdit     bool
+			staleFence           bool
+			wantAgentCalls       int
+			wantNextPhase        string
+			wantOnNewBase        bool
 		}{
 			{
 				name:           "ordinary resume with retained lease preserves phase commit and next phase",
@@ -1445,6 +1454,15 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				wantAgentCalls:  1,
 				wantNextPhase:   "implement",
 				wantOnNewBase:   true,
+			},
+			{
+				name:                 "current-base rework with retained lease interrupted after rebase resumes against original receipt",
+				retainedLease:        true,
+				currentBaseWork:      true,
+				interruptAfterRebase: true,
+				wantAgentCalls:       2,
+				wantNextPhase:        "implement",
+				wantOnNewBase:        true,
 			},
 			{
 				name:             "current-base rework with retained dirty edit preserves pending edit on current base",
@@ -1622,6 +1640,9 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					}
 				}
 				agent := &completingReworkAgent{resolvingReworkAgent: baseAgent, complete: complete}
+				if tc.interruptAfterRebase {
+					agent.failErr = errors.New("interrupted after rebase before phase publication")
+				}
 
 				cfg := config.Default()
 				cfg.Tracker.Kind = config.TrackerHubNative
@@ -1639,13 +1660,33 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				result, err := r.Run(t.Context(), RunRequest{
+				runReq := RunRequest{
 					ProjectID:        priorScope.Project,
 					Mode:             RunModeImplement,
 					Issue:            issue,
 					Execution:        exec,
 					AttemptWorkspace: runScope,
-				})
+				}
+				if tc.interruptAfterRebase {
+					firstRes, firstErr := r.Run(t.Context(), runReq)
+					if firstErr == nil && firstRes.FinalState == FinalStateCompleted {
+						t.Fatalf("expected first interrupted run to fail before publishing phase receipt, got %+v", firstRes)
+					}
+					if len(exec.recordedReceipts) != 0 {
+						t.Fatalf("interrupted run unexpectedly recorded phase receipts: %+v", exec.recordedReceipts)
+					}
+					rebasedHead := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "HEAD"))
+					if rebasedHead == phaseHead {
+						t.Fatalf("interrupted run did not rebase checkout beyond %s", phaseHead)
+					}
+					if got := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "merge-base", "HEAD", newBase)); got != newBase {
+						t.Fatalf("interrupted checkout %s does not descend from %s", rebasedHead, newBase)
+					}
+					if exec.continuation.LastPushed == nil || exec.continuation.LastPushed.HeadSHA != phaseHead {
+						t.Fatalf("expected original receipt %s to remain authoritative, got %+v", phaseHead, exec.continuation.LastPushed)
+					}
+				}
+				result, err := r.Run(t.Context(), runReq)
 				if tc.retainedLostLocal {
 					if !errors.Is(err, workspace.ErrItemPhaseSource) || agent.calls != 0 {
 						t.Fatalf("retained lost local commit err=%v calls=%d, want ErrItemPhaseSource and 0 calls", err, agent.calls)
