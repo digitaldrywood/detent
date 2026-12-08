@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +45,8 @@ func TestSpriteRunnerWake(t *testing.T) {
 	t.Run("managed sprite members", testWakeManagedSpriteMembers)
 	t.Run("for remote checks", testWakeSpriteRunnersForRemoteChecks)
 	t.Run("for remote checks ignores busy awake sprite", testWakeSpriteRunnersForRemoteChecksIgnoresBusyAwakeSprite)
+	t.Run("for remote checks targets check workers", testWakeSpriteRunnersForRemoteChecksTargetsCheckWorkers)
+	t.Run("sprite pool snapshot retains check worker for remote check demand", testSpritePoolSnapshotRetainsCheckWorkerForRemoteCheckDemand)
 	t.Run("get remote check job keeps paused sprite awake while running", testGetRemoteCheckJobKeepsPausedSpriteAwakeWhileRunning)
 }
 
@@ -998,6 +1001,207 @@ func testWakeSpriteRunnersForRemoteChecksIgnoresBusyAwakeSprite(t *testing.T) {
 
 	if len(gotPaths) != 1 || gotPaths[0] != "/v1/sprites/sprite-beta/services/detent-runner/start" {
 		t.Fatalf("wake paths with busy awake sprite-alpha = %v, want wake for sprite-beta", gotPaths)
+	}
+}
+
+func testWakeSpriteRunnersForRemoteChecksTargetsCheckWorkers(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name                   string
+		spriteNames            []string
+		firstAwake             bool
+		firstTags              []string
+		secondTags             []string
+		zeroCapacity           bool
+		secondPreviouslyServed bool
+		replayRunningPaused    bool
+		wantPaths              []string
+	}{
+		{
+			name:        "awake agent sprite does not suppress sleeping check-worker",
+			spriteNames: []string{"sprite-agent", "sprite-check"},
+			firstAwake:  true,
+			secondTags:  []string{"check-worker"},
+			wantPaths:   []string{"/v1/sprites/sprite-check/services/detent-runner/start"},
+		},
+		{
+			name:        "sleeping agent sprite sorting earlier is skipped in favor of check-worker",
+			spriteNames: []string{"sprite-agent", "sprite-check"},
+			secondTags:  []string{"check-worker"},
+			wantPaths:   []string{"/v1/sprites/sprite-check/services/detent-runner/start"},
+		},
+		{
+			name:         "awake zero-capacity check-worker suppresses second sleeping check-worker",
+			spriteNames:  []string{"sprite-check-a", "sprite-check-b"},
+			firstAwake:   true,
+			firstTags:    []string{"check-worker"},
+			secondTags:   []string{"check-worker"},
+			zeroCapacity: true,
+			wantPaths:    nil,
+		},
+		{
+			name:                   "previously serving untagged check-worker wakes despite awake agent sprite",
+			spriteNames:            []string{"sprite-agent", "sprite-check"},
+			firstAwake:             true,
+			secondPreviouslyServed: true,
+			wantPaths:              []string{"/v1/sprites/sprite-check/services/detent-runner/start"},
+		},
+		{
+			name:                "idempotent replay of running job wakes paused claiming sprite",
+			spriteNames:         []string{"sprite-check"},
+			firstAwake:          true,
+			firstTags:           []string{"check-worker"},
+			replayRunningPaused: true,
+			wantPaths:           []string{"/v1/sprites/sprite-check/services/detent-runner/start"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			var wakePaths []string
+			client := &http.Client{Transport: spritesTestTransport(func(request *http.Request) (*http.Response, error) {
+				if request.Method == http.MethodPost {
+					mu.Lock()
+					wakePaths = append(wakePaths, request.URL.Path)
+					mu.Unlock()
+				}
+				return spritesTestResponse(`{"type":"complete"}`, http.StatusOK), nil
+			})}
+
+			f, scope, runners := newSpriteWakeFixture(t, client, true, time.Minute, tt.spriteNames...)
+			submitter := placementFixtureRunner(t, f, "local-submitter", "acct", false, 4, "gpt-5.4")
+
+			var clockMu sync.Mutex
+			now := f.service.config.Clock()
+			f.service.config.Clock = func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return now
+			}
+
+			if len(tt.firstTags) > 0 {
+				spriteFixtureExec(t, f, `UPDATE runner_identities SET tags=$3 WHERE organization_id=$1 AND runner_id=$2`, scope.Organization, runners[0].binding.RunnerID, tt.firstTags)
+			}
+			if len(tt.secondTags) > 0 && len(runners) > 1 {
+				spriteFixtureExec(t, f, `UPDATE runner_identities SET tags=$3 WHERE organization_id=$1 AND runner_id=$2`, scope.Organization, runners[1].binding.RunnerID, tt.secondTags)
+			}
+			if tt.zeroCapacity {
+				for _, runner := range runners {
+					spriteFixtureExec(t, f, `UPDATE runner_identities SET capacity_limit=0 WHERE organization_id=$1 AND runner_id=$2`, scope.Organization, runner.binding.RunnerID)
+				}
+			}
+			if tt.firstAwake {
+				placementFixtureHeartbeat(t, f, runners[0].binding.RunnerID, now)
+			}
+			if tt.secondPreviouslyServed && len(runners) > 1 {
+				spriteFixtureExec(t, f, `INSERT INTO remote_check_jobs (organization_id, project_id, job_id, idempotency_key, head_sha, command, status, claimed_by_runner_id, failure_attribution, attempt, max_attempts, created_at, updated_at) VALUES ($1, $2, 'chk_prev', 'idem_prev', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'make pr-gate', 'completed', $3, '', 1, 2, $4, $4)`, scope.Organization, scope.Project, runners[1].binding.RunnerID, now.Add(-time.Hour))
+			}
+
+			payload := map[string]any{
+				"idempotency_key": "key-check-target",
+				"work_item_id":    "wi-remote-check-target",
+				"head_sha":        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				"git_ref":         "refs/detent/checks/wi-remote-check-target/key-1",
+				"command":         "make pr-gate",
+				"required_os":     "linux",
+			}
+			resp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/check-jobs", submitter.redemption.Credential, payload)
+			requireNativeStatus(t, resp, http.StatusOK)
+			f.service.spriteWakeWork.Wait()
+
+			if tt.replayRunningPaused {
+				claimResp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/check-jobs/claim", runners[0].redemption.Credential, tracker.RemoteCheckJobClaimRequest{
+					RunnerID:            runners[0].binding.RunnerID,
+					RunnerOS:            "linux",
+					RunnerArch:          "amd64",
+					LeaseDurationSecond: 300,
+				})
+				requireNativeStatus(t, claimResp, http.StatusOK)
+				clockMu.Lock()
+				now = now.Add(30 * time.Second)
+				clockMu.Unlock()
+				replayResp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/check-jobs", submitter.redemption.Credential, payload)
+				requireNativeStatus(t, replayResp, http.StatusOK)
+				f.service.spriteWakeWork.Wait()
+			}
+
+			mu.Lock()
+			gotPaths := append([]string(nil), wakePaths...)
+			mu.Unlock()
+
+			if !slices.Equal(gotPaths, tt.wantPaths) {
+				t.Fatalf("wake paths = %v, want %v", gotPaths, tt.wantPaths)
+			}
+		})
+	}
+}
+
+func testSpritePoolSnapshotRetainsCheckWorkerForRemoteCheckDemand(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name     string
+		jobState string
+		wantIdle int
+	}{
+		{name: "queued remote check job retains check-worker out of idle", jobState: "queued", wantIdle: 0},
+		{name: "running remote check job retains check-worker out of idle", jobState: "running", wantIdle: 0},
+		{name: "no pending or running remote check jobs allows check-worker to be idle", jobState: "none", wantIdle: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			client := &http.Client{Transport: spritesTestTransport(func(*http.Request) (*http.Response, error) {
+				return spritesTestResponse(`{"type":"complete"}`, http.StatusOK), nil
+			})}
+			f, scope, runners := newSpriteWakeFixture(t, client, true, time.Second, "sprite-check")
+			submitter := placementFixtureRunner(t, f, "local-submitter", "acct", false, 4, "gpt-5.4")
+
+			now := f.service.config.Clock()
+			staleIdle := now.Add(-time.Hour)
+			spriteFixtureExec(t, f, `UPDATE runner_identities SET tags=$3 WHERE organization_id=$1 AND runner_id=$2`, scope.Organization, runners[0].binding.RunnerID, []string{"check-worker"})
+			setPlacementFixture(t, f, policy.Placement{Mode: "blended"}, 2)
+			createSpriteMemberFixture(t, f, runnerstore.SpriteMembership{
+				Name:                 runners[0].redemption.Hostname,
+				ProviderOrganization: "detent-test",
+				EnrollmentID:         runners[0].enrollment.ID,
+				State:                "enrolled",
+			})
+			spriteFixtureExec(t, f, `UPDATE runner_sprite_memberships SET idle_since=$3 WHERE organization_id=$1 AND name=$2`, scope.Organization, runners[0].redemption.Hostname, staleIdle)
+
+			if tt.jobState == "queued" || tt.jobState == "running" {
+				submitResp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/check-jobs", submitter.redemption.Credential, map[string]any{
+					"idempotency_key": "key-demand-" + tt.jobState,
+					"work_item_id":    "wi-demand",
+					"head_sha":        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					"git_ref":         "refs/detent/checks/wi-demand/" + tt.jobState,
+					"command":         "make pr-gate",
+					"required_os":     "linux",
+				})
+				requireNativeStatus(t, submitResp, http.StatusOK)
+				f.service.spriteWakeWork.Wait()
+				if tt.jobState == "running" {
+					claimResp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/check-jobs/claim", runners[0].redemption.Credential, tracker.RemoteCheckJobClaimRequest{
+						RunnerID:            runners[0].binding.RunnerID,
+						RunnerOS:            "linux",
+						RunnerArch:          "amd64",
+						LeaseDurationSecond: 300,
+					})
+					requireNativeStatus(t, claimResp, http.StatusOK)
+				}
+			}
+
+			ops := f.service.projectSpriteOps()
+			view, err := ops.ReadSpritePoolController(t.Context(), hubscope.NativeScope{Organization: scope.Organization})
+			if err != nil {
+				t.Fatalf("ReadSpritePoolController: %v", err)
+			}
+			input, idle, err := ops.SpritePoolSnapshot(t.Context(), hubscope.NativeScope{Organization: scope.Organization}, view)
+			if err != nil {
+				t.Fatalf("SpritePoolSnapshot: %v", err)
+			}
+			if len(idle) != tt.wantIdle || input.Idle != tt.wantIdle {
+				t.Fatalf("idle = %d (input.Idle=%d), want %d", len(idle), input.Idle, tt.wantIdle)
+			}
+		})
 	}
 }
 

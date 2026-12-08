@@ -24,6 +24,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/sprites"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -269,6 +270,18 @@ func (s *SpriteService) WakeSpriteRunnersForRemoteChecks(ctx context.Context, sc
 		name          string
 		projectScoped bool
 	}
+	type remoteCheckSpriteCandidate struct {
+		runnerID      string
+		machineID     tracker.MachineID
+		name          string
+		projectScoped bool
+		taggedCheck   bool
+		paused        bool
+		pending       bool
+		wakeFailed    bool
+		used          int
+		capacityLimit int
+	}
 	var (
 		claimable      int64
 		awakeOrPending int
@@ -317,6 +330,7 @@ func (s *SpriteService) WakeSpriteRunnersForRemoteChecks(ctx context.Context, sc
 		if err != nil {
 			return err
 		}
+		var candidates []remoteCheckSpriteCandidate
 		for offset := 0; ; offset += corestore.MaxPageSize {
 			page, err := reader.RunnerProjectRoutingRecords(ctx, scope.Project, corestore.MaxPageSize, offset, now)
 			if err != nil {
@@ -361,31 +375,78 @@ func (s *SpriteService) WakeSpriteRunnersForRemoteChecks(ctx context.Context, sc
 				paused := now.Sub(rview.LastHeartbeatAt) >= SpriteRunnerIdle
 				woke := record.Record.Machine.SpriteWokenAt
 				pending := paused && woke != nil && !now.Before(*woke) && now.Sub(*woke) < time.Minute
-				if !paused {
-					if rview.Used < rview.CapacityLimit {
-						awakeOrPending++
-					}
-					continue
-				}
-				if pending {
-					awakeOrPending++
-					continue
-				}
 				failedAt := record.Record.Machine.SpriteWakeFailedAt
-				if failedAt != nil && !now.Before(*failedAt) && now.Sub(*failedAt) < time.Minute {
-					continue
-				}
-				sleeping = append(sleeping, sleepingSprite{
+				wakeFailed := failedAt != nil && !now.Before(*failedAt) && now.Sub(*failedAt) < time.Minute
+				candidates = append(candidates, remoteCheckSpriteCandidate{
 					runnerID:      rview.RunnerID,
 					machineID:     rview.MachineID,
 					name:          rview.Hostname,
 					projectScoped: rview.Scope != "organization",
+					taggedCheck:   runnerauth.HasCheckWorkerTag(rview.Tags),
+					paused:        paused,
+					pending:       pending,
+					wakeFailed:    wakeFailed,
+					used:          rview.Used,
+					capacityLimit: rview.CapacityLimit,
 				})
 			}
 			if len(page) < corestore.MaxPageSize {
-				return nil
+				break
 			}
 		}
+		if len(candidates) == 0 {
+			return nil
+		}
+		var untaggedIDs []string
+		for _, candidate := range candidates {
+			if !candidate.taggedCheck {
+				untaggedIDs = append(untaggedIDs, candidate.runnerID)
+			}
+		}
+		var remoteCheckRunners map[string]bool
+		if len(untaggedIDs) > 0 {
+			remoteCheckRunners, err = remoteStore.ListRemoteCheckRunners(ctx, untaggedIDs)
+			if err != nil {
+				return err
+			}
+		}
+		hasCheckWorkers := false
+		for _, candidate := range candidates {
+			if candidate.taggedCheck || remoteCheckRunners[candidate.runnerID] {
+				hasCheckWorkers = true
+				break
+			}
+		}
+		for _, candidate := range candidates {
+			isCheckWorker := candidate.taggedCheck || remoteCheckRunners[candidate.runnerID]
+			if hasCheckWorkers && !isCheckWorker {
+				continue
+			}
+			if !candidate.paused {
+				if isCheckWorker {
+					if candidate.capacityLimit == 0 || candidate.used < candidate.capacityLimit {
+						awakeOrPending++
+					}
+				} else if candidate.used < candidate.capacityLimit {
+					awakeOrPending++
+				}
+				continue
+			}
+			if candidate.pending {
+				awakeOrPending++
+				continue
+			}
+			if candidate.wakeFailed {
+				continue
+			}
+			sleeping = append(sleeping, sleepingSprite{
+				runnerID:      candidate.runnerID,
+				machineID:     candidate.machineID,
+				name:          candidate.name,
+				projectScoped: candidate.projectScoped,
+			})
+		}
+		return nil
 	})
 	if err != nil {
 		return 0, err
@@ -618,24 +679,31 @@ func (s *SpriteService) WakeOrganizationSpriteRunners(ctx context.Context, scope
 		}
 		return strings.Compare(string(a.project), string(b.project))
 	})
+	var errs []error
 	total := 0
 	for _, target := range targets {
 		scope.Project = target.project
 		count, err := s.WakeSpriteRunners(ctx, scope, target.state)
-		if err != nil {
-			return total, err
-		}
 		total += count
+		if err != nil {
+			if ctx.Err() != nil {
+				return total, err
+			}
+			errs = append(errs, err)
+		}
 	}
 	for _, target := range remoteCheckTargets {
 		scope.Project = target.project
 		count, err := s.WakeSpriteRunnersForRemoteChecks(ctx, scope)
-		if err != nil {
-			return total, err
-		}
 		total += count
+		if err != nil {
+			if ctx.Err() != nil {
+				return total, err
+			}
+			errs = append(errs, err)
+		}
 	}
-	return total, nil
+	return total, errors.Join(errs...)
 }
 
 func (s *SpriteService) recordSpriteWakeFacts(ctx context.Context, scope hubscope.NativeScope, candidate spriteWakeCandidate, failedAt string, started bool) error {

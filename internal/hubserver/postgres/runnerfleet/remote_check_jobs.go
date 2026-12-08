@@ -128,6 +128,17 @@ func CountClaimableRemoteCheckJobs(ctx context.Context, tx pgcore.Transaction, p
 	return count, pgcore.MapError(ctx, err)
 }
 
+func CountOrgRunningRemoteCheckJobs(ctx context.Context, tx pgcore.Transaction, now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	count, err := tx.Queries.CountOrgRunningRemoteCheckJobs(ctx, pgquery.CountOrgRunningRemoteCheckJobsParams{
+		OrganizationID: tx.Organization,
+		Now:            now.UTC(),
+	})
+	return count, pgcore.MapError(ctx, err)
+}
+
 func ListRemoteCheckRunners(ctx context.Context, tx pgcore.Transaction, runnerIDs []string) (map[string]bool, error) {
 	if len(runnerIDs) == 0 {
 		return map[string]bool{}, nil
