@@ -52,6 +52,12 @@ func (f *conversationContentFixture) setOnDelete(fn func(string) error) {
 	f.onDelete = fn
 }
 
+func (f *conversationContentFixture) setBeforeWrite(fn func(string, []byte) error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.beforeWrite = fn
+}
+
 func (f *conversationContentFixture) setAfterPublish(fn func(string)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

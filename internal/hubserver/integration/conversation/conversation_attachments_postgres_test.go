@@ -2460,6 +2460,7 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	hubfixture.Decode(t, firstSameKeyResp, &firstSameKey)
 	firstSameKeyObj := readContentObject(t, fixtures[1], fixtures[1].id, firstSameKey.ID)
 	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, firstSameKey.URL, h.AdminToken(), nil), http.StatusNoContent)
+	advanceClock(conversationstore.AttachmentReclaimLease)
 	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 1 {
 		t.Fatalf("sweep after first overlapping upload deletion = %d, %v; want 1", swept, err)
 	}
@@ -2490,6 +2491,75 @@ func TestConversationAttachmentPostgresReclaim(t *testing.T) {
 	}
 	if collab, _ := readCharges(t, fixtures[1].org); collab != sameKeyCollabBefore+int64(len(sameKeyPayload)) {
 		t.Fatalf("charge after fresh upload = %d; want %d", collab, sameKeyCollabBefore+int64(len(sameKeyPayload)))
+	}
+
+	// Overlapping same-key uploads where one pauses after staging and before its object write: each pending write keeps its own staging owner so maintenance does not delete and refund the blob before the pending write settles, and replaying maintenance after settlement removes the physical key and returns both charge counters to baseline.
+	beforeWriteCollabBefore, beforeWriteArchiveBefore := readCharges(t, fixtures[1].org)
+	beforeWriteOtherCollabBefore, beforeWriteOtherArchiveBefore := readCharges(t, fixtures[0].org)
+	beforeWritePayload := []byte("overlapping same-key upload before-write payload")
+	beforeWriteID := hubapi.NewID("idem")
+	beforeWriteExpected, _, err := attachment.PrepareArchive(string(fixtures[1].org), 1, bytes.NewReader(beforeWritePayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeWritePaused := make(chan struct{})
+	resumeBeforeWrite := make(chan struct{})
+	var beforeWriteOnce sync.Once
+	objects.setBeforeWrite(func(key string, _ []byte) error {
+		if !strings.HasSuffix(key, "/"+beforeWriteExpected.SHA256) {
+			return nil
+		}
+		beforeWriteOnce.Do(func() {
+			close(beforeWritePaused)
+			<-resumeBeforeWrite
+		})
+		return nil
+	})
+	pausedWriteRespCh := make(chan *httptest.ResponseRecorder, 1)
+	var beforeWriteWG sync.WaitGroup
+	beforeWriteWG.Go(func() {
+		pausedWriteRespCh <- postConversationAttachment(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "overlap-before-write.txt", "text/plain", beforeWritePayload, beforeWriteID)
+	})
+	t.Cleanup(func() {
+		objects.setBeforeWrite(nil)
+		select {
+		case <-resumeBeforeWrite:
+		default:
+			close(resumeBeforeWrite)
+		}
+		beforeWriteWG.Wait()
+	})
+	<-beforeWritePaused
+	objects.setBeforeWrite(nil)
+	firstBeforeWriteResp := postConversationAttachment(t, h.Handler(), fixtures[1].base, h.AdminToken(), fixtures[1].id, "overlap-before-write.txt", "text/plain", beforeWritePayload, beforeWriteID)
+	hubfixture.RequireStatus(t, firstBeforeWriteResp, http.StatusCreated)
+	var firstBeforeWrite conversation.AttachmentUpload
+	hubfixture.Decode(t, firstBeforeWriteResp, &firstBeforeWrite)
+	firstBeforeWriteObj := readContentObject(t, fixtures[1], fixtures[1].id, firstBeforeWrite.ID)
+	hubfixture.RequireStatus(t, h.Request(t, http.MethodDelete, firstBeforeWrite.URL, h.AdminToken(), nil), http.StatusNoContent)
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("sweep while overlapping upload paused before object write = %d, %v; want 0", swept, err)
+	}
+	close(resumeBeforeWrite)
+	pausedWriteResp := <-pausedWriteRespCh
+	hubfixture.RequireStatus(t, pausedWriteResp, http.StatusConflict)
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 1 {
+		t.Fatalf("sweep after paused before-write upload settled = %d, %v; want 1", swept, err)
+	}
+	if swept, err := sweeper1.SweepAttachments(t.Context()); err != nil || swept != 0 {
+		t.Fatalf("replayed sweep after paused before-write upload settled = %d, %v; want 0", swept, err)
+	}
+	if _, err := objects.ReadContent(t.Context(), string(fixtures[1].org), firstBeforeWriteObj.Reference); err == nil {
+		t.Fatal("physical blob remained present after paused before-write upload settled and maintenance replayed")
+	}
+	if collab, arch := readCharges(t, fixtures[1].org); collab != beforeWriteCollabBefore || arch != beforeWriteArchiveBefore {
+		t.Fatalf("charges after paused before-write overlap = (%d, %d); want (%d, %d)", collab, arch, beforeWriteCollabBefore, beforeWriteArchiveBefore)
+	}
+	if att, own, cnt, arc := countRefs(t, fixtures[1].org, firstBeforeWriteObj.ID, firstBeforeWriteObj.ArchiveID); att != 0 || own != 0 || cnt != 0 || arc != 0 {
+		t.Fatalf("refs after paused before-write overlap = (%d,%d,%d,%d); want (0,0,0,0)", att, own, cnt, arc)
+	}
+	if collab, arch := readCharges(t, fixtures[0].org); collab != beforeWriteOtherCollabBefore || arch != beforeWriteOtherArchiveBefore {
+		t.Fatalf("other tenant charges after paused before-write overlap = (%d, %d); want (%d, %d)", collab, arch, beforeWriteOtherCollabBefore, beforeWriteOtherArchiveBefore)
 	}
 
 	// Expired conversation-publication owners on a deleted attachment drain within the bounded per-tick sweep batch instead of deleting all owners inline during reclaim planning.

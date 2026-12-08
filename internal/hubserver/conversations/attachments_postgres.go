@@ -127,7 +127,7 @@ func (s *Server) commandUploadAttachmentPG(ctx context.Context, scope hubauth.In
 	_, supportsScoped := s.conversations().Store.Contents.(attachment.ArchiveContentReferencePublisher)
 	archive := prepared
 	now := s.config().Now().UTC().Truncate(time.Microsecond)
-	stage := artifactstore.ArchiveOwner{OrganizationID: scope.Organization, Kind: "conversation-upload", ID: string(scope.Project) + "/" + ref, CreatedAt: now}
+	stage := artifactstore.ArchiveOwner{OrganizationID: scope.Organization, Kind: "conversation-upload", ID: string(scope.Project) + "/" + ref + "/" + hubapi.NewID("upload"), CreatedAt: now}
 	err = s.config().TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		owner, ok := w.(conversationstore.AttachmentWriter)
 		if !ok {
