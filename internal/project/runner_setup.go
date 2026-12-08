@@ -28,29 +28,108 @@ import (
 
 const (
 	runnerSetupOutputLimit    = 1500
+	runnerSetupPendingLimit   = 256
+	runnerSetupPendingOverlap = 128
 	runnerSetupCleanupTimeout = 15 * time.Second
 	runnerSetupMaxSymlinkHops = 40
 )
 
 var (
 	runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
+	runnerSetupPEMBegin       = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+	runnerSetupPEMEnd         = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
 	runnerSetupSourceLock     = workspace.AcquireSourceOperation
 )
 
 type runnerSetupOutput struct {
 	mu        sync.Mutex
 	data      []byte
+	pending   []byte
 	truncated bool
+	inPEM     bool
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
-	b.append(p)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(p) == 0 {
+		return 0, nil
+	}
+	b.pending = append(b.pending, p...)
+	for {
+		idx := bytes.IndexByte(b.pending, '\n')
+		if idx < 0 {
+			break
+		}
+		b.processSegment(b.pending[:idx+1])
+		remaining := len(b.pending) - (idx + 1)
+		copy(b.pending, b.pending[idx+1:])
+		b.pending = b.pending[:remaining]
+	}
+	if len(b.pending) > runnerSetupPendingLimit {
+		b.drainPendingDelimiters()
+		if len(b.pending) > runnerSetupPendingLimit {
+			cut := len(b.pending) - runnerSetupPendingOverlap
+			if !b.inPEM {
+				b.appendTail(b.pending[:cut])
+			}
+			copy(b.pending, b.pending[cut:])
+			b.pending = b.pending[:runnerSetupPendingOverlap]
+		}
+	}
 	return len(p), nil
 }
 
-func (b *runnerSetupOutput) append(p []byte) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+func (b *runnerSetupOutput) drainPendingDelimiters() {
+	for len(b.pending) > 0 {
+		if !b.inPEM {
+			loc := runnerSetupPEMBegin.FindIndex(b.pending)
+			if loc == nil {
+				return
+			}
+			b.appendTail(b.pending[:loc[0]])
+			b.appendTail([]byte("[redacted]"))
+			b.inPEM = true
+			remaining := len(b.pending) - loc[1]
+			copy(b.pending, b.pending[loc[1]:])
+			b.pending = b.pending[:remaining]
+			continue
+		}
+		loc := runnerSetupPEMEnd.FindIndex(b.pending)
+		if loc == nil {
+			return
+		}
+		b.inPEM = false
+		remaining := len(b.pending) - loc[1]
+		copy(b.pending, b.pending[loc[1]:])
+		b.pending = b.pending[:remaining]
+	}
+}
+
+func (b *runnerSetupOutput) processSegment(seg []byte) {
+	for len(seg) > 0 {
+		if !b.inPEM {
+			loc := runnerSetupPEMBegin.FindIndex(seg)
+			if loc == nil {
+				b.appendTail(seg)
+				return
+			}
+			b.appendTail(seg[:loc[0]])
+			b.appendTail([]byte("[redacted]"))
+			b.inPEM = true
+			seg = seg[loc[1]:]
+			continue
+		}
+		loc := runnerSetupPEMEnd.FindIndex(seg)
+		if loc == nil {
+			return
+		}
+		b.inPEM = false
+		seg = seg[loc[1]:]
+	}
+}
+
+func (b *runnerSetupOutput) appendTail(p []byte) {
 	if len(p) == 0 {
 		return
 	}
@@ -70,6 +149,19 @@ func (b *runnerSetupOutput) append(p []byte) {
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if len(b.pending) > 0 {
+		snapshot := runnerSetupOutput{
+			data:      append([]byte(nil), b.data...),
+			truncated: b.truncated,
+			inPEM:     b.inPEM,
+		}
+		snapshot.processSegment(b.pending)
+		return snapshot.formatTail()
+	}
+	return b.formatTail()
+}
+
+func (b *runnerSetupOutput) formatTail() string {
 	if len(b.data) == 0 {
 		if b.truncated {
 			return "[output truncated]"
@@ -507,11 +599,14 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 	}
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
 		workflowDir := filepath.Dir(workflowPath)
-		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) || runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) {
 			return workflowDir, nil
 		}
-		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && runnerSetupPathExists(filepath.Join(toplevel, script)) {
+		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" {
 			return toplevel, nil
+		}
+		if runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+			return workflowDir, nil
 		}
 		if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, script)) {
 			return workdir, nil
