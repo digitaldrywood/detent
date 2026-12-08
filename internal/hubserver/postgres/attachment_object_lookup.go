@@ -89,4 +89,22 @@ EXISTS (SELECT 1 FROM hosted_billing_retired WHERE organization_id=$1 AND object
 EXISTS (SELECT 1 FROM hosted_plan_audit WHERE organization_id=$1 AND object_key=c.key) OR
 EXISTS (SELECT 1 FROM onboarding_issue_intake WHERE organization_id=$1 AND payload_object_key=c.key) OR
 EXISTS (SELECT 1 FROM project_actions WHERE organization_id=$1 AND command_object_key=c.key) OR
-EXISTS (SELECT 1 FROM runner_audit_dispositions WHERE organization_id=$1 AND payload_object_key=c.key)`
+EXISTS (SELECT 1 FROM runner_audit_dispositions WHERE organization_id=$1 AND payload_object_key=c.key) OR
+EXISTS (SELECT 1 FROM runner_project_configurations WHERE organization_id=$1 AND payload_object_key=c.key) OR
+EXISTS (SELECT 1 FROM runner_project_configurations WHERE organization_id=$1 AND request_payload_object_key=c.key) OR
+EXISTS (SELECT 1 FROM runner_project_configurations WHERE organization_id=$1 AND observation_payload_object_key=c.key) OR
+EXISTS (SELECT 1 FROM runner_configuration_snapshots WHERE organization_id=$1 AND defaults_object_key=c.key) OR
+EXISTS (SELECT 1 FROM change_versions WHERE organization_id=$1 AND landed_object_key=c.key) OR
+EXISTS (SELECT 1 FROM project_action_runs WHERE organization_id=$1 AND command_object_key=c.key) OR
+EXISTS (SELECT 1 FROM project_action_runs WHERE organization_id=$1 AND output_object_key=c.key) OR
+EXISTS (SELECT 1 FROM runner_process_receipts WHERE organization_id=$1 AND registration_object_key=c.key) OR
+EXISTS (SELECT 1 FROM runner_process_receipts WHERE organization_id=$1 AND reap_object_key=c.key) OR
+EXISTS (SELECT 1 FROM github_cutovers WHERE organization_id=$1 AND receipt_object_key=c.key) OR
+EXISTS (SELECT 1 FROM github_outbound WHERE organization_id=$1 AND payload_object_key=c.key) OR
+EXISTS (SELECT 1 FROM github_webhook_receipts WHERE organization_id=$1 AND payload_object_key=c.key) OR
+EXISTS (SELECT 1 FROM neutral_import_records WHERE organization_id=$1 AND payload_object_key=c.key) OR
+EXISTS (SELECT 1 FROM hosted_runtime_revisions WHERE organization_id=$1 AND object_key=c.key) OR
+EXISTS (SELECT 1 FROM organization_sprite_pools WHERE organization_id=$1 AND bootstrap_object_key=c.key) OR
+EXISTS (SELECT 1 FROM sprite_lifecycle_operations WHERE organization_id=$1 AND receipt_object_key=c.key) OR
+EXISTS (SELECT 1 FROM scheduler_event_heads WHERE organization_id=$1 AND payload_object_key=c.key) OR
+EXISTS (SELECT 1 FROM workspace_terminal_recordings WHERE organization_id=$1 AND cast_object_key=c.key)`
