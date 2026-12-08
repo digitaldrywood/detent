@@ -18,7 +18,7 @@ STEPS = (
     "security", "browser",
 )
 PRIORITY = (
-    "assets", "generated", "full", "race", "browser", "lint", "app",
+    "assets", "generated", "full", "browser", "lint", "app", "race",
     "migrations", "build", "windows-build-amd64",
     "windows-vet", "windows-build-arm64", "vet", "subprocess-lifecycle", "security",
 )
@@ -31,11 +31,7 @@ SMOKE_SPECS = (
 def dependencies(step):
     if step in ("assets", "generated", "migrations"):
         return set()
-    if step == "app":
-        return {"assets"}
-    if step == "race":
-        return {"assets", "generated", "full"}
-    return {"assets", "generated"}
+    return {"assets"}
 
 
 MULTI_PROCESS_STEPS = frozenset(("full", "race", "browser", "app", "lint"))
@@ -61,9 +57,12 @@ def core_share(budget, total):
 
 
 def step_environment(step, budget, total):
-    cores = (os.cpu_count() or 1) if step == "race" else core_share(budget, total)
-    env = dict(os.environ, TEST_PROCS=str(budget), GOMAXPROCS=str(cores))
-    env["GOFLAGS"] = shlex.join([*shlex.split(env.get("GOFLAGS", "")), f"-p={budget}"])
+    cores = max(2, core_share(budget, total))
+    go_procs = max(2, budget) if total >= 8 and step in (
+        "generated", "build", "vet", "windows-build-amd64", "windows-vet", "windows-build-arm64",
+    ) else budget
+    env = dict(os.environ, TEST_PROCS=str(go_procs), GOMAXPROCS=str(cores))
+    env["GOFLAGS"] = shlex.join([*shlex.split(env.get("GOFLAGS", "")), f"-p={go_procs}"])
     return env
 
 

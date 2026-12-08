@@ -18,6 +18,7 @@ import (
 )
 
 func TestAttachmentReferenceBound(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	pgstoretest.SeedCore(t, admin)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
@@ -78,6 +79,7 @@ func TestAttachmentReferenceBound(t *testing.T) {
 }
 
 func TestAttachmentObjectLookupProtectsTenantHistory(t *testing.T) {
+	t.Parallel()
 	r, _ := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	keys := map[tracker.OrganizationID]string{}
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
@@ -122,6 +124,7 @@ func TestAttachmentObjectLookupProtectsTenantHistory(t *testing.T) {
 }
 
 func TestAttachmentReferencesFollowTheirSourceText(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	pgstoretest.SeedCore(t, admin)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())

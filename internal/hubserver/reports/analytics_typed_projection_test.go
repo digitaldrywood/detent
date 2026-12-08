@@ -7,6 +7,7 @@ import (
 )
 
 func TestAnalyticsFailureTime(t *testing.T) {
+	t.Parallel()
 	observed := time.Date(2026, 10, 25, 0, 0, 0, 7, time.UTC)
 	updated := "2026-10-25T01:00:00Z"
 	for _, test := range []struct {

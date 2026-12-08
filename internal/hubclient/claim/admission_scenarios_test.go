@@ -91,6 +91,7 @@ func runNativeRecordedDependencyAdmission(t *testing.T, factories scenariotest.C
 		{name: "configuration change permits dependency recovery", refusal: "policy"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			if test.transfer != "" {
 				runNativeDependencyTransfer(t, factories, test.transfer)
 				return

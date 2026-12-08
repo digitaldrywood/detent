@@ -13,6 +13,7 @@ import (
 )
 
 func TestTenantDiagnosticsReconstructsHistoricalTodoAndLeaseOccupancy(t *testing.T) {
+	t.Parallel()
 	from := time.Date(2026, time.November, 3, 0, 0, 0, 0, time.UTC)
 	for _, test := range []struct {
 		name           string
@@ -69,6 +70,7 @@ func TestTenantDiagnosticsReconstructsHistoricalTodoAndLeaseOccupancy(t *testing
 }
 
 func TestDiagnosticsTodoHistory(t *testing.T) {
+	t.Parallel()
 	at := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
 	states := map[string]tracker.NativeState{"Todo": {Name: "Todo", Dispatchable: true}, "In Progress": {Name: "In Progress", Dispatchable: true}}
 	issue := AnalyticsResidenceIssue{Created: at.Add(-time.Hour), Initial: "Todo", Events: []AnalyticsResidenceEvent{{At: at, Kind: "workflow.transitioned", Data: tracker.CollaborationData{FromState: "Todo", ToState: "In Progress"}}}}

@@ -29,6 +29,7 @@ func runNoChangeCompletion(t *testing.T, factories scenariotest.Constructors) {
 	scenariotest.RepositoryRootOnce.Do(func() { scenariotest.NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	for _, reported := range []string{"current", "stale", "empty Change already integrated", "restored without verification target"} {
 		t.Run(reported, func(t *testing.T) {
+			t.Parallel()
 			h := scenariotest.NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
 			issue := h.CreateInProgress(t, "Verify existing behavior")
 			h.Claim(t, issue.ID)

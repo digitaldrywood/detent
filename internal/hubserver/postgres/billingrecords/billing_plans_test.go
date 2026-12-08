@@ -27,6 +27,7 @@ import (
 )
 
 func TestBillingPlansKeepHistoricalTermsAndTenantScope(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
@@ -231,6 +232,7 @@ func TestBillingPlansKeepHistoricalTermsAndTenantScope(t *testing.T) {
 }
 
 func TestBillingEffectiveGrantsExcludeHistoryAndKeepAllActiveScopes(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	org := tracker.OrganizationID("org_grants")
@@ -279,6 +281,7 @@ func TestBillingEffectiveGrantsExcludeHistoryAndKeepAllActiveScopes(t *testing.T
 }
 
 func TestBillingFeatureGateUsesCurrentAssignmentsAndGrantScope(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	org := tracker.OrganizationID("org_feature_gate")
@@ -388,6 +391,7 @@ func TestBillingFeatureGateUsesCurrentAssignmentsAndGrantScope(t *testing.T) {
 }
 
 func TestBillingPlanAuditRetainsArchiveReferenceAndCommandReplay(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	org := tracker.OrganizationID("org_plan_audit")
@@ -427,6 +431,7 @@ func TestBillingPlanAuditRetainsArchiveReferenceAndCommandReplay(t *testing.T) {
 }
 
 func TestHostedBillingSourceParityRestoresSourceWithoutReplacingCurrentTenantData(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	org := tracker.OrganizationID("org_source_parity")
@@ -596,6 +601,7 @@ func TestHostedBillingSourceParityRestoresSourceWithoutReplacingCurrentTenantDat
 }
 
 func TestHostedBillingSourceParityRefusesChangedSeedPlan(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	org := tracker.OrganizationID("org_source_parity_cas")
@@ -675,6 +681,7 @@ func TestHostedBillingSourceParityRefusesChangedSeedPlan(t *testing.T) {
 }
 
 func TestBillingMonthlyBudgetParticipantsAreTypedAndTenantScoped(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	for _, org := range []tracker.OrganizationID{"org_budget", "org_budget_second"} {

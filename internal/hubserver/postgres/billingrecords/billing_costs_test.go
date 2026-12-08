@@ -24,6 +24,7 @@ import (
 )
 
 func TestBillingCostsCorrectMonthlySpendWithoutDoubleCounting(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	boundary := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
@@ -160,6 +161,7 @@ func TestBillingCostsCorrectMonthlySpendWithoutDoubleCounting(t *testing.T) {
 }
 
 func TestStoredUsageArchivesRevalidateWithoutRecompression(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	ctx := t.Context()
