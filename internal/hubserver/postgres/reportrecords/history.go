@@ -228,6 +228,15 @@ ORDER BY e.sequence`, tx.Organization, project, item, cursor.After, cursor.Throu
 	return page, nil
 }
 
+const analyticsResidenceIssuesQuery = `WITH candidates AS MATERIALIZED (
+ SELECT i.native_id,i.created_at,i.native_updated_at,i.workflow_state_name,i.archived,i.actor_principal_id
+ FROM issues i WHERE i.organization_id=$1 AND i.project_id=$2 AND i.native_id>$3 ORDER BY i.native_id LIMIT $4
+ ) SELECT c.native_id,c.created_at,c.native_updated_at,c.archived,coalesce(c.actor_principal_id,''),coalesce(ws.terminal,false),coalesce(first_event.from_state,CASE WHEN creation.present THEN c.workflow_state_name END,'')
+ FROM candidates c LEFT JOIN project_workflow_states ws ON ws.organization_id=$1 AND ws.project_id=$2 AND ws.name=c.workflow_state_name
+ LEFT JOIN LATERAL(SELECT e.from_state FROM collaboration_events e WHERE e.organization_id=$1 AND e.project_id=$2 AND e.work_item_id=c.native_id AND e.type='workflow.transitioned' ORDER BY e.sequence LIMIT 1) first_event ON true
+ LEFT JOIN LATERAL(SELECT true AS present FROM collaboration_events e WHERE first_event.from_state IS NULL AND e.organization_id=$1 AND e.project_id=$2 AND e.work_item_id=c.native_id AND e.type='issue.created' LIMIT 1) creation ON true
+ ORDER BY c.native_id`
+
 func ReadAnalyticsResidencePage(ctx context.Context, tx pgcore.Transaction, query eventstore.AnalyticsResidenceQuery) (eventstore.AnalyticsResidencePage, error) {
 	out := eventstore.AnalyticsResidencePage{States: []tracker.NativeState{}, Issues: []eventstore.AnalyticsResidenceIssue{}, Events: []eventstore.Event{}}
 	if query.ProjectID == "" || query.Limit < 1 || query.Limit > 1000 || !query.From.Before(query.To) || query.EventsAfterSequence < 0 || (query.EventsAfterItem == "") != (query.EventsAfterSequence == 0) {
@@ -253,14 +262,7 @@ func ReadAnalyticsResidencePage(ctx context.Context, tx pgcore.Transaction, quer
 	if len(out.States) > 50 {
 		return out, reportstore.ErrPopulationExceeded
 	}
-	rows, err = tx.DB.Query(ctx, `WITH candidates AS MATERIALIZED (
- SELECT i.native_id,i.created_at,i.native_updated_at,i.workflow_state_name,i.archived,i.actor_principal_id
- FROM issues i WHERE i.organization_id=$1 AND i.project_id=$2 AND i.native_id>$3 ORDER BY i.native_id LIMIT $4
- ) SELECT c.native_id,c.created_at,c.native_updated_at,c.archived,coalesce(c.actor_principal_id,''),coalesce(ws.terminal,false),coalesce(first_event.from_state,CASE WHEN creation.present THEN c.workflow_state_name END,'')
- FROM candidates c LEFT JOIN project_workflow_states ws ON ws.organization_id=$1 AND ws.project_id=$2 AND ws.name=c.workflow_state_name
- LEFT JOIN LATERAL(SELECT e.from_state FROM collaboration_events e WHERE e.organization_id=$1 AND e.project_id=$2 AND e.work_item_id=c.native_id AND e.type='workflow.transitioned' ORDER BY e.sequence LIMIT 1) first_event ON true
- LEFT JOIN LATERAL(SELECT true AS present FROM collaboration_events e WHERE e.organization_id=$1 AND e.project_id=$2 AND e.work_item_id=c.native_id AND e.type='issue.created' ORDER BY e.sequence LIMIT 1) creation ON true
- ORDER BY c.native_id`, tx.Organization, query.ProjectID, query.IssuesAfter, query.Limit+1)
+	rows, err = tx.DB.Query(ctx, analyticsResidenceIssuesQuery, tx.Organization, query.ProjectID, query.IssuesAfter, query.Limit+1)
 	if err != nil {
 		return out, pgcore.MapError(ctx, err)
 	}
