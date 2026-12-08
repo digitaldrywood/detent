@@ -10,7 +10,9 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/changerequest"
+	"github.com/digitaldrywood/detent/internal/hubserver/changefiles"
 	"github.com/digitaldrywood/detent/internal/hubserver/changelanding"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -58,7 +60,7 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 	}
 	if err := s.deps.ValidateChangeVersion(request.ChangeVersionInput); err != nil {
 		if visualErr := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			return s.deps.ValidateVersionAttachments(ctx, r, scope, "", request.Artifacts)
+			return s.deps.ValidateVersionAttachments(ctx, r, scope, request.Artifacts)
 		}); visualErr != nil {
 			return nil, hubapi.ProjectRecordError(visualErr)
 		}
@@ -110,7 +112,12 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 				return err
 			}
 		}
-		return s.deps.ValidateVersionAttachments(ctx, r, scope, request.Outcome, request.Artifacts)
+		if request.Outcome != "" {
+			if _, err := changefiles.ValidateRecordContent(ctx, r, scope, []changefiles.ContentField{{Name: "outcome", Value: request.Outcome}}, nil, "artifacts", false, conversations.CloudContentAttachmentReferences); err != nil {
+				return err
+			}
+		}
+		return s.deps.ValidateVersionAttachments(ctx, r, scope, request.Artifacts)
 	}); err != nil {
 		return nil, hubapi.ProjectRecordError(err)
 	}
