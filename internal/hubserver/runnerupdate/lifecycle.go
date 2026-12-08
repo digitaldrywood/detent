@@ -39,6 +39,14 @@ func (s *Service) ReportLifecycle(ctx context.Context, scope hubapi.Scope, id st
 	}
 	sum := sha256.Sum256(encoded)
 	digest := hex.EncodeToString(sum[:])
+	coalescedCommand := command
+	coalescedCommand.Sequence = 0
+	coalescedEncoded, err := json.Marshal(coalescedCommand)
+	if err != nil {
+		return err
+	}
+	coalescedSum := sha256.Sum256(coalescedEncoded)
+	coalescedDigest := hex.EncodeToString(coalescedSum[:])
 	var refusal runnerstore.LifecycleRefusal
 	err = s.deps.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		if err := scope.Authorize(ctx, w, true); err != nil {
@@ -63,7 +71,7 @@ func (s *Service) ReportLifecycle(ctx context.Context, scope hubapi.Scope, id st
 				return err
 			}
 		}
-		previousRefusal, found, err := owner.RunnerLifecycleReceipt(ctx, id, report, digest)
+		previousRefusal, found, err := owner.RunnerLifecycleReceipt(ctx, id, report, digest, coalescedDigest)
 		if err != nil || found {
 			refusal = previousRefusal
 			if err == nil && refusal == "" && report.State == runnerauth.LifecycleUpdating {
@@ -101,7 +109,7 @@ func (s *Service) ReportLifecycle(ctx context.Context, scope hubapi.Scope, id st
 			return err
 		}
 		if refusal == "" {
-			err := owner.ReportRunnerLifecycle(ctx, id, report, command.PreviousGeneration, digest, rollout, now)
+			err := owner.ReportRunnerLifecycle(ctx, id, report, command.PreviousGeneration, digest, coalescedDigest, rollout, now)
 			if !errors.Is(err, corestore.ErrRevisionConflict) {
 				return err
 			}

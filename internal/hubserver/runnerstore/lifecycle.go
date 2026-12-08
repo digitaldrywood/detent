@@ -46,7 +46,7 @@ type LifecycleMaintainer interface {
 type LifecycleWriter interface {
 	LifecycleReader
 	UpdateLocker
-	RunnerLifecycleReceipt(context.Context, string, runnerauth.LifecycleReport, string) (LifecycleRefusal, bool, error)
+	RunnerLifecycleReceipt(context.Context, string, runnerauth.LifecycleReport, string, string) (LifecycleRefusal, bool, error)
 	RefuseRunnerLifecycle(context.Context, string, runnerauth.LifecycleReport, string, LifecycleRefusal, time.Time) error
-	ReportRunnerLifecycle(context.Context, string, runnerauth.LifecycleReport, int64, string, Rollout, time.Time) error
+	ReportRunnerLifecycle(context.Context, string, runnerauth.LifecycleReport, int64, string, string, Rollout, time.Time) error
 }

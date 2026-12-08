@@ -167,12 +167,32 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], next), http.StatusConflict)
 					next.Sequence++
 					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], next), http.StatusNoContent)
+					inheritedShutdown := next
+					inheritedShutdown.Sequence++
+					inheritedShutdown.State = runnerauth.LifecycleShuttingDown
+					inheritedShutdown.Reason = "update"
+					inheritedShutdown.TargetVersion = "1.2.4"
+					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], inheritedShutdown), http.StatusConflict)
 					if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
-						history, err := r.(runnerstore.LifecycleReader).RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
-						if err == nil && len(history) != len(test.states)+1+64 {
+						owner := r.(runnerstore.LifecycleReader)
+						current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
+						if err != nil {
+							return err
+						}
+						if current == nil || current.ProcessID != next.ProcessID || current.Sequence != next.Sequence || current.State != runnerauth.LifecycleReady {
+							t.Errorf("inherited update shutdown changed replacement owner: %+v", current)
+						}
+						history, err := owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
+						if err != nil {
+							return err
+						}
+						if len(history) != len(test.states)+1+64 {
 							t.Errorf("bounded history has %d rows, want %d", len(history), len(test.states)+1+64)
 						}
-						return err
+						if len(history) == 0 || history[0].Refusal != runnerstore.LifecycleInvalidTransition || history[0].LifecycleReport != inheritedShutdown {
+							t.Errorf("expected refusal for inherited update shutdown, history[0]=%+v", history[0])
+						}
+						return nil
 					}); err != nil {
 						t.Fatal(err)
 					}
@@ -231,8 +251,9 @@ func TestPostgresRunnerLifecycleHistoryIsBounded(t *testing.T) {
 			post(report, http.StatusNoContent)
 		}
 		post(report, http.StatusNoContent)
-		if current := read(2); current.Sequence != 70 || !current.LastTransitionAt.Equal(ready.LastTransitionAt) {
-			t.Errorf("coalesced receipt moved the transition time or failed to advance the fence: %+v", current)
+		post(delayedReplay, http.StatusNoContent)
+		if current := read(2); current.ProcessID != "first-process" || current.Sequence != 70 || current.State != runnerauth.LifecycleReady || !current.LastTransitionAt.Equal(ready.LastTransitionAt) {
+			t.Errorf("coalesced receipt moved the transition time or failed to preserve owner: %+v", current)
 		}
 		for range 34 {
 			report.Sequence++
