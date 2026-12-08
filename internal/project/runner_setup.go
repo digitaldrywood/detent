@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -28,6 +29,7 @@ import (
 const (
 	runnerSetupOutputLimit    = 1500
 	runnerSetupCleanupTimeout = 15 * time.Second
+	runnerSetupMaxSymlinkHops = 40
 )
 
 var (
@@ -205,7 +207,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		cleanup      func()
 	)
 	if useWorkflowRef {
-		content, err = runRunnerSetupGitOutput(ctx, cfg.Workdir, "show", workflow.Definition.Revision+":"+filepath.ToSlash(hooks.RunnerSetup))
+		content, err = readRunnerSetupFromRevision(ctx, cfg.Workdir, workflow.Definition.Revision, hooks.RunnerSetup)
 		if err != nil {
 			return fmt.Errorf("read runner project setup from workflow ref: %w", err)
 		}
@@ -314,6 +316,123 @@ func runnerSetupGitToplevel(ctx context.Context, dir string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(output)), nil
+}
+
+type runnerSetupTreeEntry struct {
+	mode string
+	kind string
+	oid  string
+}
+
+func lookupRunnerSetupTreeEntry(ctx context.Context, repoDir, revision, treePath string) (runnerSetupTreeEntry, bool, error) {
+	output, err := runRunnerSetupGitOutput(ctx, repoDir, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", revision, "--", treePath)
+	if err != nil {
+		return runnerSetupTreeEntry{}, false, err
+	}
+	if len(output) == 0 {
+		return runnerSetupTreeEntry{}, false, nil
+	}
+	record := output
+	if idx := bytes.IndexByte(record, 0); idx >= 0 {
+		record = record[:idx]
+	}
+	meta, name, ok := bytes.Cut(record, []byte{'\t'})
+	if !ok || string(name) != treePath {
+		return runnerSetupTreeEntry{}, false, nil
+	}
+	fields := strings.Fields(string(meta))
+	if len(fields) != 3 {
+		return runnerSetupTreeEntry{}, false, fmt.Errorf("unexpected git tree entry for %s", treePath)
+	}
+	return runnerSetupTreeEntry{mode: fields[0], kind: fields[1], oid: fields[2]}, true, nil
+}
+
+func readRunnerSetupFromRevision(ctx context.Context, repoDir, revision, script string) ([]byte, error) {
+	relPath := path.Clean(filepath.ToSlash(script))
+	if relPath == "" || relPath == "." || strings.HasPrefix(relPath, "/") || relPath == ".." || strings.HasPrefix(relPath, "../") {
+		return nil, errors.New("runner project setup must remain inside the repository")
+	}
+
+	if entry, ok, err := lookupRunnerSetupTreeEntry(ctx, repoDir, revision, relPath); err != nil {
+		return nil, err
+	} else if ok && entry.kind == "blob" && entry.mode != "120000" {
+		return runRunnerSetupGitOutput(ctx, repoDir, "cat-file", "blob", entry.oid)
+	}
+
+	resolved := make([]string, 0, 8)
+	remaining := strings.Split(relPath, "/")
+	hops := 0
+
+	for len(remaining) > 0 {
+		comp := remaining[0]
+		remaining = remaining[1:]
+		if comp == "" || comp == "." {
+			continue
+		}
+		if comp == ".." {
+			if len(resolved) == 0 {
+				return nil, errors.New("runner project setup must remain inside the repository")
+			}
+			resolved = resolved[:len(resolved)-1]
+			continue
+		}
+
+		candidate := strings.Join(append(resolved, comp), "/")
+		entry, ok, err := lookupRunnerSetupTreeEntry(ctx, repoDir, revision, candidate)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, fmt.Errorf("runner project setup %s not found in revision %s", script, revision)
+		}
+
+		if entry.mode == "120000" {
+			hops++
+			if hops > runnerSetupMaxSymlinkHops {
+				return nil, fmt.Errorf("resolve runner project setup %s: too many symbolic links", script)
+			}
+			targetBytes, err := runRunnerSetupGitOutput(ctx, repoDir, "cat-file", "blob", entry.oid)
+			if err != nil {
+				return nil, err
+			}
+			target := string(targetBytes)
+			if target == "" || strings.HasPrefix(target, "/") {
+				return nil, errors.New("runner project setup must remain inside the repository")
+			}
+			if strings.HasSuffix(target, "/") && !hasRemainingPathComponents(remaining) {
+				return nil, fmt.Errorf("runner project setup %s must be a file", script)
+			}
+			targetParts := strings.Split(target, "/")
+			next := make([]string, 0, len(targetParts)+len(remaining))
+			next = append(next, targetParts...)
+			next = append(next, remaining...)
+			remaining = next
+			continue
+		}
+
+		if !hasRemainingPathComponents(remaining) {
+			if entry.kind != "blob" {
+				return nil, fmt.Errorf("runner project setup %s must be a file", script)
+			}
+			return runRunnerSetupGitOutput(ctx, repoDir, "cat-file", "blob", entry.oid)
+		}
+
+		if entry.kind != "tree" {
+			return nil, fmt.Errorf("runner project setup %s has non-directory path component %s", script, candidate)
+		}
+		resolved = append(resolved, comp)
+	}
+
+	return nil, fmt.Errorf("runner project setup %s must be a file", script)
+}
+
+func hasRemainingPathComponents(parts []string) bool {
+	for _, p := range parts {
+		if p != "" && p != "." {
+			return true
+		}
+	}
+	return false
 }
 
 func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, revision, script string, logger *slog.Logger) (string, func(), error) {

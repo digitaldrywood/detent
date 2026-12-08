@@ -244,6 +244,7 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		{name: "stale dirty bootstrap checkout with workflow ref", mode: "stale_checkout_ref"},
 		{name: "legacy non-checkout workdir with source_root", mode: "legacy_source_root"},
 		{name: "legacy non-checkout workdir via workflow path", mode: "legacy_workflow_path"},
+		{name: "symlinked hook to non-executable sibling in workflow ref", mode: "symlink_hook_ref"},
 	}
 
 	for _, tc := range tests {
@@ -347,6 +348,34 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 					Workdir:  workspacesDir,
 					Workflow: filepath.Join(repo, "WORKFLOW.md"),
 				}
+
+			case "symlink_hook_ref":
+				writeFile(repo, "package.json", `{"name":"example","version":"1.0.0"}`)
+				runWorkflowSourceGit(t, repo, "add", "package.json")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "stale base commit")
+				expectedHead = strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+				runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/impl.sh", helperScript)
+				if err := os.Symlink("impl.sh", filepath.Join(repo, "tools", "setup.sh")); err != nil {
+					t.Fatal(err)
+				}
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/impl.sh", "tools/setup.sh")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "symlinked setup revision")
+
+				runWorkflowSourceGit(t, repo, "checkout", expectedHead)
+				dirtyFile = filepath.Join(repo, "dirty.txt")
+				if err := os.WriteFile(dirtyFile, []byte("keep-me\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cfg = globalconfig.Project{
+					ID:          "project-symlink-ref",
+					Workdir:     repo,
+					Workflow:    "WORKFLOW.md",
+					WorkflowRef: "refs/heads/newer-setup",
+				}
 			}
 
 			localStore := &memoryRunnerSetupStore{}
@@ -370,6 +399,23 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 			gotTrace, err = os.ReadFile(traceFile)
 			if err != nil || strings.Count(string(gotTrace), "\n") != 1 {
 				t.Fatalf("reused setup runs = %q, err = %v; want 1", gotTrace, err)
+			}
+
+			if tc.mode == "symlink_hook_ref" {
+				updateDir := filepath.Join(t.TempDir(), "update")
+				runWorkflowSourceGit(t, repo, "worktree", "add", updateDir, "newer-setup")
+				writeFile(updateDir, "tools/impl.sh", helperScript+"# updated target\n")
+				runWorkflowSourceGit(t, updateDir, "add", "tools/impl.sh")
+				runWorkflowSourceGit(t, updateDir, "commit", "-m", "update symlink target")
+				runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", updateDir)
+
+				if err := setup.Prepare(t.Context(), cfg); err != nil {
+					t.Fatalf("third Prepare after target update failed: %v", err)
+				}
+				gotTrace, err = os.ReadFile(traceFile)
+				if err != nil || strings.Count(string(gotTrace), "\n") != 2 {
+					t.Fatalf("setup runs after target update = %q, err = %v; want 2", gotTrace, err)
+				}
 			}
 
 			if expectedHead != "" {
@@ -562,6 +608,76 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		}
 		if worktrees := runWorkflowSourceGit(t, repo, "worktree", "list", "--porcelain"); strings.Contains(worktrees, "detent-runner-setup-") {
 			t.Fatalf("temporary setup worktree leaked after failed checkout: %s", worktrees)
+		}
+	})
+
+	t.Run("failing git transport during workflow ref resolution", func(t *testing.T) {
+		for _, entry := range os.Environ() {
+			key, _, _ := strings.Cut(entry, "=")
+			if strings.HasPrefix(key, "GIT_") {
+				t.Setenv(key, "")
+				if err := os.Unsetenv(key); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		gitConfig := filepath.Join(t.TempDir(), "gitconfig")
+		if err := os.WriteFile(gitConfig, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		remoteRepo := initWorkflowSourceRepo(t)
+		repo := initWorkflowSourceRepo(t)
+		runWorkflowSourceGit(t, repo, "remote", "add", "origin", remoteRepo)
+
+		uploadPackScript := filepath.Join(t.TempDir(), "fail-upload-pack.sh")
+		uploadPackBody := strings.Join([]string{
+			"#!/bin/sh",
+			"i=0; while [ $i -lt 200 ]; do printf 'remote noise %04d padding padding padding\\n' \"$i\" >&2; i=$((i+1)); done",
+			"echo 'API_KEY=remote-secret-val' >&2",
+			"echo 'Authorization: Bearer remote-bearer-val' >&2",
+			"echo 'remote https://alice:remotepass@example.com/org/repo.git' >&2",
+			"echo 'Error: REMOTE_TRANSPORT_BOOM' >&2",
+			"exit 1",
+		}, "\n") + "\n"
+		if err := os.WriteFile(uploadPackScript, []byte(uploadPackBody), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "config", "remote.origin.uploadpack", uploadPackScript)
+
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		setup := NewRunnerSetup("runner-diag", nil, logger)
+		cfg := globalconfig.Project{
+			ID:          "project-remote-fail",
+			Workdir:     repo,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: "origin/HEAD",
+		}
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("expected workflow resolution failure")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "REMOTE_TRANSPORT_BOOM") {
+			t.Fatalf("error missing remote diagnostic tail: %q", msg)
+		}
+		if len(msg) > 2500 {
+			t.Fatalf("remote error output not bounded: len=%d", len(msg))
+		}
+		for _, secret := range []string{"remote-secret-val", "remote-bearer-val", "remotepass"} {
+			if strings.Contains(msg, secret) {
+				t.Fatalf("remote error leaked secret %q: %q", secret, msg)
+			}
+			if strings.Contains(logs.String(), secret) {
+				t.Fatalf("remote log leaked secret %q: %s", secret, logs.String())
+			}
+		}
+		if !strings.Contains(logs.String(), "REMOTE_TRANSPORT_BOOM") || !strings.Contains(logs.String(), `"attribution":"instance"`) {
+			t.Fatalf("log missing bounded remote diagnostic: %s", logs.String())
 		}
 	})
 }
