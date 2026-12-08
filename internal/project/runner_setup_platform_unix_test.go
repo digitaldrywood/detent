@@ -244,6 +244,7 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		{name: "stale dirty bootstrap checkout with workflow ref", mode: "stale_checkout_ref"},
 		{name: "legacy non-checkout workdir with source_root", mode: "legacy_source_root"},
 		{name: "legacy non-checkout workdir via workflow path", mode: "legacy_workflow_path"},
+		{name: "legacy non-checkout workdir with nested workflow and conflicting hooks", mode: "legacy_nested_workflow_path"},
 		{name: "symlinked hook to non-executable sibling in workflow ref", mode: "symlink_hook_ref"},
 	}
 
@@ -349,6 +350,24 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 					Workflow: filepath.Join(repo, "WORKFLOW.md"),
 				}
 
+			case "legacy_nested_workflow_path":
+				workspacesDir := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(workspacesDir, "issue-1"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(workspacesDir, "tools/scripts/runner-setup.sh", "#!/bin/sh\necho 'STALE_WORKDIR_HOOK' >&2\nexit 42\n")
+				writeFile(repo, "config/WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "config/package.json", `{"name":"example","version":"0.0.1"}`)
+				writeFile(repo, "config/tools/scripts/runner-setup.sh", "#!/bin/sh\necho 'STALE_NESTED_HOOK' >&2\nexit 43\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				writeFile(repo, "tools/scripts/runner-setup.sh", hookScript)
+				cfg = globalconfig.Project{
+					ID:       "project-legacy-nested-workflow-path",
+					Workdir:  workspacesDir,
+					Workflow: filepath.Join(repo, "config", "WORKFLOW.md"),
+				}
+
 			case "symlink_hook_ref":
 				writeFile(repo, "package.json", `{"name":"example","version":"1.0.0"}`)
 				runWorkflowSourceGit(t, repo, "add", "package.json")
@@ -432,6 +451,39 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("legacy nested workflow missing root hook fails without running stale copies", func(t *testing.T) {
+		repo := initWorkflowSourceRepo(t)
+		workspacesDir := t.TempDir()
+		staleTrace := filepath.Join(t.TempDir(), "stale-trace")
+		writeFile := func(dir, rel, content string) {
+			t.Helper()
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeFile(workspacesDir, "tools/scripts/runner-setup.sh", "#!/bin/sh\necho workdir >> "+staleTrace+"\n")
+		writeFile(repo, "config/WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+		writeFile(repo, "config/tools/scripts/runner-setup.sh", "#!/bin/sh\necho nested >> "+staleTrace+"\n")
+
+		cfg := globalconfig.Project{
+			ID:       "project-legacy-nested-missing-root",
+			Workdir:  workspacesDir,
+			Workflow: filepath.Join(repo, "config", "WORKFLOW.md"),
+		}
+		setup := NewRunnerSetup("runner-one", &memoryRunnerSetupStore{}, nil)
+		if err := setup.Prepare(t.Context(), cfg); err == nil {
+			t.Fatal("expected missing root hook to fail")
+		}
+		if _, err := os.Stat(staleTrace); !errors.Is(err, os.ErrNotExist) {
+			content, _ := os.ReadFile(staleTrace)
+			t.Fatalf("stale hook executed when root hook was missing: %q (stat err=%v)", content, err)
+		}
+	})
 }
 
 func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
@@ -522,6 +574,56 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		}
 		if strings.Contains(logs.String(), boundarySecret) {
 			t.Fatalf("log leaked boundary secret %q: %s", boundarySecret, logs.String())
+		}
+	})
+
+	t.Run("multiline PEM private key spanning truncation boundary", func(t *testing.T) {
+		const shortPEMTail = "SHORTKEY99=="
+		const diagLine = "Error: MODULE_NOT_FOUND\n"
+		pemKey := strings.Join([]string{
+			"-----BEGIN PRIVATE KEY-----",
+			strings.Repeat("QUFBQUFBQUFBQUFB", 4),
+			strings.Repeat("QkJCQkJCQkJCQkJC", 4),
+			shortPEMTail,
+			"-----END PRIVATE KEY-----",
+		}, "\n") + "\n"
+		trailingPadLen := runnerSetupOutputLimit - len(shortPEMTail) - len("\n-----END PRIVATE KEY-----\n") - len(diagLine) - 32
+		trailingPad := strings.Repeat("pad line 1234567\n", trailingPadLen/17)
+		payload := strings.Repeat("prefix noise line\n", 40) + pemKey + trailingPad + diagLine
+
+		root := t.TempDir()
+		cfg := globalconfig.Project{ID: "project-diag-pem-boundary", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+		if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "stderr.txt"), []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		setup := NewRunnerSetup("runner-diag", nil, logger)
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("expected setup failure")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+			t.Fatalf("error missing later diagnostic line: %q", msg)
+		}
+		if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+			t.Fatalf("log missing later diagnostic line: %s", logs.String())
+		}
+		for _, leaked := range []string{shortPEMTail, "END PRIVATE KEY"} {
+			if strings.Contains(msg, leaked) {
+				t.Fatalf("error leaked PEM fragment %q: %q", leaked, msg)
+			}
+			if strings.Contains(logs.String(), leaked) {
+				t.Fatalf("log leaked PEM fragment %q: %s", leaked, logs.String())
+			}
 		}
 	})
 
