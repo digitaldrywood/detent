@@ -75,7 +75,7 @@ exec sudo --preserve-env=ORIG_PATH,DETENT_BRANCH,DETENT_SHA,DETENT_MODE unshare 
     mount --bind /dev/null /.sprite/api.sock
   fi
   echo $$ > /sys/fs/cgroup/sprite-system/detent-release-ci/detent-runner/cgroup.procs
-  exec su -s /bin/bash sprite -c "exec bash -s" <<'\''INNER'\''
+  exec setpriv --reuid=sprite --regid=sprite --init-groups env HOME=/home/sprite USER=sprite LOGNAME=sprite bash -s <<'\''INNER'\''
 set -euo pipefail
 umask 0022
 export PATH="/usr/lib/postgresql/17/bin:$ORIG_PATH"
