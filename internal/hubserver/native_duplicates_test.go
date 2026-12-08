@@ -240,8 +240,8 @@ func TestNativeDuplicateFiling(t *testing.T) {
 				if err := json.Unmarshal(result.Content, &envelope); err != nil {
 					t.Fatal(err)
 				}
-				if len(envelope.Data.Related) != 1 || envelope.Data.Related[0].ID != pair[1] || len(envelope.Data.Dependencies) != 0 {
-					t.Fatalf("relationships not symmetric: %s", result.Content)
+				if len(envelope.Data.Related) != 0 || len(envelope.Data.Dependencies) != 0 {
+					t.Fatalf("dismissing challenge created unexpected relationships: %s", result.Content)
 				}
 			}
 		})
@@ -267,7 +267,7 @@ func TestNativeDuplicateConfirmationRefusals(t *testing.T) {
 	decodeHubResponse(t, response, &challenge)
 	request.ChallengeToken = challenge.ChallengeToken
 	request.NotDuplicateOf = []int{first.Number}
-	for _, test := range []string{"title", "body", "request id", "principal", "project", "forged", "unlisted", "duplicate numbers"} {
+	for _, test := range []string{"title", "body", "request id", "principal", "project", "forged", "unlisted", "duplicate numbers", "unlisted related", "duplicate related"} {
 		t.Run(test, func(t *testing.T) {
 			r := request
 			base, token := f.base, f.token
@@ -288,9 +288,13 @@ func TestNativeDuplicateConfirmationRefusals(t *testing.T) {
 				r.NotDuplicateOf = []int{999}
 			case "duplicate numbers":
 				r.NotDuplicateOf = []int{first.Number, first.Number}
+			case "unlisted related":
+				r.RelatedTo = []int{999}
+			case "duplicate related":
+				r.RelatedTo = []int{first.Number, first.Number}
 			}
 			response := performHubAPIRequest(t, f.service, http.MethodPost, base+"/work-items", token, r)
-			if test == "unlisted" || test == "duplicate numbers" {
+			if test == "unlisted" || test == "duplicate numbers" || test == "unlisted related" || test == "duplicate related" {
 				requireNativeStatus(t, response, http.StatusUnprocessableEntity)
 				return
 			}
@@ -727,7 +731,7 @@ func TestNativeDuplicateMCP(t *testing.T) {
 			var links struct {
 				Related []tracker.NativeDependency `json:"related"`
 			}
-			if err := json.Unmarshal(raw, &links); err != nil || len(links.Related) != 5 {
+			if err := json.Unmarshal(raw, &links); err != nil || len(links.Related) != 0 {
 				t.Fatalf("related=%s: %v", raw, err)
 			}
 			read := func(id tracker.NativeWorkItemID) tracker.NativeIssue {
@@ -738,15 +742,15 @@ func TestNativeDuplicateMCP(t *testing.T) {
 				decodeHubResponse(t, response, &issue)
 				return issue
 			}
-			for _, pair := range [][2]tracker.NativeWorkItemID{{first.WorkItemID, created.WorkItemID}, {created.WorkItemID, first.WorkItemID}} {
-				current := read(pair[0])
-				call(operatortool.SetDependency, map[string]any{"request_id": "remove-" + string(pair[0]), "identifier": pair[0], "related": pair[1], "expected_revision": strconv.FormatInt(int64(current.Revision), 10), "operation": "remove", "relationship_type": "related"})
-			}
 			current := read(first.WorkItemID)
 			call(operatortool.SetDependency, map[string]any{"request_id": "manual-related", "identifier": first.WorkItemID, "related": created.WorkItemID, "expected_revision": strconv.FormatInt(int64(current.Revision), 10), "operation": "add", "relationship_type": "related"})
 			raw = call(operatortool.WorkRelationships, map[string]any{"reference": first.WorkItemID})
 			if err := json.Unmarshal(raw, &links); err != nil || len(links.Related) != 1 || links.Related[0].ID != created.WorkItemID {
 				t.Fatalf("manual relationship=%s: %v", raw, err)
+			}
+			for _, pair := range [][2]tracker.NativeWorkItemID{{first.WorkItemID, created.WorkItemID}, {created.WorkItemID, first.WorkItemID}} {
+				current := read(pair[0])
+				call(operatortool.SetDependency, map[string]any{"request_id": "remove-" + string(pair[0]), "identifier": pair[0], "related": pair[1], "expected_revision": strconv.FormatInt(int64(current.Revision), 10), "operation": "remove", "relationship_type": "related"})
 			}
 		})
 	}

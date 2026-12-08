@@ -282,6 +282,7 @@ type CreateIssue struct {
 	Mutation
 	ChallengeToken      string                          `json:"challenge_token,omitempty"`
 	NotDuplicateOf      []int                           `json:"not_duplicate_of,omitempty"`
+	RelatedTo           []int                           `json:"related_to,omitempty"`
 	ScheduledFailure    *ScheduledFailure               `json:"scheduled_failure,omitempty"`
 	ScheduledValidation *gate.ScheduledValidationReport `json:"scheduled_validation,omitempty"`
 	GitHubIssueURL      string                          `json:"github_issue_url,omitempty"`
