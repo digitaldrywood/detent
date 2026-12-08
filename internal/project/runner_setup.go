@@ -30,17 +30,22 @@ const (
 	runnerSetupOutputLimit    = 1500
 	runnerSetupCleanupTimeout = 15 * time.Second
 	runnerSetupMaxSymlinkHops = 40
+	runnerSetupPEMMarkerCarry = 128
 )
 
 var (
 	runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
+	runnerSetupPEMBegin       = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	runnerSetupPEMEnd         = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	runnerSetupSourceLock     = workspace.AcquireSourceOperation
 )
 
 type runnerSetupOutput struct {
-	mu        sync.Mutex
-	data      []byte
-	truncated bool
+	mu           sync.Mutex
+	data         []byte
+	pending      []byte
+	truncated    bool
+	inPrivateKey bool
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
@@ -51,6 +56,98 @@ func (b *runnerSetupOutput) Write(p []byte) (int, error) {
 func (b *runnerSetupOutput) append(p []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if len(p) == 0 {
+		return
+	}
+	for len(p) > 0 {
+		if nl := bytes.IndexByte(p, '\n'); nl >= 0 {
+			line := p[:nl+1]
+			p = p[nl+1:]
+			if len(b.pending) > 0 {
+				b.pending = append(b.pending, line...)
+				b.consumeLine(b.pending)
+				b.pending = b.pending[:0]
+			} else {
+				b.consumeLine(line)
+			}
+			continue
+		}
+		chunk := p
+		if len(chunk) > runnerSetupOutputLimit {
+			chunk = p[:runnerSetupOutputLimit]
+		}
+		b.pending = append(b.pending, chunk...)
+		p = p[len(chunk):]
+		b.trimPending()
+	}
+}
+
+func (b *runnerSetupOutput) consumeLine(line []byte) {
+	for len(line) > 0 {
+		if b.inPrivateKey {
+			loc := runnerSetupPEMEnd.FindIndex(line)
+			if loc == nil {
+				return
+			}
+			b.inPrivateKey = false
+			line = line[loc[1]:]
+			if bytes.Equal(line, []byte("\n")) || bytes.Equal(line, []byte("\r\n")) {
+				if len(b.data) == 0 || b.data[len(b.data)-1] != '\n' {
+					b.appendTail([]byte("\n"))
+				}
+				return
+			}
+			continue
+		}
+		loc := runnerSetupPEMBegin.FindIndex(line)
+		if loc == nil {
+			b.appendTail(line)
+			return
+		}
+		if loc[0] > 0 {
+			b.appendTail(line[:loc[0]])
+		}
+		b.appendTail([]byte("[redacted]"))
+		b.inPrivateKey = true
+		line = line[loc[1]:]
+		if len(line) == 0 || bytes.Equal(line, []byte("\n")) || bytes.Equal(line, []byte("\r\n")) {
+			b.appendTail([]byte("\n"))
+			return
+		}
+	}
+}
+
+func (b *runnerSetupOutput) trimPending() {
+	for len(b.pending) > runnerSetupOutputLimit {
+		if b.inPrivateKey {
+			if loc := runnerSetupPEMEnd.FindIndex(b.pending); loc != nil {
+				b.inPrivateKey = false
+				b.pending = append(b.pending[:0], b.pending[loc[1]:]...)
+				continue
+			}
+			keep := min(len(b.pending), runnerSetupPEMMarkerCarry)
+			copy(b.pending, b.pending[len(b.pending)-keep:])
+			b.pending = b.pending[:keep]
+			return
+		}
+		if loc := runnerSetupPEMBegin.FindIndex(b.pending); loc != nil {
+			if loc[0] > 0 {
+				b.appendTail(b.pending[:loc[0]])
+			}
+			b.appendTail([]byte("[redacted]"))
+			b.inPrivateKey = true
+			b.pending = append(b.pending[:0], b.pending[loc[1]:]...)
+			continue
+		}
+		flush := len(b.pending) - runnerSetupPEMMarkerCarry
+		b.appendTail(b.pending[:flush])
+		copy(b.pending, b.pending[flush:])
+		b.pending = b.pending[:runnerSetupPEMMarkerCarry]
+		return
+	}
+}
+
+func (b *runnerSetupOutput) appendTail(p []byte) {
 	if len(p) == 0 {
 		return
 	}
@@ -70,14 +167,22 @@ func (b *runnerSetupOutput) append(p []byte) {
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.data) == 0 {
-		if b.truncated {
+	snapshot := runnerSetupOutput{
+		data:         append([]byte(nil), b.data...),
+		truncated:    b.truncated,
+		inPrivateKey: b.inPrivateKey,
+	}
+	if len(b.pending) > 0 {
+		snapshot.consumeLine(b.pending)
+	}
+	if len(snapshot.data) == 0 {
+		if snapshot.truncated {
 			return "[output truncated]"
 		}
 		return ""
 	}
-	raw := b.data
-	if b.truncated {
+	raw := snapshot.data
+	if snapshot.truncated {
 		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
 			raw = raw[idx+1:]
 		} else {
@@ -322,6 +427,12 @@ func runnerSetupGitToplevel(ctx context.Context, dir string) (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
+func runnerSetupWorkflowOwnedByGit(ctx context.Context, workflowPath string) bool {
+	err := runRunnerSetupGit(ctx, filepath.Dir(workflowPath), "check-ignore", "-q", "--", filepath.Base(workflowPath))
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == 1
+}
+
 type runnerSetupTreeEntry struct {
 	mode string
 	kind string
@@ -507,11 +618,14 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 	}
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
 		workflowDir := filepath.Dir(workflowPath)
-		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) || runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) {
 			return workflowDir, nil
 		}
-		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && runnerSetupPathExists(filepath.Join(toplevel, script)) {
+		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && runnerSetupWorkflowOwnedByGit(ctx, workflowPath) {
 			return toplevel, nil
+		}
+		if runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+			return workflowDir, nil
 		}
 		if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, script)) {
 			return workdir, nil
