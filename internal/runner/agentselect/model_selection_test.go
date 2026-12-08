@@ -627,6 +627,30 @@ func testStageBackendRoutingAndNonCatalogBackend(t *testing.T) {
 	if sel.BackendID != "agy-review" || backend != agyBackend || backendCfg.Kind != config.AgentBackendAntigravity || sel.Model != "gemini-4-neon-medium" {
 		t.Fatalf("review exact-id selection = %+v backendCfg=%+v", sel, backendCfg)
 	}
+
+	// Recovered legacy Codex-only policy applies to Codex but leaves unpinned Claude Code routes to choose their own model.
+	recoveredCodexOnly, err := config.UnmarshalStoredModelSelection([]byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","backend_kinds":["codex"],"default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"}},"stages":{"code":{"issue_complexity":true}}}`))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection(codex-only) error = %v", err)
+	}
+	legacyCfg := config.Default()
+	legacyCfg.Agents.ModelSelection = recoveredCodexOnly
+	codexSel := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+		Role:          roleCode,
+		Config:        legacyCfg,
+		BackendConfig: config.AgentBackend{ID: "codex-main", Kind: config.AgentBackendCodex},
+	})
+	if codexSel.Err != nil || codexSel.Model != "gpt-6.1-sol" || codexSel.Effort != "high" {
+		t.Fatalf("Resolve(code, codex) = %+v, want gpt-6.1-sol/high", codexSel)
+	}
+	claudeSel := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+		Role:          roleCode,
+		Config:        legacyCfg,
+		BackendConfig: config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode},
+	})
+	if claudeSel.Err != nil || claudeSel.Model != "" || claudeSel.Effort != "" {
+		t.Fatalf("Resolve(code, claude_code) = %+v, want empty model/effort", claudeSel)
+	}
 }
 
 func TestModelSelectionOverridesAndRouting(t *testing.T) {

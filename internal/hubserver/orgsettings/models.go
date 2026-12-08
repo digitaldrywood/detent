@@ -64,7 +64,7 @@ func (s *Service) ModelsFromRecordRaw(ctx context.Context, organization tracker.
 }
 
 func LegacyModelDefaultsRaw() []byte {
-	return []byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","complex_model":"gpt-6-astra","default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"},"complex":{"model":"normal","effort":"high"},"very_complex":{"model":"complex","effort":"medium"}},"stages":{"plan":{"model":"complex","effort":"low","issue_complexity":false},"code":{"issue_complexity":true},"rework":{"issue_complexity":true},"merge":{"issue_complexity":false},"review":{"issue_complexity":false},"validator":{"model":"complex","effort":"medium","issue_complexity":false},"routine":{"issue_complexity":false},"security_audit":{"issue_complexity":false}}}`)
+	return []byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","complex_model":"gpt-6-astra","backend_kinds":["codex"],"default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"},"complex":{"model":"normal","effort":"high"},"very_complex":{"model":"complex","effort":"medium"}},"stages":{"plan":{"model":"complex","effort":"low","issue_complexity":false},"code":{"issue_complexity":true},"rework":{"issue_complexity":true},"merge":{"issue_complexity":false},"review":{"issue_complexity":false},"validator":{"model":"complex","effort":"medium","issue_complexity":false},"routine":{"issue_complexity":false},"security_audit":{"issue_complexity":false}}}`)
 }
 
 func ModelDefaults() config.ModelSelection {

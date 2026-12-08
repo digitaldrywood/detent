@@ -1011,6 +1011,175 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 			t.Fatalf("runner Code selection = %q/%q, want complex/high", sel.Model, sel.Effort)
 		}
 	})
+
+	t.Run("legacy org with cleared backend_kinds preserves inherited level model and effort for project-pinned code stage", func(t *testing.T) {
+		pinnedHub := hubfixture.NewHostedSecurity(t)
+		pinnedOwner := pinnedHub.User(t, "owner", "owner", "owner@example.test", "", "")
+		pinnedContent := eventstore.NewContent(pinnedHub.Config.RunDetails)
+		orgPayload := []byte(`{
+			"enabled": true,
+			"backend_kinds": [],
+			"default_level": "normal",
+			"levels": {
+				"normal": {"model": "gpt-6-astra", "effort": "medium"}
+			}
+		}`)
+		projectPayload := []byte(`{"stages":{"code":{"backend":"codex"}}}`)
+		orgReceipt, err := pinnedContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: pinnedHub.Primary}, orgPayload)
+		if err != nil {
+			t.Fatalf("PrepareReceipt(org) error = %v", err)
+		}
+		projectReceipt, err := pinnedContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: pinnedHub.Primary}, projectPayload)
+		if err != nil {
+			t.Fatalf("PrepareReceipt(project) error = %v", err)
+		}
+		if err := pinnedHub.Repository.WriteTenant(t.Context(), pinnedHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := w.SetOrganizationModels(t.Context(), policystore.OrganizationModels{
+				OrganizationID: pinnedHub.Primary,
+				Revision:       1,
+				Payload:        eventstore.Reference(orgReceipt.PayloadObjectKey, orgReceipt.PayloadSHA256, orgReceipt.PayloadBytes, orgReceipt.PayloadContentBytes),
+			}, 0); err != nil {
+				return err
+			}
+			rec, err := w.ProjectRecord(t.Context(), pinnedHub.Project)
+			if err != nil {
+				return err
+			}
+			rec.Settings.ModelKey = projectReceipt.PayloadObjectKey
+			rec.Settings.ModelSHA256 = projectReceipt.PayloadSHA256
+			rec.Settings.ModelBytes = projectReceipt.PayloadBytes
+			rec.Settings.ModelContentBytes = projectReceipt.PayloadContentBytes
+			return w.UpdateProjectModel(t.Context(), rec.Settings)
+		}); err != nil {
+			t.Fatalf("seed cleared-backend_kinds org and pinned-code project: %v", err)
+		}
+
+		var orgView projectsettings.ModelSelection
+		orgRes := pinnedHub.Request(t, pinnedOwner, http.MethodGet, "/api/v2/organizations/"+string(pinnedHub.Primary)+"/model-selection", nil)
+		hubfixture.RequireStatus(t, orgRes, http.StatusOK)
+		hubfixture.Decode(t, orgRes, &orgView)
+		if orgView.Effective.Active() {
+			t.Fatalf("org effective with cleared backend_kinds should be inactive: %+v", orgView.Effective)
+		}
+
+		var projectView projectsettings.ModelSelection
+		projectRes := pinnedHub.Request(t, pinnedOwner, http.MethodGet, pinnedHub.Base+"/model-selection", nil)
+		hubfixture.RequireStatus(t, projectRes, http.StatusOK)
+		hubfixture.Decode(t, projectRes, &projectView)
+		if !projectView.Effective.Active() {
+			t.Fatalf("project effective with pinned code stage should be active: %+v", projectView.Effective)
+		}
+		if projectView.Effective.Stages["code"].Model == nil || *projectView.Effective.Stages["code"].Model != "gpt-6-astra" ||
+			projectView.Effective.Stages["code"].Effort == nil || *projectView.Effective.Stages["code"].Effort != "medium" {
+			t.Fatalf("project effective code stage = %+v, want gpt-6-astra/medium", projectView.Effective.Stages["code"])
+		}
+
+		var delivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		deliveredRes := pinnedHub.Request(t, pinnedOwner, http.MethodGet, pinnedHub.Base, nil)
+		hubfixture.RequireStatus(t, deliveredRes, http.StatusOK)
+		hubfixture.Decode(t, deliveredRes, &delivered)
+
+		resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+		codexBackend := resolved.Config.Agents.Backends[0]
+		codeSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        resolved.Config,
+			BackendConfig: codexBackend,
+		})
+		if codeSel.Err != nil {
+			t.Fatalf("agentselect.Resolve(code) error = %v", codeSel.Err)
+		}
+		if codeSel.Model != "gpt-6-astra" || codeSel.Effort != "medium" {
+			t.Fatalf("runner Code selection = %q/%q, want gpt-6-astra/medium", codeSel.Model, codeSel.Effort)
+		}
+		for _, unpinned := range []string{"plan", "rework", "review", "validator", "merge", "routine", "security_audit"} {
+			if agentselect.ModelSelectionAppliesToBackend(resolved.Config.EffectiveModelSelection(), unpinned, codexBackend.Kind) {
+				t.Fatalf("unpinned stage %q unexpectedly active for codex", unpinned)
+			}
+			sel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+				Role:          unpinned,
+				Config:        resolved.Config,
+				BackendConfig: codexBackend,
+			})
+			if sel.Err != nil {
+				t.Fatalf("agentselect.Resolve(%s) error = %v", unpinned, sel.Err)
+			}
+			if sel.Model != "" || sel.Effort != "" {
+				t.Fatalf("unpinned stage %q selection = %q/%q, want empty", unpinned, sel.Model, sel.Effort)
+			}
+		}
+	})
+
+	t.Run("legacy codex-only policy applies to codex and leaves claude_code route to choose its own model", func(t *testing.T) {
+		codexOnlyHub := hubfixture.NewHostedSecurity(t)
+		codexOnlyOwner := codexOnlyHub.User(t, "owner", "owner", "owner@example.test", "", "")
+		codexOnlyContent := eventstore.NewContent(codexOnlyHub.Config.RunDetails)
+		orgPayload := []byte(`{
+			"enabled": true,
+			"normal_model": "gpt-6.1-sol",
+			"backend_kinds": ["codex"],
+			"default_level": "normal",
+			"levels": {
+				"normal": {"model": "normal", "effort": "high"}
+			},
+			"stages": {
+				"code": {"issue_complexity": true}
+			}
+		}`)
+		orgReceipt, err := codexOnlyContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: codexOnlyHub.Primary}, orgPayload)
+		if err != nil {
+			t.Fatalf("PrepareReceipt(codex-only org) error = %v", err)
+		}
+		if err := codexOnlyHub.Repository.WriteTenant(t.Context(), codexOnlyHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			return w.SetOrganizationModels(t.Context(), policystore.OrganizationModels{
+				OrganizationID: codexOnlyHub.Primary,
+				Revision:       1,
+				Payload:        eventstore.Reference(orgReceipt.PayloadObjectKey, orgReceipt.PayloadSHA256, orgReceipt.PayloadBytes, orgReceipt.PayloadContentBytes),
+			}, 0)
+		}); err != nil {
+			t.Fatalf("seed codex-only legacy org: %v", err)
+		}
+
+		var delivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		deliveredRes := codexOnlyHub.Request(t, codexOnlyOwner, http.MethodGet, codexOnlyHub.Base, nil)
+		hubfixture.RequireStatus(t, deliveredRes, http.StatusOK)
+		hubfixture.Decode(t, deliveredRes, &delivered)
+
+		resolved := loadRunnerWorkflow(t, delivered.ModelSelection)
+		codexBackend := resolved.Config.Agents.Backends[0]
+		claudeBackend := config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode}
+
+		codexSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        resolved.Config,
+			BackendConfig: codexBackend,
+		})
+		if codexSel.Err != nil {
+			t.Fatalf("agentselect.Resolve(code, codex) error = %v", codexSel.Err)
+		}
+		if codexSel.Model != "gpt-6.1-sol" || codexSel.Effort != "high" {
+			t.Fatalf("Codex Code selection = %q/%q, want gpt-6.1-sol/high", codexSel.Model, codexSel.Effort)
+		}
+
+		if agentselect.ModelSelectionAppliesToBackend(resolved.Config.EffectiveModelSelection(), "code", claudeBackend.Kind) {
+			t.Fatalf("Codex-only legacy policy unexpectedly applied to claude_code")
+		}
+		claudeSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        resolved.Config,
+			BackendConfig: claudeBackend,
+		})
+		if claudeSel.Err != nil {
+			t.Fatalf("agentselect.Resolve(code, claude_code) error = %v", claudeSel.Err)
+		}
+		if claudeSel.Model != "" || claudeSel.Effort != "" {
+			t.Fatalf("Claude Code selection = %q/%q, want empty (route chooses own model)", claudeSel.Model, claudeSel.Effort)
+		}
+	})
 }
 
 func modelSelectionTestCredential(t *testing.T, h *hubfixture.Hub, organization tracker.OrganizationID, scope string) string {

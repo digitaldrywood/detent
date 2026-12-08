@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -625,6 +626,52 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 	}
 	if got := selectionString(restoredBackendsEffective.Stages["code"].Effort); got != "high" {
 		t.Fatalf("restored backend_kinds code effort = %q, want %q", got, "high")
+	}
+	if kinds, restricted := restoredBackendsEffective.LegacyBackendKinds(); !restricted || !slices.Equal(kinds, []string{"codex"}) {
+		t.Fatalf("restored backend_kinds LegacyBackendKinds() = (%v, %v), want ([codex], true)", kinds, restricted)
+	}
+
+	// Legacy org with cleared backend_kinds and custom normal level preserves inherited model/effort when project pins only stages.code.backend.
+	orgClearedAstraRaw := []byte(`{"enabled":true,"backend_kinds":[],"default_level":"normal","levels":{"normal":{"model":"gpt-6-astra","effort":"medium"}}}`)
+	orgClearedAstra, err := UnmarshalStoredModelSelection(orgClearedAstraRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection(orgClearedAstra) error = %v", err)
+	}
+	projectPinnedCode, err := UnmarshalStoredModelSelectionWithBase([]byte(`{"stages":{"code":{"backend":"codex"}}}`), orgClearedAstraRaw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelectionWithBase(projectPinnedCode) error = %v", err)
+	}
+	pinnedCodeEffective := ResolveCloudModelSelection(orgClearedAstra, projectPinnedCode)
+	if !pinnedCodeEffective.Active() {
+		t.Fatalf("pinned code effective should be active: %+v", pinnedCodeEffective)
+	}
+	if got := selectionString(pinnedCodeEffective.Stages["code"].Backend); got != "codex" {
+		t.Fatalf("pinned code backend = %q, want codex", got)
+	}
+	if got := selectionString(pinnedCodeEffective.Stages["code"].Model); got != "gpt-6-astra" {
+		t.Fatalf("pinned code model = %q, want gpt-6-astra", got)
+	}
+	if got := selectionString(pinnedCodeEffective.Stages["code"].Effort); got != "medium" {
+		t.Fatalf("pinned code effort = %q, want medium", got)
+	}
+	if got := selectionString(pinnedCodeEffective.Stages["plan"].Model); got != "" {
+		t.Fatalf("unpinned plan model = %q, want empty", got)
+	}
+
+	// Non-empty legacy backend_kinds membership is preserved on recovery and stripped on flat MarshalStoredModelSelection.
+	if kinds, restricted := orgNoStageBackends.LegacyBackendKinds(); !restricted || !slices.Equal(kinds, []string{"codex"}) {
+		t.Fatalf("orgNoStageBackends LegacyBackendKinds() = (%v, %v), want ([codex], true)", kinds, restricted)
+	}
+	storedFlat, err := MarshalStoredModelSelection(orgNoStageBackends)
+	if err != nil {
+		t.Fatalf("MarshalStoredModelSelection() error = %v", err)
+	}
+	reloadedFlat, err := UnmarshalStoredModelSelection(storedFlat)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection(storedFlat) error = %v", err)
+	}
+	if kinds, restricted := reloadedFlat.LegacyBackendKinds(); restricted || len(kinds) != 0 {
+		t.Fatalf("stored flat write preserved LegacyBackendKinds() = (%v, %v), want (nil, false)", kinds, restricted)
 	}
 
 	// Current format_version rejects unknown versions, legacy fields, and trailing JSON data.

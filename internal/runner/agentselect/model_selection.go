@@ -240,7 +240,7 @@ type capacityDefaultModelCatalog[P any] struct {
 	DefaultModelProvider[P]
 }
 
-func ModelSelectionAppliesToBackend(policy config.ModelSelection, role string, _ string) bool {
+func ModelSelectionAppliesToBackend(policy config.ModelSelection, role string, backendKind string) bool {
 	if !policy.Active() {
 		return false
 	}
@@ -248,7 +248,16 @@ func ModelSelectionAppliesToBackend(policy config.ModelSelection, role string, _
 	if !ok {
 		return false
 	}
-	return selectionValue(stage.Backend) != "" || selectionValue(stage.Model) != "" || selectionValue(stage.Effort) != ""
+	if selectionValue(stage.Backend) != "" {
+		return true
+	}
+	if selectionValue(stage.Model) == "" && selectionValue(stage.Effort) == "" {
+		return false
+	}
+	if kinds, restricted := policy.LegacyBackendKinds(); restricted {
+		return slices.Contains(kinds, strings.TrimSpace(backendKind))
+	}
+	return true
 }
 
 func resolveFreshSelection[P any](ctx context.Context, req ResolveRequest[P]) Selection {

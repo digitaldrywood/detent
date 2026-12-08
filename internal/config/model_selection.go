@@ -41,7 +41,10 @@ type legacyModelSelectionStage struct {
 	literalModel    bool    `json:"-"`
 }
 
-const storedModelSelectionFormatVersion = 2
+const (
+	storedModelSelectionFormatVersion = 2
+	legacyBackendKindsSourceKey       = "eligible_backends"
+)
 
 type legacyModelSelection struct {
 	FormatVersion int                                     `json:"format_version,omitempty"`
@@ -92,6 +95,13 @@ func (raw legacyModelSelection) toCurrentModelSelection() ModelSelection {
 }
 
 func MarshalStoredModelSelection(p ModelSelection) ([]byte, error) {
+	if _, ok := p.Sources[legacyBackendKindsSourceKey]; ok {
+		p.Sources = maps.Clone(p.Sources)
+		delete(p.Sources, legacyBackendKindsSourceKey)
+		if len(p.Sources) == 0 {
+			p.Sources = nil
+		}
+	}
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return nil, err
@@ -247,6 +257,7 @@ func mergeLegacyModelSelection(base, overlay legacyModelSelection) legacyModelSe
 	}
 	merged.Stages = mergeLegacyStages(base.Stages, overlay.Stages)
 	if overlay.FormatVersion == storedModelSelectionFormatVersion {
+		merged.BackendKinds = nil
 		if st, ok := overlay.Stages["code"]; ok {
 			if candidate := selectionString(st.Model); candidate != "" {
 				merged.NormalModel = new(candidate)
@@ -261,10 +272,33 @@ func mergeLegacyModelSelection(base, overlay legacyModelSelection) legacyModelSe
 	return merged
 }
 
+func normalizeLegacyBackendKinds(values []string) []string {
+	var normalized []string
+	for _, value := range values {
+		kind := strings.TrimSpace(value)
+		if kind == "" || slices.Contains(normalized, kind) {
+			continue
+		}
+		normalized = append(normalized, kind)
+	}
+	return normalized
+}
+
+func (p ModelSelection) LegacyBackendKinds() ([]string, bool) {
+	if len(p.Sources) == 0 {
+		return nil, false
+	}
+	raw, ok := p.Sources[legacyBackendKindsSourceKey]
+	if !ok {
+		return nil, false
+	}
+	return normalizeLegacyBackendKinds(strings.Split(raw, ",")), true
+}
+
 func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSelection) ModelSelection {
 	p := ModelSelection{
 		Enabled: raw.Enabled,
-		Sources: raw.Sources,
+		Sources: maps.Clone(raw.Sources),
 	}
 
 	rawPresetSolFirst := selectionString(raw.Preset) == "sol_first"
@@ -356,16 +390,36 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 		return "", ""
 	}
 
+	var effectiveBackendKinds []string
+	hasEffectiveBackendKinds := false
+	switch {
+	case raw.BackendKinds != nil:
+		effectiveBackendKinds = normalizeLegacyBackendKinds(*raw.BackendKinds)
+		hasEffectiveBackendKinds = true
+	case base != nil && base.BackendKinds != nil:
+		effectiveBackendKinds = normalizeLegacyBackendKinds(*base.BackendKinds)
+		hasEffectiveBackendKinds = true
+	case presetSolFirst:
+		effectiveBackendKinds = []string{AgentBackendCodex}
+		hasEffectiveBackendKinds = true
+	}
+
 	rawHasLegacyLadder := rawPresetSolFirst || raw.NormalModel != nil || raw.ComplexModel != nil || raw.DefaultLevel != nil || len(raw.Levels) > 0
-	rawClearedBackendKinds := raw.BackendKinds != nil && len(*raw.BackendKinds) == 0
-	baseClearedBackendKinds := base != nil && base.BackendKinds != nil && len(*base.BackendKinds) == 0
-	rawRestoredBackendKinds := baseClearedBackendKinds && raw.BackendKinds != nil && len(*raw.BackendKinds) > 0
+	rawClearedBackendKinds := raw.BackendKinds != nil && len(normalizeLegacyBackendKinds(*raw.BackendKinds)) == 0
+	baseClearedBackendKinds := base != nil && base.BackendKinds != nil && len(normalizeLegacyBackendKinds(*base.BackendKinds)) == 0
+	rawRestoredBackendKinds := baseClearedBackendKinds && raw.BackendKinds != nil && len(effectiveBackendKinds) > 0
 	effectiveClearedBackendKinds := rawClearedBackendKinds || (baseClearedBackendKinds && raw.BackendKinds == nil)
 	if rawRestoredBackendKinds {
 		if p.Enabled == nil && base.Enabled != nil && *base.Enabled {
 			p.Enabled = new(true)
 		}
 		rawHasLegacyLadder = true
+	}
+	if !effectiveClearedBackendKinds && hasEffectiveBackendKinds && len(effectiveBackendKinds) > 0 {
+		if p.Sources == nil {
+			p.Sources = map[string]string{}
+		}
+		p.Sources[legacyBackendKindsSourceKey] = strings.Join(effectiveBackendKinds, ",")
 	}
 
 	flattenStage := func(name string, st legacyModelSelectionStage) ModelSelectionStage {
@@ -389,7 +443,7 @@ func flattenLegacyModelSelection(raw legacyModelSelection, base *legacyModelSele
 		}
 		reviewActivatedBackend := name == "review" && selectionString(st.Backend) != "" && selectionString(baseStage.Backend) == "" && !baseHasModel
 		reviewDeactivatedBackend := name == "review" && st.Backend != nil && selectionString(st.Backend) == "" && selectionString(baseStage.Backend) != "" && !baseHasModel
-		inheritLevelDefaults := base == nil || explicitLevel != "" || explicitLevelEmpty || rawHasLegacyLadder
+		inheritLevelDefaults := base == nil || explicitLevel != "" || explicitLevelEmpty || rawHasLegacyLadder || baseClearedBackendKinds
 		lvl := explicitLevel
 		if lvl == "" && (inheritLevelDefaults || explicitModelEmpty || explicitEffortEmpty || reviewActivatedBackend) {
 			if !explicitLevelEmpty {
@@ -627,6 +681,9 @@ func selectionOverride[T any](target **T, value *T, sources map[string]string, k
 
 func (p *ModelSelection) overlay(v ModelSelection, source string) {
 	selectionOverride(&p.Enabled, v.Enabled, p.Sources, "enabled", source)
+	if kinds, ok := v.Sources[legacyBackendKindsSourceKey]; ok {
+		p.Sources[legacyBackendKindsSourceKey] = kinds
+	}
 	if v.Stages != nil {
 		p.Stages = maps.Clone(p.Stages)
 		if len(v.Stages) == 0 || p.Stages == nil {
