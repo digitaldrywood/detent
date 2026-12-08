@@ -301,7 +301,10 @@ func safeCatalogError(err error) error {
 }
 
 func (u *ProviderUsage) ModelCatalog(backend, identity string) ([]AgentModel, bool) {
-	models, ok, _ := u.ModelCatalogStatus(backend, identity)
+	models, ok, err := u.ModelCatalogStatus(backend, identity)
+	if err != nil {
+		return nil, false
+	}
 	return models, ok
 }
 
