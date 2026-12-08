@@ -662,6 +662,33 @@ func testStageBackendRoutingAndNonCatalogBackend(t *testing.T) {
 	if claudeReviewSel.Err != nil || claudeReviewSel.Model != "claude-fable-5-2" {
 		t.Fatalf("legacy Codex-only pinned Review on Claude Code = %+v, want claude-fable-5-2", claudeReviewSel)
 	}
+
+	// Flat v2 stage with explicit codex backend applies to Codex and does not apply to Claude Code.
+	pinnedCodexCfg := config.Default()
+	pinnedCodexCfg.Agents.ModelSelection = config.ModelSelection{
+		Enabled: new(true),
+		Stages: map[string]config.ModelSelectionStage{
+			roleCode: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6.1-sol"), Effort: new("high")},
+		},
+	}
+	pinnedCodexOnCodex := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+		Role:          roleCode,
+		Config:        pinnedCodexCfg,
+		BackendConfig: config.AgentBackend{ID: "codex-main", Kind: config.AgentBackendCodex},
+		Backend:       codexBackend,
+	})
+	if pinnedCodexOnCodex.Err != nil || pinnedCodexOnCodex.Model != "gpt-6.1-sol" || pinnedCodexOnCodex.Effort != "high" {
+		t.Fatalf("pinned codex stage on Codex = %+v, want gpt-6.1-sol/high", pinnedCodexOnCodex)
+	}
+	pinnedCodexOnClaude := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+		Role:          roleCode,
+		Config:        pinnedCodexCfg,
+		BackendConfig: config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode},
+		Backend:       &nonCatalogAgentBackend{},
+	})
+	if pinnedCodexOnClaude.Err != nil || pinnedCodexOnClaude.Model != "" || pinnedCodexOnClaude.Effort != "" {
+		t.Fatalf("pinned codex stage on Claude Code = %+v, want empty model and effort", pinnedCodexOnClaude)
+	}
 }
 
 func TestModelSelectionOverridesAndRouting(t *testing.T) {

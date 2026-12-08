@@ -248,7 +248,10 @@ func ModelSelectionAppliesToBackend(policy config.ModelSelection, role string, b
 	if !ok {
 		return false
 	}
-	if selectionValue(stage.Backend) != "" {
+	if stageBackend := selectionValue(stage.Backend); stageBackend != "" {
+		if config.ValidModelSelectionBackend(stageBackend) {
+			return strings.EqualFold(stageBackend, strings.TrimSpace(backendKind))
+		}
 		return true
 	}
 	if selectionValue(stage.Model) == "" && selectionValue(stage.Effort) == "" {

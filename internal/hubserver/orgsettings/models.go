@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 
 	"github.com/digitaldrywood/detent/internal/config"
@@ -104,6 +105,16 @@ func (s *Service) UpdateModels(ctx context.Context, scope hubapi.Scope, operatio
 	}
 	cleaned := *request.Selection
 	cleaned.Sources = nil
+	if cleaned.Stages != nil {
+		cleaned.Stages = maps.Clone(cleaned.Stages)
+	}
+	current, err := s.ReadModels(ctx, scope.Organization)
+	if err != nil {
+		return nil, err
+	}
+	if current.Revision == request.ExpectedRevision {
+		preserveRecoveredAllowedBackend(&cleaned, current.Effective)
+	}
 	effective := config.ResolveCloudModelSelection(cleaned, config.ModelSelection{})
 	if len(effective.Validate()) > 0 {
 		return nil, hubapi.PublicInvalid("Model selection is invalid")
@@ -176,4 +187,45 @@ func (s *Service) UpdateModels(ctx context.Context, scope hubapi.Scope, operatio
 		return content.Receipt(ctx, *existing)
 	}
 	return raw, nil
+}
+
+func stageString(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return strings.TrimSpace(*value)
+}
+
+func preserveRecoveredAllowedBackend(cleaned *config.ModelSelection, previous config.ModelSelection) {
+	allowed := strings.TrimSpace(previous.Sources["allowed_backends"])
+	if allowed == "" || strings.Contains(allowed, ",") || !config.ValidModelSelectionBackend(allowed) {
+		return
+	}
+	active := (cleaned.Enabled != nil && *cleaned.Enabled) || (cleaned.Enabled == nil && previous.Active())
+	if !active || len(cleaned.Stages) == 0 {
+		return
+	}
+	for name, prevStage := range previous.Stages {
+		prevBackend := stageString(prevStage.Backend)
+		prevModel := stageString(prevStage.Model)
+		if prevBackend != "" || prevModel == "" {
+			continue
+		}
+		prevEffort := stageString(prevStage.Effort)
+		nextStage, exists := cleaned.Stages[name]
+		if !exists {
+			cleaned.Stages[name] = config.ModelSelectionStage{
+				Backend: new(allowed),
+				Model:   prevStage.Model,
+				Effort:  prevStage.Effort,
+			}
+			continue
+		}
+		if stageString(nextStage.Backend) == "" &&
+			stageString(nextStage.Model) == prevModel &&
+			stageString(nextStage.Effort) == prevEffort {
+			nextStage.Backend = new(allowed)
+			cleaned.Stages[name] = nextStage
+		}
+	}
 }

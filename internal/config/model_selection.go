@@ -148,9 +148,6 @@ func UnmarshalStoredModelSelectionWithBases(data []byte, baseData ...[]byte) (Mo
 	if err != nil {
 		return ModelSelection{}, err
 	}
-	if raw.FormatVersion != 0 {
-		return raw.toCurrentModelSelection(), nil
-	}
 	var base *legacyModelSelection
 	for _, item := range baseData {
 		if len(bytes.TrimSpace(item)) == 0 {
@@ -166,6 +163,16 @@ func UnmarshalStoredModelSelectionWithBases(data []byte, baseData ...[]byte) (Mo
 			merged := mergeLegacyModelSelection(*base, decodedBase)
 			base = &merged
 		}
+	}
+	if raw.FormatVersion != 0 {
+		if raw.Enabled == nil && base != nil && base.BackendKinds != nil && len(*base.BackendKinds) == 0 && base.Enabled != nil && *base.Enabled {
+			for _, st := range mergeLegacyStages(base.Stages, raw.Stages) {
+				if selectionString(st.Backend) != "" {
+					return flattenLegacyModelSelection(raw, base), nil
+				}
+			}
+		}
+		return raw.toCurrentModelSelection(), nil
 	}
 	return flattenLegacyModelSelection(raw, base), nil
 }
@@ -700,7 +707,7 @@ func validModelSelectionStage(name string) bool {
 	}
 }
 
-func validModelSelectionBackend(value string) bool {
+func ValidModelSelectionBackend(value string) bool {
 	switch value {
 	case AgentBackendCodex, AgentBackendClaudeCode, AgentBackendAntigravity, AgentBackendOpenCode, AgentBackendPiAgent:
 		return true
@@ -744,7 +751,7 @@ func (p ModelSelection) ValidateWithBackends(backends []AgentBackend) []string {
 		if !validModelSelectionStage(name) {
 			add("stages."+name, "is not a supported stage")
 		}
-		if backend := selectionString(stage.Backend); backend != "" && !validModelSelectionBackend(backend) {
+		if backend := selectionString(stage.Backend); backend != "" && !ValidModelSelectionBackend(backend) {
 			if _, ok := configuredIDs[backend]; !ok {
 				if len(configuredIDs) > 0 {
 					add("stages."+name+".backend", "must be one of codex, claude_code, antigravity, opencode, pi_agent or a configured backend id")

@@ -2,6 +2,7 @@ package orgsettings_test
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -439,6 +440,80 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 				t.Fatalf("unpinned %s selection = %q/%q, want empty model and effort", inactiveRole, inactiveSel.Model, inactiveSel.Effort)
 			}
 		}
+
+		projectModelPath := pinHub.Base + "/model-selection"
+		for _, tc := range []struct {
+			name       string
+			stage      config.ModelSelectionStage
+			wantModel  string
+			wantEffort string
+		}{
+			{
+				name:       "flat PUT omitting enabled inherits org level model and effort",
+				stage:      config.ModelSelectionStage{Backend: new(config.AgentBackendCodex)},
+				wantModel:  "gpt-6-astra",
+				wantEffort: "medium",
+			},
+			{
+				name:       "flat PUT omitting enabled with explicit model and effort",
+				stage:      config.ModelSelectionStage{Backend: new(config.AgentBackendCodex), Model: new("gpt-6.2-sol"), Effort: new("high")},
+				wantModel:  "gpt-6.2-sol",
+				wantEffort: "high",
+			},
+		} {
+			var cur projectsettings.ModelSelection
+			curRes := pinHub.Request(t, pinOwner, http.MethodGet, projectModelPath, nil)
+			hubfixture.RequireStatus(t, curRes, http.StatusOK)
+			hubfixture.Decode(t, curRes, &cur)
+
+			putReq := orgsettings.ModelRequest{
+				Mutation:         tracker.Mutation{IdempotencyKey: "pin-flat-" + tc.name},
+				ExpectedRevision: cur.Revision,
+				Selection: &config.ModelSelection{
+					Stages: map[string]config.ModelSelectionStage{
+						"code": tc.stage,
+					},
+				},
+			}
+			putRes := pinHub.Request(t, pinOwner, http.MethodPut, projectModelPath, putReq)
+			hubfixture.RequireStatus(t, putRes, http.StatusOK)
+
+			var afterDelivered struct {
+				ModelSelection config.ModelSelection `json:"model_selection"`
+			}
+			reloadRes := pinHub.Request(t, pinOwner, http.MethodGet, pinHub.Base, nil)
+			hubfixture.RequireStatus(t, reloadRes, http.StatusOK)
+			hubfixture.Decode(t, reloadRes, &afterDelivered)
+
+			if afterDelivered.ModelSelection.Stages["code"].Backend == nil || *afterDelivered.ModelSelection.Stages["code"].Backend != config.AgentBackendCodex {
+				t.Fatalf("%s: reloaded code backend = %v, want %q", tc.name, afterDelivered.ModelSelection.Stages["code"].Backend, config.AgentBackendCodex)
+			}
+			afterResolved := loadRunnerWorkflow(t, afterDelivered.ModelSelection)
+			afterCodeSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+				Role:          "code",
+				Config:        afterResolved.Config,
+				BackendConfig: afterResolved.Config.Agents.Backends[0],
+			})
+			if afterCodeSel.Err != nil {
+				t.Fatalf("%s: agentselect.Resolve(code) error = %v", tc.name, afterCodeSel.Err)
+			}
+			if afterCodeSel.Model != tc.wantModel || afterCodeSel.Effort != tc.wantEffort {
+				t.Fatalf("%s: pinned Code selection = %q/%q, want %s/%s", tc.name, afterCodeSel.Model, afterCodeSel.Effort, tc.wantModel, tc.wantEffort)
+			}
+			for _, inactiveRole := range []string{"plan", "rework"} {
+				inactiveSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+					Role:          inactiveRole,
+					Config:        afterResolved.Config,
+					BackendConfig: afterResolved.Config.Agents.Backends[0],
+				})
+				if inactiveSel.Err != nil {
+					t.Fatalf("%s: agentselect.Resolve(%s) error = %v", tc.name, inactiveRole, inactiveSel.Err)
+				}
+				if inactiveSel.Model != "" || inactiveSel.Effort != "" {
+					t.Fatalf("%s: unpinned %s selection = %q/%q, want empty model and effort", tc.name, inactiveRole, inactiveSel.Model, inactiveSel.Effort)
+				}
+			}
+		}
 	})
 
 	t.Run("legacy codex-only org policy applies to codex and leaves claude_code route to choose its own model", func(t *testing.T) {
@@ -488,6 +563,55 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		}
 		if claudeSel.Model != "" || claudeSel.Effort != "" {
 			t.Fatalf("codex-only Code on Claude Code = %q/%q, want empty model and effort", claudeSel.Model, claudeSel.Effort)
+		}
+
+		// Simulate the Cloud editor submitting the full effective table with only Plan edited.
+		orgModelPath := hubfixture.OrganizationBase(codexOnlyHub.Primary) + "/model-selection"
+		var orgCurrent projectsettings.ModelSelection
+		orgGetRes := codexOnlyHub.Request(t, codexOnlyOwner, http.MethodGet, orgModelPath, nil)
+		hubfixture.RequireStatus(t, orgGetRes, http.StatusOK)
+		hubfixture.Decode(t, orgGetRes, &orgCurrent)
+
+		draft := orgCurrent.Effective
+		draft.Stages = maps.Clone(orgCurrent.Effective.Stages)
+		draft.Stages["plan"] = config.ModelSelectionStage{Model: new("gpt-6.2-astra"), Effort: new("medium")}
+		orgPutReq := orgsettings.ModelRequest{
+			Mutation:         tracker.Mutation{IdempotencyKey: "codex-only-edit-plan"},
+			ExpectedRevision: orgCurrent.Revision,
+			Selection:        &draft,
+		}
+		orgPutRes := codexOnlyHub.Request(t, codexOnlyOwner, http.MethodPut, orgModelPath, orgPutReq)
+		hubfixture.RequireStatus(t, orgPutRes, http.StatusOK)
+
+		var afterDelivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		afterRes := codexOnlyHub.Request(t, codexOnlyOwner, http.MethodGet, codexOnlyHub.Base, nil)
+		hubfixture.RequireStatus(t, afterRes, http.StatusOK)
+		hubfixture.Decode(t, afterRes, &afterDelivered)
+
+		afterResolved := loadRunnerWorkflow(t, afterDelivered.ModelSelection)
+		afterCodexSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        afterResolved.Config,
+			BackendConfig: config.AgentBackend{ID: "codex-main", Kind: config.AgentBackendCodex},
+		})
+		if afterCodexSel.Err != nil {
+			t.Fatalf("after plan edit agentselect.Resolve(code, codex) error = %v", afterCodexSel.Err)
+		}
+		if afterCodexSel.Model != "gpt-6.1-sol" || afterCodexSel.Effort != "high" {
+			t.Fatalf("after plan edit Code on Codex = %q/%q, want gpt-6.1-sol/high", afterCodexSel.Model, afterCodexSel.Effort)
+		}
+		afterClaudeSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        afterResolved.Config,
+			BackendConfig: config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode},
+		})
+		if afterClaudeSel.Err != nil {
+			t.Fatalf("after plan edit agentselect.Resolve(code, claude_code) error = %v", afterClaudeSel.Err)
+		}
+		if afterClaudeSel.Model != "" || afterClaudeSel.Effort != "" {
+			t.Fatalf("after plan edit Code on Claude Code = %q/%q, want empty model and effort", afterClaudeSel.Model, afterClaudeSel.Effort)
 		}
 	})
 

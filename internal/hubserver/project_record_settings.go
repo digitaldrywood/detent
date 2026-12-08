@@ -159,15 +159,24 @@ func (s *Service) planProjectRecordModel(ctx context.Context, record projectstor
 	if request.ExpectedRevision != tracker.Revision(record.Settings.ModelRevision) {
 		return record, nil, hubapi.NativeConflict(tracker.Revision(record.Settings.ModelRevision))
 	}
-	inherited, err := s.readOrganizationModels(ctx, record.Core.OrganizationID)
+	inherited, orgRaw, err := s.readOrganizationModelsRaw(ctx, record.Core.OrganizationID)
 	if err != nil {
 		return record, nil, err
 	}
 	var override workflowconfig.ModelSelection
 	var savedSelection *workflowconfig.ModelSelection
+	var raw []byte
 	if request.Selection != nil {
-		override = *request.Selection
-		override.Sources = nil
+		cleaned := *request.Selection
+		cleaned.Sources = nil
+		raw, err = workflowconfig.MarshalStoredModelSelection(cleaned)
+		if err != nil {
+			return record, nil, err
+		}
+		override, err = workflowconfig.UnmarshalStoredModelSelectionWithBases(raw, orgsettings.LegacyModelDefaultsRaw(), orgRaw)
+		if err != nil {
+			return record, nil, err
+		}
 		savedSelection = &override
 	}
 	effective := workflowconfig.ResolveCloudModelSelection(inherited.Effective, override)
@@ -176,10 +185,6 @@ func (s *Service) planProjectRecordModel(ctx context.Context, record projectstor
 	}
 	record.Settings.ModelKey, record.Settings.ModelSHA256, record.Settings.ModelBytes, record.Settings.ModelContentBytes = "", "", 0, 0
 	if savedSelection != nil {
-		raw, err := workflowconfig.MarshalStoredModelSelection(*savedSelection)
-		if err != nil {
-			return record, nil, err
-		}
 		ref, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: record.Core.OrganizationID}, raw)
 		if err != nil {
 			return record, nil, err
