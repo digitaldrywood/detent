@@ -17,10 +17,11 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 		provider    string
 		script      string
 		nilCmd      bool
-		wantErr     bool
-		wantBilling string
-		wantLabel   string
-		wantKnown   bool
+		wantErr           bool
+		wantBilling       string
+		wantLabel         string
+		wantKnown         bool
+		wantAuthenticated bool
 	}{
 		{
 			name:        "unauthenticated empty array",
@@ -29,41 +30,46 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 			wantKnown:   true,
 		},
 		{
-			name:        "authenticated oauth subscription with email",
-			script:      `printf '[{"provider":"anthropic","type":"oauth","email":"opencode@example.com"}]\n'`,
-			wantBilling: "subscription",
-			wantLabel:   "opencode@example.com",
-			wantKnown:   true,
+			name:              "authenticated oauth subscription with email",
+			script:            `printf '[{"provider":"anthropic","type":"oauth","email":"opencode@example.com"}]\n'`,
+			wantBilling:       "subscription",
+			wantLabel:         "opencode@example.com",
+			wantKnown:         true,
+			wantAuthenticated: true,
 		},
 		{
-			name:        "authenticated api key object map",
-			script:      `printf '{"openai":{"type":"api","account":"acct-api"}}\n'`,
-			wantBilling: "api_key",
-			wantLabel:   "acct-api",
-			wantKnown:   true,
+			name:              "authenticated api key object map",
+			script:            `printf '{"openai":{"type":"api","account":"acct-api"}}\n'`,
+			wantBilling:       "api_key",
+			wantLabel:         "acct-api",
+			wantKnown:         true,
+			wantAuthenticated: true,
 		},
 		{
-			name:        "two-provider map selects configured oauth provider without mixing api key entry",
-			provider:    "anthropic",
-			script:      `printf '{"openai":{"type":"api"},"anthropic":{"type":"oauth","email":"opencode@example.com"}}\n'`,
-			wantBilling: "subscription",
-			wantLabel:   "opencode@example.com",
-			wantKnown:   true,
+			name:              "two-provider map selects configured oauth provider without mixing api key entry",
+			provider:          "anthropic",
+			script:            `printf '{"openai":{"type":"api"},"anthropic":{"type":"oauth","email":"opencode@example.com"}}\n'`,
+			wantBilling:       "subscription",
+			wantLabel:         "opencode@example.com",
+			wantKnown:         true,
+			wantAuthenticated: true,
 		},
 		{
-			name:        "two-provider map selects configured api key provider without borrowing oauth label",
-			provider:    "openai",
-			script:      `printf '{"openai":{"type":"api"},"anthropic":{"type":"oauth","email":"opencode@example.com"}}\n'`,
-			wantBilling: "api_key",
-			wantLabel:   "",
-			wantKnown:   true,
+			name:              "two-provider map selects configured api key provider without borrowing oauth label",
+			provider:          "openai",
+			script:            `printf '{"openai":{"type":"api"},"anthropic":{"type":"oauth","email":"opencode@example.com"}}\n'`,
+			wantBilling:       "api_key",
+			wantLabel:         "",
+			wantKnown:         true,
+			wantAuthenticated: true,
 		},
 		{
-			name:        "two-provider map with unset provider records deterministic ambiguous result",
-			script:      `printf '{"openai":{"type":"api"},"anthropic":{"type":"oauth","email":"opencode@example.com"}}\n'`,
-			wantBilling: "unknown",
-			wantLabel:   "",
-			wantKnown:   true,
+			name:              "two-provider map with unset provider records deterministic ambiguous result",
+			script:            `printf '{"openai":{"type":"api"},"anthropic":{"type":"oauth","email":"opencode@example.com"}}\n'`,
+			wantBilling:       "unknown",
+			wantLabel:         "",
+			wantKnown:         true,
+			wantAuthenticated: true,
 		},
 		{
 			name:        "two-provider map with unmatched configured provider treats backend as unauthenticated",
@@ -119,8 +125,8 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 			if !slices.Equal(gotArgs, wantArgs) {
 				t.Fatalf("CommandFactory args = %v, want %v", gotArgs, wantArgs)
 			}
-			if info.Billing != tt.wantBilling || info.AccountLabel != tt.wantLabel || info.AccountKnown != tt.wantKnown {
-				t.Fatalf("AccountInfo() = %+v, want billing=%q label=%q known=%t", info, tt.wantBilling, tt.wantLabel, tt.wantKnown)
+			if info.Billing != tt.wantBilling || info.AccountLabel != tt.wantLabel || info.AccountKnown != tt.wantKnown || info.Authenticated != tt.wantAuthenticated {
+				t.Fatalf("AccountInfo() = %+v, want billing=%q label=%q known=%t authenticated=%t", info, tt.wantBilling, tt.wantLabel, tt.wantKnown, tt.wantAuthenticated)
 			}
 		})
 	}

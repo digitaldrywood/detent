@@ -874,6 +874,78 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 			t.Fatalf("snapshot after stale cross-account account poll = %+v, want acct-b preserved", snap)
 		}
 	})
+
+	t.Run("rounded 100 percent with available bucket status stays available while zero balance is exhausted", func(t *testing.T) {
+		t.Parallel()
+		resetAt := base.Add(time.Hour)
+		full := 100.0
+		half := 50.0
+		tests := []struct {
+			name             string
+			primaryStatus    string
+			capacityStatus   CapacityStatus
+			wantAvailability string
+			wantResetAt      time.Time
+		}{
+			{
+				name:             "small positive balance rounded to 100 percent remains available",
+				primaryStatus:    telemetry.RateLimitStatusAvailable,
+				capacityStatus:   CapacityStatus{Available: true, Exhausted: false},
+				wantAvailability: "available",
+			},
+			{
+				name:             "actual zero balance is exhausted with reset timestamp",
+				primaryStatus:    telemetry.RateLimitStatusExhausted,
+				capacityStatus:   CapacityStatus{Available: false, Exhausted: true},
+				wantAvailability: "exhausted",
+				wantResetAt:      resetAt,
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				usage := &ProviderUsage{}
+				cfg := config.AgentBackend{ID: "antigravity", Kind: config.AgentBackendAntigravity}
+				err := usage.PollProvider(t.Context(), cfg, capacityReadBackend{
+					account: "agy-home",
+					read: func(context.Context) (CapacityObservation, error) {
+						return CapacityObservation{
+							Billing: "subscription",
+							Status:  tt.capacityStatus,
+							RateLimits: &telemetry.RateLimits{
+								Primary: &telemetry.RateLimitBucket{
+									WindowKind:  "five_hour",
+									PercentUsed: &full,
+									Status:      tt.primaryStatus,
+									ResetAt:     &resetAt,
+									ObservedAt:  &base,
+								},
+								Secondary: &telemetry.RateLimitBucket{
+									WindowKind:  "weekly",
+									PercentUsed: &half,
+									Status:      telemetry.RateLimitStatusAvailable,
+									ObservedAt:  &base,
+								},
+							},
+						}, nil
+					},
+				}, base)
+				if err != nil {
+					t.Fatalf("PollProvider() = %v", err)
+				}
+				snap := usage.Snapshot("antigravity")
+				if snap.Availability != tt.wantAvailability {
+					t.Fatalf("Snapshot().Availability = %q, want %q", snap.Availability, tt.wantAvailability)
+				}
+				if !snap.ResetAt.Equal(tt.wantResetAt) {
+					t.Fatalf("Snapshot().ResetAt = %v, want %v", snap.ResetAt, tt.wantResetAt)
+				}
+				if len(snap.Windows) != 2 || snap.Windows[0].PercentUsed == nil || *snap.Windows[0].PercentUsed != 100 {
+					t.Fatalf("Snapshot().Windows = %+v, want rounded 100%% primary window preserved", snap.Windows)
+				}
+			})
+		}
+	})
 }
 
 type pollCatalogCapacityBackend struct {

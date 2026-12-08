@@ -817,6 +817,86 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			t.Fatalf("newer file + older poll = %+v, state=%q, want exhausted with ResetAt=%v ObservedAt=%v", reports[0], reports[0].State(heartbeatAt), fileResetAt, newerFileAt)
 		}
 	})
+
+	t.Run("heartbeat preserves provider availability when rounded usage is 100 percent", func(t *testing.T) {
+		t.Parallel()
+		heartbeatAt := time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC)
+		pollAt := heartbeatAt.Add(-time.Minute)
+		resetAt := heartbeatAt.Add(time.Hour)
+		full := 100.0
+		half := 50.0
+
+		for _, tt := range []struct {
+			name             string
+			primaryStatus    string
+			capacityStatus   runner.CapacityStatus
+			wantAvailability string
+			wantResetAt      time.Time
+		}{
+			{
+				name:             "small positive balance stays available",
+				primaryStatus:    telemetry.RateLimitStatusAvailable,
+				capacityStatus:   runner.CapacityStatus{Available: true, Exhausted: false},
+				wantAvailability: "available",
+			},
+			{
+				name:             "zero balance reports exhausted with reset",
+				primaryStatus:    telemetry.RateLimitStatusExhausted,
+				capacityStatus:   runner.CapacityStatus{Available: false, Exhausted: true},
+				wantAvailability: "exhausted",
+				wantResetAt:      resetAt,
+			},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				usage := &runner.ProviderUsage{}
+				cfg := workflowconfig.AgentBackend{ID: "antigravity", Kind: workflowconfig.AgentBackendAntigravity}
+				if err := usage.PollProvider(t.Context(), cfg, fakeAntigravityCapacityBackend{
+					read: func(context.Context) (runner.CapacityObservation, error) {
+						return runner.CapacityObservation{
+							Billing: "subscription",
+							Status:  tt.capacityStatus,
+							RateLimits: &telemetry.RateLimits{
+								Primary: &telemetry.RateLimitBucket{
+									WindowKind:  "five_hour",
+									PercentUsed: &full,
+									Status:      tt.primaryStatus,
+									ResetAt:     &resetAt,
+									ObservedAt:  &pollAt,
+								},
+								Secondary: &telemetry.RateLimitBucket{
+									WindowKind:  "weekly",
+									PercentUsed: &half,
+									Status:      telemetry.RateLimitStatusAvailable,
+									ObservedAt:  &pollAt,
+								},
+							},
+						}, nil
+					},
+				}, pollAt); err != nil {
+					t.Fatal(err)
+				}
+
+				reports := withProviderUsageAt([]providercapacity.Report{{
+					Provider:     "antigravity",
+					Backend:      "antigravity",
+					AccountAlias: "runner-alias",
+					Models:       []string{"provider_default"},
+					Availability: "unknown",
+					ObservedAt:   heartbeatAt,
+				}}, []*runner.ProviderUsage{usage}, heartbeatAt)
+				if err := providercapacity.Validate(reports); err != nil {
+					t.Fatalf("Validate() = %v", err)
+				}
+				if reports[0].Availability != tt.wantAvailability || !reports[0].ResetAt.Equal(tt.wantResetAt) {
+					t.Fatalf("heartbeat report = %+v, want availability=%q reset=%v", reports[0], tt.wantAvailability, tt.wantResetAt)
+				}
+				if len(reports[0].UsageWindows) != 2 || reports[0].UsageWindows[0].PercentUsed == nil || *reports[0].UsageWindows[0].PercentUsed != 100 {
+					t.Fatalf("heartbeat usage windows = %+v, want 100%% primary window preserved", reports[0].UsageWindows)
+				}
+			})
+		}
+	})
 }
 
 type fakeAntigravityCapacityBackend struct {
