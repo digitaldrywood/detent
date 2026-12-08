@@ -138,7 +138,11 @@ def run_checks(total):
     scratch.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="check-release.", dir=scratch)).resolve()
     print(f"Release checks: process budget={total}; logs: {directory}", flush=True)
-    steps = [step for step in STEPS if step != "security" or os.environ.get("DETENT_RELEASE_REQUIRE_AUDIT") == "true"]
+    steps = [
+        step for step in STEPS
+        if (step != "security" or os.environ.get("DETENT_RELEASE_REQUIRE_AUDIT") == "true")
+        and (step != "full" or os.environ.get("DETENT_SKIP_FULL") != "true")
+    ]
     pending = [step for step in PRIORITY if step in steps]
     running = {}
     completed = {}
@@ -267,7 +271,7 @@ def browser_specs():
         return ["tests/visual"]
 
 
-def full_packages(exclude=()):
+def full_packages(exclude=(), shard=None):
     try:
         listed = [
             line.strip()
@@ -281,6 +285,15 @@ def full_packages(exclude=()):
     ordered = [pkg for pkg in FULL_PRIORITY_PACKAGES if pkg in present]
     prioritized = set(ordered)
     ordered.extend(pkg for pkg in listed if pkg in present and pkg not in prioritized)
+    shard_spec = shard if shard is not None else os.environ.get("DETENT_FULL_SHARD", "").strip()
+    if shard_spec:
+        match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", shard_spec)
+        if not match:
+            raise ValueError(f"invalid DETENT_FULL_SHARD={shard_spec!r}; expected index/total (e.g. 1/2)")
+        index, total = int(match.group(1)), int(match.group(2))
+        if index > total:
+            raise ValueError(f"invalid DETENT_FULL_SHARD={shard_spec!r}; index exceeds total")
+        ordered = [pkg for idx, pkg in enumerate(ordered) if idx % total == index - 1]
     return ordered or ["./..."]
 
 
