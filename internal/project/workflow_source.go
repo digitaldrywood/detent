@@ -488,7 +488,12 @@ func runWorkflowGit(ctx context.Context, dir string, args ...string) ([]byte, er
 	cmd.WaitDelay = workflowGitWaitDelay
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("git -C %s %s: %w\n%s", dir, strings.Join(args, " "), errors.Join(err, ctx.Err()), output)
+		var bounded runnerSetupOutput
+		_, _ = bounded.Write(output)
+		if detail := sanitizeRunnerSetupOutput(bounded.String()); detail != "" {
+			return nil, fmt.Errorf("git -C %s %s: %w\n%s", dir, strings.Join(args, " "), errors.Join(err, ctx.Err()), detail)
+		}
+		return nil, fmt.Errorf("git -C %s %s: %w", dir, strings.Join(args, " "), errors.Join(err, ctx.Err()))
 	}
 	return output, nil
 }
