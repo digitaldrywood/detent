@@ -34,13 +34,18 @@ const (
 
 var (
 	runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
+	runnerSetupPEMBegin       = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`)
+	runnerSetupPEMEnd         = regexp.MustCompile(`-----END [A-Z ]*PRIVATE KEY-----`)
 	runnerSetupSourceLock     = workspace.AcquireSourceOperation
 )
 
 type runnerSetupOutput struct {
-	mu        sync.Mutex
-	data      []byte
-	truncated bool
+	mu             sync.Mutex
+	data           []byte
+	lineBuf        []byte
+	lineOverflowed bool
+	inPrivateKey   bool
+	truncated      bool
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
@@ -51,6 +56,55 @@ func (b *runnerSetupOutput) Write(p []byte) (int, error) {
 func (b *runnerSetupOutput) append(p []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	for len(p) > 0 {
+		idx := bytes.IndexByte(p, '\n')
+		if idx < 0 {
+			b.appendLineChunk(p)
+			return
+		}
+		b.appendLineChunk(p[:idx+1])
+		p = p[idx+1:]
+		if b.lineOverflowed {
+			_, b.inPrivateKey = redactRunnerSetupPEMLine(b.lineBuf, true, b.inPrivateKey)
+			b.truncated = true
+		} else {
+			var sanitized []byte
+			sanitized, b.inPrivateKey = redactRunnerSetupPEMLine(b.lineBuf, true, b.inPrivateKey)
+			b.appendTail(sanitized)
+		}
+		b.lineBuf = b.lineBuf[:0]
+		b.lineOverflowed = false
+	}
+}
+
+func (b *runnerSetupOutput) appendLineChunk(chunk []byte) {
+	if len(chunk) == 0 {
+		return
+	}
+	if len(b.lineBuf)+len(chunk) <= runnerSetupOutputLimit {
+		b.lineBuf = append(b.lineBuf, chunk...)
+		return
+	}
+	b.lineOverflowed = true
+	b.truncated = true
+	const delimiterOverlap = 64
+	if len(chunk) >= runnerSetupOutputLimit {
+		_, b.inPrivateKey = redactRunnerSetupPEMLine(b.lineBuf, false, b.inPrivateKey)
+		discard := len(chunk) - runnerSetupOutputLimit
+		scanEnd := min(len(chunk), discard+delimiterOverlap)
+		_, b.inPrivateKey = redactRunnerSetupPEMLine(chunk[:scanEnd], false, b.inPrivateKey)
+		b.lineBuf = append(b.lineBuf[:0], chunk[discard:]...)
+		return
+	}
+	overflow := len(b.lineBuf) + len(chunk) - runnerSetupOutputLimit
+	scanEnd := min(len(b.lineBuf), overflow+delimiterOverlap)
+	_, b.inPrivateKey = redactRunnerSetupPEMLine(b.lineBuf[:scanEnd], false, b.inPrivateKey)
+	copy(b.lineBuf, b.lineBuf[overflow:])
+	b.lineBuf = b.lineBuf[:len(b.lineBuf)-overflow]
+	b.lineBuf = append(b.lineBuf, chunk...)
+}
+
+func (b *runnerSetupOutput) appendTail(p []byte) {
 	if len(p) == 0 {
 		return
 	}
@@ -67,17 +121,76 @@ func (b *runnerSetupOutput) append(p []byte) {
 	b.data = append(b.data, p...)
 }
 
+func redactRunnerSetupPEMLine(line []byte, hasNewline bool, inKey bool) ([]byte, bool) {
+	if !inKey && !bytes.Contains(line, []byte("-----BEGIN ")) {
+		return line, false
+	}
+	var out []byte
+	rem := line
+	for len(rem) > 0 {
+		if inKey {
+			loc := runnerSetupPEMEnd.FindIndex(rem)
+			if loc == nil {
+				return out, true
+			}
+			inKey = false
+			rem = rem[loc[1]:]
+			if len(rem) == 0 || (len(rem) == 1 && rem[0] == '\n') || (len(rem) == 2 && rem[0] == '\r' && rem[1] == '\n') {
+				return out, false
+			}
+			continue
+		}
+		loc := runnerSetupPEMBegin.FindIndex(rem)
+		if loc == nil {
+			out = append(out, rem...)
+			return out, false
+		}
+		out = append(out, rem[:loc[0]]...)
+		out = append(out, "[redacted]"...)
+		inKey = true
+		rem = rem[loc[1]:]
+		if endLoc := runnerSetupPEMEnd.FindIndex(rem); endLoc != nil {
+			inKey = false
+			rem = rem[endLoc[1]:]
+			continue
+		}
+		if hasNewline {
+			out = append(out, '\n')
+		}
+		return out, true
+	}
+	return out, inKey
+}
+
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.data) == 0 {
-		if b.truncated {
+	raw := b.data
+	truncated := b.truncated
+	if len(b.lineBuf) > 0 {
+		if b.lineOverflowed {
+			truncated = true
+		} else {
+			tailLine, _ := redactRunnerSetupPEMLine(b.lineBuf, false, b.inPrivateKey)
+			if len(tailLine) > 0 {
+				combined := make([]byte, 0, len(raw)+len(tailLine))
+				combined = append(combined, raw...)
+				combined = append(combined, tailLine...)
+				if len(combined) > runnerSetupOutputLimit {
+					combined = combined[len(combined)-runnerSetupOutputLimit:]
+					truncated = true
+				}
+				raw = combined
+			}
+		}
+	}
+	if len(raw) == 0 {
+		if truncated {
 			return "[output truncated]"
 		}
 		return ""
 	}
-	raw := b.data
-	if b.truncated {
+	if truncated {
 		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
 			raw = raw[idx+1:]
 		} else {
@@ -319,7 +432,27 @@ func runnerSetupGitToplevel(ctx context.Context, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(output)), nil
+	toplevel := strings.TrimSpace(string(output))
+	if toplevel == "" {
+		return "", nil
+	}
+	resolvedTop := toplevel
+	if resolved, err := filepath.EvalSymlinks(toplevel); err == nil {
+		resolvedTop = filepath.Clean(resolved)
+	}
+	resolvedDir := dir
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		resolvedDir = filepath.Clean(resolved)
+	}
+	if resolvedTop == resolvedDir {
+		return toplevel, nil
+	}
+	if rel, err := filepath.Rel(resolvedTop, resolvedDir); err == nil && filepath.IsLocal(rel) {
+		if runRunnerSetupGit(ctx, toplevel, "check-ignore", "-q", "--", rel) == nil {
+			return "", nil
+		}
+	}
+	return toplevel, nil
 }
 
 type runnerSetupTreeEntry struct {
@@ -507,11 +640,14 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 	}
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
 		workflowDir := filepath.Dir(workflowPath)
-		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) || runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) {
 			return workflowDir, nil
 		}
-		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && runnerSetupPathExists(filepath.Join(toplevel, script)) {
+		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" {
 			return toplevel, nil
+		}
+		if runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+			return workflowDir, nil
 		}
 		if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, script)) {
 			return workdir, nil
