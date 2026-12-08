@@ -2123,57 +2123,70 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 
 	t.Run("dense multi-pass preserves intervening writes", func(t *testing.T) {
 		t.Parallel()
-		root := t.TempDir()
-		configPath := filepath.Join(root, "global.yaml")
-		_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
-		stream := openServiceLogFixture(t, errPath)
-		defer stream.Close()
+		for _, tc := range []struct {
+			name           string
+			maxBackups     int
+			preWritePasses int
+		}{
+			{name: "33 occupied slots", maxBackups: 33, preWritePasses: 1},
+			{name: "65 occupied slots", maxBackups: serviceLogExcessBackupPassLimit + 1, preWritePasses: 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				configPath := filepath.Join(root, "global.yaml")
+				_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
+				stream := openServiceLogFixture(t, errPath)
+				defer stream.Close()
 
-		const maxBackups = 33
-		for i := 1; i <= maxBackups; i++ {
-			if err := os.WriteFile(rotatedLogPath(errPath, i), []byte(fmt.Sprintf("slot-%03d", i)), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if _, err := stream.WriteString(strings.Repeat("a", 32) + "PASS1-DIAG-00016"); err != nil {
-			t.Fatal(err)
-		}
+				for i := 1; i <= tc.maxBackups; i++ {
+					if err := os.WriteFile(rotatedLogPath(errPath, i), []byte(fmt.Sprintf("slot-%03d", i)), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := stream.WriteString(strings.Repeat("a", 32) + "PASS1-DIAG-00016"); err != nil {
+					t.Fatal(err)
+				}
 
-		log := serviceLog{path: errPath, stream: stream}
-		defer func() {
-			if err := log.close(); err != nil {
-				t.Fatalf("close serviceLog: %v", err)
-			}
-		}()
+				log := serviceLog{path: errPath, stream: stream}
+				defer func() {
+					if err := log.close(); err != nil {
+						t.Fatalf("close serviceLog: %v", err)
+					}
+				}()
 
-		rotation := logRotation{MaxSizeBytes: 16, MaxBackups: maxBackups}
-		if err := log.retain(rotation); err != nil {
-			t.Fatalf("pass 1 retain() error = %v", err)
-		}
-		activeAfterPass1, err := os.ReadFile(errPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(activeAfterPass1) == 0 {
-			t.Fatal("expected pass 1 to return before truncating active log")
-		}
+				rotation := logRotation{MaxSizeBytes: 16, MaxBackups: tc.maxBackups}
+				for pass := 1; pass <= tc.preWritePasses; pass++ {
+					if err := log.retain(rotation); err != nil {
+						t.Fatalf("pass %d retain() error = %v", pass, err)
+					}
+				}
+				activeBeforeWrite, err := os.ReadFile(errPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(activeBeforeWrite) == 0 {
+					t.Fatalf("expected %d passes to return before truncating active log", tc.preWritePasses)
+				}
 
-		const marker = "BETWEEN-PASS-16!"
-		if _, err := stream.WriteString(marker); err != nil {
-			t.Fatal(err)
-		}
-		if err := log.retain(rotation); err != nil {
-			t.Fatalf("pass 2 retain() error = %v", err)
-		}
+				const marker = "BETWEEN-PASS-16!"
+				if _, err := stream.WriteString(marker); err != nil {
+					t.Fatal(err)
+				}
+				if err := log.retain(rotation); err != nil {
+					t.Fatalf("final pass retain() error = %v", err)
+				}
 
-		assertServiceLogText(t, errPath, "")
-		assertServiceLogText(t, rotatedLogPath(errPath, 1), marker)
-		for i := 2; i <= maxBackups; i++ {
-			assertServiceLogText(t, rotatedLogPath(errPath, i), fmt.Sprintf("slot-%03d", i-1))
-		}
-		entries, err := os.ReadDir(filepath.Dir(errPath))
-		if err != nil || len(entries) != maxBackups+1 {
-			t.Fatalf("files after multi-pass rotation = %v, %v; want %d files", entries, err, maxBackups+1)
+				assertServiceLogText(t, errPath, "")
+				assertServiceLogText(t, rotatedLogPath(errPath, 1), marker)
+				for i := 2; i <= tc.maxBackups; i++ {
+					assertServiceLogText(t, rotatedLogPath(errPath, i), fmt.Sprintf("slot-%03d", i-1))
+				}
+				entries, err := os.ReadDir(filepath.Dir(errPath))
+				if err != nil || len(entries) != tc.maxBackups+1 {
+					t.Fatalf("files after multi-pass rotation = %v, %v; want %d files", entries, err, tc.maxBackups+1)
+				}
+			})
 		}
 	})
 
