@@ -100,17 +100,24 @@ describe("deduplicateProviderCapacities", () => {
 
 describe("usageBarTone", () => {
   it.each([
-    [0, false, "green"],
-    [59.9, false, "green"],
-    [60, false, "yellow"],
-    [84.9, false, "yellow"],
-    [85, false, "red"],
-    [100, false, "red"],
-    [40, true, "muted"],
-    [95, true, "muted"],
-    [undefined, false, "muted"],
-  ] as const)("maps percent=%s dimmed=%s to %s", (percent, dimmed, expected) => {
-    expect(usageBarTone(percent, dimmed)).toBe(expected);
+    [0, false, undefined, "green"],
+    [59.9, false, undefined, "green"],
+    [60, false, undefined, "yellow"],
+    [84.9, false, undefined, "yellow"],
+    [85, false, undefined, "red"],
+    [100, false, undefined, "red"],
+    [40, true, undefined, "muted"],
+    [95, true, undefined, "muted"],
+    [undefined, false, undefined, "muted"],
+    [80, false, 80, "green"],
+    [85, false, 80, "green"],
+    [86, false, 80, "yellow"],
+    [62, false, 43, "yellow"],
+    [63, false, 43, "red"],
+    [100, false, 99, "red"],
+    [95, true, 43, "muted"],
+  ] as const)("maps percent=%s dimmed=%s elapsed=%s to %s", (percent, dimmed, elapsed, expected) => {
+    expect(usageBarTone(percent, dimmed, elapsed)).toBe(expected);
   });
 });
 

@@ -231,8 +231,19 @@ const TEXT_TONE_CLASSES: Record<UsageBarTone, string> = {
   muted: "text-muted-foreground",
 };
 
-export function usageBarTone(percent: number | undefined, dimmed: boolean): UsageBarTone {
+export function usageBarTone(
+  percent: number | undefined,
+  dimmed: boolean,
+  elapsed?: number | null,
+): UsageBarTone {
   if (dimmed || percent === undefined) return "muted";
+  if (percent >= 100) return "red";
+  if (elapsed !== undefined && elapsed !== null) {
+    const overPace = percent - elapsed;
+    if (overPace >= 20) return "red";
+    if (overPace > 5) return "yellow";
+    return "green";
+  }
   if (percent >= 85) return "red";
   if (percent >= 60) return "yellow";
   return "green";
@@ -327,7 +338,7 @@ export function UsageWindowCell({ capacity, kind, now, showLabel = false, compac
   const displayPercent = percent === undefined ? undefined : Math.round(percent);
   const elapsed = windowElapsedPercent(window, current);
   const dimmed = stale || unknown;
-  const tone = usageBarTone(percent, dimmed);
+  const tone = usageBarTone(percent, dimmed, elapsed);
   const usage = `${kind.replaceAll("_", " ")} · ${displayPercent === undefined ? "Usage unknown" : `${displayPercent}% used`}${atRisk ? " · At risk" : stale ? " · Stale" : unknown ? " · Unknown" : ""}`;
   return <span className={cn(compact ? "inline-flex items-center gap-1.5" : "inline-grid grid-cols-[4rem_2.75rem_2.75rem] items-center gap-x-2", "text-muted-foreground")} data-usage-window={window.kind}>
     {showLabel ? <span className="text-muted-foreground/80">{usageWindowShortLabel(kind)}</span> : null}
@@ -414,7 +425,7 @@ export function ProviderCapacityCell({
               const displayPercent = percent === undefined ? undefined : Math.round(percent);
               const elapsed = windowElapsedPercent(window, current);
               const dimmed = stale || unknown;
-              const tone = usageBarTone(percent, dimmed);
+              const tone = usageBarTone(percent, dimmed, elapsed);
               const usage = `${window.kind.replaceAll("_", " ")} · ${displayPercent === undefined ? "Usage unknown" : `${displayPercent}% used`}${atRisk ? " · At risk" : stale ? " · Stale" : unknown ? " · Unknown" : ""}`;
               return (
                 <div

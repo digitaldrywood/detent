@@ -385,7 +385,7 @@ func (s *session) ReadAnalyticsFailurePage(ctx context.Context, q diagnosticstor
  ) SELECT e.*,a.status AS attempt_status,a.started_at AS attempt_started_at,a.updated_at AS attempt_updated_at,coalesce(la.runner_id,'') AS attempt_runner_id,
  coalesce(i.native_id,'') AS item_id,
  coalesce(a.project_id=$2 AND i.native_id=e.work_item_id AND ($6='' OR coalesce(i.actor_principal_id,'')=$6) AND ($7='' OR i.native_id=$7) AND f.failed AND (af.outcome_event_id=e.id OR af.outcome_event_id IS NULL AND af.latest_event_id=e.id),false) AS eligible,
- af.latest_event_id IS NULL OR f.event_id IS NULL AS projection_missing
+ af.latest_event_id IS NULL OR (af.outcome_event_id=e.id OR af.outcome_event_id IS NULL AND af.latest_event_id=e.id) AND f.event_id IS NULL AS projection_missing
  FROM examined e LEFT JOIN attempt_metadata a ON a.attempt_id=e.attempt_id LEFT JOIN item_metadata i ON i.project_id=a.project_id AND i.issue_id=a.issue_id LEFT JOIN attempt_facts af ON af.attempt_id=e.attempt_id
  LEFT JOIN LATERAL(SELECT la.runner_id FROM runner_lease_assignments la WHERE la.organization_id=$1 AND la.lease_id=a.lease_id LIMIT 1)la ON true
  LEFT JOIN LATERAL(SELECT f.event_id,f.failed FROM report_event_facts f WHERE f.organization_id=$1 AND f.event_id=e.id LIMIT 1)f ON true

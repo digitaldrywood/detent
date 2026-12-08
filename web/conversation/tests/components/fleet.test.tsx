@@ -873,6 +873,8 @@ describe("shared host capacity", () => {
     const now = Date.parse("2026-10-15T12:00:00Z");
     const observed = new Date(now - 30_000).toISOString();
     const reset = new Date(now + 3_600_000).toISOString();
+    const reset5hMid = new Date(now + 2.5 * 3_600_000).toISOString();
+    const resetWeeklyEarly = new Date(now + 5 * 24 * 3_600_000).toISOString();
     const runner = {
       ...active,
       provider_capacity: [
@@ -901,7 +903,7 @@ describe("shared host capacity", () => {
           account_alias: "default",
           account_label: "builder@example.com",
           billing: "subscription" as const,
-          usage_windows: [{ kind: "five_hour", percent_used: 70, observed_at: observed, reset_at: reset }],
+          usage_windows: [{ kind: "five_hour", percent_used: 60, observed_at: observed, reset_at: reset5hMid }],
         },
       ],
     };
@@ -918,7 +920,7 @@ describe("shared host capacity", () => {
           account_alias: "default",
           account_label: "second@example.com",
           billing: "subscription" as const,
-          usage_windows: [{ kind: "weekly", percent_used: 90, observed_at: observed, reset_at: reset }],
+          usage_windows: [{ kind: "weekly", percent_used: 90, observed_at: observed, reset_at: resetWeeklyEarly }],
         },
       ],
     };

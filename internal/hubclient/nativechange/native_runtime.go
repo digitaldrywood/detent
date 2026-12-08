@@ -2,6 +2,7 @@ package nativechange
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"reflect"
@@ -118,7 +119,49 @@ func (e *nativeExecution) ObserveRuntime(ctx context.Context, observation tracke
 	if e.data.Identity == nil || e.workerBootstrapping || !publish {
 		return nil
 	}
+	if coalesced, err := e.coalesceBufferedObservation(); err != nil {
+		return err
+	} else if coalesced {
+		if heartbeatDue {
+			return e.flushObservations(ctx)
+		}
+		return nil
+	}
 	return e.append(ctx, "run.observed", "", nil)
+}
+
+func (e *nativeExecution) coalesceBufferedObservation() (bool, error) {
+	if e.pending != nil || len(e.observations) == 0 {
+		return false, nil
+	}
+	last := &e.observations[len(e.observations)-1]
+	if last.Type != "run.observed" || last.Worker != nil || last.Data.Handoff != nil || last.Data.Outcome != "" {
+		return false, nil
+	}
+	if !reflect.DeepEqual(last.Data.Usage, e.data.Usage) {
+		return false, nil
+	}
+	data := e.data
+	data.Sequence = last.Data.Sequence
+	data.Outcome = ""
+	data.Handoff = nil
+	event := tracker.NativeRunEvent{
+		Mutation:      last.Mutation,
+		Type:          "run.observed",
+		SchemaVersion: 1,
+		Data:          data,
+	}
+	encoded, err := json.Marshal(event)
+	if err != nil {
+		return false, err
+	}
+	var cloned tracker.NativeRunEvent
+	if err := json.Unmarshal(encoded, &cloned); err != nil {
+		return false, err
+	}
+	e.observations[len(e.observations)-1] = cloned
+	e.runtimeDirty = false
+	return true, nil
 }
 
 func (e *nativeExecution) runtimeHeartbeatDue(observation *tracker.NativeRuntimeObservation) bool {
@@ -190,6 +233,11 @@ func (e *nativeExecution) ObserveLanding(ctx context.Context, landing runner.Nat
 func (e *nativeExecution) FlushRuntime(ctx context.Context) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.runtimeDirty && e.data.Identity != nil && !e.workerBootstrapping {
+		if _, err := e.coalesceBufferedObservation(); err != nil {
+			return err
+		}
+	}
 	if err := e.flushObservations(ctx); err != nil {
 		return err
 	}

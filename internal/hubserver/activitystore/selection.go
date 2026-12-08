@@ -109,8 +109,27 @@ func OverlappingAttempts(attempts []Attempt) map[string]bool {
 	return overlaps
 }
 
-func AttemptNeedsObject(a Attempt, win IssueClockWindow, overlaps bool) bool {
-	if a.Live || !a.DurationComplete || a.RunnerID == "" || overlaps || !win.Known {
+func LiveTimingComplete(a Attempt, now time.Time) bool {
+	if !a.Live || a.PhasesDropped > 0 || a.PhaseStartedAt.IsZero() || a.PhaseStartedAt.After(now) {
+		return false
+	}
+	return a.LiveTimingStatus == "open" || a.LiveTimingStatus == "complete"
+}
+
+func AttemptNeedsObject(a Attempt, win IssueClockWindow, overlaps bool, now time.Time) bool {
+	if a.RunnerID == "" || overlaps || !win.Known {
+		return true
+	}
+	if a.Live {
+		if !LiveTimingComplete(a, now) || (a.Role == "" && a.DurationRole == "") {
+			return true
+		}
+		if !win.ClockStart.IsZero() && (a.StartedAt.Before(win.ClockStart) || a.PhaseStartedAt.Before(win.ClockStart) || now.After(win.End)) {
+			return true
+		}
+		return false
+	}
+	if !a.DurationComplete {
 		return true
 	}
 	if !win.ClockStart.IsZero() && (a.StartedAt.Before(win.ClockStart) || a.FinishedAt.After(win.End)) {

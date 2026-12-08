@@ -4788,12 +4788,26 @@ type RemoteCheckJob struct {
 	UpdatedAt           time.Time
 }
 
-type ReportAttemptFact struct {
+type ReportActivityTypicalRollup struct {
 	OrganizationID tracker.OrganizationID
-	AttemptID      string
-	FirstEventID   string
-	LatestEventID  string
-	OutcomeEventID *string
+	ProjectID      tracker.ProjectID
+	WindowDays     int32
+	LaneName       string
+	SampleCount    int32
+	SecondsSum     float64
+	P50Seconds     float64
+	P90Seconds     float64
+	Partial        bool
+	RefreshedAt    time.Time
+}
+
+type ReportAttemptFact struct {
+	OrganizationID  tracker.OrganizationID
+	AttemptID       string
+	FirstEventID    string
+	LatestEventID   string
+	OutcomeEventID  *string
+	EventsCompacted bool
 }
 
 type ReportEscapeFact struct {
@@ -4837,6 +4851,10 @@ type ReportEventFact struct {
 	PhaseTimingStatus       string
 	ActivityStage           string
 	ActivityNoChangeStatus  string
+	RuntimePhase            string
+	PhaseStartedAt          *time.Time
+	PhasesDropped           int32
+	PhaseTimingLive         string
 }
 
 type ReportHourlyActor struct {

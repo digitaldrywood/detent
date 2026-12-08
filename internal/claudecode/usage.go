@@ -191,7 +191,8 @@ func parseClaudeOAuthToken(raw []byte, now time.Time) (string, bool) {
 func readMacOSKeychainCredentials(ctx context.Context, service string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(contextOrBackground(ctx), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "security", "find-generic-password", "-s", service, "-w")
+	cmd := exec.CommandContext(ctx, "security", "find-generic-password")
+	cmd.Args = append(cmd.Args, "-s", service, "-w")
 	procgroup.Configure(ctx, cmd)
 	output := newTailBuffer(maxUsageResponseBytes)
 	cmd.Stdout = output

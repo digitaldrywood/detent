@@ -186,18 +186,24 @@ func removePathBestEffort(path string) {
 	if err := os.RemoveAll(cleaned); err == nil || os.IsNotExist(err) {
 		return
 	}
-	if err := filepath.WalkDir(cleaned, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			if chmodErr := os.Chmod(p, 0o700); chmodErr != nil {
+	if root, openErr := os.OpenRoot(cleaned); openErr == nil {
+		walkErr := fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
+			if err != nil {
 				return nil
 			}
+			if d.IsDir() {
+				info, infoErr := d.Info()
+				if infoErr == nil {
+					if chmodErr := root.Chmod(rel, info.Mode().Perm()|0o700); chmodErr != nil {
+						return nil
+					}
+				}
+			}
+			return nil
+		})
+		if closeErr := root.Close(); closeErr != nil && walkErr == nil {
+			return
 		}
-		return nil
-	}); err != nil {
-		return
 	}
 	if err := os.RemoveAll(cleaned); err != nil {
 		return
