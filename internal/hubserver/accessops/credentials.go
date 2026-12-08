@@ -47,7 +47,7 @@ func (s *Service) CreateToken(ctx context.Context, request hubapi.TokenRequest) 
 	if request.Name == "" || len(request.Name) > 200 || !s.deps.ValidAPIScope(request.Scope) {
 		return hubapi.TokenResponse{}, hubapi.NativePublicInvalid("Token name and scope are required")
 	}
-	now := s.deps.Clock()
+	now := s.deps.Clock().UTC().Truncate(time.Microsecond)
 	token, err := s.deps.GenerateToken()
 	if err != nil {
 		return hubapi.TokenResponse{}, err
@@ -139,7 +139,7 @@ func (s *Service) RotateToken(ctx context.Context, id string) (hubapi.TokenRespo
 	if err != nil {
 		return hubapi.TokenResponse{}, err
 	}
-	now := s.deps.Clock()
+	now := s.deps.Clock().UTC().Truncate(time.Microsecond)
 	hash := apikey.HashToken(token)
 	var response hubapi.TokenResponse
 	err = s.write(ctx, s.deps.Organization, func(w tenantstore.Writer) error {

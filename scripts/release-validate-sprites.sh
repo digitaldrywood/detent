@@ -48,11 +48,15 @@ export ORIG_PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 exec sudo --preserve-env=ORIG_PATH,DETENT_BRANCH,DETENT_SHA,DETENT_MODE unshare -m bash -c '
   set -euo pipefail
   umount /proc/sys/kernel/random/boot_id 2>/dev/null || true
-  echo $$ > /mnt/cgroup2/sprite-system/detent-release-ci/detent-runner/cgroup.procs
+  mount --bind /mnt/cgroup2 /sys/fs/cgroup
+  if [ -S /.sprite/api.sock ]; then
+    mount --bind /dev/null /.sprite/api.sock
+  fi
+  echo $$ > /sys/fs/cgroup/sprite-system/detent-release-ci/detent-runner/cgroup.procs
   exec su -s /bin/bash sprite -c "exec bash -s" <<'\''INNER'\''
 set -euo pipefail
 umask 0022
-export PATH="$ORIG_PATH"
+export PATH="/usr/lib/postgresql/17/bin:$ORIG_PATH"
 export PLAYWRIGHT_BROWSERS_PATH=/home/sprite/.cache/ms-playwright
 export GOCACHE=/home/sprite/.cache/detent-validate/go-build
 export GOLANGCI_LINT_CACHE=/home/sprite/.cache/detent-validate/golangci-lint
