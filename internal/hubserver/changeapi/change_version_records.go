@@ -88,7 +88,7 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 	if err != nil {
 		return nil, err
 	}
-	evidenceIDs, err := implementationEvidenceIDs(scope, request, sourceRun)
+	evidenceReq, err := implementationEvidenceIDs(scope, request, sourceRun)
 	if err != nil {
 		return nil, err
 	}
@@ -104,9 +104,9 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 	}
 	var evidence []implementationEvidence
 	if err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if len(evidenceIDs) > 0 {
+		if len(evidenceReq.ids) > 0 {
 			var err error
-			evidence, err = readImplementationEvidence(ctx, scope, change.WorkItemID, evidenceIDs, r.Attachment)
+			evidence, err = readImplementationEvidence(ctx, scope, change.WorkItemID, evidenceReq, r.Attachment)
 			if err != nil {
 				return err
 			}
@@ -135,8 +135,15 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 		checks = append(checks, tracker.ChangeCheckExpectation{ChangeCheckSpec: spec, CheckRunID: hubcontent.PayloadNativeID(ctx, "check")})
 	}
 	version := tracker.ChangeVersion{ChangeVersionInput: request.ChangeVersionInput, ID: hubcontent.PayloadNativeID(ctx, "version"), ChangeID: change.ID, Number: int64(change.Revision), Policy: approval.Policy, ReviewPolicy: approval.ReviewPolicy, Checks: checks, Actor: scope.Actor(), CreatedAt: hubcontent.PayloadTimestamp(ctx, now)}
+	seenArtifacts := make(map[string]bool, len(version.Artifacts))
+	for _, artifact := range version.Artifacts {
+		seenArtifacts[artifact.URI] = true
+	}
 	for _, retained := range evidence {
-		version.Artifacts = append(version.Artifacts, retained.artifact)
+		if !seenArtifacts[retained.artifact.URI] {
+			version.Artifacts = append(version.Artifacts, retained.artifact)
+			seenArtifacts[retained.artifact.URI] = true
+		}
 		version.EvidenceCaptures = append(version.EvidenceCaptures, retained.capture)
 	}
 	versionRaw, err := json.Marshal(version)
@@ -235,7 +242,7 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 			if err := s.recheckChangeVersionRun(ctx, w, sourceRun); err != nil {
 				return err
 			}
-			if err := bindImplementationEvidence(ctx, w, scope, change.WorkItemID, evidenceIDs, evidence); err != nil {
+			if err := bindImplementationEvidence(ctx, w, scope, change.WorkItemID, evidenceReq, evidence); err != nil {
 				return err
 			}
 			if err := s.deps.BindVersionAttachments(ctx, w, scope, item, request.Artifacts); err != nil {
