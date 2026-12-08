@@ -393,7 +393,7 @@ func (s *session) activityAttempts(ctx context.Context, f activitystore.Filter, 
  FROM (SELECT id FROM unnest($2::text[]) AS wanted(id) LIMIT $7) selected
  CROSS JOIN LATERAL (SELECT id,issue_id,lease_id,status,started_at FROM native_attempts a WHERE a.organization_id=$1 AND a.id=selected.id LIMIT 1) a
  CROSS JOIN LATERAL (SELECT project_id,archived,actor_principal_id FROM issues i WHERE i.organization_id=$1 AND i.id=a.issue_id LIMIT 1) i
- WHERE i.project_id=ANY($3) AND NOT i.archived AND ($5='' OR i.actor_principal_id=$5) AND a.started_at<$4 AND a.status IN ('succeeded','failed')
+ WHERE i.project_id=ANY($3) AND NOT i.archived AND ($5='' OR i.actor_principal_id=$5) AND a.started_at<$4 AND a.status<>'running'
 ) SELECT a.project_id,a.id,a.status,coalesce(f.role,''),coalesce(f.duration_seconds,0),coalesce(f.phase_timing_status,'')<>'complete'
  FROM attempt_items a
  LEFT JOIN LATERAL (SELECT latest_event_id FROM report_attempt_facts af WHERE af.organization_id=$1 AND af.attempt_id=a.id AND a.status<>'running' LIMIT 1) af ON true
@@ -406,7 +406,7 @@ func (s *session) activityAttempts(ctx context.Context, f activitystore.Filter, 
  CROSS JOIN LATERAL (SELECT id,issue_id,lease_id,status,started_at FROM native_attempts a WHERE a.organization_id=$1 AND a.id=selected.id LIMIT 1) a
  CROSS JOIN LATERAL (SELECT project_id,archived,actor_principal_id FROM issues i WHERE i.organization_id=$1 AND i.id=a.issue_id LIMIT 1) i
  CROSS JOIN LATERAL (SELECT r.runner_id FROM runner_lease_assignments r WHERE r.organization_id=$1 AND r.lease_id=a.lease_id AND r.runner_id=$8 LIMIT 1) r
- WHERE i.project_id=ANY($3) AND NOT i.archived AND ($5='' OR i.actor_principal_id=$5) AND a.started_at<$4 AND a.status IN ('succeeded','failed')
+ WHERE i.project_id=ANY($3) AND NOT i.archived AND ($5='' OR i.actor_principal_id=$5) AND a.started_at<$4 AND a.status<>'running'
 ) SELECT a.project_id,a.id,a.status,coalesce(f.role,''),coalesce(f.duration_seconds,0),coalesce(f.phase_timing_status,'')<>'complete'
  FROM attempt_items a
  LEFT JOIN LATERAL (SELECT latest_event_id FROM report_attempt_facts af WHERE af.organization_id=$1 AND af.attempt_id=a.id AND a.status<>'running' LIMIT 1) af ON true
