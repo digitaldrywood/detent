@@ -45,7 +45,7 @@ func Prepare(ctx context.Context, root, scratch string, size uint64) (_ string, 
 		if err == nil {
 			return
 		}
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		err = errors.Join(err, Cleanup(cleanupCtx, scratch))
 	}()
@@ -459,11 +459,8 @@ type DeviceImageRegistry struct {
 }
 
 func lookupDeviceImages(ctx context.Context) (DeviceImageRegistry, error) {
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, "/usr/sbin/ioreg", "-r", "-c", "IOHDIXHDDrive", "-l", "-a")
 	cmd.Stderr = io.Discard
 	output := commandOutput{limit: 8 << 20}
@@ -573,11 +570,8 @@ func validDisk(device string) bool {
 }
 
 func imageCommand(ctx context.Context, plist []byte, args ...string) ([]byte, error) {
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	var cmd *exec.Cmd
 	if len(args) != 0 {
 		cmd = exec.CommandContext(ctx, "/usr/bin/hdiutil")

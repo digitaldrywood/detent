@@ -166,12 +166,7 @@ func hubclientSeedPostgres(t *testing.T, cfg hubserver.Config, organization trac
 	if err != nil {
 		t.Fatal(err)
 	}
-	for {
-		err = repository.WriteTenant(t.Context(), organization, corestore.Serving, seed)
-		if !errors.Is(err, corestore.ErrSerializationFailure) || t.Context().Err() != nil {
-			break
-		}
-	}
+	err = repository.WriteTenant(t.Context(), organization, corestore.Serving, seed)
 	if err := errors.Join(err, repository.Close()); err != nil {
 		t.Fatal(err)
 	}
