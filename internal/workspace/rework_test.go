@@ -626,6 +626,7 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 		dirtyUnstaged             bool
 		dirtyStagedDeleteReplaced bool
 		dirtyConflict             bool
+		untrackedTargetCollision  bool
 		interruptAfterReset       bool
 		interruptAfterRebase      bool
 		conflict                  bool
@@ -665,6 +666,16 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			mergeCommitOnlyFile: true,
 			conflict:            true,
 			wantStatus:          MergePrepareStatusConflict,
+		},
+		{
+			name:                     "stale base with merge checkpoint and untracked path newly tracked by target preserves local bytes",
+			requireCurrentBase:       true,
+			advanceBase:              true,
+			itemCommit:               true,
+			mergeCommitOnlyFile:      true,
+			untrackedTargetCollision: true,
+			conflict:                 true,
+			wantStatus:               MergePrepareStatusConflict,
 		},
 		{
 			name:               "stale base without item commits fast-forwards to current base",
@@ -793,6 +804,9 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			if tc.dirtyConflict {
 				writeCheckpointFile(t, f.info.Path, "README.md", "conflicting local edit\n")
 			}
+			if tc.untrackedTargetCollision {
+				writeCheckpointFile(t, f.info.Path, "target-tracked.txt", "local untracked bytes\n")
+			}
 
 			currentBase := oldBase
 			if tc.advanceBase {
@@ -800,6 +814,10 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 					writeCheckpointFile(t, f.source, "README.md", "upstream conflicting readme\n")
 					runGit(t, f.source, "add", "README.md")
 					runGit(t, f.source, "commit", "-m", "upstream conflict readme")
+				} else if tc.untrackedTargetCollision {
+					writeCheckpointFile(t, f.source, "target-tracked.txt", "upstream tracked bytes\n")
+					runGit(t, f.source, "add", "target-tracked.txt")
+					runGit(t, f.source, "commit", "-m", "upstream tracks local untracked path")
 				} else if tc.conflict {
 					writeCheckpointFile(t, f.source, "feature.txt", "upstream conflict\n")
 					runGit(t, f.source, "add", "feature.txt")
@@ -876,6 +894,8 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				wantConflictPath := "feature.txt"
 				if tc.dirtyConflict {
 					wantConflictPath = "README.md"
+				} else if tc.untrackedTargetCollision {
+					wantConflictPath = "target-tracked.txt"
 				}
 				if len(result.ConflictPaths) == 0 || result.ConflictPaths[0] != wantConflictPath {
 					t.Fatalf("ConflictPaths = %v, want [%s]", result.ConflictPaths, wantConflictPath)
@@ -887,6 +907,12 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 					if got := readFile(t, filepath.Join(f.info.Path, "merge-only.txt")); got != "merge resolution file\n" {
 						t.Fatalf("merge conflict lost merge-only file: %q", got)
 					}
+				}
+				if tc.untrackedTargetCollision {
+					if got := readFile(t, filepath.Join(f.info.Path, "target-tracked.txt")); got != "local untracked bytes\n" {
+						t.Fatalf("untracked target collision overwrote local bytes: %q", got)
+					}
+					return
 				}
 				if tc.dirtyConflict {
 					if got := readFile(t, filepath.Join(f.info.Path, "README.md")); got != "conflicting local edit\n" {

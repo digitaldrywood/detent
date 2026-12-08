@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -460,6 +461,13 @@ func (l *LocalGit) integrateMergeCheckpointOntoBase(ctx context.Context, path, b
 		return "", nil, false, err
 	}
 	baseTree := strings.TrimSpace(baseTreeOut)
+	collisions, err := untrackedTreeCollisionPaths(ctx, path, baseTree, mergedTree)
+	if err != nil {
+		return "", nil, false, fmt.Errorf("check untracked rework collisions: %w", err)
+	}
+	if len(collisions) != 0 {
+		return "", collisions, true, nil
+	}
 	msgOut, err := runGitAt(ctx, path, "log", "-1", "--format=%B", head)
 	if err != nil {
 		return "", nil, false, err
@@ -513,6 +521,80 @@ func parseMergeTreeConflictPaths(output string) []string {
 		paths = append(paths, entry)
 	}
 	return paths
+}
+
+func untrackedTreeCollisionPaths(ctx context.Context, path string, trees ...string) ([]string, error) {
+	untrackedOut, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil || untrackedOut == "" {
+		return nil, err
+	}
+	untrackedSet := make(map[string]struct{})
+	untrackedDirs := make(map[string]struct{})
+	for entry := range strings.SplitSeq(strings.TrimSuffix(untrackedOut, "\x00"), "\x00") {
+		if entry == "" {
+			continue
+		}
+		untrackedSet[entry] = struct{}{}
+		for dir := entry; ; {
+			slash := strings.LastIndexByte(dir, '/')
+			if slash <= 0 {
+				break
+			}
+			dir = dir[:slash]
+			untrackedDirs[dir] = struct{}{}
+		}
+	}
+	if len(untrackedSet) == 0 {
+		return nil, nil
+	}
+	seenTrees := make(map[string]struct{}, len(trees))
+	collisionSet := make(map[string]struct{})
+	for _, tree := range trees {
+		if !gitexec.ValidHead(tree) {
+			continue
+		}
+		if _, ok := seenTrees[tree]; ok {
+			continue
+		}
+		seenTrees[tree] = struct{}{}
+		trackedOut, err := runGitAt(ctx, path, "ls-tree", "-r", "--name-only", "-z", tree)
+		if err != nil {
+			return nil, err
+		}
+		for tracked := range strings.SplitSeq(strings.TrimSuffix(trackedOut, "\x00"), "\x00") {
+			if tracked == "" {
+				continue
+			}
+			if _, ok := untrackedSet[tracked]; ok {
+				collisionSet[tracked] = struct{}{}
+				continue
+			}
+			if _, ok := untrackedDirs[tracked]; ok {
+				collisionSet[tracked] = struct{}{}
+				continue
+			}
+			for dir := tracked; ; {
+				slash := strings.LastIndexByte(dir, '/')
+				if slash <= 0 {
+					break
+				}
+				dir = dir[:slash]
+				if _, ok := untrackedSet[dir]; ok {
+					collisionSet[dir] = struct{}{}
+					break
+				}
+			}
+		}
+	}
+	if len(collisionSet) == 0 {
+		return nil, nil
+	}
+	collisions := make([]string, 0, len(collisionSet))
+	for p := range collisionSet {
+		collisions = append(collisions, p)
+	}
+	slices.Sort(collisions)
+	return collisions, nil
 }
 
 type dirtyWorktreeSnapshot struct {
