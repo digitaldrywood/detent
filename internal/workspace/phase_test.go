@@ -142,6 +142,7 @@ func TestItemPhasePushOverwritesStaleDivergentRemote(t *testing.T) {
 }
 
 func TestReplacementItemPhaseCheckout(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		receipted  bool
@@ -171,6 +172,7 @@ func TestReplacementItemPhaseCheckout(t *testing.T) {
 		{name: "matching Git tip with mismatched receipt tree", receipted: true, wrongTree: true, want: "tree differs from its latest phase receipt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newLandingFixture(t)
 			branch := f.info.PublishBranch()
 			ref := "refs/heads/" + branch
@@ -318,6 +320,7 @@ func TestReplacementItemPhaseCheckout(t *testing.T) {
 }
 
 func TestLivePhaseRetryKeepsCheckoutAndPublicationFence(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		receipted bool
@@ -329,6 +332,7 @@ func TestLivePhaseRetryKeepsCheckoutAndPublicationFence(t *testing.T) {
 		{name: "remote rewound after retry checkout", receipted: true, move: "rewind"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newLandingFixture(t)
 			issue := f.issue
 			issue.PublicationRepository, issue.VerifyPhaseBranch, issue.RetainPhaseCheckout = f.remote, true, true

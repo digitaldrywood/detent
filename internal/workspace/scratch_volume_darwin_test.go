@@ -158,6 +158,7 @@ func TestReleasedScratchVolumePreservesIndependentAllocation(t *testing.T) {
 }
 
 func TestScratchVolumeLifecycleCleanup(t *testing.T) {
+	t.Parallel()
 	const budget = 64 << 20
 	tests := []struct {
 		name            string
@@ -180,6 +181,7 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			rawRoot := t.TempDir()
 			canonicalRoot, err := filepath.EvalSymlinks(rawRoot)
 			if err != nil {
