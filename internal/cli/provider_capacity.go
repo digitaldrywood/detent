@@ -228,7 +228,7 @@ func cachedProviderModels(usage *runner.ProviderUsage) func(context.Context, wor
 		if ok {
 			return models, nil
 		}
-		if err != nil && !usage.HasObservedUsage(cfg.ID) {
+		if err != nil {
 			return nil, err
 		}
 		return nil, nil

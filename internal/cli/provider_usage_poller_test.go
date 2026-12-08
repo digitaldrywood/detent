@@ -21,6 +21,7 @@ import (
 
 	"go.uber.org/goleak"
 
+	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
 	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
@@ -651,15 +652,17 @@ func TestProviderUsagePoller(t *testing.T) {
 			}
 
 			// Release the first probe (ListModels fails transiently, ReadCapacity succeeds at 18%):
-			// heartbeats must stay non-failing and carry the valid 18% idle capacity observation.
+			// catalog discovery must stay independent of usage history and return ErrCatalogUnavailable,
+			// while retaining the valid 18% idle capacity observation for when discovery recovers.
 			close(releaseCatalog)
 			synctest.Wait()
 			reports, err = source()
-			if err != nil || len(reports) != 1 {
-				t.Fatalf("after failed catalog probe with valid capacity, source() = (%+v, %v), want 1 non-failing report", reports, err)
+			if !errors.Is(err, providercapacity.ErrCatalogUnavailable) || len(reports) != 0 {
+				t.Fatalf("after failed catalog probe with valid capacity, source() = (%+v, %v), want ErrCatalogUnavailable with no reports", reports, err)
 			}
-			if reports[0].Availability != "available" || firstPercent(reports[0].UsageWindows) != 18 {
-				t.Fatalf("after failed catalog probe, report = %+v, want available with 18%% usage", reports[0])
+			snap := usage.Snapshot("codex")
+			if snap.Availability != "available" || firstPercent(snap.Windows) != 18 {
+				t.Fatalf("after failed catalog probe, usage snapshot = %+v, want available with 18%% usage", snap)
 			}
 
 			// Next hourly poll succeeds: discovered model and live availability flow into heartbeats.
@@ -1028,6 +1031,7 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 
 			var hbMu sync.Mutex
 			var received [][]providercapacity.Report
+			var heartbeater remoterunner.Heartbeater
 			hbReceived := make(chan struct{}, 8)
 			hubServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
@@ -1151,7 +1155,15 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 					if len(opts) > 0 {
 						opts[0].workspaceSupport = testWorkspaceSupport
 					}
-					return newHubScheduling(ctx, g, version, opts...)
+					src, err := newHubScheduling(ctx, g, version, opts...)
+					if err == nil {
+						if hb, ok := src.(remoterunner.Heartbeater); ok {
+							hbMu.Lock()
+							heartbeater = hb
+							hbMu.Unlock()
+						}
+					}
+					return src, err
 				})
 			}()
 			t.Cleanup(func() {
@@ -1195,23 +1207,23 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 				}
 				hbMu.Lock()
 				defer hbMu.Unlock()
-				if tc.failCapacity {
+				if tc.failCatalog {
 					if len(received) < beforePostPoll+2 {
-						return errors.New("waiting for multiple post-poll heartbeats after total probe failure")
+						return errors.New("waiting for multiple post-poll heartbeats after catalog failure")
 					}
 					for _, batch := range received[beforePostPoll:] {
-						if len(batch) == 0 {
-							return nil
+						if len(batch) != 0 {
+							return errors.New("waiting for post-poll heartbeat without advertised provider_default after catalog failure")
 						}
 					}
-					return errors.New("waiting for post-poll heartbeat without advertised provider_default after catalog failure")
+					return nil
 				}
 				for _, batch := range received {
 					for _, report := range batch {
 						if report.Backend != "codex" || report.Availability != "available" || len(report.UsageWindows) != 1 || firstPercent(report.UsageWindows) != 15 {
 							continue
 						}
-						if !tc.failCatalog && !slices.Contains(report.Models, "gpt-token-runner") {
+						if !slices.Contains(report.Models, "gpt-token-runner") {
 							continue
 						}
 						return nil
@@ -1220,6 +1232,20 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 				return errors.New("waiting for token-authenticated runner heartbeat with polled availability")
 			})
 
+			if tc.failCatalog {
+				hbMu.Lock()
+				hb := heartbeater
+				hbMu.Unlock()
+				if hb == nil {
+					t.Fatal("heartbeater not captured")
+				}
+				for tick := range 2 {
+					if err := hb.Heartbeat(ctx); err != nil {
+						t.Fatalf("post-poll Heartbeat() tick %d = %v, want nil", tick+1, err)
+					}
+				}
+			}
+
 			cancel()
 			<-done
 
@@ -1227,8 +1253,8 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 				logMu.Lock()
 				logged := logBuf.String()
 				logMu.Unlock()
-				if !tc.failCapacity && strings.Contains(logged, "Hub runner heartbeat failed") {
-					t.Fatalf("probe failure with live capacity caused heartbeat failure log: %q", logged)
+				if got := strings.Count(logged, "Hub runner heartbeat failed"); got != 0 {
+					t.Fatalf("probe failure caused %d heartbeat failure logs, want 0: %q", got, logged)
 				}
 				if strings.Contains(logged, secret) || strings.Contains(logged, "Bearer") {
 					t.Fatalf("logs leaked ResponseError payload: %q", logged)

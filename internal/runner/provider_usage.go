@@ -18,6 +18,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/telemetry"
 )
 
+const ProviderAvailabilityMaxAge = 2 * time.Hour
+
 var ErrInvalidModelCatalog = errors.New("provider model catalog invalid")
 
 type ProviderUsage struct {
@@ -322,23 +324,6 @@ func (u *ProviderUsage) ModelCatalogStatus(backend, identity string) ([]AgentMod
 		return slices.Clone(entry.models), true, nil
 	}
 	return nil, false, entry.err
-}
-
-func (u *ProviderUsage) HasObservedUsage(backend string) bool {
-	if u == nil || backend == "" {
-		return false
-	}
-	snap := u.Snapshot(backend)
-	if len(snap.Windows) > 0 {
-		return true
-	}
-	if snap.Availability != "" && snap.Availability != "unknown" {
-		return true
-	}
-	if snap.AccountObserved && snap.AccountLabel != "" {
-		return true
-	}
-	return false
 }
 
 func isProviderAuthRequiredError(err error) bool {
@@ -685,12 +670,15 @@ func (u *ProviderUsage) availabilityFromRateLimitsLocked(backend string, limits 
 	if incomingAt.IsZero() {
 		return "", time.Time{}, time.Time{}
 	}
-	mergedAvail, mergedReset, _ := availabilityFromWindows(u.windows[backend], u.windowExhausted[backend], incomingAt)
+	mergedAvail, mergedReset, mergedAt := availabilityFromWindows(u.windows[backend], u.windowExhausted[backend], incomingAt)
 	if incomingAvail == "exhausted" && mergedAvail != "exhausted" {
 		return incomingAvail, incomingReset, incomingAt
 	}
 	if mergedAvail != "" {
-		return mergedAvail, mergedReset, incomingAt
+		if mergedAt.IsZero() {
+			mergedAt = incomingAt
+		}
+		return mergedAvail, mergedReset, mergedAt
 	}
 	return incomingAvail, incomingReset, incomingAt
 }
@@ -714,7 +702,7 @@ func availabilityFromWindows(windows []providercapacity.UsageWindow, exhaustedBy
 	var hasUsage bool
 	var exhausted bool
 	var exhaustedReset time.Time
-	var fallbackReset time.Time
+	var exhaustedObserved time.Time
 	for _, window := range windows {
 		if window.ObservedAt.IsZero() {
 			continue
@@ -731,26 +719,31 @@ func availabilityFromWindows(windows []providercapacity.UsageWindow, exhaustedBy
 			continue
 		}
 		hasUsage = true
-		resetActive := window.ResetAt.IsZero() || window.ResetAt.After(at)
+		var resetActive bool
+		if window.ResetAt.IsZero() {
+			resetActive = at.Sub(obs) <= ProviderAvailabilityMaxAge
+		} else {
+			resetActive = window.ResetAt.After(at)
+		}
 		if windowExhausted && resetActive {
 			exhausted = true
+			if obs.After(exhaustedObserved) {
+				exhaustedObserved = obs
+			}
 			if !window.ResetAt.IsZero() && window.ResetAt.After(exhaustedReset) {
 				exhaustedReset = window.ResetAt.UTC()
 			}
-		}
-		if !window.ResetAt.IsZero() && window.ResetAt.After(at) && window.ResetAt.After(fallbackReset) {
-			fallbackReset = window.ResetAt.UTC()
 		}
 	}
 	if newestObserved.IsZero() || !hasUsage {
 		return "", time.Time{}, time.Time{}
 	}
 	if exhausted {
-		resetAt := exhaustedReset
-		if resetAt.IsZero() {
-			resetAt = fallbackReset
+		statusObserved := newestObserved
+		if exhaustedReset.IsZero() && !exhaustedObserved.IsZero() {
+			statusObserved = exhaustedObserved
 		}
-		return "exhausted", resetAt, newestObserved
+		return "exhausted", exhaustedReset, statusObserved
 	}
 	return "available", time.Time{}, newestObserved
 }
@@ -763,7 +756,6 @@ func availabilityFromRateLimits(limits *telemetry.RateLimits) (string, time.Time
 	var hasUsage bool
 	var exhausted bool
 	var exhaustedReset time.Time
-	var fallbackReset time.Time
 	for _, bucket := range []*telemetry.RateLimitBucket{limits.Primary, limits.Secondary} {
 		if bucket == nil || !providercapacity.ValidUsageKind(bucket.WindowKind) || bucket.ObservedAt == nil || bucket.ObservedAt.IsZero() {
 			continue
@@ -782,19 +774,12 @@ func availabilityFromRateLimits(limits *telemetry.RateLimits) (string, time.Time
 		} else if bucket.PercentUsed != nil {
 			hasUsage = true
 		}
-		if bucket.ResetAt != nil && bucket.ResetAt.After(obs) && bucket.ResetAt.After(fallbackReset) {
-			fallbackReset = bucket.ResetAt.UTC()
-		}
 	}
 	if newestObserved.IsZero() || !hasUsage {
 		return "", time.Time{}, time.Time{}
 	}
 	if exhausted {
-		resetAt := exhaustedReset
-		if resetAt.IsZero() {
-			resetAt = fallbackReset
-		}
-		return "exhausted", resetAt, newestObserved
+		return "exhausted", exhaustedReset, newestObserved
 	}
 	return "available", time.Time{}, newestObserved
 }

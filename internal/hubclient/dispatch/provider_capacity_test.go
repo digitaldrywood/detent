@@ -358,7 +358,7 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 			return nil, nil
 		}
 		if unavailable == "catalog failure" {
-			return nil, errors.New("catalog unavailable")
+			return nil, fmt.Errorf("%w: catalog unavailable", providercapacity.ErrCatalogUnavailable)
 		}
 		reports := []providercapacity.Report{report}
 		if unavailable == "mixed providers" {
@@ -505,12 +505,32 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 			}
 			return transport.RoundTrip(r)
 		}))
+		if unavailable == "catalog failure" {
+			now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+			scheduler.now = func() time.Time { return now }
+			if err := scheduler.Heartbeat(t.Context()); err != nil {
+				t.Fatalf("periodic Heartbeat() tick 1 with ErrCatalogUnavailable = %v, want nil", err)
+			}
+			if !scheduler.nativeHeartbeats[project.ID].Equal(now) {
+				t.Fatalf("nativeHeartbeats after tick 1 = %v, want %v", scheduler.nativeHeartbeats[project.ID], now)
+			}
+		}
 		issues, err := scheduler.FetchCandidateIssues(t.Context(), request)
 		if len(issues) != 0 || len(scheduler.nativeClaims) != 0 || *launches != 0 || !published {
 			t.Fatalf("empty reporter: issues=%v claims=%d launches=%d published=%t err=%v", issues, len(scheduler.nativeClaims), *launches, published, err)
 		}
-		if unavailable == "catalog failure" && !errors.Is(err, orchestrator.ErrSchedulingUnavailable) {
-			t.Fatalf("catalog error=%v", err)
+		if unavailable == "catalog failure" {
+			if !errors.Is(err, orchestrator.ErrSchedulingUnavailable) || !errors.Is(err, providercapacity.ErrCatalogUnavailable) {
+				t.Fatalf("catalog error=%v, want ErrSchedulingUnavailable wrapping ErrCatalogUnavailable", err)
+			}
+			now := time.Date(2026, 12, 8, 10, 0, 30, 0, time.UTC)
+			scheduler.now = func() time.Time { return now }
+			if err := scheduler.Heartbeat(t.Context()); err != nil {
+				t.Fatalf("periodic Heartbeat() tick 2 with ErrCatalogUnavailable = %v, want nil", err)
+			}
+			if !scheduler.nativeHeartbeats[project.ID].Equal(now) {
+				t.Fatalf("nativeHeartbeats after tick 2 = %v, want %v", scheduler.nativeHeartbeats[project.ID], now)
+			}
 		}
 		return
 	}

@@ -967,6 +967,67 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 			t.Fatalf("zero balance snapshot = %+v, want exhausted with ResetAt=%v", snap, reset5h)
 		}
 	})
+
+	t.Run("exhausted weekly window without reset preserves unknown reset and expires once stale during five-hour updates", func(t *testing.T) {
+		t.Parallel()
+		usage := &ProviderUsage{}
+		t0 := base
+		t1 := base.Add(time.Hour)
+		t2 := base.Add(ProviderAvailabilityMaxAge + time.Minute)
+		reset5h1 := t1.Add(4 * time.Hour)
+		reset5h2 := t2.Add(4 * time.Hour)
+		full := 100.0
+		low := 20.0
+		next := 25.0
+
+		usage.Observe("codex", &telemetry.RateLimits{
+			Primary: &telemetry.RateLimitBucket{
+				WindowKind:  "five_hour",
+				PercentUsed: &low,
+				Status:      telemetry.RateLimitStatusAvailable,
+				ResetAt:     &reset5h1,
+				ObservedAt:  &t0,
+			},
+			Secondary: &telemetry.RateLimitBucket{
+				WindowKind:  "weekly",
+				PercentUsed: &full,
+				Status:      telemetry.RateLimitStatusExhausted,
+				ObservedAt:  &t0,
+			},
+		})
+		snap := usage.Snapshot("codex")
+		if snap.Availability != "exhausted" || !snap.ResetAt.IsZero() || !snap.StatusObservedAt.Equal(t0) {
+			t.Fatalf("initial exhausted weekly snapshot = %+v, want exhausted with zero ResetAt at %v", snap, t0)
+		}
+
+		usage.Observe("codex", &telemetry.RateLimits{
+			Primary: &telemetry.RateLimitBucket{
+				WindowKind:  "five_hour",
+				PercentUsed: &low,
+				Status:      telemetry.RateLimitStatusAvailable,
+				ResetAt:     &reset5h1,
+				ObservedAt:  &t1,
+			},
+		})
+		snap = usage.Snapshot("codex")
+		if snap.Availability != "exhausted" || !snap.ResetAt.IsZero() || !snap.StatusObservedAt.Equal(t0) {
+			t.Fatalf("after fresh five_hour update snapshot = %+v, want exhausted with zero ResetAt (not five_hour reset %v) and StatusObservedAt=%v", snap, reset5h1, t0)
+		}
+
+		usage.Observe("codex", &telemetry.RateLimits{
+			Primary: &telemetry.RateLimitBucket{
+				WindowKind:  "five_hour",
+				PercentUsed: &next,
+				Status:      telemetry.RateLimitStatusAvailable,
+				ResetAt:     &reset5h2,
+				ObservedAt:  &t2,
+			},
+		})
+		snap = usage.Snapshot("codex")
+		if snap.Availability != "available" || !snap.ResetAt.IsZero() || !snap.StatusObservedAt.Equal(t2) {
+			t.Fatalf("after stale weekly exhaustion snapshot = %+v, want available with zero ResetAt at %v", snap, t2)
+		}
+	})
 }
 
 type pollCatalogCapacityBackend struct {

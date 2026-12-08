@@ -17,7 +17,7 @@ import (
 const (
 	defaultProviderUsagePollInterval = time.Hour
 	defaultProviderUsagePollTimeout  = 15 * time.Second
-	providerAvailabilityMaxAge       = 2 * time.Hour
+	providerAvailabilityMaxAge       = runner.ProviderAvailabilityMaxAge
 )
 
 type providerUsagePoller struct {
