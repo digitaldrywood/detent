@@ -200,16 +200,16 @@ func (s *session) RunnerLifecycleHistory(ctx context.Context, id string, limit i
 	return s.runnerRecords().RunnerLifecycleHistory(ctx, id, limit)
 }
 
-func (s *session) RunnerLifecycleReceipt(ctx context.Context, id string, r runnerauth.LifecycleReport, digest string) (runnerstore.LifecycleRefusal, bool, error) {
-	return s.runnerRecords().RunnerLifecycleReceipt(ctx, id, r, digest)
+func (s *session) RunnerLifecycleReceipt(ctx context.Context, id string, r runnerauth.LifecycleReport, digest, coalescedDigest string) (runnerstore.LifecycleRefusal, bool, error) {
+	return s.runnerRecords().RunnerLifecycleReceipt(ctx, id, r, digest, coalescedDigest)
 }
 
 func (s *session) RefuseRunnerLifecycle(ctx context.Context, id string, r runnerauth.LifecycleReport, digest string, refusal runnerstore.LifecycleRefusal, now time.Time) error {
 	return s.runnerRecords().RefuseRunnerLifecycle(ctx, id, r, digest, refusal, now)
 }
 
-func (s *session) ReportRunnerLifecycle(ctx context.Context, id string, r runnerauth.LifecycleReport, previousGeneration int64, digest string, rollout runnerstore.Rollout, now time.Time) error {
-	return s.runnerRecords().ReportRunnerLifecycle(ctx, id, r, previousGeneration, digest, rollout, now)
+func (s *session) ReportRunnerLifecycle(ctx context.Context, id string, r runnerauth.LifecycleReport, previousGeneration int64, digest, coalescedDigest string, rollout runnerstore.Rollout, now time.Time) error {
+	return s.runnerRecords().ReportRunnerLifecycle(ctx, id, r, previousGeneration, digest, coalescedDigest, rollout, now)
 }
 
 func (s *session) RunnerStartDeadlines(ctx context.Context, now time.Time, limit int) ([]string, error) {
