@@ -18,9 +18,11 @@ func TestReadCapacityAndBilling(t *testing.T) {
 	tests := []struct {
 		name          string
 		raw           string
+		logText       string
 		exitCode      int
 		wantErr       bool
 		wantBilling   string
+		wantAccount   string
 		want5h        *float64
 		wantWeekly    *float64
 		want5hReset   time.Time
@@ -30,7 +32,9 @@ func TestReadCapacityAndBilling(t *testing.T) {
 		{
 			name:          "gemini 5h and weekly buckets",
 			raw:           `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.832,"reset_time":"2026-12-12T21:51:29Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.7465,"reset_time":"2026-12-06T17:51:29Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`,
+			logText:       "I1208 17:21:49.417054 1 server_oauth.go:221] applyAuthResult: email=operator@example.com, authMethod=consumer, quotaProject=\n",
 			wantBilling:   "subscription",
+			wantAccount:   "operator@example.com",
 			want5h:        new(25.0),
 			wantWeekly:    new(17.0),
 			want5hReset:   time.Date(2026, 12, 6, 17, 51, 29, 0, time.UTC),
@@ -92,6 +96,9 @@ func TestReadCapacityAndBilling(t *testing.T) {
 				Now:       func() time.Time { return now },
 				CommandFactory: func(ctx context.Context, args []string) *exec.Cmd {
 					gotArgs = slices.Clone(args)
+					if tt.logText != "" && len(args) >= 2 && args[0] == "--log-file" {
+						_ = os.WriteFile(args[1], []byte(tt.logText), 0o600)
+					}
 					if tt.exitCode != 0 {
 						return exec.CommandContext(ctx, "sh", "-c", "exit 1")
 					}
@@ -105,8 +112,8 @@ func TestReadCapacityAndBilling(t *testing.T) {
 			if billing != tt.wantBilling || (err != nil) != tt.wantErr {
 				t.Fatalf("BillingBasis() = (%q, %v), want (%q, err=%v)", billing, err, tt.wantBilling, tt.wantErr)
 			}
-			if !slices.Equal(gotArgs, []string{"usage", "--json"}) {
-				t.Fatalf("args = %v, want [usage --json]", gotArgs)
+			if len(gotArgs) != 4 || gotArgs[0] != "--log-file" || gotArgs[1] == "" || !slices.Equal(gotArgs[2:], []string{"usage", "--json"}) {
+				t.Fatalf("args = %v, want [--log-file <path> usage --json]", gotArgs)
 			}
 			obs, err := backend.ReadCapacity(t.Context())
 			if (err != nil) != tt.wantErr {
@@ -115,8 +122,8 @@ func TestReadCapacityAndBilling(t *testing.T) {
 			if tt.wantErr {
 				return
 			}
-			if obs.Billing != "subscription" || obs.AccountLabel != "" {
-				t.Fatalf("observation billing/label = (%q, %q), want (subscription, \"\")", obs.Billing, obs.AccountLabel)
+			if obs.Billing != "subscription" || obs.AccountLabel != tt.wantAccount || obs.AccountKnown != (tt.wantAccount != "") {
+				t.Fatalf("observation billing/label/known = (%q, %q, %v), want (subscription, %q, %v)", obs.Billing, obs.AccountLabel, obs.AccountKnown, tt.wantAccount, tt.wantAccount != "")
 			}
 			if obs.Status.Exhausted != tt.wantExhausted || obs.Status.Available == tt.wantExhausted {
 				t.Fatalf("status = %+v, want exhausted=%v", obs.Status, tt.wantExhausted)

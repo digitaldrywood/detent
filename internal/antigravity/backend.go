@@ -38,6 +38,7 @@ var _ runner.AgentResumeVerifier = (*AgentBackend)(nil)
 var _ runner.AgentToolBackend = (*AgentBackend)(nil)
 var _ runner.AgentCapacityReader = (*AgentBackend)(nil)
 var _ runner.AgentBillingProvider = (*AgentBackend)(nil)
+var _ runner.AgentAccountProvider = (*AgentBackend)(nil)
 
 func NewAgentBackend(options Options) (*AgentBackend, error) {
 	if options.CommandFactory == nil {

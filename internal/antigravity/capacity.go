@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/telemetry"
@@ -52,14 +55,24 @@ func (b *AgentBackend) CapacityAccount() string {
 }
 
 func (b *AgentBackend) BillingBasis(ctx context.Context, process runner.AgentProcessRequest) (string, error) {
-	if _, err := b.readUsage(ctx, process); err != nil {
-		return "unknown", err
+	info, err := b.AccountInfo(ctx, process)
+	return info.Billing, err
+}
+
+func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProcessRequest) (runner.AgentAccountInfo, error) {
+	_, accountLabel, err := b.readUsage(ctx, process)
+	if err != nil {
+		return runner.AgentAccountInfo{Billing: "unknown"}, err
 	}
-	return "subscription", nil
+	return runner.AgentAccountInfo{
+		Billing:      "subscription",
+		AccountLabel: accountLabel,
+		AccountKnown: accountLabel != "",
+	}, nil
 }
 
 func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObservation, error) {
-	parsed, err := b.readUsage(ctx, runner.AgentProcessRequest{})
+	parsed, accountLabel, err := b.readUsage(ctx, runner.AgentProcessRequest{})
 	if err != nil {
 		return runner.CapacityObservation{}, err
 	}
@@ -70,8 +83,10 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 	group, ok := selectGeminiUsageGroup(parsed.Command.Data.Groups)
 	if !ok {
 		return runner.CapacityObservation{
-			Billing: "subscription",
-			Status:  runner.CapacityStatus{Available: true, Detail: "Provider usage is diagnostic only"},
+			Billing:      "subscription",
+			AccountLabel: accountLabel,
+			AccountKnown: accountLabel != "",
+			Status:       runner.CapacityStatus{Available: true, Detail: "Provider usage is diagnostic only"},
 		}, nil
 	}
 	var fiveHour, weekly *telemetry.RateLimitBucket
@@ -118,42 +133,95 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 	}
 	status := runner.CapacityStatus{Available: !exhausted, Exhausted: exhausted, Detail: "Provider usage is diagnostic only"}
 	return runner.CapacityObservation{
-		Billing:    "subscription",
-		Status:     status,
-		RateLimits: limits,
+		Billing:      "subscription",
+		AccountLabel: accountLabel,
+		AccountKnown: accountLabel != "",
+		Status:       status,
+		RateLimits:   limits,
 	}, nil
 }
 
-func (b *AgentBackend) readUsage(ctx context.Context, process runner.AgentProcessRequest) (usageOutput, error) {
+func (b *AgentBackend) readUsage(ctx context.Context, process runner.AgentProcessRequest) (usageOutput, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := b.options.CommandFactory(ctx, []string{"usage", "--json"})
+
+	var logPath string
+	args := []string{"usage", "--json"}
+	if logFile, err := os.CreateTemp(strings.TrimSpace(process.TempDir), "agy-usage-*.log"); err == nil {
+		logPath = logFile.Name()
+		_ = logFile.Close()
+		defer func() { _ = os.Remove(logPath) }()
+		args = []string{"--log-file", logPath, "usage", "--json"}
+	}
+
+	cmd := b.options.CommandFactory(ctx, args)
 	if cmd == nil {
-		return usageOutput{}, errors.New("antigravity usage command factory returned nil")
+		return usageOutput{}, "", errors.New("antigravity usage command factory returned nil")
 	}
 	cmd.Dir = process.Workspace
 	procgroup.SetEnvironment(cmd, process.Environment)
 	if err := b.applyHomeEnvironment(cmd); err != nil {
-		return usageOutput{}, err
+		return usageOutput{}, "", err
 	}
 	procgroup.SetTempDir(cmd, process.TempDir)
 	procgroup.Configure(ctx, cmd)
 	var output bytes.Buffer
 	cmd.Stdout = &limitedBuffer{buf: &output, limit: 64 * 1024}
 	if err := commandshell.RunCommand(ctx, cmd); err != nil {
-		return usageOutput{}, errors.New("antigravity usage observation unavailable")
+		return usageOutput{}, "", errors.New("antigravity usage observation unavailable")
 	}
 	var parsed usageOutput
 	if err := json.Unmarshal(output.Bytes(), &parsed); err != nil {
-		return usageOutput{}, errors.New("antigravity usage observation invalid")
+		return usageOutput{}, "", errors.New("antigravity usage observation invalid")
 	}
 	if !strings.EqualFold(strings.TrimSpace(parsed.Status), "SUCCESS") || len(parsed.Command.Data.Groups) == 0 {
-		return usageOutput{}, errors.New("antigravity usage observation unsuccessful")
+		return usageOutput{}, "", errors.New("antigravity usage observation unsuccessful")
 	}
-	return parsed, nil
+	accountLabel := ""
+	if logPath != "" {
+		accountLabel = readAntigravityAccountEmail(logPath)
+	}
+	return parsed, accountLabel, nil
+}
+
+func readAntigravityAccountEmail(logPath string) string {
+	file, err := os.Open(logPath)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = file.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(file, 256*1024))
+	if err != nil {
+		return ""
+	}
+	return parseAntigravityAccountEmail(raw)
+}
+
+func parseAntigravityAccountEmail(raw []byte) string {
+	email := ""
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		idx := strings.Index(line, "applyAuthResult:")
+		if idx < 0 {
+			continue
+		}
+		rest := line[idx+len("applyAuthResult:"):]
+		emailIdx := strings.Index(rest, "email=")
+		if emailIdx < 0 {
+			continue
+		}
+		value := rest[emailIdx+len("email="):]
+		if cut := strings.IndexAny(value, ", \t\r"); cut >= 0 {
+			value = value[:cut]
+		}
+		candidate := strings.TrimSpace(value)
+		if candidate != "" && providercapacity.ValidAccountLabel(candidate) {
+			email = candidate
+		}
+	}
+	return email
 }
 
 type limitedBuffer struct {
