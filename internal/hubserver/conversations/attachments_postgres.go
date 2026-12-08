@@ -517,12 +517,7 @@ func (c *ConversationService) sweepExpiredPublicationOwnersPG(ctx context.Contex
 	}); err != nil {
 		return err
 	}
-	var deleter attachment.ArchiveContentDeleter
-	if c.Store != nil && c.Store.Contents != nil {
-		if candidate, ok := c.Store.Contents.(attachment.ArchiveContentDeleter); ok {
-			deleter = candidate
-		}
-	}
+	deleter := conversationAttachmentDeleter(c.Store)
 	for _, stage := range expired {
 		planNow := c.Server.config().Now().UTC().Truncate(time.Microsecond)
 		var plan conversationstore.AttachmentReclaimPlan
@@ -581,7 +576,21 @@ func (c *ConversationService) deletePlannedAttachmentBlobPG(ctx context.Context,
 			}
 			var err error
 			held, err = owner.HasConversationAttachmentReclaimLease(checkCtx, plan.ArchiveID, plan.LeaseOwnerID, plan.LeaseStartedAt)
-			return err
+			if err != nil || !held {
+				return err
+			}
+			if external, ok := r.(interface {
+				ExternalAttachmentObjectReferenced(context.Context, string) (bool, error)
+			}); ok {
+				referenced, err := external.ExternalAttachmentObjectReferenced(checkCtx, plan.Delete.Key)
+				if err != nil {
+					return err
+				}
+				if referenced {
+					held = false
+				}
+			}
+			return nil
 		})
 		if err != nil {
 			return err
@@ -608,12 +617,23 @@ func (c *ConversationService) setAttachmentReclaimCursor(next conversationstore.
 
 const conversationAttachmentDeleteTimeout = 30 * time.Second
 
-func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, organization tracker.OrganizationID, alreadyCounted map[string]struct{}) (int, error) {
-	if c.Store == nil || c.Store.Contents == nil {
-		return 0, nil
+func conversationAttachmentDeleter(store *ConversationStore) attachment.ArchiveContentDeleter {
+	if store == nil || store.Contents == nil {
+		return nil
 	}
-	deleter, ok := c.Store.Contents.(attachment.ArchiveContentDeleter)
+	if _, ok := store.Contents.(attachment.ArchiveContentReferencePublisher); !ok {
+		return nil
+	}
+	deleter, ok := store.Contents.(attachment.ArchiveContentDeleter)
 	if !ok {
+		return nil
+	}
+	return deleter
+}
+
+func (c *ConversationService) reclaimDeletedAttachmentsPG(ctx context.Context, organization tracker.OrganizationID, alreadyCounted map[string]struct{}) (int, error) {
+	deleter := conversationAttachmentDeleter(c.Store)
+	if deleter == nil {
 		return 0, nil
 	}
 	cursor := c.getAttachmentReclaimCursor()
