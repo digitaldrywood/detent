@@ -1219,12 +1219,27 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 
 type phaseReworkExecution struct {
 	phaseCompletionExecution
-	recordedPhases []string
+	recordedReceipts []tracker.NativePhaseReceipt
+	validations      []gate.CommandResult
 }
 
 func (e *phaseReworkExecution) RecordPhaseReceipt(ctx context.Context, phase, branch, head, tree, input string) error {
-	e.recordedPhases = append(e.recordedPhases, phase)
+	e.recordedReceipts = append(e.recordedReceipts, tracker.NativePhaseReceipt{
+		Phase:   phase,
+		Branch:  branch,
+		HeadSHA: head,
+		TreeSHA: tree,
+	})
 	return e.phaseCompletionExecution.RecordPhaseReceipt(ctx, phase, branch, head, tree, input)
+}
+
+func (e *phaseReworkExecution) RecordSourceValidation(_ context.Context, result gate.CommandResult) error {
+	e.validations = append(e.validations, result)
+	return nil
+}
+
+func (e *phaseReworkExecution) PrepareFinish(context.Context, string, string, *tracker.NativeTerminalFailure) error {
+	return nil
 }
 
 func (e *phaseReworkExecution) LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error) {
@@ -1401,13 +1416,15 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 		t.Parallel()
 		complete := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
 		for _, tc := range []struct {
-			name            string
-			retainedLease   bool
-			currentBaseWork bool
-			staleFence      bool
-			wantAgentCalls  int
-			wantNextPhase   string
-			wantOnNewBase   bool
+			name              string
+			retainedLease     bool
+			currentBaseWork   bool
+			retainedLostLocal bool
+			dirtyPendingEdit  bool
+			staleFence        bool
+			wantAgentCalls    int
+			wantNextPhase     string
+			wantOnNewBase     bool
 		}{
 			{
 				name:           "ordinary resume with retained lease preserves phase commit and next phase",
@@ -1428,6 +1445,21 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				wantAgentCalls:  1,
 				wantNextPhase:   "implement",
 				wantOnNewBase:   true,
+			},
+			{
+				name:             "current-base rework with retained dirty edit preserves pending edit on current base",
+				retainedLease:    true,
+				currentBaseWork:  true,
+				dirtyPendingEdit: true,
+				wantAgentCalls:   1,
+				wantNextPhase:    "implement",
+				wantOnNewBase:    true,
+			},
+			{
+				name:              "current-base rework with retained checkout missing receipted commit refuses before agent",
+				retainedLease:     true,
+				currentBaseWork:   true,
+				retainedLostLocal: true,
 			},
 			{
 				name:            "current-base rework with replacement runner restores phase commit, rebases onto current base, and enters implement",
@@ -1476,6 +1508,13 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				recoveryState, err := backend.RecoveryState(t.Context(), seedInfo, seedIssue)
 				if err != nil {
 					t.Fatal(err)
+				}
+
+				if tc.retainedLostLocal {
+					runRunnerGit(t, seedInfo.Path, "reset", "--hard", oldBase)
+				}
+				if tc.dirtyPendingEdit {
+					writeLocalProgressFile(t, seedInfo.Path, "README.md", "pending local edit\n")
 				}
 
 				writeLocalProgressFile(t, source, "develop-gate.sh", "echo current-base\n")
@@ -1575,11 +1614,19 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					if got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "develop-gate.sh")); got != "echo current-base\n" {
 						t.Fatalf("current base update missing after rebase: %q", got)
 					}
+					if tc.dirtyPendingEdit {
+						if got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "README.md")); got != "pending local edit\n" {
+							t.Fatalf("pending uncommitted edit lost during current-base preparation: %q", got)
+						}
+						runRunnerGit(t, baseAgent.request.Workspace, "add", "README.md")
+					}
 				}
 				agent := &completingReworkAgent{resolvingReworkAgent: baseAgent, complete: complete}
 
 				cfg := config.Default()
 				cfg.Tracker.Kind = config.TrackerHubNative
+				cfg.Gate.Run = "test -f phase-work.txt"
+				cfg.Gate.SecurityAudit.Enabled = false
 				r, err := NewRunner(Dependencies{
 					ProcessSource: emptyProcessSource,
 					ProjectID:     priorScope.Project,
@@ -1599,6 +1646,15 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					Execution:        exec,
 					AttemptWorkspace: runScope,
 				})
+				if tc.retainedLostLocal {
+					if !errors.Is(err, workspace.ErrItemPhaseSource) || agent.calls != 0 {
+						t.Fatalf("retained lost local commit err=%v calls=%d, want ErrItemPhaseSource and 0 calls", err, agent.calls)
+					}
+					if got := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "HEAD")); got != oldBase {
+						t.Fatalf("retained lost local commit mutated HEAD from %s to %s", oldBase, got)
+					}
+					return
+				}
 				if tc.staleFence {
 					if !errors.Is(err, ErrExecutionAuthorityUnavailable) || agent.calls != 0 {
 						t.Fatalf("stale fence err=%v calls=%d, want ErrExecutionAuthorityUnavailable and 0 calls", err, agent.calls)
@@ -1614,6 +1670,9 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				if agent.calls != tc.wantAgentCalls {
 					t.Fatalf("agent calls = %d, want %d (next phase %s)", agent.calls, tc.wantAgentCalls, tc.wantNextPhase)
 				}
+				if len(exec.validations) != 1 || exec.validations[0].ExitCode != 0 || exec.validations[0].Command != cfg.Gate.Run {
+					t.Fatalf("gate validations = %+v, want 1 passing %q receipt", exec.validations, cfg.Gate.Run)
+				}
 				checkIssue := runworkspace.Issue(priorScope.Project, issue)
 				checkIssue.AttemptWorkspace = runScope
 				finalInfo, err := backend.Existing(checkIssue)
@@ -1621,6 +1680,7 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 				finalHead := strings.TrimSpace(runRunnerGit(t, finalInfo.Path, "rev-parse", "HEAD"))
+				finalTree := strings.TrimSpace(runRunnerGit(t, finalInfo.Path, "rev-parse", "HEAD^{tree}"))
 				if tc.wantOnNewBase {
 					if agentObservedBase != newBase {
 						t.Fatalf("selected base = %s, want current base %s", agentObservedBase, newBase)
@@ -1634,6 +1694,20 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					if got := runRunnerGit(t, finalInfo.Path, "show", finalHead+":repair.md"); got != "resolved\n" {
 						t.Fatalf("implement rework output missing from final head %s: %q", finalHead, got)
 					}
+					if tc.dirtyPendingEdit {
+						if got := runRunnerGit(t, finalInfo.Path, "show", finalHead+":README.md"); got != "pending local edit\n" {
+							t.Fatalf("pending edit missing from final head %s: %q", finalHead, got)
+						}
+					}
+					if len(exec.recordedReceipts) < 2 || exec.recordedReceipts[0].Phase != tc.wantNextPhase || exec.recordedReceipts[0].HeadSHA != finalHead || exec.recordedReceipts[0].TreeSHA != finalTree {
+						t.Fatalf("recordedReceipts = %+v, want first phase %q on head=%s tree=%s", exec.recordedReceipts, tc.wantNextPhase, finalHead, finalTree)
+					}
+					if last := exec.recordedReceipts[len(exec.recordedReceipts)-1]; last.Phase != "project_gate" || last.HeadSHA != finalHead || last.TreeSHA != finalTree {
+						t.Fatalf("last recorded receipt = %+v, want project_gate on head=%s tree=%s", last, finalHead, finalTree)
+					}
+					if exec.validations[0].HeadSHA != finalHead || exec.validations[0].TreeSHA != finalTree {
+						t.Fatalf("gate validation source = (%s, %s), want (%s, %s)", exec.validations[0].HeadSHA, exec.validations[0].TreeSHA, finalHead, finalTree)
+					}
 				} else {
 					if finalHead != phaseHead {
 						t.Fatalf("ordinary resume changed restored phase head from %s to %s", phaseHead, finalHead)
@@ -1641,8 +1715,22 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					if got := strings.TrimSpace(runRunnerGit(t, finalInfo.Path, "merge-base", "HEAD", oldBase)); got != oldBase {
 						t.Fatalf("ordinary resume lost original base %s (got %s)", oldBase, got)
 					}
-					if exec.publication.HeadSHA != phaseHead {
-						t.Fatalf("ordinary resume publication head = %q, want restored phase commit %q", exec.publication.HeadSHA, phaseHead)
+					if exec.validations[0].HeadSHA != phaseHead || exec.validations[0].TreeSHA != phaseTree {
+						t.Fatalf("ordinary resume gate validation source = (%s, %s), want (%s, %s)", exec.validations[0].HeadSHA, exec.validations[0].TreeSHA, phaseHead, phaseTree)
+					}
+					if len(exec.recordedReceipts) == 0 {
+						t.Fatalf("ordinary resume recorded no phase receipts, want %q on %s", tc.wantNextPhase, phaseHead)
+					}
+					firstExecutedPhase := "project_gate"
+					if agent.calls > 0 {
+						firstExecutedPhase = "implement"
+					}
+					if firstExecutedPhase != tc.wantNextPhase {
+						t.Fatalf("first executed phase = %q, want %q", firstExecutedPhase, tc.wantNextPhase)
+					}
+					gateReceipt := exec.recordedReceipts[len(exec.recordedReceipts)-1]
+					if gateReceipt.Phase != tc.wantNextPhase || gateReceipt.HeadSHA != phaseHead || gateReceipt.TreeSHA != phaseTree {
+						t.Fatalf("ordinary resume gate receipt = %+v (all=%+v), want phase %q on head=%s tree=%s", gateReceipt, exec.recordedReceipts, tc.wantNextPhase, phaseHead, phaseTree)
 					}
 				}
 			})

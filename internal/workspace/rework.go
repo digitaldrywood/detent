@@ -136,21 +136,43 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 	if err != nil {
 		return MergePrepareResult{}, err
 	}
-	if dirty {
-		if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
-			return MergePrepareResult{}, err
-		}
-		diff, diffErr := gitDiffStat(ctx, info.Path, true)
-		if diffErr != nil {
-			return MergePrepareResult{}, diffErr
-		}
-		return MergePrepareResult{Status: MergePrepareStatusDirty, BaseSHA: base, DiffStat: diff}, nil
-	}
 	headOut, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
 	if err != nil {
 		return MergePrepareResult{}, err
 	}
 	head := strings.TrimSpace(headOut)
+	var dirtySnap dirtyWorktreeSnapshot
+	if dirty {
+		needsBaseUpdate := false
+		if issue.RequireCurrentBase && !issue.NoChangeNeeded && gitexec.ValidHead(base) && head != base {
+			if _, baseAncErr := runGitAt(ctx, info.Path, "merge-base", "--is-ancestor", base, head); baseAncErr != nil {
+				var commandErr *CommandError
+				if !errors.As(baseAncErr, &commandErr) || commandErr.ExitCode != 1 {
+					return MergePrepareResult{}, fmt.Errorf("verify rework base ancestry: %w", baseAncErr)
+				}
+				needsBaseUpdate = true
+			}
+		}
+		if !needsBaseUpdate {
+			if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
+				return MergePrepareResult{}, err
+			}
+			diff, diffErr := gitDiffStat(ctx, info.Path, true)
+			if diffErr != nil {
+				return MergePrepareResult{}, diffErr
+			}
+			return MergePrepareResult{Status: MergePrepareStatusDirty, BaseSHA: base, HeadSHA: head, DiffStat: diff}, nil
+		}
+		dirtySnap, err = captureDirtyWorktreeSnapshot(ctx, info.Path, head)
+		if err != nil {
+			return MergePrepareResult{}, err
+		}
+		if dirtySnap.hasTracked() {
+			if _, err := runGitAt(ctx, info.Path, "-c", "core.hooksPath="+os.DevNull, "reset", "--hard", head); err != nil {
+				return MergePrepareResult{}, err
+			}
+		}
+	}
 	if !issue.NoChangeNeeded && gitexec.ValidHead(base) {
 		delivered := head == base
 		if !delivered {
@@ -161,16 +183,53 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 			if issue.RequireCurrentBase {
 				if head != base {
 					if _, ffErr := runGitAt(ctx, info.Path, "-c", "core.hooksPath="+os.DevNull, "merge", "--ff-only", base); ffErr != nil {
+						if dirtySnap.hasTracked() {
+							ffErr = errors.Join(ffErr, restoreDirtyWorktreeSnapshot(ctx, info.Path, dirtySnap))
+						}
 						return MergePrepareResult{}, fmt.Errorf("fast-forward rework branch to current base: %w", withCommandOutput(ffErr))
 					}
 					headOut, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
 					if err != nil {
+						if dirtySnap.hasTracked() {
+							err = errors.Join(err, restoreDirtyWorktreeSnapshot(ctx, info.Path, dirtySnap))
+						}
 						return MergePrepareResult{}, err
 					}
 					head = strings.TrimSpace(headOut)
 				}
+				if dirtySnap.hasTracked() {
+					conflicts, conflicted, replayErr := replayDirtyWorktreeSnapshot(ctx, info.Path, dirtySnap)
+					if replayErr != nil {
+						return MergePrepareResult{}, replayErr
+					}
+					if conflicted {
+						if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
+							return MergePrepareResult{}, err
+						}
+						return MergePrepareResult{
+							Status:        MergePrepareStatusConflict,
+							BaseSHA:       base,
+							HeadSHA:       dirtySnap.origHead,
+							ConflictPaths: conflicts,
+							Message:       "Rebasing onto the required current target base conflicts: " + strings.Join(conflicts, ", "),
+						}, nil
+					}
+				}
 				if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
 					return MergePrepareResult{}, err
+				}
+				if dirty {
+					stillDirty, err := reworkWorktreeDirty(ctx, info.Path)
+					if err != nil {
+						return MergePrepareResult{}, err
+					}
+					if stillDirty {
+						diff, diffErr := gitDiffStat(ctx, info.Path, true)
+						if diffErr != nil {
+							return MergePrepareResult{}, diffErr
+						}
+						return MergePrepareResult{Status: MergePrepareStatusDirty, BaseSHA: base, HeadSHA: head, DiffStat: diff}, nil
+					}
 				}
 				return MergePrepareResult{Status: MergePrepareStatusClean, BaseSHA: base, HeadSHA: head}, nil
 			}
@@ -187,14 +246,23 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 			if _, baseAncErr := runGitAt(ctx, info.Path, "merge-base", "--is-ancestor", base, head); baseAncErr != nil {
 				var commandErr *CommandError
 				if !errors.As(baseAncErr, &commandErr) || commandErr.ExitCode != 1 {
+					if dirtySnap.hasTracked() {
+						baseAncErr = errors.Join(baseAncErr, restoreDirtyWorktreeSnapshot(ctx, info.Path, dirtySnap))
+					}
 					return MergePrepareResult{}, fmt.Errorf("verify rework base ancestry: %w", baseAncErr)
 				}
 				if _, rebaseErr := l.runCommit(ctx, info.Path, nil, "-c", "core.hooksPath="+os.DevNull, "rebase", base); rebaseErr != nil {
 					active, stateErr := rebaseInProgress(ctx, info.Path)
 					if stateErr != nil {
+						if dirtySnap.hasTracked() {
+							stateErr = errors.Join(stateErr, restoreDirtyWorktreeSnapshot(ctx, info.Path, dirtySnap))
+						}
 						return MergePrepareResult{}, errors.Join(rebaseErr, stateErr)
 					}
 					if !active {
+						if dirtySnap.hasTracked() {
+							rebaseErr = errors.Join(rebaseErr, restoreDirtyWorktreeSnapshot(ctx, info.Path, dirtySnap))
+						}
 						return MergePrepareResult{}, rebaseErr
 					}
 					conflicts, cErr := reworkConflictPaths(ctx, info.Path)
@@ -203,6 +271,11 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 					cancel()
 					if abortErr != nil {
 						return MergePrepareResult{}, errors.Join(rebaseErr, abortErr)
+					}
+					if dirtySnap.hasTracked() {
+						if restoreErr := restoreDirtyWorktreeSnapshot(ctx, info.Path, dirtySnap); restoreErr != nil {
+							return MergePrepareResult{}, errors.Join(rebaseErr, restoreErr)
+						}
 					}
 					if cErr != nil {
 						return MergePrepareResult{}, errors.Join(rebaseErr, cErr)
@@ -224,16 +297,207 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 				}
 				rebasedOut, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
 				if err != nil {
+					if dirtySnap.hasTracked() {
+						err = errors.Join(err, restoreDirtyWorktreeSnapshot(ctx, info.Path, dirtySnap))
+					}
 					return MergePrepareResult{}, err
 				}
 				head = strings.TrimSpace(rebasedOut)
+				if dirtySnap.hasTracked() {
+					conflicts, conflicted, replayErr := replayDirtyWorktreeSnapshot(ctx, info.Path, dirtySnap)
+					if replayErr != nil {
+						return MergePrepareResult{}, replayErr
+					}
+					if conflicted {
+						if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
+							return MergePrepareResult{}, err
+						}
+						return MergePrepareResult{
+							Status:        MergePrepareStatusConflict,
+							BaseSHA:       base,
+							HeadSHA:       dirtySnap.origHead,
+							ConflictPaths: conflicts,
+							Message:       "Rebasing onto the required current target base conflicts: " + strings.Join(conflicts, ", "),
+						}, nil
+					}
+				}
 			}
 		}
 	}
 	if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
 		return MergePrepareResult{}, err
 	}
+	if dirty {
+		stillDirty, err := reworkWorktreeDirty(ctx, info.Path)
+		if err != nil {
+			return MergePrepareResult{}, err
+		}
+		if stillDirty {
+			diff, diffErr := gitDiffStat(ctx, info.Path, true)
+			if diffErr != nil {
+				return MergePrepareResult{}, diffErr
+			}
+			return MergePrepareResult{Status: MergePrepareStatusDirty, BaseSHA: base, HeadSHA: head, DiffStat: diff}, nil
+		}
+	}
 	return MergePrepareResult{Status: MergePrepareStatusClean, BaseSHA: base, HeadSHA: head}, nil
+}
+
+type dirtyWorktreeSnapshot struct {
+	origHead       string
+	origTree       string
+	stagedTree     string
+	stagedCommit   string
+	unstagedTree   string
+	unstagedCommit string
+}
+
+func (s dirtyWorktreeSnapshot) hasTracked() bool {
+	return s.stagedCommit != "" || s.unstagedCommit != ""
+}
+
+func captureDirtyWorktreeSnapshot(ctx context.Context, path, origHead string) (dirtyWorktreeSnapshot, error) {
+	staged, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--cached", "--ignore-submodules=none", "--name-only", "-z")
+	if err != nil {
+		return dirtyWorktreeSnapshot{}, err
+	}
+	unstaged, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--ignore-submodules=none", "--name-only", "-z")
+	if err != nil {
+		return dirtyWorktreeSnapshot{}, err
+	}
+	if staged == "" && unstaged == "" {
+		return dirtyWorktreeSnapshot{origHead: origHead}, nil
+	}
+	origTreeOut, err := runGitAt(ctx, path, "rev-parse", "--verify", origHead+"^{tree}")
+	if err != nil {
+		return dirtyWorktreeSnapshot{}, err
+	}
+	snap := dirtyWorktreeSnapshot{
+		origHead: origHead,
+		origTree: strings.TrimSpace(origTreeOut),
+	}
+	parent := origHead
+	indexTree := snap.origTree
+	if staged != "" {
+		treeOut, err := runGitAt(ctx, path, "write-tree")
+		if err != nil {
+			return dirtyWorktreeSnapshot{}, err
+		}
+		snap.stagedTree = strings.TrimSpace(treeOut)
+		commitOut, err := runGitAt(ctx, path, "-c", "user.name=Detent", "-c", "user.email=detent@local", "-c", "commit.gpgsign=false", "commit-tree", snap.stagedTree, "-p", parent, "-m", "detent temporary staged work")
+		if err != nil {
+			return dirtyWorktreeSnapshot{}, err
+		}
+		snap.stagedCommit = strings.TrimSpace(commitOut)
+		parent = snap.stagedCommit
+		indexTree = snap.stagedTree
+	}
+	if unstaged != "" {
+		tmpIndexFile, err := os.CreateTemp("", "detent-rework-index-*")
+		if err != nil {
+			return dirtyWorktreeSnapshot{}, err
+		}
+		tmpIndexPath := tmpIndexFile.Name()
+		if err := tmpIndexFile.Close(); err != nil {
+			_ = os.Remove(tmpIndexPath)
+			return dirtyWorktreeSnapshot{}, err
+		}
+		defer func() { _ = os.Remove(tmpIndexPath) }()
+		if err := os.Remove(tmpIndexPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return dirtyWorktreeSnapshot{}, err
+		}
+		env := []string{"GIT_INDEX_FILE=" + tmpIndexPath}
+		if _, err := runGitAtWithEnv(ctx, path, env, "read-tree", indexTree); err != nil {
+			return dirtyWorktreeSnapshot{}, err
+		}
+		if _, err := runGitAtWithEnv(ctx, path, env, "add", "-u"); err != nil {
+			return dirtyWorktreeSnapshot{}, err
+		}
+		treeOut, err := runGitAtWithEnv(ctx, path, env, "write-tree")
+		if err != nil {
+			return dirtyWorktreeSnapshot{}, err
+		}
+		snap.unstagedTree = strings.TrimSpace(treeOut)
+		commitOut, err := runGitAt(ctx, path, "-c", "user.name=Detent", "-c", "user.email=detent@local", "-c", "commit.gpgsign=false", "commit-tree", snap.unstagedTree, "-p", parent, "-m", "detent temporary unstaged work")
+		if err != nil {
+			return dirtyWorktreeSnapshot{}, err
+		}
+		snap.unstagedCommit = strings.TrimSpace(commitOut)
+	}
+	return snap, nil
+}
+
+func restoreDirtyWorktreeSnapshot(ctx context.Context, path string, snap dirtyWorktreeSnapshot) error {
+	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if _, err := runGitAt(restoreCtx, path, "-c", "core.hooksPath="+os.DevNull, "reset", "--hard", snap.origHead); err != nil {
+		return err
+	}
+	if snap.unstagedTree != "" {
+		if _, err := runGitAt(restoreCtx, path, "read-tree", "--reset", "-u", snap.unstagedTree); err != nil {
+			return err
+		}
+		targetIndex := snap.origTree
+		if snap.stagedTree != "" {
+			targetIndex = snap.stagedTree
+		}
+		if _, err := runGitAt(restoreCtx, path, "read-tree", targetIndex); err != nil {
+			return err
+		}
+		return nil
+	}
+	if snap.stagedTree != "" {
+		if _, err := runGitAt(restoreCtx, path, "read-tree", "--reset", "-u", snap.stagedTree); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func replayDirtyWorktreeSnapshot(ctx context.Context, path string, snap dirtyWorktreeSnapshot) ([]string, bool, error) {
+	if snap.stagedCommit != "" {
+		if _, err := runGitAt(ctx, path, "-c", "core.hooksPath="+os.DevNull, "-c", "user.name=Detent", "-c", "user.email=detent@local", "-c", "commit.gpgsign=false", "cherry-pick", "--no-commit", snap.stagedCommit); err != nil {
+			conflicts, cErr := reworkConflictPaths(ctx, path)
+			restoreErr := restoreDirtyWorktreeSnapshot(ctx, path, snap)
+			if restoreErr != nil {
+				return nil, false, errors.Join(err, restoreErr)
+			}
+			if cErr != nil {
+				return nil, false, errors.Join(err, cErr)
+			}
+			if len(conflicts) != 0 {
+				return conflicts, true, nil
+			}
+			return nil, false, err
+		}
+	}
+	if snap.unstagedCommit != "" {
+		indexTreeOut, err := runGitAt(ctx, path, "write-tree")
+		if err != nil {
+			restoreErr := restoreDirtyWorktreeSnapshot(ctx, path, snap)
+			return nil, false, errors.Join(err, restoreErr)
+		}
+		indexTree := strings.TrimSpace(indexTreeOut)
+		if _, err := runGitAt(ctx, path, "-c", "core.hooksPath="+os.DevNull, "-c", "user.name=Detent", "-c", "user.email=detent@local", "-c", "commit.gpgsign=false", "cherry-pick", "--no-commit", snap.unstagedCommit); err != nil {
+			conflicts, cErr := reworkConflictPaths(ctx, path)
+			restoreErr := restoreDirtyWorktreeSnapshot(ctx, path, snap)
+			if restoreErr != nil {
+				return nil, false, errors.Join(err, restoreErr)
+			}
+			if cErr != nil {
+				return nil, false, errors.Join(err, cErr)
+			}
+			if len(conflicts) != 0 {
+				return conflicts, true, nil
+			}
+			return nil, false, err
+		}
+		if _, err := runGitAt(ctx, path, "read-tree", indexTree); err != nil {
+			restoreErr := restoreDirtyWorktreeSnapshot(ctx, path, snap)
+			return nil, false, errors.Join(err, restoreErr)
+		}
+	}
+	return nil, false, nil
 }
 
 func recordWorktreeReworkBase(ctx context.Context, path, requestedTarget, resolvedTarget, base string) error {
