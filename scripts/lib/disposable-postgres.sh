@@ -1,14 +1,30 @@
 disposable_pg_sup_pid=""
 
 ensure_disposable_postgres_path() {
-    if ! command -v initdb >/dev/null || ! command -v postgres >/dev/null; then
-        if command -v pg_config >/dev/null; then
-            local postgres_bin
-            if postgres_bin=$(pg_config --bindir) && [ -d "$postgres_bin" ]; then
+    if command -v initdb >/dev/null && command -v postgres >/dev/null; then
+        return 0
+    fi
+    local pg_config_cmd postgres_bin candidate
+    for pg_config_cmd in pg_config pg_config-18 pg_config-17; do
+        if command -v "$pg_config_cmd" >/dev/null; then
+            if postgres_bin=$("$pg_config_cmd" --bindir 2>/dev/null) && [ -x "$postgres_bin/initdb" ] && [ -x "$postgres_bin/postgres" ]; then
                 export PATH="$postgres_bin:$PATH"
+                return 0
             fi
         fi
-    fi
+    done
+    for candidate in \
+        /opt/homebrew/opt/postgresql@18/bin \
+        /opt/homebrew/opt/postgresql@17/bin \
+        /usr/local/opt/postgresql@18/bin \
+        /usr/local/opt/postgresql@17/bin \
+        /usr/lib/postgresql/18/bin \
+        /usr/lib/postgresql/17/bin; do
+        if [ -x "$candidate/initdb" ] && [ -x "$candidate/postgres" ]; then
+            export PATH="$candidate:$PATH"
+            return 0
+        fi
+    done
 }
 
 cleanup_disposable_postgres() {
