@@ -64,7 +64,7 @@ func TestProviderOlderReportsCannotRestoreQuota(t *testing.T) {
 	f := hubfixture.NewDefaultNative(t, hubfixture.Config{})
 	r := hubfixture.PrepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
 	r.Enroll(t)
-	report := hubfixture.CapacityReport(f.Hub.Now().Add(-time.Second))
+	report := hubfixture.CapacityReport(f.Hub.Now().UTC().Truncate(time.Microsecond).Add(-time.Second))
 	report.Availability = "exhausted"
 	hubfixture.PublishCapacity(t, f, r, report)
 	for _, age := range []time.Duration{0, -time.Second, time.Hour} {
