@@ -170,7 +170,7 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 			}
 			rows.Placement = placement
 			plan, err := d.HydrateNativeClaimPlan(ctx, scope, request, now, rows, descriptor)
-			if errors.Is(err, ErrNoClaimableWork) {
+			if errors.Is(err, ErrNoClaimableWork) || errors.Is(err, corestore.ErrNotFound) {
 				position = ClaimCandidateCursor(candidate)
 				continue
 			}
@@ -1791,6 +1791,8 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 		}
 		plan.Linked = &linked
 		plan.Issue.LinkedSource = &linked
+	} else if plan.Issue.LinkedSource != nil {
+		return hubrecords.NativeClaimPlan{}, fmt.Errorf("read linked source: %w", corestore.ErrNotFound)
 	}
 	if plan.Project.Core.Profile == "github_compatible" && !NativeCompatibleClaimSource(d.CutoverSourceReference, plan.Project, plan.Issue, plan.Candidate) {
 		return hubrecords.NativeClaimPlan{}, errNativeClaimPlanRefused
