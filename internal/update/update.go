@@ -27,6 +27,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	provenance "github.com/digitaldrywood/detent/internal/releaseprovenance"
 
 	"golang.org/x/crypto/blake2b"
@@ -1332,12 +1333,33 @@ type busyVersionStart struct{ *os.PathError }
 
 func (e busyVersionStart) Unwrap() error { return e.PathError }
 
+const (
+	defaultBinaryVersionVerifyTimeout = 15 * time.Second
+	binaryVersionWaitDelay            = 2 * time.Second
+)
+
 func verifyBinaryVersion(ctx context.Context, path string) (string, error) {
-	return verifyBinaryVersionWith(ctx, path, (*exec.Cmd).CombinedOutput)
+	return verifyBinaryVersionWithTimeout(ctx, path, defaultBinaryVersionVerifyTimeout, runBinaryVersionCommand)
 }
 
 func verifyBinaryVersionWith(ctx context.Context, path string, run func(*exec.Cmd) ([]byte, error)) (string, error) {
-	cmd := ReleaseCommand(ctx, path, "version")
+	return verifyBinaryVersionWithTimeout(ctx, path, defaultBinaryVersionVerifyTimeout, run)
+}
+
+func verifyBinaryVersionWithTimeout(ctx context.Context, path string, timeout time.Duration, run func(*exec.Cmd) ([]byte, error)) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	cmd := ReleaseCommand(runCtx, path, "version")
+	cmd.Stdin = nil
+	procgroup.Configure(runCtx, cmd)
+	cmd.WaitDelay = binaryVersionWaitDelay
 	output, err := run(cmd)
 	if err == nil {
 		return string(output), nil
@@ -1346,7 +1368,21 @@ func verifyBinaryVersionWith(ctx context.Context, path string, run func(*exec.Cm
 		startErr.Op == "fork/exec" && startErr.Path == path && errors.Is(startErr.Err, syscall.ETXTBSY) {
 		err = busyVersionStart{startErr}
 	}
+	if runCtx.Err() != nil && !errors.Is(err, runCtx.Err()) {
+		err = fmt.Errorf("%w: %w", runCtx.Err(), err)
+	}
 	return string(output), fmt.Errorf("verify %s version: %w: %s", path, err, strings.TrimSpace(string(output)))
+}
+
+func runBinaryVersionCommand(cmd *exec.Cmd) ([]byte, error) {
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := procgroup.Start(cmd); err != nil {
+		return nil, err
+	}
+	err := procgroup.Wait(cmd)
+	return output.Bytes(), err
 }
 
 func binaryIdentityVerifier(verifier BinaryVerifier, expectedVersion string, expectedCommit string) BinaryVerifier {
