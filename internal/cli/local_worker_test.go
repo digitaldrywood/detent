@@ -526,7 +526,7 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 	ctx, cancel := context.WithCancel(testenv.WaitContext(t, t.Context()))
 	defer cancel()
 	scheduler, native, connection, workflow, create, revoke := localWorkerHub(t)
-	scratch := t.TempDir()
+	scratch := testenv.TempDir(t)
 	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
 		t.Setenv(name, scratch)
 	}
@@ -535,8 +535,16 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
-	t.Setenv("DETENT_TEST_REQUIRE_PIN_ROOT", filepath.Join(home, ".detent-worker-scratch", "execution"))
-	workflow.Config.Workspace.Root = t.TempDir()
+	pinRoot := filepath.Join(home, ".detent-worker-scratch", "execution")
+	t.Setenv("DETENT_TEST_REQUIRE_PIN_ROOT", pinRoot)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+		defer cancel()
+		if err := workspace.CleanupScratchVolumes(cleanup, pinRoot); err != nil {
+			t.Error(err)
+		}
+	})
+	workflow.Config.Workspace.Root = testenv.TempDir(t)
 	descriptor := workflow.Config.Policy
 	artifacts, publish, cacheRoot := localWorkerArtifacts(t)
 	publishRelease := publish
@@ -680,9 +688,6 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 					return "", ctx.Err()
 				}
 			}}
-		if mode == "policy_mismatch" {
-			request.Policy.ID = "policy_missing"
-		}
 		var finishOnce sync.Once
 		stop := func() { finishOnce.Do(func() { close(finish) }) }
 		done := make(chan struct{})
@@ -705,7 +710,7 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 		select {
 		case <-ready:
 		case completed := <-result:
-			if (mode == "startup_exit" || mode == "policy_mismatch") && completed.Err != nil {
+			if mode == "startup_exit" && completed.Err != nil {
 				result <- completed
 				return worker{issue: issue, finish: stop, result: result}
 			}
@@ -799,7 +804,7 @@ func testLocalWorkerScenario(t *testing.T, scenario string) {
 			publish("1.0.3")
 		}
 		if scenario == "failures" {
-			for _, failure := range []struct{ name, mode string }{{"Parse grammar", "startup_exit"}, {"Export report", "delivery_exit"}, {"Resolve translations", "policy_mismatch"}} {
+			for _, failure := range []struct{ name, mode string }{{"Parse grammar", "startup_exit"}, {"Export report", "delivery_exit"}} {
 				failed := start(failure.name, "1.0.3", failure.mode)
 				failed.finish()
 				select {
@@ -929,7 +934,7 @@ func testFencedLaunchAcknowledgement(t *testing.T, scenario string) {
 	sent := make(chan struct{}, 2)
 	intercept := func(handler http.Handler, request *http.Request) (*http.Response, error) {
 		var event tracker.NativeRunEvent
-		var mutation runnersession.Mutation
+		var sessionStart runnersession.Mutation
 		if request.URL.Query().Has("attempt_worker_after") {
 			mu.Lock()
 			reconnectReads++
@@ -951,7 +956,7 @@ func testFencedLaunchAcknowledgement(t *testing.T, scenario string) {
 				return nil, err
 			}
 			request.Body = io.NopCloser(bytes.NewReader(raw))
-			if err := json.Unmarshal(raw, &mutation); err != nil {
+			if err := json.Unmarshal(raw, &sessionStart); err != nil {
 				return nil, err
 			}
 		}
@@ -992,15 +997,13 @@ func testFencedLaunchAcknowledgement(t *testing.T, scenario string) {
 		}
 		recorder := httptest.NewRecorder()
 		handler.ServeHTTP(recorder, request)
-		if mutation.Worker != nil && mutation.Worker.CleanupPath != "" && recorder.Code == http.StatusOK {
+		if sessionStart.Start != nil && sessionStart.Worker != nil && sessionStart.Worker.CleanupPath != "" && recorder.Code == http.StatusOK {
 			var snapshot runnersession.Snapshot
 			if err := json.Unmarshal(recorder.Body.Bytes(), &snapshot); err != nil {
 				return nil, err
 			}
-			mutation.SessionID = snapshot.ID
 			mu.Lock()
-			registration = mutation
-			registeredSessionID = snapshot.ID
+			registration, registeredSessionID = sessionStart, snapshot.ID
 			mu.Unlock()
 		}
 		if event.Type != "" {
@@ -1068,7 +1071,7 @@ func testFencedLaunchAcknowledgement(t *testing.T, scenario string) {
 			}
 		}
 	}, intercept)
-	workspaceRoot := t.TempDir()
+	workspaceRoot := testenv.TempDir(t)
 	workflow.Config.Workspace.Root = workspaceRoot
 	artifacts, publish, _ := localWorkerArtifacts(t)
 	publish("1.0.0")

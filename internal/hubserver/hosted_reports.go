@@ -3,6 +3,7 @@ package hubserver
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"slices"
 	"sync"
@@ -20,7 +21,23 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-const reportRollupMaxActive = 200
+const (
+	reportRollupMaxActive    = 200
+	reportRollupHorizonDays  = 180
+	reportRollupSliceHours   = 24
+	reportRollupTrailingHrs  = 2
+	reportRollupBucketMicros = 1_000_000.0
+)
+
+func reportFilterEmpty(filter reportsFilter) bool {
+	return len(filter.Labels) == 0 &&
+		len(filter.Priorities) == 0 &&
+		len(filter.Types) == 0 &&
+		len(filter.FiledBy) == 0 &&
+		len(filter.Runners) == 0 &&
+		len(filter.Models) == 0 &&
+		len(filter.Stages) == 0
+}
 
 type reportShippedProject struct {
 	ProjectID   string     `json:"project_id"`
@@ -93,11 +110,11 @@ func (s *Service) hostedReportShippedPostgres(c echo.Context) error {
 		return s.usageCredentialError(c, err)
 	}
 	if !found {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	selected := reportsQueryValues(c.QueryParams(), "projects")
 	if len(selected) > reportsMaxFilterValues {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Report project filter accepts at most 32 values"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Report project filter accepts at most 32 values"))
 	}
 	projects = filterProductivityProjects(projects, selected)
 	resp, err := s.readReportShippedPostgres(ctx, tracker.OrganizationID(s.config.Hosted.OrganizationID), projects)
@@ -218,15 +235,18 @@ func (s *Service) ReportRollupMaintenanceFeature() hubmaintenance.Feature {
 				cur.step = 0
 			}
 			org := tracker.OrganizationID(selected.Organization)
-			now := s.config.Clock().UTC()
-			var projects []tracker.ProjectID
+			now := time.Now().UTC()
+			if s.config.Clock != nil {
+				now = s.config.Clock().UTC()
+			}
+			var projects []reportstore.ReportProjectMeta
 			err := s.config.TenantRepository.ReadTenant(ctx, org, corestore.Background, func(reader tenantstore.Reader) error {
 				rollupReader, ok := reader.(reportstore.RollupReader)
 				if !ok {
 					return nil
 				}
 				var err error
-				projects, err = rollupReader.ListActiveReportProjects(ctx, reportRollupMaxActive)
+				projects, err = rollupReader.ListActiveReportProjectMeta(ctx, reportRollupMaxActive)
 				return err
 			})
 			if err != nil || len(projects) == 0 {
@@ -238,12 +258,288 @@ func (s *Service) ReportRollupMaintenanceFeature() hubmaintenance.Feature {
 				if !ok {
 					return nil
 				}
-				return rollupWriter.RefreshReportShippedRollup(ctx, target, now)
+				return rollupWriter.RefreshReportShippedRollup(ctx, target.ProjectID, now)
 			}); err != nil {
 				return hubmaintenance.Outcome{Items: 1}, err
+			}
+			if err := s.RefreshReportHourlyRollupsSlice(ctx, org, target.ProjectID, target.CreatedAt, now); err != nil {
+				s.config.Logger.WarnContext(ctx, "refresh report hourly rollups", "project_id", target.ProjectID, "error", err)
 			}
 			cur.step++
 			return hubmaintenance.Outcome{Progress: true, Items: 1}, nil
 		},
 	}
+}
+
+func (s *Service) RefreshReportHourlyRollupsSlice(ctx context.Context, org tracker.OrganizationID, project tracker.ProjectID, projectCreatedAt, now time.Time) error {
+	nowUTC := now.UTC()
+	horizonTo := nowUTC.Truncate(time.Hour).Add(time.Hour)
+	horizonFrom := horizonTo.Add(-reportRollupHorizonDays * 24 * time.Hour)
+	projectFloor := projectCreatedAt.UTC().Truncate(time.Hour)
+	var existing *reportstore.RollupCoverage
+	if err := s.config.TenantRepository.ReadTenant(ctx, org, corestore.Background, func(reader tenantstore.Reader) error {
+		rollupReader, ok := reader.(reportstore.RollupReader)
+		if !ok {
+			return nil
+		}
+		rows, err := rollupReader.ListReportRollupCoverage(ctx, []tracker.ProjectID{project})
+		if err != nil {
+			return err
+		}
+		if len(rows) > 0 {
+			row := rows[0]
+			existing = &row
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	var sliceFrom, sliceTo time.Time
+	effectiveFloor := horizonFrom
+	if projectFloor.After(effectiveFloor) {
+		effectiveFloor = projectFloor
+	}
+	if effectiveFloor.After(horizonTo.Add(-time.Hour)) {
+		effectiveFloor = horizonTo.Add(-time.Hour)
+	}
+	sliceDuration := reportRollupSliceHours * time.Hour
+	switch {
+	case existing == nil:
+		sliceTo = horizonTo
+		sliceFrom = sliceTo.Add(-sliceDuration)
+		if sliceFrom.Before(effectiveFloor) {
+			sliceFrom = effectiveFloor
+		}
+	case existing.CoveredTo.Before(horizonTo):
+		sliceFrom = existing.CoveredTo.Add(-reportRollupTrailingHrs * time.Hour)
+		if sliceFrom.Before(effectiveFloor) {
+			sliceFrom = effectiveFloor
+		}
+		sliceTo = existing.CoveredTo.Add(sliceDuration)
+		if sliceTo.After(horizonTo) {
+			sliceTo = horizonTo
+		}
+	case existing.CoveredFrom.After(horizonFrom):
+		sliceTo = existing.CoveredFrom
+		sliceFrom = sliceTo.Add(-sliceDuration)
+		if sliceFrom.Before(effectiveFloor) {
+			sliceFrom = effectiveFloor
+		}
+		if !sliceFrom.Before(sliceTo) {
+			return s.config.TenantRepository.WriteTenant(ctx, org, corestore.Background, func(writer tenantstore.Writer) error {
+				rollupWriter, ok := writer.(reportstore.RollupWriter)
+				if !ok {
+					return nil
+				}
+				_, err := rollupWriter.ReplaceReportHourlyRollups(ctx, project, sliceTo.Add(-time.Hour), sliceTo, nil, nil, horizonFrom, existing.CoveredTo, nowUTC)
+				return err
+			})
+		}
+	default:
+		sliceTo = horizonTo
+		sliceFrom = sliceTo.Add(-reportRollupTrailingHrs * time.Hour)
+		if sliceFrom.Before(effectiveFloor) {
+			sliceFrom = effectiveFloor
+		}
+	}
+	coveredFrom := sliceFrom
+	if !coveredFrom.After(effectiveFloor) {
+		coveredFrom = horizonFrom
+	}
+	coveredTo := sliceTo
+	return s.computeAndStoreReportHourlyRollups(ctx, org, project, sliceFrom, sliceTo, coveredFrom, coveredTo, nowUTC)
+}
+
+func (s *Service) computeAndStoreReportHourlyRollups(ctx context.Context, org tracker.OrganizationID, project tracker.ProjectID, from, to, coveredFrom, coveredTo, now time.Time) error {
+	ids := []tracker.ProjectID{project}
+	query := reportstore.OverviewQuery{Projects: ids, From: from, Split: from, To: to, Limit: 5000}
+	var facts []reportstore.OverviewFact
+	var hasHistory bool
+	var history []reportstore.ProjectHistory
+	var landings []reportstore.LandingFact
+	var attempts []reportstore.AttemptFact
+	var usage []reportstore.UsageFact
+	var usageComplete bool
+	var completionCosts map[reportstore.CompletionCostItem]reportstore.CompletionCostFact
+	err := s.config.TenantRepository.ReadTenant(ctx, org, corestore.Background, func(reader tenantstore.Reader) error {
+		store, ok := reader.(reportstore.Reader)
+		if !ok {
+			return errors.New("PostgreSQL report reader is unavailable")
+		}
+		var err error
+		facts, err = store.ReadOverviewFacts(ctx, query)
+		if err != nil {
+			return err
+		}
+		if historyReader, ok := reader.(reportstore.HistoryReader); ok {
+			hasHistory = true
+			history, err = historyReader.ReadHistory(ctx, query)
+			if err != nil {
+				return err
+			}
+		}
+		if landingReader, ok := reader.(reportstore.LandingReader); ok {
+			landings, err = landingReader.ReadLandingFacts(ctx, query)
+			if err != nil {
+				return err
+			}
+		}
+		if attemptReader, ok := reader.(reportstore.AttemptReader); ok {
+			attempts, err = attemptReader.ReadAttemptFacts(ctx, reportstore.AttemptQuery{Projects: ids, From: from, To: to, Limit: 50000})
+			if err != nil {
+				return err
+			}
+			query.AttemptIDs = make([]string, len(attempts))
+			for i, a := range attempts {
+				query.AttemptIDs[i] = a.AttemptID
+			}
+			query.AttemptIDsKnown = true
+		}
+		if usageReader, ok := reader.(reportstore.UsageReader); ok {
+			uq := query
+			uq.Limit = 100000
+			usage, err = usageReader.ReadReportUsage(ctx, uq)
+			if err != nil {
+				return err
+			}
+			if covReader, ok := reader.(reportstore.UsageCoverageReader); ok {
+				usageComplete, err = covReader.ReadReportUsageCoverage(ctx, uq)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		w := operatortool.AnalyticsWindow{From: from, To: to, Bucket: time.Hour}
+		prior := operatortool.AnalyticsWindow{From: from, To: from, Bucket: time.Hour}
+		completionCosts, err = readPostgresReportCompletionCosts(ctx, reader, query, facts, w, prior, false)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	reworkedBefore := map[tracker.NativeWorkItemID]time.Time{}
+	for _, ph := range history {
+		for _, issue := range ph.Issues {
+			for _, ev := range issue.Events {
+				if ev.Type == "workflow.transitioned" && ev.ToState == "Rework" && ev.Class.Kind != "infrastructure" {
+					if prev, ok := reworkedBefore[issue.WorkItemID]; !ok || ev.At.Before(prev) {
+						reworkedBefore[issue.WorkItemID] = ev.At
+					}
+				}
+			}
+		}
+	}
+	byHour := map[time.Time]*reportstore.HourlyRollup{}
+	getBucket := func(at time.Time) *reportstore.HourlyRollup {
+		hour := at.UTC().Truncate(time.Hour)
+		b := byHour[hour]
+		if b == nil {
+			b = &reportstore.HourlyRollup{ProjectID: project, BucketStart: hour, UsageComplete: usageComplete, CompletionCostComplete: true}
+			byHour[hour] = b
+		}
+		return b
+	}
+	for _, landing := range landings {
+		if !landing.At.Before(from) && landing.At.Before(to) {
+			getBucket(landing.At).ChangesLanded++
+		}
+	}
+	type actorKey struct {
+		hour time.Time
+		kind string
+		id   string
+	}
+	actorsMap := map[actorKey]*reportstore.HourlyActor{}
+	for _, fact := range facts {
+		if !fact.CreatedAt.Before(from) && fact.CreatedAt.Before(to) {
+			b := getBucket(fact.CreatedAt)
+			b.FiledCount++
+			switch fact.FilerKind {
+			case "people":
+				b.FiledPeople++
+			case "agents":
+				b.FiledAgents++
+			case "automation":
+				b.FiledAutomation++
+			default:
+				b.FiledUnknown++
+			}
+		}
+		if fact.CompletedAt != nil && !fact.CompletedAt.Before(from) && fact.CompletedAt.Before(to) {
+			b := getBucket(*fact.CompletedAt)
+			switch fact.CompletedState {
+			case "Done":
+				b.CompletedCount++
+				b.WorkedCount++
+				if firstRework, ok := reworkedBefore[fact.WorkItemID]; ok && !firstRework.After(*fact.CompletedAt) {
+					b.ReworkedCount++
+				} else if !hasHistory && fact.Reworked {
+					b.ReworkedCount++
+				}
+				if fact.CycleSeconds != nil && *fact.CycleSeconds >= 0 {
+					b.CycleSecondsSum += *fact.CycleSeconds
+					b.CycleSecondsCount++
+					b.CycleHistogram[reportstore.CycleHistogramIndex(*fact.CycleSeconds)]++
+				}
+				if cc, ok := completionCosts[reportstore.CompletionCostItem{ProjectID: fact.ProjectID, WorkItemID: fact.WorkItemID}]; ok && cc.Complete {
+					b.CompletionCostMicros += int64(math.Round(cc.Cost * reportRollupBucketMicros))
+				} else {
+					b.CompletionCostComplete = false
+				}
+				kind := fact.CompletedKind
+				if kind != "runner" && kind != "people" {
+					kind = "unknown"
+				}
+				ak := actorKey{hour: b.BucketStart, kind: kind, id: fact.CompletedID}
+				entry := actorsMap[ak]
+				if entry == nil {
+					entry = &reportstore.HourlyActor{ProjectID: project, BucketStart: b.BucketStart, ActorKind: kind, ActorID: fact.CompletedID, ActorName: fact.CompletedName}
+					actorsMap[ak] = entry
+				} else if fact.CompletedName != "" {
+					entry.ActorName = fact.CompletedName
+				}
+				entry.CompletedCount++
+			case "Cancelled":
+				b.CancelledCount++
+			}
+		}
+	}
+	for _, attempt := range attempts {
+		if attempt.Failed && !attempt.OutcomeAt.Before(from) && attempt.OutcomeAt.Before(to) {
+			b := getBucket(attempt.OutcomeAt)
+			b.FailedAttempts++
+			if attempt.FailureKind == "infrastructure" {
+				b.FailedInfra++
+			} else {
+				b.FailedIssue++
+			}
+		}
+	}
+	if usageComplete {
+		for _, u := range usage {
+			if !u.Period.Before(from) && u.Period.Before(to) {
+				b := getBucket(u.Period)
+				b.InputTokens += u.Input
+				b.CachedTokens += u.CachedInput
+				b.Tokens += u.Input + u.Output
+				b.CostMicros += int64(math.Round(u.Cost * reportRollupBucketMicros))
+			}
+		}
+	}
+	rollups := make([]reportstore.HourlyRollup, 0, len(byHour))
+	for _, b := range byHour {
+		rollups = append(rollups, *b)
+	}
+	actors := make([]reportstore.HourlyActor, 0, len(actorsMap))
+	for _, a := range actorsMap {
+		actors = append(actors, *a)
+	}
+	return s.config.TenantRepository.WriteTenant(ctx, org, corestore.Background, func(writer tenantstore.Writer) error {
+		rollupWriter, ok := writer.(reportstore.RollupWriter)
+		if !ok {
+			return nil
+		}
+		_, err := rollupWriter.ReplaceReportHourlyRollups(ctx, project, from, to, rollups, actors, coveredFrom, coveredTo, now)
+		return err
+	})
 }

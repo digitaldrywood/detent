@@ -272,6 +272,150 @@ describe("the conversation shell", () => {
     }
   });
 
+  it("updates shipped windows, lane totals, terminal and live counts when filtering projects without extra requests", async () => {
+    const summaries = {
+      proj_alpha: {
+        lanes: [
+          { state: "Backlog", total: 4, running: 0 },
+          { state: "Todo", total: 3, running: 0 },
+          { state: "In Progress", total: 5, running: 3 },
+          { state: "Done", total: 12, running: 0 },
+        ],
+        shipped_windows: [
+          { window: "1h", shipped: 2, cancelled: 1 },
+          { window: "24h", shipped: 7, cancelled: 3 },
+          { window: "7d", shipped: 19, cancelled: 5 },
+        ],
+        completed: 7,
+        cancelled: 3,
+      },
+      proj_beta: {
+        lanes: [
+          { state: "Backlog", total: 6, running: 0 },
+          { state: "Todo", total: 2, running: 0 },
+          { state: "In Progress", total: 4, running: 2 },
+          { state: "Done", total: 8, running: 0 },
+        ],
+        shipped_windows: [
+          { window: "1h", shipped: 5, cancelled: 2 },
+          { window: "24h", shipped: 11, cancelled: 4 },
+          { window: "7d", shipped: 29, cancelled: 9 },
+        ],
+        completed: 11,
+        cancelled: 4,
+      },
+    } as const;
+    const requests: URL[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://fixture.test");
+      requests.push(url);
+      const response = await sameRealmFetch(input, init);
+      if (!url.pathname.endsWith("/work-board")) return response;
+      const body = await response.json() as {
+        projects: { project: { project_id: string }; work?: Record<string, unknown> }[];
+      };
+      for (const entry of body.projects) {
+        const custom = summaries[entry.project.project_id as keyof typeof summaries];
+        if (custom === undefined) continue;
+        entry.work = {
+          ...(entry.work ?? {}),
+          items: [],
+          truncated: false,
+          as_of: "2026-11-17T12:00:00Z",
+          lanes: custom.lanes,
+          shipped_windows: custom.shipped_windows,
+          completed: custom.completed,
+          cancelled: custom.cancelled,
+        };
+      }
+      return Response.json(body);
+    });
+    const { client } = await mountApp({ path: "/work", bootstrap: (bootstrap) => {
+      const keys = bootstrap.projects.filter((project) => ["proj_alpha", "proj_beta"].includes(project.id)).map(sidebarProjectScopeKey);
+      useUiStateStore.setState({ sidebarProjectWorkingSetKeys: keys });
+      return bootstrap;
+    } });
+    const rows = () => within(screen.getByRole("list", { name: "Project working set" }));
+    const heading = () => screen.getByRole("heading", { level: 1 });
+    const boardRequests = () => requests.filter((url) => url.pathname.endsWith("/work-board")).length;
+    await waitFor(() => expect(screen.getByTestId("stat-completed").textContent).toBe("18 shipped · 24h"));
+    expect(boardRequests()).toBe(1);
+
+    const scopes = [
+      {
+        button: "All",
+        heading: "2 projects",
+        projectId: null as string | null,
+        running: 5,
+        lanes: { Backlog: 10, Todo: 5, "In Progress": 9 },
+        terminal: 20,
+        windows: {
+          "1h": { label: "1 hour", shipped: 7, cancelled: 3 },
+          "24h": { label: "24 hours", shipped: 18, cancelled: 7 },
+          "7d": { label: "7 days", shipped: 48, cancelled: 14 },
+        },
+      },
+      {
+        button: "alpha",
+        heading: "alpha",
+        projectId: "proj_alpha" as string | null,
+        running: 3,
+        lanes: { Backlog: 4, Todo: 3, "In Progress": 5 },
+        terminal: 12,
+        windows: {
+          "1h": { label: "1 hour", shipped: 2, cancelled: 1 },
+          "24h": { label: "24 hours", shipped: 7, cancelled: 3 },
+          "7d": { label: "7 days", shipped: 19, cancelled: 5 },
+        },
+      },
+      {
+        button: "beta",
+        heading: "beta",
+        projectId: "proj_beta" as string | null,
+        running: 2,
+        lanes: { Backlog: 6, Todo: 2, "In Progress": 4 },
+        terminal: 8,
+        windows: {
+          "1h": { label: "1 hour", shipped: 5, cancelled: 2 },
+          "24h": { label: "24 hours", shipped: 11, cancelled: 4 },
+          "7d": { label: "7 days", shipped: 29, cancelled: 9 },
+        },
+      },
+    ] as const;
+
+    const read = getBoardRead(client, workHttpFor(client), null, DEFAULT_VIEW_STATE, ["proj_alpha", "proj_beta"]);
+    for (const scope of scopes) {
+      fireEvent.click(rows().getByRole("button", { name: scope.button }));
+      await waitFor(() => expect(heading().textContent).toBe(scope.heading));
+      expect(screen.getByTestId("stat-live").textContent).toBe(`${scope.running} live`);
+      for (const [lane, count] of Object.entries(scope.lanes)) {
+        expect(screen.getByTestId(`lane-count-${lane}`).textContent).toBe(String(count));
+      }
+      const snapshot = read.projectSnapshot(scope.projectId);
+      expect(snapshot.totals).not.toBeNull();
+      expect(snapshot.totals!.running).toBe(scope.running);
+      expect(snapshot.totals!.total - snapshot.totals!.open).toBe(scope.terminal);
+      expect(snapshot.totals!.shippedWindows).toEqual({
+        "1h": { shipped: scope.windows["1h"].shipped, cancelled: scope.windows["1h"].cancelled },
+        "24h": { shipped: scope.windows["24h"].shipped, cancelled: scope.windows["24h"].cancelled },
+        "7d": { shipped: scope.windows["7d"].shipped, cancelled: scope.windows["7d"].cancelled },
+      });
+
+      for (const win of ["1h", "24h", "7d"] as const) {
+        fireEvent.click(screen.getByTestId("stat-completed"));
+        expect((await screen.findByTestId("shipped-count-1h")).textContent).toBe(String(scope.windows["1h"].shipped));
+        expect(screen.getByTestId("shipped-count-24h").textContent).toBe(String(scope.windows["24h"].shipped));
+        expect(screen.getByTestId("shipped-count-7d").textContent).toBe(String(scope.windows["7d"].shipped));
+        fireEvent.click(screen.getByRole("menuitemradio", { name: new RegExp(scope.windows[win].label) }));
+        await waitFor(() => expect(screen.getByTestId("stat-completed").textContent).toBe(`${scope.windows[win].shipped} shipped · ${win}`));
+        fireEvent.click(screen.getByTestId("stat-completed"));
+        expect((await screen.findByTestId("shipped-cancelled")).textContent).toBe(`Plus ${scope.windows[win].cancelled} cancelled in ${scope.windows[win].label}`);
+        fireEvent.keyDown(document, { key: "Escape" });
+      }
+      expect(boardRequests()).toBe(1);
+    }
+  });
+
   it("opens a multi-project view with its focus and toolbar settings and switches focus without new loads", async () => {
     const requests: URL[] = [];
     const fetch = globalThis.fetch;
@@ -1000,5 +1144,87 @@ describe("the conversation shell", () => {
     });
     await waitFor(() => expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("beta"));
     expect(useUiStateStore.getState().sidebarProjectScopeKey).toBe(sidebarProjectScopeKey(beta!));
+  }, 30_000);
+
+  it("keeps the connection chip Live while the event stream is connected and the conversation-list request is pending", async () => {
+    class FakeEventSource extends EventTarget {
+      static instances: FakeEventSource[] = [];
+      readyState = 0;
+      close = vi.fn(() => { this.readyState = 2; });
+      constructor(readonly url: string) {
+        super();
+        FakeEventSource.instances.push(this);
+      }
+      open() {
+        this.readyState = 1;
+        this.dispatchEvent(new Event("open"));
+      }
+    }
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const held = holdResponse("GET", "/api/v2/organizations/org_mock/conversations");
+    onTestFinished(held.release);
+
+    const { client: mountedClient } = await mountApp({ path: "/work" });
+    await held.received;
+    const expectedStreams = mountedClient.bootstrap.projects.length;
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThanOrEqual(expectedStreams), { timeout: 5_000 });
+    act(() => {
+      for (const source of FakeEventSource.instances) source.open();
+    });
+
+    await waitFor(() => {
+      const text = screen.getByTestId("connection-chip").textContent ?? "";
+      expect(text).not.toContain("Loading");
+    }, { timeout: 5_000 });
+
+    const chipText = screen.getByTestId("connection-chip").textContent ?? "";
+    expect(chipText).not.toContain("Reconnecting");
+    expect(chipText).toContain("Live");
+    held.release();
+  }, 30_000);
+
+  it("shows Reconnecting when the event stream disconnects and clears it when it reconnects", async () => {
+    class FakeEventSource extends EventTarget {
+      static instances: FakeEventSource[] = [];
+      readyState = 0;
+      close = vi.fn(() => { this.readyState = 2; });
+      constructor(readonly url: string) {
+        super();
+        FakeEventSource.instances.push(this);
+      }
+      open() {
+        this.readyState = 1;
+        this.dispatchEvent(new Event("open"));
+      }
+      error() {
+        this.dispatchEvent(new Event("error"));
+      }
+    }
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.stubGlobal("EventSource", FakeEventSource);
+
+    const { client: mountedClient } = await mountApp({ path: "/work" });
+    const expectedStreams = mountedClient.bootstrap.projects.length;
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThanOrEqual(expectedStreams), { timeout: 5_000 });
+    act(() => {
+      for (const source of FakeEventSource.instances) source.open();
+    });
+    await waitFor(() => expect(screen.getByTestId("connection-chip").textContent).toContain("Live"), { timeout: 5_000 });
+
+    const beforeReconnect = FakeEventSource.instances.length;
+    act(() => {
+      FakeEventSource.instances[0]!.error();
+    });
+    await waitFor(() => expect(screen.getByTestId("connection-chip").textContent).toContain("Reconnecting"), { timeout: 5_000 });
+
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(beforeReconnect), { timeout: 5_000 });
+    act(() => {
+      for (const source of FakeEventSource.instances.slice(beforeReconnect)) source.open();
+    });
+    await waitFor(() => {
+      const text = screen.getByTestId("connection-chip").textContent ?? "";
+      expect(text).not.toContain("Reconnecting");
+      expect(text).toContain("Live");
+    }, { timeout: 5_000 });
   }, 30_000);
 });

@@ -54,50 +54,50 @@ func (s *Service) getProjectPolicy(c echo.Context) error {
 	ctx := c.Request().Context()
 	version := c.QueryParam("execution_configuration")
 	if version != "" && version != "1" {
-		return s.nativeAPIError(c, hubapi.NativeInvalid("unsupported execution configuration version"))
+		return s.NativeAPIError(c, hubapi.NativeInvalid("unsupported execution configuration version"))
 	}
 	scope, err := s.policyScope(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	limit, err := hubapi.ParsePageLimit(c.QueryParam("limit"))
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.NativeInvalid(err.Error()))
+		return s.NativeAPIError(c, hubapi.NativeInvalid(err.Error()))
 	}
 	var approval policy.Approval
 	credential, ok := c.Get("hub_api_credential").(hubapi.APICredential)
-	approval, err = s.readTenantProjectPolicy(ctx, tracker.OrganizationID(c.Param("organization")), tracker.ProjectID(c.Param("project")))
+	approval, err = s.ReadTenantProjectPolicy(ctx, tracker.OrganizationID(c.Param("organization")), tracker.ProjectID(c.Param("project")))
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if version != "" && approval.Policy.ID != "" {
 		workflow, err := hubrecords.ProjectPolicyWorkflow(ctx, scope, approval.Policy)
 		if err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		selection := workflowconfig.ResolveCloudModelSelection(workflowconfig.ModelSelection{}, workflowconfig.ModelSelection{})
 		if c.Param("organization") != "" {
 			projectScope := hubscope.NativeScope{Organization: tracker.OrganizationID(c.Param("organization")), Project: tracker.ProjectID(c.Param("project"))}
-			record, err := s.readProjectMetadata(ctx, projectScope)
+			record, err := s.ReadProjectMetadata(ctx, projectScope)
 			if err != nil {
-				return s.nativeAPIError(c, err)
+				return s.NativeAPIError(c, err)
 			}
 			resolved, err := s.projectRecordModel(ctx, record.Settings)
 			if err != nil {
-				return s.nativeAPIError(c, err)
+				return s.NativeAPIError(c, err)
 			}
 			selection = resolved.Effective
 		}
 		approval.ExecutionConfiguration, err = workflowconfig.NewExecutionConfiguration(workflow, approval.Policy, selection)
 		if err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 	}
 	view := projectPolicyView(approval)
 	if !ok || !credential.Runner.Valid() {
 		view, err = s.tenantProjectPolicyRead(ctx, tracker.OrganizationID(c.Param("organization")), tracker.ProjectID(c.Param("project")), approval, limit, c.QueryParam("after"))
 		if err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 	}
 	return c.JSON(http.StatusOK, view)
@@ -125,7 +125,7 @@ func (s *Service) tenantProjectPolicyRead(ctx context.Context, organization trac
 		if _, found := indexes[row.PolicyID]; found {
 			continue
 		}
-		raw, err := eventstore.NewContent(s.runDetailStore()).Receipt(ctx, eventstore.Receipt{
+		raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, eventstore.Receipt{
 			OrganizationID:      organization,
 			PayloadObjectKey:    row.Revision.PayloadObjectKey,
 			PayloadSHA256:       row.Revision.PayloadSHA256,
@@ -242,7 +242,7 @@ func (s *Service) tenantProjectWorkflowHistory(ctx context.Context, organization
 	if more {
 		next = strconv.FormatInt(rows[len(rows)-1].ID, 10)
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	result := make([]policy.WorkflowApply, 0, len(rows))
 	for _, row := range rows {
 		entry := policy.WorkflowApply{
@@ -290,7 +290,7 @@ func projectPolicyView(approval policy.Approval) projectPolicyRead {
 	return view
 }
 
-func (s *Service) readTenantProjectPolicy(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID) (policy.Approval, error) {
+func (s *Service) ReadTenantProjectPolicy(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID) (policy.Approval, error) {
 	approval, _, err := s.readTenantProjectPolicyRevision(ctx, organization, project)
 	return approval, err
 }
@@ -313,7 +313,7 @@ func (s *Service) readTenantProjectPolicyRevision(ctx context.Context, organizat
 }
 
 func (s *Service) decodeTenantProjectPolicy(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, revision policystore.Revision) (policy.Approval, error) {
-	raw, err := eventstore.NewContent(s.runDetailStore()).Receipt(ctx, eventstore.Receipt{OrganizationID: organization, PayloadObjectKey: revision.PayloadObjectKey, PayloadSHA256: revision.PayloadSHA256, PayloadBytes: revision.PayloadBytes, PayloadContentBytes: revision.PayloadContentBytes})
+	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, eventstore.Receipt{OrganizationID: organization, PayloadObjectKey: revision.PayloadObjectKey, PayloadSHA256: revision.PayloadSHA256, PayloadBytes: revision.PayloadBytes, PayloadContentBytes: revision.PayloadContentBytes})
 	if err != nil {
 		return policy.Approval{}, err
 	}
@@ -323,25 +323,25 @@ func (s *Service) decodeTenantProjectPolicy(ctx context.Context, organization tr
 func (s *Service) approveProjectPolicy(c echo.Context) error {
 	var change policy.Change
 	if err := hubapi.DecodeAPIJSON(c, &change); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	if change.ObservedPolicyID == "" {
 		if err := change.Policy.Validate(); err != nil {
-			return s.nativeAPIError(c, hubapi.NativeInvalid(err.Error()))
+			return s.NativeAPIError(c, hubapi.NativeInvalid(err.Error()))
 		}
 	}
 	_, err := s.policyScope(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	credential, ok := c.Get("hub_api_credential").(hubapi.APICredential)
 	if !ok || credential.ID == "" {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	scope := hubscope.NativeScope{Organization: tracker.OrganizationID(c.Param("organization")), Project: tracker.ProjectID(c.Param("project")), Credential: credential, RequireHostedAdmin: true}
 	approval, err := s.approveTenantProjectPolicy(c.Request().Context(), scope, credential.ID, change)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, approval)
 }
@@ -387,7 +387,7 @@ func (s *Service) approveTenantProjectPolicyWithReceipt(ctx context.Context, sco
 	if previous.Policy.ID == resolved.ID {
 		return s.reconcileTenantPolicyApproval(ctx, scope, previous, previousRevision, command)
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	revision, revisionFound, err := s.tenantProjectPolicyRevisionForDescriptor(ctx, scope.Organization, scope.Project, resolved, content)
 	if err != nil {
 		return policy.Approval{}, err
@@ -437,7 +437,7 @@ func (s *Service) approveTenantProjectPolicyWithReceipt(ctx context.Context, sco
 	replayed := false
 	receiptReplayed := false
 	err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(writer tenantstore.Writer) error {
-		if err := s.authorizeAccessScope(ctx, writer, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, writer, scope, true); err != nil {
 			return err
 		}
 		if command != nil {
@@ -589,7 +589,7 @@ func (s *Service) reconcileTenantPolicyApproval(ctx context.Context, scope hubsc
 		if err != nil {
 			return policy.Approval{}, err
 		}
-		receipt, err = eventstore.NewContent(s.runDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{
+		receipt, err = eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{
 			OrganizationID: scope.Organization, ActorID: scope.Credential.ID, Operation: command.Operation,
 			CommandKey: command.Key, RequestHash: command.Hash, CreatedAt: s.config.Clock().UTC(),
 		}, raw)
@@ -597,7 +597,7 @@ func (s *Service) reconcileTenantPolicyApproval(ctx context.Context, scope hubsc
 			return policy.Approval{}, err
 		}
 	}
-	snapshot, err := s.readProjectMetadata(ctx, scope)
+	snapshot, err := s.ReadProjectMetadata(ctx, scope)
 	if err != nil {
 		return policy.Approval{}, err
 	}
@@ -612,7 +612,7 @@ func (s *Service) reconcileTenantPolicyApproval(ctx context.Context, scope hubsc
 	replayed := false
 	var replayReceipt eventstore.Receipt
 	err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(writer tenantstore.Writer) error {
-		if err := s.authorizeAccessScope(ctx, writer, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, writer, scope, true); err != nil {
 			return err
 		}
 		if err := writer.LockWorkItemProject(ctx, scope.Project); err != nil {
@@ -670,7 +670,7 @@ func (s *Service) reconcileTenantPolicyApproval(ctx context.Context, scope hubsc
 		return policy.Approval{}, err
 	}
 	if replayed {
-		stored, err := eventstore.NewContent(s.runDetailStore()).Receipt(ctx, replayReceipt)
+		stored, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, replayReceipt)
 		if err != nil {
 			return policy.Approval{}, err
 		}
@@ -707,7 +707,7 @@ func (s *Service) readTenantObservedPolicy(ctx context.Context, organization tra
 		return policy.Descriptor{}, hubapi.PolicyMismatch("Observed repository policy is no longer reported by an authorized runner")
 	}
 	row := rows[0]
-	raw, err := eventstore.NewContent(s.runDetailStore()).Receipt(ctx, eventstore.Receipt{
+	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, eventstore.Receipt{
 		OrganizationID:      organization,
 		PayloadObjectKey:    row.Revision.PayloadObjectKey,
 		PayloadSHA256:       row.Revision.PayloadSHA256,
@@ -727,27 +727,27 @@ func (s *Service) readTenantObservedPolicy(ctx context.Context, organization tra
 func (s *Service) observeProjectPolicy(c echo.Context) error {
 	var observation policy.Observation
 	if err := hubapi.DecodeAPIJSON(c, &observation); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	descriptor, err := workflowconfig.ResolveSharedPolicy(observation.Descriptor)
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.NativeInvalid(err.Error()))
+		return s.NativeAPIError(c, hubapi.NativeInvalid(err.Error()))
 	}
 	observation.Descriptor = descriptor
 	_, err = s.policyScope(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	credential, ok := c.Get("hub_api_credential").(hubapi.APICredential)
 	if !ok || credential.ID == "" {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	reporter := credential.Runner.RunnerID
 	if reporter == "" {
 		reporter = credential.ID
 	}
 	if err := s.observeTenantProjectPolicy(c.Request().Context(), hubscope.NativeRequestScope(c), credential, reporter, observation); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.NoContent(http.StatusNoContent)
 }
@@ -760,7 +760,7 @@ func (s *Service) observeTenantProjectPolicy(ctx context.Context, scope hubscope
 	if err != nil {
 		return err
 	}
-	projectSnapshot, err := s.readProjectMetadata(ctx, scope)
+	projectSnapshot, err := s.ReadProjectMetadata(ctx, scope)
 	if err != nil {
 		return err
 	}
@@ -775,7 +775,7 @@ func (s *Service) observeTenantProjectPolicy(ctx context.Context, scope hubscope
 			return err
 		}
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	revision, found, err := s.tenantProjectPolicyRevisionForDescriptor(ctx, scope.Organization, scope.Project, observation.Descriptor, content)
 	if err != nil {
 		return err
@@ -830,7 +830,7 @@ func (s *Service) observeTenantProjectPolicy(ctx context.Context, scope hubscope
 	}
 	apply := true
 	writeObservation := func(writer tenantstore.Writer) error {
-		if err := s.authorizeAccessScope(ctx, writer, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, writer, scope, true); err != nil {
 			return err
 		}
 		identity, err := writer.RunnerIdentityByCredential(ctx, credential.ID)
@@ -963,7 +963,7 @@ func (s *Service) prepareObservedPolicyLanding(ctx context.Context, scope hubsco
 	}
 	var landing eventstore.PolicyLanding
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		project, err := r.ProjectMetadata(ctx, scope.Project)
@@ -987,7 +987,7 @@ func (s *Service) prepareObservedPolicyLanding(ctx context.Context, scope hubsco
 		return eventstore.PolicyLanding{}, err
 	}
 	if landing.Native != nil {
-		frozen, err := eventstore.NewContent(s.runDetailStore()).VersionLanding(ctx, *landing.Native)
+		frozen, err := eventstore.NewContent(s.RunDetailStore()).VersionLanding(ctx, *landing.Native)
 		if err != nil {
 			return eventstore.PolicyLanding{}, err
 		}
@@ -1143,17 +1143,17 @@ func (s *Service) revokeProjectPolicy(c echo.Context) error {
 		ExpectedID string `json:"expected_policy_id"`
 	}
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	_, err := s.policyScope(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	credential, ok := c.Get("hub_api_credential").(hubapi.APICredential)
 	if !ok || credential.ID == "" {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
-	return s.nativeAPIError(c, &hubapi.NativeError{Code: "operation_retired", Message: "Repository configuration does not require execution approval; pause the runner or remove project access to stop work", Status: http.StatusGone, PublicMessage: true})
+	return s.NativeAPIError(c, &hubapi.NativeError{Code: "operation_retired", Message: "Repository configuration does not require execution approval; pause the runner or remove project access to stop work", Status: http.StatusGone, PublicMessage: true})
 }
 
 type preparedDefaultReviewPolicy struct {
@@ -1191,7 +1191,7 @@ func (s *Service) prepareDefaultReviewPolicy(ctx context.Context, scope hubscope
 		return preparedDefaultReviewPolicy{}, err
 	}
 	var rules tracker.ChangeReviewPolicy
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	if current.ReviewPolicyID != "" {
 		if current.OrganizationID != scope.Organization || current.ProjectID != scope.Project {
 			return preparedDefaultReviewPolicy{}, corestore.ErrTenantMismatch

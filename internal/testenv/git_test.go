@@ -51,3 +51,33 @@ func TestClearGitEnvironment(t *testing.T) {
 		})
 	}
 }
+
+func TestClearManagedGoCacheEnvironment(t *testing.T) {
+	tests := []struct {
+		key     string
+		removed bool
+	}{
+		{key: "DETENT_GO_BUILD_CACHE_NAMESPACE", removed: true},
+		{key: "DETENT_GO_PIN_SCRATCH_ROOT", removed: true},
+		{key: "DETENT_GO_PIN_SCRATCH", removed: true},
+		{key: "GOCACHEPROG", removed: true},
+		{key: "DETENT_TEST_KEEP_ENV"},
+	}
+	for _, tt := range tests {
+		t.Setenv(tt.key, "inherited value")
+	}
+	if err := ClearManagedGoCacheEnvironment(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range tests {
+		t.Run(tt.key, func(t *testing.T) {
+			value, present := os.LookupEnv(tt.key)
+			if present == tt.removed {
+				t.Fatalf("environment variable present = %t, want %t", present, !tt.removed)
+			}
+			if !tt.removed && value != "inherited value" {
+				t.Fatalf("preserved value = %q, want inherited value", value)
+			}
+		})
+	}
+}

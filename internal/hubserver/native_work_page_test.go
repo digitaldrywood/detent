@@ -141,7 +141,7 @@ func TestNativeWorkListLegacyTerminalHistory(t *testing.T) {
 	}
 	bundle := mergeCoreNeutralProjectSources(t, projectSources...).Write()
 	for _, fixture := range []nativeFixture{f, other} {
-		input := coreimport.CoreWorkItemImportSource{BundlePath: bundle, OrganizationID: fixture.project.OrganizationID, ProjectID: fixture.project.ID, Objects: fixture.service.runDetailStore()}
+		input := coreimport.CoreWorkItemImportSource{BundlePath: bundle, OrganizationID: fixture.project.OrganizationID, ProjectID: fixture.project.ID, Objects: fixture.service.RunDetailStore()}
 		if count, err := coreimport.ImportCoreWorkItems(t.Context(), fixture.service.database.postgres, input); err != nil || count != 2 {
 			t.Fatalf("historical closure import count=%d error=%v", count, err)
 		}
@@ -274,15 +274,15 @@ func TestNativeWorkListLegacyTerminalHistory(t *testing.T) {
 func updateNativeWorkPageFixtureIssue(t *testing.T, f nativeFixture, id tracker.NativeWorkItemID, update func(*tracker.NativeIssue)) tracker.NativeIssue {
 	t.Helper()
 	scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID}
-	row, version, err := f.service.readWorkItemRecord(t.Context(), scope, string(id))
+	row, version, err := f.service.ReadWorkItemRecord(t.Context(), scope, string(id))
 	if err != nil {
 		t.Fatal(err)
 	}
-	issue, err := f.service.hydrateCanonicalWorkItemRecord(t.Context(), row, version)
+	issue, err := f.service.HydrateCanonicalWorkItemRecord(t.Context(), row, version)
 	if err != nil {
 		t.Fatal(err)
 	}
-	project, err := f.service.readProjectRecord(t.Context(), scope)
+	project, err := f.service.ReadProjectRecord(t.Context(), scope)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,11 +290,11 @@ func updateNativeWorkPageFixtureIssue(t *testing.T, f nativeFixture, id tracker.
 	issue.Revision++
 	issue.UpdatedAt = f.service.config.Clock().UTC()
 	plan := hubrecords.WorkItemRecordPlan{Current: row, Project: project, Issue: issue, Fields: []string{"title", "labels", "assignees", "priority"}}
-	fields, err := f.service.prepareWorkItemFields(t.Context(), scope.Organization, plan)
+	fields, err := f.service.PrepareWorkItemFields(t.Context(), scope.Organization, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, err = eventstore.NewContent(f.service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: id, RecordID: string(id), Revision: int64(issue.Revision)}, historyTestJSON(t, issue))
+	version, err = eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: id, RecordID: string(id), Revision: int64(issue.Revision)}, historyTestJSON(t, issue))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -784,7 +784,7 @@ func TestNativeWorkClosedOrdering(t *testing.T) {
 		t.Fatalf("fixture authentication=%d %v", status, err)
 	}
 	scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}
-	project, err := f.service.readProjectRecord(t.Context(), scope)
+	project, err := f.service.ReadProjectRecord(t.Context(), scope)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -886,7 +886,7 @@ func importNativeWorkPageIssues(t *testing.T, f nativeFixture, issues []tracker.
 		base = recordBase[0]
 	}
 	appendNativeWorkPageIssues(t, source, f.project.ID, issues, histories, 0, base)
-	input := coreimport.CoreWorkItemImportSource{BundlePath: source.Write(), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Objects: f.service.runDetailStore()}
+	input := coreimport.CoreWorkItemImportSource{BundlePath: source.Write(), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Objects: f.service.RunDetailStore()}
 	if count, err := coreimport.ImportCoreWorkItems(t.Context(), f.service.database.postgres, input); err != nil || count != int64(len(issues)) {
 		t.Fatalf("historical page import count=%d error=%v", count, err)
 	}

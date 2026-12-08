@@ -30,7 +30,7 @@ func (s *Service) releaseFeed() *releasefeed.Service {
 	return releasefeed.New(releasefeed.Deps{
 		Builds: s.releaseNotes, Version: s.config.Version, Accounts: accounts, Organization: s.accessOrganization(), Now: s.config.Clock,
 		AppOrganization: s.appOrganizationID,
-		Error:           func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) },
+		Error:           func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) },
 	})
 }
 

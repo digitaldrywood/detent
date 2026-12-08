@@ -21,86 +21,86 @@ type Constructors struct {
 type Checks struct {
 	DirtyArtifacts func(*testing.T, runner.Execution) bool
 }
-type ownedExecution struct {
+type OwnedExecution struct {
 	Lifecycle
-	claim nativeClaim
+	Claim NativeClaim
 }
-type nativeClaim struct {
-	source   *NativeConnector
-	lease    tracker.NativeLease
-	recovery tracker.NativeRecovery
+type NativeClaim struct {
+	Source   *NativeConnector
+	Lease    tracker.NativeLease
+	Recovery tracker.NativeRecovery
 }
-type nativeCompletionState = checkpoint.State
+type NativeCompletionState = checkpoint.State
 
-func wrap(actual executioncontract.Execution, view executioncontract.ExecutionClaim) *ownedExecution {
-	return &ownedExecution{Lifecycle: actual.(Lifecycle), claim: nativeClaim{source: view.Source, lease: view.Lease, recovery: view.Recovery}}
+func Wrap(actual executioncontract.Execution, view executioncontract.ExecutionClaim) *OwnedExecution {
+	return &OwnedExecution{Lifecycle: actual.(Lifecycle), Claim: NativeClaim{Source: view.Source, Lease: view.Lease, Recovery: view.Recovery}}
 }
 func Underlying(execution runner.Execution) runner.Execution {
-	if owner, ok := execution.(*ownedExecution); ok {
+	if owner, ok := execution.(*OwnedExecution); ok {
 		return owner.Lifecycle
 	}
 	return execution
 }
-func (e *ownedExecution) Settled() bool {
+func (e *OwnedExecution) Settled() bool {
 	state := e.CompletionSnapshot()
 	return state.Settled
 }
-func sameCompletionLease(current, original tracker.NativeLease) bool {
+func SameCompletionLease(current, original tracker.NativeLease) bool {
 	return checkpoint.SameLease(current, original)
 }
-func replaceRecovery(t *testing.T, h *nativeChangeHub, execution runner.Execution, delivery *tracker.ReleaseDelivery, constructors Constructors) runner.Execution {
+func ReplaceRecovery(t *testing.T, h *NativeChangeHub, execution runner.Execution, delivery *tracker.ReleaseDelivery, constructors Constructors) runner.Execution {
 	t.Helper()
 	item := string(execution.Recovery().Lease.WorkItemID)
-	view, ok := h.scheduler.ExecutionClaim(item)
+	view, ok := h.Scheduler.ExecutionClaim(item)
 	if !ok {
 		t.Fatal("fixture lost its claim")
 	}
 	view.Recovery.Issue.ReleaseDelivery = delivery
-	saved, ok := schedulerFixtures.Load(h.scheduler)
+	saved, ok := SchedulerFixtures.Load(h.Scheduler)
 	if !ok {
 		t.Fatal("fixture lost scheduler configuration")
 	}
-	config := saved.(*schedulerFixture).config
-	replacementHost, err := newTestScheduler(h.scheduler.Transport(), config)
+	config := saved.(*SchedulerFixture).Config
+	replacementHost, err := NewTestScheduler(h.Scheduler.Transport(), config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.scheduler = replacementHost
-	view.Source = h.scheduler.ExecutionSource("local")
-	replacement := wrap(constructors.New(h.scheduler, view), view)
-	if err := h.scheduler.RegisterExecution(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor}, connector.Issue{ID: item}, view, replacement); err != nil {
+	h.Scheduler = replacementHost
+	view.Source = h.Scheduler.ExecutionSource("local")
+	replacement := Wrap(constructors.New(h.Scheduler, view), view)
+	if err := h.Scheduler.RegisterExecution(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.Descriptor}, connector.Issue{ID: item}, view, replacement); err != nil {
 		t.Fatal(err)
 	}
 	return replacement
 }
 
-var _ dispatch.Execution = (*ownedExecution)(nil)
-var _ interface{ CompletionState() json.RawMessage } = (*ownedExecution)(nil)
+var _ dispatch.Execution = (*OwnedExecution)(nil)
+var _ interface{ CompletionState() json.RawMessage } = (*OwnedExecution)(nil)
 
-func replaceSourceRecovery(t *testing.T, h *nativeChangeHub, original *ownedExecution, recovery tracker.NativeRecovery, factories Constructors) *ownedExecution {
+func ReplaceSourceRecovery(t *testing.T, h *NativeChangeHub, original *OwnedExecution, recovery tracker.NativeRecovery, factories Constructors) *OwnedExecution {
 	t.Helper()
-	item := string(original.claim.lease.WorkItemID)
-	view, ok := h.scheduler.ExecutionClaim(item)
+	item := string(original.Claim.Lease.WorkItemID)
+	view, ok := h.Scheduler.ExecutionClaim(item)
 	if !ok {
 		t.Fatal("fixture lost its claim")
 	}
 	view.Recovery = recovery
-	saved, ok := schedulerFixtures.Load(h.scheduler)
+	saved, ok := SchedulerFixtures.Load(h.Scheduler)
 	if !ok {
 		t.Fatal("fixture lost scheduler configuration")
 	}
-	replacementHost, err := newTestScheduler(h.scheduler.Transport(), saved.(*schedulerFixture).config)
+	replacementHost, err := NewTestScheduler(h.Scheduler.Transport(), saved.(*SchedulerFixture).Config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.scheduler = replacementHost
-	view.Source = h.scheduler.ExecutionSource("local")
-	actual, err := factories.Recovered(h.scheduler, t.Context(), view, original.CompletionSnapshot())
+	h.Scheduler = replacementHost
+	view.Source = h.Scheduler.ExecutionSource("local")
+	actual, err := factories.Recovered(h.Scheduler, t.Context(), view, original.CompletionSnapshot())
 	if err != nil {
 		t.Fatal(err)
 	}
-	replacement := wrap(actual, view)
-	if err := h.scheduler.RegisterExecution(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor}, connector.Issue{ID: item}, view, replacement); err != nil {
+	replacement := Wrap(actual, view)
+	if err := h.Scheduler.RegisterExecution(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.Descriptor}, connector.Issue{ID: item}, view, replacement); err != nil {
 		t.Fatal(err)
 	}
 	return replacement

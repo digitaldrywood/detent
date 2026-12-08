@@ -36,7 +36,7 @@ func TestHostedNativeRejectionMessages(t *testing.T) {
 			service := &Service{config: Config{Hosted: &hostedplans.HostedConfig{}, Logger: discardLogger()}}
 			response := httptest.NewRecorder()
 			c := echo.New().NewContext(httptest.NewRequest(http.MethodPost, "/", nil), response)
-			if err := service.nativeAPIError(c, nativeRejection(hubapi.NativeInvalid(test.message), test.category, test.field)); err != nil {
+			if err := service.NativeAPIError(c, nativeRejection(hubapi.NativeInvalid(test.message), test.category, test.field)); err != nil {
 				t.Fatal(err)
 			}
 			requireNativeStatus(t, response, http.StatusUnprocessableEntity)

@@ -28,7 +28,7 @@ func (s *Service) issueNotificationPreference(c echo.Context) error {
 		return s.hostedJSONError(c, http.StatusForbidden, "Use your own account to change notification preferences")
 	}
 	if s.config.AccessRepository == nil {
-		return s.nativeAPIError(c, errors.New("account repository unavailable"))
+		return s.NativeAPIError(c, errors.New("account repository unavailable"))
 	}
 	value := issueNotificationPreference{}
 	if c.Request().Method == http.MethodPut {
@@ -36,10 +36,10 @@ func (s *Service) issueNotificationPreference(c echo.Context) error {
 			Enabled *bool `json:"enabled"`
 		}
 		if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-			return s.invalidAPIRequest(c, err)
+			return s.InvalidAPIRequest(c, err)
 		}
 		if request.Enabled == nil {
-			return s.nativeAPIError(c, hubapi.NativePublicInvalid("An enabled preference is required"))
+			return s.NativeAPIError(c, hubapi.NativePublicInvalid("An enabled preference is required"))
 		}
 		value.Enabled = *request.Enabled
 		err = s.accessWrite(ctx, s.accessOrganization(), func(w tenantstore.Writer) error {
@@ -55,14 +55,14 @@ func (s *Service) issueNotificationPreference(c echo.Context) error {
 			return w.UpdateAccessMember(ctx, member)
 		})
 	} else {
-		err = s.accessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+		err = s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
 			member, err := authorizeIssueNotificationMember(ctx, r, credential)
 			value.Enabled = member.NotifyIssues
 			return err
 		})
 	}
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, value)
 }
@@ -98,19 +98,19 @@ func (s *Service) unsubscribeIssueEmail(c echo.Context) error {
 			Token string `json:"token"`
 		}
 		if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-			return s.invalidAPIRequest(c, err)
+			return s.InvalidAPIRequest(c, err)
 		}
 		token = request.Token
 	}
 	if !hubapi.ValidID(token, "unsub") {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	repository, ok := s.config.AccessRepository.(accountstore.NotificationRepository)
 	if !ok {
-		return s.nativeAPIError(c, errors.New("notification repository unavailable"))
+		return s.NativeAPIError(c, errors.New("notification repository unavailable"))
 	}
 	if err := repository.UnsubscribeNotification(c.Request().Context(), s.accessOrganization(), token); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if c.Request().Method == http.MethodPost {
 		return c.NoContent(http.StatusNoContent)

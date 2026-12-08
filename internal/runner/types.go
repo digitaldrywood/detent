@@ -17,10 +17,13 @@ import (
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/dispatchctl"
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/prompt"
+	"github.com/digitaldrywood/detent/internal/runner/runprogress"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
@@ -86,6 +89,8 @@ var (
 	ErrWorkspacePreparation            = errors.New("workspace preparation failed")
 	ErrWorkspaceBranchHeld             = errors.New("workspace branch held by worktree")
 	ErrAgentResumeUnsupported          = errors.New("agent backend does not support resume verification")
+	ErrAgentResumeUnavailable          = errors.New("agent resume session unavailable")
+	ErrReadOnlyUnsupported             = errors.New("backend cannot enforce read-only execution")
 	ErrDeliverableRecoveryExhausted    = errors.New("deliverable recovery exhausted")
 	ErrSubscriptionAuthRequired        = errors.New("ChatGPT subscription authentication is required")
 	ErrSecurityAuditToolUse            = errors.New("security audit attempted to use a tool")
@@ -123,93 +128,9 @@ type WorkspaceBranchHoldInspector interface {
 	InspectWorkspaceBranchHold(context.Context, connector.Issue) (WorkspaceBranchHold, error)
 }
 
-type DeliverableCommandError struct {
-	OperationClass string
-	Operation      string
-	Arguments      string
-	ItemID         string
-	Command        string
-	Status         string
-	ExitCode       *int
-	Message        string
-	Body           string
-	ApprovalDenied bool
-	TargetRef      *DeliverableTargetRefEvidence
-}
-
-type DeliverableTargetRefEvidence struct {
-	Remote                     string `json:"remote"`
-	Ref                        string `json:"ref"`
-	InitialRemoteHeadSHA       string `json:"initial_remote_head_sha,omitempty"`
-	PostCommandLocalHeadSHA    string `json:"post_command_local_head_sha,omitempty"`
-	PostCommandRemoteHeadSHA   string `json:"post_command_remote_head_sha,omitempty"`
-	FinalLocalHeadSHA          string `json:"final_local_head_sha,omitempty"`
-	FinalRemoteHeadSHA         string `json:"final_remote_head_sha,omitempty"`
-	InitialRemoteRefExists     bool   `json:"initial_remote_ref_exists"`
-	PostCommandRemoteRefExists bool   `json:"post_command_remote_ref_exists"`
-	FinalRemoteRefExists       bool   `json:"final_remote_ref_exists"`
-	InitialObserved            bool   `json:"initial_observed"`
-	PostCommandObserved        bool   `json:"post_command_observed"`
-	FinalObserved              bool   `json:"final_observed"`
-	AdvancedToLocalHead        bool   `json:"advanced_to_local_head"`
-	CheckError                 string `json:"check_error,omitempty"`
-}
-
-type DeliverableCommandEvidence struct {
-	ItemID         string                        `json:"item_id,omitempty"`
-	OperationClass string                        `json:"operation_class"`
-	Operation      string                        `json:"operation"`
-	Command        string                        `json:"command,omitempty"`
-	Status         string                        `json:"status,omitempty"`
-	ExitCode       *int                          `json:"exit_code,omitempty"`
-	Outcome        string                        `json:"outcome"`
-	ApprovalDenied bool                          `json:"approval_denied,omitempty"`
-	TargetRef      *DeliverableTargetRefEvidence `json:"target_ref,omitempty"`
-}
-
-func (e *DeliverableCommandError) Error() string {
-	if e == nil {
-		return "deliverable command failed: no error detail returned"
-	}
-	operation := strings.TrimSpace(e.Operation)
-	if operation == "" {
-		operation = "unknown"
-	}
-	parts := []string{"deliverable command failed (" + operation + ")"}
-	if status := strings.TrimSpace(e.Status); status != "" {
-		parts = append(parts, "status="+status)
-	}
-	if arguments := strings.TrimSpace(e.Arguments); arguments != "" && !strings.EqualFold(arguments, "null") {
-		parts = append(parts, "arguments="+arguments)
-	}
-	if e.ExitCode != nil {
-		parts = append(parts, fmt.Sprintf("exit_code=%d", *e.ExitCode))
-	}
-	if message := strings.TrimSpace(e.Message); message != "" && !strings.EqualFold(message, "null") {
-		parts = append(parts, "message="+message)
-	}
-	if body := strings.TrimSpace(e.Body); body != "" && !strings.EqualFold(body, "null") && body != strings.TrimSpace(e.Message) {
-		parts = append(parts, "response="+body)
-	}
-	if len(parts) == 1 {
-		parts = append(parts, "detail=no error detail returned")
-	}
-	return strings.Join(parts, ": ")
-}
-
-func (e *DeliverableCommandError) BackendErrorBody() string {
-	if e == nil {
-		return ""
-	}
-	return strings.TrimSpace(e.Body)
-}
-
-func (e *DeliverableCommandError) BackendErrorMessage() string {
-	if e == nil {
-		return ""
-	}
-	return strings.TrimSpace(e.Message)
-}
+type DeliverableCommandError = runprogress.DeliverableCommandError
+type DeliverableTargetRefEvidence = runprogress.DeliverableTargetRefEvidence
+type DeliverableCommandEvidence = runprogress.DeliverableCommandEvidence
 
 type DeliverableRecoveryError struct {
 	Branch string
@@ -349,17 +270,23 @@ type AgentResumeVerifier interface {
 	VerifyResume(context.Context, AgentProcessRequest, AgentResume) error
 }
 
-type AgentModelCatalogProvider interface {
-	ListModels(context.Context, AgentProcessRequest) ([]AgentModel, error)
-}
+type AgentModelCatalogProvider = agentselect.ModelCatalogProvider[AgentProcessRequest]
 
 type AgentBillingProvider interface {
 	BillingBasis(context.Context, AgentProcessRequest) (string, error)
 }
 
-type AgentDefaultModelProvider interface {
-	DefaultModel(context.Context, AgentProcessRequest) (string, error)
+type AgentAccountInfo struct {
+	Billing      string
+	AccountLabel string
+	AccountKnown bool
 }
+
+type AgentAccountProvider interface {
+	AccountInfo(context.Context, AgentProcessRequest) (AgentAccountInfo, error)
+}
+
+type AgentDefaultModelProvider = agentselect.DefaultModelProvider[AgentProcessRequest]
 
 type AgentProcessRequest struct {
 	Workspace   string
@@ -367,13 +294,7 @@ type AgentProcessRequest struct {
 	Environment procgroup.Environment
 }
 
-type AgentModel struct {
-	ID                        string
-	Model                     string
-	Default                   bool
-	Upgrade                   string
-	SupportedReasoningEfforts []string
-}
+type AgentModel = agentselect.AgentModel
 
 type AgentTurnRequest struct {
 	acknowledgeProcess  func(context.Context, procgroup.Identity, string) error
@@ -411,7 +332,7 @@ type AgentTurnRequest struct {
 	Environment             procgroup.Environment
 	MaxRSSBytes             uint64
 	RSSPollInterval         time.Duration
-	workerGitHub            workerGitHubPolicy
+	workerGitHub            workergithub.Policy
 	processRSS              func(context.Context, procgroup.Identity) (uint64, error)
 	reserveScratch          func(context.Context, string) error
 }
@@ -676,6 +597,9 @@ type RunRequest struct {
 	deliverableRecoveryBranch string
 	sessionTurnOffset         int
 	sessionTokenOffset        int64
+	sessionUsageTurn          int
+	sessionPriorTokens        TokenTotals
+	resumedThreadBaseline     *AgentTokenCounts
 	retainCheckpoint          bool
 	finalizeNativeWork        bool
 	reviewOnly                bool
@@ -731,10 +655,17 @@ type AdmissionDependency = prompt.AdmissionDependency
 
 type AgentOverrideRejectionHandler func([]AgentOverrideRejection) error
 
-type AgentOverrideRejection struct {
-	Field  string
-	Value  string
-	Reason string
+type AgentOverrideRejection = agentselect.AgentOverrideRejection
+
+type IssueConfigurationError = agentselect.IssueConfigurationError
+
+func (req RunRequest) selectionRequest() agentselect.SelectionRequest {
+	return agentselect.SelectionRequest{
+		Issue:       req.Issue,
+		Execution:   req.Execution,
+		Resume:      req.RetryMode == RetryModeResume,
+		ResumeState: req.ResumeState,
+	}
 }
 
 type RetryMode string
@@ -831,7 +762,6 @@ type RunResult struct {
 	BudgetRefusal              *BudgetRefusal
 	PullRequestUpdated         bool
 	PullRequestHeadPushed      bool
-	CITriggerLabelReapplied    bool
 	ForgeWriteCompleted        bool
 	DeliverableCommands        []DeliverableCommandEvidence
 	WorkspaceBranch            string
@@ -1078,14 +1008,27 @@ const (
 var (
 	ErrMissingAgentRoutes   = dispatchctl.ErrMissingAgentRoutes
 	ErrNoMatchingRoute      = dispatchctl.ErrNoMatchingRoute
+	CatalogErrorDiagnostic  = agentselect.CatalogErrorDiagnostic
 	NewStartupDispatchPacer = dispatchctl.NewStartupDispatchPacer
 	NewRouter               = dispatchctl.NewRouter
 	SpriteSocketPresent     = dispatchctl.SpriteSocketPresent
 	HoldSpriteTask          = dispatchctl.HoldSpriteTask
 	spriteSocketPresent     = dispatchctl.SpriteSocketPresent
 	holdSpriteTask          = dispatchctl.HoldSpriteTask
-	normalizeRole           = dispatchctl.NormalizeRole
 	issueFieldValue         = dispatchctl.IssueFieldValue
 	removePathWithRetry     = dispatchctl.RemovePathWithRetry
 	waitForPathRemovalRetry = dispatchctl.WaitForPathRemovalRetry
+
+	ErrWorkerGitHubSharedReserve       = workergithub.ErrSharedReserve
+	ErrWorkerGitHubRESTReserved        = workergithub.ErrRESTReserved
+	ErrWorkerGitHubBudgetMonitor       = workergithub.ErrBudgetMonitor
+	ErrWorkerGitHubTokenResolution     = workergithub.ErrTokenResolution
+	AsWorkerGitHubTokenResolutionError = workergithub.AsTokenResolutionError
+	AsWorkerGitHubBudgetMonitorError   = workergithub.AsBudgetMonitorError
+	PrepareSSHSource                   = workergithub.PrepareSSHSource
+)
+
+type (
+	WorkerGitHubTokenResolutionError = workergithub.TokenResolutionError
+	WorkerGitHubBudgetMonitorError   = workergithub.BudgetMonitorError
 )

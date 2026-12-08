@@ -797,7 +797,7 @@ func TestNativeDuplicateCandidateRecheck(t *testing.T) {
 			}
 			switch change {
 			case "archived candidate", "challenge disabled":
-				raw, err := f.service.createNativeIssueCommand(t.Context(), scope, request)
+				raw, err := f.service.CreateNativeIssueCommand(t.Context(), scope, request)
 				var challenge duplicateChallenge
 				if err != nil || json.Unmarshal(raw, &challenge) != nil || challenge.ChallengeToken != "" || len(challenge.PossibleDuplicates) != 0 {
 					t.Fatalf("challenge=%+v err=%v", challenge, err)
@@ -835,7 +835,7 @@ func TestNativeDuplicateCandidateRecheck(t *testing.T) {
 				}
 			}
 			ctx := context.WithValue(t.Context(), nativeDuplicateRecheckKey{}, true)
-			raw, err := f.service.createNativeIssueCommand(ctx, scope, request)
+			raw, err := f.service.CreateNativeIssueCommand(ctx, scope, request)
 			if change == "archived candidate" {
 				var conflict *hubapi.NativeError
 				if !errors.As(err, &conflict) || conflict.Code != "revision_conflict" {
@@ -844,7 +844,7 @@ func TestNativeDuplicateCandidateRecheck(t *testing.T) {
 				f.service.config.TenantRepository = repository.delegate
 				projectNativeItemPages(t, f.service, f.project.OrganizationID)
 				f.service.config.TenantRepository = repository
-				raw, err = f.service.createNativeIssueCommand(ctx, scope, request)
+				raw, err = f.service.CreateNativeIssueCommand(ctx, scope, request)
 			}
 			var challenge duplicateChallenge
 			if err != nil || json.Unmarshal(raw, &challenge) != nil || challenge.ChallengeToken != "" || len(challenge.PossibleDuplicates) != 0 {

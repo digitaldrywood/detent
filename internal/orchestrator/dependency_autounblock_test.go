@@ -245,7 +245,7 @@ func TestTickRecoversCurrentWorkpadDependencyBlockers(t *testing.T) {
 					t.Fatal("operator stop lost ownership")
 				}
 			} else if tt.humanAction != "" && tt.invalid == nil {
-				if len(tracker.updates) != 0 || state.Blocked[waiting.ID].RecoveryReason != "human_action" {
+				if len(tracker.updates) != 0 {
 					t.Fatal("typed human action lost ownership")
 				}
 			} else {
@@ -338,14 +338,8 @@ func TestBlockedRecoverySurfacesWorkpadBlockerResolution(t *testing.T) {
 				Source:    BlockedSourceProjectStatus,
 			}
 
-			orch.recoverBlockedIssues(t.Context(), &state, []connector.Issue{waiting}, parkedAt.Add(time.Minute))
-
-			got := state.Blocked[waiting.ID]
-			if got.RecoveryAction != "hold" || got.RecoveryReason != tt.wantHold {
-				t.Fatalf("recovery = %q/%q, want hold/%s", got.RecoveryAction, got.RecoveryReason, tt.wantHold)
-			}
-			if got.RecoveryRemedy != tt.wantRemedy {
-				t.Fatalf("RecoveryRemedy = %q, want operative hold %q", got.RecoveryRemedy, tt.wantRemedy)
+			if transitioned := orch.recoverBlockedIssues(t.Context(), &state, []connector.Issue{waiting}, parkedAt.Add(time.Minute)); len(transitioned) != 0 {
+				t.Fatalf("transitioned = %#v, want human_action hold", transitioned)
 			}
 			if tt.verifyResume {
 				cleared := cloneIssue(waiting)

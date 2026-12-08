@@ -42,12 +42,12 @@ func hostedFleetRunnerView(runner runnerauth.Runner, version string, visible map
 		HostUsed: runner.HostUsed, CapacityLimit: runner.CapacityLimit, ReportedCapacity: runner.ReportedCapacity,
 		ProviderCapacity: runner.ProviderCapacity, LastHeartbeatAt: runner.LastHeartbeatAt, Leases: []HostedFleetLease{},
 		IsolationTier: runner.IsolationTier, BackendIsolation: make(map[string][]string, len(runner.BackendIsolation)), Availability: runner.Availability,
-		Problems: runner.Problems, ConnectionHealth: runner.ConnectionHealth,
+		Problems: runner.Problems, ConnectionHealth: runner.ConnectionHealth, CheckOnly: runner.IsCheckWorker(),
 	}
 	for backend, tiers := range runner.BackendIsolation {
 		view.BackendIsolation[backend] = append([]string{}, tiers...)
 	}
-	if view.ProviderCapacity == nil {
+	if view.CheckOnly || view.ProviderCapacity == nil {
 		view.ProviderCapacity = []providercapacity.View{}
 	}
 	if len(runner.Problems) > 0 && !slices.ContainsFunc(runner.Problems, func(problem runnerauth.Problem) bool { return problem.ProjectID == "" }) {

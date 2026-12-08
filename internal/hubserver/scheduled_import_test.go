@@ -99,7 +99,7 @@ func TestScheduledGitHubImportAdmission(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			scope, err := f.service.gitHubIntegrationScope(t.Context(), organization, projectID)
+			scope, err := f.service.githubImportService().IntegrationScope(t.Context(), organization, projectID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -160,7 +160,7 @@ func TestScheduledGitHubImportAdmission(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						issue, err := f.service.importGitHubSnapshotRecord(t.Context(), scope, key, tracker.GitHubIssuePreview{
+						issue, err := f.service.githubImportService().ImportSnapshotRecord(t.Context(), scope, key, tracker.GitHubIssuePreview{
 							URL: snapshot.URL, Number: sourceNumber, ID: snapshot.Provenance.ExternalID,
 						}, snapshot, "Triage", labels)
 						if err != nil {
@@ -208,7 +208,7 @@ func TestScheduledGitHubImportAdmission(t *testing.T) {
 					if err != nil || contract.Evaluate(hubrecords.NativeContractIssue(issue)).Satisfied() {
 						t.Fatalf("untrusted contract became eligible: %v", err)
 					}
-					project, err := f.service.readProjectRecord(t.Context(), scope)
+					project, err := f.service.ReadProjectRecord(t.Context(), scope)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -242,7 +242,7 @@ func TestScheduledGitHubImportAdmission(t *testing.T) {
 					}); err != nil {
 						t.Fatal(err)
 					}
-					event, err := eventstore.NewContent(f.service.runDetailStore()).Event(t.Context(), imported)
+					event, err := eventstore.NewContent(f.service.RunDetailStore()).Event(t.Context(), imported)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -289,7 +289,7 @@ func TestScheduledGitHubImportAdmission(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					_, err = f.service.importGitHubSnapshotRecord(t.Context(), scope, fmt.Sprintf("%d-repeat", number), tracker.GitHubIssuePreview{
+					_, err = f.service.githubImportService().ImportSnapshotRecord(t.Context(), scope, fmt.Sprintf("%d-repeat", number), tracker.GitHubIssuePreview{
 						URL: snapshot.URL, Number: sourceNumber, ID: snapshot.Provenance.ExternalID,
 					}, snapshot, "Triage", []string{"different-label"})
 					var conflict *hubapi.NativeError
@@ -339,11 +339,11 @@ func TestScheduledGitHubImportAdmission(t *testing.T) {
 func seedScheduledImportOccurrenceState(t *testing.T, f nativeFixture, scope hubscope.NativeScope, issue tracker.NativeIssue, state string) tracker.NativeIssue {
 	t.Helper()
 	ctx := t.Context()
-	current, previous, err := f.service.readWorkItemRecord(ctx, scope, string(issue.WorkItemID))
+	current, previous, err := f.service.ReadWorkItemRecord(ctx, scope, string(issue.WorkItemID))
 	if err != nil {
 		t.Fatal(err)
 	}
-	issue, err = f.service.hydrateCanonicalWorkItemRecord(ctx, current, previous)
+	issue, err = f.service.HydrateCanonicalWorkItemRecord(ctx, current, previous)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +353,7 @@ func seedScheduledImportOccurrenceState(t *testing.T, f nativeFixture, scope hub
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, err := eventstore.NewContent(f.service.runDetailStore()).PrepareCollaborationVersion(ctx, eventstore.CollaborationVersion{
+	version, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(ctx, eventstore.CollaborationVersion{
 		OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: int64(issue.Revision),
 	}, raw)
 	if err != nil {

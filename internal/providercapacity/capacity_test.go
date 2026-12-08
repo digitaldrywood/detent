@@ -51,6 +51,9 @@ func TestReportValidation(t *testing.T) {
 		{"provider", func(r *Report) { r.Provider = "account@example.com" }},
 		{"backend", func(r *Report) { r.Backend = "two words" }},
 		{"account", func(r *Report) { r.AccountAlias = "email@example.com" }},
+		{"account label too long", func(r *Report) { r.AccountLabel = strings.Repeat("a", 129) }},
+		{"account label with newline", func(r *Report) { r.AccountLabel = "user@example.com\n" }},
+		{"account label with leading space", func(r *Report) { r.AccountLabel = " user@example.com" }},
 		{"shared account", func(r *Report) { r.SharedAccountAlias = strings.Repeat("a", 65) }},
 		{"negative concurrency", func(r *Report) { r.MaxConcurrent = -1 }},
 		{"oversized concurrency", func(r *Report) { r.MaxConcurrent = 10001 }},
@@ -229,17 +232,25 @@ func TestProviderCompatibility(t *testing.T) {
 	t.Parallel()
 	r := testReport()
 	for _, test := range []struct {
+		name             string
+		report           Report
 		requirement      Requirement
 		valid, supported bool
 	}{
-		{Requirement{Role: "code", Backend: "codex", Model: "sol"}, true, true},
-		{Requirement{Role: "plan", Backend: "codex", Model: "astra"}, true, false},
-		{Requirement{Role: "code", Backend: "claude", Model: "sol"}, true, false},
-		{Requirement{Role: "code", Backend: "codex", Model: ""}, false, false},
+		{"listed model on same backend", r, Requirement{Role: "code", Backend: "codex", Model: "sol"}, true, true},
+		{"unlisted model on same backend", r, Requirement{Role: "plan", Backend: "codex", Model: "astra"}, true, true},
+		{"non-catalog stage model on antigravity report", Report{Provider: "antigravity", Backend: "antigravity", AccountAlias: "work", Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: r.ObservedAt}, Requirement{Role: "code", Backend: "antigravity", Model: "gemini-4-neon-medium"}, true, true},
+		{"non-catalog stage model on claude report", Report{Provider: "anthropic", Backend: "claude", AccountAlias: "work", Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: r.ObservedAt}, Requirement{Role: "plan", Backend: "claude", Model: "claude-fable-5-2"}, true, true},
+		{"different backend", r, Requirement{Role: "code", Backend: "claude", Model: "sol"}, true, false},
+		{"empty requirement backend", r, Requirement{Role: "code", Backend: "", Model: "sol"}, false, false},
+		{"empty report backend", Report{}, Requirement{Role: "code", Backend: "", Model: "sol"}, false, false},
+		{"empty requirement model fails validation", r, Requirement{Role: "code", Backend: "codex", Model: ""}, false, true},
 	} {
-		if (test.requirement.Validate() == nil) != test.valid || r.Supports(test.requirement) != test.supported {
-			t.Fatalf("invalid compatibility: %+v", test)
-		}
+		t.Run(test.name, func(t *testing.T) {
+			if (test.requirement.Validate() == nil) != test.valid || test.report.Supports(test.requirement) != test.supported {
+				t.Fatalf("invalid compatibility: %+v", test)
+			}
+		})
 	}
 	if r.Pool() != "openai/shared/team" {
 		t.Fatal(r.Pool())
@@ -294,6 +305,7 @@ func TestReportBilling(t *testing.T) {
 		t.Run(billing, func(t *testing.T) {
 			report := testReport()
 			report.Billing = billing
+			report.AccountLabel = "operator@example.com"
 			if err := Validate([]Report{report}); err != nil {
 				t.Fatal(err)
 			}

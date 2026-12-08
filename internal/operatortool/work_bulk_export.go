@@ -27,7 +27,9 @@ func (e *WorkBulkExportItemError) Unwrap() error { return e.Err }
 
 type WorkBulkExportItem struct {
 	tracker.NativeIssue
-	Comments []tracker.NativeComment `json:"comments"`
+	Comments           []tracker.NativeComment `json:"comments"`
+	CommentsTruncated  bool                    `json:"comments_truncated,omitempty"`
+	CommentsNextCursor string                  `json:"comments_next_cursor,omitempty"`
 }
 
 type WorkBulkExportPage struct {

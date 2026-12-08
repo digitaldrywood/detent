@@ -877,7 +877,7 @@ func TestNativeFirstRunEventAfterClaimRenewAndWorkflow(t *testing.T) {
 			base := projectPath + "/" + string(project.ID)
 			now := service.config.Clock().UTC().Truncate(time.Microsecond)
 			expires := now.Add(time.Hour)
-			policy, err := eventstore.NewContent(service.runDetailStore()).PrepareProjectPolicy(t.Context(), organization.ID, hubTestPolicy())
+			policy, err := eventstore.NewContent(service.RunDetailStore()).PrepareProjectPolicy(t.Context(), organization.ID, hubTestPolicy())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -946,7 +946,7 @@ func TestNativeFirstRunEventAfterClaimRenewAndWorkflow(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						version, err := eventstore.NewContent(service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization.ID, ProjectID: project.ID, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: int64(issue.Revision)}, raw)
+						version, err := eventstore.NewContent(service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization.ID, ProjectID: project.ID, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: int64(issue.Revision)}, raw)
 						if err != nil {
 							t.Fatal(err)
 						}

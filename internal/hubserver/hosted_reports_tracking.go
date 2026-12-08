@@ -35,7 +35,7 @@ func (s *Service) reportsTrackingIssues(ctx context.Context, scope hubscope.Nati
 	}
 	tracking := map[string]corestore.DoctorProposalIdentityResult{}
 	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		keys := make([]string, 0, len(fingerprints))
@@ -97,7 +97,7 @@ func (s *Service) populatePostgresReportTracking(ctx context.Context, credential
 				if !slices.Contains(projects, string(attempt.ProjectID)) {
 					return hubapi.NativeNotFound()
 				}
-				if err := s.authorizeAccessScope(ctx, r, hubscope.NativeScope{Organization: organization, Project: attempt.ProjectID, Credential: credential}, false); err != nil {
+				if err := s.AuthorizeAccessScope(ctx, r, hubscope.NativeScope{Organization: organization, Project: attempt.ProjectID, Credential: credential}, false); err != nil {
 					return err
 				}
 				authorized[attempt.ProjectID] = true
@@ -130,7 +130,7 @@ func (s *Service) populatePostgresReportTracking(ctx context.Context, credential
 	if err != nil {
 		return false, fmt.Errorf("read tracking failure events: %w", err)
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	values, readErrors := readDiagnosticObjects(events, func(event eventstore.Event) (tracker.CollaborationEvent, error) {
 		if event.ID == "" {
 			return tracker.CollaborationEvent{}, artifact.ErrMissing

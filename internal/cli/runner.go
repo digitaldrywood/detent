@@ -25,6 +25,7 @@ import (
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/gobudget"
 	"github.com/digitaldrywood/detent/internal/gotestreceipt"
 	"github.com/digitaldrywood/detent/internal/hub"
@@ -38,6 +39,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/projectcolor"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	runnerpkg "github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
@@ -137,6 +139,7 @@ func withRunnerFactoryWithProjectTokens(
 		providerUsage = usage[0]
 	}
 	var hostCache atomic.Pointer[toolcache.Report]
+	activeCheckouts := remotecheck.NewActiveTracker()
 	return func(cfg globalconfig.Project) (*project.Project, error) {
 		projectSessionStore := sessionStore
 		var native *api.NativeClient
@@ -205,7 +208,7 @@ func withRunnerFactoryWithProjectTokens(
 			}); ok {
 				identity = reporter.CommitIdentity()
 			}
-			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, projectGoTestReceipts(deps.Scheduling, cfg.ID, deps.Logger), isolationPolicy)
+			run, err = buildRunnerWithIdentity(ctx, workflow, cfg.ID, cfg.Workdir, cfg.EffectiveMemory(), hostGoBudget(cfg.GlobalCPU.GoBuildBudget, cfg.GlobalJobSlots), projectSessionStore, deps.Logger, projectServiceConnection, identity, buildCache, providerUsage, projectGoTestReceipts(deps.Scheduling, cfg.ID, deps.Logger), projectRemoteCheckClient(deps.Scheduling, cfg.ID, isolationPolicy), isolationPolicy)
 			if local, ok := run.(*sshRunner); ok {
 				local.artifacts = artifacts
 			}
@@ -252,6 +255,9 @@ func withRunnerFactoryWithProjectTokens(
 				return tokenSource(ctx, cfg, credentialConfig)
 			}
 		}
+		if projectDeps.CheckWorkerLoop == nil {
+			projectDeps.CheckWorkerLoop, projectDeps.CheckWorkerBeginDrain = projectCheckWorkerLoop(deps.Scheduling, cfg.ID, workflow.Config.Tracker.Repository, cfg.Workdir, gate.Effective(workflow.Config.Gate).Run, isolationPolicy, activeCheckouts, deps.Logger)
+		}
 
 		if load != nil {
 			return load(projectDeps)
@@ -280,7 +286,7 @@ func buildRunner(
 	serviceConnection serviceapi.Connection,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (orchestrator.Runner, error) {
-	return buildRunnerWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, goBudget, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, nil, nil, gotestreceipt.Config{}, isolationPolicies...)
+	return buildRunnerWithIdentity(context.Background(), workflow, projectID, projectWorkdir, memory, goBudget, sessionStore, logger, serviceConnection, workspace.CommitIdentity{}, nil, nil, gotestreceipt.Config{}, nil, isolationPolicies...)
 }
 
 func buildRunnerWithIdentity(
@@ -297,6 +303,7 @@ func buildRunnerWithIdentity(
 	buildCache *toolcache.Managed,
 	providerUsage *runnerpkg.ProviderUsage,
 	goTestReceipts gotestreceipt.Config,
+	remoteCheckClient remotecheck.Client,
 	isolationPolicies ...func() (isolation.Policy, error),
 ) (orchestrator.Runner, error) {
 	deps, err := buildRunnerDependenciesWithIdentity(ctx, workflow, projectID, projectWorkdir, memory, sessionStore, logger, serviceConnection, commitIdentity, isolationPolicies...)
@@ -307,6 +314,7 @@ func buildRunnerWithIdentity(
 	deps.BuildCache = buildCache
 	deps.ProviderUsage = providerUsage
 	deps.GoTestReceipts = goTestReceipts
+	deps.RemoteCheckClient = remoteCheckClient
 	run, err := runnerpkg.NewRunner(deps)
 	if err != nil {
 		return nil, fmt.Errorf("create runner: %w", err)
@@ -324,6 +332,135 @@ func projectGoTestReceipts(scheduling any, projectID string, logger *slog.Logger
 		return gotestreceipt.Config{}
 	}
 	return goTestReceiptConfig(source.GoTestReceipts(projectID), projectID, logger)
+}
+
+func allowsNativeTrustedRemoteChecks(scheduling any, isolationPolicy func() (isolation.Policy, error)) bool {
+	if isolationPolicy != nil {
+		if policy, err := isolationPolicy(); err == nil {
+			return policy.Tier == isolation.NativeTrusted
+		}
+	}
+	if tiered, ok := scheduling.(interface{ IsolationTier() string }); ok {
+		return strings.TrimSpace(tiered.IsolationTier()) == isolation.NativeTrusted
+	}
+	return false
+}
+
+func projectRemoteCheckClient(scheduling any, projectID string, isolationPolicy func() (isolation.Policy, error)) remotecheck.Client {
+	if strings.TrimSpace(os.Getenv("DETENT_CHECK_WORKER")) == "1" {
+		return nil
+	}
+	if strings.TrimSpace(os.Getenv("DETENT_REMOTE_CHECKS")) != "1" {
+		return nil
+	}
+	if !allowsNativeTrustedRemoteChecks(scheduling, isolationPolicy) {
+		return nil
+	}
+	source, ok := scheduling.(interface {
+		RemoteCheckClient(string) remotecheck.Client
+	})
+	if !ok {
+		return nil
+	}
+	return source.RemoteCheckClient(projectID)
+}
+
+func projectCheckWorkerLoop(scheduling any, projectID, repository, projectWorkdir, approvedGateCommand string, isolationPolicy func() (isolation.Policy, error), activeCheckouts *remotecheck.ActiveTracker, logger *slog.Logger) (func(context.Context) error, func()) {
+	if strings.TrimSpace(os.Getenv("DETENT_CHECK_WORKER")) != "1" {
+		return nil, nil
+	}
+	approvedGateCommand = strings.TrimSpace(approvedGateCommand)
+	if approvedGateCommand == "" {
+		return nil, nil
+	}
+	if !allowsNativeTrustedRemoteChecks(scheduling, isolationPolicy) {
+		if logger != nil {
+			logger.Warn("refusing remote check-worker loop outside native-trusted isolation tier", "project_id", projectID)
+		}
+		return nil, nil
+	}
+	source, ok := scheduling.(interface {
+		RemoteCheckClient(string) remotecheck.Client
+	})
+	if !ok {
+		return nil, nil
+	}
+	client := source.RemoteCheckClient(projectID)
+	if client == nil {
+		return nil, nil
+	}
+	remoteURL := remoteCheckRepoURL(repository)
+	if remoteURL == "" {
+		return nil, nil
+	}
+	runnerID := ""
+	if ident, ok := scheduling.(interface{ RunnerID() string }); ok {
+		runnerID = strings.TrimSpace(ident.RunnerID())
+	}
+	baseRoot := strings.TrimSpace(projectWorkdir)
+	if baseRoot == "" {
+		return nil, nil
+	}
+	checkRoot := filepath.Join(baseRoot, ".detent", "remote-check")
+	if err := os.MkdirAll(checkRoot, 0o700); err != nil {
+		if logger != nil {
+			logger.Warn("failed to prepare private remote check root", "project_id", projectID, "error", err)
+		}
+		return nil, nil
+	}
+	workspaceRoot := filepath.Dir(filepath.Clean(baseRoot))
+	checkout := &remotecheck.WarmCheckout{
+		Dir:            filepath.Join(checkRoot, "checkout", projectID),
+		RemoteURL:      remoteURL,
+		CacheBaseDir:   filepath.Join(checkRoot, "cache", projectID),
+		WorkspaceRoot:  workspaceRoot,
+		SharedCacheDir: sharedRunnerCacheDir(workspaceRoot),
+		Active:         activeCheckouts,
+		GoMemLimit:     strings.TrimSpace(os.Getenv("DETENT_CHECK_GOMEMLIMIT")),
+		GoGC:           "30",
+	}
+	worker := &remotecheck.Worker{
+		Client:          client,
+		Checkout:        checkout,
+		RunnerID:        runnerID,
+		Capabilities:    []string{"gate", "sprite"},
+		AllowedCommands: []string{approvedGateCommand},
+	}
+	return func(ctx context.Context) error {
+		if logger != nil {
+			logger.Info("starting remote check-worker loop", "project_id", projectID, "checkout_dir", checkout.Dir)
+		}
+		return worker.RunLoop(ctx, 2*time.Second)
+	}, worker.BeginDrain
+}
+
+func sharedRunnerCacheDir(workspaceRoot string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(workspaceRoot))
+	if cleaned == "" || cleaned == "." || cleaned == string(filepath.Separator) {
+		return ""
+	}
+	if filepath.Base(cleaned) != "work" {
+		return ""
+	}
+	parent := filepath.Dir(cleaned)
+	if parent == "" || parent == "." || parent == string(filepath.Separator) || parent == cleaned {
+		return ""
+	}
+	return filepath.Join(parent, "cache")
+}
+
+func remoteCheckRepoURL(repository string) string {
+	trimmed := strings.TrimSpace(repository)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "https://") || strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "git@") {
+		return trimmed
+	}
+	if strings.Count(trimmed, "/") == 1 && !strings.ContainsAny(trimmed, " \t\r\n") {
+		return "https://github.com/" + trimmed + ".git"
+	}
+	return ""
 }
 
 func goTestReceiptConfig(store gotestreceipt.Store, projectID string, logger *slog.Logger) gotestreceipt.Config {

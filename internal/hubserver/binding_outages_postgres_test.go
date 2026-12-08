@@ -23,9 +23,13 @@ func TestPostgresBillingBindingLookupOutages(t *testing.T) {
 			{"unbound", corestore.ErrNotFound, http.StatusConflict},
 		} {
 			t.Run(org+"/"+test.name, func(t *testing.T) {
-				service.database.billingRepository = runnerGrantOutageRepository{Repository: repository, err: test.err}
-				defer func() { service.database.billingRepository = repository }()
-				response := f.request(t, org, "/internal/v1/billing/events", `{"event_id":"evt_example","event_type":"invoice.paid","customer_id":"cus_`+org+`"}`, nil)
+				db := cloneDatabase(service.database)
+				db.billingRepository = runnerGrantOutageRepository{Repository: repository, err: test.err}
+				wrapped := cloneServiceWithConfig(t, service, nil)
+				wrapped.database = db
+				wrappedFixture := f
+				wrappedFixture.services = map[string]*Service{org: wrapped}
+				response := wrappedFixture.request(t, org, "/internal/v1/billing/events", `{"event_id":"evt_example","event_type":"invoice.paid","customer_id":"cus_`+org+`"}`, nil)
 				requireEntryAuthResponse(t, response.Code, response.Body.String(), test.want)
 			})
 		}

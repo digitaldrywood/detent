@@ -7,27 +7,58 @@ import { Menu, MenuTrigger, MenuPopup, MenuItem } from "../../components/ui/menu
 import type { FleetRunner } from "../../contracts/account.ts";
 import { RunnerStatusDot } from "../../components/RunnerStatusDot.tsx";
 import type { RunnerProject } from "./RunnerDetailPage.tsx";
-import { runnerReason, runnerUpdateFailed } from "./runnerPresentation.ts";
+import { RUNNER_LIST_ROW_GRID_CLASSNAME, runnerReason, runnerUpdateFailed, spriteBadgeDotTone, spriteMemberNeedsAttention, spriteStatusBadge, type SpritePoolMember } from "./runnerPresentation.ts";
 import { RunnerCapacity } from "./RunnerCapacity.tsx";
 import { formatRelativeTime } from "./format.ts";
 
-export function HostCard({ runner, now, projects = [], onOpen, onRemove }: {
+export function HostCard({ runner, now, projects = [], spriteMember, onOpen, onRemove }: {
   readonly runner: FleetRunner;
   readonly now?: number;
   readonly projects?: readonly RunnerProject[];
+  readonly spriteMember?: SpritePoolMember;
   readonly onOpen: () => void;
   readonly onRemove?: () => void;
 }): React.ReactElement {
   const reason = runnerReason(runner);
   const version = runner.has_heartbeat === false ? undefined : runner.version?.trim();
+  const isSprite = Boolean(runner.sprite || spriteMember);
+  const spriteBadge = isSprite ? spriteStatusBadge(runner, spriteMember) : null;
+  const runnerHasWarning =
+    runner.state === "draining" ||
+    runner.state === "failed" ||
+    runner.state === "paused" ||
+    runner.health === "failed" ||
+    runner.health === "needs_attention" ||
+    Boolean(runner.claim_refusal_reason) ||
+    Boolean(runner.problems?.length) ||
+    runnerUpdateFailed(runner);
+  const spriteDot = spriteBadge && (
+    (spriteMember && spriteMemberNeedsAttention(spriteMember)) ||
+    spriteBadge.label === "Needs attention" ||
+    spriteBadge.label === "Awaiting login" ||
+    spriteBadge.variant === "error" ||
+    !runnerHasWarning
+  )
+    ? { label: spriteBadge.label, tone: spriteBadgeDotTone(spriteBadge.variant) }
+    : undefined;
+  const allocatedProject = spriteMember?.allocation_project_id
+    ? projects.find((project) => project.id === spriteMember.allocation_project_id) ?? { id: spriteMember.allocation_project_id, name: "Unavailable project" }
+    : null;
   const runnerProjects = runner.routing?.scope === "organization" ? projects
     : runner.routing?.project_ids.map((id) => projects.find((project) => project.id === id) ?? { id, name: "Unavailable project" }) ?? [];
-  const projectNames = runner.routing?.scope === "organization" ? "All projects" : runner.routing?.project_ids.map((id) => projects.find((project) => project.id === id)?.name ?? "Unavailable project").join(", ") || "No projects reported";
-  return <article id={`runner-${runner.id}`} data-testid="host-card" className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 @[48rem]/runner-list:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_7rem] @[48rem]/runner-list:gap-4">
+  const projectNames = runner.routing?.scope === "organization"
+    ? "All projects"
+    : runner.routing?.project_ids.map((id) => projects.find((project) => project.id === id)?.name ?? "Unavailable project").join(", ")
+      || allocatedProject?.name
+      || (isSprite ? "Organization pool" : "No projects reported");
+  return <article id={`runner-${runner.id}`} data-testid="host-card" className={RUNNER_LIST_ROW_GRID_CLASSNAME}>
     <div className="flex min-w-0 items-start gap-2.5">
-      <RunnerStatusDot runner={runner} className="mt-1.5" />
+      <RunnerStatusDot runner={runner} status={spriteDot} className="mt-1.5" />
       <div className="min-w-0 space-y-1">
-        <h3 className="truncate text-sm font-medium" title={runner.display_name}>{runner.display_name}</h3>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <h3 className="truncate text-sm font-medium" title={runner.display_name}>{runner.display_name}</h3>
+          {spriteBadge ? <Badge variant={spriteBadge.variant} size="sm">{spriteBadge.label}</Badge> : null}
+        </div>
         {reason ? <p className="truncate text-xs text-muted-foreground" title={reason}>{reason}</p> : null}
       </div>
     </div>
@@ -39,12 +70,13 @@ export function HostCard({ runner, now, projects = [], onOpen, onRemove }: {
       <RunnerCapacity runner={runner} />
     </div>
     <div className="col-start-1 min-w-0 space-y-1 break-words text-xs text-muted-foreground @[48rem]/runner-list:col-auto">
+      {allocatedProject ? <p className="font-medium text-foreground">Allocated to {allocatedProject.name}</p> : null}
       {runnerProjects.map((project) => {
         const capacity = runner.capacity_configuration?.projects?.[project.id];
         const maximum = runner.routing?.project_capacity_limits?.[project.id];
         return <p key={project.id}>{project.name}: {capacity?.used ?? "Unknown"} in use · maximum {maximum ?? "inherited"}{capacity ? ` · effective ${capacity.effective ?? "unknown"}` : ""}</p>;
       })}
-      {runnerProjects.length === 0 ? <p>{projectNames}</p> : null}
+      {runnerProjects.length === 0 && (!allocatedProject || runner.routing?.scope === "organization") ? <p>{projectNames}</p> : null}
     </div>
     <div className="col-start-2 row-start-1 flex items-center justify-end gap-1 @[48rem]/runner-list:col-auto @[48rem]/runner-list:row-auto">
       <Button size="xs" variant="outline" aria-label={`Manage ${runner.display_name}`} onClick={onOpen}>Manage</Button>

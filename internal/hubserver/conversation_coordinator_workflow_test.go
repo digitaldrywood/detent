@@ -149,7 +149,7 @@ func coordinatorFixturePolicyObservation(ctx context.Context, s *Service, scope,
 	if !ok {
 		return hubapi.NativeNotFound()
 	}
-	row, err := eventstore.NewContent(s.runDetailStore()).PrepareProjectPolicy(ctx, tracker.OrganizationID(organization), observation.Descriptor)
+	row, err := eventstore.NewContent(s.RunDetailStore()).PrepareProjectPolicy(ctx, tracker.OrganizationID(organization), observation.Descriptor)
 	if err != nil {
 		return err
 	}

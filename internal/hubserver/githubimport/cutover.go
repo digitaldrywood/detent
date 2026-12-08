@@ -190,7 +190,7 @@ func (s *Service) cutoverRecordDependency(ctx context.Context, row projectstore.
 	if row.ProvenanceExternalID != "" {
 		return row.ProvenanceExternalID, nil
 	}
-	raw, err := eventstore.NewContent(s.deps.Details()).Receipt(ctx, row.Payload)
+	raw, err := eventstore.NewContent(s.deps.WorkItems.RunDetailStore()).Receipt(ctx, row.Payload)
 	if err != nil {
 		return "", err
 	}
@@ -209,7 +209,7 @@ func (s *Service) cutoverRecordDependency(ctx context.Context, row projectstore.
 
 func (s *Service) inspectCutoverRecords(ctx context.Context, _ hubscope.NativeScope, source cutoverSourceSnapshot, request CutoverRequest) (CutoverReceipt, []tracker.NativeIssue, [][]tracker.NativeWorkItemID, error) {
 	receipt := CutoverReceipt{Blockers: []string{}, HistoryLimitations: []string{}, CloseSource: request.CloseSource, Integration: integrationpage.Record(source.Project), Issues: len(source.Sources)}
-	workflow, err := s.deps.ProjectWorkflow(ctx, source.Project)
+	workflow, err := s.deps.Projects.ProjectRecordWorkflow(ctx, source.Project)
 	if err != nil {
 		return receipt, nil, nil, err
 	}
@@ -227,7 +227,7 @@ func (s *Service) inspectCutoverRecords(ctx context.Context, _ hubscope.NativeSc
 		states[state.Name] = state
 	}
 	for i, row := range source.Sources {
-		issue, err := s.deps.HydrateCanonical(ctx, row.Item, row.Version)
+		issue, err := s.deps.WorkItems.HydrateCanonicalWorkItemRecord(ctx, row.Item, row.Version)
 		if err != nil {
 			return receipt, nil, nil, err
 		}
@@ -306,14 +306,14 @@ func (s *Service) CutoverProjectRecordCommand(ctx context.Context, scope hubscop
 	if strings.TrimSpace(request.IdempotencyKey) == "" || len(request.IdempotencyKey) > 128 {
 		return nil, hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required")
 	}
-	if err := s.deps.RecheckMutation(ctx, scope); err != nil {
+	if err := s.deps.Auth.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return nil, err
 	}
 	hash, err := hubapi.CommandHash(request)
 	if err != nil {
 		return nil, err
 	}
-	if raw, found, err := s.deps.ReadReceipt(ctx, scope, options.OperationID, request.IdempotencyKey, hash); found || err != nil {
+	if raw, found, err := s.deps.Auth.AuthorizedChangeRecordReceipt(ctx, scope, options.OperationID, request.IdempotencyKey, hash); found || err != nil {
 		return raw, err
 	}
 	if err := hubrecords.ValidateNativeStates(request.States); err != nil {
@@ -339,10 +339,10 @@ func (s *Service) CutoverProjectRecordCommand(ctx context.Context, scope hubscop
 	now := s.deps.Now().UTC()
 	var snapshot cutoverSourceSnapshot
 	err = repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.deps.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
+		if err := s.deps.Auth.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
 			return err
 		}
-		if err := s.deps.RequireFeature(ctx, r, "github_integration", now); err != nil {
+		if err := s.deps.Plans.RequireFeature(ctx, r, "github_integration", now); err != nil {
 			return err
 		}
 		var err error
@@ -380,7 +380,7 @@ func (s *Service) CutoverProjectRecordCommand(ctx context.Context, scope hubscop
 		next.States = hubrecords.NativeTriageStates(request.States)
 		receipt.Applied = true
 		receipt.Integration = integrationpage.Record(next)
-		receipt.Integration.WorkflowMarkdown, err = s.deps.ProjectWorkflow(ctx, snapshot.Project)
+		receipt.Integration.WorkflowMarkdown, err = s.deps.Projects.ProjectRecordWorkflow(ctx, snapshot.Project)
 		if err != nil {
 			return nil, err
 		}
@@ -388,13 +388,13 @@ func (s *Service) CutoverProjectRecordCommand(ctx context.Context, scope hubscop
 		if err != nil {
 			return nil, err
 		}
-		stored, err = eventstore.NewContent(s.deps.Details()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, raw)
+		stored, err = eventstore.NewContent(s.deps.WorkItems.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, raw)
 		if err != nil {
 			return nil, err
 		}
 	}
-	return s.deps.Mutate(ctx, scope, options.OperationID, request.Mutation, request, receipt, func(w tenantstore.Writer) error {
-		if err := s.deps.RequireFeature(ctx, w, "github_integration", now); err != nil {
+	return s.deps.Auth.TenantReceiptMutation(ctx, scope, options.OperationID, request.Mutation, request, receipt, func(w tenantstore.Writer) error {
+		if err := s.deps.Plans.RequireFeature(ctx, w, "github_integration", now); err != nil {
 			return err
 		}
 		if err := w.LockRelationshipGraph(ctx); err != nil {
@@ -523,14 +523,14 @@ func (s *Service) prepareCutoverItems(ctx context.Context, scope hubscope.Native
 				}
 			}
 		}
-		if _, _, err := s.deps.ValidateWorkItemFiling(ctx, scope, hubrecords.WorkItemRecordPlan{Project: snapshot.Project, Issue: next}); err != nil {
+		if _, _, err := s.deps.WorkItems.ValidateWorkItemRecordFilingTenant(ctx, scope, hubrecords.WorkItemRecordPlan{Project: snapshot.Project, Issue: next}); err != nil {
 			return nil, err
 		}
 		raw, err := json.Marshal(next)
 		if err != nil {
 			return nil, err
 		}
-		version, err := eventstore.NewContent(s.deps.Details()).PrepareCollaborationVersion(ctx, eventstore.CollaborationVersion{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: next.WorkItemID, RecordID: string(next.WorkItemID), Revision: int64(next.Revision)}, raw)
+		version, err := eventstore.NewContent(s.deps.WorkItems.RunDetailStore()).PrepareCollaborationVersion(ctx, eventstore.CollaborationVersion{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: next.WorkItemID, RecordID: string(next.WorkItemID), Revision: int64(next.Revision)}, raw)
 		if err != nil {
 			return nil, err
 		}
@@ -539,7 +539,7 @@ func (s *Service) prepareCutoverItems(ctx context.Context, scope hubscope.Native
 		if err != nil {
 			return nil, err
 		}
-		event, err := eventstore.NewContent(s.deps.Details()).PrepareEvent(ctx, scope.Organization, eventRaw)
+		event, err := eventstore.NewContent(s.deps.WorkItems.RunDetailStore()).PrepareEvent(ctx, scope.Organization, eventRaw)
 		if err != nil {
 			return nil, err
 		}
@@ -576,7 +576,7 @@ func (s *Service) PrepareNativeSourceSummary(ctx context.Context, scope hubscope
 	if err != nil {
 		return projectstore.GitHubOutbound{}, err
 	}
-	payload, err := eventstore.NewContent(s.deps.Details()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, desired)
+	payload, err := eventstore.NewContent(s.deps.WorkItems.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, desired)
 	if err != nil {
 		return projectstore.GitHubOutbound{}, err
 	}
@@ -591,24 +591,24 @@ func (s *Service) ProjectNativeSummaryRecordCommand(ctx context.Context, scope h
 	if strings.TrimSpace(request.IdempotencyKey) == "" || len(request.IdempotencyKey) > 128 {
 		return nil, hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required")
 	}
-	if err := s.deps.RecheckMutation(ctx, scope); err != nil {
+	if err := s.deps.Auth.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return nil, err
 	}
 	hash, err := hubapi.CommandHash(request)
 	if err != nil {
 		return nil, err
 	}
-	if raw, found, err := s.deps.ReadReceipt(ctx, scope, options.OperationID, request.IdempotencyKey, hash); found || err != nil {
+	if raw, found, err := s.deps.Auth.AuthorizedChangeRecordReceipt(ctx, scope, options.OperationID, request.IdempotencyKey, hash); found || err != nil {
 		return raw, err
 	}
-	project, err := s.deps.ReadProjectMetadata(ctx, scope)
+	project, err := s.deps.Projects.ReadProjectMetadata(ctx, scope)
 	if err != nil {
 		return nil, err
 	}
 	if project.Core.Profile != "native" || project.Settings.Projection != "summary" {
 		return nil, hubapi.NativePublicInvalid("Native summary projection is not enabled")
 	}
-	item, version, err := s.deps.ReadWorkItem(ctx, scope, options.Item)
+	item, version, err := s.deps.WorkItems.ReadWorkItemRecord(ctx, scope, options.Item)
 	if err != nil {
 		return nil, err
 	}
@@ -625,7 +625,7 @@ func (s *Service) ProjectNativeSummaryRecordCommand(ctx context.Context, scope h
 	if err != nil {
 		return nil, err
 	}
-	issue, err := s.deps.HydrateCanonical(ctx, item, version)
+	issue, err := s.deps.WorkItems.HydrateCanonicalWorkItemRecord(ctx, item, version)
 	if err != nil {
 		return nil, err
 	}
@@ -641,8 +641,8 @@ func (s *Service) ProjectNativeSummaryRecordCommand(ctx context.Context, scope h
 	result := struct {
 		Status string `json:"status"`
 	}{"pending"}
-	return s.deps.Mutate(ctx, scope, options.OperationID, request.Mutation, request, result, func(w tenantstore.Writer) error {
-		if err := s.deps.RequireFeature(ctx, w, options.Feature, s.deps.Now()); err != nil {
+	return s.deps.Auth.TenantReceiptMutation(ctx, scope, options.OperationID, request.Mutation, request, result, func(w tenantstore.Writer) error {
+		if err := s.deps.Plans.RequireFeature(ctx, w, options.Feature, s.deps.Now()); err != nil {
 			return err
 		}
 		if err := w.LockWorkItemProject(ctx, scope.Project); err != nil {
@@ -663,7 +663,7 @@ func (s *Service) ProjectNativeSummaryRecordCommand(ctx context.Context, scope h
 			return hubapi.NativeConflict(tracker.Revision(current.Revision))
 		}
 		if scope.Credential.Scope == hubapi.APIScopeWorker {
-			if err := s.deps.AuthorizeAttachmentLease(ctx, w, scope, item, request.Mutation); err != nil {
+			if err := s.deps.Auth.AuthorizeAttachmentCommentLease(ctx, w, scope, item, request.Mutation); err != nil {
 				return err
 			}
 		}

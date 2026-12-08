@@ -43,6 +43,7 @@ import {
   SlackIntegrationStatus,
   SpritePool,
   ProjectSpriteAllocation,
+  ProjectSpriteMetrics,
   ProjectsResponse,
   ReporterTemplates,
   OrganizationProjectRank,
@@ -56,6 +57,7 @@ import { WorkAttachment } from "../../contracts/workAttachments.ts";
 import { DiagnosticsReport, HealthFindingsRead } from "../../contracts/diagnostics.ts";
 import { ActivityReport, type ActivityFilters } from "../../contracts/activity.ts";
 import { OrganizationReports, ReportsFacets, ReportsReport, ReportShippedSummary, type ReportsCustomRange, type ReportsFilters, type ReportsRange } from "../../contracts/reports.ts";
+import { SpriteSpendReport } from "../../contracts/usage.ts";
 import { clearBoardCache } from "../work/lib/boardStore.ts";
 
 type DecodeDiagnostic = { kind: "schema decode"; path: string; expected: string };
@@ -396,6 +398,8 @@ export function makeAccountApi(options: AccountApiOptions) {
       send(SpritePool, "GET", `${projectId ? project(projectId) : base}/sprite-pool`),
     projectSpriteAllocation: (projectId: string) =>
       send(ProjectSpriteAllocation, "GET", `${project(projectId)}/sprite-pool/allocation`),
+    projectSpriteMetrics: (projectId: string, window: "1h" | "6h" | "24h" | "7d" = "24h") =>
+      send(ProjectSpriteMetrics, "GET", `${project(projectId)}/sprite-pool/metrics?window=${encodeURIComponent(window)}`),
     setProjectSpriteAllocation: (input: { projectId: string; desiredCount: number; revision: string; key: string }) =>
       send(ProjectSpriteAllocation, "PUT", `${project(input.projectId)}/sprite-pool/allocation`, {
         desired_count: input.desiredCount,
@@ -654,6 +658,13 @@ export function makeAccountApi(options: AccountApiOptions) {
       send(ReportsFacets, "GET", `${base}/reports/options?${reportsQuery(project, range)}`),
     reportShipped: () =>
       send(ReportShippedSummary, "GET", `${base}/reports/shipped`),
+    reportSpriteSpend: (project?: string | null, window?: string) => {
+      const params = new URLSearchParams();
+      if (project !== undefined && project !== null && project !== "") params.set("project", project);
+      if (window !== undefined && window !== "") params.set("window", window);
+      const query = params.toString();
+      return send(SpriteSpendReport, "GET", `${base}/reports/sprite-spend${query ? `?${query}` : ""}`);
+    },
     healthFindings: async (projects: readonly string[], options: { state?: "open" | "resolved"; since?: string } = {}): Promise<HealthFindingsRead> => {
       const reads = await Promise.all(projects.map(async (project) => {
         const items: HealthFindingsRead["items"][number][] = [];

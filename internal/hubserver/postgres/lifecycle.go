@@ -85,6 +85,16 @@ func openPool(connection pgtransport.Connection, role string) (*sql.DB, error) {
 	return stdlib.OpenDB(*config.ConnConfig), nil
 }
 
+func ValidateSchema(ctx context.Context, pool *pgxpool.Pool, migrations fs.FS) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if pool == nil {
+		return ErrSchema
+	}
+	return mapError(ctx, validateNativeSchema(ctx, pool, migrations))
+}
+
 func validateNativeSchema(ctx context.Context, pool *pgxpool.Pool, migrations fs.FS) error {
 	if migrations == nil {
 		return ErrSchema

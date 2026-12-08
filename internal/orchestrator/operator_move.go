@@ -125,7 +125,7 @@ func (o *Orchestrator) applyOperatorMove(ctx context.Context, state *State, requ
 		owner := o
 		ownerState := state
 		if request.Tracker != nil {
-			owner = &Orchestrator{cfg: o.cfg, connector: request.Tracker, laneLedger: o.laneLedger, laneCoordination: o.laneCoordination, workflowMetrics: o.workflowMetrics, logger: o.logger}
+			owner = &Orchestrator{cfg: o.cfg, connector: request.Tracker, laneLedger: o.laneLedger, workflowMetrics: o.workflowMetrics, logger: o.logger}
 			ownerState = nil
 		}
 		issue := connector.Issue{ID: request.IssueID, Identifier: request.Identifier, State: request.FromState}

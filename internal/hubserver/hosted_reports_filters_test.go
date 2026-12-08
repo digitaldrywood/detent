@@ -49,7 +49,7 @@ func TestReportsFilterDimensions(t *testing.T) {
 		{"cancelled cloud", "Cancelled", "change_request", "principal_rpt_one", []string{"rpt-cloud"}, priority(1)},
 	}
 	admin := hostedPostgresAdmin(t, f.service)
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	seedIssue := func(scope hubscope.NativeScope, id tracker.NativeWorkItemID, number int64, title, state, kind, filer string, labels []string, priority *int, created, closed time.Time, existing bool) tracker.NativeIssue {
 		t.Helper()
 		issue := tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: id, Number: int(number), Revision: 1}, Title: title, Body: nativeContractTestBody, State: state, Terminal: state == "Done" || state == "Cancelled", Type: kind, Priority: priority, Labels: labels, Actor: tracker.Actor{Kind: "human", PrincipalID: filer}, CreatedAt: created, UpdatedAt: closed, LastActivityAt: closed}
@@ -69,7 +69,7 @@ func TestReportsFilterDimensions(t *testing.T) {
 			issue.Number, issue.Revision = int(current.Number), tracker.Revision(current.Revision+1)
 			from = hubapi.StringValue(current.WorkflowStateName)
 		}
-		fields, err := f.service.prepareWorkItemFields(t.Context(), scope.Organization, hubrecords.WorkItemRecordPlan{Issue: issue, Create: !existing})
+		fields, err := f.service.PrepareWorkItemFields(t.Context(), scope.Organization, hubrecords.WorkItemRecordPlan{Issue: issue, Create: !existing})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -276,7 +276,7 @@ func TestReportsFilterDimensions(t *testing.T) {
 	})
 	t.Run("options read only the readable projects", func(t *testing.T) {
 		secret := hubscope.NativeScope{Organization: scope.Organization, Project: "prj_rpt_secret"}
-		project, err := f.service.readProjectRecord(t.Context(), scope)
+		project, err := f.service.ReadProjectRecord(t.Context(), scope)
 		if err != nil {
 			t.Fatal(err)
 		}

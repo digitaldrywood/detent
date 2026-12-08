@@ -134,7 +134,7 @@ func (v verificationFixture) file(t *testing.T, filer, key string, actor *tracke
 			plan.Issue.Body = body
 		}
 		plan.Issue.Revision++
-		fields, err := v.service.prepareWorkItemFields(t.Context(), issue.OrganizationID, plan)
+		fields, err := v.service.PrepareWorkItemFields(t.Context(), issue.OrganizationID, plan)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -142,7 +142,7 @@ func (v verificationFixture) file(t *testing.T, filer, key string, actor *tracke
 		if err != nil {
 			t.Fatal(err)
 		}
-		version, err := eventstore.NewContent(v.service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: issue.OrganizationID, ProjectID: issue.ProjectID, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: int64(plan.Issue.Revision)}, raw)
+		version, err := eventstore.NewContent(v.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: issue.OrganizationID, ProjectID: issue.ProjectID, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: int64(plan.Issue.Revision)}, raw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -150,7 +150,7 @@ func (v verificationFixture) file(t *testing.T, filer, key string, actor *tracke
 		if err != nil {
 			t.Fatal(err)
 		}
-		event, err := eventstore.NewContent(v.service.runDetailStore()).PrepareEvent(t.Context(), issue.OrganizationID, eventRaw)
+		event, err := eventstore.NewContent(v.service.RunDetailStore()).PrepareEvent(t.Context(), issue.OrganizationID, eventRaw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -340,7 +340,7 @@ func readAnalyticsQualityEvents(t *testing.T, v verificationFixture, item tracke
 			if record.Type != "workflow.transitioned" {
 				continue
 			}
-			payload, err := eventstore.NewContent(v.service.runDetailStore()).Event(t.Context(), record)
+			payload, err := eventstore.NewContent(v.service.RunDetailStore()).Event(t.Context(), record)
 			if err != nil {
 				return nil, err
 			}

@@ -151,6 +151,7 @@ func (c *Client) RequestWithDeadline(ctx context.Context, timeout time.Duration,
 func (c *Client) Download(ctx context.Context, path string, limit int64) ([]byte, string, error) {
 	return c.download(ctx, path, limit)
 }
+func (c *Client) SessionTimings() SessionTimings { return c.sessionTimings }
 func (c *NativeClient) SetGitHubBatch(batch func(context.Context, tracker.GitHubBatchTask) error) {
 	c.githubBatch = batch
 }
@@ -158,5 +159,5 @@ func (c *NativeClient) RenewCapacity(ctx context.Context, lease tracker.NativeLe
 	return c.renew(ctx, lease, ttl, landingCapacity)
 }
 func (c *NativeClient) ReleaseAttempt(ctx context.Context, lease tracker.NativeLease, reason string, cancelAttempt bool) error {
-	return c.release(ctx, lease, reason, cancelAttempt)
+	return c.release(ctx, lease, reason, cancelAttempt, nil)
 }

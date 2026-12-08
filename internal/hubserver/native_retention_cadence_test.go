@@ -59,7 +59,7 @@ func TestNativeRetentionWebhookMaintenanceCadence(t *testing.T) {
 	metrics := s.config.TenantRepository.(metricsstore.Repository)
 	s.requestMetrics = newTenantTestMetrics(metrics, f.project.OrganizationID)
 	t.Cleanup(func() { s.requestMetrics = nil })
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	admin := usagePostgresAdmin(t, s)
 	insertCommand := func(t *testing.T, organization tracker.OrganizationID, key string, at time.Time) {
 		t.Helper()
@@ -213,7 +213,7 @@ func TestNativeRetentionCompletedBackfillsAvoidWriter(t *testing.T) {
 	f := newDefaultNativeFixture(t, Config{})
 	s := f.service
 	item := f.create(t, "historical checkpoint projection")
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	value := tracker.CollaborationEvent{ID: hubapi.NewID("event"), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, AggregateID: item.WorkItemID, Type: "run.checkpointed", SchemaVersion: 1, Actor: tracker.Actor{Kind: "human", PrincipalID: "example-principal"}, RecordedAt: s.config.Clock()}
 	row, err := content.PrepareEvent(t.Context(), f.project.OrganizationID, historyTestJSON(t, value))
 	if err != nil {

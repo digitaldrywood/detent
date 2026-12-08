@@ -45,7 +45,7 @@ func (s *Service) resolveOperatorRecordReadItem(ctx context.Context, scope hubsc
 	var row corestore.WorkItem
 	var version eventstore.CollaborationVersion
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		project, err := r.Project(ctx, scope.Project)
@@ -65,7 +65,7 @@ func (s *Service) resolveOperatorRecordReadItem(ctx context.Context, scope hubsc
 				if other.ProjectID != scope.Project {
 					otherScope := scope
 					otherScope.Project = other.ProjectID
-					authErr := s.authorizeAccessScope(ctx, r, otherScope, false)
+					authErr := s.AuthorizeAccessScope(ctx, r, otherScope, false)
 					if errors.Is(authErr, accessstore.ErrDenied) || errors.Is(authErr, auth.ErrHostedIdentity) || errors.Is(authErr, corestore.ErrNotFound) || hubapi.IsNativeNotFound(authErr) {
 						return operatortool.ErrProjectScopeRequired
 					}
@@ -90,7 +90,7 @@ func (s *Service) resolveOperatorRecordReadItem(ctx context.Context, scope hubsc
 	if err != nil {
 		return tracker.NativeIssue{}, hubapi.ProjectRecordError(err)
 	}
-	item, err := s.hydrateWorkItemRecord(ctx, row, version)
+	item, err := s.HydrateWorkItemRecord(ctx, row, version)
 	if err == nil {
 		err = s.hydrateWorkItemRelationshipFacts(ctx, scope, &item)
 	}

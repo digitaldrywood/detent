@@ -252,7 +252,7 @@ func TestNativeMachineDefectOccurrences(t *testing.T) {
 				if !strings.Contains(occurrence, test.second) {
 					t.Fatalf("scheduled occurrence lost failure evidence: %q", occurrence)
 				}
-				approval, err := f.service.readTenantProjectPolicy(t.Context(), scope.Organization, project)
+				approval, err := f.service.ReadTenantProjectPolicy(t.Context(), scope.Organization, project)
 				if err != nil {
 					t.Fatal(err)
 				}

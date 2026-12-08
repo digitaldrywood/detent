@@ -146,7 +146,7 @@ func independentReview(t *testing.T, f changeFixture, change tracker.ChangeReque
 		}
 		var evidence eventstore.Evidence
 		if persist {
-			evidence, err = eventstore.NewContent(f.service.runDetailStore()).PrepareEvidence(ctx, eventstore.Evidence{OrganizationID: scope.Organization, ChangeID: change.ID, VersionID: new(review.VersionID), Kind: "review", CreatedAt: review.CreatedAt}, raw)
+			evidence, err = eventstore.NewContent(f.service.RunDetailStore()).PrepareEvidence(ctx, eventstore.Evidence{OrganizationID: scope.Organization, ChangeID: change.ID, VersionID: new(review.VersionID), Kind: "review", CreatedAt: review.CreatedAt}, raw)
 			if err != nil {
 				return err
 			}

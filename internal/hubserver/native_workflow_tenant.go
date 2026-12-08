@@ -36,7 +36,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
-func (s *Service) transitionNativeIssueTenant(ctx context.Context, scope hubscope.NativeScope, item string, request tracker.Transition) (json.RawMessage, error) {
+func (s *Service) TransitionNativeIssueTenant(ctx context.Context, scope hubscope.NativeScope, item string, request tracker.Transition) (json.RawMessage, error) {
 	return s.transitionNativeIssueTenantFromChat(ctx, scope, item, request, "")
 }
 
@@ -61,7 +61,7 @@ type nativeRecordedRecoveryWrite struct {
 func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubscope.NativeScope, item string, request tracker.Transition, stop *coordinatorStopRunArguments, conversationID string, claim *nativeRecordedRecoveryWrite) (json.RawMessage, error) {
 	batchRouting := scope.IntegrationOwned && scope.IntegrationRepository != "" && scope.GitHubIntakeRevision != nil && scope.GitHubIntakeRevision.BatchID != "" && scope.GitHubIntakeRevision.Revision > 0 && scope.Credential.Scope == hubapi.APIScopeAdmin && scope.Credential.Runner.RunnerID == "" && request.Reason == "user_requested" && request.State != "Cancelled" && stop == nil
 	if batchRouting {
-		batch, err := s.loadGitHubBatchRecord(ctx, scope)
+		batch, err := s.githubImportService().LoadBatchRecord(ctx, scope)
 		if err != nil {
 			return nil, err
 		}
@@ -79,7 +79,7 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 		if previewIndex < 0 {
 			return nil, eventstore.ErrInvalidRecord
 		}
-		project, err := s.readProjectRecord(ctx, scope)
+		project, err := s.ReadProjectRecord(ctx, scope)
 		if err != nil {
 			return nil, err
 		}
@@ -131,7 +131,7 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 	if err != nil {
 		return nil, err
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -155,11 +155,11 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 			}
 			return s.readWorkItemRecordReceipt(ctx, scope, receipt, request, item)
 		}
-		row, currentVersion, err := s.readWorkItemRecord(ctx, scope, item)
+		row, currentVersion, err := s.ReadWorkItemRecord(ctx, scope, item)
 		if err != nil {
 			return nil, err
 		}
-		issue, err := s.hydrateWorkItemRecord(ctx, row, currentVersion)
+		issue, err := s.HydrateWorkItemRecord(ctx, row, currentVersion)
 		if err != nil {
 			return nil, err
 		}
@@ -209,7 +209,7 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 				issue.LinkedSource.Status, issue.LinkedSource.Snapshot = "complete", &snapshot
 			}
 		}
-		project, err := s.readProjectRecord(ctx, scope)
+		project, err := s.ReadProjectRecord(ctx, scope)
 		if err != nil {
 			return nil, err
 		}
@@ -434,7 +434,7 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 				if err != nil {
 					return nil, err
 				}
-				outbound, err := s.prepareNativeSourceSummary(ctx, scope, issue.WorkItemID, repository, number, "cancelled:"+strconv.FormatInt(int64(issue.Revision), 10), "Cancelled in Detent: "+strings.TrimRight(base, "/")+path, true, "not_planned")
+				outbound, err := s.githubImportService().PrepareNativeSourceSummary(ctx, scope, issue.WorkItemID, repository, number, "cancelled:"+strconv.FormatInt(int64(issue.Revision), 10), "Cancelled in Detent: "+strings.TrimRight(base, "/")+path, true, "not_planned")
 				if err != nil {
 					return nil, err
 				}
@@ -461,7 +461,7 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 				if err := s.authorizeNativeWorkflowScope(ctx, w, scope); err != nil {
 					return err
 				}
-			} else if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+			} else if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 				return err
 			}
 			if recordedRecovery {
@@ -473,10 +473,10 @@ func (s *Service) prepareOrTransitionNativeIssue(ctx context.Context, scope hubs
 				return err
 			}
 			if batchRouting {
-				if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+				if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 					return err
 				}
-				if err := s.requireGitHubPolicyRecord(ctx, w, scope); err != nil {
+				if err := s.githubImportService().RequirePolicyRecord(ctx, w, scope); err != nil {
 					return err
 				}
 			}
@@ -860,7 +860,7 @@ func (s *Service) validateTenantTransitionIssueContract(ctx context.Context, sco
 	found := err == nil
 	exempt := issue.LinkedSource != nil && issue.LinkedSource.Status != "complete" || strings.EqualFold(issue.State, "Triage") || issue.IssueContract != nil && issue.IssueContract.Exempt || strings.Contains(strings.ToLower(issue.Body), "detent:no-dispatch")
 	if found {
-		descriptor, err = eventstore.NewContent(s.runDetailStore()).ProjectPolicy(ctx, revision)
+		descriptor, err = eventstore.NewContent(s.RunDetailStore()).ProjectPolicy(ctx, revision)
 		if err != nil {
 			return policystore.Revision{}, false, err
 		}
@@ -940,7 +940,7 @@ func (s *Service) prepareCompatibilityWorkflowLabel(ctx context.Context, scope h
 	if err != nil {
 		return nil, err
 	}
-	prepared, err := eventstore.NewContent(s.runDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, desired)
+	prepared, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, desired)
 	if err != nil {
 		return nil, err
 	}

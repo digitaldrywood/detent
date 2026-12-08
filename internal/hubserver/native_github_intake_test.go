@@ -71,7 +71,7 @@ func applyLinkedWebhook(t *testing.T, f nativeFixture, action, event string, sna
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		t.Fatal(err)
 	}
-	scope, err := f.service.gitHubIntegrationScope(t.Context(), f.project.OrganizationID, f.project.ID)
+	scope, err := f.service.githubImportService().IntegrationScope(t.Context(), f.project.OrganizationID, f.project.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,7 @@ func TestNativeGitHubSourceUpdates(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				raw, err := eventstore.NewContent(f.service.runDetailStore()).Receipt(t.Context(), outbound.Payload)
+				raw, err := eventstore.NewContent(f.service.RunDetailStore()).Receipt(t.Context(), outbound.Payload)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -309,7 +309,7 @@ func pendingLinkedIssue(t *testing.T, f nativeFixture) tracker.NativeIssue {
 	if versions != 2 {
 		t.Fatalf("historical linked versions = %d, want 2", versions)
 	}
-	input := coreimport.CoreWorkItemImportSource{BundlePath: source.Write(), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Objects: f.service.runDetailStore()}
+	input := coreimport.CoreWorkItemImportSource{BundlePath: source.Write(), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Objects: f.service.RunDetailStore()}
 	if count, err := coreimport.ImportCoreWorkItems(t.Context(), f.service.database.postgres, input); err != nil || count != 2 {
 		t.Fatalf("historical pending source import = %d, %v", count, err)
 	}

@@ -18,7 +18,6 @@ type tenantRequestMetrics = requestmetrics.Service
 type requestMetricKey = requestmetrics.Key
 type requestLatency = requestmetrics.Latency
 type requestMetricsReport = requestmetrics.Report
-type routeLatencyBucket = requestmetrics.Bucket
 type routeLatencyHistory = requestmetrics.History
 type hostedRequestUsage = requestmetrics.Usage
 type runnerRequestBudgetContext = requestmetrics.RunnerBudgetContext
@@ -42,8 +41,8 @@ func (d *database) openRequestMetrics(ctx context.Context, org tracker.Organizat
 	return requestmetrics.New(requestmetrics.Deps{Repository: d.postgres, Organization: org})
 }
 func (s *Service) requestMetricsHTTP() *requestmetrics.HTTP {
-	return requestmetrics.NewHTTP(requestmetrics.HTTPDeps{Collector: s.requestMetrics, Repository: s.config.TenantRepository, Now: s.config.Clock, Logger: s.config.Logger, Echo: s.echo, Error: func(c echo.Context, err error) error { return s.nativeAPIError(c, err) }, Refuse: func(c echo.Context, status int, code, reason string, body any) error {
-		return s.refusedAPIError(c, status, code, reason, body)
+	return requestmetrics.NewHTTP(requestmetrics.HTTPDeps{Collector: s.requestMetrics, Repository: s.config.TenantRepository, Now: s.config.Clock, Logger: s.config.Logger, Echo: s.echo, Error: func(c echo.Context, err error) error { return s.NativeAPIError(c, err) }, Refuse: func(c echo.Context, status int, code, reason string, body any) error {
+		return s.RefusedAPIError(c, status, code, reason, body)
 	}, JSONError: s.hostedJSONError, Credential: func(c echo.Context) hubauth.Credential {
 		if cred, ok := c.Get("hub_api_credential").(hubapi.APICredential); ok {
 			return hubscope.AuthCredential(cred)

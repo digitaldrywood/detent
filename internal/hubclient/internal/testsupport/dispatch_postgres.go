@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -38,7 +39,7 @@ func dispatchPostgresFiles() fs.FS {
 	return os.DirFS("../../hubserver/postgres")
 }
 
-var dispatchPostgresTemplate = pgtest.NewTemplate(func(ctx context.Context, db *sql.DB) error {
+var dispatchPostgresTemplate = pgtest.NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
 	roles, err := fs.ReadFile(dispatchPostgresFiles(), "roles.sql")
 	if err != nil {
 		return err
@@ -73,17 +74,27 @@ func (p dispatchHostedProvider) Memberships(context.Context, string, string) ([]
 	return []auth.Membership{member}, nil
 }
 
-var dispatchPostgresFixtures = make(chan struct{}, 4)
+var dispatchPostgresFixtures = make(chan struct{}, min(8, max(4, runtime.GOMAXPROCS(0))))
 var dispatchPostgresAdmins sync.Map
 
 func DispatchPostgresDatabase(t *testing.T) *sql.DB {
 	t.Helper()
-	if testing.Short() {
+	return dispatchPostgresDatabase(t, true)
+}
+
+func DispatchPostgresDatabaseAlways(t *testing.T) *sql.DB {
+	t.Helper()
+	return dispatchPostgresDatabase(t, false)
+}
+
+func dispatchPostgresDatabase(t *testing.T, skipShort bool) *sql.DB {
+	t.Helper()
+	if skipShort && testing.Short() {
 		t.Skip("skipping full-stack Postgres scenario in -short mode")
 	}
 	admin := dispatchPostgresTemplate.Database(t)
 	connection := dispatchPostgresTemplate.Connection(t, admin, "", "")
-	if _, err := admin.ExecContext(t.Context(), "ALTER DATABASE "+pgx.Identifier{connection.Database}.Sanitize()+" CONNECTION LIMIT 16"); err != nil {
+	if _, err := admin.ExecContext(t.Context(), "ALTER DATABASE "+pgx.Identifier{connection.Database}.Sanitize()+" CONNECTION LIMIT 64"); err != nil {
 		t.Fatal(err)
 	}
 	dispatchPostgresAdmins.Store(connection.Database, admin)
@@ -93,23 +104,33 @@ func DispatchPostgresDatabase(t *testing.T) *sql.DB {
 
 func DispatchPostgresOrganizationConfig(t *testing.T, cfg hubserver.Config, admin *sql.DB) hubserver.Config {
 	t.Helper()
+	return dispatchPostgresOrganizationConfig(t, cfg, admin, true)
+}
+
+func DispatchPostgresOrganizationConfigAlways(t *testing.T, cfg hubserver.Config, admin *sql.DB) hubserver.Config {
+	t.Helper()
+	return dispatchPostgresOrganizationConfig(t, cfg, admin, false)
+}
+
+func dispatchPostgresOrganizationConfig(t *testing.T, cfg hubserver.Config, admin *sql.DB, skipShort bool) hubserver.Config {
+	t.Helper()
 	token, err := apikey.GenerateToken()
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.InitialAdminToken = []byte(token)
 	organization := "org_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	return dispatchPostgresConfig(t, cfg, admin, organization)
+	return dispatchPostgresConfig(t, cfg, admin, organization, skipShort)
 }
 
 func DispatchPostgresConfig(t *testing.T, cfg hubserver.Config) hubserver.Config {
 	t.Helper()
-	return dispatchPostgresConfig(t, cfg, nil, "org_example")
+	return dispatchPostgresConfig(t, cfg, nil, "org_example", true)
 }
 
-func dispatchPostgresConfig(t *testing.T, cfg hubserver.Config, admin *sql.DB, organization string) hubserver.Config {
+func dispatchPostgresConfig(t *testing.T, cfg hubserver.Config, admin *sql.DB, organization string, skipShort bool) hubserver.Config {
 	t.Helper()
-	if testing.Short() {
+	if skipShort && testing.Short() {
 		t.Skip("skipping full-stack Postgres scenario in -short mode")
 	}
 	select {

@@ -468,7 +468,7 @@ func TestHostedProjectTools(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			observedRevision, err := eventstore.NewContent(f.service.runDetailStore()).PrepareProjectPolicy(t.Context(), "org_security", candidate)
+			observedRevision, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareProjectPolicy(t.Context(), "org_security", candidate)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -504,7 +504,7 @@ func TestHostedProjectTools(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				created, err := f.service.createNativeIssueCommand(t.Context(), hubscope.NativeScope{Organization: "org_security", Project: f.project, Credential: credential}, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "quota-issue"}, Title: "Allowance fixture", State: "Todo", Body: "## Acceptance criteria\nPreserve allowance refusal.\n## Must not break\nKeep writes denied.\n## How we know it worked\nAssert no comment is stored."})
+				created, err := f.service.CreateNativeIssueCommand(t.Context(), hubscope.NativeScope{Organization: "org_security", Project: f.project, Credential: credential}, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "quota-issue"}, Title: "Allowance fixture", State: "Todo", Body: "## Acceptance criteria\nPreserve allowance refusal.\n## Must not break\nKeep writes denied.\n## How we know it worked\nAssert no comment is stored."})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -628,7 +628,7 @@ func TestHostedProjectTools(t *testing.T) {
 				if err := hostedPostgresAdmin(t, f.service).QueryRowContext(t.Context(), "SELECT count(*) FROM native_commands WHERE organization_id=$1 AND command_key IN ('quota-comment','quota-approve-stdio','quota-approve-http')", "org_security").Scan(&receipts); err != nil || receipts != 0 {
 					t.Fatalf("refused writes persisted receipts=%d err=%v", receipts, err)
 				}
-				unchanged, err := f.service.readTenantProjectPolicy(t.Context(), "org_security", f.project)
+				unchanged, err := f.service.ReadTenantProjectPolicy(t.Context(), "org_security", f.project)
 				if err != nil || !reflect.DeepEqual(unchanged.Policy, previous.Policy) {
 					t.Fatalf("refused approval changed policy=%+v err=%v", unchanged, err)
 				}
@@ -657,7 +657,7 @@ func TestHostedProjectTools(t *testing.T) {
 			if len(policyRead.Data.History) != 1 || policyRead.Data.History[0].PreviousDefinitionDigest != previous.Policy.SourceDigest || policyRead.Data.History[0].DefinitionDigest != candidate.SourceDigest || policyRead.Data.History[0].AppliedBy != attribution.ApprovedBy || policyRead.Data.History[0].AppliedAt == "" {
 				t.Fatalf("MCP lost workflow apply history: %+v", policyRead.Data.History)
 			}
-			integrationRecord, err := f.service.readProjectRecord(t.Context(), hubscope.NativeScope{Organization: "org_security", Project: f.project})
+			integrationRecord, err := f.service.ReadProjectRecord(t.Context(), hubscope.NativeScope{Organization: "org_security", Project: f.project})
 			integration := projectIntegrationRecord(integrationRecord)
 			wantStates := append([]tracker.NativeState{{Name: "Triage", Transitions: []string{"Backlog", "Todo", "Cancelled"}}}, candidate.Workflow.States...)
 			if err != nil || integration.Authority["workflow"] != "repository" || integration.WorkflowSource != candidate.Workflow.Source || integration.WorkflowSourceRevision != candidate.SourceRevision || !reflect.DeepEqual(integration.States, wantStates) {
@@ -687,11 +687,11 @@ func TestHostedProjectTools(t *testing.T) {
 					}
 				})
 				scope := hubscope.NativeScope{Organization: "org_security", Project: f.project}
-				policyBefore, err := f.service.readTenantProjectPolicy(t.Context(), "org_security", f.project)
+				policyBefore, err := f.service.ReadTenantProjectPolicy(t.Context(), "org_security", f.project)
 				if err != nil {
 					t.Fatal(err)
 				}
-				recordBefore, err := f.service.readProjectRecord(t.Context(), scope)
+				recordBefore, err := f.service.ReadProjectRecord(t.Context(), scope)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -711,11 +711,11 @@ func TestHostedProjectTools(t *testing.T) {
 					if raw, err := e.command(ctx, projectCall(t, "approve_project_policy", id, key, test.input), projectCommandExecute); !errors.As(err, &refusal) || refusal.Code != "policy_mismatch" || refusal.Status != http.StatusConflict || raw != nil {
 						t.Fatalf("%s reapproval after workflow change=%s err=%v", test.name, raw, err)
 					}
-					policyAfter, err := f.service.readTenantProjectPolicy(t.Context(), "org_security", f.project)
+					policyAfter, err := f.service.ReadTenantProjectPolicy(t.Context(), "org_security", f.project)
 					if err != nil || !reflect.DeepEqual(policyAfter, policyBefore) {
 						t.Fatalf("%s refusal changed policy=%+v err=%v", test.name, policyAfter, err)
 					}
-					recordAfter, err := f.service.readProjectRecord(t.Context(), scope)
+					recordAfter, err := f.service.ReadProjectRecord(t.Context(), scope)
 					if err != nil || !reflect.DeepEqual(projectIntegrationRecord(recordAfter), projectIntegrationRecord(recordBefore)) || recordAfter.Core.WorkflowSource != "RENAMED-WORKFLOW.md" {
 						t.Fatalf("%s refusal changed workflow=%+v err=%v", test.name, projectIntegrationRecord(recordAfter), err)
 					}
@@ -749,11 +749,11 @@ func TestHostedProjectTools(t *testing.T) {
 			if _, err := e.Execute(ctx, stalePolicy); !errors.Is(err, mutation.ErrConflict) {
 				t.Fatalf("stale expected policy = %v", err)
 			}
-			unchanged, err := f.service.readTenantProjectPolicy(t.Context(), "org_security", f.project)
+			unchanged, err := f.service.ReadTenantProjectPolicy(t.Context(), "org_security", f.project)
 			if err != nil || !reflect.DeepEqual(unchanged.Policy, candidate) {
 				t.Fatalf("stale approval changed policy = %+v, %v", unchanged, err)
 			}
-			unchangedRecord, err := f.service.readProjectRecord(t.Context(), hubscope.NativeScope{Organization: "org_security", Project: f.project})
+			unchangedRecord, err := f.service.ReadProjectRecord(t.Context(), hubscope.NativeScope{Organization: "org_security", Project: f.project})
 			unchangedIntegration := projectIntegrationRecord(unchangedRecord)
 			if err != nil || !reflect.DeepEqual(unchangedIntegration, integration) {
 				t.Fatalf("stale approval changed workflow = %+v, %v", unchangedIntegration, err)
@@ -811,7 +811,7 @@ func TestHostedProjectTools(t *testing.T) {
 						t.Fatalf("MCP override refusal = %v", err)
 					}
 				}
-				storedRecord, readErr := f.service.readProjectRecord(t.Context(), hubscope.NativeScope{Organization: "org_security", Project: newProject.ID})
+				storedRecord, readErr := f.service.ReadProjectRecord(t.Context(), hubscope.NativeScope{Organization: "org_security", Project: newProject.ID})
 				stored := projectIntegrationRecord(storedRecord)
 				if readErr != nil || stored.Authority["workflow"] != "repository" || !reflect.DeepEqual(stored.States, states) || stored.Revision != 2 {
 					t.Fatalf("MCP override changed repository workflow: %#v, %v", stored, readErr)

@@ -2346,7 +2346,6 @@ gate:
   kind: command
   run: make check
   ci_failure_action: rework
-  transient_ci_retry_limit: 3
 ---
 Prompt
 `))
@@ -2360,9 +2359,6 @@ Prompt
 	cfg := workflow.Config.Gate
 	if cfg.CIFailureAction != gate.CIFailureActionRework {
 		t.Fatalf("Gate.CIFailureAction = %q, want %q", cfg.CIFailureAction, gate.CIFailureActionRework)
-	}
-	if cfg.TransientCIRetryLimit == nil || *cfg.TransientCIRetryLimit != 3 {
-		t.Fatalf("Gate.TransientCIRetryLimit = %v, want 3", cfg.TransientCIRetryLimit)
 	}
 }
 
@@ -2437,27 +2433,6 @@ Prompt
 	}
 	if err := workflow.Config.Validate(); err == nil || !strings.Contains(err.Error(), "gate.ci_trigger_label_stagger_seconds must be greater than 0") {
 		t.Fatalf("Validate() error = %v, want positive stagger validation", err)
-	}
-}
-
-func TestParseWorkflowGateTransientCIRetryLimitCanDisable(t *testing.T) {
-	t.Parallel()
-
-	workflow, err := ParseWorkflow([]byte(`---
-tracker:
-  kind: hub_native
-gate:
-  transient_ci_retry_limit: 0
----
-Prompt
-`))
-	if err != nil {
-		t.Fatalf("ParseWorkflow() error = %v", err)
-	}
-
-	cfg := workflow.Config.Gate
-	if cfg.TransientCIRetryLimit == nil || *cfg.TransientCIRetryLimit != 0 {
-		t.Fatalf("Gate.TransientCIRetryLimit = %v, want 0", cfg.TransientCIRetryLimit)
 	}
 }
 
@@ -3466,20 +3441,6 @@ Prompt
 			},
 		},
 		{
-			name: "invalid transient ci retry limit",
-			raw: `---
-tracker:
-  kind: hub_native
-gate:
-  transient_ci_retry_limit: -1
----
-Prompt
-`,
-			want: []string{
-				"gate.transient_ci_retry_limit must be greater than or equal to 0",
-			},
-		},
-		{
 			name: "invalid auto promote gate wait settings",
 			raw: `---
 tracker:
@@ -3536,7 +3497,6 @@ Prompt
 			want: []string{
 				"tracker.priority_map option names must not be blank",
 				"tracker.priority_map ranks must be integers 1 through 4 or null",
-				"agent.lessons.path must be a relative path inside the workspace",
 				"agent.knowledge.sources[0].path must not be blank",
 				"agent.skills.path must be a relative path inside the workspace",
 			},

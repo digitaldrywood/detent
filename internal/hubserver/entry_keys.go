@@ -267,7 +267,7 @@ func entryKeyToolSupported(name string) bool {
 		return true
 	case operatortool.BillingStatus, operatortool.BillingExport, operatortool.BillingCheckout, operatortool.BillingPortal, operatortool.CreditCheckout, operatortool.CreditAutoFund:
 		return true
-	case "set_project_icon", "set_organization_logo", "approve_project_policy", "import_sprite_usage", "monthly_usage_costs", "project_setup", "get_onboarding", "get_git_hub_batch", "get_project_integration", "rename_project", "update_project_integration", "save_onboarding", operatortool.GetOrganizationModelSelection, operatortool.UpdateOrganizationModelSelection, operatortool.GetProjectModelSelection, operatortool.UpdateProjectModelSelection, operatortool.RunnerProjectDiagnostics, operatortool.GetRunnerUpdate, operatortool.GetUrgentRunnerUpdate, operatortool.GetRunnerCapacity, operatortool.ListRunnerRouting, operatortool.Activity:
+	case "set_project_icon", "set_organization_logo", "approve_project_policy", "import_sprite_usage", "monthly_usage_costs", "sprite_usage_costs", "project_setup", "get_onboarding", "get_git_hub_batch", "get_project_integration", "rename_project", "update_project_integration", "save_onboarding", operatortool.GetOrganizationModelSelection, operatortool.UpdateOrganizationModelSelection, operatortool.GetProjectModelSelection, operatortool.UpdateProjectModelSelection, operatortool.RunnerProjectDiagnostics, operatortool.GetRunnerUpdate, operatortool.GetUrgentRunnerUpdate, operatortool.GetRunnerCapacity, operatortool.ListRunnerRouting, operatortool.Activity:
 		return true
 	case operatortool.EditComment, operatortool.RestoreItem, operatortool.HealthFindings, operatortool.WorkConfig, operatortool.WorkComments, operatortool.WorkHistory, operatortool.WorkVersion, operatortool.WorkRelationships, operatortool.WorkRuns, operatortool.WorkReferences, operatortool.WorkExport, operatortool.WorkBulkExport, operatortool.BoardActivity:
 		return true
@@ -295,7 +295,7 @@ func entryKeyHasDefinition(definitions []operatortool.Definition, name string) b
 func (s *Service) entryKeyCatalog(c echo.Context) error {
 	definitions, err := s.entryKeyTools(c.Request().Context())
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, definitions)
 }
@@ -308,7 +308,7 @@ func (s *Service) entryKeyAdmin(c echo.Context) error {
 	}
 	member, err := s.activeAccessMember(ctx, claims.Subject)
 	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-		return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 	}
 	role := member.Role
 	if err != nil || role != "owner" && role != "admin" {
@@ -325,13 +325,13 @@ func (s *Service) entryKeyCall(c echo.Context) error {
 		ClientName   string          `json:"client_name,omitempty"`
 	}
 	if err := hubapi.DecodeAPIJSON(c, &call); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	if audit := hubscope.EntryKeyAuditFrom(c.Request().Context()); audit != nil {
 		audit.Operation = call.Name
 	}
 	if call.ConnectionID == "" || len(call.ConnectionID) > 256 || len(call.ClientName) > 256 {
-		return s.invalidAPIRequest(c, operatortool.ErrInvalidArguments)
+		return s.InvalidAPIRequest(c, operatortool.ErrInvalidArguments)
 	}
 	if call.ClientName == "" {
 		call.ClientName = "shared-entry"
@@ -339,26 +339,26 @@ func (s *Service) entryKeyCall(c echo.Context) error {
 	ctx := operatortool.BindConnection(c.Request().Context(), call.ConnectionID, call.ClientName)
 	if call.Name != operatortool.WorkList {
 		if err := (hostedOperatorExecutor{s}).OpenConnection(ctx); err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 	}
 	credential, err := operatorRequestCredential(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	definition, found := operatortool.Lookup(call.Name)
 	if !found {
-		return s.refusedAPIError(c, http.StatusForbidden, "tool_unavailable", "This tool is unavailable in the target organization", apikey.Refusal{Code: "tool_unavailable", Message: "This tool is unavailable in the target organization"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "tool_unavailable", "This tool is unavailable in the target organization", apikey.Refusal{Code: "tool_unavailable", Message: "This tool is unavailable in the target organization"})
 	}
 	permission := projectToolScope(call.Name, definition.Annotations.ReadOnly)
 	if operatortool.IsAdministration(call.Name) {
 		permission = operatortool.AdministrationScope(call.Name)
 	}
 	if !hubscope.HostedKeyAllows(credential.HostedKeyScope, permission) {
-		return s.refusedAPIError(c, http.StatusForbidden, "key_permission_denied", "The key permission does not allow this call", apikey.Refusal{Code: "key_permission_denied", Message: "The key permission does not allow this call"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "key_permission_denied", "The key permission does not allow this call", apikey.Refusal{Code: "key_permission_denied", Message: "The key permission does not allow this call"})
 	}
 	if !hubscope.HostedRoleAllows(credential.HostedRole, permission, call.Name) {
-		return s.refusedAPIError(c, http.StatusForbidden, "role_denied", "The current organization role does not allow this call", apikey.Refusal{Code: "role_denied", Message: "The current organization role does not allow this call"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "role_denied", "The current organization role does not allow this call", apikey.Refusal{Code: "role_denied", Message: "The current organization role does not allow this call"})
 	}
 	var selector struct {
 		ProjectID  string `json:"project_id"`
@@ -366,7 +366,7 @@ func (s *Service) entryKeyCall(c echo.Context) error {
 		Reference  string `json:"reference"`
 	}
 	if json.Unmarshal(call.Arguments, &selector) != nil {
-		return s.invalidAPIRequest(c, operatortool.ErrInvalidArguments)
+		return s.InvalidAPIRequest(c, operatortool.ErrInvalidArguments)
 	}
 	resource := selector.Identifier
 	if resource == "" {
@@ -376,14 +376,14 @@ func (s *Service) entryKeyCall(c echo.Context) error {
 		audit.Project, audit.Resource = selector.ProjectID, resource
 	}
 	if selector.ProjectID != "" && !credential.EntryKey.Allows(selector.ProjectID) {
-		return s.refusedAPIError(c, http.StatusForbidden, "key_project_denied", "The project is outside this key's access context", apikey.Refusal{Code: "key_project_denied", Message: "The project is outside this key's access context"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "key_project_denied", "The project is outside this key's access context", apikey.Refusal{Code: "key_project_denied", Message: "The project is outside this key's access context"})
 	}
 	available, err := s.entryKeyToolAvailable(ctx, call.Name)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if !available {
-		return s.refusedAPIError(c, http.StatusForbidden, "tool_unavailable", "The target organization's role or plan does not provide this tool", apikey.Refusal{Code: "tool_unavailable", Message: "The target organization's role or plan does not provide this tool"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "tool_unavailable", "The target organization's role or plan does not provide this tool", apikey.Refusal{Code: "tool_unavailable", Message: "The target organization's role or plan does not provide this tool"})
 	}
 	if audit := hubscope.EntryKeyAuditFrom(ctx); audit != nil {
 		if err := s.auditEntryKey(ctx, nil, audit, 0); err != nil {
@@ -394,34 +394,34 @@ func (s *Service) entryKeyCall(c echo.Context) error {
 	if err != nil {
 		var allowance *operatortool.AllowanceError
 		if errors.As(err, &allowance) {
-			return s.refusedAPIError(c, http.StatusTooManyRequests, allowance.Code, allowance.Message, allowance)
+			return s.RefusedAPIError(c, http.StatusTooManyRequests, allowance.Code, allowance.Message, allowance)
 		}
 		var conflict *operatortool.ConflictError
 		if errors.As(err, &conflict) && conflict.Code != "revision_conflict" {
-			return s.refusedAPIError(c, http.StatusConflict, conflict.Code, conflict.Message, conflict)
+			return s.RefusedAPIError(c, http.StatusConflict, conflict.Code, conflict.Message, conflict)
 		}
 		if errors.Is(err, mutation.ErrConflict) {
 			var revision tracker.Revision
 			if conflict != nil {
 				revision = tracker.Revision(conflict.CurrentRevision)
 			}
-			return s.nativeAPIError(c, hubapi.NativeConflict(revision))
+			return s.NativeAPIError(c, hubapi.NativeConflict(revision))
 		}
 		var request *operatortool.RequestError
 		if errors.As(err, &request) {
-			return s.refusedAPIError(c, http.StatusUnprocessableEntity, request.Code, request.Message, hubapi.APIErrorResponse{Code: request.Code, Message: request.Message})
+			return s.RefusedAPIError(c, http.StatusUnprocessableEntity, request.Code, request.Message, hubapi.APIErrorResponse{Code: request.Code, Message: request.Message})
 		}
 		if errors.Is(err, operatortool.ErrInvalidArguments) {
-			return s.invalidAPIRequest(c, err)
+			return s.InvalidAPIRequest(c, err)
 		}
 		if errors.Is(err, chat.ErrActionNotFound) {
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		var refusal *apikey.Refusal
 		if errors.As(err, &refusal) {
-			return s.nativeAPIError(c, refusal)
+			return s.NativeAPIError(c, refusal)
 		}
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.Blob(http.StatusOK, echo.MIMEApplicationJSON, result.Content)
 }
@@ -429,11 +429,11 @@ func (s *Service) entryKeyCall(c echo.Context) error {
 func (s *Service) entryKeyProjects(c echo.Context) error {
 	credential, _, err := s.authenticateAPIRequest(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	projects, err := s.hostedReadableProjects(c.Request().Context(), credential)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, projects)
 }
@@ -445,10 +445,10 @@ func (s *Service) entryKeyAudit(c echo.Context) error {
 		Event string `json:"event"`
 	}
 	if err := hubapi.DecodeAPIJSON(c, &event); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	if len(event.KeyID) > 256 || event.Owner == "" || len(event.Owner) > 256 || event.Event == "" || len(event.Event) > 128 {
-		return s.invalidAPIRequest(c, operatortool.ErrInvalidArguments)
+		return s.InvalidAPIRequest(c, operatortool.ErrInvalidArguments)
 	}
 	claims, ok := hostedSharedClaims(c)
 	if !ok || claims.Kind != cloudassert.KindService {
@@ -461,7 +461,7 @@ func (s *Service) entryKeyAudit(c echo.Context) error {
 		return err
 	})
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.NoContent(http.StatusNoContent)
 }
@@ -473,7 +473,7 @@ func (s *Service) entryKeyContext(c echo.Context) error {
 	}
 	member, err := s.activeAccessMember(c.Request().Context(), claims.Subject)
 	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-		return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 	}
 	local := member.Role
 	if err != nil || !auth.ValidOrganizationRole(local) || !auth.ValidOrganizationRole(claims.Role) {
@@ -482,7 +482,7 @@ func (s *Service) entryKeyContext(c echo.Context) error {
 	credential := hubapi.APICredential{Hosted: &auth.HostedIdentity{Subject: claims.Subject}, HostedRole: hubapi.LesserHostedRole(local, claims.Role)}
 	projects, err := s.hostedReadableProjects(c.Request().Context(), credential)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, struct {
 		Role     string                `json:"role"`

@@ -14,8 +14,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/usagecosts"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -27,6 +29,49 @@ func (s *Service) registerHostedUsageRoutes(e *echo.Echo) {
 	e.GET("/api/v2/organizations/:organization/reports", s.hostedReports, s.usageSessionOnly, s.operatorAuthority)
 	e.GET("/api/v2/organizations/:organization/reports/options", s.hostedReportOptions, s.usageSessionOnly, s.operatorAuthority)
 	e.GET("/api/v2/organizations/:organization/reports/shipped", s.hostedReportShipped, s.usageSessionOnly, s.operatorAuthority)
+	e.GET("/api/v2/organizations/:organization/reports/sprite-spend", s.hostedReportSpriteSpend, s.usageSessionOnly, s.operatorAuthority)
+}
+
+func (s *Service) hostedReportSpriteSpend(c echo.Context) error {
+	ctx := c.Request().Context()
+	credential, _, err := s.hostedCredential(ctx, c)
+	if err != nil {
+		return s.usageCredentialError(c, err)
+	}
+	readable, err := s.usageReadableProjects(ctx, credential)
+	if err != nil {
+		return s.usageCredentialError(c, err)
+	}
+	requested := strings.TrimSpace(c.QueryParam("project"))
+	windowName := strings.TrimSpace(c.QueryParam("window"))
+	var queryProjects []string
+	costScope := "readable_projects"
+	projectID := ""
+	if requested != "" && requested != reportsAllProjects {
+		if !slices.Contains(readable, requested) {
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
+		}
+		costScope = "project"
+		projectID = requested
+		queryProjects = []string{requested}
+	} else if !credential.EntryKey.RestrictsProjects() && hubscope.CanManageProjectSecrets(credential) {
+		costScope = "organization"
+		queryProjects = nil
+	} else {
+		queryProjects = readable
+	}
+	now := s.config.Clock()
+	var report usagecosts.SpriteSpendReport
+	if queryProjects != nil && len(queryProjects) == 0 {
+		report, err = usagecosts.BuildSpriteSpendReport(s.config.Hosted.OrganizationID, costScope, projectID, windowName, now, nil, nil)
+		err = hubapi.FromFeatureError(err)
+	} else {
+		report, err = s.database.spriteSpend(ctx, s.config.Hosted.OrganizationID, costScope, projectID, windowName, queryProjects, now)
+	}
+	if err != nil {
+		return s.NativeAPIError(c, err)
+	}
+	return c.JSON(http.StatusOK, report)
 }
 
 func (s *Service) usageSessionOnly(next echo.HandlerFunc) echo.HandlerFunc {
@@ -43,12 +88,12 @@ func (s *Service) usageCredentialError(c echo.Context, err error) error {
 		return c.JSON(http.StatusUnauthorized, hubapi.APIErrorResponse{Code: "unauthorized", Message: "A hosted session is required"})
 	}
 	if errors.Is(err, auth.ErrHostedIdentity) {
-		return s.refusedAPIError(c, http.StatusForbidden, "forbidden", "This account has no access to this organization", hubapi.APIErrorResponse{Code: "forbidden", Message: "This account has no access to this organization"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "forbidden", "This account has no access to this organization", hubapi.APIErrorResponse{Code: "forbidden", Message: "This account has no access to this organization"})
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
-	return s.nativeAPIError(c, err)
+	return s.NativeAPIError(c, err)
 }
 
 func (s *Service) usageReadableProjects(ctx context.Context, credential hubapi.APICredential) ([]string, error) {
@@ -71,11 +116,11 @@ func (s *Service) hostedUsageReport(c echo.Context) error {
 	ctx := c.Request().Context()
 	report, err := s.readHostedUsage(ctx, credential, c.QueryParam("range"), c.QueryParam("project"))
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 
 	if err := s.hostedAudit(ctx, credential.Hosted, "action", "GET "+c.Path(), "", http.StatusOK); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, report)
 }
@@ -229,5 +274,33 @@ func (s *Service) readHostedUsage(ctx context.Context, credential hubapi.APICred
 		return usageReport{}, err
 	}
 	report.MonthlyCosts = &costs
+	spriteScope, spriteProjectID, spriteProjects := costScope, strings.TrimSpace(project), projects
+	if spriteProjectID == "" && !credential.EntryKey.RestrictsProjects() && hubscope.CanManageProjectSecrets(credential) {
+		spriteScope = "organization"
+		spriteProjects = nil
+	}
+	now := s.config.Clock()
+	if spriteProjects == nil || len(spriteProjects) > 0 {
+		spriteSpend, err := s.database.spriteSpend(ctx, s.config.Hosted.OrganizationID, spriteScope, spriteProjectID, usagecosts.SpriteSpendWindowAll, spriteProjects, now)
+		if err != nil {
+			if ctx.Err() != nil {
+				return usageReport{}, err
+			}
+			if s.config.Logger != nil {
+				s.config.Logger.WarnContext(ctx, "hosted usage sprite spend unavailable", "organization_id", s.config.Hosted.OrganizationID, "scope", spriteScope, "error", err)
+			}
+			reason := "sprite_spend_unavailable"
+			if errors.Is(err, reportstore.ErrPopulationExceeded) {
+				reason = "sprite_population_exceeded"
+			}
+			if fallback, fallbackErr := usagecosts.UnavailableSpriteSpendReport(s.config.Hosted.OrganizationID, spriteScope, spriteProjectID, usagecosts.SpriteSpendWindowAll, now, reason); fallbackErr == nil {
+				report.SpriteSpend = &fallback
+			}
+		} else {
+			report.SpriteSpend = &spriteSpend
+		}
+	} else if empty, emptyErr := usagecosts.BuildSpriteSpendReport(s.config.Hosted.OrganizationID, spriteScope, spriteProjectID, usagecosts.SpriteSpendWindowAll, now, nil, nil); emptyErr == nil {
+		report.SpriteSpend = &empty
+	}
 	return report, nil
 }

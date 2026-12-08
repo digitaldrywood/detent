@@ -173,6 +173,7 @@ type Runner struct {
 	Health           string                 `json:"health"`
 	ConnectionHealth string                 `json:"connection_health"`
 	LastHeartbeatAt  time.Time              `json:"last_heartbeat_at"`
+	CheckOnly        bool                   `json:"check_only,omitempty"`
 	Operations       []string               `json:"operations"`
 	Leases           []RunnerLease          `json:"leases"`
 }
@@ -213,6 +214,24 @@ type ProjectEligibility struct {
 	Policy     policy.Descriptor `json:"policy"`
 	Runners    []Eligibility     `json:"runners"`
 	Exclusions []Exclusion       `json:"exclusions"`
+}
+
+func HasCheckWorkerTag(tags []string) bool {
+	for _, tag := range tags {
+		switch strings.ToLower(strings.TrimSpace(tag)) {
+		case "remote_check", "remote-check", "check_worker", "check-worker":
+			return true
+		}
+	}
+	return false
+}
+
+func (r Routing) IsCheckWorker() bool {
+	return HasCheckWorkerTag(r.Tags)
+}
+
+func (r Runner) IsCheckWorker() bool {
+	return r.CheckOnly || r.Routing.IsCheckWorker()
 }
 
 func (r Routing) Normalized() Routing {

@@ -82,13 +82,13 @@ func (s *Service) hostedAPIKeys(c echo.Context) error {
 	credential, err := s.hostedKeyBrowser(c)
 	if err != nil {
 		if !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-			return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+			return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 		}
 		return s.hostedJSONError(c, http.StatusForbidden, "Sign in as an organization member to manage your API keys")
 	}
 	keys, err := s.hostedAPIKeysFor(c.Request().Context(), credential)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, struct {
 		Keys []hostedAPIKey `json:"keys"`
@@ -121,20 +121,20 @@ func (s *Service) createHostedAPIKey(c echo.Context) error {
 	credential, err := s.hostedKeyBrowser(c)
 	if err != nil {
 		if !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-			return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+			return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 		}
 		return s.hostedJSONError(c, http.StatusForbidden, "Sign in as an organization member to create an API key")
 	}
 	var request hostedKeyRequest
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if _, message := resolveHostedProjectAccess(request.ProjectAccess, request.Projects); message != "" {
 		return s.hostedJSONError(c, http.StatusUnprocessableEntity, message)
 	}
 	key, err := s.createHostedAPIKeyFor(c.Request().Context(), credential, request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusCreated, key)
 }
@@ -200,12 +200,12 @@ func (s *Service) revokeHostedAPIKey(c echo.Context) error {
 	credential, err := s.hostedKeyBrowser(c)
 	if err != nil {
 		if !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-			return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+			return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 		}
 		return s.hostedJSONError(c, http.StatusForbidden, "Sign in to revoke your API key")
 	}
 	if err := s.revokeHostedAPIKeyFor(c.Request().Context(), credential, c.Param("key")); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.NoContent(http.StatusNoContent)
 }

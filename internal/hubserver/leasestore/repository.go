@@ -95,6 +95,29 @@ type FencedLeaseLocker interface {
 	LockLease(context.Context, string) (Lease, error)
 }
 
+type PreProviderRetryRecord struct {
+	OrganizationID   tracker.OrganizationID
+	ProjectID        tracker.ProjectID
+	IssueID          int64
+	RunnerID         string
+	FailureSignature string
+	Streak           int
+	RetryEligibleAt  time.Time
+	AttemptID        string
+	FencingToken     int64
+	UpdatedAt        time.Time
+}
+
+type PreProviderRetryReader interface {
+	PreProviderRetry(context.Context, tracker.ProjectID, int64, string) (PreProviderRetryRecord, bool, error)
+}
+
+type PreProviderRetryWriter interface {
+	PreProviderRetryReader
+	RecordPreProviderRetry(context.Context, PreProviderRetryRecord) error
+	ClearPreProviderRetries(context.Context, tracker.ProjectID, int64) error
+}
+
 type Machine struct {
 	OrganizationID     tracker.OrganizationID
 	ID                 string
@@ -196,9 +219,10 @@ type Attempt struct {
 	CheckpointObjectKey       *string
 	CheckpointPreservesSource *bool `json:"-"`
 	ArtifactsObjectKey        *string
-	FailureSequence           *int64          `json:"-"`
-	IdentitySequence          int64           `json:"-"`
-	Identity                  AttemptIdentity `json:"-"`
+	FailureSequence           *int64                      `json:"-"`
+	IdentitySequence          int64                       `json:"-"`
+	Identity                  AttemptIdentity             `json:"-"`
+	Retry                     *tracker.NativeRetryReceipt `json:"-"`
 	StartedAt                 time.Time
 	UpdatedAt                 time.Time
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ type StorageConfig struct {
 	PostgresDSN  string
 	PostgresPool *pgxpool.Pool
 	Pool         platformstore.PoolConfig
+	migrations   fs.FS
 }
 
 func (c StorageConfig) validate() error {
@@ -167,7 +169,7 @@ func openEntryStores(ctx context.Context, cfg Config, keys *hubsecrets.Keyring) 
 	if err != nil {
 		return nil, nil, errors.New("open PostgreSQL entry pool")
 	}
-	r, err := platformstore.New(ctx, pool, platformstore.Config{Pool: cfg.Storage.Pool, SigningKey: cfg.SigningKey, Keys: keys, Now: cfg.Now})
+	r, err := platformstore.New(ctx, pool, platformstore.Config{Pool: cfg.Storage.Pool, SigningKey: cfg.SigningKey, Keys: keys, Now: cfg.Now, Migrations: cfg.Storage.migrations})
 	if err != nil {
 		pool.Close()
 		return nil, nil, err

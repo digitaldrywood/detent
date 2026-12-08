@@ -24,7 +24,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 )
 
-func createTestClient(t testing.TB, config Config, constructors ...Constructors) (*Client, error) {
+func CreateTestClient(t testing.TB, config Config, constructors ...Constructors) (*Client, error) {
 	t.Helper()
 	config.SessionTimings = api.SessionTimings{FlushInterval: 20 * time.Millisecond, ReportBackoff: 10 * time.Millisecond}
 	if config.HTTPClient == nil {
@@ -39,34 +39,34 @@ func createTestClient(t testing.TB, config Config, constructors ...Constructors)
 		lease.Transport = transport.Clone()
 	}
 	config.LeaseHTTPClient = &lease
-	fixture := &clientFixture{config: config, httpClient: config.HTTPClient, leaseHTTPClient: &lease}
+	fixture := &ClientFixture{Config: config, HTTPClient: config.HTTPClient, leaseHTTPClient: &lease}
 	if len(constructors) > 0 {
 		fixture.constructors = constructors[0]
 	}
-	fixture.baseURL, _ = url.Parse(config.URL)
+	fixture.BaseURL, _ = url.Parse(config.URL)
 	clock := config.Now
 	if clock == nil {
 		clock = time.Now
 	}
-	config.Now = func() time.Time { return clock().Add(time.Duration(fixture.offset.Load())) }
+	config.Now = func() time.Time { return clock().Add(time.Duration(fixture.Offset.Load())) }
 	config.ArtifactSettings = func() (string, int64) {
 		fixture.mu.RLock()
 		defer fixture.mu.RUnlock()
-		return fixture.config.ArtifactServiceID, fixture.config.ArtifactBytes
+		return fixture.Config.ArtifactServiceID, fixture.Config.ArtifactBytes
 	}
 	original := config.TokenSource
 	if original != nil {
 		config.TokenSource = func() string {
 			fixture.mu.RLock()
-			source := fixture.config.TokenSource
+			source := fixture.Config.TokenSource
 			fixture.mu.RUnlock()
 			return source()
 		}
 	}
 	requestClient := *config.HTTPClient
-	fixture.requests = testsupport.NewTransport(requestClient.Transport)
-	requestClient.Transport = fixture.requests
-	fixture.httpClient = &requestClient
+	fixture.Requests = testsupport.NewTransport(requestClient.Transport)
+	requestClient.Transport = fixture.Requests
+	fixture.HTTPClient = &requestClient
 	config.HTTPClient = &requestClient
 	renewalClient := *config.LeaseHTTPClient
 	fixture.renewals = testsupport.NewTransport(renewalClient.Transport)
@@ -81,40 +81,40 @@ func createTestClient(t testing.TB, config Config, constructors ...Constructors)
 	clientFixtures.Store(client, fixture)
 	t.Cleanup(func() {
 		clientFixtures.Delete(client)
-		fixture.httpClient.CloseIdleConnections()
+		fixture.HTTPClient.CloseIdleConnections()
 		renewalClient.CloseIdleConnections()
 	})
 	return client, nil
 }
 
-func fixtureSchedulerMachine(scheduler *Scheduler) Machine {
-	value, ok := schedulerFixtures.Load(scheduler)
+func FixtureSchedulerMachine(scheduler *Scheduler) Machine {
+	value, ok := SchedulerFixtures.Load(scheduler)
 	if !ok {
 		panic("scheduler fixture is not registered")
 	}
-	return value.(*schedulerFixture).config.Machine
+	return value.(*SchedulerFixture).Config.Machine
 }
 
-var schedulerFixtures sync.Map
+var SchedulerFixtures sync.Map
 
 type Scheduler = dispatch.Scheduler
 
-type schedulerFixture struct {
-	config SchedulerConfig
+type SchedulerFixture struct {
+	Config SchedulerConfig
 	now    atomic.Pointer[time.Time]
 }
 
-func fixtureClient(client *Client) *clientFixture {
+func FixtureClient(client *Client) *ClientFixture {
 	value, ok := clientFixtures.Load(client)
 	if !ok {
 		panic("client fixture is not registered")
 	}
-	return value.(*clientFixture)
+	return value.(*ClientFixture)
 }
 
 type SchedulerConfig = dispatch.SchedulerConfig
 
-func newTestScheduler(client *Client, config SchedulerConfig) (*Scheduler, error) {
+func NewTestScheduler(client *Client, config SchedulerConfig) (*Scheduler, error) {
 	if config.Machine.DisplayName == "" {
 		config.Machine.DisplayName = config.Machine.Hostname
 	}
@@ -128,16 +128,16 @@ func newTestScheduler(client *Client, config SchedulerConfig) (*Scheduler, error
 	if clock == nil {
 		clock = time.Now
 	}
-	state := &schedulerFixture{config: config}
+	state := &SchedulerFixture{Config: config}
 	config.Now = func() time.Time {
 		if instant := state.now.Load(); instant != nil {
 			return *instant
 		}
 		return clock()
 	}
-	constructors := fixtureClient(client).constructors
+	constructors := FixtureClient(client).constructors
 	config.ExecutionFactory = func(host executioncontract.ExecutionHost, view executioncontract.ExecutionClaim) executioncontract.Execution {
-		return wrap(constructors.New(host, view), view)
+		return Wrap(constructors.New(host, view), view)
 	}
 	config.CompletionRestorer = func(host executioncontract.ExecutionHost, ctx context.Context, request orchestrator.SchedulingRequest, issue connector.Issue, saved json.RawMessage) (orchestrator.Claimed, error) {
 		return checkpoint.RestoreCompletion(func(ctx context.Context, view executioncontract.ExecutionClaim, state checkpoint.State) (executioncontract.Execution, error) {
@@ -145,7 +145,7 @@ func newTestScheduler(client *Client, config SchedulerConfig) (*Scheduler, error
 			if err != nil {
 				return nil, err
 			}
-			return wrap(actual, view), nil
+			return Wrap(actual, view), nil
 		}, host, ctx, request, issue, saved)
 	}
 	if config.CapacityConfiguration == nil && client.Enrolled() {
@@ -156,12 +156,12 @@ func newTestScheduler(client *Client, config SchedulerConfig) (*Scheduler, error
 	}
 	scheduler, err := dispatch.NewScheduler(client, config)
 	if err == nil {
-		schedulerFixtures.Store(scheduler, state)
+		SchedulerFixtures.Store(scheduler, state)
 	}
 	return scheduler, err
 }
 
-func emptyProcessSource(context.Context, string) ([]int, error) { return nil, nil }
+func EmptyProcessSource(context.Context, string) ([]int, error) { return nil, nil }
 
 var clientFixtures sync.Map
 
@@ -173,61 +173,61 @@ func runnerSpriteName(hostname string) string {
 	return ""
 }
 
-func fixtureRunnerRequest(t testing.TB, client *Client, token, method, path string, input, output any) error {
+func FixtureRunnerRequest(t testing.TB, client *Client, token, method, path string, input, output any) error {
 	t.Helper()
-	fixture := fixtureClient(client)
+	fixture := FixtureClient(client)
 	fixture.mu.RLock()
-	config := fixture.config
+	config := fixture.Config
 	fixture.mu.RUnlock()
 	if err := runnerauth.ValidateHubURL(config.URL); err != nil {
 		return err
 	}
 	config.IdentityFile = ""
 	config.TokenSource = func() string { return token }
-	raw, err := createTestClient(t, config, fixture.constructors)
+	raw, err := CreateTestClient(t, config, fixture.constructors)
 	if err != nil {
 		return err
 	}
 	return raw.Request(t.Context(), method, path, input, output)
 }
 
-type clientFixture struct {
-	requests        *testsupport.Transport
+type ClientFixture struct {
+	Requests        *testsupport.Transport
 	renewals        *testsupport.Transport
 	constructors    Constructors
 	mu              sync.RWMutex
-	config          Config
-	baseURL         *url.URL
-	offset          atomic.Int64
-	httpClient      *http.Client
+	Config          Config
+	BaseURL         *url.URL
+	Offset          atomic.Int64
+	HTTPClient      *http.Client
 	leaseHTTPClient *http.Client
 }
 
-func (f *clientFixture) bearerToken(ctx context.Context) (string, error) {
+func (f *ClientFixture) bearerToken(ctx context.Context) (string, error) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	if f.config.IdentityFile != "" {
-		file, err := runnerauth.Load(f.config.IdentityFile)
+	if f.Config.IdentityFile != "" {
+		file, err := runnerauth.Load(f.Config.IdentityFile)
 		return "Bearer " + file.Credential, err
 	}
-	return "Bearer " + f.config.TokenSource(), nil
+	return "Bearer " + f.Config.TokenSource(), nil
 }
 
-func fixtureConfigureScheduler(t testing.TB, h *nativeChangeHub, configure func(*SchedulerConfig)) {
+func FixtureConfigureScheduler(t testing.TB, h *NativeChangeHub, configure func(*SchedulerConfig)) {
 	t.Helper()
-	value, ok := schedulerFixtures.Load(h.scheduler)
+	value, ok := SchedulerFixtures.Load(h.Scheduler)
 	if !ok {
 		panic("scheduler fixture is not registered")
 	}
-	config := value.(*schedulerFixture).config
+	config := value.(*SchedulerFixture).Config
 	configure(&config)
-	if config.Machine.Capacity != value.(*schedulerFixture).config.Machine.Capacity {
+	if config.Machine.Capacity != value.(*SchedulerFixture).Config.Machine.Capacity {
 		config.CapacityConfiguration = nil
-		file, err := runnerauth.Load(fixtureClient(h.scheduler.Transport()).config.IdentityFile)
+		file, err := runnerauth.Load(FixtureClient(h.Scheduler.Transport()).Config.IdentityFile)
 		if err != nil {
 			t.Fatal(err)
 		}
-		fleet, err := NewFleetClient(h.admin.Transport(), h.organization, nil)
+		fleet, err := NewFleetClient(h.Admin.Transport(), h.Organization, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -252,21 +252,30 @@ func fixtureConfigureScheduler(t testing.TB, h *nativeChangeHub, configure func(
 			}
 		}
 	}
-	scheduler, err := newTestScheduler(h.scheduler.Transport(), config)
+	scheduler, err := NewTestScheduler(h.Scheduler.Transport(), config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.scheduler = scheduler
+	h.Scheduler = scheduler
 }
 
 func SetSchedulerNow(scheduler *Scheduler, instant time.Time) {
-	value, ok := schedulerFixtures.Load(scheduler)
+	value, ok := SchedulerFixtures.Load(scheduler)
 	if !ok {
 		panic("scheduler fixture is not registered")
 	}
 	if instant.IsZero() {
-		value.(*schedulerFixture).now.Store(nil)
+		value.(*SchedulerFixture).now.Store(nil)
 	} else {
-		value.(*schedulerFixture).now.Store(&instant)
+		value.(*SchedulerFixture).now.Store(&instant)
 	}
+}
+
+type ExecutionRoundTrip = testsupport.RoundTrip
+
+func clientTestPolicy() policy.Descriptor {
+	return policy.Descriptor{
+		SourceRevision: strings.Repeat("a", 40), SourceDigest: policy.Digest([]byte("source")), ConfigDigest: policy.Digest([]byte("config")),
+		Gates: policy.Gates{Kind: "command", PlanReview: "human", PlanStopDigest: policy.Digest([]byte("Plan Review")), AutomatedReview: "optional", MergeMethod: "squash"},
+	}.WithID()
 }

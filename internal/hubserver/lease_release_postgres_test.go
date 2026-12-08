@@ -127,7 +127,7 @@ func TestPostgresLeaseReleaseRetriesAbortedTransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	failures := make(chan error, 1)
-	f.service.config.TenantRepository = leaseReleaseErrorRepository{Repository: f.service.config.TenantRepository.(*postgres.Repository), failures: failures}
+	wrapped := cloneServiceWithTenantRepository(t, f.service, leaseReleaseErrorRepository{Repository: f.service.config.TenantRepository.(*postgres.Repository), failures: failures})
 	path := "/api/v2/organizations/org_startup/projects/prj_runner/leases/" + string(f.leases[0].ID) + "/release"
 	request := tracker.NativeLeaseMutation{FencingToken: f.leases[0].FencingToken, Reason: "cancelled", CancelAttempt: true}
 	result := make(chan *httptest.ResponseRecorder, 1)
@@ -136,7 +136,7 @@ func TestPostgresLeaseReleaseRetriesAbortedTransaction(t *testing.T) {
 	go func() {
 		defer close(done)
 		response := httptest.NewRecorder()
-		f.service.Handler().ServeHTTP(response, newHubAPIRequest(t, http.MethodPost, path, f.tokens[0], request).WithContext(ctx))
+		wrapped.Handler().ServeHTTP(response, newHubAPIRequest(t, http.MethodPost, path, f.tokens[0], request).WithContext(ctx))
 		result <- response
 	}()
 	testenv.WaitUntil(t, ctx, func() error {

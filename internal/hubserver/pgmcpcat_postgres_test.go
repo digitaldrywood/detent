@@ -52,7 +52,7 @@ func TestPostgresMissingOperatorCatalog(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		version, err := eventstore.NewContent(service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{
+		version, err := eventstore.NewContent(service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{
 			OrganizationID: blocker.OrganizationID, ProjectID: blocker.ProjectID, WorkItemID: blocker.WorkItemID, RecordID: string(blocker.WorkItemID), Revision: 1,
 		}, blockerRaw)
 		if err != nil {
@@ -232,7 +232,7 @@ func TestPostgresMissingOperatorCatalog(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			issue, err := service.hydrateCanonicalWorkItemRecord(t.Context(), row, version)
+			issue, err := service.HydrateCanonicalWorkItemRecord(t.Context(), row, version)
 			if err != nil {
 				return err
 			}

@@ -686,7 +686,7 @@ func TestNativeRuntimeRunDetailPreservesHistoryEvidence(t *testing.T) {
 						}
 						response := httptest.NewRecorder()
 						request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, runtimePath, nil)
-						if err := service.nativeAPIError(echo.New().NewContext(request, response), err); err != nil {
+						if err := service.NativeAPIError(echo.New().NewContext(request, response), err); err != nil {
 							t.Fatal(err)
 						}
 						requireNativeStatus(t, response, http.StatusServiceUnavailable)
@@ -786,7 +786,7 @@ func TestNativeRuntimeRunDetailPreservesHistoryEvidence(t *testing.T) {
 
 func importRunDetailHistory(t *testing.T, f nativeFixture, issue tracker.NativeIssue, row leasestore.Attempt, run tracker.NativeRunData) {
 	t.Helper()
-	objects := f.service.runDetailStore()
+	objects := f.service.RunDetailStore()
 	payload, err := json.Marshal(run)
 	if err != nil {
 		t.Fatal(err)
@@ -1115,7 +1115,7 @@ func TestAttemptHydrationIntegrityStages(t *testing.T) {
 			}
 			response := func(failure error) *httptest.ResponseRecorder {
 				recorder := httptest.NewRecorder()
-				if err := service.nativeAPIError(echo.New().NewContext(httptest.NewRequest(http.MethodGet, "/", nil), recorder), failure); err != nil {
+				if err := service.NativeAPIError(echo.New().NewContext(httptest.NewRequest(http.MethodGet, "/", nil), recorder), failure); err != nil {
 					t.Fatal(err)
 				}
 				return recorder

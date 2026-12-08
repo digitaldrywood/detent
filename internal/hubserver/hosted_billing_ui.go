@@ -122,14 +122,14 @@ func (s *Service) hostedBillingReport(ctx context.Context, pages ...creditPageRe
 func (s *Service) hostedBillingExport(c echo.Context) error {
 	credential, err := s.hostedBillingOwner(c.Request().Context(), c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if err := s.hostedAudit(c.Request().Context(), credential.Hosted, "billing_exported", c.Path(), "", http.StatusOK); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	report, err := s.hostedBillingReport(c.Request().Context())
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, report)
 }
@@ -140,7 +140,7 @@ func (s *Service) hostedBillingPage(c echo.Context) error {
 		return s.hostedError(c, http.StatusForbidden, "Billing requires an organization owner without support impersonation")
 	}
 	if err := s.hostedAudit(c.Request().Context(), credential.Hosted, "billing_viewed", c.Path(), "", http.StatusOK); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	report, err := s.hostedBillingReport(c.Request().Context())
 	if err != nil {
@@ -291,11 +291,11 @@ func (s *Service) hostedBillingJSON(c echo.Context) error {
 	}
 	credential, err := s.hostedBillingOwner(c.Request().Context(), c)
 	if err != nil {
-		return s.refusedAPIError(c, http.StatusForbidden, "forbidden", "Billing requires an organization owner without support impersonation", hubapi.APIErrorResponse{Code: "forbidden", Message: "Billing requires an organization owner without support impersonation"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "forbidden", "Billing requires an organization owner without support impersonation", hubapi.APIErrorResponse{Code: "forbidden", Message: "Billing requires an organization owner without support impersonation"})
 	}
 	ctx := c.Request().Context()
 	if err := s.hostedAudit(ctx, credential.Hosted, "billing_viewed", c.Path(), "", http.StatusOK); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	view, err := s.readBillingView(ctx)
 	if err != nil {
@@ -309,7 +309,7 @@ func (s *Service) hostedBillingUsageJSON(c echo.Context) error {
 	cfg := s.hostedBillingConfig()
 	credential, err := s.hostedAdministrator(c)
 	if err != nil {
-		return s.refusedAPIError(c, http.StatusForbidden, "forbidden", "Plan and usage require owner or admin access", hubapi.APIErrorResponse{Code: "forbidden", Message: "Plan and usage require owner or admin access"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "forbidden", "Plan and usage require owner or admin access", hubapi.APIErrorResponse{Code: "forbidden", Message: "Plan and usage require owner or admin access"})
 	}
 	view, err := s.readBillingView(c.Request().Context())
 	if err != nil {
@@ -322,7 +322,7 @@ func (s *Service) hostedBillingUsageJSON(c echo.Context) error {
 	}
 	plan, complimentary, expiresAt, err := s.billingUsagePlan(c.Request().Context(), view.Entitlement)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	var renewsAt, cancelsAt *time.Time
 	subscription := view.State.Snapshot

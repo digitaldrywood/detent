@@ -26,7 +26,7 @@ import (
 
 func seedRetentionChange(t *testing.T, f *postgresStorageArchiveFixture, item tracker.NativeWorkItemID, landed, newVersion bool) tracker.ChangeRequest {
 	t.Helper()
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	change := tracker.ChangeRequest{ID: "chg_retention", OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: item, Title: "Retention change", Revision: 1, CreatedAt: f.now(), UpdatedAt: f.now()}
 	raw, err := json.Marshal(change)
 	if err != nil {
@@ -74,7 +74,7 @@ func updateRetentionChange(t *testing.T, f *postgresStorageArchiveFixture, chang
 	if err != nil {
 		t.Fatal(err)
 	}
-	row, err := eventstore.NewContent(f.service.runDetailStore()).PrepareChange(t.Context(), f.project.OrganizationID, raw)
+	row, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareChange(t.Context(), f.project.OrganizationID, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +190,7 @@ func TestNativeIssueRetentionRechecksCurrentAuthorityBeforeCommit(t *testing.T) 
 			f := newPostgresStorageArchiveFixture(t)
 			issue := f.closed(t)
 			f.clock.Add(int64(31 * 24 * time.Hour))
-			details := &retentionInterleavingDetails{DetailStore: f.service.runDetailStore()}
+			details := &retentionInterleavingDetails{DetailStore: f.service.RunDetailStore()}
 			details.interleave = func() {
 				f.checkIO(t)
 				switch change {
@@ -274,7 +274,7 @@ func TestNativeIssueRetentionRechecksCurrentAuthorityBeforeCommit(t *testing.T) 
 			}); err != nil {
 				t.Fatal(err)
 			}
-			details := &retentionInterleavingDetails{DetailStore: f.service.runDetailStore(), readKey: version.PayloadObjectKey, readError: fault.failure}
+			details := &retentionInterleavingDetails{DetailStore: f.service.RunDetailStore(), readKey: version.PayloadObjectKey, readError: fault.failure}
 			f.service.config.RunDetails = details
 			if err := f.service.retainClosedWorkItems(t.Context(), f.project.OrganizationID, f.now()); !errors.Is(err, fault.failure) {
 				t.Fatalf("item failure=%v want%v", err, fault.failure)

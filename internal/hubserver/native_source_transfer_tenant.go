@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -23,7 +24,7 @@ func (s *Service) transferNativeSourceCommand(ctx context.Context, scope hubscop
 	if strings.TrimSpace(request.IdempotencyKey) == "" || len(request.IdempotencyKey) > 128 {
 		return nil, hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required")
 	}
-	if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
+	if err := s.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return nil, err
 	}
 	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error { return s.authorizeSourceTransferTenant(ctx, r, scope) }); err != nil {
@@ -34,7 +35,7 @@ func (s *Service) transferNativeSourceCommand(ctx context.Context, scope hubscop
 	if err != nil {
 		return nil, err
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	previous, found, err := s.workItemRecordReceipt(ctx, scope, operation, request.IdempotencyKey, hash)
 	if err != nil {
 		return nil, err
@@ -49,11 +50,11 @@ func (s *Service) transferNativeSourceCommand(ctx context.Context, scope hubscop
 		}
 		return nil, err
 	}
-	row, version, err := s.readWorkItemRecord(ctx, scope, item)
+	row, version, err := s.ReadWorkItemRecord(ctx, scope, item)
 	if err != nil {
 		return nil, err
 	}
-	issue, err := s.hydrateWorkItemRecord(ctx, row, version)
+	issue, err := s.HydrateWorkItemRecord(ctx, row, version)
 	if err != nil {
 		return nil, err
 	}
@@ -213,6 +214,6 @@ func (s *Service) transferNativeSourceCommand(ctx context.Context, scope hubscop
 	if replay != nil {
 		return content.Receipt(ctx, *replay)
 	}
-	s.notifications.notify(dispatchNotificationKey(scope.Organization))
+	s.notifications.notify(claimapi.DispatchNotificationKey(scope.Organization))
 	return raw, nil
 }

@@ -10,7 +10,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
@@ -23,6 +25,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
 	"github.com/digitaldrywood/detent/internal/runner/prompt"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -157,6 +160,27 @@ func NativeDispositionFromMessage(message string) *tracker.NativeDisposition {
 
 type AvailabilityExecution interface {
 	AvailabilityDeadline() time.Time
+}
+
+type RetryReceiptExecution interface {
+	RetryReceipt() *tracker.NativeRetryReceipt
+}
+
+type PreProviderRefusalExecution interface {
+	PreProviderRefusal() bool
+}
+
+func ExecutionRetryReceipt(execution Execution) *tracker.NativeRetryReceipt {
+	owner, ok := execution.(RetryReceiptExecution)
+	if !ok {
+		return nil
+	}
+	return owner.RetryReceipt()
+}
+
+func preProviderRefusalExecution(execution Execution) bool {
+	owner, ok := execution.(PreProviderRefusalExecution)
+	return ok && owner.PreProviderRefusal()
 }
 
 func availabilityStopped(execution Execution, err error, now time.Time) bool {
@@ -319,10 +343,27 @@ func attemptDiffRequest(diffs workspace.FileDiffs) tracker.AttemptDiffRequest {
 	return request
 }
 
-func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, error) {
-	if req.Issue.IsolationPolicy != nil {
-		ctx = isolation.WithPolicy(ctx, *req.Issue.IsolationPolicy)
+func (r *Runner) withIsolationPolicy(ctx context.Context, issuePolicy *isolation.Policy, workflow config.Workflow) context.Context {
+	var policy isolation.Policy
+	switch {
+	case issuePolicy != nil:
+		policy = *issuePolicy
+	default:
+		existing, ok := isolation.FromContext(ctx)
+		if !ok {
+			return ctx
+		}
+		policy = existing
 	}
+	if policy.Tier == isolation.Sandbox {
+		policy.AllowLocalBinding = policy.AllowLocalBinding || workflow.Config.Worker.EffectiveAllowLocalBinding()
+	}
+	return isolation.WithPolicy(ctx, policy)
+}
+
+func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, error) {
+	workflow, _, _, _ := r.runtimeSnapshot()
+	ctx = r.withIsolationPolicy(ctx, req.Issue.IsolationPolicy, workflow)
 
 	release := r.keepAwake(ctx)
 	defer release()
@@ -393,6 +434,21 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		req.activeWorkspacePath = &atomic.Pointer[string]{}
 	}
 	if tools, handler := r.inSessionReviewTools(&req); len(tools) != 0 {
+		previous := req.AgentToolHandler
+		req.AgentTools = append(append([]AgentTool(nil), req.AgentTools...), tools...)
+		req.AgentToolHandler = func(ctx context.Context, call AgentToolCall) (AgentToolResult, error) {
+			for _, tool := range tools {
+				if call.Name == tool.Name {
+					return handler(ctx, call)
+				}
+			}
+			if previous != nil {
+				return previous(ctx, call)
+			}
+			return AgentToolResult{Content: "unsupported tool"}, nil
+		}
+	}
+	if tools, handler := r.inSessionRemoteCheckTools(&req); len(tools) != 0 {
 		previous := req.AgentToolHandler
 		req.AgentTools = append(append([]AgentTool(nil), req.AgentTools...), tools...)
 		req.AgentToolHandler = func(ctx context.Context, call AgentToolCall) (AgentToolResult, error) {
@@ -567,8 +623,8 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		prepareCtx, prepareCancel := finishCtx, func() {}
 		if outcome == "succeeded" {
 			workflow, runtime, _, _ := r.runtimeSnapshot()
-			role := runtime.effectiveRunRole(req.executionRole())
-			_, _, backend, routeErr := runtime.selectRequestBackend(req, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
+			role := req.executionRole()
+			_, _, backend, routeErr := agentselect.SelectRequestBackend(runtime.backendSet(), req.selectionRequest(), runworkspace.SelectorContext(req.SelectorContext, workflow), role)
 			if routeErr != nil {
 				runErr = errors.Join(runErr, routeErr)
 				outcome = "failed"
@@ -643,10 +699,15 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		runErr = errors.Join(runErr, cause)
 		outcome = "interrupted"
 	}
-	if (!req.DeferExecutionFinish || !prepared) && (!sourceUnavailable || executionCancellation(req) != nil || context.Cause(guarded) != nil) {
+	preProviderRefusal := preProviderRefusalExecution(req.Execution)
+	if (!req.DeferExecutionFinish || !prepared || preProviderRefusal) && (!sourceUnavailable || executionCancellation(req) != nil || context.Cause(guarded) != nil) {
 		finalCtx, finalCancel := context.WithTimeout(context.WithoutCancel(guarded), r.afterRunTimeout)
 		defer finalCancel()
-		if err := req.Execution.Finish(finalCtx, outcome); err != nil {
+		finishOutcome := outcome
+		if preProviderRefusal {
+			finishOutcome = "failed"
+		}
+		if err := req.Execution.Finish(finalCtx, finishOutcome); err != nil {
 			runErr = errors.Join(runErr, err)
 		}
 	}
@@ -861,7 +922,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 					opts.GitHubClient = issue.Landing.GitHubClient
 				}
 				if opts.GitHubClient == nil {
-					client, _, err := r.nativeLandingGitHubClient(ctx, req, workerGitHubPolicy{})
+					client, _, err := r.nativeLandingGitHubClient(ctx, req, workergithub.Policy{})
 					if err != nil {
 						return opts, fmt.Errorf("prepare required GitHub PR; verify runner authentication and retry with retained source: %w", err)
 					}
@@ -943,26 +1004,9 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 		phaseCompleted = ok && verifier.VerifyReviewTree(ctx, info, issue) == nil
 	}
 	if phaseCompleted && req.finalizeNativeWork && finalizationErr == nil && ctx.Err() == nil && !req.retainCheckpoint {
-		publicationIssue := issue
-		var previous workspace.PhaseSource
-		if latest := req.publishedPhaseSource; latest != nil && latest.HeadSHA != "" {
-			previous = *latest
-		} else if carry := req.phaseContinuation; carry != nil && carry.LastPushed != nil {
-			receipt := carry.LastPushed
-			previous = workspace.PhaseSource{Branch: receipt.Branch, HeadSHA: receipt.HeadSHA, TreeSHA: receipt.TreeSHA}
-		}
-		if previous.HeadSHA != "" && (issue.NativeRework || issue.NoChangeNeeded || req.Execution.Recovery().SourceVersionID != "") {
-			if publisher, ok := backend.(itemPhaseWorkspace); ok {
-				expected, err := publisher.PreserveItemPhaseHistory(ctx, info, issue, previous, req.verifyPhaseAuthority)
-				publicationIssue.ExpectedPhaseRemoteHead = expected
-				finalizationErr = failedStep("publication", err)
-			}
-		}
+		finalizationErr = r.recordAgentStep(ctx, req, backend, info, issue, req.retainedReview.message)
 		if finalizationErr == nil {
-			finalizationErr = r.recordAgentStep(ctx, req, backend, info, issue, req.retainedReview.message)
-		}
-		if finalizationErr == nil {
-			finalizationErr = publishItemPhase(ctx, req, backend, info, publicationIssue, "implement", "")
+			finalizationErr = publishItemPhase(ctx, req, backend, info, issue, "implement", "")
 		}
 	}
 	if req.finalizeNativeWork && finalizationErr == nil && ctx.Err() == nil && !req.retainCheckpoint {
@@ -992,6 +1036,8 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 						if runErr == nil {
 							if previous.Step != "" && previous.Validation != nil && previous.Validation.Command == command && previous.Validation.ExitCode == 0 && previous.Validation.HeadSHA == head {
 								receipt = *previous.Validation
+							} else if r.remoteCheckClient != nil && strings.TrimSpace(info.Path) != "" {
+								receipt, runErr = r.runRemoteValidationCommand(ctx, &req, info, validationIssue, command)
 							} else {
 								receipt, runErr = commands.RunReviewCommand(ctx, info, validationIssue, command)
 							}
@@ -1205,7 +1251,7 @@ func (r *Runner) lookupNativeResumeState(ctx context.Context, req RunRequest, ru
 	identity := previous.Identity
 	model := identity.Model
 	if previous.Runtime != nil {
-		model = effectiveModel(previous.Runtime.Identity.RequestedModel.Value, previous.Runtime.Identity.ResolvedModel.Value, model)
+		model = agentselect.EffectiveModel(previous.Runtime.Identity.RequestedModel.Value, previous.Runtime.Identity.ResolvedModel.Value, model)
 	}
 	state, err := resumeStore.LatestAgentResumeState(ctx, store.AgentResumeLookup{
 		NativeAttemptID:  previous.AttemptID,
@@ -1228,7 +1274,7 @@ func (r *Runner) lookupNativeResumeState(ctx context.Context, req RunRequest, ru
 	if capacity, ok := req.Execution.(ProviderCapacityExecution); ok && req.RecoveryAttemptID == 0 && !state.RuntimeIdentity.IsZero() {
 		reserved := capacity.ProviderCapacity()
 		saved := state.RuntimeIdentity
-		savedModel := effectiveModel(saved.RequestedModel.Value, saved.ResolvedModel.Value, model)
+		savedModel := agentselect.EffectiveModel(saved.RequestedModel.Value, saved.ResolvedModel.Value, model)
 		if reserved != nil && (reserved.Role != state.AgentRole || reserved.Backend != saved.BackendID || reserved.Model != savedModel) {
 			return store.AgentResumeState{}, nil
 		}
@@ -1354,7 +1400,7 @@ func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend Agen
 	if state.DetentSessionID == 0 && req.ResumeState.DetentSessionID > 0 {
 		state = req.ResumeState
 	}
-	sessionAvailable := resumeIdentityComplete && !agentResumeStateEmpty(state) && verifyAgentResume(ctx, backend, process, agentResumeFromState(state)) == nil
+	candidateSession := resumeIdentityComplete && !agentResumeStateEmpty(state)
 	if issue.Source != nil {
 		if err := req.Execution.Validate(ctx); err != nil {
 			return store.AgentResumeState{}, err
@@ -1362,50 +1408,34 @@ func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend Agen
 	}
 	startHead := info.StartHeadSHA
 	recovery := req.Execution.Recovery()
-	action, reason := nativeRecoveryAction(recovery, local, sessionAvailable, state, identity, req.operatorFreshRetry() || !resumeIdentityComplete, issue.Source, issue.AttemptWorkspace.Attempt, startHead)
+	operatorFresh := req.operatorFreshRetry() || !resumeIdentityComplete
+	resolveAction := func(currentRecovery tracker.NativeRecovery) (string, string, error) {
+		action, reason := nativeRecoveryAction(currentRecovery, local, candidateSession, state, identity, operatorFresh, issue.Source, issue.AttemptWorkspace.Attempt, startHead)
+		if action != "resume_session" {
+			return action, reason, nil
+		}
+		verifyErr := verifyAgentResume(ctx, backend, process, agentResumeFromState(state))
+		if resumeVerifyFatalError(verifyErr) {
+			return "", "", verifyErr
+		}
+		if verifyErr != nil && ctx.Err() != nil {
+			return "", "", context.Cause(ctx)
+		}
+		if verifyErr == nil {
+			return action, reason, nil
+		}
+		action, reason = nativeRecoveryAction(currentRecovery, local, false, state, identity, operatorFresh, issue.Source, issue.AttemptWorkspace.Attempt, startHead)
+		if reason == "session_restart_required" {
+			reason = resumeUnavailableRecoveryReason(verifyErr)
+		}
+		return action, reason, nil
+	}
+	action, reason, err := resolveAction(recovery)
+	if err != nil {
+		return store.AgentResumeState{}, err
+	}
 	if reason == "publication_reconciliation_required" && !nativePublicationRecovery(req.Execution.Recovery(), local, identity, issue.Source) {
 		return store.AgentResumeState{}, fmt.Errorf("%w: publication requires verified current source before reconciliation", ErrNativeRecoveryRequired)
-	}
-	if issue.NativeRework && reason == "local_checkpoint_changed" && local != nil {
-		if preparer, ok := source.(workspace.ReworkPreparer); ok {
-			if err := req.Execution.Validate(ctx); err != nil {
-				return store.AgentResumeState{}, err
-			}
-			recovery := req.Execution.Recovery()
-			sourceAttempt := recovery.SourceAttempt()
-			if sourceAttempt == nil || sourceAttempt.Checkpoint == nil {
-				return store.AgentResumeState{}, fmt.Errorf("%w: checkpoint_unavailable", ErrNativeRecoveryRequired)
-			}
-			checkpoint := sourceAttempt.Checkpoint
-			verified, err := preparer.VerifyReworkRecovery(ctx, info, issue, checkpoint.HeadSHA, checkpoint.WorkspaceDigest, *local)
-			if err != nil && !errors.Is(err, workspace.ErrMergeResolutionInvalid) {
-				return store.AgentResumeState{}, nativeGitError("verify native rework", err)
-			}
-			if err := req.Execution.Validate(ctx); err != nil {
-				return store.AgentResumeState{}, err
-			}
-			if verified && err == nil && checkpoint.WorktreeState == "unpushed" {
-				reconciled := *checkpoint
-				observed := executionCheckpoint(local)
-				reconciled.HeadSHA, reconciled.WorkspaceDigest, reconciled.WorktreeState = observed.HeadSHA, observed.WorkspaceDigest, observed.WorktreeState
-				recovery.Attempts = append([]tracker.NativeAttempt(nil), recovery.Attempts...)
-				for i := range recovery.Attempts {
-					if recovery.Attempts[i].AttemptID == sourceAttempt.AttemptID {
-						recovery.Attempts[i].Checkpoint = &reconciled
-						break
-					}
-				}
-				action, reason = nativeRecoveryAction(recovery, local, sessionAvailable, state, identity, req.operatorFreshRetry() || !resumeIdentityComplete, issue.Source, issue.AttemptWorkspace.Attempt, startHead)
-				if action != "manual_recovery" {
-					if err := req.Execution.Start(ctx, identity); err != nil {
-						return store.AgentResumeState{}, err
-					}
-					if err := req.Execution.Checkpoint(ctx, reconciled); err != nil {
-						return store.AgentResumeState{}, err
-					}
-				}
-			}
-		}
 	}
 	r.logWorkerEvent(req.Issue, "worker_native_recovery", "action", action, "reason", reason)
 	if action == "manual_recovery" {
@@ -1424,6 +1454,34 @@ func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend Agen
 	req.ResumeState = state
 	req.RetryMode = RetryModeResume
 	return state, nil
+}
+
+const maxResumeUnavailableReasonBytes = 256
+
+func resumeUnavailableRecoveryReason(err error) string {
+	const prefix = "resume_unavailable"
+	if err == nil {
+		return prefix
+	}
+	detail := err.Error()
+	if before, _, ok := strings.Cut(detail, ": stderr:"); ok {
+		detail = before
+	}
+	detail = strings.Join(strings.Fields(detail), " ")
+	if detail == "" {
+		return prefix
+	}
+	full := prefix + ": " + detail
+	if len(full) <= maxResumeUnavailableReasonBytes {
+		return full
+	}
+	const ellipsis = "..."
+	limit := maxResumeUnavailableReasonBytes - len(ellipsis)
+	trimmed := full[:limit]
+	for len(trimmed) > len(prefix)+2 && !utf8.ValidString(trimmed) {
+		trimmed = trimmed[:len(trimmed)-1]
+	}
+	return strings.TrimRight(trimmed, " ") + ellipsis
 }
 
 func nativeRecoveryPrompt(execution Execution) (string, error) {
@@ -1540,7 +1598,7 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	if !cfg.Enabled {
 		return nil
 	}
-	_, _, backend, routeErr := runtime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleValidator)
+	_, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleValidator)
 	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, durationFromMillis(cfg.TurnTimeoutMS)), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 	defer cancel()
 	input, err := execution.ValidatorVersion(ctx)
@@ -1614,7 +1672,7 @@ func (r *Runner) reviewNativeChange(ctx context.Context, req RunRequest) (approv
 	if !ok {
 		return false, errors.New("required native implementation review producer is unavailable")
 	}
-	_, _, backend, routeErr := runtime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), runtime.effectiveRunRole(RoleReview))
+	_, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleReview)
 	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, 0), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 	defer cancel()
 	input, err := execution.ReviewVersion(ctx)

@@ -312,7 +312,7 @@ func (f *relayFixture) open(t *testing.T, body map[string]any) string {
 func (f *relayFixture) dispatchItem(t *testing.T) string {
 	t.Helper()
 	var page claimstore.CandidatePage
-	if err := f.service.accessRead(t.Context(), f.project.OrganizationID, func(reader tenantstore.Reader) error {
+	if err := f.service.AccessRead(t.Context(), f.project.OrganizationID, func(reader tenantstore.Reader) error {
 		var err error
 		page, err = reader.CandidatePage(t.Context(), claimstore.CandidateQuery{ProjectID: f.project.ID, WorkspaceLane: true, AvailableAt: f.at(), Limit: 1})
 		return err
@@ -507,7 +507,7 @@ func (f *relayFixture) queuedRun(t *testing.T, action workspacesession.Action) s
 func (f *relayFixture) runRow(t *testing.T, runID string) actionRunRecord {
 	t.Helper()
 	var row postgres.ActionRun
-	if err := f.service.accessRead(t.Context(), f.project.OrganizationID, func(reader tenantstore.Reader) error {
+	if err := f.service.AccessRead(t.Context(), f.project.OrganizationID, func(reader tenantstore.Reader) error {
 		var err error
 		row, err = reader.(postgres.RelayActionReader).ActionRun(t.Context(), postgres.ActionRunInput{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, ID: runID})
 		return err

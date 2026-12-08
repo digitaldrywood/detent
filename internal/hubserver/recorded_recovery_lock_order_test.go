@@ -80,13 +80,13 @@ func TestRecordedRecoveryDoesNotHoldGraphWhileWaitingForClaimRunner(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	originalPostgres, originalAccess, originalTenant := f.service.database.postgres, f.service.config.AccessRepository, f.service.config.TenantRepository
-	t.Cleanup(func() {
-		f.service.database.postgres, f.service.config.AccessRepository, f.service.config.TenantRepository = originalPostgres, originalAccess, originalTenant
+	db := cloneDatabase(f.service.database)
+	db.postgres = repository
+	wrapped := cloneServiceWithConfig(t, f.service, func(cfg *Config) {
+		cfg.AccessRepository = repository
+		cfg.TenantRepository = repository
 	})
-	f.service.database.postgres = repository
-	f.service.config.AccessRepository = repository
-	f.service.config.TenantRepository = repository
+	wrapped.database = db
 	org := tracker.OrganizationID("org_startup")
 	project := tracker.ProjectID("prj_runner")
 	base := "/api/v2/organizations/org_startup/projects/prj_runner"
@@ -95,10 +95,10 @@ func TestRecordedRecoveryDoesNotHoldGraphWhileWaitingForClaimRunner(t *testing.T
 	data.Sequence = 2
 	data.Outcome = "succeeded"
 	data.Disposition = &tracker.NativeDisposition{Status: workpad.StatusBlocked, Blockers: true, ReasonCode: "instance_limitation", BlockerEvidence: []workpad.Blocker{{Ref: "instance:example", Reason: "Example repair", Owner: workpad.BlockerOwnerInstance}}}
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.tokens[0], tracker.NativeRunEvent{Mutation: tracker.Mutation{IdempotencyKey: "finish-blocked"}, Type: "run.finished", SchemaVersion: 1, Data: data}), http.StatusOK)
-	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, base+"/leases/"+string(f.leases[0].ID)+"/release", f.tokens[0], tracker.NativeLeaseMutation{FencingToken: f.leases[0].FencingToken, Reason: "completed"}), http.StatusNoContent)
+	requireNativeStatus(t, performHubAPIRequest(t, wrapped, http.MethodPost, path+"/events", f.tokens[0], tracker.NativeRunEvent{Mutation: tracker.Mutation{IdempotencyKey: "finish-blocked"}, Type: "run.finished", SchemaVersion: 1, Data: data}), http.StatusOK)
+	requireNativeStatus(t, performHubAPIRequest(t, wrapped, http.MethodPost, base+"/leases/"+string(f.leases[0].ID)+"/release", f.tokens[0], tracker.NativeLeaseMutation{FencingToken: f.leases[0].FencingToken, Reason: "completed"}), http.StatusNoContent)
 	var issue tracker.NativeIssue
-	currentResponse := performHubAPIRequest(t, f.service, http.MethodGet, path, f.tokens[0], nil)
+	currentResponse := performHubAPIRequest(t, wrapped, http.MethodGet, path, f.tokens[0], nil)
 	requireNativeStatus(t, currentResponse, http.StatusOK)
 	decodeHubResponse(t, currentResponse, &issue)
 	issue.State = "Blocked"
@@ -110,7 +110,7 @@ func TestRecordedRecoveryDoesNotHoldGraphWhileWaitingForClaimRunner(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	version, err := content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: org, ProjectID: project, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: int64(issue.Revision)}, raw)
 	if err != nil {
 		t.Fatal(err)
@@ -168,16 +168,15 @@ func TestRecordedRecoveryDoesNotHoldGraphWhileWaitingForClaimRunner(t *testing.T
 	member.Role.Slug = "owner"
 	provider.members[member.ID] = member
 	provider.mu.Unlock()
-	selectPostgresHubTestOrganization(f.service, org)
-	response := performHubAPIRequest(t, f.service, http.MethodPost, base+"/work-items", "example_recovery_admin", tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "competing-claim"}, Title: "Example competing issue", Body: workItemRecordBody, State: "Todo"})
+	response := performHubAPIRequest(t, wrapped, http.MethodPost, base+"/work-items", "example_recovery_admin", tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "competing-claim"}, Title: "Example competing issue", Body: workItemRecordBody, State: "Todo"})
 	requireNativeStatus(t, response, http.StatusOK)
 	var other tracker.NativeIssue
 	decodeHubResponse(t, response, &other)
 
-	currentResponse = performHubAPIRequest(t, f.service, http.MethodGet, path, f.tokens[0], nil)
+	currentResponse = performHubAPIRequest(t, wrapped, http.MethodGet, path, f.tokens[0], nil)
 	requireNativeStatus(t, currentResponse, http.StatusOK)
 	decodeHubResponse(t, currentResponse, &issue)
-	credential, status, err := f.service.authenticateTenantAPIHash(t.Context(), org, apikey.HashToken(f.tokens[0]), "", "")
+	credential, status, err := wrapped.authenticateTenantAPIHash(t.Context(), org, apikey.HashToken(f.tokens[0]), "", "")
 	if err != nil || status != http.StatusOK {
 		t.Fatalf("recovery fixture authentication: %d %v", status, err)
 	}
@@ -191,11 +190,12 @@ func TestRecordedRecoveryDoesNotHoldGraphWhileWaitingForClaimRunner(t *testing.T
 		t.Fatal(err)
 	}
 	recovery := tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "recover-blocked", LeaseID: f.leases[0].ID, FencingToken: f.leases[0].FencingToken}, ExpectedRevision: issue.Revision, State: "Todo", Reason: "dependency_ready", ReasonDetail: "recorded blocker recovery", BlockerAttemptID: data.AttemptID, PolicyID: f.policy.PolicyID}
-	if _, err := f.service.prepareRecordedRecoveryTenant(t.Context(), scope, source, issue, recovery); err != nil {
+	if _, err := wrapped.prepareRecordedRecoveryTenant(t.Context(), scope, source, issue, recovery); err != nil {
 		t.Fatalf("invalid recovery fixture: %v", err)
 	}
 	interleave := &recoveryClaimInterleave{Repository: repository, reached: make(chan struct{}), release: make(chan struct{})}
-	f.service.config.TenantRepository = interleave
+	interleaveService := cloneServiceWithTenantRepository(t, wrapped, interleave)
+	interleaveService.database = db
 	ctx, cancel := context.WithCancel(testenv.WaitContext(t, t.Context()))
 	var workers sync.WaitGroup
 	var release sync.Once
@@ -204,7 +204,7 @@ func TestRecordedRecoveryDoesNotHoldGraphWhileWaitingForClaimRunner(t *testing.T
 	claimRequest := newHubAPIRequest(t, http.MethodPost, base+"/claims", f.tokens[0], claim).WithContext(context.WithValue(ctx, recoveryClaimInterleaveKey{}, true))
 	claimResponse := httptest.NewRecorder()
 	claimDone := make(chan struct{})
-	workers.Go(func() { defer close(claimDone); f.service.Handler().ServeHTTP(claimResponse, claimRequest) })
+	workers.Go(func() { defer close(claimDone); interleaveService.Handler().ServeHTTP(claimResponse, claimRequest) })
 	select {
 	case <-interleave.reached:
 	case <-claimDone:
@@ -220,7 +220,10 @@ func TestRecordedRecoveryDoesNotHoldGraphWhileWaitingForClaimRunner(t *testing.T
 	recoveryRequest := newHubAPIRequest(t, http.MethodPost, path+"/workflow", f.tokens[0], recovery).WithContext(ctx)
 	recoveryResponse := httptest.NewRecorder()
 	recoveryDone := make(chan struct{})
-	workers.Go(func() { defer close(recoveryDone); f.service.Handler().ServeHTTP(recoveryResponse, recoveryRequest) })
+	workers.Go(func() {
+		defer close(recoveryDone)
+		interleaveService.Handler().ServeHTTP(recoveryResponse, recoveryRequest)
+	})
 	var waitingQuery string
 	testenv.WaitUntil(t, ctx, func() error {
 		select {
@@ -261,7 +264,7 @@ func TestRecordedRecoveryDoesNotHoldGraphWhileWaitingForClaimRunner(t *testing.T
 	}
 	requireNativeStatus(t, claimResponse, http.StatusOK)
 	requireNativeStatus(t, recoveryResponse, http.StatusOK)
-	replay := performHubAPIRequest(t, f.service, http.MethodPost, path+"/workflow", f.tokens[0], recovery)
+	replay := performHubAPIRequest(t, wrapped, http.MethodPost, path+"/workflow", f.tokens[0], recovery)
 	requireNativeStatus(t, replay, http.StatusOK)
 	if replay.Body.String() != recoveryResponse.Body.String() {
 		t.Fatal("recovery replay changed committed receipt")

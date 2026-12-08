@@ -68,7 +68,7 @@ func (s *Service) maintainOnboardingPage(ctx context.Context, organization track
 	if err := hubmaintenance.RequireAllowance(ctx, string(organization), integrationPageMaintenanceBytes); err != nil {
 		return false, err
 	}
-	if _, ok := s.runDetailStore().(*hubmaintenance.Details); !ok {
+	if _, ok := s.RunDetailStore().(*hubmaintenance.Details); !ok {
 		return false, errors.New("maintenance requires byte-limited payload storage")
 	}
 	var candidate projectstore.OnboardingCandidate
@@ -130,7 +130,7 @@ func (s *Service) getOnboardingPage(c echo.Context) error {
 			return err
 		}
 		return s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+			if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 				return err
 			}
 			reader, ok := r.(projectstore.OnboardingPageReader)
@@ -151,12 +151,12 @@ func (s *Service) getOnboardingPage(c echo.Context) error {
 		value = onboardingpage.Summary(value)
 	}
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	c.Response().Header().Set("Cache-Control", "no-store")
 	if scope.Credential.Hosted != nil && (!hubscope.HostedReadRequest(c) || scope.Credential.Hosted.SupportActor != "") {
 		if err := s.hostedAudit(c.Request().Context(), scope.Credential.Hosted, "action", c.Request().Method+" "+c.Path(), string(scope.Project), 0); err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 	}
 	return c.JSON(http.StatusOK, value)

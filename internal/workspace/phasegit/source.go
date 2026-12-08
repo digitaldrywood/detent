@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
@@ -13,7 +12,6 @@ import (
 )
 
 type Command func(context.Context, ...string) (string, error)
-type RemoteHead func(context.Context, string, string, string) (string, bool, error)
 
 func Head(ctx context.Context, path string) (string, string, error) {
 	return readHead(func(args ...string) (string, error) { return gitexec.ReadPublicationSource(ctx, path, args...) })
@@ -84,23 +82,15 @@ func Push(ctx context.Context, path, owner, branch, repository string, expectedR
 		if err != nil {
 			return err
 		}
+		if previous == head {
+			return authorize(ctx)
+		}
 		expected := previous
 		if expectedRemoteHead != nil {
 			expected = *expectedRemoteHead
-		}
-		if previous != expected && previous != head {
-			return moved()
-		}
-		if expected != "" && expected != head {
-			if _, err := read("merge-base", "--is-ancestor", expected, head); err != nil {
-				if ctx.Err() != nil {
-					return context.Cause(ctx)
-				}
-				return errors.Join(moved(), err)
+			if previous != expected {
+				return moved()
 			}
-		}
-		if previous == head {
-			return authorize(ctx)
 		}
 		refspec, lease := head+":"+ref, "--force-with-lease="+ref+":"+expected
 		var pushErr error
@@ -129,45 +119,6 @@ func Push(ctx context.Context, path, owner, branch, repository string, expectedR
 		return "", "", "", err
 	}
 	return branch, head, tree, nil
-}
-
-func PreserveHistory(ctx context.Context, path, identifier string, previous model.PhaseSource, fetch, authorize func(context.Context) error, commit Command, remoteHead RemoteHead, moved error) (string, error) {
-	head, tree, err := Head(ctx, path)
-	if err != nil || head == previous.HeadSHA {
-		return "", err
-	}
-	if err := fetch(ctx); err != nil {
-		return "", err
-	}
-	if err := gitexec.VerifyPublicationAncestry(ctx, path, previous.HeadSHA, head); err == nil {
-		return "", nil
-	} else {
-		var commandErr *gitexec.CommandError
-		if !errors.As(err, &commandErr) || commandErr.ExitCode != 1 {
-			return "", err
-		}
-	}
-	remote, exists, err := remoteHead(ctx, path, gitexec.DefaultRemote, previous.Branch)
-	if err != nil {
-		return "", err
-	}
-	if !exists || remote != previous.HeadSHA {
-		return "", moved
-	}
-	if err := authorize(ctx); err != nil {
-		return "", err
-	}
-	if _, err := commit(ctx, "-c", "core.hooksPath="+os.DevNull, "merge", "--no-ff", "-s", "ours", "-m", "fix: retain phase history for "+identifier, previous.HeadSHA); err != nil {
-		return "", err
-	}
-	_, observedTree, err := Head(ctx, path)
-	if err != nil {
-		return "", err
-	}
-	if observedTree != tree {
-		return "", errors.New("preserving the item branch changed the completed source tree")
-	}
-	return remote, nil
 }
 
 func Fetch(ctx context.Context, branch string, source model.PhaseSource, repository func(context.Context) string, expectedRepository string, acquire func(context.Context) (func(), error), git Command) error {

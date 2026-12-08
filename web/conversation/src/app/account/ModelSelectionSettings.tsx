@@ -26,7 +26,15 @@ import { useMutation, useResource } from "./useResource.ts";
 
 const EFFORTS = ["low", "medium", "high", "xhigh"];
 const LEVEL_ORDER = ["normal", "complex", "very_complex"];
-const STAGE_ORDER = ["plan", "code", "rework", "merge", "validator", "routine", "security_audit"];
+const STAGE_ORDER = ["plan", "code", "rework", "review", "merge", "validator", "routine", "security_audit"];
+const STAGE_BACKENDS: readonly Option[] = [
+  { value: "", label: "Default backend" },
+  { value: "codex", label: "Codex" },
+  { value: "claude_code", label: "Claude Code" },
+  { value: "antigravity", label: "Antigravity" },
+  { value: "opencode", label: "OpenCode" },
+  { value: "pi_agent", label: "Pi" },
+];
 type SelectionStage = NonNullable<CloudSelection["stages"]>[string];
 type Option = { value: string; label: string };
 const isolateControl = { onFocus: (event: React.FocusEvent) => event.stopPropagation() };
@@ -110,13 +118,36 @@ function modelChoice(model: string, selection: CloudSelection): string {
   if (model && model === selection.complex_model) return "complex";
   return model;
 }
+function backendMatchesProvider(backend: string, provider: string): boolean {
+  const b = backend.trim().toLowerCase();
+  const p = provider.trim().toLowerCase();
+  if (!b || !p) return true;
+  if (b === p) return true;
+  if (b === "claude_code") return p.includes("claude") || p.includes("anthropic");
+  if (b === "antigravity") return p.includes("antigravity") || p.includes("google") || p.includes("gemini");
+  if (b === "codex") return p.includes("codex") || p.includes("openai");
+  if (b === "pi_agent") return p === "pi" || p.includes("pi_agent");
+  return p.includes(b);
+}
+function changeStageBackend(stage: SelectionStage, backend: string, models: readonly PreferenceChoice[]): SelectionStage {
+  const trimmed = backend.trim();
+  if (!trimmed) return { ...stage, backend: "" };
+  const matching = models.filter((model) => model.id !== "auto" && backendMatchesProvider(trimmed, model.provider ?? ""));
+  const current = stage.model?.trim() ?? "";
+  const keepCurrent = Boolean(current) && current !== "normal" && current !== "complex" && matching.some((model) => model.id === current);
+  const nextModel = keepCurrent ? current : matching[0]?.id;
+  const { model: _model, level: _level, ...rest } = stage;
+  return nextModel ? { ...rest, backend: trimmed, model: nextModel, issue_complexity: false } : { ...rest, backend: trimmed, issue_complexity: false };
+}
 function stageChoice(stage: SelectionStage, selection: CloudSelection): string {
+  if (stage.backend?.trim()) return stage.model ? `model:${stage.model}` : "";
   if (stage.model) return `model:${modelChoice(stage.model, selection)}`;
   if (stage.level) return `level:${stage.level}`;
   return stage.issue_complexity ? "issue" : "default";
 }
 function changeStageChoice(stage: SelectionStage, value: string): SelectionStage {
   const { model: _model, level: _level, ...rest } = stage;
+  if (!value) return { ...rest, issue_complexity: false };
   if (value.startsWith("model:")) return { ...rest, model: value.slice(6), issue_complexity: false };
   if (value.startsWith("level:")) return { ...rest, level: value.slice(6), issue_complexity: false };
   return { ...rest, issue_complexity: value === "issue" };
@@ -171,7 +202,13 @@ export function ModelSelectionSettings({ projectId, canManage }: {
   const levels = ordered(draft.levels ?? {}, LEVEL_ORDER);
   const defaultLevel = draft.default_level ?? "normal";
   const modelOptions = [{ value: "normal", label: "Normal model" }, { value: "complex", label: "Complex model" }];
+  const catalogStageModels = models
+    .filter((model) => model.id !== "auto" && model.id !== draft.normal_model && model.id !== draft.complex_model)
+    .map((model) => ({ value: `model:${model.id}`, label: model.label !== model.id ? `${model.label} (${model.id})` : model.id }));
   const stages = ordered(draft.stages ?? {}, STAGE_ORDER);
+  const stageMissingModel = (projectId === undefined || override)
+    ? stages.find(([, stage]) => Boolean(stage.backend?.trim()) && !stage.model?.trim())?.[0] ?? null
+    : null;
   const fallback = draft.fallback_order ?? [];
   const fallbackDisabled = disabled || (draft.unavailable ?? "fallback") !== "fallback";
   const changeLabels = (ruleIndex: number, include: readonly string[]) => update({ ...draft, rules: draft.rules?.map((rule, index) => index === ruleIndex ? { ...rule, selector: { ...rule.selector, labels: { ...rule.selector?.labels, include } } } : rule) });
@@ -231,18 +268,43 @@ export function ModelSelectionSettings({ projectId, canManage }: {
       </RadioGroup>
     </SettingsSection>
     <SettingsSection title="Stages">
-      <Table aria-label="Stages" className="min-w-2xl" tabIndex={disabled ? 0 : undefined}>
-        <TableHeader><TableRow><TableHead>Stage</TableHead><TableHead>Model</TableHead><TableHead>Effort ceiling</TableHead></TableRow></TableHeader>
-        <TableBody>{stages.map(([name, stage]) => <TableRow key={name}>
-          <TableCell className="font-medium whitespace-nowrap">{title(name)}</TableCell>
-          <TableCell><Choice label={`${title(name)} stage model`} value={stageChoice(stage, draft)} options={[
-            { value: "issue", label: "Follow issue level" }, { value: "default", label: `Default level (${title(defaultLevel)})` },
-            ...modelOptions.map((option) => ({ ...option, value: `model:${option.value}` })),
-            ...(stage.model && !["normal", "complex"].includes(modelChoice(stage.model, draft)) ? [{ value: `model:${stage.model}`, label: stage.model }] : []),
-            ...(stage.level ? [{ value: `level:${stage.level}`, label: `${title(stage.level)} level` }] : []),
-          ]} disabled={disabled} onChange={(value) => update({ ...draft, stages: { ...draft.stages, [name]: changeStageChoice(stage, value) } })} /></TableCell>
-          <TableCell><EffortPicker label={`${title(name)} stage effort ceiling`} value={stage.effort ?? ""} stage disabled={disabled} onChange={(effort) => update({ ...draft, stages: { ...draft.stages, [name]: { ...stage, effort } } })} /></TableCell>
-        </TableRow>)}</TableBody>
+      <p className="border-b border-border/50 px-3 py-2 text-xs text-muted-foreground sm:px-4">
+        Assign a separate backend and model to Review for cross-model review. Setting a review backend or model enables the in-session <code className="font-mono">request_review</code> tool during implementation and uses it for independent review.
+      </p>
+      <Table aria-label="Stages" className="min-w-3xl" tabIndex={disabled ? 0 : undefined}>
+        <TableHeader><TableRow><TableHead>Stage</TableHead><TableHead>Backend</TableHead><TableHead>Model</TableHead><TableHead>Effort ceiling</TableHead></TableRow></TableHeader>
+        <TableBody>{stages.map(([name, stage]) => {
+          const stageBackend = stage.backend?.trim() ?? "";
+          const stageModelValue = stageChoice(stage, draft);
+          let stageModelOptions: Option[];
+          if (stageBackend) {
+            const matching = models.filter((model) => model.id !== "auto" && backendMatchesProvider(stageBackend, model.provider ?? ""));
+            const pool = matching.length > 0 ? matching : models.filter((model) => model.id !== "auto");
+            stageModelOptions = [
+              ...(stageModelValue === "" ? [{ value: "", label: "Choose a model" }] : []),
+              ...pool.map((model) => ({ value: `model:${model.id}`, label: model.label !== model.id ? `${model.label} (${model.id})` : model.id })),
+            ];
+          } else {
+            stageModelOptions = [
+              { value: "issue", label: "Follow issue level" },
+              { value: "default", label: `Default level (${title(defaultLevel)})` },
+              ...modelOptions.map((option) => ({ ...option, value: `model:${option.value}` })),
+              ...catalogStageModels,
+            ];
+          }
+          if (stage.model && !stageModelOptions.some((option) => option.value === stageModelValue)) {
+            stageModelOptions.push({ value: stageModelValue, label: stage.model });
+          }
+          if (!stageBackend && stage.level) {
+            stageModelOptions.push({ value: `level:${stage.level}`, label: `${title(stage.level)} level` });
+          }
+          return <TableRow key={name}>
+            <TableCell className="font-medium whitespace-nowrap">{title(name)}</TableCell>
+            <TableCell><Choice label={`${title(name)} stage backend`} value={stageBackend} options={STAGE_BACKENDS} disabled={disabled} onChange={(backend) => update({ ...draft, stages: { ...draft.stages, [name]: changeStageBackend(stage, backend, models) } })} /></TableCell>
+            <TableCell><Choice label={`${title(name)} stage model`} value={stageModelValue} options={stageModelOptions} disabled={disabled} onChange={(value) => update({ ...draft, stages: { ...draft.stages, [name]: changeStageChoice(stage, value) } })} /></TableCell>
+            <TableCell><EffortPicker label={`${title(name)} stage effort ceiling`} value={stage.effort ?? ""} stage disabled={disabled} onChange={(effort) => update({ ...draft, stages: { ...draft.stages, [name]: { ...stage, effort } } })} /></TableCell>
+          </TableRow>;
+        })}</TableBody>
       </Table>
     </SettingsSection>
     <SettingsSection title="When a model is unavailable">
@@ -269,13 +331,13 @@ export function ModelSelectionSettings({ projectId, canManage }: {
       </RadioGroup>
     </SettingsSection>
     </> : null}
-    <ControlError message={save.error?.isConflict ? "These settings changed. Review the latest values and save again." : save.error?.message ?? null} />
+    <ControlError message={stageMissingModel ? `Choose an explicit model for ${title(stageMissingModel)} when a stage backend is set.` : save.error?.isConflict ? "These settings changed. Review the latest values and save again." : save.error?.message ?? null} />
     {saved === resource.value?.revision ? <p role="status" className="text-sm text-muted-foreground">Model selection saved.</p> : null}
     {dirty && canManage ? <div role="region" aria-label="Unsaved model selection" className="sticky bottom-3 z-10 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card p-3 shadow-lg">
       <p role="status" className="text-sm">You have unsaved changes</p>
       <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row">
         <Button size="sm" variant="ghost" disabled={save.pending} onClick={() => { if (resource.value) { setDraft(resource.value.effective); setOverride(resource.value.selection !== null); setSaved(null); save.clearError(); } }}>Discard</Button>
-        <Button size="sm" disabled={save.pending} onClick={() => void save.call()}>{save.pending ? "Saving…" : "Save changes"}</Button>
+        <Button size="sm" disabled={save.pending || stageMissingModel !== null} onClick={() => void save.call()}>{save.pending ? "Saving…" : "Save changes"}</Button>
       </div>
     </div> : null}
   </div>;

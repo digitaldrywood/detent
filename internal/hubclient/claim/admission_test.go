@@ -13,5 +13,5 @@ func TestMain(m *testing.M) { os.Exit(testsupport.RunMain(m)) }
 
 func TestNativeRecordedDependencyAdmission(t *testing.T) {
 	t.Parallel()
-	scenariotest.RunNativeRecordedDependencyAdmission(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
+	runNativeRecordedDependencyAdmission(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
 }

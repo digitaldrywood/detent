@@ -178,7 +178,7 @@ func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.
 	var artifact *detentupdate.WorkerArtifact
 	var err error
 	if captured != nil {
-		if captured.attempt != request.WorkAttemptID || captured.generation != request.Generation || captured.issue != request.Issue.ID || captured.workflow.Config.Policy.ID != request.Policy.ID {
+		if captured.attempt != request.WorkAttemptID || captured.generation != request.Generation || captured.issue != request.Issue.ID {
 			return result, runnerpkg.ErrExecutionAuthorityUnavailable
 		}
 		workflow, checker, estimator, selectedAt = captured.workflow, captured.checker, captured.estimator, captured.selectedAt
@@ -199,9 +199,6 @@ func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.
 				}
 			}
 			workflow, checker, estimator = r.WorkerWorkflowSnapshot()
-			if request.Policy.ID != "" && request.Policy.ID != workflow.Config.Policy.ID {
-				return errors.New("worker policy differs from the claimed policy")
-			}
 			selectedAt = time.Now().UTC()
 			return nil
 		})
@@ -308,7 +305,7 @@ func (r *sshRunner) runLocalWorkerLaunch(ctx context.Context, request runnerpkg.
 		CombinedSessionProtocol: runnerpkg.SSHProtocolVersion, Policy: workflow.Config.Policy,
 		ProjectID: r.projectID, Workdir: r.workdir, Home: home,
 		Memory: r.memory, GoBuildSlots: r.goBuildSlots, GoJobSlots: int(r.goJobSlots.Load()), Connection: r.connection,
-		BudgetChecker: checker, BudgetEstimator: estimator, GoTestReceipts: r.GoTestReceiptsEnabled(), Run: runnerpkg.NewSSHRunRequest(request)}
+		BudgetChecker: checker, BudgetEstimator: estimator, GoTestReceipts: r.GoTestReceiptsEnabled(), RemoteChecks: r.RemoteChecksEnabled(), Run: runnerpkg.NewSSHRunRequest(request)}
 	processCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	cmd, err := artifact.Command(processCtx, SSHWorkerArgument)
 	if err != nil {

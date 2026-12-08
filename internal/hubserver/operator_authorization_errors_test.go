@@ -68,7 +68,7 @@ func TestOperatorAuthorizationFailures(t *testing.T) {
 			if err == nil {
 				t.Fatal("authorization error became success")
 			}
-			if err := s.nativeAPIError(c, err); err != nil {
+			if err := s.NativeAPIError(c, err); err != nil {
 				t.Fatal(err)
 			}
 			var failure hubapi.APIErrorResponse

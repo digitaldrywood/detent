@@ -1,0 +1,323 @@
+package agentselect
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/digitaldrywood/detent/internal/agentidentity"
+	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/selector"
+	"github.com/digitaldrywood/detent/internal/store"
+)
+
+const (
+	roleCode          = "code"
+	rolePlan          = "plan"
+	roleRoutine       = "routine"
+	roleReview        = "review"
+	roleValidator     = "validator"
+	roleSecurityAudit = "security_audit"
+)
+
+var (
+	ErrMissingAgentBackend = errors.New("runner agent backend is required")
+	ErrMissingAgentRoutes  = errors.New("agent routes are required")
+)
+
+type RouteSelection struct {
+	BackendID string
+	Model     string
+	RouteName string
+}
+
+type roleRouter interface {
+	HasRole(role string) bool
+}
+
+type Router interface {
+	roleRouter
+	RouteForRole(issue connector.Issue, ctx selector.Context, role string) (RouteSelection, error)
+}
+
+type BackendSet[B any] struct {
+	Backends       map[string]B
+	BackendConfigs map[string]config.AgentBackend
+	BackendOrder   []string
+	Router         Router
+	ModelSelection config.ModelSelection
+}
+
+func normalizeRole(role string) string {
+	if role = strings.ToLower(strings.TrimSpace(role)); role == "" {
+		return roleCode
+	}
+	return role
+}
+
+func EffectiveModel(values ...string) string {
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func BackendSupportsReadOnly(cfg config.AgentBackend) bool {
+	switch cfg.Kind {
+	case config.AgentBackendAntigravity, config.AgentBackendOpenCode, config.AgentBackendPiAgent:
+		return false
+	default:
+		return true
+	}
+}
+
+func isReadOnlyRole(role string) bool {
+	switch normalizeRole(role) {
+	case rolePlan, roleReview, roleValidator, roleSecurityAudit, roleRoutine:
+		return true
+	default:
+		return false
+	}
+}
+
+func hasExplicitStageBackend(modelSelection config.ModelSelection, role string) bool {
+	if !modelSelection.Active() {
+		return false
+	}
+	stage, ok := modelSelection.Stages[normalizeRole(role)]
+	return ok && stage.Backend != nil && strings.TrimSpace(*stage.Backend) != ""
+}
+
+func selectReadOnlyRoute[B any](set BackendSet[B], issue connector.Issue, ctx selector.Context, role string) (RouteSelection, B, config.AgentBackend, bool) {
+	var zero B
+	if set.Router == nil {
+		return RouteSelection{}, zero, config.AgentBackend{}, false
+	}
+	normalized := normalizeRole(role)
+	if !set.Router.HasRole(normalized) {
+		return RouteSelection{}, zero, config.AgentBackend{}, false
+	}
+	routeSel, err := set.Router.RouteForRole(issue, ctx, normalized)
+	if err != nil {
+		return RouteSelection{}, zero, config.AgentBackend{}, false
+	}
+	routeSel, candidate, cfg, err := BackendForSelection(set, routeSel)
+	if err != nil || !BackendSupportsReadOnly(cfg) {
+		return RouteSelection{}, zero, config.AgentBackend{}, false
+	}
+	return routeSel, candidate, cfg, true
+}
+
+func selectReadOnlyFallback[B any](set BackendSet[B], issue connector.Issue, ctx selector.Context, role string, selection RouteSelection, backend B, backendConfig config.AgentBackend) (RouteSelection, B, config.AgentBackend) {
+	if BackendSupportsReadOnly(backendConfig) {
+		return selection, backend, backendConfig
+	}
+	if routeSel, candidate, cfg, ok := selectReadOnlyRoute(set, issue, ctx, role); ok {
+		return routeSel, candidate, cfg
+	}
+	if normalizeRole(role) != roleRoutine {
+		if routeSel, candidate, cfg, ok := selectReadOnlyRoute(set, issue, ctx, roleRoutine); ok {
+			return routeSel, candidate, cfg
+		}
+	}
+	ids := set.BackendOrder
+	if len(ids) == 0 {
+		ids = make([]string, 0, len(set.BackendConfigs))
+		for id := range set.BackendConfigs {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+	}
+	for _, id := range ids {
+		cfg, ok := set.BackendConfigs[id]
+		if !ok || !BackendSupportsReadOnly(cfg) {
+			continue
+		}
+		if candidate, ok := set.Backends[id]; ok {
+			return RouteSelection{BackendID: id}, candidate, cfg
+		}
+	}
+	return selection, backend, backendConfig
+}
+
+func SelectReadOnlyBackend[B any](set BackendSet[B], issue connector.Issue, ctx selector.Context, role string) (string, RouteSelection, B, config.AgentBackend, error) {
+	selection, backend, backendConfig, err := SelectBackendForRole(set, issue, ctx, role)
+	if err != nil || BackendSupportsReadOnly(backendConfig) {
+		return role, selection, backend, backendConfig, err
+	}
+	if routeSel, candidate, cfg, ok := selectReadOnlyRoute(set, issue, ctx, role); ok {
+		return role, routeSel, candidate, cfg, nil
+	}
+	if routineSel, routineBackend, routineCfg, routineErr := SelectBackendForRole(set, issue, ctx, roleRoutine); routineErr == nil && BackendSupportsReadOnly(routineCfg) {
+		return roleRoutine, routineSel, routineBackend, routineCfg, nil
+	}
+	selection, backend, backendConfig = selectReadOnlyFallback(set, issue, ctx, role, selection, backend, backendConfig)
+	return role, selection, backend, backendConfig, nil
+}
+
+func DefaultModelForSelection(router interface{ DefaultModelForRoleBackend(string, string) string }, role string, selection RouteSelection) string {
+	if router == nil {
+		return ""
+	}
+	return router.DefaultModelForRoleBackend(role, selection.BackendID)
+}
+
+func effectiveRunRole(router roleRouter, modelSelection config.ModelSelection, role string) string {
+	role = normalizeRole(role)
+	if role == roleCode || (router != nil && router.HasRole(role)) {
+		return role
+	}
+	if modelSelection.Active() {
+		if stage, ok := modelSelection.Stages[role]; ok && stage.Backend != nil && strings.TrimSpace(*stage.Backend) != "" {
+			return role
+		}
+	}
+	return roleCode
+}
+
+func SelectBackendForRole[B any](set BackendSet[B], issue connector.Issue, ctx selector.Context, role string) (RouteSelection, B, config.AgentBackend, error) {
+	effectiveRole := effectiveRunRole(set.Router, set.ModelSelection, role)
+	explicitStage := hasExplicitStageBackend(set.ModelSelection, role)
+	explicitRole := set.Router != nil && set.Router.HasRole(role)
+	var (
+		selection     RouteSelection
+		backend       B
+		backendConfig config.AgentBackend
+		err           error
+	)
+	if s, b, cfg, ok := stageBackendSelection(set, effectiveRole); ok {
+		selection, backend, backendConfig = s, b, cfg
+	} else {
+		if set.Router == nil {
+			var zero B
+			return RouteSelection{}, zero, config.AgentBackend{}, ErrMissingAgentRoutes
+		}
+		selection, err = set.Router.RouteForRole(issue, ctx, effectiveRole)
+		if err != nil {
+			var zero B
+			return RouteSelection{}, zero, config.AgentBackend{}, err
+		}
+		selection, backend, backendConfig, err = BackendForSelection(set, selection)
+		if err != nil {
+			var zero B
+			return RouteSelection{}, zero, config.AgentBackend{}, err
+		}
+	}
+	if !explicitStage && !explicitRole && isReadOnlyRole(role) {
+		selection, backend, backendConfig = selectReadOnlyFallback(set, issue, ctx, role, selection, backend, backendConfig)
+	}
+	return selection, backend, backendConfig, nil
+}
+
+func stageBackendSelection[B any](set BackendSet[B], role string) (RouteSelection, B, config.AgentBackend, bool) {
+	var zero B
+	if !set.ModelSelection.Active() {
+		return RouteSelection{}, zero, config.AgentBackend{}, false
+	}
+	normalized := normalizeRole(role)
+	stage, ok := set.ModelSelection.Stages[normalized]
+	if !ok || stage.Backend == nil {
+		return RouteSelection{}, zero, config.AgentBackend{}, false
+	}
+	target := strings.TrimSpace(*stage.Backend)
+	if target == "" {
+		return RouteSelection{}, zero, config.AgentBackend{}, false
+	}
+	stageModel := ""
+	if stage.Model != nil {
+		stageModel = set.ModelSelection.Model(strings.TrimSpace(*stage.Model))
+	}
+	if backend, ok := set.Backends[target]; ok {
+		if cfg, ok := set.BackendConfigs[target]; ok {
+			return RouteSelection{BackendID: target, Model: stageModel, RouteName: "model_selection." + normalized}, backend, cfg, true
+		}
+	}
+	ids := make([]string, 0, len(set.BackendConfigs))
+	for id := range set.BackendConfigs {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		cfg := set.BackendConfigs[id]
+		if strings.EqualFold(strings.TrimSpace(cfg.Kind), target) {
+			if backend, ok := set.Backends[id]; ok {
+				return RouteSelection{BackendID: id, Model: stageModel, RouteName: "model_selection." + normalized}, backend, cfg, true
+			}
+		}
+	}
+	return RouteSelection{}, zero, config.AgentBackend{}, false
+}
+
+func BackendForSelection[B any](set BackendSet[B], selection RouteSelection) (RouteSelection, B, config.AgentBackend, error) {
+	var zero B
+	backend, ok := set.Backends[selection.BackendID]
+	if !ok {
+		return RouteSelection{}, zero, config.AgentBackend{}, fmt.Errorf("%w: %s", ErrMissingAgentBackend, selection.BackendID)
+	}
+	backendConfig, ok := set.BackendConfigs[selection.BackendID]
+	if !ok {
+		return RouteSelection{}, zero, config.AgentBackend{}, fmt.Errorf("agent backend config not found: %s", selection.BackendID)
+	}
+	return selection, backend, backendConfig, nil
+}
+
+func HasResumeIdentity(resume bool, state store.AgentResumeState) bool {
+	return resume && !resumeStateEmpty(state) && !state.RuntimeIdentity.IsZero()
+}
+
+func resumeStateEmpty(state store.AgentResumeState) bool {
+	return strings.TrimSpace(state.ProviderThreadID) == "" && strings.TrimSpace(state.ProviderSessionID) == ""
+}
+
+func SelectRequestBackend[B any](set BackendSet[B], req SelectionRequest, ctx selector.Context, role string) (RouteSelection, B, config.AgentBackend, error) {
+	if !HasResumeIdentity(req.Resume, req.ResumeState) {
+		return SelectBackendForRole(set, req.Issue, ctx, role)
+	}
+	identity := req.ResumeState.RuntimeIdentity
+	backend, ok := set.Backends[identity.BackendID]
+	backendConfig := set.BackendConfigs[identity.BackendID]
+	if !ok || backendConfig.Kind != identity.BackendKind {
+		var zero B
+		return RouteSelection{}, zero, config.AgentBackend{}, errors.New("resumed agent backend is no longer configured; restore the established backend or start a fresh attempt")
+	}
+	model := EffectiveModel("", identity.RequestedModel.Value, identity.ResolvedModel.Value)
+	return RouteSelection{BackendID: identity.BackendID, Model: model, RouteName: identity.Route}, backend, backendConfig, nil
+}
+
+func ConfiguredRuntimeIdentity(selection RouteSelection, backend config.AgentBackend, role string, requestedModel string, observedAt time.Time) agentidentity.Identity {
+	modelProvider, serviceTier, effort := AgentTurnIdentityOptions(backend)
+	provider := EffectiveModel(backend.Provider, modelProvider)
+	return agentidentity.Configured(
+		selection.BackendID,
+		backend.Kind,
+		selection.RouteName,
+		role,
+		requestedModel,
+		provider,
+		effort,
+		serviceTier,
+		observedAt,
+	)
+}
+
+func AgentTurnIdentityOptions(backend config.AgentBackend) (modelProvider string, serviceTier string, effort string) {
+	switch backend.Kind {
+	case config.AgentBackendCodex:
+		options := backend.CodexOptions()
+		return options.ModelProvider, options.ServiceTier, ""
+	case config.AgentBackendPiAgent:
+		return backend.Provider, "", backend.PiAgentOptions().ThinkingLevel
+	case config.AgentBackendAntigravity:
+		return backend.Provider, "", backend.AntigravityOptions().Effort
+	case config.AgentBackendClaudeCode:
+		return "", "", backend.ClaudeCodeOptions().Effort
+	default:
+		return "", "", ""
+	}
+}

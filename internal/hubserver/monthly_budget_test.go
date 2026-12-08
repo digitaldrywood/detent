@@ -20,7 +20,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -116,7 +118,7 @@ func monthlyBudgetState(t *testing.T, f nativeFixture, item tracker.NativeWorkIt
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, err := eventstore.NewContent(f.service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: item, RecordID: string(item), Revision: updated.Revision}, raw)
+	version, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: item, RecordID: string(item), Revision: updated.Revision}, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -774,7 +776,7 @@ func TestMonthlyBudgetClaimsApplyCorrectionsAcrossTenants(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			version, err := eventstore.NewContent(f.service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: 1}, raw)
+			version, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: 1}, raw)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -880,17 +882,17 @@ func TestMonthlyBudgetLunaQueueAndHardStop(t *testing.T) {
 			f := newCoordinatorFixture(t, fmt.Sprint("monthly-luna-", hardStop))
 			record := f.seed(t, "budget Luna", nil)
 			setBudget := func(policy budget.MonthlyPolicy) {
-				key := dispatchNotificationKey(f.organization)
-				before := f.service.notifications.dispatchCursor(key)
+				key := claimapi.DispatchNotificationKey(f.organization)
+				before := f.service.notifications.Cursor(key)
 				setMonthlyBudgetFixture(t, f.nativeFixture, false, policy)
-				if after := f.service.notifications.dispatchCursor(key); after == before {
+				if after := f.service.notifications.Cursor(key); after == before {
 					t.Fatal("budget update did not notify dispatch")
 				}
 			}
 			if !hardStop {
 				setBudget(budget.MonthlyPolicy{Enabled: true, LunaMicros: new(int64)})
 				f.history(t, &record, conversation.RoleUser, "wait for budget", conversation.DeliverySaved)
-				ran, err := f.coordinator().(*conversationTurnCoordinator).pass(record.ID)
+				ran, err := f.coordinator().(*coordinator.Coordinator).Pass(record.ID)
 				if err != nil || ran {
 					t.Fatalf("exhausted Luna started=%t err=%v", ran, err)
 				}

@@ -2,6 +2,7 @@ package hubserver
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,11 +21,14 @@ import (
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
+	githubconnector "github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/githubcontract"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/internal/hubdeps"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
@@ -343,11 +348,11 @@ func TestHostedImportTypedReads(t *testing.T) {
 		}
 		f.service.config.ImportBackend = staticImportPageBackend{page: &GitHubImportPage{BatchPage: &tracker.GitHubDiscoveryPage{Total: len(previews), Issues: previews}}}
 		f.command(t, tracker.GitHubBatchCommand{Action: "start", Destination: "Backlog"}, http.StatusOK)
-		bg, err := f.service.gitHubIntegrationScope(t.Context(), f.project.OrganizationID, f.project.ID)
+		bg, err := f.service.githubImportService().IntegrationScope(t.Context(), f.project.OrganizationID, f.project.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := f.service.advanceGitHubBatchRecord(t.Context(), bg); err != nil {
+		if err := f.service.githubImportService().AdvanceBatchRecord(t.Context(), bg); err != nil {
 			t.Fatal(err)
 		}
 		f.refresh(t)
@@ -364,7 +369,7 @@ func TestHostedImportTypedReads(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.service.loadGitHubBatchRecord(t.Context(), scope); !errors.Is(err, accessstore.ErrDenied) {
+		if _, err := f.service.githubImportService().LoadBatchRecord(t.Context(), scope); !errors.Is(err, accessstore.ErrDenied) {
 			t.Fatalf("stale authorization evaluated identity: %v", err)
 		}
 	})
@@ -566,7 +571,7 @@ func TestHostedImportReplaySurvivesLegacyEvaluationFailure(t *testing.T) {
 	if err := json.Unmarshal(first, &changed); err != nil || changed.Title != title || changed.Revision != issue.Revision+1 {
 		t.Fatalf("mutation response=%s error=%v", first, err)
 	}
-	row, version, err := f.service.readWorkItemRecord(t.Context(), scope, string(issue.WorkItemID))
+	row, version, err := f.service.ReadWorkItemRecord(t.Context(), scope, string(issue.WorkItemID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -604,5 +609,129 @@ func TestHostedImportReplaySurvivesLegacyEvaluationFailure(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type routingRefusalGitHubSource struct{}
+
+func (routingRefusalGitHubSource) FetchImportPage(_ context.Context, req githubcontract.GitHubImportRequest) (githubcontract.GitHubImportPage, error) {
+	switch req.Stage {
+	case "batch":
+		page := tracker.GitHubDiscoveryPage{Total: 2, Issues: []tracker.GitHubIssuePreview{previewIssue(12, false), previewIssue(13, false)}}
+		return githubcontract.GitHubImportPage{BatchPage: &page}, nil
+	case "issue":
+		if req.IssueNumber == 13 {
+			return githubcontract.GitHubImportPage{}, githubconnector.ErrNotFound
+		}
+		snap := batchSnapshot(req.IssueNumber)
+		return githubcontract.GitHubImportPage{Issue: &githubcontract.IssueSource{Number: req.IssueNumber, URL: snap.URL, NodeID: snap.Provenance.ExternalID, Title: snap.Title, Body: snap.Body, AuthorID: snap.Provenance.AuthorID, CreatedAt: snap.Provenance.CreatedAt, UpdatedAt: snap.Provenance.UpdatedAt}}, nil
+	case "comments":
+		return githubcontract.GitHubImportPage{}, nil
+	default:
+		return githubcontract.GitHubImportPage{}, errors.New("unexpected import stage")
+	}
+}
+
+func TestGitHubBatchIntegrationRoutingRefusals(t *testing.T) {
+	t.Parallel()
+	clock := &leaseTestClock{value: time.Now().UTC().Add(24 * time.Hour).Truncate(time.Microsecond)}
+	details := &memoryRunDetails{}
+	service := newPostgresNativeService(t, Config{RunDetails: details, Clock: clock.Now, ImportBackend: routingRefusalGitHubSource{}})
+	native := newNativeFixture(t, service, "", "Example batch")
+	if err := native.service.stopGitHubWebhookMaintenance(); err != nil {
+		t.Fatal(err)
+	}
+	if err := native.service.config.TenantRepository.WriteTenant(t.Context(), native.project.OrganizationID, corestore.Serving, func(writer tenantstore.Writer) error {
+		project, err := writer.ProjectRecord(t.Context(), native.project.ID)
+		if err != nil {
+			return err
+		}
+		project.Settings.RepositoryEnabled = true
+		project.Settings.Repository, project.Settings.CheckoutRepository, project.Settings.Intake = "example-org/example-project", "example-org/example-project", "manual"
+		project.States = hubrecords.NativeTriageStates(append(project.States, tracker.NativeState{Name: "Backlog", OperatorOnly: true, Transitions: []string{"Todo"}}, tracker.NativeState{Name: "Blocked", Transitions: []string{"Todo", "Backlog"}}))
+		_, err = writer.UpdateProjectRecord(t.Context(), project)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f := &batchFixture{nativeFixture: native, details: details, clock: clock}
+	f.command(t, tracker.GitHubBatchCommand{Action: "discover"}, http.StatusOK)
+	if err := f.service.githubImportService().MaintainBatches(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.refresh(t)
+	f.command(t, tracker.GitHubBatchCommand{Action: "apply", Numbers: []int{12, 13}, Destination: "Backlog", AllowDispatch: true}, http.StatusOK)
+	for range 4 {
+		if err := f.service.githubImportService().MaintainBatches(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		f.refresh(t)
+		if f.batch.Status == "finished" {
+			break
+		}
+	}
+	if f.batch.Status != "finished" || f.batch.Items[0].Status != "completed" || f.batch.Items[1].Status != "failed" || f.batch.Items[1].WorkItemID == "" {
+		t.Fatalf("unexpected batch state before retry: %+v", f.batch)
+	}
+	f.command(t, tracker.GitHubBatchCommand{Action: "retry", Destination: "Backlog"}, http.StatusOK)
+
+	readIssue := func(id tracker.NativeWorkItemID) corestore.WorkItem {
+		t.Helper()
+		if id == "" {
+			t.Fatalf("empty work item id in batch: %+v", f.batch)
+		}
+		var item corestore.WorkItem
+		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			item, err = r.WorkItem(t.Context(), f.project.ID, id)
+			return err
+		}); err != nil {
+			t.Fatalf("WorkItem(%q): %v", id, err)
+		}
+		return item
+	}
+	id := f.batch.Items[1].WorkItemID
+	scope, err := f.service.githubImportService().IntegrationScope(t.Context(), f.project.OrganizationID, f.project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope.SourceActor = f.batch.RequestedBy
+	state, err := testLoadGitHubBatchState(t.Context(), f.service, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err = testBindGitHubBatchIssuer(t.Context(), f.service, scope, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := readIssue(id)
+	for _, fault := range []string{"missing batch", "wrong batch", "stale batch", "wrong repository", "wrong actor", "completed item", "unapproved destination"} {
+		invalid := scope
+		fence := *scope.GitHubIntakeRevision
+		invalid.GitHubIntakeRevision = &fence
+		target, destination := id, "Backlog"
+		switch fault {
+		case "missing batch":
+			invalid.GitHubIntakeRevision = nil
+		case "wrong batch":
+			invalid.GitHubIntakeRevision.BatchID = "other-batch"
+		case "stale batch":
+			invalid.GitHubIntakeRevision.Revision--
+		case "wrong repository":
+			invalid.IntegrationRepository = "other/repository"
+		case "wrong actor":
+			invalid.SourceActor = &tracker.Actor{Kind: "integration", PrincipalID: "other-key"}
+		case "completed item":
+			target = f.batch.Items[0].WorkItemID
+		case "unapproved destination":
+			destination = "Todo"
+		}
+		_, err := f.service.TransitionNativeIssueTenant(t.Context(), invalid, string(target), tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "denied-" + strings.ReplaceAll(fault, " ", "-")}, ExpectedRevision: tracker.Revision(original.Revision), State: destination, Reason: "user_requested"})
+		if err == nil {
+			t.Fatalf("invalid integration routing accepted: %s", fault)
+		}
+		if after := readIssue(id); after.Revision != original.Revision || (after.WorkflowStateName == nil) != (original.WorkflowStateName == nil) || (after.WorkflowStateName != nil && *after.WorkflowStateName != *original.WorkflowStateName) {
+			t.Fatalf("denied routing changed issue: fault=%s issue=%+v", fault, after)
+		}
 	}
 }

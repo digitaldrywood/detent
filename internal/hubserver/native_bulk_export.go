@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -15,7 +16,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/explain"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
-	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
@@ -28,11 +28,11 @@ import (
 func (s *Service) exportNativeWorkItems(c echo.Context) error {
 	params, err := nativeReadQuery(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	page, err := s.readBulkExport(c.Request().Context(), hubscope.NativeRequestScope(c), params)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, page)
 }
@@ -54,6 +54,11 @@ func (s *Service) readBulkExport(ctx context.Context, scope hubscope.NativeScope
 	path := "/api/v2/organizations/" + url.PathEscape(string(scope.Organization)) + "/projects/" + url.PathEscape(string(scope.Project)) + "/work-items/export"
 	limit, cursor, key, err := s.readNativePageLimit(ctx, scope, path, params, operatortool.WorkBulkExportMaxItems, operatortool.WorkBulkExportMaxItems)
 	if err != nil {
+		if rawCursor := params.Get("cursor"); rawCursor != "" {
+			if commentCursor, direction, commentErr := s.readNativeCommentCursor(ctx, scope, params, operatortool.WorkBulkExportMaxItems, operatortool.WorkBulkExportMaxItems); commentErr == nil {
+				return s.readBulkExportCommentContinuation(ctx, scope, page, commentCursor.WorkItemID, rawCursor, direction)
+			}
+		}
 		return page, err
 	}
 	selection, err := boardRecordSelection(scope, params)
@@ -68,14 +73,28 @@ func (s *Service) readBulkExport(ctx context.Context, scope hubscope.NativeScope
 		}
 	}
 	filter := corestore.WorkItemExportSelection{ProjectID: scope.Project, States: selection.States, Labels: selection.Labels, Archived: selection.Archived, Terminal: selection.Terminal, Reporter: selection.Reporter, PrincipalID: scope.Actor().PrincipalID}
-	size := 8192
+	probeCursor := cursor
+	probeCursor.After = strconv.FormatInt(math.MaxInt64, 10)
+	probeNextCursor, err := encodeNativeCursor(probeCursor, key)
+	if err != nil {
+		return page, err
+	}
+	truncatedEnvelopeBytes, err := bulkExportPageEnvelopeBytes(page, probeNextCursor)
+	if err != nil {
+		return page, err
+	}
+	finalEnvelopeBytes, err := bulkExportPageEnvelopeBytes(page, "")
+	if err != nil {
+		return page, err
+	}
+	size := truncatedEnvelopeBytes
 	for len(page.Items) < limit {
 		filter.IncludeTotal = len(page.Items) == 0
 		batchSize := min(corestore.MaxPageSize-1, limit-len(page.Items))
 		batchLimit := batchSize + 1
 		var rows []corestore.WorkItem
 		err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+			if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 				return err
 			}
 			project, err := r.Project(ctx, scope.Project)
@@ -109,7 +128,12 @@ func (s *Service) readBulkExport(ctx context.Context, scope hubscope.NativeScope
 			if err != nil {
 				return page, bulkExportItemFailure(item, "read issue", err)
 			}
-			exported, err := s.readBulkExportItem(ctx, scope, issue)
+			itemEnvelope := truncatedEnvelopeBytes
+			if len(page.Items) == 0 && len(rows) == 1 {
+				itemEnvelope = finalEnvelopeBytes
+				size = finalEnvelopeBytes
+			}
+			exported, step, err := s.readBulkExportItem(ctx, scope, issue, "", "", itemEnvelope)
 			if err != nil {
 				var tooLarge *operatortool.ResultTooLargeError
 				if errors.As(err, &tooLarge) {
@@ -118,19 +142,26 @@ func (s *Service) readBulkExport(ctx context.Context, scope hubscope.NativeScope
 					}
 					return page, bulkExportItemFailure(item, "encode item", err)
 				}
-				return page, bulkExportItemFailure(item, "read comments", err)
+				if step == "" {
+					step = "read comments"
+				}
+				return page, bulkExportItemFailure(item, step, err)
 			}
 			raw, err := json.Marshal(exported)
 			if err != nil {
 				return page, bulkExportItemFailure(item, "encode item", err)
 			}
-			if size+len(raw)+1 > operatortool.WorkBulkExportMaxBytes {
+			itemBytes := len(raw) + bulkExportItemFinalizeHeadroom
+			if len(page.Items) > 0 {
+				itemBytes++
+			}
+			if size+itemBytes > operatortool.WorkBulkExportMaxBytes {
 				if len(page.Items) == 0 {
-					return page, bulkExportItemFailure(item, "encode item", &operatortool.ResultTooLargeError{SizeBytes: size + len(raw), LimitBytes: operatortool.WorkBulkExportMaxBytes})
+					return page, bulkExportItemFailure(item, "encode item", &operatortool.ResultTooLargeError{SizeBytes: size + itemBytes, LimitBytes: operatortool.WorkBulkExportMaxBytes})
 				}
 				break
 			}
-			size += len(raw) + 1
+			size += itemBytes
 			page.Items = append(page.Items, exported)
 			after = row.Number
 			cursor.After = strconv.FormatInt(after, 10)
@@ -141,7 +172,61 @@ func (s *Service) readBulkExport(ctx context.Context, scope hubscope.NativeScope
 			break
 		}
 	}
+	if err := s.finalizeBulkExportPage(ctx, scope, &page); err != nil {
+		return page, err
+	}
+	if page.Truncated {
+		page.NextCursor, err = encodeNativeCursor(cursor, key)
+		if err != nil {
+			return page, err
+		}
+	}
+	return page, nil
+}
+
+func (s *Service) readBulkExportCommentContinuation(ctx context.Context, scope hubscope.NativeScope, page operatortool.WorkBulkExportPage, item, startCursor, direction string) (operatortool.WorkBulkExportPage, error) {
 	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		return s.authorizeBulkExportItem(ctx, r, scope, tracker.NativeWorkItemID(item))
+	}); err != nil {
+		return page, err
+	}
+	issue, err := s.readWorkItem(ctx, scope, item)
+	if err != nil {
+		return page, bulkExportItemFailure(item, "read issue", err)
+	}
+	envelopeBytes, err := bulkExportPageEnvelopeBytes(page, "")
+	if err != nil {
+		return page, err
+	}
+	exported, step, err := s.readBulkExportItem(ctx, scope, issue, startCursor, direction, envelopeBytes)
+	if err != nil {
+		var tooLarge *operatortool.ResultTooLargeError
+		if errors.As(err, &tooLarge) {
+			return page, bulkExportItemFailure(item, "encode item", err)
+		}
+		if step == "" {
+			step = "read comments"
+		}
+		return page, bulkExportItemFailure(item, step, err)
+	}
+	raw, err := json.Marshal(exported)
+	if err != nil {
+		return page, bulkExportItemFailure(item, "encode item", err)
+	}
+	if envelopeBytes+len(raw)+bulkExportItemFinalizeHeadroom > operatortool.WorkBulkExportMaxBytes {
+		return page, bulkExportItemFailure(item, "encode item", &operatortool.ResultTooLargeError{SizeBytes: envelopeBytes + len(raw) + bulkExportItemFinalizeHeadroom, LimitBytes: operatortool.WorkBulkExportMaxBytes})
+	}
+	page.Items = append(page.Items, exported)
+	page.Total = 1
+	page.Truncated = false
+	if err := s.finalizeBulkExportPage(ctx, scope, &page); err != nil {
+		return page, err
+	}
+	return page, nil
+}
+
+func (s *Service) finalizeBulkExportPage(ctx context.Context, scope hubscope.NativeScope, page *operatortool.WorkBulkExportPage) error {
+	return s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		if err := s.authorizeBulkExportItem(ctx, r, scope, ""); err != nil {
 			return err
 		}
@@ -159,73 +244,116 @@ func (s *Service) readBulkExport(ctx context.Context, scope hubscope.NativeScope
 			page.Items[index].OmittedFields = slices.DeleteFunc(page.Items[index].OmittedFields, func(field string) bool { return field == "change_sequence" })
 		}
 		return nil
-	}); err != nil {
-		return page, err
-	}
-	if page.Truncated {
-		page.NextCursor, err = encodeNativeCursor(cursor, key)
-		if err != nil {
-			return page, err
-		}
-	}
-	return page, nil
+	})
 }
 
-func (s *Service) readBulkExportItem(ctx context.Context, scope hubscope.NativeScope, issue tracker.NativeIssue) (operatortool.WorkBulkExportItem, error) {
+const bulkExportMaxCommentPages = 2
+const bulkExportItemFinalizeHeadroom = 40
+
+func bulkExportPageEnvelopeBytes(page operatortool.WorkBulkExportPage, nextCursor string) (int, error) {
+	envelope := operatortool.WorkBulkExportPage{
+		ProjectID:   page.ProjectID,
+		GeneratedAt: page.GeneratedAt,
+		Freshness:   page.Freshness,
+		Items:       []operatortool.WorkBulkExportItem{},
+		Total:       math.MaxInt64,
+		Truncated:   nextCursor != "",
+		NextCursor:  nextCursor,
+	}
+	raw, err := json.Marshal(envelope)
+	if err != nil {
+		return 0, err
+	}
+	return len(raw) + 1, nil
+}
+
+func (s *Service) readBulkExportItem(ctx context.Context, scope hubscope.NativeScope, issue tracker.NativeIssue, startCursor, direction string, envelopeBytes int) (operatortool.WorkBulkExportItem, string, error) {
 	exported := operatortool.WorkBulkExportItem{NativeIssue: s.nativeIssueResponse(issue), Comments: []tracker.NativeComment{}}
 	raw, err := json.Marshal(exported)
 	if err != nil {
-		return exported, err
+		return exported, "encode item", err
 	}
-	size, after := len(raw)+8192, int64(0)
-	for {
-		var rows []corestore.Comment
-		var versions []eventstore.CollaborationVersion
-		err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			if err := s.authorizeBulkExportItem(ctx, r, scope, issue.WorkItemID); err != nil {
-				return err
-			}
-			var err error
-			rows, err = r.Comments(ctx, scope.Project, issue.WorkItemID, after, corestore.MaxPageSize)
-			if err != nil {
-				return err
-			}
-			for _, row := range rows {
-				version, err := r.CollaborationVersion(ctx, row.ID, row.Revision)
-				if err != nil {
-					return err
-				}
-				versions = append(versions, version)
-			}
-			return nil
+	itemOverhead := envelopeBytes + bulkExportItemFinalizeHeadroom
+	size := len(raw) + itemOverhead
+	cursor := startCursor
+	for range bulkExportMaxCommentPages {
+		params := url.Values{"limit": {strconv.Itoa(corestore.MaxPageSize)}}
+		if direction != "" {
+			params.Set("direction", direction)
+		}
+		if cursor != "" {
+			params.Set("cursor", cursor)
+		}
+		commentPage, nextSize, step, err := s.readCommentRecordsPage(ctx, scope, string(issue.WorkItemID), params, commentPageOptions{
+			maxBytes:        operatortool.WorkBulkExportMaxBytes,
+			initialBytes:    size,
+			stopOnOversized: true,
+			authorize: func(ctx context.Context, r tenantstore.Reader) error {
+				return s.authorizeBulkExportItem(ctx, r, scope, issue.WorkItemID)
+			},
+			oversized: func(total int) error {
+				return &operatortool.ResultTooLargeError{SizeBytes: total, LimitBytes: operatortool.WorkBulkExportMaxBytes}
+			},
 		})
 		if err != nil {
-			return exported, err
+			var tooLarge *operatortool.ResultTooLargeError
+			if len(exported.Comments) > 0 && errors.As(err, &tooLarge) {
+				break
+			}
+			return exported, step, err
 		}
-		for i, row := range rows {
-			comment, err := s.hydrateCommentRecord(ctx, row, versions[i])
-			if err != nil {
-				return exported, err
-			}
-			raw, err := json.Marshal(comment)
-			if err != nil {
-				return exported, err
-			}
-			size += len(raw) + 1
-			if size > operatortool.WorkBulkExportMaxBytes {
-				return exported, &operatortool.ResultTooLargeError{SizeBytes: size, LimitBytes: operatortool.WorkBulkExportMaxBytes}
-			}
-			exported.Comments = append(exported.Comments, comment)
-			after = row.Sequence
-		}
-		if len(rows) < corestore.MaxPageSize {
-			err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error { return s.authorizeBulkExportItem(ctx, r, scope, issue.WorkItemID) })
-			return exported, err
+		exported.Comments = append(exported.Comments, commentPage.Items...)
+		size = nextSize
+		cursor = commentPage.NextCursor
+		if cursor == "" || len(commentPage.Items) < corestore.MaxPageSize {
+			break
 		}
 	}
+	if cursor != "" {
+		exported.CommentsTruncated = true
+		exported.CommentsNextCursor = cursor
+		if size+len(cursor)+64 > operatortool.WorkBulkExportMaxBytes {
+			for len(exported.Comments) > 1 {
+				encoded, err := json.Marshal(exported)
+				if err != nil {
+					return exported, "encode item", err
+				}
+				if itemOverhead+len(encoded) <= operatortool.WorkBulkExportMaxBytes {
+					break
+				}
+				exported.Comments = exported.Comments[:len(exported.Comments)-1]
+				nextCursor, err := s.encodeBulkExportCommentCursor(ctx, scope, string(issue.WorkItemID), direction, exported.Comments[len(exported.Comments)-1].Sequence)
+				if err != nil {
+					return exported, "encode comments cursor", err
+				}
+				exported.CommentsNextCursor = nextCursor
+			}
+		}
+	}
+	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		return s.authorizeBulkExportItem(ctx, r, scope, issue.WorkItemID)
+	}); err != nil {
+		return exported, "authorize item", err
+	}
+	return exported, "", nil
+}
+
+func (s *Service) encodeBulkExportCommentCursor(ctx context.Context, scope hubscope.NativeScope, item, direction string, afterSequence int64) (string, error) {
+	path := "/api/v2/organizations/" + url.PathEscape(string(scope.Organization)) + "/projects/" + url.PathEscape(string(scope.Project)) + "/work-items/" + url.PathEscape(item) + "/comments"
+	params := url.Values{}
+	if direction != "" {
+		params.Set("direction", direction)
+	}
+	_, cursor, key, err := s.readNativePage(ctx, scope, path, params)
+	if err != nil {
+		return "", err
+	}
+	cursor.WorkItemID = item
+	cursor.After = strconv.FormatInt(afterSequence, 10)
+	return encodeNativeCursor(cursor, key)
 }
 func (s *Service) authorizeBulkExportItem(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, item tracker.NativeWorkItemID) error {
-	if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+	if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 		return err
 	}
 	if scope.Credential.Hosted != nil {

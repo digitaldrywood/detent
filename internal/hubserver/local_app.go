@@ -88,8 +88,8 @@ func (s *Service) localAppBootstrap(c echo.Context) error {
 		Feature: s.appBootstrapFeature(), SelfHosted: true,
 	}
 	scope := hubscope.NativeScope{Organization: tracker.OrganizationID(s.localOrganization), Credential: credential, RequireHostedAdmin: true}
-	err = s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+	err = s.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		organization, err := r.AccessOrganization(ctx)
@@ -105,7 +105,7 @@ func (s *Service) localAppBootstrap(c echo.Context) error {
 		return nil
 	})
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	payload.Organization.Current = true
 	payload.Organization.Role = "admin"
@@ -113,11 +113,11 @@ func (s *Service) localAppBootstrap(c echo.Context) error {
 	payload.APIBase = "/api/v2/organizations/" + payload.Organization.ID
 	payload.Projects, err = s.localAppProjects(ctx, credential)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	payload.Preferences, err = s.appBootstrapPreferences(ctx, payload.Organization.ID, payload.Projects)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, payload)
 }
@@ -158,7 +158,7 @@ func (s *Service) localAppOnly(next echo.HandlerFunc) echo.HandlerFunc {
 			return s.localAppUnauthorized(c, status)
 		}
 		if org := c.Param("organization"); org != "" && org != s.localOrganization {
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		if !hubscope.HostedReadRequest(c) {
 			ctx := c.Request().Context()
@@ -167,7 +167,7 @@ func (s *Service) localAppOnly(next echo.HandlerFunc) echo.HandlerFunc {
 				if err := w.LockAccessOrganization(ctx); err != nil {
 					return err
 				}
-				if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+				if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 					return err
 				}
 				if _, err := w.AccessMember(ctx, appSubject(credential)); !errors.Is(err, corestore.ErrNotFound) {
@@ -177,7 +177,7 @@ func (s *Service) localAppOnly(next echo.HandlerFunc) echo.HandlerFunc {
 				return w.CreateAccessMember(ctx, accessstore.Member{OrganizationID: scope.Organization, UserID: appSubject(credential), Email: credential.Name, MembershipID: "local_" + credential.ID, Role: "admin", Active: true, PrincipalID: credential.ID, NotifyIssues: true, CreatedAt: now, UpdatedAt: now})
 			})
 			if err != nil {
-				return s.nativeAPIError(c, err)
+				return s.NativeAPIError(c, err)
 			}
 		}
 		return next(c)
@@ -191,17 +191,17 @@ func (s *Service) localAppCreateProject(c echo.Context) error {
 		GrantAccess bool   `json:"grant_access"`
 	}
 	if err := hubapi.DecodeAPIJSON(c, &input); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	if !input.GrantAccess {
-		return s.nativeAPIError(c, hubapi.NativeInvalid("Explicitly grant yourself project access"))
+		return s.NativeAPIError(c, hubapi.NativeInvalid("Explicitly grant yourself project access"))
 	}
 	credential, status, err := s.localAppCredential(c)
 	if err != nil {
 		return s.localAppUnauthorized(c, status)
 	}
 	if c.Param("organization") != s.localOrganization {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	scope := hubscope.NativeScope{Organization: tracker.OrganizationID(s.localOrganization), Credential: credential}
 	c.Set("native_scope", scope)

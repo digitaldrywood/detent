@@ -154,7 +154,7 @@ func TestPostgresNativeSupportReadAudit(t *testing.T) {
 					}
 				})
 			}
-			service.echo.HEAD(hubapi.NativeBase, service.getNativeProject, service.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
+			service.echo.HEAD(hubapi.NativeBase, service.getNativeProject, service.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator))
 			client := f.hostedSharedFixture
 			client.service = service
 			target := "/api/v2/organizations/" + organization + "/projects/" + string(f.project)

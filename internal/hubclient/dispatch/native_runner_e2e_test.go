@@ -75,22 +75,23 @@ func TestNativeRunnerE2EGateCreatesBranchDiffStatAndPostgresTokens(t *testing.T)
 	workflow.Config.Codex = config.Codex{ApprovalPolicy: config.StringValue("never")}
 	workflow.Prompt = "Work on {{ issue.identifier }}"
 
+	agentBackend := &nativeE2EAgentBackend{
+		inputTokens:       321,
+		cachedInputTokens: 300,
+		outputTokens:      45,
+		totalTokens:       366,
+		lastInputTokens:   50,
+		lastCachedTokens:  45,
+		lastOutputTokens:  5,
+		lastTotalTokens:   55,
+	}
 	runnerBackend, err := runpkg.NewRunner(runpkg.Dependencies{
 		ProjectID:     "local",
 		ProcessSource: emptyProcessSource,
 		Workflow:      workflow,
 		Workspace:     workspaceBackend,
-		AgentBackend: &nativeE2EAgentBackend{
-			inputTokens:       321,
-			cachedInputTokens: 300,
-			outputTokens:      45,
-			totalTokens:       366,
-			lastInputTokens:   50,
-			lastCachedTokens:  45,
-			lastOutputTokens:  5,
-			lastTotalTokens:   55,
-		},
-		Store: api.NewRunnerSessions(hub.native),
+		AgentBackend:  agentBackend,
+		Store:         api.NewRunnerSessions(hub.native),
 		Pricing: budget.PricingTable{
 			"gpt-5-codex": {
 				USDPerInputToken:       0.001,
@@ -184,13 +185,16 @@ func TestNativeRunnerE2EGateCreatesBranchDiffStatAndPostgresTokens(t *testing.T)
 		t.Fatalf("agent-output.txt = %q, want done", got)
 	}
 
+	if agentBackend.calls != 2 {
+		t.Fatalf("agentBackend.calls = %d, want 2 (initial turn plus one fresh incomplete-source correction turn)", agentBackend.calls)
+	}
 	reopened := hub.reopen(t)
 	spend, err := reopened.IssueTokenSpend(ctx, store.IssueIdentity{ProjectID: "local", IssueID: issue.ID, Identifier: issue.Identifier})
 	if err != nil {
 		t.Fatalf("IssueTokenSpend() error = %v", err)
 	}
-	if spend.InputTokens != 321 || spend.OutputTokens != 45 || spend.TotalTokens != 366 || spend.Sessions != 1 {
-		t.Fatalf("IssueTokenSpend() = %#v, want recorded codex totals", spend)
+	if spend.InputTokens != 642 || spend.OutputTokens != 90 || spend.TotalTokens != 732 || spend.Sessions != 1 {
+		t.Fatalf("IssueTokenSpend() = %#v, want recorded 2-turn codex totals", spend)
 	}
 	if len(spend.ByModel) != 1 || spend.ByModel[0].Model != "gpt-5-codex" {
 		t.Fatalf("IssueTokenSpend().ByModel = %#v, want gpt-5-codex", spend.ByModel)
@@ -235,13 +239,14 @@ func TestNativeRunnerE2EGateCreatesBranchDiffStatAndPostgresTokens(t *testing.T)
 	if usage == nil {
 		t.Fatal("persisted usage receipt missing")
 	}
-	if usage.InputTokens-usage.CachedInputTokens+usage.OutputTokens != 66 || math.Abs(usage.CostUSD-0.501) > 0.000001 {
-		t.Fatalf("persisted usage = %#v, want 66 uncached input plus output tokens and $0.501", usage)
+	if usage.InputTokens-usage.CachedInputTokens+usage.OutputTokens != 132 || math.Abs(usage.CostUSD-1.002) > 0.000001 {
+		t.Fatalf("persisted usage = %#v, want 132 uncached input plus output tokens and $1.002", usage)
 	}
 
 }
 
 type nativeE2EAgentBackend struct {
+	calls             int
 	inputTokens       int64
 	cachedInputTokens int64
 	outputTokens      int64
@@ -256,6 +261,7 @@ func (c *nativeE2EAgentBackend) RunTurn(_ context.Context, req runpkg.AgentTurnR
 	if handled, err := testsupport.ReplyToRoundVerdict(req, onUpdate); handled {
 		return runpkg.AgentTurnResult{}, err
 	}
+	c.calls++
 	if strings.TrimSpace(req.Workspace) == "" {
 		return runpkg.AgentTurnResult{}, errors.New("workspace is required")
 	}

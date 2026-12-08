@@ -12,6 +12,8 @@ import type { ChatAttachment, ChatMessage, ProposedPlan } from "../../types.ts";
 import type { WorkLogEntry } from "../../session-logic.ts";
 import { deltaText, type ConversationDetail } from "../../runtime/state/conversationState.ts";
 
+export type DurableActionStatus = "running" | "completed" | "cancelled" | "failed";
+
 /** The three cards a status or tool message can carry. */
 export interface TimelineCards {
   readonly action?: { readonly action: Record<string, unknown>; readonly conversation_id: string };
@@ -20,6 +22,30 @@ export interface TimelineCards {
   readonly attention?: readonly AttentionItem[];
   /** The message's own prose, which the card renders as its preamble. */
   readonly text: string;
+}
+
+/** Durable action decisions recorded by the Hub across the loaded transcript. */
+export function readActionResults(
+  messages: readonly { readonly delivery?: unknown; readonly data?: unknown }[],
+): ReadonlyMap<string, DurableActionStatus> {
+  const results = new Map<string, DurableActionStatus>();
+  for (const message of messages) {
+    if (typeof message.data !== "object" || message.data === null) continue;
+    const data = message.data as Record<string, unknown>;
+    const id = data.operator_action_result;
+    if (typeof id !== "string" || id === "") continue;
+    const rawStatus = data.operator_action_status;
+    if (rawStatus === "rejected" || rawStatus === "cancelled" || message.delivery === "rejected") {
+      results.set(id, "cancelled");
+    } else if (rawStatus === "succeeded" || rawStatus === "completed" || (rawStatus === undefined && message.delivery === "completed")) {
+      results.set(id, "completed");
+    } else if (rawStatus === "failed" || message.delivery === "failed") {
+      results.set(id, "failed");
+    } else if (rawStatus === "pending" || message.delivery === "sending") {
+      results.set(id, "running");
+    }
+  }
+  return results;
 }
 
 /** The cards on one message, or `undefined` when it carries none. */

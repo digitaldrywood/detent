@@ -18,30 +18,30 @@ type cloudModelSelection = projectsettings.ModelSelection
 func (s *Service) getCloudModelSelection(c echo.Context) error {
 	scope := hubscope.NativeRequestScope(c)
 	if s.config.TenantRepository == nil {
-		return s.nativeAPIError(c, hubapi.NativeWorkItemStorageUnavailable())
+		return s.NativeAPIError(c, hubapi.NativeWorkItemStorageUnavailable())
 	}
 	if s.config.AccessRepository == nil {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
-	if err := s.accessRead(c.Request().Context(), scope.Organization, func(r tenantstore.Reader) error {
-		return s.authorizeAccessScope(c.Request().Context(), r, scope, false)
+	if err := s.AccessRead(c.Request().Context(), scope.Organization, func(r tenantstore.Reader) error {
+		return s.AuthorizeAccessScope(c.Request().Context(), r, scope, false)
 	}); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if scope.Project == "" {
 		value, err := s.readOrganizationModels(c.Request().Context(), scope.Organization)
 		if err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		return c.JSON(http.StatusOK, value)
 	}
-	record, err := s.readProjectMetadata(c.Request().Context(), scope)
+	record, err := s.ReadProjectMetadata(c.Request().Context(), scope)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	value, err := s.projectRecordModel(c.Request().Context(), record.Settings)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, value)
 }
@@ -79,13 +79,13 @@ func (s *Service) updateOrganizationModelSelection(c echo.Context) error {
 func (s *Service) updateCloudModelSelection(c echo.Context) error {
 	var request cloudModelSelectionRequest
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	scope := hubscope.NativeRequestScope(c)
 	scope.RequireHostedAdmin = true
 	c.Set("native_scope", scope)
 	if s.config.TenantRepository == nil {
-		return s.nativeAPIError(c, hubapi.NativeWorkItemStorageUnavailable())
+		return s.NativeAPIError(c, hubapi.NativeWorkItemStorageUnavailable())
 	}
 	return s.nativeMutation(c, request.Mutation, request, nil)
 }

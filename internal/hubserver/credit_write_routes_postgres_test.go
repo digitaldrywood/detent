@@ -14,7 +14,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
-	"github.com/digitaldrywood/detent/internal/hubserver/requestmetrics"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/pgtransport"
 )
@@ -175,10 +174,8 @@ func TestPostgresCreditWritesReleaseConnectionBeforeProviderIO(t *testing.T) {
 	for _, org := range []string{"org_startup", "org_other"} {
 		t.Run(org, func(t *testing.T) {
 			service := f.services[org]
-			service.stopHostedBilling()
 			done := make(chan struct{})
 			close(done)
-			service.billing = &hostedBillingWorker{service: service, cancel: func() {}, done: done}
 			config, err := service.config.Postgres.Connection.PoolConfig()
 			if err != nil {
 				t.Fatal(err)
@@ -194,40 +191,45 @@ func TestPostgresCreditWritesReleaseConnectionBeforeProviderIO(t *testing.T) {
 				pool.Close()
 				t.Fatal(err)
 			}
-			oldAccess, oldTenant := service.config.AccessRepository, service.config.TenantRepository
-			oldBilling, oldPostgres := service.database.billingRepository, service.database.postgres
-			service.config.AccessRepository, service.config.TenantRepository = measured, measured
-			service.database.billingRepository, service.database.postgres = measured, measured
-			t.Cleanup(func() {
-				if service.requestMetrics != nil {
-					if err := service.requestMetrics.Drain(context.WithoutCancel(t.Context()), service.config.Clock()); err != nil {
-						t.Error(err)
-					}
-				}
-				service.config.AccessRepository, service.config.TenantRepository = oldAccess, oldTenant
-				service.database.billingRepository, service.database.postgres = oldBilling, oldPostgres
-				if service.requestMetrics != nil {
-					service.requestMetrics.RecordUsage(service.database.metricsBillingOwner(), requestmetrics.Key{}, requestmetrics.Usage{})
-				}
-				if err := measured.Close(); err != nil {
-					t.Error(err)
-				}
-			})
-			provider := service.config.Hosted.Billing.Provider.(*hostedCreditProvider)
-			provider.savedMethod = "pm_example"
-			provider.duringCheckout = func(context.Context, billing.CreditRequest) error {
+			providerCopy := *service.config.Hosted.Billing.Provider.(*hostedCreditProvider)
+			providerCopy.savedMethod = "pm_example"
+			providerCopy.duringCheckout = func(context.Context, billing.CreditRequest) error {
 				if got := pool.Stat().AcquiredConns(); got != 0 {
 					return fmt.Errorf("provider I/O held %d database connections", got)
 				}
 				return nil
 			}
-			warm := f.request(t, org, "/api/v2/organizations/"+org+"/billing/credits/checkout", `{"price":"price_credit","idempotency_key":"warmup"}`, sharedRouteBrowserClaims, map[string]string{"X-CSRF-Token": strings.Repeat("b", 64)})
+			billingCopy := *service.config.Hosted.Billing
+			billingCopy.Provider = &providerCopy
+			db := cloneDatabase(service.database)
+			db.postgres = measured
+			db.billingRepository = measured
+			db.runtimeBilling = &billingCopy
+			db.hostedRuntime.Store(nil)
+			wrapped := cloneServiceWithConfig(t, service, func(cfg *Config) {
+				cfg.AccessRepository = measured
+				cfg.TenantRepository = measured
+				hosted := *cfg.Hosted
+				hosted.Billing = &billingCopy
+				cfg.Hosted = &hosted
+			})
+			wrapped.database = db
+			wrapped.billing = &hostedBillingWorker{service: wrapped, cancel: func() {}, done: done}
+			wrapped.requestMetrics = nil
+			wrappedFixture := f
+			wrappedFixture.services = map[string]*Service{org: wrapped}
+			t.Cleanup(func() {
+				if err := measured.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			warm := wrappedFixture.request(t, org, "/api/v2/organizations/"+org+"/billing/credits/checkout", `{"price":"price_credit","idempotency_key":"warmup"}`, sharedRouteBrowserClaims, map[string]string{"X-CSRF-Token": strings.Repeat("b", 64)})
 			requireNativeStatus(t, warm, http.StatusOK)
 			seeded := 0
 			for _, size := range []int{2} {
 				for seeded < size {
-					if err := hubapi.FromFeatureError(service.database.plansService().WriteBillingTenant(t.Context(), func(w tenantstore.Writer) error {
-						_, err := w.PostBillingCredit(t.Context(), billingstore.CreditTransaction{OrganizationID: service.database.hostedOrganization, Mode: billing.ModeTest, Source: fmt.Sprintf("history_%d", seeded), Kind: "purchase", AmountMicros: 1, RecordedAt: service.config.Clock()})
+					if err := hubapi.FromFeatureError(wrapped.database.plansService().WriteBillingTenant(t.Context(), func(w tenantstore.Writer) error {
+						_, err := w.PostBillingCredit(t.Context(), billingstore.CreditTransaction{OrganizationID: wrapped.database.hostedOrganization, Mode: billing.ModeTest, Source: fmt.Sprintf("history_%d", seeded), Kind: "purchase", AmountMicros: 1, RecordedAt: wrapped.config.Clock()})
 						return err
 					})); err != nil {
 						t.Fatal(err)
@@ -249,7 +251,7 @@ func TestPostgresCreditWritesReleaseConnectionBeforeProviderIO(t *testing.T) {
 					} else {
 						claims = func(c *cloudassert.Claims) { sharedRouteBrowserClaims(c); c.Method = route.method }
 					}
-					response := f.request(t, org, path, route.body, claims, map[string]string{"X-CSRF-Token": strings.Repeat("b", 64)})
+					response := wrappedFixture.request(t, org, path, route.body, claims, map[string]string{"X-CSRF-Token": strings.Repeat("b", 64)})
 					requireNativeStatus(t, response, route.status)
 				}
 			}

@@ -49,7 +49,7 @@ func (s *Service) refreshNativeIdentity(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	issue, err := s.hydrateCanonicalWorkItemRecord(s.runDetailContext(ctx), head.Item, head.Version)
+	issue, err := s.HydrateCanonicalWorkItemRecord(s.runDetailContext(ctx), head.Item, head.Version)
 	if err != nil {
 		return true, err
 	}

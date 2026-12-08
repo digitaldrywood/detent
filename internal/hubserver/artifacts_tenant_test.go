@@ -84,7 +84,7 @@ func TestPostgresArtifactUploadAuthority(t *testing.T) {
 			expires := now.Add(time.Hour)
 			reservation := artifact.Reservation{Scope: artifact.Scope{OrganizationID: string(organization), ProjectID: string(project), WorkItemID: artifact.NewID("wi"), AttemptID: artifact.NewID("attempt"), RunID: artifact.NewID("run")}, ServiceID: "service_" + strings.Repeat("d", 32), Mode: "customer", Key: "example", Kind: "log", Bytes: 10}
 			descriptor := hubTestPolicy()
-			policyRevision, err := eventstore.NewContent(service.runDetailStore()).PrepareProjectPolicy(t.Context(), organization, descriptor)
+			policyRevision, err := eventstore.NewContent(service.RunDetailStore()).PrepareProjectPolicy(t.Context(), organization, descriptor)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -153,7 +153,7 @@ func TestPostgresArtifactUploadAuthority(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			version, err := eventstore.NewContent(service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: project, WorkItemID: tracker.NativeWorkItemID(reservation.WorkItemID), RecordID: reservation.WorkItemID, Revision: 1}, []byte(`{}`))
+			version, err := eventstore.NewContent(service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: project, WorkItemID: tracker.NativeWorkItemID(reservation.WorkItemID), RecordID: reservation.WorkItemID, Revision: 1}, []byte(`{}`))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -315,7 +315,7 @@ func TestPostgresArtifactUploadAuthority(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				attackerVersion, err := eventstore.NewContent(service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: project, WorkItemID: tracker.NativeWorkItemID(attacker.WorkItemID), RecordID: attacker.WorkItemID, Revision: 1}, []byte(`{}`))
+				attackerVersion, err := eventstore.NewContent(service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: project, WorkItemID: tracker.NativeWorkItemID(attacker.WorkItemID), RecordID: attacker.WorkItemID, Revision: 1}, []byte(`{}`))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -452,7 +452,7 @@ func testPostgresArtifactReceipts(t *testing.T, admin *sql.DB, service *Service,
 		foreign.OrganizationID, foreign.ProjectID, foreign.WorkItemID = reference.OrganizationID, reference.ProjectID, reference.WorkItemID
 		requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path, publisherToken, foreign), http.StatusNotFound)
 	}
-	content := eventstore.NewContent(service.runDetailStore())
+	content := eventstore.NewContent(service.RunDetailStore())
 	for _, tc := range []struct {
 		name         string
 		attempt      string

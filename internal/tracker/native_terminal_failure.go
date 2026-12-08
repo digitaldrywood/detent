@@ -74,7 +74,9 @@ func (f NativeTerminalFailure) Public() NativeTerminalFailure {
 	first, _, _ := strings.Cut(f.Error, "\n")
 	f.Error = text.publicText(nativeFailureAssignment.ReplaceAllString(strings.TrimSpace(first), "[redacted]"))
 	switch f.ErrorClass {
-	case string(sessiontimeout.Idle), string(sessiontimeout.CommandDeadline), string(sessiontimeout.TurnDeadline), "tool_error", "provider_refusal", "backend_startup", "protocol", "workspace_hook", "issue_configuration", "source_recovery", "acceptance_publication", "security_audit_publication", "event_publication", "finalization", "lease_released", "git_push", "commit", "validation", "checkpoint_recovery", "publication", "review", "review_publication", "validator", "validator_publication", "security_audit", "landing":
+	case string(sessiontimeout.Idle), string(sessiontimeout.CommandDeadline), string(sessiontimeout.TurnDeadline), "tool_error", "provider_refusal", "backend_startup", "protocol", "workspace_hook", "issue_configuration", "source_recovery", "acceptance_publication", "security_audit_publication", "event_publication", "finalization", "lease_released", "git_push", "commit", "validation", "checkpoint_recovery", "publication", "review", "review_publication", "validator", "validator_publication", "security_audit", "landing",
+		"provider_identity_mismatch", "provider_identity_mismatch_role", "provider_identity_mismatch_backend", "provider_identity_mismatch_model", "provider_identity_mismatch_role_backend", "provider_identity_mismatch_role_model", "provider_identity_mismatch_backend_model", "provider_identity_mismatch_role_backend_model",
+		"provider_report_source_missing", "provider_reservation_missing", "provider_capacity_decreased", "provider_capability_changed", "provider_phase_reservation_mismatch", "provider_reservation_refused":
 	default:
 		if reason := WorkspaceResourceMessage(f.ErrorClass); reason != "" {
 			f.Error = reason

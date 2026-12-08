@@ -69,14 +69,14 @@ func (s *Service) nativeIssueJSON(ctx context.Context, scope hubscope.NativeScop
 func (s *Service) getNativeIssue(c echo.Context) error {
 	params, err := nativeReadQuery(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if params.Get("view") == "recovery" {
 		return s.getNativeRecoveryTenant(c, params)
 	}
 	issue, err := s.workItemResource(c.Request().Context(), hubscope.NativeRequestScope(c), c.Param("item"), params)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, issue)
 }
@@ -114,38 +114,21 @@ func validateNativeProvenance(scope hubscope.NativeScope, provenance *tracker.Pr
 	return validateSourceProvenance(provenance)
 }
 
-func validateImportProvenance(provenance *tracker.Provenance) error {
-	if provenance.Provider != "github" {
-		return hubapi.NativePublicInvalid("GitHub import source is invalid")
-	}
-	return validateSourceProvenance(provenance)
-}
-
-func validateSourceProvenance(provenance *tracker.Provenance) error {
-	if strings.TrimSpace(provenance.ExternalID) == "" || len(provenance.ExternalID) > 200 || strings.TrimSpace(provenance.AuthorID) == "" || len(provenance.AuthorID) > 200 || len(provenance.AuthorDisplayName) > 200 {
-		return hubapi.NativePublicInvalid("Import source and author are invalid")
-	}
-	if provenance.CreatedAt.IsZero() || provenance.UpdatedAt.Before(provenance.CreatedAt) || provenance.ObservedAt.Before(provenance.UpdatedAt) {
-		return hubapi.NativePublicInvalid("Import timestamps are invalid")
-	}
-	return nil
-}
-
 func (s *Service) createNativeIssue(c echo.Context) error {
 	var request tracker.CreateIssue
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
-	result, err := s.createNativeIssueCommand(c.Request().Context(), hubscope.NativeRequestScope(c), request)
+	result, err := s.CreateNativeIssueCommand(c.Request().Context(), hubscope.NativeRequestScope(c), request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	var challenge duplicateChallenge
 	if err := json.Unmarshal(result, &challenge); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if challenge.ChallengeToken != "" {
-		return s.refusedAPIError(c, http.StatusConflict, "possible_duplicates", "Possible duplicate issues found; use file_issue to confirm whether this is new", struct {
+		return s.RefusedAPIError(c, http.StatusConflict, "possible_duplicates", "Possible duplicate issues found; use file_issue to confirm whether this is new", struct {
 			hubapi.APIErrorResponse
 			duplicateChallenge
 		}{APIErrorResponse: hubapi.APIErrorResponse{Code: "possible_duplicates", Message: "Possible duplicate issues found; use file_issue to confirm whether this is new"}, duplicateChallenge: challenge})
@@ -202,11 +185,11 @@ func nativeHumanFiled(issue tracker.NativeIssue) bool {
 func (s *Service) updateNativeIssue(c echo.Context) error {
 	var request tracker.UpdateIssue
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	result, err := s.updateNativeIssueCommand(c.Request().Context(), hubscope.NativeRequestScope(c), c.Param("item"), request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSONBlob(http.StatusOK, result)
 }
@@ -214,11 +197,11 @@ func (s *Service) updateNativeIssue(c echo.Context) error {
 func (s *Service) transitionNativeIssue(c echo.Context) error {
 	var request tracker.Transition
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	result, err := s.transitionNativeIssueCommand(c.Request().Context(), hubscope.NativeRequestScope(c), c.Param("item"), request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSONBlob(http.StatusOK, result)
 }
@@ -234,17 +217,17 @@ func (s *Service) transitionNativeIssueCommandWithChat(ctx context.Context, scop
 func (s *Service) changeNativeDependency(c echo.Context) error {
 	var request tracker.DependencyMutation
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	result, err := s.changeNativeDependencyCommand(c.Request().Context(), hubscope.NativeRequestScope(c), c.Param("item"), request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSONBlob(http.StatusOK, result)
 }
 
 func (s *Service) requireReporterWorkItemRecord(ctx context.Context, scope hubscope.NativeScope, item string) error {
-	row, _, err := s.readWorkItemRecord(ctx, scope, item)
+	row, _, err := s.ReadWorkItemRecord(ctx, scope, item)
 	if err != nil {
 		return err
 	}

@@ -2,6 +2,7 @@ package hubserver
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,7 +51,12 @@ type dispatchGuardFixture struct {
 
 func newDispatchGuardFixture(t *testing.T) dispatchGuardFixture {
 	t.Helper()
-	f := dispatchGuardFixture{conversationWorkerFixture: newConversationWorkerFixture(t), worktreeState: "clean"}
+	return newDispatchGuardFixtureWithAdmin(t, nil)
+}
+
+func newDispatchGuardFixtureWithAdmin(t *testing.T, admin *sql.DB) dispatchGuardFixture {
+	t.Helper()
+	f := dispatchGuardFixture{conversationWorkerFixture: newConversationWorkerFixtureWithAdmin(t, admin), worktreeState: "clean"}
 	reportRunnerCapacity(t, f.service, f.base, f.worker, f.runner.binding.MachineID, f.runner.redemption.DisplayName, f.runner.redemption.BackendIsolation, f.runner.redemption.Capacity)
 	approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
 	credential, status, err := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(testHubAdminToken), "", "")
@@ -78,7 +84,7 @@ func (f dispatchGuardFixture) candidate(t *testing.T) bool {
 	now := f.service.config.Clock()
 	var plan hubrecords.NativeClaimPlan
 	err := f.service.config.TenantRepository.(tenantstore.SnapshotRepository).ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := f.service.authorizeAccessScope(ctx, r, scope, true); err != nil {
+		if err := f.service.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
 			return err
 		}
 		query := nativeTenantCandidateQuery(scope, request, f.issue.WorkItemID, now)
@@ -253,11 +259,11 @@ func rewriteDispatchAttemptFixture(t *testing.T, f dispatchGuardFixture, mutate 
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref, err := f.service.runDetailStore().StoreDetail(ctx, string(scope.Organization), raw)
+	ref, err := f.service.RunDetailStore().StoreDetail(ctx, string(scope.Organization), raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := validateNativeDetailReference(ctx, f.service.runDetailStore(), scope.Organization, ref, raw); err != nil {
+	if err := validateNativeDetailReference(ctx, f.service.RunDetailStore(), scope.Organization, ref, raw); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.service.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
@@ -538,7 +544,7 @@ func TestClaimCandidatesRequireUnansweredWorkItem(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						row, err := eventstore.NewContent(f.service.runDetailStore()).PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: f.project.OrganizationID, ChangeID: change.ID, Kind: "review"}, raw)
+						row, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: f.project.OrganizationID, ChangeID: change.ID, Kind: "review"}, raw)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -763,7 +769,7 @@ func TestClaimCandidatesRequireUnansweredWorkItem(t *testing.T) {
 					decision = "changes_requested"
 				}
 				request := tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: "review-after-wait"}, Decision: decision, Body: "Review current source"}
-				if _, err := f.service.config.TenantRepository.(*postgres.Repository).BackfillCurrentChangeReviews(t.Context(), f.project.OrganizationID, eventstore.NewContent(f.service.runDetailStore()), corestore.MaxPageSize); err != nil {
+				if _, err := f.service.config.TenantRepository.(*postgres.Repository).BackfillCurrentChangeReviews(t.Context(), f.project.OrganizationID, eventstore.NewContent(f.service.RunDetailStore()), corestore.MaxPageSize); err != nil {
 					t.Fatal(err)
 				}
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, changePath+"/reviews", f.token, request), http.StatusOK)
@@ -875,6 +881,56 @@ func TestClaimCandidatesKeepOfferingUnsuccessfulAttempts(t *testing.T) {
 			}
 		})
 	}
+	t.Run("failed in progress without a Todo transition", func(t *testing.T) {
+		t.Parallel()
+		f := newDispatchGuardFixture(t)
+		configureDispatchGuardState(t, f, tracker.NativeState{Name: "In Progress", Dispatchable: true, Transitions: []string{"Done", "Blocked"}})
+		path := f.base + "/work-items/" + string(f.issue.WorkItemID)
+		move := tracker.Transition{
+			Mutation:         tracker.Mutation{IdempotencyKey: "start-in-progress", LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken},
+			ExpectedRevision: f.reload(t).Revision, State: "In Progress", Reason: "worker_progress",
+		}
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/workflow", f.worker, move), http.StatusOK)
+		move.IdempotencyKey, move.ExpectedRevision, move.State = "disallowed-retry", f.reload(t).Revision, "Todo"
+		requireNativeError(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/workflow", f.worker, move), http.StatusUnprocessableEntity, "transition_not_allowed")
+		requireNativeError(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/workflow", f.token, tracker.Transition{
+			Mutation: tracker.Mutation{IdempotencyKey: "disallowed-human-move"}, ExpectedRevision: move.ExpectedRevision, State: "Todo", Reason: "user_requested",
+		}), http.StatusUnprocessableEntity, "transition_not_allowed")
+		failure := func() tracker.NativeRunEvent {
+			return tracker.NativeRunEvent{
+				Mutation: tracker.Mutation{IdempotencyKey: hubapi.NewID("finish")}, Type: "run.finished", SchemaVersion: 1,
+				Data: tracker.NativeRunData{Sequence: 2, Identity: &f.started, LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken, RunID: f.run, AttemptID: f.attempt, PolicyID: f.policy, Outcome: "failed"},
+			}
+		}
+		claim := hubOwnedRecoveryClaim(f, "")
+		claim.WorkItemID, claim.WorkflowStates = f.issue.WorkItemID, []string{"In Progress"}
+		for range 2 {
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, failure()), http.StatusOK)
+			claim.SessionID = hubapi.NewID("competing-session")
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim), http.StatusConflict)
+			staleFailure := failure()
+			f.release(t)
+			claim.SessionID = hubapi.NewID("retry-session")
+			response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, claim)
+			requireNativeStatus(t, response, http.StatusOK)
+			previous := f.lease
+			decodeHubResponse(t, response, &f.lease)
+			if f.lease.ID == previous.ID || f.lease.FencingToken <= previous.FencingToken || f.reload(t).State != "In Progress" {
+				t.Fatal("in-place retry did not acquire fresh authority in In Progress")
+			}
+			f.run, f.attempt = hubapi.NewID("run"), hubapi.NewID("attempt")
+			f.startAttempt(t, f.started)
+			requireNativeError(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, staleFailure), http.StatusConflict, "stale_fencing_token")
+		}
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/workflow", f.token, tracker.Transition{
+			Mutation: tracker.Mutation{IdempotencyKey: "operator-hold"}, ExpectedRevision: f.reload(t).Revision, State: "Blocked", Reason: "user_requested",
+		}), http.StatusOK)
+		held := f.reload(t)
+		requireNativeError(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, failure()), http.StatusConflict, "stale_fencing_token")
+		if current := f.reload(t); current.State != "Blocked" || current.Revision != held.Revision || f.candidate(t) {
+			t.Fatal("stale failure completion disturbed the operator hold")
+		}
+	})
 }
 
 // TestRecordNativeAttemptCapturesDispatchState proves the two numbers the
@@ -986,7 +1042,7 @@ func TestNativeRecordedDependencyUsesCurrentEdges(t *testing.T) {
 		t.Helper()
 		found := false
 		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			if err := f.service.authorizeAccessScope(t.Context(), r, scope, false); err != nil {
+			if err := f.service.AuthorizeAccessScope(t.Context(), r, scope, false); err != nil {
 				return err
 			}
 			page, err := r.CandidatePage(t.Context(), claimstore.CandidateQuery{ProjectID: scope.Project, Scope: string(scope.Project), WorkItemID: f.issue.WorkItemID, AvailableAt: f.service.config.Clock(), Limit: 1})
@@ -1030,11 +1086,11 @@ func TestNativeRecordedDependencyUsesCurrentEdges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref, err := f.service.runDetailStore().StoreDetail(t.Context(), string(scope.Organization), raw)
+	ref, err := f.service.RunDetailStore().StoreDetail(t.Context(), string(scope.Organization), raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := validateNativeDetailReference(t.Context(), f.service.runDetailStore(), scope.Organization, ref, raw); err != nil {
+	if err := validateNativeDetailReference(t.Context(), f.service.RunDetailStore(), scope.Organization, ref, raw); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
@@ -1119,7 +1175,7 @@ func seedHubOwnedBlockedRecovery(t *testing.T, f nativeFixture, issue tracker.Na
 	from := issue.State
 	issue.State = "Blocked"
 	issue.Revision++
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	raw, err := json.Marshal(issue)
 	if err != nil {
 		t.Fatal(err)
@@ -1291,7 +1347,7 @@ func TestHubOwnedBlockedRecoveryVerifiesCurrentBase(t *testing.T) {
 		ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: strings.Repeat("b", 40), BaseSHA: strings.Repeat("a", 40), PolicyID: f.policy, Repository: repository, AttemptID: f.attempt},
 	}
 	change := tracker.ChangeRequest{ID: changeID, OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: f.issue.WorkItemID, CurrentVersion: version.ID, Revision: 1, Title: "Source change", CreatedAt: f.now, UpdatedAt: f.now}
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	changeRow, err := content.PrepareChange(t.Context(), f.project.OrganizationID, historyTestJSON(t, change))
 	if err != nil {
 		t.Fatal(err)

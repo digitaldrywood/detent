@@ -2,13 +2,17 @@ package hubserver
 
 import (
 	"context"
+	"net/http"
 	"net/url"
 	"time"
 
+	"github.com/labstack/echo/v4"
+
 	"github.com/digitaldrywood/detent/internal/explain"
-	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/hubserver/analytics"
 	"github.com/digitaldrywood/detent/internal/hubserver/diagnosticstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
 	"github.com/digitaldrywood/detent/internal/hubserver/reports"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
@@ -17,63 +21,64 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+func (s *Service) reportsService() *reports.Service {
+	return reports.New(reports.Deps{
+		TenantRepository:      s.config.TenantRepository,
+		Clock:                 s.config.Clock,
+		Organization:          func() tracker.OrganizationID { return tracker.OrganizationID(s.appOrganizationID()) },
+		RunDetailContext:      s.runDetailContext,
+		RunDetailStore:        s.RunDetailStore,
+		GrantedAccessProjects: s.grantedAccessProjects,
+		RequestMetrics:        s.diagnosticsRequestMetrics,
+	})
+}
+
+func (s *Service) hostedDiagnostics(c echo.Context) error {
+	ctx := c.Request().Context()
+	credential, _, err := s.hostedCredential(ctx, c)
+	if err != nil {
+		return s.usageCredentialError(c, err)
+	}
+	window, err := usageRangeWindow(c.QueryParam("range"), s.config.Clock())
+	if err != nil {
+		return s.NativeAPIError(c, err)
+	}
+	w := operatortool.AnalyticsWindow{From: window.From, To: window.To, Bucket: time.Hour}
+	report, err := s.readCloudDiagnostics(ctx, credential, w)
+	if err != nil {
+		return s.hostedJSONError(c, http.StatusServiceUnavailable, "Diagnostics are temporarily unavailable")
+	}
+	return c.JSON(http.StatusOK, report)
+}
+
+func (s *Service) readCloudDiagnostics(ctx context.Context, credential hubapi.APICredential, w operatortool.AnalyticsWindow) (diagnosticsReport, error) {
+	return s.reportsService().ReadCloudDiagnostics(ctx, credential, w)
+}
+
+func (s *Service) readDiagnosticsTenant(ctx context.Context, credential hubapi.APICredential, w operatortool.AnalyticsWindow, requested tracker.ProjectID) (diagnosticsReport, error) {
+	return s.reportsService().ReadDiagnosticsTenant(ctx, credential, w, requested)
+}
+
+func (s *Service) diagnosticsRequestMetrics(ctx context.Context) (*requestMetricsReport, error) {
+	requests, visible, err := s.adminRequestMetrics(ctx)
+	if err != nil || !visible {
+		return nil, err
+	}
+	return &requests, nil
+}
+
 const maxAnalyticsPopulation = reports.MaxAnalyticsPopulation
 
-type nativeAnalyticsBucket = reports.NativeAnalyticsBucket
 type nativeAnalyticsLanding = reports.NativeAnalyticsLanding
-type nativeAnalyticsPhase = reports.NativeAnalyticsPhase
-type nativeAnalyticsAttempt = reports.NativeAnalyticsAttempt
-type nativeAnalyticsSkip = reports.NativeAnalyticsSkip
-type nativeAnalyticsProject = reports.NativeAnalyticsProject
-type nativeAnalyticsReport = reports.NativeAnalyticsReport
 
-func nativeAnalyticsBucketIndex(p0 time.Time, p1 operatortool.AnalyticsWindow) int {
-	return reports.NativeAnalyticsBucketIndex(p0, p1)
-}
-
-type analyticsCohortKey = reports.AnalyticsCohortKey
-type analyticsCohortSelection = reports.AnalyticsCohortSelection
-
-func analyticsCohortAllows(p0 context.Context, p1 tracker.NativeWorkItemID) bool {
-	return reports.AnalyticsCohortAllows(p0, p1)
-}
-func bindAnalyticsCohort(p0 url.Values, p1 context.Context) {
-	reports.BindAnalyticsCohort(p0, p1)
-}
-func analyticsCohortRunners(p0 context.Context) []string {
-	return reports.AnalyticsCohortRunners(p0)
-}
-func analyticsCohortRunnerAllows(p0 context.Context, p1 string) bool {
-	return reports.AnalyticsCohortRunnerAllows(p0, p1)
-}
-func summarizePipelineTimings(p0 []gate.PipelineTiming, p1 operatortool.AnalyticsWindow) reports.PipelineReport {
-	return reports.SummarizePipelineTimings(p0, p1)
-}
-func uniquePipelineTimings(p0 []gate.PipelineTiming, p1 operatortool.AnalyticsWindow) []gate.PipelineTiming {
-	return reports.UniquePipelineTimings(p0, p1)
-}
-func pipelineTimingPage(p0 []gate.PipelineTiming, p1 int, p2 int) operatortool.ReadPage[gate.PipelineTiming] {
-	return reports.PipelineTimingPage(p0, p1, p2)
-}
-
-type analyticsQuality = reports.AnalyticsQuality
 type qualityHistoryEvent = reports.QualityHistoryEvent
-type qualityDiscussion = reports.QualityDiscussion
-type analyticsQualityInputs = reports.AnalyticsQualityInputs
 
-func projectAnalyticsQualityInputs(p0 reports.AnalyticsQualityInputs, p1 operatortool.AnalyticsRequest, p2 operatortool.AnalyticsWindow) (reports.AnalyticsQuality, error) {
-	r0, r1 := reports.ProjectAnalyticsQualityInputs(p0, p1, p2)
-	return r0, hubapi.FromFeatureError(r1)
+func summarizeAnalyticsQuality(p0 []reportdata.NativeAnalyticsLanding, p1 []reportdata.QualityHistoryEvent, p2 []reportdata.QualityDiscussion, p3 operatortool.AnalyticsWindow) reportdata.AnalyticsQuality {
+	return reportdata.SummarizeAnalyticsQuality(p0, p1, p2, p3)
 }
-func summarizeAnalyticsQuality(p0 []reports.NativeAnalyticsLanding, p1 []reports.QualityHistoryEvent, p2 []reports.QualityDiscussion, p3 operatortool.AnalyticsWindow) reports.AnalyticsQuality {
-	return reports.SummarizeAnalyticsQuality(p0, p1, p2, p3)
+func qualityCounts(p0 []reportdata.NativeAnalyticsLanding, p1 []reportdata.QualityHistoryEvent, p2 []reportdata.AnalyticsQualityEscape, p3 time.Time, p4 time.Time, p5 time.Time) reportdata.AnalyticsQualityCounts {
+	return reportdata.QualityCounts(p0, p1, p2, p3, p4, p5)
 }
-func qualityCounts(p0 []reports.NativeAnalyticsLanding, p1 []reports.QualityHistoryEvent, p2 []reports.AnalyticsQualityEscape, p3 time.Time, p4 time.Time, p5 time.Time) reports.AnalyticsQualityCounts {
-	return reports.QualityCounts(p0, p1, p2, p3, p4, p5)
-}
-
-type analyticsLandingPopulation = reports.AnalyticsLandingPopulation
-type nativeAnalyticsAttemptPopulation = reports.NativeAnalyticsAttemptPopulation
 
 func postgresReportOpenWork(p0 []reportstore.OpenFact, p1 time.Time, p2 []string) (reports.ReportsOpenWork, []string) {
 	return reports.PostgresReportOpenWork(p0, p1, p2)
@@ -89,27 +94,9 @@ type analyticsResidenceIssue = reports.AnalyticsResidenceIssue
 type analyticsResidenceEvent = reports.AnalyticsResidenceEvent
 type analyticsResidenceTimeline = reports.AnalyticsResidenceTimeline
 
-func projectAnalyticsResidencePopulation(p0 map[string]tracker.NativeState, p1 []reports.AnalyticsResidenceIssue, p2 bool, p3 operatortool.AnalyticsRequest, p4 *reports.NativeAnalyticsProject) error {
-	r0 := reports.ProjectAnalyticsResidencePopulation(p0, p1, p2, p3, p4)
-	return hubapi.FromFeatureError(r0)
+func buildAnalyticsResidenceTimeline(p0 reportdata.AnalyticsResidenceIssue, p1 map[string]tracker.NativeState, p2 time.Time) reportdata.AnalyticsResidenceTimeline {
+	return reportdata.BuildAnalyticsResidenceTimeline(p0, p1, p2)
 }
-
-type analyticsLiveIssuesKey = reports.AnalyticsLiveIssuesKey
-
-func withAnalyticsLiveIssues(p0 context.Context) context.Context {
-	return reports.WithAnalyticsLiveIssues(p0)
-}
-func buildAnalyticsResidenceTimeline(p0 reports.AnalyticsResidenceIssue, p1 map[string]tracker.NativeState, p2 time.Time) reports.AnalyticsResidenceTimeline {
-	return reports.BuildAnalyticsResidenceTimeline(p0, p1, p2)
-}
-
-type nativeAnalyticsCapacityWait = reports.NativeAnalyticsCapacityWait
-
-func nativeAnalyticsCapacityInterval(p0 *tracker.NativeSchedulerDecision, p1 *tracker.NativeSchedulerDecision, p2 time.Time, p3 time.Time) bool {
-	return reports.NativeAnalyticsCapacityInterval(p0, p1, p2, p3)
-}
-
-type nativeAnalyticsSchedulerPopulation = reports.NativeAnalyticsSchedulerPopulation
 
 func applyPostgresReportHistory(p0 *reports.HostedReportsReport, p1 []reportstore.ProjectHistory, p2 []reportstore.OverviewFact, p3 operatortool.AnalyticsWindow, p4 operatortool.AnalyticsWindow) {
 	reports.ApplyPostgresReportHistory(p0, p1, p2, p3, p4)
@@ -153,7 +140,6 @@ func withoutPriorPeriod(p0 reports.HostedReportsReport) reports.HostedReportsRep
 
 const maxFailureExampleLength = reports.MaxFailureExampleLength
 
-type nativeFailureSignature = reports.NativeFailureSignature
 type nativeFailure = reports.NativeFailure
 
 func failureFirstLine(p0 string) string {
@@ -165,17 +151,8 @@ func normalizeFailureSignature(p0 string) string {
 func failureFromAttempt(p0 tracker.NativeRunData, p1 string) (string, string) {
 	return reports.FailureFromAttempt(p0, p1)
 }
-func groupNativeFailures(p0 []reports.NativeFailure) []reports.NativeFailureSignature {
-	return reports.GroupNativeFailures(p0)
-}
 func latestNativeFailureSignature(p0 []reports.NativeFailure, p1 bool) *explain.FailureSignature {
 	return reports.LatestNativeFailureSignature(p0, p1)
-}
-func nativeFailureSignaturePage(p0 []reports.NativeFailureSignature, p1 int, p2 int) operatortool.ReadPage[reports.NativeFailureSignature] {
-	return reports.NativeFailureSignaturePage(p0, p1, p2)
-}
-func diagnosticNativeFailures(p0 diagnosticstore.Snapshot, p1 map[string]tracker.NativeRunData, p2 operatortool.AnalyticsWindow) []reports.NativeFailure {
-	return reports.DiagnosticNativeFailures(p0, p1, p2)
 }
 
 type postgresReportUsage = reports.PostgresReportUsage
@@ -200,37 +177,19 @@ func applyPostgresReportCompletionCosts(p0 *reports.HostedReportsReport, p1 []re
 	reports.ApplyPostgresReportCompletionCosts(p0, p1, p2, p3, p4, p5)
 }
 
-type analyticsPagingKey = reports.AnalyticsPagingKey
-
-func analyticsPagingContext(p0 context.Context, p1 string) (context.Context, *reports.AnalyticsPaging, error) {
-	r0, r1, r2 := reports.AnalyticsPagingContext(p0, p1)
+func analyticsPagingContext(p0 context.Context, p1 string) (context.Context, *analytics.Paging, error) {
+	r0, r1, r2 := analytics.PagingContext(p0, p1)
 	return r0, r1, hubapi.FromFeatureError(r2)
 }
-func analyticsPagingFromContext(p0 context.Context) *reports.AnalyticsPaging {
-	return reports.AnalyticsPagingFromContext(p0)
-}
 
-type analyticsResidenceCursor = reports.AnalyticsResidenceCursor
-type analyticsFactCursor = reports.AnalyticsFactCursor
 type diagnosticsCapacity = reports.DiagnosticsCapacity
 type diagnosticsReport = reports.DiagnosticsReport
-type diagnosticsRefusal = reports.DiagnosticsRefusal
-type diagnosticsConfiguration = reports.DiagnosticsConfiguration
 
 func reportsTrackingFingerprints(p0 []reports.NativeFailure) map[string]string {
 	return reports.ReportsTrackingFingerprints(p0)
 }
-func projectNativeAnalyticsActivity(p0 *reports.NativeAnalyticsProject, p1 *reports.NativeAnalyticsAttempt, p2 string) {
-	reports.ProjectNativeAnalyticsActivity(p0, p1, p2)
-}
-func nativeAnalyticsAttemptPage(p0 []reports.NativeAnalyticsAttempt, p1 int, p2 int) operatortool.ReadPage[reports.NativeAnalyticsAttempt] {
-	return reports.NativeAnalyticsAttemptPage(p0, p1, p2)
-}
 func projectTenantDiagnostics(p0 diagnosticstore.Snapshot, p1 operatortool.AnalyticsWindow) reports.DiagnosticsReport {
 	return reports.ProjectTenantDiagnostics(p0, p1)
-}
-func populateTenantAttemptDiagnostics(p0 *reports.DiagnosticsReport, p1 diagnosticstore.Snapshot, p2 map[string]tracker.NativeRunData, p3 operatortool.AnalyticsWindow) (int, int) {
-	return reports.PopulateTenantAttemptDiagnostics(p0, p1, p2, p3)
 }
 
 type reportClassTotal = reports.ReportClassTotal

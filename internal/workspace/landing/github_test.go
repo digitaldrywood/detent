@@ -246,6 +246,18 @@ func runPausedGitHubLanding(t *testing.T, fixture landingFixture, opts workspace
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	if scenario == "bootstrap" {
+		t.Setenv("HOME", t.TempDir())
+		pinRoot, err := workspace.PrepareExecutionScratchRoot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+			defer cancel()
+			if err := workspace.CleanupScratchVolumes(cleanup, pinRoot); err != nil {
+				t.Error(err)
+			}
+		})
 		cache, err := toolcache.NewManaged(ctx, filepath.Join(t.TempDir(), "build-cache"), t.TempDir())
 		if err != nil {
 			t.Fatal(err)
@@ -425,6 +437,7 @@ func TestLocalGitLandChangeViaGitHubAlreadyMerged(t *testing.T) {
 		{name: "merge commit outside target", external: true, invalid: "ancestry"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			fixture := newLandingFixture(t)
 			base := fixture.remoteMain(t)
 			repository := "https://github.com/example/repo"

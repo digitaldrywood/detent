@@ -118,6 +118,58 @@ export const UsageRunner = Schema.Struct({
 });
 export type UsageRunner = typeof UsageRunner.Type;
 
+export const SpriteSpendBucket = Schema.Struct({
+  from: Schema.String,
+  to: Schema.String,
+  known_micros: Schema.NullOr(Schema.Number),
+  estimated_micros: Schema.NullOr(Schema.Number),
+  billed_micros: Schema.NullOr(Schema.Number),
+  unknown_observations: Schema.Number,
+  stale_observations: Schema.Number,
+});
+export type SpriteSpendBucket = typeof SpriteSpendBucket.Type;
+
+export const SpriteProjectSpend = Schema.Struct({
+  project_id: Schema.String,
+  known_micros: Schema.NullOr(Schema.Number),
+  estimated_micros: Schema.NullOr(Schema.Number),
+  billed_micros: Schema.NullOr(Schema.Number),
+  unknown_observations: Schema.Number,
+  stale_observations: Schema.Number,
+});
+export type SpriteProjectSpend = typeof SpriteProjectSpend.Type;
+
+export const SpriteSpendWindow = Schema.Struct({
+  window: Schema.String,
+  granularity: Schema.String,
+  period: UsageWindow,
+  currency: Schema.String,
+  coverage: Schema.String,
+  unavailable: Schema.Array(Schema.String),
+  has_data: Schema.Boolean,
+  known_micros: Schema.NullOr(Schema.Number),
+  estimated_micros: Schema.NullOr(Schema.Number),
+  billed_micros: Schema.NullOr(Schema.Number),
+  unknown_observations: Schema.Number,
+  stale_observations: Schema.Number,
+  source_count: Schema.Number,
+  gap_count: Schema.Number,
+  by_project: Schema.Array(SpriteProjectSpend),
+  buckets: Schema.Array(SpriteSpendBucket),
+});
+export type SpriteSpendWindow = typeof SpriteSpendWindow.Type;
+
+export const SpriteSpendReport = Schema.Struct({
+  organization_id: Schema.String,
+  scope: Schema.String,
+  project_id: Schema.optional(Schema.String),
+  timezone: Schema.String,
+  generated_at: Schema.String,
+  configured_sprites: Schema.Number,
+  windows: Schema.Array(SpriteSpendWindow),
+});
+export type SpriteSpendReport = typeof SpriteSpendReport.Type;
+
 /**
  * The whole report. `currency` is optional and defaults to USD on the client,
  * because the usage report writes cost as a number and the hub's price table is priced in
@@ -125,6 +177,7 @@ export type UsageRunner = typeof UsageRunner.Type;
  */
 export const UsageReport = Schema.Struct({
   chat: Schema.optional(ChatUsage),
+  sprite_spend: Schema.optional(SpriteSpendReport),
   range: UsageWindow,
   total: UsageTotal,
   providers: Schema.Array(UsageProvider),

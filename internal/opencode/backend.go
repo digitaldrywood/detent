@@ -80,7 +80,7 @@ func (b *AgentBackend) argv(ctx context.Context, req runner.AgentTurnRequest) ([
 		return nil, runner.ErrAgentResumeUnsupported
 	}
 	if req.ReadOnly || req.TextOnly {
-		return nil, &infrastructureError{err: errors.New("opencode backend cannot enforce read-only execution")}
+		return nil, fmt.Errorf("opencode %w", runner.ErrReadOnlyUnsupported)
 	}
 	policy, pinned := isolation.FromContext(ctx)
 	if !pinned && b.options.IsolationPolicy != nil {

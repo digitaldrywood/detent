@@ -214,9 +214,6 @@ func ProvesReachability(operation string, detail string) bool {
 
 func WriteOperation(operation string) bool {
 	operation = strings.ToLower(strings.TrimSpace(operation))
-	if strings.Contains(operation, "ci-trigger-label") {
-		return false
-	}
 	if strings.Contains(operation, "git push") || strings.Contains(operation, "git fetch") || strings.HasPrefix(operation, "push") {
 		return true
 	}

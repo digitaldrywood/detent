@@ -18,6 +18,9 @@ func TestMain(m *testing.M) {
 	if err := testenv.ClearGitEnvironment(); err != nil {
 		panic(err)
 	}
+	if err := testenv.ClearManagedGoCacheEnvironment(); err != nil {
+		panic(err)
+	}
 	os.Exit(m.Run())
 }
 
@@ -160,11 +163,11 @@ func TestPublishPhaseVerifiesReceiptedRemoteHistory(t *testing.T) {
 		wantRefusal     bool
 	}{
 		{name: "reuse receipt at the remote head"},
-		{name: "reuse after ref deletion", remote: "deleted", wantRefusal: true},
-		{name: "reuse after ref rewind", remote: "rewound", wantRefusal: true},
+		{name: "reuse refuses deleted remote ref", remote: "deleted", wantRefusal: true},
+		{name: "reuse refuses rewound remote ref", remote: "rewound", wantRefusal: true},
 		{name: "review continuation verifies the remote from the Hub", noCheckoutFence: true},
-		{name: "review continuation needs the receipt fence", remote: "deleted", noCheckoutFence: true, wantRefusal: true},
-		{name: "local and remote rewound before a new phase", remote: "rewound", newPhase: true, wantRefusal: true},
+		{name: "review continuation refuses deleted remote ref", remote: "deleted", noCheckoutFence: true, wantRefusal: true},
+		{name: "local and remote rewound before a new phase", remote: "rewound", newPhase: true},
 		{name: "already published descendant receives a new receipt", remote: "advanced", newPhase: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

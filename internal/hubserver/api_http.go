@@ -44,7 +44,7 @@ func (s *Service) registerPostgresRoutes(e *echo.Echo) {
 	s.registerNativeRoutes(e)
 	s.registerArtifactCatalogRoutes(e)
 	s.registerProjectSecretRoutes(e)
-	s.registerSpritePoolRoutes(e)
+	s.projectSpriteOps().RegisterSpritePoolRoutes(e)
 	s.registerRunnerRoutes(e)
 	s.registerCostUsageRoutes(e)
 	s.registerConversationRoutes(e)
@@ -61,10 +61,10 @@ func (s *Service) postgresFeatureUnavailable(c echo.Context) error {
 	return c.JSON(http.StatusServiceUnavailable, hubapi.APIErrorResponse{Code: "storage_owner_unavailable", Message: "This Hub feature is unavailable with PostgreSQL storage"})
 }
 
-func (s *Service) invalidAPIRequest(c echo.Context, err error) error {
+func (s *Service) InvalidAPIRequest(c echo.Context, err error) error {
 	var maxBytesError *http.MaxBytesError
 	if errors.As(err, &maxBytesError) {
-		return s.refusedAPIError(c, http.StatusRequestEntityTooLarge, "payload_too_large", "Request body is too large", hubapi.APIErrorResponse{Code: "payload_too_large", Message: "Request body is too large"})
+		return s.RefusedAPIError(c, http.StatusRequestEntityTooLarge, "payload_too_large", "Request body is too large", hubapi.APIErrorResponse{Code: "payload_too_large", Message: "Request body is too large"})
 	}
 	message, reason := "Request body is invalid", "Malformed JSON request body"
 	if strings.HasPrefix(err.Error(), "json: unknown field ") {
@@ -77,12 +77,12 @@ func (s *Service) invalidAPIRequest(c echo.Context, err error) error {
 			reason = "Request body contains an invalid field type"
 		}
 	}
-	return s.refusedAPIError(c, http.StatusUnprocessableEntity, "invalid_request", reason, hubapi.APIErrorResponse{Code: "invalid_request", Message: message})
+	return s.RefusedAPIError(c, http.StatusUnprocessableEntity, "invalid_request", reason, hubapi.APIErrorResponse{Code: "invalid_request", Message: message})
 }
 
 func (s *Service) internalAPIError(c echo.Context, code string, message string, err error) error {
 	if errors.Is(err, corestore.ErrCommitUncertain) {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	status := http.StatusInternalServerError
 	if errors.Is(err, corestore.ErrStorageUnavailable) {
@@ -139,7 +139,7 @@ func ordinaryPostgresIdentifier(identifier string) bool {
 	return true
 }
 
-func (s *Service) refusedAPIError(c echo.Context, status int, code, reason string, response any, attributes ...any) error {
+func (s *Service) RefusedAPIError(c echo.Context, status int, code, reason string, response any, attributes ...any) error {
 	if status >= http.StatusInternalServerError {
 		scope := hubscope.NativeRequestScope(c)
 		s.config.Logger.Error("API request unavailable", "error", code, "code", code, "refusal_code", code, "status", status,

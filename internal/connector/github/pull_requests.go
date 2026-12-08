@@ -14,9 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/citrigger"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/reviewseverity"
 )
 
 type pullRequestDiffFingerprintCacheKey struct {
@@ -392,7 +390,7 @@ func (c *Connector) cachePullRequestDiffFingerprint(key pullRequestDiffFingerpri
 func (c *Connector) MergePullRequest(ctx context.Context, repository string, number int, headSHA string, mergeMethod string) error {
 	repo, ok := pullRequestRepoFromName(repository)
 	if !ok || number <= 0 {
-		return fmt.Errorf("merge github pull request: invalid pull request %s#%d", strings.TrimSpace(repository), number)
+		return fmt.Errorf("merge github pull request: %w: invalid pull request", connector.ErrPullRequestMergeRejected)
 	}
 	mergeMethod = strings.ToLower(strings.TrimSpace(mergeMethod))
 	if mergeMethod == "" {
@@ -401,7 +399,7 @@ func (c *Connector) MergePullRequest(ctx context.Context, repository string, num
 	switch mergeMethod {
 	case "squash", "merge", "rebase":
 	default:
-		return errors.New("merge github pull request: merge method must be one of squash, merge, rebase")
+		return fmt.Errorf("merge github pull request: %w: merge method must be one of squash, merge, rebase", connector.ErrPullRequestMergeRejected)
 	}
 	body := map[string]string{
 		"merge_method": mergeMethod,
@@ -444,12 +442,15 @@ func (c *Connector) MergePullRequest(ctx context.Context, repository string, num
 		}
 		return fmt.Errorf("merge github pull request: %w", err)
 	}
-	if !response.Merged {
+	if response.Merged == nil {
+		return fmt.Errorf("merge github pull request: %w", ErrInvalidResponse)
+	}
+	if !*response.Merged {
 		message := strings.TrimSpace(response.Message)
 		if message == "" {
 			message = "github did not merge pull request"
 		}
-		return fmt.Errorf("merge github pull request: %s", message)
+		return fmt.Errorf("merge github pull request: %w: %s", connector.ErrPullRequestMergeRejected, message)
 	}
 	return nil
 }
@@ -489,66 +490,6 @@ func classifyPullRequestMergeError(method, path string, err error, prefixes ...s
 	return err
 }
 
-func (c *Connector) RerunPullRequestChecks(ctx context.Context, issue connector.Issue, checks []connector.PullRequestCheck) error {
-	repo, _, ok := hydratedPullRequestRef(issue)
-	if !ok {
-		return errors.New("rerun github pull request checks: missing pull request repository")
-	}
-	if err := c.checkWorkflowRerunsReady(ctx, repo, checks); err != nil {
-		return err
-	}
-	seenRuns := map[int64]struct{}{}
-	seenChecks := map[int64]struct{}{}
-	var errs []error
-	for _, check := range checks {
-		if check.WorkflowRunID > 0 {
-			if _, ok := seenRuns[check.WorkflowRunID]; ok {
-				continue
-			}
-			seenRuns[check.WorkflowRunID] = struct{}{}
-			if err := c.client.REST(ctx, http.MethodPost, restWorkflowRunRerunFailedJobsPath(repo, check.WorkflowRunID), nil, nil); err != nil {
-				errs = append(errs, fmt.Errorf("rerun workflow run %d: %w", check.WorkflowRunID, err))
-			}
-			continue
-		}
-		if check.ID <= 0 {
-			continue
-		}
-		if _, ok := seenChecks[check.ID]; ok {
-			continue
-		}
-		seenChecks[check.ID] = struct{}{}
-		if err := c.client.REST(ctx, http.MethodPost, restCheckRunRerequestPath(repo, check.ID), nil, nil); err != nil {
-			errs = append(errs, fmt.Errorf("rerequest check run %d: %w", check.ID, err))
-		}
-	}
-	if len(errs) > 0 {
-		return fmt.Errorf("rerun github pull request checks: %w", errors.Join(errs...))
-	}
-	return nil
-}
-
-func (c *Connector) checkWorkflowRerunsReady(ctx context.Context, repo pullRequestRepo, checks []connector.PullRequestCheck) error {
-	seen := map[int64]struct{}{}
-	for _, check := range checks {
-		if check.WorkflowRunID <= 0 {
-			continue
-		}
-		if _, ok := seen[check.WorkflowRunID]; ok {
-			continue
-		}
-		seen[check.WorkflowRunID] = struct{}{}
-		var run restWorkflowRun
-		if err := c.client.REST(ctx, http.MethodGet, restWorkflowRunPath(repo, check.WorkflowRunID), nil, &run); err != nil {
-			return fmt.Errorf("check workflow run %d before rerun: %w", check.WorkflowRunID, err)
-		}
-		if !strings.EqualFold(strings.TrimSpace(run.Status), "completed") {
-			return connector.NewRetryableError(fmt.Sprintf("workflow run %d is not completed; deferring failed-job rerun", check.WorkflowRunID))
-		}
-	}
-	return nil
-}
-
 var commitSHAPattern = regexp.MustCompile(`^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$`)
 
 // PostCommitStatus records a successful commit status for sha. It only ever
@@ -566,41 +507,6 @@ func (c *Connector) PostCommitStatus(ctx context.Context, repository, sha, statu
 		return fmt.Errorf("post github commit status: %w", err)
 	}
 	return nil
-}
-
-func (c *Connector) ReapplyPullRequestLabel(ctx context.Context, repository string, number int, labelName string, stagger time.Duration) error {
-	repo, ok := pullRequestRepoFromName(repository)
-	labelName = strings.TrimSpace(labelName)
-	if !ok || number <= 0 || labelName == "" {
-		return fmt.Errorf("reapply github pull request label: invalid pull request %s#%d or label", strings.TrimSpace(repository), number)
-	}
-	return citrigger.Reapply(ctx, citrigger.Options{
-		CoordinationDir: c.triggerLabelDir,
-		Repository:      repository,
-		Stagger:         stagger,
-	}, citrigger.Dependencies{}, func(ctx context.Context) error {
-		ref := issueRef{Owner: repo.Owner, Name: repo.Name, Number: number}
-		var issue struct {
-			Labels []label `json:"labels"`
-		}
-		err := c.client.REST(ctx, http.MethodGet, restIssuePath(ref), nil, &issue)
-		if err != nil {
-			return fmt.Errorf("fetch github pull request labels: %w", err)
-		}
-		if stringSliceContainsFold(labelNames(nodeConnection[label]{Nodes: issue.Labels}), labelName) {
-			if err := c.client.REST(ctx, http.MethodDelete, restIssueLabelPath(ref, labelName), nil, nil); err != nil {
-				return fmt.Errorf("remove github pull request label: %w", err)
-			}
-		}
-		var response []label
-		if err := c.client.REST(ctx, http.MethodPost, restIssueLabelsPath(ref), map[string]any{"labels": []string{labelName}}, &response); err != nil {
-			return fmt.Errorf("add github pull request label: %w", err)
-		}
-		if !stringSliceContainsFold(labelNames(nodeConnection[label]{Nodes: response}), labelName) {
-			return errors.New("add github pull request label: response did not include label")
-		}
-		return nil
-	})
 }
 
 func hydratedPullRequestRef(issue connector.Issue) (pullRequestRepo, int, bool) {
@@ -636,6 +542,7 @@ func pullRequestNodeFromREST(pullRequest restPullRequest) pullRequestNode {
 		MergedAt:       parseGitHubTime(pullRequest.MergedAt),
 		HeadRefName:    pullRequest.Head.Ref,
 		BaseRefName:    pullRequest.Base.Ref,
+		BaseRepository: pullRequest.Base.Repo.FullName,
 		HeadSHA:        pullRequest.Head.SHA,
 		BaseSHA:        pullRequest.Base.SHA,
 	}
@@ -656,6 +563,7 @@ func attachPullRequestToIssue(issue *connector.Issue, repo pullRequestRepo, pull
 		URL:                          strings.TrimSpace(pullRequest.URL),
 		BranchName:                   strings.TrimSpace(pullRequest.HeadRefName),
 		BaseRef:                      strings.TrimSpace(pullRequest.BaseRefName),
+		BaseRepository:               strings.TrimSpace(pullRequest.BaseRepository),
 		State:                        strings.ToUpper(strings.TrimSpace(pullRequest.State)),
 		MergeableState:               strings.ToLower(strings.TrimSpace(pullRequest.MergeableState)),
 		Draft:                        pullRequest.Draft,
@@ -1409,10 +1317,7 @@ func pullRequestLatestCodexReviewState(pullRequest pullRequestNode) string {
 }
 
 func pullRequestCodexReviewStateFromReviews(reviews []pullRequestReview) string {
-	reviewState, bodySeverity := pullRequestCodexReviewStateInputsFromReviews(reviews)
-	if bodySeverity != "" {
-		return bodySeverity
-	}
+	reviewState, _ := pullRequestCodexReviewStateInputsFromReviews(reviews)
 	return reviewState
 }
 
@@ -1435,22 +1340,13 @@ func pullRequestCodexReviewBodySeverityFromReviews(reviews []pullRequestReview) 
 }
 
 func pullRequestCodexReviewStateInputsFromReviews(reviews []pullRequestReview) (string, string) {
-	bodySeverity := ""
 	reviewState := ""
 	for _, review := range reviews {
-		switch reviewBodySeverity(review.Body) {
-		case "P1":
-			bodySeverity = "P1"
-		case "P2":
-			if bodySeverity == "" {
-				bodySeverity = "P2"
-			}
-		}
 		if state := strings.ToUpper(strings.TrimSpace(review.State)); state != "" {
 			reviewState = state
 		}
 	}
-	return reviewState, bodySeverity
+	return reviewState, ""
 }
 
 func pullRequestCodexReviewSubmittedAt(pullRequest pullRequestNode) *time.Time {
@@ -1484,26 +1380,8 @@ func pullRequestLatestCodexReviewCommitSHA(pullRequest pullRequestNode) string {
 	return ""
 }
 
-func pullRequestCodexReviewFindings(pullRequest pullRequestNode) []connector.PullRequestFinding {
-	findings := []connector.PullRequestFinding{}
-	for _, review := range pullRequest.LatestReviews.Nodes {
-		if !containsReviewSeverity(review.Body, "P1") {
-			continue
-		}
-		findings = append(findings, connector.PullRequestFinding{
-			Body: strings.TrimSpace(review.Body),
-			URL:  strings.TrimSpace(review.URL),
-		})
-	}
-	return findings
-}
-
-func containsReviewSeverity(body string, severity string) bool {
-	return reviewseverity.Contains(body, severity)
-}
-
-func reviewBodySeverity(body string) string {
-	return reviewseverity.BodySeverity(body)
+func pullRequestCodexReviewFindings(_ pullRequestNode) []connector.PullRequestFinding {
+	return []connector.PullRequestFinding{}
 }
 
 func pullRequestCheckNames(checks []connector.PullRequestCheck) []string {

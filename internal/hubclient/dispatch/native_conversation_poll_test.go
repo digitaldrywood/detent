@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/hubclient/api/conversationclient"
 )
 
 // TestConversationControlsOutlivesDefaultRequestTimeout proves the long poll
@@ -47,9 +49,10 @@ func TestConversationControlsOutlivesDefaultRequestTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	conv := conversationclient.New(native)
 	identity := ConversationIdentity{LeaseID: "lease-1", FencingToken: 7, AttemptID: "attempt_1"}
 
-	page, err := native.ConversationControls(t.Context(), "conv_1", identity, 0, 2*time.Second)
+	page, err := conv.ConversationControls(t.Context(), "conv_1", identity, 0, 2*time.Second)
 	if err != nil {
 		t.Fatalf("ConversationControls() error = %v, want the poll to outlive the client timeout", err)
 	}
@@ -59,7 +62,7 @@ func TestConversationControlsOutlivesDefaultRequestTimeout(t *testing.T) {
 
 	// The client's own default still bounds a request that is not a long
 	// poll, so the fix did not raise the timeout for everything.
-	if _, err := native.ConversationControls(t.Context(), "conv_1", identity, 0, 0); !errors.Is(err, ErrUnavailable) {
+	if _, err := conv.ConversationControls(t.Context(), "conv_1", identity, 0, 0); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("non-polling request error = %v, want the client timeout to still apply", err)
 	}
 

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -150,10 +151,12 @@ type changeLandingLockWriter struct {
 	repository *changeLandingLockRepository
 }
 
+type changeReviewGuardContextKey struct{}
+
 type changeReviewLockRepository struct {
 	tenantstore.Repository
-	writing *bool
-	locked  bool
+	writing *atomic.Bool
+	locked  atomic.Bool
 }
 
 type changeReviewLockWriter struct {
@@ -163,8 +166,8 @@ type changeReviewLockWriter struct {
 
 type changeReviewDetailReadGuard struct {
 	attachment.DetailStore
-	writing    *bool
-	readInside bool
+	writing    *atomic.Bool
+	readInside atomic.Bool
 }
 
 func (r failingChangeEventRepository) WriteTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
@@ -247,9 +250,12 @@ func (w changeLandingLockWriter) AppendEvidence(ctx context.Context, evidence ev
 }
 
 func (r *changeReviewLockRepository) WriteTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
-	*r.writing = true
-	defer func() { *r.writing = false }()
-	r.locked = false
+	if ctx.Value(changeReviewGuardContextKey{}) == nil {
+		return r.Repository.WriteTenant(ctx, organization, workload, write)
+	}
+	r.writing.Store(true)
+	defer r.writing.Store(false)
+	r.locked.Store(false)
 	return r.Repository.WriteTenant(ctx, organization, workload, func(w tenantstore.Writer) error {
 		return write(changeReviewLockWriter{Writer: w, repository: r})
 	})
@@ -258,21 +264,21 @@ func (r *changeReviewLockRepository) WriteTenant(ctx context.Context, organizati
 func (w changeReviewLockWriter) LockChange(ctx context.Context, id string) (eventstore.Change, error) {
 	change, err := w.Writer.LockChange(ctx, id)
 	if err == nil {
-		w.repository.locked = true
+		w.repository.locked.Store(true)
 	}
 	return change, err
 }
 
 func (w changeReviewLockWriter) AppendEvidence(ctx context.Context, evidence eventstore.Evidence) (eventstore.Evidence, error) {
-	if !w.repository.locked {
+	if !w.repository.locked.Load() {
 		return eventstore.Evidence{}, errors.New("Change evidence appended without locking its sequence")
 	}
 	return w.Writer.AppendEvidence(ctx, evidence)
 }
 
 func (s *changeReviewDetailReadGuard) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
-	if *s.writing {
-		s.readInside = true
+	if ctx.Value(changeReviewGuardContextKey{}) != nil && s.writing.Load() {
+		s.readInside.Store(true)
 		return nil, errors.New("archive read while Change writer is held")
 	}
 	return s.DetailStore.ReadDetail(ctx, organization, ref)
@@ -440,7 +446,7 @@ func TestApprovedChangeReviewRejectsPolicyChangedAfterPreflight(t *testing.T) {
 	originalRules := defaultChangeReviewPolicy(policy)
 	if policyRows.HasReview {
 		var err error
-		originalRules, err = eventstore.NewContent(service.runDetailStore()).ReviewPolicy(t.Context(), policyRows.Review)
+		originalRules, err = eventstore.NewContent(service.RunDetailStore()).ReviewPolicy(t.Context(), policyRows.Review)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -448,7 +454,7 @@ func TestApprovedChangeReviewRejectsPolicyChangedAfterPreflight(t *testing.T) {
 	changedRules := originalRules
 	changedRules.RequireReview = !changedRules.RequireReview
 	updatedAt := service.config.Clock().UTC().Truncate(time.Microsecond)
-	changedRow, err := eventstore.NewContent(service.runDetailStore()).PrepareReviewPolicy(t.Context(), eventstore.ReviewPolicy{OrganizationID: organization, ProjectID: project, PolicyRevisionID: policyRows.Project.PolicyID, Revision: policyRows.Review.Revision + 1, UpdatedBy: principal.ID, UpdatedAt: updatedAt}, changedRules)
+	changedRow, err := eventstore.NewContent(service.RunDetailStore()).PrepareReviewPolicy(t.Context(), eventstore.ReviewPolicy{OrganizationID: organization, ProjectID: project, PolicyRevisionID: policyRows.Project.PolicyID, Revision: policyRows.Review.Revision + 1, UpdatedBy: principal.ID, UpdatedAt: updatedAt}, changedRules)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,18 +472,19 @@ func TestApprovedChangeReviewRejectsPolicyChangedAfterPreflight(t *testing.T) {
 		})
 	}
 	originalDetails := service.config.RunDetails
-	var writing bool
+	var writing atomic.Bool
 	guardDetails := &changeReviewDetailReadGuard{DetailStore: originalDetails, writing: &writing}
 	service.config.RunDetails = guardDetails
 	service.config.TenantRepository = &changeReviewLockRepository{Repository: interleaved, writing: &writing}
 	if err := service.config.TenantRepository.WriteTenant(t.Context(), organization, corestore.Background, func(tenantstore.Writer) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	response := f.request(t, owner, http.MethodPost, changePath+"/versions/"+version.ID+"/reviews", approve)
+	reviewCtx := context.WithValue(context.Background(), changeReviewGuardContextKey{}, true)
+	response := f.requestWithContext(t, reviewCtx, owner, http.MethodPost, changePath+"/versions/"+version.ID+"/reviews", approve)
 	service.config.RunDetails = originalDetails
 	service.config.TenantRepository = repository
 	requireNativeStatus(t, response, http.StatusConflict)
-	if guardDetails.readInside {
+	if guardDetails.readInside.Load() {
 		t.Fatal("approval hydrated archived policy content while its writer transaction was held")
 	}
 	if err := repository.ReadTenant(t.Context(), organization, corestore.Serving, func(r tenantstore.Reader) error {
@@ -742,7 +749,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 			updatedBy, updatedAt = "production-import", time.Unix(0, 0).UTC()
 		}
 		var err error
-		originalReview, err = eventstore.NewContent(service.runDetailStore()).PrepareReviewPolicy(t.Context(), eventstore.ReviewPolicy{OrganizationID: orgID, ProjectID: projectID, PolicyRevisionID: descriptor.ID, Revision: 1, UpdatedBy: updatedBy, UpdatedAt: updatedAt}, oldRules)
+		originalReview, err = eventstore.NewContent(service.RunDetailStore()).PrepareReviewPolicy(t.Context(), eventstore.ReviewPolicy{OrganizationID: orgID, ProjectID: projectID, PolicyRevisionID: descriptor.ID, Revision: 1, UpdatedBy: updatedBy, UpdatedAt: updatedAt}, oldRules)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -753,7 +760,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 		next.ConfigDigest = strings.Repeat("b", 64)
 		next = next.WithID()
 		if strings.HasPrefix(reviewMode, "imported") {
-			row, err := eventstore.NewContent(service.runDetailStore()).PrepareProjectPolicy(t.Context(), orgID, next)
+			row, err := eventstore.NewContent(service.RunDetailStore()).PrepareProjectPolicy(t.Context(), orgID, next)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -780,7 +787,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 			pinned := oldRules
 			pinned.RequiredChecks = []tracker.ChangeCheckSpec{{Name: "example-check", PrincipalID: principal, WorkflowID: "ci.yml", WorkflowSHA256: strings.Repeat("e", 64), Source: "independent", MaxAgeSeconds: 3600}}
 			pinned.ID = changerequest.PolicyID(pinned)
-			row, err := eventstore.NewContent(service.runDetailStore()).PrepareReviewPolicy(t.Context(), eventstore.ReviewPolicy{OrganizationID: orgID, ProjectID: projectID, PolicyRevisionID: descriptor.ID, Revision: 2, UpdatedBy: "example-owner", UpdatedAt: updatedAt}, pinned)
+			row, err := eventstore.NewContent(service.RunDetailStore()).PrepareReviewPolicy(t.Context(), eventstore.ReviewPolicy{OrganizationID: orgID, ProjectID: projectID, PolicyRevisionID: descriptor.ID, Revision: 2, UpdatedBy: "example-owner", UpdatedAt: updatedAt}, pinned)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1034,7 +1041,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 			t.Fatalf("original immutable review rows=%d, want 1", history)
 		}
 		if reviewMode == "pinned" {
-			rules, err := eventstore.NewContent(service.runDetailStore()).ReviewPolicy(t.Context(), originalReview)
+			rules, err := eventstore.NewContent(service.RunDetailStore()).ReviewPolicy(t.Context(), originalReview)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1399,19 +1406,20 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	approve := tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: "approve-version"}, ExpectedRevision: detail.Change.Revision, ExpectedVersionID: version.ID, Decision: "approved", Body: "Reviewed current source"}
 	reviewPath := changePath + "/versions/" + version.ID + "/reviews"
 	originalDetails := service.config.RunDetails
-	var writing bool
+	var writing atomic.Bool
 	guardDetails := &changeReviewDetailReadGuard{DetailStore: originalDetails, writing: &writing}
 	lockRepository := &changeReviewLockRepository{Repository: repository, writing: &writing}
 	service.config.RunDetails = guardDetails
 	service.config.TenantRepository = lockRepository
-	approved := f.request(t, owner, http.MethodPost, reviewPath, approve)
+	reviewCtx := context.WithValue(context.Background(), changeReviewGuardContextKey{}, true)
+	approved := f.requestWithContext(t, reviewCtx, owner, http.MethodPost, reviewPath, approve)
 	service.config.RunDetails = originalDetails
 	service.config.TenantRepository = repository
 	requireNativeStatus(t, approved, http.StatusOK)
-	if !lockRepository.locked {
+	if !lockRepository.locked.Load() {
 		t.Fatal("approval appended Change evidence without locking its sequence")
 	}
-	if guardDetails.readInside {
+	if guardDetails.readInside.Load() {
 		t.Fatal("approval hydrated archived policy content while its writer transaction was held")
 	}
 	var approval tracker.ChangeReview
@@ -1561,7 +1569,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 		if err != nil {
 			return err
 		}
-		content := eventstore.NewContent(service.runDetailStore())
+		content := eventstore.NewContent(service.RunDetailStore())
 		evidence, err := content.PrepareEvidence(ctx, eventstore.Evidence{OrganizationID: orgID, ChangeID: change.ID, Kind: "review"}, raw)
 		if err != nil {
 			return err
@@ -1618,7 +1626,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	if err != nil {
 		t.Fatal(err)
 	}
-	concurrentEvidence, err := eventstore.NewContent(service.runDetailStore()).PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: orgID, ChangeID: change.ID, Kind: "review"}, concurrentReviewRaw)
+	concurrentEvidence, err := eventstore.NewContent(service.RunDetailStore()).PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: orgID, ChangeID: change.ID, Kind: "review"}, concurrentReviewRaw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2001,7 +2009,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 		if err != nil {
 			return err
 		}
-		receipt, err := eventstore.NewContent(service.runDetailStore()).LandingReceipt(t.Context(), stored)
+		receipt, err := eventstore.NewContent(service.RunDetailStore()).LandingReceipt(t.Context(), stored)
 		if err != nil {
 			return err
 		}

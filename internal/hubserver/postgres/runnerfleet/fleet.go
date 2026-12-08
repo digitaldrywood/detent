@@ -80,11 +80,11 @@ func sourceRecoveryProviderUsage(ctx context.Context, tx pgcore.Transaction, run
 WHEN p.requirement_backend='git' AND p.requirement_role='merge' AND l.session_id ~ '^landing/[^/]+/[^/]+$'
 THEN l.machine_id||'/'||i.project_id||'/'||split_part(l.session_id,'/',2)||'/'||a.runner_id ELSE l.lease_id END),
 coalesce(min(nullif(p.max_concurrent,0)) FILTER(WHERE NOT EXISTS(
-SELECT 1 FROM runner_provider_reports fresh JOIN runner_provider_report_models m ON m.organization_id=fresh.organization_id AND m.runner_id=fresh.runner_id AND m.backend=fresh.backend
+SELECT 1 FROM runner_provider_reports fresh
 JOIN runner_identities fr ON fr.organization_id=fresh.organization_id AND fr.runner_id=fresh.runner_id AND fr.removed_at IS NULL AND fr.expires_at>$3
 JOIN api_tokens ft ON ft.organization_id=fr.organization_id AND ft.id=fr.token_id AND ft.scope='worker' AND ft.key_kind='service' AND ft.revoked_at IS NULL AND ft.created_at<=$3 AND (ft.expires_at IS NULL OR ft.expires_at>$3)
 WHERE fresh.organization_id=p.organization_id AND fresh.runner_id=a.runner_id AND fresh.provider=p.provider AND fresh.backend=p.backend
-AND fresh.account_alias=p.account_alias AND fresh.shared_account_alias=p.shared_account_alias AND m.model_id=p.requirement_model
+AND fresh.account_alias=p.account_alias AND fresh.shared_account_alias=p.shared_account_alias
 AND fresh.observed_at<=$3 AND fresh.observed_at+interval '2 minutes'>$3)),0)
 FROM provider_reservations p JOIN leases l ON l.organization_id=p.organization_id AND l.lease_id=p.lease_id
 JOIN issues i ON i.organization_id=l.organization_id AND i.id=l.issue_id
@@ -171,7 +171,7 @@ LEFT JOIN LATERAL (
 ) pending ON true
 `
 	}
-	rows, err := tx.DB.Query(ctx, prefix+`SELECT coalesce(r.runner_id,''),l.machine_id,l.session_id,l.landing_capacity,l.lease_id,l.fencing_token,i.native_id,i.title,i.project_id,l.expires_at,coalesce(i.actor_principal_id,''),coalesce(p.requirement_role,''),coalesce(p.requirement_backend,''),coalesce(p.requirement_model,''),coalesce(p.provider,''),coalesce(p.backend,''),coalesce(p.account_alias,''),coalesce(p.shared_account_alias,''),coalesce(p.billing,''),coalesce(p.max_concurrent,0),coalesce(p.availability,''),p.observed_at,p.reset_at,coalesce(p.reason,''),coalesce((SELECT array_agg(m.model_id ORDER BY m.position) FROM provider_reservation_models m WHERE m.organization_id=p.organization_id AND m.lease_id=p.lease_id),'{}'::text[]),coalesce(policy.policy_id,''),coalesce(current_policy.policy_id,''),coalesce(timeout.native_attempt_id,''),timeout.operation_observed_at,coalesce(timeout.latest_error_code,'')`+workflowColumns+`
+	rows, err := tx.DB.Query(ctx, prefix+`SELECT coalesce(r.runner_id,''),l.machine_id,l.session_id,l.landing_capacity,l.lease_id,l.fencing_token,i.native_id,i.title,i.project_id,l.expires_at,coalesce(i.actor_principal_id,''),coalesce(p.requirement_role,''),coalesce(p.requirement_backend,''),coalesce(p.requirement_model,''),coalesce(p.provider,''),coalesce(p.backend,''),coalesce(p.account_alias,''),coalesce(p.account_label,''),coalesce(p.shared_account_alias,''),coalesce(p.billing,''),coalesce(p.max_concurrent,0),coalesce(p.availability,''),p.observed_at,p.reset_at,coalesce(p.reason,''),coalesce((SELECT array_agg(m.model_id ORDER BY m.position) FROM provider_reservation_models m WHERE m.organization_id=p.organization_id AND m.lease_id=p.lease_id),'{}'::text[]),coalesce(policy.policy_id,''),coalesce(current_policy.policy_id,''),coalesce(timeout.native_attempt_id,''),timeout.operation_observed_at,coalesce(timeout.latest_error_code,'')`+workflowColumns+`
 FROM candidates l JOIN issues i ON i.organization_id=l.organization_id AND i.id=l.issue_id
 LEFT JOIN runner_lease_assignments r ON r.organization_id=l.organization_id AND r.lease_id=l.lease_id
 LEFT JOIN LATERAL (
@@ -197,7 +197,7 @@ LEFT JOIN project_policies current_policy ON current_policy.organization_id=i.or
 		var row runnerstore.FleetLease
 		var reservation providercapacity.Reservation
 		var observed, reset pgtype.Timestamptz
-		destinations := []any{&row.RunnerID, &row.MachineID, &row.SessionID, &row.LandingCapacity, &row.Lease.ID, &row.Lease.FencingToken, &row.Lease.WorkItemID, &row.Lease.Title, &row.Lease.ProjectID, &row.Lease.ExpiresAt, &row.ActorPrincipalID, &reservation.Role, &reservation.Backend, &reservation.Model, &reservation.Report.Provider, &reservation.Report.Backend, &reservation.Report.AccountAlias, &reservation.Report.SharedAccountAlias, &reservation.Report.Billing, &reservation.Report.MaxConcurrent, &reservation.Report.Availability, &observed, &reset, &reservation.Reason, &reservation.Report.Models, &row.PolicyID, &row.CurrentPolicyID, &row.RuntimeAttemptID, &row.RuntimeTimeoutAt, &row.RuntimeTimeoutCode}
+		destinations := []any{&row.RunnerID, &row.MachineID, &row.SessionID, &row.LandingCapacity, &row.Lease.ID, &row.Lease.FencingToken, &row.Lease.WorkItemID, &row.Lease.Title, &row.Lease.ProjectID, &row.Lease.ExpiresAt, &row.ActorPrincipalID, &reservation.Role, &reservation.Backend, &reservation.Model, &reservation.Report.Provider, &reservation.Report.Backend, &reservation.Report.AccountAlias, &reservation.Report.AccountLabel, &reservation.Report.SharedAccountAlias, &reservation.Report.Billing, &reservation.Report.MaxConcurrent, &reservation.Report.Availability, &observed, &reset, &reservation.Reason, &reservation.Report.Models, &row.PolicyID, &row.CurrentPolicyID, &row.RuntimeAttemptID, &row.RuntimeTimeoutAt, &row.RuntimeTimeoutCode}
 		if runtime {
 			destinations = append(destinations, &row.WorkflowState, &row.CapacityProject, &row.LandingRequired)
 		}
@@ -335,11 +335,11 @@ CROSS JOIN LATERAL (SELECT count(DISTINCT CASE
 WHEN p.requirement_backend='git' AND p.requirement_role='merge' AND p.session_id ~ '^landing/[^/]+/[^/]+$'
 THEN p.machine_id||'/'||p.project_id||'/'||split_part(p.session_id,'/',2)||'/'||p.runner_id ELSE p.lease_id END),
 coalesce(min(nullif(p.max_concurrent,0)) FILTER(WHERE NOT EXISTS(
-SELECT 1 FROM runner_provider_reports fresh JOIN runner_provider_report_models m ON m.organization_id=fresh.organization_id AND m.runner_id=fresh.runner_id AND m.backend=fresh.backend
+SELECT 1 FROM runner_provider_reports fresh
 JOIN runner_identities fr ON fr.organization_id=fresh.organization_id AND fr.runner_id=fresh.runner_id AND fr.removed_at IS NULL AND fr.expires_at>$3
 JOIN api_tokens ft ON ft.organization_id=fr.organization_id AND ft.id=fr.token_id AND ft.scope='worker' AND ft.key_kind='service' AND ft.revoked_at IS NULL AND ft.created_at<=$3 AND (ft.expires_at IS NULL OR ft.expires_at>$3)
 WHERE fresh.organization_id=p.organization_id AND fresh.runner_id=p.runner_id AND fresh.provider=p.provider AND fresh.backend=p.backend
-AND fresh.account_alias=p.account_alias AND fresh.shared_account_alias=p.shared_account_alias AND m.model_id=p.requirement_model
+AND fresh.account_alias=p.account_alias AND fresh.shared_account_alias=p.shared_account_alias
 AND fresh.observed_at<=$3 AND fresh.observed_at+interval '2 minutes'>$3)),0), count(*)
 FROM (SELECT p.*,l.session_id,l.machine_id,i.project_id,a.runner_id FROM provider_reservations p JOIN leases l ON l.organization_id=p.organization_id AND l.lease_id=p.lease_id
 JOIN issues i ON i.organization_id=l.organization_id AND i.id=l.issue_id
@@ -499,7 +499,7 @@ func runtimeProviderSnapshot(ctx context.Context, tx pgcore.Transaction, now tim
  JOIN api_tokens t ON t.organization_id=r.organization_id AND t.id=r.token_id
  WHERE r.organization_id=$1 AND r.runner_id=ANY($4) AND NOT EXISTS(SELECT 1 FROM provider_owners o WHERE o.runner_id=r.runner_id)
 )
-SELECT r.runner_id,r.machine_id,r.ordinal,r.revoked_at IS NOT NULL,r.created_at<=$2,r.expires_at,p.backend,p.provider,p.account_alias,p.shared_account_alias,p.billing,p.max_concurrent,p.availability,p.observed_at,p.reset_at,
+SELECT r.runner_id,r.machine_id,r.ordinal,r.revoked_at IS NOT NULL,r.created_at<=$2,r.expires_at,p.backend,p.provider,p.account_alias,p.account_label,p.shared_account_alias,p.billing,p.max_concurrent,p.availability,p.observed_at,p.reset_at,
 ARRAY(SELECT model_id FROM runner_provider_report_models m WHERE m.organization_id=$1 AND m.runner_id=p.runner_id AND m.backend=p.backend ORDER BY position)
 FROM provider_runners r LEFT JOIN runner_provider_reports p ON p.organization_id=$1 AND p.runner_id=r.runner_id ORDER BY r.runner_id,p.backend`, tx.Organization, now, explanation, selected, limit+1)
 	if err != nil {
@@ -512,10 +512,10 @@ FROM provider_runners r LEFT JOIN runner_provider_reports p ON p.organization_id
 		var revoked, started bool
 		var ordinal int64
 		var expires, observed, reset pgtype.Timestamptz
-		var backend, provider, alias, shared, billing, state pgtype.Text
+		var backend, provider, alias, label, shared, billing, state pgtype.Text
 		var concurrent pgtype.Int8
 		var models []string
-		if err := rows.Scan(&id, &machine, &ordinal, &revoked, &started, &expires, &backend, &provider, &alias, &shared, &billing, &concurrent, &state, &observed, &reset, &models); err != nil {
+		if err := rows.Scan(&id, &machine, &ordinal, &revoked, &started, &expires, &backend, &provider, &alias, &label, &shared, &billing, &concurrent, &state, &observed, &reset, &models); err != nil {
 			rows.Close()
 			return snapshot, pgcore.MapError(ctx, err)
 		}
@@ -528,7 +528,7 @@ FROM provider_runners r LEFT JOIN runner_provider_reports p ON p.organization_id
 		if ordinal > int64(limit) && !slices.Contains(selected, id) || !backend.Valid {
 			continue
 		}
-		report := providercapacity.Report{Backend: backend.String, Provider: provider.String, AccountAlias: alias.String, SharedAccountAlias: shared.String, Billing: billing.String, MaxConcurrent: int(concurrent.Int64), Availability: state.String, ObservedAt: observed.Time, Models: models, ModelDetails: []providercapacity.ModelDetail{}, UsageWindows: []providercapacity.UsageWindow{}}
+		report := providercapacity.Report{Backend: backend.String, Provider: provider.String, AccountAlias: alias.String, AccountLabel: label.String, SharedAccountAlias: shared.String, Billing: billing.String, MaxConcurrent: int(concurrent.Int64), Availability: state.String, ObservedAt: observed.Time, Models: models, ModelDetails: []providercapacity.ModelDetail{}, UsageWindows: []providercapacity.UsageWindow{}}
 		if reset.Valid {
 			report.ResetAt = reset.Time
 		}

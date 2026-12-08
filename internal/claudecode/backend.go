@@ -12,16 +12,24 @@ import (
 )
 
 const (
-	defaultMaxScanTokenSize = 10 * 1024 * 1024
-	defaultStderrTailBytes  = 64 * 1024
+	defaultMaxScanTokenSize    = 10 * 1024 * 1024
+	defaultStderrTailBytes     = 64 * 1024
+	defaultVerifyResumeTimeout = 15 * time.Second
 )
 
+type resumeUnavailableError struct{}
+
+func (resumeUnavailableError) Error() string { return "claude resume session unavailable" }
+
+func (resumeUnavailableError) Unwrap() error { return runner.ErrAgentResumeUnavailable }
+
 var (
-	ErrNilCommand     = errors.New("claude command factory returned nil command")
-	ErrMissingResult  = errors.New("claude result event missing")
-	ErrStreamStalled  = sessiontimeout.ErrIdle
-	ErrTurnFailed     = errors.New("claude turn failed")
-	ErrUpdateRejected = errors.New("claude update rejected")
+	ErrNilCommand              = errors.New("claude command factory returned nil command")
+	ErrMissingResult           = errors.New("claude result event missing")
+	ErrResumeUnavailable error = resumeUnavailableError{}
+	ErrStreamStalled           = sessiontimeout.ErrIdle
+	ErrTurnFailed              = errors.New("claude turn failed")
+	ErrUpdateRejected          = errors.New("claude update rejected")
 )
 
 type CommandFactory func(context.Context) *exec.Cmd
@@ -45,10 +53,11 @@ type Options struct {
 }
 
 type AgentBackend struct {
-	options     Options
-	toolConfig  string
-	toolAddress string
-	toolNames   []string
+	options        Options
+	toolConfig     string
+	toolAddress    string
+	toolNames      []string
+	waitAndCleanup func(context.Context, *exec.Cmd, int, time.Time) error
 }
 
 var _ runner.AgentBackend = (*AgentBackend)(nil)
@@ -72,11 +81,8 @@ func defaultCommandFactory(ctx context.Context) *exec.Cmd {
 	return exec.CommandContext(contextOrBackground(ctx), "claude")
 }
 
-func (*AgentBackend) VerifyResume(_ context.Context, _ runner.AgentProcessRequest, resume runner.AgentResume) error {
-	if resume.SessionID == "" {
-		return runner.ErrAgentResumeUnsupported
-	}
-	return nil
+func (b *AgentBackend) VerifyResume(ctx context.Context, process runner.AgentProcessRequest, resume runner.AgentResume) error {
+	return b.verifyResume(ctx, process, resume)
 }
 
 func contextOrBackground(ctx context.Context) context.Context {

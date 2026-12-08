@@ -25,6 +25,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -74,7 +75,7 @@ func dispatchWaitCursor(t *testing.T, response *httptest.ResponseRecorder) strin
 func awaitDispatchSubscribers(t *testing.T, s *Service, organization tracker.OrganizationID, count int, probe *dispatchWaitPostgresTrace) {
 	t.Helper()
 	testenv.WaitUntil(t, t.Context(), func() error {
-		got := s.notifications.Subscribers(dispatchNotificationKey(organization))
+		got := s.notifications.Subscribers(claimapi.DispatchNotificationKey(organization))
 		s.tokenUseWork.Wait()
 		pool := probe.pool.Load()
 		if got == count && pool != nil && pool.Stat().AcquiredConns() == 0 {
@@ -268,7 +269,7 @@ func TestNativeDispatchWaitLifecycle(t *testing.T) {
 			f := newNativeFixture(t, service, organization.ID, "wait")
 			await := func(count int) {
 				testenv.WaitUntil(t, t.Context(), func() error {
-					got := service.notifications.Subscribers(dispatchNotificationKey(organization.ID))
+					got := service.notifications.Subscribers(claimapi.DispatchNotificationKey(organization.ID))
 					pool := probe.pool.Load()
 					if pool != nil && got == count && pool.Stat().AcquiredConns() == 0 {
 						return nil
@@ -353,7 +354,7 @@ func TestNativeDispatchWaitLifecycle(t *testing.T) {
 					otherRunner = prepareRunner(t, other, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
 					otherRunner.enroll(t)
 				}
-				otherCursor = service.notifications.dispatchCursor(dispatchNotificationKey(second.ID))
+				otherCursor = service.notifications.Cursor(claimapi.DispatchNotificationKey(second.ID))
 			}
 			var anotherProject nativeFixture
 			if action == "denied runner project" {
@@ -500,7 +501,7 @@ func TestNativeDispatchWaitLifecycle(t *testing.T) {
 							response := performHubAPIRequest(t, service, http.MethodPut, r.identityPath()+"/routing", testHubAdminToken, routing)
 							requireNativeStatus(t, response, http.StatusOK)
 							replayBody = response.Body.String()
-							committedCursor = service.notifications.dispatchCursor(dispatchNotificationKey(organization.ID))
+							committedCursor = service.notifications.Cursor(claimapi.DispatchNotificationKey(organization.ID))
 						}
 					}
 				}
@@ -509,7 +510,7 @@ func TestNativeDispatchWaitLifecycle(t *testing.T) {
 				if (action == "replayed routing" || action == "interleaved routing replay") && response.Body.String() != replayBody {
 					t.Fatal("routing replay changed committed response")
 				}
-				if action == "interleaved routing replay" && (interleave.Load() || service.notifications.dispatchCursor(dispatchNotificationKey(organization.ID)) != committedCursor) {
+				if action == "interleaved routing replay" && (interleave.Load() || service.notifications.Cursor(claimapi.DispatchNotificationKey(organization.ID)) != committedCursor) {
 					t.Fatal("receipt replay notified after another command committed")
 				}
 				if action == "routing rollback" {
@@ -551,7 +552,7 @@ func TestNativeDispatchWaitLifecycle(t *testing.T) {
 				}
 			case "credential outage":
 				mutations.credentialOutage.Store(true)
-				service.notifications.notify(dispatchNotificationKey(organization.ID))
+				service.notifications.notify(claimapi.DispatchNotificationKey(organization.ID))
 			case "revocation":
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodDelete, r.identityPath(), testHubAdminToken, nil), http.StatusNoContent)
 			case "cancel":
@@ -562,16 +563,16 @@ func TestNativeDispatchWaitLifecycle(t *testing.T) {
 				}
 			}
 			quiet = quiet || action == "replayed queue" || action == "rejected queue" || action == "other tenant queue"
-			if strings.HasPrefix(action, "other tenant ") && service.notifications.dispatchCursor(dispatchNotificationKey(other.project.OrganizationID)) == otherCursor {
+			if strings.HasPrefix(action, "other tenant ") && service.notifications.Cursor(claimapi.DispatchNotificationKey(other.project.OrganizationID)) == otherCursor {
 				t.Fatal("other tenant committed mutation did not notify its own scope")
 			}
 			if quiet {
-				if next := service.notifications.dispatchCursor(dispatchNotificationKey(f.project.OrganizationID)); next != cursor {
+				if next := service.notifications.Cursor(claimapi.DispatchNotificationKey(f.project.OrganizationID)); next != cursor {
 					t.Fatal("unchanged/replayed/rejected/other-tenant command woke admission")
 				}
 				cancel()
 			} else if action != "cancel" && action != "unchanged heartbeat" && action != "shutdown" {
-				if next := service.notifications.dispatchCursor(dispatchNotificationKey(f.project.OrganizationID)); next == cursor {
+				if next := service.notifications.Cursor(claimapi.DispatchNotificationKey(f.project.OrganizationID)); next == cursor {
 					t.Fatal("notification did not advance cursor after committed mutation")
 				}
 			}
@@ -640,13 +641,13 @@ func prepareDispatchIssuesFixture(t *testing.T, f nativeFixture, requests []trac
 	}
 	prepared := make([]preparedIssue, 0, len(requests))
 	issues := make([]tracker.NativeIssue, 0, len(requests))
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	for index, request := range requests {
 		plan, err := f.service.planWorkItemRecord(t.Context(), scope, hubrecords.WorkItemRecordPlan{Project: project, Issue: tracker.NativeIssue{NativeReference: tracker.NativeReference{Number: index + 1}}}, request)
 		if err != nil {
 			t.Fatal(err)
 		}
-		fields, err := f.service.prepareWorkItemFields(t.Context(), scope.Organization, plan)
+		fields, err := f.service.PrepareWorkItemFields(t.Context(), scope.Organization, plan)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -777,7 +778,7 @@ func TestNativeDispatchWaitGrantsDistinctWork(t *testing.T) {
 				publish()
 
 				for range 8 {
-					f.service.notifications.notify(dispatchNotificationKey(f.project.OrganizationID))
+					f.service.notifications.notify(claimapi.DispatchNotificationKey(f.project.OrganizationID))
 				}
 				granted := 0
 				settleCtx := testenv.WaitContext(t, t.Context())

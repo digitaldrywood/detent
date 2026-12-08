@@ -89,7 +89,7 @@ func (s *Service) hostedBoundary(next echo.HandlerFunc) echo.HandlerFunc {
 		c.Response().Header().Set("Referrer-Policy", "no-referrer")
 		c.Response().Header().Set("X-Content-Type-Options", "nosniff")
 		if organization := c.Param("organization"); organization != "" && organization != s.config.Hosted.OrganizationID {
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		if c.Path() == "/api/v1/webhooks/github" && c.Request().Method == http.MethodPost {
 			return next(c)
@@ -98,10 +98,10 @@ func (s *Service) hostedBoundary(next echo.HandlerFunc) echo.HandlerFunc {
 			if s.database.postgres != nil {
 				return s.postgresFeatureUnavailable(c)
 			}
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		if c.Path() == "/health" && s.database.postgres == nil {
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		if c.Path() == "/webhooks/stripe" && c.Request().Method == http.MethodPost {
 			return next(c)
@@ -111,14 +111,14 @@ func (s *Service) hostedBoundary(next echo.HandlerFunc) echo.HandlerFunc {
 			return next(c)
 		}
 		if !hubscope.HostedReadRequest(c) && !bearerAPI && !strings.HasSuffix(c.Path(), "/redeem") && !s.hostedCSRFValid(c) {
-			return s.refusedAPIError(c, http.StatusForbidden, "invalid_csrf", "Reload the form and try again", hubapi.APIErrorResponse{Code: "invalid_csrf", Message: "Reload the form and try again"})
+			return s.RefusedAPIError(c, http.StatusForbidden, "invalid_csrf", "Reload the form and try again", hubapi.APIErrorResponse{Code: "invalid_csrf", Message: "Reload the form and try again"})
 		}
 		return next(c)
 	}
 }
 
 func (s *Service) requireHostedProject(ctx context.Context, query hubapi.NativeQueryer, scope hubscope.NativeScope, write bool) error {
-	return s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error { return s.authorizeAccessScope(ctx, r, scope, write) })
+	return s.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error { return s.AuthorizeAccessScope(ctx, r, scope, write) })
 }
 
 func (s *Service) hostedMutationIdentity(ctx context.Context, credential hubapi.APICredential) (auth.HostedIdentity, auth.Membership, error) {

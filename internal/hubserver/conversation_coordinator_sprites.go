@@ -18,7 +18,7 @@ func (s *Service) coordinatorSpritePoolStatus(ctx context.Context, scope hubscop
 	if secret.Present {
 		if s.config.SecretKeys == nil {
 			validation = "The Hub secret store is unavailable"
-		} else if _, err := s.checkProjectSprites(ctx, scope); err != nil {
+		} else if _, err := s.projectSpriteOps().CheckProjectSprites(ctx, scope); err != nil {
 			validation = "The Sprites organization could not be validated; check the connector, billing and provider availability"
 			if errors.Is(err, errSpritesTokenRejected) || errors.Is(err, errSpritesBilling) {
 				validation = err.Error()
@@ -27,7 +27,7 @@ func (s *Service) coordinatorSpritePoolStatus(ctx context.Context, scope hubscop
 			validation = "Sprites organization token validated"
 		}
 	}
-	if err := s.describeSpritePoolMembers(ctx, scope, view.Members); err != nil {
+	if err := s.projectSpriteOps().DescribeSpritePoolMembers(ctx, scope, view.Members); err != nil {
 		return nil, err
 	}
 	members := make([]map[string]any, 0, len(view.Members))
@@ -38,7 +38,7 @@ func (s *Service) coordinatorSpritePoolStatus(ctx context.Context, scope hubscop
 			item["waiting_for"] = member.WaitingFor
 		}
 		if member.RunnerID != "" && member.State == "enrolled" {
-			r, err := s.spritePoolRunner(ctx, scope, member.RunnerID)
+			r, err := s.projectSpriteOps().SpritePoolRunner(ctx, scope, member.RunnerID)
 			if err != nil {
 				return nil, err
 			}
@@ -68,14 +68,14 @@ func (s *Service) coordinatorSpritePoolStatus(ctx context.Context, scope hubscop
 	}
 	setupScope := scope
 	setupScope.Project = project
-	declared, err := s.projectRunnerSetupDeclaration(ctx, setupScope)
+	declared, err := s.ProjectRunnerSetupDeclaration(ctx, setupScope)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"share_idle_capacity": view.ShareIdleCapacity, "runner_setup_declared": declared, "token": secret, "token_validation": validation, "connector_url": connector, "isolation_tier": view.IsolationTier, "isolation_tier_unavailable_reason": view.IsolationTierUnavailableReason, "min_runners": view.MinRunners, "max_runners": view.MaxRunners, "idle_seconds": view.IdleSeconds, "revision": view.Revision, "bootstrap_configured": strings.TrimSpace(view.Bootstrap) != "", "connected_runners": connected, "members": members, "login_guide": "https://github.com/digitaldrywood/detent/blob/develop/docs/sprite-runners.md#6-sign-in-to-your-agents"}, nil
+	return map[string]any{"share_idle_capacity": view.ShareIdleCapacity, "runner_setup_declared": declared, "token": secret, "token_validation": validation, "connector_url": connector, "isolation_tier": view.IsolationTier, "isolation_tier_unavailable_reason": view.IsolationTierUnavailableReason, "min_runners": view.MinRunners, "max_runners": view.MaxRunners, "idle_seconds": view.IdleSeconds, "revision": view.Revision, "bootstrap_configured": strings.TrimSpace(view.Bootstrap) != "", "template_sprite": view.TemplateSprite, "source_checkpoint_id": view.SourceCheckpointID, "connected_runners": connected, "members": members, "login_guide": "https://github.com/digitaldrywood/detent/blob/develop/docs/sprite-runners.md#6-sign-in-to-your-agents"}, nil
 }
 
-func (s *Service) projectRunnerSetupDeclaration(ctx context.Context, scope hubscope.NativeScope) (*bool, error) {
+func (s *Service) ProjectRunnerSetupDeclaration(ctx context.Context, scope hubscope.NativeScope) (*bool, error) {
 	onboarding, err := s.projectOnboarding(ctx, scope)
 	if err != nil {
 		return nil, err

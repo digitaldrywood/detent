@@ -3,11 +3,17 @@ package reports
 import (
 	"context"
 	"slices"
+	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 )
+
+func TestMain(m *testing.M) {
+	hubtest.Main(m)
+}
 
 func timePointer(value time.Time) *time.Time {
 	return &value

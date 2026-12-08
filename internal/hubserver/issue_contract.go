@@ -27,7 +27,7 @@ type nativeContractEvaluation struct {
 	Missing    []string
 }
 
-func (s *Service) validateWorkItemRecordFilingTenant(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.WorkItemRecordPlan) (policystore.Revision, bool, error) {
+func (s *Service) ValidateWorkItemRecordFilingTenant(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.WorkItemRecordPlan) (policystore.Revision, bool, error) {
 	reporterCreate := scope.Credential.HostedRole == "reporter" && plan.Create
 	var revision policystore.Revision
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
@@ -46,7 +46,7 @@ func (s *Service) validateWorkItemRecordFilingTenant(ctx context.Context, scope 
 	}
 	descriptor := policy.Descriptor{}
 	if found {
-		descriptor, err = eventstore.NewContent(s.runDetailStore()).ProjectPolicy(ctx, revision)
+		descriptor, err = eventstore.NewContent(s.RunDetailStore()).ProjectPolicy(ctx, revision)
 		if err != nil {
 			return revision, found, err
 		}
@@ -108,7 +108,7 @@ func validateConfiguredWorkflowPolicy(project projectstore.Record, descriptor po
 	return validateNativeWorkflowPolicy(project, descriptor, found)
 }
 
-func (s *Service) observeImportedScheduledRepair(ctx context.Context, scope hubscope.NativeScope, snapshot tracker.GitHubIssueSnapshot) *hubscope.NativeScheduledRepair {
+func (s *Service) ObserveImportedScheduledRepair(ctx context.Context, scope hubscope.NativeScope, snapshot tracker.GitHubIssueSnapshot) *hubscope.NativeScheduledRepair {
 	origin, machine := issueorigin.Parse(snapshot.Body)
 	if !machine || origin.Kind != "doctor" || origin.Instance != "github-actions" {
 		return nil
@@ -117,7 +117,7 @@ func (s *Service) observeImportedScheduledRepair(ctx context.Context, scope hubs
 	if snapshot.Provenance.Provider != "github" || snapshot.Provenance.AuthorID != "github-actions[bot]" || strings.Contains(strings.ToLower(snapshot.Body), "detent:no-dispatch") || s.config.ImportBackend == nil {
 		return result
 	}
-	approval, err := s.readTenantProjectPolicy(ctx, scope.Organization, scope.Project)
+	approval, err := s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
 	found := approval.Policy.ID != ""
 	if err != nil || !found || approval.Policy.Authored == nil {
 		return result
@@ -161,7 +161,7 @@ func (s *Service) observeScheduledRepair(ctx context.Context, scope hubscope.Nat
 	if len(evidence) != 1 || !hubrecords.ScheduledRepairOriginMatches(origin.Source, evidence[0]) {
 		return nil
 	}
-	approval, err := s.readTenantProjectPolicy(ctx, scope.Organization, scope.Project)
+	approval, err := s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
 	found := approval.Policy.ID != ""
 	if err != nil || !found || approval.Policy.Authored == nil {
 		return nil

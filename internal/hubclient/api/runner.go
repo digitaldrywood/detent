@@ -656,6 +656,21 @@ func (r *RunnerState) ApplyRouting(snapshot runnerauth.RoutingSnapshot) {
 	r.routing = &snapshot
 }
 
+func (r *RunnerState) IsolationTier() string {
+	if r == nil {
+		return ""
+	}
+	r.routingMu.Lock()
+	defer r.routingMu.Unlock()
+	if r.routing != nil {
+		return r.routing.Routing.IsolationTier
+	}
+	if snapshot, err := runnerauth.LoadRoutingCache(r.path); err == nil {
+		return snapshot.Routing.IsolationTier
+	}
+	return ""
+}
+
 func (r *RunnerState) availability() (runnerauth.Availability, error) {
 	availability, _, err := r.availabilityState()
 	return availability, err

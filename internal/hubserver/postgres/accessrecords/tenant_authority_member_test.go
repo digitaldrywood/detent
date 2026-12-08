@@ -8,6 +8,7 @@ import (
 )
 
 func TestPersonalAuthorityUsesCurrentMembershipAndPrincipal(t *testing.T) {
+	t.Parallel()
 	db, pools := tenantAuthorityFixture(t)
 	authority := tenantauth.New(pools, nil)
 	for _, org := range []string{"first", "second"} {

@@ -75,6 +75,11 @@ var testChangeObjects sync.Map
 
 func openTestService(t *testing.T, cfg Config) *Service {
 	t.Helper()
+	return openTestServiceWithAdmin(t, cfg, nil)
+}
+
+func openTestServiceWithAdmin(t *testing.T, cfg Config, preopenedAdmin *sql.DB) *Service {
+	t.Helper()
 	if cfg.Content == nil && cfg.RunDetails == nil && (cfg.Hosted == nil || cfg.Hosted.SharedEntry == nil || cfg.Hosted.SharedEntry.Content == nil && cfg.Hosted.SharedEntry.RunDetails == nil) {
 		value, loaded := testChangeObjects.LoadOrStore(t.Name(), &changeObjectFixture{})
 		if !loaded {
@@ -126,7 +131,10 @@ func openTestService(t *testing.T, cfg Config) *Service {
 	}
 	var fixtureAdmin *sql.DB
 	if requested := cmp.Or(cfg.Postgres, &postgres.Config{}); requested.Connection.Host == "" {
-		admin := postgresStartupTemplate.Database(t)
+		admin := preopenedAdmin
+		if admin == nil {
+			admin = postgresStartupTemplate.Database(t)
+		}
 		fixtureAdmin = admin
 		defaults := startupConfig(startupConnection(t, admin, "detent_runtime_v2", ""))
 		cfg.DatabaseBackend = DatabasePostgres
@@ -256,13 +264,18 @@ func readPostgresTestRunner(ctx context.Context, service *Service, organization 
 
 func newClockedPostgresNativeService(t *testing.T, cfg Config) *Service {
 	t.Helper()
+	return newClockedPostgresNativeServiceWithAdmin(t, cfg, nil)
+}
+
+func newClockedPostgresNativeServiceWithAdmin(t *testing.T, cfg Config, preopenedAdmin *sql.DB) *Service {
+	t.Helper()
 	if cfg.Hosted != nil {
 		return newPostgresNativeService(t, cfg)
 	}
 	if cfg.SecretKeys == nil {
 		cfg.SecretKeys = secretTestKeys(t, "1", "1")
 	}
-	service := openTestService(t, cfg)
+	service := openTestServiceWithAdmin(t, cfg, preopenedAdmin)
 	service.workerCancel()
 	<-service.workerDone
 	<-service.secretRewrapDone
@@ -271,7 +284,7 @@ func newClockedPostgresNativeService(t *testing.T, cfg Config) *Service {
 	service.echo = echo.New()
 	service.echo.Use(service.measureRequests, service.policyCacheMiddleware, service.changeContentMiddleware, service.runDetailMiddleware)
 	service.registerNativeRoutes(service.echo)
-	service.registerSpritePoolRoutes(service.echo)
+	service.projectSpriteOps().RegisterSpritePoolRoutes(service.echo)
 	service.registerRunnerRoutes(service.echo)
 	service.registerCostUsageRoutes(service.echo)
 	service.registerOperatorTools(service.echo)

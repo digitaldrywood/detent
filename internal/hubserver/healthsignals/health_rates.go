@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -47,12 +48,17 @@ const (
 )
 
 type RateAttempt struct {
-	ID, Item, Status, Signature, Recovery, LandingKey, Runner string
-	At, Heartbeat, Started                                    time.Time
-	Session, Stage, SourceVersion                             string
-	Cost                                                      float64
-	Landing, Conflict, Landed, InstanceSetupFailure           bool
-	LandingAt                                                 time.Time
+	ID, EventID, Item, Status, Signature, Recovery, LandingKey, Runner string
+	At, Heartbeat, Started                                             time.Time
+	Session, Stage, SourceVersion                                      string
+	Cost                                                               float64
+	Landing, Conflict, Landed, InstanceSetupFailure                    bool
+	LandingAt                                                          time.Time
+}
+
+type RateStartRefusal struct {
+	LeaseID, EvidenceID, Item, Runner, Stage, Signature string
+	At                                                  time.Time
 }
 
 type ItemCost struct {
@@ -63,6 +69,7 @@ type ItemCost struct {
 type RateProject struct {
 	ID               string
 	Attempts         []RateAttempt
+	StartRefusals    []RateStartRefusal
 	Timelines        []ResidenceTimeline
 	Costs            map[string]ItemCost
 	BaselineCosts    map[string]ItemCost
@@ -320,39 +327,291 @@ func healthRetryFindings(now time.Time, p RateProject, b RateBaseline) []Finding
 // project it serves. These failures are attributed to the instance and held by
 // the instance cooldown, so they need no baseline: any runner repeating them is
 // unhealthy until its operator repairs the host.
-func RunnerSetupFindings(now time.Time, projects []RateProject) []Finding {
-	attempts, served := map[string][]RateAttempt{}, map[string][]string{}
-	runners := []string{}
-	for _, p := range projects {
-		for _, a := range p.Attempts {
-			if !a.InstanceSetupFailure || a.Runner == "" || !healthInWindow(a.At, now.Add(-healthShortWindow), now) {
-				continue
-			}
-			if _, seen := attempts[a.Runner]; !seen {
-				runners = append(runners, a.Runner)
-			}
-			attempts[a.Runner] = append(attempts[a.Runner], a)
-			if !slices.Contains(served[a.Runner], p.ID) {
-				served[a.Runner] = append(served[a.Runner], p.ID)
-			}
-		}
+type setupEntry struct {
+	project   string
+	attemptID string
+	eventID   string
+	item      string
+	runner    string
+	stage     string
+	signature string
+	at        time.Time
+}
+
+type projectSignatureKey struct {
+	project string
+	key     string
+}
+
+func setupFailureStage(stage string) string {
+	switch stage {
+	case "pre_provider", "workspace_preparation", "review", "review_publication",
+		"admission", "dispatch", "provider_start", "work_attempt_start", "start_transition", "workspace":
+		return stage
+	case "":
+		return "pre_provider"
+	default:
+		return healthFailureStage(stage)
 	}
-	out := []Finding{}
-	for _, runner := range runners {
-		failed := attempts[runner]
-		if len(failed) < healthSetupFailureCount {
+}
+
+func setupFailureKey(e setupEntry) string {
+	if e.signature != "" {
+		return e.signature
+	}
+	if e.stage != "" {
+		return e.stage
+	}
+	return "runner_setup"
+}
+
+func sortSetupEntries(entries []setupEntry) {
+	slices.SortFunc(entries, func(a, b setupEntry) int {
+		if order := a.at.Compare(b.at); order != 0 {
+			return order
+		}
+		if order := cmp.Compare(a.attemptID, b.attemptID); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.eventID, b.eventID)
+	})
+}
+
+func isSetupRecoveryAttempt(a RateAttempt) bool {
+	if a.InstanceSetupFailure {
+		return false
+	}
+	return a.Status == "succeeded" || a.Landed || a.SourceVersion != ""
+}
+
+func qualifyingSetupEntries(entries []setupEntry, lastRecovery time.Time) []setupEntry {
+	groups := map[string][]setupEntry{}
+	keys := []string{}
+	for _, entry := range entries {
+		if !lastRecovery.IsZero() && !entry.at.After(lastRecovery) {
 			continue
 		}
-		evidence := Evidence{Counts: map[string]int{"failures_1h": len(failed)}}
-		for _, a := range failed {
-			evidence.AttemptIDs = append(evidence.AttemptIDs, a.ID)
-			if a.Signature != "" {
-				evidence.Signatures = append(evidence.Signatures, a.Signature)
+		key := setupFailureKey(entry)
+		if _, seen := groups[key]; !seen {
+			keys = append(keys, key)
+		}
+		groups[key] = append(groups[key], entry)
+	}
+	qualifying := []setupEntry{}
+	for _, key := range keys {
+		if len(groups[key]) >= healthSetupFailureCount {
+			qualifying = append(qualifying, groups[key]...)
+		}
+	}
+	sortSetupEntries(qualifying)
+	return qualifying
+}
+
+func buildSetupFailureEvidence(entries []setupEntry, extraCounts map[string]int) Evidence {
+	evidence := Evidence{Counts: map[string]int{"failures_1h": len(entries)}}
+	for k, v := range extraCounts {
+		evidence.Counts[k] = v
+	}
+	workItems := []string{}
+	for _, entry := range entries {
+		if entry.attemptID != "" {
+			evidence.AttemptIDs = append(evidence.AttemptIDs, entry.attemptID)
+		}
+		if entry.eventID != "" {
+			evidence.EventIDs = append(evidence.EventIDs, entry.eventID)
+		}
+		if entry.item != "" {
+			workItems = append(workItems, entry.item)
+		}
+		if entry.signature != "" {
+			evidence.Signatures = append(evidence.Signatures, entry.signature)
+		}
+	}
+	slices.Sort(workItems)
+	workItems = slices.Compact(workItems)
+	if len(workItems) > 0 {
+		evidence.WorkItemIDs = workItems
+		evidence.Counts["affected_items"] = len(workItems)
+	}
+	slices.Sort(evidence.Signatures)
+	evidence.Signatures = slices.Compact(evidence.Signatures)
+	if len(entries) > 0 {
+		firstAt := entries[0].at
+		latest := entries[len(entries)-1]
+		stage := setupFailureStage(latest.stage)
+		evidence.Reason = stage
+		evidence.Productivity = &ProductivityEvidence{
+			WindowFrom:         firstAt,
+			WindowTo:           latest.at,
+			LatestFailureStage: stage,
+		}
+	}
+	return evidence
+}
+
+func isCapacityContentionStartRefusal(signature string) bool {
+	switch strings.ToLower(strings.TrimSpace(signature)) {
+	case "global_slot_unavailable", "global_capacity_full":
+		return true
+	default:
+		return false
+	}
+}
+
+func projectSetupEntries(p RateProject, windowFrom, now time.Time) ([]setupEntry, time.Time) {
+	var recovery time.Time
+	var entries []setupEntry
+	for _, a := range p.Attempts {
+		if !healthInWindow(a.At, windowFrom, now) {
+			continue
+		}
+		if isSetupRecoveryAttempt(a) {
+			if a.At.After(recovery) {
+				recovery = a.At
+			}
+			continue
+		}
+		if a.InstanceSetupFailure && a.Runner != "" {
+			entries = append(entries, setupEntry{
+				project:   p.ID,
+				attemptID: a.ID,
+				eventID:   a.EventID,
+				item:      a.Item,
+				runner:    a.Runner,
+				stage:     a.Stage,
+				signature: a.Signature,
+				at:        a.At,
+			})
+		}
+	}
+	for _, r := range p.StartRefusals {
+		if r.Runner == "" || !healthInWindow(r.At, windowFrom, now) || isCapacityContentionStartRefusal(r.Signature) {
+			continue
+		}
+		entries = append(entries, setupEntry{
+			project:   p.ID,
+			eventID:   r.EvidenceID,
+			item:      r.Item,
+			runner:    r.Runner,
+			stage:     r.Stage,
+			signature: r.Signature,
+			at:        r.At,
+		})
+	}
+	return entries, recovery
+}
+
+func RunnerSetupFindings(now time.Time, projects []RateProject) []Finding {
+	windowFrom := now.Add(-healthShortWindow)
+	out := []Finding{}
+	projectClaimed := map[projectSignatureKey]bool{}
+
+	for _, p := range projects {
+		projectEntries, projectRecovery := projectSetupEntries(p, windowFrom, now)
+		qualifying := qualifyingSetupEntries(projectEntries, projectRecovery)
+		if len(qualifying) < healthSetupFailureCount {
+			continue
+		}
+		groups := map[string][]setupEntry{}
+		keys := []string{}
+		for _, entry := range qualifying {
+			key := setupFailureKey(entry)
+			if _, seen := groups[key]; !seen {
+				keys = append(keys, key)
+			}
+			groups[key] = append(groups[key], entry)
+		}
+		crossMachine := []setupEntry{}
+		affectedRunners := map[string]bool{}
+		for _, key := range keys {
+			group := groups[key]
+			groupRunners := map[string]bool{}
+			for _, entry := range group {
+				groupRunners[entry.runner] = true
+			}
+			if len(groupRunners) >= 2 {
+				projectClaimed[projectSignatureKey{project: p.ID, key: key}] = true
+				crossMachine = append(crossMachine, group...)
+				for r := range groupRunners {
+					affectedRunners[r] = true
+				}
 			}
 		}
-		slices.Sort(evidence.Signatures)
-		evidence.Signatures = slices.Compact(evidence.Signatures)
-		out = append(out, NewFinding("runner_setup_failures", "instance", "runner", runner, "Workspace setup on this runner keeps failing before the provider starts.", "The runner operator checks the workspace hook output and the runner's repository credential.", served[runner], evidence))
+		if len(crossMachine) < healthSetupFailureCount {
+			continue
+		}
+		sortSetupEntries(crossMachine)
+		evidence := buildSetupFailureEvidence(crossMachine, map[string]int{"affected_runners": len(affectedRunners)})
+		out = append(out, NewFinding("runner_setup_failures", "instance", "project", p.ID, "Workspace setup keeps failing across runners before the provider starts.", "The runner operator checks the workspace hook output and repository credentials across affected runners.", []string{p.ID}, evidence))
+	}
+
+	byRunner := map[string][]setupEntry{}
+	runnerRecovery := map[string]time.Time{}
+	runners := []string{}
+	addRunnerEntry := func(entry setupEntry) {
+		if projectClaimed[projectSignatureKey{project: entry.project, key: setupFailureKey(entry)}] {
+			return
+		}
+		if _, seen := byRunner[entry.runner]; !seen {
+			runners = append(runners, entry.runner)
+		}
+		byRunner[entry.runner] = append(byRunner[entry.runner], entry)
+	}
+	for _, p := range projects {
+		for _, a := range p.Attempts {
+			if a.Runner == "" || !healthInWindow(a.At, windowFrom, now) {
+				continue
+			}
+			if isSetupRecoveryAttempt(a) {
+				if a.At.After(runnerRecovery[a.Runner]) {
+					runnerRecovery[a.Runner] = a.At
+				}
+				continue
+			}
+			if !a.InstanceSetupFailure {
+				continue
+			}
+			addRunnerEntry(setupEntry{
+				project:   p.ID,
+				attemptID: a.ID,
+				eventID:   a.EventID,
+				item:      a.Item,
+				runner:    a.Runner,
+				stage:     a.Stage,
+				signature: a.Signature,
+				at:        a.At,
+			})
+		}
+		for _, r := range p.StartRefusals {
+			if r.Runner == "" || !healthInWindow(r.At, windowFrom, now) || isCapacityContentionStartRefusal(r.Signature) {
+				continue
+			}
+			addRunnerEntry(setupEntry{
+				project:   p.ID,
+				eventID:   r.EvidenceID,
+				item:      r.Item,
+				runner:    r.Runner,
+				stage:     r.Stage,
+				signature: r.Signature,
+				at:        r.At,
+			})
+		}
+	}
+	slices.Sort(runners)
+	for _, runner := range runners {
+		qualifying := qualifyingSetupEntries(byRunner[runner], runnerRecovery[runner])
+		if len(qualifying) < healthSetupFailureCount {
+			continue
+		}
+		served := []string{}
+		for _, entry := range qualifying {
+			if !slices.Contains(served, entry.project) {
+				served = append(served, entry.project)
+			}
+		}
+		slices.Sort(served)
+		evidence := buildSetupFailureEvidence(qualifying, nil)
+		out = append(out, NewFinding("runner_setup_failures", "instance", "runner", runner, "Workspace setup on this runner keeps failing before the provider starts.", "The runner operator checks the workspace hook output and the runner's repository credential.", served, evidence))
 	}
 	return out
 }

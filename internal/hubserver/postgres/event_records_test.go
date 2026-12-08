@@ -844,7 +844,10 @@ func TestLatestRunEventsAndAnalyticsPages(t *testing.T) {
 			}
 		})
 	}
-	if _, err := admin.ExecContext(t.Context(), `INSERT INTO collaboration_events(organization_id,project_id,work_item_id,id,sequence,schema_version,actor_kind,actor_principal_id,attempt_id,recorded_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes) VALUES('org_first','prj_second','wi_second_1','event_foreign',40000,1,'runner','example','attempt_1',$1,'orgs/org_first/blobs/sha256/aa/'||repeat('a',64),repeat('a',64),1,1)`, pgstoretest.HistoryAt()); err != nil {
+	if _, err := admin.ExecContext(t.Context(), `INSERT INTO collaboration_events(organization_id,project_id,work_item_id,id,sequence,type,schema_version,actor_kind,actor_principal_id,run_id,attempt_id,recorded_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes) VALUES('org_first','prj_first','wi_first_1','event_human_transition',39999,'workflow.transitioned',1,'human','example-human','','attempt_2',$1,'orgs/org_first/blobs/sha256/bb/'||repeat('b',64),repeat('b',64),1,1)`, pgstoretest.HistoryAt()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(t.Context(), `INSERT INTO collaboration_events(organization_id,project_id,work_item_id,id,sequence,schema_version,actor_kind,actor_principal_id,run_id,attempt_id,recorded_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes) VALUES('org_first','prj_second','wi_second_1','event_foreign',40000,1,'runner','example','run_foreign','attempt_1',$1,'orgs/org_first/blobs/sha256/aa/'||repeat('a',64),repeat('a',64),1,1)`, pgstoretest.HistoryAt()); err != nil {
 		t.Fatal(err)
 	}
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {

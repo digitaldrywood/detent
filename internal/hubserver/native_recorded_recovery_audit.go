@@ -24,11 +24,11 @@ func (s *Service) recoverRecordedAuditHold(ctx context.Context, scope hubscope.N
 }
 
 func (s *Service) applyRecordedAuditRecovery(ctx context.Context, scope hubscope.NativeScope, clearance releaseaudits.AuditHoldClearance) error {
-	row, version, err := s.readWorkItemRecord(ctx, scope, string(clearance.WorkItem))
+	row, version, err := s.ReadWorkItemRecord(ctx, scope, string(clearance.WorkItem))
 	if err != nil {
 		return err
 	}
-	issue, err := s.hydrateWorkItemRecord(ctx, row, version)
+	issue, err := s.HydrateWorkItemRecord(ctx, row, version)
 	if err != nil {
 		return err
 	}

@@ -150,7 +150,7 @@ func TestLinkedIssueSourceRecordUsesSelectedOwnersWithoutSQLite(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		raw, err := eventstore.NewContent(f.service.runDetailStore()).Receipt(t.Context(), outbound.Payload)
+		raw, err := eventstore.NewContent(f.service.RunDetailStore()).Receipt(t.Context(), outbound.Payload)
 		if err != nil {
 			t.Fatal(err)
 		}

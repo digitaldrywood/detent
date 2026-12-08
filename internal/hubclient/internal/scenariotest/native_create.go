@@ -11,25 +11,25 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func createIndependentNativeIssue(t *testing.T, native *NativeClient, draft tracker.CreateIssue) tracker.NativeIssue {
+func CreateIndependentNativeIssue(t *testing.T, native *NativeClient, draft tracker.CreateIssue) tracker.NativeIssue {
 	t.Helper()
 	encoded, err := json.Marshal(draft)
 	if err != nil {
 		t.Fatal(err)
 	}
-	endpoint := *fixtureClient(native.Transport()).baseURL
+	endpoint := *FixtureClient(native.Transport()).BaseURL
 	endpoint.Path = strings.TrimRight(endpoint.Path, "/") + native.Scope() + "/work-items"
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, endpoint.String(), bytes.NewReader(encoded))
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, err := fixtureClient(native.Transport()).bearerToken(t.Context())
+	token, err := FixtureClient(native.Transport()).bearerToken(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	request.Header.Set("Authorization", token)
 	request.Header.Set("Content-Type", "application/json")
-	response, err := fixtureClient(native.Transport()).httpClient.Do(request)
+	response, err := FixtureClient(native.Transport()).HTTPClient.Do(request)
 	if err != nil {
 		t.Fatal(err)
 	}

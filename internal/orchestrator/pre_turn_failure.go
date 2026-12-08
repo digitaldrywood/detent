@@ -42,7 +42,7 @@ func (o *Orchestrator) handleWorkspaceResourceExhaustion(ctx context.Context, st
 		complete()
 	}
 	attempt := nextAttempt(running.Attempt)
-	if err := o.retryMachineFailure(ctx, state, issue, attempt, event.CompletedAt, reason, running.WorkerHost); err != nil {
+	if err := o.retryMachineFailureWithReceipt(ctx, state, issue, attempt, event.CompletedAt, reason, running.WorkerHost, event.Request.Execution); err != nil {
 		o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
 		return true
 	}
@@ -125,7 +125,7 @@ func (o *Orchestrator) handlePreTurnFailure(ctx context.Context, state *State, e
 	if !o.nativeWorkflow() {
 		complete()
 	}
-	if err := o.retryInstanceFailure(ctx, state, running, event.CompletedAt, event.Err.Error()); err != nil {
+	if err := o.retryInstanceFailure(ctx, state, running, event.CompletedAt, event.Err.Error(), event.Request.Execution); err != nil {
 		o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
 		return true
 	}
@@ -138,7 +138,7 @@ func (o *Orchestrator) handlePreTurnFailure(ctx context.Context, state *State, e
 // retryInstanceFailure attributes a failure to the instance: the issue keeps
 // its dispatch lane and retries with backoff, and neither the issue nor the
 // project is parked.
-func (o *Orchestrator) retryInstanceFailure(ctx context.Context, state *State, running Running, at time.Time, message string) error {
+func (o *Orchestrator) retryInstanceFailure(ctx context.Context, state *State, running Running, at time.Time, message string, execution runpkg.Execution) error {
 	issue, _, err := o.restorePreTurnIssue(ctx, state, running, at)
 	if err != nil {
 		return err
@@ -147,7 +147,7 @@ func (o *Orchestrator) retryInstanceFailure(ctx context.Context, state *State, r
 		o.releaseTerminalAttemptClaim(ctx, state, issue, at)
 		return nil
 	}
-	if err := o.retryMachineFailure(ctx, state, issue, nextAttempt(running.Attempt), at, message, running.WorkerHost); err != nil {
+	if err := o.retryMachineFailureWithReceipt(ctx, state, issue, nextAttempt(running.Attempt), at, message, running.WorkerHost, execution); err != nil {
 		return err
 	}
 	recordStateEvent(state, telemetry.ActivityEvent{At: at, Event: "instance_failure_retry", Message: "instance failure for " + issueLabel(issue) + "; retrying without parking the issue or pausing the project"})

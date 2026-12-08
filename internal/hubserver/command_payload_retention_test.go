@@ -28,7 +28,7 @@ func TestCommandPayloadRetentionNeverRepeatsEffects(t *testing.T) {
 	clock.Store(start.UnixNano())
 	repository, admin := projectRecordPostgresWithAdmin(t, 4)
 	s := &Service{config: Config{TenantRepository: repository, AccessRepository: repository, RunDetails: &memoryRunDetails{}, Clock: func() time.Time { return time.Unix(0, clock.Load()).UTC() }}}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	for _, organization := range []tracker.OrganizationID{"org_first", "org_second"} {
 		actor := "principal_" + string(organization)
 		if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
@@ -203,7 +203,7 @@ func requireCommandPayloadObject(t *testing.T, s *Service, organization tracker.
 	if receipt.PayloadObjectKey == "" {
 		t.Fatalf("%s has no immutable response object", operation)
 	}
-	raw, err := eventstore.NewContent(s.runDetailStore()).Receipt(t.Context(), receipt)
+	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(t.Context(), receipt)
 	if err != nil || !bytes.Equal(bytes.TrimSpace(raw), bytes.TrimSpace(want)) {
 		t.Fatalf("%s object lost response: %v", operation, err)
 	}

@@ -311,7 +311,7 @@ func TestHostedPolicyApprovalMCP(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			resolved, err := eventstore.NewContent(f.service.runDetailStore()).Receipt(t.Context(), stored)
+			resolved, err := eventstore.NewContent(f.service.RunDetailStore()).Receipt(t.Context(), stored)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -371,7 +371,7 @@ func TestHostedPolicyApprovalMCP(t *testing.T) {
 			}); !errors.Is(err, corestore.ErrNotFound) {
 				t.Fatalf("historical receipt target already exists: %v", err)
 			}
-			legacy, err = eventstore.NewContent(f.service.runDetailStore()).PrepareReceipt(t.Context(), legacy, fullJSON)
+			legacy, err = eventstore.NewContent(f.service.RunDetailStore()).PrepareReceipt(t.Context(), legacy, fullJSON)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -407,7 +407,7 @@ func TestHostedPolicyApprovalMCP(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			historical, err := eventstore.NewContent(f.service.runDetailStore()).Receipt(t.Context(), imported)
+			historical, err := eventstore.NewContent(f.service.RunDetailStore()).Receipt(t.Context(), imported)
 			if err != nil || string(historical) != string(fullJSON) {
 				t.Fatalf("historical oversized receipt body changed: %v", err)
 			}
@@ -823,7 +823,7 @@ func TestMCPAuthorityExecutesDirectly(t *testing.T) {
 						}); err != nil || len(rows) != 1 || rows[0].Type != "workflow.transitioned" {
 							t.Fatalf("latest workflow event=%+v error=%v", rows, err)
 						}
-						history, err := eventstore.NewContent(f.service.runDetailStore()).Event(t.Context(), rows[0])
+						history, err := eventstore.NewContent(f.service.RunDetailStore()).Event(t.Context(), rows[0])
 						if err != nil || history.Data.ReasonDetail != test.reason {
 							t.Fatalf("reason_detail=%q want %q error=%v", history.Data.ReasonDetail, test.reason, err)
 						}
@@ -915,7 +915,7 @@ func updateOperatorWorkflowProject(t *testing.T, f hostedSecurityFixture, update
 
 func readOperatorWorkflowPolicyHistory(t *testing.T, f hostedSecurityFixture) (policy.Approval, error) {
 	t.Helper()
-	approval, err := f.service.readTenantProjectPolicy(t.Context(), "org_security", f.project)
+	approval, err := f.service.ReadTenantProjectPolicy(t.Context(), "org_security", f.project)
 	if err != nil {
 		return approval, err
 	}

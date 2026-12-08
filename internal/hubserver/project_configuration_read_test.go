@@ -19,10 +19,7 @@ import (
 
 type configurationIntent = projectops.ConfigurationIntent
 
-var (
-	newPlacementCapacity    = projectops.NewPlacementCapacity
-	configurationProjectRow = projectops.ConfigurationProjectRow
-)
+var configurationProjectRow = projectops.ConfigurationProjectRow
 
 func (s *Service) readProjectConfigurationPlan(ctx context.Context, scope hubscope.NativeScope, args operatortool.LocalProjectArguments) (projectConfigurationPlan, error) {
 	return s.projectConfigurationOps().ReadProjectConfigurationPlan(ctx, scope, args)

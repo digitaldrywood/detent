@@ -39,7 +39,7 @@ func (s *Service) recordScheduledValidation(ctx context.Context, scope hubscope.
 		return nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	scope.Action = ""
-	if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
+	if err := s.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return nil, err
 	}
 	hash, err := hubapi.CommandHash(request)
@@ -50,7 +50,7 @@ func (s *Service) recordScheduledValidation(ctx context.Context, scope hubscope.
 	var previous *eventstore.Receipt
 	planned := healthstore.ScheduledReport{OrganizationID: scope.Organization, ProjectID: scope.Project, ScheduledValidationReport: *report, RecordedAt: s.config.Clock().UTC().Truncate(time.Microsecond)}
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeWorkItemRecordScope(ctx, r, scope); err != nil {
+		if err := s.AuthorizeWorkItemRecordScope(ctx, r, scope); err != nil {
 			return err
 		}
 		receipt, err := r.Receipt(ctx, scope.Credential.ID, operation, request.IdempotencyKey)
@@ -95,7 +95,7 @@ func (s *Service) recordScheduledValidation(ctx context.Context, scope hubscope.
 	if err != nil {
 		return nil, hubapi.ProjectRecordError(err)
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	if previous != nil {
 		return content.Receipt(ctx, *previous)
 	}
@@ -112,7 +112,7 @@ func (s *Service) recordScheduledValidation(ctx context.Context, scope hubscope.
 		if err := w.LockAccessOrganization(ctx); err != nil {
 			return err
 		}
-		if err := s.authorizeWorkItemRecordScope(ctx, w, scope); err != nil {
+		if err := s.AuthorizeWorkItemRecordScope(ctx, w, scope); err != nil {
 			return err
 		}
 		stored, err := w.Receipt(ctx, scope.Credential.ID, operation, request.IdempotencyKey)

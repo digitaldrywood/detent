@@ -66,7 +66,7 @@ type Deps struct {
 	CurrentChangeDetail              func(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.NativeClaimPlan, now time.Time) (tracker.ChangeDetail, error)
 	ReadCheckpoint                   func(ctx context.Context, snapshot hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error)
 	ReadPlacementSnapshot            func(ctx context.Context, scope hubscope.NativeScope, now time.Time, overrides []tracker.NativeCapacityCandidate) (hubrecords.PlacementSnapshot, error)
-	LandingCapacityAvailable         func(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, requested int, now time.Time) (bool, error)
+	IssueResponse                    func(tracker.NativeIssue) tracker.NativeIssue
 	ProjectModel                     func(ctx context.Context, settings projectstore.Settings, models ...policystore.OrganizationModels) (projectsettings.ModelSelection, error)
 	PlacementAllowed                 func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, identity runnerstore.Identity, machine leasestore.Machine, plan hubrecords.NativeClaimPlan, overrides []tracker.NativeCapacityCandidate, workspace bool, now time.Time, snapshot *hubrecords.PlacementSnapshot) (bool, string, error)
 	CutoverSourceReference           func(issue tracker.NativeIssue) (string, int, error)
@@ -170,7 +170,7 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 			}
 			rows.Placement = placement
 			plan, err := d.HydrateNativeClaimPlan(ctx, scope, request, now, rows, descriptor)
-			if errors.Is(err, ErrNoClaimableWork) {
+			if errors.Is(err, ErrNoClaimableWork) || errors.Is(err, corestore.ErrNotFound) {
 				position = ClaimCandidateCursor(candidate)
 				continue
 			}
@@ -1268,7 +1268,7 @@ func (d Deps) ClaimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 			}
 			if !workspaceItem && (len(request.ProviderCandidates) > 0 || slices.Contains(request.Capabilities, tracker.NativeProviderCapacityCapability)) {
 				candidate := nativeClaimProviderCandidate(request, item.NativeID)
-				if !foundReservation || candidate == nil || reservation.Reservation.Requirement != candidate.Requirement {
+				if !foundReservation || candidate == nil || reservation.Reservation.Role != candidate.Requirement.Role || reservation.Reservation.Backend != candidate.Requirement.Backend {
 					return tracker.ErrLeaseConflict
 				}
 			}
@@ -1448,14 +1448,14 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 		}
 	}
 	if selected == nil {
-		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner does not advertise the selected backend and model")
+		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner does not advertise the selected backend")
 	}
 	capacity, err := w.LockRunnerProviderAccount(ctx, runnerstore.ProviderAccountKey{RunnerID: runnerID, Provider: selected.Provider, Backend: selected.Backend, AccountAlias: selected.AccountAlias, SharedAccountAlias: selected.SharedAccountAlias}, now)
 	if err != nil {
 		return providercapacity.Reservation{}, err
 	}
 	if !capacity.SelectedReport {
-		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner no longer advertises the selected backend and model")
+		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner no longer advertises the selected backend")
 	}
 	used, err := w.ProviderReservationUsage(ctx, *selected, runnerID, "", now)
 	if err != nil {
@@ -1791,6 +1791,8 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 		}
 		plan.Linked = &linked
 		plan.Issue.LinkedSource = &linked
+	} else if plan.Issue.LinkedSource != nil {
+		return hubrecords.NativeClaimPlan{}, fmt.Errorf("read linked source: %w", corestore.ErrNotFound)
 	}
 	if plan.Project.Core.Profile == "github_compatible" && !NativeCompatibleClaimSource(d.CutoverSourceReference, plan.Project, plan.Issue, plan.Candidate) {
 		return hubrecords.NativeClaimPlan{}, errNativeClaimPlanRefused
@@ -1987,7 +1989,7 @@ func NativeTenantCandidateQuery(scope hubscope.NativeScope, request tracker.Nati
 		States: request.WorkflowStates, Authors: request.Authors, Assignees: request.Assignees,
 		IncludeLabels: request.LabelInclude, ExcludeLabels: request.LabelExclude,
 		WorkspaceLane:   slices.Contains(request.Capabilities, tracker.NativeWorkspaceCapability),
-		RunnerSelection: true, PrioritizeUnblockers: request.PrioritizeUnblockers,
+		RunnerSelection: true, RunnerID: scope.Credential.Runner.RunnerID, PrioritizeUnblockers: request.PrioritizeUnblockers,
 		StatePriority: request.DispatchPriorityByState, LabelPriority: request.DispatchPriorityByLabel,
 		AvailableAt: now, Limit: 1,
 	}

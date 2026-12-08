@@ -20,6 +20,10 @@ func (r *Router) Routes() []Route {
 }
 
 func (r *Router) DefaultModelForRole(role string) string {
+	return r.DefaultModelForRoleBackend(role, "")
+}
+
+func (r *Router) DefaultModelForRoleBackend(role, backendID string) string {
 	if r == nil {
 		return ""
 	}
@@ -29,6 +33,9 @@ func (r *Router) DefaultModelForRole(role string) string {
 		index, ok = r.defaultIndexes[RoleCode]
 	}
 	if !ok {
+		return ""
+	}
+	if backendID != "" && r.routes[index].BackendID != backendID {
 		return ""
 	}
 	return strings.TrimSpace(r.routes[index].Model)

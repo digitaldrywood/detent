@@ -219,12 +219,6 @@ version and SHA-256 plus the running binary's resolved build version, commit,
 date, and dirty state. It contains no credentials, Detent config, or runtime
 filesystem paths.
 
-### Worker CI trigger labels
-
-`detent hub ci-trigger-label` reapplies the configured pull-request CI label for
-Hub project workers, preserving host-wide staggering. The retired top-level
-`ci-trigger-label` command is no longer available.
-
 ## Updates
 
 `detent update --check` (with `--json` for machine output) reports the current

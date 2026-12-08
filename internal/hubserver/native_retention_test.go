@@ -38,7 +38,7 @@ func TestNativeRetention(t *testing.T) {
 		f := newChangeFixture(t, newClockedPostgresNativeService(t, WithDeps(Config{}, hubdeps.Deps{RetentionTimeout: frozenRetentionTimeout})))
 		first := f.publish(t, "first", "", true)
 		second := f.publish(t, "second", first.ID, true)
-		content := eventstore.NewContent(f.service.runDetailStore())
+		content := eventstore.NewContent(f.service.RunDetailStore())
 		var reviews []tracker.ChangeReview
 		for index := range hubcontent.ClaimEvidenceLimit + 1 {
 			decision := "commented"
@@ -131,7 +131,7 @@ func TestNativeRetention(t *testing.T) {
 			reviews = append(reviews, tracker.ChangeReview{ID: hubapi.NewID("review"), VersionID: version.ID, Actor: tracker.Actor{Kind: "human", PrincipalID: "example-reviewer"}, Decision: "commented", CreatedAt: f.service.config.Clock()})
 		}
 		appendRetentionReviewEvidence(t, f, reviews)
-		content := eventstore.NewContent(f.service.runDetailStore())
+		content := eventstore.NewContent(f.service.RunDetailStore())
 		repository := f.service.config.TenantRepository.(*postgres.Repository)
 		unknown := func() int {
 			t.Helper()
@@ -245,7 +245,7 @@ func TestNativeRetention(t *testing.T) {
 			{"POST " + base + "/conversations/c/link", "link", 25 * time.Hour, false},
 			{"mcp update_runner_routing", "mcp", 25 * time.Hour, false},
 		}
-		content := eventstore.NewContent(f.service.runDetailStore())
+		content := eventstore.NewContent(f.service.RunDetailStore())
 		for _, receipt := range receipts {
 			at := now.Add(-receipt.age)
 			row, err := content.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: f.project.OrganizationID, ActorID: actor, Operation: receipt.operation, CommandKey: receipt.key, RequestHash: strings.Repeat("a", 64), CreatedAt: at, ResponseReplayUntilNs: at.Add(receiptstore.ReplayRetention).UnixNano()}, []byte(`{"output":"`+fmt.Sprintf("%0512d", 0)+`"}`))
@@ -531,7 +531,7 @@ func TestNativeRetention(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				event, err := eventstore.NewContent(f.service.runDetailStore()).Event(t.Context(), stored)
+				event, err := eventstore.NewContent(f.service.RunDetailStore()).Event(t.Context(), stored)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -803,7 +803,7 @@ func TestNativeRetentionCommitsEachIssue(t *testing.T) {
 
 func appendRetentionReviewEvidence(t *testing.T, f changeFixture, reviews []tracker.ChangeReview) []eventstore.Evidence {
 	t.Helper()
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	rows := make([]eventstore.Evidence, 0, len(reviews))
 	for _, review := range reviews {
 		raw, err := json.Marshal(review)
@@ -845,7 +845,7 @@ func readRetentionReviewEvidence(t *testing.T, f changeFixture, version string) 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	var reviews []tracker.ChangeReview
 	for _, row := range rows {
 		if row.Kind != "review" {

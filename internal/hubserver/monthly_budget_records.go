@@ -12,6 +12,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
@@ -24,24 +25,24 @@ import (
 func (s *Service) updateMonthlyBudgetRecord(c echo.Context, scope hubscope.NativeScope, request monthlyBudgetRequest) error {
 	ctx := c.Request().Context()
 	if strings.TrimSpace(request.IdempotencyKey) == "" || len(request.IdempotencyKey) > 128 {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required"))
 	}
-	if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
-		return s.nativeAPIError(c, err)
+	if err := s.RecheckProjectRecordMutation(ctx, scope); err != nil {
+		return s.NativeAPIError(c, err)
 	}
 	hash, err := hubapi.CommandHash(request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	operation := "PUT " + c.Request().URL.EscapedPath()
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	readReceipt := func() (eventstore.Receipt, error) {
 		var receipt eventstore.Receipt
 		err := s.database.billingRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Writer) error {
 			if err := r.LockAccessOrganization(ctx); err != nil {
 				return err
 			}
-			if err := s.authorizeAccessScope(ctx, r, scope, true); err != nil {
+			if err := s.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
 				return err
 			}
 			var err error
@@ -52,44 +53,44 @@ func (s *Service) updateMonthlyBudgetRecord(c echo.Context, scope hubscope.Nativ
 	}
 	respond := func(receipt eventstore.Receipt) error {
 		if receipt.ResponseExpired || receipt.ResponseReplayUntilNs <= s.config.Clock().UnixNano() {
-			return s.nativeAPIError(c, receiptstore.ErrExpired)
+			return s.NativeAPIError(c, receiptstore.ErrExpired)
 		}
 		if receipt.RequestHash != hash {
-			return s.nativeAPIError(c, hubapi.NativeConflict(0))
+			return s.NativeAPIError(c, hubapi.NativeConflict(0))
 		}
 		raw, err := content.Receipt(ctx, receipt)
 		if err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		return c.JSONBlob(http.StatusOK, raw)
 	}
 	if receipt, err := readReceipt(); err == nil {
 		return respond(receipt)
 	} else if !errors.Is(err, corestore.ErrNotFound) {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if err := request.Policy.Validate(); err != nil {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid(err.Error()))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid(err.Error()))
 	}
 	if request.ExpectedRevision < 0 || request.ExpectedRevision == math.MaxInt64 {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Expected revision is invalid"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Expected revision is invalid"))
 	}
 	policy := request.Policy
 	policy.Mode = policy.EffectiveMode()
 	raw, err := json.Marshal(monthlyBudgetSettings{Revision: request.ExpectedRevision + 1, Policy: policy})
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	now := s.config.Clock().UTC().Truncate(time.Microsecond)
 	receipt, err := content.PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization, ActorID: scope.Credential.ID, Operation: operation, CommandKey: request.IdempotencyKey, RequestHash: hash, CreatedAt: now, ResponseReplayUntilNs: now.Add(receiptstore.ReplayRetention).UnixNano()}, raw)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	err = s.database.billingRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		if err := w.LockAccessOrganization(ctx); err != nil {
 			return err
 		}
-		if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
 		}
 		if previous, err := w.Receipt(ctx, scope.Credential.ID, operation, request.IdempotencyKey); err == nil {
@@ -169,13 +170,16 @@ func (s *Service) updateMonthlyBudgetRecord(c echo.Context, scope hubscope.Nativ
 		if committed, replayErr := readReceipt(); replayErr == nil {
 			return respond(committed)
 		} else if !errors.Is(replayErr, corestore.ErrNotFound) {
-			return s.nativeAPIError(c, replayErr)
+			return s.NativeAPIError(c, replayErr)
 		}
-		return s.nativeAPIError(c, hubapi.NativeConflict(0))
+		return s.NativeAPIError(c, hubapi.NativeConflict(0))
 	}
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
-	s.notifyNativeDispatch(ctx, scope, request)
+	s.notifications.notify(claimapi.DispatchNotificationKey(scope.Organization))
+	s.stopMonthlyBudgetTurns(ctx, scope.Organization)
+	s.stopMonthlyBudgetSpritePasses(ctx, scope.Organization)
+	s.resumeMonthlyBudgetWork(ctx, scope)
 	return respond(receipt)
 }

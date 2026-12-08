@@ -121,7 +121,7 @@ func TestWorkspaceHubDispatchesAQueuedRunToTheRunner(t *testing.T) {
 		if handed.Type != workspacesession.TypeExecRun || payload.RunID != good || payload.Command != "printf available" {
 			t.Fatalf("later queued command was not dispatched: frame=%+v payload=%+v", handed, payload)
 		}
-		if err := f.service.accessRead(t.Context(), f.project.OrganizationID, func(reader tenantstore.Reader) error {
+		if err := f.service.AccessRead(t.Context(), f.project.OrganizationID, func(reader tenantstore.Reader) error {
 			row, err := reader.(postgres.RelayActionReader).ActionRun(t.Context(), postgres.ActionRunInput{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, ID: bad})
 			if err == nil && (row.Status != "queued" || row.ClaimedBy != "") {
 				t.Fatalf("unreadable command was claimed: %+v", row)

@@ -101,6 +101,30 @@ func (r *LeaseCommandReader) WorkItemByID(ctx context.Context, project tracker.P
 	return row, err
 }
 
+func (r *LeaseCommandReader) LeaseStartRefusal(ctx context.Context, leaseID string) (leasestore.StartRefusalReceipt, error) {
+	reader, ok := r.Reader.(leasestore.StartRefusalReader)
+	if !ok {
+		return leasestore.StartRefusalReceipt{}, corestore.ErrNotFound
+	}
+	return reader.LeaseStartRefusal(ctx, leaseID)
+}
+
+func (r *LeaseCommandReader) ListWorkItemStartRefusals(ctx context.Context, project tracker.ProjectID, issueID int64, limit int) ([]leasestore.StartRefusalReceipt, error) {
+	reader, ok := r.Reader.(leasestore.StartRefusalReader)
+	if !ok {
+		return nil, nil
+	}
+	return reader.ListWorkItemStartRefusals(ctx, project, issueID, limit)
+}
+
+func (r *LeaseCommandReader) HasAttemptForLease(ctx context.Context, leaseID string) (bool, error) {
+	reader, ok := r.Reader.(leasestore.StartRefusalReader)
+	if !ok {
+		return false, hubapi.NativeRunEventStorageUnavailable()
+	}
+	return reader.HasAttemptForLease(ctx, leaseID)
+}
+
 func (r *LeaseCommandReader) RunnerForLease(ctx context.Context, id string) (runnerstore.Identity, error) {
 	if r.runner != nil && r.runnerLease == id {
 		return *r.runner, nil
@@ -319,10 +343,10 @@ func (s *Service) setLeaseProviderPhase(ctx context.Context, w tenantstore.Write
 	if !found {
 		active = providercapacity.Requirement{}
 	}
-	if active == requirement {
+	if active.Role == requirement.Role && active.Backend == requirement.Backend {
 		return nil
 	}
-	if active != phase.Expected {
+	if active.Role != phase.Expected.Role || active.Backend != phase.Expected.Backend {
 		return claimapi.ProviderWait("provider_phase_changed", "Current provider permit differs from the phase being retired")
 	}
 	if err := w.DropProviderReservation(ctx, id); err != nil || release {
@@ -356,6 +380,16 @@ func (s *Service) ReleaseNativeLeaseTenant(c echo.Context) error {
 	}
 	if request.CancelAttempt && request.Reason != "cancelled" || !slices.Contains([]string{"completed", "cancelled", "failed", "work_item_hydration_failed", "work_item_identity_missing", "released"}, request.Reason) {
 		return s.deps.NativeAPIError(c, hubapi.NativePublicInvalid("Release reason is invalid"))
+	}
+	if request.PreStartRefusal != nil {
+		if request.CancelAttempt || request.Reason != "released" {
+			return s.deps.NativeAPIError(c, hubapi.NativePublicInvalid("Pre-start refusal requires an ordinary release"))
+		}
+		normalized, err := tracker.NormalizeStartRefusal(*request.PreStartRefusal)
+		if err != nil {
+			return s.deps.NativeAPIError(c, hubapi.NativePublicInvalid(err.Error()))
+		}
+		request.PreStartRefusal = &normalized
 	}
 	scope := hubscope.NativeRequestScope(c)
 	leaseID := c.Param("lease")
@@ -393,6 +427,45 @@ func (s *Service) ReleaseNativeLeaseTenant(c echo.Context) error {
 		authority := hubrecords.NativeLeaseAuthority{Scope: scope, Lease: lease, Request: request, Operation: "release"}
 		if err := s.deps.NativeRunEvents.ValidateNativeLeaseMutation(ctx, reader, &authority); err != nil {
 			return err
+		}
+		if request.PreStartRefusal != nil {
+			if lease.ReleasedAt != nil {
+				return nil
+			}
+			if prepared.Attempt.ID != "" {
+				return leasestore.ErrAttemptConflict
+			}
+			refusalWriter, ok := w.(leasestore.StartRefusalWriter)
+			if !ok {
+				return hubapi.NativeRunEventStorageUnavailable()
+			}
+			hasAttempt, err := refusalWriter.HasAttemptForLease(ctx, lease.LeaseID)
+			if err != nil {
+				return err
+			}
+			if hasAttempt {
+				return leasestore.ErrAttemptConflict
+			}
+			refusedAt := request.PreStartRefusal.RefusedAt
+			if refusedAt.IsZero() {
+				refusedAt = s.deps.Clock().UTC()
+			}
+			receipt := leasestore.StartRefusalReceipt{
+				OrganizationID: scope.Organization,
+				ProjectID:      scope.Project,
+				LeaseID:        lease.LeaseID,
+				FencingToken:   lease.FencingToken,
+				IssueID:        lease.IssueID,
+				WorkItemID:     lockedItem.NativeID,
+				RunnerID:       scope.Credential.Runner.RunnerID,
+				Stage:          request.PreStartRefusal.Stage,
+				Signature:      request.PreStartRefusal.Signature,
+				RefusedAt:      refusedAt,
+				EvidenceID:     tracker.StartRefusalEvidenceID(scope.Organization, scope.Project, tracker.LeaseID(lease.LeaseID), tracker.FencingToken(lease.FencingToken)),
+			}
+			if _, _, err := refusalWriter.RecordLeaseStartRefusal(ctx, receipt); err != nil {
+				return err
+			}
 		}
 		if err := s.RecordPreparedLeaseCancellation(ctx, w, scope, lease, prepared); err != nil {
 			return err

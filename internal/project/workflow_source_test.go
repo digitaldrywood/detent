@@ -477,25 +477,19 @@ func TestGitRefWorkflowWatcherReloadsLocalOverlayLifecycle(t *testing.T) {
 		t.Fatalf("create Prompt = %q, want shared and local", created.Workflow.Prompt)
 	}
 
-	removeDeadline := time.NewTimer(5 * time.Second)
-	defer removeDeadline.Stop()
-	removeRetry := time.NewTicker(10 * time.Millisecond)
-	defer removeRetry.Stop()
-	for {
+	removeCtx, cancelRemove := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelRemove()
+	testenv.WaitUntil(t, removeCtx, func() error {
 		err := os.Remove(localPath)
 		if err == nil {
-			break
+			return nil
 		}
 		const windowsSharingViolation syscall.Errno = 32
 		if runtime.GOOS != "windows" || !errors.Is(err, windowsSharingViolation) {
 			t.Fatalf("Remove() error = %v", err)
 		}
-		select {
-		case <-removeDeadline.C:
-			t.Fatalf("Remove() still failing after retry deadline: %v", err)
-		case <-removeRetry.C:
-		}
-	}
+		return fmt.Errorf("Remove() still failing: %w", err)
+	})
 	deleted := readWorkflowSourceUpdate(t, updates)
 	if deleted.Err != nil {
 		t.Fatalf("delete update error = %v", deleted.Err)

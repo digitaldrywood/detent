@@ -50,7 +50,7 @@ func newArchiveRevisionFixture(t *testing.T, f nativeFixture, title string, coun
 	}
 	now := f.service.config.Clock().UTC().Truncate(time.Microsecond)
 	issue := tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: tracker.NativeWorkItemID(hubapi.NewID("wi")), Number: int(number), Revision: tracker.Revision(count + 1), Profile: "native"}, Title: title, State: "Todo", Actor: scope.Actor(), CreatedAt: now, UpdatedAt: now, LastActivityAt: now}
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	version, err := content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: count + 1}, historyTestJSON(t, issue))
 	if err != nil {
 		t.Fatal(err)
@@ -234,7 +234,7 @@ func TestNativeArchiveSectionFailures(t *testing.T) {
 				request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
 				c := echo.New().NewContext(request, response)
 				c.Set("native_scope", f.scope)
-				if err := f.service.nativeAPIError(c, err); err != nil {
+				if err := f.service.NativeAPIError(c, err); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -575,7 +575,7 @@ func TestOlderArchiveViews(t *testing.T) {
 		f := newChangeFixture(t, nil)
 		version := f.publish(t, "legacy-version", "")
 		review := tracker.ChangeReview{ID: "legacy-review", VersionID: version.ID, Decision: "commented", Body: "Historical review", CreatedAt: f.service.config.Clock()}
-		record, err := eventstore.NewContent(f.service.runDetailStore()).PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: f.project.OrganizationID, ChangeID: f.change.ID, Sequence: 1, VersionID: &version.ID, Kind: "review", SourceKey: &review.ID}, historyTestJSON(t, review))
+		record, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: f.project.OrganizationID, ChangeID: f.change.ID, Sequence: 1, VersionID: &version.ID, Kind: "review", SourceKey: &review.ID}, historyTestJSON(t, review))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -19,11 +19,23 @@ const ReferenceBatchSize = 256
 
 type ObjectLookup struct {
 	ID   string   `json:"id,omitempty"`
+	IDs  []string `json:"ids,omitempty"`
 	Key  string   `json:"key,omitempty"`
 	Keys []string `json:"keys,omitempty"`
 }
 
 func (q ObjectLookup) Valid(organization string) bool {
+	if q.IDs != nil {
+		if q.ID != "" || q.Key != "" || q.Keys != nil || len(q.IDs) == 0 || len(q.IDs) > ReferenceBatchSize {
+			return false
+		}
+		for _, id := range q.IDs {
+			if _, err := Key(organization, id); err != nil {
+				return false
+			}
+		}
+		return true
+	}
 	keys := q.Keys
 	if keys == nil {
 		if q.Key == "" {

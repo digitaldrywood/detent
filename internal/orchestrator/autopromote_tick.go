@@ -196,13 +196,6 @@ func (o *Orchestrator) autoPromoteHumanReviewIssues(
 			o.logAutoPromoteDecision(issue, decision, "")
 			continue
 		}
-		if decision.Reason == AutoPromoteReasonCINotGreen &&
-			o.retryTransientPullRequestChecks(ctx, state, issue, now, string(AutoPromoteReasonCINotGreen)) {
-			decision := autoPromoteDecision(AutoPromoteActionSkip, AutoPromoteReasonCINotGreen)
-			recordAutoPromoteSnapshotDecision(state, issueID, decision)
-			o.logAutoPromoteDecision(issue, decision, "")
-			continue
-		}
 		if autoPromoteDecisionNeedsWorkpadHydration(decision) {
 			issue, decision = o.hydrateAutoPromoteWorkpadDecision(ctx, issue, summary, cfg, now)
 			// Hydration re-evaluates the gate; a workpad that only now clears can

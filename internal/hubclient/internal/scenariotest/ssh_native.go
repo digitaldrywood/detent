@@ -11,7 +11,7 @@ import (
 
 // nativeSSHExecution uses the same bootstrap serialization and bidirectional
 // callbacks as a remote worker, with no access to central filesystem paths.
-func nativeSSHExecution(t *testing.T, ctx context.Context, execution runner.Execution, journalRoot string) (runner.Execution, func()) {
+func NativeSSHExecution(t *testing.T, ctx context.Context, execution runner.Execution, journalRoot string) (runner.Execution, func()) {
 	t.Helper()
 	left, right := net.Pipe()
 	request := runner.RunRequest{Execution: execution}

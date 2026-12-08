@@ -11,10 +11,10 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(testsupport.RunMain(m)) }
 func TestNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T) {
-	scenariotest.RunNativeReworkRecoversReviewedSourceAcrossMachines(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
+	runNativeReworkRecoversReviewedSourceAcrossMachines(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
 }
 func TestNativeSourceResumesWithoutPreviousRuntime(t *testing.T) {
-	scenariotest.RunNativeSourceResumesWithoutPreviousRuntime(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
+	runNativeSourceResumesWithoutPreviousRuntime(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
 }
 
 func TestRunnerRecoveredSource(t *testing.T) {

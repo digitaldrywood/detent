@@ -44,7 +44,7 @@ func newLocalHTTPService(t *testing.T, configure ...func(*Config)) *Service {
 	t.Cleanup(func() { projectRecordDatabases.Delete(service.database.postgres) })
 	organization := service.accessOrganization()
 	var identity accessstore.HubIdentity
-	if err := service.accessRead(t.Context(), organization, func(r tenantstore.Reader) error {
+	if err := service.AccessRead(t.Context(), organization, func(r tenantstore.Reader) error {
 		var err error
 		identity, err = r.HubIdentity(t.Context())
 		return err
@@ -130,7 +130,7 @@ func TestRestoredOrganizationHTTPRoutes(t *testing.T) {
 			service.config.SlackHTTPClient = &http.Client{Transport: spritesTestTransport(func(r *http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
 			})}
-			if err := service.scaleSpritePool(t.Context(), hubscope.NativeScope{Organization: service.accessOrganization()}, true); err != nil {
+			if err := service.projectSpriteOps().ScaleSpritePool(t.Context(), hubscope.NativeScope{Organization: service.accessOrganization()}, true); err != nil {
 				t.Fatalf("unconfigured controller authority: %v", err)
 			}
 			for _, test := range []struct{ method, path, body string }{
@@ -241,7 +241,7 @@ func TestLocalHubStoresRunDetailsInPostgres(t *testing.T) {
 	if err := admin.(*sql.DB).QueryRowContext(t.Context(), `SELECT count(*) FROM native_attempts a JOIN hub_detail_objects d ON d.organization_id=a.organization_id AND d.object_key IN (a.payload_object_key,a.checkpoint_object_key) WHERE a.organization_id=$1 AND a.id=$2`, f.project.OrganizationID, start.Data.AttemptID).Scan(&stored); err != nil || stored != 2 {
 		t.Fatalf("run detail objects in PostgreSQL=%d err=%v", stored, err)
 	}
-	abandoned, err := service.runDetailStore().StoreDetail(t.Context(), string(f.project.OrganizationID), []byte(`{"abandoned":true}`))
+	abandoned, err := service.RunDetailStore().StoreDetail(t.Context(), string(f.project.OrganizationID), []byte(`{"abandoned":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}

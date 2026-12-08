@@ -109,7 +109,7 @@ func (s *Service) prepareAttemptUsageHistory(ctx context.Context, scope hubscope
 	}
 	rows := make([]selected, 0, len(event.Data.Usage))
 	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
 			return err
 		}
 		for _, entry := range event.Data.Usage {
@@ -142,7 +142,7 @@ func (s *Service) prepareAttemptUsageHistory(ctx context.Context, scope hubscope
 	records := make([]billingstore.CostObservation, 0, len(rows))
 	for _, row := range rows {
 		ref := row.revision.Reference.ArchiveReference()
-		stored, err := attachment.ReadVerifiedDetail(ctx, s.runDetailStore(), string(scope.Organization), ref)
+		stored, err := attachment.ReadVerifiedDetail(ctx, s.RunDetailStore(), string(scope.Organization), ref)
 		if err != nil {
 			return nil, err
 		}
@@ -215,7 +215,7 @@ func (s *Service) UsageMaintenanceFeature() hubmaintenance.Feature {
 			if !ok {
 				return hubmaintenance.Outcome{}, hubapi.NativeRunEventStorageUnavailable()
 			}
-			next, count, err := owner.RefreshReportUsagePage(ctx, organization, hubmaintenance.LimitDetails(s.runDetailStore()), current.sourcesAfter, usageRefreshRows)
+			next, count, err := owner.RefreshReportUsagePage(ctx, organization, hubmaintenance.LimitDetails(s.RunDetailStore()), current.sourcesAfter, usageRefreshRows)
 			if err == nil {
 				current.sourcesAfter = next
 				if count == 0 {
@@ -284,7 +284,7 @@ func (s *Service) UsageMaintenanceFeature() hubmaintenance.Feature {
 }
 
 func (s *Service) replayNativeUsageEvent(ctx context.Context, event eventstore.Event) (bool, error) {
-	store := &nativeUsageEnvelopeStore{DetailStore: hubmaintenance.LimitDetails(s.runDetailStore())}
+	store := &nativeUsageEnvelopeStore{DetailStore: hubmaintenance.LimitDetails(s.RunDetailStore())}
 	value, err := eventstore.NewContent(store).Event(ctx, event)
 	if err != nil {
 		return false, err

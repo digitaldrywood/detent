@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/procstart"
 	"github.com/digitaldrywood/detent/internal/testenv"
@@ -32,15 +33,32 @@ func TestMain(m *testing.M) {
 func TestDetachedHookHelper(t *testing.T) { runDetachedHook(t) }
 
 func TestHookDaemonWorkspaceTeardown(t *testing.T) {
-	for _, mode := range []string{"remove", "failed removal hook", "failed creation quarantine", "fresh checkout quarantine"} {
+	for _, mode := range []string{
+		"remove",
+		"failed removal hook",
+		"failed creation quarantine",
+		"fresh checkout quarantine",
+		"stale empty directory",
+		"stale non-directory",
+		"missing workspace path",
+		"stale dirty worktree quarantine",
+		"stale clean worktree removal",
+		"retained worktree retry",
+		"cleanup after failed setup",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			daemon := detachedHook(t)
-			useDaemonCandidates(t, daemon)
+			retained := detachedHook(t)
+			useDaemonCandidates(t, daemon, retained)
+			source := gitfixture.SourceRepo(t)
 			hook := daemon.Command
 			if mode == "failed creation quarantine" {
 				hook += "; echo evidence > evidence; exit 19"
 			}
-			opts := workspace.LocalGitOptions{Root: t.TempDir(), SourceRoot: gitfixture.SourceRepo(t), AutoBranch: true, Hooks: workspace.Hooks{AfterCreate: hook}}
+			if mode == "cleanup after failed setup" {
+				hook += `; git worktree lock "$PWD" && exit 19`
+			}
+			opts := workspace.LocalGitOptions{Root: t.TempDir(), SourceRoot: source, AutoBranch: true, Hooks: workspace.Hooks{AfterCreate: hook}}
 			if mode == "failed removal hook" {
 				opts.Hooks.BeforeRemove = "exit 21"
 			}
@@ -57,9 +75,137 @@ func TestHookDaemonWorkspaceTeardown(t *testing.T) {
 				if !errors.As(err, &failure) || failure.ExitCode != 19 {
 					t.Fatalf("create error = %v", err)
 				}
-				entries, _ := filepath.Glob(filepath.Join(opts.Root, ".detent", "quarantine", "*", "evidence"))
-				if len(entries) != 1 || gitfixture.ReadFile(t, entries[0]) != "evidence\n" {
-					t.Fatalf("quarantine evidence %v after %v", entries, err)
+				if _, statErr := os.Stat(filepath.Join(opts.Root, "EXAMPLE-1")); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("failed workspace was not cleaned up: %v", statErr)
+				}
+			case "cleanup after failed setup":
+				var failure *workspace.HookError
+				if !errors.As(err, &failure) || failure.ExitCode != 19 || !strings.Contains(err.Error(), "cleanup failed workspace") {
+					t.Fatalf("locked failed workspace = %v", err)
+				}
+				if daemon.Alive(t) {
+					t.Fatal("detached service survived failed creation")
+				}
+				path := filepath.Join(opts.Root, "EXAMPLE-1")
+				gitfixture.Git(t, source, "worktree", "unlock", path)
+				issue.Terminal = true
+				issue.LandedHeadSHA = strings.TrimSpace(gitfixture.Git(t, path, "rev-parse", "HEAD"))
+				if _, err := backend.CleanupIssue(ctx, issue); err != nil {
+					t.Fatalf("cleanup after failed setup = %v", err)
+				}
+				opts.Hooks.AfterCreate = "echo ready > hook-ready"
+				reconfigured, err := workspace.ReconfigureBackend(backend, workspace.KindLocalGit, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fresh, err := reconfigured.Create(ctx, workspace.Issue{Identifier: "EXAMPLE-1"})
+				if err != nil {
+					t.Fatalf("retry after cleanup = %v", err)
+				}
+				if !fresh.Created || gitfixture.ReadFile(t, filepath.Join(fresh.Path, "hook-ready")) != "ready\n" {
+					t.Fatalf("retry did not recreate workspace: %+v", fresh)
+				}
+				return
+			case "retained worktree retry":
+				if err != nil || !daemon.Alive(t) {
+					t.Fatalf("service failed to start: %v", err)
+				}
+				retry, err := backend.Create(ctx, issue)
+				if err != nil {
+					t.Fatalf("retained retry create = %v", err)
+				}
+				if retry.Created || !daemon.Alive(t) {
+					t.Fatalf("retained retry created=%t alive=%t, want false and true", retry.Created, daemon.Alive(t))
+				}
+				daemon.Request(t)
+				issue.Terminal = true
+				issue.LandedHeadSHA = strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD"))
+				if _, err := backend.CleanupIssue(ctx, issue); err != nil {
+					t.Fatalf("cleanup retained worktree = %v", err)
+				}
+			case "stale empty directory", "stale non-directory", "missing workspace path", "stale dirty worktree quarantine", "stale clean worktree removal":
+				if err != nil || !daemon.Alive(t) {
+					t.Fatalf("service failed to start: %v", err)
+				}
+				opts.Hooks.AfterCreate = retained.Command
+				withRetained, err := workspace.ReconfigureBackend(backend, workspace.KindLocalGit, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				retainedIssue := workspace.Issue{Identifier: "EXAMPLE-2"}
+				retainedInfo, err := withRetained.Create(ctx, retainedIssue)
+				if err != nil || !retained.Alive(t) {
+					t.Fatalf("retained sibling service failed to start: %v", err)
+				}
+				retainedIssue.Terminal = true
+				retainedIssue.LandedHeadSHA = strings.TrimSpace(gitfixture.Git(t, retainedInfo.Path, "rev-parse", "HEAD"))
+				t.Cleanup(func() {
+					if _, err := backend.CleanupIssue(context.Background(), retainedIssue); err != nil {
+						t.Errorf("cleanup retained sibling: %v", err)
+					}
+				})
+				shellDir := info.Path
+				if mode == "stale empty directory" || mode == "stale non-directory" || mode == "missing workspace path" {
+					shellDir = opts.Root
+				}
+				shell := exec.Command("sh", "-c", `read -r reply && test "$reply" = alive`)
+				shell.Dir = shellDir
+				shell.Env = []string{"PATH=/usr/bin:/bin"}
+				input, err := shell.StdinPipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := shell.Start(); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					input.Close()
+					if shell.ProcessState == nil {
+						_ = shell.Wait()
+					}
+				})
+				switch mode {
+				case "stale empty directory":
+					if err := os.RemoveAll(info.Path); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.MkdirAll(info.Path, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				case "stale non-directory":
+					if err := os.RemoveAll(info.Path); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(info.Path, []byte("stale-file"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				case "missing workspace path":
+					if err := os.RemoveAll(info.Path); err != nil {
+						t.Fatal(err)
+					}
+				default:
+					gitfixture.Git(t, info.Path, "checkout", "-b", "stale-other")
+					if mode == "stale dirty worktree quarantine" {
+						if err := os.WriteFile(filepath.Join(info.Path, "evidence"), []byte("stale\n"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				opts.Hooks.AfterCreate = ""
+				next, err := workspace.ReconfigureBackend(backend, workspace.KindLocalGit, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := next.Create(ctx, issue); err != nil {
+					t.Fatalf("recover stale worktree = %v", err)
+				}
+				if !retained.Alive(t) {
+					t.Fatal("retained sibling service stopped during stale worktree recovery")
+				}
+				retained.Request(t)
+				_, writeErr := io.WriteString(input, "alive\n")
+				if err := errors.Join(writeErr, shell.Wait()); err != nil {
+					t.Fatalf("unrelated process in stale worktree: %v", err)
 				}
 			default:
 				if err != nil || !daemon.Alive(t) {
@@ -383,6 +529,18 @@ func TestManagedHookServiceLivesThroughWork(t *testing.T) {
 		{"hook process group", "TEST_HOOK_KEEP_GROUP=1 "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			pinRoot, err := workspace.PrepareExecutionScratchRoot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+				defer cancel()
+				if err := workspace.CleanupScratchVolumes(cleanup, pinRoot); err != nil {
+					t.Error(err)
+				}
+			})
 			daemon := detachedHook(t)
 			useDaemonCandidates(t, daemon)
 			cacheRoot := t.TempDir()
@@ -530,8 +688,11 @@ func TestLandingHookRetainsVerifiedService(t *testing.T) {
 					return err
 				})
 				_, retryErr = backend.Create(t.Context(), issue)
-				if retryErr == nil || !strings.Contains(retryErr.Error(), "workspace quarantined at") {
-					t.Fatalf("failed landing was not quarantined after process exit: %v", retryErr)
+				if retryErr == nil {
+					t.Fatal("expected retry to report prior failed setup before cleanup")
+				}
+				if _, statErr := os.Stat(filepath.Join(opts.Root, ".detent", "landing", head, "EXAMPLE-1")); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("failed landing workspace was not cleaned up after process exit: %v", statErr)
 				}
 				return
 			}
@@ -575,7 +736,7 @@ func TestFailedLandingHookCannotBeReusedBeforeQuarantine(t *testing.T) {
 	issue := workspace.Issue{Identifier: "EXAMPLE-1", Landing: &workspace.LandOptions{HeadSHA: head, Repository: repository}}
 	_, err = backend.Create(t.Context(), issue)
 	var hook *workspace.HookError
-	if !errors.As(err, &hook) || hook.ExitCode != 19 || !strings.Contains(err.Error(), "quarantine failed") {
+	if !errors.As(err, &hook) || hook.ExitCode != 19 || !strings.Contains(err.Error(), "cleanup failed workspace") {
 		t.Fatalf("locked failed workspace: %v", err)
 	}
 	if _, err := backend.Create(t.Context(), issue); !errors.Is(err, workspace.ErrWorkspacePreserved) {
@@ -590,8 +751,11 @@ func TestFailedLandingHookCannotBeReusedBeforeQuarantine(t *testing.T) {
 	}
 	path := filepath.Join(root, ".detent", "landing", head, "EXAMPLE-1")
 	gitfixture.Git(t, source, "worktree", "unlock", path)
-	if _, err := restarted.Create(t.Context(), issue); err == nil || !strings.Contains(err.Error(), "workspace quarantined at") {
-		t.Fatalf("retiring unlocked failed workspace: %v", err)
+	if _, err := restarted.Create(t.Context(), issue); err == nil {
+		t.Fatal("expected retiring unlocked failed workspace to return setup error")
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("unlocked failed workspace was not cleaned up: %v", statErr)
 	}
 	opts.Hooks.AfterCreate = "echo ready > hook-ready"
 	reconfigured, err := workspace.ReconfigureBackend(restarted, workspace.KindLocalGit, opts)

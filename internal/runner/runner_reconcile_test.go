@@ -1118,7 +1118,7 @@ func TestRunnerRunOrphanResumePreflightFailureFallsBackFresh(t *testing.T) {
 		t.Fatalf("SessionStart fallback metadata = %#v", sessionStore.started)
 	}
 	decision := request.Execution.(*testExecution).runtime.Recovery
-	if decision == nil || decision.Action != "fresh_checkout" || decision.Reason != "session_restart_required" {
+	if decision == nil || decision.Action != "fresh_checkout" || decision.Reason != "resume_unavailable: rollout file not found" {
 		t.Fatalf("Hub resume fallback decision = %+v", decision)
 	}
 }

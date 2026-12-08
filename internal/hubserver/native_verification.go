@@ -19,11 +19,11 @@ const nativeVerificationReopenState = "Todo"
 func (s *Service) verifyNativeIssue(c echo.Context) error {
 	var request tracker.VerifyFix
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	result, err := s.verifyNativeIssueCommand(c.Request().Context(), hubscope.NativeRequestScope(c), c.Param("item"), request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSONBlob(http.StatusOK, result)
 }

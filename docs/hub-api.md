@@ -313,7 +313,10 @@ Hosted organizations expose `GET` and `PUT`
 There is one pool for all current and future projects; writes require owner/admin authority and the current
 `revision` (zero for initial configuration). Settings are `min_runners` (default
 zero), `max_runners` (default zero, disabled; at least the floor), `idle_seconds` (default
-300; range 30–86400), and `bootstrap`. Enabling requires nonempty customer
+300; range 30–86400), `bootstrap`, and optional `template_sprite` and `source_checkpoint_id`
+for Sprites 2 checkpoint forking (`source_checkpoint_id` requires `template_sprite`;
+omitting them on updates preserves saved values, and setting `template_sprite` to `""`
+clears both and restores from-scratch provisioning). Enabling requires nonempty customer
 bootstrap steps, hosted configuration and the organization secret store.
 The response includes current settings, every active member and the most recent
 20 deleted members, with lifecycle state, ordinary runner ID and last safe
@@ -830,7 +833,12 @@ Project overrides use `GET`/`PUT`
 `get_project_model_selection` / `update_project_model_selection`.
 Partial project settings override the organization default; a null project
 `selection` restores inheritance. Runners receive the effective selection from
-the Hub.
+the Hub. Each stage entry under `stages` (`plan`, `code`, `rework`, `review`,
+`merge`, `validator`, `routine`, `security_audit`) accepts an optional `backend`
+alongside `model` and `effort`, allowing separate work and review backends;
+setting a non-blank `backend` or `model` on `stages.review` also enables the
+runner's in-session `request_review` tool automatically (see
+[cross-model work and review](cross-model-review.md)).
 
 With no settings configured, every organization, including on a self-hosted
 Hub, uses the seeded Codex selection: Sol (`gpt-6.1-sol`) at `high` for normal

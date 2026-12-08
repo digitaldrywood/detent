@@ -79,7 +79,7 @@ func (s *Service) planProjectRecordSettings(ctx context.Context, record projects
 		if err != nil {
 			return record, err
 		}
-		ref, err := eventstore.NewContent(s.runDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: record.Core.OrganizationID}, raw)
+		ref, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: record.Core.OrganizationID}, raw)
 		if err != nil {
 			return record, err
 		}
@@ -139,7 +139,7 @@ func (s *Service) projectRecordModel(ctx context.Context, settings projectstore.
 	var override workflowconfig.ModelSelection
 	if settings.ModelKey != "" {
 		v := settings
-		raw, err := eventstore.NewContent(s.runDetailStore()).Receipt(ctx, eventstore.Receipt{OrganizationID: settings.OrganizationID, PayloadObjectKey: v.ModelKey, PayloadSHA256: v.ModelSHA256, PayloadBytes: v.ModelBytes, PayloadContentBytes: v.ModelContentBytes})
+		raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, eventstore.Receipt{OrganizationID: settings.OrganizationID, PayloadObjectKey: v.ModelKey, PayloadSHA256: v.ModelSHA256, PayloadBytes: v.ModelBytes, PayloadContentBytes: v.ModelContentBytes})
 		if err != nil {
 			return result, err
 		}
@@ -174,7 +174,7 @@ func (s *Service) planProjectRecordModel(ctx context.Context, record projectstor
 		if err != nil {
 			return record, nil, err
 		}
-		ref, err := eventstore.NewContent(s.runDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: record.Core.OrganizationID}, raw)
+		ref, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: record.Core.OrganizationID}, raw)
 		if err != nil {
 			return record, nil, err
 		}
@@ -186,37 +186,37 @@ func (s *Service) planProjectRecordModel(ctx context.Context, record projectstor
 func (s *Service) projectRecordSlugSettings(c echo.Context, scope hubscope.NativeScope) error {
 	ctx := c.Request().Context()
 	if err := s.authorizeProjectRecord(ctx, scope, false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	current, err := readProject(ctx, s.config.TenantRepository, scope, tenantstore.Reader.ProjectVersion)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if c.Request().Method == http.MethodGet {
 		return c.JSON(http.StatusOK, map[string]string{"slug": current.Slug})
 	}
 	if scope.Credential.HostedRole != "owner" && scope.Credential.HostedRole != "admin" {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	var input struct {
 		Slug         string `json:"slug"`
 		ExpectedSlug string `json:"expected_slug"`
 	}
 	if err := hubapi.DecodeAPIJSON(c, &input); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := readableurl.Validate(input.Slug); err != nil {
-		return s.nativeAPIError(c, hubapi.NativeInvalid(err.Error()))
+		return s.NativeAPIError(c, hubapi.NativeInvalid(err.Error()))
 	}
 	scope.RequireHostedAdmin = true
 	authority, err := s.beginProjectRecordAuthority(ctx, scope)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	defer s.releaseProjectRecordAuthority(ctx, authority)
 	err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		if s.config.AccessRepository != nil {
-			if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+			if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 				return err
 			}
 		}
@@ -224,13 +224,13 @@ func (s *Service) projectRecordSlugSettings(c echo.Context, scope hubscope.Nativ
 	})
 	err = errors.Join(err, authority.Rollback())
 	if errors.Is(err, corestore.ErrRevisionConflict) {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("The slug changed; reload and try again"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("The slug changed; reload and try again"))
 	}
 	if errors.Is(err, corestore.ErrUniqueViolation) {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("This slug is already reserved"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("This slug is already reserved"))
 	}
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.ProjectRecordError(err))
+		return s.NativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
 	return c.JSON(http.StatusOK, map[string]string{"slug": input.Slug})
 }

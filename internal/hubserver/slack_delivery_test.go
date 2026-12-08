@@ -91,7 +91,7 @@ func TestSlackSettingsPrivacyAndAccess(t *testing.T) {
 		t.Fatal("logs leaked webhook")
 	}
 	var rows []accessstore.Secret
-	err := f.service.accessRead(t.Context(), f.service.accessOrganization(), func(r tenantstore.Reader) error {
+	err := f.service.AccessRead(t.Context(), f.service.accessOrganization(), func(r tenantstore.Reader) error {
 		secrets, err := r.AccessSecrets(t.Context(), "", "", 10)
 		for _, secret := range secrets {
 			if secret.Kind == slackWebhookSecret {
@@ -268,7 +268,7 @@ func TestSlackSettingsPrivacyAndAccess(t *testing.T) {
 	f.api(t, "owner", http.MethodPost, base+"/test", nil, http.StatusUnprocessableEntity)
 	f.api(t, "owner", http.MethodPut, base, map[string]any{"webhook": ""}, http.StatusOK)
 	f.api(t, "owner", http.MethodPost, base+"/test", nil, http.StatusUnprocessableEntity)
-	if err := f.service.accessRead(t.Context(), org, func(r tenantstore.Reader) error {
+	if err := f.service.AccessRead(t.Context(), org, func(r tenantstore.Reader) error {
 		_, err := r.AccessSecret(t.Context(), "", slackWebhookSecret)
 		if !errors.Is(err, corestore.ErrNotFound) {
 			t.Fatalf("removed secret read=%v", err)
@@ -390,7 +390,7 @@ func TestSlackSecretRotation(t *testing.T) {
 	readSecrets := func(s *Service) []accessstore.Secret {
 		t.Helper()
 		var rows []accessstore.Secret
-		if err := s.accessRead(t.Context(), org, func(r tenantstore.Reader) error {
+		if err := s.AccessRead(t.Context(), org, func(r tenantstore.Reader) error {
 			secrets, err := r.AccessSecrets(t.Context(), "", "", 10)
 			for _, secret := range secrets {
 				if secret.Kind == slackWebhookSecret {

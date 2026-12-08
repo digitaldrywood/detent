@@ -43,9 +43,9 @@ func (e hubProjectExecutor) modelSelectionScope(ctx context.Context, name, proje
 		return scope, operatortool.ErrAccessDenied
 	}
 	if write {
-		return scope, e.service.recheckProjectRecordMutation(ctx, scope)
+		return scope, e.service.RecheckProjectRecordMutation(ctx, scope)
 	}
-	return scope, e.service.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error { return e.service.authorizeAccessScope(ctx, r, scope, false) })
+	return scope, e.service.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error { return e.service.AuthorizeAccessScope(ctx, r, scope, false) })
 }
 
 func (e hubProjectExecutor) readModelSelection(ctx context.Context, call operatortool.Call) (operatortool.Result, error) {
@@ -61,7 +61,7 @@ func (e hubProjectExecutor) readModelSelection(ctx context.Context, call operato
 	if scope.Project == "" {
 		selection, err = e.service.readOrganizationModels(ctx, scope.Organization)
 	} else {
-		record, readErr := e.service.readProjectMetadata(ctx, scope)
+		record, readErr := e.service.ReadProjectMetadata(ctx, scope)
 		if readErr != nil {
 			return operatortool.Result{}, projectToolError(readErr)
 		}

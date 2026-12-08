@@ -306,7 +306,21 @@ func (s *Service) oauthConsent(c echo.Context) error {
 	for _, choice := range choices {
 		data.Organizations = append(data.Organizations, templates.HostedOrganizationChoice{ID: choice.ID, Name: choice.Name})
 	}
+	if redirectOrigin, ok := oauthRedirectOrigin(r.Redirect); ok {
+		c.Response().Header().Set("Content-Security-Policy", contentSecurity+" "+redirectOrigin)
+	}
 	return s.render(c, http.StatusOK, data)
+}
+
+func oauthRedirectOrigin(raw string) (string, bool) {
+	if !validOAuthRedirect(raw) {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" || strings.ContainsAny(u.Host, " \t\r\n;,") {
+		return "", false
+	}
+	return u.Scheme + "://" + u.Host, true
 }
 
 func (s *Service) oauthApprove(c echo.Context) (resultErr error) {

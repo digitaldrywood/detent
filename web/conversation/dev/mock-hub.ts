@@ -642,6 +642,84 @@ function intensity(index: number, count: number, hourly: boolean, startMs: numbe
  * per-model token counts, so the hero total, the provider rows, the chart, the
  * totals grid and both breakdowns are guaranteed to agree.
  */
+export function mockSpriteSpendReport(project?: string | null): Record<string, unknown> {
+  const now = new Date();
+  now.setUTCMinutes(0, 0, 0);
+  const hourEnd = new Date(now.getTime() + 3_600_000);
+  const todayEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+  const dayOffset = (now.getUTCDay() + 6) % 7;
+  const weekEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - dayOffset + 7));
+  const isProject = Boolean(project && project !== "all");
+  const scale = isProject ? 0.62 : 1;
+
+  const makeBuckets = (count: number, stepMs: number, end: Date, baseMicros: number) => {
+    const start = new Date(end.getTime() - count * stepMs);
+    return Array.from({ length: count }, (_, idx) => {
+      const from = new Date(start.getTime() + idx * stepMs);
+      const to = new Date(from.getTime() + stepMs);
+      const factor = 0.75 + ((idx * 37) % 10) * 0.06;
+      const known = Math.round(baseMicros * factor * scale);
+      const billed = Math.round(known * 0.75);
+      const estimated = known - billed;
+      return {
+        from: from.toISOString(),
+        to: to.toISOString(),
+        known_micros: known,
+        estimated_micros: estimated,
+        billed_micros: billed,
+        unknown_observations: 0,
+        stale_observations: 0,
+      };
+    });
+  };
+
+  const makeWindow = (window: string, granularity: string, count: number, stepMs: number, end: Date, baseMicros: number, coverage = "complete") => {
+    const buckets = makeBuckets(count, stepMs, end, baseMicros);
+    const known = buckets.reduce((sum, b) => sum + b.known_micros, 0);
+    const billed = buckets.reduce((sum, b) => sum + b.billed_micros, 0);
+    const estimated = known - billed;
+    const byProject = isProject
+      ? [{ project_id: project!, known_micros: known, estimated_micros: estimated, billed_micros: billed, unknown_observations: 0, stale_observations: 0 }]
+      : [
+          { project_id: "proj_alpha", known_micros: Math.round(known * 0.62), estimated_micros: Math.round(estimated * 0.62), billed_micros: Math.round(billed * 0.62), unknown_observations: 0, stale_observations: 0 },
+          { project_id: "proj_beta", known_micros: known - Math.round(known * 0.62), estimated_micros: estimated - Math.round(estimated * 0.62), billed_micros: billed - Math.round(billed * 0.62), unknown_observations: 0, stale_observations: 0 },
+        ];
+    return {
+      window,
+      granularity,
+      period: { from: buckets[0]!.from, to: buckets[buckets.length - 1]!.to },
+      currency: "USD",
+      coverage,
+      unavailable: coverage === "partial" ? ["sprite_coverage_gaps"] : [],
+      has_data: true,
+      known_micros: known,
+      estimated_micros: estimated,
+      billed_micros: billed,
+      unknown_observations: 0,
+      stale_observations: 0,
+      source_count: count * 2,
+      gap_count: coverage === "partial" ? 1 : 0,
+      by_project: byProject,
+      buckets,
+    };
+  };
+
+  return {
+    organization_id: "org_mock",
+    scope: isProject ? "project" : "organization",
+    ...(isProject ? { project_id: project } : {}),
+    timezone: "UTC",
+    generated_at: new Date().toISOString(),
+    configured_sprites: 3,
+    windows: [
+      makeWindow("24h", "hour", 24, 3_600_000, hourEnd, 420_000, "complete"),
+      makeWindow("7d", "day", 7, 86_400_000, todayEnd, 8_400_000, "partial"),
+      makeWindow("30d", "day", 30, 86_400_000, todayEnd, 7_600_000, "complete"),
+      makeWindow("12w", "week", 12, 7 * 86_400_000, weekEnd, 49_000_000, "complete"),
+    ],
+  };
+}
+
 export function usageReport(range: UsageRangeKey): Record<string, unknown> {
   const { buckets, step, hourly } = USAGE_RANGES[range];
   const endMs = hourly
@@ -2723,6 +2801,10 @@ export function startMockHub(options: MockHubOptions = {}): Promise<MockHub> {
       json(response, 200, structuredClone(reportOptionsFixture));
       return true;
     }
+    if (segments[0] === "reports" && segments[1] === "sprite-spend" && segments.length === 2 && method === "GET") {
+      json(response, 200, mockSpriteSpendReport(url.searchParams.get("project")));
+      return true;
+    }
     if (segments[0] === "reports" && segments.length === 1 && method === "GET") {
       const report = structuredClone(reportsFixture);
       report.analytics.project_id = url.searchParams.get("project") ?? "proj_alpha";
@@ -2738,7 +2820,7 @@ export function startMockHub(options: MockHubOptions = {}): Promise<MockHub> {
         invalidRequest(response, "range must be one of 24h, 7d, 30d, 90d.");
         return true;
       }
-      json(response, 200, account.usage ? usageReport(range) : emptyUsageReport());
+      json(response, 200, account.usage ? { ...usageReport(range), sprite_spend: mockSpriteSpendReport(url.searchParams.get("project")) } : emptyUsageReport());
       return true;
     }
 

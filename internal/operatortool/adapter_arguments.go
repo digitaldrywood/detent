@@ -121,6 +121,12 @@ type MonthlyUsageArguments struct {
 	Scope     string `json:"scope,omitempty"`
 }
 
+type SpriteUsageCostsArguments struct {
+	ProjectID string `json:"project_id,omitempty"`
+	Scope     string `json:"scope,omitempty"`
+	Window    string `json:"window,omitempty"`
+}
+
 type UsageArguments struct {
 	ProjectID string `json:"project_id"`
 	By        string `json:"by"`

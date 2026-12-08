@@ -276,7 +276,7 @@ func TestHostedProjectWorkflowConfiguration(t *testing.T) {
 			t.Fatal(err)
 		}
 		api(t, "owner", http.MethodPut, base+"/onboarding/policy", policy.Change{ExpectedID: approved.Policy.ID, Policy: approved.Policy}, http.StatusConflict)
-		claimPolicy, claimErr := f.service.readTenantProjectPolicy(t.Context(), created.OrganizationID, created.ID)
+		claimPolicy, claimErr := f.service.ReadTenantProjectPolicy(t.Context(), created.OrganizationID, created.ID)
 		if claimErr == nil {
 			claimErr = claimPolicy.Policy.Requirements.Match("", "machine_stale", nil)
 		}
@@ -320,7 +320,7 @@ func TestHostedProjectWorkflowConfiguration(t *testing.T) {
 				}
 				return usage, receipts
 			}
-			original := f.service.runDetailStore()
+			original := f.service.RunDetailStore()
 			interleave := &workflowEditInterleave{DetailStore: original, key: currentProject.Settings.WorkflowKey}
 			interleave.edit = func() {
 				api(t, "owner", http.MethodPut, base+"/onboarding/integration", map[string]any{"idempotency_key": "concurrent-markdown", "expected_revision": fmt.Sprint(integrationBefore.Revision), "intake": "disabled", "projection": "disabled", "workflow_markdown": edited}, http.StatusOK)

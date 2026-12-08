@@ -93,7 +93,7 @@ func TestHostedAuditSecurityEvents(t *testing.T) {
 				if audit.Mutation == nil {
 					t.Fatal("mutation audit has no archived metadata")
 				}
-				raw, err := f.service.runDetailStore().ReadDetail(t.Context(), string(audit.OrganizationID), *audit.Mutation)
+				raw, err := f.service.RunDetailStore().ReadDetail(t.Context(), string(audit.OrganizationID), *audit.Mutation)
 				if err != nil {
 					t.Fatal(err)
 				}

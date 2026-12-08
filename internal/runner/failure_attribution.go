@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
@@ -117,21 +118,15 @@ func (r *Runner) attributeFailure(ctx context.Context, req RunRequest, err error
 	evidence := r.collectFailureEvidence(ctx, req, err).Public()
 	decision := tracker.FailureAttribution{Evidence: evidence, Outcome: "unknown", Reason: "failure decision backend unavailable"}
 	workflow, runtime, _, _ := r.runtimeSnapshot()
-	role := req.executionRole()
-	selection, backend, config, selectErr := runtime.selectRequestBackend(req, runworkspace.SelectorContext(req.SelectorContext, workflow), runtime.effectiveRunRole(role))
+	role, selection, backend, config, selectErr := agentselect.SelectReadOnlyBackend(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), req.executionRole())
 	target, known := req.workspaceTarget(ctx, r.projectID)
 	if selectErr == nil && known {
 		ctx = workspace.WithAttemptWorkspace(ctx, target.AttemptWorkspace)
-		modelProvider, tier, effort := agentTurnIdentityOptions(config)
-		request := AgentTurnRequest{Model: effectiveModel("", selection.Model, runtime.defaultModelForRole(role)), ModelProvider: modelProvider, ServiceTier: tier, ReasoningEffort: effort, MaxDuration: progresscheck.MaxDuration, MaxRSSBytes: r.maxAgentRSSBytes, RSSPollInterval: r.rssPollInterval, processRSS: r.processRSS}
+		modelProvider, tier, effort := agentselect.AgentTurnIdentityOptions(config)
+		request := AgentTurnRequest{Model: agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, role, selection)), ModelProvider: modelProvider, ServiceTier: tier, ReasoningEffort: effort, MaxDuration: progresscheck.MaxDuration, MaxRSSBytes: r.maxAgentRSSBytes, RSSPollInterval: r.rssPollInterval, processRSS: r.processRSS}
 		if reserved, ok := req.Execution.(ProviderCapacityExecution); ok {
-			if reservation := reserved.ProviderCapacity(); reservation != nil {
-				if reservation.Backend != selection.BackendID || reservation.Role != role {
-					return &attributedFailure{err: err, decision: decision}
-				}
-				if reservation.Model != "provider_default" {
-					request.Model = reservation.Model
-				}
+			if reservation := reserved.ProviderCapacity(); reservation != nil && reservation.Backend == selection.BackendID && reservation.Role == role && reservation.Model != "provider_default" {
+				request.Model = reservation.Model
 			}
 		}
 		checkCtx, cancel := context.WithTimeout(ctx, progresscheck.MaxDuration)
@@ -195,9 +190,12 @@ func (r *Runner) collectFailureEvidence(ctx context.Context, req RunRequest, err
 func certainFailureDecision(err error) *tracker.FailureAttribution {
 	var cancellation *CancellationCause
 	var configuration *IssueConfigurationError
+	var ownership *providerLaunchOwnershipError
 	switch {
 	case errors.Is(err, ErrExecutionAuthorityUnavailable):
 		return &tracker.FailureAttribution{Outcome: "instance", Reason: "execution authority unavailable"}
+	case errors.As(err, &ownership):
+		return &tracker.FailureAttribution{Outcome: "instance", Reason: "worker process ownership write failed"}
 	case errors.Is(err, ErrNativeRecoveryRequired):
 		return &tracker.FailureAttribution{Outcome: "instance", Reason: "source recovery requires verified execution state"}
 	case errors.As(err, &cancellation), errors.Is(err, ErrSessionMemoryCeilingExceeded), errors.Is(err, ErrSessionDurationExceeded), errors.Is(err, ErrTurnDurationExceeded), errors.Is(err, ErrMergeWorkerStartupTimeout), errors.Is(err, ErrMergeWorkerDurationExceeded):

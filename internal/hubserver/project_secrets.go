@@ -33,12 +33,12 @@ func secretAAD(organization, project, kind string) []byte {
 }
 
 func (s *Service) registerProjectSecretRoutes(e *echo.Echo) {
-	read := s.requireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeAdmin)
+	read := s.RequireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeAdmin)
 	manage := func(next echo.HandlerFunc) echo.HandlerFunc {
 		return read(func(c echo.Context) error {
 			scope := hubscope.NativeRequestScope(c)
 			if !hubscope.CanManageProjectSecrets(scope.Credential) {
-				return s.refusedAPIError(c, http.StatusForbidden, "forbidden", "Changing provider secrets requires owner or admin access", hubapi.APIErrorResponse{Code: "forbidden", Message: "Changing provider secrets requires owner or admin access"})
+				return s.RefusedAPIError(c, http.StatusForbidden, "forbidden", "Changing provider secrets requires owner or admin access", hubapi.APIErrorResponse{Code: "forbidden", Message: "Changing provider secrets requires owner or admin access"})
 			}
 			scope.RequireHostedAdmin = true
 			c.Set("native_scope", scope)
@@ -52,11 +52,11 @@ func (s *Service) registerProjectSecretRoutes(e *echo.Echo) {
 
 func (s *Service) projectSecretMetadata(c echo.Context) error {
 	if c.Param("kind") != flySpritesToken {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	status, err := s.readAccessSecretStatus(c.Request().Context(), hubscope.NativeRequestScope(c))
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, status)
 }
@@ -71,7 +71,7 @@ func secretActor(scope hubscope.NativeScope) string {
 	return scope.Credential.ID
 }
 
-func (s *Service) auditSecretUse(ctx context.Context, scope hubscope.NativeScope, version int) error {
+func (s *Service) AuditSecretUse(ctx context.Context, scope hubscope.NativeScope, version int) error {
 	return s.accessWrite(ctx, scope.Organization, func(w tenantstore.Writer) error {
 		return w.RecordAccessSecretAudit(ctx, s.accessSecretAudit(scope, "use", version))
 	})
@@ -79,7 +79,7 @@ func (s *Service) auditSecretUse(ctx context.Context, scope hubscope.NativeScope
 
 func (s *Service) setProjectSecret(c echo.Context) error {
 	if c.Param("kind") != flySpritesToken {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	var request struct {
 		hostedIdempotent
@@ -93,7 +93,7 @@ func (s *Service) setProjectSecret(c echo.Context) error {
 	request.Token = ""
 	defer clear(token)
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if s.config.SecretKeys == nil {
 		return s.hostedJSONError(c, http.StatusServiceUnavailable, "The Hub operator must configure a secret master key")
@@ -104,15 +104,15 @@ func (s *Service) setProjectSecret(c echo.Context) error {
 
 func (s *Service) removeProjectSecret(c echo.Context) error {
 	if c.Param("kind") != flySpritesToken {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	if err := s.removeAccessProjectSecret(c.Request().Context(), hubscope.NativeRequestScope(c)); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, projectSecretStatus{Kind: flySpritesToken})
 }
 
-func resolveSpritesSecret(ctx context.Context, db hubapi.NativeQueryer, scope hubscope.NativeScope) (hubscope.NativeScope, string, hubsecrets.Envelope, error) {
+func ResolveSpritesSecret(ctx context.Context, db hubapi.NativeQueryer, scope hubscope.NativeScope) (hubscope.NativeScope, string, hubsecrets.Envelope, error) {
 	var envelope hubsecrets.Envelope
 	var slug string
 	var source tracker.ProjectID
@@ -130,7 +130,7 @@ func (s *Service) organizationSpritesScope(next echo.HandlerFunc) echo.HandlerFu
 			return s.hostedAPIError(c, err)
 		}
 		if c.Request().Method != http.MethodGet && !hubscope.CanManageProjectSecrets(scope.Credential) {
-			return s.nativeAPIError(c, &hubapi.NativeError{Code: "forbidden", Message: "Changing Sprites settings requires owner or admin access", Status: http.StatusForbidden, PublicMessage: true})
+			return s.NativeAPIError(c, &hubapi.NativeError{Code: "forbidden", Message: "Changing Sprites settings requires owner or admin access", Status: http.StatusForbidden, PublicMessage: true})
 		}
 		c.Set("native_scope", scope)
 		return next(c)

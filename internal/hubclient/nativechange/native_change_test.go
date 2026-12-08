@@ -23,7 +23,6 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/coordination"
 	"github.com/digitaldrywood/detent/internal/entryauthority"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/scenariotest"
@@ -1424,13 +1423,13 @@ func TestRunnerHumanActionHoldReachesHub(t *testing.T) {
 type memoryLaneLedger struct{ mu sync.Mutex }
 
 func (l *memoryLaneLedger) LaneWriteLock() sync.Locker { return &l.mu }
-func (l *memoryLaneLedger) PrepareLaneWrite(_ context.Context, _ string, write coordination.LaneWrite) (coordination.LaneWrite, error) {
+func (l *memoryLaneLedger) PrepareLaneWrite(_ context.Context, _ string, write store.LaneWrite) (store.LaneWrite, error) {
 	write.InstanceIdentity, write.FenceToken = "test", 1
 	return write, nil
 }
 func (l *memoryLaneLedger) ResolveLaneWrite(context.Context, uint64, string) error { return nil }
-func (l *memoryLaneLedger) LatestLaneWrite(context.Context, store.IssueIdentity) (coordination.LaneWrite, string, error) {
-	return coordination.LaneWrite{}, "", store.ErrNotFound
+func (l *memoryLaneLedger) LatestLaneWrite(context.Context, store.IssueIdentity) (store.LaneWrite, string, error) {
+	return store.LaneWrite{}, "", store.ErrNotFound
 }
 func (l *memoryLaneLedger) LaneObservation(context.Context, store.IssueIdentity) (store.LaneObservation, error) {
 	return store.LaneObservation{}, store.ErrNotFound

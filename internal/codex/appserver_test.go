@@ -625,7 +625,7 @@ func TestAppServerAccountReadsResolvedAuthentication(t *testing.T) {
 		{
 			name:             "flat ChatGPT plan is subscription based",
 			response:         `{"account":{"type":"chatgpt","email":"operator@example.com","planType":"pro"},"requiresOpenaiAuth":true}`,
-			want:             Account{Type: "chatgpt", PlanType: "pro", RequiresOpenAIAuth: true},
+			want:             Account{Type: "chatgpt", PlanType: "pro", Email: "operator@example.com", RequiresOpenAIAuth: true},
 			wantSubscription: true,
 		},
 		{
@@ -636,7 +636,7 @@ func TestAppServerAccountReadsResolvedAuthentication(t *testing.T) {
 		{
 			name:     "usage based ChatGPT plan is metered",
 			response: `{"account":{"type":"chatgpt","email":"operator@example.com","planType":"self_serve_business_usage_based"},"requiresOpenaiAuth":true}`,
-			want:     Account{Type: "chatgpt", PlanType: "self_serve_business_usage_based", RequiresOpenAIAuth: true},
+			want:     Account{Type: "chatgpt", PlanType: "self_serve_business_usage_based", Email: "operator@example.com", RequiresOpenAIAuth: true},
 		},
 	}
 
@@ -697,7 +697,7 @@ func TestAppServerReadsCapacityWithoutStartingTurn(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			account := tt.account
 			if account == "" {
-				account = `{"account":{"type":"chatgpt","planType":"pro"},"requiresOpenaiAuth":true}`
+				account = `{"account":{"type":"chatgpt","email":"operator@example.com","planType":"pro"},"requiresOpenaiAuth":true}`
 			}
 			responses := []Message{
 				responseMessage(t, initializeRequestID, `{}`),
@@ -720,6 +720,15 @@ func TestAppServerReadsCapacityWithoutStartingTurn(t *testing.T) {
 			}
 			if observation.AccountID != tt.accountID {
 				t.Fatalf("account ID = %q, want %q", observation.AccountID, tt.accountID)
+			}
+			wantLabel := "operator@example.com"
+			wantBilling := "subscription"
+			if tt.account != "" {
+				wantLabel = ""
+				wantBilling = "api_key"
+			}
+			if observation.AccountLabel != wantLabel || observation.Billing != wantBilling {
+				t.Fatalf("account label/billing = (%q, %q), want (%q, %q)", observation.AccountLabel, observation.Billing, wantLabel, wantBilling)
 			}
 			if (err != nil) != tt.failed || observation.Status.Available != tt.available || observation.Status.Exhausted != tt.exhausted {
 				t.Fatalf("ReadCapacity() = %#v, %v", observation, err)

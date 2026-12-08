@@ -75,7 +75,7 @@ ORDER BY selected.runner_id,selected.backend,selected.position`, tx.Organization
 }
 
 func RunnerProviderReports(ctx context.Context, tx pgcore.Transaction, runnerID string) ([]providercapacity.Report, error) {
-	rows, err := tx.DB.Query(ctx, `SELECT backend,provider,account_alias,shared_account_alias,billing,max_concurrent,availability,observed_at,reset_at FROM runner_provider_reports WHERE organization_id=$1 AND runner_id=$2 ORDER BY backend`, tx.Organization, runnerID)
+	rows, err := tx.DB.Query(ctx, `SELECT backend,provider,account_alias,account_label,shared_account_alias,billing,max_concurrent,availability,observed_at,reset_at FROM runner_provider_reports WHERE organization_id=$1 AND runner_id=$2 ORDER BY backend`, tx.Organization, runnerID)
 	if err != nil {
 		return nil, pgcore.MapError(ctx, err)
 	}
@@ -85,7 +85,7 @@ func RunnerProviderReports(ctx context.Context, tx pgcore.Transaction, runnerID 
 	for rows.Next() {
 		var report providercapacity.Report
 		var resetAt pgtype.Timestamptz
-		if err := rows.Scan(&report.Backend, &report.Provider, &report.AccountAlias, &report.SharedAccountAlias, &report.Billing, &report.MaxConcurrent, &report.Availability, &report.ObservedAt, &resetAt); err != nil {
+		if err := rows.Scan(&report.Backend, &report.Provider, &report.AccountAlias, &report.AccountLabel, &report.SharedAccountAlias, &report.Billing, &report.MaxConcurrent, &report.Availability, &report.ObservedAt, &resetAt); err != nil {
 			return nil, pgcore.MapError(ctx, err)
 		}
 		if resetAt.Valid {
@@ -251,13 +251,88 @@ func ReplaceRunnerProviderReports(ctx context.Context, tx pgcore.Transaction, re
 			return err
 		}
 	}
-	if _, err := tx.DB.Exec(ctx, `DELETE FROM runner_provider_reports WHERE organization_id=$1 AND runner_id=$2`, tx.Organization, runnerID); err != nil {
+	if len(reports) == 0 {
+		if _, err := tx.DB.Exec(ctx, `DELETE FROM runner_provider_reports WHERE organization_id=$1 AND runner_id=$2`, tx.Organization, runnerID); err != nil {
+			return pgcore.MapError(ctx, err)
+		}
+		return nil
+	}
+	backends := make([]string, 0, len(reports))
+	for _, report := range reports {
+		backends = append(backends, report.Backend)
+	}
+	if _, err := tx.DB.Exec(ctx, `DELETE FROM runner_provider_reports WHERE organization_id=$1 AND runner_id=$2 AND NOT (backend = ANY($3::text[]))`, tx.Organization, runnerID, backends); err != nil {
 		return pgcore.MapError(ctx, err)
 	}
-	for _, table := range tables {
-		if err := InsertCurrentRows(ctx, tx, table); err != nil {
+	if err := upsertRunnerProviderReports(ctx, tx, tables[0]); err != nil {
+		return err
+	}
+	modelsEqual, err := ReportRowsMatch(ctx, tx, runnerID, "", []ReportRows{tables[1]})
+	if err != nil {
+		return err
+	}
+	if !modelsEqual {
+		if _, err := tx.DB.Exec(ctx, `DELETE FROM runner_provider_report_models WHERE organization_id=$1 AND runner_id=$2`, tx.Organization, runnerID); err != nil {
+			return pgcore.MapError(ctx, err)
+		}
+		if err := InsertCurrentRows(ctx, tx, tables[1]); err != nil {
 			return err
 		}
+		if err := InsertCurrentRows(ctx, tx, tables[2]); err != nil {
+			return err
+		}
+	} else {
+		effortsEqual, err := ReportRowsMatch(ctx, tx, runnerID, "", []ReportRows{tables[2]})
+		if err != nil {
+			return err
+		}
+		if !effortsEqual {
+			if _, err := tx.DB.Exec(ctx, `DELETE FROM runner_provider_model_efforts WHERE organization_id=$1 AND runner_id=$2`, tx.Organization, runnerID); err != nil {
+				return pgcore.MapError(ctx, err)
+			}
+			if err := InsertCurrentRows(ctx, tx, tables[2]); err != nil {
+				return err
+			}
+		}
+	}
+	windowsEqual, err := ReportRowsMatch(ctx, tx, runnerID, "", []ReportRows{tables[3]})
+	if err != nil {
+		return err
+	}
+	if !windowsEqual {
+		if _, err := tx.DB.Exec(ctx, `DELETE FROM runner_provider_usage_windows WHERE organization_id=$1 AND runner_id=$2`, tx.Organization, runnerID); err != nil {
+			return pgcore.MapError(ctx, err)
+		}
+		if err := InsertCurrentRows(ctx, tx, tables[3]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func upsertRunnerProviderReports(ctx context.Context, tx pgcore.Transaction, table ReportRows) error {
+	if len(table.Rows) == 0 {
+		return nil
+	}
+	input, args, err := table.Input(nil)
+	if err != nil {
+		return err
+	}
+	query := `INSERT INTO ` + table.Name + ` (` + table.Columns + `) ` + input + `
+		ON CONFLICT (organization_id, runner_id, backend) DO UPDATE SET
+			provider=EXCLUDED.provider,
+			account_alias=EXCLUDED.account_alias,
+			account_label=EXCLUDED.account_label,
+			shared_account_alias=EXCLUDED.shared_account_alias,
+			billing=EXCLUDED.billing,
+			max_concurrent=EXCLUDED.max_concurrent,
+			availability=EXCLUDED.availability,
+			observed_at=EXCLUDED.observed_at,
+			reset_at=EXCLUDED.reset_at
+		WHERE (runner_provider_reports.provider,runner_provider_reports.account_alias,runner_provider_reports.account_label,runner_provider_reports.shared_account_alias,runner_provider_reports.billing,runner_provider_reports.max_concurrent,runner_provider_reports.availability,runner_provider_reports.observed_at,runner_provider_reports.reset_at)
+			IS DISTINCT FROM (EXCLUDED.provider,EXCLUDED.account_alias,EXCLUDED.account_label,EXCLUDED.shared_account_alias,EXCLUDED.billing,EXCLUDED.max_concurrent,EXCLUDED.availability,EXCLUDED.observed_at,EXCLUDED.reset_at)`
+	if _, err := tx.DB.Exec(ctx, query, args...); err != nil {
+		return pgcore.MapError(ctx, err)
 	}
 	return nil
 }

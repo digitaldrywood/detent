@@ -10,8 +10,10 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubserver/changelanding"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/healthstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectops"
 	"github.com/digitaldrywood/detent/internal/hubserver/runneradvice"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
@@ -152,6 +154,26 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 		if err != nil {
 			return err
 		}
+		setupAttention := map[string]bool{}
+		if len(records) > 0 {
+			healthReader, ok := r.(healthstore.Reader)
+			if !ok {
+				return errors.New("health findings reader unavailable")
+			}
+			fingerprints := make([]string, 0, len(records))
+			for _, record := range records {
+				fingerprints = append(fingerprints, healthstore.FindingFingerprint("runner_setup_failures", "runner", record.Identity.RunnerID))
+			}
+			attentionFindings, err := healthReader.OpenHealthFindingsByFingerprints(ctx, fingerprints)
+			if err != nil {
+				return err
+			}
+			for _, finding := range attentionFindings {
+				if len(finding.Projects) == 0 || slices.ContainsFunc(finding.Projects, func(project tracker.ProjectID) bool { return visible[project] }) {
+					setupAttention[finding.SubjectID] = true
+				}
+			}
+		}
 		principal := ""
 		if credential.HostedRole == "reporter" {
 			principal = (hubscope.NativeScope{Credential: credential}).Actor().PrincipalID
@@ -179,22 +201,47 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 			hostSlots[lease.MachineID][key] = true
 			runnerLeases[lease.RunnerID] = append(runnerLeases[lease.RunnerID], lease.Lease)
 		}
-		providerViews := TenantFleetProviderViews(records, leases, now)
+		checkOnlyRunners := map[string]bool{}
+		spriteRunnerIDs := make([]string, 0, len(records))
+		for _, record := range records {
+			if runnerauth.HasCheckWorkerTag(record.Identity.Tags) {
+				checkOnlyRunners[record.Identity.RunnerID] = true
+				continue
+			}
+			if record.Machine.SpriteName != "" && !untaggedSpriteServingAgentWork(record, len(managementProjects[record.Identity.RunnerID]) > 0) {
+				spriteRunnerIDs = append(spriteRunnerIDs, record.Identity.RunnerID)
+			}
+		}
+		if len(spriteRunnerIDs) > 0 {
+			if remoteStore, ok := r.(leasestore.RemoteCheckJobStore); ok {
+				serving, err := remoteStore.ListRemoteCheckRunners(ctx, spriteRunnerIDs)
+				if err != nil {
+					return err
+				}
+				for runnerID, ok := range serving {
+					if ok {
+						checkOnlyRunners[runnerID] = true
+					}
+				}
+			}
+		}
+		providerViews := tenantFleetProviderViews(records, leases, checkOnlyRunners, now)
+		canViewAccountLabels := hubscope.CanViewProviderAccountLabels(credential)
 		for _, record := range records {
 			identity, machine := record.Identity, record.Machine
-			runner := s.runnerFromFleetRecord(record, now, urgent)
+			runner := s.runnerFromFleetRecord(record, now, urgent, checkOnlyRunners[identity.RunnerID])
 			if selectedProject != "" && !runner.AllowsProject(selectedProject) {
 				continue
 			}
 			runner.HostUsed = len(hostSlots[identity.MachineID])
-			runner.ProviderCapacity = providerViews[identity.RunnerID]
+			runner.ProviderCapacity = redactProviderAccountLabels(providerViews[identity.RunnerID], canViewAccountLabels)
 			runner.Leases = runnerLeases[identity.RunnerID]
 			runner.Problems = slices.DeleteFunc(slices.Clone(runner.Problems), func(problem runnerauth.Problem) bool {
 				return problem.ProjectID != "" && !visible[tracker.ProjectID(problem.ProjectID)]
 			})
 			if runner.ConnectionHealth == "online" {
 				runner.Health = "online"
-				if len(runner.Problems) > 0 {
+				if len(runner.Problems) > 0 || setupAttention[identity.RunnerID] {
 					runner.Health = "needs_attention"
 				}
 			}
@@ -326,8 +373,28 @@ func (s *Service) ReadHostedFleetSnapshotTenant(ctx context.Context, credential 
 	return result, reservations, nil
 }
 
-func (s *Service) runnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate) runnerauth.Runner {
-	return runnerfleet.FromRecord(record, now, urgent, s.deps.Version)
+func RunnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate) runnerauth.Runner {
+	return runnerFromFleetRecord(record, now, urgent, false)
+}
+
+func untaggedSpriteServingAgentWork(record runnerstore.FleetRecord, hasActiveLease bool) bool {
+	if hasActiveLease || len(record.Reports) > 0 {
+		return true
+	}
+	for _, checks := range record.Checks {
+		if checks.ProviderReady() {
+			return true
+		}
+	}
+	return false
+}
+
+func runnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate, checkOnly bool) runnerauth.Runner {
+	return runnerfleet.FromRecordWithCheckOnly(record, now, urgent, "", checkOnly)
+}
+
+func (s *Service) runnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate, checkOnly bool) runnerauth.Runner {
+	return runnerfleet.FromRecordWithCheckOnly(record, now, urgent, s.deps.Version, checkOnly)
 }
 
 type tenantFleetAccount struct{ provider, shared, runner, alias string }
@@ -340,6 +407,10 @@ func tenantFleetAccountKey(runner string, report providercapacity.Report) tenant
 }
 
 func TenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runnerstore.FleetLease, now time.Time) map[string][]providercapacity.View {
+	return tenantFleetProviderViews(records, leases, nil, now)
+}
+
+func tenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runnerstore.FleetLease, checkOnly map[string]bool, now time.Time) map[string][]providercapacity.View {
 	type account struct {
 		limit, used int
 		state       string
@@ -348,7 +419,7 @@ func TenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runner
 	accounts := map[tenantFleetAccount]account{}
 	fresh := map[string]bool{}
 	for _, record := range records {
-		if record.CredentialRevoked || now.Before(record.CredentialCreatedAt) || record.CredentialExpiresAt != nil && !record.CredentialExpiresAt.After(now) {
+		if record.CredentialRevoked || now.Before(record.CredentialCreatedAt) || record.CredentialExpiresAt != nil && !record.CredentialExpiresAt.After(now) || checkOnly[record.Identity.RunnerID] || runnerauth.HasCheckWorkerTag(record.Identity.Tags) {
 			continue
 		}
 		for _, report := range record.Reports {
@@ -364,9 +435,7 @@ func TenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runner
 			}
 			accounts[key] = a
 			if !now.Before(report.ObservedAt) && now.Before(report.ObservedAt.Add(providercapacity.MaxAge)) {
-				for _, model := range report.Models {
-					fresh[record.Identity.RunnerID+"\x00"+report.Provider+"\x00"+report.Backend+"\x00"+report.AccountAlias+"\x00"+report.SharedAccountAlias+"\x00"+model] = true
-				}
+				fresh[record.Identity.RunnerID+"\x00"+report.Provider+"\x00"+report.Backend+"\x00"+report.AccountAlias+"\x00"+report.SharedAccountAlias] = true
 			}
 		}
 	}
@@ -392,13 +461,16 @@ func TenantFleetProviderViews(records []runnerstore.FleetRecord, leases []runner
 		}
 		a := accounts[key]
 		a.used++
-		if !fresh[lease.RunnerID+"\x00"+reservation.Report.Provider+"\x00"+reservation.Report.Backend+"\x00"+reservation.Report.AccountAlias+"\x00"+reservation.Report.SharedAccountAlias+"\x00"+reservation.Model] {
+		if !fresh[lease.RunnerID+"\x00"+reservation.Report.Provider+"\x00"+reservation.Report.Backend+"\x00"+reservation.Report.AccountAlias+"\x00"+reservation.Report.SharedAccountAlias] {
 			a.limit = runnerfleet.ProviderConcurrencyLimit(a.limit, reservation.Report.MaxConcurrent)
 		}
 		accounts[key] = a
 	}
 	views := map[string][]providercapacity.View{}
 	for _, record := range records {
+		if checkOnly[record.Identity.RunnerID] || runnerauth.HasCheckWorkerTag(record.Identity.Tags) {
+			continue
+		}
 		for _, report := range record.Reports {
 			a := accounts[tenantFleetAccountKey(record.Identity.RunnerID, report)]
 			view := providercapacity.View{Report: report, Used: a.used, State: a.state, Reason: "Declared provider concurrency is available"}
@@ -488,4 +560,15 @@ func hostedRunnerEditRefusal(role string, identity runnerstore.Identity, running
 		}
 	}
 	return refusal
+}
+
+func redactProviderAccountLabels(views []providercapacity.View, allow bool) []providercapacity.View {
+	if allow || len(views) == 0 {
+		return views
+	}
+	redacted := slices.Clone(views)
+	for i := range redacted {
+		redacted[i].AccountLabel = ""
+	}
+	return redacted
 }

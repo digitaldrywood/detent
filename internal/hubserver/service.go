@@ -75,6 +75,7 @@ type Service struct {
 	wakeSpriteRunnersAfter  func(context.Context, hubscope.NativeScope, json.RawMessage)
 	startSpriteLifecycle    func(context.Context, hubscope.NativeScope, string)
 	startSpritePoolForQueue func(context.Context, hubscope.NativeScope)
+	wakePausedSpriteRunner  func(context.Context, hubscope.NativeScope, string)
 	spriteWakeMu            sync.Mutex
 	spriteWakes             map[spriteWakeKey]*spriteLifecyclePass
 	spriteWakeWork          sync.WaitGroup
@@ -673,7 +674,7 @@ func (s *Service) ReadModelMaintenanceFeatures() []hubmaintenance.Feature {
 			if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
 				return hubmaintenance.Outcome{}, err
 			}
-			return hubmaintenance.Outcome{Progress: s.config.ImportBackend != nil, Items: 1}, s.maintainGitHubBatches(ctx)
+			return hubmaintenance.Outcome{Progress: s.config.ImportBackend != nil, Items: 1}, s.githubImportService().MaintainBatches(ctx)
 		}},
 		s.GitHubReconciliationMaintenanceFeature(),
 		{Name: "github-webhooks", Bytes: 4 << 20, Step: func(ctx context.Context, selected hubmaintenance.Tenant, _ hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
@@ -744,6 +745,11 @@ func (s *Service) runPostgresMaintenanceTick(ctx, retentionCtx context.Context, 
 	}
 	if err := s.expireRequestMetrics(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
 		s.config.Logger.Warn("expire PostgreSQL request metrics", "error", err)
+	}
+	if s.database != nil && s.database.postgres != nil {
+		if err := s.expireHostValidationSessions(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
+			s.config.Logger.WarnContext(ctx, "expire PostgreSQL host validation sessions", "error", err)
+		}
 	}
 	if s.requestMetrics != nil {
 		if err := s.requestMetrics.Flush(ctx, s.config.Clock()); err != nil && !errors.Is(err, context.Canceled) {

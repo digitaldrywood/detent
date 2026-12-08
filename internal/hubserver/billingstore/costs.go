@@ -76,6 +76,15 @@ type CostConflictReader interface {
 	BillingCostConflict(context.Context, []CostObservation) (bool, error)
 }
 
+type SpriteCostSnapshot struct {
+	Revisions []MonthlyCostRevision
+	Resources []MonthlyCostResource
+}
+
 type MonthlyCostReader interface {
 	ReadMonthlyCosts(context.Context, MonthlyCostQuery) (MonthlyCostSnapshot, error)
+}
+
+type SpriteCostReader interface {
+	ReadSpriteCosts(context.Context, MonthlyCostQuery) (SpriteCostSnapshot, error)
 }

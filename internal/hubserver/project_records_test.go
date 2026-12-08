@@ -53,8 +53,11 @@ func projectRecordPostgresWithAdmin(t *testing.T, maxConnections int, configure 
 
 func projectRecordPostgresWithClock(t *testing.T, maxConnections int, clock func() time.Time, configure ...func(*pgxpool.Config)) (*postgres.Repository, *sql.DB) {
 	t.Helper()
-	template := postgresStartupTemplate
-	admin := template.Database(t)
+	return projectRecordPostgresForAdmin(t, postgresStartupTemplate.Database(t), maxConnections, clock, configure...)
+}
+
+func projectRecordPostgresForAdmin(t *testing.T, admin *sql.DB, maxConnections int, clock func() time.Time, configure ...func(*pgxpool.Config)) (*postgres.Repository, *sql.DB) {
+	t.Helper()
 	var databaseName string
 	if err := admin.QueryRowContext(t.Context(), "SELECT current_database()").Scan(&databaseName); err != nil {
 		t.Fatal(err)

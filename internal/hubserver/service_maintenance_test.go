@@ -495,7 +495,7 @@ func TestBodyBackfillDrainsWithoutRepublishingPages(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					version, err := eventstore.NewContent(service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: org, ProjectID: "example", WorkItemID: id, RecordID: string(id), Revision: 1}, raw)
+					version, err := eventstore.NewContent(service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: org, ProjectID: "example", WorkItemID: id, RecordID: string(id), Revision: 1}, raw)
 					if err != nil {
 						t.Fatal(err)
 					}

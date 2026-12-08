@@ -86,11 +86,11 @@ func (s *Service) hydrateWorkItemRelationshipFactsPage(ctx context.Context, scop
 	slices.Sort(projectIDs)
 	authorizedProjects := map[tracker.ProjectID]bool{scope.Project: true}
 	if len(projectIDs) > 0 {
-		err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+		err := s.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 			for _, projectID := range projectIDs {
 				targetScope := scope
 				targetScope.Project = projectID
-				err := s.authorizeAccessScope(ctx, r, targetScope, false)
+				err := s.AuthorizeAccessScope(ctx, r, targetScope, false)
 				if errors.Is(err, accessstore.ErrDenied) || errors.Is(err, auth.ErrHostedIdentity) || errors.Is(err, operatortool.ErrAccessDenied) || hubapi.IsNativeNotFound(err) {
 					authorizedProjects[projectID] = false
 					continue

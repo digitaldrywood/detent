@@ -13,7 +13,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/activity"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/coordination"
 	"github.com/digitaldrywood/detent/internal/efficiency"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hostpressure"
@@ -25,7 +24,6 @@ import (
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/selector"
-	"github.com/digitaldrywood/detent/internal/staleness"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/toolcache"
@@ -136,8 +134,6 @@ type Config struct {
 	ForgeHost                     string
 	OutputTruncationMaxBytes      int
 	EfficiencyThresholds          efficiency.Thresholds
-	Staleness                     staleness.Config
-	StalenessDelivery             staleness.DeliveryConfig
 	StrandedActiveThreshold       time.Duration
 	DispatchStallThreshold        time.Duration
 	MemoryPressureSomeAvg60Max    float64
@@ -203,36 +199,33 @@ type candidateChangeWaiter interface {
 }
 
 type Dependencies struct {
-	TrimHostCache        func(context.Context, toolcache.Policy, time.Time) error
-	Connector            connector.Connector
-	Scheduling           SchedulingSource
-	Runner               Runner
-	WorkspaceReaper      WorkspaceReaper
-	WorkflowMetrics      WorkflowMetricsRecorder
-	LaneLedger           store.LaneLedgerStore
-	LaneCoordination     coordination.Store
-	Efficiency           efficiency.Recorder
-	LifecycleExporter    efficiency.LifecycleExporter
-	WorkAttempts         store.WorkAttemptStore
-	MergeRequiredChecks  store.MergeRequiredCheckStore
-	AgentResume          store.AgentResumeStore
-	OrphanSessions       store.OrphanSessionStore
-	ValidatorMemo        store.ValidatorMemoStore
-	SecurityAudits       store.SecurityAuditStore
-	StalenessWarnings    store.StalenessWarningStore
-	Activity             *activity.Broker
-	Release              releasepkg.Coordinator
-	GlobalDispatchGate   scheduler.ProjectDispatchGate
-	DispatchPacer        runpkg.DispatchPacer
-	ReadMemoryPressure   func(context.Context) (hostpressure.Sample, error)
-	ReadIOPressure       func(context.Context) (hostpressure.Sample, error)
-	ReadCPUPressure      func(context.Context) (hostpressure.Sample, error)
-	Now                  func() time.Time
-	Logger               *slog.Logger
-	WorkerProcesses      WorkerProcessStore
-	ReapWorkerProcess    WorkerProcessReapFunc
-	WorkerReapGrace      time.Duration
-	NewStalenessNotifier func(staleness.DeliveryConfig) (staleness.Notifier, error)
+	TrimHostCache       func(context.Context, toolcache.Policy, time.Time) error
+	Connector           connector.Connector
+	Scheduling          SchedulingSource
+	Runner              Runner
+	WorkspaceReaper     WorkspaceReaper
+	WorkflowMetrics     WorkflowMetricsRecorder
+	LaneLedger          store.LaneLedgerStore
+	Efficiency          efficiency.Recorder
+	LifecycleExporter   efficiency.LifecycleExporter
+	WorkAttempts        store.WorkAttemptStore
+	MergeRequiredChecks store.MergeRequiredCheckStore
+	AgentResume         store.AgentResumeStore
+	OrphanSessions      store.OrphanSessionStore
+	ValidatorMemo       store.ValidatorMemoStore
+	SecurityAudits      store.SecurityAuditStore
+	Activity            *activity.Broker
+	Release             releasepkg.Coordinator
+	GlobalDispatchGate  scheduler.ProjectDispatchGate
+	DispatchPacer       runpkg.DispatchPacer
+	ReadMemoryPressure  func(context.Context) (hostpressure.Sample, error)
+	ReadIOPressure      func(context.Context) (hostpressure.Sample, error)
+	ReadCPUPressure     func(context.Context) (hostpressure.Sample, error)
+	Now                 func() time.Time
+	Logger              *slog.Logger
+	WorkerProcesses     WorkerProcessStore
+	ReapWorkerProcess   WorkerProcessReapFunc
+	WorkerReapGrace     time.Duration
 }
 
 type WorkerProcessStore interface {
@@ -271,9 +264,8 @@ type Orchestrator struct {
 	scheduling          SchedulingSource
 	workflowMetrics     WorkflowMetricsRecorder
 	laneLedger          store.LaneLedgerStore
-	laneCoordination    coordination.Store
 	laneWriteMu         sync.Mutex
-	laneWrites          map[string]coordination.LaneWrite
+	laneWrites          map[string]store.LaneWrite
 	laneWriteResults    map[string]string
 	laneWriteOrigin     string
 	laneWriteAction     string
@@ -311,7 +303,6 @@ type Orchestrator struct {
 	securityAuditMu         sync.Mutex
 	securityAuditWG         sync.WaitGroup
 	securityAuditRuns       map[string]struct{}
-	stalenessWarningStore   store.StalenessWarningStore
 	activity                *activity.Broker
 	release                 releasepkg.Coordinator
 	capacityController      runpkg.CapacityController
@@ -330,10 +321,8 @@ type Orchestrator struct {
 	workerProcesses         WorkerProcessStore
 	reapWorkerProcess       WorkerProcessReapFunc
 	workerReapGrace         time.Duration
-	newStalenessNotifier    func(staleness.DeliveryConfig) (staleness.Notifier, error)
 	mergeWorkerLimit        runDurationLimitFactory
 	mergeWorkerStartupTimer mergeWorkerStartupTimerFactory
-	deliverableRecoveryWait func(context.Context, time.Duration) bool
 	heartbeats              *heartbeatManager
 	hydrationSkipStreaks    map[string]int
 	hydrationWarned         bool
@@ -348,8 +337,6 @@ type Orchestrator struct {
 	projectID               string
 	dispatchGateSampleMu    sync.Mutex
 	dispatchGateSamples     map[dispatchGateSampleKey]time.Time
-	ciTriggerLabelMu        sync.Mutex
-	ciTriggerLabelHeads     map[string]ciTriggerLabelHead
 	initialStateReady       chan struct{}
 	initialStatePublished   sync.Once
 	drainRequests           chan drainRequest
@@ -631,10 +618,6 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 	if workerReapGrace <= 0 {
 		workerReapGrace = procgroup.DefaultTerminationGrace
 	}
-	newStalenessNotifier := deps.NewStalenessNotifier
-	if newStalenessNotifier == nil {
-		newStalenessNotifier = staleness.NewNotifier
-	}
 	readMemoryPressure := deps.ReadMemoryPressure
 	if readMemoryPressure == nil {
 		readMemoryPressure = hostpressure.ReadMemory
@@ -666,7 +649,6 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 		scheduling:          deps.Scheduling,
 		workflowMetrics:     deps.WorkflowMetrics,
 		laneLedger:          laneLedger,
-		laneCoordination:    deps.LaneCoordination,
 		efficiency:          deps.Efficiency,
 		lifecycleExporter:   deps.LifecycleExporter,
 		workAttempts:        deps.WorkAttempts,
@@ -691,13 +673,11 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 		validatorMemo:           validatorMemo,
 		securityAuditStore:      securityAuditStore,
 		securityAuditRuns:       map[string]struct{}{},
-		stalenessWarningStore:   deps.StalenessWarnings,
 		activity:                deps.Activity,
 		release:                 deps.Release,
 		workerProcesses:         workerProcesses,
 		reapWorkerProcess:       reapWorkerProcess,
 		workerReapGrace:         workerReapGrace,
-		newStalenessNotifier:    newStalenessNotifier,
 		projectID:               cfg.Project.ID,
 		capacityController:      capacityController,
 		providerCapacity:        providerCapacity,
@@ -713,7 +693,6 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 		githubRESTBudgetProbes:  map[string]time.Time{},
 		now:                     now,
 		dispatchGateSamples:     map[dispatchGateSampleKey]time.Time{},
-		ciTriggerLabelHeads:     map[string]ciTriggerLabelHead{},
 		initialStateReady:       make(chan struct{}),
 		drainRequests:           make(chan drainRequest),
 		forceRequests:           make(chan forceRequest),
@@ -739,11 +718,6 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 	orchestrator.setLocalIntakeDisabled(cfg.LocalIntakeDisabled)
 	orchestrator.heartbeats = newHeartbeatManager(cfg, deps.Connector, deps.WorkAttempts, now, logger, deps.Scheduling)
 	return orchestrator, nil
-}
-
-type ciTriggerLabelHead struct {
-	HeadSHA string
-	Pending bool
 }
 
 func (o *Orchestrator) Run(ctx context.Context) error {
@@ -1602,19 +1576,7 @@ func (o *Orchestrator) abandonClaimWithReason(ctx context.Context, issueID strin
 		}
 		return err
 	}
-	if !o.cfg.Claiming.Enabled || strings.TrimSpace(o.cfg.Claiming.LeaseField) == "" {
-		return nil
-	}
-	if strings.TrimSpace(issueID) == "" || o.connector == nil {
-		return nil
-	}
 	o.heartbeats.remove(issueID)
-	if err := o.connector.SetField(ctx, issueID, o.cfg.Claiming.LeaseField, ""); err != nil {
-		if o.logger != nil {
-			o.logger.Warn("abandon claim lease failed", "issue_id", issueID, "error", err)
-		}
-		return err
-	}
 	return nil
 }
 

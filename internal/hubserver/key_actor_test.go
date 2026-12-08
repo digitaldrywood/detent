@@ -111,7 +111,7 @@ func keyActorAuditForTest(t *testing.T, service *Service, route, session string)
 	if audit.Mutation == nil {
 		return audit, ""
 	}
-	raw, err := service.runDetailStore().ReadDetail(t.Context(), string(organization), *audit.Mutation)
+	raw, err := service.RunDetailStore().ReadDetail(t.Context(), string(organization), *audit.Mutation)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestMCPKeyIssueContract(t *testing.T) {
 					}
 					creationScope := scope
 					creationScope.SourceActor = nativeIntegrationActor("worker")
-					raw, err := f.service.createNativeIssueCommand(t.Context(), creationScope, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "create-" + kind}, Title: "Key contract", Body: body, State: "Todo"})
+					raw, err := f.service.CreateNativeIssueCommand(t.Context(), creationScope, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "create-" + kind}, Title: "Key contract", Body: body, State: "Todo"})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -223,11 +223,11 @@ func TestMCPKeyIssueContract(t *testing.T) {
 					if envelope.Result.IsError {
 						t.Fatalf("edit failed: %s", response.Body.String())
 					}
-					row, currentVersion, err := f.service.readWorkItemRecord(t.Context(), scope, string(issue.WorkItemID))
+					row, currentVersion, err := f.service.ReadWorkItemRecord(t.Context(), scope, string(issue.WorkItemID))
 					if err != nil {
 						t.Fatal(err)
 					}
-					issue, err = f.service.hydrateWorkItemRecord(t.Context(), row, currentVersion)
+					issue, err = f.service.HydrateWorkItemRecord(t.Context(), row, currentVersion)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -285,7 +285,7 @@ func TestMCPKeyIssueContract(t *testing.T) {
 					}); err != nil {
 						t.Fatal(err)
 					}
-					persistedEvent, err := eventstore.NewContent(f.service.runDetailStore()).Event(t.Context(), editedEvent)
+					persistedEvent, err := eventstore.NewContent(f.service.RunDetailStore()).Event(t.Context(), editedEvent)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -375,7 +375,7 @@ func TestMCPKeyRevisionedWrites(t *testing.T) {
 	}
 	create := func(t *testing.T, name string) tracker.NativeIssue {
 		t.Helper()
-		raw, err := f.service.createNativeIssueCommand(t.Context(), scope, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "create-" + name}, Title: name, Body: issueContractTestSections, State: "Todo"})
+		raw, err := f.service.CreateNativeIssueCommand(t.Context(), scope, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "create-" + name}, Title: name, Body: issueContractTestSections, State: "Todo"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -522,7 +522,7 @@ func TestMCPKeyRevisionedWrites(t *testing.T) {
 						response := shared.serve(t, hostedSharedRequest{kind: cloudassert.KindMachine, bearer: workerToken, method: http.MethodPost, target: "/organizations/" + string(scope.Organization) + f.base + "/work-items/" + string(item.WorkItemID) + "/events", body: string(encoded)})
 						requireNativeStatus(t, response, http.StatusOK)
 					}
-					ctx := f.service.contentContext(t.Context())
+					ctx := f.service.ContentContext(t.Context())
 					raw, err := f.service.createChangeRecordCommand(ctx, scope, string(item.WorkItemID), "key-transfer-create", tracker.CreateChange{Mutation: tracker.Mutation{IdempotencyKey: "transfer-change"}, Title: "Transfer source"})
 					if err != nil {
 						t.Fatal(err)

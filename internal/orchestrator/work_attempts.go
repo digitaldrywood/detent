@@ -503,7 +503,7 @@ func (o *Orchestrator) heartbeatRunningWorkAttempts(ctx context.Context, state *
 			continue
 		}
 		heartbeat := o.runningWorkAttemptHeartbeat(state, running, now)
-		if err := recordWorkAttemptHeartbeat(ctx, o.workAttempts, heartbeat); err != nil {
+		if err := o.workAttempts.RecordWorkAttemptHeartbeat(ctx, heartbeat); err != nil {
 			if o.logger != nil {
 				o.logger.Warn("work attempt heartbeat failed", "attempt_id", running.WorkAttemptID, "issue_id", issueID, "error", err)
 			}
@@ -1200,7 +1200,7 @@ func runningWorkAttemptMetadataJSON(running Running, metadata map[string]any) st
 	if running.Cancellation != nil {
 		out["cancellation"] = running.Cancellation
 	}
-	if strings.TrimSpace(running.Mode) == runpkg.RunModeImplement || running.CompletionSourceStart.PRDiffFingerprint != "" {
+	if strings.TrimSpace(running.Mode) == runpkg.RunModeImplement || running.CompletionSourceStart.PRDiffFingerprint != "" || running.CompletionSourceStart.Captured {
 		out[completionSourceStartMetadataKey] = running.CompletionSourceStart
 	}
 	for key, value := range metadata {

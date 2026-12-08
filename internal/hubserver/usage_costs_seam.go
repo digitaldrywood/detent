@@ -62,8 +62,12 @@ func (d *database) monthlyCosts(ctx context.Context, organization, scope string,
 	v, e := d.costService().Monthly(ctx, organization, scope, projects, window, now)
 	return v, hubapi.FromFeatureError(e)
 }
+func (d *database) spriteSpend(ctx context.Context, organization, scope, projectID, windowName string, projects []string, now time.Time) (usagecosts.SpriteSpendReport, error) {
+	v, e := d.costService().SpriteSpend(ctx, organization, scope, projectID, windowName, projects, now)
+	return v, hubapi.FromFeatureError(e)
+}
 func (s *Service) costService() *usagecosts.Service {
-	deps := usagecosts.Deps{Repository: s.config.TenantRepository, Details: s.runDetailStore(), Now: s.config.Clock, Prices: s.usagePrices(), ContentContext: func(ctx context.Context) context.Context {
+	deps := usagecosts.Deps{Repository: s.config.TenantRepository, Details: s.RunDetailStore(), Now: s.config.Clock, Prices: s.usagePrices(), ContentContext: func(ctx context.Context) context.Context {
 		return hubcontent.IsolateContentContext(s.runDetailContext(ctx))
 	}, RecordError: hubapi.ProjectRecordError, ValidateDetail: validateNativeDetailReference}
 	if s.database != nil && s.database.billingRepository != nil {
@@ -72,7 +76,7 @@ func (s *Service) costService() *usagecosts.Service {
 		}
 	}
 	deps.AccountUsage = func(ctx context.Context, w tenantstore.Writer, now time.Time, id string) error {
-		return s.applyRunnerTenantUsage(ctx, w, now, id, false, false)
+		return s.ApplyRunnerTenantUsage(ctx, w, now, id, false, false)
 	}
 	return usagecosts.New(deps)
 }
@@ -86,8 +90,8 @@ func (s *Service) registerCostUsageRoutes(e *echo.Echo) {
 		e.GET("/api/v2/organizations/:organization/monthly-budget", s.instanceMonthlyBudgetScope, s.requireInstanceAdmin())
 		e.PUT("/api/v2/organizations/:organization/monthly-budget", s.instanceMonthlyBudgetScope, s.requireInstanceAdmin())
 	}
-	e.GET(hubapi.NativeBase+"/monthly-budget", s.getMonthlyBudget, s.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
-	e.PUT(hubapi.NativeBase+"/monthly-budget", s.updateMonthlyBudget, s.requireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
+	e.GET(hubapi.NativeBase+"/monthly-budget", s.getMonthlyBudget, s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
+	e.PUT(hubapi.NativeBase+"/monthly-budget", s.updateMonthlyBudget, s.RequireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
 	hosted := ""
 	if s.config.Hosted != nil {
 		hosted = s.config.Hosted.OrganizationID
@@ -97,8 +101,8 @@ func (s *Service) registerCostUsageRoutes(e *echo.Echo) {
 		for i, role := range roles {
 			allowed[i] = hubapi.APIScope(role)
 		}
-		return s.requireNativeScope(allowed...)
-	}, InstanceAdmin: s.requireInstanceAdmin(), HostedOrganization: hosted, AccessRead: s.accessRead, Error: func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) },
+		return s.RequireNativeScope(allowed...)
+	}, InstanceAdmin: s.requireInstanceAdmin(), HostedOrganization: hosted, AccessRead: s.AccessRead, Error: func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) },
 		Scope: func(c echo.Context, admin bool) hubapi.Scope {
 			scope := hubscope.NativeRequestScope(c)
 			if admin {
@@ -111,7 +115,7 @@ func (s *Service) registerCostUsageRoutes(e *echo.Echo) {
 			return hubscope.CanManageProjectSecrets(hubscope.NativeRequestScope(c).Credential)
 		},
 		RefuseImport: func(c echo.Context) error {
-			return s.refusedAPIError(c, http.StatusForbidden, "forbidden", "Importing infrastructure usage requires owner or admin access", hubapi.APIErrorResponse{Code: "forbidden", Message: "Importing infrastructure usage requires owner or admin access"})
+			return s.RefusedAPIError(c, http.StatusForbidden, "forbidden", "Importing infrastructure usage requires owner or admin access", hubapi.APIErrorResponse{Code: "forbidden", Message: "Importing infrastructure usage requires owner or admin access"})
 		}})
 }
 func (s *Service) importSpriteUsageCommand(ctx context.Context, scope hubscope.NativeScope, request spriteUsageRequest) ([]byte, error) {

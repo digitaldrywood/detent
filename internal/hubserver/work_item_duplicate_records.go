@@ -129,7 +129,7 @@ func validateWorkItemReceiptIssue(scope hubscope.NativeScope, item string, raw j
 }
 
 func (s *Service) readWorkItemRecordReceipt(ctx context.Context, scope hubscope.NativeScope, receipt eventstore.Receipt, input any, item string) (json.RawMessage, error) {
-	raw, err := eventstore.NewContent(s.runDetailStore()).Receipt(ctx, receipt)
+	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, receipt)
 	if err != nil {
 		return raw, err
 	}
@@ -189,7 +189,7 @@ func (s *Service) readWorkItemRecordReceipt(ctx context.Context, scope hubscope.
 	}
 	visible := make([]hubscope.PossibleDuplicate, 0, len(challenge.PossibleDuplicates))
 	for _, candidate := range challenge.PossibleDuplicates {
-		_, _, err := s.readWorkItemRecord(ctx, scope, string(candidate.WorkItemID))
+		_, _, err := s.ReadWorkItemRecord(ctx, scope, string(candidate.WorkItemID))
 		if hubapi.IsNativeNotFound(err) || errors.Is(err, corestore.ErrNotFound) {
 			continue
 		}
@@ -233,7 +233,7 @@ func (s *Service) validateWorkItemChallengeReplay(ctx context.Context, scope hub
 		return hubapi.PolicyMismatch("The approved policy changed after the duplicate challenge")
 	}
 	if found {
-		descriptor, err := eventstore.NewContent(s.runDetailStore()).ProjectPolicy(ctx, revision)
+		descriptor, err := eventstore.NewContent(s.RunDetailStore()).ProjectPolicy(ctx, revision)
 		if err != nil {
 			return err
 		}
@@ -244,7 +244,7 @@ func (s *Service) validateWorkItemChallengeReplay(ctx context.Context, scope hub
 		return hubapi.PolicyMismatch("The configured workflow requires its approved policy")
 	}
 	err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := s.authorizeWorkItemRecordScope(ctx, w, scope); err != nil {
+		if err := s.AuthorizeWorkItemRecordScope(ctx, w, scope); err != nil {
 			return err
 		}
 		if err := w.LockWorkItemProject(ctx, scope.Project); err != nil {
@@ -310,7 +310,7 @@ func (s *Service) prepareWorkItemDuplicateLinks(ctx context.Context, scope hubsc
 	if confirmation == nil {
 		return nil, nil
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	links := make([]workItemDuplicateLink, 0, len(confirmation.selected))
 	for _, candidate := range confirmation.selected {
 		issue.Revision++
@@ -473,7 +473,7 @@ func (s *Service) prepareWorkItemMachinePriority(ctx context.Context, scope hubs
 	plan.Issue.Revision++
 	plan.Issue.UpdatedAt = s.config.Clock().UTC().Truncate(time.Microsecond)
 	plan.Issue.LastActivityAt = plan.Issue.UpdatedAt
-	fields, err := s.prepareWorkItemFields(ctx, scope.Organization, plan)
+	fields, err := s.PrepareWorkItemFields(ctx, scope.Organization, plan)
 	if err != nil {
 		return nil, err
 	}
@@ -481,7 +481,7 @@ func (s *Service) prepareWorkItemMachinePriority(ctx context.Context, scope hubs
 	if err != nil {
 		return nil, err
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	version, err := content.PrepareCollaborationVersion(ctx, eventstore.CollaborationVersion{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: plan.Issue.WorkItemID, RecordID: string(plan.Issue.WorkItemID), Revision: int64(plan.Issue.Revision)}, raw)
 	if err != nil {
 		return nil, err

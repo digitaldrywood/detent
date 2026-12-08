@@ -215,7 +215,7 @@ func TestReporterLinksAttachmentsAndBoardStream(t *testing.T) {
 	v.service.echo.GET(hubapi.NativeBase+"/reporter-board-scope", func(c echo.Context) error {
 		contexts <- hubscope.NativeRequestScope(c)
 		return c.NoContent(http.StatusOK)
-	}, v.service.requireNativeScope(hubapi.APIScopeOperator))
+	}, v.service.RequireNativeScope(hubapi.APIScopeOperator))
 	requireNativeStatus(t, v.request(t, v.users["reporter"], http.MethodGet, v.base+"/reporter-board-scope", nil), http.StatusOK)
 	scope := <-contexts
 	scope.Organization, scope.Project = "org_security", v.project
@@ -408,7 +408,7 @@ func TestReporterAggregateReads(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	content := eventstore.NewContent(v.service.runDetailStore())
+	content := eventstore.NewContent(v.service.RunDetailStore())
 	for index, item := range []tracker.NativeIssue{own, other} {
 		label := "own-label"
 		if index == 1 {

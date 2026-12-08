@@ -26,7 +26,7 @@ import (
 func configureHumanWorkflowProject(t *testing.T, service *Service, organization tracker.OrganizationID, project tracker.ProjectID) {
 	t.Helper()
 	scope := hubscope.NativeScope{Organization: organization, Project: project}
-	original, err := service.readProjectRecord(t.Context(), scope)
+	original, err := service.ReadProjectRecord(t.Context(), scope)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func configureHumanWorkflowProject(t *testing.T, service *Service, organization 
 	descriptor := configuredHumanWorkflowPolicy(hubTestPolicy(), record.States)
 	descriptor.Configuration = &policy.Configuration{Behavior: json.RawMessage(`{"BacklogAdmission":{"Sources":{"States":["Backlog"]},"TargetState":"Todo"}}`), Prompt: "Follow the approved workflow"}
 	descriptor = descriptor.WithID()
-	approved, err := eventstore.NewContent(service.runDetailStore()).PrepareProjectPolicy(t.Context(), organization, descriptor)
+	approved, err := eventstore.NewContent(service.RunDetailStore()).PrepareProjectPolicy(t.Context(), organization, descriptor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,11 +97,11 @@ func seedConfiguredHumanWorkflowIssue(t *testing.T, service *Service, organizati
 	if err != nil && (!errors.As(err, &unavailable) || unavailable.Status != http.StatusServiceUnavailable) || plan.Project.Core.WorkflowSource == "" || plan.Issue.IssueContract == nil || !plan.Create || plan.Issue.WorkItemID == "" {
 		t.Fatalf("expected complete configured-source plan: %v", err)
 	}
-	policyRevision, policyFound, err := service.validateWorkItemRecordFilingTenant(t.Context(), scope, plan)
+	policyRevision, policyFound, err := service.ValidateWorkItemRecordFilingTenant(t.Context(), scope, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fields, err := service.prepareWorkItemFields(t.Context(), organization, plan)
+	fields, err := service.PrepareWorkItemFields(t.Context(), organization, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func seedConfiguredHumanWorkflowIssue(t *testing.T, service *Service, organizati
 	if err != nil {
 		t.Fatal(err)
 	}
-	content := eventstore.NewContent(service.runDetailStore())
+	content := eventstore.NewContent(service.RunDetailStore())
 	version, err := content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: project, WorkItemID: plan.Issue.WorkItemID, RecordID: string(plan.Issue.WorkItemID), Revision: int64(plan.Issue.Revision)}, raw)
 	if err != nil {
 		t.Fatal(err)

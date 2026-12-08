@@ -100,7 +100,7 @@ func TestWorkerSessionMutationPublishesProcessReceiptAtomically(t *testing.T) {
 					}
 					var history runnersession.Mutation
 					ref := eventstore.Reference(receipt.RegistrationObjectKey, receipt.RegistrationSha256, receipt.RegistrationBytes, receipt.RegistrationContentBytes)
-					raw, err := fixture.service.runDetailStore().ReadDetail(t.Context(), string(org), ref)
+					raw, err := fixture.service.RunDetailStore().ReadDetail(t.Context(), string(org), ref)
 					if err != nil || json.Unmarshal(raw, &history) != nil || history.Worker == nil || history.Worker.PID != registration.PID || !history.Worker.StartedAt.Equal(started) {
 						t.Fatalf("receipt does not reference verified worker history: %v", err)
 					}

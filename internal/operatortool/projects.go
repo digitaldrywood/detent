@@ -28,6 +28,7 @@ const (
 	UpdateSpritePool              = "update_sprite_pool"
 	GetProjectSpriteAllocation    = "get_project_sprite_allocation"
 	UpdateProjectSpriteAllocation = "update_project_sprite_allocation"
+	GetProjectSpriteMetrics       = "get_project_sprite_metrics"
 )
 
 // ProjectRequest keeps business retry identity separate from protocol IDs and
@@ -43,6 +44,10 @@ type ProjectReadRequest struct {
 	RepositoryPolicy bool   `json:"repository_policy,omitempty"`
 	Limit            int    `json:"limit,omitempty"`
 	After            string `json:"after,omitempty"`
+}
+type ProjectSpriteMetricsArguments struct {
+	ProjectID string `json:"project_id"`
+	Window    string `json:"window,omitempty"`
 }
 type ProjectCreateInput struct {
 	Name                string                `json:"name"`
@@ -61,14 +66,16 @@ type SpriteUsageInput struct {
 	Observations []usagecost.Observation `json:"observations"`
 }
 type SpritePoolInput struct {
-	ShareIdleCapacity *bool             `json:"share_idle_capacity,omitempty"`
-	Placement         *policy.Placement `json:"placement,omitempty"`
-	Bootstrap         *string           `json:"bootstrap,omitempty"`
-	IsolationTier     *string           `json:"isolation_tier,omitempty"`
-	MinRunners        int               `json:"min_runners"`
-	MaxRunners        int               `json:"max_runners"`
-	IdleSeconds       int               `json:"idle_seconds,omitempty"`
-	Revision          int64             `json:"revision"`
+	ShareIdleCapacity  *bool             `json:"share_idle_capacity,omitempty"`
+	Placement          *policy.Placement `json:"placement,omitempty"`
+	Bootstrap          *string           `json:"bootstrap,omitempty"`
+	IsolationTier      *string           `json:"isolation_tier,omitempty"`
+	TemplateSprite     *string           `json:"template_sprite,omitempty"`
+	SourceCheckpointID *string           `json:"source_checkpoint_id,omitempty"`
+	MinRunners         int               `json:"min_runners"`
+	MaxRunners         int               `json:"max_runners"`
+	IdleSeconds        int               `json:"idle_seconds,omitempty"`
+	Revision           int64             `json:"revision"`
 }
 type SpriteAllocationInput struct {
 	ExpectedRevision tracker.Revision `json:"expected_revision,string"`
@@ -204,6 +211,8 @@ func ProjectCatalog() []Definition {
 	}
 	out = append(out,
 		Definition{Name: "monthly_usage_costs", Description: "Read UTC monthly infrastructure cost totals and coverage. Project totals are a breakdown of organization totals, never an additional charge.", InputSchema: json.RawMessage(`{"type":"object","properties":{"project_id":{"type":"string","maxLength":256},"month":{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}$"},"scope":{"type":"string","enum":["project","organization"]}},"additionalProperties":false}`), Annotations: Annotations{ReadOnly: true, Idempotent: true}, Meta: ToolMetadata{Toolset: "projects"}},
+		Definition{Name: "sprite_usage_costs", Description: "Read bounded UTC hourly (24h), daily (7d, 30d), and weekly (12w) Sprite infrastructure spend totals, time-series buckets, and coverage metadata. Project totals are a breakdown of organization totals, never an additional charge.", InputSchema: json.RawMessage(`{"type":"object","properties":{"project_id":{"type":"string","maxLength":256},"scope":{"type":"string","enum":["project","organization"]},"window":{"type":"string","enum":["24h","7d","30d","12w","all"]}},"additionalProperties":false}`), Annotations: Annotations{ReadOnly: true, Idempotent: true}, Meta: ToolMetadata{Toolset: "projects"}},
+		Definition{Name: GetProjectSpriteMetrics, Description: "Read bounded per-project Sprite remote-check offload and pool-tuning metrics over a trailing window (default 24h): job counts, failure attribution, queue wait and run duration percentiles, and Sprite active minutes.", InputSchema: json.RawMessage(`{"type":"object","properties":{"project_id":{"type":"string","minLength":1,"maxLength":256},"window":{"type":"string","enum":["1h","6h","24h","7d"]}},"required":["project_id"],"additionalProperties":false}`), Annotations: Annotations{ReadOnly: true, Idempotent: true}, Meta: ToolMetadata{Toolset: "projects"}},
 		projectWrite[ProjectCreateInput]("create_native_project", false, false),
 		projectWrite[HostedProjectCreateInput]("create_hosted_project", true, false),
 		projectWrite[OnboardingInput]("save_onboarding", false, false),

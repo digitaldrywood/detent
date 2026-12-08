@@ -33,7 +33,6 @@ func TestPostgresAccessCommandLookupOutages(t *testing.T) {
 		member := auth.Membership{ID: org + "_owner", UserID: org + "_owner", OrganizationID: "provider_" + org, Status: "active"}
 		member.Role.Slug = "owner"
 		provider.members[member.ID] = member
-		service.config.Hosted.Provider = provider
 		if err := repository.WriteTenant(t.Context(), tracker.OrganizationID(org), corestore.Serving, func(w tenantstore.Writer) error {
 			if _, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: tracker.OrganizationID(org), ID: project, Name: "Example project", Slug: "example-project", Profile: "native"}, States: nativeFixtureStates()}); err != nil {
 				return err
@@ -86,9 +85,15 @@ func TestPostgresAccessCommandLookupOutages(t *testing.T) {
 					invitation.State = "pending"
 					provider.invitations[invitationID] = invitation
 					fault := &accessCommandFault{stage: route.stage, phase: route.phase, err: failure.err, skip: route.skip}
-					service.config.AccessRepository = accessCommandFaultRepository{Repository: repository, fault: fault}
-					defer func() { service.config.AccessRepository = repository }()
-					response := hostedOutageRequest(t, f, org, route.method, route.path, route.body, "application/json")
+					wrapped := cloneServiceWithConfig(t, service, func(cfg *Config) {
+						cfg.AccessRepository = accessCommandFaultRepository{Repository: repository, fault: fault}
+						hosted := *cfg.Hosted
+						hosted.Provider = provider
+						cfg.Hosted = &hosted
+					})
+					wrappedFixture := f
+					wrappedFixture.services = map[string]*Service{org: wrapped}
+					response := hostedOutageRequest(t, wrappedFixture, org, route.method, route.path, route.body, "application/json")
 					want := failure.want
 					if failure.name == "missing" && route.stage == "invitation" {
 						want = http.StatusNotFound

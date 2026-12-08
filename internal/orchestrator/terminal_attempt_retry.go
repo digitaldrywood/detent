@@ -281,6 +281,10 @@ func workAttemptMetadataHasPushedProduct(raw string) bool {
 }
 
 func (o *Orchestrator) retryMachineFailure(ctx context.Context, state *State, issue connector.Issue, attempt int, at time.Time, detail, host string) error {
+	return o.retryMachineFailureWithReceipt(ctx, state, issue, attempt, at, detail, host, nil)
+}
+
+func (o *Orchestrator) retryMachineFailureWithReceipt(ctx context.Context, state *State, issue connector.Issue, attempt int, at time.Time, detail, host string, execution runner.Execution) error {
 	if state == nil || o.connector == nil {
 		return errors.New("retry machine failure requires state and connector")
 	}
@@ -303,19 +307,7 @@ func (o *Orchestrator) retryMachineFailure(ctx context.Context, state *State, is
 			return fmt.Errorf("read retry workflow: %w", err)
 		}
 		var allowed bool
-		preferred := target
-		target, allowed = nativeRetryLane(states, issue.State, issue.State)
-		if !allowed {
-			target, allowed = nativeRetryLane(states, issue.State, preferred)
-		}
-		if !allowed {
-			for _, candidate := range states {
-				target, allowed = nativeRetryLane(states, issue.State, candidate.Name)
-				if allowed {
-					break
-				}
-			}
-		}
+		target, allowed = nativeMachineRetryLane(states, issue.State, issue.State, target)
 		if !allowed {
 			return errors.New("no dispatchable retry lane is reachable")
 		}
@@ -330,17 +322,12 @@ func (o *Orchestrator) retryMachineFailure(ctx context.Context, state *State, is
 	}
 	issue.State = target
 	retry := Retry{Issue: cloneIssue(issue), Attempt: max(attempt, 1), DueAt: at.Add(o.machineRetryDelay(attempt)), Error: o.operatorText(detail), WorkerHost: host}
-	if o.workflowMetrics != nil {
-		data, err := json.Marshal(retry)
-		if err != nil {
-			return fmt.Errorf("encode machine retry: %w", err)
-		}
-		if _, err := o.workflowMetrics.RecordWorkflowPhaseEvent(ctx, store.WorkflowPhaseEvent{
-			ProjectID: o.workflowMetricsProjectID(), IssueID: issue.ID, Identifier: issue.Identifier, IssueURL: issue.URL,
-			PhaseType: store.WorkflowPhaseTypeRecovery, PhaseName: "machine_retry", Status: "queued", StartedAt: at, FinishedAt: at, MetadataJSON: string(data),
-		}); err != nil {
-			return fmt.Errorf("persist machine retry: %w", err)
-		}
+	if receipt := runner.ExecutionRetryReceipt(execution); receipt != nil && !receipt.RetryEligibleAt.IsZero() {
+		retry.Attempt = max(receipt.Attempt, 1)
+		retry.DueAt = receipt.RetryEligibleAt
+	}
+	if err := o.persistMachineRetry(ctx, at, retry); err != nil {
+		return err
 	}
 	if state.Retry == nil {
 		state.Retry = make(map[string]Retry)
@@ -349,6 +336,23 @@ func (o *Orchestrator) retryMachineFailure(ctx context.Context, state *State, is
 	o.releaseTerminalAttemptClaim(ctx, state, issue, at)
 	delete(state.Blocked, issue.ID)
 	delete(state.Completed, issue.ID)
+	return nil
+}
+
+func (o *Orchestrator) persistMachineRetry(ctx context.Context, at time.Time, retry Retry) error {
+	if o.workflowMetrics == nil {
+		return nil
+	}
+	data, err := json.Marshal(retry)
+	if err != nil {
+		return fmt.Errorf("encode machine retry: %w", err)
+	}
+	if _, err := o.workflowMetrics.RecordWorkflowPhaseEvent(ctx, store.WorkflowPhaseEvent{
+		ProjectID: o.workflowMetricsProjectID(), IssueID: retry.Issue.ID, Identifier: retry.Issue.Identifier, IssueURL: retry.Issue.URL,
+		PhaseType: store.WorkflowPhaseTypeRecovery, PhaseName: "machine_retry", Status: "queued", StartedAt: at, FinishedAt: at, MetadataJSON: string(data),
+	}); err != nil {
+		return fmt.Errorf("persist machine retry: %w", err)
+	}
 	return nil
 }
 

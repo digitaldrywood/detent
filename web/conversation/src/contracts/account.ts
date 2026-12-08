@@ -612,6 +612,7 @@ export const ProviderCapacity = Schema.Struct({
   provider: Schema.String,
   backend: Schema.String,
   account_alias: Schema.String,
+  account_label: Schema.optional(Schema.String),
   shared_account_alias: Schema.optional(Schema.String),
   models: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
   max_concurrent: Schema.optional(Schema.Number),
@@ -727,6 +728,8 @@ export const FleetRunner = Schema.Struct({
   capacity_limit: Schema.Number,
   reported_capacity: Schema.Number,
   provider_capacity: Schema.Array(ProviderCapacity),
+  check_only: Schema.optional(Schema.Boolean),
+  tags: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
   has_heartbeat: Schema.optional(Schema.Boolean),
   last_heartbeat_at: Schema.String,
   leases: Schema.Array(RunnerLease),
@@ -1043,6 +1046,39 @@ export const ProjectSpriteAllocation = Schema.Struct({
   revision: Schema.String,
 });
 
+export const ProjectSpriteMetrics = Schema.Struct({
+  project_id: Schema.String,
+  window: Schema.String,
+  window_start: Schema.String,
+  window_end: Schema.String,
+  sample_truncated: Schema.optional(Schema.Boolean),
+  total_jobs: Schema.Number,
+  queued_jobs: Schema.Number,
+  running_jobs: Schema.Number,
+  succeeded_jobs: Schema.Number,
+  failed_jobs: Schema.Number,
+  cancelled_jobs: Schema.Number,
+  failure_attribution: Schema.Struct({
+    source: Schema.Number,
+    instance: Schema.Number,
+    unattributed: Schema.Number,
+  }),
+  claimed_jobs: Schema.Number,
+  finished_jobs: Schema.Number,
+  queue_wait_p50_seconds: Schema.Number,
+  queue_wait_p90_seconds: Schema.Number,
+  run_duration_p50_seconds: Schema.Number,
+  run_duration_p90_seconds: Schema.Number,
+  sprite_active_minutes: Schema.Number,
+  offload: Schema.Struct({
+    remote_jobs_total: Schema.Number,
+    remote_jobs_succeeded: Schema.Number,
+    remote_jobs_failed: Schema.Number,
+    remote_jobs_in_flight: Schema.Number,
+  }),
+});
+export type ProjectSpriteMetrics = typeof ProjectSpriteMetrics.Type;
+
 /** Provider secret presence; credentials are write-only. */
 export const ProjectSecretStatus = Schema.Struct({
  kind: Schema.String,
@@ -1095,6 +1131,7 @@ const SelectionLevel = Schema.Struct({
   max_session_duration_ms: Schema.optional(Schema.Number), max_session_tokens: Schema.optional(Schema.Number),
 });
 const SelectionStage = Schema.Struct({
+  backend: Schema.optional(Schema.String),
   model: Schema.optional(Schema.String), effort: Schema.optional(Schema.String),
   level: Schema.optional(Schema.String), issue_complexity: Schema.optional(Schema.Boolean),
 });

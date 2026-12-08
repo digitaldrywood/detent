@@ -40,7 +40,7 @@ func (s *Service) entryKeyReadAuthority(next echo.HandlerFunc) echo.HandlerFunc 
 		}
 		body, err := io.ReadAll(c.Request().Body)
 		if err != nil {
-			return s.invalidAPIRequest(c, err)
+			return s.InvalidAPIRequest(c, err)
 		}
 		c.Request().Body = io.NopCloser(bytes.NewReader(body))
 		var call struct {
@@ -56,7 +56,7 @@ func (s *Service) entryKeyReadAuthority(next echo.HandlerFunc) echo.HandlerFunc 
 			}
 			claims, err = s.currentEntryOriginClaims(c.Request().Context(), string(encoded))
 			if err != nil {
-				return s.nativeAPIError(c, err)
+				return s.NativeAPIError(c, err)
 			}
 			c.Set(hostedSharedClaimsKey, claims)
 		}
@@ -76,12 +76,12 @@ func (s *Service) entryKeyReadAuthority(next echo.HandlerFunc) echo.HandlerFunc 
 		err = read()
 		if errors.Is(err, corestore.ErrNotFound) && claims.Key.Kind == "service" {
 			if err := s.ensureEntryServicePrincipal(c.Request().Context(), claims); err != nil {
-				return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+				return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 			}
 			err = read()
 		}
 		if err != nil && !c.Response().Committed {
-			return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+			return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 		}
 		return err
 	}

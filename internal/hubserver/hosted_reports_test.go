@@ -1,28 +1,44 @@
 package hubserver
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/labstack/echo/v4"
+
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/hubserver/analytics"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/requestmetrics"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
+	"github.com/digitaldrywood/detent/internal/mcp"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/usagecost"
 )
@@ -35,7 +51,7 @@ func TestReportsShippedPopulation(t *testing.T) {
 		created := from.Add(-time.Hour)
 		service := newPostgresNativeService(t, Config{RunDetails: &memoryRunDetails{}, Clock: func() time.Time { return to }})
 		repository := service.config.TenantRepository
-		content := eventstore.NewContent(service.runDetailStore())
+		content := eventstore.NewContent(service.RunDetailStore())
 		for _, org := range []tracker.OrganizationID{"org_first", "org_first_second"} {
 			t.Run(string(org), func(t *testing.T) {
 				ctx := t.Context()
@@ -143,7 +159,7 @@ func TestReportsShippedPopulation(t *testing.T) {
 		w := operatortool.AnalyticsWindow{From: to.Add(-48 * time.Hour), To: to, Bucket: time.Hour}
 		service := newPostgresNativeService(t, Config{RunDetails: &memoryRunDetails{}, Clock: func() time.Time { return to }})
 		repository := service.config.TenantRepository
-		content := eventstore.NewContent(service.runDetailStore())
+		content := eventstore.NewContent(service.RunDetailStore())
 		for _, org := range []tracker.OrganizationID{"org_first", "org_first_second"} {
 			t.Run(string(org), func(t *testing.T) {
 				ctx := t.Context()
@@ -277,7 +293,7 @@ func TestReportsShippedPopulation(t *testing.T) {
 					var cost billingstore.CostObservation
 					if amount != nil {
 						observation := usagecost.Observation{Provider: "example", ProviderAccount: "example", SourceID: name, ResourceID: name, AttemptID: name, WorkItemID: string(id), Model: "example-model", Bucket: "runner_api", Metric: "tokens", Unit: "tokens", Currency: "USD", Revision: 1, From: at.Add(-time.Minute), To: at, AmountMicros: amount, Coverage: "complete"}
-						costRef, err := service.runDetailStore().StoreDetail(ctx, string(org), encode(observation))
+						costRef, err := service.RunDetailStore().StoreDetail(ctx, string(org), encode(observation))
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -391,7 +407,7 @@ func TestReportsFirstTryHistory(t *testing.T) {
 	now := time.Date(2026, time.November, 6, 18, 0, 0, 0, time.UTC)
 	service := newPostgresNativeService(t, Config{RunDetails: &memoryRunDetails{}, Clock: func() time.Time { return now.Add(-96 * time.Hour) }})
 	repository := service.config.TenantRepository
-	content := eventstore.NewContent(service.runDetailStore())
+	content := eventstore.NewContent(service.RunDetailStore())
 	encode := func(value any) []byte {
 		raw, err := json.Marshal(value)
 		if err != nil {
@@ -553,3 +569,395 @@ func TestReportsFirstTryHistory(t *testing.T) {
 }
 
 func reportsPercent(value float64) *float64 { return &value }
+
+type hostedReportReadAcquireKey struct{}
+type hostedReportReadAcquireGuard struct {
+	nested atomic.Bool
+	cancel context.CancelFunc
+}
+
+type hostedReportReadPoolTrace struct{}
+
+func (hostedReportReadPoolTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	return ctx
+}
+func (hostedReportReadPoolTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+func (hostedReportReadPoolTrace) TraceAcquireStart(ctx context.Context, pool *pgxpool.Pool, _ pgxpool.TraceAcquireStartData) context.Context {
+	guard, _ := ctx.Value(hostedReportReadAcquireKey{}).(*hostedReportReadAcquireGuard)
+	if guard != nil && pool.Stat().AcquiredConns() != 0 {
+		guard.nested.Store(true)
+		guard.cancel()
+	}
+	return ctx
+}
+func (hostedReportReadPoolTrace) TraceAcquireEnd(context.Context, *pgxpool.Pool, pgxpool.TraceAcquireEndData) {
+}
+
+func TestHostedReportsAndBoardMCPReads(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	f := newHostedSecurityFixture(t, func(cfg *Config) {
+		cfg.Clock = func() time.Time { return now }
+		cfg.RunDetails = &memoryRunDetails{}
+	})
+	states := []tracker.NativeState{{Name: "Todo", Dispatchable: true}, {Name: "In Progress", Dispatchable: true}, {Name: "Done", Terminal: true}}
+	scope := hubscope.NativeScope{Organization: "org_security", Project: f.project}
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		project, err := w.ProjectRecord(t.Context(), scope.Project)
+		if err != nil {
+			return err
+		}
+		project.States = states
+		if _, err := w.UpdateProjectRecord(t.Context(), project); err != nil {
+			return err
+		}
+		_, err = w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: scope.Organization, ID: "prj_other", Name: "foreign-project-sentinel", Profile: "github_compatible"}, States: states})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	other := f
+	other.project = "prj_other"
+	issue := seedAnalyticsTestWorkItem(t, f.service, scope.Organization, scope.Project, "analytics-residence", 1, "lane residence", "Todo", now.Add(-6*time.Minute))
+	transitionAnalyticsTestWorkItem(t, f.service, scope, issue.WorkItemID, "In Progress", now.Add(-2*time.Minute))
+	call := func(user hostedSecurityUser, name string, args map[string]any) (*httptest.ResponseRecorder, json.RawMessage) {
+		t.Helper()
+		payload := map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": name, "arguments": args, "_meta": json.RawMessage(fleetProtocolMeta)}}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(string(raw)))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+		request.Header.Set("Mcp-Method", "tools/call")
+		request.Header.Set("Mcp-Name", name)
+		request.AddCookie(&http.Cookie{Name: hostedCookie, Value: user.token})
+		request.Header.Set("X-CSRF-Token", hostedCSRF(user.token))
+		response := httptest.NewRecorder()
+		f.service.Handler().ServeHTTP(response, request)
+		var envelope struct {
+			Result struct {
+				Data json.RawMessage `json:"structuredContent"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
+			t.Fatalf("response %s", response.Body.String())
+		}
+		return response, envelope.Result.Data
+	}
+	for _, grant := range []string{"native", "github", "both"} {
+		user := f.user(t, grant, "member", grant+"@example.test", "", "")
+		if grant != "github" {
+			f.grant(t, user, false, false)
+		}
+		if grant != "native" {
+			other.grant(t, user, false, false)
+		}
+		for _, name := range []string{operatortool.Dashboard, operatortool.BoardState} {
+			t.Run(grant+"/"+name, func(t *testing.T) {
+				response, raw := call(user, name, map[string]any{})
+				var board nativeBoardResult
+				if err := json.Unmarshal(raw, &board); err != nil || response.Code != http.StatusOK || board.GeneratedAt.IsZero() {
+					t.Fatalf("hosted board: %s err=%v", response.Body.String(), err)
+				}
+				want := 1
+				if grant == "github" {
+					want = 0
+				}
+				if len(board.Projects) != want || strings.Contains(string(raw), "prj_other") || grant == "github" && strings.Contains(string(raw), string(f.project)) {
+					t.Fatalf("hosted board project authority: %s", raw)
+				}
+			})
+		}
+		t.Run(grant+"/organization reports", func(t *testing.T) {
+			for _, filter := range []bool{false, true} {
+				args := map[string]any{"scope": "organization", "range": "24h"}
+				if filter {
+					args["projects"] = []string{string(f.project), "prj_ungranted"}
+					args["types"] = []string{"bug"}
+				}
+				response, raw := call(user, operatortool.Reports, args)
+				var report postgresOrganizationProductivity
+				if err := json.Unmarshal(raw, &report); err != nil || response.Code != http.StatusOK || report.OrganizationID != "org_security" {
+					t.Fatalf("organization response=%s err=%v", response.Body.String(), err)
+				}
+				want := 1
+				if grant == "both" && !filter {
+					want = 2
+				}
+				if grant == "github" && filter {
+					want = 0
+				}
+				if len(report.Projects) != want {
+					t.Fatalf("project count=%d want=%d", len(report.Projects), want)
+				}
+				if grant == "native" && strings.Contains(string(raw), "prj_other") || grant == "github" && strings.Contains(string(raw), string(f.project)) || strings.Contains(string(raw), "prj_ungranted") {
+					t.Fatalf("organization leaked project: %s", raw)
+				}
+				assertProductivitySums(t, report)
+			}
+		})
+		for _, name := range []string{operatortool.AnalyticsDashboard, operatortool.TimeSeries, operatortool.Reports} {
+			t.Run(grant+"/stdio-http-parity/"+name, func(t *testing.T) {
+				response, raw := call(user, name, map[string]any{})
+				if response.Code != http.StatusOK || len(raw) == 0 {
+					t.Fatalf("read %s", response.Body.String())
+				}
+				var report analytics.NativeAnalyticsReport
+				if err := json.Unmarshal(raw, &report); err != nil {
+					t.Fatal(err)
+				}
+				if report.Requests != nil || report.RouteLatency != nil {
+					t.Fatalf("member received tenant-wide traffic: %s", raw)
+				}
+				request := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+				request.AddCookie(&http.Cookie{Name: hostedCookie, Value: user.token})
+				c := f.service.echo.NewContext(request, httptest.NewRecorder())
+				c.SetPath("/mcp")
+				authorityContexts := make(chan context.Context, 1)
+				if err := f.service.operatorAuthority(func(c echo.Context) error {
+					authorityContexts <- context.WithoutCancel(c.Request().Context())
+					return nil
+				})(c); err != nil {
+					t.Fatal(err)
+				}
+				if len(authorityContexts) == 0 {
+					t.Fatal("current application authority unavailable")
+				}
+				authorityContext := context.WithoutCancel(<-authorityContexts)
+				authorityContext = operatortool.BindConnection(authorityContext, "analytics-"+grant+"-"+name, "analytics-test")
+				stdio := hostedAnalyticsStdioCall(t, authorityContext, hostedOperatorExecutor{f.service}, name)
+				if string(stdio) != string(raw) {
+					t.Fatalf("stdio/HTTP application divergence:\n%s\n%s", stdio, raw)
+				}
+			})
+		}
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			member, err := w.AccessMember(t.Context(), user.identity.Subject)
+			if err != nil {
+				return err
+			}
+			for _, project := range []tracker.ProjectID{f.project, other.project} {
+				if err := w.DeleteAccessProjectGrant(t.Context(), user.identity.Subject, project); err != nil {
+					return err
+				}
+				if err := w.DeleteAccessTokenGrant(t.Context(), member.PrincipalID, project); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{operatortool.Dashboard, operatortool.BoardState} {
+			response, raw := call(user, name, map[string]any{"project_id": string(f.project)})
+			if len(raw) > 0 || !strings.Contains(response.Body.String(), `"isError":true`) {
+				t.Fatalf("revoked grant %s", response.Body.String())
+			}
+		}
+	}
+
+	m := f.service.requestMetrics
+	m.Record(now.Add(-time.Minute), "GET /items/:item", "runner", "runner_report", 200, 10*time.Millisecond)
+	if err := m.Flush(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+	owner := f.user(t, "owner", "owner", "owner@example.test", "", "")
+	f.grant(t, owner, false, false)
+	response, raw := call(owner, operatortool.Reports, map[string]any{})
+	var adminReport analytics.NativeAnalyticsReport
+	if err := json.Unmarshal(raw, &adminReport); err != nil || response.Code != http.StatusOK || adminReport.Requests == nil || len(adminReport.Requests.Callers) != 1 || adminReport.Requests.Callers[0].Caller != "runner_report" {
+		t.Fatalf("admin MCP traffic: %s err=%v", response.Body.String(), err)
+	}
+	response, raw = call(owner, operatortool.TimeSeries, map[string]any{"window": "2h", "bucket": "1h"})
+	adminReport = analytics.NativeAnalyticsReport{}
+	if err := json.Unmarshal(raw, &adminReport); err != nil || response.Code != http.StatusOK || adminReport.RouteLatency == nil {
+		t.Fatalf("admin MCP route latency: %s err=%v", response.Body.String(), err)
+	}
+	recorded := slices.IndexFunc(adminReport.RouteLatency.Buckets, func(bucket requestmetrics.Bucket) bool { return bucket.Route == "GET /items/:item" })
+	if recorded < 0 || adminReport.RouteLatency.Buckets[recorded].StatusClass != "2xx" || adminReport.RouteLatency.Buckets[recorded].Count != 1 || adminReport.RouteLatency.Buckets[recorded].P95 != 10 {
+		t.Fatalf("admin MCP route latency buckets: %+v", adminReport.RouteLatency.Buckets)
+	}
+	t.Run("diagnostics and reports reads beside a held writer", func(t *testing.T) {
+		if err := f.service.stopGitHubWebhookMaintenance(); err != nil {
+			t.Fatal(err)
+		}
+		if f.service.outbox != nil {
+			f.service.outbox.stop()
+		}
+		f.service.workerCancel()
+		select {
+		case <-f.service.workerDone:
+		case <-t.Context().Done():
+			t.Fatalf("timed out waiting for service worker shutdown: %v", t.Context().Err())
+		}
+		select {
+		case <-f.service.secretRewrapDone:
+		case <-t.Context().Done():
+			t.Fatalf("timed out waiting for secret rewrap shutdown: %v", t.Context().Err())
+		}
+		poolConfig, err := f.service.config.Postgres.Connection.PoolConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		poolConfig.MaxConns = 4
+		poolConfig.ConnConfig.Tracer = hostedReportReadPoolTrace{}
+		pool, err := pgxpool.NewWithConfig(t.Context(), poolConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		guarded, err := postgres.NewRepository(t.Context(), pool, postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1})
+		if err != nil {
+			pool.Close()
+			t.Fatal(err)
+		}
+		oldTenant, oldAccess, oldBilling := f.service.config.TenantRepository, f.service.config.AccessRepository, f.service.config.BillingRepository
+		oldDatabase, oldMetrics, oldDatabaseBilling := f.service.database.postgres, f.service.requestMetrics.Repository, f.service.database.billingRepository
+		f.service.config.TenantRepository, f.service.config.AccessRepository, f.service.config.BillingRepository = guarded, guarded, guarded
+		f.service.database.postgres, f.service.requestMetrics.Repository, f.service.database.billingRepository = guarded, guarded, guarded
+		defer func() {
+			f.service.config.TenantRepository, f.service.config.AccessRepository, f.service.config.BillingRepository = oldTenant, oldAccess, oldBilling
+			f.service.database.postgres, f.service.requestMetrics.Repository, f.service.database.billingRepository = oldDatabase, oldMetrics, oldDatabaseBilling
+			_ = guarded.Close()
+		}()
+		request := httptest.NewRequest(http.MethodPost, "/mcp", nil).WithContext(t.Context())
+		request.AddCookie(&http.Cookie{Name: hostedCookie, Value: owner.token})
+		c := f.service.echo.NewContext(request, httptest.NewRecorder())
+		c.SetPath("/mcp")
+		authorityContexts := make(chan context.Context, 1)
+		if err := f.service.operatorAuthority(func(c echo.Context) error {
+			authorityContexts <- context.WithoutCancel(c.Request().Context())
+			return nil
+		})(c); err != nil || len(authorityContexts) == 0 {
+			t.Fatalf("operator authority: %v", err)
+		}
+		authorityContext := operatortool.BindConnection(<-authorityContexts, "reports-held-writer", "reports-test")
+		credential, err := currentHubOperator(authorityContext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		window := operatortool.AnalyticsWindow{From: now.Add(-2 * time.Hour), To: now, Bucket: time.Hour}
+		type projectReportResult struct {
+			report hostedReportsReport
+			found  bool
+		}
+		readProjectReport := func(ctx context.Context) (any, error) {
+			projects, found, err := f.service.reportsReadableProjects(ctx, credential, string(f.project))
+			if err != nil || !found {
+				return projectReportResult{found: found}, err
+			}
+			result, err := f.service.readPostgresHostedReport(ctx, credential, projects, window, reportsFilter{}, true)
+			return projectReportResult{report: result, found: found}, err
+		}
+		for _, read := range []struct {
+			name string
+			run  func(context.Context) (any, error)
+		}{
+			{"diagnostics", func(ctx context.Context) (any, error) {
+				return f.service.readCloudDiagnostics(ctx, credential, window)
+			}},
+			{"reports", readProjectReport},
+			{"reports revoked grants", readProjectReport},
+		} {
+			t.Run(read.name, func(t *testing.T) {
+				if read.name == "reports revoked grants" {
+					if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+						member, err := w.AccessMember(t.Context(), owner.identity.Subject)
+						member.Role = "member"
+						return errors.Join(err, w.UpdateAccessMember(t.Context(), member), w.DeleteAccessProjectGrant(t.Context(), owner.identity.Subject, scope.Project))
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want, err := read.run(authorityContext)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(testenv.WaitContext(t, authorityContext))
+				defer cancel()
+				writer, err := hostedPostgresAdmin(t, f.service).BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer writer.Rollback()
+				if _, err := writer.ExecContext(ctx, "UPDATE projects SET name=name WHERE organization_id=$1 AND id=$2", scope.Organization, scope.Project); err != nil {
+					t.Fatal(err)
+				}
+				repository := f.service.config.TenantRepository.(*postgres.Repository)
+				connection := operatortool.CurrentConnection(ctx)
+				resolve := connection.Resolve
+				connection.Resolve = func(ctx context.Context) (operatortool.Authority, error) {
+					if held := repository.Stats().AcquiredConns(); held != 0 {
+						return operatortool.Authority{}, fmt.Errorf("reports authority retained %d PostgreSQL connections", held)
+					}
+					authority, err := resolve(ctx)
+					if err != nil {
+						return authority, err
+					}
+					check := authority.Check
+					authority.Check = func(ctx context.Context, requirement operatortool.Requirement) error {
+						if held := repository.Stats().AcquiredConns(); held != 0 {
+							return fmt.Errorf("reports authorization retained %d PostgreSQL connections", held)
+						}
+						return check(ctx, requirement)
+					}
+					return authority, nil
+				}
+				ctx = operatortool.WithConnection(ctx, connection)
+				guard := &hostedReportReadAcquireGuard{cancel: cancel}
+				ctx = context.WithValue(ctx, hostedReportReadAcquireKey{}, guard)
+				got, err := read.run(ctx)
+				if guard.nested.Load() {
+					t.Fatal("reports read requested another reader while holding the only connection")
+				}
+				if err != nil {
+					t.Fatalf("read beside held writer: %v", err)
+				}
+				if result, ok := got.(projectReportResult); ok {
+					if found := read.name == "reports"; result.found != found {
+						t.Fatalf("project report readable = %t, want %t", result.found, found)
+					}
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("response changed beside held writer:\ngot: %+v\nwant: %+v", got, want)
+				}
+			})
+		}
+	})
+}
+
+func hostedAnalyticsStdioCall(t *testing.T, ctx context.Context, executor mcp.Executor, name string) json.RawMessage {
+	t.Helper()
+	input, inputWriter := io.Pipe()
+	output, outputWriter := io.Pipe()
+	done := make(chan error, 1)
+	t.Cleanup(func() { input.Close(); inputWriter.Close(); output.Close(); outputWriter.Close() })
+	go func() { done <- mcp.NewServer(executor, "test").Serve(ctx, input, outputWriter) }()
+	request := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + name + `","arguments":{},"_meta":` + fleetProtocolMeta + `}}` + "\n"
+	if _, err := io.WriteString(inputWriter, request); err != nil {
+		t.Fatal(err)
+	}
+	var envelope struct {
+		Result struct {
+			Data json.RawMessage `json:"structuredContent"`
+		} `json:"result"`
+	}
+	var frame json.RawMessage
+	if err := json.NewDecoder(output).Decode(&frame); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(frame, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if err := inputWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(envelope.Result.Data) == 0 || string(envelope.Result.Data) == "null" {
+		t.Fatalf("stdio frame=%s", frame)
+	}
+	return envelope.Result.Data
+}

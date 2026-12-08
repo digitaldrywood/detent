@@ -159,6 +159,16 @@ func attemptFromPG(row pgquery.NativeAttempt) leasestore.Attempt {
 	if row.IdentitySequence.Valid {
 		result.IdentitySequence, result.Identity = row.IdentitySequence.Int64, attemptIdentityFromPG(row)
 	}
+	if row.RetryAttempt.Valid && row.RetryEligibleAt != nil {
+		receipt := &tracker.NativeRetryReceipt{
+			Attempt:         int(row.RetryAttempt.Int32),
+			RetryEligibleAt: row.RetryEligibleAt.UTC(),
+		}
+		if row.RetrySignature != nil {
+			receipt.Signature = *row.RetrySignature
+		}
+		result.Retry = receipt
+	}
 	return result
 }
 
@@ -251,7 +261,7 @@ func (s *session) AttemptPage(ctx context.Context, issueID int64, cursor leasest
 	return page, nil
 }
 
-const sourceCheckpointAttempts = `SELECT organization_id,id,project_id,issue_id,lease_id,fencing_token,run_id,sequence,status,work_item_revision,dispatch_generation,payload_object_key,checkpoint_object_key,artifacts_object_key,started_at,updated_at,started_at_submicro_ns,runner_tokens_recorded,cleanup_acknowledged_at,runtime_heartbeat_at,runtime_summary_sequence,claim_disposition,local_attempt_id,local_attempt_id_recorded,checkpoint_preserves_source,worker_cleanup_required,usage_pending_sequence,usage_projected_sequence,failure_sequence,failure_example,failure_class,failure_landing_observed_at,worker_pid,worker_pgid,worker_started_at,worker_start_key,worker_runner_id,worker_retired_at,` + attemptIdentitySelect + `,verdict_evidence_revision,verdict_attempted_step,verdict_success,verdict_outcome,verdict_reason,verdict_next_step,verdict_disposition,verdict_round_id
+const sourceCheckpointAttempts = `SELECT organization_id,id,project_id,issue_id,lease_id,fencing_token,run_id,sequence,status,work_item_revision,dispatch_generation,payload_object_key,checkpoint_object_key,artifacts_object_key,started_at,updated_at,started_at_submicro_ns,runner_tokens_recorded,cleanup_acknowledged_at,runtime_heartbeat_at,runtime_summary_sequence,claim_disposition,local_attempt_id,local_attempt_id_recorded,checkpoint_preserves_source,worker_cleanup_required,usage_pending_sequence,usage_projected_sequence,failure_sequence,failure_example,failure_class,failure_landing_observed_at,worker_pid,worker_pgid,worker_started_at,worker_start_key,worker_runner_id,worker_retired_at,` + attemptIdentitySelect + `,verdict_evidence_revision,verdict_attempted_step,verdict_success,verdict_outcome,verdict_reason,verdict_next_step,verdict_disposition,verdict_round_id,retry_attempt,retry_eligible_at,retry_signature
 FROM native_attempts WHERE organization_id=$1 AND issue_id=$2
 AND checkpoint_object_key IS NOT NULL AND checkpoint_preserves_source IS DISTINCT FROM FALSE
 ORDER BY fencing_token DESC LIMIT $3`
@@ -293,7 +303,7 @@ func (s *session) SourceCheckpointAttempts(ctx context.Context, issueID int64, l
 	return attempts, nil
 }
 
-const sourceCheckpointAttemptPage = `SELECT organization_id,id,project_id,issue_id,lease_id,fencing_token,run_id,sequence,status,work_item_revision,dispatch_generation,payload_object_key,checkpoint_object_key,artifacts_object_key,started_at,updated_at,started_at_submicro_ns,runner_tokens_recorded,cleanup_acknowledged_at,runtime_heartbeat_at,runtime_summary_sequence,claim_disposition,local_attempt_id,local_attempt_id_recorded,checkpoint_preserves_source,worker_cleanup_required,usage_pending_sequence,usage_projected_sequence,failure_sequence,failure_example,failure_class,failure_landing_observed_at,worker_pid,worker_pgid,worker_started_at,worker_start_key,worker_runner_id,worker_retired_at,` + attemptIdentitySelect + `,verdict_evidence_revision,verdict_attempted_step,verdict_success,verdict_outcome,verdict_reason,verdict_next_step,verdict_disposition,verdict_round_id
+const sourceCheckpointAttemptPage = `SELECT organization_id,id,project_id,issue_id,lease_id,fencing_token,run_id,sequence,status,work_item_revision,dispatch_generation,payload_object_key,checkpoint_object_key,artifacts_object_key,started_at,updated_at,started_at_submicro_ns,runner_tokens_recorded,cleanup_acknowledged_at,runtime_heartbeat_at,runtime_summary_sequence,claim_disposition,local_attempt_id,local_attempt_id_recorded,checkpoint_preserves_source,worker_cleanup_required,usage_pending_sequence,usage_projected_sequence,failure_sequence,failure_example,failure_class,failure_landing_observed_at,worker_pid,worker_pgid,worker_started_at,worker_start_key,worker_runner_id,worker_retired_at,` + attemptIdentitySelect + `,verdict_evidence_revision,verdict_attempted_step,verdict_success,verdict_outcome,verdict_reason,verdict_next_step,verdict_disposition,verdict_round_id,retry_attempt,retry_eligible_at,retry_signature
 FROM native_attempts WHERE organization_id=$1 AND issue_id=$2
 AND checkpoint_object_key IS NOT NULL AND checkpoint_preserves_source IS DISTINCT FROM FALSE
 AND ($3::bigint=0 OR fencing_token<$3::bigint)
@@ -655,7 +665,7 @@ func (s *session) LeaseMutationReservation(ctx context.Context, id tracker.Lease
 		return claimstore.ProviderReservation{}, corestore.ErrNotFound
 	}
 	h := rows[0].ProviderReservation
-	report := providercapacity.Report{Provider: h.Provider, Backend: h.Backend, AccountAlias: h.AccountAlias, SharedAccountAlias: h.SharedAccountAlias, Billing: h.Billing, MaxConcurrent: int(h.MaxConcurrent), Availability: h.Availability, ObservedAt: h.ObservedAt, Models: []string{}, ModelDetails: []providercapacity.ModelDetail{}, UsageWindows: []providercapacity.UsageWindow{}}
+	report := providercapacity.Report{Provider: h.Provider, Backend: h.Backend, AccountAlias: h.AccountAlias, AccountLabel: h.AccountLabel, SharedAccountAlias: h.SharedAccountAlias, Billing: h.Billing, MaxConcurrent: int(h.MaxConcurrent), Availability: h.Availability, ObservedAt: h.ObservedAt, Models: []string{}, ModelDetails: []providercapacity.ModelDetail{}, UsageWindows: []providercapacity.UsageWindow{}}
 	if h.ResetAt != nil {
 		report.ResetAt = *h.ResetAt
 	}

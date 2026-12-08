@@ -40,8 +40,8 @@ type budgetOverrideCommand struct {
 }
 
 func (s *Service) registerBudgetOverrideRoutes(e *echo.Echo) {
-	e.GET(hubapi.NativeBase+"/budget-override", s.getBudgetOverride, s.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
-	write := s.requireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeAdmin)
+	e.GET(hubapi.NativeBase+"/budget-override", s.getBudgetOverride, s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
+	write := s.RequireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeAdmin)
 	e.PUT(hubapi.NativeBase+"/budget-override", s.putBudgetOverride, write)
 	e.DELETE(hubapi.NativeBase+"/budget-override", s.deleteBudgetOverride, write)
 }
@@ -55,7 +55,7 @@ func (s *Service) getBudgetOverride(c echo.Context) error {
 	scope := hubscope.NativeRequestScope(c)
 	var value postgres.BudgetOverride
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		owner, ok := r.(postgres.BudgetOverrideReader)
@@ -67,7 +67,7 @@ func (s *Service) getBudgetOverride(c echo.Context) error {
 		return err
 	})
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, budgetOverrideResponse(value))
 }
@@ -83,7 +83,7 @@ func (s *Service) deleteBudgetOverride(c echo.Context) error {
 func (s *Service) writeBudgetOverride(c echo.Context, clear bool) error {
 	var command budgetOverrideCommand
 	if err := hubapi.DecodeAPIJSON(c, &command); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	ctx := c.Request().Context()
 	result, err := s.executeBudgetOverride(ctx, hubscope.NativeRequestScope(c), command, clear)
@@ -91,7 +91,7 @@ func (s *Service) writeBudgetOverride(c echo.Context, clear bool) error {
 		err = hubapi.NativePublicInvalid("Budget override exceeds the current project policy")
 	}
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSONBlob(http.StatusOK, result)
 }
@@ -133,7 +133,7 @@ func (s *Service) executeBudgetOverride(ctx context.Context, scope hubscope.Nati
 	var record projectstore.Metadata
 	var previous postgres.BudgetOverride
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
 			return err
 		}
 		var err error
@@ -177,17 +177,17 @@ func (s *Service) executeBudgetOverride(ctx context.Context, scope hubscope.Nati
 	if err != nil {
 		return nil, err
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	receipt, err := content.PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization, ActorID: scope.Credential.ID, Operation: operation, CommandKey: command.IdempotencyKey, RequestHash: hash}, raw)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
+	if err := s.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return nil, err
 	}
 	var replay *eventstore.Receipt
 	err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
 		}
 		existing, err := w.ReplayReceipt(ctx, scope.Credential.ID, operation, command.IdempotencyKey)

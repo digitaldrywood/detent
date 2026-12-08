@@ -14,14 +14,33 @@ func ShellQuote(value string) string {
 }
 
 func BootstrapScript(organization tracker.OrganizationID, hubURL, setup, command, version string) string {
+	return bootstrapScript(organization, hubURL, setup, command, version, false)
+}
+
+func ForkBootstrapScript(organization tracker.OrganizationID, hubURL, setup, command, version string) string {
+	return bootstrapScript(organization, hubURL, setup, command, version, true)
+}
+
+func bootstrapScript(organization tracker.OrganizationID, hubURL, setup, command, version string, forked bool) string {
 	if strings.TrimSpace(setup) == "" {
 		setup = ":"
+	}
+	reset := ""
+	if forked {
+		reset = `printf "Inherited runner identity reset started\n"
+if command -v sprite-env >/dev/null 2>&1; then
+  sprite-env curl -X POST 'http://sprite/v1/services/detent-runner/stop?duration=1s' >/dev/null 2>&1 || true
+fi
+rm -f -- "$HOME/.config/detent-runner/identity.json" "$HOME/.config/detent-runner/global.yaml" "$HOME/.config/detent-runner/detent.log" "$HOME/.local/lib/detent-sprite-runner/start"
+rm -rf -- "$HOME/detent-runner" "${DETENT_LOCAL_WORKSPACE_ROOT:-/tmp/detent-runner/work}"
+printf "Inherited runner identity reset completed\n"
+`
 	}
 	return fmt.Sprintf(`set -euo pipefail
 set +x
 export DETENT_ORGANIZATION_ID=%s
 export DETENT_HUB_URL=%s
-export TMPDIR="$HOME/detent-runner/.tmp"
+%sexport TMPDIR="$HOME/detent-runner/.tmp"
 mkdir -p -- "$TMPDIR"
 printf "Customer setup started\n"
 (
@@ -33,12 +52,12 @@ trap 'rm -f -- "$bootstrap"' EXIT
 curl --fail --silent --show-error --location %s --output "$bootstrap" 2>&1
 printf '%%s\n' %s | bash "$bootstrap" --version %s 2>&1
 printf "Runner bootstrap completed\n"
-`, ShellQuote(string(organization)), ShellQuote(hubURL), setup, ShellQuote(fmt.Sprintf(spriteBootstrapSource, version)), ShellQuote(command), ShellQuote(version))
+`, ShellQuote(string(organization)), ShellQuote(hubURL), reset, setup, ShellQuote(fmt.Sprintf(spriteBootstrapSource, version)), ShellQuote(command), ShellQuote(version))
 }
 
 func BootstrapDiagnostic(line string) string {
 	switch line {
-	case "Customer setup started", "Customer setup completed", "Runner bootstrap started", "Runner bootstrap completed":
+	case "Inherited runner identity reset started", "Inherited runner identity reset completed", "Customer setup started", "Customer setup completed", "Runner bootstrap started", "Runner bootstrap completed":
 		return line
 	}
 	for _, stage := range []struct{ prefix, safe string }{

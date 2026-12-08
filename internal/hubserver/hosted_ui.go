@@ -210,12 +210,12 @@ func (s *Service) hostedEvents(c echo.Context) error {
 	initialScope := hubscope.NativeScope{Organization: tracker.OrganizationID(s.appOrganizationID()), Project: tracker.ProjectID(c.Param("project")), Credential: initial}
 	if err := s.requireHostedProject(c.Request().Context(), nil, initialScope, false); err != nil {
 		if hubapi.IsNativeNotFound(err) {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		return s.hostedJSONError(c, http.StatusForbidden, "Project access is required for events")
 	}
 	if err := s.requireBoardRecordProject(c.Request().Context(), initialScope); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	workspaceID := c.QueryParam("workspace")
 	workItemID := c.QueryParam("work_item")
@@ -225,27 +225,27 @@ func (s *Service) hostedEvents(c echo.Context) error {
 			return requireDashboardRecordItem(readCtx, r, initialScope, workItemID)
 		})
 		if err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 	}
 	if workspaceID != "" {
 		if _, err := s.readWorkspace(c.Request().Context(), initialScope, workspaceID); err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 	}
 	if err := s.hostedAudit(c.Request().Context(), initial.Hosted, "action", "GET /projects/:project/events", string(initialScope.Project), http.StatusOK); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	board := c.QueryParam("board") == "true"
 	if board {
 		if workspaceID != "" || workItemID != "" {
-			return s.nativeAPIError(c, hubapi.NativePublicInvalid("board stream cannot include a workspace or item"))
+			return s.NativeAPIError(c, hubapi.NativePublicInvalid("board stream cannot include a workspace or item"))
 		}
 		params := c.Request().URL.Query()
 		params.Del("board")
 		params.Del("since")
 		if err := hubrecords.ValidateNativeIssueQuery(params); err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 	}
 	value := c.Request().Header.Get("Last-Event-ID")
@@ -256,7 +256,7 @@ func (s *Service) hostedEvents(c echo.Context) error {
 	if value != "" {
 		sequence, err = strconv.ParseInt(value, 10, 64)
 		if err != nil || sequence < 0 {
-			return s.nativeAPIError(c, hubapi.NativePublicInvalid("Stream sequence is invalid"))
+			return s.NativeAPIError(c, hubapi.NativePublicInvalid("Stream sequence is invalid"))
 		}
 	}
 	return s.serveDashboardEvents(c, initialScope, sequence, value == "", board, workspaceID, workItemID)
@@ -284,14 +284,14 @@ func (s *Service) hostedMetadata(c echo.Context) error {
 func (s *Service) hostedBilling(c echo.Context) error {
 	credential, err := s.hostedBillingOwner(c.Request().Context(), c)
 	if err != nil {
-		return s.nativeAPIError(c, auth.ErrHostedIdentity)
+		return s.NativeAPIError(c, auth.ErrHostedIdentity)
 	}
 	if err := s.hostedAudit(c.Request().Context(), credential.Hosted, "billing_viewed", "GET /api/cloud/billing", "", http.StatusOK); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	report, err := s.readHostedMetadata(c.Request().Context())
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, report)
 }
@@ -311,7 +311,7 @@ type hostedAccountSetup struct {
 
 func (s *Service) hostedAccountSetupFor(ctx context.Context, session auth.Session) (hostedAccountSetup, error) {
 	var members int
-	if err := s.accessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+	if err := s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
 		rows, err := r.AccessMembers(ctx, "", 1)
 		members = len(rows)
 		return err

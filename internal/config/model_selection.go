@@ -232,6 +232,15 @@ func (p ModelSelection) Validate() []string {
 	if preset := selectionString(p.Preset); preset != "" && preset != "sol_first" {
 		add("preset", "must be sol_first or empty")
 	}
+	if p.BackendKinds != nil {
+		for _, kind := range *p.BackendKinds {
+			switch kind {
+			case AgentBackendCodex, AgentBackendClaudeCode, AgentBackendAntigravity, AgentBackendPiAgent, AgentBackendOpenCode:
+			default:
+				add("backend_kinds", fmt.Sprintf("must contain only supported backend kinds (%s, %s, %s, %s, %s), got %q", AgentBackendCodex, AgentBackendClaudeCode, AgentBackendAntigravity, AgentBackendPiAgent, AgentBackendOpenCode, kind))
+			}
+		}
+	}
 	if !p.Active() {
 		return problems
 	}

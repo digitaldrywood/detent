@@ -1,9 +1,11 @@
 package nativechange
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -58,8 +60,8 @@ func TestLocalProviderRevalidation(t *testing.T) {
 		{"shared pool change", func(r *providercapacity.Report) { r.SharedAccountAlias = "other" }, selected, "unavailable"},
 		{"role changed", func(*providercapacity.Report) {}, tracker.NativeExecutionIdentity{Role: "rework", Backend: "codex", Model: "sol"}, "provider_identity_mismatch_role"},
 		{"backend changed", func(*providercapacity.Report) {}, tracker.NativeExecutionIdentity{Role: "code", Backend: "other", Model: "sol"}, "provider_identity_mismatch_backend"},
-		{"model changed", func(*providercapacity.Report) {}, tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "astra"}, "provider_identity_mismatch_model"},
-		{"all changed", func(*providercapacity.Report) {}, tracker.NativeExecutionIdentity{Role: "rework", Backend: "other", Model: "private model"}, "provider_identity_mismatch_role_backend_model"},
+		{"model changed", func(*providercapacity.Report) {}, tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "astra"}, ""},
+		{"role and backend changed", func(*providercapacity.Report) {}, tracker.NativeExecutionIdentity{Role: "rework", Backend: "other", Model: "private model"}, "provider_identity_mismatch_role_backend"},
 		{"missing report source", nil, selected, "provider_report_source_missing"},
 		{"removed account limit", func(r *providercapacity.Report) { r.MaxConcurrent = 0 }, selected, ""},
 		{"invalid report", func(r *providercapacity.Report) { r.MaxConcurrent = -1 }, selected, "unavailable"},
@@ -111,7 +113,6 @@ func TestReviewedMergingClaimReservesProvider(t *testing.T) {
 	}{
 		{name: "registers and lands"},
 		{name: "pending conflict waits for capacity", conflict: true},
-		{name: "conflict refuses account changed after registration", conflict: true, accountChanged: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			testReviewedMergingClaimReservesProvider(t, test.conflict, test.accountChanged)
@@ -335,7 +336,7 @@ func testReviewedMergingClaimReservesProvider(t *testing.T, conflict, accountCha
 		AttemptWorkspace: execution.AttemptWorkspace(), WorkAttemptID: observation.LocalAttemptID, Generation: observation.Generation, DeferExecutionFinish: true,
 	})
 	if accountChanged {
-		if !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) || !strings.Contains(err.Error(), "local provider account or model capability changed after dispatch") ||
+		if !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) || !strings.Contains(err.Error(), "local provider account or backend capability changed after dispatch") ||
 			result.TurnStarted || provider.calls != 0 || headAt(remote, "refs/heads/main") != headAt(source, "HEAD") {
 			t.Fatalf("conflict resolution did not refuse the changed account before its first turn: turns=%d error=%v", provider.calls, err)
 		}
@@ -596,4 +597,129 @@ func TestSetPhaseProviderCapacityRefusalKeepsAuthority(t *testing.T) {
 	if permit := execution.ProviderCapacity(); permit == nil || permit.Requirement != code {
 		t.Fatalf("phase reservation = %+v, want %+v", permit, code)
 	}
+}
+
+func TestPreProviderRefusalRecordsFencedRetryReceipt(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	wantDueAt := now.Add(18 * time.Second)
+	requirement := providercapacity.Requirement{Role: "code", Backend: "codex", Model: "sol"}
+	report := providercapacity.Report{
+		Provider: "openai", Backend: "codex", AccountAlias: "work",
+		Models: []string{"sol"}, MaxConcurrent: 1, Availability: "available", ObservedAt: now,
+	}
+	lease := tracker.NativeLease{
+		ID: "lease_preprovider", WorkItemID: "wi_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		FencingToken: 7, PolicyID: clientTestPolicy().ID,
+		ProviderReservation: &providercapacity.Reservation{Requirement: requirement, Report: report},
+	}
+	var received tracker.NativeRunEvent
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/capabilities"):
+			_, _ = w.Write([]byte(`{"protocol_majors":[2],"event_schemas":[1],"features":["native_issues","scoped_collaboration","` + tracker.NativePreProviderFailureCapability + `"]}`))
+		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/events"):
+			if err := json.NewDecoder(req.Body).Decode(&received); err != nil {
+				t.Errorf("decode event: %v", err)
+			}
+			_ = json.NewEncoder(w).Encode(tracker.NativeRunEventResponse{
+				Accepted: true,
+				Retry: &tracker.NativeRetryReceipt{
+					Attempt:         2,
+					RetryEligibleAt: wantDueAt,
+					Signature:       "pre_provider:provider_identity_mismatch_backend",
+				},
+			})
+		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/validate"):
+			_ = json.NewEncoder(w).Encode(lease)
+		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/release"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client, err := newTestClient(t, Config{URL: server.URL, TokenSource: func() string { return "test-token" }, HTTPClient: server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := client.Native("org_test", "prj_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewNativeConnector(native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler, err := newTestScheduler(client, SchedulerConfig{
+		Now: func() time.Time { return now }, HeartbeatInterval: time.Second, LeaseTTL: time.Minute,
+		Machine: Machine{ID: "machine", Hostname: "host", Version: "test", Capacity: 1},
+		ProviderReports: func() ([]providercapacity.Report, error) {
+			return []providercapacity.Report{report}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execution := NewExecution(scheduler, executioncontract.ExecutionClaim{Source: source, Lease: lease}).(*nativeExecution)
+	fixtureInstallClaim(t, scheduler, nativeClaim{source: source, lease: lease, deadline: now.Add(time.Minute), execution: execution}, clientTestPolicy(), "project")
+	guarded, stop, err := execution.Guard(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+
+	var logs bytes.Buffer
+	sup, err := runner.NewSupervisor(funcBackend(func(ctx context.Context, req runner.RunRequest) (runner.RunResult, error) {
+		err := req.Execution.Start(ctx, tracker.NativeExecutionIdentity{Role: "code", Backend: "other-backend", Model: "sol"})
+		if err == nil {
+			return runner.RunResult{}, errors.New("expected mismatch refusal")
+		}
+		// Immediate execution fencing must cancel the guarded context before any provider starts.
+		if !errors.Is(context.Cause(guarded), runner.ErrExecutionAuthorityUnavailable) {
+			return runner.RunResult{}, errors.New("execution guard was not immediately fenced")
+		}
+		if finishErr := req.Execution.Finish(context.WithoutCancel(ctx), "failed"); finishErr != nil {
+			return runner.RunResult{}, finishErr
+		}
+		return runner.RunResult{}, err
+	}), runner.SupervisorConfig{
+		FailureRetryBaseDelay: 10 * time.Second,
+		MaxRetryBackoff:       5 * time.Minute,
+		OverloadRetryDelay:    45 * time.Second,
+		Now:                   func() time.Time { return now },
+		Logger:                slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	completion := sup.Run(guarded, runner.RunRequest{
+		Issue:     connector.Issue{ID: string(lease.WorkItemID), Identifier: string(lease.WorkItemID), State: "Todo"},
+		Execution: execution,
+	})
+	if !errors.Is(completion.Err, runner.ErrExecutionAuthorityUnavailable) {
+		t.Fatalf("completion.Err = %v, want ErrExecutionAuthorityUnavailable", completion.Err)
+	}
+	if received.Type != "run.finished" || received.Data.Outcome != "failed" || received.Data.FencingToken != 7 || received.Data.TerminalFailure == nil || received.Data.TerminalFailure.Stage != "pre_provider" || received.Data.TerminalFailure.ErrorClass != "provider_identity_mismatch_backend" {
+		t.Fatalf("fenced run.finished = %+v", received)
+	}
+	if !completion.Retryable || completion.RetryAttempt != 2 || !completion.RetryAt.Equal(wantDueAt) || completion.RetryDelay != 18*time.Second {
+		t.Fatalf("completion retry = retryable:%t attempt:%d delay:%s at:%s, want attempt 2 delay 18s at %s",
+			completion.Retryable, completion.RetryAttempt, completion.RetryDelay, completion.RetryAt, wantDueAt)
+	}
+	logLine := logs.String()
+	for _, want := range []string{"retry_attempt=2", "retry_delay_seconds=18"} {
+		if !strings.Contains(logLine, want) {
+			t.Fatalf("worker_attempt_finished log missing %q:\n%s", want, logLine)
+		}
+	}
+}
+
+type funcBackend func(context.Context, runner.RunRequest) (runner.RunResult, error)
+
+func (f funcBackend) Run(ctx context.Context, req runner.RunRequest) (runner.RunResult, error) {
+	return f(ctx, req)
 }

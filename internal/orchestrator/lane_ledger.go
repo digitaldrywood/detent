@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/coordination"
 	"github.com/digitaldrywood/detent/internal/provenance"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -18,7 +17,7 @@ func InitializeIssueLane(ctx context.Context, cfg Config, deps Dependencies, iss
 	if deps.LaneLedger == nil || deps.Connector == nil {
 		return errors.New("issue lane initialization requires a durable ledger and tracker")
 	}
-	owner := Orchestrator{cfg: normalizeConfig(cfg), connector: deps.Connector, laneLedger: deps.LaneLedger, laneCoordination: deps.LaneCoordination, workflowMetrics: deps.WorkflowMetrics, logger: deps.Logger}
+	owner := Orchestrator{cfg: normalizeConfig(cfg), connector: deps.Connector, laneLedger: deps.LaneLedger, workflowMetrics: deps.WorkflowMetrics, logger: deps.Logger}
 	return owner.updateIssueState(ctx, nil, issue, target, time.Now().UTC(), "state_transition")
 }
 
@@ -53,8 +52,7 @@ func (o *Orchestrator) finishObservedLaneRun(ctx context.Context, state *State, 
 		errorClass = "issue_configuration"
 	}
 	terminal := terminalStateForRun(event.Err, event.Result.FinalState)
-	cleanliness := o.evaluateCompletionCleanliness(ctx, running, running.Issue, running.DiffStats)
-	metadata := completionCleanlinessMetadata(cleanliness)
+	var metadata map[string]any
 	if event.Result.NativeChange != nil {
 		metadata = mergeWorkAttemptMetadata(metadata, nativeChangeMetadata(event.Result.NativeChange))
 	}
@@ -91,7 +89,7 @@ func (o *Orchestrator) writeTrackerLane(ctx context.Context, issueID, target str
 	return o.connector.UpdateIssueState(ctx, issueID, target)
 }
 
-func (o *Orchestrator) prepareLaneWrite(ctx context.Context, issue connector.Issue, target, reason string, at time.Time) (coordination.LaneWrite, error) {
+func (o *Orchestrator) prepareLaneWrite(ctx context.Context, issue connector.Issue, target, reason string, at time.Time) (store.LaneWrite, error) {
 	if at.IsZero() {
 		at = o.clockNow().UTC()
 	}
@@ -100,30 +98,27 @@ func (o *Orchestrator) prepareLaneWrite(ctx context.Context, issue connector.Iss
 			o.laneLedger = ledger
 		}
 	}
-	write := coordination.LaneWrite{Issue: issue.ID, From: issue.State, To: target, Reason: reason, WrittenAt: at}
+	write := store.LaneWrite{Issue: issue.ID, From: issue.State, To: target, Reason: reason, WrittenAt: at}
 	if o.laneLedger != nil {
 		var err error
 		write, err = o.laneLedger.PrepareLaneWrite(ctx, o.workflowMetricsProjectID(), write)
 		if err != nil {
-			return coordination.LaneWrite{}, err
+			return store.LaneWrite{}, err
 		}
 	} else {
 		write.InstanceIdentity = "local"
 		write.FenceToken = o.laneWrites[issue.ID].FenceToken + 1
 	}
 	if o.laneWrites == nil {
-		o.laneWrites = make(map[string]coordination.LaneWrite)
+		o.laneWrites = make(map[string]store.LaneWrite)
 		o.laneWriteResults = make(map[string]string)
 	}
 	o.laneWrites[issue.ID] = write
 	o.laneWriteResults[issue.ID] = "prepared"
-	if err := coordination.PublishLaneWrite(ctx, o.laneCoordination, o.workflowMetricsProjectID(), write); err != nil {
-		return coordination.LaneWrite{}, errors.Join(err, o.resolveLaneWrite(ctx, write, "failed"))
-	}
 	return write, nil
 }
 
-func (o *Orchestrator) resolveLaneWrite(ctx context.Context, write coordination.LaneWrite, result string) error {
+func (o *Orchestrator) resolveLaneWrite(ctx context.Context, write store.LaneWrite, result string) error {
 	o.laneWriteResults[write.Issue] = result
 	if o.laneLedger == nil {
 		return nil
@@ -209,16 +204,8 @@ func (o *Orchestrator) observeLane(ctx context.Context, state *State, issue conn
 	local := write.FenceToken > 0 && result != "blocked" && result != "failed" &&
 		normalizeState(write.To) == normalizeState(issue.State) && !write.WrittenAt.After(at) &&
 		(transitionAfter.IsZero() || write.WrittenAt.After(transitionAfter))
-	peer := false
-	if !local {
-		var err error
-		peer, err = coordination.MatchPeerLaneWrite(ctx, o.laneCoordination, identity.ProjectID, write.InstanceIdentity, issue.ID, issue.State, transitionAfter, at)
-		if err != nil && o.logger != nil {
-			o.logger.Warn("peer lane lookup unavailable; using local ledger", "issue_id", issue.ID, "error", err)
-		}
-	}
 	attribution := provenance.AttributionFromSource(provenance.SourceDetentInstance, provenance.Actor{})
-	if !local && !peer {
+	if !local {
 		attribution = provenance.Prepare(provenance.Attribution{Origin: provenance.OriginHuman})
 	}
 	enteredAt := at
@@ -232,14 +219,14 @@ func (o *Orchestrator) observeLane(ctx context.Context, state *State, issue conn
 	}
 	before := cloneIssue(issue)
 	before.State = previous.State
-	if known && !same && !local && !peer {
+	if known && !same && !local {
 		before = o.hydrateOperatorRework(ctx, before, issue.State)
 	}
 	observation := store.LaneObservation{State: issue.State, EnteredAt: enteredAt, Origin: string(attribution.Origin)}
 	if err := o.saveLaneObservation(ctx, issue.ID, observation); err != nil {
 		return store.LaneObservation{}, provenance.Attribution{}, err
 	}
-	if known && !same && !local && !peer {
+	if known && !same && !local {
 		if normalizeState(before.State) == normalizeState(issue.State) {
 			before.State = ""
 		}

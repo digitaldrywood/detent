@@ -49,7 +49,7 @@ func nativeBoardStatusLine(card tracker.NativeBoardCard) string {
 }
 
 func (s *Service) readNativeRecovery(ctx context.Context, scope hubscope.NativeScope, item string, projected ...bool) (tracker.NativeRecovery, error) {
-	ctx = s.contentContext(s.runDetailContext(ctx))
+	ctx = s.ContentContext(s.runDetailContext(ctx))
 	return s.readNativeRecoveryTenant(ctx, scope, item)
 }
 
@@ -80,12 +80,12 @@ func validDependencyReason(text string) bool {
 func (s *Service) updateNativeDependencyReason(c echo.Context) error {
 	var request tracker.UpdateDependencyReason
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	scope := hubscope.NativeRequestScope(c)
 	result, err := s.updateNativeDependencyReasonTenant(c.Request().Context(), scope, c.Param("item"), request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSONBlob(http.StatusOK, result)
 }

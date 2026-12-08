@@ -25,7 +25,13 @@ func TestPostgresPersonalCredentialOutages(t *testing.T) {
 		member := auth.Membership{ID: org + "_owner", UserID: org + "_owner", OrganizationID: "provider_" + org, Status: "active"}
 		member.Role.Slug = "owner"
 		provider.members[member.ID] = member
-		service.config.Hosted.Provider = provider
+		wrapped := cloneServiceWithConfig(t, service, func(cfg *Config) {
+			hosted := *cfg.Hosted
+			hosted.Provider = provider
+			cfg.Hosted = &hosted
+		})
+		wrappedFixture := f
+		wrappedFixture.services = map[string]*Service{org: wrapped}
 		token := "personal_" + org
 		if err := repository.WriteTenant(t.Context(), tracker.OrganizationID(org), corestore.Serving, func(w tenantstore.Writer) error {
 			return w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: tracker.OrganizationID(org), ID: token, Name: token, Hash: apikey.HashToken(token), Scope: "operator", Kind: "personal", ProjectAccess: "all", UserID: member.UserID, MembershipID: member.ID, KeyScope: "read", CreatedAt: time.Now(), UpdatedAt: time.Now()})
@@ -49,7 +55,7 @@ func TestPostgresPersonalCredentialOutages(t *testing.T) {
 					current := member
 					current.ID, current.Status = test.id, test.status
 					provider.members = map[string]auth.Membership{current.ID: current}
-					response := f.request(t, org, path, "", func(c *cloudassert.Claims) {
+					response := wrappedFixture.request(t, org, path, "", func(c *cloudassert.Claims) {
 						c.Kind = cloudassert.KindMachine
 						c.Method = http.MethodGet
 						c.Subject, c.Email, c.Role = "", "", ""

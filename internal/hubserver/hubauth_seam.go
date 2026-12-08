@@ -46,14 +46,14 @@ func (s *Service) requestAuth() *hubauth.Authenticator {
 	return hubauth.New(deps)
 }
 func (s *Service) authInput(scope hubscope.NativeScope) hubauth.Input {
-	return hubscope.AuthInput(scope, s.gitHubBatchRequestAuthority, s.requireGitHubBatchRunner, func() time.Time { return s.config.Clock() })
+	return hubscope.AuthInput(scope, s.githubImportService().BatchRequestAuthority, s.githubImportService().RequireBatchRunner, func() time.Time { return s.config.Clock() })
 }
 func (s *Service) operatorAuthOptions() hubauth.OperatorOptions {
 	options := hubauth.OperatorOptions{
 		Classify: hubscope.OperatorAuthorizationError,
-		Error:    func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) },
+		Error:    func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) },
 		Refuse: func(c echo.Context, status int, code, message string, body any) error {
-			return s.refusedAPIError(c, status, code, message, body)
+			return s.RefusedAPIError(c, status, code, message, body)
 		},
 		AccountCredential: func(ctx context.Context, hash string) (hubauth.Credential, error) {
 			c, err := s.hostedAccountCredential(ctx, hash)
@@ -114,7 +114,7 @@ func (s *Service) operatorCheckOptions() hubauth.AuthorityOptions {
 			return s.requireHostedRunnerAdministration(ctx, hubscope.NativeCredential(c))
 		},
 		RecheckMutation: func(ctx context.Context, input hubauth.Input) error {
-			return s.recheckProjectRecordMutation(ctx, hubscope.ScopeFromAuthInput(input))
+			return s.RecheckProjectRecordMutation(ctx, hubscope.ScopeFromAuthInput(input))
 		},
 		Resource: func(ctx context.Context, input hubauth.Input, r operatortool.Requirement) error {
 			return s.checkOperatorResource(ctx, nil, hubscope.ScopeFromAuthInput(input), r)
@@ -147,7 +147,7 @@ func (s *Service) resolveHubauthNativeScope(ctx context.Context, c echo.Context)
 			return err
 		},
 		ReadItem: func(ctx context.Context, input hubauth.Input, item string) error {
-			_, _, err := s.readWorkItemRecord(ctx, hubscope.ScopeFromAuthInput(input), item)
+			_, _, err := s.ReadWorkItemRecord(ctx, hubscope.ScopeFromAuthInput(input), item)
 			return err
 		},
 		RecordError: hubapi.ProjectRecordError,
@@ -173,9 +173,9 @@ func (s *Service) requireHubauthAPI(allowed ...hubapi.APIScope) echo.MiddlewareF
 func (s *Service) hubauthAPIOptions() hubauth.APIOptions {
 	return hubauth.APIOptions{
 		Classify: hubscope.OperatorAuthorizationError,
-		Error:    func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) },
+		Error:    func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) },
 		Refuse: func(c echo.Context, status int, code, message string, body any) error {
-			return s.refusedAPIError(c, status, code, message, body)
+			return s.RefusedAPIError(c, status, code, message, body)
 		},
 		IsNotFound:           func(err error) bool { return hubapi.IsNativeNotFound(hubapi.FromFeatureError(err)) },
 		HostedAdministration: s.requireHostedAdministration,

@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
@@ -29,7 +29,7 @@ type RoundVerdictExecution interface {
 	RecordRoundVerdict(context.Context, progresscheck.RoundInput) error
 }
 
-func (r *Runner) decideRound(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, phase, feedback string, result RunResult, runErr error, canReimplement bool, retry func(error) error) (progresscheck.RoundAssessment, error) {
+func (r *Runner) decideRound(ctx context.Context, req RunRequest, backend workspace.Backend, info workspace.Info, issue workspace.Issue, phase, feedback string, result RunResult, runErr error, canReimplement bool, _ func(error) error) (progresscheck.RoundAssessment, error) {
 	if !req.phaseReceipts {
 		return progresscheck.RoundAssessment{}, nil
 	}
@@ -41,13 +41,7 @@ func (r *Runner) decideRound(ctx context.Context, req RunRequest, backend worksp
 	if !ok {
 		return progresscheck.RoundAssessment{}, errors.New("phase receipt authority is unavailable")
 	}
-	roundCtx, roundCancel := context.WithTimeout(ctx, progresscheck.MaxRoundDuration)
-	defer roundCancel()
-	if retry == nil && runworkspace.NormalizeRunMode(req.Mode) == RunModeImplement {
-		workflow, _, _, _ := r.runtimeSnapshot()
-		retry = r.roundRetry(roundCtx, req, phase, nil, &progresscheck.RoundDeadlines{}, roundRetryDelay(workflow.Config.Agent.MaxRetryBackoffMS))
-	}
-	return progresscheck.RunRound(roundCtx, retry, authority.VerifyPhaseAuthority, execution.RecordRoundVerdict, func(ctx context.Context) (progresscheck.RoundAssessment, progresscheck.RoundInput, error) {
+	return progresscheck.RunRound(ctx, authority.VerifyPhaseAuthority, execution.RecordRoundVerdict, func(ctx context.Context) (progresscheck.RoundAssessment, progresscheck.RoundInput, error) {
 		return r.assessRound(ctx, execution, req, backend, info, issue, phase, feedback, result, runErr, canReimplement)
 	})
 }
@@ -102,18 +96,6 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		return progresscheck.RoundAssessment{}, progresscheck.RoundInput{}, fmt.Errorf("read prior round verdict: %w", err)
 	}
 	workflow, runtime, _, _ := r.runtimeSnapshot()
-	var checklist *tracker.ExecutionChecklist
-	if owner, ok := req.Execution.(interface {
-		ExecutionChecklist(context.Context) (*tracker.ExecutionChecklist, error)
-	}); ok && req.phaseReceipts {
-		checklist, err = owner.ExecutionChecklist(ctx)
-		if err != nil {
-			r.logWorkerEventLevel(slog.LevelWarn, req.Issue, "worker_round_checklist_unavailable", "error", err)
-		}
-		if err != nil || checklist != nil && checklist.Revision != progresscheck.ChecklistRevision(req.Issue.Description, workflow.Config.Policy.ID) {
-			checklist = nil
-		}
-	}
 	fallback := progresscheck.RoundAssessment{Action: progresscheck.RoundContinue, NextPhase: "implement"}
 	completion := "none"
 	var criteria []gate.CriterionEvidence
@@ -199,19 +181,13 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		result.NativeLanding == nil && implementMode &&
 		phase == "implement" && (feedback == "" || sessionExpired) &&
 		fallback.Action != progresscheck.RoundDone
-	role := runtime.effectiveRunRole(RunModeImplement)
 	selectorCtx := runworkspace.SelectorContext(req.SelectorContext, workflow)
-	selection, agent, backendConfig, err := runtime.selectBackendForRole(req.Issue, selectorCtx, role)
-	if err == nil && backendConfig.Kind == config.AgentBackendAntigravity {
-		if routineSel, routineAgent, routineCfg, routineErr := runtime.selectBackendForRole(req.Issue, selectorCtx, RoleRoutine); routineErr == nil && routineCfg.Kind != config.AgentBackendAntigravity {
-			role, selection, agent, backendConfig = RoleRoutine, routineSel, routineAgent, routineCfg
-		}
-	}
+	role, selection, agent, backendConfig, err := agentselect.SelectReadOnlyBackend(runtime.backendSet(), req.Issue, selectorCtx, RunModeImplement)
 	if err != nil {
 		return progresscheck.RoundAssessment{}, progresscheck.RoundInput{}, err
 	}
-	modelProvider, serviceTier, effort := agentTurnIdentityOptions(backendConfig)
-	request := AgentTurnRequest{Model: effectiveModel("", selection.Model, runtime.defaultModelForRole(role)), ModelProvider: modelProvider, ServiceTier: serviceTier, ReasoningEffort: effort, MaxDuration: progresscheck.MaxDuration}
+	modelProvider, serviceTier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
+	request := AgentTurnRequest{Model: agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, role, selection)), ModelProvider: modelProvider, ServiceTier: serviceTier, ReasoningEffort: effort, MaxDuration: progresscheck.MaxDuration}
 	generate := r.textGenerator(agent, request, req.Execution, backendConfig.Kind, progresscheck.MaxOutputBytes, "Assess the recorded round evidence. Do not call tools or read files.")
 	var discussion strings.Builder
 	for _, comment := range slices.Backward(req.Execution.Recovery().Discussion) {
@@ -230,6 +206,9 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		}
 	}
 	attemptHistory := formatAttemptHistory(req.Execution.Recovery().Attempts)
+	if key, ids := progresscheck.RepeatedSetupRefusals(req.Execution.Recovery(), head); len(ids) >= 2 {
+		attemptHistory = fmt.Sprintf("Repeated fenced pre-start or review-setup refusal (%s) across %d distinct attempts (%s).\n%s", key, len(ids), strings.Join(ids, ", "), attemptHistory)
+	}
 	if staleNoChange {
 		findings += "\nThis round lost base freshness after no-change verification. A different base SHA or tree does not show progress when the same freshness refusal recurs. Use prior verdicts and attempt history to distinguish an isolated race from repeated non-convergence."
 	}
@@ -243,10 +222,16 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 			attemptHistory = fmt.Sprintf("Repeated failure signature detected on unchanged source tree %s. Choose continue for transient provider/transport outages, or blocked if the failure is stuck/non-converging.\n%s", tree, attemptHistory)
 		}
 	}
+	var criteriaRevision string
+	if contract, contractErr := workflow.Config.PolicyIssueContract(); contractErr == nil {
+		if rev, revErr := progresscheck.CriteriaRevision(contract.AcceptanceCriteria(req.Issue.Description)); revErr == nil {
+			criteriaRevision = rev
+		}
+	}
 	return progresscheck.AssessRound(ctx, progresscheck.RoundEvidence{
 		Phase: phase, Head: head, Tree: tree, Signature: signature,
 		Issue: req.Issue.Description, Findings: findings, Feedback: feedback, Completion: completion,
-		HumanDiscussion: discussion.String(), AttemptHistory: attemptHistory, Criteria: criteria, Previous: previous, Checklist: checklist, ProviderBoundary: providerBoundary, ProviderError: runErr,
+		HumanDiscussion: discussion.String(), AttemptHistory: attemptHistory, Criteria: criteria, CriteriaRevision: criteriaRevision, Previous: previous, ProviderBoundary: providerBoundary, ProviderError: runErr,
 	}, fallback, canReimplement, canAskHuman, generate)
 }
 
@@ -254,13 +239,25 @@ func formatAttemptHistory(attempts []tracker.NativeAttempt) string {
 	var history strings.Builder
 	const maxEntries = 10
 	count := 0
+	seen := make(map[string]bool, len(attempts))
 	for _, attempt := range slices.Backward(attempts) {
 		if count >= maxEntries || history.Len() >= 8<<10 {
 			break
 		}
+		if attempt.AttemptID != "" {
+			if seen[attempt.AttemptID] {
+				continue
+			}
+			seen[attempt.AttemptID] = true
+		}
 		line := fmt.Sprintf("- attempt=%s status=%s outcome=%s", attempt.AttemptID, attempt.Status, attempt.Outcome)
+		if attempt.MachineID != "" {
+			line += fmt.Sprintf(" machine=%s", attempt.MachineID)
+		}
 		if attempt.Checkpoint != nil && attempt.Checkpoint.TreeSHA != "" {
 			line += fmt.Sprintf(" head=%s tree=%s", attempt.Checkpoint.HeadSHA, attempt.Checkpoint.TreeSHA)
+		} else if attempt.Finalization != nil && attempt.Finalization.HeadSHA != "" {
+			line += " head=" + attempt.Finalization.HeadSHA
 		}
 		if attempt.TerminalFailure != nil && (attempt.TerminalFailure.Stage != "" || attempt.TerminalFailure.Error != "") {
 			detail, _ := runtimeoutput.Diagnostic(attempt.TerminalFailure.Error, 256)

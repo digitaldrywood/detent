@@ -40,6 +40,8 @@ func TestRunnerOperationAllowed(t *testing.T) {
 		{name: "heartbeat", method: http.MethodPost, path: hubauth.NativeBase + "/machines/:machine/heartbeat", operations: []string{runnerauth.Heartbeat}, want: true},
 		{name: "repository report", method: http.MethodPost, path: hubauth.NativeBase + "/onboarding/repositories/report", operations: []string{runnerauth.Heartbeat}, want: true},
 		{name: "repository report without heartbeat", method: http.MethodPost, path: hubauth.NativeBase + "/onboarding/repositories/report", operations: []string{runnerauth.Read}},
+		{name: "remote check job renew with claim", method: http.MethodPost, path: hubauth.NativeBase + "/check-jobs/:job/renew", operations: []string{runnerauth.Claim}, want: true},
+		{name: "remote check job renew without claim", method: http.MethodPost, path: hubauth.NativeBase + "/check-jobs/:job/renew", operations: []string{runnerauth.Read}},
 		{name: "outside the native base", method: http.MethodPost, path: "/api/v2/organizations/:organization/members", operations: all},
 	} {
 		t.Run(test.name, func(t *testing.T) {

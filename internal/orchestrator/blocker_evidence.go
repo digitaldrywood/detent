@@ -11,7 +11,6 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/gate"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
@@ -871,16 +870,13 @@ func (o *Orchestrator) completeRecordedInstanceBlockers(ctx context.Context, sta
 			}
 		}
 	}
-	if event.Result.PullRequestHeadPushed && !event.Result.CITriggerLabelReapplied {
-		o.scheduleCITriggerLabel(ctx, issue, gate.Effective(o.cfg.AutoPromote.Gate).RequiredStatusChecks, running.Attempt, true, false)
-	}
 	running.Issue = issue
 	running.DispatchSourceState = issue.State
 	if _, native := o.connector.(connector.WorkflowStateReader); !native {
 		running.CompletionLane = issue.State
 	}
 	detail := workpad.Reason(signal)
-	if err := o.retryInstanceFailure(ctx, state, running, event.CompletedAt, detail); err != nil {
+	if err := o.retryInstanceFailure(ctx, state, running, event.CompletedAt, detail, event.Request.Execution); err != nil {
 		o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
 		return true
 	}

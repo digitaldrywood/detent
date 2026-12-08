@@ -43,11 +43,6 @@ func TestEffectiveSelectsGateDefaults(t *testing.T) {
 			want: Config{Kind: KindCommand, Run: "make verify", ApprovalLabel: DefaultApprovalLabel, RequireAutomatedReview: new(true), CIFailureAction: CIFailureActionRework},
 		},
 		{
-			name: "command can explicitly disable transient ci retries",
-			cfg:  Config{Kind: KindCommand, Run: "make verify", TransientCIRetryLimit: newInt(0)},
-			want: Config{Kind: KindCommand, Run: "make verify", ApprovalLabel: DefaultApprovalLabel, RequireAutomatedReview: new(true), CIFailureAction: CIFailureActionRework, TransientCIRetryLimit: newInt(0)},
-		},
-		{
 			name: "command normalizes required status checks",
 			cfg: Config{
 				Kind:                 KindCommand,
@@ -131,9 +126,6 @@ func TestEffectiveSelectsGateDefaults(t *testing.T) {
 
 			got := Effective(tt.cfg)
 			want := tt.want
-			if want.TransientCIRetryLimit == nil {
-				want.TransientCIRetryLimit = newInt(DefaultTransientCIRetries)
-			}
 			want.Validator = effectiveValidatorConfig(want.Validator)
 			want.Artifact = effectiveArtifactConfig(want.Artifact)
 			if !configsEqual(got, want) {
@@ -735,59 +727,6 @@ func TestInstructionsDescribeRequiredStatusChecks(t *testing.T) {
 	}
 }
 
-func TestInstructionsDescribeCITriggerLabel(t *testing.T) {
-	t.Parallel()
-
-	got := Instructions(Config{
-		Kind:                         KindCommand,
-		CITriggerLabel:               "ci:ready",
-		CITriggerLabelStaggerSeconds: newInt(20),
-	})
-	for _, want := range []string{
-		"CI trigger label `ci:ready`",
-		"After every push",
-		"after any other CI lane labels",
-		"Detent records successful worker pushes",
-		"merging workers also reapply it immediately after deterministic head-changing pushes",
-		"detent hub ci-trigger-label",
-		"removes the label if present, adds it again",
-		"REST issue-label endpoints",
-		"before waiting for current-head checks",
-		"host-wide lock plus persisted timestamp",
-		"at least 20 seconds apart",
-	} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("Instructions() missing %q:\n%s", want, got)
-		}
-	}
-}
-
-func TestInstructionsEncodeCITriggerLabel(t *testing.T) {
-	t.Parallel()
-
-	got := Instructions(Config{
-		Kind:                         KindCommand,
-		CITriggerLabel:               "team's ci ready",
-		CITriggerLabelStaggerSeconds: newInt(15),
-	})
-	if want := "--label-base64 " + encodeCITriggerLabelArgument("team's ci ready") + " --stagger-seconds 15"; !strings.Contains(got, want) {
-		t.Fatalf("Instructions() missing %q:\n%s", want, got)
-	}
-}
-
-func TestInstructionsIncludeGitHubHostname(t *testing.T) {
-	t.Parallel()
-
-	got := InstructionsForGitHubHost(Config{
-		Kind:                         KindCommand,
-		CITriggerLabel:               "ci:ready",
-		CITriggerLabelStaggerSeconds: newInt(15),
-	}, "github.example.com")
-	if want := "--label-base64 " + encodeCITriggerLabelArgument("ci:ready") + " --hostname-base64 " + encodeCITriggerLabelArgument("github.example.com") + " --stagger-seconds 15"; !strings.Contains(got, want) {
-		t.Fatalf("InstructionsForGitHubHost() missing %q:\n%s", want, got)
-	}
-}
-
 func TestEvaluateAutomatedReviewModes(t *testing.T) {
 	t.Parallel()
 
@@ -872,7 +811,6 @@ func configsEqual(left Config, right Config) bool {
 		left.CITriggerLabel == right.CITriggerLabel &&
 		slices.Equal(left.RequiredStatusChecks, right.RequiredStatusChecks) &&
 		intPointerEqual(left.CITriggerLabelStaggerSeconds, right.CITriggerLabelStaggerSeconds) &&
-		intPointerEqual(left.TransientCIRetryLimit, right.TransientCIRetryLimit) &&
 		boolPointerEqual(left.RequireAutomatedReview, right.RequireAutomatedReview) &&
 		validatorConfigsEqual(left.Validator, right.Validator) &&
 		artifactConfigsEqual(left.Artifact, right.Artifact)

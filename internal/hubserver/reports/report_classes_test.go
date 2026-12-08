@@ -11,6 +11,7 @@ import (
 )
 
 func TestReportClasses(t *testing.T) {
+	t.Parallel()
 	review := "GitHub requires these review conversations to be resolved before the merge. Address each finding in Rework, then resolve its conversation.\n\n**![P2 Badge](https://img.shields.io/badge/P2-yellow)** internal/hubserver/hosted_reports.go:233 gate failed on conflict"
 	for _, tt := range []struct {
 		name      string
@@ -60,6 +61,7 @@ func TestReportClasses(t *testing.T) {
 }
 
 func TestReportFailureClassTotals(t *testing.T) {
+	t.Parallel()
 	got := ReportFailureClasses([]NativeFailure{
 		{WorkItem: "wi_a", Example: "attempt failed: recorded error unavailable", Cost: 1},
 		{WorkItem: "wi_a", Example: "run agent turn: source finalization gate failed: exit status 2", Cost: 2},
@@ -78,6 +80,7 @@ func TestReportFailureClassTotals(t *testing.T) {
 }
 
 func TestReportReworkClassTotals(t *testing.T) {
+	t.Parallel()
 	base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	at := func(hour int) time.Time { return base.Add(time.Duration(hour) * time.Hour) }
 	w := operatortool.AnalyticsWindow{From: base, To: at(24), Bucket: 24 * time.Hour}
@@ -100,7 +103,7 @@ func TestReportReworkClassTotals(t *testing.T) {
 		{AttemptID: "after_squash", WorkItemID: "wi_b", StartedAt: at(6)},
 	}
 	usage := map[string][]usagereport.Row{"before": {{Cost: 100}}, "after_conflict": {{Cost: 1}}, "after_protected": {{Cost: 2}, {Cost: 3}}, "after_squash": {{Cost: 4}}}
-	got := reportReworkClasses(quality.returns, attempts, usage)
+	got := reportReworkClasses(quality.Returns, attempts, usage)
 	want := []ReportClassTotal{
 		{Class: "Conflict on landing", Kind: reportKindIssue, Count: 2, Issues: 2, Cost: 5},
 		{Class: "Landing refused: protected base", Kind: reportKindInfrastructure, Count: 1, Issues: 1, Cost: 5},

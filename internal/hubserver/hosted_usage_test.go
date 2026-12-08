@@ -228,7 +228,7 @@ func TestNativeRunEventRecordsUsage(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				legacyEvent, err := eventstore.NewContent(service.runDetailStore()).PrepareEvent(t.Context(), organization, raw)
+				legacyEvent, err := eventstore.NewContent(service.RunDetailStore()).PrepareEvent(t.Context(), organization, raw)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -356,7 +356,7 @@ func TestNativeRunEventRecordsUsage(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				payload, err := service.runDetailStore().ReadDetail(t.Context(), string(organization), eventstore.Reference(latestEvent.PayloadObjectKey, latestEvent.PayloadSHA256, latestEvent.PayloadBytes, latestEvent.PayloadContentBytes))
+				payload, err := service.RunDetailStore().ReadDetail(t.Context(), string(organization), eventstore.Reference(latestEvent.PayloadObjectKey, latestEvent.PayloadSHA256, latestEvent.PayloadBytes, latestEvent.PayloadContentBytes))
 				if err != nil || !strings.Contains(string(payload), "_hub_usage_v1") {
 					t.Fatalf("receipt pricing envelope missing: %v", err)
 				}
@@ -465,7 +465,7 @@ func TestNativeRunEventRecordsUsage(t *testing.T) {
 							if err != nil {
 								t.Fatal(err)
 							}
-							note, err := eventstore.NewContent(service.runDetailStore()).PrepareEvent(t.Context(), organization, raw)
+							note, err := eventstore.NewContent(service.RunDetailStore()).PrepareEvent(t.Context(), organization, raw)
 							if err != nil {
 								t.Fatal(err)
 							}
@@ -479,7 +479,7 @@ func TestNativeRunEventRecordsUsage(t *testing.T) {
 						case "missing report fact":
 							writeOne(`DELETE FROM report_event_facts WHERE organization_id=$1 AND event_id=$2`, organization, event.ID)
 						case "missing receipt prices":
-							value, err := eventstore.NewContent(service.runDetailStore()).Event(t.Context(), event)
+							value, err := eventstore.NewContent(service.RunDetailStore()).Event(t.Context(), event)
 							if err != nil {
 								t.Fatal(err)
 							}
@@ -487,7 +487,7 @@ func TestNativeRunEventRecordsUsage(t *testing.T) {
 							if err != nil {
 								t.Fatal(err)
 							}
-							legacy, err := eventstore.NewContent(service.runDetailStore()).PrepareEvent(t.Context(), organization, raw)
+							legacy, err := eventstore.NewContent(service.RunDetailStore()).PrepareEvent(t.Context(), organization, raw)
 							if err != nil {
 								t.Fatal(err)
 							}
@@ -657,7 +657,7 @@ func (f usageHostedFixture) seedUsage(t *testing.T) {
 	if err := admin.QueryRowContext(t.Context(), "SELECT id,native_id FROM issues WHERE organization_id=$1 AND project_id=$2 ORDER BY id LIMIT 1", org, project).Scan(&issueRow, &nativeID); err != nil {
 		t.Fatalf("the browser fixture has no issue to seed usage against: %v", err)
 	}
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	for day := range browserUsageDays {
 		stamp := now.AddDate(0, 0, -day)
 		for index, entry := range browserUsageEntries {

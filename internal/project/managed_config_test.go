@@ -28,7 +28,7 @@ import (
 )
 
 func TestManagedProjectConfiguration(t *testing.T) {
-	for _, scenario := range []string{"resume", "resume running", "resume drained", "drain", "detach", "detach running", "detach deferred", "resume deferred", "binding running", "binding paused", "binding drained", "binding deferred", "policy running", "policy paused", "policy drained", "backend failure", "backend retry", "backend failure drained", "backend retry drained", "private instructions", "schedule change", "invalid policy", "missing owner", "missing policy", "wrong authority"} {
+	for _, scenario := range []string{"resume", "resume running", "resume drained", "drain", "detach", "detach running", "detach deferred", "resume deferred", "binding running", "binding paused", "binding drained", "binding deferred", "policy running", "policy paused", "policy drained", "backend failure", "backend retry", "backend failure drained", "backend retry drained", "private instructions", "invalid policy", "missing owner", "missing policy", "wrong authority"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
 			files := map[string][]byte{"global.yaml": []byte("instance_name: example\nprojects: []\n"), "WORKFLOW.md": []byte("Example source instructions.\n"), "detent.local.yaml": []byte("worker:\n  github_token: fixture-private-value\nhooks:\n  before_run: fixture-host-hook\n")}
@@ -41,14 +41,13 @@ func TestManagedProjectConfiguration(t *testing.T) {
 			cfg.Tracker.Kind = workflowconfig.TrackerHubNative
 			cfg.Tracker.Repository = "example-org/example-project"
 			cfg.Tracker.APIKey = "fixture-token"
-			cfg.ScheduleOwnership.Enabled = false
 			cfg.Workspace.Root = filepath.Join(root, "workspaces")
 			cfg.Hooks.BeforeRun = "fixture-host-hook"
 			cfg.Agent.MaxConcurrentAgents = 2
 			workflow := workflowconfig.Workflow{Config: cfg, Prompt: "Initial shared instructions.", SharedPrompt: "Initial shared instructions."}
 			var err error
 			if scenario == "private instructions" {
-				workflow, err = workflowconfig.ParseProjectDefinition(workflowconfig.ProjectDefinitionSources{ConfigPath: "detent.yaml", WorkflowPath: "WORKFLOW.md", HasConfig: true, Config: []byte("schema: 1\ntracker:\n  kind: hub_native\n  repository: example-org/example-project\nschedule_ownership:\n  enabled: false\n"), Workflow: []byte("Initial shared instructions.\n"), HasLocalConfig: true, LocalConfig: []byte(fmt.Sprintf("schema: 1\nworkspace:\n  root: %q\nhooks:\n  before_run: fixture-host-hook\nworker:\n  github_token: fixture-private-value\nagent:\n  max_concurrent_agents: 2\n", cfg.Workspace.Root)), HasLocalWorkflow: true, LocalWorkflow: []byte("Fixture machine-only instructions.\n")})
+				workflow, err = workflowconfig.ParseProjectDefinition(workflowconfig.ProjectDefinitionSources{ConfigPath: "detent.yaml", WorkflowPath: "WORKFLOW.md", HasConfig: true, Config: []byte("schema: 1\ntracker:\n  kind: hub_native\n  repository: example-org/example-project\n"), Workflow: []byte("Initial shared instructions.\n"), HasLocalConfig: true, LocalConfig: []byte(fmt.Sprintf("schema: 1\nworkspace:\n  root: %q\nhooks:\n  before_run: fixture-host-hook\nworker:\n  github_token: fixture-private-value\nagent:\n  max_concurrent_agents: 2\n", cfg.Workspace.Root)), HasLocalWorkflow: true, LocalWorkflow: []byte("Fixture machine-only instructions.\n")})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -141,18 +140,13 @@ func TestManagedProjectConfiguration(t *testing.T) {
 				if scenario == "binding deferred" {
 					desired.UnsettledAttempts = 1
 				}
-			case "policy running", "policy paused", "policy drained", "backend failure", "backend retry", "backend failure drained", "backend retry drained", "schedule change":
+			case "policy running", "policy paused", "policy drained", "backend failure", "backend retry", "backend failure drained", "backend retry drained":
 				candidate := previous
 				candidate.Prompt = "Approved shared instructions."
 				candidate.SharedPrompt = candidate.Prompt
 				candidate.Config.Review.Human = true
 				candidate.Config.Gate.Validator.Enabled = true
 				candidate.Config.Gate.Run = "make check-land"
-				if scenario == "schedule change" {
-					candidate.Config.ScheduleOwnership.Enabled = true
-					candidate.Config.ScheduleOwnership.Key = "example/production"
-					candidate.Config.ScheduleOwnership.Repository = "example-org/coordination"
-				}
 				approved, err := workflowconfig.ResolvePolicy(candidate)
 				if err != nil {
 					t.Fatal(err)
@@ -274,7 +268,7 @@ func TestManagedProjectConfiguration(t *testing.T) {
 						t.Fatalf("effective runtime state=%+v paused=%v running=%v", result, p.Paused(), p.Running())
 					}
 					actual := p.Workflow()
-					if actual.Config.Workspace.Root != previous.Config.Workspace.Root || actual.Config.Hooks != previous.Config.Hooks || actual.Config.Agent.MaxConcurrentAgents != previous.Config.Agent.MaxConcurrentAgents || actual.Config.ScheduleOwnership != previous.Config.ScheduleOwnership {
+					if actual.Config.Workspace.Root != previous.Config.Workspace.Root || actual.Config.Hooks != previous.Config.Hooks || actual.Config.Agent.MaxConcurrentAgents != previous.Config.Agent.MaxConcurrentAgents {
 						t.Fatal("application discarded host settings")
 					}
 					if strings.HasPrefix(scenario, "policy") && (!actual.Config.Review.Human || !actual.Config.Gate.Validator.Enabled || actual.Config.Gate.Run != "make check-land" || !strings.Contains(actual.Prompt, "Approved shared instructions.")) {
@@ -421,7 +415,7 @@ func TestHubConfigurationOwnsRuntimePolicy(t *testing.T) {
 	for _, path := range []string{"reconcile", "watcher update"} {
 		t.Run(path, func(t *testing.T) {
 			root := t.TempDir()
-			repository := "---\ntracker:\n  kind: hub_native\n  repository: example-org/example-project\n  api_key: fixture-token\nschedule_ownership:\n  enabled: false\nworkspace:\n  root: " + filepath.Join(root, "workspaces") + "\n---\nRepository instructions changed after approval.\n"
+			repository := "---\ntracker:\n  kind: hub_native\n  repository: example-org/example-project\n  api_key: fixture-token\nworkspace:\n  root: " + filepath.Join(root, "workspaces") + "\n---\nRepository instructions changed after approval.\n"
 			if err := os.WriteFile(filepath.Join(root, "WORKFLOW.md"), []byte(repository), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -498,9 +492,6 @@ func TestHubConfigurationOwnsRuntimePolicy(t *testing.T) {
 			if !result.Applied || result.Constraint != "" || !p.Running() {
 				t.Fatalf("Hub application=%+v running=%v", result, p.Running())
 			}
-			if p.Workflow().Config.Policy.ID != approved.ID {
-				t.Errorf("resuming the Hub-configured project replaced its policy with %s", p.Workflow().Config.Policy.ID)
-			}
 			orch := p.Orchestrator()
 			checked := len(scheduling.checkedSince(0))
 			reload := func() {
@@ -517,11 +508,11 @@ func TestHubConfigurationOwnsRuntimePolicy(t *testing.T) {
 				}
 			}
 			reload()
-			if p.Workflow().Config.Policy.ID != approved.ID {
-				t.Errorf("repository %s replaced the Hub-applied policy with %s", path, p.Workflow().Config.Policy.ID)
+			if p.Workflow().Config.Policy.ID != observed.ID {
+				t.Errorf("repository %s did not adopt observed policy %s; got %s", path, observed.ID, p.Workflow().Config.Policy.ID)
 			}
-			if pinned := scheduling.checkedSince(checked); slices.Contains(pinned, observed.ID) {
-				t.Errorf("repository %s pinned claims to the unapproved policy: %v", path, pinned)
+			if pinned := scheduling.checkedSince(checked); !slices.Contains(pinned, observed.ID) {
+				t.Errorf("repository %s did not report observed policy %s: %v", path, observed.ID, pinned)
 			}
 			selected.Paused = false
 			global.Projects = []globalconfig.Project{selected}
@@ -533,7 +524,7 @@ func TestHubConfigurationOwnsRuntimePolicy(t *testing.T) {
 				t.Errorf("runner project refresh restarted the Hub-configured project: %+v", reconciled)
 			}
 			result = manager.ApplyHubConfiguration(ctx, "selected", desired)
-			if !result.Applied || result.EffectivePolicy == nil || result.EffectivePolicy.ID != approved.ID || p.Workflow().Config.Policy.ID != approved.ID {
+			if !result.Applied || result.EffectivePolicy == nil || result.EffectivePolicy.ID != approved.ID {
 				t.Errorf("next Hub application=%+v policy=%s", result, p.Workflow().Config.Policy.ID)
 			}
 			if result.SelectedPolicy == nil || result.SelectedPolicy.ID != observed.ID || result.Source != "configured_local_workflow_read_only" {

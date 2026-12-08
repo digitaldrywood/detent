@@ -59,7 +59,7 @@ func (s *Service) prepareLinkedIssueCreation(ctx context.Context, scope hubscope
 	if !plan.Create || plan.Existing || plan.LinkedSource == nil || s.config.ImportBackend == nil || scope.IntegrationRepository != "" {
 		return plan, nil
 	}
-	snapshot, err := s.fetchLinkedSnapshot(ctx, scope, plan.LinkedSource.URL)
+	snapshot, err := s.githubImportService().FetchLinkedSnapshot(ctx, scope, plan.LinkedSource.URL)
 	if err != nil {
 		return plan, err
 	}
@@ -75,18 +75,18 @@ func (s *Service) prepareLinkedIssueCreation(ctx context.Context, scope hubscope
 	plan.Issue.Provenance = &snapshot.Provenance
 	plan.Issue.ExternalReferences = nativeSourceReferences("", "", "", 0, "", snapshot.URL, plan.Issue.Provenance)
 	plan.Issue.ExternalReferences = append(plan.Issue.ExternalReferences, tracker.GitHubIssueSourceReference(snapshot.URL, snapshot.URL))
-	if err := s.applyScheduledRepairRecord(ctx, scope, &plan.Issue); err != nil {
+	if err := s.githubImportService().ApplyScheduledRepair(ctx, scope, &plan.Issue); err != nil {
 		return plan, err
 	}
 	for _, imported := range snapshot.Comments {
-		comment, err := s.prepareLinkedIssueComment(ctx, scope, plan.Issue.WorkItemID, imported, 2+int64(len(plan.LinkedComments)), plan.Issue.CreatedAt)
+		comment, err := s.PrepareLinkedIssueComment(ctx, scope, plan.Issue.WorkItemID, imported, 2+int64(len(plan.LinkedComments)), plan.Issue.CreatedAt)
 		if err != nil {
 			return plan, err
 		}
 		plan.LinkedComments = append(plan.LinkedComments, comment)
 	}
 	snapshot.Comments = nil
-	reference, err := eventstore.NewContent(s.runDetailStore()).PrepareLinkedIssueSnapshot(ctx, scope.Organization, *snapshot)
+	reference, err := eventstore.NewContent(s.RunDetailStore()).PrepareLinkedIssueSnapshot(ctx, scope.Organization, *snapshot)
 	if err != nil {
 		return plan, err
 	}
@@ -96,28 +96,8 @@ func (s *Service) prepareLinkedIssueCreation(ctx context.Context, scope hubscope
 	return plan, nil
 }
 
-func validateLinkedIssueSnapshot(snapshot tracker.GitHubIssueSnapshot) error {
-	if err := hubrecords.ValidateNativeContent(snapshot.Title, snapshot.Body, nil, nil, nil); err != nil {
-		return err
-	}
-	if err := validateImportProvenance(&snapshot.Provenance); err != nil {
-		return err
-	}
-	seen := make(map[string]bool, len(snapshot.Comments))
-	for _, comment := range snapshot.Comments {
-		if err := validateImportProvenance(&comment.Provenance); err != nil {
-			return err
-		}
-		if len(comment.Body) > 64<<10 || seen[comment.Provenance.ExternalID] {
-			return hubapi.NativePublicInvalid("Intake discussion contains an oversized or duplicate comment")
-		}
-		seen[comment.Provenance.ExternalID] = true
-	}
-	return nil
-}
-
-func (s *Service) prepareLinkedIssueComment(ctx context.Context, scope hubscope.NativeScope, itemID tracker.NativeWorkItemID, imported tracker.GitHubIssueComment, sequence int64, now time.Time) (hubrecords.LinkedIssueCommentPlan, error) {
-	content := eventstore.NewContent(s.runDetailStore())
+func (s *Service) PrepareLinkedIssueComment(ctx context.Context, scope hubscope.NativeScope, itemID tracker.NativeWorkItemID, imported tracker.GitHubIssueComment, sequence int64, now time.Time) (hubrecords.LinkedIssueCommentPlan, error) {
+	content := eventstore.NewContent(s.RunDetailStore())
 	key := imported.Provenance.Provider + ":" + imported.Provenance.ExternalID
 	commentID := hubcontent.PayloadNativeID(ctx, "cmt")
 	comment := tracker.NativeComment{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: itemID, ID: commentID, Revision: 1, Body: imported.Body, Actor: *nativeIntegrationActor("github"), Provenance: &imported.Provenance, CreatedAt: imported.Provenance.CreatedAt, UpdatedAt: imported.Provenance.UpdatedAt}
@@ -164,14 +144,14 @@ func (s *Service) prepareLinkedIssueComment(ctx context.Context, scope hubscope.
 }
 
 func (s *Service) intakeLinkedIssueRecord(c echo.Context, request tracker.GitHubIntake) error {
-	raw, err := s.applyLinkedIssueRecord(c.Request().Context(), hubscope.NativeRequestScope(c), tracker.NativeWorkItemID(c.Param("item")), c.Request().Method+" "+c.Request().URL.EscapedPath(), request)
+	raw, err := s.ApplyLinkedIssueRecord(c.Request().Context(), hubscope.NativeRequestScope(c), tracker.NativeWorkItemID(c.Param("item")), c.Request().Method+" "+c.Request().URL.EscapedPath(), request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSONBlob(http.StatusOK, raw)
 }
 
-func (s *Service) applyLinkedIssueRecord(ctx context.Context, scope hubscope.NativeScope, itemID tracker.NativeWorkItemID, operation string, request tracker.GitHubIntake) (json.RawMessage, error) {
+func (s *Service) ApplyLinkedIssueRecord(ctx context.Context, scope hubscope.NativeScope, itemID tracker.NativeWorkItemID, operation string, request tracker.GitHubIntake) (json.RawMessage, error) {
 	for attempt := 1; ; attempt++ {
 		raw, err := s.applyLinkedIssueRecordOnce(ctx, scope, itemID, operation, request)
 		if !errors.Is(err, corestore.ErrSerializationFailure) || attempt == linkedIssueIntakeAttempts {
@@ -202,7 +182,7 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 	if err != nil {
 		return nil, err
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	if found {
 		value, err := s.readWorkItemRecordReceipt(ctx, scope, receipt, request, string(itemID))
 		if err != nil {
@@ -248,7 +228,7 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 	if err != nil {
 		return nil, hubapi.ProjectRecordError(err)
 	}
-	issue, err := s.hydrateWorkItemRecord(ctx, row, version)
+	issue, err := s.HydrateWorkItemRecord(ctx, row, version)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +256,7 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 		issue.UpdatedAt = hubcontent.PayloadTimestamp(ctx, now)
 		issue.Revision++
 		issue.LinkedSource = &tracker.LinkedIssueSource{URL: canonical, Status: "complete"}
-		if err := s.applyScheduledRepairRecord(ctx, scope, &issue); err != nil {
+		if err := s.githubImportService().ApplyScheduledRepair(ctx, scope, &issue); err != nil {
 			return nil, err
 		}
 	}
@@ -295,7 +275,7 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 		if !errors.Is(lookupErr, corestore.ErrNotFound) {
 			return nil, hubapi.ProjectRecordError(lookupErr)
 		}
-		commentPlan, err := s.prepareLinkedIssueComment(ctx, scope, itemID, imported, row.EventSequence+1+int64(len(newComments)), now)
+		commentPlan, err := s.PrepareLinkedIssueComment(ctx, scope, itemID, imported, row.EventSequence+1+int64(len(newComments)), now)
 		if err != nil {
 			return nil, err
 		}
@@ -320,10 +300,10 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 			return nil, err
 		}
 		issuePlan = hubrecords.WorkItemRecordPlan{Project: project, Current: row, Issue: issue, Fields: []string{"source_intake"}, EventType: "github.imported"}
-		if _, _, err := s.validateWorkItemRecordFilingTenant(ctx, scope, issuePlan); err != nil {
+		if _, _, err := s.ValidateWorkItemRecordFilingTenant(ctx, scope, issuePlan); err != nil {
 			return nil, err
 		}
-		fields, err = s.prepareWorkItemFields(ctx, scope.Organization, issuePlan)
+		fields, err = s.PrepareWorkItemFields(ctx, scope.Organization, issuePlan)
 		if err != nil {
 			return nil, err
 		}
@@ -358,7 +338,7 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 	if s.database.plansService().Plans() != nil && s.database.billingRepository == nil {
 		return nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
+	if err := s.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return nil, err
 	}
 	err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
@@ -368,10 +348,10 @@ func (s *Service) applyLinkedIssueRecordOnce(ctx context.Context, scope hubscope
 		if err := w.LockAccessOrganization(ctx); err != nil {
 			return err
 		}
-		if err := s.requireGitHubPolicyRecord(ctx, w, scope); err != nil {
+		if err := s.githubImportService().RequirePolicyRecord(ctx, w, scope); err != nil {
 			return err
 		}
-		if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
 		}
 		prior, err := w.Receipt(ctx, scope.Credential.ID, operation, request.IdempotencyKey)

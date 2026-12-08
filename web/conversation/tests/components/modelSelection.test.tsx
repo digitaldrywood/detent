@@ -18,6 +18,8 @@ vi.mock("../../src/app/account/context.ts", () => ({
 vi.mock("../../src/app/client.ts", () => ({ useClient: () => ({ bootstrap: { preferences: { models: [
   { id: "gpt-6.1-sol", label: "Codex Sol", provider: "codex", default: true },
   { id: "gpt-6-astra", label: "Codex Astra", provider: "codex", default: false },
+  { id: "gemini-4-neon-medium", label: "Gemini 4 Neon", provider: "antigravity", default: false },
+  { id: "claude-fable-5-2", label: "Claude Fable", provider: "claude_code", default: false },
   { id: "example-model", label: "Example model", provider: "example", default: false },
 ] } } }) }));
 
@@ -236,5 +238,40 @@ describe("model selection settings", () => {
     fireEvent.click(screen.getByRole("switch", { name: "Automatic model selection" }));
     expect(screen.queryByRole("region", { name: "Unsaved model selection" })).toBeNull();
     expect(context.api.saveModelSelection).not.toHaveBeenCalled();
+  });
+
+  it("configures per-stage backends and catalog models for cross-model review", async () => {
+    response = {
+      ...response,
+      effective: {
+        ...selection,
+        stages: {
+          plan: { model: "complex", effort: "low", issue_complexity: false },
+          code: { issue_complexity: true },
+          rework: { issue_complexity: true },
+          review: { issue_complexity: false },
+          merge: { issue_complexity: false },
+        },
+      },
+    };
+    const user = await mount();
+    const stageRows = within(screen.getByRole("table", { name: "Stages" })).getAllByRole("row").slice(1);
+    expect(stageRows.map((row) => within(row).getAllByRole("cell")[0]?.textContent)).toEqual(["Plan", "Code", "Rework", "Review", "Merge"]);
+    expect(screen.getByText(/request_review/)).toBeTruthy();
+
+    await choose(user, "Code stage backend", "Antigravity");
+    await choose(user, "Review stage backend", "Claude Code");
+    const saved = await save(user);
+    expect(saved.stages?.code).toEqual({ issue_complexity: false, backend: "antigravity", model: "gemini-4-neon-medium" });
+    expect(saved.stages?.review).toEqual({ issue_complexity: false, backend: "claude_code", model: "claude-fable-5-2" });
+
+    await choose(user, "Review stage backend", "OpenCode");
+    expect(screen.getByText("Choose an explicit model for Review when a stage backend is set.")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Save changes" }) as HTMLButtonElement).disabled).toBe(true);
+
+    await choose(user, "Review stage backend", "Default backend");
+    expect(screen.queryByText("Choose an explicit model for Review when a stage backend is set.")).toBeNull();
+    const cleared = await save(user);
+    expect(cleared.stages?.review).toEqual({ issue_complexity: false, backend: "" });
   });
 });

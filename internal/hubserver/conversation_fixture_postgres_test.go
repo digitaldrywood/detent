@@ -19,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -54,7 +55,7 @@ func (f conversationFixture) recordServer(organization tracker.OrganizationID) *
 
 func (f conversationFixture) publishedRecordMessages(ctx context.Context, record conversationRecord) ([]conversationMessageRecord, error) {
 	server := f.recordServer(record.OrganizationID)
-	return (&conversationTurnCoordinator{server: server, service: server.conversations}).coordinatorMessages(ctx, conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100})
+	return coordinator.New(server.coordinatorDeps(), server.conversations).Messages(ctx, conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100})
 }
 
 func (f conversationFixture) publishedRecordEvents(ctx context.Context, record conversationRecord, after int64) ([]conversation.Event, error) {

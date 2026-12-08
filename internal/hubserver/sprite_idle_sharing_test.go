@@ -117,6 +117,53 @@ func TestSpriteIdleSharingCommands(t *testing.T) {
 	}
 }
 
+func TestSpritePoolTemplateCommand(t *testing.T) {
+	t.Parallel()
+	f := newDefaultNativeFixture(t, Config{})
+	contexts := make(chan context.Context, 1)
+	f.service.echo.GET("/api/v2/organizations/:organization/sprite-template-context", func(c echo.Context) error {
+		contexts <- context.WithoutCancel(c.Request().Context())
+		return c.NoContent(http.StatusOK)
+	}, f.service.operatorAuthority)
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, "/api/v2/organizations/"+string(f.project.OrganizationID)+"/sprite-template-context", testHubAdminToken, nil), http.StatusOK)
+	ctx := <-contexts
+	executor := hubProjectExecutor{f.service}
+	for _, test := range []struct {
+		name           string
+		key            string
+		revision       int64
+		template       *string
+		checkpoint     *string
+		wantErr        bool
+		wantRevision   int64
+		wantTemplate   string
+		wantCheckpoint string
+	}{
+		{"reject checkpoint without template", "tpl-bad", 0, nil, new("cp-1"), true, 0, "", ""},
+		{"set template and checkpoint", "tpl-set", 0, new("golden-sprite"), new("cp-1"), false, 1, "golden-sprite", "cp-1"},
+		{"omit preserves template and checkpoint", "tpl-omit", 1, nil, nil, false, 2, "golden-sprite", "cp-1"},
+		{"update checkpoint only", "tpl-cp", 2, nil, new("cp-2"), false, 3, "golden-sprite", "cp-2"},
+		{"clear template clears checkpoint", "tpl-clear", 3, new(""), nil, false, 4, "", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			call := projectCall(t, operatortool.UpdateSpritePool, string(f.project.ID), test.key, operatortool.SpritePoolInput{
+				TemplateSprite:     test.template,
+				SourceCheckpointID: test.checkpoint,
+				Revision:           test.revision,
+			})
+			_, err := executor.command(ctx, call, projectCommandExecute)
+			if (err != nil) != test.wantErr {
+				t.Fatalf("err=%v wantErr=%t", err, test.wantErr)
+			}
+			var saved spritePoolView
+			decodeHubResponse(t, performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/sprite-pool", testHubAdminToken, nil), &saved)
+			if saved.Revision != test.wantRevision || saved.TemplateSprite != test.wantTemplate || saved.SourceCheckpointID != test.wantCheckpoint {
+				t.Fatalf("saved=%+v", saved)
+			}
+		})
+	}
+}
+
 func TestHostedSpriteIdleSharingCommand(t *testing.T) {
 	t.Parallel()
 	f := newBrowserHostedFixtureServing(t, true, "org_browser_preview", false)
@@ -276,7 +323,7 @@ func TestProjectSpriteIdleSharingClaims(t *testing.T) {
 			}
 			if test.status == http.StatusOK && !test.managed && test.name != "shared rework beats own todo" {
 				spriteFixtureExec(t, f, `UPDATE leases SET released_at=$1 WHERE organization_id=$2 AND machine_id=$3`, f.service.config.Clock(), f.project.OrganizationID, r.binding.MachineID)
-				placement, err := f.service.readOrganizationPlacementSnapshot(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID}, f.service.config.Clock())
+				placement, err := f.service.ReadOrganizationPlacementSnapshot(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID}, f.service.config.Clock())
 				if err != nil || placement.SpriteFree != 1 || placement.Provisionable != 0 {
 					t.Fatalf("idle sharing provisioned extra capacity: %+v %v", placement, err)
 				}

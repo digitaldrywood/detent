@@ -137,7 +137,7 @@ type Deps struct {
 	ReserveInvitationSeat   func(ctx context.Context, credential hubapi.APICredential, email string) (bool, error)
 	PlanEntitlement         func(ctx context.Context, now time.Time) (PlanEntitlement, error)
 	SecretActor             func(scope hubscope.NativeScope) string
-	ValidateSpritesToken    func(ctx context.Context, client *http.Client, token []byte) (string, error)
+	ValidateSpritesToken    func(ctx context.Context, client *http.Client, token []byte) (string, []byte, func(context.Context), error)
 	FallbackSpritesSecret   func(ctx context.Context, db hubapi.NativeQueryer, scope hubscope.NativeScope) (hubscope.NativeScope, string, hubsecrets.Envelope, error)
 	APIBearerToken          func(c echo.Context) (string, error)
 	AuthenticateAPIRequest  func(c echo.Context) (hubapi.APICredential, int, error)

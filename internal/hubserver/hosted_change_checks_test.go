@@ -529,7 +529,7 @@ func prepareHostedCheckPolicyVariants(t *testing.T, f *browserHostedFixture, pro
 	}); err != nil {
 		t.Fatal(err)
 	}
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	rules, err := content.ReviewPolicy(ctx, variants.original)
 	if err != nil {
 		t.Fatal(err)

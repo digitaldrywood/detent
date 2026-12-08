@@ -136,7 +136,7 @@ func WorkReadCatalog() []Definition {
 		{WorkRelationships, "Read authorized dependencies, relationships and external references. Follow data.next_cursor with the same reference until absent.", "reference cursor"},
 		{WorkRuns, "Read bounded work-item run summaries. Full native runtime detail is available through work_attempt_receipt, explain_item and board_session_history.", "reference cursor offset limit"},
 		{WorkReferences, "Read PR, change, diff and artifact identifiers and links; detail is owned by the review/artifact tools.", "reference cursor offset limit"},
-		{WorkBulkExport, "Export complete stored work items and comments in one authorized native project. Cursor pages default to 500 items with a 16 MiB byte budget; total and truncated describe continuation. Reads never refresh linked sources.", "states open labels archived cursor limit"},
+		{WorkBulkExport, "Export complete stored work items and comments in one authorized native project. Cursor pages default to 500 items with a 16 MiB byte budget; total and truncated describe continuation. Passing an item's comments_next_cursor or a work_comments cursor continues that item's comments within the 16 MiB budget. Reads never refresh linked sources.", "states open labels archived cursor limit"},
 		{WorkExport, "Export the native work-item application resource as JSON.", "reference"},
 		{BoardActivity, "Read the board activity model, with durable and live event provenance.", "reference cursor limit"},
 		{BoardReceipt, "Read a work item's recorded receipt and runtime evidence; efficiency requires its application owner.", "reference"},

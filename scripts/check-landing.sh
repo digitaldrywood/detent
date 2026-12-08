@@ -156,11 +156,40 @@ def uses_postgres(package):
     )
 
 needs_postgres = wide or any(uses_postgres(packages[name]) for name in selected)
+app_changed = [
+    path[len("web/conversation/"):]
+    for path in changed
+    if path.startswith("web/conversation/")
+]
+app_wide_files = {
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    "vite.config.ts",
+    "vitest.config.ts",
+    "src/app/work/lib/boardSchema.ts",
+    "src/app/lib/queryCache.ts",
+}
+app_wide = wide or any(
+    rel in app_wide_files
+    or rel.startswith(("src/contracts/", "tests/setup"))
+    or rel.endswith(".config.ts")
+    or rel.endswith(".config.js")
+    for rel in app_changed
+)
+needs_app_test = bool(app_changed)
+needs_deploy_hub_test = wide or any(path.startswith("deploy/hub/") for path in changed)
 
 if wide:
     print("wide\t./...")
 if needs_assets:
     print("meta\tassets")
+if needs_app_test:
+    print("meta\t" + ("app_test_full" if app_wide else "app_test_related"))
+    for rel in sorted(app_changed):
+        print("app_file\t" + rel)
+if needs_deploy_hub_test:
+    print("meta\tdeploy_hub_test")
 if needs_docs:
     print("meta\tdocs")
 if needs_postgres:
@@ -173,18 +202,26 @@ PY
 )
 test_packages=()
 lint_packages=()
+app_files=()
 lint_scope=(--new-from-rev="$base" --whole-files)
+is_wide="no"
 needs_assets="no"
+app_test_mode="no"
+needs_deploy_hub_test="no"
 needs_docs="no"
 needs_postgres="no"
 while IFS=$'\t' read -r scope package; do
     case "$scope" in
         test) test_packages+=("$package") ;;
         lint) lint_packages+=("$package") ;;
-        wide) lint_scope=() ;;
+        app_file) app_files+=("$package") ;;
+        wide) is_wide="yes"; lint_scope=() ;;
         meta)
             case "$package" in
                 assets) needs_assets="yes" ;;
+                app_test_full) app_test_mode="full" ;;
+                app_test_related) app_test_mode="related" ;;
+                deploy_hub_test) needs_deploy_hub_test="yes" ;;
                 docs) needs_docs="yes" ;;
                 postgres) needs_postgres="yes" ;;
             esac
@@ -229,16 +266,31 @@ if status:
 PY
     printf 'Landing targets (%s) built successfully.\n' "${make_targets[*]}"
 fi
+if [ "$app_test_mode" = "full" ]; then
+    landing_stage="run web conversation tests"
+    make -j1 app-test APP_PREPARED=true TEST_PROCS="$procs"
+elif [ "$app_test_mode" = "related" ] && [ "${#app_files[@]}" -gt 0 ] && [ -f "web/conversation/package.json" ]; then
+    landing_stage="run related web conversation tests"
+    if [ ! -d "web/conversation/node_modules" ]; then
+        (cd web/conversation && npm ci)
+    fi
+    (cd web/conversation && npm run typecheck && npx vitest related --run --passWithNoTests --maxWorkers="$procs" "${app_files[@]}")
+fi
+if [ "$needs_deploy_hub_test" = "yes" ]; then
+    landing_stage="run deploy/hub tests"
+    python3 -m unittest discover -s deploy/hub -p '*_test.py' -v
+fi
 if [ "${#test_packages[@]}" -gt 0 ]; then
     landing_stage="build Go packages"
     go build -p "$procs" ./...
     printf 'Landing test packages: %s\n' "${test_packages[*]}"
+    test_flags=(-p "$procs" -short -timeout=30m)
     if [ "$needs_postgres" = "yes" ]; then
         landing_stage="start PostgreSQL test fixture"
         start_disposable_postgres landing 512
     fi
     landing_stage="run Go short tests"
-    env -u DETENT_API_TOKEN go test -p "$procs" -short -timeout=30m "${test_packages[@]}"
+    env -u DETENT_API_TOKEN go test "${test_flags[@]}" "${test_packages[@]}"
 fi
 if [ "${#lint_packages[@]}" -gt 0 ]; then
     landing_stage="prepare pinned linter"

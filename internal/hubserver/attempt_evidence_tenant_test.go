@@ -29,7 +29,7 @@ import (
 
 func TestPostgresAttemptEvidencePreflightChecksRunningFencedOwner(t *testing.T) {
 	t.Parallel()
-	repository, admin := projectRecordPostgresWithAdmin(t, 3)
+	repository, admin := projectRecordPostgresForAdmin(t, postgresStartupTemplate.Template.Database(t), 3, nil)
 	var operationLog bytes.Buffer
 	clock := &leaseTestClock{value: time.Now().UTC().Truncate(time.Microsecond)}
 	service := openPostgresHubTestService(t, repository, Config{
@@ -160,6 +160,15 @@ func testPostgresAttemptEvidence(t *testing.T, service *Service, admin *sql.DB, 
 	requireNativeStatus(t, secondResponse, http.StatusOK)
 	var second tracker.NativeIssue
 	decodeHubResponse(t, secondResponse, &second)
+	otherProjectResponse := performHubAPIRequest(t, service, http.MethodPost, projectPath, testHubAdminToken, map[string]any{"idempotency_key": "other-evidence-project", "name": "Other project", "grant_access": true, "states": nativeFixtureStates()})
+	requireNativeStatus(t, otherProjectResponse, http.StatusCreated)
+	var otherProject tracker.NativeProject
+	decodeHubResponse(t, otherProjectResponse, &otherProject)
+	otherProjectItemsPath := projectPath + "/" + string(otherProject.ID) + "/work-items"
+	otherProjectIssueResponse := performHubAPIRequest(t, service, http.MethodPost, otherProjectItemsPath, testHubAdminToken, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "other-project-issue"}, Title: "Other project issue", Body: workItemRecordBody, State: "Todo"})
+	requireNativeStatus(t, otherProjectIssueResponse, http.StatusOK)
+	var otherProjectIssue tracker.NativeIssue
+	decodeHubResponse(t, otherProjectIssueResponse, &otherProjectIssue)
 	acquire := func(item tracker.NativeIssue, session string) leasestore.Lease {
 		t.Helper()
 		var lease leasestore.Lease
@@ -413,6 +422,36 @@ func testPostgresAttemptEvidence(t *testing.T, service *Service, admin *sql.DB, 
 	if !bytes.Equal(commentResponse.Body.Bytes(), commentReplay.Body.Bytes()) {
 		t.Fatal("comment replay changed publication")
 	}
+	for _, denied := range []struct {
+		name   string
+		target string
+		input  tracker.CreateComment
+		want   int
+	}{
+		{
+			name:   "sibling item with active lease",
+			target: itemsPath + "/" + string(second.WorkItemID) + "/comments",
+			input:  tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "denied-sibling", LeaseID: input.LeaseID, FencingToken: input.FencingToken}, Body: "Wrong item"},
+			want:   http.StatusConflict,
+		},
+		{
+			name:   "other project with active lease",
+			target: otherProjectItemsPath + "/" + string(otherProjectIssue.WorkItemID) + "/comments",
+			input:  tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "denied-other-project", LeaseID: input.LeaseID, FencingToken: input.FencingToken}, Body: "Wrong project"},
+			want:   http.StatusNotFound,
+		},
+		{
+			name:   "fencing token mismatch",
+			target: commentPath,
+			input:  tracker.CreateComment{Mutation: tracker.Mutation{IdempotencyKey: "denied-fencing", LeaseID: input.LeaseID, FencingToken: input.FencingToken + 1}, Body: "Stale fence"},
+			want:   http.StatusConflict,
+		},
+	} {
+		t.Run(denied.name, func(t *testing.T) {
+			resp := performHubAPIRequest(t, service, http.MethodPost, denied.target, secret, denied.input)
+			requireNativeStatus(t, resp, denied.want)
+		})
+	}
 	if err := repository.ReadTenant(t.Context(), organization.ID, corestore.Serving, func(r tenantstore.Reader) error {
 		references, err := r.AttachmentReferences(t.Context(), project.ID, attachmentID, 201)
 		if err != nil {
@@ -516,7 +555,7 @@ func testPostgresAttemptEvidence(t *testing.T, service *Service, admin *sql.DB, 
 			if err != nil {
 				return err
 			}
-			raw, err := eventstore.NewContent(service.runDetailStore()).Receipt(t.Context(), receipt)
+			raw, err := eventstore.NewContent(service.RunDetailStore()).Receipt(t.Context(), receipt)
 			if err != nil {
 				return err
 			}
@@ -565,5 +604,11 @@ func testPostgresAttemptEvidence(t *testing.T, service *Service, admin *sql.DB, 
 	commentInput.IdempotencyKey = "released-screenshot"
 	releasedComment := performHubAPIRequest(t, service, http.MethodPost, commentPath, secret, commentInput)
 	requireNativeStatus(t, releasedComment, http.StatusConflict)
+	clock.Advance(secondLease.ExpiresAt.Sub(clock.Now()) + time.Second)
+	expiredComment := performHubAPIRequest(t, service, http.MethodPost, itemsPath+"/"+string(second.WorkItemID)+"/comments", secret, tracker.CreateComment{
+		Mutation: tracker.Mutation{IdempotencyKey: "expired-lease-comment", LeaseID: tracker.LeaseID(secondLease.LeaseID), FencingToken: tracker.FencingToken(secondLease.FencingToken)},
+		Body:     "Comment after lease expiry",
+	})
+	requireNativeStatus(t, expiredComment, http.StatusConflict)
 	return chargedUsage
 }

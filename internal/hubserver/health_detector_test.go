@@ -18,7 +18,7 @@ func appendTestHealthEventAs(t *testing.T, f nativeFixture, actor tracker.Actor,
 	if err != nil {
 		t.Fatal(err)
 	}
-	event, err := eventstore.NewContent(f.service.runDetailStore()).PrepareEvent(t.Context(), f.project.OrganizationID, raw)
+	event, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvent(t.Context(), f.project.OrganizationID, raw)
 	if err != nil {
 		t.Fatal(err)
 	}

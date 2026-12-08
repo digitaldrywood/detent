@@ -563,7 +563,7 @@ func TestNativeAdmissionExplanation(t *testing.T) {
 
 func writeAdmissionIssue(t *testing.T, f nativeFixture, issue tracker.NativeIssue, change func(*tracker.NativeIssue)) tracker.NativeIssue {
 	t.Helper()
-	row, _, err := f.service.readWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: hubapi.APICredential{Scope: hubapi.APIScopeAdmin}}, string(issue.WorkItemID))
+	row, _, err := f.service.ReadWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: hubapi.APICredential{Scope: hubapi.APIScopeAdmin}}, string(issue.WorkItemID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -571,7 +571,7 @@ func writeAdmissionIssue(t *testing.T, f nativeFixture, issue tracker.NativeIssu
 	issue.Revision++
 	issue.UpdatedAt = f.service.config.Clock()
 	issue.LastActivityAt = issue.UpdatedAt
-	fields, err := f.service.prepareWorkItemFields(t.Context(), f.project.OrganizationID, hubrecords.WorkItemRecordPlan{Issue: issue})
+	fields, err := f.service.PrepareWorkItemFields(t.Context(), f.project.OrganizationID, hubrecords.WorkItemRecordPlan{Issue: issue})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -579,7 +579,7 @@ func writeAdmissionIssue(t *testing.T, f nativeFixture, issue tracker.NativeIssu
 	if err != nil {
 		t.Fatal(err)
 	}
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	version, err := content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: int64(issue.Revision)}, raw)
 	if err != nil {
 		t.Fatal(err)

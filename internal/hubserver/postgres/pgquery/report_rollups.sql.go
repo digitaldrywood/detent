@@ -12,6 +12,251 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+const deleteReportHourlyActorsRange = `-- name: DeleteReportHourlyActorsRange :exec
+DELETE FROM report_hourly_actors
+WHERE organization_id = $1
+  AND project_id = $2
+  AND bucket_start >= $3
+  AND bucket_start < $4
+`
+
+type DeleteReportHourlyActorsRangeParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	RangeFrom      time.Time
+	RangeTo        time.Time
+}
+
+func (q *Queries) DeleteReportHourlyActorsRange(ctx context.Context, arg DeleteReportHourlyActorsRangeParams) error {
+	_, err := q.db.Exec(ctx, deleteReportHourlyActorsRange,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.RangeFrom,
+		arg.RangeTo,
+	)
+	return err
+}
+
+const deleteReportHourlyRollupsRange = `-- name: DeleteReportHourlyRollupsRange :exec
+DELETE FROM report_hourly_rollups
+WHERE organization_id = $1
+  AND project_id = $2
+  AND bucket_start >= $3
+  AND bucket_start < $4
+`
+
+type DeleteReportHourlyRollupsRangeParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	RangeFrom      time.Time
+	RangeTo        time.Time
+}
+
+func (q *Queries) DeleteReportHourlyRollupsRange(ctx context.Context, arg DeleteReportHourlyRollupsRangeParams) error {
+	_, err := q.db.Exec(ctx, deleteReportHourlyRollupsRange,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.RangeFrom,
+		arg.RangeTo,
+	)
+	return err
+}
+
+const insertReportHourlyActor = `-- name: InsertReportHourlyActor :exec
+INSERT INTO report_hourly_actors (
+    organization_id, project_id, bucket_start, actor_kind, actor_id, actor_name, completed_count
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+`
+
+type InsertReportHourlyActorParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	BucketStart    time.Time
+	ActorKind      string
+	ActorID        string
+	ActorName      string
+	CompletedCount int32
+}
+
+func (q *Queries) InsertReportHourlyActor(ctx context.Context, arg InsertReportHourlyActorParams) error {
+	_, err := q.db.Exec(ctx, insertReportHourlyActor,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.BucketStart,
+		arg.ActorKind,
+		arg.ActorID,
+		arg.ActorName,
+		arg.CompletedCount,
+	)
+	return err
+}
+
+const insertReportHourlyRollup = `-- name: InsertReportHourlyRollup :exec
+INSERT INTO report_hourly_rollups (
+    organization_id, project_id, bucket_start,
+    filed_count, filed_people, filed_agents, filed_automation, filed_unknown,
+    completed_count, cancelled_count, changes_landed,
+    worked_count, reworked_count,
+    failed_attempts, failed_infra, failed_issue,
+    tokens, input_tokens, cached_tokens,
+    cost_micros, usage_complete, completion_cost_micros, completion_cost_complete,
+    cycle_seconds_sum, cycle_seconds_count,
+    cycle_b0, cycle_b1, cycle_b2, cycle_b3,
+    cycle_b4, cycle_b5, cycle_b6, cycle_b7,
+    cycle_b8, cycle_b9, cycle_b10, cycle_b11,
+    cycle_b12, cycle_b13, cycle_b14, cycle_b15,
+    refreshed_at
+)
+VALUES (
+    $1, $2, $3,
+    $4, $5, $6, $7, $8,
+    $9, $10, $11,
+    $12, $13,
+    $14, $15, $16,
+    $17, $18, $19,
+    $20, $21, $22, $23,
+    $24, $25,
+    $26, $27, $28, $29,
+    $30, $31, $32, $33,
+    $34, $35, $36, $37,
+    $38, $39, $40, $41,
+    $42
+)
+`
+
+type InsertReportHourlyRollupParams struct {
+	OrganizationID         tracker.OrganizationID
+	ProjectID              tracker.ProjectID
+	BucketStart            time.Time
+	FiledCount             int32
+	FiledPeople            int32
+	FiledAgents            int32
+	FiledAutomation        int32
+	FiledUnknown           int32
+	CompletedCount         int32
+	CancelledCount         int32
+	ChangesLanded          int32
+	WorkedCount            int32
+	ReworkedCount          int32
+	FailedAttempts         int32
+	FailedInfra            int32
+	FailedIssue            int32
+	Tokens                 int64
+	InputTokens            int64
+	CachedTokens           int64
+	CostMicros             int64
+	UsageComplete          bool
+	CompletionCostMicros   int64
+	CompletionCostComplete bool
+	CycleSecondsSum        float64
+	CycleSecondsCount      int32
+	CycleB0                int32
+	CycleB1                int32
+	CycleB2                int32
+	CycleB3                int32
+	CycleB4                int32
+	CycleB5                int32
+	CycleB6                int32
+	CycleB7                int32
+	CycleB8                int32
+	CycleB9                int32
+	CycleB10               int32
+	CycleB11               int32
+	CycleB12               int32
+	CycleB13               int32
+	CycleB14               int32
+	CycleB15               int32
+	RefreshedAt            time.Time
+}
+
+func (q *Queries) InsertReportHourlyRollup(ctx context.Context, arg InsertReportHourlyRollupParams) error {
+	_, err := q.db.Exec(ctx, insertReportHourlyRollup,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.BucketStart,
+		arg.FiledCount,
+		arg.FiledPeople,
+		arg.FiledAgents,
+		arg.FiledAutomation,
+		arg.FiledUnknown,
+		arg.CompletedCount,
+		arg.CancelledCount,
+		arg.ChangesLanded,
+		arg.WorkedCount,
+		arg.ReworkedCount,
+		arg.FailedAttempts,
+		arg.FailedInfra,
+		arg.FailedIssue,
+		arg.Tokens,
+		arg.InputTokens,
+		arg.CachedTokens,
+		arg.CostMicros,
+		arg.UsageComplete,
+		arg.CompletionCostMicros,
+		arg.CompletionCostComplete,
+		arg.CycleSecondsSum,
+		arg.CycleSecondsCount,
+		arg.CycleB0,
+		arg.CycleB1,
+		arg.CycleB2,
+		arg.CycleB3,
+		arg.CycleB4,
+		arg.CycleB5,
+		arg.CycleB6,
+		arg.CycleB7,
+		arg.CycleB8,
+		arg.CycleB9,
+		arg.CycleB10,
+		arg.CycleB11,
+		arg.CycleB12,
+		arg.CycleB13,
+		arg.CycleB14,
+		arg.CycleB15,
+		arg.RefreshedAt,
+	)
+	return err
+}
+
+const listActiveReportProjectMeta = `-- name: ListActiveReportProjectMeta :many
+SELECT id, created_at
+FROM projects
+WHERE organization_id = $1
+  AND deleted_at IS NULL
+ORDER BY id
+LIMIT $2
+`
+
+type ListActiveReportProjectMetaParams struct {
+	OrganizationID tracker.OrganizationID
+	RowLimit       int32
+}
+
+type ListActiveReportProjectMetaRow struct {
+	ID        tracker.ProjectID
+	CreatedAt time.Time
+}
+
+func (q *Queries) ListActiveReportProjectMeta(ctx context.Context, arg ListActiveReportProjectMetaParams) ([]ListActiveReportProjectMetaRow, error) {
+	rows, err := q.db.Query(ctx, listActiveReportProjectMeta, arg.OrganizationID, arg.RowLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListActiveReportProjectMetaRow{}
+	for rows.Next() {
+		var i ListActiveReportProjectMetaRow
+		if err := rows.Scan(&i.ID, &i.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listActiveReportProjects = `-- name: ListActiveReportProjects :many
 SELECT id
 FROM projects
@@ -39,6 +284,51 @@ func (q *Queries) ListActiveReportProjects(ctx context.Context, arg ListActiveRe
 			return nil, err
 		}
 		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listReportRollupCoverage = `-- name: ListReportRollupCoverage :many
+SELECT project_id, covered_from, covered_to, refreshed_at
+FROM report_rollup_coverage
+WHERE organization_id = $1
+  AND project_id = ANY($2::text[])
+ORDER BY project_id
+`
+
+type ListReportRollupCoverageParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectIds     []string
+}
+
+type ListReportRollupCoverageRow struct {
+	ProjectID   tracker.ProjectID
+	CoveredFrom time.Time
+	CoveredTo   time.Time
+	RefreshedAt time.Time
+}
+
+func (q *Queries) ListReportRollupCoverage(ctx context.Context, arg ListReportRollupCoverageParams) ([]ListReportRollupCoverageRow, error) {
+	rows, err := q.db.Query(ctx, listReportRollupCoverage, arg.OrganizationID, arg.ProjectIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListReportRollupCoverageRow{}
+	for rows.Next() {
+		var i ListReportRollupCoverageRow
+		if err := rows.Scan(
+			&i.ProjectID,
+			&i.CoveredFrom,
+			&i.CoveredTo,
+			&i.RefreshedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -91,6 +381,313 @@ func (q *Queries) ListReportShippedRollups(ctx context.Context, arg ListReportSh
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockReportRollupCoverage = `-- name: LockReportRollupCoverage :one
+SELECT project_id, covered_from, covered_to, refreshed_at
+FROM report_rollup_coverage
+WHERE organization_id = $1
+  AND project_id = $2
+FOR UPDATE SKIP LOCKED
+`
+
+type LockReportRollupCoverageParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+}
+
+type LockReportRollupCoverageRow struct {
+	ProjectID   tracker.ProjectID
+	CoveredFrom time.Time
+	CoveredTo   time.Time
+	RefreshedAt time.Time
+}
+
+func (q *Queries) LockReportRollupCoverage(ctx context.Context, arg LockReportRollupCoverageParams) (LockReportRollupCoverageRow, error) {
+	row := q.db.QueryRow(ctx, lockReportRollupCoverage, arg.OrganizationID, arg.ProjectID)
+	var i LockReportRollupCoverageRow
+	err := row.Scan(
+		&i.ProjectID,
+		&i.CoveredFrom,
+		&i.CoveredTo,
+		&i.RefreshedAt,
+	)
+	return i, err
+}
+
+const queryReportHourlyActorsSummary = `-- name: QueryReportHourlyActorsSummary :many
+SELECT
+    actor_kind,
+    actor_id,
+    coalesce((array_agg(actor_name ORDER BY bucket_start DESC) FILTER (WHERE actor_name <> ''))[1], '')::text AS actor_name,
+    coalesce(sum(completed_count) FILTER (WHERE bucket_start >= $1), 0)::integer AS current_count,
+    coalesce(sum(completed_count) FILTER (WHERE bucket_start < $1), 0)::integer AS previous_count
+FROM report_hourly_actors
+WHERE organization_id = $2
+  AND project_id = ANY($3::text[])
+  AND bucket_start >= $4
+  AND bucket_start < $5
+GROUP BY actor_kind, actor_id
+ORDER BY actor_kind, actor_id
+`
+
+type QueryReportHourlyActorsSummaryParams struct {
+	SplitAt        time.Time
+	OrganizationID tracker.OrganizationID
+	ProjectIds     []string
+	RangeFrom      time.Time
+	RangeTo        time.Time
+}
+
+type QueryReportHourlyActorsSummaryRow struct {
+	ActorKind     string
+	ActorID       string
+	ActorName     string
+	CurrentCount  int32
+	PreviousCount int32
+}
+
+func (q *Queries) QueryReportHourlyActorsSummary(ctx context.Context, arg QueryReportHourlyActorsSummaryParams) ([]QueryReportHourlyActorsSummaryRow, error) {
+	rows, err := q.db.Query(ctx, queryReportHourlyActorsSummary,
+		arg.SplitAt,
+		arg.OrganizationID,
+		arg.ProjectIds,
+		arg.RangeFrom,
+		arg.RangeTo,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []QueryReportHourlyActorsSummaryRow{}
+	for rows.Next() {
+		var i QueryReportHourlyActorsSummaryRow
+		if err := rows.Scan(
+			&i.ActorKind,
+			&i.ActorID,
+			&i.ActorName,
+			&i.CurrentCount,
+			&i.PreviousCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const queryReportWindowRollups = `-- name: QueryReportWindowRollups :many
+SELECT
+    project_id,
+    ($1::timestamptz + (floor(extract(epoch FROM (bucket_start - $1::timestamptz)) / $2::double precision) * $2::double precision) * interval '1 second')::timestamptz AS bucket_start,
+    sum(filed_count)::integer AS filed_count,
+    sum(filed_people)::integer AS filed_people,
+    sum(filed_agents)::integer AS filed_agents,
+    sum(filed_automation)::integer AS filed_automation,
+    sum(filed_unknown)::integer AS filed_unknown,
+    sum(completed_count)::integer AS completed_count,
+    sum(cancelled_count)::integer AS cancelled_count,
+    sum(changes_landed)::integer AS changes_landed,
+    sum(worked_count)::integer AS worked_count,
+    sum(reworked_count)::integer AS reworked_count,
+    sum(failed_attempts)::integer AS failed_attempts,
+    sum(failed_infra)::integer AS failed_infra,
+    sum(failed_issue)::integer AS failed_issue,
+    sum(tokens)::bigint AS tokens,
+    sum(input_tokens)::bigint AS input_tokens,
+    sum(cached_tokens)::bigint AS cached_tokens,
+    sum(cost_micros)::bigint AS cost_micros,
+    bool_and(usage_complete)::boolean AS usage_complete,
+    sum(completion_cost_micros)::bigint AS completion_cost_micros,
+    bool_and(completion_cost_complete)::boolean AS completion_cost_complete,
+    sum(cycle_seconds_sum)::double precision AS cycle_seconds_sum,
+    sum(cycle_seconds_count)::integer AS cycle_seconds_count,
+    sum(cycle_b0)::integer AS cycle_b0,
+    sum(cycle_b1)::integer AS cycle_b1,
+    sum(cycle_b2)::integer AS cycle_b2,
+    sum(cycle_b3)::integer AS cycle_b3,
+    sum(cycle_b4)::integer AS cycle_b4,
+    sum(cycle_b5)::integer AS cycle_b5,
+    sum(cycle_b6)::integer AS cycle_b6,
+    sum(cycle_b7)::integer AS cycle_b7,
+    sum(cycle_b8)::integer AS cycle_b8,
+    sum(cycle_b9)::integer AS cycle_b9,
+    sum(cycle_b10)::integer AS cycle_b10,
+    sum(cycle_b11)::integer AS cycle_b11,
+    sum(cycle_b12)::integer AS cycle_b12,
+    sum(cycle_b13)::integer AS cycle_b13,
+    sum(cycle_b14)::integer AS cycle_b14,
+    sum(cycle_b15)::integer AS cycle_b15
+FROM report_hourly_rollups
+WHERE organization_id = $3
+  AND project_id = ANY($4::text[])
+  AND bucket_start >= $5
+  AND bucket_start < $6
+GROUP BY project_id, 2
+ORDER BY project_id, 2
+`
+
+type QueryReportWindowRollupsParams struct {
+	OriginAt       time.Time
+	BucketSeconds  float64
+	OrganizationID tracker.OrganizationID
+	ProjectIds     []string
+	RangeFrom      time.Time
+	RangeTo        time.Time
+}
+
+type QueryReportWindowRollupsRow struct {
+	ProjectID              tracker.ProjectID
+	BucketStart            time.Time
+	FiledCount             int32
+	FiledPeople            int32
+	FiledAgents            int32
+	FiledAutomation        int32
+	FiledUnknown           int32
+	CompletedCount         int32
+	CancelledCount         int32
+	ChangesLanded          int32
+	WorkedCount            int32
+	ReworkedCount          int32
+	FailedAttempts         int32
+	FailedInfra            int32
+	FailedIssue            int32
+	Tokens                 int64
+	InputTokens            int64
+	CachedTokens           int64
+	CostMicros             int64
+	UsageComplete          bool
+	CompletionCostMicros   int64
+	CompletionCostComplete bool
+	CycleSecondsSum        float64
+	CycleSecondsCount      int32
+	CycleB0                int32
+	CycleB1                int32
+	CycleB2                int32
+	CycleB3                int32
+	CycleB4                int32
+	CycleB5                int32
+	CycleB6                int32
+	CycleB7                int32
+	CycleB8                int32
+	CycleB9                int32
+	CycleB10               int32
+	CycleB11               int32
+	CycleB12               int32
+	CycleB13               int32
+	CycleB14               int32
+	CycleB15               int32
+}
+
+func (q *Queries) QueryReportWindowRollups(ctx context.Context, arg QueryReportWindowRollupsParams) ([]QueryReportWindowRollupsRow, error) {
+	rows, err := q.db.Query(ctx, queryReportWindowRollups,
+		arg.OriginAt,
+		arg.BucketSeconds,
+		arg.OrganizationID,
+		arg.ProjectIds,
+		arg.RangeFrom,
+		arg.RangeTo,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []QueryReportWindowRollupsRow{}
+	for rows.Next() {
+		var i QueryReportWindowRollupsRow
+		if err := rows.Scan(
+			&i.ProjectID,
+			&i.BucketStart,
+			&i.FiledCount,
+			&i.FiledPeople,
+			&i.FiledAgents,
+			&i.FiledAutomation,
+			&i.FiledUnknown,
+			&i.CompletedCount,
+			&i.CancelledCount,
+			&i.ChangesLanded,
+			&i.WorkedCount,
+			&i.ReworkedCount,
+			&i.FailedAttempts,
+			&i.FailedInfra,
+			&i.FailedIssue,
+			&i.Tokens,
+			&i.InputTokens,
+			&i.CachedTokens,
+			&i.CostMicros,
+			&i.UsageComplete,
+			&i.CompletionCostMicros,
+			&i.CompletionCostComplete,
+			&i.CycleSecondsSum,
+			&i.CycleSecondsCount,
+			&i.CycleB0,
+			&i.CycleB1,
+			&i.CycleB2,
+			&i.CycleB3,
+			&i.CycleB4,
+			&i.CycleB5,
+			&i.CycleB6,
+			&i.CycleB7,
+			&i.CycleB8,
+			&i.CycleB9,
+			&i.CycleB10,
+			&i.CycleB11,
+			&i.CycleB12,
+			&i.CycleB13,
+			&i.CycleB14,
+			&i.CycleB15,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const upsertReportRollupCoverage = `-- name: UpsertReportRollupCoverage :exec
+INSERT INTO report_rollup_coverage (
+    organization_id,
+    project_id,
+    covered_from,
+    covered_to,
+    refreshed_at
+)
+VALUES (
+    $1,
+    $2,
+    $3,
+    $4,
+    $5
+)
+ON CONFLICT (organization_id, project_id) DO UPDATE SET
+    covered_from = LEAST(report_rollup_coverage.covered_from, EXCLUDED.covered_from),
+    covered_to = GREATEST(report_rollup_coverage.covered_to, EXCLUDED.covered_to),
+    refreshed_at = GREATEST(report_rollup_coverage.refreshed_at, EXCLUDED.refreshed_at)
+`
+
+type UpsertReportRollupCoverageParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	CoveredFrom    time.Time
+	CoveredTo      time.Time
+	RefreshedAt    time.Time
+}
+
+func (q *Queries) UpsertReportRollupCoverage(ctx context.Context, arg UpsertReportRollupCoverageParams) error {
+	_, err := q.db.Exec(ctx, upsertReportRollupCoverage,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.CoveredFrom,
+		arg.CoveredTo,
+		arg.RefreshedAt,
+	)
+	return err
 }
 
 const upsertReportShippedRollup = `-- name: UpsertReportShippedRollup :exec

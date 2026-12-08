@@ -49,7 +49,7 @@ func seedBoardCards(t *testing.T, service *Service, org tracker.OrganizationID, 
 			if terminal {
 				issue.ClosedAt = &now
 			}
-			payload, err := viewstore.NewContent(service.runDetailStore()).PrepareBoard(t.Context(), tracker.NativeBoardCard{Issue: issue})
+			payload, err := viewstore.NewContent(service.RunDetailStore()).PrepareBoard(t.Context(), tracker.NativeBoardCard{Issue: issue})
 			if err != nil {
 				return err
 			}

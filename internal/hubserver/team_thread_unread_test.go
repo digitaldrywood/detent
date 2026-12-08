@@ -130,7 +130,7 @@ func seedThreadUnreadHistory(t *testing.T, viewer nativeFixture, prefix string, 
 	credential := threadUnreadCredential(t, viewer)
 	principal := hubscope.OperatorIdentity(credential, string(organization)).PrincipalID
 	at := conversationTime(viewer.service.config.Clock())
-	post, err := threadstore.NewContent(viewer.service.runDetailStore()).PreparePost(ctx, organization, threadstore.PostRecord{
+	post, err := threadstore.NewContent(viewer.service.RunDetailStore()).PreparePost(ctx, organization, threadstore.PostRecord{
 		Post: teamPost{Author: principal, Name: "Example member", Kind: "note", Body: "Finding", CreatedAt: at}, RequestKey: "history-post", InputHash: strings.Repeat("a", 64),
 	})
 	if err != nil {

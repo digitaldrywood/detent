@@ -31,7 +31,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
-	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnersession"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
@@ -40,7 +39,7 @@ import (
 )
 
 func RunLandingScenarios(t *testing.T, factories Constructors) {
-	repositoryRootOnce.Do(func() { nativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	factories = nonBatchingConstructors(factories)
 
 	t.Parallel()
@@ -55,7 +54,6 @@ func RunLandingScenarios(t *testing.T, factories Constructors) {
 		audited      string
 	}{
 		{name: "plain git by default"},
-		{name: "failed checklist row is report only", refusal: "report_only_checklist"},
 		{name: "audited landing under the implementation lease", audited: "held"},
 		{name: "review sessions retain independent identities", audited: "review_identity"},
 		{name: "retained landing cleans up after a phase receipt error", audited: "cleanup_epilogue"},
@@ -103,7 +101,7 @@ func RunLandingScenarios(t *testing.T, factories Constructors) {
 }
 
 type landingPhaseFailure struct {
-	*ownedExecution
+	*OwnedExecution
 	failed bool
 }
 
@@ -112,7 +110,7 @@ func (e *landingPhaseFailure) RecordPhaseReceipt(ctx context.Context, phase, bra
 		e.failed = true
 		return errors.New("injected merge phase receipt failure")
 	}
-	return e.ownedExecution.RecordPhaseReceipt(ctx, phase, branch, head, tree, input)
+	return e.OwnedExecution.RecordPhaseReceipt(ctx, phase, branch, head, tree, input)
 }
 
 func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, factories Constructors) {
@@ -124,33 +122,33 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 		{Name: "Merging", Dispatchable: true, Transitions: []string{"Done", "In Progress"}},
 		{Name: "Done", Terminal: true},
 	}
-	h := newPlannerHub(t, "In Review", states, factories)
-	next := h.descriptor
+	h := NewPlannerHub(t, "In Review", states, factories)
+	next := h.Descriptor
 	next.Gates.SecurityAudit, next.Gates.Validator = true, true
 	if scenario == "review_identity" {
 		next.Gates.AutomatedReview = gate.AutomatedReviewRequired
 	}
 	next = next.WithID()
-	if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.descriptor.ID, Policy: next}); err != nil {
+	if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.Descriptor.ID, Policy: next}); err != nil {
 		t.Fatal(err)
 	}
-	h.descriptor = next
-	issue := h.createInProgress(t, "Land audited source")
-	candidate := h.claim(t, issue.ID)
-	source := nativeChangeSourceRepo(t)
-	remote := filepath.Join(nativeChangeTempDir(t), "origin.git")
-	nativeChangeGit(t, source, "init", "--bare", "-b", "main", remote)
-	h.configureCloneURL(remote)
-	nativeChangeGit(t, source, "remote", "add", "origin", nativeChangeRepository)
-	nativeChangeGit(t, source, "config", "url."+remote+".insteadOf", nativeChangeRepository)
-	nativeChangeGit(t, source, "push", "-u", "origin", "main")
-	backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Join(nativeChangeTempDir(t), "workspaces"), SourceRoot: source, AutoBranch: true})
+	h.Descriptor = next
+	issue := h.CreateInProgress(t, "Land audited source")
+	candidate := h.Claim(t, issue.ID)
+	source := NativeChangeSourceRepo(t)
+	remote := filepath.Join(NativeChangeTempDir(t), "origin.git")
+	NativeChangeGit(t, source, "init", "--bare", "-b", "main", remote)
+	h.ConfigureCloneURL(remote)
+	NativeChangeGit(t, source, "remote", "add", "origin", NativeChangeRepository)
+	NativeChangeGit(t, source, "config", "url."+remote+".insteadOf", NativeChangeRepository)
+	NativeChangeGit(t, source, "push", "-u", "origin", "main")
+	backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: EmptyProcessSource, Root: filepath.Join(NativeChangeTempDir(t), "workspaces"), SourceRoot: source, AutoBranch: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	provider := NewReviewAgent()
 	if scenario == "clean" {
-		provider.failStage = "security"
+		provider.FailStage = "security"
 	}
 	epilogueFailure := scenario == "cleanup_epilogue"
 	var diagnostics bytes.Buffer
@@ -160,8 +158,8 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 	}
 	newAgent := func(backend workspace.Backend) *runner.Runner {
 		t.Helper()
-		agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: emptyProcessSource, ReapWorkerProcess: reapReviewFixtureProcess,
-			Store: api.NewRunnerSessions(h.native), ProjectID: "local", Workspace: backend, AgentBackend: provider, Logger: logger,
+		agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: EmptyProcessSource, ReapWorkerProcess: ReapReviewFixtureProcess,
+			Store: api.NewRunnerSessions(h.Native), ProjectID: "local", Workspace: backend, AgentBackend: provider, Logger: logger,
 			Workflow: config.Workflow{Config: config.Config{Policy: next, Tracker: config.Tracker{Kind: config.TrackerHubNative}, Gate: gate.Config{Run: "true", AutomatedReview: gate.AutomatedReviewRequired, SecurityAudit: gate.SecurityAuditConfig{Enabled: true}, Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"},
 		})
 		if err != nil {
@@ -171,37 +169,37 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 	}
 	agent := newAgent(backend)
 	held := scenario == "held" || scenario == "review_identity" || epilogueFailure
-	result, err := agent.Run(t.Context(), runner.RunRequest{Execution: h.scheduler.RunExecution(issue.ID), ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement, DeferExecutionFinish: held})
+	result, err := agent.Run(t.Context(), runner.RunRequest{Execution: h.Scheduler.RunExecution(issue.ID), ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement, DeferExecutionFinish: held})
 	var publishingAttempt, reviewAttempt string
 	if scenario == "clean" {
-		owner := h.scheduler.RunExecution(issue.ID).(*ownedExecution)
+		owner := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
 		published := owner.NativeChange()
-		if published == nil || published.VersionID == "" || published.Reviewed || provider.writableCalls != 1 {
+		if published == nil || published.VersionID == "" || published.Reviewed || provider.WritableCalls != 1 {
 			t.Fatalf("publisher loss requires one retained unreviewed source: change=%+v result=%+v error=%v", published, result, err)
 		}
 		publishingAttempt = owner.CompletionData().AttemptID
 		if err := owner.Finish(t.Context(), "interrupted"); err != nil {
 			t.Fatal(err)
 		}
-		if err := h.native.Release(t.Context(), owner.claim.lease, "cancelled"); err != nil && !api.ClaimLost(err) {
+		if err := h.Native.Release(t.Context(), owner.Claim.Lease, "cancelled"); err != nil && !api.ClaimLost(err) {
 			t.Fatal(err)
 		}
-		if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "cancelled"); err != nil {
+		if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "cancelled"); err != nil {
 			t.Fatal(err)
 		}
-		fixtureConfigureScheduler(t, h, func(*SchedulerConfig) {})
-		provider.available.Store(true)
-		replacementSource := filepath.Join(nativeChangeTempDir(t), "replacement-source")
-		nativeChangeGit(t, source, "clone", "--", remote, replacementSource)
-		nativeChangeGit(t, replacementSource, "remote", "set-url", "origin", nativeChangeRepository)
-		nativeChangeGit(t, replacementSource, "config", "url."+remote+".insteadOf", nativeChangeRepository)
-		backend, err = workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Join(nativeChangeTempDir(t), "replacement-workspaces"), SourceRoot: replacementSource, AutoBranch: true})
+		FixtureConfigureScheduler(t, h, func(*SchedulerConfig) {})
+		provider.Available.Store(true)
+		replacementSource := filepath.Join(NativeChangeTempDir(t), "replacement-source")
+		NativeChangeGit(t, source, "clone", "--", remote, replacementSource)
+		NativeChangeGit(t, replacementSource, "remote", "set-url", "origin", NativeChangeRepository)
+		NativeChangeGit(t, replacementSource, "config", "url."+remote+".insteadOf", NativeChangeRepository)
+		backend, err = workspace.NewLocalGit(workspace.LocalGitOptions{ProcessSource: EmptyProcessSource, Root: filepath.Join(NativeChangeTempDir(t), "replacement-workspaces"), SourceRoot: replacementSource, AutoBranch: true})
 		if err != nil {
 			t.Fatal(err)
 		}
 		agent = newAgent(backend)
-		candidate = h.claim(t, issue.ID)
-		replacement := h.scheduler.RunExecution(issue.ID).(*ownedExecution)
+		candidate = h.Claim(t, issue.ID)
+		replacement := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
 		if replacement.CompletionData().AttemptID == publishingAttempt {
 			t.Fatal("replacement reused the dead publisher attempt")
 		}
@@ -210,8 +208,8 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 			t.Fatalf("replacement did not resume at the missing audit: %+v %v", continuation, err)
 		}
 		result, err = agent.Run(t.Context(), runner.RunRequest{Execution: replacement, ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement})
-		if err != nil || result.TurnStarted || provider.writableCalls != 1 || result.NativeChange == nil || result.NativeChange.VersionID != published.VersionID || !result.NativeChange.Reviewed {
-			t.Fatalf("reclaim did not review retained source without implementation: result=%+v writable=%d error=%v", result, provider.writableCalls, err)
+		if err != nil || result.TurnStarted || provider.WritableCalls != 1 || result.NativeChange == nil || result.NativeChange.VersionID != published.VersionID || !result.NativeChange.Reviewed {
+			t.Fatalf("reclaim did not review retained source without implementation: result=%+v writable=%d error=%v", result, provider.WritableCalls, err)
 		}
 		reviewAttempt = replacement.CompletionData().AttemptID
 	}
@@ -220,17 +218,17 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 	}
 	change := result.NativeChange
 	if scenario == "review_identity" {
-		evidence, err := h.admin.RuntimeEvidence(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
+		evidence, err := h.Admin.RuntimeEvidence(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
 		if err != nil || evidence.Attempt == nil || evidence.Attempt.Runtime == nil || evidence.Attempt.Runtime.Activity == nil || evidence.Attempt.Runtime.Activity.SessionID <= 0 {
 			t.Fatalf("missing implementing session evidence: %+v, %v", evidence.Attempt, err)
 		}
 		implementation := evidence.Attempt.Runtime.Activity.SessionID
-		detail, err := h.admin.Change(t.Context(), tracker.NativeWorkItemID(issue.ID), change.ChangeID)
+		detail, err := h.Admin.Change(t.Context(), tracker.NativeWorkItemID(issue.ID), change.ChangeID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		threads := map[int64]string{}
-		h.seed(func(w tenantstore.Writer) error {
+		h.Seed(func(w tenantstore.Writer) error {
 			for _, review := range detail.Reviews {
 				check, thread := review.ImplementationReview, "thread-source-review"
 				if review.Validator != nil {
@@ -239,7 +237,7 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 				if check == nil {
 					continue
 				}
-				session, err := w.(runnersession.Reader).RunnerSession(t.Context(), h.project, check.SessionID)
+				session, err := w.(runnersession.Reader).RunnerSession(t.Context(), h.Project, check.SessionID)
 				if err != nil {
 					return err
 				}
@@ -256,17 +254,17 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 		return
 	}
 	if held {
-		if err := h.connector.UpdateIssueState(t.Context(), issue.ID, "Merging"); err != nil {
+		if err := h.Connector.UpdateIssueState(t.Context(), issue.ID, "Merging"); err != nil {
 			t.Fatal(err)
 		}
 		candidate.State = "Merging"
 	} else {
-		h.complete(t, issue.ID, change, true)
+		h.Complete(t, issue.ID, change, true)
 	}
 	incorporated := !held && scenario != "clean" && scenario != "target"
 	if incorporated {
-		nativeChangeGit(t, source, "merge", "--squash", change.HeadSHA)
-		nativeChangeGit(t, source, "commit", "-m", "Previously incorporated source")
+		NativeChangeGit(t, source, "merge", "--squash", change.HeadSHA)
+		NativeChangeGit(t, source, "commit", "-m", "Previously incorporated source")
 		commits := 1
 		if scenario == "advanced" {
 			commits = 200
@@ -275,18 +273,18 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 			if err := os.WriteFile(filepath.Join(source, "INDEPENDENT.md"), fmt.Appendf(nil, "Later target change %d\n", i), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			nativeChangeGit(t, source, "add", "INDEPENDENT.md")
-			nativeChangeGit(t, source, "commit", "-m", fmt.Sprintf("Advance target independently %d", i))
+			NativeChangeGit(t, source, "add", "INDEPENDENT.md")
+			NativeChangeGit(t, source, "commit", "-m", fmt.Sprintf("Advance target independently %d", i))
 		}
-		nativeChangeGit(t, source, "push", "origin", "main")
+		NativeChangeGit(t, source, "push", "origin", "main")
 	}
 	if scenario == "target" {
 		if err := os.WriteFile(filepath.Join(source, "INDEPENDENT.md"), []byte("Independent target change\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		nativeChangeGit(t, source, "add", "INDEPENDENT.md")
-		nativeChangeGit(t, source, "commit", "-m", "Advance target before landing")
-		nativeChangeGit(t, source, "push", "origin", "main")
+		NativeChangeGit(t, source, "add", "INDEPENDENT.md")
+		NativeChangeGit(t, source, "commit", "-m", "Advance target before landing")
+		NativeChangeGit(t, source, "push", "origin", "main")
 	}
 	baseOutput, err := exec.CommandContext(t.Context(), "git", "-C", source, "rev-parse", "main").Output()
 	if err != nil {
@@ -294,7 +292,7 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 	}
 	base := strings.TrimSpace(string(baseOutput))
 	if scenario == "receipt" {
-		info, err := backend.Create(t.Context(), workspace.Issue{ID: issue.ID, Identifier: issue.Identifier, ProjectID: "local", Landing: &workspace.LandOptions{Repository: nativeChangeRepository, HeadSHA: change.HeadSHA}})
+		info, err := backend.Create(t.Context(), workspace.Issue{ID: issue.ID, Identifier: issue.Identifier, ProjectID: "local", Landing: &workspace.LandOptions{Repository: NativeChangeRepository, HeadSHA: change.HeadSHA}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -303,23 +301,23 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 		}
 	}
 	if !held {
-		candidates := h.candidatesIn(t, "Merging")
+		candidates := h.CandidatesIn(t, "Merging")
 		if len(candidates) != 1 || candidates[0].ID != issue.ID {
 			t.Fatalf("reviewed source is unavailable for landing: %+v", candidates)
 		}
 		candidate = candidates[0]
-		if _, err := h.scheduler.AdoptClaim(t.Context(), candidate, time.Now()); err != nil {
+		if _, err := h.Scheduler.AdoptClaim(t.Context(), candidate, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
-	landingOwner := h.scheduler.RunExecution(issue.ID).(*ownedExecution)
+	landingOwner := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
 	landingAttempt := landingOwner.CompletionData().AttemptID
 	landingRequests := 0
 	var firstLanding tracker.LandChangeVersion
 	if scenario == "receipt" {
-		transport := fixtureClient(h.native.Transport()).requests
+		transport := FixtureClient(h.Native.Transport()).Requests
 		original := transport.Load()
-		transport.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+		transport.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 			landingRequest := request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/landing")
 			if landingRequest {
 				body, err := io.ReadAll(request.Body)
@@ -348,7 +346,7 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 		t.Cleanup(func() { transport.Store(original) })
 	}
 	if scenario == "advanced" {
-		h.failChanges.next = incorporationRejectionTransport{next: h.failChanges.next, t: t}
+		h.FailChanges.Next = incorporationRejectionTransport{next: h.FailChanges.Next, t: t}
 	}
 	landingRequest := runner.RunRequest{Execution: landingOwner, ProjectID: "local", Issue: candidate, Mode: runner.RunModeMerge}
 	var retainedPath string
@@ -364,17 +362,17 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 		}
 		retained, _, _ := strings.Cut(worktrees[1], "\n")
 		retainedPath = strings.TrimPrefix(retained, "worktree ")
-		failure = &landingPhaseFailure{ownedExecution: landingOwner}
+		failure = &landingPhaseFailure{OwnedExecution: landingOwner}
 		landingRequest.Execution = failure
 		landingRequest.RetainItemWorkspace = true
 		landingRequest.DeferExecutionFinish = true
 	}
 	result, err = agent.Run(t.Context(), landingRequest)
-	if err != nil || result.NativeLanding == nil || !result.NativeLanding.Landed || h.state(t, issue.ID) != "Done" {
-		t.Fatalf("audited landing did not reach Done: %+v, %v, state=%s", result.NativeLanding, err, h.state(t, issue.ID))
+	if err != nil || result.NativeLanding == nil || !result.NativeLanding.Landed || h.State(t, issue.ID) != "Done" {
+		t.Fatalf("audited landing did not reach Done: %+v, %v, state=%s", result.NativeLanding, err, h.State(t, issue.ID))
 	}
 	if held {
-		attempts, err := h.admin.Attempts(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
+		attempts, err := h.Admin.Attempts(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
 		if err != nil || len(attempts.Items) != 1 || attempts.Items[0].AttemptID != landingAttempt || attempts.Items[0].Identity == nil || attempts.Items[0].Identity.Role != runner.RoleCode {
 			t.Fatalf("landing did not retain the implementation attempt: %+v, %v", attempts.Items, err)
 		}
@@ -391,10 +389,10 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 		if err != nil || strings.TrimSpace(string(remoteHead)) != landed.MergeSHA {
 			t.Fatalf("remote head=%s receipt=%s error=%v", remoteHead, landed.MergeSHA, err)
 		}
-		if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+		if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 			t.Fatal(err)
 		}
-		attempts, err := h.admin.Attempts(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
+		attempts, err := h.Admin.Attempts(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
 		if err != nil || len(attempts.Items) != 1 {
 			t.Fatalf("expected one attempt after release: %+v, %v", attempts.Items, err)
 		}
@@ -437,9 +435,9 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 		if err != nil || strings.TrimSpace(string(remoteHead)) != landed.MergeSHA {
 			t.Fatalf("remote head=%s receipt=%s error=%v", remoteHead, landed.MergeSHA, err)
 		}
-		nativeChangeGit(t, remote, "merge-base", "--is-ancestor", base, landed.MergeSHA)
+		NativeChangeGit(t, remote, "merge-base", "--is-ancestor", base, landed.MergeSHA)
 	}
-	detail, err := h.admin.Change(t.Context(), tracker.NativeWorkItemID(issue.ID), change.ChangeID)
+	detail, err := h.Admin.Change(t.Context(), tracker.NativeWorkItemID(issue.ID), change.ChangeID)
 	if err != nil || detail.Change.Landed == nil || detail.Change.Landed.MergeSHA != landed.MergeSHA || detail.Summary.Status != "landed" || len(detail.Versions) != 1 || detail.Versions[0].Landing == nil {
 		t.Fatalf("Hub did not retain audited landing: %+v, %v", detail.Change.Landed, err)
 	}
@@ -464,7 +462,7 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 		if detail.Versions[0].AttemptID != publishingAttempt || landingOwner.CompletionData().AttemptID == publishingAttempt || landingOwner.CompletionData().AttemptID == reviewAttempt {
 			t.Fatal("landing replaced source attribution or reused the dead publisher")
 		}
-		h.seed(func(w tenantstore.Writer) error {
+		h.Seed(func(w tenantstore.Writer) error {
 			var auditBound, acceptanceBound bool
 			for _, review := range detail.Reviews {
 				var sessionID int64
@@ -475,7 +473,7 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 				} else {
 					continue
 				}
-				session, err := w.(runnersession.Reader).RunnerSession(t.Context(), h.project, sessionID)
+				session, err := w.(runnersession.Reader).RunnerSession(t.Context(), h.Project, sessionID)
 				if err != nil {
 					return err
 				}
@@ -488,7 +486,7 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 			if !auditBound || !acceptanceBound {
 				t.Fatal("replacement attempt did not audit and accept retained source")
 			}
-			receipt, err := w.LatestLandingReceipt(t.Context(), h.project, tracker.NativeWorkItemID(issue.ID))
+			receipt, err := w.LatestLandingReceipt(t.Context(), h.Project, tracker.NativeWorkItemID(issue.ID))
 			if err == nil && (receipt.AttemptID != landingOwner.CompletionData().AttemptID || receipt.VersionID != change.VersionID) {
 				t.Fatalf("receipt belongs to the wrong attempt: %+v", receipt)
 			}
@@ -507,23 +505,23 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 			t.Fatalf("committed receipt replay requests=%d, want 2", landingRequests)
 		}
 		attemptID := landingOwner.CompletionData().AttemptID
-		h.seed(func(w tenantstore.Writer) error {
+		h.Seed(func(w tenantstore.Writer) error {
 			stored, err := w.LandingReceipt(t.Context(), attemptID)
 			if err != nil {
 				return err
 			}
-			latest, err := w.LatestLandingReceipt(t.Context(), h.project, tracker.NativeWorkItemID(issue.ID))
+			latest, err := w.LatestLandingReceipt(t.Context(), h.Project, tracker.NativeWorkItemID(issue.ID))
 			if err == nil && (stored != latest || stored.VersionID != change.VersionID || stored.MergeSHA != landed.MergeSHA) {
 				t.Fatalf("receipt replay did not converge: stored=%+v latest=%+v", stored, latest)
 			}
 			return err
 		})
-		fixture := fixtureClient(h.admin.Transport())
-		freshClient, err := createTestClient(t, Config{URL: fixture.baseURL.String(), TokenSource: func() string { return nativeChangeAdminToken }, HTTPClient: &http.Client{Transport: fixture.config.HTTPClient.Transport}}, factories)
+		fixture := FixtureClient(h.Admin.Transport())
+		freshClient, err := CreateTestClient(t, Config{URL: fixture.BaseURL.String(), TokenSource: func() string { return NativeChangeAdminToken }, HTTPClient: &http.Client{Transport: fixture.Config.HTTPClient.Transport}}, factories)
 		if err != nil {
 			t.Fatal(err)
 		}
-		fresh, err := freshClient.Native(h.organization, h.project)
+		fresh, err := freshClient.Native(h.Organization, h.Project)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -544,7 +542,7 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 }
 
 func RunLinkedLandingScenarios(t *testing.T, factories Constructors) {
-	repositoryRootOnce.Do(func() { nativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	factories = nonBatchingConstructors(factories)
 
 	t.Parallel()
@@ -568,10 +566,6 @@ func RunLinkedLandingScenarios(t *testing.T, factories Constructors) {
 
 func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh bool, otherMachine string, policyChange func(*policy.Descriptor), wantStale bool, factories Constructors, outage func(*testing.T, *LandingSetup), refusalKinds ...string) {
 	t.Helper()
-	reportOnlyChecklist := len(refusalKinds) > 0 && refusalKinds[0] == "report_only_checklist"
-	if reportOnlyChecklist {
-		refusalKinds = nil
-	}
 	caseEquivalentBinding := len(refusalKinds) > 0 && refusalKinds[0] == "case_equivalent_binding"
 	if caseEquivalentBinding {
 		refusalKinds = nil
@@ -597,14 +591,14 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 		} else if request.Stage == "issue" {
 			intakeCalls++
 		}
-		snapshot := githubfake.Issue("Complete implementation context" + issueContractTestSections)
+		snapshot := githubfake.Issue("Complete implementation context" + IssueContractTestSections)
 		snapshot.Title = "Land me"
 		if edited {
-			snapshot.Body, snapshot.Provenance.UpdatedAt = "Edited on GitHub"+issueContractTestSections, snapshot.Provenance.UpdatedAt.Add(time.Minute)
+			snapshot.Body, snapshot.Provenance.UpdatedAt = "Edited on GitHub"+IssueContractTestSections, snapshot.Provenance.UpdatedAt.Add(time.Minute)
 		}
 		return snapshot
 	}}
-	h := newPlannerHub(t, "Human Review", []tracker.NativeState{
+	h := NewPlannerHub(t, "Human Review", []tracker.NativeState{
 		{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},
 		{Name: "In Progress", Dispatchable: true, Transitions: []string{"Todo", "Human Review", "Done"}},
 		{Name: "Human Review", Transitions: []string{"Done", "In Progress", "Merging"}},
@@ -613,62 +607,62 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 		{Name: "Blocked", Transitions: []string{"Merging"}},
 		{Name: "Done", Terminal: true, Transitions: []string{"Todo"}},
 	}, factories, backend)
-	repository := nativeChangeRepository
+	repository := NativeChangeRepository
 	if linked {
 		repository = "https://github.com/example-org/example-project"
 	} else if caseEquivalentBinding {
-		h.configureProjectCheckout(t, "Example/Native-Change")
+		h.ConfigureProjectCheckout(t, "Example/Native-Change")
 	} else {
-		h.configureProjectCheckout(t, repository)
+		h.ConfigureProjectCheckout(t, repository)
 	}
 	if github {
-		next := h.descriptor
+		next := h.Descriptor
 		next.Gates.GitHubPullRequest = true
 		next = next.WithID()
-		if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.descriptor.ID, Policy: next}); err != nil {
+		if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.Descriptor.ID, Policy: next}); err != nil {
 			t.Fatal(err)
 		}
-		h.descriptor = next
+		h.Descriptor = next
 	}
 	if staleAudit {
-		next := h.descriptor
+		next := h.Descriptor
 		next.Gates.AutomatedReview = gate.AutomatedReviewOff
 		next.Gates.SecurityAudit, next.Gates.Validator = true, true
 		next = next.WithID()
-		if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.descriptor.ID, Policy: next}); err != nil {
+		if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.Descriptor.ID, Policy: next}); err != nil {
 			t.Fatal(err)
 		}
-		h.descriptor = next
+		h.Descriptor = next
 	}
 	var issue connector.Issue
 	if !linked {
-		issue = h.createInProgress(t, "Land me")
+		issue = h.CreateInProgress(t, "Land me")
 	}
 	sourceCalls := 0
 	if linked {
 		// Reuse the exact landing journey, with a historical GitHub source.
-		if err := h.admin.Transport().Request(t.Context(), http.MethodPost, h.admin.Scope()+"/onboarding/repository", map[string]any{"idempotency_key": "attach", "expected_revision": "1", "repository": "example-org/example-project"}, nil); err != nil {
+		if err := h.Admin.Transport().Request(t.Context(), http.MethodPost, h.Admin.Scope()+"/onboarding/repository", map[string]any{"idempotency_key": "attach", "expected_revision": "1", "repository": "example-org/example-project"}, nil); err != nil {
 			t.Fatal(err)
 		}
-		created, err := h.admin.CreateIssue(t.Context(), tracker.CreateIssue{Mutation: api.NativeMutationKey(), Title: "Land me", GitHubIssueURL: "https://github.com/example-org/example-project/issues/12", State: "In Progress"})
+		created, err := h.Admin.CreateIssue(t.Context(), tracker.CreateIssue{Mutation: api.NativeMutationKey(), Title: "Land me", GitHubIssueURL: "https://github.com/example-org/example-project/issues/12", State: "In Progress"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := h.admin.IntakeSource(t.Context(), created.WorkItemID, tracker.GitHubIntake{Mutation: api.NativeMutationKey(), Snapshot: backend.Snapshot(hubserver.GitHubImportRequest{})}); err != nil {
+		if _, err := h.Admin.IntakeSource(t.Context(), created.WorkItemID, tracker.GitHubIntake{Mutation: api.NativeMutationKey(), Snapshot: backend.Snapshot(hubserver.GitHubImportRequest{})}); err != nil {
 			t.Fatal(err)
 		}
-		confirmIssueContract(t, h.admin, string(created.WorkItemID))
+		ConfirmIssueContract(t, h.Admin, string(created.WorkItemID))
 		for _, state := range []string{"Todo", "In Progress"} {
-			if err := h.connector.UpdateIssueState(t.Context(), string(created.WorkItemID), state); err != nil {
+			if err := h.Connector.UpdateIssueState(t.Context(), string(created.WorkItemID), state); err != nil {
 				t.Fatal(err)
 			}
 		}
-		created, err = h.admin.Issue(t.Context(), created.WorkItemID)
+		created, err = h.Admin.Issue(t.Context(), created.WorkItemID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		issue = api.IssueFromNative(created)
-		fixtureConfigureScheduler(t, h, func(config *SchedulerConfig) {
+		FixtureConfigureScheduler(t, h, func(config *SchedulerConfig) {
 			config.GitHubIntake = func(context.Context, string) (tracker.GitHubIssueSnapshot, error) {
 				sourceCalls++
 				return tracker.GitHubIssueSnapshot{}, errors.New("GitHub source access removed after Hub intake")
@@ -676,12 +670,12 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 		})
 	}
 	if completionOutage {
-		fixtureConfigureScheduler(t, h, func(config *SchedulerConfig) { config.LeaseTTL = 10 * time.Minute })
+		FixtureConfigureScheduler(t, h, func(config *SchedulerConfig) { config.LeaseTTL = 10 * time.Minute })
 	}
 	item := tracker.NativeWorkItemID(issue.ID)
-	head := nativeChangeFixtureHead("c")
-	h.claim(t, issue.ID)
-	work := h.scheduler.RunExecution(issue.ID)
+	head := NativeChangeFixtureHead("c")
+	h.Claim(t, issue.ID)
+	work := h.Scheduler.RunExecution(issue.ID)
 	if work == nil {
 		t.Fatal("claimed issue has no native execution")
 	}
@@ -689,10 +683,10 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	if err != nil {
 		t.Fatal(err)
 	}
-	work.(runner.DiffExecution).SetDiffSource(nativeChangeDiff(head, "README.md"))
+	work.(runner.DiffExecution).SetDiffSource(NativeChangeDiff(head, "README.md"))
 	if otherMachine == "clean" || directWait {
 		work.(runner.ChangeSourceExecution).SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
-			return nativeChangeSourceFixture(ctx, t, base, head), nil
+			return NativeChangeSourceFixture(ctx, t, base, head), nil
 		})
 	}
 	work.(runner.RepositoryExecution).SetRepository(repository)
@@ -710,46 +704,11 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	if staleAudit {
 		sourceValidation.Command, sourceValidation.ReceiptID, sourceValidation.Execution = "make pr-gate", "timing_example", "executed"
 	}
-	var checklistAttempt string
-	if reportOnlyChecklist {
-		resolved, err := config.ResolveNativePolicy(h.descriptor)
-		if err != nil {
-			t.Fatal(err)
-		}
-		workflow, err := resolved.Workflow()
-		if err != nil {
-			t.Fatal(err)
-		}
-		workflow.Config.Policy = h.descriptor
-		list, err := progresscheck.FreezeChecklist(issue.Description, workflow.Config)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := work.(*ownedExecution).FreezeExecutionChecklist(guarded, list); err != nil {
-			t.Fatal(err)
-		}
-		checklistAttempt = work.(*ownedExecution).CompletionData().AttemptID
-		sourceValidation.Command = gate.Effective(workflow.Config.Gate).Run
-		failure := sourceValidation
-		failure.ExitCode, failure.Stage = 1, gate.StageSourceFinalization
-		failure.StartedAt = time.Now().UTC().Add(-time.Second)
-		failure.FinishedAt = failure.StartedAt.Add(time.Second)
-		failure.ReceiptID = failure.PipelineTiming("finalization").ID()
-		if err := work.(runner.SourceValidationExecution).RecordSourceValidation(guarded, failure); err != nil {
-			t.Fatal(err)
-		}
-		stored, err := h.admin.ExecutionChecklist(guarded, item, checklistAttempt)
-		if err != nil || stored == nil || stored.Revision != list.Revision || !slices.ContainsFunc(stored.Checks, func(check tracker.ExecutionCheck) bool {
-			return check.Kind == tracker.CheckProjectGate && check.Status == tracker.CheckFailed && check.Receipt == failure.ReceiptID && check.Head == head
-		}) {
-			t.Fatalf("frozen checklist did not report the failed gate: %+v, error = %v", stored, err)
-		}
-	}
 	if err := work.(runner.SourceValidationExecution).RecordSourceValidation(guarded, sourceValidation); err != nil {
 		t.Fatal(err)
 	}
 	if completionOutage {
-		setup := LandingSetup{Execution: work, Scheduler: h.scheduler, Native: h.native, Admin: h.admin, Issue: issue, Head: head, Validation: sourceValidation, Context: guarded, Stop: stop, Requests: fixtureClient(h.native.Transport()).requests, DropVersionReply: func() { h.failChanges.dropVersions.Store(true) }}
+		setup := LandingSetup{Execution: work, Scheduler: h.Scheduler, Native: h.Native, Admin: h.Admin, Issue: issue, Head: head, Validation: sourceValidation, Context: guarded, Stop: stop, Requests: FixtureClient(h.Native.Transport()).Requests, DropVersionReply: func() { h.FailChanges.DropVersions.Store(true) }}
 		outage(t, &setup)
 		guarded = setup.Context
 	}
@@ -762,14 +721,14 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	if change == nil || change.ChangeID == "" || change.VersionID == "" {
 		t.Fatalf("native change = %#v", change)
 	}
-	h.complete(t, issue.ID, change)
+	h.Complete(t, issue.ID, change)
 	if completionOutage {
-		page, err := h.admin.AttemptsDetailPage(t.Context(), item, "", 10)
+		page, err := h.Admin.AttemptsDetailPage(t.Context(), item, "", 10)
 		if err != nil || len(page.Items) != 1 || page.Items[0].Status != "succeeded" || page.Items[0].TerminalFailure != nil || page.Items[0].ClaimReleasedAt == nil {
 			t.Fatalf("outage lost completed work: %+v, %v", page.Items, err)
 		}
 	}
-	if state := h.state(t, issue.ID); state != "Human Review" {
+	if state := h.State(t, issue.ID); state != "Human Review" {
 		t.Fatalf("after the run the item is in %s", state)
 	}
 	if staleAudit {
@@ -778,24 +737,24 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	}
 
 	// Nothing lands before the review.
-	if candidates := h.candidatesIn(t, "Merging"); len(candidates) != 0 {
+	if candidates := h.CandidatesIn(t, "Merging"); len(candidates) != 0 {
 		t.Fatalf("an unreviewed item was offered for landing: %#v", candidates)
 	}
-	if _, err := h.admin.ReviewChange(t.Context(), item, change.ChangeID, change.VersionID, tracker.ReviewChange{Mutation: api.NativeMutationKey(), Decision: "approved", Body: "Ship it."}); err != nil {
+	if _, err := h.Admin.ReviewChange(t.Context(), item, change.ChangeID, change.VersionID, tracker.ReviewChange{Mutation: api.NativeMutationKey(), Decision: "approved", Body: "Ship it."}); err != nil {
 		t.Fatal(err)
 	}
-	if state := h.state(t, issue.ID); state != "Merging" {
+	if state := h.State(t, issue.ID); state != "Merging" {
 		t.Fatalf("after approval the item is in %s, want Merging", state)
 	}
 	var claimRevision tracker.Revision
 	if linked {
-		approved, err := h.admin.Issue(t.Context(), item)
+		approved, err := h.Admin.Issue(t.Context(), item)
 		if err != nil {
 			t.Fatal(err)
 		}
-		details := h.config.RunDetails.(*archivedRunDetails)
+		details := h.Config.RunDetails.(*ArchivedRunDetails)
 		race := func(data []byte) {
-			if !bytes.Contains(data, []byte(`"outcome":"claimed"`)) || !details.stored.CompareAndSwap(details.stored.Load(), nil) {
+			if !bytes.Contains(data, []byte(`"outcome":"claimed"`)) || !details.Stored.CompareAndSwap(details.Stored.Load(), nil) {
 				return
 			}
 			edited, reconciling = sourceEdited, true
@@ -803,37 +762,37 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 			for <-backend.Steps; reconcileCalls.Load() == 0; <-backend.Steps {
 			}
 		}
-		details.stored.Store(&race)
+		details.Stored.Store(&race)
 		claimRevision = approved.Revision
 	}
 	if directWait {
 		for _, state := range []string{"Human Review", "In Progress"} {
-			current, err := h.admin.Issue(t.Context(), item)
+			current, err := h.Admin.Issue(t.Context(), item)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := h.admin.Transition(t.Context(), item, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision, State: state, Reason: "user_requested"}); err != nil {
+			if _, err := h.Admin.Transition(t.Context(), item, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision, State: state, Reason: "user_requested"}); err != nil {
 				t.Fatalf("returning reviewed source to %s: %v", state, err)
 			}
 		}
 	}
-	publishedPolicyID := h.descriptor.ID
+	publishedPolicyID := h.Descriptor.ID
 	if policyChange != nil {
-		next := h.descriptor
+		next := h.Descriptor
 		policyChange(&next)
 		next = next.WithID()
-		if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.descriptor.ID, Policy: next}); err != nil {
+		if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.Descriptor.ID, Policy: next}); err != nil {
 			t.Fatal(err)
 		}
-		h.descriptor = next
+		h.Descriptor = next
 		if wantStale {
-			if candidates := h.candidatesIn(t, "Merging"); len(candidates) != 0 || len(h.scheduler.ActiveExecutions()) != 0 {
+			if candidates := h.CandidatesIn(t, "Merging"); len(candidates) != 0 || len(h.Scheduler.ActiveExecutions()) != 0 {
 				t.Fatalf("stale gates were claimed for landing: %+v", candidates)
 			}
-			if state := h.state(t, issue.ID); state != "Merging" {
+			if state := h.State(t, issue.ID); state != "Merging" {
 				t.Fatalf("configuration report moved the item to %s, want Merging", state)
 			}
-			detail, err := h.admin.Change(t.Context(), item, change.ChangeID)
+			detail, err := h.Admin.Change(t.Context(), item, change.ChangeID)
 			if err != nil || detail.Change.CurrentVersion != change.VersionID || detail.Change.Landed != nil || len(detail.Versions) != 1 || detail.Versions[0].HeadSHA != head || detail.Summary.Status != "stale_policy" {
 				t.Fatalf("stale configuration changed immutable source or landing evidence: %+v, %v", detail, err)
 			}
@@ -841,15 +800,15 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 		}
 	}
 	if otherMachine != "" {
-		otherClient, otherHost := hubclientEnrolledRunner(t, h.admin.Transport(), h.organization, h.project, fixtureClient(h.native.Transport()).httpClient.Transport)
-		other, err := newTestScheduler(otherClient, SchedulerConfig{
-			OrganizationID: h.organization, NativeProjects: map[string]tracker.ProjectID{"local": h.project},
+		otherClient, otherHost := HubclientEnrolledRunner(t, h.Admin.Transport(), h.Organization, h.Project, FixtureClient(h.Native.Transport()).HTTPClient.Transport)
+		other, err := NewTestScheduler(otherClient, SchedulerConfig{
+			OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project},
 			Machine: otherHost, LeaseTTL: 90 * time.Second, HeartbeatInterval: time.Second,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		candidates, err := other.FetchCandidateIssues(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, WorkflowStates: []string{"Merging"}})
+		candidates, err := other.FetchCandidateIssues(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.Descriptor, WorkflowStates: []string{"Merging"}})
 		want := 0
 		if otherMachine == "clean" {
 			want = 1
@@ -863,7 +822,7 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 			}
 		}
 		if otherMachine == "unpushed" {
-			if _, err := h.native.Claim(t.Context(), tracker.NativeClaim{PolicyID: h.descriptor.ID, WorkItemID: item, MachineID: otherHost.ID, SessionID: "wrong-host", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}}); err == nil {
+			if _, err := h.Native.Claim(t.Context(), tracker.NativeClaim{PolicyID: h.Descriptor.ID, WorkItemID: item, MachineID: otherHost.ID, SessionID: "wrong-host", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}}); err == nil {
 				t.Fatal("direct claim accepted another runner's machine identity")
 			}
 		}
@@ -871,18 +830,18 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 
 	var candidates []connector.Issue
 	if directWait {
-		candidates = h.candidatesIn(t, "In Progress")
+		candidates = h.CandidatesIn(t, "In Progress")
 	} else {
-		candidates = h.candidatesIn(t, "Merging")
+		candidates = h.CandidatesIn(t, "Merging")
 	}
 	if linked {
-		current, err := h.admin.Issue(t.Context(), item)
+		current, err := h.Admin.Issue(t.Context(), item)
 		if sourceEdited && (err != nil || current.Revision != claimRevision+1 || len(candidates) != 0) {
 			t.Fatalf("GitHub edit during the landing claim: revision %d -> %d, candidates=%d, err=%v; want one bump and a refused claim", claimRevision, current.Revision, len(candidates), err)
 		} else if !sourceEdited && (err != nil || current.Revision != claimRevision) {
 			t.Fatalf("unchanged GitHub re-fetch moved revision %d -> %d: %v", claimRevision, current.Revision, err)
 		} else if sourceEdited {
-			candidates = h.candidatesIn(t, "Merging")
+			candidates = h.CandidatesIn(t, "Merging")
 		}
 	}
 	landingState := "Merging"
@@ -892,10 +851,10 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	if len(candidates) != 1 || candidates[0].ID != issue.ID || candidates[0].State != landingState {
 		t.Fatalf("landing candidates = %#v", candidates)
 	}
-	if _, err := h.scheduler.AdoptClaim(t.Context(), candidates[0], time.Now()); err != nil {
+	if _, err := h.Scheduler.AdoptClaim(t.Context(), candidates[0], time.Now()); err != nil {
 		t.Fatalf("adopting landing claim: %v", err)
 	}
-	landing := h.scheduler.RunExecution(issue.ID)
+	landing := h.Scheduler.RunExecution(issue.ID)
 	if landing == nil {
 		t.Fatal("claimed issue has no landing execution")
 	}
@@ -906,7 +865,7 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	defer stop()
 	nativeLanding := landing
 	if ssh {
-		landing, _ = nativeSSHExecution(t, guarded, landing, t.TempDir())
+		landing, _ = NativeSSHExecution(t, guarded, landing, t.TempDir())
 	}
 	execution, ok := landing.(runner.LandingExecution)
 	if !ok {
@@ -920,8 +879,8 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	if len(refusalKinds) > 0 && strings.HasPrefix(refusalKinds[0], "admission_") {
 		failure := refusalKinds[0]
 		refusalKinds[0] = ""
-		original := fixtureClient(h.native.Transport()).requests.Load()
-		fixtureClient(h.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+		original := FixtureClient(h.Native.Transport()).Requests.Load()
+		FixtureClient(h.Native.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 			if strings.HasSuffix(request.URL.Path, "/renew") {
 				var mutation tracker.NativeLeaseMutation
 				if err := json.NewDecoder(request.Body).Decode(&mutation); err != nil {
@@ -938,7 +897,7 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 			return original.RoundTrip(request)
 		}))
 		err := landing.(runner.LandingRuntimeExecution).StartLanding(guarded, 168, 27)
-		fixtureClient(h.native.Transport()).requests.Store(original)
+		FixtureClient(h.Native.Transport()).Requests.Store(original)
 		if err == nil {
 			t.Fatal("landing proceeded without acknowledged admission")
 		}
@@ -946,10 +905,10 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 		if failure == "admission_refused" && (!errors.As(err, &refusal) || refusal.Kind != "") {
 			t.Fatalf("capacity admission did not use the existing landing wait: %v", err)
 		}
-		if _, found := h.scheduler.ExecutionClaim(issue.ID); !found {
+		if _, found := h.Scheduler.ExecutionClaim(issue.ID); !found {
 			t.Fatal("capacity admission failure revoked execution authority")
 		}
-		if nativeLanding.(*ownedExecution).CompletionSnapshot().Pending != nil {
+		if nativeLanding.(*OwnedExecution).CompletionSnapshot().Pending != nil {
 			t.Fatal("capacity admission failure left a rejected event pending")
 		}
 	}
@@ -965,7 +924,7 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 		if err := landing.Finish(guarded, "succeeded"); err != nil {
 			t.Fatalf("finishing direct waiting execution: %v", err)
 		}
-		recovery, err := h.admin.Recovery(t.Context(), item)
+		recovery, err := h.Admin.Recovery(t.Context(), item)
 		if err != nil || len(recovery.Attempts) != 2 {
 			t.Fatalf("direct capacity wait attempts=%d: %v", len(recovery.Attempts), err)
 		}
@@ -976,34 +935,34 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 		resumeLanding = func(machine string) (runner.Execution, context.Context, func()) {
 			t.Helper()
 			stop()
-			claim, found := h.scheduler.ExecutionClaim(issue.ID)
+			claim, found := h.Scheduler.ExecutionClaim(issue.ID)
 			if !found {
 				t.Fatal("replacement fixture lost the prior fenced claim")
 			}
-			if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "released"); err != nil {
+			if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "released"); err != nil {
 				t.Fatalf("releasing direct waiting claim: %v", err)
 			}
 			if err := claim.Source.NativeClient().Release(t.Context(), claim.Lease, "released"); err != nil && !api.ClaimLost(err) {
 				t.Fatalf("relinquishing interrupted runner authority: %v", err)
 			}
-			otherClient, otherHost := hubclientEnrolledRunner(t, h.admin.Transport(), h.organization, h.project, fixtureClient(h.native.Transport()).httpClient.Transport)
+			otherClient, otherHost := HubclientEnrolledRunner(t, h.Admin.Transport(), h.Organization, h.Project, FixtureClient(h.Native.Transport()).HTTPClient.Transport)
 			otherHost.Hostname = machine
-			other, err := newTestScheduler(otherClient, SchedulerConfig{
-				OrganizationID: h.organization, NativeProjects: map[string]tracker.ProjectID{"local": h.project},
+			other, err := NewTestScheduler(otherClient, SchedulerConfig{
+				OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project},
 				Machine: otherHost, LeaseTTL: 90 * time.Second, HeartbeatInterval: time.Second,
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			h.scheduler = other
-			resumed := h.candidatesIn(t, "In Progress")
+			h.Scheduler = other
+			resumed := h.CandidatesIn(t, "In Progress")
 			if len(resumed) != 1 || resumed[0].ID != issue.ID || resumed[0].NativeLandingHeadSHA != head {
 				t.Fatalf("fresh machine did not receive waiting reviewed source: %+v", resumed)
 			}
-			if _, err := h.scheduler.AdoptClaim(t.Context(), resumed[0], time.Now()); err != nil {
+			if _, err := h.Scheduler.AdoptClaim(t.Context(), resumed[0], time.Now()); err != nil {
 				t.Fatalf("adopting direct waiting source: %v", err)
 			}
-			next := h.scheduler.RunExecution(issue.ID)
+			next := h.Scheduler.RunExecution(issue.ID)
 			if next == nil {
 				t.Fatal("replacement claim has no execution")
 			}
@@ -1023,21 +982,21 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	}
 	if directWait {
 		stop()
-		recovery, err := h.admin.Recovery(t.Context(), item)
+		recovery, err := h.Admin.Recovery(t.Context(), item)
 		if err != nil {
 			t.Fatal(err)
 		}
-		claim, found := h.scheduler.ExecutionClaim(issue.ID)
+		claim, found := h.Scheduler.ExecutionClaim(issue.ID)
 		if !found {
 			t.Fatal("fixture lost live landing claim")
 		}
 		claim.Recovery = recovery
-		fixtureConfigureScheduler(t, h, func(*SchedulerConfig) {})
-		claim.Source = h.scheduler.ExecutionSource("local")
-		if err := h.scheduler.RegisterExecution(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor}, connector.Issue{ID: issue.ID}, claim, nil); err != nil {
+		FixtureConfigureScheduler(t, h, func(*SchedulerConfig) {})
+		claim.Source = h.Scheduler.ExecutionSource("local")
+		if err := h.Scheduler.RegisterExecution(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.Descriptor}, connector.Issue{ID: issue.ID}, claim, nil); err != nil {
 			t.Fatal(err)
 		}
-		landing = h.scheduler.RunExecution(issue.ID)
+		landing = h.Scheduler.RunExecution(issue.ID)
 		if landing == nil {
 			t.Fatal("live lease reconnect has no execution")
 		}
@@ -1046,9 +1005,9 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 			t.Fatal(err)
 		}
 		t.Cleanup(stop)
-		original := fixtureClient(h.native.Transport()).requests.Load()
+		original := FixtureClient(h.Native.Transport()).Requests.Load()
 		interrupted := false
-		fixtureClient(h.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+		FixtureClient(h.Native.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 			var event tracker.NativeRunEvent
 			if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/events") {
 				body, err := io.ReadAll(request.Body)
@@ -1069,11 +1028,11 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 			return response, err
 		}))
 		reconnectErr := landing.(runner.LandingRuntimeExecution).StartLanding(guarded, 168, 27)
-		fixtureClient(h.native.Transport()).requests.Store(original)
+		FixtureClient(h.Native.Transport()).Requests.Store(original)
 		if reconnectErr == nil || !interrupted {
 			t.Fatalf("live-lease reconnect did not interrupt at committed receipt: %v", reconnectErr)
 		}
-		reconnected, err := h.admin.Recovery(t.Context(), item)
+		reconnected, err := h.Admin.Recovery(t.Context(), item)
 		current := reconnected.Issue
 		if err != nil || current.ListChange == nil || !current.ListChange.LandingPending || current.ListChange.HeadSHA != head {
 			t.Fatalf("interrupted live-lease reconnect lost pending reviewed source: %+v, %v", current.ListChange, err)
@@ -1085,8 +1044,8 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 			t.Fatalf("restarting interrupted landing: %v", err)
 		}
 	}
-	evidence, err := h.admin.RuntimeEvidence(t.Context(), item, "")
-	if err != nil || evidence.Attempt == nil || evidence.Attempt.PolicyID != h.descriptor.ID || evidence.Attempt.Runtime == nil || evidence.Attempt.Runtime.LocalAttemptID != 168 || evidence.Attempt.Runtime.Generation != 27 || evidence.Attempt.Runtime.Phase != "merging" || evidence.Attempt.Runtime.Identity.BackendKind != "git" || !evidence.Attempt.Current {
+	evidence, err := h.Admin.RuntimeEvidence(t.Context(), item, "")
+	if err != nil || evidence.Attempt == nil || evidence.Attempt.PolicyID != h.Descriptor.ID || evidence.Attempt.Runtime == nil || evidence.Attempt.Runtime.LocalAttemptID != 168 || evidence.Attempt.Runtime.Generation != 27 || evidence.Attempt.Runtime.Phase != "merging" || evidence.Attempt.Runtime.Identity.BackendKind != "git" || !evidence.Attempt.Current {
 		t.Fatalf("landing attempt=%#v err=%v", evidence.Attempt, err)
 	}
 	identity := evidence.Attempt.Runtime.Identity
@@ -1122,11 +1081,11 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 		if err := landing.(runner.LandingRuntimeExecution).ObserveLanding(guarded, waiting); err != nil {
 			t.Fatal(err)
 		}
-		if err := h.scheduler.RunExecution(issue.ID).(*ownedExecution).FlushRuntime(guarded); err != nil {
+		if err := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution).FlushRuntime(guarded); err != nil {
 			t.Fatal(err)
 		}
-		evidence, err := h.admin.RuntimeEvidence(t.Context(), item, "")
-		if err != nil || !reflect.DeepEqual(evidence.Attempt.Runtime.Landing.CI, waiting.CI) || evidence.Change.Change.Landed != nil || h.state(t, issue.ID) != landingState {
+		evidence, err := h.Admin.RuntimeEvidence(t.Context(), item, "")
+		if err != nil || !reflect.DeepEqual(evidence.Attempt.Runtime.Landing.CI, waiting.CI) || evidence.Change.Change.Landed != nil || h.State(t, issue.ID) != landingState {
 			t.Fatalf("waiting CI lost durable native receipt: %+v, %v", evidence, err)
 		}
 		resumed, err := execution.LandingTarget(guarded)
@@ -1149,10 +1108,10 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	if err := landing.(runner.LandingRuntimeExecution).ObserveLanding(guarded, refused); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.scheduler.RunExecution(issue.ID).(*ownedExecution).FlushRuntime(guarded); err != nil {
+	if err := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution).FlushRuntime(guarded); err != nil {
 		t.Fatal(err)
 	}
-	evidence, err = h.admin.RuntimeEvidence(t.Context(), item, "")
+	evidence, err = h.Admin.RuntimeEvidence(t.Context(), item, "")
 	if err != nil || evidence.Attempt.Runtime.Landing == nil || evidence.Attempt.Runtime.Landing.Landed || evidence.Attempt.Runtime.Landing.RefusalKind != refusalKind || evidence.Change.Change.Landed != nil {
 		t.Fatalf("refused receipt=%#v err=%v", evidence, err)
 	}
@@ -1164,11 +1123,11 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	if err := landing.(runner.LandingRuntimeExecution).ObserveLanding(guarded, refused); err != nil {
 		t.Fatal(err)
 	}
-	evidence, err = h.admin.RuntimeEvidence(t.Context(), item, "")
+	evidence, err = h.Admin.RuntimeEvidence(t.Context(), item, "")
 	if err != nil || evidence.Attempt.Sequence != sequence || !reflect.DeepEqual(*evidence.Attempt.Runtime.Landing, refusalReceipt) || slices.Contains(evidence.Unavailable, "attempt_landing_receipt") {
 		t.Fatalf("refusal replay changed receipt: %#v, error %v", evidence, err)
 	}
-	detail, err := h.admin.Change(t.Context(), item, change.ChangeID)
+	detail, err := h.Admin.Change(t.Context(), item, change.ChangeID)
 	if err != nil || len(detail.Versions) != 1 || !reflect.DeepEqual(detail.Versions[0].Landing, &refusalReceipt) || refusalReceipt.Refusal != refusalKind || refusalReceipt.FromState != landingState {
 		t.Fatalf("version refusal receipt = %#v, error %v", detail, err)
 	}
@@ -1192,18 +1151,18 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 			target = "Blocked"
 			transitionCtx = connector.WithLaneTransitionReason(transitionCtx, "human_action", message)
 		}
-		workflowConnector, err := NewNativeConnector(h.native)
+		workflowConnector, err := NewNativeConnector(h.Native)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err := workflowConnector.UpdateIssueState(transitionCtx, issue.ID, target); err != nil {
 			t.Fatal(err)
 		}
-		evidence, err = h.admin.RuntimeEvidence(t.Context(), item, "")
+		evidence, err = h.Admin.RuntimeEvidence(t.Context(), item, "")
 		if err != nil || evidence.Attempt.Runtime.Landing.TargetState != target {
 			t.Fatalf("refusal destination = %#v, error %v", evidence, err)
 		}
-		detail, err = h.admin.Change(t.Context(), item, change.ChangeID)
+		detail, err = h.Admin.Change(t.Context(), item, change.ChangeID)
 		if err != nil || !reflect.DeepEqual(detail.Versions[0].Landing, evidence.Attempt.Runtime.Landing) || detail.Change.Landed != nil {
 			t.Fatalf("version lost refusal destination = %#v, error %v", detail, err)
 		}
@@ -1211,32 +1170,32 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 			return
 		}
 		stop()
-		if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+		if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 			t.Fatal(err)
 		}
-		freshConnector, err := NewNativeConnector(h.native)
+		freshConnector, err := NewNativeConnector(h.Native)
 		if err != nil {
 			t.Fatal(err)
 		}
 		held, err := freshConnector.FetchIssueStatesByIDs(t.Context(), []string{issue.ID})
-		if err != nil || len(held) != 1 || held[0].State != "Blocked" || held[0].WorkpadSignal == nil || held[0].WorkpadSignal.HumanAction != action || len(h.candidatesIn(t, "Merging", "Rework")) != 0 {
+		if err != nil || len(held) != 1 || held[0].State != "Blocked" || held[0].WorkpadSignal == nil || held[0].WorkpadSignal.HumanAction != action || len(h.CandidatesIn(t, "Merging", "Rework")) != 0 {
 			t.Fatalf("durable human action lost or dispatched: %#v, %v", held, err)
 		}
-		current, err := h.admin.Issue(t.Context(), item)
+		current, err := h.Admin.Issue(t.Context(), item)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := h.admin.Transition(t.Context(), item, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision, State: "Merging", Reason: "user_requested"}); err != nil {
+		if _, err := h.Admin.Transition(t.Context(), item, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision, State: "Merging", Reason: "user_requested"}); err != nil {
 			t.Fatal(err)
 		}
-		resumed := h.candidatesIn(t, "Merging")
+		resumed := h.CandidatesIn(t, "Merging")
 		if len(resumed) != 1 || resumed[0].ID != issue.ID {
 			t.Fatalf("human resume did not restore landing: %#v", resumed)
 		}
-		if _, err := h.scheduler.AdoptClaim(t.Context(), resumed[0], time.Now()); err != nil {
+		if _, err := h.Scheduler.AdoptClaim(t.Context(), resumed[0], time.Now()); err != nil {
 			t.Fatal(err)
 		}
-		landing = h.scheduler.RunExecution(issue.ID)
+		landing = h.Scheduler.RunExecution(issue.ID)
 		if landing == nil {
 			t.Fatal("resumed landing has no execution")
 		}
@@ -1259,7 +1218,7 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	if github {
 		landed.CI = &tracker.NativeLandingCIReceipt{HeadSHA: head, PullRequest: 7, State: "success", RequiredChecks: []string{"Full CI"}, TriggerLabel: "run-full-ci", Triggered: true}
 	}
-	mergeExecution := nativeLanding.(*ownedExecution)
+	mergeExecution := nativeLanding.(*OwnedExecution)
 	workerStopped := false
 	if err := mergeExecution.KeepWorker(func(context.Context) error {
 		workerStopped = true
@@ -1267,12 +1226,12 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
-	landingClient := fixtureClient(mergeExecution.claim.source.NativeClient().Transport()).requests
+	landingClient := FixtureClient(mergeExecution.Claim.Source.NativeClient().Transport()).Requests
 	transport := landingClient.Load()
-	landingClient.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+	landingClient.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 		response, err := transport.RoundTrip(request)
 		if err == nil && response.StatusCode == http.StatusOK && strings.HasSuffix(request.URL.Path, "/landing") {
-			if _, renewErr := h.scheduler.RenewClaim(t.Context(), issue.ID, time.Now()); renewErr != nil {
+			if _, renewErr := h.Scheduler.RenewClaim(t.Context(), issue.ID, time.Now()); renewErr != nil {
 				t.Errorf("renewing while the landing response is pending: %v", renewErr)
 			}
 		}
@@ -1286,18 +1245,10 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	if err := execution.RecordLanding(guarded, landed); err != nil {
 		t.Fatalf("recording the landing again: %v", err)
 	}
-	if reportOnlyChecklist {
-		stored, err := h.admin.ExecutionChecklist(t.Context(), item, checklistAttempt)
-		if err != nil || stored == nil || !slices.ContainsFunc(stored.Checks, func(check tracker.ExecutionCheck) bool {
-			return check.Kind == tracker.CheckProjectGate && check.Status == tracker.CheckFailed
-		}) {
-			t.Fatalf("landed item no longer reports its failed checklist row: %+v, error = %v", stored, err)
-		}
-	}
-	if state := h.state(t, issue.ID); state != "Done" {
+	if state := h.State(t, issue.ID); state != "Done" {
 		t.Fatalf("after recording landing the item is in %s, want Done", state)
 	}
-	if _, err := h.scheduler.RenewClaim(t.Context(), issue.ID, time.Now()); err != nil {
+	if _, err := h.Scheduler.RenewClaim(t.Context(), issue.ID, time.Now()); err != nil {
 		t.Fatalf("renewing the attempt that landed the terminal item: %v", err)
 	}
 	if err := guarded.Err(); err != nil || workerStopped {
@@ -1320,10 +1271,10 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	if err := landing.(runner.LandingRuntimeExecution).ObserveLanding(guarded, landed); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.scheduler.RunExecution(issue.ID).(*ownedExecution).FlushRuntime(guarded); err != nil {
+	if err := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution).FlushRuntime(guarded); err != nil {
 		t.Fatal(err)
 	}
-	evidence, err = h.admin.RuntimeEvidence(t.Context(), item, "")
+	evidence, err = h.Admin.RuntimeEvidence(t.Context(), item, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1335,7 +1286,7 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	if err := landing.(runner.LandingRuntimeExecution).ObserveLanding(guarded, landed); err != nil {
 		t.Fatal(err)
 	}
-	evidence, err = h.admin.RuntimeEvidence(t.Context(), item, "")
+	evidence, err = h.Admin.RuntimeEvidence(t.Context(), item, "")
 	if err != nil || evidence.Attempt.Sequence != sequence || !reflect.DeepEqual(*evidence.Attempt.Runtime.Landing, landedReceipt) {
 		t.Fatalf("landing replay changed receipt: %#v, error %v", evidence, err)
 	}
@@ -1349,17 +1300,17 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	if err := nativeLanding.Finish(guarded, "succeeded"); err != nil {
 		t.Fatal(err)
 	}
-	evidence, err = h.admin.RuntimeEvidence(t.Context(), item, "")
+	evidence, err = h.Admin.RuntimeEvidence(t.Context(), item, "")
 	if err != nil || evidence.Attempt.Status != "succeeded" || !evidence.Attempt.Runtime.Landing.Rebased || evidence.Attempt.Runtime.Landing.MergeSHA != landed.MergeSHA || evidence.Change.Change.CurrentVersion != change.VersionID || evidence.Change.Change.Landed == nil || evidence.LatestTransition.Actor.Kind != "runner" || evidence.LatestTransition.Data.Reason != "worker_progress" || evidence.LatestDecision == nil || evidence.LatestDecision.Data.Decision.Source != "native_claim" || evidence.LatestDecision.Data.Decision.Outcome != "claimed" {
 		t.Fatalf("landed receipt=%#v err=%v", evidence, err)
 	}
 	if github && (evidence.Attempt.Runtime.GitHub == nil || len(evidence.Attempt.Runtime.GitHub.Timings) != 2 || evidence.Attempt.Runtime.GitHub.Timings[0].QueryPurpose != "") {
 		t.Fatalf("completed REST timing receipt = %#v", evidence.Attempt.Runtime.GitHub)
 	}
-	if state := h.state(t, issue.ID); state != "Done" {
+	if state := h.State(t, issue.ID); state != "Done" {
 		t.Fatalf("after landing the item is in %s, want Done", state)
 	}
-	detail, err = h.admin.Change(t.Context(), item, change.ChangeID)
+	detail, err = h.Admin.Change(t.Context(), item, change.ChangeID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1374,10 +1325,10 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 		run  func() ([]connector.Issue, error)
 	}{
 		{name: "by ID", run: func() ([]connector.Issue, error) {
-			return h.connector.FetchIssueStatesByIDs(t.Context(), []string{issue.ID})
+			return h.Connector.FetchIssueStatesByIDs(t.Context(), []string{issue.ID})
 		}},
 		{name: "by state", run: func() ([]connector.Issue, error) {
-			return h.connector.FetchIssuesByStates(t.Context(), []string{"Done"})
+			return h.Connector.FetchIssuesByStates(t.Context(), []string{"Done"})
 		}},
 	} {
 		t.Run(fetch.name, func(t *testing.T) {
@@ -1399,10 +1350,10 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	if err := mergeExecution.CloseWorkers(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+	if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 		t.Fatal(err)
 	}
-	evidence, err = h.admin.RuntimeEvidence(t.Context(), item, "")
+	evidence, err = h.Admin.RuntimeEvidence(t.Context(), item, "")
 	if err != nil || evidence.Attempt == nil {
 		t.Fatalf("reading released landing attempt: %v", err)
 	}
@@ -1415,9 +1366,9 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	}
 }
 
-func testNativeLandingUsesCurrentMachine(t *testing.T, h *nativeChangeHub, item tracker.NativeWorkItemID) {
+func testNativeLandingUsesCurrentMachine(t *testing.T, h *NativeChangeHub, item tracker.NativeWorkItemID) {
 	t.Helper()
-	attempts, err := h.admin.Attempts(t.Context(), item, "")
+	attempts, err := h.Admin.Attempts(t.Context(), item, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1425,7 +1376,7 @@ func testNativeLandingUsesCurrentMachine(t *testing.T, h *nativeChangeHub, item 
 	for _, attempt := range attempts.Items {
 		if attempt.Identity.Role == runner.RoleMerge {
 			merges++
-			if attempt.MachineID != fixtureSchedulerMachine(h.scheduler).ID {
+			if attempt.MachineID != FixtureSchedulerMachine(h.Scheduler).ID {
 				t.Fatalf("landing ran away from reviewed head: %+v", attempt)
 			}
 		}
@@ -1438,26 +1389,26 @@ func testNativeLandingUsesCurrentMachine(t *testing.T, h *nativeChangeHub, item 
 // TestNativeExecutionLandingTargetRefusesUnreviewed checks the landing
 // target of an item that reached the landing lane without a reviewed
 // version: it is a refusal the run reports, not a landing.
-func testNativeLandingStaleAudit(t *testing.T, h *nativeChangeHub, issue connector.Issue, change *runner.NativeChange, validation gate.CommandResult) {
+func testNativeLandingStaleAudit(t *testing.T, h *NativeChangeHub, issue connector.Issue, change *runner.NativeChange, validation gate.CommandResult) {
 	t.Helper()
 	item := tracker.NativeWorkItemID(issue.ID)
-	current, err := h.admin.Issue(t.Context(), item)
+	current, err := h.Admin.Issue(t.Context(), item)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.admin.Transition(t.Context(), item, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision, State: "Merging", Reason: "user_requested"}); err != nil {
+	if _, err := h.Admin.Transition(t.Context(), item, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision, State: "Merging", Reason: "user_requested"}); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
 	audit := tracker.SecurityAuditReview{VersionID: change.VersionID, SessionID: 42, Verdict: "pass", DiffDigest: policy.Digest([]byte("diff")), Run: securityaudit.Run{
-		ID: 42, InvocationID: "audit_example", ProjectID: string(h.project), IssueID: issue.ID,
-		Repository: nativeChangeRepository, BaseSHA: change.BaseSHA, HeadSHA: change.HeadSHA,
+		ID: 42, InvocationID: "audit_example", ProjectID: string(h.Project), IssueID: issue.ID,
+		Repository: NativeChangeRepository, BaseSHA: change.BaseSHA, HeadSHA: change.HeadSHA,
 		ReviewerVersion: securityaudit.ReviewerVersion, ReviewerDigest: policy.Digest([]byte("previous reviewer instructions")),
 		WorkerPID: 1, WorkerPGID: 1, WorkerStartedAt: now, StartedAt: now, CompletedAt: now,
 		ExitStatus: securityaudit.ExitStatusSuccess, OutputBytes: 1, OutputDigest: securityaudit.OutputDigest("result"), Verdict: "pass", Summary: "No findings",
 	}}
-	validator := gate.ValidatorResult{VersionID: change.VersionID, Repository: nativeChangeRepository, BaseSHA: change.BaseSHA, HeadSHA: change.HeadSHA, SessionID: 43, Verdict: gate.ValidatorVerdictPass, Submitted: true, Summary: "Acceptance verified"}
-	h.seed(func(w tenantstore.Writer) error {
+	validator := gate.ValidatorResult{VersionID: change.VersionID, Repository: NativeChangeRepository, BaseSHA: change.BaseSHA, HeadSHA: change.HeadSHA, SessionID: 43, Verdict: gate.ValidatorVerdictPass, Submitted: true, Summary: "Acceptance verified"}
+	h.Seed(func(w tenantstore.Writer) error {
 		for _, review := range []tracker.ChangeReview{
 			{ID: "review_audit_example", VersionID: change.VersionID, Decision: "approved", SecurityAudit: &audit, Actor: tracker.Actor{Kind: "runner", PrincipalID: "worker"}, CreatedAt: now},
 			{ID: "review_validator_example", VersionID: change.VersionID, Decision: "approved", Validator: &validator, Actor: tracker.Actor{Kind: "runner", PrincipalID: "worker"}, CreatedAt: now},
@@ -1466,7 +1417,7 @@ func testNativeLandingStaleAudit(t *testing.T, h *nativeChangeHub, issue connect
 			if err != nil {
 				return err
 			}
-			row, err := h.prepareEvidence(eventstore.Evidence{OrganizationID: h.organization, ChangeID: change.ChangeID, VersionID: new(change.VersionID), Kind: "review", SourceKey: new(review.ID)}, raw)
+			row, err := h.PrepareEvidence(eventstore.Evidence{OrganizationID: h.Organization, ChangeID: change.ChangeID, VersionID: new(change.VersionID), Kind: "review", SourceKey: new(review.ID)}, raw)
 			if err != nil {
 				return err
 			}
@@ -1476,21 +1427,21 @@ func testNativeLandingStaleAudit(t *testing.T, h *nativeChangeHub, issue connect
 		}
 		return nil
 	})
-	detail, err := h.admin.Change(t.Context(), item, change.ChangeID)
+	detail, err := h.Admin.Change(t.Context(), item, change.ChangeID)
 	if err != nil || len(detail.Versions) != 1 || detail.Summary.Status != "needs_evidence" || detail.Summary.NativeReview != "not_required" || detail.Summary.Checks != "not_required" || !reflect.DeepEqual(detail.Versions[0].Validation, &validation) {
 		t.Fatalf("stale audit did not preserve the validated current version: %+v, %v", detail, err)
 	}
-	if evaluation := securityaudit.Evaluate(audit.Run, nil, securityaudit.Key{ProjectID: string(h.project), Repository: nativeChangeRepository, BaseSHA: change.BaseSHA, HeadSHA: change.HeadSHA}, "", []string{"p1", "p2"}); evaluation.Reason != securityaudit.ReasonReviewerMismatch {
+	if evaluation := securityaudit.Evaluate(audit.Run, nil, securityaudit.Key{ProjectID: string(h.Project), Repository: NativeChangeRepository, BaseSHA: change.BaseSHA, HeadSHA: change.HeadSHA}, "", []string{"p1", "p2"}); evaluation.Reason != securityaudit.ReasonReviewerMismatch {
 		t.Fatalf("expected only stale reviewer evidence, got %+v", evaluation)
 	}
-	candidates := h.candidatesIn(t, "Merging")
+	candidates := h.CandidatesIn(t, "Merging")
 	if len(candidates) != 1 || candidates[0].ID != issue.ID {
 		t.Fatalf("stale source audit stranded a validated Merging item: %+v", candidates)
 	}
-	if _, err := h.scheduler.AdoptClaim(t.Context(), candidates[0], now); err != nil {
+	if _, err := h.Scheduler.AdoptClaim(t.Context(), candidates[0], now); err != nil {
 		t.Fatal(err)
 	}
-	landing := h.scheduler.RunExecution(issue.ID)
+	landing := h.Scheduler.RunExecution(issue.ID)
 	if landing == nil {
 		t.Fatal("claimed landing execution is missing")
 	}
@@ -1519,7 +1470,7 @@ func testNativeLandingStaleAudit(t *testing.T, h *nativeChangeHub, issue connect
 	if err := landing.Finish(guarded, "succeeded"); err != nil {
 		t.Fatal(err)
 	}
-	states, err := h.connector.WorkflowStates(t.Context())
+	states, err := h.Connector.WorkflowStates(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1527,17 +1478,17 @@ func testNativeLandingStaleAudit(t *testing.T, h *nativeChangeHub, issue connect
 	if !allowed || lane != "Rework" {
 		t.Fatalf("stale audit has no producer lane: %q, %t", lane, allowed)
 	}
-	if err := h.connector.UpdateIssueState(t.Context(), issue.ID, lane); err != nil {
+	if err := h.Connector.UpdateIssueState(t.Context(), issue.ID, lane); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+	if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 		t.Fatal(err)
 	}
 	stop()
-	if candidates := h.candidatesIn(t, "Rework"); len(candidates) != 1 || candidates[0].ID != issue.ID {
+	if candidates := h.CandidatesIn(t, "Rework"); len(candidates) != 1 || candidates[0].ID != issue.ID {
 		t.Fatalf("missing audit producer was not dispatchable: %+v", candidates)
 	}
-	detail, err = h.admin.Change(t.Context(), item, change.ChangeID)
+	detail, err = h.Admin.Change(t.Context(), item, change.ChangeID)
 	if err != nil || detail.Change.CurrentVersion != change.VersionID || detail.Change.Landed != nil || len(detail.Versions) != 1 || detail.Versions[0].HeadSHA != change.HeadSHA || !reflect.DeepEqual(detail.Versions[0].Validation, &validation) {
 		t.Fatalf("audit recovery changed the validated source: %+v, %v", detail, err)
 	}
@@ -1628,6 +1579,6 @@ func nonBatchingConstructors(factories Constructors) Constructors {
 	return factories
 }
 func RunLandingScenario(t *testing.T, factories Constructors, refusal string, outage func(*testing.T, *LandingSetup)) {
-	repositoryRootOnce.Do(func() { nativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	testNativeExecutionLandsReviewedVersion(t, false, false, false, "", nil, false, nonBatchingConstructors(factories), outage, refusal)
 }

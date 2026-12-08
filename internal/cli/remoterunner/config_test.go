@@ -3,11 +3,27 @@ package remoterunner
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
+	configwatcher "github.com/digitaldrywood/detent/internal/config/watcher"
+	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/hostpressure"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/project"
+	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type recordingManager struct {
@@ -163,4 +179,336 @@ func TestConfigOwnerMergesHubRoutingWithFileSettings(t *testing.T) {
 			}
 		})
 	}
+}
+
+type noopWorkflowWatcher struct{}
+
+func (noopWorkflowWatcher) Watch(ctx context.Context) (<-chan configwatcher.Update, error) {
+	ch := make(chan configwatcher.Update)
+	go func() {
+		<-ctx.Done()
+		close(ch)
+	}()
+	return ch, nil
+}
+
+type noopRunner struct{}
+
+func (noopRunner) Run(context.Context, orchestrator.RunRequest) (orchestrator.RunResult, error) {
+	return orchestrator.RunResult{}, nil
+}
+
+type noopScheduling struct{}
+
+func (noopScheduling) HeartbeatInterval() time.Duration { return time.Minute }
+
+func (noopScheduling) FetchCandidateIssues(context.Context, orchestrator.SchedulingRequest) ([]connector.Issue, error) {
+	return nil, nil
+}
+
+func (noopScheduling) AdoptClaim(context.Context, connector.Issue, time.Time) (orchestrator.Claimed, error) {
+	return orchestrator.Claimed{}, nil
+}
+
+func (noopScheduling) RenewClaim(context.Context, string, time.Time) (orchestrator.Claimed, error) {
+	return orchestrator.Claimed{}, nil
+}
+
+func (noopScheduling) ReleaseClaim(context.Context, string, string) error { return nil }
+
+func (noopScheduling) ConnectorForProject(string) (connector.Connector, bool) {
+	return fakehub.New(fakehub.Config{}), true
+}
+
+type claimRecordingCheckClient struct {
+	projectID string
+	claimed   chan string
+	once      sync.Once
+	claims    atomic.Int64
+}
+
+func (c *claimRecordingCheckClient) SubmitRemoteCheckJob(context.Context, tracker.RemoteCheckJobSubmitRequest) (tracker.RemoteCheckJob, error) {
+	return tracker.RemoteCheckJob{}, nil
+}
+
+func (c *claimRecordingCheckClient) GetRemoteCheckJob(context.Context, string) (tracker.RemoteCheckJob, error) {
+	return tracker.RemoteCheckJob{}, nil
+}
+
+func (c *claimRecordingCheckClient) ClaimNextRemoteCheckJob(ctx context.Context, _ tracker.RemoteCheckJobClaimRequest) (tracker.RemoteCheckJob, bool, error) {
+	c.claims.Add(1)
+	c.once.Do(func() {
+		c.claimed <- c.projectID
+	})
+	return tracker.RemoteCheckJob{}, false, ctx.Err()
+}
+
+func (c *claimRecordingCheckClient) RenewRemoteCheckJobLease(context.Context, string, tracker.RemoteCheckJobRenewRequest) (tracker.RemoteCheckJobRenewResponse, error) {
+	return tracker.RemoteCheckJobRenewResponse{}, nil
+}
+
+func (c *claimRecordingCheckClient) CompleteRemoteCheckJob(context.Context, string, tracker.RemoteCheckJobCompleteRequest) (tracker.RemoteCheckJob, error) {
+	return tracker.RemoteCheckJob{}, nil
+}
+
+func (c *claimRecordingCheckClient) CancelRemoteCheckJob(context.Context, string) (tracker.RemoteCheckJob, error) {
+	return tracker.RemoteCheckJob{}, nil
+}
+
+func TestConfigOwnerMultiProjectCheckWorkerReloadRace(t *testing.T) {
+	t.Parallel()
+
+	newFixture := func(t *testing.T) (
+		context.Context,
+		*ConfigOwner,
+		*project.Manager,
+		map[string]*claimRecordingCheckClient,
+		map[string]*atomic.Int64,
+		runnerauth.ProjectConfiguration,
+		runnerauth.ProjectConfiguration,
+		globalconfig.Config,
+	) {
+		t.Helper()
+		root := t.TempDir()
+		workflowPath := filepath.Join(root, "WORKFLOW.md")
+		workflowContent := "---\ntracker:\n  kind: hub_native\n  repository: example-org/example-project\n---\nWork.\n"
+		if err := os.WriteFile(workflowPath, []byte(workflowContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		workflow, err := workflowconfig.LoadWorkflow(workflowPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		descriptor, err := workflowconfig.ResolvePolicy(workflow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		workflow.Config.Policy = descriptor
+
+		alpha := globalconfig.Project{ID: "prj_alpha", Workflow: workflowPath, Workdir: root, Weight: 1, Paused: true}
+		beta := globalconfig.Project{ID: "prj_beta", Workflow: workflowPath, Workdir: root, Weight: 1, Paused: true}
+		initial := globalconfig.Config{
+			Path:     filepath.Join(root, "global.yaml"),
+			LogLevel: "info",
+			Global:   globalconfig.Settings{MaxConcurrentAgents: 2},
+			Projects: []globalconfig.Project{alpha, beta},
+			Client: globalconfig.HubClient{
+				Capacity: 2,
+				NativeProjects: map[string]string{
+					"prj_alpha": "prj_alpha",
+					"prj_beta":  "prj_beta",
+				},
+			},
+		}
+		reloadedFile := initial
+		reloadedFile.LogLevel = "debug"
+		reloadedFile.Projects = nil
+		reloadedFile.Client.NativeProjects = nil
+
+		clients := map[string]*claimRecordingCheckClient{
+			"prj_alpha": {projectID: "prj_alpha", claimed: make(chan string, 1)},
+			"prj_beta":  {projectID: "prj_beta", claimed: make(chan string, 1)},
+		}
+		loopStops := map[string]*atomic.Int64{
+			"prj_alpha": {},
+			"prj_beta":  {},
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		manager, err := project.NewManager(project.ManagerConfigFromGlobal(initial), project.ManagerDependencies{
+			Logger: slog.New(slog.DiscardHandler),
+			ProjectFactory: func(cfg globalconfig.Project) (*project.Project, error) {
+				client := clients[cfg.ID]
+				stops := loopStops[cfg.ID]
+				worker := &remotecheck.Worker{
+					Client:          client,
+					RunnerID:        "runner-example",
+					Capabilities:    []string{"gate", "sprite"},
+					AllowedCommands: []string{"go test ./..."},
+				}
+				return project.NewContext(ctx, project.Config{Project: cfg, Workflow: workflow}, project.Dependencies{
+					Runner:     noopRunner{},
+					Scheduling: noopScheduling{},
+					Logger:     slog.New(slog.DiscardHandler),
+					ConnectorFactory: func(workflowconfig.Config) (connector.Connector, error) {
+						return fakehub.New(fakehub.Config{}), nil
+					},
+					WorkflowWatcherFactory: func(string) (project.WorkflowWatcher, error) {
+						return noopWorkflowWatcher{}, nil
+					},
+					OrchestratorFactory: func(cfg orchestrator.Config, deps orchestrator.Dependencies) (*orchestrator.Orchestrator, error) {
+						sample := func(context.Context) (hostpressure.Sample, error) { return hostpressure.Sample{}, nil }
+						deps.ReadMemoryPressure = sample
+						deps.ReadIOPressure = sample
+						deps.ReadCPUPressure = sample
+						return orchestrator.New(cfg, deps)
+					},
+					CheckWorkerLoop: func(loopCtx context.Context) error {
+						err := worker.RunLoop(loopCtx, time.Hour)
+						stops.Add(1)
+						return err
+					},
+				})
+			},
+		})
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			cancel()
+			manager.Wait()
+			for _, p := range manager.Registry().List() {
+				if err := p.Close(); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+		owner := NewConfigOwner(initial, func(globalconfig.Config) error { return nil })
+		owner.Attach(manager, nil)
+		if err := manager.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		desiredAlpha := runnerauth.ProjectConfiguration{
+			ProjectID:       "prj_alpha",
+			Authority:       "hub_configuration",
+			ConfigRevision:  strings.Repeat("a", 64),
+			Registered:      true,
+			Paused:          false,
+			Source:          "cloud_workflow",
+			EffectivePolicy: &descriptor,
+			SelectedPolicy:  &descriptor,
+			ObservedAt:      time.Now().UTC(),
+		}
+		desiredBeta := desiredAlpha
+		desiredBeta.ProjectID = "prj_beta"
+		desiredBeta.ConfigRevision = strings.Repeat("b", 64)
+
+		return ctx, owner, manager, clients, loopStops, desiredAlpha, desiredBeta, reloadedFile
+	}
+
+	t.Run("project unpaused before global config reload keeps polling check-jobs/claim", func(t *testing.T) {
+		t.Parallel()
+		ctx, owner, manager, clients, loopStops, desiredAlpha, desiredBeta, reloadedFile := newFixture(t)
+
+		viewBeta := owner.ApplyHubConfiguration(ctx, "prj_beta", desiredBeta)
+		if !viewBeta.Applied || viewBeta.Paused || !viewBeta.RuntimeRegistered {
+			t.Fatalf("ApplyHubConfiguration(prj_beta) = %+v, want applied running project", viewBeta)
+		}
+		select {
+		case <-clients["prj_beta"].claimed:
+		case <-ctx.Done():
+			t.Fatal("prj_beta never polled check-jobs/claim before reload")
+		}
+
+		if _, err := owner.ApplyFile(ctx, reloadedFile); err != nil {
+			t.Fatalf("ApplyFile() error = %v", err)
+		}
+
+		viewAlpha := owner.ApplyHubConfiguration(ctx, "prj_alpha", desiredAlpha)
+		if !viewAlpha.Applied || viewAlpha.Paused || !viewAlpha.RuntimeRegistered {
+			t.Fatalf("ApplyHubConfiguration(prj_alpha) = %+v, want applied running project", viewAlpha)
+		}
+		select {
+		case <-clients["prj_alpha"].claimed:
+		case <-ctx.Done():
+			t.Fatal("prj_alpha never polled check-jobs/claim")
+		}
+
+		for _, id := range []string{"prj_alpha", "prj_beta"} {
+			p, ok := manager.Registry().Get(project.ID(id))
+			if !ok || p.Paused() || !p.Running() {
+				t.Fatalf("project %s state: ok=%v paused=%v running=%v, want registered unpaused running", id, ok, ok && p.Paused(), ok && p.Running())
+			}
+			if got := clients[id].claims.Load(); got == 0 {
+				t.Fatalf("project %s check-jobs/claim polls = %d, want > 0", id, got)
+			}
+		}
+		if stops := loopStops["prj_beta"].Load(); stops != 0 {
+			t.Fatalf("prj_beta check-worker loop was stopped %d times by global config reload, want 0", stops)
+		}
+		for _, cfg := range owner.Current().Projects {
+			if cfg.Paused {
+				t.Fatalf("ConfigOwner.Current() left project %s paused after ApplyHubConfiguration", cfg.ID)
+			}
+		}
+	})
+
+	t.Run("concurrent hub configuration and global config reload keep both check-workers running", func(t *testing.T) {
+		t.Parallel()
+		ctx, owner, manager, clients, _, desiredAlpha, desiredBeta, reloadedFile := newFixture(t)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var applyErr error
+		var viewBeta runnerauth.ProjectConfiguration
+		wg.Go(func() {
+			<-start
+			viewBeta = owner.ApplyHubConfiguration(ctx, "prj_beta", desiredBeta)
+		})
+		wg.Go(func() {
+			<-start
+			_, applyErr = owner.ApplyFile(ctx, reloadedFile)
+		})
+		close(start)
+		wg.Wait()
+
+		if applyErr != nil {
+			t.Fatalf("ApplyFile() error = %v", applyErr)
+		}
+		if !viewBeta.Applied || viewBeta.Paused || !viewBeta.RuntimeRegistered {
+			t.Fatalf("ApplyHubConfiguration(prj_beta) = %+v, want applied running project", viewBeta)
+		}
+		viewAlpha := owner.ApplyHubConfiguration(ctx, "prj_alpha", desiredAlpha)
+		if !viewAlpha.Applied || viewAlpha.Paused || !viewAlpha.RuntimeRegistered {
+			t.Fatalf("ApplyHubConfiguration(prj_alpha) = %+v, want applied running project", viewAlpha)
+		}
+
+		for _, id := range []string{"prj_alpha", "prj_beta"} {
+			select {
+			case <-clients[id].claimed:
+			case <-ctx.Done():
+				t.Fatalf("project %s never polled check-jobs/claim", id)
+			}
+			p, ok := manager.Registry().Get(project.ID(id))
+			if !ok || p.Paused() || !p.Running() {
+				t.Fatalf("project %s state: ok=%v paused=%v running=%v, want registered unpaused running", id, ok, ok && p.Paused(), ok && p.Running())
+			}
+		}
+	})
+
+	t.Run("detached project is not resurrected by subsequent global config reload", func(t *testing.T) {
+		t.Parallel()
+		ctx, owner, manager, clients, _, desiredAlpha, desiredBeta, reloadedFile := newFixture(t)
+
+		detachBeta := desiredBeta
+		detachBeta.Registered = false
+		detachBeta.Paused = true
+		viewBeta := owner.ApplyHubConfiguration(ctx, "prj_beta", detachBeta)
+		if !viewBeta.Applied || viewBeta.RuntimeRegistered {
+			t.Fatalf("ApplyHubConfiguration(detach prj_beta) = %+v, want applied detached", viewBeta)
+		}
+		viewAlpha := owner.ApplyHubConfiguration(ctx, "prj_alpha", desiredAlpha)
+		if !viewAlpha.Applied || viewAlpha.Paused || !viewAlpha.RuntimeRegistered {
+			t.Fatalf("ApplyHubConfiguration(prj_alpha) = %+v, want applied running project", viewAlpha)
+		}
+
+		if _, err := owner.ApplyFile(ctx, reloadedFile); err != nil {
+			t.Fatalf("ApplyFile() error = %v", err)
+		}
+
+		if _, ok := manager.Registry().Get("prj_beta"); ok {
+			t.Fatal("detached prj_beta was resurrected by global config reload")
+		}
+		select {
+		case <-clients["prj_alpha"].claimed:
+		case <-ctx.Done():
+			t.Fatal("prj_alpha never polled check-jobs/claim")
+		}
+		p, ok := manager.Registry().Get("prj_alpha")
+		if !ok || p.Paused() || !p.Running() {
+			t.Fatalf("prj_alpha state: ok=%v paused=%v running=%v, want registered unpaused running", ok, ok && p.Paused(), ok && p.Running())
+		}
+	})
 }

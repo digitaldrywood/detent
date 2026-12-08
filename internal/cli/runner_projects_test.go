@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -998,4 +999,191 @@ func (s *runnerSetupFixture) SetProjectRunnerSetupHash(ctx context.Context, runn
 	}
 	s.hashes[[2]string{runner, project}] = hash
 	return nil
+}
+
+func TestRunnerProjectsRefreshSkipsUnchangedApplyAndPreservesDeferredAllowLocalBinding(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		desiredApplied  bool
+		desiredBinding  bool
+		previousBinding *bool
+		wantBinding     *bool
+		wantApplyCalls  int
+	}{
+		{
+			name:            "unapplied hub binding preserves active binding and skips redundant apply",
+			desiredApplied:  false,
+			desiredBinding:  false,
+			previousBinding: new(true),
+			wantBinding:     new(true),
+			wantApplyCalls:  0,
+		},
+		{
+			name:            "unapplied hub binding preserves nil startup binding and skips redundant apply",
+			desiredApplied:  false,
+			desiredBinding:  false,
+			previousBinding: nil,
+			wantBinding:     nil,
+			wantApplyCalls:  0,
+		},
+		{
+			name:            "applied hub binding updates project config and applies once",
+			desiredApplied:  true,
+			desiredBinding:  false,
+			previousBinding: new(true),
+			wantBinding:     new(false),
+			wantApplyCalls:  1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := newRegisterHub(t, map[tracker.ProjectID]string{"prj_orders": "orders"})
+			hub.credential.Store("test")
+			hub.repositories["prj_orders"] = "example-org/example-project"
+			workRoot := canonicalCheckoutPath(t.TempDir())
+			workdir := filepath.Join(workRoot, "prj_orders")
+			if err := os.MkdirAll(filepath.Join(workdir, ".git"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), "git", "init")
+			cmd.Dir = workdir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git init: %v\n%s", err, out)
+			}
+			cmd = exec.CommandContext(t.Context(), "git", "remote", "add", "origin", "https://github.com/example-org/example-project.git")
+			cmd.Dir = workdir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git remote add: %v\n%s", err, out)
+			}
+			identityDir := t.TempDir()
+			if err := os.Chmod(identityDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			identityPath := filepath.Join(identityDir, "identity.json")
+			file, err := runnerauth.Initialize(identityPath, hub.server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file.Identity.OrganizationID = "org_example"
+			file.Identity.ProjectIDs = []tracker.ProjectID{"prj_orders"}
+			file.Identity.Operations = []string{runnerauth.Read}
+			file.Identity.ExpiresAt = time.Now().Add(runnerauth.CredentialTTL)
+			if err := runnerauth.Save(identityPath, file); err != nil {
+				t.Fatal(err)
+			}
+			desiredCfg := runnerauth.ProjectConfiguration{
+				ProjectID:         "prj_orders",
+				Registered:        true,
+				Paused:            false,
+				Applied:           tc.desiredApplied,
+				AllowLocalBinding: tc.desiredBinding,
+			}
+			hub.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/api/v1/runners/me" || strings.HasSuffix(r.URL.Path, "/runners/"+file.Identity.RunnerID) || strings.HasSuffix(r.URL.Path, "/identity"):
+					_ = json.NewEncoder(w).Encode(file.Identity)
+				case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+					_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
+						RunnerID:             file.Identity.RunnerID,
+						Revision:             1,
+						Routing:              runnerauth.Routing{DisplayName: "Example runner", State: "active", CapacityLimit: 2, ProjectIDs: file.Identity.ProjectIDs, IsolationTier: "sandbox"},
+						ProjectConfiguration: &desiredCfg,
+					})
+				case strings.HasSuffix(r.URL.Path, "/projects/prj_orders"):
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"project_id":      "prj_orders",
+						"organization_id": "org_example",
+						"repository":      "example-org/example-project",
+						"clone_url":       "https://github.com/example-org/example-project.git",
+					})
+				case strings.HasSuffix(r.URL.Path, "/features") || strings.Contains(r.URL.Path, "capabilit") || r.URL.Path == "/api/v1/hub":
+					_ = json.NewEncoder(w).Encode(map[string]any{"features": []string{tracker.NativeProjectCheckoutCapability}})
+				default:
+					t.Errorf("unexpected HTTP request: %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			})
+			client, err := hubclient.New(hubclient.Config{URL: hub.server.URL, IdentityFile: identityPath})
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, err := client.Native("org_example", "prj_orders")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := native.HeartbeatMachine(t.Context(), hubclient.Machine{ID: tracker.MachineID(file.Identity.RunnerID)}); err != nil {
+				t.Fatalf("HeartbeatMachine() error = %v", err)
+			}
+			baseProj := globalconfig.Project{
+				ID:          "prj_orders",
+				Paused:      false,
+				Workflow:    filepath.Join(workdir, "WORKFLOW.md"),
+				WorkflowRef: "origin/HEAD",
+				Workdir:     workdir,
+				Weight:      1,
+				GlobalCache: (globalconfig.Config{}).Global.Cache.Normalized(),
+			}
+			if tc.previousBinding != nil {
+				baseProj.GlobalWorker.AllowLocalBinding = new(*tc.previousBinding)
+			}
+			cfg := globalconfig.Config{
+				WorkspaceRoot: workRoot,
+				Projects:      []globalconfig.Project{baseProj},
+			}
+			cfg.Client.OrganizationID = "org_example"
+			cfg.Client.IdentityFile = identityPath
+			cfg.Client.NativeProjects = map[string]string{"prj_orders": "prj_orders"}
+
+			resolved, err := runnerProjectsForIdentity(t.Context(), cfg, client, file.Identity, false, false)
+			if err != nil {
+				t.Fatalf("runnerProjectsForIdentity() error = %v", err)
+			}
+			if len(resolved.Projects) != 1 {
+				t.Fatalf("len(resolved.Projects) = %d, want 1", len(resolved.Projects))
+			}
+			gotBinding := resolved.Projects[0].GlobalWorker.AllowLocalBinding
+			if (gotBinding == nil) != (tc.wantBinding == nil) || (gotBinding != nil && *gotBinding != *tc.wantBinding) {
+				t.Fatalf("resolved AllowLocalBinding = %v, want %v", gotBinding, tc.wantBinding)
+			}
+
+			applyCalls := 0
+			scheduler, err := hubclient.NewScheduler(client, hubclient.SchedulerConfig{
+				Machine:           hubclient.Machine{ID: "runner_example", Hostname: "host", Capacity: 2, Version: "0.197.2"},
+				HeartbeatInterval: time.Second,
+				LeaseTTL:          5 * time.Second,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := &runnerProjects{
+				client:   client,
+				cfg:      cfg,
+				logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+				checks:   map[string]runnerauth.LocalChecks{"prj_orders": {Checkout: "passed", Configuration: "passed", Setup: "passed", Doctor: "passed", Provider: "passed"}},
+				observed: map[string]time.Time{"prj_orders": time.Now()},
+				runtime:  func() globalconfig.Config { return cfg },
+				apply: func(context.Context, globalconfig.Config) error {
+					applyCalls++
+					return nil
+				},
+			}
+			// Simulate a completed readiness recheck whose checks struct changed timestamps only.
+			done := make(chan struct{})
+			close(done)
+			p.preparing = map[string]*runnerProjectPreparation{
+				"prj_orders": {
+					selected: resolved.Projects[0],
+					cancel:   func() {},
+					done:     done,
+					checks:   runnerauth.LocalChecks{Checkout: "passed", Configuration: "passed", Setup: "passed", Doctor: "passed", Provider: "passed", CheckoutAt: time.Now().UTC()},
+				},
+			}
+			if err := p.refresh(t.Context(), scheduler); err != nil {
+				t.Fatalf("refresh() error = %v", err)
+			}
+			if applyCalls != tc.wantApplyCalls {
+				t.Fatalf("apply calls = %d, want %d", applyCalls, tc.wantApplyCalls)
+			}
+		})
+	}
 }

@@ -12,14 +12,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +33,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	servicepkg "github.com/digitaldrywood/detent/internal/service"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 const defaultCloudURL = "https://cloud.detent.build"
@@ -63,6 +67,7 @@ type connectDeps struct {
 	probe        func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem)
 	register     func(*cobra.Command, connectRegisterInput) error
 	interactive  func(io.Reader) bool
+	resolvePaths func(configPath, workspaceRoot string) (runnerPaths, error)
 }
 
 type connectRegisterInput struct {
@@ -90,20 +95,23 @@ func newConnectCommand(version string, lookupEnv func(string) string, startServi
 		checkCommand: commandSucceeds,
 		probe:        probeRunnerIsolation,
 		interactive:  readerIsTerminal,
+		resolvePaths: func(configPath, workspaceRoot string) (runnerPaths, error) {
+			return resolveRunnerPaths(configPath, workspaceRoot, runnerPrivateLocation)
+		},
 	})
 }
 
 func newConnectCommandWithDeps(deps connectDeps) *cobra.Command {
 	var hubURL, name, isolationTier, configPath, workspaceRoot, projectName, provider string
 	var capacity int
-	var service, noBrowser, noProject, yes bool
+	var service, noBrowser, noProject, yes, force bool
 
 	cmd := &cobra.Command{
 		Use:   "connect",
 		Short: "Sign in to Detent Cloud, enroll this computer as a runner, and optionally link this repository",
 		Long: "Checks local coding tools, signs in to Detent Cloud in your browser without copy-pasting tokens, " +
 			"enrolls this computer as a background runner, and offers to link the current Git repository as a project.",
-		Example:      "detent connect\ndetent connect --no-browser\ndetent connect --yes --name \"Build host\"",
+		Example:      "detent connect\ndetent connect --no-browser\ndetent connect --force\ndetent connect --yes --name \"Build host\"",
 		Args:         NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -120,6 +128,7 @@ func newConnectCommandWithDeps(deps connectDeps) *cobra.Command {
 				noBrowser:     noBrowser,
 				noProject:     noProject,
 				yes:           yes,
+				force:         force,
 			})
 		},
 	}
@@ -136,6 +145,7 @@ func newConnectCommandWithDeps(deps connectDeps) *cobra.Command {
 	cmd.Flags().StringVar(&projectName, "project", "", "project name to create or link for the current repository")
 	cmd.Flags().BoolVar(&noProject, "no-project", false, "skip linking the current Git repository")
 	cmd.Flags().BoolVar(&yes, "yes", false, "accept defaults without prompting")
+	cmd.Flags().BoolVar(&force, "force", false, "replace any existing local runner identity without prompting")
 	return cmd
 }
 
@@ -152,6 +162,7 @@ type connectOptions struct {
 	noBrowser     bool
 	noProject     bool
 	yes           bool
+	force         bool
 }
 
 func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error {
@@ -227,7 +238,11 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 
 	client := deps.httpClient
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second, Transport: http.DefaultTransport.(*http.Transport).Clone()}
+		var transport http.RoundTripper
+		if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
+			transport = defaultTransport.Clone()
+		}
+		client = &http.Client{Timeout: 30 * time.Second, Transport: transport}
 	}
 
 	tokenResp, err := connectOAuthLogin(ctx, client, baseURL, runnerName, opts.noBrowser || isHeadlessSession(deps.lookupEnv), deps.openBrowser, errOut)
@@ -239,37 +254,58 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 	}
 	orgURL := strings.TrimRight(firstNonBlankString(tokenResp.OrganizationURL, baseURL+"/organizations/"+tokenResp.OrganizationID), "/")
 
-	enrollmentToken, err := createConnectEnrollment(ctx, client, orgURL, tokenResp.OrganizationID, tokenResp.AccessToken)
+	action, existingReg, existingWarnings, err := prepareConnectExistingRunner(
+		ctx,
+		client,
+		deps,
+		opts,
+		orgURL,
+		tokenResp.OrganizationID,
+		tokenResp.OrganizationName,
+		runnerName,
+		cmd.InOrStdin(),
+		errOut,
+	)
 	if err != nil {
-		return fmt.Errorf("create runner enrollment: %w", err)
+		return err
 	}
-
-	installService := opts.service && deps.startService != nil
-	if opts.service && deps.startService == nil && deps.register == nil {
-		warnings = append(warnings, fmt.Sprintf("Background service installation is unavailable (%v); start the runner manually.", servicepkg.ErrUnsupported))
-	}
-
-	regInput := connectRegisterInput{
-		hubURL:        orgURL,
-		organization:  tokenResp.OrganizationID,
-		token:         enrollmentToken,
-		name:          runnerName,
-		capacity:      opts.capacity,
-		isolationTier: tier,
-		configPath:    opts.configPath,
-		workspaceRoot: opts.workspaceRoot,
-		service:       installService,
-	}
+	warnings = append(warnings, existingWarnings...)
 
 	var registration runnerRegistration
-	if deps.register != nil {
-		if err := deps.register(cmd, regInput); err != nil {
-			return err
-		}
+	if action == existingRunnerKeep {
+		registration = existingReg
 	} else {
-		registration, err = executeConnectRegistration(cmd, deps, regInput)
+		enrollmentToken, err := createConnectEnrollment(ctx, client, orgURL, tokenResp.OrganizationID, tokenResp.AccessToken)
 		if err != nil {
-			return err
+			return fmt.Errorf("create runner enrollment: %w", err)
+		}
+
+		installService := opts.service && deps.startService != nil
+		if opts.service && deps.startService == nil && deps.register == nil {
+			warnings = append(warnings, fmt.Sprintf("Background service installation is unavailable (%v); start the runner manually.", servicepkg.ErrUnsupported))
+		}
+
+		regInput := connectRegisterInput{
+			hubURL:        orgURL,
+			organization:  tokenResp.OrganizationID,
+			token:         enrollmentToken,
+			name:          runnerName,
+			capacity:      opts.capacity,
+			isolationTier: tier,
+			configPath:    opts.configPath,
+			workspaceRoot: opts.workspaceRoot,
+			service:       installService,
+		}
+
+		if deps.register != nil {
+			if err := deps.register(cmd, regInput); err != nil {
+				return err
+			}
+		} else {
+			registration, err = executeConnectRegistration(cmd, deps, regInput)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -352,7 +388,9 @@ func selectConnectProvider(requested string, available []string, interactive boo
 		}
 		fmt.Fprintf(out, "  [%d] %s%s\n", i+1, name, suffix)
 	}
-	_, _ = io.WriteString(out, "Choose one [1]: ")
+	if _, err := io.WriteString(out, "Choose one [1]: "); err != nil {
+		return available[0]
+	}
 	scanner := bufio.NewScanner(in)
 	if !scanner.Scan() {
 		return available[0]
@@ -362,7 +400,7 @@ func selectConnectProvider(requested string, available []string, interactive boo
 		return available[0]
 	}
 	for i, name := range available {
-		if strings.EqualFold(choice, name) || choice == fmt.Sprintf("%d", i+1) {
+		if strings.EqualFold(choice, name) || choice == strconv.Itoa(i+1) {
 			return name
 		}
 	}
@@ -415,11 +453,19 @@ func connectOAuthLogin(
 	openBrowser func(context.Context, string) error,
 	statusOut io.Writer,
 ) (oauth.TokenResponse, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	listener, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
 		return oauth.TokenResponse{}, fmt.Errorf("listen for sign-in callback: %w", err)
 	}
-	defer func() { _ = listener.Close() }()
+	serverStarted := false
+	defer func() {
+		if !serverStarted {
+			if closeErr := listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				slog.Warn("close oauth callback listener", "error", closeErr)
+			}
+		}
+	}()
 
 	redirectURI := fmt.Sprintf("http://%s/callback", listener.Addr().String())
 	registered, err := registerConnectOAuthClient(ctx, client, baseURL, runnerName, redirectURI)
@@ -471,7 +517,9 @@ func connectOAuthLogin(
 		if errCode := q.Get("error"); errCode != "" {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, "<!doctype html><html><body><h1>Sign-in cancelled</h1><p>You can close this tab and return to your terminal.</p></body></html>")
+			if _, err := io.WriteString(w, "<!doctype html><html><body><h1>Sign-in cancelled</h1><p>You can close this tab and return to your terminal.</p></body></html>"); err != nil {
+				slog.Warn("write oauth callback response", "error", err)
+			}
 			select {
 			case results <- callbackResult{err: fmt.Errorf("sign-in cancelled (%s)", errCode)}:
 			default:
@@ -485,7 +533,9 @@ func connectOAuthLogin(
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "<!doctype html><html><body><h1>Detent CLI connected</h1><p>You can close this tab and return to your terminal.</p></body></html>")
+		if _, err := io.WriteString(w, "<!doctype html><html><body><h1>Detent CLI connected</h1><p>You can close this tab and return to your terminal.</p></body></html>"); err != nil {
+			slog.Warn("write oauth callback response", "error", err)
+		}
 		select {
 		case results <- callbackResult{code: code}:
 		default:
@@ -494,14 +544,20 @@ func connectOAuthLogin(
 
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	serveDone := make(chan struct{})
+	serveErrCh := make(chan error, 1)
+	serverStarted = true
 	go func() {
 		defer close(serveDone)
-		_ = server.Serve(listener)
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErrCh <- err
+		}
 	}()
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
-		_ = server.Shutdown(shutdownCtx)
+		if err := server.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Warn("shutdown oauth callback server", "error", err)
+		}
 		<-serveDone
 	}()
 
@@ -521,6 +577,8 @@ func connectOAuthLogin(
 	var cb callbackResult
 	select {
 	case cb = <-results:
+	case serveErr := <-serveErrCh:
+		return oauth.TokenResponse{}, fmt.Errorf("serve sign-in callback: %w", serveErr)
 	case <-waitTimer.C:
 		return oauth.TokenResponse{}, errors.New("timed out waiting for browser sign-in approval")
 	case <-ctx.Done():
@@ -606,6 +664,228 @@ func exchangeConnectOAuthCode(ctx context.Context, client *http.Client, baseURL,
 	return out, nil
 }
 
+type existingRunnerAction int
+
+const (
+	existingRunnerProceed existingRunnerAction = iota
+	existingRunnerKeep
+)
+
+type existingRunnerProbeState int
+
+const (
+	existingRunnerUnknown existingRunnerProbeState = iota
+	existingRunnerActive
+	existingRunnerExpiredOrRevoked
+)
+
+func prepareConnectExistingRunner(
+	ctx context.Context,
+	client *http.Client,
+	deps connectDeps,
+	opts connectOptions,
+	orgURL, orgID, orgName, runnerName string,
+	in io.Reader,
+	errOut io.Writer,
+) (existingRunnerAction, runnerRegistration, []string, error) {
+	if deps.resolvePaths == nil {
+		return existingRunnerProceed, runnerRegistration{}, nil, nil
+	}
+	paths, err := deps.resolvePaths(opts.configPath, opts.workspaceRoot)
+	if err != nil {
+		return existingRunnerProceed, runnerRegistration{}, nil, err
+	}
+
+	_, idStatErr := os.Lstat(paths.identity)
+	identityExists := idStatErr == nil
+	if idStatErr != nil && !errors.Is(idStatErr, os.ErrNotExist) {
+		return existingRunnerProceed, runnerRegistration{}, nil, idStatErr
+	}
+
+	_, cfgStatErr := os.Lstat(paths.config)
+	configExists := cfgStatErr == nil
+	if cfgStatErr != nil && !errors.Is(cfgStatErr, os.ErrNotExist) {
+		return existingRunnerProceed, runnerRegistration{}, nil, cfgStatErr
+	}
+
+	org := tracker.OrganizationID(orgID)
+	configMismatch := false
+	if configExists {
+		wantCfg := runnerConfig(orgURL, org, runnerName, opts.capacity, paths)
+		configMismatch = existingRunnerConfigMatches(paths.config, wantCfg) != nil
+	}
+
+	if !identityExists {
+		if !configMismatch {
+			return existingRunnerProceed, runnerRegistration{}, nil, nil
+		}
+		return handleConnectConfigMismatchOnly(paths, opts, deps, in, errOut)
+	}
+
+	isInteractive := deps.interactive != nil && deps.interactive(in)
+	backupAndProceed := func(backupConfig bool) (existingRunnerAction, runnerRegistration, []string, error) {
+		idBackup, err := backupConnectFile(paths.identity)
+		if err != nil {
+			return existingRunnerProceed, runnerRegistration{}, nil, fmt.Errorf("back up previous runner identity: %w", err)
+		}
+		if idBackup != "" {
+			fmt.Fprintf(errOut, "  Backed up previous runner identity to %s\n", idBackup)
+		}
+		if backupConfig && configExists {
+			cfgBackup, err := backupConnectFile(paths.config)
+			if err != nil {
+				return existingRunnerProceed, runnerRegistration{}, nil, fmt.Errorf("back up previous runner config: %w", err)
+			}
+			if cfgBackup != "" {
+				fmt.Fprintf(errOut, "  Backed up previous runner config to %s\n", cfgBackup)
+			}
+		}
+		return existingRunnerProceed, runnerRegistration{}, nil, nil
+	}
+
+	file, loadErr := runnerauth.Load(paths.identity)
+	if loadErr != nil || strings.TrimSpace(file.Identity.RunnerID) == "" || strings.TrimSpace(file.Credential) == "" {
+		if opts.force || opts.yes {
+			return backupAndProceed(configMismatch)
+		}
+		if isInteractive {
+			if confirmConnectPrompt(in, errOut, "This computer has an unreadable runner identity. Re-register as a fresh runner? [Y/n] ") {
+				return backupAndProceed(configMismatch)
+			}
+			return existingRunnerProceed, runnerRegistration{}, nil, errors.New("cancelled: existing runner identity was left unchanged")
+		}
+		return existingRunnerProceed, runnerRegistration{}, nil, errors.New("existing runner identity is unreadable; re-run with detent connect --force to re-register")
+	}
+
+	sameOrg := (file.Identity.OrganizationID == "" || file.Identity.OrganizationID == org) &&
+		runnerHubMatches(file.HubURL, orgURL, org)
+	if !sameOrg {
+		existingTarget := firstNonBlankString(string(file.Identity.OrganizationID), file.HubURL)
+		newTarget := firstNonBlankString(orgName, orgID)
+		if opts.force {
+			return backupAndProceed(true)
+		}
+		if isInteractive && !opts.yes {
+			prompt := fmt.Sprintf("This computer is currently registered to %s (%s). Replace it and connect to %s? [y/N] ", existingTarget, file.Identity.RunnerID, newTarget)
+			if confirmConnectPromptDefaultNo(in, errOut, prompt) {
+				return backupAndProceed(true)
+			}
+			return existingRunnerProceed, runnerRegistration{}, nil, errors.New("cancelled: existing runner registration was left unchanged")
+		}
+		return existingRunnerProceed, runnerRegistration{}, nil, fmt.Errorf("this computer is already registered to %s (%s); re-run with detent connect --force to replace it, or pass --config with another path", existingTarget, file.Identity.RunnerID)
+	}
+
+	state := probeExistingRunnerIdentity(ctx, client, orgURL, orgID, file)
+	switch state {
+	case existingRunnerExpiredOrRevoked:
+		if opts.force || opts.yes {
+			return backupAndProceed(configMismatch)
+		}
+		if isInteractive {
+			prompt := fmt.Sprintf("This computer has an expired or revoked runner identity (%s). Re-register as a fresh runner? [Y/n] ", file.Identity.RunnerID)
+			if confirmConnectPrompt(in, errOut, prompt) {
+				return backupAndProceed(configMismatch)
+			}
+			return existingRunnerProceed, runnerRegistration{}, nil, errors.New("cancelled: existing runner identity was left unchanged")
+		}
+		return existingRunnerProceed, runnerRegistration{}, nil, fmt.Errorf("existing runner identity %s is expired or revoked; re-run with detent connect --force to re-register", file.Identity.RunnerID)
+
+	case existingRunnerActive:
+		if opts.force {
+			return backupAndProceed(configMismatch)
+		}
+		if isInteractive && !opts.yes {
+			prompt := fmt.Sprintf("This computer is already connected to %s (%s). Re-register as a fresh runner? [y/N] ", firstNonBlankString(orgName, orgID), file.Identity.RunnerID)
+			if confirmConnectPromptDefaultNo(in, errOut, prompt) {
+				return backupAndProceed(configMismatch)
+			}
+			return existingRunnerKeep, runnerRegistration{
+				RunnerID:  file.Identity.RunnerID,
+				MachineID: file.Identity.MachineID,
+				Config:    paths.config,
+				Identity:  paths.identity,
+			}, nil, nil
+		}
+		return existingRunnerKeep, runnerRegistration{
+			RunnerID:  file.Identity.RunnerID,
+			MachineID: file.Identity.MachineID,
+			Config:    paths.config,
+			Identity:  paths.identity,
+		}, []string{fmt.Sprintf("Already connected as %s; pass --force to re-register as a fresh runner.", file.Identity.RunnerID)}, nil
+
+	default:
+		if opts.force {
+			return backupAndProceed(configMismatch)
+		}
+		return existingRunnerProceed, runnerRegistration{}, nil, nil
+	}
+}
+
+func handleConnectConfigMismatchOnly(
+	paths runnerPaths,
+	opts connectOptions,
+	deps connectDeps,
+	in io.Reader,
+	errOut io.Writer,
+) (existingRunnerAction, runnerRegistration, []string, error) {
+	isInteractive := deps.interactive != nil && deps.interactive(in)
+	if opts.force || (isInteractive && !opts.yes && confirmConnectPromptDefaultNo(in, errOut, paths.config+" points to a different runner configuration. Replace it? [y/N] ")) {
+		cfgBackup, err := backupConnectFile(paths.config)
+		if err != nil {
+			return existingRunnerProceed, runnerRegistration{}, nil, fmt.Errorf("back up previous runner config: %w", err)
+		}
+		if cfgBackup != "" {
+			fmt.Fprintf(errOut, "  Backed up previous runner config to %s\n", cfgBackup)
+		}
+		return existingRunnerProceed, runnerRegistration{}, nil, nil
+	}
+	if isInteractive && !opts.yes {
+		return existingRunnerProceed, runnerRegistration{}, nil, errors.New("cancelled: existing runner configuration was left unchanged")
+	}
+	return existingRunnerProceed, runnerRegistration{}, nil, fmt.Errorf("%s points to a different runner configuration; re-run with detent connect --force to replace it, or pass --config with another path", paths.config)
+}
+
+func probeExistingRunnerIdentity(ctx context.Context, client *http.Client, orgURL, orgID string, file runnerauth.File) existingRunnerProbeState {
+	endpoint := fmt.Sprintf("%s/api/v2/organizations/%s/runners/%s", strings.TrimRight(orgURL, "/"), url.PathEscape(orgID), url.PathEscape(file.Identity.RunnerID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return existingRunnerUnknown
+	}
+	req.Header.Set("Authorization", "Bearer "+file.Credential)
+	resp, err := client.Do(req)
+	if err != nil {
+		return existingRunnerUnknown
+	}
+	if _, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); drainErr != nil {
+		slog.Warn("drain runner identity probe response", "error", drainErr)
+	}
+	_ = resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return existingRunnerActive
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return existingRunnerExpiredOrRevoked
+	default:
+		return existingRunnerUnknown
+	}
+}
+
+func backupConnectFile(path string) (string, error) {
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	candidate := path + ".bak"
+	if _, err := os.Lstat(candidate); err == nil {
+		candidate = filepath.Join(filepath.Dir(path), filepath.Base(path)+".bak."+strconv.FormatInt(time.Now().UTC().UnixNano(), 10))
+	}
+	if err := os.Rename(path, candidate); err != nil {
+		return "", err
+	}
+	return candidate, nil
+}
+
 func createConnectEnrollment(ctx context.Context, client *http.Client, orgURL, orgID, accessToken string) (string, error) {
 	payload, err := json.Marshal(map[string]any{
 		"scope":       "organization",
@@ -659,7 +939,7 @@ func executeConnectRegistration(cmd *cobra.Command, deps connectDeps, input conn
 		"--organization", input.organization,
 		"--enrollment-token-stdin",
 		"--name", input.name,
-		"--capacity", fmt.Sprintf("%d", input.capacity),
+		"--capacity", strconv.Itoa(input.capacity),
 		"--isolation-tier", input.isolationTier,
 		"--format", "json",
 	}
@@ -779,12 +1059,15 @@ func linkConnectProject(ctx context.Context, client *http.Client, orgURL, orgID,
 	if err != nil {
 		return projectID, err
 	}
-	bindBody, _ := io.ReadAll(io.LimitReader(bindResp.Body, 64<<10))
-	_ = bindResp.Body.Close()
-	if bindResp.StatusCode != http.StatusOK && bindResp.StatusCode != http.StatusCreated {
-		return projectID, fmt.Errorf("bind repository: %s", formatConnectHTTPError(bindResp.StatusCode, bindBody))
+	defer func() { _ = bindResp.Body.Close() }()
+	if bindResp.StatusCode == http.StatusOK || bindResp.StatusCode == http.StatusCreated {
+		return projectID, nil
 	}
-	return projectID, nil
+	bindBody, readErr := io.ReadAll(io.LimitReader(bindResp.Body, 64<<10))
+	if readErr != nil {
+		return projectID, fmt.Errorf("bind repository: server returned %d (read response: %w)", bindResp.StatusCode, readErr)
+	}
+	return projectID, fmt.Errorf("bind repository: %s", formatConnectHTTPError(bindResp.StatusCode, bindBody))
 }
 
 func findExistingConnectProject(ctx context.Context, client *http.Client, projectsURL, accessToken, projectName, repository string) string {
@@ -866,6 +1149,7 @@ func writeConnectResult(cmd *cobra.Command, result connectResult) error {
 		} else {
 			lines = append(lines, "Open: "+result.OrganizationURL+"/work")
 		}
+		lines = append(lines, "Manage model routing and runner capacity in Detent Cloud: "+result.OrganizationURL+"/fleet")
 		for _, step := range result.Registration.NextSteps {
 			lines = append(lines, "Next: "+step)
 		}
@@ -922,15 +1206,26 @@ func commandSucceeds(ctx context.Context, name string, args ...string) bool {
 }
 
 func openSystemBrowser(ctx context.Context, rawURL string) error {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
+		return errors.New("refusing to open non-http(s) URL in browser")
+	}
+	if port := parsed.Port(); port != "" {
+		n, portErr := strconv.Atoi(port)
+		if portErr != nil || n < 0 || n > 65535 {
+			return errors.New("refusing to open URL with invalid port in browser")
+		}
+	}
+	targetURL := parsed.String()
 	var name string
 	var args []string
 	switch runtime.GOOS {
 	case "darwin":
-		name, args = "open", []string{rawURL}
+		name, args = "open", []string{targetURL}
 	case "windows":
-		name, args = "rundll32", []string{"url.dll,FileProtocolHandler", rawURL}
+		name, args = "rundll32", []string{"url.dll,FileProtocolHandler", targetURL}
 	default:
-		name, args = "xdg-open", []string{rawURL}
+		name, args = "xdg-open", []string{targetURL}
 	}
 	return exec.CommandContext(ctx, name, args...).Start()
 }
@@ -955,7 +1250,9 @@ func readerIsTerminal(r io.Reader) bool {
 }
 
 func confirmConnectPrompt(in io.Reader, out io.Writer, prompt string) bool {
-	_, _ = io.WriteString(out, prompt)
+	if _, err := io.WriteString(out, prompt); err != nil {
+		return false
+	}
 	scanner := bufio.NewScanner(in)
 	if !scanner.Scan() {
 		return false
@@ -965,7 +1262,9 @@ func confirmConnectPrompt(in io.Reader, out io.Writer, prompt string) bool {
 }
 
 func confirmConnectPromptDefaultNo(in io.Reader, out io.Writer, prompt string) bool {
-	_, _ = io.WriteString(out, prompt)
+	if _, err := io.WriteString(out, prompt); err != nil {
+		return false
+	}
 	scanner := bufio.NewScanner(in)
 	if !scanner.Scan() {
 		return false

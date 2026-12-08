@@ -26,7 +26,7 @@ type nativeOrganization struct {
 func (s *Service) nativeCapabilities(c echo.Context) error {
 	response, err := s.readNativeCapabilities(c.Request().Context())
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, response)
 }
@@ -74,7 +74,7 @@ func (s *Service) nativeOrganizations(c echo.Context) error {
 	ctx := c.Request().Context()
 	organization := s.database.hostedOrganization
 	if organization == "" || s.config.AccessRepository == nil {
-		return s.nativeAPIError(c, ErrHostedDatabaseBinding)
+		return s.NativeAPIError(c, ErrHostedDatabaseBinding)
 	}
 	result := tracker.Page[nativeOrganization]{Items: []nativeOrganization{}}
 	err := s.config.AccessRepository.ReadTenant(ctx, organization, corestore.Serving, func(reader tenantstore.Reader) error {
@@ -93,7 +93,7 @@ func (s *Service) nativeOrganizations(c echo.Context) error {
 		return nil
 	})
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, result)
 }
@@ -103,11 +103,11 @@ func (s *Service) createNativeOrganization(c echo.Context) error {
 		Name string `json:"name"`
 	}
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	result, err := s.createNativeOrganizationFor(c.Request().Context(), request.Name)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusCreated, result)
 }
@@ -125,11 +125,11 @@ func (s *Service) createNativeProject(c echo.Context) error {
 	}
 	var request createNativeProjectRequest
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	credential, ok := c.Get("hub_api_credential").(hubapi.APICredential)
 	if !ok {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	scope := hubscope.NativeScope{Organization: tracker.OrganizationID(c.Param("organization")), Credential: credential}
 	c.Set("native_scope", scope)
@@ -142,10 +142,10 @@ func (s *Service) grantNativeToken(c echo.Context) error {
 		ProjectID      tracker.ProjectID      `json:"project_id"`
 	}
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := s.grantNativeTokenFor(c.Request().Context(), c.Param("id"), string(request.OrganizationID), string(request.ProjectID)); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.NoContent(http.StatusNoContent)
 }

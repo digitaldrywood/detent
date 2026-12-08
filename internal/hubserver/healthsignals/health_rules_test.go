@@ -17,6 +17,9 @@ func TestHealthRules(t *testing.T) {
 	}{
 		{"heartbeat with ranks", "runner_heartbeat_gap", Snapshot{Runners: []Runner{{ID: "runner", Projects: []string{"project"}, Heartbeat: now.Add(-5 * time.Minute)}}}, Snapshot{Runners: []Runner{{ID: "runner", Projects: []string{"project"}, Heartbeat: now}}}},
 		{"heartbeat with leases", "runner_heartbeat_gap", Snapshot{Runners: []Runner{{ID: "runner", Leases: 1, Heartbeat: now.Add(-5 * time.Minute)}}}, Snapshot{Runners: []Runner{{ID: "runner", Heartbeat: now.Add(-5 * time.Minute)}}}},
+		{"sleeping sprite with active lease", "runner_heartbeat_gap", Snapshot{Runners: []Runner{{ID: "sprite", Projects: []string{"project"}, Leases: 1, Sprite: true, Heartbeat: now.Add(-5 * time.Minute)}}}, Snapshot{Runners: []Runner{{ID: "sprite", Projects: []string{"project"}, Leases: 0, Sprite: true, Heartbeat: now.Add(-5 * time.Minute)}}}},
+		{"sleeping sprite with wake failure", "runner_heartbeat_gap", Snapshot{Runners: []Runner{{ID: "sprite", Projects: []string{"project"}, Sprite: true, SpriteWakeFailed: true, Heartbeat: now.Add(-5 * time.Minute)}}}, Snapshot{Runners: []Runner{{ID: "sprite", Projects: []string{"project"}, Sprite: true, Heartbeat: now.Add(-5 * time.Minute)}}}},
+		{"remote check queue stalled", "remote_check_queue_stalled", Snapshot{Projects: []Project{{ID: "project", QueuedRemoteChecks: 2, OldestQueuedRemoteCheck: now.Add(-2 * time.Minute)}}}, Snapshot{Projects: []Project{{ID: "project"}}}},
 		{"dead man", "dead_man", Snapshot{Projects: []Project{{ID: "project", Candidates: 1, FreeSlots: 1, LastLanding: now.Add(-30 * time.Minute)}}}, Snapshot{Projects: []Project{{ID: "project", Candidates: 1, FreeSlots: 1, LastLanding: now}}}},
 		{"dead man without landing history", "dead_man", Snapshot{Projects: []Project{{ID: "project", Candidates: 1, FreeSlots: 1, CandidateSince: now.Add(-30 * time.Minute)}}}, Snapshot{Projects: []Project{{ID: "project", Candidates: 0, FreeSlots: 1, CandidateSince: now.Add(-30 * time.Minute)}}}},
 		{"scheduled silent minimum window", "dead_man", Snapshot{Projects: []Project{{ID: "project", Scheduled: ScheduledValidation{LastReport: now.Add(-6 * time.Hour), Cadence: time.Hour}}}}, Snapshot{Projects: []Project{{ID: "project", Scheduled: ScheduledValidation{LastReport: now, LastGreen: now}}}}},
@@ -49,6 +52,16 @@ func TestHealthRules(t *testing.T) {
 					t.Fatalf("unlinked question subject=%+v", got[0].Subject)
 				}
 			}
+			if test.name == "sleeping sprite with wake failure" {
+				if got[0].Evidence.Reason != "sprite_wake_failed" {
+					t.Fatalf("sprite wake failure evidence = %+v", got[0].Evidence)
+				}
+			}
+			if test.name == "remote check queue stalled" {
+				if got[0].Evidence.Counts["queued_remote_checks"] != 2 || got[0].Evidence.Counts["wait_seconds"] != 120 {
+					t.Fatalf("remote check queue evidence = %+v", got[0].Evidence)
+				}
+			}
 			if test.name == "all refused" {
 				if got[0].Evidence.Reason != "policy_mismatch" || got[0].Summary != "Candidates cannot start work because runners refused every claim." || got[0].NextAction != "The runner operator checks the claim refusal in the runner's logs." {
 					t.Fatalf("policy refusal guidance = %+v", got[0])
@@ -68,6 +81,8 @@ func TestHealthRules(t *testing.T) {
 	}{
 		{"empty tenant", Snapshot{}},
 		{"idle runner", Snapshot{Runners: []Runner{{ID: "runner", Heartbeat: now.Add(-time.Hour)}}}},
+		{"sleeping sprite with zero leases", Snapshot{Runners: []Runner{{ID: "sprite", Projects: []string{"project"}, Sprite: true, Heartbeat: now.Add(-time.Hour)}}}},
+		{"remote check queue before threshold", Snapshot{Projects: []Project{{ID: "project", QueuedRemoteChecks: 1, OldestQueuedRemoteCheck: now.Add(-2*time.Minute + time.Nanosecond)}}}},
 		{"heartbeat before threshold", Snapshot{Runners: []Runner{{ID: "runner", Leases: 1, Heartbeat: now.Add(-5*time.Minute + time.Nanosecond)}}}},
 		{"no free slot", Snapshot{Projects: []Project{{ID: "project", Candidates: 1, LastLanding: now.Add(-time.Hour)}}}},
 		{"no candidates", Snapshot{Projects: []Project{{ID: "project", FreeSlots: 1, LastLanding: now.Add(-time.Hour)}}}},

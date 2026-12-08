@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -306,8 +307,9 @@ func (e *finalizingTestExecution) Finish(ctx context.Context, outcome string) er
 
 type completedTurnBackend struct {
 	fakeCodexClient
-	afterTurn func()
-	verifyErr error
+	beforeTurn func(AgentTurnRequest)
+	afterTurn  func()
+	verifyErr  error
 }
 
 type retryStepExecution struct {
@@ -562,7 +564,7 @@ func testRecoveredIncompleteSource(t *testing.T, rebase, lostInspection, retaine
 	correction := "stage any remaining issue changes"
 	if rebase {
 		runnerWorkspace = &restoredRebaseWorkspace{completedExecutionWorkspace: backend, lostInspection: lostInspection, retainedAfterTimeout: retained}
-		correction = "runner paused the rebase at unresolved conflicts"
+		correction = "A rebase is in progress or your branch does not yet include the fetched target base"
 	}
 	message := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
 	first := &retryStepExecution{finalizingTestExecution: &finalizingTestExecution{}}
@@ -647,6 +649,121 @@ func testRecoveredIncompleteSource(t *testing.T, rebase, lostInspection, retaine
 	}
 }
 
+func TestIncompleteSourceFallsBackToFreshTurnWhenResumeUnsupported(t *testing.T) {
+	ownershipErr := wrapProviderLaunchOwnershipError(errors.New("hub worker finish failed"))
+	for _, test := range []struct {
+		name               string
+		status             workspace.MergePrepareStatus
+		verifyErr          error
+		cancelCtx          bool
+		wantPrompt         string
+		wantReasonContains string
+		wantTruncated      bool
+		keepStuck          bool
+		wantRecovery       bool
+		wantErr            error
+	}{
+		{name: "unresolved rebase conflict", status: workspace.MergePrepareStatusConflict, verifyErr: ErrAgentResumeUnsupported, wantPrompt: "A rebase is in progress or your branch does not yet include the fetched target base", wantReasonContains: "agent backend does not support resume verification"},
+		{name: "uncommitted changes", status: workspace.MergePrepareStatusDirty, verifyErr: ErrAgentResumeUnsupported, wantPrompt: "commit or stage any remaining issue changes", wantReasonContains: "agent backend does not support resume verification"},
+		{name: "missing history on dirty workspace starts fresh correction", status: workspace.MergePrepareStatusDirty, verifyErr: fmt.Errorf("%w: resume_target_not_found: %s", ErrAgentResumeUnavailable, strings.Repeat("x", maxResumeUnavailableReasonBytes)), wantPrompt: "commit or stage any remaining issue changes", wantReasonContains: "resume_target_not_found", wantTruncated: true},
+		{name: "missing history on unresolved rebase starts fresh correction", status: workspace.MergePrepareStatusConflict, verifyErr: fmt.Errorf("%w: resume_target_not_found", ErrAgentResumeUnavailable), wantPrompt: "A rebase is in progress or your branch does not yet include the fetched target base", wantReasonContains: "resume_target_not_found"},
+		{name: "no progress on second turn returns recovery required", status: workspace.MergePrepareStatusConflict, verifyErr: ErrAgentResumeUnsupported, wantPrompt: "A rebase is in progress or your branch does not yet include the fetched target base", wantReasonContains: "agent backend does not support resume verification", keepStuck: true, wantRecovery: true},
+		{name: "fatal reap error aborts even when joined with unavailable history", status: workspace.MergePrepareStatusDirty, verifyErr: errors.Join(ErrAgentResumeUnavailable, ErrWorkerProcessReap), wantErr: ErrWorkerProcessReap},
+		{name: "fatal ownership error aborts even when joined with unavailable history", status: workspace.MergePrepareStatusDirty, verifyErr: errors.Join(ErrAgentResumeUnavailable, ownershipErr), wantErr: ownershipErr},
+		{name: "cancelled context aborts instead of fresh fallback", status: workspace.MergePrepareStatusDirty, verifyErr: ErrAgentResumeUnavailable, cancelCtx: true, wantErr: context.Canceled},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			info := workspace.Info{Path: t.TempDir(), Branch: "native"}
+			dirty := workspace.RecoveryState{HeadSHA: "completed-head", WorkspaceFingerprint: "dirty-digest", TrackedPaths: []string{"example.go"}}
+			backend := &completedExecutionWorkspace{
+				retainedExecutionWorkspace: retainedExecutionWorkspace{
+					fakeWorkspaceBackend: &fakeWorkspaceBackend{info: info, recoveryStates: []workspace.RecoveryState{dirty}},
+				},
+				finalizationErr: &workspace.SourceFinalizationIncomplete{Status: test.status},
+			}
+			message := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
+			execution := &retryStepExecution{finalizingTestExecution: &finalizingTestExecution{}}
+			runCtx, cancelRun := context.WithCancel(t.Context())
+			defer cancelRun()
+			agent := &completedTurnBackend{
+				fakeCodexClient: fakeCodexClient{
+					updates: []AgentUpdate{{Type: AgentUpdateMessageDelta, Delta: message}, {Type: AgentUpdateTurnCompleted, Status: "completed"}},
+					result:  AgentTurnResult{ThreadID: "impl-thread", SessionID: "impl-session", TurnID: "turn-1"},
+				},
+				verifyErr: test.verifyErr,
+			}
+			var observedBeforeFresh *tracker.NativeRecoveryDecision
+			agent.beforeTurn = func(request AgentTurnRequest) {
+				if agent.calls == 0 {
+					return
+				}
+				if execution.runtime.Recovery != nil {
+					copyDecision := *execution.runtime.Recovery
+					observedBeforeFresh = &copyDecision
+				}
+				if !agentResumeEmpty(request.Resume) {
+					t.Fatalf("fresh correction turn kept unsupported resume = %+v", request.Resume)
+				}
+			}
+			agent.afterTurn = func() {
+				if agent.calls == 1 {
+					if test.cancelCtx {
+						cancelRun()
+					}
+					return
+				}
+				if agent.request.Workspace != info.Path || agent.request.ReadOnly || !strings.Contains(agent.request.Prompt, test.wantPrompt) {
+					t.Fatalf("correction turn did not target workspace with finalization prompt: workspace=%q read-only=%t prompt=%q", agent.request.Workspace, agent.request.ReadOnly, agent.request.Prompt)
+				}
+				if test.keepStuck {
+					return
+				}
+				backend.finalizationErr = nil
+				backend.onFinalize = func() {
+					backend.recoveryStates[0] = workspace.RecoveryState{HeadSHA: "finalized-head", WorkspaceFingerprint: "clean-digest"}
+				}
+			}
+			r, err := NewRunner(Dependencies{
+				ProcessSource: emptyProcessSource,
+				Workflow:      config.Workflow{Config: config.Config{}, Prompt: "Complete the native issue"},
+				Workspace:     backend,
+				AgentBackend:  agent,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := r.Run(runCtx, RunRequest{Execution: execution, Issue: connector.Issue{ID: "native", Identifier: "native#1", State: "Rework"}, Mode: RunModeImplement})
+			if test.wantErr != nil {
+				if !errors.Is(err, test.wantErr) || execution.published || agent.calls != 1 {
+					t.Fatalf("fatal or cancelled verify error did not abort before correction turn: error=%v want=%v published=%t turns=%d", err, test.wantErr, execution.published, agent.calls)
+				}
+				if execution.runtime.Recovery != nil && strings.HasPrefix(execution.runtime.Recovery.Reason, "resume_unavailable") {
+					t.Fatalf("aborted verify error recorded unexpected resume fallback recovery decision = %+v", execution.runtime.Recovery)
+				}
+				return
+			}
+			if observedBeforeFresh == nil || observedBeforeFresh.Action != "fresh_checkout" {
+				t.Fatalf("recovery decision observed before fresh turn = %+v, want action=%q", observedBeforeFresh, "fresh_checkout")
+			}
+			if !strings.HasPrefix(observedBeforeFresh.Reason, "resume_unavailable: ") || !strings.Contains(observedBeforeFresh.Reason, test.wantReasonContains) {
+				t.Fatalf("recovery reason observed before fresh turn = %q, want prefix %q containing %q", observedBeforeFresh.Reason, "resume_unavailable: ", test.wantReasonContains)
+			}
+			if len(observedBeforeFresh.Reason) > maxResumeUnavailableReasonBytes || strings.HasSuffix(observedBeforeFresh.Reason, "...") != test.wantTruncated {
+				t.Fatalf("recovery reason observed before fresh turn = %q (len=%d), want len <= %d and truncated=%t", observedBeforeFresh.Reason, len(observedBeforeFresh.Reason), maxResumeUnavailableReasonBytes, test.wantTruncated)
+			}
+			if test.wantRecovery {
+				if !errors.Is(err, ErrNativeRecoveryRequired) || execution.published || agent.calls != 2 || backend.finalizationCalls != 2 {
+					t.Fatalf("stuck incomplete source did not stop after unchanged correction turn: error=%v published=%t turns=%d finalizations=%d", err, execution.published, agent.calls, backend.finalizationCalls)
+				}
+				return
+			}
+			if err != nil || result.FinalState != FinalStateCompleted || !execution.published || agent.calls != 2 || backend.finalizationCalls != 2 {
+				t.Fatalf("run did not recover incomplete source with fresh turn: error=%v state=%s published=%t turns=%d finalizations=%d", err, result.FinalState, execution.published, agent.calls, backend.finalizationCalls)
+			}
+		})
+	}
+}
+
 func (b *completedTurnBackend) VerifyResume(ctx context.Context, req AgentProcessRequest, resume AgentResume) error {
 	if b.verifyErr != nil {
 		return b.verifyErr
@@ -655,6 +772,9 @@ func (b *completedTurnBackend) VerifyResume(ctx context.Context, req AgentProces
 }
 
 func (b *completedTurnBackend) RunTurn(ctx context.Context, request AgentTurnRequest, update AgentUpdateHandler) (AgentTurnResult, error) {
+	if b.beforeTurn != nil && !strings.HasPrefix(request.Prompt, progresscheck.FailureInstructions) {
+		b.beforeTurn(request)
+	}
 	result, err := b.fakeCodexClient.RunTurn(ctx, request, update)
 	if !strings.HasPrefix(request.Prompt, progresscheck.FailureInstructions) {
 		b.afterTurn()
@@ -1042,14 +1162,9 @@ func TestArtifactsSealAfterAvailabilityCancellation(t *testing.T) {
 
 type deadlineRoundExecution struct {
 	finalizingTestExecution
-	validations          int
-	timeouts             []*sessiontimeout.Error
-	verdicts             []progresscheck.RoundInput
-	publicationAttempts  []string
-	failFirstPublication bool
-	loseFinalReply       bool
-	loseFence            bool
-	fenceChecks          int
+	validations int
+	timeouts    []*sessiontimeout.Error
+	verdicts    []progresscheck.RoundInput
 }
 
 func (e *deadlineRoundExecution) Validate(ctx context.Context) error {
@@ -1070,10 +1185,6 @@ func (*deadlineRoundExecution) PhaseReceipts(context.Context, string) (*tracker.
 }
 
 func (e *deadlineRoundExecution) VerifyPhaseAuthority(ctx context.Context) error {
-	e.fenceChecks++
-	if e.loseFence && e.fenceChecks > 1 {
-		return ErrExecutionAuthorityUnavailable
-	}
 	return e.Validate(ctx)
 }
 
@@ -1086,19 +1197,12 @@ func (*deadlineRoundExecution) LatestRoundVerdict(context.Context) (*progressche
 }
 
 func (e *deadlineRoundExecution) RecordRoundVerdict(_ context.Context, verdict progresscheck.RoundInput) error {
-	e.publicationAttempts = append(e.publicationAttempts, verdict.RoundID)
-	if e.failFirstPublication && len(e.publicationAttempts) == 1 {
-		return errors.New("verdict publication unavailable")
-	}
 	for _, recorded := range e.verdicts {
 		if recorded.RoundID == verdict.RoundID {
 			return nil
 		}
 	}
 	e.verdicts = append(e.verdicts, verdict)
-	if e.loseFinalReply && len(e.verdicts) == 2 {
-		return errors.New("ordinary round verdict response lost")
-	}
 	return nil
 }
 
@@ -1135,15 +1239,11 @@ func (b *deadlineRoundBackend) RunTurn(ctx context.Context, req AgentTurnRequest
 }
 
 type deadlineRoundScenario struct {
-	expireSession  bool
-	memoryCeiling  bool
-	humanAction    string
-	judgeBlocked   bool
-	judgeTempDir   string
-	judgeFailure   error
-	loseFence      bool
-	loseFinalReply bool
-	answer         string
+	expireSession bool
+	memoryCeiling bool
+	humanAction   string
+	judgeBlocked  bool
+	answer        string
 }
 
 func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
@@ -1152,7 +1252,7 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 	info := workspace.Info{Path: t.TempDir(), Branch: "example-phase"}
 	source := &deadlineRoundWorkspace{completedExecutionWorkspace: completedExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: info, recoveryStates: []workspace.RecoveryState{{HeadSHA: strings.Repeat("c", 40), WorkspaceFingerprint: "completed-digest"}}}}}}
 	sessions := &fakeSessionStore{sessionID: 42}
-	execution := &deadlineRoundExecution{failFirstPublication: scenario.judgeFailure != nil, loseFence: scenario.loseFence, loseFinalReply: scenario.loseFinalReply}
+	execution := &deadlineRoundExecution{}
 	if scenario.answer != "" {
 		execution.recovery.Discussion = []tracker.NativeComment{
 			{Actor: tracker.Actor{Kind: "human", PrincipalID: "operator"}, Body: scenario.answer},
@@ -1180,18 +1280,6 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 				lastValidation = execution.validations
 			}
 			judgeScratch = req.Workspace
-			if impl == 1 && scenario.judgeFailure != nil {
-				canonical, err := filepath.EvalSymlinks(req.Workspace)
-				if err != nil || canonical != req.Workspace || req.Workspace == info.Path || !req.ReadOnly || req.SupplementalTools || !agentResumeEmpty(req.Resume) {
-					t.Errorf("judge workspace or tool isolation invalid: workspace=%q canonical=%q error=%v", req.Workspace, canonical, err)
-				}
-				if len(execution.verdicts) != 0 || source.checkouts != 1 || execution.finish != "" || sessions.finishCalls != 0 {
-					t.Fatal("judge failure changed the execution or recorded a verdict")
-				}
-				if judgments == 1 {
-					return AgentTurnResult{}, scenario.judgeFailure
-				}
-			}
 			if scenario.humanAction != "" {
 				return AgentTurnResult{}, update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"action":"human_action","reason":"The requirements conflict.","human_action":"Which requirement should take precedence?"}`})
 			}
@@ -1234,9 +1322,6 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 		}
 		return AgentTurnResult{ThreadID: resume.ThreadID, SessionID: resume.SessionID}, update(AgentUpdate{Type: AgentUpdateTurnCompleted, ThreadID: resume.ThreadID, TurnID: "round-2", Status: "completed"})
 	}}
-	if scenario.judgeTempDir != "" {
-		t.Setenv("TMPDIR", scenario.judgeTempDir)
-	}
 	agentConfig := config.Agent{MaxTurns: 1, MaxTurnDurationMS: int(deadline / time.Millisecond)}
 	r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Store: sessions, Workspace: source, AgentBackend: agent, Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 		Workflow: config.Workflow{Config: config.Config{Agent: agentConfig}, Prompt: "Complete the native issue"},
@@ -1284,12 +1369,6 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 		}
 		return
 	}
-	if scenario.loseFence {
-		if !errors.Is(err, ErrExecutionAuthorityUnavailable) || impl != 1 || judgments != 1 || len(execution.verdicts) != 0 || source.finalizationCalls != 0 {
-			t.Fatalf("lost fence allowed new work: error=%v source turns=%d judgments=%d verdicts=%d finalizations=%d", err, impl, judgments, len(execution.verdicts), source.finalizationCalls)
-		}
-		return
-	}
 	if err != nil {
 		t.Fatalf("implement round returned a terminal completion: %v", err)
 	}
@@ -1298,17 +1377,6 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 	}
 	if len(execution.verdicts) == 0 || !timeoutRecordedBeforeJudge {
 		t.Fatalf("missing typed deadline before judgment (judge scratch %q): diagnostics=%+v verdicts=%+v", judgeScratch, execution.timeouts, execution.verdicts)
-	}
-	if scenario.judgeFailure != nil {
-		if judgments != 3 || len(execution.verdicts) != 2 || len(execution.publicationAttempts) != 3 || execution.publicationAttempts[0] != execution.publicationAttempts[1] {
-			t.Fatalf("judgments=%d recorded=%d publication attempts=%v", judgments, len(execution.verdicts), execution.publicationAttempts)
-		}
-		if got := logs.String(); !strings.Contains(got, "worker_round_judge_instance_failure") || !strings.Contains(got, "turn_deadline") || !strings.Contains(got, "thread/start") || !strings.Contains(got, "verdict publication unavailable") {
-			t.Fatalf("missing judge failure or original timeout diagnostics: %s", got)
-		}
-	}
-	if scenario.loseFinalReply && (judgments != 2 || len(execution.verdicts) != 2 || len(execution.publicationAttempts) != 3 || execution.publicationAttempts[1] != execution.publicationAttempts[2]) {
-		t.Fatalf("lost reply duplicated a verdict: judgments=%d recorded=%d publication attempts=%v", judgments, len(execution.verdicts), execution.publicationAttempts)
 	}
 	verdict := execution.verdicts[0]
 	if verdict.Phase != "implement" || verdict.ProviderTimeout == nil || verdict.ProviderTimeout.Kind != sessiontimeout.TurnDeadline || verdict.ProviderTimeout.Limit != deadline {
@@ -1332,31 +1400,6 @@ func TestRoundJudgeReadsOperatorAnswer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		runNativeDeadlineRounds(t, deadlineRoundScenario{answer: "Use the approved completed-row wording: complete."})
 	})
-}
-
-func TestRoundJudgeThreadStartFailureRetainsTimeoutAndRetriesInPlace(t *testing.T) {
-	root := t.TempDir()
-	target := filepath.Join(root, "owned")
-	if err := os.Mkdir(target, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	alias := filepath.Join(root, "alias")
-	if err := os.Symlink(target, alias); err != nil {
-		t.Fatal(err)
-	}
-	failure := errors.New("thread/start: failed to load AGENTS.md instructions for environment local: operation not permitted")
-	for _, test := range []struct {
-		name     string
-		scenario deadlineRoundScenario
-	}{
-		{"launch and publication failure", deadlineRoundScenario{judgeTempDir: alias, judgeFailure: failure}},
-		{"fence lost during backoff", deadlineRoundScenario{judgeTempDir: alias, judgeFailure: failure, loseFence: true}},
-		{"ordinary verdict reply lost", deadlineRoundScenario{loseFinalReply: true}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) { runNativeDeadlineRounds(t, test.scenario) })
-		})
-	}
 }
 
 type nonResumableDiffAgent struct{}

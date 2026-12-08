@@ -284,7 +284,7 @@ func TestLocalGitLandChangeViaGitHub(t *testing.T) {
 		{name: "external secondary quota 429", method: "merge", external: true, failureMethod: "GET", status: 429, message: "secondary rate limit", rate: true, retryAfter: "120"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if test.gitReadFailure == "" && !test.baseMovesDuringRead && !test.publicationLostReply && test.publicationReadFault == "" && test.releaseRace != "during" && !test.releaseVerifyFailure {
+			if test.gitReadFailure == "" && !test.baseMovesDuringRead && !test.publicationLostReply && test.publicationReadFault == "" && test.releaseRace != "during" && !test.releaseVerifyFailure && test.pausedValidation != "bootstrap" {
 				t.Parallel()
 			}
 			fixture := newLandingFixture(t)

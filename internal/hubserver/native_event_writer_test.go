@@ -336,7 +336,7 @@ func TestNativeEventWriterPersistsContentOutsideTransactions(t *testing.T) {
 						t.Fatalf("unpublished content=%d: %v", pending, publicationErr)
 					}
 					for index, row := range history {
-						value, err := eventstore.NewContent(f.service.runDetailStore()).Event(t.Context(), row)
+						value, err := eventstore.NewContent(f.service.RunDetailStore()).Event(t.Context(), row)
 						if err != nil {
 							t.Fatal(err)
 						}

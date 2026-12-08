@@ -82,6 +82,38 @@ func (r releaseRow) Scan(_ ...any) error {
 	return nil
 }
 
+func (f *Session) HasAttemptForLease(ctx context.Context, leaseID string) (bool, error) {
+	reader, ok := f.Writer.(leasestore.StartRefusalReader)
+	if !ok {
+		return false, corestore.ErrNotFound
+	}
+	return reader.HasAttemptForLease(ctx, leaseID)
+}
+
+func (f *Session) LeaseStartRefusal(ctx context.Context, leaseID string) (leasestore.StartRefusalReceipt, error) {
+	reader, ok := f.Writer.(leasestore.StartRefusalReader)
+	if !ok {
+		return leasestore.StartRefusalReceipt{}, corestore.ErrNotFound
+	}
+	return reader.LeaseStartRefusal(ctx, leaseID)
+}
+
+func (f *Session) ListWorkItemStartRefusals(ctx context.Context, project tracker.ProjectID, issueID int64, limit int) ([]leasestore.StartRefusalReceipt, error) {
+	reader, ok := f.Writer.(leasestore.StartRefusalReader)
+	if !ok {
+		return nil, nil
+	}
+	return reader.ListWorkItemStartRefusals(ctx, project, issueID, limit)
+}
+
+func (f *Session) RecordLeaseStartRefusal(ctx context.Context, receipt leasestore.StartRefusalReceipt) (leasestore.StartRefusalReceipt, bool, error) {
+	writer, ok := f.Writer.(leasestore.StartRefusalWriter)
+	if !ok {
+		return leasestore.StartRefusalReceipt{}, false, corestore.ErrNotFound
+	}
+	return writer.RecordLeaseStartRefusal(ctx, receipt)
+}
+
 func (f *Session) ConversationByExecutionLease(ctx context.Context, leaseID string) (conversationstore.Conversation, error) {
 	record, err := f.Writer.ConversationByExecutionLease(ctx, leaseID)
 	if err != nil {

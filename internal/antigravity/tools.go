@@ -51,7 +51,15 @@ func (b *AgentBackend) RunTurnWithTools(ctx context.Context, req runner.AgentTur
 		if json.Unmarshal(content, &object) != nil || object == nil {
 			content, callErr = json.Marshal(map[string]string{"content": response.Content})
 		}
-		return operatortool.Result{Content: content}, callErr
+		var images []operatortool.ImageContent
+		if response.ImageURL != "" {
+			image, imageErr := operatortool.ParseDataImageURL(response.ImageURL)
+			if imageErr != nil {
+				return operatortool.Result{}, &operatortool.RequestError{Code: "worker_tool_refused", Message: imageErr.Error()}
+			}
+			images = []operatortool.ImageContent{image}
+		}
+		return operatortool.Result{Content: content, Images: images}, callErr
 	})
 	if err != nil {
 		return result, err

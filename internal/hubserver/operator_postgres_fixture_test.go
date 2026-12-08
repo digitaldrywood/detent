@@ -18,8 +18,12 @@ import (
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
@@ -179,4 +183,96 @@ func newOperatorKeyFixture(t *testing.T, deployment, role string) (operatorKeyFi
 		t.Fatal(err)
 	}
 	return operatorKeyFixture{operatorSecurityFixture: f, user: user, browser: browser}, ctx
+}
+
+func historyTestJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	return hubtest.HistoryJSON(t, value)
+}
+
+func analyticsTestScope(t *testing.T, f nativeFixture) hubscope.NativeScope {
+	t.Helper()
+	credential, status, err := f.service.authenticateTenantAPIHash(t.Context(), f.project.OrganizationID, apikey.HashToken(f.token), "", "")
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("analytics scope status=%d error=%v", status, err)
+	}
+	return hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}
+}
+
+func prepareAnalyticsTestWorkItem(t *testing.T, service *Service, organization tracker.OrganizationID, project tracker.ProjectID, id string, number int, title, state string, at time.Time) (tracker.NativeIssue, func(tenantstore.Writer) error, func(tenantstore.Writer) error) {
+	t.Helper()
+	return hubtest.PrepareAnalyticsWorkItem(t, service.RunDetailStore(), organization, project, id, number, title, nativeContractTestBody, state, at)
+}
+
+func seedAnalyticsTestWorkItem(t *testing.T, service *Service, organization tracker.OrganizationID, project tracker.ProjectID, id string, number int, title, state string, at time.Time) tracker.NativeIssue {
+	t.Helper()
+	return hubtest.SeedAnalyticsWorkItem(t, service.config.TenantRepository, service.RunDetailStore(), organization, project, id, number, title, nativeContractTestBody, state, at)
+}
+
+func seedAnalyticsTestChange(t *testing.T, service *Service, scope hubscope.NativeScope, item tracker.NativeWorkItemID, id string, at time.Time, landing *tracker.ChangeLanding) (tracker.ChangeRequest, tracker.ChangeVersion) {
+	t.Helper()
+	return hubtest.SeedAnalyticsChange(t, service.config.TenantRepository, service.RunDetailStore(), scope.Organization, scope.Project, item, id, at, landing)
+}
+
+func seedAnalyticsTestAttempt(t *testing.T, db *sql.DB, service *Service, scope hubscope.NativeScope, item tracker.NativeWorkItemID, id, status string, started, recorded time.Time, data tracker.NativeRunData, malformedPhases ...bool) eventstore.Event {
+	t.Helper()
+	return hubtest.SeedAnalyticsAttempt(t, db, service.config.TenantRepository, service.RunDetailStore(), scope.Organization, scope.Project, item, id, status, started, recorded, data, malformedPhases...)
+}
+
+func appendAnalyticsTestEvent(t *testing.T, service *Service, scope hubscope.NativeScope, item tracker.NativeWorkItemID, kind string, data tracker.CollaborationData, at time.Time) eventstore.Event {
+	t.Helper()
+	return hubtest.AppendAnalyticsEvent(t, service.config.TenantRepository, service.RunDetailStore(), scope.Organization, scope.Project, item, kind, data, at)
+}
+
+func transitionAnalyticsTestWorkItem(t *testing.T, service *Service, scope hubscope.NativeScope, item tracker.NativeWorkItemID, target string, at time.Time) {
+	t.Helper()
+	hubtest.TransitionAnalyticsWorkItem(t, service.config.TenantRepository, service.RunDetailStore(), scope.Organization, scope.Project, item, target, at)
+}
+
+func replaceAnalyticsTestIssueBody(t *testing.T, service *Service, scope hubscope.NativeScope, item tracker.NativeWorkItemID, body string) {
+	t.Helper()
+	var row corestore.WorkItem
+	var version eventstore.CollaborationVersion
+	if err := service.config.TenantRepository.ReadTenant(t.Context(), scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		row, err = r.WorkItem(t.Context(), scope.Project, item)
+		if err != nil {
+			return err
+		}
+		version, err = r.CollaborationVersion(t.Context(), string(item), row.Revision)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	issue, err := service.HydrateCanonicalWorkItemRecord(t.Context(), row, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue.Body = body
+	issue.Revision++
+	issue.UpdatedAt = service.config.Clock().UTC().Truncate(time.Microsecond)
+	fields, err := service.PrepareWorkItemFields(t.Context(), scope.Organization, hubrecords.WorkItemRecordPlan{Issue: issue})
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := eventstore.NewContent(service.RunDetailStore())
+	version, err = content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: item, RecordID: string(item), Revision: int64(issue.Revision)}, historyTestJSON(t, issue))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.LockWorkItemProject(t.Context(), scope.Project); err != nil {
+			return err
+		}
+		row.BodyObjectKey = &fields.Body
+		if _, err := w.UpdateWorkItem(t.Context(), row); err != nil {
+			return err
+		}
+		if _, err := w.CreateCollaborationVersion(t.Context(), version); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

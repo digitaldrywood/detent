@@ -58,6 +58,7 @@ type pullRequestNode struct {
 	ActivityAt                 *time.Time                          `json:"activityAt"`
 	HeadRefName                string                              `json:"headRefName"`
 	BaseRefName                string                              `json:"baseRefName"`
+	BaseRepository             string                              `json:"-"`
 	HeadSHA                    string                              `json:"headSHA"`
 	BaseSHA                    string                              `json:"baseRefOid"`
 	HydrationUnavailableReason string                              `json:"-"`
@@ -175,13 +176,16 @@ type restPullRequestFile struct {
 
 type restPullRequestMergeResponse struct {
 	SHA     string `json:"sha"`
-	Merged  bool   `json:"merged"`
+	Merged  *bool  `json:"merged"`
 	Message string `json:"message"`
 }
 
 type restHead struct {
-	Ref string `json:"ref"`
-	SHA string `json:"sha"`
+	Ref  string `json:"ref"`
+	SHA  string `json:"sha"`
+	Repo struct {
+		FullName string `json:"full_name"`
+	} `json:"repo"`
 }
 
 type restReview struct {
@@ -215,13 +219,6 @@ type checkRunOutput struct {
 	Title   string `json:"title"`
 	Summary string `json:"summary"`
 	Text    string `json:"text"`
-}
-
-type restCheckRunAnnotation struct {
-	Path            string `json:"path"`
-	AnnotationLevel string `json:"annotation_level"`
-	Message         string `json:"message"`
-	RawDetails      string `json:"raw_details"`
 }
 
 type restWorkflowRun struct {

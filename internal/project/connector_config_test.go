@@ -2,17 +2,14 @@ package project
 
 import (
 	"context"
-	"log/slog"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/coordination"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 )
 
@@ -79,75 +76,13 @@ func TestTrackerStateMapConvertsWorkflowMap(t *testing.T) {
 
 func TestWorkflowConfigWithGitHubTokenSupportsIntegrations(t *testing.T) {
 	t.Parallel()
-	for _, integration := range []string{"schedule ownership", "release"} {
-		t.Run(integration, func(t *testing.T) {
-			t.Parallel()
-			cfg := workflowconfig.Default()
-			cfg.Tracker.Kind = workflowconfig.TrackerHubNative
-			cfg.ScheduleOwnership.Enabled = integration == "schedule ownership"
-			cfg.Release.Enabled = integration == "release"
-			got := workflowConfigWithGitHubToken(cfg, "runtime-token")
-			if got.Tracker.APIKey != "runtime-token" {
-				t.Fatalf("Tracker.APIKey = %q, want runtime-token", got.Tracker.APIKey)
-			}
-		})
+	cfg := workflowconfig.Default()
+	cfg.Tracker.Kind = workflowconfig.TrackerHubNative
+	cfg.Release.Enabled = true
+	got := workflowConfigWithGitHubToken(cfg, "runtime-token")
+	if got.Tracker.APIKey != "runtime-token" {
+		t.Fatalf("Tracker.APIKey = %q, want runtime-token", got.Tracker.APIKey)
 	}
-}
-
-func TestBuildNativeScheduleOwnership(t *testing.T) {
-	t.Parallel()
-	for _, tt := range []struct {
-		name       string
-		enabled    bool
-		repository string
-		wantError  bool
-	}{
-		{name: "disabled"},
-		{name: "implicit tracker repository", enabled: true, wantError: true},
-		{name: "explicit coordination repository", enabled: true, repository: "example/coordination"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			cfg := workflowconfig.Default()
-			cfg.Tracker.Kind = workflowconfig.TrackerHubNative
-			cfg.Tracker.Repository = "example/project"
-			cfg.ScheduleOwnership.Enabled = tt.enabled
-			cfg.ScheduleOwnership.Key = "example/production"
-			cfg.ScheduleOwnership.Repository = tt.repository
-			deps := Dependencies{}
-			if tt.repository != "" {
-				deps.ScheduleStore = &constructorOnlyScheduleStore{t: t}
-			}
-			manager, _, ownership, err := buildScheduleOwnership(cfg, deps, slog.Default(), nil)
-			if tt.wantError {
-				if err == nil || !strings.Contains(err.Error(), "explicit schedule_ownership.repository") || manager != nil {
-					t.Fatalf("buildScheduleOwnership() = (%v, %v), want explicit repository error", manager, err)
-				}
-				return
-			}
-			if err != nil || (manager != nil) != tt.enabled {
-				t.Fatalf("buildScheduleOwnership() = (%v, %v), want manager enabled = %v", manager, err, tt.enabled)
-			}
-			if err := cfg.Validate(); err != nil {
-				t.Fatal(err)
-			}
-			if ownership != cfg.ScheduleOwnership {
-				t.Fatalf("startup ownership=%+v reload ownership=%+v", ownership, cfg.ScheduleOwnership)
-			}
-		})
-	}
-}
-
-type constructorOnlyScheduleStore struct{ t *testing.T }
-
-func (s *constructorOnlyScheduleStore) Get(context.Context, string) (coordination.Record, bool, error) {
-	s.t.Fatal("schedule ownership construction must not read the store")
-	return coordination.Record{}, false, nil
-}
-
-func (s *constructorOnlyScheduleStore) CompareAndSwap(context.Context, string, string, []byte) (coordination.Record, bool, error) {
-	s.t.Fatal("schedule ownership construction must not write the store")
-	return coordination.Record{}, false, nil
 }
 
 func TestWorkflowConfigWithProjectPathsResolvesArtifactWorkflowPaths(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -163,13 +164,13 @@ func verifyPostgresHumanWorkflow(t *testing.T, service *Service, admin *sql.DB, 
 		}); err != nil {
 			t.Fatal(err)
 		}
-		descriptor, err := eventstore.NewContent(service.runDetailStore()).ProjectPolicy(t.Context(), previous)
+		descriptor, err := eventstore.NewContent(service.RunDetailStore()).ProjectPolicy(t.Context(), previous)
 		if err != nil {
 			t.Fatal(err)
 		}
 		descriptor.Configuration = &policy.Configuration{Behavior: json.RawMessage(`{"BacklogAdmission":{"Sources":{"States":["Backlog"]},"TargetState":"Todo"},"Agent":{"StopRun":{"TargetState":"Needs input"}}}`), Prompt: "Follow the approved workflow"}
 		descriptor = descriptor.WithID()
-		approved, err := eventstore.NewContent(service.runDetailStore()).PrepareProjectPolicy(t.Context(), project.OrganizationID, descriptor)
+		approved, err := eventstore.NewContent(service.RunDetailStore()).PrepareProjectPolicy(t.Context(), project.OrganizationID, descriptor)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -239,11 +240,11 @@ func verifyPostgresHumanWorkflow(t *testing.T, service *Service, admin *sql.DB, 
 	if oldAttempt.WorkItemRevision != int64(issue.Revision) {
 		t.Fatal("succeeded attempt must cover the pre-command current revision")
 	}
-	dispatchCursor := service.notifications.dispatchCursor(dispatchNotificationKey(project.OrganizationID))
+	dispatchCursor := service.notifications.Cursor(claimapi.DispatchNotificationKey(project.OrganizationID))
 	request := transition(issue, "human-rework", "Rework")
 	response := performHubAPIRequest(t, service, http.MethodPost, workflow(issue), owner, request)
 	requireNativeStatus(t, response, http.StatusOK)
-	if service.notifications.dispatchCursor(dispatchNotificationKey(project.OrganizationID)) == dispatchCursor {
+	if service.notifications.Cursor(claimapi.DispatchNotificationKey(project.OrganizationID)) == dispatchCursor {
 		t.Fatal("human Rework did not wake dispatch waiters")
 	}
 	var changed tracker.NativeIssue
@@ -389,7 +390,7 @@ func verifyPostgresHumanWorkflow(t *testing.T, service *Service, admin *sql.DB, 
 				if err != nil {
 					return err
 				}
-				stored, err := eventstore.NewContent(service.runDetailStore()).Event(t.Context(), event)
+				stored, err := eventstore.NewContent(service.RunDetailStore()).Event(t.Context(), event)
 				if err != nil {
 					return err
 				}
@@ -479,7 +480,7 @@ func verifyPostgresHumanWorkflow(t *testing.T, service *Service, admin *sql.DB, 
 		if err != nil {
 			return err
 		}
-		stored, err := eventstore.NewContent(service.runDetailStore()).Event(t.Context(), event)
+		stored, err := eventstore.NewContent(service.RunDetailStore()).Event(t.Context(), event)
 		if err != nil {
 			return err
 		}
@@ -612,7 +613,7 @@ func verifyPostgresHumanTenantIsolation(t *testing.T, first *Service, admin *sql
 	}
 	now := cfg.Clock()
 	descriptor := configuredHumanWorkflowPolicy(hubTestPolicy(), humanWorkflowFixtureStates())
-	approved, err := eventstore.NewContent(first.runDetailStore()).PrepareProjectPolicy(t.Context(), organization, descriptor)
+	approved, err := eventstore.NewContent(first.RunDetailStore()).PrepareProjectPolicy(t.Context(), organization, descriptor)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -427,8 +427,13 @@ func (s *httpProtocolSession) dispatch(ctx context.Context, message request, fra
 		var params struct {
 			Name string `json:"name"`
 		}
-		if json.Unmarshal(message.Params, &params) == nil && params.Name == operatortool.WorkBulkExport {
-			responseLimit = 3*operatortool.WorkBulkExportMaxBytes + 64*1024
+		if json.Unmarshal(message.Params, &params) == nil {
+			switch params.Name {
+			case operatortool.WorkBulkExport:
+				responseLimit = 3*operatortool.WorkBulkExportMaxBytes + 64*1024
+			case operatortool.ReadAttachment:
+				responseLimit = MaxHTTPResponseBytes + operatortool.MaxImageResultBytes + 64*1024
+			}
 		}
 	}
 	responses, ok := s.router.register(key, responseLimit)

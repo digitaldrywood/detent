@@ -189,6 +189,10 @@ func (s *session) ReadMonthlyCosts(ctx context.Context, q billingstore.MonthlyCo
 	return billingrecords.ReadMonthlyCosts(ctx, s.transactionHandle(), q, s.leaseTime)
 }
 
+func (s *session) ReadSpriteCosts(ctx context.Context, q billingstore.MonthlyCostQuery) (billingstore.SpriteCostSnapshot, error) {
+	return billingrecords.ReadSpriteCosts(ctx, s.transactionHandle(), q)
+}
+
 func (s *session) BillingCreditAccount(ctx context.Context, mode string) (billingstore.CreditAccount, error) {
 	return billingrecords.BillingCreditAccount(ctx, s.transactionHandle(), s.readOnly, mode)
 }

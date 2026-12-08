@@ -3,24 +3,33 @@
 package workspace
 
 import (
+	"archive/zip"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/gotestreceipt"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/testenv"
+	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/hookproc"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
+	"github.com/digitaldrywood/detent/internal/workspace/reviewcommand"
 )
 
 func TestLocalGitCreateCreatesWorktreeBranchAndRunsAfterCreateHook(t *testing.T) {
@@ -318,26 +327,6 @@ func TestLocalGitCreateBasesNewBranchOnFetchedRemoteDefault(t *testing.T) {
 				}
 				if got := strings.TrimSpace(runGit(t, source, "rev-parse", branch)); got != oldHead {
 					t.Fatalf("authoritative branch = %s, want %s", got, oldHead)
-				}
-				quarantines, err := filepath.Glob(filepath.Join(backend.root, ".detent", "quarantine", "*"))
-				if err != nil || len(quarantines) != 1 {
-					t.Fatalf("quarantines = %v, %v", quarantines, err)
-				}
-				if got := strings.TrimSpace(runGit(t, quarantines[0], "rev-parse", "HEAD")); got != oldHead {
-					t.Fatalf("quarantined head = %s, want %s", got, oldHead)
-				}
-				if name == "Change version" {
-					if got := readFile(t, filepath.Join(quarantines[0], "version.txt")); got != "selected version\n" {
-						t.Fatalf("version source = %q", got)
-					}
-				}
-				if name == "bound checkpoint" {
-					if got := readFile(t, filepath.Join(quarantines[0], "retained.txt")); got != "keep\n" {
-						t.Fatalf("checkpoint source = %q", got)
-					}
-					if got := runGit(t, quarantines[0], "status", "--porcelain"); got != "?? retained.txt\n" {
-						t.Fatalf("checkpoint status = %q", got)
-					}
 				}
 				return
 			}
@@ -884,7 +873,7 @@ func TestLocalGitCreateReusesExistingWorktreeWithoutAfterCreate(t *testing.T) {
 
 	for _, name := range []string{"existing", "native canonical", "legacy unpublished", "legacy recorded", "legacy wrong item", "legacy wrong branch", "legacy foreign source"} {
 		t.Run(name, func(t *testing.T) {
-			source := initSourceRepo(t)
+			source := gitfixture.SourceRepo(t)
 			root := filepath.Join(t.TempDir(), "workspaces")
 			tracePath := filepath.Join(t.TempDir(), "after-create.trace")
 			backend, err := NewLocalGit(LocalGitOptions{Root: root, SourceRoot: source, AutoBranch: true, Hooks: Hooks{
@@ -1092,24 +1081,8 @@ func TestLocalGitCreateQuarantinesDirtyDetachedWorktree(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(second.Path, "local-progress.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("local progress exists in fresh workspace, stat error = %v", err)
 	}
-
-	quarantineDir := filepath.Join(root, ".detent", "quarantine")
-	entries, err := os.ReadDir(quarantineDir)
-	if err != nil {
-		t.Fatalf("read quarantine dir: %v", err)
-	}
-	if len(entries) != 1 {
-		t.Fatalf("quarantine entries = %d, want 1", len(entries))
-	}
-	quarantinedPath := filepath.Join(quarantineDir, entries[0].Name())
-	if got := readFile(t, filepath.Join(quarantinedPath, "local-progress.txt")); got != "keep\n" {
-		t.Fatalf("quarantined local-progress.txt = %q, want keep", got)
-	}
-	if got := strings.TrimSpace(runGit(t, quarantinedPath, "branch", "--show-current")); got != "" {
-		t.Fatalf("quarantined worktree branch = %q, want detached HEAD", got)
-	}
-	if got := logs.String(); !strings.Contains(got, "quarantined stale workspace") || !strings.Contains(got, quarantinedPath) {
-		t.Fatalf("logs = %q, want quarantine report for %s", got, quarantinedPath)
+	if got := logs.String(); !strings.Contains(got, "removed stale workspace") {
+		t.Fatalf("logs = %q, want removed stale workspace", got)
 	}
 }
 
@@ -1161,24 +1134,8 @@ func TestLocalGitCreateQuarantinesCleanDetachedUnreferencedCommit(t *testing.T) 
 	if _, err := os.Stat(filepath.Join(second.Path, "local-commit.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("local commit file exists in fresh workspace, stat error = %v", err)
 	}
-
-	quarantineDir := filepath.Join(root, ".detent", "quarantine")
-	entries, err := os.ReadDir(quarantineDir)
-	if err != nil {
-		t.Fatalf("read quarantine dir: %v", err)
-	}
-	if len(entries) != 1 {
-		t.Fatalf("quarantine entries = %d, want 1", len(entries))
-	}
-	quarantinedPath := filepath.Join(quarantineDir, entries[0].Name())
-	if got := readFile(t, filepath.Join(quarantinedPath, "local-commit.txt")); got != "keep\n" {
-		t.Fatalf("quarantined local-commit.txt = %q, want keep", got)
-	}
-	if got := strings.TrimSpace(runGit(t, quarantinedPath, "branch", "--show-current")); got != "" {
-		t.Fatalf("quarantined worktree branch = %q, want detached HEAD", got)
-	}
-	if got := logs.String(); !strings.Contains(got, "quarantined stale workspace") || !strings.Contains(got, quarantinedPath) {
-		t.Fatalf("logs = %q, want quarantine report for %s", got, quarantinedPath)
+	if got := logs.String(); !strings.Contains(got, "removed stale workspace") {
+		t.Fatalf("logs = %q, want removed stale workspace", got)
 	}
 }
 
@@ -1188,43 +1145,6 @@ func TestLocalGitCreateRepairsWorkspacePreparationFailures(t *testing.T) {
 		name string
 		run  func(*testing.T)
 	}{
-		{
-			name: "quarantine releases canonical admin name",
-			run: func(t *testing.T) {
-				source := initSourceRepo(t)
-				root := filepath.Join(t.TempDir(), "workspaces")
-				backend, err := NewLocalGit(LocalGitOptions{Root: root, SourceRoot: source, AutoBranch: true})
-				if err != nil {
-					t.Fatalf("NewLocalGit() error = %v", err)
-				}
-
-				issue := Issue{Identifier: "DD-ADMIN-NAME"}
-				first, err := backend.Create(t.Context(), issue)
-				if err != nil {
-					t.Fatalf("first Create() error = %v", err)
-				}
-				runGit(t, first.Path, "switch", "--detach", "HEAD")
-				if err := os.WriteFile(filepath.Join(first.Path, "local-progress.txt"), []byte("keep\n"), 0o600); err != nil {
-					t.Fatalf("write local progress: %v", err)
-				}
-
-				second, err := backend.Create(t.Context(), issue)
-				if err != nil {
-					t.Fatalf("second Create() error = %v", err)
-				}
-				entries, err := os.ReadDir(filepath.Join(root, ".detent", "quarantine"))
-				if err != nil || len(entries) != 1 {
-					t.Fatalf("quarantine entries = %d, error = %v, want one", len(entries), err)
-				}
-				quarantinedPath := filepath.Join(root, ".detent", "quarantine", entries[0].Name())
-				if got, want := filepath.Base(linkedWorktreeGitDir(t, second.Path)), filepath.Base(second.Path); got != want {
-					t.Fatalf("replacement admin name = %q, want %q", got, want)
-				}
-				if got, want := filepath.Base(linkedWorktreeGitDir(t, quarantinedPath)), filepath.Base(quarantinedPath); got != want {
-					t.Fatalf("quarantine admin name = %q, want %q", got, want)
-				}
-			},
-		},
 		{
 			name: "dangling gitdir retains unverifiable source",
 			run: func(t *testing.T) {
@@ -1450,16 +1370,6 @@ func TestLocalGitHookFailureSurfaces(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(root, "DD-FAIL")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("failed after_create workspace exists, stat error = %v", statErr)
 	}
-	quarantinedPath := singleQuarantinedWorkspace(t, root)
-	if got := readFile(t, filepath.Join(quarantinedPath, "README.md")); got != "source repo\n" {
-		t.Fatalf("quarantined README.md = %q, want source repo", got)
-	}
-	if got := strings.TrimSpace(runGit(t, quarantinedPath, "branch", "--show-current")); got != "" {
-		t.Fatalf("quarantined worktree branch = %q, want detached HEAD", got)
-	}
-	if got := runGit(t, source, "worktree", "list", "--porcelain"); !strings.Contains(got, quarantinedPath) {
-		t.Fatalf("git worktree list does not contain quarantined path:\n%s", got)
-	}
 
 	retryBackend, retryErr := NewLocalGit(LocalGitOptions{Root: root, SourceRoot: source, AutoBranch: true})
 	if retryErr != nil {
@@ -1481,7 +1391,6 @@ func TestLocalGitPreserveFailedWorkspaceReleasesBranch(t *testing.T) {
 		identifier string
 		ctx        func() context.Context
 		prepare    func(*testing.T, string, string)
-		wantStatus string
 	}{
 		{
 			name:       "canceled creation context",
@@ -1515,13 +1424,12 @@ func TestLocalGitPreserveFailedWorkspaceReleasesBranch(t *testing.T) {
 					t.Fatalf("git merge succeeded, want conflict:\n%s", output)
 				}
 			},
-			wantStatus: "UU README.md",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			source := initSourceRepo(t)
+			source := gitfixture.SourceRepo(t)
 			root := filepath.Join(t.TempDir(), "workspaces")
 			backend, err := NewLocalGit(LocalGitOptions{Root: root, SourceRoot: source, AutoBranch: true})
 			if err != nil {
@@ -1544,19 +1452,6 @@ func TestLocalGitPreserveFailedWorkspaceReleasesBranch(t *testing.T) {
 				t.Fatalf("failed workspace remains at original path, stat error = %v", statErr)
 			}
 
-			quarantinedPath := singleQuarantinedWorkspace(t, root)
-			if got := runGit(t, source, "worktree", "list", "--porcelain"); !strings.Contains(got, quarantinedPath) || strings.Contains(got, info.Path+"\n") {
-				t.Fatalf("git worktree list does not register only quarantined path:\n%s", got)
-			}
-			if got := strings.TrimSpace(runGit(t, quarantinedPath, "branch", "--show-current")); got != "" {
-				t.Fatalf("quarantined worktree branch = %q, want detached HEAD", got)
-			}
-			if tt.wantStatus != "" {
-				if got := runGit(t, quarantinedPath, "status", "--porcelain"); !strings.Contains(got, tt.wantStatus) {
-					t.Fatalf("quarantined worktree status = %q, want %q", got, tt.wantStatus)
-				}
-			}
-
 			retried, retryErr := backend.Create(context.Background(), Issue{Identifier: tt.identifier})
 			if retryErr != nil {
 				t.Fatalf("retry Create() error = %v", retryErr)
@@ -1565,43 +1460,6 @@ func TestLocalGitPreserveFailedWorkspaceReleasesBranch(t *testing.T) {
 				t.Fatal("retry Create() Created = false, want true")
 			}
 		})
-	}
-}
-
-func TestLocalGitPreserveFailedWorkspaceSurfacesBranchReleaseFailure(t *testing.T) {
-
-	source := initSourceRepo(t)
-	root := filepath.Join(t.TempDir(), "workspaces")
-	backend, err := NewLocalGit(LocalGitOptions{Root: root, SourceRoot: source, AutoBranch: true})
-	if err != nil {
-		t.Fatalf("NewLocalGit() error = %v", err)
-	}
-	info, err := backend.Create(context.Background(), Issue{Identifier: "DD-DETACH-FAILURE"})
-	if err != nil {
-		t.Fatalf("Create() error = %v", err)
-	}
-	installGitUpdateRefFailureWrapper(t)
-
-	cause := errors.New("synthetic workspace failure")
-	err = backend.preserveFailedWorkspace(context.Background(), info.Path, cause)
-	if !errors.Is(err, cause) {
-		t.Fatalf("preserveFailedWorkspace() error = %v, want cause", err)
-	}
-	for _, want := range []string{"workspace quarantined at", "failed to release its branch", "synthetic update-ref failure"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("preserveFailedWorkspace() error = %q, want %q", err, want)
-		}
-	}
-	if _, statErr := os.Stat(info.Path); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("failed workspace remains at original path, stat error = %v", statErr)
-	}
-
-	quarantinedPath := singleQuarantinedWorkspace(t, root)
-	if !strings.Contains(err.Error(), quarantinedPath) {
-		t.Fatalf("preserveFailedWorkspace() error = %q, want quarantine path %q", err, quarantinedPath)
-	}
-	if got := strings.TrimSpace(runGit(t, quarantinedPath, "branch", "--show-current")); got != info.Branch {
-		t.Fatalf("quarantined worktree branch = %q, want %q after release failure", got, info.Branch)
 	}
 }
 
@@ -1620,7 +1478,6 @@ func TestLocalGitCreateQuarantinesFailedCreationState(t *testing.T) {
 			identifier: "DD-PARTIAL-CREATE",
 			wantError: []string{
 				"synthetic worktree add failure",
-				"workspace quarantined at",
 			},
 		},
 		{
@@ -1630,7 +1487,6 @@ func TestLocalGitCreateQuarantinesFailedCreationState(t *testing.T) {
 			wantError: []string{
 				"workspace worktree invariant failed",
 				"registered with source: false",
-				"workspace quarantined at",
 			},
 			wantStandalone: true,
 		},
@@ -1638,7 +1494,7 @@ func TestLocalGitCreateQuarantinesFailedCreationState(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			source := initSourceRepo(t)
+			source := gitfixture.SourceRepo(t)
 			root := filepath.Join(t.TempDir(), "workspaces")
 			target := filepath.Join(root, tt.identifier)
 			tracePath := filepath.Join(t.TempDir(), "after-create.trace")
@@ -1679,22 +1535,8 @@ func TestLocalGitCreateQuarantinesFailedCreationState(t *testing.T) {
 			if _, statErr := os.Stat(tracePath); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("after_create hook ran, stat error = %v", statErr)
 			}
-			if _, statErr := os.Stat(target); !errors.Is(statErr, os.ErrNotExist) {
-				t.Fatalf("failed workspace remains at original path, stat error = %v", statErr)
-			}
-
-			quarantinedPath := singleQuarantinedWorkspace(t, root)
-			if got := readFile(t, filepath.Join(quarantinedPath, "forensics.txt")); got != tt.mode+"\n" {
-				t.Fatalf("quarantined forensics.txt = %q, want %q", got, tt.mode)
-			}
-			gitInfo, statErr := os.Stat(filepath.Join(quarantinedPath, ".git"))
-			switch {
-			case tt.wantStandalone && statErr != nil:
-				t.Fatalf("stat quarantined .git: %v", statErr)
-			case tt.wantStandalone && !gitInfo.IsDir():
-				t.Fatalf("quarantined .git mode = %v, want directory", gitInfo.Mode())
-			case !tt.wantStandalone && !errors.Is(statErr, os.ErrNotExist):
-				t.Fatalf("partial quarantine .git stat error = %v, want absent", statErr)
+			if _, statErr := os.Stat(target); statErr != nil {
+				t.Fatalf("unmanaged failed workspace path was unexpectedly deleted: %v", statErr)
 			}
 		})
 	}
@@ -1720,7 +1562,7 @@ func TestLocalGitCreateReleasesStaleBranchHolders(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			source := initSourceRepo(t)
+			source := gitfixture.SourceRepo(t)
 			root := filepath.Join(t.TempDir(), "workspaces")
 			backend, err := NewLocalGit(LocalGitOptions{Root: root, SourceRoot: source, AutoBranch: true})
 			if err != nil {
@@ -2035,7 +1877,7 @@ exit %d
 					policy := commitPolicy{Report: CommitReport{Identity: CommitIdentity{Name: "Runner", Email: "runner@example.test"}, Signing: "unsigned"}}
 					output, err = policy.Run(ctx, dir, env, "commit", "--allow-empty", "-m", "example")
 				} else if tt.withinLimit {
-					output, _, err = gitDiffArgsWithinLimit(ctx, dir, env, maxRetainedRemoteRefsBytes, args...)
+					output, _, err = gitDiffArgsWithinLimit(ctx, dir, env, 4<<20, args...)
 				} else {
 					output, err = runGitAtWithEnv(ctx, dir, env, args...)
 				}
@@ -2206,5 +2048,740 @@ chmod 500 "$TMPDIR"
 	}
 	if got != canonicalDir {
 		t.Fatalf("gitCommonDir() = %q, want %q", got, canonicalDir)
+	}
+}
+
+type hookDaemonFixture struct {
+	pidPath string
+	command string
+}
+
+func newHookDaemonFixture(t *testing.T) *hookDaemonFixture {
+	t.Helper()
+	dir := t.TempDir()
+	hold := filepath.Join(dir, "hold")
+	pidPath := filepath.Join(dir, "descendant.pid")
+	tmpPath := pidPath + ".tmp"
+	f := &hookDaemonFixture{
+		pidPath: pidPath,
+		command: "mkfifo " + shellQuote(hold) + " && { cat 0<>" + shellQuote(hold) + " & echo $! > " + shellQuote(tmpPath) + " && mv " + shellQuote(tmpPath) + " " + shellQuote(pidPath) + "; }",
+	}
+	t.Cleanup(func() {
+		data, err := os.ReadFile(f.pidPath)
+		if err != nil {
+			return
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil {
+			return
+		}
+		if process, err := os.FindProcess(pid); err == nil {
+			_ = process.Kill()
+			_ = process.Release()
+		}
+	})
+	return f
+}
+
+func (f *hookDaemonFixture) identity(t *testing.T) procgroup.Identity {
+	t.Helper()
+	waitForFile(t, f.pidPath, 10*time.Second)
+	pid, err := strconv.Atoi(strings.TrimSpace(readFile(t, f.pidPath)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = process.Release() }()
+	identity, err := procgroup.Inspect(&exec.Cmd{Process: process})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return identity
+}
+
+func (f *hookDaemonFixture) aliveAfterExit(t *testing.T) bool {
+	t.Helper()
+	waitForFile(t, f.pidPath, 10*time.Second)
+	pid, err := strconv.Atoi(strings.TrimSpace(readFile(t, f.pidPath)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = process.Release() }()
+	identity, err := procgroup.Inspect(&exec.Cmd{Process: process})
+	if err != nil {
+		return false
+	}
+	alive, err := procgroup.Alive(identity)
+	if err != nil {
+		return false
+	}
+	return alive
+}
+
+func registerHookDaemonScanner(t *testing.T, fixtures ...*hookDaemonFixture) {
+	t.Helper()
+	previous := hookproc.ReapProcessScanner
+	t.Cleanup(func() { hookproc.ReapProcessScanner = previous })
+	hookproc.ReapProcessScanner = func(context.Context, string) ([]int, error) {
+		var pids []int
+		for _, f := range fixtures {
+			data, err := os.ReadFile(f.pidPath)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+			if err != nil {
+				return nil, err
+			}
+			pids = append(pids, pid)
+		}
+		return pids, nil
+	}
+}
+
+func TestAbandonedAndRetainedWorktreeHookLifecycle(t *testing.T) {
+	for _, mode := range []string{
+		"stale empty directory",
+		"stale non-directory",
+		"missing workspace path",
+		"stale dirty worktree quarantine",
+		"stale clean worktree removal",
+		"retained worktree retry",
+		"cleanup after failed setup",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			daemon := newHookDaemonFixture(t)
+			sibling := newHookDaemonFixture(t)
+			registerHookDaemonScanner(t, daemon, sibling)
+
+			source := gitfixture.SourceRepo(t)
+			root := filepath.Join(t.TempDir(), "workspaces")
+			hook := daemon.command
+			if mode == "cleanup after failed setup" {
+				hook += `; git worktree lock "$PWD" && exit 19`
+			}
+			opts := LocalGitOptions{
+				Root:       root,
+				SourceRoot: source,
+				AutoBranch: true,
+				Hooks:      Hooks{AfterCreate: hook, Timeout: hookCompletionTimeout()},
+			}
+			backend, err := NewLocalGit(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			issue := Issue{Identifier: "EXAMPLE-1"}
+			info, err := backend.Create(ctx, issue)
+			switch mode {
+			case "cleanup after failed setup":
+				var failure *HookError
+				if !errors.As(err, &failure) || failure.ExitCode != 19 || !strings.Contains(err.Error(), "cleanup failed workspace") {
+					t.Fatalf("locked failed workspace = %v", err)
+				}
+				if daemon.aliveAfterExit(t) {
+					t.Fatal("daemon survived failed setup")
+				}
+				path := filepath.Join(root, "EXAMPLE-1")
+				runGit(t, source, "worktree", "unlock", path)
+				issue.Terminal = true
+				issue.LandedHeadSHA = strings.TrimSpace(runGit(t, path, "rev-parse", "HEAD"))
+				if _, err := backend.CleanupIssue(ctx, issue); err != nil {
+					t.Fatalf("cleanup after failed setup = %v", err)
+				}
+				opts.Hooks.AfterCreate = "echo ready > hook-ready"
+				reconfigured, err := ReconfigureBackend(backend, KindLocalGit, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fresh, err := reconfigured.Create(ctx, Issue{Identifier: "EXAMPLE-1"})
+				if err != nil {
+					t.Fatalf("retry after cleanup = %v", err)
+				}
+				if !fresh.Created || readFile(t, filepath.Join(fresh.Path, "hook-ready")) != "ready\n" {
+					t.Fatalf("retry did not recreate workspace: %+v", fresh)
+				}
+			case "retained worktree retry":
+				if err != nil {
+					t.Fatalf("create failed: %v", err)
+				}
+				id := daemon.identity(t)
+				if alive, err := procgroup.Alive(id); err != nil || !alive {
+					t.Fatalf("daemon not alive after create: alive=%t err=%v", alive, err)
+				}
+				retry, err := backend.Create(ctx, issue)
+				if err != nil {
+					t.Fatalf("retained retry create = %v", err)
+				}
+				if retry.Created {
+					t.Fatalf("retained retry recreated workspace: %+v", retry)
+				}
+				if alive, err := procgroup.Alive(id); err != nil || !alive {
+					t.Fatalf("retained retry stopped daemon: alive=%t err=%v", alive, err)
+				}
+				issue.Terminal = true
+				issue.LandedHeadSHA = strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+				if _, err := backend.CleanupIssue(ctx, issue); err != nil {
+					t.Fatalf("cleanup retained worktree = %v", err)
+				}
+				if alive, err := procgroup.Alive(id); err != nil || alive {
+					t.Fatalf("daemon survived terminal cleanup: alive=%t err=%v", alive, err)
+				}
+			default:
+				if err != nil {
+					t.Fatalf("create failed: %v", err)
+				}
+				id := daemon.identity(t)
+				if alive, err := procgroup.Alive(id); err != nil || !alive {
+					t.Fatalf("daemon not alive after create: alive=%t err=%v", alive, err)
+				}
+				opts.Hooks.AfterCreate = sibling.command
+				withSibling, err := ReconfigureBackend(backend, KindLocalGit, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				siblingIssue := Issue{Identifier: "EXAMPLE-2"}
+				siblingInfo, err := withSibling.Create(ctx, siblingIssue)
+				if err != nil {
+					t.Fatalf("create sibling failed: %v", err)
+				}
+				siblingID := sibling.identity(t)
+				if alive, err := procgroup.Alive(siblingID); err != nil || !alive {
+					t.Fatalf("sibling daemon not alive: alive=%t err=%v", alive, err)
+				}
+				siblingIssue.Terminal = true
+				siblingIssue.LandedHeadSHA = strings.TrimSpace(runGit(t, siblingInfo.Path, "rev-parse", "HEAD"))
+				t.Cleanup(func() {
+					if _, err := backend.CleanupIssue(context.Background(), siblingIssue); err != nil {
+						t.Errorf("cleanup sibling: %v", err)
+					}
+				})
+				shellDir := info.Path
+				if mode == "missing workspace path" || mode == "stale empty directory" || mode == "stale non-directory" {
+					shellDir = root
+				}
+				shell := exec.Command("sh", "-c", `read -r reply && test "$reply" = alive`)
+				shell.Dir = shellDir
+				shell.Env = []string{"PATH=/usr/bin:/bin"}
+				input, err := shell.StdinPipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := shell.Start(); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					_ = input.Close()
+					if shell.ProcessState == nil {
+						_ = shell.Wait()
+					}
+				})
+				switch mode {
+				case "stale empty directory":
+					if err := os.RemoveAll(info.Path); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.MkdirAll(info.Path, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				case "stale non-directory":
+					if err := os.RemoveAll(info.Path); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(info.Path, []byte("stale-file"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				case "missing workspace path":
+					if err := os.RemoveAll(info.Path); err != nil {
+						t.Fatal(err)
+					}
+				case "stale dirty worktree quarantine":
+					runGit(t, info.Path, "checkout", "-b", "stale-other")
+					if err := os.WriteFile(filepath.Join(info.Path, "evidence"), []byte("stale\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				case "stale clean worktree removal":
+					runGit(t, info.Path, "checkout", "-b", "stale-other")
+				}
+				opts.Hooks.AfterCreate = ""
+				next, err := ReconfigureBackend(backend, KindLocalGit, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				recreated, err := next.Create(ctx, issue)
+				if err != nil {
+					t.Fatalf("recreate workspace (%s) = %v", mode, err)
+				}
+				if !recreated.Created {
+					t.Fatalf("expected recreated workspace for %s: %+v", mode, recreated)
+				}
+				if alive, err := procgroup.Alive(id); err != nil || alive {
+					t.Fatalf("owned daemon survived %s: alive=%t err=%v", mode, alive, err)
+				}
+				if alive, err := procgroup.Alive(siblingID); err != nil || !alive {
+					t.Fatalf("sibling daemon stopped during %s: alive=%t err=%v", mode, alive, err)
+				}
+				_, writeErr := io.WriteString(input, "alive\n")
+				if err := errors.Join(writeErr, shell.Wait()); err != nil {
+					t.Fatalf("unrelated shell affected during %s: %v", mode, err)
+				}
+			}
+		})
+	}
+}
+
+func TestPrivateReworkValidationResolvesPinnedTarget(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			source := gitfixture.SourceRepo(t)
+			base := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+			runGit(t, source, "commit", "--allow-empty", "-m", "candidate")
+			head := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+			runGit(t, source, "update-ref", "refs/remotes/origin/integration", head)
+			if legacy {
+				runGit(t, source, "update-ref", worktreeReworkDefaultRef, base)
+				runGit(t, source, "update-ref", worktreeReworkBranchRef("integration"), base)
+			} else if err := recordWorktreeReworkBase(t.Context(), source, "", "integration", base); err != nil {
+				t.Fatal(err)
+			} else {
+				runGit(t, source, "update-ref", worktreeReworkBranchRef("other"), base)
+			}
+			issue := Issue{NativeRework: true, BaseRef: base, PullRequestHeadSHA: head}
+			checkout, err := reviewcommand.PreparePrivateSource(t.Context(), source, t.TempDir(), reviewcommand.SourceTarget{NativeRework: issue.NativeRework, BaseRef: issue.BaseRef, HeadSHA: issue.PullRequestHeadSHA})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Fields(runGit(t, checkout, "rev-parse", "--verify", "HEAD^{commit}")); len(got) != 1 || got[0] != head {
+				t.Fatalf("validation head = %q, want %s", got, head)
+			}
+			if got := strings.TrimSpace(runGit(t, checkout, "rev-parse", "--verify", "origin/integration^{commit}")); got != base {
+				t.Fatalf("validation target = %s, want pinned base %s", got, base)
+			}
+		})
+	}
+}
+
+func TestValidationUsesFreshManagedGoCache(t *testing.T) {
+	for _, inherited := range []bool{false, true} {
+		t.Run(fmt.Sprint("inherited=", inherited), func(t *testing.T) {
+			namespace := filepath.Join(t.TempDir(), "projects")
+			workerCache := filepath.Join(namespace, "current")
+			managed, err := toolcache.NewManaged(t.Context(), workerCache, filepath.Join(t.TempDir(), "owner"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(workerCache, "worker-entry"), []byte("worker cache"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			sibling := filepath.Join(namespace, "sibling")
+			if err := os.Mkdir(sibling, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			siblingArchive := filepath.Join(sibling, "archive")
+			if err := os.WriteFile(siblingArchive, []byte("sibling cache"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			hostFiles := t.TempDir()
+			identity := filepath.Join(hostFiles, "identity.json")
+			hostModules := filepath.Join(hostFiles, "modules")
+			if err := os.Mkdir(hostModules, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			hostModule := filepath.Join(hostModules, "host-only")
+			for _, path := range []string{identity, hostModule} {
+				if err := os.WriteFile(path, []byte("host-only fixture"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("GOMODCACHE", hostModules)
+			t.Setenv("GOTOOLCHAIN", "local")
+			t.Setenv("GOENV", "off")
+			t.Setenv("GOWORK", "off")
+			t.Setenv("GOSUMDB", "off")
+			t.Setenv("ANTHROPIC_API_KEY", "disposable-validation-fixture")
+			hostRuntime := ""
+			if runtime.GOOS == "linux" {
+				hostRuntime = filepath.Join(t.TempDir(), "service-state")
+				if err := os.WriteFile(hostRuntime, []byte("host service state"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv(toolcache.BuildCacheNamespaceEnvironment, namespace)
+			pinRoot, err := PrepareExecutionScratchRoot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+				defer cancel()
+				if err := CleanupScratchVolumes(cleanup, pinRoot); err != nil {
+					t.Error(err)
+				}
+			})
+			ownScratch := filepath.Join(pinRoot, "own")
+			peerScratch := filepath.Join(pinRoot, "peer")
+			for _, dir := range []string{ownScratch, peerScratch} {
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			peerPin := filepath.Join(peerScratch, "pin")
+			if err := os.WriteFile(peerPin, []byte("live sibling pin"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(toolcache.PinScratchRootEnvironment, pinRoot)
+			source := initSourceRepo(t)
+			writeValidationModuleProxy(t, source)
+			if err := os.WriteFile(filepath.Join(source, ".gitignore"), []byte(".git-validation.sock\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GOPROXY", "file://"+filepath.Join(source, "proxy"))
+			runCommand(t, source, "go", "mod", "download", "-modcacherw", "example.test/dependency")
+			runGit(t, source, "add", ".gitignore", "go.mod", "go.sum", "proxy")
+			runGit(t, source, "commit", "-m", "add module fixture")
+			t.Setenv("TMPDIR", ownScratch)
+			ctx := managed.WithContext(t.Context())
+			if inherited {
+				for name, value := range toolcache.ManagedEnvironment(ctx) {
+					t.Setenv(name, value)
+				}
+				t.Setenv(toolcache.PinScratchEnvironment, ownScratch)
+				if err := os.Symlink(string(filepath.Separator), filepath.Join(workerCache, "modules")); err != nil {
+					t.Fatal(err)
+				}
+				ctx = t.Context()
+			}
+			executable, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx = gotestreceipt.WithContext(ctx, gotestreceipt.Config{Store: &memoryGoTestReceipts{}, Wrapper: executable})
+			backend, err := NewLocalGit(LocalGitOptions{Root: t.TempDir(), SourceRoot: source, AutoBranch: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for index, project := range []string{"first", "second"} {
+				issue := Issue{ID: project, Identifier: project + "-1"}
+				info, err := backend.Create(ctx, issue)
+				if err != nil {
+					t.Fatal(err)
+				}
+				issue.PullRequestHeadSHA = strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+				hostDevice := ""
+				if runtime.GOOS == "darwin" {
+					hostDevice = strings.TrimSpace(runCommand(t, info.Path, "/usr/bin/stat", "-f", "%d", "."))
+				}
+				if runtime.GOOS == "linux" {
+					t.Chdir(info.Path)
+					listener, err := net.Listen("unix", ".git-validation.sock")
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = listener.Close() })
+					if _, err := os.Stat(filepath.Join(info.Path, ".git-validation.sock")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var script strings.Builder
+				helperDeadline := ""
+				if deadline, ok := t.Deadline(); ok {
+					helperDeadline = deadline.Add(-time.Until(deadline) / 5).Format(time.RFC3339Nano)
+				}
+				for _, fixture := range []struct{ name, value string }{
+					{"EXAMPLE_PROJECT", project},
+					{"EXAMPLE_HOST_RUNTIME", hostRuntime},
+					{"EXAMPLE_HOST_DEVICE", hostDevice},
+					{"EXAMPLE_SIBLING_CACHE_ARCHIVE", siblingArchive},
+					{"EXAMPLE_SIBLING_PIN", peerPin},
+					{"EXAMPLE_RUNNER_IDENTITY", identity},
+					{"EXAMPLE_HOST_MODULE", hostModule},
+					{"EXAMPLE_VALIDATION_PLATFORM", runtime.GOOS},
+					{"EXAMPLE_VALIDATION_BINARY", executable},
+					{"EXAMPLE_VALIDATION_DEADLINE", helperDeadline},
+					{"EXAMPLE_CACHE_PARENT", filepath.Dir(namespace)},
+					{"EXAMPLE_PIN_PARENT", filepath.Dir(pinRoot)},
+					{"EXAMPLE_EXECUTION_ROOT", pinRoot},
+					{"EXAMPLE_WORKER_TMP", ownScratch},
+				} {
+					fmt.Fprintf(&script, "%s=%s\n", fixture.name, shellQuote(fixture.value))
+				}
+				script.WriteString(`
+test "${ANTHROPIC_API_KEY+x}" != x || exit 87
+test -z "${DETENT_GO_TEST_RECEIPTS:-}" || exit 86
+test -z "${EXAMPLE_HOST_RUNTIME:-}" || test ! -e "$EXAMPLE_HOST_RUNTIME" || exit 72
+test ! -S .git-validation.sock || exit 71
+for protected in "$EXAMPLE_SIBLING_CACHE_ARCHIVE" "$EXAMPLE_SIBLING_PIN" "$EXAMPLE_RUNNER_IDENTITY" "$EXAMPLE_HOST_MODULE"; do
+	if /bin/sh -c 'cat "$1"' check "$protected" 2>/dev/null; then
+		exit 73
+	fi
+	if [ -e "$protected" ] && (printf replacement > "$protected") 2>/dev/null; then
+		exit 74
+	fi
+done
+if [ "$EXAMPLE_VALIDATION_PLATFORM" = darwin ]; then
+	checkout_device=$(/usr/bin/stat -f %d "$PWD") || exit 88
+	temp_device=$(/usr/bin/stat -f %d "$TMPDIR") || exit 88
+	if [ "$checkout_device" != "$temp_device" ] || [ "$temp_device" = "$EXAMPLE_HOST_DEVICE" ]; then
+		echo 'validation checkout and temporary files must share a private filesystem'
+		exit 88
+	fi
+	for parent in "$EXAMPLE_CACHE_PARENT" "$EXAMPLE_PIN_PARENT"; do
+		if mv "$parent" "$parent-moved" 2>/dev/null; then
+			mv "$parent-moved" "$parent"
+			exit 75
+		fi
+	done
+fi
+git rev-parse --verify HEAD >/dev/null || exit 77
+export GOPROXY="file://$PWD/proxy"
+go build -p=2 -mod=mod example.test/dependency || exit 78
+if [ "$EXAMPLE_PROJECT" = second ]; then
+	exported=$(go list -p=2 -mod=mod -export -f '{{.Export}}' example.test/dependency) || exit 89
+	case "$exported" in "$DETENT_GO_PIN_SCRATCH"/go-build-pins/*) ;; *) exit 90 ;; esac
+	printf 'packagefile example.test/dependency=%s\n' "$exported" > "$TMPDIR/export.importcfg"
+	printf 'package consumer\nimport _ "example.test/dependency"\n' > "$TMPDIR/consumer.go"
+	go tool compile -importcfg "$TMPDIR/export.importcfg" -o "$TMPDIR/consumer.o" "$TMPDIR/consumer.go" || exit 92
+	nested="$TMPDIR/interrupted-build"
+	mkdir -p "$nested/lib" || exit 94
+	printf 'module example.test/interrupted\n\ngo 1.26\n' > "$nested/go.mod"
+	printf 'package lib\nconst Value = 7\n' > "$nested/lib/lib.go"
+	printf 'package interrupted\nimport "example.test/interrupted/lib"\nconst Value = lib.Value\n' > "$nested/build.go"
+	cat > "$TMPDIR/interrupt-compiler" <<'INTERRUPT_COMPILER'
+#!/bin/sh
+case "$TOOLEXEC_IMPORTPATH:$1" in
+	example.test/interrupted:*/compile)
+		set -- "$DETENT_GO_PIN_SCRATCH"/go-build-pins/"$EXAMPLE_BUILD_GROUP-$EXAMPLE_BUILD_GROUP"-*
+		test "$#" -eq 1 && test -d "$1" || exit 95
+		find "$1" -type f -name '*-d' -size +0c | grep -q . || exit 95
+		printf '%s\n' "$1" > "$TMPDIR/abandoned-pin" || exit 95
+		kill -KILL "-$EXAMPLE_BUILD_GROUP"
+		exit 94 ;;
+esac
+exec "$@"
+INTERRUPT_COMPILER
+	chmod +x "$TMPDIR/interrupt-compiler" || exit 94
+	mkdir "$TMPDIR/helper-coverage" || exit 94
+	GOCOVERDIR="$TMPDIR/helper-coverage" EXAMPLE_VALIDATION_PIN_FIXTURE="$nested" EXAMPLE_VALIDATION_DEADLINE="$EXAMPLE_VALIDATION_DEADLINE" \
+		"$EXAMPLE_VALIDATION_BINARY" -test.run='^TestValidationNestedBuildPinsHelper$' || exit 94
+	test "$(head -c 8 "$exported")" = '!<arch>' || exit 96
+fi
+dependency="$GOMODCACHE/example.test/dependency@v1.0.0/dependency.go"
+test "$(cat "$dependency")" = "package dependency" || exit 79
+if [ "$EXAMPLE_PROJECT" = first ]; then
+	chmod u+w "$dependency" && printf 'invalid source\n' > "$dependency" || exit 80
+fi
+touch .validation-write && rm .validation-write || exit 76
+test -n "$GOCACHEPROG" && test ! -e "$GOCACHE/worker-entry" && test ! -e "$GOCACHE/validation-entry" && touch "$GOCACHE/validation-entry" || exit 81
+case "$GOMODCACHE" in "$TMPDIR"/*) ;; *) exit 82 ;; esac
+case "$GOCACHE" in "$TMPDIR"/*) ;; *) exit 83 ;; esac
+case "$TMPDIR" in "$EXAMPLE_WORKER_TMP"/*) exit 84 ;; "$EXAMPLE_EXECUTION_ROOT"/*) ;; *) exit 85 ;; esac
+if [ "$EXAMPLE_VALIDATION_PLATFORM" = linux ] && [ "$EXAMPLE_PROJECT" = second ]; then
+	echo 'interrupting validation after export consumption'
+	kill -TERM "$$"
+	exit 93
+fi
+`)
+				result, err := backend.RunReviewCommand(ctx, info, issue, script.String())
+				wantExit := 0
+				if runtime.GOOS == "linux" && project == "second" {
+					wantExit = 128 + int(syscall.SIGTERM)
+					if !strings.Contains(result.Output, "interrupting validation after export consumption") {
+						t.Fatalf("validation was interrupted before consuming the export: %s, %v", result.Output, err)
+					}
+				}
+				if err != nil || result.ExitCode != wantExit {
+					t.Fatalf("validation project %d failed: %s, exit %d, %v", index, result.Output, result.ExitCode, err)
+				}
+				scratchEntries, err := os.ReadDir(validationScratchRoot(pinRoot, bestEffortCanonicalPath(info.Path)))
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+				if len(scratchEntries) != 0 {
+					t.Fatalf("validation left %d scratch directories", len(scratchEntries))
+				}
+			}
+			for _, fixture := range []string{identity, hostModule} {
+				if data, err := os.ReadFile(fixture); err != nil || string(data) != "host-only fixture" {
+					t.Fatalf("validation modified a host-only fixture: %v", err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(workerCache, "validation-entry")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("validation wrote into worker cache: %v", err)
+			}
+			if data, err := os.ReadFile(siblingArchive); err != nil || string(data) != "sibling cache" {
+				t.Fatalf("validation modified sibling archive: %q, %v", data, err)
+			}
+			if data, err := os.ReadFile(peerPin); err != nil || string(data) != "live sibling pin" {
+				t.Fatalf("validation modified live sibling pin: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestValidationNestedBuildPinsHelper(t *testing.T) {
+	nested := os.Getenv("EXAMPLE_VALIDATION_PIN_FIXTURE")
+	if nested == "" {
+		return
+	}
+	ctx := t.Context()
+	if value := os.Getenv("EXAMPLE_VALIDATION_DEADLINE"); value != "" {
+		deadline, err := time.Parse(time.RFC3339Nano, value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bounded, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		ctx = bounded
+	}
+	scratch := os.Getenv(toolcache.PinScratchEnvironment)
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c",
+		`export EXAMPLE_BUILD_GROUP=$$; exec go -C "$1" build -p=1 -toolexec "$2" .`,
+		"build", nested, filepath.Join(scratch, "interrupt-compiler"))
+	procgroup.Configure(ctx, cmd)
+	procgroup.SetTempDir(cmd, scratch)
+	output, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("nested build should be interrupted: %s, %v", output, err)
+	}
+	status, ok := exit.Sys().(syscall.WaitStatus)
+	if !ok || status.Signal() != syscall.SIGKILL {
+		t.Fatalf("nested build should be killed after publishing private pins: %s, %v", output, err)
+	}
+	path, err := os.ReadFile(filepath.Join(scratch, "abandoned-pin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := strings.TrimSpace(string(path))
+	if filepath.Dir(pins) != filepath.Join(scratch, "go-build-pins") {
+		t.Fatalf("unexpected nested build pin path %q", pins)
+	}
+	testenv.WaitUntil(t, ctx, func() error {
+		_, statErr := os.Stat(pins)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
+		if statErr != nil {
+			return statErr
+		}
+		return errors.New("validation maintenance retained interrupted build pins")
+	})
+}
+
+func writeValidationModuleProxy(t *testing.T, checkout string) {
+	t.Helper()
+	proxy := filepath.Join(checkout, "proxy", "example.test", "dependency", "@v")
+	if err := os.MkdirAll(proxy, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const mod = "module example.test/dependency\n\ngo 1.20\n"
+	for path, body := range map[string]string{
+		filepath.Join(checkout, "go.mod"):   "module example.test/project\n\ngo 1.20\n\nrequire example.test/dependency v1.0.0\n",
+		filepath.Join(proxy, "v1.0.0.mod"):  mod,
+		filepath.Join(proxy, "v1.0.0.info"): `{"Version":"v1.0.0","Time":"2024-01-01T00:00:00Z"}`,
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file, err := os.Create(filepath.Join(proxy, "v1.0.0.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	archive := zip.NewWriter(file)
+	for name, body := range map[string]string{"go.mod": mod, "dependency.go": "package dependency\n"} {
+		entry, err := archive.Create("example.test/dependency@v1.0.0/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := entry.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(archive.Close(), file.Close()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNativeHookLaunch(t *testing.T) {
+	for _, denied := range []bool{true, false} {
+		t.Run(fmt.Sprint("denied=", denied), func(t *testing.T) {
+			issue := Issue{ID: "wi_example", Identifier: "prj_example#1", AttemptWorkspace: AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}}
+			backend, err := NewFilesystem(FilesystemOptions{Root: t.TempDir(), Hooks: Hooks{BeforeRun: "touch hook-effect"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := backend.Create(t.Context(), issue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(info.Path, "hook-effect")
+			registered := false
+			deny := errors.New("hook registration refused")
+			ctx := WithValidationProcessOwner(WithAttemptWorkspace(t.Context(), issue.AttemptWorkspace), func(context.Context, Info, Issue, string) (ValidationProcess, error) {
+				return validationProcessFixture{started: func(id procgroup.Identity) error {
+					if id.PID <= 0 || id.GroupID <= 0 || id.StartedAt.IsZero() {
+						return errors.New("missing hook identity")
+					}
+					if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+						return errors.New("hook ran before receipt")
+					}
+					registered = true
+					if denied {
+						return deny
+					}
+					return nil
+				}, finished: func(gate.CommandResult, error) error { return nil }}, nil
+			})
+			err = backend.BeforeRun(ctx, info, issue)
+			_, statErr := os.Stat(marker)
+			if !registered || denied && (!errors.Is(err, deny) || !errors.Is(statErr, os.ErrNotExist)) || !denied && (err != nil || statErr != nil) {
+				t.Fatalf("registered=%t error=%v effect=%v", registered, err, statErr)
+			}
+		})
+	}
+}
+
+func TestIndependentValidationProbeBeforeReceipt(t *testing.T) {
+	root := t.TempDir()
+	script := filepath.Join(root, "sh")
+	marker := filepath.Join(root, "started")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '"+marker+"'\nexec /bin/sh \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := NewLocalGit(LocalGitOptions{Root: t.TempDir(), SourceRoot: initSourceRepo(t), AutoBranch: true, Hooks: Hooks{Shell: script}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := Issue{ID: "wi_example", Identifier: "prj_example#1", AttemptWorkspace: AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}}
+	info, err := backend.Create(t.Context(), issue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue.PullRequestHeadSHA = strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+	backend.ReviewCommandEvidence(t.Context(), info, issue, "go version")
+	denied := errors.New("session write unavailable")
+	process := validationProcessFixture{started: func(procgroup.Identity) error { return denied }, finished: func(gate.CommandResult, error) error { return nil }}
+	ctx := WithValidationProcessOwner(WithAttemptWorkspace(t.Context(), issue.AttemptWorkspace), func(context.Context, Info, Issue, string) (ValidationProcess, error) { return process, nil })
+	_, err = backend.RunReviewCommand(ctx, info, issue, "go version")
+	if !errors.Is(err, denied) {
+		t.Fatalf("did not reach denied registration: %v", err)
+	}
+	if trace, err := os.ReadFile(marker); err == nil {
+		t.Errorf("configured validation shell already executed before receipt denial: %s", trace)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
 	}
 }

@@ -3,17 +3,25 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
+	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
+	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
@@ -86,18 +94,18 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	selectorCtx := runworkspace.SelectorContext(req.SelectorContext, workflow)
-	selection, backend, backendCfg, err := runtime.selectBackendForRole(req.Issue, selectorCtx, RoleReview)
+	selection, backend, backendCfg, err := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, selectorCtx, RoleReview)
 	if err != nil {
 		return AgentToolResult{Content: fmt.Sprintf("select review backend: %v", err), Success: false}, nil
 	}
 	processReq := AgentProcessRequest{Workspace: workspacePath}
-	baseModel := effectiveModel("", selection.Model, runtime.defaultModelForRole(RoleReview))
-	agentSel := resolveAgentSelection(ctx, req.Issue, processReq, baseModel, RoleReview, workflow.Config, backendCfg, backend)
+	baseModel := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RoleReview, selection))
+	agentSel := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: agentselect.SelectionRequest{Issue: req.Issue}, Process: processReq, BaseModel: baseModel, Role: RoleReview, Config: workflow.Config, BackendConfig: backendCfg, Backend: backend})
 	if agentSel.Err != nil {
 		return AgentToolResult{Content: fmt.Sprintf("resolve review model: %v", agentSel.Err), Success: false}, nil
 	}
-	model := effectiveModel("", agentSel.Model, baseModel)
-	modelProvider, serviceTier, effort := agentTurnIdentityOptions(backendCfg)
+	model := agentselect.EffectiveModel("", agentSel.Model, baseModel)
+	modelProvider, serviceTier, effort := agentselect.AgentTurnIdentityOptions(backendCfg)
 	if agentSel.Effort != "" {
 		effort = agentSel.Effort
 	}
@@ -126,7 +134,8 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 
 	// Antigravity cannot enforce ReadOnly mode; the standalone snapshot has no .git directory
 	// and is deleted immediately after the turn, protecting the caller's workspace and Git refs.
-	readOnly := backendCfg.Kind != config.AgentBackendAntigravity
+	readOnly := agentselect.BackendSupportsReadOnly(backendCfg)
+	agentConfig := workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, agentSel.Selection.Level)
 	reviewText, err := r.generateTextTurn(reviewCtx, backend, AgentTurnRequest{
 		Workspace:       snapshotDir,
 		TempDir:         os.TempDir(),
@@ -136,7 +145,7 @@ func (r *Runner) handleRequestReview(ctx context.Context, req *RunRequest, call 
 		ServiceTier:     serviceTier,
 		ReasoningEffort: effort,
 		ReadOnly:        readOnly,
-		MaxTurns:        1,
+		MaxTurns:        agentConfig.MaxTurns,
 		TurnTimeout:     reviewTimeout,
 		MaxDuration:     reviewTimeout,
 	}, req.Execution, backendCfg.Kind, requestReviewMaxDiffBytes, nil)
@@ -177,6 +186,9 @@ func createStandaloneReviewSnapshot(ctx context.Context, workspacePath string) (
 	snapshotDir, err := os.MkdirTemp(os.TempDir(), "detent-review-snapshot-*")
 	if err != nil {
 		return "", nil, fmt.Errorf("create temp review snapshot dir: %w", err)
+	}
+	if resolved, evalErr := filepath.EvalSymlinks(snapshotDir); evalErr == nil {
+		snapshotDir = resolved
 	}
 	cleanup := func() error {
 		return os.RemoveAll(snapshotDir)
@@ -273,4 +285,263 @@ func buildInSessionReviewPrompt(identifier, title, description, summary, focus, 
 		}
 	}
 	return b.String()
+}
+
+const (
+	runRemoteCheckToolName       = "run_remote_check"
+	runRemoteCheckDefaultTime    = 20 * time.Minute
+	remoteCheckHeartbeatInterval = 15 * time.Second
+)
+
+var scratchRefUnsafe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+type runRemoteCheckArgs struct {
+	Command            string `json:"command"`
+	RequiredCapability string `json:"required_capability,omitempty"`
+	RequiredOS         string `json:"required_os,omitempty"`
+	RequiredArch       string `json:"required_arch,omitempty"`
+	RequiredGoVersion  string `json:"required_go_version,omitempty"`
+}
+
+type runRemoteCheckResponse struct {
+	JobID              string `json:"job_id"`
+	Status             string `json:"status"`
+	ExitCode           *int   `json:"exit_code,omitempty"`
+	HeadSHA            string `json:"head_sha"`
+	DirtySnapshot      bool   `json:"dirty_snapshot"`
+	ReusedReceipt      bool   `json:"reused_receipt"`
+	RunnerOS           string `json:"runner_os,omitempty"`
+	RunnerArch         string `json:"runner_arch,omitempty"`
+	GoVersion          string `json:"go_version,omitempty"`
+	FailureAttribution string `json:"failure_attribution,omitempty"`
+	OutputSummary      string `json:"output_summary"`
+	OutputTruncated    bool   `json:"output_truncated,omitempty"`
+}
+
+func (r *Runner) inSessionRemoteCheckTools(req *RunRequest) ([]AgentTool, AgentToolHandler) {
+	if req == nil || runworkspace.NormalizeRunMode(req.Mode) != RunModeImplement || r.remoteCheckClient == nil {
+		return nil, nil
+	}
+	tool := AgentTool{
+		Name:        runRemoteCheckToolName,
+		Description: "Offload a heavy test, lint, or gate command to a warm remote compute/Sprite runner via the Hub. Creates a non-mutating ephemeral commit snapshot if the working tree is dirty, pushes only the Git delta to a SHA-keyed scratch ref, waits for the remote runner to execute the command, and returns the bounded summary and platform receipt metadata.",
+		InputSchema: json.RawMessage(`{"type":"object","required":["command"],"properties":{"command":{"type":"string","description":"Shell command to execute on the remote check runner (for example: go test ./internal/hubserver/...)."},"required_capability":{"type":"string","description":"Optional runner capability tag such as gate or sprite."},"required_os":{"type":"string","description":"Optional target GOOS (for example: linux)."},"required_arch":{"type":"string","description":"Optional target GOARCH (for example: amd64)."},"required_go_version":{"type":"string","description":"Optional required Go toolchain version for receipt reuse."}}}`),
+	}
+	handler := func(ctx context.Context, call AgentToolCall) (AgentToolResult, error) {
+		return r.handleRunRemoteCheck(ctx, req, call)
+	}
+	return []AgentTool{tool}, handler
+}
+
+func (r *Runner) handleRunRemoteCheck(ctx context.Context, req *RunRequest, call AgentToolCall) (AgentToolResult, error) {
+	var args runRemoteCheckArgs
+	if err := json.Unmarshal(call.Arguments, &args); err != nil {
+		return AgentToolResult{Content: fmt.Sprintf("invalid run_remote_check arguments: %v", err), Success: false}, nil
+	}
+	args.Command = strings.TrimSpace(args.Command)
+	args.RequiredCapability = strings.TrimSpace(args.RequiredCapability)
+	args.RequiredOS = strings.TrimSpace(args.RequiredOS)
+	args.RequiredArch = strings.TrimSpace(args.RequiredArch)
+	args.RequiredGoVersion = strings.TrimSpace(args.RequiredGoVersion)
+	if args.Command == "" {
+		return AgentToolResult{Content: "run_remote_check requires a non-empty command", Success: false}, nil
+	}
+	workspacePath := ""
+	if req.activeWorkspacePath != nil {
+		if ptr := req.activeWorkspacePath.Load(); ptr != nil {
+			workspacePath = strings.TrimSpace(*ptr)
+		}
+	}
+	if workspacePath == "" {
+		return AgentToolResult{Content: "run_remote_check unavailable: active workspace path is not initialized", Success: false}, nil
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, runRemoteCheckDefaultTime)
+	defer cancel()
+
+	snap, err := remotecheck.CreateEphemeralCommit(checkCtx, workspacePath)
+	if err != nil {
+		return AgentToolResult{Content: fmt.Sprintf("create remote check snapshot: %v", err), Success: false}, nil
+	}
+	refID := scratchRefUnsafe.ReplaceAllString(strings.TrimSpace(req.Issue.Identifier), "-")
+	if refID == "" {
+		refID = "work"
+	}
+	shortSHA := snap.HeadSHA
+	if len(shortSHA) > 12 {
+		shortSHA = shortSHA[:12]
+	}
+	scratchRef := "refs/detent/checks/" + refID + "-" + shortSHA
+	if err := remotecheck.PushScratchRef(checkCtx, workspacePath, "origin", snap.HeadSHA, scratchRef); err != nil {
+		return AgentToolResult{Content: fmt.Sprintf("push remote check snapshot: %v", err), Success: false}, nil
+	}
+
+	var nonce [12]byte
+	_, _ = rand.Read(nonce[:])
+	job, err := remotecheck.SubmitAndWait(checkCtx, r.remoteCheckClient, tracker.RemoteCheckJobSubmitRequest{
+		IdempotencyKey:     "rchk-" + shortSHA + "-" + hex.EncodeToString(nonce[:]),
+		WorkItemID:         req.Issue.ID,
+		HeadSHA:            snap.HeadSHA,
+		BaseSHA:            snap.BaseSHA,
+		GitRef:             scratchRef,
+		Command:            args.Command,
+		RequiredCapability: args.RequiredCapability,
+		RequiredOS:         args.RequiredOS,
+		RequiredArch:       args.RequiredArch,
+		RequiredGoVersion:  args.RequiredGoVersion,
+		AllowReceiptReuse:  !snap.Dirty && args.RequiredOS != "" && args.RequiredArch != "",
+	}, remotecheck.SubmitOptions{
+		OnPoll: r.remoteCheckPollHeartbeat(checkCtx, cancel, req, nativeRuntimePhase(*req)),
+	})
+	if err != nil {
+		return AgentToolResult{Content: fmt.Sprintf("remote check job failed: %v", err), Success: false}, nil
+	}
+
+	encoded, err := json.Marshal(runRemoteCheckResponse{
+		JobID:              job.JobID,
+		Status:             job.Status,
+		ExitCode:           job.ExitCode,
+		HeadSHA:            job.HeadSHA,
+		DirtySnapshot:      snap.Dirty,
+		ReusedReceipt:      job.ReusedReceipt,
+		RunnerOS:           job.RunnerOS,
+		RunnerArch:         job.RunnerArch,
+		GoVersion:          job.GoVersion,
+		FailureAttribution: job.FailureAttribution,
+		OutputSummary:      job.OutputSummary,
+		OutputTruncated:    job.OutputTruncated,
+	})
+	if err != nil {
+		return AgentToolResult{Content: fmt.Sprintf("encode remote check response: %v", err), Success: false}, nil
+	}
+	return AgentToolResult{Content: string(encoded), Success: true}, nil
+}
+
+func (r *Runner) remoteCheckPollHeartbeat(ctx context.Context, cancel context.CancelFunc, req *RunRequest, phase string) func(context.Context, tracker.RemoteCheckJob) {
+	if req == nil || req.Execution == nil {
+		return nil
+	}
+	runtime, ok := req.Execution.(RuntimeExecution)
+	if !ok {
+		return nil
+	}
+	emit := func(obsCtx context.Context, at time.Time) {
+		if err := runtime.ObserveRuntime(obsCtx, tracker.NativeRuntimeObservation{
+			LocalAttemptID: req.WorkAttemptID,
+			Generation:     req.Generation,
+			Phase:          phase,
+			HeartbeatAt:    at,
+		}); errors.Is(err, ErrExecutionAuthorityUnavailable) && cancel != nil {
+			cancel()
+		}
+	}
+	nowFn := r.now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	lastBeat := nowFn()
+	emit(ctx, lastBeat)
+	return func(pollCtx context.Context, _ tracker.RemoteCheckJob) {
+		now := nowFn()
+		if now.Sub(lastBeat) < remoteCheckHeartbeatInterval {
+			return
+		}
+		lastBeat = now
+		emit(pollCtx, now)
+	}
+}
+
+func (r *Runner) runRemoteValidationCommand(ctx context.Context, req *RunRequest, info workspace.Info, issue workspace.Issue, command string) (gate.CommandResult, error) {
+	head := strings.TrimSpace(issue.PullRequestHeadSHA)
+	if head == "" {
+		return gate.CommandResult{}, errors.New("remote validation gate requires a head SHA")
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, runRemoteCheckDefaultTime)
+	defer cancel()
+
+	refID := scratchRefUnsafe.ReplaceAllString(strings.TrimSpace(issue.Identifier), "-")
+	if refID == "" {
+		refID = "gate"
+	}
+	shortSHA := head
+	if len(shortSHA) > 12 {
+		shortSHA = shortSHA[:12]
+	}
+	scratchRef := "refs/detent/checks/" + refID + "-" + shortSHA
+	treeSHA, err := remotecheck.ResolveTreeSHA(checkCtx, info.Path, head)
+	if err != nil {
+		return gate.CommandResult{}, fmt.Errorf("resolve remote validation tree: %w", err)
+	}
+	if err := remotecheck.PushScratchRef(checkCtx, info.Path, "origin", head, scratchRef); err != nil {
+		return gate.CommandResult{}, fmt.Errorf("push remote validation ref: %w", err)
+	}
+
+	var nonce [12]byte
+	_, _ = rand.Read(nonce[:])
+	startedAt := time.Now().UTC()
+	job, err := remotecheck.SubmitAndWait(checkCtx, r.remoteCheckClient, tracker.RemoteCheckJobSubmitRequest{
+		IdempotencyKey:     "rgate-" + shortSHA + "-" + hex.EncodeToString(nonce[:]),
+		WorkItemID:         issue.ID,
+		HeadSHA:            head,
+		BaseSHA:            strings.TrimSpace(issue.BaseRef),
+		GitRef:             scratchRef,
+		Command:            command,
+		RequiredCapability: "gate",
+		AllowReceiptReuse:  true,
+	}, remotecheck.SubmitOptions{
+		OnPoll: r.remoteCheckPollHeartbeat(checkCtx, cancel, req, "validation"),
+	})
+	if err != nil {
+		return gate.CommandResult{}, fmt.Errorf("remote validation gate: %w", err)
+	}
+	finishedAt := time.Now().UTC()
+	if job.StartedAt != nil && !job.StartedAt.IsZero() {
+		startedAt = job.StartedAt.UTC()
+	}
+	if job.FinishedAt != nil && !job.FinishedAt.IsZero() {
+		finishedAt = job.FinishedAt.UTC()
+	}
+	if finishedAt.Before(startedAt) {
+		finishedAt = startedAt
+	}
+	redactedOutput := tracker.RedactGateOutput(job.OutputSummary)
+	if job.Status == tracker.RemoteCheckJobStatusCancelled {
+		return gate.CommandResult{}, errors.New("remote validation gate cancelled")
+	}
+	if job.Status == tracker.RemoteCheckJobStatusFailed && job.FailureAttribution == tracker.RemoteCheckFailureInstance {
+		return gate.CommandResult{}, fmt.Errorf("remote validation gate instance failure: %s", redactedOutput)
+	}
+	if !job.ReusedReceipt && !strings.HasPrefix(strings.TrimSpace(job.ClaimedByRunnerID), "runner_") {
+		return gate.CommandResult{}, errors.New("remote validation gate completed without an enrolled runner identity")
+	}
+	exitCode := 1
+	if job.ExitCode != nil {
+		exitCode = *job.ExitCode
+	} else if job.Status == tracker.RemoteCheckJobStatusCompleted {
+		exitCode = 0
+	}
+	if exitCode < 0 || exitCode > 255 {
+		exitCode = 1
+	}
+	durationNS := finishedAt.Sub(startedAt).Nanoseconds()
+	if durationNS <= 0 {
+		durationNS = 1
+	}
+	outputLimit := tracker.NativeFinalizationTextLimit
+	if exitCode == 0 && outputLimit > 64*1024 {
+		outputLimit = 64 * 1024
+	}
+	boundedOutput, truncated := runtimeoutput.Diagnostic(redactedOutput, outputLimit)
+	return gate.CommandResult{
+		Command:         command,
+		Stage:           gate.StageSourceFinalization,
+		ExitCode:        exitCode,
+		Output:          boundedOutput,
+		OutputTruncated: job.OutputTruncated || truncated,
+		HeadSHA:         head,
+		TreeSHA:         treeSHA,
+		DurationNS:      durationNS,
+		StartedAt:       startedAt,
+		FinishedAt:      finishedAt,
+	}, nil
 }

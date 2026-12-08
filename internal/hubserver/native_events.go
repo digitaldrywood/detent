@@ -95,7 +95,7 @@ func (s *Service) appendNativeRunEvent(c echo.Context) error {
 func (s *Service) invalidNativeEventRequest(c echo.Context, err error) error {
 	var maxBytes *http.MaxBytesError
 	if errors.As(err, &maxBytes) {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	field := ""
 	var typeError *json.UnmarshalTypeError
@@ -108,7 +108,7 @@ func (s *Service) invalidNativeEventRequest(c echo.Context, err error) error {
 func (s *Service) nativeRunEventError(c echo.Context, request tracker.NativeRunEvent, err error) error {
 	var fence *leasestore.FenceError
 	if errors.As(err, &fence) {
-		return s.refusedAPIError(c, http.StatusConflict, "stale_fencing_token", "Lease fencing token is stale", hubapi.APIErrorResponse{Code: "stale_fencing_token", Message: "Lease fencing token is stale"}, "fence_check", fence.Check)
+		return s.RefusedAPIError(c, http.StatusConflict, "stale_fencing_token", "Lease fencing token is stale", hubapi.APIErrorResponse{Code: "stale_fencing_token", Message: "Lease fencing token is stale"}, "fence_check", fence.Check)
 	}
 	var attributes []any
 	var failure *hubapi.NativeError
@@ -130,5 +130,5 @@ func (s *Service) nativeRunEventError(c echo.Context, request tracker.NativeRunE
 		attributes = []any{"category", rejection.Category, "field", rejection.Field,
 			"organization", scope.Organization, "project", scope.Project, "work_item", item, "attempt", attempt}
 	}
-	return s.nativeAPIError(c, err, attributes...)
+	return s.NativeAPIError(c, err, attributes...)
 }

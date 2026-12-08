@@ -411,11 +411,121 @@ type ShippedRollup struct {
 	RefreshedAt time.Time
 }
 
+type ReportProjectMeta struct {
+	ProjectID tracker.ProjectID
+	CreatedAt time.Time
+}
+
+type RollupCoverage struct {
+	ProjectID   tracker.ProjectID
+	CoveredFrom time.Time
+	CoveredTo   time.Time
+	RefreshedAt time.Time
+}
+
+const CycleHistogramBuckets = 16
+
+var CycleHistogramUpperBounds = [CycleHistogramBuckets]float64{
+	60, 180, 600, 1200, 1800, 3600, 7200, 14400,
+	28800, 43200, 86400, 172800, 259200, 604800, 1209600, 2592000,
+}
+
+func CycleHistogramIndex(seconds float64) int {
+	if seconds < 0 {
+		seconds = 0
+	}
+	for i, bound := range CycleHistogramUpperBounds {
+		if seconds <= bound {
+			return i
+		}
+	}
+	return CycleHistogramBuckets - 1
+}
+
+func CycleHistogramQuantile(counts [CycleHistogramBuckets]int, q float64) float64 {
+	total := 0
+	for _, c := range counts {
+		total += c
+	}
+	if total == 0 {
+		return 0
+	}
+	target := q * float64(total)
+	cum := 0
+	prevBound := 0.0
+	for i, c := range counts {
+		cum += c
+		bound := CycleHistogramUpperBounds[i]
+		if float64(cum) >= target && c > 0 {
+			frac := (target - float64(cum-c)) / float64(c)
+			if frac < 0 {
+				frac = 0
+			}
+			if frac > 1 {
+				frac = 1
+			}
+			return prevBound + frac*(bound-prevBound)
+		}
+		prevBound = bound
+	}
+	return CycleHistogramUpperBounds[CycleHistogramBuckets-1]
+}
+
+type HourlyRollup struct {
+	ProjectID              tracker.ProjectID
+	BucketStart            time.Time
+	FiledCount             int
+	FiledPeople            int
+	FiledAgents            int
+	FiledAutomation        int
+	FiledUnknown           int
+	CompletedCount         int
+	CancelledCount         int
+	ChangesLanded          int
+	WorkedCount            int
+	ReworkedCount          int
+	FailedAttempts         int
+	FailedInfra            int
+	FailedIssue            int
+	Tokens                 int64
+	InputTokens            int64
+	CachedTokens           int64
+	CostMicros             int64
+	UsageComplete          bool
+	CompletionCostMicros   int64
+	CompletionCostComplete bool
+	CycleSecondsSum        float64
+	CycleSecondsCount      int
+	CycleHistogram         [CycleHistogramBuckets]int
+}
+
+type HourlyActor struct {
+	ProjectID      tracker.ProjectID
+	BucketStart    time.Time
+	ActorKind      string
+	ActorID        string
+	ActorName      string
+	CompletedCount int
+}
+
+type ActorSummary struct {
+	ActorKind     string
+	ActorID       string
+	ActorName     string
+	CurrentCount  int
+	PreviousCount int
+}
+
 type RollupReader interface {
 	ListReportShippedRollups(context.Context, []tracker.ProjectID) ([]ShippedRollup, error)
 	ListActiveReportProjects(context.Context, int) ([]tracker.ProjectID, error)
+	ListActiveReportProjectMeta(context.Context, int) ([]ReportProjectMeta, error)
+	ListReportRollupCoverage(context.Context, []tracker.ProjectID) ([]RollupCoverage, error)
+	QueryReportRollups(context.Context, []tracker.ProjectID, time.Time, time.Time, time.Time, time.Duration) ([]HourlyRollup, error)
+	QueryReportActorsSummary(context.Context, []tracker.ProjectID, time.Time, time.Time, time.Time) ([]ActorSummary, error)
 }
 
 type RollupWriter interface {
 	RefreshReportShippedRollup(context.Context, tracker.ProjectID, time.Time) error
+	ReplaceReportHourlyRollups(context.Context, tracker.ProjectID, time.Time, time.Time, []HourlyRollup, []HourlyActor, time.Time, time.Time, time.Time) (bool, error)
 }

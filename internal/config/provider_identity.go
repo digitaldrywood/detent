@@ -9,8 +9,8 @@ import (
 )
 
 func ProviderName(backend AgentBackend) string {
-	if backend.Provider != "" {
-		return backend.Provider
+	if provider := strings.TrimSpace(backend.Provider); provider != "" {
+		return provider
 	}
 	switch backend.Kind {
 	case AgentBackendCodex:
@@ -26,7 +26,18 @@ func ProviderName(backend AgentBackend) string {
 }
 
 func ProviderIdentity(backend AgentBackend) string {
-	identity := []any{backend.Kind, backend.Protocol, ProviderCommandIdentity(backend), ProviderName(backend)}
+	protocol := normalizeAgentProtocol(backend.Protocol)
+	if protocol == "" && backend.Kind == AgentBackendAntigravity {
+		protocol = "stream-json"
+	}
+	command := ProviderCommandIdentity(backend)
+	if backend.Kind == AgentBackendAntigravity {
+		command = strings.TrimSpace(command)
+		if command == "" {
+			command = "agy"
+		}
+	}
+	identity := []any{backend.Kind, protocol, command, ProviderName(backend)}
 	switch backend.Kind {
 	case AgentBackendCodex:
 		options := backend.CodexOptions()
@@ -34,6 +45,13 @@ func ProviderIdentity(backend AgentBackend) string {
 	case AgentBackendClaudeCode:
 		options := backend.ClaudeCodeOptions()
 		identity = append(identity, options.Shell, options.ExtraArgs)
+	case AgentBackendAntigravity:
+		options := backend.AntigravityOptions()
+		home := ""
+		if options.Home != "" {
+			home = filepath.Clean(options.Home)
+		}
+		identity = append(identity, options.Shell, home)
 	default:
 		identity = append(identity, backend)
 	}

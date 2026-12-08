@@ -36,7 +36,7 @@ func TestNativeCommandReplayUsesTenantReceipt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			content := eventstore.NewContent(service.runDetailStore())
+			content := eventstore.NewContent(service.RunDetailStore())
 			receipt, err := content.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: scope.Organization, ActorID: scope.Credential.ID, Operation: "example", CommandKey: "example-key", RequestHash: hash, CreatedAt: service.config.Clock()}, json.RawMessage(`{"result":"saved"}`))
 			if err != nil {
 				t.Fatal(err)

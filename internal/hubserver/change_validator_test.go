@@ -984,15 +984,15 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 				if evidenceRef != receiptRef || evidenceRef == eventRef || reviewEvent.ID == "" {
 					t.Fatalf("review content identity = evidence %+v, receipt %+v, event %+v", evidenceRef, receiptRef, eventRef)
 				}
-				evidenceRaw, err := f.service.runDetailStore().ReadDetail(t.Context(), string(f.project.OrganizationID), evidenceRef)
+				evidenceRaw, err := f.service.RunDetailStore().ReadDetail(t.Context(), string(f.project.OrganizationID), evidenceRef)
 				if err != nil {
 					t.Fatal(err)
 				}
-				receiptRaw, err := f.service.runDetailStore().ReadDetail(t.Context(), string(f.project.OrganizationID), receiptRef)
+				receiptRaw, err := f.service.RunDetailStore().ReadDetail(t.Context(), string(f.project.OrganizationID), receiptRef)
 				if err != nil {
 					t.Fatal(err)
 				}
-				eventRaw, err := f.service.runDetailStore().ReadDetail(t.Context(), string(f.project.OrganizationID), eventRef)
+				eventRaw, err := f.service.RunDetailStore().ReadDetail(t.Context(), string(f.project.OrganizationID), eventRef)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1702,7 +1702,7 @@ func validatorCollaborationBytes(t *testing.T, f nativeFixture) int64 {
 
 func appendValidatorRetainedReview(t *testing.T, f nativeFixture, change, version, raw string) {
 	t.Helper()
-	row, err := eventstore.NewContent(f.service.runDetailStore()).PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: f.project.OrganizationID, ChangeID: change, VersionID: &version, Kind: "review"}, []byte(raw))
+	row, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: f.project.OrganizationID, ChangeID: change, VersionID: &version, Kind: "review"}, []byte(raw))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1718,7 +1718,7 @@ func seedValidatorReviewHistory(t *testing.T, f nativeFixture, admin *sql.DB, ch
 	t.Helper()
 	org := f.project.OrganizationID
 	now := f.service.config.Clock().UTC()
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	evidence, err := content.PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: org, ChangeID: change, Kind: "discussion", CreatedAt: now}, historyTestJSON(t, tracker.ChangeDiscussion{ID: "cmt_retained", Body: "retained discussion", Actor: tracker.Actor{Kind: "human", PrincipalID: "example"}, CreatedAt: now}))
 	if err != nil {
 		t.Fatal(err)

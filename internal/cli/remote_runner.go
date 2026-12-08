@@ -10,9 +10,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cli/codexprofile"
 	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
+	"github.com/digitaldrywood/detent/internal/hub"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/procgroup"
@@ -27,14 +29,16 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
-func startRemoteRunner(ctx context.Context, cfg BootConfig) (result error) {
+func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(context.Context, globalconfig.Config, string, ...hubSchedulingOptions) (orchestrator.SchedulingSource, error)) (result error) {
+	startedAt := time.Now().UTC()
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ctx, cancel := context.WithCancel(ctx)
+	usage := &runner.ProviderUsage{}
+	defer usage.Wait()
 	defer cancel()
 	logger := slog.Default()
-	usage := &runner.ProviderUsage{}
 	var gate *scheduler.PoolRegistry
 	var err error
 	logLevel := runtimeLogLevelForReload(cfg)
@@ -81,16 +85,11 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) (result error) {
 	if err != nil {
 		return err
 	}
-	scheduling, err = newHubScheduling(ctx, cfg.Global, cfg.Version, hubSchedulingOptions{
+	scheduling, err = newScheduling(ctx, cfg.Global, cfg.Version, hubSchedulingOptions{
 		hubProcessReceipts: true,
 		lifecycle:          lifecycle,
 		applyProjectConfiguration: func(ctx context.Context, id string, desired runnerauth.ProjectConfiguration) runnerauth.ProjectConfiguration {
-			if manager == nil {
-				view := project.MissingConfigurationOwner(desired.ProjectID)
-				view.Authority = "hub_configuration"
-				return view
-			}
-			return manager.ApplyHubConfiguration(ctx, id, desired)
+			return selected.ApplyHubConfiguration(ctx, id, desired)
 		},
 		providerUsage: usage,
 		logger:        logger,
@@ -170,8 +169,9 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) (result error) {
 			return update.EnrolledUpdate(ctx, update.RunningBuild(), request)
 		}, lifecycle != nil)
 	}
+	projectEvents := hub.New[project.Event](hub.WithBuffer(16))
 	provider := project.Dependencies{
-		Scheduling: scheduling, Logger: logger, GlobalDispatchGate: gate,
+		Scheduling: scheduling, Logger: logger, GlobalDispatchGate: gate, Events: projectEvents,
 		GitHubToken:      runtimeGlobalGitHubToken(cfg.Runtime.GitHubToken),
 		ConnectorFactory: cfg.ConnectorFactory, Runner: cfg.Runner,
 	}
@@ -199,7 +199,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) (result error) {
 			return cache, err
 		}, update.WorkerArtifacts(), usage)
 	manager, err = project.NewManager(project.ManagerConfigFromGlobal(cfg.Global), project.ManagerDependencies{
-		ProjectFactory: factory, Logger: logger,
+		ProjectFactory: factory, Events: projectEvents, Logger: logger,
 	})
 	if err != nil {
 		return fmt.Errorf("create runner project manager: %w", err)
@@ -232,6 +232,11 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) (result error) {
 		}
 	}
 	ready = true
+	credentialWatchDone := codexprofile.StartBackendCredentialWatchers(ctx, manager.Registry(), projectEvents, logger)
+	defer func() {
+		cancel()
+		<-credentialWatchDone
+	}()
 	return runWithShutdown(ctx, runningShutdownConfig{
 		Controller: cfg.Shutdown, Registry: manager.Registry(), Logger: logger,
 	}, func(parent context.Context) error {
@@ -242,6 +247,18 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig) (result error) {
 			workers.Wait()
 		}()
 		workers.Go(func() { update.Run(runCtx) })
+		if observer, ok := scheduling.(interface {
+			RunHostMetrics(context.Context, string, time.Time)
+		}); ok {
+			root := ""
+			for _, runtimeProject := range manager.Registry().List() {
+				root = runtimeProject.Workflow().Config.Workspace.Root
+				if root != "" {
+					break
+				}
+			}
+			workers.Go(func() { observer.RunHostMetrics(runCtx, root, startedAt) })
+		}
 		if heartbeat, ok := scheduling.(remoterunner.Heartbeater); ok {
 			workers.Go(func() { remoterunner.RunHeartbeats(runCtx, heartbeat, cfg.remoteHeartbeatTicker, logger) })
 		}

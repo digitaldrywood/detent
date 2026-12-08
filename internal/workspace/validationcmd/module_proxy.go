@@ -3,7 +3,9 @@ package validationcmd
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,10 +19,10 @@ import (
 )
 
 const (
-	maxGoSumBytes    = 4 << 20
-	maxGoModBytes    = 2 << 20
-	maxModInfoBytes  = 64 << 10
-	maxZipHashBytes  = 256
+	maxGoSumBytes   = 4 << 20
+	maxGoModBytes   = 2 << 20
+	maxModInfoBytes = 64 << 10
+	maxZipHashBytes = 256
 )
 
 type moduleSumKey struct {
@@ -97,7 +99,9 @@ func stageModuleDownloadProxy(checkout, moduleCache, scratch string, cmd *exec.C
 		}
 		if copiedAny {
 			if infoBytes, ok := readRegularFileBounded(filepath.Join(srcDir, escapedVer+".info"), maxModInfoBytes); ok {
-				_ = os.WriteFile(filepath.Join(dstDir, escapedVer+".info"), infoBytes, 0o400)
+				if err := os.WriteFile(filepath.Join(dstDir, escapedVer+".info"), infoBytes, 0o400); err != nil {
+					slog.Warn("write staged module proxy info", "error", err)
+				}
 			}
 			staged = true
 		}
@@ -124,7 +128,6 @@ func readGoSumHashes(path string) (map[moduleSumKey]string, map[moduleSumKey]str
 	if err != nil {
 		return nil, nil
 	}
-	defer file.Close()
 	modHashes := make(map[moduleSumKey]string)
 	zipHashes := make(map[moduleSumKey]string)
 	scanner := bufio.NewScanner(io.LimitReader(file, maxGoSumBytes))
@@ -143,6 +146,11 @@ func readGoSumHashes(path string) (map[moduleSumKey]string, map[moduleSumKey]str
 			zipHashes[moduleSumKey{path: modPath, version: ver}] = hash
 		}
 	}
+	scanErr := scanner.Err()
+	closeErr := file.Close()
+	if scanErr != nil || closeErr != nil {
+		return nil, nil
+	}
 	return modHashes, zipHashes
 }
 
@@ -155,15 +163,15 @@ func readRegularFileBounded(path string, maxBytes int64) ([]byte, bool) {
 	if err != nil {
 		return nil, false
 	}
-	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
-	if err != nil || int64(len(data)) > maxBytes {
+	closeErr := file.Close()
+	if err != nil || closeErr != nil || int64(len(data)) > maxBytes {
 		return nil, false
 	}
 	return data, true
 }
 
-func copyRegularFile(src, dst string) error {
+func copyRegularFile(src, dst string) (retErr error) {
 	info, err := os.Lstat(src)
 	if err != nil || !info.Mode().IsRegular() {
 		return os.ErrNotExist
@@ -175,14 +183,15 @@ func copyRegularFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	defer func() {
+		retErr = errors.Join(retErr, in.Close())
+	}()
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o400)
 	if err != nil {
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		return err
+		return errors.Join(err, out.Close())
 	}
 	return out.Close()
 }
@@ -219,7 +228,7 @@ func validGoToolchainName(name string) bool {
 		if part == "" {
 			return false
 		}
-		for i := 0; i < len(part); i++ {
+		for i := range len(part) {
 			if part[i] < '0' || part[i] > '9' {
 				return false
 			}
@@ -242,10 +251,14 @@ func stageGoToolchain(downloadRoot, proxyDir, toolchainName string) bool {
 		return false
 	}
 	if modBytes, ok := readRegularFileBounded(filepath.Join(srcDir, ver+".mod"), maxGoModBytes); ok {
-		_ = os.WriteFile(filepath.Join(dstDir, ver+".mod"), modBytes, 0o400)
+		if err := os.WriteFile(filepath.Join(dstDir, ver+".mod"), modBytes, 0o400); err != nil {
+			slog.Warn("write staged go toolchain mod", "error", err)
+		}
 	}
 	if infoBytes, ok := readRegularFileBounded(filepath.Join(srcDir, ver+".info"), maxModInfoBytes); ok {
-		_ = os.WriteFile(filepath.Join(dstDir, ver+".info"), infoBytes, 0o400)
+		if err := os.WriteFile(filepath.Join(dstDir, ver+".info"), infoBytes, 0o400); err != nil {
+			slog.Warn("write staged go toolchain info", "error", err)
+		}
 	}
 	return true
 }

@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 
 	"github.com/google/uuid"
 
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/markdownfence"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -29,8 +31,8 @@ type RoundEvidence struct {
 	Issue, Findings, Feedback, Completion string
 	HumanDiscussion, AttemptHistory       string
 	Criteria                              []gate.CriterionEvidence
+	CriteriaRevision                      string
 	Previous                              *RoundVerdict
-	Checklist                             *tracker.ExecutionChecklist
 	ProviderBoundary                      string
 	ProviderError                         error
 }
@@ -52,7 +54,8 @@ func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment,
 		phases = append(phases, "implement")
 	}
 	var assessment RoundAssessment
-	if fallback.Action == RoundDone && len(phases) == 0 && !canReimplement && !canAskHuman {
+	switch {
+	case fallback.Action == RoundDone && len(phases) == 0 && !canReimplement && !canAskHuman:
 		assessment = RoundAssessment{Action: RoundDone}
 		reason := strings.TrimSpace(tracker.RedactGateOutput("Completed with " + e.Completion))
 		if reason == "Completed with" || reason == "" {
@@ -62,7 +65,30 @@ func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment,
 			reason = strings.TrimSpace(reason[:512])
 		}
 		assessment.Reason = reason
-	} else {
+	case fallback.Action == RoundHumanAction:
+		assessment = RoundAssessment{
+			Action:      RoundHumanAction,
+			HumanAction: strings.TrimSpace(tracker.RedactGateOutput(fallback.HumanAction)),
+			Reason:      strings.TrimSpace(tracker.RedactGateOutput(fallback.Reason)),
+		}
+		if assessment.Reason == "" {
+			assessment.Reason = "Waiting for explicit human action."
+		}
+		if len(assessment.Reason) > 512 {
+			assessment.Reason = strings.TrimSpace(strings.ToValidUTF8(assessment.Reason[:512], ""))
+		}
+	case fallback.Action == RoundContinue && len(phases) <= 1 && !canAskHuman && e.ProviderError == nil && e.ProviderBoundary == "" &&
+		strings.TrimSpace(e.Feedback) == "" && strings.TrimSpace(e.Findings) == "" &&
+		(e.Previous == nil || e.Signature == "" || (e.Previous.FailureSignature != e.Signature && !slices.Contains(e.Previous.RecentFailures, e.Signature))):
+		assessment = RoundAssessment{
+			Action:    RoundContinue,
+			NextPhase: fallback.NextPhase,
+			Reason:    strings.TrimSpace(tracker.RedactGateOutput(fallback.Reason)),
+		}
+		if assessment.Reason == "" {
+			assessment.Reason = "Proceeding to " + assessment.NextPhase + "."
+		}
+	default:
 		evidence, err := json.Marshal(e.Criteria)
 		if err != nil {
 			return RoundAssessment{}, RoundInput{}, err
@@ -82,18 +108,6 @@ func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment,
 		if discussion, _ := runtimeoutput.Diagnostic(e.HumanDiscussion, 8<<10); discussion != "" {
 			prompt += "\n\nHuman discussion (newest first). Consider it when deciding whether the prior question was answered.\n" + discussion
 		}
-		if e.Checklist != nil {
-			checklist := *e.Checklist
-			checklist.Checks = slices.DeleteFunc(slices.Clone(checklist.Checks), func(check tracker.ExecutionCheck) bool {
-				return check.Kind == tracker.CheckVerification
-			})
-			frozen, err := json.Marshal(checklist)
-			if err != nil {
-				return RoundAssessment{}, RoundInput{}, err
-			}
-			details, _ := runtimeoutput.Diagnostic(string(frozen), 16<<10)
-			prompt += "\n\nFrozen checklist and recorded interventions (reporting context only; use verified evidence above for completion and landing):\n" + details
-		}
 		if e.ProviderBoundary != "" {
 			prompt += "\n\nName the specific provider, tool, or setup step that blocked the round when the evidence identifies it. Use the recent timeout history and attempted remedies. If a remedy already failed, specify a different executable approach or identify the machinery defect. Keep a healthy approach when the round reached its review deadline and shows verified advancement."
 		}
@@ -101,7 +115,7 @@ func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment,
 		if err != nil {
 			return RoundAssessment{}, RoundInput{}, fmt.Errorf("judge item round: %w", err)
 		}
-		if err := json.Unmarshal([]byte(raw), &assessment); err != nil {
+		if err := unmarshalRoundAssessment(raw, &assessment); err != nil {
 			assessment = fallback
 			assessment.Reason = "Round verdict rejected because the response was not valid JSON."
 		} else if rejection := assessment.validate(fallback, phases, canAskHuman); rejection != "" {
@@ -113,10 +127,7 @@ func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment,
 	input := RoundInput{
 		RoundID: uuid.NewString(), Phase: e.Phase, Action: assessment.Action, HeadSHA: e.Head, TreeSHA: e.Tree,
 		Reason: assessment.Reason, NextPhase: assessment.NextPhase, FailureSignature: e.Signature, HumanAction: assessment.HumanAction,
-		Criteria: e.Criteria[:min(len(e.Criteria), MaxReceipts)],
-	}
-	if e.Checklist != nil {
-		input.ChecklistRevision = e.Checklist.Revision
+		CriteriaRevision: e.CriteriaRevision, Criteria: e.Criteria[:min(len(e.Criteria), MaxReceipts)],
 	}
 	var providerTimeout *sessiontimeout.Error
 	if errors.As(e.ProviderError, &providerTimeout) && providerTimeout.Valid() {
@@ -140,8 +151,11 @@ func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment,
 func (v *RoundAssessment) validate(fallback RoundAssessment, phases []string, canAskHuman bool) string {
 	v.Reason = strings.TrimSpace(tracker.RedactGateOutput(v.Reason))
 	v.HumanAction = strings.TrimSpace(tracker.RedactGateOutput(v.HumanAction))
-	if v.Reason == "" || len(v.Reason) > 512 {
-		return "Round verdict rejected because the reason was missing or too long."
+	if len(v.Reason) > 512 {
+		v.Reason = strings.TrimSpace(strings.ToValidUTF8(v.Reason[:512], ""))
+	}
+	if v.Reason == "" {
+		return "Round verdict rejected because the reason was missing."
 	}
 	if fallback.Action == RoundHumanAction && (v.Action != fallback.Action || v.HumanAction != fallback.HumanAction) {
 		return "Round verdict rejected because an explicit human question is still open."
@@ -171,4 +185,64 @@ func (v *RoundAssessment) validate(fallback RoundAssessment, phases []string, ca
 	default:
 		return "Round verdict rejected because the action was unsupported."
 	}
+}
+
+func unmarshalRoundAssessment(raw string, out *RoundAssessment) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("empty round verdict")
+	}
+	if err := decodeSingleRoundAssessment(trimmed, out); err == nil {
+		return nil
+	}
+	var fence markdownfence.Fence
+	var blocks []string
+	var current strings.Builder
+	for _, line := range strings.Split(trimmed, "\n") {
+		wasOpen := fence != ""
+		if fence.Consume(line) {
+			if wasOpen && fence == "" {
+				blocks = append(blocks, strings.TrimSpace(current.String()))
+				current.Reset()
+			}
+			continue
+		}
+		if fence != "" {
+			if current.Len() > 0 {
+				current.WriteByte('\n')
+			}
+			current.WriteString(line)
+		}
+	}
+	var matched RoundAssessment
+	matches := 0
+	for _, block := range blocks {
+		var candidate RoundAssessment
+		if decodeSingleRoundAssessment(block, &candidate) == nil {
+			matched = candidate
+			matches++
+		}
+	}
+	if matches == 1 {
+		*out = matched
+		return nil
+	}
+	if matches > 1 {
+		return errors.New("multiple JSON objects in fenced blocks")
+	}
+	return errors.New("no valid JSON object found")
+}
+
+func decodeSingleRoundAssessment(text string, out *RoundAssessment) error {
+	dec := json.NewDecoder(strings.NewReader(text))
+	var candidate RoundAssessment
+	if err := dec.Decode(&candidate); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("trailing content after JSON object")
+	}
+	*out = candidate
+	return nil
 }

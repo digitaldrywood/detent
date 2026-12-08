@@ -9,7 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 // The runner reports what a turn spent to the execution, which accumulates
@@ -211,6 +215,327 @@ func TestTurnUsageReporter(t *testing.T) {
 	if len(failing.entries) != 2 || failing.entries[0].SourceID != failing.entries[1].SourceID || failing.entries[1].Input != 175 || failing.entries[1].Output != 18 {
 		t.Fatalf("failed observation was not reconciled by stable identity: %+v", failing.entries)
 	}
+	t.Run("multi-turn session usage tracks resumed baseline, live totals, models, and reported costs", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			verifyErr       error
+			retryMode       RetryMode
+			resumeState     store.AgentResumeState
+			turnOneTokens   []AgentTokenUsage
+			turnTwoModel    string
+			turnTwoTokens   AgentTokenUsage
+			turnOneCost     *int64
+			turnTwoCost     *int64
+			wantTurnTwoIn   int64
+			wantTotalIn     int64
+			wantLiveTurnTwo int64
+		}{
+			{
+				name:            "resumed thread without Last breakdown avoids overcounting",
+				turnOneTokens:   []AgentTokenUsage{{InputTokens: 100, TotalTokens: 100, ThreadTotal: &AgentTokenCounts{InputTokens: 100, TotalTokens: 100}}},
+				turnTwoModel:    "model-a",
+				turnTwoTokens:   AgentTokenUsage{InputTokens: 130, TotalTokens: 130, ThreadTotal: &AgentTokenCounts{InputTokens: 130, TotalTokens: 130}},
+				wantTurnTwoIn:   30,
+				wantTotalIn:     130,
+				wantLiveTurnTwo: 130,
+			},
+			{
+				name: "stale intermediate ThreadTotal followed by final delta advances baseline",
+				turnOneTokens: []AgentTokenUsage{
+					{InputTokens: 80, TotalTokens: 80, ThreadTotal: &AgentTokenCounts{InputTokens: 80, TotalTokens: 80}},
+					{InputTokens: 100, TotalTokens: 100},
+				},
+				turnTwoModel:    "model-a",
+				turnTwoTokens:   AgentTokenUsage{InputTokens: 130, TotalTokens: 130, ThreadTotal: &AgentTokenCounts{InputTokens: 130, TotalTokens: 130}},
+				wantTurnTwoIn:   30,
+				wantTotalIn:     130,
+				wantLiveTurnTwo: 130,
+			},
+			{
+				name:            "resumed existing thread with historical tokens retains raw thread total baseline",
+				retryMode:       RetryModeResume,
+				resumeState:     store.AgentResumeState{DetentSessionID: 7, ProviderThreadID: "thread-1", ProviderSessionID: "provider-session-1"},
+				turnOneTokens:   []AgentTokenUsage{{InputTokens: 1100, TotalTokens: 1100, ThreadTotal: &AgentTokenCounts{InputTokens: 1100, TotalTokens: 1100}, Last: &AgentTokenCounts{InputTokens: 100, TotalTokens: 100}}},
+				turnTwoModel:    "model-a",
+				turnTwoTokens:   AgentTokenUsage{InputTokens: 1130, TotalTokens: 1130, ThreadTotal: &AgentTokenCounts{InputTokens: 1130, TotalTokens: 1130}},
+				wantTurnTwoIn:   30,
+				wantTotalIn:     130,
+				wantLiveTurnTwo: 130,
+			},
+			{
+				name:            "fresh correction turn preserves separate model and reported cost",
+				verifyErr:       ErrAgentResumeUnsupported,
+				turnOneTokens:   []AgentTokenUsage{{InputTokens: 100, TotalTokens: 100, ThreadTotal: &AgentTokenCounts{InputTokens: 100, TotalTokens: 100}}},
+				turnTwoModel:    "model-b",
+				turnTwoTokens:   AgentTokenUsage{InputTokens: 30, TotalTokens: 30, ThreadTotal: &AgentTokenCounts{InputTokens: 30, TotalTokens: 30}},
+				turnOneCost:     new(int64(500)),
+				turnTwoCost:     new(int64(700)),
+				wantTurnTwoIn:   30,
+				wantTotalIn:     130,
+				wantLiveTurnTwo: 130,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				info := workspace.Info{Path: t.TempDir(), Branch: "native"}
+				dirty := workspace.RecoveryState{HeadSHA: "head-1", WorkspaceFingerprint: "dirty-1", TrackedPaths: []string{"example.go"}}
+				ws := &completedExecutionWorkspace{
+					retainedExecutionWorkspace: retainedExecutionWorkspace{
+						fakeWorkspaceBackend: &fakeWorkspaceBackend{info: info, recoveryStates: []workspace.RecoveryState{dirty}},
+					},
+					finalizationErr: &workspace.SourceFinalizationIncomplete{Status: workspace.MergePrepareStatusDirty},
+				}
+				exec := &usageFinalizingExecution{retryStepExecution: &retryStepExecution{finalizingTestExecution: &finalizingTestExecution{}}}
+				var sessionStore SessionStore
+				wantSessionPrefix := "session_0"
+				if tc.retryMode == RetryModeResume {
+					checkpoint := executionCheckpoint(&dirty)
+					checkpoint.Resume = "resume_session"
+					exec.recovery = tracker.NativeRecovery{
+						Lease: tracker.NativeLease{ID: "lease-2", MachineID: "machine", FencingToken: 2},
+						Attempts: []tracker.NativeAttempt{{
+							NativeRunData: tracker.NativeRunData{
+								AttemptID: "attempt-prev",
+								MachineID: "machine",
+								Identity:  &tracker.NativeExecutionIdentity{Role: RoleCode, Backend: config.DefaultAgentBackendID, Model: "provider_default"},
+							},
+							Status:     "interrupted",
+							Checkpoint: &checkpoint,
+						}},
+					}
+					sessionStore = &fakeSessionStore{resumeState: tc.resumeState}
+				}
+				var liveInputs []int64
+				agent := &multiTurnUsageBackend{
+					verifyErr: tc.verifyErr,
+					turns: []multiTurnUsageSpec{
+						{
+							model:       "model-a",
+							tokens:      tc.turnOneTokens,
+							threadID:    "thread-1",
+							sessionID:   "provider-session-1",
+							costMicros:  tc.turnOneCost,
+							costSource:  "provider",
+							messageBody: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```",
+						},
+						{
+							model:       tc.turnTwoModel,
+							tokens:      []AgentTokenUsage{tc.turnTwoTokens},
+							threadID:    "thread-1",
+							sessionID:   "provider-session-1",
+							costMicros:  tc.turnTwoCost,
+							costSource:  "provider",
+							messageBody: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```",
+							after: func() {
+								ws.finalizationErr = nil
+								ws.onFinalize = func() {
+									ws.recoveryStates[0] = workspace.RecoveryState{HeadSHA: "head-2", WorkspaceFingerprint: "clean-2"}
+								}
+							},
+						},
+					},
+				}
+				r, err := NewRunner(Dependencies{
+					ProcessSource: emptyProcessSource,
+					Workflow:      config.Workflow{Config: config.Config{}, Prompt: "Complete the native issue"},
+					Workspace:     ws,
+					AgentBackend:  agent,
+					Store:         sessionStore,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := r.Run(t.Context(), RunRequest{
+					Execution:   exec,
+					Issue:       connector.Issue{ID: "native", Identifier: "native#1", State: "In Progress"},
+					Mode:        RunModeImplement,
+					RetryMode:   tc.retryMode,
+					ResumeState: tc.resumeState,
+					OnUsageUpdate: func(u UsageUpdate) error {
+						if u.Tokens.InputTokens > 0 {
+							liveInputs = append(liveInputs, u.Tokens.InputTokens)
+						}
+						return nil
+					},
+				})
+				if err != nil {
+					t.Fatalf("r.Run() error = %v", err)
+				}
+				if result.Tokens.InputTokens != tc.wantTotalIn {
+					t.Fatalf("result.Tokens.InputTokens = %d, want %d", result.Tokens.InputTokens, tc.wantTotalIn)
+				}
+				if len(liveInputs) < 2 || liveInputs[len(liveInputs)-1] != tc.wantLiveTurnTwo {
+					t.Fatalf("live OnUsageUpdate inputs = %v, want final %d", liveInputs, tc.wantLiveTurnTwo)
+				}
+				if len(exec.entries) != 2 {
+					t.Fatalf("recorded usage entries = %+v, want 2 distinct turn entries", exec.entries)
+				}
+				first, second := exec.entries[0], exec.entries[1]
+				if first.SourceID != wantSessionPrefix || second.SourceID != wantSessionPrefix+"_turn_2" {
+					t.Fatalf("source IDs = %q, %q; want %s, %s_turn_2", first.SourceID, second.SourceID, wantSessionPrefix, wantSessionPrefix)
+				}
+				if first.Model != "model-a" || first.Input != 100 || second.Model != tc.turnTwoModel || second.Input != tc.wantTurnTwoIn {
+					t.Fatalf("entries = %+v, want model-a:100 and %s:%d", exec.entries, tc.turnTwoModel, tc.wantTurnTwoIn)
+				}
+				if tc.turnOneCost != nil && (first.ReportedCostMicros == nil || *first.ReportedCostMicros != *tc.turnOneCost) {
+					t.Fatalf("first ReportedCostMicros = %v, want %d", first.ReportedCostMicros, *tc.turnOneCost)
+				}
+				if tc.turnTwoCost != nil && (second.ReportedCostMicros == nil || *second.ReportedCostMicros != *tc.turnTwoCost) {
+					t.Fatalf("second ReportedCostMicros = %v, want %d", second.ReportedCostMicros, *tc.turnTwoCost)
+				}
+			})
+		}
+		t.Run("fresh turn reusing provider IDs resets thread baseline before later resumed turn", func(t *testing.T) {
+			info := workspace.Info{Path: t.TempDir(), Branch: "native"}
+			dirty1 := workspace.RecoveryState{HeadSHA: "head-1", WorkspaceFingerprint: "dirty-1", TrackedPaths: []string{"example.go"}}
+			dirty2 := workspace.RecoveryState{HeadSHA: "head-1", WorkspaceFingerprint: "dirty-2", TrackedPaths: []string{"example.go"}}
+			ws := &completedExecutionWorkspace{
+				retainedExecutionWorkspace: retainedExecutionWorkspace{
+					fakeWorkspaceBackend: &fakeWorkspaceBackend{info: info, recoveryStates: []workspace.RecoveryState{dirty1}},
+				},
+				finalizationErr: &workspace.SourceFinalizationIncomplete{Status: workspace.MergePrepareStatusDirty},
+			}
+			exec := &usageFinalizingExecution{retryStepExecution: &retryStepExecution{finalizingTestExecution: &finalizingTestExecution{}}}
+			var liveInputs []int64
+			msg := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
+			agent := &multiTurnUsageBackend{
+				verifyErrs: []error{ErrAgentResumeUnsupported, nil},
+				turns: []multiTurnUsageSpec{
+					{
+						model:       "model-a",
+						tokens:      []AgentTokenUsage{{InputTokens: 100, TotalTokens: 100, ThreadTotal: &AgentTokenCounts{InputTokens: 100, TotalTokens: 100}}},
+						threadID:    "thread-1",
+						sessionID:   "provider-session-1",
+						messageBody: msg,
+					},
+					{
+						model:       "model-a",
+						tokens:      []AgentTokenUsage{{InputTokens: 30, TotalTokens: 30, ThreadTotal: &AgentTokenCounts{InputTokens: 30, TotalTokens: 30}}},
+						threadID:    "thread-1",
+						sessionID:   "provider-session-1",
+						messageBody: msg,
+						after: func() {
+							ws.recoveryStates[0] = dirty2
+						},
+					},
+					{
+						model:       "model-a",
+						tokens:      []AgentTokenUsage{{InputTokens: 40, TotalTokens: 40, ThreadTotal: &AgentTokenCounts{InputTokens: 40, TotalTokens: 40}}},
+						threadID:    "thread-1",
+						sessionID:   "provider-session-1",
+						messageBody: msg,
+						after: func() {
+							ws.finalizationErr = nil
+							ws.onFinalize = func() {
+								ws.recoveryStates[0] = workspace.RecoveryState{HeadSHA: "head-2", WorkspaceFingerprint: "clean-2"}
+							}
+						},
+					},
+				},
+			}
+			r, err := NewRunner(Dependencies{
+				ProcessSource: emptyProcessSource,
+				Workflow:      config.Workflow{Config: config.Config{}, Prompt: "Complete the native issue"},
+				Workspace:     ws,
+				AgentBackend:  agent,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := r.Run(t.Context(), RunRequest{
+				Execution: exec,
+				Issue:     connector.Issue{ID: "native", Identifier: "native#1", State: "In Progress"},
+				Mode:      RunModeImplement,
+				OnUsageUpdate: func(u UsageUpdate) error {
+					if u.Tokens.InputTokens > 0 {
+						liveInputs = append(liveInputs, u.Tokens.InputTokens)
+					}
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("r.Run() error = %v", err)
+			}
+			if result.Tokens.InputTokens != 140 {
+				t.Fatalf("result.Tokens.InputTokens = %d, want 140", result.Tokens.InputTokens)
+			}
+			if len(liveInputs) < 3 || liveInputs[len(liveInputs)-1] != 140 {
+				t.Fatalf("live OnUsageUpdate inputs = %v, want final 140", liveInputs)
+			}
+			if len(exec.entries) != 3 || exec.entries[0].Input != 100 || exec.entries[1].Input != 30 || exec.entries[2].Input != 10 {
+				t.Fatalf("recorded usage entries = %+v, want 100, 30, 10", exec.entries)
+			}
+			if exec.entries[0].SourceID != "session_0" || exec.entries[1].SourceID != "session_0_turn_2" || exec.entries[2].SourceID != "session_0_turn_3" {
+				t.Fatalf("source IDs = %q, %q, %q; want session_0, session_0_turn_2, session_0_turn_3", exec.entries[0].SourceID, exec.entries[1].SourceID, exec.entries[2].SourceID)
+			}
+		})
+	})
+}
+
+type usageFinalizingExecution struct {
+	*retryStepExecution
+	entries []tracker.NativeUsage
+}
+
+func (e *usageFinalizingExecution) RecordUsage(_ context.Context, entry tracker.NativeUsage) error {
+	e.entries = append(e.entries, entry)
+	return nil
+}
+
+type multiTurnUsageSpec struct {
+	model       string
+	tokens      []AgentTokenUsage
+	threadID    string
+	sessionID   string
+	costMicros  *int64
+	costSource  string
+	messageBody string
+	after       func()
+}
+
+type multiTurnUsageBackend struct {
+	verifyErr   error
+	verifyErrs  []error
+	verifyCalls int
+	turns       []multiTurnUsageSpec
+	calls       int
+}
+
+func (b *multiTurnUsageBackend) VerifyResume(_ context.Context, _ AgentProcessRequest, _ AgentResume) error {
+	if len(b.verifyErrs) > 0 {
+		idx := min(b.verifyCalls, len(b.verifyErrs)-1)
+		b.verifyCalls++
+		return b.verifyErrs[idx]
+	}
+	return b.verifyErr
+}
+
+func (b *multiTurnUsageBackend) RunTurn(_ context.Context, _ AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
+	idx := min(b.calls, len(b.turns)-1)
+	b.calls++
+	spec := b.turns[idx]
+	if onUpdate != nil {
+		for _, tokens := range spec.tokens {
+			if err := onUpdate(AgentUpdate{Type: AgentUpdateTokenUsage, Model: spec.model, Tokens: tokens}); err != nil {
+				return AgentTurnResult{}, err
+			}
+		}
+		if err := onUpdate(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: spec.messageBody}); err != nil {
+			return AgentTurnResult{}, err
+		}
+		if err := onUpdate(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"}); err != nil {
+			return AgentTurnResult{}, err
+		}
+	}
+	if spec.after != nil {
+		spec.after()
+	}
+	return AgentTurnResult{
+		ThreadID:           spec.threadID,
+		SessionID:          spec.sessionID,
+		TurnID:             "turn",
+		ReportedCostMicros: spec.costMicros,
+		CostSource:         spec.costSource,
+	}, nil
 }
 
 // stubExecution satisfies Execution without doing anything, so a test can

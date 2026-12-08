@@ -20,26 +20,53 @@ type AgentTokenCounts struct {
 }
 
 type sessionTokenUsage struct {
-	resumed  bool
-	baseline *AgentTokenCounts
+	resumed         bool
+	prior           *AgentTokenCounts
+	baseline        *AgentTokenCounts
+	lastThreadTotal *AgentTokenCounts
 }
 
 func NewSessionTokenUsage(resumed bool) *sessionTokenUsage {
-	return &sessionTokenUsage{resumed: resumed}
+	return NewSessionTokenUsageWithBaseline(resumed, nil)
+}
+
+func NewSessionTokenUsageWithBaseline(resumed bool, prior *AgentTokenCounts) *sessionTokenUsage {
+	return &sessionTokenUsage{resumed: resumed, prior: CloneAgentTokenCounts(prior)}
+}
+
+func (s *sessionTokenUsage) LastThreadTotal() *AgentTokenCounts {
+	return CloneAgentTokenCounts(s.lastThreadTotal)
 }
 
 func (s *sessionTokenUsage) Normalize(tokens AgentTokenUsage) AgentTokenUsage {
 	if tokens.ThreadTotal == nil {
+		if s.lastThreadTotal != nil {
+			base := AgentTokenCounts{}
+			if s.baseline != nil {
+				base = *s.baseline
+			}
+			s.lastThreadTotal = &AgentTokenCounts{
+				InputTokens:           max(s.lastThreadTotal.InputTokens, base.InputTokens+tokens.InputTokens),
+				CachedInputTokens:     max(s.lastThreadTotal.CachedInputTokens, base.CachedInputTokens+tokens.CachedInputTokens),
+				OutputTokens:          max(s.lastThreadTotal.OutputTokens, base.OutputTokens+tokens.OutputTokens),
+				ReasoningOutputTokens: max(s.lastThreadTotal.ReasoningOutputTokens, base.ReasoningOutputTokens+tokens.ReasoningOutputTokens),
+				TotalTokens:           max(s.lastThreadTotal.TotalTokens, base.TotalTokens+tokens.TotalTokens),
+			}
+		}
 		return tokens
 	}
 	threadTotal := *tokens.ThreadTotal
+	s.lastThreadTotal = &threadTotal
 	if !s.resumed {
 		return agentTokenUsageWithCounts(tokens, threadTotal)
 	}
 	if s.baseline == nil {
 		baseline := AgentTokenCounts{}
-		if tokens.Last != nil {
+		switch {
+		case tokens.Last != nil:
 			baseline = subtractAgentTokenCounts(threadTotal, *tokens.Last)
+		case s.prior != nil:
+			baseline = *s.prior
 		}
 		s.baseline = &baseline
 	}

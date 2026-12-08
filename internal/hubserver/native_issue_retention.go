@@ -119,7 +119,7 @@ func (s *Service) retainClosedWorkItem(ctx context.Context, organization tracker
 	if err != nil {
 		return err
 	}
-	fields, err := s.prepareWorkItemFields(ctx, organization, plan)
+	fields, err := s.PrepareWorkItemFields(ctx, organization, plan)
 	if err != nil {
 		return err
 	}
@@ -127,7 +127,7 @@ func (s *Service) retainClosedWorkItem(ctx context.Context, organization tracker
 	if err != nil {
 		return err
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	version, err := content.PrepareCollaborationVersion(ctx, eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: scope.Project, WorkItemID: candidate.WorkItemID, RecordID: string(candidate.WorkItemID), Revision: int64(plan.Issue.Revision)}, raw)
 	if err != nil {
 		return err

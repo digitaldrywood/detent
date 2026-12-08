@@ -80,7 +80,7 @@ func operatorAuthorizationCause(err error) string {
 	return "unclassified"
 }
 
-func (s *Service) nativeAPIError(c echo.Context, err error, attributes ...any) error {
+func (s *Service) NativeAPIError(c echo.Context, err error, attributes ...any) error {
 	if errors.Is(err, corestore.ErrStorageUnavailable) && !errors.Is(err, mutation.ErrUncertain) {
 		return s.internalAPIError(c, "native_operation_failed", "Native operation could not be completed", err)
 	}
@@ -99,10 +99,10 @@ func (s *Service) nativeAPIError(c echo.Context, err error, attributes ...any) e
 		return c.JSON(http.StatusServiceUnavailable, hubapi.APIErrorResponse{Code: "service_unavailable", Message: message})
 	}
 	if errors.Is(err, receiptstore.ErrExpired) {
-		return s.nativeAPIError(c, commandResponseExpired(), attributes...)
+		return s.NativeAPIError(c, commandResponseExpired(), attributes...)
 	}
 	if errors.Is(err, mutation.ErrUncertain) {
-		return s.refusedAPIError(c, http.StatusConflict, "idempotency_in_progress", mutation.ErrUncertain.Error(), hubapi.APIErrorResponse{Code: "idempotency_in_progress", Message: mutation.ErrUncertain.Error()})
+		return s.RefusedAPIError(c, http.StatusConflict, "idempotency_in_progress", mutation.ErrUncertain.Error(), hubapi.APIErrorResponse{Code: "idempotency_in_progress", Message: mutation.ErrUncertain.Error()})
 	}
 	if errors.Is(err, searchstore.ErrIndexPending) {
 		return c.JSON(http.StatusServiceUnavailable, hubapi.APIErrorResponse{Code: "not_ready", Message: "Search index refresh is pending"})
@@ -154,7 +154,7 @@ func (s *Service) nativeAPIError(c echo.Context, err error, attributes ...any) e
 	}
 	var refusal *apikey.Refusal
 	if errors.As(err, &refusal) {
-		return s.refusedAPIError(c, http.StatusForbidden, refusal.Code, refusal.Message, refusal)
+		return s.RefusedAPIError(c, http.StatusForbidden, refusal.Code, refusal.Message, refusal)
 	}
 	if errors.Is(err, operatortool.ErrAccessDenied) {
 		message := operatortool.ErrAccessDenied.Error()
@@ -162,14 +162,14 @@ func (s *Service) nativeAPIError(c echo.Context, err error, attributes ...any) e
 		if errors.As(err, &denied) {
 			attributes = append(attributes, "authorization_stage", denied.Stage, "authorization_cause", operatorAuthorizationCause(denied.Cause), "cause_class", fmt.Sprintf("%T", denied.Cause), "principal_id", denied.PrincipalID, "authorization_organization_id", denied.OrganizationID, "authorization_project_id", denied.ProjectID)
 		}
-		return s.refusedAPIError(c, http.StatusForbidden, "access_denied", message, hubapi.APIErrorResponse{Code: "access_denied", Message: message}, attributes...)
+		return s.RefusedAPIError(c, http.StatusForbidden, "access_denied", message, hubapi.APIErrorResponse{Code: "access_denied", Message: message}, attributes...)
 	}
 	if errors.Is(err, accessstore.ErrDenied) || errors.Is(err, auth.ErrHostedIdentity) || errors.Is(err, auth.ErrInvalidSession) {
-		return s.refusedAPIError(c, http.StatusForbidden, "access_denied", "Access is no longer available", hubapi.APIErrorResponse{Code: "access_denied", Message: "Access is no longer available"}, append(attributes, "authorization_cause", operatorAuthorizationCause(err), "hosted_reason", auth.HostedIdentityReason(err))...)
+		return s.RefusedAPIError(c, http.StatusForbidden, "access_denied", "Access is no longer available", hubapi.APIErrorResponse{Code: "access_denied", Message: "Access is no longer available"}, append(attributes, "authorization_cause", operatorAuthorizationCause(err), "hosted_reason", auth.HostedIdentityReason(err))...)
 	}
 	var limit *hostedplans.LimitError
 	if errors.As(err, &limit) {
-		return s.refusedAPIError(c, http.StatusTooManyRequests, "allowance_exhausted", limit.Error(), struct {
+		return s.RefusedAPIError(c, http.StatusTooManyRequests, "allowance_exhausted", limit.Error(), struct {
 			Code    string `json:"code"`
 			Message string `json:"message"`
 			*hostedplans.LimitError
@@ -182,7 +182,7 @@ func (s *Service) nativeAPIError(c echo.Context, err error, attributes ...any) e
 			message = "Immutable content storage is not configured; configure object storage to persist payloads"
 		}
 		failure = &hubapi.NativeError{Code: "storage_unreachable", Message: message, Status: http.StatusServiceUnavailable, PublicMessage: true}
-		return s.refusedAPIError(c, failure.Status, failure.Code, failure.Message, failure, attributes...)
+		return s.RefusedAPIError(c, failure.Status, failure.Code, failure.Message, failure, attributes...)
 	}
 	if errors.As(err, &failure) {
 		attributes = append(attributes, failure.LogAttributes...)
@@ -197,16 +197,16 @@ func (s *Service) nativeAPIError(c echo.Context, err error, attributes ...any) e
 			if failure.Status >= http.StatusInternalServerError && failure.Code != "checkout_unavailable" {
 				message = "The requested operation is unavailable"
 			}
-			return s.refusedAPIError(hubapi.WithRetryAfter(c, failure), failure.Status, failure.Code, message, &hubapi.NativeError{Code: failure.Code, Message: message, CurrentRevision: failure.CurrentRevision, Details: failure.Details, Status: failure.Status}, attributes...)
+			return s.RefusedAPIError(hubapi.WithRetryAfter(c, failure), failure.Status, failure.Code, message, &hubapi.NativeError{Code: failure.Code, Message: message, CurrentRevision: failure.CurrentRevision, Details: failure.Details, Status: failure.Status}, attributes...)
 		}
-		return s.refusedAPIError(hubapi.WithRetryAfter(c, failure), failure.Status, failure.Code, message, failure, attributes...)
+		return s.RefusedAPIError(hubapi.WithRetryAfter(c, failure), failure.Status, failure.Code, message, failure, attributes...)
 	}
 	var conflict *operatortool.ConflictError
 	if errors.As(err, &conflict) {
-		return s.refusedAPIError(c, http.StatusConflict, conflict.Code, conflict.Message, conflict)
+		return s.RefusedAPIError(c, http.StatusConflict, conflict.Code, conflict.Message, conflict)
 	}
 	if errors.Is(err, corestore.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
-		return s.nativeAPIError(c, hubapi.NativeNotFound(), "not_found_cause", err.Error())
+		return s.NativeAPIError(c, hubapi.NativeNotFound(), "not_found_cause", err.Error())
 	}
 	if errors.Is(err, tracker.ErrInvalidClaimRequest) || errors.Is(err, tracker.ErrInvalidLeaseRequest) || errors.Is(err, tracker.ErrInvalidWorkEvent) || errors.Is(err, tracker.ErrInvalidCandidateQuery) {
 		return s.trackerAPIError(c, err)
@@ -216,13 +216,13 @@ func (s *Service) nativeAPIError(c echo.Context, err error, attributes ...any) e
 	}
 	var request *operatortool.RequestError
 	if errors.As(err, &request) {
-		return s.refusedAPIError(c, http.StatusUnprocessableEntity, request.Code, request.Message, request)
+		return s.RefusedAPIError(c, http.StatusUnprocessableEntity, request.Code, request.Message, request)
 	}
 	if errors.Is(err, corestore.ErrRevisionConflict) || errors.Is(err, leasestore.ErrAttemptConflict) || errors.Is(err, runnerstore.ErrStaleObservation) {
-		return s.nativeAPIError(c, hubapi.NativeConflict(0), attributes...)
+		return s.NativeAPIError(c, hubapi.NativeConflict(0), attributes...)
 	}
 	if errors.Is(err, mutation.ErrConflict) {
-		return s.nativeAPIError(c, &hubapi.NativeError{Code: "idempotency_conflict", Message: "Request was already used with different content", Status: http.StatusConflict, PublicMessage: true}, attributes...)
+		return s.NativeAPIError(c, &hubapi.NativeError{Code: "idempotency_conflict", Message: "Request was already used with different content", Status: http.StatusConflict, PublicMessage: true}, attributes...)
 	}
 	var mismatch *hubrecords.NativeAttemptIdentityMismatch
 	if errors.As(err, &mismatch) {
@@ -241,7 +241,7 @@ func (s *Service) nativeAPIError(c echo.Context, err error, attributes ...any) e
 
 func (s *Service) registerNativeRoutes(e *echo.Echo) {
 	s.registerOnboardingRoutes(e)
-	e.POST(hubapi.NativeBase+"/local-board-import", s.importLocalBoard, s.requireNativeScope(hubapi.APIScopeOperator))
+	e.POST(hubapi.NativeBase+"/local-board-import", s.importLocalBoard, s.RequireNativeScope(hubapi.APIScopeOperator))
 	s.registerArtifactRoutes(e)
 	s.registerReleaseAuditRoutes(e)
 	s.registerCloudAttachmentRoutes(e)
@@ -250,28 +250,28 @@ func (s *Service) registerNativeRoutes(e *echo.Echo) {
 	s.registerChangeRoutes(e)
 	s.registerBudgetOverrideRoutes(e)
 	s.registerConfigurationRankRoutes(e)
-	read := s.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator)
+	read := s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator)
 	e.GET(hubapi.NativeBase+"/runner-spend", s.getRunnerSpend, read)
-	e.POST(hubapi.NativeBase+"/work-items/:item/attempts/:attempt/token-accounting", s.accountRunnerUsage, s.requireNativeScope(hubapi.APIScopeOperator))
+	e.POST(hubapi.NativeBase+"/work-items/:item/attempts/:attempt/token-accounting", s.accountRunnerUsage, s.RequireNativeScope(hubapi.APIScopeOperator))
 	e.GET(hubapi.NativeBase+"/security-audits/evidence", s.getAuditEvidence, read)
 	e.GET(hubapi.NativeBase+"/security-audits/:session/dispositions", s.getAuditDispositions, read)
 	e.GET(hubapi.NativeBase+"/runner-model-quantiles", s.getRunnerModelQuantiles, read)
 	e.GET(hubapi.NativeBase+"/health/findings", s.getHealthFindings, read)
 	e.GET(hubapi.NativeBase+"/runner-diagnostics", s.getRunnerProjectDiagnostics, read)
-	write := s.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator)
+	write := s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator)
 	e.POST(hubapi.NativeBase+"/security-audits/dispositions", s.postAuditDisposition, write)
 	admin := s.requireInstanceAdmin()
 	policyAdmin := admin
 	if s.config.Hosted != nil {
 		policyAdmin = s.requireOnboardingAdmin()
 	}
-	worker := s.requireNativeScope(hubapi.APIScopeWorker)
+	worker := s.RequireNativeScope(hubapi.APIScopeWorker)
 	e.GET(hubapi.NativeBase+"/runner-sessions/:session", s.getRunnerSession, read)
 	e.GET(hubapi.NativeBase+"/runner-sessions/:session/history/:revision", s.getRunnerSessionHistory, read)
 	e.GET(hubapi.NativeBase+"/runner-processes", s.getRunnerSessionProcesses, worker)
 	e.POST(hubapi.NativeBase+"/runner-sessions/find", s.findRunnerSession, read)
 	e.POST(hubapi.NativeBase+"/runner-sessions", s.mutateRunnerSession, worker)
-	e.GET(hubapi.NativeBase+"/policy", s.getProjectPolicy, s.requireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
+	e.GET(hubapi.NativeBase+"/policy", s.getProjectPolicy, s.RequireNativeScope(hubapi.APIScopeWorker, hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
 	e.PUT(hubapi.NativeBase+"/policy", s.approveProjectPolicy, policyAdmin)
 	e.DELETE(hubapi.NativeBase+"/policy", s.revokeProjectPolicy, policyAdmin)
 	e.POST(hubapi.NativeBase+"/policy/observed", s.observeProjectPolicy, worker)
@@ -290,8 +290,8 @@ func (s *Service) registerNativeRoutes(e *echo.Echo) {
 	}
 	e.POST("/api/v2/tokens/:id/grants", s.grantNativeToken, admin)
 	e.GET(hubapi.NativeBase, s.getNativeProject, read)
-	e.PATCH(hubapi.NativeBase, s.renameProject, s.requireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
-	e.PUT(hubapi.NativeBase+"/icon", s.setProjectIcon, s.requireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
+	e.PATCH(hubapi.NativeBase, s.renameProject, s.RequireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
+	e.PUT(hubapi.NativeBase+"/icon", s.setProjectIcon, s.RequireNativeScope(hubapi.APIScopeOperator, hubapi.APIScopeAdmin))
 	if s.config.Hosted == nil {
 		organization := s.requireConversationOrganization()
 		e.GET(hostedOrganizationBase+"/logo", s.getOrganizationLogo, organization)
@@ -305,7 +305,7 @@ func (s *Service) registerNativeRoutes(e *echo.Echo) {
 	e.GET(hubapi.NativeBase+"/board/status", s.boardModelStatus, read)
 	e.GET(hubapi.NativeBase+"/work-items/export", s.exportNativeWorkItems, read)
 	e.POST(hubapi.NativeBase+"/work-items", s.createNativeIssue, write)
-	e.POST(hubapi.NativeBase+"/scheduled-ci-decisions", s.classifyScheduledFailure, s.requireNativeScope(hubapi.APIScopeOperator))
+	e.POST(hubapi.NativeBase+"/scheduled-ci-decisions", s.classifyScheduledFailure, s.RequireNativeScope(hubapi.APIScopeOperator))
 	e.GET(nativeOrganizationIssuePath, s.getNativeIssue, read)
 	e.GET(hubapi.NativeBase+"/work-items/:item", s.getNativeIssue, read)
 	e.PATCH(hubapi.NativeBase+"/work-items/:item", s.updateNativeIssue, write)
@@ -343,6 +343,12 @@ func (s *Service) registerNativeRoutes(e *echo.Echo) {
 	e.POST(hubapi.NativeBase+"/go-test-receipts/attestations", s.attestGoTestReceipts, worker)
 	e.GET(hubapi.NativeBase+"/go-test-receipts", s.lookupGoTestReceipts, worker)
 	e.POST(hubapi.NativeBase+"/go-test-receipts", s.recordGoTestReceipt, worker)
+	e.POST(hubapi.NativeBase+"/check-jobs", s.submitRemoteCheckJob, worker)
+	e.POST(hubapi.NativeBase+"/check-jobs/claim", s.claimRemoteCheckJob, worker)
+	e.GET(hubapi.NativeBase+"/check-jobs/:job", s.getRemoteCheckJob, read)
+	e.POST(hubapi.NativeBase+"/check-jobs/:job/renew", s.renewRemoteCheckJob, worker)
+	e.POST(hubapi.NativeBase+"/check-jobs/:job/complete", s.completeRemoteCheckJob, worker)
+	e.POST(hubapi.NativeBase+"/check-jobs/:job/cancel", s.cancelRemoteCheckJob, worker)
 	// Stored attempt diffs and the pull request panel.
 	// The diff write is a worker endpoint fenced by the
 	// producer's lease; every read follows the issue's read rule.
@@ -391,14 +397,14 @@ func (s *Service) requireInstanceAdmin() echo.MiddlewareFunc {
 		return s.requireAPIScope(hubapi.APIScopeAdmin)(func(c echo.Context) error {
 			credential, ok := c.Get("hub_api_credential").(hubapi.APICredential)
 			if !ok || credential.NativeOnly {
-				return s.refusedAPIError(c, http.StatusForbidden, "insufficient_scope", "Instance administrator is required", hubapi.APIErrorResponse{Code: "insufficient_scope", Message: "Instance administrator is required"})
+				return s.RefusedAPIError(c, http.StatusForbidden, "insufficient_scope", "Instance administrator is required", hubapi.APIErrorResponse{Code: "insufficient_scope", Message: "Instance administrator is required"})
 			}
 			return next(c)
 		})
 	}
 }
 
-func (s *Service) requireNativeScope(roles ...hubapi.APIScope) echo.MiddlewareFunc {
+func (s *Service) RequireNativeScope(roles ...hubapi.APIScope) echo.MiddlewareFunc {
 	return s.requireHubauthNative(roles...)
 }
 
@@ -430,7 +436,7 @@ func authorizeNativeProject(ctx context.Context, d *database, scope hubscope.Nat
 			if !allowed {
 				return hubapi.NativeNotFound()
 			}
-		} else if err := service.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		} else if err := service.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		project, err := r.Project(ctx, scope.Project)
@@ -462,26 +468,26 @@ func (s *Service) nativeMutationStatus(c echo.Context, status int, command track
 		if request, ok := input.(tracker.NativeRunEvent); ok {
 			return s.nativeRunEventError(c, request, err)
 		}
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSONBlob(status, result)
 }
 
 func (s *Service) executeNativeMutation(ctx context.Context, scope hubscope.NativeScope, options hubapi.NativeCommandOptions, command tracker.Mutation, input any, operation func(context.Context, *sql.Tx, hubscope.NativeScope, time.Time) (any, error)) (result json.RawMessage, resultErr error) {
 	if request, ok := input.(projectSpriteAllocationRequest); ok {
-		return s.setProjectSpriteAllocationRecord(ctx, scope, options.OperationID, request)
+		return s.projectSpriteOps().SetProjectSpriteAllocationRecord(ctx, scope, options.OperationID, request)
 	}
 	if request, ok := input.(CutoverRequest); ok {
-		return s.cutoverProjectRecordCommand(ctx, scope, options, request)
+		return s.githubImportService().CutoverProjectRecordCommand(ctx, scope, options, request)
 	}
 	if request, ok := input.(projectNativeSummaryRequest); ok {
-		return s.projectNativeSummaryRecordCommand(ctx, scope, options, request)
+		return s.githubImportService().ProjectNativeSummaryRecordCommand(ctx, scope, options, request)
 	}
 	if request, ok := input.(tracker.GitHubBatchCommand); ok {
-		return s.commandGitHubBatchRecord(ctx, scope, options.OperationID, request)
+		return s.githubImportService().CommandBatchRecord(ctx, scope, options.OperationID, request)
 	}
 	if request, ok := input.(startGitHubImportRequest); ok {
-		return s.startGitHubImportRecord(ctx, scope, options.OperationID, request)
+		return s.githubImportService().StartImportRecord(ctx, scope, options.OperationID, request)
 	}
 	if s.config.TenantRepository != nil && scope.Project == "" {
 		if request, ok := input.(cloudModelSelectionRequest); ok {
@@ -516,12 +522,12 @@ func (s *Service) nativeCommandReplay(ctx context.Context, scope hubscope.Native
 	if s.config.TenantRepository == nil || s.config.AccessRepository == nil {
 		return nil, false, hubapi.NativeNotFound()
 	}
-	if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
+	if err := s.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return nil, false, err
 	}
 	var receipt eventstore.Receipt
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
 			return err
 		}
 		var err error
@@ -537,6 +543,6 @@ func (s *Service) nativeCommandReplay(ctx context.Context, scope hubscope.Native
 	if receipt.RequestHash != hash {
 		return nil, false, &hubapi.NativeError{Code: "idempotency_conflict", Message: "Idempotency key has different content", Status: http.StatusConflict, PublicMessage: true}
 	}
-	resolved, err := eventstore.NewContent(s.runDetailStore()).Receipt(ctx, receipt)
+	resolved, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, receipt)
 	return resolved, true, err
 }

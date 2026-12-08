@@ -2,10 +2,10 @@
   "version": 1,
   "packages": {
     "github.com/digitaldrywood/detent/internal/cli": {
-      "files": 118,
-      "loc": 30939,
-      "test-files": 148,
-      "test-funcs": 622
+      "files": 114,
+      "loc": 30890,
+      "test-files": 147,
+      "test-funcs": 614
     },
     "github.com/digitaldrywood/detent/internal/cloudentry": {
       "files": 60,
@@ -14,34 +14,30 @@
     "github.com/digitaldrywood/detent/internal/hubclient/api": {
       "files": 48
     },
-    "github.com/digitaldrywood/detent/internal/hubclient/internal/scenariotest": {
-      "loc": 16989
-    },
     "github.com/digitaldrywood/detent/internal/hubserver": {
-      "files": 260,
-      "loc": 54500,
-      "test-files": 365,
-      "test-funcs": 1032
+      "files": 247,
+      "loc": 48934,
+      "test-files": 357,
+      "test-funcs": 913
     },
     "github.com/digitaldrywood/detent/internal/hubserver/postgres": {
-      "files": 148,
-      "loc": 29900
+      "files": 146,
+      "loc": 26678
     },
     "github.com/digitaldrywood/detent/internal/orchestrator": {
-      "files": 104,
-      "loc": 41555,
-      "test-files": 151,
-      "test-funcs": 977
+      "files": 103,
+      "loc": 41078,
+      "test-files": 148,
+      "test-funcs": 971
     },
     "github.com/digitaldrywood/detent/internal/runner": {
-      "files": 61,
-      "loc": 20500,
-      "test-files": 79,
-      "test-funcs": 428
+      "files": 55,
+      "loc": 17301,
+      "test-files": 72,
+      "test-funcs": 382
     },
     "github.com/digitaldrywood/detent/internal/workspace": {
-      "loc": 11500,
-      "test-files": 42
+      "loc": 10819
     }
   }
 }

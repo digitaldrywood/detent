@@ -131,7 +131,7 @@ func TestChangeContentObjects(t *testing.T) {
 	f := newChangeFixture(t, newPostgresNativeService(t, cfg))
 	admin := hostedPostgresAdmin(t, f.service)
 	scope := analyticsTestScope(t, f.nativeFixture)
-	ctx := f.service.contentContext(t.Context())
+	ctx := f.service.ContentContext(t.Context())
 	input := changeTestInput()
 	bundle := changeTestSource(t, &input, bytes.Repeat([]byte("retained source\n"), 20000))
 	input.Validation = &gate.CommandResult{Attribution: "unknown", Command: "make check-land", HeadSHA: input.HeadSHA, TreeSHA: strings.Repeat("d", 40), DurationNS: 123, Output: strings.Repeat("validation output\n", 3000)}
@@ -269,7 +269,7 @@ func TestChangeContentObjects(t *testing.T) {
 	objects.mu.Lock()
 	beforeShared := len(objects.objects)
 	objects.mu.Unlock()
-	repeated, err := prepareChangeContent(f.service.contentContext(t.Context()), string(f.project.OrganizationID), []byte(output))
+	repeated, err := prepareChangeContent(f.service.ContentContext(t.Context()), string(f.project.OrganizationID), []byte(output))
 	if err != nil || repeated != shared {
 		t.Fatalf("shared command output reference changed: before=%+v after=%+v error=%v", shared, repeated, err)
 	}
@@ -379,7 +379,7 @@ func TestChangeContentObjects(t *testing.T) {
 	if !bytes.Equal(response.Body.Bytes(), bundle) {
 		t.Fatal("source was not durable across restart")
 	}
-	ctx = f.service.contentContext(t.Context())
+	ctx = f.service.ContentContext(t.Context())
 	for _, org := range []tracker.OrganizationID{"org_alpha", "org_beta"} {
 		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
 			return w.CreateAccessOrganization(t.Context(), accessstore.Organization{OrganizationID: org, Name: string(org), Slug: strings.ReplaceAll(string(org), "_", "-"), CreatedAt: now})
@@ -435,11 +435,11 @@ func TestChangeContentWithoutLegacyDatabase(t *testing.T) {
 		}()
 		contentService := &Service{config: Config{RunDetails: &memoryRunDetails{}}}
 		payload := []byte("retained source metadata")
-		ref, err := contentService.runDetailStore().StoreDetail(t.Context(), "org_first", payload)
+		ref, err := contentService.RunDetailStore().StoreDetail(t.Context(), "org_first", payload)
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := hubcontent.ReadChangeContent(contentService.contentContext(t.Context()), "org_first", ref)
+		got, err := hubcontent.ReadChangeContent(contentService.ContentContext(t.Context()), "org_first", ref)
 		if err != nil || !bytes.Equal(got, payload) {
 			t.Fatalf("immutable content = %q, %v", got, err)
 		}
@@ -504,7 +504,7 @@ func TestChangeContentWithoutLegacyDatabase(t *testing.T) {
 			t.Run(string(org), func(t *testing.T) {
 				service := &Service{config: Config{TenantRepository: repository, Hosted: &hostedplans.HostedConfig{OrganizationID: string(org)}, RunDetails: objects}}
 				newContext := func() (context.Context, *hubcontent.ChangeContent) {
-					ctx := service.contentContext(t.Context())
+					ctx := service.ContentContext(t.Context())
 					owner := ctx.Value(hubcontent.ChangeContentKey{}).(*hubcontent.ChangeContent)
 					return ctx, owner
 				}
@@ -601,7 +601,7 @@ func TestChangeContentWithoutLegacyDatabase(t *testing.T) {
 					t.Fatalf("invalid cached reference was accepted: %v", err)
 				}
 				local := &Service{config: Config{TenantRepository: repository, RunDetails: objects}, localOrganization: string(org)}
-				got, err = hubcontent.ReadStoredPayload(local.contentContext(t.Context()), ref.Key)
+				got, err = hubcontent.ReadStoredPayload(local.ContentContext(t.Context()), ref.Key)
 				if err != nil || !bytes.Equal(got, raw) {
 					t.Fatalf("canonical local tenant payload read: %v", err)
 				}
@@ -635,7 +635,7 @@ func TestChangeContentWithoutLegacyDatabase(t *testing.T) {
 					t.Fatalf("conversation context retargeted a bound tenant: %v", err)
 				}
 				unscoped := &Service{config: Config{TenantRepository: repository, RunDetails: objects}}
-				if _, err := hubcontent.ReadStoredPayload(unscoped.contentContext(t.Context()), ref.Key); !errors.Is(err, hubcontent.ErrContentStorageUnconfigured) {
+				if _, err := hubcontent.ReadStoredPayload(unscoped.ContentContext(t.Context()), ref.Key); !errors.Is(err, hubcontent.ErrContentStorageUnconfigured) {
 					t.Fatalf("key selected an unbound tenant: %v", err)
 				}
 			})
@@ -728,7 +728,7 @@ func TestChangeContentWithoutLegacyDatabase(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		content := eventstore.NewContent(f.service.runDetailStore())
+		content := eventstore.NewContent(f.service.RunDetailStore())
 		row, err := content.PrepareEvidence(ctx, eventstore.Evidence{OrganizationID: org, ChangeID: f.change.ID, Kind: "review"}, raw)
 		if err != nil {
 			t.Fatal(err)

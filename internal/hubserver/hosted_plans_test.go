@@ -1172,7 +1172,7 @@ func TestHostedNativeMutationConsumption(t *testing.T) {
 	recountBytes := func(t *testing.T) int64 {
 		t.Helper()
 		var total int64
-		content := eventstore.NewContent(f.service.runDetailStore())
+		content := eventstore.NewContent(f.service.RunDetailStore())
 		rows, err := admin.QueryContext(t.Context(), `SELECT v.project_id,v.work_item_id,v.record_id,v.revision,v.payload_object_key,v.payload_sha256,v.payload_bytes,v.payload_content_bytes,
     EXISTS(SELECT 1 FROM issues i WHERE i.organization_id=v.organization_id AND i.project_id=v.project_id AND i.native_id=v.record_id AND i.revision=v.revision),
     EXISTS(SELECT 1 FROM native_comments c WHERE c.organization_id=v.organization_id AND c.project_id=v.project_id AND c.id=v.record_id AND c.revision=v.revision)
@@ -1592,7 +1592,7 @@ func TestHostedNativeMutationConsumption(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					content := eventstore.NewContent(f.service.runDetailStore())
+					content := eventstore.NewContent(f.service.RunDetailStore())
 					historical, err := content.PrepareEvent(ctx, scope.Organization, legacyEvent)
 					if err != nil {
 						t.Fatal(err)
@@ -1602,7 +1602,7 @@ func TestHostedNativeMutationConsumption(t *testing.T) {
 						t.Fatal(err)
 					}
 					if err := repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-						if err := f.service.authorizeAccessScope(ctx, w, scope, true); err != nil {
+						if err := f.service.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 							return err
 						}
 						if _, err := w.AppendEvent(ctx, historical); err != nil {

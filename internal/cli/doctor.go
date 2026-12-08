@@ -254,7 +254,6 @@ type doctorDeps struct {
 	gitLandingCredential func(context.Context, string) error
 	gitTracked           func(context.Context, string) (bool, error)
 	workflowSourcePolicy doctorWorkflowSourcePolicyFunc
-	scheduleOwnership    doctorScheduleOwnershipProbe
 	autoPromoteConnector func(workflowconfig.Config) (doctorAutoPromoteConnector, error)
 	proposalConnector    func(globalconfig.Config, string, workflowconfig.Config) (doctorWorkflowProposalConnector, error)
 	modelProbe           func(context.Context, doctorRouteModelProbeRequest) error
@@ -525,13 +524,6 @@ func runDoctor(ctx context.Context, cfg doctorConfig, opts options, deps doctorD
 				return checkDoctorMeteredBillingAuth(jobCtx, globalConfig, deps, binaryEnvironment)
 			},
 		})
-		jobs = append(jobs, doctorCheckJob{
-			Name: "Lessons",
-			Run: func(jobCtx context.Context) []doctorCheck {
-				return checkDoctorLessonCaptures(jobCtx, globalConfig, deps)
-			},
-		})
-
 	}
 	jobs = append(jobs,
 		doctorCheckJob{
@@ -562,12 +554,6 @@ func runDoctor(ctx context.Context, cfg doctorConfig, opts options, deps doctorD
 			Name: "Ignored lane signals",
 			Run: func(jobCtx context.Context) []doctorCheck {
 				return []doctorCheck{checkDoctorLaneSignals(jobCtx, boot, cfg.ProjectID, deps)}
-			},
-		},
-		doctorCheckJob{
-			Name: "Fleet staleness",
-			Run: func(jobCtx context.Context) []doctorCheck {
-				return []doctorCheck{checkDoctorFleetStaleness(jobCtx, boot, cfg.ProjectID, deps)}
 			},
 		},
 		doctorCheckJob{
@@ -1250,9 +1236,6 @@ func (d doctorDeps) withDefaults() doctorDeps {
 	if d.workflowSourcePolicy == nil {
 		d.workflowSourcePolicy = defaults.workflowSourcePolicy
 	}
-	if d.scheduleOwnership == nil {
-		d.scheduleOwnership = defaults.scheduleOwnership
-	}
 	if d.autoPromoteConnector == nil {
 		d.autoPromoteConnector = defaults.autoPromoteConnector
 	}
@@ -1306,7 +1289,6 @@ func defaultDoctorDeps() doctorDeps {
 		gitLandingCredential: defaultDoctorLandingCredential,
 		gitTracked:           defaultGitTracked,
 		workflowSourcePolicy: defaultDoctorWorkflowSourcePolicy,
-		scheduleOwnership:    defaultDoctorScheduleOwnership,
 		autoPromoteConnector: defaultDoctorAutoPromoteConnector,
 		modelProbe:           defaultDoctorRouteModelProbe,
 		modelCatalogProbe:    defaultDoctorBackendModelCatalogProbe,

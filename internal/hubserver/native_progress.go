@@ -122,7 +122,7 @@ func (o nativeProgressOwner) validateProgressLeaseWriter(ctx context.Context, wr
 
 func (o nativeProgressOwner) authorizePublication(ctx context.Context, expectedSequence *int64) error {
 	return o.service.config.TenantRepository.WriteTenant(ctx, o.scope.Organization, corestore.Serving, func(writer tenantstore.Writer) error {
-		if err := o.service.authorizeAccessScope(ctx, writer, o.scope, true); err != nil {
+		if err := o.service.AuthorizeAccessScope(ctx, writer, o.scope, true); err != nil {
 			return err
 		}
 		if err := o.validateProgressLeaseWriter(ctx, writer); err != nil || expectedSequence == nil {
@@ -208,7 +208,7 @@ func (o nativeProgressOwner) loadReceipt(ctx context.Context, project, issue, id
 	var receipt eventstore.Receipt
 	var found bool
 	err := o.service.config.TenantRepository.ReadTenant(ctx, o.scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-		if err := o.service.authorizeAccessScope(ctx, reader, o.scope, false); err != nil {
+		if err := o.service.AuthorizeAccessScope(ctx, reader, o.scope, false); err != nil {
 			return err
 		}
 		if o.scope.Credential.Scope == hubapi.APIScopeWorker {
@@ -254,7 +254,7 @@ func (o nativeProgressOwner) loadReceipt(ctx context.Context, project, issue, id
 	if !found {
 		return nativeProgressReceipt{}, false, nil
 	}
-	raw, err := eventstore.NewContent(o.service.runDetailStore()).Receipt(o.service.runDetailContext(ctx), receipt)
+	raw, err := eventstore.NewContent(o.service.RunDetailStore()).Receipt(o.service.runDetailContext(ctx), receipt)
 	if err != nil {
 		return nativeProgressReceipt{}, false, err
 	}
@@ -391,14 +391,14 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 		}
 		startingSequence = revision
 	} else {
-		current, _, err := o.service.readWorkItemRecord(ctx, o.scope, record.IssueID)
+		current, _, err := o.service.ReadWorkItemRecord(ctx, o.scope, record.IssueID)
 		if err != nil {
 			return progresscheck.Record{}, err
 		}
 		startingSequence = current.EventSequence
 	}
 	if o.expectedRevision > 0 {
-		current, _, err := o.service.readWorkItemRecord(ctx, o.scope, record.IssueID)
+		current, _, err := o.service.ReadWorkItemRecord(ctx, o.scope, record.IssueID)
 		if err != nil {
 			return progresscheck.Record{}, err
 		}
@@ -420,6 +420,7 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 		return retained, nil
 	}
 	attempts := slices.Clip(o.request.Attempts)
+	startRefusals := slices.Clip(o.request.StartRefusals)
 	for _, reference := range record.Decision.RetrievedEvidence {
 		if reference.SourceSHA != "" && reference.SourceReceipt == nil {
 			return progresscheck.Record{}, hubapi.NativeInvalid("Retrieved source receipt is unavailable")
@@ -500,7 +501,7 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 	var defectMutation preparedWorkItemRecordMutation
 	body := nativeProgressCommentBody(record)
 	if record.Decision.Outcome == progresscheck.SystemDefect {
-		defectBody := issueorigin.Stamp(record.Decision.DefectBody, issueorigin.Origin{Kind: "worker", Instance: nativeProgressIncidentInstance(attempts, record.Decision.Evidence), Source: record.RequestID, Fingerprint: issueorigin.Fingerprint("progress-check:" + record.Decision.DefectKey)})
+		defectBody := issueorigin.Stamp(record.Decision.DefectBody, issueorigin.Origin{Kind: "worker", Instance: nativeProgressIncidentInstance(attempts, startRefusals, record.Decision.Evidence), Source: record.RequestID, Fingerprint: issueorigin.Fingerprint("progress-check:" + record.Decision.DefectKey)})
 		defectScope := commentScope
 		defectScope.ProgressOrigin = &o
 		defectScope.Action, defectScope.ActionItem = operatortool.FileIssue, ""
@@ -577,7 +578,7 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 	if err != nil {
 		return progresscheck.Record{}, err
 	}
-	content := eventstore.NewContent(o.service.runDetailStore())
+	content := eventstore.NewContent(o.service.RunDetailStore())
 	contentCtx := o.service.runDetailContext(ctx)
 	hash, err := hubapi.CommandHash(stored)
 	if err != nil {
@@ -596,7 +597,7 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 		if err := lockRunnerCredential(ctx, writer, o.scope); err != nil {
 			return err
 		}
-		if err := o.service.authorizeAccessScope(ctx, writer, commentScope, true); err != nil {
+		if err := o.service.AuthorizeAccessScope(ctx, writer, commentScope, true); err != nil {
 			return err
 		}
 		lockRecord := record
@@ -677,16 +678,25 @@ func (o nativeProgressOwner) publishTenantOnce(ctx context.Context, record progr
 	return record, nil
 }
 
-func nativeProgressIncidentInstance(attempts []progresscheck.Attempt, evidence []string) string {
+func nativeProgressIncidentInstance(attempts []progresscheck.Attempt, startRefusals []progresscheck.StartRefusal, evidence []string) string {
 	var instance string
 	for _, attempt := range attempts {
-		if !progresscheck.Failed(attempt.Outcome) || !slices.Contains(evidence, attempt.ID) {
+		if !attempt.IsFailureEvidence() || !slices.Contains(evidence, attempt.ID) {
 			continue
 		}
 		if attempt.Attribution != "instance" || attempt.Instance == "" || (instance != "" && instance != attempt.Instance) {
 			return "progress-check"
 		}
 		instance = attempt.Instance
+	}
+	for _, refusal := range startRefusals {
+		if !slices.Contains(evidence, refusal.ID) {
+			continue
+		}
+		if refusal.Instance == "" || (instance != "" && instance != refusal.Instance) {
+			return "progress-check"
+		}
+		instance = refusal.Instance
 	}
 	if instance == "" {
 		return "progress-check"
@@ -736,7 +746,7 @@ type terminalProgressFacts struct {
 
 func (o terminalProgressOwner) facts(ctx context.Context, r tenantstore.Reader, input *progresscheck.Publication) (terminalProgressFacts, error) {
 	var facts terminalProgressFacts
-	if err := o.service.authorizeAccessScope(ctx, r, o.scope, input != nil); err != nil {
+	if err := o.service.AuthorizeAccessScope(ctx, r, o.scope, input != nil); err != nil {
 		return facts, err
 	}
 	project, err := r.Project(ctx, o.scope.Project)
@@ -1006,7 +1016,7 @@ func (o terminalProgressOwner) publish(ctx context.Context, input progresscheck.
 	}
 	var replay eventstore.Receipt
 	err = o.service.config.TenantRepository.WriteTenant(ctx, o.scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := o.service.authorizeAccessScope(ctx, w, o.scope, true); err != nil {
+		if err := o.service.AuthorizeAccessScope(ctx, w, o.scope, true); err != nil {
 			return err
 		}
 		if _, err := w.LockWorkItem(ctx, o.scope.Project, o.item); err != nil {

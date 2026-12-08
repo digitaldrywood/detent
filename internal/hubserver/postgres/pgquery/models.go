@@ -2075,6 +2075,21 @@ type LeasePolicyBinding struct {
 	SelectorTags      []string
 }
 
+type LeaseStartRefusal struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	LeaseID        string
+	FencingToken   int64
+	IssueID        int64
+	WorkItemID     string
+	RunnerID       string
+	Stage          string
+	Signature      string
+	RefusedAt      time.Time
+	EvidenceID     string
+	RecordedAt     time.Time
+}
+
 type LinkedIssueSource struct {
 	OrganizationID       tracker.OrganizationID
 	ProjectID            tracker.ProjectID
@@ -2243,6 +2258,9 @@ type NativeAttempt struct {
 	VerdictNextStep                    *string
 	VerdictDisposition                 *string
 	VerdictRoundID                     *string
+	RetryAttempt                       pgtype.Int4
+	RetryEligibleAt                    *time.Time
+	RetrySignature                     *string
 }
 
 type NativeAttemptEvent struct {
@@ -3159,6 +3177,19 @@ type NativePrPublication struct {
 	ExternalURL       string
 }
 
+type NativePreProviderRetry struct {
+	OrganizationID   tracker.OrganizationID
+	ProjectID        tracker.ProjectID
+	IssueID          int64
+	RunnerID         string
+	FailureSignature string
+	Streak           int32
+	RetryEligibleAt  time.Time
+	AttemptID        string
+	FencingToken     int64
+	UpdatedAt        time.Time
+}
+
 type NativeRelationshipPage struct {
 	OrganizationID    tracker.OrganizationID
 	ProjectID         tracker.ProjectID
@@ -3446,6 +3477,8 @@ type OrganizationSpritePool struct {
 	TodoThreshold      int32
 	OverflowSlots      int32
 	MaxSpriteSlots     int32
+	TemplateSprite     string
+	SourceCheckpointID string
 }
 
 type PlatformAccessKey struct {
@@ -4389,10 +4422,6 @@ type ProjectOnboardingPage struct {
 	PageStepsItemDetail                                       []string
 	PageSteps                                                 []int64
 	PageReady                                                 []bool
-	PageRunnersItemLocalChecksValueBackendSignInItemID        []string
-	PageRunnersItemLocalChecksValueBackendSignInItemKind      []string
-	PageRunnersItemLocalChecksValueBackendS605ef26c606d9b86   []string
-	PageRunnersItemLocalChecksValueBackendSignIn              []int64
 	PageRunnersItemRunnerLifecycleValueLifec8ea6fd88cf8986bb  []string
 	PageRunnersItemRunnerLifecycleValueLifec356b72452359a842  []int64
 	PageRunnersItemRunnerLifecycleValueLifecyclereportState   []string
@@ -4404,6 +4433,11 @@ type ProjectOnboardingPage struct {
 	PageRunnersItemRunnerLifecycleValueLastTransitionAt       []time.Time
 	PageRunnersItemRunnerLifecycleValueConse6206ae7683f5a82b  []int64
 	PageRunnersItemRunnerLifecycle                            []bool
+	PageRunnersItemLocalChecksValueBackendSignInItemID        []string
+	PageRunnersItemLocalChecksValueBackendSignInItemKind      []string
+	PageRunnersItemLocalChecksValueBackendS605ef26c606d9b86   []string
+	PageRunnersItemLocalChecksValueBackendSignIn              []int64
+	PageRunnersItemRunnerCheckOnly                            []bool
 }
 
 type ProjectOnboardingPageAccess struct {
@@ -4599,6 +4633,7 @@ type ProviderReservation struct {
 	ObservedAt         time.Time
 	ResetAt            *time.Time
 	Reason             string
+	AccountLabel       string
 }
 
 type ProviderReservationModel struct {
@@ -4719,6 +4754,40 @@ type ReleaseDelivery struct {
 	AssociatedAt   time.Time
 }
 
+type RemoteCheckJob struct {
+	OrganizationID      tracker.OrganizationID
+	ProjectID           tracker.ProjectID
+	JobID               string
+	IdempotencyKey      string
+	WorkItemID          string
+	HeadSHA             string
+	BaseSHA             string
+	GitRef              string
+	Command             string
+	RequiredCapability  string
+	RequiredOs          string
+	RequiredArch        string
+	Status              string
+	RequestedByRunnerID string
+	ClaimedByRunnerID   string
+	LeaseToken          string
+	LeaseExpiresAt      *time.Time
+	Attempt             int32
+	MaxAttempts         int32
+	ExitCode            pgtype.Int4
+	OutputSummary       string
+	OutputTruncated     bool
+	ArtifactID          string
+	RunnerOs            string
+	RunnerArch          string
+	GoVersion           string
+	FailureAttribution  string
+	CreatedAt           time.Time
+	StartedAt           *time.Time
+	FinishedAt          *time.Time
+	UpdatedAt           time.Time
+}
+
 type ReportAttemptFact struct {
 	OrganizationID tracker.OrganizationID
 	AttemptID      string
@@ -4768,6 +4837,69 @@ type ReportEventFact struct {
 	PhaseTimingStatus       string
 	ActivityStage           string
 	ActivityNoChangeStatus  string
+}
+
+type ReportHourlyActor struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	BucketStart    time.Time
+	ActorKind      string
+	ActorID        string
+	ActorName      string
+	CompletedCount int32
+}
+
+type ReportHourlyRollup struct {
+	OrganizationID         tracker.OrganizationID
+	ProjectID              tracker.ProjectID
+	BucketStart            time.Time
+	FiledCount             int32
+	FiledPeople            int32
+	FiledAgents            int32
+	FiledAutomation        int32
+	FiledUnknown           int32
+	CompletedCount         int32
+	CancelledCount         int32
+	ChangesLanded          int32
+	WorkedCount            int32
+	ReworkedCount          int32
+	FailedAttempts         int32
+	FailedInfra            int32
+	FailedIssue            int32
+	Tokens                 int64
+	InputTokens            int64
+	CachedTokens           int64
+	CostMicros             int64
+	UsageComplete          bool
+	CompletionCostMicros   int64
+	CompletionCostComplete bool
+	CycleSecondsSum        float64
+	CycleSecondsCount      int32
+	CycleB0                int32
+	CycleB1                int32
+	CycleB2                int32
+	CycleB3                int32
+	CycleB4                int32
+	CycleB5                int32
+	CycleB6                int32
+	CycleB7                int32
+	CycleB8                int32
+	CycleB9                int32
+	CycleB10               int32
+	CycleB11               int32
+	CycleB12               int32
+	CycleB13               int32
+	CycleB14               int32
+	CycleB15               int32
+	RefreshedAt            time.Time
+}
+
+type ReportRollupCoverage struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	CoveredFrom    time.Time
+	CoveredTo      time.Time
+	RefreshedAt    time.Time
 }
 
 type ReportShippedRollup struct {
@@ -5398,6 +5530,14 @@ type RunnerProjectSkill struct {
 	ReportedAt     time.Time
 }
 
+type RunnerProjectSkillReport struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	RunnerID       string
+	ReportedAt     time.Time
+	HasSkills      bool
+}
+
 type RunnerProviderModelEffort struct {
 	OrganizationID tracker.OrganizationID
 	RunnerID       string
@@ -5419,6 +5559,7 @@ type RunnerProviderReport struct {
 	Availability       string
 	ObservedAt         time.Time
 	ResetAt            *time.Time
+	AccountLabel       string
 }
 
 type RunnerProviderReportModel struct {

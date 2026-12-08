@@ -174,7 +174,7 @@ func blockOnAuditReview(t *testing.T, f dispatchGuardFixture, run securityaudit.
 func seedBlockedAuditReview(t *testing.T, f dispatchGuardFixture, item tracker.NativeIssue, run securityaudit.Run) (eventstore.Change, tracker.ChangeVersion, eventstore.Evidence) {
 	t.Helper()
 	ctx := t.Context()
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	const changeID = "change_shared_audit"
 	change, err := content.PrepareChange(ctx, item.OrganizationID, auditRecoveryJSON(t, tracker.ChangeRequest{ID: changeID, OrganizationID: item.OrganizationID, ProjectID: item.ProjectID, WorkItemID: item.WorkItemID, Title: "Example change", Revision: 1, CreatedAt: f.now, UpdatedAt: f.now}))
 	if err != nil {
@@ -217,7 +217,7 @@ func publishNewerBlockedAuditVersion(t *testing.T, f dispatchGuardFixture, chang
 	t.Helper()
 	ctx := t.Context()
 	version.ID, version.Number, version.HeadSHA = hubapi.NewID("version"), 2, strings.Repeat("c", 40)
-	row, err := eventstore.NewContent(f.service.runDetailStore()).PrepareVersion(ctx, change.OrganizationID, auditRecoveryJSON(t, version))
+	row, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareVersion(ctx, change.OrganizationID, auditRecoveryJSON(t, version))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +241,7 @@ func seedAuditDispositionReceipt(t *testing.T, f dispatchGuardFixture, changeID 
 	t.Helper()
 	ctx := t.Context()
 	value := securityaudit.Disposition{AuditRunID: runID, FindingID: request.FindingID, Status: securityaudit.DispositionFalsePositive, Evidence: request.Evidence, ServiceIdentity: securityaudit.ServiceIdentity(string(f.project.ID)), RecordedAt: f.service.config.Clock().UTC()}
-	ref, err := f.service.runDetailStore().StoreDetail(ctx, string(f.project.OrganizationID), auditRecoveryJSON(t, value))
+	ref, err := f.service.RunDetailStore().StoreDetail(ctx, string(f.project.OrganizationID), auditRecoveryJSON(t, value))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +279,7 @@ func (s auditRecoveryPauseStore) StoreDetail(ctx context.Context, org string, ra
 func postAuditDispositionDuringStop(t *testing.T, f dispatchGuardFixture, itemPath, dispositions string, command securityaudit.DispositionCommand, blocked tracker.NativeIssue) *httptest.ResponseRecorder {
 	t.Helper()
 	prepared := make(chan struct{})
-	pause := auditRecoveryPauseStore{DetailStore: f.service.runDetailStore(), prepare: sync.OnceFunc(func() { close(prepared) }), resume: make(chan struct{})}
+	pause := auditRecoveryPauseStore{DetailStore: f.service.RunDetailStore(), prepare: sync.OnceFunc(func() { close(prepared) }), resume: make(chan struct{})}
 	f.service.config.RunDetails = pause
 	resume := sync.OnceFunc(func() { close(pause.resume) })
 	request := newHubAPIRequest(t, http.MethodPost, dispositions, testHubAdminToken, command).WithContext(t.Context())
@@ -410,7 +410,7 @@ func TestHubOwnedBlockedRecoveryR2ProviderClaim(t *testing.T) {
 	claim.ProviderCandidates[0].Revision = preview.Items[0].Revision
 	rejected := claim
 	rejected.ProviderCandidates = append([]tracker.NativeCapacityCandidate(nil), claim.ProviderCandidates...)
-	rejected.ProviderCandidates[0].Requirement.Model = "unavailable"
+	rejected.ProviderCandidates[0].Requirement.Backend = "unavailable"
 	response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", f.worker, rejected)
 	if after := f.reload(t); response.Code == http.StatusOK || after.Revision != blocked.Revision || after.State != "Blocked" {
 		t.Errorf("unavailable provider returned HTTP %d and left %s at revision %d", response.Code, after.State, after.Revision)

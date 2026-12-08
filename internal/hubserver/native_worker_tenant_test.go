@@ -224,7 +224,7 @@ func TestReviewTerminalLease(t *testing.T) {
 				}
 				if test.landed && (!test.otherLeaseOnly || index == 0) {
 					now := time.Now().UTC().Truncate(time.Microsecond)
-					content := eventstore.NewContent(service.runDetailStore())
+					content := eventstore.NewContent(service.RunDetailStore())
 					changeID, versionID := hubapi.NewID("change"), hubapi.NewID("version")
 					changeRaw, err := json.Marshal(tracker.ChangeRequest{ID: changeID, OrganizationID: "org_startup", ProjectID: "prj_runner", WorkItemID: lease.WorkItemID, Title: "Example", Revision: 1, CreatedAt: now, UpdatedAt: now})
 					if err != nil {

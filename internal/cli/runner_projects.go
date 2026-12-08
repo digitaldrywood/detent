@@ -438,6 +438,10 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 	}
 	p.mu.Unlock()
 	locked = false
+	if p.runtime != nil {
+		projectsChanged := len(registered.Projects) != len(current.Projects) || (len(current.Projects) > 0 && !reflect.DeepEqual(registered.Projects, current.Projects))
+		changed = projectsChanged || !maps.Equal(registered.Client.NativeProjects, current.Client.NativeProjects)
+	}
 	if changed && p.apply != nil {
 		return p.apply(ctx, current)
 	}
@@ -650,7 +654,31 @@ func runnerProjectsForIdentity(ctx context.Context, cfg globalconfig.Config, cli
 					continue
 				}
 				selected.Paused = desired.Paused
-				selected.GlobalWorker.AllowLocalBinding = new(desired.AllowLocalBinding)
+				preserved := false
+				if !desired.Applied {
+					for _, prev := range previous {
+						if prev.ID == selected.ID {
+							if prev.GlobalWorker.AllowLocalBinding != nil {
+								selected.GlobalWorker.AllowLocalBinding = new(*prev.GlobalWorker.AllowLocalBinding)
+							}
+							preserved = true
+							break
+						}
+					}
+				}
+				if !preserved && selected.GlobalWorker.AllowLocalBinding == nil {
+					selected.GlobalWorker.AllowLocalBinding = new(desired.AllowLocalBinding)
+				}
+			} else {
+				for _, prev := range previous {
+					if prev.ID == selected.ID {
+						selected.Paused = prev.Paused
+						if prev.GlobalWorker.AllowLocalBinding != nil {
+							selected.GlobalWorker.AllowLocalBinding = new(*prev.GlobalWorker.AllowLocalBinding)
+						}
+						break
+					}
+				}
 			}
 		}
 		cfg.Projects = append(cfg.Projects, selected)

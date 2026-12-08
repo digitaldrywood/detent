@@ -22,7 +22,7 @@ func (a hubChangeApplication) readChangeListRecords(ctx context.Context, args op
 	if err := s.authorizeProjectRecord(ctx, scope, false); err != nil {
 		return result, err
 	}
-	if _, _, err := s.readWorkItemRecord(ctx, scope, args.ItemID); err != nil {
+	if _, _, err := s.ReadWorkItemRecord(ctx, scope, args.ItemID); err != nil {
 		return result, err
 	}
 	ctx = s.archiveContext(ctx, scope, args.ArchiveURL)

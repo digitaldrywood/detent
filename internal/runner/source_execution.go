@@ -46,9 +46,9 @@ func nativeSourceRework(change *NativeChange, message string) string {
 
 func sourceFinalizationPrompt(status workspace.MergePrepareStatus) string {
 	if status == workspace.MergePrepareStatusConflict {
-		return "The runner paused the rebase at unresolved conflicts. Inspect git status, resolve the conflicts, and stage the resolutions for host finalization. The runner owns native rebase continuation and commit signing."
+		return "A rebase is in progress or your branch does not yet include the fetched target base. Inspect git status, resolve any conflicts, integrate the fetched target base if needed, and finish or abort any in-progress rebase with git rebase --continue or git rebase --abort."
 	}
-	return "The workspace has uncommitted changes. Inspect git status, stage any remaining issue changes for host finalization, and discard unintended changes you produced. The runner owns native rebase continuation and commit signing."
+	return "The workspace has uncommitted changes. Inspect git status, commit or stage any remaining issue changes on this attempt branch, and discard unintended changes you produced."
 }
 
 type sourceRepair struct {

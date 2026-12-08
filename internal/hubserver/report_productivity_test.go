@@ -2,6 +2,7 @@ package hubserver
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -22,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
@@ -301,7 +303,7 @@ func TestOrganizationProductivity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("owner credential status=%d: %v", status, err)
 			}
-			raw, err := service.transitionNativeIssueTenant(t.Context(), hubscope.NativeScope{Organization: org, Project: projects[0], Credential: owner}, string(id), tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "filer-transition-" + string(id)}, ExpectedRevision: 1, State: "Done", Reason: "user_requested"})
+			raw, err := service.TransitionNativeIssueTenant(t.Context(), hubscope.NativeScope{Organization: org, Project: projects[0], Credential: owner}, string(id), tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: "filer-transition-" + string(id)}, ExpectedRevision: 1, State: "Done", Reason: "user_requested"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -670,7 +672,7 @@ func TestOrganizationProductivityTenant(t *testing.T) {
 	foreign := newNativeFixture(t, f.service, f.project.OrganizationID+"_second", "foreign")
 	now := f.service.config.Clock().UTC().Truncate(time.Microsecond)
 	for _, fixture := range []nativeFixture{f, foreign} {
-		productivitySeedItem(t.Context(), t, f.service.config.TenantRepository, eventstore.NewContent(f.service.runDetailStore()), fixture.project.OrganizationID, fixture.project.ID, tracker.NativeWorkItemID("wi_"+string(fixture.project.ID)), 1, fixture.project.Name, "Todo", "", nil, tracker.Actor{Kind: "human", PrincipalID: "person_one"}, now, nil)
+		productivitySeedItem(t.Context(), t, f.service.config.TenantRepository, eventstore.NewContent(f.service.RunDetailStore()), fixture.project.OrganizationID, fixture.project.ID, tracker.NativeWorkItemID("wi_"+string(fixture.project.ID)), 1, fixture.project.Name, "Todo", "", nil, tracker.Actor{Kind: "human", PrincipalID: "person_one"}, now, nil)
 	}
 
 	f.service.config.Hosted = &hostedplans.HostedConfig{OrganizationID: string(f.project.OrganizationID)}
@@ -965,4 +967,41 @@ func BenchmarkOrganizationProductivity(b *testing.B) {
 			b.Fatalf("projects=%d want8", len(report.Projects))
 		}
 	}
+}
+
+type diagnosticsPostgresFixture struct {
+	repository   *postgres.Repository
+	admin        *sql.DB
+	details      *memoryRunDetails
+	hosted       hostedSecurityFixture
+	owner        hostedSecurityUser
+	organization tracker.OrganizationID
+}
+
+func diagnosticsPostgresFixtures(t *testing.T) []diagnosticsPostgresFixture {
+	t.Helper()
+	repository, admin := projectRecordPostgresWithAdmin(t, 4)
+	fixtures := []diagnosticsPostgresFixture{}
+	for _, organization := range []tracker.OrganizationID{"org_first", "org_second"} {
+		details := &memoryRunDetails{}
+		hosted, owner := newChangePolicyPostgresTenantFixture(t, repository, organization, details)
+		hosted.service.workerCancel()
+		<-hosted.service.workerDone
+		<-hosted.service.secretRewrapDone
+		if err := hosted.service.stopGitHubWebhookMaintenance(); err != nil {
+			t.Fatal(err)
+		}
+		hosted.service.dashboard.stop()
+		hosted.service.outbox.stop()
+		hosted.service.stopHostedBilling()
+		hosted.service.stopIssueMailer()
+		hosted.service.config.TenantRepository, hosted.service.config.AccessRepository = repository, repository
+		fixtures = append(fixtures, diagnosticsPostgresFixture{repository: repository, admin: admin, details: details, hosted: hosted, owner: owner, organization: organization})
+	}
+	return fixtures
+}
+
+func diagnosticsFixtureAttempts(ctx context.Context, t testing.TB, f diagnosticsPostgresFixture, project tracker.ProjectID, item tracker.NativeWorkItemID, prefix string, population, objects int, started, updated time.Time, data tracker.NativeRunData) {
+	t.Helper()
+	hubtest.SeedDiagnosticAttempts(ctx, t, f.repository, f.admin, f.details, f.organization, project, item, prefix, population, objects, started, updated, data)
 }

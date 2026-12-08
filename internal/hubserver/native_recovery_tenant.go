@@ -30,45 +30,45 @@ import (
 
 func (s *Service) getNativeRecoveryTenant(c echo.Context, params url.Values) error {
 	if hubapi.ValidateNativeQuery(params, "view", "projection", "detail") != nil {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("view supports recovery"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("view supports recovery"))
 	}
 	if params.Get("detail") != "" && params.Get("detail") != "full" && params.Get("detail") != "summary" {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("detail supports full or summary"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("detail supports full or summary"))
 	}
 	ctx := c.Request().Context()
 	ctx = s.runDetailContext(ctx)
-	ctx = s.contentContext(ctx)
+	ctx = s.ContentContext(ctx)
 	if params.Get("detail") == "summary" || params.Get("detail") == "" && c.Request().Header.Get("X-Detent-Recovery-Detail") == "summary" {
 		ctx = context.WithValue(ctx, attemptSummaryContextKey{}, true)
 	}
 	if params.Has("projection") || c.Request().Header.Get("X-Detent-Recovery-Projection") != "" {
 		if params.Get("projection") != "bounded" && c.Request().Header.Get("X-Detent-Recovery-Projection") != "bounded" || params.Has("limit") || params.Has("cursor") {
-			return s.nativeAPIError(c, hubapi.NativePublicInvalid("Recovery projection supports bounded"))
+			return s.NativeAPIError(c, hubapi.NativePublicInvalid("Recovery projection supports bounded"))
 		}
 		result, err := s.readNativeRecoveryTenant(ctx, hubscope.NativeRequestScope(c), c.Param("item"))
 		if err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		result.Issue = s.nativeIssueResponse(result.Issue)
 		if err := s.fitNativeRecovery(ctx, hubscope.NativeRequestScope(c), c.Request().URL.EscapedPath(), &result, c.Request().Header.Get("X-Detent-Recovery-Body") == "fragments"); err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		return c.JSON(http.StatusOK, result)
 	}
 	if params.Has("limit") || params.Has("cursor") {
 		result, err := s.readNativeRecoveryPageTenant(ctx, hubscope.NativeRequestScope(c), c.Param("item"), c.Request().URL.EscapedPath(), params)
 		if err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		return c.JSON(http.StatusOK, result)
 	}
 	result, err := s.readNativeRecoveryFactsTenant(ctx, hubscope.NativeRequestScope(c), c.Param("item"), false)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if attemptSummaryRead(ctx) {
 		if err := projectNativeRecovery(&result); err != nil {
-			return s.nativeAPIError(c, fmt.Errorf("project recovery response: %w", err))
+			return s.NativeAPIError(c, fmt.Errorf("project recovery response: %w", err))
 		}
 	} else {
 		slices.Sort(result.Read.Omitted)
@@ -112,6 +112,7 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 	var latestAttemptID string
 	var events []eventstore.Event
 	var mergeHistoryTruncated bool
+	var startRefusals []leasestore.StartRefusalReceipt
 	var projectSequence int64
 	var continuationEligible *bool
 	var ownsLiveLease bool
@@ -120,7 +121,7 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		return tracker.NativeRecovery{}, hubapi.NativeRunEventStorageUnavailable()
 	}
 	err := snapshotRepository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		project, err := r.Project(ctx, scope.Project)
@@ -136,6 +137,12 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 		}
 		if !scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(row.ActorPrincipalID)}) {
 			return corestore.ErrNotFound
+		}
+		if refusalReader, ok := r.(leasestore.StartRefusalReader); ok {
+			startRefusals, err = refusalReader.ListWorkItemStartRefusals(ctx, scope.Project, row.ID, leasestore.MaxStartRefusalsPerRead)
+			if err != nil {
+				return err
+			}
 		}
 		eligible, known, err := readRunnerRecoveryEligibility(ctx, r, scope, row.NativeID)
 		if err != nil {
@@ -417,7 +424,13 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 	if err != nil {
 		return result, fmt.Errorf("read PostgreSQL recovery facts: %w", hubapi.ProjectRecordError(err))
 	}
-	result.Issue, err = s.hydrateWorkItemRecord(ctx, row, version)
+	if len(startRefusals) > 0 {
+		result.StartRefusals = make([]tracker.NativeStartRefusalReceipt, 0, len(startRefusals))
+		for _, receipt := range startRefusals {
+			result.StartRefusals = append(result.StartRefusals, receipt.TrackerReceipt())
+		}
+	}
+	result.Issue, err = s.HydrateWorkItemRecord(ctx, row, version)
 	if err != nil {
 		return result, fmt.Errorf("hydrate recovery work item: %w", err)
 	}
@@ -484,7 +497,7 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 	var landingValue *tracker.NativeLandingReceipt
 	if landingReceipt.AttemptID != "" {
 		landingAttemptID = landingReceipt.AttemptID
-		value, err := eventstore.NewContent(s.runDetailStore()).LandingReceipt(ctx, landingReceipt)
+		value, err := eventstore.NewContent(s.RunDetailStore()).LandingReceipt(ctx, landingReceipt)
 		if err != nil {
 			return result, fmt.Errorf("read recovery landing receipt: %w", err)
 		}
@@ -495,7 +508,7 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 	}
 	inspectCandidates := func(candidates []checkpointAttemptCandidate) error {
 		for _, candidate := range candidates {
-			value, err := eventstore.NewContent(s.runDetailStore()).Event(ctx, candidate.event)
+			value, err := eventstore.NewContent(s.RunDetailStore()).Event(ctx, candidate.event)
 			if err != nil {
 				return fmt.Errorf("read recovery checkpoint event: %w", err)
 			}
@@ -682,7 +695,7 @@ func (s *Service) readNativeRecoveryFactsTenant(ctx context.Context, scope hubsc
 }
 
 func (s *Service) readNativeRecoveryPageTenant(ctx context.Context, scope hubscope.NativeScope, item, path string, params url.Values) (tracker.NativeRecovery, error) {
-	ctx = s.contentContext(ctx)
+	ctx = s.ContentContext(ctx)
 	limit, cursor, key, err := s.readNativePageLimit(ctx, scope, path, params, 1, 1)
 	if err != nil {
 		return tracker.NativeRecovery{}, err
@@ -692,7 +705,7 @@ func (s *Service) readNativeRecoveryPageTenant(ctx context.Context, scope hubsco
 	var version eventstore.CollaborationVersion
 	var change eventstore.Change
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		project, err := r.Project(ctx, scope.Project)
@@ -732,7 +745,7 @@ func (s *Service) readNativeRecoveryPageTenant(ctx context.Context, scope hubsco
 		}
 	}
 	var issue tracker.NativeIssue
-	issue, err = s.hydrateWorkItemRecord(ctx, row, version)
+	issue, err = s.HydrateWorkItemRecord(ctx, row, version)
 	if err != nil {
 		return tracker.NativeRecovery{}, err
 	}
@@ -789,7 +802,7 @@ func (s *Service) readRecoveryEvidenceRecordTenant(ctx context.Context, scope hu
 	var hydrate func() ([]byte, error)
 	content := eventstore.NewContent(s.runDetailStoreFor(ctx))
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		current, err := r.WorkItem(ctx, scope.Project, item.NativeID)
@@ -992,7 +1005,7 @@ func (s *Service) readNativeRecoveryAttemptSnapshot(ctx context.Context, scope h
 		return hubrecords.TenantAttemptSnapshot{}, hubapi.NativeRunEventStorageUnavailable()
 	}
 	err := snapshotRepository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		workItem, err := r.WorkItem(ctx, scope.Project, tracker.NativeWorkItemID(item))

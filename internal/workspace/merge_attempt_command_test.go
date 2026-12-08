@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"sync/atomic"
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
+	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
 )
 
 type fakeFencedProcess struct {
@@ -59,4 +62,107 @@ func TestStartAttemptCommandFencesUnknownGitSubcommand(t *testing.T) {
 			t.Fatalf("started=%v finished=%v, want both true", proc.started, proc.finished)
 		}
 	})
+}
+
+type countingFencedOwner struct {
+	reserved atomic.Int64
+	started  atomic.Int64
+	finished atomic.Int64
+}
+
+func (c *countingFencedOwner) owner(context.Context, Info, Issue, string) (ValidationProcess, error) {
+	c.reserved.Add(1)
+	return &countingFencedProcess{counter: c}, nil
+}
+
+type countingFencedProcess struct {
+	counter *countingFencedOwner
+}
+
+func (p *countingFencedProcess) Started(context.Context, procgroup.Identity) error {
+	p.counter.started.Add(1)
+	return nil
+}
+
+func (p *countingFencedProcess) Finished(context.Context, gate.CommandResult, error) error {
+	p.counter.finished.Add(1)
+	return nil
+}
+
+func TestStartAttemptCommandLocalGitWriteBudget(t *testing.T) {
+	t.Parallel()
+
+	repo := gitfixture.SourceRepo(t)
+	attempt := AttemptWorkspace{
+		Organization: "org_example",
+		Project:      "prj_example",
+		Attempt:      "attempt_11111111111111111111111111111111",
+	}
+
+	t.Run("local read-only inspections make zero fenced session writes", func(t *testing.T) {
+		counter := &countingFencedOwner{}
+		ctx := WithValidationProcessOwner(t.Context(), counter.owner)
+		ctx = WithAttemptWorkspace(ctx, attempt)
+
+		inspections := []struct {
+			name string
+			args []string
+		}{
+			{name: "rev-parse HEAD", args: []string{"rev-parse", "HEAD"}},
+			{name: "symbolic-ref HEAD", args: []string{"symbolic-ref", "--quiet", "--short", "HEAD"}},
+			{name: "merge-base", args: []string{"merge-base", "HEAD", "HEAD"}},
+			{name: "bounded for-each-ref", args: []string{"for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes"}},
+			{name: "ls-files stage", args: []string{"ls-files", "--stage", "-z"}},
+			{name: "diff-tree raw", args: []string{"diff-tree", "--root", "--no-commit-id", "--raw", "--no-abbrev", "--no-renames", "-r", "-m", "-z", "HEAD"}},
+			{name: "cat-file type", args: []string{"cat-file", "-t", "HEAD"}},
+			{name: "rev-list count", args: []string{"rev-list", "--count", "HEAD"}},
+		}
+
+		for _, tc := range inspections {
+			if _, err := gitexec.Run(ctx, repo, tc.args...); err != nil {
+				t.Fatalf("%s (%v) failed: %v", tc.name, tc.args, err)
+			}
+		}
+
+		if got := counter.reserved.Load(); got != 0 {
+			t.Fatalf("local read-only inspections reserved %d fenced sessions, want 0", got)
+		}
+		if got := counter.started.Load(); got != 0 {
+			t.Fatalf("local read-only inspections recorded %d fenced starts, want 0", got)
+		}
+		if got := counter.finished.Load(); got != 0 {
+			t.Fatalf("local read-only inspections recorded %d fenced finishes, want 0", got)
+		}
+	})
+
+	fencedCommands := []struct {
+		name string
+		args []string
+	}{
+		{name: "unbounded for-each-ref", args: []string{"for-each-ref", "--format=%(refname)", "refs/remotes"}},
+		{name: "checkout", args: []string{"checkout", "HEAD"}},
+		{name: "diff HEAD", args: []string{"diff", "HEAD"}},
+	}
+
+	for _, tc := range fencedCommands {
+		t.Run("fenced "+tc.name, func(t *testing.T) {
+			counter := &countingFencedOwner{}
+			ctx := WithValidationProcessOwner(t.Context(), counter.owner)
+			ctx = WithAttemptWorkspace(ctx, attempt)
+
+			if _, err := gitexec.Run(ctx, repo, tc.args...); err != nil {
+				t.Fatalf("%s (%v) failed: %v", tc.name, tc.args, err)
+			}
+
+			if got := counter.reserved.Load(); got != 1 {
+				t.Fatalf("%s reserved %d fenced sessions, want 1", tc.name, got)
+			}
+			if got := counter.started.Load(); got != 1 {
+				t.Fatalf("%s recorded %d fenced starts, want 1", tc.name, got)
+			}
+			if got := counter.finished.Load(); got != 1 {
+				t.Fatalf("%s recorded %d fenced finishes, want 1", tc.name, got)
+			}
+		})
+	}
 }

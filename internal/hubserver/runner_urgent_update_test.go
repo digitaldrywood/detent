@@ -45,7 +45,7 @@ func TestUrgentRunnerUpdateHeartbeatSurvivesReplayExpiry(t *testing.T) {
 
 			requireNativeStatus(t, performHubAPIRequest(t, s, http.MethodPut, path, testHubAdminToken, urgentRunnerUpdateChange{ExpectedRevision: urgent.Revision, Version: "1.2.5", Confirm: true, IdempotencyKey: "second"}), http.StatusAccepted)
 			clock.Store(start.Add(commandReceiptRetention + time.Second).UnixNano())
-			ctx := s.contentContext(t.Context())
+			ctx := s.ContentContext(t.Context())
 			if err := s.retainCommandPayloads(ctx, s.config.Clock()); err != nil {
 				t.Fatal(err)
 			}

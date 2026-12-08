@@ -2,15 +2,15 @@
 SELECT * FROM organization_sprite_pools WHERE organization_id=$1;
 
 -- name: PutSpritePool :one
-INSERT INTO organization_sprite_pools(organization_id,min_runners,max_runners,idle_seconds,bootstrap_object_key,configured_by,revision,isolation_tier,share_idle_capacity,placement_mode,todo_threshold,overflow_slots,max_sprite_slots)
-SELECT sqlc.arg(organization_id),sqlc.arg(min_runners),sqlc.arg(max_runners),sqlc.arg(idle_seconds),sqlc.narg(bootstrap_object_key),sqlc.arg(configured_by),1,sqlc.arg(isolation_tier),sqlc.arg(share_idle_capacity),sqlc.arg(placement_mode),sqlc.arg(todo_threshold),sqlc.arg(overflow_slots),sqlc.arg(max_sprite_slots)
+INSERT INTO organization_sprite_pools(organization_id,min_runners,max_runners,idle_seconds,bootstrap_object_key,configured_by,revision,isolation_tier,share_idle_capacity,placement_mode,todo_threshold,overflow_slots,max_sprite_slots,template_sprite,source_checkpoint_id)
+SELECT sqlc.arg(organization_id),sqlc.arg(min_runners),sqlc.arg(max_runners),sqlc.arg(idle_seconds),sqlc.narg(bootstrap_object_key),sqlc.arg(configured_by),1,sqlc.arg(isolation_tier),sqlc.arg(share_idle_capacity),sqlc.arg(placement_mode),sqlc.arg(todo_threshold),sqlc.arg(overflow_slots),sqlc.arg(max_sprite_slots),sqlc.arg(template_sprite),sqlc.arg(source_checkpoint_id)
 WHERE sqlc.arg(expected_revision)::bigint=0
-ON CONFLICT (organization_id) DO UPDATE SET min_runners=EXCLUDED.min_runners,max_runners=EXCLUDED.max_runners,idle_seconds=EXCLUDED.idle_seconds,bootstrap_object_key=EXCLUDED.bootstrap_object_key,configured_by=EXCLUDED.configured_by,revision=organization_sprite_pools.revision+1,isolation_tier=EXCLUDED.isolation_tier,share_idle_capacity=EXCLUDED.share_idle_capacity,placement_mode=EXCLUDED.placement_mode,todo_threshold=EXCLUDED.todo_threshold,overflow_slots=EXCLUDED.overflow_slots,max_sprite_slots=EXCLUDED.max_sprite_slots
+ON CONFLICT (organization_id) DO UPDATE SET min_runners=EXCLUDED.min_runners,max_runners=EXCLUDED.max_runners,idle_seconds=EXCLUDED.idle_seconds,bootstrap_object_key=EXCLUDED.bootstrap_object_key,configured_by=EXCLUDED.configured_by,revision=organization_sprite_pools.revision+1,isolation_tier=EXCLUDED.isolation_tier,share_idle_capacity=EXCLUDED.share_idle_capacity,placement_mode=EXCLUDED.placement_mode,todo_threshold=EXCLUDED.todo_threshold,overflow_slots=EXCLUDED.overflow_slots,max_sprite_slots=EXCLUDED.max_sprite_slots,template_sprite=EXCLUDED.template_sprite,source_checkpoint_id=EXCLUDED.source_checkpoint_id
 WHERE organization_sprite_pools.revision=sqlc.arg(expected_revision)
 RETURNING *;
 
 -- name: UpdateSpritePool :one
-UPDATE organization_sprite_pools SET min_runners=sqlc.arg(min_runners),max_runners=sqlc.arg(max_runners),idle_seconds=sqlc.arg(idle_seconds),bootstrap_object_key=sqlc.narg(bootstrap_object_key),configured_by=sqlc.arg(configured_by),revision=revision+1,isolation_tier=sqlc.arg(isolation_tier),share_idle_capacity=sqlc.arg(share_idle_capacity),placement_mode=sqlc.arg(placement_mode),todo_threshold=sqlc.arg(todo_threshold),overflow_slots=sqlc.arg(overflow_slots),max_sprite_slots=sqlc.arg(max_sprite_slots)
+UPDATE organization_sprite_pools SET min_runners=sqlc.arg(min_runners),max_runners=sqlc.arg(max_runners),idle_seconds=sqlc.arg(idle_seconds),bootstrap_object_key=sqlc.narg(bootstrap_object_key),configured_by=sqlc.arg(configured_by),revision=revision+1,isolation_tier=sqlc.arg(isolation_tier),share_idle_capacity=sqlc.arg(share_idle_capacity),placement_mode=sqlc.arg(placement_mode),todo_threshold=sqlc.arg(todo_threshold),overflow_slots=sqlc.arg(overflow_slots),max_sprite_slots=sqlc.arg(max_sprite_slots),template_sprite=sqlc.arg(template_sprite),source_checkpoint_id=sqlc.arg(source_checkpoint_id)
 WHERE organization_id=sqlc.arg(organization_id) AND revision=sqlc.arg(expected_revision) RETURNING *;
 
 -- name: SpriteAllocation :one

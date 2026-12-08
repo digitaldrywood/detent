@@ -20,6 +20,20 @@ func ClearGitEnvironment() error {
 	return nil
 }
 
+func ClearManagedGoCacheEnvironment() error {
+	for _, key := range []string{
+		"DETENT_GO_BUILD_CACHE_NAMESPACE",
+		"DETENT_GO_PIN_SCRATCH_ROOT",
+		"DETENT_GO_PIN_SCRATCH",
+		"GOCACHEPROG",
+	} {
+		if err := os.Unsetenv(key); err != nil {
+			return fmt.Errorf("clear %s: %w", key, err)
+		}
+	}
+	return nil
+}
+
 func UseGitHubFixtureRemote(t testing.TB, checkout, fixture, repository string) {
 	t.Helper()
 	git := func(args ...string) {

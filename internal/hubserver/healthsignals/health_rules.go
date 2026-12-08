@@ -1,8 +1,6 @@
 package healthsignals
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -17,15 +15,16 @@ import (
 var ErrReadLimit = errors.New("health observation exceeds bounded read")
 
 const (
-	Interval       = time.Minute
-	InstanceWindow = 5 * time.Minute
-	FlowWindow     = 30 * time.Minute
-	ReopenWindow   = time.Hour
-	HistoryWindow  = 24 * time.Hour
-	ProjectLimit   = 100
-	RunnerLimit    = 1000
-	ReadLimit      = 10000
-	EvidenceLimit  = 20
+	Interval               = time.Minute
+	InstanceWindow         = 5 * time.Minute
+	RemoteCheckQueueWindow = 2 * time.Minute
+	FlowWindow             = 30 * time.Minute
+	ReopenWindow           = time.Hour
+	HistoryWindow          = 24 * time.Hour
+	ProjectLimit           = 100
+	RunnerLimit            = 1000
+	ReadLimit              = 10000
+	EvidenceLimit          = 20
 )
 
 type Subject struct {
@@ -139,31 +138,35 @@ func ScopeEvidence(evidence Evidence, project tracker.ProjectID) Evidence {
 }
 
 type Runner struct {
-	ID        string
-	Projects  []string
-	Heartbeat time.Time
-	CreatedAt time.Time
-	Leases    int
-	FreeSlots int
+	ID               string
+	Projects         []string
+	Heartbeat        time.Time
+	CreatedAt        time.Time
+	Leases           int
+	FreeSlots        int
+	Sprite           bool
+	SpriteWakeFailed bool
 }
 
 type Project struct {
-	Scheduled       ScheduledValidation
-	ID              string
-	Candidates      int
-	CandidateIDs    map[string]bool
-	CandidateSince  time.Time
-	LastLanding     time.Time
-	FreeSlots       int
-	RefreshAt       time.Time
-	RefreshDuration time.Duration
-	RefusalReasons  []string
-	RefusalEvents   []string
-	Claims          int
-	DependencyGated int
-	HeldCount       int
-	HeldBlockers    []string
-	HoldSince       time.Time
+	Scheduled               ScheduledValidation
+	ID                      string
+	Candidates              int
+	CandidateIDs            map[string]bool
+	CandidateSince          time.Time
+	LastLanding             time.Time
+	FreeSlots               int
+	RefreshAt               time.Time
+	RefreshDuration         time.Duration
+	RefusalReasons          []string
+	RefusalEvents           []string
+	Claims                  int
+	DependencyGated         int
+	HeldCount               int
+	HeldBlockers            []string
+	HoldSince               time.Time
+	QueuedRemoteChecks      int
+	OldestQueuedRemoteCheck time.Time
 }
 
 type Wait struct {
@@ -185,12 +188,11 @@ type Snapshot struct {
 }
 
 func NewFinding(signal, class, kind, id, summary, action string, projects []string, evidence Evidence) Finding {
-	sum := sha256.Sum256([]byte(signal + "\x00" + kind + "\x00" + id))
 	evidence.Signatures = slices.Clone(evidence.Signatures[:min(len(evidence.Signatures), EvidenceLimit)])
 	evidence.EventIDs = slices.Clone(evidence.EventIDs[:min(len(evidence.EventIDs), EvidenceLimit)])
 	evidence.AttemptIDs = slices.Clone(evidence.AttemptIDs[:min(len(evidence.AttemptIDs), EvidenceLimit)])
 	evidence.WorkItemIDs = slices.Clone(evidence.WorkItemIDs[:min(len(evidence.WorkItemIDs), EvidenceLimit)])
-	return Finding{Fingerprint: hex.EncodeToString(sum[:]), Signal: signal, Class: class, Subject: Subject{kind, id}, Projects: slices.Clone(projects), Severity: "attention", Summary: summary, NextAction: action, Evidence: evidence}
+	return Finding{Fingerprint: healthstore.FindingFingerprint(signal, kind, id), Signal: signal, Class: class, Subject: Subject{kind, id}, Projects: slices.Clone(projects), Severity: "attention", Summary: summary, NextAction: action, Evidence: evidence}
 }
 
 func HeartbeatFinding(now time.Time, r Runner) (Finding, bool) {
@@ -198,8 +200,52 @@ func HeartbeatFinding(now time.Time, r Runner) (Finding, bool) {
 	if baseline.IsZero() {
 		baseline = r.CreatedAt
 	}
+	if r.Sprite && r.Leases == 0 {
+		if r.SpriteWakeFailed {
+			return NewFinding(
+				"runner_heartbeat_gap",
+				"instance",
+				"runner",
+				r.ID,
+				"Enrolled Sprite runner failed to wake from standby.",
+				"The runner operator checks the Sprite pool secret, Fly Sprites API reachability, and Sprite runner status.",
+				r.Projects,
+				Evidence{Counts: map[string]int{"leases": r.Leases}, Reason: "sprite_wake_failed"},
+			), true
+		}
+		return NewFinding(
+			"runner_heartbeat_gap",
+			"instance",
+			"runner",
+			r.ID,
+			"Enrolled runner has not sent a heartbeat for five minutes.",
+			"The runner operator checks the runner process and its Hub connection.",
+			r.Projects,
+			Evidence{Counts: map[string]int{"leases": r.Leases}},
+		), false
+	}
 	active := (r.Leases > 0 || len(r.Projects) > 0) && !baseline.IsZero() && now.Sub(baseline) >= InstanceWindow
 	return NewFinding("runner_heartbeat_gap", "instance", "runner", r.ID, "Enrolled runner has not sent a heartbeat for five minutes.", "The runner operator checks the runner process and its Hub connection.", r.Projects, Evidence{Counts: map[string]int{"leases": r.Leases}}), active
+}
+
+func RemoteCheckQueueFinding(now time.Time, p Project) (Finding, bool) {
+	wait := time.Duration(0)
+	if !p.OldestQueuedRemoteCheck.IsZero() && now.After(p.OldestQueuedRemoteCheck) {
+		wait = now.Sub(p.OldestQueuedRemoteCheck)
+	}
+	active := p.QueuedRemoteChecks > 0 && !p.OldestQueuedRemoteCheck.IsZero() && wait >= RemoteCheckQueueWindow
+	finding := NewFinding(
+		"remote_check_queue_stalled",
+		"instance",
+		"project",
+		p.ID,
+		"Queued remote check jobs have waited more than two minutes without being claimed.",
+		"The runner operator checks Sprite wake status and matching remote-check runner availability.",
+		[]string{p.ID},
+		Evidence{Counts: map[string]int{"queued_remote_checks": p.QueuedRemoteChecks, "wait_seconds": int(wait / time.Second)}},
+	)
+	finding.ConditionSince = p.OldestQueuedRemoteCheck
+	return finding, active
 }
 
 func DeadManFinding(now time.Time, p Project) (Finding, bool) {
@@ -320,6 +366,7 @@ func Evaluate(now time.Time, snapshot Snapshot) []Finding {
 		add(DependencyHoldFinding(now, p))
 		add(SchedulerFinding(now, p))
 		add(RefusalFinding(p))
+		add(RemoteCheckQueueFinding(now, p))
 	}
 	for _, w := range snapshot.Waits {
 		add(HumanWaitFinding(now, w))

@@ -29,7 +29,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/mutation"
-	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -136,18 +135,16 @@ func (s *Service) prepareNativeLandingAuthority(ctx context.Context, scope hubsc
 }
 
 type preparedNativeRunEvent struct {
-	checklistRevision string
-	checklistChanges  []tracker.ExecutionCheckUpdate
-	dependencies      *preparedRunnerDependencies
-	independent       *preparedIndependentRepairs
-	claimDisposition  string
-	completion        *hubrecords.AttachmentEvidencePublication
-	authority         NativeRunEventAuthority
-	attempt           leasestore.AttemptEvent
-	history           eventstore.Event
-	artifactList      attachment.ArchiveReference
-	previousAttempt   leasestore.Attempt
-	previousEvent     eventstore.Event
+	dependencies     *preparedRunnerDependencies
+	independent      *preparedIndependentRepairs
+	claimDisposition string
+	completion       *hubrecords.AttachmentEvidencePublication
+	authority        NativeRunEventAuthority
+	attempt          leasestore.AttemptEvent
+	history          eventstore.Event
+	artifactList     attachment.ArchiveReference
+	previousAttempt  leasestore.Attempt
+	previousEvent    eventstore.Event
 }
 
 func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope.NativeScope, item string, request tracker.NativeRunEvent) (result json.RawMessage, resultErr error) {
@@ -177,7 +174,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 	if s.config.NativeRunEvents == nil || s.config.TenantRepository == nil || scope.Project == "" || item == "" {
 		return nil, hubapi.NativeRunEventStorageUnavailable()
 	}
-	store := s.runDetailStore()
+	store := s.RunDetailStore()
 	if store == nil {
 		return nil, hubcontent.ErrContentStorageUnconfigured
 	}
@@ -235,7 +232,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		command.Sequences = append(command.Sequences, event.Data.Sequence)
 	}
 	if err := s.readNativeRunCommand(ctx, scope, command, func(ctx context.Context, r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
 			return err
 		}
 		if command.Completion {
@@ -468,7 +465,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		s.recordWorkerHubVersion(previousRunData, &request.Data)
 	}
 	if disposition := request.Data.Disposition; !termination && request.Type == "run.finished" && request.Data.Outcome == "succeeded" && disposition != nil && disposition.Status == "blocked" && !disposition.HumanAction && disposition.ReasonCode == "" && len(disposition.BlockerEvidence) > 0 && (previousRunData == nil || !nativeUsageCorrection(*previousRunData, request.Data)) {
-		project, err := s.readProjectMetadata(ctx, scope)
+		project, err := s.ReadProjectMetadata(ctx, scope)
 		if err != nil {
 			return nil, err
 		}
@@ -503,8 +500,6 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 	if cleanupPredecessor != nil {
 		landingState = cleanupPredecessor.event.FromState
 	}
-	var checklist *tracker.ExecutionChecklist
-	var checklistRead bool
 	for i, event := range events {
 		predecessor := cleanupData
 		if committed := committedCleanupData[event.Data.Sequence]; committed != nil {
@@ -736,32 +731,6 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			effectiveCheckpoint = event.Data.Handoff
 		}
 		preparedEvent := preparedNativeRunEvent{artifactList: artifactList, independent: independent, dependencies: dependencies, authority: authority, attempt: attemptEvent, history: history, claimDisposition: nativeAttemptClaimDisposition(event.Data, effectiveCheckpoint, scope.Project)}
-		if !termination && !attemptEvent.UsageCorrection {
-			if source := progresscheck.RunChecklistEvidence(predecessor, event.Data); validNativeGitSource(source.HeadSHA, source.HeadSHA) && (source.TreeSHA == "" || validNativeGitSource(source.HeadSHA, source.TreeSHA)) {
-				if !checklistRead {
-					checklist, err = s.readExecutionChecklist(ctx, scope, event.Data.AttemptID)
-					if err != nil {
-						return nil, err
-					}
-					checklistRead = true
-					if checklist != nil {
-						issue, err := s.readWorkItem(ctx, scope, item)
-						if err != nil {
-							return nil, err
-						}
-						if checklist.Revision != progresscheck.ChecklistRevision(issue.Body, event.Data.PolicyID) {
-							checklist = nil
-						}
-					}
-				}
-				if checklist != nil {
-					verdict := progresscheck.RoundVerdict{RoundInput: source, PolicyID: event.Data.PolicyID}
-					preparedEvent.checklistRevision = checklist.Revision
-					preparedEvent.checklistChanges = progresscheck.ChecklistChanges(checklist.Checks, verdict, event.Data.Runtime, event.Data.Steps)
-					progresscheck.ApplyChecklistChanges(checklist.Checks, preparedEvent.checklistChanges)
-				}
-			}
-		}
 		if recordedDisposition {
 			preparedEvent.claimDisposition = *cleanupPredecessor.attempt.ClaimDisposition
 		}
@@ -843,7 +812,8 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		}
 	}
 	err = writeCommand(ctx, scope, command, func(ctx context.Context, w tenantstore.Writer) error {
-		if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+		var retryReceipt *tracker.NativeRetryReceipt
+		if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
 		}
 		old, err := w.Receipt(ctx, actorID, operation, request.IdempotencyKey)
@@ -962,15 +932,6 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				unpublished[event.history.PayloadObjectKey] = struct{}{}
 				continue
 			}
-			if len(event.checklistChanges) != 0 && hubapi.StringValue(workItem.BodyObjectKey) == hubapi.StringValue(event.authority.WorkItem.BodyObjectKey) {
-				owner, ok := w.(leasestore.ChecklistChangesWriter)
-				if !ok {
-					return hubapi.NativeWorkItemStorageUnavailable()
-				}
-				if err := owner.RecordExecutionCheckChanges(ctx, scope.Project, attempt.ID, event.checklistRevision, "evidence:"+event.history.ID, event.history.RecordedAt, event.checklistChanges); err != nil {
-					return err
-				}
-			}
 			if err := w.SetAttemptClaimFacts(ctx, attemptClaimFacts(attempt, event.claimDisposition, false)); err != nil {
 				return err
 			}
@@ -1010,6 +971,77 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if err := s.config.NativeRunEvents.ApplyNativeRunEvent(ctx, w, authority); err != nil {
 				return err
 			}
+			if authority.Event.Type == "run.finished" && !authority.Termination && !attemptEvent.UsageCorrection {
+				if retryStore, ok := w.(leasestore.PreProviderRetryWriter); ok {
+					sig := tracker.PreProviderFailureSignature(authority.Event.Data.TerminalFailure)
+					runnerID := scope.Credential.Runner.RunnerID
+					switch {
+					case authority.Event.Data.Outcome == "failed" && sig != "" && runnerID != "":
+						existing, found, err := retryStore.PreProviderRetry(ctx, scope.Project, workItem.ID, runnerID)
+						if err != nil {
+							return err
+						}
+						var streak int
+						var eligibleAt time.Time
+						now := s.config.Clock().UTC().Truncate(time.Microsecond)
+						if found && existing.AttemptID == attempt.ID {
+							streak = existing.Streak
+							eligibleAt = existing.RetryEligibleAt.UTC()
+						} else {
+							streak = 1
+							if found && existing.FailureSignature == sig {
+								streak = existing.Streak + 1
+							}
+							delay := tracker.JitteredFailureRetryDelay(
+								tracker.FailureRetryDelay(streak, s.config.FailureRetryBaseDelay, s.config.MaxRetryBackoff),
+								s.config.RetryJitter,
+							)
+							eligibleAt = now.Add(delay).Truncate(time.Microsecond)
+						}
+						if err := retryStore.RecordPreProviderRetry(ctx, leasestore.PreProviderRetryRecord{
+							OrganizationID:   scope.Organization,
+							ProjectID:        scope.Project,
+							IssueID:          workItem.ID,
+							RunnerID:         runnerID,
+							FailureSignature: sig,
+							Streak:           streak,
+							RetryEligibleAt:  eligibleAt,
+							AttemptID:        attempt.ID,
+							FencingToken:     attempt.FencingToken,
+							UpdatedAt:        now,
+						}); err != nil {
+							return err
+						}
+						retryReceipt = &tracker.NativeRetryReceipt{
+							Attempt:         streak,
+							RetryEligibleAt: eligibleAt,
+							Signature:       sig,
+						}
+					case authority.Event.Data.Outcome == "succeeded",
+						authority.Event.Data.Finalization != nil && authority.Event.Data.Finalization.Changed && authority.Event.Data.Finalization.VersionID != "":
+						if err := retryStore.ClearPreProviderRetries(ctx, scope.Project, workItem.ID); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+		if retryReceipt != nil {
+			encoded, err := json.Marshal(tracker.NativeRunEventResponse{Accepted: true, Retry: retryReceipt})
+			if err != nil {
+				return err
+			}
+			delete(contentRefs, receipt.PayloadObjectKey)
+			updatedReceipt, err := content.PrepareReceipt(ctx, eventstore.Receipt{
+				OrganizationID: scope.Organization, ActorID: actorID, Operation: operation,
+				CommandKey: request.IdempotencyKey, RequestHash: requestHash, CreatedAt: s.config.Clock().UTC(),
+			}, encoded)
+			if err != nil {
+				return err
+			}
+			response = encoded
+			receipt = updatedReceipt
+			contentRefs[receipt.PayloadObjectKey] = eventstore.Reference(receipt.PayloadObjectKey, receipt.PayloadSHA256, receipt.PayloadBytes, receipt.PayloadContentBytes)
 		}
 		if _, err := w.PutReceipt(ctx, receipt); err != nil {
 			return err
@@ -1216,7 +1248,7 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 	}
 	if snapshot == nil {
 		if err := s.readNativeRunCommand(ctx, scope, command, func(ctx context.Context, r tenantstore.Reader) error {
-			if err := s.authorizeAccessScope(ctx, r, scope, true); err != nil {
+			if err := s.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
 				return err
 			}
 			var err error
@@ -1228,7 +1260,7 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 	}
 	rows, attempts := snapshot.rows, snapshot.attempts
 
-	store := hubrecords.RunEventDetailStore{DetailStore: s.runDetailStore()}
+	store := hubrecords.RunEventDetailStore{DetailStore: s.RunDetailStore()}
 	refs := make([]attachment.ArchiveReference, len(rows))
 	for i, row := range rows {
 		value, err := eventstore.NewContent(store).Event(ctx, row)
@@ -1256,7 +1288,7 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 		refs[i] = ref
 	}
 	return s.writeNativeRunCommand(ctx, scope, command, func(ctx context.Context, w tenantstore.Writer) error {
-		if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
 		}
 		current, err := w.Receipt(ctx, receipt.ActorID, receipt.Operation, receipt.CommandKey)

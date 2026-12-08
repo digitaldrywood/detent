@@ -147,19 +147,6 @@ func (c *NativeClient) LatestRoundVerdict(ctx context.Context, item tracker.Nati
 	return output, err
 }
 
-func (c *NativeClient) ExecutionChecklist(ctx context.Context, item tracker.NativeWorkItemID, attempt string) (*tracker.ExecutionChecklist, error) {
-	var output *tracker.ExecutionChecklist
-	query := url.Values{"checklist_attempt": {attempt}}
-	err := c.client.request(ctx, http.MethodGet, c.base()+"/work-items/"+url.PathEscape(string(item))+"/progress?"+query.Encode(), nil, &output)
-	return output, err
-}
-
-func (c *NativeClient) PublishExecutionChecklist(ctx context.Context, item tracker.NativeWorkItemID, input progresscheck.Publication) (tracker.ExecutionChecklist, error) {
-	var output tracker.ExecutionChecklist
-	err := c.client.request(ctx, http.MethodPost, c.base()+"/work-items/"+url.PathEscape(string(item))+"/progress", input, &output)
-	return output, err
-}
-
 func (c *NativeClient) PublishRoundVerdict(ctx context.Context, item tracker.NativeWorkItemID, input progresscheck.Publication) (progresscheck.RoundVerdict, error) {
 	var output progresscheck.RoundVerdict
 	err := c.client.request(ctx, http.MethodPost, c.base()+"/work-items/"+url.PathEscape(string(item))+"/progress", input, &output)
@@ -349,11 +336,24 @@ func (c *NativeClient) History(ctx context.Context, id tracker.NativeWorkItemID,
 }
 
 func (c *NativeClient) AppendEvent(ctx context.Context, id tracker.NativeWorkItemID, request tracker.NativeRunEvent) error {
+	_, err := c.AppendEventReceipt(ctx, id, request)
+	return err
+}
+
+func (c *NativeClient) AppendEventReceipt(ctx context.Context, id tracker.NativeWorkItemID, request tracker.NativeRunEvent) (tracker.NativeRunEventResponse, error) {
+	var response tracker.NativeRunEventResponse
 	path, err := NativeItemPath(id)
 	if err != nil {
-		return err
+		return response, err
 	}
-	return c.client.request(ctx, http.MethodPost, c.base()+path+"/events", request, nil)
+	if request.Type == "run.finished" {
+		if deadline, ok := ctx.Deadline(); ok {
+			err = c.client.requestWithDeadline(ctx, time.Until(deadline), http.MethodPost, c.base()+path+"/events", nil, request, &response)
+			return response, err
+		}
+	}
+	err = c.client.request(ctx, http.MethodPost, c.base()+path+"/events", request, &response)
+	return response, err
 }
 
 func (c *NativeClient) RegisterMachine(ctx context.Context, machine Machine) error {
@@ -426,7 +426,11 @@ func (c *NativeClient) SetLeaseProviderPhase(ctx context.Context, lease tracker.
 func (c *NativeClient) RenewHeartbeat(ctx context.Context, lease tracker.NativeLease, ttl int64) (tracker.NativeLease, error) {
 	var result tracker.NativeLease
 	path := c.base() + "/leases/" + url.PathEscape(string(lease.ID)) + "/renew"
-	err := c.client.requestOnceWithClient(ctx, c.client.leaseHTTPClient, 0, http.MethodPost, path, nil, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, TTLSeconds: ttl}, &result)
+	client := c.client.leaseHTTPClient
+	if deadline, ok := ctx.Deadline(); ok {
+		client = clientWithTimeout(client, time.Until(deadline))
+	}
+	err := c.client.requestOnceWithClient(ctx, client, 0, http.MethodPost, path, nil, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, TTLSeconds: ttl}, &result)
 	result.RunDetailBatching = lease.RunDetailBatching
 	return result, err
 }
@@ -439,11 +443,15 @@ func (c *NativeClient) renew(ctx context.Context, lease tracker.NativeLease, ttl
 }
 
 func (c *NativeClient) Release(ctx context.Context, lease tracker.NativeLease, reason string) error {
-	return c.release(ctx, lease, reason, false)
+	return c.release(ctx, lease, reason, false, nil)
 }
 
-func (c *NativeClient) release(ctx context.Context, lease tracker.NativeLease, reason string, cancelAttempt bool) error {
-	err := c.client.request(ctx, http.MethodPost, c.base()+"/leases/"+url.PathEscape(string(lease.ID))+"/release", tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: reason, CancelAttempt: cancelAttempt}, nil)
+func (c *NativeClient) ReleaseWithRefusal(ctx context.Context, lease tracker.NativeLease, reason string, refusal *tracker.NativePreStartRefusal) error {
+	return c.release(ctx, lease, reason, false, refusal)
+}
+
+func (c *NativeClient) release(ctx context.Context, lease tracker.NativeLease, reason string, cancelAttempt bool, refusal *tracker.NativePreStartRefusal) error {
+	err := c.client.request(ctx, http.MethodPost, c.base()+"/leases/"+url.PathEscape(string(lease.ID))+"/release", tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: reason, CancelAttempt: cancelAttempt, PreStartRefusal: refusal}, nil)
 	if err == nil || ClaimLost(err) {
 		key := c.base() + "/" + string(lease.WorkItemID)
 		if cached, ok := c.client.nativeLeases.Load(key); ok {

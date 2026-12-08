@@ -11,14 +11,14 @@ import (
 	"github.com/digitaldrywood/detent/internal/conversation"
 )
 
-func (s runnerSnapshot) attempt() string {
+func (s RunnerSnapshot) Attempt() string {
 	if s.Conversation.Execution.AttemptID == nil {
 		return ""
 	}
 	return *s.Conversation.Execution.AttemptID
 }
 
-func (s runnerSnapshot) delivery(key string) conversation.Delivery {
+func (s RunnerSnapshot) Delivery(key string) conversation.Delivery {
 	for _, message := range s.Messages {
 		if message.CommandKey != nil && *message.CommandKey == key {
 			return message.Delivery
@@ -27,7 +27,7 @@ func (s runnerSnapshot) delivery(key string) conversation.Delivery {
 	return ""
 }
 
-func (s runnerSnapshot) assistantText() string {
+func (s RunnerSnapshot) AssistantText() string {
 	var text strings.Builder
 	for _, message := range s.Messages {
 		if message.Role == conversation.RoleAssistant && message.Kind == conversation.MessageText {
@@ -37,7 +37,7 @@ func (s runnerSnapshot) assistantText() string {
 	return text.String()
 }
 
-type runnerSnapshot struct {
+type RunnerSnapshot struct {
 	Conversation struct {
 		ID        string `json:"id"`
 		Execution struct {

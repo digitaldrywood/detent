@@ -13,6 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
@@ -96,7 +97,7 @@ func (s *Service) conversationDeps() conversations.Deps {
 		Logger:        s.config.Logger,
 		Contents:      s.conversationContents,
 		NewCoordinator: func(service *conversationService) conversationCoordinator {
-			return newConversationCoordinator(s, service)
+			return coordinator.New(s.coordinatorDeps(), service)
 		},
 		NewControls:     conversations.NewControlRouter,
 		NewControlTimer: s.config.Deps().NewConversationControlTimer,
@@ -104,10 +105,10 @@ func (s *Service) conversationDeps() conversations.Deps {
 		Organization:    s.appOrganizationID,
 		Authorization: hubscope.Authorization{
 			Access: func(ctx context.Context, reader accessstore.Reader, scope hubscope.NativeScope, write bool) error {
-				return toFeatureError(s.authorizeAccessScope(ctx, reader, scope, write))
+				return toFeatureError(s.AuthorizeAccessScope(ctx, reader, scope, write))
 			},
 			WorkItem: func(ctx context.Context, reader accessstore.Reader, scope hubscope.NativeScope) error {
-				return toFeatureError(s.authorizeWorkItemRecordScope(ctx, reader, scope))
+				return toFeatureError(s.AuthorizeWorkItemRecordScope(ctx, reader, scope))
 			},
 		},
 		BrowserLink: func(ctx context.Context, link string) (string, error) {
@@ -132,7 +133,7 @@ func (s *Service) conversationDeps() conversations.Deps {
 			return &hostedplans.LimitError{Resource: resource, Allowance: allowance, Consumption: consumption}
 		},
 		ReadProject: func(ctx context.Context, scope hubauth.Input) (tracker.NativeProject, error) {
-			record, err := s.readProjectRecord(ctx, hubscope.ScopeFromAuthInput(scope))
+			record, err := s.ReadProjectRecord(ctx, hubscope.ScopeFromAuthInput(scope))
 			if err != nil {
 				return tracker.NativeProject{}, toFeatureError(err)
 			}
@@ -144,7 +145,7 @@ func (s *Service) conversationDeps() conversations.Deps {
 			return issue, toFeatureError(err)
 		},
 		ReadNativeRuntime: func(ctx context.Context, scope hubauth.Input, item string) (tracker.NativeRuntimeEvidence, error) {
-			runtime, err := s.readNativeRuntime(ctx, hubscope.ScopeFromAuthInput(scope), item, "")
+			runtime, err := s.ReadNativeRuntime(ctx, hubscope.ScopeFromAuthInput(scope), item, "")
 			return runtime, toFeatureError(err)
 		},
 		WorkItemReceipt: func(ctx context.Context, scope hubauth.Input, operation, key, hash string) (bool, error) {
@@ -186,9 +187,10 @@ func (s *Service) conversationDeps() conversations.Deps {
 			return resolveConversationWorkItems(ctx, query, records)
 		},
 		APIError: func(c echo.Context, err error) error {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		},
-		InvalidRequest: s.invalidAPIRequest,
+		InvalidRequest:    s.InvalidAPIRequest,
+		ReadActionOutcome: s.readCoordinatorActionOutcome,
 	}
 	if s.notifications != nil {
 		deps.Broker = s.notifications.Broker
@@ -255,10 +257,6 @@ func conversationRecordFromStore(p0 conversationstore.Conversation) conversation
 
 func conversationRecordToStore(p0 conversations.ConversationRecord) conversationstore.Conversation {
 	return conversations.ConversationRecordToStore(p0)
-}
-
-func conversationStale(p0 string) error {
-	return hubapi.FromFeatureError(conversations.ConversationStale(p0))
 }
 
 func firstDispatchableState(p0 tracker.NativeProject) (string, bool) {
@@ -399,4 +397,4 @@ func (s *Service) readableConversationProjects(ctx context.Context, scope hubsco
 	return r0, r1, hubapi.FromFeatureError(r2)
 }
 
-var _ conversations.CommandDeliverer = (*conversationTurnCoordinator)(nil)
+var _ conversations.CommandDeliverer = (*coordinator.Coordinator)(nil)

@@ -21,6 +21,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+func DispatchNotificationKey(organization tracker.OrganizationID) string {
+	return "dispatch:" + string(organization)
+}
+
 type WaitDeps struct {
 	NewTimer        func(time.Duration) *time.Timer
 	Repository      tenantstore.Repository
@@ -28,7 +32,6 @@ type WaitDeps struct {
 	HTTPError       func(echo.Context, error, ...any) error
 	AuthorizeAccess func(context.Context, accessstore.Reader, hubscope.NativeScope, bool) error
 	Cursor          func(string) string
-	NotificationKey func(tracker.OrganizationID) string
 	Subscribe       func(string) (*eventbroker.Subscription, func())
 }
 
@@ -42,7 +45,7 @@ func (d WaitDeps) WaitNativeCandidates(c echo.Context) error {
 		wait = parsed
 	}
 	scope := hubscope.NativeRequestScope(c)
-	key := d.NotificationKey(scope.Organization)
+	key := DispatchNotificationKey(scope.Organization)
 	d.Cursor(key)
 	authorize := func() error {
 		ctx := c.Request().Context()
@@ -84,7 +87,11 @@ func (d WaitDeps) WaitNativeCandidates(c echo.Context) error {
 	}
 	cursor := d.Cursor(key)
 	if c.QueryParam("after") == cursor {
-		timer := d.NewTimer(time.Duration(wait) * time.Second)
+		newTimer := d.NewTimer
+		if newTimer == nil {
+			newTimer = time.NewTimer
+		}
+		timer := newTimer(time.Duration(wait) * time.Second)
 		defer timer.Stop()
 		select {
 		case <-c.Request().Context().Done():

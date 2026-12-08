@@ -98,7 +98,7 @@ func TestPostgresAuthorityLookupOutages(t *testing.T) {
 				ctx := c.Request().Context()
 				err := repository.ReadTenant(ctx, tracker.OrganizationID(org), corestore.Serving, func(r tenantstore.Reader) error { _, err := r.AuthorizeAccess(ctx, authority, now); return err })
 				if err != nil {
-					return service.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+					return service.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 				}
 				return c.NoContent(http.StatusNoContent)
 			})

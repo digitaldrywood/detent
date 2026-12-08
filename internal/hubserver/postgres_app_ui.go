@@ -42,10 +42,10 @@ func (s *Service) postgresAppBootstrapPayload(c echo.Context) error {
 	credential, status, err := s.hostedCredential(c.Request().Context(), c)
 	if err != nil {
 		if status >= http.StatusInternalServerError {
-			return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+			return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 		}
 		if status == http.StatusForbidden {
-			return s.refusedAPIError(c, http.StatusForbidden, "forbidden", "This account has no access to this organization", appBootstrapRefusal{Code: "forbidden", Message: "This account has no access to this organization", Details: appBootstrapRefusalDetails{Organization: s.config.Hosted.OrganizationID, CSRFToken: s.hostedPageCSRF(c)}})
+			return s.RefusedAPIError(c, http.StatusForbidden, "forbidden", "This account has no access to this organization", appBootstrapRefusal{Code: "forbidden", Message: "This account has no access to this organization", Details: appBootstrapRefusalDetails{Organization: s.config.Hosted.OrganizationID, CSRFToken: s.hostedPageCSRF(c)}})
 		}
 		return c.JSON(http.StatusUnauthorized, hubapi.APIErrorResponse{Code: "unauthorized", Message: "A hosted session is required"})
 	}
@@ -59,12 +59,12 @@ func (s *Service) postgresAppBootstrapPayload(c echo.Context) error {
 	}
 	payload, err := s.readPostgresAppBootstrap(c.Request().Context(), credential, session)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	payload.CSRFToken = csrf
 	payload.Actor.PlatformRole = sharedPlatformRole(c)
 	if err := s.hostedAudit(c.Request().Context(), credential.Hosted, "action", "GET "+c.Path(), "", http.StatusOK); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, payload)
 }
@@ -99,7 +99,7 @@ func (s *Service) readPostgresAppBootstrap(ctx context.Context, credential hubap
 		payload.Actor.LastName = session.Identity.LastName
 		payload.Actor.ProfilePictureURL = session.Identity.ProfilePictureURL
 	}
-	if err := s.accessRead(ctx, organizationID, func(r tenantstore.Reader) error {
+	if err := s.AccessRead(ctx, organizationID, func(r tenantstore.Reader) error {
 		organization, err := r.AccessOrganization(ctx)
 		if err != nil {
 			return err
@@ -244,7 +244,7 @@ func (s *Service) postgresAppProjects(ctx context.Context, credential hubapi.API
 func (s *Service) postgresAppShell(c echo.Context) error {
 	path := c.Request().URL.Path
 	if !hubscope.HostedReadRequest(c) || appReserved(path) || path == "/internal" || strings.HasPrefix(path, "/internal/") || s.config.TenantRepository == nil || s.config.AccessRepository == nil {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	if s.config.Hosted == nil {
 		if _, status, err := s.localAppCredential(c); err != nil {
@@ -257,10 +257,10 @@ func (s *Service) postgresAppShell(c echo.Context) error {
 	}
 	if _, _, err := s.hostedSession(c.Request().Context(), c); err != nil {
 		if classified := hubscope.OperatorAuthorizationError(err); !errors.Is(classified, operatortool.ErrAccessDenied) {
-			return s.nativeAPIError(c, classified)
+			return s.NativeAPIError(c, classified)
 		}
 		if first := strings.Split(strings.Trim(path, "/"), "/")[0]; readableurl.Validate(first) == nil && strings.Contains(strings.Trim(path, "/"), "/") {
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		return c.Redirect(http.StatusSeeOther, s.hostedSignInPath())
 	}
@@ -269,9 +269,9 @@ func (s *Service) postgresAppShell(c echo.Context) error {
 		credential, _, err := s.hostedCredential(c.Request().Context(), c)
 		if err != nil {
 			if classified := hubscope.OperatorAuthorizationError(err); !errors.Is(classified, operatortool.ErrAccessDenied) {
-				return s.nativeAPIError(c, classified)
+				return s.NativeAPIError(c, classified)
 			}
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		organizationID := tracker.OrganizationID(s.config.Hosted.OrganizationID)
 		project := tracker.ProjectID(parts[1])
@@ -285,23 +285,23 @@ func (s *Service) postgresAppShell(c echo.Context) error {
 		})
 		if err != nil {
 			if classified := hubscope.OperatorAuthorizationError(err); !errors.Is(classified, operatortool.ErrAccessDenied) {
-				return s.nativeAPIError(c, classified)
+				return s.NativeAPIError(c, classified)
 			}
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 		scope := hubscope.NativeScope{Organization: organizationID, Project: project, Credential: credential}
 		if err := s.authorizeProjectRecord(c.Request().Context(), scope, false); err != nil {
 			if classified := hubscope.OperatorAuthorizationError(err); !errors.Is(classified, operatortool.ErrAccessDenied) {
-				return s.nativeAPIError(c, classified)
+				return s.NativeAPIError(c, classified)
 			}
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 	}
 	if target, handled, err := s.readableShellPath(c); err != nil {
 		if classified := hubscope.OperatorAuthorizationError(err); !errors.Is(classified, operatortool.ErrAccessDenied) {
-			return s.nativeAPIError(c, classified)
+			return s.NativeAPIError(c, classified)
 		}
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	} else {
 		original := c.Request().URL.Path
 		if organization, ok := c.Get("readable_organization_slug").(string); ok {
@@ -332,7 +332,7 @@ func (s *Service) servePostgresAppShell(c echo.Context, path string) error {
 	if s.config.Hosted != nil && path != "/login" && (readableShared || readableurl.Validate(firstSegment) == nil) {
 		organization, err := s.readPostgresAccessOrganization(c.Request().Context())
 		if err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		shell = []byte(strings.Replace(string(shell), "<head>", `<head><meta name="detent-router-base" content="/`+html.EscapeString(organization.Slug)+`">`, 1))
 	}
@@ -341,7 +341,7 @@ func (s *Service) servePostgresAppShell(c echo.Context, path string) error {
 
 func (s *Service) readPostgresAccessOrganization(ctx context.Context) (accessstore.Organization, error) {
 	var organization accessstore.Organization
-	err := s.accessRead(ctx, tracker.OrganizationID(s.config.Hosted.OrganizationID), func(r tenantstore.Reader) error {
+	err := s.AccessRead(ctx, tracker.OrganizationID(s.config.Hosted.OrganizationID), func(r tenantstore.Reader) error {
 		var err error
 		organization, err = r.AccessOrganization(ctx)
 		return err

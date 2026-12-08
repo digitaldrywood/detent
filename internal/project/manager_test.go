@@ -24,6 +24,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/scheduler"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
 	"github.com/digitaldrywood/detent/internal/testutil/projectfixture"
 )
@@ -503,7 +504,6 @@ func TestManagerStartIsolatesProjectDefinitionFailures(t *testing.T) {
 			t.Parallel()
 
 			events := hub.New[project.Event](hub.WithBuffer(4))
-			coordinationStore := &projectCoordinationStore{}
 			manager, err := projectfixture.NewManager(project.ManagerConfig{
 				Projects: []globalconfig.Project{
 					{ID: "invalid", Weight: 1},
@@ -515,7 +515,6 @@ func TestManagerStartIsolatesProjectDefinitionFailures(t *testing.T) {
 					if cfg.ID == "invalid" {
 						return tt.invalidProject(t, cfg, project.Dependencies{
 							Events: events, Runner: blockingRunner{},
-							ScheduleStore: coordinationStore,
 						})
 					}
 					return newManagerTestProject(t, cfg, events)
@@ -544,9 +543,6 @@ func TestManagerStartIsolatesProjectDefinitionFailures(t *testing.T) {
 			valid, ok := manager.Registry().Get("valid")
 			if !ok || !valid.Running() {
 				t.Fatalf("Registry().Get(valid) = %#v, %t, want running project", valid, ok)
-			}
-			if calls := coordinationStore.Calls(); calls != 0 {
-				t.Fatalf("schedule ownership coordination calls = %d, want 0", calls)
 			}
 			if err := valid.Close(); err != nil {
 				t.Fatalf("Close() error = %v", err)
@@ -2609,20 +2605,14 @@ func receiveRetryDelay(t *testing.T, delays <-chan time.Duration) time.Duration 
 func waitForProjectRunning(t *testing.T, trackedProject *project.Project) {
 	t.Helper()
 
-	timer := time.NewTimer(projectTestWaitTimeout)
-	defer timer.Stop()
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if trackedProject.Running() {
-			return
+	ctx, cancel := context.WithTimeout(t.Context(), projectTestWaitTimeout)
+	defer cancel()
+	testenv.WaitUntil(t, ctx, func() error {
+		if !trackedProject.Running() {
+			return errors.New("waiting for retried project to run")
 		}
-		select {
-		case <-ticker.C:
-		case <-timer.C:
-			t.Fatal("timed out waiting for retried project to run")
-		}
-	}
+		return nil
+	})
 }
 
 type blockingStartupConnector struct {

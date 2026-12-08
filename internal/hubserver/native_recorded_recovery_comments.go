@@ -207,7 +207,7 @@ func (s *Service) recordRecoveryCommentProgress(ctx context.Context, scope hubsc
 	}
 	prepared.HistoryHidden = true
 	return s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
 		}
 		locked, err := w.LockWorkItem(ctx, scope.Project, row.NativeID)

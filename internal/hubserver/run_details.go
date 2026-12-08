@@ -11,7 +11,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) runDetailStore() attachment.DetailStore {
+func (s *Service) RunDetailStore() attachment.DetailStore {
 	if s.config.RunDetails != nil {
 		return s.config.RunDetails
 	}
@@ -22,11 +22,11 @@ func (s *Service) runDetailStore() attachment.DetailStore {
 }
 
 func (s *Service) runDetailContext(ctx context.Context) context.Context {
-	ctx = s.contentContext(ctx)
+	ctx = s.ContentContext(ctx)
 	if ctx.Value(hubcontent.RunDetailContextKey{}) != nil {
 		return ctx
 	}
-	owner := s.runDetailStore()
+	owner := s.RunDetailStore()
 	if owner == nil && s.storageArchiveContent() == nil {
 		return ctx
 	}

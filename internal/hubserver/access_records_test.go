@@ -116,7 +116,7 @@ func TestPostgresTenantAccessWithoutSQLite(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		resolved, slug, readEnvelope, err := service.resolveSpritesSecret(t.Context(), nil, scope)
+		resolved, slug, readEnvelope, err := service.ResolveSpritesSecret(t.Context(), nil, scope)
 		if err != nil || resolved.Project != scope.Project || slug != "example" || readEnvelope.Version != envelope.Version {
 			t.Fatalf("secret execution read error=%v", err)
 		}
@@ -240,7 +240,7 @@ func TestAccessInvitationLifecycleIsTenantScoped(t *testing.T) {
 		t.Fatalf("provider reused invitation ID %q", first.ID)
 	}
 	for org, expected := range map[tracker.OrganizationID]string{"org_first": first.ID, "org_second": second.ID} {
-		if err := services[org].accessRead(t.Context(), org, func(r tenantstore.Reader) error {
+		if err := services[org].AccessRead(t.Context(), org, func(r tenantstore.Reader) error {
 			row, err := r.AccessInvitation(t.Context(), expected)
 			if err != nil {
 				return err
@@ -274,15 +274,15 @@ func TestAccessInvitationLifecycleIsTenantScoped(t *testing.T) {
 			t.Fatalf("platform tenant invitation search=%+v decode_error=%v", listed, err)
 		}
 	}
-	if err := services["org_first"].accessRead(t.Context(), "org_first", func(r tenantstore.Reader) error {
-		return services["org_first"].authorizeAccessScope(t.Context(), r, hubscope.NativeScope{Organization: "org_first", Credential: credentials["org_first"], RequireHostedAdmin: true}, true)
+	if err := services["org_first"].AccessRead(t.Context(), "org_first", func(r tenantstore.Reader) error {
+		return services["org_first"].AuthorizeAccessScope(t.Context(), r, hubscope.NativeScope{Organization: "org_first", Credential: credentials["org_first"], RequireHostedAdmin: true}, true)
 	}); err != nil {
 		t.Fatalf("first tenant admin authorization before edit: %v", err)
 	}
 	if err := services["org_first"].editAccessInvitation(t.Context(), credentials["org_first"], first.ID, []hostedMemberGrant{{ProjectID: "project_second", Runner: true}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := services["org_first"].accessRead(t.Context(), "org_first", func(r tenantstore.Reader) error {
+	if err := services["org_first"].AccessRead(t.Context(), "org_first", func(r tenantstore.Reader) error {
 		grants, err := r.AccessInvitationGrants(t.Context(), first.ID, "", 10)
 		if err != nil || len(grants) != 1 || grants[0].ProjectID != "project_second" || !grants[0].ManageRunner {
 			t.Fatalf("edited grants=%+v error=%v", grants, err)
@@ -295,7 +295,7 @@ func TestAccessInvitationLifecycleIsTenantScoped(t *testing.T) {
 	if err := services["org_first"].acceptAccessInvitation(t.Context(), accepted, first.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := services["org_first"].accessRead(t.Context(), "org_first", func(r tenantstore.Reader) error {
+	if err := services["org_first"].AccessRead(t.Context(), "org_first", func(r tenantstore.Reader) error {
 		grant, err := r.AccessProjectGrant(t.Context(), accepted.Subject, "project_second", accessstore.NoRoleCeiling)
 		if err != nil || !grant.ManageRunner {
 			t.Fatalf("accepted project grant=%+v error=%v", grant, err)
@@ -311,7 +311,7 @@ func TestAccessInvitationLifecycleIsTenantScoped(t *testing.T) {
 	if err := services["org_second"].revokeAccessInvitation(t.Context(), credentials["org_second"], second.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := services["org_second"].accessRead(t.Context(), "org_second", func(r tenantstore.Reader) error {
+	if err := services["org_second"].AccessRead(t.Context(), "org_second", func(r tenantstore.Reader) error {
 		_, err := r.AccessInvitation(t.Context(), second.ID)
 		if !errors.Is(err, corestore.ErrNotFound) {
 			t.Fatalf("revoked invitation read error=%v", err)
@@ -320,7 +320,7 @@ func TestAccessInvitationLifecycleIsTenantScoped(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := services["org_first"].accessRead(t.Context(), "org_first", func(r tenantstore.Reader) error {
+	if err := services["org_first"].AccessRead(t.Context(), "org_first", func(r tenantstore.Reader) error {
 		row, err := r.AccessInvitation(t.Context(), first.ID)
 		if err != nil || row.AcceptedUserID != accepted.Subject {
 			t.Fatalf("other tenant revoke changed accepted invitation=%+v error=%v", row, err)
@@ -348,7 +348,7 @@ func TestAccessInvitationLifecycleIsTenantScoped(t *testing.T) {
 	if lostResponseCount != 3 {
 		t.Fatalf("provider invitations=%d, want the invitation committed before response loss", lostResponseCount)
 	}
-	if err := services["org_first"].accessRead(t.Context(), "org_first", func(r tenantstore.Reader) error {
+	if err := services["org_first"].AccessRead(t.Context(), "org_first", func(r tenantstore.Reader) error {
 		reservation, err := r.AccessMemberReservation(t.Context(), lostResponseEmail)
 		if err != nil {
 			return err

@@ -227,7 +227,7 @@ func (l *LocalGit) prepareChangeSourceWorktree(ctx context.Context, info Info, i
 		}
 	}
 	if restore || state.HeadSHA != issue.Source.Version.BaseSHA {
-		if _, err := l.quarantineWorktree(ctx, info.Path); err != nil {
+		if err := l.removeWorktreeForce(ctx, info.Path); err != nil {
 			if issue.Source.Transferred {
 				return false, refuse(LandRefusalHeadMoved, fmt.Sprintf("transferred version %s has unresolved local source custody; reconcile the assigned worktree through source recovery before retrying transfer: %v", issue.Source.Version.ID, err))
 			}
@@ -247,14 +247,6 @@ func (l *LocalGit) prepareChangeSourceWorktree(ctx context.Context, info Info, i
 	}
 	_, err = runGitAt(ctx, info.Path, "-c", "core.hooksPath="+os.DevNull, "reset", "--merge", issue.Source.Version.HeadSHA)
 	return false, err
-}
-
-func (l *LocalGit) headIntegrated(ctx context.Context, path string, issue Issue, head string) bool {
-	base, err := l.localProgressBase(ctx, path, issue)
-	if err != nil {
-		return false
-	}
-	return headIntegratedWithBase(ctx, path, base, head)
 }
 
 func headIntegratedWithBase(ctx context.Context, path, base, head string) bool {

@@ -71,38 +71,38 @@ func (s *Service) hostedReportsPostgres(c echo.Context) error {
 		return s.hostedReportsDetailPostgres(c, credential)
 	}
 	if project != reportsAllProjects {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Organization report scope requires all projects"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Organization report scope requires all projects"))
 	}
 	projects, found, err := s.reportsReadableProjects(ctx, credential, reportsAllProjects)
 	if err != nil {
 		return s.usageCredentialError(c, err)
 	}
 	if !found {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	w, err := reportsWindow(params, s.config.Clock())
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	filter, err := parseReportsFilter(params)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	compare := params.Get("compare")
 	if compare != "" && compare != "prior" && compare != "off" {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("compare must be prior or off"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("compare must be prior or off"))
 	}
 	selectedProjects := reportsQueryValues(params, "projects")
 	if len(selectedProjects) > reportsMaxFilterValues {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Report project filter accepts at most 32 values"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Report project filter accepts at most 32 values"))
 	}
 	projects = filterProductivityProjects(projects, selectedProjects)
 	if len(projects) == 0 {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	report, err := s.readOrganizationProductivityPostgres(ctx, credential, projects, w, filter)
 	if errors.Is(err, reportstore.ErrPopulationExceeded) {
-		return s.nativeAPIError(c, &hubapi.NativeError{Code: "report_population_too_large", Message: "Report population exceeds its bounded read limit; narrow the range or project", Status: http.StatusUnprocessableEntity, PublicMessage: true})
+		return s.NativeAPIError(c, &hubapi.NativeError{Code: "report_population_too_large", Message: "Report population exceeds its bounded read limit; narrow the range or project", Status: http.StatusUnprocessableEntity, PublicMessage: true})
 	}
 	if err != nil {
 		s.config.Logger.Warn("read PostgreSQL organization reports", "error", err)
@@ -122,16 +122,16 @@ func (s *Service) hostedReportOptionsPostgres(c echo.Context) error {
 		return s.usageCredentialError(c, err)
 	}
 	if !found {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	if c.QueryParam("project") != reportsAllProjects {
 		if _, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeRead, ProjectID: projects[0]}); err != nil {
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 	}
 	w, err := reportsWindow(c.QueryParams(), s.config.Clock())
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	var facets reportstore.Facets
 	principal := reportPrincipal(credential)
@@ -148,7 +148,7 @@ func (s *Service) hostedReportOptionsPostgres(c echo.Context) error {
 		return nil
 	})
 	if errors.Is(err, reportstore.ErrPopulationExceeded) {
-		return s.nativeAPIError(c, &hubapi.NativeError{Code: "report_population_too_large", Message: "Report filter population exceeds its bounded read limit; narrow the range or project", Status: http.StatusUnprocessableEntity, PublicMessage: true})
+		return s.NativeAPIError(c, &hubapi.NativeError{Code: "report_population_too_large", Message: "Report filter population exceeds its bounded read limit; narrow the range or project", Status: http.StatusUnprocessableEntity, PublicMessage: true})
 	}
 	if err != nil {
 		return s.hostedJSONError(c, 503, "Report filters are temporarily unavailable")
@@ -191,6 +191,13 @@ func (s *Service) readOrganizationProductivityPostgres(ctx context.Context, cred
 	for i, value := range filter.Priorities {
 		priorities[i] = mustAtoi(value)
 	}
+	if reportPrincipal(credential) == "" && reportFilterEmpty(filter) {
+		if fast, ok, err := s.readOrganizationProductivityFromRollups(ctx, projectIDsValue, w, prior); err != nil {
+			return out, fmt.Errorf("read PostgreSQL report rollups: %w", err)
+		} else if ok {
+			return fast, nil
+		}
+	}
 	query := reportstore.OverviewQuery{Projects: projectIDsTyped, Principal: reportPrincipal(credential), From: prior.From, Split: w.From, To: w.To, Limit: 5000, Filter: reportstore.Filter{Labels: filter.Labels, Priorities: priorities, Types: filter.Types, FiledBy: filter.FiledBy, Runners: filter.Runners, Models: filter.Models, Stages: filter.Stages}}
 	actorSources := map[string]eventstore.Event{}
 	var facts []reportstore.OverviewFact
@@ -214,7 +221,9 @@ func (s *Service) readOrganizationProductivityPostgres(ctx context.Context, cred
 			return err
 		}
 		if historyReader, ok := reader.(reportstore.HistoryReader); ok {
+			doneSpan := timeSpan(ctx, "productivity_history")
 			history, err = historyReader.ReadHistory(ctx, reportstore.OverviewQuery{Projects: projectIDsTyped, Principal: query.Principal, From: prior.From, Split: w.From, To: w.To, Limit: 5000})
+			doneSpan()
 			if err != nil {
 				return err
 			}
@@ -231,7 +240,9 @@ func (s *Service) readOrganizationProductivityPostgres(ctx context.Context, cred
 			}
 		}
 		if landingReader, ok := reader.(reportstore.LandingReader); ok {
+			doneSpan := timeSpan(ctx, "productivity_landings")
 			landings, err = landingReader.ReadLandingFacts(ctx, reportstore.OverviewQuery{Projects: projectIDsTyped, Principal: query.Principal, From: prior.From, Split: w.From, To: w.To, Limit: 5000})
+			doneSpan()
 			if err != nil {
 				return err
 			}
@@ -244,7 +255,9 @@ func (s *Service) readOrganizationProductivityPostgres(ctx context.Context, cred
 			slices.Sort(query.ActivityWorkItems)
 			query.ActivityWorkItems = slices.Compact(query.ActivityWorkItems)
 		}
+		doneOverview := timeSpan(ctx, "productivity_overview")
 		facts, err = store.ReadOverviewFacts(ctx, query)
+		doneOverview()
 		if err != nil {
 			return err
 		}
@@ -288,7 +301,9 @@ func (s *Service) readOrganizationProductivityPostgres(ctx context.Context, cred
 				actorSources[key.ID] = event
 			}
 		}
+		doneCosts := timeSpan(ctx, "productivity_completion_costs")
 		issueCosts, err = readPostgresReportCompletionCosts(ctx, reader, query, facts, w, prior, true)
+		doneCosts()
 		if err != nil {
 			return err
 		}
@@ -566,4 +581,205 @@ func mustAtoi(value string) int {
 		return 0
 	}
 	return valueInt
+}
+
+func (s *Service) readOrganizationProductivityFromRollups(ctx context.Context, projectIDsValue []string, w, prior operatortool.AnalyticsWindow) (postgresOrganizationProductivity, bool, error) {
+	org := tracker.OrganizationID(s.config.Hosted.OrganizationID)
+	ids := projectIDs(projectIDsValue)
+	now := time.Now().UTC()
+	if s.config.Clock != nil {
+		now = s.config.Clock().UTC()
+	}
+	var covered bool
+	var priorRecorded bool
+	var rows []reportstore.HourlyRollup
+	var actorRows []reportstore.ActorSummary
+	err := s.config.TenantRepository.ReadTenant(ctx, org, corestore.Serving, func(reader tenantstore.Reader) error {
+		rollupReader, ok := reader.(reportstore.RollupReader)
+		if !ok {
+			return nil
+		}
+		coverage, err := rollupReader.ListReportRollupCoverage(ctx, ids)
+		if err != nil {
+			return err
+		}
+		if len(coverage) != len(ids) {
+			return nil
+		}
+		for _, cov := range coverage {
+			if cov.CoveredFrom.After(prior.From) || cov.CoveredTo.Before(w.To) || cov.RefreshedAt.Before(w.To.Add(-time.Hour)) || now.Sub(cov.RefreshedAt) > 30*time.Minute {
+				return nil
+			}
+		}
+		covered = true
+		if projectsReader, ok := reader.(reportstore.PriorProjectReader); ok {
+			priorRecorded, err = projectsReader.HasPriorProjects(ctx, ids, prior.To)
+			if err != nil {
+				return err
+			}
+		}
+		doneRollups := timeSpan(ctx, "productivity_rollups")
+		rows, err = rollupReader.QueryReportRollups(ctx, ids, prior.From, w.To, prior.From, w.Bucket)
+		doneRollups()
+		if err != nil {
+			return err
+		}
+		doneActors := timeSpan(ctx, "productivity_actors")
+		actorRows, err = rollupReader.QueryReportActorsSummary(ctx, ids, prior.From, w.From, w.To)
+		doneActors()
+		return err
+	})
+	if err != nil || !covered {
+		return postgresOrganizationProductivity{}, false, err
+	}
+	out := postgresOrganizationProductivity{
+		OrganizationID: s.config.Hosted.OrganizationID,
+		Window:         w,
+		PreviousWindow: prior,
+		PriorRecorded:  priorRecorded,
+		Projects:       make([]postgresProductivityProject, 0, len(projectIDsValue)),
+		Series:         productivityBuckets(w, projectIDsValue),
+		PreviousSeries: productivityBuckets(prior, projectIDsValue),
+		Current:        postgresProductivityMetrics{ChangesLanded: new(int), CompletionCost: new(float64), Worked: new(int), Reworked: new(int)},
+		Previous:       postgresProductivityMetrics{ChangesLanded: new(int), CompletionCost: new(float64), Worked: new(int), Reworked: new(int)},
+		FiledBy:        []productivityActor{},
+		CompletedBy:    []productivityActor{},
+		Unavailable:    []string{},
+	}
+	projectIndex := make(map[string]int, len(projectIDsValue))
+	for _, project := range projectIDsValue {
+		projectIndex[project] = len(out.Projects)
+		out.Projects = append(out.Projects, postgresProductivityProject{
+			ProjectID: project,
+			Current:   postgresProductivityMetrics{ChangesLanded: new(int), CompletionCost: new(float64), Worked: new(int), Reworked: new(int)},
+			Previous:  postgresProductivityMetrics{ChangesLanded: new(int), CompletionCost: new(float64), Worked: new(int), Reworked: new(int)},
+		})
+	}
+	type histPair struct {
+		current, previous [reportstore.CycleHistogramBuckets]int
+	}
+	projectHists := make([]histPair, len(projectIDsValue))
+	var totalCurHist, totalPrevHist [reportstore.CycleHistogramBuckets]int
+	projectCostComplete := make([][2]bool, len(projectIDsValue))
+	for i := range projectCostComplete {
+		projectCostComplete[i] = [2]bool{true, true}
+	}
+	filedBy := map[string]*productivityActor{}
+	addFiled := func(kind string, count int, isPrior bool) {
+		if count <= 0 {
+			return
+		}
+		entry := filedBy[kind]
+		if entry == nil {
+			entry = &productivityActor{Kind: kind}
+			filedBy[kind] = entry
+		}
+		if isPrior {
+			entry.Previous += count
+		} else {
+			entry.Current += count
+		}
+	}
+	addSeriesCount := func(series []productivityBucket, window operatortool.AnalyticsWindow, at time.Time, project string, filed, completed int) {
+		if at.Before(window.From) || !at.Before(window.To) {
+			return
+		}
+		idx := int(at.Sub(window.From) / window.Bucket)
+		if idx < 0 || idx >= len(series) {
+			return
+		}
+		series[idx].Filed += filed
+		series[idx].Completed += completed
+		counts := series[idx].Projects[project]
+		counts.Filed += filed
+		counts.Completed += completed
+		series[idx].Projects[project] = counts
+	}
+	for _, r := range rows {
+		project := string(r.ProjectID)
+		pIdx, ok := projectIndex[project]
+		if !ok {
+			continue
+		}
+		isPrior := r.BucketStart.Before(w.From)
+		var metrics *postgresProductivityMetrics
+		var hist *[reportstore.CycleHistogramBuckets]int
+		var totalHist *[reportstore.CycleHistogramBuckets]int
+		if isPrior {
+			metrics = &out.Projects[pIdx].Previous
+			hist = &projectHists[pIdx].previous
+			totalHist = &totalPrevHist
+			if !r.CompletionCostComplete {
+				projectCostComplete[pIdx][1] = false
+			}
+			addSeriesCount(out.PreviousSeries, prior, r.BucketStart, project, r.FiledCount, r.CompletedCount)
+		} else {
+			metrics = &out.Projects[pIdx].Current
+			hist = &projectHists[pIdx].current
+			totalHist = &totalCurHist
+			if !r.CompletionCostComplete {
+				projectCostComplete[pIdx][0] = false
+			}
+			addSeriesCount(out.Series, w, r.BucketStart, project, r.FiledCount, r.CompletedCount)
+		}
+		metrics.Filed += r.FiledCount
+		metrics.Completed += r.CompletedCount
+		metrics.Cancelled += r.CancelledCount
+		*metrics.ChangesLanded += r.ChangesLanded
+		*metrics.Worked += r.WorkedCount
+		*metrics.Reworked += r.ReworkedCount
+		*metrics.CompletionCost += float64(r.CompletionCostMicros) / reportRollupBucketMicros
+		for b := range reportstore.CycleHistogramBuckets {
+			hist[b] += r.CycleHistogram[b]
+			totalHist[b] += r.CycleHistogram[b]
+		}
+		addFiled("people", r.FiledPeople, isPrior)
+		addFiled("agents", r.FiledAgents, isPrior)
+		addFiled("automation", r.FiledAutomation, isPrior)
+		addFiled("unknown", r.FiledUnknown, isPrior)
+	}
+	for i := range out.Projects {
+		row := &out.Projects[i]
+		if !projectCostComplete[i][0] {
+			row.Current.CompletionCost = nil
+		}
+		if !projectCostComplete[i][1] {
+			row.Previous.CompletionCost = nil
+		}
+		if p50 := reportstore.CycleHistogramQuantile(projectHists[i].current, 0.5); p50 > 0 {
+			row.Current.CycleP50 = new(p50)
+		}
+		if p50 := reportstore.CycleHistogramQuantile(projectHists[i].previous, 0.5); p50 > 0 {
+			row.Previous.CycleP50 = new(p50)
+		}
+		finishPostgresProductivityMetrics(&row.Current)
+		finishPostgresProductivityMetrics(&row.Previous)
+		addPostgresProductivityMetrics(&out.Current, row.Current)
+		addPostgresProductivityMetrics(&out.Previous, row.Previous)
+	}
+	if p50 := reportstore.CycleHistogramQuantile(totalCurHist, 0.5); p50 > 0 {
+		out.Current.CycleP50 = new(p50)
+	}
+	if p50 := reportstore.CycleHistogramQuantile(totalPrevHist, 0.5); p50 > 0 {
+		out.Previous.CycleP50 = new(p50)
+	}
+	finishPostgresProductivityMetrics(&out.Current)
+	finishPostgresProductivityMetrics(&out.Previous)
+	if out.Current.CompletionCost == nil || out.Previous.CompletionCost == nil {
+		out.Unavailable = append(out.Unavailable, "completion_cost")
+	}
+	completedBy := map[string]*productivityActor{}
+	for _, a := range actorRows {
+		key := a.ActorKind + ":" + a.ActorID
+		completedBy[key] = &productivityActor{
+			Kind:     a.ActorKind,
+			ID:       a.ActorID,
+			Name:     a.ActorName,
+			Current:  a.CurrentCount,
+			Previous: a.PreviousCount,
+		}
+	}
+	out.FiledBy = productivityActors(filedBy)
+	out.CompletedBy = productivityActors(completedBy)
+	return out, true, nil
 }

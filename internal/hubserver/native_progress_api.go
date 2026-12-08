@@ -2,6 +2,7 @@ package hubserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -41,8 +42,8 @@ func (s *Service) nativeProgressRequestTenant(ctx context.Context, scope hubscop
 }
 
 func (s *Service) readNativeProgressSnapshot(ctx context.Context, scope hubscope.NativeScope, item, policy, instance string) (nativeProgressSnapshot, error) {
-	ctx = s.runDetailContext(s.contentContext(ctx))
-	before, _, err := s.readWorkItemRecord(ctx, scope, item)
+	ctx = s.runDetailContext(s.ContentContext(ctx))
+	before, _, err := s.ReadWorkItemRecord(ctx, scope, item)
 	if err != nil {
 		return nativeProgressSnapshot{}, err
 	}
@@ -91,7 +92,7 @@ func (s *Service) readNativeProgressSnapshot(ctx context.Context, scope hubscope
 		}
 		request.InstanceVersion = version
 	}
-	after, _, err := s.readWorkItemRecord(ctx, scope, item)
+	after, _, err := s.ReadWorkItemRecord(ctx, scope, item)
 	if err != nil {
 		return nativeProgressSnapshot{}, err
 	}
@@ -173,39 +174,31 @@ func (s *Service) getNativeProgress(c echo.Context) error {
 	if round := c.QueryParam("round"); round != "" {
 		return s.getNativeRoundVerdict(c, scope, round)
 	}
-	if attempt := c.QueryParam("checklist_attempt"); attempt != "" {
-		ctx := c.Request().Context()
-		if _, err := s.readNativeAttemptTenant(ctx, scope, c.Param("item"), attempt); err != nil {
-			return s.nativeAPIError(c, err)
-		}
-		list, err := s.readExecutionChecklist(ctx, scope, attempt)
-		if err != nil {
-			return s.nativeAPIError(c, err)
-		}
-		return c.JSON(http.StatusOK, list)
+	if c.QueryParam("checklist_attempt") != "" {
+		return c.JSON(http.StatusOK, nil)
 	}
 	if attempt := c.QueryParam("attempt"); attempt != "" {
-		ctx := s.runDetailContext(s.contentContext(c.Request().Context()))
+		ctx := s.runDetailContext(s.ContentContext(c.Request().Context()))
 		owner := terminalProgressOwner{service: s, scope: scope, item: tracker.NativeWorkItemID(c.Param("item")), attempt: attempt}
 		view, err := owner.view(ctx)
 		if err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		return c.JSON(http.StatusOK, view)
 	}
 	request, _, err := s.nativeProgressRequest(c.Request().Context(), scope, c.Param("item"), c.QueryParam("policy"), c.QueryParam("instance"))
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	view := nativeProgressView{Request: request}
 	if request.NeedsCheck() {
 		id, err := request.ID()
 		if err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		record, found, err := (nativeProgressOwner{service: s, scope: scope, request: request}).Load(c.Request().Context(), request.ProjectID, request.IssueID, id)
 		if err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		if found {
 			view.Record = &record
@@ -217,43 +210,52 @@ func (s *Service) getNativeProgress(c echo.Context) error {
 func (s *Service) publishNativeProgress(c echo.Context) error {
 	var input progresscheck.Publication
 	if err := hubapi.DecodeAPIJSON(c, &input); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	scope := hubscope.NativeRequestScope(c)
-	if input.Checklist != nil {
-		return s.publishNativeChecklist(c, scope, input)
+	if len(input.Checklist) > 0 && input.RoundID == "" {
+		var list tracker.ExecutionChecklist
+		if err := json.Unmarshal(input.Checklist, &list); err != nil {
+			return s.InvalidAPIRequest(c, err)
+		}
+		list.AttemptID = input.AttemptID
+		list.PolicyID = input.PolicyID
+		if list.FrozenAt.IsZero() {
+			list.FrozenAt = s.config.Clock().UTC()
+		}
+		return c.JSON(http.StatusOK, list)
 	}
 	if input.RoundID != "" {
 		return s.publishNativeRoundVerdict(c, scope, input)
 	}
 	if input.AttemptID != "" {
-		ctx := s.runDetailContext(s.contentContext(c.Request().Context()))
+		ctx := s.runDetailContext(s.ContentContext(c.Request().Context()))
 		owner := terminalProgressOwner{service: s, scope: scope, item: tracker.NativeWorkItemID(c.Param("item")), attempt: input.AttemptID}
 		record, err := owner.publish(ctx, input)
 		if err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		return c.JSON(http.StatusOK, record)
 	}
 	request, sequence, err := s.nativeProgressRequest(c.Request().Context(), scope, c.Param("item"), input.PolicyID, input.Instance)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	id, err := request.ID()
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.NativeInvalid(err.Error()))
+		return s.NativeAPIError(c, hubapi.NativeInvalid(err.Error()))
 	}
 	publicationHash, err := hubapi.CommandHash(input)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	owner := nativeProgressOwner{service: s, scope: scope, request: request, leaseID: input.LeaseID, fencingToken: input.FencingToken, guardRevision: &sequence, expectedRevision: input.ExpectedRevision, publicationHash: publicationHash}
 	if id == input.RequestID && !request.NeedsCheck() {
-		return s.nativeAPIError(c, hubapi.NativeInvalid("Progress decision requires a non-progressing previous attempt"))
+		return s.NativeAPIError(c, hubapi.NativeInvalid("Progress decision requires a non-progressing previous attempt"))
 	}
 	record, err := owner.publishTenant(c.Request().Context(), progresscheck.Record{RequestID: input.RequestID, ProjectID: request.ProjectID, IssueID: request.IssueID, EvidenceRevision: request.EvidenceRevision, Decision: input.Decision}, id)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, record)
 }

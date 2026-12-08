@@ -181,11 +181,11 @@ function run(id: string, entry: Entry): Promise<unknown> {
       const data = await read(controller.signal, (data) => {
         if (current(id, entry, owner) && entry.controller === controller) publish(entry, { data, error: null, updatedAt: Date.now(), fetching: true });
       });
-      if (!current(id, entry, owner)) return undefined;
+      if (!current(id, entry, owner) || entry.controller !== controller) return undefined;
       publish(entry, { data, error: null, updatedAt: Date.now(), fetching: false });
       return data;
     } catch (error) {
-      if (!current(id, entry, owner)) return undefined;
+      if (!current(id, entry, owner) || entry.controller !== controller) return undefined;
       if (error instanceof QuerySuperseded && entry.again) return undefined;
       publish(entry, { ...entry.snapshot, error, fetching: false });
       return undefined;
@@ -249,6 +249,35 @@ export function getQuerySnapshot<T>(key: QueryKey): QuerySnapshot<T> {
 
 export function getQueryData<T>(key: QueryKey): T | undefined {
   return getQuerySnapshot<T>(key).data;
+}
+
+export function hasInFlightQuery(key: QueryKey): boolean {
+  return entries.get(hash(key))?.promise !== null && entries.get(hash(key))?.promise !== undefined;
+}
+
+/** Retains `key` for an active observer and returns a release callback. */
+export function retainQuery(key: QueryKey): () => void {
+  const entry = entryFor(key);
+  entry.observers++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    entry.observers--;
+    prune(classOf(entry.key));
+  };
+}
+
+/** Cancels an in-flight read for `key` when no other observer is attached. */
+export function abortQuery(key: QueryKey): void {
+  const entry = entries.get(hash(key));
+  if (entry === undefined || entry.observers > 0 || entry.controller === null) return;
+  const controller = entry.controller;
+  entry.controller = null;
+  entry.promise = null;
+  entry.again = false;
+  controller.abort();
+  if (entry.snapshot.fetching) publish(entry, { ...entry.snapshot, fetching: false });
 }
 
 /** Replaces cached data without a round trip: a mutation's answer or a live event. */

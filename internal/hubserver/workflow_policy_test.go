@@ -52,7 +52,7 @@ func saveWorkflowPolicyFixtureGuidance(t *testing.T, f nativeFixture, markdown s
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref, err := eventstore.NewContent(f.service.runDetailStore()).PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: f.project.OrganizationID}, raw)
+	ref, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: f.project.OrganizationID}, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func installWorkflowPolicyWorkCounts(t *testing.T, f nativeFixture) {
 func seedWorkflowPolicyNativeLanding(t *testing.T, f nativeFixture, commit, baseRef string, partial bool) string {
 	t.Helper()
 	source := f.createIndependent(t, "Landing provenance source")
-	approval, err := f.service.readTenantProjectPolicy(t.Context(), f.project.OrganizationID, f.project.ID)
+	approval, err := f.service.ReadTenantProjectPolicy(t.Context(), f.project.OrganizationID, f.project.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func seedWorkflowPolicyNativeLanding(t *testing.T, f nativeFixture, commit, base
 	actor := scope.Actor()
 	now := f.service.config.Clock().UTC().Truncate(time.Microsecond)
 	change := tracker.ChangeRequest{ID: "change_landed", OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: source.WorkItemID, Title: "Landed source", Revision: 1, CreatedAt: now, UpdatedAt: now}
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	changeRow, err := content.PrepareChange(t.Context(), f.project.OrganizationID, historyTestJSON(t, change))
 	if err != nil {
 		t.Fatal(err)
@@ -207,7 +207,7 @@ func seedWorkflowPolicyPullRequest(t *testing.T, f nativeFixture, commit, baseRe
 	if err != nil {
 		t.Fatal(err)
 	}
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	ref, err := content.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: f.project.OrganizationID}, raw)
 	if err != nil {
 		t.Fatal(err)
@@ -428,7 +428,7 @@ func TestObservedRepositoryWorkflowApply(t *testing.T) {
 			}
 			if test.bind {
 				f.service.config.ReconcileBackend = &scriptedReconcileBackend{steps: []reconcileStep{{snapshot: ReconcileSnapshot{Repository: RepositorySource{NodeID: "R_example", Owner: "example-org", Name: "example-project", UpdatedAt: time.Now().UTC()}}}}}
-				project, err := f.service.readProjectRecord(t.Context(), analyticsTestScope(t, f))
+				project, err := f.service.ReadProjectRecord(t.Context(), analyticsTestScope(t, f))
 				integration := projectIntegrationRecord(project)
 				if err != nil {
 					t.Fatal(err)
@@ -616,7 +616,7 @@ func TestObservedRepositoryWorkflowApply(t *testing.T) {
 							t.Fatal(err)
 						}
 						scope := analyticsTestScope(t, f)
-						content := eventstore.NewContent(f.service.runDetailStore())
+						content := eventstore.NewContent(f.service.RunDetailStore())
 						versionRow, err := content.PrepareVersion(t.Context(), scope.Organization, raw)
 						if err != nil {
 							t.Fatal(err)
@@ -978,7 +978,7 @@ func TestObservedRepositoryWorkflowApply(t *testing.T) {
 					t.Fatalf("next history page = %+v", nextPage)
 				}
 			}
-			project, err := f.service.readProjectRecord(t.Context(), analyticsTestScope(t, f))
+			project, err := f.service.ReadProjectRecord(t.Context(), analyticsTestScope(t, f))
 			wantStates := nativeFixtureStates()
 			if test.initial {
 				wantStates = original.Workflow.States

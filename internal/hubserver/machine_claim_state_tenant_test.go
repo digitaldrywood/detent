@@ -370,7 +370,7 @@ func prepareReleasedCleanup(t *testing.T, f runnerPGFixture, index int, shape re
 			if err != nil {
 				t.Fatal(err)
 			}
-			ref, err := f.service.runDetailStore().StoreDetail(t.Context(), string(f.organization), raw)
+			ref, err := f.service.RunDetailStore().StoreDetail(t.Context(), string(f.organization), raw)
 			if err != nil {
 				t.Fatal(err)
 			}

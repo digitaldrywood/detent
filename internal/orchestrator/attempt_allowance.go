@@ -63,33 +63,6 @@ func instanceCancellation(cause *runpkg.CancellationCause) bool {
 	return cause != nil && cause.Reason == "context_cancelled"
 }
 
-func validAttemptTriageNote(note string) bool {
-	sections := []string{"## Why this stalled", "## What is blocking", "## Options"}
-	index := -1
-	counts := [3]int{}
-	for _, line := range strings.Split(strings.TrimSpace(note), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		if index+1 < len(sections) && line == sections[index+1] {
-			index++
-			continue
-		}
-		if index < 0 || strings.HasPrefix(line, "#") {
-			return false
-		}
-		counts[index]++
-		if index > 0 && !strings.HasPrefix(line, "- ") {
-			return false
-		}
-		if index == 1 && (!strings.Contains(line, "](https://") && !strings.Contains(line, "](http://")) {
-			return false
-		}
-	}
-	return index == 2 && counts[0] >= 1 && counts[0] <= 3 && counts[1] > 0 && counts[2] >= 2 && counts[2] <= 3
-}
-
 func fallbackAttemptTriageNote(issue connector.Issue, detail string) string {
 	detail = strings.Join(strings.Fields(detail), " ")
 	return fmt.Sprintf("## Why this stalled\nThree worker sessions started without a merged PR.\nThe single triage pass could not produce a valid explanation: %s\n\n## What is blocking\n- [Issue and prior session evidence](%s) require human diagnosis; automatic work is exhausted.\n\n## Options\n- Inspect the prior sessions and finish the existing PR manually.\n- Narrow the scope into a follow-up issue and close this stalled work.", detail, issue.URL)
@@ -105,8 +78,8 @@ func (o *Orchestrator) finishAttemptTriage(ctx context.Context, state *State, ev
 		note = fallbackAttemptTriageNote(running.Issue, event.Err.Error())
 	} else if refusal := event.Result.BudgetRefusal; refusal != nil {
 		note = fallbackAttemptTriageNote(running.Issue, "budget admission refused ("+refusal.Code+"): "+refusal.Message)
-	} else if !validAttemptTriageNote(note) {
-		note = fallbackAttemptTriageNote(running.Issue, "invalid or missing output")
+	} else if note == "" {
+		note = fallbackAttemptTriageNote(running.Issue, "missing output")
 	}
 	if !o.completeDurableWorkAttemptWithMetadata(ctx, state, running, event.CompletedAt, store.WorkAttemptTerminalSuccess, "", "", "completed", "read-only triage completed", map[string]any{"attempt_allowance_triage": note, "attempt_allowance_preserve_lane": running.CompletionLane != ""}) {
 		return
@@ -213,7 +186,7 @@ func (o *Orchestrator) publishAttemptTriage(ctx context.Context, state *State, i
 		}
 	}
 	if !posted {
-		if !validAttemptTriageNote(metadata.Note) {
+		if strings.TrimSpace(metadata.Note) == "" {
 			metadata.Note = fallbackAttemptTriageNote(issue, "triage interrupted before its result was persisted")
 		}
 		if err := o.connector.CreateComment(ctx, issue.ID, metadata.Note+"\n\n"+marker+attemptTriageObservedEvidence(issue, now)); err != nil {

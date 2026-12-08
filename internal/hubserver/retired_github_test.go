@@ -17,10 +17,10 @@ func TestGitHubWorkersRequirePostgresOwner(t *testing.T) {
 		call         func(*Service) error
 		unconfigured error
 	}{
-		{"batch maintenance", func(s *Service) error { return s.maintainGitHubBatches(context.Background()) }, nil},
+		{"batch maintenance", func(s *Service) error { return s.githubImportService().MaintainBatches(context.Background()) }, nil},
 		{"reconciliation", func(s *Service) error { return s.maintainGitHubReconciliationRecords(context.Background()) }, nil},
 		{"advance", func(s *Service) error {
-			return s.advanceGitHubBatchRecord(context.Background(), hubscope.NativeScope{})
+			return s.githubImportService().AdvanceBatchRecord(context.Background(), hubscope.NativeScope{})
 		}, hubapi.ErrPostgresFeatureUnavailable},
 	} {
 		t.Run(test.name, func(t *testing.T) {

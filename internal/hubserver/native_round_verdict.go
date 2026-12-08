@@ -74,13 +74,13 @@ func validRoundPublication(input progresscheck.Publication) bool {
 
 func (s *Service) publishNativeRoundVerdict(c echo.Context, scope hubscope.NativeScope, input progresscheck.Publication) error {
 	if !validRoundPublication(input) {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Round verdict requires the current attempt, a phase and a valid action with any required source"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Round verdict requires the current attempt, a phase and a valid action with any required source"))
 	}
 	owner := nativeRoundOwner{s, scope, tracker.NativeWorkItemID(c.Param("item"))}
-	ctx := s.runDetailContext(s.contentContext(c.Request().Context()))
+	ctx := s.runDetailContext(s.ContentContext(c.Request().Context()))
 	record, err := owner.publish(ctx, input)
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.ProjectRecordError(err))
+		return s.NativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
 	return c.JSON(http.StatusOK, record)
 }
@@ -107,10 +107,10 @@ func (o nativeRoundOwner) load(ctx context.Context, row eventstore.Receipt) (pro
 
 func (s *Service) getNativeRoundVerdict(c echo.Context, scope hubscope.NativeScope, round string) error {
 	owner := nativeRoundOwner{s, scope, tracker.NativeWorkItemID(c.Param("item"))}
-	ctx := s.runDetailContext(s.contentContext(c.Request().Context()))
+	ctx := s.runDetailContext(s.ContentContext(c.Request().Context()))
 	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
-		return s.nativeAPIError(c, hubapi.NativeWorkItemStorageUnavailable())
+		return s.NativeAPIError(c, hubapi.NativeWorkItemStorageUnavailable())
 	}
 	var row eventstore.Receipt
 	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
@@ -135,14 +135,14 @@ func (s *Service) getNativeRoundVerdict(c echo.Context, scope hubscope.NativeSco
 		return err
 	})
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.ProjectRecordError(err))
+		return s.NativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
 	if row.CommandKey == "" {
 		return c.JSON(http.StatusOK, nil)
 	}
 	record, err := owner.load(ctx, row)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, record)
 }
@@ -339,9 +339,13 @@ func (o nativeRoundOwner) assess(ctx context.Context, input progresscheck.Public
 		return record, err
 	}
 	criteria := contract.AcceptanceCriteria(issue.Body)
-	record.CriteriaRevision, err = hubapi.CommandHash(criteria)
+	record.CriteriaRevision, err = progresscheck.CriteriaRevision(criteria)
 	if err != nil {
 		return record, err
+	}
+	if (len(criteria) > 0 && input.CriteriaRevision != record.CriteriaRevision) ||
+		(len(criteria) == 0 && input.CriteriaRevision != "" && input.CriteriaRevision != record.CriteriaRevision) {
+		return record, &hubapi.NativeError{Code: "criteria_revision_mismatch", Status: http.StatusConflict, Message: "The issue acceptance criteria changed during the round", PublicMessage: true}
 	}
 
 	attempt, err := o.service.readNativeAttemptTenant(ctx, o.scope, string(o.item), input.AttemptID)
@@ -362,20 +366,11 @@ func (o nativeRoundOwner) assess(ctx context.Context, input progresscheck.Public
 			return record, hubapi.NativePublicInvalid("Completed round requires verified landing or no-change evidence for its source")
 		}
 	}
-	list, err := o.service.readExecutionChecklist(ctx, o.scope, input.AttemptID)
-	if err != nil {
-		o.service.config.Logger.WarnContext(ctx, "read round checklist", "error", err, "attempt_id", input.AttemptID)
-	}
-	if err == nil && list != nil && list.Revision == progresscheck.ChecklistRevision(issue.Body, input.PolicyID) &&
-		(input.ChecklistRevision == "" || list.Revision == input.ChecklistRevision) {
-		record.ChecklistRevision = list.Revision
-		record.ChecklistChanges = progresscheck.ChecklistChanges(list.Checks, record, attempt.Runtime, attempt.Steps)
-	}
 
 	if !exactCommand || command.ReceiptID == "" {
 		if record.FailureSignature != "" && facts.previous.CommandKey != "" {
 			if previous, loadErr := o.load(ctx, facts.previous); loadErr == nil {
-				if previous.TreeSHA != "" && previous.TreeSHA == record.TreeSHA {
+				if previous.TreeSHA == record.TreeSHA {
 					record.RecentFailures = slices.Clone(previous.RecentFailures)
 					if previous.FailureSignature == record.FailureSignature || slices.Contains(record.RecentFailures, record.FailureSignature) {
 						record.CirclingCandidate = true
@@ -396,7 +391,7 @@ func (o nativeRoundOwner) assess(ctx context.Context, input progresscheck.Public
 		}
 		previouslyVerified := statuses[entry.Criterion]
 		if command.ExitCode == 0 && entry.Kind == gate.EvidenceReceipt && entry.HeadSHA == input.HeadSHA &&
-			entry.TreeSHA == input.TreeSHA && strings.TrimSpace(entry.Behavior) != "" && strings.TrimSpace(entry.Reference) != "" {
+			entry.TreeSHA == input.TreeSHA {
 			if !slices.Contains(record.VerifiedCriteria, entry.Criterion) {
 				record.VerifiedCriteria = append(record.VerifiedCriteria, entry.Criterion)
 			}

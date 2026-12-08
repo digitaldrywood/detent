@@ -1,13 +1,20 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -37,7 +44,6 @@ func TestValidatorReadsPublishedAttachments(t *testing.T) {
 		name        string
 		corrupt     bool
 		denied      bool
-		unsupported bool
 		text        bool
 		json        bool
 		offset      int64
@@ -51,8 +57,7 @@ func TestValidatorReadsPublishedAttachments(t *testing.T) {
 		{name: "published image read across pages"},
 		{name: "digest mismatch", corrupt: true},
 		{name: "later read denied", denied: true},
-		{name: "backend cannot display images", unsupported: true},
-		{name: "bootstrap installation partial recovery and full rerun text log", text: true, unsupported: true},
+		{name: "bootstrap installation partial recovery and full rerun text log", text: true},
 		{name: "small JSON needs supported publication", text: true, json: true},
 		{name: "JSON chunk still needs supported publication", text: true, json: true, offset: 16},
 		{name: "text digest mismatch", text: true, corrupt: true},
@@ -94,7 +99,7 @@ func TestValidatorReadsPublishedAttachments(t *testing.T) {
 				metadata.Width, metadata.Height = 0, 0
 			}
 			calls := 0
-			reader := &validatorAttachments{head: "review-head", tree: "review-tree", images: !test.unsupported}
+			reader := &validatorAttachments{head: "review-head", tree: "review-tree"}
 			if test.wrongReview {
 				reader.head = "other-review-head"
 			}
@@ -135,9 +140,9 @@ func TestValidatorReadsPublishedAttachments(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if test.offset != 0 && !test.json || test.unsupported && !test.text {
+			if test.offset != 0 && !test.json {
 				if calls != 1 || result.ImageURL != "" || len(reader.evidence()) != 0 {
-					t.Fatal("text-only backend claimed visual evidence")
+					t.Fatal("non-zero offset read claimed visual evidence")
 				}
 				return
 			}
@@ -410,7 +415,7 @@ func TestNativeValidatorReceivesScopedEvidenceReads(t *testing.T) {
 
 func TestValidatorEvidenceToolsExcludeWrites(t *testing.T) {
 	t.Parallel()
-	available := []AgentTool{{Name: operatortool.WorkItem}, {Name: operatortool.WorkComments}, {Name: operatortool.ReadAttachment}, {Name: operatortool.ReadAttachmentMetadata}, {Name: operatortool.WorkAttemptReceipt}, {Name: "attach_evidence"}, {Name: "move_item"}, {Name: operatortool.RunnerProjectDiagnostics}}
+	available := []AgentTool{{Name: operatortool.WorkItem}, {Name: operatortool.WorkComments}, {Name: operatortool.ReadAttachment}, {Name: operatortool.ReadAttachmentMetadata}, {Name: operatortool.WorkAttemptReceipt}, {Name: "attach_evidence"}, {Name: operatortool.AddComment}, {Name: "move_item"}, {Name: operatortool.RunnerProjectDiagnostics}}
 	for _, paged := range []bool{false, true} {
 		expected := []string{operatortool.WorkItem, operatortool.WorkComments, operatortool.ReadAttachment, operatortool.ReadAttachmentMetadata}
 		if paged {
@@ -445,6 +450,246 @@ func TestValidatorEvidenceToolsExcludeWrites(t *testing.T) {
 		_, err = reader.call(t.Context(), AgentToolCall{Name: operatortool.WorkAttemptReceipt, Arguments: raw})
 		if called != test.allowed || (err == nil) != test.allowed {
 			t.Fatalf("evidence continuation for %s/%s at %q: called=%v error=%v", test.item, test.attempt, test.cursor, called, err)
+		}
+	}
+}
+
+type antigravityImageValidatorBackend struct {
+	fakeCodexClient
+	t          *testing.T
+	wantImage  string
+	head, tree string
+	unread     bool
+	offsetRead bool
+}
+
+func (b *antigravityImageValidatorBackend) RunTurnWithTools(ctx context.Context, _ AgentTurnRequest, tools []AgentTool, handle AgentToolHandler, update AgentUpdateHandler) (AgentTurnResult, error) {
+	b.t.Helper()
+	if !slices.ContainsFunc(tools, func(tool AgentTool) bool { return tool.Name == operatortool.ReadAttachment }) {
+		b.t.Fatal("antigravity validator missing read_attachment tool")
+	}
+	var read gate.AttachmentRead
+	if b.offsetRead {
+		result, err := handle(ctx, AgentToolCall{Name: operatortool.ReadAttachment, Arguments: json.RawMessage(`{"project_id":"prj_example","attachment_id":"att_0123456789abcdef0123456789abcdef","offset":16,"length":32768}`)})
+		if err != nil || !result.Success || result.ImageURL != "" {
+			b.t.Fatalf("non-zero offset read unexpectedly produced image: err=%v result=%+v", err, result)
+		}
+	} else if !b.unread {
+		result, err := handle(ctx, AgentToolCall{Name: operatortool.ReadAttachment, Arguments: json.RawMessage(`{"project_id":"prj_example","attachment_id":"att_0123456789abcdef0123456789abcdef","offset":0,"length":32768}`)})
+		if err != nil || !result.Success {
+			b.t.Fatalf("antigravity read_attachment failed: err=%v result=%+v", err, result)
+		}
+		if result.ImageURL != b.wantImage {
+			b.t.Fatalf("antigravity read_attachment ImageURL len=%d, want len=%d", len(result.ImageURL), len(b.wantImage))
+		}
+		encoded, ok := strings.CutPrefix(result.ImageURL, "data:image/png;base64,")
+		if !ok {
+			b.t.Fatalf("antigravity read_attachment ImageURL missing PNG data prefix")
+		}
+		rawPNG, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			b.t.Fatalf("decode delivered PNG base64: %v", err)
+		}
+		decoded, err := png.Decode(bytes.NewReader(rawPNG))
+		if err != nil {
+			b.t.Fatalf("decode delivered PNG image: %v", err)
+		}
+		if decoded.Bounds().Dx() != 128 || decoded.Bounds().Dy() != 128 {
+			b.t.Fatalf("decoded PNG bounds = %v, want 128x128", decoded.Bounds())
+		}
+		var observed struct {
+			ReadReceipt *gate.AttachmentRead `json:"read_receipt"`
+		}
+		if err := json.Unmarshal([]byte(result.Content), &observed); err != nil || observed.ReadReceipt == nil {
+			b.t.Fatalf("antigravity read_attachment missing read_receipt: err=%v content=%s", err, result.Content)
+		}
+		read = *observed.ReadReceipt
+		if read.HeadSHA != b.head || read.TreeSHA != b.tree || read.ReceiptID == "" {
+			b.t.Fatalf("unexpected read_receipt: %+v", read)
+		}
+	}
+	if read.ReceiptID == "" {
+		read = gate.AttachmentRead{ReceiptID: "attachment:fabricated", HeadSHA: b.head, TreeSHA: b.tree}
+	}
+	verdict := gate.ValidatorResult{
+		Verdict: gate.ValidatorVerdictPass,
+		Score:   1,
+		Summary: "Inspected screenshot attachment",
+		CriteriaEvidence: []gate.CriterionEvidence{{
+			Criterion:  "Screenshot shows rendered UI",
+			Kind:       gate.EvidenceAttachment,
+			Reference:  "screenshot.png sha256=" + read.SHA256,
+			ReceiptIDs: []string{read.ReceiptID},
+			HeadSHA:    read.HeadSHA,
+			TreeSHA:    read.TreeSHA,
+			Behavior:   "Inspected full >32 KiB PNG screenshot via read_attachment.",
+		}},
+	}
+	data, err := json.Marshal(verdict)
+	if err != nil {
+		return AgentTurnResult{}, err
+	}
+	return AgentTurnResult{}, update(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: string(data)})
+}
+
+func TestAntigravityValidatorReadsLargePNGAttachment(t *testing.T) {
+	t.Parallel()
+	repoDir := t.TempDir()
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.email", "test@example.invalid"},
+		{"config", "user.name", "Test User"},
+	} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = repoDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "README.md"}, {"commit", "-m", "init"}} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = repoDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	headOut, err := exec.CommandContext(t.Context(), "git", "-C", repoDir, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	treeOut, err := exec.CommandContext(t.Context(), "git", "-C", repoDir, "rev-parse", "HEAD^{tree}").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	headSHA := strings.TrimSpace(string(headOut))
+	treeSHA := strings.TrimSpace(string(treeOut))
+
+	img := image.NewNRGBA(image.Rect(0, 0, 128, 128))
+	for y := range 128 {
+		for x := range 128 {
+			img.SetNRGBA(x, y, color.NRGBA{R: uint8((x*7 + y) % 256), G: uint8((y*13 + x) % 256), B: uint8((x ^ y) % 256), A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := (&png.Encoder{CompressionLevel: png.NoCompression}).Encode(&pngBuf, img); err != nil {
+		t.Fatalf("encode large test PNG: %v", err)
+	}
+	largePNG := pngBuf.Bytes()
+	if len(largePNG) <= operatortool.AttachmentContentBytes {
+		t.Fatalf("test PNG size = %d, want > %d", len(largePNG), operatortool.AttachmentContentBytes)
+	}
+	digest := sha256.Sum256(largePNG)
+	metadata := attachment.Metadata{
+		ID:          "att_0123456789abcdef0123456789abcdef",
+		ProjectID:   "prj_example",
+		WorkItemID:  "wi_example",
+		CommentID:   "cmt_example",
+		Name:        "screenshot.png",
+		ContentType: "image/png",
+		Size:        int64(len(largePNG)),
+		SHA256:      hex.EncodeToString(digest[:]),
+		Width:       128,
+		Height:      128,
+	}
+	wantImage := "data:image/png;base64," + base64.StdEncoding.EncodeToString(largePNG)
+
+	for _, backendKind := range []struct {
+		id      string
+		kind    string
+		command string
+	}{
+		{id: "codex", kind: config.AgentBackendCodex, command: "codex app-server"},
+		{id: "antigravity", kind: config.AgentBackendAntigravity, command: "agy"},
+		{id: "claude", kind: config.AgentBackendClaudeCode, command: "claude"},
+	} {
+		for _, test := range []struct {
+			name       string
+			unread     bool
+			offsetRead bool
+			want       string
+			wantReads  int
+		}{
+			{name: "reads >32 KiB PNG across chunks and issues image read_receipt", want: gate.ValidatorVerdictPass, wantReads: 1},
+			{name: "unread fabricated image receipt stays unverified", unread: true, want: gate.ValidatorVerdictRework, wantReads: 0},
+			{name: "non-zero offset read returns raw chunk without image or receipt", offsetRead: true, want: gate.ValidatorVerdictRework, wantReads: 0},
+		} {
+			t.Run(backendKind.kind+"/"+test.name, func(t *testing.T) {
+				t.Parallel()
+				backend := &antigravityImageValidatorBackend{t: t, wantImage: wantImage, head: headSHA, tree: treeSHA, unread: test.unread, offsetRead: test.offsetRead}
+				worktree := &snapshotValidatorWorkspace{path: repoDir, head: headSHA, tree: treeSHA}
+				cfg := config.Default()
+				cfg.Gate.Validator.Enabled = true
+				cfg.Gate.Validator.UnverifiedCriteria = gate.UnverifiedCriteriaRework
+				cfg.Agents.Backends = []config.AgentBackend{{ID: backendKind.id, Kind: backendKind.kind, Command: backendKind.command}}
+				cfg.Agents.Routes = []config.AgentRoute{{Name: "validator", Role: RoleValidator, Backend: backendKind.id, Model: "test-model", Default: true}}
+				r, err := NewRunner(Dependencies{
+					ProcessSource: emptyProcessSource,
+					Store:         &fakeSessionStore{sessionID: 74},
+					Workflow:      config.Workflow{Config: cfg, Prompt: "Review"},
+					Workspace:     worktree,
+					AgentBackendFactory: AgentBackendFactoryFunc(func(config.AgentBackend) (AgentBackend, error) {
+						return backend, nil
+					}),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ver := &tracker.ChangeVersion{
+					ID: "version_example",
+					ChangeVersionInput: tracker.ChangeVersionInput{
+						Repository: "example-org/example-project",
+						HeadSHA:    headSHA,
+						BaseSHA:    headSHA,
+						Validation: &gate.CommandResult{TreeSHA: treeSHA},
+					},
+					Policy: policy.Descriptor{Gates: policy.Gates{Validator: true}},
+				}
+				chunkCalls := 0
+				evidenceHandler := func(_ context.Context, call AgentToolCall) (AgentToolResult, error) {
+					if call.Name != operatortool.ReadAttachment {
+						return AgentToolResult{}, errors.New("unexpected tool")
+					}
+					chunkCalls++
+					input, err := operatortool.DecodeAttachmentOperation(call.Name, call.Arguments)
+					if err != nil {
+						return AgentToolResult{}, err
+					}
+					end := min(int(input.Offset)+input.Length, len(largePNG))
+					chunk := largePNG[input.Offset:end]
+					data, err := json.Marshal(operatortool.AttachmentContentResult{
+						Metadata:        metadata,
+						ContentBase64:   base64.StdEncoding.EncodeToString(chunk),
+						Offset:          input.Offset,
+						ReturnedBytes:   len(chunk),
+						EOF:             end == len(largePNG),
+						MaxContentBytes: operatortool.AttachmentContentBytes,
+					})
+					return AgentToolResult{Success: err == nil, Content: string(data)}, err
+				}
+				res, err := r.validate(t.Context(), ValidatorRequest{
+					retainedReview:  &retainedReviewWorkspace{backend: worktree, info: workspace.Info{Path: repoDir}},
+					Issue:           connector.Issue{ID: "wi_example", Identifier: "prj_example#1", Metadata: map[string]string{"hub_project_id": "prj_example"}, Description: "## Acceptance Criteria\n- Screenshot shows rendered UI"},
+					NativeVersion:   ver,
+					Diff:            &connector.ValidationDiff{Repository: "example-org/example-project", HeadSHA: headSHA, BaseSHA: headSHA, Digest: "digest", Patch: "diff --git a/README.md b/README.md\n"},
+					EvidenceTools:   []AgentTool{{Name: operatortool.ReadAttachment, InputSchema: json.RawMessage(`{"type":"object"}`)}},
+					EvidenceHandler: evidenceHandler,
+				})
+				if err != nil {
+					t.Fatalf("validate() error = %v", err)
+				}
+				if res.Verdict != test.want {
+					t.Fatalf("Verdict = %q, want %q (not_verified=%+v)", res.Verdict, test.want, res.NotVerified)
+				}
+				if len(res.AttachmentReads) != test.wantReads {
+					t.Fatalf("AttachmentReads = %+v, want %d", res.AttachmentReads, test.wantReads)
+				}
+				if !test.unread && !test.offsetRead && chunkCalls < 2 {
+					t.Fatalf("expected multi-chunk read for >32 KiB PNG, got %d call(s)", chunkCalls)
+				}
+			})
 		}
 	}
 }

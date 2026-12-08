@@ -30,6 +30,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -290,10 +291,21 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 	if _, err := other.ApproveProjectPolicy(t.Context(), policy.Change{Policy: descriptor}); err != nil {
 		t.Fatal(err)
 	}
-	if unavailable == "env-equivalent projects" {
-		createIndependentNativeIssue(t, other, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "other-compatible"}, Title: "other project work", Body: issueContractTestSections, State: "Todo"})
-	} else if _, err := other.CreateIssue(t.Context(), tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "other-unsupported"}, Title: "higher priority unsupported project", Body: "```detent-agent\nschema: 1\nmodel: astra\n```" + issueContractTestSections, State: "Todo", Priority: new(1)}); err != nil {
-		t.Fatal(err)
+	if unavailable != "env-equivalent projects" {
+		if err := admin.Request(t.Context(), http.MethodPut, "/api/v2/organizations/"+string(organization)+"/projects/"+string(otherProject.ID)+"/model-selection", map[string]any{
+			"idempotency_key":   "other-unsupported-backend",
+			"expected_revision": "1",
+			"selection": map[string]any{
+				"stages": map[string]any{
+					"code": map[string]any{"backend": "antigravity", "model": "gemini-4-neon-medium"},
+				},
+			},
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := other.CreateIssue(t.Context(), tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "other-unsupported"}, Title: "higher priority unsupported project", Body: "```detent-agent\nschema: 1\nmodel: astra\n```" + issueContractTestSections, State: "Todo", Priority: new(1)}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if unavailable == "known waits" {
 		for i := range 12 {
@@ -310,17 +322,22 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 	for _, title := range titles {
 		model := "sol"
 		state := "Todo"
+		var labels []string
 		if title == "unsupported model" {
 			state = "Rework"
 			if unavailable != "local wait" && unavailable != "plain" {
 				model = "astra"
+				labels = []string{"unsupported-backend"}
 			}
 		}
 		if strings.HasPrefix(title, "rework-") {
 			state = "Rework"
 		}
 		body := "```detent-agent\nschema: 1\nmodel: " + model + "\n```" + issueContractTestSections
-		createIndependentNativeIssue(t, native, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: title}, Title: title, Body: body, State: state})
+		createIndependentNativeIssue(t, native, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: title}, Title: title, Body: body, State: state, Labels: labels})
+	}
+	if unavailable == "env-equivalent projects" {
+		createIndependentNativeIssue(t, other, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "other-compatible"}, Title: "other project work", Body: issueContractTestSections, State: "Todo"})
 	}
 	report := providercapacity.Report{Provider: "openai", Backend: "codex", AccountAlias: "work", SharedAccountAlias: "team", Models: []string{"sol"}, MaxConcurrent: 1, Availability: "available", ObservedAt: time.Now()}
 	if batch {
@@ -362,13 +379,21 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 	}
 	backend, launches := providerWorkspaceWrapper(t)
 	cfg := config.Default()
+	cfg.Agents.Backends = []config.AgentBackend{
+		{ID: "codex", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "codex app-server"},
+		{ID: "antigravity", Kind: config.AgentBackendAntigravity, Protocol: "stream-json", Command: "agy"},
+	}
+	cfg.Agents.Routes = []config.AgentRoute{
+		{Name: "unsupported-backend", Backend: "antigravity", Model: "gemini-4-neon-medium", Selector: selector.Selector{Labels: selector.Labels{Include: []string{"unsupported-backend"}}}},
+		{Name: "default", Backend: "codex", Default: true},
+	}
 	cfg.Agents.ModelSelection.Preset = new("sol_first")
 	modelUnavailable := "fallback"
 	if unavailable == "fail" {
 		modelUnavailable = "fail"
 	}
 	cfg.Agents.ModelSelection.Unavailable = &modelUnavailable
-	localRunner, err := runner.NewRunner(runner.Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: cfg}, Workspace: &providerPreviewWorkspace{}, AgentBackend: backend})
+	localRunner, err := runner.NewRunner(runner.Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: cfg}, Workspace: &providerPreviewWorkspace{}, AgentBackend: backend, AgentBackends: map[string]runner.AgentBackend{"codex": backend, "antigravity": backend}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +416,7 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 		commands := []string{"codex app-server", "/usr/bin/env GOFLAGS=-p=6 GOMAXPROCS=6 codex --config shell_environment_policy.inherit=all app-server"}
 		canonical := config.Default()
 		canonical.Codex.Command = commands[0]
-		report.LocalBackendIdentity = config.ProviderIdentity(canonical.AgentBackendConfigs()[0])
+		report.LocalBackends = []providercapacity.LocalBackend{{Identity: config.ProviderIdentity(canonical.AgentBackendConfigs()[0]), Models: append([]string(nil), report.Models...)}}
 		for i, selected := range []struct {
 			name   string
 			client *NativeClient
@@ -742,13 +767,14 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 	if err != nil || len(models) != 1 || models[0].Model != "sol" || *launches != 1 {
 		t.Fatalf("workspace wrapper catalog = %+v, %v; launches=%d", models, err, *launches)
 	}
-	report.Models = []string{"other-model"}
+	report.AccountAlias = "other-account"
 	if err := execution.Start(t.Context(), tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "sol"}); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
-		t.Fatalf("incompatible local model start = %v", err)
+		t.Fatalf("incompatible local account start = %v", err)
 	}
 	if err := scheduler.ReleaseClaim(t.Context(), issue.ID, "failed"); err != nil {
 		t.Fatal(err)
 	}
+	report.AccountAlias = "work"
 	report.Models = []string{"sol"}
 	candidates, err = scheduler.FetchCandidateIssues(t.Context(), request)
 	if err != nil || len(candidates) != 1 {
@@ -802,10 +828,11 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 	if err := execution.Start(t.Context(), identity); !errors.Is(err, ErrUnavailable) || errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
 		t.Fatalf("lost start acknowledgment must retain transient transport identity: %v", err)
 	}
-	report.Models = []string{"other-model"}
+	report.AccountAlias = "other-account"
 	if err := execution.Start(t.Context(), identity); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
-		t.Fatalf("unacknowledged start skipped local model revalidation: %v", err)
+		t.Fatalf("unacknowledged start skipped local account revalidation: %v", err)
 	}
+	report.AccountAlias = "work"
 	report.Models = []string{"sol"}
 	if err := execution.Start(t.Context(), identity); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
 		t.Fatalf("revoked execution resumed after authority loss: %v", err)

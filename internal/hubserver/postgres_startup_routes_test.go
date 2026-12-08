@@ -748,7 +748,7 @@ SELECT count(*),count(*) FILTER (WHERE EXISTS (
 	if err != nil {
 		t.Fatal(err)
 	}
-	currentWorkItem, _, err := service.readWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: "org_startup", Project: project.ID, Credential: ownerCredential}, string(issue.WorkItemID))
+	currentWorkItem, _, err := service.ReadWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: "org_startup", Project: project.ID, Credential: ownerCredential}, string(issue.WorkItemID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -784,7 +784,7 @@ SELECT count(*),count(*) FILTER (WHERE EXISTS (
 				t.Fatal(err)
 			}
 			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path, workerToken, input), http.StatusConflict)
-			row, _, err := service.readWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: "org_startup", Project: project.ID, Credential: ownerCredential}, string(issue.WorkItemID))
+			row, _, err := service.ReadWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: "org_startup", Project: project.ID, Credential: ownerCredential}, string(issue.WorkItemID))
 			if err != nil || row.EventSequence != currentWorkItem.EventSequence {
 				t.Fatalf("rejected execution binding changed issue evidence: sequence=%d want=%d error=%v", row.EventSequence, currentWorkItem.EventSequence, err)
 			}
@@ -840,12 +840,12 @@ SELECT count(*),count(*) FILTER (WHERE EXISTS (
 		})
 	}
 	t.Run("receipt cannot mask denied publication", func(t *testing.T) {
-		original := service.config.TenantRepository
-		service.config.TenantRepository = &postgresProgressReceiptRepository{Repository: original, hideReceipt: true}
-		defer func() { service.config.TenantRepository = original }()
+		wrapped := cloneServiceWithTenantRepository(t, service, &postgresProgressReceiptRepository{Repository: service.config.TenantRepository, hideReceipt: true})
+		owner := progressOwner
+		owner.service = wrapped
 		candidate := publishedProgress
 		candidate.CommentID = ""
-		if _, err := progressOwner.Publish(context.WithValue(t.Context(), postgresFixtureWrapScope{}, true), candidate); !errors.Is(err, accessstore.ErrDenied) {
+		if _, err := owner.Publish(context.WithValue(t.Context(), postgresFixtureWrapScope{}, true), candidate); !errors.Is(err, accessstore.ErrDenied) {
 			t.Fatalf("denied publication replayed another publisher's receipt: %v", err)
 		}
 	})
@@ -1178,15 +1178,14 @@ SELECT count(*),count(*) FILTER (WHERE EXISTS (
 		}
 		original := service.config.TenantRepository
 		pageCalls := 0
-		service.config.TenantRepository = postgresSourceRecoveryRepository{Repository: original, pageCalls: &pageCalls}
-		defer func() { service.config.TenantRepository = original }()
+		wrapped := cloneServiceWithTenantRepository(t, service, postgresSourceRecoveryRepository{Repository: original, pageCalls: &pageCalls})
 		seen := map[string]bool{}
 		after := ""
 		for range 3 {
 			path := itemsPath + "/" + string(issue.WorkItemID) + "/source-recovery?destinations_after=" + url.QueryEscape(after)
 			request := newHubAPIRequest(t, http.MethodGet, path, ownerToken, nil)
 			response := httptest.NewRecorder()
-			service.Handler().ServeHTTP(response, request.WithContext(context.WithValue(request.Context(), postgresFixtureWrapScope{}, true)))
+			wrapped.Handler().ServeHTTP(response, request.WithContext(context.WithValue(request.Context(), postgresFixtureWrapScope{}, true)))
 			requireNativeStatus(t, response, http.StatusOK)
 			var view sourceRecoveryView
 			decodeHubResponse(t, response, &view)
@@ -1211,7 +1210,7 @@ SELECT count(*),count(*) FILTER (WHERE EXISTS (
 		if len(seen) != runnerstore.SourceRecoveryPageLimit+1 || pageCalls != 2 {
 			t.Fatalf("project destination pagination: runners=%d pages=%d", len(seen), pageCalls)
 		}
-		secondary, _, err := service.readWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: "org_startup", Project: project.ID, Credential: ownerCredential}, string(secondIssue.WorkItemID))
+		secondary, _, err := service.ReadWorkItemRecord(t.Context(), hubscope.NativeScope{Organization: "org_startup", Project: project.ID, Credential: ownerCredential}, string(secondIssue.WorkItemID))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -111,7 +111,7 @@ func TestPostgresPolicyObservationsKeepCurrentReportProvenanceAndApproveByID(t *
 			if err != nil {
 				return err
 			}
-			return service.authorizeAccessScope(t.Context(), reader, hubscope.NativeScope{Organization: organization.ID, Project: project.ID, Credential: hubapi.APICredential{ID: credential.ID, Hash: credential.Hash, Scope: hubapi.APIScopeWorker, Runner: runnerauth.Identity{Binding: runnerauth.Binding{RunnerID: identity.RunnerID}, OrganizationID: identity.OrganizationID}}}, true)
+			return service.AuthorizeAccessScope(t.Context(), reader, hubscope.NativeScope{Organization: organization.ID, Project: project.ID, Credential: hubapi.APICredential{ID: credential.ID, Hash: credential.Hash, Scope: hubapi.APIScopeWorker, Runner: runnerauth.Identity{Binding: runnerauth.Binding{RunnerID: identity.RunnerID}, OrganizationID: identity.OrganizationID}}}, true)
 		}); err != nil {
 			t.Fatalf("authorize seeded runner %s: %v", runner.runnerID, err)
 		}
@@ -315,7 +315,7 @@ func TestPostgresPolicyObservationsKeepCurrentReportProvenanceAndApproveByID(t *
 				if err := file("before"); !errors.As(err, &conflict) || conflict.Code != "policy_mismatch" {
 					t.Fatalf("skew filing error = %v", err)
 				}
-				before, err := service.readTenantProjectPolicy(t.Context(), target.organization, target.project)
+				before, err := service.ReadTenantProjectPolicy(t.Context(), target.organization, target.project)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -349,7 +349,7 @@ func TestPostgresPolicyObservationsKeepCurrentReportProvenanceAndApproveByID(t *
 				if err := file("after"); err != nil {
 					t.Fatalf("same-content reconciliation still refuses Backlog file_issue: %v", err)
 				}
-				after, err := service.readTenantProjectPolicy(t.Context(), target.organization, target.project)
+				after, err := service.ReadTenantProjectPolicy(t.Context(), target.organization, target.project)
 				if err != nil || !reflect.DeepEqual(before.Policy, after.Policy) || mode != "reused approval" && !reflect.DeepEqual(before, after) {
 					t.Fatalf("canonical approval changed: %v", err)
 				}
@@ -489,7 +489,7 @@ func TestSelectedPostgresPolicyApprovalFailsClosedWithoutAccessRepository(t *tes
 			_, err := service.beginProjectRecordAuthority(t.Context(), scope)
 			return err
 		},
-		"mutation recheck": func() error { return service.recheckProjectRecordMutation(t.Context(), scope) },
+		"mutation recheck": func() error { return service.RecheckProjectRecordMutation(t.Context(), scope) },
 		"policy approval": func() error {
 			_, err := service.approveTenantProjectPolicy(t.Context(), scope, scope.Credential.ID, policy.Change{Policy: hubTestPolicy()})
 			return err
@@ -543,7 +543,7 @@ func TestPostgresProjectPolicyApprovalRejectsDemotedHostedAdmin(t *testing.T) {
 	actor := hubapi.APICredential{ID: credentialID, Hash: credentialHash, Scope: hubapi.APIScopeOperator, NativeOnly: true, Hosted: identity, SessionHash: sessionHash, HostedRole: "owner", HostedMembership: memberID, HostedKeyScope: apikey.ScopeAdmin}
 	scope := hubscope.NativeScope{Organization: organization.ID, Project: project.ID, Credential: actor, RequireHostedAdmin: true}
 	if err := repository.ReadTenant(t.Context(), organization.ID, corestore.Serving, func(r tenantstore.Reader) error {
-		return service.authorizeAccessScope(t.Context(), r, scope, true)
+		return service.AuthorizeAccessScope(t.Context(), r, scope, true)
 	}); err != nil {
 		t.Fatalf("authorize current owner before demotion: %v", err)
 	}
@@ -561,7 +561,7 @@ func TestPostgresProjectPolicyApprovalRejectsDemotedHostedAdmin(t *testing.T) {
 	memberScope := scope
 	memberScope.RequireHostedAdmin = false
 	if err := repository.ReadTenant(t.Context(), organization.ID, corestore.Serving, func(r tenantstore.Reader) error {
-		return service.authorizeAccessScope(t.Context(), r, memberScope, true)
+		return service.AuthorizeAccessScope(t.Context(), r, memberScope, true)
 	}); err != nil {
 		t.Fatalf("demoted member lost retained project write grant: %v", err)
 	}
@@ -1184,7 +1184,7 @@ func seedNativeFixturePolicyContext(ctx context.Context, t *testing.T, s *Servic
 	if !errors.Is(err, corestore.ErrNotFound) {
 		t.Fatal(err)
 	}
-	revision, err := eventstore.NewContent(s.runDetailStore()).PrepareProjectPolicy(ctx, org, hubTestPolicy())
+	revision, err := eventstore.NewContent(s.RunDetailStore()).PrepareProjectPolicy(ctx, org, hubTestPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1625,7 +1625,7 @@ func countTestStalePolicyTransitions(t *testing.T, f nativeFixture, item tracker
 			if row.Type != "workflow.transitioned" {
 				continue
 			}
-			event, err := eventstore.NewContent(f.service.runDetailStore()).Event(t.Context(), row)
+			event, err := eventstore.NewContent(f.service.RunDetailStore()).Event(t.Context(), row)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -106,7 +106,7 @@ func TestPostgresBoundedChangeRuntimeRecovery(t *testing.T) {
 			if err != nil || draft.Summary.Status != "draft" || len(draft.Versions) != 0 {
 				t.Fatalf("draft recovery = %+v, %v", draft, err)
 			}
-			content := eventstore.NewContent(f.service.runDetailStore())
+			content := eventstore.NewContent(f.service.RunDetailStore())
 			actor := tracker.Actor{Kind: "human", PrincipalID: owner.identity.Subject}
 			now := f.service.config.Clock().UTC()
 			var latest tracker.ChangeVersion

@@ -18,7 +18,7 @@ import (
 
 func (s *Service) readAccessAccountReceipt(ctx context.Context, actor, retry string) (string, error) {
 	var row accessstore.Audit
-	err := s.accessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+	err := s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
 		var err error
 		row, err = r.AccessAccountAudit(ctx, actor, retry)
 		return err
@@ -32,7 +32,7 @@ func (s *Service) readAccessAccountReceipt(ctx context.Context, actor, retry str
 	if row.Event != "account_administration" {
 		return row.Event, nil
 	}
-	store := s.runDetailStore()
+	store := s.RunDetailStore()
 	if row.Mutation == nil || store == nil {
 		return "", artifact.ErrStorage
 	}
@@ -46,7 +46,7 @@ func (s *Service) readAccessAccountReceipt(ctx context.Context, actor, retry str
 var errAccountReceiptExists = hostedaccounts.ErrReceiptExists
 
 func (s *Service) storeAccessAccountReceipt(ctx context.Context, credential hubapi.APICredential, receipt accountReceipt, metadata mutation.Metadata, reserve bool) error {
-	store := s.runDetailStore()
+	store := s.RunDetailStore()
 	if store == nil {
 		return artifact.ErrStorage
 	}

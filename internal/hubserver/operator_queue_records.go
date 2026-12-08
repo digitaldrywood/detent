@@ -39,7 +39,7 @@ func (s *Service) mutateQueueRecord(ctx context.Context, scope hubscope.NativeSc
 	if err != nil {
 		return nil, err
 	}
-	if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
+	if err := s.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return nil, err
 	}
 	var outbound *projectstore.GitHubOutbound
@@ -48,7 +48,7 @@ func (s *Service) mutateQueueRecord(ctx context.Context, scope hubscope.NativeSc
 	var orderEvent *eventstore.Event
 	if name == operatortool.SetQueuePriority || name == operatortool.OrderItem {
 		var version eventstore.CollaborationVersion
-		source, version, err = s.readWorkItemRecord(ctx, scope, request.Identifier)
+		source, version, err = s.ReadWorkItemRecord(ctx, scope, request.Identifier)
 		if err != nil {
 			return nil, err
 		}
@@ -57,17 +57,17 @@ func (s *Service) mutateQueueRecord(ctx context.Context, scope hubscope.NativeSc
 			if err != nil {
 				return nil, err
 			}
-			event, err := eventstore.NewContent(s.runDetailStore()).PrepareEvent(ctx, scope.Organization, raw)
+			event, err := eventstore.NewContent(s.RunDetailStore()).PrepareEvent(ctx, scope.Organization, raw)
 			if err != nil {
 				return nil, err
 			}
 			orderEvent = &event
 		} else {
-			sourceProject, err = s.readProjectMetadata(ctx, scope)
+			sourceProject, err = s.ReadProjectMetadata(ctx, scope)
 			if err != nil {
 				return nil, err
 			}
-			issue, err := s.hydrateCanonicalWorkItemRecord(ctx, source, version)
+			issue, err := s.HydrateCanonicalWorkItemRecord(ctx, source, version)
 			if err != nil {
 				return nil, err
 			}
@@ -84,7 +84,7 @@ func (s *Service) mutateQueueRecord(ctx context.Context, scope hubscope.NativeSc
 				if err != nil {
 					return nil, err
 				}
-				payload, err := eventstore.NewContent(s.runDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, raw)
+				payload, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, raw)
 				if err != nil {
 					return nil, err
 				}
@@ -97,7 +97,7 @@ func (s *Service) mutateQueueRecord(ctx context.Context, scope hubscope.NativeSc
 		}
 	}
 
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	raw, err := json.Marshal(struct {
 		WorkItemID tracker.NativeWorkItemID `json:"work_item_id"`
 		Kind       string                   `json:"kind"`
@@ -113,7 +113,7 @@ func (s *Service) mutateQueueRecord(ctx context.Context, scope hubscope.NativeSc
 	}
 	var replay *eventstore.Receipt
 	err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := s.authorizeWorkItemRecordScope(ctx, w, scope); err != nil {
+		if err := s.AuthorizeWorkItemRecordScope(ctx, w, scope); err != nil {
 			return err
 		}
 		if err := w.LockWorkItemProject(ctx, scope.Project); err != nil {

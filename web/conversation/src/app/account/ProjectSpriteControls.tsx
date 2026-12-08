@@ -21,18 +21,37 @@ const memberStatuses: Record<string, string> = {
   deleted: "Deleted",
 };
 
+const METRICS_WINDOWS = ["1h", "6h", "24h", "7d"] as const;
+type MetricsWindow = (typeof METRICS_WINDOWS)[number];
+
+function formatDurationSeconds(seconds: number): string {
+  if (seconds < 60) return `${seconds % 1 === 0 ? seconds.toFixed(0) : seconds.toFixed(1)}s`;
+  const total = Math.round(seconds);
+  const mins = Math.floor(total / 60);
+  const rem = total % 60;
+  return rem === 0 ? `${mins}m` : `${mins}m ${rem}s`;
+}
+
+function formatActiveMinutes(minutes: number): string {
+  if (minutes < 60) return `${minutes % 1 === 0 ? minutes.toFixed(0) : minutes.toFixed(1)} min`;
+  const hours = minutes / 60;
+  return `${hours.toFixed(1)} hr`;
+}
+
 export function ProjectSpriteControls({ projectId, canManage }: {
   readonly projectId: string;
   readonly canManage: boolean;
 }): React.ReactElement {
   const api = useAccountApi();
   const account = useAccountBootstrap();
+  const [metricsWindow, setMetricsWindow] = React.useState<MetricsWindow>("24h");
   const snapshot = useResource(async () => {
     const [allocation, pool] = await Promise.all([
       api.projectSpriteAllocation(projectId), api.spritePool(projectId),
     ]);
     return { allocation, pool };
   }, [api, projectId]);
+  const metrics = useResource(() => api.projectSpriteMetrics(projectId, metricsWindow), [api, projectId, metricsWindow]);
   const token = useResource(() => api.spritesSecret(""), [api]);
   const [pending, setPending] = React.useState(false);
   const [error, setError] = React.useState<AccountError | null>(null);
@@ -49,23 +68,25 @@ export function ProjectSpriteControls({ projectId, canManage }: {
   const draining = active.filter((member) => member.status === "draining" || member.state === "deleting").length;
   const prepared = current !== undefined && current.pool.revision > 0 && current.pool.max_runners > 0 && !token.loading && token.error === null && token.value?.present && !current.pool.isolation_tier_unavailable_reason;
   const refresh = snapshot.refresh;
+  const refreshMetrics = metrics.refresh;
   const refreshToken = token.refresh;
 
   React.useEffect(() => {
     const timer = globalThis.setInterval(() => {
       if (!inFlight.current && document.visibilityState !== "hidden") {
         void refresh();
+        void refreshMetrics();
         void refreshToken();
       }
     }, 5000);
     return () => globalThis.clearInterval(timer);
-  }, [refresh, refreshToken]);
+  }, [refresh, refreshMetrics, refreshToken]);
 
   async function reload(): Promise<void> {
     if (inFlight.current) return;
     setError(null);
     command.current = null;
-    await Promise.all([refresh(), refreshToken()]);
+    await Promise.all([refresh(), refreshMetrics(), refreshToken()]);
   }
 
   async function save(desiredCount: number, retry = false): Promise<void> {
@@ -149,6 +170,78 @@ export function ProjectSpriteControls({ projectId, canManage }: {
           {member.status === "unreachable" || member.status === "awaiting_setup" ? <p className="text-xs text-muted-foreground">Review this runner in Providers &amp; runners and its bootstrap progress. Restore its connection or project setup, then reload Sprites.</p> : null}
           <details><summary className="cursor-pointer text-xs">Bootstrap progress</summary><pre className="mt-2 whitespace-pre-wrap break-words text-xs">{member.bootstrap_log || "No bootstrap progress recorded."}</pre></details>
         </div>)}
+        <div className="space-y-3 rounded-md border border-border p-3 text-sm" data-testid="sprite-offload-metrics">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-medium">Sprite offload metrics</p>
+            <div role="group" aria-label="Sprite offload metrics window" className="flex items-center gap-1">
+              {METRICS_WINDOWS.map((option) => (
+                <Button
+                  key={option}
+                  size="xs"
+                  variant={metricsWindow === option ? "secondary" : "ghost"}
+                  aria-pressed={metricsWindow === option}
+                  onClick={() => setMetricsWindow(option)}
+                >
+                  {option}
+                </Button>
+              ))}
+            </div>
+          </div>
+          {metrics.loading && metrics.value === undefined ? (
+            <p role="status" className="text-xs text-muted-foreground">Loading offload metrics…</p>
+          ) : metrics.error ? (
+            <p className="text-xs text-muted-foreground">Offload metrics are unavailable.</p>
+          ) : metrics.value && metrics.value.total_jobs === 0 ? (
+            <p className="text-xs text-muted-foreground">No remote check jobs recorded in the last {metrics.value.window}.</p>
+          ) : metrics.value ? (
+            <div className="space-y-2">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div>
+                  <p className="text-xs text-muted-foreground">Remote jobs</p>
+                  <p className="font-medium tabular-nums">{metrics.value.total_jobs}</p>
+                  <p className="text-xs text-muted-foreground tabular-nums">
+                    {metrics.value.succeeded_jobs} passed · {metrics.value.failed_jobs} failed
+                    {metrics.value.offload.remote_jobs_in_flight > 0 ? ` · ${metrics.value.offload.remote_jobs_in_flight} active` : ""}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs text-muted-foreground">Queue wait</p>
+                  <p className="font-medium tabular-nums">
+                    {metrics.value.claimed_jobs > 0 ? `p50 ${formatDurationSeconds(metrics.value.queue_wait_p50_seconds)}` : "—"}
+                  </p>
+                  <p className="text-xs text-muted-foreground tabular-nums">
+                    {metrics.value.claimed_jobs > 0 ? `p90 ${formatDurationSeconds(metrics.value.queue_wait_p90_seconds)}` : "No claimed jobs"}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs text-muted-foreground">Run duration</p>
+                  <p className="font-medium tabular-nums">
+                    {metrics.value.finished_jobs > 0 ? `p50 ${formatDurationSeconds(metrics.value.run_duration_p50_seconds)}` : "—"}
+                  </p>
+                  <p className="text-xs text-muted-foreground tabular-nums">
+                    {metrics.value.finished_jobs > 0 ? `p90 ${formatDurationSeconds(metrics.value.run_duration_p90_seconds)}` : "No finished jobs"}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs text-muted-foreground">Sprite active</p>
+                  <p className="font-medium tabular-nums">{formatActiveMinutes(metrics.value.sprite_active_minutes)}</p>
+                  <p className="text-xs text-muted-foreground tabular-nums">
+                    {metrics.value.queued_jobs} queued · {metrics.value.running_jobs} running
+                  </p>
+                </div>
+              </div>
+              {metrics.value.failed_jobs > 0 ? (
+                <p className="text-xs text-muted-foreground tabular-nums">
+                  Failure attribution: {metrics.value.failure_attribution.source} check/test · {metrics.value.failure_attribution.instance} runner/infra
+                  {metrics.value.failure_attribution.unattributed > 0 ? ` · ${metrics.value.failure_attribution.unattributed} unattributed` : ""}
+                </p>
+              ) : null}
+              {metrics.value.sample_truncated ? (
+                <p className="text-xs text-muted-foreground">Based on the most recent 10,000 jobs in this window.</p>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
       </>}
     </div>
   </SettingsRow>;

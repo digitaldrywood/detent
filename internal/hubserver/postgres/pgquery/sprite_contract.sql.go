@@ -128,12 +128,12 @@ func (q *Queries) PendingSpriteOperations(ctx context.Context, arg PendingSprite
 }
 
 const putSpritePool = `-- name: PutSpritePool :one
-INSERT INTO organization_sprite_pools(organization_id,min_runners,max_runners,idle_seconds,bootstrap_object_key,configured_by,revision,isolation_tier,share_idle_capacity,placement_mode,todo_threshold,overflow_slots,max_sprite_slots)
-SELECT $1,$2,$3,$4,$5,$6,1,$7,$8,$9,$10,$11,$12
-WHERE $13::bigint=0
-ON CONFLICT (organization_id) DO UPDATE SET min_runners=EXCLUDED.min_runners,max_runners=EXCLUDED.max_runners,idle_seconds=EXCLUDED.idle_seconds,bootstrap_object_key=EXCLUDED.bootstrap_object_key,configured_by=EXCLUDED.configured_by,revision=organization_sprite_pools.revision+1,isolation_tier=EXCLUDED.isolation_tier,share_idle_capacity=EXCLUDED.share_idle_capacity,placement_mode=EXCLUDED.placement_mode,todo_threshold=EXCLUDED.todo_threshold,overflow_slots=EXCLUDED.overflow_slots,max_sprite_slots=EXCLUDED.max_sprite_slots
-WHERE organization_sprite_pools.revision=$13
-RETURNING organization_id, min_runners, max_runners, idle_seconds, bootstrap_object_key, configured_by, revision, isolation_tier, share_idle_capacity, placement_mode, todo_threshold, overflow_slots, max_sprite_slots
+INSERT INTO organization_sprite_pools(organization_id,min_runners,max_runners,idle_seconds,bootstrap_object_key,configured_by,revision,isolation_tier,share_idle_capacity,placement_mode,todo_threshold,overflow_slots,max_sprite_slots,template_sprite,source_checkpoint_id)
+SELECT $1,$2,$3,$4,$5,$6,1,$7,$8,$9,$10,$11,$12,$13,$14
+WHERE $15::bigint=0
+ON CONFLICT (organization_id) DO UPDATE SET min_runners=EXCLUDED.min_runners,max_runners=EXCLUDED.max_runners,idle_seconds=EXCLUDED.idle_seconds,bootstrap_object_key=EXCLUDED.bootstrap_object_key,configured_by=EXCLUDED.configured_by,revision=organization_sprite_pools.revision+1,isolation_tier=EXCLUDED.isolation_tier,share_idle_capacity=EXCLUDED.share_idle_capacity,placement_mode=EXCLUDED.placement_mode,todo_threshold=EXCLUDED.todo_threshold,overflow_slots=EXCLUDED.overflow_slots,max_sprite_slots=EXCLUDED.max_sprite_slots,template_sprite=EXCLUDED.template_sprite,source_checkpoint_id=EXCLUDED.source_checkpoint_id
+WHERE organization_sprite_pools.revision=$15
+RETURNING organization_id, min_runners, max_runners, idle_seconds, bootstrap_object_key, configured_by, revision, isolation_tier, share_idle_capacity, placement_mode, todo_threshold, overflow_slots, max_sprite_slots, template_sprite, source_checkpoint_id
 `
 
 type PutSpritePoolParams struct {
@@ -149,6 +149,8 @@ type PutSpritePoolParams struct {
 	TodoThreshold      int32
 	OverflowSlots      int32
 	MaxSpriteSlots     int32
+	TemplateSprite     string
+	SourceCheckpointID string
 	ExpectedRevision   int64
 }
 
@@ -166,6 +168,8 @@ func (q *Queries) PutSpritePool(ctx context.Context, arg PutSpritePoolParams) (O
 		arg.TodoThreshold,
 		arg.OverflowSlots,
 		arg.MaxSpriteSlots,
+		arg.TemplateSprite,
+		arg.SourceCheckpointID,
 		arg.ExpectedRevision,
 	)
 	var i OrganizationSpritePool
@@ -183,6 +187,8 @@ func (q *Queries) PutSpritePool(ctx context.Context, arg PutSpritePoolParams) (O
 		&i.TodoThreshold,
 		&i.OverflowSlots,
 		&i.MaxSpriteSlots,
+		&i.TemplateSprite,
+		&i.SourceCheckpointID,
 	)
 	return i, err
 }
@@ -502,7 +508,7 @@ func (q *Queries) SpriteOperation(ctx context.Context, arg SpriteOperationParams
 }
 
 const spritePool = `-- name: SpritePool :one
-SELECT organization_id, min_runners, max_runners, idle_seconds, bootstrap_object_key, configured_by, revision, isolation_tier, share_idle_capacity, placement_mode, todo_threshold, overflow_slots, max_sprite_slots FROM organization_sprite_pools WHERE organization_id=$1
+SELECT organization_id, min_runners, max_runners, idle_seconds, bootstrap_object_key, configured_by, revision, isolation_tier, share_idle_capacity, placement_mode, todo_threshold, overflow_slots, max_sprite_slots, template_sprite, source_checkpoint_id FROM organization_sprite_pools WHERE organization_id=$1
 `
 
 func (q *Queries) SpritePool(ctx context.Context, organizationID tracker.OrganizationID) (OrganizationSpritePool, error) {
@@ -522,6 +528,8 @@ func (q *Queries) SpritePool(ctx context.Context, organizationID tracker.Organiz
 		&i.TodoThreshold,
 		&i.OverflowSlots,
 		&i.MaxSpriteSlots,
+		&i.TemplateSprite,
+		&i.SourceCheckpointID,
 	)
 	return i, err
 }
@@ -594,8 +602,8 @@ func (q *Queries) UpdateSpriteOperation(ctx context.Context, arg UpdateSpriteOpe
 }
 
 const updateSpritePool = `-- name: UpdateSpritePool :one
-UPDATE organization_sprite_pools SET min_runners=$1,max_runners=$2,idle_seconds=$3,bootstrap_object_key=$4,configured_by=$5,revision=revision+1,isolation_tier=$6,share_idle_capacity=$7,placement_mode=$8,todo_threshold=$9,overflow_slots=$10,max_sprite_slots=$11
-WHERE organization_id=$12 AND revision=$13 RETURNING organization_id, min_runners, max_runners, idle_seconds, bootstrap_object_key, configured_by, revision, isolation_tier, share_idle_capacity, placement_mode, todo_threshold, overflow_slots, max_sprite_slots
+UPDATE organization_sprite_pools SET min_runners=$1,max_runners=$2,idle_seconds=$3,bootstrap_object_key=$4,configured_by=$5,revision=revision+1,isolation_tier=$6,share_idle_capacity=$7,placement_mode=$8,todo_threshold=$9,overflow_slots=$10,max_sprite_slots=$11,template_sprite=$12,source_checkpoint_id=$13
+WHERE organization_id=$14 AND revision=$15 RETURNING organization_id, min_runners, max_runners, idle_seconds, bootstrap_object_key, configured_by, revision, isolation_tier, share_idle_capacity, placement_mode, todo_threshold, overflow_slots, max_sprite_slots, template_sprite, source_checkpoint_id
 `
 
 type UpdateSpritePoolParams struct {
@@ -610,6 +618,8 @@ type UpdateSpritePoolParams struct {
 	TodoThreshold      int32
 	OverflowSlots      int32
 	MaxSpriteSlots     int32
+	TemplateSprite     string
+	SourceCheckpointID string
 	OrganizationID     tracker.OrganizationID
 	ExpectedRevision   int64
 }
@@ -627,6 +637,8 @@ func (q *Queries) UpdateSpritePool(ctx context.Context, arg UpdateSpritePoolPara
 		arg.TodoThreshold,
 		arg.OverflowSlots,
 		arg.MaxSpriteSlots,
+		arg.TemplateSprite,
+		arg.SourceCheckpointID,
 		arg.OrganizationID,
 		arg.ExpectedRevision,
 	)
@@ -645,6 +657,8 @@ func (q *Queries) UpdateSpritePool(ctx context.Context, arg UpdateSpritePoolPara
 		&i.TodoThreshold,
 		&i.OverflowSlots,
 		&i.MaxSpriteSlots,
+		&i.TemplateSprite,
+		&i.SourceCheckpointID,
 	)
 	return i, err
 }

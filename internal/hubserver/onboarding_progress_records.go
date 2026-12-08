@@ -21,7 +21,7 @@ import (
 func (s *Service) readOnboardingProgressRecord(ctx context.Context, scope hubscope.NativeScope) (onboarding.Progress, error) {
 	var result onboarding.Progress
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		var err error
@@ -34,7 +34,7 @@ func (s *Service) readOnboardingProgressRecord(ctx context.Context, scope hubsco
 func (s *Service) saveOnboardingProgressRecord(c echo.Context, request saveOnboardingRequest) error {
 	raw, err := s.saveOnboardingProgressCommand(c.Request().Context(), hubscope.NativeRequestScope(c), c.Request().Method+" "+c.Request().URL.EscapedPath(), request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSONBlob(http.StatusOK, raw)
 }
@@ -50,14 +50,14 @@ func (s *Service) saveOnboardingProgressCommand(ctx context.Context, scope hubsc
 	if err != nil {
 		return nil, err
 	}
-	if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
+	if err := s.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return nil, err
 	}
 	hash, err := hubapi.CommandHash(request)
 	if err != nil {
 		return nil, err
 	}
-	if raw, found, err := s.authorizedChangeRecordReceipt(ctx, scope, operation, request.IdempotencyKey, hash); found || err != nil {
+	if raw, found, err := s.AuthorizedChangeRecordReceipt(ctx, scope, operation, request.IdempotencyKey, hash); found || err != nil {
 		if err != nil {
 			return nil, err
 		}
@@ -70,14 +70,14 @@ func (s *Service) saveOnboardingProgressCommand(ctx context.Context, scope hubsc
 	if err != nil {
 		return nil, err
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	receipt, err := content.PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization, ActorID: scope.Credential.ID, Operation: operation, CommandKey: request.IdempotencyKey, RequestHash: hash, CreatedAt: s.config.Clock().UTC()}, raw)
 	if err != nil {
 		return nil, err
 	}
 	var replay *eventstore.Receipt
 	err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
 		}
 		previous, err := w.Receipt(ctx, scope.Credential.ID, operation, request.IdempotencyKey)
@@ -108,7 +108,7 @@ func (s *Service) saveOnboardingProgressCommand(ctx context.Context, scope hubsc
 		return err
 	})
 	if errors.Is(err, corestore.ErrRevisionConflict) || errors.Is(err, corestore.ErrUniqueViolation) {
-		if raw, found, readErr := s.authorizedChangeRecordReceipt(ctx, scope, operation, request.IdempotencyKey, hash); found || readErr != nil {
+		if raw, found, readErr := s.AuthorizedChangeRecordReceipt(ctx, scope, operation, request.IdempotencyKey, hash); found || readErr != nil {
 			if readErr != nil {
 				return nil, readErr
 			}

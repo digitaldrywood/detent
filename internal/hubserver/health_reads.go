@@ -23,13 +23,13 @@ func (s *Service) getHealthFindings(c echo.Context) error {
 	if raw := c.QueryParam("limit"); raw != "" {
 		value, err := strconv.Atoi(raw)
 		if err != nil || value < 1 || value > 100 {
-			return s.nativeAPIError(c, hubapi.NativePublicInvalid("limit must be between 1 and 100"))
+			return s.NativeAPIError(c, hubapi.NativePublicInvalid("limit must be between 1 and 100"))
 		}
 		limit = value
 	}
 	page, err := s.readHealthFindings(c.Request().Context(), hubscope.NativeRequestScope(c), c.QueryParam("state"), c.QueryParam("since"), c.QueryParam("cursor"), limit)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, page)
 }
@@ -55,5 +55,5 @@ func (s *Service) readHealthSnapshot(ctx context.Context, organization tracker.O
 }
 
 func (s *Service) readHealthEvidence(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
-	return s.runDetailStore().ReadDetail(ctx, organization, ref)
+	return s.RunDetailStore().ReadDetail(ctx, organization, ref)
 }

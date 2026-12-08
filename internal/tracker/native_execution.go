@@ -72,25 +72,37 @@ type NativeAttemptEvidenceCursor struct {
 	After     string `json:"cursor"`
 }
 
+type NativeRetryReceipt struct {
+	Attempt         int       `json:"attempt"`
+	RetryEligibleAt time.Time `json:"retry_eligible_at"`
+	Signature       string    `json:"signature,omitempty"`
+}
+
+type NativeRunEventResponse struct {
+	Accepted bool                `json:"accepted"`
+	Retry    *NativeRetryReceipt `json:"retry,omitempty"`
+}
+
 type NativeAttempt struct {
 	NativeRunData
-	NextEvidenceAfter           string            `json:"next_evidence_after,omitempty"`
-	LocalAttemptID              int64             `json:"local_attempt_id,omitempty"`
-	Unavailable                 []string          `json:"unavailable,omitempty"`
-	TerminalFailureAvailability string            `json:"terminal_failure_availability"`
-	FinalizationAvailability    string            `json:"finalization_availability"`
-	ClaimReleasedAt             *time.Time        `json:"claim_released_at,omitempty"`
-	CleanupAcknowledgedAt       *time.Time        `json:"cleanup_acknowledged_at,omitempty"`
-	Status                      string            `json:"status"`
-	StartedAt                   time.Time         `json:"started_at"`
-	UpdatedAt                   time.Time         `json:"updated_at"`
-	Checkpoint                  *NativeCheckpoint `json:"checkpoint,omitempty"`
-	WorkItemRevision            Revision          `json:"work_item_revision,string"`
-	DispatchGeneration          int64             `json:"dispatch_generation,string"`
-	LeaseRenewedAt              time.Time         `json:"lease_renewed_at"`
-	LeaseExpiresAt              time.Time         `json:"lease_expires_at"`
-	Current                     bool              `json:"current"`
-	RuntimeFreshness            string            `json:"runtime_freshness"`
+	Retry                       *NativeRetryReceipt `json:"retry,omitempty"`
+	NextEvidenceAfter           string              `json:"next_evidence_after,omitempty"`
+	LocalAttemptID              int64               `json:"local_attempt_id,omitempty"`
+	Unavailable                 []string            `json:"unavailable,omitempty"`
+	TerminalFailureAvailability string              `json:"terminal_failure_availability"`
+	FinalizationAvailability    string              `json:"finalization_availability"`
+	ClaimReleasedAt             *time.Time          `json:"claim_released_at,omitempty"`
+	CleanupAcknowledgedAt       *time.Time          `json:"cleanup_acknowledged_at,omitempty"`
+	Status                      string              `json:"status"`
+	StartedAt                   time.Time           `json:"started_at"`
+	UpdatedAt                   time.Time           `json:"updated_at"`
+	Checkpoint                  *NativeCheckpoint   `json:"checkpoint,omitempty"`
+	WorkItemRevision            Revision            `json:"work_item_revision,string"`
+	DispatchGeneration          int64               `json:"dispatch_generation,string"`
+	LeaseRenewedAt              time.Time           `json:"lease_renewed_at"`
+	LeaseExpiresAt              time.Time           `json:"lease_expires_at"`
+	Current                     bool                `json:"current"`
+	RuntimeFreshness            string              `json:"runtime_freshness"`
 }
 
 type NativePhase struct {
@@ -387,6 +399,7 @@ type NativeRuntimeEvidence struct {
 	CurrentLease             *NativeLease                 `json:"current_lease,omitempty"`
 	Issue                    NativeIssue                  `json:"issue"`
 	Attempt                  *NativeAttempt               `json:"attempt,omitempty"`
+	StartRefusals            []NativeStartRefusalReceipt  `json:"start_refusals,omitempty"`
 	Selection                string                       `json:"selection"`
 	LatestTransition         *CollaborationEvent          `json:"latest_transition,omitempty"`
 	LatestDecision           *CollaborationEvent          `json:"latest_decision,omitempty"`
@@ -449,20 +462,21 @@ type NativeRecoveryBodyRead struct {
 }
 
 type NativeRecovery struct {
-	HumanDiscussionSequence int64                  `json:"human_discussion_sequence,omitempty"`
-	ContinuationEligible    *bool                  `json:"continuation_eligible,omitempty"`
-	InstanceSuccesses       []FailureStepSuccess   `json:"instance_successes,omitempty"`
-	Read                    *NativeRecoveryRead    `json:"read,omitempty"`
-	Continuation            *NativeRecoveryPage    `json:"continuation,omitempty"`
-	SourceAttemptID         string                 `json:"source_attempt_id,omitempty"`
-	SourceVersionID         string                 `json:"source_version_id,omitempty"`
-	Lease                   NativeLease            `json:"lease"`
-	Issue                   NativeIssue            `json:"issue"`
-	Discussion              []NativeComment        `json:"discussion"`
-	History                 []CollaborationEvent   `json:"history"`
-	Attempts                []NativeAttempt        `json:"attempts"`
-	Change                  *NativeChangeReference `json:"change,omitempty"`
-	ChangeDetail            *ChangeDetail          `json:"change_detail,omitempty"`
+	HumanDiscussionSequence int64                       `json:"human_discussion_sequence,omitempty"`
+	ContinuationEligible    *bool                       `json:"continuation_eligible,omitempty"`
+	InstanceSuccesses       []FailureStepSuccess        `json:"instance_successes,omitempty"`
+	Read                    *NativeRecoveryRead         `json:"read,omitempty"`
+	Continuation            *NativeRecoveryPage         `json:"continuation,omitempty"`
+	SourceAttemptID         string                      `json:"source_attempt_id,omitempty"`
+	SourceVersionID         string                      `json:"source_version_id,omitempty"`
+	Lease                   NativeLease                 `json:"lease"`
+	Issue                   NativeIssue                 `json:"issue"`
+	Discussion              []NativeComment             `json:"discussion"`
+	History                 []CollaborationEvent        `json:"history"`
+	Attempts                []NativeAttempt             `json:"attempts"`
+	StartRefusals           []NativeStartRefusalReceipt `json:"start_refusals,omitempty"`
+	Change                  *NativeChangeReference      `json:"change,omitempty"`
+	ChangeDetail            *ChangeDetail               `json:"change_detail,omitempty"`
 }
 
 func (c *NativeCheckpoint) PreservesSource() bool {

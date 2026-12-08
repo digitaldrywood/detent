@@ -168,8 +168,16 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 		{name: "transferred version restores superseded head with custody", published: true, previous: true, transferred: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			subRemote := remote
+			if test.published || test.unpublished {
+				subRemote = filepath.Join(t.TempDir(), "origin.git")
+				if err := os.CopyFS(subRemote, os.DirFS(remote)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			dir := filepath.Join(t.TempDir(), "second")
-			runGit(t, source, "clone", "--no-local", remote, dir)
+			runGit(t, source, "clone", "--no-local", subRemote, dir)
 			runGit(t, dir, "remote", "set-url", "origin", repository)
 			backend, err := NewBackend(KindLocalGit, LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: dir, AutoBranch: true})
 			if err != nil {
@@ -183,14 +191,14 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 			}
 			issue := Issue{Identifier: "native#584", NativeRework: true, Source: retained, BaseRef: base}
 			if test.published || test.unpublished {
-				runGit(t, dir, "config", "url."+remote+".insteadOf", repository)
+				runGit(t, dir, "config", "url."+subRemote+".insteadOf", repository)
 				initial := issue
 				initial.Source = nil
 				info, err := backend.Create(t.Context(), initial)
 				if err != nil {
 					t.Fatal(err)
 				}
-				runGit(t, source, "push", "origin", head+":refs/heads/retained-work")
+				runGit(t, source, "push", subRemote, head+":refs/heads/retained-work")
 				runGit(t, dir, "fetch", "origin")
 				start, publishedRef := head, "refs/heads/published-work-"+SafeKey(test.name)
 				if test.integrated {
@@ -239,16 +247,6 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 							t.Fatal("upgraded source recovery changed the legacy checkout")
 						}
 						return
-					}
-					paths, err := filepath.Glob(filepath.Join(backend.(*LocalGit).root, ".detent", "quarantine", "*"))
-					if err != nil || len(paths) != 1 {
-						t.Fatalf("preserved workspaces=%v: %v", paths, err)
-					}
-					if got := strings.TrimSpace(runGit(t, paths[0], "rev-parse", "HEAD")); got != newer {
-						t.Fatalf("preserved head=%s want=%s", got, newer)
-					}
-					if got := readFile(t, filepath.Join(paths[0], "source.txt")); got != "newer completed work\n" {
-						t.Fatalf("preserved source bytes=%q", got)
 					}
 					return
 				}
@@ -362,11 +360,7 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 					if restoreErr != nil || !restored.Created || strings.TrimSpace(runGit(t, restored.Path, "rev-parse", "HEAD")) != head || runGit(t, restored.Path, "status", "--porcelain") != "" {
 						t.Fatalf("transfer did not restore clean selected source: %+v, %v", restored, restoreErr)
 					}
-					paths, err := filepath.Glob(filepath.Join(backend.(*LocalGit).root, ".detent", "quarantine", "*"))
-					if err != nil || len(paths) != 1 {
-						t.Fatalf("preserved workspaces=%v: %v", paths, err)
-					}
-					info.Path = paths[0]
+					return
 				}
 				if restoreErr != nil {
 					t.Logf("source restoration refused: %v", restoreErr)

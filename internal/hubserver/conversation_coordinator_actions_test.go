@@ -1,6 +1,7 @@
 package hubserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/chat"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
@@ -22,7 +24,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
@@ -31,6 +35,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/receiptstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/policy"
@@ -260,12 +265,12 @@ func TestCoordinatorProjectActions(t *testing.T) {
 						t.Fatalf("MCP post=%s", result.Content)
 					}
 				}
-				c := f.service.conversations.Coordinator.(*conversationTurnCoordinator)
-				record, err := c.service.ReadPublicationConversation(t.Context(), created.Conversation.ID)
+				c := f.service.conversations.Coordinator.(*coordinator.Coordinator)
+				record, err := c.ReadConversation(t.Context(), created.Conversation.ID)
 				if err != nil {
 					t.Fatal(err)
 				}
-				messages, err := c.coordinatorMessages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100})
+				messages, err := c.Messages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -280,15 +285,14 @@ func TestCoordinatorProjectActions(t *testing.T) {
 						clock.Add(int64(time.Minute))
 					}
 					waitCoordinatorIdle(t, t.Context(), f.service)
-					f.service.operatorChat = chat.NewService(nil, nil, hostedOperatorExecutor{f.service}, chat.WithClock(f.service.config.Clock), chat.WithSessionStore(operatorChatStore{f.service.database}, f.service.resolveOperatorChatAuthority))
+					f.service.operatorChat = chat.NewService(nil, nil, hostedOperatorExecutor{f.service}, chat.WithClock(f.service.config.Clock), chat.WithSessionStore(operatorChatStore{f.service.database}, f.service.ResolveOperatorChatAuthority))
 				}
-				state := &coordinatorTurnState{coordinator: c, conversationID: record.ID, users: []conversationMessageRecord{user}}
-				tools := newCoordinatorToolset(c, state)
+				tools := coordinator.NewToolset(c, record.ID, []conversationMessageRecord{user})
 				if mcpPost {
 					if record.OwnerSubject != u.identity.Subject || record.Visibility != conversation.VisibilityPrivate || record.WorkItemID != "" {
 						t.Fatalf("MCP coordinator=%+v", record)
 					}
-					ctx, err := tools.actionContext(t.Context(), record)
+					ctx, err := tools.ActionContext(t.Context(), record)
 					if err != nil {
 						t.Fatalf("MCP origin binding: %v", err)
 					}
@@ -327,7 +331,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					}
 					for _, section := range []string{"work_item", "work_runs"} {
 						raw := json.RawMessage(fmt.Sprintf(`{"work_item_id":%q,"section":%q}`, id, section))
-						result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: "read_issue_history", Arguments: raw})
+						result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: "read_issue_history", Arguments: raw})
 						if err != nil || !result.Success || !strings.Contains(result.Content, string(id)) {
 							t.Fatalf("MCP coordinator %s=%+v error=%v", section, result, err)
 						}
@@ -342,7 +346,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 						f.service.config.Hosted.SharedEntry.ResolveKey = nil
 					case "shared entry mismatched principal":
 						user.Data = json.RawMessage(fmt.Sprintf(`{"operator_connection":%q,"operator_principal":"foreign"}`, operatortool.CurrentConnection(ctx).ID))
-						state.users = []conversationMessageRecord{user}
+						tools = coordinator.NewToolset(c, record.ID, []conversationMessageRecord{user})
 					case "shared entry revoked":
 						coordinatorFixtureWrite(t, f.service, "org_security", func(w tenantstore.Writer) error {
 							return w.RevokeAccessMember(t.Context(), u.identity.Subject, f.service.config.Clock())
@@ -355,12 +359,12 @@ func TestCoordinatorProjectActions(t *testing.T) {
 						f.grant(t, u, false, false)
 					}
 					if sharedEntry {
-						f.service.operatorChat = chat.NewService(nil, nil, hostedOperatorExecutor{f.service}, chat.WithClock(f.service.config.Clock), chat.WithSessionStore(operatorChatStore{f.service.database}, f.service.resolveOperatorChatAuthority))
+						f.service.operatorChat = chat.NewService(nil, nil, hostedOperatorExecutor{f.service}, chat.WithClock(f.service.config.Clock), chat.WithSessionStore(operatorChatStore{f.service.database}, f.service.ResolveOperatorChatAuthority))
 					}
 					if outcome == "shared entry rotated" || outcome == "shared entry absent channel" || outcome == "shared entry expired" || outcome == "shared entry mismatched principal" || outcome == "shared entry revoked" || outcome == "shared entry changed issuer" || outcome == "shared entry changed generation" || outcome == "shared entry no write grant" {
 						for _, section := range []string{"work_item", "work_runs"} {
 							raw := json.RawMessage(fmt.Sprintf(`{"work_item_id":%q,"section":%q}`, id, section))
-							result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: "read_issue_history", Arguments: raw})
+							result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: "read_issue_history", Arguments: raw})
 							if err != nil || result.Success {
 								t.Fatalf("changed MCP authority %s=%+v error=%v", section, result, err)
 							}
@@ -372,14 +376,14 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					coordinatorActionSpriteSeed(t, f, u)
 					if outcome == "execute" {
 						for _, name := range []string{"get_sprite_pool", "set_sprites_token", "get_sprite_bootstrap_log"} {
-							result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: name, Arguments: json.RawMessage(`{}`)})
+							result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: name, Arguments: json.RawMessage(`{}`)})
 							if err != nil || !result.Success || strings.Contains(result.Content, spritesSecretSentinel) || strings.Contains(result.Content, "private-provider-secret") {
 								t.Fatalf("unsafe or unavailable Sprite read %s: %+v, %v", name, result, err)
 							}
 						}
 					}
 					if outcome == "intake preview" {
-						result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: "get_sprite_pool", Arguments: json.RawMessage(`{}`)})
+						result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: "get_sprite_pool", Arguments: json.RawMessage(`{}`)})
 						if err != nil || !result.Success {
 							t.Fatalf("read intake state: %+v, %v", result, err)
 						}
@@ -421,7 +425,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 							}
 							coordinatorActionWriteIssue(t, f.service, "org_security", f.project, tracker.NativeWorkItemID(workItemID), func(issue *tracker.NativeIssue) { issue.State = state })
 							raw := json.RawMessage(fmt.Sprintf(`{"work_item_id":"#%d"}`, number))
-							result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: coordinatorToolExplainIssue, Arguments: raw})
+							result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: coordinator.ToolExplainIssue, Arguments: raw})
 							if err != nil || !result.Success {
 								t.Fatalf("resolve #%d: %+v, %v", number, result, err)
 							}
@@ -543,13 +547,13 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: tool, Arguments: arguments})
+					result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: tool, Arguments: arguments})
 					if err != nil || result.Success || !strings.Contains(result.Content, "Each child requires a bounded title, description and target state") {
 						t.Fatalf("validation feedback = %+v, error=%v", result, err)
 					}
 					assertCoordinatorEffect(t, f, id, tool, false)
 				}
-				result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: tool, Arguments: raw})
+				result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: tool, Arguments: raw})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -589,7 +593,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					return
 				}
 				if tool == string(chat.ActionArchiveItems) && result.Success && outcome != "number resolution" {
-					replay, err := tools.handle(t.Context(), runner.AgentToolCall{Name: tool, Arguments: raw})
+					replay, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: tool, Arguments: raw})
 					if err != nil || replay.Content != result.Content {
 						t.Fatalf("proposal replay=%+v error=%v, want %s", replay, err, result.Content)
 					}
@@ -607,12 +611,12 @@ func TestCoordinatorProjectActions(t *testing.T) {
 				if err := json.Unmarshal([]byte(result.Content), &preview); err != nil || preview.Status != "proposed" {
 					t.Fatalf("preview=%s error=%v", result.Content, err)
 				}
-				ctx, err := tools.actionContext(t.Context(), record)
+				ctx, err := tools.ActionContext(t.Context(), record)
 				if err != nil {
 					t.Fatal(err)
 				}
 				connectionID := operatortool.CurrentConnection(ctx).ID
-				messages, err = c.coordinatorMessages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100})
+				messages, err = c.Messages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -659,6 +663,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					if proposals != 1 {
 						t.Fatalf("intake produced %d previews, want one", proposals)
 					}
+					action.Status = chat.ActionApproved
 					response = f.request(t, u, http.MethodPost, f.base+"/conversations/"+record.ID+"/actions", action)
 					requireNativeStatus(t, response, http.StatusOK)
 					var floor, ceiling int
@@ -781,6 +786,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					})
 				}
 
+				action.Status = chat.ActionApproved
 				response = f.request(t, u, http.MethodPost, f.base+"/conversations/"+record.ID+"/actions", action)
 				if faultPhase != "" && !injected.Load() {
 					t.Fatalf("%s fixture did not reach its write failure", faultPhase)
@@ -866,7 +872,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					}
 				}
 				if tool == "scale_up_sprite_pool" && changed {
-					result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: "get_sprite_bootstrap_log", Arguments: json.RawMessage(`{}`)})
+					result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: "get_sprite_bootstrap_log", Arguments: json.RawMessage(`{}`)})
 					if err != nil || !result.Success || !strings.Contains(result.Content, "billing enabled") || !strings.Contains(result.Content, "scale_up_sprite_pool") || strings.Contains(result.Content, spritesSecretSentinel) {
 						t.Fatalf("unsafe or missing bootstrap failure/retry: %+v, %v", result, err)
 					}
@@ -876,7 +882,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					assertCoordinatorArchiveEffect(t, f, true)
 					drainTestNativeBoard(t, f.service)
 					for _, archived := range []string{"", "true"} {
-						readCtx, readScope, err := tools.workReadContext(t.Context(), record)
+						readCtx, readScope, err := tools.WorkReadContext(t.Context(), record)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -898,7 +904,7 @@ func TestCoordinatorProjectActions(t *testing.T) {
 					}
 				}
 				if changed {
-					messages, err = c.coordinatorMessages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100})
+					messages, err = c.Messages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1233,16 +1239,16 @@ func runCoordinatorIssueSplitPostgresCases(t *testing.T) {
 						} `json:"conversation"`
 					}
 					decodeHubResponse(t, response, &created)
-					coordinator := service.conversations.Coordinator.(*conversationTurnCoordinator)
-					record, err := coordinator.readConversation(t.Context(), nil, created.Conversation.ID)
+					runtime := service.conversations.Coordinator.(*coordinator.Coordinator)
+					record, err := runtime.ReadConversation(t.Context(), created.Conversation.ID)
 					if err != nil {
 						t.Fatal(err)
 					}
-					messages, err := coordinator.coordinatorMessages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Role: conversation.RoleUser, Limit: 100, Oldest: true})
+					messages, err := runtime.Messages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Role: conversation.RoleUser, Limit: 100, Oldest: true})
 					if err != nil || len(messages) != 1 {
 						t.Fatalf("split user messages=%d err=%v", len(messages), err)
 					}
-					tools := newCoordinatorToolset(coordinator, &coordinatorTurnState{coordinator: coordinator, conversationID: record.ID, users: messages})
+					tools := coordinator.NewToolset(runtime, record.ID, messages)
 					priority := 1
 					split := chat.IssueSplit{ParentID: string(parent.WorkItemID), Children: []chat.IssueSplitChild{
 						{Title: "Split storage", Description: "Create storage" + issueContractTestSections, Priority: &priority, State: "Todo"},
@@ -1304,13 +1310,13 @@ func runCoordinatorIssueSplitPostgresCases(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: string(chat.ActionIssueSplit), Arguments: raw})
+						result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: string(chat.ActionIssueSplit), Arguments: raw})
 						if err != nil || result.Success || !strings.Contains(result.Content, "Each child requires a bounded title, description and target state") {
 							t.Fatalf("validation feedback=%+v error=%v", result, err)
 						}
 						assertCoordinatorSplitPostgresEffect(t, f, organization, parent.WorkItemID, sourceSequence, split.Edges, false)
 					}
-					result, err := tools.handle(t.Context(), runner.AgentToolCall{Name: string(chat.ActionIssueSplit), Arguments: arguments})
+					result, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: string(chat.ActionIssueSplit), Arguments: arguments})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1324,7 +1330,7 @@ func runCoordinatorIssueSplitPostgresCases(t *testing.T) {
 					if !result.Success {
 						t.Fatalf("preview=%s", result.Content)
 					}
-					replay, err := tools.handle(t.Context(), runner.AgentToolCall{Name: string(chat.ActionIssueSplit), Arguments: arguments})
+					replay, err := tools.Handle(t.Context(), runner.AgentToolCall{Name: string(chat.ActionIssueSplit), Arguments: arguments})
 					if err != nil || replay.Content != result.Content {
 						t.Fatalf("proposal replay=%+v error=%v, want %s", replay, err, result.Content)
 					}
@@ -1335,7 +1341,7 @@ func runCoordinatorIssueSplitPostgresCases(t *testing.T) {
 					if err := json.Unmarshal([]byte(result.Content), &preview); err != nil || preview.Status != "proposed" {
 						t.Fatalf("preview=%s error=%v", result.Content, err)
 					}
-					allMessages, err := coordinator.coordinatorMessages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100, Oldest: true})
+					allMessages, err := runtime.Messages(t.Context(), conversationstore.MessageFilter{ConversationID: record.ID, Limit: 100, Oldest: true})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1370,6 +1376,7 @@ func runCoordinatorIssueSplitPostgresCases(t *testing.T) {
 					if strings.HasSuffix(outcome, " failure") {
 						service.config.TenantRepository = coordinatorSplitFailureRepository{Repository: repository, phase: strings.TrimSuffix(outcome, " failure"), injected: &injected}
 					}
+					action.Status = chat.ActionApproved
 					response = f.request(t, user, http.MethodPost, f.base+"/conversations/"+record.ID+"/actions", action)
 					waitCoordinatorIdle(t, t.Context(), service)
 					service.config.TenantRepository = repository
@@ -1585,7 +1592,7 @@ func assertCoordinatorSplitPostgresEffect(t *testing.T, f hostedSecurityFixture,
 		}); err != nil {
 			t.Fatal(err)
 		}
-		issue, err := f.service.hydrateWorkItemRecord(ctx, child, version)
+		issue, err := f.service.HydrateWorkItemRecord(ctx, child, version)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1662,7 +1669,7 @@ func coordinatorActionIssue(ctx context.Context, s *Service, organization tracke
 	if err != nil {
 		return tracker.NativeIssue{}, err
 	}
-	return s.hydrateCanonicalWorkItemRecord(ctx, row, version)
+	return s.HydrateCanonicalWorkItemRecord(ctx, row, version)
 }
 
 func coordinatorActionWriteIssue(t *testing.T, s *Service, organization tracker.OrganizationID, project tracker.ProjectID, id tracker.NativeWorkItemID, change func(*tracker.NativeIssue)) {
@@ -1679,7 +1686,7 @@ func coordinatorActionWriteIssue(t *testing.T, s *Service, organization tracker.
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, err := eventstore.NewContent(s.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: project, WorkItemID: id, RecordID: string(id), Revision: int64(issue.Revision)}, raw)
+	version, err := eventstore.NewContent(s.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: project, WorkItemID: id, RecordID: string(id), Revision: int64(issue.Revision)}, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1760,7 +1767,7 @@ func coordinatorActionParkAttempt(t *testing.T, s *Service, organization tracker
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref, err := eventstore.NewContent(s.runDetailStore()).PreparePayload(t.Context(), organization, raw)
+	ref, err := eventstore.NewContent(s.RunDetailStore()).PreparePayload(t.Context(), organization, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1768,7 +1775,7 @@ func coordinatorActionParkAttempt(t *testing.T, s *Service, organization tracker
 	if err != nil {
 		t.Fatal(err)
 	}
-	event, err := eventstore.NewContent(s.runDetailStore()).PrepareEvent(t.Context(), organization, eventRaw)
+	event, err := eventstore.NewContent(s.RunDetailStore()).PrepareEvent(t.Context(), organization, eventRaw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1816,7 +1823,7 @@ func coordinatorActionEvents(t *testing.T, s *Service, organization tracker.Orga
 	}
 	result := make([]tracker.CollaborationEvent, 0, len(rows))
 	for _, row := range rows {
-		value, err := eventstore.NewContent(s.runDetailStore()).Event(t.Context(), row)
+		value, err := eventstore.NewContent(s.RunDetailStore()).Event(t.Context(), row)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1895,7 +1902,7 @@ func coordinatorActionSpriteSeed(t *testing.T, f hostedSecurityFixture, u hosted
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref, err := prepareChangeContent(s.contentContext(t.Context()), string(organization), []byte("private-provider-secret"))
+	ref, err := prepareChangeContent(s.ContentContext(t.Context()), string(organization), []byte("private-provider-secret"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2023,13 +2030,356 @@ func TestBindCoordinatorConnectionPerOrganization(t *testing.T) {
 
 func waitCoordinatorIdle(t *testing.T, ctx context.Context, service *Service) {
 	t.Helper()
-	coordinator := service.conversations.Coordinator.(*conversationTurnCoordinator)
+	runtime := service.conversations.Coordinator.(*coordinator.Coordinator)
 	testenv.WaitUntil(t, ctx, func() error {
-		coordinator.mu.Lock()
-		defer coordinator.mu.Unlock()
-		if coordinator.workers != 0 || len(coordinator.queue) != 0 {
-			return fmt.Errorf("coordinator workers=%d queued=%d", coordinator.workers, len(coordinator.queue))
+		state := runtime.State()
+		if state.Workers != 0 || state.Queued != 0 {
+			return fmt.Errorf("coordinator workers=%d queued=%d", state.Workers, state.Queued)
 		}
 		return nil
 	})
+}
+
+type scaleUpCompleteFailArchive struct {
+	*conversationContentFixture
+	failSubstring []byte
+	failedOnce    atomic.Bool
+}
+
+func (a *scaleUpCompleteFailArchive) PublishContent(ctx context.Context, organization string, content []byte) (attachment.ArchiveReference, error) {
+	if len(a.failSubstring) > 0 && bytes.Contains(content, a.failSubstring) && a.failedOnce.CompareAndSwap(false, true) {
+		return attachment.ArchiveReference{}, errors.New("injected publication interruption")
+	}
+	return a.conversationContentFixture.PublishContent(ctx, organization, content)
+}
+
+type scaleUpCompleteFailRepository struct {
+	*postgres.Repository
+	failCompleteOnce   atomic.Bool
+	failedComplete     atomic.Bool
+	failDispatchedOnce atomic.Bool
+	failedDispatched   atomic.Bool
+	failFallbackOnce   atomic.Bool
+	failedFallback     atomic.Bool
+	failedActor        string
+	failedKey          string
+}
+
+func (r *scaleUpCompleteFailRepository) WriteTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
+	if !r.failCompleteOnce.Load() && !r.failDispatchedOnce.Load() && !r.failFallbackOnce.Load() {
+		return r.Repository.WriteTenant(ctx, organization, workload, write)
+	}
+	return r.Repository.WriteTenant(ctx, organization, workload, func(w tenantstore.Writer) error {
+		receipts, okReceipts := w.(receiptstore.Writer)
+		sprites, okSprites := w.(postgres.SpriteReader)
+		if !okReceipts || !okSprites {
+			return write(w)
+		}
+		return write(scaleUpCompleteFailWriter{
+			Writer:       w,
+			SpriteReader: sprites,
+			receipts:     receipts,
+			repo:         r,
+		})
+	})
+}
+
+type scaleUpCompleteFailWriter struct {
+	tenantstore.Writer
+	postgres.SpriteReader
+	receipts receiptstore.Writer
+	repo     *scaleUpCompleteFailRepository
+}
+
+func (w scaleUpCompleteFailWriter) PutReceipt(ctx context.Context, record eventstore.Receipt) (eventstore.Receipt, error) {
+	if record.Operation == "scale_up_sprite_pool.dispatched" && w.repo.failDispatchedOnce.CompareAndSwap(true, false) {
+		w.repo.failedDispatched.Store(true)
+		return eventstore.Receipt{}, errors.New("injected scale_up_sprite_pool.dispatched receipt failure")
+	}
+	if record.Operation == conversations.ActionReceiptOperation && w.repo.failFallbackOnce.CompareAndSwap(true, false) {
+		w.repo.failedFallback.Store(true)
+		return eventstore.Receipt{}, errors.New("injected conversation.action fallback receipt failure")
+	}
+	return w.Writer.PutReceipt(ctx, record)
+}
+
+func (w scaleUpCompleteFailWriter) ClaimReceipt(ctx context.Context, record receiptstore.Record) (receiptstore.Record, bool, error) {
+	return w.receipts.ClaimReceipt(ctx, record)
+}
+
+func (w scaleUpCompleteFailWriter) CompleteReceipt(ctx context.Context, record receiptstore.Record) (receiptstore.Record, error) {
+	if record.Operation == "scale_up_sprite_pool" && w.repo.failCompleteOnce.CompareAndSwap(true, false) {
+		w.repo.failedActor = record.ActorID
+		w.repo.failedKey = record.CommandKey
+		w.repo.failedComplete.Store(true)
+		return receiptstore.Record{}, errors.New("injected scale_up_sprite_pool complete receipt failure")
+	}
+	return w.receipts.CompleteReceipt(ctx, record)
+}
+
+func (w scaleUpCompleteFailWriter) AbandonReceipt(ctx context.Context, actor, operation, key, hash string) error {
+	return w.receipts.AbandonReceipt(ctx, actor, operation, key, hash)
+}
+
+func TestConversationScaleUpSpritePoolPostDispatchOwnerCompletionFailure(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name           string
+		failPublish    bool
+		failDispatched bool
+		failFallback   bool
+		wantInitialOK  bool
+		wantUncertain  bool
+	}{
+		{
+			name:          "owner_completion_failed_transcript_published",
+			failPublish:   false,
+			wantInitialOK: true,
+		},
+		{
+			name:          "owner_completion_and_transcript_failed_fallback_recorded",
+			failPublish:   true,
+			wantInitialOK: false,
+		},
+		{
+			name:          "owner_completion_transcript_and_fallback_failed_dispatched_proof_only",
+			failPublish:   true,
+			failFallback:  true,
+			wantInitialOK: false,
+		},
+		{
+			name:           "owner_completion_and_dispatched_proof_failed_uncertain",
+			failDispatched: true,
+			wantUncertain:  true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			archive := &scaleUpCompleteFailArchive{conversationContentFixture: &conversationContentFixture{}}
+			var lifecycleRequests atomic.Int32
+			lifecycleSeen := make(chan struct{}, 4)
+
+			f := newHostedSecurityFixture(t, func(cfg *Config) {
+				cfg.SecretKeys = secretTestKeys(t, "1", "1")
+				cfg.Version = "v0.117.99"
+				cfg.Hosted.PublicURL = "https://hub.example.test"
+				cfg.Conversation = &ConversationConfig{
+					Enabled:         true,
+					Workspace:       t.TempDir(),
+					ArchiveContents: archive,
+				}
+				cfg.SpritesHTTPClient = &http.Client{
+					Transport: spritesTestTransport(func(r *http.Request) (*http.Response, error) {
+						if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/v1/sprites") {
+							lifecycleRequests.Add(1)
+							select {
+							case lifecycleSeen <- struct{}{}:
+							default:
+							}
+							return spritesTestResponse(`{"error":"simulated lifecycle stop"}`, http.StatusInternalServerError), nil
+						}
+						return spritesTestResponse(`{"sprites":[]}`, http.StatusOK), nil
+					}),
+				}
+			})
+			owner := f.user(t, "owner", "owner", "owner@example.test", "write", "")
+
+			org := tracker.OrganizationID("org_security")
+			repo := f.service.database.postgres
+			orgBase := "/api/v2/organizations/" + string(org)
+			if resp := f.request(t, owner, http.MethodPut, orgBase+"/secrets/fly_sprites_token", map[string]any{
+				"idempotency_key": "scale-up-post-dispatch-secret",
+				"token":           "detent-test/org/tok/SPRITES-SECRET",
+			}); resp.Code != http.StatusOK {
+				t.Fatalf("put secret status = %d (%s), want 200", resp.Code, resp.Body.String())
+			}
+			if err := repo.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+				member, err := w.AccessMember(t.Context(), owner.identity.Subject)
+				if err != nil {
+					return err
+				}
+				spriteWriter, ok := w.(postgres.SpriteWriter)
+				if !ok {
+					return errors.New("tenant writer does not implement SpriteWriter")
+				}
+				_, err = spriteWriter.PutSpritePool(t.Context(), postgres.SpritePool{
+					OrganizationID: org,
+					MinRunners:     1,
+					MaxRunners:     1,
+					IdleSeconds:    300,
+					IsolationTier:  "native-trusted",
+					PlacementMode:  "blended",
+					ConfiguredBy:   member.PrincipalID,
+				}, 0)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			wrappedRepo := &scaleUpCompleteFailRepository{Repository: repo}
+			originalRepo := f.service.config.TenantRepository
+			f.service.config.TenantRepository = wrappedRepo
+			t.Cleanup(func() {
+				f.service.config.TenantRepository = originalRepo
+			})
+
+			created := f.request(t, owner, http.MethodPost, f.base+"/conversations", map[string]any{"key": "scale-up-post-dispatch"})
+			if created.Code != http.StatusCreated {
+				t.Fatalf("create conversation status = %d (%s), want 201", created.Code, created.Body.String())
+			}
+			var conv conversations.ConversationCreatedResponse
+			if err := json.Unmarshal(created.Body.Bytes(), &conv); err != nil {
+				t.Fatal(err)
+			}
+			conversationPath := f.base + "/conversations/" + conv.Conversation.ID
+			actionsPath := conversationPath + "/actions"
+
+			scaleUpRaw, err := json.Marshal(coordinator.SpriteChange{Revision: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			scaleUpAction := chat.Action{
+				Kind:      "scale_up_sprite_pool",
+				ProjectID: string(f.project),
+				RequestID: "req_scale_up_owner_complete_fail",
+				Title:     "scale up sprite pool",
+				Arguments: scaleUpRaw,
+				Status:    chat.ActionApproved,
+			}
+
+			if tc.failPublish {
+				archive.failSubstring = []byte(`"operator_action_result":"req_scale_up_owner_complete_fail","operator_action_status":"succeeded"`)
+			}
+			if tc.failDispatched {
+				wrappedRepo.failDispatchedOnce.Store(true)
+			}
+			if tc.failFallback {
+				wrappedRepo.failFallbackOnce.Store(true)
+			}
+			wrappedRepo.failCompleteOnce.Store(true)
+
+			resp := f.request(t, owner, http.MethodPost, actionsPath, scaleUpAction)
+			switch {
+			case tc.wantUncertain:
+				if resp.Code != http.StatusConflict {
+					t.Fatalf("initial scale_up_sprite_pool POST status = %d (%s), want 409", resp.Code, resp.Body.String())
+				}
+			case tc.wantInitialOK:
+				if resp.Code != http.StatusOK {
+					t.Fatalf("initial scale_up_sprite_pool POST status = %d (%s), want 200", resp.Code, resp.Body.String())
+				}
+			default:
+				if resp.Code == http.StatusOK {
+					t.Fatalf("expected transcript publish interruption to fail initial POST, got 200 (%s)", resp.Body.String())
+				}
+			}
+			if !wrappedRepo.failedComplete.Load() {
+				t.Fatal("expected scale_up_sprite_pool CompleteReceipt failure to trigger once")
+			}
+			if tc.failDispatched && !wrappedRepo.failedDispatched.Load() {
+				t.Fatal("expected scale_up_sprite_pool.dispatched PutReceipt failure to trigger once")
+			}
+			if tc.failPublish && !archive.failedOnce.Load() {
+				t.Fatalf("expected transcript publish interruption to trigger once; got status=%d body=%s", resp.Code, resp.Body.String())
+			}
+			if tc.failFallback && !wrappedRepo.failedFallback.Load() {
+				t.Fatal("expected conversation.action fallback receipt failure to trigger once")
+			}
+
+			if err := repo.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
+				rec, err := r.Receipt(t.Context(), wrappedRepo.failedActor, "scale_up_sprite_pool", wrappedRepo.failedKey)
+				if err != nil {
+					return err
+				}
+				if !rec.ResponsePending {
+					t.Fatalf("expected scale_up_sprite_pool receipt to remain pending after CompleteReceipt failure, got pending=%v", rec.ResponsePending)
+				}
+				dispatched, err := r.Receipt(t.Context(), wrappedRepo.failedActor, "scale_up_sprite_pool.dispatched", wrappedRepo.failedKey)
+				if tc.failDispatched {
+					if !errors.Is(err, corestore.ErrNotFound) {
+						t.Fatalf("expected no scale_up_sprite_pool.dispatched receipt when dispatched proof write failed, got err=%v", err)
+					}
+				} else {
+					if err != nil {
+						return err
+					}
+					if dispatched.ResponsePending {
+						t.Fatalf("expected scale_up_sprite_pool.dispatched receipt to be completed, got pending=%v", dispatched.ResponsePending)
+					}
+				}
+				if tc.failFallback {
+					_, err := r.Receipt(t.Context(), conversations.ActionReceiptActor(conv.Conversation.ID), conversations.ActionReceiptOperation, scaleUpAction.RequestID)
+					if !errors.Is(err, corestore.ErrNotFound) {
+						t.Fatalf("expected no conversation.action fallback receipt when fallback failed, got err=%v", err)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			select {
+			case <-lifecycleSeen:
+			case <-t.Context().Done():
+				t.Fatalf("timed out waiting for sprite pool lifecycle request: %v", t.Context().Err())
+			}
+
+			assertReloadState := func(label string) {
+				t.Helper()
+				snapshotResp := f.request(t, owner, http.MethodGet, conversationPath, nil)
+				if snapshotResp.Code != http.StatusOK {
+					t.Fatalf("%s reload status = %d (%s), want 200", label, snapshotResp.Code, snapshotResp.Body.String())
+				}
+				var snapshot conversations.ConversationSnapshot
+				if err := json.Unmarshal(snapshotResp.Body.Bytes(), &snapshot); err != nil {
+					t.Fatal(err)
+				}
+				found := 0
+				for _, message := range snapshot.Messages {
+					data, _ := message.Data.(map[string]any)
+					if data["operator_action_result"] != scaleUpAction.RequestID {
+						continue
+					}
+					found++
+					if tc.wantUncertain {
+						if data["operator_action_status"] != string(chat.ActionPending) || message.Delivery != conversation.DeliverySending {
+							t.Fatalf("unexpected %s uncertain reload message: data=%#v delivery=%q", label, data, message.Delivery)
+						}
+					} else {
+						if data["operator_action_status"] != string(chat.ActionSucceeded) || message.Delivery != conversation.DeliveryCompleted {
+							t.Fatalf("unexpected %s completed reload message: data=%#v delivery=%q", label, data, message.Delivery)
+						}
+					}
+				}
+				if found != 1 {
+					t.Fatalf("found %d messages on %s reload, want 1", found, label)
+				}
+			}
+
+			assertReloadState("first")
+
+			cancelScaleUp := scaleUpAction
+			cancelScaleUp.Status = chat.ActionRejected
+			if cancelResp := f.request(t, owner, http.MethodPost, actionsPath, cancelScaleUp); cancelResp.Code != http.StatusConflict {
+				t.Fatalf("cancel status = %d (%s), want 409", cancelResp.Code, cancelResp.Body.String())
+			}
+			retryResp := f.request(t, owner, http.MethodPost, actionsPath, scaleUpAction)
+			if tc.wantUncertain {
+				if retryResp.Code != http.StatusConflict {
+					t.Fatalf("repeat approve status = %d (%s), want 409", retryResp.Code, retryResp.Body.String())
+				}
+				assertReloadState("post-replay")
+			} else if retryResp.Code != http.StatusOK {
+				t.Fatalf("repeat approve status = %d (%s), want 200", retryResp.Code, retryResp.Body.String())
+			}
+
+			if err := f.service.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if got := lifecycleRequests.Load(); got != 1 {
+				t.Fatalf("lifecycle requests after post-dispatch owner completion failure = %d, want 1", got)
+			}
+		})
+	}
 }

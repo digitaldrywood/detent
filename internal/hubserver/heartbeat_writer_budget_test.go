@@ -292,7 +292,7 @@ func TestHeartbeatAndRenewPreserveAdmission(t *testing.T) {
 					conflict.Diagnostics = &conflicting
 					err = repository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
 						scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}
-						if err := f.service.authorizeAccessScope(t.Context(), w, scope, true); err != nil {
+						if err := f.service.AuthorizeAccessScope(t.Context(), w, scope, true); err != nil {
 							return err
 						}
 						return storeRunnerProjectObservationTenant(t.Context(), scope, conflict, observation.ObservedAt, w)

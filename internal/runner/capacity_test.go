@@ -9,6 +9,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 )
 
@@ -32,7 +33,7 @@ func TestClassifyAgentCapacityErrorSkipsLocalProviders(t *testing.T) {
 
 			err := classifyAgentCapacityError(
 				capacityClassifierBackend{errorType: tt.errorType},
-				RouteSelection{BackendID: "codex"},
+				agentselect.RouteSelection{BackendID: "codex"},
 				config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex, Provider: tt.provider},
 				agentidentity.Identity{},
 				errors.New("usage limit reached"),
@@ -91,7 +92,7 @@ func TestClassifyAgentCapacityErrorIgnoresProviderUsage(t *testing.T) {
 
 			got := classifyAgentCapacityError(
 				capacityStatusBackend{status: tt.status},
-				RouteSelection{BackendID: "codex"},
+				agentselect.RouteSelection{BackendID: "codex"},
 				config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex, Provider: "openai"},
 				agentidentity.Identity{},
 				tt.runErr,

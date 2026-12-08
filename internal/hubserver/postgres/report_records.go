@@ -353,6 +353,26 @@ func (s *session) ListActiveReportProjects(ctx context.Context, limit int) ([]tr
 	return reportrecords.ListActiveReportProjects(ctx, s.transactionHandle(), limit)
 }
 
+func (s *session) ListActiveReportProjectMeta(ctx context.Context, limit int) ([]reportstore.ReportProjectMeta, error) {
+	return reportrecords.ListActiveReportProjectMeta(ctx, s.transactionHandle(), limit)
+}
+
+func (s *session) ListReportRollupCoverage(ctx context.Context, projects []tracker.ProjectID) ([]reportstore.RollupCoverage, error) {
+	return reportrecords.ListReportRollupCoverage(ctx, s.transactionHandle(), projects)
+}
+
+func (s *session) QueryReportRollups(ctx context.Context, projects []tracker.ProjectID, from, to, origin time.Time, bucket time.Duration) ([]reportstore.HourlyRollup, error) {
+	return reportrecords.QueryReportRollups(ctx, s.transactionHandle(), projects, from, to, origin, bucket)
+}
+
+func (s *session) QueryReportActorsSummary(ctx context.Context, projects []tracker.ProjectID, from, split, to time.Time) ([]reportstore.ActorSummary, error) {
+	return reportrecords.QueryReportActorsSummary(ctx, s.transactionHandle(), projects, from, split, to)
+}
+
 func (s *session) RefreshReportShippedRollup(ctx context.Context, project tracker.ProjectID, now time.Time) error {
 	return reportrecords.RefreshReportShippedRollup(ctx, s.transactionHandle(), project, now)
+}
+
+func (s *session) ReplaceReportHourlyRollups(ctx context.Context, project tracker.ProjectID, rangeFrom, rangeTo time.Time, rollups []reportstore.HourlyRollup, actors []reportstore.HourlyActor, coveredFrom, coveredTo, refreshedAt time.Time) (bool, error) {
+	return reportrecords.ReplaceReportHourlyRollups(ctx, s.transactionHandle(), project, rangeFrom, rangeTo, rollups, actors, coveredFrom, coveredTo, refreshedAt)
 }

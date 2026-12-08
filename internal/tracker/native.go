@@ -617,6 +617,7 @@ type NativeCapacityPage struct {
 
 type NativeLeaseMutation struct {
 	ProviderPhase   *NativeProviderPhaseMutation `json:"provider_phase,omitempty"`
+	PreStartRefusal *NativePreStartRefusal       `json:"pre_start_refusal,omitempty"`
 	CancelAttempt   bool                         `json:"cancel_attempt,omitempty"`
 	LandingCapacity int                          `json:"landing_capacity,omitempty"`
 	FencingToken    FencingToken                 `json:"fencing_token,string"`

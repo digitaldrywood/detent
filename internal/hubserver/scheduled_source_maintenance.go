@@ -24,7 +24,7 @@ func (s *Service) newScheduledSourceMaintenance() *scheduledSourceMaintenance {
 			}
 			return nil
 		},
-		Details: s.runDetailStore,
+		Details: s.RunDetailStore,
 	})
 	return &scheduledSourceMaintenance{owns: owns, step: feature.Step}
 }

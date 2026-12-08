@@ -27,6 +27,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -36,6 +37,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/logging"
@@ -86,7 +88,7 @@ func TestOperatorChangePublication(t *testing.T) {
 			snapshot := f.issue
 			snapshot.State = "Human Review"
 			snapshot.Revision++
-			revision, err := eventstore.NewContent(f.service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: f.issue.WorkItemID, RecordID: string(f.issue.WorkItemID), Revision: int64(snapshot.Revision)}, historyTestJSON(t, snapshot))
+			revision, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: f.issue.WorkItemID, RecordID: string(f.issue.WorkItemID), Revision: int64(snapshot.Revision)}, historyTestJSON(t, snapshot))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -479,7 +481,7 @@ func TestOperatorChangeCommands(t *testing.T) {
 				})
 				var stored tracker.NativeLandingReceipt
 				if err == nil {
-					stored, err = eventstore.NewContent(f.service.runDetailStore()).LandingReceipt(t.Context(), storedRow)
+					stored, err = eventstore.NewContent(f.service.RunDetailStore()).LandingReceipt(t.Context(), storedRow)
 				}
 				if err != nil || !reflect.DeepEqual(stored.Gate, receipt.Gate) {
 					t.Fatalf("bounded landing read changed canonical output: %v", err)
@@ -682,7 +684,7 @@ func TestOperatorChangeCommands(t *testing.T) {
 		version := f.publish(t, "malformed-version-source", "")
 		ctx := changeOperatorContext(t, f.service, f.token, string(f.project.OrganizationID))
 		base := operatortool.ChangeArguments{ProjectID: string(f.project.ID), ItemID: string(f.issue.WorkItemID), ChangeID: f.change.ID}
-		content := eventstore.NewContent(f.service.runDetailStore())
+		content := eventstore.NewContent(f.service.RunDetailStore())
 		ref, err := content.PreparePayload(t.Context(), f.project.OrganizationID, []byte(`["tenant content sentinel"]`))
 		if err != nil {
 			t.Fatal(err)
@@ -821,7 +823,7 @@ func TestOperatorChangeCommands(t *testing.T) {
 		}
 		insert := func(ctx context.Context, kind, versionID string, record any) {
 			t.Helper()
-			row, err := eventstore.NewContent(f.service.runDetailStore()).PrepareEvidence(ctx, eventstore.Evidence{OrganizationID: f.project.OrganizationID, ChangeID: f.change.ID, Kind: kind, VersionID: new(versionID)}, historyTestJSON(t, record))
+			row, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvidence(ctx, eventstore.Evidence{OrganizationID: f.project.OrganizationID, ChangeID: f.change.ID, Kind: kind, VersionID: new(versionID)}, historyTestJSON(t, record))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1294,7 +1296,7 @@ func TestOperatorArtifactResults(t *testing.T) {
 				t.Fatal(err)
 			}
 			receiptRow.OrganizationID = org
-			receiptBytes, err := eventstore.NewContent(f.service.runDetailStore()).Receipt(t.Context(), receiptRow)
+			receiptBytes, err := eventstore.NewContent(f.service.RunDetailStore()).Receipt(t.Context(), receiptRow)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1486,7 +1488,7 @@ func operatorChangeLandingAttempt(t *testing.T, f changeFixture, version tracker
 	if validation {
 		data.Runtime.Validation = receipt.Gate
 	}
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	ref, err := content.PreparePayload(t.Context(), f.project.OrganizationID, historyTestJSON(t, data))
 	if err != nil {
 		t.Fatal(err)
@@ -1522,4 +1524,89 @@ func operatorChangeLandingAttempt(t *testing.T, f changeFixture, version tracker
 		t.Fatal(err)
 	}
 	return attempt, data.RunID
+}
+
+func TestQualityEscapeApplicationAndRead(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)
+	details := &memoryRunDetails{}
+	f := newChangeFixture(t, newPostgresNativeService(t, Config{Clock: func() time.Time { return now }, RunDetails: details}))
+	scope := analyticsTestScope(t, f.nativeFixture)
+	version := f.publish(t, "v1", "")
+	landing := tracker.ChangeLanding{VersionID: version.ID, HeadSHA: version.HeadSHA, MergeSHA: strings.Repeat("d", 40), BaseRef: "develop", LandedAt: now.Add(-time.Hour), Quality: &tracker.LandingQualitySnapshot{IssueBody: "Must accept valid input", Criteria: []string{"Accept valid input"}, Evidence: []gate.CriterionEvidence{}}}
+	frozenRow, err := eventstore.NewContent(details).PrepareVersionLanding(t.Context(), eventstore.VersionLanding{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: f.issue.WorkItemID, ChangeID: f.change.ID, VersionID: version.ID}, landing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error { return w.RecordVersionLanding(t.Context(), frozenRow) }); err != nil {
+		t.Fatal(err)
+	}
+	assessment := tracker.QualityEscape{OccurrenceID: strings.Repeat("e", 40), Kind: "revert", ObservedAt: now.Add(-30 * time.Minute), Cause: "missing_criterion", EvidenceReference: "revert_commit", EvidenceQuote: "This reverts commit " + landing.MergeSHA, BasisQuote: "Must accept valid input"}
+	for _, tt := range []struct {
+		name   string
+		mutate func(*tracker.QualityEscape)
+		status int
+	}{
+		{"valid", func(*tracker.QualityEscape) {}, http.StatusOK},
+		{"same occurrence", func(*tracker.QualityEscape) {}, http.StatusOK},
+		{"invalid cause", func(e *tracker.QualityEscape) { e.Cause = "unknown" }, http.StatusUnprocessableEntity},
+		{"fabricated basis", func(e *tracker.QualityEscape) { e.BasisQuote = "fake" }, http.StatusUnprocessableEntity},
+		{"missing instance", func(e *tracker.QualityEscape) { e.Cause = "infrastructure" }, http.StatusUnprocessableEntity},
+		{"fake human override", func(e *tracker.QualityEscape) { e.HumanOverride = true }, http.StatusUnprocessableEntity},
+		{"revert targets wrong change", func(e *tracker.QualityEscape) { e.EvidenceQuote = "reverted other commit" }, http.StatusUnprocessableEntity},
+		{"future", func(e *tracker.QualityEscape) { e.ObservedAt = now.Add(time.Hour) }, http.StatusUnprocessableEntity},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			escape := assessment
+			tt.mutate(&escape)
+			response := performHubAPIRequest(t, f.service, http.MethodPost, f.path+"/discussion", f.token, tracker.DiscussChange{Mutation: tracker.Mutation{IdempotencyKey: tt.name}, VersionID: version.ID, Body: "Read-only assessment", Escape: &escape})
+			requireNativeStatus(t, response, tt.status)
+		})
+	}
+
+	scheduled := gate.ScheduledEvidence{Schema: 1, Repository: "example/repo", OccurrenceKey: strings.Repeat("f", 64), RunID: "123", RunAttempt: "1", JobID: "456", JobName: "Lint", RunURL: "https://github.com/example/repo/actions/runs/123/attempts/1", JobURL: "https://github.com/example/repo/actions/jobs/456", HeadSHA: landing.MergeSHA, Conclusion: "failure", Checks: []gate.CheckObservation{}}
+	suiteEscape := tracker.QualityEscape{OccurrenceID: scheduled.OccurrenceKey, Kind: "scheduled_failure", ObservedAt: now.Add(-20 * time.Minute), Cause: "infrastructure", InstanceID: "github-actions", EvidenceReference: scheduled.RunURL, EvidenceQuote: "Backend startup failed", BasisQuote: "Backend startup failed"}
+	request := tracker.DiscussChange{Mutation: tracker.Mutation{IdempotencyKey: "unrecorded-scheduled"}, VersionID: version.ID, Body: "Infrastructure assessment", Escape: &suiteEscape}
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.path+"/discussion", f.token, request), http.StatusUnprocessableEntity)
+	body := issueorigin.Stamp("Backend startup failed"+scheduled.Stamp(), issueorigin.Origin{Kind: "doctor", Instance: "github-actions", Source: strings.TrimSuffix(scheduled.RunURL, "/attempts/1"), Fingerprint: strings.Repeat("a", 64)})
+	replaceAnalyticsTestIssueBody(t, f.service, scope, f.issue.WorkItemID, body)
+	request.IdempotencyKey = "recorded-scheduled"
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.path+"/discussion", f.token, request), http.StatusOK)
+	request.IdempotencyKey = "changed-scheduled-source"
+	injected := false
+	request.Body = "Source edit race"
+	details.afterStore = func(ref attachment.ArchiveReference) {
+		details.mu.Lock()
+		raw := append([]byte(nil), details.data[ref.Key]...)
+		details.mu.Unlock()
+		var discussion tracker.ChangeDiscussion
+		if json.Unmarshal(raw, &discussion) != nil || discussion.Body != request.Body || discussion.Escape == nil {
+			return
+		}
+		if held := f.service.config.TenantRepository.(*postgres.Repository).Stats().AcquiredConns(); held != 0 {
+			t.Fatalf("quality preparation retained %d PostgreSQL connections", held)
+		}
+		injected = true
+		details.afterStore = nil
+		replaceAnalyticsTestIssueBody(t, f.service, scope, f.issue.WorkItemID, "Evidence withdrawn")
+	}
+	defer func() { details.afterStore = nil }()
+	response := performHubAPIRequest(t, f.service, http.MethodPost, f.path+"/discussion", f.token, request)
+	requireNativeStatus(t, response, http.StatusConflict)
+	if !injected {
+		t.Fatal("scheduled evidence edit was not injected")
+	}
+	row, err := f.service.readChangeVersionRecord(t.Context(), scope.Organization, f.change.ID, version.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen, err := f.service.hydrateChangeVersion(t.Context(), scope, f.issue.WorkItemID, row)
+	if err != nil || frozen.LandingQuality == nil || frozen.LandingQuality.IssueBody != landing.Quality.IssueBody {
+		t.Fatalf("later issue edits changed landing classification context: %+v, %v", frozen.LandingQuality, err)
+	}
+	w := operatortool.AnalyticsWindow{From: now.Add(-2 * time.Hour), To: now.Add(time.Second), Bucket: time.Hour}
+	got, err := f.service.analyticsService().ReadQuality(t.Context(), scope, operatortool.AnalyticsRequest{Limit: 10}, w)
+	if err != nil || got.Escapes != 2 || got.LandedVersions != 1 || got.Causes["infrastructure"] != 1 || got.Causes["missing_criterion"] != 1 || got.EscapePercent == nil || *got.EscapePercent != 100 {
+		t.Fatalf("quality read = %+v, error = %v", got, err)
+	}
 }

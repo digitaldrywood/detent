@@ -177,3 +177,42 @@ func TestIsDefinitiveAuthorityLoss(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeLeaseHasAttempt(t *testing.T) {
+	t.Parallel()
+	lease := tracker.NativeLease{ID: "lease_example", WorkItemID: "wi_example", FencingToken: 7}
+	for _, test := range []struct {
+		name     string
+		attempts []tracker.NativeAttempt
+		want     bool
+	}{
+		{
+			name:     "no attempts",
+			attempts: nil,
+			want:     false,
+		},
+		{
+			name: "attempt on earlier lease or generation",
+			attempts: []tracker.NativeAttempt{
+				{NativeRunData: tracker.NativeRunData{LeaseID: "lease_other", FencingToken: 7}},
+				{NativeRunData: tracker.NativeRunData{LeaseID: "lease_example", FencingToken: 6}},
+			},
+			want: false,
+		},
+		{
+			name: "matching lease and generation",
+			attempts: []tracker.NativeAttempt{
+				{NativeRunData: tracker.NativeRunData{LeaseID: "lease_example", FencingToken: 7}, Status: "interrupted"},
+			},
+			want: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			got := nativeLeaseHasAttempt(lease, tracker.NativeRecovery{Attempts: test.attempts})
+			if got != test.want {
+				t.Fatalf("nativeLeaseHasAttempt() = %t, want %t", got, test.want)
+			}
+		})
+	}
+}

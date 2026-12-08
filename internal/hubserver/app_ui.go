@@ -221,23 +221,23 @@ func (s *Service) appUpdates(c echo.Context) error {
 		}
 		payload, err := s.readAppUpdates(c.Request().Context(), credential)
 		if err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		return c.JSON(http.StatusOK, payload)
 	}
 	credential, status, err := s.hostedCredential(c.Request().Context(), c)
 	if err != nil {
 		if status >= http.StatusInternalServerError {
-			return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+			return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 		}
 		if status == http.StatusForbidden {
-			return s.refusedAPIError(c, http.StatusForbidden, "forbidden", "This account has no access to this organization", hubapi.APIErrorResponse{Code: "forbidden", Message: "This account has no access to this organization"})
+			return s.RefusedAPIError(c, http.StatusForbidden, "forbidden", "This account has no access to this organization", hubapi.APIErrorResponse{Code: "forbidden", Message: "This account has no access to this organization"})
 		}
 		return c.JSON(http.StatusUnauthorized, hubapi.APIErrorResponse{Code: "unauthorized", Message: "A hosted session is required"})
 	}
 	payload, err := s.readAppUpdates(c.Request().Context(), credential)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, payload)
 }

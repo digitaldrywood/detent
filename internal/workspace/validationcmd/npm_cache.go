@@ -8,9 +8,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -309,25 +311,6 @@ func copyVerifiedNPMBlob(srcPath, dstPath, algo string, wantDigest []byte) (int6
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxNPMTarballBytes {
 		return 0, false
 	}
-	in, err := os.Open(srcPath)
-	if err != nil {
-		return 0, false
-	}
-	defer func() { _ = in.Close() }()
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
-		return 0, false
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".blob-*")
-	if err != nil {
-		return 0, false
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
 	var hasher hash.Hash
 	switch algo {
 	case "sha512":
@@ -335,12 +318,38 @@ func copyVerifiedNPMBlob(srcPath, dstPath, algo string, wantDigest []byte) (int6
 	case "sha256":
 		hasher = sha256.New()
 	default:
-		_ = tmp.Close()
 		return 0, false
 	}
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return 0, false
+	}
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+		if closeErr := in.Close(); closeErr != nil {
+			slog.Warn("close npm cache source blob", "error", closeErr)
+		}
+		return 0, false
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".blob-*")
+	if err != nil {
+		if closeErr := in.Close(); closeErr != nil {
+			slog.Warn("close npm cache source blob", "error", closeErr)
+		}
+		return 0, false
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			if removeErr := os.Remove(tmpPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				slog.Warn("remove temporary npm cache blob", "error", removeErr)
+			}
+		}
+	}()
 	written, copyErr := io.Copy(io.MultiWriter(tmp, hasher), io.LimitReader(in, maxNPMTarballBytes+1))
-	closeErr := tmp.Close()
-	if copyErr != nil || closeErr != nil || written > maxNPMTarballBytes {
+	inCloseErr := in.Close()
+	tmpCloseErr := tmp.Close()
+	if copyErr != nil || inCloseErr != nil || tmpCloseErr != nil || written > maxNPMTarballBytes {
 		return 0, false
 	}
 	if !bytes.Equal(hasher.Sum(nil), wantDigest) {

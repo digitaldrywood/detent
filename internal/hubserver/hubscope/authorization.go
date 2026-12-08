@@ -2,6 +2,7 @@ package hubscope
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/auth"
@@ -12,6 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -149,4 +151,35 @@ func AuthorizeConfiguration(ctx context.Context, r accessstore.Reader, scope Nat
 		}
 	}
 	return nil
+}
+
+func CanViewProviderAccountLabels(credential hubapi.APICredential) bool {
+	if credential.Hosted != nil {
+		return credential.HostedRole == "owner" || credential.HostedRole == "admin"
+	}
+	return credential.Runner.RunnerID == "" && credential.Scope == hubapi.APIScopeAdmin && !credential.NativeOnly
+}
+
+func RedactRunnerProviderAccountLabels(runner *runnerauth.Runner) {
+	if runner == nil {
+		return
+	}
+	if len(runner.ProviderCapacity) > 0 {
+		providers := slices.Clone(runner.ProviderCapacity)
+		for i := range providers {
+			providers[i].AccountLabel = ""
+		}
+		runner.ProviderCapacity = providers
+	}
+	if len(runner.Leases) > 0 {
+		leases := slices.Clone(runner.Leases)
+		for i := range leases {
+			if leases[i].ProviderReservation != nil {
+				reservation := *leases[i].ProviderReservation
+				reservation.Report.AccountLabel = ""
+				leases[i].ProviderReservation = &reservation
+			}
+		}
+		runner.Leases = leases
+	}
 }

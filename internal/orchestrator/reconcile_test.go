@@ -15,7 +15,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/provenance"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
-	"github.com/digitaldrywood/detent/internal/staleness"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
@@ -241,10 +240,10 @@ func TestTrackBlockedStatusIssuesResolvesCauseByPrecedence(t *testing.T) {
 				Identifier: "digitaldrywood/detent#1996",
 				State:      blockedStatusState,
 			},
-			runtimeCause:   staleness.ReasonBlockedOutsideDetent,
+			runtimeCause:   reasonBlockedOutsideDetent,
 			recoveryAction: "hold",
 			recoveryReason: "no_recovery_predicate",
-			wantReason:     staleness.ReasonBlockedOutsideDetent,
+			wantReason:     reasonBlockedOutsideDetent,
 			wantOldAbsent:  true,
 		},
 		{
@@ -617,8 +616,8 @@ func TestTickCancelledRunningIssueAuditsWorkspaceCleanupAndReleasesLease(t *test
 	default:
 		t.Fatal("running context was not cancelled")
 	}
-	if !tracker.hasSetField(issue.ID, "Lease", "") {
-		t.Fatalf("SetField(%q, Lease, empty) not recorded; calls = %#v", issue.ID, tracker.setFieldCalls)
+	if tracker.hasSetField(issue.ID, "Lease", "") {
+		t.Fatalf("cancellation cleared the tracker lease: %#v", tracker.setFieldCalls)
 	}
 	if len(reaper.issues) != 1 || reaper.issues[0].ID != issue.ID {
 		t.Fatalf("reaped issues = %#v, want cancelled issue", reaper.issues)

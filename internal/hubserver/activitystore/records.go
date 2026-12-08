@@ -34,6 +34,10 @@ type Attempt struct {
 	Title, ProjectName, RunnerID, SessionID, Role, Status string
 	StartedAt, FinishedAt                                 time.Time
 	Live, Selected                                        bool
+	DurationRole                                          string
+	DurationSeconds                                       float64
+	DurationComplete                                      bool
+	SkippedForObjectBudget                                bool
 	Event                                                 *eventstore.Event
 }
 

@@ -224,7 +224,7 @@ func TestCollaborationPayloadInlineBytes(t *testing.T) {
 							return original(ctx, request)
 						}
 						ctx := context.WithValue(t.Context(), hubcontent.ExplanationReadKey{}, lightweight)
-						runtime, err := f.service.readNativeRuntime(ctx, scope, string(issue.WorkItemID), "")
+						runtime, err := f.service.ReadNativeRuntime(ctx, scope, string(issue.WorkItemID), "")
 						if err == nil {
 							_, err = f.service.readConversationSnapshotFor(f.service.runDetailContext(ctx), scope, conversation.Conversation.ID, "", true)
 						}
@@ -278,7 +278,7 @@ func TestNativeRuntimeLegacyExclusionProjection(t *testing.T) {
 	details := &memoryRunDetails{}
 	f := newDefaultNativeFixture(t, Config{RunDetails: details})
 	scope := hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: hubapi.APICredential{ID: "test_hub_admin", Hash: apikey.HashToken(testHubAdminToken), Scope: hubapi.APIScopeAdmin}}
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	unrelated := make([]eventstore.Event, 128)
 	for index := range unrelated {
 		item := tracker.NativeWorkItemID(fmt.Sprintf("wi_unrelated_%d", index))
@@ -368,7 +368,7 @@ func TestNativeRuntimeLegacyExclusionProjection(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, lightweight := range []bool{false, true} {
-					evidence, err := f.service.readNativeRuntime(context.WithValue(t.Context(), hubcontent.ExplanationReadKey{}, lightweight), scope, string(issue.WorkItemID), "")
+					evidence, err := f.service.ReadNativeRuntime(context.WithValue(t.Context(), hubcontent.ExplanationReadKey{}, lightweight), scope, string(issue.WorkItemID), "")
 					if !errors.Is(err, tc.want) {
 						t.Fatalf("runtime error=%v want=%v", err, tc.want)
 					}
@@ -441,7 +441,7 @@ func TestNativeRuntimeLegacyExclusionProjection(t *testing.T) {
 					}
 					for _, lightweight := range []bool{false, true} {
 						ctx := context.WithValue(t.Context(), hubcontent.ExplanationReadKey{}, lightweight)
-						evidence, err := f.service.readNativeRuntime(ctx, scope, string(issue.WorkItemID), "")
+						evidence, err := f.service.ReadNativeRuntime(ctx, scope, string(issue.WorkItemID), "")
 						if err != nil {
 							t.Fatalf("converted scheduler evidence (explanation=%t): %v", lightweight, err)
 						}

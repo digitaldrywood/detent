@@ -11,13 +11,14 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(testsupport.RunMain(m)) }
 func TestNoChangeCompletionSuppliesCurrentBaseToRequiredGates(t *testing.T) {
-	scenariotest.RunNoChangeCompletion(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
+	runNoChangeCompletion(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
 }
 func TestNoChangeRunnerExecutesIndependentRequiredGates(t *testing.T) {
-	scenariotest.RunNoChangeRequiredGates(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
+	runNoChangeRequiredGates(t, scenariotest.Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution})
 }
 
 func TestRunnerAbsorbedCompletion(t *testing.T) {
+	t.Parallel()
 	scenariotest.Run(t, []scenariotest.Scenario{
 		{Name: "absorbed Rework settles the original version on its actual base", Absorbed: true, Rework: true, Land: true, WantState: "Done", WantChanges: 1},
 		{Name: "NativeCompletion no-change source already on target", Delivered: "ancestor", AdvanceTarget: true, Rework: true, Land: true, WantState: "Done", WantChanges: 1},

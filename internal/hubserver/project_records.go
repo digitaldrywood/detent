@@ -40,7 +40,7 @@ func (s *Service) authorizeProjectRecord(ctx context.Context, scope hubscope.Nat
 	if s.config.AccessRepository == nil {
 		return hubapi.NativeNotFound()
 	}
-	return s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error { return s.authorizeAccessScope(ctx, r, scope, write) })
+	return s.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error { return s.AuthorizeAccessScope(ctx, r, scope, write) })
 }
 
 type projectAccessAuthority struct{}
@@ -59,7 +59,7 @@ func (s *Service) beginProjectRecordAuthority(ctx context.Context, scope hubscop
 	return projectAccessAuthority{}, nil
 }
 
-func (s *Service) recheckProjectRecordMutation(ctx context.Context, scope hubscope.NativeScope) error {
+func (s *Service) RecheckProjectRecordMutation(ctx context.Context, scope hubscope.NativeScope) error {
 	if s.config.TenantRepository != nil && s.config.AccessRepository == nil {
 		return hubapi.NativeNotFound()
 	}
@@ -74,7 +74,7 @@ func (s *Service) recheckProjectRecordMutation(ctx context.Context, scope hubsco
 			}
 			scope.Credential.HostedRole = hubapi.LesserHostedRole(scope.Credential.HostedRole, membership.Role.Slug)
 		}
-		return s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error { return s.authorizeAccessScope(ctx, r, scope, true) })
+		return s.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error { return s.AuthorizeAccessScope(ctx, r, scope, true) })
 	}
 	tx, err := s.beginProjectRecordAuthority(ctx, scope)
 	if err != nil {
@@ -93,8 +93,8 @@ func (s *Service) readAuthorizedProjectRecord(ctx context.Context, scope hubscop
 		return authorizedProjectRecord{}, hubapi.NativeNotFound()
 	}
 	var result authorizedProjectRecord
-	err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, write); err != nil {
+	err := s.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, write); err != nil {
 			return err
 		}
 		var err error
@@ -136,20 +136,20 @@ func readProject[T any](ctx context.Context, repository tenantstore.Repository, 
 	return result, hubapi.ProjectRecordError(err)
 }
 
-func (s *Service) readProjectMetadata(ctx context.Context, scope hubscope.NativeScope) (projectstore.Metadata, error) {
+func (s *Service) ReadProjectMetadata(ctx context.Context, scope hubscope.NativeScope) (projectstore.Metadata, error) {
 	return readProject(ctx, s.config.TenantRepository, scope, tenantstore.Reader.ProjectMetadata)
 }
 
-func (s *Service) readProjectRecord(ctx context.Context, scope hubscope.NativeScope) (projectstore.Record, error) {
+func (s *Service) ReadProjectRecord(ctx context.Context, scope hubscope.NativeScope) (projectstore.Record, error) {
 	return readProject(ctx, s.config.TenantRepository, scope, tenantstore.Reader.ProjectRecord)
 }
 
-func (s *Service) projectRecordWorkflow(ctx context.Context, record projectstore.Record) (string, error) {
+func (s *Service) ProjectRecordWorkflow(ctx context.Context, record projectstore.Record) (string, error) {
 	return s.projectWorkflowMarkdown(ctx, record.Settings)
 }
 
 func (s *Service) projectWorkflowMarkdown(ctx context.Context, v projectstore.Settings) (string, error) {
-	return projectadmin.WorkflowMarkdown(ctx, s.runDetailStore(), v)
+	return projectadmin.WorkflowMarkdown(ctx, s.RunDetailStore(), v)
 }
 
 func (s *Service) projectRecordNative(ctx context.Context, record projectstore.Record, models ...policystore.OrganizationModels) (tracker.NativeProject, error) {
@@ -158,7 +158,7 @@ func (s *Service) projectRecordNative(ctx context.Context, record projectstore.R
 	if record.Page != nil {
 		markdown = record.Page.Body
 	} else {
-		markdown, err = s.projectRecordWorkflow(ctx, record)
+		markdown, err = s.ProjectRecordWorkflow(ctx, record)
 	}
 	if err != nil {
 		return tracker.NativeProject{}, err
@@ -213,7 +213,7 @@ func (s *Service) executeProjectRecordMutation(ctx context.Context, scope hubsco
 	if s.config.AccessRepository == nil {
 		return nil, hubapi.NativeNotFound()
 	}
-	if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
+	if err := s.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return nil, err
 	}
 	hash, err := hubapi.CommandHash(hashInput)
@@ -225,7 +225,7 @@ func (s *Service) executeProjectRecordMutation(ctx context.Context, scope hubsco
 	var receipt eventstore.Receipt
 	var replay bool
 	err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Writer) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
 			return err
 		}
 		var err error
@@ -253,7 +253,7 @@ func (s *Service) executeProjectRecordMutation(ctx context.Context, scope hubsco
 	if err != nil {
 		return nil, hubapi.ProjectRecordError(err)
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	if replay {
 		if receipt.RequestHash != hash {
 			return nil, hubapi.NativeConflict(0)
@@ -289,7 +289,7 @@ func (s *Service) executeProjectRecordMutation(ctx context.Context, scope hubsco
 				return err
 			}
 		}
-		if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
 		}
 		previous, err := w.Receipt(ctx, scope.Credential.ID, options.OperationID, command.IdempotencyKey)
@@ -488,7 +488,7 @@ func (s *Service) planProjectRecordMutation(ctx context.Context, scope hubscope.
 	result := projectIntegrationRecord(current)
 	result.Revision++
 	var err error
-	result.WorkflowMarkdown, err = s.projectRecordWorkflow(ctx, current)
+	result.WorkflowMarkdown, err = s.ProjectRecordWorkflow(ctx, current)
 	return current, result, err
 }
 
@@ -502,19 +502,19 @@ func (s *Service) getProjectRecord(c echo.Context) error {
 	}
 	var err error
 	if !ok || record.Core.OrganizationID != scope.Organization || record.Core.ID != scope.Project {
-		record, err = s.readProjectRecord(c.Request().Context(), scope)
+		record, err = s.ReadProjectRecord(c.Request().Context(), scope)
 		models = nil
 	}
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	project, err := s.projectRecordNative(c.Request().Context(), record, models...)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	templates, err := s.projectReporterTemplates(c.Request().Context(), scope, record.Page)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, struct {
 		tracker.NativeProject

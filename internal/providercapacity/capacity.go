@@ -9,12 +9,15 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
 )
 
 const MaxAge = 2 * time.Minute
 
 var ErrCatalogUnavailable = errors.New("agent provider model catalog unavailable")
+var ErrBackendAbsent = errors.New("selected provider backend is absent from the current runner report")
 
 var token = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$`)
 var alias = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
@@ -67,20 +70,26 @@ func ValidUsageKind(kind string) bool {
 	return slices.Contains([]string{"primary", "secondary", "five_hour", "weekly", "weekly_opus", "weekly_sonnet", "seven_day", "seven_day_opus", "seven_day_sonnet"}, kind)
 }
 
+type LocalBackend struct {
+	Identity string
+	Models   []string
+}
+
 type Report struct {
-	LocalBackendIdentity string        `json:"-"`
-	Billing              string        `json:"billing,omitempty"`
-	UsageWindows         []UsageWindow `json:"usage_windows,omitempty"`
-	Provider             string        `json:"provider"`
-	Backend              string        `json:"backend"`
-	AccountAlias         string        `json:"account_alias"`
-	SharedAccountAlias   string        `json:"shared_account_alias,omitempty"`
-	Models               []string      `json:"models"`
-	ModelDetails         []ModelDetail `json:"model_details,omitempty"`
-	MaxConcurrent        int           `json:"max_concurrent,omitempty"`
-	Availability         string        `json:"availability"`
-	ObservedAt           time.Time     `json:"observed_at"`
-	ResetAt              time.Time     `json:"reset_at,omitzero"`
+	LocalBackends      []LocalBackend `json:"-"`
+	Billing            string         `json:"billing,omitempty"`
+	UsageWindows       []UsageWindow  `json:"usage_windows,omitempty"`
+	Provider           string         `json:"provider"`
+	Backend            string         `json:"backend"`
+	AccountAlias       string         `json:"account_alias"`
+	AccountLabel       string         `json:"account_label,omitempty"`
+	SharedAccountAlias string         `json:"shared_account_alias,omitempty"`
+	Models             []string       `json:"models"`
+	ModelDetails       []ModelDetail  `json:"model_details,omitempty"`
+	MaxConcurrent      int            `json:"max_concurrent,omitempty"`
+	Availability       string         `json:"availability"`
+	ObservedAt         time.Time      `json:"observed_at"`
+	ResetAt            time.Time      `json:"reset_at,omitzero"`
 }
 
 type Reservation struct {
@@ -111,6 +120,9 @@ func Validate(reports []Report) error {
 	for _, r := range reports {
 		if !token.MatchString(r.Provider) || !token.MatchString(r.Backend) || !alias.MatchString(r.AccountAlias) || r.SharedAccountAlias != "" && !alias.MatchString(r.SharedAccountAlias) {
 			return errors.New("provider reports need bounded provider/backend identifiers and opaque account aliases")
+		}
+		if !ValidAccountLabel(r.AccountLabel) {
+			return errors.New("provider account label must be a bounded single-line identifier")
 		}
 		if seen[r.Backend] {
 			return errors.New("each backend must identify exactly one local account")
@@ -231,7 +243,7 @@ func (r Report) State(now time.Time) string {
 }
 
 func (r Report) Supports(requirement Requirement) bool {
-	return r.Backend == requirement.Backend && slices.Contains(r.Models, requirement.Model)
+	return r.Backend != "" && r.Backend == requirement.Backend
 }
 
 func (v View) Summary() string {
@@ -260,6 +272,23 @@ func validateUsageWindows(windows []UsageWindow) error {
 		}
 	}
 	return nil
+}
+
+const maxAccountLabel = 128
+
+func ValidAccountLabel(label string) bool {
+	if label == "" {
+		return true
+	}
+	if strings.TrimSpace(label) != label || len([]rune(label)) > maxAccountLabel {
+		return false
+	}
+	for _, r := range label {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func ValidBilling(billing string) bool {

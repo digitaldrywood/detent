@@ -741,7 +741,7 @@ func TestPostgresRunnerRoutingHTTPWithoutLegacyDatabase(t *testing.T) {
 						}
 					}()
 					counter := &routingReplayRepository{Repository: repository}
-					details := &routingReplayDetails{DetailStore: service.runDetailStore()}
+					details := &routingReplayDetails{DetailStore: service.RunDetailStore()}
 					priorRepository, priorDetails := service.config.TenantRepository, service.config.RunDetails
 					service.config.TenantRepository, service.config.RunDetails = counter, details
 					defer func() { service.config.TenantRepository, service.config.RunDetails = priorRepository, priorDetails }()
@@ -764,7 +764,7 @@ func TestPostgresRunnerRoutingHTTPWithoutLegacyDatabase(t *testing.T) {
 					before := read("runner_000000000000000000000000000000a1")
 					input := runnerRoutingRequest{RoutingChange: runnerauth.RoutingChange{ExpectedRevision: before.Revision, Routing: before.Routing}, IdempotencyKey: "org_revoke_at_store"}
 					input.Scope, input.ProjectIDs, input.ProjectRanks = "organization", nil, nil
-					hook := &routingGrantInterleaveDetails{DetailStore: service.runDetailStore(), afterStore: func(ctx context.Context) error {
+					hook := &routingGrantInterleaveDetails{DetailStore: service.RunDetailStore(), afterStore: func(ctx context.Context) error {
 						_, err := admin.ExecContext(ctx, "UPDATE hosted_project_grants SET manage_runner=false WHERE organization_id='org_first' AND user_id='user_example' AND project_id='project_two'")
 						return err
 					}}
@@ -850,7 +850,7 @@ func TestPostgresRunnerRoutingHTTPWithoutLegacyDatabase(t *testing.T) {
 					t.Fatal(err)
 				}
 				counter := &routingReplayRepository{Repository: repository}
-				objects := &routingReplayDetails{DetailStore: service.runDetailStore()}
+				objects := &routingReplayDetails{DetailStore: service.RunDetailStore()}
 				priorRepository, priorDetails := service.config.TenantRepository, service.config.RunDetails
 				service.config.TenantRepository, service.config.RunDetails = counter, objects
 				defer func() { service.config.TenantRepository, service.config.RunDetails = priorRepository, priorDetails }()

@@ -236,3 +236,85 @@ func (q *Queries) MonthlySpriteResources(ctx context.Context, arg MonthlySpriteR
 	}
 	return items, nil
 }
+
+const spriteCostRevisions = `-- name: SpriteCostRevisions :many
+SELECT s.project_id,s.source_key,s.payload_hash,r.organization_id, r.source_key, r.revision, r.received_at, r.binding_id, r.customer_owned, r.object_key, r.sha256, r.compressed_bytes, r.content_bytes, r.codec, r.format_version, r.kind, r.retention FROM cost_sources s
+JOIN cost_observation_revisions r USING(organization_id,source_key,revision)
+WHERE s.organization_id=$1 AND NOT s.voided
+AND s.bucket='sprite_infrastructure'
+AND s.period_start < $2 AND s.period_end > $3
+AND ($4::boolean OR s.project_id=ANY($5::text[]))
+ORDER BY s.project_id,s.source_key LIMIT 5001
+`
+
+type SpriteCostRevisionsParams struct {
+	OrganizationID tracker.OrganizationID
+	PeriodEnd      string
+	PeriodStart    string
+	AllProjects    bool
+	Projects       []string
+}
+
+type SpriteCostRevisionsRow struct {
+	ProjectID       tracker.ProjectID
+	SourceKey       string
+	PayloadHash     string
+	OrganizationID  tracker.OrganizationID
+	SourceKey_2     string
+	Revision        int64
+	ReceivedAt      string
+	BindingID       string
+	CustomerOwned   bool
+	ObjectKey       string
+	Sha256          string
+	CompressedBytes int64
+	ContentBytes    int64
+	Codec           string
+	FormatVersion   int32
+	Kind            string
+	Retention       string
+}
+
+func (q *Queries) SpriteCostRevisions(ctx context.Context, arg SpriteCostRevisionsParams) ([]SpriteCostRevisionsRow, error) {
+	rows, err := q.db.Query(ctx, spriteCostRevisions,
+		arg.OrganizationID,
+		arg.PeriodEnd,
+		arg.PeriodStart,
+		arg.AllProjects,
+		arg.Projects,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SpriteCostRevisionsRow{}
+	for rows.Next() {
+		var i SpriteCostRevisionsRow
+		if err := rows.Scan(
+			&i.ProjectID,
+			&i.SourceKey,
+			&i.PayloadHash,
+			&i.OrganizationID,
+			&i.SourceKey_2,
+			&i.Revision,
+			&i.ReceivedAt,
+			&i.BindingID,
+			&i.CustomerOwned,
+			&i.ObjectKey,
+			&i.Sha256,
+			&i.CompressedBytes,
+			&i.ContentBytes,
+			&i.Codec,
+			&i.FormatVersion,
+			&i.Kind,
+			&i.Retention,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

@@ -74,7 +74,7 @@ func TestRunnerCapacityRecommendationReadOnly(t *testing.T) {
 		organization := tracker.OrganizationID(org)
 		events[org] = map[string]eventstore.Event{}
 		repository := service.database.postgres
-		content := eventstore.NewContent(service.runDetailStore())
+		content := eventstore.NewContent(service.RunDetailStore())
 		receipt := func(operation, key string) eventstore.Receipt {
 			t.Helper()
 			r, err := content.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: organization, ActorID: "production-import", Operation: operation, CommandKey: key, RequestHash: artifact.Digest([]byte(operation + key)), CreatedAt: now}, []byte(`{}`))
@@ -191,7 +191,7 @@ func TestRunnerCapacityRecommendationReadOnly(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				ref, err := service.runDetailStore().StoreDetail(t.Context(), org, raw)
+				ref, err := service.RunDetailStore().StoreDetail(t.Context(), org, raw)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -233,10 +233,12 @@ func TestRunnerCapacityRecommendationReadOnly(t *testing.T) {
 			for index := range 2 {
 				t.Run(fmt.Sprintf("%s/%d/%d", org, index, pass), func(t *testing.T) {
 					runner := fmt.Sprintf("runner_%d", index)
-					originalObjects := service.config.RunDetails
-					guard := &capacityObjectReadGuard{DetailStore: service.runDetailStore()}
-					service.config.RunDetails = guard
-					defer func() { service.config.RunDetails = originalObjects }()
+					guard := &capacityObjectReadGuard{DetailStore: service.RunDetailStore()}
+					wrapped := cloneServiceWithConfig(t, service, func(cfg *Config) {
+						cfg.RunDetails = guard
+					})
+					wrappedFixture := f
+					wrappedFixture.services = map[string]*Service{org: wrapped}
 					if pass == 0 {
 						t.Run("CPU rate overflow HTTP and MCP", func(t *testing.T) {
 							keys := make([]string, 10)
@@ -257,7 +259,7 @@ func TestRunnerCapacityRecommendationReadOnly(t *testing.T) {
 									t.Errorf("invalid rate became usable evidence: %+v", advice)
 								}
 							}
-							httpRead := f.request(t, org, "/api/v2/organizations/"+org+"/runners/"+runner+"/capacity", "", func(c *cloudassert.Claims) { sharedRouteBrowserClaims(c); c.Method = http.MethodGet })
+							httpRead := wrappedFixture.request(t, org, "/api/v2/organizations/"+org+"/runners/"+runner+"/capacity", "", func(c *cloudassert.Claims) { sharedRouteBrowserClaims(c); c.Method = http.MethodGet })
 							if httpRead.Code != http.StatusOK {
 								t.Errorf("HTTP overflow read status=%d body=%s", httpRead.Code, httpRead.Body.String())
 							}
@@ -271,7 +273,7 @@ func TestRunnerCapacityRecommendationReadOnly(t *testing.T) {
 							if err != nil {
 								t.Fatal(err)
 							}
-							mcp := f.request(t, org, "/api/v2/organizations/"+org+"/mcp", string(raw), sharedRouteBrowserClaims, map[string]string{"Mcp-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": operatortool.GetRunnerCapacity, "X-CSRF-Token": strings.Repeat("b", 64)})
+							mcp := wrappedFixture.request(t, org, "/api/v2/organizations/"+org+"/mcp", string(raw), sharedRouteBrowserClaims, map[string]string{"Mcp-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": operatortool.GetRunnerCapacity, "X-CSRF-Token": strings.Repeat("b", 64)})
 							if mcp.Code != http.StatusOK {
 								t.Errorf("MCP overflow read status=%d body=%s", mcp.Code, mcp.Body.String())
 							}
@@ -296,7 +298,7 @@ func TestRunnerCapacityRecommendationReadOnly(t *testing.T) {
 					path := "/api/v2/organizations/" + org + "/runners/" + runner
 					read := func(suffix string) []byte {
 						t.Helper()
-						response := f.request(t, org, path+suffix, "", func(c *cloudassert.Claims) { sharedRouteBrowserClaims(c); c.Method = http.MethodGet })
+						response := wrappedFixture.request(t, org, path+suffix, "", func(c *cloudassert.Claims) { sharedRouteBrowserClaims(c); c.Method = http.MethodGet })
 						requireNativeStatus(t, response, http.StatusOK)
 						return response.Body.Bytes()
 					}
@@ -331,7 +333,7 @@ func TestRunnerCapacityRecommendationReadOnly(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					mcp := f.request(t, org, "/api/v2/organizations/"+org+"/mcp", string(raw), sharedRouteBrowserClaims, map[string]string{"Mcp-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": operatortool.GetRunnerCapacity, "X-CSRF-Token": strings.Repeat("b", 64)})
+					mcp := wrappedFixture.request(t, org, "/api/v2/organizations/"+org+"/mcp", string(raw), sharedRouteBrowserClaims, map[string]string{"Mcp-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": operatortool.GetRunnerCapacity, "X-CSRF-Token": strings.Repeat("b", 64)})
 					requireNativeStatus(t, mcp, http.StatusOK)
 					var envelope struct {
 						Result struct {
@@ -348,7 +350,7 @@ func TestRunnerCapacityRecommendationReadOnly(t *testing.T) {
 					if !reflect.DeepEqual(before, read("/routing")) {
 						t.Fatal("capacity read changed runner routing")
 					}
-					response := f.request(t, org, path+"/capacity", "", func(c *cloudassert.Claims) {
+					response := wrappedFixture.request(t, org, path+"/capacity", "", func(c *cloudassert.Claims) {
 						sharedRouteBrowserClaims(c)
 						c.Method = http.MethodGet
 						c.Audience = "org_startup"
@@ -359,8 +361,8 @@ func TestRunnerCapacityRecommendationReadOnly(t *testing.T) {
 						c.ProviderOrganization = "provider_" + c.Audience
 					})
 					requireNativeStatus(t, response, http.StatusUnauthorized)
-					requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodGet, path+"/capacity", "", nil), http.StatusUnauthorized)
-					denied := f.request(t, org, path+"/capacity", "", func(c *cloudassert.Claims) { sharedRouteBrowserClaims(c); c.Method = http.MethodGet; c.Role = "viewer" })
+					requireNativeStatus(t, performHubAPIRequest(t, wrapped, http.MethodGet, path+"/capacity", "", nil), http.StatusUnauthorized)
+					denied := wrappedFixture.request(t, org, path+"/capacity", "", func(c *cloudassert.Claims) { sharedRouteBrowserClaims(c); c.Method = http.MethodGet; c.Role = "viewer" })
 					if denied.Code != http.StatusForbidden && denied.Code != http.StatusNotFound {
 						t.Fatalf("viewer capacity status=%d body=%s", denied.Code, denied.Body.String())
 					}
@@ -389,7 +391,7 @@ func TestRunnerCapacityRecommendationReadOnly(t *testing.T) {
 								}
 								unknown := envelope
 								unknown.Result.Data.Data = runnerCapacityRead{}
-								mcp := f.request(t, org, "/api/v2/organizations/"+org+"/mcp", string(raw), sharedRouteBrowserClaims, map[string]string{"Mcp-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": operatortool.GetRunnerCapacity, "X-CSRF-Token": strings.Repeat("b", 64)})
+								mcp := wrappedFixture.request(t, org, "/api/v2/organizations/"+org+"/mcp", string(raw), sharedRouteBrowserClaims, map[string]string{"Mcp-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": operatortool.GetRunnerCapacity, "X-CSRF-Token": strings.Repeat("b", 64)})
 								requireNativeStatus(t, mcp, http.StatusOK)
 								decodeHubResponse(t, mcp, &unknown)
 								advice := unknown.Result.Data.Data.Recommendation
@@ -478,15 +480,15 @@ func TestRunnerCapacityRecommendationReadOnly(t *testing.T) {
 				if _, err := admin.ExecContext(t.Context(), "UPDATE hosted_members SET role='member' WHERE organization_id=$1 AND user_id=$2", org, org+"_owner"); err != nil {
 					t.Fatal(err)
 				}
-				owner := service.config.TenantRepository
 				probe := &capacityReadProbeRepository{Repository: service.database.postgres, after: func() {
 					if _, err := admin.ExecContext(t.Context(), "UPDATE hosted_project_grants SET manage_runner=false WHERE organization_id=$1 AND user_id=$2 AND project_id='project_0'", org, org+"_owner"); err != nil {
 						t.Fatal(err)
 					}
 				}}
-				service.config.TenantRepository = probe
+				wrapped := cloneServiceWithTenantRepository(t, service, probe)
+				wrappedFixture := f
+				wrappedFixture.services = map[string]*Service{org: wrapped}
 				defer func() {
-					service.config.TenantRepository = owner
 					if _, err := admin.ExecContext(t.Context(), "UPDATE hosted_project_grants SET manage_runner=true WHERE organization_id=$1 AND user_id=$2", org, org+"_owner"); err != nil {
 						t.Error(err)
 					}
@@ -497,14 +499,14 @@ func TestRunnerCapacityRecommendationReadOnly(t *testing.T) {
 				claims := func(c *cloudassert.Claims) { sharedRouteBrowserClaims(c); c.Role = "member" }
 				path := "/api/v2/organizations/" + org
 				if protocol == "HTTP" {
-					response := f.request(t, org, path+"/runners/runner_0/capacity", "", func(c *cloudassert.Claims) { claims(c); c.Method = http.MethodGet })
+					response := wrappedFixture.request(t, org, path+"/runners/runner_0/capacity", "", func(c *cloudassert.Claims) { claims(c); c.Method = http.MethodGet })
 					requireNativeStatus(t, response, http.StatusNotFound)
 				} else {
 					raw, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": operatortool.GetRunnerCapacity, "arguments": map[string]any{"runner_id": "runner_0"}, "_meta": json.RawMessage(fleetProtocolMeta)}})
 					if err != nil {
 						t.Fatal(err)
 					}
-					response := f.request(t, org, path+"/mcp", string(raw), claims, map[string]string{"Mcp-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": operatortool.GetRunnerCapacity, "X-CSRF-Token": strings.Repeat("b", 64)})
+					response := wrappedFixture.request(t, org, path+"/mcp", string(raw), claims, map[string]string{"Mcp-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": operatortool.GetRunnerCapacity, "X-CSRF-Token": strings.Repeat("b", 64)})
 					requireNativeStatus(t, response, http.StatusOK)
 					var result struct {
 						Result struct {

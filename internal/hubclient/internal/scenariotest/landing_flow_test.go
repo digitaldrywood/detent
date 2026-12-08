@@ -30,7 +30,7 @@ func TestIncorporationProbesPreserveRequestBudget(t *testing.T) {
 			refused := false
 			checked := map[string]bool{}
 			budgetBody := `{"code":"runner_request_budget"}`
-			transport := incorporationRejectionTransport{t: t, next: executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			transport := incorporationRejectionTransport{t: t, next: ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 				var candidate tracker.LandChangeVersion
 				if err := json.NewDecoder(request.Body).Decode(&candidate); err != nil {
 					return nil, err

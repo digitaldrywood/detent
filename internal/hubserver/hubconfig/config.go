@@ -58,6 +58,9 @@ type Config struct {
 	ConversationWorkerAuthority conversations.ConversationWorkerAuthority
 	NativeRunEvents             hubrecords.NativeRunEventParticipant
 	Clock                       func() time.Time
+	RetryJitter                 func(time.Duration) time.Duration
+	FailureRetryBaseDelay       time.Duration
+	MaxRetryBackoff             time.Duration
 	ArchiveReader               entryauthority.ArchiveReader
 	StaticFS                    fs.FS
 	Content                     entryauthority.ContentHandler

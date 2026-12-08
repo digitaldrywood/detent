@@ -126,7 +126,7 @@ func TestNativeAttemptIdentityMismatchDiagnostics(t *testing.T) {
 					}
 					response := httptest.NewRecorder()
 					c := echo.New().NewContext(httptest.NewRequest(http.MethodGet, "/", nil), response)
-					if err := service.nativeAPIError(c, fmt.Errorf("read attempt: %w", err)); err != nil {
+					if err := service.NativeAPIError(c, fmt.Errorf("read attempt: %w", err)); err != nil {
 						t.Fatal(err)
 					}
 					failure := requireNativeCode(t, response, http.StatusInternalServerError, "native_operation_failed")

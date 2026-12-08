@@ -62,7 +62,7 @@ func TestHostedInvitationExpiryIndependentOfSeat(t *testing.T) {
 					t.Fatalf("response expiry = %q, provider expiry = %v: %v", view.ExpiresAt, issued.ExpiresAt, err)
 				}
 				var stored accessstore.Invitation
-				err = service.accessRead(t.Context(), service.accessOrganization(), func(r tenantstore.Reader) error {
+				err = service.AccessRead(t.Context(), service.accessOrganization(), func(r tenantstore.Reader) error {
 					var err error
 					stored, err = r.AccessInvitation(t.Context(), view.ID)
 					return err
@@ -80,7 +80,7 @@ func TestHostedInvitationExpiryIndependentOfSeat(t *testing.T) {
 					if rows, err := result.RowsAffected(); err != nil || rows != 1 {
 						t.Fatalf("historical invitation expiry rows=%d: %v", rows, err)
 					}
-					if err := service.accessRead(t.Context(), service.accessOrganization(), func(r tenantstore.Reader) error {
+					if err := service.AccessRead(t.Context(), service.accessOrganization(), func(r tenantstore.Reader) error {
 						row, err := r.AccessInvitation(t.Context(), view.ID)
 						if err != nil {
 							return err
@@ -202,7 +202,7 @@ func (failingInviteProvider) Invite(context.Context, string, string, string, str
 func (f *browserHostedFixture) invitationSeats(t *testing.T, email string) int {
 	t.Helper()
 	seats := 0
-	err := f.service.accessRead(t.Context(), f.service.accessOrganization(), func(r tenantstore.Reader) error {
+	err := f.service.AccessRead(t.Context(), f.service.accessOrganization(), func(r tenantstore.Reader) error {
 		reservation, err := r.AccessMemberReservation(t.Context(), email)
 		if errors.Is(err, corestore.ErrNotFound) {
 			return nil
@@ -293,7 +293,7 @@ func TestHostedInvitationIdempotency(t *testing.T) {
 			t.Fatal(err)
 		}
 		var audit accessstore.Audit
-		if err := f.service.accessRead(t.Context(), f.service.accessOrganization(), func(r tenantstore.Reader) error {
+		if err := f.service.AccessRead(t.Context(), f.service.accessOrganization(), func(r tenantstore.Reader) error {
 			var err error
 			audit, err = r.AccessAudit(t.Context(), auditID)
 			return err
@@ -303,7 +303,7 @@ func TestHostedInvitationIdempotency(t *testing.T) {
 		if audit.Mutation == nil || audit.Mutation.Validate(string(f.service.accessOrganization())) != nil {
 			t.Fatalf("audit mutation reference=%+v", audit.Mutation)
 		}
-		raw, err := f.service.runDetailStore().ReadDetail(t.Context(), string(f.service.accessOrganization()), *audit.Mutation)
+		raw, err := f.service.RunDetailStore().ReadDetail(t.Context(), string(f.service.accessOrganization()), *audit.Mutation)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -348,7 +348,7 @@ func TestHostedInvitationFailureKeepsHeldSeat(t *testing.T) {
 			f.api(t, "owner", http.MethodPost, path, map[string]any{"email": "seat@example.test", "role": "member", "idempotency_key": "failed"}, http.StatusServiceUnavailable)
 			f.api(t, "owner", http.MethodPost, path, map[string]any{"email": "seat@example.test", "role": "member", "idempotency_key": "failed"}, http.StatusConflict)
 			var pending eventstore.Receipt
-			err := f.service.accessRead(t.Context(), f.service.accessOrganization(), func(r tenantstore.Reader) error {
+			err := f.service.AccessRead(t.Context(), f.service.accessOrganization(), func(r tenantstore.Reader) error {
 				owner, err := r.AccessMember(t.Context(), "user_browser_owner")
 				if err != nil {
 					return err
@@ -359,7 +359,7 @@ func TestHostedInvitationFailureKeepsHeldSeat(t *testing.T) {
 			if err != nil || !pending.ResponseClaimed || !pending.ResponsePending {
 				t.Fatalf("uncertain invitation receipt=%+v %v", pending, err)
 			}
-			if _, err := eventstore.NewContent(f.service.runDetailStore()).Receipt(t.Context(), pending); !errors.Is(err, mutation.ErrUncertain) {
+			if _, err := eventstore.NewContent(f.service.RunDetailStore()).Receipt(t.Context(), pending); !errors.Is(err, mutation.ErrUncertain) {
 				t.Fatalf("uncertain invitation response=%v", err)
 			}
 			if got := f.invitationSeats(t, "seat@example.test"); got != test.seats {
@@ -462,7 +462,7 @@ func TestHostedInvitationKeyClaim(t *testing.T) {
 			status: http.StatusConflict, code: "idempotency_in_progress", invitations: 0,
 			prepare: func(t *testing.T, f *browserHostedFixture) {
 				var actor string
-				if err := f.service.accessRead(t.Context(), f.service.accessOrganization(), func(r tenantstore.Reader) error {
+				if err := f.service.AccessRead(t.Context(), f.service.accessOrganization(), func(r tenantstore.Reader) error {
 					member, err := r.AccessMember(t.Context(), "user_browser_owner")
 					actor = member.PrincipalID
 					return err
@@ -525,7 +525,7 @@ func TestClaimHostedCommandIsExclusive(t *testing.T) {
 	t.Parallel()
 	f := newBrowserHostedFixture(t, true)
 	var actor string
-	if err := f.service.accessRead(t.Context(), f.service.accessOrganization(), func(r tenantstore.Reader) error {
+	if err := f.service.AccessRead(t.Context(), f.service.accessOrganization(), func(r tenantstore.Reader) error {
 		member, err := r.AccessMember(t.Context(), "user_browser_owner")
 		actor = member.PrincipalID
 		return err
@@ -553,7 +553,7 @@ func TestClaimHostedCommandIsExclusive(t *testing.T) {
 			}
 			recorder := httptest.NewRecorder()
 			c := echo.New().NewContext(httptest.NewRequest(http.MethodPost, "/claim", nil), recorder)
-			if err := f.service.nativeAPIError(c, err); err != nil {
+			if err := f.service.NativeAPIError(c, err); err != nil {
 				t.Error(err)
 			}
 			codes <- recorder.Code

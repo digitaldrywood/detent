@@ -313,7 +313,7 @@ func TestPostgresOperatorItemReferencesUseCurrentAccessWithoutLegacyDatabase(t *
 		identity := hubscope.OperatorIdentity(credential, string(org))
 		ctx := operatortool.WithConnection(t.Context(), operatortool.Connection{Identity: identity, Resolve: func(context.Context) (operatortool.Authority, error) {
 			return operatortool.Authority{Identity: identity, Check: func(ctx context.Context, req operatortool.Requirement) error {
-				return repository.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error { return service.authorizeAccessScope(ctx, r, scope, false) })
+				return repository.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error { return service.AuthorizeAccessScope(ctx, r, scope, false) })
 			}}, nil
 		}})
 		for _, tool := range []string{operatortool.WorkItem, operatortool.WorkExport} {

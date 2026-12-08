@@ -157,9 +157,12 @@ func (s AttachmentHTTP) CloudAttachmentExists(c echo.Context) error {
 	var references []bool
 	err := s.deps.ReadTenant(ctx, tracker.OrganizationID(claims.Audience), func(r tenantstore.Reader) error {
 		var err error
-		if input.Keys != nil {
+		switch {
+		case input.Keys != nil:
 			references, err = r.ReferencedAttachmentObjects(ctx, input.Keys)
-		} else {
+		case input.IDs != nil:
+			references, err = r.AttachmentObjectsExist(ctx, input.IDs)
+		default:
 			exists, err = r.AttachmentObjectExists(ctx, input.ID, input.Key)
 		}
 		return err
@@ -167,7 +170,7 @@ func (s AttachmentHTTP) CloudAttachmentExists(c echo.Context) error {
 	if err != nil {
 		return s.deps.APIError(c, err)
 	}
-	if input.Keys != nil {
+	if input.Keys != nil || input.IDs != nil {
 		return c.JSON(http.StatusOK, references)
 	}
 	return c.JSON(http.StatusOK, map[string]bool{"exists": exists})

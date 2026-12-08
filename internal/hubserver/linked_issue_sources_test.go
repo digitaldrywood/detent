@@ -119,7 +119,7 @@ func TestLinkedIssueCreation(t *testing.T) {
 			if test.source != "" {
 				first = issue
 			}
-			project, err := f.service.readProjectRecord(t.Context(), scope)
+			project, err := f.service.ReadProjectRecord(t.Context(), scope)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -388,7 +388,7 @@ func TestLinkedIssueIntakeAtomicAndNativeEdits(t *testing.T) {
 						}
 						source.Set("collaboration_events", map[string]string{"work_item_id": string(item), "type": "issue.edited"}, updates)
 					}
-					input := coreimport.CoreWorkItemImportSource{BundlePath: source.Write(), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Objects: f.service.runDetailStore()}
+					input := coreimport.CoreWorkItemImportSource{BundlePath: source.Write(), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Objects: f.service.RunDetailStore()}
 					if count, err := coreimport.ImportCoreWorkItems(t.Context(), f.service.database.postgres, input); err != nil || count != 2 {
 						t.Fatalf("historical ownership import count=%d error=%v", count, err)
 					}

@@ -81,7 +81,7 @@ func withValidationProcessOwner(ctx context.Context, sessions SessionStore, proj
 	})
 }
 
-func (p *hostValidationProcess) reserveScratch(ctx context.Context) error {
+func (p *hostValidationProcess) ReserveScratch(ctx context.Context) error {
 	if p.root == "" || p.scratch == "" {
 		return nil
 	}
@@ -183,6 +183,25 @@ func inspectedWorkerProcess(identity procgroup.Identity) (store.WorkerProcessIde
 	return store.WorkerProcessIdentity{PID: identity.PID, GroupID: identity.GroupID, StartedAt: identity.StartedAt, StartKey: key}, nil
 }
 
+type providerLaunchOwnershipError struct {
+	err error
+}
+
+func (e *providerLaunchOwnershipError) Error() string {
+	return e.err.Error()
+}
+
+func (e *providerLaunchOwnershipError) Unwrap() error {
+	return e.err
+}
+
+func wrapProviderLaunchOwnershipError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &providerLaunchOwnershipError{err: err}
+}
+
 func (p AgentProcessRequest) OwnProviderLaunch(ctx context.Context) (context.Context, func(error) error) {
 	if workspace.AttemptWorkspaceFromContext(ctx).Key() == "" {
 		return ctx, func(err error) error { return err }
@@ -196,18 +215,18 @@ func (p AgentProcessRequest) OwnProviderLaunch(ctx context.Context) (context.Con
 	var startErr error
 	launchCtx := procgroup.WithStartAcknowledgement(ctx, func(identity procgroup.Identity) error {
 		if owner == nil || session != nil {
-			return ErrExecutionAuthorityUnavailable
+			return wrapProviderLaunchOwnershipError(ErrExecutionAuthorityUnavailable)
 		}
 		var err error
 		session, err = owner(ctx, workspace.Info{Path: root}, workspace.Issue{}, p.TempDir)
 		if err != nil {
-			return err
+			return wrapProviderLaunchOwnershipError(err)
 		}
 		if session == nil {
-			return ErrExecutionAuthorityUnavailable
+			return wrapProviderLaunchOwnershipError(ErrExecutionAuthorityUnavailable)
 		}
 		startErr = session.Started(ctx, identity)
-		return startErr
+		return wrapProviderLaunchOwnershipError(startErr)
 	})
 	return launchCtx, func(err error) error {
 		if session == nil {
@@ -219,7 +238,7 @@ func (p AgentProcessRequest) OwnProviderLaunch(ctx context.Context) (context.Con
 		if startErr != nil {
 			cleanupErr = procgroup.StartRollbackCleanup(err)
 		}
-		return errors.Join(err, session.Finished(cleanup, gate.CommandResult{ExitCode: 0}, cleanupErr))
+		return errors.Join(err, wrapProviderLaunchOwnershipError(session.Finished(cleanup, gate.CommandResult{ExitCode: 0}, cleanupErr)))
 	}
 }
 

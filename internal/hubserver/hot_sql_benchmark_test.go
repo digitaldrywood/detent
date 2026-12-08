@@ -44,12 +44,12 @@ func BenchmarkNativeIssueProjection(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				got, version, err := service.readWorkItemRecord(ctx, scope, string(row.NativeID))
+				got, version, err := service.ReadWorkItemRecord(ctx, scope, string(row.NativeID))
 				if err != nil || got.NativeID != row.NativeID {
 					b.Fatalf("read projection: item=%s error=%v", got.NativeID, err)
 				}
 				if hydrate {
-					value, err := service.hydrateCanonicalWorkItemRecord(ctx, got, version)
+					value, err := service.HydrateCanonicalWorkItemRecord(ctx, got, version)
 					if err != nil || value.WorkItemID != row.NativeID {
 						b.Fatalf("read projection: item=%s error=%v", value.WorkItemID, err)
 					}

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/hubserver/analytics"
 	"github.com/digitaldrywood/detent/internal/hubserver/coreimport"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -165,7 +166,7 @@ func readHistoricalLandingReport(t *testing.T, h *hubfixture.Hosted, owner hubfi
 	hubfixture.RequireStatus(t, response, http.StatusOK)
 	var reply hubfixture.MCPReply
 	hubfixture.Decode(t, response, &reply)
-	var report reports.NativeAnalyticsReport
+	var report analytics.NativeAnalyticsReport
 	if err := json.Unmarshal(hubfixture.MCPData(t, reply, false), &report); err != nil {
 		t.Fatal(err)
 	}

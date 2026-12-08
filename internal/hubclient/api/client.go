@@ -45,6 +45,13 @@ func (e *responseSizeError) Unwrap() error {
 	return ErrUnavailable
 }
 
+type SessionTimings struct {
+	FlushInterval  time.Duration
+	ReportBackoff  time.Duration
+	PollWait       time.Duration
+	MaxQueuedBytes int
+}
+
 type Config struct {
 	Enrollment        *RunnerState
 	ArtifactSettings  func() (string, int64)
@@ -219,6 +226,13 @@ func New(config Config) (*Client, error) {
 		client.httpClient = &transport
 	}
 	return client, nil
+}
+
+func (c *Client) IsolationTier() string {
+	if c == nil || c.runner == nil {
+		return ""
+	}
+	return c.runner.IsolationTier()
 }
 
 func (c *Client) request(ctx context.Context, method string, path string, input any, output any) error {

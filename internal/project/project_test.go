@@ -18,15 +18,13 @@ import (
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	configwatcher "github.com/digitaldrywood/detent/internal/config/watcher"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/coordination"
 	"github.com/digitaldrywood/detent/internal/hub"
 
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/project"
-	"github.com/digitaldrywood/detent/internal/scheduleowner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/selector"
-
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/testutil/projectfixture"
 )
 
@@ -127,32 +125,6 @@ func TestNewBuildsProjectLifecycleDependencies(t *testing.T) {
 		}
 	case <-time.After(projectTestWaitTimeout):
 		t.Fatal("timed out waiting for orchestrator dependencies")
-	}
-}
-
-func TestProjectWithDisabledSchedulersDoesNotAcquireOwnership(t *testing.T) {
-	t.Parallel()
-
-	workflowCfg := workflowConfig(workflowconfig.TrackerHubNative)
-	configureTestScheduleOwnership(&workflowCfg)
-	coordinationStore := &projectCoordinationStore{}
-	got, err := projectfixture.New(project.Config{
-		Project:  globalconfig.Project{ID: "detent", Workdir: "/workspace/detent"},
-		Workflow: workflowconfig.Workflow{Config: workflowCfg},
-	}, project.Dependencies{
-		Runner: orchestrator.FakeRunner{}, ScheduleStore: coordinationStore,
-	})
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
-	if err := got.Start(t.Context()); err != nil {
-		t.Fatalf("Start() error = %v", err)
-	}
-	if err := got.Stop(t.Context()); err != nil {
-		t.Fatalf("Stop() error = %v", err)
-	}
-	if got := coordinationStore.Calls(); got != 0 {
-		t.Fatalf("coordination calls = %d, want 0", got)
 	}
 }
 
@@ -1202,47 +1174,6 @@ func workflowConfig(kind string) workflowconfig.Config {
 	return cfg
 }
 
-func configureTestScheduleOwnership(cfg *workflowconfig.Config) {
-	cfg.ScheduleOwnership = scheduleowner.Config{
-		Enabled: true, Backend: scheduleowner.BackendGitHubRef, Key: "example/detent",
-		Repository: "example/coordination", Branch: scheduleowner.DefaultBranch,
-		LeaseSeconds: scheduleowner.DefaultLeaseSeconds, HeartbeatSeconds: scheduleowner.DefaultHeartbeatSeconds,
-		RetrySeconds: scheduleowner.DefaultRetrySeconds, MaxClockSkewSeconds: scheduleowner.DefaultMaxClockSkewSeconds,
-	}
-}
-
-type projectCoordinationStore struct {
-	mu      sync.Mutex
-	calls   int
-	record  coordination.Record
-	version int
-}
-
-func (s *projectCoordinationStore) Get(context.Context, string) (coordination.Record, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.calls++
-	return s.record, s.record.Version != "", nil
-}
-
-func (s *projectCoordinationStore) CompareAndSwap(_ context.Context, _ string, expected string, value []byte) (coordination.Record, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.calls++
-	if s.record.Version != expected {
-		return coordination.Record{}, false, nil
-	}
-	s.version++
-	s.record = coordination.Record{Value: append([]byte(nil), value...), Version: fmt.Sprintf("v%d", s.version), ModifiedAt: time.Now().UTC()}
-	return s.record, true, nil
-}
-
-func (s *projectCoordinationStore) Calls() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.calls
-}
-
 type blockingRunner struct{}
 
 type releaseBlockingRunner struct {
@@ -1445,78 +1376,55 @@ func waitForWorkflowWatcher(t *testing.T, ready <-chan struct{}) {
 func waitForProjectLog(t *testing.T, logs *lockedBuffer, want string) {
 	t.Helper()
 
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.After(projectTestWaitTimeout)
-
-	for {
-		if strings.Contains(logs.String(), want) {
-			return
+	ctx, cancel := context.WithTimeout(t.Context(), projectTestWaitTimeout)
+	defer cancel()
+	testenv.WaitUntil(t, ctx, func() error {
+		got := logs.String()
+		if !strings.Contains(got, want) {
+			return fmt.Errorf("waiting for project log %q; logs = %q", want, got)
 		}
-		select {
-		case <-ticker.C:
-		case <-deadline:
-			t.Fatalf("timed out waiting for project log %q; logs = %q", want, logs.String())
-		}
-	}
+		return nil
+	})
 }
 
 func waitForWorkflowReloadError(t *testing.T, got *project.Project) {
 	t.Helper()
 
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.After(projectTestWaitTimeout)
-
-	for {
+	ctx, cancel := context.WithTimeout(t.Context(), projectTestWaitTimeout)
+	defer cancel()
+	testenv.WaitUntil(t, ctx, func() error {
 		status := got.WorkflowSourceStatus()
-		if status.LastReloadError != "" && !status.ReloadFailedAt.IsZero() {
-			return
+		if status.LastReloadError == "" || status.ReloadFailedAt.IsZero() {
+			return fmt.Errorf("waiting for workflow reload failure; status = %#v", status)
 		}
-		select {
-		case <-ticker.C:
-		case <-deadline:
-			t.Fatalf("timed out waiting for workflow reload failure; status = %#v", got.WorkflowSourceStatus())
-		}
-	}
+		return nil
+	})
 }
 
 func waitForWorkflowWatcherArmed(t *testing.T, got *project.Project) {
 	t.Helper()
 
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.After(projectTestWaitTimeout)
-
-	for {
-		if got.WorkflowSourceStatus().WatcherArmed {
-			return
+	ctx, cancel := context.WithTimeout(t.Context(), projectTestWaitTimeout)
+	defer cancel()
+	testenv.WaitUntil(t, ctx, func() error {
+		if !got.WorkflowSourceStatus().WatcherArmed {
+			return errors.New("waiting for workflow watcher to become armed")
 		}
-		select {
-		case <-ticker.C:
-		case <-deadline:
-			t.Fatal("timed out waiting for workflow watcher to become armed")
-		}
-	}
+		return nil
+	})
 }
 
 func waitForWorkflowPrompt(t *testing.T, got *project.Project, want string) {
 	t.Helper()
 
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.After(projectTestWaitTimeout)
-
-	for {
-		if got.Workflow().Prompt == want {
-			return
+	ctx, cancel := context.WithTimeout(t.Context(), projectTestWaitTimeout)
+	defer cancel()
+	testenv.WaitUntil(t, ctx, func() error {
+		if prompt := got.Workflow().Prompt; prompt != want {
+			return fmt.Errorf("waiting for workflow prompt %q, got %q", want, prompt)
 		}
-		select {
-		case <-ticker.C:
-		case <-deadline:
-			t.Fatalf("timed out waiting for workflow prompt %q, got %q", want, got.Workflow().Prompt)
-		}
-	}
+		return nil
+	})
 }
 
 func writeProjectGateWorkflow(t *testing.T, path string, intervalMS int, issueID string, prompt string) {

@@ -45,7 +45,7 @@ func (s *Service) loadBatchState(ctx context.Context, scope hubscope.NativeScope
 	}
 	var row projectstore.IntakeBatch
 	err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.deps.Auth.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		var err error
@@ -59,7 +59,7 @@ func (s *Service) loadBatchState(ctx context.Context, scope hubscope.NativeScope
 	if err != nil {
 		return nil, err
 	}
-	raw, err := eventstore.NewContent(s.deps.Details()).Receipt(ctx, row.Payload)
+	raw, err := eventstore.NewContent(s.deps.WorkItems.RunDetailStore()).Receipt(ctx, row.Payload)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +84,7 @@ func (s *Service) prepareBatchRecord(ctx context.Context, scope hubscope.NativeS
 	if err != nil {
 		return projectstore.IntakeBatch{}, err
 	}
-	payload, err := eventstore.NewContent(s.deps.Details()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, raw)
+	payload, err := eventstore.NewContent(s.deps.WorkItems.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, raw)
 	return projectstore.IntakeBatch{ProjectID: scope.Project, ID: batch.ID, Revision: batch.Revision, Status: batch.Status, HubOwned: batch.HubOwned, Payload: payload}, err
 }
 
@@ -96,7 +96,7 @@ func (s *Service) saveBatchRecord(ctx context.Context, scope hubscope.NativeScop
 		return err
 	}
 	return s.deps.Repository.WriteTenant(ctx, scope.Organization, corestore.Background, func(w tenantstore.Writer) error {
-		if err := s.deps.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
+		if err := s.deps.Auth.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
 		}
 		intakeBatchWriter, ok := w.(projectstore.IntakeBatchWriter)
@@ -108,7 +108,7 @@ func (s *Service) saveBatchRecord(ctx context.Context, scope hubscope.NativeScop
 }
 
 func (s *Service) CommandBatchRecord(ctx context.Context, scope hubscope.NativeScope, operation string, request tracker.GitHubBatchCommand) (json.RawMessage, error) {
-	if err := s.deps.RecheckMutation(ctx, scope); err != nil {
+	if err := s.deps.Auth.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return nil, err
 	}
 	if err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
@@ -121,10 +121,10 @@ func (s *Service) CommandBatchRecord(ctx context.Context, scope hubscope.NativeS
 	if err != nil {
 		return nil, err
 	}
-	if raw, found, err := s.deps.ReadReceipt(ctx, scope, operation, request.IdempotencyKey, hash); found || err != nil {
+	if raw, found, err := s.deps.Auth.AuthorizedChangeRecordReceipt(ctx, scope, operation, request.IdempotencyKey, hash); found || err != nil {
 		return raw, err
 	}
-	project, err := s.deps.ReadProjectRecord(ctx, scope)
+	project, err := s.deps.Projects.ReadProjectRecord(ctx, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -300,11 +300,11 @@ func (s *Service) CommandBatchRecord(ctx context.Context, scope hubscope.NativeS
 	if err != nil {
 		return nil, err
 	}
-	return s.deps.Mutate(ctx, scope, operation, request.Mutation, request, projectBatchView(project.States, batch), func(w tenantstore.Writer) error {
+	return s.deps.Auth.TenantReceiptMutation(ctx, scope, operation, request.Mutation, request, projectBatchView(project.States, batch), func(w tenantstore.Writer) error {
 		if err := s.batchRequestAuthority(ctx, w, scope, scope.GitHubIntakeRevision.RequireAdminKey); err != nil {
 			return err
 		}
-		if err := s.deps.RequireFeature(ctx, w, "github_integration", s.deps.Now()); err != nil {
+		if err := s.deps.Plans.RequireFeature(ctx, w, "github_integration", s.deps.Now()); err != nil {
 			return err
 		}
 		version, err := w.ProjectVersion(ctx, scope.Project)
@@ -379,17 +379,17 @@ func (s *Service) ImportSnapshotRecord(ctx context.Context, scope hubscope.Nativ
 	if err != nil || !strings.EqualFold(repository, scope.IntegrationRepository) || number != preview.Number || snapshot.URL != canonical {
 		return tracker.NativeIssue{}, hubapi.NativePublicInvalid("GitHub source does not match its repository")
 	}
-	scope.ScheduledRepair = s.deps.ObserveScheduledRepair(ctx, scope, snapshot)
+	scope.ScheduledRepair = s.deps.WorkItems.ObserveImportedScheduledRepair(ctx, scope, snapshot)
 	if verified := scope.ScheduledRepair; verified != nil && verified.ImportReason == "" && verified.PolicyID != "" {
 		if err := hubrecords.ValidateNativeContent(snapshot.Title, snapshot.Body, nil, nil, nil); err != nil {
 			return tracker.NativeIssue{}, err
 		}
-		if err := s.deps.ValidateImportProvenance(&snapshot.Provenance); err != nil {
+		if err := ValidateImportProvenance(&snapshot.Provenance); err != nil {
 			return tracker.NativeIssue{}, err
 		}
 		seen := make(map[string]bool, len(snapshot.Comments))
 		for _, comment := range snapshot.Comments {
-			if err := s.deps.ValidateImportProvenance(&comment.Provenance); err != nil {
+			if err := ValidateImportProvenance(&comment.Provenance); err != nil {
 				return tracker.NativeIssue{}, err
 			}
 			if len(comment.Body) > 64<<10 || seen[comment.Provenance.ExternalID] {
@@ -399,7 +399,7 @@ func (s *Service) ImportSnapshotRecord(ctx context.Context, scope hubscope.Nativ
 		}
 	}
 	request := tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: key}, GitHubIssueURL: canonical, State: state, Labels: labels}
-	raw, err := s.deps.CreateNativeIssue(ctx, scope, request)
+	raw, err := s.deps.WorkItems.CreateNativeIssueCommand(ctx, scope, request)
 	if err != nil {
 		return tracker.NativeIssue{}, err
 	}
@@ -410,7 +410,7 @@ func (s *Service) ImportSnapshotRecord(ctx context.Context, scope hubscope.Nativ
 	if issue.PublicationReused && (issue.LinkedSource == nil || issue.LinkedSource.URL != canonical) {
 		return issue, nil
 	}
-	raw, err = s.deps.ApplyLinkedIssue(ctx, scope, issue.WorkItemID, "github.snapshot", tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: key + ":snapshot"}, Snapshot: snapshot})
+	raw, err = s.deps.WorkItems.ApplyLinkedIssueRecord(ctx, scope, issue.WorkItemID, "github.snapshot", tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: key + ":snapshot"}, Snapshot: snapshot})
 	if err != nil {
 		return issue, err
 	}
@@ -508,7 +508,7 @@ func (s *Service) AdvanceBatchRecord(ctx context.Context, scope hubscope.NativeS
 	if s.deps.ImportBackend == nil {
 		return hubapi.NativePublicInvalid("GitHub import transport is unavailable")
 	}
-	project, err := s.deps.ReadProjectRecord(ctx, scope)
+	project, err := s.deps.Projects.ReadProjectRecord(ctx, scope)
 	if err != nil {
 		return err
 	}
@@ -637,12 +637,12 @@ func (s *Service) prepareBatchItem(ctx context.Context, scope hubscope.NativeSco
 		}
 		if item.WorkItemID == "" {
 			if preview.Snapshot != nil {
-				scope.ScheduledRepair = s.deps.ObserveScheduledRepair(ctx, scope, *preview.Snapshot)
-				if err := s.deps.ValidateLinkedSnapshot(*preview.Snapshot); err != nil {
+				scope.ScheduledRepair = s.deps.WorkItems.ObserveImportedScheduledRepair(ctx, scope, *preview.Snapshot)
+				if err := ValidateLinkedIssueSnapshot(*preview.Snapshot); err != nil {
 					return nil, false, err
 				}
 			}
-			raw, err := s.deps.CreateNativeIssue(ctx, scope, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: batch.ID + ":" + preview.ID}, GitHubIssueURL: preview.URL, State: destination, Labels: labels})
+			raw, err := s.deps.WorkItems.CreateNativeIssueCommand(ctx, scope, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: batch.ID + ":" + preview.ID}, GitHubIssueURL: preview.URL, State: destination, Labels: labels})
 			if err != nil {
 				return nil, false, err
 			}
@@ -653,11 +653,11 @@ func (s *Service) prepareBatchItem(ctx context.Context, scope hubscope.NativeSco
 			item.WorkItemID = issue.WorkItemID
 		}
 	}
-	row, version, err := s.deps.ReadWorkItem(ctx, scope, string(item.WorkItemID))
+	row, version, err := s.deps.WorkItems.ReadWorkItemRecord(ctx, scope, string(item.WorkItemID))
 	if err != nil {
 		return nil, false, err
 	}
-	issue, err := s.deps.HydrateWorkItem(ctx, row, version)
+	issue, err := s.deps.WorkItems.HydrateWorkItemRecord(ctx, row, version)
 	if err != nil {
 		return nil, false, err
 	}
@@ -669,7 +669,7 @@ func (s *Service) prepareBatchItem(ctx context.Context, scope hubscope.NativeSco
 		return nil, false, nil
 	}
 	transition := func(current tracker.NativeIssue) error {
-		_, err := s.deps.TransitionNativeIssue(ctx, scope, string(current.WorkItemID), tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("%s:lane:%d:%d", batch.ID, item.Number, batch.Revision)}, ExpectedRevision: current.Revision, State: destination, Reason: "user_requested"})
+		_, err := s.deps.WorkItems.TransitionNativeIssueTenant(ctx, scope, string(current.WorkItemID), tracker.Transition{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("%s:lane:%d:%d", batch.ID, item.Number, batch.Revision)}, ExpectedRevision: current.Revision, State: destination, Reason: "user_requested"})
 		return err
 	}
 	if issue.State != destination {
@@ -702,8 +702,8 @@ func (s *Service) completeBatchSnapshot(ctx context.Context, scope hubscope.Nati
 	if snapshot.Provenance.Provider != "github" || snapshot.Provenance.ExternalID != preview.ID {
 		return hubapi.NativePublicInvalid("Snapshot stable source identity does not match preview")
 	}
-	scope.ScheduledRepair = s.deps.ObserveScheduledRepair(ctx, scope, snapshot)
-	_, err := s.deps.ApplyLinkedIssue(ctx, scope, item.WorkItemID, "github.snapshot", tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: batch.ID + ":" + preview.ID + ":snapshot"}, Snapshot: snapshot})
+	scope.ScheduledRepair = s.deps.WorkItems.ObserveImportedScheduledRepair(ctx, scope, snapshot)
+	_, err := s.deps.WorkItems.ApplyLinkedIssueRecord(ctx, scope, item.WorkItemID, "github.snapshot", tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: batch.ID + ":" + preview.ID + ":snapshot"}, Snapshot: snapshot})
 	if err != nil {
 		return err
 	}
@@ -715,7 +715,7 @@ func (s *Service) existingBatchItem(ctx context.Context, scope hubscope.NativeSc
 	var id tracker.NativeWorkItemID
 	owned := false
 	err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-		if err := s.deps.AuthorizeAccessScope(ctx, reader, scope, true); err != nil {
+		if err := s.deps.Auth.AuthorizeAccessScope(ctx, reader, scope, true); err != nil {
 			return err
 		}
 		find := func() error {
@@ -746,7 +746,7 @@ func (s *Service) existingBatchItem(ctx context.Context, scope hubscope.NativeSc
 		if err := find(); err != nil {
 			return err
 		}
-		operation := s.deps.NativeIssueCreationOp(scope)
+		operation := nativeIssueCreationOperation(scope)
 		_, err := reader.Receipt(ctx, scope.Credential.ID, operation, batch.ID+":"+preview.ID)
 		if errors.Is(err, corestore.ErrNotFound) {
 			return nil
@@ -758,13 +758,13 @@ func (s *Service) existingBatchItem(ctx context.Context, scope hubscope.NativeSc
 }
 
 func (s *Service) batchRecordLimit(ctx context.Context, scope hubscope.NativeScope) (int, error) {
-	if !s.deps.HasPlans() {
+	if !s.deps.Plans.HasPlans() {
 		return 1000, nil
 	}
 	var entitlement hostedplans.HostedEntitlement
 	err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		var err error
-		entitlement, err = s.deps.Entitlement(ctx, r, s.deps.Now())
+		entitlement, err = s.deps.Plans.HostedEntitlement(ctx, r, s.deps.Now())
 		return err
 	})
 	if err != nil {
@@ -783,7 +783,7 @@ func (s *Service) closeBatchSources(ctx context.Context, scope hubscope.NativeSc
 	}
 	var organizationSlug string
 	if err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-		if err := s.deps.AuthorizeAccessScope(ctx, reader, scope, true); err != nil {
+		if err := s.deps.Auth.AuthorizeAccessScope(ctx, reader, scope, true); err != nil {
 			return err
 		}
 		organization, err := reader.AccessOrganization(ctx)
@@ -807,7 +807,7 @@ func (s *Service) closeBatchSources(ctx context.Context, scope hubscope.NativeSc
 		if preview.Closed {
 			continue
 		}
-		row, _, err := s.deps.ReadWorkItem(ctx, scope, string(item.WorkItemID))
+		row, _, err := s.deps.WorkItems.ReadWorkItemRecord(ctx, scope, string(item.WorkItemID))
 		if err != nil {
 			return nil, err
 		}
@@ -816,7 +816,7 @@ func (s *Service) closeBatchSources(ctx context.Context, scope hubscope.NativeSc
 		if err != nil {
 			return nil, err
 		}
-		payload, err := eventstore.NewContent(s.deps.Details()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, desired)
+		payload, err := eventstore.NewContent(s.deps.WorkItems.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization}, desired)
 		if err != nil {
 			return nil, err
 		}
@@ -831,11 +831,11 @@ func (s *Service) closeBatchSources(ctx context.Context, scope hubscope.NativeSc
 	if err != nil {
 		return nil, err
 	}
-	return s.deps.Mutate(ctx, scope, operation, request.Mutation, request, projectBatchView(project.States, batch), func(writer tenantstore.Writer) error {
+	return s.deps.Auth.TenantReceiptMutation(ctx, scope, operation, request.Mutation, request, projectBatchView(project.States, batch), func(writer tenantstore.Writer) error {
 		if err := s.batchRequestAuthority(ctx, writer, scope, scope.GitHubIntakeRevision.RequireAdminKey); err != nil {
 			return err
 		}
-		if err := s.deps.RequireFeature(ctx, writer, "github_integration", s.deps.Now()); err != nil {
+		if err := s.deps.Plans.RequireFeature(ctx, writer, "github_integration", s.deps.Now()); err != nil {
 			return err
 		}
 		version, err := writer.ProjectVersion(ctx, scope.Project)

@@ -6,6 +6,15 @@ AND s.period_start < sqlc.arg(period_end) AND s.period_end > sqlc.arg(period_sta
 AND (sqlc.arg(all_projects)::boolean OR s.project_id=ANY(sqlc.arg(projects)::text[]))
 ORDER BY s.project_id,s.source_key LIMIT 5001;
 
+-- name: SpriteCostRevisions :many
+SELECT s.project_id,s.source_key,s.payload_hash,r.* FROM cost_sources s
+JOIN cost_observation_revisions r USING(organization_id,source_key,revision)
+WHERE s.organization_id=sqlc.arg(organization_id) AND NOT s.voided
+AND s.bucket='sprite_infrastructure'
+AND s.period_start < sqlc.arg(period_end) AND s.period_end > sqlc.arg(period_start)
+AND (sqlc.arg(all_projects)::boolean OR s.project_id=ANY(sqlc.arg(projects)::text[]))
+ORDER BY s.project_id,s.source_key LIMIT 5001;
+
 -- name: MonthlyConversationUsage :many
 SELECT * FROM conversation_usage WHERE organization_id=sqlc.arg(organization_id)
 AND occurred_at>=sqlc.arg(period_start) AND occurred_at<sqlc.arg(period_end)

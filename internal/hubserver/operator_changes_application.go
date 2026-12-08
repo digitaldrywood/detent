@@ -42,7 +42,7 @@ func (a hubChangeApplication) authorized(ctx context.Context, args operatortool.
 		return scope, operatortool.ErrAccessDenied
 	}
 	if args.ItemID != "" {
-		if _, _, err := a.service.readWorkItemRecord(ctx, scope, args.ItemID); err != nil {
+		if _, _, err := a.service.ReadWorkItemRecord(ctx, scope, args.ItemID); err != nil {
 			return scope, operatortool.ErrAccessDenied
 		}
 	}
@@ -62,7 +62,7 @@ func (a hubChangeApplication) result(scope hubscope.NativeScope, args operatorto
 }
 
 func (a hubChangeApplication) ReadChange(ctx context.Context, name string, args operatortool.ChangeArguments) (value operatortool.ChangeResult, resultErr error) {
-	ctx = a.service.contentContext(ctx)
+	ctx = a.service.ContentContext(ctx)
 	defer func() {
 		if resultErr != nil {
 			if archive := hubapi.NativeArchiveReadError(resultErr); archive != nil {
@@ -175,7 +175,7 @@ func changeLimit(args operatortool.ChangeArguments) int {
 }
 
 func (a hubChangeApplication) MutateChange(ctx context.Context, name string, args operatortool.ChangeArguments) (operatortool.ChangeResult, error) {
-	ctx = a.service.contentContext(ctx)
+	ctx = a.service.ContentContext(ctx)
 	if content, ok := ctx.Value(hubcontent.ChangeContentKey{}).(*hubcontent.ChangeContent); ok {
 		ctx = context.WithValue(ctx, hubcontent.ChangeContentKey{}, &hubcontent.ChangeContent{Encoder: content.Encoder, Call: content.Call, Store: content.Store, Register: content.Register, ReadOrganization: content.ReadOrganization, ReadReference: content.ReadReference, Query: content.Query})
 	}
@@ -259,7 +259,7 @@ func (a hubChangeApplication) MutateChange(ctx context.Context, name string, arg
 			return result, err
 		}
 		result.Version = &version
-		item, _, err := s.readWorkItemRecord(ctx, scope, args.ItemID)
+		item, _, err := s.ReadWorkItemRecord(ctx, scope, args.ItemID)
 		if err != nil {
 			return result, err
 		}
@@ -333,12 +333,12 @@ func (a hubChangeApplication) artifactAccessReceipt(ctx context.Context, scope h
 	if err != nil {
 		return nil, err
 	}
-	receipt, err := eventstore.NewContent(s.runDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization, ActorID: scope.Credential.ID, Operation: operation, CommandKey: args.RequestID, RequestHash: hash, CreatedAt: s.config.Clock()}, raw)
+	receipt, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization, ActorID: scope.Credential.ID, Operation: operation, CommandKey: args.RequestID, RequestHash: hash, CreatedAt: s.config.Clock()}, raw)
 	if err != nil {
 		return nil, err
 	}
 	err = s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := s.authorizeAccessScope(ctx, w, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, w, scope, false); err != nil {
 			return err
 		}
 		item, err := w.WorkItem(ctx, scope.Project, tracker.NativeWorkItemID(args.ItemID))

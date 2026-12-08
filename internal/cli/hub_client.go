@@ -128,7 +128,13 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 	var providerReports func() ([]providercapacity.Report, error)
 	account := firstNonBlankString(cfg.InstanceName, cfg.Global.Identity.Name, machineID)
 	if clientConfig.ProviderCapacityFile != "" || clientConfig.IdentityFile != "" {
-		providerReports = runnerProviderReports(ctx, projects.providerConfiguration, account, time.Now, runnerProviderModels, runnerProviderBilling, usage)
+		probes := providerReportProbes{models: runnerProviderModels}
+		if usage != nil {
+			probes.refreshCapacity = runnerProviderCapacityRefresh
+		} else {
+			probes.account = runnerProviderAccountInfo
+		}
+		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, time.Now, probes, usage)
 	} else if len(nativeProjects) > 0 && len(checkouts) > 0 {
 		providerReports = runnerProviderReports(ctx, projects.providerConfiguration, account, time.Now, runnerProviderModels, nil)
 	}

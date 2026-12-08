@@ -27,11 +27,11 @@ func (s *Service) getNativeVersion(c echo.Context) error {
 
 	revision, err := strconv.ParseInt(c.Param("revision"), 10, 64)
 	if err != nil || revision <= 0 {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Revision must be a positive decimal integer"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Revision must be a positive decimal integer"))
 	}
 	body, err := s.readVersion(c.Request().Context(), hubscope.NativeRequestScope(c), c.Param("item"), c.Param("comment"), revision)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return nativeArchiveJSON(c, http.StatusOK, body)
 }
@@ -48,7 +48,7 @@ func (s *Service) readVersion(ctx context.Context, scope hubscope.NativeScope, i
 	var archived *attachmentstore.StorageArchiveSection
 	var path string
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		project, err := r.Project(ctx, scope.Project)
@@ -151,7 +151,7 @@ func (s *Service) readVersion(ctx context.Context, scope hubscope.NativeScope, i
 					}
 					relatedScope := scope
 					relatedScope.Project = row.ProjectID
-					if err := s.authorizeAccessScope(ctx, r, relatedScope, false); err != nil {
+					if err := s.AuthorizeAccessScope(ctx, r, relatedScope, false); err != nil {
 						if errors.Is(err, accessstore.ErrDenied) || errors.Is(err, corestore.ErrNotFound) || errors.Is(err, auth.ErrHostedIdentity) || hubapi.IsNativeNotFound(err) {
 							continue
 						}

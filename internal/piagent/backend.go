@@ -80,7 +80,7 @@ func (b *AgentBackend) argv(ctx context.Context, req runner.AgentTurnRequest) ([
 		return nil, runner.ErrAgentResumeUnsupported
 	}
 	if req.ReadOnly || req.TextOnly {
-		return nil, &infrastructureError{err: errors.New("pi backend cannot enforce read-only execution")}
+		return nil, fmt.Errorf("pi %w", runner.ErrReadOnlyUnsupported)
 	}
 	policy, pinned := isolation.FromContext(ctx)
 	if !pinned && b.options.IsolationPolicy != nil {

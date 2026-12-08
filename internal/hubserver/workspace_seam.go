@@ -170,7 +170,7 @@ func (w *workspaceService) workspaceRunReason(ctx context.Context, workspaceID s
 	}
 	state := states[0]
 	var record postgres.WorkspaceSession
-	err := w.server.accessRead(readCtx, state.Organization, func(reader tenantstore.Reader) error {
+	err := w.server.AccessRead(readCtx, state.Organization, func(reader tenantstore.Reader) error {
 		owner, ok := reader.(postgres.WorkspaceReader)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()

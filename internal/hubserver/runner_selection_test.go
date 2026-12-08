@@ -68,6 +68,7 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 		{"foreign landing yields while its shared provider is full", 0, false, "", "shared provider", false},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			t.Parallel()
 			hydrationAttempts := map[string]int{"hydration": 1, "hydration budget": 1}[scenario.contract]
 			now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
 			details := &memoryRunDetails{}
@@ -216,6 +217,17 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 			}
 			for _, f := range []nativeFixture{preferred, general} {
 				approveHubTestPolicy(t, preferred.service, f.base+"/policy", hubTestPolicy())
+			}
+			if scenario.contract == "" && !scenario.ready {
+				requireNativeStatus(t, performHubAPIRequest(t, preferred.service, http.MethodPut, preferred.base+"/model-selection", testHubAdminToken, map[string]any{
+					"idempotency_key":   "preferred-unavailable-backend",
+					"expected_revision": "1",
+					"selection": map[string]any{
+						"stages": map[string]any{
+							"code": map[string]any{"backend": "claude", "model": "claude-sonnet-4-6"},
+						},
+					},
+				}), http.StatusOK)
 			}
 			signedOutProject := scenario.contract == "sign in"
 			var providerCandidates []tracker.NativeCapacityCandidate
@@ -1034,7 +1046,7 @@ func recordSelectionFixtureAttempt(t *testing.T, f nativeFixture, r runnerFixtur
 	var checkpointRef attachment.ArchiveReference
 	if checkpoint != nil {
 		var err error
-		checkpointRef, err = f.service.runDetailStore().StoreDetail(t.Context(), string(f.project.OrganizationID), historyTestJSON(t, checkpoint))
+		checkpointRef, err = f.service.RunDetailStore().StoreDetail(t.Context(), string(f.project.OrganizationID), historyTestJSON(t, checkpoint))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1045,11 +1057,11 @@ func recordSelectionFixtureAttempt(t *testing.T, f nativeFixture, r runnerFixtur
 		if index == 1 {
 			run.Outcome, run.Handoff, status = outcome, checkpoint, outcome
 		}
-		ref, err := f.service.runDetailStore().StoreDetail(t.Context(), string(f.project.OrganizationID), historyTestJSON(t, run))
+		ref, err := f.service.RunDetailStore().StoreDetail(t.Context(), string(f.project.OrganizationID), historyTestJSON(t, run))
 		if err != nil {
 			t.Fatal(err)
 		}
-		event, err := eventstore.NewContent(f.service.runDetailStore()).PrepareEvent(t.Context(), f.project.OrganizationID, historyTestJSON(t, tracker.CollaborationEvent{ID: hubapi.NewID("event"), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, AggregateID: item.WorkItemID, Type: kind, SchemaVersion: 1, Actor: tracker.Actor{Kind: "runner", PrincipalID: r.binding.RunnerID}, RecordedAt: now, Data: tracker.CollaborationData{Run: &run}}))
+		event, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvent(t.Context(), f.project.OrganizationID, historyTestJSON(t, tracker.CollaborationEvent{ID: hubapi.NewID("event"), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, AggregateID: item.WorkItemID, Type: kind, SchemaVersion: 1, Actor: tracker.Actor{Kind: "runner", PrincipalID: r.binding.RunnerID}, RecordedAt: now, Data: tracker.CollaborationData{Run: &run}}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1132,7 +1144,7 @@ func writeSelectionFixtureRecord(t *testing.T, f nativeFixture, item tracker.Nat
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, err := eventstore.NewContent(f.service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: item, RecordID: string(item), Revision: updated.Revision}, raw)
+	version, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, WorkItemID: item, RecordID: string(item), Revision: updated.Revision}, raw)
 	if err != nil {
 		t.Fatal(err)
 	}

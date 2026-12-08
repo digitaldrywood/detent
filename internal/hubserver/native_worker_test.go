@@ -140,7 +140,7 @@ func TestNativeClaimsEventsAndRestartWithoutGitHub(t *testing.T) {
 	if afterRefusal.ReplayFloor > beforeRefusal.Sequence || afterRefusal.Sequence != beforeRefusal.Sequence+2 || len(deltas) != 2 || deltas[0].Topic != "activity" || deltas[0].RelatedID != string(issue.WorkItemID) || deltas[1].Topic != "card" || deltas[1].Current == nil {
 		t.Fatalf("claim refusal sequence=%#v deltas=%#v response=%s", afterRefusal, deltas, refusal.Body.String())
 	}
-	card, err := viewstore.NewContent(f.service.runDetailStore()).Board(t.Context(), f.project.OrganizationID, *deltas[1].Current)
+	card, err := viewstore.NewContent(f.service.RunDetailStore()).Board(t.Context(), f.project.OrganizationID, *deltas[1].Current)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,6 +258,11 @@ func TestNativeClaimsEventsAndRestartWithoutGitHub(t *testing.T) {
 	decodeHubResponse(t, refusedFinish, &finishError)
 	if finishError.Code != "stale_fencing_token" {
 		t.Fatalf("late completion refusal=%+v", finishError)
+	}
+	staleRelease := tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "completed"}
+	for _, id := range []tracker.LeaseID{lease.ID, replacement.ID} {
+		response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(id)+"/release", worker, staleRelease)
+		requireNativeStatus(t, response, http.StatusConflict)
 	}
 	if err := f.service.Close(); err != nil {
 		t.Fatal(err)

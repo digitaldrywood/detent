@@ -21,7 +21,7 @@ func (failure *linkedSnapshotSourceError) Unwrap() error { return failure.err }
 
 func (s *Service) FetchLinkedSnapshot(ctx context.Context, scope hubscope.NativeScope, sourceURL string) (*tracker.GitHubIssueSnapshot, error) {
 	deps := githubhosted.LinkedIntakeDeps{
-		ReadProject: s.deps.ReadProjectMetadata,
+		ReadProject: s.deps.Projects.ReadProjectMetadata,
 		Importer:    s.deps.ImportBackend,
 		Now:         s.deps.Now,
 		SourceError: func(err error, retryAt time.Time) error {

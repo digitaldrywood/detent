@@ -39,16 +39,13 @@ func ValidateStart(reservation *providercapacity.Reservation, identity tracker.N
 	if reportsSource == nil {
 		return reject(ErrReportSourceMissing)
 	}
-	if required != reservation.Requirement {
+	if required.Role != reservation.Role || required.Backend != reservation.Backend {
 		var fields []string
 		if required.Role != reservation.Role {
 			fields = append(fields, "role")
 		}
 		if required.Backend != reservation.Backend {
 			fields = append(fields, "backend")
-		}
-		if required.Model != reservation.Model {
-			fields = append(fields, "model")
 		}
 		return reject(&IdentityMismatchError{fields: fields})
 	}
@@ -67,5 +64,5 @@ func ValidateStart(reservation *providercapacity.Reservation, identity tracker.N
 			return nil
 		}
 	}
-	return reject(errors.New("local provider account or model capability changed after dispatch"))
+	return reject(errors.New("local provider account or backend capability changed after dispatch"))
 }

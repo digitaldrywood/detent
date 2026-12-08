@@ -33,7 +33,7 @@ func (s *Service) updateNativeDependencyReasonTenant(ctx context.Context, scope 
 	if s.config.AccessRepository == nil {
 		return nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
+	if err := s.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return nil, err
 	}
 	operation := "dependency-reason/" + anchor
@@ -41,7 +41,7 @@ func (s *Service) updateNativeDependencyReasonTenant(ctx context.Context, scope 
 	if err != nil {
 		return nil, err
 	}
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	receipt, found, err := s.workItemRecordReceipt(ctx, scope, operation, request.IdempotencyKey, hash)
 	if err != nil {
 		return nil, err
@@ -57,11 +57,11 @@ func (s *Service) updateNativeDependencyReasonTenant(ctx context.Context, scope 
 			return nil, err
 		}
 	}
-	row, version, err := s.readWorkItemRecord(ctx, scope, string(request.WorkItemID))
+	row, version, err := s.ReadWorkItemRecord(ctx, scope, string(request.WorkItemID))
 	if err != nil {
 		return nil, err
 	}
-	issue, err := s.hydrateWorkItemRecord(ctx, row, version)
+	issue, err := s.HydrateWorkItemRecord(ctx, row, version)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +97,7 @@ func (s *Service) updateNativeDependencyReasonTenant(ctx context.Context, scope 
 		if err := w.LockWorkItemProject(ctx, scope.Project); err != nil {
 			return err
 		}
-		if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
 		}
 		previous, err := w.Receipt(ctx, scope.Credential.ID, operation, request.IdempotencyKey)
@@ -276,6 +276,6 @@ func (s *Service) dependencyReasonPolicy(ctx context.Context, scope hubscope.Nat
 	if err != nil {
 		return revision, policy.Requirements{}, err
 	}
-	descriptor, err := eventstore.NewContent(s.runDetailStore()).ProjectPolicy(ctx, revision)
+	descriptor, err := eventstore.NewContent(s.RunDetailStore()).ProjectPolicy(ctx, revision)
 	return revision, descriptor.Requirements, err
 }

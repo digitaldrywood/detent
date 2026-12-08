@@ -12,12 +12,12 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) contentContext(ctx context.Context) context.Context {
+func (s *Service) ContentContext(ctx context.Context) context.Context {
 	if ctx.Value(hubcontent.ChangeContentKey{}) != nil {
 		return ctx
 	}
 	call := s.storageArchiveContent()
-	store := s.runDetailStore()
+	store := s.RunDetailStore()
 	if call == nil && store == nil {
 		return ctx
 	}
@@ -29,7 +29,7 @@ func (s *Service) contentContext(ctx context.Context) context.Context {
 }
 
 func (s *Service) tenantContentContext(ctx context.Context, organization tracker.OrganizationID) context.Context {
-	ctx = s.contentContext(ctx)
+	ctx = s.ContentContext(ctx)
 	if organization == "" {
 		return ctx
 	}
@@ -53,7 +53,7 @@ func (s *Service) tenantContentContext(ctx context.Context, organization tracker
 
 func (s *Service) changeContentMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		c.SetRequest(c.Request().WithContext(s.contentContext(c.Request().Context())))
+		c.SetRequest(c.Request().WithContext(s.ContentContext(c.Request().Context())))
 		return next(c)
 	}
 }

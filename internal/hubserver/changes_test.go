@@ -138,7 +138,7 @@ func TestChangeDiscussionLinksAndProjectIsolation(t *testing.T) {
 	fixture.Set("issues", map[string]string{"id": "43"}, map[string]any{"number": 102})
 	original := fixture.Write()
 	if err := neutralimport.Read(t.Context(), original, f.project.OrganizationID, func(bundle *neutralimport.Bundle) error {
-		source := coreimport.CoreWorkItemImportSource{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Objects: f.service.runDetailStore()}
+		source := coreimport.CoreWorkItemImportSource{OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Objects: f.service.RunDetailStore()}
 		reader := neutralimport.NewIndex(bundle)
 		for _, item := range []struct {
 			id     string
@@ -165,7 +165,7 @@ func TestChangeDiscussionLinksAndProjectIsolation(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	source := coreimport.CoreWorkItemImportSource{BundlePath: fixture.Write(), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Objects: f.service.runDetailStore()}
+	source := coreimport.CoreWorkItemImportSource{BundlePath: fixture.Write(), OrganizationID: f.project.OrganizationID, ProjectID: f.project.ID, Objects: f.service.RunDetailStore()}
 	for range 2 {
 		if count, err := coreimport.ImportCoreWorkItems(t.Context(), f.service.database.postgres, source); err != nil || count != 2 {
 			t.Fatalf("verified issue import = %d, error = %v", count, err)
@@ -287,7 +287,7 @@ func TestChangePublicationPushRetainsScopedCheckpoint(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				content := eventstore.NewContent(f.service.runDetailStore())
+				content := eventstore.NewContent(f.service.RunDetailStore())
 				originalPayload, err := content.Version(t.Context(), original)
 				if err != nil {
 					t.Fatal(err)
@@ -371,7 +371,7 @@ func TestChangePublicationPushRetainsScopedCheckpoint(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		payload, err := eventstore.NewContent(service.runDetailStore()).Version(t.Context(), row)
+		payload, err := eventstore.NewContent(service.RunDetailStore()).Version(t.Context(), row)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -395,11 +395,11 @@ func TestChangePublicationPushRetainsScopedCheckpoint(t *testing.T) {
 		if snapshot.Payload == nil {
 			t.Fatal("historical fixture requires its registered immutable payload")
 		}
-		if _, err := service.runDetailStore().ReadDetail(t.Context(), string(scope.Organization), *snapshot.Payload); err != nil {
+		if _, err := service.RunDetailStore().ReadDetail(t.Context(), string(scope.Organization), *snapshot.Payload); err != nil {
 			t.Fatal(err)
 		}
 		if snapshot.CheckpointPayload != nil {
-			if _, err := service.runDetailStore().ReadDetail(t.Context(), string(scope.Organization), *snapshot.CheckpointPayload); err != nil {
+			if _, err := service.RunDetailStore().ReadDetail(t.Context(), string(scope.Organization), *snapshot.CheckpointPayload); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -480,7 +480,7 @@ func TestChangePublicationPushRetainsScopedCheckpoint(t *testing.T) {
 			localBinding := tracker.NativePRPublication{ChangeID: localVersion.ChangeID, VersionID: localVersion.ID, Repository: localVersion.Repository, HeadSHA: localVersion.HeadSHA, PolicyID: localVersion.PolicyID, BaseRef: "main", Branch: "retained", SourceVersion: localRef, SourceAttemptID: localVersion.AttemptID}
 			localBaseline := local.detail(t)
 			original, originalPayload := sourceSnapshot(t, local, localVersion)
-			content := eventstore.NewContent(service.runDetailStore())
+			content := eventstore.NewContent(service.RunDetailStore())
 			admin := nativeAttemptTestDatabase(t, local.nativeFixture)
 			run := localCheckpoint.Data
 			handoff := *run.Handoff
@@ -558,7 +558,7 @@ func TestChangePublicationPushRetainsScopedCheckpoint(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				ref, err := service.runDetailStore().StoreDetail(t.Context(), string(localScope.Organization), raw)
+				ref, err := service.RunDetailStore().StoreDetail(t.Context(), string(localScope.Organization), raw)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -674,7 +674,7 @@ func TestChangePublicationPushRetainsScopedCheckpoint(t *testing.T) {
 							t.Fatal("payload refusal fixture requires its registered immutable payload")
 						}
 						originalRef := *snapshot.Payload
-						payload, err := service.runDetailStore().ReadDetail(t.Context(), string(localScope.Organization), originalRef)
+						payload, err := service.RunDetailStore().ReadDetail(t.Context(), string(localScope.Organization), originalRef)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -701,7 +701,7 @@ func TestChangePublicationPushRetainsScopedCheckpoint(t *testing.T) {
 							if err != nil {
 								t.Fatal(err)
 							}
-							ref, err := service.runDetailStore().StoreDetail(t.Context(), string(localScope.Organization), raw)
+							ref, err := service.RunDetailStore().StoreDetail(t.Context(), string(localScope.Organization), raw)
 							if err != nil {
 								t.Fatal(err)
 							}
@@ -1034,7 +1034,7 @@ func TestChangeApprovalPreservesProtectedMerge(t *testing.T) {
 				fixture.Add("change_requests", map[string]any{"id": f.change.ID, "organization_id": f.project.OrganizationID, "project_id": f.project.ID, "work_item_id": f.issue.WorkItemID, "record_json": string(changeRaw)})
 				fixture.Add("change_issue_links", map[string]any{"change_id": f.change.ID, "organization_id": f.project.OrganizationID, "project_id": f.project.ID, "work_item_id": f.issue.WorkItemID})
 				fixture.Add("change_versions", map[string]any{"id": version.ID, "change_id": f.change.ID, "number": 1, "record_json": string(versionRaw), "policy_revision_id": version.PolicyID, "payload_object_key": "", "repository": version.Repository, "created_at": hubapi.FormatHubTime(now), "head_sha": nil, "external_id": nil, "external_url": nil})
-				source := coreimport.CoreChangeImportSource{BundlePath: fixture.Write(), OrganizationID: f.project.OrganizationID, SourceObjects: service.runDetailStore(), Objects: service.runDetailStore()}
+				source := coreimport.CoreChangeImportSource{BundlePath: fixture.Write(), OrganizationID: f.project.OrganizationID, SourceObjects: service.RunDetailStore(), Objects: service.RunDetailStore()}
 				for range 2 {
 					if count, err := coreimport.ImportCoreChanges(t.Context(), service.database.postgres, source); err != nil || count != 1 {
 						t.Fatalf("pending historical version import = %d, error = %v", count, err)
@@ -1081,7 +1081,7 @@ func TestChangeApprovalPreservesProtectedMerge(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			payload, err := eventstore.NewContent(service.runDetailStore()).PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: f.project.OrganizationID}, raw)
+			payload, err := eventstore.NewContent(service.RunDetailStore()).PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: f.project.OrganizationID}, raw)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1376,7 +1376,7 @@ func TestGitHubLandingCapacityAcrossRunners(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				published, err := eventstore.NewContent(f.service.runDetailStore()).Version(t.Context(), versionRow)
+				published, err := eventstore.NewContent(f.service.RunDetailStore()).Version(t.Context(), versionRow)
 				if err != nil {
 					t.Fatal(err)
 				}

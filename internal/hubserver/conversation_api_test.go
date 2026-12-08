@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
@@ -366,11 +367,9 @@ func TestConversationAPICommands(t *testing.T) {
 				}
 			}
 			first := nextContext()
-			coordinator := fixture.coordinator().(*conversationTurnCoordinator)
-			coordinator.mu.Lock()
-			originalTurn := coordinator.turns[record.ID]
-			coordinator.mu.Unlock()
-			if originalTurn == nil {
+			runtime := fixture.coordinator().(*coordinator.Coordinator)
+			originalTurnDone, ok := runtime.TurnDone(record.ID)
+			if !ok {
 				t.Fatal("active coordinator turn is missing")
 			}
 			assistant, ok := lastReply(fixture.messages(t, record.ID))
@@ -495,7 +494,7 @@ func TestConversationAPICommands(t *testing.T) {
 				t.Fatal(err)
 			}
 			select {
-			case <-originalTurn.done:
+			case <-originalTurnDone:
 			case <-testenv.WaitContext(t, t.Context()).Done():
 				t.Fatal("original coordinator turn did not release its ownership")
 			}

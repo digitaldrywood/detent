@@ -88,7 +88,7 @@ func TestBoardViewCardsMatchLaneCards(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				payload, err := viewstore.NewContent(service.runDetailStore()).PrepareBoard(t.Context(), card)
+				payload, err := viewstore.NewContent(service.RunDetailStore()).PrepareBoard(t.Context(), card)
 				if err != nil {
 					return err
 				}

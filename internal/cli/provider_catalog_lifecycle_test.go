@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -97,7 +98,7 @@ func TestRunnerProviderCatalogStartupRecovery(t *testing.T) {
 	}
 	healthy.Store(true)
 	reports, err = source()
-	if err != nil || len(reports) != 1 || !reports[0].Supports(providercapacity.Requirement{Backend: "codex", Model: "example-model"}) || reports[0].Supports(providercapacity.Requirement{Backend: "codex", Model: "invented-model"}) || reports[0].Availability != "unknown" {
+	if err != nil || len(reports) != 1 || !reports[0].Supports(providercapacity.Requirement{Backend: "codex", Model: "example-model"}) || !slices.Contains(reports[0].Models, "example-model") || slices.Contains(reports[0].Models, "invented-model") || reports[0].Availability != "unknown" {
 		t.Fatalf("recovered provider reports = %+v %v", reports, err)
 	}
 	retry <- struct{}{}

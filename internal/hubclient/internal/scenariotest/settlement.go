@@ -109,22 +109,22 @@ type SettlementScenario struct {
 }
 
 func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Constructors, checks SettlementChecks) {
-	newNativeChangeHub := func(t *testing.T, memory ...bool) *nativeChangeHub { return newScenarioHub(t, factories, memory...) }
-	newNativeChangeHubTransport := func(t *testing.T, review string, states []tracker.NativeState, memory bool) *nativeChangeHub {
-		return newNativeChangeHubConfigured(t, review, states, memory, false, hubserver.Config{InitialAdminToken: []byte(nativeChangeAdminToken)}, factories)
+	newNativeChangeHub := func(t *testing.T, memory ...bool) *NativeChangeHub { return NewScenarioHub(t, factories, memory...) }
+	newNativeChangeHubTransport := func(t *testing.T, review string, states []tracker.NativeState, memory bool) *NativeChangeHub {
+		return NewNativeChangeHubConfigured(t, review, states, memory, false, hubserver.Config{InitialAdminToken: []byte(NativeChangeAdminToken)}, factories)
 	}
 
-	repositoryRootOnce.Do(func() { nativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	t.Parallel()
-	base := nativeChangeFixtureHead("a")
-	head := nativeChangeFixtureHead("c")
+	base := NativeChangeFixtureHead("a")
+	head := NativeChangeFixtureHead("c")
 	for _, test := range scenarios {
 		t.Run(test.Name, func(t *testing.T) {
 			t.Parallel()
 			if test.Land {
 				test.RetainSource = true
 			}
-			var h *nativeChangeHub
+			var h *NativeChangeHub
 			if test.ReleasedBlocked {
 				h = newNativeChangeHubTransport(t, "In Review", []tracker.NativeState{
 					{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},
@@ -143,26 +143,26 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				h = newNativeChangeHub(t, true)
 			}
 			if test.Land || test.MergeResolution || test.IntegrationConflict || test.ReviewDispositions || test.RequiredPR {
-				h.configureProjectCheckout(t, nativeChangeRepository)
+				h.ConfigureProjectCheckout(t, NativeChangeRepository)
 			}
 			if test.IntegrateAudit {
-				previous := h.descriptor.ID
-				h.descriptor.Gates.SecurityAudit = true
-				h.descriptor = h.descriptor.WithID()
-				if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: previous, Policy: h.descriptor}); err != nil {
+				previous := h.Descriptor.ID
+				h.Descriptor.Gates.SecurityAudit = true
+				h.Descriptor = h.Descriptor.WithID()
+				if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: previous, Policy: h.Descriptor}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			issue := h.createInProgress(t, "Native change")
+			issue := h.CreateInProgress(t, "Native change")
 			if test.ReleasedBlocked {
-				current, err := h.admin.Issue(t.Context(), tracker.NativeWorkItemID(issue.ID))
+				current, err := h.Admin.Issue(t.Context(), tracker.NativeWorkItemID(issue.ID))
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := h.admin.Transition(t.Context(), current.WorkItemID, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision, State: "Todo", Reason: "user_requested"}); err != nil {
+				if _, err := h.Admin.Transition(t.Context(), current.WorkItemID, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision, State: "Todo", Reason: "user_requested"}); err != nil {
 					t.Fatal(err)
 				}
-				confirmIssueContract(t, h.admin, issue.ID)
+				ConfirmIssueContract(t, h.Admin, issue.ID)
 			}
 			item := tracker.NativeWorkItemID(issue.ID)
 			base, head := base, head
@@ -175,7 +175,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 			}
 			var original tracker.ChangeDetail
 			var ci *NativeClient
-			var publicationOwner *ownedExecution
+			var publicationOwner *OwnedExecution
 			var publicationPrevious string
 			var publicationEarlier string
 			var refusedPublication tracker.ChangeVersion
@@ -187,14 +187,14 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 			stalePublication := test.PublicationRecovery
 			publicationUnavailable := test.ResumedPush
 			if test.RequiredPR {
-				source := nativeChangeSourceRepo(t)
-				remote := filepath.Join(nativeChangeTempDir(t), "origin.git")
-				nativeChangeGit(t, source, "init", "--bare", "-b", "main", remote)
-				h.configureCloneURL(remote)
-				nativeChangeGit(t, source, "remote", "add", "origin", remote)
-				testenv.UseGitHubFixtureRemote(t, source, remote, nativeChangeRepository)
-				nativeChangeGit(t, source, "push", "origin", "main")
-				backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Root: filepath.Join(nativeChangeTempDir(t), "workspaces"), SourceRoot: source, AutoBranch: true})
+				source := NativeChangeSourceRepo(t)
+				remote := filepath.Join(NativeChangeTempDir(t), "origin.git")
+				NativeChangeGit(t, source, "init", "--bare", "-b", "main", remote)
+				h.ConfigureCloneURL(remote)
+				NativeChangeGit(t, source, "remote", "add", "origin", remote)
+				testenv.UseGitHubFixtureRemote(t, source, remote, NativeChangeRepository)
+				NativeChangeGit(t, source, "push", "origin", "main")
+				backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{ProcessSource: EmptyProcessSource, Root: filepath.Join(NativeChangeTempDir(t), "workspaces"), SourceRoot: source, AutoBranch: true})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -219,20 +219,20 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					if err := os.WriteFile(filepath.Join(info.Path, "README.md"), []byte("landed repair\n"), 0o600); err != nil {
 						t.Fatal(err)
 					}
-					nativeChangeGit(t, info.Path, "add", "README.md")
-					nativeChangeGit(t, info.Path, "commit", "-m", "landed repair")
+					NativeChangeGit(t, info.Path, "add", "README.md")
+					NativeChangeGit(t, info.Path, "commit", "-m", "landed repair")
 					publicationEarlier = readHead(info.Path)
 				}
 				if err := os.WriteFile(filepath.Join(info.Path, "README.md"), []byte("existing repair\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				nativeChangeGit(t, info.Path, "add", "README.md")
+				NativeChangeGit(t, info.Path, "add", "README.md")
 				if test.PublicationStaged {
 					if _, err := backend.(workspace.NativeWorkFinalizer).FinalizeNativeWork(t.Context(), info, work, func(context.Context) error { return nil }); err != nil {
 						t.Fatal(err)
 					}
 				} else {
-					nativeChangeGit(t, info.Path, "commit", "-m", "existing repair")
+					NativeChangeGit(t, info.Path, "commit", "-m", "existing repair")
 				}
 				if test.PublicationFailure == "push" {
 					if err := os.WriteFile(filepath.Join(remote, "hooks", "pre-receive"), []byte("#!/bin/sh\nprintf publication-policy-refusal >&2\nexit 1\n"), 0o700); err != nil {
@@ -244,8 +244,8 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					if err := os.WriteFile(filepath.Join(info.Path, "README.md"), []byte("further repair\n"), 0o600); err != nil {
 						t.Fatal(err)
 					}
-					nativeChangeGit(t, info.Path, "add", "README.md")
-					nativeChangeGit(t, info.Path, "commit", "-m", "further repair")
+					NativeChangeGit(t, info.Path, "add", "README.md")
+					NativeChangeGit(t, info.Path, "commit", "-m", "further repair")
 					head = readHead(info.Path)
 					stalePublication = false
 				}
@@ -272,7 +272,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					if test.PublicationReference == "unknown" {
 						publishedHead = base
 					}
-					nativeChangeGit(t, info.Path, "push", "origin", publishedHead+":refs/heads/"+publicationBranch)
+					NativeChangeGit(t, info.Path, "push", "origin", publishedHead+":refs/heads/"+publicationBranch)
 					if test.PublicationLanded {
 						publicationBranch = info.Branch
 					}
@@ -286,13 +286,13 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					return strings.TrimSpace(string(output))
 				}
 				replacePublicationHead = func() {
-					nativeChangeGit(t, remote, "update-ref", "refs/heads/"+publicationBranch, base)
+					NativeChangeGit(t, remote, "update-ref", "refs/heads/"+publicationBranch, base)
 				}
 				test.WantChange = &runner.NativeChange{Changed: true, BaseSHA: base, HeadSHA: head, Files: 1}
 				test.Source = func(context.Context) (tracker.AttemptDiffRequest, bool) {
 					return tracker.AttemptDiffRequest{BaseSHA: base, HeadSHA: head, Files: []tracker.AttemptDiffFile{{Path: "README.md", Status: "modified"}}, CommitBound: true}, true
 				}
-				client, err := github.NewClient(github.ClientConfig{TokenSource: github.StaticTokenSource(t.Name()), DisableConditionalRequests: true, HTTPClient: &http.Client{Transport: executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+				client, err := github.NewClient(github.ClientConfig{TokenSource: github.StaticTokenSource(t.Name()), DisableConditionalRequests: true, HTTPClient: &http.Client{Transport: ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 					if publicationUnavailable {
 						return nil, errors.New("forge temporarily unavailable")
 					}
@@ -390,7 +390,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						opts.Authorize = func(ctx context.Context) error {
 							calls++
 							if calls == test.PublicationFenceLoss {
-								if err := h.native.Release(ctx, publicationOwner.claim.lease, "released"); err != nil {
+								if err := h.Native.Release(ctx, publicationOwner.Claim.Lease, "released"); err != nil {
 									return err
 								}
 							}
@@ -421,28 +421,28 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				})
 			}
 			if test.RequiredPR {
-				previousPolicy := h.descriptor.ID
-				h.descriptor.Gates.GitHubPullRequest = true
-				h.descriptor = h.descriptor.WithID()
-				if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{Policy: h.descriptor, ExpectedID: previousPolicy}); err != nil {
+				previousPolicy := h.Descriptor.ID
+				h.Descriptor.Gates.GitHubPullRequest = true
+				h.Descriptor = h.Descriptor.WithID()
+				if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{Policy: h.Descriptor, ExpectedID: previousPolicy}); err != nil {
 					t.Fatal(err)
 				}
-				rules, err := h.admin.ChangeReviewPolicy(t.Context())
+				rules, err := h.Admin.ChangeReviewPolicy(t.Context())
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := h.admin.ApproveChangeReviewPolicy(t.Context(), tracker.ApproveChangeReviewPolicy{Mutation: api.NativeMutationKey(), ExpectedID: rules.ID, Policy: tracker.ChangeReviewPolicy{PolicyID: h.descriptor.ID, RequireReview: true, RequiredChecks: []tracker.ChangeCheckSpec{}}}); err != nil {
+				if _, err := h.Admin.ApproveChangeReviewPolicy(t.Context(), tracker.ApproveChangeReviewPolicy{Mutation: api.NativeMutationKey(), ExpectedID: rules.ID, Policy: tracker.ChangeReviewPolicy{PolicyID: h.Descriptor.ID, RequireReview: true, RequiredChecks: []tracker.ChangeCheckSpec{}}}); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if test.MergeResolution {
-				rules := tracker.ChangeReviewPolicy{PolicyID: h.descriptor.ID, RequireReview: true, RequiredChecks: []tracker.ChangeCheckSpec{}}
-				if _, err := h.admin.ApproveChangeReviewPolicy(t.Context(), tracker.ApproveChangeReviewPolicy{Mutation: api.NativeMutationKey(), Policy: rules}); err != nil {
+				rules := tracker.ChangeReviewPolicy{PolicyID: h.Descriptor.ID, RequireReview: true, RequiredChecks: []tracker.ChangeCheckSpec{}}
+				if _, err := h.Admin.ApproveChangeReviewPolicy(t.Context(), tracker.ApproveChangeReviewPolicy{Mutation: api.NativeMutationKey(), Policy: rules}); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if test.Existing {
-				earlier, err := h.admin.CreateChange(t.Context(), item, tracker.CreateChange{Mutation: api.NativeMutationKey(), Title: "Earlier change"})
+				earlier, err := h.Admin.CreateChange(t.Context(), item, tracker.CreateChange{Mutation: api.NativeMutationKey(), Title: "Earlier change"})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -460,41 +460,41 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					var previous string
 					var external *tracker.ChangeExternalReference
 					if test.PublicationReference != "" {
-						external = &tracker.ChangeExternalReference{Provider: "github", ID: "7", URL: nativeChangeRepository + "/pull/7"}
+						external = &tracker.ChangeExternalReference{Provider: "github", ID: "7", URL: NativeChangeRepository + "/pull/7"}
 						if test.PublicationReference != "current" {
 							if test.PublicationLanded {
-								older := h.publishCapturedExternal(t, item, earlier.ID, publicationEarlier, nil, external, "", base)
+								older := h.PublishCapturedExternal(t, item, earlier.ID, publicationEarlier, nil, external, "", base)
 								previous = older.ID
 							}
 							if test.PublicationRefused {
-								older := h.publishCapturedExternal(t, item, earlier.ID, nativeChangeFixtureHead("d"), nil, external, "", base)
+								older := h.PublishCapturedExternal(t, item, earlier.ID, NativeChangeFixtureHead("d"), nil, external, "", base)
 								previous = older.ID
 							}
-							old := h.publishCapturedExternal(t, item, earlier.ID, publicationPrevious, nil, external, previous, base)
+							old := h.PublishCapturedExternal(t, item, earlier.ID, publicationPrevious, nil, external, previous, base)
 							if test.PublicationLanded {
 								passPublicationCheck(old)
-								if _, err := h.admin.ReviewChange(t.Context(), item, earlier.ID, old.ID, tracker.ReviewChange{Mutation: api.NativeMutationKey(), ExpectedVersionID: old.ID, Decision: "approved", Body: "Land the reviewed source"}); err != nil {
+								if _, err := h.Admin.ReviewChange(t.Context(), item, earlier.ID, old.ID, tracker.ReviewChange{Mutation: api.NativeMutationKey(), ExpectedVersionID: old.ID, Decision: "approved", Body: "Land the reviewed source"}); err != nil {
 									t.Fatal(err)
 								}
-								if _, err := h.admin.LandChangeVersion(t.Context(), item, earlier.ID, old.ID, tracker.LandChangeVersion{Mutation: api.NativeMutationKey(), MergeSHA: strings.Repeat("e", 40), BaseRef: "main", Method: "squash"}); err != nil {
+								if _, err := h.Admin.LandChangeVersion(t.Context(), item, earlier.ID, old.ID, tracker.LandChangeVersion{Mutation: api.NativeMutationKey(), MergeSHA: strings.Repeat("e", 40), BaseRef: "main", Method: "squash"}); err != nil {
 									t.Fatal(err)
 								}
-								if h.state(t, issue.ID) != "Done" {
+								if h.State(t, issue.ID) != "Done" {
 									t.Fatal("historical publication did not land")
 								}
-								currentIssue, err := h.admin.Issue(t.Context(), item)
+								currentIssue, err := h.Admin.Issue(t.Context(), item)
 								if err != nil {
 									t.Fatal(err)
 								}
-								if _, err := h.admin.Transition(t.Context(), item, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: currentIssue.Revision, State: "Todo", Reason: "user_requested"}); err != nil {
+								if _, err := h.Admin.Transition(t.Context(), item, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: currentIssue.Revision, State: "Todo", Reason: "user_requested"}); err != nil {
 									t.Fatal(err)
 								}
-								confirmIssueContract(t, h.admin, issue.ID)
-								currentIssue, err = h.admin.Issue(t.Context(), item)
+								ConfirmIssueContract(t, h.Admin, issue.ID)
+								currentIssue, err = h.Admin.Issue(t.Context(), item)
 								if err != nil {
 									t.Fatal(err)
 								}
-								if _, err := h.admin.Transition(t.Context(), item, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: currentIssue.Revision, State: "In Progress", Reason: "user_requested"}); err != nil {
+								if _, err := h.Admin.Transition(t.Context(), item, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: currentIssue.Revision, State: "In Progress", Reason: "user_requested"}); err != nil {
 									t.Fatal(err)
 								}
 							}
@@ -504,47 +504,47 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					}
 					version := refusedPublication
 					if !test.PublicationRecovery {
-						version = h.publishCapturedExternal(t, item, earlier.ID, test.Published, nil, external, previous, base)
+						version = h.PublishCapturedExternal(t, item, earlier.ID, test.Published, nil, external, previous, base)
 					}
 					if test.RequiredPR {
 						passPublicationCheck(version)
-						if _, err := h.admin.ReviewChange(t.Context(), item, earlier.ID, version.ID, tracker.ReviewChange{Mutation: api.NativeMutationKey(), ExpectedVersionID: version.ID, Decision: "changes_requested", Body: "Human hold: prepare the missing PR, do not land this version"}); err != nil {
+						if _, err := h.Admin.ReviewChange(t.Context(), item, earlier.ID, version.ID, tracker.ReviewChange{Mutation: api.NativeMutationKey(), ExpectedVersionID: version.ID, Decision: "changes_requested", Body: "Human hold: prepare the missing PR, do not land this version"}); err != nil {
 							t.Fatal(err)
 						}
-						original, err = h.admin.Change(t.Context(), item, earlier.ID)
+						original, err = h.Admin.Change(t.Context(), item, earlier.ID)
 						if err != nil {
 							t.Fatal(err)
 						}
 					}
 				}
 				if test.Repolicy {
-					h.repolicy(t)
+					h.Repolicy(t)
 				}
 			}
 			if test.Reviewer && !test.RequiredPR {
-				rules := tracker.ChangeReviewPolicy{PolicyID: h.descriptor.ID, RequireReview: true, RequiredChecks: []tracker.ChangeCheckSpec{}}
-				if _, err := h.admin.ApproveChangeReviewPolicy(t.Context(), tracker.ApproveChangeReviewPolicy{Mutation: api.NativeMutationKey(), Policy: rules}); err != nil {
+				rules := tracker.ChangeReviewPolicy{PolicyID: h.Descriptor.ID, RequireReview: true, RequiredChecks: []tracker.ChangeCheckSpec{}}
+				if _, err := h.Admin.ApproveChangeReviewPolicy(t.Context(), tracker.ApproveChangeReviewPolicy{Mutation: api.NativeMutationKey(), Policy: rules}); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if test.MergeResolution {
-				stored := h.changes(t, issue.ID)
-				detail, err := h.admin.Change(t.Context(), item, stored[0].ID)
+				stored := h.Changes(t, issue.ID)
+				detail, err := h.Admin.Change(t.Context(), item, stored[0].ID)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := h.admin.ReviewChange(t.Context(), item, detail.Change.ID, detail.Change.CurrentVersion, tracker.ReviewChange{Mutation: api.NativeMutationKey(), ExpectedVersionID: detail.Change.CurrentVersion, Decision: "approved", Body: "Approved original source"}); err != nil {
+				if _, err := h.Admin.ReviewChange(t.Context(), item, detail.Change.ID, detail.Change.CurrentVersion, tracker.ReviewChange{Mutation: api.NativeMutationKey(), ExpectedVersionID: detail.Change.CurrentVersion, Decision: "approved", Body: "Approved original source"}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			candidate := h.claim(t, issue.ID)
+			candidate := h.Claim(t, issue.ID)
 			if test.ReleasedBlocked {
-				if err := h.connector.UpdateIssueState(t.Context(), issue.ID, "In Progress"); err != nil {
+				if err := h.Connector.UpdateIssueState(t.Context(), issue.ID, "In Progress"); err != nil {
 					t.Fatal(err)
 				}
 			}
-			execution := h.scheduler.RunExecution(issue.ID)
-			publicationOwner = execution.(*ownedExecution)
+			execution := h.Scheduler.RunExecution(issue.ID)
+			publicationOwner = execution.(*OwnedExecution)
 			if test.PublicationRecovery {
 				publicationOwner.SetChangeSource(publicationCapture)
 			}
@@ -575,7 +575,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 			}
 			var retainedCapture tracker.ChangeSourceCapture
 			if test.RetainSource {
-				retainedCapture = nativeChangeSourceFixture(t.Context(), t, base, head)
+				retainedCapture = NativeChangeSourceFixture(t.Context(), t, base, head)
 				if test.EmptyRework == "verified" {
 					retainedCapture.Source.DiffSHA256 = tracker.ChangeSourceDigest(nil)
 				}
@@ -585,13 +585,13 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				})
 			}
 			if !test.NoRemote {
-				execution.(runner.RepositoryExecution).SetRepository(nativeChangeRepository)
+				execution.(runner.RepositoryExecution).SetRepository(NativeChangeRepository)
 			}
 			if err := execution.Start(guarded, tracker.NativeExecutionIdentity{Role: test.Role, Backend: "codex", Model: "test"}); err != nil {
 				t.Fatal(err)
 			}
 			if test.IntegrateAudit {
-				sessionID := h.completedSession(t, guarded, execution, "code")
+				sessionID := h.CompletedSession(t, guarded, execution, "code")
 				if err := execution.(runner.RuntimeExecution).ObserveRuntime(guarded, tracker.NativeRuntimeObservation{Phase: "implementation", Activity: &workflowmetrics.ActivityProfile{Schema: 1, SessionID: sessionID}}); err != nil {
 					t.Fatal(err)
 				}
@@ -612,7 +612,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				if err != nil || !target.MergeResolution || target.HeadSHA != previous.HeadSHA {
 					t.Fatalf("conflict retry lost reviewed target: %#v, %v", target, err)
 				}
-				detail, err := h.admin.Change(t.Context(), item, previous.ChangeID)
+				detail, err := h.Admin.Change(t.Context(), item, previous.ChangeID)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -630,7 +630,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				if err := checks.Observe(guarded, publicationOwner); err != nil {
 					t.Fatal(err)
 				}
-				original, err = h.admin.Change(t.Context(), item, refusedPublication.ChangeID)
+				original, err = h.Admin.Change(t.Context(), item, refusedPublication.ChangeID)
 				if err != nil || original.Versions[1].Landing == nil || original.Versions[1].Landing.Landed {
 					t.Fatalf("prior publication refusal was not retained: %v", err)
 				}
@@ -643,7 +643,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				t.Fatal(err)
 			}
 			if test.RefreshFinal {
-				setDiff(nativeChangeDiff(head, "README.md"))
+				setDiff(NativeChangeDiff(head, "README.md"))
 				checkpoint.HeadSHA = head
 				if err := execution.Checkpoint(guarded, checkpoint); err != nil {
 					t.Fatal(err)
@@ -651,29 +651,29 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 			}
 			if test.PublicationRecovery {
 				reopenPublication := func() {
-					currentIssue, err := h.admin.Issue(t.Context(), item)
+					currentIssue, err := h.Admin.Issue(t.Context(), item)
 					if err != nil {
 						t.Fatal(err)
 					}
 					for _, state := range []string{"In Review", "In Progress"} {
-						currentIssue, err = h.admin.Transition(t.Context(), item, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: currentIssue.Revision, State: state, Reason: "user_requested"})
+						currentIssue, err = h.Admin.Transition(t.Context(), item, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: currentIssue.Revision, State: state, Reason: "user_requested"})
 						if err != nil {
 							t.Fatal(err)
 						}
 					}
 				}
-				startPublication := func() *ownedExecution {
-					candidates := h.candidatesIn(t, h.state(t, issue.ID))
+				startPublication := func() *OwnedExecution {
+					candidates := h.CandidatesIn(t, h.State(t, issue.ID))
 					if len(candidates) != 1 {
 						t.Fatalf("publication recovery candidates=%d", len(candidates))
 					}
-					if _, err := h.scheduler.AdoptClaim(t.Context(), candidates[0], time.Now()); err != nil {
+					if _, err := h.Scheduler.AdoptClaim(t.Context(), candidates[0], time.Now()); err != nil {
 						t.Fatal(err)
 					}
-					resumed := h.scheduler.RunExecution(issue.ID).(*ownedExecution)
+					resumed := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
 					resumed.SetPublicationSource(publicationSource)
 					resumed.SetDiffSource(test.Source)
-					resumed.SetRepository(nativeChangeRepository)
+					resumed.SetRepository(NativeChangeRepository)
 					resumed.SetChangeSource(publicationCapture)
 					if err := resumed.Start(t.Context(), tracker.NativeExecutionIdentity{Role: runner.RoleRework, Backend: "codex", Model: "test"}); err != nil {
 						t.Fatal(err)
@@ -684,7 +684,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					}
 					return resumed
 				}
-				owner := execution.(*ownedExecution)
+				owner := execution.(*OwnedExecution)
 				if err := owner.PrepareFinish(guarded, "succeeded", "", nil); err != nil {
 					t.Fatal(err)
 				}
@@ -694,7 +694,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						t.Fatalf("source attempt did not retain an unpushed version: change=%+v checkpoint=%+v", owner.NativeChange(), owner.CompletionData().Handoff)
 					}
 					sourceVersion := owner.NativeChange().VersionID
-					if err := h.scheduler.ReleaseClaim(guarded, issue.ID, "failed"); err != nil {
+					if err := h.Scheduler.ReleaseClaim(guarded, issue.ID, "failed"); err != nil {
 						t.Fatal(err)
 					}
 					reopenPublication()
@@ -715,16 +715,16 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				if publicationHead() != pushedHead {
 					t.Fatal("stale forge observation did not follow a successful real push")
 				}
-				if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "failed"); err != nil {
+				if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "failed"); err != nil {
 					t.Fatal(err)
 				}
 				if test.ResumedPush {
-					detail, err := h.admin.Change(t.Context(), item, owner.NativeChange().ChangeID)
+					detail, err := h.Admin.Change(t.Context(), item, owner.NativeChange().ChangeID)
 					if err != nil || len(detail.Versions) != 2 || detail.Versions[1].ID != pushedVersion || detail.Versions[1].AttemptID != sourceAttempt || detail.Versions[1].External != nil {
 						t.Fatalf("resume changed immutable source provenance: detail=%+v error=%v", detail, err)
 					}
 					version := detail.Versions[1]
-					recording, err := h.admin.NativeAttempt(t.Context(), item, pushedAttempt)
+					recording, err := h.Admin.NativeAttempt(t.Context(), item, pushedAttempt)
 					if err != nil || recording.Checkpoint == nil || recording.Checkpoint.Change == nil || recording.Checkpoint.ExternalEffect != "git_push" || recording.Checkpoint.EffectState != "confirmed" {
 						t.Fatalf("resume push has no durable confirmed checkpoint: recording=%+v error=%v", recording, err)
 					}
@@ -736,13 +736,13 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				}
 				advancePublication()
 
-				h.repolicy(t)
-				rules, err := h.admin.ChangeReviewPolicy(t.Context())
+				h.Repolicy(t)
+				rules, err := h.Admin.ChangeReviewPolicy(t.Context())
 				if err != nil {
 					t.Fatal(err)
 				}
-				rules.PolicyID = h.descriptor.ID
-				if _, err := h.admin.ApproveChangeReviewPolicy(t.Context(), tracker.ApproveChangeReviewPolicy{Mutation: api.NativeMutationKey(), ExpectedID: rules.ID, Policy: rules}); err != nil {
+				rules.PolicyID = h.Descriptor.ID
+				if _, err := h.Admin.ApproveChangeReviewPolicy(t.Context(), tracker.ApproveChangeReviewPolicy{Mutation: api.NativeMutationKey(), ExpectedID: rules.ID, Policy: rules}); err != nil {
 					t.Fatal(err)
 				}
 
@@ -751,7 +751,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				if err := intervening.PrepareFinish(t.Context(), "succeeded", "", nil); err != nil || intervening.NativeChange() == nil || intervening.NativeChange().VersionID == "" || intervening.NativeChange().VersionID == pushedVersion || intervening.CompletionSnapshot().Publication != nil {
 					t.Fatalf("could not retain later unpublished version: change=%+v error=%v", intervening.NativeChange(), err)
 				}
-				if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "failed"); err != nil {
+				if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "failed"); err != nil {
 					t.Fatal(err)
 				}
 				publicationUnavailable = false
@@ -762,7 +762,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						t.Fatal("fixture did not displace historical push from compact recovery")
 					}
 				}
-				transport := fixtureClient(h.native.Transport()).requests.Load()
+				transport := FixtureClient(h.Native.Transport()).Requests.Load()
 				historicalReads := 0
 				historicalChangeID := owner.NativeChange().ChangeID
 				historicalData := owner.CompletionData()
@@ -771,7 +771,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					replacePublicationHead()
 					retainedHead = base
 				}
-				fixtureClient(h.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+				FixtureClient(h.Native.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 					response, err := transport.RoundTrip(request)
 					if err != nil || request.Method != http.MethodGet || !strings.HasSuffix(request.URL.Path, "/changes/"+historicalChangeID) {
 						return response, err
@@ -806,11 +806,11 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						case "policy":
 							for i := range detail.Versions {
 								if detail.Versions[i].ID == pushedVersion {
-									detail.Versions[i].PolicyID = h.descriptor.ID
+									detail.Versions[i].PolicyID = h.Descriptor.ID
 								}
 							}
 						case "base", "branch":
-							binding := tracker.NativePRPublication{ChangeID: historicalChangeID, VersionID: pushedVersion, Repository: nativeChangeRepository, HeadSHA: pushedHead, PolicyID: historicalData.PolicyID, BaseRef: "main", Branch: "manual/recovery", SourceVersion: *historicalData.Handoff.Change, SourceAttemptID: pushedAttempt}
+							binding := tracker.NativePRPublication{ChangeID: historicalChangeID, VersionID: pushedVersion, Repository: NativeChangeRepository, HeadSHA: pushedHead, PolicyID: historicalData.PolicyID, BaseRef: "main", Branch: "manual/recovery", SourceVersion: *historicalData.Handoff.Change, SourceAttemptID: pushedAttempt}
 							if test.RecoveredPushFault == "base" {
 								binding.BaseRef = "different-base"
 							} else {
@@ -844,14 +844,14 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				if err := resumed.Finish(t.Context(), "succeeded"); err != nil {
 					t.Fatal(err)
 				}
-				detail, err := h.admin.Change(t.Context(), item, resumed.NativeChange().ChangeID)
+				detail, err := h.Admin.Change(t.Context(), item, resumed.NativeChange().ChangeID)
 				if err != nil || len(detail.Versions) != 3 || detail.Versions[1].ID != pushedVersion || detail.Versions[1].External != nil || detail.Versions[2].External == nil || detail.Versions[2].External.ID != "7" || detail.Versions[2].HeadSHA != head || detail.Change.CurrentLanding() != nil || resumed.NativeChange().Reviewed {
 					t.Fatalf("recovery did not persist only the current PR binding while retaining review gates: detail=%+v error=%v", detail, err)
 				}
 				return
 			}
 			if test.LoseLease {
-				if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "lost"); err != nil {
+				if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "lost"); err != nil {
 					t.Fatal(err)
 				}
 				guarded = t.Context()
@@ -864,18 +864,18 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					return tracker.ChangeSourceCapture{}, fmt.Errorf(`%w: excluded source path ".detent/skills/split-issue.md"`, workspace.ErrCheckpointUnsafe)
 				})
 			}
-			h.failChanges.fail.Store(test.FailCreate)
-			h.failChanges.failDiffs.Store(test.FailDiff)
-			h.failChanges.failDetails.Store(test.FailDetail)
-			h.failChanges.failVersions.Store(test.FailVersion)
+			h.FailChanges.fail.Store(test.FailCreate)
+			h.FailChanges.failDiffs.Store(test.FailDiff)
+			h.FailChanges.failDetails.Store(test.FailDetail)
+			h.FailChanges.failVersions.Store(test.FailVersion)
 			if test.VersionDiffMismatch {
-				fixtureClient(h.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+				FixtureClient(h.Native.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 					if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/versions") {
 						var version tracker.PublishChangeVersion
 						if err := json.NewDecoder(request.Body).Decode(&version); err != nil {
 							return nil, err
 						}
-						version.BaseSHA, version.MergeBaseSHA = nativeChangeFixtureHead("b"), nativeChangeFixtureHead("b")
+						version.BaseSHA, version.MergeBaseSHA = NativeChangeFixtureHead("b"), NativeChangeFixtureHead("b")
 						version.Source, version.SourceBundle = nil, nil
 						raw, err := json.Marshal(version)
 						if err != nil {
@@ -884,12 +884,12 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						request = request.Clone(request.Context())
 						request.Body, request.ContentLength = io.NopCloser(bytes.NewReader(raw)), int64(len(raw))
 					}
-					return h.failChanges.RoundTrip(request)
+					return h.FailChanges.RoundTrip(request)
 				}))
 			}
-			h.failChanges.dropVersions.Store(test.DropVersion)
+			h.FailChanges.DropVersions.Store(test.DropVersion)
 			if test.VersionCode != "" || test.DiffCode != "" {
-				fixtureClient(h.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+				FixtureClient(h.Native.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 					code := ""
 					if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/versions") {
 						code = test.VersionCode
@@ -910,7 +910,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						}
 						return response.Result(), nil
 					}
-					return h.failChanges.RoundTrip(request)
+					return h.FailChanges.RoundTrip(request)
 				}))
 			}
 			if test.Conversation {
@@ -918,32 +918,32 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 			}
 			if test.Disposition != nil {
 				checks.DisableBatching(execution)
-				transport := &executionTransport{next: fixtureClient(h.native.Transport()).requests.Load()}
-				fixtureClient(h.native.Transport()).requests.Store(transport)
-				transport.drop.Store(true)
+				transport := &ExecutionTransport{Next: FixtureClient(h.Native.Transport()).Requests.Load()}
+				FixtureClient(h.Native.Transport()).Requests.Store(transport)
+				transport.Drop.Store(true)
 				if err := execution.(runner.RuntimeExecution).ObserveRuntime(guarded, tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: time.Now()}); err != nil {
 					t.Fatalf("temporary runtime publication failure escaped observation owner: %v", err)
 				}
-				if transport.drop.Load() || execution.(*ownedExecution).CompletionSnapshot().Pending == nil {
+				if transport.Drop.Load() || execution.(*OwnedExecution).CompletionSnapshot().Pending == nil {
 					t.Fatal("runtime acknowledgment loss did not retain a pending event")
 				}
 			}
 			if test.PublicationRestore {
-				before := execution.(*ownedExecution)
+				before := execution.(*OwnedExecution)
 				if err := before.PrepareFinish(guarded, test.Outcome, "", nil); err != nil || before.CompletionSnapshot().Publication == nil {
 					t.Fatalf("prepare publication for restored completion: %v", err)
 				}
 				saved := before.CompletionState()
 				stop()
-				h.scheduler, err = newTestScheduler(h.native.Transport(), SchedulerConfig{OrganizationID: h.organization, NativeProjects: map[string]tracker.ProjectID{"local": h.project}, Machine: fixtureSchedulerMachine(h.scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.leaseHold})
+				h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: FixtureSchedulerMachine(h.Scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := h.scheduler.RestoreCompletion(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, candidate, saved); err != nil {
+				if _, err := h.Scheduler.RestoreCompletion(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.Descriptor, Repository: NativeChangeRepository}, candidate, saved); err != nil {
 					t.Fatal(err)
 				}
-				execution = h.scheduler.RunExecution(issue.ID)
-				publicationOwner = execution.(*ownedExecution)
+				execution = h.Scheduler.RunExecution(issue.ID)
+				publicationOwner = execution.(*OwnedExecution)
 				guarded = t.Context()
 			}
 			if test.PublicationUncertain {
@@ -953,23 +953,23 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				return
 			}
 			if test.LandingRestart {
-				before := execution.(*ownedExecution)
+				before := execution.(*OwnedExecution)
 				if err := before.PrepareFinish(guarded, test.Outcome, test.FinalMessage, nil); err != nil || before.NativeChange() == nil || !before.Settled() || before.CompletionData().Outcome != "" {
 					t.Fatalf("inline landing was not deferred before Finish: change=%+v outcome=%q error=%v", before.NativeChange(), before.CompletionData().Outcome, err)
 				}
 				saved := before.CompletionState()
-				machine := fixtureSchedulerMachine(h.scheduler)
-				h.scheduler, err = newTestScheduler(h.native.Transport(), SchedulerConfig{OrganizationID: h.organization, NativeProjects: map[string]tracker.ProjectID{"local": h.project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.leaseHold})
+				machine := FixtureSchedulerMachine(h.Scheduler)
+				h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := h.scheduler.RestoreCompletion(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, candidate, saved); err != nil {
+				if _, err := h.Scheduler.RestoreCompletion(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.Descriptor, Repository: NativeChangeRepository}, candidate, saved); err != nil {
 					t.Fatal(err)
 				}
-				execution = h.scheduler.RunExecution(issue.ID)
+				execution = h.Scheduler.RunExecution(issue.ID)
 				guarded = t.Context()
-				publicationOwner = execution.(*ownedExecution)
-				if publicationOwner.CompletionData().RunID != before.CompletionData().RunID || publicationOwner.CompletionData().AttemptID != before.CompletionData().AttemptID || !sameCompletionLease(publicationOwner.claim.lease, before.claim.lease) {
+				publicationOwner = execution.(*OwnedExecution)
+				if publicationOwner.CompletionData().RunID != before.CompletionData().RunID || publicationOwner.CompletionData().AttemptID != before.CompletionData().AttemptID || !SameCompletionLease(publicationOwner.Claim.Lease, before.Claim.Lease) {
 					t.Fatal("inline landing restart changed run authority")
 				}
 				if err := publicationOwner.PrepareFinish(guarded, test.Outcome, test.FinalMessage, nil); err != nil {
@@ -984,7 +984,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 			}
 			finish := execution.Finish
 			if test.CheckPRBeforeFinish {
-				owner := execution.(*ownedExecution)
+				owner := execution.(*OwnedExecution)
 				_, handler := owner.AgentTools()
 				read := func(name string, arguments any) runner.AgentToolResult {
 					t.Helper()
@@ -998,7 +998,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					}
 					return result
 				}
-				refs, err := h.native.PullRequestReferences(guarded, item)
+				refs, err := h.Native.PullRequestReferences(guarded, item)
 				if err != nil || slices.ContainsFunc(refs, func(ref api.NativePullRequestReference) bool { return ref.Number > 0 }) {
 					t.Fatalf("unconfirmed publication acquired linkage: %+v error=%v", refs, err)
 				}
@@ -1008,7 +1008,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				if owner.CompletionSnapshot().Publication == nil || owner.CompletionData().Finalization != nil || owner.CompletionData().Outcome != "" {
 					t.Fatalf("fixture must confirm real publication before attempt completion: publication=%+v change=%+v data=%+v", owner.CompletionSnapshot().Publication, owner.NativeChange(), owner.CompletionData())
 				}
-				detail, err := h.admin.Change(t.Context(), item, owner.NativeChange().ChangeID)
+				detail, err := h.Admin.Change(t.Context(), item, owner.NativeChange().ChangeID)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1024,11 +1024,11 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				if !found || detail.Change.CurrentVersion != owner.NativeChange().VersionID {
 					t.Fatal("confirmed publication's current native version is missing")
 				}
-				result := read(operatortool.GetChange, operatortool.ChangeArguments{ProjectID: string(h.project), ItemID: string(item), ChangeID: owner.NativeChange().ChangeID})
+				result := read(operatortool.GetChange, operatortool.ChangeArguments{ProjectID: string(h.Project), ItemID: string(item), ChangeID: owner.NativeChange().ChangeID})
 				if !strings.Contains(result.Content, owner.CompletionSnapshot().Publication.External.URL) {
 					t.Fatalf("worker read lost confirmed PR before completion: %s", result.Content)
 				}
-				refs, err = h.native.PullRequestReferences(guarded, item)
+				refs, err = h.Native.PullRequestReferences(guarded, item)
 				if err != nil || !slices.ContainsFunc(refs, func(ref api.NativePullRequestReference) bool {
 					return ref.Number == 7 && ref.URL == owner.CompletionSnapshot().Publication.External.URL
 				}) {
@@ -1040,7 +1040,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					t.Fatalf("reopened publication did not produce a new PR: %+v, %v", publicationOwner.NativeChange(), err)
 				}
 				receipt := *publicationOwner.CompletionSnapshot().Publication
-				if receipt.External.ID != "8" || receipt.External.URL != nativeChangeRepository+"/pull/8" || receipt.Repository != nativeChangeRepository || receipt.BaseRef != "main" || receipt.HeadSHA != head || publicationHead() != head {
+				if receipt.External.ID != "8" || receipt.External.URL != NativeChangeRepository+"/pull/8" || receipt.Repository != NativeChangeRepository || receipt.BaseRef != "main" || receipt.HeadSHA != head || publicationHead() != head {
 					t.Fatalf("reopened publication lost its exact new identity: %+v", receipt)
 				}
 				if err := checks.ReplayPublication(guarded, publicationOwner); err != nil || publicationOwner.CompletionSnapshot().Publication == nil || *publicationOwner.CompletionSnapshot().Publication != receipt || publicationCalls != 1 {
@@ -1070,11 +1070,11 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				if err := execution.(runner.CompletionExecution).PrepareFinish(guarded, test.Outcome, "", nil); err != nil {
 					t.Fatal(err)
 				}
-				owner := execution.(*ownedExecution)
+				owner := execution.(*OwnedExecution)
 				if owner.CompletionSnapshot().Publication != nil || owner.NativeChange().Error == "" || owner.CompletionData().Handoff.EffectState != "ambiguous" || publicationCalls != 1 || owner.CompletionData().Outcome != "" {
 					t.Fatalf("lost response was represented as success: %+v", owner.CompletionData())
 				}
-				detail, err := h.admin.Change(t.Context(), item, owner.NativeChange().ChangeID)
+				detail, err := h.Admin.Change(t.Context(), item, owner.NativeChange().ChangeID)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1086,22 +1086,22 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 			}
 
 			if test.PublicationWriteRefusal != "" {
-				owner := execution.(*ownedExecution)
+				owner := execution.(*OwnedExecution)
 				if err := owner.PrepareFinish(guarded, test.Outcome, "", nil); err != nil || owner.CompletionSnapshot().Publication == nil {
 					t.Fatalf("prepare held publication: %v", err)
 				}
 				switch test.PublicationWriteRefusal {
 				case "version":
-					bundle, err := h.admin.ChangeSource(t.Context(), item, original.Change.ID, original.Change.CurrentVersion)
+					bundle, err := h.Admin.ChangeSource(t.Context(), item, original.Change.ID, original.Change.CurrentVersion)
 					if err != nil {
 						t.Fatal(err)
 					}
 					input := original.Versions[0].ChangeVersionInput
-					if _, err := h.admin.PublishChangeVersion(t.Context(), item, original.Change.ID, tracker.PublishChangeVersion{SourceBundle: bundle, Mutation: tracker.Mutation{IdempotencyKey: t.Name(), LeaseID: owner.claim.lease.ID, FencingToken: owner.claim.lease.FencingToken}, ExpectedVersionID: original.Change.CurrentVersion, ChangeVersionInput: input}); err != nil {
+					if _, err := h.Admin.PublishChangeVersion(t.Context(), item, original.Change.ID, tracker.PublishChangeVersion{SourceBundle: bundle, Mutation: tracker.Mutation{IdempotencyKey: t.Name(), LeaseID: owner.Claim.Lease.ID, FencingToken: owner.Claim.Lease.FencingToken}, ExpectedVersionID: original.Change.CurrentVersion, ChangeVersionInput: input}); err != nil {
 						t.Fatal(err)
 					}
 				case "fence":
-					if err := h.native.Release(t.Context(), owner.claim.lease, "released"); err != nil {
+					if err := h.Native.Release(t.Context(), owner.Claim.Lease, "released"); err != nil {
 						t.Fatal(err)
 					}
 				case "ambiguous":
@@ -1111,7 +1111,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						t.Fatal(err)
 					}
 				case "head":
-					owner.SetDiffSource(nativeChangeDiff(nativeChangeFixtureHead("d"), "README.md"))
+					owner.SetDiffSource(NativeChangeDiff(NativeChangeFixtureHead("d"), "README.md"))
 				case "base":
 					checks.TamperPublication(owner, "base")
 				case "branch":
@@ -1134,7 +1134,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				}
 			}
 			if test.StaleFinalDiff {
-				publicationOwner.SetDiffSource(nativeChangeDiff(base, "README.md"))
+				publicationOwner.SetDiffSource(NativeChangeDiff(base, "README.md"))
 				if err := checks.StoreDiff(guarded, publicationOwner, publicationOwner.CompletionData().Sequence+1); err != nil {
 					t.Fatal(err)
 				}
@@ -1142,11 +1142,11 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 			}
 			finishErr := finish(guarded, test.Outcome)
 			if test.IntegrateAudit && finishErr == nil {
-				owner := execution.(*ownedExecution)
+				owner := execution.(*OwnedExecution)
 				change := owner.NativeChange()
 				now := time.Now().UTC()
-				sessionID := h.completedSession(t, guarded, execution, "security_audit")
-				audit := tracker.SecurityAuditReview{VersionID: change.VersionID, SessionID: sessionID, DiffDigest: policy.Digest([]byte("diff")), Verdict: "pass", Run: securityaudit.Run{ID: sessionID, InvocationID: "integration-audit", ProjectID: string(h.project), IssueID: string(item), Repository: nativeChangeRepository, BaseSHA: change.BaseSHA, HeadSHA: change.HeadSHA, ReviewerVersion: securityaudit.ReviewerVersion, ReviewerDigest: securityaudit.ReviewerDigest(), WorkerPID: 1, WorkerPGID: 1, WorkerStartedAt: now, StartedAt: now, CompletedAt: now, ExitStatus: securityaudit.ExitStatusSuccess, OutputBytes: 1, OutputDigest: securityaudit.OutputDigest("result"), Verdict: "pass", Summary: "No findings"}}
+				sessionID := h.CompletedSession(t, guarded, execution, "security_audit")
+				audit := tracker.SecurityAuditReview{VersionID: change.VersionID, SessionID: sessionID, DiffDigest: policy.Digest([]byte("diff")), Verdict: "pass", Run: securityaudit.Run{ID: sessionID, InvocationID: "integration-audit", ProjectID: string(h.Project), IssueID: string(item), Repository: NativeChangeRepository, BaseSHA: change.BaseSHA, HeadSHA: change.HeadSHA, ReviewerVersion: securityaudit.ReviewerVersion, ReviewerDigest: securityaudit.ReviewerDigest(), WorkerPID: 1, WorkerPGID: 1, WorkerStartedAt: now, StartedAt: now, CompletedAt: now, ExitStatus: securityaudit.ExitStatusSuccess, OutputBytes: 1, OutputDigest: securityaudit.OutputDigest("result"), Verdict: "pass", Summary: "No findings"}}
 				audit.DiffDigest = retainedCapture.Source.DiffSHA256
 				if err := owner.RecordSecurityAudit(guarded, audit); err != nil {
 					t.Fatal(err)
@@ -1156,13 +1156,13 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				}
 			}
 			if test.StaleFinalDiff {
-				owner := execution.(*ownedExecution)
+				owner := execution.(*OwnedExecution)
 				var stored tracker.AttemptDiff
 				path, err := api.NativeAttemptDiffPath(owner.CompletionData().AttemptID)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := h.native.Transport().Request(guarded, http.MethodGet, h.native.Scope()+path, nil, &stored); err != nil || stored.HeadSHA != owner.CompletionSnapshot().WorktreeHead {
+				if err := h.Native.Transport().Request(guarded, http.MethodGet, h.Native.Scope()+path, nil, &stored); err != nil || stored.HeadSHA != owner.CompletionSnapshot().WorktreeHead {
 					t.Fatalf("stored final diff differs from checkpoint: head=%s checkpoint=%s error=%v", stored.HeadSHA, owner.CompletionSnapshot().WorktreeHead, err)
 				}
 			}
@@ -1174,7 +1174,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				if (change.VersionCode == workspace.LandRefusalHeadMoved) != (test.PublicationFailure == "identity") {
 					t.Fatalf("publication failure code = %q for %s refusal", change.VersionCode, test.PublicationFailure)
 				}
-				detail, err := h.admin.Change(t.Context(), item, change.ChangeID)
+				detail, err := h.Admin.Change(t.Context(), item, change.ChangeID)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1183,8 +1183,8 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						t.Fatal("failed publication acquired current-version linkage")
 					}
 				}
-				h.complete(t, issue.ID, change)
-				if h.state(t, issue.ID) != h.review {
+				h.Complete(t, issue.ID, change)
+				if h.State(t, issue.ID) != h.review {
 					t.Fatal("publication blocker bypassed the existing review hold")
 				}
 				return
@@ -1213,17 +1213,17 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 			if test.Land {
 				if test.Integrate {
 					stop()
-					if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+					if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 						t.Fatal(err)
 					}
 					for _, state := range []string{"Todo", "In Progress"} {
-						if err := h.connector.UpdateIssueState(t.Context(), issue.ID, state); err != nil {
+						if err := h.Connector.UpdateIssueState(t.Context(), issue.ID, state); err != nil {
 							t.Fatal(err)
 						}
 					}
-					integrationCandidate := h.claim(t, issue.ID)
-					owner := h.scheduler.RunExecution(issue.ID).(*ownedExecution)
-					owner.SetRepository(nativeChangeRepository)
+					integrationCandidate := h.Claim(t, issue.ID)
+					owner := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
+					owner.SetRepository(NativeChangeRepository)
 					ctx, release, err := owner.Guard(t.Context())
 					if err != nil {
 						t.Fatal(err)
@@ -1233,12 +1233,12 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					if test.IntegrateHead {
 						checkpointHead = head
 					}
-					owner.SetDiffSource(nativeChangeDiff(checkpointHead))
+					owner.SetDiffSource(NativeChangeDiff(checkpointHead))
 					if test.IntegrateChanged {
 						if !test.IntegrateHead {
-							checkpointHead = nativeChangeFixtureHead("e")
+							checkpointHead = NativeChangeFixtureHead("e")
 						}
-						owner.SetDiffSource(nativeChangeDiff(checkpointHead, "README.md"))
+						owner.SetDiffSource(NativeChangeDiff(checkpointHead, "README.md"))
 					}
 					if err := owner.Start(ctx, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
 						t.Fatal(err)
@@ -1279,7 +1279,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						if test.IntegrateHead {
 							wantVersions = 1
 						}
-						detail, err := h.admin.Change(ctx, item, change.ChangeID)
+						detail, err := h.Admin.Change(ctx, item, change.ChangeID)
 						if err != nil || len(detail.Versions) != wantVersions || detail.Change.CurrentVersion != change.VersionID || detail.Change.CurrentLanding() != nil {
 							t.Fatalf("changed source did not retain its new version: detail=%+v error=%v", detail, err)
 						}
@@ -1292,8 +1292,8 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						if err := owner.Finish(ctx, "succeeded"); err != nil {
 							t.Fatal(err)
 						}
-						if h.state(t, issue.ID) == "Done" || owner.CompletionData().Outcome != "succeeded" {
-							t.Fatalf("publication did not finish for review: state=%s outcome=%s", h.state(t, issue.ID), owner.CompletionData().Outcome)
+						if h.State(t, issue.ID) == "Done" || owner.CompletionData().Outcome != "succeeded" {
+							t.Fatalf("publication did not finish for review: state=%s outcome=%s", h.State(t, issue.ID), owner.CompletionData().Outcome)
 						}
 						return
 					}
@@ -1309,7 +1309,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 							t.Fatalf("empty differing-head checkpoint did not enter corrective landing: integrations=%d change=%+v", integrations, change)
 						}
 						refusal := change.Landing
-						if refusal.ChangeID != change.ChangeID || refusal.VersionID != change.VersionID || refusal.HeadSHA != head || refusal.Landed || refusal.RefusalKind != workspace.LandRefusalConflict || refusal.Path != "merge_resolution_pending" || !strings.Contains(refusal.Refusal, "not proven incorporated") {
+						if refusal.ChangeID != change.ChangeID || refusal.VersionID != change.VersionID || refusal.HeadSHA != head || refusal.Landed || refusal.RefusalKind != workspace.LandRefusalConflict || refusal.Path != "" || refusal.Waiting || !strings.Contains(refusal.Refusal, "not proven incorporated") {
 							t.Fatalf("corrective landing lost the typed refusal or source: %+v", refusal)
 						}
 						release()
@@ -1324,14 +1324,14 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 								}
 							}
 							saved := owner.CompletionState()
-							h.scheduler, err = newTestScheduler(h.native.Transport(), SchedulerConfig{OrganizationID: h.organization, NativeProjects: map[string]tracker.ProjectID{"local": h.project}, Machine: fixtureSchedulerMachine(h.scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.leaseHold})
+							h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: FixtureSchedulerMachine(h.Scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
 							if err != nil {
 								t.Fatal(err)
 							}
-							if _, err := h.scheduler.RestoreCompletion(ctx, orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, integrationCandidate, saved); err != nil {
+							if _, err := h.Scheduler.RestoreCompletion(ctx, orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.Descriptor, Repository: NativeChangeRepository}, integrationCandidate, saved); err != nil {
 								t.Fatal(err)
 							}
-							owner = h.scheduler.RunExecution(issue.ID).(*ownedExecution)
+							owner = h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
 							if !reflect.DeepEqual(owner.NativeChange().Landing, refusal) || owner.finalizationSource() == nil || owner.finalizationSource().VersionID != change.VersionID {
 								t.Fatalf("completion restart lost corrective source: %+v", owner.NativeChange())
 							}
@@ -1342,31 +1342,31 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						if err := owner.Finish(ctx, "succeeded"); err != nil {
 							t.Fatal(err)
 						}
-						if owner.CompletionData().Outcome != "succeeded" || owner.CompletionData().TerminalFailure != nil || h.state(t, issue.ID) == "Done" {
-							t.Fatalf("source refusal became a publication failure: outcome=%s failure=%+v state=%s", owner.CompletionData().Outcome, owner.CompletionData().TerminalFailure, h.state(t, issue.ID))
+						if owner.CompletionData().Outcome != "succeeded" || owner.CompletionData().TerminalFailure != nil || h.State(t, issue.ID) == "Done" {
+							t.Fatalf("source refusal became a publication failure: outcome=%s failure=%+v state=%s", owner.CompletionData().Outcome, owner.CompletionData().TerminalFailure, h.State(t, issue.ID))
 						}
-						if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+						if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 							t.Fatal(err)
 						}
 						for _, state := range []string{"Todo", "In Progress"} {
-							if err := h.connector.UpdateIssueState(t.Context(), issue.ID, state); err != nil {
+							if err := h.Connector.UpdateIssueState(t.Context(), issue.ID, state); err != nil {
 								t.Fatal(err)
 							}
 						}
-						h.claim(t, issue.ID)
-						next := h.scheduler.RunExecution(issue.ID).(*ownedExecution)
+						h.Claim(t, issue.ID)
+						next := h.Scheduler.RunExecution(issue.ID).(*OwnedExecution)
 						source, err := next.RecoverChangeSource(t.Context())
 						if err != nil || source.Version.ID != change.VersionID || source.Version.HeadSHA != head || len(source.Bundle) == 0 {
 							t.Fatalf("corrective attempt did not recover published source: source=%+v error=%v", source.Version, err)
 						}
 						target, err := next.LandingTarget(t.Context())
-						if err != nil || !target.MergeResolution || !target.RebaseRequired || target.HeadSHA != head || target.VersionID != change.VersionID {
-							t.Fatalf("corrective attempt did not enter bounded merge resolution: target=%+v error=%v", target, err)
+						if err != nil || target.MergeResolution || !target.RebaseRequired || target.HeadSHA != head || target.VersionID != change.VersionID {
+							t.Fatalf("corrective attempt lost conflict rework target: target=%+v error=%v", target, err)
 						}
 						return
 					}
-					if integrations != 1 || h.state(t, issue.ID) != "Done" {
-						t.Fatalf("finalization did not integrate once: integrations=%d state=%s", integrations, h.state(t, issue.ID))
+					if integrations != 1 || h.State(t, issue.ID) != "Done" {
+						t.Fatalf("finalization did not integrate once: integrations=%d state=%s", integrations, h.State(t, issue.ID))
 					}
 					change := owner.NativeChange()
 					if change == nil || change.Landing == nil || !change.Landing.Landed {
@@ -1375,13 +1375,13 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					if err := owner.ObserveLanding(ctx, *change.Landing); err != nil {
 						t.Fatal(err)
 					}
-					if _, err := h.scheduler.RenewClaim(ctx, issue.ID, time.Now()); err != nil || ctx.Err() != nil {
+					if _, err := h.Scheduler.RenewClaim(ctx, issue.ID, time.Now()); err != nil || ctx.Err() != nil {
 						t.Fatalf("integrated finalization lost its lease: %v cause=%v", err, context.Cause(ctx))
 					}
 					if err := owner.Finish(ctx, "succeeded"); err != nil {
 						t.Fatal(err)
 					}
-					if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+					if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 						t.Fatal(err)
 					}
 					evidence, err := h.latestRuntimeEvidence(t, item)
@@ -1392,8 +1392,8 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					if attempt.Status != "succeeded" || attempt.Outcome != "succeeded" || attempt.ClaimReleasedAt == nil || evidence.CurrentLease != nil || evidence.Change == nil || evidence.Change.Change.CurrentLanding() == nil {
 						t.Fatalf("integration did not finish and release: attempt=%+v lease=%+v", attempt, evidence.CurrentLease)
 					}
-					recovery, err := h.admin.Recovery(t.Context(), item)
-					if err != nil || len(recovery.Attempts) != 2 || len(h.candidatesIn(t, "In Progress")) != 0 || len(h.candidatesIn(t, "Rework")) != 0 {
+					recovery, err := h.Admin.Recovery(t.Context(), item)
+					if err != nil || len(recovery.Attempts) != 2 || len(h.CandidatesIn(t, "In Progress")) != 0 || len(h.CandidatesIn(t, "Rework")) != 0 {
 						t.Fatalf("repeated finalization scheduled another provider attempt: attempts=%d error=%v", len(recovery.Attempts), err)
 					}
 					if f := attempt.Finalization; f == nil || !f.Settled || !f.Reviewed || f.VersionID == "" || f.HeadSHA != head || f.Error != "" || f.VersionError != "" {
@@ -1412,17 +1412,17 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				}
 				landing := execution.(runner.LandingExecution)
 				target, err := landing.LandingTarget(guarded)
-				if err != nil || target.HeadSHA != head || target.VersionID == "" || h.state(t, issue.ID) != "In Progress" {
+				if err != nil || target.HeadSHA != head || target.VersionID == "" || h.State(t, issue.ID) != "In Progress" {
 					t.Fatalf("coding lease lost reviewed source: %+v, %v", target, err)
 				}
 				if err := landing.RecordLanding(guarded, runner.NativeLanding{ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: target.HeadSHA, Landed: true, MergeSHA: strings.Repeat("e", 40), BaseRef: "main", Method: target.Method}); err != nil {
 					t.Fatal(err)
 				}
-				if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+				if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 					t.Fatal(err)
 				}
-				recovery, err := h.admin.Recovery(t.Context(), item)
-				if err != nil || len(recovery.Attempts) != 1 || recovery.Attempts[0].Status != "succeeded" || recovery.Attempts[0].Identity.Role != runner.RoleCode || h.state(t, issue.ID) != "Done" || len(h.candidates(t)) != 0 {
+				recovery, err := h.Admin.Recovery(t.Context(), item)
+				if err != nil || len(recovery.Attempts) != 1 || recovery.Attempts[0].Status != "succeeded" || recovery.Attempts[0].Identity.Role != runner.RoleCode || h.State(t, issue.ID) != "Done" || len(h.Candidates(t)) != 0 {
 					t.Fatalf("direct landing restarted work or lost source identity: %+v, %v", recovery.Attempts, err)
 				}
 				return
@@ -1435,7 +1435,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				if change.VersionError != "" && change.VersionCode != test.VersionCode && change.VersionCode != test.DiffCode && (!test.Repolicy || change.VersionCode != "policy_mismatch") {
 					t.Fatalf("native result lost publication code: %#v", change)
 				}
-				if execution.(*ownedExecution).Settled() {
+				if execution.(*OwnedExecution).Settled() {
 					before := *change
 					for range 3 {
 						if err := execution.(runner.CompletionExecution).PrepareFinish(guarded, test.Outcome, test.FinalMessage, nil); err != nil {
@@ -1446,35 +1446,35 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						}
 					}
 				}
-				h.failChanges.failDetails.Store(false)
-				recovery, err := h.admin.Recovery(t.Context(), item)
+				h.FailChanges.failDetails.Store(false)
+				recovery, err := h.Admin.Recovery(t.Context(), item)
 				if err != nil || len(recovery.Attempts) != 1 || recovery.Attempts[0].Status != "running" {
 					t.Fatalf("unavailable publication evidence recorded success: %#v, %v", recovery.Attempts, err)
 				}
-				stored := h.changes(t, issue.ID)
+				stored := h.Changes(t, issue.ID)
 				if len(stored) != test.WantChanges {
 					t.Fatalf("changes after failed preparation = %#v", stored)
 				}
 				if len(stored) != 0 {
-					detail, err := h.admin.Change(t.Context(), item, stored[0].ID)
+					detail, err := h.Admin.Change(t.Context(), item, stored[0].ID)
 					if err != nil || len(detail.Versions) != test.WantVersions {
 						t.Fatalf("failed preparation changed immutable versions: %#v, %v", detail, err)
 					}
 				}
-				if h.state(t, issue.ID) != "In Progress" {
+				if h.State(t, issue.ID) != "In Progress" {
 					t.Fatal("failed preparation changed the issue lane")
 				}
 				if test.FailCreate || test.FailDiff || test.FailDetail || test.FailVersion || test.DropVersion {
 					if test.ValidationErr != nil {
-						native := execution.(*ownedExecution)
+						native := execution.(*OwnedExecution)
 						saved := native.CompletionState()
 						interrupted, cancel := context.WithCancelCause(guarded)
 						cancel(test.ValidationErr)
-						_, err := h.scheduler.RestoreCompletion(interrupted, orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, candidate, saved)
+						_, err := h.Scheduler.RestoreCompletion(interrupted, orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.Descriptor, Repository: NativeChangeRepository}, candidate, saved)
 						if !errors.Is(err, test.ValidationErr) || errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
 							t.Fatalf("operation interruption revoked deferred authority: %v", err)
 						}
-						var before, after nativeCompletionState
+						var before, after NativeCompletionState
 						if err := json.Unmarshal(saved, &before); err != nil {
 							t.Fatal(err)
 						}
@@ -1485,23 +1485,23 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 							t.Fatal("deferred completion lost its prepared finalization observation")
 						}
 						after.PreparedFinalization.ObservedAt = before.PreparedFinalization.ObservedAt
-						if guarded.Err() != nil || !reflect.DeepEqual(before, after) || h.scheduler.RunExecution(issue.ID) != execution {
+						if guarded.Err() != nil || !reflect.DeepEqual(before, after) || h.Scheduler.RunExecution(issue.ID) != execution {
 							t.Fatal("interrupted validation replaced authority or lost deferred completion")
 						}
-						if _, err := h.native.ValidateLease(t.Context(), native.claim.lease); err != nil {
+						if _, err := h.Native.ValidateLease(t.Context(), native.Claim.Lease); err != nil {
 							t.Fatalf("interrupted validation released original lease: %v", err)
 						}
 					}
-					h.failChanges.fail.Store(false)
-					h.failChanges.failDiffs.Store(false)
-					h.failChanges.failDetails.Store(false)
-					h.failChanges.failVersions.Store(false)
+					h.FailChanges.fail.Store(false)
+					h.FailChanges.failDiffs.Store(false)
+					h.FailChanges.failDetails.Store(false)
+					h.FailChanges.failVersions.Store(false)
 					if test.Restart {
 						stop()
-						before := execution.(*ownedExecution)
+						before := execution.(*OwnedExecution)
 						saved := before.CompletionState()
 						if test.OldCompletionFrame {
-							var state nativeCompletionState
+							var state NativeCompletionState
 							if err := json.Unmarshal(saved, &state); err != nil {
 								t.Fatal(err)
 							}
@@ -1514,17 +1514,17 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						if test.LegacyRestart {
 							saved = nil
 						}
-						machine := fixtureSchedulerMachine(h.scheduler)
+						machine := FixtureSchedulerMachine(h.Scheduler)
 						if test.RestoreRefusal == "machine" {
 							machine.ID = "another-machine"
 						}
 						if test.RestoreRefusal == "released" {
-							if err := h.native.Release(t.Context(), before.claim.lease, "released"); err != nil {
+							if err := h.Native.Release(t.Context(), before.Claim.Lease, "released"); err != nil {
 								t.Fatal(err)
 							}
 						}
 						if test.RestoreRefusal == "fence" {
-							var state nativeCompletionState
+							var state NativeCompletionState
 							if err := json.Unmarshal(saved, &state); err != nil {
 								t.Fatal(err)
 							}
@@ -1534,38 +1534,38 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 								t.Fatal(err)
 							}
 						}
-						leasePolicy := h.descriptor
+						leasePolicy := h.Descriptor
 						if test.RestoreRefusal == "policy" {
-							h.repolicy(t)
+							h.Repolicy(t)
 						}
-						h.scheduler, err = newTestScheduler(h.native.Transport(), SchedulerConfig{OrganizationID: h.organization, NativeProjects: map[string]tracker.ProjectID{"local": h.project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.leaseHold})
+						h.Scheduler, err = NewTestScheduler(h.Native.Transport(), SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.LeaseHold})
 						if err != nil {
 							t.Fatal(err)
 						}
 						if test.RestoreRefusal == "existing" {
-							if err := h.native.Release(t.Context(), before.claim.lease, "released"); err != nil {
+							if err := h.Native.Release(t.Context(), before.Claim.Lease, "released"); err != nil {
 								t.Fatal(err)
 							}
-							current := h.claim(t, issue.ID)
+							current := h.Claim(t, issue.ID)
 							if current.Metadata["hub_fencing_token"] == candidate.Metadata["hub_fencing_token"] {
 								t.Fatal("replacement did not advance fencing")
 							}
-							currentExecution := h.scheduler.RunExecution(issue.ID)
+							currentExecution := h.Scheduler.RunExecution(issue.ID)
 							if err := currentExecution.Validate(t.Context()); err != nil {
 								t.Fatal(err)
 							}
-							if _, err := h.scheduler.RestoreCompletion(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, candidate, saved); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
+							if _, err := h.Scheduler.RestoreCompletion(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.Descriptor, Repository: NativeChangeRepository}, candidate, saved); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
 								t.Fatalf("different valid claim inherited completed result: %v", err)
 							}
-							if h.scheduler.RunExecution(issue.ID) != currentExecution || currentExecution.(*ownedExecution).CompletionSnapshot().Diff != nil || currentExecution.(*ownedExecution).CompletionSnapshot().PreparedOutcome != "" {
+							if h.Scheduler.RunExecution(issue.ID) != currentExecution || currentExecution.(*OwnedExecution).CompletionSnapshot().Diff != nil || currentExecution.(*OwnedExecution).CompletionSnapshot().PreparedOutcome != "" {
 								t.Fatal("refused completion mutated the replacement execution")
 							}
 							return
 						}
-						_, err = h.scheduler.RestoreCompletion(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: leasePolicy, Repository: nativeChangeRepository}, candidate, saved)
+						_, err = h.Scheduler.RestoreCompletion(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: leasePolicy, Repository: NativeChangeRepository}, candidate, saved)
 						if test.RestoreRefusal != "" && test.RestoreRefusal != "renewed" && test.RestoreRefusal != "policy" {
-							if !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) || len(h.scheduler.ActiveExecutions()) != 0 {
-								t.Fatalf("invalid authority restored: claims=%v err=%v", h.scheduler.ActiveExecutions(), err)
+							if !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) || len(h.Scheduler.ActiveExecutions()) != 0 {
+								t.Fatalf("invalid authority restored: claims=%v err=%v", h.Scheduler.ActiveExecutions(), err)
 							}
 							return
 						}
@@ -1573,15 +1573,15 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 							t.Fatal(err)
 						}
 						if test.RestoreRefusal == "renewed" {
-							if _, err := h.scheduler.RenewClaim(t.Context(), issue.ID, time.Now()); err != nil {
+							if _, err := h.Scheduler.RenewClaim(t.Context(), issue.ID, time.Now()); err != nil {
 								t.Fatal(err)
 							}
-							if _, err := h.scheduler.RestoreCompletion(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, candidate, saved); err != nil {
+							if _, err := h.Scheduler.RestoreCompletion(t.Context(), orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.Descriptor, Repository: NativeChangeRepository}, candidate, saved); err != nil {
 								t.Fatal(err)
 							}
 						}
-						execution = h.scheduler.RunExecution(issue.ID)
-						if got := execution.(*ownedExecution); got.CompletionData().RunID != before.CompletionData().RunID || got.CompletionData().AttemptID != before.CompletionData().AttemptID || got.claim.lease.ID != before.claim.lease.ID || got.claim.lease.FencingToken != before.claim.lease.FencingToken || checks.HasDiffSource(got) || got.CompletionSnapshot().Diff == nil || got.CompletionSnapshot().StoredSeq != before.CompletionSnapshot().StoredSeq {
+						execution = h.Scheduler.RunExecution(issue.ID)
+						if got := execution.(*OwnedExecution); got.CompletionData().RunID != before.CompletionData().RunID || got.CompletionData().AttemptID != before.CompletionData().AttemptID || got.Claim.Lease.ID != before.Claim.Lease.ID || got.Claim.Lease.FencingToken != before.Claim.Lease.FencingToken || checks.HasDiffSource(got) || got.CompletionSnapshot().Diff == nil || got.CompletionSnapshot().StoredSeq != before.CompletionSnapshot().StoredSeq {
 							t.Fatalf("restoration changed execution identity or lost stored diff: %+v", got.CompletionData())
 						}
 						guarded = t.Context()
@@ -1596,15 +1596,15 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						t.Fatal(err)
 					}
 					if test.RestoreRefusal == "policy" {
-						retained := execution.(*ownedExecution)
+						retained := execution.(*OwnedExecution)
 						refused := execution.(runner.ChangeExecution).NativeChange()
 						if refused == nil || refused.VersionID != "" || refused.VersionCode != "policy_mismatch" {
 							t.Fatalf("stale policy publication did not fail closed: %+v", refused)
 						}
-						if _, err := h.native.ValidateLease(t.Context(), retained.claim.lease); err != nil {
+						if _, err := h.Native.ValidateLease(t.Context(), retained.Claim.Lease); err != nil {
 							t.Fatalf("configuration change revoked the fenced lease: %v", err)
 						}
-						if retained.CompletionData().PolicyID != retained.claim.lease.PolicyID || retained.CompletionData().PolicyID == h.descriptor.ID || retained.CompletionSnapshot().Diff == nil || retained.CompletionSnapshot().Diff.HeadSHA != head {
+						if retained.CompletionData().PolicyID != retained.Claim.Lease.PolicyID || retained.CompletionData().PolicyID == h.Descriptor.ID || retained.CompletionSnapshot().Diff == nil || retained.CompletionSnapshot().Diff.HeadSHA != head {
 							t.Fatal("configuration change lost pinned execution source")
 						}
 						path, err := api.NativeAttemptDiffPath(retained.CompletionData().AttemptID)
@@ -1612,7 +1612,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 							t.Fatal(err)
 						}
 						var diff tracker.AttemptDiff
-						if err := h.admin.Transport().Request(t.Context(), http.MethodGet, h.admin.Scope()+path, nil, &diff); err != nil || diff.HeadSHA != head || diff.Producer.LeaseID != retained.claim.lease.ID || diff.Producer.FencingToken != retained.claim.lease.FencingToken {
+						if err := h.Admin.Transport().Request(t.Context(), http.MethodGet, h.Admin.Scope()+path, nil, &diff); err != nil || diff.HeadSHA != head || diff.Producer.LeaseID != retained.Claim.Lease.ID || diff.Producer.FencingToken != retained.Claim.Lease.FencingToken {
 							t.Fatalf("configuration change lost the Hub-owned source: %+v, %v", diff, err)
 						}
 						return
@@ -1621,11 +1621,11 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					if republished == nil || republished.Error != "" || republished.VersionError != "" || republished.VersionID == "" || republished.HeadSHA != head {
 						t.Fatalf("publisher did not recover same source: %+v", republished)
 					}
-					stored := h.changes(t, issue.ID)
+					stored := h.Changes(t, issue.ID)
 					if len(stored) != 1 {
 						t.Fatalf("publication retry duplicated change: %+v", stored)
 					}
-					detail, err := h.admin.Change(t.Context(), item, stored[0].ID)
+					detail, err := h.Admin.Change(t.Context(), item, stored[0].ID)
 					wantVersions := 1
 					if test.FailVersion || test.DropVersion {
 						wantVersions = 2
@@ -1637,21 +1637,21 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						t.Fatalf("publication retry duplicated versions: %+v", detail.Versions)
 					}
 					if test.RetainSource {
-						bundle, err := h.admin.ChangeSource(t.Context(), item, stored[0].ID, republished.VersionID)
+						bundle, err := h.Admin.ChangeSource(t.Context(), item, stored[0].ID, republished.VersionID)
 						if err != nil || !bytes.Equal(bundle, retainedCapture.Bundle) {
 							t.Fatalf("deferred publication lost finalized source: %q, %v", bundle, err)
 						}
 					}
-					h.complete(t, issue.ID, republished)
-					recovery, err := h.admin.Recovery(t.Context(), item)
+					h.Complete(t, issue.ID, republished)
+					recovery, err := h.Admin.Recovery(t.Context(), item)
 					if err != nil || len(recovery.Attempts) != 1 || recovery.Attempts[0].Status != "succeeded" {
 						t.Fatalf("publication recovery restarted attempt: %+v error=%v", recovery.Attempts, err)
 					}
 					return
 				}
 				if change.VersionError != "" {
-					h.complete(t, issue.ID, change)
-					if h.state(t, issue.ID) != h.review || len(h.candidates(t)) != 0 {
+					h.Complete(t, issue.ID, change)
+					if h.State(t, issue.ID) != h.review || len(h.Candidates(t)) != 0 {
 						t.Fatal("publication refusal returned to coding instead of review")
 					}
 				}
@@ -1678,11 +1678,11 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						t.Fatalf("native change = %#v, want %#v", *got, want)
 					}
 					if got.ChangeID != "" {
-						stored := h.changes(t, issue.ID)
+						stored := h.Changes(t, issue.ID)
 						if stored[len(stored)-1].ID != got.ChangeID {
 							t.Fatalf("reported change %s is not the item's change %#v", got.ChangeID, stored)
 						}
-						detail, err := h.admin.Change(t.Context(), item, got.ChangeID)
+						detail, err := h.Admin.Change(t.Context(), item, got.ChangeID)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -1699,7 +1699,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 								if current.Source == nil || current.Source.DiffSHA256 != tracker.ChangeSourceDigest(nil) || detail.Versions[0].HeadSHA != test.Published {
 									t.Fatalf("empty revision lost captured source or rewrote its predecessor: %+v", detail.Versions)
 								}
-								bundle, err := h.admin.ChangeSource(t.Context(), item, got.ChangeID, current.ID)
+								bundle, err := h.Admin.ChangeSource(t.Context(), item, got.ChangeID, current.ID)
 								if err != nil || !bytes.Equal(bundle, retainedCapture.Bundle) {
 									t.Fatalf("empty revision lost its retained bundle: %v", err)
 								}
@@ -1722,19 +1722,19 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 								t.Fatal("required PR no edit Rework retained native work but published no operator-visible GitHub PR")
 							}
 							runPublished := test.Published != got.HeadSHA
-							if got.VersionID != current.ID || got.VersionError != "" || detail.Change.CurrentVersion != current.ID || current.HeadSHA != got.HeadSHA || current.BaseSHA != got.BaseSHA || runPublished && (current.RunID == "" || current.AttemptID == "") || current.Repository != nativeChangeRepository || current.Code.Kind != "code" || detail.Summary.Status != map[bool]string{false: "reviewed", true: "needs_evidence"}[test.Reviewer] || got.Reviewed == test.Reviewer {
+							if got.VersionID != current.ID || got.VersionError != "" || detail.Change.CurrentVersion != current.ID || current.HeadSHA != got.HeadSHA || current.BaseSHA != got.BaseSHA || runPublished && (current.RunID == "" || current.AttemptID == "") || current.Repository != NativeChangeRepository || current.Code.Kind != "code" || detail.Summary.Status != map[bool]string{false: "reviewed", true: "needs_evidence"}[test.Reviewer] || got.Reviewed == test.Reviewer {
 								t.Fatalf("version = %#v for native change %#v (summary %#v)", current, got, detail.Summary)
 							}
 						}
 					}
 				}
-				if stored := h.changes(t, issue.ID); len(stored) != wantChanges {
+				if stored := h.Changes(t, issue.ID); len(stored) != wantChanges {
 					t.Fatalf("changes = %#v, want %d", stored, wantChanges)
 				}
 			}
 			checkChange(test.WantChanges, test.WantVersions)
 			if test.RequiredPR {
-				current, err := h.admin.Change(t.Context(), item, original.Change.ID)
+				current, err := h.Admin.Change(t.Context(), item, original.Change.ID)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1746,8 +1746,8 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				if !reflect.DeepEqual(current.Versions, original.Versions) || !reflect.DeepEqual(current.Reviews, original.Reviews) || !reflect.DeepEqual(current.Checks, original.Checks) || !reflect.DeepEqual(current.Change.Landed, original.Change.Landed) {
 					t.Fatal("same-head publication changed immutable version, reviews or CI evidence")
 				}
-				publicationURL := fmt.Sprintf("%s/pull/%d", nativeChangeRepository, publicationNumber)
-				published, err := h.admin.Change(t.Context(), item, original.Change.ID)
+				publicationURL := fmt.Sprintf("%s/pull/%d", NativeChangeRepository, publicationNumber)
+				published, err := h.Admin.Change(t.Context(), item, original.Change.ID)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1756,7 +1756,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					t.Fatalf("operator Change read omitted the verified PR: %+v", version.External)
 				}
 				var pulls []tracker.PullRequestView
-				if err := h.admin.Transport().Request(t.Context(), http.MethodGet, h.admin.Scope()+"/work-items/"+issue.ID+"/pull-requests", nil, &pulls); err != nil {
+				if err := h.Admin.Transport().Request(t.Context(), http.MethodGet, h.Admin.Scope()+"/work-items/"+issue.ID+"/pull-requests", nil, &pulls); err != nil {
 					t.Fatal(err)
 				}
 				if len(pulls) != 1 || pulls[0].Number != publicationNumber || pulls[0].URL != publicationURL {
@@ -1772,7 +1772,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 			}
 			checkChange(test.WantChanges, test.WantVersions)
 			if test.LostPush == "present" {
-				recovery, err := h.admin.Recovery(t.Context(), item)
+				recovery, err := h.Admin.Recovery(t.Context(), item)
 				if err != nil || len(recovery.Attempts) != 1 || publicationPushes != 1 || publicationCalls != 1 || publicationHead() != head {
 					t.Fatalf("publication replay started new delivery: attempts=%d pushes=%d PR creates=%d error=%v", len(recovery.Attempts), publicationPushes, publicationCalls, err)
 				}
@@ -1784,10 +1784,10 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 			}
 			if test.RefreshFinal {
 				var stored tracker.AttemptDiff
-				if err := h.admin.Transport().Request(t.Context(), http.MethodGet, h.admin.Scope()+"/attempts/"+evidence.Attempt.AttemptID+"/diff", nil, &stored); err != nil {
+				if err := h.Admin.Transport().Request(t.Context(), http.MethodGet, h.Admin.Scope()+"/attempts/"+evidence.Attempt.AttemptID+"/diff", nil, &stored); err != nil {
 					t.Fatal(err)
 				}
-				recovery, err := h.admin.Recovery(t.Context(), item)
+				recovery, err := h.Admin.Recovery(t.Context(), item)
 				if err != nil || len(recovery.Attempts) != 1 || recovery.Attempts[0].Status != "succeeded" || recovery.Attempts[0].TerminalFailure != nil || stored.HeadSHA != checkpoint.HeadSHA || stored.Generation.Seq != evidence.Attempt.Sequence {
 					t.Fatalf("final checkpoint did not store and settle the final head once: diff=%+v attempts=%+v error=%v", stored, recovery.Attempts, err)
 				}
@@ -1801,7 +1801,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				t.Fatalf("finalizer fabricated a missing source result: %+v", evidence.Attempt.Finalization)
 			}
 			if test.FinalMessage != "" {
-				recovery, err := h.admin.Recovery(t.Context(), item)
+				recovery, err := h.Admin.Recovery(t.Context(), item)
 				if err != nil || len(recovery.Attempts) != 1 || recovery.Attempts[0].Status != "succeeded" {
 					t.Fatalf("typed receipt lost provider outcome: %#v, %v", recovery.Attempts, err)
 				}
@@ -1809,26 +1809,26 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				if !reflect.DeepEqual(got, test.Disposition) {
 					t.Fatalf("disposition=%#v, want %#v", got, test.Disposition)
 				}
-				page, err := h.admin.Attempts(t.Context(), item, "")
+				page, err := h.Admin.Attempts(t.Context(), item, "")
 				if err != nil || len(page.Items) != 1 || !reflect.DeepEqual(page.Items[0].Disposition, test.Disposition) {
 					t.Fatalf("attempts API disposition = %#v, error = %v", page.Items, err)
 				}
 			}
-			if state := h.state(t, issue.ID); state != "In Progress" {
+			if state := h.State(t, issue.ID); state != "In Progress" {
 				t.Fatalf("the execution moved the item to %s; only the orchestrator moves lanes", state)
 			}
 			if test.ReleasedBlocked {
 				if evidence.CurrentLease == nil || evidence.Scheduling.Outcome != "claimed" {
 					t.Fatalf("workflow exclusion hid the current fenced owner: %+v", evidence.Scheduling)
 				}
-				if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
+				if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
 					t.Fatal(err)
 				}
 				evidence, err := h.latestRuntimeEvidence(t, item)
 				if err != nil || evidence.CurrentLease != nil || evidence.Attempt == nil || evidence.Attempt.Current || evidence.Attempt.ClaimReleasedAt == nil || evidence.Attempt.Status != "succeeded" || !reflect.DeepEqual(evidence.Attempt.Disposition, test.Disposition) {
 					t.Fatalf("released blocked attempt represented as active: %+v, %v", evidence, err)
 				}
-				if len(h.candidates(t)) != 0 {
+				if len(h.Candidates(t)) != 0 {
 					t.Fatal("nondispatchable In Progress unexpectedly became a candidate")
 				}
 				explanation := explain.FromNativeEvidence(evidence)
@@ -1837,8 +1837,8 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				}
 			}
 			if test.PublicationHistory {
-				newVersion := h.publish(t, item, original.Change.ID, head, original.Change.CurrentVersion, base)
-				detail, err := h.admin.Change(t.Context(), item, original.Change.ID)
+				newVersion := h.Publish(t, item, original.Change.ID, head, original.Change.CurrentVersion, base)
+				detail, err := h.Admin.Change(t.Context(), item, original.Change.ID)
 				if err != nil || len(detail.Versions) != 2 || detail.Versions[0].External == nil || detail.Versions[0].External.ID != "7" || detail.Versions[1].External != nil || detail.Change.CurrentVersion != newVersion.ID {
 					t.Fatalf("historical publication was lost or represented as current-head publication: %+v, %v", detail, err)
 				}
@@ -1853,10 +1853,10 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					transitionDetail = test.Disposition.FinalSummary
 				}
 				transitionContext := connector.WithLaneTransitionReason(guarded, transitionReason, transitionDetail)
-				if err := h.connector.UpdateIssueState(transitionContext, issue.ID, "In Review"); err != nil {
+				if err := h.Connector.UpdateIssueState(transitionContext, issue.ID, "In Review"); err != nil {
 					t.Fatal(err)
 				}
-				history, err := h.admin.History(t.Context(), item, "")
+				history, err := h.Admin.History(t.Context(), item, "")
 				if err != nil {
 					t.Fatal(err)
 				}

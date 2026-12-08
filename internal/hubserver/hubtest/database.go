@@ -28,7 +28,7 @@ const DefaultMaxConnections = 3
 
 const reservedConnections = 2
 
-var template = pgtest.NewTemplate(migrate)
+var template = pgtest.NewPooledTemplate(migrate)
 
 func migrate(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, postgres.RolesSQL()); err != nil {
@@ -67,6 +67,10 @@ func Main(m *testing.M) {
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 	}
 	if err := testenv.ClearGitEnvironment(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if err := testenv.ClearManagedGoCacheEnvironment(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

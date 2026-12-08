@@ -35,8 +35,12 @@ func TestPostgresAccessTokenMutationIdentityOutage(t *testing.T) {
 		member := auth.Membership{ID: org + "_owner", UserID: org + "_owner", OrganizationID: "provider_" + org, Status: "active"}
 		member.Role.Slug = "owner"
 		provider.members[member.ID] = member
-		service.config.Hosted.Provider = provider
-		token, _, err := service.hostedSessions.CreateIdentitySession(t.Context(), identity)
+		wrapped := cloneServiceWithConfig(t, service, func(cfg *Config) {
+			hosted := *cfg.Hosted
+			hosted.Provider = provider
+			cfg.Hosted = &hosted
+		})
+		token, _, err := wrapped.hostedSessions.CreateIdentitySession(t.Context(), identity)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -57,7 +61,7 @@ func TestPostgresAccessTokenMutationIdentityOutage(t *testing.T) {
 				request.Header.Set("X-CSRF-Token", hostedCSRF(token))
 				request.AddCookie(&http.Cookie{Name: hostedCookie, Value: token})
 				response := httptest.NewRecorder()
-				service.Handler().ServeHTTP(response, request)
+				wrapped.Handler().ServeHTTP(response, request)
 				requireEntryAuthResponse(t, response.Code, response.Body.String(), fault.want)
 				if provider.calls != provider.failAt {
 					t.Fatalf("session calls=%d want=%d", provider.calls, provider.failAt)

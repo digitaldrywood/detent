@@ -11,6 +11,10 @@ import (
 )
 
 func FromRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate, hubVersion string) runnerauth.Runner {
+	return FromRecordWithCheckOnly(record, now, urgent, hubVersion, false)
+}
+
+func FromRecordWithCheckOnly(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate, hubVersion string, checkOnly bool) runnerauth.Runner {
 	identity, machine := record.Identity, record.Machine
 	if !record.Update.TargetHeld {
 		record.Update.TargetVersion = runnerupdate.Target(hubVersion)
@@ -20,6 +24,7 @@ func FromRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstor
 	}
 	runner := runnerauth.Runner{
 		Binding:             runnerauth.Binding{RunnerID: identity.RunnerID, MachineID: identity.MachineID},
+		CheckOnly:           checkOnly || runnerauth.HasCheckWorkerTag(identity.Tags),
 		OrganizationID:      identity.OrganizationID,
 		Revision:            identity.Revision,
 		LastHeartbeatAt:     identity.LastHeartbeatAt,

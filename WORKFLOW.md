@@ -51,7 +51,7 @@ A plan names the acceptance criteria, the intended code and test changes, valida
 
 - `develop` is the integration branch; start every change from current `origin/develop`. `main` records production promotions of validated tags.
 - Develop takes no pull requests. The runner's native landing lands each change on `develop`; an operator who hand-lands work pushes it directly once the gates pass, then moves the issue to Done.
-- Native landing serializes changes. A clean squash pushes on the finalization receipt; a change that needed a rebase reruns build, short tests for touched packages and lint of touched files on the rebased tree. A failure returns the item to Rework with its output.
+- Native landing serializes changes. A clean squash pushes on the finalization receipt; a change that needed a rebase reruns build, short tests for touched packages (plus Vitest for touched `web/conversation` files), and lint of touched files on the rebased tree. Run targeted non-short integration tests directly (`go test -run ...`) when a change requires them rather than expanding `check-landing` to full package integration suites. A failure returns the item to Rework with its output.
 - `release/vX.Y` branches take only develop commits cherry-picked with `-x`. Never land features on a release branch or merge one back into develop. Develop landing never waits for a release branch.
 
 ## Delivery policy

@@ -80,9 +80,12 @@ func TestPostgresSharedSessionOutages(t *testing.T) {
 				{"invalid session", "session", auth.ErrInvalidSession, http.StatusUnauthorized},
 			} {
 				t.Run(org+path+"/"+test.name, func(t *testing.T) {
-					service.config.AccessRepository = entryAuthFaultRepository{Repository: repository, stage: test.stage, err: test.err}
-					defer func() { service.config.AccessRepository = repository }()
-					response := f.request(t, org, "/organizations/"+org+path, "", func(c *cloudassert.Claims) {
+					wrapped := cloneServiceWithConfig(t, service, func(cfg *Config) {
+						cfg.AccessRepository = entryAuthFaultRepository{Repository: repository, stage: test.stage, err: test.err}
+					})
+					wrappedFixture := f
+					wrappedFixture.services = map[string]*Service{org: wrapped}
+					response := wrappedFixture.request(t, org, "/organizations/"+org+path, "", func(c *cloudassert.Claims) {
 						sharedRouteBrowserClaims(c)
 						c.Method = http.MethodGet
 						if test.stage == "write" {
@@ -118,12 +121,16 @@ func TestPostgresEntryCredentialOutages(t *testing.T) {
 					continue
 				}
 				t.Run(org+"/"+kind+"/"+test.name, func(t *testing.T) {
-					service.config.AccessRepository = entryAuthFaultRepository{Repository: repository, stage: test.stage, err: test.err}
-					if test.stage == "write" {
-						service.config.AccessRepository = entryPrincipalOutageRepository{Repository: repository, err: test.err}
-					}
-					defer func() { service.config.AccessRepository = repository }()
-					response := f.request(t, org, "/organizations/"+org+"/mcp", body, func(c *cloudassert.Claims) {
+					wrapped := cloneServiceWithConfig(t, service, func(cfg *Config) {
+						if test.stage == "write" {
+							cfg.AccessRepository = entryPrincipalOutageRepository{Repository: repository, err: test.err}
+						} else {
+							cfg.AccessRepository = entryAuthFaultRepository{Repository: repository, stage: test.stage, err: test.err}
+						}
+					})
+					wrappedFixture := f
+					wrappedFixture.services = map[string]*Service{org: wrapped}
+					response := wrappedFixture.request(t, org, "/organizations/"+org+"/mcp", body, func(c *cloudassert.Claims) {
 						c.Kind = cloudassert.KindKey
 						c.ProviderOrganization = "provider_" + org
 						c.Key = &apikey.KeyAuthority{ID: "key_" + org + "_" + strings.ReplaceAll(test.name, " ", "_"), CredentialBinding: strings.Repeat("c", 64), Kind: kind, Permission: apikey.ScopeRead, ProjectContext: apikey.ProjectContext{Access: "all"}}

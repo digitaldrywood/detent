@@ -47,9 +47,9 @@ func TestMain(m *testing.M) { os.Exit(testsupport.RunMain(m)) }
 
 func TestNativePlannerAutomaticHandoff(t *testing.T) {
 	factories := Constructors{New: nativechange.NewExecution, Recovered: nativechange.NewRecoveredExecution}
-	repositoryRootOnce.Do(func() { nativeChangeFixtureRoot = os.Getenv("TMPDIR") })
+	RepositoryRootOnce.Do(func() { NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 
-	isolateNativeChangeGit(t)
+	IsolateNativeChangeGit(t)
 	for _, test := range []struct {
 		name             string
 		planReview       string
@@ -73,7 +73,7 @@ func TestNativePlannerAutomaticHandoff(t *testing.T) {
 		{name: "workspace hook failure before provider", failure: "workspace"},
 		{name: "provider failure settles before lease retirement", failure: "provider"},
 		{name: "refused start retains fenced accounting", failure: "refused"},
-		{name: "unconfirmed cleanup preserves completed edits without publishing", failure: "cleanup"},
+		{name: "owned cleanup failure after a finished turn keeps finished work", failure: "cleanup"},
 		{name: "completed provider with exited process preserves staged finalization", failure: "exited"},
 		{name: "historical manual checkpoint resumes implementation", failure: "recovery"},
 		{name: "planning-enabled Todo resumes after a historical code checkpoint", failure: "recovery", planRecoveryRole: runner.RoleCode},
@@ -113,81 +113,81 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		states[1].Transitions = append(states[1].Transitions, "Blocked")
 		states = append(states, tracker.NativeState{Name: "Blocked", Transitions: []string{"Todo"}})
 	}
-	h := newPlannerHub(t, "Human Review", states, factories)
+	h := NewPlannerHub(t, "Human Review", states, factories)
 	checkProvider := planReview == gate.PlanReviewAutomated && !loseLease && !legacy
 	if checkProvider {
-		fixture, _ := schedulerFixtures.Load(h.scheduler)
-		cfg := fixture.(*schedulerFixture).config
+		fixture, _ := SchedulerFixtures.Load(h.Scheduler)
+		cfg := fixture.(*SchedulerFixture).Config
 		cfg.ProviderReports = func() ([]providercapacity.Report, error) {
 			return []providercapacity.Report{{Provider: "openai", Backend: "codex", AccountAlias: "example", Models: []string{"provider_default"}, MaxConcurrent: 1, Availability: "available", ObservedAt: time.Now().UTC()}}, nil
 		}
 		var err error
-		h.scheduler, err = newTestScheduler(h.native.Transport(), cfg)
+		h.Scheduler, err = NewTestScheduler(h.Native.Transport(), cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	previousPolicyID := h.descriptor.ID
-	h.descriptor.Gates.HumanReview = true
-	h.descriptor.Gates.PlanEnabled = planReview != "" || planningRecovery
-	h.descriptor.Gates.PlanReview = planReview
+	previousPolicyID := h.Descriptor.ID
+	h.Descriptor.Gates.HumanReview = true
+	h.Descriptor.Gates.PlanEnabled = planReview != "" || planningRecovery
+	h.Descriptor.Gates.PlanReview = planReview
 	if legacy {
-		h.descriptor.Gates.PlanStopDigest = policy.Digest([]byte(legacyStop))
+		h.Descriptor.Gates.PlanStopDigest = policy.Digest([]byte(legacyStop))
 	}
 	if planReview == "" {
-		h.descriptor.Gates.PlanReview = gate.PlanReviewAutomated
+		h.Descriptor.Gates.PlanReview = gate.PlanReviewAutomated
 	}
-	h.descriptor = h.descriptor.WithID()
-	if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: previousPolicyID, Policy: h.descriptor}); err != nil {
+	h.Descriptor = h.Descriptor.WithID()
+	if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: previousPolicyID, Policy: h.Descriptor}); err != nil {
 		t.Fatal(err)
 	}
-	requestedPolicy := h.descriptor
+	requestedPolicy := h.Descriptor
 	if resumeCase == "policy" {
-		prior := h.descriptor
+		prior := h.Descriptor
 		prior.ConfigDigest = policy.Digest([]byte("prior persisted session policy"))
 		prior = prior.WithID()
-		if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.descriptor.ID, Policy: prior}); err != nil {
+		if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.Descriptor.ID, Policy: prior}); err != nil {
 			t.Fatal(err)
 		}
-		h.descriptor = prior
+		h.Descriptor = prior
 	}
-	issue, err := h.connector.CreateIssue(t.Context(), connector.IssueDraft{Title: "Plan then implement", Body: "Update the README." + issueContractTestSections})
+	issue, err := h.Connector.CreateIssue(t.Context(), connector.IssueDraft{Title: "Plan then implement", Body: "Update the README." + IssueContractTestSections})
 	if err != nil {
 		t.Fatal(err)
 	}
-	confirmIssueContract(t, h.admin, issue.ID)
+	ConfirmIssueContract(t, h.Admin, issue.ID)
 
-	source := nativeChangeSourceRepo(t)
+	source := NativeChangeSourceRepo(t)
 	remote := source
 	if failure == "" || failure == "cleanup" {
 		remote = filepath.Join(t.TempDir(), "remote.git")
-		nativeChangeGit(t, source, "clone", "--bare", "--", source, remote)
+		NativeChangeGit(t, source, "clone", "--bare", "--", source, remote)
 	}
-	nativeChangeGit(t, source, "remote", "add", "origin", nativeChangeRepository)
-	h.configureCloneURL(remote)
-	nativeChangeGit(t, source, "config", "url."+remote+".insteadOf", nativeChangeRepository)
+	NativeChangeGit(t, source, "remote", "add", "origin", NativeChangeRepository)
+	h.ConfigureCloneURL(remote)
+	NativeChangeGit(t, source, "config", "url."+remote+".insteadOf", NativeChangeRepository)
 	hookLog := filepath.Join(t.TempDir(), "worktrees")
 	hooks := workspace.Hooks{AfterCreate: fmt.Sprintf("printf '%%s\\n' \"$PWD\" >> %q", hookLog)}
 	if failure == "workspace" {
 		t.Setenv("WORKSPACE_TEST_PRIVATE_VALUE", "correcthorsebatterystaple")
 		hooks.AfterCreate = "printf '%s\\n' \"$WORKSPACE_TEST_PRIVATE_VALUE\"; exit 127"
 	}
-	backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Hooks: hooks, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
+	backend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{ProcessSource: EmptyProcessSource, Hooks: hooks, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var legacyWorkspacePath string
 	if legacy {
 		item := tracker.NativeWorkItemID(issue.ID)
-		current, err := h.admin.Issue(t.Context(), item)
+		current, err := h.Admin.Issue(t.Context(), item)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := h.admin.UpdateIssue(t.Context(), item, tracker.UpdateIssue{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision, Labels: new([]string{gate.DefaultPlanApprovalLabel})}); err != nil {
+		if _, err := h.Admin.UpdateIssue(t.Context(), item, tracker.UpdateIssue{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision, Labels: new([]string{gate.DefaultPlanApprovalLabel})}); err != nil {
 			t.Fatal(err)
 		}
-		candidate := h.claim(t, issue.ID)
-		old := h.scheduler.RunExecution(issue.ID)
+		candidate := h.Claim(t, issue.ID)
+		old := h.Scheduler.RunExecution(issue.ID)
 		if err := old.Start(t.Context(), tracker.NativeExecutionIdentity{Role: runner.RolePlan, Backend: "codex", Model: "provider_default"}); err != nil {
 			t.Fatal(err)
 		}
@@ -204,8 +204,8 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 				if err := os.WriteFile(filepath.Join(info.Path, "legacy-source.txt"), []byte("retained source\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				nativeChangeGit(t, info.Path, "add", "legacy-source.txt")
-				nativeChangeGit(t, info.Path, "commit", "-m", "retained source")
+				NativeChangeGit(t, info.Path, "add", "legacy-source.txt")
+				NativeChangeGit(t, info.Path, "commit", "-m", "retained source")
 			}
 			source, err := backend.(workspace.RecoveryStateProvider).RecoveryState(t.Context(), info, target)
 			if err != nil {
@@ -221,31 +221,31 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		mutation := api.NativeMutationKey()
 		mutation.LeaseID, mutation.FencingToken = old.Recovery().Lease.ID, old.Recovery().Lease.FencingToken
 		artifact := "## Detent Plan\n\n### Artifact\n\n" + legacyDraft + "\n\n<!-- detent-plan-completion:" + strings.Repeat("a", 64) + " -->"
-		if _, err := h.native.CreateComment(t.Context(), item, tracker.CreateComment{Mutation: mutation, Body: artifact}); err != nil {
+		if _, err := h.Native.CreateComment(t.Context(), item, tracker.CreateComment{Mutation: mutation, Body: artifact}); err != nil {
 			t.Fatal(err)
 		}
-		current, err = h.native.Issue(t.Context(), item)
+		current, err = h.Native.Issue(t.Context(), item)
 		if err != nil {
 			t.Fatal(err)
 		}
 		mutation.IdempotencyKey = api.NativeMutationKey().IdempotencyKey
-		if _, err := h.native.Transition(t.Context(), item, tracker.Transition{Mutation: mutation, ExpectedRevision: current.Revision, State: legacyStop, Reason: "worker_progress"}); err != nil {
+		if _, err := h.Native.Transition(t.Context(), item, tracker.Transition{Mutation: mutation, ExpectedRevision: current.Revision, State: legacyStop, Reason: "worker_progress"}); err != nil {
 			t.Fatal(err)
 		}
 		if err := old.(runner.CompletionExecution).PrepareFinish(t.Context(), "succeeded", legacyDraft, nil); err != nil {
 			t.Fatal(err)
 		}
-		if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "orchestrator_release"); err != nil {
+		if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "orchestrator_release"); err != nil {
 			t.Fatal(err)
 		}
-		fixture, _ := schedulerFixtures.Load(h.scheduler)
-		cfg := fixture.(*schedulerFixture).config
-		h.scheduler, err = newTestScheduler(h.native.Transport(), cfg)
+		fixture, _ := SchedulerFixtures.Load(h.Scheduler)
+		cfg := fixture.(*SchedulerFixture).Config
+		h.Scheduler, err = NewTestScheduler(h.Native.Transport(), cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
-		h.native.ApplyHeartbeatChanges(nil)
-		recovery, err := h.admin.Recovery(t.Context(), item)
+		h.Native.ApplyHeartbeatChanges(nil)
+		recovery, err := h.Admin.Recovery(t.Context(), item)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -256,22 +256,22 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		if legacyCheckpoint != "none" && (!owner.Checkpoint.PreservesSource() || owner.Checkpoint.WorktreeState != legacyCheckpoint) {
 			t.Fatalf("legacy source checkpoint not preserved: %+v", owner.Checkpoint)
 		}
-		receipts, err := h.admin.ItemPhaseReceipts(t.Context(), item)
+		receipts, err := h.Admin.ItemPhaseReceipts(t.Context(), item)
 		if err != nil || len(receipts) != 0 {
 			t.Fatalf("legacy attempt unexpectedly has phase receipts: %v, %v", receipts, err)
 		}
-		resolved, _, err := h.admin.ResolvePlan(t.Context(), recovery, h.descriptor, receipts)
+		resolved, _, err := h.Admin.ResolvePlan(t.Context(), recovery, h.Descriptor, receipts)
 		if err != nil || resolved == nil || *resolved != (tracker.NativePlanState{}) {
 			t.Fatalf("legacy %s checkpoint must request a fresh plan: %+v, %v", legacyCheckpoint, resolved, err)
 		}
 	}
-	sessions := api.NewRunnerSessions(h.native)
+	sessions := api.NewRunnerSessions(h.Native)
 	var preserved *tracker.NativeCheckpoint
 	var preservedAttemptID string
 	var preservedRecovery tracker.NativeRecovery
 	var preservedChanges []tracker.ChangeRequest
 	if failure == "recovery" {
-		candidate := h.claim(t, issue.ID)
+		candidate := h.Claim(t, issue.ID)
 		info, err := backend.Create(t.Context(), workspace.Issue{ProjectID: "local", ID: issue.ID, Identifier: issue.Identifier, BranchName: candidate.BranchName})
 		if err != nil {
 			t.Fatal(err)
@@ -280,8 +280,8 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 			if err := os.WriteFile(filepath.Join(info.Path, "README.md"), []byte("preserved source\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			nativeChangeGit(t, info.Path, "add", "README.md")
-			nativeChangeGit(t, info.Path, "commit", "-m", "preserved source")
+			NativeChangeGit(t, info.Path, "add", "README.md")
+			NativeChangeGit(t, info.Path, "commit", "-m", "preserved source")
 		}
 		if resumeCase == "dirty" {
 			if err := os.WriteFile(filepath.Join(info.Path, "README.md"), []byte("retained dirty source\n"), 0o600); err != nil {
@@ -292,11 +292,11 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		if err != nil {
 			t.Fatal(err)
 		}
-		execution := h.scheduler.RunExecution(issue.ID)
+		execution := h.Scheduler.RunExecution(issue.ID)
 		if execution == nil {
 			t.Fatal("claimed issue has no native execution")
 		}
-		preservedAttemptID = execution.(*ownedExecution).CompletionData().AttemptID
+		preservedAttemptID = execution.(*OwnedExecution).CompletionData().AttemptID
 		execution.(runner.DiffExecution).SetDiffSource(func(ctx context.Context) (tracker.AttemptDiffRequest, bool) {
 			diff, err := workspace.GitFileDiffs(ctx, info.Path, workspace.AttemptBase(ctx, source), tracker.MaxDiffBytes)
 			if err != nil {
@@ -319,7 +319,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 			if resumeCase != "dirty" && (len(state.TrackedPaths) != 0 || len(state.UntrackedPaths) != 0 || state.UnpushedCommits != 0) {
 				t.Fatalf("resume refusal setup is not clean: tracked=%d untracked=%d unpushed=%d", len(state.TrackedPaths), len(state.UntrackedPaths), state.UnpushedCommits)
 			}
-			started := h.clock().UTC()
+			started := h.Clock().UTC()
 			identity := agentidentity.Configured("codex", "codex", "", recordedRole, "provider_default", "openai", "", "", started)
 			localAttempt := int64(issue.Number)
 			sessionContext := sessions.BindExecution(t.Context(), execution)
@@ -327,7 +327,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := sessions.FinishSession(sessionContext, session, store.SessionFinish{Turns: 1, CompletedAt: h.clock().UTC(), FinalState: "failed", ProviderThreadID: "recorded-thread", ProviderSessionID: "recorded-session"}); err != nil {
+			if err := sessions.FinishSession(sessionContext, session, store.SessionFinish{Turns: 1, CompletedAt: h.Clock().UTC(), FinalState: "failed", ProviderThreadID: "recorded-thread", ProviderSessionID: "recorded-session"}); err != nil {
 				t.Fatal(err)
 			}
 			if err := execution.(runner.RuntimeExecution).ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{LocalAttemptID: localAttempt, Generation: 1, Phase: "implementation", HeartbeatAt: started, Identity: identity}); err != nil {
@@ -348,51 +348,51 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		if err := execution.Finish(t.Context(), "interrupted"); err != nil {
 			t.Fatal(err)
 		}
-		if err := h.scheduler.ReleaseClaim(t.Context(), issue.ID, "interrupted"); err != nil {
+		if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "interrupted"); err != nil {
 			t.Fatal(err)
 		}
-		if err := h.native.Release(t.Context(), execution.Recovery().Lease, "released"); err != nil {
+		if err := h.Native.Release(t.Context(), execution.Recovery().Lease, "released"); err != nil {
 			t.Fatal(err)
 		}
 		if planningRecovery {
 			if resumeCase != "" {
-				change, err := h.admin.CreateChange(t.Context(), tracker.NativeWorkItemID(issue.ID), tracker.CreateChange{Mutation: api.NativeMutationKey(), Title: "Preserved current Change"})
+				change, err := h.Admin.CreateChange(t.Context(), tracker.NativeWorkItemID(issue.ID), tracker.CreateChange{Mutation: api.NativeMutationKey(), Title: "Preserved current Change"})
 				if err != nil {
 					t.Fatal(err)
 				}
-				h.publish(t, tracker.NativeWorkItemID(issue.ID), change.ID, state.HeadSHA, "", state.HeadSHA)
+				h.Publish(t, tracker.NativeWorkItemID(issue.ID), change.ID, state.HeadSHA, "", state.HeadSHA)
 			}
-			preservedRecovery, err = h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
+			preservedRecovery, err = h.Admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
 			if err != nil || len(preservedRecovery.Attempts) != 1 || preservedRecovery.Attempts[0].Identity == nil || preservedRecovery.Attempts[0].Identity.Role != planRecoveryRole || preservedRecovery.Issue.State != "Todo" {
 				t.Fatalf("planning refusal setup did not preserve a Todo source receipt: role=%s attempts=%d change=%v state=%s error=%v", planRecoveryRole, len(preservedRecovery.Attempts), preservedRecovery.Change, preservedRecovery.Issue.State, err)
 			}
-			preservedChanges = h.changes(t, issue.ID)
+			preservedChanges = h.Changes(t, issue.ID)
 			if resumeCase != "" && (preservedRecovery.Change == nil || preservedRecovery.Change.ChangeID == "" || preservedRecovery.Change.VersionID == "" || preservedRecovery.ChangeDetail == nil || len(preservedChanges) != 1 || preservedChanges[0].CurrentVersion == "") {
 				t.Fatal("resume refusal setup has no genuine current Change version")
 			}
 		}
 	}
 	if resumeCase == "policy" {
-		if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.descriptor.ID, Policy: requestedPolicy}); err != nil {
+		if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.Descriptor.ID, Policy: requestedPolicy}); err != nil {
 			t.Fatal(err)
 		}
-		h.descriptor = requestedPolicy
+		h.Descriptor = requestedPolicy
 	}
-	plan := gate.PlanConfig{Enabled: h.descriptor.Gates.PlanEnabled, Review: h.descriptor.Gates.PlanReview}
+	plan := gate.PlanConfig{Enabled: h.Descriptor.Gates.PlanEnabled, Review: h.Descriptor.Gates.PlanReview}
 	provider := &nativePlanningAgent{failure: failure, humanReview: planReview == gate.PlanReviewBoth}
 	if legacy {
 		plan.Stop = legacyStop
 		provider.beforeImplementation = func(ctx context.Context) error {
-			claim, owned := h.scheduler.ExecutionClaim(issue.ID)
+			claim, owned := h.Scheduler.ExecutionClaim(issue.ID)
 			if !owned {
 				return errors.New("implementation has no current claim")
 			}
-			receipts, err := h.admin.ItemPhaseReceipts(ctx, tracker.NativeWorkItemID(issue.ID))
+			receipts, err := h.Admin.ItemPhaseReceipts(ctx, tracker.NativeWorkItemID(issue.ID))
 			if err != nil {
 				return err
 			}
 			if !slices.ContainsFunc(receipts, func(receipt tracker.NativePhaseReceipt) bool {
-				return receipt.Phase == "plan" && receipt.PolicyID == h.descriptor.ID &&
+				return receipt.Phase == "plan" && receipt.PolicyID == h.Descriptor.ID &&
 					receipt.LeaseID == claim.Lease.ID && receipt.FencingToken == claim.Lease.FencingToken
 			}) {
 				return errors.New("implementation started before fresh plan publication")
@@ -401,12 +401,12 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		}
 	}
 
-	workflowConfig := config.Config{Policy: h.descriptor, Plan: plan, Gate: gate.Config{Run: "true"}, Tracker: config.Tracker{Kind: config.TrackerHubNative}}
+	workflowConfig := config.Config{Policy: h.Descriptor, Plan: plan, Gate: gate.Config{Run: "true"}, Tracker: config.Tracker{Kind: config.TrackerHubNative}}
 	if failure == "provider" || failure == "refused" {
 		workflowConfig.Agents.Routes = []config.AgentRoute{{Name: "default", Backend: config.DefaultAgentBackendID, Model: "example-model", Default: true}}
 	}
-	agentDeps := runner.Dependencies{ProcessSource: emptyProcessSource,
-		ProjectID: "local", Store: api.NewRunnerSessions(h.native),
+	agentDeps := runner.Dependencies{ProcessSource: EmptyProcessSource,
+		ProjectID: "local", Store: api.NewRunnerSessions(h.Native),
 		Workflow:  config.Workflow{Config: workflowConfig, Prompt: "Complete the issue"},
 		Workspace: backend, AgentBackend: provider,
 		ReapWorkspaceProcesses: func(context.Context, string, time.Duration) (int, error) {
@@ -421,7 +421,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		t.Fatal(err)
 	}
 	finished := make(chan nativePlanFinish, 4)
-	transport := &nativePlanTransport{next: h.failChanges, native: h.native, item: tracker.NativeWorkItemID(issue.ID), realRelease: failure == "", finished: finished, lost: make(chan nativePlanFinish, 1)}
+	transport := &nativePlanTransport{next: h.FailChanges, native: h.Native, item: tracker.NativeWorkItemID(issue.ID), realRelease: failure == "", finished: finished, lost: make(chan nativePlanFinish, 1)}
 	transport.loseLease.Store(loseLease)
 	transport.lossPhase = "plan"
 	if humanPlan {
@@ -435,30 +435,30 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 			return nil
 		}
 	}
-	fixtureClient(h.native.Transport()).requests.Store(transport)
+	FixtureClient(h.Native.Transport()).Requests.Store(transport)
 	if failure == "recovery" && !manualCheckpoint && !cleanCheckpoint {
-		fixtureClient(h.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+		FixtureClient(h.Native.Transport()).Requests.Store(ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
 			if planningRecovery && request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/release") {
-				current, readErr := h.native.Issue(request.Context(), tracker.NativeWorkItemID(issue.ID))
-				claim, claimed := h.scheduler.ExecutionClaim(issue.ID)
+				current, readErr := h.Native.Issue(request.Context(), tracker.NativeWorkItemID(issue.ID))
+				claim, claimed := h.Scheduler.ExecutionClaim(issue.ID)
 				var authorityErr error
 				if claimed {
-					_, authorityErr = h.native.ValidateLease(request.Context(), claim.Lease)
+					_, authorityErr = h.Native.ValidateLease(request.Context(), claim.Lease)
 				}
-				response, releaseErr := h.failChanges.RoundTrip(request)
+				response, releaseErr := h.FailChanges.RoundTrip(request)
 				finished <- nativePlanFinish{state: current.State, authorityLive: claimed && authorityErr == nil, err: errors.Join(readErr, authorityErr, releaseErr)}
 				return response, releaseErr
 			}
-			response, err := h.failChanges.RoundTrip(request)
+			response, err := h.FailChanges.RoundTrip(request)
 			if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/release") {
-				current, readErr := h.native.Issue(request.Context(), tracker.NativeWorkItemID(issue.ID))
+				current, readErr := h.Native.Issue(request.Context(), tracker.NativeWorkItemID(issue.ID))
 				finished <- nativePlanFinish{state: current.State, err: errors.Join(err, readErr)}
 			}
 			return response, err
 		}))
 	}
 	orchCfg := orchestrator.Config{
-		Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.descriptor, Plan: plan,
+		Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.Descriptor, Plan: plan,
 		PollInterval: time.Hour, MaxConcurrentAgents: 1,
 		ActiveStates: []string{"Todo", "In Progress"}, ObservedStates: []string{"Human Review"}, TerminalStates: []string{"Done"},
 	}
@@ -474,9 +474,9 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	if failure == "" {
 		logs = t.Output()
 	}
-	dependencies := orchestrator.Dependencies{Connector: h.connector, Scheduling: h.scheduler, Runner: runBackend, Logger: slog.New(slog.NewTextHandler(logs, nil))}
+	dependencies := orchestrator.Dependencies{Connector: h.Connector, Scheduling: h.Scheduler, Runner: runBackend, Logger: slog.New(slog.NewTextHandler(logs, nil))}
 	released := make(chan error, 1)
-	releaseScheduler := &nativePlanReleaseScheduler{Scheduler: h.scheduler}
+	releaseScheduler := &nativePlanReleaseScheduler{Scheduler: h.Scheduler}
 	if failure == "workspace" {
 		releaseScheduler.released = released
 	}
@@ -505,7 +505,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	if failure == "workspace" {
 		select {
 		case releaseErr := <-released:
-			current, readErr := h.admin.Issue(t.Context(), tracker.NativeWorkItemID(issue.ID))
+			current, readErr := h.Admin.Issue(t.Context(), tracker.NativeWorkItemID(issue.ID))
 			finished <- nativePlanFinish{state: current.State, err: errors.Join(releaseErr, readErr)}
 		case <-testenv.WaitContext(t, t.Context()).Done():
 			t.Fatal("workspace setup failure did not release its claim")
@@ -517,12 +517,12 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	}
 	restart := func() {
 		stopOrchestrator()
-		h.native.ApplyHeartbeatChanges(nil)
+		h.Native.ApplyHeartbeatChanges(nil)
 		replacementSource := filepath.Join(t.TempDir(), "source")
-		nativeChangeGit(t, source, "clone", "--", remote, replacementSource)
-		nativeChangeGit(t, replacementSource, "remote", "set-url", "origin", nativeChangeRepository)
-		nativeChangeGit(t, replacementSource, "config", "url."+remote+".insteadOf", nativeChangeRepository)
-		agentDeps.Workspace, err = workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{ProcessSource: emptyProcessSource, Hooks: hooks, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: replacementSource, AutoBranch: true})
+		NativeChangeGit(t, source, "clone", "--", remote, replacementSource)
+		NativeChangeGit(t, replacementSource, "remote", "set-url", "origin", NativeChangeRepository)
+		NativeChangeGit(t, replacementSource, "config", "url."+remote+".insteadOf", NativeChangeRepository)
+		agentDeps.Workspace, err = workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{ProcessSource: EmptyProcessSource, Hooks: hooks, Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: replacementSource, AutoBranch: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -565,24 +565,24 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		case <-testenv.WaitContext(t, t.Context()).Done():
 			t.Fatal("plan did not release for human approval")
 		}
-		current, err := h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
+		current, err := h.Admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
 		if err != nil || len(current.Attempts) == 0 || current.Attempts[len(current.Attempts)-1].Disposition == nil || !current.Attempts[len(current.Attempts)-1].Disposition.HumanAction ||
-			provider.plans.Load() != wantPlans || provider.implementations.Load() != 0 || len(h.candidates(t)) != 0 {
+			provider.plans.Load() != wantPlans || provider.implementations.Load() != 0 || len(h.Candidates(t)) != 0 {
 			t.Fatalf("plan approval did not hold code: attempts=%+v error=%v", current.Attempts, err)
 		}
 		if loseLease {
-			receipts, err := h.admin.ItemPhaseReceipts(t.Context(), current.Issue.WorkItemID)
+			receipts, err := h.Admin.ItemPhaseReceipts(t.Context(), current.Issue.WorkItemID)
 			if err != nil || len(receipts) < 2 || receipts[0].Phase != "plan_draft" || receipts[0].AttemptID != current.Attempts[len(current.Attempts)-1].AttemptID || receipts[0].InputDigest != receipts[1].InputDigest {
 				t.Fatalf("replacement question is not bound to the same draft: %+v, %v", receipts, err)
 			}
 		}
 		stopOrchestrator()
-		direction, err := h.admin.Transition(t.Context(), current.Issue.WorkItemID, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Issue.Revision, State: "Todo", Reason: "user_requested", ReasonDetail: "Approve plan"})
+		direction, err := h.Admin.Transition(t.Context(), current.Issue.WorkItemID, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Issue.Revision, State: "Todo", Reason: "user_requested", ReasonDetail: "Approve plan"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if answerHistory {
-			transitions, err := h.admin.RecentWorkflowTransitions(t.Context(), direction.WorkItemID, 1)
+			transitions, err := h.Admin.RecentWorkflowTransitions(t.Context(), direction.WorkItemID, 1)
 			if err != nil || len(transitions) != 1 || transitions[0].Data.BlockerAttemptID != current.Attempts[len(current.Attempts)-1].AttemptID {
 				t.Fatalf("answer did not record the draft attempt identity: %v %v", transitions, err)
 			}
@@ -591,25 +591,25 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 				t.Fatal(err)
 			}
 			var unrelated tracker.Page[tracker.CollaborationEvent]
-			if err := h.admin.Transport().Request(t.Context(), http.MethodGet, h.admin.Scope()+path+"/history?blocker_attempt_id=attempt_unrelated", nil, &unrelated); err != nil || len(unrelated.Items) != 0 {
+			if err := h.Admin.Transport().Request(t.Context(), http.MethodGet, h.Admin.Scope()+path+"/history?blocker_attempt_id=attempt_unrelated", nil, &unrelated); err != nil || len(unrelated.Items) != 0 {
 				t.Fatalf("answer lookup returned an unrelated attempt: %v %v", unrelated.Items, err)
 			}
 			for _, state := range []string{"In Progress", "Todo", "In Progress", "Todo"} {
-				direction, err = h.admin.Transition(t.Context(), direction.WorkItemID, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: direction.Revision, State: state, Reason: "user_requested"})
+				direction, err = h.Admin.Transition(t.Context(), direction.WorkItemID, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: direction.Revision, State: state, Reason: "user_requested"})
 				if err != nil {
 					t.Fatal(err)
 				}
 			}
 		}
-		recovery, err := h.admin.Recovery(t.Context(), direction.WorkItemID)
+		recovery, err := h.Admin.Recovery(t.Context(), direction.WorkItemID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		receipts, err := h.admin.ItemPhaseReceipts(t.Context(), direction.WorkItemID)
+		receipts, err := h.Admin.ItemPhaseReceipts(t.Context(), direction.WorkItemID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		resolved, _, err := h.admin.ResolvePlan(t.Context(), recovery, h.descriptor, receipts)
+		resolved, _, err := h.Admin.ResolvePlan(t.Context(), recovery, h.Descriptor, receipts)
 		if err != nil || resolved == nil || resolved.Answer != "Approve plan" {
 			t.Fatalf("recorded answer did not resolve: %+v, %v", resolved, err)
 		}
@@ -643,7 +643,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 				}
 			}
 			if got.state != want {
-				recovery, readErr := h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
+				recovery, readErr := h.Admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
 				var last *tracker.NativeTerminalFailure
 				if len(recovery.Attempts) > 0 {
 					last = recovery.Attempts[len(recovery.Attempts)-1].TerminalFailure
@@ -655,24 +655,9 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 			t.Fatalf("native handoff did not finish: running=%v retry=%v", len(state.Running), state.Retry)
 		}
 	}
-	changes := h.changes(t, issue.ID)
-	if failure == "cleanup" {
-		current, err := h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
-		if err != nil || len(current.Attempts) != 1 || len(changes) != 0 || provider.calls.Load() != 1 {
-			t.Fatalf("unconfirmed cleanup lost the attempt or published source: attempts=%v changes=%v calls=%d error=%v", current.Attempts, changes, provider.calls.Load(), err)
-		}
-		failure := current.Attempts[0].TerminalFailure
-		if failure == nil || failure.Attribution != "instance" || !strings.Contains(failure.Error, "owned child cleanup deadline") {
-			t.Fatalf("unconfirmed cleanup lost the instance failure: %+v", failure)
-		}
-		staged, err := exec.CommandContext(t.Context(), "git", "-C", provider.workspace, "diff", "--cached", "--name-only").Output()
-		if err != nil || strings.TrimSpace(string(staged)) != "CHANGE.md" {
-			t.Fatalf("unconfirmed cleanup discarded staged edits: %q, %v", staged, err)
-		}
-		return
-	}
+	changes := h.Changes(t, issue.ID)
 	if failure == "workspace" {
-		current, err := h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
+		current, err := h.Admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
 		if err != nil || len(current.Attempts) != 1 || provider.calls.Load() != 0 || len(changes) != 0 {
 			t.Fatalf("setup failure lost receipt or started provider: attempts=%+v changes=%v calls=%d err=%v", current.Attempts, changes, provider.calls.Load(), err)
 		}
@@ -687,7 +672,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		return
 	}
 	if failure == "cleanup" {
-		current, err := h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
+		current, err := h.Admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
 		if err != nil || len(current.Attempts) != 1 || provider.calls.Load() != 1 || len(changes) != 0 {
 			t.Fatalf("cleanup failure lost receipt or published Change: attempts=%+v changes=%v calls=%d err=%v", current.Attempts, changes, provider.calls.Load(), err)
 		}
@@ -701,7 +686,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		return
 	}
 	if manualCheckpoint || cleanCheckpoint {
-		current, err := h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
+		current, err := h.Admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -723,12 +708,12 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 				t.Fatalf("clean restart did not advance the existing Change cleanly: verified=%d changes=%v", provider.resumeVerified.Load(), changes)
 			}
 		}
-		nativeChangeGit(t, provider.workspace, "merge-base", "--is-ancestor", preserved.HeadSHA, "HEAD")
+		NativeChangeGit(t, provider.workspace, "merge-base", "--is-ancestor", preserved.HeadSHA, "HEAD")
 		return
 	}
 	if failure == "recovery" {
 		testenv.WaitUntil(t, t.Context(), func() error {
-			current, err := h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
+			current, err := h.Admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
 			if err != nil {
 				return err
 			}
@@ -743,7 +728,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		})
 	}
 	if planningRecovery {
-		current, err := h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
+		current, err := h.Admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
 		if err != nil || current.Issue.State != "Todo" || (len(current.Attempts) != len(preservedRecovery.Attempts)+1 || !reflect.DeepEqual(current.Attempts[:len(current.Attempts)-1], preservedRecovery.Attempts)) || !reflect.DeepEqual(current.Change, preservedRecovery.Change) || !reflect.DeepEqual(current.ChangeDetail, preservedRecovery.ChangeDetail) || provider.calls.Load() != 0 || !reflect.DeepEqual(changes, preservedChanges) {
 			t.Errorf("planning refusal changed preserved evidence: state=%s receipt_unchanged=%v change_unchanged=%v calls=%d changes=%d error=%v", current.Issue.State, reflect.DeepEqual(current.Attempts, preservedRecovery.Attempts), reflect.DeepEqual(current.Change, preservedRecovery.Change), provider.calls.Load(), len(changes), err)
 		}
@@ -777,12 +762,12 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 				t.Fatalf("failed native staged source = %q, error=%v", staged, err)
 			}
 		}
-		current, err := h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
+		current, err := h.Admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
 		if err != nil || len(current.Attempts) != 1 || current.Attempts[0].Status != "failed" {
 			t.Fatalf("native failed outcome = %+v, error=%v", current.Attempts, err)
 		}
 		attempt := current.Attempts[0]
-		spend, err := h.native.IssueTokenSpend(t.Context(), store.IssueIdentity{ProjectID: "local", IssueID: issue.ID})
+		spend, err := h.Native.IssueTokenSpend(t.Context(), store.IssueIdentity{ProjectID: "local", IssueID: issue.ID})
 		wantSessions := int64(1)
 		if failure == "refused" {
 			wantSessions = 0
@@ -798,11 +783,11 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 			if attempt.Finalization != nil || attempt.ClaimReleasedAt == nil || attempt.Runtime.Completion != nil {
 				t.Fatalf("provider failure fabricated Change or acceptance evidence: %+v", attempt)
 			}
-			evidence, err := h.admin.RuntimeEvidence(t.Context(), tracker.NativeWorkItemID(issue.ID), attempt.AttemptID)
+			evidence, err := h.Admin.RuntimeEvidence(t.Context(), tracker.NativeWorkItemID(issue.ID), attempt.AttemptID)
 			if err != nil || evidence.Attempt == nil || evidence.Attempt.AttemptID != attempt.AttemptID || evidence.Attempt.FencingToken != attempt.FencingToken || evidence.Attempt.TerminalFailure == nil || evidence.Attempt.TerminalFailure.TurnStartRefused != (failure == "refused") {
 				t.Fatalf("runtime read lost fenced failure: %+v, %v", evidence.Attempt, err)
 			}
-			history, err := h.admin.History(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
+			history, err := h.Admin.History(t.Context(), tracker.NativeWorkItemID(issue.ID), "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -831,7 +816,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		return
 	}
 	if len(changes) != 1 || changes[0].CurrentVersion == "" {
-		recovery, err := h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
+		recovery, err := h.Admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
 		if err != nil || len(recovery.Attempts) == 0 {
 			t.Fatalf("implementation did not publish a Change or attempt receipt: changes=%+v error=%v", changes, err)
 		}
@@ -840,7 +825,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	}
 	if failure == "" {
 		item := tracker.NativeWorkItemID(issue.ID)
-		records, err := h.admin.Attempts(t.Context(), item, "")
+		records, err := h.Admin.Attempts(t.Context(), item, "")
 		wantAttempts := 1
 		if legacy {
 			wantAttempts++
@@ -857,7 +842,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		slices.SortFunc(records.Items, func(left, right tracker.NativeAttempt) int {
 			return cmp.Compare(left.FencingToken, right.FencingToken)
 		})
-		receipts, err := h.admin.ItemPhaseReceipts(t.Context(), item)
+		receipts, err := h.Admin.ItemPhaseReceipts(t.Context(), item)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -895,7 +880,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 					t.Fatalf("fresh phase checkout retained unpushed released source: err=%v", err)
 				}
 			}
-			accepted, err := h.admin.NativeAttempt(t.Context(), item, attempt.AttemptID)
+			accepted, err := h.Admin.NativeAttempt(t.Context(), item, attempt.AttemptID)
 			if err != nil || !slices.ContainsFunc(accepted.Steps, func(step tracker.NativeStepReceipt) bool {
 				return step.Step == "plan" && step.CompletionBody != legacyDraft && step.PlanApproval == "automated:APPROVED"
 			}) {
@@ -998,7 +983,7 @@ func (a *nativePlanningAgent) RunTurn(ctx context.Context, req runner.AgentTurnR
 		}
 	}
 	a.implementations.Add(1)
-	result, err := (&committingAgent{staged: true, complete: a.failure == "cleanup" || a.failure == ""}).RunTurn(ctx, req, update)
+	result, err := (&CommittingAgent{Staged: true, Complete: a.failure == "cleanup" || a.failure == ""}).RunTurn(ctx, req, update)
 	if a.failure == "provider" {
 		return result, errors.Join(err, &codex.ResponseError{Request: "turn/start", Code: -32602, Message: "input_too_large", Body: `{"error":{"code":-32602,"message":"private-prompt","data":{"code":"input_too_large","max_chars":1048576,"actual_chars":2927066,"prompt":"private-prompt","token":"private-secret","path":"/private/source","other":"private-rpc-data"}}}`})
 	}

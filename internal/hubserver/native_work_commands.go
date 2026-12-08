@@ -14,7 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Service) createNativeIssueCommand(ctx context.Context, scope hubscope.NativeScope, request tracker.CreateIssue) (json.RawMessage, error) {
+func (s *Service) CreateNativeIssueCommand(ctx context.Context, scope hubscope.NativeScope, request tracker.CreateIssue) (json.RawMessage, error) {
 	if request.ScheduledValidation != nil {
 		return s.recordScheduledValidation(ctx, scope, request)
 	}
@@ -128,7 +128,7 @@ func (s *Service) nativeWorkComments(ctx context.Context, scope hubscope.NativeS
 }
 
 func (s *Service) operatorCreateNativeWork(ctx context.Context, scope hubscope.NativeScope, request tracker.CreateIssue) (json.RawMessage, error) {
-	project, err := s.readProjectRecord(ctx, scope)
+	project, err := s.ReadProjectRecord(ctx, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +136,7 @@ func (s *Service) operatorCreateNativeWork(ctx context.Context, scope hubscope.N
 	if request.State == "" && request.GitHubIssueURL == "" {
 		request.State = defaultNativeIssueState(states)
 	}
-	return s.createNativeIssueCommand(ctx, scope, request)
+	return s.CreateNativeIssueCommand(ctx, scope, request)
 }
 
 func (s *Service) operatorNativeWork(ctx context.Context, scope hubscope.NativeScope, name string, request operatortool.WorkArguments) (json.RawMessage, error) {
@@ -183,7 +183,7 @@ func (s *Service) operatorCompatibilityWork(ctx context.Context, scope hubscope.
 	if s.config.TenantRepository == nil {
 		return nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	record, _, err := s.readWorkItemRecord(ctx, scope, request.Identifier)
+	record, _, err := s.ReadWorkItemRecord(ctx, scope, request.Identifier)
 	if err != nil {
 		return nil, err
 	}

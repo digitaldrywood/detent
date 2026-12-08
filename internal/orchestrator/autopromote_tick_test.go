@@ -14,6 +14,7 @@ import (
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/store"
+	"github.com/digitaldrywood/detent/internal/testenv"
 )
 
 func autoPromoteTickIssue(id string, labels []string, pullRequest *connector.PullRequest) connector.Issue {
@@ -66,22 +67,10 @@ type autoPromoteTickMerge struct {
 	method     string
 }
 
-type autoPromoteTickRerun struct {
-	issueID string
-	checks  []connector.PullRequestCheck
-}
-
 type autoPromoteTickHydration struct {
 	issueID    string
 	repository string
 	number     int
-}
-
-type autoPromoteTickRelabel struct {
-	repository string
-	number     int
-	label      string
-	stagger    time.Duration
 }
 
 func autoPromoteReworkEventMetadata(prNumber int, headSHA string, failedChecks ...string) string {
@@ -172,7 +161,6 @@ type autoPromoteTickConnector struct {
 	comments                []autoPromoteTickComment
 	prComments              []autoPromoteTickComment
 	setFields               []autoPromoteTickSetField
-	reruns                  []autoPromoteTickRerun
 	updateErr               error
 	reviewThreadHydrations  []string
 	reviewThreadUnavailable string
@@ -184,9 +172,6 @@ type autoPromoteTickMergeConnector struct {
 	*autoPromoteTickConnector
 	merges         []autoPromoteTickMerge
 	hydrations     []autoPromoteTickHydration
-	relabels       []autoPromoteTickRelabel
-	relabelStarted chan autoPromoteTickRelabel
-	relabelRelease <-chan struct{}
 	hydratedIssues []connector.Issue
 	err            error
 	hydrateErr     error
@@ -276,14 +261,6 @@ func (c *autoPromoteTickConnector) CreatePullRequestComment(_ context.Context, r
 	return nil
 }
 
-func (c *autoPromoteTickConnector) RerunPullRequestChecks(_ context.Context, issue connector.Issue, checks []connector.PullRequestCheck) error {
-	c.reruns = append(c.reruns, autoPromoteTickRerun{
-		issueID: issue.ID,
-		checks:  append([]connector.PullRequestCheck(nil), checks...),
-	})
-	return nil
-}
-
 func (c *autoPromoteTickMergeConnector) HydratePullRequest(_ context.Context, issue connector.Issue) (connector.Issue, error) {
 	if c.afterHydrate != nil {
 		defer c.afterHydrate()
@@ -316,27 +293,6 @@ func (c *autoPromoteTickMergeConnector) HydratePullRequest(_ context.Context, is
 	return cloneIssue(issue), nil
 }
 
-func (c *autoPromoteTickMergeConnector) ReapplyPullRequestLabel(ctx context.Context, repository string, number int, label string, stagger time.Duration) error {
-	relabel := autoPromoteTickRelabel{
-		repository: repository,
-		number:     number,
-		label:      label,
-		stagger:    stagger,
-	}
-	c.relabels = append(c.relabels, relabel)
-	if c.relabelStarted != nil {
-		c.relabelStarted <- relabel
-	}
-	if c.relabelRelease != nil {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-c.relabelRelease:
-		}
-	}
-	return nil
-}
-
 func (c *autoPromoteTickMergeConnector) MergePullRequest(_ context.Context, repository string, number int, headSHA string, method string) error {
 	if c.afterMerge != nil {
 		defer c.afterMerge()
@@ -357,6 +313,20 @@ func (c *autoPromoteTickMergeConnector) MergePullRequest(_ context.Context, repo
 		return nil
 	}
 	return nil
+}
+
+func (c *autoPromoteTickMergeConnector) MergePullRequestToBase(ctx context.Context, target connector.PullRequestMergeTarget, method string) error {
+	for _, issue := range c.stateIssues {
+		current, ok := pullRequestMergeTarget(issue)
+		if !ok || current.Number != target.Number || !strings.EqualFold(current.Repository, target.Repository) {
+			continue
+		}
+		if current.HeadSHA != target.HeadSHA || current.BaseRef != target.BaseRef || !strings.EqualFold(current.BaseRepository, target.BaseRepository) {
+			return connector.ErrPullRequestMergeRejected
+		}
+		return c.MergePullRequest(ctx, target.Repository, target.Number, target.HeadSHA, method)
+	}
+	return connector.ErrPullRequestMergeRejected
 }
 
 type autoPromoteTickValidator struct {
@@ -431,78 +401,74 @@ func (v *autoPromoteTickValidator) Requests() []ValidatorRequest {
 func waitForValidatorRequests(t *testing.T, validator *autoPromoteTickValidator, count int) {
 	t.Helper()
 
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if len(validator.Requests()) >= count {
-			return
+	testenv.WaitUntil(t, t.Context(), func() error {
+		if got := len(validator.Requests()); got < count {
+			return fmt.Errorf("validator requests = %d, want at least %d", got, count)
 		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("validator requests = %d, want at least %d", len(validator.Requests()), count)
+		return nil
+	})
 }
 
 func waitForValidatorResult(t *testing.T, orch *Orchestrator, issue connector.Issue) {
 	t.Helper()
 
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if _, _, ok := orch.validatorStageResult(context.Background(), issue); ok {
-			return
+	testenv.WaitUntil(t, t.Context(), func() error {
+		if _, _, ok := orch.validatorStageResult(t.Context(), issue); !ok {
+			return errors.New("validator result was not recorded")
 		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatal("validator result was not recorded")
+		return nil
+	})
 }
 
 func waitForPersistedValidatorVerdict(t *testing.T, memo store.ValidatorMemoStore, key store.ValidatorVerdictKey) {
 	t.Helper()
 
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := memo.ValidatorVerdict(context.Background(), key); err == nil {
-			return
-		} else if !errors.Is(err, store.ErrNotFound) {
+	testenv.WaitUntil(t, t.Context(), func() error {
+		_, err := memo.ValidatorVerdict(t.Context(), key)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, store.ErrNotFound) {
 			t.Fatalf("ValidatorVerdict() error = %v", err)
 		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("validator verdict was not persisted for %#v", key)
+		return fmt.Errorf("validator verdict was not persisted for %#v", key)
+	})
 }
 
 func waitForPersistedValidatorFailure(t *testing.T, memo store.ValidatorMemoStore, key store.ValidatorVerdictKey, attempt int) store.ValidatorVerdict {
 	t.Helper()
 
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
+	var result store.ValidatorVerdict
+	testenv.WaitUntil(t, t.Context(), func() error {
 		verdict, err := memo.ValidatorVerdict(t.Context(), key)
 		if err == nil && verdict.FailureAttempts >= attempt {
-			return verdict
+			result = verdict
+			return nil
 		}
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			t.Fatalf("ValidatorVerdict() error = %v", err)
 		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("persisted validator failure attempt %d was not recorded", attempt)
-	return store.ValidatorVerdict{}
+		return fmt.Errorf("persisted validator failure attempt %d was not recorded", attempt)
+	})
+	return result
 }
 
 func waitForValidatorFailure(t *testing.T, orch *Orchestrator, issue connector.Issue, attempt int) validatorStageFailure {
 	t.Helper()
 
 	identity := validatorStageIdentityForIssue(issue)
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
+	var result validatorStageFailure
+	testenv.WaitUntil(t, t.Context(), func() error {
 		orch.validatorMu.Lock()
 		failure, ok := orch.validatorFailures[identity.Key]
 		orch.validatorMu.Unlock()
 		if ok && failure.Attempt >= attempt {
-			return failure
+			result = failure
+			return nil
 		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("validator failure attempt %d was not recorded", attempt)
-	return validatorStageFailure{}
+		return fmt.Errorf("validator failure attempt %d was not recorded", attempt)
+	})
+	return result
 }
 
 func openValidatorMemoStore(t *testing.T) store.ValidatorMemoStore {
@@ -557,28 +523,19 @@ func (c *autoPromoteTickClock) Set(now time.Time) {
 func waitForGlobalDispatchSlot(t *testing.T, globalGate scheduler.ProjectDispatchGate, projectID string) {
 	t.Helper()
 
-	deadline := time.After(time.Second)
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
-
-	for {
+	testenv.WaitUntil(t, t.Context(), func() error {
 		slot, ok, err := globalGate.TryAcquire(t.Context(), scheduler.ProjectCandidate{ID: projectID}, scheduler.SlotRequest{State: "Todo"}, time.Now())
 		if err != nil {
 			t.Fatalf("TryAcquire() error = %v", err)
 		}
-		if ok {
-			if err := globalGate.Release(slot); err != nil {
-				t.Fatalf("Release() error = %v", err)
-			}
-			return
+		if !ok {
+			return errors.New("global dispatch slot was not released before validator drain completed")
 		}
-
-		select {
-		case <-deadline:
-			t.Fatal("global dispatch slot was not released before validator drain completed")
-		case <-ticker.C:
+		if err := globalGate.Release(slot); err != nil {
+			t.Fatalf("Release() error = %v", err)
 		}
-	}
+		return nil
+	})
 }
 
 func (c *autoPromoteTickConnector) UpdateIssueState(_ context.Context, issueID string, state string) error {

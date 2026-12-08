@@ -182,7 +182,7 @@ func (e nativeOperatorExecutor) attachmentActionResult(ctx context.Context, acti
 	if action.Status == chat.ActionSucceeded {
 		var confirmed bool
 		err := repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-			if err := e.service.authorizeAccessScope(ctx, reader, scope, false); err != nil {
+			if err := e.service.AuthorizeAccessScope(ctx, reader, scope, false); err != nil {
 				return err
 			}
 			record, err := reader.Attachment(ctx, scope.Project, r.AttachmentID)

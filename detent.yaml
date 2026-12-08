@@ -81,6 +81,10 @@ agents:
       kind: antigravity
       protocol: stream-json
       command: agy
+      provider: google
+      options:
+        home: /var/tmp/detent-agy-home
+        effort: medium
     - id: claude
       kind: claude_code
       protocol: headless
@@ -160,7 +164,6 @@ gate:
   ci_trigger_label: ""
   ci_trigger_label_stagger_seconds: null
   ci_failure_action: rework
-  transient_ci_retry_limit: 2
   validator:
     enabled: true
     unverified_criteria: rework

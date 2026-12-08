@@ -38,8 +38,8 @@ func (s *Service) registerPlatformCreditRoutes(e *echo.Echo) {
 func (s *Service) creditHTTPDeps() credits.HTTPDeps {
 	return credits.HTTPDeps{
 		Service: s.creditsService, PlatformService: func() *credits.Service { return s.database.creditsService() }, Auth: s.requestAuth,
-		Error:          func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) },
-		InvalidRequest: s.invalidAPIRequest, CommandFailure: s.creditCommandFailure,
+		Error:          func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) },
+		InvalidRequest: s.InvalidAPIRequest, CommandFailure: s.creditCommandFailure,
 		Failure: s.hostedBillingFailure, Destination: s.hostedBillingDestination,
 		Return:      func() string { return s.hostedBillingReturn(true) },
 		ValidateKey: func(key string) error { return (hostedIdempotent{IdempotencyKey: key}).validate(true) },
@@ -74,7 +74,7 @@ func (s *Service) creditCommandFailure(c echo.Context, api bool, err error) erro
 	case errors.As(err, &failure):
 		return s.hostedBillingFailure(c, api, failure.Status, failure.Message)
 	default:
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 }
 

@@ -80,7 +80,13 @@ func (m *launchdManager) Start(ctx context.Context) error {
 		if _, bootstrapErr := m.cfg.RunCommand(ctx, "launchctl", "bootstrap", m.domain(), m.path); bootstrapErr != nil {
 			output, queryErr := m.cfg.RunCommand(ctx, "launchctl", "print-disabled", m.domain())
 			if queryErr == nil && launchdDisabled(output, m.label) {
-				return fmt.Errorf("launchd label %s is disabled; enable it with `launchctl enable %s` and retry: %w", m.label, m.target(), bootstrapErr)
+				if _, enableErr := m.cfg.RunCommand(ctx, "launchctl", "enable", m.target()); enableErr != nil {
+					return fmt.Errorf("launchd label %s is disabled; enable it with `launchctl enable %s` and retry: %w", m.label, m.target(), errors.Join(enableErr, bootstrapErr))
+				}
+				if _, retryErr := m.cfg.RunCommand(ctx, "launchctl", "bootstrap", m.domain(), m.path); retryErr != nil {
+					return fmt.Errorf("launchd label %s was re-enabled but bootstrap failed: %w", m.label, retryErr)
+				}
+				return nil
 			}
 			return bootstrapErr
 		}
@@ -165,6 +171,8 @@ func launchdPlist(cfg Config) string {
 		`  <string>`+escape(stderr)+`</string>`,
 		`  <key>ThrottleInterval</key>`,
 		`  <integer>60</integer>`,
+		`  <key>LimitLoadToSessionType</key>`,
+		`  <string>Aqua</string>`,
 		`  <key>RunAtLoad</key>`,
 		`  <true/>`,
 		`  <key>KeepAlive</key>`,

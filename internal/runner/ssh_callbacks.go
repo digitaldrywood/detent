@@ -14,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner/sshexec"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -225,7 +226,11 @@ func NewSSHCallbackHandler(request RunRequest, sessions SessionStore, checker Bu
 					Message  string
 					Eligible bool
 				}{message, eligible}, err
-			case "PhaseReceipts", "VerifyPhaseAuthority", "RecordPhaseReceipt", "StartPhased", "SetPhaseProvider", "LatestRoundVerdict", "RecordRoundVerdict", "FreezeExecutionChecklist", "ExecutionChecklist":
+			case "FreezeExecutionChecklist":
+				return nil, nil
+			case "ExecutionChecklist":
+				return (*tracker.ExecutionChecklist)(nil), nil
+			case "PhaseReceipts", "VerifyPhaseAuthority", "RecordPhaseReceipt", "StartPhased", "SetPhaseProvider", "LatestRoundVerdict", "RecordRoundVerdict":
 				if _, ok := request.Execution.(PhaseReceiptExecution); !ok && name == "PhaseReceipts" {
 					return (*tracker.NativePhaseContinuation)(nil), nil
 				}
@@ -314,12 +319,12 @@ type SSHBudgetGuard = sshexec.BudgetGuard
 // before crossing SSH. Configuration and secrets are sent only over stdin.
 func ResolveSSHWorkflow(ctx context.Context, workflow config.Workflow) (config.Workflow, error) {
 	cfg := &workflow.Config
-	token, err := resolveWorkerGitHubSecret(ctx, cfg.Worker.GitHubToken, os.Getenv, defaultWorkerGitHubToken, workerGitHubTokenResolutionOptions{Timeout: time.Duration(cfg.Worker.GitHubTokenResolutionTimeoutMS) * time.Millisecond, MaxAttempts: workerGitHubTokenResolutionDefaultAttempts, RetryBackoff: workerGitHubTokenResolutionDefaultRetryDelay})
+	token, err := workergithub.ResolveSecret(ctx, cfg.Worker.GitHubToken, os.Getenv, workergithub.DefaultToken, workergithub.TokenResolutionOptions{Timeout: time.Duration(cfg.Worker.GitHubTokenResolutionTimeoutMS) * time.Millisecond, MaxAttempts: workergithub.TokenResolutionDefaultAttempts, RetryBackoff: workergithub.TokenResolutionDefaultRetryDelay})
 	if err != nil {
 		return config.Workflow{}, err
 	}
 	cfg.Worker.GitHubToken = token
-	credential, err := resolveWorkerGitHubSecretReference(cfg.Tracker.APIKey, os.Getenv)
+	credential, err := workergithub.ResolveSecretReference(cfg.Tracker.APIKey, os.Getenv)
 	if err != nil {
 		return config.Workflow{}, err
 	}
@@ -351,6 +356,7 @@ func (r *Runner) SSHCallbackHandler(request RunRequest) func(context.Context, st
 	}
 	handler := NewSSHCallbackHandler(request, r.store, checker, estimator)
 	receipts := r.goTestReceipts.Store
+	remoteChecks := r.remoteCheckClient
 	return func(ctx context.Context, method string, arguments []json.RawMessage) (any, error) {
 		switch method {
 		case sshGoTestReceiptAttest:
@@ -359,6 +365,12 @@ func (r *Runner) SSHCallbackHandler(request RunRequest) func(context.Context, st
 			return invokeSSHMethod(ctx, receipts, "Lookup", arguments)
 		case sshGoTestReceiptRecord:
 			return invokeSSHMethod(ctx, receipts, "Record", arguments)
+		case sshRemoteCheckSubmit:
+			return invokeSSHMethod(ctx, remoteChecks, "SubmitRemoteCheckJob", arguments)
+		case sshRemoteCheckGet:
+			return invokeSSHMethod(ctx, remoteChecks, "GetRemoteCheckJob", arguments)
+		case sshRemoteCheckCancel:
+			return invokeSSHMethod(ctx, remoteChecks, "CancelRemoteCheckJob", arguments)
 		}
 		return handler(ctx, method, arguments)
 	}
@@ -368,12 +380,21 @@ const (
 	sshGoTestReceiptAttest = sshexec.GoTestReceiptAttest
 	sshGoTestReceiptLookup = sshexec.GoTestReceiptLookup
 	sshGoTestReceiptRecord = sshexec.GoTestReceiptRecord
+	sshRemoteCheckSubmit   = sshexec.RemoteCheckSubmit
+	sshRemoteCheckGet      = sshexec.RemoteCheckGet
+	sshRemoteCheckCancel   = sshexec.RemoteCheckCancel
 )
 
 type SSHGoTestReceipts = sshexec.GoTestReceipts
 
 func (r *Runner) GoTestReceiptsEnabled() bool {
 	return r.goTestReceipts.Store != nil
+}
+
+type SSHRemoteCheckClient = sshexec.RemoteCheckClient
+
+func (r *Runner) RemoteChecksEnabled() bool {
+	return r.remoteCheckClient != nil
 }
 
 type SSHSessionStore = sshexec.SessionStore

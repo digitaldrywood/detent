@@ -484,7 +484,7 @@ func startHostedBrowserInstance(t *testing.T, opts hostedBrowserOptions, stopURL
 
 func (f *browserHostedFixture) seedBoardDefaults(t *testing.T) {
 	t.Helper()
-	now := f.service.config.Clock().UTC()
+	now := f.service.config.Clock().UTC().Truncate(time.Microsecond)
 	states := []tracker.NativeState{
 		{Name: "Backlog", Transitions: []string{"Todo"}},
 		{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}},
@@ -545,7 +545,7 @@ func (f *browserHostedFixture) seedBoardDefaults(t *testing.T) {
 	for _, project := range []string{f.project, f.privateProject} {
 		projectID := tracker.ProjectID(project)
 		issues := seeded[projectID]
-		input := coreimport.CoreWorkItemImportSource{BundlePath: bundlePath, OrganizationID: organization, ProjectID: projectID, Objects: f.service.runDetailStore()}
+		input := coreimport.CoreWorkItemImportSource{BundlePath: bundlePath, OrganizationID: organization, ProjectID: projectID, Objects: f.service.RunDetailStore()}
 		if count, err := coreimport.ImportCoreWorkItems(t.Context(), f.service.database.postgres, input); err != nil || count != int64(len(issues)) {
 			t.Fatalf("historical page import count=%d error=%v", count, err)
 		}

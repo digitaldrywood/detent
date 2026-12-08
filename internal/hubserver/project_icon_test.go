@@ -226,7 +226,7 @@ func TestSetProjectIconRefusals(t *testing.T) {
 }
 
 func readProjectIconIntegration(ctx context.Context, service *Service, scope hubscope.NativeScope) (ProjectIntegration, error) {
-	record, err := service.readProjectRecord(ctx, scope)
+	record, err := service.ReadProjectRecord(ctx, scope)
 	if err != nil {
 		return ProjectIntegration{}, err
 	}

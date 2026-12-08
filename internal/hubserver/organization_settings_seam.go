@@ -28,9 +28,9 @@ type cloudModelSelectionRequest = orgsettings.ModelRequest
 
 func (s *Service) organizationSettingsService(scope hubscope.NativeScope) *orgsettings.Service {
 	deps := orgsettings.Deps{
-		Repository: s.config.TenantRepository, AccessRepository: s.config.AccessRepository, Details: s.runDetailStore(), Now: s.config.Clock,
+		Repository: s.config.TenantRepository, AccessRepository: s.config.AccessRepository, Details: s.RunDetailStore(), Now: s.config.Clock,
 		RecordError: hubapi.ProjectRecordError, Unavailable: hubapi.ErrProjectParticipants,
-		Recheck: func(ctx context.Context) error { return s.recheckProjectRecordMutation(ctx, scope) },
+		Recheck: func(ctx context.Context) error { return s.RecheckProjectRecordMutation(ctx, scope) },
 		Receipt: func(ctx context.Context, operation, key, hash string) (json.RawMessage, bool, error) {
 			return s.changeRecordReceipt(ctx, scope, operation, key, hash)
 		},
@@ -38,7 +38,7 @@ func (s *Service) organizationSettingsService(scope hubscope.NativeScope) *orgse
 			return s.nativeCommandReplay(ctx, scope, operation, key, input)
 		},
 		Mutate: func(ctx context.Context, operation string, mutation tracker.Mutation, input, value any, apply func(tenantstore.Writer) error) (json.RawMessage, error) {
-			return s.tenantReceiptMutation(ctx, scope, operation, mutation, input, value, apply)
+			return s.TenantReceiptMutation(ctx, scope, operation, mutation, input, value, apply)
 		},
 		RequireFeature: func(ctx context.Context, r tenantstore.Reader, feature string, now time.Time) error {
 			return hubapi.FromFeatureError(s.database.plansService().RequireFeatureRecord(ctx, r, feature, now))
@@ -72,7 +72,7 @@ func (s *Service) hostedOrganizationName(c echo.Context) error {
 	scope.RequireHostedAdmin = false
 	name, err := s.organizationSettingsService(scope).Name(ctx, s.authorization().Scope(scope))
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.FromFeatureError(err))
+		return s.NativeAPIError(c, hubapi.FromFeatureError(err))
 	}
 	return c.JSON(http.StatusOK, organizationNameSettings{Name: name})
 }
@@ -96,7 +96,7 @@ func (s *Service) renameHostedOrganization(c echo.Context) error {
 	scope.RequireHostedAdmin = true
 	raw, err := s.renameOrganizationRecord(c.Request().Context(), scope, request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSONBlob(http.StatusOK, raw)
 }
@@ -151,11 +151,11 @@ func (s *Service) organizationLogoScope(c echo.Context) (hubscope.NativeScope, e
 func (s *Service) getOrganizationLogo(c echo.Context) error {
 	scope, err := s.organizationLogoScope(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	logo, err := s.readOrganizationLogoRecord(c.Request().Context(), scope.Organization)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, logo)
 }
@@ -163,15 +163,15 @@ func (s *Service) getOrganizationLogo(c echo.Context) error {
 func (s *Service) setOrganizationLogo(c echo.Context) error {
 	scope, err := s.organizationLogoScope(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	var request setOrganizationLogoRequest
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	raw, err := s.setOrganizationLogoCommand(c.Request().Context(), scope, request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSONBlob(http.StatusOK, raw)
 }
@@ -194,11 +194,11 @@ func (s *Service) readOrganizationLogoRecord(ctx context.Context, organization t
 func (s *Service) getCurrentOrganizationLogoAttachment(c echo.Context) error {
 	scope, err := s.organizationLogoScope(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	logo, err := s.readOrganizationLogoRecord(c.Request().Context(), scope.Organization)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return s.organizationLogoAttachment(c, scope, logo.ImageKey)
 }
@@ -206,7 +206,7 @@ func (s *Service) getCurrentOrganizationLogoAttachment(c echo.Context) error {
 func (s *Service) getOrganizationLogoAttachment(c echo.Context) error {
 	scope, err := s.organizationLogoScope(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return s.organizationLogoAttachment(c, scope, c.Param("attachment"))
 }
@@ -214,7 +214,7 @@ func (s *Service) getOrganizationLogoAttachment(c echo.Context) error {
 func (s *Service) organizationLogoAttachment(c echo.Context, scope hubscope.NativeScope, id string) error {
 	metadata, err := s.organizationSettingsService(scope).LogoAttachment(c.Request().Context(), s.authorization().Scope(scope), id)
 	if err != nil {
-		return s.nativeAPIError(c, hubapi.FromFeatureError(err))
+		return s.NativeAPIError(c, hubapi.FromFeatureError(err))
 	}
 	metadata.AuthorizedPrincipal = scope.Credential.ID
 	return c.JSON(http.StatusOK, metadata)

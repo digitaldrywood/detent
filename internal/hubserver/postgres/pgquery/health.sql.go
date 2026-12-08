@@ -502,3 +502,84 @@ func (q *Queries) HealthSummaryFindings(ctx context.Context, arg HealthSummaryFi
 	}
 	return items, nil
 }
+
+const openHealthFindingsByFingerprints = `-- name: OpenHealthFindingsByFingerprints :many
+SELECT organization_id, id, sequence, fingerprint, signal, class, subject_kind, subject_id, opened_at, last_seen_at, resolved_at, severity, summary, next_action, evidence_object_key, evidence_sha256, evidence_bytes, evidence_content_bytes, email_unavailable, slack_unavailable_at, slack_status_code, page_event_ids, page_attempt_ids, page_work_item_ids, page_signatures, page_reason, page_count_keys, page_count_values, page_value_keys, page_value_values, page_queue_keys, page_queue_depths, page_queue_short, page_queue_long, page_queue_baseline, page_productivity_from, page_productivity_to, page_failure_stage, page_last_report_at, page_last_run_url, page_last_green_at, page_cadence_seconds, page_window_seconds, page_generation, page_checkpoint, page_source_at, page_projected_at, page_examined_at, revision FROM health_findings
+WHERE organization_id=$1 AND resolved_at IS NULL AND fingerprint=ANY($2::text[])
+ORDER BY id LIMIT 10001
+`
+
+type OpenHealthFindingsByFingerprintsParams struct {
+	OrganizationID tracker.OrganizationID
+	Fingerprints   []string
+}
+
+func (q *Queries) OpenHealthFindingsByFingerprints(ctx context.Context, arg OpenHealthFindingsByFingerprintsParams) ([]HealthFinding, error) {
+	rows, err := q.db.Query(ctx, openHealthFindingsByFingerprints, arg.OrganizationID, arg.Fingerprints)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []HealthFinding{}
+	for rows.Next() {
+		var i HealthFinding
+		if err := rows.Scan(
+			&i.OrganizationID,
+			&i.ID,
+			&i.Sequence,
+			&i.Fingerprint,
+			&i.Signal,
+			&i.Class,
+			&i.SubjectKind,
+			&i.SubjectID,
+			&i.OpenedAt,
+			&i.LastSeenAt,
+			&i.ResolvedAt,
+			&i.Severity,
+			&i.Summary,
+			&i.NextAction,
+			&i.EvidenceObjectKey,
+			&i.EvidenceSha256,
+			&i.EvidenceBytes,
+			&i.EvidenceContentBytes,
+			&i.EmailUnavailable,
+			&i.SlackUnavailableAt,
+			&i.SlackStatusCode,
+			&i.PageEventIds,
+			&i.PageAttemptIds,
+			&i.PageWorkItemIds,
+			&i.PageSignatures,
+			&i.PageReason,
+			&i.PageCountKeys,
+			&i.PageCountValues,
+			&i.PageValueKeys,
+			&i.PageValueValues,
+			&i.PageQueueKeys,
+			&i.PageQueueDepths,
+			&i.PageQueueShort,
+			&i.PageQueueLong,
+			&i.PageQueueBaseline,
+			&i.PageProductivityFrom,
+			&i.PageProductivityTo,
+			&i.PageFailureStage,
+			&i.PageLastReportAt,
+			&i.PageLastRunUrl,
+			&i.PageLastGreenAt,
+			&i.PageCadenceSeconds,
+			&i.PageWindowSeconds,
+			&i.PageGeneration,
+			&i.PageCheckpoint,
+			&i.PageSourceAt,
+			&i.PageProjectedAt,
+			&i.PageExaminedAt,
+			&i.Revision,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

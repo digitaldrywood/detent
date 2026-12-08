@@ -32,7 +32,7 @@ func (store operatorChatStore) Save(ctx context.Context, state chat.SessionState
 	return store.feature().Save(ctx, state, now, ttl, limit)
 }
 
-func (s *Service) resolveOperatorChatAuthority(ctx context.Context, identity operatortool.Identity, origin string) (operatortool.Authority, error) {
+func (s *Service) ResolveOperatorChatAuthority(ctx context.Context, identity operatortool.Identity, origin string) (operatortool.Authority, error) {
 	deps := operatorchat.AuthorityDeps{
 		Hosted: s.config.Hosted != nil, Identity: hubscope.OperatorIdentity, OriginCredential: s.currentEntryOriginCredential,
 		AccountCredential: s.hostedAccountCredential, CurrentAuthority: s.operatorCurrentAuthority,

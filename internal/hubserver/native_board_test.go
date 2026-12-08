@@ -231,7 +231,7 @@ func TestNativeBoardResumedExecution(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				card, err := viewstore.NewContent(service.runDetailStore()).BoardRecord(t.Context(), stored)
+				card, err := viewstore.NewContent(service.RunDetailStore()).BoardRecord(t.Context(), stored)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -642,7 +642,7 @@ func TestNativeBoardAttemptAndChangeDeltas(t *testing.T) {
 			}
 			response := performHubAPIRequest(t, f.service, http.MethodPut, f.base+"/policy", testHubAdminToken, policy.Change{ExpectedID: hubTestPolicy().ID, Policy: descriptor})
 			requireNativeStatus(t, response, http.StatusUnprocessableEntity)
-			content := eventstore.NewContent(f.service.runDetailStore())
+			content := eventstore.NewContent(f.service.RunDetailStore())
 			raw, err := json.Marshal(descriptor)
 			if err != nil {
 				t.Fatal(err)

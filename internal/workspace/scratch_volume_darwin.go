@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -34,6 +36,14 @@ func prepareIsolatedScratchVolume(ctx context.Context, root, scratch string, siz
 	if err != nil {
 		return "", err
 	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		err = errors.Join(err, CleanupScratchVolumes(cleanupCtx, scratch))
+	}()
 	lockFD, err := unix.Open(filepath.Join(root, ".detent-volume-allocation"), unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0o600)
 	if err != nil {
 		return "", fmt.Errorf("open scratch volume allocation lock: %w", err)
@@ -127,7 +137,78 @@ func allocateScratchVolume(ctx context.Context, scratch string, size uint64) err
 	return nil
 }
 
+func CleanupScratchVolumes(ctx context.Context, root string) (err error) {
+	if strings.TrimSpace(root) == "" {
+		return nil
+	}
+	root, err = canonicalExistingPath(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	failed := make(map[string]struct{})
+	cleanupErr := detachScratchVolumesWithFailures(ctx, root, failed)
+	if cleanupErr != nil && len(failed) == 0 {
+		return cleanupErr
+	}
+	dir, openErr := os.OpenRoot(root)
+	if errors.Is(openErr, os.ErrNotExist) {
+		return cleanupErr
+	}
+	if openErr != nil {
+		return errors.Join(cleanupErr, openErr)
+	}
+	defer func() { err = errors.Join(err, dir.Close()) }()
+	walkErr := fs.WalkDir(dir.FS(), ".", func(rel string, entry fs.DirEntry, walkErr error) error {
+		if errors.Is(walkErr, os.ErrNotExist) {
+			return nil
+		}
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() || entry.Name() != scratchVolumeImage {
+			return nil
+		}
+		if _, skip := failed[filepath.Join(root, filepath.FromSlash(rel))]; skip {
+			return nil
+		}
+		info, lstatErr := dir.Lstat(rel)
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			return nil
+		}
+		if lstatErr != nil {
+			cleanupErr = errors.Join(cleanupErr, lstatErr)
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		if removeErr := dir.Remove(rel); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			cleanupErr = errors.Join(cleanupErr, removeErr)
+		}
+		mount := path.Join(path.Dir(rel), scratchVolumeMount)
+		if removeErr := dir.Remove(mount); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) && !errors.Is(removeErr, syscall.ENOTEMPTY) {
+			cleanupErr = errors.Join(cleanupErr, removeErr)
+		}
+		return nil
+	})
+	return errors.Join(cleanupErr, walkErr)
+}
+
 func detachScratchVolumes(ctx context.Context, root string) error {
+	return detachScratchVolumesWithFailures(ctx, root, nil)
+}
+
+func detachScratchVolumesWithFailures(ctx context.Context, root string, failed map[string]struct{}) error {
+	root, err := canonicalExistingPath(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	inspect, err := hasScratchVolume(root)
 	if err != nil || !inspect {
 		return err
@@ -152,6 +233,12 @@ func detachScratchVolumes(ctx context.Context, root string) error {
 	if err := json.Unmarshal(data, &result); err != nil {
 		return fmt.Errorf("read attached scratch volumes: %w", err)
 	}
+	markFailed := func(imagePath string) {
+		if failed != nil {
+			failed[imagePath] = struct{}{}
+		}
+	}
+	var detachErrors error
 	for _, image := range result.Images {
 		if filepath.Base(image.Path) != scratchVolumeImage || !pathWithin(root, image.Path) {
 			continue
@@ -159,33 +246,49 @@ func detachScratchVolumes(ctx context.Context, root string) error {
 		parent := filepath.Dir(image.Path)
 		canonical, err := filepath.EvalSymlinks(parent)
 		if err != nil || canonical != parent {
-			return errors.Join(err, errors.New("attached scratch image parent changed"))
+			markFailed(image.Path)
+			detachErrors = errors.Join(detachErrors, err, errors.New("attached scratch image parent changed"))
+			continue
 		}
 		info, err := os.Lstat(image.Path)
 		if err != nil || !info.Mode().IsRegular() {
-			return errors.Join(err, errors.New("attached scratch image backing file changed"))
+			markFailed(image.Path)
+			detachErrors = errors.Join(detachErrors, err, errors.New("attached scratch image backing file changed"))
+			continue
 		}
 		if len(image.Entities) == 0 || !validScratchDisk(image.Entities[0].Device) {
-			return errors.New("attached scratch image has no valid disk identity")
+			markFailed(image.Path)
+			detachErrors = errors.Join(detachErrors, errors.New("attached scratch image has no valid disk identity"))
+			continue
 		}
+		outsideMount := false
 		for _, entity := range image.Entities {
 			if entity.Mount != "" && entity.Mount != filepath.Join(parent, scratchVolumeMount) {
-				return errors.New("attached scratch image mounted outside its owned directory")
+				markFailed(image.Path)
+				detachErrors = errors.Join(detachErrors, errors.New("attached scratch image mounted outside its owned directory"))
+				outsideMount = true
+				break
 			}
 		}
-		detachCtx, detachCancel := context.WithTimeout(ctx, 4*time.Second)
+		if outsideMount {
+			continue
+		}
+		detachCtx, detachCancel := context.WithTimeout(ctx, 10*time.Second)
 		_, detachErr := scratchImageCommand(detachCtx, nil, "detach", "-quiet", image.Entities[0].Device)
 		detachCancel()
 		if detachErr != nil {
 			if ctx.Err() != nil {
-				return fmt.Errorf("detach scratch volume: %w", detachErr)
+				markFailed(image.Path)
+				detachErrors = errors.Join(detachErrors, fmt.Errorf("detach scratch volume: %w", detachErr))
+				continue
 			}
 			if _, forceErr := scratchImageCommand(ctx, nil, "detach", "-force", "-quiet", image.Entities[0].Device); forceErr != nil {
-				return fmt.Errorf("detach scratch volume: %w", errors.Join(detachErr, forceErr))
+				markFailed(image.Path)
+				detachErrors = errors.Join(detachErrors, fmt.Errorf("detach scratch volume: %w", errors.Join(detachErr, forceErr)))
 			}
 		}
 	}
-	return nil
+	return detachErrors
 }
 
 func hasScratchVolume(root string) (bool, error) {

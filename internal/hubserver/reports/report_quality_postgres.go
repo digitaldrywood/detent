@@ -55,8 +55,8 @@ func ApplyPostgresReportQuality(out *HostedReportsReport, history []reportstore.
 	out.Prior.ReworkPercent = previous.ReworkPercent
 	out.Prior.InfrastructureReturns = &previous.InfraReturns
 	reworks := []postgresReportClassEvent{}
-	for _, event := range quality.returns {
-		reworks = append(reworks, postgresReportClassEvent{class: event.class, item: event.item, at: event.at})
+	for _, event := range quality.Returns {
+		reworks = append(reworks, postgresReportClassEvent{class: event.Class, item: event.Item, at: event.At})
 	}
 	out.Rework = postgresReportClasses(reworks)
 	for i := range out.Series {

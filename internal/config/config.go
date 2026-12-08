@@ -26,7 +26,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/pathsafe"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/publication"
-	"github.com/digitaldrywood/detent/internal/scheduleowner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/selector"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
@@ -137,36 +136,34 @@ type WorkflowOverlay struct {
 }
 
 type Config struct {
-	Policy            policy.Descriptor    `yaml:"-" json:"-"`
-	Review            Review               `yaml:"review,omitempty" json:",omitzero"`
-	Runners           Runners              `yaml:"runners,omitempty"`
-	Identity          Identity             `yaml:"identity,omitempty"`
-	ActiveHours       activehours.Config   `yaml:"active_hours,omitempty"`
-	Tracker           Tracker              `yaml:"tracker"`
-	Polling           Polling              `yaml:"polling"`
-	Workspace         Workspace            `yaml:"workspace"`
-	Workpad           Workpad              `yaml:"workpad,omitempty"`
-	Deliverable       Deliverable          `yaml:"deliverable,omitempty"`
-	Dependencies      Dependencies         `yaml:"dependencies,omitempty"`
-	Worker            Worker               `yaml:"worker"`
-	Agent             Agent                `yaml:"agent"`
-	Agents            Agents               `yaml:"agents"`
-	Codex             Codex                `yaml:"codex"`
-	Gate              gate.Config          `yaml:"gate"`
-	Plan              gate.PlanConfig      `yaml:"plan"`
-	Server            Server               `yaml:"server"`
-	Observability     Observability        `yaml:"observability"`
-	Budget            Budget               `yaml:"budget"`
-	Release           Release              `yaml:"release,omitempty"`
-	Hooks             Hooks                `yaml:"hooks"`
-	ScheduleOwnership scheduleowner.Config `yaml:"schedule_ownership,omitempty"`
-	Operator          Operator             `yaml:"operator,omitempty"`
-	BacklogAdmission  BacklogAdmission     `yaml:"-"`
+	Policy           policy.Descriptor  `yaml:"-" json:"-"`
+	Review           Review             `yaml:"review,omitempty" json:",omitzero"`
+	Runners          Runners            `yaml:"runners,omitempty"`
+	Identity         Identity           `yaml:"identity,omitempty"`
+	ActiveHours      activehours.Config `yaml:"active_hours,omitempty"`
+	Tracker          Tracker            `yaml:"tracker"`
+	Polling          Polling            `yaml:"polling"`
+	Workspace        Workspace          `yaml:"workspace"`
+	Workpad          Workpad            `yaml:"workpad,omitempty"`
+	Deliverable      Deliverable        `yaml:"deliverable,omitempty"`
+	Dependencies     Dependencies       `yaml:"dependencies,omitempty"`
+	Worker           Worker             `yaml:"worker"`
+	Agent            Agent              `yaml:"agent"`
+	Agents           Agents             `yaml:"agents"`
+	Codex            Codex              `yaml:"codex"`
+	Gate             gate.Config        `yaml:"gate"`
+	Plan             gate.PlanConfig    `yaml:"plan"`
+	Server           Server             `yaml:"server"`
+	Observability    Observability      `yaml:"observability"`
+	Budget           Budget             `yaml:"budget"`
+	Release          Release            `yaml:"release,omitempty"`
+	Hooks            Hooks              `yaml:"hooks"`
+	Operator         Operator           `yaml:"operator,omitempty"`
+	BacklogAdmission BacklogAdmission   `yaml:"-"`
 
-	executionIssueContract              *IssueContract
-	historicalRetro                     []byte
-	configuredFields                    map[string]struct{}
-	scheduleOwnershipRepositoryExplicit bool
+	executionIssueContract *IssueContract
+	historicalRetro        []byte
+	configuredFields       map[string]struct{}
 }
 
 type Review struct {
@@ -1348,8 +1345,6 @@ func decodeWorkflowConfig(root *yaml.Node) (Config, error) {
 		cfg.Budget.perDayMaxUSDConfigured = perDayMaxUSDConfigured
 		cfg.Budget.perIssueMaxUSDConfigured = perIssueMaxUSDConfigured
 		cfg.configuredFields = configuredFieldPaths(root)
-		// Capture the opt-in before normalization can fill a blank repository.
-		cfg.scheduleOwnershipRepositoryExplicit = strings.TrimSpace(cfg.ScheduleOwnership.Repository) != ""
 	}
 	for _, warning := range cfg.Agents.ModelSelectionWarnings() {
 		slog.Warn(warning)
@@ -1588,14 +1583,6 @@ func Default() Config {
 			VersionBump:     "auto",
 		},
 		Budget: budget,
-		ScheduleOwnership: scheduleowner.Config{
-			Backend:             scheduleowner.BackendGitHubRef,
-			Branch:              scheduleowner.DefaultBranch,
-			LeaseSeconds:        scheduleowner.DefaultLeaseSeconds,
-			HeartbeatSeconds:    scheduleowner.DefaultHeartbeatSeconds,
-			RetrySeconds:        scheduleowner.DefaultRetrySeconds,
-			MaxClockSkewSeconds: scheduleowner.DefaultMaxClockSkewSeconds,
-		},
 		BacklogAdmission: BacklogAdmission{
 			Schedule:               DefaultBacklogAdmissionSchedule,
 			EffortFile:             BacklogAdmissionEffortFileWorkflow,
@@ -1695,11 +1682,6 @@ func (c *Config) Validate() error {
 	}
 	c.Budget.validate("budget", &problems)
 	c.Hooks.validate(&problems)
-	if c.Tracker.Kind == TrackerHubNative && c.ScheduleOwnership.Enabled && strings.TrimSpace(c.ScheduleOwnership.Repository) == "" {
-		problems = append(problems, "native schedule ownership requires an explicit schedule_ownership.repository to opt into GitHub coordination")
-	}
-	c.ScheduleOwnership = c.NormalizedScheduleOwnership()
-	problems = append(problems, c.ScheduleOwnership.Validate("schedule_ownership")...)
 	if len(problems) > 0 {
 		return ValidationError{Problems: problems}
 	}
@@ -1896,29 +1878,11 @@ func (c *Config) normalize() {
 	c.Server.Normalize()
 	c.Observability.Normalize()
 	c.Hooks.Shell = strings.TrimSpace(c.Hooks.Shell)
-	c.ScheduleOwnership = c.NormalizedScheduleOwnership()
 	c.BacklogAdmission.Normalize()
 }
 
-func (c Config) NormalizedScheduleOwnership() scheduleowner.Config {
-	endpoint := ""
-	if c.Tracker.Kind == TrackerGitHub {
-		endpoint = c.Tracker.Endpoint
-	}
-	repository := c.Tracker.Repository
-	if c.Tracker.Kind == TrackerHubNative {
-		repository = ""
-	}
-	return c.ScheduleOwnership.Normalized(repository, endpoint)
-}
-
-// ForNativeTracker applies a Hub mapping without carrying an implicit GitHub
-// coordination repository from a committed GitHub workflow into native mode.
 func (c Config) ForNativeTracker() Config {
 	c.Tracker.Kind = TrackerHubNative
-	if c.configuredFields != nil && !c.scheduleOwnershipRepositoryExplicit {
-		c.ScheduleOwnership.Repository = ""
-	}
 	return c
 }
 
@@ -2190,7 +2154,6 @@ func (a *Agent) validate(prefix string, problems *[]string) {
 	a.AutoPromote.validate(prefix+".auto_promote", problems)
 	a.OutputTruncation.validate(prefix+".output_truncation", problems)
 	a.Budget.validate(prefix+".budget", problems)
-	a.Lessons.validate(prefix+".lessons", problems)
 	a.Knowledge.validate(prefix+".knowledge", problems)
 	a.Skills.validate(prefix+".skills", problems)
 }
@@ -2686,15 +2649,6 @@ func (o OutputTruncation) validate(prefix string, problems *[]string) {
 	if o.MaxBytes < 0 {
 		*problems = append(*problems, prefix+".max_bytes must be greater than or equal to 0")
 	}
-}
-
-func (l *Lessons) validate(prefix string, problems *[]string) {
-	validateWorkspaceRelativePath(prefix+".path", l.Path, problems)
-	validatePositive(prefix+".max_entries", l.MaxEntries, problems)
-	if l.RecallN < 0 {
-		*problems = append(*problems, prefix+".recall_n must be greater than or equal to 0")
-	}
-	validatePositive(prefix+".postmortem_max_tokens", l.PostmortemMaxTokens, problems)
 }
 
 func (k *Knowledge) Normalize() {
@@ -3793,7 +3747,7 @@ func (c Config) WithRuntimeGitHubToken(token string) Config {
 	if token == "" {
 		return c
 	}
-	if c.Tracker.Kind == TrackerGitHub || c.ScheduleOwnership.Enabled || c.Release.Enabled {
+	if c.Tracker.Kind == TrackerGitHub || c.Release.Enabled {
 		c.Tracker.APIKey = token
 	}
 	if strings.TrimSpace(c.Worker.GitHubToken) == "" && c.Tracker.Kind != TrackerHubNative {

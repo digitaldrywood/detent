@@ -289,3 +289,30 @@ func TestRunnerStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestHasCheckWorkerTag(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		tags []string
+		want bool
+	}{
+		{name: "remote_check", tags: []string{"linux", "remote_check"}, want: true},
+		{name: "remote-check", tags: []string{"remote-check"}, want: true},
+		{name: "check_worker", tags: []string{"check_worker"}, want: true},
+		{name: "check-worker", tags: []string{"check-worker"}, want: true},
+		{name: "case and whitespace", tags: []string{" Remote_Check "}, want: true},
+		{name: "regular runner", tags: []string{"linux", "sprites"}, want: false},
+		{name: "empty", tags: nil, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := HasCheckWorkerTag(tc.tags); got != tc.want {
+				t.Fatalf("HasCheckWorkerTag(%v) = %t, want %t", tc.tags, got, tc.want)
+			}
+			if got := (Runner{Routing: Routing{Tags: tc.tags}}).IsCheckWorker(); got != tc.want {
+				t.Fatalf("Runner.IsCheckWorker() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}

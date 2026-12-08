@@ -78,7 +78,7 @@ func TestNativeNoOpRevisions(t *testing.T) {
 	}
 	for _, field := range []string{"title", "body", "labels", "assignees", "priority"} {
 		request := map[string]any{"expected_revision": fmt.Sprint(issue.Revision), "idempotency_key": "identical-" + field, field: map[string]any{"title": issue.Title, "body": issue.Body, "labels": issue.Labels, "assignees": issue.Assignees, "priority": issue.Priority}[field]}
-		before, beforeVersion, err := f.service.readWorkItemRecord(t.Context(), scope, string(issue.WorkItemID))
+		before, beforeVersion, err := f.service.ReadWorkItemRecord(t.Context(), scope, string(issue.WorkItemID))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -100,7 +100,7 @@ func TestNativeNoOpRevisions(t *testing.T) {
 		requireNativeStatus(t, response, http.StatusOK)
 		var result tracker.NativeIssue
 		decodeHubResponse(t, response, &result)
-		after, afterVersion, err := f.service.readWorkItemRecord(t.Context(), scope, string(issue.WorkItemID))
+		after, afterVersion, err := f.service.ReadWorkItemRecord(t.Context(), scope, string(issue.WorkItemID))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -122,7 +122,7 @@ func (s *Service) hostedAdministrationSession(next echo.HandlerFunc) echo.Handle
 	return func(c echo.Context) error {
 		credential, _, err := s.authenticateAPIRequest(c)
 		if err == nil && credential.HostedRole == "reporter" {
-			return s.nativeAPIError(c, operatortool.ErrAccessDenied)
+			return s.NativeAPIError(c, operatortool.ErrAccessDenied)
 		}
 		return session(c)
 	}
@@ -137,7 +137,7 @@ func (s *Service) hostedSessionOnly(next echo.HandlerFunc) echo.HandlerFunc {
 			if c.Path() == hostedOrganizationBase+"/projects" && c.Request().Method == http.MethodGet {
 				return s.entryKeyProjects(c)
 			}
-			return s.refusedAPIError(c, http.StatusForbidden, "session_required", "This endpoint requires a hosted browser session", apikey.Refusal{Code: "session_required", Message: "This endpoint requires a hosted browser session"})
+			return s.RefusedAPIError(c, http.StatusForbidden, "session_required", "This endpoint requires a hosted browser session", apikey.Refusal{Code: "session_required", Message: "This endpoint requires a hosted browser session"})
 		}
 		if c.Request().Header.Get(echo.HeaderAuthorization) != "" {
 			return s.hostedJSONError(c, http.StatusForbidden, "This endpoint authenticates a hosted session")
@@ -194,10 +194,10 @@ func (s *Service) listHostedMembers(c echo.Context) error {
 	}
 	response, err := s.hostedMembersFor(c.Request().Context(), credential)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if err := s.hostedAudit(c.Request().Context(), credential.Hosted, "action", "GET "+c.Path(), "", http.StatusOK); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, response)
 }
@@ -257,20 +257,20 @@ func (s *Service) editHostedInvitationJSON(c echo.Context) error {
 		Grants []hostedMemberGrant `json:"grants"`
 	}
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	credential, err := s.hostedAdministrator(c)
 	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-		return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 	}
 	if err != nil {
 		return s.hostedJSONError(c, http.StatusForbidden, "You cannot edit invitations")
 	}
 	if err := s.editHostedInvitationFor(c.Request().Context(), credential, c.Param("invitation"), request.Grants); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.NoContent(http.StatusNoContent)
 }
@@ -284,14 +284,14 @@ func (s *Service) inviteHostedMemberJSON(c echo.Context) error {
 		Grants []hostedMemberGrant `json:"grants"`
 	}
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := request.validate(true); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	credential, err := s.hostedAdministrator(c)
 	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-		return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 	}
 	if err != nil || !auth.ValidOrganizationRole(request.Role) || request.Role == "owner" && credential.HostedRole != "owner" {
 		return s.hostedJSONError(c, http.StatusForbidden, "You cannot invite a member with this role")
@@ -302,21 +302,21 @@ func (s *Service) inviteHostedMemberJSON(c echo.Context) error {
 		var limit *hostedplans.LimitError
 		switch {
 		case errors.Is(err, tenantauth.ErrUnavailable):
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		case errors.Is(err, mutation.ErrUncertain) && errors.As(err, &application) && application.Status == http.StatusServiceUnavailable:
 			return s.hostedJSONError(c, http.StatusServiceUnavailable, "The invitation could not be sent")
 		case errors.As(err, &application):
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		case errors.Is(err, mutation.ErrConflict):
-			return s.nativeAPIError(c, &hubapi.NativeError{Code: "idempotency_conflict", Message: mutation.ErrConflict.Error(), Status: http.StatusConflict})
+			return s.NativeAPIError(c, &hubapi.NativeError{Code: "idempotency_conflict", Message: mutation.ErrConflict.Error(), Status: http.StatusConflict})
 		case errors.Is(err, mutation.ErrUncertain):
-			return s.refusedAPIError(c, http.StatusConflict, "idempotency_in_progress", mutation.ErrUncertain.Error(), hubapi.APIErrorResponse{Code: "idempotency_in_progress", Message: mutation.ErrUncertain.Error()})
+			return s.RefusedAPIError(c, http.StatusConflict, "idempotency_in_progress", mutation.ErrUncertain.Error(), hubapi.APIErrorResponse{Code: "idempotency_in_progress", Message: mutation.ErrUncertain.Error()})
 		case errors.Is(err, operatortool.ErrInvalidArguments):
 			return s.hostedJSONError(c, http.StatusUnprocessableEntity, "Enter the customer's email address")
 		case errors.As(err, &limit):
 			return s.hostedJSONError(c, http.StatusTooManyRequests, limit.Error())
 		case errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied):
-			return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+			return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 		default:
 			return s.hostedJSONError(c, http.StatusServiceUnavailable, "The invitation could not be sent")
 		}
@@ -357,14 +357,14 @@ func (s *Service) abandonHostedOperation(parent context.Context, command hostedC
 func (s *Service) revokeHostedMemberJSON(c echo.Context) error {
 	credential, err := s.hostedAdministrator(c)
 	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-		return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 	}
 	if err != nil {
 		return s.hostedJSONError(c, http.StatusForbidden, "You cannot remove organization members")
 	}
 	if err := s.removeHostedMemberFor(c.Request().Context(), credential, c.Param("member")); err != nil {
 		if !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-			return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+			return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 		}
 		return s.hostedJSONError(c, http.StatusForbidden, "This member could not be removed; the organization must retain an owner")
 	}
@@ -378,25 +378,25 @@ func (s *Service) changeHostedRoleJSON(c echo.Context) error {
 		Role string `json:"role"`
 	}
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	credential, err := s.hostedAdministrator(c)
 	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-		return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 	}
 	if err != nil || !auth.ValidOrganizationRole(request.Role) || request.Role == "owner" && credential.HostedRole != "owner" {
 		return s.hostedJSONError(c, http.StatusForbidden, "You cannot assign this organization role")
 	}
 	view, err := s.changeHostedRoleFor(c.Request().Context(), credential, c.Param("member"), request.Role)
 	if errors.Is(err, mutation.ErrUncertain) {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if err != nil {
 		if !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-			return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+			return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 		}
 		return s.hostedJSONError(c, http.StatusForbidden, "This role could not be changed")
 	}
@@ -415,21 +415,21 @@ func (s *Service) changeHostedGrantJSON(c echo.Context) error {
 		Revoke    bool   `json:"revoke"`
 	}
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	credential, err := s.hostedAdministrator(c)
 	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-		return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 	}
 	if err != nil {
 		return s.hostedJSONError(c, http.StatusForbidden, "You cannot manage project grants")
 	}
 	view, err := s.changeHostedGrantFor(c.Request().Context(), credential, c.Param("member"), request.ProjectID, request.Write, request.Runner, request.Revoke)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, view)
 }
@@ -458,11 +458,11 @@ func (s *Service) listHostedProjects(c echo.Context) error {
 	ctx := c.Request().Context()
 	readable, err := s.hostedReadableProjects(ctx, credential)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	setups, err := s.projectOnboardingBatch(ctx, tracker.OrganizationID(s.appOrganizationID()), readable)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	projects := make([]hostedProjectView, 0, len(readable))
 	for _, project := range readable {
@@ -475,7 +475,7 @@ func (s *Service) listHostedProjects(c echo.Context) error {
 		projects = append(projects, view)
 	}
 	if err := s.hostedAudit(ctx, credential.Hosted, "action", "GET "+c.Path(), "", http.StatusOK); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, projects)
 }
@@ -501,14 +501,14 @@ func (s *Service) createHostedProjectJSON(c echo.Context) error {
 		States      []tracker.NativeState `json:"states,omitempty"`
 	}
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := request.validate(true); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	credential, ok := c.Get("hub_api_credential").(hubapi.APICredential)
 	if !ok || credential.Hosted == nil {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	name := strings.TrimSpace(request.Name)
 	if name == "" || len(name) > 120 || !request.GrantAccess {
@@ -516,7 +516,7 @@ func (s *Service) createHostedProjectJSON(c echo.Context) error {
 	}
 	if request.States != nil {
 		if err := hubrecords.ValidateNativeStates(request.States); err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 	}
 
@@ -531,29 +531,29 @@ func (s *Service) createHostedProjectJSON(c echo.Context) error {
 
 // hostedJSONError answers a hosted API failure with the native error shape.
 func (s *Service) hostedJSONError(c echo.Context, status int, message string) error {
-	return s.refusedAPIError(c, status, hostedErrorCode(status), message, hubapi.APIErrorResponse{Code: hostedErrorCode(status), Message: message})
+	return s.RefusedAPIError(c, status, hostedErrorCode(status), message, hubapi.APIErrorResponse{Code: hostedErrorCode(status), Message: message})
 }
 
 func (s *Service) revokeHostedInvitationJSON(c echo.Context) error {
 	var request hostedIdempotent
 	if c.Request().ContentLength != 0 {
 		if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-			return s.invalidAPIRequest(c, err)
+			return s.InvalidAPIRequest(c, err)
 		}
 	}
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	credential, err := s.hostedAdministrator(c)
 	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-		return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 	}
 	if err != nil {
 		return s.hostedJSONError(c, http.StatusForbidden, "You cannot revoke invitations")
 	}
 	if err := s.revokeHostedInvitationFor(c.Request().Context(), credential, c.Param("invitation")); err != nil {
 		if errors.Is(err, tenantauth.ErrUnavailable) {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return s.hostedJSONError(c, http.StatusNotFound, "This invitation is no longer pending")
@@ -569,25 +569,25 @@ func (s *Service) revokeHostedInvitationJSON(c echo.Context) error {
 func (s *Service) resendHostedInvitationJSON(c echo.Context) error {
 	var request hostedIdempotent
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	credential, err := s.hostedAdministrator(c)
 	if err != nil && !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-		return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 	}
 	if err != nil {
 		return s.hostedJSONError(c, http.StatusForbidden, "You cannot resend invitations")
 	}
 	if err := s.resendHostedInvitationFor(c.Request().Context(), credential, c.Param("invitation")); err != nil {
 		if errors.Is(err, tenantauth.ErrUnavailable) {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		var targetError *hubapi.NativeError
 		if errors.As(err, &targetError) {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return s.hostedJSONError(c, http.StatusNotFound, "This invitation is no longer pending")
@@ -603,18 +603,18 @@ func (s *Service) resendHostedInvitationJSON(c echo.Context) error {
 // hostedAPIError maps a credential failure onto the hosted JSON API error shape.
 func (s *Service) hostedAPIError(c echo.Context, err error) error {
 	if !errors.Is(hubscope.OperatorAuthorizationError(err), operatortool.ErrAccessDenied) {
-		return s.nativeAPIError(c, hubscope.OperatorAuthorizationError(err))
+		return s.NativeAPIError(c, hubscope.OperatorAuthorizationError(err))
 	}
 	if errors.Is(err, auth.ErrInvalidSession) {
 		return c.JSON(http.StatusUnauthorized, hubapi.APIErrorResponse{Code: "unauthorized", Message: "A hosted session is required"})
 	}
 	if errors.Is(err, auth.ErrHostedIdentity) {
-		return s.refusedAPIError(c, http.StatusForbidden, "forbidden", "This account has no access to this organization", hubapi.APIErrorResponse{Code: "forbidden", Message: "This account has no access to this organization"})
+		return s.RefusedAPIError(c, http.StatusForbidden, "forbidden", "This account has no access to this organization", hubapi.APIErrorResponse{Code: "forbidden", Message: "This account has no access to this organization"})
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
-	return s.nativeAPIError(c, err)
+	return s.NativeAPIError(c, err)
 }
 
 func hostedErrorCode(status int) string {

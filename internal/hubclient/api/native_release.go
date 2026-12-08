@@ -16,11 +16,15 @@ const (
 )
 
 func (c *NativeClient) ReleaseTerminal(ctx context.Context, lease tracker.NativeLease, reason string) error {
+	return c.ReleaseTerminalWithRefusal(ctx, lease, reason, nil)
+}
+
+func (c *NativeClient) ReleaseTerminalWithRefusal(ctx context.Context, lease tracker.NativeLease, reason string, refusal *tracker.NativePreStartRefusal) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalReleaseTimeout)
 	defer cancel()
 	backoff := terminalReleaseBackoff
 	for attempt := 0; ; attempt++ {
-		err := c.Release(ctx, lease, reason)
+		err := c.ReleaseWithRefusal(ctx, lease, reason, refusal)
 		if err == nil || ClaimLost(err) || !NativeTransportUnavailable(err) || ctx.Err() != nil {
 			return err
 		}
@@ -40,4 +44,15 @@ func jitteredBackoff(backoff time.Duration) time.Duration {
 		return backoff
 	}
 	return backoff/2 + time.Duration(jitter.Int64())
+}
+
+func sleepContext(ctx context.Context, duration time.Duration) bool {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }

@@ -129,7 +129,7 @@ func TestAttemptDiffPostgresHTTPStoresAndReadsTwoFencedAttempts(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	content := eventstore.NewContent(service.runDetailStore())
+	content := eventstore.NewContent(service.RunDetailStore())
 	for _, item := range append([]tracker.NativeWorkItemID{fixtures[0].item, fixtures[1].item}, emptyItem) {
 		version, err := content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: project, WorkItemID: item, RecordID: string(item), Revision: 1}, []byte(`{}`))
 		if err != nil {
@@ -224,7 +224,7 @@ func TestAttemptDiffPostgresHTTPStoresAndReadsTwoFencedAttempts(t *testing.T) {
 		if !diff.Truncated || !diff.Files[2].Truncated || len(diff.Files[2].Patch) != tracker.MaxDiffPatchBytes || diff.Files[2].Additions != 5 {
 			t.Fatal("stored diff lost patch truncation or counts")
 		}
-		reader := &Service{config: Config{TenantRepository: repository, RunDetails: service.runDetailStore()}}
+		reader := &Service{config: Config{TenantRepository: repository, RunDetails: service.RunDetailStore()}}
 		direct, err := reader.readAttemptDiff(t.Context(), hubscope.NativeScope{Organization: organization, Project: project}, string(fixture.item), fixture.attempt.ID, tracker.DiffSourceAttempt, 1)
 		if err != nil || direct.ID != receipt.DiffID || len(direct.Files) != 3 || direct.Files[0].Patch != "+example" {
 			t.Fatalf("diff without legacy database=%+v error=%v", direct, err)

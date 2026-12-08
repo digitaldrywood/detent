@@ -18,7 +18,7 @@ import (
 
 func TestProviderStartRevalidation(t *testing.T) {
 	t.Parallel()
-	for _, change := range []string{"exhausted", "model", "account", "active"} {
+	for _, change := range []string{"exhausted", "model", "backend", "account", "active"} {
 		t.Run(change, func(t *testing.T) {
 			f := hubfixture.NewDefaultNative(t, hubfixture.Config{})
 			r := hubfixture.PrepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
@@ -42,11 +42,13 @@ func TestProviderStartRevalidation(t *testing.T) {
 				report.Availability = "exhausted"
 			case "model":
 				event.Data.Identity.Model = "expensive"
+			case "backend":
+				event.Data.Identity.Backend = "other"
 			case "account":
 				report.AccountAlias = "changed"
 			}
 			hubfixture.PublishCapacity(t, f, r, report)
-			if change == "active" || change == "exhausted" {
+			if change == "active" || change == "exhausted" || change == "model" {
 				hubfixture.RequireStatus(t, f.Hub.Request(t, http.MethodPost, path, r.Redemption.Credential, event), http.StatusOK)
 				event.Type, event.IdempotencyKey, event.Data.Sequence = "run.checkpointed", "checkpoint", 2
 				event.Data.Handoff = hubfixture.Checkpoint()

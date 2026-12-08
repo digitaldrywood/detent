@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,8 +37,11 @@ import (
 func TestPostgresOrganizationVisibleRoutes(t *testing.T) {
 	admin := postgresStartupTemplate.Database(t)
 	now := time.Now().UTC().Truncate(time.Microsecond)
+	var clockNanos atomic.Int64
+	clockNanos.Store(now.UnixNano())
+	currentTime := func() time.Time { return time.Unix(0, clockNanos.Load()).UTC() }
 	cfg := startupConfig(startupConnection(t, admin, "detent_runtime_v2", ""))
-	cfg.Clock = func() time.Time { return now }
+	cfg.Clock = currentTime
 	cfg.Hosted.WorkOSOrganizationID = "provider_" + cfg.Hosted.OrganizationID
 	key := hostedSharedKey(41)
 	cfg.Hosted.SharedEntry = &hostedplans.HostedSharedEntry{Issuer: "entry", PublicKeys: []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}, Generation: 1}
@@ -120,7 +124,7 @@ func TestPostgresOrganizationVisibleRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	secondConfig := startupConfig(startupConnection(t, admin, "detent_runtime_v2", ""))
-	secondConfig.Clock = func() time.Time { return now }
+	secondConfig.Clock = currentTime
 	secondConfig.Hosted.OrganizationID, secondConfig.Hosted.WorkOSOrganizationID = "org_second", "provider_org_second"
 	secondConfig.Hosted.SharedEntry = &hostedplans.HostedSharedEntry{Issuer: "entry", PublicKeys: []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}, Generation: 1}
 	secondService, err := Open(t.Context(), secondConfig)
@@ -135,7 +139,7 @@ func TestPostgresOrganizationVisibleRoutes(t *testing.T) {
 	organization := "org_startup"
 	subject, role := "user_owner", "owner"
 	requestContext := t.Context()
-	request := func(method, path string, body any) *httptest.ResponseRecorder {
+	requestOn := func(target *Service, method, path string, body any) *httptest.ResponseRecorder {
 		t.Helper()
 		var raw []byte
 		if body != nil {
@@ -149,7 +153,8 @@ func TestPostgresOrganizationVisibleRoutes(t *testing.T) {
 			t.Fatal(err)
 		}
 		issued := time.Now().UTC()
-		claims := cloudassert.Claims{Issuer: "entry", Audience: organization, Generation: 1, Kind: cloudassert.KindBrowser, Method: method, Path: path, BodyDigest: cloudassert.BodyDigest(raw), IssuedAt: issued, ExpiresAt: issued.Add(20 * time.Second), ID: id, Subject: subject, Email: subject + "@example.test", ProviderOrganization: "provider_" + organization, ProviderSession: "session_" + subject, SessionCreatedAt: now, SessionExpiresAt: now.Add(time.Hour), AccessExpiresAt: now.Add(time.Hour), Role: role, Binding: cloudassert.AuthorizationBinding("shared-"+subject, organization, "session_"+subject), CSRF: cloudassert.CSRFToken("shared-"+subject, organization)}
+		sessionTime := currentTime()
+		claims := cloudassert.Claims{Issuer: "entry", Audience: organization, Generation: 1, Kind: cloudassert.KindBrowser, Method: method, Path: path, BodyDigest: cloudassert.BodyDigest(raw), IssuedAt: issued, ExpiresAt: issued.Add(20 * time.Second), ID: id, Subject: subject, Email: subject + "@example.test", ProviderOrganization: "provider_" + organization, ProviderSession: "session_" + subject, SessionCreatedAt: sessionTime, SessionExpiresAt: sessionTime.Add(time.Hour), AccessExpiresAt: sessionTime.Add(time.Hour), Role: role, Binding: cloudassert.AuthorizationBinding("shared-"+subject, organization, "session_"+subject), CSRF: cloudassert.CSRFToken("shared-"+subject, organization)}
 		assertion, err := cloudassert.Sign(key, claims)
 		if err != nil {
 			t.Fatal(err)
@@ -159,12 +164,15 @@ func TestPostgresOrganizationVisibleRoutes(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-CSRF-Token", claims.CSRF)
 		response := httptest.NewRecorder()
-		if organization == "org_second" {
-			secondService.Handler().ServeHTTP(response, req)
-		} else {
-			service.Handler().ServeHTTP(response, req)
-		}
+		target.Handler().ServeHTTP(response, req)
 		return response
+	}
+	request := func(method, path string, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		if organization == "org_second" {
+			return requestOn(secondService, method, path, body)
+		}
+		return requestOn(service, method, path, body)
 	}
 	var firstArtifactToken string
 	for _, org := range []string{"org_startup", "org_second"} {
@@ -383,9 +391,9 @@ func TestPostgresOrganizationVisibleRoutes(t *testing.T) {
 		if _, err := admin.ExecContext(t.Context(), `WITH restored AS (UPDATE hosted_members SET role='owner' WHERE organization_id=$1 AND user_id='user_owner') INSERT INTO token_grants(organization_id,token_id,project_id) VALUES($1,'credential_owner','project_first')`, org); err != nil {
 			t.Fatal(err)
 		}
-		now = now.Add(time.Minute)
+		clockNanos.Store(now.Add(time.Minute).UnixNano())
 		requireNativeStatus(t, publisherRequest(body["service_id"].(string), string(authorize)), http.StatusNotFound)
-		now = now.Add(-time.Minute)
+		clockNanos.Store(now.UnixNano())
 		body["origin"] = "https://changed.example.test"
 		requireNativeStatus(t, request(http.MethodPut, strings.Replace(base, "/artifact-services", "/onboarding/artifact-services", 1)+"/service_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", body), http.StatusConflict)
 		body["idempotency_key"] = "missing-publisher"
@@ -659,7 +667,7 @@ func TestPostgresOrganizationVisibleRoutes(t *testing.T) {
 			if !stored.ResponseExpired || stored.RequestHash != original.RequestHash || stored.PayloadObjectKey != original.PayloadObjectKey || stored.PayloadSHA256 != original.PayloadSHA256 || stored.ResponseReplayUntilNs != original.ResponseReplayUntilNs {
 				t.Fatal("expired replay changed tombstone or recreated payload")
 			}
-			if _, err := eventstore.NewContent(service.runDetailStore()).Receipt(t.Context(), stored); !errors.Is(err, receiptstore.ErrExpired) {
+			if _, err := eventstore.NewContent(service.RunDetailStore()).Receipt(t.Context(), stored); !errors.Is(err, receiptstore.ErrExpired) {
 				t.Fatalf("expired content read: %v", err)
 			}
 			if _, err := r.ArchiveObjectByReference(t.Context(), originalObject.Reference); !errors.Is(err, corestore.ErrNotFound) {
@@ -731,7 +739,6 @@ func TestPostgresOrganizationVisibleRoutes(t *testing.T) {
 					if started {
 						<-mutationDone
 					}
-					target.config.TenantRepository = currentRepository
 					requestContext = t.Context()
 				}()
 				go func() {
@@ -759,7 +766,7 @@ func TestPostgresOrganizationVisibleRoutes(t *testing.T) {
 				case <-ownerDone:
 					t.Fatalf("organization lock: %v", ownerErr)
 				}
-				target.config.TenantRepository = organizationLockProbeRepository{Repository: currentRepository, attempted: attempted}
+				probedTarget := cloneServiceWithTenantRepository(t, target, organizationLockProbeRepository{Repository: currentRepository, attempted: attempted})
 				payload := map[string]any{"idempotency_key": "lock-order-" + operation, "name": "Forbidden rename"}
 				if operation == "project-rank" {
 					payload = map[string]any{"expected_revision": beforeRevision, "project_ids": []tracker.ProjectID{"project_last", "project_hidden", "project_first"}}
@@ -767,7 +774,7 @@ func TestPostgresOrganizationVisibleRoutes(t *testing.T) {
 				started = true
 				go func() {
 					defer close(mutationDone)
-					result = request(http.MethodPut, "/organizations/"+tenant+"/api/v2/organizations/"+tenant+"/"+operation, payload)
+					result = requestOn(probedTarget, http.MethodPut, "/organizations/"+tenant+"/api/v2/organizations/"+tenant+"/"+operation, payload)
 				}()
 				select {
 				case <-attempted:
@@ -801,7 +808,6 @@ func TestPostgresOrganizationVisibleRoutes(t *testing.T) {
 				}
 				<-mutationDone
 				requireNativeStatus(t, result, http.StatusForbidden)
-				target.config.TenantRepository = currentRepository
 				if err := currentRepository.ReadTenant(t.Context(), tracker.OrganizationID(tenant), corestore.Serving, func(r tenantstore.Reader) error {
 					org, err := r.AccessOrganization(t.Context())
 					if err != nil {

@@ -45,7 +45,7 @@ func (s *Service) readableRecordReference(ctx context.Context, scope hubscope.Na
 		}
 		scope.Project = projectID
 		if authorize {
-			if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+			if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 				return err
 			}
 		}
@@ -65,40 +65,40 @@ func (s *Service) readableRecordReference(ctx context.Context, scope hubscope.Na
 func (s *Service) organizationSlugRecordSettings(c echo.Context, scope hubscope.NativeScope) error {
 	ctx := c.Request().Context()
 	if s.config.AccessRepository == nil {
-		return s.nativeAPIError(c, hubapi.NativeWorkItemStorageUnavailable())
+		return s.NativeAPIError(c, hubapi.NativeWorkItemStorageUnavailable())
 	}
-	if err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error { return s.authorizeAccessScope(ctx, r, scope, false) }); err != nil {
-		return s.nativeAPIError(c, err)
+	if err := s.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error { return s.AuthorizeAccessScope(ctx, r, scope, false) }); err != nil {
+		return s.NativeAPIError(c, err)
 	}
 	if c.Request().Method == http.MethodGet {
 		slug, err := s.readableOrganizationSlug(ctx)
 		if err != nil {
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 		return c.JSON(http.StatusOK, map[string]string{"slug": slug})
 	}
 	if s.hostedShared() {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Edit the organization slug through the shared entry"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Edit the organization slug through the shared entry"))
 	}
 	scope.RequireHostedAdmin = true
-	if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
-		return s.nativeAPIError(c, err)
+	if err := s.RecheckProjectRecordMutation(ctx, scope); err != nil {
+		return s.NativeAPIError(c, err)
 	}
 	var input struct {
 		Slug         string `json:"slug"`
 		ExpectedSlug string `json:"expected_slug"`
 	}
 	if err := hubapi.DecodeAPIJSON(c, &input); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := readableurl.Validate(input.Slug); err != nil {
-		return s.nativeAPIError(c, hubapi.NativeInvalid(err.Error()))
+		return s.NativeAPIError(c, hubapi.NativeInvalid(err.Error()))
 	}
 	err := s.config.TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
 		if err := w.LockAccessOrganization(ctx); err != nil {
 			return err
 		}
-		if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
 		}
 		return w.SetAccessOrganizationSlug(ctx, &input.ExpectedSlug, input.Slug)
@@ -107,7 +107,7 @@ func (s *Service) organizationSlugRecordSettings(c echo.Context, scope hubscope.
 		err = hubapi.NativePublicInvalid("The slug changed; reload and try again")
 	}
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, map[string]string{"slug": input.Slug})
 }
@@ -142,7 +142,7 @@ func (s *Service) readableLegacyRecordPath(ctx context.Context, credential hubap
 		if project.DeletedAt != nil {
 			return corestore.ErrNotFound
 		}
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		if kind != "project" && !scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(item.ActorPrincipalID)}) {
@@ -180,7 +180,7 @@ func (s *Service) readableOrganizationSlug(ctx context.Context) (string, error) 
 	if s.config.AccessRepository == nil {
 		return "", hubapi.NativeWorkItemStorageUnavailable()
 	}
-	err := s.accessRead(ctx, tracker.OrganizationID(s.appOrganizationID()), func(r tenantstore.Reader) error {
+	err := s.AccessRead(ctx, tracker.OrganizationID(s.appOrganizationID()), func(r tenantstore.Reader) error {
 		organization, err := r.AccessOrganization(ctx)
 		slug = organization.Slug
 		return err
@@ -217,7 +217,7 @@ func (s *Service) readablePageRecord(ctx context.Context, credential hubapi.APIC
 	if s.config.AccessRepository == nil {
 		return "", "", "", hubapi.NativeWorkItemStorageUnavailable()
 	}
-	if err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error { return s.authorizeAccessScope(ctx, r, scope, false) }); err != nil {
+	if err := s.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error { return s.AuthorizeAccessScope(ctx, r, scope, false) }); err != nil {
 		return "", "", "", err
 	}
 	orgSlug, err := s.readableOrganizationSlug(ctx)

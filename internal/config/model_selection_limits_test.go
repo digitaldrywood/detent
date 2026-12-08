@@ -111,3 +111,29 @@ func TestModelSelectionLimitValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestModelSelectionBackendKindsValidation(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name    string
+		enabled bool
+		kinds   []string
+		valid   bool
+	}{
+		{"empty slice", true, []string{}, true},
+		{"all supported kinds", true, []string{AgentBackendCodex, AgentBackendClaudeCode, AgentBackendAntigravity, AgentBackendPiAgent, AgentBackendOpenCode}, true},
+		{"rejects backend alias claude-alt when enabled", true, []string{"claude-alt"}, false},
+		{"rejects backend alias claude-alt when disabled", false, []string{"claude-alt"}, false},
+		{"rejects mixed valid and alias", true, []string{AgentBackendCodex, "claude-alt"}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := SolFirstModelSelection()
+			policy.Enabled = new(tt.enabled)
+			policy.BackendKinds = new(tt.kinds)
+			problems := policy.Validate()
+			if (len(problems) == 0) != tt.valid {
+				t.Fatalf("Validate() problems = %v, want valid=%v", problems, tt.valid)
+			}
+		})
+	}
+}

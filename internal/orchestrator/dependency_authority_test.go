@@ -136,7 +136,7 @@ func TestNativeAuthorityRecoversRemovedWorkpadDependency(t *testing.T) {
 			o := dependencyAutoUnblockOrchestrator(tracker, DependencyAutoUnblockConfig{Enabled: true, SourceStates: []string{"Blocked"}, TargetState: "Todo"})
 			state := newState(o.cfg)
 			state.Blocked[waiting.ID] = Blocked{Issue: waiting, Source: BlockedSourceProjectStatus}
-			got := o.recoverCauseBlockedIssue(t.Context(), &state, waiting, time.Now())
+			got := o.recoverBlockedIssue(t.Context(), &state, waiting, time.Now())
 			if got == present {
 				t.Fatalf("recovered=%t, updates=%+v", got, tracker.updates)
 			}

@@ -15,14 +15,14 @@ import (
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
+	"github.com/digitaldrywood/detent/internal/workspace/reviewcommand"
 )
 
 const (
 	localProgressTimeout     = 5 * time.Second
 	localProgressPatchLimit  = 8 << 20
-	worktreeReworkBasePrefix = "refs/worktree/detent-rework-base/"
-	worktreeReworkDefaultRef = worktreeReworkBasePrefix + "default"
-	worktreeReworkPendingRef = worktreeReworkBasePrefix + "pending"
+	worktreeReworkBasePrefix = reviewcommand.WorktreeReworkBasePrefix
+	worktreeReworkDefaultRef = reviewcommand.WorktreeReworkDefaultRef
 )
 
 type LocalProgressProvider interface {

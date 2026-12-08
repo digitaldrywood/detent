@@ -9,6 +9,13 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
+	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -126,6 +133,9 @@ func TestInSessionRequestReviewSnapshotsWorkingTreeWithoutGitDir(t *testing.T) {
 	if agy.req.ReadOnly {
 		t.Fatalf("expected antigravity review to run with ReadOnly=false in standalone snapshot")
 	}
+	if agy.req.MaxTurns != cfg.Agent.MaxTurns {
+		t.Fatalf("review turn MaxTurns = %d, want %d", agy.req.MaxTurns, cfg.Agent.MaxTurns)
+	}
 	if agy.hasGitDir {
 		t.Fatalf("expected standalone snapshot to have no .git directory")
 	}
@@ -170,5 +180,302 @@ func TestInSessionRequestReviewNotOfferedWithoutReviewStage(t *testing.T) {
 	tools, handler := r.inSessionReviewTools(&RunRequest{Mode: RunModeImplement})
 	if len(tools) != 0 || handler != nil {
 		t.Fatalf("expected no request_review tool when no review stage/route is configured, got %+v", tools)
+	}
+}
+
+type stubRemoteCheckClient struct {
+	lastSubmit tracker.RemoteCheckJobSubmitRequest
+	result     tracker.RemoteCheckJob
+}
+
+func (s *stubRemoteCheckClient) SubmitRemoteCheckJob(_ context.Context, req tracker.RemoteCheckJobSubmitRequest) (tracker.RemoteCheckJob, error) {
+	s.lastSubmit = req
+	out := s.result
+	out.HeadSHA = req.HeadSHA
+	out.Command = req.Command
+	return out, nil
+}
+
+func (s *stubRemoteCheckClient) GetRemoteCheckJob(_ context.Context, _ string) (tracker.RemoteCheckJob, error) {
+	return s.result, nil
+}
+
+func (s *stubRemoteCheckClient) ClaimNextRemoteCheckJob(_ context.Context, _ tracker.RemoteCheckJobClaimRequest) (tracker.RemoteCheckJob, bool, error) {
+	return tracker.RemoteCheckJob{}, false, nil
+}
+
+func (s *stubRemoteCheckClient) RenewRemoteCheckJobLease(_ context.Context, _ string, _ tracker.RemoteCheckJobRenewRequest) (tracker.RemoteCheckJobRenewResponse, error) {
+	return tracker.RemoteCheckJobRenewResponse{}, nil
+}
+
+func (s *stubRemoteCheckClient) CompleteRemoteCheckJob(_ context.Context, _ string, _ tracker.RemoteCheckJobCompleteRequest) (tracker.RemoteCheckJob, error) {
+	return s.result, nil
+}
+
+func (s *stubRemoteCheckClient) CancelRemoteCheckJob(_ context.Context, _ string) (tracker.RemoteCheckJob, error) {
+	return s.result, nil
+}
+
+func TestInSessionRemoteCheckToolSubmitsCleanAndDirtySnapshots(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	bare := filepath.Join(root, "remote.git")
+	work := filepath.Join(root, "work")
+	run := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+	run(root, "init", "--bare", bare)
+	run(root, "clone", bare, work)
+	run(work, "config", "user.name", "Test")
+	run(work, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(work, "a.go"), []byte("package a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run(work, "add", ".")
+	run(work, "commit", "-m", "init")
+	run(work, "push", "origin", "HEAD:refs/heads/main")
+
+	exitZero := 0
+	client := &stubRemoteCheckClient{
+		result: tracker.RemoteCheckJob{
+			JobID:         "chk_ok",
+			Status:        tracker.RemoteCheckJobStatusCompleted,
+			ExitCode:      &exitZero,
+			RunnerOS:      "linux",
+			RunnerArch:    "amd64",
+			GoVersion:     "go1.27.0",
+			OutputSummary: "ok",
+		},
+	}
+	r := &Runner{remoteCheckClient: client}
+	activePath := &atomic.Pointer[string]{}
+	activePath.Store(&work)
+	req := &RunRequest{
+		Mode:                RunModeImplement,
+		Issue:               connector.Issue{ID: "item_1", Identifier: "example#42"},
+		activeWorkspacePath: activePath,
+	}
+
+	tools, handler := r.inSessionRemoteCheckTools(req)
+	if len(tools) != 1 || tools[0].Name != runRemoteCheckToolName {
+		t.Fatalf("unexpected tools: %+v", tools)
+	}
+
+	// Clean tree with explicit OS + arch allows receipt reuse and keys ref by SHA.
+	res, err := handler(t.Context(), AgentToolCall{
+		Name:      runRemoteCheckToolName,
+		Arguments: json.RawMessage(`{"command":"go test ./...","required_os":"linux","required_arch":"amd64","required_capability":"gate"}`),
+	})
+	if err != nil || !res.Success {
+		t.Fatalf("clean run_remote_check = (%+v, %v)", res, err)
+	}
+	wantRef := "refs/detent/checks/example-42-" + client.lastSubmit.HeadSHA[:12]
+	if !client.lastSubmit.AllowReceiptReuse || client.lastSubmit.GitRef != wantRef {
+		t.Fatalf("unexpected clean submit: %+v (want ref %q)", client.lastSubmit, wantRef)
+	}
+
+	// Clean tree without explicit OS + arch disables receipt reuse (INV-5).
+	resNoPlatform, err := handler(t.Context(), AgentToolCall{
+		Name:      runRemoteCheckToolName,
+		Arguments: json.RawMessage(`{"command":"go test ./..."}`),
+	})
+	if err != nil || !resNoPlatform.Success {
+		t.Fatalf("no-platform run_remote_check = (%+v, %v)", resNoPlatform, err)
+	}
+	if client.lastSubmit.AllowReceiptReuse {
+		t.Fatalf("clean submit without OS+arch must not allow receipt reuse: %+v", client.lastSubmit)
+	}
+
+	// Dirty tree disables receipt reuse (INV-5).
+	if err := os.WriteFile(filepath.Join(work, "a.go"), []byte("package a\n// dirty\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resDirty, err := handler(t.Context(), AgentToolCall{
+		Name:      runRemoteCheckToolName,
+		Arguments: json.RawMessage(`{"command":"go test ./...","required_os":"linux","required_arch":"amd64"}`),
+	})
+	if err != nil || !resDirty.Success {
+		t.Fatalf("dirty run_remote_check = (%+v, %v)", resDirty, err)
+	}
+	if client.lastSubmit.AllowReceiptReuse {
+		t.Fatalf("dirty snapshot must not allow receipt reuse: %+v", client.lastSubmit)
+	}
+
+	headSHA := client.lastSubmit.HeadSHA
+	for _, tc := range []struct {
+		name      string
+		job       tracker.RemoteCheckJob
+		wantCode  int
+		wantError bool
+	}{
+		{
+			name: "passing gate",
+			job: tracker.RemoteCheckJob{
+				JobID:             "chk_gate_ok",
+				Status:            tracker.RemoteCheckJobStatusCompleted,
+				ClaimedByRunnerID: "runner_sprite_1",
+				ExitCode:          &exitZero,
+				OutputSummary:     "PASS",
+			},
+			wantCode: 0,
+		},
+		{
+			name: "source failure returns nonzero receipt without instance error",
+			job: tracker.RemoteCheckJob{
+				JobID:              "chk_gate_src",
+				Status:             tracker.RemoteCheckJobStatusFailed,
+				ClaimedByRunnerID:  "runner_sprite_1",
+				ExitCode:           new(1),
+				FailureAttribution: tracker.RemoteCheckFailureSource,
+				OutputSummary:      "FAIL TestFoo",
+			},
+			wantCode: 1,
+		},
+		{
+			name: "non-enrolled runner verdict is rejected",
+			job: tracker.RemoteCheckJob{
+				JobID:             "chk_gate_forged",
+				Status:            tracker.RemoteCheckJobStatusCompleted,
+				ClaimedByRunnerID: "key_standalone",
+				ExitCode:          &exitZero,
+				OutputSummary:     "PASS",
+			},
+			wantError: true,
+		},
+		{
+			name: "instance failure returns error",
+			job: tracker.RemoteCheckJob{
+				JobID:              "chk_gate_inst",
+				Status:             tracker.RemoteCheckJobStatusFailed,
+				ClaimedByRunnerID:  "runner_sprite_1",
+				ExitCode:           new(1),
+				FailureAttribution: tracker.RemoteCheckFailureInstance,
+				OutputSummary:      "read-only file system",
+			},
+			wantError: true,
+		},
+		{
+			name: "inverted and zero timestamps plus out-of-range exit code stay valid for Hub evidence",
+			job: tracker.RemoteCheckJob{
+				JobID:              "chk_gate_bounds",
+				Status:             tracker.RemoteCheckJobStatusFailed,
+				ClaimedByRunnerID:  "runner_sprite_1",
+				ExitCode:           new(-1),
+				FailureAttribution: tracker.RemoteCheckFailureSource,
+				OutputSummary:      "signal killed",
+				StartedAt:          new(time.Date(2026, 12, 6, 18, 5, 0, 0, time.UTC)),
+				FinishedAt:         new(time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)),
+			},
+			wantCode: 1,
+		},
+		{
+			name: "multi-byte UTF-8 output exceeding 64KiB truncates cleanly on pass",
+			job: tracker.RemoteCheckJob{
+				JobID:             "chk_gate_utf8",
+				Status:            tracker.RemoteCheckJobStatusCompleted,
+				ClaimedByRunnerID: "runner_sprite_1",
+				ExitCode:          &exitZero,
+				OutputSummary:     strings.Repeat("é", 40000),
+				StartedAt:         new(time.Time{}),
+			},
+			wantCode: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client.result = tc.job
+			receipt, runErr := r.runRemoteValidationCommand(t.Context(), req, workspace.Info{Path: work}, workspace.Issue{
+				ID:                 "item_1",
+				Identifier:         "example#42",
+				PullRequestHeadSHA: headSHA,
+			}, "make pr-gate")
+			if tc.wantError {
+				if runErr == nil {
+					t.Fatalf("expected error, got receipt %+v", receipt)
+				}
+				return
+			}
+			if runErr != nil {
+				t.Fatalf("unexpected error: %v", runErr)
+			}
+			wantTree, treeErr := remotecheck.ResolveTreeSHA(t.Context(), work, " "+headSHA+" ")
+			if treeErr != nil {
+				t.Fatalf("ResolveTreeSHA: %v", treeErr)
+			}
+			if !utf8.ValidString(receipt.Output) {
+				t.Fatalf("receipt output is not valid UTF-8")
+			}
+			if receipt.ExitCode == 0 && len(receipt.Output) > 64*1024 {
+				t.Fatalf("passing receipt output len=%d exceeds 64KiB", len(receipt.Output))
+			}
+			if !receipt.ValidPipeline("finalization") || !receipt.Evidence.Valid() {
+				t.Fatalf("receipt failed Hub pipeline/evidence validation: %+v", receipt)
+			}
+			if receipt.ExitCode != tc.wantCode || receipt.HeadSHA != headSHA || receipt.TreeSHA != wantTree || receipt.DurationNS <= 0 || receipt.Stage != gate.StageSourceFinalization || !client.lastSubmit.AllowReceiptReuse || client.lastSubmit.RequiredCapability != "gate" {
+				t.Fatalf("unexpected receipt=%+v wantTree=%s submit=%+v", receipt, wantTree, client.lastSubmit)
+			}
+		})
+	}
+	for _, bad := range []string{"", "   ", "--flag", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"} {
+		if _, err := remotecheck.ResolveTreeSHA(t.Context(), work, bad); err == nil {
+			t.Fatalf("ResolveTreeSHA(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+type recordingHeartbeatExecution struct {
+	testExecution
+	observed []tracker.NativeRuntimeObservation
+	err      error
+}
+
+func (e *recordingHeartbeatExecution) ObserveRuntime(_ context.Context, obs tracker.NativeRuntimeObservation) error {
+	e.observed = append(e.observed, obs)
+	return e.err
+}
+
+func TestRemoteCheckPollHeartbeat(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 6, 22, 0, 0, 0, time.UTC)
+	now := base
+	r := &Runner{now: func() time.Time { return now }}
+
+	exec := &recordingHeartbeatExecution{}
+	req := &RunRequest{WorkAttemptID: 42, Generation: 3, Execution: exec}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	onPoll := r.remoteCheckPollHeartbeat(ctx, cancel, req, "validation")
+	if onPoll == nil {
+		t.Fatal("expected non-nil OnPoll callback")
+	}
+	if len(exec.observed) != 1 || exec.observed[0].Phase != "validation" || !exec.observed[0].HeartbeatAt.Equal(base) || exec.observed[0].LocalAttemptID != 42 || exec.observed[0].Generation != 3 {
+		t.Fatalf("unexpected initial observation: %+v", exec.observed)
+	}
+
+	now = base.Add(remoteCheckHeartbeatInterval - time.Second)
+	onPoll(ctx, tracker.RemoteCheckJob{Status: tracker.RemoteCheckJobStatusRunning})
+	if len(exec.observed) != 1 {
+		t.Fatalf("heartbeat emitted before interval elapsed: %+v", exec.observed)
+	}
+
+	now = base.Add(remoteCheckHeartbeatInterval)
+	onPoll(ctx, tracker.RemoteCheckJob{Status: tracker.RemoteCheckJobStatusRunning})
+	if len(exec.observed) != 2 || !exec.observed[1].HeartbeatAt.Equal(now) {
+		t.Fatalf("expected heartbeat after interval, got %+v", exec.observed)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("context cancelled unexpectedly: %v", ctx.Err())
+	}
+
+	exec.err = ErrExecutionAuthorityUnavailable
+	now = now.Add(remoteCheckHeartbeatInterval)
+	onPoll(ctx, tracker.RemoteCheckJob{Status: tracker.RemoteCheckJobStatusRunning})
+	if ctx.Err() == nil {
+		t.Fatal("expected context cancellation on ErrExecutionAuthorityUnavailable")
 	}
 }

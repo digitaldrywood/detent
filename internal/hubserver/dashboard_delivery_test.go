@@ -441,7 +441,7 @@ func TestHostedEventsActionRunDelivery(t *testing.T) {
 	stream := openHostedTestStream(t, f, user, "?workspace="+workspace.ID+"&since="+strconv.FormatInt(before, 10))
 	now := f.service.config.Clock()
 	var sequence, workspaceSequence int64
-	command, err := f.service.runDetailStore().StoreDetail(t.Context(), "org_security", []byte("true"))
+	command, err := f.service.RunDetailStore().StoreDetail(t.Context(), "org_security", []byte("true"))
 	if err != nil {
 		t.Fatal(err)
 	}

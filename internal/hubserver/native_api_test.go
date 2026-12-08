@@ -329,7 +329,7 @@ func TestNativeRunnerVersionErrorResponse(t *testing.T) {
 			}
 			recorded := httptest.NewRecorder()
 			context := echo.New().NewContext(httptest.NewRequest(http.MethodPost, "/claim", nil), recorded)
-			if err := service.nativeAPIError(context, fmt.Errorf("private-context: %w", runnerVersionError("0.117.56", "0.117.55"))); err != nil {
+			if err := service.NativeAPIError(context, fmt.Errorf("private-context: %w", runnerVersionError("0.117.56", "0.117.55"))); err != nil {
 				t.Fatal(err)
 			}
 			failure := requireNativeCode(t, recorded, http.StatusUpgradeRequired, "unavailable")
@@ -380,7 +380,7 @@ func TestNativeErrorResponses(t *testing.T) {
 			c := echo.New().NewContext(request, recorded)
 			c.SetPath(hubapi.NativeBase + "/runners/:runner")
 			c.Set("native_scope", hubscope.NativeScope{Organization: "org_example", Project: "prj_example"})
-			if err := service.nativeAPIError(c, fmt.Errorf("render native response: %w", test.err)); err != nil {
+			if err := service.NativeAPIError(c, fmt.Errorf("render native response: %w", test.err)); err != nil {
 				t.Fatal(err)
 			}
 			failure := requireNativeCode(t, recorded, test.status, test.code)
@@ -401,7 +401,7 @@ func TestNativeErrorResponses(t *testing.T) {
 		service := &Service{config: Config{Logger: discardLogger()}}
 		response := httptest.NewRecorder()
 		c := echo.New().NewContext(httptest.NewRequest(http.MethodPatch, "/", nil), response)
-		if err := service.nativeAPIError(c, hubapi.NativeConflict(7)); err != nil {
+		if err := service.NativeAPIError(c, hubapi.NativeConflict(7)); err != nil {
 			t.Fatal(err)
 		}
 		if failure := requireNativeCode(t, response, http.StatusConflict, "revision_conflict"); failure.CurrentRevision != 7 {
@@ -436,7 +436,7 @@ func TestNativeWorkflowRefusalCode(t *testing.T) {
 			recorded := httptest.NewRecorder()
 			context := echo.New().NewContext(httptest.NewRequest(http.MethodPost, "/workflow", nil), recorded)
 			service := &Service{config: Config{Hosted: &hostedplans.HostedConfig{}, Logger: discardLogger()}}
-			if err := service.nativeAPIError(context, &hubapi.NativeError{Code: failure.Code, Message: failure.Message, Status: http.StatusUnprocessableEntity, PublicMessage: true}); err != nil {
+			if err := service.NativeAPIError(context, &hubapi.NativeError{Code: failure.Code, Message: failure.Message, Status: http.StatusUnprocessableEntity, PublicMessage: true}); err != nil {
 				t.Fatal(err)
 			}
 			redacted := requireNativeCode(t, recorded, http.StatusUnprocessableEntity, "transition_not_allowed")
@@ -449,11 +449,11 @@ func TestNativeWorkflowRefusalCode(t *testing.T) {
 			if err != nil || status != http.StatusOK {
 				t.Fatalf("fixture authentication=%d %v", status, err)
 			}
-			_, intakeErr := f.service.createNativeIssueCommand(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "unlinked-triage"}, Title: "Unlinked draft", Body: nativeContractTestBody, State: "Triage"})
+			_, intakeErr := f.service.CreateNativeIssueCommand(t.Context(), hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID, Credential: credential}, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "unlinked-triage"}, Title: "Unlinked draft", Body: nativeContractTestBody, State: "Triage"})
 			if intakeErr == nil {
 				t.Fatal("unlinked Triage creation accepted")
 			}
-			if err := service.nativeAPIError(context, intakeErr); err != nil {
+			if err := service.NativeAPIError(context, intakeErr); err != nil {
 				t.Fatal(err)
 			}
 			public := requireNativeCode(t, recorded, http.StatusUnprocessableEntity, "invalid_request")

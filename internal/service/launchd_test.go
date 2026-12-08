@@ -30,6 +30,8 @@ func TestLaunchdPlistIncludesRuntimeSettings(t *testing.T) {
 		"<string>/Users/name &amp; operator/.config/detent-runner/logs/service.err.log</string>",
 		"<key>ThrottleInterval</key>",
 		"<integer>60</integer>",
+		"<key>LimitLoadToSessionType</key>",
+		"<string>Aqua</string>",
 		"<key>RunAtLoad</key>",
 		"<key>SuccessfulExit</key>",
 		"<string>/Users/name/bin:/usr/bin</string>",
@@ -195,9 +197,14 @@ func TestLaunchdBootstrapFailureDiagnosesDisabledLabel(t *testing.T) {
 	for _, test := range []struct {
 		name, disabled string
 		queryErr       bool
+		enableErr      bool
+		retryErr       bool
+		wantOK         bool
 		wantHint       bool
 	}{
-		{name: "runner disabled", disabled: "disabled services = {\n\t\"com.digitaldrywood.detent.runner\" => disabled\n}", wantHint: true},
+		{name: "runner disabled auto-enables and succeeds", disabled: "disabled services = {\n\t\"com.digitaldrywood.detent.runner\" => disabled\n}", wantOK: true},
+		{name: "runner disabled enable fails returns hint", disabled: "disabled services = {\n\t\"com.digitaldrywood.detent.runner\" => disabled\n}", enableErr: true, wantHint: true},
+		{name: "runner disabled retry bootstrap fails", disabled: "disabled services = {\n\t\"com.digitaldrywood.detent.runner\" => disabled\n}", retryErr: true},
 		{name: "board disabled only", disabled: "disabled services = {\n\t\"com.digitaldrywood.detent\" => disabled\n}"},
 		{name: "runner enabled", disabled: "disabled services = {\n\t\"com.digitaldrywood.detent.runner\" => enabled\n}"},
 		{name: "query fails", queryErr: true},
@@ -205,6 +212,10 @@ func TestLaunchdBootstrapFailureDiagnosesDisabledLabel(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			bootstrapErr := errors.New("Bootstrap failed: 5: Input/output error")
+			enableErr := errors.New("enable failed")
+			retryErr := errors.New("retry bootstrap failed")
+			bootstraps := 0
+			enabled := false
 			manager := newLaunchdManager(normalizeConfig(Config{
 				Name: "detent.runner", UID: "501", HomeDir: t.TempDir(),
 				RunCommand: func(_ context.Context, name string, args ...string) (string, error) {
@@ -212,7 +223,14 @@ func TestLaunchdBootstrapFailureDiagnosesDisabledLabel(t *testing.T) {
 					case "print":
 						return "Could not find service", errors.New("exit status 113")
 					case "bootstrap":
-						return "", bootstrapErr
+						bootstraps++
+						if bootstraps == 1 {
+							return "", bootstrapErr
+						}
+						if test.retryErr {
+							return "", retryErr
+						}
+						return "", nil
 					case "print-disabled":
 						if !reflect.DeepEqual(args, []string{"print-disabled", "gui/501"}) {
 							t.Fatalf("command = %s %v", name, args)
@@ -221,6 +239,15 @@ func TestLaunchdBootstrapFailureDiagnosesDisabledLabel(t *testing.T) {
 							return "", errors.New("query failed")
 						}
 						return test.disabled, nil
+					case "enable":
+						if !reflect.DeepEqual(args, []string{"enable", "gui/501/com.digitaldrywood.detent.runner"}) {
+							t.Fatalf("command = %s %v", name, args)
+						}
+						enabled = true
+						if test.enableErr {
+							return "", enableErr
+						}
+						return "", nil
 					default:
 						t.Fatalf("unexpected command = %s %v", name, args)
 						return "", nil
@@ -228,6 +255,21 @@ func TestLaunchdBootstrapFailureDiagnosesDisabledLabel(t *testing.T) {
 				},
 			}))
 			err := manager.Start(t.Context())
+			if test.wantOK {
+				if err != nil {
+					t.Fatalf("Start() error = %v, want nil", err)
+				}
+				if !enabled || bootstraps != 2 {
+					t.Fatalf("enabled=%v bootstraps=%d, want enabled=true bootstraps=2", enabled, bootstraps)
+				}
+				return
+			}
+			if test.retryErr {
+				if !errors.Is(err, retryErr) {
+					t.Fatalf("err = %v; want retry error", err)
+				}
+				return
+			}
 			if !errors.Is(err, bootstrapErr) {
 				t.Fatalf("err = %v; lost bootstrap failure", err)
 			}

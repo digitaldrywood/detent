@@ -14,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
@@ -107,7 +108,7 @@ func coordinatorBudgetUser(t *testing.T, f hostedSecurityFixture, name, role str
 	return hostedSecurityUser{identity: identity, token: token}
 }
 
-func coordinatorBudgetTools(t *testing.T, f hostedSecurityFixture, user hostedSecurityUser) (*coordinatorToolset, context.Context, conversationRecord) {
+func coordinatorBudgetTools(t *testing.T, f hostedSecurityFixture, user hostedSecurityUser) (*coordinator.Toolset, context.Context, conversationRecord) {
 	t.Helper()
 	organization := tracker.OrganizationID(f.service.config.Hosted.OrganizationID)
 	now := f.service.config.Clock()
@@ -138,7 +139,6 @@ func coordinatorBudgetTools(t *testing.T, f hostedSecurityFixture, user hostedSe
 	if actorCtx == nil {
 		t.Fatal("budget coordinator context is missing")
 	}
-	coordinator := f.service.conversations.Coordinator.(*conversationTurnCoordinator)
-	state := &coordinatorTurnState{coordinator: coordinator, conversationID: record.ID, users: []conversationMessageRecord{{Role: conversation.RoleUser, CreatedAt: now, Data: coordinatorConnectionData(actorCtx)}}}
-	return newCoordinatorToolset(coordinator, state), actorCtx, record
+	runtime := f.service.conversations.Coordinator.(*coordinator.Coordinator)
+	return coordinator.NewToolset(runtime, record.ID, []conversationMessageRecord{{Role: conversation.RoleUser, CreatedAt: now, Data: coordinatorConnectionData(actorCtx)}}), actorCtx, record
 }

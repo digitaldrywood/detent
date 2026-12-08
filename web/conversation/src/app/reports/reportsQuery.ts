@@ -1,6 +1,7 @@
 import type { AccountApi } from "../account/api.ts";
 import { prefetchQuery, scopeOf, useQuery } from "../lib/queryCache.ts";
 import type { OrganizationReports, ReportsCustomRange, ReportsFacets, ReportsFilters, ReportsRange, ReportsReport, ReportShippedSummary } from "../../contracts/reports.ts";
+import type { SpriteSpendReport } from "../../contracts/usage.ts";
 
 export const REPORTS_STALE_MS = 60_000;
 export const DEFAULT_REPORTS_RANGE: ReportsRange = "7d";
@@ -98,6 +99,24 @@ export function useReportShipped(api: AccountApi, enabled = true): {
   );
   return {
     summary: query.error === null ? query.data ?? null : null,
+    refresh: query.refresh,
+  };
+}
+
+export function useReportSpriteSpend(api: AccountApi, projectId: string | null, enabled = true): {
+  readonly report: SpriteSpendReport | null;
+  readonly error: boolean;
+  readonly refresh: () => Promise<void>;
+} {
+  const reader = api.reportSpriteSpend;
+  const query = useQuery<SpriteSpendReport>(
+    enabled && typeof reader === "function" ? (["report-sprite-spend", scopeOf(api), projectId ?? "all"] as const) : null,
+    () => reader!(projectId),
+    { staleTime: REPORTS_STALE_MS },
+  );
+  return {
+    report: query.error === null ? query.data ?? null : null,
+    error: query.error !== null,
     refresh: query.refresh,
   };
 }

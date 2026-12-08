@@ -71,10 +71,10 @@ func (s *SpriteService) PoolSpriteToken(ctx context.Context, scope hubscope.Nati
 	if err != nil {
 		return nil, err
 	}
-	if err := s.deps.AuditSecretUse(ctx, scope, secret.Envelope.Version); err != nil {
+	if err := s.deps.Secrets.AuditSecretUse(ctx, scope, secret.Envelope.Version); err != nil {
 		return nil, err
 	}
-	return s.deps.SecretKeys.Open(secret.Envelope, s.deps.SecretAAD(string(scope.Organization), string(scope.Project), flySpritesToken))
+	return s.deps.SecretKeys.Open(secret.Envelope, accessstore.SecretAAD(scope.Organization, scope.Project, flySpritesToken))
 }
 
 func (s *SpriteService) spritePoolClient() *http.Client {
@@ -87,14 +87,27 @@ func (s *SpriteService) spritePoolClient() *http.Client {
 	return &client
 }
 
+const spritesAPIBetaVersion = "2026-12-01"
+
 func (s *SpriteService) poolSpriteRequest(ctx context.Context, scope hubscope.NativeScope, name, method, path string, body []byte) (*http.Response, error) {
-	if method != http.MethodDelete && method != http.MethodGet {
-		allowed, err := s.deps.MonthlySpriteAllowed(ctx, scope, s.deps.Clock())
+	return s.poolSpriteHTTPRequest(ctx, scope, name, method, path, body, false)
+}
+
+func (s *SpriteService) poolSpriteBetaRequest(ctx context.Context, scope hubscope.NativeScope, name, method, path string, body []byte) (*http.Response, error) {
+	return s.poolSpriteHTTPRequest(ctx, scope, name, method, path, body, true)
+}
+
+func (s *SpriteService) poolSpriteHTTPRequest(ctx context.Context, scope hubscope.NativeScope, name, method, path string, body []byte, beta bool) (*http.Response, error) {
+	if method == http.MethodDelete {
+		return nil, sprites.ErrDeleteForbidden
+	}
+	if method != http.MethodGet {
+		allowed, err := s.deps.Budget.MonthlySpriteAllowed(ctx, scope, s.deps.Clock())
 		if err != nil {
 			return nil, err
 		}
 		if !allowed {
-			return nil, s.deps.ProviderWait("provider_capacity", "Monthly Sprite budget is exhausted")
+			return nil, s.deps.Runtime.ProviderWait("provider_capacity", "Monthly Sprite budget is exhausted")
 		}
 	}
 	token, err := s.PoolSpriteToken(ctx, scope, name)
@@ -108,7 +121,12 @@ func (s *SpriteService) poolSpriteRequest(ctx context.Context, scope hubscope.Na
 	}
 	request.Header.Set("Authorization", "Bearer "+string(token))
 	defer request.Header.Del("Authorization")
-	request.Header.Set("Content-Type", "application/json")
+	if len(body) > 0 || method != http.MethodGet {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	if beta {
+		request.Header.Set("Sprites-Api-Beta", spritesAPIBetaVersion)
+	}
 	response, err := s.spritePoolClient().Do(request)
 	if err != nil {
 		return nil, sprites.ErrValidation
@@ -131,7 +149,7 @@ func (s *SpriteService) CreatePoolSpriteWithNames(ctx context.Context, scope hub
 	for {
 		name, err := names.Next(func(name string) (bool, error) {
 			var exists bool
-			err := s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+			err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 				owner, ok := r.(postgres.SpriteReader)
 				if !ok {
 					return hubapi.NativeWorkItemStorageUnavailable()
@@ -159,7 +177,7 @@ func (s *SpriteService) CreatePoolSpriteWithNames(ctx context.Context, scope hub
 func (s *SpriteService) CreatePoolSpriteNamed(ctx context.Context, scope hubscope.NativeScope, settings sprites.PoolSettings, allowOrganization bool, name string) (bool, error) {
 	scope.Project = ""
 	now := s.deps.Clock()
-	placement, err := s.deps.ReadOrganizationPlacementSnapshot(ctx, scope, now)
+	placement, err := s.deps.Placement.ReadOrganizationPlacementSnapshot(ctx, scope, now)
 	if err != nil {
 		return false, err
 	}
@@ -179,7 +197,7 @@ func (s *SpriteService) CreatePoolSpriteNamed(ctx context.Context, scope hubscop
 			continue
 		}
 		valid := false
-		err = s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+		err = s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 			var err error
 			valid, err = s.ProjectSpriteAllocationAuthority(ctx, r, selected)
 			return err
@@ -190,7 +208,7 @@ func (s *SpriteService) CreatePoolSpriteNamed(ctx context.Context, scope hubscop
 		if !valid {
 			continue
 		}
-		decision, err := s.deps.CheckMonthlyBudgetTenant(ctx, selected, budget.CostExposure{SpriteInfrastructure: true}, false, now)
+		decision, err := s.deps.Budget.CheckMonthlyBudgetTenant(ctx, selected, budget.CostExposure{SpriteInfrastructure: true}, false, now)
 		if err != nil {
 			return false, err
 		}
@@ -205,7 +223,7 @@ func (s *SpriteService) CreatePoolSpriteNamed(ctx context.Context, scope hubscop
 	if scope.Project == "" && !allowOrganization {
 		return false, nil
 	}
-	token, err := s.deps.GenerateToken()
+	token, err := s.deps.Runtime.GenerateToken()
 	if err != nil {
 		return false, err
 	}
@@ -326,7 +344,7 @@ func (s *SpriteService) CreatePoolSpriteNamed(ctx context.Context, scope hubscop
 		} else if err != nil {
 			return err
 		}
-		if err := s.deps.ApplyRunnerTenantUsage(ctx, w, now, enrollment.ID, false, false); err != nil {
+		if err := s.deps.Runtime.ApplyRunnerTenantUsage(ctx, w, now, enrollment.ID, false, false); err != nil {
 			return err
 		}
 		reserved = true
@@ -365,15 +383,12 @@ func (s *SpriteService) CreatePoolSpriteNamed(ctx context.Context, scope hubscop
 	if stale {
 		err = nil
 	}
-	if ctx.Err() != nil {
-		return true, errors.Join(err, markErr)
-	}
-	return true, errors.Join(err, markErr, s.DeletePoolSprite(ctx, scope, member))
+	return true, errors.Join(err, markErr)
 }
 
 func (s *SpriteService) requireSpriteMemberWanted(ctx context.Context, scope hubscope.NativeScope, name string) error {
 	var wanted bool
-	err := s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+	err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 		var err error
 		wanted, err = spriteMemberWantedRecord(ctx, r, name)
 		return err
@@ -435,7 +450,7 @@ func (s *SpriteService) RetirePoolSpriteReservation(ctx context.Context, scope h
 		if err != nil {
 			return err
 		}
-		if row.State != "bootstrapping" && row.State != "enrolled" {
+		if row.State != "bootstrapping" {
 			return nil
 		}
 		updated := spriteMembershipRecord(row)
@@ -462,22 +477,21 @@ func (s *SpriteService) RetirePoolSpriteReservation(ctx context.Context, scope h
 }
 
 func (s *SpriteService) poolSpriteTokenAvailable(ctx context.Context, scope hubscope.NativeScope) (bool, error) {
-	err := s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error { _, err := r.AccessSecret(ctx, "", flySpritesToken); return err })
+	err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error { _, err := r.AccessSecret(ctx, "", flySpritesToken); return err })
 	return err == nil, err
 }
 
-func (s *SpriteService) bootstrapPoolSprite(ctx context.Context, scope hubscope.NativeScope, member SpritePoolMember, settings sprites.PoolSettings, enrollment runnerauth.Enrollment) error {
-	version := "v" + strings.TrimPrefix(s.deps.Version, "v")
-	if !regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`).MatchString(version) {
-		return hubapi.NativePublicInvalid("Sprite provisioning requires a Hub built from a pinned release")
+func (s *SpriteService) createOrForkPoolSprite(ctx context.Context, scope hubscope.NativeScope, memberName string, settings sprites.PoolSettings) error {
+	if settings.TemplateSprite != "" {
+		return s.forkPoolSprite(ctx, scope, memberName, settings)
 	}
 	body, err := json.Marshal(struct {
 		Name string `json:"name"`
-	}{Name: member.Name})
+	}{Name: memberName})
 	if err != nil {
 		return err
 	}
-	response, err := s.poolSpriteRequest(ctx, scope, member.Name, http.MethodPost, "", body)
+	response, err := s.poolSpriteRequest(ctx, scope, memberName, http.MethodPost, "", body)
 	if err != nil {
 		return err
 	}
@@ -486,16 +500,8 @@ func (s *SpriteService) bootstrapPoolSprite(ctx context.Context, scope hubscope.
 	if response.StatusCode == http.StatusConflict {
 		return sprites.ErrNameTaken
 	}
-	if response.StatusCode == http.StatusBadRequest && readErr == nil {
-		var failure struct {
-			Error string `json:"error"`
-		}
-		if json.Unmarshal(data, &failure) == nil {
-			message := strings.ToLower(failure.Error)
-			if strings.Contains(message, "already exists") || strings.Contains(message, "already taken") {
-				return sprites.ErrNameTaken
-			}
-		}
+	if response.StatusCode == http.StatusBadRequest && readErr == nil && isSpriteNameTakenPayload(data) {
+		return sprites.ErrNameTaken
 	}
 	if response.StatusCode != http.StatusCreated {
 		return sprites.ResponseError(response.StatusCode)
@@ -503,14 +509,189 @@ func (s *SpriteService) bootstrapPoolSprite(ctx context.Context, scope hubscope.
 	var created struct {
 		Name string `json:"name"`
 	}
-	if readErr != nil || response.StatusCode != http.StatusCreated || json.Unmarshal(data, &created) != nil || created.Name != member.Name {
+	if readErr != nil || json.Unmarshal(data, &created) != nil || created.Name != memberName {
 		return sprites.ErrValidation
+	}
+	return nil
+}
+
+type spriteCheckpoint struct {
+	ID         string     `json:"id"`
+	CreateTime *time.Time `json:"create_time"`
+}
+
+func latestSpriteCheckpointID(data []byte) (string, error) {
+	var checkpoints []spriteCheckpoint
+	if err := json.Unmarshal(data, &checkpoints); err != nil {
+		return "", sprites.ErrValidation
+	}
+	var bestID string
+	var bestTime time.Time
+	hasBestTime := false
+	for _, checkpoint := range checkpoints {
+		id := strings.TrimSpace(checkpoint.ID)
+		if id == "" {
+			continue
+		}
+		if bestID == "" {
+			bestID = id
+			if checkpoint.CreateTime != nil {
+				bestTime = *checkpoint.CreateTime
+				hasBestTime = true
+			}
+			continue
+		}
+		if checkpoint.CreateTime != nil && (!hasBestTime || checkpoint.CreateTime.After(bestTime)) {
+			bestID = id
+			bestTime = *checkpoint.CreateTime
+			hasBestTime = true
+		}
+	}
+	if bestID == "" {
+		return "", sprites.ErrValidation
+	}
+	return bestID, nil
+}
+
+func (s *SpriteService) resolveTemplateCheckpointID(ctx context.Context, scope hubscope.NativeScope, memberName string, settings sprites.PoolSettings) (string, error) {
+	if settings.SourceCheckpointID != "" {
+		return settings.SourceCheckpointID, nil
+	}
+	response, err := s.poolSpriteBetaRequest(ctx, scope, memberName, http.MethodGet, "/"+url.PathEscape(settings.TemplateSprite)+"/checkpoints", nil)
+	if err != nil {
+		return "", err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return "", sprites.ResponseError(response.StatusCode)
+	}
+	if readErr != nil {
+		return "", sprites.ErrValidation
+	}
+	return latestSpriteCheckpointID(data)
+}
+
+func isSpriteNameTakenPayload(data []byte) bool {
+	var failure struct {
+		Code    string `json:"code"`
+		Error   string `json:"error"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(data, &failure) != nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(failure.Code), "ephemeral_disk") {
+		return false
+	}
+	combined := strings.ToLower(failure.Code + " " + failure.Error + " " + failure.Message)
+	return strings.Contains(combined, "already exists") || strings.Contains(combined, "already taken") || strings.Contains(combined, "already_exists")
+}
+
+func parseSpriteForkStream(data []byte, expectedName string) error {
+	forked := false
+	for line := range strings.SplitSeq(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		var event struct {
+			Type       string `json:"type"`
+			SpriteName string `json:"sprite_name"`
+			Sprite     *struct {
+				Name string `json:"name"`
+			} `json:"sprite"`
+			Error *struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &event); err != nil {
+			return sprites.ErrValidation
+		}
+		switch event.Type {
+		case "error":
+			if event.Error != nil {
+				combined := strings.ToLower(event.Error.Code + " " + event.Error.Message)
+				if strings.Contains(combined, "already exists") || strings.Contains(combined, "already taken") || strings.Contains(combined, "already_exists") {
+					return sprites.ErrNameTaken
+				}
+			}
+			return sprites.ErrValidation
+		case "fork":
+			name := event.SpriteName
+			if name == "" && event.Sprite != nil {
+				name = event.Sprite.Name
+			}
+			if name != expectedName {
+				return sprites.ErrValidation
+			}
+			forked = true
+		}
+	}
+	if !forked {
+		return sprites.ErrValidation
+	}
+	return nil
+}
+
+func (s *SpriteService) forkPoolSprite(ctx context.Context, scope hubscope.NativeScope, memberName string, settings sprites.PoolSettings) error {
+	checkpointID, err := s.resolveTemplateCheckpointID(ctx, scope, memberName, settings)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(struct {
+		ID            string `json:"id"`
+		NewSpriteName string `json:"new_sprite_name"`
+	}{
+		ID:            checkpointID,
+		NewSpriteName: memberName,
+	})
+	if err != nil {
+		return err
+	}
+	response, err := s.poolSpriteBetaRequest(ctx, scope, memberName, http.MethodPost, "/"+url.PathEscape(settings.TemplateSprite)+"/fork", body)
+	if err != nil {
+		return err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	_ = response.Body.Close()
+	if response.StatusCode == http.StatusConflict {
+		if readErr == nil && isSpriteNameTakenPayload(data) {
+			return sprites.ErrNameTaken
+		}
+		return sprites.ResponseError(http.StatusConflict)
+	}
+	if response.StatusCode == http.StatusBadRequest && readErr == nil && isSpriteNameTakenPayload(data) {
+		return sprites.ErrNameTaken
+	}
+	if response.StatusCode != http.StatusOK {
+		return sprites.ResponseError(response.StatusCode)
+	}
+	if readErr != nil {
+		return sprites.ErrValidation
+	}
+	return parseSpriteForkStream(data, memberName)
+}
+
+func (s *SpriteService) bootstrapPoolSprite(ctx context.Context, scope hubscope.NativeScope, member SpritePoolMember, settings sprites.PoolSettings, enrollment runnerauth.Enrollment) error {
+	version := "v" + strings.TrimPrefix(s.deps.Version, "v")
+	if !regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`).MatchString(version) {
+		return hubapi.NativePublicInvalid("Sprite provisioning requires a Hub built from a pinned release")
+	}
+	if err := s.createOrForkPoolSprite(ctx, scope, member.Name, settings); err != nil {
+		return err
 	}
 	if err := s.requireSpriteMemberWanted(ctx, scope, member.Name); err != nil {
 		return err
 	}
 	command := "detent hub runner register --url " + sprites.ShellQuote(s.deps.HostedPublicURL) + " --organization " + sprites.ShellQuote(string(scope.Organization)) + " --name " + sprites.ShellQuote(member.Name) + " --capacity 1 --isolation-tier " + sprites.ShellQuote(settings.IsolationTier) + " --token " + sprites.ShellQuote(enrollment.Token)
-	script := sprites.BootstrapScript(scope.Organization, s.deps.HostedPublicURL, settings.Bootstrap, command, version)
+	var script string
+	if settings.TemplateSprite != "" {
+		script = sprites.ForkBootstrapScript(scope.Organization, s.deps.HostedPublicURL, settings.Bootstrap, command, version)
+	} else {
+		script = sprites.BootstrapScript(scope.Organization, s.deps.HostedPublicURL, settings.Bootstrap, command, version)
+	}
 	log, execErr := s.execPoolSprite(ctx, scope, member.Name, []byte(script))
 	if execErr != nil {
 		log += "Bootstrap did not complete\n"
@@ -527,7 +708,7 @@ func (s *SpriteService) bootstrapPoolSprite(ctx context.Context, scope hubscope.
 	if execErr != nil {
 		return execErr
 	}
-	if err := s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+	if err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 		enrollment, err := r.RunnerEnrollment(ctx, member.EnrollmentID)
 		if err != nil {
 			return err
@@ -564,7 +745,7 @@ func (s *SpriteService) bootstrapPoolSprite(ctx context.Context, scope hubscope.
 	if err := s.requireSpriteMemberWanted(ctx, scope, member.Name); err != nil {
 		return err
 	}
-	response, err = s.poolSpriteRequest(ctx, scope, member.Name, http.MethodPost, "/"+member.Name+"/checkpoint", []byte(`{"comment":"Detent runner customer bootstrap"}`))
+	response, err := s.poolSpriteRequest(ctx, scope, member.Name, http.MethodPost, "/"+member.Name+"/checkpoint", []byte(`{"comment":"Detent runner customer bootstrap"}`))
 	if err != nil {
 		return err
 	}
@@ -708,153 +889,8 @@ func (s *SpriteService) execPoolSprite(ctx context.Context, scope hubscope.Nativ
 	}
 }
 
-func (s *SpriteService) DeletePoolSprite(ctx context.Context, scope hubscope.NativeScope, member SpritePoolMember) error {
-	ready := false
-	actor := ""
-	err := s.deps.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := w.LockAccessOrganization(ctx); err != nil {
-			return err
-		}
-		owner, ok := w.(postgres.SpriteWriter)
-		if !ok {
-			return hubapi.NativeWorkItemStorageUnavailable()
-		}
-		var err error
-		actor, err = owner.SpritePoolAuthority(ctx, s.deps.Clock())
-		if err != nil {
-			return err
-		}
-		current, err := owner.SpriteMember(ctx, member.Name)
-		if err != nil {
-			return err
-		}
-		if current.EnrollmentID != member.EnrollmentID || current.AllocationProjectID != string(scope.Project) {
-			return corestore.ErrRevisionConflict
-		}
-		if current.State == "deleted" {
-			return nil
-		}
-		enrollment, err := w.RunnerEnrollment(ctx, current.EnrollmentID)
-		if err != nil {
-			return err
-		}
-		var identity runnerstore.Identity
-		if enrollment.RunnerID != "" {
-			identity, err = w.RunnerIdentity(ctx, enrollment.RunnerID)
-			if err != nil && !errors.Is(err, corestore.ErrNotFound) {
-				return err
-			}
-		}
-		now := s.deps.Clock()
-		if current.State == "enrolled" {
-			pool, err := owner.SpritePool(ctx)
-			if err != nil {
-				return err
-			}
-			count, others, _, err := owner.SpriteMemberPlacementCounts(ctx, current.Name)
-			if err != nil {
-				return err
-			}
-			floor, threshold := int(pool.MinRunners), time.Duration(pool.IdleSeconds)*time.Second
-			busy := false
-			if identity.RunnerID != "" {
-				usage, err := w.ClaimCapacityUsage(ctx, string(identity.MachineID), identity.RunnerID, scope.Project, now)
-				if err != nil {
-					return err
-				}
-				busy = usage.Host > 0
-			}
-			if scope.Project != "" {
-				allocation, _, err := ProjectSpriteAllocationRecord(ctx, w, scope)
-				if err != nil {
-					return err
-				}
-				floor, threshold, busy = allocation.DesiredCount, 0, false
-			}
-			floor = min(floor, max(int(pool.MaxRunners)-others, 0))
-			if busy || count <= floor || now.Sub(current.IdleSince) < threshold {
-				return nil
-			}
-		}
-		if identity.RunnerID != "" && identity.State == "active" {
-			identity.State = "draining"
-			if err := w.UpdateRunnerRouting(ctx, identity.Revision, identity); err != nil {
-				return err
-			}
-		}
-		if enrollment.RevokedAt == nil && enrollment.RedeemedAt == nil {
-			if err := w.RevokeRunnerEnrollment(ctx, enrollment.ID, now); err != nil {
-				return err
-			}
-		}
-		replacement := spriteMembershipRecord(current)
-		replacement.State = "deleting"
-		if err := w.UpdateRunnerSpriteMembership(ctx, replacement); err != nil {
-			return err
-		}
-		held, err := owner.SpriteMemberHoldsWork(ctx, current.EnrollmentID)
-		if err != nil {
-			return err
-		}
-		ready = !held
-		return nil
-	})
-	if err != nil || !ready {
-		return err
-	}
-	response, err := s.poolSpriteRequest(ctx, scope, member.Name, http.MethodDelete, "/"+member.Name, nil)
-	if err != nil {
-		return err
-	}
-	_, readErr := io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
-	_ = response.Body.Close()
-	if readErr != nil || response.StatusCode != http.StatusNotFound && (response.StatusCode < 200 || response.StatusCode > 299) {
-		return sprites.ErrValidation
-	}
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.deps.BusyTimeout)
-	defer cancel()
-	return s.deps.Repository.WriteTenant(cleanup, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := w.LockAccessOrganization(cleanup); err != nil {
-			return err
-		}
-		owner, ok := w.(postgres.SpriteWriter)
-		if !ok {
-			return hubapi.NativeWorkItemStorageUnavailable()
-		}
-		currentActor, err := owner.SpritePoolAuthority(cleanup, s.deps.Clock())
-		if err != nil {
-			return err
-		}
-		if currentActor != actor {
-			return corestore.ErrRevisionConflict
-		}
-		current, err := owner.SpriteMember(cleanup, member.Name)
-		if err != nil {
-			return err
-		}
-		if current.EnrollmentID != member.EnrollmentID || current.AllocationProjectID != string(scope.Project) {
-			return corestore.ErrRevisionConflict
-		}
-		held, err := owner.SpriteMemberHoldsWork(cleanup, current.EnrollmentID)
-		if err != nil {
-			return err
-		}
-		if held {
-			return tracker.ErrLeaseConflict
-		}
-		enrollment, err := w.RunnerEnrollment(cleanup, current.EnrollmentID)
-		if err != nil {
-			return err
-		}
-		if enrollment.RunnerID != "" {
-			if err := s.deps.RevokeRunnerIdentityTenant(cleanup, w, scope.Organization, enrollment.RunnerID, actor, s.deps.Clock); err != nil {
-				return err
-			}
-		}
-		replacement := spriteMembershipRecord(current)
-		replacement.State = "deleted"
-		return w.UpdateRunnerSpriteMembership(cleanup, replacement)
-	})
+func (s *SpriteService) DeletePoolSprite(_ context.Context, _ hubscope.NativeScope, _ SpritePoolMember) error {
+	return sprites.ErrDeleteForbidden
 }
 
 func spriteMembershipRecord(row postgres.SpriteMember) runnerstore.SpriteMembership {
@@ -862,7 +898,7 @@ func spriteMembershipRecord(row postgres.SpriteMember) runnerstore.SpriteMembers
 }
 
 func (s *SpriteService) spriteMonthlyDecisionRecord(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, admitted bool, now time.Time) (budget.MonthlyDecision, error) {
-	input, err := s.deps.ReadBillingMonthlyBudgetInput(ctx, r, scope, now)
+	input, err := s.deps.Budget.ReadBillingMonthlyBudgetInput(ctx, r, scope, now)
 	if err != nil {
 		return budget.MonthlyDecision{}, err
 	}

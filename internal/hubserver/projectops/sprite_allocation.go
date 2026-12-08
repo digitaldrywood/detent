@@ -43,7 +43,7 @@ func (s *SpriteService) getProjectSpriteAllocation(c echo.Context) error {
 	ctx := c.Request().Context()
 	result, err := s.ReadProjectSpriteAllocation(ctx, hubscope.NativeRequestScope(c))
 	if err != nil {
-		return s.deps.NativeAPIError(c, err)
+		return s.deps.API.NativeAPIError(c, err)
 	}
 	c.Response().Header().Set("Cache-Control", "no-store")
 	return c.JSON(http.StatusOK, result)
@@ -52,18 +52,18 @@ func (s *SpriteService) getProjectSpriteAllocation(c echo.Context) error {
 func (s *SpriteService) setProjectSpriteAllocation(c echo.Context) error {
 	scope := hubscope.NativeRequestScope(c)
 	if !hubscope.CanManageProjectSecrets(scope.Credential) {
-		return s.deps.RefusedAPIError(c, http.StatusForbidden, "forbidden", "Sprite allocations require owner or admin access", hubapi.APIErrorResponse{Code: "forbidden", Message: "Sprite allocations require owner or admin access"})
+		return s.deps.API.RefusedAPIError(c, http.StatusForbidden, "forbidden", "Sprite allocations require owner or admin access", hubapi.APIErrorResponse{Code: "forbidden", Message: "Sprite allocations require owner or admin access"})
 	}
 	var request ProjectSpriteAllocationRequest
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.deps.InvalidAPIRequest(c, err)
+		return s.deps.API.InvalidAPIRequest(c, err)
 	}
 	scope.RequireHostedAdmin = true
 	result, err := s.SetProjectSpriteAllocationRecord(c.Request().Context(), scope, "PUT "+c.Request().URL.EscapedPath(), request)
 	if err != nil {
-		return s.deps.NativeAPIError(c, err)
+		return s.deps.API.NativeAPIError(c, err)
 	}
-	s.deps.StartSpritePoolForQueue(c.Request().Context(), scope)
+	s.deps.Runtime.StartSpritePoolForQueue(c.Request().Context(), scope)
 	return c.JSONBlob(http.StatusOK, result)
 }
 
@@ -115,7 +115,7 @@ func readSpriteAllocationProjects(ctx context.Context, r tenantstore.Reader, sco
 
 func (s *SpriteService) readSpriteAllocationProjects(ctx context.Context, scope hubscope.NativeScope) ([]tracker.ProjectID, error) {
 	var result []tracker.ProjectID
-	err := s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+	err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 		var err error
 		result, err = readSpriteAllocationProjects(ctx, r, scope)
 		return err
@@ -187,7 +187,7 @@ func SpriteAllocationRunnerAllowedFacts(ctx context.Context, r tenantstore.Reade
 
 func (s *SpriteService) SpriteAllocationRunnerAllowed(ctx context.Context, scope hubscope.NativeScope, runnerID string) (bool, error) {
 	var allowed bool
-	err := s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+	err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
 		owner, ok := r.(runnerstore.RoutingReader)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -207,7 +207,7 @@ func (s *SpriteService) SpriteAllocationRunnerAllowed(ctx context.Context, scope
 
 func (s *SpriteService) spritePoolProviderFree(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, count int, now time.Time) (int, bool, error) {
 	scope.Project = ""
-	runners, err := s.deps.ReadPlacementRunners(ctx, r, scope, now)
+	runners, err := s.deps.Placement.ReadPlacementRunners(ctx, r, scope, now)
 	if err != nil {
 		return 0, false, err
 	}
@@ -291,8 +291,8 @@ func ProjectSpriteAllocationRecord(ctx context.Context, r tenantstore.Reader, sc
 
 func (s *SpriteService) ReadProjectSpriteAllocation(ctx context.Context, scope hubscope.NativeScope) (ProjectSpriteAllocation, error) {
 	var result ProjectSpriteAllocation
-	err := s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
-		if err := s.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
+	err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+		if err := s.deps.Auth.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		var err error
@@ -304,7 +304,7 @@ func (s *SpriteService) ReadProjectSpriteAllocation(ctx context.Context, scope h
 
 func (s *SpriteService) SetProjectSpriteAllocationRecord(ctx context.Context, scope hubscope.NativeScope, operation string, request ProjectSpriteAllocationRequest) (json.RawMessage, error) {
 	scope.RequireHostedAdmin = true
-	if err := s.deps.RecheckProjectRecordMutation(ctx, scope); err != nil {
+	if err := s.deps.Auth.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return nil, err
 	}
 	if request.DesiredCount < 0 || int64(request.DesiredCount) > 2147483647 || request.ExpectedRevision < 0 {
@@ -314,13 +314,13 @@ func (s *SpriteService) SetProjectSpriteAllocationRecord(ctx context.Context, sc
 	if err != nil {
 		return nil, err
 	}
-	if raw, found, err := s.deps.AuthorizedChangeRecordReceipt(ctx, scope, operation, request.IdempotencyKey, hash); found || err != nil {
+	if raw, found, err := s.deps.Auth.AuthorizedChangeRecordReceipt(ctx, scope, operation, request.IdempotencyKey, hash); found || err != nil {
 		return raw, err
 	}
 	var current ProjectSpriteAllocation
 	var row postgres.SpriteAllocation
-	err = s.deps.AccessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
-		if err := s.deps.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
+	err = s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+		if err := s.deps.Auth.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
 			return err
 		}
 		owner, ok := r.(postgres.SpriteReader)
@@ -353,8 +353,8 @@ func (s *SpriteService) SetProjectSpriteAllocationRecord(ctx context.Context, sc
 	result := current
 	result.Managed, result.DesiredCount, result.ProvisionFailures, result.Revision = true, request.DesiredCount, 0, current.Revision+1
 	result.Shortfall = max(result.DesiredCount-result.AllocatedCount, 0)
-	return s.deps.TenantReceiptMutation(ctx, scope, operation, request.Mutation, request, result, func(w tenantstore.Writer) error {
-		if err := hubapi.FromFeatureError(s.deps.RequireFeatureRecord(ctx, w, "collaboration", s.deps.Clock())); err != nil {
+	return s.deps.Auth.TenantReceiptMutation(ctx, scope, operation, request.Mutation, request, result, func(w tenantstore.Writer) error {
+		if err := hubapi.FromFeatureError(s.deps.Auth.RequireFeatureRecord(ctx, w, "collaboration", s.deps.Clock())); err != nil {
 			return err
 		}
 		owner, ok := w.(postgres.SpriteWriter)

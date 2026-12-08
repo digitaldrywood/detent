@@ -44,7 +44,7 @@ func (s *Service) dashboardProjectRecordPage(ctx context.Context, d *dashboardDe
 	gap := false
 	sequence := sub.sequence
 	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		project, err := r.Project(ctx, scope.Project)

@@ -12,9 +12,8 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
-	"github.com/digitaldrywood/detent/internal/testenv"
-
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/testenv"
 )
 
 func TestSupervisorConvertsPanicToRetryableCompletion(t *testing.T) {

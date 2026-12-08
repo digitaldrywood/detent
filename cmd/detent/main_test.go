@@ -103,20 +103,19 @@ func TestRootCommandHelpCatalogJSON(t *testing.T) {
 	}
 
 	wantCommands := map[string]bool{
-		"detent":               false,
-		"config path":          false,
-		"config migrate":       false,
-		"fix workflow-layout":  false,
-		"hub serve":            false,
-		"hub ci-trigger-label": false,
-		"hub runner register":  false,
-		"cloud":                false,
-		"artifacts":            false,
-		"dev-runtime":          false,
-		"doctor":               false,
-		"logs":                 false,
-		"update":               false,
-		"version":              false,
+		"detent":              false,
+		"config path":         false,
+		"config migrate":      false,
+		"fix workflow-layout": false,
+		"hub serve":           false,
+		"hub runner register": false,
+		"cloud":               false,
+		"artifacts":           false,
+		"dev-runtime":         false,
+		"doctor":              false,
+		"logs":                false,
+		"update":              false,
+		"version":             false,
 	}
 	for _, command := range got.Commands {
 		for _, removed := range []string{"init", "add-project", "remove-project", "refresh-project", "onboarding", "work-item", "github-local", "start", "status", "auth", "key", "ci-trigger-label", "shadow-run"} {
@@ -600,5 +599,19 @@ func TestFinishCLIUpdateRestart(t *testing.T) {
 				t.Fatalf("exit=%d restart calls=%d, want %d/%d", got, calls, test.wantCode, test.wantCalls)
 			}
 		})
+	}
+}
+
+func TestNotifyShutdownRequestsDrainsQueuedSignalOnStop(t *testing.T) {
+	t.Parallel()
+	for range 50 {
+		signals := make(chan os.Signal, 2)
+		signals <- os.Interrupt
+		stub := &shutdownInterruptStub{requests: []cli.ShutdownRequest{cli.ShutdownRequestDrain}}
+		stop := notifyShutdownRequestsOnChannel(signals, nil, stub, func() {}, io.Discard, func(int) {})
+		stop()
+		if stub.calls != 1 {
+			t.Fatalf("queued signal dropped before stop: calls = %d, want 1", stub.calls)
+		}
 	}
 }

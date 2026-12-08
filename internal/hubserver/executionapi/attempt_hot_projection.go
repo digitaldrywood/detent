@@ -31,7 +31,7 @@ func ApplyHealthAttemptData(a *healthsignals.RateAttempt, data tracker.NativeRun
 	if f := data.Finalization; f != nil && f.Settled && f.Changed {
 		a.SourceVersion = f.VersionID
 	}
-	if f := data.TerminalFailure; a.Status == "failed" && f != nil && f.Stage == "pre_provider" && f.Attribution == "instance" {
+	if isInstanceSetupRefusal(a.Status, data) {
 		a.InstanceSetupFailure = true
 	}
 	projected := tracker.NativeRunData{TerminalFailure: data.TerminalFailure, Finalization: data.Finalization}
@@ -39,6 +39,17 @@ func ApplyHealthAttemptData(a *healthsignals.RateAttempt, data tracker.NativeRun
 		projected.Runtime = &tracker.NativeRuntimeObservation{HeartbeatAt: data.Runtime.HeartbeatAt, Landing: data.Runtime.Landing}
 	}
 	text, _ := reports.FailureFromAttempt(projected, a.Status)
+	if a.InstanceSetupFailure && text == "" && data.TerminalFailure != nil {
+		f := data.TerminalFailure
+		switch {
+		case f.Error != "":
+			text = f.Error
+		case f.ErrorClass != "":
+			text = f.ErrorClass
+		default:
+			text = strings.TrimSpace(f.Summary)
+		}
+	}
 	a.Recovery = healthsignals.New(healthsignals.Deps{NormalizeFailureSignature: reports.NormalizeFailureSignature}).RecoveryReason(text)
 	if text != "" && a.Recovery == "" {
 		a.Signature = reports.NormalizeFailureSignature(text)
@@ -54,5 +65,41 @@ func ApplyHealthAttemptData(a *healthsignals.RateAttempt, data tracker.NativeRun
 				}
 			}
 		}
+	}
+}
+
+func isRunnerSetupRefusalClass(class string) bool {
+	if strings.HasPrefix(class, "provider_identity_mismatch") {
+		return true
+	}
+	if tracker.WorkspaceResourceMessage(class) != "" {
+		return true
+	}
+	switch class {
+	case "backend_startup", "protocol", "workspace_hook", "provider_refusal",
+		"provider_report_source_missing", "provider_reservation_missing",
+		"provider_capacity_decreased", "provider_capability_changed",
+		"provider_phase_reservation_mismatch", "provider_reservation_refused":
+		return true
+	default:
+		return false
+	}
+}
+
+func isInstanceSetupRefusal(status string, data tracker.NativeRunData) bool {
+	if status != "failed" && status != "cancelled" {
+		return false
+	}
+	f := data.TerminalFailure
+	if f == nil || f.ErrorClass == "lease_released" || f.Attribution == "issue" {
+		return false
+	}
+	switch f.Stage {
+	case "pre_provider", "workspace_preparation":
+		return f.Attribution == "instance" || isRunnerSetupRefusalClass(f.ErrorClass)
+	case "review":
+		return data.Identity == nil && (f.Attribution == "instance" || isRunnerSetupRefusalClass(f.ErrorClass))
+	default:
+		return false
 	}
 }

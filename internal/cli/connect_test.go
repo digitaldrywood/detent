@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +20,7 @@ import (
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func TestParseGitHubRepositoryURL(t *testing.T) {
@@ -86,6 +89,25 @@ func TestNormalizeCloudBaseURL(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("openSystemBrowser_rejects_non_http_schemes", func(t *testing.T) {
+		t.Parallel()
+		for _, badURL := range []string{
+			"",
+			"   ",
+			"file:///etc/passwd",
+			"javascript:alert(1)",
+			"ftp://example.com/resource",
+			"https:///missing-host",
+			"https://:443/path",
+			"https://example.org:65536/path",
+			"://bad-url",
+		} {
+			if err := openSystemBrowser(t.Context(), badURL); err == nil {
+				t.Fatalf("openSystemBrowser(%q) = nil, want error", badURL)
+			}
+		}
+	})
 }
 
 func TestDefaultConnectIsolationTier(t *testing.T) {
@@ -337,6 +359,44 @@ func TestLinkConnectProjectReusesExisting(t *testing.T) {
 	if createCalled {
 		t.Fatal("POST /projects was called when matching project already existed")
 	}
+
+	t.Run("bind_200_with_truncated_body_succeeds", func(t *testing.T) {
+		bindServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/organizations/org_example/api/v2/organizations/org_example/projects":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"projects": []map[string]string{
+						{"id": "prj_existing", "name": "example-repo"},
+					},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/organizations/org_example/api/v2/organizations/org_example/projects/prj_existing/integration":
+				_ = json.NewEncoder(w).Encode(map[string]string{"revision": "2"})
+			case r.Method == http.MethodPost && r.URL.Path == "/organizations/org_example/api/v2/organizations/org_example/projects/prj_existing/onboarding/repository":
+				w.Header().Set("Content-Length", "1024")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("{"))
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				if hijacker, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hijacker.Hijack(); err == nil {
+						_ = conn.Close()
+					}
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer bindServer.Close()
+
+		gotID, err := linkConnectProject(t.Context(), bindServer.Client(), bindServer.URL+"/organizations/org_example", "org_example", "oauth_access_test", "example-repo", "example-org/example-repo")
+		if err != nil {
+			t.Fatalf("linkConnectProject() error = %v, want nil on 200 response", err)
+		}
+		if gotID != "prj_existing" {
+			t.Fatalf("project id = %q, want prj_existing", gotID)
+		}
+	})
 }
 
 func TestDetectAndSelectConnectProviders(t *testing.T) {
@@ -362,4 +422,307 @@ func TestDetectAndSelectConnectProviders(t *testing.T) {
 	if single := selectConnectProvider("", []string{"opencode"}, true, strings.NewReader(""), &out); single != "opencode" {
 		t.Fatalf("selectConnectProvider(single) = %q, want opencode", single)
 	}
+}
+
+func TestPrepareConnectExistingRunner(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name               string
+		existingOrg        tracker.OrganizationID
+		corruptIdentity    bool
+		probeStatus        int
+		interactive        bool
+		stdin              string
+		opts               connectOptions
+		wantAction         existingRunnerAction
+		wantErrContains    string
+		wantIdentityBacked bool
+		wantConfigBacked   bool
+		wantWarning        string
+	}{
+		{
+			name:               "expired interactive default yes backs up identity",
+			existingOrg:        "org_example",
+			probeStatus:        http.StatusUnauthorized,
+			interactive:        true,
+			stdin:              "\n",
+			wantAction:         existingRunnerProceed,
+			wantIdentityBacked: true,
+		},
+		{
+			name:               "expired interactive no cancels",
+			existingOrg:        "org_example",
+			probeStatus:        http.StatusUnauthorized,
+			interactive:        true,
+			stdin:              "n\n",
+			wantErrContains:    "cancelled",
+			wantIdentityBacked: false,
+		},
+		{
+			name:               "expired non-interactive without force fails with hint",
+			existingOrg:        "org_example",
+			probeStatus:        http.StatusUnauthorized,
+			interactive:        false,
+			wantErrContains:    "detent connect --force",
+			wantIdentityBacked: false,
+		},
+		{
+			name:               "expired with --yes backs up identity",
+			existingOrg:        "org_example",
+			probeStatus:        http.StatusUnauthorized,
+			interactive:        false,
+			opts:               connectOptions{yes: true},
+			wantAction:         existingRunnerProceed,
+			wantIdentityBacked: true,
+		},
+		{
+			name:               "expired with --force backs up identity",
+			existingOrg:        "org_example",
+			probeStatus:        http.StatusUnauthorized,
+			interactive:        false,
+			opts:               connectOptions{force: true},
+			wantAction:         existingRunnerProceed,
+			wantIdentityBacked: true,
+		},
+		{
+			name:               "active interactive default no keeps existing runner",
+			existingOrg:        "org_example",
+			probeStatus:        http.StatusOK,
+			interactive:        true,
+			stdin:              "\n",
+			wantAction:         existingRunnerKeep,
+			wantIdentityBacked: false,
+		},
+		{
+			name:               "active interactive yes replaces runner",
+			existingOrg:        "org_example",
+			probeStatus:        http.StatusOK,
+			interactive:        true,
+			stdin:              "y\n",
+			wantAction:         existingRunnerProceed,
+			wantIdentityBacked: true,
+		},
+		{
+			name:               "active with --yes keeps existing runner with hint",
+			existingOrg:        "org_example",
+			probeStatus:        http.StatusOK,
+			interactive:        false,
+			opts:               connectOptions{yes: true},
+			wantAction:         existingRunnerKeep,
+			wantIdentityBacked: false,
+			wantWarning:        "--force",
+		},
+		{
+			name:               "active with --force replaces runner",
+			existingOrg:        "org_example",
+			probeStatus:        http.StatusOK,
+			interactive:        false,
+			opts:               connectOptions{force: true},
+			wantAction:         existingRunnerProceed,
+			wantIdentityBacked: true,
+		},
+		{
+			name:               "different org interactive default no cancels",
+			existingOrg:        "org_other",
+			interactive:        true,
+			stdin:              "\n",
+			wantErrContains:    "cancelled",
+			wantIdentityBacked: false,
+			wantConfigBacked:   false,
+		},
+		{
+			name:               "different org interactive yes backs up identity and config",
+			existingOrg:        "org_other",
+			interactive:        true,
+			stdin:              "y\n",
+			wantAction:         existingRunnerProceed,
+			wantIdentityBacked: true,
+			wantConfigBacked:   true,
+		},
+		{
+			name:               "different org with --yes refuses without --force",
+			existingOrg:        "org_other",
+			interactive:        false,
+			opts:               connectOptions{yes: true},
+			wantErrContains:    "detent connect --force",
+			wantIdentityBacked: false,
+			wantConfigBacked:   false,
+		},
+		{
+			name:               "different org with --force backs up identity and config",
+			existingOrg:        "org_other",
+			interactive:        false,
+			opts:               connectOptions{force: true},
+			wantAction:         existingRunnerProceed,
+			wantIdentityBacked: true,
+			wantConfigBacked:   true,
+		},
+		{
+			name:               "corrupt identity with --force backs up identity",
+			corruptIdentity:    true,
+			interactive:        false,
+			opts:               connectOptions{force: true},
+			wantAction:         existingRunnerProceed,
+			wantIdentityBacked: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var wantRunnerID string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/organizations/org_example/api/v2/organizations/org_example/runners/"+wantRunnerID {
+					status := tc.probeStatus
+					if status == 0 {
+						status = http.StatusOK
+					}
+					w.WriteHeader(status)
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer server.Close()
+
+			dir := filepath.Join(t.TempDir(), "runner")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatalf("mkdir runner dir: %v", err)
+			}
+			cfgPath := filepath.Join(dir, "global.yaml")
+			idPath := filepath.Join(dir, "identity.json")
+			orgURL := server.URL + "/organizations/org_example"
+
+			if tc.corruptIdentity {
+				if err := os.WriteFile(idPath, []byte("{not-json"), 0o600); err != nil {
+					t.Fatalf("write corrupt identity: %v", err)
+				}
+			} else {
+				existingHubURL := server.URL + "/organizations/" + string(tc.existingOrg)
+				file, err := runnerauth.Initialize(idPath, existingHubURL)
+				if err != nil {
+					t.Fatalf("init identity: %v", err)
+				}
+				wantRunnerID = file.Identity.RunnerID
+				file.Identity.OrganizationID = tc.existingOrg
+				if err := runnerauth.Save(idPath, file); err != nil {
+					t.Fatalf("save identity: %v", err)
+				}
+				cfgBody := "client:\n  hub_url: " + existingHubURL + "\n  organization_id: " + string(tc.existingOrg) + "\n  identity_file: " + idPath + "\n"
+				if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+					t.Fatalf("write config: %v", err)
+				}
+			}
+
+			var errOut bytes.Buffer
+			deps := connectDeps{
+				interactive: func(io.Reader) bool { return tc.interactive },
+				resolvePaths: func(string, string) (runnerPaths, error) {
+					return runnerPaths{config: cfgPath, identity: idPath, workspaces: filepath.Join(dir, "ws")}, nil
+				},
+			}
+			opts := tc.opts
+			opts.capacity = 1
+
+			action, reg, warnings, err := prepareConnectExistingRunner(
+				t.Context(),
+				server.Client(),
+				deps,
+				opts,
+				orgURL,
+				"org_example",
+				"Example Org",
+				"build-box",
+				strings.NewReader(tc.stdin),
+				&errOut,
+			)
+
+			if tc.wantErrContains != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrContains) {
+					t.Fatalf("err = %v, want substring %q", err, tc.wantErrContains)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("unexpected error = %v", err)
+				}
+				if action != tc.wantAction {
+					t.Fatalf("action = %v, want %v", action, tc.wantAction)
+				}
+				if tc.wantAction == existingRunnerKeep && reg.RunnerID != wantRunnerID {
+					t.Fatalf("kept runner id = %q, want %q", reg.RunnerID, wantRunnerID)
+				}
+				if tc.wantWarning != "" {
+					joined := strings.Join(warnings, "\n")
+					if !strings.Contains(joined, tc.wantWarning) {
+						t.Fatalf("warnings = %v, want substring %q", warnings, tc.wantWarning)
+					}
+				}
+			}
+
+			_, idErr := os.Lstat(idPath)
+			_, idBakErr := os.Lstat(idPath + ".bak")
+			if tc.wantIdentityBacked {
+				if !os.IsNotExist(idErr) || idBakErr != nil {
+					t.Fatalf("expected identity backed up (origErr=%v, bakErr=%v)", idErr, idBakErr)
+				}
+			} else if idErr != nil {
+				t.Fatalf("expected identity preserved, got err=%v", idErr)
+			}
+
+			if !tc.corruptIdentity {
+				_, cfgErr := os.Lstat(cfgPath)
+				_, cfgBakErr := os.Lstat(cfgPath + ".bak")
+				if tc.wantConfigBacked {
+					if !os.IsNotExist(cfgErr) || cfgBakErr != nil {
+						t.Fatalf("expected config backed up (origErr=%v, bakErr=%v)", cfgErr, cfgBakErr)
+					}
+				} else if cfgErr != nil {
+					t.Fatalf("expected config preserved, got err=%v", cfgErr)
+				}
+			}
+		})
+	}
+
+	t.Run("probe_200_with_truncated_body_stays_active", func(t *testing.T) {
+		probeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("{"))
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			if hijacker, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hijacker.Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			}
+		}))
+		defer probeServer.Close()
+
+		state := probeExistingRunnerIdentity(
+			t.Context(),
+			probeServer.Client(),
+			probeServer.URL+"/organizations/org_example",
+			"org_example",
+			runnerauth.File{
+				Identity:   runnerauth.Identity{Binding: runnerauth.Binding{RunnerID: "rnr_active"}},
+				Credential: "cred_test",
+			},
+		)
+		if state != existingRunnerActive {
+			t.Fatalf("probeExistingRunnerIdentity() = %v, want existingRunnerActive", state)
+		}
+	})
+
+	t.Run("confirm_prompt_write_failure_returns_false", func(t *testing.T) {
+		if confirmConnectPrompt(strings.NewReader("\n"), errWriter{}, "Continue? [Y/n] ") {
+			t.Fatal("confirmConnectPrompt() = true on prompt write error, want false")
+		}
+	})
+}
+
+type errWriter struct{}
+
+func (errWriter) Write([]byte) (int, error) {
+	return 0, io.ErrClosedPipe
 }

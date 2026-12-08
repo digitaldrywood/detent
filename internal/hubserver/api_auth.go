@@ -46,11 +46,11 @@ func apiBearerToken(c echo.Context) (string, error) {
 func (s *Service) createAPIToken(c echo.Context) error {
 	var request hubapi.TokenRequest
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	response, err := s.createAPITokenFor(c.Request().Context(), request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	c.Response().Header().Set("Cache-Control", "no-store")
 	return c.JSON(http.StatusCreated, response)
@@ -59,7 +59,7 @@ func (s *Service) createAPIToken(c echo.Context) error {
 func (s *Service) rotateAPIToken(c echo.Context) error {
 	response, err := s.rotateAPITokenFor(c.Request().Context(), strings.TrimSpace(c.Param("id")))
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	c.Response().Header().Set("Cache-Control", "no-store")
 	return c.JSON(http.StatusOK, response)
@@ -67,7 +67,7 @@ func (s *Service) rotateAPIToken(c echo.Context) error {
 
 func (s *Service) revokeAPIToken(c echo.Context) error {
 	if err := s.revokeAPITokenFor(c.Request().Context(), strings.TrimSpace(c.Param("id"))); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.NoContent(http.StatusNoContent)
 }

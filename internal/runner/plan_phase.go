@@ -8,8 +8,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/planphase"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -55,33 +57,31 @@ func (req RunRequest) setPhaseProvider(ctx context.Context, requirement provider
 
 func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow config.Workflow, runtime agentRuntime, info workspace.Info, checker BudgetChecker, estimator DispatchEstimator) (func(context.Context, string) (string, error), RunResult, error) {
 	req.Mode, req.ResumeState = RunModePlan, store.AgentResumeState{}
-	selection, backend, provider, err := runtime.selectRequestBackend(req, runworkspace.SelectorContext(req.SelectorContext, workflow), RolePlan)
+	selection, backend, provider, err := agentselect.SelectRequestBackend(runtime.backendSet(), req.selectionRequest(), runworkspace.SelectorContext(req.SelectorContext, workflow), RolePlan)
 	if err != nil {
 		return nil, RunResult{}, err
 	}
 	environment := procgroup.Environment{Variables: serviceapi.RestrictedEnvironment()}
 	process := AgentProcessRequest{Workspace: info.Path, Environment: environment}
-	process, cleanup, err := prepareAgentProcessRequest(ctx, process, workerGitHubPolicy{})
+	process, cleanup, err := prepareAgentProcessRequest(ctx, process, workergithub.Policy{})
 	if err != nil {
 		return nil, RunResult{}, err
 	}
-	base := effectiveModel("", selection.Model, runtime.defaultModelForRole(RolePlan))
-	selected := resolveAttemptAgentSelection(ctx, req, process, base, RolePlan, workflow.Config, provider, backend)
+	base := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, RolePlan, selection))
+	selected := agentselect.Resolve(ctx, agentselect.ResolveRequest[AgentProcessRequest]{SelectionRequest: req.selectionRequest(), Process: process, BaseModel: base, Role: RolePlan, Config: workflow.Config, BackendConfig: provider, Backend: backend})
 	if err := errors.Join(selected.Err, cleanup()); err != nil {
 		return nil, RunResult{}, err
 	}
-	modelProvider, tier, effort := agentTurnIdentityOptions(provider)
+	modelProvider, tier, effort := agentselect.AgentTurnIdentityOptions(provider)
 	if selected.Effort != "" {
 		effort = selected.Effort
 	}
-	model := effectiveModel("", selected.Model, base)
-	requirement := providercapacity.Requirement{Role: RolePlan, Backend: selection.BackendID, Model: model}
-	if requirement.Model == "" {
-		requirement.Model = "provider_default"
-	}
+	model := agentselect.EffectiveModel("", selected.Model, base)
+	requirement := providercapacity.Requirement{Role: RolePlan, Backend: selection.BackendID, Model: agentselect.ProviderCapacityModel(model)}
+	budgetModel := agentselect.EffectiveModel("", model, "provider_default")
 	var projection *dispatchBudgetProjection
 	if workflow.Config.Budget.EffectiveBillingMode() != config.BillingModeSubscription {
-		admission, refused, err := r.checkDispatchBudget(ctx, checker, estimator, req.Issue, requirement.Model, r.now())
+		admission, refused, err := r.checkDispatchBudget(ctx, checker, estimator, req.Issue, budgetModel, r.now())
 		if err != nil {
 			return nil, RunResult{}, err
 		}
@@ -98,7 +98,7 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 	if timeout <= 0 {
 		timeout = sessiontimeout.DefaultTurn
 	}
-	turn := AgentTurnRequest{Workspace: info.Path, ReadOnly: true, MaxTurns: 1, MaxDuration: timeout,
+	turn := AgentTurnRequest{Workspace: info.Path, ReadOnly: true, MaxTurns: agentConfig.MaxTurns, MaxDuration: timeout,
 		Model: model, ModelProvider: modelProvider, ServiceTier: tier, ReasoningEffort: effort, Environment: environment,
 		MaxRSSBytes: r.maxAgentRSSBytes, RSSPollInterval: r.rssPollInterval, processRSS: r.processRSS}
 	var totalTokens int64
@@ -119,11 +119,11 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 			if err := r.enforceSessionTokenCeiling(agentConfig, req.Issue, update); err != nil {
 				return err
 			}
-			return r.enforceSessionBudgetProjection(projection, totalCost, requirement.Model, provider.Kind, update)
+			return r.enforceSessionBudgetProjection(projection, totalCost, budgetModel, provider.Kind, update)
 		})
 		totalTokens += turnTokens.TotalTokens
 		if projection != nil {
-			totalCost += r.usageCostUSD(requirement.Model, turnTokens.InputTokens, turnTokens.CachedInputTokens, turnTokens.OutputTokens, provider.Kind)
+			totalCost += r.usageCostUSD(budgetModel, turnTokens.InputTokens, turnTokens.CachedInputTokens, turnTokens.OutputTokens, provider.Kind)
 		}
 		return text, err
 	}

@@ -99,7 +99,7 @@ func TestPostgresLinkedCacheKeepsReporterVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, err := eventstore.NewContent(f.service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: "org_security", ProjectID: f.project, WorkItemID: primary, RecordID: string(primary), Revision: int64(issue.Revision)}, raw)
+	version, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: "org_security", ProjectID: f.project, WorkItemID: primary, RecordID: string(primary), Revision: int64(issue.Revision)}, raw)
 	if err != nil {
 		t.Fatal(err)
 	}

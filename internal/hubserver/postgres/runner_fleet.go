@@ -144,6 +144,10 @@ func (s *session) PruneRunnerHostMetrics(ctx context.Context, cutoff time.Time, 
 	return runnerfleet.PruneRunnerHostMetrics(ctx, s.transactionHandle(), cutoff, limit)
 }
 
+func (s *session) PruneHostValidationSessions(ctx context.Context, cutoff time.Time, limit int) (int, error) {
+	return runnerfleet.PruneHostValidationSessions(ctx, s.transactionHandle(), cutoff, limit)
+}
+
 func (s *session) runnerRecords() *runnerrecords.Store {
 	return runnerrecords.New(runnerrecords.Deps{Organization: s.organization, DB: s.db, Identity: s.RunnerIdentity, CheckOrganization: s.checkOrganization, MapError: mapError, UpdateOwned: updateOwned})
 }

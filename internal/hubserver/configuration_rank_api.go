@@ -34,11 +34,11 @@ func (s *Service) getConfigurationRank(c echo.Context) error {
 	ctx := c.Request().Context()
 	scope, err := configurationRankScope(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	value, err := s.readOrganizationRankRecord(ctx, scope)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	c.Response().Header().Set("Cache-Control", "no-store")
 	return c.JSON(http.StatusOK, value)
@@ -47,16 +47,16 @@ func (s *Service) getConfigurationRank(c echo.Context) error {
 func (s *Service) putConfigurationRank(c echo.Context) error {
 	var change projectRankChange
 	if err := hubapi.DecodeAPIJSON(c, &change); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	ctx := c.Request().Context()
 	scope, err := configurationRankScope(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	value, err := s.updateOrganizationRankRecord(ctx, scope, change)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	c.Response().Header().Set("Cache-Control", "no-store")
 	return c.JSON(http.StatusOK, value)

@@ -94,7 +94,7 @@ func (s *Service) prepareIndependentRepairs(ctx context.Context, scope hubscope.
 		origin, _ := issueorigin.Parse(request.Body)
 		var selection postgres.DoctorProposalIdentityResult
 		err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			if err := s.authorizeAccessScope(ctx, r, scope, true); err != nil {
+			if err := s.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
 				return err
 			}
 			var err error
@@ -160,7 +160,7 @@ func (s *Service) prepareIndependentRepairs(ctx context.Context, scope hubscope.
 				return nil, false, err
 			}
 			repairPlan.Current.NativeID = repairPlan.Issue.WorkItemID
-			policy, policyFound, err = s.validateWorkItemRecordFilingTenant(ctx, scope, repairPlan)
+			policy, policyFound, err = s.ValidateWorkItemRecordFilingTenant(ctx, scope, repairPlan)
 			if err != nil {
 				return nil, false, err
 			}
@@ -214,7 +214,7 @@ func (s *Service) previewIndependentRepairs(ctx context.Context, r tenantstore.R
 	if !ok {
 		return "", hubapi.NativeRunEventStorageUnavailable()
 	}
-	if err := s.authorizeAccessScope(ctx, r, scope, true); err != nil {
+	if err := s.AuthorizeAccessScope(ctx, r, scope, true); err != nil {
 		return "", err
 	}
 	project, err := r.ProjectRecord(ctx, scope.Project)
@@ -258,7 +258,7 @@ func (s *Service) checkIndependentRepairs(ctx context.Context, w tenantstore.Wri
 	if plan == nil {
 		return "", nil
 	}
-	if err := s.authorizeAccessScope(ctx, w, scope, true); err != nil {
+	if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 		return "", err
 	}
 	if err := w.LockRelationshipGraph(ctx); err != nil {

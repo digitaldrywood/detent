@@ -21,7 +21,7 @@ type teamUnreadSummary = threads.UnreadSummary
 func (s *Service) threadsService() *threads.Service {
 	return threads.New(threads.Deps{
 		Repository:   s.config.TenantRepository,
-		Details:      s.runDetailStore,
+		Details:      s.RunDetailStore,
 		Now:          s.config.Clock,
 		Organization: func() tracker.OrganizationID { return tracker.OrganizationID(s.appOrganizationID()) },
 		RecordError:  hubapi.ProjectRecordError,
@@ -38,7 +38,7 @@ func (s *Service) threadCaller(scope hubscope.NativeScope) threads.Caller {
 	actor := scope.Actor()
 	return threads.NewCaller(s.requestAuth(), s.authInput(scope), threads.CallerDeps{Item: scope.ActionItem, Actor: &actor,
 		Authorize: func(ctx context.Context, reader accessstore.Reader, project tracker.ProjectID, item string, write bool) error {
-			return s.authorizeAccessScope(ctx, reader, bind(project, item), write)
+			return s.AuthorizeAccessScope(ctx, reader, bind(project, item), write)
 		},
 		RequireItem: func(ctx context.Context, reader tenantstore.Reader, project tracker.ProjectID, item, id string) error {
 			return requireDashboardRecordItem(ctx, reader, bind(project, item), id)
@@ -60,7 +60,7 @@ func (s *Service) advanceTeamUnreadRecord(ctx context.Context) (bool, int, error
 
 func (s *Service) threadHTTPDeps() threads.HTTPDeps {
 	return threads.HTTPDeps{Service: s.threadsService, Auth: s.requestAuth, Operator: s.operatorAuthority,
-		Error: func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) },
+		Error: func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) },
 		Resolve: func(ctx context.Context) (hubauth.Input, error) {
 			resolve, ok := ctx.Value(hubscope.NativeOperatorScopeKey{}).(func(context.Context) (hubscope.NativeScope, error))
 			if !ok {

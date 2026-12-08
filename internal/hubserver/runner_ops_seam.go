@@ -105,10 +105,10 @@ func (s *Service) runnerOps() *runnerops.Service {
 		CompactLeaseReader:    compact,
 		AppOrganizationID:     s.appOrganizationID,
 		DetentVersion:         detentVersion,
-		RunDetailStore:        s.runDetailStore,
+		RunDetailStore:        s.RunDetailStore,
 		PlansService:          func() *hostedplans.Service { return s.database.plansService() },
-		NativeAPIError:        s.nativeAPIError,
-		InvalidAPIRequest:     s.invalidAPIRequest,
+		NativeAPIError:        s.NativeAPIError,
+		InvalidAPIRequest:     s.InvalidAPIRequest,
 		HostedAudit: func(ctx context.Context, identity *auth.HostedIdentity, category, action, projectID string, status int) error {
 			return s.hostedAudit(ctx, identity, category, action, projectID, status)
 		},
@@ -123,11 +123,11 @@ func (s *Service) runnerOps() *runnerops.Service {
 			}
 			return out, nil
 		},
-		AuthorizeAccessScope: s.authorizeAccessScope,
+		AuthorizeAccessScope: s.AuthorizeAccessScope,
 		ResolveSpritesSecret: func(ctx context.Context, scope hubscope.NativeScope) (hubscope.NativeScope, string, hubsecrets.Envelope, error) {
-			return s.resolveSpritesSecret(ctx, nil, scope)
+			return s.ResolveSpritesSecret(ctx, nil, scope)
 		},
-		AuditSecretUse:        s.auditSecretUse,
+		AuditSecretUse:        s.AuditSecretUse,
 		SecretAAD:             secretAAD,
 		ReadRunnerHostHistory: s.readRunnerHostHistory,
 		OperatorChat:          s.operatorChat,
@@ -212,7 +212,7 @@ func (s *Service) hostedFleet(c echo.Context) error {
 	switch c.QueryParam("include") {
 	case "names":
 		if s.config.TenantRepository == nil {
-			return s.nativeAPIError(c, nativeUnavailable("Runner fleet storage is unavailable"))
+			return s.NativeAPIError(c, nativeUnavailable("Runner fleet storage is unavailable"))
 		}
 		var names map[string]hostedRunnerName
 		names, err = s.readHostedRunnerNamesTenant(ctx, true)
@@ -228,7 +228,7 @@ func (s *Service) hostedFleet(c echo.Context) error {
 			if raw := c.QueryParam(bound.name); raw != "" {
 				*bound.value, err = time.Parse(time.RFC3339, raw)
 				if err != nil {
-					return s.nativeAPIError(c, hubapi.NativePublicInvalid("Host history timestamps must use RFC3339"))
+					return s.NativeAPIError(c, hubapi.NativePublicInvalid("Host history timestamps must use RFC3339"))
 				}
 			}
 		}
@@ -237,10 +237,10 @@ func (s *Service) hostedFleet(c echo.Context) error {
 		result, err = s.readHostedFleet(ctx, credential)
 	}
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if err := s.hostedAudit(ctx, credential.Hosted, "action", "GET "+c.Path(), "", http.StatusOK); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, result)
 }
@@ -359,15 +359,15 @@ func (s *Service) registerRunnerRoutes(e *echo.Echo) {
 	e.PUT(runnerBase+"/:runner/routing", s.updateRunnerRouting, admin)
 	e.PUT(runnerBase+"/:runner/capacity", s.updateRunnerCapacity, admin)
 	e.PUT("/api/v2/organizations/:organization/machines/:machine/routing", s.updateRunnerHost, admin)
-	e.POST(hubapi.NativeBase+"/leases/:lease/validate", s.validateRunnerLease, s.requireNativeScope(hubapi.APIScopeWorker))
-	e.POST(hubapi.NativeBase+"/machines/:machine/heartbeat", s.heartbeatNativeMachine, s.requireNativeScope(hubapi.APIScopeWorker))
+	e.POST(hubapi.NativeBase+"/leases/:lease/validate", s.validateRunnerLease, s.RequireNativeScope(hubapi.APIScopeWorker))
+	e.POST(hubapi.NativeBase+"/machines/:machine/heartbeat", s.heartbeatNativeMachine, s.RequireNativeScope(hubapi.APIScopeWorker))
 }
 
 func (s *Service) runnerEnrollmentService() *runnerenroll.Service {
 	return runnerenroll.New(runnerenroll.Deps{
 		Repository: s.config.TenantRepository, Now: s.config.Clock, NewID: hubapi.NewID,
 		GenerateToken: s.config.Deps().GenerateToken, TokenFingerprint: hubapi.TokenFingerprint, WorkerScope: string(hubapi.APIScopeWorker),
-		ApplyUsage: s.applyRunnerTenantUsage, CheckAdmission: s.checkRunnerAdmission,
+		ApplyUsage: s.ApplyRunnerTenantUsage, CheckAdmission: s.checkRunnerAdmission,
 		ValidPlatform: validRunnerPlatform, ValidSpriteSlug: validSpritesSlug,
 	})
 }
@@ -406,8 +406,8 @@ func (s *Service) registerRunnerEnrollmentRoutes(e *echo.Echo) {
 			return hubscope.AuthCredential(credential), ok
 		},
 		Admin:   s.requireInstanceAdmin(),
-		Error:   func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) },
-		Invalid: s.invalidAPIRequest,
+		Error:   func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) },
+		Invalid: s.InvalidAPIRequest,
 	})
 }
 
@@ -439,7 +439,7 @@ func (s *Service) registerRunnerAdviceRoutes(e *echo.Echo) {
 			return hubscope.AuthCredential(credential), ok
 		},
 		Admin: s.requireInstanceAdmin(),
-		Error: func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) },
+		Error: func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) },
 	})
 }
 func (s *Service) readRunnerHostHistory(ctx context.Context, organization tracker.OrganizationID, runner string, from, to time.Time) ([]runnerHostHour, error) {
@@ -450,19 +450,19 @@ func (s *Service) readRunnerHostHistory(ctx context.Context, organization tracke
 func (s *Service) runnerRepositoriesService() *runnerrepos.Service {
 	db := s.database
 	return runnerrepos.New(runnerrepos.Deps{
-		Repository: s.config.TenantRepository, Now: s.config.Clock, Details: s.runDetailStore, Auth: s.requestAuth,
+		Repository: s.config.TenantRepository, Now: s.config.Clock, Details: s.RunDetailStore, Auth: s.requestAuth,
 		RequireFeature: func(ctx context.Context, r billingstore.Reader, feature string, at time.Time) error {
 			return hubapi.FromFeatureError(db.plansService().RequireFeatureRecord(ctx, r, feature, at))
-		}, ApplyUsage: s.applyRunnerTenantUsage, RecordError: hubapi.ProjectRecordError,
+		}, ApplyUsage: s.ApplyRunnerTenantUsage, RecordError: hubapi.ProjectRecordError,
 	})
 }
 func (s *Service) registerRunnerRepositoryRoutes(e *echo.Echo) {
 	runnerrepos.RegisterRoutes(e.Group(""), runnerrepos.HTTPDeps{
-		Service: s.runnerRepositoriesService, Admin: s.requireOnboardingAdmin(), Worker: s.requireNativeScope(hubapi.APIScopeWorker),
+		Service: s.runnerRepositoriesService, Admin: s.requireOnboardingAdmin(), Worker: s.RequireNativeScope(hubapi.APIScopeWorker),
 		Input:   func(c echo.Context) hubauth.Input { return s.authInput(hubscope.NativeRequestScope(c)) },
 		Feature: hostedMutationFeature, Decode: hubapi.DecodeAPIJSON,
-		Error:   func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) },
-		Invalid: s.invalidAPIRequest,
+		Error:   func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) },
+		Invalid: s.InvalidAPIRequest,
 	})
 }
 func runnerRepositoryReportRoute(path string) bool { return runnerrepos.ReportRoute(path) }
@@ -474,7 +474,7 @@ func (s *Service) runnerUpdateService() *runnerupdate.Service {
 	return runnerupdate.New(runnerupdate.Deps{
 		Repository: s.config.TenantRepository, Now: s.config.Clock, Version: s.config.Version,
 		ReleaseClient: s.config.RunnerReleaseClient, VerifySignature: s.config.Deps().VerifyReleaseSignature,
-		Published: &s.runnerPublishedReleases, ApplyUsage: s.applyRunnerTenantUsage, Details: s.runDetailStore, ContentContext: s.contentContext,
+		Published: &s.runnerPublishedReleases, ApplyUsage: s.ApplyRunnerTenantUsage, Details: s.RunDetailStore, ContentContext: s.ContentContext,
 	})
 }
 func minimumRunnerVersion(version string) string { return runnerupdate.MinimumVersion(version) }
@@ -519,7 +519,7 @@ func (s *Service) registerRunnerUpdateRoutes(e *echo.Echo) {
 			return hubscope.AuthCredential(credential), ok
 		},
 		Admin: s.requireInstanceAdmin(), Worker: s.requireAPIScope(hubapi.APIScopeWorker),
-		Error:   func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) },
-		Invalid: s.invalidAPIRequest,
+		Error:   func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) },
+		Invalid: s.InvalidAPIRequest,
 	})
 }

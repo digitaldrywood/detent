@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/digitaldrywood/detent/internal/isolation"
 )
 
 func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCacheBoundary, writable, readOnly []string, _ string) (func() error, error) {
@@ -33,6 +35,9 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 		 "com.apple.trustd" "com.apple.trustd.agent" "com.apple.TrustEvaluationAgent"))
 		(deny network-outbound network-bind network-inbound)`)
 	profile.WriteString("(allow network-outbound network-bind network-inbound (subpath " + strconv.Quote(writable[0]) + "))")
+	if policy, ok := isolation.FromContext(ctx); ok && policy.Tier == isolation.Sandbox && policy.AllowLocalBinding {
+		profile.WriteString(`(allow network-bind (local ip "localhost:*"))(allow network-inbound (local ip "localhost:*"))(allow network-outbound (remote ip "localhost:*"))`)
+	}
 	metadata := make(map[string]struct{})
 	allowTraversal := func(path string) {
 		for parent := filepath.Dir(path); ; parent = filepath.Dir(parent) {
@@ -55,11 +60,13 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 	}
 	readOnlyDirs = append(readOnlyDirs, darwinDeveloperDirs("/private/var/select/developer_dir", "/private/var/db/xcode_select_link")...)
 	seenDirs := make(map[string]struct{}, len(readOnlyDirs))
+	allowedExecDirs := make([]string, 0, len(readOnlyDirs)+len(readOnly)+len(writable)+4)
 	for _, dir := range readOnlyDirs {
 		if _, seen := seenDirs[dir]; seen {
 			continue
 		}
 		seenDirs[dir] = struct{}{}
+		allowedExecDirs = append(allowedExecDirs, dir)
 		allowTraversal(dir)
 		profile.WriteString("(allow file-read* file-map-executable (subpath " + strconv.Quote(dir) + "))")
 	}
@@ -81,6 +88,7 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 	if home, err := os.UserHomeDir(); err == nil {
 		for _, root := range []string{".local/share/detent/toolchains", ".local/share/detent-toolchains", "go/bin"} {
 			dir := filepath.Join(home, root)
+			allowedExecDirs = append(allowedExecDirs, dir)
 			allowTraversal(dir)
 			profile.WriteString("(allow file-read* file-map-executable (subpath " + strconv.Quote(dir) + "))")
 		}
@@ -90,10 +98,12 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 		if err != nil {
 			return nil, err
 		}
+		allowedExecDirs = append(allowedExecDirs, dir)
 		allowTraversal(dir)
 		profile.WriteString("(allow file-read* file-map-executable (subpath " + strconv.Quote(dir) + "))")
 	}
 	for _, dir := range writable {
+		allowedExecDirs = append(allowedExecDirs, dir)
 		allowTraversal(dir)
 		profile.WriteString("(allow file-read* file-write* file-map-executable (subpath " + strconv.Quote(dir) + "))")
 	}
@@ -122,6 +132,18 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 			}
 		}
 	}
+	goroot := darwinCommandGOROOT(cmd.Environ())
+	if goroot != "" {
+		allowedExecDirs = append(allowedExecDirs, goroot)
+		for parent := filepath.Dir(goroot); ; parent = filepath.Dir(parent) {
+			profile.WriteString("(allow file-read-metadata (literal " + strconv.Quote(parent) + "))")
+			if filepath.Dir(parent) == parent {
+				break
+			}
+		}
+		profile.WriteString("(allow file-read* file-map-executable (subpath " + strconv.Quote(goroot) + "))")
+	}
+	filterDarwinSandboxPATH(cmd, allowedExecDirs, boundaries, goroot)
 	profile.WriteString("(deny syscall-unix (syscall-number SYS_setrlimit))")
 	const commandLineToolsDir = "/Library/Developer/CommandLineTools"
 	if info, err := os.Stat(commandLineToolsDir); err == nil && info.IsDir() {
@@ -172,4 +194,101 @@ func darwinDeveloperDirs(links ...string) []string {
 		dirs = append(dirs, target)
 	}
 	return dirs
+}
+
+func darwinCommandGOROOT(env []string) string {
+	var raw string
+	for _, entry := range env {
+		if value, ok := strings.CutPrefix(entry, "GOROOT="); ok {
+			raw = strings.TrimSpace(value)
+		}
+	}
+	if raw == "" || !filepath.IsAbs(raw) {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(raw)
+	if err != nil {
+		return ""
+	}
+	for _, rel := range []string{"VERSION", filepath.Join("bin", "go")} {
+		info, err := os.Stat(filepath.Join(resolved, rel))
+		if err != nil || !info.Mode().IsRegular() {
+			return ""
+		}
+	}
+	return resolved
+}
+
+func filterDarwinSandboxPATH(cmd *exec.Cmd, allowedDirs []string, boundaries []buildCacheBoundary, goroot string) {
+	env := cmd.Env
+	if env == nil {
+		env = os.Environ()
+	}
+	pathIdx := -1
+	var rawPath string
+	for i, entry := range env {
+		if value, ok := strings.CutPrefix(entry, "PATH="); ok {
+			pathIdx = i
+			rawPath = value
+		}
+	}
+	if pathIdx < 0 || rawPath == "" {
+		return
+	}
+	parts := filepath.SplitList(rawPath)
+	filtered := make([]string, 0, len(parts))
+	for _, entry := range parts {
+		if entry == "" || !filepath.IsAbs(entry) {
+			continue
+		}
+		if darwinSandboxPathAllowed(entry, allowedDirs, boundaries, goroot) {
+			filtered = append(filtered, entry)
+		}
+	}
+	nextPath := strings.Join(filtered, string(os.PathListSeparator))
+	if nextPath == rawPath {
+		return
+	}
+	updated := make([]string, len(env))
+	copy(updated, env)
+	updated[pathIdx] = "PATH=" + nextPath
+	cmd.Env = updated
+}
+
+func darwinSandboxPathAllowed(entry string, allowedDirs []string, boundaries []buildCacheBoundary, goroot string) bool {
+	cleaned := filepath.Clean(entry)
+	candidates := []string{cleaned}
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil && resolved != cleaned {
+		candidates = append(candidates, resolved)
+	}
+	allowed := false
+	for _, dir := range allowedDirs {
+		for _, candidate := range candidates {
+			if containsPath(dir, candidate) {
+				allowed = true
+				break
+			}
+		}
+		if allowed {
+			break
+		}
+	}
+	if !allowed {
+		return false
+	}
+	for _, boundary := range boundaries {
+		for _, candidate := range candidates {
+			if !containsPath(boundary.namespace, candidate) {
+				continue
+			}
+			if boundary.scratch != "" && containsPath(boundary.scratch, candidate) {
+				continue
+			}
+			if goroot != "" && containsPath(goroot, candidate) {
+				continue
+			}
+			return false
+		}
+	}
+	return true
 }

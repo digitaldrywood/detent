@@ -49,7 +49,7 @@ func (s *Service) planRecordedRecoveryTenant(ctx context.Context, scope hubscope
 	var project projectstore.Record
 	var approved policystore.Revision
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		reader, ok := r.(eventstore.WorkflowTransitionReader)
@@ -423,7 +423,7 @@ func (s *Service) authorizeRecordedRecoveryState(ctx context.Context, w tenantst
 }
 
 func (s *Service) readClaimRecoveryIntent(ctx context.Context, scope hubscope.NativeScope, row corestore.WorkItem, version eventstore.CollaborationVersion) (*leasestore.RecordedRecovery, error) {
-	issue, err := s.hydrateWorkItemRecord(ctx, row, version)
+	issue, err := s.HydrateWorkItemRecord(ctx, row, version)
 	if err != nil {
 		return nil, err
 	}

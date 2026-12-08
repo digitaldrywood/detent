@@ -179,7 +179,7 @@ func TestHubPolicyInspectRejectsMappedNativeUnsupportedWork(t *testing.T) {
 		name, feature, want string
 	}{
 		{"intake", "intake:\n  sources:\n    - name: errors\n      kind: webhook\n      secret: test-secret\n      creates:\n        status: Backlog\n", "intake"},
-		{"routines", "schedule_ownership:\n  enabled: true\n  key: example-org/orders\n  repository: example-org/orders\nroutines:\n  - name: audit\n    schedule: '0 * * * *'\n    prompt: Inspect.\n", "routines"},
+		{"routines", "routines:\n  - name: audit\n    schedule: '0 * * * *'\n    prompt: Inspect.\n", "routines"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			raw := "---\ntracker:\n  kind: hub_native\n  repository: example-org/orders\n  api_key: test-token\n" + test.feature + "---\nPrompt\n"

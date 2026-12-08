@@ -171,7 +171,7 @@ func TestNativeProgressPublicationIsAtomicAndScoped(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		event, err := eventstore.NewContent(f.service.runDetailStore()).PrepareEvent(t.Context(), scope.Organization, raw)
+		event, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvent(t.Context(), scope.Organization, raw)
 		if err != nil {
 			t.Fatal(err)
 		}

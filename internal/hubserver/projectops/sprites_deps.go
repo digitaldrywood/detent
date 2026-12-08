@@ -25,51 +25,70 @@ import (
 
 const flySpritesToken = "fly_sprites_token"
 
+type SpriteAPI interface {
+	RequireNativeScope(scopes ...hubapi.APIScope) echo.MiddlewareFunc
+	NativeAPIError(c echo.Context, err error, attributes ...any) error
+	InvalidAPIRequest(c echo.Context, err error) error
+	RefusedAPIError(c echo.Context, status int, code, reason string, response any, attributes ...any) error
+}
+
+type SpriteAuthorizer interface {
+	AuthorizeAccessScope(ctx context.Context, r accessstore.Reader, scope hubscope.NativeScope, write bool) error
+	RecheckProjectRecordMutation(ctx context.Context, scope hubscope.NativeScope) error
+	AuthorizedChangeRecordReceipt(ctx context.Context, scope hubscope.NativeScope, operation, key, hash string) (json.RawMessage, bool, error)
+	TenantReceiptMutation(ctx context.Context, scope hubscope.NativeScope, operation string, command tracker.Mutation, input, value any, apply func(tenantstore.Writer) error) (json.RawMessage, error)
+	RequireFeatureRecord(ctx context.Context, w tenantstore.Writer, feature string, now time.Time) error
+	ProjectRecordActor(scope hubscope.NativeScope) tenantstore.ProjectActor
+}
+
+type SpriteSecrets interface {
+	ResolveSpritesSecret(ctx context.Context, db hubapi.NativeQueryer, scope hubscope.NativeScope) (hubscope.NativeScope, string, hubsecrets.Envelope, error)
+	AuditSecretUse(ctx context.Context, scope hubscope.NativeScope, version int) error
+}
+
+type SpriteBudget interface {
+	MonthlySpriteAllowed(ctx context.Context, scope hubscope.NativeScope, now time.Time) (bool, error)
+	CheckMonthlyBudgetBilling(ctx context.Context, scope hubscope.NativeScope, exposure budget.CostExposure, admitted bool, now time.Time) (budget.MonthlyDecision, error)
+	CheckMonthlyBudgetTenant(ctx context.Context, scope hubscope.NativeScope, exposure budget.CostExposure, admitted bool, now time.Time) (budget.MonthlyDecision, error)
+	MonthlyBudgetRetainsRunner(ctx context.Context, scope hubscope.NativeScope, machine tracker.MachineID) (bool, error)
+	ReadBillingMonthlyBudgetInput(ctx context.Context, reader billingstore.Reader, scope hubscope.NativeScope, now time.Time) (billingstore.MonthlyBudgetInput, error)
+}
+
+type SpritePlacement interface {
+	ReadPlacementSnapshot(ctx context.Context, scope hubscope.NativeScope, now time.Time, overrides []tracker.NativeCapacityCandidate) (hubrecords.PlacementSnapshot, error)
+	ReadOrganizationPlacementSnapshot(ctx context.Context, scope hubscope.NativeScope, now time.Time) (hubrecords.PlacementSnapshot, error)
+	ReadPlacementRunners(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, now time.Time) ([]hubrecords.PlacementRunner, error)
+}
+
+type SpriteRuntime interface {
+	AccessRead(ctx context.Context, organization tracker.OrganizationID, read func(tenantstore.Reader) error) error
+	GenerateToken() (string, error)
+	RunDetailStore() attachment.DetailStore
+	ContentContext(ctx context.Context) context.Context
+	PrepareChangeContent(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error)
+	ApplyRunnerTenantUsage(ctx context.Context, w billingstore.Writer, now time.Time, usageID string, create, failOnLimit bool) error
+	ProjectRunnerSetupDeclaration(ctx context.Context, scope hubscope.NativeScope) (*bool, error)
+	RunnerFromRoutingRecord(record runnerstore.RoutingRecord, now time.Time, urgent runnerstore.UrgentUpdate) runnerauth.Runner
+	ProviderWait(code, message string) error
+	StartSpritePoolForQueue(ctx context.Context, scope hubscope.NativeScope)
+}
+
 type SpriteDeps struct {
-	Repository                        tenantstore.Repository
-	AccessRepository                  tenantstore.Repository
-	Clock                             func() time.Time
-	Logger                            *slog.Logger
-	Version                           string
-	BusyTimeout                       time.Duration
-	HostedEnabled                     bool
-	HostedPublicURL                   string
-	SecretKeys                        *hubsecrets.Keyring
-	SpritesHTTPClient                 *http.Client
-	WorkerCancel                      func()
-	GenerateToken                     func() (string, error)
-	RunDetailStore                    func() attachment.DetailStore
-	ContentContext                    func(ctx context.Context) context.Context
-	FreshRunDetailContext             func(ctx context.Context) context.Context
-	AccessRead                        func(ctx context.Context, organization tracker.OrganizationID, fn func(tenantstore.Reader) error) error
-	AuthorizeAccessScope              func(ctx context.Context, r accessstore.Reader, scope hubscope.NativeScope, write bool) error
-	RequireNativeScope                func(scopes ...hubapi.APIScope) echo.MiddlewareFunc
-	NativeAPIError                    func(c echo.Context, err error, attributes ...any) error
-	InvalidAPIRequest                 func(c echo.Context, err error) error
-	RefusedAPIError                   func(c echo.Context, status int, code, message string, body hubapi.APIErrorResponse) error
-	RecheckProjectRecordMutation      func(ctx context.Context, scope hubscope.NativeScope) error
-	AuthorizedChangeRecordReceipt     func(ctx context.Context, scope hubscope.NativeScope, operation, key, hash string) (json.RawMessage, bool, error)
-	TenantReceiptMutation             func(ctx context.Context, scope hubscope.NativeScope, operation string, command tracker.Mutation, input, value any, apply func(tenantstore.Writer) error) (json.RawMessage, error)
-	RequireFeatureRecord              func(ctx context.Context, w tenantstore.Writer, feature string, now time.Time) error
-	ApplyRunnerTenantUsage            func(ctx context.Context, w tenantstore.Writer, now time.Time, usageID string, create, failOnLimit bool) error
-	RevokeRunnerIdentityTenant        func(ctx context.Context, w tenantstore.Writer, organization tracker.OrganizationID, runnerID, actor string, clock func() time.Time) error
-	ProjectRunnerSetupDeclaration     func(ctx context.Context, scope hubscope.NativeScope) (*bool, error)
-	ProjectRecordActor                func(scope hubscope.NativeScope) tenantstore.ProjectActor
-	RunnerFromRoutingRecord           func(record runnerstore.RoutingRecord, now time.Time, urgent runnerstore.UrgentUpdate) runnerauth.Runner
-	PrepareChangeContent              func(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error)
-	ProviderWait                      func(code, message string) error
-	SecretAAD                         func(organization, project, kind string) []byte
-	ResolveSpritesSecret              func(ctx context.Context, db hubapi.NativeQueryer, scope hubscope.NativeScope) (hubscope.NativeScope, string, hubsecrets.Envelope, error)
-	AuditSecretUse                    func(ctx context.Context, scope hubscope.NativeScope, version int) error
-	MonthlySpriteAllowed              func(ctx context.Context, scope hubscope.NativeScope, now time.Time) (bool, error)
-	CheckMonthlyBudgetBilling         func(ctx context.Context, scope hubscope.NativeScope, exposure budget.CostExposure, admitted bool, now time.Time) (budget.MonthlyDecision, error)
-	CheckMonthlyBudgetTenant          func(ctx context.Context, scope hubscope.NativeScope, exposure budget.CostExposure, admitted bool, now time.Time) (budget.MonthlyDecision, error)
-	MonthlyBudgetRetainsRunner        func(ctx context.Context, scope hubscope.NativeScope, machine tracker.MachineID) (bool, error)
-	ReadBillingMonthlyBudgetInput     func(ctx context.Context, reader billingstore.Reader, scope hubscope.NativeScope, now time.Time) (billingstore.MonthlyBudgetInput, error)
-	ReadPlacementSnapshot             func(ctx context.Context, scope hubscope.NativeScope, now time.Time, overrides []tracker.NativeCapacityCandidate) (hubrecords.PlacementSnapshot, error)
-	ReadOrganizationPlacementSnapshot func(ctx context.Context, scope hubscope.NativeScope, now time.Time) (hubrecords.PlacementSnapshot, error)
-	ReadPlacementRunners              func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, now time.Time) ([]hubrecords.PlacementRunner, error)
-	StartSpritePoolForQueue           func(ctx context.Context, scope hubscope.NativeScope)
+	Repository        tenantstore.Repository
+	AccessRepository  tenantstore.Repository
+	Clock             func() time.Time
+	Logger            *slog.Logger
+	Version           string
+	HostedEnabled     bool
+	HostedPublicURL   string
+	SecretKeys        *hubsecrets.Keyring
+	SpritesHTTPClient *http.Client
+	API               SpriteAPI
+	Auth              SpriteAuthorizer
+	Secrets           SpriteSecrets
+	Budget            SpriteBudget
+	Placement         SpritePlacement
+	Runtime           SpriteRuntime
 }
 
 type SpriteService struct {
@@ -78,4 +97,8 @@ type SpriteService struct {
 
 func NewSprites(deps SpriteDeps) *SpriteService {
 	return &SpriteService{deps: deps}
+}
+
+func (s *SpriteService) accessRead(ctx context.Context, organization tracker.OrganizationID, read func(tenantstore.Reader) error) error {
+	return s.deps.Runtime.AccessRead(ctx, organization, read)
 }

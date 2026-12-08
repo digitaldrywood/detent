@@ -50,7 +50,7 @@ func TestPostgresEntryKeyRuntimeCatalog(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		version, err := eventstore.NewContent(service.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: "project", WorkItemID: "item", RecordID: "item", Revision: 1}, raw)
+		version, err := eventstore.NewContent(service.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: organization, ProjectID: "project", WorkItemID: "item", RecordID: "item", Revision: 1}, raw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -127,7 +127,7 @@ func seedEntryRuntimeAttempt(t *testing.T, s *Service, org tracker.OrganizationI
 	}
 	t.Helper()
 	now := s.config.Clock()
-	content := eventstore.NewContent(s.runDetailStore())
+	content := eventstore.NewContent(s.RunDetailStore())
 	marshal := func(value any) []byte {
 		t.Helper()
 		raw, err := json.Marshal(value)
@@ -183,7 +183,7 @@ func seedEntryRuntimeAttempt(t *testing.T, s *Service, org tracker.OrganizationI
 			return err
 		}
 
-		payload, err := s.runDetailStore().StoreDetail(t.Context(), string(org), marshal(run))
+		payload, err := s.RunDetailStore().StoreDetail(t.Context(), string(org), marshal(run))
 		if err != nil {
 			return err
 		}

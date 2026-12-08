@@ -19,14 +19,14 @@ func (s *Service) gitHubWebhookIntegration(scope hubscope.NativeScope) githubweb
 		Import: func(ctx context.Context, repository, key string, preview tracker.GitHubIssuePreview, snapshot tracker.GitHubIssueSnapshot) error {
 			scope := scope
 			scope.IntegrationRepository = repository
-			_, err := s.importGitHubSnapshotRecord(ctx, scope, key, preview, snapshot, "Triage", nil)
+			_, err := s.githubImportService().ImportSnapshotRecord(ctx, scope, key, preview, snapshot, "Triage", nil)
 			return err
 		},
 		Apply: func(ctx context.Context, repository string, item tracker.NativeWorkItemID, key string, snapshot tracker.GitHubIssueSnapshot) error {
 			scope := scope
 			scope.IntegrationRepository = repository
-			scope.ScheduledRepair = s.observeImportedScheduledRepair(ctx, scope, snapshot)
-			_, err := s.applyLinkedIssueRecord(ctx, scope, item, "github.webhook", tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: key}, Snapshot: snapshot})
+			scope.ScheduledRepair = s.ObserveImportedScheduledRepair(ctx, scope, snapshot)
+			_, err := s.ApplyLinkedIssueRecord(ctx, scope, item, "github.webhook", tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: key}, Snapshot: snapshot})
 			return err
 		},
 	}
@@ -39,7 +39,7 @@ func (s *Service) githubWebhookService() *githubwebhook.Service {
 	return githubwebhook.New(githubwebhook.Deps{
 		Repository:       s.config.TenantRepository,
 		Organization:     organization,
-		Details:          s.runDetailStore(),
+		Details:          s.RunDetailStore(),
 		Now:              s.config.Clock,
 		Jitter:           s.config.Deps().Jitter,
 		Logger:           s.config.Logger,
@@ -48,10 +48,10 @@ func (s *Service) githubWebhookService() *githubwebhook.Service {
 		Unavailable:      hubapi.ErrPostgresFeatureUnavailable,
 		DeliveryConflict: ErrWebhookDeliveryConflict,
 		Context:          s.runDetailContext,
-		Error:            s.nativeAPIError,
+		Error:            s.NativeAPIError,
 		ValidCommit:      hubapi.ValidCommitID,
 		Integration: func(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID) (githubwebhook.Integration, error) {
-			scope, err := s.gitHubIntegrationScope(ctx, organization, project)
+			scope, err := s.githubImportService().IntegrationScope(ctx, organization, project)
 			return s.gitHubWebhookIntegration(scope), err
 		},
 	})
@@ -62,7 +62,7 @@ func (s *Service) githubWebhook(c echo.Context) error {
 func (s *Service) hostedGitHubWebhook(c echo.Context) error {
 	claims, ok := hostedSharedClaims(c)
 	if !ok || claims.Kind != cloudassert.KindService {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	for header, query := range map[string]string{
 		"X-GitHub-Delivery": "delivery_id", "X-GitHub-Event": "event_type",

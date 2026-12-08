@@ -184,7 +184,7 @@ func TestProjectSecretPermissions(t *testing.T) {
 		descriptor = descriptor.WithID()
 		organization := tracker.OrganizationID(f.service.config.Hosted.OrganizationID)
 		project := tracker.ProjectID(f.project)
-		revision, err := eventstore.NewContent(f.service.runDetailStore()).PrepareProjectPolicy(t.Context(), organization, descriptor)
+		revision, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareProjectPolicy(t.Context(), organization, descriptor)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -315,7 +315,7 @@ func TestProjectSecretLifecycle(t *testing.T) {
 				}
 
 				scope := hubscope.NativeScope{Organization: tracker.OrganizationID("org_secret_lifecycle"), Project: tracker.ProjectID(f.project), Credential: hubapi.APICredential{ID: "internal-provisioner"}}
-				if slug, err := f.service.checkProjectSprites(t.Context(), scope); err != nil || slug != "detent-test" {
+				if slug, err := f.service.projectSpriteOps().CheckProjectSprites(t.Context(), scope); err != nil || slug != "detent-test" {
 					t.Fatalf("internal use=%s %v", slug, err)
 				}
 				var rows []accessstore.Secret

@@ -23,7 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 )
 
-func TestPullRequestCodexReviewStateFromReviewsUsesExplicitBodySeverity(t *testing.T) {
+func TestPullRequestCodexReviewStateFromReviewsUsesAPIState(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -39,16 +39,16 @@ func TestPullRequestCodexReviewStateFromReviewsUsesExplicitBodySeverity(t *testi
 			want: "APPROVED",
 		},
 		{
-			name: "approved bracket p1 escalates",
+			name: "approved bracket p1 remains approved",
 			body: "[P1] Missing acceptance coverage.",
 			api:  "APPROVED",
-			want: "P1",
+			want: "APPROVED",
 		},
 		{
-			name: "commented line anchored p2 escalates",
+			name: "commented line anchored p2 remains commented",
 			body: "P2: Minor follow-up.",
 			api:  "COMMENTED",
-			want: "P2",
+			want: "COMMENTED",
 		},
 		{
 			name: "mid sentence p1 remains api state",
@@ -80,12 +80,12 @@ func TestPullRequestCodexReviewStateInputsFromReviews(t *testing.T) {
 		Body:  "[P1] Missing acceptance coverage.",
 		State: "APPROVED",
 	}})
-	if apiState != "APPROVED" || bodySeverity != "P1" {
-		t.Fatalf("state inputs = API %q body %q, want APPROVED/P1", apiState, bodySeverity)
+	if apiState != "APPROVED" || bodySeverity != "" {
+		t.Fatalf("state inputs = API %q body %q, want APPROVED/empty", apiState, bodySeverity)
 	}
 }
 
-func TestPullRequestCodexReviewFindingsUseExplicitBodySeverity(t *testing.T) {
+func TestPullRequestCodexReviewFindingsIgnoreMarkdownSeverity(t *testing.T) {
 	t.Parallel()
 
 	pullRequest := pullRequestNode{
@@ -102,8 +102,8 @@ func TestPullRequestCodexReviewFindingsUseExplicitBodySeverity(t *testing.T) {
 	}
 
 	got := pullRequestCodexReviewFindings(pullRequest)
-	if len(got) != 1 || got[0].Body != "[P1] Missing acceptance coverage." || got[0].URL != "https://github.test/review/finding" {
-		t.Fatalf("pullRequestCodexReviewFindings() = %#v, want only explicit P1 finding", got)
+	if len(got) != 0 {
+		t.Fatalf("pullRequestCodexReviewFindings() = %#v, want empty", got)
 	}
 }
 
@@ -168,9 +168,6 @@ func TestConnectorFetchPullRequestReviewsUsesTrustedCurrentHeadSummary(t *testin
 	if got := reviews.CurrentHead[0].Source; got != connector.PullRequestReviewSourceSummaryComment {
 		t.Fatalf("current-head source = %q, want %q", got, connector.PullRequestReviewSourceSummaryComment)
 	}
-	if got := reviewBodySeverity(reviews.CurrentHead[0].Body); got != "" {
-		t.Fatalf("current-head severity = %q, want clean", got)
-	}
 	wantSubmittedAt := time.Date(2026, 9, 2, 22, 35, 58, 561318000, time.UTC)
 	if got := reviews.CurrentHead[0].SubmittedAt; got == nil || !got.Equal(wantSubmittedAt) {
 		t.Fatalf("current-head submitted at = %v, want %v", got, wantSubmittedAt)
@@ -178,8 +175,8 @@ func TestConnectorFetchPullRequestReviewsUsesTrustedCurrentHeadSummary(t *testin
 	if len(reviews.Latest) != 1 || reviews.Latest[0].CommitID != "f236cc46fbb1a0e6821f16001e97ce07e0d483cd" {
 		t.Fatalf("Latest = %#v, want prior-head formal review preserved", reviews.Latest)
 	}
-	if got := pullRequestCodexReviewStateFromReviews(reviews.Latest); got != "P1" {
-		t.Fatalf("latest formal state = %q, want stale P1 to remain observable", got)
+	if got := pullRequestCodexReviewStateFromReviews(reviews.Latest); got != "COMMENTED" {
+		t.Fatalf("latest formal state = %q, want COMMENTED", got)
 	}
 }
 
@@ -813,26 +810,6 @@ func TestCheckRunTelemetryExcludesSupersededFailures(t *testing.T) {
 	}
 }
 
-func TestTransientCheckRunFailuresExcludeSupersededFailures(t *testing.T) {
-	t.Parallel()
-
-	older := time.Date(2026, 7, 16, 18, 0, 0, 0, time.UTC)
-	newer := older.Add(time.Minute)
-	checkRuns := []restCheckRun{
-		{ID: 1, Name: "Checks", Status: "completed", Conclusion: "failure", StartedAt: &older, Output: checkRunOutput{Text: "signal: killed"}},
-		{ID: 2, Name: "Checks", Status: "completed", Conclusion: "success", StartedAt: &newer},
-	}
-	c := &Connector{}
-
-	got, err := c.transientCheckRunFailures(context.Background(), pullRequestRepo{}, checkRuns)
-	if err != nil {
-		t.Fatalf("transientCheckRunFailures() error = %v", err)
-	}
-	if len(got) != 0 {
-		t.Fatalf("transientCheckRunFailures() = %#v, want none", got)
-	}
-}
-
 func TestCheckRunTelemetryUsesWorkflowRunTimingForQueue(t *testing.T) {
 	t.Parallel()
 
@@ -1280,6 +1257,7 @@ func TestConnectorMergePullRequestClassifiesBaseRefusal(t *testing.T) {
 		want    bool
 		body    string
 		quota   bool
+		outcome error
 	}{
 		{name: "strict protection", status: 405, message: "Head branch is out of date. Review and try the merge again.", want: true},
 		{name: "base race", status: 405, message: "Base branch was modified. Review and try the merge again.", want: true},
@@ -1294,6 +1272,8 @@ func TestConnectorMergePullRequestClassifiesBaseRefusal(t *testing.T) {
 		{name: "closure mentioning base refusal", status: 405, message: "Pull Request is closed. Base branch was modified."},
 		{name: "malformed JSON cannot supply base refusal", status: 405, body: `{"message":"Base branch was modified"`},
 		{name: "quota precedes base refusal", status: 403, message: "Base branch was modified", quota: true},
+		{name: "explicit rejection", status: 200, body: `{"merged":false}`, outcome: connector.ErrPullRequestMergeRejected},
+		{name: "missing outcome", status: 200, body: `{}`, outcome: ErrInvalidResponse},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -1320,6 +1300,12 @@ func TestConnectorMergePullRequestClassifiesBaseRefusal(t *testing.T) {
 				t.Fatal(err)
 			}
 			err = c.MergePullRequest(t.Context(), "example/repo", 42, "checked-head", "squash")
+			if tt.outcome != nil {
+				if !errors.Is(err, tt.outcome) {
+					t.Fatalf("merge error = %v, want %v", err, tt.outcome)
+				}
+				return
+			}
 			if errors.Is(err, connector.ErrPullRequestBaseOutOfDate) != tt.want {
 				t.Fatalf("error = %v, want base refusal %t", err, tt.want)
 			}
@@ -1393,46 +1379,6 @@ func TestConnectorMergePullRequestUsesConfiguredMethod(t *testing.T) {
 	}
 }
 
-func TestConnectorReapplyPullRequestLabelRemovesAndAddsExistingLabel(t *testing.T) {
-	t.Parallel()
-
-	server := newGraphQLTestServer(t, []graphqlTestResponse{
-		{
-			method: http.MethodGet,
-			path:   "/repos/example/repo/issues/42",
-			body:   `{"node_id":"PR_42","number":42,"labels":[{"name":"bug"},{"name":"ci:ready"}]}`,
-		},
-		{
-			method: http.MethodDelete,
-			path:   "/repos/example/repo/issues/42/labels/ci:ready",
-			body:   `[{"name":"bug"}]`,
-		},
-		{
-			method: http.MethodPost,
-			path:   "/repos/example/repo/issues/42/labels",
-			body:   `[{"name":"bug"},{"name":"ci:ready"}]`,
-		},
-	})
-	c := newGitHubTestConnector(t, server, Config{})
-	c.triggerLabelDir = t.TempDir()
-
-	if err := c.ReapplyPullRequestLabel(context.Background(), "example/repo", 42, "ci:ready", 15*time.Second); err != nil {
-		t.Fatalf("ReapplyPullRequestLabel() error = %v", err)
-	}
-
-	requests := server.requests()
-	if got := len(requests); got != 3 {
-		t.Fatalf("request count = %d, want 3", got)
-	}
-	if requests[1]["method"] != http.MethodDelete || requests[2]["method"] != http.MethodPost {
-		t.Fatalf("requests = %#v, want GET, DELETE, POST", requests)
-	}
-	body := requests[2]["body"].(map[string]any)
-	if got := body["labels"]; !reflect.DeepEqual(got, []any{"ci:ready"}) {
-		t.Fatalf("labels body = %#v, want ci:ready", got)
-	}
-}
-
 func TestConnectorHydratePullRequestRefreshesCurrentStatus(t *testing.T) {
 	t.Parallel()
 
@@ -1440,7 +1386,7 @@ func TestConnectorHydratePullRequestRefreshesCurrentStatus(t *testing.T) {
 		{
 			method: http.MethodGet,
 			path:   "/repos/example/repo/pulls/42",
-			body:   `{"node_id":"PR_42","number":42,"html_url":"https://github.com/example/repo/pull/42","state":"open","mergeable_state":"clean","draft":false,"labels":[{"name":"Ready to Merge"},{"name":"bug"}],"head":{"ref":"detent/example_repo_1","sha":"head-sha"},"base":{"ref":"main","sha":"base-sha"},"updated_at":"2026-06-26T13:00:00Z"}`,
+			body:   `{"node_id":"PR_42","number":42,"html_url":"https://github.com/example/repo/pull/42","state":"open","mergeable_state":"clean","draft":false,"labels":[{"name":"Ready to Merge"},{"name":"bug"}],"head":{"ref":"detent/example_repo_1","sha":"head-sha","repo":{"full_name":"example/fork"}},"base":{"ref":"main","sha":"base-sha","repo":{"full_name":"example/repo"}},"updated_at":"2026-06-26T13:00:00Z"}`,
 		},
 		{
 			method: http.MethodGet,
@@ -1476,7 +1422,7 @@ func TestConnectorHydratePullRequestRefreshesCurrentStatus(t *testing.T) {
 		t.Fatalf("HydratePullRequest().PullRequest = nil, want hydrated pull request")
 	}
 	pr := got.PullRequest
-	if pr.NodeID != "PR_42" || pr.Number != 42 || pr.State != "OPEN" || pr.MergeableState != "clean" || pr.HeadSHA != "head-sha" || pr.BaseRef != "main" || pr.BaseSHA != "base-sha" {
+	if pr.NodeID != "PR_42" || pr.Number != 42 || pr.State != "OPEN" || pr.MergeableState != "clean" || pr.HeadSHA != "head-sha" || pr.BaseRepository != "example/repo" || pr.BaseRef != "main" || pr.BaseSHA != "base-sha" {
 		t.Fatalf("hydrated pull request = %#v, want current clean pull request details", pr)
 	}
 	if pr.CIStatus != "pass" || pr.CheckRunCount != 1 {
@@ -2304,7 +2250,7 @@ func TestConnectorHydratePullRequestBlocksMissingRequiredStatusCheck(t *testing.
 	}
 }
 
-func TestConnectorHydratePullRequestDetectsTransientKilledCheck(t *testing.T) {
+func TestConnectorHydratePullRequestIncludesWorkflowInRESTFanoutCap(t *testing.T) {
 	t.Parallel()
 
 	server := newGraphQLTestServer(t, []graphqlTestResponse{
@@ -2326,71 +2272,6 @@ func TestConnectorHydratePullRequestDetectsTransientKilledCheck(t *testing.T) {
 		{
 			method: http.MethodGet,
 			path:   "/repos/example/repo/commits/head-sha/statuses?per_page=100",
-			body:   `[]`,
-		},
-		{
-			method: http.MethodGet,
-			path:   "/repos/example/repo/check-runs/9001/annotations?per_page=100",
-			body:   `[{"path":"internal/web/page_templ.go","annotation_level":"failure","message":"compile: signal: killed (typecheck)"}]`,
-		},
-		{
-			method: http.MethodGet,
-			path:   "/repos/example/repo/pulls/42/reviews?per_page=100",
-			body:   `[]`,
-		},
-		emptyPullRequestCommentsResponse("example/repo", 42),
-	})
-	c := newGitHubTestConnector(t, server, Config{})
-	prNumber := 42
-	issue := connector.Issue{
-		ID:         "I_kw42",
-		Identifier: "example/repo#1",
-		PRNumber:   &prNumber,
-	}
-
-	got, err := c.HydratePullRequest(context.Background(), issue)
-	if err != nil {
-		t.Fatalf("HydratePullRequest() error = %v", err)
-	}
-	if got.PullRequest == nil {
-		t.Fatal("PullRequest = nil, want hydrated pull request")
-	}
-	checks := got.PullRequest.TransientFailedChecks
-	if len(checks) != 1 {
-		t.Fatalf("TransientFailedChecks = %#v, want one killed check", checks)
-	}
-	if checks[0].ID != 9001 || checks[0].WorkflowRunID != 8001 || checks[0].Name != "Checks" {
-		t.Fatalf("TransientFailedChecks[0] = %#v, want check and workflow run IDs", checks[0])
-	}
-}
-
-func TestConnectorHydratePullRequestIncludesWorkflowAndAnnotationsInRESTFanoutCap(t *testing.T) {
-	t.Parallel()
-
-	server := newGraphQLTestServer(t, []graphqlTestResponse{
-		{
-			method: http.MethodGet,
-			path:   "/repos/example/repo/pulls/42",
-			body:   `{"number":42,"html_url":"https://github.com/example/repo/pull/42","state":"open","mergeable_state":"clean","head":{"ref":"detent/example","sha":"head-sha"},"base":{"sha":"base-sha"}}`,
-		},
-		{
-			method: http.MethodGet,
-			path:   "/repos/example/repo/commits/head-sha/check-runs?per_page=100",
-			body:   `{"check_runs":[{"id":9001,"name":"Checks","status":"completed","conclusion":"failure","details_url":"https://github.com/example/repo/actions/runs/8001/job/9001"}]}`,
-		},
-		{
-			method: http.MethodGet,
-			path:   "/repos/example/repo/actions/runs/8001",
-			body:   `{"id":8001}`,
-		},
-		{
-			method: http.MethodGet,
-			path:   "/repos/example/repo/commits/head-sha/statuses?per_page=100",
-			body:   `[]`,
-		},
-		{
-			method: http.MethodGet,
-			path:   "/repos/example/repo/check-runs/9001/annotations?per_page=100",
 			body:   `[]`,
 		},
 		{
@@ -2428,9 +2309,6 @@ func TestConnectorHydratePullRequestIncludesWorkflowAndAnnotationsInRESTFanoutCa
 	}
 	if got := restEndpointUsageCount(usage.Requests, "workflow runs"); got != 1 {
 		t.Fatalf("workflow runs usage count = %d, want 1; usage = %#v", got, usage.Requests)
-	}
-	if got := restEndpointUsageCount(usage.Requests, "check run annotations"); got != 1 {
-		t.Fatalf("check run annotations usage count = %d, want throttled synthetic request; usage = %#v", got, usage.Requests)
 	}
 }
 
@@ -2473,21 +2351,9 @@ func TestConnectorHydratePullRequestPropagatesCIDetailThrottles(t *testing.T) {
 				{method: http.MethodGet, path: "/repos/example/repo/commits/head-sha/check-runs?per_page=100", body: `{"check_runs":[{"id":9001,"name":"Checks","status":"completed","conclusion":"failure","details_url":"https://github.com/example/repo/actions/runs/8001/job/9001"}]}`},
 				throttleResponse("/repos/example/repo/actions/runs/8001"),
 				{method: http.MethodGet, path: "/repos/example/repo/commits/head-sha/statuses?per_page=100", body: `[]`},
-				{method: http.MethodGet, path: "/repos/example/repo/check-runs/9001/annotations?per_page=100", body: `[]`},
 				{method: http.MethodGet, path: "/repos/example/repo/pulls/42/reviews?per_page=100", body: `[]`},
 			},
 			wantRequests: 3,
-		},
-		{
-			name: "check run annotations",
-			responses: []graphqlTestResponse{
-				{method: http.MethodGet, path: "/repos/example/repo/pulls/42", body: `{"number":42,"html_url":"https://github.com/example/repo/pull/42","state":"open","head":{"ref":"detent/example","sha":"head-sha"}}`},
-				{method: http.MethodGet, path: "/repos/example/repo/commits/head-sha/check-runs?per_page=100", body: `{"check_runs":[{"id":9001,"name":"Checks","status":"completed","conclusion":"failure"}]}`},
-				{method: http.MethodGet, path: "/repos/example/repo/commits/head-sha/statuses?per_page=100", body: `[]`},
-				throttleResponse("/repos/example/repo/check-runs/9001/annotations?per_page=100"),
-				{method: http.MethodGet, path: "/repos/example/repo/pulls/42/reviews?per_page=100", body: `[]`},
-			},
-			wantRequests: 4,
 		},
 	}
 
@@ -2523,68 +2389,6 @@ func TestConnectorHydratePullRequestPropagatesCIDetailThrottles(t *testing.T) {
 			}
 			if requests := server.requests(); len(requests) != test.wantRequests {
 				t.Fatalf("outbound REST requests = %d, want %d; requests = %#v", len(requests), test.wantRequests, requests)
-			}
-		})
-	}
-}
-
-func TestConnectorRerunPullRequestChecksUsesWorkflowRun(t *testing.T) {
-	t.Parallel()
-
-	server := newGraphQLTestServer(t, []graphqlTestResponse{
-		{method: http.MethodGet, path: "/repos/example/repo/actions/runs/8001", body: `{"id":8001,"status":"completed"}`},
-		{
-			method: http.MethodPost,
-			path:   "/repos/example/repo/actions/runs/8001/rerun-failed-jobs",
-			body:   `{}`,
-		},
-	})
-	c := newGitHubTestConnector(t, server, Config{})
-	prNumber := 42
-	issue := connector.Issue{
-		ID:           "I_kw42",
-		Identifier:   "example/repo#1",
-		PRNumber:     &prNumber,
-		PRRepository: "example/repo",
-	}
-
-	err := c.RerunPullRequestChecks(context.Background(), issue, []connector.PullRequestCheck{{
-		ID:            9001,
-		WorkflowRunID: 8001,
-		Name:          "Checks",
-	}})
-	if err != nil {
-		t.Fatalf("RerunPullRequestChecks() error = %v", err)
-	}
-
-	requests := server.requests()
-	if len(requests) != 2 {
-		t.Fatalf("requests len = %d, want 2", len(requests))
-	}
-	if requests[1]["method"] != http.MethodPost || requests[1]["path"] != "/repos/example/repo/actions/runs/8001/rerun-failed-jobs" {
-		t.Fatalf("request = %#v, want workflow rerun", requests[1])
-	}
-}
-
-func TestConnectorRerunPullRequestChecksDefersActiveWorkflow(t *testing.T) {
-	t.Parallel()
-	for _, status := range []string{"queued", "in_progress", "waiting", ""} {
-		t.Run(status, func(t *testing.T) {
-			t.Parallel()
-			server := newGraphQLTestServer(t, []graphqlTestResponse{
-				{method: http.MethodGet, path: "/repos/example/repo/actions/runs/8001", body: `{"id":8001,"status":"completed"}`},
-				{method: http.MethodGet, path: "/repos/example/repo/actions/runs/8002", body: fmt.Sprintf(`{"id":8002,"status":%q}`, status)},
-			})
-			c := newGitHubTestConnector(t, server, Config{})
-			issue := connector.Issue{Identifier: "example/repo#1", PRNumber: new(42), PRRepository: "example/repo"}
-			err := c.RerunPullRequestChecks(t.Context(), issue, []connector.PullRequestCheck{{ID: 9001, WorkflowRunID: 8001}, {ID: 9002, WorkflowRunID: 8001}, {ID: 9003, WorkflowRunID: 8002}})
-			if !connector.IsRetryable(err) {
-				t.Fatalf("RerunPullRequestChecks() = %v, want retryable deferral", err)
-			}
-			for _, request := range server.requests() {
-				if request["method"] != http.MethodGet {
-					t.Fatalf("rerun submitted before all workflows completed: %v", request)
-				}
 			}
 		})
 	}
@@ -2781,29 +2585,6 @@ func TestPullRequestCheckInventoryRetainsIgnoredNames(t *testing.T) {
 			)
 			if len(checks) != 1 || checks[0].Name != "Optional" || checks[0].Conclusion != conclusion {
 				t.Fatalf("checks = %#v, want ignored check name retained", checks)
-			}
-		})
-	}
-}
-
-func TestCheckRunFailureEvidence(t *testing.T) {
-	for _, tt := range []struct {
-		name, annotations, text, want string
-	}{
-		{name: "first assertion", annotations: `[{"annotation_level":"warning","message":"not a failure"},{"annotation_level":"failure","path":"worker_test.go","message":"want released slot"},{"annotation_level":"failure","message":"later assertion"}]`, want: "worker_test.go: want released slot"},
-		{name: "output fallback", annotations: `[]`, text: "Run make check: TestWorker failed", want: "Run make check: TestWorker failed"},
-		{name: "no evidence", annotations: `[]`},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			server := newGraphQLTestServer(t, []graphqlTestResponse{{method: http.MethodGet, path: "/repos/example/repo/check-runs/1/annotations?per_page=100", body: tt.annotations}})
-			c := newGitHubTestConnector(t, server, Config{})
-			runs := []restCheckRun{{ID: 1, Name: "test", Status: "completed", Conclusion: "failure", Output: checkRunOutput{Text: tt.text}}}
-			if _, err := c.transientCheckRunFailures(t.Context(), pullRequestRepo{Owner: "example", Name: "repo"}, runs); err != nil {
-				t.Fatal(err)
-			}
-			inventory := pullRequestCheckInventory(runs, nil)
-			if len(inventory) != 1 || inventory[0].FailureDetail != tt.want {
-				t.Fatalf("failure evidence = %#v, want %q", inventory, tt.want)
 			}
 		})
 	}

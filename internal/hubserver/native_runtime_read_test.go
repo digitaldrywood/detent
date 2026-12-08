@@ -79,7 +79,7 @@ func TestNativeRuntimeReadPreservesCurrentEvidence(t *testing.T) {
 	f.service.config.Clock = func() time.Time { return now }
 	registered := prepareRunner(t, f.nativeFixture, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
 	registered.enroll(t)
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	marshal := func(value any) []byte {
 		t.Helper()
 		raw, err := json.Marshal(value)
@@ -181,7 +181,7 @@ func TestNativeRuntimeReadPreservesCurrentEvidence(t *testing.T) {
 	}
 	readRuntime := func(t *testing.T, ctx context.Context) tracker.NativeRuntimeEvidence {
 		t.Helper()
-		evidence, err := f.service.readNativeRuntime(ctx, scope, string(f.issue.WorkItemID), "")
+		evidence, err := f.service.ReadNativeRuntime(ctx, scope, string(f.issue.WorkItemID), "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -291,7 +291,7 @@ func TestNativeRuntimeReadPreservesCurrentEvidence(t *testing.T) {
 	}
 	now = now.Add(time.Minute)
 	newVersion := f.publish(t, "superseding", version.ID)
-	evidence, err := f.service.readNativeRuntime(t.Context(), scope, string(f.issue.WorkItemID), "")
+	evidence, err := f.service.ReadNativeRuntime(t.Context(), scope, string(f.issue.WorkItemID), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,7 +395,7 @@ func TestNativeExplanationIncompleteGateHistory(t *testing.T) {
 					}
 					path := f.path + "/versions/" + version.ID
 					for range 2 {
-						if _, err := f.service.config.TenantRepository.(*postgres.Repository).BackfillCurrentChangeReviews(t.Context(), organization, eventstore.NewContent(f.service.runDetailStore()), corestore.MaxPageSize); err != nil {
+						if _, err := f.service.config.TenantRepository.(*postgres.Repository).BackfillCurrentChangeReviews(t.Context(), organization, eventstore.NewContent(f.service.RunDetailStore()), corestore.MaxPageSize); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -648,7 +648,7 @@ func TestNativeRuntimeReadPreservesSharedCapacity(t *testing.T) {
 					}
 				}
 			}
-			evidence, err := f.service.readNativeRuntime(t.Context(), scope, string(issue.WorkItemID), "")
+			evidence, err := f.service.ReadNativeRuntime(t.Context(), scope, string(issue.WorkItemID), "")
 			if err != nil || slices.Contains(evidence.Unavailable, "capacity_projection_truncated") != truncated || evidence.CurrentLease == nil || evidence.CurrentLease.ID != lease.ID || evidence.Scheduling.Outcome != "claimed" {
 				t.Fatalf("runtime truncation or fenced lease lost: unavailable=%v lease=%#v error=%v", evidence.Unavailable, evidence.CurrentLease, err)
 			}
@@ -682,11 +682,11 @@ func TestNativeRuntimeReadPreservesSharedCapacity(t *testing.T) {
 			if err != nil || len(explanationRunners) != min(total, 16) || partial != (total > 16) {
 				t.Fatalf("unbounded explanation capacity: runners=%d partial=%v error=%v", len(explanationRunners), partial, err)
 			}
-			explanationEvidence, err := f.service.readNativeRuntime(explanationCtx, scope, string(issue.WorkItemID), "")
+			explanationEvidence, err := f.service.ReadNativeRuntime(explanationCtx, scope, string(issue.WorkItemID), "")
 			if err != nil || len(explanationEvidence.Capacity) != len(explanationRunners) || slices.Contains(explanationEvidence.Unavailable, "capacity_projection_truncated") != partial {
 				t.Fatalf("live explanation capacity lost owner window: %#v %v", explanationEvidence, err)
 			}
-			landingEvidence, err := f.service.readNativeRuntime(explanationCtx, scope, string(landingIssue.WorkItemID), "")
+			landingEvidence, err := f.service.ReadNativeRuntime(explanationCtx, scope, string(landingIssue.WorkItemID), "")
 			if err != nil || slices.Contains(landingEvidence.Unavailable, "project_landing_capacity") != (total > 64) || len(landingEvidence.Capacity) == 0 {
 				t.Fatalf("live landing capacity lost bounded current facts: %#v error=%v", landingEvidence, err)
 			}
@@ -754,7 +754,7 @@ func TestNativeRuntimeReadPreservesSharedCapacity(t *testing.T) {
 							t.Fatalf("landing lease was not outside selected runner machines: %#v", runner)
 						}
 					}
-					landing, err := f.service.readNativeRuntime(t.Context(), scope, string(landingIssue.WorkItemID), "")
+					landing, err := f.service.ReadNativeRuntime(t.Context(), scope, string(landingIssue.WorkItemID), "")
 					if err != nil || len(landing.Capacity) != 100 || !slices.Contains(landing.Unavailable, "capacity_projection_truncated") || !slices.Contains(landing.Unavailable, "project_landing_capacity") {
 						t.Fatalf("normal truncated window reported complete landing capacity: %#v error=%v", landing, err)
 					}
@@ -844,7 +844,7 @@ func TestNativeRuntimeReadPreservesSharedCapacity(t *testing.T) {
 	}
 	originalNow := now
 	now = now.Add(91 * time.Second)
-	evidence, err := f.service.readNativeRuntime(t.Context(), scope, string(issue.WorkItemID), "")
+	evidence, err := f.service.ReadNativeRuntime(t.Context(), scope, string(issue.WorkItemID), "")
 	now = originalNow
 	if err != nil || evidence.Scheduling.Outcome != "unknown" || !slices.Contains(evidence.Unavailable, "capacity_projection_truncated") {
 		t.Fatalf("truncated exclusions became a complete scheduling decision: %#v %v", evidence.Scheduling, err)
@@ -870,7 +870,7 @@ func TestNativeRuntimeReadPreservesSharedCapacity(t *testing.T) {
 	if err != nil || !truncated || len(runners) != 100 || runners[0].RunnerID != first.binding.RunnerID || !runners[0].AllowsProject(scope.Project) {
 		t.Fatalf("organization-scoped runner required a project grant: %#v partial=%v error=%v", runners, truncated, err)
 	}
-	organizationEvidence, err := f.service.readNativeRuntime(t.Context(), organizationScope, string(issue.WorkItemID), "")
+	organizationEvidence, err := f.service.ReadNativeRuntime(t.Context(), organizationScope, string(issue.WorkItemID), "")
 	if err != nil || len(organizationEvidence.Capacity) != 100 || organizationEvidence.Capacity[0].RunnerID != first.binding.RunnerID || slices.Contains(organizationEvidence.Capacity[0].Exclusions, "project_access_denied") {
 		t.Fatalf("live runtime dropped organization-scoped runner without project grant: %#v %v", organizationEvidence, err)
 	}
@@ -948,7 +948,7 @@ SELECT organization_id,project_id,$7,'capacity_'||native_id,id,$6,native_id,1,$5
 				if snapshot.truncated != (total > 1024) || len(snapshot.reservations) != wantReservations {
 					t.Fatalf("reservations=%d partial=%v error=%v", len(snapshot.reservations), snapshot.truncated, err)
 				}
-				evidence, err := f.service.readNativeRuntime(ctx, scope, string(issue.WorkItemID), "")
+				evidence, err := f.service.ReadNativeRuntime(ctx, scope, string(issue.WorkItemID), "")
 				if err != nil || len(evidence.Capacity) != 1 || len(evidence.Capacity[0].ProviderCapacity) != 1 || evidence.Capacity[0].ProviderCapacity[0].Used != wantReservations || slices.Contains(evidence.Unavailable, "capacity_projection_truncated") != (total > 1024) {
 					t.Fatalf("unavailable=%v error=%v", evidence.Unavailable, err)
 				}

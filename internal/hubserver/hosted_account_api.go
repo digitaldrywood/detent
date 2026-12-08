@@ -31,7 +31,7 @@ type hostedSupportResponse struct {
 // a tenant Hub answers them as absent rather than running a second copy.
 func (s *Service) hostedEntryOwned(c echo.Context) (bool, error) {
 	if s.hostedShared() {
-		return true, s.nativeAPIError(c, hubapi.NativeNotFound())
+		return true, s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	return false, nil
 }
@@ -59,10 +59,10 @@ func (s *Service) switchHostedOrganizationJSON(c echo.Context) error {
 		Organization string `json:"organization"`
 	}
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if _, _, err := s.hostedSession(c.Request().Context(), c); err != nil {
 		return s.hostedAPIError(c, err)
@@ -83,10 +83,10 @@ func (s *Service) acceptHostedInvitationJSON(c echo.Context) error {
 		Token string `json:"token"`
 	}
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if _, _, err := s.hostedSession(c.Request().Context(), c); err != nil {
 		return s.hostedAPIError(c, err)
@@ -104,11 +104,11 @@ func (s *Service) startHostedSupportJSON(c echo.Context) error {
 	var request hostedIdempotent
 	if c.Request().ContentLength != 0 {
 		if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-			return s.invalidAPIRequest(c, err)
+			return s.InvalidAPIRequest(c, err)
 		}
 	}
 	if err := request.validate(false); err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if _, _, err := s.hostedSession(c.Request().Context(), c); err != nil {
 		return s.hostedAPIError(c, err)
@@ -138,7 +138,7 @@ func (s *Service) hostedInvitationAcceptedBySession(c echo.Context, token string
 	}
 	var accepted int
 
-	err = s.accessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
+	err = s.AccessRead(ctx, s.accessOrganization(), func(r tenantstore.Reader) error {
 		row, err := r.AccessInvitation(ctx, invitation.ID)
 		if err != nil {
 			return err

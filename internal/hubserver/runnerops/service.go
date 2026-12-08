@@ -87,6 +87,7 @@ type HostedFleetRunner struct {
 	CanConvertScope    bool                                       `json:"can_convert_scope"`
 	CanEditProjects    bool                                       `json:"can_edit_projects"`
 	Routing            *runnerauth.Routing                        `json:"routing,omitempty"`
+	CheckOnly          bool                                       `json:"check_only,omitempty"`
 	Revision           int64                                      `json:"revision,omitempty"`
 }
 

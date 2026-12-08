@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
@@ -607,7 +608,7 @@ Prompt
 		t.Fatalf("ParseWorkflow() error = %v", err)
 	}
 	backend := workflow.Config.AgentBackendConfigs()[0]
-	identity := configuredRuntimeIdentity(RouteSelection{BackendID: "claude-local", RouteName: "local"}, backend, RoleCode, "fable", time.Time{})
+	identity := agentselect.ConfiguredRuntimeIdentity(agentselect.RouteSelection{BackendID: "claude-local", RouteName: "local"}, backend, RoleCode, "fable", time.Time{})
 	if identity.Provider != (agentidentity.Value{Value: "ollama", Provenance: agentidentity.ProvenanceConfigured}) {
 		t.Fatalf("Provider = %#v, want configured ollama", identity.Provider)
 	}
@@ -617,7 +618,7 @@ Prompt
 	if identity.ReasoningEffort != (agentidentity.Value{Value: "high", Provenance: agentidentity.ProvenanceConfigured}) {
 		t.Fatalf("ReasoningEffort = %#v, want configured high", identity.ReasoningEffort)
 	}
-	_, _, effort := agentTurnIdentityOptions(backend)
+	_, _, effort := agentselect.AgentTurnIdentityOptions(backend)
 	if effort != "high" {
 		t.Fatalf("turn effort = %q, want high", effort)
 	}
@@ -2771,15 +2772,6 @@ func (b *fakeResidualWorkspaceBackend) ReconcileResiduals(ctx context.Context, a
 	return b.result, b.err
 }
 
-type fakeDeliverableWorkspaceBackend struct {
-	*fakeWorkspaceBackend
-	deliverableState workspace.DeliverableState
-}
-
-func (b *fakeDeliverableWorkspaceBackend) DeliverableState(context.Context, workspace.Info, workspace.Issue) (workspace.DeliverableState, error) {
-	return b.deliverableState, nil
-}
-
 func (b *fakeWorkspaceBackend) RecoveryState(context.Context, workspace.Info, workspace.Issue) (workspace.RecoveryState, error) {
 	if b.recoveryErr != nil {
 		return workspace.RecoveryState{}, b.recoveryErr
@@ -2912,13 +2904,6 @@ type toolUpdateAgentBackend struct {
 	updates []AgentUpdate
 }
 
-type deliverableRecoveryAgentBackend struct {
-	turns        [][]AgentUpdate
-	errors       []error
-	requests     []AgentTurnRequest
-	failureCalls int
-}
-
 type scratchWritingAgentBackend struct {
 	runErr        error
 	tempDir       string
@@ -2990,33 +2975,6 @@ func (b *toolUpdateAgentBackend) RunTurn(_ context.Context, _ AgentTurnRequest, 
 		}
 	}
 	return AgentTurnResult{ThreadID: "thread-1211", TurnID: "turn-1211", SessionID: "thread-1211-turn-1211"}, nil
-}
-
-func (b *deliverableRecoveryAgentBackend) RunTurn(_ context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
-	if strings.HasPrefix(req.Prompt, progresscheck.FailureInstructions) {
-		b.failureCalls++
-		return AgentTurnResult{}, onUpdate(AgentUpdate{Type: AgentUpdateMessageDelta, ItemID: "failure", Delta: `{"outcome":"unknown","reason":"fake failure decision"}`})
-	}
-	index := len(b.requests)
-	b.requests = append(b.requests, req)
-	if index >= len(b.turns) {
-		return AgentTurnResult{}, fmt.Errorf("unexpected turn %d", index+1)
-	}
-	for _, update := range b.turns[index] {
-		if err := onUpdate(update); err != nil {
-			return AgentTurnResult{}, err
-		}
-	}
-	turn := index + 1
-	var runErr error
-	if index < len(b.errors) {
-		runErr = b.errors[index]
-	}
-	return AgentTurnResult{
-		ThreadID:  "thread-" + strconv.Itoa(turn),
-		TurnID:    "turn-" + strconv.Itoa(turn),
-		SessionID: "session-" + strconv.Itoa(turn),
-	}, runErr
 }
 
 func (c *fakeCodexClient) RunTurn(_ context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
@@ -3364,4 +3322,24 @@ func TestReview1973BootstrapValidationOwner(t *testing.T) {
 	if _, err := validation(ctx, workspace.Info{Path: "checkout"}, workspace.Issue{}, "scratch"); !errors.Is(err, ErrExecutionAuthorityUnavailable) {
 		t.Fatalf("validation without a session owner: %v", err)
 	}
+}
+
+func emptyProcessSource(context.Context, string) ([]int, error) {
+	return nil, nil
+}
+
+func testValidatorRequest(issue connector.Issue) ValidatorRequest {
+	repo := strings.SplitN(issue.Identifier, "#", 2)[0]
+	if !strings.Contains(repo, "/") {
+		repo = "digitaldrywood/detent"
+	}
+	if issue.PullRequest == nil {
+		issue.PullRequest = &connector.PullRequest{Number: 1, BaseSHA: "base", HeadSHA: "head"}
+	}
+	issue.PRRepository = repo
+	return ValidatorRequest{Issue: issue, Diff: &connector.ValidationDiff{
+		Repository: repo, PRNumber: issue.PullRequest.Number,
+		BaseSHA: issue.PullRequest.BaseSHA, HeadSHA: issue.PullRequest.HeadSHA,
+		Files: []string{"README.md"}, Patch: "diff --git a/README.md b/README.md\n+test\n", Digest: "test-digest",
+	}}
 }

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -116,6 +116,24 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		o.rejectWorkerCompletion(ctx, state, event, running, "worker generation or work-attempt lease no longer owns the item", nil)
 		return
 	}
+	mergeControl := running.mergeControl
+	if mergeControl && !o.dispatchPlanner().allowsLegacyMergeCompletion() {
+		o.releaseClaim(state, event.IssueID)
+		return
+	}
+	if mergeControl || running.legacyDeferredMerge && mergeWorkerIssue(running.Issue) && o.dispatchPlanner().allowsLegacyMergeCompletion() {
+		var unbind func()
+		ctx, unbind = o.heartbeats.bindCompletion(ctx, event.IssueID, running.WorkAttemptID)
+		defer unbind()
+		defer func() {
+			if ctx.Err() != nil {
+				o.releaseClaim(state, event.IssueID)
+			}
+		}()
+		if ctx.Err() != nil {
+			return
+		}
+	}
 	if o.trimHostCache != nil {
 		o.startWorkspaceCleanup(ctx, state, o.clockNow())
 	}
@@ -152,6 +170,9 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 	}
 	if running.Generation > 0 {
 		refreshed, err := o.refreshCompletionLane(ctx, running)
+		if mergeControl && ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			if !errors.Is(event.Err, runpkg.ErrWorkerGitHubTokenResolution) {
 				o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
@@ -276,52 +297,6 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 	if !credentialForgeWait && o.handleForgeUnavailableCompletion(ctx, state, event, running) {
 		return
 	}
-	deliverableLookup := deliverableRecoveryLookupResult{}
-	var deliverableRecoveryErr *runpkg.DeliverableRecoveryError
-	if commandErr, deliveryFailure := runpkg.PullRequestDeliverableFailure(event.Err); deliveryFailure && commandErr != nil && errors.As(event.Err, &deliverableRecoveryErr) && deliverableRecoveryErr != nil {
-		if diffStatsPresent(event.Result.DiffStats) {
-			running.DiffStats = event.Result.DiffStats
-		}
-		deliverableLookup = o.lookupDeliverableRecovery(ctx, running, deliverableRecoveryErr)
-		deliverableLookup = o.createDeliverableRecoveryPullRequest(ctx, running, deliverableLookup)
-		if infrastructureErr, ok := o.deliverableRecoveryInfrastructureError(running, deliverableLookup.CreateError); ok {
-			infrastructureEvent := event
-			infrastructureEvent.Err = infrastructureErr
-			if o.handleForgeUnavailableCompletion(ctx, state, infrastructureEvent, running) {
-				return
-			}
-			if o.handleTrackerUnavailableCompletion(ctx, state, infrastructureEvent, running) {
-				return
-			}
-			if o.handleGitHubRESTCapacityCompletion(ctx, state, infrastructureEvent, running) {
-				return
-			}
-			o.deferTrackerUnavailableCompletion(ctx, state, event, running, infrastructureErr)
-			return
-		}
-		if deliverableLookup.reconciles() {
-			running.Issue = deliverableRecoveryIssue(running, deliverableLookup)
-			event.Err = nil
-			if deliverableLookup.CreatedPullRequest {
-				event.Result.FinalState = running.Issue.State
-			} else {
-				event.Result.FinalState = FinalStateCompleted
-			}
-			event.Result.PullRequestUpdated = true
-			recordStateEvent(state, telemetry.ActivityEvent{
-				At:      event.CompletedAt,
-				Event:   "deliverable_recovery_reconciled",
-				Message: deliverableLookup.LookupResult + " for " + issueLabel(running.Issue),
-			})
-			telemetry.LogLifecycle(o.logger, slog.LevelInfo, telemetry.LifecycleWorkAttempt, "deliverable_recovery_reconciled", o.runningLifecycleCorrelation(running.Issue, running),
-				"workspace_branch", deliverableLookup.Branch,
-				"workspace_head_sha", deliverableLookup.HeadSHA,
-				"hydration_state", deliverableLookup.HydrationState,
-				"lookup_result", deliverableLookup.LookupResult,
-				"pull_request_number", deliverableLookup.PullRequest.Number,
-			)
-		}
-	}
 	if credentialForgeWait && event.Err != nil && o.handleForgeUnavailableCompletion(ctx, state, event, running) {
 		return
 	}
@@ -371,7 +346,10 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		o.deferBackendCapacityProbe(state, running, event.CompletedAt, event.Err)
 	}
 
-	if running.Mode != runpkg.RunModeTriage && !deliverableLookup.reconciles() && workspaceIssueTerminal(running.Issue, o.cfg.TerminalStates) {
+	if running.Mode != runpkg.RunModeTriage && workspaceIssueTerminal(running.Issue, o.cfg.TerminalStates) {
+		if mergeControl && o.completeLatestTerminalMergeWorkerResult(ctx, state, event, running) {
+			return
+		}
 		tokens := event.Result.Tokens
 		if tokens == (TokenTotals{}) {
 			tokens = running.Tokens
@@ -414,21 +392,24 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 
 	if event.Err != nil {
 		interrupted := runpkg.IsAvailabilityInterruption(event.Err)
-		o.logWorkerLifecycle(running.Issue, "worker_"+workerOutcome(event.Err, event.Result.FinalState),
+		retryDelay := event.RetryDelay
+		if !event.RetryAt.IsZero() {
+			retryDelay = max(0, event.RetryAt.Sub(event.CompletedAt))
+		}
+		logAttrs := []any{
 			telemetry.WorkAttemptIDKey, running.WorkAttemptID,
 			telemetry.DetentSessionIDKey, running.DetentSessionID,
 			telemetry.ProviderSessionIDKey, running.SessionID,
 			"attempt", running.Attempt,
 			"worker_host", strings.TrimSpace(running.WorkerHost),
 			"retry_attempt", event.RetryAttempt,
-			"retry_delay_seconds", int64(event.RetryDelay/time.Second),
+			"retry_delay_seconds", int64(retryDelay / time.Second),
 			"error", event.Err,
-		)
-		if event.Result.PullRequestHeadPushed && !event.Result.CITriggerLabelReapplied {
-			var warning string
-			running.Issue, warning = o.refreshCompletionEvidenceIssue(ctx, running.Issue)
-			o.scheduleCITriggerLabel(ctx, running.Issue, gate.Effective(o.cfg.AutoPromote.Gate).RequiredStatusChecks, running.Attempt, true, warning != "")
 		}
+		if !event.RetryAt.IsZero() {
+			logAttrs = append(logAttrs, "retry_at", event.RetryAt)
+		}
+		o.logWorkerLifecycle(running.Issue, "worker_"+workerOutcome(event.Err, event.Result.FinalState), logAttrs...)
 		if !interrupted && !mergeWorkerIssue(running.Issue) && !event.Result.PullRequestHeadPushed {
 			refreshed, _ := o.refreshCompletionEvidenceIssue(ctx, running.Issue)
 			running.Issue = refreshed
@@ -455,11 +436,7 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		}
 		var projectionErr *runpkg.SessionBudgetProjectionError
 		projectionFailure := errors.As(event.Err, &projectionErr) && projectionErr != nil
-		if deliverableRecoveryErr != nil && !deliverableRecoveryMachineOwned(deliverableLookup) {
-			errorClass = deliverableRecoveryReasonCode(deliverableLookup)
-			phase = "blocked"
-			statusMessage = "branch " + deliverableRecoveryBranch(deliverableRecoveryErr, running) + " needs delivery recovery"
-		} else if projectionFailure {
+		if projectionFailure {
 			errorClass = budgetProjectionCeilingFailureCause
 			phase = "blocked"
 			statusMessage = "session stopped at its projected budget ceiling"
@@ -475,11 +452,6 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 			attempt = nextAttempt(running.Attempt)
 		}
 		if !interrupted {
-			if deliverableRecoveryMachineOwned(deliverableLookup) {
-				running.Issue = o.returnMissingDeliverableBranchToRework(ctx, state, running.Issue, deliverableLookup, event.CompletedAt)
-			} else if o.blockDeliverableRecoveryFailure(ctx, state, event, running, deliverableLookup, deliverableRecoveryErr) {
-				return
-			}
 			if projectionFailure && o.blockHumanOwnedWorkerFailure(
 				ctx,
 				state,
@@ -594,25 +566,6 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 	}
 	progress, gateWaitReason := completedReworkGateWaitProgress(running, progress, o.cfg, finalState)
 	running.Issue = progress.Issue
-	completionEvidence := progress.WorkspaceDiffStats
-	if !diffStatsPresent(completionEvidence) {
-		completionEvidence = running.DiffStats
-	}
-	completionCleanliness := o.evaluateCompletionCleanliness(ctx, running, running.Issue, completionEvidence)
-	completionRejected := completionCleanliness.Attempted && completionCleanliness.Outcome != completionCleanlinessAccepted
-	if event.Result.PullRequestHeadPushed && !event.Result.CITriggerLabelReapplied {
-		forceReapply := false
-		if pullRequestRepository(running.Issue) == "" || pullRequestNumber(running.Issue) <= 0 || running.Issue.PullRequest == nil || strings.TrimSpace(progress.CurrentSignature.HeadSHA) == "" {
-			refreshed, warning := o.refreshCompletionEvidenceIssue(ctx, running.Issue)
-			running.Issue = refreshed
-			progress.Issue = refreshed
-			forceReapply = warning != ""
-			if warning != "" && o.logger != nil {
-				o.logger.Warn("worker push pull request refresh failed", "issue_id", running.Issue.ID, "identifier", running.Issue.Identifier, "warning", warning)
-			}
-		}
-		o.scheduleCITriggerLabel(ctx, running.Issue, gate.Effective(o.cfg.AutoPromote.Gate).RequiredStatusChecks, running.Attempt, true, forceReapply)
-	}
 	o.commentObservedLaneTransition(ctx, dispatchedIssue, running.Issue, event.CompletedAt)
 	if terminalState != store.WorkAttemptTerminalSuccess {
 		progress.Outcome = terminalState
@@ -632,20 +585,8 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		phase = "blocked"
 		statusMessage = "artifact gate convergence breaker tripped"
 	}
-	if completionRejected {
-		phase = "completion_rejected"
-		statusMessage = "completion rejected because workspace is not clean"
-	}
-	if completionCleanliness.Block {
-		terminalState = store.WorkAttemptTerminalNoProgress
-		phase = "blocked"
-		statusMessage = "dirty completion requires human resolution"
-		errorClass = dirtyCompletionEscalationReason
-		errorMessage = dirtyCompletionEscalationReason
-	}
 	attemptCompleted := o.completeDurableWorkAttemptWithMetadata(ctx, state, running, event.CompletedAt, terminalState, errorClass, errorMessage, phase, statusMessage, mergeWorkAttemptMetadata(
 		implementCompletionProgressMetadata(progress),
-		completionCleanlinessMetadata(completionCleanliness),
 		artifactGateConvergenceMetadata(artifactConvergence),
 		deliverableCommandEvidenceMetadata(event.Result),
 		completionGateWaitMetadata(gateWaitReason, progress.Issue),
@@ -673,38 +614,12 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		o.parkArtifactGateConvergence(ctx, state, event, running)
 		return
 	}
-	if completionCleanliness.Block {
-		if attemptCompleted && o.blockCompletionCleanliness(ctx, state, event, running, completionCleanliness) {
-			return
-		}
-		if !attemptCompleted {
-			recordStateEvent(state, telemetry.ActivityEvent{
-				At:      event.CompletedAt,
-				Event:   "dirty_completion_persist_failed",
-				Message: "retained claim for " + issueLabel(running.Issue) + " after dirty completion persistence failed",
-			})
-			return
-		}
-	}
-	if completionRejected {
-		if !attemptCompleted {
-			recordStateEvent(state, telemetry.ActivityEvent{
-				At:      event.CompletedAt,
-				Event:   "dirty_completion_persist_failed",
-				Message: "retained claim for " + issueLabel(running.Issue) + " after dirty completion persistence failed",
-			})
-			return
-		}
-		o.commentCompletionCleanlinessRejection(ctx, running.Issue, completionCleanliness)
-		o.retryMachineCompletion(ctx, state, event, running, nextAttempt(running.Attempt), completionCleanlinessRejectionComment(completionCleanliness))
-		return
-	}
 
 	if state.Draining {
 		o.cleanupDrainedRun(ctx, state, event.IssueID)
 		return
 	}
-	if repairRun && mergeFastPathResult(event) && terminalState == store.WorkAttemptTerminalSuccess && !completionRejected && !progress.DependencyDeferral {
+	if repairRun && mergeFastPathResult(event, running) && terminalState == store.WorkAttemptTerminalSuccess && !progress.DependencyDeferral {
 		o.releaseCompletedAttemptClaim(ctx, state, running.Issue)
 		return
 	}
@@ -888,7 +803,15 @@ func (o *Orchestrator) completeLatestTerminalMergeWorkerResult(
 		return false
 	}
 	issues, err := o.connector.FetchIssueStatesByIDs(ctx, []string{issueID})
+	revisionBound := running.mergeRevisionBound() && o.dispatchPlanner().allowsLegacyMergeCompletion()
+	if revisionBound && !o.mergeControlCompletionActive(ctx, running) {
+		return true
+	}
 	if err != nil {
+		if revisionBound {
+			o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
+			return true
+		}
 		if o.logger != nil {
 			o.logger.Warn(
 				"merge_worker_terminal_state_refresh_failed",
@@ -899,13 +822,23 @@ func (o *Orchestrator) completeLatestTerminalMergeWorkerResult(
 		}
 		return false
 	}
-	for _, issue := range issues {
-		if strings.TrimSpace(issue.ID) != issueID {
+	for _, current := range issues {
+		if strings.TrimSpace(current.ID) != issueID {
 			continue
 		}
-		issue = mergeIssueTrackerFields(running.Issue, issue)
+		issue := mergeIssueTrackerFields(running.Issue, current)
 		if !workspaceIssueTerminal(issue, o.cfg.TerminalStates) {
+			if revisionBound && current.PullRequest != nil {
+				issue.PRRepository = current.PRRepository
+			}
 			return o.completeProgrammaticMergeWorkerResult(ctx, state, event, running, issue)
+		}
+		if revisionBound && mergeWorkerIssue(issue) && pullRequestMerged(issue.PullRequest) {
+			if !sameMergeRevision(event.Request.Issue, current) {
+				o.waitForMergeWorkerCurrentHeadCI(ctx, state, event, running, current)
+				return true
+			}
+			return o.finishProgrammaticMergeWorkerResult(ctx, state, event, running, issue)
 		}
 		tokens := event.Result.Tokens
 		if tokens == (TokenTotals{}) {
@@ -921,6 +854,10 @@ func (o *Orchestrator) completeLatestTerminalMergeWorkerResult(
 		if event.Result.RateLimits != nil {
 			state.RateLimits = mergeRateLimits(state.RateLimits, event.Result.RateLimits)
 		}
+		return true
+	}
+	if revisionBound {
+		o.deferTrackerUnavailableCompletion(ctx, state, event, running, errors.New("merge completion issue is unavailable"))
 		return true
 	}
 	return false
@@ -943,14 +880,45 @@ func (o *Orchestrator) completeProgrammaticMergeWorkerResult(
 		o.reworkMergeWorkerResult(ctx, state, event, running, issue, mergeFallbackRequiresReworkReason, nil, event.Result.MergeFallbackFindings)
 		return true
 	}
+	if mergeWorkerIssue(running.Issue) && !o.dispatchPlanner().allowsLegacyMergeCompletion() {
+		o.releaseClaim(state, event.IssueID)
+		return true
+	}
 	hydrator, ok := o.connector.(connector.PullRequestHydrator)
 	if !ok {
 		return false
 	}
 	refreshedIssue, err := hydrator.HydratePullRequest(ctx, issue)
+	revisionBound := running.mergeRevisionBound() && mergeWorkerIssue(running.Issue)
+	if ctx.Err() != nil || revisionBound && !o.mergeControlCompletionActive(ctx, running) {
+		return true
+	}
 	if err != nil {
+		if revisionBound {
+			o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
+			return true
+		}
 		running.Issue = issue
 		o.failProgrammaticMergeWorkerResult(ctx, state, event, running, "programmatic_merge_pr_refresh_failed", err)
+		return true
+	}
+	if revisionBound && (mergeWorkerIssue(refreshedIssue) || normalizeState(refreshedIssue.State) == normalizeState(doneStateName(o.cfg.TerminalStates))) && pullRequestMerged(refreshedIssue.PullRequest) {
+		if !sameMergeRevision(event.Request.Issue, refreshedIssue) {
+			o.waitForMergeWorkerCurrentHeadCI(ctx, state, event, running, refreshedIssue)
+			return true
+		}
+		return o.finishProgrammaticMergeWorkerResult(ctx, state, event, running, refreshedIssue)
+	}
+	if revisionBound && pullRequestHydrationBlocksProgress(refreshedIssue.PullRequest) {
+		o.deferTrackerUnavailableCompletion(ctx, state, event, running, errors.New("merge completion pull request is unavailable"))
+		return true
+	}
+	if revisionBound && !sameMergeRevision(event.Request.Issue, refreshedIssue) {
+		if !mergeWorkerIssue(refreshedIssue) {
+			return false
+		}
+		running.Issue = refreshedIssue
+		o.waitForMergeWorkerCurrentHeadCI(ctx, state, event, running, refreshedIssue)
 		return true
 	}
 	issue, err = o.postValidatedGateStatus(ctx, hydrator, event, refreshedIssue)
@@ -978,7 +946,7 @@ func (o *Orchestrator) completeProgrammaticMergeWorkerResult(
 			return true
 		}
 	}
-	if event.Result.Output == mergeControlCheckedHeadOutput && !sameMergeControlRevision(event.Request.Issue, issue) {
+	if revisionBound && (!sameMergeRevision(event.Request.Issue, issue) || issue.PullRequest.BaseBranchStrict) {
 		running.Issue = issue
 		o.waitForMergeWorkerCurrentHeadCI(ctx, state, event, running, issue)
 		return true
@@ -1001,14 +969,6 @@ func (o *Orchestrator) completeProgrammaticMergeWorkerResult(
 		len(issue.PullRequest.Checks) == 0 && issue.PullRequest.CheckRunCount == 0 && issue.PullRequest.StatusContextCount == 0
 	if event.Result.PullRequestHeadPushed && (!branchPolicyOnly || !headWithoutCI) {
 		o.recordMergeReservationWait(state, issue, event.CompletedAt)
-		triggerPending := false
-		if !event.Result.CITriggerLabelReapplied {
-			triggerPending = o.scheduleCITriggerLabel(ctx, issue, gate.Effective(o.cfg.AutoPromote.Gate).RequiredStatusChecks, running.Attempt, true, false)
-		}
-		if triggerPending {
-			o.waitForMergeWorkerCITriggerLabel(ctx, state, event, running, issue)
-			return true
-		}
 		o.waitForMergeWorkerCurrentHeadCI(ctx, state, event, running, issue)
 		return true
 	}
@@ -1023,23 +983,22 @@ func (o *Orchestrator) completeProgrammaticMergeWorkerResult(
 			return true
 		}
 		if len(missingChecks) > 0 {
-			triggerPending := o.scheduleCITriggerLabel(ctx, issue, missingChecks, running.Attempt, false, false)
-			if triggerPending || mergeWorkerMissingRequiredChecksPropagating(issue, running.Attempt, gate.Effective(o.cfg.AutoPromote.Gate).LocalStatus) {
+			if mergeWorkerMissingRequiredChecksPropagating(issue, running.Attempt, gate.Effective(o.cfg.AutoPromote.Gate).LocalStatus) {
 				o.waitForMergeWorkerRequiredCheckPropagation(ctx, state, event, running, issue)
 				return true
 			}
 			o.reworkMergeWorkerResult(ctx, state, event, running, issue, mergeWorkerRequiredChecksMissingReason, missingChecks, "")
 			return true
 		}
-		if mergeFastPathResult(event) && mergeWorkerMergeabilityPending(issue) {
+		if mergeFastPathResult(event, running) && mergeWorkerMergeabilityPending(issue) {
 			o.waitForMergeWorkerMergeability(ctx, state, event, running, issue)
 			return true
 		}
-		if mergeFastPathResult(event) && mergeWorkerProgrammaticMergeWaiting(issue) {
+		if mergeFastPathResult(event, running) && mergeWorkerProgrammaticMergeWaiting(issue) {
 			o.waitForMergeWorkerCurrentHeadCI(ctx, state, event, running, issue)
 			return true
 		}
-		if mergeFastPathResult(event) {
+		if mergeFastPathResult(event, running) {
 			o.reworkMergeWorkerResult(ctx, state, event, running, issue, mergeWorkerFastPathNotReadyReason, nil, "")
 			return true
 		}
@@ -1097,30 +1056,78 @@ func (o *Orchestrator) completeProgrammaticMergeWorkerResult(
 			return true
 		}
 	}
-	merger, ok := o.connector.(connector.PullRequestMerger)
-	if !ok {
-		return false
+	if ctx.Err() != nil || running.mergeRevisionBound() && !o.mergeControlCompletionActive(ctx, running) {
+		return true
 	}
-	issueID := strings.TrimSpace(event.IssueID)
-	repository := pullRequestRepository(issue)
-	number := pullRequestNumber(issue)
-	headSHA := strings.TrimSpace(issue.PullRequest.HeadSHA)
-	if err := merger.MergePullRequest(ctx, repository, number, headSHA, o.cfg.MergeMethod); err != nil {
+	merger, supported := o.connector.(connector.PullRequestMerger)
+	target, valid := pullRequestMergeTarget(issue)
+	if !o.allowsLegacyMergeLaneWrite(running, event.Request.WorkAttemptID) {
+		o.rejectUnavailableCompletion(ctx, state, event, running, runpkg.ErrExecutionAuthorityUnavailable, false)
+		return true
+	}
+	if !supported || !valid {
+		o.failProgrammaticMergeWorkerResult(ctx, state, event, running, "native_landing_required", errors.New(nativeMergeRequired))
+		return true
+	}
+	if err := merger.MergePullRequestToBase(ctx, target, o.cfg.MergeMethod); err != nil {
+		if ctx.Err() != nil {
+			return true
+		}
 		if errors.Is(err, connector.ErrPullRequestBaseOutOfDate) {
 			o.refreshMergeWorkerBase(ctx, state, event, running, issue, "merge_api_rejected_out_of_date_base")
+			return true
+		}
+		if revisionBound && !pullRequestMergeRejected(err) {
+			o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
 			return true
 		}
 		running.Issue = issue
 		o.failProgrammaticMergeWorkerResult(ctx, state, event, running, "programmatic_merge_failed", err)
 		return true
 	}
+	if revisionBound {
+		merged, err := hydrator.HydratePullRequest(ctx, issue)
+		if ctx.Err() != nil || !o.mergeControlCompletionActive(ctx, running) {
+			return true
+		}
+		if err != nil {
+			o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
+			return true
+		}
+		if !pullRequestMerged(merged.PullRequest) {
+			o.deferTrackerUnavailableCompletion(ctx, state, event, running, errors.New("merge receipt is unavailable"))
+			return true
+		}
+		if !sameMergeRevision(event.Request.Issue, merged) {
+			o.waitForMergeWorkerCurrentHeadCI(ctx, state, event, running, merged)
+			return true
+		}
+		issue = merged
+	}
+	return o.finishProgrammaticMergeWorkerResult(ctx, state, event, running, issue)
+}
 
+func (o *Orchestrator) finishProgrammaticMergeWorkerResult(ctx context.Context, state *State, event runpkg.Completion, running Running, issue connector.Issue) bool {
+	if ctx.Err() != nil || running.mergeRevisionBound() && !o.mergeControlCompletionActive(ctx, running) {
+		return true
+	}
+	issueID := strings.TrimSpace(event.IssueID)
 	targetState := doneStateName(o.cfg.TerminalStates)
 	mergedIssue, deliveredAt := o.programmaticMergeDelivery(issue)
-	if err := o.updateIssueStateByID(ctx, state, issueID, mergedIssue, targetState, deliveredAt, "merge_worker_programmatic_merge"); err != nil {
-		running.Issue = mergedIssue
-		o.failProgrammaticMergeWorkerResult(ctx, state, event, running, "programmatic_merge_state_update_failed", err)
-		return true
+	if normalizeState(issue.State) != normalizeState(targetState) {
+		if !o.allowsLegacyMergeLaneWrite(running, event.Request.WorkAttemptID) {
+			o.rejectUnavailableCompletion(ctx, state, event, running, runpkg.ErrExecutionAuthorityUnavailable, false)
+			return true
+		}
+		if err := o.updateIssueStateByID(ctx, state, issueID, mergedIssue, targetState, deliveredAt, "merge_worker_programmatic_merge"); err != nil {
+			if running.mergeRevisionBound() {
+				o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
+			} else {
+				running.Issue = mergedIssue
+				o.failProgrammaticMergeWorkerResult(ctx, state, event, running, "programmatic_merge_state_update_failed", err)
+			}
+			return true
+		}
 	}
 
 	updatedAt := deliveredAt
@@ -1157,6 +1164,18 @@ func (o *Orchestrator) completeProgrammaticMergeWorkerResult(
 		state.RateLimits = mergeRateLimits(state.RateLimits, event.Result.RateLimits)
 	}
 	return true
+}
+
+func pullRequestMergeRejected(err error) bool {
+	if errors.Is(err, connector.ErrPullRequestMergeRejected) || errors.Is(err, connector.ErrPullRequestMergeQueueRequired) {
+		return true
+	}
+	var status interface{ HTTPStatus() int }
+	if !errors.As(err, &status) {
+		return false
+	}
+	code := status.HTTPStatus()
+	return code >= http.StatusBadRequest && code < http.StatusInternalServerError && code != http.StatusRequestTimeout
 }
 
 func (o *Orchestrator) waitForMergeWorkerCurrentHeadCI(
@@ -1326,25 +1345,6 @@ func (o *Orchestrator) waitForMergeWorkerRequiredCheckPropagation(
 	)
 }
 
-func (o *Orchestrator) waitForMergeWorkerCITriggerLabel(
-	ctx context.Context,
-	state *State,
-	event runpkg.Completion,
-	running Running,
-	issue connector.Issue,
-) {
-	o.waitForMergeWorkerRetry(
-		ctx,
-		state,
-		event,
-		running,
-		issue,
-		"waiting for CI trigger label after current-head push",
-		"merge_worker_waiting_ci_trigger_label",
-		"merge worker is waiting for the CI trigger label after pushing ",
-	)
-}
-
 func (o *Orchestrator) waitForMergeWorkerPullRequestHydration(
 	ctx context.Context,
 	state *State,
@@ -1487,7 +1487,7 @@ func sourceContinuationAttempt(running Running, issue connector.Issue, result ru
 		running.DiffStats = result.DiffStats
 	}
 	evidence := implementProgressReconcilePullRequestEvidence(running.DiffStats, issue.PullRequest)
-	if completionCleanlinessDirty(evidence) || evidence.RecoveryStateExpected && !evidence.RecoveryStateAvailable {
+	if evidence.RecoveryStateExpected && !evidence.RecoveryStateAvailable {
 		return attempt
 	}
 	if stranded, unavailable := implementProgressUnpushedClassification(evidence, issue.PullRequest); stranded || unavailable != "" {
@@ -1514,12 +1514,29 @@ func mergeWorkerTurnSucceeded(event runpkg.Completion) bool {
 	return event.Err == nil && !strings.EqualFold(strings.TrimSpace(event.Result.FinalState), runpkg.FinalStateFailed)
 }
 
-func mergeFastPathResult(event runpkg.Completion) bool {
+func (o *Orchestrator) mergeControlCompletionActive(ctx context.Context, running Running) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if o.heartbeats == nil {
+		return running.WorkAttemptID == 0
+	}
+	return o.heartbeats.completionActive(running.Issue.ID, running.WorkAttemptID)
+}
+
+func (running Running) mergeRevisionBound() bool {
+	return running.mergeControl || running.legacyDeferredMerge
+}
+
+func mergeFastPathResult(event runpkg.Completion, running Running) bool {
 	if event.Request.Mode != runpkg.RunModeMerge {
 		return false
 	}
+	if running.mergeControl {
+		return true
+	}
 	switch strings.TrimSpace(event.Result.Output) {
-	case runpkg.RunOutputMergeFastPathClean, runpkg.RunOutputMergeFastPathCheckedHead, runpkg.RunOutputMergeFallbackResolved, mergeControlCheckedHeadOutput:
+	case runpkg.RunOutputMergeFastPathClean, runpkg.RunOutputMergeFastPathCheckedHead, runpkg.RunOutputMergeFallbackResolved:
 		return true
 	default:
 		return false
@@ -1649,143 +1666,6 @@ func mergeWorkerMissingRequiredChecksPropagating(issue connector.Issue, attempt 
 	}
 }
 
-func (o *Orchestrator) scheduleCITriggerLabel(ctx context.Context, issue connector.Issue, checkNames []string, attempt int, afterHeadPush bool, forceReapply bool) bool {
-	cfg := gate.Effective(o.cfg.AutoPromote.Gate)
-	label := strings.TrimSpace(cfg.CITriggerLabel)
-	attrs := mergeWorkerLogAttrs(issue, "required_checks", strings.Join(checkNames, ","))
-	if label == "" {
-		if o.logger != nil {
-			o.logger.Info("ci_trigger_label_skipped", append(attrs, "reason", "not_configured")...)
-		}
-		return false
-	}
-	hydrator, ok := o.connector.(connector.PullRequestHydrator)
-	if !ok {
-		if o.logger != nil {
-			o.logger.Info("ci_trigger_label_skipped", append(attrs, "reason", "hydration_unsupported")...)
-		}
-		return false
-	}
-	refreshed, err := hydrator.HydratePullRequest(ctx, issue)
-	if err != nil {
-		if o.logger != nil {
-			o.logger.Warn("ci_trigger_label_skipped", append(attrs, "reason", "pull_request_refresh_failed", "error", err)...)
-		}
-		return false
-	}
-	issue = refreshed
-	attrs = mergeWorkerLogAttrs(issue, "required_checks", strings.Join(checkNames, ","))
-	if pullRequestHydrationBlocksProgress(issue.PullRequest) {
-		if o.logger != nil {
-			o.logger.Info("ci_trigger_label_skipped", append(attrs, "reason", "pull_request_hydration_unavailable")...)
-		}
-		return false
-	}
-	checkStates, green := ciTriggerRequiredCheckStates(issue.PullRequest, cfg.RequiredStatusChecks)
-	attrs = append(attrs, "required_check_states", checkStates, "force_reapply", forceReapply)
-	if green && !forceReapply {
-		if o.logger != nil {
-			o.logger.Info("ci_trigger_label_skipped", append(attrs, "reason", "required_checks_green")...)
-		}
-		return false
-	}
-	repository := pullRequestRepository(issue)
-	number := pullRequestNumber(issue)
-	headSHA := ""
-	if issue.PullRequest != nil {
-		headSHA = strings.TrimSpace(issue.PullRequest.HeadSHA)
-	}
-	attrs = append(attrs, "label", label)
-	if repository == "" || number <= 0 || headSHA == "" {
-		if o.logger != nil {
-			o.logger.Info("ci_trigger_label_skipped", append(attrs, "reason", "pull_request_identity_incomplete")...)
-		}
-		return false
-	}
-	reapplier, ok := o.connector.(connector.PullRequestLabelReapplier)
-	if !ok {
-		if o.logger != nil {
-			o.logger.Info("ci_trigger_label_skipped", append(attrs, "reason", "connector_unsupported")...)
-		}
-		return false
-	}
-	stagger := time.Duration(gate.DefaultCITriggerLabelStaggerSeconds) * time.Second
-	if cfg.CITriggerLabelStaggerSeconds != nil {
-		stagger = time.Duration(*cfg.CITriggerLabelStaggerSeconds) * time.Second
-	}
-	key := strings.ToLower(repository) + "#" + strconv.Itoa(number) + "|" + strings.ToLower(label)
-	o.ciTriggerLabelMu.Lock()
-	if o.ciTriggerLabelHeads == nil {
-		o.ciTriggerLabelHeads = map[string]ciTriggerLabelHead{}
-	}
-	current, exists := o.ciTriggerLabelHeads[key]
-	if exists {
-		afterHeadPush = current.HeadSHA != headSHA
-	}
-	attrs = append(attrs, "after_head_push", afterHeadPush)
-	if exists && current.HeadSHA == headSHA && (current.Pending || !forceReapply) {
-		o.ciTriggerLabelMu.Unlock()
-		reason := "already_reapplied_for_head"
-		if current.Pending {
-			reason = "reapply_pending_for_head"
-		}
-		if o.logger != nil {
-			o.logger.Info("ci_trigger_label_skipped", append(attrs, "reason", reason)...)
-		}
-		return current.Pending
-	}
-	if !afterHeadPush && attempt >= maxMergeWorkerRunnerFailures {
-		o.ciTriggerLabelMu.Unlock()
-		if o.logger != nil {
-			o.logger.Info("ci_trigger_label_skipped", append(attrs, "reason", "attempt_limit_reached", "attempt", attempt)...)
-		}
-		return false
-	}
-	o.ciTriggerLabelHeads[key] = ciTriggerLabelHead{HeadSHA: headSHA, Pending: true}
-	o.ciTriggerLabelMu.Unlock()
-	if o.logger != nil {
-		reason := "required_checks_not_green"
-		if forceReapply {
-			reason = "forced_reapply"
-		} else if afterHeadPush {
-			reason = "after_head_push"
-		}
-		o.logger.Info("ci_trigger_label_scheduled", append(attrs, "reason", reason, "stagger", stagger, "attempt", attempt)...)
-	}
-	go o.reapplyMergeWorkerCITriggerLabel(ctx, reapplier, key, headSHA, repository, number, label, stagger, attrs)
-	return true
-}
-
-func ciTriggerRequiredCheckStates(pr *connector.PullRequest, required []string) ([]connector.PullRequestCheck, bool) {
-	required = gate.NormalizeRequiredStatusChecks(required)
-	checks := make(map[string]connector.PullRequestCheck)
-	if pr != nil {
-		for _, check := range pr.Checks {
-			checks[strings.TrimSpace(check.Name)] = check
-		}
-		for _, check := range pr.RequiredCheckFailures {
-			checks[strings.TrimSpace(check.Name)] = check
-		}
-	}
-	// Unconfigured checks may be placeholders, so only explicit required
-	// contexts can establish that the label-gated suite is green.
-	states := make([]connector.PullRequestCheck, 0, len(required))
-	green := len(required) > 0
-	for _, name := range required {
-		check, ok := checks[name]
-		if !ok {
-			check = connector.PullRequestCheck{Name: name, Status: "missing", Conclusion: "missing"}
-		}
-		status := strings.ToLower(strings.TrimSpace(check.Status))
-		if !strings.EqualFold(strings.TrimSpace(check.Conclusion), "success") ||
-			(status != "success" && status != "completed") {
-			green = false
-		}
-		states = append(states, check)
-	}
-	return states, green
-}
-
 func (o *Orchestrator) commentObservedLaneTransition(
 	ctx context.Context,
 	before connector.Issue,
@@ -1857,40 +1737,6 @@ func (o *Orchestrator) commentObservedLaneTransition(
 	}
 }
 
-func (o *Orchestrator) reapplyMergeWorkerCITriggerLabel(
-	ctx context.Context,
-	reapplier connector.PullRequestLabelReapplier,
-	key string,
-	headSHA string,
-	repository string,
-	number int,
-	label string,
-	stagger time.Duration,
-	attrs []any,
-) {
-	err := reapplier.ReapplyPullRequestLabel(ctx, repository, number, label, stagger)
-	o.ciTriggerLabelMu.Lock()
-	current, exists := o.ciTriggerLabelHeads[key]
-	if exists && current.HeadSHA == headSHA {
-		if err != nil {
-			delete(o.ciTriggerLabelHeads, key)
-		} else {
-			current.Pending = false
-			o.ciTriggerLabelHeads[key] = current
-		}
-	}
-	o.ciTriggerLabelMu.Unlock()
-	if err != nil {
-		if o.logger != nil {
-			o.logger.Error("ci_trigger_label_failed", append(attrs, "stagger", stagger, "error", err)...)
-		}
-		return
-	}
-	if o.logger != nil {
-		o.logger.Info("ci_trigger_label_reapplied", append(attrs, "stagger", stagger)...)
-	}
-}
-
 func (o *Orchestrator) reworkMergeWorkerResult(
 	ctx context.Context,
 	state *State,
@@ -1901,6 +1747,18 @@ func (o *Orchestrator) reworkMergeWorkerResult(
 	missingChecks []string,
 	findings string,
 ) {
+	if ctx.Err() != nil {
+		return
+	}
+	if running.mergeRevisionBound() || !o.nativeWorkflow() {
+		if running.mergeRevisionBound() && !o.mergeControlCompletionActive(ctx, running) {
+			return
+		}
+		if !o.allowsLegacyMergeLaneWrite(running, event.Request.WorkAttemptID) {
+			o.rejectUnavailableCompletion(ctx, state, event, running, runpkg.ErrExecutionAuthorityUnavailable, false)
+			return
+		}
+	}
 	issueID := strings.TrimSpace(event.IssueID)
 	running.Issue = issue
 	metadata := workflowLaneMetadata{}
@@ -2133,7 +1991,13 @@ func (o *Orchestrator) completeTerminalRunning(
 	delete(state.BudgetRefusals, issueID)
 	delete(state.PriorAttempts, issueID)
 
-	issue := o.ensureClosedCompletedRunningIssueDone(ctx, state, issueID, running.Issue, completedAt)
+	issue := running.Issue
+	mergeDone := running.mergeRevisionBound() && pullRequestMerged(issue.PullRequest) &&
+		normalizeState(issue.State) == normalizeState(doneStateName(o.cfg.TerminalStates))
+	legacyMerge := !o.nativeWorkflow() && (running.mergeRevisionBound() || mergeWorkerIssue(issue))
+	if !mergeDone && (!legacyMerge || o.allowsLegacyMergeLaneWrite(running, 0)) {
+		issue = o.ensureClosedCompletedRunningIssueDone(ctx, state, issueID, issue, completedAt)
+	}
 	finalState := strings.TrimSpace(issue.State)
 	if finalState == "" {
 		finalState = FinalStateCompleted
@@ -2358,8 +2222,9 @@ func (o *Orchestrator) postValidatedGateStatus(ctx context.Context, hydrator con
 }
 
 func (o *Orchestrator) retryMachineCompletion(ctx context.Context, state *State, event runpkg.Completion, running Running, attempt int, detail string) bool {
-	if err := o.retryMachineFailure(ctx, state, running.Issue, attempt, event.CompletedAt, detail, running.WorkerHost); err != nil {
+	if err := o.retryMachineFailureWithReceipt(ctx, state, running.Issue, attempt, event.CompletedAt, detail, running.WorkerHost, event.Request.Execution); err != nil {
 		o.deferTrackerUnavailableCompletion(ctx, state, event, running, err)
+		return true
 	}
 	return true
 }

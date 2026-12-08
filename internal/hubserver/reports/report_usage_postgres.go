@@ -230,7 +230,7 @@ func ApplyPostgresReportUsage(out *HostedReportsReport, work []reportstore.Overv
 	for i := range out.Failures {
 		out.Failures[i].Cost = failureCosts[ReportClass{Name: out.Failures[i].Class, Kind: out.Failures[i].Kind}]
 	}
-	rework := reportReworkClasses(out.Analytics.Quality.returns, selected, current)
+	rework := reportReworkClasses(out.Analytics.Quality.Returns, selected, current)
 	for i := range out.Rework {
 		for _, cost := range rework {
 			if out.Rework[i].Class == cost.Class && out.Rework[i].Kind == cost.Kind {

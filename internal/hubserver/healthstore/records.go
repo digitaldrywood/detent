@@ -2,6 +2,8 @@ package healthstore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"time"
 
@@ -9,6 +11,11 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+func FindingFingerprint(signal, subjectKind, subjectID string) string {
+	sum := sha256.Sum256([]byte(signal + "\x00" + subjectKind + "\x00" + subjectID))
+	return hex.EncodeToString(sum[:])
+}
 
 type Finding struct {
 	OrganizationID                 tracker.OrganizationID
@@ -50,6 +57,7 @@ type Page struct {
 type Reader interface {
 	HealthFindings(context.Context, tracker.ProjectID, string, *time.Time, int64, string, int) (Page, error)
 	HealthSummaryFindings(context.Context, int) ([]Finding, error)
+	OpenHealthFindingsByFingerprints(context.Context, []string) ([]Finding, error)
 }
 
 type FallbackReader interface {

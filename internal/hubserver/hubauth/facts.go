@@ -101,6 +101,8 @@ func RunnerOperationAllowed(c echo.Context, operations []string) bool {
 		operation = runnerauth.Events
 	case path == nativeBase+"/go-test-receipts", path == nativeBase+"/go-test-receipts/attestations":
 		operation = runnerauth.Events
+	case path == nativeBase+"/check-jobs", path == nativeBase+"/check-jobs/claim", path == nativeBase+"/check-jobs/:job", path == nativeBase+"/check-jobs/:job/renew", path == nativeBase+"/check-jobs/:job/complete", path == nativeBase+"/check-jobs/:job/cancel":
+		operation = runnerauth.Claim
 	case strings.HasPrefix(path, attachmentMetadataBase):
 		operation = runnerauth.Collaborate
 	case strings.HasPrefix(path, nativeBase+"/work-items"):

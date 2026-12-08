@@ -147,8 +147,8 @@ func reportsSeries(in reportsInputs, attempts []NativeAnalyticsAttempt, usage ma
 func reportsSeriesClasses(series []reportsSeriesBucket, returns []qualityReturn, failures []NativeFailure, w operatortool.AnalyticsWindow) {
 	index := reportsSeriesIndex(reportsSeriesSpans(w))
 	for _, r := range returns {
-		if i := index(r.at); i >= 0 && i < len(series) {
-			series[i].ReworkClasses[r.class.Name]++
+		if i := index(r.At); i >= 0 && i < len(series) {
+			series[i].ReworkClasses[r.Class.Name]++
 		}
 	}
 	for _, f := range failures {
@@ -226,7 +226,7 @@ func reportClassDetails(rework, failures []ReportClassTotal, returns []qualityRe
 	}
 	reworkEvents := make([]event, 0, len(returns))
 	for _, r := range returns {
-		reworkEvents = append(reworkEvents, event{r.class.Name, r.item, r.at})
+		reworkEvents = append(reworkEvents, event{r.Class.Name, r.Item, r.At})
 	}
 	failureEvents := make([]event, 0, len(failed))
 	for _, f := range failed {

@@ -2,6 +2,7 @@ package hubfixture
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
@@ -134,6 +136,16 @@ func OpenPool(t *testing.T, cfg hubserver.Config, configure func(*pgxpool.Config
 func OpenDeps(t *testing.T, cfg Config, deps hubdeps.Deps) *Hub {
 	t.Helper()
 	return Open(t, hubserver.WithDeps(cfg, deps))
+}
+
+func NoBackgroundMaintenance() hubdeps.Deps {
+	return hubdeps.Deps{
+		RunMaintenance: func(context.Context, *hubmaintenance.Scheduler, func(error)) error { return nil },
+	}
+}
+
+func WithoutBackgroundMaintenance(cfg Config) Config {
+	return hubserver.WithDeps(cfg, NoBackgroundMaintenance())
 }
 
 func OpenWith(t *testing.T, configure func(*Config)) *Hub {

@@ -21,7 +21,7 @@ func (s *Service) populateChangeColumns(ctx context.Context) error {
 	return changeapi.PopulateChangeColumns(ctx, &cursor, changeapi.ColumnDeps{
 		Repository:               s.config.TenantRepository,
 		Organization:             func() tracker.OrganizationID { return tracker.OrganizationID(s.appOrganizationID()) },
-		RunDetailStore:           s.runDetailStore,
+		RunDetailStore:           s.RunDetailStore,
 		PopulateCheckpointSource: s.populateCheckpointSource,
 	})
 }

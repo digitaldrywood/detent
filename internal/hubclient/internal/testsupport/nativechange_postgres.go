@@ -31,7 +31,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-var nativeChangeTemplate = pgtest.NewTemplate(func(ctx context.Context, db *sql.DB) error {
+var nativeChangeTemplate = pgtest.NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, postgres.RolesSQL()); err != nil {
 		return err
 	}
@@ -53,7 +53,7 @@ var nativeChangeTemplate = pgtest.NewTemplate(func(ctx context.Context, db *sql.
 
 func CloseNativeChangePostgres(ctx context.Context) error { return nativeChangeTemplate.Close(ctx) }
 
-var scenarioPostgresTemplate = pgtest.NewTemplate(func(ctx context.Context, db *sql.DB) error {
+var scenarioPostgresTemplate = pgtest.NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
 	db.SetMaxOpenConns(1)
 	if _, err := db.ExecContext(ctx, `SET synchronous_commit = off`); err != nil {
 		return err

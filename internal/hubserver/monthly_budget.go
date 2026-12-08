@@ -10,6 +10,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/coordinator"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
@@ -173,16 +174,11 @@ func (s *Service) stopMonthlyBudgetTurns(ctx context.Context, organization track
 	if s.conversations == nil {
 		return
 	}
-	coordinator, ok := s.conversations.Coordinator.(*conversationTurnCoordinator)
+	runtime, ok := s.conversations.Coordinator.(*coordinator.Coordinator)
 	if !ok {
 		return
 	}
-	coordinator.mu.Lock()
-	ids := make([]string, 0, len(coordinator.turns))
-	for id := range coordinator.turns {
-		ids = append(ids, id)
-	}
-	coordinator.mu.Unlock()
+	ids := runtime.ActiveTurnIDs()
 	for _, id := range ids {
 		var project tracker.ProjectID
 		err := s.config.TenantRepository.ReadTenant(ctx, organization, corestore.Serving, func(reader tenantstore.Reader) error {
@@ -199,7 +195,7 @@ func (s *Service) stopMonthlyBudgetTurns(ctx context.Context, organization track
 			continue
 		}
 		if !decision.Allowed {
-			coordinator.cancelTurn(id, true)
+			runtime.CancelTurn(id, true)
 		}
 	}
 }

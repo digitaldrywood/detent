@@ -39,9 +39,11 @@ func TestCompletionFenceDeferralOutcomes(t *testing.T) {
 		retired       bool
 		rejected      bool
 		canonicalRead bool
+		workerOutput  string
 	}{
 		{name: "canonical lane read unavailable", fenceErr: errors.New("canonical lane history unavailable"), canonicalRead: true},
 		{name: "503", fenceErr: completionDeferralAvailabilityError()},
+		{name: "worker output matching merge control marker", fenceErr: completionDeferralAvailabilityError(), workerOutput: "merge_control_checked_head"},
 		{name: "403", fenceErr: &github.StatusError{StatusCode: 403, Err: github.ErrAuthenticationFailed}},
 		{name: "primary rate limit", fenceErr: &github.StatusError{StatusCode: 429, Err: github.ErrRateLimited}},
 		{name: "secondary rate limit", fenceErr: &github.StatusError{StatusCode: 403, Err: github.ErrRateLimited, RateLimitKind: "secondary"}},
@@ -68,6 +70,9 @@ func TestCompletionFenceDeferralOutcomes(t *testing.T) {
 			}
 			runtimeStore := &completionAttemptRecorder{}
 			cfg := completionDeferralConfig()
+			if tt.workerOutput != "" {
+				cfg.Claiming.Enabled = true
+			}
 			var source connector.Connector = tracker
 			if tt.canonicalRead {
 				tracker.firstErr = nil
@@ -79,7 +84,9 @@ func TestCompletionFenceDeferralOutcomes(t *testing.T) {
 			state.Running[issue.ID] = completionDeferralRunning(issue, attemptID, now)
 			state.Claimed[issue.ID] = Claimed{Issue: cloneIssue(issue), ClaimedAt: now.Add(-time.Minute)}
 
-			orch.handleQueuedRunResults(t.Context(), &state, completionDeferralEvent(issue, attemptID, now))
+			event := completionDeferralEvent(issue, attemptID, now)
+			event.Result.Output = firstNonBlank(tt.workerOutput, event.Result.Output)
+			orch.handleQueuedRunResults(t.Context(), &state, event)
 			if tt.rejected {
 				if len(state.deferredCompletions) != 0 || len(state.Retry) != 0 || len(state.Running) != 0 || len(state.Claimed) != 0 {
 					t.Fatal("rejected completion retained live state")
@@ -132,7 +139,7 @@ func TestCompletionFenceDeferralOutcomes(t *testing.T) {
 			if !strings.Contains(record.Availability.Message, tt.fenceErr.Error()) {
 				t.Fatalf("fence error = %q, want original error %v", record.Availability.Message, tt.fenceErr)
 			}
-			if record.Result.Output != "validated completion" || record.Result.Tokens.TotalTokens != 37 {
+			if record.Result.Output != event.Result.Output || record.Result.Tokens.TotalTokens != 37 {
 				t.Fatalf("preserved result = %#v", record.Result)
 			}
 			snapshot := state.Snapshot(now)
@@ -181,12 +188,14 @@ func TestDeferredCompletionRestartAndRecovery(t *testing.T) {
 		restartPolicy      bool
 		longRetry          bool
 		expired            bool
+		recoveryWriteFails bool
 	}{
 		{name: "native orphan continuation retains claim policy", nativeAuthority: true, resumedPolicy: true, wantRestores: 1, recoveredState: "In Progress", retryCount: 1, wantTerminal: store.WorkAttemptTerminalSuccess, wantAcceptedTokens: 37},
 		{name: "native orphan continuation after another policy change", nativeAuthority: true, resumedPolicy: true, restartPolicy: true, wantRestores: 1, recoveredState: "In Progress", retryCount: 1, wantTerminal: store.WorkAttemptTerminalSuccess, wantAcceptedTokens: 37},
 		{name: "native final checkpoint authority survives restart", nativeAuthority: true, wantRestores: 1, recoveredState: "In Progress", retryCount: 2, wantTerminal: store.WorkAttemptTerminalSuccess, wantAcceptedTokens: 37},
 		{name: "expired completion cannot publish", expired: true},
 		{name: "non-native renewal outlasts original lease", longRetry: true, recoveredState: "In Progress", retryCount: 2, wantTerminal: store.WorkAttemptTerminalSuccess, wantAcceptedTokens: 37},
+		{name: "fresh heartbeat manager renews after failed recovery write", longRetry: true, recoveryWriteFails: true, recoveredState: "In Progress", retryCount: 2, wantTerminal: store.WorkAttemptTerminalSuccess, wantAcceptedTokens: 37},
 		{name: "native completion waits for restoration transport", longRetry: true, nativeAuthority: true, wantRestores: 2, restoreTransient: true, recoveredState: "In Progress", retryCount: 2, wantTerminal: store.WorkAttemptTerminalSuccess, wantAcceptedTokens: 37},
 		{name: "invalid restored authority cannot release another claim", nativeAuthority: true, wantRestores: 2, restoreError: runpkg.ErrExecutionAuthorityUnavailable, recoveredState: "In Progress", retryCount: 1, wantTerminal: store.WorkAttemptTerminalAbandoned},
 		{name: "intake off preserves deferred completion through restart", intakeOff: true, recoveredState: "In Progress", retryCount: 1, wantTerminal: store.WorkAttemptTerminalSuccess, wantAcceptedTokens: 37},
@@ -218,8 +227,6 @@ func TestDeferredCompletionRestartAndRecovery(t *testing.T) {
 		},
 		{name: "canonical server wrapper", recoveredState: "In Progress", retryCount: 1, wantTerminal: store.WorkAttemptTerminalCapacity, forgeClass: forgeavailability.ClassServer},
 		{name: "native server wrapper", recoveredState: "In Progress", retryCount: 1, wantTerminal: store.WorkAttemptTerminalCapacity, forgeClass: forgeavailability.ClassServer, native: true},
-		{name: "canonical approval wrapper", recoveredState: "In Progress", retryCount: 1, wantTerminal: store.WorkAttemptTerminalCapacity, forgeClass: forgeavailability.ClassTransport, approvalDenied: true},
-		{name: "native approval wrapper", recoveredState: "In Progress", retryCount: 1, wantTerminal: store.WorkAttemptTerminalCapacity, forgeClass: forgeavailability.ClassTransport, approvalDenied: true, native: true},
 		{name: "canonical mixed wrapper", recoveredState: "In Progress", retryCount: 1, wantTerminal: store.WorkAttemptTerminalCapacity, forgeClass: forgeavailability.ClassServer, mixed: true},
 		{name: "native mixed wrapper", recoveredState: "In Progress", retryCount: 1, wantTerminal: store.WorkAttemptTerminalCapacity, forgeClass: forgeavailability.ClassServer, mixed: true, native: true},
 	}
@@ -293,14 +300,28 @@ func TestDeferredCompletionRestartAndRecovery(t *testing.T) {
 				event.Result.PullRequestHeadPushed = true
 				event.Result.WorkspaceBranch = "detent/1869"
 			}
-			if tt.nativeAuthority {
+			if tt.recoveryWriteFails {
+				tracker.firstErr = nil
+				initialOrch.deferTrackerUnavailableCompletion(t.Context(), &initialState, event, initialState.Running[issue.ID], &github.StatusError{RetryAfter: 11 * time.Minute})
+			} else if tt.nativeAuthority {
 				tracker.firstErr = nil
 				initialOrch.deferTrackerUnavailableCompletion(t.Context(), &initialState, event, initialState.Running[issue.ID], completionDeferralAvailabilityError())
 			} else {
 				initialOrch.handleRunResult(t.Context(), &initialState, event)
 			}
 
-			restartedStore := initialStore
+			var restartedStore store.WorkAttemptStore = initialStore
+			var recovering *transientRecoveryWriteStore
+			var confirmedExpiry time.Time
+			if tt.recoveryWriteFails {
+				saved, err := initialStore.WorkAttempt(t.Context(), attemptID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				confirmedExpiry = saved.LeaseExpiresAt
+				recovering = &transientRecoveryWriteStore{WorkAttemptStore: initialStore}
+				restartedStore = recovering
+			}
 			recoveredIssue := cloneIssue(issue)
 			recoveredIssue.State = tt.recoveredState
 			tracker.setIssue(recoveredIssue)
@@ -351,17 +372,19 @@ func TestDeferredCompletionRestartAndRecovery(t *testing.T) {
 			if retry, ok := restartedState.Retry[issue.ID]; !ok || !retry.CompletionDeferred {
 				t.Fatalf("Retry[%q] = %#v, want recovered completion deferral", issue.ID, retry)
 			}
+			if recovering != nil {
+				target := restartedOrch.heartbeats.targets[issue.ID]
+				if recovering.heartbeatCalls != 1 || !target.attemptDeadline.Equal(confirmedExpiry) ||
+					!restartedState.Retry[issue.ID].DueAt.After(confirmedExpiry) {
+					t.Fatalf("recovery writes=%d, heartbeat deadline=%s, completion due=%s, want one failed write and renewal before %s",
+						recovering.heartbeatCalls, target.attemptDeadline, restartedState.Retry[issue.ID].DueAt, confirmedExpiry)
+				}
+			}
 			if tt.forgeClass != "" {
 				decoded := restartedState.deferredCompletions[issue.ID].completion()
 				availability, typed := forgeavailability.As(decoded.Err)
 				if !typed || availability.Scope.Host != "forge.example.test" || availability.Scope.Operation != "gh pr create" || availability.Class != tt.forgeClass {
 					t.Fatalf("restored worker availability = %+v, want original forge scope/class", availability)
-				}
-				if !tt.mixed {
-					var command *runpkg.DeliverableCommandError
-					if !errors.As(decoded.Err, &command) || command.ApprovalDenied != tt.approvalDenied || command.Arguments != "" || command.Command != "" || command.Body != "" {
-						t.Fatalf("restored summarized command = %+v", command)
-					}
 				}
 			}
 			if _, ok := restartedState.Claimed[issue.ID]; !ok {
@@ -395,7 +418,7 @@ func TestDeferredCompletionRestartAndRecovery(t *testing.T) {
 						t.Fatal("publication unexpectedly settled during tracker outage")
 					}
 				}
-				for range 3 {
+				for renewal := range 3 {
 					restartAt = restartAt.Add(4 * time.Minute)
 					targets := restartedOrch.heartbeats.due(restartAt)
 					if len(targets) != 1 {
@@ -403,6 +426,12 @@ func TestDeferredCompletionRestartAndRecovery(t *testing.T) {
 					}
 					for _, target := range targets {
 						restartedOrch.heartbeats.execute(t.Context(), target)
+					}
+					if recovering != nil && renewal == 0 {
+						result := <-restartedOrch.heartbeats.results
+						if !result.workAttemptRenewed || !restartAt.Before(confirmedExpiry) || !result.heartbeat.LeaseExpiresAt.After(confirmedExpiry) || len(restartedState.Completed) != 0 {
+							t.Fatalf("renewal=%+v at %s, want renewal before %s with completion still deferred", result, restartAt, confirmedExpiry)
+						}
 					}
 					restartedOrch.expireOrphanedWorkAttempts(t.Context(), &restartedState, restartAt)
 				}
@@ -464,6 +493,9 @@ func TestDeferredCompletionRestartAndRecovery(t *testing.T) {
 			if restartedState.TokenTotals.TotalTokens != tt.wantAcceptedTokens {
 				t.Fatalf("accepted tokens = %d, want %d", restartedState.TokenTotals.TotalTokens, tt.wantAcceptedTokens)
 			}
+			if recovering != nil && recovering.completions != 1 {
+				t.Fatalf("durable completions = %d, want one", recovering.completions)
+			}
 			if tt.nativeAuthority {
 				wantPrepared, wantReleases := 1, 1
 				if tt.restoreError != nil {
@@ -477,6 +509,25 @@ func TestDeferredCompletionRestartAndRecovery(t *testing.T) {
 	}
 }
 
+type transientRecoveryWriteStore struct {
+	store.WorkAttemptStore
+	heartbeatCalls int
+	completions    int
+}
+
+func (s *transientRecoveryWriteStore) RecordWorkAttemptHeartbeat(ctx context.Context, heartbeat store.WorkAttemptHeartbeat) error {
+	s.heartbeatCalls++
+	if s.heartbeatCalls == 1 {
+		return errors.New("recovery persistence unavailable")
+	}
+	return s.WorkAttemptStore.RecordWorkAttemptHeartbeat(ctx, heartbeat)
+}
+
+func (s *transientRecoveryWriteStore) CompleteWorkAttempt(ctx context.Context, completion store.WorkAttemptCompletion) error {
+	s.completions++
+	return s.WorkAttemptStore.CompleteWorkAttempt(ctx, completion)
+}
+
 func TestNativeCompletionHandoffSurvivesRestart(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
@@ -484,10 +535,11 @@ func TestNativeCompletionHandoffSurvivesRestart(t *testing.T) {
 		humanReview bool
 		runFailed   bool
 		retryRead   bool
+		output      string
 	}{
 		{name: "failed worker release", humanReview: true, runFailed: true},
 		{name: "failed worker retry handoff", runFailed: true, retryRead: true},
-		{name: "no product retry handoff", retryRead: true},
+		{name: "no product retry handoff with worker output matching merge control marker", retryRead: true, output: "merge_control_checked_head"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			now := time.Date(2026, 10, 23, 5, 49, 19, 0, time.UTC)
@@ -530,6 +582,7 @@ func TestNativeCompletionHandoffSurvivesRestart(t *testing.T) {
 			state.Running[issue.ID] = completionDeferralRunning(issue, attemptID, now)
 			state.Claimed[issue.ID] = Claimed{Issue: issue}
 			event := completionDeferralEvent(issue, attemptID, now)
+			event.Result.Output = firstNonBlank(tt.output, event.Result.Output)
 			event.Result.TurnStarted = true
 			if tt.runFailed {
 				event.Err = errors.New("native worker interrupted")

@@ -2,7 +2,6 @@ package orchestrator
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,7 +16,7 @@ type workerProgress struct {
 	mu          sync.Mutex
 	latest      atomic.Pointer[Running]
 	persisted   atomic.Pointer[store.WorkAttemptHeartbeat]
-	closed      bool
+	closeErr    error
 	base        store.WorkAttemptHeartbeat
 	attempts    store.WorkAttemptStore
 	leaseTTL    time.Duration
@@ -137,7 +136,7 @@ func (p *workerProgress) observe(ctx context.Context, update runpkg.UsageUpdate)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if p.closed {
+	if p.closeErr != nil {
 		return context.Canceled
 	}
 	latest := p.latest.Load()
@@ -154,16 +153,23 @@ func (p *workerProgress) observe(ctx context.Context, update runpkg.UsageUpdate)
 	if !persistCheckpoint {
 		return nil
 	}
-	operationCtx, cancel := context.WithTimeout(ctx, heartbeatOperationTimeout)
-	defer cancel()
+	ttl := p.leaseTTL
+	if ttl <= 0 {
+		ttl = defaultWorkAttemptLeaseTTL
+	}
 	now := time.Now()
+	budget := renewalBudget(now, p.leaseExpiry(p.base.LeaseExpiresAt), ttl)
+	operationCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	if err := operationCtx.Err(); err != nil {
+		return err
+	}
 	base := p.base
-	base.LeaseExpiresAt = now.Add(p.leaseTTL)
-	heartbeat := p.heartbeat(base, now)
-	heartbeat.WorkerMetadataJSON = runningWorkAttemptMetadataJSON(running, nil)
-	if err := recordWorkAttemptHeartbeat(operationCtx, p.attempts, heartbeat); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			p.closed = true
+	base.LeaseExpiresAt = now.Add(ttl)
+	heartbeat := p.heartbeat(base, now, &running)
+	if err := p.attempts.RecordWorkAttemptHeartbeat(operationCtx, heartbeat); err != nil {
+		if workAttemptHeartbeatRetired(err) {
+			p.closeErr = err
 		}
 		return err
 	}
@@ -172,8 +178,16 @@ func (p *workerProgress) observe(ctx context.Context, update runpkg.UsageUpdate)
 	return nil
 }
 
-func (p *workerProgress) heartbeat(base store.WorkAttemptHeartbeat, now time.Time) store.WorkAttemptHeartbeat {
-	running := p.latest.Load()
+func (p *workerProgress) leaseExpiry(expiry time.Time) time.Time {
+	if p != nil {
+		if heartbeat := p.persisted.Load(); heartbeat != nil && heartbeat.LeaseExpiresAt.After(expiry) {
+			return heartbeat.LeaseExpiresAt
+		}
+	}
+	return expiry
+}
+
+func (p *workerProgress) heartbeat(base store.WorkAttemptHeartbeat, now time.Time, running *Running) store.WorkAttemptHeartbeat {
 	base.HeartbeatAt = now
 	if base.Phase != "backoff" {
 		base.Phase = runningWorkAttemptPhase(*running, nil)
@@ -195,7 +209,9 @@ func (p *workerProgress) close() {
 		return
 	}
 	p.mu.Lock()
-	p.closed = true
+	if p.closeErr == nil {
+		p.closeErr = context.Canceled
+	}
 	p.mu.Unlock()
 }
 

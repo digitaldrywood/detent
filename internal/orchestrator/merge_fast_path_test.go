@@ -1,14 +1,12 @@
 package orchestrator
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"reflect"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -45,6 +43,7 @@ func TestMergingFastPathCurrentReadyPreservesCheckedHead(t *testing.T) {
 		MergeableState: "clean",
 		CIStatus:       "success",
 		HeadSHA:        "head-fast-path",
+		BaseRef:        "main",
 	})
 	issue.State = "Merging"
 	issue.Identifier = "digitaldrywood/detent#860"
@@ -278,98 +277,6 @@ func TestMergingFastPathUnresolvedReviewThreadsRouteToRework(t *testing.T) {
 	}
 }
 
-func TestMergingFastPathChangedHeadReappliesCITriggerBeforeMerge(t *testing.T) {
-	t.Parallel()
-
-	now := time.Date(2026, 7, 16, 9, 15, 0, 0, time.UTC)
-	staggerSeconds := 15
-	cfg := normalizeConfig(Config{
-		MaxConcurrentAgents:    1,
-		FailureRetryBaseDelay:  time.Minute,
-		MaxRetryBackoff:        time.Hour,
-		ContinuationRetryDelay: 5 * time.Second,
-		MergeFastPathEnabled:   true,
-		ActiveStates:           []string{"Todo", "In Progress", "Rework", "Merging"},
-		ObservedStates:         []string{"Merging"},
-		TerminalStates:         []string{"Done", "Cancelled"},
-		AutoPromote: AutoPromoteConfig{Gate: gate.Config{
-			Kind:                         gate.KindCommand,
-			RequiredStatusChecks:         []string{"Test", "Checks"},
-			CITriggerLabel:               "ci:ready",
-			CITriggerLabelStaggerSeconds: &staggerSeconds,
-		}},
-	})
-	issue := autoPromoteTickIssue("issue-changed-head", []string{"bug"}, &connector.PullRequest{
-		Number:         867,
-		URL:            "https://github.test/digitaldrywood/detent/pull/867",
-		BranchName:     "detent/changed-head",
-		State:          "OPEN",
-		MergeableState: "clean",
-		CIStatus:       "success",
-		HeadSHA:        "new-head",
-		Labels:         []string{},
-	})
-	issue.State = "Merging"
-	issue.Identifier = "digitaldrywood/detent#867"
-	issue.PRRepository = "digitaldrywood/detent"
-
-	relabelStarted := make(chan autoPromoteTickRelabel, 1)
-	relabelRelease := make(chan struct{}, 1)
-	t.Cleanup(func() {
-		select {
-		case relabelRelease <- struct{}{}:
-		default:
-		}
-	})
-	tracker := &autoPromoteTickMergeConnector{
-		autoPromoteTickConnector: &autoPromoteTickConnector{stateIssues: []connector.Issue{issue}},
-		relabelStarted:           relabelStarted,
-		relabelRelease:           relabelRelease,
-	}
-	orch := &Orchestrator{
-		cfg:       cfg,
-		connector: tracker,
-		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
-	state := newState(cfg)
-	state.Running[issue.ID] = Running{
-		Issue:      cloneIssue(issue),
-		Attempt:    1,
-		StartedAt:  now.Add(-time.Minute),
-		WorkerHost: "worker-a",
-		Mode:       runpkg.RunModeMerge,
-	}
-	state.Claimed[issue.ID] = Claimed{Issue: cloneIssue(issue), ClaimedAt: now.Add(-time.Minute)}
-
-	orch.handleRunResult(context.Background(), &state, runpkg.Completion{
-		IssueID:     issue.ID,
-		CompletedAt: now,
-		Request:     runpkg.RunRequest{Mode: runpkg.RunModeMerge},
-		Result: runpkg.RunResult{
-			FinalState:              runpkg.FinalStateCompleted,
-			Output:                  runpkg.RunOutputMergeFastPathClean,
-			PullRequestHeadPushed:   true,
-			CITriggerLabelReapplied: false,
-		},
-	})
-
-	select {
-	case got := <-relabelStarted:
-		want := autoPromoteTickRelabel{repository: "digitaldrywood/detent", number: 867, label: "ci:ready", stagger: 15 * time.Second}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("relabel = %#v, want %#v", got, want)
-		}
-	case <-t.Context().Done():
-		t.Fatal("timed out waiting for changed-head trigger-label reapplication")
-	}
-	if len(tracker.merges) != 0 {
-		t.Fatalf("merges = %#v, want none before changed-head checks run", tracker.merges)
-	}
-	if _, ok := state.Retry[issue.ID]; !ok {
-		t.Fatalf("Retry[%q] missing while changed-head checks propagate", issue.ID)
-	}
-}
-
 func TestMergingFallbackPushWaitsAfterWorkerReappliesCITriggerWhenHydrationIsGreen(t *testing.T) {
 	t.Parallel()
 
@@ -420,15 +327,11 @@ func TestMergingFallbackPushWaitsAfterWorkerReappliesCITriggerWhenHydrationIsGre
 		CompletedAt: now,
 		Request:     runpkg.RunRequest{Mode: runpkg.RunModeMerge},
 		Result: runpkg.RunResult{
-			FinalState:              runpkg.FinalStateCompleted,
-			PullRequestHeadPushed:   true,
-			CITriggerLabelReapplied: true,
+			FinalState:            runpkg.FinalStateCompleted,
+			PullRequestHeadPushed: true,
 		},
 	})
 
-	if len(tracker.relabels) != 0 {
-		t.Fatalf("relabels = %#v, want no duplicate after worker reapplication", tracker.relabels)
-	}
 	if len(tracker.merges) != 0 {
 		t.Fatalf("merges = %#v, want none while current-head checks run", tracker.merges)
 	}
@@ -538,7 +441,7 @@ func TestMergingFastPathMissingRequiredChecksPrecedeUnknownMergeability(t *testi
 		BranchName:     "detent/merge-fast-path-propagating-checks",
 		State:          "OPEN",
 		MergeableState: "unknown",
-		CIStatus:       "success",
+		CIStatus:       "pending",
 		HeadSHA:        "head-propagating-required-checks",
 		RequiredCheckFailures: []connector.PullRequestCheck{
 			{Name: "Test", Status: "missing", Conclusion: "missing"},
@@ -548,11 +451,8 @@ func TestMergingFastPathMissingRequiredChecksPrecedeUnknownMergeability(t *testi
 	issue.Identifier = "digitaldrywood/detent#864"
 	issue.PRRepository = "digitaldrywood/detent"
 
-	staggerSeconds := 0
 	tracker, state := completeMergeFastPathTestRun(t, issue, now, 1, gate.Config{
-		Kind:                         gate.KindCommand,
-		CITriggerLabel:               "ci:ready",
-		CITriggerLabelStaggerSeconds: &staggerSeconds,
+		Kind: gate.KindCommand,
 	})
 
 	if len(tracker.merges) != 0 {
@@ -574,159 +474,6 @@ func TestMergingFastPathMissingRequiredChecksPrecedeUnknownMergeability(t *testi
 	if strings.Contains(retry.Error, "mergeability") {
 		t.Fatalf("Retry[%q].Error = %q, want required-check handling to take precedence", issue.ID, retry.Error)
 	}
-}
-
-func TestMergingFastPathMainAdvanceRetriggersMissingCurrentHeadChecks(t *testing.T) {
-	t.Parallel()
-
-	now := time.Date(2026, 7, 15, 13, 25, 0, 0, time.UTC)
-	staggerSeconds := 15
-	cfg := normalizeConfig(Config{
-		MaxConcurrentAgents:    1,
-		FailureRetryBaseDelay:  time.Minute,
-		MaxRetryBackoff:        time.Hour,
-		ContinuationRetryDelay: 5 * time.Second,
-		MergeFastPathEnabled:   true,
-		ActiveStates:           []string{"Todo", "In Progress", "Rework", "Merging"},
-		ObservedStates:         []string{"Merging"},
-		TerminalStates:         []string{"Done", "Cancelled"},
-		AutoPromote: AutoPromoteConfig{Gate: gate.Config{
-			Kind:                         gate.KindCommand,
-			RequiredStatusChecks:         []string{"Test", "Checks"},
-			CITriggerLabel:               "ci:ready",
-			CITriggerLabelStaggerSeconds: &staggerSeconds,
-		}},
-	})
-	issue := autoPromoteTickIssue("issue-sibling-blocked-after-main-advance", []string{"bug"}, &connector.PullRequest{
-		Number:         866,
-		URL:            "https://github.test/digitaldrywood/detent/pull/866",
-		BranchName:     "detent/sibling-blocked-after-main-advance",
-		State:          "OPEN",
-		MergeableState: "blocked",
-		CIStatus:       "pending",
-		HeadSHA:        "head-after-main-advance",
-		BaseSHA:        "advanced-main",
-		RequiredCheckFailures: []connector.PullRequestCheck{
-			{Name: "Test", Status: "missing", Conclusion: "missing"},
-			{Name: "Checks", Status: "missing", Conclusion: "missing"},
-		},
-	})
-	issue.State = "Merging"
-	issue.Identifier = "digitaldrywood/detent#866"
-	issue.PRRepository = "digitaldrywood/detent"
-
-	relabelStarted := make(chan autoPromoteTickRelabel, 2)
-	relabelRelease := make(chan struct{}, 1)
-	t.Cleanup(func() {
-		select {
-		case relabelRelease <- struct{}{}:
-		default:
-		}
-	})
-	tracker := &autoPromoteTickMergeConnector{
-		autoPromoteTickConnector: &autoPromoteTickConnector{stateIssues: []connector.Issue{issue}},
-		relabelStarted:           relabelStarted,
-		relabelRelease:           relabelRelease,
-	}
-	var logs mergeFastPathLockedBuffer
-	orch := &Orchestrator{
-		cfg:       cfg,
-		connector: tracker,
-		logger:    slog.New(slog.NewTextHandler(&logs, nil)),
-	}
-	state := newState(cfg)
-	state.Running[issue.ID] = Running{
-		Issue:      cloneIssue(issue),
-		Attempt:    1,
-		StartedAt:  now.Add(-time.Minute),
-		WorkerHost: "worker-a",
-		Mode:       runpkg.RunModeMerge,
-	}
-	state.Claimed[issue.ID] = Claimed{Issue: cloneIssue(issue), ClaimedAt: now.Add(-time.Minute)}
-
-	orch.handleRunResult(context.Background(), &state, runpkg.Completion{
-		IssueID:     issue.ID,
-		CompletedAt: now,
-		Request:     runpkg.RunRequest{Mode: runpkg.RunModeMerge},
-		Result: runpkg.RunResult{
-			FinalState: runpkg.FinalStateCompleted,
-			Output:     runpkg.RunOutputMergeFastPathClean,
-		},
-	})
-
-	want := autoPromoteTickRelabel{
-		repository: "digitaldrywood/detent",
-		number:     866,
-		label:      "ci:ready",
-		stagger:    15 * time.Second,
-	}
-	select {
-	case got := <-relabelStarted:
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("relabel = %#v, want %#v", got, want)
-		}
-	case <-t.Context().Done():
-		t.Fatal("timed out waiting for trigger-label relabel to start")
-	}
-	if !strings.Contains(logs.String(), "ci_trigger_label_scheduled") {
-		t.Fatalf("logs = %q, want scheduled relabel decision", logs.String())
-	}
-	if _, ok := state.Retry[issue.ID]; !ok {
-		t.Fatalf("Retry[%q] missing while retriggered checks propagate", issue.ID)
-	}
-	if !orch.scheduleCITriggerLabel(context.Background(), issue, []string{"Test", "Checks"}, 2, false, false) {
-		t.Fatal("second scheduleCITriggerLabel() = false, want pending relabel")
-	}
-	if !strings.Contains(logs.String(), "reapply_pending_for_head") {
-		t.Fatalf("logs = %q, want same-head pending decision", logs.String())
-	}
-	select {
-	case got := <-relabelStarted:
-		t.Fatalf("unexpected duplicate relabel while first is pending: %#v", got)
-	default:
-	}
-	relabelRelease <- struct{}{}
-	deadline := time.NewTimer(time.Second)
-	defer deadline.Stop()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for !strings.Contains(logs.String(), "ci_trigger_label_reapplied") {
-		select {
-		case <-deadline.C:
-			t.Fatalf("logs = %q, want applied relabel decision", logs.String())
-		case <-ticker.C:
-		}
-	}
-	if orch.scheduleCITriggerLabel(context.Background(), issue, []string{"Test", "Checks"}, 2, false, false) {
-		t.Fatal("third scheduleCITriggerLabel() = true, want same-head skip")
-	}
-	if !strings.Contains(logs.String(), "ci_trigger_label_skipped") || !strings.Contains(logs.String(), "already_reapplied_for_head") {
-		t.Fatalf("logs = %q, want same-head skipped decision", logs.String())
-	}
-	select {
-	case got := <-relabelStarted:
-		t.Fatalf("unexpected duplicate relabel after first completed: %#v", got)
-	default:
-	}
-}
-
-type mergeFastPathLockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *mergeFastPathLockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return b.buf.Write(p)
-}
-
-func (b *mergeFastPathLockedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return b.buf.String()
 }
 
 func TestMergingFastPathHydrationUnavailableDefers(t *testing.T) {
@@ -1053,6 +800,7 @@ func TestMergeWorkerCurrentHeadCIRetryBound(t *testing.T) {
 				MergeableState:        tt.mergeable,
 				CIStatus:              tt.ciStatus,
 				HeadSHA:               "29869e149edf099f34e92136199c5ee45056fddf",
+				BaseRef:               "main",
 				RunningChecks:         append([]string(nil), tt.runningChecks...),
 				RequiredCheckFailures: append([]connector.PullRequestCheck(nil), tt.failures...),
 			})

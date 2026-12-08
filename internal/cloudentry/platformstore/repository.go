@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"io/fs"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
@@ -32,6 +33,7 @@ type Config struct {
 	SigningKey ed25519.PrivateKey
 	Keys       *hubsecrets.Keyring
 	Now        func() time.Time
+	Migrations fs.FS
 }
 
 type PoolConfig struct {
@@ -82,6 +84,16 @@ func New(ctx context.Context, pool *pgxpool.Pool, config Config) (*Repository, e
 	}
 	if !allowed {
 		return nil, ErrPlatformRole
+	}
+	migrations := config.Migrations
+	if migrations == nil {
+		migrations, err = postgres.MigrationFiles()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := postgres.ValidateSchema(ctx, pool, migrations); err != nil {
+		return nil, err
 	}
 	if config.Now == nil {
 		config.Now = time.Now

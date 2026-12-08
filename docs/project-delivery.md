@@ -38,7 +38,7 @@ After the agent finishes, the runner publishes an immutable Change version and r
 | Security audit | `gate.security_audit.enabled` (default `true`) | A review of the exact base and head; confirmed P1/P2 findings return the work. |
 | Human review | `review.human` (default `false`) | When true, the Change waits in `Human Review` for a person to approve or request changes. |
 
-A `rework` verdict returns the issue to the project's rework lane on the same source. Missing review evidence defers completion and retries with backoff; it never moves the issue to `Blocked`. See [native review](native-review.md) and the [per-change security audit](config.md#per-change-security-audit).
+A `rework` verdict returns the issue to the project's rework lane on the same source. Missing review evidence defers completion and retries with backoff; it never moves the issue to `Blocked`. See [native review](native-review.md), [cross-model work and review](cross-model-review.md) (for assigning separate work and review backends/models and enabling in-session `request_review`), and the [per-change security audit](config.md#per-change-security-audit).
 
 ## Landing
 

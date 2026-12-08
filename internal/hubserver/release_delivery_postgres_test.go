@@ -76,7 +76,7 @@ func newReleaseTenantFixtureFor(t *testing.T, repo tenantstore.Repository, f hos
 	response := f.request(t, owner, http.MethodPost, f.base+"/work-items/"+string(fixture.source.WorkItemID)+"/changes", tracker.CreateChange{Mutation: tracker.Mutation{IdempotencyKey: "source-change"}, Title: "Example source change"})
 	requireNativeStatus(t, response, http.StatusOK)
 	decodeHubResponse(t, response, &fixture.change)
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	now := f.service.config.Clock().UTC()
 	if err := repo.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
 		hash := apikey.HashToken("example-release-runner")
@@ -184,7 +184,7 @@ func TestReleaseAssociationPostgres(t *testing.T) {
 			}
 			approve := func(descriptor policy.Descriptor) {
 				t.Helper()
-				row, err := eventstore.NewContent(service.runDetailStore()).PrepareProjectPolicy(t.Context(), "org_security", descriptor)
+				row, err := eventstore.NewContent(service.RunDetailStore()).PrepareProjectPolicy(t.Context(), "org_security", descriptor)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -368,7 +368,7 @@ func seedReleaseTenantAudit(t *testing.T, f *releaseTenantFixture) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	row, err := eventstore.NewContent(f.f.service.runDetailStore()).PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: tracker.OrganizationID(f.f.service.config.Hosted.OrganizationID), ChangeID: f.change.ID, Kind: "review"}, raw)
+	row, err := eventstore.NewContent(f.f.service.RunDetailStore()).PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: tracker.OrganizationID(f.f.service.config.Hosted.OrganizationID), ChangeID: f.change.ID, Kind: "review"}, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +391,7 @@ func writeReleaseAdmissionIssue(t *testing.T, f *releaseTenantFixture, issue tra
 	issue.Revision++
 	issue.UpdatedAt = f.f.service.config.Clock()
 	issue.LastActivityAt = issue.UpdatedAt
-	fields, err := f.f.service.prepareWorkItemFields(t.Context(), "org_security", hubrecords.WorkItemRecordPlan{Issue: issue})
+	fields, err := f.f.service.PrepareWorkItemFields(t.Context(), "org_security", hubrecords.WorkItemRecordPlan{Issue: issue})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +399,7 @@ func writeReleaseAdmissionIssue(t *testing.T, f *releaseTenantFixture, issue tra
 	if err != nil {
 		t.Fatal(err)
 	}
-	content := eventstore.NewContent(f.f.service.runDetailStore())
+	content := eventstore.NewContent(f.f.service.RunDetailStore())
 	version, err := content.PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: "org_security", ProjectID: f.f.project, WorkItemID: issue.WorkItemID, RecordID: string(issue.WorkItemID), Revision: int64(issue.Revision)}, raw)
 	if err != nil {
 		t.Fatal(err)

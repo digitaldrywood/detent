@@ -52,7 +52,7 @@ func (s *Service) healthMaintainer() *healthsignals.Maintainer {
 	return healthsignals.NewMaintainer(healthsignals.MaintenanceDeps{
 		EvaluationDeps: healthsignals.EvaluationDeps{
 			Health:             health,
-			Details:            s.runDetailStore,
+			Details:            s.RunDetailStore,
 			SlackWebhookSecret: slackWebhookSecret,
 		},
 		TenantRepository:       s.config.TenantRepository,
@@ -69,7 +69,7 @@ func (s *Service) healthMaintainer() *healthsignals.Maintainer {
 			}
 			return healthResidenceTimeline(buildAnalyticsResidenceTimeline(analyticsResidenceIssue{Id: issue.ID, Created: issue.Created, Initial: issue.Initial, Partial: issue.Partial, Events: events}, states, now))
 		},
-		HydrateWorkItemRecord:   s.hydrateWorkItemRecord,
+		HydrateWorkItemRecord:   s.HydrateWorkItemRecord,
 		ReadNativeClaimPlanRows: s.readNativeClaimPlanRows,
 		EvaluateIssueContractWait: func(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.NativeClaimPlan, item corestore.WorkItem, now time.Time) (bool, string, error) {
 			plans := []hubrecords.NativeClaimPlan{plan}

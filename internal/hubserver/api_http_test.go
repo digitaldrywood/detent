@@ -72,7 +72,7 @@ func TestDecodeAPIJSONCompatibility(t *testing.T) {
 				t.Fatalf("decode error = %v, want error %t", err, test.wantErr)
 			}
 			if test.field != "" {
-				if err := (&Service{config: Config{Logger: discardLogger()}}).invalidAPIRequest(c, err); err != nil {
+				if err := (&Service{config: Config{Logger: discardLogger()}}).InvalidAPIRequest(c, err); err != nil {
 					t.Fatal(err)
 				}
 				var response hubapi.APIErrorResponse
@@ -125,7 +125,7 @@ func TestAPIRefusals(t *testing.T) {
 			} else {
 				_, err = f.service.createHostedAPIKeyFor(c.Request().Context(), credential, request)
 			}
-			return s.nativeAPIError(c, err)
+			return s.NativeAPIError(c, err)
 		}
 	}
 	budgetRefusal := func(s *Service, c echo.Context) error {
@@ -134,7 +134,7 @@ func TestAPIRefusals(t *testing.T) {
 			return err
 		}
 		if err := request.Policy.Validate(); err != nil {
-			return s.nativeAPIError(c, hubapi.NativePublicInvalid(err.Error()))
+			return s.NativeAPIError(c, hubapi.NativePublicInvalid(err.Error()))
 		}
 		return nil
 	}
@@ -165,7 +165,7 @@ func TestAPIRefusals(t *testing.T) {
 		{"attempt evidence", hubapi.NativeBase + "/attempts/:attempt/evidence", "", "invalid_request", http.StatusUnprocessableEntity, func(s *Service, c echo.Context) error {
 			c.SetParamNames("attempt")
 			c.SetParamValues("attempt_example")
-			return s.nativeAPIError(c, s.checkAttachmentEvidence(c, nil))
+			return s.NativeAPIError(c, s.checkAttachmentEvidence(c, nil))
 		}},
 		{"claim ID", hubapi.NativeBase + "/claims", `{"work_item_id":-1}`, "invalid_request", http.StatusUnprocessableEntity, (*Service).claimNativeIssue},
 		{"claim body limit", hubapi.NativeBase + "/claims", `{"session_id":"` + strings.Repeat("x", hubapi.MaxAPIRequestBodyBytes) + `"}`, "payload_too_large", http.StatusRequestEntityTooLarge, (*Service).claimNativeIssue},

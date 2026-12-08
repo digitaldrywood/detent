@@ -45,6 +45,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
 	"github.com/digitaldrywood/detent/internal/testutil/projectfixture"
 	"github.com/digitaldrywood/detent/internal/toolcache"
@@ -212,7 +213,7 @@ func TestBuildRunnerDependenciesCarriesServiceConnection(t *testing.T) {
 
 	cfg := workflowconfig.Default()
 	cfg.Tracker.Kind = workflowconfig.TrackerHubNative
-	cfg.Workspace.Root = t.TempDir()
+	cfg.Workspace.Root = testenv.TempDir(t)
 	cfg.Workspace.Kind = workspace.KindFilesystem
 	cfg.Hooks.AfterCreate = "printf A > hook-marker"
 	connection := serviceapi.Connection{Address: "100.111.222.33:4100", DispositionToken: "worker-token"}
@@ -1390,7 +1391,7 @@ func TestPublishSnapshotOnceSurfacesPendingConnectorRetry(t *testing.T) {
 func TestPublishSnapshotOnceIsolatesInvalidWorkflowProject(t *testing.T) {
 	t.Parallel()
 
-	const validationError = "create project pyroapex: validate project workflow: schedule_ownership.enabled must be true when scheduled work is configured"
+	const validationError = "create project pyroapex: validate project workflow: tracker.kind is required"
 	now := time.Date(2026, 9, 3, 14, 0, 0, 0, time.UTC)
 	registry := projectpkg.NewRegistry()
 	healthy := startRefreshProject(t, "detent")

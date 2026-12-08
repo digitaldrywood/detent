@@ -48,7 +48,7 @@ func TestHeartbeatAndRegistrationReturnRunnerState(t *testing.T) {
 	f.bindings = append(f.bindings, binding)
 	f.tokens = append(f.tokens, token)
 	now := f.service.config.Clock()
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	versions := make([]eventstore.CollaborationVersion, 0, 6)
 	for i := range 6 {
 		state := "Done"
@@ -164,11 +164,11 @@ func TestHeartbeatAndRegistrationReturnRunnerState(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ref, err := f.service.runDetailStore().StoreDetail(t.Context(), string(organization), raw)
+		ref, err := f.service.RunDetailStore().StoreDetail(t.Context(), string(organization), raw)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := validateNativeDetailReference(t.Context(), f.service.runDetailStore(), organization, ref, raw); err != nil {
+		if err := validateNativeDetailReference(t.Context(), f.service.RunDetailStore(), organization, ref, raw); err != nil {
 			t.Fatal(err)
 		}
 		attempts = append(attempts, leasestore.AttemptEvent{ID: data.AttemptID, Fence: leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}, RunID: data.RunID, Sequence: 1, Status: "interrupted", PayloadObjectKey: ref.Key, PayloadReference: ref, WorkerCleanupRequired: new(nativeRunCleanupRequired(data))})
@@ -620,7 +620,7 @@ func TestHeartbeatClaimSkipsUnknownLegacySource(t *testing.T) {
 	known := f.create(t, "Known dirty repository source")
 	org, project := f.project.OrganizationID, f.project.ID
 	now := f.service.config.Clock().UTC().Truncate(time.Microsecond)
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	unknownRef, err := content.PreparePayload(t.Context(), org, []byte(`{}`))
 	if err != nil {
 		t.Fatal(err)
@@ -862,7 +862,7 @@ func TestReleasedExecutionPollingPaginatesPendingCleanup(t *testing.T) {
 				t.Fatalf("cleanup authority status=%d error=%v", status, err)
 			}
 			scope := hubscope.NativeScope{Organization: org, Project: project, Credential: credential}
-			content := eventstore.NewContent(f.service.runDetailStore())
+			content := eventstore.NewContent(f.service.RunDetailStore())
 			checkpoint, err := content.PreparePayload(t.Context(), org, historyTestJSON(t, checkpointPayload{Checkpoint: nativeTestCheckpoint()}))
 			if err != nil {
 				t.Fatal(err)
@@ -894,7 +894,7 @@ func TestReleasedExecutionPollingPaginatesPendingCleanup(t *testing.T) {
 				t.Fatalf("verified run summaries remain unknown: %d", unknownSummaries)
 			}
 			original := f.service.config.RunDetails
-			observed := &cleanupPollingDetails{DetailStore: f.service.runDetailStore(), checkpoint: checkpoint.Key}
+			observed := &cleanupPollingDetails{DetailStore: f.service.RunDetailStore(), checkpoint: checkpoint.Key}
 			f.service.config.RunDetails = observed
 			t.Cleanup(func() { f.service.config.RunDetails = original })
 			pages := []int{100, 1, 0}
@@ -1012,7 +1012,7 @@ func seedReleasedCleanupAttempts(t *testing.T, f nativeFixture, admin *sql.DB, r
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		t.Fatal(err)
 	}
-	content := eventstore.NewContent(f.service.runDetailStore())
+	content := eventstore.NewContent(f.service.RunDetailStore())
 	fenceValues, payloadKeys := make([]int64, total), make([]string, total)
 	acknowledged := make([]*time.Time, total)
 	attemptWrites := make([]func(tenantstore.Writer) error, total)

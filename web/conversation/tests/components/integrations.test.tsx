@@ -34,7 +34,7 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 it.each([
   { title: "Slack incoming webhook", help: "Post attention findings when they open and resolve.", security: "Detent never shows the webhook again. Replace or disable it here.", component: <SlackSettings /> },
-  { title: "Sprites organization token", help: "Projects inherit this token unless they set an override. Use a dedicated Fly organization and set a spend alert.", security: "Detent never shows the token again; revoke it in Sprites.", component: <SpritesCard projectId="" canManage /> },
+  { title: "Sprites organization token", help: "Projects inherit this token unless they set an override. Paste a Fly organization token from fly.io/dashboard or a 4-part Sprites token.", security: "Detent never shows the token again; revoke it in Sprites.", component: <SpritesCard projectId="" canManage /> },
 ])("makes $title help and security available by keyboard", async ({ title, help, security, component }) => {
   render(component);
   const user = userEvent.setup();
@@ -132,7 +132,7 @@ describe("organization Sprites row", () => {
     expect(api.spritesSecret).toHaveBeenCalledWith("");
     const action = present ? "Replace token" : "Set token";
     expect(screen.queryByLabelText("Sprites organization token")).toBeNull();
-    if (present) expect(screen.getByRole("link", { name: "Manage in Sprites" }).getAttribute("href")).toBe("https://sprites.dev/account");
+    if (present) expect(screen.getByRole("link", { name: "Manage in Fly" }).getAttribute("href")).toBe("https://fly.io/dashboard");
     expect(document.body.innerHTML).not.toContain(savedToken);
     fireEvent.click(screen.getByRole("button", { name: action }));
     const input = screen.getByLabelText("Sprites organization token") as HTMLInputElement;
@@ -184,6 +184,7 @@ it("keeps Integrations organization-only and search destinations anchored to its
   await act(async () => { render(<RouterProvider router={router} />); });
   await screen.findByRole("heading", { name: "Organization notifications" });
   expect(screen.getByRole("heading", { name: "Organization Sprites" })).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Manage Fly Sprites" }).getAttribute("href")).toBe("/settings/runners#settings-sprites");
   expect(screen.queryByRole("combobox")).toBeNull();
   expect(screen.queryByText("Example project")).toBeNull();
   expect(screen.queryByText("Sprites project override")).toBeNull();

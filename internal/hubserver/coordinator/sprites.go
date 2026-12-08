@@ -27,7 +27,7 @@ func SpriteTools() []runner.AgentTool {
 		Tool("get_sprite_pool", "Read this organization's Sprites token metadata, pool bounds, bootstrap state, runner_setup_declared (null means unknown) and runner connection/provider readiness. Enrollment alone is not readiness.", empty),
 		Tool("promote_sprites_token", "Preview making the first existing project Sprites token the organization default. Preserves every project override. Organization owner/admin only; requires explicit user approval. No token values are accepted or returned.", empty),
 		Tool("set_sprites_token", "Get the secure Sprites connector link for setting or replacing this organization's write-only Sprites token. The user enters the token there, never in chat or tool arguments.", empty),
-		Tool("set_sprite_pool", "Preview Full access (native-trusted) pool settings, floor/ceiling and optional customer bootstrap steps. Sprite pools cannot select Sandbox. Preserve existing bootstrap, isolation tier and share_idle_capacity when omitted. Only set share_idle_capacity true when the user explicitly authorizes spending idle project Sprite capacity on other granted projects. Never include credentials in bootstrap; use customer-owned login/setup. Requires current owner/admin authority; the client controls confirmation; saving starts the existing pool lifecycle.", `{"type":"object","required":["min_runners","max_runners"],"properties":{"min_runners":{"type":"integer","minimum":0},"max_runners":{"type":"integer","minimum":0},"idle_seconds":{"type":"integer","minimum":30,"maximum":86400},"bootstrap":{"type":"string","maxLength":12000},"isolation_tier":{"type":"string","enum":["native-trusted"]},"share_idle_capacity":{"type":"boolean"}},"additionalProperties":false}`),
+		Tool("set_sprite_pool", "Preview Full access (native-trusted) pool settings, floor/ceiling and optional customer bootstrap steps or template Sprite checkpoint forking. Sprite pools cannot select Sandbox. Preserve existing bootstrap, isolation tier, share_idle_capacity, template_sprite and source_checkpoint_id when omitted. Only set share_idle_capacity true when the user explicitly authorizes spending idle project Sprite capacity on other granted projects. Never include credentials in bootstrap; use customer-owned login/setup. Requires current owner/admin authority; the client controls confirmation; saving starts the existing pool lifecycle.", `{"type":"object","required":["min_runners","max_runners"],"properties":{"min_runners":{"type":"integer","minimum":0},"max_runners":{"type":"integer","minimum":0},"idle_seconds":{"type":"integer","minimum":30,"maximum":86400},"bootstrap":{"type":"string","maxLength":12000},"isolation_tier":{"type":"string","enum":["native-trusted"]},"share_idle_capacity":{"type":"boolean"},"template_sprite":{"type":"string","maxLength":63},"source_checkpoint_id":{"type":"string","maxLength":128}},"additionalProperties":false}`),
 		Tool("scale_up_sprite_pool", "Preview a scale-up or retry through the existing pool lifecycle, within the saved floor and ceiling. Set a floor of one for the first runner on an empty organization. Requires current owner/admin authority; the client controls confirmation.", empty),
 		Tool("get_sprite_bootstrap_log", "Read the last Sprite bootstrap progress log tail, including failed/deleted members, and retry guidance. Logs contain known progress only.", empty),
 	}
@@ -42,12 +42,14 @@ func SpriteMutation(name string) bool {
 }
 
 type SpriteArguments struct {
-	ShareIdleCapacity *bool   `json:"share_idle_capacity,omitempty"`
-	IsolationTier     *string `json:"isolation_tier,omitempty"`
-	MinRunners        *int    `json:"min_runners,omitempty"`
-	MaxRunners        *int    `json:"max_runners,omitempty"`
-	IdleSeconds       *int    `json:"idle_seconds,omitempty"`
-	Bootstrap         *string `json:"bootstrap,omitempty"`
+	ShareIdleCapacity  *bool   `json:"share_idle_capacity,omitempty"`
+	IsolationTier      *string `json:"isolation_tier,omitempty"`
+	MinRunners         *int    `json:"min_runners,omitempty"`
+	MaxRunners         *int    `json:"max_runners,omitempty"`
+	IdleSeconds        *int    `json:"idle_seconds,omitempty"`
+	Bootstrap          *string `json:"bootstrap,omitempty"`
+	TemplateSprite     *string `json:"template_sprite,omitempty"`
+	SourceCheckpointID *string `json:"source_checkpoint_id,omitempty"`
 }
 
 type SpriteChange struct {
@@ -74,6 +76,15 @@ func (args SpriteArguments) apply(settings *sprites.PoolSettings) {
 	if args.Bootstrap != nil {
 		settings.Bootstrap = *args.Bootstrap
 	}
+	if args.TemplateSprite != nil {
+		settings.TemplateSprite = *args.TemplateSprite
+		if *args.TemplateSprite == "" && args.SourceCheckpointID == nil {
+			settings.SourceCheckpointID = ""
+		}
+	}
+	if args.SourceCheckpointID != nil {
+		settings.SourceCheckpointID = *args.SourceCheckpointID
+	}
 }
 
 func DecodeSpriteArguments(name string, raw json.RawMessage) (SpriteArguments, error) {
@@ -99,7 +110,7 @@ func DecodeSpriteArguments(name string, raw json.RawMessage) (SpriteArguments, e
 	if err := validateSpritePoolAccess(args.IsolationTier); err != nil {
 		return args, err
 	}
-	if args.IsolationTier != nil && *args.IsolationTier != isolation.NativeTrusted || args.MinRunners == nil || args.MaxRunners == nil || *args.MinRunners < 0 || *args.MaxRunners < *args.MinRunners || args.IdleSeconds != nil && (*args.IdleSeconds < 30 || *args.IdleSeconds > 86400) || args.Bootstrap != nil && len(*args.Bootstrap) > 12000 {
+	if args.IsolationTier != nil && *args.IsolationTier != isolation.NativeTrusted || args.MinRunners == nil || args.MaxRunners == nil || *args.MinRunners < 0 || *args.MaxRunners < *args.MinRunners || args.IdleSeconds != nil && (*args.IdleSeconds < 30 || *args.IdleSeconds > 86400) || args.Bootstrap != nil && len(*args.Bootstrap) > 12000 || args.TemplateSprite != nil && *args.TemplateSprite != "" && !sprites.ValidSlug(*args.TemplateSprite) || args.SourceCheckpointID != nil && *args.SourceCheckpointID != "" && !sprites.ValidCheckpointID(*args.SourceCheckpointID) {
 		return args, operatortool.ErrInvalidArguments
 	}
 	return args, nil
@@ -165,7 +176,15 @@ func (d SpritePreviewDeps) Preview(ctx context.Context, record conversations.Con
 	if err != nil {
 		return nil, err
 	}
-	action := chat.Action{ConversationID: record.ID, Kind: chat.ActionKind(call.Name), ProjectID: string(record.ProjectID), Title: strings.ReplaceAll(call.Name, "_", " "), Description: fmt.Sprintf("Sprite pool access %s, floor %d, ceiling %d, idle threshold %d seconds (revision %d). Customer setup runs inside new Sprites; Fly usage is billed to your organization. Share idle project capacity: %t.", settings.IsolationTier, settings.MinRunners, settings.MaxRunners, settings.IdleSeconds, settings.Revision, settings.ShareIdleCapacity), Arguments: raw, Material: true}
+	templateSummary := "Provisioning: from scratch."
+	if settings.TemplateSprite != "" {
+		if settings.SourceCheckpointID != "" {
+			templateSummary = fmt.Sprintf("Provisioning: fork template Sprite %s at checkpoint %s.", settings.TemplateSprite, settings.SourceCheckpointID)
+		} else {
+			templateSummary = fmt.Sprintf("Provisioning: fork template Sprite %s at latest checkpoint.", settings.TemplateSprite)
+		}
+	}
+	action := chat.Action{ConversationID: record.ID, Kind: chat.ActionKind(call.Name), ProjectID: string(record.ProjectID), Title: strings.ReplaceAll(call.Name, "_", " "), Description: fmt.Sprintf("Sprite pool access %s, floor %d, ceiling %d, idle threshold %d seconds (revision %d). %s Customer setup runs inside new Sprites; Fly usage is billed to your organization. Share idle project capacity: %t.", settings.IsolationTier, settings.MinRunners, settings.MaxRunners, settings.IdleSeconds, settings.Revision, templateSummary, settings.ShareIdleCapacity), Arguments: raw, Material: true}
 	return d.Submit(ctx, record, call, action)
 }
 
@@ -214,6 +233,7 @@ func (s SpriteCommandDeps) Execute(ctx context.Context, action chat.Action) (cha
 	if err := validateSpritePoolAccess(change.Input.IsolationTier); err != nil {
 		return chat.ActionExecution{}, ActionError(err)
 	}
+	dispatched := false
 	if string(action.Kind) == "set_sprite_pool" {
 		err = s.Update(ctx, scope, tracker.MutationForContext(ctx, action.RequestID), change, func(settings sprites.PoolSettings) (sprites.PoolSettings, *string, error) {
 			change.Input.apply(&settings)
@@ -223,6 +243,15 @@ func (s SpriteCommandDeps) Execute(ctx context.Context, action chat.Action) (cha
 			}
 			return settings, change.Input.IsolationTier, nil
 		})
+	} else if s.ScaleUp != nil {
+		err = s.ScaleUp(ctx, scope, tracker.MutationForContext(ctx, action.RequestID), change, func(settings sprites.PoolSettings) error {
+			change.Input.apply(&settings)
+			if string(action.Kind) == "scale_up_sprite_pool" && (settings.Revision == 0 || settings.MaxRunners == 0) {
+				return operatortool.ErrInvalidArguments
+			}
+			return s.Validate(ctx, scope, settings)
+		})
+		dispatched = err == nil
 	} else {
 		var view SpritePool
 		view, err = s.ReadPool(ctx, scope)
@@ -247,7 +276,9 @@ func (s SpriteCommandDeps) Execute(ctx context.Context, action chat.Action) (cha
 	if err != nil {
 		return chat.ActionExecution{}, ActionError(err)
 	}
-	s.StartPool(ctx, scope)
+	if !dispatched {
+		s.StartPool(ctx, scope)
+	}
 	return chat.ActionExecution{Message: "Sprite pool lifecycle requested. Read get_sprite_pool and get_sprite_bootstrap_log to watch progress. A connected runner still needs customer provider sign-in, Git access, checkout and approved project policy before it can push work."}, nil
 }
 

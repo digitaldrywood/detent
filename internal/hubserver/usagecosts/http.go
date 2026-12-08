@@ -37,7 +37,41 @@ func RegisterRoutes(e *echo.Group, deps HTTPDeps) {
 	const base = "/api/v2/organizations/:organization/projects/:project"
 	e.GET(base+"/usage/monthly", h.project, deps.Native(hubauth.Worker, hubauth.Operator, hubauth.Admin))
 	e.GET("/api/v2/organizations/:organization/usage/monthly", h.organization, deps.InstanceAdmin)
+	e.GET(base+"/usage/sprites", h.projectSpriteSpend, deps.Native(hubauth.Worker, hubauth.Operator, hubauth.Admin))
+	e.GET("/api/v2/organizations/:organization/usage/sprites", h.organizationSpriteSpend, deps.InstanceAdmin)
 	e.POST(base+"/usage/sprites", h.ingest, deps.Native(hubauth.Operator, hubauth.Admin))
+}
+
+func (h *HTTP) projectSpriteSpend(c echo.Context) error {
+	scope := h.deps.Scope(c, false)
+	now := h.deps.Service.deps.Now()
+	report, err := h.deps.Reports.SpriteSpend(c.Request().Context(), string(scope.Organization), "project", string(scope.Project), c.QueryParam("window"), []string{string(scope.Project)}, now)
+	if err != nil {
+		return h.deps.Error(c, err)
+	}
+	return c.JSON(http.StatusOK, report)
+}
+
+func (h *HTTP) organizationSpriteSpend(c echo.Context) error {
+	ctx := c.Request().Context()
+	organization := c.Param("organization")
+	if h.deps.HostedOrganization != "" && organization != h.deps.HostedOrganization {
+		return h.deps.Error(c, hubapi.NotFound())
+	}
+	err := h.deps.AccessRead(ctx, tracker.OrganizationID(organization), func(r tenantstore.Reader) error { _, err := r.AccessOrganization(ctx); return err })
+	if errors.Is(err, corestore.ErrNotFound) {
+		return h.deps.Error(c, hubapi.NotFound())
+	}
+	if err != nil {
+		return h.deps.Error(c, err)
+	}
+	now := h.deps.Service.deps.Now()
+	report, err := h.deps.Reports.SpriteSpend(ctx, organization, "organization", "", c.QueryParam("window"), nil, now)
+	if err != nil {
+		return h.deps.Error(c, err)
+	}
+	c.Response().Header().Set("Cache-Control", "no-store")
+	return c.JSON(http.StatusOK, report)
 }
 
 func (h *HTTP) project(c echo.Context) error {

@@ -141,7 +141,7 @@ func TestRunnerCapabilitiesOrganizationHintScopesTenantAuthentication(t *testing
 			return err
 		}
 		scope := hubscope.NativeScope{Organization: first.ID, Credential: personal}
-		if err := service.authorizeAccessScope(t.Context(), w, scope, true); !errors.Is(err, accessstore.ErrDenied) {
+		if err := service.AuthorizeAccessScope(t.Context(), w, scope, true); !errors.Is(err, accessstore.ErrDenied) {
 			t.Fatalf("revoked membership authorized inside writer: %v", err)
 		}
 		return nil
@@ -1231,7 +1231,7 @@ func TestRunnerTenantUsageUsesBillingReceiptsAndPreservesExemptions(t *testing.T
 	}
 	apply := func(ctx context.Context, id string, completion, heartbeat bool) error {
 		return repository.WriteTenant(ctx, organization.ID, corestore.Serving, func(w tenantstore.Writer) error {
-			return service.applyRunnerTenantUsage(ctx, w, clock.Now(), id, completion, heartbeat)
+			return service.ApplyRunnerTenantUsage(ctx, w, clock.Now(), id, completion, heartbeat)
 		})
 	}
 	if err := apply(t.Context(), "mutation_one", false, false); err != nil {

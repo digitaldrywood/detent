@@ -39,11 +39,11 @@ func (s *Service) getNativeSourceRecovery(c echo.Context) error {
 	scope := hubscope.NativeRequestScope(c)
 	view, err := s.readNativeSourceRecoveryTenant(ctx, scope, c.Param("item"))
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	view.Destinations, view.DestinationsNext, err = s.nativeSourceRecoveryDestinationsTenant(ctx, scope, c.QueryParam("destinations_after"))
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, view)
 }
@@ -65,7 +65,7 @@ func (s *Service) readNativeSourceRecoveryTenant(ctx context.Context, scope hubs
 	}
 	var snapshot nativeSourceRecoverySnapshot
 	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		project, err := r.Project(ctx, scope.Project)
@@ -200,7 +200,7 @@ func (s *Service) readNativeSourceRecoveryTenant(ctx context.Context, scope hubs
 	if len(supplied) != 0 {
 		issue = supplied[0]
 	} else {
-		issue, err = s.hydrateCanonicalWorkItemRecord(ctx, snapshot.item, snapshot.itemVersion)
+		issue, err = s.HydrateCanonicalWorkItemRecord(ctx, snapshot.item, snapshot.itemVersion)
 		if err != nil {
 			return sourceRecoveryView{}, err
 		}
@@ -238,7 +238,7 @@ func (s *Service) readNativeSourceRecoveryTenant(ctx context.Context, scope hubs
 		if view.AttemptID == "" {
 			view.AttemptID = row.AttemptID
 		}
-		view.Available, err = claimsource.VersionStored(ctx, s.runDetailStore(), scope.Organization, row)
+		view.Available, err = claimsource.VersionStored(ctx, s.RunDetailStore(), scope.Organization, row)
 		if err != nil {
 			return view, err
 		}
@@ -302,7 +302,7 @@ func (s *Service) nativeSourceRecoveryDestinationsTenant(ctx context.Context, sc
 	if len(after) > 256 {
 		return nil, "", hubapi.NativePublicInvalid("Destination cursor exceeds 256 bytes")
 	}
-	approval, err := s.readTenantProjectPolicy(ctx, scope.Organization, scope.Project)
+	approval, err := s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
 	if err != nil {
 		return nil, "", err
 	}
@@ -313,7 +313,7 @@ func (s *Service) nativeSourceRecoveryDestinationsTenant(ctx context.Context, sc
 	destinations := []sourceRecoveryRunner{}
 	var next string
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, reader, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, reader, scope, false); err != nil {
 			return err
 		}
 		candidates, ok := reader.(runnerstore.SourceRecoveryReader)
@@ -357,11 +357,11 @@ func (s *Service) nativeSourceRecoveryDestinationsTenant(ctx context.Context, sc
 func (s *Service) transferNativeSource(c echo.Context) error {
 	var request sourceTransferRequest
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	result, err := s.transferNativeSourceCommand(c.Request().Context(), hubscope.NativeRequestScope(c), c.Param("item"), request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.Blob(http.StatusOK, "application/json", result)
 }
@@ -397,7 +397,7 @@ func (s *Service) selectNativeSourceTransferTenant(ctx context.Context, scope hu
 	if strings.TrimSpace(request.IdempotencyKey) == "" || len(request.IdempotencyKey) > 128 {
 		return sourceRecoveryView{}, hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes is required")
 	}
-	if err := s.recheckProjectRecordMutation(ctx, scope); err != nil {
+	if err := s.RecheckProjectRecordMutation(ctx, scope); err != nil {
 		return sourceRecoveryView{}, err
 	}
 	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error { return s.authorizeSourceTransferTenant(ctx, r, scope) }); err != nil {
@@ -420,7 +420,7 @@ func (s *Service) selectNativeSourceTransferTenant(ctx context.Context, scope hu
 		if !view.Available {
 			return view, sourceRecoveryRefusal(view.Reason)
 		}
-		approval, err := s.readTenantProjectPolicy(ctx, scope.Organization, scope.Project)
+		approval, err := s.ReadTenantProjectPolicy(ctx, scope.Organization, scope.Project)
 		if err != nil {
 			return view, err
 		}

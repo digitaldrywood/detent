@@ -26,17 +26,43 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+type commentPageOptions struct {
+	maxBytes        int
+	initialBytes    int
+	authorize       func(context.Context, tenantstore.Reader) error
+	oversized       func(size int) error
+	stopOnOversized bool
+}
+
+func defaultCommentPageOptions() commentPageOptions {
+	return commentPageOptions{
+		maxBytes:        operatortool.MaxResultBytes,
+		initialBytes:    8192,
+		stopOnOversized: true,
+		oversized: func(int) error {
+			return hubapi.NativePublicInvalid("A single comment exceeds the page budget; use " + operatortool.WorkBulkExport + " (with the current cursor if paging) to read the full comment")
+		},
+	}
+}
+
 func (s *Service) readCommentRecords(ctx context.Context, scope hubscope.NativeScope, item string, params url.Values) (tracker.Page[tracker.NativeComment], error) {
+	page, _, _, err := s.readCommentRecordsPage(ctx, scope, item, params, defaultCommentPageOptions())
+	return page, err
+}
+
+func (s *Service) readCommentRecordsPage(ctx context.Context, scope hubscope.NativeScope, item string, params url.Values, opts commentPageOptions) (tracker.Page[tracker.NativeComment], int, string, error) {
 	var page tracker.Page[tracker.NativeComment]
+	var size int
+	var step string
 	err := s.readWorkItemPageSnapshot(ctx, scope, func(ctx context.Context) error {
 		var err error
-		page, err = s.readCommentPageModel(ctx, scope, item, params)
+		page, size, step, err = s.readCommentPageModelWithOptions(ctx, scope, item, params, opts)
 		return err
 	})
 	if pageModelPending(err) {
-		return s.readCommentSourceRecords(ctx, scope, item, params)
+		return s.readCommentSourceRecordsWithOptions(ctx, scope, item, params, opts)
 	}
-	return page, err
+	return page, size, step, err
 }
 
 func (s *Service) readWorkItemPageSnapshot(ctx context.Context, scope hubscope.NativeScope, run func(context.Context) error) error {
@@ -47,20 +73,27 @@ func (s *Service) readWorkItemPageSnapshot(ctx context.Context, scope hubscope.N
 }
 
 func (s *Service) readCommentPageModel(ctx context.Context, scope hubscope.NativeScope, item string, params url.Values) (tracker.Page[tracker.NativeComment], error) {
+	page, _, _, err := s.readCommentPageModelWithOptions(ctx, scope, item, params, defaultCommentPageOptions())
+	return page, err
+}
+
+func (s *Service) readCommentPageModelWithOptions(ctx context.Context, scope hubscope.NativeScope, item string, params url.Values, opts commentPageOptions) (tracker.Page[tracker.NativeComment], int, string, error) {
 	page := tracker.Page[tracker.NativeComment]{Items: []tracker.NativeComment{}}
 	if err := hubapi.ValidateNativeQuery(params, "direction"); err != nil {
-		return page, err
+		return page, opts.initialBytes, "read comments", err
 	}
 	path := "/api/v2/organizations/" + url.PathEscape(string(scope.Organization)) + "/projects/" + url.PathEscape(string(scope.Project)) + "/work-items/" + url.PathEscape(item) + "/comments"
 	limit, cursor, key, err := s.readNativePage(ctx, scope, path, params)
 	if err != nil {
-		return page, err
+		return page, opts.initialBytes, "read comment cursor", err
 	}
-	if err := s.authorizeCommentWorkItem(ctx, scope, item); err != nil {
-		return page, err
+	if opts.authorize == nil {
+		if err := s.authorizeCommentWorkItem(ctx, scope, item); err != nil {
+			return page, opts.initialBytes, "authorize item", err
+		}
 	}
 	if _, _, err := nativePageOrder(params, "sequence", cursor.After); err != nil {
-		return page, err
+		return page, opts.initialBytes, "read comments", err
 	}
 	newest := params.Get("direction") == "newest"
 	after := int64(0)
@@ -70,12 +103,19 @@ func (s *Service) readCommentPageModel(ctx context.Context, scope hubscope.Nativ
 	if cursor.After != "" {
 		after, err = strconv.ParseInt(cursor.After, 10, 64)
 		if err != nil || after < 0 {
-			return page, hubapi.NativePublicInvalid("Cursor is invalid")
+			return page, opts.initialBytes, "read comment cursor", hubapi.NativePublicInvalid("Cursor is invalid")
 		}
 	}
 
 	var records []viewstore.CommentPageRecord
+	dbStep := "read comments"
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if opts.authorize != nil {
+			if err := opts.authorize(ctx, r); err != nil {
+				dbStep = "authorize item"
+				return err
+			}
+		}
 		reader, ok := r.(viewstore.WorkItemPageReader)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -85,32 +125,39 @@ func (s *Service) readCommentPageModel(ctx context.Context, scope hubscope.Nativ
 		return err
 	})
 	if err != nil {
-		return page, pageModelError(err)
+		if dbStep == "authorize item" {
+			return page, opts.initialBytes, dbStep, err
+		}
+		return page, opts.initialBytes, dbStep, pageModelError(err)
 	}
 	more := len(records) > limit
 
-	size := 8192
+	size := opts.initialBytes
 	for _, record := range records[:min(limit, len(records))] {
 		comment := record.Value
 		raw, err := json.Marshal(comment)
 		if err != nil {
-			return page, err
+			return page, size, "encode item", err
 		}
-		if size+len(raw)+1 > operatortool.MaxResultBytes {
-			if len(page.Items) == 0 {
-				return page, hubapi.NativePublicInvalid("A single comment exceeds the page budget; use " + operatortool.WorkBulkExport + " to read the full comment")
+		if size+len(raw)+1 > opts.maxBytes {
+			if opts.stopOnOversized && len(page.Items) > 0 {
+				more = true
+				break
 			}
-			more = true
-			break
+			return page, size, "encode item", opts.oversized(size + len(raw) + 1)
 		}
 		size += len(raw) + 1
 		page.Items = append(page.Items, comment)
 		cursor.After = strconv.FormatInt(comment.Sequence, 10)
 	}
 	if more {
+		cursor.WorkItemID = item
 		page.NextCursor, err = encodeNativeCursor(cursor, key)
+		if err != nil {
+			return page, size, "encode comments cursor", err
+		}
 	}
-	return page, err
+	return page, size, "", nil
 }
 
 func (s *Service) authorizeCommentWorkItem(ctx context.Context, scope hubscope.NativeScope, item string) error {
@@ -229,10 +276,10 @@ func (s *Service) readWorkItemPageModel(ctx context.Context, scope hubscope.Nati
 func (s *Service) GetWorkItemReferences(c echo.Context) error {
 	params, err := nativeReadQuery(c)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	if len(params) != 0 {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("References do not accept query parameters"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("References do not accept query parameters"))
 	}
 	scope := hubscope.NativeRequestScope(c)
 	var references []tracker.ExternalReference
@@ -254,26 +301,33 @@ func (s *Service) GetWorkItemReferences(c echo.Context) error {
 		})
 	})
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSON(http.StatusOK, references)
 }
 
 func (s *Service) readCommentSourceRecords(ctx context.Context, scope hubscope.NativeScope, item string, params url.Values) (tracker.Page[tracker.NativeComment], error) {
+	page, _, _, err := s.readCommentSourceRecordsWithOptions(ctx, scope, item, params, defaultCommentPageOptions())
+	return page, err
+}
+
+func (s *Service) readCommentSourceRecordsWithOptions(ctx context.Context, scope hubscope.NativeScope, item string, params url.Values, opts commentPageOptions) (tracker.Page[tracker.NativeComment], int, string, error) {
 	page := tracker.Page[tracker.NativeComment]{Items: []tracker.NativeComment{}}
 	if err := hubapi.ValidateNativeQuery(params, "direction"); err != nil {
-		return page, err
+		return page, opts.initialBytes, "read comments", err
 	}
 	path := "/api/v2/organizations/" + url.PathEscape(string(scope.Organization)) + "/projects/" + url.PathEscape(string(scope.Project)) + "/work-items/" + url.PathEscape(item) + "/comments"
 	limit, cursor, key, err := s.readNativePage(ctx, scope, path, params)
 	if err != nil {
-		return page, err
+		return page, opts.initialBytes, "read comment cursor", err
 	}
-	if err := s.authorizeCommentWorkItem(ctx, scope, item); err != nil {
-		return page, err
+	if opts.authorize == nil {
+		if err := s.authorizeCommentWorkItem(ctx, scope, item); err != nil {
+			return page, opts.initialBytes, "authorize item", err
+		}
 	}
 	if _, _, err := nativePageOrder(params, "sequence", cursor.After); err != nil {
-		return page, err
+		return page, opts.initialBytes, "read comments", err
 	}
 	newest := params.Get("direction") == "newest"
 	after := int64(0)
@@ -283,13 +337,20 @@ func (s *Service) readCommentSourceRecords(ctx context.Context, scope hubscope.N
 	if cursor.After != "" {
 		after, err = strconv.ParseInt(cursor.After, 10, 64)
 		if err != nil || after < 0 {
-			return page, hubapi.NativePublicInvalid("Cursor is invalid")
+			return page, opts.initialBytes, "read comment cursor", hubapi.NativePublicInvalid("Cursor is invalid")
 		}
 	}
 	var rows []corestore.Comment
 	var versions []eventstore.CollaborationVersion
 	more := false
+	dbStep := "read comments"
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if opts.authorize != nil {
+			if err := opts.authorize(ctx, r); err != nil {
+				dbStep = "authorize item"
+				return err
+			}
+		}
 		var err error
 		rows, err = r.SelectComments(ctx, scope.Project, tracker.NativeWorkItemID(item), after, newest, limit)
 		if err != nil {
@@ -303,6 +364,7 @@ func (s *Service) readCommentSourceRecords(ctx context.Context, scope hubscope.N
 			more = len(boundary) > 0
 		}
 
+		dbStep = "read comment versions"
 		batch, ok := r.(eventstore.CollaborationVersionsReader)
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
@@ -329,33 +391,40 @@ func (s *Service) readCommentSourceRecords(ctx context.Context, scope hubscope.N
 		return nil
 	})
 	if err != nil {
-		return page, hubapi.ProjectRecordError(err)
+		if opts.authorize != nil {
+			return page, opts.initialBytes, dbStep, err
+		}
+		return page, opts.initialBytes, dbStep, hubapi.ProjectRecordError(err)
 	}
-	size := 8192
+	size := opts.initialBytes
 	for i, row := range rows[:min(limit, len(rows))] {
 		comment, err := s.hydrateCommentRecord(ctx, row, versions[i])
 		if err != nil {
-			return page, err
+			return page, size, "hydrate comments", err
 		}
 		raw, err := json.Marshal(comment)
 		if err != nil {
-			return page, err
+			return page, size, "encode item", err
 		}
-		if size+len(raw)+1 > operatortool.MaxResultBytes {
-			if len(page.Items) == 0 {
-				return page, hubapi.NativePublicInvalid("A single comment exceeds the page budget; use " + operatortool.WorkBulkExport + " to read the full comment")
+		if size+len(raw)+1 > opts.maxBytes {
+			if opts.stopOnOversized && len(page.Items) > 0 {
+				more = true
+				break
 			}
-			more = true
-			break
+			return page, size, "encode item", opts.oversized(size + len(raw) + 1)
 		}
 		size += len(raw) + 1
 		page.Items = append(page.Items, comment)
 		cursor.After = strconv.FormatInt(row.Sequence, 10)
 	}
 	if more {
+		cursor.WorkItemID = item
 		page.NextCursor, err = encodeNativeCursor(cursor, key)
+		if err != nil {
+			return page, size, "encode comments cursor", err
+		}
 	}
-	return page, err
+	return page, size, "", nil
 }
 
 func pageModelPending(err error) bool {
@@ -393,11 +462,11 @@ func (s *Service) readWorkItemSourcePage(ctx context.Context, scope hubscope.Nat
 	var source eventstore.LinkedSource
 	err := repository.ReadRequest(ctx, scope.Organization, func(ctx context.Context) error {
 		return s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+			if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 				return err
 			}
 			var err error
-			row, version, err = s.readWorkItemRecord(ctx, scope, id)
+			row, version, err = s.ReadWorkItemRecord(ctx, scope, id)
 			if err != nil {
 				return err
 			}
@@ -412,7 +481,7 @@ func (s *Service) readWorkItemSourcePage(ctx context.Context, scope hubscope.Nat
 	if err != nil {
 		return tracker.NativeIssue{}, hubapi.ProjectRecordError(err)
 	}
-	issue, err := s.hydrateCanonicalWorkItemRecord(ctx, row, version)
+	issue, err := s.HydrateCanonicalWorkItemRecord(ctx, row, version)
 	if err != nil {
 		return tracker.NativeIssue{}, err
 	}
@@ -425,7 +494,7 @@ func (s *Service) readWorkItemSourcePage(ctx context.Context, scope hubscope.Nat
 	}
 	err = repository.ReadRequest(ctx, scope.Organization, func(ctx context.Context) error {
 		if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+			if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 				return err
 			}
 			project, err := r.Project(ctx, scope.Project)
@@ -498,7 +567,7 @@ func (s *Service) readWorkItemSourcePage(ctx context.Context, scope hubscope.Nat
 func (s *Service) hydrateWorkItemWorkpad(ctx context.Context, scope hubscope.NativeScope, issue *tracker.NativeIssue) error {
 	var outbound projectstore.GitHubOutbound
 	err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		item, err := r.WorkItem(ctx, scope.Project, issue.WorkItemID)
@@ -527,7 +596,7 @@ func (s *Service) hydrateWorkItemWorkpad(ctx context.Context, scope hubscope.Nat
 	if outbound.ID == 0 {
 		return nil
 	}
-	raw, err := eventstore.NewContent(s.runDetailStore()).Receipt(ctx, outbound.Payload)
+	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, outbound.Payload)
 	if err != nil {
 		return err
 	}
@@ -536,7 +605,7 @@ func (s *Service) hydrateWorkItemWorkpad(ctx context.Context, scope hubscope.Nat
 		return err
 	}
 	if err := s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.authorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		item, err := r.WorkItem(ctx, scope.Project, issue.WorkItemID)

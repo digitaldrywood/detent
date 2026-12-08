@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { subscribeProjectEvents } from "../src/app/work/lib/projectEvents.ts";
+import {
+  projectStreamStatus,
+  subscribeProjectEvents,
+  subscribeProjectStreamStatus,
+} from "../src/app/work/lib/projectEvents.ts";
 import * as disk from "../src/app/work/lib/boardDisk.ts";
 import { clearBoardCache, getBoardRead } from "../src/app/work/lib/boardStore.ts";
 import { LIVE_DELTA_WINDOW_MS } from "../src/app/work/lib/liveBoard.ts";
@@ -440,20 +444,39 @@ it("never rewinds a shared cursor for late subscribers or overlapping snapshots"
 it("resumes visible tabs by checkpoint without blanket invalidation or stale generation delivery", () => {
   let visibility = "visible";
   vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility as DocumentVisibilityState);
+  const client = http();
+  const statusChanges = vi.fn();
+  stops.push(subscribeProjectStreamStatus(client, statusChanges));
   const apply = vi.fn();
   const refresh = vi.fn();
-  const query = subscribeProjectQuery(http(), "p", { topics: ["work_item"], apply, refresh });
+  const query = subscribeProjectQuery(client, "p", { topics: ["work_item"], apply, refresh });
   stops.push(query.close);
   const source = Source.instances[0]!;
+  source.readyState = 1;
+  source.emit("open");
+  expect(projectStreamStatus(client)).toBe("live");
   source.emit("checkpoint", "{}", "9007199254740993");
+  statusChanges.mockClear();
   visibility = "hidden";
   document.dispatchEvent(new Event("visibilitychange"));
   expect(source.close).toHaveBeenCalledOnce();
+  expect(projectStreamStatus(client)).toBe("synchronizing");
+  expect(statusChanges).toHaveBeenCalled();
   visibility = "visible";
   document.dispatchEvent(new Event("visibilitychange"));
-  expect(Source.instances[1]!.url).toContain("since=9007199254740993");
+  const replacement = Source.instances[1]!;
+  expect(replacement.url).toContain("since=9007199254740993");
+  expect(replacement.readyState).toBe(0);
+  expect(projectStreamStatus(client)).toBe("synchronizing");
+  const lateOpen = vi.fn();
+  stops.push(subscribeProjectEvents(client, "p", { open: lateOpen }));
+  expect(lateOpen).not.toHaveBeenCalled();
+  replacement.readyState = 1;
+  replacement.emit("open");
+  expect(projectStreamStatus(client)).toBe("live");
+  expect(lateOpen).toHaveBeenCalledOnce();
   source.emit("work_item", "{}", "9007199254740995");
-  Source.instances[1]!.emit("work_item", "{}", "9007199254740994");
+  replacement.emit("work_item", "{}", "9007199254740994");
   expect(apply).toHaveBeenCalledOnce();
   expect(refresh).not.toHaveBeenCalled();
 });

@@ -3,6 +3,7 @@ package hubfixture
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -72,6 +73,19 @@ func OpenHosted(t *testing.T, cfg Config) *Hosted {
 	if cfg.Hosted == nil {
 		t.Fatal("hubfixture.OpenHosted needs a hosted configuration")
 	}
+	return openHostedOn(t, hubtest.Database(t), t, cfg, "Example organization", "local-organization")
+}
+
+func (h *Hosted) OpenSibling(t *testing.T, cfg Config, name, slug string) *Hosted {
+	t.Helper()
+	return openHostedOn(t, h.Admin, h.owner, cfg, name, slug)
+}
+
+func openHostedOn(t *testing.T, admin *sql.DB, owner *testing.T, cfg Config, orgName, orgSlug string) *Hosted {
+	t.Helper()
+	if cfg.Hosted == nil {
+		t.Fatal("hubfixture.OpenHosted needs a hosted configuration")
+	}
 	var provider *HostedProvider
 	if hostedProvider, ok := cfg.Hosted.Provider.(*HostedProvider); ok {
 		provider = hostedProvider
@@ -83,16 +97,15 @@ func OpenHosted(t *testing.T, cfg Config) *Hosted {
 		cfg.Hosted = &hosted
 	}
 	cfg = defaults(t, cfg)
-	admin := hubtest.Database(t)
 	repository := hubtest.RepositoryOn(t, admin, hubtest.WithClock(cfg.Clock))
 	organization := tracker.OrganizationID(cfg.Hosted.OrganizationID)
 	now := cfg.Clock().UTC().Truncate(time.Microsecond)
 	deployment, generation := cfg.Hosted.Deployment()
 	if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
-		if err := w.CreateAccessOrganization(t.Context(), accessstore.Organization{OrganizationID: organization, Name: "Example organization", Slug: "local-organization", CreatedAt: now}); err != nil {
+		if err := w.CreateAccessOrganization(t.Context(), accessstore.Organization{OrganizationID: organization, Name: orgName, Slug: orgSlug, CreatedAt: now}); err != nil {
 			return err
 		}
-		if err := w.AddAccessOrganizationSlug(t.Context(), "local-organization"); err != nil {
+		if err := w.AddAccessOrganizationSlug(t.Context(), orgSlug); err != nil {
 			return err
 		}
 		if err := w.CreateAccessTenant(t.Context(), accessstore.Tenant{OrganizationID: organization, ProviderID: cfg.Hosted.WorkOSOrganizationID, BootstrapSubject: cfg.Hosted.BootstrapSubject, Deployment: deployment, PublicURL: cfg.Hosted.PublicURL, AllocationGeneration: generation}); err != nil {
@@ -103,7 +116,7 @@ func OpenHosted(t *testing.T, cfg Config) *Hosted {
 		t.Fatal(err)
 	}
 	SeedAdmin(t, repository, organization, string(cfg.InitialAdminToken), now)
-	h := open(t, &Hub{Admin: admin, Primary: organization, owner: t}, cfg, repository)
+	h := open(t, &Hub{Admin: admin, Primary: organization, owner: owner}, cfg, repository)
 	return &Hosted{Hub: h, Provider: provider}
 }
 
@@ -176,6 +189,23 @@ func (h *Hosted) Session(t *testing.T, identity auth.Identity) string {
 	return token
 }
 
+func (h *Hosted) SessionAt(t *testing.T, subject, email, sessionID string, ttl time.Duration) string {
+	t.Helper()
+	now := h.Now()
+	return h.Session(t, auth.Identity{
+		Subject:       subject,
+		Email:         email,
+		EmailVerified: true,
+		Hosted: &auth.HostedIdentity{
+			Subject:        subject,
+			OrganizationID: h.Config.Hosted.WorkOSOrganizationID,
+			SessionID:      sessionID,
+			CreatedAt:      now,
+			ExpiresAt:      now.Add(ttl),
+		},
+	})
+}
+
 func (h *Hosted) User(t *testing.T, name, role, email, grant, supportActor string) HostedUser {
 	t.Helper()
 	identity := h.Identity("user_"+name, email, h.Config.Hosted.WorkOSOrganizationID, supportActor)
@@ -244,7 +274,7 @@ func (h *Hosted) Request(t *testing.T, user HostedUser, method, path string, bod
 		reader = strings.NewReader(string(raw))
 		contentType = "application/json"
 	}
-	request := httptest.NewRequestWithContext(context.Background(), method, path, reader)
+	request := httptest.NewRequestWithContext(t.Context(), method, path, reader)
 	if user.Token != "" {
 		request.AddCookie(&http.Cookie{Name: HostedCookie, Value: user.Token, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		request.Header.Set("X-CSRF-Token", HostedCSRF(user.Token))
@@ -259,7 +289,7 @@ func (h *Hosted) Request(t *testing.T, user HostedUser, method, path string, bod
 
 func (h *Hosted) Page(t *testing.T, user HostedUser, path string) *httptest.ResponseRecorder {
 	t.Helper()
-	request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, nil)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
 	if user.Token != "" {
 		request.AddCookie(&http.Cookie{Name: HostedCookie, Value: user.Token, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 	}

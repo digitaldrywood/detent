@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
@@ -25,9 +26,12 @@ type AgentCapacityStatusProvider interface {
 var ErrCapacityReadUnsupported = errors.New("provider capacity read unsupported")
 
 type CapacityObservation struct {
-	AccountID  string
-	Status     CapacityStatus
-	RateLimits *telemetry.RateLimits
+	AccountID    string
+	AccountLabel string
+	AccountKnown bool
+	Billing      string
+	Status       CapacityStatus
+	RateLimits   *telemetry.RateLimits
 }
 
 type AgentCapacityReader interface {
@@ -47,7 +51,7 @@ func (r *Runner) ReadBackendCapacity(ctx context.Context, scope backendcapacity.
 		return CapacityObservation{}, nil
 	}
 	cfg := runtime.backendConfigs[scope.BackendID]
-	configured := configuredCapacityScope(RouteSelection{BackendID: scope.BackendID}, cfg, agentidentity.Identity{})
+	configured := configuredCapacityScope(agentselect.RouteSelection{BackendID: scope.BackendID}, cfg, agentidentity.Identity{})
 	if !configured.Matches(scope) || !scope.Hosted() {
 		return CapacityObservation{}, nil
 	}
@@ -77,8 +81,7 @@ type CapacityStatusController interface {
 func (r *Runner) CapacityScope(req RunRequest) (backendcapacity.Scope, bool) {
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	role := req.executionRole()
-	routeRole := runtime.effectiveRunRole(role)
-	selection, _, backendConfig, err := runtime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), routeRole)
+	selection, _, backendConfig, err := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
 	if err != nil {
 		return backendcapacity.Scope{}, false
 	}
@@ -96,8 +99,7 @@ func (r *Runner) ClassifyCapacityError(
 	}
 	workflow, runtime, _, _ := r.runtimeSnapshot()
 	role := req.executionRole()
-	routeRole := runtime.effectiveRunRole(role)
-	selection, backend, backendConfig, selectionErr := runtime.selectBackendForRole(req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), routeRole)
+	selection, backend, backendConfig, selectionErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), role)
 	if selectionErr != nil {
 		return nil, false
 	}
@@ -108,7 +110,8 @@ func (r *Runner) ClassifyCapacityError(
 
 func (r *Runner) ValidatorCapacityScope(req ValidatorRequest) (backendcapacity.Scope, bool) {
 	workflow, runtime, _, _ := r.runtimeSnapshot()
-	selection, _, backendConfig, err := runtime.selectBackendForRole(
+	selection, _, backendConfig, err := agentselect.SelectBackendForRole(
+		runtime.backendSet(),
 		req.Issue,
 		runworkspace.SelectorContext(req.SelectorContext, workflow),
 		RoleValidator,
@@ -137,7 +140,7 @@ func (r *Runner) BackendCapacityStatus(
 
 func classifyAgentCapacityError(
 	backend AgentBackend,
-	selection RouteSelection,
+	selection agentselect.RouteSelection,
 	backendConfig config.AgentBackend,
 	identity agentidentity.Identity,
 	err error,
@@ -164,7 +167,7 @@ func classifyAgentCapacityError(
 	return err
 }
 
-func configuredCapacityScope(selection RouteSelection, backend config.AgentBackend, identity agentidentity.Identity) backendcapacity.Scope {
+func configuredCapacityScope(selection agentselect.RouteSelection, backend config.AgentBackend, identity agentidentity.Identity) backendcapacity.Scope {
 	provider := strings.TrimSpace(backend.Provider)
 	if provider == "" && backend.Kind == config.AgentBackendCodex {
 		provider = strings.TrimSpace(backend.CodexOptions().ModelProvider)

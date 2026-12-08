@@ -78,3 +78,111 @@ func TestSpritesTokenValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveFlyOrganizationToken(t *testing.T) {
+	t.Parallel()
+	const mintedSentinel = "example-org/org-id/tok-id/MINTED-SECRET"
+	const rawMacaroon = "fm2_EXAMPLE-MACAROON-SENTINEL"
+
+	for _, tt := range []struct {
+		name        string
+		input       string
+		orgsBody    string
+		mintCode    int
+		mintBody    string
+		listCode    int
+		wantValid   bool
+		wantRevoked bool
+	}{
+		{
+			name:      "FlyV1 prefixed organization token",
+			input:     "FlyV1 " + rawMacaroon,
+			orgsBody:  `{"organizations":[{"slug":"example-org"}]}`,
+			mintCode:  http.StatusCreated,
+			mintBody:  `{"token":"` + mintedSentinel + `"}`,
+			listCode:  http.StatusOK,
+			wantValid: true,
+		},
+		{
+			name:      "bare fm2 organization token",
+			input:     rawMacaroon,
+			orgsBody:  `{"organizations":[{"slug":"example-org"}]}`,
+			mintCode:  http.StatusOK,
+			mintBody:  `{"token":"` + mintedSentinel + `"}`,
+			listCode:  http.StatusOK,
+			wantValid: true,
+		},
+		{
+			name:      "multi-org personal token rejected",
+			input:     "FlyV1 " + rawMacaroon,
+			orgsBody:  `{"organizations":[{"slug":"example-org"},{"slug":"other-org"}]}`,
+			wantValid: false,
+		},
+		{
+			name:      "mint rejected with 402 billing",
+			input:     "FlyV1 " + rawMacaroon,
+			orgsBody:  `{"organizations":[{"slug":"example-org"}]}`,
+			mintCode:  http.StatusPaymentRequired,
+			mintBody:  `{"error":"billing required"}`,
+			wantValid: false,
+		},
+		{
+			name:        "verify failure revokes newly minted token",
+			input:       "FlyV1 " + rawMacaroon,
+			orgsBody:    `{"organizations":[{"slug":"example-org"}]}`,
+			mintCode:    http.StatusCreated,
+			mintBody:    `{"token":"` + mintedSentinel + `"}`,
+			listCode:    http.StatusUnauthorized,
+			wantValid:   false,
+			wantRevoked: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			revoked := false
+			client := &http.Client{Transport: spritesTestTransport(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case req.Method == http.MethodGet && req.URL.String() == "https://api.fly.io/api/v1/organizations?admin=false":
+					if req.Header.Get("Authorization") != "FlyV1 "+rawMacaroon {
+						t.Fatalf("unexpected org auth header")
+					}
+					return spritesTestResponse(tt.orgsBody, http.StatusOK), nil
+				case req.Method == http.MethodPost && req.URL.String() == "https://api.sprites.dev/v1/organizations/example-org/tokens":
+					if req.Header.Get("Authorization") != "FlyV1 "+rawMacaroon {
+						t.Fatalf("unexpected mint auth header")
+					}
+					return spritesTestResponse(tt.mintBody, tt.mintCode), nil
+				case req.Method == http.MethodDelete && req.URL.String() == "https://api.sprites.dev/v1/organizations/example-org/tokens":
+					if req.Header.Get("Authorization") != "FlyV1 "+rawMacaroon {
+						t.Fatalf("unexpected revoke auth header")
+					}
+					revoked = true
+					return spritesTestResponse("", http.StatusNoContent), nil
+				case req.Method == http.MethodGet && req.URL.String() == "https://api.sprites.dev/v1/sprites":
+					if req.Header.Get("Authorization") != "Bearer "+mintedSentinel {
+						t.Fatalf("unexpected verify auth header")
+					}
+					return spritesTestResponse(`{"sprites":[]}`, tt.listCode), nil
+				default:
+					t.Fatalf("unexpected request: %s %s", req.Method, req.URL.String())
+					return nil, nil
+				}
+			})}
+			slug, resolved, rollback, err := ResolveToken(t.Context(), client, []byte(tt.input))
+			if (err == nil) != tt.wantValid {
+				t.Fatalf("ResolveToken() valid=%v err=%v", tt.wantValid, err)
+			}
+			if revoked != tt.wantRevoked {
+				t.Fatalf("revoked=%v, want %v", revoked, tt.wantRevoked)
+			}
+			if tt.wantValid {
+				if slug != "example-org" || string(resolved) != mintedSentinel || rollback == nil {
+					t.Fatalf("ResolveToken() = (%q, %q, rollback=%v), want (example-org, minted, non-nil)", slug, string(resolved), rollback != nil)
+				}
+			}
+			if err != nil && (strings.Contains(err.Error(), rawMacaroon) || strings.Contains(err.Error(), mintedSentinel)) {
+				t.Fatalf("error leaked secret: %v", err)
+			}
+		})
+	}
+}

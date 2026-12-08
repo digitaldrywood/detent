@@ -994,7 +994,7 @@ func TestHubMCPCompatibilityCommands(t *testing.T) {
 			source.Add("collaboration_versions", map[string]any{"project_id": project, "work_item_id": id, "record_id": id, "revision": 1, "encoding": "snapshot", "record_json": string(historyTestJSON(t, issue))})
 			source.Add("collaboration_events", map[string]any{"id": "event_" + string(id), "project_id": project, "work_item_id": id, "sequence": 1, "type": "issue.created", "schema_version": 1, "actor_json": string(historyTestJSON(t, actor)), "data_json": string(historyTestJSON(t, tracker.CollaborationData{Revision: 1})), "event_revision": 1, "recorded_at": stamp})
 		}
-		count, err := coreimport.ImportCoreWorkItems(t.Context(), service.config.TenantRepository.(*postgres.Repository), coreimport.CoreWorkItemImportSource{BundlePath: source.Write(), OrganizationID: organization, ProjectID: project, Objects: service.runDetailStore()})
+		count, err := coreimport.ImportCoreWorkItems(t.Context(), service.config.TenantRepository.(*postgres.Repository), coreimport.CoreWorkItemImportSource{BundlePath: source.Write(), OrganizationID: organization, ProjectID: project, Objects: service.RunDetailStore()})
 		if err != nil || count != 2 {
 			t.Fatalf("retained compatible import=%d error=%v", count, err)
 		}
@@ -1076,7 +1076,7 @@ func TestHubMCPCompatibilityCommands(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	payload, err := eventstore.NewContent(service.runDetailStore()).Receipt(t.Context(), outbound.Payload)
+	payload, err := eventstore.NewContent(service.RunDetailStore()).Receipt(t.Context(), outbound.Payload)
 	var desired WorkflowLabelDesired
 	if err != nil || json.Unmarshal(payload, &desired) != nil || outbound.Repository != "example-org/example-project" || outbound.IssueNumber != 1 || outbound.Kind != string(MutationWorkflowLabel) || outbound.Outcome != "unattempted" || len(outbound.Key) != 79 || !strings.HasPrefix(outbound.Key, "queue-priority:") || desired.Label != "priority:high" || desired.ManagedPrefix != "priority:" || desired.Clear {
 		t.Fatalf("priority outbound=%+v desired=%s error=%v", outbound, payload, err)
@@ -1215,7 +1215,7 @@ func TestSafeNativeWorkError(t *testing.T) {
 			response := httptest.NewRecorder()
 			context := echo.New().NewContext(httptest.NewRequest(http.MethodPost, "/work-items", nil), response)
 			service := &Service{config: Config{Hosted: &hostedplans.HostedConfig{}, Logger: discardLogger()}}
-			if err := service.nativeAPIError(context, cause); err != nil {
+			if err := service.NativeAPIError(context, cause); err != nil {
 				t.Fatal(err)
 			}
 			if refusal := requireNativeCode(t, response, http.StatusUnprocessableEntity, "invalid_request"); refusal.Message != test.message {
@@ -1245,7 +1245,7 @@ func TestSafeNativeWorkError(t *testing.T) {
 			response := httptest.NewRecorder()
 			context := echo.New().NewContext(httptest.NewRequest(http.MethodPost, "/work-items", nil), response)
 			service := &Service{config: Config{Hosted: &hostedplans.HostedConfig{}, Logger: discardLogger()}, database: f.service.database}
-			if err := service.nativeAPIError(context, test.cause); err != nil {
+			if err := service.NativeAPIError(context, test.cause); err != nil {
 				t.Fatal(err)
 			}
 			var failure hubapi.APIErrorResponse

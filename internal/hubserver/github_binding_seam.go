@@ -20,15 +20,15 @@ import (
 func (s *Service) githubBindingService(scope hubscope.NativeScope) *githubbinding.Service {
 	return githubbinding.New(githubbinding.Deps{
 		Repository: s.config.TenantRepository, Now: s.config.Clock, Backend: s.config.ReconcileBackend,
-		Recheck: func(ctx context.Context, _ hubapi.Scope) error { return s.recheckProjectRecordMutation(ctx, scope) },
+		Recheck: func(ctx context.Context, _ hubapi.Scope) error { return s.RecheckProjectRecordMutation(ctx, scope) },
 		Receipt: func(ctx context.Context, _ hubapi.Scope, operation, key, hash string) (json.RawMessage, bool, error) {
-			return s.authorizedChangeRecordReceipt(ctx, scope, operation, key, hash)
+			return s.AuthorizedChangeRecordReceipt(ctx, scope, operation, key, hash)
 		},
 		ReadProject: func(ctx context.Context, _ hubapi.Scope) (projectstore.Record, error) {
-			return s.readProjectRecord(ctx, scope)
+			return s.ReadProjectRecord(ctx, scope)
 		},
 		Mutate: func(ctx context.Context, _ hubapi.Scope, operation string, mutation tracker.Mutation, input, value any, apply func(tenantstore.Writer) error) (json.RawMessage, error) {
-			return s.tenantReceiptMutation(ctx, scope, operation, mutation, input, value, apply)
+			return s.TenantReceiptMutation(ctx, scope, operation, mutation, input, value, apply)
 		},
 		RequireFeature: func(ctx context.Context, r tenantstore.Reader, feature string, now time.Time) error {
 			return hubapi.FromFeatureError(s.database.plansService().RequireFeatureRecord(ctx, r, feature, now))
@@ -46,11 +46,11 @@ type bindNativeRepositoryRequest = githubbinding.Request
 func (s *Service) bindNativeRepository(c echo.Context) error {
 	var request bindNativeRepositoryRequest
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
-		return s.invalidAPIRequest(c, err)
+		return s.InvalidAPIRequest(c, err)
 	}
 	result, err := s.bindNativeRepositoryCommand(c.Request().Context(), hubscope.NativeRequestScope(c), hubapi.NativeCommandOptions{OperationID: c.Request().Method + " " + c.Request().URL.EscapedPath(), Feature: hostedMutationFeature(c)}, request)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	return c.JSONBlob(http.StatusOK, result)
 }

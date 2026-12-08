@@ -1,11 +1,14 @@
 package health_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,15 +16,21 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/healthsignals"
 	"github.com/digitaldrywood/detent/internal/hubserver/healthstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/operatorcommands"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerops"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -508,4 +517,863 @@ func TestHealthPageSchedulerAndLiveRoute(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("repeated runner setup refusals publish on partial pages, notify once on open and recovery, isolate tenants and keep claim eligibility unchanged", func(t *testing.T) {
+		clock := hubtest.NewClock(time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC))
+		details := newCountingDetails()
+		var deliveryMu sync.Mutex
+		deliveries := map[string][]string{}
+		slackClient := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			deliveryMu.Lock()
+			deliveries[req.URL.Path] = append(deliveries[req.URL.Path], string(body))
+			deliveryMu.Unlock()
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok")), Header: make(http.Header)}, nil
+		})}
+		current := hubfixture.Open(t, hubfixture.Config{RunDetails: details, Clock: clock.Now})
+		slackDeliverer := operatorcommands.SlackDeliveryDeps{
+			Store: current.Repository,
+			AccessRead: func(ctx context.Context, org tracker.OrganizationID, fn func(tenantstore.Reader) error) error {
+				return current.Repository.ReadTenant(ctx, org, corestore.Background, fn)
+			},
+			AccessWrite: func(ctx context.Context, org tracker.OrganizationID, fn func(tenantstore.Writer) error) error {
+				return current.Repository.WriteTenant(ctx, org, corestore.Background, fn)
+			},
+			Now:         clock.Now,
+			BasePath:    func() string { return "" },
+			PublicURL:   func() string { return "https://example.detent.test" },
+			Keyring:     current.Config.SecretKeys,
+			HTTPClient:  slackClient,
+			BusyTimeout: 5 * time.Second,
+		}
+		organizations := []tracker.OrganizationID{hubfixture.Primary, hubfixture.Secondary}
+		fixtures := map[tracker.OrganizationID]hubfixture.Native{}
+		runners := map[tracker.OrganizationID]hubfixture.Runner{}
+		webhookPaths := map[tracker.OrganizationID]string{
+			hubfixture.Primary:   "/services/T00000001/B00000001/primarywebhooksecret000001",
+			hubfixture.Secondary: "/services/T00000002/B00000002/secondarywebhooksecret0002",
+		}
+		for _, org := range organizations {
+			fixture := hubfixture.NewNative(t, current, org, "Example runner setup refusals")
+			fixtures[org] = fixture
+			r := hubfixture.PrepareRunner(t, fixture, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+			r.Enroll(t)
+			r.ReportCapacity(t)
+			runners[org] = r
+			envelope, err := current.Config.SecretKeys.Seal([]byte("https://hooks.slack.com"+webhookPaths[org]), accessstore.SecretAAD(org, "", operatorcommands.SlackWebhookSecret))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := current.Repository.WriteSlack(t.Context(), org, corestore.Serving, func(w postgres.SlackWriter) error {
+				if _, err := w.CreateSlackIntegration(t.Context(), postgres.CreateSlackIntegrationInput{OrganizationID: org, ChannelName: "health", Enabled: true, UpdatedAt: clock.Now()}); err != nil {
+					return err
+				}
+				return w.StoreAccessSecret(t.Context(), accessstore.Secret{OrganizationID: org, Kind: operatorcommands.SlackWebhookSecret, Envelope: envelope, UpdatedAt: clock.Now()}, accessstore.SecretAudit{OrganizationID: org, Kind: operatorcommands.SlackWebhookSecret, Actor: "fixture", Event: "create", KeyVersion: envelope.Version, RecordedAt: clock.Now()})
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		recordAttempt := func(org tracker.OrganizationID, fixture hubfixture.Native, runner hubfixture.Runner, issue tracker.NativeIssue, status string, failure *tracker.NativeTerminalFailure, withEvent bool) eventstore.Event {
+			t.Helper()
+			var item corestore.WorkItem
+			var lease leasestore.Lease
+			attemptID := hubapi.NewID("attempt")
+			runID := hubapi.NewID("run")
+			eventID := hubapi.NewID("evt")
+			leaseID := hubapi.NewID("lease")
+			at := clock.Now()
+			if err := current.Repository.WriteTenant(t.Context(), org, corestore.Serving, func(writer tenantstore.Writer) error {
+				var err error
+				item, err = writer.WorkItem(t.Context(), fixture.Project.ID, issue.WorkItemID)
+				if err != nil {
+					return err
+				}
+				lease, err = writer.Claim(t.Context(), leasestore.Claim{IssueID: item.ID, ExpectedRevision: item.Revision, MachineID: string(runner.Binding.MachineID), SessionID: hubapi.NewID("session"), LeaseID: leaseID, TTL: time.Hour})
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			eventType := "run.finished"
+			if status == "running" {
+				eventType = "run.started"
+			}
+			raw, err := json.Marshal(tracker.CollaborationEvent{
+				ID: eventID, OrganizationID: org, ProjectID: fixture.Project.ID, AggregateID: issue.WorkItemID,
+				AggregateSequence: item.EventSequence + 1, Type: eventType, SchemaVersion: 1,
+				Actor: tracker.Actor{Kind: "runner", PrincipalID: string(runner.Binding.MachineID)}, RecordedAt: at,
+				Data: tracker.CollaborationData{
+					Revision: issue.Revision,
+					Run: &tracker.NativeRunData{
+						AttemptID: attemptID, RunID: runID, RunnerID: runner.Binding.RunnerID,
+						LeaseID: tracker.LeaseID(lease.LeaseID), FencingToken: tracker.FencingToken(lease.FencingToken),
+						MachineID: runner.Binding.MachineID, SessionID: lease.SessionID, PolicyID: hubfixture.Policy().ID,
+						Sequence: 1, Outcome: status, TerminalFailure: failure,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			event, err := eventstore.NewContent(details).PrepareEvent(t.Context(), org, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref := eventstore.Reference(event.PayloadObjectKey, event.PayloadSHA256, event.PayloadBytes, event.PayloadContentBytes)
+			if err := current.Repository.WriteTenant(t.Context(), org, corestore.Serving, func(writer tenantstore.Writer) error {
+				if _, err := writer.RecordAttempt(t.Context(), leasestore.AttemptEvent{ID: attemptID, Fence: leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}, RunID: runID, Sequence: 1, Status: status, StartedAt: at, PayloadObjectKey: ref.Key, PayloadReference: ref}); err != nil {
+					return err
+				}
+				if withEvent {
+					if _, err := writer.AppendEvent(t.Context(), event); err != nil {
+						return err
+					}
+				}
+				_, err := writer.Release(t.Context(), leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}, "completed")
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return event
+		}
+
+		claimEligible := func(org tracker.OrganizationID, projectID tracker.ProjectID, workItemID tracker.NativeWorkItemID) bool {
+			t.Helper()
+			eligible := false
+			if err := current.Repository.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
+				page, err := r.CandidatePage(t.Context(), claimstore.CandidateQuery{ProjectID: projectID, Scope: string(projectID), WorkItemID: workItemID, AvailableAt: clock.Now(), Limit: 1})
+				if err != nil {
+					return err
+				}
+				eligible = len(page.Items) == 1 && page.Items[0].WorkItemID == workItemID
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return eligible
+		}
+
+		primary := fixtures[hubfixture.Primary]
+		primaryRunner := runners[hubfixture.Primary]
+		probeIssue := primary.Create(t, "Example claim eligibility probe")
+		if !claimEligible(hubfixture.Primary, primary.Project.ID, probeIssue.WorkItemID) {
+			t.Fatal("probe issue was not claimable before health finding opened")
+		}
+
+		recordStartRefusal := func(org tracker.OrganizationID, fixture hubfixture.Native, runner hubfixture.Runner, issue tracker.NativeIssue, stage, signature string) {
+			t.Helper()
+			at := clock.Now()
+			leaseID := hubapi.NewID("lease")
+			if err := current.Repository.WriteTenant(t.Context(), org, corestore.Serving, func(writer tenantstore.Writer) error {
+				item, err := writer.WorkItem(t.Context(), fixture.Project.ID, issue.WorkItemID)
+				if err != nil {
+					return err
+				}
+				lease, err := writer.Claim(t.Context(), leasestore.Claim{IssueID: item.ID, ExpectedRevision: item.Revision, MachineID: string(runner.Binding.MachineID), SessionID: hubapi.NewID("session"), LeaseID: leaseID, TTL: time.Hour})
+				if err != nil {
+					return err
+				}
+				refusalWriter := writer.(leasestore.StartRefusalWriter)
+				receipt := leasestore.StartRefusalReceipt{
+					OrganizationID: org,
+					ProjectID:      fixture.Project.ID,
+					LeaseID:        lease.LeaseID,
+					FencingToken:   lease.FencingToken,
+					IssueID:        item.ID,
+					WorkItemID:     issue.WorkItemID,
+					RunnerID:       runner.Binding.RunnerID,
+					Stage:          stage,
+					Signature:      signature,
+					RefusedAt:      at,
+					EvidenceID:     tracker.StartRefusalEvidenceID(org, fixture.Project.ID, tracker.LeaseID(lease.LeaseID), tracker.FencingToken(lease.FencingToken)),
+				}
+				if _, _, err := refusalWriter.RecordLeaseStartRefusal(t.Context(), receipt); err != nil {
+					return err
+				}
+				_, err = writer.Release(t.Context(), leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}, "released")
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		for i := range 5 {
+			issue := primary.Create(t, fmt.Sprintf("Example refused item %d", i+1))
+			clock.Advance(10 * time.Second)
+			recordStartRefusal(hubfixture.Primary, primary, primaryRunner, issue, tracker.StartRefusalStageProviderStart, "provider_identity_mismatch_model")
+		}
+		normalCancelIssue := primary.Create(t, "Example normal cancelled item")
+		clock.Advance(5 * time.Second)
+		recordAttempt(hubfixture.Primary, primary, primaryRunner, normalCancelIssue, "cancelled", nil, true)
+		partialIssue := primary.Create(t, "Example partial attempt without event")
+		clock.Advance(5 * time.Second)
+		partialEvent := recordAttempt(hubfixture.Primary, primary, primaryRunner, partialIssue, "running", nil, false)
+
+		feature := testHealthMaintainerWithSlack(current, slackDeliverer.Process).Feature()
+		budget := hubmaintenance.Budget{Items: hubmaintenance.ItemLimit, Bytes: hubmaintenance.ByteLimit}
+		stepTenant := func(org tracker.OrganizationID, count int) {
+			t.Helper()
+			tenant := hubmaintenance.Tenant{Organization: string(org), Generation: 1}
+			for range count {
+				if _, err := feature.Step(budget.Context(t.Context(), tenant), tenant, budget); err != nil {
+					t.Fatalf("health step org=%s: %v", org, err)
+				}
+			}
+		}
+
+		clock.Advance(healthsignals.Interval)
+		primaryRunner.ReportCapacity(t)
+		runners[hubfixture.Secondary].ReportCapacity(t)
+		stepTenant(hubfixture.Primary, 6)
+		stepTenant(hubfixture.Secondary, 6)
+
+		var wg sync.WaitGroup
+		stepErrs := make(chan error, 4)
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tenant := hubmaintenance.Tenant{Organization: string(hubfixture.Primary), Generation: 1}
+				_, err := feature.Step(budget.Context(t.Context(), tenant), tenant, budget)
+				stepErrs <- err
+			}()
+		}
+		wg.Wait()
+		close(stepErrs)
+		for err := range stepErrs {
+			if err != nil {
+				t.Fatalf("concurrent duplicate health step failed: %v", err)
+			}
+		}
+
+		primaryPage := readHealthFindingsHTTP(t, current.Handler(), primary.Base, "all")
+		var setupFindings []healthsignals.Finding
+		for _, finding := range primaryPage.Items {
+			if finding.Signal == "runner_setup_failures" {
+				setupFindings = append(setupFindings, finding)
+			}
+		}
+		if len(setupFindings) != 1 || setupFindings[0].ResolvedAt != nil || setupFindings[0].Subject.Kind != "runner" || setupFindings[0].Subject.ID != primaryRunner.Binding.RunnerID {
+			t.Fatalf("primary runner_setup_failures findings = %+v, want 1 open finding for %s", setupFindings, primaryRunner.Binding.RunnerID)
+		}
+		ev := setupFindings[0].Evidence
+		if ev.Counts["failures_1h"] != 5 || ev.Counts["affected_items"] != 5 || len(ev.AttemptIDs) != 0 || len(ev.WorkItemIDs) != 5 || len(ev.EventIDs) != 5 || len(ev.Signatures) != 1 || ev.Productivity == nil || ev.Productivity.LatestFailureStage != tracker.StartRefusalStageProviderStart {
+			t.Fatalf("primary runner_setup_failures evidence = %+v", ev)
+		}
+		if !slices.ContainsFunc(primaryPage.BaselineUnavailable, func(gap healthsignals.BaselineUnavailable) bool { return gap.Signal == "runner_setup_failures" }) {
+			t.Fatalf("partial attempt page lost runner_setup_failures uncertainty: %+v", primaryPage.BaselineUnavailable)
+		}
+
+		secondaryPage := readHealthFindingsHTTP(t, current.Handler(), fixtures[hubfixture.Secondary].Base, "all")
+		for _, finding := range secondaryPage.Items {
+			if finding.Signal == "runner_setup_failures" {
+				t.Fatalf("secondary tenant saw primary runner_setup_failures finding: %+v", finding)
+			}
+		}
+
+		countSetupDeliveries := func(org tracker.OrganizationID) (opened, resolved int) {
+			deliveryMu.Lock()
+			defer deliveryMu.Unlock()
+			for _, body := range deliveries[webhookPaths[org]] {
+				if !strings.Contains(body, "runner_setup_failures") {
+					continue
+				}
+				if strings.Contains(body, "Opened") {
+					opened++
+				}
+				if strings.Contains(body, "Resolved") {
+					resolved++
+				}
+			}
+			return opened, resolved
+		}
+		primaryOpened, primaryResolved := countSetupDeliveries(hubfixture.Primary)
+		secondaryOpened, secondaryResolved := countSetupDeliveries(hubfixture.Secondary)
+		if primaryOpened != 1 || primaryResolved != 0 || secondaryOpened != 0 || secondaryResolved != 0 {
+			t.Fatalf("open deliveries primary=(%d,%d) secondary=(%d,%d), want (1,0) and (0,0)", primaryOpened, primaryResolved, secondaryOpened, secondaryResolved)
+		}
+
+		readFleetRunnerHealth := func(org tracker.OrganizationID, runnerID string) string {
+			t.Helper()
+			resp := current.Request(t, http.MethodGet, hubfixture.OrganizationBase(org)+"/fleet", hubfixture.AdminToken, nil)
+			hubfixture.RequireStatus(t, resp, http.StatusOK)
+			var fleet runnerops.HostedFleetResponse
+			hubfixture.Decode(t, resp, &fleet)
+			for _, runner := range fleet.Runners {
+				if runner.ID == runnerID {
+					return runner.Health
+				}
+			}
+			t.Fatalf("runner %s missing from fleet response for %s", runnerID, org)
+			return ""
+		}
+		if got := readFleetRunnerHealth(hubfixture.Primary, primaryRunner.Binding.RunnerID); got != "needs_attention" {
+			t.Fatalf("fleet runner health while setup finding open = %q, want needs_attention", got)
+		}
+		if !claimEligible(hubfixture.Primary, primary.Project.ID, probeIssue.WorkItemID) {
+			t.Fatal("claim eligibility changed while runner_setup_failures finding was open")
+		}
+
+		secondary := fixtures[hubfixture.Secondary]
+		secondaryRunner := runners[hubfixture.Secondary]
+		for i := range 3 {
+			issue := secondary.Create(t, fmt.Sprintf("Example review prep cancelled %d", i+1))
+			clock.Advance(10 * time.Second)
+			recordAttempt(hubfixture.Secondary, secondary, secondaryRunner, issue, "cancelled", &tracker.NativeTerminalFailure{
+				ObservedAt:  clock.Now(),
+				Stage:       "review",
+				Attribution: "instance",
+				ErrorClass:  "workspace_hook",
+				Error:       "review preparation failed: worktree sync refused",
+			}, true)
+		}
+		clock.Advance(healthsignals.Interval)
+		primaryRunner.ReportCapacity(t)
+		secondaryRunner.ReportCapacity(t)
+		stepTenant(hubfixture.Secondary, 6)
+		secondaryPage = readHealthFindingsHTTP(t, current.Handler(), secondary.Base, "all")
+		var secondarySetup []healthsignals.Finding
+		for _, finding := range secondaryPage.Items {
+			if finding.Signal == "runner_setup_failures" {
+				secondarySetup = append(secondarySetup, finding)
+			}
+		}
+		if len(secondarySetup) != 1 || secondarySetup[0].ResolvedAt != nil || secondarySetup[0].Evidence.Counts["failures_1h"] != 3 || secondarySetup[0].Evidence.Productivity == nil || secondarySetup[0].Evidence.Productivity.LatestFailureStage != "review" {
+			t.Fatalf("secondary review-preparation cancellation finding = %+v", secondarySetup)
+		}
+
+		if err := current.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
+			_, err := writer.AppendEvent(t.Context(), partialEvent)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(10 * time.Second)
+		recordAttempt(hubfixture.Primary, primary, primaryRunner, primary.Create(t, "Example recovered item"), "succeeded", nil, true)
+		clock.Advance(healthsignals.Interval)
+		primaryRunner.ReportCapacity(t)
+		secondaryRunner.ReportCapacity(t)
+		stepTenant(hubfixture.Primary, 6)
+		clock.Advance(healthsignals.Interval)
+		primaryRunner.ReportCapacity(t)
+		stepTenant(hubfixture.Primary, 6)
+
+		primaryAfter := readHealthFindingsHTTP(t, current.Handler(), primary.Base, "all")
+		setupFindings = nil
+		for _, finding := range primaryAfter.Items {
+			if finding.Signal == "runner_setup_failures" {
+				setupFindings = append(setupFindings, finding)
+			}
+		}
+		if len(setupFindings) != 1 || setupFindings[0].ResolvedAt == nil {
+			t.Fatalf("primary runner_setup_failures did not resolve after recovery: %+v", setupFindings)
+		}
+		primaryOpened, primaryResolved = countSetupDeliveries(hubfixture.Primary)
+		secondaryOpened, secondaryResolved = countSetupDeliveries(hubfixture.Secondary)
+		if primaryOpened != 1 || primaryResolved != 1 || secondaryOpened != 1 || secondaryResolved != 0 {
+			t.Fatalf("deliveries after recovery primary=(%d,%d) secondary=(%d,%d), want (1,1) and (1,0)", primaryOpened, primaryResolved, secondaryOpened, secondaryResolved)
+		}
+		if got := readFleetRunnerHealth(hubfixture.Primary, primaryRunner.Binding.RunnerID); got != "online" {
+			t.Fatalf("fleet runner health after recovery = %q, want online", got)
+		}
+		if !claimEligible(hubfixture.Primary, primary.Project.ID, probeIssue.WorkItemID) {
+			t.Fatal("claim eligibility changed after runner_setup_failures finding resolved")
+		}
+	})
+
+	t.Run("project-scoped cross-runner workspace_preparation refusals publish on partial pages and resolve after recovery", func(t *testing.T) {
+		clock := hubtest.NewClock(time.Date(2026, 12, 4, 16, 0, 0, 0, time.UTC))
+		details := newCountingDetails()
+		var deliveryMu sync.Mutex
+		deliveries := []string{}
+		webhookPath := "/services/T00000001/B00000003/crossrunnerwebhooksecret003"
+		slackClient := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			deliveryMu.Lock()
+			if req.URL.Path == webhookPath {
+				deliveries = append(deliveries, string(body))
+			}
+			deliveryMu.Unlock()
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok")), Header: make(http.Header)}, nil
+		})}
+		current := hubfixture.Open(t, hubfixture.Config{RunDetails: details, Clock: clock.Now})
+		slackDeliverer := operatorcommands.SlackDeliveryDeps{
+			Store: current.Repository,
+			AccessRead: func(ctx context.Context, org tracker.OrganizationID, fn func(tenantstore.Reader) error) error {
+				return current.Repository.ReadTenant(ctx, org, corestore.Background, fn)
+			},
+			AccessWrite: func(ctx context.Context, org tracker.OrganizationID, fn func(tenantstore.Writer) error) error {
+				return current.Repository.WriteTenant(ctx, org, corestore.Background, fn)
+			},
+			Now:         clock.Now,
+			BasePath:    func() string { return "" },
+			PublicURL:   func() string { return "https://example.detent.test" },
+			Keyring:     current.Config.SecretKeys,
+			HTTPClient:  slackClient,
+			BusyTimeout: 5 * time.Second,
+		}
+		envelope, err := current.Config.SecretKeys.Seal([]byte("https://hooks.slack.com"+webhookPath), accessstore.SecretAAD(hubfixture.Primary, "", operatorcommands.SlackWebhookSecret))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := current.Repository.WriteSlack(t.Context(), hubfixture.Primary, corestore.Serving, func(w postgres.SlackWriter) error {
+			if _, err := w.CreateSlackIntegration(t.Context(), postgres.CreateSlackIntegrationInput{OrganizationID: hubfixture.Primary, ChannelName: "health", Enabled: true, UpdatedAt: clock.Now()}); err != nil {
+				return err
+			}
+			return w.StoreAccessSecret(t.Context(), accessstore.Secret{OrganizationID: hubfixture.Primary, Kind: operatorcommands.SlackWebhookSecret, Envelope: envelope, UpdatedAt: clock.Now()}, accessstore.SecretAudit{OrganizationID: hubfixture.Primary, Kind: operatorcommands.SlackWebhookSecret, Actor: "fixture", Event: "create", KeyVersion: envelope.Version, RecordedAt: clock.Now()})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fixture := hubfixture.NewNative(t, current, hubfixture.Primary, "Example cross-runner setup refusals")
+		runnerA := hubfixture.PrepareRunner(t, fixture, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+		runnerA.Enroll(t)
+		runnerA.ReportCapacity(t)
+		runnerB := hubfixture.PrepareRunner(t, fixture, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+		runnerB.Enroll(t)
+		runnerB.ReportCapacity(t)
+
+		recordAttempt := func(runner hubfixture.Runner, issue tracker.NativeIssue, status string, failure *tracker.NativeTerminalFailure, withEvent bool) eventstore.Event {
+			t.Helper()
+			var item corestore.WorkItem
+			var lease leasestore.Lease
+			attemptID := hubapi.NewID("attempt")
+			runID := hubapi.NewID("run")
+			eventID := hubapi.NewID("evt")
+			leaseID := hubapi.NewID("lease")
+			at := clock.Now()
+			if err := current.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
+				var err error
+				item, err = writer.WorkItem(t.Context(), fixture.Project.ID, issue.WorkItemID)
+				if err != nil {
+					return err
+				}
+				lease, err = writer.Claim(t.Context(), leasestore.Claim{IssueID: item.ID, ExpectedRevision: item.Revision, MachineID: string(runner.Binding.MachineID), SessionID: hubapi.NewID("session"), LeaseID: leaseID, TTL: time.Hour})
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			eventType := "run.finished"
+			if status == "running" {
+				eventType = "run.started"
+			}
+			raw, err := json.Marshal(tracker.CollaborationEvent{
+				ID: eventID, OrganizationID: hubfixture.Primary, ProjectID: fixture.Project.ID, AggregateID: issue.WorkItemID,
+				AggregateSequence: item.EventSequence + 1, Type: eventType, SchemaVersion: 1,
+				Actor: tracker.Actor{Kind: "runner", PrincipalID: string(runner.Binding.MachineID)}, RecordedAt: at,
+				Data: tracker.CollaborationData{
+					Revision: issue.Revision,
+					Run: &tracker.NativeRunData{
+						AttemptID: attemptID, RunID: runID, RunnerID: runner.Binding.RunnerID,
+						LeaseID: tracker.LeaseID(lease.LeaseID), FencingToken: tracker.FencingToken(lease.FencingToken),
+						MachineID: runner.Binding.MachineID, SessionID: lease.SessionID, PolicyID: hubfixture.Policy().ID,
+						Sequence: 1, Outcome: status, TerminalFailure: failure,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			event, err := eventstore.NewContent(details).PrepareEvent(t.Context(), hubfixture.Primary, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref := eventstore.Reference(event.PayloadObjectKey, event.PayloadSHA256, event.PayloadBytes, event.PayloadContentBytes)
+			if err := current.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
+				if _, err := writer.RecordAttempt(t.Context(), leasestore.AttemptEvent{ID: attemptID, Fence: leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}, RunID: runID, Sequence: 1, Status: status, StartedAt: at, PayloadObjectKey: ref.Key, PayloadReference: ref}); err != nil {
+					return err
+				}
+				if withEvent {
+					if _, err := writer.AppendEvent(t.Context(), event); err != nil {
+						return err
+					}
+				}
+				_, err := writer.Release(t.Context(), leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}, "completed")
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return event
+		}
+
+		for i, runner := range []hubfixture.Runner{runnerA, runnerA, runnerB} {
+			issue := fixture.Create(t, fmt.Sprintf("Example shared workspace hook failure %d", i+1))
+			clock.Advance(10 * time.Second)
+			recordAttempt(runner, issue, "failed", &tracker.NativeTerminalFailure{
+				ObservedAt:  clock.Now(),
+				Stage:       "workspace_preparation",
+				Attribution: "instance",
+				ErrorClass:  "workspace_hook",
+				Error:       "workspace hook after_create failed (exit status 1)",
+			}, true)
+		}
+		partialIssue := fixture.Create(t, "Example partial attempt on project setup finding")
+		clock.Advance(5 * time.Second)
+		partialEvent := recordAttempt(runnerB, partialIssue, "running", nil, false)
+
+		feature := testHealthMaintainerWithSlack(current, slackDeliverer.Process).Feature()
+		budget := hubmaintenance.Budget{Items: hubmaintenance.ItemLimit, Bytes: hubmaintenance.ByteLimit}
+		stepPrimary := func(count int) {
+			t.Helper()
+			tenant := hubmaintenance.Tenant{Organization: string(hubfixture.Primary), Generation: 1}
+			for range count {
+				if _, err := feature.Step(budget.Context(t.Context(), tenant), tenant, budget); err != nil {
+					t.Fatalf("health step: %v", err)
+				}
+			}
+		}
+		countDeliveries := func() (opened, resolved int) {
+			deliveryMu.Lock()
+			defer deliveryMu.Unlock()
+			for _, body := range deliveries {
+				if !strings.Contains(body, "runner_setup_failures") {
+					continue
+				}
+				if strings.Contains(body, "Opened") {
+					opened++
+				}
+				if strings.Contains(body, "Resolved") {
+					resolved++
+				}
+			}
+			return opened, resolved
+		}
+
+		clock.Advance(healthsignals.Interval)
+		runnerA.ReportCapacity(t)
+		runnerB.ReportCapacity(t)
+		stepPrimary(6)
+
+		openPage := readHealthFindingsHTTP(t, current.Handler(), fixture.Base, "all")
+		var setupFindings []healthsignals.Finding
+		for _, finding := range openPage.Items {
+			if finding.Signal == "runner_setup_failures" {
+				setupFindings = append(setupFindings, finding)
+			}
+		}
+		if len(setupFindings) != 1 || setupFindings[0].ResolvedAt != nil || setupFindings[0].Subject.Kind != "project" || setupFindings[0].Subject.ID != string(fixture.Project.ID) {
+			t.Fatalf("project runner_setup_failures findings = %+v, want 1 open project finding for %s", setupFindings, fixture.Project.ID)
+		}
+		ev := setupFindings[0].Evidence
+		if ev.Counts["failures_1h"] != 3 || ev.Counts["affected_runners"] != 2 || ev.Counts["affected_items"] != 3 || len(ev.AttemptIDs) != 3 || len(ev.EventIDs) != 3 || len(ev.WorkItemIDs) != 3 || len(ev.Signatures) != 1 || ev.Productivity == nil || ev.Productivity.LatestFailureStage != "workspace_preparation" {
+			t.Fatalf("project runner_setup_failures evidence = %+v", ev)
+		}
+		if !slices.ContainsFunc(openPage.BaselineUnavailable, func(gap healthsignals.BaselineUnavailable) bool { return gap.Signal == "runner_setup_failures" }) {
+			t.Fatalf("partial attempt page lost project runner_setup_failures uncertainty: %+v", openPage.BaselineUnavailable)
+		}
+		if opened, resolved := countDeliveries(); opened != 1 || resolved != 0 {
+			t.Fatalf("cross-runner open deliveries = (%d,%d), want (1,0)", opened, resolved)
+		}
+
+		if err := current.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
+			_, err := writer.AppendEvent(t.Context(), partialEvent)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(10 * time.Second)
+		recordAttempt(runnerA, fixture.Create(t, "Example shared workspace hook failure 4"), "failed", &tracker.NativeTerminalFailure{
+			ObservedAt:  clock.Now(),
+			Stage:       "workspace_preparation",
+			Attribution: "instance",
+			ErrorClass:  "workspace_hook",
+			Error:       "workspace hook after_create failed (exit status 1)",
+		}, true)
+		clock.Advance(healthsignals.Interval)
+		runnerA.ReportCapacity(t)
+		runnerB.ReportCapacity(t)
+		stepPrimary(6)
+
+		escalatedPage := readHealthFindingsHTTP(t, current.Handler(), fixture.Base, "all")
+		var escalatedSetup []healthsignals.Finding
+		for _, finding := range escalatedPage.Items {
+			if finding.Signal == "runner_setup_failures" {
+				escalatedSetup = append(escalatedSetup, finding)
+			}
+		}
+		if len(escalatedSetup) != 1 || escalatedSetup[0].ResolvedAt != nil || escalatedSetup[0].Subject.Kind != "project" || escalatedSetup[0].Subject.ID != string(fixture.Project.ID) || escalatedSetup[0].Evidence.Counts["failures_1h"] != 4 || escalatedSetup[0].Evidence.Counts["affected_runners"] != 2 {
+			t.Fatalf("runner_setup_failures after runner escalation = %+v, want 1 consolidated open project finding with 4 failures across 2 runners", escalatedSetup)
+		}
+		if opened, resolved := countDeliveries(); opened != 1 || resolved != 0 {
+			t.Fatalf("deliveries after runner escalation = (%d,%d), want (1,0) with no duplicate finding or notification", opened, resolved)
+		}
+
+		clock.Advance(10 * time.Second)
+		recordAttempt(runnerB, fixture.Create(t, "Example recovered workspace preparation item B"), "succeeded", nil, true)
+		clock.Advance(10 * time.Second)
+		recordAttempt(runnerA, fixture.Create(t, "Example recovered workspace preparation item A"), "succeeded", nil, true)
+		clock.Advance(healthsignals.Interval)
+		runnerA.ReportCapacity(t)
+		runnerB.ReportCapacity(t)
+		stepPrimary(6)
+		clock.Advance(healthsignals.Interval)
+		runnerA.ReportCapacity(t)
+		runnerB.ReportCapacity(t)
+		stepPrimary(6)
+
+		afterPage := readHealthFindingsHTTP(t, current.Handler(), fixture.Base, "all")
+		setupFindings = nil
+		for _, finding := range afterPage.Items {
+			if finding.Signal == "runner_setup_failures" {
+				setupFindings = append(setupFindings, finding)
+			}
+		}
+		if len(setupFindings) != 1 || setupFindings[0].ResolvedAt == nil {
+			t.Fatalf("runner_setup_failures did not resolve after recovery: %+v", setupFindings)
+		}
+		if opened, resolved := countDeliveries(); opened != 1 || resolved != 1 {
+			t.Fatalf("deliveries after cross-runner recovery = (%d,%d), want (1,1)", opened, resolved)
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestHealthMaintenanceSpriteStandbyAndRemoteCheckQueue(t *testing.T) {
+	t.Parallel()
+	clock := hubtest.NewClock(time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC))
+	h := hubfixture.Open(t, hubfixture.Config{RunDetails: newCountingDetails(), Clock: clock.Now})
+	fixture := hubfixture.NewNative(t, h, hubfixture.Primary, "Example Sprite standby health")
+
+	normalRunner := hubfixture.PrepareRunner(t, fixture, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+	normalRunner.Enroll(t)
+	normalRunner.ReportCapacity(t)
+
+	spriteRunner := hubfixture.PrepareRunner(t, fixture, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+	spriteRunner.Enroll(t)
+	spriteRunner.ReportCapacity(t)
+
+	if _, err := h.Admin.ExecContext(t.Context(), `UPDATE machines SET hostname='example-sprite',sprite_name='example-sprite' WHERE organization_id=$1 AND id=$2`, hubfixture.Primary, spriteRunner.Binding.MachineID); err != nil {
+		t.Fatal(err)
+	}
+
+	scheduler, err := hubmaintenance.New(maintenanceTenantRegistry{{Organization: string(hubfixture.Primary), Generation: 1}}, []hubmaintenance.Feature{h.Service.HealthPageMaintenanceFeature()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := func(ticks int) {
+		t.Helper()
+		for range ticks {
+			if err := scheduler.Tick(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Queue a remote check job before advancing the clock past both 2m (remote check) and 5m (heartbeat gap).
+	if err := h.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
+		store, ok := writer.(leasestore.RemoteCheckJobStore)
+		if !ok {
+			t.Fatalf("writer %T does not implement RemoteCheckJobStore", writer)
+		}
+		_, err := store.SubmitRemoteCheckJob(t.Context(), fixture.Project.ID, "chk_stalled_1", tracker.RemoteCheckJobSubmitRequest{
+			IdempotencyKey: "idem-stalled-1",
+			HeadSHA:        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			GitRef:         "refs/detent/checks/item-1",
+			Command:        "make check-landing",
+			RequiredOS:     "linux",
+			RequiredArch:   "amd64",
+		}, clock.Now())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	clock.Advance(6 * time.Minute)
+	step(12)
+
+	page := readHealthFindingsHTTP(t, h.Handler(), fixture.Base, "open")
+	hasFinding := func(signal, subjectID string) (healthsignals.Finding, bool) {
+		for _, item := range page.Items {
+			if item.Signal == signal && item.Subject.ID == subjectID {
+				return item, true
+			}
+		}
+		return healthsignals.Finding{}, false
+	}
+
+	if _, ok := hasFinding("runner_heartbeat_gap", normalRunner.Binding.RunnerID); !ok {
+		t.Fatalf("normal stale runner missing runner_heartbeat_gap: %+v", page.Items)
+	}
+	if f, ok := hasFinding("runner_heartbeat_gap", spriteRunner.Binding.RunnerID); ok {
+		t.Fatalf("sleeping sprite with 0 leases emitted runner_heartbeat_gap: %+v", f)
+	}
+	if f, ok := hasFinding("remote_check_queue_stalled", string(fixture.Project.ID)); !ok || f.Evidence.Counts["queued_remote_checks"] != 1 {
+		t.Fatalf("missing or wrong remote_check_queue_stalled finding: found=%v finding=%+v items=%+v", ok, f, page.Items)
+	}
+
+	// Mark Sprite wake failure and cancel the queued remote check job; advance past ScanInterval.
+	if _, err := h.Admin.ExecContext(t.Context(), `UPDATE machines SET sprite_wake_failed_at=$1 WHERE organization_id=$2 AND id=$3`, clock.Now(), hubfixture.Primary, spriteRunner.Binding.MachineID); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
+		store, ok := writer.(leasestore.RemoteCheckJobStore)
+		if !ok {
+			t.Fatalf("writer %T does not implement RemoteCheckJobStore", writer)
+		}
+		_, err := store.CancelRemoteCheckJob(t.Context(), fixture.Project.ID, "chk_stalled_1", clock.Now())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	clock.Advance(healthsignals.Interval)
+	step(12)
+
+	page = readHealthFindingsHTTP(t, h.Handler(), fixture.Base, "open")
+	if f, ok := hasFinding("runner_heartbeat_gap", spriteRunner.Binding.RunnerID); !ok || f.Evidence.Reason != "sprite_wake_failed" {
+		t.Fatalf("sleeping sprite with wake failure missing expected finding: found=%v finding=%+v items=%+v", ok, f, page.Items)
+	}
+	if f, ok := hasFinding("remote_check_queue_stalled", string(fixture.Project.ID)); ok {
+		t.Fatalf("cancelled remote check job did not resolve remote_check_queue_stalled: %+v", f)
+	}
+}
+
+func TestRunnerSetupFailuresResolvesWhenOnlyBaselineAttemptsArePartial(t *testing.T) {
+	t.Parallel()
+	clock := hubtest.NewClock(time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC))
+	details := newCountingDetails()
+	h := hubfixture.Open(t, hubfixture.Config{RunDetails: details, Clock: clock.Now})
+	fixture := hubfixture.NewNative(t, h, hubfixture.Primary, "Example stale setup resolution")
+	runner := hubfixture.PrepareRunner(t, fixture, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+	runner.Enroll(t)
+	runner.ReportCapacity(t)
+
+	// Record one attempt with no event more than 1 hour before evaluation so baseline AttemptsKnown is false while the 1h setup window stays complete.
+	oldIssue := fixture.Create(t, "Example old partial attempt")
+	var item corestore.WorkItem
+	var lease leasestore.Lease
+	if err := h.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
+		var err error
+		item, err = writer.WorkItem(t.Context(), fixture.Project.ID, oldIssue.WorkItemID)
+		if err != nil {
+			return err
+		}
+		lease, err = writer.Claim(t.Context(), leasestore.Claim{
+			IssueID:          item.ID,
+			ExpectedRevision: item.Revision,
+			MachineID:        string(runner.Binding.MachineID),
+			SessionID:        "old_partial_session",
+			LeaseID:          "lease_old_partial",
+			TTL:              time.Hour,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(tracker.CollaborationEvent{
+		ID:                "old_partial_run_started",
+		OrganizationID:    hubfixture.Primary,
+		ProjectID:         fixture.Project.ID,
+		AggregateID:       oldIssue.WorkItemID,
+		AggregateSequence: item.EventSequence + 1,
+		Type:              "run.started",
+		SchemaVersion:     1,
+		Actor:             tracker.Actor{Kind: "runner", PrincipalID: runner.Binding.RunnerID},
+		RecordedAt:        clock.Now(),
+		Data: tracker.CollaborationData{
+			Revision: oldIssue.Revision,
+			Run: &tracker.NativeRunData{
+				AttemptID:    "att_old_partial",
+				RunID:        "run_old_partial",
+				LeaseID:      tracker.LeaseID(lease.LeaseID),
+				FencingToken: tracker.FencingToken(lease.FencingToken),
+				MachineID:    runner.Binding.MachineID,
+				SessionID:    lease.SessionID,
+				PolicyID:     hubfixture.Policy().ID,
+				Sequence:     1,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event, err := eventstore.NewContent(details).PrepareEvent(t.Context(), hubfixture.Primary, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reference := eventstore.Reference(event.PayloadObjectKey, event.PayloadSHA256, event.PayloadBytes, event.PayloadContentBytes)
+	if err := h.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
+		if _, err := writer.RecordAttempt(t.Context(), leasestore.AttemptEvent{
+			ID:               "att_old_partial",
+			Fence:            leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken},
+			RunID:            "run_old_partial",
+			Sequence:         1,
+			Status:           "failed",
+			StartedAt:        clock.Now(),
+			PayloadObjectKey: reference.Key,
+			PayloadReference: reference,
+		}); err != nil {
+			return err
+		}
+		_, err := writer.Release(t.Context(), leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}, "released")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	clock.Advance(2 * time.Hour)
+	runner.ReportCapacity(t)
+
+	// Publish an open runner_setup_failures finding (as if opened from earlier failures).
+	maintainer := testHealthMaintainer(h)
+	budget := hubmaintenance.Budget{Items: hubmaintenance.ItemLimit, Bytes: hubmaintenance.ByteLimit}
+	tenant := hubmaintenance.Tenant{Organization: string(hubfixture.Primary), Generation: 1}
+	staleFinding := healthsignals.NewFinding(
+		"runner_setup_failures",
+		"instance",
+		"runner",
+		runner.Binding.RunnerID,
+		"Workspace setup on this runner keeps failing before the provider starts.",
+		"The runner operator checks the workspace hook output and the runner's repository credential.",
+		[]string{string(fixture.Project.ID)},
+		healthsignals.Evidence{Reason: "dispatch", Signatures: []string{"global_slot_unavailable"}},
+	)
+	if err := maintainer.PublishEvaluationScope(
+		budget.Context(t.Context(), tenant),
+		hubfixture.Primary,
+		clock.Now().Add(-2*time.Hour),
+		[]healthsignals.Finding{staleFinding},
+		healthsignals.EvaluationScope{
+			Runners:      map[string]bool{runner.Binding.RunnerID: true},
+			Fingerprints: map[string]bool{staleFinding.Fingerprint: true},
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	source, err := maintainer.ReadProjectSource(budget.Context(t.Context(), tenant), hubfixture.Primary, fixture.Project.ID, runner.Binding.RunnerID, clock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source.AttemptsKnown {
+		t.Fatal("expected baseline AttemptsKnown=false with old missing-event attempt")
+	}
+	if !source.SetupAttemptsKnown {
+		t.Fatal("expected SetupAttemptsKnown=true when the 1h setup window has no partial attempts")
+	}
+
+	scheduler, err := hubmaintenance.New(maintenanceTenantRegistry{{Organization: string(hubfixture.Primary), Generation: 1}}, []hubmaintenance.Feature{h.Service.HealthPageMaintenanceFeature()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 12 {
+		if err := scheduler.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	page := readHealthFindingsHTTP(t, h.Handler(), fixture.Base, "open")
+	for _, item := range page.Items {
+		if item.Signal == "runner_setup_failures" {
+			t.Fatalf("stale runner_setup_failures did not resolve with partial baseline: %+v", item)
+		}
+	}
 }

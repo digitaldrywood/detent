@@ -146,6 +146,8 @@ Set up:
 
 - [Cloud onboarding](docs/cloud-onboarding.md): organizations, projects, workflow definitions, runner enrollment, and GitHub.
 - [Project delivery](docs/project-delivery.md): reliable validation, test ownership, capacity and releases as agent concurrency grows.
+- [Cross-model work and review](docs/cross-model-review.md): pair one backend/model for coding with another for in-session (`request_review`) and independent review.
+- [Remote check jobs](docs/remote-check-jobs.md): offload heavy tests and gates from local AI runners to warm Sprite or compute runners via the Hub.
 - [Self-hosted Hub operations](docs/hub-self-hosting.md): install, authentication, backup, and recovery.
 - [Local board migration](docs/hub-local-migration.md): preserve the old board, move a pilot project to a local Hub, verify, and roll back.
 - [Sprite runners](docs/sprite-runners.md): runners on Fly Sprites that wake when work arrives.

@@ -20,6 +20,38 @@ postgres_cutover_active() {
 	sudo -n test -f "$STATE/POSTGRES_CUTOVER"
 }
 
+prepare_postgres_schema() {
+	if ! postgres_cutover_active; then
+		return 0
+	fi
+	local candidate_supported candidate_hub candidate_registry candidate_auth candidate_platform candidate_hub_fingerprint candidate_registry_fingerprint candidate_auth_fingerprint candidate_platform_fingerprint candidate_postgres_supported migration_env
+	candidate_supported=$(binary_schema "$release") || {
+		echo "candidate binary schema metadata is unavailable; previous service remains selected" >&2
+		return 1
+	}
+	read -r candidate_hub candidate_registry candidate_auth candidate_platform candidate_hub_fingerprint candidate_registry_fingerprint candidate_auth_fingerprint candidate_platform_fingerprint candidate_postgres_supported <<<"$candidate_supported"
+	if [ "$candidate_postgres_supported" != true ]; then
+		echo "candidate binary does not declare PostgreSQL storage support; previous service remains selected" >&2
+		return 1
+	fi
+	if [ "${rollback_schema_known:-false}" = true ] \
+		&& [ "${rollback_platform_applicable:-false}" = true ] \
+		&& [ "$rollback_platform_schema_version" = "$candidate_platform" ] \
+		&& [ "$rollback_platform_schema_fingerprint" = "$candidate_platform_fingerprint" ] \
+		&& { [ "${rollback_hub_applicable:-false}" != true ] || { [ "$rollback_schema_version" = "$candidate_hub" ] && [ "$rollback_schema_fingerprint" = "$candidate_hub_fingerprint" ]; }; }; then
+		return 0
+	fi
+	migration_env="${POSTGRES_MIGRATION_ENV:-/etc/$NAME/migration.env}"
+	if ! sudo -n test -f "$migration_env" || sudo -n test -L "$migration_env"; then
+		echo "candidate $short requires PostgreSQL schema $candidate_platform ($candidate_platform_fingerprint); migration configuration $migration_env is absent; refusing activation before traffic switches" >&2
+		return 1
+	fi
+	if ! sudo -n sh -c 'set -eu; umask 077; . "$1"; : "${DETENT_MIGRATION_HOST:?}" "${DETENT_MIGRATION_PORT:?}" "${DETENT_MIGRATION_DATABASE:?}" "${DETENT_MIGRATION_USER:?}" "${DETENT_MIGRATION_PASSWORD:?}" "${DETENT_MIGRATION_SSLMODE:?}"; export DETENT_MIGRATION_PASSWORD; exec sudo -n --preserve-env=DETENT_MIGRATION_PASSWORD -u "$3" -- "$2" hub migrate-postgres --host "$DETENT_MIGRATION_HOST" --port "$DETENT_MIGRATION_PORT" --database "$DETENT_MIGRATION_DATABASE" --user "$DETENT_MIGRATION_USER" --password-env DETENT_MIGRATION_PASSWORD --sslmode "$DETENT_MIGRATION_SSLMODE"' _ "$migration_env" "$release" "$NAME"; then
+		echo "PostgreSQL schema migration failed for $short; refusing activation before traffic switches" >&2
+		return 1
+	fi
+}
+
 binary_postgres_supported() {
 	sudo -n -u "$NAME" "$1" version --format json 2>/dev/null | python3 -c 'import json,sys; v=json.load(sys.stdin); sys.exit(0 if v.get("postgres_storage_supported") is True else 1)'
 }
@@ -60,18 +92,27 @@ h = json.load(sys.stdin)
 keys = ("schema_version", "registry_schema_version", "auth_schema_version", "platform_schema_version")
 schemas = [h.get(key) for key in keys]
 fingerprint_keys = ("schema_fingerprint", "registry_schema_fingerprint", "auth_schema_fingerprint", "platform_schema_fingerprint")
-fingerprints = [h.get(key) or "-" for key in fingerprint_keys]
+fingerprints = [h.get(key, "") for key in fingerprint_keys]
 applicability_keys = ("hub_schema_applicable", "registry_schema_applicable", "auth_schema_applicable", "platform_schema_applicable")
 applicability = [h.get(key) for key in applicability_keys]
 facts_complete = h.get("schema_facts_complete")
+runs_migrations = h.get("migrations_running")
+status = h.get("status", "unavailable")
 commit = h.get("commit")
-if not isinstance(commit, str) or not commit or any(type(value) is not int or value < 0 for value in schemas) or any(type(value) is not bool for value in applicability) or type(facts_complete) is not bool or any(type(value) is not str for value in fingerprints):
+if (
+    any(type(value) is not str or not value or any(c.isspace() for c in value) for value in (commit, status))
+    or any(type(value) is not int or value < 0 for value in schemas)
+    or any(type(value) is not bool for value in (*applicability, facts_complete, runs_migrations))
+    or any(type(value) is not str for value in fingerprints)
+):
     sys.exit(1)
-if any(applicable and (len(fingerprint) != 64 or any(c not in "0123456789abcdef" for c in fingerprint)) for applicable, fingerprint in zip(applicability, fingerprints)):
+if any(applicable and fingerprint and (len(fingerprint) != 64 or any(c not in "0123456789abcdef" for c in fingerprint)) for applicable, fingerprint in zip(applicability, fingerprints)):
     sys.exit(1)
-if type(h.get("migrations_running")) is not bool:
+incomplete = any(applicable and (version == 0 or not fingerprint) for applicable, version, fingerprint in zip(applicability, schemas, fingerprints))
+if incomplete and (not runs_migrations or facts_complete):
     sys.exit(1)
-print("valid", h.get("status", "unavailable"), str(h["migrations_running"]).lower(), *schemas, *fingerprints, *(str(value).lower() for value in applicability), str(facts_complete).lower(), commit)'
+fingerprints = [fingerprint if applicable and fingerprint else "-" for applicable, fingerprint in zip(applicability, fingerprints)]
+print("progress" if incomplete else "valid", status, str(runs_migrations).lower(), *schemas, *fingerprints, *(str(value).lower() for value in applicability), str(facts_complete).lower(), commit)'
 }
 
 capture_previous_schema() {
@@ -80,7 +121,7 @@ capture_previous_schema() {
 	raw_health=$(read_health) || return 1
 	health=$(printf '%s' "$raw_health" | parse_health) || return 1
 	read -r health_valid status running schema registry auth platform hub_fingerprint registry_fingerprint auth_fingerprint platform_fingerprint hub_applicable registry_applicable auth_applicable platform_applicable facts_complete observed <<<"$health"
-	[[ "$health_valid" = valid && "$status" = ok && "$running" = false && "$facts_complete" = true && "$observed" = "$short"* && ( "$hub_applicable" != true || "$schema" =~ ^[1-9][0-9]*$ ) && ( "$registry_applicable" != true || "$registry" =~ ^[1-9][0-9]*$ ) && ( "$auth_applicable" != true || "$auth" =~ ^[1-9][0-9]*$ ) && ( "$platform_applicable" != true || "$platform" =~ ^[1-9][0-9]*$ ) ]] || return 1
+	[[ "$health_valid" = valid && "$status" = ok && "$running" = false && "$facts_complete" = true && "$observed" = "$short"* ]] || return 1
 	rollback_schema_known=true
 	rollback_schema_version=$schema
 	rollback_schema_fingerprint=$hub_fingerprint
@@ -96,8 +137,14 @@ capture_previous_schema() {
 	rollback_platform_applicable=$platform_applicable
 }
 
+health_wait_now() {
+	python3 -c 'import time; print(int(time.monotonic()))'
+}
+
 wait_healthy() {
 	local raw_health health health_valid status running schema registry auth platform hub_fingerprint registry_fingerprint auth_fingerprint platform_fingerprint hub_applicable registry_applicable auth_applicable platform_applicable facts_complete observed sample_valid
+	local no_progress_window=${1:-120} migration_window=${2:-3600} last_progress now window was_valid=false
+	last_progress=$(health_wait_now) || return 1
 	applied=0
 	applied_registry=0
 	applied_auth=0
@@ -136,8 +183,22 @@ wait_healthy() {
 		if [ -n "$raw_health" ]; then health=$(printf '%s' "$raw_health" | parse_health 2>/dev/null) || health="invalid unavailable false -1 -1 -1 -1 - - - - false false false false false unknown"; else health="missing unavailable false -1 -1 -1 -1 - - - - false false false false false unknown"; fi
 		read -r health_valid status running schema registry auth platform hub_fingerprint registry_fingerprint auth_fingerprint platform_fingerprint hub_applicable registry_applicable auth_applicable platform_applicable facts_complete observed <<<"$health"
 		if [ "$health_valid" != missing ]; then rollback_schema_known=false; fi
-	if [[ "$observed" = "$short"* && ( "$hub_applicable" != true || "$schema" =~ ^[1-9][0-9]*$ ) && ( "$registry_applicable" != true || "$registry" =~ ^[1-9][0-9]*$ ) && ( "$auth_applicable" != true || "$auth" =~ ^[1-9][0-9]*$ ) && ( "$platform_applicable" != true || "$platform" =~ ^[1-9][0-9]*$ ) ]]; then
+	now=$(health_wait_now) || return 1
+	if [[ "$observed" = "$short"* && ( "$health_valid" = valid || "$health_valid" = progress ) ]]; then
 	  sample_valid=true
+	  if [ "$was_valid" = false ] ||
+	     { [ "$hub_applicable" = true ] && (( schema > applied )); } ||
+	     { [ "$registry_applicable" = true ] && (( registry > applied_registry )); } ||
+	     { [ "$auth_applicable" = true ] && (( auth > applied_auth )); } ||
+	     { [ "$platform_applicable" = true ] && (( platform > applied_platform )); }; then
+	    last_progress=$now
+	  fi
+	  if [ "$hub_applicable" = true ] && (( schema > applied )); then applied=$schema; fi
+	  if [ "$registry_applicable" = true ] && (( registry > applied_registry )); then applied_registry=$registry; fi
+	  if [ "$auth_applicable" = true ] && (( auth > applied_auth )); then applied_auth=$auth; fi
+	  if [ "$platform_applicable" = true ] && (( platform > applied_platform )); then applied_platform=$platform; fi
+	fi
+	if [[ "$sample_valid" = true && "$health_valid" = valid ]]; then
 	  if [ "$running" = true ] || [ "$facts_complete" != true ]; then applied_final=false; else applied_final=true; fi
 	  if [ "$running" = false ] && [ "$facts_complete" = true ]; then
 		    rollback_schema_known=true
@@ -165,19 +226,22 @@ wait_healthy() {
 	    applied_platform_applicable=$platform_applicable
 	    applied_known=true
 	  fi
-	  if [ "$hub_applicable" = true ] && (( schema > applied )); then applied=$schema; fi
-	  if [ "$registry_applicable" = true ] && (( registry > applied_registry )); then applied_registry=$registry; fi
-	  if [ "$auth_applicable" = true ] && (( auth > applied_auth )); then applied_auth=$auth; fi
-	  if [ "$platform_applicable" = true ] && (( platform > applied_platform )); then applied_platform=$platform; fi
 	  if [ "$hub_applicable" = true ]; then applied_hub_fingerprint=$hub_fingerprint; fi
 	  if [ "$registry_applicable" = true ]; then applied_registry_fingerprint=$registry_fingerprint; fi
 	  if [ "$auth_applicable" = true ]; then applied_auth_fingerprint=$auth_fingerprint; fi
 	  if [ "$platform_applicable" = true ]; then applied_platform_fingerprint=$platform_fingerprint; fi
+	  if [[ "$status" = ok && "$running" = false && "$facts_complete" = true ]]; then return 0; fi
 	fi
-	    if [[ "$status" = ok && "$running" = false && "$facts_complete" = true && "$sample_valid" = true ]]; then return 0; fi
-    if [[ "$running" = true && "$observed" = "$short"* ]]; then
-      echo "startup migrations running; applied schema $applied" >&2
-    fi
+		if [[ "$running" = true && "$observed" = "$short"* ]]; then
+			echo "startup migrations running; applied schema $applied" >&2
+		fi
+		was_valid=$sample_valid
+		window=$no_progress_window
+		if [[ "$sample_valid" = true && "$running" = true ]]; then window=$migration_window; fi
+		if (( now - last_progress >= window )); then
+			echo "health check made no progress for $window seconds; migrations running: $running" >&2
+			return 1
+		fi
     sleep 2
 	done
 }
@@ -603,6 +667,9 @@ if [ -n "$previous" ]; then
 fi
 release=$candidate_release
 short=$candidate_short
+if ! prepare_postgres_schema; then
+	exit 1
+fi
 if ! prepare_socket_activation; then
 	if [ -n "$previous" ]; then sudo -n ln -sfn "$previous" "$OPT/detent"; fi
 	echo "socket activation configuration could not be prepared; previous service remains selected" >&2

@@ -62,7 +62,7 @@ func pgmcpcatSeed(t *testing.T, s *Service, org tracker.OrganizationID) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			version, err := eventstore.NewContent(s.runDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: org, ProjectID: tracker.ProjectID(project), WorkItemID: tracker.NativeWorkItemID(id), RecordID: id, Revision: 1}, raw)
+			version, err := eventstore.NewContent(s.RunDetailStore()).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{OrganizationID: org, ProjectID: tracker.ProjectID(project), WorkItemID: tracker.NativeWorkItemID(id), RecordID: id, Revision: 1}, raw)
 			if err != nil {
 				t.Fatal(err)
 			}

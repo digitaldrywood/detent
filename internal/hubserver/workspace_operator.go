@@ -39,7 +39,7 @@ func (s *Service) workspaceOperator() *workspacehub.Operator {
 		Logger:               func() *slog.Logger { return s.config.Logger },
 		HostedAudit:          s.hostedAudit,
 		Repository:           func() tenantstore.Repository { return s.config.TenantRepository },
-		AuthorizeAccessScope: s.authorizeAccessScope,
+		AuthorizeAccessScope: s.AuthorizeAccessScope,
 		HydrateActionRecord:  s.hydrateActionRecord,
 		NativeConflict:       operatorNativeConflict,
 		SafeChangeError:      hubSafeChangeError,

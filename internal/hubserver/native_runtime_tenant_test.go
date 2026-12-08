@@ -541,7 +541,7 @@ func TestPostgresOperatorReadsRejectRoleChanges(t *testing.T) {
 			identity := hubscope.OperatorIdentity(scope.Credential, "org_security")
 			ctx := operatortool.WithConnection(t.Context(), operatortool.Connection{Identity: identity, Resolve: func(context.Context) (operatortool.Authority, error) {
 				return operatortool.Authority{Identity: identity, Check: func(ctx context.Context, req operatortool.Requirement) error {
-					return repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error { return f.service.authorizeAccessScope(ctx, r, scope, false) })
+					return repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error { return f.service.AuthorizeAccessScope(ctx, r, scope, false) })
 				}}, nil
 			}})
 			changed := false

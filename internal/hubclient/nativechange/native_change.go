@@ -195,9 +195,6 @@ func (e *nativeExecution) settleIntegratedChange(ctx context.Context, detail tra
 					BaseSHA: refusal.BaseSHA, BaseRef: refusal.TargetBranch,
 					RefusalKind: refusal.Kind, Refusal: refusal.Reason, ConflictFiles: refusal.ConflictFiles,
 				}
-				if refusal.Kind == workspace.LandRefusalConflict {
-					landing.Path, landing.Waiting = "merge_resolution_pending", true
-				}
 				e.finalizationSource = &tracker.NativeChangeReference{ChangeID: detail.Change.ID, VersionID: version.ID, HeadSHA: version.HeadSHA}
 				e.finalizationAttempt = version.AttemptID
 				change.Changed, change.ChangeID, change.VersionID = true, detail.Change.ID, version.ID

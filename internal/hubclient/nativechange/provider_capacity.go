@@ -14,7 +14,20 @@ import (
 func (e *nativeExecution) validateProviderStart(identity tracker.NativeExecutionIdentity) error {
 	err := provider.ValidateStart(e.ProviderCapacity(), identity, e.scheduler.providerReports, e.unavailable)
 	if err != nil {
-		e.HostOperation("native.provider_start", e.scheduler.now(), err, false)
+		now := e.scheduler.now().UTC()
+		e.recordPreProviderRefusal(err)
+		e.HostOperation("native.provider_start", now, err, false)
+		signature := diagnosticErrorCode(err)
+		if normalized, normErr := tracker.NormalizeStartRefusalSignature(signature); normErr == nil {
+			signature = normalized
+		} else {
+			signature = "provider_start_refused"
+		}
+		e.preStartRefusal.CompareAndSwap(nil, &tracker.NativePreStartRefusal{
+			Stage:     tracker.StartRefusalStageProviderStart,
+			Signature: signature,
+			RefusedAt: now,
+		})
 	}
 	return err
 }
@@ -39,7 +52,7 @@ func (e *nativeExecution) SetPhaseProvider(ctx context.Context, requirement prov
 	var expected providercapacity.Requirement
 	if active := e.ProviderCapacity(); active != nil {
 		expected = active.Requirement
-		if expected == requirement {
+		if expected.Role == requirement.Role && expected.Backend == requirement.Backend {
 			return e.validateProviderStart(identity)
 		}
 	}
@@ -57,8 +70,10 @@ func (e *nativeExecution) SetPhaseProvider(ctx context.Context, requirement prov
 		}
 		return e.unavailable(err)
 	}
-	if current.ID != lease.ID || current.FencingToken != lease.FencingToken || current.ProviderReservation == nil || current.ProviderReservation.Requirement != requirement {
-		return e.unavailable(errors.New("hub returned a different phase provider reservation"))
+	if current.ID != lease.ID || current.FencingToken != lease.FencingToken || current.ProviderReservation == nil || current.ProviderReservation.Role != requirement.Role || current.ProviderReservation.Backend != requirement.Backend {
+		err := e.unavailable(errors.New("hub returned a different phase provider reservation"))
+		e.recordPreProviderRefusal(err)
+		return err
 	}
 	e.phaseReservation.Store(current.ProviderReservation)
 	return e.validateProviderStart(identity)

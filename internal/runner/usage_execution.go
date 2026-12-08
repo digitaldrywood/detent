@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/runner/agentselect"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -31,8 +33,8 @@ type usagePricer func(model string, input, cachedInput, output int64, backendKin
 const usageCurrency = "USD"
 
 func turnUsageEntry(result RunResult, sessionModel, backendKind string, price usagePricer, includeSession bool) (tracker.NativeUsage, bool) {
-	model := strings.TrimSpace(effectiveModel(
-		effectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model),
+	model := strings.TrimSpace(agentselect.EffectiveModel(
+		agentselect.EffectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model),
 		strings.TrimSpace(sessionModel),
 	))
 	if model == "" {
@@ -79,6 +81,14 @@ type turnUsageReporter struct {
 	revision  int64
 	startedAt time.Time
 	published *tracker.NativeUsage
+}
+
+func sessionUsageSourceID(sessionID int64, turn int) string {
+	base := "session_" + strconv.FormatInt(sessionID, 10)
+	if turn <= 1 {
+		return base
+	}
+	return base + "_turn_" + strconv.Itoa(turn)
 }
 
 func (u *turnUsageReporter) report(ctx context.Context, execution Execution, result RunResult, model, backend string, price usagePricer, finished bool) error {

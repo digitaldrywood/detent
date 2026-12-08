@@ -47,7 +47,7 @@ func (s *Service) accessOps() *accessops.Service {
 		OrganizationBase:         hostedOrganizationBase,
 		FlySpritesToken:          flySpritesToken,
 		ErrHostedDatabaseBinding: ErrHostedDatabaseBinding,
-		AuthorizeScope:           s.authorizeAccessScope,
+		AuthorizeScope:           s.AuthorizeAccessScope,
 		AccessAuthority:          s.accessAuthority,
 		HostedMutationIdentity:   s.hostedMutationIdentity,
 		HostedMemberIdentity:     s.hostedMemberIdentity,
@@ -63,7 +63,7 @@ func (s *Service) accessOps() *accessops.Service {
 		NewCursorSecret: func(org tracker.OrganizationID) (accessstore.Secret, accessstore.SecretAudit, error) {
 			return newNativeCursorSecret(s.config, org)
 		},
-		RunDetailStore: s.runDetailStore,
+		RunDetailStore: s.RunDetailStore,
 		DecodeAccountFields: func(event string) accessops.AccountReceipt {
 			r := decodeAccountFields(event)
 			return accessops.AccountReceipt{Kind: r.Kind, Retry: r.Retry}
@@ -91,10 +91,10 @@ func (s *Service) accessOps() *accessops.Service {
 		},
 		SecretActor:            secretActor,
 		ValidateSpritesToken:   validateSpritesToken,
-		FallbackSpritesSecret:  resolveSpritesSecret,
+		FallbackSpritesSecret:  ResolveSpritesSecret,
 		APIBearerToken:         apiBearerToken,
 		AuthenticateAPIRequest: s.authenticateAPIRequest,
-		NativeAPIError:         func(c echo.Context, err error) error { return s.nativeAPIError(c, err) },
+		NativeAPIError:         func(c echo.Context, err error) error { return s.NativeAPIError(c, err) },
 		HostedJSONError:        s.hostedJSONError,
 		HostedAudit:            s.hostedAudit,
 	})
@@ -108,7 +108,7 @@ func validateCredentialMaintenance(cfg Config) error {
 	return accessops.ValidateCredentialMaintenance(cfg.CredentialMaintenance, cfg.Hosted, cfg.ListenAddress, cfg.TrustedProxy)
 }
 
-func (s *Service) accessRead(ctx context.Context, organization tracker.OrganizationID, read func(tenantstore.Reader) error) error {
+func (s *Service) AccessRead(ctx context.Context, organization tracker.OrganizationID, read func(tenantstore.Reader) error) error {
 	if s.config.AccessRepository == nil {
 		return hubapi.NativeWorkItemStorageUnavailable()
 	}
@@ -129,7 +129,7 @@ func (s *Service) accessOrganization() tracker.OrganizationID {
 func (s *Service) accessAuthority(scope hubscope.NativeScope, write bool) accessstore.Authority {
 	return hubauth.Authority(s.authInput(scope), write)
 }
-func (s *Service) authorizeAccessScope(ctx context.Context, r accessstore.Reader, scope hubscope.NativeScope, write bool) error {
+func (s *Service) AuthorizeAccessScope(ctx context.Context, r accessstore.Reader, scope hubscope.NativeScope, write bool) error {
 	return hubapi.FromFeatureError(s.requestAuth().Authorize(ctx, r, s.authInput(scope), write))
 }
 func (s *Service) accessWebSession(ctx context.Context, hash string, now time.Time) (auth.Session, error) {
@@ -154,7 +154,7 @@ func (s *Service) ensureEntryServicePrincipal(ctx context.Context, claims clouda
 }
 
 func (s *Service) accessDirectoryService() *accessdirectory.Service {
-	return accessdirectory.New(accessdirectory.Deps{Repository: s.config.AccessRepository, Organization: s.accessOrganization(), Now: s.config.Clock, Claims: hostedSharedClaims, Error: func(c echo.Context, err error) error { return s.nativeAPIError(c, hubapi.FromFeatureError(err)) }, Invalid: s.invalidAPIRequest})
+	return accessdirectory.New(accessdirectory.Deps{Repository: s.config.AccessRepository, Organization: s.accessOrganization(), Now: s.config.Clock, Claims: hostedSharedClaims, Error: func(c echo.Context, err error) error { return s.NativeAPIError(c, hubapi.FromFeatureError(err)) }, Invalid: s.InvalidAPIRequest})
 }
 func (s *Service) hostedPlatformUsers(c echo.Context) error {
 	return s.accessDirectoryService().ServeHTTP(c)
@@ -188,8 +188,8 @@ func (s *Service) storeHostedMember(ctx context.Context, identity auth.Identity,
 }
 
 func (s *Service) accessReceiptsService() *accessreceipts.Service {
-	return accessreceipts.New(accessreceipts.Deps{Repository: s.config.AccessRepository, TenantRepository: s.config.TenantRepository, Organization: tracker.OrganizationID(s.appOrganizationID()), Now: s.config.Clock, Details: s.runDetailStore(), ResolveJSON: func(ctx context.Context, raw []byte) ([]byte, error) {
-		return hubcontent.ResolveStorageJSON(s.contentContext(ctx), raw)
+	return accessreceipts.New(accessreceipts.Deps{Repository: s.config.AccessRepository, TenantRepository: s.config.TenantRepository, Organization: tracker.OrganizationID(s.appOrganizationID()), Now: s.config.Clock, Details: s.RunDetailStore(), ResolveJSON: func(ctx context.Context, raw []byte) ([]byte, error) {
+		return hubcontent.ResolveStorageJSON(s.ContentContext(ctx), raw)
 	}})
 }
 func (s *Service) accessReceiptCommand(ctx context.Context, c hostedCommand) accessreceipts.Command {
@@ -352,7 +352,7 @@ func (s *Service) rewrapAccessSecrets(ctx context.Context) error {
 func (s *Service) MaintainSecret(ctx context.Context, organization tracker.OrganizationID, after SecretCursor) (SecretCursor, bool, error) {
 	return s.accessOps().MaintainSecret(ctx, organization, after)
 }
-func (s *Service) resolveSpritesSecret(ctx context.Context, db hubapi.NativeQueryer, scope hubscope.NativeScope) (hubscope.NativeScope, string, hubsecrets.Envelope, error) {
+func (s *Service) ResolveSpritesSecret(ctx context.Context, db hubapi.NativeQueryer, scope hubscope.NativeScope) (hubscope.NativeScope, string, hubsecrets.Envelope, error) {
 	return s.accessOps().ResolveSpritesSecret(ctx, db, scope)
 }
 

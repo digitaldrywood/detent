@@ -381,8 +381,13 @@ func assertActivityRunLookupReturnsScopedEvents(t *testing.T, admin *sql.DB) {
 
 func assertActivityRunLookupFailsClosed(t *testing.T, admin *sql.DB) {
 	t.Helper()
-	if _, err := admin.ExecContext(t.Context(), `INSERT INTO collaboration_events(organization_id,project_id,work_item_id,id,sequence,type,schema_version,actor_kind,actor_principal_id,event_revision,recorded_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes,attempt_id)
- SELECT e.organization_id,e.project_id,e.work_item_id,'foreign_project_event',90000,e.type,e.schema_version,e.actor_kind,e.actor_principal_id,e.event_revision,e.recorded_at,e.payload_object_key,e.payload_sha256,e.payload_bytes,e.payload_content_bytes,'project_1_item_1'
+	if _, err := admin.ExecContext(t.Context(), `INSERT INTO collaboration_events(organization_id,project_id,work_item_id,id,sequence,type,schema_version,actor_kind,actor_principal_id,event_revision,recorded_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes,run_id,attempt_id)
+ SELECT e.organization_id,e.project_id,e.work_item_id,'human_blocker_transition',89999,'workflow.transitioned',e.schema_version,'human','example-human',e.event_revision,e.recorded_at,e.payload_object_key,e.payload_sha256,e.payload_bytes,e.payload_content_bytes,'','project_1_item_2'
+ FROM collaboration_events e WHERE e.organization_id='org_first' AND e.attempt_id='project_1_item_2' ORDER BY e.sequence DESC LIMIT 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(t.Context(), `INSERT INTO collaboration_events(organization_id,project_id,work_item_id,id,sequence,type,schema_version,actor_kind,actor_principal_id,event_revision,recorded_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes,run_id,attempt_id)
+ SELECT e.organization_id,e.project_id,e.work_item_id,'foreign_project_event',90000,e.type,e.schema_version,e.actor_kind,e.actor_principal_id,e.event_revision,e.recorded_at,e.payload_object_key,e.payload_sha256,e.payload_bytes,e.payload_content_bytes,'run_foreign','project_1_item_1'
  FROM collaboration_events e WHERE e.organization_id='org_first' AND e.attempt_id='project_2_item_1' ORDER BY e.sequence DESC LIMIT 1`); err != nil {
 		t.Fatal(err)
 	}

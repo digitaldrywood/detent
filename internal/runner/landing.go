@@ -21,9 +21,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
+	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/tracker"
-	"github.com/digitaldrywood/detent/internal/workpad"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
@@ -40,7 +40,7 @@ func NativeLandingIdentity(at time.Time) agentidentity.Identity {
 // base branch the forge protects) is reported on the run for the
 // orchestrator to hand back to review with its reason; only an
 // infrastructure failure fails the run.
-func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing LandingExecution, backend workspace.Backend, info workspace.Info, issue workspace.Issue, policy workerGitHubPolicy, prepared *NativeLandingTarget) (runResult RunResult, runErr error) {
+func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing LandingExecution, backend workspace.Backend, info workspace.Info, issue workspace.Issue, policy workergithub.Policy, prepared *NativeLandingTarget) (runResult RunResult, runErr error) {
 	if req.Execution != nil {
 		if err := req.Execution.Validate(ctx); err != nil {
 			return RunResult{}, err
@@ -53,21 +53,6 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 		}
 		return RunResult{}, fmt.Errorf("resolve landing target: %w", err)
 	}
-	landingStarted := prepared != nil && !prepared.MergeResolution
-	startLanding := func() error {
-		if runtime, ok := req.Execution.(LandingRuntimeExecution); ok && !landingStarted {
-			if err := runtime.StartLanding(ctx, req.WorkAttemptID, req.Generation); err != nil {
-				return err
-			}
-			landingStarted = true
-		}
-		return nil
-	}
-	defer func() {
-		if !runResult.TurnStarted && (target.MergeResolution || prepared != nil && prepared.MergeResolution) {
-			runErr = errors.Join(runErr, startLanding())
-		}
-	}()
 	if previous := prepared; previous != nil {
 		if previous.ChangeID != target.ChangeID || previous.VersionID != target.VersionID || previous.HeadSHA != target.HeadSHA || previous.BaseSHA != target.BaseSHA || previous.BaseRef != target.BaseRef || previous.SourceMergeSHA != target.SourceMergeSHA || previous.SecurityAudit != target.SecurityAudit || previous.Repository != target.Repository || previous.PublicationRepository != target.PublicationRepository || previous.Method != target.Method || previous.GitHubPullRequest != target.GitHubPullRequest || !reflect.DeepEqual(previous.External, target.External) {
 			return r.refusedLanding(req, *previous, workspace.LandRefusalHeadMoved, "the reviewed version changed during workspace preparation"), nil
@@ -121,115 +106,6 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 		}
 	}
 	var result workspace.LandResult
-	land := func() {
-		if options.Validation, err = validateLandingHead(gate.WithPipelineRecorder(ctx, "landing_validation", func(timing gate.PipelineTiming) { r.recordPipeline(req, timing) }), backend, info, issue, options); err == nil {
-			result, err = lander.LandChange(ctx, info, issue, options)
-		}
-	}
-	needsResolution := target.MergeResolution && !target.GitHubPullRequest
-	resolutionOptions := options
-	resolutionOptions.PreserveSourceHistory = req.phaseContinuation != nil && info.PublicationBranch != ""
-	attemptedLanding := !target.GitHubPullRequest && !needsResolution
-	if attemptedLanding {
-		land()
-		var conflict *workspace.LandRefusal
-		if !req.RetainItemWorkspace && landingProviderReservation(req.Execution) != nil &&
-			result.Path == "merge_resolution_pending" && errors.As(err, &conflict) && conflict.Kind == workspace.LandRefusalConflict {
-			needsResolution = true
-			resolutionOptions.ExpectedBaseSHA = result.BaseBefore
-			resolutionOptions.TargetBranch = result.BaseRef
-			err = nil
-			for _, timing := range result.Pipeline {
-				r.recordPipeline(req, timing)
-			}
-			result = workspace.LandResult{}
-		}
-	}
-	if needsResolution && !attemptedLanding {
-		if resolver, ok := backend.(workspace.LandingConflictResolver); ok {
-			var base string
-			var conflicted bool
-			base, conflicted, err = resolver.InspectLandingConflict(ctx, info, issue, options)
-			if err == nil {
-				needsResolution = conflicted
-				if conflicted {
-					resolutionOptions.ExpectedBaseSHA = base
-				} else {
-					err = startLanding()
-				}
-			}
-		}
-	}
-	if needsResolution && err == nil {
-		resolver, canResolve := backend.(workspace.LandingConflictResolver)
-		if canResolve {
-			resolved, turn, resolveErr := r.resolveNativeLanding(ctx, req, resolver, info, issue, resolutionOptions, startLanding)
-			if !turn.TurnStarted {
-				if startErr := startLanding(); startErr != nil {
-					resolveErr = errors.Join(resolveErr, startErr)
-				}
-			}
-			defer func() {
-				runResult.Tokens = turn.Tokens
-				runResult.Model, runResult.TokenUSD, runResult.RateLimits = turn.Model, turn.TokenUSD, turn.RateLimits
-				runResult.BillingMode, runResult.ReportedCostMicros, runResult.CostSource, runResult.Compute = turn.BillingMode, turn.ReportedCostMicros, turn.CostSource, turn.Compute
-				runResult.TurnStarted, runResult.TurnCount = turn.TurnStarted, turn.TurnCount
-				runResult.TurnStartRefused, runResult.budgetProjection = turn.TurnStartRefused, turn.budgetProjection
-				if !turn.RuntimeIdentity.IsZero() {
-					runResult.RuntimeIdentity = turn.RuntimeIdentity
-				}
-			}()
-			if turn.BudgetRefusal != nil {
-				return turn, nil
-			}
-			if resolveErr != nil {
-				var validation *workspace.ValidationError
-				if ctx.Err() != nil || !turn.TurnStarted || (!errors.Is(resolveErr, workspace.ErrMergeResolutionInvalid) && !errors.As(resolveErr, &validation)) {
-					err = resolveErr
-				} else {
-					conflicts := landingConflictSummary(resolved.ConflictFiles)
-					refused := r.refusedLanding(req, target, workspace.LandRefusalConflict, fmt.Sprintf("Merge resolution did not complete. %s. %s", conflicts, resolveErr))
-					refused.NativeLanding.Path = "merge_resolution_failed"
-					refused.NativeLanding.ConflictFiles = resolved.ConflictFiles
-					if resolved.Gate.Command != "" {
-						refused.NativeLanding.Gate = &resolved.Gate
-						refused.NativeLanding.GateFailed = resolved.Gate.ExitCode != 0
-					}
-					if !req.RetainItemWorkspace && errors.Is(resolveErr, workspace.ErrLandingConflictUnresolved) {
-						action := "How should the reviewed change be combined with the current base? " + conflicts + "."
-						refused.FinalMessage = workpad.BlockedDetail(refused.FinalMessage, action)
-					}
-					return refused, nil
-				}
-			}
-			if resolveErr == nil && !resolved.Unchanged {
-				publication, ok := req.Execution.(MergeResolutionExecution)
-				if !ok {
-					return turn, fmt.Errorf("%w: merge resolution publication is unavailable", ErrExecutionAuthorityUnavailable)
-				}
-				if err := publication.PrepareMergeResolution(ctx); err != nil {
-					return turn, err
-				}
-				if recorder, ok := req.Execution.(SourceValidationExecution); ok && resolved.Gate.Command != "" {
-					if err := recorder.RecordSourceValidation(ctx, resolved.Gate); err != nil {
-						return turn, err
-					}
-				}
-				turn.FinalState = FinalStateCompleted
-				turn.FinalMessage = "Merge resolution changed the reviewed diff; publish the resolved source for review."
-				turn.NativeChange = &NativeChange{MergeResolution: true, Changed: true, BaseSHA: resolved.BaseSHA, HeadSHA: resolved.HeadSHA}
-				return turn, nil
-			}
-			if resolveErr == nil {
-				if err := startLanding(); err != nil {
-					return turn, err
-				}
-				options.Resolution = &resolved
-			}
-		} else {
-			return RunResult{}, fmt.Errorf("%w: workspace cannot resolve landing conflicts", ErrExecutionAuthorityUnavailable)
-		}
-	}
 	defer func() {
 		if runResult.NativeLanding != nil {
 			var command *workspace.CommandError
@@ -249,42 +125,39 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 			}
 		}
 	}()
-	if err == nil {
-		if target.GitHubPullRequest {
-			scope := connector.RESTScopeFromContext(ctx)
-			if scope == nil {
-				started := time.Now()
-				scope = &connector.RESTScope{Name: "native_landing", ProjectID: r.projectID}
-				ctx = connector.WithRESTScope(ctx, scope)
-				defer func() { runResult.GitHubScope = runobserve.GitHubScope(scope, started) }()
-			}
-			scope.Set("merging", "land")
-			githubLander, supported := backend.(workspace.GitHubPRLander)
-			if !supported {
-				return RunResult{}, errors.New("workspace backend cannot land through a GitHub pull request")
-			}
-			if issue.Landing != nil {
-				options.GitHubClient = issue.Landing.GitHubClient
-			}
-			if options.GitHubClient == nil {
-				client, resolvedPolicy, clientErr := r.nativeLandingGitHubClient(ctx, req, policy)
-				if clientErr != nil {
-					return RunResult{}, clientErr
-				}
-				options.GitHubClient = client
-				defer func() {
-					usage := client.FlushRESTRateLimitUsage()
-					runResult.GitHubRESTUsage = &usage
-					runResult.GitHubRESTConsumer = resolvedPolicy.budgetConsumer()
-				}()
-			}
-			result, err = githubLander.LandChangeViaGitHub(ctx, info, issue, options)
-		} else if !attemptedLanding || options.Resolution != nil {
-			land()
+	if target.GitHubPullRequest {
+		scope := connector.RESTScopeFromContext(ctx)
+		if scope == nil {
+			started := time.Now()
+			scope = &connector.RESTScope{Name: "native_landing", ProjectID: r.projectID}
+			ctx = connector.WithRESTScope(ctx, scope)
+			defer func() { runResult.GitHubScope = runobserve.GitHubScope(scope, started) }()
 		}
-	}
-	if target.MergeResolution && !target.GitHubPullRequest && result.MergeSHA != "" && result.Gate.Command == "" && workspace.ValidationCoversHead(options.Validation, options.ValidationCommand, options.HeadSHA) {
-		result.Gate = *options.Validation
+		scope.Set("merging", "land")
+		githubLander, supported := backend.(workspace.GitHubPRLander)
+		if !supported {
+			return RunResult{}, errors.New("workspace backend cannot land through a GitHub pull request")
+		}
+		if issue.Landing != nil {
+			options.GitHubClient = issue.Landing.GitHubClient
+		}
+		if options.GitHubClient == nil {
+			client, resolvedPolicy, clientErr := r.nativeLandingGitHubClient(ctx, req, policy)
+			if clientErr != nil {
+				return RunResult{}, clientErr
+			}
+			options.GitHubClient = client
+			defer func() {
+				usage := client.FlushRESTRateLimitUsage()
+				runResult.GitHubRESTUsage = &usage
+				runResult.GitHubRESTConsumer = resolvedPolicy.BudgetConsumer()
+			}()
+		}
+		result, err = githubLander.LandChangeViaGitHub(ctx, info, issue, options)
+	} else {
+		if options.Validation, err = validateLandingHead(gate.WithPipelineRecorder(ctx, "landing_validation", func(timing gate.PipelineTiming) { r.recordPipeline(req, timing) }), backend, info, issue, options); err == nil {
+			result, err = lander.LandChange(ctx, info, issue, options)
+		}
 	}
 	if err == nil && result.CI != nil && result.CI.State == "pending" {
 		waiting := r.refusedLanding(req, target, "", "waiting for required CI on "+result.CI.HeadSHA)
@@ -372,9 +245,6 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 			telemetry.WorkAttemptIDKey, req.WorkAttemptID, "change", target.ChangeID, "version", target.VersionID, "merge_sha", result.MergeSHA, "error", err.Error())
 	}
 	landed := NativeLanding{Incorporation: result.Incorporation, SecurityAudit: result.SecurityAudit, Pipeline: result.Pipeline, PipelineDropped: result.PipelineDropped, Path: result.Path, Packages: result.Packages, CI: result.CI, ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: target.HeadSHA, BaseSHA: result.BaseBefore, Landed: true, MergeSHA: result.MergeSHA, BaseRef: result.BaseRef, Method: result.Method, Rebased: result.Rebased}
-	if options.Resolution != nil {
-		landed.ConflictFiles = options.Resolution.ConflictFiles
-	}
 	if result.Gate.Command != "" {
 		landed.Gate = &result.Gate
 	}
@@ -393,23 +263,6 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 	r.logWorkerEvent(req.Issue, "worker_native_landed",
 		telemetry.WorkAttemptIDKey, req.WorkAttemptID, "change", target.ChangeID, "version", target.VersionID, "merge_sha", result.MergeSHA, "base_ref", result.BaseRef, "method", result.Method)
 	return RunResult{FinalState: FinalStateCompleted, Output: RunOutputNativeLanded, NativeLanding: &landed, ForgeWriteCompleted: target.GitHubPullRequest}, nil
-}
-
-func landingConflictSummary(files []string) string {
-	const maxPaths, maxPathRunes = 3, 120
-	if len(files) == 0 {
-		return "No conflicting paths were recorded"
-	}
-	paths := files[:min(len(files), maxPaths)]
-	sample := make([]string, 0, len(paths))
-	for _, path := range paths {
-		runes := []rune(path)
-		if len(runes) > maxPathRunes {
-			path = string(runes[:maxPathRunes]) + "…"
-		}
-		sample = append(sample, path)
-	}
-	return fmt.Sprintf("Conflicting paths (%d total) include %s", len(files), strings.Join(sample, ", "))
 }
 
 func validateLandingHead(ctx context.Context, backend workspace.Backend, info workspace.Info, issue workspace.Issue, options workspace.LandOptions) (*gate.CommandResult, error) {
@@ -465,7 +318,7 @@ func (r *Runner) refusedLanding(_ RunRequest, target NativeLandingTarget, kind, 
 	}}
 }
 
-func newNativeLandingGitHubClient(policy workerGitHubPolicy, token string) (*github.Client, error) {
+func newNativeLandingGitHubClient(policy workergithub.Policy, token string) (*github.Client, error) {
 	return github.NewClient(github.ClientConfig{
 		Endpoint:                   policy.GraphQLURL,
 		TokenSource:                github.StaticTokenSource(token),
@@ -475,18 +328,18 @@ func newNativeLandingGitHubClient(policy workerGitHubPolicy, token string) (*git
 	})
 }
 
-func (r *Runner) nativeLandingGitHubClient(ctx context.Context, req RunRequest, policy workerGitHubPolicy) (*github.Client, workerGitHubPolicy, error) {
+func (r *Runner) nativeLandingGitHubClient(ctx context.Context, req RunRequest, policy workergithub.Policy) (*github.Client, workergithub.Policy, error) {
 	var err error
 	if policy.Token == "" {
 		workflow, _, _, _ := r.runtimeSnapshot()
-		policy, err = newWorkerGitHubPolicy(ctx, workflow.Config, r.projectID, req.Issue.Identifier, r.lookupEnv, nil, nil, r.logger)
+		policy, err = workergithub.NewPolicy(ctx, workflow.Config, r.projectID, req.Issue.Identifier, r.lookupEnv, nil, nil, r.logger)
 		if err != nil {
 			return nil, policy, err
 		}
 	}
 	token := policy.Token
 	if token == "" {
-		token, err = resolveWorkerGitHubToken(ctx, defaultWorkerGitHubToken, workerGitHubTokenResolutionOptions{})
+		token, err = workergithub.ResolveToken(ctx, workergithub.DefaultToken, workergithub.TokenResolutionOptions{})
 		if err != nil {
 			return nil, policy, err
 		}
@@ -551,7 +404,7 @@ func (r *Runner) nativeReviewThreadTools(req RunRequest) ([]AgentTool, AgentTool
 			}
 		}
 
-		client, _, err := r.nativeLandingGitHubClient(ctx, req, workerGitHubPolicy{})
+		client, _, err := r.nativeLandingGitHubClient(ctx, req, workergithub.Policy{})
 		if err != nil {
 			return AgentToolResult{}, err
 		}
@@ -615,7 +468,7 @@ func (r *Runner) nativeReviewConversationsCleared(ctx context.Context, req RunRe
 	if !target.GitHubPullRequest || target.External == nil {
 		return false, nil
 	}
-	client, _, err := r.nativeLandingGitHubClient(ctx, req, workerGitHubPolicy{})
+	client, _, err := r.nativeLandingGitHubClient(ctx, req, workergithub.Policy{})
 	if err != nil {
 		return false, err
 	}

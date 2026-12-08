@@ -795,6 +795,19 @@ Hub. Runtime credentials must not gain migration privileges. Startup checks
 roles, forced row-level security and schema compatibility and refuses unsafe or
 unsupported settings.
 
+Automated CI deploys (`deploy/hub/deploy-from-ci.sh`) check the candidate
+binary's schema metadata against the running Hub before switching the release
+symlink or restarting the unit. When a post-cutover deploy requires a schema
+change (or the previous health sample is unavailable), the script reads a
+root-only (`0600`, non-symlink) environment file at `/etc/<service>/migration.env`
+(overridable with `POSTGRES_MIGRATION_ENV`) containing
+`DETENT_MIGRATION_HOST`, `DETENT_MIGRATION_PORT`, `DETENT_MIGRATION_DATABASE`,
+`DETENT_MIGRATION_USER`, `DETENT_MIGRATION_PASSWORD` and
+`DETENT_MIGRATION_SSLMODE`, and runs the candidate binary's
+`hub migrate-postgres` as the unprivileged service user before activation. If
+`migration.env` is absent or migration fails, activation is refused before
+traffic switches.
+
 Preserve the verified pre-upgrade PostgreSQL backup and object references. Never
 manually advance the schema ledger, overwrite the live database with a rehearsed
 copy, or point an incompatible binary at an upgraded database. Use a compatible

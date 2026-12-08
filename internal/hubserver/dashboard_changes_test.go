@@ -82,7 +82,7 @@ func testDashboardChangeLog(t *testing.T) {
 		}
 		return owner.UpdateWorkspaceSession(ctx, postgres.WorkspaceUpdate{OrganizationID: scope.Organization, ProjectID: scope.Project, ID: id, ExpectedRevision: current.Revision, ExpectedRunnerID: current.RunnerID, ExpectedLeaseID: current.LeaseID, ExpectedFencingToken: current.FencingToken, RunnerID: current.RunnerID, MachineID: current.MachineID, LeaseID: current.LeaseID, FencingToken: current.FencingToken, State: state, UpdatedAt: now.Add(time.Second)})
 	}
-	command, err := f.service.runDetailStore().StoreDetail(ctx, string(f.project.OrganizationID), []byte("true"))
+	command, err := f.service.RunDetailStore().StoreDetail(ctx, string(f.project.OrganizationID), []byte("true"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func testDashboardChangeLog(t *testing.T) {
 			}
 		}
 	})
-	contract, err := f.service.runDetailStore().StoreDetail(ctx, string(f.project.OrganizationID), []byte(`{"human_action":"Choose an option"}`))
+	contract, err := f.service.RunDetailStore().StoreDetail(ctx, string(f.project.OrganizationID), []byte(`{"human_action":"Choose an option"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +220,7 @@ func testDashboardChangeLog(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		activity, err := eventstore.NewContent(f.service.runDetailStore()).PrepareEvent(ctx, scope.Organization, activityRaw)
+		activity, err := eventstore.NewContent(f.service.RunDetailStore()).PrepareEvent(ctx, scope.Organization, activityRaw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -235,7 +235,7 @@ func testDashboardChangeLog(t *testing.T) {
 					return err
 				}
 				item.Title = "Updated dashboard item"
-				_, err = updateDashboardWorkItem(ctx, w, eventstore.NewContent(f.service.runDetailStore()), item)
+				_, err = updateDashboardWorkItem(ctx, w, eventstore.NewContent(f.service.RunDetailStore()), item)
 				return err
 			}},
 			{"human_action", string(issues[i].WorkItemID), 3, func(w tenantstore.Writer) error {
@@ -244,7 +244,7 @@ func testDashboardChangeLog(t *testing.T) {
 					return err
 				}
 				item.IssueContractObjectKey = &contract.Key
-				_, err = updateDashboardWorkItem(ctx, w, eventstore.NewContent(f.service.runDetailStore()), item)
+				_, err = updateDashboardWorkItem(ctx, w, eventstore.NewContent(f.service.RunDetailStore()), item)
 				return err
 			}},
 			{"lane", string(scope.Project), -1, func(w tenantstore.Writer) error {
@@ -613,7 +613,7 @@ func testDashboardChangeLog(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				return writeDashboardWorkItemVersion(ctx, w, eventstore.NewContent(f.service.runDetailStore()), item)
+				return writeDashboardWorkItemVersion(ctx, w, eventstore.NewContent(f.service.RunDetailStore()), item)
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -652,7 +652,7 @@ func testDashboardChangeLog(t *testing.T) {
 			}
 			item.Title = "After snapshot"
 			item.Archived = true
-			_, err = updateDashboardWorkItem(ctx, w, eventstore.NewContent(f.service.runDetailStore()), item)
+			_, err = updateDashboardWorkItem(ctx, w, eventstore.NewContent(f.service.RunDetailStore()), item)
 			return err
 		}); err != nil {
 			t.Fatal(err)
@@ -695,7 +695,7 @@ func testDashboardChangeLog(t *testing.T) {
 			if err != nil || health.ChangeSequence != head(scope).Sequence {
 				t.Fatalf("health snapshot=%+v: %v", health, err)
 			}
-			runtime, err := f.service.readNativeRuntime(ctx, scope, string(issues[i].WorkItemID), "")
+			runtime, err := f.service.ReadNativeRuntime(ctx, scope, string(issues[i].WorkItemID), "")
 			if err != nil || runtime.ChangeSequence != head(scope).Sequence {
 				t.Fatalf("runtime watermark=%d: %v", runtime.ChangeSequence, err)
 			}
@@ -743,7 +743,7 @@ func testDashboardChangeLog(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					ref, err := fixture.service.runDetailStore().StoreDetail(ctx, string(scope.Organization), raw)
+					ref, err := fixture.service.RunDetailStore().StoreDetail(ctx, string(scope.Organization), raw)
 					if err != nil {
 						t.Fatal(err)
 					}

@@ -143,7 +143,7 @@ func TestNativeCredentialAdministration(t *testing.T) {
 	if err := f.service.grantNativeTokenFor(t.Context(), token.ID, string(f.project.OrganizationID), string(f.project.ID)); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.service.accessRead(t.Context(), f.project.OrganizationID, func(r tenantstore.Reader) error {
+	if err := f.service.AccessRead(t.Context(), f.project.OrganizationID, func(r tenantstore.Reader) error {
 		row, err := r.AccessCredential(t.Context(), token.ID)
 		if err != nil {
 			return err
@@ -260,7 +260,7 @@ func TestNativeCredentialAdministration(t *testing.T) {
 			runner := prepareRunner(t, fixture, runnerauth.Read, runnerauth.Heartbeat)
 			runner.enroll(t)
 			var runnerCredential string
-			if err := f.service.accessRead(t.Context(), scope.organization, func(r tenantstore.Reader) error {
+			if err := f.service.AccessRead(t.Context(), scope.organization, func(r tenantstore.Reader) error {
 				identity, err := r.RunnerIdentity(t.Context(), runner.binding.RunnerID)
 				runnerCredential = identity.TokenID
 				return err
@@ -268,7 +268,7 @@ func TestNativeCredentialAdministration(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := f.service.accessWrite(t.Context(), scope.organization, func(w tenantstore.Writer) error {
-				for _, id := range []string{"000_metadata_a", "000_metadata_b", "000_metadata_c"} {
+				for _, id := range []string{"00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003"} {
 					if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{OrganizationID: scope.organization, ID: id, Name: id + " " + string(scope.organization), Hash: "secret_" + id + "_" + string(scope.organization), Fingerprint: "listed_" + string(scope.organization), Scope: "operator", CreatedAt: now, UpdatedAt: now, ProjectAccess: "selected", Kind: "service"}); err != nil {
 						return err
 					}
@@ -282,8 +282,8 @@ func TestNativeCredentialAdministration(t *testing.T) {
 				offset, limit, next int
 				ids                 []string
 			}{
-				{name: "first credential page", limit: 2, ids: []string{"000_metadata_a", "000_metadata_b"}, next: 2},
-				{name: "credential page continuation", offset: 2, limit: 1, ids: []string{"000_metadata_c"}, next: 3},
+				{name: "first credential page", limit: 2, ids: []string{"00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"}, next: 2},
+				{name: "credential page continuation", offset: 2, limit: 1, ids: []string{"00000000-0000-0000-0000-000000000003"}, next: 3},
 				{name: "credential offset past end", offset: 100000, limit: 200},
 			} {
 				t.Run(scope.name+"/"+test.name, func(t *testing.T) {
@@ -336,7 +336,7 @@ func TestNativeCredentialAdministration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, secret := range []string{runnerCredential, runner.redemption.Credential, "secret_000_metadata_a_" + string(scope.organization), "metadata_paged_" + string(scope.organization), "token_hash"} {
+			for _, secret := range []string{runnerCredential, runner.redemption.Credential, "secret_00000000-0000-0000-0000-000000000001_" + string(scope.organization), "metadata_paged_" + string(scope.organization), "token_hash"} {
 				if strings.Contains(string(encoded), secret) {
 					t.Fatalf("credential metadata exposed secret field %q", secret)
 				}

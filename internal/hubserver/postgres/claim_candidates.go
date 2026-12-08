@@ -241,6 +241,7 @@ func (s *session) CandidatePage(ctx context.Context, query claimstore.CandidateQ
  AND ((@workspace AND EXISTS(SELECT 1 FROM workspace_items wi WHERE wi.organization_id=i.organization_id AND wi.project_id=i.project_id AND wi.work_item_id=i.native_id AND wi.closed_at IS NULL))
  OR (NOT @workspace AND NOT EXISTS(SELECT 1 FROM workspace_items wi WHERE wi.organization_id=i.organization_id AND wi.project_id=i.project_id AND wi.work_item_id=i.native_id)))
  AND (@includeLeased OR NOT EXISTS(SELECT 1 FROM leases l WHERE l.organization_id=i.organization_id AND l.issue_id=i.id AND l.released_at IS NULL AND l.expires_at>@availableAt))
+ AND (@includeLeased OR @runnerID::text='' OR NOT EXISTS(SELECT 1 FROM native_pre_provider_retries pr WHERE pr.organization_id=i.organization_id AND pr.project_id=i.project_id AND pr.issue_id=i.id AND pr.runner_id=@runnerID AND pr.retry_eligible_at>@availableAt))
  AND (@unclassified OR NOT ` + unclassifiedSource + ` OR eligibility.recorded_recovery)
  AND (NOT @excludeSatisfied OR NOT ` + currentDispatchSatisfied + ` OR eligibility.recorded_recovery OR eligibility.legacy_plan)
  AND (NOT @runner OR @workspace OR p.profile='github_compatible' OR lower(trim(ws.name))<>'merging' OR eligibility.landing_recovery)
@@ -266,7 +267,7 @@ func (s *session) CandidatePage(ctx context.Context, query claimstore.CandidateQ
 		"excludeSatisfied": !query.IncludeLeasedAnchor && query.WorkItemID == "" || query.ExcludeSatisfiedAnchor,
 		"states":           normalizedClaimValues(query.States), "authors": normalizedClaimValues(query.Authors), "repositories": normalizedClaimValues(query.Repositories),
 		"filterAssignees": len(query.Assignees) > 0, "assignees": normalizedClaimValues(query.Assignees), "includeLabels": normalizedClaimValues(query.IncludeLabels), "excludeLabels": normalizedClaimValues(query.ExcludeLabels),
-		"item": query.WorkItemID, "items": query.WorkItemIDs, "runner": query.RunnerSelection, "prioritizeUnblockers": query.PrioritizeUnblockers,
+		"item": query.WorkItemID, "items": query.WorkItemIDs, "runner": query.RunnerSelection, "runnerID": query.RunnerID, "prioritizeUnblockers": query.PrioritizeUnblockers,
 		"afterItem": query.After.WorkItemID, "afterLane": query.After.LaneRank, "afterPriority": query.After.Priority, "afterAging": query.After.AgingBoost,
 		"afterLanding": query.After.LandingRank, "afterCreated": query.After.Created, "afterState": query.After.StateRank, "afterLabel": query.After.LabelRank,
 		"afterUnblocker": query.After.UnblockerRank, "afterRank": query.After.Rank, "limit": query.Limit,

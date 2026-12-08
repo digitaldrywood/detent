@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"time"
 
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/reportdata"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
@@ -22,43 +25,43 @@ func (s *Service) hostedReportsDetailPostgres(c echo.Context, credential hubapi.
 	params := c.QueryParams()
 	project := params.Get("project")
 	if params.Get("scope") != "" || project == "" {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Project report scope requires a project"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Project report scope requires a project"))
 	}
 	projects, found, err := s.reportsReadableProjects(ctx, credential, project)
 	if err != nil {
 		return s.usageCredentialError(c, err)
 	}
 	if !found {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	if project != reportsAllProjects {
 		if _, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeRead, ProjectID: projects[0]}); err != nil {
-			return s.nativeAPIError(c, hubapi.NativeNotFound())
+			return s.NativeAPIError(c, hubapi.NativeNotFound())
 		}
 	}
 	w, err := reportsWindow(params, s.config.Clock())
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	filter, err := parseReportsFilter(params)
 	if err != nil {
-		return s.nativeAPIError(c, err)
+		return s.NativeAPIError(c, err)
 	}
 	compare := params.Get("compare")
 	if compare != "" && compare != "prior" && compare != "off" {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("compare must be prior or off"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("compare must be prior or off"))
 	}
 	selectedProjects := reportsQueryValues(params, "projects")
 	if len(selectedProjects) > reportsMaxFilterValues {
-		return s.nativeAPIError(c, hubapi.NativePublicInvalid("Report project filter accepts at most 32 values"))
+		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Report project filter accepts at most 32 values"))
 	}
 	projects = filterProductivityProjects(projects, selectedProjects)
 	if len(projects) == 0 {
-		return s.nativeAPIError(c, hubapi.NativeNotFound())
+		return s.NativeAPIError(c, hubapi.NativeNotFound())
 	}
 	report, err := s.readPostgresHostedReport(ctx, credential, projects, w, filter, compare != "off")
 	if errors.Is(err, reportstore.ErrPopulationExceeded) {
-		return s.nativeAPIError(c, &hubapi.NativeError{Code: "report_population_too_large", Message: "Report population exceeds its bounded read limit; narrow the range or project", Status: http.StatusUnprocessableEntity, PublicMessage: true})
+		return s.NativeAPIError(c, &hubapi.NativeError{Code: "report_population_too_large", Message: "Report population exceeds its bounded read limit; narrow the range or project", Status: http.StatusUnprocessableEntity, PublicMessage: true})
 	}
 	if err != nil {
 		s.config.Logger.Warn("read PostgreSQL report", "error", err)
@@ -74,6 +77,13 @@ func (s *Service) readPostgresHostedReport(ctx context.Context, credential hubap
 		queryFrom = w.From
 	}
 	ids := projectIDs(projects)
+	if reportPrincipal(credential) == "" && reportFilterEmpty(filter) {
+		if fast, ok, err := s.readProjectReportFromRollups(ctx, projects, ids, w, prior, queryFrom, compare); err != nil {
+			return hostedReportsReport{}, fmt.Errorf("read typed PostgreSQL report rollups: %w", err)
+		} else if ok {
+			return fast, nil
+		}
+	}
 	priorities := make([]int, len(filter.Priorities))
 	for i, value := range filter.Priorities {
 		priorities[i] = mustAtoi(value)
@@ -199,4 +209,177 @@ func (s *Service) readPostgresHostedReport(ctx context.Context, credential hubap
 		out = withoutPriorPeriod(out)
 	}
 	return out, nil
+}
+
+func (s *Service) readProjectReportFromRollups(ctx context.Context, projectStrs []string, ids []tracker.ProjectID, w, prior operatortool.AnalyticsWindow, queryFrom time.Time, compare bool) (hostedReportsReport, bool, error) {
+	org := tracker.OrganizationID(s.config.Hosted.OrganizationID)
+	now := time.Now().UTC()
+	if s.config.Clock != nil {
+		now = s.config.Clock().UTC()
+	}
+	out := summarizePostgresHostedReport(nil, nil, nil, true, true, false, projectStrs, w, prior, compare)
+	bucketDur := time.Hour
+	if len(out.Series) > 0 {
+		bucketDur = out.Series[0].To.Sub(out.Series[0].From)
+	}
+	if bucketDur <= 0 {
+		bucketDur = time.Hour
+	}
+	var covered bool
+	var priorRecorded bool
+	var rows []reportstore.HourlyRollup
+	err := s.config.TenantRepository.ReadTenant(ctx, org, corestore.Serving, func(reader tenantstore.Reader) error {
+		rollupReader, ok := reader.(reportstore.RollupReader)
+		if !ok {
+			return nil
+		}
+		coverage, err := rollupReader.ListReportRollupCoverage(ctx, ids)
+		if err != nil {
+			return err
+		}
+		if len(coverage) != len(ids) {
+			return nil
+		}
+		for _, cov := range coverage {
+			if cov.CoveredFrom.After(queryFrom) || cov.CoveredTo.Before(w.To) || cov.RefreshedAt.Before(w.To.Add(-time.Hour)) || now.Sub(cov.RefreshedAt) > 30*time.Minute {
+				return nil
+			}
+		}
+		covered = true
+		if projectsReader, ok := reader.(reportstore.PriorProjectReader); ok {
+			priorRecorded, err = projectsReader.HasPriorProjects(ctx, ids, prior.To)
+			if err != nil {
+				return err
+			}
+		}
+		rows, err = rollupReader.QueryReportRollups(ctx, ids, queryFrom, w.To, queryFrom, bucketDur)
+		return err
+	})
+	if err != nil || !covered {
+		return hostedReportsReport{}, false, err
+	}
+	out.PriorRecorded = priorRecorded
+	var curHist, prevHist [reportstore.CycleHistogramBuckets]int
+	var curWorked, curReworked, curLanded, prevWorked, prevReworked, prevFailed int
+	var curCostMicros, prevCostMicros, curCompCostMicros, prevCompCostMicros int64
+	curUsageComplete, prevUsageComplete := true, true
+	curCompComplete, prevCompComplete := true, true
+	var curCycleSum, prevCycleSum float64
+	var curCycleCount, prevCycleCount int
+	for _, r := range rows {
+		isPrior := r.BucketStart.Before(w.From)
+		if isPrior {
+			out.Previous.Done += r.CompletedCount
+			out.Previous.Cancelled += r.CancelledCount
+			prevWorked += r.WorkedCount
+			prevReworked += r.ReworkedCount
+			prevFailed += r.FailedAttempts
+			prevCostMicros += r.CostMicros
+			prevUsageComplete = prevUsageComplete && r.UsageComplete
+			prevCompCostMicros += r.CompletionCostMicros
+			prevCompComplete = prevCompComplete && r.CompletionCostComplete
+			prevCycleSum += r.CycleSecondsSum
+			prevCycleCount += r.CycleSecondsCount
+			for b := range reportstore.CycleHistogramBuckets {
+				prevHist[b] += r.CycleHistogram[b]
+			}
+			if idx := int(r.BucketStart.Sub(prior.From) / bucketDur); idx >= 0 && idx < len(out.Series) {
+				out.Series[idx].PriorDone += r.CompletedCount
+			}
+			continue
+		}
+		out.Completion.Done += r.CompletedCount
+		out.Completion.Cancelled += r.CancelledCount
+		out.Cancelled += r.CancelledCount
+		curWorked += r.WorkedCount
+		curReworked += r.ReworkedCount
+		curLanded += r.ChangesLanded
+		out.Tokens += r.Tokens
+		out.Input += r.InputTokens
+		out.Cached += r.CachedTokens
+		curCostMicros += r.CostMicros
+		curUsageComplete = curUsageComplete && r.UsageComplete
+		curCompCostMicros += r.CompletionCostMicros
+		curCompComplete = curCompComplete && r.CompletionCostComplete
+		curCycleSum += r.CycleSecondsSum
+		curCycleCount += r.CycleSecondsCount
+		for b := range reportstore.CycleHistogramBuckets {
+			curHist[b] += r.CycleHistogram[b]
+		}
+		if idx := int(r.BucketStart.Sub(w.From) / bucketDur); idx >= 0 && idx < len(out.Series) {
+			out.Series[idx].Done += r.CompletedCount
+			out.Series[idx].Failed += r.FailedAttempts
+			out.Series[idx].FailedInfrastructure += r.FailedInfra
+			out.Series[idx].FailedIssue += r.FailedIssue
+			out.Throughput[idx].Done += r.CompletedCount
+			out.Throughput[idx].Failed += r.FailedAttempts
+			if r.CycleSecondsCount > 0 {
+				d := operatortool.AnalyticsDuration{
+					Count:      r.CycleSecondsCount,
+					Seconds:    r.CycleSecondsSum,
+					P50Seconds: reportstore.CycleHistogramQuantile(r.CycleHistogram, 0.5),
+					P90Seconds: reportstore.CycleHistogramQuantile(r.CycleHistogram, 0.9),
+				}
+				out.Series[idx].Cycle = d
+				out.Series[idx].Lead = d
+			}
+		}
+	}
+	if curUsageComplete {
+		out.Cost = float64(curCostMicros) / reportRollupBucketMicros
+		out.Unavailable = slices.DeleteFunc(out.Unavailable, func(v string) bool { return v == "recorded_usage" })
+	} else {
+		out.Tokens, out.Input, out.Cached = 0, 0, 0
+	}
+	if curCompComplete {
+		out.Completion.Cost = float64(curCompCostMicros) / reportRollupBucketMicros
+	}
+	if compare && priorRecorded {
+		if prevUsageComplete {
+			prevCost := float64(prevCostMicros) / reportRollupBucketMicros
+			out.PriorCost = &prevCost
+		}
+		out.PriorFailed = &prevFailed
+		if prevCompComplete {
+			out.Previous.Cost = float64(prevCompCostMicros) / reportRollupBucketMicros
+		}
+	}
+	if curCycleCount > 0 {
+		d := operatortool.AnalyticsDuration{
+			Count:      curCycleCount,
+			Seconds:    curCycleSum,
+			P50Seconds: reportstore.CycleHistogramQuantile(curHist, 0.5),
+			P90Seconds: reportstore.CycleHistogramQuantile(curHist, 0.9),
+		}
+		out.Completion.Lead = d
+		out.Completion.System = d
+		out.Completion.Partial = false
+	}
+	if prevCycleCount > 0 {
+		d := operatortool.AnalyticsDuration{
+			Count:      prevCycleCount,
+			Seconds:    prevCycleSum,
+			P50Seconds: reportstore.CycleHistogramQuantile(prevHist, 0.5),
+			P90Seconds: reportstore.CycleHistogramQuantile(prevHist, 0.9),
+		}
+		out.Previous.Lead = d
+		out.Previous.System = d
+		out.Previous.Partial = false
+	}
+	out.Analytics.Quality.WorkedItems = curWorked
+	out.Analytics.Quality.ReworkedItems = curReworked
+	out.Analytics.Quality.LandedVersions = curLanded
+	if curWorked > 0 {
+		out.Analytics.Quality.ReworkPercent = new(100 * float64(curReworked) / float64(curWorked))
+	}
+	if prevWorked > 0 {
+		out.Prior.ReworkPercent = new(100 * float64(prevReworked) / float64(prevWorked))
+	}
+	out.Analytics.Source = "postgres_typed_hourly_rollups"
+	out.Stages = []reportdata.Stage{}
+	out.Spend = []reportdata.Spend{}
+	if !compare {
+		out = withoutPriorPeriod(out)
+	}
+	return out, true, nil
 }

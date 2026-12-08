@@ -18,7 +18,7 @@ type scheduledAttributionRecord struct {
 }
 
 func (s *Service) prepareScheduledAttributionRecord(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.WorkItemRecordPlan, data tracker.CollaborationData) (scheduledAttributionRecord, error) {
-	deps := operatorcommands.ScheduledAttributionDeps{PrepareFields: s.prepareWorkItemFields, Details: s.runDetailStore}
+	deps := operatorcommands.ScheduledAttributionDeps{PrepareFields: s.PrepareWorkItemFields, Details: s.RunDetailStore}
 	record, err := deps.PrepareRecord(ctx, scope, plan, data)
 	return scheduledAttributionRecord{plan: record.Plan, fields: record.Fields, version: record.Version, event: record.Event}, err
 }

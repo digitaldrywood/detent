@@ -489,7 +489,7 @@ func TestNativeProgressRequestReplayAndFencing(t *testing.T) {
 				actor := scope.Actor()
 				actor.Kind, actor.Agent = "machine", "progress-check"
 				incidentScope.SourceActor = &actor
-				raw, err := f.service.createNativeIssueCommand(t.Context(), incidentScope, tracker.CreateIssue{
+				raw, err := f.service.CreateNativeIssueCommand(t.Context(), incidentScope, tracker.CreateIssue{
 					Mutation: tracker.Mutation{IdempotencyKey: "legacy-incident"}, Title: "Backend protocol unavailable", Body: issueContractTestSections, State: "Backlog",
 					Provenance: &tracker.Provenance{Provider: "progress-check", ExternalID: defectKey},
 				})
@@ -853,7 +853,7 @@ func TestNativeTerminalProgressPublication(t *testing.T) {
 					var version tracker.ChangeVersion
 					decodeHubResponse(t, response, &version)
 					payload := tracker.NativeLandingReceipt{ChangeID: change.ID, VersionID: version.ID, HeadSHA: version.HeadSHA, MergeSHA: strings.Repeat("d", 40), BaseRef: "develop", Landed: true, ObservedAt: fixture.now}
-					row, err := eventstore.NewContent(fixture.service.runDetailStore()).PrepareLandingReceipt(t.Context(), eventstore.LandingReceipt{OrganizationID: fixture.project.OrganizationID, AttemptID: attemptID, VersionID: version.ID, Repository: version.Repository, BaseRef: payload.BaseRef}, payload)
+					row, err := eventstore.NewContent(fixture.service.RunDetailStore()).PrepareLandingReceipt(t.Context(), eventstore.LandingReceipt{OrganizationID: fixture.project.OrganizationID, AttemptID: attemptID, VersionID: version.ID, Repository: version.Repository, BaseRef: payload.BaseRef}, payload)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1020,6 +1020,10 @@ func TestNativeTerminalProgressPublication(t *testing.T) {
 				}
 			}
 			if tc.disposition == "landed" || tc.disposition == "accepted_no_change" {
+				criteriaRev, revErr := progresscheck.CriteriaRevision([]string{"Complete the requested work."})
+				if revErr != nil {
+					t.Fatal(revErr)
+				}
 				head := publishedHead
 				if head == "" {
 					head = strings.Repeat("a", 40)
@@ -1027,7 +1031,7 @@ func TestNativeTerminalProgressPublication(t *testing.T) {
 				round := progresscheck.Publication{
 					Mutation:  tracker.Mutation{IdempotencyKey: "verified-completion", LeaseID: lease.ID, FencingToken: lease.FencingToken},
 					AttemptID: attemptID, PolicyID: fixture.policy,
-					RoundInput: progresscheck.RoundInput{RoundID: "verified-completion", Phase: "merge", Action: progresscheck.RoundDone, HeadSHA: strings.Repeat("f", 40), TreeSHA: strings.Repeat("c", 40)},
+					RoundInput: progresscheck.RoundInput{RoundID: "verified-completion", Phase: "merge", Action: progresscheck.RoundDone, HeadSHA: strings.Repeat("f", 40), TreeSHA: strings.Repeat("c", 40), CriteriaRevision: criteriaRev},
 				}
 				requireNativeStatus(t, with(http.MethodPost, path+"/progress", fixture.worker, round), http.StatusUnprocessableEntity)
 				round.HeadSHA = head
@@ -1058,6 +1062,417 @@ func TestNativeTerminalProgressPublication(t *testing.T) {
 				t.Fatal("new feedback must leave the stored verdict historical")
 			}
 			requireNativeStatus(t, with(http.MethodPost, path+"/progress", fixture.worker, publication), http.StatusOK)
+		})
+	}
+}
+
+func TestNativeProgressRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
+	t.Parallel()
+	t.Run("fenced pre-start refusals across claims publish one diagnosis and ignore duplicates and ordinary cancellation", func(t *testing.T) {
+		f := newDispatchGuardFixtureWithAdmin(t, postgresStartupTemplate.Template.Database(t))
+		scope := analyticsTestScope(t, f.nativeFixture)
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			project, err := w.ProjectRecord(t.Context(), scope.Project)
+			if err != nil {
+				return err
+			}
+			project.States = append(project.States, tracker.NativeState{Name: "Backlog", Transitions: []string{"Todo"}})
+			_, err = w.UpdateProjectRecord(t.Context(), project)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		admin := hostedPostgresAdmin(t, f.service)
+		path := f.base + "/work-items/" + string(f.issue.WorkItemID)
+		params := url.Values{"policy": {f.policy}, "instance": {string(f.runner.binding.MachineID)}}
+		readView := func() nativeProgressView {
+			response := performHubAPIRequest(t, f.service, http.MethodGet, path+"/progress?"+params.Encode(), f.worker, nil)
+			requireNativeStatus(t, response, http.StatusOK)
+			var view nativeProgressView
+			decodeHubResponse(t, response, &view)
+			return view
+		}
+		f.release(t)
+		claimUnstarted := func() (tracker.NativeLease, string, string) {
+			f.claim(t, false)
+			return f.lease, f.run, f.attempt
+		}
+		releaseLease := func(lease tracker.NativeLease, reason string) {
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", f.worker, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: reason}), http.StatusNoContent)
+		}
+		refusalEvent := func(lease tracker.NativeLease, runID, attemptID, key, reason string) tracker.NativeRunEvent {
+			return tracker.NativeRunEvent{
+				Mutation:      tracker.Mutation{IdempotencyKey: key},
+				Type:          "run.finished",
+				SchemaVersion: 1,
+				Data: tracker.NativeRunData{
+					Sequence: 1, LeaseID: lease.ID, FencingToken: lease.FencingToken,
+					RunID: runID, AttemptID: attemptID, PolicyID: f.policy, Outcome: "cancelled",
+					TerminalFailure: &tracker.NativeTerminalFailure{
+						ErrorClass: "lease_released", Stage: "pre_provider", ObservedAt: f.now,
+						Error: "attempt cancelled before provider start; release reason: " + reason,
+					},
+				},
+			}
+		}
+
+		lease1, run1, firstAttempt := claimUnstarted()
+		firstEvent := refusalEvent(lease1, run1, firstAttempt, "refusal-1", "provider_capacity_unavailable")
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, firstEvent), http.StatusOK)
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, firstEvent), http.StatusOK)
+		releaseLease(lease1, "cancelled")
+
+		lease2, run2, ordinaryAttempt := claimUnstarted()
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, refusalEvent(lease2, run2, ordinaryAttempt, "ordinary-cancel", "cancelled")), http.StatusOK)
+		releaseLease(lease2, "cancelled")
+
+		lease3, run3, secondAttempt := claimUnstarted()
+		beforeRepeat := readView()
+		if beforeRepeat.Request.NeedsCheck() {
+			t.Fatalf("single refusal plus duplicate and ordinary cancellation triggered check: %+v", beforeRepeat.Request.Attempts)
+		}
+
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, refusalEvent(lease3, run3, secondAttempt, "refusal-2", "provider_capacity_unavailable")), http.StatusOK)
+		releaseLease(lease3, "cancelled")
+
+		lease4, _, _ := claimUnstarted()
+		beforeItem := f.reload(t)
+		afterRepeat := readView()
+		if !afterRepeat.Request.NeedsCheck() {
+			t.Fatalf("repeated fenced pre-start refusals did not trigger check: %+v", afterRepeat.Request.Attempts)
+		}
+		reqID, err := afterRepeat.Request.ID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		publication := progresscheck.Publication{
+			Mutation:         tracker.Mutation{LeaseID: lease4.ID, FencingToken: lease4.FencingToken},
+			ExpectedRevision: beforeItem.Revision,
+			RequestID:        reqID,
+			PolicyID:         f.policy,
+			Instance:         string(lease4.MachineID),
+			Decision: progresscheck.Decision{
+				Outcome:     progresscheck.SystemDefect,
+				Reason:      "Repeated fenced pre-start reservation refusals across claims.",
+				Diagnosis:   firstAttempt + " and " + secondAttempt + " recorded identical provider_capacity_unavailable refusals before provider start.",
+				Evidence:    []string{firstAttempt, secondAttempt},
+				DefectKey:   "pre-start-reservation-refusal",
+				DefectTitle: "Investigate repeated pre-start reservation refusals",
+				DefectBody:  issueContractTestSections,
+			},
+		}
+		firstPub := performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", f.worker, publication)
+		requireNativeStatus(t, firstPub, http.StatusOK)
+		var record progresscheck.Record
+		decodeHubResponse(t, firstPub, &record)
+		if record.CommentID == "" || record.DefectIssueID == "" {
+			t.Fatalf("diagnosis publication missing receipts: %+v", record)
+		}
+		replayPub := performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", f.worker, publication)
+		requireNativeStatus(t, replayPub, http.StatusOK)
+		var replayed progresscheck.Record
+		decodeHubResponse(t, replayPub, &replayed)
+		if replayed.CommentID != record.CommentID || replayed.DefectIssueID != record.DefectIssueID {
+			t.Fatalf("replay created duplicate receipts: first=%+v replay=%+v", record, replayed)
+		}
+		var commentCount, defectCount int
+		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM native_comments WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND provenance_provider='progress-check'", f.project.OrganizationID, f.project.ID, f.issue.WorkItemID).Scan(&commentCount); err != nil {
+			t.Fatal(err)
+		}
+		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2 AND native_source_key='progress-check:pre-start-reservation-refusal'", f.project.OrganizationID, f.project.ID).Scan(&defectCount); err != nil {
+			t.Fatal(err)
+		}
+		if commentCount != 1 || defectCount != 1 {
+			t.Fatalf("publication counts = comments:%d defects:%d, want 1/1", commentCount, defectCount)
+		}
+		afterItem := f.reload(t)
+		if afterItem.State != beforeItem.State {
+			t.Fatalf("diagnosis changed workflow state from %q to %q", beforeItem.State, afterItem.State)
+		}
+	})
+
+	t.Run("zero-attempt fenced reservation refusals publish one diagnosis and ignore replayed receipt or ordinary release", func(t *testing.T) {
+		f := newDispatchGuardFixtureWithAdmin(t, postgresStartupTemplate.Template.Database(t))
+		scope := analyticsTestScope(t, f.nativeFixture)
+		if err := f.service.config.TenantRepository.WriteTenant(t.Context(), scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			project, err := w.ProjectRecord(t.Context(), scope.Project)
+			if err != nil {
+				return err
+			}
+			project.States = append(project.States, tracker.NativeState{Name: "Backlog", Transitions: []string{"Todo"}})
+			_, err = w.UpdateProjectRecord(t.Context(), project)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		f.release(t)
+		createResp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", testHubAdminToken, tracker.CreateIssue{
+			Mutation: tracker.Mutation{IdempotencyKey: "zero-attempt-refusal-item"},
+			Title:    "Zero-attempt refusal target",
+			Body:     issueContractTestSections,
+			State:    "Todo",
+		})
+		requireNativeStatus(t, createResp, http.StatusOK)
+		var fresh tracker.NativeIssue
+		decodeHubResponse(t, createResp, &fresh)
+		f.issue = fresh
+
+		admin := hostedPostgresAdmin(t, f.service)
+		path := f.base + "/work-items/" + string(f.issue.WorkItemID)
+		params := url.Values{"policy": {f.policy}, "instance": {string(f.runner.binding.MachineID)}}
+		readView := func() nativeProgressView {
+			response := performHubAPIRequest(t, f.service, http.MethodGet, path+"/progress?"+params.Encode(), f.worker, nil)
+			requireNativeStatus(t, response, http.StatusOK)
+			var view nativeProgressView
+			decodeHubResponse(t, response, &view)
+			return view
+		}
+		releaseWith := func(lease tracker.NativeLease, reason string, refusal *tracker.NativePreStartRefusal) {
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/leases/"+string(lease.ID)+"/release", f.worker, tracker.NativeLeaseMutation{
+				FencingToken: lease.FencingToken, Reason: reason, PreStartRefusal: refusal,
+			}), http.StatusNoContent)
+		}
+
+		f.claim(t, false)
+		lease1 := f.lease
+		refusal1 := &tracker.NativePreStartRefusal{Stage: tracker.StartRefusalStageDispatch, Signature: "memory_pressure_high", RefusedAt: f.now}
+		releaseWith(lease1, "released", refusal1)
+		releaseWith(lease1, "released", refusal1)
+
+		f.claim(t, false)
+		releaseWith(f.lease, "cancelled", nil)
+
+		f.claim(t, false)
+		lease2 := f.lease
+		beforeRepeat := readView()
+		if len(beforeRepeat.Request.Attempts) != 0 {
+			t.Fatalf("expected zero attempts, got %+v", beforeRepeat.Request.Attempts)
+		}
+		if len(beforeRepeat.Request.StartRefusals) != 1 {
+			t.Fatalf("expected 1 distinct start refusal after replay and ordinary release, got %+v", beforeRepeat.Request.StartRefusals)
+		}
+		if beforeRepeat.Request.NeedsCheck() {
+			t.Fatalf("single start refusal plus replay and ordinary release triggered check: %+v", beforeRepeat.Request.StartRefusals)
+		}
+
+		refusal2 := &tracker.NativePreStartRefusal{Stage: tracker.StartRefusalStageDispatch, Signature: "memory_pressure_high", RefusedAt: f.now.Add(time.Minute)}
+		releaseWith(lease2, "released", refusal2)
+
+		f.claim(t, false)
+		lease3 := f.lease
+		beforeItem := f.reload(t)
+		afterRepeat := readView()
+		if len(afterRepeat.Request.Attempts) != 0 {
+			t.Fatalf("expected zero attempts, got %+v", afterRepeat.Request.Attempts)
+		}
+		if len(afterRepeat.Request.StartRefusals) != 2 {
+			t.Fatalf("expected 2 distinct start refusals, got %+v", afterRepeat.Request.StartRefusals)
+		}
+		if !afterRepeat.Request.NeedsCheck() {
+			t.Fatalf("repeated zero-attempt start refusals did not trigger check: %+v", afterRepeat.Request.StartRefusals)
+		}
+		id1, id2 := afterRepeat.Request.StartRefusals[0].ID, afterRepeat.Request.StartRefusals[1].ID
+		reqID, err := afterRepeat.Request.ID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		publication := progresscheck.Publication{
+			Mutation:         tracker.Mutation{LeaseID: lease3.ID, FencingToken: lease3.FencingToken},
+			ExpectedRevision: beforeItem.Revision,
+			RequestID:        reqID,
+			PolicyID:         f.policy,
+			Instance:         string(lease3.MachineID),
+			Decision: progresscheck.Decision{
+				Outcome:     progresscheck.SystemDefect,
+				Reason:      "Repeated fenced pre-start reservation refusals before any attempt started.",
+				Diagnosis:   id1 + " and " + id2 + " recorded identical memory_pressure_high dispatch refusals.",
+				Evidence:    []string{id1, id2},
+				DefectKey:   "zero-attempt-reservation-refusal",
+				DefectTitle: "Investigate repeated zero-attempt reservation refusals",
+				DefectBody:  issueContractTestSections,
+			},
+		}
+		firstPub := performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", f.worker, publication)
+		requireNativeStatus(t, firstPub, http.StatusOK)
+		var record progresscheck.Record
+		decodeHubResponse(t, firstPub, &record)
+		if record.CommentID == "" || record.DefectIssueID == "" {
+			t.Fatalf("diagnosis publication missing receipts: %+v", record)
+		}
+		replayPub := performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", f.worker, publication)
+		requireNativeStatus(t, replayPub, http.StatusOK)
+		var replayed progresscheck.Record
+		decodeHubResponse(t, replayPub, &replayed)
+		if replayed.CommentID != record.CommentID || replayed.DefectIssueID != record.DefectIssueID {
+			t.Fatalf("replay created duplicate receipts: first=%+v replay=%+v", record, replayed)
+		}
+		var commentCount, defectCount int
+		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM native_comments WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND provenance_provider='progress-check'", f.project.OrganizationID, f.project.ID, f.issue.WorkItemID).Scan(&commentCount); err != nil {
+			t.Fatal(err)
+		}
+		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM issues WHERE organization_id=$1 AND project_id=$2 AND native_source_key='progress-check:zero-attempt-reservation-refusal'", f.project.OrganizationID, f.project.ID).Scan(&defectCount); err != nil {
+			t.Fatal(err)
+		}
+		if commentCount != 1 || defectCount != 1 {
+			t.Fatalf("publication counts = comments:%d defects:%d, want 1/1", commentCount, defectCount)
+		}
+		if afterItem := f.reload(t); afterItem.State != beforeItem.State {
+			t.Fatalf("diagnosis changed workflow state from %q to %q", beforeItem.State, afterItem.State)
+		}
+	})
+
+	t.Run("unchanged published head alternating with review-setup cancellations and rework reroutes to first unsatisfied step", func(t *testing.T) {
+		f := newDispatchGuardFixtureWithAdmin(t, postgresStartupTemplate.Template.Database(t))
+		admin := hostedPostgresAdmin(t, f.service)
+		path := f.base + "/work-items/" + string(f.issue.WorkItemID)
+		response := performHubAPIRequest(t, f.service, http.MethodPost, path+"/changes", testHubAdminToken, tracker.CreateChange{Mutation: tracker.Mutation{IdempotencyKey: "review-loop-change"}, Title: "Review setup loop"})
+		requireNativeStatus(t, response, http.StatusOK)
+		var change tracker.ChangeRequest
+		decodeHubResponse(t, response, &change)
+		input := changeTestInput()
+		input.PolicyID = f.policy
+		bundle := changeTestSource(t, &input)
+		response = performHubAPIRequest(t, f.service, http.MethodPost, path+"/changes/"+change.ID+"/versions", testHubAdminToken, tracker.PublishChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: "review-loop-version"}, ChangeVersionInput: input, SourceBundle: bundle})
+		requireNativeStatus(t, response, http.StatusOK)
+
+		postFinished := func(key, outcome, role string, finalization *tracker.NativeFinalization, failure *tracker.NativeTerminalFailure) {
+			event := tracker.NativeRunEvent{
+				Mutation:      tracker.Mutation{IdempotencyKey: key},
+				Type:          "run.finished",
+				SchemaVersion: 1,
+				Data: tracker.NativeRunData{
+					Sequence: 2, LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken,
+					RunID: f.run, AttemptID: f.attempt, PolicyID: f.policy, Outcome: outcome,
+					Identity:        &tracker.NativeExecutionIdentity{Role: role, Backend: "codex", Model: "gpt-6-astra"},
+					Finalization:    finalization,
+					TerminalFailure: failure,
+				},
+			}
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", f.worker, event), http.StatusOK)
+		}
+
+		postFinished("publish-1", "succeeded", "implement", &tracker.NativeFinalization{Changed: true, Settled: true, BaseSHA: input.BaseSHA, HeadSHA: input.HeadSHA, ObservedAt: f.now}, nil)
+		f.release(t)
+
+		f.claim(t, false)
+		f.startAttempt(t, tracker.NativeExecutionIdentity{Role: "validator", Backend: "codex", Model: "gpt-6-astra"})
+		reviewCancel1 := f.attempt
+		postFinished("review-cancel-1", "cancelled", "validator", nil, &tracker.NativeTerminalFailure{Stage: "validator", ErrorClass: "validator", Attribution: "instance", Error: "acceptance review setup refused", ObservedAt: f.now})
+		f.release(t)
+
+		f.claim(t, false)
+		f.startAttempt(t, tracker.NativeExecutionIdentity{Role: "rework", Backend: "codex", Model: "gpt-6-astra"})
+		postFinished("rework-unchanged", "succeeded", "rework", &tracker.NativeFinalization{Changed: true, Settled: true, BaseSHA: input.BaseSHA, HeadSHA: input.HeadSHA, ObservedAt: f.now}, nil)
+		f.release(t)
+
+		f.claim(t, false)
+		f.startAttempt(t, tracker.NativeExecutionIdentity{Role: "validator", Backend: "codex", Model: "gpt-6-astra"})
+		reviewCancel2 := f.attempt
+		postFinished("review-cancel-2", "cancelled", "validator", nil, &tracker.NativeTerminalFailure{Stage: "validator", ErrorClass: "validator", Attribution: "instance", Error: "acceptance review setup refused", ObservedAt: f.now})
+		f.release(t)
+
+		f.claim(t, false)
+		params := url.Values{"policy": {f.policy}, "instance": {string(f.runner.binding.MachineID)}}
+		getResp := performHubAPIRequest(t, f.service, http.MethodGet, path+"/progress?"+params.Encode(), f.worker, nil)
+		requireNativeStatus(t, getResp, http.StatusOK)
+		var view nativeProgressView
+		decodeHubResponse(t, getResp, &view)
+		if !view.Request.NeedsCheck() {
+			t.Fatalf("alternating review-setup cancellations and unchanged rework did not trigger check: %+v", view.Request.Attempts)
+		}
+		if !slices.Contains(view.Request.AvailableSteps, "project_gate") {
+			t.Fatalf("AvailableSteps=%v missing first unsatisfied step %q", view.Request.AvailableSteps, "project_gate")
+		}
+		reqID, err := view.Request.ID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		current := f.reload(t)
+		pub := progresscheck.Publication{
+			Mutation:         tracker.Mutation{LeaseID: f.lease.ID, FencingToken: f.lease.FencingToken},
+			ExpectedRevision: current.Revision,
+			RequestID:        reqID,
+			PolicyID:         f.policy,
+			Instance:         string(f.lease.MachineID),
+			Decision: progresscheck.Decision{
+				Outcome:     progresscheck.Reroute,
+				Step:        "project_gate",
+				Reason:      "Resume review from the first unsatisfied step on the unchanged head.",
+				Diagnosis:   reviewCancel1 + " and " + reviewCancel2 + " repeatedly cancelled during review setup on the unchanged head.",
+				Instruction: "Prepare the review workspace cleanly and run project_gate against the published head.",
+				Evidence:    []string{reviewCancel1, reviewCancel2},
+			},
+		}
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", f.worker, pub), http.StatusOK)
+		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", f.worker, pub), http.StatusOK)
+		var commentCount int
+		if err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM native_comments WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 AND provenance_provider='progress-check'", f.project.OrganizationID, f.project.ID, f.issue.WorkItemID).Scan(&commentCount); err != nil {
+			t.Fatal(err)
+		}
+		if commentCount != 1 {
+			t.Fatalf("reroute publication count = %d, want 1", commentCount)
+		}
+	})
+}
+
+func TestNativeProgressIncidentInstance(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name          string
+		attempts      []progresscheck.Attempt
+		startRefusals []progresscheck.StartRefusal
+		evidence      []string
+		want          string
+	}{
+		{
+			name: "cancelled pre-start refusals on one runner retain runner attribution",
+			attempts: []progresscheck.Attempt{
+				{ID: "att-1", Outcome: "cancelled", Step: "pre_provider", FailureClass: "lease_released", Attribution: "instance", Instance: "machine-a", Error: "attempt cancelled before provider start; release reason: provider_capacity_unavailable"},
+				{ID: "att-2", Outcome: "cancelled", Step: "pre_provider", FailureClass: "lease_released", Attribution: "instance", Instance: "machine-a", Error: "attempt cancelled before provider start; release reason: provider_capacity_unavailable"},
+			},
+			evidence: []string{"att-1", "att-2"},
+			want:     "machine-a",
+		},
+		{
+			name: "start refusal receipts on one runner retain runner attribution",
+			startRefusals: []progresscheck.StartRefusal{
+				{ID: "dispatch_refusal:org:prj:lease-1:1", Stage: "dispatch", Signature: "memory_pressure_high", Instance: "runner-a"},
+				{ID: "dispatch_refusal:org:prj:lease-2:2", Stage: "dispatch", Signature: "memory_pressure_high", Instance: "runner-a"},
+			},
+			evidence: []string{"dispatch_refusal:org:prj:lease-1:1", "dispatch_refusal:org:prj:lease-2:2"},
+			want:     "runner-a",
+		},
+		{
+			name: "start refusal receipts across two runners clear single-instance attribution",
+			startRefusals: []progresscheck.StartRefusal{
+				{ID: "dispatch_refusal:org:prj:lease-1:1", Stage: "dispatch", Signature: "memory_pressure_high", Instance: "runner-a"},
+				{ID: "dispatch_refusal:org:prj:lease-2:2", Stage: "dispatch", Signature: "memory_pressure_high", Instance: "runner-b"},
+			},
+			evidence: []string{"dispatch_refusal:org:prj:lease-1:1", "dispatch_refusal:org:prj:lease-2:2"},
+			want:     "progress-check",
+		},
+		{
+			name: "ordinary cancellation does not count as failure evidence",
+			attempts: []progresscheck.Attempt{
+				{ID: "att-1", Outcome: "cancelled", Step: "pre_provider", FailureClass: "lease_released", Attribution: "instance", Instance: "machine-a", Error: "attempt cancelled before provider start; release reason: dispatch_deferred"},
+			},
+			evidence: []string{"att-1"},
+			want:     "progress-check",
+		},
+		{
+			name: "refusals across two runners clear single-instance attribution",
+			attempts: []progresscheck.Attempt{
+				{ID: "att-1", Outcome: "cancelled", Step: "validator", FailureClass: "validator", Attribution: "instance", Instance: "machine-a", Error: "acceptance review setup refused"},
+				{ID: "att-2", Outcome: "cancelled", Step: "validator", FailureClass: "validator", Attribution: "instance", Instance: "machine-b", Error: "acceptance review setup refused"},
+			},
+			evidence: []string{"att-1", "att-2"},
+			want:     "progress-check",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := nativeProgressIncidentInstance(test.attempts, test.startRefusals, test.evidence); got != test.want {
+				t.Fatalf("nativeProgressIncidentInstance() = %q, want %q", got, test.want)
+			}
 		})
 	}
 }
