@@ -184,8 +184,9 @@ test: generate-docs
 test-fast: generate-docs
 	$(GO_TEST) -short -timeout=10m ./...
 
+RACE_PKGS ?= ./...
 test-race: generate-docs
-	$(GO_TEST) -short -race -timeout=$(RACE_TEST_TIMEOUT) ./...
+	$(GO_TEST) -short -race -timeout=$(RACE_TEST_TIMEOUT) $(RACE_PKGS)
 
 test-cover:
 	@mkdir -p tmp
