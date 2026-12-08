@@ -1009,7 +1009,10 @@ func (s *SpriteService) completeScaleUpReceipt(ctx context.Context, scope hubsco
 		return err
 	})
 	if err != nil {
-		checked, foundAfter, readErr := s.spritePoolCommandReceipt(completeCtx, scope, scaleUpSpritePoolOperation, receipt.CommandKey, receipt.RequestHash)
+		checkCtx, checkCancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+		defer checkCancel()
+		checkCtx = s.deps.Runtime.ContentContext(checkCtx)
+		checked, foundAfter, readErr := s.spritePoolCommandReceipt(checkCtx, scope, scaleUpSpritePoolOperation, receipt.CommandKey, receipt.RequestHash)
 		if readErr == nil && foundAfter && !checked.ResponsePending {
 			return nil
 		}
@@ -1017,18 +1020,21 @@ func (s *SpriteService) completeScaleUpReceipt(ctx context.Context, scope hubsco
 		dispatched.Operation = scaleUpSpritePoolDispatchedOperation
 		dispatched.ResponseClaimed = false
 		dispatched.ResponsePending = false
-		dispatchedErr := s.deps.Repository.WriteTenant(completeCtx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
-			if err := w.LockArchiveAccounting(completeCtx); err != nil {
+		dispatchedCtx, dispatchedCancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+		defer dispatchedCancel()
+		dispatchedCtx = s.deps.Runtime.ContentContext(dispatchedCtx)
+		dispatchedErr := s.deps.Repository.WriteTenant(dispatchedCtx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+			if err := w.LockArchiveAccounting(dispatchedCtx); err != nil {
 				return err
 			}
-			_, err := w.PutReceipt(completeCtx, dispatched)
+			_, err := w.PutReceipt(dispatchedCtx, dispatched)
 			return err
 		})
 		if s.deps.Logger != nil {
-			s.deps.Logger.WarnContext(completeCtx, "complete scale_up_sprite_pool receipt after dispatch", "organization_id", string(scope.Organization), "command_key", receipt.CommandKey, "error", err, "dispatched_receipt_error", dispatchedErr)
+			s.deps.Logger.WarnContext(dispatchedCtx, "complete scale_up_sprite_pool receipt after dispatch", "organization_id", string(scope.Organization), "command_key", receipt.CommandKey, "error", err, "dispatched_receipt_error", dispatchedErr)
 		}
 		if dispatchedErr != nil {
-			return hubapi.ProjectRecordError(dispatchedErr)
+			return errors.Join(mutation.ErrUncertain, hubapi.ProjectRecordError(dispatchedErr))
 		}
 		return nil
 	}
