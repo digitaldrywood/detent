@@ -11,6 +11,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/telemetry"
 )
 
 func TestAgentBackendAccountInfo(t *testing.T) {
@@ -169,5 +170,51 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 				t.Fatalf("unauthenticated PollProvider() snapshot = %+v, want empty availability and zero observed timestamp", snap)
 			}
 		})
+	}
+}
+
+func TestAgentBackendAccountInfoUnavailableAuthDirPreservesPriorObservation(t *testing.T) {
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("HOME", "")
+
+	backend, err := NewAgentBackend(Options{
+		BackendID: "pi",
+		Provider:  "anthropic",
+		CommandFactory: func(ctx context.Context, _ []string) *exec.Cmd {
+			t.Fatal("CommandFactory should not run when auth directory resolution fails")
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := backend.AccountInfo(t.Context(), runner.AgentProcessRequest{})
+	if err == nil {
+		t.Fatalf("AccountInfo() err = nil, want auth directory error (info=%+v)", info)
+	}
+	if info.AccountKnown || info.Authenticated {
+		t.Fatalf("AccountInfo() on auth dir error = %+v, want AccountKnown=false Authenticated=false", info)
+	}
+
+	usage := &runner.ProviderUsage{}
+	priorAt := time.Date(2026, time.December, 7, 18, 0, 0, 0, time.UTC)
+	pct := 25.0
+	usage.ObserveAccountLabel("pi", "pi@example.com")
+	usage.ObserveBilling("pi", "subscription")
+	usage.Observe("pi", &telemetry.RateLimits{
+		Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &pct, ObservedAt: &priorAt},
+	})
+
+	pollErr := usage.PollProvider(t.Context(), config.AgentBackend{ID: "pi", Kind: config.AgentBackendPiAgent, Provider: "anthropic"}, backend, priorAt.Add(time.Hour))
+	if pollErr == nil {
+		t.Fatal("PollProvider() err = nil, want auth directory error")
+	}
+	if got := runner.SafeProviderErrorClass(pollErr); got == "" {
+		t.Fatal("SafeProviderErrorClass(pollErr) is empty")
+	}
+	snap := usage.Snapshot("pi")
+	if snap.AccountLabel != "pi@example.com" || snap.Billing != "subscription" || snap.Availability != "available" || !snap.StatusObservedAt.Equal(priorAt) {
+		t.Fatalf("Snapshot after auth dir error = %+v, want prior valid observation preserved", snap)
 	}
 }

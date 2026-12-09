@@ -866,6 +866,38 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 		}
 	})
 
+	t.Run("model catalog evicts oldest obsolete identity on configuration turnover at the limit", func(t *testing.T) {
+		t.Parallel()
+		usage := &ProviderUsage{}
+		for i := range maxModelCatalogEntries {
+			id := fmt.Sprintf("identity-%02d", i)
+			modelID := fmt.Sprintf("model-%02d", i)
+			if err := usage.ObserveModels("codex", id, []AgentModel{{ID: modelID, Model: modelID}}, base.Add(time.Duration(i)*time.Second)); err != nil {
+				t.Fatalf("ObserveModels(%s) = %v", id, err)
+			}
+		}
+		// Refresh identity-00 so identity-01 is now the oldest obsolete configuration.
+		if err := usage.ObserveModels("codex", "identity-00", []AgentModel{{ID: "model-00-refreshed", Model: "model-00-refreshed"}}, base.Add(time.Hour)); err != nil {
+			t.Fatalf("refresh ObserveModels(identity-00) = %v", err)
+		}
+		// Introduce a newly configured 65th identity past the cap.
+		if err := usage.ObserveModels("codex", "identity-64", []AgentModel{{ID: "model-64", Model: "model-64"}}, base.Add(time.Hour+time.Second)); err != nil {
+			t.Fatalf("ObserveModels(identity-64) = %v", err)
+		}
+		if models, ok := usage.ModelCatalog("codex", "identity-64"); !ok || len(models) != 1 || models[0].ID != "model-64" {
+			t.Fatalf("identity-64 catalog = (%+v, %t), want newly configured model-64", models, ok)
+		}
+		if models, ok := usage.ModelCatalog("codex", "identity-00"); !ok || len(models) != 1 || models[0].ID != "model-00-refreshed" {
+			t.Fatalf("identity-00 catalog = (%+v, %t), want refreshed active identity preserved", models, ok)
+		}
+		if _, ok := usage.ModelCatalog("codex", "identity-01"); ok {
+			t.Fatal("identity-01 catalog still present, want oldest obsolete identity evicted")
+		}
+		if len(usage.modelCatalogs) != maxModelCatalogEntries {
+			t.Fatalf("len(modelCatalogs) = %d, want %d", len(usage.modelCatalogs), maxModelCatalogEntries)
+		}
+	})
+
 	t.Run("late cross-account poll preserves newer active-turn account, billing, windows, and availability", func(t *testing.T) {
 		t.Parallel()
 		usage := &ProviderUsage{}

@@ -239,6 +239,12 @@ func runnerPublishesProviderReports(cfg globalconfig.Config) bool {
 	return len(cfg.Client.NativeProjects) > 0 && len(project.ManagerConfigFromGlobal(cfg).Projects) > 0
 }
 
+var errModelCatalogPending = errors.New("provider model catalog discovery pending")
+
+func backendSupportsModelCatalog(cfg workflowconfig.AgentBackend) bool {
+	return cfg.Kind == workflowconfig.AgentBackendCodex
+}
+
 func cachedProviderModels(usage *runner.ProviderUsage) func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 	return func(_ context.Context, cfg workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 		models, ok, err := usage.ModelCatalogStatus(cfg.ID, workflowconfig.ProviderIdentity(cfg))
@@ -247,6 +253,9 @@ func cachedProviderModels(usage *runner.ProviderUsage) func(context.Context, wor
 		}
 		if err != nil {
 			return nil, err
+		}
+		if backendSupportsModelCatalog(cfg) {
+			return nil, errModelCatalogPending
 		}
 		return nil, nil
 	}

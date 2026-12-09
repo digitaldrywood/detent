@@ -27,6 +27,8 @@ import (
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
+	"github.com/digitaldrywood/detent/internal/piagent"
+	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/telemetry"
@@ -645,10 +647,11 @@ func TestProviderUsagePoller(t *testing.T) {
 			}, usage)
 
 			<-catalogStarted
-			// While ListModels is blocked, heartbeat report generation must return immediately without blocking.
+			// While ListModels is blocked (pending first discovery), heartbeat report generation must return
+			// immediately without blocking and must NOT advertise unverified configured routes or provider_default.
 			reports, err := source()
-			if err != nil || len(reports) != 1 {
-				t.Fatalf("while catalog probe held open, source() = (%+v, %v), want immediate report", reports, err)
+			if !errors.Is(err, providercapacity.ErrCatalogUnavailable) || len(reports) != 0 {
+				t.Fatalf("while catalog probe held open, source() = (%+v, %v), want ErrCatalogUnavailable with no reports", reports, err)
 			}
 
 			// Release the first probe (ListModels fails transiently, ReadCapacity succeeds at 18%):
@@ -980,8 +983,9 @@ func TestProviderUsagePoller(t *testing.T) {
 				models: cachedProviderModels(usage2),
 			}, usage2)
 			reports2, err := source2()
-			if err != nil || len(reports2) != 1 {
-				t.Fatalf("with one oversized backend and one healthy peer, source() = (%+v, %v), want 1 healthy peer report", reports2, err)
+			var partial *providercapacity.PartialCatalogError
+			if !errors.As(err, &partial) || !errors.Is(err, providercapacity.ErrCatalogUnavailable) || len(reports2) != 1 {
+				t.Fatalf("with one oversized backend and one healthy peer, source() = (%+v, %v), want 1 healthy peer report with PartialCatalogError", reports2, err)
 			}
 			claudeReport := findReportByBackend(t, reports2, "claude")
 			if claudeReport.Availability != "available" || !slices.Contains(claudeReport.Models, "claude-valid") {
@@ -1043,8 +1047,9 @@ func TestProviderUsagePoller(t *testing.T) {
 			synctest.Wait()
 
 			peerReports, err := source3()
-			if err != nil || len(peerReports) != 1 || peerReports[0].Backend != "claude" {
-				t.Fatalf("after codex sign-out with healthy peer, source3() = (%+v, %v), want only claude", peerReports, err)
+			var partial3 *providercapacity.PartialCatalogError
+			if !errors.As(err, &partial3) || !errors.Is(err, providercapacity.ErrCatalogUnavailable) || !errors.Is(err, runner.ErrSubscriptionAuthRequired) || len(peerReports) != 1 || peerReports[0].Backend != "claude" {
+				t.Fatalf("after codex sign-out with healthy peer, source3() = (%+v, %v), want only claude with PartialCatalogError wrapping ErrSubscriptionAuthRequired", peerReports, err)
 			}
 
 			soleCfg := globalconfig.Config{
@@ -1113,6 +1118,7 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 			var hbMu sync.Mutex
 			var received [][]providercapacity.Report
 			var heartbeater remoterunner.Heartbeater
+			var schedulingSource orchestrator.SchedulingSource
 			hbReceived := make(chan struct{}, 8)
 			hubServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
@@ -1125,6 +1131,12 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 					})
 				case r.URL.Path == "/api/v2/organizations/org_test/projects/prj_test":
 					_ = json.NewEncoder(w).Encode(tracker.NativeProject{Profile: "native", WorkflowMarkdown: cloudMarkdown})
+				case strings.HasSuffix(r.URL.Path, "/policy/observed"):
+					_ = json.NewEncoder(w).Encode(map[string]any{})
+				case strings.HasSuffix(r.URL.Path, "/work-items"):
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+				case strings.HasSuffix(r.URL.Path, "/claims"):
+					_ = json.NewEncoder(w).Encode(map[string]any{"claims": []any{}})
 				case strings.HasSuffix(r.URL.Path, "/heartbeat"), strings.HasSuffix(r.URL.Path, "/machines/register"):
 					var body struct {
 						ProviderReports []providercapacity.Report `json:"provider_reports"`
@@ -1238,11 +1250,12 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 					}
 					src, err := newHubScheduling(ctx, g, version, opts...)
 					if err == nil {
+						hbMu.Lock()
+						schedulingSource = src
 						if hb, ok := src.(remoterunner.Heartbeater); ok {
-							hbMu.Lock()
 							heartbeater = hb
-							hbMu.Unlock()
 						}
+						hbMu.Unlock()
 					}
 					return src, err
 				})
@@ -1268,6 +1281,45 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 				t.Fatalf("startRemoteRunner exited before initial heartbeat: %v", err)
 			case <-ctx.Done():
 				t.Fatal("timed out waiting for non-blocking heartbeat")
+			}
+
+			// While first Codex catalog discovery is still pending, periodic heartbeats succeed with no
+			// advertised codex report, while a claim requiring the catalog sees ErrCatalogUnavailable.
+			hbMu.Lock()
+			pendingBatches := slices.Clone(received)
+			hb := heartbeater
+			sched := schedulingSource
+			hbMu.Unlock()
+			for _, batch := range pendingBatches {
+				if len(batch) != 0 {
+					t.Fatalf("pending discovery advertised provider reports = %+v, want none until discovery succeeds", batch)
+				}
+			}
+			if hb == nil || sched == nil {
+				t.Fatal("heartbeater or scheduling source not captured")
+			}
+			if err := hb.Heartbeat(ctx); err != nil {
+				t.Fatalf("periodic Heartbeat() while catalog discovery pending = %v, want nil", err)
+			}
+			claimReq := orchestrator.SchedulingRequest{
+				ProjectID:      "native",
+				CandidateLimit: 1,
+				Policy: policy.Descriptor{
+					SourceRevision: strings.Repeat("a", 40),
+					SourceDigest:   policy.Digest([]byte("source")),
+					ConfigDigest:   policy.Digest([]byte("config")),
+					Gates: policy.Gates{
+						Kind:           "human_review",
+						PlanReview:     "human",
+						PlanStopDigest: policy.Digest([]byte("stop")),
+						MergeMethod:    "squash",
+					},
+				}.WithID(),
+			}
+			if !tc.cloudWorkflow {
+				if _, claimErr := sched.FetchCandidateIssues(ctx, claimReq); !errors.Is(claimErr, orchestrator.ErrSchedulingUnavailable) || !errors.Is(claimErr, providercapacity.ErrCatalogUnavailable) {
+					t.Fatalf("FetchCandidateIssues() while catalog discovery pending = %v, want ErrSchedulingUnavailable wrapping ErrCatalogUnavailable", claimErr)
+				}
 			}
 
 			releaseOnce.Do(func() { close(releaseCatalog) })
@@ -1316,13 +1368,13 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 				return errors.New("waiting for token-authenticated runner heartbeat with polled availability")
 			})
 
-			if tc.failCatalog {
-				hbMu.Lock()
-				hb := heartbeater
-				hbMu.Unlock()
-				if hb == nil {
-					t.Fatal("heartbeater not captured")
+			if !tc.failCatalog && !tc.cloudWorkflow {
+				if _, claimErr := sched.FetchCandidateIssues(ctx, claimReq); errors.Is(claimErr, providercapacity.ErrCatalogUnavailable) {
+					t.Fatalf("FetchCandidateIssues() after catalog discovery succeeded still returned ErrCatalogUnavailable: %v", claimErr)
 				}
+			}
+
+			if tc.failCatalog {
 				for tick := range 2 {
 					if err := hb.Heartbeat(ctx); err != nil {
 						t.Fatalf("post-poll Heartbeat() tick %d = %v, want nil", tick+1, err)
@@ -1351,6 +1403,117 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 				}
 			}
 		})
+	}
+}
+
+func TestCachedProviderModelsDistinguishesPendingCatalogFromNonCatalogBackend(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	workflowPath := filepath.Join(dir, "WORKFLOW.md")
+	raw := `---
+agents:
+  backends:
+    - id: codex
+      kind: codex
+    - id: claude
+      kind: claude_code
+  routes:
+    - name: default
+      default: true
+      backend: codex
+      model: gpt-route
+    - name: review
+      backend: claude
+      model: claude-sonnet
+---
+Work on the issue.
+`
+	if err := os.WriteFile(workflowPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := globalconfig.Config{
+		Client:   globalconfig.HubClient{IdentityFile: "enrolled"},
+		Projects: []globalconfig.Project{{ID: "p1", Workflow: workflowPath}},
+	}
+	usage := &runner.ProviderUsage{}
+	source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", time.Now, providerReportProbes{
+		models: cachedProviderModels(usage),
+	}, usage)
+
+	reports, err := source()
+	var partial *providercapacity.PartialCatalogError
+	if !errors.As(err, &partial) || !errors.Is(err, providercapacity.ErrCatalogUnavailable) {
+		t.Fatalf("cold catalog source() err = %v, want PartialCatalogError wrapping ErrCatalogUnavailable", err)
+	}
+	if len(partial.Failures) != 1 || partial.Failures[0].Backend != "codex" {
+		t.Fatalf("partial.Failures = %+v, want single codex pending failure", partial.Failures)
+	}
+	if len(reports) != 1 || reports[0].Backend != "claude" {
+		t.Fatalf("cold catalog reports = %+v, want only non-catalog claude report", reports)
+	}
+	if !slices.Contains(reports[0].Models, "claude-sonnet") || !slices.Contains(reports[0].Models, "provider_default") {
+		t.Fatalf("claude report models = %v, want claude-sonnet and provider_default", reports[0].Models)
+	}
+}
+
+func TestProviderUsagePollerPiAuthDirFailurePreservesObservationAndLogsOnce(t *testing.T) {
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("HOME", "")
+
+	dir := t.TempDir()
+	workflowPath := filepath.Join(dir, "WORKFLOW.md")
+	raw := `---
+agents:
+  backends:
+    - id: pi
+      kind: pi_agent
+      provider: anthropic
+---
+Work on the issue.
+`
+	if err := os.WriteFile(workflowPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := globalconfig.Config{
+		Client:   globalconfig.HubClient{IdentityFile: "enrolled"},
+		Projects: []globalconfig.Project{{ID: "p1", Workflow: workflowPath}},
+	}
+
+	usage := &runner.ProviderUsage{}
+	priorAt := time.Date(2026, time.December, 7, 18, 0, 0, 0, time.UTC)
+	pct := 25.0
+	usage.ObserveAccountLabel("pi", "pi@example.com")
+	usage.ObserveBilling("pi", "subscription")
+	usage.Observe("pi", &telemetry.RateLimits{
+		Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &pct, ObservedAt: &priorAt},
+	})
+
+	var logBuf bytes.Buffer
+	poller := providerUsagePoller{
+		configuration: func() globalconfig.Config { return cfg },
+		usage:         usage,
+		now:           func() time.Time { return priorAt.Add(30 * time.Minute) },
+		logger:        slog.New(slog.NewTextHandler(&logBuf, nil)),
+		buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+			return piagent.NewAgentBackend(piagent.Options{
+				BackendID: backend.ID,
+				Provider:  backend.Provider,
+			})
+		},
+	}
+
+	poller.pollOnce(t.Context())
+
+	snap := usage.Snapshot("pi")
+	if snap.AccountLabel != "pi@example.com" || snap.Billing != "subscription" || snap.Availability != "available" || !snap.StatusObservedAt.Equal(priorAt) {
+		t.Fatalf("Snapshot after Pi auth-dir error = %+v, want prior valid observation preserved", snap)
+	}
+	logged := logBuf.String()
+	if got := strings.Count(logged, "provider status poll failed"); got != 1 {
+		t.Fatalf("warning log count = %d, want 1: %q", got, logged)
+	}
+	if !strings.Contains(logged, "backend=pi") || !strings.Contains(logged, "error=provider_error") {
+		t.Fatalf("warning log missing classified error: %q", logged)
 	}
 }
 

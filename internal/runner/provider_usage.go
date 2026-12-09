@@ -18,7 +18,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/telemetry"
 )
 
-const ProviderAvailabilityMaxAge = 2 * time.Hour
+const (
+	ProviderAvailabilityMaxAge = 2 * time.Hour
+	maxModelCatalogEntries     = 64
+)
 
 var ErrInvalidModelCatalog = errors.New("provider model catalog invalid")
 
@@ -28,6 +31,7 @@ type ProviderUsage struct {
 	windowExhausted   map[string]map[string]bool
 	availability      map[string]providerAvailabilityState
 	modelCatalogs     map[modelCatalogKey]providerModelCatalog
+	modelCatalogSeq   uint64
 	billing           map[string]string
 	accountLabels     map[string]string
 	accountIDs        map[string]string
@@ -52,6 +56,7 @@ type modelCatalogKey struct {
 type providerModelCatalog struct {
 	models     []AgentModel
 	observedAt time.Time
+	seq        uint64
 	discovered bool
 	err        error
 }
@@ -244,18 +249,38 @@ func (u *ProviderUsage) ObserveModels(backend, identity string, models []AgentMo
 		u.modelCatalogs = make(map[modelCatalogKey]providerModelCatalog)
 	}
 	key := modelCatalogKey{backend: backend, identity: identity}
-	if _, exists := u.modelCatalogs[key]; !exists && len(u.modelCatalogs) >= 64 {
-		return nil
+	if _, exists := u.modelCatalogs[key]; !exists && len(u.modelCatalogs) >= maxModelCatalogEntries {
+		u.evictOldestModelCatalogLocked()
 	}
 	if !observedAt.IsZero() {
 		observedAt = observedAt.UTC()
 	}
+	u.modelCatalogSeq++
 	u.modelCatalogs[key] = providerModelCatalog{
 		models:     slices.Clone(models),
 		observedAt: observedAt,
+		seq:        u.modelCatalogSeq,
 		discovered: true,
 	}
 	return nil
+}
+
+func (u *ProviderUsage) evictOldestModelCatalogLocked() {
+	var oldestKey modelCatalogKey
+	var oldest providerModelCatalog
+	hasOldest := false
+	for k, v := range u.modelCatalogs {
+		if !hasOldest ||
+			v.observedAt.Before(oldest.observedAt) ||
+			(v.observedAt.Equal(oldest.observedAt) && v.seq < oldest.seq) {
+			oldestKey = k
+			oldest = v
+			hasOldest = true
+		}
+	}
+	if hasOldest {
+		delete(u.modelCatalogs, oldestKey)
+	}
 }
 
 func (u *ProviderUsage) ObserveModelCatalogError(backend, identity string, err error, observedAt time.Time) {
@@ -280,11 +305,13 @@ func (u *ProviderUsage) ObserveModelCatalogError(backend, identity string, err e
 				return
 			}
 		}
-	} else if len(u.modelCatalogs) >= 64 {
-		return
+	} else if len(u.modelCatalogs) >= maxModelCatalogEntries {
+		u.evictOldestModelCatalogLocked()
 	}
+	u.modelCatalogSeq++
 	u.modelCatalogs[key] = providerModelCatalog{
 		observedAt: observedAt,
+		seq:        u.modelCatalogSeq,
 		err:        safeCatalogError(err),
 	}
 }
@@ -479,7 +506,7 @@ func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObse
 		if availability != "" {
 			u.observeAvailabilityLocked(backend, availability, resetAt, at)
 		}
-	} else if !stale && isAuthenticatedAccount(observation.AccountID, observation.AccountLabel, observation.Billing) {
+	} else if !stale && (observation.Authenticated || isAuthenticatedAccount(observation.AccountID, observation.AccountLabel, observation.Billing)) {
 		u.observeAvailabilityLocked(backend, "unknown", time.Time{}, obsAt)
 	}
 }
@@ -666,6 +693,9 @@ func (u *ProviderUsage) availabilityFromCapacityLocked(backend string, observati
 			}
 		}
 	} else if availability == "" {
+		if observation.AccountKnown && !observation.Authenticated && !isAuthenticatedAccount(observation.AccountID, observation.AccountLabel, observation.Billing) {
+			return "", time.Time{}, time.Time{}
+		}
 		availability = "unknown"
 	}
 	resetAt := limitReset

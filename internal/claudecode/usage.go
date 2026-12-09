@@ -74,13 +74,14 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 
 	info, infoErr := b.AccountInfo(ctx, runner.AgentProcessRequest{})
 	obs := runner.CapacityObservation{
-		Billing:      info.Billing,
-		AccountLabel: info.AccountLabel,
-		AccountKnown: info.AccountKnown,
-		Status:       runner.CapacityStatus{Available: true, Detail: "Provider usage is diagnostic only"},
+		Billing:       info.Billing,
+		AccountLabel:  info.AccountLabel,
+		AccountKnown:  info.AccountKnown,
+		Authenticated: info.Authenticated,
+		Status:        runner.CapacityStatus{Available: true, Detail: "Provider usage is diagnostic only"},
 	}
 	if infoErr == nil {
-		if info.Billing == "api_key" || (info.AccountKnown && info.AccountLabel == "" && info.Billing == "unknown") {
+		if info.Billing == "api_key" || (info.AccountKnown && !info.Authenticated) {
 			return obs, nil
 		}
 	}

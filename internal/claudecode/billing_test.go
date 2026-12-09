@@ -1,11 +1,15 @@
 package claudecode
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/runner"
 )
 
@@ -34,22 +38,27 @@ func TestNativeClaudeBilling(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name, raw, want, wantLabel string
-		fails                      bool
+		fails, wantAuth            bool
 	}{
-		{"subscription", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"none","email":"private@example.com"}`, "subscription", "private@example.com", false},
-		{"oauth token", `{"loggedIn":true,"authMethod":"oauth_token"}`, "subscription", "", false},
-		{"key overrides login", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"ANTHROPIC_API_KEY","email":"operator@example.com"}`, "api_key", "operator@example.com", false},
-		{"third party", `{"loggedIn":true,"authMethod":"third_party"}`, "api_key", "", false},
-		{"not signed in", `{"loggedIn":false,"authMethod":"none","email":"private@example.com"}`, "unknown", "", false},
-		{"old client", `{}`, "unknown", "", false},
-		{"invalid", `private@example.com`, "unknown", "", true},
+		{"subscription", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"none","email":"private@example.com"}`, "subscription", "private@example.com", false, true},
+		{"oauth token", `{"loggedIn":true,"authMethod":"oauth_token"}`, "subscription", "", false, true},
+		{"key overrides login", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"ANTHROPIC_API_KEY","email":"operator@example.com"}`, "api_key", "operator@example.com", false, true},
+		{"third party", `{"loggedIn":true,"authMethod":"third_party"}`, "api_key", "", false, true},
+		{"logged in without email or billing", `{"loggedIn":true,"authMethod":"","apiKeySource":"none"}`, "unknown", "", false, true},
+		{"not signed in", `{"loggedIn":false,"authMethod":"none","email":"private@example.com"}`, "unknown", "", false, false},
+		{"old client", `{}`, "unknown", "", false, false},
+		{"invalid", `private@example.com`, "unknown", "", true, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "status.json")
 			if err := os.WriteFile(path, []byte(test.raw), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			backend, err := NewAgentBackend(Options{CommandFactory: catCommand(path, "", 0)})
+			backend, err := NewAgentBackend(Options{
+				CommandFactory: catCommand(path, "", 0),
+				ConfigDir:      t.TempDir(),
+				ReadKeychain:   func(context.Context, string) ([]byte, error) { return nil, errors.New("keychain disabled in test") },
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -58,11 +67,25 @@ func TestNativeClaudeBilling(t *testing.T) {
 				t.Fatalf("billing = %q, err = %v, want %q", got, err, test.want)
 			}
 			info, err := backend.AccountInfo(t.Context(), runner.AgentProcessRequest{})
-			if info.Billing != test.want || info.AccountLabel != test.wantLabel || (err != nil) != test.fails {
-				t.Fatalf("account info = %+v, err = %v, want (%q, %q)", info, err, test.want, test.wantLabel)
+			if info.Billing != test.want || info.AccountLabel != test.wantLabel || info.Authenticated != test.wantAuth || (err != nil) != test.fails {
+				t.Fatalf("account info = %+v, err = %v, want (billing=%q, label=%q, auth=%t)", info, err, test.want, test.wantLabel, test.wantAuth)
 			}
 			if err != nil && strings.Contains(err.Error(), "private@example.com") {
 				t.Fatal("native content leaked into error")
+			}
+			usage := &runner.ProviderUsage{}
+			obsAt := time.Date(2026, time.December, 7, 19, 0, 0, 0, time.UTC)
+			pollErr := usage.PollProvider(t.Context(), config.AgentBackend{ID: "claude", Kind: config.AgentBackendClaudeCode}, backend, obsAt)
+			if (pollErr != nil) != test.fails {
+				t.Fatalf("PollProvider() err = %v, want fails=%t", pollErr, test.fails)
+			}
+			snap := usage.Snapshot("claude")
+			if !test.fails && test.wantAuth {
+				if snap.Availability != "unknown" || !snap.StatusObservedAt.Equal(obsAt) || snap.Billing != test.want || snap.AccountLabel != test.wantLabel {
+					t.Fatalf("PollProvider() snapshot = %+v, want unknown availability at %v with billing=%q label=%q", snap, obsAt, test.want, test.wantLabel)
+				}
+			} else if !test.fails && (snap.Availability != "" || !snap.StatusObservedAt.IsZero()) {
+				t.Fatalf("unauthenticated PollProvider() snapshot = %+v, want empty availability and zero observed timestamp", snap)
 			}
 		})
 	}
