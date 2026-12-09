@@ -863,6 +863,7 @@ func (e *nativeExecution) reconcileArtifacts(ctx context.Context) error {
 	a := &e.artifacts
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.restored = true
 	configured, err := a.bindServiceLocked(ctx, e.scheduler.client, native, e.claim.lease, e.data)
 	if err != nil {
 		return err
@@ -882,7 +883,6 @@ func (e *nativeExecution) reconcileArtifacts(ctx context.Context) error {
 	if a.head == "" && diffHead != "" {
 		a.head = diffHead
 	}
-	a.restored = true
 	if err := a.reconcileWithHubLocked(ctx, native, e.data.AttemptID, a.directory); err != nil {
 		return err
 	}
@@ -907,7 +907,10 @@ func (a *nativeArtifacts) captureGit(ctx context.Context, directory, base, head 
 }
 
 func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string) error {
-	diffBase, diffHead, diffErr := e.attemptDiffCommits()
+	e.mu.Lock()
+	diffBase, diffHead, diffErr := e.attemptDiffCommitsLocked()
+	reconnecting := e.reconnecting
+	e.mu.Unlock()
 	a := &e.artifacts
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -924,7 +927,7 @@ func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string
 		return err
 	}
 	if !configured {
-		if e.reconnecting {
+		if reconnecting || a.restored {
 			return reconcileUnconfiguredArtifacts(ctx, native, artifact.Scope{
 				OrganizationID: string(native.OrganizationID()),
 				ProjectID:      string(native.ProjectID()),
@@ -1149,8 +1152,11 @@ func (e *nativeExecution) FinalizeArtifacts(ctx context.Context, directory strin
 }
 
 func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, directory string, expected int) error {
-	diffBase, diffHead, diffErr := e.attemptDiffCommits()
-	return e.finalizeArtifactsWithCommits(ctx, diffBase, diffHead, diffErr, directory, expected)
+	e.mu.Lock()
+	diffBase, diffHead, diffErr := e.attemptDiffCommitsLocked()
+	reconnecting := e.reconnecting
+	e.mu.Unlock()
+	return e.finalizeArtifactsWithCommits(ctx, diffBase, diffHead, diffErr, reconnecting, directory, expected)
 }
 
 func (e *nativeExecution) finalizeRestoredArtifactsLocked(ctx context.Context) error {
@@ -1163,10 +1169,10 @@ func (e *nativeExecution) finalizeRestoredArtifactsLocked(ctx context.Context) e
 		return nil
 	}
 	diffBase, diffHead, diffErr := e.attemptDiffCommitsLocked()
-	return e.finalizeArtifactsWithCommits(ctx, diffBase, diffHead, diffErr, "", 0)
+	return e.finalizeArtifactsWithCommits(ctx, diffBase, diffHead, diffErr, e.reconnecting, "", 0)
 }
 
-func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diffBase, diffHead string, diffErr error, directory string, expected int) error {
+func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diffBase, diffHead string, diffErr error, reconnecting bool, directory string, expected int) error {
 	a := &e.artifacts
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1174,7 +1180,35 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 		return nil
 	}
 	if a.directory == "" && a.client == nil {
-		return nil
+		if (!a.restored && !reconnecting) || e.scheduler == nil || e.scheduler.client == nil || e.claim.source == nil || e.claim.source.NativeClient() == nil {
+			return nil
+		}
+		native := e.claim.source.NativeClient()
+		configured, err := a.bindServiceLocked(ctx, e.scheduler.client, native, e.claim.lease, e.data)
+		if err != nil {
+			return err
+		}
+		if !configured {
+			return reconcileUnconfiguredArtifacts(ctx, native, artifact.Scope{
+				OrganizationID: string(native.OrganizationID()),
+				ProjectID:      string(native.ProjectID()),
+				WorkItemID:     string(e.claim.lease.WorkItemID),
+				RunID:          e.data.RunID,
+				AttemptID:      e.data.AttemptID,
+			})
+		}
+		if diffErr == nil && a.base == "" && diffBase != "" {
+			a.base = diffBase
+		}
+		if a.head == "" && diffHead != "" {
+			a.head = diffHead
+		}
+		if err := a.reconcileWithHubLocked(ctx, native, e.data.AttemptID, a.directory); err != nil {
+			return err
+		}
+		if a.log.State != "complete" {
+			a.incomplete = true
+		}
 	}
 	if diffErr != nil {
 		a.incomplete = true
