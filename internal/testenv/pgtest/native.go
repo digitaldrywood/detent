@@ -48,6 +48,15 @@ func (p *Template) NativeConfig(t testing.TB, fixture *sql.DB, role, password st
 		t.Fatal("configure native PostgreSQL fixture")
 	}
 	pgtransport.Configure(config)
+	if config.ConnConfig.RuntimeParams == nil {
+		config.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	if _, ok := config.ConnConfig.RuntimeParams["lock_timeout"]; !ok {
+		config.ConnConfig.RuntimeParams["lock_timeout"] = "15000"
+	}
+	if _, ok := config.ConnConfig.RuntimeParams["statement_timeout"]; !ok {
+		config.ConnConfig.RuntimeParams["statement_timeout"] = "30000"
+	}
 	config.MaxConns = 1
 	var names []string
 	readable, lockable := map[string]bool{}, map[string]bool{}
