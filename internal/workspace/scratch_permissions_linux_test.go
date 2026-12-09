@@ -42,7 +42,16 @@ func TestReleasedScratchRemovesInaccessibleGoCache(t *testing.T) {
 			if runErr, cleanupErr := procgroup.RunOwned(t.Context(), cmd); runErr != nil || cleanupErr != nil {
 				t.Fatal(errors.Join(runErr, cleanupErr))
 			}
-			if _, err := os.ReadDir(cache); !errors.Is(err, os.ErrPermission) {
+			info, err := os.Lstat(cache)
+			if err != nil {
+				t.Fatalf("stat cache after chmod 000: %v", err)
+			}
+			if info.Mode().Perm() != 0 {
+				t.Fatalf("cache mode = %o, want 0000", info.Mode().Perm())
+			}
+			if _, err := os.ReadDir(cache); err == nil {
+				t.Skip("requires an unprivileged runner that enforces directory mode 000")
+			} else if !errors.Is(err, os.ErrPermission) {
 				t.Fatalf("cache can be read with its permissions removed: %v", err)
 			}
 			release()
