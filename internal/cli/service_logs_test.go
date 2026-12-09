@@ -1310,7 +1310,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if err := os.Rename(replaceBackup1, movedAside); err != nil {
 				t.Fatal(err)
 			}
-			replacementBody := "foreign-replacement-kept-intact"
+			replacementBody := strings.Repeat("F", replaceMaxSize) + "-foreign-replacement-kept-intact"
 			if err := os.WriteFile(replaceBackup1, []byte(replacementBody), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -1335,6 +1335,13 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 					}
 					if !strings.HasSuffix(string(out1), marker) {
 						return fmt.Errorf("tick %d: out.1 = %q, waiting for %s", tick+1, string(out1), marker)
+					}
+					activeOut, err := os.ReadFile(replaceOutPath)
+					if err != nil {
+						return err
+					}
+					if len(activeOut) != 0 {
+						return fmt.Errorf("tick %d: active out log size = %d, waiting for truncate", tick+1, len(activeOut))
 					}
 					return nil
 				})
@@ -1379,6 +1386,103 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			rCancel2()
 			if err := <-rDone2; !errors.Is(err, context.Canceled) {
 				t.Fatalf("replace run 2 exit = %v, want context.Canceled", err)
+			}
+			prevErrInfo, err := os.Lstat(replaceErrPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(replaceStdout2.Close(), replaceStderr2.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			activeAside := filepath.Join(t.TempDir(), "active-aside.log")
+			if err := os.Rename(replaceErrPath, activeAside); err != nil {
+				t.Fatal(err)
+			}
+			replaceStdout3 := openServiceLogFixture(t, replaceOutPath)
+			defer replaceStdout3.Close()
+			replaceStderr3 := openServiceLogFixture(t, replaceErrPath)
+			defer replaceStderr3.Close()
+			newErrInfo, err := os.Lstat(replaceErrPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if os.SameFile(prevErrInfo, newErrInfo) {
+				t.Fatal("expected newly created active stderr inode after rename aside")
+			}
+			assertServiceLogText(t, replaceErrPath, "")
+			rCtx3, rCancel3 := context.WithCancel(t.Context())
+			_, rDone3 := startReplaceEnrolled(rCtx3, replaceStdout3, replaceStderr3)
+			t.Cleanup(func() {
+				rCancel3()
+				<-rDone3
+			})
+			driveReplaceOutTicks := func(markers ...string) {
+				t.Helper()
+				for i, marker := range markers {
+					if _, err := replaceStdout3.WriteString(strings.Repeat("t", 64) + marker); err != nil {
+						t.Fatal(err)
+					}
+					testenv.WaitUntil(t, rCtx3, func() error {
+						out1, err := os.ReadFile(rotatedLogPath(replaceOutPath, 1))
+						if err != nil {
+							return err
+						}
+						if !strings.HasSuffix(string(out1), marker) {
+							return fmt.Errorf("tick %d: out.1 = %q, waiting for %s", i+1, string(out1), marker)
+						}
+						activeOut, err := os.ReadFile(replaceOutPath)
+						if err != nil {
+							return err
+						}
+						if len(activeOut) != 0 {
+							return fmt.Errorf("tick %d: active out log size = %d, waiting for truncate", i+1, len(activeOut))
+						}
+						return nil
+					})
+				}
+			}
+			driveReplaceOutTicks("TICK-3-OUT-00016", "TICK-4-OUT-00016")
+			assertReplacementPreserved("after restart with fresh empty active file")
+			freshAppend := "fresh-active-append"
+			if _, err := replaceStderr3.WriteString(freshAppend); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, replaceErrPath, freshAppend)
+			recreatedOverBudgetErr := strings.Repeat("n", 64) + "NEW-INODE-ERR-16"
+			if _, err := replaceStderr3.WriteString(recreatedOverBudgetErr); err != nil {
+				t.Fatal(err)
+			}
+			driveReplaceOutTicks("TICK-5-OUT-00016", "TICK-6-OUT-00016")
+			assertReplacementPreserved("after over-budget write on recreated active inode")
+			if _, err := replaceStderr3.WriteString("-new-inode-writable"); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, replaceErrPath, freshAppend+recreatedOverBudgetErr+"-new-inode-writable")
+			if err := os.Remove(replaceBackup1); err != nil {
+				t.Fatal(err)
+			}
+			testenv.WaitUntil(t, rCtx3, func() error {
+				b1, err := os.ReadFile(replaceBackup1)
+				if err != nil {
+					return err
+				}
+				if !strings.HasSuffix(string(b1), "-new-inode-writable") {
+					return fmt.Errorf("recovered err.1 = %q, waiting for rotation after replacement removal", string(b1))
+				}
+				activeErr, err := os.ReadFile(replaceErrPath)
+				if err != nil {
+					return err
+				}
+				if len(activeErr) != 0 {
+					return fmt.Errorf("active err log size = %d, waiting for truncate after recovery", len(activeErr))
+				}
+				return nil
+			})
+			assertServiceLogText(t, replaceErrPath, "")
+			rCancel3()
+			if err := <-rDone3; !errors.Is(err, context.Canceled) {
+				t.Fatalf("replace run 3 exit = %v, want context.Canceled", err)
 			}
 		})
 	}
@@ -2817,12 +2921,51 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			assertServiceLogText(t, renamedSecond, replacementBody)
 		}
 
+		prevErrInfo, err := os.Lstat(errPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := restartedLog.close(); err != nil {
+			t.Fatalf("close restarted serviceLog before active inode recreate: %v", err)
+		}
+		if err := restartedStream.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(errPath, filepath.Join(t.TempDir(), "err-aside.log")); err != nil {
+			t.Fatal(err)
+		}
+		recreatedStream := openServiceLogFixture(t, errPath)
+		defer recreatedStream.Close()
+		newErrInfo, err := os.Lstat(errPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if os.SameFile(prevErrInfo, newErrInfo) {
+			t.Fatal("expected newly created active stderr inode after rename aside")
+		}
+		if _, err := recreatedStream.WriteString(activeBody); err != nil {
+			t.Fatal(err)
+		}
+		recreatedLog := serviceLog{path: errPath, stream: recreatedStream}
+		defer func() {
+			if err := recreatedLog.close(); err != nil {
+				t.Fatalf("close recreated serviceLog: %v", err)
+			}
+		}()
+		for pass := 1; pass <= 4; pass++ {
+			if err := recreatedLog.retain(rotation); err != nil {
+				t.Fatalf("post-recreate pass %d retain() error = %v", pass, err)
+			}
+			assertPreserved(fmt.Sprintf("post-recreate pass %d", pass), secondReplacementBody, secondReplacementInfo)
+			assertServiceLogText(t, renamedSecond, replacementBody)
+		}
+
 		if err := os.Remove(targetSlot); err != nil {
 			t.Fatal(err)
 		}
 		rotated := false
 		for pass := 1; pass <= 8; pass++ {
-			if err := restartedLog.retain(rotation); err != nil {
+			if err := recreatedLog.retain(rotation); err != nil {
 				t.Fatalf("recovery pass %d retain() error = %v", pass, err)
 			}
 			active, err := os.ReadFile(errPath)
@@ -2840,7 +2983,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 		assertServiceLogText(t, errPath, "")
 		assertServiceLogText(t, rotatedLogPath(errPath, 1), "ACTIVE-DENSE-016")
 		for pass := 1; pass <= 4; pass++ {
-			if err := restartedLog.retain(rotation); err != nil {
+			if err := recreatedLog.retain(rotation); err != nil {
 				t.Fatalf("stale marker cleanup pass %d retain() error = %v", pass, err)
 			}
 		}
@@ -2849,7 +2992,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			t.Fatal(err)
 		}
 		for _, entry := range entries {
-			if _, idx, isMarker := parseServiceLogSlotMarkerName(base, entry.Name()); isMarker {
+			if idx, isMarker := parseServiceLogSlotMarkerName(base, entry.Name()); isMarker {
 				raw, readErr := os.ReadFile(filepath.Join(filepath.Dir(errPath), entry.Name()))
 				if readErr != nil {
 					t.Fatalf("read slot marker %s: %v", entry.Name(), readErr)
@@ -3255,7 +3398,7 @@ func nonSlotMarkerEntries(t *testing.T, dir, base string) []os.DirEntry {
 	}
 	filtered := make([]os.DirEntry, 0, len(entries))
 	for _, entry := range entries {
-		if _, _, ok := parseServiceLogSlotMarkerName(base, entry.Name()); ok {
+		if _, ok := parseServiceLogSlotMarkerName(base, entry.Name()); ok {
 			continue
 		}
 		filtered = append(filtered, entry)
