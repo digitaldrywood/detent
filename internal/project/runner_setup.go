@@ -27,30 +27,83 @@ import (
 )
 
 const (
-	runnerSetupOutputLimit    = 1500
-	runnerSetupCleanupTimeout = 15 * time.Second
-	runnerSetupMaxSymlinkHops = 40
+	runnerSetupOutputLimit     = 1500
+	runnerSetupLineBufferLimit = 4096
+	runnerSetupPEMOverlap      = 128
+	runnerSetupCleanupTimeout  = 15 * time.Second
+	runnerSetupMaxSymlinkHops  = 40
 )
 
 var (
 	runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
+	runnerSetupPEMBegin       = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`)
+	runnerSetupPEMEnd         = regexp.MustCompile(`-----END [A-Z ]*PRIVATE KEY-----`)
 	runnerSetupSourceLock     = workspace.AcquireSourceOperation
 )
 
 type runnerSetupOutput struct {
 	mu        sync.Mutex
 	data      []byte
+	pending   []byte
 	truncated bool
+	inPEM     bool
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
-	b.append(p)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.writeLocked(p)
 	return len(p), nil
 }
 
-func (b *runnerSetupOutput) append(p []byte) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+func (b *runnerSetupOutput) writeLocked(p []byte) {
+	for len(p) > 0 {
+		if idx := bytes.IndexByte(p, '\n'); idx >= 0 && len(b.pending)+idx+1 <= runnerSetupLineBufferLimit {
+			b.pending = append(b.pending, p[:idx+1]...)
+			b.processChunkLocked(b.pending)
+			b.pending = b.pending[:0]
+			p = p[idx+1:]
+			continue
+		}
+		space := runnerSetupLineBufferLimit - len(b.pending)
+		if space > len(p) {
+			space = len(p)
+		}
+		b.pending = append(b.pending, p[:space]...)
+		p = p[space:]
+		if len(b.pending) >= runnerSetupLineBufferLimit {
+			flushLen := len(b.pending) - runnerSetupPEMOverlap
+			b.processChunkLocked(b.pending[:flushLen])
+			copy(b.pending, b.pending[flushLen:])
+			b.pending = b.pending[:runnerSetupPEMOverlap]
+		}
+	}
+}
+
+func (b *runnerSetupOutput) processChunkLocked(chunk []byte) {
+	for len(chunk) > 0 {
+		if b.inPEM {
+			loc := runnerSetupPEMEnd.FindIndex(chunk)
+			if loc == nil {
+				return
+			}
+			b.inPEM = false
+			chunk = chunk[loc[1]:]
+			continue
+		}
+		loc := runnerSetupPEMBegin.FindIndex(chunk)
+		if loc == nil {
+			b.appendTailLocked(chunk)
+			return
+		}
+		b.appendTailLocked(chunk[:loc[0]])
+		b.appendTailLocked([]byte("[redacted]"))
+		b.inPEM = true
+		chunk = chunk[loc[1]:]
+	}
+}
+
+func (b *runnerSetupOutput) appendTailLocked(p []byte) {
 	if len(p) == 0 {
 		return
 	}
@@ -70,6 +123,10 @@ func (b *runnerSetupOutput) append(p []byte) {
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if len(b.pending) > 0 {
+		b.processChunkLocked(b.pending)
+		b.pending = b.pending[:0]
+	}
 	if len(b.data) == 0 {
 		if b.truncated {
 			return "[output truncated]"
@@ -507,11 +564,14 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 	}
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
 		workflowDir := filepath.Dir(workflowPath)
-		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) || runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) {
 			return workflowDir, nil
 		}
-		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && runnerSetupPathExists(filepath.Join(toplevel, script)) {
+		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" {
 			return toplevel, nil
+		}
+		if runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+			return workflowDir, nil
 		}
 		if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, script)) {
 			return workdir, nil

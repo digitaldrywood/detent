@@ -37,6 +37,11 @@ func TestMain(m *testing.M) {
 	if err := testenv.ClearGitEnvironment(); err != nil {
 		panic(err)
 	}
+	if ceiling := testGitCeilingDir(); ceiling != "" {
+		if err := os.Setenv("GIT_CEILING_DIRECTORIES", ceiling); err != nil {
+			panic(err)
+		}
+	}
 	switch os.Getenv(workflowGitHelperModeEnv) {
 	case "git":
 		os.Exit(runWorkflowGitParentHelper())
@@ -47,6 +52,18 @@ func TestMain(m *testing.M) {
 	default:
 		os.Exit(m.Run())
 	}
+}
+
+func testGitCeilingDir() string {
+	tempDir := filepath.Clean(os.TempDir())
+	if tempDir == "" {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(tempDir)
+	if err != nil || resolved == tempDir {
+		return tempDir
+	}
+	return tempDir + string(os.PathListSeparator) + resolved
 }
 
 func TestRunWorkflowGitBoundsInheritedOutputPipe(t *testing.T) {
