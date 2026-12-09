@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"time"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/boardops"
 	"github.com/digitaldrywood/detent/internal/hubserver/boardview"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/operatorcommands"
@@ -32,4 +34,31 @@ func (s *Service) executeWorkBoard(ctx context.Context, call operatortool.Call) 
 		},
 	}
 	return deps.Read(ctx, call)
+}
+
+func (s *Service) executeWaitForChanges(ctx context.Context, call operatortool.Call) (operatortool.Result, error) {
+	hooks := boardops.WaitHooks{WorkPage: s.workPageService()}
+	if d := s.dashboard; d != nil {
+		hooks.Register = func(reg boardops.WaitRegistration) (<-chan struct{}, func(), bool) {
+			sub := &dashboardSubscription{scope: reg.Scope, sequence: reg.Sequence, grantVersion: reg.GrantVersion, access: reg.Access, authAt: s.config.Clock().Add(20 * time.Second), waiter: reg.Waiter}
+			if !d.add(sub) {
+				return nil, nil, false
+			}
+			return sub.done, func() { d.remove(sub) }, true
+		}
+		hooks.NewTimer = func(dur time.Duration) (<-chan time.Time, func()) {
+			timer := d.config.NewTimer(dur)
+			return timer.C, timer.Stop
+		}
+	}
+	return s.boardOps().ExecuteWaitForChanges(ctx, call, hooks)
+}
+
+func (s *Service) deliverBoardWaiter(ctx context.Context, d *dashboardDelivery, sub *dashboardSubscription) (bool, error) {
+	seq, grant, terminal, more, err := s.boardOps().DeliverBoardWaiter(ctx, sub.scope, sub.waiter, d.config.PageSize, s.workPageService())
+	if err != nil {
+		return false, err
+	}
+	sub.sequence, sub.grantVersion, sub.terminal = seq, grant, terminal
+	return more, nil
 }
