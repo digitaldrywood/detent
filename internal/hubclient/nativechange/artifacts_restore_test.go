@@ -188,32 +188,34 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 	t.Parallel()
 
 	type scenario struct {
-		name                    string
-		publishAfterPart0       bool
-		appendSecondPart        bool
-		finalizeOnOriginal      bool
-		keepWorkspace           bool
-		deleteLogPart0          bool
-		corruptLocalLog         bool
-		corruptLocalBase        bool
-		omitDiffBase            bool
-		advanceCloneHead        bool
-		missingRecordedHead     bool
-		partialDiffPart0        bool
-		mismatchPartialDiff     bool
-		sealDiffWithoutPublish  bool
-		clearReplacementService bool
-		secondRestartTail       string
-		appendAfterResume       string
-		prepareAfterResume      bool
-		emptyWorkspace          bool
-		expectRestoreErr        error
-		expectPrepareErr        error
-		expectFinalizeErr       error
-		wantLogState            string
-		wantLogObjects          int
-		wantResumeParts         int
-		verifyFinalLogContents  bool
+		name                      string
+		publishAfterPart0         bool
+		appendSecondPart          bool
+		finalizeOnOriginal        bool
+		keepWorkspace             bool
+		deleteLogPart0            bool
+		corruptLocalLog           bool
+		corruptLocalBase          bool
+		omitDiffBase              bool
+		advanceCloneHead          bool
+		missingRecordedHead       bool
+		partialDiffPart0          bool
+		mismatchPartialDiff       bool
+		sealDiffWithoutPublish    bool
+		clearReplacementService   bool
+		publishMismatchedDiffHead bool
+		secondRestartTail         string
+		secondRestartPublishPart1 bool
+		appendAfterResume         string
+		prepareAfterResume        bool
+		emptyWorkspace            bool
+		expectRestoreErr          error
+		expectPrepareErr          error
+		expectFinalizeErr         error
+		wantLogState              string
+		wantLogObjects            int
+		wantResumeParts           int
+		verifyFinalLogContents    bool
 	}
 
 	scenarios := []scenario{
@@ -322,6 +324,16 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			verifyFinalLogContents: true,
 		},
 		{
+			name:                      "two restarts after publishing second part and losing local log refresh offset and finalize interrupted",
+			publishAfterPart0:         true,
+			secondRestartPublishPart1: true,
+			prepareAfterResume:        true,
+			wantLogState:              "interrupted",
+			wantLogObjects:            2,
+			wantResumeParts:           0,
+			verifyFinalLogContents:    true,
+		},
+		{
 			name:               "already finalized log and diff complete idempotently without workspace",
 			publishAfterPart0:  true,
 			finalizeOnOriginal: true,
@@ -329,6 +341,13 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			wantLogState:       "complete",
 			wantLogObjects:     2,
 			wantResumeParts:    0,
+		},
+		{
+			name:                      "published complete diff for different head is rejected before completion without writes",
+			publishAfterPart0:         true,
+			publishMismatchedDiffHead: true,
+			emptyWorkspace:            true,
+			expectRestoreErr:          artifact.ErrIntegrity,
 		},
 		{
 			name:              "unacknowledged committed part without Hub receipt is rejected explicitly",
@@ -496,6 +515,39 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tc.publishMismatchedDiffHead {
+				if err := os.WriteFile(filepath.Join(dir1, "MISMATCH.txt"), []byte("different commit head\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				nativeChangeGit(t, dir1, "add", "MISMATCH.txt")
+				nativeChangeGit(t, dir1, "commit", "-m", "mismatched diff head")
+				wrongHead := revParse(dir1)
+				if wrongHead == head {
+					t.Fatal("mismatched diff head did not advance")
+				}
+				wrongBundle, err := artifact.CaptureGit(ctx, dir1, base, wrongHead, 3)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := e1.artifacts.reservation
+				r.Kind, r.Key = "diff", e1.data.AttemptID+":diff"
+				u, err := e1.artifacts.client.Reserve(ctx, r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				origDiffID = u.ArtifactID
+				for _, part := range wrongBundle.Parts {
+					if _, err := e1.artifacts.client.Append(ctx, origDiffID, part); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := e1.artifacts.client.Finalize(ctx, origDiffID, "complete", &wrongBundle.Capture); err != nil {
+					t.Fatal(err)
+				}
+				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.finalizeOnOriginal {
 				if err := e1.FinalizeArtifacts(ctx, dir1); err != nil {
 					t.Fatal(err)
@@ -563,6 +615,12 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				if !errors.Is(restoreErr, tc.expectRestoreErr) {
 					t.Fatalf("RestoreCompletion error = %v, want %v", restoreErr, tc.expectRestoreErr)
 				}
+				if tc.publishMismatchedDiffHead {
+					parts, finalizes := tracked.snapshot()
+					if len(parts) != 0 || len(finalizes) != 0 {
+						t.Fatalf("mismatched published diff triggered writes: parts=%+v finalizes=%+v", parts, finalizes)
+					}
+				}
 				return
 			}
 			if restoreErr != nil {
@@ -585,16 +643,36 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 					t.Fatalf("restored diff head = %q, want %q", e2.artifacts.head, head)
 				}
 			}
-			if tc.secondRestartTail != "" {
+			var publishedSecondPart string
+			if tc.secondRestartTail != "" || tc.secondRestartPublishPart1 {
 				if err := e2.PrepareArtifacts(ctx, dir2); err != nil {
 					t.Fatalf("first recovery PrepareArtifacts failed: %v", err)
 				}
-				if err := e2.ArtifactLog(ctx, tc.secondRestartTail); err != nil {
-					t.Fatalf("first recovery ArtifactLog failed: %v", err)
-				}
-				parts, _ := tracked.snapshot()
-				if len(parts) != 0 {
-					t.Fatalf("short staged tail unexpectedly flushed before second restart: %+v", parts)
+				if tc.secondRestartPublishPart1 {
+					publishedSecondPart = strings.Repeat("b", 64<<10)
+					if err := e2.ArtifactLog(ctx, publishedSecondPart); err != nil {
+						t.Fatalf("first recovery ArtifactLog part 1 failed: %v", err)
+					}
+					if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
+						t.Fatal(err)
+					}
+					parts, _ := tracked.snapshot()
+					if len(parts) != 1 || parts[0].ArtifactID != origLogID || parts[0].Sequence != 1 {
+						t.Fatalf("first recovery part 1 upload = %+v, want 1 upload at sequence 1 for %s", parts, origLogID)
+					}
+					logPath := filepath.Join(dir2, ".detent", "artifacts", e2.data.AttemptID, "log")
+					if err := os.Remove(logPath); err != nil {
+						t.Fatal(err)
+					}
+					tracked.resetCounters()
+				} else {
+					if err := e2.ArtifactLog(ctx, tc.secondRestartTail); err != nil {
+						t.Fatalf("first recovery ArtifactLog failed: %v", err)
+					}
+					parts, _ := tracked.snapshot()
+					if len(parts) != 0 {
+						t.Fatalf("short staged tail unexpectedly flushed before second restart: %+v", parts)
+					}
 				}
 				replacement2, err := newTestScheduler(h.native.Transport(), SchedulerConfig{OrganizationID: h.organization, NativeProjects: map[string]tracker.ProjectID{"local": h.project}, Machine: fixtureSchedulerMachine(h.scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.leaseHold})
 				if err != nil {
@@ -626,6 +704,16 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				}
 				if tc.omitDiffBase && e2.artifacts.base != "" {
 					t.Fatalf("PrepareArtifacts fabricated base = %q on restored attempt without recorded base", e2.artifacts.base)
+				}
+				if tc.secondRestartPublishPart1 {
+					gotOffset, ok, err := readLogSegmentOffset(filepath.Join(dir2, ".detent", "artifacts", e2.data.AttemptID))
+					if err != nil {
+						t.Fatal(err)
+					}
+					wantOffset := logSegmentOffset{Sequence: 2, Bytes: int64(len(part0) + len(publishedSecondPart))}
+					if !ok || gotOffset != wantOffset {
+						t.Fatalf("refreshed log-offset = (%+v, %v), want %+v", gotOffset, ok, wantOffset)
+					}
 				}
 			}
 			if tc.appendAfterResume != "" {
@@ -714,6 +802,39 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 					}
 				}
 			}
+			if tc.publishMismatchedDiffHead {
+				if err := os.WriteFile(filepath.Join(dir1, "MISMATCH.txt"), []byte("different commit head\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				nativeChangeGit(t, dir1, "add", "MISMATCH.txt")
+				nativeChangeGit(t, dir1, "commit", "-m", "mismatched diff head")
+				wrongHead := revParse(dir1)
+				if wrongHead == head {
+					t.Fatal("mismatched diff head did not advance")
+				}
+				wrongBundle, err := artifact.CaptureGit(ctx, dir1, base, wrongHead, 3)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := e1.artifacts.reservation
+				r.Kind, r.Key = "diff", e1.data.AttemptID+":diff"
+				u, err := e1.artifacts.client.Reserve(ctx, r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				origDiffID = u.ArtifactID
+				for _, part := range wrongBundle.Parts {
+					if _, err := e1.artifacts.client.Append(ctx, origDiffID, part); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := e1.artifacts.client.Finalize(ctx, origDiffID, "complete", &wrongBundle.Capture); err != nil {
+					t.Fatal(err)
+				}
+				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.finalizeOnOriginal {
 				if len(resumeParts) != 0 || len(resumeFinalizes) != 0 {
 					t.Fatalf("already finalized artifacts triggered extra writes: parts=%+v finalizes=%+v", resumeParts, resumeFinalizes)
@@ -783,7 +904,9 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				t.Fatalf("final log receipt objects = %d, want %d", logRef.Objects, tc.wantLogObjects)
 			}
 			wantTail := tc.appendAfterResume
-			if tc.secondRestartTail != "" {
+			if tc.secondRestartPublishPart1 {
+				wantTail = publishedSecondPart + tc.appendAfterResume
+			} else if tc.secondRestartTail != "" {
 				wantTail = tc.secondRestartTail + tc.appendAfterResume
 			} else if tc.finalizeOnOriginal || tc.keepWorkspace {
 				wantTail = unuploaded
