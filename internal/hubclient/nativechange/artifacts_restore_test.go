@@ -27,13 +27,23 @@ import (
 )
 
 type restoreArtifactStorage struct {
-	mu      sync.Mutex
-	objects map[string][]byte
+	mu              sync.Mutex
+	objects         map[string][]byte
+	failManifestPut bool
+}
+
+func (s *restoreArtifactStorage) setFailManifestPut(enabled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failManifestPut = enabled
 }
 
 func (s *restoreArtifactStorage) Put(_ context.Context, key string, data []byte) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failManifestPut && strings.Contains(key, "/manifests/") {
+		return "", errors.Join(artifact.ErrStorage, artifact.ErrWriteRejected)
+	}
 	if _, exists := s.objects[key]; exists {
 		return "", artifact.ErrConflict
 	}
@@ -68,12 +78,17 @@ type recordedPartUpload struct {
 
 type trackedArtifactService struct {
 	service          *artifact.Service
+	storage          *restoreArtifactStorage
 	remote           *artifact.RemoteHub
 	serviceID        string
 	mu               sync.Mutex
 	partCalls        []recordedPartUpload
 	finalizes        []string
 	freshReserveKind map[string]bool
+}
+
+func (s *trackedArtifactService) setFailManifestPut(enabled bool) {
+	s.storage.setFailManifestPut(enabled)
 }
 
 func (s *trackedArtifactService) setFreshReserveKind(kind string, enabled bool) {
@@ -193,6 +208,8 @@ func newTrackedArtifactServiceWithReservedLimit(t *testing.T, h *nativeChangeHub
 	if err := h.admin.Transport().Request(t.Context(), http.MethodPut, h.admin.Scope()+"/artifact-services/"+binding.ServiceID+"/catalog-policy", policy, nil); err != nil {
 		t.Fatal(err)
 	}
+	storage := &restoreArtifactStorage{objects: map[string][]byte{}}
+	tracked.storage = storage
 	store, err := artifact.NewService(t.Context(), artifact.Config{
 		ServiceID:      serviceID,
 		OrganizationID: string(h.organization),
@@ -200,7 +217,7 @@ func newTrackedArtifactServiceWithReservedLimit(t *testing.T, h *nativeChangeHub
 		Mode:           "customer",
 		Policy:         policy,
 		Catalog:        &artifact.RemoteCatalog{Hub: remote},
-	}, &restoreArtifactStorage{objects: map[string][]byte{}}, nil, artifact.ServiceOptions{Now: h.clock})
+	}, storage, nil, artifact.ServiceOptions{Now: h.clock})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +252,9 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 	type scenario struct {
 		name                      string
 		publishAfterPart0         bool
+		interruptFirstPartSeal    bool
 		appendSecondPart          bool
+		interruptSecondPartSeal   bool
 		finalizeOnOriginal        bool
 		keepWorkspace             bool
 		deleteLogFile             bool
@@ -453,6 +472,31 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			expectRestoreErr:  artifact.ErrConflict,
 		},
 		{
+			name:                    "verified log part 1 before seal keeps manifest revision equal to Hub receipt and is rejected on clean runner",
+			publishAfterPart0:       true,
+			appendSecondPart:        true,
+			interruptSecondPartSeal: true,
+			expectRestoreErr:        artifact.ErrConflict,
+		},
+		{
+			name:                   "verified log part 0 before first seal keeps manifest revision 0 without Hub receipt and is rejected on clean runner",
+			publishAfterPart0:      false,
+			interruptFirstPartSeal: true,
+			prepareAfterResume:     true,
+			expectFinalizeErr:      artifact.ErrConflict,
+		},
+		{
+			name:                   "verified log part 0 before first seal with intact local staging replays to heal seal and completes",
+			publishAfterPart0:      false,
+			interruptFirstPartSeal: true,
+			keepWorkspace:          true,
+			prepareAfterResume:     true,
+			wantLogState:           "interrupted",
+			wantLogObjects:         2,
+			wantResumeParts:        2,
+			verifyFinalLogContents: true,
+		},
+		{
 			name:              "missing workspace when diff is not yet finalized is rejected explicitly",
 			publishAfterPart0: true,
 			emptyWorkspace:    true,
@@ -552,12 +596,34 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 
 			part0 := strings.Repeat("a", 64<<10)
 			unuploaded := "never-uploaded-tail\n"
-			if err := e1.ArtifactLog(ctx, part0+unuploaded); err != nil {
-				t.Fatal(err)
+			if tc.interruptFirstPartSeal {
+				tracked.setFailManifestPut(true)
+			}
+			firstLogErr := e1.ArtifactLog(ctx, part0+unuploaded)
+			if tc.interruptFirstPartSeal {
+				tracked.setFailManifestPut(false)
+				if !errors.Is(firstLogErr, artifact.ErrStorage) {
+					t.Fatalf("interrupted first seal ArtifactLog error = %v, want %v", firstLogErr, artifact.ErrStorage)
+				}
+			} else if firstLogErr != nil {
+				t.Fatal(firstLogErr)
 			}
 			origLogID := e1.artifacts.log.ArtifactID
 			if !artifact.ValidID(origLogID, "artifact") {
 				t.Fatalf("missing original upload identity: %q", origLogID)
+			}
+			if tc.interruptFirstPartSeal {
+				u, err := tracked.service.Upload(ctx, origLogID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				objs, err := tracked.service.Objects(ctx, origLogID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if u.ManifestRevision != 0 || len(objs) != 1 {
+					t.Fatalf("interrupted first seal left revision=%d objects=%d, want revision=0 objects=1", u.ManifestRevision, len(objs))
+				}
 			}
 			if tc.publishAfterPart0 {
 				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
@@ -567,8 +633,28 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			var committedPart1 string
 			if tc.appendSecondPart {
 				part1 := strings.Repeat("b", 64<<10)
-				if err := e1.ArtifactLog(ctx, part1); err != nil {
-					t.Fatal(err)
+				if tc.interruptSecondPartSeal {
+					tracked.setFailManifestPut(true)
+				}
+				secondLogErr := e1.ArtifactLog(ctx, part1)
+				if tc.interruptSecondPartSeal {
+					tracked.setFailManifestPut(false)
+					if !errors.Is(secondLogErr, artifact.ErrStorage) {
+						t.Fatalf("interrupted second seal ArtifactLog error = %v, want %v", secondLogErr, artifact.ErrStorage)
+					}
+					u, err := tracked.service.Upload(ctx, origLogID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					objs, err := tracked.service.Objects(ctx, origLogID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if u.ManifestRevision != 1 || len(objs) != 2 {
+						t.Fatalf("interrupted second seal left revision=%d objects=%d, want revision=1 objects=2", u.ManifestRevision, len(objs))
+					}
+				} else if secondLogErr != nil {
+					t.Fatal(secondLogErr)
 				}
 				committedPart1 = (unuploaded + part1)[:64<<10]
 			}
@@ -775,7 +861,7 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				if !errors.Is(restoreErr, tc.expectRestoreErr) {
 					t.Fatalf("RestoreCompletion error = %v, want %v", restoreErr, tc.expectRestoreErr)
 				}
-				if tc.publishMismatchedDiffHead || tc.freshReserveLog || tc.freshReserveDiff {
+				if tc.publishMismatchedDiffHead || tc.freshReserveLog || tc.freshReserveDiff || tc.interruptSecondPartSeal {
 					parts, finalizes := tracked.snapshot()
 					if len(parts) != 0 || len(finalizes) != 0 {
 						t.Fatalf("rejected restore triggered writes: parts=%+v finalizes=%+v", parts, finalizes)
@@ -892,7 +978,7 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				}
 			}
 
-			if !tc.publishAfterPart0 {
+			if !tc.publishAfterPart0 && !tc.interruptFirstPartSeal {
 				if err := e2.FinalizeArtifacts(ctx, dir2); !errors.Is(err, artifact.ErrConflict) {
 					t.Fatalf("first FinalizeArtifacts with unacknowledged log part = %v, want %v", err, artifact.ErrConflict)
 				}
@@ -944,6 +1030,25 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				if e2.artifacts.finished {
 					t.Fatal("failed FinalizeArtifacts marked artifacts finished")
 				}
+				if tc.interruptFirstPartSeal {
+					if err := e2.FinalizeArtifacts(ctx, dir2); !errors.Is(err, tc.expectFinalizeErr) {
+						t.Fatalf("retried FinalizeArtifacts error = %v, want %v", err, tc.expectFinalizeErr)
+					}
+					if e2.artifacts.finished {
+						t.Fatal("retried failed FinalizeArtifacts marked artifacts finished")
+					}
+					parts, finalizes := tracked.snapshot()
+					if len(parts) != 0 || len(finalizes) != 0 {
+						t.Fatalf("unsealed verified log part triggered writes: parts=%+v finalizes=%+v", parts, finalizes)
+					}
+					u, err := tracked.service.Upload(ctx, origLogID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if u.State != "uploading" {
+						t.Fatalf("upload state after rejected unsealed log part = %q, want uploading", u.State)
+					}
+				}
 				if tc.mismatchPartialDiff {
 					parts, _ := tracked.snapshot()
 					if len(parts) != 0 {
@@ -967,7 +1072,7 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			var diffParts []recordedPartUpload
 			for _, call := range resumeParts {
 				if call.ArtifactID == origLogID {
-					if call.Sequence == 0 || (tc.appendSecondPart && call.Sequence == 1) {
+					if (call.Sequence == 0 && (!tc.interruptFirstPartSeal || !tc.keepWorkspace)) || (tc.appendSecondPart && call.Sequence == 1) {
 						t.Fatalf("repeated committed part %d for %s: %+v", call.Sequence, origLogID, resumeParts)
 					}
 					logParts = append(logParts, call)
