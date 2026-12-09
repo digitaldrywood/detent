@@ -134,7 +134,7 @@ case "$DETENT_MODE" in
     DETENT_HUBSERVER_SHARD=3/3 TEST_PARALLEL=12 bash scripts/check-release.sh 12 hubserver-shard
     ;;
   full-1)
-    env -u DETENT_API_TOKEN go test -p 1 -parallel 2 -timeout=15m ./internal/workspace
+    env -u DETENT_API_TOKEN go test -p 1 -parallel 1 -timeout=15m ./internal/workspace
     DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 bash scripts/check-release.sh 4 full
     ;;
   full-2)

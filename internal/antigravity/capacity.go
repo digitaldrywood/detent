@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"strings"
@@ -152,9 +153,19 @@ func (b *AgentBackend) readUsage(ctx context.Context, process runner.AgentProces
 	args := []string{"usage", "--json"}
 	if logFile, err := os.CreateTemp(strings.TrimSpace(process.TempDir), "agy-usage-*.log"); err == nil {
 		logPath = logFile.Name()
-		_ = logFile.Close()
-		defer func() { _ = os.Remove(logPath) }()
-		args = []string{"--log-file", logPath, "usage", "--json"}
+		if closeErr := logFile.Close(); closeErr != nil {
+			if removeErr := os.Remove(logPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				slog.Default().Debug("remove antigravity usage log", "error", removeErr)
+			}
+			logPath = ""
+		} else {
+			defer func() {
+				if removeErr := os.Remove(logPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+					slog.Default().Debug("remove antigravity usage log", "error", removeErr)
+				}
+			}()
+			args = []string{"--log-file", logPath, "usage", "--json"}
+		}
 	}
 
 	cmd := b.options.CommandFactory(ctx, args)
@@ -192,9 +203,9 @@ func readAntigravityAccountEmail(logPath string) string {
 	if err != nil {
 		return ""
 	}
-	defer func() { _ = file.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(file, 256*1024))
-	if err != nil {
+	raw, readErr := io.ReadAll(io.LimitReader(file, 256*1024))
+	closeErr := file.Close()
+	if readErr != nil || closeErr != nil {
 		return ""
 	}
 	return parseAntigravityAccountEmail(raw)
