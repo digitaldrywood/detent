@@ -32,7 +32,7 @@ func FileIdentityInfo(info os.FileInfo) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return fmt.Sprintf("%x_%x", uint64(stat.Dev), uint64(stat.Ino)), true
+	return fmt.Sprintf("%x_%x", stat.Dev, stat.Ino), true
 }
 
 func FileIdentity(_ *os.File, info os.FileInfo) (string, bool) {
