@@ -104,7 +104,7 @@ public enum RunnerIdentityLoader {
         if let argConfig = flagValue("--config", in: arguments), !argConfig.isEmpty {
             let expanded = expandTilde(argConfig, home: homeDirectory)
             if let fromConfig = parseIdentityFile(fromGlobalConfigAt: expanded) {
-                candidates.append(fromConfig)
+                candidates.append(expandTilde(fromConfig, home: homeDirectory))
             }
             candidates.append(
                 URL(fileURLWithPath: expanded).deletingLastPathComponent().appendingPathComponent("identity.json").path
@@ -116,7 +116,7 @@ public enum RunnerIdentityLoader {
         if let envConfig = environment["DETENT_RUNNER_CONFIG"], !envConfig.isEmpty {
             let expanded = expandTilde(envConfig, home: homeDirectory)
             if let fromConfig = parseIdentityFile(fromGlobalConfigAt: expanded) {
-                candidates.append(fromConfig)
+                candidates.append(expandTilde(fromConfig, home: homeDirectory))
             }
             candidates.append(
                 URL(fileURLWithPath: expanded).deletingLastPathComponent().appendingPathComponent("identity.json").path
@@ -125,7 +125,7 @@ public enum RunnerIdentityLoader {
 
         let defaultConfigPath = "\(homeDirectory)/.config/detent-runner/global.yaml"
         if let fromDefaultConfig = parseIdentityFile(fromGlobalConfigAt: defaultConfigPath) {
-            candidates.append(fromDefaultConfig)
+            candidates.append(expandTilde(fromDefaultConfig, home: homeDirectory))
         }
         candidates.append("\(homeDirectory)/.config/detent-runner/identity.json")
         candidates.append("\(homeDirectory)/Library/Application Support/detent/runner/identity.json")

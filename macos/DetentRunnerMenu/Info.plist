@@ -9,7 +9,7 @@
 	<key>CFBundleExecutable</key>
 	<string>DetentRunnerMenu</string>
 	<key>CFBundleIdentifier</key>
-	<string>build.detent.runner-menu</string>
+	<string>com.digitaldrywood.detent.runner-menu</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>

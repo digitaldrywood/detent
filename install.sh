@@ -487,6 +487,10 @@ else
 	abort "Unknown DETENT_INSTALL_MODE: $install_mode"
 fi
 
+xml_escape() {
+	printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
 install_macos_menu() {
 	if [ "$target_os" != "darwin" ]; then
 		return
@@ -509,6 +513,7 @@ install_macos_menu() {
 		launch_agents_dir="${DETENT_LAUNCH_AGENTS_DIR:-"$HOME/Library/LaunchAgents"}"
 		menu_label="com.digitaldrywood.detent.runner-menu"
 		menu_plist="$launch_agents_dir/$menu_label.plist"
+		menu_exec_escaped="$(xml_escape "$menu_app_dest/Contents/MacOS/DetentRunnerMenu")"
 		mkdir -p "$launch_agents_dir"
 		cat > "$menu_plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -519,7 +524,7 @@ install_macos_menu() {
   <string>$menu_label</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$menu_app_dest/Contents/MacOS/DetentRunnerMenu</string>
+    <string>$menu_exec_escaped</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -530,6 +535,13 @@ install_macos_menu() {
 </dict>
 </plist>
 EOF
+		if [ "${DETENT_INSTALL_SKIP_LAUNCHCTL:-0}" != "1" ] && command -v launchctl >/dev/null 2>&1 && command -v id >/dev/null 2>&1; then
+			menu_domain="gui/$(id -u)"
+			menu_target="$menu_domain/$menu_label"
+			launchctl bootout "$menu_target" >/dev/null 2>&1 || true
+			launchctl enable "$menu_target" >/dev/null 2>&1 || true
+			launchctl bootstrap "$menu_domain" "$menu_plist" >/dev/null 2>&1 || true
+		fi
 		printf 'Installed macOS menu bar LaunchAgent at %s\n' "$menu_plist"
 		printf 'Enable or disable per computer with launchctl enable/disable gui/%s/%s\n' "$(id -u)" "$menu_label"
 	fi

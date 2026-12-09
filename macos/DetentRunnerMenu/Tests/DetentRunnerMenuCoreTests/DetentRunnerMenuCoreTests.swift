@@ -27,6 +27,30 @@ final class StubTransport: HTTPTransport, @unchecked Sendable {
     }
 }
 
+final class AsyncStubTransport: HTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var handlers: [(URLRequest) async throws -> HTTPResponseData]
+
+    init(handlers: [(URLRequest) async throws -> HTTPResponseData]) {
+        self.handlers = handlers
+    }
+
+    func send(_ request: URLRequest) async throws -> HTTPResponseData {
+        let handler = nextHandler()
+        guard let handler else {
+            throw HubClientError.transportFailure("No async stub response configured")
+        }
+        return try await handler(request)
+    }
+
+    private func nextHandler() -> ((URLRequest) async throws -> HTTPResponseData)? {
+        lock.withLock {
+            handlers.isEmpty ? nil : handlers.removeFirst()
+        }
+    }
+}
+
+@MainActor
 final class DetentRunnerMenuCoreTests: XCTestCase {
     private func sampleIdentity(hubURL: String = "https://cloud.detent.build/organizations/org_example") throws -> RunnerIdentity {
         let json = """
@@ -237,5 +261,106 @@ final class DetentRunnerMenuCoreTests: XCTestCase {
         let reconciled = await controller.refresh()
         XCTAssertEqual(reconciled.visualState, .available)
         XCTAssertEqual(reconciled.acknowledgmentLine, "Disconnected: Hub did not acknowledge pause")
+    }
+
+    func testGlobalConfigTildeIdentityFileExpandsAgainstHomeDirectory() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("detent-menu-tilde-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let configPath = tempDir.appendingPathComponent("global.yaml").path
+        let yaml = """
+        apiVersion: detent/v1
+        kind: GlobalConfig
+        client:
+          hub_url: https://cloud.detent.build
+          identity_file: ~/.config/detent-runner/custom-identity.json
+        """
+        try yaml.write(toFile: configPath, atomically: true, encoding: .utf8)
+
+        let fakeHome = "/Users/example"
+        let candidates = RunnerIdentityLoader.defaultCandidatePaths(
+            homeDirectory: fakeHome,
+            environment: [:],
+            arguments: ["DetentRunnerMenu", "--config", configPath]
+        )
+        XCTAssertEqual(candidates.first, "/Users/example/.config/detent-runner/custom-identity.json")
+    }
+
+    func testStaleInFlightRefreshDoesNotOverwriteNewerTogglePauseResult() async throws {
+        let identity = try sampleIdentity()
+        var resumeStaleRefresh: CheckedContinuation<HTTPResponseData, Error>?
+        var staleRefreshStarted: CheckedContinuation<Void, Never>?
+
+        let transport = AsyncStubTransport(handlers: [
+            // Initial refresh: active, rev 5.
+            { _ in HTTPResponseData(statusCode: 200, body: self.runnerJSON(state: "active", used: 0, capacityLimit: 4, revision: 5)) },
+            // Stale refresh: suspends until after pause completes, then returns old rev 5 active.
+            { _ in
+                await withCheckedContinuation { (started: CheckedContinuation<Void, Never>) in
+                    staleRefreshStarted?.resume()
+                    started.resume()
+                }
+                return try await withCheckedThrowingContinuation { continuation in
+                    resumeStaleRefresh = continuation
+                }
+            },
+            // Pause mutation: returns rev 6 draining.
+            { req in
+                XCTAssertEqual(req.httpMethod, "PUT")
+                return HTTPResponseData(statusCode: 200, body: self.runnerJSON(state: "draining", used: 0, capacityLimit: 4, revision: 6))
+            },
+        ])
+
+        let controller = RunnerMenuController(identityProvider: { identity }, hubClient: HubClient(transport: transport))
+        let initial = await controller.refresh()
+        XCTAssertEqual(initial.visualState, .available)
+
+        let staleTask = Task { @MainActor in
+            await controller.refresh()
+        }
+        // Wait until stale refresh is suspended inside transport.
+        await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+            if resumeStaleRefresh != nil {
+                ready.resume()
+            } else {
+                staleRefreshStarted = ready
+            }
+        }
+        // Yield once so resumeStaleRefresh is assigned.
+        await Task.yield()
+
+        let paused = await controller.togglePauseResume()
+        XCTAssertEqual(paused.visualState, .paused)
+        XCTAssertEqual(paused.acknowledgmentLine, "Hub acknowledged pause")
+        XCTAssertEqual(controller.lastStatus?.revision, 6)
+
+        // Now complete the older refresh with stale revision 5 ("active").
+        resumeStaleRefresh?.resume(returning: HTTPResponseData(statusCode: 200, body: self.runnerJSON(state: "active", used: 0, capacityLimit: 4, revision: 5)))
+        let afterStale = await staleTask.value
+
+        XCTAssertEqual(afterStale.visualState, .paused)
+        XCTAssertEqual(controller.lastStatus?.state, "draining")
+        XCTAssertEqual(controller.lastStatus?.revision, 6)
+        XCTAssertEqual(afterStale.acknowledgmentLine, "Hub acknowledged pause")
+    }
+
+    func testExternalStateChangeOnRefreshClearsStaleAcknowledgment() async throws {
+        let identity = try sampleIdentity()
+        let transport = StubTransport(handlers: [
+            { _ in HTTPResponseData(statusCode: 200, body: self.runnerJSON(state: "active", used: 0, capacityLimit: 4, revision: 5)) },
+            { _ in HTTPResponseData(statusCode: 200, body: self.runnerJSON(state: "draining", used: 0, capacityLimit: 4, revision: 6)) },
+            // Operator externally resumes runner to active rev 7.
+            { _ in HTTPResponseData(statusCode: 200, body: self.runnerJSON(state: "active", used: 0, capacityLimit: 4, revision: 7)) },
+        ])
+        let controller = RunnerMenuController(identityProvider: { identity }, hubClient: HubClient(transport: transport))
+        _ = await controller.refresh()
+
+        let paused = await controller.togglePauseResume()
+        XCTAssertEqual(paused.acknowledgmentLine, "Hub acknowledged pause")
+
+        let externalResume = await controller.refresh()
+        XCTAssertEqual(externalResume.visualState, .available)
+        XCTAssertNil(externalResume.acknowledgmentLine)
     }
 }

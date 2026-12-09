@@ -73,10 +73,12 @@ public struct MenuPresentation: Equatable, Sendable {
     public let primaryAction: MenuPrimaryAction
 }
 
+@MainActor
 public final class RunnerMenuController {
     private let identityProvider: () throws -> RunnerIdentity
     private let hubClient: HubClient
     private let idempotencyKeyGenerator: () -> String
+    private var mutationGeneration: UInt64 = 0
 
     public private(set) var identity: RunnerIdentity?
     public private(set) var lastStatus: RunnerStatus?
@@ -95,20 +97,37 @@ public final class RunnerMenuController {
     }
 
     public func refresh() async -> MenuPresentation {
+        let startGeneration = mutationGeneration
         do {
             let loaded = try identityProvider()
-            identity = loaded
             let status = try await hubClient.fetchStatus(identity: loaded)
+            guard startGeneration == mutationGeneration else {
+                return presentation()
+            }
+            if let previous = lastStatus, status.revision > 0, previous.revision > 0, status.revision < previous.revision {
+                return presentation()
+            }
+            let previousState = lastStatus?.state.lowercased()
+            identity = loaded
             lastStatus = status
             connectionError = nil
-            reconcileUnknownAcknowledgment(with: status)
+            reconcileAcknowledgment(with: status, previousState: previousState)
         } catch let error as RunnerIdentityError {
+            guard startGeneration == mutationGeneration else {
+                return presentation()
+            }
             identity = nil
             lastStatus = nil
             connectionError = error.localizedDescription
         } catch let error as HubClientError {
+            guard startGeneration == mutationGeneration else {
+                return presentation()
+            }
             connectionError = error.localizedDescription
         } catch {
+            guard startGeneration == mutationGeneration else {
+                return presentation()
+            }
             connectionError = error.localizedDescription
         }
         return presentation()
@@ -123,14 +142,17 @@ public final class RunnerMenuController {
             return presentation()
         }
         if connectionError != nil || lastStatus == nil || lastStatus?.isHubDisconnectedHealth == true {
+            mutationGeneration &+= 1
             lastAcknowledgment = .unacknowledgedDisconnected(target)
             return presentation()
         }
         guard let loaded = identity ?? (try? identityProvider()) else {
+            mutationGeneration &+= 1
             lastAcknowledgment = .unacknowledgedDisconnected(target)
             return presentation()
         }
 
+        mutationGeneration &+= 1
         isRequestInFlight = true
         let key = idempotencyKeyGenerator()
         do {
@@ -140,10 +162,12 @@ public final class RunnerMenuController {
                 expectedRevision: lastStatus?.revision,
                 idempotencyKey: key
             )
+            mutationGeneration &+= 1
             lastStatus = updated
             connectionError = nil
             lastAcknowledgment = .acknowledged(target)
         } catch let error as HubClientError {
+            mutationGeneration &+= 1
             if error.isConnectionFailure {
                 connectionError = error.localizedDescription
                 lastAcknowledgment = .unknownDisconnected(target)
@@ -151,6 +175,7 @@ public final class RunnerMenuController {
                 lastAcknowledgment = .rejected(target, error.localizedDescription)
             }
         } catch {
+            mutationGeneration &+= 1
             connectionError = error.localizedDescription
             lastAcknowledgment = .unknownDisconnected(target)
         }
@@ -249,14 +274,21 @@ public final class RunnerMenuController {
         )
     }
 
-    private func reconcileUnknownAcknowledgment(with status: RunnerStatus) {
-        guard case .unknownDisconnected(let desired) = lastAcknowledgment else {
+    private func reconcileAcknowledgment(with status: RunnerStatus, previousState: String?) {
+        guard let ack = lastAcknowledgment else {
             return
         }
-        if status.state.lowercased() == desired.rawValue {
-            lastAcknowledgment = .acknowledged(desired)
-        } else {
-            lastAcknowledgment = .unacknowledgedDisconnected(desired)
+        switch ack {
+        case .unknownDisconnected(let desired):
+            if status.state.lowercased() == desired.rawValue {
+                lastAcknowledgment = .acknowledged(desired)
+            } else {
+                lastAcknowledgment = .unacknowledgedDisconnected(desired)
+            }
+        case .acknowledged, .rejected, .unacknowledgedDisconnected:
+            if let previousState, previousState != status.state.lowercased() {
+                lastAcknowledgment = nil
+            }
         }
     }
 

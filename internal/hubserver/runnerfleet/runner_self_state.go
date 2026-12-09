@@ -111,7 +111,8 @@ func (d RoutingDeps) UpdateRunnerSelfStateCommand(ctx context.Context, scope hub
 			current.Kind != "service" ||
 			!current.Valid(credential.Hash, now) ||
 			!RunnerIdentityMatchesHeldLease(identity, scope.Organization, resource, credential.ID, credential.Runner.MachineID, now) ||
-			!slices.Contains(identity.Operations, runnerauth.Heartbeat) {
+			!slices.Contains(identity.Operations, runnerauth.Heartbeat) ||
+			!slices.Contains(identity.Operations, runnerauth.Read) {
 			return accessstore.ErrDenied
 		}
 		if request.IdempotencyKey != "" {
