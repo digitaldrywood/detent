@@ -1,6 +1,6 @@
 //go:build windows
 
-package cli
+package service
 
 import (
 	"os"
@@ -9,7 +9,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func moveFileNoReplaceInRoot(dirRoot *os.Root, from, to string) error {
+func MoveFileNoReplaceInRoot(dirRoot *os.Root, from, to string) error {
 	if !validRootEntryName(from) || !validRootEntryName(to) {
 		return &os.LinkError{Op: "rename", Old: from, New: to, Err: os.ErrInvalid}
 	}

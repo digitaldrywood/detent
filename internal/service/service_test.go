@@ -520,6 +520,20 @@ func TestWriteDefinitionRejectsNonRegularServiceLogs(t *testing.T) {
 					if err != nil || !info.Mode().IsRegular() {
 						t.Fatalf("created log %s = %v, %v; want regular file", filepath.Base(path), info, err)
 					}
+					logRoot, err := os.OpenRoot(filepath.Dir(path))
+					if err != nil {
+						t.Fatal(err)
+					}
+					wantID, ok := FileIdentityInRoot(logRoot, filepath.Base(path), info)
+					if !ok || wantID == "" {
+						_ = logRoot.Close()
+						t.Fatalf("FileIdentityInRoot(%s) failed", filepath.Base(path))
+					}
+					gotID, exists, valid, readErr := ReadActiveLogMarkerInRoot(logRoot, filepath.Base(path))
+					_ = logRoot.Close()
+					if readErr != nil || !exists || !valid || gotID != wantID {
+						t.Fatalf("ReadActiveLogMarkerInRoot(%s) = (%q, %v, %v, %v); want (%q, true, true, nil)", filepath.Base(path), gotID, exists, valid, readErr, wantID)
+					}
 				}
 			})
 
@@ -789,5 +803,100 @@ func TestOpenRegularServiceLogDirectoryReplacementLeavesSecondInstallUntouched(t
 				}
 			}
 		})
+	}
+}
+
+func TestOpenRegularServiceLogActiveMarkerOwnership(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "logs")
+	logPath := filepath.Join(dir, "service.err.log")
+
+	created, err := OpenRegularServiceLog(logPath)
+	if err != nil {
+		t.Fatalf("initial OpenRegularServiceLog() error = %v", err)
+	}
+	createdInfo, err := created.Stat()
+	if err != nil {
+		_ = created.Close()
+		t.Fatal(err)
+	}
+	createdID, ok := FileIdentity(created, createdInfo)
+	if !ok || createdID == "" {
+		_ = created.Close()
+		t.Fatal("FileIdentity(created) returned empty")
+	}
+	if err := created.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Rename(logPath, filepath.Join(t.TempDir(), "orig.log")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("foreign replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenRegularServiceLog(logPath)
+	if err != nil {
+		t.Fatalf("OpenRegularServiceLog(replaced) error = %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	gotID, exists, valid, err := ReadActiveLogMarkerInRoot(root, "service.err.log")
+	if err != nil || !exists || !valid || gotID != createdID {
+		t.Fatalf("active marker after opening foreign replacement = (%q, %v, %v, %v); want original %q", gotID, exists, valid, err, createdID)
+	}
+
+	if err := os.Remove(logPath); err != nil {
+		t.Fatal(err)
+	}
+	recreated, err := OpenRegularServiceLog(logPath)
+	if err != nil {
+		t.Fatalf("OpenRegularServiceLog(recreate) error = %v", err)
+	}
+	recreatedInfo, err := recreated.Stat()
+	if err != nil {
+		_ = recreated.Close()
+		t.Fatal(err)
+	}
+	recreatedID, ok := FileIdentity(recreated, recreatedInfo)
+	if !ok || recreatedID == "" || recreatedID == createdID {
+		_ = recreated.Close()
+		t.Fatalf("recreatedID = %q, createdID = %q; want distinct non-empty identity", recreatedID, createdID)
+	}
+	if err := recreated.Close(); err != nil {
+		t.Fatal(err)
+	}
+	gotID, exists, valid, err = ReadActiveLogMarkerInRoot(root, "service.err.log")
+	if err != nil || !exists || !valid || gotID != recreatedID {
+		t.Fatalf("active marker after recreation = (%q, %v, %v, %v); want %q", gotID, exists, valid, err, recreatedID)
+	}
+
+	if err := os.Remove(logPath); err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(dir, ActiveLogMarkerName("service.err.log"))
+	foreignTarget := filepath.Join(t.TempDir(), "foreign-target")
+	if err := os.WriteFile(foreignTarget, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(markerPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(foreignTarget, markerPath); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := OpenRegularServiceLog(logPath); err == nil {
+		_ = f.Close()
+		t.Fatal("OpenRegularServiceLog() succeeded with symlinked active marker, want error")
+	}
+	data, err := os.ReadFile(foreignTarget)
+	if err != nil || string(data) != "untouched" {
+		t.Fatalf("foreign target = %q, %v; want untouched", data, err)
 	}
 }

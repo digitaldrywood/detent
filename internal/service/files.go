@@ -1,13 +1,18 @@
 package service
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 )
+
+const activeLogMarkerMaxBytes = 256
 
 func LogPaths(cfg Config) (string, string) {
 	if cfg.GOOS == "windows" && strings.Contains(cfg.ConfigPath+cfg.HomeDir, `\`) {
@@ -139,7 +144,168 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 	if !singleLink || !SingleLinkFileInfo(after) {
 		return nil, errors.Join(fmt.Errorf("create service log: %s has multiple links", base), file.Close())
 	}
+	if fileID, ok := FileIdentity(file, opened); ok && fileID != "" {
+		written, markerErr := WriteActiveLogMarkerInRoot(dir, dirBefore, root, base, fileID, opened, before == nil)
+		if markerErr != nil {
+			return nil, errors.Join(fmt.Errorf("record service log identity: %w", markerErr), file.Close())
+		}
+		if before == nil && !written {
+			return nil, errors.Join(fmt.Errorf("record service log identity: %s changed during open", base), file.Close())
+		}
+	}
 	return file, nil
+}
+
+func ActiveLogMarkerName(base string) string {
+	return base + ".active"
+}
+
+func parseActiveLogMarker(raw []byte) (string, bool) {
+	fields := strings.Fields(string(raw))
+	if len(fields) != 2 || fields[0] != "active" || fields[1] == "" {
+		return "", false
+	}
+	return fields[1], true
+}
+
+func ReadActiveLogMarkerInRoot(dirRoot *os.Root, base string) (fileID string, exists bool, valid bool, retErr error) {
+	markerName := ActiveLogMarkerName(base)
+	if !validRootEntryName(markerName) {
+		return "", false, false, nil
+	}
+	info, err := dirRoot.Lstat(markerName)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, false, nil
+	}
+	if err != nil {
+		return "", true, false, err
+	}
+	if !info.Mode().IsRegular() || !SingleLinkInRoot(dirRoot, markerName, info) || info.Size() > activeLogMarkerMaxBytes {
+		return "", true, false, nil
+	}
+	file, err := dirRoot.Open(markerName)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, false, nil
+	}
+	if err != nil {
+		return "", true, false, err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, file.Close())
+	}()
+	openedInfo, err := file.Stat()
+	if err != nil {
+		return "", true, false, err
+	}
+	if !openedInfo.Mode().IsRegular() || !SingleLinkFile(file, openedInfo) || !os.SameFile(openedInfo, info) || openedInfo.Size() > activeLogMarkerMaxBytes {
+		return "", true, false, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, activeLogMarkerMaxBytes+1))
+	if err != nil {
+		return "", true, false, err
+	}
+	if len(raw) > activeLogMarkerMaxBytes {
+		return "", true, false, nil
+	}
+	parsedID, ok := parseActiveLogMarker(raw)
+	if !ok {
+		return "", true, false, nil
+	}
+	return parsedID, true, true, nil
+}
+
+func WriteActiveLogMarkerInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base, fileID string, logInfo os.FileInfo, replace bool) (written bool, retErr error) {
+	markerName := ActiveLogMarkerName(base)
+	if fileID == "" || logInfo == nil || !validRootEntryName(base) || !validRootEntryName(markerName) {
+		return false, nil
+	}
+	if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, logInfo) {
+		return false, nil
+	}
+	var existingInfo os.FileInfo
+	if info, err := dirRoot.Lstat(markerName); err == nil {
+		if !replace {
+			return false, nil
+		}
+		if !info.Mode().IsRegular() || !SingleLinkInRoot(dirRoot, markerName, info) || info.Size() > activeLogMarkerMaxBytes {
+			return false, fmt.Errorf("active log marker %s is not a valid marker", markerName)
+		}
+		if _, exists, valid, readErr := ReadActiveLogMarkerInRoot(dirRoot, base); readErr != nil {
+			return false, readErr
+		} else if exists && !valid {
+			return false, fmt.Errorf("active log marker %s is not a valid marker", markerName)
+		}
+		existingInfo = info
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	var token [8]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return false, err
+	}
+	tmpName := fmt.Sprintf("%s.active.tmp-%s", base, hex.EncodeToString(token[:]))
+	tmpFile, err := dirRoot.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return false, err
+	}
+	tmpInfo, statErr := tmpFile.Stat()
+	if statErr != nil {
+		return false, errors.Join(statErr, tmpFile.Close())
+	}
+	published := false
+	defer func() {
+		if published {
+			return
+		}
+		if sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, tmpName, tmpInfo) {
+			if removeErr := dirRoot.Remove(tmpName); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				retErr = errors.Join(retErr, removeErr)
+			}
+		}
+	}()
+	_, writeErr := io.WriteString(tmpFile, fmt.Sprintf("active %s\n", fileID))
+	closeErr := tmpFile.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		return false, err
+	}
+	if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, logInfo) ||
+		!sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, tmpName, tmpInfo) {
+		return false, nil
+	}
+	if existingInfo == nil {
+		if err := MoveFileNoReplaceInRoot(dirRoot, tmpName, markerName); err != nil {
+			if errors.Is(err, os.ErrExist) || errors.Is(err, os.ErrNotExist) {
+				return false, nil
+			}
+			return false, err
+		}
+		published = true
+		return true, nil
+	}
+	if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, markerName, existingInfo) {
+		return false, nil
+	}
+	if err := dirRoot.Rename(tmpName, markerName); err != nil {
+		return false, err
+	}
+	published = true
+	return true, nil
+}
+
+func sameOwnedRegularFileInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, name string, expected os.FileInfo) bool {
+	if !sameRegularLogDir(dir, dirInfo) {
+		return false
+	}
+	rootInfo, err := dirRoot.Stat(".")
+	if err != nil || !rootInfo.IsDir() || !os.SameFile(dirInfo, rootInfo) {
+		return false
+	}
+	info, err := dirRoot.Lstat(name)
+	return err == nil && info.Mode().IsRegular() && SingleLinkInRoot(dirRoot, name, info) && os.SameFile(expected, info)
+}
+
+func validRootEntryName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`)
 }
 
 func sameRegularLogDir(dir string, expected os.FileInfo) bool {

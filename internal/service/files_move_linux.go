@@ -1,6 +1,6 @@
 //go:build linux
 
-package cli
+package service
 
 import (
 	"errors"
@@ -10,7 +10,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func moveFileNoReplaceInRoot(dirRoot *os.Root, from, to string) (retErr error) {
+func MoveFileNoReplaceInRoot(dirRoot *os.Root, from, to string) (retErr error) {
 	if !validRootEntryName(from) || !validRootEntryName(to) {
 		return &os.LinkError{Op: "rename", Old: from, New: to, Err: os.ErrInvalid}
 	}

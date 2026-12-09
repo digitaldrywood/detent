@@ -209,6 +209,31 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 	if !service.SingleLinkFileInfo(info) || !os.SameFile(info, streamInfo) {
 		return log.close()
 	}
+	streamID, ok := service.FileIdentity(log.stream, streamInfo)
+	if !ok || streamID == "" {
+		return log.close()
+	}
+	dirRoot, ok, err := openOwnedLogRoot(dir, dirInfo)
+	if err != nil {
+		return errors.Join(err, log.close())
+	}
+	if !ok {
+		return log.close()
+	}
+	defer func() {
+		retErr = errors.Join(retErr, dirRoot.Close())
+	}()
+	base := filepath.Base(log.path)
+	if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
+		return log.close()
+	}
+	ownedActive, err := ensureActiveLogIdentityInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo)
+	if err != nil {
+		return errors.Join(err, log.close())
+	}
+	if !ownedActive {
+		return log.close()
+	}
 	oversized, pruneErr := log.scanAndPruneLogBackups(dirInfo, streamInfo, rotation)
 	needRotate := info.Size() > rotation.MaxSizeBytes
 	if !needRotate {
@@ -217,17 +242,6 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 	if !needRotate && len(oversized) == 0 {
 		return pruneErr
 	}
-	dirRoot, ok, err := openOwnedLogRoot(dir, dirInfo)
-	if err != nil {
-		return errors.Join(pruneErr, err)
-	}
-	if !ok {
-		return errors.Join(pruneErr, log.close())
-	}
-	defer func() {
-		retErr = errors.Join(retErr, dirRoot.Close())
-	}()
-	base := filepath.Base(log.path)
 	if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
 		return errors.Join(pruneErr, log.close())
 	}
@@ -1548,10 +1562,6 @@ func isStaleServiceLogSlotMarkerInRoot(dirRoot *os.Root, base, name string, info
 	return err == nil && exists && valid
 }
 
-func validRootEntryName(name string) bool {
-	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`)
-}
-
 func parseServiceLogSnapshotName(base, name string) (streamID, fileID string, ok bool) {
 	suffix, found := strings.CutPrefix(name, base+".snapshot-")
 	if !found || suffix == "" {
@@ -1586,6 +1596,24 @@ func parseRotatedLogIndex(base, name string) (int, bool) {
 		return 0, false
 	}
 	return index, true
+}
+
+func ensureActiveLogIdentityInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base, streamID string, streamInfo os.FileInfo) (bool, error) {
+	if streamID == "" || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
+		return false, nil
+	}
+	recordedID, exists, valid, err := service.ReadActiveLogMarkerInRoot(dirRoot, base)
+	if err != nil {
+		return false, err
+	}
+	if exists {
+		return valid && recordedID == streamID, nil
+	}
+	return service.WriteActiveLogMarkerInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo, false)
+}
+
+func moveFileNoReplaceInRoot(dirRoot *os.Root, from, to string) error {
+	return service.MoveFileNoReplaceInRoot(dirRoot, from, to)
 }
 
 func openScheduledTaskLogs(configPath string) (*os.File, *os.File, error) {
