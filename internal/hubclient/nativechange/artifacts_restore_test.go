@@ -91,6 +91,10 @@ func (s *trackedArtifactService) snapshot() ([]recordedPartUpload, []string) {
 }
 
 func newTrackedArtifactService(t *testing.T, h *nativeChangeHub) *trackedArtifactService {
+	return newTrackedArtifactServiceWithReservedLimit(t, h, 32<<20)
+}
+
+func newTrackedArtifactServiceWithReservedLimit(t *testing.T, h *nativeChangeHub, reservedLimit int64) *trackedArtifactService {
 	t.Helper()
 	publisherID, publisherToken := testsupport.NativeChangePublisher(t, h.config, h.project)
 	serviceID := artifact.NewID("service")
@@ -140,7 +144,7 @@ func newTrackedArtifactService(t *testing.T, h *nativeChangeHub) *trackedArtifac
 	}
 	policy := artifact.Policy{
 		ID:                     "test",
-		Limits:                 artifact.Limits{RetainedBytes: 64 << 20, ReservedBytes: 32 << 20, ArtifactBytes: 8 << 20, UploadBytes: artifact.MaxChunkBytes, RetentionSeconds: 3600},
+		Limits:                 artifact.Limits{RetainedBytes: 64 << 20, ReservedBytes: reservedLimit, ArtifactBytes: 8 << 20, UploadBytes: artifact.MaxChunkBytes, RetentionSeconds: 3600},
 		AbandonedUploadSeconds: 600,
 		DeletionRecordSeconds:  7200,
 		BackupSeconds:          3600,
@@ -204,6 +208,8 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 		sealDiffWithoutPublish    bool
 		clearReplacementService   bool
 		publishMismatchedDiffHead bool
+		savedDiffMismatchHead     bool
+		reservedBytesLimit        int64
 		secondRestartTail         string
 		secondRestartPublishPart1 bool
 		appendAfterResume         string
@@ -386,13 +392,33 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			clearReplacementService: true,
 			expectRestoreErr:        artifact.ErrMissing,
 		},
+		{
+			name:               "one-upload reservation limit completes both artifacts without resending acknowledged log part",
+			publishAfterPart0:  true,
+			reservedBytesLimit: 4 << 20,
+			prepareAfterResume: true,
+			wantLogState:       "interrupted",
+			wantLogObjects:     1,
+			wantResumeParts:    0,
+		},
+		{
+			name:                  "saved completion with cached diff on commit A and checkpoint on commit B rejects mismatch before upload",
+			publishAfterPart0:     true,
+			savedDiffMismatchHead: true,
+			prepareAfterResume:    true,
+			expectFinalizeErr:     artifact.ErrIntegrity,
+		},
 	}
 
 	for _, tc := range scenarios {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			h := newNativeChangeHub(t)
-			tracked := newTrackedArtifactService(t, h)
+			reservedLimit := tc.reservedBytesLimit
+			if reservedLimit == 0 {
+				reservedLimit = 32 << 20
+			}
+			tracked := newTrackedArtifactServiceWithReservedLimit(t, h, reservedLimit)
 			issue := h.createInProgress(t, "Restore acknowledged artifact upload: "+tc.name)
 			claimed := h.claim(t, issue.ID)
 			e1 := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
@@ -564,6 +590,34 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				}
 			}
 
+			var savedCompletion json.RawMessage
+			wantRestoredHead := head
+			if tc.savedDiffMismatchHead {
+				if err := os.WriteFile(filepath.Join(dir1, "COMMIT_B.txt"), []byte("second commit B\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				nativeChangeGit(t, dir1, "add", "COMMIT_B.txt")
+				nativeChangeGit(t, dir1, "commit", "-m", "commit B")
+				headB := revParse(dir1)
+				if headB == head {
+					t.Fatal("commit B did not advance head")
+				}
+				state := e1.CompletionSnapshot()
+				state.WorktreeHead = headB
+				if state.Data.Handoff == nil {
+					t.Fatal("missing original handoff for saved completion")
+				}
+				handoff := *state.Data.Handoff
+				handoff.HeadSHA = headB
+				state.Data.Handoff = &handoff
+				raw, err := json.Marshal(state)
+				if err != nil {
+					t.Fatal(err)
+				}
+				savedCompletion = raw
+				wantRestoredHead = headB
+			}
+
 			dir2 := ""
 			if tc.keepWorkspace {
 				dir2 = dir1
@@ -616,7 +670,7 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			} else {
 				fixtureArtifactConfiguration(t, replacement, tracked.serviceID, 4<<20)
 			}
-			_, restoreErr := replacement.RestoreCompletion(ctx, orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, claimed, nil)
+			_, restoreErr := replacement.RestoreCompletion(ctx, orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, claimed, savedCompletion)
 			if tc.expectRestoreErr != nil {
 				if !errors.Is(restoreErr, tc.expectRestoreErr) {
 					t.Fatalf("RestoreCompletion error = %v, want %v", restoreErr, tc.expectRestoreErr)
@@ -638,15 +692,20 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				if e2.artifacts.log.ArtifactID != origLogID {
 					t.Fatalf("restored log upload identity = %q, want %q", e2.artifacts.log.ArtifactID, origLogID)
 				}
-				if tc.omitDiffBase {
+				if tc.omitDiffBase || tc.savedDiffMismatchHead {
 					if e2.artifacts.base != "" {
 						t.Fatalf("restored diff base = %q, want empty", e2.artifacts.base)
 					}
 				} else if e2.artifacts.base != base {
 					t.Fatalf("restored diff base = %q, want %q", e2.artifacts.base, base)
 				}
-				if e2.artifacts.head != head {
-					t.Fatalf("restored diff head = %q, want %q", e2.artifacts.head, head)
+				if e2.artifacts.head != wantRestoredHead {
+					t.Fatalf("restored diff head = %q, want %q", e2.artifacts.head, wantRestoredHead)
+				}
+				if tc.savedDiffMismatchHead {
+					if e2.lastDiff == nil || e2.lastDiff.CommitBound || e2.lastDiff.HeadSHA != head {
+						t.Fatalf("expected RestoredDiff to clear CommitBound while retaining commit A, got %+v", e2.lastDiff)
+					}
 				}
 			}
 			var publishedSecondPart string
@@ -779,6 +838,12 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 					parts, _ := tracked.snapshot()
 					if len(parts) != 0 {
 						t.Fatalf("mismatched diff prefix uploaded parts: %+v", parts)
+					}
+				}
+				if tc.savedDiffMismatchHead {
+					parts, finalizes := tracked.snapshot()
+					if len(parts) != 0 || len(finalizes) != 0 {
+						t.Fatalf("mismatched saved completion triggered writes: parts=%+v finalizes=%+v", parts, finalizes)
 					}
 				}
 				return
