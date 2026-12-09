@@ -357,7 +357,9 @@ func (l *LocalGit) verifyOwnedWorktreePublishedForFallback(ctx context.Context, 
 		return fmt.Errorf("%w: start git blob verifier: %w", ErrWorkspacePreserved, err)
 	}
 	defer func() {
-		returnErr = errors.Join(returnErr, verifier.close())
+		if closeErr := verifier.close(); returnErr == nil {
+			returnErr = closeErr
+		}
 	}()
 	seenFiles := make(map[string]struct{}, len(treeEntries))
 	rootSlash := filepath.ToSlash(relativePath)
@@ -689,9 +691,9 @@ func (v *gitBatchBlobVerifier) close() error {
 	closeErr := v.stdin.Close()
 	if v.aborted {
 		v.cancel()
-		_ = v.stdoutCloser.Close()
-		_ = v.cmd.Wait()
-		return nil
+		stdoutErr := v.stdoutCloser.Close()
+		waitErr := v.cmd.Wait()
+		return errors.Join(closeErr, stdoutErr, waitErr)
 	}
 	waitErr := v.cmd.Wait()
 	return errors.Join(closeErr, waitErr)
