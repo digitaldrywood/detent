@@ -28,18 +28,23 @@ import (
 
 const (
 	runnerSetupOutputLimit    = 1500
+	runnerSetupPEMCarryLimit  = 128
 	runnerSetupCleanupTimeout = 15 * time.Second
 	runnerSetupMaxSymlinkHops = 40
 )
 
 var (
 	runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
+	runnerSetupPEMBegin       = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`)
+	runnerSetupPEMEnd         = regexp.MustCompile(`-----END [A-Z ]*PRIVATE KEY-----`)
 	runnerSetupSourceLock     = workspace.AcquireSourceOperation
 )
 
 type runnerSetupOutput struct {
 	mu        sync.Mutex
 	data      []byte
+	pending   []byte
+	inPEM     bool
 	truncated bool
 }
 
@@ -54,30 +59,86 @@ func (b *runnerSetupOutput) append(p []byte) {
 	if len(p) == 0 {
 		return
 	}
+	buf := p
+	if len(b.pending) > 0 {
+		buf = make([]byte, len(b.pending)+len(p))
+		copy(buf, b.pending)
+		copy(buf[len(b.pending):], p)
+		b.pending = b.pending[:0]
+	}
+	for len(buf) > 0 {
+		if b.inPEM {
+			loc := runnerSetupPEMEnd.FindIndex(buf)
+			if loc == nil {
+				b.keepPending(buf)
+				return
+			}
+			b.inPEM = false
+			buf = buf[loc[1]:]
+			continue
+		}
+		loc := runnerSetupPEMBegin.FindIndex(buf)
+		if loc == nil {
+			if len(buf) > runnerSetupPEMCarryLimit {
+				cut := len(buf) - runnerSetupPEMCarryLimit
+				b.data, b.truncated = appendRunnerSetupTail(b.data, b.truncated, buf[:cut])
+				buf = buf[cut:]
+			}
+			b.keepPending(buf)
+			return
+		}
+		b.data, b.truncated = appendRunnerSetupTail(b.data, b.truncated, buf[:loc[0]])
+		b.data, b.truncated = appendRunnerSetupTail(b.data, b.truncated, []byte("[redacted]"))
+		b.inPEM = true
+		buf = buf[loc[1]:]
+	}
+}
+
+func (b *runnerSetupOutput) keepPending(buf []byte) {
+	if len(buf) > runnerSetupPEMCarryLimit {
+		buf = buf[len(buf)-runnerSetupPEMCarryLimit:]
+	}
+	if cap(b.pending) < len(buf) || cap(b.pending) > 2*runnerSetupPEMCarryLimit {
+		b.pending = make([]byte, len(buf), runnerSetupPEMCarryLimit)
+	} else {
+		b.pending = b.pending[:len(buf)]
+	}
+	copy(b.pending, buf)
+}
+
+func appendRunnerSetupTail(data []byte, truncated bool, p []byte) ([]byte, bool) {
+	if len(p) == 0 {
+		return data, truncated
+	}
 	if len(p) > runnerSetupOutputLimit {
-		b.data = append(b.data[:0], p[len(p)-runnerSetupOutputLimit:]...)
-		b.truncated = true
-		return
+		return append(data[:0], p[len(p)-runnerSetupOutputLimit:]...), true
 	}
-	if overflow := len(b.data) + len(p) - runnerSetupOutputLimit; overflow > 0 {
-		copy(b.data, b.data[overflow:])
-		b.data = b.data[:len(b.data)-overflow]
-		b.truncated = true
+	if overflow := len(data) + len(p) - runnerSetupOutputLimit; overflow > 0 {
+		copy(data, data[overflow:])
+		data = data[:len(data)-overflow]
+		truncated = true
 	}
-	b.data = append(b.data, p...)
+	return append(data, p...), truncated
 }
 
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.data) == 0 {
-		if b.truncated {
+	data := b.data
+	truncated := b.truncated
+	if !b.inPEM && len(b.pending) > 0 {
+		combined := make([]byte, len(data), len(data)+len(b.pending))
+		copy(combined, data)
+		data, truncated = appendRunnerSetupTail(combined, truncated, b.pending)
+	}
+	if len(data) == 0 {
+		if truncated {
 			return "[output truncated]"
 		}
 		return ""
 	}
-	raw := b.data
-	if b.truncated {
+	raw := data
+	if truncated {
 		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
 			raw = raw[idx+1:]
 		} else {
@@ -507,11 +568,16 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 	}
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
 		workflowDir := filepath.Dir(workflowPath)
-		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) || runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) {
 			return workflowDir, nil
 		}
-		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && runnerSetupPathExists(filepath.Join(toplevel, script)) {
-			return toplevel, nil
+		if workdir == "" || !sameRunnerSetupDir(workflowDir, workdir) {
+			if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" {
+				return toplevel, nil
+			}
+		}
+		if runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+			return workflowDir, nil
 		}
 		if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, script)) {
 			return workdir, nil
@@ -519,6 +585,17 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 		return workflowDir, nil
 	}
 	return workdir, nil
+}
+
+func sameRunnerSetupDir(a, b string) bool {
+	cleanA := filepath.Clean(a)
+	cleanB := filepath.Clean(b)
+	if cleanA == cleanB {
+		return true
+	}
+	resolvedA, errA := filepath.EvalSymlinks(cleanA)
+	resolvedB, errB := filepath.EvalSymlinks(cleanB)
+	return errA == nil && errB == nil && filepath.Clean(resolvedA) == filepath.Clean(resolvedB)
 }
 
 func expandRunnerSetupPath(path string) (string, error) {
