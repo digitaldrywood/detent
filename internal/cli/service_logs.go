@@ -379,8 +379,11 @@ func (log *serviceLog) rotateActiveInRoot(
 				log.resetRotateState()
 				return true, 0, 0, false, err
 			}
-			_ = removeServiceLogSlotMarkerInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo, log.rotateGapIndex)
 			removedMax = true
+			if err := removeServiceLogSlotMarkerInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo, log.rotateGapIndex); err != nil {
+				log.resetRotateState()
+				return true, 0, 0, removedMax, err
+			}
 			log.rotateEvictGap = false
 			log.rotateProbedSlots = log.rotateProbedSlots[:log.rotateGapIndex-1]
 		}
@@ -438,14 +441,20 @@ func (log *serviceLog) rotateActiveInRoot(
 				log.resetRotateState()
 				return true, shiftedMin, shiftedMax, removedMax, err
 			}
-			_ = recordOwnedBackupInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo, log.rotateGapIndex, toName, info)
-			_ = removeServiceLogSlotMarkerInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo, fromIndex)
 			if shiftedMax == 0 {
 				shiftedMax = fromIndex
 			}
 			shiftedMin = fromIndex
+			toIndex := log.rotateGapIndex
 			log.rotateGapIndex = fromIndex
 			log.rotateProbedSlots = log.rotateProbedSlots[:fromIndex-1]
+			if err := errors.Join(
+				recordOwnedBackupInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo, toIndex, toName, info),
+				removeServiceLogSlotMarkerInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo, fromIndex),
+			); err != nil {
+				log.resetRotateState()
+				return true, shiftedMin, shiftedMax, removedMax, err
+			}
 		}
 		if log.rotateGapIndex > 1 {
 			return true, shiftedMin, shiftedMax, removedMax, nil
@@ -1127,8 +1136,10 @@ func rotateLogBackupsInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, b
 		if err := dirRoot.Remove(maxName); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return true, 0, false, err
 		}
-		_ = removeServiceLogSlotMarkerInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo, snapshot.maxBackups)
 		removedMax = true
+		if err := removeServiceLogSlotMarkerInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo, snapshot.maxBackups); err != nil {
+			return true, 0, removedMax, err
+		}
 		lastShiftIndex = len(snapshot.slots) - 1
 	}
 	for index := lastShiftIndex; index >= 1; index-- {
@@ -1152,8 +1163,12 @@ func rotateLogBackupsInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, b
 			}
 			return true, 0, false, err
 		}
-		_ = recordOwnedBackupInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo, index+1, to, snapshot.slots[index-1])
-		_ = removeServiceLogSlotMarkerInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo, index)
+		if err := errors.Join(
+			recordOwnedBackupInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo, index+1, to, snapshot.slots[index-1]),
+			removeServiceLogSlotMarkerInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo, index),
+		); err != nil {
+			return true, 0, removedMax, err
+		}
 	}
 	return true, lastShiftIndex, removedMax, nil
 }
