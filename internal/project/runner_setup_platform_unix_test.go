@@ -469,6 +469,52 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("cleanup failure preserves unrelated worktree registration", func(t *testing.T) {
+		repo := initWorkflowSourceRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, "WORKFLOW.md"), []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "setup.sh"), []byte("#!/bin/sh\nrm -f .git\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "setup.sh")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "setup script breaks worktree gitfile")
+
+		unrelatedBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		unrelatedDir := filepath.Join(unrelatedBase, "unrelated-worktree")
+		runWorkflowSourceGit(t, repo, "worktree", "add", "--detach", unrelatedDir, "HEAD")
+		offlineDir := unrelatedDir + ".offline"
+		if err := os.Rename(unrelatedDir, offlineDir); err != nil {
+			t.Fatal(err)
+		}
+
+		setup := NewRunnerSetup("runner-cleanup", nil, nil)
+		cfg := globalconfig.Project{
+			ID:          "project-cleanup-failure",
+			Workdir:     repo,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: "HEAD",
+		}
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("Prepare failed: %v", err)
+		}
+
+		worktrees := runWorkflowSourceGit(t, repo, "worktree", "list", "--porcelain")
+		if strings.Contains(worktrees, "detent-runner-setup-") {
+			t.Fatalf("temporary setup worktree leaked after remove failure:\n%s", worktrees)
+		}
+		if !strings.Contains(worktrees, "worktree "+unrelatedDir) {
+			t.Fatalf("unrelated worktree registration was pruned during cleanup failure:\n%s", worktrees)
+		}
+		if err := os.Rename(offlineDir, unrelatedDir); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", unrelatedDir)
+	})
 }
 
 func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
@@ -490,6 +536,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			"i=0; while [ $i -lt 200 ]; do printf 'noise line %04d padding padding padding\\n' \"$i\"; i=$((i+1)); done",
 			"echo 'Authorization: Bearer top-secret-bearer-value' >&2",
 			"echo 'GITHUB_TOKEN=" + githubToken + "' >&2",
+			"echo \"ARTIFACTORY_DEPLOYMENT_ACCESS_TOKEN='short-secret-val'\" >&2",
 			"echo 'clone https://alice:superpass@example.com/org/repo.git' >&2",
 			"echo 'clone https://tokenonlysecret@example.com/org/repo.git' >&2",
 			"echo 'Error: MODULE_NOT_FOUND tools/scripts/runner-setup.ts' >&2",
@@ -513,7 +560,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		if len(msg) > 2500 {
 			t.Fatalf("error output not bounded: len=%d", len(msg))
 		}
-		for _, secret := range []string{"top-secret-bearer-value", githubToken, "superpass", "tokenonlysecret"} {
+		for _, secret := range []string{"top-secret-bearer-value", githubToken, "short-secret-val", "superpass", "tokenonlysecret"} {
 			if strings.Contains(msg, secret) {
 				t.Fatalf("error leaked secret %q: %q", secret, msg)
 			}

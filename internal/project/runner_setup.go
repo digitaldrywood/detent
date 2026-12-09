@@ -333,7 +333,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 	}
 
 	if useWorkflowRef {
-		execDir, cleanup, err = prepareRunnerSetupRevisionCheckout(ctx, cfg.Workdir, workflow.Definition.Revision, hooks.RunnerSetup, s.logger)
+		execDir, cleanup, err = prepareRunnerSetupRevisionCheckout(ctx, cfg.Workdir, gitCommonDir, workflow.Definition.Revision, hooks.RunnerSetup, s.logger)
 		if err != nil {
 			return err
 		}
@@ -518,7 +518,7 @@ func hasRemainingPathComponents(parts []string) bool {
 	return false
 }
 
-func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, revision, script string, logger *slog.Logger) (string, func(), error) {
+func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonDir, revision, script string, logger *slog.Logger) (string, func(), error) {
 	parentDir, err := os.MkdirTemp("", "detent-runner-setup-*")
 	if err != nil {
 		return "", nil, fmt.Errorf("create runner project setup checkout: %w", err)
@@ -544,6 +544,7 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, revision, 
 		removeTempDir()
 		return "", nil, fmt.Errorf("prepare runner project setup checkout: %w", addErr)
 	}
+	worktreeAdminDir := runnerSetupWorktreeAdminDir(ctx, worktreeDir, gitCommonDir)
 
 	cleanup := func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), runnerSetupCleanupTimeout)
@@ -552,8 +553,12 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, revision, 
 		if lockErr == nil {
 			if removeErr := runRunnerSetupGit(cleanupCtx, repoDir, "worktree", "remove", "--force", worktreeDir); removeErr != nil {
 				removeTempDir()
-				if pruneErr := runRunnerSetupGit(cleanupCtx, repoDir, "worktree", "prune"); pruneErr != nil && logger != nil {
-					logger.Warn("prune runner project setup worktree failed", "error", pruneErr)
+				if worktreeAdminDir != "" {
+					if adminErr := os.RemoveAll(worktreeAdminDir); adminErr != nil && logger != nil {
+						logger.Warn("remove runner project setup worktree registration failed", "error", adminErr)
+					}
+				} else if logger != nil {
+					logger.Warn("remove runner project setup worktree failed", "error", removeErr)
 				}
 			}
 			unlockCleanup()
@@ -569,6 +574,31 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, revision, 
 		return "", nil, err
 	}
 	return resolvedRoot, cleanup, nil
+}
+
+func runnerSetupWorktreeAdminDir(ctx context.Context, worktreeDir, gitCommonDir string) string {
+	if gitCommonDir == "" {
+		return ""
+	}
+	output, err := runRunnerSetupGitOutput(ctx, worktreeDir, "rev-parse", "--path-format=absolute", "--git-dir")
+	if err != nil {
+		return ""
+	}
+	adminDir := strings.TrimSpace(string(output))
+	if adminDir == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(adminDir); err == nil {
+		adminDir = filepath.Clean(resolved)
+	} else {
+		adminDir = filepath.Clean(adminDir)
+	}
+	worktreesRoot := filepath.Join(gitCommonDir, "worktrees")
+	rel, err := filepath.Rel(worktreesRoot, adminDir)
+	if err != nil || rel == "." || rel == ".." || !filepath.IsLocal(rel) || strings.ContainsRune(rel, filepath.Separator) {
+		return ""
+	}
+	return adminDir
 }
 
 func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, workflow workflowconfig.Config, script string) (string, error) {

@@ -158,16 +158,16 @@ var problemSecrets = []*regexp.Regexp{
 var problemOpaqueSecret = regexp.MustCompile(`[a-zA-Z0-9_./+=-]{32,}`)
 
 func SanitizeProblem(p Problem) Problem {
-	p.Subject = boundedProblemText(p.Subject)
-	p.Check = boundedProblemText(p.Check)
-	p.ErrorOutput = boundedProblemText(problemOpaqueSecret.ReplaceAllString(p.ErrorOutput, "[redacted]"))
-	p.FixCommand = boundedProblemText(p.FixCommand)
-	p.Message = boundedProblemText(p.Message)
-	p.FixHint = boundedProblemText(p.FixHint)
+	p.Subject = boundedProblemText(p.Subject, false)
+	p.Check = boundedProblemText(p.Check, false)
+	p.ErrorOutput = boundedProblemText(p.ErrorOutput, true)
+	p.FixCommand = boundedProblemText(p.FixCommand, false)
+	p.Message = boundedProblemText(p.Message, false)
+	p.FixHint = boundedProblemText(p.FixHint, false)
 	return p
 }
 
-func boundedProblemText(value string) string {
+func boundedProblemText(value string, redactOpaque bool) string {
 	value = strings.Map(func(r rune) rune {
 		if r < 32 && r != '\n' && r != '\t' {
 			return -1
@@ -176,6 +176,9 @@ func boundedProblemText(value string) string {
 	}, value)
 	for _, pattern := range problemSecrets {
 		value = pattern.ReplaceAllString(value, "[redacted]")
+	}
+	if redactOpaque {
+		value = problemOpaqueSecret.ReplaceAllString(value, "[redacted]")
 	}
 	if len(value) > 2000 {
 		value = value[:1997]
