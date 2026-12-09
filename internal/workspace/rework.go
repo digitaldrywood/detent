@@ -203,6 +203,22 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 			}
 			return MergePrepareResult{Status: MergePrepareStatusDirty, BaseSHA: base, HeadSHA: head, DiffStat: diff}, nil
 		}
+		collisions, err := dirtyWorktreeResetCollisions(ctx, info.Path, head)
+		if err != nil {
+			return MergePrepareResult{}, fmt.Errorf("check dirty rework collisions: %w", err)
+		}
+		if len(collisions) != 0 {
+			if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
+				return MergePrepareResult{}, err
+			}
+			return MergePrepareResult{
+				Status:        MergePrepareStatusConflict,
+				BaseSHA:       base,
+				HeadSHA:       head,
+				ConflictPaths: collisions,
+				Message:       "Rebasing onto the required current target base conflicts: " + strings.Join(collisions, ", "),
+			}, nil
+		}
 		dirtySnap, err = captureDirtyWorktreeSnapshot(ctx, info.Path, head)
 		if err != nil {
 			return MergePrepareResult{}, err
@@ -357,13 +373,13 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 							return MergePrepareResult{}, rebaseErr
 						}
 						conflicts, cErr := reworkConflictPaths(ctx, info.Path)
-						abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-						_, abortErr := runGitAt(abortCtx, info.Path, "rebase", "--abort")
-						cancel()
-						if abortErr != nil {
-							return MergePrepareResult{}, errors.Join(rebaseErr, abortErr)
-						}
 						if dirtySnap.hasTracked() {
+							abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+							_, abortErr := runGitAt(abortCtx, info.Path, "rebase", "--abort")
+							cancel()
+							if abortErr != nil {
+								return MergePrepareResult{}, errors.Join(rebaseErr, abortErr)
+							}
 							if restoreErr := restoreDirtyWorktreeSnapshot(ctx, info.Path, dirtySnap); restoreErr != nil {
 								return MergePrepareResult{}, errors.Join(rebaseErr, restoreErr)
 							}
@@ -374,14 +390,21 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 						if err := recordWorktreeReworkBase(ctx, info.Path, opts.TargetBranch, targetBranch, base); err != nil {
 							return MergePrepareResult{}, err
 						}
+						conflictHead := head
 						msg := "Rebasing onto the required current target base conflicts; integrate the fetched target base and resolve conflicts."
+						if !dirtySnap.hasTracked() {
+							if curHeadOut, headErr := runGitAt(ctx, info.Path, "rev-parse", "HEAD"); headErr == nil {
+								conflictHead = strings.TrimSpace(curHeadOut)
+							}
+							msg = "Rebasing onto the required current target base conflicts; resolve the rebase conflicts and complete the rebase."
+						}
 						if len(conflicts) != 0 {
 							msg = "Rebasing onto the required current target base conflicts: " + strings.Join(conflicts, ", ")
 						}
 						return MergePrepareResult{
 							Status:        MergePrepareStatusConflict,
 							BaseSHA:       base,
-							HeadSHA:       head,
+							HeadSHA:       conflictHead,
 							ConflictPaths: conflicts,
 							Message:       msg,
 						}, nil
@@ -592,6 +615,72 @@ func untrackedTreeCollisionPaths(ctx context.Context, path string, trees ...stri
 	collisions := make([]string, 0, len(collisionSet))
 	for p := range collisionSet {
 		collisions = append(collisions, p)
+	}
+	slices.Sort(collisions)
+	return collisions, nil
+}
+
+func dirtyWorktreeResetCollisions(ctx context.Context, path, head string) ([]string, error) {
+	headTreeOut, err := runGitAt(ctx, path, "rev-parse", "--verify", head+"^{tree}")
+	if err != nil {
+		return nil, err
+	}
+	headTree := strings.TrimSpace(headTreeOut)
+
+	stagedDeleted := make(map[string]struct{})
+	deletedOut, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--cached", "--no-renames", "--diff-filter=D", "--ignore-submodules=none", "--name-only", "-z")
+	if err != nil {
+		return nil, err
+	}
+	for rel := range strings.SplitSeq(strings.TrimSuffix(deletedOut, "\x00"), "\x00") {
+		if rel != "" {
+			stagedDeleted[rel] = struct{}{}
+		}
+	}
+
+	collisionSet := make(map[string]struct{})
+	untrackedCollisions, err := untrackedTreeCollisionPaths(ctx, path, headTree)
+	if err != nil {
+		return nil, err
+	}
+	for _, rel := range untrackedCollisions {
+		if _, isStagedDeleted := stagedDeleted[rel]; isStagedDeleted {
+			info, lstatErr := os.Lstat(filepath.Join(path, filepath.FromSlash(rel)))
+			if lstatErr == nil && (info.Mode()&os.ModeSymlink != 0 || info.Mode().IsRegular()) {
+				continue
+			}
+		}
+		collisionSet[rel] = struct{}{}
+	}
+
+	for _, args := range [][]string{
+		{"diff", "--no-renames", "--diff-filter=D", "--ignore-submodules=none", "--name-only", "-z"},
+		{"diff", "--cached", "--no-renames", "--diff-filter=D", "--ignore-submodules=none", "--name-only", "-z"},
+	} {
+		out, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rel := range strings.SplitSeq(strings.TrimSuffix(out, "\x00"), "\x00") {
+			if rel == "" {
+				continue
+			}
+			info, lstatErr := os.Lstat(filepath.Join(path, filepath.FromSlash(rel)))
+			if errors.Is(lstatErr, os.ErrNotExist) {
+				continue
+			}
+			if lstatErr != nil || info.IsDir() || (info.Mode()&os.ModeSymlink == 0 && !info.Mode().IsRegular()) {
+				collisionSet[rel] = struct{}{}
+			}
+		}
+	}
+
+	if len(collisionSet) == 0 {
+		return nil, nil
+	}
+	collisions := make([]string, 0, len(collisionSet))
+	for rel := range collisionSet {
+		collisions = append(collisions, rel)
 	}
 	slices.Sort(collisions)
 	return collisions, nil

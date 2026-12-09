@@ -625,6 +625,7 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 		dirtyStaged               bool
 		dirtyUnstaged             bool
 		dirtyStagedDeleteReplaced bool
+		dirtyFileReplacedByDir    bool
 		dirtyConflict             bool
 		untrackedTargetCollision  bool
 		patchIDEquivalentConflict bool
@@ -743,7 +744,16 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			wantStatus:         MergePrepareStatusConflict,
 		},
 		{
-			name:               "stale base with conflict aborts cleanly and reports conflict",
+			name:                   "stale base with tracked file replaced by directory containing new file returns conflict and preserves new file",
+			requireCurrentBase:     true,
+			advanceBase:            true,
+			itemCommit:             true,
+			dirtyFileReplacedByDir: true,
+			conflict:               true,
+			wantStatus:             MergePrepareStatusConflict,
+		},
+		{
+			name:               "stale base with conflict leaves paused rebase on current base and reports conflict",
 			requireCurrentBase: true,
 			advanceBase:        true,
 			itemCommit:         true,
@@ -816,6 +826,15 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				runGit(t, f.info.Path, "rm", "--cached", "README.md")
 				writeCheckpointFile(t, f.info.Path, "README.md", "untracked replacement bytes\n")
 			}
+			if tc.dirtyFileReplacedByDir {
+				if err := os.Remove(filepath.Join(f.info.Path, "README.md")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(f.info.Path, "README.md"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeCheckpointFile(t, f.info.Path, filepath.Join("README.md", "new-work.txt"), "uncommitted directory file bytes\n")
+			}
 			if tc.dirtyConflict {
 				writeCheckpointFile(t, f.info.Path, "README.md", "conflicting local edit\n")
 			}
@@ -837,7 +856,7 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 					writeCheckpointFile(t, f.source, "feature.txt", "return \"twowords\"\n")
 					runGit(t, f.source, "add", "feature.txt")
 					runGit(t, f.source, "commit", "-m", "upstream patch-id equivalent literal")
-				} else if tc.conflict {
+				} else if tc.conflict && !tc.dirtyFileReplacedByDir {
 					writeCheckpointFile(t, f.source, "feature.txt", "upstream conflict\n")
 					runGit(t, f.source, "add", "feature.txt")
 					runGit(t, f.source, "commit", "-m", "upstream conflict")
@@ -913,11 +932,13 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 
 			headAfter := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "HEAD"))
 			if tc.conflict {
-				if paused, pErr := rebaseInProgress(t.Context(), f.info.Path); pErr != nil || paused {
-					t.Fatalf("conflict left paused rebase: paused=%t err=%v", paused, pErr)
+				linearRebaseConflict := tc.itemCommit && !tc.mergeCommitOnlyFile && !tc.dirtyConflict && !tc.untrackedTargetCollision && !tc.dirtyFileReplacedByDir
+				paused, pErr := rebaseInProgress(t.Context(), f.info.Path)
+				if pErr != nil || paused != linearRebaseConflict {
+					t.Fatalf("conflict rebaseInProgress = (%t, %v), want %t", paused, pErr, linearRebaseConflict)
 				}
 				wantConflictPath := "feature.txt"
-				if tc.dirtyConflict {
+				if tc.dirtyConflict || tc.dirtyFileReplacedByDir {
 					wantConflictPath = "README.md"
 				} else if tc.untrackedTargetCollision {
 					wantConflictPath = "target-tracked.txt"
@@ -925,13 +946,30 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				if len(result.ConflictPaths) == 0 || result.ConflictPaths[0] != wantConflictPath {
 					t.Fatalf("ConflictPaths = %v, want [%s]", result.ConflictPaths, wantConflictPath)
 				}
-				if headAfter != headBefore {
+				if linearRebaseConflict {
+					if _, ancErr := runGitAt(t.Context(), f.info.Path, "merge-base", "--is-ancestor", currentBase, headAfter); ancErr != nil {
+						t.Fatalf("linear rebase conflict HEAD %s does not descend from current base %s: %v", headAfter, currentBase, ancErr)
+					}
+					if branchHead := strings.TrimSpace(runGit(t, f.info.Path, "rev-parse", "refs/heads/"+f.info.Branch)); branchHead != headBefore {
+						t.Fatalf("linear rebase conflict mutated branch ref from %s to %s", headBefore, branchHead)
+					}
+				} else if headAfter != headBefore {
 					t.Fatalf("conflict changed HEAD from %s to %s", headBefore, headAfter)
 				}
 				if tc.patchIDEquivalentConflict {
-					if got := readFile(t, filepath.Join(f.info.Path, "feature.txt")); got != "return \"two words\"\n" {
-						t.Fatalf("patch-ID equivalent conflict substituted checkpoint content: %q", got)
+					got := readFile(t, filepath.Join(f.info.Path, "feature.txt"))
+					if !strings.Contains(got, "return \"two words\"") || !strings.Contains(got, "<<<<<<<") {
+						t.Fatalf("patch-ID equivalent conflict lost checkpoint content or markers: %q", got)
 					}
+					if rebaseHeadContent := runGit(t, f.info.Path, "show", "REBASE_HEAD:feature.txt"); rebaseHeadContent != "return \"two words\"\n" {
+						t.Fatalf("REBASE_HEAD:feature.txt = %q, want checkpoint literal", rebaseHeadContent)
+					}
+				}
+				if tc.dirtyFileReplacedByDir {
+					if got := readFile(t, filepath.Join(f.info.Path, "README.md", "new-work.txt")); got != "uncommitted directory file bytes\n" {
+						t.Fatalf("tracked file replaced by directory lost new file bytes: %q", got)
+					}
+					return
 				}
 				if tc.mergeCommitOnlyFile {
 					if got := readFile(t, filepath.Join(f.info.Path, "merge-only.txt")); got != "merge resolution file\n" {

@@ -120,12 +120,24 @@ func (l *LocalGit) verifyRetainedItemPhaseCheckout(ctx context.Context, info Inf
 		return err
 	}
 	head := strings.TrimSpace(headOut)
+	if receiptHead != "" && published != "" && receiptHead != published {
+		if verifyPublishedChangeAncestry(ctx, info.Path, published, receiptHead) == nil {
+			return verifyRetainedPhaseAncestry(ctx, info.Path, receiptHead, head, issue.RequireCurrentBase)
+		}
+		if verifyPublishedChangeAncestry(ctx, info.Path, receiptHead, published) == nil {
+			return verifyRetainedPhaseAncestry(ctx, info.Path, published, head, issue.RequireCurrentBase)
+		}
+		if err := verifyRetainedPhaseAncestry(ctx, info.Path, receiptHead, head, issue.RequireCurrentBase); err != nil {
+			return err
+		}
+		return verifyRetainedPhaseAncestry(ctx, info.Path, published, head, issue.RequireCurrentBase)
+	}
 	if receiptHead != "" {
 		if err := verifyRetainedPhaseAncestry(ctx, info.Path, receiptHead, head, issue.RequireCurrentBase); err != nil {
 			return err
 		}
 	}
-	if published != "" && published != receiptHead && (!issue.RequireCurrentBase || receiptHead == "") {
+	if published != "" && published != receiptHead {
 		if err := verifyRetainedPhaseAncestry(ctx, info.Path, published, head, issue.RequireCurrentBase); err != nil {
 			return err
 		}

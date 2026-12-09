@@ -1424,20 +1424,21 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 		t.Parallel()
 		complete := "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
 		for _, tc := range []struct {
-			name                    string
-			retainedLease           bool
-			currentBaseWork         bool
-			interruptAfterRebase    bool
-			retainedLostLocal       bool
-			retainedMismatchedRefs  bool
-			retainedPatchIDMismatch bool
-			targetPatchIDMismatch   bool
-			mergeOnlyFile           bool
-			dirtyPendingEdit        bool
-			staleFence              bool
-			wantAgentCalls          int
-			wantNextPhase           string
-			wantOnNewBase           bool
+			name                     string
+			retainedLease            bool
+			currentBaseWork          bool
+			interruptAfterRebase     bool
+			retainedLostLocal        bool
+			retainedMismatchedRefs   bool
+			retainedPatchIDMismatch  bool
+			divergentPublishedChange bool
+			targetPatchIDMismatch    bool
+			mergeOnlyFile            bool
+			dirtyPendingEdit         bool
+			staleFence               bool
+			wantAgentCalls           int
+			wantNextPhase            string
+			wantOnNewBase            bool
 		}{
 			{
 				name:           "ordinary resume with retained lease preserves phase commit and next phase",
@@ -1505,6 +1506,12 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				retainedLease:           true,
 				currentBaseWork:         true,
 				retainedPatchIDMismatch: true,
+			},
+			{
+				name:                     "current-base rework with retained checkout and divergent published Change refuses before agent",
+				retainedLease:            true,
+				currentBaseWork:          true,
+				divergentPublishedChange: true,
 			},
 			{
 				name:                  "current-base rework with retained lease and patch-ID equivalent target commit reports conflict and preserves checkpoint",
@@ -1639,6 +1646,18 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 						t.Fatalf("expected matching patch ID in fixture, got git cherry = %q", cherry)
 					}
 				}
+				publishedChangeHead, publishedChangeTree := phaseHead, phaseTree
+				if tc.divergentPublishedChange {
+					itemBranch := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "--abbrev-ref", "HEAD"))
+					runRunnerGit(t, seedInfo.Path, "checkout", "-b", "published-divergent", oldBase)
+					writeLocalProgressFile(t, seedInfo.Path, "published-only.txt", "published change unique file\n")
+					runRunnerGit(t, seedInfo.Path, "add", "published-only.txt")
+					runRunnerGit(t, seedInfo.Path, "commit", "-m", "divergent published change work")
+					publishedChangeHead = strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "HEAD"))
+					publishedChangeTree = strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "HEAD^{tree}"))
+					runRunnerGit(t, seedInfo.Path, "checkout", itemBranch)
+					runRunnerGit(t, seedInfo.Path, "branch", "-D", "published-divergent")
+				}
 
 				lease := tracker.NativeLease{ID: "lease_phase", MachineID: "runner_a", FencingToken: 10, PolicyID: "policy_phase"}
 				priorAttempt := tracker.NativeAttempt{
@@ -1672,11 +1691,11 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 						Landing: &tracker.NativeLandingReceipt{
 							ChangeID:   "change_1",
 							VersionID:  "version_1",
-							HeadSHA:    phaseHead,
+							HeadSHA:    publishedChangeHead,
 							GateFailed: true,
 							Gate: &gate.CommandResult{
 								Command:     "make check-landing",
-								HeadSHA:     phaseHead,
+								HeadSHA:     publishedChangeHead,
 								ExitCode:    1,
 								Attribution: failureattribution.Independent,
 							},
@@ -1689,7 +1708,7 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					Attempts: []tracker.NativeAttempt{priorAttempt},
 				}
 				if tc.currentBaseWork {
-					recovery.Change = &tracker.NativeChangeReference{ChangeID: "change_1", VersionID: "version_1", HeadSHA: phaseHead}
+					recovery.Change = &tracker.NativeChangeReference{ChangeID: "change_1", VersionID: "version_1", HeadSHA: publishedChangeHead}
 				}
 				receipt := tracker.NativePhaseReceipt{
 					Phase:     "implement",
@@ -1700,6 +1719,9 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					HeadSHA:   phaseHead,
 					TreeSHA:   phaseTree,
 				}
+				publishedReceipt := receipt
+				publishedReceipt.HeadSHA = publishedChangeHead
+				publishedReceipt.TreeSHA = publishedChangeTree
 				exec := &phaseReworkExecution{
 					phaseCompletionExecution: phaseCompletionExecution{
 						phaseCheckoutExecution: phaseCheckoutExecution{
@@ -1708,7 +1730,7 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 								RepositoryURL:          remote,
 								NextPhase:              "project_gate",
 								LastPushed:             &receipt,
-								PublishedChangeReceipt: &receipt,
+								PublishedChangeReceipt: &publishedReceipt,
 							},
 						},
 					},
@@ -1726,19 +1748,25 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					agentObservedHead = strings.TrimSpace(runRunnerGit(t, baseAgent.request.Workspace, "rev-parse", "HEAD"))
 					agentObservedBase = strings.TrimSpace(runRunnerGit(t, baseAgent.request.Workspace, "merge-base", "HEAD", newBase))
 					if tc.targetPatchIDMismatch {
-						if got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "phase-work.txt")); got != phaseContent {
-							t.Fatalf("patch-ID equivalent rebase substituted checkpoint literal: got %q, want %q", got, phaseContent)
+						if agentObservedBase != newBase {
+							t.Fatalf("conflicting rework started off current base: merge-base=%s want %s (HEAD=%s)", agentObservedBase, newBase, agentObservedHead)
 						}
-						if agentObservedHead != phaseHead {
-							t.Fatalf("patch-ID equivalent rebase mutated HEAD from %s to %s instead of reporting conflict", phaseHead, agentObservedHead)
+						if agentObservedHead == phaseHead {
+							t.Fatalf("conflicting rework started on stale phase head %s instead of current base %s", phaseHead, newBase)
+						}
+						got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "phase-work.txt"))
+						if !strings.Contains(got, strings.TrimSpace(phaseContent)) || !strings.Contains(got, "<<<<<<<") {
+							t.Fatalf("patch-ID equivalent conflict lost checkpoint literal or conflict markers: got %q, want %q", got, phaseContent)
+						}
+						if rebaseHeadContent := runRunnerGit(t, baseAgent.request.Workspace, "show", "REBASE_HEAD:phase-work.txt"); rebaseHeadContent != phaseContent {
+							t.Fatalf("REBASE_HEAD:phase-work.txt = %q, want %q", rebaseHeadContent, phaseContent)
 						}
 						if !strings.Contains(baseAgent.request.Prompt, "phase-work.txt") || !strings.Contains(baseAgent.request.Prompt, "Target base SHA: "+newBase) {
 							t.Fatalf("conflict prompt missing patch-ID conflict details: %q", baseAgent.request.Prompt)
 						}
-						runRunnerGit(t, baseAgent.request.Workspace, "reset", "--hard", newBase)
 						writeLocalProgressFile(t, baseAgent.request.Workspace, "phase-work.txt", phaseContent)
 						runRunnerGit(t, baseAgent.request.Workspace, "add", "phase-work.txt")
-						runRunnerGit(t, baseAgent.request.Workspace, "-c", "commit.gpgsign=false", "commit", "-m", "resolve patch-id conflict preserving checkpoint")
+						runRunnerGit(t, baseAgent.request.Workspace, "-c", "commit.gpgsign=false", "-c", "core.editor=true", "rebase", "--continue")
 						return
 					}
 					if got := gitfixture.ReadFile(t, filepath.Join(baseAgent.request.Workspace, "phase-work.txt")); got != "pushed phase commit\n" {
@@ -1807,13 +1835,15 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 					}
 				}
 				result, err := r.Run(t.Context(), runReq)
-				if tc.retainedLostLocal || tc.retainedPatchIDMismatch {
+				if tc.retainedLostLocal || tc.retainedPatchIDMismatch || tc.divergentPublishedChange {
 					if !errors.Is(err, workspace.ErrItemPhaseSource) || agent.calls != 0 {
 						t.Fatalf("retained divergent checkout err=%v calls=%d, want ErrItemPhaseSource and 0 calls", err, agent.calls)
 					}
 					wantHead := oldBase
 					if tc.retainedPatchIDMismatch {
 						wantHead = divergentHead
+					} else if tc.divergentPublishedChange {
+						wantHead = phaseHead
 					}
 					if got := strings.TrimSpace(runRunnerGit(t, seedInfo.Path, "rev-parse", "HEAD")); got != wantHead {
 						t.Fatalf("retained divergent checkout mutated HEAD from %s to %s", wantHead, got)
@@ -1847,13 +1877,11 @@ func TestCurrentBaseReworkCheckpointAndPhaseRecovery(t *testing.T) {
 				finalHead := strings.TrimSpace(runRunnerGit(t, finalInfo.Path, "rev-parse", "HEAD"))
 				finalTree := strings.TrimSpace(runRunnerGit(t, finalInfo.Path, "rev-parse", "HEAD^{tree}"))
 				if tc.wantOnNewBase {
-					if !tc.targetPatchIDMismatch {
-						if agentObservedBase != newBase {
-							t.Fatalf("selected base = %s, want current base %s", agentObservedBase, newBase)
-						}
-						if agentObservedHead == phaseHead {
-							t.Fatalf("rework started on stale phase commit %s instead of rebasing onto %s", phaseHead, newBase)
-						}
+					if agentObservedBase != newBase {
+						t.Fatalf("selected base = %s, want current base %s", agentObservedBase, newBase)
+					}
+					if agentObservedHead == phaseHead {
+						t.Fatalf("rework started on stale phase commit %s instead of rebasing onto %s", phaseHead, newBase)
 					}
 					if got := strings.TrimSpace(runRunnerGit(t, finalInfo.Path, "merge-base", "HEAD", newBase)); got != newBase {
 						t.Fatalf("final head %s does not descend from current base %s (merge-base=%s)", finalHead, newBase, got)
