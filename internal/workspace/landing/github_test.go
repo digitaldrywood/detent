@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/forgeavailability"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/toolcache"
@@ -257,6 +259,9 @@ func runPausedGitHubLanding(t *testing.T, fixture landingFixture, opts workspace
 				t.Error(err)
 			}
 		})
+		if runtime.GOOS == "linux" {
+			ctx = isolation.WithPolicy(ctx, isolation.Policy{Tier: isolation.NativeTrusted})
+		}
 		cache, err := toolcache.NewManaged(ctx, filepath.Join(t.TempDir(), "build-cache"), t.TempDir())
 		if err != nil {
 			t.Fatal(err)
