@@ -1282,7 +1282,7 @@ func hookCompletionTimeout() time.Duration {
 	if err != nil {
 		panic(err)
 	}
-	return hookCompletionBudget(parallel, runtime.GOMAXPROCS(0))
+	return max(testenv.SubprocessWaitTimeout, hookCompletionBudget(parallel, runtime.GOMAXPROCS(0)))
 }
 
 func hookCompletionBudget(parallel, procs int) time.Duration {

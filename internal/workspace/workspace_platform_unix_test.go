@@ -2067,7 +2067,7 @@ func newHookDaemonFixture(t *testing.T) *hookDaemonFixture {
 	tmpPath := pidPath + ".tmp"
 	f := &hookDaemonFixture{
 		pidPath: pidPath,
-		command: "mkfifo " + shellQuote(hold) + " && { cat 0<>" + shellQuote(hold) + " & echo $! > " + shellQuote(tmpPath) + " && mv " + shellQuote(tmpPath) + " " + shellQuote(pidPath) + "; }",
+		command: "mkfifo " + shellQuote(hold) + " && { cat 0<>" + shellQuote(hold) + " >/dev/null 2>&1 & echo $! > " + shellQuote(tmpPath) + " && mv " + shellQuote(tmpPath) + " " + shellQuote(pidPath) + "; }",
 	}
 	t.Cleanup(func() {
 		data, err := os.ReadFile(f.pidPath)
@@ -2088,7 +2088,7 @@ func newHookDaemonFixture(t *testing.T) *hookDaemonFixture {
 
 func (f *hookDaemonFixture) identity(t *testing.T) procgroup.Identity {
 	t.Helper()
-	waitForFile(t, f.pidPath, 10*time.Second)
+	waitForFile(t, f.pidPath, testenv.SubprocessWaitTimeout)
 	pid, err := strconv.Atoi(strings.TrimSpace(readFile(t, f.pidPath)))
 	if err != nil {
 		t.Fatal(err)
@@ -2107,7 +2107,7 @@ func (f *hookDaemonFixture) identity(t *testing.T) procgroup.Identity {
 
 func (f *hookDaemonFixture) aliveAfterExit(t *testing.T) bool {
 	t.Helper()
-	waitForFile(t, f.pidPath, 10*time.Second)
+	waitForFile(t, f.pidPath, testenv.SubprocessWaitTimeout)
 	pid, err := strconv.Atoi(strings.TrimSpace(readFile(t, f.pidPath)))
 	if err != nil {
 		t.Fatal(err)
