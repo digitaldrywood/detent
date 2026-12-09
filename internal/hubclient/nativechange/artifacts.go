@@ -1051,9 +1051,6 @@ func (e *nativeExecution) appendArtifactLog(ctx context.Context, delta string, u
 }
 
 func (a *nativeArtifacts) flush(ctx context.Context, native *api.NativeClient, final bool) (resultErr error) {
-	if a.logPendingSpool {
-		return fmt.Errorf("reconcile log artifact %s: unacknowledged verified objects without local spool: %w", a.log.ArtifactID, artifact.ErrConflict)
-	}
 	if a.log.ArtifactID == "" {
 		u, err := a.client.Reserve(ctx, a.reservation)
 		if err != nil {
@@ -1080,6 +1077,9 @@ func (a *nativeArtifacts) flush(ctx context.Context, native *api.NativeClient, f
 				return err
 			}
 		}
+	}
+	if a.logPendingSpool {
+		return fmt.Errorf("reconcile log artifact %s: unacknowledged verified objects without local spool: %w", a.log.ArtifactID, artifact.ErrConflict)
 	}
 	if a.log.State == "complete" || a.log.State == "interrupted" || a.directory == "" {
 		return nil

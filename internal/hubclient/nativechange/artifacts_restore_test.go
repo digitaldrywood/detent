@@ -1362,15 +1362,16 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 	t.Parallel()
 
 	type scenario struct {
-		name                    string
-		publishLogPart0         bool
-		interruptSecondPartSeal bool
-		finalizeDiffOnly        bool
-		finalizeAll             bool
-		wantErr                 error
-		wantSettled             bool
-		wantLogState            string
-		wantFinalizes           int
+		name                        string
+		publishLogPart0             bool
+		publishLogPart0AfterRestore bool
+		interruptSecondPartSeal     bool
+		finalizeDiffOnly            bool
+		finalizeAll                 bool
+		wantErr                     error
+		wantSettled                 bool
+		wantLogState                string
+		wantFinalizes               int
 	}
 
 	scenarios := []scenario{
@@ -1380,6 +1381,15 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			interruptSecondPartSeal: true,
 			wantErr:                 artifact.ErrConflict,
 			wantSettled:             false,
+		},
+		{
+			name:                        "unsealed verified log part with receipt published after restore prevents settlement on PrepareFinish",
+			publishLogPart0:             false,
+			publishLogPart0AfterRestore: true,
+			interruptSecondPartSeal:     true,
+			finalizeDiffOnly:            true,
+			wantErr:                     artifact.ErrConflict,
+			wantSettled:                 false,
 		},
 		{
 			name:            "unfinalized diff without workspace prevents settlement on PrepareFinish",
@@ -1535,6 +1545,11 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			fixtureArtifactConfiguration(t, replacement, tracked.serviceID, 4<<20)
 			if _, err := replacement.RestoreCompletion(ctx, orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, claimed, savedCompletion); err != nil {
 				t.Fatalf("RestoreCompletion failed: %v", err)
+			}
+			if tc.publishLogPart0AfterRestore {
+				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
+					t.Fatal(err)
+				}
 			}
 			e2 := replacement.RunExecution(issue.ID).(*nativeExecution)
 
