@@ -93,7 +93,8 @@ func (s *Store) RefuseRunnerLifecycle(ctx context.Context, id string, report run
  transition_id=DEFAULT,process_id=EXCLUDED.process_id,sequence=EXCLUDED.sequence,state=EXCLUDED.state,version=EXCLUDED.version,
  build_revision=EXCLUDED.build_revision,target_version=EXCLUDED.target_version,reason=EXCLUDED.reason,error_code=EXCLUDED.error_code,
  last_transition_at=EXCLUDED.last_transition_at,report_digest=EXCLUDED.report_digest,refusal=EXCLUDED.refusal
- WHERE (runner_lifecycle_transitions.process_id,runner_lifecycle_transitions.sequence)<>(EXCLUDED.process_id,EXCLUDED.sequence)`, args...)
+ WHERE (runner_lifecycle_transitions.process_id=EXCLUDED.process_id AND runner_lifecycle_transitions.sequence<EXCLUDED.sequence)
+ OR (runner_lifecycle_transitions.process_id<>EXCLUDED.process_id AND EXCLUDED.process_id=COALESCE((SELECT process_id FROM runner_lifecycle WHERE organization_id=$1 AND runner_id=$2),''))`, args...)
 	if err != nil {
 		return s.mapError(ctx, err)
 	}

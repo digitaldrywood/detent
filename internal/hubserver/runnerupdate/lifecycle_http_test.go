@@ -211,9 +211,10 @@ func TestPostgresRunnerLifecycleHistoryIsBounded(t *testing.T) {
 			t.Helper()
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], body), status)
 		}
-		read := func(wantRows int) runnerauth.Lifecycle {
+		read := func(wantRows int) (runnerauth.Lifecycle, []runnerstore.LifecycleTransition) {
 			t.Helper()
 			var current runnerauth.Lifecycle
+			var history []runnerstore.LifecycleTransition
 			err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
 				owner := r.(runnerstore.LifecycleReader)
 				lifecycle, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
@@ -221,7 +222,7 @@ func TestPostgresRunnerLifecycleHistoryIsBounded(t *testing.T) {
 					return err
 				}
 				current = *lifecycle
-				history, err := owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
+				history, err = owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
 				if err == nil && len(history) != wantRows {
 					t.Errorf("runner %d history has %d rows, want %d", index, len(history), wantRows)
 				}
@@ -230,20 +231,20 @@ func TestPostgresRunnerLifecycleHistoryIsBounded(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			return current
+			return current, history
 		}
 		report := runnerauth.LifecycleReport{ProcessID: "first-process", Sequence: 1, State: runnerauth.LifecycleStarting, Version: "1.2.3", BuildRevision: "revision"}
 		first := startLifecycle(t, f, index, report)
 		report.Sequence, report.State = 2, runnerauth.LifecycleReady
 		post(report, http.StatusNoContent)
-		ready := read(2)
+		ready, _ := read(2)
 		report.Sequence = 3
 		delayedReplay := report
 		post(delayedReplay, http.StatusNoContent)
 		report.Sequence = 4
 		post(report, http.StatusNoContent)
 		post(delayedReplay, http.StatusNoContent)
-		if current := read(2); current.ProcessID != "first-process" || current.Sequence != 4 || current.State != runnerauth.LifecycleReady || !current.LastTransitionAt.Equal(ready.LastTransitionAt) {
+		if current, _ := read(2); current.ProcessID != "first-process" || current.Sequence != 4 || current.State != runnerauth.LifecycleReady || !current.LastTransitionAt.Equal(ready.LastTransitionAt) {
 			t.Fatalf("delayed coalesced replay changed owner or history: %+v", current)
 		}
 		for n := int64(5); n <= 70; n++ {
@@ -252,7 +253,7 @@ func TestPostgresRunnerLifecycleHistoryIsBounded(t *testing.T) {
 		}
 		post(report, http.StatusNoContent)
 		post(delayedReplay, http.StatusNoContent)
-		if current := read(2); current.ProcessID != "first-process" || current.Sequence != 70 || current.State != runnerauth.LifecycleReady || !current.LastTransitionAt.Equal(ready.LastTransitionAt) {
+		if current, _ := read(2); current.ProcessID != "first-process" || current.Sequence != 70 || current.State != runnerauth.LifecycleReady || !current.LastTransitionAt.Equal(ready.LastTransitionAt) {
 			t.Errorf("coalesced receipt moved the transition time or failed to advance the fence: %+v", current)
 		}
 		for range 34 {
@@ -267,8 +268,36 @@ func TestPostgresRunnerLifecycleHistoryIsBounded(t *testing.T) {
 		report.ProcessID, report.Sequence, report.State = "new-process", 1, runnerauth.LifecycleStarting
 		startLifecycle(t, f, index, report)
 		post(first, http.StatusConflict)
-		if current := read(64); current.LifecycleReport != report {
+		if current, _ := read(64); current.LifecycleReport != report {
 			t.Fatalf("evicted start receipt changed the current process: %+v", current)
+		}
+		earlierRefusal := runnerauth.LifecycleReport{ProcessID: "new-process", Sequence: 2, State: runnerauth.LifecycleStarting, Version: "1.2.3", BuildRevision: "revision"}
+		post(earlierRefusal, http.StatusConflict)
+		newerRefusal := earlierRefusal
+		newerRefusal.Sequence = 66
+		post(newerRefusal, http.StatusConflict)
+		_, history := read(65)
+		if len(history) == 0 || history[0].Refusal != runnerstore.LifecycleInvalidTransition || history[0].LifecycleReport != newerRefusal {
+			t.Fatalf("expected newer refusal at head of history, got %+v", history)
+		}
+		newerRecordedAt := history[0].LastTransitionAt
+		post(earlierRefusal, http.StatusConflict)
+		if current, after := read(65); current.LifecycleReport != report || len(after) == 0 || after[0].LifecycleReport != newerRefusal || after[0].Refusal != runnerstore.LifecycleInvalidTransition || !after[0].LastTransitionAt.Equal(newerRecordedAt) {
+			t.Fatalf("replayed evicted refusal overwrote newer refusal: current=%+v history=%+v", current, after)
+		}
+		thirdStart := runnerauth.LifecycleReport{ProcessID: "third-process", Sequence: 1, State: runnerauth.LifecycleStarting, Version: "1.2.3", BuildRevision: "revision"}
+		startLifecycle(t, f, index, thirdStart)
+		thirdRefusal := runnerauth.LifecycleReport{ProcessID: "third-process", Sequence: 2, State: runnerauth.LifecycleStarting, Version: "1.2.3", BuildRevision: "revision"}
+		post(thirdRefusal, http.StatusConflict)
+		_, history = read(65)
+		if len(history) == 0 || history[0].Refusal != runnerstore.LifecycleInvalidTransition || history[0].LifecycleReport != thirdRefusal {
+			t.Fatalf("expected current-process refusal at head of history, got %+v", history)
+		}
+		thirdRecordedAt := history[0].LastTransitionAt
+		post(earlierRefusal, http.StatusConflict)
+		post(newerRefusal, http.StatusConflict)
+		if current, after := read(65); current.LifecycleReport != thirdStart || len(after) == 0 || after[0].LifecycleReport != thirdRefusal || after[0].Refusal != runnerstore.LifecycleInvalidTransition || !after[0].LastTransitionAt.Equal(thirdRecordedAt) {
+			t.Fatalf("replayed stale-process refusal overwrote current-process refusal: current=%+v history=%+v", current, after)
 		}
 	}
 }
