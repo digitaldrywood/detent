@@ -347,7 +347,7 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 			currentVersion = &v
 			break
 		}
-		if e.ownsIssueCompletion() && (outcome != "" && outcome != version.Outcome || !slices.Equal(evidence, previousEvidence)) {
+		if e.ownsIssueCompletion() && (detail.Summary.NativeReview != "changes_requested" || version.ReviewPolicy.RequireReview) && (outcome != "" && outcome != version.Outcome || !slices.Equal(evidence, previousEvidence)) {
 			v := version
 			currentVersion = &v
 			break

@@ -290,6 +290,7 @@ def full_packages(exclude=(), shard=None):
     if os.environ.get("DETENT_FULL_EXCLUDE_WORKSPACE") == "true" and shard is None:
         excluded.update(
             {
+                "github.com/digitaldrywood/detent/internal/cli",
                 "github.com/digitaldrywood/detent/internal/workspace",
                 "github.com/digitaldrywood/detent/internal/workspace/landing",
                 "github.com/digitaldrywood/detent/internal/workspace/validationcmd",

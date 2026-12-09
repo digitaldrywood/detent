@@ -558,7 +558,7 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 					t.Fatal(err)
 				}
 				input := old.Versions[0].ChangeVersionInput
-				input.HeadSHA, input.RunID, input.AttemptID, input.Validation = currentHead, "", "", nil
+				input.HeadSHA, input.RunID, input.AttemptID, input.Outcome, input.Validation = currentHead, "", "", "", nil
 				input.Code.URI, input.Code.SHA256 = scenariotest.NativeChangeRepository+"/commit/"+currentHead, policy.Digest([]byte(currentHead))
 				input.Source = &capture.Source
 				if _, err := h.Admin.PublishChangeVersion(t.Context(), item, first.NativeChange.ChangeID, tracker.PublishChangeVersion{Mutation: api.NativeMutationKey(), ExpectedVersionID: first.NativeChange.VersionID, ChangeVersionInput: input, SourceBundle: capture.Bundle}); err != nil {

@@ -148,6 +148,8 @@ case "$DETENT_MODE" in
     ;;
   full-2)
     DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m bash scripts/check-release.sh 4 full
+    python3 -c "b = bytearray(8 * 1024 * 1024 * 1024); del b" 2>/dev/null || true
+    env -u DETENT_API_TOKEN go test -p 1 -parallel 1 -timeout=6m ./internal/cli
     ;;
 esac
 if [ "$(git rev-parse HEAD)" != "$DETENT_SHA" ] || [ -n "$(git status --porcelain)" ]; then
