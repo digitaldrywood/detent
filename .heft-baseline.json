@@ -2,14 +2,14 @@
   "version": 1,
   "packages": {
     "github.com/digitaldrywood/detent/internal/cli": {
-      "files": 112,
-      "loc": 30866,
-      "test-files": 147,
-      "test-funcs": 616
+      "files": 111,
+      "loc": 30591,
+      "test-files": 146,
+      "test-funcs": 608
     },
     "github.com/digitaldrywood/detent/internal/cloudentry": {
       "files": 59,
-      "loc": 11969
+      "loc": 11990
     },
     "github.com/digitaldrywood/detent/internal/hubclient/api": {
       "files": 48
@@ -22,7 +22,7 @@
     },
     "github.com/digitaldrywood/detent/internal/hubserver/postgres": {
       "files": 146,
-      "loc": 26678
+      "loc": 26696
     },
     "github.com/digitaldrywood/detent/internal/orchestrator": {
       "files": 99,

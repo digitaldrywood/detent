@@ -118,7 +118,7 @@ func (c *ConversationService) compactConversationEventsPG(ctx context.Context, c
 	if full {
 		state.ScannedSequence = max(state.ScannedSequence, scanThrough)
 	}
-	plan := &ConversationPublicationPlan{Service: c, Record: ConversationRecordFromStore(candidate), Now: now}
+	plan := &ConversationPublicationPlan{Service: c, Record: ConversationRecordFromStore(candidate), Now: now, Workload: corestore.Background}
 	defer plan.ReleaseStaged(ctx)
 	var sequences []int64
 	if len(events.Items) > 0 {

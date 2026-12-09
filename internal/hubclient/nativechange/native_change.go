@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
@@ -123,6 +124,9 @@ func (e *nativeExecution) settle(ctx context.Context, outcome string, finish int
 			if version.HeadSHA == diff.HeadSHA {
 				if err := e.publishVersion(ctx, diff, change); err != nil {
 					return err
+				}
+				if change.VersionID != version.ID || version.AttemptID == e.data.AttemptID {
+					e.finalizationSource, e.finalizationAttempt = nil, ""
 				}
 				e.settled = true
 				return nil
@@ -295,9 +299,33 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 	if err := e.requireRecoveredSource(detail, diff); err != nil {
 		return "", false, err
 	}
+	outcome, evidence, err := e.publicationEvidence(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	var currentVersion *tracker.ChangeVersion
+	artifacts := []tracker.ChangeArtifact{}
 	for _, version := range detail.Versions {
 		if version.ID != detail.Change.CurrentVersion || version.HeadSHA != diff.HeadSHA {
 			continue
+		}
+		var previousEvidence []string
+		if e.ownsIssueCompletion() {
+			if outcome == "" {
+				outcome = version.Outcome
+			}
+			captured := make(map[string]bool, len(version.EvidenceCaptures))
+			for _, capture := range version.EvidenceCaptures {
+				previousEvidence = append(previousEvidence, capture.AttachmentID)
+				captured["attachment:"+capture.AttachmentID] = true
+			}
+			for _, artifact := range version.Artifacts {
+				if !captured[artifact.URI] {
+					artifacts = append(artifacts, artifact)
+				}
+			}
+			previousEvidence = mergeEvidenceIDs(nil, previousEvidence)
+			evidence = mergeEvidenceIDs(previousEvidence, evidence)
 		}
 
 		if detail.Summary.Status == "stale_policy" {
@@ -306,6 +334,8 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 					return "", false, err
 				}
 			}
+			v := version
+			currentVersion = &v
 			break
 		}
 
@@ -313,21 +343,37 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 		// that recorded session, so publish this execution's validated source
 		// rather than repeatedly auditing an unreviewable imported version.
 		if version.AttemptID == "" && detail.Summary.NativeReview != "changes_requested" && (version.Policy.Gates.SecurityAudit || version.Policy.Gates.Validator || version.Policy.Gates.AutomatedReview == gate.AutomatedReviewRequired) {
+			v := version
+			currentVersion = &v
+			break
+		}
+		if e.ownsIssueCompletion() && (outcome != "" && outcome != version.Outcome || !slices.Equal(evidence, previousEvidence)) {
+			v := version
+			currentVersion = &v
 			break
 		}
 		e.recoveredSource = &tracker.NativeChangeReference{ChangeID: changeID, VersionID: version.ID, HeadSHA: version.HeadSHA}
 		return version.ID, detail.Summary.Status == "reviewed", nil
 	}
-	if diff.HeadSHA == diff.BaseSHA || len(diff.Files) == 0 && !e.verifiedEmptyRework(diff) {
+	publishDiff := diff
+	mergeBase := diff.BaseSHA
+	sameHeadContinuation := currentVersion != nil && currentVersion.BaseSHA != "" && currentVersion.BaseSHA != currentVersion.HeadSHA && diff.HeadSHA == diff.BaseSHA && len(diff.Files) == 0
+	if sameHeadContinuation {
+		publishDiff.BaseSHA = currentVersion.BaseSHA
+		mergeBase = currentVersion.MergeBaseSHA
+		if mergeBase == "" {
+			mergeBase = currentVersion.BaseSHA
+		}
+	} else if diff.HeadSHA == diff.BaseSHA || len(diff.Files) == 0 && !e.verifiedEmptyRework(diff) {
 		return "", false, errors.New("the final attempt diff does not identify a changed source head to publish")
 	}
 	if e.repository == "" {
 		return "", false, errors.New("the checkout's origin remote is not an https repository the version can name")
 	}
-	digest := sha256.Sum256([]byte(diff.HeadSHA))
+	digest := sha256.Sum256([]byte(publishDiff.HeadSHA))
 	var source *tracker.ChangeSource
 	var bundle []byte
-	if err := e.retainChangeSource(ctx, diff); err != nil {
+	if err := e.retainChangeSource(ctx, publishDiff); err != nil {
 		return "", false, fmt.Errorf("retain finalized Change source: %w", err)
 	}
 	if e.sourceRequired {
@@ -346,15 +392,17 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 	}
 	e.publication = nil
 	request := tracker.PublishChangeVersion{
-		Mutation:          tracker.Mutation{LeaseID: e.claim.lease.ID, FencingToken: e.claim.lease.FencingToken},
-		ExpectedVersionID: detail.Change.CurrentVersion,
-		SourceBundle:      bundle,
+		Mutation:              tracker.Mutation{LeaseID: e.claim.lease.ID, FencingToken: e.claim.lease.FencingToken},
+		ExpectedVersionID:     detail.Change.CurrentVersion,
+		EvidenceAttachmentIDs: evidence,
+		SourceBundle:          bundle,
 		ChangeVersionInput: tracker.ChangeVersionInput{
+			Outcome:    outcome,
 			Validation: e.validation,
-			BaseSHA:    diff.BaseSHA, HeadSHA: diff.HeadSHA, MergeBaseSHA: diff.BaseSHA,
+			BaseSHA:    publishDiff.BaseSHA, HeadSHA: publishDiff.HeadSHA, MergeBaseSHA: mergeBase,
 			Repository: e.repository,
-			Code:       tracker.ChangeArtifact{Kind: "code", URI: e.repository + "/commit/" + diff.HeadSHA, SHA256: hex.EncodeToString(digest[:]), Availability: "unverified"},
-			Artifacts:  []tracker.ChangeArtifact{},
+			Code:       tracker.ChangeArtifact{Kind: "code", URI: e.repository + "/commit/" + publishDiff.HeadSHA, SHA256: hex.EncodeToString(digest[:]), Availability: "unverified"},
+			Artifacts:  artifacts,
 			RunID:      e.data.RunID, AttemptID: e.data.AttemptID, PolicyID: e.data.PolicyID,
 			Source: source,
 		},

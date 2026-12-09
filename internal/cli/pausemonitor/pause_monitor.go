@@ -1,4 +1,4 @@
-package cli
+package pausemonitor
 
 import (
 	"context"
@@ -14,27 +14,27 @@ import (
 
 const defaultPauseExitPollInterval = 30 * time.Second
 
-type pauseMonitorDeps struct {
-	read             func() (globalconfig.Config, error)
-	write            func(globalconfig.Config) error
-	unpause          func(context.Context, string) error
-	pause            func(context.Context, string) error
-	connectorFor     func(string) connector.Connector
-	repositoryFor    func(string) string
-	trackerKindFor   func(string) string
-	pauseStatus      func(string) (pause.ExitStatus, bool)
-	setPauseStatus   func(pause.ExitStatus)
-	clearPauseStatus func(string)
-	now              func() time.Time
-	interval         time.Duration
-	logger           *slog.Logger
+type Deps struct {
+	Read             func() (globalconfig.Config, error)
+	Write            func(globalconfig.Config) error
+	Unpause          func(context.Context, string) error
+	Pause            func(context.Context, string) error
+	ConnectorFor     func(string) connector.Connector
+	RepositoryFor    func(string) string
+	TrackerKindFor   func(string) string
+	PauseStatus      func(string) (pause.ExitStatus, bool)
+	SetPauseStatus   func(pause.ExitStatus)
+	ClearPauseStatus func(string)
+	Now              func() time.Time
+	Interval         time.Duration
+	Logger           *slog.Logger
 }
 
-func checkPauseExitConditions(ctx context.Context, deps pauseMonitorDeps) {
+func CheckExitConditions(ctx context.Context, deps Deps) {
 	deps = normalizePauseMonitorDeps(deps)
-	cfg, err := deps.read()
+	cfg, err := deps.Read()
 	if err != nil {
-		deps.logger.Warn("read pause exit conditions failed", "error", err)
+		deps.Logger.Warn("read pause exit conditions failed", "error", err)
 		return
 	}
 
@@ -44,25 +44,25 @@ func checkPauseExitConditions(ctx context.Context, deps pauseMonitorDeps) {
 		pause     globalconfig.Project
 	}
 	transitions := make([]transition, 0)
-	now := deps.now().UTC()
+	now := deps.Now().UTC()
 	trackers := pauseMonitorTrackers(cfg, deps)
 	for index := range cfg.Projects {
 		configuredProject := cfg.Projects[index]
 		if !configuredProject.Paused {
-			deps.clearPauseStatus(configuredProject.ID)
+			deps.ClearPauseStatus(configuredProject.ID)
 			continue
 		}
 		if strings.TrimSpace(configuredProject.PausedUntilIssue) == "" {
-			deps.clearPauseStatus(configuredProject.ID)
+			deps.ClearPauseStatus(configuredProject.ID)
 		}
 		var resolver connector.IssueReferenceResolver
 		resolverProjectID := configuredProject.ID
-		trackerRepository := deps.repositoryFor(configuredProject.ID)
+		trackerRepository := deps.RepositoryFor(configuredProject.ID)
 		if strings.TrimSpace(configuredProject.PausedUntilIssue) != "" {
 			resolution, resolveErr := pause.ResolveReference(configuredProject.ID, configuredProject.PausedUntilIssue, trackers)
 			if resolveErr != nil {
 				recordPauseEvaluationFailure(deps, configuredProject, "", now, resolveErr)
-				deps.logger.Error(
+				deps.Logger.Error(
 					"check project pause exit condition failed",
 					"project_id", configuredProject.ID,
 					"pause_exit_issue", configuredProject.PausedUntilIssue,
@@ -72,7 +72,7 @@ func checkPauseExitConditions(ctx context.Context, deps pauseMonitorDeps) {
 			}
 			resolverProjectID = resolution.ProjectID
 			trackerRepository = resolution.Repository
-			candidate := deps.connectorFor(resolverProjectID)
+			candidate := deps.ConnectorFor(resolverProjectID)
 			if resolved, ok := candidate.(connector.IssueReferenceResolver); ok {
 				resolver = resolved
 			}
@@ -80,7 +80,7 @@ func checkPauseExitConditions(ctx context.Context, deps pauseMonitorDeps) {
 		result, err := pause.Evaluate(ctx, configuredProject, now, trackerRepository, resolver)
 		if err != nil {
 			recordPauseEvaluationFailure(deps, configuredProject, resolverProjectID, now, err)
-			deps.logger.Error(
+			deps.Logger.Error(
 				"check project pause exit condition failed",
 				"project_id", configuredProject.ID,
 				"pause_exit_issue", configuredProject.PausedUntilIssue,
@@ -90,7 +90,7 @@ func checkPauseExitConditions(ctx context.Context, deps pauseMonitorDeps) {
 			continue
 		}
 		if strings.TrimSpace(configuredProject.PausedUntilIssue) != "" {
-			deps.setPauseStatus(pause.ExitStatus{
+			deps.SetPauseStatus(pause.ExitStatus{
 				ProjectID:         configuredProject.ID,
 				Reference:         strings.TrimSpace(configuredProject.PausedUntilIssue),
 				ResolverProjectID: resolverProjectID,
@@ -111,8 +111,8 @@ func checkPauseExitConditions(ctx context.Context, deps pauseMonitorDeps) {
 		if !commitAutomaticUnpause(ctx, deps, item.projectID, item.pause) {
 			continue
 		}
-		deps.clearPauseStatus(item.projectID)
-		deps.logger.Info(
+		deps.ClearPauseStatus(item.projectID)
+		deps.Logger.Info(
 			"project automatically unpaused",
 			"project_id", item.projectID,
 			"exit_condition", item.detail,
@@ -120,31 +120,31 @@ func checkPauseExitConditions(ctx context.Context, deps pauseMonitorDeps) {
 	}
 }
 
-func pauseMonitorTrackers(cfg globalconfig.Config, deps pauseMonitorDeps) []pause.Tracker {
+func pauseMonitorTrackers(cfg globalconfig.Config, deps Deps) []pause.Tracker {
 	trackers := make([]pause.Tracker, 0, len(cfg.Projects))
 	for _, project := range cfg.Projects {
 		trackers = append(trackers, pause.Tracker{
 			ProjectID:  project.ID,
-			Kind:       deps.trackerKindFor(project.ID),
-			Repository: deps.repositoryFor(project.ID),
+			Kind:       deps.TrackerKindFor(project.ID),
+			Repository: deps.RepositoryFor(project.ID),
 		})
 	}
 	return trackers
 }
 
 func recordPauseEvaluationFailure(
-	deps pauseMonitorDeps,
+	deps Deps,
 	project globalconfig.Project,
 	resolverProjectID string,
 	now time.Time,
 	err error,
 ) {
 	failures := 1
-	if previous, ok := deps.pauseStatus(project.ID); ok &&
+	if previous, ok := deps.PauseStatus(project.ID); ok &&
 		strings.EqualFold(strings.TrimSpace(previous.Reference), strings.TrimSpace(project.PausedUntilIssue)) {
 		failures = previous.ConsecutiveFailures + 1
 	}
-	deps.setPauseStatus(pause.ExitStatus{
+	deps.SetPauseStatus(pause.ExitStatus{
 		ProjectID:           project.ID,
 		Reference:           strings.TrimSpace(project.PausedUntilIssue),
 		ResolverProjectID:   strings.TrimSpace(resolverProjectID),
@@ -157,13 +157,13 @@ func recordPauseEvaluationFailure(
 
 func commitAutomaticUnpause(
 	ctx context.Context,
-	deps pauseMonitorDeps,
+	deps Deps,
 	projectID string,
 	evaluated globalconfig.Project,
 ) bool {
-	latest, err := deps.read()
+	latest, err := deps.Read()
 	if err != nil {
-		deps.logger.Warn("re-read automatic project unpause failed", "project_id", projectID, "error", err)
+		deps.Logger.Warn("re-read automatic project unpause failed", "project_id", projectID, "error", err)
 		return false
 	}
 	index := projectIndex(latest.Projects, projectID)
@@ -171,12 +171,12 @@ func commitAutomaticUnpause(
 		return false
 	}
 
-	if err := deps.unpause(ctx, projectID); err != nil {
-		deps.logger.Warn("apply automatic project unpause failed", "project_id", projectID, "error", err)
+	if err := deps.Unpause(ctx, projectID); err != nil {
+		deps.Logger.Warn("apply automatic project unpause failed", "project_id", projectID, "error", err)
 		return false
 	}
 
-	latest, err = deps.read()
+	latest, err = deps.Read()
 	if err != nil {
 		rollbackAutomaticUnpause(ctx, deps, projectID, err)
 		return false
@@ -193,7 +193,7 @@ func commitAutomaticUnpause(
 	}
 
 	clearProjectPause(&latest.Projects[index])
-	if err := deps.write(latest); err != nil {
+	if err := deps.Write(latest); err != nil {
 		rollbackAutomaticUnpause(ctx, deps, projectID, err)
 		return false
 	}
@@ -208,73 +208,94 @@ func sameProjectPause(current globalconfig.Project, evaluated globalconfig.Proje
 		current.PausedUntil == evaluated.PausedUntil
 }
 
-func rollbackAutomaticUnpause(ctx context.Context, deps pauseMonitorDeps, projectID string, cause error) {
-	if err := deps.pause(ctx, projectID); err != nil {
-		deps.logger.Error(
+func rollbackAutomaticUnpause(ctx context.Context, deps Deps, projectID string, cause error) {
+	if err := deps.Pause(ctx, projectID); err != nil {
+		deps.Logger.Error(
 			"rollback automatic project unpause failed",
 			"project_id", projectID,
 			"error", errors.Join(cause, err),
 		)
 		return
 	}
-	deps.logger.Warn("automatic project unpause rolled back", "project_id", projectID, "error", cause)
+	deps.Logger.Warn("automatic project unpause rolled back", "project_id", projectID, "error", cause)
 }
 
-func normalizePauseMonitorDeps(deps pauseMonitorDeps) pauseMonitorDeps {
-	if deps.read == nil {
-		deps.read = func() (globalconfig.Config, error) {
+func normalizePauseMonitorDeps(deps Deps) Deps {
+	if deps.Read == nil {
+		deps.Read = func() (globalconfig.Config, error) {
 			return globalconfig.Config{}, errors.New("pause monitor config reader is required")
 		}
 	}
-	if deps.write == nil {
-		deps.write = func(globalconfig.Config) error {
+	if deps.Write == nil {
+		deps.Write = func(globalconfig.Config) error {
 			return errors.New("pause monitor config writer is required")
 		}
 	}
-	if deps.unpause == nil {
-		deps.unpause = func(context.Context, string) error {
+	if deps.Unpause == nil {
+		deps.Unpause = func(context.Context, string) error {
 			return errors.New("pause monitor runtime unpause is required")
 		}
 	}
-	if deps.pause == nil {
-		deps.pause = func(context.Context, string) error {
+	if deps.Pause == nil {
+		deps.Pause = func(context.Context, string) error {
 			return errors.New("pause monitor runtime pause is required")
 		}
 	}
-	if deps.connectorFor == nil {
-		deps.connectorFor = func(string) connector.Connector {
+	if deps.ConnectorFor == nil {
+		deps.ConnectorFor = func(string) connector.Connector {
 			return nil
 		}
 	}
-	if deps.repositoryFor == nil {
-		deps.repositoryFor = func(string) string {
+	if deps.RepositoryFor == nil {
+		deps.RepositoryFor = func(string) string {
 			return ""
 		}
 	}
-	if deps.trackerKindFor == nil {
-		deps.trackerKindFor = func(string) string {
+	if deps.TrackerKindFor == nil {
+		deps.TrackerKindFor = func(string) string {
 			return ""
 		}
 	}
-	if deps.pauseStatus == nil {
-		deps.pauseStatus = func(string) (pause.ExitStatus, bool) {
+	if deps.PauseStatus == nil {
+		deps.PauseStatus = func(string) (pause.ExitStatus, bool) {
 			return pause.ExitStatus{}, false
 		}
 	}
-	if deps.setPauseStatus == nil {
-		deps.setPauseStatus = func(pause.ExitStatus) {}
+	if deps.SetPauseStatus == nil {
+		deps.SetPauseStatus = func(pause.ExitStatus) {}
 	}
-	if deps.clearPauseStatus == nil {
-		deps.clearPauseStatus = func(string) {}
+	if deps.ClearPauseStatus == nil {
+		deps.ClearPauseStatus = func(string) {}
 	}
-	if deps.now == nil {
-		deps.now = time.Now
+	if deps.Now == nil {
+		deps.Now = time.Now
 	}
-	if deps.interval <= 0 {
-		deps.interval = defaultPauseExitPollInterval
+	if deps.Interval <= 0 {
+		deps.Interval = defaultPauseExitPollInterval
 	}
-	if deps.logger == nil {
-		deps.logger = slog.Default()
+	if deps.Logger == nil {
+		deps.Logger = slog.Default()
 	}
 	return deps
+}
+
+func clearProjectPause(project *globalconfig.Project) {
+	if project == nil {
+		return
+	}
+	project.Paused = false
+	project.PausedReason = ""
+	project.PausedAt = ""
+	project.PausedUntilIssue = ""
+	project.PausedUntil = ""
+}
+
+func projectIndex(projects []globalconfig.Project, id string) int {
+	id = strings.TrimSpace(id)
+	for index, project := range projects {
+		if strings.TrimSpace(project.ID) == id {
+			return index
+		}
+	}
+	return -1
 }
