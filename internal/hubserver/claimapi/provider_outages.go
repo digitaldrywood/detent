@@ -1,0 +1,290 @@
+package claimapi
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/labstack/echo/v4"
+
+	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/tracker"
+)
+
+const (
+	minOutageProbeTTL = time.Second
+	maxOutageProbeTTL = 2 * time.Hour
+)
+
+func (d HTTPDeps) ListProviderOutages(c echo.Context) error {
+	now := d.Now().UTC()
+	list, err := d.ListOutages(c.Request().Context(), hubscope.NativeRequestScope(c), now)
+	if err != nil {
+		return d.HTTPError(c, err)
+	}
+	c.Response().Header().Set("Cache-Control", "no-store")
+	return c.JSON(http.StatusOK, list)
+}
+
+func (d HTTPDeps) MutateProviderOutage(c echo.Context) error {
+	var request tracker.ProviderOutageMutation
+	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
+		return d.InvalidRequest(c, err)
+	}
+	now := d.Now().UTC()
+	response, err := d.MutateOutage(c.Request().Context(), hubscope.NativeRequestScope(c), request, now)
+	if err != nil {
+		return d.HTTPError(c, err)
+	}
+	c.Response().Header().Set("Cache-Control", "no-store")
+	return c.JSON(http.StatusOK, response)
+}
+
+func (d Deps) ListProviderOutagesTenant(ctx context.Context, scope hubscope.NativeScope, now time.Time) (tracker.ProviderOutageList, error) {
+	items := []providercapacity.Outage{}
+	err := d.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := d.AuthorizeAccess(ctx, r, scope, false); err != nil {
+			return err
+		}
+		rows, err := r.ListProviderOutages(ctx)
+		if err != nil {
+			return err
+		}
+		items = make([]providercapacity.Outage, 0, len(rows))
+		for _, row := range rows {
+			items = append(items, row.EvaluateProbe(now))
+		}
+		return nil
+	})
+	if err != nil {
+		return tracker.ProviderOutageList{}, err
+	}
+	return tracker.ProviderOutageList{Items: items, ServerTime: now}, nil
+}
+
+func isSubscriptionUsageOutage(mutation tracker.ProviderOutageMutation) bool {
+	billing := strings.ToLower(strings.TrimSpace(mutation.Billing))
+	errorType := strings.ToLower(strings.TrimSpace(mutation.ErrorType))
+	kind := strings.ToLower(strings.TrimSpace(mutation.Kind))
+	if errorType == "usage_limit" && billing == "subscription" {
+		return true
+	}
+	if kind == "subscription_window_exhausted" && billing != "metered" && billing != "api_key" {
+		return true
+	}
+	return false
+}
+
+func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.NativeScope, mutation tracker.ProviderOutageMutation, now time.Time) (tracker.ProviderOutageMutationResponse, error) {
+	action := strings.ToLower(strings.TrimSpace(mutation.Action))
+	switch action {
+	case "report", "claim_probe", "defer_probe", "release_probe", "recover", "clear":
+	default:
+		return tracker.ProviderOutageMutationResponse{}, hubapi.NativePublicInvalid("Provider outage action must be report, claim_probe, defer_probe, release_probe, recover or clear")
+	}
+	if action != "clear" {
+		if err := mutation.Scope.Validate(); err != nil {
+			return tracker.ProviderOutageMutationResponse{}, hubapi.NativePublicInvalid(err.Error())
+		}
+	}
+	var response tracker.ProviderOutageMutationResponse
+	response.ServerTime = now
+	err := d.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := d.AuthorizeAccess(ctx, w, scope, true); err != nil {
+			return err
+		}
+		runnerID := strings.TrimSpace(scope.Credential.Runner.RunnerID)
+		if runnerID == "" && scope.Credential.ID != "" {
+			if identity, err := w.RunnerIdentityByCredential(ctx, scope.Credential.ID); err == nil {
+				runnerID = identity.RunnerID
+			}
+		}
+		outageScope := mutation.Scope.Normalize()
+		switch action {
+		case "report":
+			if strings.EqualFold(strings.TrimSpace(mutation.ErrorType), "transient_overload") || isSubscriptionUsageOutage(mutation) {
+				return nil
+			}
+			observedAt := now
+			if mutation.ObservedAt != nil && !mutation.ObservedAt.IsZero() && !mutation.ObservedAt.After(now) {
+				observedAt = mutation.ObservedAt.UTC()
+			}
+			existing, found, err := w.MatchingProviderOutage(ctx, outageScope)
+			if err != nil {
+				return err
+			}
+			if !found {
+				existing = providercapacity.Outage{
+					Scope:      outageScope,
+					DetectedAt: observedAt,
+				}
+			}
+			existing.Scope = outageScope
+			existing.Kind = strings.TrimSpace(mutation.Kind)
+			existing.Reason = strings.TrimSpace(mutation.Reason)
+			existing.Trigger = strings.TrimSpace(mutation.Trigger)
+			existing.LastObservedAt = observedAt
+			existing.QuotaReadUnsupported = existing.QuotaReadUnsupported || mutation.QuotaReadUnsupported
+			existing.ResetAt = time.Time{}
+			if mutation.ResetAt != nil && !mutation.ResetAt.IsZero() {
+				existing.ResetAt = mutation.ResetAt.UTC()
+			}
+			existing.ResumeAt = providercapacity.OutageResumeAt(existing.ResetAt, observedAt)
+			if mutation.ResumeAt != nil && !mutation.ResumeAt.IsZero() {
+				existing.ResumeAt = mutation.ResumeAt.UTC()
+			}
+			if mutation.CapacityProbe {
+				clearProbeClaim(&existing)
+				if existing.ProbeAttempts == 0 {
+					existing.ProbeAttempts = 1
+				}
+				existing.LastProbeAt = observedAt
+				existing.LastProbeResult = cmp.Or(strings.TrimSpace(mutation.LastProbeResult), "capacity_exhausted")
+				existing.LastProbeDetail = cmp.Or(strings.TrimSpace(mutation.LastProbeDetail), existing.Reason)
+			}
+			if !existing.ProbeClaimActive(now) {
+				clearProbeClaim(&existing)
+				delay := providercapacity.OutageProbeDelay
+				if providercapacity.IsProviderOutageKind(existing.Kind) {
+					delay = providercapacity.OutageProbeDelayForAttempt(existing.ProbeAttempts)
+					existing.ResumeAt = observedAt.Add(delay)
+				}
+				existing.NextProbeAt = providercapacity.OutageBoundedProbeAt(existing.ResumeAt, observedAt.Add(delay), observedAt)
+				if mutation.NextProbeAt != nil && !mutation.NextProbeAt.IsZero() {
+					existing.NextProbeAt = mutation.NextProbeAt.UTC()
+				}
+				if existing.QuotaReadUnsupported && existing.NextProbeAt.Before(existing.ResumeAt) {
+					existing.NextProbeAt = existing.ResumeAt
+				}
+			}
+			existing.UpdatedAt = now
+			saved, err := w.UpsertProviderOutage(ctx, existing)
+			if err != nil {
+				return err
+			}
+			evaluated := saved.EvaluateProbe(now)
+			response.Outage = &evaluated
+			return nil
+
+		case "claim_probe":
+			issueID := strings.TrimSpace(mutation.ProbeIssueID)
+			if issueID == "" {
+				return hubapi.NativePublicInvalid("Probe claim requires probe_issue_id")
+			}
+			ttl := providercapacity.DefaultOutageProbeTTL
+			if mutation.ProbeTTLSeconds > 0 {
+				ttl = time.Duration(mutation.ProbeTTLSeconds) * time.Second
+				ttl = max(minOutageProbeTTL, min(ttl, maxOutageProbeTTL))
+			}
+			claimed, err := w.ClaimProviderOutageProbe(ctx, claimstore.ProviderOutageProbeClaim{
+				Scope:        outageScope,
+				IssueID:      issueID,
+				RunnerID:     runnerID,
+				LeaseID:      string(mutation.LeaseID),
+				FencingToken: mutation.FencingToken,
+				ClaimedAt:    now,
+				ExpiresAt:    now.Add(ttl),
+			})
+			if errors.Is(err, claimstore.ErrProviderProbeUnavailable) {
+				current, found, readErr := w.MatchingProviderOutage(ctx, outageScope)
+				if readErr == nil && found {
+					return ProviderWait("provider_capacity", current.EvaluateProbe(now).ProbeExplanation)
+				}
+				return ProviderWait("provider_capacity", "Provider outage probe is not eligible to claim")
+			}
+			if err != nil {
+				return err
+			}
+			evaluated := claimed.EvaluateProbe(now)
+			response.Outage = &evaluated
+			return nil
+
+		case "defer_probe":
+			existing, found, err := w.MatchingProviderOutage(ctx, outageScope)
+			if err != nil || !found {
+				return err
+			}
+			failedAt := now
+			if mutation.ObservedAt != nil && !mutation.ObservedAt.IsZero() && !mutation.ObservedAt.After(now) {
+				failedAt = mutation.ObservedAt.UTC()
+			}
+			clearProbeClaim(&existing)
+			if existing.ProbeAttempts == 0 {
+				existing.ProbeAttempts = 1
+			}
+			existing.LastProbeAt = failedAt
+			existing.LastProbeResult = cmp.Or(strings.TrimSpace(mutation.LastProbeResult), "failed")
+			existing.LastProbeDetail = strings.TrimSpace(mutation.LastProbeDetail)
+			delay := providercapacity.OutageProbeDelayForAttempt(existing.ProbeAttempts)
+			existing.NextProbeAt = providercapacity.OutageBoundedProbeAt(existing.ResumeAt, failedAt.Add(delay), failedAt)
+			existing.UpdatedAt = now
+			saved, err := w.UpsertProviderOutage(ctx, existing)
+			if err != nil {
+				return err
+			}
+			evaluated := saved.EvaluateProbe(now)
+			response.Outage = &evaluated
+			return nil
+
+		case "release_probe":
+			released, found, err := w.ReleaseProviderOutageProbe(ctx, outageScope, now)
+			if err != nil || !found {
+				return err
+			}
+			evaluated := released.EvaluateProbe(now)
+			response.Outage = &evaluated
+			return nil
+
+		case "recover":
+			deleted, found, err := w.DeleteProviderOutage(ctx, outageScope)
+			if err != nil || !found {
+				return err
+			}
+			response.Cleared = []providercapacity.Outage{deleted}
+			return nil
+
+		case "clear":
+			cleared, err := w.ClearProviderOutages(ctx, mutation.ScopeFilter)
+			if err != nil {
+				return err
+			}
+			response.Cleared = cleared
+			return nil
+		}
+		return nil
+	})
+	if err != nil {
+		return tracker.ProviderOutageMutationResponse{}, err
+	}
+	return response, nil
+}
+
+func clearProbeClaim(outage *providercapacity.Outage) {
+	outage.ProbeIssueID = ""
+	outage.ProbeRunnerID = ""
+	outage.ProbeLeaseID = ""
+	outage.ProbeFencingToken = 0
+	outage.ProbeClaimedAt = time.Time{}
+	outage.ProbeExpiresAt = time.Time{}
+}
+
+func matchingProviderOutageForReport(ctx context.Context, r claimstore.ProviderOutageReader, report providercapacity.Report) (providercapacity.Outage, bool, error) {
+	outages, err := r.ListProviderOutages(ctx)
+	if err != nil {
+		return providercapacity.Outage{}, false, err
+	}
+	for _, outage := range outages {
+		if outage.Scope.MatchesReport(report) {
+			return outage, true, nil
+		}
+	}
+	return providercapacity.Outage{}, false, nil
+}

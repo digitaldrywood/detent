@@ -1286,6 +1286,26 @@ func (d Deps) ClaimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 				if err := w.CreateProviderReservation(ctx, row); err != nil {
 					return err
 				}
+				outage, matched, err := matchingProviderOutageForReport(ctx, w, selectedReservation.Report)
+				if err != nil {
+					return err
+				}
+				if matched {
+					if _, err := w.ClaimProviderOutageProbe(ctx, claimstore.ProviderOutageProbeClaim{
+						Scope:        outage.Scope,
+						IssueID:      string(item.NativeID),
+						RunnerID:     identity.RunnerID,
+						LeaseID:      lease.LeaseID,
+						FencingToken: lease.FencingToken,
+						ClaimedAt:    authoritativeNow,
+						ExpiresAt:    lease.ExpiresAt,
+					}); err != nil {
+						if errors.Is(err, claimstore.ErrProviderProbeUnavailable) {
+							return ProviderWait("provider_capacity", outage.EvaluateProbe(authoritativeNow).ProbeExplanation)
+						}
+						return err
+					}
+				}
 			}
 		}
 		input, err := d.ReadMonthlyBudget(ctx, w, scope, authoritativeNow)
@@ -1463,6 +1483,15 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 	}
 	if capacity.MaxConcurrent > 0 && used >= capacity.MaxConcurrent {
 		return providercapacity.Reservation{}, ProviderWait("provider_capacity", "Shared provider concurrency is fully reserved")
+	}
+	if outage, matched, err := matchingProviderOutageForReport(ctx, w, *selected); err != nil {
+		return providercapacity.Reservation{}, err
+	} else if matched {
+		evaluated := outage.EvaluateProbe(now)
+		if !evaluated.ProbeEligible {
+			return providercapacity.Reservation{}, ProviderWait("provider_capacity", evaluated.ProbeExplanation)
+		}
+		return providercapacity.Reservation{Requirement: requirement, Report: *selected, Reason: evaluated.ProbeExplanation}, nil
 	}
 	return providercapacity.Reservation{Requirement: requirement, Report: *selected, Reason: "Current provider account capacity is available"}, nil
 }

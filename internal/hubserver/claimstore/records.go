@@ -184,6 +184,7 @@ type CapacityUsage struct {
 }
 
 type Reader interface {
+	ProviderOutageReader
 	QueueListPage(context.Context, QueueListQuery) ([]QueueListRow, error)
 	CandidatePage(context.Context, CandidateQuery) (CandidatePage, error)
 	SelectionCursor(context.Context, string, tracker.ProjectID) (SelectionCursor, error)
@@ -199,6 +200,7 @@ type Reader interface {
 
 type Writer interface {
 	Reader
+	ProviderOutageWriter
 	PutSelectionCursor(context.Context, SelectionCursor, int64) (bool, error)
 	CreateWorkItemWithClaimFacts(context.Context, corestore.WorkItem, []string, WorkItemFacts, QueueEntry) (corestore.WorkItem, error)
 	PutWorkItemFacts(context.Context, WorkItemFacts) error

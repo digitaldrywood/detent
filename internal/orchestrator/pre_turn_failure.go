@@ -28,7 +28,7 @@ func (o *Orchestrator) handleWorkspaceResourceExhaustion(ctx context.Context, st
 	complete := func() {
 		o.completeDurableWorkAttempt(ctx, state, running, event.CompletedAt, store.WorkAttemptTerminalCapacity,
 			workAttemptErrorWorkspace, reason, "waiting", reason)
-		releaseBackendCapacityProbe(state, running)
+		o.releaseBackendCapacityProbe(state, running)
 	}
 	if !o.nativeWorkflow() {
 		complete()
@@ -120,7 +120,7 @@ func (o *Orchestrator) handlePreTurnFailure(ctx context.Context, state *State, e
 	}
 	complete := func() {
 		o.completeDurableWorkAttemptWithMetadata(ctx, state, running, event.CompletedAt, terminal, class, event.Err.Error(), "failed", "instance workspace or startup failure", metadata)
-		releaseBackendCapacityProbe(state, running)
+		o.releaseBackendCapacityProbe(state, running)
 	}
 	if !o.nativeWorkflow() {
 		complete()

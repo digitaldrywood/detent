@@ -36,6 +36,8 @@ type HTTPDeps struct {
 	TTL               func(seconds int64) (time.Duration, error)
 	Claim             func(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, ttl time.Duration) (leasestore.Lease, error)
 	PreviewCandidates func(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeCapacityPreview, now time.Time) ([]byte, error)
+	ListOutages       func(ctx context.Context, scope hubscope.NativeScope, now time.Time) (tracker.ProviderOutageList, error)
+	MutateOutage      func(ctx context.Context, scope hubscope.NativeScope, mutation tracker.ProviderOutageMutation, now time.Time) (tracker.ProviderOutageMutationResponse, error)
 	RespondLease      func(c echo.Context, scope hubscope.NativeScope, leaseID string) error
 	RenewLease        func(c echo.Context) error
 	ReleaseLease      func(c echo.Context) error

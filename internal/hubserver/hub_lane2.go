@@ -1032,6 +1032,8 @@ func (s *Service) runnerClaimHTTPDeps() claimapi.HTTPDeps {
 		TTL:               apiTTL,
 		Claim:             s.claimNativeIssueTenant,
 		PreviewCandidates: s.previewProviderCandidatesTenant,
+		ListOutages:       s.runnerClaimDeps().ListProviderOutagesTenant,
+		MutateOutage:      s.runnerClaimDeps().MutateProviderOutageTenant,
 		RespondLease:      s.respondNativeLeaseTenant,
 		RenewLease:        s.renewNativeLeaseTenant,
 		ReleaseLease:      s.releaseNativeLeaseTenant,
@@ -1047,6 +1049,14 @@ func (s *Service) claimNativeIssue(c echo.Context) error {
 
 func (s *Service) previewProviderCandidates(c echo.Context) error {
 	return s.runnerClaimHTTPDeps().PreviewProviderCandidates(c)
+}
+
+func (s *Service) listProviderOutages(c echo.Context) error {
+	return s.runnerClaimHTTPDeps().ListProviderOutages(c)
+}
+
+func (s *Service) mutateProviderOutage(c echo.Context) error {
+	return s.runnerClaimHTTPDeps().MutateProviderOutage(c)
 }
 
 func (s *Service) renewNativeLease(c echo.Context) error {

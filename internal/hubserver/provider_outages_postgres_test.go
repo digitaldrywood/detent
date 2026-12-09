@@ -1,0 +1,272 @@
+package hubserver
+
+import (
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/tracker"
+)
+
+func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testing.T) {
+	t.Parallel()
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 9, 6, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	setNow := func(next time.Time) {
+		clockMu.Lock()
+		now = next
+		clockMu.Unlock()
+	}
+
+	tenantA := newDefaultNativeFixture(t, Config{Clock: getNow})
+	if err := tenantA.service.stopGitHubWebhookMaintenance(); err != nil {
+		t.Fatal(err)
+	}
+	tenantB := newNativeFixture(t, tenantA.service, "org_first_second", "other-project")
+	approveHubTestPolicy(t, tenantA.service, tenantA.base+"/policy", hubTestPolicy())
+	approveHubTestPolicy(t, tenantB.service, tenantB.base+"/policy", hubTestPolicy())
+
+	runnerA1 := prepareRunner(t, tenantA, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+	runnerA1.enroll(t)
+	runnerA1.reportCapacity(t)
+	runnerA2 := prepareRunner(t, tenantA, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+	runnerA2.enroll(t)
+	runnerA2.reportCapacity(t)
+	runnerB1 := prepareRunner(t, tenantB, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+	runnerB1.enroll(t)
+	runnerB1.reportCapacity(t)
+
+	codexReport := func(at time.Time) providercapacity.Report {
+		return providercapacity.Report{
+			Provider:      "openai",
+			Backend:       "codex",
+			AccountAlias:  "local-openai",
+			Models:        []string{"test-model"},
+			MaxConcurrent: 4,
+			Availability:  "available",
+			ObservedAt:    at,
+		}
+	}
+	claudeReport := func(at time.Time) providercapacity.Report {
+		return providercapacity.Report{
+			Provider:      "anthropic",
+			Backend:       "claude_code",
+			AccountAlias:  "local-anthropic",
+			Models:        []string{"claude-model"},
+			MaxConcurrent: 4,
+			Availability:  "available",
+			ObservedAt:    at,
+		}
+	}
+	publishAll := func() {
+		at := getNow()
+		publishCapacity(t, tenantA, runnerA1, codexReport(at), claudeReport(at))
+		publishCapacity(t, tenantA, runnerA2, codexReport(at), claudeReport(at))
+		publishCapacity(t, tenantB, runnerB1, codexReport(at))
+	}
+	publishAll()
+
+	issueA1 := tenantA.create(t, "tenant-a-codex-1")
+	issueA2 := tenantA.create(t, "tenant-a-codex-2")
+	issueAClaude := tenantA.create(t, "tenant-a-claude-unrelated")
+	issueB1 := tenantB.create(t, "tenant-b-codex-1")
+
+	claimFor := func(f nativeFixture, r runnerFixture, issue tracker.NativeIssue, backend, model, session string) *http.Response {
+		t.Helper()
+		claim := tracker.NativeClaim{
+			PolicyID:      hubTestPolicy().ID,
+			WorkItemID:    issue.WorkItemID,
+			MachineID:     r.binding.MachineID,
+			SessionID:     session,
+			TTLSeconds:    90,
+			ProtocolMajor: 2,
+			Capabilities:  []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability, tracker.NativeProviderCapacityCapability},
+			ProviderCandidates: []tracker.NativeCapacityCandidate{{
+				WorkItemID:  issue.WorkItemID,
+				Revision:    issue.Revision,
+				Requirement: providercapacity.Requirement{Role: "implement", Backend: backend, Model: model},
+			}},
+		}
+		return performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, claim).Result()
+	}
+
+	codexScope := providercapacity.OutageScope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+
+	// Subscription usage limits must have no role in eligibility.
+	subResp := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:    "report",
+		Scope:     codexScope,
+		Kind:      "subscription_window_exhausted",
+		ErrorType: "usage_limit",
+		Billing:   "subscription",
+		Reason:    "weekly subscription window",
+	})
+	requireNativeStatus(t, subResp, http.StatusOK)
+	var listBefore tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, nil), &listBefore)
+	if len(listBefore.Items) != 0 {
+		t.Fatalf("subscription usage created outage rows: %+v", listBefore.Items)
+	}
+
+	// Runner A1 reports a provider HTTP 503 outage in Tenant A.
+	var reportResp tracker.ProviderOutageMutationResponse
+	rec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:    "report",
+		Scope:     codexScope,
+		Kind:      "http_503",
+		ErrorType: "provider_outage",
+		Reason:    "unexpected status 503",
+	})
+	requireNativeStatus(t, rec, http.StatusOK)
+	decodeHubResponse(t, rec, &reportResp)
+	if reportResp.Outage == nil || reportResp.Outage.NextProbeAt.IsZero() {
+		t.Fatalf("reported outage missing NextProbeAt: %+v", reportResp)
+	}
+	wantNextProbe := getNow().Add(providercapacity.OutageProbeDelay)
+	if !reportResp.Outage.NextProbeAt.Equal(wantNextProbe) {
+		t.Fatalf("NextProbeAt = %s, want %s", reportResp.Outage.NextProbeAt, wantNextProbe)
+	}
+
+	// Tenant B is isolated and can still claim codex/openai work.
+	var listB tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantB.service, http.MethodGet, tenantB.base+"/provider-outages", runnerB1.redemption.Credential, nil), &listB)
+	if len(listB.Items) != 0 {
+		t.Fatalf("tenant B saw tenant A outages: %+v", listB.Items)
+	}
+	if resp := claimFor(tenantB, runnerB1, issueB1, "codex", "test-model", "tenant-b-claim"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("tenant B codex claim status = %d, want 200", resp.StatusCode)
+	}
+
+	// Unrelated provider capacity (claude_code/anthropic) in Tenant A remains available.
+	if resp := claimFor(tenantA, runnerA2, issueAClaude, "claude_code", "claude-model", "tenant-a-claude-claim"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("unrelated claude_code claim status = %d, want 200", resp.StatusCode)
+	}
+
+	// Before next_probe_at, codex/openai claims in Tenant A are deferred.
+	if resp := claimFor(tenantA, runnerA2, issueA1, "codex", "test-model", "tenant-a-codex-early"); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("early codex claim status = %d, want 409", resp.StatusCode)
+	}
+
+	// Replacement process reads the same next eligible probe before deadline.
+	var listWaiting tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listWaiting)
+	if len(listWaiting.Items) != 1 || listWaiting.Items[0].ProbeEligible || listWaiting.Items[0].ProbeDueReason != "waiting_for_next_probe" || !listWaiting.Items[0].ProbeDueAt.Equal(wantNextProbe) {
+		t.Fatalf("replacement waiting read = %+v, want waiting_for_next_probe at %s", listWaiting.Items, wantNextProbe)
+	}
+
+	// Advance controlled clock to next_probe_at; replacement process sees eligible probe and why it is due.
+	setNow(wantNextProbe)
+	publishAll()
+	var listDue tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listDue)
+	if len(listDue.Items) != 1 || !listDue.Items[0].ProbeEligible || listDue.Items[0].ProbeDueReason != "next_probe_due" || !strings.Contains(listDue.Items[0].ProbeExplanation, "Next probe deadline") {
+		t.Fatalf("replacement due read = %+v, want eligible next_probe_due with explanation", listDue.Items)
+	}
+
+	// Runner A1 claims the due probe through the Hub claim owner.
+	claim1Rec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/claims", runnerA1.redemption.Credential, tracker.NativeClaim{
+		PolicyID:      hubTestPolicy().ID,
+		WorkItemID:    issueA1.WorkItemID,
+		MachineID:     runnerA1.binding.MachineID,
+		SessionID:     "probe-claim-1",
+		TTLSeconds:    90,
+		ProtocolMajor: 2,
+		Capabilities:  []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability, tracker.NativeProviderCapacityCapability},
+		ProviderCandidates: []tracker.NativeCapacityCandidate{{
+			WorkItemID:  issueA1.WorkItemID,
+			Revision:    issueA1.Revision,
+			Requirement: providercapacity.Requirement{Role: "implement", Backend: "codex", Model: "test-model"},
+		}},
+	})
+	requireNativeStatus(t, claim1Rec, http.StatusOK)
+	var lease1 tracker.NativeLease
+	decodeHubResponse(t, claim1Rec, &lease1)
+	if lease1.ProviderReservation == nil || !strings.Contains(lease1.ProviderReservation.Reason, "Next probe deadline") {
+		t.Fatalf("lease1 reservation = %+v, want probe due explanation", lease1.ProviderReservation)
+	}
+
+	// Same claimed probe survives restart and blocks runner A2 from starting a second concurrent probe.
+	setNow(wantNextProbe.Add(30 * time.Second))
+	publishAll()
+	var listClaimed tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listClaimed)
+	if len(listClaimed.Items) != 1 {
+		t.Fatalf("claimed outage list = %+v, want 1", listClaimed.Items)
+	}
+	claimed := listClaimed.Items[0]
+	if claimed.ProbeEligible || claimed.ProbeDueReason != "probe_claimed" || claimed.ProbeIssueID != string(issueA1.WorkItemID) || claimed.ProbeRunnerID != runnerA1.binding.RunnerID || claimed.ProbeLeaseID != string(lease1.ID) || claimed.ProbeFencingToken != int64(lease1.FencingToken) || claimed.ProbeAttempts != 1 {
+		t.Fatalf("claimed outage after restart = %+v, want runnerA1 lease %s token %d attempt 1", claimed, lease1.ID, lease1.FencingToken)
+	}
+	if resp := claimFor(tenantA, runnerA2, issueA2, "codex", "test-model", "concurrent-probe-refused"); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("concurrent probe claim status = %d, want 409", resp.StatusCode)
+	}
+
+	// Lease renewal extends probe expiry under the same fencing token.
+	renewRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/leases/"+string(lease1.ID)+"/renew", runnerA1.redemption.Credential, tracker.NativeLeaseMutation{
+		FencingToken: lease1.FencingToken,
+		TTLSeconds:   120,
+	})
+	requireNativeStatus(t, renewRec, http.StatusOK)
+	var renewed tracker.NativeLease
+	decodeHubResponse(t, renewRec, &renewed)
+	var listRenewed tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listRenewed)
+	if !listRenewed.Items[0].ProbeExpiresAt.Equal(renewed.ExpiresAt) {
+		t.Fatalf("ProbeExpiresAt after renew = %s, want %s", listRenewed.Items[0].ProbeExpiresAt, renewed.ExpiresAt)
+	}
+
+	// Advance controlled clock past probe expiry: expiry allows progress and explains why it is due.
+	setNow(renewed.ExpiresAt.Add(time.Second))
+	publishAll()
+	var listExpired tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listExpired)
+	if len(listExpired.Items) != 1 || !listExpired.Items[0].ProbeEligible || listExpired.Items[0].ProbeDueReason != "probe_claim_expired" {
+		t.Fatalf("expired probe read = %+v, want eligible probe_claim_expired", listExpired.Items)
+	}
+
+	// Runner A2 claims the next probe after expiry.
+	claim2Rec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/claims", runnerA2.redemption.Credential, tracker.NativeClaim{
+		PolicyID:      hubTestPolicy().ID,
+		WorkItemID:    issueA2.WorkItemID,
+		MachineID:     runnerA2.binding.MachineID,
+		SessionID:     "probe-claim-2",
+		TTLSeconds:    90,
+		ProtocolMajor: 2,
+		Capabilities:  []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability, tracker.NativeProviderCapacityCapability},
+		ProviderCandidates: []tracker.NativeCapacityCandidate{{
+			WorkItemID:  issueA2.WorkItemID,
+			Revision:    issueA2.Revision,
+			Requirement: providercapacity.Requirement{Role: "implement", Backend: "codex", Model: "test-model"},
+		}},
+	})
+	requireNativeStatus(t, claim2Rec, http.StatusOK)
+	var lease2 tracker.NativeLease
+	decodeHubResponse(t, claim2Rec, &lease2)
+	var listClaim2 tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, nil), &listClaim2)
+	if len(listClaim2.Items) != 1 || listClaim2.Items[0].ProbeRunnerID != runnerA2.binding.RunnerID || listClaim2.Items[0].ProbeLeaseID != string(lease2.ID) || listClaim2.Items[0].ProbeAttempts != 2 {
+		t.Fatalf("second probe claim = %+v, want runnerA2 lease %s attempt 2", listClaim2.Items, lease2.ID)
+	}
+
+	// Runner A2 recovers the outage; both runners see it cleared.
+	recoverRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, tracker.ProviderOutageMutation{
+		Action: "recover",
+		Scope:  codexScope,
+	})
+	requireNativeStatus(t, recoverRec, http.StatusOK)
+	var listAfterRecover tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, nil), &listAfterRecover)
+	if len(listAfterRecover.Items) != 0 {
+		t.Fatalf("outages after recovery = %+v, want empty", listAfterRecover.Items)
+	}
+}

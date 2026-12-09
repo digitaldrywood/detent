@@ -286,6 +286,9 @@ func (s *Service) RenewNativeLeaseTenant(c echo.Context) error {
 			if err != nil {
 				return err
 			}
+			if err := w.ExtendProviderOutageProbe(c.Request().Context(), lease.LeaseID, lease.FencingToken, lease.ExpiresAt, s.deps.Clock().UTC()); err != nil {
+				return err
+			}
 			if request.ProviderPhase != nil {
 				if err := s.setLeaseProviderPhase(c.Request().Context(), w, scope, lease, *request.ProviderPhase); err != nil {
 					return err

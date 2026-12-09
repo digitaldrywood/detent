@@ -79,6 +79,8 @@ func RunnerOperationAllowed(c echo.Context, operations []string) bool {
 		return false
 	case path == nativeBase+"/claims", path == nativeBase+"/claims/preview", path == nativeBase+"/claims/wait", path == nativeBase+"/leases/:lease/renew", path == nativeBase+"/leases/:lease/release", path == nativeBase+"/leases/:lease/validate":
 		operation = runnerauth.Claim
+	case path == nativeBase+"/provider-outages" && c.Request().Method == http.MethodPost:
+		operation = runnerauth.Claim
 	case c.Request().Method == http.MethodGet:
 		operation = runnerauth.Read
 	case path == nativeBase+"/runner-sessions/find":
