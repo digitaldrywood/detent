@@ -23,6 +23,7 @@ const (
 type providerUsagePoller struct {
 	configuration func() globalconfig.Config
 	usage         *runner.ProviderUsage
+	loadWorkflow  func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)
 	buildBackend  func(workflowconfig.AgentBackend) (runner.AgentBackend, error)
 	interval      time.Duration
 	timeout       time.Duration
@@ -75,7 +76,9 @@ func runProviderUsagePoller(ctx context.Context, p providerUsagePoller) {
 
 func (p providerUsagePoller) pollOnce(ctx context.Context) {
 	cfg := p.configuration()
-	backends, _ := runnerProviderConfigs(ctx, cfg)
+	loadCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+	backends, _ := runnerProviderConfigs(loadCtx, cfg, p.loadWorkflow)
 	for _, backendCfg := range backends {
 		if ctx.Err() != nil {
 			return

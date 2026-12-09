@@ -18,8 +18,9 @@ import (
 )
 
 type providerReportProbes struct {
-	models  func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error)
-	account func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error)
+	models   func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error)
+	account  func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error)
+	workflow func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)
 }
 
 func runnerProviderReports(ctx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, models func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error), billing func(context.Context, workflowconfig.AgentBackend) (string, error), usage ...*runner.ProviderUsage) func() ([]providercapacity.Report, error) {
@@ -49,7 +50,7 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 	}
 	return func() ([]providercapacity.Report, error) {
 		cfg := configuration()
-		backends, routes := runnerProviderConfigs(ctx, cfg)
+		backends, routes := runnerProviderConfigs(ctx, cfg, probes.workflow)
 		if cfg.Client.ProviderCapacityFile != "" {
 			reports, err := providercapacity.Load(cfg.Client.ProviderCapacityFile)
 			if err != nil {
@@ -171,13 +172,17 @@ type runnerProviderRoute struct {
 	Model     string
 }
 
-func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config) ([]workflowconfig.AgentBackend, []runnerProviderRoute) {
+func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config, loadWorkflow ...func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)) ([]workflowconfig.AgentBackend, []runnerProviderRoute) {
+	loader := project.LoadWorkflowContext
+	if len(loadWorkflow) > 0 && loadWorkflow[0] != nil {
+		loader = loadWorkflow[0]
+	}
 	var workflows []workflowconfig.Config
 	if len(cfg.Projects) == 0 {
 		workflows = append(workflows, workflowconfig.Default().WithAgentDefaults(cfg.Global.Agents, cfg.Global.Budget))
 	}
 	for _, selected := range project.ManagerConfigFromGlobal(cfg).Projects {
-		workflow, err := project.LoadWorkflowContext(ctx, selected)
+		workflow, err := loader(ctx, selected)
 		if err != nil {
 			slog.Warn("Runner provider project definition unavailable", "project", selected.ID, "error", err)
 			continue

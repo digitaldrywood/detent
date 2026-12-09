@@ -1075,11 +1075,13 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 	const secret = "sentinel-token-runner-catalog-secret-778899"
 
 	for _, tc := range []struct {
-		name         string
-		failCatalog  bool
-		failCapacity bool
+		name          string
+		cloudWorkflow bool
+		failCatalog   bool
+		failCapacity  bool
 	}{
 		{name: "catalog succeeds", failCatalog: false},
+		{name: "cloud workflow only polls and reports backend", cloudWorkflow: true},
 		{name: "catalog response error keeps heartbeat healthy and redacted", failCatalog: true},
 		{name: "both catalog and capacity fail on only backend keeps heartbeat healthy and logs once", failCatalog: true, failCapacity: true},
 	} {
@@ -1099,7 +1101,12 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 
 			root := t.TempDir()
 			workflowPath := filepath.Join(root, "WORKFLOW.md")
-			if err := os.WriteFile(workflowPath, []byte("---\nagent:\n  backends:\n    - id: codex\n      kind: codex\ntracker:\n  kind: hub_native\n  repository: owner/repository\n---\n"), 0o600); err != nil {
+			wantBackend := "codex"
+			var cloudMarkdown string
+			if tc.cloudWorkflow {
+				wantBackend = "codex-cloud"
+				cloudMarkdown = "---\nagents:\n  backends:\n    - id: codex-cloud\n      kind: codex\n  routes:\n    - name: default\n      default: true\n      backend: codex-cloud\n      model: gpt-cloud-route\ntracker:\n  kind: hub_native\n  repository: owner/repository\n---\nCloud instructions.\n"
+			} else if err := os.WriteFile(workflowPath, []byte("---\nagent:\n  backends:\n    - id: codex\n      kind: codex\ntracker:\n  kind: hub_native\n  repository: owner/repository\n---\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 
@@ -1117,7 +1124,7 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 						"features":              []string{"native_issues", "scoped_collaboration", "repository_policy", tracker.NativeProviderCapacityCapability},
 					})
 				case r.URL.Path == "/api/v2/organizations/org_test/projects/prj_test":
-					_ = json.NewEncoder(w).Encode(tracker.NativeProject{Profile: "native"})
+					_ = json.NewEncoder(w).Encode(tracker.NativeProject{Profile: "native", WorkflowMarkdown: cloudMarkdown})
 				case strings.HasSuffix(r.URL.Path, "/heartbeat"), strings.HasSuffix(r.URL.Path, "/machines/register"):
 					var body struct {
 						ProviderReports []providercapacity.Report `json:"provider_reports"`
@@ -1294,10 +1301,13 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 				}
 				for _, batch := range received {
 					for _, report := range batch {
-						if report.Backend != "codex" || report.Availability != "available" || len(report.UsageWindows) != 1 || firstPercent(report.UsageWindows) != 15 {
+						if report.Backend != wantBackend || report.Availability != "available" || len(report.UsageWindows) != 1 || firstPercent(report.UsageWindows) != 15 {
 							continue
 						}
 						if !slices.Contains(report.Models, "gpt-token-runner") {
+							continue
+						}
+						if tc.cloudWorkflow && !slices.Contains(report.Models, "gpt-cloud-route") {
 							continue
 						}
 						return nil

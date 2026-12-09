@@ -84,6 +84,10 @@ func LoadWorkflowContext(ctx context.Context, cfg globalconfig.Project) (workflo
 	return workflow, err
 }
 
+func LoadWorkflowForScheduling(ctx context.Context, cfg globalconfig.Project, scheduling orchestrator.SchedulingSource) (workflowconfig.Workflow, error) {
+	return loadWorkflowForScheduling(ctx, cfg, scheduling)
+}
+
 func loadWorkflowForScheduling(ctx context.Context, cfg globalconfig.Project, scheduling orchestrator.SchedulingSource) (workflowconfig.Workflow, error) {
 	workflow, err := LoadWorkflowContext(ctx, cfg)
 	if !errors.Is(err, workflowconfig.ErrNoProjectDefinition) {

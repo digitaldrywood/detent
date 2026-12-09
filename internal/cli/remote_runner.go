@@ -51,15 +51,28 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 			logger.Warn("close released scratch scans", "error", err)
 		}
 	}()
+	loadProviderWorkflow := func(loadCtx context.Context, selected globalconfig.Project) (workflowconfig.Workflow, error) {
+		workflow, err := project.LoadWorkflowContext(loadCtx, selected)
+		if !errors.Is(err, workflowconfig.ErrNoProjectDefinition) {
+			return workflow, err
+		}
+		if manager != nil {
+			if loaded, ok := manager.Registry().Get(project.ID(selected.ID)); ok {
+				return loaded.Workflow(), nil
+			}
+		}
+		return project.LoadWorkflowForScheduling(loadCtx, selected, scheduling)
+	}
 	scheduling, err = newScheduling(ctx, cfg.Global, cfg.Version, hubSchedulingOptions{
 		hubProcessReceipts: true,
 		applyProjectConfiguration: func(ctx context.Context, id string, desired runnerauth.ProjectConfiguration) runnerauth.ProjectConfiguration {
 			return selected.ApplyHubConfiguration(ctx, id, desired)
 		},
-		providerUsage: usage,
-		logger:        logger,
-		applyProjects: selected.ApplyProjects,
-		runtimeConfig: selected.Current,
+		providerUsage:   usage,
+		logger:          logger,
+		applyProjects:   selected.ApplyProjects,
+		runtimeConfig:   selected.Current,
+		projectWorkflow: loadProviderWorkflow,
 		releasedStopped: func(ctx context.Context, item tracker.NativeWorkItemID, attempt tracker.NativeAttempt) (bool, error) {
 			return remoteReleasedStopped(ctx, item, attempt)
 		},
@@ -223,6 +236,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 				runProviderUsagePoller(runCtx, providerUsagePoller{
 					configuration: selected.Current,
 					usage:         usage,
+					loadWorkflow:  loadProviderWorkflow,
 					buildBackend:  cfg.providerPollBackend,
 					logger:        logger,
 				})

@@ -167,7 +167,7 @@ func withRunnerFactoryWithProjectTokens(
 				return nil, errors.Join(project.ErrProjectDefinition, connector.NewRetryableError(message))
 			}
 		}
-		workflow, err := project.LoadWorkflowContext(ctx, cfg)
+		workflow, err := project.LoadWorkflowForScheduling(ctx, cfg, deps.Scheduling)
 		if err != nil {
 			return nil, fmt.Errorf("load project workflow %s: %w", cfg.ID, err)
 		}
