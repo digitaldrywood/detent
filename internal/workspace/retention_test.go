@@ -3094,4 +3094,181 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 			t.Fatalf("ownership record still exists after bounded passes: %v", err)
 		}
 	})
+
+	t.Run("preserves detached HEAD checkout with unpublished commit and revert after restart", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name             string
+			workspaceSession bool
+		}{
+			{name: "workspace session", workspaceSession: true},
+			{name: "issue checkout", workspaceSession: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				backend := retentionBackend(t)
+				attachBareOrigin(t, backend.sourceRoot)
+
+				issue := Issue{
+					ID:               "wi_detached_revert",
+					Identifier:       "repo#1041",
+					WorkspaceSession: tc.workspaceSession,
+				}
+				info, err := backend.Create(t.Context(), issue)
+				if err != nil {
+					t.Fatal(err)
+				}
+				record, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(info.Path))
+				if err != nil {
+					t.Fatal(err)
+				}
+				runGit(t, info.Path, "checkout", "--detach", "HEAD")
+				tempFile := filepath.Join(info.Path, "detached-note.txt")
+				if err := os.WriteFile(tempFile, []byte("unpublished detached commit\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runGit(t, info.Path, "add", "detached-note.txt")
+				runGit(t, info.Path, "commit", "-m", "unpublished detached commit")
+				firstCommit := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+				runGit(t, info.Path, "revert", "--no-edit", "HEAD")
+				detachedTip := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD"))
+				if detachedTip == firstCommit {
+					t.Fatalf("expected revert commit to advance detached HEAD past %s", firstCommit)
+				}
+
+				restarted, err := NewLocalGit(LocalGitOptions{
+					Root:       backend.root,
+					SourceRoot: backend.sourceRoot,
+					AutoBranch: true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+
+				totals, err := restarted.SweepRetention(t.Context(), RetentionRequest{
+					Now: now,
+					Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+						return map[string]time.Time{issue.ID: now.Add(-2 * time.Hour)}, nil
+					},
+				})
+				if !errors.Is(err, ErrWorkspacePreserved) {
+					t.Fatalf("expected ErrWorkspacePreserved for unpublished detached HEAD, got %v (totals=%+v)", err, totals)
+				}
+				if totals.Workspaces.Count != 0 || totals.Ownership.Count != 0 {
+					t.Fatalf("unexpected removals for unpublished detached HEAD: %+v", totals)
+				}
+				if _, err := os.Stat(info.Path); err != nil {
+					t.Fatalf("detached checkout was not preserved: %v", err)
+				}
+				if _, err := os.Stat(record.WorktreeGitDir); err != nil {
+					t.Fatalf("detached worktree registration was removed: %v", err)
+				}
+				if got := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD")); got != detachedTip {
+					t.Fatalf("detached HEAD = %s, want %s", got, detachedTip)
+				}
+				if got := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD~1")); got != firstCommit {
+					t.Fatalf("detached HEAD~1 = %s, want %s", got, firstCommit)
+				}
+			})
+		}
+	})
+
+	t.Run("honors git path conversion rules for eol=crlf checkouts", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			editContent string
+			wantRemoved bool
+		}{
+			{name: "clean CRLF checkout retires", wantRemoved: true},
+			{name: "edited CRLF checkout is preserved", editContent: "line1\r\nline2 edited\r\n", wantRemoved: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				backend := retentionBackend(t)
+				if err := os.WriteFile(filepath.Join(backend.sourceRoot, ".gitattributes"), []byte("*.txt text eol=crlf\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(backend.sourceRoot, "notes.txt"), []byte("line1\nline2\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runGit(t, backend.sourceRoot, "add", ".gitattributes", "notes.txt")
+				runGit(t, backend.sourceRoot, "commit", "-m", "add crlf attributes and multiline file")
+				attachBareOrigin(t, backend.sourceRoot)
+
+				issue := Issue{ID: "wi_crlf_conversion", Identifier: "repo#1042"}
+				info, err := backend.Create(t.Context(), issue)
+				if err != nil {
+					t.Fatal(err)
+				}
+				record, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(info.Path))
+				if err != nil {
+					t.Fatal(err)
+				}
+				notesPath := filepath.Join(info.Path, "notes.txt")
+				checkedOut, err := os.ReadFile(notesPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(checkedOut) != "line1\r\nline2\r\n" {
+					t.Fatalf("checked out notes.txt = %q, want CRLF content", string(checkedOut))
+				}
+				if tc.editContent != "" {
+					if err := os.WriteFile(notesPath, []byte(tc.editContent), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				breakWorktreeAdminHead(t, record.WorktreeGitDir)
+
+				restarted, err := NewLocalGit(LocalGitOptions{
+					Root:       backend.root,
+					SourceRoot: backend.sourceRoot,
+					AutoBranch: true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+
+				totals, err := restarted.SweepRetention(t.Context(), RetentionRequest{
+					Now: now,
+					Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+						return map[string]time.Time{issue.ID: now.Add(-2 * time.Hour)}, nil
+					},
+				})
+				if tc.wantRemoved {
+					if err != nil {
+						t.Fatalf("clean CRLF SweepRetention() error = %v", err)
+					}
+					if totals.Workspaces.Count != 1 || totals.Ownership.Count != 1 {
+						t.Fatalf("unexpected totals for clean CRLF checkout: %+v", totals)
+					}
+					if _, statErr := os.Stat(info.Path); !errors.Is(statErr, fs.ErrNotExist) {
+						t.Fatalf("clean CRLF checkout still exists: %v", statErr)
+					}
+					if _, statErr := os.Stat(record.WorktreeGitDir); !errors.Is(statErr, fs.ErrNotExist) {
+						t.Fatalf("clean CRLF registration still exists: %v", statErr)
+					}
+					return
+				}
+				if !errors.Is(err, ErrWorkspacePreserved) {
+					t.Fatalf("edited CRLF SweepRetention() error = %v, want ErrWorkspacePreserved", err)
+				}
+				if totals.Workspaces.Count != 0 || totals.Ownership.Count != 0 {
+					t.Fatalf("unexpected removals for edited CRLF checkout: %+v", totals)
+				}
+				got, readErr := os.ReadFile(notesPath)
+				if readErr != nil {
+					t.Fatalf("edited CRLF file was not preserved: %v", readErr)
+				}
+				if string(got) != tc.editContent {
+					t.Fatalf("preserved notes.txt = %q, want %q", string(got), tc.editContent)
+				}
+				if _, statErr := os.Stat(record.WorktreeGitDir); statErr != nil {
+					t.Fatalf("edited CRLF registration was removed: %v", statErr)
+				}
+			})
+		}
+	})
 }

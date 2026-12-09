@@ -2,7 +2,6 @@ package workspace
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -353,6 +352,9 @@ type fallbackTreeEntry struct {
 }
 
 func (l *LocalGit) verifyOwnedWorktreeIndexPublished(ctx context.Context, sourceCommonDir string, record cleanupOwnershipRecord) (map[string]fallbackTreeEntry, error) {
+	if err := l.verifyOwnedWorktreeHeadPublished(ctx, sourceCommonDir, record); err != nil {
+		return nil, err
+	}
 	refCommit, err := l.verifiedPublishedCommitForFallback(ctx, record)
 	if err != nil {
 		return nil, err
@@ -371,12 +373,60 @@ func (l *LocalGit) verifyOwnedWorktreeIndexPublished(ctx context.Context, source
 	return treeEntries, nil
 }
 
+func (l *LocalGit) verifyOwnedWorktreeHeadPublished(ctx context.Context, sourceCommonDir string, record cleanupOwnershipRecord) (returnErr error) {
+	adminParent := filepath.Join(filepath.Clean(sourceCommonDir), "worktrees")
+	adminRoot, err := os.OpenRoot(adminParent)
+	if err != nil {
+		return fmt.Errorf("%w: open worktrees admin dir for HEAD: %w", ErrWorkspacePreserved, err)
+	}
+	defer func() {
+		returnErr = errors.Join(returnErr, adminRoot.Close())
+	}()
+	adminName := filepath.Base(filepath.Clean(record.WorktreeGitDir))
+	headRel := filepath.Join(adminName, "HEAD")
+	info, err := adminRoot.Lstat(headRel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: inspect worktree HEAD: %w", ErrWorkspacePreserved, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: worktree HEAD is not a regular file", ErrWorkspacePreserved)
+	}
+	data, err := adminRoot.ReadFile(headRel)
+	if err != nil {
+		return fmt.Errorf("%w: read worktree HEAD: %w", ErrWorkspacePreserved, err)
+	}
+	rawHead := strings.TrimSpace(string(data))
+	if rawHead == "" || strings.HasPrefix(rawHead, "ref:") {
+		return nil
+	}
+	shaOut, err := l.runGit(ctx, "rev-parse", "--verify", rawHead+"^{commit}")
+	if err != nil {
+		return fmt.Errorf("%w: resolve detached worktree HEAD: %w", ErrWorkspacePreserved, err)
+	}
+	detachedHead := strings.TrimSpace(shaOut)
+	if record.WorkspaceSession {
+		return checkRevisionReachableFromRefs(ctx, l.sourceRoot, detachedHead, record.Path)
+	}
+	count, err := retainedGitCommitCount(ctx, l.sourceRoot, detachedHead, record.Branch)
+	if err != nil {
+		return fmt.Errorf("%w: inspect detached HEAD %s: %w", ErrWorkspacePreserved, detachedHead, err)
+	}
+	if count != 0 {
+		return fmt.Errorf("%w: detached HEAD %s contains commits absent from remote refs", ErrWorkspacePreserved, detachedHead)
+	}
+	return nil
+}
+
 func (l *LocalGit) verifyOwnedWorktreePublishedForFallback(ctx context.Context, root *os.Root, relativePath, sourceCommonDir string, record cleanupOwnershipRecord) (returnErr error) {
 	treeEntries, err := l.verifyOwnedWorktreeIndexPublished(ctx, sourceCommonDir, record)
 	if err != nil {
 		return err
 	}
-	verifier, err := newGitBatchBlobVerifier(ctx, l.sourceRoot)
+	checkoutPath := filepath.Clean(filepath.Join(l.root, relativePath))
+	verifier, err := newGitBatchHashVerifier(ctx, sourceCommonDir, checkoutPath)
 	if err != nil {
 		return fmt.Errorf("%w: start git blob verifier: %w", ErrWorkspacePreserved, err)
 	}
@@ -420,7 +470,7 @@ func (l *LocalGit) verifyOwnedWorktreePublishedForFallback(ctx context.Context, 
 			if int64(len(target)) != expected.size {
 				return fmt.Errorf("%w: checkout symlink %s has unpublished target", ErrWorkspacePreserved, rel)
 			}
-			if err := verifier.verify(expected.sha, strings.NewReader(target), expected.size); err != nil {
+			if err := verifySymlinkTargetBlob(ctx, sourceCommonDir, target, expected.sha); err != nil {
 				return fmt.Errorf("%w: checkout symlink %s has unpublished target: %w", ErrWorkspacePreserved, rel, err)
 			}
 			seenFiles[rel] = struct{}{}
@@ -429,7 +479,7 @@ func (l *LocalGit) verifyOwnedWorktreePublishedForFallback(ctx context.Context, 
 		if !d.Type().IsRegular() || (expected.mode != "100644" && expected.mode != "100755") {
 			return fmt.Errorf("%w: checkout entry %s does not match published file type", ErrWorkspacePreserved, rel)
 		}
-		if err := verifyRegularFileBlob(root, localPath, expected.mode, expected.sha, expected.size, verifier); err != nil {
+		if err := verifyRegularFileBlob(ctx, root, localPath, rel, expected.mode, expected.sha, sourceCommonDir, checkoutPath, verifier); err != nil {
 			return fmt.Errorf("%w: checkout file %s has unpublished modifications: %w", ErrWorkspacePreserved, rel, err)
 		}
 		seenFiles[rel] = struct{}{}
@@ -592,7 +642,12 @@ func parseGitTreeEntries(output string) (map[string]fallbackTreeEntry, error) {
 	return entries, nil
 }
 
-func verifyRegularFileBlob(root *os.Root, localPath, expectedMode, expectedSHA string, expectedSize int64, verifier *gitBatchBlobVerifier) (returnErr error) {
+func verifyRegularFileBlob(
+	ctx context.Context,
+	root *os.Root,
+	localPath, relPath, expectedMode, expectedSHA, sourceCommonDir, checkoutPath string,
+	verifier *gitBatchHashVerifier,
+) (returnErr error) {
 	file, err := root.Open(localPath)
 	if err != nil {
 		return err
@@ -614,13 +669,56 @@ func verifyRegularFileBlob(root *os.Root, localPath, expectedMode, expectedSHA s
 			return errors.New("file executable mode differs from published tree")
 		}
 	}
-	if info.Size() != expectedSize {
-		return errors.New("file size differs from published blob")
+	if strings.HasPrefix(relPath, "\"") || strings.ContainsAny(relPath, "\r\n") {
+		gotSHA, err := hashGitBlobReader(ctx, sourceCommonDir, checkoutPath, relPath, file, false)
+		if err != nil {
+			return err
+		}
+		if gotSHA != expectedSHA {
+			return errors.New("file content differs from published blob")
+		}
+		return nil
 	}
-	return verifier.verify(expectedSHA, file, expectedSize)
+	return verifier.verify(relPath, expectedSHA)
 }
 
-type gitBatchBlobVerifier struct {
+func verifySymlinkTargetBlob(ctx context.Context, sourceCommonDir, target, expectedSHA string) error {
+	gotSHA, err := hashGitBlobReader(ctx, sourceCommonDir, "", "", strings.NewReader(target), true)
+	if err != nil {
+		return err
+	}
+	if gotSHA != expectedSHA {
+		return errors.New("symlink target differs from published blob")
+	}
+	return nil
+}
+
+func hashGitBlobReader(ctx context.Context, sourceCommonDir, checkoutPath, relPath string, input io.Reader, noFilters bool) (string, error) {
+	args := []string{"git", "--git-dir", filepath.Clean(sourceCommonDir)}
+	if checkoutPath != "" {
+		args = append(args, "--work-tree", checkoutPath)
+	}
+	args = append(args, "hash-object", "--stdin")
+	if noFilters {
+		args = append(args, "--no-filters")
+	} else {
+		args = append(args, "--path="+relPath)
+	}
+	cmd := exec.CommandContext(ctx, "git")
+	cmd.Args = args
+	if checkoutPath != "" {
+		cmd.Dir = checkoutPath
+	}
+	cmd.Stdin = input
+	cmd.WaitDelay = gitexec.WaitDelay
+	output, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(output)), nil
+}
+
+type gitBatchHashVerifier struct {
 	cmd          *exec.Cmd
 	cancel       context.CancelFunc
 	stdin        io.WriteCloser
@@ -630,10 +728,12 @@ type gitBatchBlobVerifier struct {
 	closed       bool
 }
 
-func newGitBatchBlobVerifier(ctx context.Context, sourceRoot string) (*gitBatchBlobVerifier, error) {
+func newGitBatchHashVerifier(ctx context.Context, sourceCommonDir, checkoutPath string) (*gitBatchHashVerifier, error) {
 	cmdCtx, cancel := context.WithCancel(ctx)
-	cmd := exec.CommandContext(cmdCtx, "git", "cat-file", "--batch")
-	cmd.Dir = sourceRoot
+	cmd := exec.CommandContext(cmdCtx, "git", "hash-object", "--stdin-paths")
+	cmd.Dir = checkoutPath
+	cmd.Env = append(os.Environ(), "GIT_DIR="+filepath.Clean(sourceCommonDir), "GIT_WORK_TREE="+checkoutPath)
+	cmd.WaitDelay = gitexec.WaitDelay
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
@@ -648,7 +748,7 @@ func newGitBatchBlobVerifier(ctx context.Context, sourceRoot string) (*gitBatchB
 		cancel()
 		return nil, errors.Join(err, stdin.Close(), stdout.Close())
 	}
-	return &gitBatchBlobVerifier{
+	return &gitBatchHashVerifier{
 		cmd:          cmd,
 		cancel:       cancel,
 		stdin:        stdin,
@@ -657,56 +757,26 @@ func newGitBatchBlobVerifier(ctx context.Context, sourceRoot string) (*gitBatchB
 	}, nil
 }
 
-func (v *gitBatchBlobVerifier) verify(sha string, actual io.Reader, expectedSize int64) (returnErr error) {
+func (v *gitBatchHashVerifier) verify(relPath, expectedSHA string) (returnErr error) {
 	defer func() {
 		if returnErr != nil {
 			v.aborted = true
 		}
 	}()
-	if _, err := io.WriteString(v.stdin, sha+"\n"); err != nil {
+	if _, err := io.WriteString(v.stdin, relPath+"\n"); err != nil {
 		return err
 	}
-	header, err := v.stdout.ReadString('\n')
+	line, err := v.stdout.ReadString('\n')
 	if err != nil {
 		return err
 	}
-	fields := strings.Fields(header)
-	if len(fields) != 3 || fields[1] != "blob" {
-		return errors.New("published git object unavailable")
-	}
-	blobSize, err := strconv.ParseInt(fields[2], 10, 64)
-	if err != nil || blobSize != expectedSize {
-		return errors.New("published blob size mismatch")
-	}
-	const chunkSize = 32 * 1024
-	blobBuf := make([]byte, chunkSize)
-	fileBuf := make([]byte, chunkSize)
-	remaining := blobSize
-	for remaining > 0 {
-		step := int(min(int64(chunkSize), remaining))
-		if _, err := io.ReadFull(v.stdout, blobBuf[:step]); err != nil {
-			return err
-		}
-		if _, err := io.ReadFull(actual, fileBuf[:step]); err != nil {
-			return err
-		}
-		if !bytes.Equal(blobBuf[:step], fileBuf[:step]) {
-			return errors.New("file content differs from published blob")
-		}
-		remaining -= int64(step)
-	}
-	var extra [1]byte
-	if n, err := actual.Read(extra[:]); n > 0 || !errors.Is(err, io.EOF) {
-		return errors.New("file size changed during verification")
-	}
-	delim, err := v.stdout.ReadByte()
-	if err != nil || delim != '\n' {
-		return errors.New("malformed git cat-file stream")
+	if strings.TrimSpace(line) != expectedSHA {
+		return errors.New("file content differs from published blob")
 	}
 	return nil
 }
 
-func (v *gitBatchBlobVerifier) close() error {
+func (v *gitBatchHashVerifier) close() error {
 	if v == nil || v.closed {
 		return nil
 	}

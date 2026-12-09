@@ -147,14 +147,7 @@ func (l *LocalGit) checkWorkspaceSessionCommits(ctx context.Context, path string
 		// Without the head the session opened on, HEAD is measured against
 		// every branch, tag and remote-tracking ref: a commit made on a
 		// detached HEAD in the terminal is reachable from none of them.
-		output, err := runGitAt(ctx, path, "rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes")
-		if err != nil {
-			return fmt.Errorf("%w at %s: inspect workspace session head: %w", ErrWorkspacePreserved, path, err)
-		}
-		if strings.TrimSpace(output) != "0" {
-			return fmt.Errorf("%w at %s: the workspace session holds commits no ref reaches", ErrWorkspacePreserved, path)
-		}
-		return nil
+		return checkRevisionReachableFromRefs(ctx, path, "HEAD", path)
 	}
 	output, err := runGitAt(ctx, path, "rev-list", "--count", "HEAD", "--not", headSHA)
 	if err != nil {
@@ -162,6 +155,17 @@ func (l *LocalGit) checkWorkspaceSessionCommits(ctx context.Context, path string
 	}
 	if strings.TrimSpace(output) != "0" {
 		return fmt.Errorf("%w at %s: the workspace session committed past %s", ErrWorkspacePreserved, path, headSHA)
+	}
+	return nil
+}
+
+func checkRevisionReachableFromRefs(ctx context.Context, gitDir, revision, targetPath string) error {
+	output, err := runGitAt(ctx, gitDir, "rev-list", "--count", revision, "--not", "--branches", "--tags", "--remotes")
+	if err != nil {
+		return fmt.Errorf("%w at %s: inspect workspace session head: %w", ErrWorkspacePreserved, targetPath, err)
+	}
+	if strings.TrimSpace(output) != "0" {
+		return fmt.Errorf("%w at %s: the workspace session holds commits no ref reaches", ErrWorkspacePreserved, targetPath)
 	}
 	return nil
 }
