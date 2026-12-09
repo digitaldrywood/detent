@@ -1664,7 +1664,7 @@ func hookCompletionTimeout() time.Duration {
 }
 
 func hookCompletionBudget(parallel, procs int) time.Duration {
-	return 10 * time.Second * time.Duration(max(1, (parallel+procs-1)/procs))
+	return defaultHookTimeout * time.Duration(max(1, (parallel+procs-1)/procs))
 }
 
 func TestHookCompletionBudget(t *testing.T) {
@@ -1674,10 +1674,10 @@ func TestHookCompletionBudget(t *testing.T) {
 		parallel, procs int
 		want            time.Duration
 	}{
-		{"serial", 1, 8, 10 * time.Second},
-		{"one per CPU", 8, 8, 10 * time.Second},
-		{"oversubscribed", 8, 2, 40 * time.Second},
-		{"round up", 5, 2, 30 * time.Second},
+		{"serial", 1, 8, defaultHookTimeout},
+		{"one per CPU", 8, 8, defaultHookTimeout},
+		{"oversubscribed", 8, 2, 4 * defaultHookTimeout},
+		{"round up", 5, 2, 3 * defaultHookTimeout},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := hookCompletionBudget(tt.parallel, tt.procs); got != tt.want {

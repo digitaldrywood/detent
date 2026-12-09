@@ -18,9 +18,9 @@ func TestNewStubsHostPressureReaders(t *testing.T) {
 	}
 
 	tests := []struct {
-		name               string
-		overrideMemory     func(context.Context) (hostpressure.Sample, error)
-		wantMemoryAvg60    float64
+		name            string
+		overrideMemory  func(context.Context) (hostpressure.Sample, error)
+		wantMemoryAvg60 float64
 	}{
 		{
 			name:            "defaults all pressure readers to zero pressure",
