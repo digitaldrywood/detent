@@ -105,6 +105,14 @@ type Reference struct {
 	ObservedAt   time.Time `json:"observed_at"`
 }
 
+type PendingUpload struct {
+	Scope
+	ServiceID  string `json:"service_id"`
+	ArtifactID string `json:"artifact_id,omitempty"`
+	Kind       string `json:"kind"`
+	State      string `json:"state"`
+}
+
 func NewID(prefix string) string { return prefix + "_" + strings.ReplaceAll(uuid.NewString(), "-", "") }
 
 func Digest(data []byte) string {

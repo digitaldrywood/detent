@@ -12,6 +12,91 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+const artifactAttemptPendingUploads = `-- name: ArtifactAttemptPendingUploads :many
+SELECT u.organization_id, u.project_id, u.work_item_id, u.run_id, u.attempt_id, u.service_id, u.id AS artifact_id, u.kind, u.state
+FROM artifact_services s
+JOIN artifact_catalog_uploads u
+  ON u.organization_id=s.organization_id
+ AND u.project_id=s.project_id
+ AND u.service_id=s.id
+ AND u.idempotency_key IN ($2::text || ':log', $2::text || ':diff')
+WHERE s.organization_id=$3
+  AND s.project_id=$4
+  AND u.work_item_id=$5
+  AND u.attempt_id=$2
+  AND u.version_id=''
+  AND u.state<>'deleted'
+UNION ALL
+SELECT a.organization_id, a.project_id, a.work_item_id, a.run_id, a.attempt_id, a.service_id, ''::text AS artifact_id, a.kind, 'authorized'::text AS state
+FROM artifact_upload_authorizations a
+WHERE a.organization_id=$3
+  AND a.project_id=$4
+  AND a.work_item_id=$5
+  AND a.attempt_id=$2
+  AND a.kind IN ('log','diff')
+  AND a.expires_at>$6::timestamptz
+ORDER BY service_id, kind, artifact_id
+LIMIT $1
+`
+
+type ArtifactAttemptPendingUploadsParams struct {
+	PageLimit      int32
+	AttemptID      string
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	WorkItemID     string
+	Now            time.Time
+}
+
+type ArtifactAttemptPendingUploadsRow struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	WorkItemID     string
+	RunID          string
+	AttemptID      string
+	ServiceID      string
+	ArtifactID     string
+	Kind           string
+	State          string
+}
+
+func (q *Queries) ArtifactAttemptPendingUploads(ctx context.Context, arg ArtifactAttemptPendingUploadsParams) ([]ArtifactAttemptPendingUploadsRow, error) {
+	rows, err := q.db.Query(ctx, artifactAttemptPendingUploads,
+		arg.PageLimit,
+		arg.AttemptID,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.WorkItemID,
+		arg.Now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ArtifactAttemptPendingUploadsRow{}
+	for rows.Next() {
+		var i ArtifactAttemptPendingUploadsRow
+		if err := rows.Scan(
+			&i.OrganizationID,
+			&i.ProjectID,
+			&i.WorkItemID,
+			&i.RunID,
+			&i.AttemptID,
+			&i.ServiceID,
+			&i.ArtifactID,
+			&i.Kind,
+			&i.State,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const artifactReferenceGet = `-- name: ArtifactReferenceGet :one
 SELECT organization_id, project_id, work_item_id, service_id, artifact_id, revision, manifest_id, schema_version, run_id, attempt_id, version_id, sha256, kind, state, availability, bytes, objects, expires_at, observed_at FROM artifact_references
 WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3

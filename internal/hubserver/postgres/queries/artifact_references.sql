@@ -45,3 +45,29 @@ SELECT EXISTS (
     WHERE v.organization_id=sqlc.arg(organization_id) AND c.project_id=sqlc.arg(project_id)
     AND v.id=sqlc.arg(version_id) AND v.attempt_id=sqlc.arg(attempt_id)
 );
+
+-- name: ArtifactAttemptPendingUploads :many
+SELECT u.organization_id, u.project_id, u.work_item_id, u.run_id, u.attempt_id, u.service_id, u.id AS artifact_id, u.kind, u.state
+FROM artifact_services s
+JOIN artifact_catalog_uploads u
+  ON u.organization_id=s.organization_id
+ AND u.project_id=s.project_id
+ AND u.service_id=s.id
+ AND u.idempotency_key IN (sqlc.arg(attempt_id)::text || ':log', sqlc.arg(attempt_id)::text || ':diff')
+WHERE s.organization_id=sqlc.arg(organization_id)
+  AND s.project_id=sqlc.arg(project_id)
+  AND u.work_item_id=sqlc.arg(work_item_id)
+  AND u.attempt_id=sqlc.arg(attempt_id)
+  AND u.version_id=''
+  AND u.state<>'deleted'
+UNION ALL
+SELECT a.organization_id, a.project_id, a.work_item_id, a.run_id, a.attempt_id, a.service_id, ''::text AS artifact_id, a.kind, 'authorized'::text AS state
+FROM artifact_upload_authorizations a
+WHERE a.organization_id=sqlc.arg(organization_id)
+  AND a.project_id=sqlc.arg(project_id)
+  AND a.work_item_id=sqlc.arg(work_item_id)
+  AND a.attempt_id=sqlc.arg(attempt_id)
+  AND a.kind IN ('log','diff')
+  AND a.expires_at>sqlc.arg(now)::timestamptz
+ORDER BY service_id, kind, artifact_id
+LIMIT sqlc.arg(page_limit);

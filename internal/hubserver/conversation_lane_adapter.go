@@ -105,6 +105,29 @@ func (s *Service) readArtifactReferences(ctx context.Context, scope hubscope.Nat
 	return refs, nil
 }
 
+func (s *Service) readArtifactPendingUploads(ctx context.Context, scope hubscope.NativeScope, item, attemptID string) ([]artifact.PendingUpload, error) {
+	if s.config.TenantRepository == nil {
+		return nil, hubapi.NativeWorkItemStorageUnavailable()
+	}
+	row, _, err := s.ReadWorkItemRecord(ctx, scope, item)
+	if err != nil {
+		return nil, err
+	}
+	if !scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(row.ActorPrincipalID)}) {
+		return nil, hubapi.NativeNotFound()
+	}
+	var uploads []artifact.PendingUpload
+	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		uploads, err = r.ArtifactPendingUploadsByAttempt(ctx, scope.Project, tracker.NativeWorkItemID(item), attemptID, s.config.Clock(), 64)
+		return err
+	})
+	if err != nil {
+		return nil, hubapi.ProjectRecordError(err)
+	}
+	return uploads, nil
+}
+
 func (s *Service) hostedArtifactReader(c echo.Context, principal, sessionHash string) (hubapi.APICredential, error) {
 	ctx := c.Request().Context()
 	if sessionHash == "" {
@@ -258,6 +281,7 @@ func (s *Service) artifactHTTP() contenthttp.ArtifactHTTP {
 		},
 		PublisherToken:  s.artifactPublisherToken,
 		References:      s.readArtifactReferences,
+		PendingUploads:  s.readArtifactPendingUploads,
 		HostedReader:    s.hostedArtifactReader,
 		Services:        s.artifactServicesCommand,
 		ReadGrant:       s.artifactReadGrantCommand,

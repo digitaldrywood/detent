@@ -100,6 +100,16 @@ func (s ArtifactHTTP) ArtifactReferences(c echo.Context) error {
 	if attemptID != "" && !artifact.ValidID(attemptID, "attempt") {
 		return s.deps.APIError(c, hubapi.NativePublicInvalid("Invalid attempt ID"))
 	}
+	if c.QueryParam("pending") == "true" {
+		if attemptID == "" || s.deps.PendingUploads == nil {
+			return s.deps.APIError(c, hubapi.NativePublicInvalid("Attempt ID is required for pending uploads"))
+		}
+		pending, err := s.deps.PendingUploads(c.Request().Context(), hubscope.NativeRequestScope(c), c.Param("item"), attemptID)
+		if err != nil {
+			return s.deps.APIError(c, err)
+		}
+		return c.JSON(http.StatusOK, pending)
+	}
 	refs, err := s.deps.References(c.Request().Context(), hubscope.NativeRequestScope(c), c.Param("item"), attemptID)
 	if err != nil {
 		return s.deps.APIError(c, err)

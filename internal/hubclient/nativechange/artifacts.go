@@ -691,7 +691,7 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 	logRefs := make(map[string]artifact.Reference)
 	diffRefs := make(map[string]artifact.Reference)
 	for _, ref := range refs {
-		if ref.Scope != a.reservation.Scope {
+		if ref.Scope != a.reservation.Scope || ref.Kind != "log" && ref.Kind != "diff" {
 			continue
 		}
 		if ref.ServiceID != a.reservation.ServiceID {
@@ -805,10 +805,20 @@ func reconcileUnconfiguredArtifacts(ctx context.Context, native *api.NativeClien
 		return fmt.Errorf("read artifact receipts: %w", err)
 	}
 	for _, ref := range refs {
-		if ref.Scope != scope {
+		if ref.Scope != scope || ref.Kind != "log" && ref.Kind != "diff" {
 			continue
 		}
 		return fmt.Errorf("reconcile artifact %s on service %s: artifact service unavailable: %w", ref.ArtifactID, ref.ServiceID, artifact.ErrMissing)
+	}
+	pending, err := native.AttemptPendingArtifacts(ctx, tracker.NativeWorkItemID(scope.WorkItemID), scope.AttemptID)
+	if err != nil {
+		return fmt.Errorf("read pending artifact uploads: %w", err)
+	}
+	for _, upload := range pending {
+		if upload.Scope != scope || upload.Kind != "log" && upload.Kind != "diff" {
+			continue
+		}
+		return fmt.Errorf("reconcile pending %s artifact on service %s: artifact service unavailable: %w", upload.Kind, upload.ServiceID, artifact.ErrMissing)
 	}
 	return nil
 }
@@ -976,7 +986,7 @@ func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string
 		a.base = savedBase
 		a.incomplete = true
 	} else if errors.Is(err, os.ErrNotExist) {
-		if a.base == "" && !a.restored {
+		if a.base == "" && !a.restored && (!reconnecting || diffHead == "") {
 			capture, err := a.captureGit(ctx, directory, "HEAD", "HEAD")
 			if err != nil {
 				return err
@@ -1283,7 +1293,7 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 		if a.base == "" && diffBase != "" {
 			a.base = diffBase
 		}
-		if a.restored && a.head == "" && diffHead != "" {
+		if a.head == "" && diffHead != "" {
 			a.head = diffHead
 		}
 		var bundlePath string

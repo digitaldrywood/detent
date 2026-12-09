@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
+	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
@@ -1376,6 +1377,7 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 
 	type scenario struct {
 		name                                string
+		uploadLogAfterRestore               bool
 		publishLogPart0                     bool
 		publishLogPart0AfterRestore         bool
 		interruptSecondPartSeal             bool
@@ -1388,6 +1390,7 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 		clearReplacementService             bool
 		seedPriorArtifacts                  int
 		seedSameAttemptVersionArtifacts     int
+		seedOtherServiceScreenshot          bool
 		wantRestoreErr                      error
 		wantErr                             error
 		wantSettled                         bool
@@ -1447,7 +1450,24 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			wantSettled:                 false,
 		},
 		{
+			name:                    "unpublished log part before restore with unset artifact service fails RestoreCompletion",
+			publishLogPart0:         false,
+			clearReplacementService: true,
+			wantRestoreErr:          artifact.ErrMissing,
+			wantSettled:             false,
+		},
+		{
+			name:                        "unpublished log part arriving after restore with unset artifact service prevents settlement on PrepareFinish",
+			uploadLogAfterRestore:       true,
+			publishLogPart0:             false,
+			publishLogPart0AfterRestore: false,
+			clearReplacementService:     true,
+			wantErr:                     artifact.ErrMissing,
+			wantSettled:                 false,
+		},
+		{
 			name:                        "late receipt published after restore with unset artifact service prevents settlement on PrepareFinish",
+			uploadLogAfterRestore:       true,
 			publishLogPart0:             false,
 			publishLogPart0AfterRestore: true,
 			interruptSecondPartSeal:     true,
@@ -1465,6 +1485,7 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 		},
 		{
 			name:                        "late receipt displaced past work-item artifact limit after restore with unset artifact service prevents settlement on PrepareFinish",
+			uploadLogAfterRestore:       true,
 			publishLogPart0:             false,
 			publishLogPart0AfterRestore: true,
 			interruptSecondPartSeal:     true,
@@ -1520,6 +1541,15 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			wantSettled:                     true,
 			wantLogState:                    "interrupted",
 			wantFinalizes:                   1,
+		},
+		{
+			name:                       "completed same-attempt screenshot on another bound service does not block recovery on configured service",
+			publishLogPart0:            true,
+			finalizeDiffOnly:           true,
+			seedOtherServiceScreenshot: true,
+			wantSettled:                true,
+			wantLogState:               "interrupted",
+			wantFinalizes:              1,
 		},
 		{
 			name:             "acknowledged uploading log with finalized diff finalizes interrupted and settles on PrepareFinish",
@@ -1584,20 +1614,22 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			}
 
 			part0 := strings.Repeat("a", 64<<10)
-			if err := e1.ArtifactLog(ctx, part0); err != nil {
-				t.Fatal(err)
-			}
-			if tc.publishLogPart0 {
-				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
+			if !tc.uploadLogAfterRestore {
+				if err := e1.ArtifactLog(ctx, part0); err != nil {
 					t.Fatal(err)
 				}
-			}
-			if tc.interruptSecondPartSeal {
-				tracked.setFailManifestPut(true)
-				if err := e1.ArtifactLog(ctx, strings.Repeat("b", 64<<10)); !errors.Is(err, artifact.ErrStorage) {
-					t.Fatalf("interrupted second seal error = %v, want %v", err, artifact.ErrStorage)
+				if tc.publishLogPart0 {
+					if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
+						t.Fatal(err)
+					}
 				}
-				tracked.setFailManifestPut(false)
+				if tc.interruptSecondPartSeal {
+					tracked.setFailManifestPut(true)
+					if err := e1.ArtifactLog(ctx, strings.Repeat("b", 64<<10)); !errors.Is(err, artifact.ErrStorage) {
+						t.Fatalf("interrupted second seal error = %v, want %v", err, artifact.ErrStorage)
+					}
+					tracked.setFailManifestPut(false)
+				}
 			}
 			if tc.finalizeDiffOnly {
 				bundle, err := artifact.CaptureGit(ctx, dir1, base, head, 3)
@@ -1645,9 +1677,45 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			targetLogID := e1.artifacts.log.ArtifactID
 			targetAttemptID := e1.data.AttemptID
 			targetRunID := e1.data.RunID
-			if tc.seedPriorArtifacts > 0 || tc.seedSameAttemptVersionArtifacts > 0 {
+			if tc.seedPriorArtifacts > 0 || tc.seedSameAttemptVersionArtifacts > 0 || tc.seedOtherServiceScreenshot {
 				now := h.clock().UTC()
+				var otherServiceID string
+				if tc.seedOtherServiceScreenshot {
+					otherPublisherID, _ := testsupport.NativeChangePublisher(t, h.config, h.project)
+					otherServiceID = artifact.NewID("service")
+					otherBinding := artifact.Binding{ServiceID: otherServiceID, Origin: "https://other.artifacts.example", Mode: "customer", PublisherTokenID: otherPublisherID}
+					if err := h.admin.Transport().Request(ctx, http.MethodPut, h.admin.Scope()+"/onboarding/artifact-services/"+otherBinding.ServiceID, otherBinding, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
 				h.reopen(func(w tenantstore.Writer) error {
+					if tc.seedOtherServiceScreenshot {
+						screenshotRef := artifact.Reference{
+							SchemaVersion: 1,
+							Scope: artifact.Scope{
+								OrganizationID: string(h.organization),
+								ProjectID:      string(h.project),
+								WorkItemID:     issue.ID,
+								RunID:          targetRunID,
+								AttemptID:      targetAttemptID,
+							},
+							ServiceID:    otherServiceID,
+							ArtifactID:   artifact.NewID("artifact"),
+							ManifestID:   artifact.NewID("manifest"),
+							Revision:     1,
+							SHA256:       artifact.Digest([]byte("other-service-screenshot")),
+							Kind:         "screenshot",
+							State:        "complete",
+							Availability: "available",
+							Bytes:        16,
+							Objects:      1,
+							ExpiresAt:    now.Add(24 * time.Hour),
+							ObservedAt:   now,
+						}
+						if _, err := w.AppendArtifactReference(ctx, screenshotRef); err != nil {
+							return err
+						}
+					}
 					for i := range tc.seedPriorArtifacts {
 						priorRef := artifact.Reference{
 							SchemaVersion: 1,
@@ -1771,8 +1839,21 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if len(byAttempt) != 1 || byAttempt[0].ArtifactID != targetLogID {
-					t.Fatalf("attempt-scoped artifacts = %+v, want [%s]", byAttempt, targetLogID)
+				if tc.publishLogPart0 {
+					if len(byAttempt) != 1 || byAttempt[0].ArtifactID != targetLogID {
+						t.Fatalf("attempt-scoped artifacts = %+v, want [%s]", byAttempt, targetLogID)
+					}
+				} else {
+					if len(byAttempt) != 0 {
+						t.Fatalf("unpublished attempt-scoped artifacts = %+v, want empty", byAttempt)
+					}
+					pending, err := h.native.AttemptPendingArtifacts(ctx, tracker.NativeWorkItemID(issue.ID), targetAttemptID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(pending) == 0 {
+						t.Fatal("expected pending upload record for unpublished attempt log")
+					}
 				}
 				return
 			}
@@ -1780,6 +1861,36 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 				t.Fatalf("RestoreCompletion failed: %v", restoreErr)
 			}
 			e2 := replacement.RunExecution(issue.ID).(*nativeExecution)
+			if tc.uploadLogAfterRestore {
+				u, err := e1.artifacts.client.Reserve(ctx, e1.artifacts.reservation)
+				if err != nil {
+					t.Fatal(err)
+				}
+				targetLogID = u.ArtifactID
+				part0Bytes := []byte(part0)
+				if _, err := e1.artifacts.client.Append(ctx, targetLogID, artifact.Part{
+					Sequence:  0,
+					MediaType: "text/plain; charset=utf-8",
+					SHA256:    artifact.Digest(part0Bytes),
+					Data:      part0Bytes,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if tc.interruptSecondPartSeal {
+					part1Bytes := []byte(strings.Repeat("b", 64<<10))
+					tracked.setFailManifestPut(true)
+					if _, err := e1.artifacts.client.Append(ctx, targetLogID, artifact.Part{
+						Sequence:  1,
+						MediaType: "text/plain; charset=utf-8",
+						SHA256:    artifact.Digest(part1Bytes),
+						Data:      part1Bytes,
+					}); !errors.Is(err, artifact.ErrStorage) {
+						t.Fatalf("interrupted late second seal error = %v, want %v", err, artifact.ErrStorage)
+					}
+					tracked.setFailManifestPut(false)
+				}
+				tracked.resetCounters()
+			}
 			if tc.prepareCleanWorkspace {
 				dir2 := nativeChangeSourceRepo(t)
 				if err := e2.PrepareArtifacts(ctx, dir2); err != nil {
@@ -1954,6 +2065,167 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			}
 			if tc.wantLogState != "" && e2.artifacts.log.State != tc.wantLogState {
 				t.Fatalf("log artifact state = %q, want %q", e2.artifacts.log.State, tc.wantLogState)
+			}
+		})
+	}
+}
+
+func TestReconnectActiveAttemptUsesRecordedDiffHead(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name             string
+		includeRecordedA bool
+		wantErr          error
+	}{
+		{
+			name:             "replacement checkout at B containing recorded commit A seals manifest for A",
+			includeRecordedA: true,
+		},
+		{
+			name:             "replacement checkout at B missing recorded commit A reports missing evidence",
+			includeRecordedA: false,
+			wantErr:          artifact.ErrMissing,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newNativeChangeHub(t)
+			tracked := newTrackedArtifactService(t, h)
+			issue := h.createInProgress(t, "Active attempt reconnect diff head: "+tc.name)
+			claimed := h.claim(t, issue.ID)
+			e1 := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+			ctx, stop, err := e1.Guard(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+
+			dir1 := nativeChangeSourceRepo(t)
+			revParse := func(dir string) string {
+				out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "HEAD").Output()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			base := revParse(dir1)
+			if err := e1.PrepareArtifacts(ctx, dir1); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir1, "README.md"), []byte("recorded commit A\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			nativeChangeGit(t, dir1, "add", "README.md")
+			nativeChangeGit(t, dir1, "commit", "-m", "commit A")
+			commitA := revParse(dir1)
+
+			e1.SetRepository(nativeChangeRepository)
+			e1.SetDiffSource(func(ctx context.Context) (tracker.AttemptDiffRequest, bool) {
+				diff, err := workspace.GitCommitFileDiffs(ctx, dir1, base, commitA, tracker.MaxDiffBytes)
+				if err != nil {
+					return tracker.AttemptDiffRequest{}, false
+				}
+				req := tracker.AttemptDiffRequest{BaseSHA: diff.BaseSHA, HeadSHA: diff.HeadSHA, CommitBound: true}
+				for _, f := range diff.Files {
+					req.Files = append(req.Files, tracker.AttemptDiffFile{Path: f.Path, Status: f.Status, Additions: f.Additions, Deletions: f.Deletions, Patch: f.Patch})
+				}
+				return req, true
+			})
+			if err := e1.Start(ctx, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e1.Checkpoint(ctx, tracker.NativeCheckpoint{Resume: "fresh_checkout", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: commitA, ExternalEffect: "none", EffectState: "none"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e1.ArtifactLog(ctx, strings.Repeat("a", 64<<10)); err != nil {
+				t.Fatal(err)
+			}
+			if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
+				t.Fatal(err)
+			}
+
+			var dir2 string
+			if tc.includeRecordedA {
+				dir2 = cloneGitRepo(t, dir1)
+				if err := os.WriteFile(filepath.Join(dir2, "README.md"), []byte("replacement checkout commit B\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				nativeChangeGit(t, dir2, "add", "README.md")
+				nativeChangeGit(t, dir2, "commit", "-m", "commit B")
+			} else {
+				dir2 = nativeChangeSourceRepo(t)
+				if err := os.WriteFile(filepath.Join(dir2, "README.md"), []byte("unrelated checkout commit B\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				nativeChangeGit(t, dir2, "add", "README.md")
+				nativeChangeGit(t, dir2, "commit", "-m", "unrelated commit B")
+			}
+			commitB := revParse(dir2)
+			if commitB == commitA {
+				t.Fatalf("replacement checkout HEAD %s must differ from recorded commit A %s", commitB, commitA)
+			}
+			if err := os.RemoveAll(dir1); err != nil {
+				t.Fatal(err)
+			}
+
+			freshRecovery, err := h.native.Recovery(ctx, tracker.NativeWorkItemID(issue.ID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			e2 := NewExecution(e1.scheduler.host, executioncontract.ExecutionClaim{
+				Source:   e1.claim.source,
+				Lease:    e1.claim.lease,
+				Recovery: freshRecovery,
+				Deadline: e1.claim.deadline,
+			}).(*nativeExecution)
+			if !e2.reconnecting || e2.artifacts.restored {
+				t.Fatalf("expected active-attempt reconnect (reconnecting=true, restored=false), got reconnecting=%v restored=%v", e2.reconnecting, e2.artifacts.restored)
+			}
+			if e2.worktreeHead != commitA {
+				t.Fatalf("reconnecting worktreeHead = %q, want %q", e2.worktreeHead, commitA)
+			}
+			if tc.includeRecordedA {
+				e2.artifacts.base = base
+			}
+			if err := e2.PrepareArtifacts(ctx, dir2); err != nil {
+				t.Fatalf("PrepareArtifacts on active-attempt reconnect failed: %v", err)
+			}
+			finalizeErr := e2.FinalizeArtifacts(ctx, dir2)
+			if tc.wantErr != nil {
+				if !errors.Is(finalizeErr, tc.wantErr) {
+					t.Fatalf("FinalizeArtifacts error = %v, want %v", finalizeErr, tc.wantErr)
+				}
+				if e2.artifacts.diff.State == "complete" {
+					t.Fatalf("FinalizeArtifacts sealed diff despite missing recorded commit A: %+v", e2.artifacts.diff)
+				}
+				return
+			}
+			if finalizeErr != nil {
+				t.Fatalf("FinalizeArtifacts failed: %v", finalizeErr)
+			}
+			if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
+				t.Fatal(err)
+			}
+			refs, err := h.native.AttemptArtifacts(ctx, tracker.NativeWorkItemID(claimed.ID), e1.data.AttemptID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var diffRef *artifact.Reference
+			for i := range refs {
+				if refs[i].Kind == "diff" {
+					diffRef = &refs[i]
+				}
+			}
+			if diffRef == nil {
+				t.Fatalf("expected sealed diff receipt, got %+v", refs)
+			}
+			manifest, err := readArtifactManifest(ctx, h.native, *diffRef)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if manifest.Capture == nil || manifest.Capture.Base != base || manifest.Capture.Head != commitA {
+				t.Fatalf("sealed diff capture = %+v, want base=%s head=%s (not B=%s)", manifest.Capture, base, commitA, commitB)
 			}
 		})
 	}
