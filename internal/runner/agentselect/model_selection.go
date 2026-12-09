@@ -244,7 +244,8 @@ func ModelSelectionAppliesToBackend(policy config.ModelSelection, role string, b
 	if !policy.Active() {
 		return false
 	}
-	stage, ok := policy.Stages[normalizeRole(role)]
+	normalizedRole := normalizeRole(role)
+	stage, ok := policy.Stages[normalizedRole]
 	if !ok {
 		return false
 	}
@@ -257,7 +258,7 @@ func ModelSelectionAppliesToBackend(policy config.ModelSelection, role string, b
 	if selectionValue(stage.Model) == "" && selectionValue(stage.Effort) == "" {
 		return false
 	}
-	return policy.AppliesToBackendKind(backendKind)
+	return policy.AppliesToStageBackendKind(normalizedRole, backendKind)
 }
 
 func resolveFreshSelection[P any](ctx context.Context, req ResolveRequest[P]) Selection {

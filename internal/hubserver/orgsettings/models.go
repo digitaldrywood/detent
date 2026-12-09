@@ -196,24 +196,29 @@ func stageString(value *string) string {
 	return strings.TrimSpace(*value)
 }
 
+func stageEqual(a, b config.ModelSelectionStage) bool {
+	return stageString(a.Backend) == stageString(b.Backend) &&
+		stageString(a.Model) == stageString(b.Model) &&
+		stageString(a.Effort) == stageString(b.Effort)
+}
+
 func preserveRecoveredAllowedBackends(cleaned *config.ModelSelection, previous config.ModelSelection) {
-	allowed := config.NormalizeAllowedBackends(previous.Sources["allowed_backends"])
-	if allowed == "" {
-		return
-	}
 	effective := config.ResolveModelSelection(ModelDefaults(), *cleaned)
-	hasUnpinnedStage := false
-	for _, stage := range effective.Stages {
-		if stageString(stage.Backend) == "" && (stageString(stage.Model) != "" || stageString(stage.Effort) != "") {
-			hasUnpinnedStage = true
-			break
+	for name, stage := range effective.Stages {
+		if stageString(stage.Backend) != "" || (stageString(stage.Model) == "" && stageString(stage.Effort) == "") {
+			continue
 		}
+		allowed := previous.StageAllowedBackends(name)
+		if allowed == "" {
+			continue
+		}
+		prevStage, ok := previous.Stages[name]
+		if !ok || !stageEqual(stage, prevStage) {
+			continue
+		}
+		if cleaned.Sources == nil {
+			cleaned.Sources = map[string]string{}
+		}
+		cleaned.Sources[config.StageAllowedBackendsKey(name)] = allowed
 	}
-	if !hasUnpinnedStage {
-		return
-	}
-	if cleaned.Sources == nil {
-		cleaned.Sources = map[string]string{}
-	}
-	cleaned.Sources["allowed_backends"] = allowed
 }

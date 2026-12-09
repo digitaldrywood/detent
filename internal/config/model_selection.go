@@ -88,12 +88,47 @@ func NormalizeAllowedBackends(value string) string {
 	return strings.Join(allowed, ",")
 }
 
+func StageAllowedBackendsKey(stage string) string {
+	return "stages." + strings.TrimSpace(stage) + ".allowed_backends"
+}
+
+func stageAllowedBackendsName(key string) (string, bool) {
+	if !strings.HasPrefix(key, "stages.") || !strings.HasSuffix(key, ".allowed_backends") {
+		return "", false
+	}
+	name := strings.TrimSuffix(strings.TrimPrefix(key, "stages."), ".allowed_backends")
+	if !validModelSelectionStage(name) {
+		return "", false
+	}
+	return name, true
+}
+
+func storedAllowedBackendSources(sources map[string]string) map[string]string {
+	if len(sources) == 0 {
+		return nil
+	}
+	var out map[string]string
+	if allowed := NormalizeAllowedBackends(sources["allowed_backends"]); allowed != "" {
+		out = map[string]string{"allowed_backends": allowed}
+	}
+	for key, value := range sources {
+		if _, ok := stageAllowedBackendsName(key); !ok {
+			continue
+		}
+		if allowed := NormalizeAllowedBackends(value); allowed != "" {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[key] = allowed
+		}
+	}
+	return out
+}
+
 func (raw legacyModelSelection) toCurrentModelSelection() ModelSelection {
 	p := ModelSelection{
 		Enabled: raw.Enabled,
-	}
-	if allowed := NormalizeAllowedBackends(raw.Sources["allowed_backends"]); allowed != "" {
-		p.Sources = map[string]string{"allowed_backends": allowed}
+		Sources: storedAllowedBackendSources(raw.Sources),
 	}
 	if raw.Stages != nil {
 		p.Stages = make(map[string]ModelSelectionStage, len(raw.Stages))
@@ -109,11 +144,7 @@ func (raw legacyModelSelection) toCurrentModelSelection() ModelSelection {
 }
 
 func MarshalStoredModelSelection(p ModelSelection) ([]byte, error) {
-	if allowed := NormalizeAllowedBackends(p.Sources["allowed_backends"]); allowed != "" {
-		p.Sources = map[string]string{"allowed_backends": allowed}
-	} else {
-		p.Sources = nil
-	}
+	p.Sources = storedAllowedBackendSources(p.Sources)
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return nil, err
@@ -668,8 +699,26 @@ func (p ModelSelection) Configured() bool {
 	return p.Enabled != nil || p.Stages != nil
 }
 
+func (p ModelSelection) StageAllowedBackends(stage string) string {
+	if p.Sources == nil {
+		return ""
+	}
+	if allowed := NormalizeAllowedBackends(p.Sources[StageAllowedBackendsKey(stage)]); allowed != "" {
+		return allowed
+	}
+	return NormalizeAllowedBackends(p.Sources["allowed_backends"])
+}
+
 func (p ModelSelection) AppliesToBackendKind(backendKind string) bool {
-	allowed := strings.TrimSpace(p.Sources["allowed_backends"])
+	return allowedBackendsIncludes(p.Sources["allowed_backends"], backendKind)
+}
+
+func (p ModelSelection) AppliesToStageBackendKind(stage, backendKind string) bool {
+	return allowedBackendsIncludes(p.StageAllowedBackends(stage), backendKind)
+}
+
+func allowedBackendsIncludes(allowed, backendKind string) bool {
+	allowed = strings.TrimSpace(allowed)
 	if allowed == "" {
 		return true
 	}
@@ -705,14 +754,29 @@ func selectionOverride[T any](target **T, value *T, sources map[string]string, k
 
 func (p *ModelSelection) overlay(v ModelSelection, source string) {
 	selectionOverride(&p.Enabled, v.Enabled, p.Sources, "enabled", source)
-	if allowed := strings.TrimSpace(v.Sources["allowed_backends"]); allowed != "" {
-		p.Sources["allowed_backends"] = allowed
+	vPolicyAllowed := NormalizeAllowedBackends(v.Sources["allowed_backends"])
+	if vPolicyAllowed != "" {
+		p.Sources["allowed_backends"] = vPolicyAllowed
+		maps.DeleteFunc(p.Sources, func(key, _ string) bool {
+			_, ok := stageAllowedBackendsName(key)
+			return ok
+		})
 	}
 	if v.Stages != nil {
 		p.Stages = maps.Clone(p.Stages)
 		if len(v.Stages) == 0 || p.Stages == nil {
 			p.Stages = map[string]ModelSelectionStage{}
 			maps.DeleteFunc(p.Sources, func(key, _ string) bool { return strings.HasPrefix(key, "stages.") })
+		} else if vPolicyAllowed == "" {
+			if pPolicyAllowed := NormalizeAllowedBackends(p.Sources["allowed_backends"]); pPolicyAllowed != "" {
+				for existing := range p.Stages {
+					key := StageAllowedBackendsKey(existing)
+					if _, exists := p.Sources[key]; !exists {
+						p.Sources[key] = pPolicyAllowed
+					}
+				}
+				delete(p.Sources, "allowed_backends")
+			}
 		}
 		p.Sources["stages"] = source
 		for name, value := range v.Stages {
@@ -721,6 +785,24 @@ func (p *ModelSelection) overlay(v ModelSelection, source string) {
 			selectionOverride(&stage.Model, value.Model, p.Sources, "stages."+name+".model", source)
 			selectionOverride(&stage.Effort, value.Effort, p.Sources, "stages."+name+".effort", source)
 			p.Stages[name] = stage
+			key := StageAllowedBackendsKey(name)
+			if vStageAllowed := NormalizeAllowedBackends(v.Sources[key]); vStageAllowed != "" {
+				p.Sources[key] = vStageAllowed
+			} else if vPolicyAllowed == "" && (value.Backend != nil || value.Model != nil || value.Effort != nil) {
+				delete(p.Sources, key)
+			}
+		}
+	}
+	for key, value := range v.Sources {
+		name, ok := stageAllowedBackendsName(key)
+		if !ok {
+			continue
+		}
+		if _, exists := p.Stages[name]; !exists {
+			continue
+		}
+		if allowed := NormalizeAllowedBackends(value); allowed != "" {
+			p.Sources[key] = allowed
 		}
 	}
 }
