@@ -1469,7 +1469,9 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 		if err != nil {
 			return providercapacity.Reservation{}, err
 		}
-		if !slices.ContainsFunc(currentReports, func(r providercapacity.Report) bool { return r.Supports(requirement) && r.Provider == selected.Provider }) {
+		if !slices.ContainsFunc(currentReports, func(r providercapacity.Report) bool {
+			return r.Supports(requirement) && r.Provider == selected.Provider
+		}) {
 			return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner no longer advertises the selected backend")
 		}
 	}

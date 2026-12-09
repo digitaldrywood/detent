@@ -26,11 +26,11 @@ import (
 func TestRunnerProviderReports(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name, account, alias                 string
+		name, account, alias                  string
 		file, missing, malformed, fail, usage bool
-		hubDecl                              bool
-		billing                              string
-		billingFail                          bool
+		hubDecl                               bool
+		billing                               string
+		billingFail                           bool
 	}{
 		{name: "default and refresh", account: "macbook-pro-m1", alias: "macbook-pro-m1"},
 		{name: "normalized instance", account: "Owner's MacBook", alias: "owner-s-macbook"},
