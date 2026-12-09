@@ -579,6 +579,69 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", unrelatedDir)
 	})
 
+	t.Run("stale copied gitfile in managed checkout preserves unrelated active worktree registration", func(t *testing.T) {
+		repo := initWorkflowSourceRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "add", "base.txt")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "base commit")
+		baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+		runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
+		if err := os.WriteFile(filepath.Join(repo, "WORKFLOW.md"), []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "setup.sh"), []byte("#!/bin/sh\necho ok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "setup.sh")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "newer setup revision")
+		runWorkflowSourceGit(t, repo, "checkout", baseHead)
+
+		activeBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		activeDir := filepath.Join(activeBase, "active-worktree")
+		runWorkflowSourceGit(t, repo, "worktree", "add", "--detach", activeDir, "HEAD")
+		activeGitFile, err := os.ReadFile(filepath.Join(activeDir, ".git"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		commonDir, err := runnerSetupGitCommonDir(t.Context(), repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		managedDir := runnerSetupManagedWorktreeDir(commonDir, "runner-copied-gitfile", "project-copied-gitfile")
+		if err := os.MkdirAll(managedDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(managedDir, ".git"), activeGitFile, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		setup := NewRunnerSetup("runner-copied-gitfile", nil, nil)
+		cfg := globalconfig.Project{
+			ID:          "project-copied-gitfile",
+			Workdir:     repo,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: "refs/heads/newer-setup",
+		}
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("Prepare() error = %v", err)
+		}
+
+		worktrees := runWorkflowSourceGit(t, repo, "worktree", "list", "--porcelain")
+		if !strings.Contains(worktrees, "worktree "+activeDir) {
+			t.Fatalf("active worktree registration was deleted during managed checkout cleanup:\n%s", worktrees)
+		}
+		if gotHead := strings.TrimSpace(runWorkflowSourceGit(t, activeDir, "rev-parse", "HEAD")); gotHead != baseHead {
+			t.Fatalf("active worktree HEAD = %q, want %q", gotHead, baseHead)
+		}
+		runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", activeDir)
+	})
+
 	t.Run("separate runners sharing linked checkouts preserve installed tools", func(t *testing.T) {
 		repo := initWorkflowSourceRepo(t)
 		outDir := t.TempDir()
@@ -685,6 +748,8 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			"i=0; while [ $i -lt 200 ]; do printf 'noise line %04d padding padding padding\\n' \"$i\"; i=$((i+1)); done",
 			"echo 'Authorization: Bearer top-secret-bearer-value' >&2",
 			"echo 'GITHUB_TOKEN=" + githubToken + "' >&2",
+			"echo 'PASSWORD=,sample' >&2",
+			"echo 'PASSWORD=part1,part2' >&2",
 			"echo \"ARTIFACTORY_DEPLOYMENT_ACCESS_TOKEN='short-secret-val'\" >&2",
 			"echo \"cli --password 'first second'\" >&2",
 			`printf '%s\n' 'cli --password "quoted\"escaped-secret"' >&2`,
@@ -712,7 +777,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		if len(msg) > 2500 {
 			t.Fatalf("error output not bounded: len=%d", len(msg))
 		}
-		for _, secret := range []string{"top-secret-bearer-value", githubToken, "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "tokenonlysecret"} {
+		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "tokenonlysecret"} {
 			if strings.Contains(msg, secret) {
 				t.Fatalf("error leaked secret %q: %q", secret, msg)
 			}

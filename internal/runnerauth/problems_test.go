@@ -94,6 +94,8 @@ func TestProblemDetails(t *testing.T) {
 		{"escaped double-quoted argument", `cli --password "first\"second"` + "\nError: MODULE_NOT_FOUND", "second", "MODULE_NOT_FOUND"},
 		{"URL", "https://user:private-password@example.test failed", "private-password", "failed"},
 		{"long field name", "ARTIFACTORY_DEPLOYMENT_ACCESS_TOKEN='short-value'\nError: MODULE_NOT_FOUND", "short-value", "MODULE_NOT_FOUND"},
+		{"unquoted leading comma", "PASSWORD=,sample\nError: MODULE_NOT_FOUND", "sample", "MODULE_NOT_FOUND"},
+		{"unquoted embedded comma", "PASSWORD=first,second\nError: MODULE_NOT_FOUND", "second", "MODULE_NOT_FOUND"},
 		{"bounded", strings.Repeat("error ", 600), "", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {

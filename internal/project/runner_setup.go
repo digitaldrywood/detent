@@ -595,7 +595,7 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonD
 	addErr := runRunnerSetupGit(ctx, repoDir, "-c", "core.hooksPath="+os.DevNull, "worktree", "add", "--detach", worktreeDir, revision)
 	var worktreeAdminDir string
 	if addErr == nil {
-		worktreeAdminDir = runnerSetupWorktreeAdminDir(ctx, worktreeDir, gitCommonDir)
+		worktreeAdminDir = runnerSetupWorktreeAdminDir(ctx, worktreeDir, gitCommonDir, logger)
 	}
 	unlock()
 	if addErr != nil {
@@ -654,18 +654,41 @@ func removeRunnerSetupWorktreeLocked(ctx context.Context, repoDir, worktreeDir, 
 	}
 }
 
+func runnerSetupCanonicalPath(p string) string {
+	cleaned := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	if parent, err := filepath.EvalSymlinks(filepath.Dir(cleaned)); err == nil {
+		return filepath.Join(filepath.Clean(parent), filepath.Base(cleaned))
+	}
+	return cleaned
+}
+
+func runnerSetupAdminMatchesWorktree(root *os.Root, worktreesRoot, entryName, target string) bool {
+	raw, err := root.ReadFile(filepath.Join(entryName, "gitdir"))
+	if err != nil {
+		return false
+	}
+	gitdir := strings.TrimSpace(string(raw))
+	if gitdir == "" {
+		return false
+	}
+	if !filepath.IsAbs(gitdir) {
+		gitdir = filepath.Join(worktreesRoot, entryName, gitdir)
+	}
+	return runnerSetupCanonicalPath(filepath.Dir(gitdir)) == target
+}
+
 func runnerSetupFindWorktreeAdminDir(ctx context.Context, worktreeDir, gitCommonDir string, logger *slog.Logger) string {
-	if adminDir := runnerSetupWorktreeAdminDir(ctx, worktreeDir, gitCommonDir); adminDir != "" {
+	if adminDir := runnerSetupWorktreeAdminDir(ctx, worktreeDir, gitCommonDir, logger); adminDir != "" {
 		return adminDir
 	}
 	if gitCommonDir == "" || worktreeDir == "" {
 		return ""
 	}
-	target := filepath.Clean(worktreeDir)
-	if resolved, err := filepath.EvalSymlinks(target); err == nil {
-		target = filepath.Clean(resolved)
-	}
-	worktreesRoot := filepath.Join(gitCommonDir, "worktrees")
+	target := runnerSetupCanonicalPath(worktreeDir)
+	worktreesRoot := runnerSetupCanonicalPath(filepath.Join(gitCommonDir, "worktrees"))
 	root, err := os.OpenRoot(worktreesRoot)
 	if err != nil {
 		return ""
@@ -683,26 +706,15 @@ func runnerSetupFindWorktreeAdminDir(ctx context.Context, worktreeDir, gitCommon
 		if !entry.IsDir() {
 			continue
 		}
-		raw, err := root.ReadFile(filepath.Join(entry.Name(), "gitdir"))
-		if err != nil {
-			continue
-		}
-		adminDir := filepath.Join(worktreesRoot, entry.Name())
-		recorded := filepath.Dir(strings.TrimSpace(string(raw)))
-		if resolved, err := filepath.EvalSymlinks(recorded); err == nil {
-			recorded = filepath.Clean(resolved)
-		} else {
-			recorded = filepath.Clean(recorded)
-		}
-		if recorded == target {
-			return adminDir
+		if runnerSetupAdminMatchesWorktree(root, worktreesRoot, entry.Name(), target) {
+			return filepath.Join(worktreesRoot, entry.Name())
 		}
 	}
 	return ""
 }
 
-func runnerSetupWorktreeAdminDir(ctx context.Context, worktreeDir, gitCommonDir string) string {
-	if gitCommonDir == "" {
+func runnerSetupWorktreeAdminDir(ctx context.Context, worktreeDir, gitCommonDir string, logger *slog.Logger) string {
+	if gitCommonDir == "" || worktreeDir == "" {
 		return ""
 	}
 	output, err := runRunnerSetupGitOutput(ctx, worktreeDir, "rev-parse", "--path-format=absolute", "--git-dir")
@@ -713,14 +725,22 @@ func runnerSetupWorktreeAdminDir(ctx context.Context, worktreeDir, gitCommonDir 
 	if adminDir == "" {
 		return ""
 	}
-	if resolved, err := filepath.EvalSymlinks(adminDir); err == nil {
-		adminDir = filepath.Clean(resolved)
-	} else {
-		adminDir = filepath.Clean(adminDir)
-	}
-	worktreesRoot := filepath.Join(gitCommonDir, "worktrees")
+	adminDir = runnerSetupCanonicalPath(adminDir)
+	worktreesRoot := runnerSetupCanonicalPath(filepath.Join(gitCommonDir, "worktrees"))
 	rel, err := filepath.Rel(worktreesRoot, adminDir)
 	if err != nil || rel == "." || rel == ".." || !filepath.IsLocal(rel) || strings.ContainsRune(rel, filepath.Separator) {
+		return ""
+	}
+	root, err := os.OpenRoot(worktreesRoot)
+	if err != nil {
+		return ""
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil && logger != nil {
+			logger.Warn("close runner project setup worktrees root failed", "error", closeErr)
+		}
+	}()
+	if !runnerSetupAdminMatchesWorktree(root, worktreesRoot, rel, runnerSetupCanonicalPath(worktreeDir)) {
 		return ""
 	}
 	return adminDir

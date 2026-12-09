@@ -148,7 +148,7 @@ func sameProblem(a, b Problem) bool {
 var problemSecrets = []*regexp.Regexp{
 	regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`),
 	regexp.MustCompile(`(?i)(?:authorization|cookie|set-cookie)\s*:[^\r\n]*`),
-	regexp.MustCompile(`(?i)["']?(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*)["']?\s*[:=]\s*(?:"(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|[^\s,;}]+)`),
+	regexp.MustCompile(`(?i)["']?(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*)["']?\s*[:=]\s*(?:"(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|[^\s]+)`),
 	regexp.MustCompile(`(?i)--[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*\s+(?:"(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|[^\s]+)`),
 	regexp.MustCompile(`(?i)bearer\s+[^\s"']+`),
 	regexp.MustCompile(`https?://[^\s/@]+:[^\s/@]+@`),
