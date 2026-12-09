@@ -13,7 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/hubserver/changefiles"
 	"github.com/digitaldrywood/detent/internal/hubserver/changelanding"
-	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversations/contenthttp"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -115,7 +115,7 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 			}
 		}
 		if request.Outcome != "" {
-			if _, err := changefiles.ValidateRecordContent(ctx, r, scope, []changefiles.ContentField{{Name: "outcome", Value: request.Outcome}}, nil, "artifacts", false, conversations.CloudContentAttachmentReferences); err != nil {
+			if _, err := changefiles.ValidateRecordContent(ctx, r, scope, []changefiles.ContentField{{Name: "outcome", Value: request.Outcome}}, nil, "artifacts", false, contenthttp.CloudContentAttachmentReferences); err != nil {
 				return err
 			}
 		}
@@ -250,7 +250,7 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 				return err
 			}
 			if request.Outcome != "" {
-				if err := changefiles.BindRecordContent(ctx, w, scope, string(change.WorkItemID), []changefiles.ContentField{{Name: "outcome", Value: request.Outcome}}, nil, "artifacts", conversations.CloudContentAttachmentReferences); err != nil {
+				if err := changefiles.BindRecordContent(ctx, w, scope, string(change.WorkItemID), []changefiles.ContentField{{Name: "outcome", Value: request.Outcome}}, nil, "artifacts", contenthttp.CloudContentAttachmentReferences); err != nil {
 					return err
 				}
 			}
