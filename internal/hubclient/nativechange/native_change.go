@@ -125,7 +125,7 @@ func (e *nativeExecution) settle(ctx context.Context, outcome string, finish int
 				if err := e.publishVersion(ctx, diff, change); err != nil {
 					return err
 				}
-				if change.VersionID != version.ID {
+				if change.VersionID != version.ID || version.AttemptID == e.data.AttemptID {
 					e.finalizationSource, e.finalizationAttempt = nil, ""
 				}
 				e.settled = true

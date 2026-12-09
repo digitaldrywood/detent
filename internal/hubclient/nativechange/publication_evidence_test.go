@@ -125,6 +125,13 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 					if err := e.Start(ctx, tracker.NativeExecutionIdentity{Role: tc.role, Backend: "codex", Model: "test"}); err != nil {
 						t.Fatal(err)
 					}
+					recovered, err := e.RecoverChangeSource(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if recovered.Version.ID != originalVersion {
+						t.Fatalf("recovered version = %q, want %q", recovered.Version.ID, originalVersion)
+					}
 					emptyDiffSource := func(context.Context) (tracker.AttemptDiffRequest, bool) {
 						return tracker.AttemptDiffRequest{BaseSHA: head, HeadSHA: head, Files: []tracker.AttemptDiffFile{}, CommitBound: true}, true
 					}
@@ -143,9 +150,11 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 			}
 
 			var published tracker.PublishChangeVersion
+			publishPosts := 0
 			transport := fixtureClient(h.native.Transport()).requests.Load()
 			fixtureClient(h.native.Transport()).requests.Store(executionRoundTrip(func(r *http.Request) (*http.Response, error) {
 				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/versions") {
+					publishPosts++
 					body, err := r.GetBody()
 					if err != nil {
 						return nil, err
@@ -162,10 +171,27 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 			if tc.existing {
 				status = "status: blocked\nreason_code: host_publication_pending"
 			}
-			if err := e.PrepareFinish(ctx, "succeeded", rationale+"\n\n```detent-status\nschema: 1\n"+status+"\nblockers: []\nhuman_action: null\n```", nil); err != nil {
+			completionMessage := rationale + "\n\n```detent-status\nschema: 1\n" + status + "\nblockers: []\nhuman_action: null\n```"
+			if tc.cleanContinuation {
+				h.failChanges.dropVersions.Store(true)
+				if err := e.PrepareFinish(ctx, "succeeded", completionMessage, nil); err != nil {
+					t.Fatal(err)
+				}
+				first := e.NativeChange()
+				if first == nil || first.VersionID != "" || first.Error == "" || e.settled {
+					t.Fatalf("first PrepareFinish did not record lost publish acknowledgment: change=%+v settled=%v", first, e.settled)
+				}
+				if e.recoveredSource == nil || e.recoveredSource.VersionID != originalVersion {
+					t.Fatalf("recoveredSource after dropped publish response = %+v, want prior version %q", e.recoveredSource, originalVersion)
+				}
+			}
+			if err := e.PrepareFinish(ctx, "succeeded", completionMessage, nil); err != nil {
 				t.Fatal(err)
 			}
 			fixtureClient(h.native.Transport()).requests.Store(transport)
+			if publishPosts != 1 {
+				t.Fatalf("version publish POST count = %d, want 1", publishPosts)
+			}
 			change := e.NativeChange()
 			if change == nil || change.VersionID == "" || change.VersionError != "" {
 				t.Fatalf("completion did not publish: %+v", change)
@@ -176,6 +202,9 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 			detail, err := h.admin.Change(ctx, item, change.ChangeID)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.cleanContinuation && len(detail.Versions) != 2 {
+				t.Fatalf("clean continuation created %d versions, want 2", len(detail.Versions))
 			}
 			var version tracker.ChangeVersion
 			for _, candidate := range detail.Versions {
@@ -309,6 +338,31 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 						var apiErr *api.APIError
 						if !errors.As(err, &apiErr) || apiErr.Status != refusal.status {
 							t.Fatalf("publication refusal = %v, want HTTP %d", err, refusal.status)
+						}
+					})
+				}
+				if tc.cleanContinuation {
+					t.Run("unrelated replacement version rejected", func(t *testing.T) {
+						replacement := tracker.PublishChangeVersion{
+							Mutation:          nativeMutationKey(),
+							ExpectedVersionID: version.ID,
+							SourceBundle:      published.SourceBundle,
+							ChangeVersionInput: tracker.ChangeVersionInput{
+								BaseSHA:      published.BaseSHA,
+								HeadSHA:      published.HeadSHA,
+								MergeBaseSHA: published.MergeBaseSHA,
+								Repository:   published.Repository,
+								Code:         published.Code,
+								Artifacts:    []tracker.ChangeArtifact{},
+								PolicyID:     published.PolicyID,
+								Source:       published.Source,
+							},
+						}
+						if _, err := h.admin.PublishChangeVersion(t.Context(), item, change.ChangeID, replacement); err != nil {
+							t.Fatalf("operator replacement publish failed: %v", err)
+						}
+						if _, _, err := e.publishChangeVersion(t.Context(), change.ChangeID, finalDiff); err == nil || !strings.Contains(err.Error(), "differs from the recovered source") {
+							t.Fatalf("unrelated replacement version error = %v, want recovered-source mismatch", err)
 						}
 					})
 				}
