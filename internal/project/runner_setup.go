@@ -28,19 +28,73 @@ import (
 
 const (
 	runnerSetupOutputLimit    = 1500
+	runnerSetupPEMTailLimit   = 256
 	runnerSetupCleanupTimeout = 15 * time.Second
 	runnerSetupMaxSymlinkHops = 40
 )
 
 var (
 	runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
+	runnerSetupPEMDelimiter   = regexp.MustCompile(`-----(BEGIN|END) [A-Z ]*PRIVATE KEY-----`)
+	runnerSetupPEMEnd         = regexp.MustCompile(`-----END [A-Z ]*PRIVATE KEY-----`)
 	runnerSetupSourceLock     = workspace.AcquireSourceOperation
 )
+
+type runnerSetupPEMState struct {
+	inPrivateKey bool
+	tail         [runnerSetupPEMTailLimit]byte
+	tailLen      int
+}
+
+func (s *runnerSetupPEMState) advance(chunk []byte) {
+	if len(chunk) == 0 {
+		return
+	}
+	if s.tailLen > 0 {
+		prefixLen := min(len(chunk), runnerSetupPEMTailLimit)
+		var joined [2 * runnerSetupPEMTailLimit]byte
+		copy(joined[:s.tailLen], s.tail[:s.tailLen])
+		copy(joined[s.tailLen:s.tailLen+prefixLen], chunk[:prefixLen])
+		total := s.tailLen + prefixLen
+		consumed := 0
+		for _, loc := range runnerSetupPEMDelimiter.FindAllSubmatchIndex(joined[:total], -1) {
+			if loc[0] < s.tailLen && loc[1] > s.tailLen {
+				s.inPrivateKey = string(joined[loc[2]:loc[3]]) == "BEGIN"
+				consumed = loc[1] - s.tailLen
+			}
+		}
+		if consumed > 0 {
+			chunk = chunk[consumed:]
+			s.tailLen = 0
+		}
+	}
+	lastEnd := 0
+	for _, loc := range runnerSetupPEMDelimiter.FindAllSubmatchIndex(chunk, -1) {
+		s.inPrivateKey = string(chunk[loc[2]:loc[3]]) == "BEGIN"
+		lastEnd = loc[1]
+	}
+	if lastEnd > 0 {
+		s.tailLen = 0
+		chunk = chunk[lastEnd:]
+	}
+	if len(chunk) >= runnerSetupPEMTailLimit {
+		copy(s.tail[:], chunk[len(chunk)-runnerSetupPEMTailLimit:])
+		s.tailLen = runnerSetupPEMTailLimit
+		return
+	}
+	if overflow := s.tailLen + len(chunk) - runnerSetupPEMTailLimit; overflow > 0 {
+		copy(s.tail[:], s.tail[overflow:s.tailLen])
+		s.tailLen -= overflow
+	}
+	copy(s.tail[s.tailLen:], chunk)
+	s.tailLen += len(chunk)
+}
 
 type runnerSetupOutput struct {
 	mu        sync.Mutex
 	data      []byte
 	truncated bool
+	pem       runnerSetupPEMState
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
@@ -55,11 +109,14 @@ func (b *runnerSetupOutput) append(p []byte) {
 		return
 	}
 	if len(p) > runnerSetupOutputLimit {
+		b.pem.advance(b.data)
+		b.pem.advance(p[:len(p)-runnerSetupOutputLimit])
 		b.data = append(b.data[:0], p[len(p)-runnerSetupOutputLimit:]...)
 		b.truncated = true
 		return
 	}
 	if overflow := len(b.data) + len(p) - runnerSetupOutputLimit; overflow > 0 {
+		b.pem.advance(b.data[:overflow])
 		copy(b.data, b.data[overflow:])
 		b.data = b.data[:len(b.data)-overflow]
 		b.truncated = true
@@ -78,13 +135,21 @@ func (b *runnerSetupOutput) String() string {
 	}
 	raw := b.data
 	if b.truncated {
+		pem := b.pem
 		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
+			pem.advance(raw[:idx+1])
 			raw = raw[idx+1:]
 		} else {
 			raw = nil
 		}
 		if len(raw) == 0 {
 			return "[output truncated]"
+		}
+		if pem.inPrivateKey {
+			if loc := runnerSetupPEMEnd.FindIndex(raw); loc != nil {
+				return "[output truncated]\n[redacted]" + string(raw[loc[1]:])
+			}
+			return "[output truncated]\n[redacted]"
 		}
 		return "[output truncated]\n" + string(raw)
 	}
@@ -319,7 +384,26 @@ func runnerSetupGitToplevel(ctx context.Context, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(output)), nil
+	toplevel := strings.TrimSpace(string(output))
+	if toplevel == "" {
+		return "", nil
+	}
+	resolvedDir := filepath.Clean(dir)
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		resolvedDir = filepath.Clean(resolved)
+	}
+	resolvedTop := filepath.Clean(toplevel)
+	if resolved, err := filepath.EvalSymlinks(toplevel); err == nil {
+		resolvedTop = filepath.Clean(resolved)
+	}
+	if resolvedDir != resolvedTop {
+		if rel, err := filepath.Rel(resolvedTop, resolvedDir); err == nil && rel != "." && filepath.IsLocal(rel) {
+			if err := runRunnerSetupGit(ctx, resolvedTop, "check-ignore", "-q", "--", rel); err == nil {
+				return "", nil
+			}
+		}
+	}
+	return toplevel, nil
 }
 
 type runnerSetupTreeEntry struct {
@@ -507,16 +591,29 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 	}
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
 		workflowDir := filepath.Dir(workflowPath)
-		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) || runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) {
 			return workflowDir, nil
 		}
-		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && runnerSetupPathExists(filepath.Join(toplevel, script)) {
+		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" {
 			return toplevel, nil
+		}
+		if workdir != "" {
+			if toplevel, err := runnerSetupGitToplevel(ctx, workdir); err == nil && toplevel != "" {
+				return toplevel, nil
+			}
+		}
+		if runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+			return workflowDir, nil
 		}
 		if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, script)) {
 			return workdir, nil
 		}
 		return workflowDir, nil
+	}
+	if workdir != "" {
+		if toplevel, err := runnerSetupGitToplevel(ctx, workdir); err == nil && toplevel != "" {
+			return toplevel, nil
+		}
 	}
 	return workdir, nil
 }
