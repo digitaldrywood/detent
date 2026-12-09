@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/labstack/echo/v4"
 
@@ -34,6 +35,8 @@ func diffUploadRequest(r *http.Request) bool {
 	return r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/attempts/") && strings.HasSuffix(r.URL.Path, "/diff")
 }
 
+const diffBodyConcurrency = 16
+
 func (s *Service) storeDiffBody(ctx context.Context, organization, project string, ref diffbody.Reference, patch string) error {
 	if s.attachments == nil {
 		return errors.New("diff object storage unavailable")
@@ -45,6 +48,9 @@ func (s *Service) storeDiffBody(ctx context.Context, organization, project strin
 		return errors.New("diff body integrity mismatch")
 	}
 	putErr := s.attachments.Put(ctx, ref.Key, strings.NewReader(patch), ref.Bytes, "text/plain; charset=utf-8", ref.SHA256)
+	if putErr == nil {
+		return nil
+	}
 	stored, err := s.readDiffBody(ctx, organization, project, ref)
 	if err != nil {
 		return errors.Join(putErr, err)
@@ -53,6 +59,48 @@ func (s *Service) storeDiffBody(ctx context.Context, organization, project strin
 		return errors.New("stored diff body integrity mismatch")
 	}
 	return nil
+}
+
+func runDiffBodyBatch(ctx context.Context, count int, fn func(context.Context, int) error) error {
+	if count == 0 {
+		return nil
+	}
+	batchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, min(count, diffBodyConcurrency))
+	var (
+		wg       sync.WaitGroup
+		firstErr error
+		errOnce  sync.Once
+	)
+loop:
+	for i := range count {
+		select {
+		case <-batchCtx.Done():
+			break loop
+		case sem <- struct{}{}:
+		}
+		if batchCtx.Err() != nil {
+			<-sem
+			break loop
+		}
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := fn(batchCtx, idx); err != nil {
+				errOnce.Do(func() {
+					firstErr = err
+					cancel()
+				})
+			}
+		}(i)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 func (s *Service) readDiffBody(ctx context.Context, organization, project string, ref diffbody.Reference) (string, error) {
@@ -136,13 +184,14 @@ func (s *Service) uploadAttemptDiff(c echo.Context, organization Organization, c
 	}
 	unlock := s.attachmentLocks.lock(organization.ID, false)
 	defer unlock()
-	for i, file := range files {
-		if file.PatchBody == nil {
-			continue
+	project := diffProject(c.Request().URL.Path)
+	if err := runDiffBodyBatch(c.Request().Context(), len(files), func(ctx context.Context, i int) error {
+		if files[i].PatchBody == nil {
+			return nil
 		}
-		if err := s.storeDiffBody(c.Request().Context(), organization.ID, diffProject(c.Request().URL.Path), *file.PatchBody, patches[i]); err != nil {
-			return nil, http.StatusBadGateway, nil, err
-		}
+		return s.storeDiffBody(ctx, organization.ID, project, *files[i].PatchBody, patches[i])
+	}); err != nil {
+		return nil, http.StatusBadGateway, nil, err
 	}
 	return body, 0, nil, nil
 }
@@ -151,10 +200,10 @@ func (s *Service) hydrateAttemptDiff(ctx context.Context, organization, project 
 	if diff == nil {
 		return nil
 	}
-	for i := range diff.Files {
+	return runDiffBodyBatch(ctx, len(diff.Files), func(ctx context.Context, i int) error {
 		file := &diff.Files[i]
 		if file.PatchBody == nil {
-			continue
+			return nil
 		}
 		patch, err := s.readDiffBody(ctx, organization, project, *file.PatchBody)
 		if err != nil {
@@ -162,8 +211,8 @@ func (s *Service) hydrateAttemptDiff(ctx context.Context, organization, project 
 		}
 		file.Patch = patch
 		file.PatchBody = nil
-	}
-	return nil
+		return nil
+	})
 }
 
 func replaceDiffResponse(response *http.Response, raw []byte) {
