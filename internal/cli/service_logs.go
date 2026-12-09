@@ -356,7 +356,7 @@ func (log *serviceLog) rotateActiveInRoot(
 				return true, 0, 0, false, fmt.Errorf("log backup %s has multiple links", maxName)
 			}
 			evictInfo := log.probedSlotInfo(log.rotateGapIndex)
-			if evictInfo == nil || !os.SameFile(info, evictInfo) {
+			if !sameBackupSlotInfo(info, evictInfo) {
 				return false, 0, 0, false, log.close()
 			}
 			if err := dirRoot.Remove(maxName); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -405,7 +405,7 @@ func (log *serviceLog) rotateActiveInRoot(
 				return true, shiftedMin, shiftedMax, removedMax, fmt.Errorf("log backup %s has multiple links", fromName)
 			}
 			expected := log.probedSlotInfo(fromIndex)
-			if expected == nil || !os.SameFile(info, expected) {
+			if !sameBackupSlotInfo(info, expected) {
 				return false, shiftedMin, shiftedMax, removedMax, log.close()
 			}
 			if err := moveFileNoReplaceInRoot(dirRoot, fromName, toName); err != nil {
@@ -915,6 +915,10 @@ func createSnapshotInRoot(dirRoot *os.Root, base string) (string, *os.File, os.F
 	return "", nil, nil, errors.New("create service log snapshot: exhausted unique names")
 }
 
+func sameBackupSlotInfo(info, expected os.FileInfo) bool {
+	return expected != nil && os.SameFile(info, expected) && info.Size() == expected.Size() && info.ModTime().Equal(expected.ModTime())
+}
+
 func sameProbedSlotsInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base string, startIndex int, slots []os.FileInfo) bool {
 	if !sameOwnedLogDir(dir, dirInfo) {
 		return false
@@ -922,7 +926,7 @@ func sameProbedSlotsInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, ba
 	for i, expected := range slots {
 		name := rotatedLogPath(base, startIndex+i)
 		info, err := dirRoot.Lstat(name)
-		if err != nil || !service.SingleLinkInRoot(dirRoot, name, info) || !os.SameFile(info, expected) {
+		if err != nil || !service.SingleLinkInRoot(dirRoot, name, info) || !sameBackupSlotInfo(info, expected) {
 			return false
 		}
 	}

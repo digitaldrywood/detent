@@ -52,6 +52,7 @@ func runnerCapacityOwner(selected globalconfig.Config, runtimeConfig func() glob
 				return report
 			}
 			applied := false
+			immutable := false
 			err := globalconfig.Mutate(selected.Path, func(cfg *globalconfig.Config, revision string) bool {
 				report = runnerCapacityConfiguration(selected, runtimeConfig(), *cfg, revision, enrolled)
 				if report == nil || report.LocalLimit == request.Capacity && report.ClientLimit == request.Capacity {
@@ -64,12 +65,16 @@ func runnerCapacityOwner(selected globalconfig.Config, runtimeConfig func() glob
 				if ctx.Err() != nil {
 					return false
 				}
+				if info, statErr := os.Stat(selected.Path); statErr == nil && info.Mode().Perm()&0o222 == 0 {
+					immutable = true
+					return false
+				}
 				cfg.Global.MaxConcurrentAgents = request.Capacity
 				cfg.Client.Capacity = request.Capacity
 				applied = true
 				return true
 			}, globalconfig.WithProjectPathLiterals())
-			if err != nil {
+			if err != nil || immutable {
 				report.Manageable = false
 				report.Constraint = "The selected configuration could not be written; check the enrolled runner configuration permissions."
 				return report

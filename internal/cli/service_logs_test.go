@@ -499,6 +499,7 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 			}
 
 			renamed := filepath.Join(dir, "renamed.log")
+			replacedDir := t.TempDir()
 			foreign := filepath.Join(t.TempDir(), "foreign.txt")
 			if err := os.WriteFile(foreign, []byte("untouched"), 0o600); err != nil {
 				t.Fatal(err)
@@ -549,7 +550,7 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 						slot = rotatedLogPath(path, 1)
 					}
 					if scenario != "backup 2 created" {
-						if err := os.Remove(slot); err != nil {
+						if err := os.Rename(slot, filepath.Join(replacedDir, filepath.Base(slot))); err != nil {
 							return written, err
 						}
 					}

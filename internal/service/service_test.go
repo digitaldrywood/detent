@@ -482,11 +482,12 @@ func TestWriteDefinitionRejectsNonRegularServiceLogs(t *testing.T) {
 			t.Parallel()
 			newManager := func(home, configPath string, runCommand CommandRunner) Manager {
 				cfg := normalizeConfig(Config{
-					Name:       "detent.runner",
-					HomeDir:    home,
-					BinaryPath: "/usr/local/bin/detent",
-					ConfigPath: configPath,
-					RunCommand: runCommand,
+					Name:            "detent.runner",
+					HomeDir:         home,
+					BinaryPath:      "/usr/local/bin/detent",
+					ConfigPath:      configPath,
+					UserSystemdPath: filepath.Join(home, ".config", "systemd", "user", SystemdUnit("detent.runner")),
+					RunCommand:      runCommand,
 				})
 				if managerName == ManagerLaunchd {
 					return newLaunchdManager(cfg)
