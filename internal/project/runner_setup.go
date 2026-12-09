@@ -27,19 +27,24 @@ import (
 )
 
 const (
-	runnerSetupOutputLimit    = 1500
-	runnerSetupCleanupTimeout = 15 * time.Second
-	runnerSetupMaxSymlinkHops = 40
+	runnerSetupOutputLimit      = 1500
+	runnerSetupPEMMarkerOverlap = 96
+	runnerSetupCleanupTimeout   = 15 * time.Second
+	runnerSetupMaxSymlinkHops   = 40
 )
 
 var (
 	runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
+	runnerSetupPEMBegin       = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
+	runnerSetupPEMEnd         = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupSourceLock     = workspace.AcquireSourceOperation
 )
 
 type runnerSetupOutput struct {
 	mu        sync.Mutex
 	data      []byte
+	pending   []byte
+	inPEM     bool
 	truncated bool
 }
 
@@ -51,6 +56,70 @@ func (b *runnerSetupOutput) Write(p []byte) (int, error) {
 func (b *runnerSetupOutput) append(p []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	for len(p) > 0 {
+		chunk := p
+		if len(chunk) > runnerSetupOutputLimit {
+			chunk = p[:runnerSetupOutputLimit]
+		}
+		if idx := bytes.IndexByte(chunk, '\n'); idx >= 0 {
+			b.pending = append(b.pending, chunk[:idx+1]...)
+			b.processLine(b.pending)
+			b.pending = b.pending[:0]
+			p = p[idx+1:]
+			continue
+		}
+		b.pending = append(b.pending, chunk...)
+		p = p[len(chunk):]
+		if len(b.pending) > runnerSetupOutputLimit {
+			b.flushOversizedPending()
+		}
+	}
+}
+
+func (b *runnerSetupOutput) consumePEMMarkers(buf []byte) []byte {
+	for len(buf) > 0 {
+		if b.inPEM {
+			loc := runnerSetupPEMEnd.FindIndex(buf)
+			if loc == nil {
+				return buf
+			}
+			b.inPEM = false
+			buf = buf[loc[1]:]
+			continue
+		}
+		loc := runnerSetupPEMBegin.FindIndex(buf)
+		if loc == nil {
+			return buf
+		}
+		b.appendRing(buf[:loc[0]])
+		b.appendRing([]byte("[redacted]"))
+		b.inPEM = true
+		buf = buf[loc[1]:]
+	}
+	return nil
+}
+
+func (b *runnerSetupOutput) processLine(line []byte) {
+	rem := b.consumePEMMarkers(line)
+	if !b.inPEM && len(rem) > 0 {
+		b.appendRing(rem)
+	}
+}
+
+func (b *runnerSetupOutput) flushOversizedPending() {
+	rem := b.consumePEMMarkers(b.pending)
+	if len(rem) <= runnerSetupOutputLimit {
+		b.pending = append(b.pending[:0], rem...)
+		return
+	}
+	flush := len(rem) - runnerSetupPEMMarkerOverlap
+	if !b.inPEM {
+		b.appendRing(rem[:flush])
+	}
+	b.pending = append(b.pending[:0], rem[flush:]...)
+}
+
+func (b *runnerSetupOutput) appendRing(p []byte) {
 	if len(p) == 0 {
 		return
 	}
@@ -69,15 +138,25 @@ func (b *runnerSetupOutput) append(p []byte) {
 
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if len(b.data) == 0 {
-		if b.truncated {
+	snap := runnerSetupOutput{
+		data:      append([]byte(nil), b.data...),
+		pending:   append([]byte(nil), b.pending...),
+		inPEM:     b.inPEM,
+		truncated: b.truncated,
+	}
+	b.mu.Unlock()
+	if len(snap.pending) > 0 {
+		snap.processLine(snap.pending)
+		snap.pending = nil
+	}
+	if len(snap.data) == 0 {
+		if snap.truncated {
 			return "[output truncated]"
 		}
 		return ""
 	}
-	raw := b.data
-	if b.truncated {
+	raw := snap.data
+	if snap.truncated {
 		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
 			raw = raw[idx+1:]
 		} else {
@@ -507,11 +586,14 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 	}
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
 		workflowDir := filepath.Dir(workflowPath)
-		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) || runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) {
 			return workflowDir, nil
 		}
-		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && runnerSetupPathExists(filepath.Join(toplevel, script)) {
+		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" {
 			return toplevel, nil
+		}
+		if runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+			return workflowDir, nil
 		}
 		if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, script)) {
 			return workdir, nil
