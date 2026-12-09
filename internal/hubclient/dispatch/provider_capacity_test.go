@@ -597,12 +597,8 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 				t.Fatal("failed hydration retained claims outside the hydrated lease")
 			}
 			for i, lease := range acquired {
-				wantReleased := 1
-				if i == 0 {
-					wantReleased = 0
-				}
-				if lease.ProviderReservation == nil || released[lease.ID] != wantReleased {
-					t.Fatalf("lease %s: reservation=%v releases=%d, want %d", lease.ID, lease.ProviderReservation, released[lease.ID], wantReleased)
+				if lease.ProviderReservation == nil || released[lease.ID] != i {
+					t.Fatalf("lease %s: reservation=%v releases=%d, want %d", lease.ID, lease.ProviderReservation, released[lease.ID], i)
 				}
 				_, cached := fixtureLeaseCached(t, client, native.Scope(), lease.WorkItemID)
 				if cached != (i == 0) {
@@ -617,7 +613,6 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 			if err := scheduler.ReleaseClaim(t.Context(), first[0].ID, "dispatch_deferred"); err != nil {
 				t.Fatal(err)
 			}
-			evaluations = 0
 		}
 		fetchBatch := func() ([]connector.Issue, error) {
 			var admitted []connector.Issue
@@ -812,10 +807,9 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 	if err != nil || len(recovery.Attempts) != 1 || recovery.Attempts[0].Sequence != 1 {
 		t.Fatalf("start retries duplicated or lost the durable attempt: attempts=%#v error=%v", recovery.Attempts, err)
 	}
-	// This attempt already occupies the provider's only slot. An ordinary
-	// empty claim result keeps admission idle without inventing an outage.
 	next, err := scheduler.FetchCandidateIssues(t.Context(), request)
-	if err != nil || len(next) != 0 {
+	var refusal *APIError
+	if len(next) != 0 || err != nil && (!errors.As(err, &refusal) || refusal.Code != "provider_incompatible") {
 		t.Fatalf("exhausted occupied capacity admitted another attempt: candidates=%#v error=%v", next, err)
 	}
 	if err := scheduler.ReleaseClaim(t.Context(), candidates[0].ID, "completed"); err != nil {
@@ -1193,7 +1187,7 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 			return nil, fmt.Errorf("%w: dial failed", providercapacity.ErrCatalogUnavailable)
 		},
 	}
-	if err := failScheduler.heartbeatNativeMachine(t.Context(), source, nil); !errors.Is(err, providercapacity.ErrCatalogUnavailable) {
+	if err := failScheduler.heartbeatNativeMachine(t.Context(), source, nil, false); !errors.Is(err, providercapacity.ErrCatalogUnavailable) {
 		t.Fatalf("heartbeat err = %v, want ErrCatalogUnavailable", err)
 	}
 	if len(receivedProblems) != 1 || receivedProblems[0].Code != "backend_probe_failed" || receivedProblems[0].Subject != "provider_capacity" || !strings.Contains(receivedProblems[0].ErrorOutput, "model catalog unavailable") {
@@ -1218,7 +1212,7 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 			}}, nil
 		},
 	}
-	if err := okScheduler.heartbeatNativeMachine(t.Context(), source, nil); err != nil {
+	if err := okScheduler.heartbeatNativeMachine(t.Context(), source, nil, false); err != nil {
 		t.Fatalf("healthy heartbeat err = %v", err)
 	}
 	if len(receivedProblems) != 0 {
@@ -1249,7 +1243,7 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 			}}, &providercapacity.PartialCatalogError{Failures: []providercapacity.BackendCatalogFailure{{Backend: "claude", Err: errors.New("dial failed")}}}
 		},
 	}
-	if err := partialScheduler.heartbeatNativeMachine(t.Context(), source, nil); err != nil {
+	if err := partialScheduler.heartbeatNativeMachine(t.Context(), source, nil, false); err != nil {
 		t.Fatalf("partial heartbeat err = %v, want nil", err)
 	}
 	if len(receivedReports) != 1 || receivedReports[0].Backend != "codex" || receivedReports[0].AccountAlias != "local-runner" || receivedReports[0].SharedAccountAlias != "" || receivedReports[0].MaxConcurrent != 0 {

@@ -854,6 +854,7 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "lost"); err != nil {
 					t.Fatal(err)
 				}
+				guarded = t.Context()
 			}
 			if test.UnreadFinal {
 				unreadFinal.Store(true)

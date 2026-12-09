@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -31,7 +32,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspacesession"
 )
 
-func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(context.Context, globalconfig.Config, string, ...hubSchedulingOptions) (orchestrator.SchedulingSource, error)) error {
+func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(context.Context, globalconfig.Config, string, ...hubSchedulingOptions) (orchestrator.SchedulingSource, error)) (result error) {
 	startedAt := time.Now().UTC()
 	if ctx == nil {
 		ctx = context.Background()
@@ -41,10 +42,8 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 	defer usage.Wait()
 	defer cancel()
 	logger := slog.Default()
-	gate, err := buildGlobalDispatchPools(cfg.Global)
-	if err != nil {
-		return err
-	}
+	var gate *scheduler.PoolRegistry
+	var err error
 	logLevel := runtimeLogLevelForReload(cfg)
 	selected := remoterunner.NewConfigOwner(cfg.Global, func(next globalconfig.Config) error { return applyGlobalRuntimeConfig(gate, logLevel, next) })
 	var manager *project.Manager
@@ -55,6 +54,40 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 			logger.Warn("close released scratch scans", "error", err)
 		}
 	}()
+	lifecycle := cfg.lifecycle
+	if lifecycle == nil && cfg.Global.Client.IdentityFile != "" {
+		lifecycle, err = remoterunner.StartLifecycle(ctx, cfg.Global.Client, cfg.Build, cfg.Version)
+		if err != nil {
+			return err
+		}
+	}
+	ready := false
+	defer func() {
+		if lifecycle == nil {
+			return
+		}
+		if !ready {
+			lifecycle.ReportStartupFailure(ctx)
+			return
+		}
+		reportCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer done()
+		reason := "signal"
+		if cfg.Shutdown != nil && cfg.Shutdown.updateRestart.Load() {
+			reason = "update"
+		} else if cfg.Shutdown != nil && cfg.Shutdown.forceRequested.Load() {
+			reason = "operator_stop"
+		} else if cfg.Shutdown != nil && cfg.Shutdown.shutdownRequested.Load() {
+			reason = "drain_complete"
+		}
+		if err := lifecycle.Shutdown(reportCtx, reason); err != nil {
+			logger.Warn("report runner shutdown", "error", err)
+		}
+	}()
+	gate, err = buildGlobalDispatchPools(cfg.Global)
+	if err != nil {
+		return err
+	}
 	workspaceSupport := cfg.remoteWorkspaceSupport
 	if workspaceSupport == nil {
 		workspaceSupport = workspacerunner.DefaultSupport
@@ -76,6 +109,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 	}
 	scheduling, err = newScheduling(ctx, cfg.Global, cfg.Version, hubSchedulingOptions{
 		hubProcessReceipts:    true,
+		lifecycle:             lifecycle,
 		workspaceSupport:      func() workspacerunner.Support { return support },
 		workspaceCapabilities: workspaceCapabilities,
 		applyProjectConfiguration: func(ctx context.Context, id string, desired runnerauth.ProjectConfiguration) runnerauth.ProjectConfiguration {
@@ -146,8 +180,18 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 	if err != nil {
 		return fmt.Errorf("configure runner worker artifacts: %w", err)
 	}
+	if lifecycle != nil {
+		update.SetLifecycleReporter(lifecycle.ReportTransition)
+	}
 	if err := update.PrepareWorkers(ctx); err != nil {
 		return fmt.Errorf("prepare runner worker artifacts: %w", err)
+	}
+	if owner, ok := scheduling.(interface {
+		SetUpdateOwner(func(context.Context, *runnerauth.UpdateRequest) *runnerauth.UpdateObservation, bool)
+	}); ok {
+		owner.SetUpdateOwner(func(ctx context.Context, request *runnerauth.UpdateRequest) *runnerauth.UpdateObservation {
+			return update.EnrolledUpdate(ctx, update.RunningBuild(), request)
+		}, lifecycle != nil)
 	}
 	projectEvents := hub.New[project.Event](hub.WithBuffer(16))
 	provider := project.Dependencies{
@@ -206,6 +250,12 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 	if err := startRunnerProjects(ctx, manager, scheduling); err != nil {
 		return err
 	}
+	if lifecycle != nil {
+		if err := lifecycle.Report(ctx, runnerauth.LifecycleReady, "", ""); err != nil {
+			return err
+		}
+	}
+	ready = true
 	credentialWatchDone := codexprofile.StartBackendCredentialWatchers(ctx, manager.Registry(), projectEvents, logger)
 	defer func() {
 		cancel()

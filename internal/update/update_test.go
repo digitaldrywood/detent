@@ -522,6 +522,7 @@ func TestServiceAppliesHubPinnedReleaseWithMinisignSignature(t *testing.T) {
 		current         string
 		version         string
 		follow          bool
+		exact           bool
 		brew            bool
 		explicit        bool
 		fromRelease     bool
@@ -531,8 +532,15 @@ func TestServiceAppliesHubPinnedReleaseWithMinisignSignature(t *testing.T) {
 		failureReason   string
 		urgent          bool
 		busyRepair      bool
+		activate        string
 	}{
 		{name: "selected release", current: "1.2.3"},
+		{name: "Hub-selected exact release below latest", current: "1.2.3", exact: true},
+		{name: "Hub holds an older signed release", current: "1.2.5", exact: true},
+		{name: "authorized after drain", current: "1.2.3", exact: true, activate: "authorize"},
+		{name: "target withdrawn during drain", current: "1.2.3", exact: true, activate: "withdraw during drain"},
+		{name: "target withdrawn during preflight", current: "1.2.3", exact: true, activate: "withdraw during preflight"},
+
 		{name: "same version CLI repair", current: "1.2.4"},
 		{name: "same version Hub repair", current: "1.2.4", follow: true},
 		{name: "same version busy Hub repair resumes when idle", current: "1.2.4", follow: true, busyRepair: true},
@@ -646,7 +654,7 @@ func TestServiceAppliesHubPinnedReleaseWithMinisignSignature(t *testing.T) {
 				switch r.URL.Path {
 				case "/releases":
 					releases := []Release{release}
-					if test.follow && !test.busyRepair {
+					if (test.follow || test.exact) && !test.busyRepair {
 						releases = append(releases, Release{TagName: "v9.0.0"})
 					}
 					if err := json.NewEncoder(w).Encode(releases); err != nil {
@@ -674,6 +682,7 @@ func TestServiceAppliesHubPinnedReleaseWithMinisignSignature(t *testing.T) {
 				return recorder.Result(), nil
 			})}
 
+			candidateProbes := 0
 			service := NewService(Config{
 				CurrentVersion: test.current,
 				HomeDir:        legacyHome,
@@ -686,12 +695,15 @@ func TestServiceAppliesHubPinnedReleaseWithMinisignSignature(t *testing.T) {
 					HTTPClient: httpClient,
 				}),
 				Env: installEnv,
-				BinaryVerifier: func(context.Context, string) (string, error) {
+				BinaryVerifier: func(_ context.Context, path string) (string, error) {
+					if path != binary {
+						candidateProbes++
+					}
 					return "version: v" + version + "\ncommit: " + testUpdatedCommit + "\n", nil
 				},
 			})
 
-			if !test.follow {
+			if !test.follow && !test.exact {
 				if checked, err := service.Check(t.Context()); err != nil {
 					t.Fatal(err)
 				} else if test.current == version && (!checked.RepairAvailable || checked.UpdateAvailable || checked.VerifiedRelease) {
@@ -701,7 +713,7 @@ func TestServiceAppliesHubPinnedReleaseWithMinisignSignature(t *testing.T) {
 			if test.brew {
 				service.cfg.EvalSymlinks = func(string) (string, error) { return "/opt/homebrew/Cellar/detent/1.2.3/bin/detent", nil }
 			}
-			if !test.follow && !test.explicit {
+			if !test.follow && !test.exact && !test.explicit {
 				stale, staleErr := service.Apply(t.Context(), ApplyOptions{AssumeYes: true, ExpectedVersion: "1.2.5"})
 				if !errors.Is(staleErr, ErrRefused) || stale.Action != ActionRefused {
 					t.Fatalf("changed selected release = %+v, %v", stale, staleErr)
@@ -711,7 +723,8 @@ func TestServiceAppliesHubPinnedReleaseWithMinisignSignature(t *testing.T) {
 			applyOptions := ApplyOptions{
 				AssumeYes:         true,
 				FollowHub:         test.follow,
-				FromRelease:       test.follow,
+				ExactRelease:      test.exact,
+				FromRelease:       test.follow || test.exact,
 				ExpectedVersion:   version,
 				RecoveryStatePath: recoveryStatePath,
 				Preflight: func(_ context.Context, path string) error {
@@ -725,6 +738,61 @@ func TestServiceAppliesHubPinnedReleaseWithMinisignSignature(t *testing.T) {
 					}
 					return nil
 				},
+			}
+			if test.activate != "" {
+				now := time.Now().UTC()
+				running := runnerauth.BuildEvidence{Version: test.current, Commit: testPreviousCommit, Source: "release", SHA256: strings.Repeat("a", 64), OS: "linux", Architecture: "amd64", ObservedAt: now}
+				drained, reserved, withdrawn := false, false, false
+				authorizations, restarts := 0, 0
+				scheduler, err := NewScheduler(SchedulerConfig{
+					CheckInterval: time.Hour, Updater: service, RunningBuild: running, ApplyOptions: applyOptions,
+					ReserveDrain: func(context.Context) (func(), error) {
+						withdrawn = test.activate == "withdraw during drain"
+						drained, reserved = true, true
+						return func() { reserved = false }, nil
+					},
+					RequestRestart: func(string) bool {
+						restarts++
+						return true
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				scheduler.SetLifecycleReporter(func(_ context.Context, state runnerauth.LifecycleState, _, target, requestID string) error {
+					if state != runnerauth.LifecycleUpdating {
+						return nil
+					}
+					authorizations++
+					installed, err := os.ReadFile(binary)
+					if !drained || !reserved || candidateProbes != authorizations-1 || (preflightPath != "") != (authorizations == 2) || err != nil || string(installed) != "old" || target != version || requestID != "signed-update" {
+						t.Fatalf("activation ran out of order: drained=%t reserved=%t candidate=%q installed=%q error=%v request=%q target=%q", drained, reserved, preflightPath, installed, err, requestID, target)
+					}
+					if withdrawn || test.activate == "withdraw during preflight" && preflightPath != "" {
+						withdrawn = true
+						return ErrRefused
+					}
+					return nil
+				})
+				initial := scheduler.EnrolledUpdate(t.Context(), running, nil)
+				result := scheduler.EnrolledUpdate(t.Context(), running, &runnerauth.UpdateRequest{
+					ID: "signed-update", Service: "detent", Version: version, Release: true, FromRelease: true,
+					ExpectedBuildRevision: initial.Revision, RequestedAt: now,
+				})
+				wantBinary, wantStatus, wantRestarts := "updated", "restart_requested", 1
+				wantAuthorizations, wantProbes := 2, 1
+				if test.activate != "authorize" {
+					wantBinary, wantStatus, wantRestarts = "old", "refused", 0
+				}
+				if test.activate == "withdraw during drain" {
+					wantAuthorizations, wantProbes = 1, 0
+				}
+				installed, err := os.ReadFile(binary)
+				if err != nil || string(installed) != wantBinary || restarts != wantRestarts || authorizations != wantAuthorizations || candidateProbes != wantProbes ||
+					result == nil || result.Receipt == nil || result.Receipt.Status != wantStatus || reserved == withdrawn {
+					t.Fatalf("installed=%q error=%v restarts=%d authorizations=%d receipt=%+v reserved=%t", installed, err, restarts, authorizations, result, reserved)
+				}
+				return
 			}
 			if test.failureStage != "" {
 				now := time.Now().UTC()
