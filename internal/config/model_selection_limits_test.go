@@ -815,6 +815,34 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 	if !decodedPlainV2.AppliesToBackendKind(AgentBackendAntigravity) || len(decodedPlainV2.Sources) != 0 {
 		t.Fatalf("plain v2 stored policy should have no restriction or sources: %+v", decodedPlainV2.Sources)
 	}
+	perStageV2Raw, err := MarshalStoredModelSelection(ModelSelection{
+		Enabled: new(true),
+		Stages: map[string]ModelSelectionStage{
+			"code":   {Model: new("claude-sonnet-4-6"), Effort: new("medium")},
+			"rework": {Model: new("gpt-6.1-sol"), Effort: new("high")},
+		},
+		Sources: map[string]string{
+			StageAllowedBackendsKey("rework"): "codex, invalid_backend",
+			StageAllowedBackendsKey("bogus"):  "codex",
+			"authority":                       "cloud",
+		},
+	})
+	if err != nil {
+		t.Fatalf("MarshalStoredModelSelection(perStageV2) error = %v", err)
+	}
+	decodedPerStageV2, err := UnmarshalStoredModelSelection(perStageV2Raw)
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection(perStageV2) error = %v", err)
+	}
+	if !decodedPerStageV2.AppliesToStageBackendKind("code", AgentBackendClaudeCode) {
+		t.Fatalf("edited code stage should apply to claude_code: %+v", decodedPerStageV2.Sources)
+	}
+	if !decodedPerStageV2.AppliesToStageBackendKind("rework", AgentBackendCodex) || decodedPerStageV2.AppliesToStageBackendKind("rework", AgentBackendClaudeCode) {
+		t.Fatalf("untouched rework stage should stay codex-only: %+v", decodedPerStageV2.Sources)
+	}
+	if _, hasBogus := decodedPerStageV2.Sources[StageAllowedBackendsKey("bogus")]; hasBogus {
+		t.Fatalf("invalid stage allowed_backends key must be stripped: %+v", decodedPerStageV2.Sources)
+	}
 
 	// Current format_version rejects unknown versions, legacy fields, and trailing JSON data.
 	for _, bad := range []string{

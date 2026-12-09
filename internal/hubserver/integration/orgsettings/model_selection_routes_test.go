@@ -935,6 +935,67 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		if claudeSel.Model != "" || claudeSel.Effort != "" {
 			t.Fatalf("revision-zero Code on Claude Code = %q/%q, want empty model and effort", claudeSel.Model, claudeSel.Effort)
 		}
+
+		// First organization save at revision zero: leave Code on Default backend, select a Claude model and effort, and save.
+		orgModelPath := hubfixture.OrganizationBase(defaultHub.Primary) + "/model-selection"
+		var orgCurrent projectsettings.ModelSelection
+		orgGetRes := defaultHub.Request(t, defaultOwner, http.MethodGet, orgModelPath, nil)
+		hubfixture.RequireStatus(t, orgGetRes, http.StatusOK)
+		hubfixture.Decode(t, orgGetRes, &orgCurrent)
+
+		draft := orgCurrent.Effective
+		draft.Stages = maps.Clone(orgCurrent.Effective.Stages)
+		draft.Stages["code"] = config.ModelSelectionStage{Model: new("claude-sonnet-4-6"), Effort: new("medium")}
+		orgPutRes := defaultHub.Request(t, defaultOwner, http.MethodPut, orgModelPath, orgsettings.ModelRequest{
+			Mutation:         tracker.Mutation{IdempotencyKey: "rev0-edit-code-claude"},
+			ExpectedRevision: orgCurrent.Revision,
+			Selection:        &draft,
+		})
+		hubfixture.RequireStatus(t, orgPutRes, http.StatusOK)
+
+		var afterDelivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		afterRes := defaultHub.Request(t, defaultOwner, http.MethodGet, defaultHub.Base, nil)
+		hubfixture.RequireStatus(t, afterRes, http.StatusOK)
+		hubfixture.Decode(t, afterRes, &afterDelivered)
+
+		afterResolved := loadRunnerWorkflow(t, afterDelivered.ModelSelection)
+		codexBackend := config.AgentBackend{ID: "codex-main", Kind: config.AgentBackendCodex}
+		claudeBackend := config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode}
+		editedClaudeSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        afterResolved.Config,
+			BackendConfig: claudeBackend,
+		})
+		if editedClaudeSel.Err != nil {
+			t.Fatalf("after rev0 save agentselect.Resolve(code, claude_code) error = %v", editedClaudeSel.Err)
+		}
+		if editedClaudeSel.Model != "claude-sonnet-4-6" || editedClaudeSel.Effort != "medium" {
+			t.Fatalf("after rev0 save Code on Claude Code = %q/%q, want claude-sonnet-4-6/medium", editedClaudeSel.Model, editedClaudeSel.Effort)
+		}
+		untouchedCodexSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "rework",
+			Config:        afterResolved.Config,
+			BackendConfig: codexBackend,
+		})
+		if untouchedCodexSel.Err != nil {
+			t.Fatalf("after rev0 save agentselect.Resolve(rework, codex) error = %v", untouchedCodexSel.Err)
+		}
+		if untouchedCodexSel.Model != "gpt-6.1-sol" || untouchedCodexSel.Effort != "high" {
+			t.Fatalf("after rev0 save untouched Rework on Codex = %q/%q, want gpt-6.1-sol/high", untouchedCodexSel.Model, untouchedCodexSel.Effort)
+		}
+		untouchedClaudeSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "rework",
+			Config:        afterResolved.Config,
+			BackendConfig: claudeBackend,
+		})
+		if untouchedClaudeSel.Err != nil {
+			t.Fatalf("after rev0 save agentselect.Resolve(rework, claude_code) error = %v", untouchedClaudeSel.Err)
+		}
+		if untouchedClaudeSel.Model != "" || untouchedClaudeSel.Effort != "" {
+			t.Fatalf("after rev0 save untouched Rework on Claude Code = %q/%q, want empty model and effort", untouchedClaudeSel.Model, untouchedClaudeSel.Effort)
+		}
 	})
 
 	t.Run("saved legacy review stage with explicit level and inherited backend retains level model on codex", func(t *testing.T) {
