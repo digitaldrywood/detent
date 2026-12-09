@@ -143,7 +143,7 @@ jobs:
           name: release-hub-binary
           path: ${{ runner.temp }}/detent
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
 
       - uses: actions/upload-artifact@v7
         with:
@@ -152,7 +152,7 @@ jobs:
             tmp/detent_release_provenance.json
             tmp/prebuilt
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
 
   release:
     name: GoReleaser

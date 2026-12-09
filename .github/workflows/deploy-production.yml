@@ -91,4 +91,4 @@ jobs:
           name: release-production-evidence
           path: ${{ runner.temp }}/release-production*
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 1
