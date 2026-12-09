@@ -153,6 +153,9 @@ func newTestScheduler(client *Client, config SchedulerConfig) (*Scheduler, error
 	if config.Machine.BackendIsolation == nil {
 		config.Machine.BackendIsolation = isolation.Report{"codex": {isolation.Sandbox, isolation.NativeTrusted}}
 	}
+	if config.LeaseHold == nil {
+		config.LeaseHold = func(context.Context) (func(), error) { return func() {}, nil }
+	}
 	clock := config.Now
 	if clock == nil {
 		clock = time.Now
