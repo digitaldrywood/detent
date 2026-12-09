@@ -545,10 +545,13 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 		if err != nil {
 			return err
 		}
-		if u.ManifestRevision > ref.Revision {
-			if u.State != "uploading" {
-				return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d (receipt revision %d): %w", u.ArtifactID, u.ManifestRevision, ref.Revision, artifact.ErrConflict)
-			}
+		if (u.State == "complete" || u.State == "interrupted") && ref.State != u.State {
+			return fmt.Errorf("reconcile log artifact %s: unacknowledged state %q (receipt state %q): %w", u.ArtifactID, u.State, ref.State, artifact.ErrConflict)
+		}
+		if u.ManifestRevision > ref.Revision && u.State != "uploading" {
+			return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d (receipt revision %d): %w", u.ArtifactID, u.ManifestRevision, ref.Revision, artifact.ErrConflict)
+		}
+		if !finalized || u.ManifestRevision > ref.Revision {
 			objects, err := a.client.Objects(ctx, u.ArtifactID)
 			if err != nil {
 				return fmt.Errorf("read log artifact objects %s: %w", u.ArtifactID, err)
@@ -557,12 +560,17 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 			if err != nil {
 				return err
 			}
-			replayable, err := localUnacknowledgedLogReplayable(spoolDir, segOffset, u.ArtifactID, objects, totalBytes)
-			if err != nil {
-				return err
+			if len(objects) < ref.Objects || (len(objects) == ref.Objects && totalBytes != ref.Bytes) {
+				return fmt.Errorf("reconcile log artifact %s: verified objects (%d, %d) != receipt (%d, %d): %w", u.ArtifactID, len(objects), totalBytes, ref.Objects, ref.Bytes, artifact.ErrConflict)
 			}
-			if !replayable {
-				return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d (receipt revision %d): %w", u.ArtifactID, u.ManifestRevision, ref.Revision, artifact.ErrConflict)
+			if u.ManifestRevision > ref.Revision || len(objects) > ref.Objects || totalBytes > ref.Bytes {
+				replayable, err := localUnacknowledgedLogReplayable(spoolDir, segOffset, u.ArtifactID, objects, totalBytes)
+				if err != nil {
+					return err
+				}
+				if !replayable {
+					return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d objects %d (receipt revision %d objects %d): %w", u.ArtifactID, u.ManifestRevision, len(objects), ref.Revision, ref.Objects, artifact.ErrConflict)
+				}
 			}
 		}
 		prefixMatch := localLogPrefixAbsent
@@ -611,33 +619,38 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 		}
 		return nil
 	}
-	if u.ManifestRevision > 0 {
-		if u.State != "uploading" {
-			return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
-		}
+	if u.State != "uploading" && u.State != "" {
+		return fmt.Errorf("reconcile log artifact %s: unacknowledged state %q: %w", u.ArtifactID, u.State, artifact.ErrConflict)
+	}
+	objects, err := a.client.Objects(ctx, u.ArtifactID)
+	if err != nil {
+		return fmt.Errorf("read log artifact objects %s: %w", u.ArtifactID, err)
+	}
+	totalBytes, err := validateVerifiedObjects(u.ArtifactID, objects)
+	if err != nil {
+		return err
+	}
+	if u.ManifestRevision > 0 || len(objects) > 0 {
 		segOffset, _, err := readLogSegmentOffset(spoolDir)
 		if err != nil {
 			return err
 		}
 		if segOffset.Pending || segOffset.Sequence != 0 || segOffset.Bytes != 0 {
-			return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
-		}
-		objects, err := a.client.Objects(ctx, u.ArtifactID)
-		if err != nil {
-			return fmt.Errorf("read log artifact objects %s: %w", u.ArtifactID, err)
-		}
-		totalBytes, err := validateVerifiedObjects(u.ArtifactID, objects)
-		if err != nil {
-			return err
+			return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d objects %d: %w", u.ArtifactID, u.ManifestRevision, len(objects), artifact.ErrConflict)
 		}
 		replayable, err := localUnacknowledgedLogReplayable(spoolDir, segOffset, u.ArtifactID, objects, totalBytes)
 		if err != nil {
 			return err
 		}
 		if !replayable {
-			return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
+			return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d objects %d: %w", u.ArtifactID, u.ManifestRevision, len(objects), artifact.ErrConflict)
 		}
 		a.log = u
+		return nil
+	}
+	a.log = u
+	if err := clearPendingLogSegmentOffset(spoolDir); err != nil {
+		return err
 	}
 	return nil
 }
@@ -732,7 +745,7 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 			a.diffSequence = ref.Objects
 			a.diffBytes = ref.Bytes
 			a.diffCapture = diffCapture
-			if u.State != "complete" && ref.Objects > 0 {
+			if u.State != "complete" {
 				objects, err := a.client.Objects(ctx, u.ArtifactID)
 				if err != nil {
 					return err
@@ -1029,7 +1042,7 @@ func (a *nativeArtifacts) flush(ctx context.Context, native *api.NativeClient, f
 		if !artifact.ValidID(u.ArtifactID, "artifact") || !uploadMatchesReservation(u, a.reservation) {
 			return fmt.Errorf("verify log artifact reservation: %w", artifact.ErrIntegrity)
 		}
-		if (u.ManifestRevision > 0 || a.restored) && a.sequence == 0 {
+		if (u.ManifestRevision > 0 || u.RetainedBytes > 0 || a.restored || u.State != "uploading" && u.State != "") && a.sequence == 0 {
 			var ref artifact.Reference
 			var hasRef bool
 			if native != nil {
@@ -1038,15 +1051,8 @@ func (a *nativeArtifacts) flush(ctx context.Context, native *api.NativeClient, f
 					return err
 				}
 			}
-			if hasRef || u.ManifestRevision > 0 {
-				if err := a.reconcileLogUploadLocked(ctx, native, u, ref, hasRef, a.directory); err != nil {
-					return err
-				}
-			} else {
-				a.log = u
-				if err := clearPendingLogSegmentOffset(a.directory); err != nil {
-					return err
-				}
+			if err := a.reconcileLogUploadLocked(ctx, native, u, ref, hasRef, a.directory); err != nil {
+				return err
 			}
 		} else {
 			a.log = u
