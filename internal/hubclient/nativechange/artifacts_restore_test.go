@@ -1368,6 +1368,7 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 		interruptSecondPartSeal     bool
 		finalizeDiffOnly            bool
 		finalizeAll                 bool
+		clearReplacementService     bool
 		wantErr                     error
 		wantSettled                 bool
 		wantLogState                string
@@ -1389,6 +1390,15 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			interruptSecondPartSeal:     true,
 			finalizeDiffOnly:            true,
 			wantErr:                     artifact.ErrConflict,
+			wantSettled:                 false,
+		},
+		{
+			name:                        "late receipt published after restore with unset artifact service prevents settlement on PrepareFinish",
+			publishLogPart0:             false,
+			publishLogPart0AfterRestore: true,
+			interruptSecondPartSeal:     true,
+			clearReplacementService:     true,
+			wantErr:                     artifact.ErrMissing,
 			wantSettled:                 false,
 		},
 		{
@@ -1542,7 +1552,11 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			fixtureArtifactConfiguration(t, replacement, tracked.serviceID, 4<<20)
+			if tc.clearReplacementService {
+				fixtureArtifactConfiguration(t, replacement, "", 0)
+			} else {
+				fixtureArtifactConfiguration(t, replacement, tracked.serviceID, 4<<20)
+			}
 			if _, err := replacement.RestoreCompletion(ctx, orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, claimed, savedCompletion); err != nil {
 				t.Fatalf("RestoreCompletion failed: %v", err)
 			}
