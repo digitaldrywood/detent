@@ -10,7 +10,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversations/contenthttp"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
@@ -45,7 +45,7 @@ func implementationEvidenceIDs(scope hubscope.NativeScope, request tracker.Publi
 	if role != "code" && role != "rework" {
 		return implementationEvidenceRequest{}, hubapi.NativePublicInvalid("Implementation content requires a code or rework attempt")
 	}
-	refs, err := conversations.CloudContentAttachmentReferences(request.Outcome, scope)
+	refs, err := contenthttp.CloudContentAttachmentReferences(request.Outcome, scope)
 	if err != nil {
 		var refusal *attachment.VisualReferenceError
 		if errors.As(err, &refusal) {

@@ -667,8 +667,9 @@ func TestProviderUsagePoller(t *testing.T) {
 				models: cachedProviderModels(usage),
 			}, usage)
 			mixedReports, mixedErr := mixedSource()
-			if mixedErr != nil || len(mixedReports) != 1 || mixedReports[0].Backend != "claude" {
-				t.Fatalf("mixed backends while codex catalog pending = (%+v, %v), want only claude report", mixedReports, mixedErr)
+			var mixedPartial *providercapacity.PartialCatalogError
+			if !errors.As(mixedErr, &mixedPartial) || !errors.Is(mixedErr, providercapacity.ErrCatalogUnavailable) || len(mixedPartial.Failures) != 1 || mixedPartial.Failures[0].Backend != "codex" || len(mixedReports) != 1 || mixedReports[0].Backend != "claude" {
+				t.Fatalf("mixed backends while codex catalog pending = (%+v, %v), want claude report with codex PartialCatalogError", mixedReports, mixedErr)
 			}
 
 			// Release the first probe (ListModels fails transiently, ReadCapacity succeeds at 18%):
@@ -1000,8 +1001,9 @@ func TestProviderUsagePoller(t *testing.T) {
 				models: cachedProviderModels(usage2),
 			}, usage2)
 			reports2, err := source2()
-			if err != nil || len(reports2) != 1 {
-				t.Fatalf("with one oversized backend and one healthy peer, source() = (%+v, %v), want 1 healthy peer report", reports2, err)
+			var partial2 *providercapacity.PartialCatalogError
+			if !errors.As(err, &partial2) || !errors.Is(err, providercapacity.ErrCatalogUnavailable) || len(partial2.Failures) != 1 || partial2.Failures[0].Backend != "codex" || len(reports2) != 1 {
+				t.Fatalf("with one oversized backend and one healthy peer, source() = (%+v, %v), want 1 healthy peer report with codex PartialCatalogError", reports2, err)
 			}
 			claudeReport := findReportByBackend(t, reports2, "claude")
 			if claudeReport.Availability != "available" || !slices.Contains(claudeReport.Models, "claude-valid") {
@@ -1063,8 +1065,9 @@ func TestProviderUsagePoller(t *testing.T) {
 			synctest.Wait()
 
 			peerReports, err := source3()
-			if err != nil || len(peerReports) != 1 || peerReports[0].Backend != "claude" {
-				t.Fatalf("after codex sign-out with healthy peer, source3() = (%+v, %v), want only claude", peerReports, err)
+			var partial3 *providercapacity.PartialCatalogError
+			if !errors.As(err, &partial3) || !errors.Is(err, providercapacity.ErrCatalogUnavailable) || len(partial3.Failures) != 1 || partial3.Failures[0].Backend != "codex" || len(peerReports) != 1 || peerReports[0].Backend != "claude" {
+				t.Fatalf("after codex sign-out with healthy peer, source3() = (%+v, %v), want claude with codex PartialCatalogError", peerReports, err)
 			}
 
 			soleCfg := globalconfig.Config{

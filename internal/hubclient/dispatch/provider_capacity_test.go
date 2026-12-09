@@ -1213,7 +1213,7 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 			return nil, fmt.Errorf("%w: dial failed", providercapacity.ErrCatalogUnavailable)
 		},
 	}
-	if err := failScheduler.heartbeatNativeMachine(t.Context(), source, nil); !errors.Is(err, providercapacity.ErrCatalogUnavailable) {
+	if err := failScheduler.heartbeatNativeMachine(t.Context(), source, nil, true); !errors.Is(err, providercapacity.ErrCatalogUnavailable) {
 		t.Fatalf("heartbeat err = %v, want ErrCatalogUnavailable", err)
 	}
 	if len(receivedProblems) != 1 || receivedProblems[0].Code != "backend_probe_failed" || receivedProblems[0].Subject != "provider_capacity" || !strings.Contains(receivedProblems[0].ErrorOutput, "model catalog unavailable") {
@@ -1238,7 +1238,7 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 			}}, nil
 		},
 	}
-	if err := okScheduler.heartbeatNativeMachine(t.Context(), source, nil); err != nil {
+	if err := okScheduler.heartbeatNativeMachine(t.Context(), source, nil, true); err != nil {
 		t.Fatalf("healthy heartbeat err = %v", err)
 	}
 	if len(receivedProblems) != 0 {
@@ -1269,7 +1269,7 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 			}}, &providercapacity.PartialCatalogError{Failures: []providercapacity.BackendCatalogFailure{{Backend: "claude", Err: errors.New("dial failed")}}}
 		},
 	}
-	if err := partialScheduler.heartbeatNativeMachine(t.Context(), source, nil); err != nil {
+	if err := partialScheduler.heartbeatNativeMachine(t.Context(), source, nil, true); err != nil {
 		t.Fatalf("partial heartbeat err = %v, want nil", err)
 	}
 	if len(receivedReports) != 1 || receivedReports[0].Backend != "codex" || receivedReports[0].AccountAlias != "local-runner" || receivedReports[0].SharedAccountAlias != "" || receivedReports[0].MaxConcurrent != 0 {
