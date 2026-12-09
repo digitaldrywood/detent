@@ -159,7 +159,7 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 					}
 					next := runnerauth.LifecycleReport{ProcessID: "next-process", Sequence: 2, State: runnerauth.LifecycleStarting, Version: "1.2.4", BuildRevision: "next-revision"}
 					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], next), http.StatusConflict)
-					for sequence := int64(3); sequence <= 66; sequence++ {
+					for sequence := int64(7); sequence <= 70; sequence++ {
 						stale.Sequence = sequence
 						requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], stale), http.StatusConflict)
 					}
@@ -265,19 +265,26 @@ func TestPostgresRunnerLifecycleHistoryIsBounded(t *testing.T) {
 			report.State = runnerauth.LifecycleReady
 			post(report, http.StatusNoContent)
 		}
+		sameHistory := func(a, b []runnerstore.LifecycleTransition) bool {
+			return slices.EqualFunc(a, b, func(left, right runnerstore.LifecycleTransition) bool {
+				return left.LifecycleReport == right.LifecycleReport && left.LastTransitionAt.Equal(right.LastTransitionAt) && left.Refusal == right.Refusal && left.RolloutRequestID == right.RolloutRequestID
+			})
+		}
 		beforeReplay, beforeHistory := read(64)
 		post(delayedReplay, http.StatusConflict)
-		if current, afterHistory := read(64); current.LifecycleReport != beforeReplay.LifecycleReport || !current.LastTransitionAt.Equal(beforeReplay.LastTransitionAt) ||
-			!slices.EqualFunc(afterHistory, beforeHistory, func(a, b runnerstore.LifecycleTransition) bool {
-				return a.LifecycleReport == b.LifecycleReport && a.LastTransitionAt.Equal(b.LastTransitionAt) && a.Refusal == b.Refusal && a.RolloutRequestID == b.RolloutRequestID
-			}) {
+		if current, afterHistory := read(64); current.LifecycleReport != beforeReplay.LifecycleReport || !current.LastTransitionAt.Equal(beforeReplay.LastTransitionAt) || !sameHistory(afterHistory, beforeHistory) {
 			t.Fatalf("evicted accepted replay changed owner or history: current=%+v want=%+v history=%+v", current, beforeReplay, afterHistory)
 		}
 		report.ProcessID, report.Sequence, report.State = "new-process", 1, runnerauth.LifecycleStarting
 		startLifecycle(t, f, index, report)
+		beforeReplacementReplay, beforeReplacementHistory := read(64)
+		post(delayedReplay, http.StatusConflict)
+		if current, afterHistory := read(64); current.LifecycleReport != beforeReplacementReplay.LifecycleReport || !current.LastTransitionAt.Equal(beforeReplacementReplay.LastTransitionAt) || !sameHistory(afterHistory, beforeReplacementHistory) {
+			t.Fatalf("evicted accepted replay after replacement changed owner or history: current=%+v want=%+v history=%+v", current, beforeReplacementReplay, afterHistory)
+		}
 		post(first, http.StatusConflict)
-		if current, _ := read(64); current.LifecycleReport != report {
-			t.Fatalf("evicted start receipt changed the current process: %+v", current)
+		if current, afterHistory := read(64); current.LifecycleReport != beforeReplacementReplay.LifecycleReport || !current.LastTransitionAt.Equal(beforeReplacementReplay.LastTransitionAt) || !sameHistory(afterHistory, beforeReplacementHistory) {
+			t.Fatalf("evicted start receipt changed the current process or history: current=%+v want=%+v history=%+v", current, beforeReplacementReplay, afterHistory)
 		}
 		earlierRefusal := runnerauth.LifecycleReport{ProcessID: "new-process", Sequence: 2, State: runnerauth.LifecycleStarting, Version: "1.2.3", BuildRevision: "revision"}
 		post(earlierRefusal, http.StatusConflict)
