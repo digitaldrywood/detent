@@ -461,11 +461,14 @@ func (a *nativeArtifacts) latestLogReceiptLocked(ctx context.Context, native *ap
 	var latest artifact.Reference
 	found := false
 	for _, ref := range refs {
-		if ref.Scope != a.reservation.Scope || ref.Kind != "log" || ref.ArtifactID != artifactID {
+		if ref.Scope != a.reservation.Scope || ref.Kind != "log" {
 			continue
 		}
 		if ref.ServiceID != a.reservation.ServiceID {
 			return artifact.Reference{}, false, fmt.Errorf("reconcile artifact %s: receipt service %s does not match configured service %s: %w", ref.ArtifactID, ref.ServiceID, a.reservation.ServiceID, artifact.ErrConflict)
+		}
+		if ref.ArtifactID != artifactID {
+			return artifact.Reference{}, false, fmt.Errorf("reconcile log artifact %s: reservation does not match acknowledged receipt %s: %w", artifactID, ref.ArtifactID, artifact.ErrConflict)
 		}
 		if !found || ref.Revision > latest.Revision {
 			latest = ref
@@ -473,6 +476,49 @@ func (a *nativeArtifacts) latestLogReceiptLocked(ctx context.Context, native *ap
 		}
 	}
 	return latest, found, nil
+}
+
+func localUnacknowledgedLogReplayable(spoolDir string) (replayable bool, resultErr error) {
+	if spoolDir == "" {
+		return false, nil
+	}
+	segOffset, _, err := readLogSegmentOffset(spoolDir)
+	if err != nil {
+		return false, err
+	}
+	if segOffset.Pending || segOffset.Sequence != 0 || segOffset.Bytes != 0 {
+		return false, nil
+	}
+	part0, err := os.ReadFile(filepath.Join(spoolDir, "part-0"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if len(part0) == 0 {
+		return false, nil
+	}
+	logFile, err := os.Open(filepath.Join(spoolDir, "log"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, logFile.Close()) }()
+	info, err := logFile.Stat()
+	if err != nil {
+		return false, err
+	}
+	if info.Size() < int64(len(part0)) {
+		return false, nil
+	}
+	prefix := make([]byte, len(part0))
+	if _, err := logFile.ReadAt(prefix, 0); err != nil {
+		return false, err
+	}
+	return bytes.Equal(prefix, part0), nil
 }
 
 func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *api.NativeClient, u artifact.Upload, ref artifact.Reference, hasRef bool, spoolDir string) error {
@@ -534,13 +580,15 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 		return nil
 	}
 	if u.ManifestRevision > 0 {
-		if spoolDir == "" {
+		if u.State != "uploading" {
 			return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
 		}
-		if _, statErr := os.Stat(filepath.Join(spoolDir, "part-0")); errors.Is(statErr, os.ErrNotExist) {
+		replayable, err := localUnacknowledgedLogReplayable(spoolDir)
+		if err != nil {
+			return err
+		}
+		if !replayable {
 			return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
-		} else if statErr != nil {
-			return statErr
 		}
 		a.log = u
 	}
@@ -580,7 +628,13 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 		if !artifact.ValidID(u.ArtifactID, "artifact") || !uploadMatchesReservation(u, a.reservation) {
 			return fmt.Errorf("verify log artifact reservation: %w", artifact.ErrIntegrity)
 		}
+		if a.log.ArtifactID != "" && u.ArtifactID != a.log.ArtifactID {
+			return fmt.Errorf("reconcile log artifact %s: reservation does not match existing upload %s: %w", u.ArtifactID, a.log.ArtifactID, artifact.ErrConflict)
+		}
 		ref, ok := logRefs[u.ArtifactID]
+		if len(logRefs) > 0 && (!ok || len(logRefs) > 1) {
+			return fmt.Errorf("reconcile log artifact %s: reservation does not match acknowledged receipt: %w", u.ArtifactID, artifact.ErrConflict)
+		}
 		if err := a.reconcileLogUploadLocked(ctx, native, u, ref, ok, spoolDir); err != nil {
 			return err
 		}
@@ -595,7 +649,13 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 		if !artifact.ValidID(u.ArtifactID, "artifact") || !uploadMatchesReservation(u, r) {
 			return fmt.Errorf("verify diff artifact reservation: %w", artifact.ErrIntegrity)
 		}
+		if a.diff.ArtifactID != "" && u.ArtifactID != a.diff.ArtifactID {
+			return fmt.Errorf("reconcile diff artifact %s: reservation does not match existing upload %s: %w", u.ArtifactID, a.diff.ArtifactID, artifact.ErrConflict)
+		}
 		if ref, ok := diffRefs[u.ArtifactID]; ok {
+			if len(diffRefs) > 1 {
+				return fmt.Errorf("reconcile diff artifact %s: multiple acknowledged receipts exist: %w", u.ArtifactID, artifact.ErrConflict)
+			}
 			if ref.Availability != "available" || ref.Objects < 0 || ref.Bytes < 0 || ref.Kind != "diff" {
 				return fmt.Errorf("verify diff artifact receipt: %w", artifact.ErrIntegrity)
 			}
@@ -639,6 +699,8 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 				}
 				a.diffObjects = objects
 			}
+		} else if len(diffRefs) > 0 {
+			return fmt.Errorf("reconcile diff artifact %s: reservation does not match acknowledged receipt: %w", u.ArtifactID, artifact.ErrConflict)
 		} else if u.ManifestRevision > 0 {
 			return fmt.Errorf("reconcile diff artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
 		}
@@ -671,8 +733,14 @@ func (a *nativeArtifacts) reconcileSealedDiffLocked(ctx context.Context, native 
 	var latest artifact.Reference
 	found := false
 	for _, ref := range refs {
-		if ref.Scope != a.reservation.Scope || ref.ServiceID != a.reservation.ServiceID || ref.Kind != "diff" || ref.ArtifactID != u.ArtifactID {
+		if ref.Scope != a.reservation.Scope || ref.Kind != "diff" {
 			continue
+		}
+		if ref.ServiceID != a.reservation.ServiceID {
+			return artifact.Upload{}, fmt.Errorf("reconcile artifact %s: receipt service %s does not match configured service %s: %w", ref.ArtifactID, ref.ServiceID, a.reservation.ServiceID, artifact.ErrConflict)
+		}
+		if ref.ArtifactID != u.ArtifactID {
+			return artifact.Upload{}, fmt.Errorf("reconcile diff artifact %s: reservation does not match acknowledged receipt %s: %w", u.ArtifactID, ref.ArtifactID, artifact.ErrConflict)
 		}
 		if !found || ref.Revision > latest.Revision {
 			latest = ref
@@ -914,7 +982,7 @@ func (a *nativeArtifacts) flush(ctx context.Context, native *api.NativeClient, f
 		if !artifact.ValidID(u.ArtifactID, "artifact") || !uploadMatchesReservation(u, a.reservation) {
 			return fmt.Errorf("verify log artifact reservation: %w", artifact.ErrIntegrity)
 		}
-		if u.ManifestRevision > 0 && a.sequence == 0 {
+		if (u.ManifestRevision > 0 || a.restored) && a.sequence == 0 {
 			var ref artifact.Reference
 			var hasRef bool
 			if native != nil {
@@ -923,8 +991,15 @@ func (a *nativeArtifacts) flush(ctx context.Context, native *api.NativeClient, f
 					return err
 				}
 			}
-			if err := a.reconcileLogUploadLocked(ctx, native, u, ref, hasRef, a.directory); err != nil {
-				return err
+			if hasRef || u.ManifestRevision > 0 {
+				if err := a.reconcileLogUploadLocked(ctx, native, u, ref, hasRef, a.directory); err != nil {
+					return err
+				}
+			} else {
+				a.log = u
+				if err := clearPendingLogSegmentOffset(a.directory); err != nil {
+					return err
+				}
 			}
 		} else {
 			a.log = u
@@ -1159,6 +1234,25 @@ func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, d
 					return err
 				}
 				u = reconciled
+			} else if a.restored && native != nil {
+				refs, err := native.Artifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID))
+				if err != nil {
+					return fmt.Errorf("read artifact receipts: %w", err)
+				}
+				for _, ref := range refs {
+					if ref.Scope != a.reservation.Scope || ref.Kind != "diff" {
+						continue
+					}
+					if ref.ServiceID != a.reservation.ServiceID {
+						return fmt.Errorf("reconcile artifact %s: receipt service %s does not match configured service %s: %w", ref.ArtifactID, ref.ServiceID, a.reservation.ServiceID, artifact.ErrConflict)
+					}
+					if ref.ArtifactID != u.ArtifactID {
+						return fmt.Errorf("reconcile diff artifact %s: reservation does not match acknowledged receipt %s: %w", u.ArtifactID, ref.ArtifactID, artifact.ErrConflict)
+					}
+					if ref.Revision > 0 {
+						return fmt.Errorf("reconcile diff artifact %s: acknowledged revision %d missing on artifact service: %w", u.ArtifactID, ref.Revision, artifact.ErrConflict)
+					}
+				}
 			}
 			a.diff = u
 		}
