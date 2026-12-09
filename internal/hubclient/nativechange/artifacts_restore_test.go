@@ -188,19 +188,27 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 	t.Parallel()
 
 	type scenario struct {
-		name               string
-		publishAfterPart0  bool
-		appendSecondPart   bool
-		finalizeOnOriginal bool
-		keepWorkspace      bool
-		appendAfterResume  string
-		prepareAfterResume bool
-		emptyWorkspace     bool
-		expectRestoreErr   error
-		expectFinalizeErr  error
-		wantLogState       string
-		wantLogObjects     int
-		wantResumeParts    int
+		name                   string
+		publishAfterPart0      bool
+		appendSecondPart       bool
+		finalizeOnOriginal     bool
+		keepWorkspace          bool
+		deleteLogPart0         bool
+		corruptLocalLog        bool
+		advanceCloneHead       bool
+		missingRecordedHead    bool
+		partialDiffPart0       bool
+		mismatchPartialDiff    bool
+		appendAfterResume      string
+		prepareAfterResume     bool
+		emptyWorkspace         bool
+		expectRestoreErr       error
+		expectPrepareErr       error
+		expectFinalizeErr      error
+		wantLogState           string
+		wantLogObjects         int
+		wantResumeParts        int
+		verifyFinalLogContents bool
 	}
 
 	scenarios := []scenario{
@@ -221,13 +229,66 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			wantResumeParts:   0,
 		},
 		{
-			name:               "intact workspace skips committed part and uploads remaining tail",
+			name:                   "intact workspace skips committed part and uploads remaining tail",
+			publishAfterPart0:      true,
+			keepWorkspace:          true,
+			prepareAfterResume:     true,
+			wantLogState:           "interrupted",
+			wantLogObjects:         2,
+			wantResumeParts:        1,
+			verifyFinalLogContents: true,
+		},
+		{
+			name:                   "partial log spool loss deleting only part-0 resumes from verified offset without duplicating bytes",
+			publishAfterPart0:      true,
+			keepWorkspace:          true,
+			deleteLogPart0:         true,
+			prepareAfterResume:     true,
+			wantLogState:           "interrupted",
+			wantLogObjects:         2,
+			wantResumeParts:        1,
+			verifyFinalLogContents: true,
+		},
+		{
+			name:               "partial log spool loss with corrupted local log prefix is rejected before appending",
 			publishAfterPart0:  true,
 			keepWorkspace:      true,
+			deleteLogPart0:     true,
+			corruptLocalLog:    true,
+			prepareAfterResume: true,
+			expectPrepareErr:   artifact.ErrIntegrity,
+		},
+		{
+			name:               "replacement clone advanced past recorded head publishes recorded commit pair",
+			publishAfterPart0:  true,
+			advanceCloneHead:   true,
+			appendAfterResume:  "resumed with advanced clone\n",
 			prepareAfterResume: true,
 			wantLogState:       "interrupted",
 			wantLogObjects:     2,
 			wantResumeParts:    1,
+		},
+		{
+			name:                "replacement clone missing recorded head returns missing-evidence error",
+			publishAfterPart0:   true,
+			missingRecordedHead: true,
+			expectFinalizeErr:   artifact.ErrMissing,
+		},
+		{
+			name:               "multipart diff interrupted after first acknowledged part sends only remaining sequences",
+			publishAfterPart0:  true,
+			partialDiffPart0:   true,
+			prepareAfterResume: true,
+			wantLogState:       "interrupted",
+			wantLogObjects:     1,
+			wantResumeParts:    0,
+		},
+		{
+			name:                "multipart diff interrupted with mismatched regenerated prefix is rejected before sending parts",
+			publishAfterPart0:   true,
+			partialDiffPart0:    true,
+			mismatchPartialDiff: true,
+			expectFinalizeErr:   artifact.ErrIntegrity,
 		},
 		{
 			name:               "already finalized log and diff complete idempotently without workspace",
@@ -330,6 +391,50 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				}
 			}
 			var origDiffID string
+			var origDiffParts int
+			if tc.partialDiffPart0 {
+				bundle, err := artifact.CaptureGit(ctx, dir1, base, head, 3)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(bundle.Parts) < 2 {
+					t.Fatalf("expected multipart diff capture, got %d parts", len(bundle.Parts))
+				}
+				origDiffParts = len(bundle.Parts)
+				r := e1.artifacts.reservation
+				r.Kind, r.Key = "diff", e1.data.AttemptID+":diff"
+				u, err := e1.artifacts.client.Reserve(ctx, r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				origDiffID = u.ArtifactID
+				if _, err := e1.artifacts.client.Append(ctx, origDiffID, bundle.Parts[0]); err != nil {
+					t.Fatal(err)
+				}
+				ackBytes := int64(len(bundle.Parts[0].Data))
+				if tc.mismatchPartialDiff {
+					ackBytes++
+				}
+				partialDiffRef := artifact.Reference{
+					SchemaVersion: 1,
+					Scope:         r.Scope,
+					ServiceID:     tracked.serviceID,
+					ArtifactID:    origDiffID,
+					ManifestID:    artifact.NewID("manifest"),
+					Revision:      1,
+					SHA256:        artifact.Digest([]byte("partial-diff-manifest")),
+					Kind:          "diff",
+					State:         "partial",
+					Availability:  "available",
+					Bytes:         ackBytes,
+					Objects:       1,
+					ExpiresAt:     u.ExpiresAt,
+					ObservedAt:    h.clock().UTC(),
+				}
+				if err := tracked.remote.Publish(ctx, partialDiffRef); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.finalizeOnOriginal {
 				if err := e1.FinalizeArtifacts(ctx, dir1); err != nil {
 					t.Fatal(err)
@@ -343,9 +448,33 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			dir2 := ""
 			if tc.keepWorkspace {
 				dir2 = dir1
+				if tc.deleteLogPart0 {
+					part0Path := filepath.Join(dir1, ".detent", "artifacts", e1.data.AttemptID, "part-0")
+					if err := os.Remove(part0Path); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.corruptLocalLog {
+					logPath := filepath.Join(dir1, ".detent", "artifacts", e1.data.AttemptID, "log")
+					if err := os.WriteFile(logPath, []byte(strings.Repeat("x", len(part0))+unuploaded), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
 			} else {
-				if !tc.emptyWorkspace {
+				if tc.missingRecordedHead {
+					dir2 = nativeChangeSourceRepo(t)
+				} else if !tc.emptyWorkspace {
 					dir2 = cloneGitRepo(t, dir1)
+					if tc.advanceCloneHead {
+						if err := os.WriteFile(filepath.Join(dir2, "ADVANCED.txt"), []byte("later commit after attempt head\n"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+						nativeChangeGit(t, dir2, "add", "ADVANCED.txt")
+						nativeChangeGit(t, dir2, "commit", "-m", "advance replacement checkout")
+						if revParse(dir2) == head {
+							t.Fatal("replacement clone head did not advance")
+						}
+					}
 				}
 				if err := os.RemoveAll(dir1); err != nil {
 					t.Fatal(err)
@@ -377,10 +506,32 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				if e2.artifacts.base != base {
 					t.Fatalf("restored diff base = %q, want %q", e2.artifacts.base, base)
 				}
+				if e2.artifacts.head != head {
+					t.Fatalf("restored diff head = %q, want %q", e2.artifacts.head, head)
+				}
+			}
+			if tc.partialDiffPart0 {
+				if e2.artifacts.diff.ArtifactID != origDiffID {
+					t.Fatalf("restored diff upload identity = %q, want %q", e2.artifacts.diff.ArtifactID, origDiffID)
+				}
+				if e2.artifacts.diffSequence != 1 {
+					t.Fatalf("restored diff cursor = %d, want 1", e2.artifacts.diffSequence)
+				}
 			}
 			if tc.prepareAfterResume {
-				if err := e2.PrepareArtifacts(ctx, dir2); err != nil {
-					t.Fatalf("PrepareArtifacts on clean runner failed: %v", err)
+				prepareErr := e2.PrepareArtifacts(ctx, dir2)
+				if tc.expectPrepareErr != nil {
+					if !errors.Is(prepareErr, tc.expectPrepareErr) {
+						t.Fatalf("PrepareArtifacts error = %v, want %v", prepareErr, tc.expectPrepareErr)
+					}
+					parts, _ := tracked.snapshot()
+					if len(parts) != 0 {
+						t.Fatalf("failed PrepareArtifacts uploaded parts: %+v", parts)
+					}
+					return
+				}
+				if prepareErr != nil {
+					t.Fatalf("PrepareArtifacts on clean runner failed: %v", prepareErr)
 				}
 			}
 			if tc.appendAfterResume != "" {
@@ -397,6 +548,12 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				if e2.artifacts.finished {
 					t.Fatal("failed FinalizeArtifacts marked artifacts finished")
 				}
+				if tc.mismatchPartialDiff {
+					parts, _ := tracked.snapshot()
+					if len(parts) != 0 {
+						t.Fatalf("mismatched diff prefix uploaded parts: %+v", parts)
+					}
+				}
 				return
 			}
 			if finalizeErr != nil {
@@ -405,6 +562,7 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 
 			resumeParts, resumeFinalizes := tracked.snapshot()
 			var logParts []recordedPartUpload
+			var diffParts []recordedPartUpload
 			for _, call := range resumeParts {
 				if call.ArtifactID == origLogID {
 					if call.Sequence == 0 {
@@ -412,9 +570,22 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 					}
 					logParts = append(logParts, call)
 				}
+				if origDiffID != "" && call.ArtifactID == origDiffID {
+					diffParts = append(diffParts, call)
+				}
 			}
 			if len(logParts) != tc.wantResumeParts {
 				t.Fatalf("resumed log part uploads = %+v, want %d", logParts, tc.wantResumeParts)
+			}
+			if tc.partialDiffPart0 {
+				if len(diffParts) != origDiffParts-1 {
+					t.Fatalf("resumed diff part uploads = %+v, want %d remaining parts", diffParts, origDiffParts-1)
+				}
+				for i, call := range diffParts {
+					if call.Sequence != i+1 {
+						t.Fatalf("resumed diff part[%d] sequence = %d, want %d (all=%+v)", i, call.Sequence, i+1, diffParts)
+					}
+				}
 			}
 			if tc.finalizeOnOriginal {
 				if len(resumeParts) != 0 || len(resumeFinalizes) != 0 {
@@ -432,6 +603,24 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			replayParts, replayFinalizes := tracked.snapshot()
 			if len(replayParts) != 0 || len(replayFinalizes) != 0 {
 				t.Fatalf("idempotent replay wrote again: parts=%+v finalizes=%+v", replayParts, replayFinalizes)
+			}
+
+			if tc.partialDiffPart0 {
+				body, ref, err := tracked.service.Manifest(ctx, origDiffID, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ref.State != "complete" || ref.Objects != origDiffParts {
+					t.Fatalf("finalized diff manifest ref = %+v, want complete with %d objects", ref, origDiffParts)
+				}
+				var diffManifest artifact.Manifest
+				if err := json.Unmarshal(body, &diffManifest); err != nil {
+					t.Fatal(err)
+				}
+				if diffManifest.Capture == nil || diffManifest.Capture.Base != base || diffManifest.Capture.Head != head {
+					t.Fatalf("diff manifest capture = %+v, want base=%s head=%s", diffManifest.Capture, base, head)
+				}
+				return
 			}
 
 			if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
@@ -472,6 +661,27 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			}
 			if logRef.Bytes != wantBytes {
 				t.Fatalf("final log receipt bytes = %d, want %d", logRef.Bytes, wantBytes)
+			}
+			if tc.verifyFinalLogContents {
+				logBody, _, err := tracked.service.Manifest(ctx, logRef.ArtifactID, logRef.Revision)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var logManifest artifact.Manifest
+				if err := json.Unmarshal(logBody, &logManifest); err != nil {
+					t.Fatal(err)
+				}
+				var combined bytes.Buffer
+				for _, obj := range logManifest.Objects {
+					_, data, err := tracked.service.ReadObject(ctx, logRef.ArtifactID, logRef.Revision, obj.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					combined.Write(data)
+				}
+				if combined.String() != part0+unuploaded {
+					t.Fatalf("final log contents length = %d, want %d (duplicate or missing bytes)", combined.Len(), len(part0+unuploaded))
+				}
 			}
 			if diffRef == nil || diffRef.State != "complete" {
 				t.Fatalf("missing complete diff receipt: %+v", diffRef)
