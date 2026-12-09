@@ -14,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
 	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -89,9 +90,36 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 			var original tracker.ChangeRequest
 			var originalVersion string
 			var deletedEvidence attachment.Metadata
+			var humanDesign attachment.Metadata
 			finalDiff := diff
 			if tc.existing {
-				var err error
+				humanDesign = attachment.Metadata{
+					ID:          "att_4123456789abcdef0123456789abcdef",
+					ProjectID:   string(h.project),
+					Name:        "design.png",
+					ContentType: "image/png",
+					Size:        100,
+					SHA256:      strings.Repeat("e", 64),
+					Width:       2,
+					Height:      2,
+					CreatedAt:   time.Now().UTC(),
+				}
+				testsupport.NativeChangeWrite(t, h.config, func(w tenantstore.Writer) error {
+					identity, err := w.RunnerForLease(ctx, string(e.claim.lease.ID))
+					if err != nil {
+						return err
+					}
+					humanDesign.Uploader = identity.TokenID
+					return w.CreateAttachment(ctx, attachmentstore.Record{OrganizationID: h.organization, Metadata: humanDesign, Kind: "attachment"})
+				})
+				currentIssue, err := h.admin.Issue(ctx, item)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bodyWithDesign := currentIssue.Body + "\n\nDesign: " + humanDesign.Markdown(string(h.organization))
+				if _, err := h.admin.UpdateIssue(ctx, item, tracker.UpdateIssue{Mutation: nativeMutationKey(), ExpectedRevision: currentIssue.Revision, Body: &bodyWithDesign}); err != nil {
+					t.Fatal(err)
+				}
 				original, err = h.admin.CreateChange(ctx, item, tracker.CreateChange{Mutation: nativeMutationKey(), Title: "Human title", Body: "Human description"})
 				if err != nil {
 					t.Fatal(err)
@@ -166,9 +194,10 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 				}
 				return transport.RoundTrip(r)
 			}))
-			const rationale = "Replace the old command. The published evidence covers the same UI sources."
+			rationale := "Replace the old command. The published evidence covers the same UI sources."
 			status := "status: complete"
 			if tc.existing {
+				rationale += "\n\nMatches human design " + humanDesign.Markdown(string(h.organization))
 				status = "status: blocked\nreason_code: host_publication_pending"
 			}
 			completionMessage := rationale + "\n\n```detent-status\nschema: 1\n" + status + "\nblockers: []\nhuman_action: null\n```"
@@ -247,6 +276,35 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 					if old.ID == originalVersion && (len(old.Artifacts) != 1 || old.Outcome != "" || old.Artifacts[0].URI != "attachment:"+evidence.ID || old.BaseSHA != diff.BaseSHA || old.HeadSHA != head) {
 						t.Fatalf("publication edited old version: %+v", old)
 					}
+				}
+				currentIssue, err := h.admin.Issue(ctx, item)
+				if err != nil {
+					t.Fatal(err)
+				}
+				replacementBody := "Replacement issue body without design link\n\n" + issueContractTestSections
+				if _, err := h.admin.UpdateIssue(ctx, item, tracker.UpdateIssue{Mutation: nativeMutationKey(), ExpectedRevision: currentIssue.Revision, Body: &replacementBody}); err != nil {
+					t.Fatal(err)
+				}
+				var retained bool
+				var gotRecord attachmentstore.Record
+				testsupport.NativeChangeWrite(t, h.config, func(w tenantstore.Writer) error {
+					refs, err := w.AttachmentReferences(ctx, h.project, humanDesign.ID, corestore.MaxPageSize)
+					if err != nil {
+						return err
+					}
+					for _, ref := range refs {
+						if ref.WorkItemID == item && ref.CommentID == "" && ref.RetainWithWorkItem {
+							retained = true
+						}
+					}
+					gotRecord, err = w.Attachment(ctx, h.project, humanDesign.ID)
+					return err
+				})
+				if !retained {
+					t.Fatalf("outcome-linked human design lost retained work-item reference after issue body edit")
+				}
+				if gotRecord.Metadata.ID != humanDesign.ID || gotRecord.Metadata.WorkItemID != string(item) || gotRecord.Metadata.DeletedAt != nil || gotRecord.ObjectDeletedAt != nil {
+					t.Fatalf("outcome-linked human design unreadable after issue body edit: %+v", gotRecord)
 				}
 			}
 			bounded, err := h.native.RuntimeChange(ctx, item, change.ChangeID)

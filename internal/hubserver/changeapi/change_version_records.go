@@ -249,6 +249,11 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 			if err := bindImplementationEvidence(ctx, w, scope, change.WorkItemID, evidenceReq, evidence); err != nil {
 				return err
 			}
+			if request.Outcome != "" {
+				if err := changefiles.BindRecordContent(ctx, w, scope, string(change.WorkItemID), []changefiles.ContentField{{Name: "outcome", Value: request.Outcome}}, nil, "artifacts", conversations.CloudContentAttachmentReferences); err != nil {
+					return err
+				}
+			}
 			if err := s.deps.BindVersionAttachments(ctx, w, scope, item, callerArtifacts); err != nil {
 				return err
 			}
