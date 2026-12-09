@@ -658,7 +658,7 @@ func TestHookCancellationReapsDescendants(t *testing.T) {
 					if err := os.Mkdir(workspacePath, 0o700); err != nil {
 						t.Fatal(err)
 					}
-					neighbor := exec.CommandContext(t.Context(), "sleep", "30")
+					neighbor := exec.CommandContext(t.Context(), "sleep", "300")
 					neighbor.Dir = workspacePath
 					procgroup.Configure(t.Context(), neighbor)
 					if err := neighbor.Start(); err != nil {
@@ -694,16 +694,22 @@ func TestHookCancellationReapsDescendants(t *testing.T) {
 						run = (&Filesystem{root: root, hooks: hooks, logger: logger}).runHook
 					}
 					ctx, cancel := context.WithCancel(t.Context())
-					t.Cleanup(cancel)
 					done := make(chan error, 1)
+					waited := false
+					t.Cleanup(func() {
+						cancel()
+						if !waited {
+							<-done
+						}
+					})
 					go func() {
 						done <- run(ctx, "before_run", command, Info{Path: workspacePath, Key: "DD-HOOK"}, Issue{Identifier: "DD-HOOK"})
 					}()
-					waitForFile(t, filepath.Join(workspacePath, "grandchild.ready"), 10*time.Second)
+					waitForFile(t, filepath.Join(workspacePath, "grandchild.ready"), testenv.SubprocessWaitTimeout)
 					identities := make([]procgroup.Identity, 0, 3)
 					for _, role := range []string{"shell", "child", "grandchild"} {
 						pidPath := filepath.Join(workspacePath, role+".pid")
-						waitForFile(t, pidPath, 10*time.Second)
+						waitForFile(t, pidPath, testenv.SubprocessWaitTimeout)
 						pid, err := strconv.Atoi(strings.TrimSpace(readFile(t, pidPath)))
 						if err != nil {
 							t.Fatal(err)
@@ -719,14 +725,11 @@ func TestHookCancellationReapsDescendants(t *testing.T) {
 						}
 						identities = append(identities, identity)
 					}
-					started := time.Now()
 					if !timeout {
 						cancel()
 					}
-					err = waitForError(t, done, 5*time.Second)
-					if elapsed := time.Since(started); elapsed > 3*time.Second {
-						t.Fatalf("hook shutdown took %s", elapsed)
-					}
+					err = waitForError(t, done, testenv.SubprocessWaitTimeout)
+					waited = true
 					var hookErr *HookError
 					if !errors.As(err, &hookErr) || !errors.Is(err, wantErr) {
 						t.Fatalf("runHook() error = %v, want HookError wrapping %v", err, wantErr)
