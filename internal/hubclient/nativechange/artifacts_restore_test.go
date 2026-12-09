@@ -1357,3 +1357,227 @@ func TestRestoreArtifactFencingRejectsStaleLease(t *testing.T) {
 		t.Fatalf("stale fencing token error = %v, want %v", err, runner.ErrExecutionAuthorityUnavailable)
 	}
 }
+
+func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
+	t.Parallel()
+
+	type scenario struct {
+		name                    string
+		publishLogPart0         bool
+		interruptSecondPartSeal bool
+		finalizeDiffOnly        bool
+		finalizeAll             bool
+		wantErr                 error
+		wantSettled             bool
+		wantLogState            string
+		wantFinalizes           int
+	}
+
+	scenarios := []scenario{
+		{
+			name:                    "unsealed verified log part prevents settlement on PrepareFinish without FinalizeArtifacts",
+			publishLogPart0:         true,
+			interruptSecondPartSeal: true,
+			wantErr:                 artifact.ErrConflict,
+			wantSettled:             false,
+		},
+		{
+			name:            "unfinalized diff without workspace prevents settlement on PrepareFinish",
+			publishLogPart0: true,
+			wantErr:         artifact.ErrMissing,
+			wantSettled:     false,
+		},
+		{
+			name:             "unacknowledged log upload with finalized diff prevents settlement on PrepareFinish",
+			publishLogPart0:  false,
+			finalizeDiffOnly: true,
+			wantErr:          artifact.ErrConflict,
+			wantSettled:      false,
+		},
+		{
+			name:            "already finalized log and diff allow settlement on PrepareFinish without workspace",
+			publishLogPart0: true,
+			finalizeAll:     true,
+			wantSettled:     true,
+			wantLogState:    "complete",
+			wantFinalizes:   0,
+		},
+		{
+			name:             "acknowledged uploading log with finalized diff finalizes interrupted and settles on PrepareFinish",
+			publishLogPart0:  true,
+			finalizeDiffOnly: true,
+			wantSettled:      true,
+			wantLogState:     "interrupted",
+			wantFinalizes:    1,
+		},
+	}
+
+	for _, tc := range scenarios {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newNativeChangeHub(t)
+			tracked := newTrackedArtifactService(t, h)
+			issue := h.createInProgress(t, "Deferred completion artifact gate: "+tc.name)
+			claimed := h.claim(t, issue.ID)
+			e1 := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+			ctx, stop, err := e1.Guard(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+
+			dir1 := nativeChangeSourceRepo(t)
+			revParse := func(dir string) string {
+				out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "HEAD").Output()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			base := revParse(dir1)
+			if err := e1.PrepareArtifacts(ctx, dir1); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir1, "README.md"), []byte("deferred completion source change\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			nativeChangeGit(t, dir1, "add", "README.md")
+			nativeChangeGit(t, dir1, "commit", "-m", "deferred completion change")
+			head := revParse(dir1)
+
+			e1.SetRepository(nativeChangeRepository)
+			e1.SetDiffSource(func(ctx context.Context) (tracker.AttemptDiffRequest, bool) {
+				diff, err := workspace.GitCommitFileDiffs(ctx, dir1, base, head, tracker.MaxDiffBytes)
+				if err != nil {
+					return tracker.AttemptDiffRequest{}, false
+				}
+				req := tracker.AttemptDiffRequest{BaseSHA: diff.BaseSHA, HeadSHA: diff.HeadSHA, CommitBound: true}
+				for _, f := range diff.Files {
+					req.Files = append(req.Files, tracker.AttemptDiffFile{Path: f.Path, Status: f.Status, Additions: f.Additions, Deletions: f.Deletions, Patch: f.Patch})
+				}
+				return req, true
+			})
+			if err := e1.Start(ctx, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e1.Checkpoint(ctx, tracker.NativeCheckpoint{Resume: "fresh_checkout", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: head, ExternalEffect: "none", EffectState: "none"}); err != nil {
+				t.Fatal(err)
+			}
+
+			part0 := strings.Repeat("a", 64<<10)
+			if err := e1.ArtifactLog(ctx, part0); err != nil {
+				t.Fatal(err)
+			}
+			if tc.publishLogPart0 {
+				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.interruptSecondPartSeal {
+				tracked.setFailManifestPut(true)
+				if err := e1.ArtifactLog(ctx, strings.Repeat("b", 64<<10)); !errors.Is(err, artifact.ErrStorage) {
+					t.Fatalf("interrupted second seal error = %v, want %v", err, artifact.ErrStorage)
+				}
+				tracked.setFailManifestPut(false)
+			}
+			if tc.finalizeDiffOnly {
+				bundle, err := artifact.CaptureGit(ctx, dir1, base, head, 3)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := e1.artifacts.reservation
+				r.Kind, r.Key = "diff", e1.data.AttemptID+":diff"
+				u, err := e1.artifacts.client.Reserve(ctx, r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, part := range bundle.Parts {
+					if _, err := e1.artifacts.client.Append(ctx, u.ArtifactID, part); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := e1.artifacts.client.Finalize(ctx, u.ArtifactID, "complete", &bundle.Capture); err != nil {
+					t.Fatal(err)
+				}
+				if tc.publishLogPart0 {
+					if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					_, diffRef, err := tracked.service.Manifest(ctx, u.ArtifactID, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := tracked.remote.Publish(ctx, diffRef); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if tc.finalizeAll {
+				if err := e1.FinalizeArtifacts(ctx, dir1); err != nil {
+					t.Fatal(err)
+				}
+				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			savedCompletion := e1.CompletionState()
+			if err := os.RemoveAll(dir1); err != nil {
+				t.Fatal(err)
+			}
+
+			tracked.resetCounters()
+			replacement, err := newTestScheduler(h.native.Transport(), SchedulerConfig{OrganizationID: h.organization, NativeProjects: map[string]tracker.ProjectID{"local": h.project}, Machine: fixtureSchedulerMachine(h.scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.leaseHold})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixtureArtifactConfiguration(t, replacement, tracked.serviceID, 4<<20)
+			if _, err := replacement.RestoreCompletion(ctx, orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, claimed, savedCompletion); err != nil {
+				t.Fatalf("RestoreCompletion failed: %v", err)
+			}
+			e2 := replacement.RunExecution(issue.ID).(*nativeExecution)
+
+			prepareErr := e2.PrepareFinish(ctx, "succeeded", "completed change", nil)
+			if tc.wantErr != nil {
+				if !errors.Is(prepareErr, tc.wantErr) {
+					t.Fatalf("PrepareFinish error = %v, want %v", prepareErr, tc.wantErr)
+				}
+				if e2.settled {
+					t.Fatal("PrepareFinish settled execution despite missing or unacknowledged artifact evidence")
+				}
+				if e2.artifacts.finished {
+					t.Fatal("failed PrepareFinish marked artifacts finished")
+				}
+				parts, finalizes := tracked.snapshot()
+				if len(parts) != 0 || len(finalizes) != 0 {
+					t.Fatalf("rejected PrepareFinish triggered artifact writes: parts=%+v finalizes=%+v", parts, finalizes)
+				}
+				changes, err := h.admin.Changes(ctx, tracker.NativeWorkItemID(issue.ID))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(changes) != 0 {
+					t.Fatalf("rejected PrepareFinish opened change on Hub: %+v", changes)
+				}
+				return
+			}
+			if prepareErr != nil {
+				t.Fatalf("PrepareFinish failed: %v", prepareErr)
+			}
+			if e2.settled != tc.wantSettled {
+				t.Fatalf("settled = %v, want %v", e2.settled, tc.wantSettled)
+			}
+			if !e2.artifacts.finished {
+				t.Fatal("successful PrepareFinish did not mark artifacts finished")
+			}
+			parts, finalizes := tracked.snapshot()
+			if len(parts) != 0 || len(finalizes) != tc.wantFinalizes {
+				t.Fatalf("PrepareFinish artifact writes: parts=%+v finalizes=%+v, want 0 parts and %d finalizes", parts, finalizes, tc.wantFinalizes)
+			}
+			if tc.wantLogState != "" && e2.artifacts.log.State != tc.wantLogState {
+				t.Fatalf("log artifact state = %q, want %q", e2.artifacts.log.State, tc.wantLogState)
+			}
+		})
+	}
+}

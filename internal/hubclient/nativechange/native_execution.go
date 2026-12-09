@@ -787,6 +787,9 @@ func (e *nativeExecution) prepareFinish(ctx context.Context, outcome string) err
 		if err := api.MutationEffectError(ctx); err != nil {
 			return err
 		}
+		if err := e.finalizeRestoredArtifactsLocked(ctx); err != nil {
+			return err
+		}
 		if e.storedSeq == finish && e.lastDiff != nil && e.worktreeHead != "" && e.lastDiff.HeadSHA != e.worktreeHead {
 			if err := e.append(ctx, "run.observed", "", nil, true); err != nil {
 				return err
