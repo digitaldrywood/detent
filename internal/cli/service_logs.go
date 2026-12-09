@@ -1602,14 +1602,21 @@ func ensureActiveLogIdentityInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.
 	if streamID == "" || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
 		return false, nil
 	}
-	recordedID, exists, valid, err := service.ReadActiveLogMarkerInRoot(dirRoot, base)
+	installID, err := service.ActiveLogInstallIdentity(dir, base)
+	if err != nil {
+		return false, err
+	}
+	if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
+		return false, nil
+	}
+	recorded, exists, valid, err := service.ReadActiveLogMarkerInRoot(dirRoot, base)
 	if err != nil {
 		return false, err
 	}
 	if exists {
-		return valid && recordedID == streamID, nil
+		return valid && recorded.InstallID == installID && recorded.FileID == streamID, nil
 	}
-	return service.WriteActiveLogMarkerInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo, false)
+	return service.WriteActiveLogMarkerInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, false)
 }
 
 func moveFileNoReplaceInRoot(dirRoot *os.Root, from, to string) error {

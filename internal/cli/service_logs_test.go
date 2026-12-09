@@ -1932,6 +1932,234 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if err := <-sDone3; !errors.Is(err, context.Canceled) {
 				t.Fatalf("stopped run 3 exit = %v, want context.Canceled", err)
 			}
+
+			// Two disposable installations: when installation B's entire real log directory
+			// (including its valid active markers and backups) replaces installation A's log
+			// directory while A is stopped, restarting A must leave B's active bytes and
+			// backups untouched.
+			pairRoot := t.TempDir()
+			installAConfig := filepath.Join(pairRoot, "install-a", "global.yaml")
+			installBConfig := filepath.Join(pairRoot, "install-b", "global.yaml")
+			pairMaxSize := 32
+			pairMaxBackups := 2
+			for _, cfgPath := range []string{installAConfig, installBConfig} {
+				if err := globalconfig.Write(cfgPath, globalconfig.Config{
+					APIVersion:      globalconfig.APIVersion,
+					Kind:            globalconfig.Kind,
+					Global:          globalconfig.Settings{MaxConcurrentAgents: 1, Scheduling: globalconfig.SchedulingWeighted},
+					Client:          globalconfig.HubClient{URL: "https://hub.example.test", TokenEnvironment: "DETENT_TEST_HUB_WORKER_TOKEN"},
+					LogMaxSizeBytes: &pairMaxSize,
+					LogMaxBackups:   &pairMaxBackups,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			startPairEnrolled := func(runCtx context.Context, cfgPath string, outStream, errStream *os.File) (*ShutdownController, <-chan error) {
+				controller := NewShutdownController()
+				cmd := NewRootCommand(runCtx, func(opts *options) {
+					opts.shutdown = controller
+					opts.lookupEnv = func(key string) string {
+						switch key {
+						case service.ManagerEnvironment:
+							return string(manager)
+						case "DETENT_TEST_HUB_WORKER_TOKEN":
+							return "test-token"
+						default:
+							return ""
+						}
+					}
+				}, WithLoggerFunc(func(_ RuntimeSettings, _, _ io.Writer, _ bool) *slog.LevelVar {
+					return nil
+				}))
+				cmd.SilenceErrors = true
+				cmd.SetOut(outStream)
+				cmd.SetErr(errStream)
+				cmd.SetArgs([]string{"--config", cfgPath, "--headless"})
+				done := make(chan error, 1)
+				go func() {
+					defer close(done)
+					done <- cmd.Execute()
+				}()
+				testenv.WaitUntil(t, runCtx, func() error {
+					if controller.Active() {
+						return nil
+					}
+					select {
+					case err := <-done:
+						return fmt.Errorf("pair enrolled runner stopped before activation: %w", err)
+					default:
+						return errors.New("pair enrolled runner has not activated")
+					}
+				})
+				return controller, done
+			}
+
+			outA, errA := service.LogPaths(service.Config{ConfigPath: installAConfig})
+			outStreamA1, err := service.OpenRegularServiceLog(outA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			errStreamA1, err := service.OpenRegularServiceLog(errA)
+			if err != nil {
+				_ = outStreamA1.Close()
+				t.Fatal(err)
+			}
+			if _, err := errStreamA1.WriteString(strings.Repeat("a", 64) + "INSTALLA-ERR-016"); err != nil {
+				t.Fatal(err)
+			}
+			aCtx1, aCancel1 := context.WithCancel(t.Context())
+			_, aDone1 := startPairEnrolled(aCtx1, installAConfig, outStreamA1, errStreamA1)
+			t.Cleanup(func() {
+				aCancel1()
+				<-aDone1
+			})
+			assertServiceLogText(t, errA, "")
+			aCancel1()
+			if err := <-aDone1; !errors.Is(err, context.Canceled) {
+				t.Fatalf("install A initial run exit = %v, want context.Canceled", err)
+			}
+			if err := errors.Join(outStreamA1.Close(), errStreamA1.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			outB, errB := service.LogPaths(service.Config{ConfigPath: installBConfig})
+			outStreamB1, err := service.OpenRegularServiceLog(outB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			errStreamB1, err := service.OpenRegularServiceLog(errB)
+			if err != nil {
+				_ = outStreamB1.Close()
+				t.Fatal(err)
+			}
+			if _, err := outStreamB1.WriteString(strings.Repeat("o", 64) + "INSTALLB-OUT1-16"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := errStreamB1.WriteString(strings.Repeat("e", 64) + "INSTALLB-ERR1-16"); err != nil {
+				t.Fatal(err)
+			}
+			bCtx1, bCancel1 := context.WithCancel(t.Context())
+			_, bDone1 := startPairEnrolled(bCtx1, installBConfig, outStreamB1, errStreamB1)
+			t.Cleanup(func() {
+				bCancel1()
+				<-bDone1
+			})
+			assertServiceLogText(t, outB, "")
+			assertServiceLogText(t, errB, "")
+			bCancel1()
+			if err := <-bDone1; !errors.Is(err, context.Canceled) {
+				t.Fatalf("install B run 1 exit = %v, want context.Canceled", err)
+			}
+			if err := errors.Join(outStreamB1.Close(), errStreamB1.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			outStreamB2, err := service.OpenRegularServiceLog(outB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			errStreamB2, err := service.OpenRegularServiceLog(errB)
+			if err != nil {
+				_ = outStreamB2.Close()
+				t.Fatal(err)
+			}
+			if _, err := errStreamB2.WriteString(strings.Repeat("E", 64) + "INSTALLB-ERR2-16"); err != nil {
+				t.Fatal(err)
+			}
+			bCtx2, bCancel2 := context.WithCancel(t.Context())
+			_, bDone2 := startPairEnrolled(bCtx2, installBConfig, outStreamB2, errStreamB2)
+			t.Cleanup(func() {
+				bCancel2()
+				<-bDone2
+			})
+			assertServiceLogText(t, errB, "")
+			bCancel2()
+			if err := <-bDone2; !errors.Is(err, context.Canceled) {
+				t.Fatalf("install B run 2 exit = %v, want context.Canceled", err)
+			}
+			wantBOutActive := strings.Repeat("b", 64) + "INSTALLB-ACTV-O6"
+			wantBErrActive := strings.Repeat("B", 64) + "INSTALLB-ACTV-E6"
+			if _, err := outStreamB2.WriteString(wantBOutActive); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := errStreamB2.WriteString(wantBErrActive); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(outStreamB2.Close(), errStreamB2.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			wantBOutBackup1, err := os.ReadFile(rotatedLogPath(outB, 1))
+			if err != nil || len(wantBOutBackup1) != pairMaxSize || !strings.HasSuffix(string(wantBOutBackup1), "INSTALLB-OUT1-16") {
+				t.Fatalf("install B out.1 = %q, %v; want len %d ending with INSTALLB-OUT1-16", string(wantBOutBackup1), err, pairMaxSize)
+			}
+			wantBErrBackup1, err := os.ReadFile(rotatedLogPath(errB, 1))
+			if err != nil || len(wantBErrBackup1) != pairMaxSize || !strings.HasSuffix(string(wantBErrBackup1), "INSTALLB-ERR2-16") {
+				t.Fatalf("install B err.1 = %q, %v; want len %d ending with INSTALLB-ERR2-16", string(wantBErrBackup1), err, pairMaxSize)
+			}
+			wantBErrBackup2, err := os.ReadFile(rotatedLogPath(errB, 2))
+			if err != nil || len(wantBErrBackup2) != pairMaxSize || !strings.HasSuffix(string(wantBErrBackup2), "INSTALLB-ERR1-16") {
+				t.Fatalf("install B err.2 = %q, %v; want len %d ending with INSTALLB-ERR1-16", string(wantBErrBackup2), err, pairMaxSize)
+			}
+			bOutActiveInfo, err := os.Lstat(outB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bErrActiveInfo, err := os.Lstat(errB)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Replace installation A's log directory with installation B's real log directory
+			// while A is stopped.
+			if err := os.RemoveAll(filepath.Dir(errA)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Dir(errB), filepath.Dir(errA)); err != nil {
+				t.Fatal(err)
+			}
+
+			if outScheduled, errScheduled, err := openScheduledTaskLogs(installAConfig); err == nil {
+				_ = errors.Join(outScheduled.Close(), errScheduled.Close())
+				t.Fatal("openScheduledTaskLogs(installA) succeeded on replaced installB log directory, want error")
+			}
+
+			outStreamA2 := openServiceLogFixture(t, outA)
+			defer outStreamA2.Close()
+			errStreamA2 := openServiceLogFixture(t, errA)
+			defer errStreamA2.Close()
+			aCtx2, aCancel2 := context.WithCancel(t.Context())
+			_, aDone2 := startPairEnrolled(aCtx2, installAConfig, outStreamA2, errStreamA2)
+			t.Cleanup(func() {
+				aCancel2()
+				<-aDone2
+			})
+
+			assertInstallBDirPreserved := func(stage, wantOut, wantErr string) {
+				t.Helper()
+				assertServiceLogText(t, outA, wantOut)
+				assertServiceLogText(t, errA, wantErr)
+				gotOutInfo, err := os.Lstat(outA)
+				if err != nil || !os.SameFile(gotOutInfo, bOutActiveInfo) {
+					t.Fatalf("%s: replaced out active identity changed: err=%v", stage, err)
+				}
+				gotErrInfo, err := os.Lstat(errA)
+				if err != nil || !os.SameFile(gotErrInfo, bErrActiveInfo) {
+					t.Fatalf("%s: replaced err active identity changed: err=%v", stage, err)
+				}
+				assertServiceLogText(t, rotatedLogPath(outA, 1), string(wantBOutBackup1))
+				assertServiceLogText(t, rotatedLogPath(errA, 1), string(wantBErrBackup1))
+				assertServiceLogText(t, rotatedLogPath(errA, 2), string(wantBErrBackup2))
+			}
+			assertInstallBDirPreserved("after install A restart on install B log dir", wantBOutActive, wantBErrActive)
+			if _, err := errStreamA2.WriteString("-still-open"); err != nil {
+				t.Fatal(err)
+			}
+			assertInstallBDirPreserved("after append on install A reopened descriptor", wantBOutActive, wantBErrActive+"-still-open")
+			aCancel2()
+			if err := <-aDone2; !errors.Is(err, context.Canceled) {
+				t.Fatalf("install A restarted run exit = %v, want context.Canceled", err)
+			}
 		})
 	}
 

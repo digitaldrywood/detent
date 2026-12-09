@@ -529,10 +529,16 @@ func TestWriteDefinitionRejectsNonRegularServiceLogs(t *testing.T) {
 						_ = logRoot.Close()
 						t.Fatalf("FileIdentityInRoot(%s) failed", filepath.Base(path))
 					}
-					gotID, exists, valid, readErr := ReadActiveLogMarkerInRoot(logRoot, filepath.Base(path))
+					wantInstallID, err := ActiveLogInstallIdentity(filepath.Dir(path), filepath.Base(path))
+					if err != nil {
+						_ = logRoot.Close()
+						t.Fatalf("ActiveLogInstallIdentity(%s) error = %v", filepath.Base(path), err)
+					}
+					gotMarker, exists, valid, readErr := ReadActiveLogMarkerInRoot(logRoot, filepath.Base(path))
 					_ = logRoot.Close()
-					if readErr != nil || !exists || !valid || gotID != wantID {
-						t.Fatalf("ReadActiveLogMarkerInRoot(%s) = (%q, %v, %v, %v); want (%q, true, true, nil)", filepath.Base(path), gotID, exists, valid, readErr, wantID)
+					wantMarker := ActiveLogMarker{InstallID: wantInstallID, FileID: wantID}
+					if readErr != nil || !exists || !valid || gotMarker != wantMarker {
+						t.Fatalf("ReadActiveLogMarkerInRoot(%s) = (%+v, %v, %v, %v); want (%+v, true, true, nil)", filepath.Base(path), gotMarker, exists, valid, readErr, wantMarker)
 					}
 				}
 			})
@@ -864,9 +870,14 @@ func TestOpenRegularServiceLogActiveMarkerOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	gotID, exists, valid, err := ReadActiveLogMarkerInRoot(root, "service.err.log")
-	if err != nil || !exists || !valid || gotID != createdID {
-		t.Fatalf("active marker after refused foreign replacement = (%q, %v, %v, %v); want original %q", gotID, exists, valid, err, createdID)
+	wantInstallID, err := ActiveLogInstallIdentity(dir, "service.err.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotMarker, exists, valid, err := ReadActiveLogMarkerInRoot(root, "service.err.log")
+	wantCreatedMarker := ActiveLogMarker{InstallID: wantInstallID, FileID: createdID}
+	if err != nil || !exists || !valid || gotMarker != wantCreatedMarker {
+		t.Fatalf("active marker after refused foreign replacement = (%+v, %v, %v, %v); want original %+v", gotMarker, exists, valid, err, wantCreatedMarker)
 	}
 
 	if err := os.Remove(logPath); err != nil {
@@ -889,9 +900,75 @@ func TestOpenRegularServiceLogActiveMarkerOwnership(t *testing.T) {
 	if err := recreated.Close(); err != nil {
 		t.Fatal(err)
 	}
-	gotID, exists, valid, err = ReadActiveLogMarkerInRoot(root, "service.err.log")
-	if err != nil || !exists || !valid || gotID != recreatedID {
-		t.Fatalf("active marker after recreation = (%q, %v, %v, %v); want %q", gotID, exists, valid, err, recreatedID)
+	gotMarker, exists, valid, err = ReadActiveLogMarkerInRoot(root, "service.err.log")
+	wantRecreatedMarker := ActiveLogMarker{InstallID: wantInstallID, FileID: recreatedID}
+	if err != nil || !exists || !valid || gotMarker != wantRecreatedMarker {
+		t.Fatalf("active marker after recreation = (%+v, %v, %v, %v); want %+v", gotMarker, exists, valid, err, wantRecreatedMarker)
+	}
+
+	otherInstallDir := filepath.Join(t.TempDir(), "install-b", "logs")
+	otherLogPath := filepath.Join(otherInstallDir, "service.err.log")
+	otherFile, err := OpenRegularServiceLog(otherLogPath)
+	if err != nil {
+		t.Fatalf("OpenRegularServiceLog(install-b) error = %v", err)
+	}
+	if _, err := otherFile.WriteString("install-b-active"); err != nil {
+		_ = otherFile.Close()
+		t.Fatal(err)
+	}
+	otherInfo, err := otherFile.Stat()
+	if err != nil {
+		_ = otherFile.Close()
+		t.Fatal(err)
+	}
+	otherFileID, ok := FileIdentity(otherFile, otherInfo)
+	if !ok || otherFileID == "" {
+		_ = otherFile.Close()
+		t.Fatal("FileIdentity(install-b) returned empty")
+	}
+	if err := otherFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	otherInstallID, err := ActiveLogInstallIdentity(otherInstallDir, "service.err.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetInstallDir := filepath.Join(t.TempDir(), "install-a", "logs")
+	if err := os.MkdirAll(filepath.Dir(targetInstallDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(otherInstallDir, targetInstallDir); err != nil {
+		t.Fatal(err)
+	}
+	replacedLogPath := filepath.Join(targetInstallDir, "service.err.log")
+	if f, err := OpenRegularServiceLog(replacedLogPath); err == nil {
+		_ = f.Close()
+		t.Fatal("OpenRegularServiceLog(cross-install directory replacement) succeeded, want error")
+	}
+	replacedData, err := os.ReadFile(replacedLogPath)
+	if err != nil || string(replacedData) != "install-b-active" {
+		t.Fatalf("replaced cross-install log = %q, %v; want %q", replacedData, err, "install-b-active")
+	}
+	replacedRoot, err := os.OpenRoot(targetInstallDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacedRoot.Close()
+	gotOtherMarker, exists, valid, err := ReadActiveLogMarkerInRoot(replacedRoot, "service.err.log")
+	wantOtherMarker := ActiveLogMarker{InstallID: otherInstallID, FileID: otherFileID}
+	if err != nil || !exists || !valid || gotOtherMarker != wantOtherMarker {
+		t.Fatalf("cross-install active marker = (%+v, %v, %v, %v); want %+v", gotOtherMarker, exists, valid, err, wantOtherMarker)
+	}
+	if err := os.Remove(replacedLogPath); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := OpenRegularServiceLog(replacedLogPath); err == nil {
+		_ = f.Close()
+		t.Fatal("OpenRegularServiceLog(recreate over foreign install marker) succeeded, want error")
+	}
+	gotOtherMarker, exists, valid, err = ReadActiveLogMarkerInRoot(replacedRoot, "service.err.log")
+	if err != nil || !exists || !valid || gotOtherMarker != wantOtherMarker {
+		t.Fatalf("cross-install active marker after refused recreate = (%+v, %v, %v, %v); want %+v", gotOtherMarker, exists, valid, err, wantOtherMarker)
 	}
 
 	markerPath := filepath.Join(dir, ActiveLogMarkerName("service.err.log"))

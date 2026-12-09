@@ -2,6 +2,7 @@ package service
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -13,6 +14,11 @@ import (
 )
 
 const activeLogMarkerMaxBytes = 256
+
+type ActiveLogMarker struct {
+	InstallID string
+	FileID    string
+}
 
 func LogPaths(cfg Config) (string, string) {
 	if cfg.GOOS == "windows" && strings.Contains(cfg.ConfigPath+cfg.HomeDir, `\`) {
@@ -145,7 +151,11 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 		return nil, errors.Join(fmt.Errorf("create service log: %s has multiple links", base), file.Close())
 	}
 	if fileID, ok := FileIdentity(file, opened); ok && fileID != "" {
-		written, markerErr := WriteActiveLogMarkerInRoot(dir, dirBefore, root, base, fileID, opened, before == nil)
+		installID, installErr := ActiveLogInstallIdentity(dir, base)
+		if installErr != nil {
+			return nil, errors.Join(fmt.Errorf("resolve service log installation identity: %w", installErr), file.Close())
+		}
+		written, markerErr := WriteActiveLogMarkerInRoot(dir, dirBefore, root, base, installID, fileID, opened, before == nil)
 		if markerErr != nil {
 			return nil, errors.Join(fmt.Errorf("record service log identity: %w", markerErr), file.Close())
 		}
@@ -154,7 +164,7 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 				return nil, errors.Join(fmt.Errorf("record service log identity: %s changed during open", base), file.Close())
 			}
 		} else if !written {
-			recordedID, exists, valid, readErr := ReadActiveLogMarkerInRoot(root, base)
+			recorded, exists, valid, readErr := ReadActiveLogMarkerInRoot(root, base)
 			if readErr != nil {
 				return nil, errors.Join(fmt.Errorf("verify service log identity: %w", readErr), file.Close())
 			}
@@ -164,7 +174,7 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 			if !valid {
 				return nil, errors.Join(fmt.Errorf("verify service log identity: active log marker %s is not a valid marker", ActiveLogMarkerName(base)), file.Close())
 			}
-			if recordedID != fileID {
+			if recorded.InstallID != installID || recorded.FileID != fileID {
 				return nil, errors.Join(fmt.Errorf("verify service log identity: %s does not match active log identity", base), file.Close())
 			}
 			if !sameOwnedRegularFileInRoot(dir, dirBefore, root, base, opened) {
@@ -175,67 +185,84 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 	return file, nil
 }
 
+func ActiveLogInstallIdentity(dir, base string) (string, error) {
+	if !validRootEntryName(base) {
+		return "", fmt.Errorf("invalid service log name %q", base)
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	resolvedDir, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return "", err
+	}
+	resolvedDir = filepath.Clean(resolvedDir)
+	sum := sha256.Sum256([]byte("detent-service-log-v1\x00" + resolvedDir + "\x00" + base))
+	return hex.EncodeToString(sum[:]), nil
+}
+
 func ActiveLogMarkerName(base string) string {
 	return base + ".active"
 }
 
-func parseActiveLogMarker(raw []byte) (string, bool) {
+func parseActiveLogMarker(raw []byte) (ActiveLogMarker, bool) {
 	fields := strings.Fields(string(raw))
-	if len(fields) != 2 || fields[0] != "active" || fields[1] == "" {
-		return "", false
+	if len(fields) != 3 || fields[0] != "active" || fields[1] == "" || fields[2] == "" {
+		return ActiveLogMarker{}, false
 	}
-	return fields[1], true
+	return ActiveLogMarker{InstallID: fields[1], FileID: fields[2]}, true
 }
 
-func ReadActiveLogMarkerInRoot(dirRoot *os.Root, base string) (fileID string, exists bool, valid bool, retErr error) {
+func ReadActiveLogMarkerInRoot(dirRoot *os.Root, base string) (marker ActiveLogMarker, exists bool, valid bool, retErr error) {
 	markerName := ActiveLogMarkerName(base)
 	if !validRootEntryName(markerName) {
-		return "", false, false, nil
+		return ActiveLogMarker{}, false, false, nil
 	}
 	info, err := dirRoot.Lstat(markerName)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", false, false, nil
+		return ActiveLogMarker{}, false, false, nil
 	}
 	if err != nil {
-		return "", true, false, err
+		return ActiveLogMarker{}, true, false, err
 	}
 	if !info.Mode().IsRegular() || !SingleLinkInRoot(dirRoot, markerName, info) || info.Size() > activeLogMarkerMaxBytes {
-		return "", true, false, nil
+		return ActiveLogMarker{}, true, false, nil
 	}
 	file, err := dirRoot.Open(markerName)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", false, false, nil
+		return ActiveLogMarker{}, false, false, nil
 	}
 	if err != nil {
-		return "", true, false, err
+		return ActiveLogMarker{}, true, false, err
 	}
 	defer func() {
 		retErr = errors.Join(retErr, file.Close())
 	}()
 	openedInfo, err := file.Stat()
 	if err != nil {
-		return "", true, false, err
+		return ActiveLogMarker{}, true, false, err
 	}
 	if !openedInfo.Mode().IsRegular() || !SingleLinkFile(file, openedInfo) || !os.SameFile(openedInfo, info) || openedInfo.Size() > activeLogMarkerMaxBytes {
-		return "", true, false, nil
+		return ActiveLogMarker{}, true, false, nil
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, activeLogMarkerMaxBytes+1))
 	if err != nil {
-		return "", true, false, err
+		return ActiveLogMarker{}, true, false, err
 	}
 	if len(raw) > activeLogMarkerMaxBytes {
-		return "", true, false, nil
+		return ActiveLogMarker{}, true, false, nil
 	}
-	parsedID, ok := parseActiveLogMarker(raw)
+	parsed, ok := parseActiveLogMarker(raw)
 	if !ok {
-		return "", true, false, nil
+		return ActiveLogMarker{}, true, false, nil
 	}
-	return parsedID, true, true, nil
+	return parsed, true, true, nil
 }
 
-func WriteActiveLogMarkerInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base, fileID string, logInfo os.FileInfo, replace bool) (written bool, retErr error) {
+func WriteActiveLogMarkerInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base, installID, fileID string, logInfo os.FileInfo, replace bool) (written bool, retErr error) {
 	markerName := ActiveLogMarkerName(base)
-	if fileID == "" || logInfo == nil || !validRootEntryName(base) || !validRootEntryName(markerName) {
+	if installID == "" || fileID == "" || logInfo == nil || !validRootEntryName(base) || !validRootEntryName(markerName) {
 		return false, nil
 	}
 	if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, logInfo) {
@@ -249,9 +276,9 @@ func WriteActiveLogMarkerInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Roo
 		if !info.Mode().IsRegular() || !SingleLinkInRoot(dirRoot, markerName, info) || info.Size() > activeLogMarkerMaxBytes {
 			return false, fmt.Errorf("active log marker %s is not a valid marker", markerName)
 		}
-		if _, exists, valid, readErr := ReadActiveLogMarkerInRoot(dirRoot, base); readErr != nil {
+		if existingMarker, exists, valid, readErr := ReadActiveLogMarkerInRoot(dirRoot, base); readErr != nil {
 			return false, readErr
-		} else if exists && !valid {
+		} else if exists && (!valid || existingMarker.InstallID != installID) {
 			return false, fmt.Errorf("active log marker %s is not a valid marker", markerName)
 		}
 		existingInfo = info
@@ -282,7 +309,7 @@ func WriteActiveLogMarkerInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Roo
 			}
 		}
 	}()
-	_, writeErr := io.WriteString(tmpFile, fmt.Sprintf("active %s\n", fileID))
+	_, writeErr := io.WriteString(tmpFile, fmt.Sprintf("active %s %s\n", installID, fileID))
 	closeErr := tmpFile.Close()
 	if err := errors.Join(writeErr, closeErr); err != nil {
 		return false, err
