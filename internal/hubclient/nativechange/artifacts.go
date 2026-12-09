@@ -263,41 +263,6 @@ func writeLogSegmentOffset(spoolDir string, offset logSegmentOffset) error {
 	return nil
 }
 
-func localFrozenPrefixMatches(spoolDir string, base logSegmentOffset, objects int, totalBytes int64) (bool, error) {
-	if spoolDir == "" || base.Pending {
-		return false, nil
-	}
-	if objects < base.Sequence || totalBytes < base.Bytes {
-		return false, nil
-	}
-	if objects == base.Sequence {
-		return totalBytes == base.Bytes, nil
-	}
-	info, err := os.Stat(filepath.Join(spoolDir, "log"))
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	expectedLocalBytes := totalBytes - base.Bytes
-	if info.Size() < expectedLocalBytes {
-		return false, nil
-	}
-	var frozenBytes int64
-	for seq := base.Sequence; seq < objects; seq++ {
-		partInfo, err := os.Stat(filepath.Join(spoolDir, "part-"+strconv.Itoa(seq)))
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		frozenBytes += partInfo.Size()
-	}
-	return frozenBytes == expectedLocalBytes, nil
-}
-
 func readArtifactManifest(ctx context.Context, native *api.NativeClient, ref artifact.Reference) (artifact.Manifest, error) {
 	grant, err := native.ArtifactGrant(ctx, tracker.NativeWorkItemID(ref.WorkItemID), ref.ArtifactID, ref.Revision)
 	if err != nil {
@@ -352,75 +317,107 @@ func readArtifactManifest(ctx context.Context, native *api.NativeClient, ref art
 	return manifest, nil
 }
 
-func verifyLocalLogPrefix(ctx context.Context, native *api.NativeClient, spoolDir string, ref artifact.Reference, base logSegmentOffset) (localExists bool, verified bool, resultErr error) {
+type localLogPrefixMatch int
+
+const (
+	localLogPrefixAbsent localLogPrefixMatch = iota
+	localLogPrefixFull
+	localLogPrefixTruncated
+)
+
+func verifyLocalLogPrefix(ctx context.Context, native *api.NativeClient, spoolDir string, ref artifact.Reference, base logSegmentOffset) (match localLogPrefixMatch, resultErr error) {
 	if base.Sequence > ref.Objects || base.Bytes > ref.Bytes {
-		return false, false, fmt.Errorf("reconcile log artifact %s: local log offset (%d, %d) exceeds acknowledged receipt (%d, %d): %w", ref.ArtifactID, base.Sequence, base.Bytes, ref.Objects, ref.Bytes, artifact.ErrConflict)
+		return localLogPrefixAbsent, fmt.Errorf("reconcile log artifact %s: local log offset (%d, %d) exceeds acknowledged receipt (%d, %d): %w", ref.ArtifactID, base.Sequence, base.Bytes, ref.Objects, ref.Bytes, artifact.ErrConflict)
 	}
 	if base.Sequence == ref.Objects && base.Bytes != ref.Bytes {
-		return false, false, fmt.Errorf("reconcile log artifact %s: local log offset bytes %d != acknowledged receipt %d: %w", ref.ArtifactID, base.Bytes, ref.Bytes, artifact.ErrIntegrity)
+		return localLogPrefixAbsent, fmt.Errorf("reconcile log artifact %s: local log offset bytes %d != acknowledged receipt %d: %w", ref.ArtifactID, base.Bytes, ref.Bytes, artifact.ErrIntegrity)
 	}
 	if spoolDir == "" {
-		return false, false, nil
+		return localLogPrefixAbsent, nil
 	}
 	logPath := filepath.Join(spoolDir, "log")
 	info, err := os.Stat(logPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, false, nil
+		return localLogPrefixAbsent, nil
 	}
 	if err != nil {
-		return false, false, err
+		return localLogPrefixAbsent, err
 	}
 	if info.Size() == 0 {
-		return false, false, nil
+		return localLogPrefixAbsent, nil
 	}
 	if ref.Objects == base.Sequence {
-		return true, true, nil
+		return localLogPrefixFull, nil
 	}
 	expectedLocalBytes := ref.Bytes - base.Bytes
-	if info.Size() < expectedLocalBytes {
-		return true, false, fmt.Errorf("reconcile log artifact %s: local log size %d is shorter than acknowledged prefix %d: %w", ref.ArtifactID, info.Size(), expectedLocalBytes, artifact.ErrConflict)
-	}
 	manifest, err := readArtifactManifest(ctx, native, ref)
 	if err != nil {
-		return true, false, err
+		return localLogPrefixAbsent, err
 	}
 	file, err := os.Open(logPath)
 	if err != nil {
-		return true, false, err
+		return localLogPrefixAbsent, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
 	var offset int64
+	truncated := info.Size() < expectedLocalBytes
 	for seq, obj := range manifest.Objects {
 		if obj.Sequence != seq || obj.Offset != offset || obj.Size < 0 {
-			return true, false, fmt.Errorf("verify log manifest %s object %d: %w", ref.ArtifactID, seq, artifact.ErrIntegrity)
+			return localLogPrefixAbsent, fmt.Errorf("verify log manifest %s object %d: %w", ref.ArtifactID, seq, artifact.ErrIntegrity)
 		}
 		if seq < base.Sequence {
 			offset += obj.Size
 			continue
 		}
 		if seq == base.Sequence && offset != base.Bytes {
-			return true, false, fmt.Errorf("reconcile log artifact %s: local log offset %d != manifest part %d offset %d: %w", ref.ArtifactID, base.Bytes, seq, offset, artifact.ErrIntegrity)
+			return localLogPrefixAbsent, fmt.Errorf("reconcile log artifact %s: local log offset %d != manifest part %d offset %d: %w", ref.ArtifactID, base.Bytes, seq, offset, artifact.ErrIntegrity)
+		}
+		localPos := offset - base.Bytes
+		if localPos >= info.Size() {
+			offset += obj.Size
+			continue
+		}
+		if localPos+obj.Size > info.Size() {
+			frozen, frozenErr := os.ReadFile(filepath.Join(spoolDir, "part-"+strconv.Itoa(seq)))
+			if frozenErr != nil && !errors.Is(frozenErr, os.ErrNotExist) {
+				return localLogPrefixAbsent, frozenErr
+			}
+			if frozenErr != nil || int64(len(frozen)) != obj.Size || artifact.Digest(frozen) != obj.SHA256 {
+				return localLogPrefixAbsent, fmt.Errorf("reconcile log artifact %s: local log size %d is shorter than acknowledged prefix %d: %w", ref.ArtifactID, info.Size(), expectedLocalBytes, artifact.ErrConflict)
+			}
+			buf := make([]byte, info.Size()-localPos)
+			if _, err := file.ReadAt(buf, localPos); err != nil {
+				return localLogPrefixAbsent, fmt.Errorf("read local log prefix part %d: %w", seq, err)
+			}
+			if !bytes.Equal(buf, frozen[:len(buf)]) {
+				return localLogPrefixAbsent, fmt.Errorf("reconcile log artifact %s: local log prefix mismatch at part %d: %w", ref.ArtifactID, seq, artifact.ErrIntegrity)
+			}
+			offset += obj.Size
+			continue
 		}
 		buf := make([]byte, obj.Size)
-		if _, err := file.ReadAt(buf, offset-base.Bytes); err != nil {
-			return true, false, fmt.Errorf("read local log prefix part %d: %w", seq, err)
+		if _, err := file.ReadAt(buf, localPos); err != nil {
+			return localLogPrefixAbsent, fmt.Errorf("read local log prefix part %d: %w", seq, err)
 		}
 		if artifact.Digest(buf) != obj.SHA256 {
-			return true, false, fmt.Errorf("reconcile log artifact %s: local log prefix mismatch at part %d: %w", ref.ArtifactID, seq, artifact.ErrIntegrity)
+			return localLogPrefixAbsent, fmt.Errorf("reconcile log artifact %s: local log prefix mismatch at part %d: %w", ref.ArtifactID, seq, artifact.ErrIntegrity)
 		}
 		frozen, frozenErr := os.ReadFile(filepath.Join(spoolDir, "part-"+strconv.Itoa(seq)))
 		if frozenErr == nil && !bytes.Equal(frozen, buf) {
-			return true, false, fmt.Errorf("reconcile log artifact %s: frozen part %d mismatch: %w", ref.ArtifactID, seq, artifact.ErrIntegrity)
+			return localLogPrefixAbsent, fmt.Errorf("reconcile log artifact %s: frozen part %d mismatch: %w", ref.ArtifactID, seq, artifact.ErrIntegrity)
 		}
 		if frozenErr != nil && !errors.Is(frozenErr, os.ErrNotExist) {
-			return true, false, frozenErr
+			return localLogPrefixAbsent, frozenErr
 		}
 		offset += obj.Size
 	}
 	if offset != ref.Bytes {
-		return true, false, fmt.Errorf("verify log manifest %s total bytes: %w", ref.ArtifactID, artifact.ErrIntegrity)
+		return localLogPrefixAbsent, fmt.Errorf("verify log manifest %s total bytes: %w", ref.ArtifactID, artifact.ErrIntegrity)
 	}
-	return true, true, nil
+	if truncated {
+		return localLogPrefixTruncated, nil
+	}
+	return localLogPrefixFull, nil
 }
 
 func validateVerifiedObjects(artifactID string, objects []artifact.Object) (int64, error) {
@@ -478,25 +475,11 @@ func (a *nativeArtifacts) latestLogReceiptLocked(ctx context.Context, native *ap
 	return latest, found, nil
 }
 
-func localUnacknowledgedLogReplayable(spoolDir string) (replayable bool, resultErr error) {
-	if spoolDir == "" {
+func localUnacknowledgedLogReplayable(spoolDir string, base logSegmentOffset, artifactID string, objects []artifact.Object, totalBytes int64) (replayable bool, resultErr error) {
+	if spoolDir == "" || base.Pending || len(objects) == 0 {
 		return false, nil
 	}
-	segOffset, _, err := readLogSegmentOffset(spoolDir)
-	if err != nil {
-		return false, err
-	}
-	if segOffset.Pending || segOffset.Sequence != 0 || segOffset.Bytes != 0 {
-		return false, nil
-	}
-	part0, err := os.ReadFile(filepath.Join(spoolDir, "part-0"))
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if len(part0) == 0 {
+	if len(objects) < base.Sequence || totalBytes < base.Bytes {
 		return false, nil
 	}
 	logFile, err := os.Open(filepath.Join(spoolDir, "log"))
@@ -511,14 +494,45 @@ func localUnacknowledgedLogReplayable(spoolDir string) (replayable bool, resultE
 	if err != nil {
 		return false, err
 	}
-	if info.Size() < int64(len(part0)) {
+	expectedLocalBytes := totalBytes - base.Bytes
+	if info.Size() < expectedLocalBytes {
 		return false, nil
 	}
-	prefix := make([]byte, len(part0))
-	if _, err := logFile.ReadAt(prefix, 0); err != nil {
-		return false, err
+	var offset int64
+	for seq, obj := range objects {
+		if obj.Sequence != seq || obj.Offset != offset || obj.Size < 0 {
+			return false, fmt.Errorf("verify log artifact %s object %d: %w", artifactID, seq, artifact.ErrIntegrity)
+		}
+		if seq < base.Sequence {
+			offset += obj.Size
+			continue
+		}
+		if seq == base.Sequence && offset != base.Bytes {
+			return false, fmt.Errorf("reconcile log artifact %s: local log offset %d != object %d offset %d: %w", artifactID, base.Bytes, seq, offset, artifact.ErrIntegrity)
+		}
+		if obj.Size == 0 {
+			return false, nil
+		}
+		frozen, err := os.ReadFile(filepath.Join(spoolDir, "part-"+strconv.Itoa(seq)))
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if int64(len(frozen)) != obj.Size {
+			return false, nil
+		}
+		buf := make([]byte, obj.Size)
+		if _, err := logFile.ReadAt(buf, offset-base.Bytes); err != nil {
+			return false, err
+		}
+		if !bytes.Equal(buf, frozen) || artifact.Digest(buf) != obj.SHA256 {
+			return false, nil
+		}
+		offset += obj.Size
 	}
-	return bytes.Equal(prefix, part0), nil
+	return offset == totalBytes, nil
 }
 
 func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *api.NativeClient, u artifact.Upload, ref artifact.Reference, hasRef bool, spoolDir string) error {
@@ -531,16 +545,29 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 		if err != nil {
 			return err
 		}
-		frozenMatched, err := localFrozenPrefixMatches(spoolDir, segOffset, ref.Objects, ref.Bytes)
-		if err != nil {
-			return err
+		if u.ManifestRevision > ref.Revision {
+			if u.State != "uploading" {
+				return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d (receipt revision %d): %w", u.ArtifactID, u.ManifestRevision, ref.Revision, artifact.ErrConflict)
+			}
+			objects, err := a.client.Objects(ctx, u.ArtifactID)
+			if err != nil {
+				return fmt.Errorf("read log artifact objects %s: %w", u.ArtifactID, err)
+			}
+			totalBytes, err := validateVerifiedObjects(u.ArtifactID, objects)
+			if err != nil {
+				return err
+			}
+			replayable, err := localUnacknowledgedLogReplayable(spoolDir, segOffset, u.ArtifactID, objects, totalBytes)
+			if err != nil {
+				return err
+			}
+			if !replayable {
+				return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d (receipt revision %d): %w", u.ArtifactID, u.ManifestRevision, ref.Revision, artifact.ErrConflict)
+			}
 		}
-		if u.ManifestRevision > ref.Revision && !frozenMatched {
-			return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d (receipt revision %d): %w", u.ArtifactID, u.ManifestRevision, ref.Revision, artifact.ErrConflict)
-		}
-		var logExists, prefixVerified bool
+		prefixMatch := localLogPrefixAbsent
 		if !finalized && ref.Objects > 0 && !segOffset.Pending {
-			logExists, prefixVerified, err = verifyLocalLogPrefix(ctx, native, spoolDir, ref, segOffset)
+			prefixMatch, err = verifyLocalLogPrefix(ctx, native, spoolDir, ref, segOffset)
 			if err != nil {
 				return err
 			}
@@ -551,13 +578,18 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 		}
 		a.sequence = ref.Objects
 		if ref.Objects > 0 {
-			if prefixVerified {
+			if prefixMatch == localLogPrefixFull {
 				a.uploaded = ref.Bytes - segOffset.Bytes
 				a.logBaseBytes = segOffset.Bytes
 				if segOffset.Sequence > 0 && a.log.State != "complete" {
 					a.incomplete = true
 				}
-			} else if !logExists || segOffset.Pending {
+			} else {
+				if prefixMatch == localLogPrefixTruncated && !finalized && spoolDir != "" {
+					if err := os.Remove(filepath.Join(spoolDir, "log")); err != nil && !errors.Is(err, os.ErrNotExist) {
+						return err
+					}
+				}
 				a.uploaded = 0
 				a.logBaseBytes = ref.Bytes
 				if !finalized && spoolDir != "" {
@@ -583,7 +615,22 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 		if u.State != "uploading" {
 			return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
 		}
-		replayable, err := localUnacknowledgedLogReplayable(spoolDir)
+		segOffset, _, err := readLogSegmentOffset(spoolDir)
+		if err != nil {
+			return err
+		}
+		if segOffset.Pending || segOffset.Sequence != 0 || segOffset.Bytes != 0 {
+			return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
+		}
+		objects, err := a.client.Objects(ctx, u.ArtifactID)
+		if err != nil {
+			return fmt.Errorf("read log artifact objects %s: %w", u.ArtifactID, err)
+		}
+		totalBytes, err := validateVerifiedObjects(u.ArtifactID, objects)
+		if err != nil {
+			return err
+		}
+		replayable, err := localUnacknowledgedLogReplayable(spoolDir, segOffset, u.ArtifactID, objects, totalBytes)
 		if err != nil {
 			return err
 		}

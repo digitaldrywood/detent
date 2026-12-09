@@ -239,6 +239,7 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 		finalizeOnOriginal        bool
 		keepWorkspace             bool
 		deleteLogFile             bool
+		truncateLogAfterPart0     bool
 		deleteLogPart0            bool
 		corruptLocalLog           bool
 		corruptLocalBase          bool
@@ -421,6 +422,17 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			verifyFinalLogContents: true,
 		},
 		{
+			name:                   "two unacknowledged committed parts with log truncated after part-0 is rejected until receipt arrives then finalizes interrupted",
+			publishAfterPart0:      false,
+			appendSecondPart:       true,
+			keepWorkspace:          true,
+			truncateLogAfterPart0:  true,
+			wantLogState:           "interrupted",
+			wantLogObjects:         2,
+			wantResumeParts:        0,
+			verifyFinalLogContents: true,
+		},
+		{
 			name:              "configured service returning fresh log reservation ID rejects mismatch before appending or finalizing",
 			publishAfterPart0: true,
 			freshReserveLog:   true,
@@ -552,11 +564,13 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			var committedPart1 string
 			if tc.appendSecondPart {
 				part1 := strings.Repeat("b", 64<<10)
 				if err := e1.ArtifactLog(ctx, part1); err != nil {
 					t.Fatal(err)
 				}
+				committedPart1 = (unuploaded + part1)[:64<<10]
 			}
 			var origDiffID string
 			var origDiffParts int
@@ -692,6 +706,12 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				if tc.deleteLogFile {
 					logPath := filepath.Join(dir1, ".detent", "artifacts", e1.data.AttemptID, "log")
 					if err := os.Remove(logPath); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.truncateLogAfterPart0 {
+					logPath := filepath.Join(dir1, ".detent", "artifacts", e1.data.AttemptID, "log")
+					if err := os.Truncate(logPath, int64(len(part0))); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -888,6 +908,13 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				if parts, finalizes := tracked.snapshot(); len(parts) != 0 || len(finalizes) != 0 {
 					t.Fatalf("unacknowledged log part triggered writes before receipt arrived: parts=%+v finalizes=%+v", parts, finalizes)
 				}
+				u, err := tracked.service.Upload(ctx, origLogID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if u.State != "uploading" {
+					t.Fatalf("upload state before receipt arrived = %q, want uploading", u.State)
+				}
 				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
 					t.Fatal(err)
 				}
@@ -940,8 +967,8 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			var diffParts []recordedPartUpload
 			for _, call := range resumeParts {
 				if call.ArtifactID == origLogID {
-					if call.Sequence == 0 {
-						t.Fatalf("repeated committed part 0 for %s: %+v", origLogID, resumeParts)
+					if call.Sequence == 0 || (tc.appendSecondPart && call.Sequence == 1) {
+						t.Fatalf("repeated committed part %d for %s: %+v", call.Sequence, origLogID, resumeParts)
 					}
 					logParts = append(logParts, call)
 				}
@@ -1083,7 +1110,9 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				t.Fatalf("final log receipt objects = %d, want %d", logRef.Objects, tc.wantLogObjects)
 			}
 			wantTail := tc.spoolAfterResume + tc.appendAfterResume
-			if tc.secondRestartPublishPart1 {
+			if tc.truncateLogAfterPart0 {
+				wantTail = committedPart1 + wantTail
+			} else if tc.secondRestartPublishPart1 {
 				wantTail = publishedSecondPart + wantTail
 			} else if tc.secondRestartTail != "" {
 				wantTail = tc.secondRestartTail + wantTail
