@@ -852,9 +852,6 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, request Rete
 			failures = append(failures, err)
 		}
 	}
-	if _, err := l.runGit(ctx, "worktree", "prune"); err != nil {
-		failures = append(failures, err)
-	}
 	return errors.Join(failures...)
 }
 

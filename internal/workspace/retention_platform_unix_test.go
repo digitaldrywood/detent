@@ -60,6 +60,7 @@ func TestRetentionWorkspaceSetupRemoval(t *testing.T) {
 			registerHookDaemonScanner(t, daemon, sibling)
 
 			source := gitfixture.SourceRepo(t)
+			attachBareOrigin(t, source)
 			root := filepath.Join(t.TempDir(), "workspaces")
 			opts := LocalGitOptions{
 				Root:       root,
