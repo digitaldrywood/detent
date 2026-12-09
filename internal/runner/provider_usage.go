@@ -268,15 +268,20 @@ func (u *ProviderUsage) ObserveModelCatalogError(backend, identity string, err e
 		u.modelCatalogs = make(map[modelCatalogKey]providerModelCatalog)
 	}
 	key := modelCatalogKey{backend: backend, identity: identity}
+	if !observedAt.IsZero() {
+		observedAt = observedAt.UTC()
+	}
 	if existing, exists := u.modelCatalogs[key]; exists {
 		if existing.discovered {
-			return
+			if !isProviderAuthRequiredError(err) {
+				return
+			}
+			if !observedAt.IsZero() && existing.observedAt.After(observedAt) {
+				return
+			}
 		}
 	} else if len(u.modelCatalogs) >= 64 {
 		return
-	}
-	if !observedAt.IsZero() {
-		observedAt = observedAt.UTC()
 	}
 	u.modelCatalogs[key] = providerModelCatalog{
 		observedAt: observedAt,
@@ -289,7 +294,7 @@ func safeCatalogError(err error) error {
 		return nil
 	}
 	switch {
-	case errors.Is(err, ErrSubscriptionAuthRequired):
+	case isProviderAuthRequiredError(err):
 		return ErrSubscriptionAuthRequired
 	case errors.Is(err, ErrInvalidModelCatalog):
 		return ErrInvalidModelCatalog
@@ -641,6 +646,7 @@ func (u *ProviderUsage) observeAvailabilityLocked(backend, availability string, 
 }
 
 func (u *ProviderUsage) availabilityFromCapacityLocked(backend string, observation CapacityObservation, observedAt time.Time) (string, time.Time, time.Time) {
+	_, _, incomingAt := availabilityFromRateLimits(observation.RateLimits)
 	limitAvail, limitReset, limitObserved := u.availabilityFromRateLimitsLocked(backend, observation.RateLimits)
 	at := limitObserved
 	if at.IsZero() && !observedAt.IsZero() {
@@ -652,6 +658,13 @@ func (u *ProviderUsage) availabilityFromCapacityLocked(backend string, observati
 	availability := limitAvail
 	if observation.Status.Exhausted {
 		availability = "exhausted"
+		if limitAvail != "exhausted" {
+			if !incomingAt.IsZero() {
+				at = incomingAt
+			} else if !observedAt.IsZero() {
+				at = observedAt.UTC()
+			}
+		}
 	} else if availability == "" {
 		availability = "unknown"
 	}
@@ -699,6 +712,18 @@ func rateLimitBucketExhausted(bucket *telemetry.RateLimitBucket) bool {
 
 func availabilityFromWindows(windows []providercapacity.UsageWindow, exhaustedByKind map[string]bool, at time.Time) (string, time.Time, time.Time) {
 	var newestObserved time.Time
+	for _, window := range windows {
+		if window.ObservedAt.IsZero() {
+			continue
+		}
+		if obs := window.ObservedAt.UTC(); obs.After(newestObserved) {
+			newestObserved = obs
+		}
+	}
+	evalAt := at.UTC()
+	if newestObserved.After(evalAt) {
+		evalAt = newestObserved
+	}
 	var hasUsage bool
 	var exhausted bool
 	var exhaustedReset time.Time
@@ -708,9 +733,6 @@ func availabilityFromWindows(windows []providercapacity.UsageWindow, exhaustedBy
 			continue
 		}
 		obs := window.ObservedAt.UTC()
-		if obs.After(newestObserved) {
-			newestObserved = obs
-		}
 		windowExhausted, hasExplicit := exhaustedByKind[window.Kind]
 		if !hasExplicit && window.PercentUsed != nil {
 			windowExhausted = *window.PercentUsed >= 100
@@ -721,9 +743,9 @@ func availabilityFromWindows(windows []providercapacity.UsageWindow, exhaustedBy
 		hasUsage = true
 		var resetActive bool
 		if window.ResetAt.IsZero() {
-			resetActive = at.Sub(obs) <= ProviderAvailabilityMaxAge
+			resetActive = evalAt.Sub(obs) <= ProviderAvailabilityMaxAge
 		} else {
-			resetActive = window.ResetAt.After(at)
+			resetActive = window.ResetAt.After(evalAt)
 		}
 		if windowExhausted && resetActive {
 			exhausted = true

@@ -992,6 +992,80 @@ func TestProviderUsagePoller(t *testing.T) {
 			}
 			cancel2()
 			<-done2
+
+			// Case 3: successful discovery followed by sign-out excludes the signed-out backend and yields ErrCatalogUnavailable when sole backend.
+			usage3 := &runner.ProviderUsage{}
+			var signedOut atomic.Bool
+			pollerCtx3, cancel3 := context.WithCancel(t.Context())
+			done3 := make(chan struct{})
+			go func() {
+				defer close(done3)
+				runProviderUsagePoller(pollerCtx3, providerUsagePoller{
+					configuration: func() globalconfig.Config { return cfg },
+					usage:         usage3,
+					interval:      time.Hour,
+					jitter:        func(d time.Duration) time.Duration { return d },
+					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+						return fakePollerCatalogAndCapacityBackend{
+							account: backend.ID + "-home",
+							list: func(context.Context, runner.AgentProcessRequest) ([]runner.AgentModel, error) {
+								if backend.ID == "codex" && signedOut.Load() {
+									return nil, runner.ErrSubscriptionAuthRequired
+								}
+								return []runner.AgentModel{{ID: backend.ID + "-valid", Model: backend.ID + "-valid"}}, nil
+							},
+							read: func(context.Context) (runner.CapacityObservation, error) {
+								now := time.Now().UTC()
+								pct := 15.0
+								return runner.CapacityObservation{
+									Billing: "subscription",
+									RateLimits: &telemetry.RateLimits{
+										Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &pct, ObservedAt: &now},
+									},
+								}, nil
+							},
+						}, nil
+					},
+				})
+			}()
+
+			synctest.Wait()
+			source3 := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", time.Now, providerReportProbes{
+				models: cachedProviderModels(usage3),
+			}, usage3)
+			initialReports, err := source3()
+			if err != nil || len(initialReports) != 2 {
+				t.Fatalf("before sign-out, source3() = (%+v, %v), want 2 reports", initialReports, err)
+			}
+
+			signedOut.Store(true)
+			time.Sleep(time.Hour)
+			synctest.Wait()
+
+			peerReports, err := source3()
+			if err != nil || len(peerReports) != 1 || peerReports[0].Backend != "claude" {
+				t.Fatalf("after codex sign-out with healthy peer, source3() = (%+v, %v), want only claude", peerReports, err)
+			}
+
+			soleCfg := globalconfig.Config{
+				Global: globalconfig.Settings{
+					MaxConcurrentAgents: 1,
+					Agents: workflowconfig.Agents{
+						Backends: []workflowconfig.AgentBackend{
+							{ID: "codex", Kind: workflowconfig.AgentBackendCodex},
+						},
+					},
+				},
+			}
+			soleSource := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return soleCfg }, "example-runner", time.Now, providerReportProbes{
+				models: cachedProviderModels(usage3),
+			}, usage3)
+			soleReports, soleErr := soleSource()
+			if len(soleReports) != 0 || !errors.Is(soleErr, providercapacity.ErrCatalogUnavailable) || !errors.Is(soleErr, runner.ErrSubscriptionAuthRequired) {
+				t.Fatalf("sole backend after sign-out = (%+v, %v), want ErrCatalogUnavailable wrapping ErrSubscriptionAuthRequired", soleReports, soleErr)
+			}
+			cancel3()
+			<-done3
 		})
 	})
 }

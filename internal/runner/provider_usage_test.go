@@ -694,6 +694,38 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 		if snap.Availability != "available" || !snap.ResetAt.IsZero() {
 			t.Fatalf("after weekly reset passed, snapshot = %+v, want available with zero reset", snap)
 		}
+
+		delayedBeforeResetAt := weeklyReset.Add(-time.Second)
+		delayedFiveHourReset := delayedBeforeResetAt.Add(5 * time.Hour)
+		p60 := 60.0
+		if err := usage.PollProvider(t.Context(), cfg, capacityReadBackend{
+			account: "codex-home",
+			read: func(context.Context) (CapacityObservation, error) {
+				return CapacityObservation{
+					Billing: "subscription",
+					Status:  CapacityStatus{Available: true},
+					RateLimits: &telemetry.RateLimits{
+						Primary: &telemetry.RateLimitBucket{
+							WindowKind:  "five_hour",
+							PercentUsed: &p60,
+							ResetAt:     &delayedFiveHourReset,
+							ObservedAt:  &delayedBeforeResetAt,
+						},
+					},
+				}, nil
+			},
+		}, delayedBeforeResetAt); err != nil {
+			t.Fatal(err)
+		}
+		snap = usage.Snapshot(cfg.ID)
+		if snap.Availability != "available" || !snap.ResetAt.IsZero() {
+			t.Fatalf("delayed pre-reset five_hour poll restored expired weekly exhaustion: %+v", snap)
+		}
+		for _, w := range snap.Windows {
+			if w.Kind == "five_hour" && (w.PercentUsed == nil || *w.PercentUsed != p25) {
+				t.Fatalf("delayed pre-reset poll overwrote five_hour window: %+v", w)
+			}
+		}
 	})
 
 	t.Run("model catalog caching preserves discovery and skips capacity probe when auth is required", func(t *testing.T) {
@@ -715,8 +747,10 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 					return nil, transientErr
 				case 3:
 					return []AgentModel{{ID: "gpt-test", Model: "gpt-test"}}, nil
-				default:
+				case 4:
 					return nil, transientErr
+				default:
+					return nil, ErrSubscriptionAuthRequired
 				}
 			},
 			read: func(context.Context) (CapacityObservation, error) {
@@ -776,6 +810,20 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 		}
 		if models, ok, err := usage.ModelCatalogStatus(cfg.ID, identity); !ok || err != nil || len(models) != 1 || models[0].ID != "gpt-test" {
 			t.Fatalf("ModelCatalogStatus after later transient failure = (%+v, %t, %v), want prior valid catalog with nil error", models, ok, err)
+		}
+
+		readsBeforeSignOut := readCalls.Load()
+		if err := usage.PollProvider(t.Context(), cfg, backend, base.Add(4*time.Minute)); !errors.Is(err, ErrSubscriptionAuthRequired) {
+			t.Fatalf("sign-out PollProvider() err = %v, want ErrSubscriptionAuthRequired", err)
+		}
+		if got := readCalls.Load(); got != readsBeforeSignOut {
+			t.Fatalf("ReadCapacity calls after sign-out = %d, want %d", got, readsBeforeSignOut)
+		}
+		if models, ok := usage.ModelCatalog(cfg.ID, identity); ok || len(models) != 0 {
+			t.Fatalf("ModelCatalog after sign-out = (%+v, %t), want evicted", models, ok)
+		}
+		if _, ok, err := usage.ModelCatalogStatus(cfg.ID, identity); ok || !errors.Is(err, ErrSubscriptionAuthRequired) {
+			t.Fatalf("ModelCatalogStatus after sign-out = (ok=%t, err=%v), want ErrSubscriptionAuthRequired", ok, err)
 		}
 	})
 

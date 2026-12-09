@@ -904,6 +904,63 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			t.Fatalf("zero balance heartbeat report = %+v, want exhausted with ResetAt=%v", exhaustedReports[0], resetAt)
 		}
 	})
+
+	t.Run("delayed pre-reset poll after post-reset active update keeps heartbeat available with no reset", func(t *testing.T) {
+		usage := &runner.ProviderUsage{}
+		noon := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+		initialAt := noon.Add(-time.Hour)
+		activeAt := noon.Add(time.Second)
+		delayedAt := noon.Add(-time.Second)
+		fiveHourReset := activeAt.Add(5 * time.Hour)
+		p100 := 100.0
+		p20 := 20.0
+		p60 := 60.0
+
+		usage.Observe("codex", &telemetry.RateLimits{
+			Secondary: &telemetry.RateLimitBucket{
+				WindowKind:  "weekly",
+				PercentUsed: &p100,
+				Status:      telemetry.RateLimitStatusExhausted,
+				ResetAt:     &noon,
+				ObservedAt:  &initialAt,
+			},
+		})
+		usage.ObserveUpdate("codex", runner.AgentUpdate{
+			Billing: "subscription",
+			RateLimits: &telemetry.RateLimits{
+				Primary: &telemetry.RateLimitBucket{
+					WindowKind:  "five_hour",
+					PercentUsed: &p20,
+					ResetAt:     &fiveHourReset,
+					ObservedAt:  &activeAt,
+				},
+			},
+		})
+		usage.Observe("codex", &telemetry.RateLimits{
+			Primary: &telemetry.RateLimitBucket{
+				WindowKind:  "five_hour",
+				PercentUsed: &p60,
+				ResetAt:     &fiveHourReset,
+				ObservedAt:  &delayedAt,
+			},
+		})
+
+		heartbeatAt := activeAt.Add(time.Second)
+		reports := withProviderUsageAt([]providercapacity.Report{{
+			Provider:     "openai",
+			Backend:      "codex",
+			AccountAlias: "runner-alias",
+			Models:       []string{"provider_default"},
+			Availability: "unknown",
+			ObservedAt:   heartbeatAt,
+		}}, []*runner.ProviderUsage{usage}, heartbeatAt)
+		if err := providercapacity.Validate(reports); err != nil {
+			t.Fatalf("Validate() = %v", err)
+		}
+		if reports[0].Availability != "available" || !reports[0].ResetAt.IsZero() {
+			t.Fatalf("heartbeat report after delayed pre-reset poll = %+v, want available with zero reset", reports[0])
+		}
+	})
 }
 
 type fakeAntigravityCapacityBackend struct {
