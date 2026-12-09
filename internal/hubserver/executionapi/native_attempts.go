@@ -110,9 +110,6 @@ func ValidateNativeExecution(nativeRejection func(error, string, string) error, 
 			return nativeRejection(hubapi.NativePublicInvalid("Execution step receipt exceeds its bounded payload"), "event_validation", field)
 		}
 	}
-	if data.Runtime != nil && data.Runtime.WorkerLaunch != nil && data.Runtime.WorkerLaunch.PolicyID != data.PolicyID {
-		return nativeRejection(hubapi.NativePublicInvalid("Execution worker policy differs from its lease"), "execution_validation", "data.runtime.worker_launch.policy_id")
-	}
 	if f := data.TerminalFailure; f != nil {
 		if eventType != "run.finished" || data.Sequence <= 0 || f.ObservedAt.IsZero() || data.Outcome == "succeeded" {
 			return nativeRejection(hubapi.NativePublicInvalid("Execution failures require an ordered failed or interrupted terminal event"), "execution_validation", "data.terminal_failure")

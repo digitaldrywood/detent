@@ -27,6 +27,7 @@ type Deps struct {
 	ApplyUsage      func(ctx context.Context, writer billingstore.Writer, now time.Time, receiptID string, completion, heartbeat bool) error
 	Details         func() attachment.DetailStore
 	ContentContext  func(context.Context) context.Context
+	OnUrgentMarked  func(context.Context, tracker.OrganizationID)
 }
 
 type Service struct {
@@ -53,6 +54,9 @@ func (r Change) Delivery(id string, at time.Time) runnerauth.UpdateRequest {
 }
 
 func canonicalTime(at time.Time) time.Time {
+	if at.IsZero() {
+		return time.Time{}
+	}
 	return time.UnixMicro(at.UnixMicro()).UTC()
 }
 

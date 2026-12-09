@@ -834,21 +834,27 @@ func TestPolicyAutoAppliedDefaultBranchRetainsDefinition(t *testing.T) {
 	}
 	seedRevisions(mainProject.ID, false)
 
-	t.Run("human applied history retains previous and current definitions", func(t *testing.T) {
+	t.Run("auto-applied repository history retains previous and current definitions", func(t *testing.T) {
 		var stored policyReadView
 		hubfixture.Decode(t, apiCall(http.MethodGet, hubfixture.ProjectBase(orgID, mainProject.ID)+"/policy", nil, http.StatusOK), &stored)
-		if len(stored.History) != 2 || stored.History[0].Commit != strings.Repeat("b", 40) || stored.History[1].Commit != strings.Repeat("a", 40) {
+		if len(stored.History) != 3 || stored.History[0].Commit != strings.Repeat("c", 40) || stored.History[1].Commit != strings.Repeat("b", 40) || stored.History[2].Commit != strings.Repeat("a", 40) {
 			t.Fatalf("history commits = %+v", stored.History)
 		}
-		applied, original := stored.History[0], stored.History[1]
-		if !reflect.DeepEqual(applied.PreviousDefinition, original.Definition) || !reflect.DeepEqual(applied.Definition, stored.Policy) || applied.PreviousDefinitionDigest != original.DefinitionDigest {
+		latest, applied, original := stored.History[0], stored.History[1], stored.History[2]
+		if !reflect.DeepEqual(latest.PreviousDefinition, applied.Definition) || !reflect.DeepEqual(latest.Definition, stored.Policy) || latest.PreviousDefinitionDigest != applied.DefinitionDigest {
+			t.Fatalf("latest history mismatch: latest=%+v applied=%+v", latest, applied)
+		}
+		if !reflect.DeepEqual(applied.PreviousDefinition, original.Definition) || applied.PreviousDefinitionDigest != original.DefinitionDigest {
 			t.Fatalf("applied history mismatch: applied=%+v original=%+v", applied, original)
 		}
-		if !strings.HasPrefix(applied.RunnerID, "runner_") || !strings.HasPrefix(applied.AppliedBy, "hosted_") {
+		if !strings.HasPrefix(applied.RunnerID, "runner_") || applied.AppliedBy != "repository-default-branch" {
 			t.Fatalf("unexpected actor/runner: runner=%q applied_by=%q", applied.RunnerID, applied.AppliedBy)
 		}
 		if applied.PreviousDefinition.Gates.AutoPromote || !applied.Definition.Gates.AutoPromote {
 			t.Fatalf("unexpected auto_promote transition: prev=%t curr=%t", applied.PreviousDefinition.Gates.AutoPromote, applied.Definition.Gates.AutoPromote)
+		}
+		if len(stored.ObservedPolicies) != 0 {
+			t.Fatalf("expected no conflicting observed policies after auto-adopt: %+v", stored.ObservedPolicies)
 		}
 	})
 

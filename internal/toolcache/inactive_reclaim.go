@@ -359,7 +359,7 @@ func (s *ReleasedScratchReclaimer) Reclaim(ctx context.Context, root string) (do
 	if admission == nil {
 		return false, errCacheInUse
 	}
-	defer func() { err = errors.Join(err, admission.Close()) }()
+	defer func() { err = errors.Join(err, releaseCacheLock(admission)) }()
 	consumers, err := managed.tryLock(ctx, "consumers", false)
 	if err != nil {
 		return false, err
@@ -367,7 +367,7 @@ func (s *ReleasedScratchReclaimer) Reclaim(ctx context.Context, root string) (do
 	if consumers == nil {
 		return false, errCacheInUse
 	}
-	defer func() { err = errors.Join(err, consumers.Close()) }()
+	defer func() { err = errors.Join(err, releaseCacheLock(consumers)) }()
 	epoch, err := readCacheConsumerEpoch(consumers)
 	if err != nil {
 		return false, err

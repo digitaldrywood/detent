@@ -275,6 +275,49 @@ func (s *Reads) readChangeRecordSection(ctx context.Context, scope hubscope.Nati
 	for i := 0; i < count && i < s.deps.ChangeLimit(args); i++ {
 		var sequence int64
 		var raw []byte
+		if cursor.Section != "versions" && cursor.Offset > 0 {
+			row := evidence[i]
+			sequence = row.Sequence
+			if sequence > cursor.Through {
+				pastBoundary = true
+				break
+			}
+			if row.OrganizationID != scope.Organization || row.ChangeID != cursor.Change {
+				return operatortool.ChangeReadPage{}, eventstore.ErrInvalidRecord
+			}
+			matches := row.Kind == strings.TrimSuffix(cursor.Section, "s") && (hubapi.ValueOrEmpty(row.VersionID) == cursor.Version || cursor.Section == "discussion" && hubapi.ValueOrEmpty(row.VersionID) == "")
+			if !matches {
+				return operatortool.ChangeReadPage{}, mutation.ErrConflict
+			}
+			raw, err = content.Evidence(ctx, row)
+			if err != nil {
+				return operatortool.ChangeReadPage{}, err
+			}
+			if !single || used != 0 || cursor.Section != "reviews" {
+				return operatortool.ChangeReadPage{}, operatortool.ChangeRecordTooLarge()
+			}
+			fragment := &tracker.NativeRecoveryPage{NativeReference: tracker.NativeReference{OrganizationID: scope.Organization, ProjectID: scope.Project, WorkItemID: tracker.NativeWorkItemID(args.ItemID)}, Section: cursor.Section, RecordID: strconv.FormatInt(sequence, 10), VersionID: cursor.Version}
+			if err := s.deps.RecoveryRecordFragment(fragment, raw, cursor.Offset, cursor.Digest); err != nil {
+				return operatortool.ChangeReadPage{}, err
+			}
+			result.Fragment = fragment
+			encoded, err := json.Marshal(result)
+			if err != nil {
+				return operatortool.ChangeReadPage{}, err
+			}
+			if excess := len(encoded) + 512 - operatortool.MaxResultBytes; excess > 0 {
+				keep := len(fragment.Data) - (excess+3)*3/4
+				if keep <= 0 {
+					return operatortool.ChangeReadPage{}, operatortool.ChangeRecordTooLarge()
+				}
+				fragment.Data = fragment.Data[:keep]
+			}
+			cursor.Offset, cursor.Digest = fragment.Offset+int64(len(fragment.Data)), fragment.SHA256
+			if cursor.Offset == fragment.TotalBytes {
+				cursor.After, cursor.Offset, cursor.Digest = sequence, 0, ""
+			}
+			break
+		}
 		before := *result.Detail
 		previous, err := json.Marshal(result)
 		if err != nil {
@@ -440,7 +483,7 @@ func (s *Reads) readBoundedChangeSummary(ctx context.Context, scope hubscope.Nat
 		if err != nil {
 			return tracker.ChangeSummary{}, err
 		}
-		if err := AppendBoundedChangeEvidence(&detail, row, raw, s.deps.BoundReview); err != nil {
+		if err := appendSummaryChangeEvidence(&detail, row, raw); err != nil {
 			return tracker.ChangeSummary{}, err
 		}
 	}

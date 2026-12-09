@@ -181,7 +181,7 @@ func TestProviderQueueOrderAndSelectors(t *testing.T) {
 				}
 				candidate := providerClaim(r, issue, "").ProviderCandidates[0]
 				if i == 0 && test.unavailable == "provider" {
-					candidate.Requirement.Model = "unsupported"
+					candidate.Requirement.Backend = "unsupported"
 				}
 				if i == 0 && test.unavailable == "revision" {
 					candidate.Revision++
@@ -347,7 +347,7 @@ func TestProviderPreviewAnswersWhileTheWriterIsHeld(t *testing.T) {
 	r := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
 	r.enroll(t)
 	approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
-	now := f.service.config.Clock()
+	now := f.service.config.Clock().UTC().Truncate(time.Microsecond)
 	report := capacityReport(now)
 	report.MaxConcurrent = 2
 	publishCapacity(t, f, r, report)

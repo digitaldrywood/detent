@@ -3,7 +3,6 @@ package runprogress
 import (
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -325,11 +324,6 @@ func (p *Tracker) recordDeliverableToolCompletion(update Update) {
 			delete(p.deliverableFailures, "pull_request")
 			p.deliverableSuccesses["pull_request"] = true
 			p.deliverableSuccesses["forge_write"] = true
-		case "pull_request_lookup":
-			if PullRequestLookupAdopts(update, p.deliverableRecoveryBranch) {
-				delete(p.deliverableFailures, "pull_request")
-				p.deliverableSuccesses["pull_request"] = true
-			}
 		}
 		return
 	}
@@ -337,9 +331,6 @@ func (p *Tracker) recordDeliverableToolCompletion(update Update) {
 		return
 	}
 	failureClass := invocation.class
-	if invocation.class == "pull_request_lookup" {
-		failureClass = "pull_request"
-	}
 	delete(p.deliverableSuccesses, failureClass)
 	message := MeaningfulDeliverableDetail(invocation.output)
 	if message == "" {
@@ -392,15 +383,6 @@ func (p *Tracker) DeliverableError() error {
 		if err := p.deliverableFailures[class]; err != nil {
 			errs = append(errs, err)
 		}
-	}
-	if len(errs) == 0 && p.deliverableRecoveryBranch != "" && !p.deliverableSuccesses["pull_request"] {
-		errs = append(errs, &DeliverableCommandError{
-			OperationClass: "pull_request",
-			Operation:      "pull request recovery",
-			Arguments:      `{"head":` + strconv.Quote(p.deliverableRecoveryBranch) + `}`,
-			Status:         "failed",
-			Message:        "recovery turn completed without creating or adopting a pull request",
-		})
 	}
 	return errors.Join(errs...)
 }

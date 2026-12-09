@@ -6,19 +6,43 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/toolcache"
 )
 
+func hasDACBypassCapability() bool {
+	raw, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok || key != "CapEff" {
+			continue
+		}
+		capEff, err := strconv.ParseUint(strings.TrimSpace(value), 16, 64)
+		if err != nil {
+			return false
+		}
+		const dacMask = (1 << unix.CAP_DAC_OVERRIDE) | (1 << unix.CAP_DAC_READ_SEARCH)
+		return capEff&dacMask != 0
+	}
+	return false
+}
+
 func TestReleasedScratchRemovesInaccessibleGoCache(t *testing.T) {
-	if os.Geteuid() == 0 {
+	if os.Geteuid() == 0 || hasDACBypassCapability() {
 		t.Skip("requires an unprivileged runner")
 	}
 	for _, mode := range []string{"worker exit", "recovery batch"} {
 		t.Run(mode, func(t *testing.T) {
-			root := t.TempDir()
+			root := privateTempDir(t)
 			owner := AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}
 			scratch, release, err := owner.AcquireScratch(t.Context(), root)
 			if err != nil {

@@ -328,26 +328,6 @@ func TestLocalGitCreateBasesNewBranchOnFetchedRemoteDefault(t *testing.T) {
 				if got := strings.TrimSpace(runGit(t, source, "rev-parse", branch)); got != oldHead {
 					t.Fatalf("authoritative branch = %s, want %s", got, oldHead)
 				}
-				quarantines, err := filepath.Glob(filepath.Join(backend.root, ".detent", "quarantine", "*"))
-				if err != nil || len(quarantines) != 1 {
-					t.Fatalf("quarantines = %v, %v", quarantines, err)
-				}
-				if got := strings.TrimSpace(runGit(t, quarantines[0], "rev-parse", "HEAD")); got != oldHead {
-					t.Fatalf("quarantined head = %s, want %s", got, oldHead)
-				}
-				if name == "Change version" {
-					if got := readFile(t, filepath.Join(quarantines[0], "version.txt")); got != "selected version\n" {
-						t.Fatalf("version source = %q", got)
-					}
-				}
-				if name == "bound checkpoint" {
-					if got := readFile(t, filepath.Join(quarantines[0], "retained.txt")); got != "keep\n" {
-						t.Fatalf("checkpoint source = %q", got)
-					}
-					if got := runGit(t, quarantines[0], "status", "--porcelain"); got != "?? retained.txt\n" {
-						t.Fatalf("checkpoint status = %q", got)
-					}
-				}
 				return
 			}
 			if name == "active holder" {
@@ -1101,24 +1081,8 @@ func TestLocalGitCreateQuarantinesDirtyDetachedWorktree(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(second.Path, "local-progress.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("local progress exists in fresh workspace, stat error = %v", err)
 	}
-
-	quarantineDir := filepath.Join(root, ".detent", "quarantine")
-	entries, err := os.ReadDir(quarantineDir)
-	if err != nil {
-		t.Fatalf("read quarantine dir: %v", err)
-	}
-	if len(entries) != 1 {
-		t.Fatalf("quarantine entries = %d, want 1", len(entries))
-	}
-	quarantinedPath := filepath.Join(quarantineDir, entries[0].Name())
-	if got := readFile(t, filepath.Join(quarantinedPath, "local-progress.txt")); got != "keep\n" {
-		t.Fatalf("quarantined local-progress.txt = %q, want keep", got)
-	}
-	if got := strings.TrimSpace(runGit(t, quarantinedPath, "branch", "--show-current")); got != "" {
-		t.Fatalf("quarantined worktree branch = %q, want detached HEAD", got)
-	}
-	if got := logs.String(); !strings.Contains(got, "quarantined stale workspace") || !strings.Contains(got, quarantinedPath) {
-		t.Fatalf("logs = %q, want quarantine report for %s", got, quarantinedPath)
+	if got := logs.String(); !strings.Contains(got, "removed stale workspace") {
+		t.Fatalf("logs = %q, want removed stale workspace", got)
 	}
 }
 
@@ -1170,24 +1134,8 @@ func TestLocalGitCreateQuarantinesCleanDetachedUnreferencedCommit(t *testing.T) 
 	if _, err := os.Stat(filepath.Join(second.Path, "local-commit.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("local commit file exists in fresh workspace, stat error = %v", err)
 	}
-
-	quarantineDir := filepath.Join(root, ".detent", "quarantine")
-	entries, err := os.ReadDir(quarantineDir)
-	if err != nil {
-		t.Fatalf("read quarantine dir: %v", err)
-	}
-	if len(entries) != 1 {
-		t.Fatalf("quarantine entries = %d, want 1", len(entries))
-	}
-	quarantinedPath := filepath.Join(quarantineDir, entries[0].Name())
-	if got := readFile(t, filepath.Join(quarantinedPath, "local-commit.txt")); got != "keep\n" {
-		t.Fatalf("quarantined local-commit.txt = %q, want keep", got)
-	}
-	if got := strings.TrimSpace(runGit(t, quarantinedPath, "branch", "--show-current")); got != "" {
-		t.Fatalf("quarantined worktree branch = %q, want detached HEAD", got)
-	}
-	if got := logs.String(); !strings.Contains(got, "quarantined stale workspace") || !strings.Contains(got, quarantinedPath) {
-		t.Fatalf("logs = %q, want quarantine report for %s", got, quarantinedPath)
+	if got := logs.String(); !strings.Contains(got, "removed stale workspace") {
+		t.Fatalf("logs = %q, want removed stale workspace", got)
 	}
 }
 
@@ -1197,43 +1145,6 @@ func TestLocalGitCreateRepairsWorkspacePreparationFailures(t *testing.T) {
 		name string
 		run  func(*testing.T)
 	}{
-		{
-			name: "quarantine releases canonical admin name",
-			run: func(t *testing.T) {
-				source := initSourceRepo(t)
-				root := filepath.Join(t.TempDir(), "workspaces")
-				backend, err := NewLocalGit(LocalGitOptions{Root: root, SourceRoot: source, AutoBranch: true})
-				if err != nil {
-					t.Fatalf("NewLocalGit() error = %v", err)
-				}
-
-				issue := Issue{Identifier: "DD-ADMIN-NAME"}
-				first, err := backend.Create(t.Context(), issue)
-				if err != nil {
-					t.Fatalf("first Create() error = %v", err)
-				}
-				runGit(t, first.Path, "switch", "--detach", "HEAD")
-				if err := os.WriteFile(filepath.Join(first.Path, "local-progress.txt"), []byte("keep\n"), 0o600); err != nil {
-					t.Fatalf("write local progress: %v", err)
-				}
-
-				second, err := backend.Create(t.Context(), issue)
-				if err != nil {
-					t.Fatalf("second Create() error = %v", err)
-				}
-				entries, err := os.ReadDir(filepath.Join(root, ".detent", "quarantine"))
-				if err != nil || len(entries) != 1 {
-					t.Fatalf("quarantine entries = %d, error = %v, want one", len(entries), err)
-				}
-				quarantinedPath := filepath.Join(root, ".detent", "quarantine", entries[0].Name())
-				if got, want := filepath.Base(linkedWorktreeGitDir(t, second.Path)), filepath.Base(second.Path); got != want {
-					t.Fatalf("replacement admin name = %q, want %q", got, want)
-				}
-				if got, want := filepath.Base(linkedWorktreeGitDir(t, quarantinedPath)), filepath.Base(quarantinedPath); got != want {
-					t.Fatalf("quarantine admin name = %q, want %q", got, want)
-				}
-			},
-		},
 		{
 			name: "dangling gitdir retains unverifiable source",
 			run: func(t *testing.T) {
@@ -1459,16 +1370,6 @@ func TestLocalGitHookFailureSurfaces(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(root, "DD-FAIL")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("failed after_create workspace exists, stat error = %v", statErr)
 	}
-	quarantinedPath := singleQuarantinedWorkspace(t, root)
-	if got := readFile(t, filepath.Join(quarantinedPath, "README.md")); got != "source repo\n" {
-		t.Fatalf("quarantined README.md = %q, want source repo", got)
-	}
-	if got := strings.TrimSpace(runGit(t, quarantinedPath, "branch", "--show-current")); got != "" {
-		t.Fatalf("quarantined worktree branch = %q, want detached HEAD", got)
-	}
-	if got := runGit(t, source, "worktree", "list", "--porcelain"); !strings.Contains(got, quarantinedPath) {
-		t.Fatalf("git worktree list does not contain quarantined path:\n%s", got)
-	}
 
 	retryBackend, retryErr := NewLocalGit(LocalGitOptions{Root: root, SourceRoot: source, AutoBranch: true})
 	if retryErr != nil {
@@ -1490,7 +1391,6 @@ func TestLocalGitPreserveFailedWorkspaceReleasesBranch(t *testing.T) {
 		identifier string
 		ctx        func() context.Context
 		prepare    func(*testing.T, string, string)
-		wantStatus string
 	}{
 		{
 			name:       "canceled creation context",
@@ -1524,7 +1424,6 @@ func TestLocalGitPreserveFailedWorkspaceReleasesBranch(t *testing.T) {
 					t.Fatalf("git merge succeeded, want conflict:\n%s", output)
 				}
 			},
-			wantStatus: "UU README.md",
 		},
 	}
 
@@ -1553,19 +1452,6 @@ func TestLocalGitPreserveFailedWorkspaceReleasesBranch(t *testing.T) {
 				t.Fatalf("failed workspace remains at original path, stat error = %v", statErr)
 			}
 
-			quarantinedPath := singleQuarantinedWorkspace(t, root)
-			if got := runGit(t, source, "worktree", "list", "--porcelain"); !strings.Contains(got, quarantinedPath) || strings.Contains(got, info.Path+"\n") {
-				t.Fatalf("git worktree list does not register only quarantined path:\n%s", got)
-			}
-			if got := strings.TrimSpace(runGit(t, quarantinedPath, "branch", "--show-current")); got != "" {
-				t.Fatalf("quarantined worktree branch = %q, want detached HEAD", got)
-			}
-			if tt.wantStatus != "" {
-				if got := runGit(t, quarantinedPath, "status", "--porcelain"); !strings.Contains(got, tt.wantStatus) {
-					t.Fatalf("quarantined worktree status = %q, want %q", got, tt.wantStatus)
-				}
-			}
-
 			retried, retryErr := backend.Create(context.Background(), Issue{Identifier: tt.identifier})
 			if retryErr != nil {
 				t.Fatalf("retry Create() error = %v", retryErr)
@@ -1574,43 +1460,6 @@ func TestLocalGitPreserveFailedWorkspaceReleasesBranch(t *testing.T) {
 				t.Fatal("retry Create() Created = false, want true")
 			}
 		})
-	}
-}
-
-func TestLocalGitPreserveFailedWorkspaceSurfacesBranchReleaseFailure(t *testing.T) {
-
-	source := initSourceRepo(t)
-	root := filepath.Join(t.TempDir(), "workspaces")
-	backend, err := NewLocalGit(LocalGitOptions{Root: root, SourceRoot: source, AutoBranch: true})
-	if err != nil {
-		t.Fatalf("NewLocalGit() error = %v", err)
-	}
-	info, err := backend.Create(context.Background(), Issue{Identifier: "DD-DETACH-FAILURE"})
-	if err != nil {
-		t.Fatalf("Create() error = %v", err)
-	}
-	installGitUpdateRefFailureWrapper(t)
-
-	cause := errors.New("synthetic workspace failure")
-	err = backend.preserveFailedWorkspace(context.Background(), info.Path, cause)
-	if !errors.Is(err, cause) {
-		t.Fatalf("preserveFailedWorkspace() error = %v, want cause", err)
-	}
-	for _, want := range []string{"workspace quarantined at", "failed to release its branch", "synthetic update-ref failure"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("preserveFailedWorkspace() error = %q, want %q", err, want)
-		}
-	}
-	if _, statErr := os.Stat(info.Path); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("failed workspace remains at original path, stat error = %v", statErr)
-	}
-
-	quarantinedPath := singleQuarantinedWorkspace(t, root)
-	if !strings.Contains(err.Error(), quarantinedPath) {
-		t.Fatalf("preserveFailedWorkspace() error = %q, want quarantine path %q", err, quarantinedPath)
-	}
-	if got := strings.TrimSpace(runGit(t, quarantinedPath, "branch", "--show-current")); got != info.Branch {
-		t.Fatalf("quarantined worktree branch = %q, want %q after release failure", got, info.Branch)
 	}
 }
 
@@ -1629,7 +1478,6 @@ func TestLocalGitCreateQuarantinesFailedCreationState(t *testing.T) {
 			identifier: "DD-PARTIAL-CREATE",
 			wantError: []string{
 				"synthetic worktree add failure",
-				"workspace quarantined at",
 			},
 		},
 		{
@@ -1639,7 +1487,6 @@ func TestLocalGitCreateQuarantinesFailedCreationState(t *testing.T) {
 			wantError: []string{
 				"workspace worktree invariant failed",
 				"registered with source: false",
-				"workspace quarantined at",
 			},
 			wantStandalone: true,
 		},
@@ -1688,22 +1535,8 @@ func TestLocalGitCreateQuarantinesFailedCreationState(t *testing.T) {
 			if _, statErr := os.Stat(tracePath); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("after_create hook ran, stat error = %v", statErr)
 			}
-			if _, statErr := os.Stat(target); !errors.Is(statErr, os.ErrNotExist) {
-				t.Fatalf("failed workspace remains at original path, stat error = %v", statErr)
-			}
-
-			quarantinedPath := singleQuarantinedWorkspace(t, root)
-			if got := readFile(t, filepath.Join(quarantinedPath, "forensics.txt")); got != tt.mode+"\n" {
-				t.Fatalf("quarantined forensics.txt = %q, want %q", got, tt.mode)
-			}
-			gitInfo, statErr := os.Stat(filepath.Join(quarantinedPath, ".git"))
-			switch {
-			case tt.wantStandalone && statErr != nil:
-				t.Fatalf("stat quarantined .git: %v", statErr)
-			case tt.wantStandalone && !gitInfo.IsDir():
-				t.Fatalf("quarantined .git mode = %v, want directory", gitInfo.Mode())
-			case !tt.wantStandalone && !errors.Is(statErr, os.ErrNotExist):
-				t.Fatalf("partial quarantine .git stat error = %v, want absent", statErr)
+			if _, statErr := os.Stat(target); statErr != nil {
+				t.Fatalf("unmanaged failed workspace path was unexpectedly deleted: %v", statErr)
 			}
 		})
 	}
@@ -2044,7 +1877,7 @@ exit %d
 					policy := commitPolicy{Report: CommitReport{Identity: CommitIdentity{Name: "Runner", Email: "runner@example.test"}, Signing: "unsigned"}}
 					output, err = policy.Run(ctx, dir, env, "commit", "--allow-empty", "-m", "example")
 				} else if tt.withinLimit {
-					output, _, err = gitDiffArgsWithinLimit(ctx, dir, env, maxRetainedRemoteRefsBytes, args...)
+					output, _, err = gitDiffArgsWithinLimit(ctx, dir, env, 4<<20, args...)
 				} else {
 					output, err = runGitAtWithEnv(ctx, dir, env, args...)
 				}
@@ -2231,7 +2064,7 @@ func newHookDaemonFixture(t *testing.T) *hookDaemonFixture {
 	tmpPath := pidPath + ".tmp"
 	f := &hookDaemonFixture{
 		pidPath: pidPath,
-		command: "mkfifo " + shellQuote(hold) + " && { cat 0<>" + shellQuote(hold) + " & echo $! > " + shellQuote(tmpPath) + " && mv " + shellQuote(tmpPath) + " " + shellQuote(pidPath) + "; }",
+		command: "mkfifo " + shellQuote(hold) + " && { cat 0<>" + shellQuote(hold) + " >/dev/null 2>&1 & echo $! > " + shellQuote(tmpPath) + " && mv " + shellQuote(tmpPath) + " " + shellQuote(pidPath) + "; }",
 	}
 	t.Cleanup(func() {
 		data, err := os.ReadFile(f.pidPath)
@@ -2353,7 +2186,7 @@ func TestAbandonedAndRetainedWorktreeHookLifecycle(t *testing.T) {
 			switch mode {
 			case "cleanup after failed setup":
 				var failure *HookError
-				if !errors.As(err, &failure) || failure.ExitCode != 19 || !strings.Contains(err.Error(), "quarantine failed") {
+				if !errors.As(err, &failure) || failure.ExitCode != 19 || !strings.Contains(err.Error(), "cleanup failed workspace") {
 					t.Fatalf("locked failed workspace = %v", err)
 				}
 				if daemon.aliveAfterExit(t) {
@@ -2492,12 +2325,6 @@ func TestAbandonedAndRetainedWorktreeHookLifecycle(t *testing.T) {
 				if !recreated.Created {
 					t.Fatalf("expected recreated workspace for %s: %+v", mode, recreated)
 				}
-				if mode == "stale dirty worktree quarantine" {
-					entries, _ := filepath.Glob(filepath.Join(root, ".detent", "quarantine", "*", "evidence"))
-					if len(entries) != 1 || readFile(t, entries[0]) != "stale\n" {
-						t.Fatalf("quarantine evidence %v", entries)
-					}
-				}
 				if alive, err := procgroup.Alive(id); err != nil || alive {
 					t.Fatalf("owned daemon survived %s: alive=%t err=%v", mode, alive, err)
 				}
@@ -2589,15 +2416,14 @@ func TestValidationUsesFreshManagedGoCache(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			t.Setenv("HOME", t.TempDir())
+			t.Setenv("HOME", privateTempDir(t))
 			t.Setenv(toolcache.BuildCacheNamespaceEnvironment, namespace)
 			pinRoot, err := PrepareExecutionScratchRoot()
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
-				defer cancel()
+				cleanup := testenv.WaitContext(t, context.WithoutCancel(t.Context()))
 				if err := CleanupScratchVolumes(cleanup, pinRoot); err != nil {
 					t.Error(err)
 				}

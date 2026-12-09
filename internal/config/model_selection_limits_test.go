@@ -122,9 +122,9 @@ func TestModelSelectionBackendKindsValidation(t *testing.T) {
 	}{
 		{"empty slice", true, []string{}, true},
 		{"all supported kinds", true, []string{AgentBackendCodex, AgentBackendClaudeCode, AgentBackendAntigravity, AgentBackendPiAgent, AgentBackendOpenCode}, true},
-		{"rejects backend alias claude-design when enabled", true, []string{"claude-design"}, false},
-		{"rejects backend alias claude-design when disabled", false, []string{"claude-design"}, false},
-		{"rejects mixed valid and alias", true, []string{AgentBackendCodex, "claude-design"}, false},
+		{"rejects backend alias claude-alt when enabled", true, []string{"claude-alt"}, false},
+		{"rejects backend alias claude-alt when disabled", false, []string{"claude-alt"}, false},
+		{"rejects mixed valid and alias", true, []string{AgentBackendCodex, "claude-alt"}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			policy := SolFirstModelSelection()

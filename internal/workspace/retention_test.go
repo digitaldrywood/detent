@@ -650,6 +650,8 @@ func TestAttemptWorkspaceRetention(t *testing.T) {
 		heldSession    bool
 		dirtyCheckout  bool
 		unpushedCommit bool
+		readOnlyFiles  bool
+		unrecorded     bool
 		completed      bool
 		scanErrExec    bool
 		otherOrg       bool
@@ -660,11 +662,12 @@ func TestAttemptWorkspaceRetention(t *testing.T) {
 		wantErr        bool
 	}{
 		{name: "expired attempt removed with execution dir", age: 2 * time.Hour, wantRemoved: true, wantExecRemove: true},
-		{name: "boundary age removed", age: time.Hour, wantRemoved: true, wantExecRemove: true},
-		{name: "recent attempt preserved", age: time.Hour - time.Second},
-		{name: "dirty open attempt preserved", age: 2 * time.Hour, dirtyCheckout: true},
-		{name: "unpushed open attempt preserved", age: 2 * time.Hour, unpushedCommit: true},
-		{name: "dirty terminal attempt preserved", age: 2 * time.Hour, dirtyCheckout: true, completed: true},
+		{name: "recent attempt removed immediately", age: time.Second, wantRemoved: true, wantExecRemove: true},
+		{name: "dirty open attempt removed", age: time.Second, dirtyCheckout: true, wantRemoved: true, wantExecRemove: true},
+		{name: "unpushed open attempt removed", age: time.Second, unpushedCommit: true, wantRemoved: true, wantExecRemove: true},
+		{name: "dirty terminal attempt removed", age: time.Second, dirtyCheckout: true, completed: true, wantRemoved: true, wantExecRemove: true},
+		{name: "read-only files in attempt and execution dir removed", age: time.Second, readOnlyFiles: true, wantRemoved: true, wantExecRemove: true},
+		{name: "unrecorded attempt removed with execution dir", age: time.Second, unrecorded: true, wantRemoved: true, wantExecRemove: true},
 		{name: "active attempt workspace preserved", age: 2 * time.Hour, activeIssue: true},
 		{name: "active foreign issue preserved", age: 2 * time.Hour, activeForeign: true},
 		{name: "active running path preserved", age: 2 * time.Hour, activePath: true},
@@ -692,7 +695,11 @@ func TestAttemptWorkspaceRetention(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := backend.recordCleanupOwnership(t.Context(), info, issue, true); err != nil {
+			if test.unrecorded {
+				if err := backend.removeOwnershipRecord(info.Path); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := backend.recordCleanupOwnership(t.Context(), info, issue, true); err != nil {
 				t.Fatal(err)
 			}
 			execDir := filepath.Join(backend.root, attempt.Key()+"-execution")
@@ -700,6 +707,38 @@ func TestAttemptWorkspaceRetention(t *testing.T) {
 				execDir = filepath.Join(backend.root, strings.TrimSuffix(attempt.Key(), "11111111111111111111111111111111")+"not-hex-execution")
 			}
 			retentionFixture(t, filepath.Join(execDir, "worker-1", "scratch.txt"), now.Add(-test.age))
+			if test.readOnlyFiles {
+				for _, base := range []string{info.Path, execDir} {
+					roDir := filepath.Join(base, "ro-dir")
+					zeroDir := filepath.Join(base, "zero-dir")
+					if err := os.MkdirAll(roDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.MkdirAll(zeroDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					file := filepath.Join(roDir, "locked.txt")
+					if err := os.WriteFile(file, []byte("ro"), 0o400); err != nil {
+						t.Fatal(err)
+					}
+					dmg := filepath.Join(roDir, ".detent-scratch.dmg")
+					if err := os.WriteFile(dmg, []byte("dmg"), 0o400); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(roDir, 0o500); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(zeroDir, 0o000); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() {
+						_ = os.Chmod(roDir, 0o700)
+						_ = os.Chmod(zeroDir, 0o700)
+						_ = os.Chmod(file, 0o600)
+						_ = os.Chmod(dmg, 0o600)
+					})
+				}
+			}
 			if test.dirtyCheckout {
 				if err := os.WriteFile(filepath.Join(info.Path, "unpublished.txt"), []byte("wip"), 0o600); err != nil {
 					t.Fatal(err)
@@ -785,7 +824,11 @@ func TestAttemptWorkspaceRetention(t *testing.T) {
 			if errors.Is(execErr, fs.ErrNotExist) != test.wantExecRemove {
 				t.Fatalf("execution dir removed=%v err=%v totals=%+v", !errors.Is(execErr, fs.ErrNotExist), execErr, totals)
 			}
-			if test.wantRemoved && test.wantExecRemove && (totals.Workspaces.Count != 1 || totals.Ownership.Count != 1 || totals.Attempts.Count != 1) {
+			wantOwnership := 1
+			if test.unrecorded {
+				wantOwnership = 0
+			}
+			if test.wantRemoved && test.wantExecRemove && (totals.Workspaces.Count != 1 || totals.Ownership.Count != wantOwnership || totals.Attempts.Count != 1) {
 				t.Fatalf("unexpected totals: %+v", totals)
 			}
 		})
@@ -1141,12 +1184,36 @@ func TestAttemptWorkspaceRetention(t *testing.T) {
 			t.Fatalf("HoldSession unblocked before checkout removal completed: statErr=%v", res.statErr)
 		}
 	})
+	t.Run("prunes stale git worktree registrations on sweep", func(t *testing.T) {
+		t.Parallel()
+		backend := retentionBackend(t)
+		attempt := AttemptWorkspace{Organization: "org_first", Project: "prj_example", Attempt: "attempt_44444444444444444444444444444444"}
+		issue := Issue{ID: "wi_prune", Identifier: "prj_example#444", AttemptWorkspace: attempt}
+		info, err := backend.Create(t.Context(), issue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(info.Path); err != nil {
+			t.Fatal(err)
+		}
+		before := runGit(t, backend.sourceRoot, "worktree", "list", "--porcelain")
+		if !strings.Contains(before, filepath.Base(info.Path)) {
+			t.Fatalf("expected stale worktree before sweep: %s", before)
+		}
+		if _, err := backend.SweepRetention(t.Context(), RetentionRequest{Now: now, Organization: "org_first", Project: "prj_example"}); err != nil {
+			t.Fatal(err)
+		}
+		after := runGit(t, backend.sourceRoot, "worktree", "list", "--porcelain")
+		if strings.Contains(after, filepath.Base(info.Path)) {
+			t.Fatalf("stale worktree was not pruned by SweepRetention: %s", after)
+		}
+	})
 }
 func TestExecutionScratchSharesBoundaryAcrossProjects(t *testing.T) {
 	if os.Geteuid() < 0 {
 		t.Skip("runner scratch ownership requires Unix")
 	}
-	temporary, home := t.TempDir(), t.TempDir()
+	temporary, home := t.TempDir(), privateTempDir(t)
 	t.Setenv("TMPDIR", temporary)
 	t.Setenv("HOME", home)
 	legacy := workerScratchBase() + "-execution"

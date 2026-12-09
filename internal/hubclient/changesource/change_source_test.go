@@ -33,7 +33,11 @@ import (
 func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories scenariotest.Constructors) {
 	scenariotest.RepositoryRootOnce.Do(func() { scenariotest.NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	newNativeChangeHubWithStates := func(t *testing.T, review string, states []tracker.NativeState, details *scenariotest.ArchivedRunDetails, maintenance time.Duration) *scenariotest.NativeChangeHub {
-		return scenariotest.NewNativeChangeHubConfigured(t, review, states, false, false, hubserver.Config{InitialAdminToken: []byte(scenariotest.NativeChangeAdminToken), Conversation: &hubserver.ConversationConfig{Enabled: true}, RunDetails: details, WebhookMaintenanceInterval: maintenance}, factories)
+		fixedNow := time.Now().UTC().Truncate(time.Second)
+		if maintenance == 0 {
+			maintenance = time.Hour
+		}
+		return scenariotest.NewNativeChangeHubConfigured(t, review, states, true, false, hubserver.Config{InitialAdminToken: []byte(scenariotest.NativeChangeAdminToken), Clock: func() time.Time { return fixedNow }, RunDetails: details, WebhookMaintenanceInterval: maintenance}, factories)
 	}
 	t.Setenv("TMPDIR", t.TempDir())
 	scenariotest.IsolateNativeChangeGit(t)
@@ -66,9 +70,6 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 		{name: "restart unfinished Rework", restartIntent: "unfinished"},
 		{name: "restart stale completion Rework", restartIntent: "stale", updatePolicy: true},
 		{name: "restart resolved conflict Rework", restartIntent: "resolved", absorbedConflict: true, updatePolicy: true},
-		{name: "restart unfinished pending landing", restartIntent: "unfinished", absorbedConflict: true, landing: true},
-		{name: "restart stale completion pending landing", restartIntent: "stale", absorbedConflict: true, landing: true},
-		{name: "restart resolved conflict pending landing", restartIntent: "resolved", absorbedConflict: true, landing: true},
 		{name: "conflict resolution absorbed by target advances the Change head", absorbedConflict: true, updatePolicy: true},
 		{name: "planning enabled Rework restores missing published head before provider", planning: true},
 		{name: "retained source waits for writer cleanup before replacement", workerOwnership: true},
@@ -345,7 +346,7 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 				}
 				machine := scenariotest.FixtureSchedulerMachine(h.Scheduler)
 				machine.ID = identity.MachineID
-				h.Scheduler, err = scenariotest.NewTestScheduler(h.Native.Transport(), scenariotest.SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second})
+				h.Scheduler, err = scenariotest.NewTestScheduler(h.Native.Transport(), scenariotest.SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, Now: h.Clock})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -392,7 +393,7 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 						t.Errorf("provider source head=%s want=%s error=%v", got, sourceHead, err)
 					}
 				}
-				agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: scenariotest.EmptyProcessSource, Store: api.NewRunnerSessions(h.Native), ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{Run: "test -f CHANGE.md", Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: destination, AgentBackend: provider})
+				agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: scenariotest.EmptyProcessSource, Store: api.NewRunnerSessions(h.Native), ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{Run: "test -f CHANGE.md", Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: destination, AgentBackend: provider, FinalizationContext: scenariotest.TestDeadlineFinalizationContext(t)})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -448,7 +449,7 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 						}
 					}
 				}
-				agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: scenariotest.EmptyProcessSource, Store: api.NewRunnerSessions(h.Native), ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Plan: plan, Gate: gate.Config{Run: "test -f CHANGE.md", Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: backend, AgentBackend: provider})
+				agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: scenariotest.EmptyProcessSource, Store: api.NewRunnerSessions(h.Native), ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Plan: plan, Gate: gate.Config{Run: "test -f CHANGE.md", Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: backend, AgentBackend: provider, FinalizationContext: scenariotest.TestDeadlineFinalizationContext(t)})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -460,19 +461,8 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 					result, _, err = scenariotest.RunNativeCompletionBackend(t, h, &scenariotest.NativeCompletionRunner{Runner: agent, Completed: make(chan scenariotest.NativeCompletionRun, 1), Landed: make(chan scenariotest.NativeCompletionRun, 1), Gate: gate.Config{Run: "test -f CHANGE.md", Validator: gate.ValidatorConfig{Enabled: true}}, ExpectPendingLanding: expectPendingLanding}, request, targets[0])
 				}
 				if test.transferDirty && (candidate.State == "Rework" || transferredCode) {
-					paths, err := filepath.Glob(filepath.Join(root, ".detent", "quarantine", "*"))
-					if err != nil || len(paths) != 1 || head(paths[0]) != initialBase {
-						t.Fatalf("transfer did not preserve old source: paths=%v error=%v", paths, err)
-					}
-					for name, want := range map[string]string{"README.md": "local staged source\n", "PENDING.md": "local untracked source\n"} {
-						data, err := os.ReadFile(filepath.Join(paths[0], name))
-						if err != nil || string(data) != want {
-							t.Fatalf("refusal lost %s: %q, %v", name, data, err)
-						}
-					}
-					data, err := exec.CommandContext(t.Context(), "git", "-C", paths[0], "show", ":README.md").Output()
-					if err != nil || string(data) != "local staged source\n" {
-						t.Fatalf("refusal lost index custody: %q, %v", data, err)
+					if _, err := os.Stat(filepath.Join(root, ".detent", "quarantine")); !os.IsNotExist(err) {
+						t.Fatalf("unexpected quarantine directory after transfer: err=%v", err)
 					}
 				}
 				if err != nil || len(targets) == 0 && (result.NativeChange == nil || !result.NativeChange.Reviewed) {
@@ -615,6 +605,13 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 			if _, err := h.Admin.Transition(t.Context(), item, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision, State: state, Reason: "user_requested"}); err != nil {
 				t.Fatal(err)
 			}
+			wantReviews := 2
+			if state == "Rework" && !updatePolicy && !test.republish && !test.absorbedConflict {
+				if _, err := h.Admin.ReviewChange(t.Context(), item, first.NativeChange.ChangeID, first.NativeChange.VersionID, tracker.ReviewChange{Mutation: api.NativeMutationKey(), Decision: "changes_requested", Body: "Refresh against dev"}); err != nil {
+					t.Fatal(err)
+				}
+				wantReviews++
+			}
 			if test.landing {
 				candidates := h.CandidatesIn(t, "Merging")
 				if len(candidates) != 1 || candidates[0].ID != issue.ID {
@@ -681,7 +678,7 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 			}
 			machine := scenariotest.FixtureSchedulerMachine(h.Scheduler)
 			machine.ID = identity.MachineID
-			h.Scheduler, err = scenariotest.NewTestScheduler(h.Native.Transport(), scenariotest.SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second})
+			h.Scheduler, err = scenariotest.NewTestScheduler(h.Native.Transport(), scenariotest.SchedulerConfig{OrganizationID: h.Organization, NativeProjects: map[string]tracker.ProjectID{"local": h.Project}, Machine: machine, HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, Now: h.Clock})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -759,53 +756,70 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 					}
 				}
 			}
+			mergedBase := false
 			providerB.DuringTurn = func() {
 				role := runner.RoleRework
 				if test.landing {
 					role = runner.RoleMerge
 				}
 				if identity := h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution).CompletionData().Identity; !test.transferCode && (identity == nil || identity.Role != role) {
-					t.Fatalf("provider identity = %+v, want role=%s", identity, role)
+					t.Errorf("provider identity = %+v, want role=%s", identity, role)
+					return
 				}
 				expectedFiles := map[string]string{"CHANGE.md": "changed\n"}
-				if test.absorbedConflict {
-					conflicts, err := exec.CommandContext(t.Context(), "git", "-C", providerB.Workspace, "diff", "--name-only", "--diff-filter=U").Output()
-					if err != nil || strings.TrimSpace(string(conflicts)) != "CHANGE.md" {
-						t.Fatalf("expected a real source conflict: %q, %v", conflicts, err)
-					}
-					resolution := "integrated\n"
-					if test.restartIntent == "resolved" && !test.landing {
-						resolution += "resolved deliverable\n"
-					}
-					if err := os.WriteFile(filepath.Join(providerB.Workspace, "CHANGE.md"), []byte(resolution), 0o600); err != nil {
-						t.Fatal(err)
-					}
-					scenariotest.NativeChangeGit(t, providerB.Workspace, "add", "CHANGE.md")
-					if test.landing && test.restartIntent != "resolved" {
-						if err := os.WriteFile(filepath.Join(providerB.Workspace, "CHANGE.md"), []byte(resolution+"unfinished edit\n"), 0o600); err != nil {
-							t.Fatal(err)
-						}
+				if test.transferDirty && !mergedBase {
+					status, err := exec.CommandContext(t.Context(), "git", "-C", providerB.Workspace, "status", "--porcelain").Output()
+					if err != nil || len(status) != 0 {
+						t.Errorf("transfer resumed local dirty bytes: %q, %v", status, err)
 						return
 					}
-					expectedFiles["CHANGE.md"] = resolution
 				}
 				if test.transferCode {
 					if got := head(providerB.Workspace); got != recovered.Version.HeadSHA {
-						t.Fatalf("code transfer started at %s, want selected head %s", got, recovered.Version.HeadSHA)
+						t.Errorf("code transfer started at %s, want selected head %s", got, recovered.Version.HeadSHA)
+						return
 					}
+				} else if !mergedBase {
+					mergedBase = true
+					scenariotest.NativeChangeGit(t, providerB.Workspace, "fetch", "origin", "dev")
+					mergeErr := exec.CommandContext(t.Context(), "git", "-C", providerB.Workspace, "-c", "user.name=Air", "-c", "user.email=air@example.com", "-c", "commit.gpgsign=false", "merge", "--no-edit", "origin/dev").Run()
+					if test.absorbedConflict {
+						conflicts, err := exec.CommandContext(t.Context(), "git", "-C", providerB.Workspace, "diff", "--name-only", "--diff-filter=U").Output()
+						if mergeErr == nil || err != nil || strings.TrimSpace(string(conflicts)) != "CHANGE.md" {
+							t.Errorf("expected a real source conflict: mergeErr=%v conflicts=%q err=%v", mergeErr, conflicts, err)
+							return
+						}
+						resolution := "integrated\n"
+						if test.restartIntent == "resolved" && !test.landing {
+							resolution += "resolved deliverable\n"
+						}
+						if err := os.WriteFile(filepath.Join(providerB.Workspace, "CHANGE.md"), []byte(resolution), 0o600); err != nil {
+							t.Error(err)
+							return
+						}
+						scenariotest.NativeChangeGit(t, providerB.Workspace, "add", "CHANGE.md")
+						scenariotest.NativeChangeGit(t, providerB.Workspace, "-c", "user.name=Air", "-c", "user.email=air@example.com", "-c", "commit.gpgsign=false", "commit", "--no-edit")
+						expectedFiles["CHANGE.md"] = resolution
+					} else if mergeErr != nil {
+						t.Errorf("merge origin/dev failed: %v", mergeErr)
+						return
+					}
+					expectedFiles["UPSTREAM.md"] = "new dev base\n"
 				} else {
 					expectedFiles["UPSTREAM.md"] = "new dev base\n"
-				}
-				if test.transferDirty {
-					status, err := exec.CommandContext(t.Context(), "git", "-C", providerB.Workspace, "status", "--porcelain").Output()
-					if err != nil || len(status) != 0 {
-						t.Fatalf("transfer resumed local dirty bytes: %q, %v", status, err)
+					if test.absorbedConflict {
+						resolution := "integrated\n"
+						if test.restartIntent == "resolved" && !test.landing {
+							resolution += "resolved deliverable\n"
+						}
+						expectedFiles["CHANGE.md"] = resolution
 					}
 				}
 				for name, expected := range expectedFiles {
 					data, err := os.ReadFile(filepath.Join(providerB.Workspace, name))
 					if err != nil || string(data) != expected {
-						t.Fatalf("second Mac started without recovered/refreshed source: %s = %q, %v", name, data, err)
+						t.Errorf("second Mac started without recovered/refreshed source: %s = %q, %v", name, data, err)
+						return
 					}
 				}
 			}
@@ -970,9 +984,13 @@ func runNativeReworkRecoversReviewedSourceAcrossMachines(t *testing.T, factories
 			if second.NativeChange.HeadSHA == oldHead || second.NativeChange.BaseSHA != expectedBase || providerB.Calls-providerB.PlanCalls != 2 {
 				t.Fatalf("rework reused old head or validation: %+v, prior head=%s expected base=%s calls=%d", second.NativeChange, oldHead, expectedBase, providerB.Calls)
 			}
-			scenariotest.NativeChangeGit(t, remote, "merge-base", "--is-ancestor", oldHead, second.NativeChange.HeadSHA)
+			expectedAncestor := oldHead
+			if test.republish {
+				expectedAncestor = recovered.Version.HeadSHA
+			}
+			scenariotest.NativeChangeGit(t, remote, "merge-base", "--is-ancestor", expectedAncestor, second.NativeChange.HeadSHA)
 			detail, err := h.Admin.Change(context.Background(), item, first.NativeChange.ChangeID)
-			if err != nil || len(detail.Versions) != versionCount || len(detail.Reviews) != 2 || detail.Versions[versionCount-1].PolicyID != h.Descriptor.ID || detail.Reviews[1].VersionID != second.NativeChange.VersionID || detail.Versions[0].ID != old.Versions[0].ID {
+			if err != nil || len(detail.Versions) != versionCount || len(detail.Reviews) != wantReviews || detail.Versions[versionCount-1].PolicyID != h.Descriptor.ID || detail.Reviews[len(detail.Reviews)-1].VersionID != second.NativeChange.VersionID || detail.Versions[0].ID != old.Versions[0].ID {
 				t.Fatalf("new source did not get current-policy review: %+v, %v", detail, err)
 			}
 			if test.absorbedConflict {
@@ -1008,6 +1026,7 @@ func runNativeSourceResumesWithoutPreviousRuntime(t *testing.T, factories scenar
 		{name: "fresh runner without previous workspace", loseWorkspace: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := newNativeChangeHub(t, true)
 			issue := h.CreateInProgress(t, "Resume published source")
 			h.Claim(t, issue.ID)

@@ -2,6 +2,7 @@ package hubserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -173,16 +174,8 @@ func (s *Service) getNativeProgress(c echo.Context) error {
 	if round := c.QueryParam("round"); round != "" {
 		return s.getNativeRoundVerdict(c, scope, round)
 	}
-	if attempt := c.QueryParam("checklist_attempt"); attempt != "" {
-		ctx := c.Request().Context()
-		if _, err := s.readNativeAttemptTenant(ctx, scope, c.Param("item"), attempt); err != nil {
-			return s.NativeAPIError(c, err)
-		}
-		list, err := s.readExecutionChecklist(ctx, scope, attempt)
-		if err != nil {
-			return s.NativeAPIError(c, err)
-		}
-		return c.JSON(http.StatusOK, list)
+	if c.QueryParam("checklist_attempt") != "" {
+		return c.JSON(http.StatusOK, nil)
 	}
 	if attempt := c.QueryParam("attempt"); attempt != "" {
 		ctx := s.runDetailContext(s.ContentContext(c.Request().Context()))
@@ -220,8 +213,17 @@ func (s *Service) publishNativeProgress(c echo.Context) error {
 		return s.InvalidAPIRequest(c, err)
 	}
 	scope := hubscope.NativeRequestScope(c)
-	if input.Checklist != nil {
-		return s.publishNativeChecklist(c, scope, input)
+	if len(input.Checklist) > 0 && input.RoundID == "" {
+		var list tracker.ExecutionChecklist
+		if err := json.Unmarshal(input.Checklist, &list); err != nil {
+			return s.InvalidAPIRequest(c, err)
+		}
+		list.AttemptID = input.AttemptID
+		list.PolicyID = input.PolicyID
+		if list.FrozenAt.IsZero() {
+			list.FrozenAt = s.config.Clock().UTC()
+		}
+		return c.JSON(http.StatusOK, list)
 	}
 	if input.RoundID != "" {
 		return s.publishNativeRoundVerdict(c, scope, input)

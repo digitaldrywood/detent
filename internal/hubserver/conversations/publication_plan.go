@@ -1,16 +1,22 @@
 package conversations
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
+	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type ConversationPublicationPlan struct {
@@ -28,8 +34,24 @@ type ConversationPublicationPlan struct {
 	questionIDs      []string
 	questionCursor   int
 	Now              time.Time
+	Workload         corestore.Workload
 	revisions        map[string]int64
 	Messages         map[string]ConversationMessageRecord
+	stageID          string
+	staged           []stagedArchiveOwner
+	committed        bool
+}
+
+type stagedArchiveOwner struct {
+	owner artifactstore.ArchiveOwner
+	ref   attachment.ArchiveReference
+}
+
+func (p *ConversationPublicationPlan) workload() corestore.Workload {
+	if p != nil && p.Workload != 0 {
+		return p.Workload
+	}
+	return corestore.Serving
 }
 
 func (p *ConversationPublicationPlan) Event(ctx context.Context, body any) error {
@@ -59,13 +81,203 @@ func (p *ConversationPublicationPlan) Prepare(ctx context.Context, content []byt
 		p.Reads.store(organization+"/"+ContentArchiveID(organization, ref), content)
 		return ref, nil
 	}
-	ref, err := p.Service.Store.PublishPayload(ctx, organization, content)
+	expected, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(content))
 	if err != nil {
+		return expected, err
+	}
+	archive, stage, err := p.stagePreparedObject(ctx, expected)
+	if err != nil {
+		return expected, err
+	}
+	ref, err := p.Service.Store.PublishPayloadReference(ctx, organization, archive, content)
+	if err != nil {
+		if stage.ArchiveID != "" {
+			p.releaseStagedOwner(ctx, stagedArchiveOwner{owner: stage, ref: archive})
+		}
 		return ref, err
+	}
+	if stage.ArchiveID != "" {
+		p.staged = append(p.staged, stagedArchiveOwner{owner: stage, ref: archive})
 	}
 	p.Prepared[key] = ref
 	p.Reads.store(organization+"/"+ContentArchiveID(organization, ref), content)
 	return ref, nil
+}
+
+func (p *ConversationPublicationPlan) stagePreparedObject(ctx context.Context, expected attachment.ArchiveReference) (attachment.ArchiveReference, artifactstore.ArchiveOwner, error) {
+	if p.Service == nil || p.Service.Server == nil || p.Record.OrganizationID == "" {
+		return expected, artifactstore.ArchiveOwner{}, nil
+	}
+	repo := p.Service.Server.config().TenantRepository
+	if repo == nil {
+		return expected, artifactstore.ArchiveOwner{}, nil
+	}
+	at := p.Now
+	if at.IsZero() {
+		nowFn := p.Service.Server.config().Now
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		at = nowFn().UTC().Truncate(time.Microsecond)
+	}
+	if p.stageID == "" {
+		p.stageID = hubapi.NewID("pub")
+	}
+	var supportsScoped bool
+	if p.Service.Store != nil {
+		_, supportsScoped = p.Service.Store.Contents.(attachment.ArchiveContentReferencePublisher)
+	}
+	archive := expected
+	var stage artifactstore.ArchiveOwner
+	if err := repo.WriteTenant(ctx, p.Record.OrganizationID, p.workload(), func(w tenantstore.Writer) error {
+		archive = expected
+		if err := w.LockArchiveAccounting(ctx); err != nil {
+			return err
+		}
+		if reader, ok := w.(conversationstore.AttachmentReader); ok {
+			existingArchive, found, err := reader.FindConversationAttachmentArchive(ctx, expected)
+			if err != nil {
+				return err
+			}
+			if found && (supportsScoped || !existingArchive.ExecutionScoped(string(p.Record.OrganizationID))) {
+				archive = existingArchive
+			} else if supportsScoped {
+				archive, err = attachment.ScopedArchiveReference(string(p.Record.OrganizationID), expected, hubapi.NewID("blob"))
+				if err != nil {
+					return err
+				}
+			}
+		} else if supportsScoped {
+			var err error
+			archive, err = attachment.ScopedArchiveReference(string(p.Record.OrganizationID), expected, hubapi.NewID("blob"))
+			if err != nil {
+				return err
+			}
+		}
+		contentID := ContentArchiveID(string(p.Record.OrganizationID), archive)
+		stage = artifactstore.ArchiveOwner{
+			OrganizationID: p.Record.OrganizationID,
+			Kind:           "conversation-publication",
+			ID:             p.stageID + "/" + contentID,
+			CreatedAt:      at,
+		}
+		object, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{
+			OrganizationID: p.Record.OrganizationID,
+			ID:             contentID,
+			Reference:      archive,
+			CreatedAt:      at,
+		})
+		if err != nil {
+			return err
+		}
+		stage.ArchiveID = object.ID
+		return w.AddArchiveOwner(ctx, stage)
+	}); err != nil {
+		return expected, artifactstore.ArchiveOwner{}, err
+	}
+	return archive, stage, nil
+}
+
+func (p *ConversationPublicationPlan) RegisterPrepared(ctx context.Context, writer tenantstore.Writer, organization tracker.OrganizationID, at time.Time) error {
+	if organization == "" {
+		organization = p.Record.OrganizationID
+	}
+	if len(p.staged) > 0 {
+		stages := slices.Clone(p.staged)
+		slices.SortFunc(stages, func(a, b stagedArchiveOwner) int {
+			if a.owner.ArchiveID != b.owner.ArchiveID {
+				return strings.Compare(a.owner.ArchiveID, b.owner.ArchiveID)
+			}
+			return strings.Compare(a.owner.ID, b.owner.ID)
+		})
+		for _, stage := range stages {
+			if err := writer.RequireConversationStagingOwner(ctx, stage.owner); err != nil {
+				return err
+			}
+		}
+		if err := RegisterPreparedConversationObjects(ctx, writer, organization, p.Prepared, at); err != nil {
+			return err
+		}
+		for _, stage := range stages {
+			if err := writer.ReleaseConversationPublicationOwner(ctx, stage.owner); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return RegisterPreparedConversationObjects(ctx, writer, organization, p.Prepared, at)
+}
+
+func (p *ConversationPublicationPlan) MarkCommitted() {
+	if p == nil {
+		return
+	}
+	p.committed = true
+	p.staged = nil
+}
+
+func (p *ConversationPublicationPlan) ReleaseStaged(ctx context.Context) {
+	if p == nil || p.committed || len(p.staged) == 0 {
+		return
+	}
+	stages := p.staged
+	p.staged = nil
+	if p.Service == nil || p.Service.Server == nil {
+		return
+	}
+	repo := p.Service.Server.config().TenantRepository
+	if repo == nil {
+		return
+	}
+	nowFn := p.Service.Server.config().Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC().Truncate(time.Microsecond)
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+	defer cancel()
+	if err := repo.WriteTenant(cleanupCtx, stages[0].owner.OrganizationID, p.workload(), func(w tenantstore.Writer) error {
+		maintenance, hasMaintenance := w.(conversationstore.AttachmentMaintenanceWriter)
+		for _, stage := range stages {
+			if hasMaintenance {
+				if err := maintenance.ReleaseConversationStagingOwner(cleanupCtx, stage.owner, stage.ref, now); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := w.RemoveArchiveOwner(cleanupCtx, stage.owner); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil && p.Service.Logger != nil {
+		p.Service.Logger.Warn("conversation.publication_stage_release_failed", "organization_id", stages[0].owner.OrganizationID, "count", len(stages), "error", err)
+	}
+}
+
+func (p *ConversationPublicationPlan) releaseStagedOwner(ctx context.Context, stage stagedArchiveOwner) {
+	if p.Service == nil || p.Service.Server == nil {
+		return
+	}
+	repo := p.Service.Server.config().TenantRepository
+	if repo == nil {
+		return
+	}
+	nowFn := p.Service.Server.config().Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC().Truncate(time.Microsecond)
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
+	defer cancel()
+	if err := repo.WriteTenant(cleanupCtx, stage.owner.OrganizationID, p.workload(), func(w tenantstore.Writer) error {
+		if maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter); ok {
+			return maintenance.ReleaseConversationStagingOwner(cleanupCtx, stage.owner, stage.ref, now)
+		}
+		return w.RemoveArchiveOwner(cleanupCtx, stage.owner)
+	}); err != nil && p.Service.Logger != nil {
+		p.Service.Logger.Warn("conversation.publication_stage_release_failed", "organization_id", stage.owner.OrganizationID, "archive_id", stage.owner.ArchiveID, "error", err)
+	}
 }
 
 func (p *ConversationPublicationPlan) Message(ctx context.Context, message ConversationMessageRecord) (ConversationMessageRecord, error) {

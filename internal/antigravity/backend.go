@@ -38,6 +38,7 @@ var _ runner.AgentResumeVerifier = (*AgentBackend)(nil)
 var _ runner.AgentToolBackend = (*AgentBackend)(nil)
 var _ runner.AgentCapacityReader = (*AgentBackend)(nil)
 var _ runner.AgentBillingProvider = (*AgentBackend)(nil)
+var _ runner.AgentAccountProvider = (*AgentBackend)(nil)
 
 func NewAgentBackend(options Options) (*AgentBackend, error) {
 	if options.CommandFactory == nil {
@@ -103,9 +104,6 @@ func (b *AgentBackend) argv(ctx context.Context, req runner.AgentTurnRequest) ([
 	}
 	if req.SupplementalTools && b.toolDirectory == "" {
 		return nil, &infrastructureError{err: errors.New("antigravity dynamic tools require RunTurnWithTools")}
-	}
-	if len(runner.AttachmentImages(req.Attachments)) > 0 {
-		return nil, errors.New("antigravity backend does not support image attachments")
 	}
 	args := []string{"--input-format", "stream-json", "--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands"}
 	if req.Model != "" {

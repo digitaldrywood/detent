@@ -30,6 +30,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -290,10 +291,21 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 	if _, err := other.ApproveProjectPolicy(t.Context(), policy.Change{Policy: descriptor}); err != nil {
 		t.Fatal(err)
 	}
-	if unavailable == "env-equivalent projects" {
-		createIndependentNativeIssue(t, other, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "other-compatible"}, Title: "other project work", Body: issueContractTestSections, State: "Todo"})
-	} else if _, err := other.CreateIssue(t.Context(), tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "other-unsupported"}, Title: "higher priority unsupported project", Body: "```detent-agent\nschema: 1\nmodel: astra\n```" + issueContractTestSections, State: "Todo", Priority: new(1)}); err != nil {
-		t.Fatal(err)
+	if unavailable != "env-equivalent projects" {
+		if err := admin.Request(t.Context(), http.MethodPut, "/api/v2/organizations/"+string(organization)+"/projects/"+string(otherProject.ID)+"/model-selection", map[string]any{
+			"idempotency_key":   "other-unsupported-backend",
+			"expected_revision": "1",
+			"selection": map[string]any{
+				"stages": map[string]any{
+					"code": map[string]any{"backend": "antigravity", "model": "gemini-4-neon-medium"},
+				},
+			},
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := other.CreateIssue(t.Context(), tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "other-unsupported"}, Title: "higher priority unsupported project", Body: "```detent-agent\nschema: 1\nmodel: astra\n```" + issueContractTestSections, State: "Todo", Priority: new(1)}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if unavailable == "known waits" {
 		for i := range 12 {
@@ -310,17 +322,22 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 	for _, title := range titles {
 		model := "sol"
 		state := "Todo"
+		var labels []string
 		if title == "unsupported model" {
 			state = "Rework"
 			if unavailable != "local wait" && unavailable != "plain" {
 				model = "astra"
+				labels = []string{"unsupported-backend"}
 			}
 		}
 		if strings.HasPrefix(title, "rework-") {
 			state = "Rework"
 		}
 		body := "```detent-agent\nschema: 1\nmodel: " + model + "\n```" + issueContractTestSections
-		createIndependentNativeIssue(t, native, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: title}, Title: title, Body: body, State: state})
+		createIndependentNativeIssue(t, native, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: title}, Title: title, Body: body, State: state, Labels: labels})
+	}
+	if unavailable == "env-equivalent projects" {
+		createIndependentNativeIssue(t, other, tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "other-compatible"}, Title: "other project work", Body: issueContractTestSections, State: "Todo"})
 	}
 	report := providercapacity.Report{Provider: "openai", Backend: "codex", AccountAlias: "work", SharedAccountAlias: "team", Models: []string{"sol"}, MaxConcurrent: 1, Availability: "available", ObservedAt: time.Now()}
 	if batch {
@@ -362,13 +379,21 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 	}
 	backend, launches := providerWorkspaceWrapper(t)
 	cfg := config.Default()
+	cfg.Agents.Backends = []config.AgentBackend{
+		{ID: "codex", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "codex app-server"},
+		{ID: "antigravity", Kind: config.AgentBackendAntigravity, Protocol: "stream-json", Command: "agy"},
+	}
+	cfg.Agents.Routes = []config.AgentRoute{
+		{Name: "unsupported-backend", Backend: "antigravity", Model: "gemini-4-neon-medium", Selector: selector.Selector{Labels: selector.Labels{Include: []string{"unsupported-backend"}}}},
+		{Name: "default", Backend: "codex", Default: true},
+	}
 	cfg.Agents.ModelSelection.Preset = new("sol_first")
 	modelUnavailable := "fallback"
 	if unavailable == "fail" {
 		modelUnavailable = "fail"
 	}
 	cfg.Agents.ModelSelection.Unavailable = &modelUnavailable
-	localRunner, err := runner.NewRunner(runner.Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: cfg}, Workspace: &providerPreviewWorkspace{}, AgentBackend: backend})
+	localRunner, err := runner.NewRunner(runner.Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: cfg}, Workspace: &providerPreviewWorkspace{}, AgentBackend: backend, AgentBackends: map[string]runner.AgentBackend{"codex": backend, "antigravity": backend}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -754,6 +779,7 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 	if err := scheduler.ReleaseClaim(t.Context(), issue.ID, "failed"); err != nil {
 		t.Fatal(err)
 	}
+	report.AccountAlias = "work"
 	report.Models = []string{"sol"}
 	candidates, err = scheduler.FetchCandidateIssues(t.Context(), request)
 	if err != nil || len(candidates) != 1 {
@@ -808,10 +834,11 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 	if err := execution.Start(t.Context(), identity); !errors.Is(err, ErrUnavailable) || errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
 		t.Fatalf("lost start acknowledgment must retain transient transport identity: %v", err)
 	}
-	report.Models = []string{"other-model"}
+	report.AccountAlias = "other-account"
 	if err := execution.Start(t.Context(), identity); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
-		t.Fatalf("unacknowledged start skipped local model revalidation: %v", err)
+		t.Fatalf("unacknowledged start skipped local account revalidation: %v", err)
 	}
+	report.AccountAlias = "work"
 	report.Models = []string{"sol"}
 	if err := execution.Start(t.Context(), identity); !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) {
 		t.Fatalf("revoked execution resumed after authority loss: %v", err)
@@ -1086,5 +1113,156 @@ func TestExecutionClaimHandoff(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
+	var receivedProblems []runnerauth.Problem
+	var receivedReports []providercapacity.Report
+	hubDeclarations := []providercapacity.Declaration{{
+		Provider:           "openai",
+		Backend:            "codex",
+		AccountAlias:       "hub-codex",
+		SharedAccountAlias: "shared-team",
+		MaxConcurrent:      2,
+	}}
+	identityPath := filepath.Join(t.TempDir(), "runner", "identity.json")
+	file, err := runnerauth.Initialize(identityPath, "https://hub.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file.Identity.OrganizationID = "org_test"
+	file.Identity.Scope = "organization"
+	file.Identity.Operations = []string{runnerauth.Heartbeat, runnerauth.Read, runnerauth.Claim}
+	file.Identity.ExpiresAt = time.Now().Add(24 * time.Hour).UTC()
+	if err := runnerauth.Save(identityPath, file); err != nil {
+		t.Fatal(err)
+	}
+	machineID := file.Identity.MachineID
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/capabilities":
+			_ = json.NewEncoder(w).Encode(map[string]any{"protocol_majors": []int{2}, "event_schema_versions": []int{1}, "features": []string{"native_issues", "scoped_collaboration", "repository_policy", tracker.NativeProviderCapacityCapability}})
+		case "/api/v2/organizations/org_test/projects/prj_test":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "prj_test", "organization_id": "org_test", "profile": "native"})
+		case "/api/v2/organizations/org_test/projects/prj_test/machines/" + string(machineID) + "/heartbeat":
+			var payload struct {
+				Problems        []runnerauth.Problem      `json:"problems"`
+				ProviderReports []providercapacity.Report `json:"provider_reports"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode heartbeat: %v", err)
+			}
+			receivedProblems = payload.Problems
+			receivedReports = payload.ProviderReports
+			_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
+				RunnerID:                     file.Identity.RunnerID,
+				Revision:                     1,
+				Routing:                      runnerauth.Routing{DisplayName: "Runner", State: "active", CapacityLimit: 2}.Normalized(),
+				ProviderCapacityDeclarations: hubDeclarations,
+			})
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	client, err := newTestClient(t, Config{URL: "https://hub.test", IdentityFile: identityPath, HTTPClient: providerHandlerClient(handler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := client.Native("org_test", "prj_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewNativeConnector(native)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unavailable live provider surfaces a provider_capacity backend_probe_failed problem on heartbeat.
+	failScheduler := &Scheduler{
+		client:            client,
+		now:               func() time.Time { return now },
+		heartbeatInterval: time.Minute,
+		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
+		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
+		providerReports: func() ([]providercapacity.Report, error) {
+			return nil, fmt.Errorf("%w: dial failed", providercapacity.ErrCatalogUnavailable)
+		},
+	}
+	if err := failScheduler.heartbeatNativeMachine(t.Context(), source, nil); !errors.Is(err, providercapacity.ErrCatalogUnavailable) {
+		t.Fatalf("heartbeat err = %v, want ErrCatalogUnavailable", err)
+	}
+	if len(receivedProblems) != 1 || receivedProblems[0].Code != "backend_probe_failed" || receivedProblems[0].Subject != "provider_capacity" || !strings.Contains(receivedProblems[0].ErrorOutput, "model catalog unavailable") {
+		t.Fatalf("heartbeat problems = %+v", receivedProblems)
+	}
+
+	// 2. Live observation succeeds and merges Hub declarations returned in the heartbeat snapshot.
+	okScheduler := &Scheduler{
+		client:            client,
+		now:               func() time.Time { return now },
+		heartbeatInterval: time.Minute,
+		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
+		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
+		providerReports: func() ([]providercapacity.Report, error) {
+			return []providercapacity.Report{{
+				Provider:     "openai",
+				Backend:      "codex",
+				AccountAlias: "local-runner",
+				Models:       []string{"sol", "provider_default"},
+				Availability: "unknown",
+				ObservedAt:   now,
+			}}, nil
+		},
+	}
+	if err := okScheduler.heartbeatNativeMachine(t.Context(), source, nil); err != nil {
+		t.Fatalf("healthy heartbeat err = %v", err)
+	}
+	if len(receivedProblems) != 0 {
+		t.Fatalf("healthy heartbeat problems = %+v, want empty", receivedProblems)
+	}
+	if len(receivedReports) != 1 || receivedReports[0].AccountAlias != "local-runner" || receivedReports[0].SharedAccountAlias != "" || receivedReports[0].MaxConcurrent != 0 {
+		t.Fatalf("heartbeat transport did not preserve raw observation: %+v", receivedReports)
+	}
+	if len(okScheduler.machine.ProviderReports) != 1 || okScheduler.machine.ProviderReports[0].AccountAlias != "hub-codex" || okScheduler.machine.ProviderReports[0].SharedAccountAlias != "shared-team" || okScheduler.machine.ProviderReports[0].MaxConcurrent != 2 {
+		t.Fatalf("scheduler provider reports did not apply Hub declarations: %+v", okScheduler.machine.ProviderReports)
+	}
+
+	// 3. Partial provider failure preserves healthy report AND publishes failed backend problem in the same heartbeat.
+	partialScheduler := &Scheduler{
+		client:            client,
+		now:               func() time.Time { return now },
+		heartbeatInterval: time.Minute,
+		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
+		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
+		providerReports: func() ([]providercapacity.Report, error) {
+			return []providercapacity.Report{{
+				Provider:     "openai",
+				Backend:      "codex",
+				AccountAlias: "local-runner",
+				Models:       []string{"sol", "provider_default"},
+				Availability: "unknown",
+				ObservedAt:   now,
+			}}, &providercapacity.PartialCatalogError{Failures: []providercapacity.BackendCatalogFailure{{Backend: "claude", Err: errors.New("dial failed")}}}
+		},
+	}
+	if err := partialScheduler.heartbeatNativeMachine(t.Context(), source, nil); err != nil {
+		t.Fatalf("partial heartbeat err = %v, want nil", err)
+	}
+	if len(receivedReports) != 1 || receivedReports[0].Backend != "codex" || receivedReports[0].AccountAlias != "local-runner" || receivedReports[0].SharedAccountAlias != "" || receivedReports[0].MaxConcurrent != 0 {
+		t.Fatalf("partial heartbeat did not preserve raw healthy report: %+v", receivedReports)
+	}
+	if len(receivedProblems) != 1 || receivedProblems[0].Code != "backend_probe_failed" || receivedProblems[0].Subject != "provider_capacity/claude" || !strings.Contains(receivedProblems[0].ErrorOutput, "provider models for backend claude") {
+		t.Fatalf("partial heartbeat problems = %+v", receivedProblems)
+	}
+	reservation := &providercapacity.Reservation{
+		Requirement: providercapacity.Requirement{Role: runner.RoleCode, Backend: "codex", Model: "sol"},
+		Report:      providercapacity.Report{Provider: "openai", Backend: "codex", AccountAlias: "hub-codex", SharedAccountAlias: "shared-team", MaxConcurrent: 2},
+	}
+	if err := provider.ValidateStart(reservation, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "sol"}, partialScheduler.ProviderObservations(), func(err error) error { return err }); err != nil {
+		t.Fatalf("ValidateStart on healthy backend during partial failure = %v, want nil", err)
 	}
 }

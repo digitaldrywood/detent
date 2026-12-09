@@ -24,46 +24,42 @@ import (
 
 func TestActivityObservationAttributionAndGaps(t *testing.T) {
 	at := time.Date(2026, 9, 30, 0, 0, 0, 0, time.UTC)
-	for _, tt := range []struct{ name, tool, command, kind, attribution string }{
-		{"instruction read", "commandExecution", "cat AGENTS.md", "context_read", "observed_read_request"},
-		{"validation", "commandExecution", "go test ./internal/foo", "local_validation", "inferred_text_match"},
-		{"json command", "Bash", `{"command":"go test ./internal/foo"}`, "local_validation", "inferred_text_match"},
-		{"json read", "Read", `{"file_path":"AGENTS.md"}`, "context_read", "observed_read_request"},
-		{"other directory", "Bash", "cat /private/other/AGENTS.md", "context_read", "unattributed"},
-		{"file change", "fileChange", "private patch content", "implementation", "unattributed"},
-		{"opaque code", "exec", "await tools.exec_command({cmd: 'go test ./internal/foo'})", "unclassified", "unattributed"},
-		{"ci observation", "Bash", "gh pr checks 1", "review", "unattributed"},
-		{"namespaced wait", "functions.write_stdin", `{"session_id":1}`, "waiting", "unattributed"},
-		{"unrecognized name", "credit_lookup", "", "unclassified", "unattributed"},
-		{"poll wait", "write_stdin", `{"session_id":1}`, "waiting", "unattributed"},
-		{"ci watch", "Bash", "gh pr checks 1 --watch", "waiting", "unattributed"},
-		{"edit", "apply_patch", "private patch content", "implementation", "unattributed"},
-		{"review", "commandExecution", "git diff", "review", "unattributed"},
-		{"rebase", "commandExecution", "git rebase origin/develop", "rebase", "unattributed"},
-		{"merge", "commandExecution", "gh api repos/o/r/pulls/1/merge", "merge", "unattributed"},
-		{"wait", "commandExecution", "sleep 3", "waiting", "unattributed"},
-		{"quoted validation", "commandExecution", "echo 'go test ./internal/foo'", "tool_execution", "unattributed"},
-		{"compound", "commandExecution", "cat AGENTS.md; go test ./internal/foo", "unclassified", "unattributed"},
-		{"no gate", "commandExecution", "true", "tool_execution", "unattributed"},
+	for _, tt := range []struct{ name, tool, command, kind string }{
+		{"instruction read", "commandExecution", "cat AGENTS.md", "context_read"},
+		{"validation", "commandExecution", "go test ./internal/foo", "local_validation"},
+		{"json command", "Bash", `{"command":"go test ./internal/foo"}`, "local_validation"},
+		{"json read", "Read", `{"file_path":"AGENTS.md"}`, "context_read"},
+		{"other directory", "Bash", "cat /private/other/AGENTS.md", "context_read"},
+		{"file change", "fileChange", "private patch content", "implementation"},
+		{"opaque code", "exec", "await tools.exec_command({cmd: 'go test ./internal/foo'})", "unclassified"},
+		{"ci observation", "Bash", "gh pr checks 1", "review"},
+		{"namespaced wait", "functions.write_stdin", `{"session_id":1}`, "waiting"},
+		{"unrecognized name", "credit_lookup", "", "unclassified"},
+		{"poll wait", "write_stdin", `{"session_id":1}`, "waiting"},
+		{"ci watch", "Bash", "gh pr checks 1 --watch", "waiting"},
+		{"edit", "apply_patch", "private patch content", "implementation"},
+		{"review", "commandExecution", "git diff", "review"},
+		{"rebase", "commandExecution", "git rebase origin/develop", "rebase"},
+		{"merge", "commandExecution", "gh api repos/o/r/pulls/1/merge", "merge"},
+		{"wait", "commandExecution", "sleep 3", "waiting"},
+		{"quoted validation", "commandExecution", "echo 'go test ./internal/foo'", "tool_execution"},
+		{"compound", "commandExecution", "cat AGENTS.md; go test ./internal/foo", "unclassified"},
+		{"no gate", "commandExecution", "true", "tool_execution"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			p := workflowmetrics.ActivityProfile{StartedAt: at, AsOf: at.Add(time.Minute)}
 			open, repeats := map[string]int{}, map[string]int{}
-			sources := []activityInstruction{{ref: workflowmetrics.InstructionRef{Name: "AGENTS.md", Hash: activityHash("instructions"), ObservedAt: at}, text: "Run go test ./internal/foo"}}
 			for i := range 2 {
 				item := []string{"first", "second"}[i]
 				command, delta := tt.command, ""
 				if strings.HasPrefix(command, "{") {
 					command, delta = "", command
 				}
-				applyActivityObservation(&p, open, repeats, sources, activityObservation{at: at.Add(time.Duration(i*10) * time.Second), head: "exact-head", headAt: at, update: activityUpdate{Type: UpdateToolStarted, TurnID: "turn", ItemID: item, Tool: tt.tool, Command: command, Delta: delta}})
-				applyActivityObservation(&p, open, repeats, sources, activityObservation{at: at.Add(time.Duration(i*10+5) * time.Second), update: activityUpdate{Type: UpdateToolOutput, TurnID: "turn", ItemID: item, Tool: "tool_result", Status: "completed"}})
+				applyActivityObservation(&p, open, repeats, activityObservation{at: at.Add(time.Duration(i*10) * time.Second), head: "exact-head", headAt: at, update: activityUpdate{Type: UpdateToolStarted, TurnID: "turn", ItemID: item, Tool: tt.tool, Command: command, Delta: delta}})
+				applyActivityObservation(&p, open, repeats, activityObservation{at: at.Add(time.Duration(i*10+5) * time.Second), update: activityUpdate{Type: UpdateToolOutput, TurnID: "turn", ItemID: item, Tool: "tool_result", Status: "completed"}})
 			}
-			if p.Spans[0].Kind != tt.kind || p.Spans[0].Attribution != tt.attribution || p.Spans[1].Repeat != 2 || p.Spans[1].Outcome != "completed" {
+			if p.Spans[0].Kind != tt.kind || p.Spans[0].Attribution != "unattributed" || p.Spans[1].Repeat != 2 || p.Spans[1].Outcome != "completed" {
 				t.Fatalf("spans = %+v", p.Spans)
-			}
-			if tt.attribution != "unattributed" && (len(p.Spans[0].Sources) != 1 || p.Spans[0].Sources[0].Hash != activityHash("instructions")) {
-				t.Fatalf("observed instruction provenance lost: %+v", p.Spans[0].Sources)
 			}
 			fingerprintCommand := tt.command
 			if strings.HasPrefix(fingerprintCommand, "{") {
@@ -72,18 +68,12 @@ func TestActivityObservationAttributionAndGaps(t *testing.T) {
 			if p.Spans[0].Fingerprint != activityHash(tt.tool+"\x00"+fingerprintCommand) {
 				t.Fatalf("native command fingerprint changed: %+v", p.Spans[0])
 			}
-			applyActivityObservation(&p, open, repeats, sources, activityObservation{at: at, update: activityUpdate{Type: UpdateToolCompleted, ItemID: "missing", TurnID: "turn"}})
+			applyActivityObservation(&p, open, repeats, activityObservation{at: at, update: activityUpdate{Type: UpdateToolCompleted, ItemID: "missing", TurnID: "turn"}})
 			start := activityUpdate{Type: UpdateToolStarted, TurnID: "turn", ItemID: "locked", Tool: "Bash", Command: "go test ./internal/foo"}
-			applyActivityObservation(&p, open, repeats, sources, activityObservation{at: at.Add(20 * time.Second), head: "new-head", headAt: at.Add(20 * time.Second), update: start})
-			for _, marker := range []struct {
-				delta   string
-				seconds int
-			}{{"validation_lock", 21}, {"validation_acquired", 24}} {
-				applyActivityObservation(&p, open, repeats, sources, activityObservation{at: at.Add(time.Duration(marker.seconds) * time.Second), update: activityUpdate{Type: UpdateToolOutput, ItemID: "locked", TurnID: "turn", Delta: marker.delta}})
-			}
-			applyActivityObservation(&p, open, repeats, sources, activityObservation{at: at.Add(25 * time.Second), update: activityUpdate{Type: UpdateToolCompleted, ItemID: "locked", TurnID: "turn", Status: "failed"}})
-			if p.Spans[2].Repeat != 1 || p.Spans[2].Outcome != "failed" || p.Breakdown().ByKind["waiting"] < 3 {
-				t.Fatalf("new head/lock accounting: %+v", p.Spans)
+			applyActivityObservation(&p, open, repeats, activityObservation{at: at.Add(20 * time.Second), head: "new-head", headAt: at.Add(20 * time.Second), update: start})
+			applyActivityObservation(&p, open, repeats, activityObservation{at: at.Add(25 * time.Second), update: activityUpdate{Type: UpdateToolCompleted, ItemID: "locked", TurnID: "turn", Status: "failed"}})
+			if p.Spans[2].Repeat != 1 || p.Spans[2].Outcome != "failed" {
+				t.Fatalf("new head accounting: %+v", p.Spans)
 			}
 			if p.Unpaired != 1 {
 				t.Fatalf("unpaired=%d", p.Unpaired)
@@ -98,161 +88,32 @@ func TestActivityObservationAttributionAndGaps(t *testing.T) {
 
 func TestActivityNativeCommandInput(t *testing.T) {
 	at := time.Date(2026, 9, 30, 0, 0, 0, 0, time.UTC)
-	for _, tt := range []struct{ name, input, kind, attribution string }{
-		{"read", "cat AGENTS.md", "context_read", "observed_read_request"},
-		{"quoted read", "cat 'AGENTS.md'", "context_read", "observed_read_request"},
-		{"validation", "go test ./internal/foo", "local_validation", "inferred_text_match"},
-		{"env validation", "env GOMAXPROCS=2 go test ./internal/foo", "local_validation", "unattributed"},
-		{"unset env validation", "env -u TMPDIR -u TMP -u TEMP GOMAXPROCS=2 go test ./internal/foo", "local_validation", "unattributed"},
-		{"opaque env script", `env -S "go test ./internal/foo"`, "tool_execution", "unattributed"},
-		{"review", "git diff", "review", "unattributed"},
-		{"wait", "sleep 3", "waiting", "unattributed"},
-		{"mixed", "cat AGENTS.md; go test ./internal/foo", "unclassified", "unattributed"},
-		{"quoted validation text", "echo 'go test ./internal/foo'", "tool_execution", "unattributed"},
-		{"expansion", "$VALIDATION", "tool_execution", "unattributed"},
-		{"missing native actions", "", "tool_execution", "unattributed"},
-		{"other directory", "cat /private/other/AGENTS.md", "context_read", "unattributed"},
+	for _, tt := range []struct{ name, input, kind string }{
+		{"read", "cat AGENTS.md", "context_read"},
+		{"quoted read", "cat 'AGENTS.md'", "context_read"},
+		{"validation", "go test ./internal/foo", "local_validation"},
+		{"env validation", "env GOMAXPROCS=2 go test ./internal/foo", "local_validation"},
+		{"unset env validation", "env -u TMPDIR -u TMP -u TEMP GOMAXPROCS=2 go test ./internal/foo", "local_validation"},
+		{"opaque env script", `env -S "go test ./internal/foo"`, "tool_execution"},
+		{"review", "git diff", "review"},
+		{"wait", "sleep 3", "waiting"},
+		{"mixed", "cat AGENTS.md; go test ./internal/foo", "unclassified"},
+		{"quoted validation text", "echo 'go test ./internal/foo'", "tool_execution"},
+		{"expansion", "$VALIDATION", "tool_execution"},
+		{"missing native actions", "", "tool_execution"},
+		{"other directory", "cat /private/other/AGENTS.md", "context_read"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			command := "/bin/zsh -lc 'native command'"
 			profile := workflowmetrics.ActivityProfile{StartedAt: at}
-			sources := []activityInstruction{{ref: workflowmetrics.InstructionRef{Name: "AGENTS.md", Hash: activityHash("instructions"), ObservedAt: at}, text: "Run go test ./internal/foo"}}
-			applyActivityObservation(&profile, map[string]int{}, map[string]int{}, sources, activityObservation{at: at, update: activityUpdate{Type: UpdateToolStarted, TurnID: "turn", ItemID: "tool", Tool: "commandExecution", Command: command, Delta: tt.input}})
+			applyActivityObservation(&profile, map[string]int{}, map[string]int{}, activityObservation{at: at, update: activityUpdate{Type: UpdateToolStarted, TurnID: "turn", ItemID: "tool", Tool: "commandExecution", Command: command, Delta: tt.input}})
 			span := profile.Spans[0]
-			if span.Kind != tt.kind || span.Attribution != tt.attribution || span.Fingerprint != activityHash("commandExecution\x00"+command) {
+			if span.Kind != tt.kind || span.Attribution != "unattributed" || span.Fingerprint != activityHash("commandExecution\x00"+command) {
 				t.Fatalf("native activity = %+v", span)
-			}
-			if tt.attribution != "unattributed" && (len(span.Sources) != 1 || span.Sources[0].Hash != activityHash("instructions")) {
-				t.Fatalf("instruction provenance lost: %+v", span.Sources)
 			}
 			data, _ := json.Marshal(profile)
 			if strings.Contains(string(data), command) || (tt.input != "" && strings.Contains(string(data), tt.input)) {
 				t.Fatal("private command persisted")
-			}
-		})
-	}
-
-	// Catches discarded path/type evidence, stale nested source versions and
-	// compound duration multiplication without executing provider commands.
-	for _, tt := range []struct {
-		name, path, cwd, coverage                                                 string
-		remove, limit, completionOnly, directory, oversized, symlink, sourceLimit bool
-	}{
-		{name: "completion-only native evidence", path: "nested/AGENTS.md", coverage: "recorder_snapshot", completionOnly: true},
-		{name: "nested changed source", path: "nested/AGENTS.md", coverage: "recorder_snapshot"},
-		{name: "native cwd", path: "AGENTS.md", cwd: "nested", coverage: "recorder_snapshot"},
-		{name: "absolute workspace path", path: "absolute", coverage: "recorder_snapshot"},
-		{name: "missing path", coverage: "instruction_path_unavailable"},
-		{name: "outside workspace", path: "../AGENTS.md", coverage: "outside_workspace"},
-		{name: "missing file", path: "missing/AGENTS.md", coverage: "snapshot_unavailable"},
-		{name: "snapshot bound", path: "nested/AGENTS.md", coverage: "snapshot_limit", limit: true},
-		{name: "nonregular source", path: "nested/AGENTS.md", coverage: "snapshot_unavailable", directory: true},
-		{name: "oversized source", path: "nested/AGENTS.md", coverage: "snapshot_unavailable", oversized: true},
-		{name: "symlink escapes workspace", path: "nested/AGENTS.md", coverage: "snapshot_unavailable", symlink: true},
-		{name: "source bound", path: "nested/AGENTS.md", coverage: "snapshot_limit", sourceLimit: true},
-		{name: "removed source", path: "nested/AGENTS.md", coverage: "snapshot_unavailable", remove: true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			workspace := t.TempDir()
-			nested := filepath.Join(workspace, "nested", "AGENTS.md")
-			if err := os.Mkdir(filepath.Dir(nested), 0700); err != nil {
-				t.Fatal(err)
-			}
-			path := tt.path
-			if path == "absolute" {
-				path = nested
-			}
-			p := workflowmetrics.ActivityProfile{StartedAt: at, AsOf: at.Add(30 * time.Second)}
-			if tt.sourceLimit {
-				p.Sources = make([]workflowmetrics.InstructionRef, activitySourceLimit)
-			}
-			open, repeats := map[string]int{}, map[string]int{}
-			sources := []activityInstruction{}
-			snapshots := 0
-			for i := range 2 {
-				text := "private policy version " + strconv.Itoa(i) + "\nRun go test ./internal/fixture"
-				if tt.oversized {
-					text += strings.Repeat("x", 256*1024)
-				}
-				if err := os.Remove(nested); err != nil && !os.IsNotExist(err) {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(nested, []byte(text), 0600); err != nil {
-					t.Fatal(err)
-				}
-				if tt.directory || tt.symlink {
-					if err := os.Remove(nested); err != nil {
-						t.Fatal(err)
-					}
-					if tt.directory {
-						if err := os.Mkdir(nested, 0700); err != nil {
-							t.Fatal(err)
-						}
-					} else {
-						external := filepath.Join(t.TempDir(), "AGENTS.md")
-						if err := os.WriteFile(external, []byte(text), 0600); err != nil {
-							t.Fatal(err)
-						}
-						if err := os.Symlink(external, nested); err != nil {
-							t.Fatal(err)
-						}
-					}
-				}
-				if tt.remove {
-					if err := os.Remove(nested); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if tt.limit {
-					snapshots = activitySnapshotLimit
-				}
-				actions := []NativeCommandAction{{Type: "read", Name: "private name", Path: path}, {Type: "unknown", Command: "go test ./internal/fixture"}, {Type: "private provider type"}}
-				o := activityObservation{at: at.Add(time.Duration(i*10) * time.Second), head: "head", update: activityUpdate{Type: UpdateToolStarted, ItemID: strconv.Itoa(i), Tool: "commandExecution", Command: "private compound command", NativeActions: actions, CWD: tt.cwd}}
-				if tt.completionOnly {
-					o.update.NativeActions = nil
-				}
-				snapshotActivityReads(&p, &sources, &snapshots, workspace, &o)
-				applyActivityObservation(&p, open, repeats, sources, o)
-				exit := 19
-				completed := activityObservation{at: o.at.Add(5 * time.Second), update: activityUpdate{Type: UpdateToolCompleted, ItemID: strconv.Itoa(i), Status: "failed", ExitCode: &exit}}
-				if tt.completionOnly {
-					completed.update.NativeActions, completed.update.CWD = actions, tt.cwd
-					snapshotActivityReads(&p, &sources, &snapshots, workspace, &completed)
-				}
-				applyActivityObservation(&p, open, repeats, sources, completed)
-				span := p.Spans[i]
-				if len(span.Actions) != 3 || span.Kind != "unclassified" || span.Outcome != "failed" || *span.ExitCode != 19 || span.CausalAttribution != "unknown_provider_origin" || span.Fingerprint != activityHash("commandExecution\x00private compound command") {
-					t.Fatalf("span=%+v", span)
-				}
-				read := span.Actions[0]
-				if read.Type != "read" || read.Kind != "context_read" || read.SourceCoverage != tt.coverage || read.Repeat != i+1 || read.NameRef != activityHash("private name") || span.Actions[2].Evidence != "opaque_native_action" {
-					t.Fatalf("actions=%+v", span.Actions)
-				}
-				if tt.coverage == "recorder_snapshot" {
-					if len(read.Sources) != 1 || read.Sources[0].Hash != activityHash(text) || read.Sources[0].PathRef != activityHash(filepath.Join("nested", "AGENTS.md")) || read.Sources[0].Evidence != "recorder_snapshot_after_native_read" {
-						t.Fatalf("source=%+v", read.Sources)
-					}
-					if read.Attribution != "observed_read_request" || span.Actions[1].Attribution != "inferred_text_match" || len(span.Actions[1].Sources) != 1 || span.Actions[1].Sources[0].Hash != activityHash(text) {
-						t.Fatalf("attribution=%+v", span.Actions)
-					}
-				} else if len(read.Sources) != 0 || read.Attribution != "unattributed" {
-					t.Fatalf("unavailable source=%+v", read)
-				}
-			}
-			if len(p.Spans) != 2 || p.Breakdown().ObservedSeconds != 10 || p.Breakdown().ConcurrentSeconds != 0 {
-				t.Fatalf("duplicate native timing: %+v", p.Breakdown())
-			}
-			if tt.coverage == "recorder_snapshot" && (len(p.Sources) != 2 || p.Sources[0].Hash == p.Sources[1].Hash) {
-				t.Fatalf("versions=%+v", p.Sources)
-			}
-			data, err := json.Marshal(p)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, private := range []string{"private policy", "private compound command", "private name", "private provider type", "go test ./internal/fixture", workspace, "nested/AGENTS.md"} {
-				if strings.Contains(string(data), private) {
-					t.Fatalf("private evidence persisted: %q", private)
-				}
 			}
 		})
 	}
@@ -275,7 +136,7 @@ func TestActivityNativeCommandInput(t *testing.T) {
 				if i == 1 && tt.secondCWD != "" {
 					cwd = tt.secondCWD
 				}
-				applyActivityObservation(&profile, open, repeats, nil, activityObservation{at: at, head: "head", update: activityUpdate{Type: UpdateToolStarted, ItemID: strconv.Itoa(i), Tool: "commandExecution", Command: tt.command, CWD: cwd, NativeActions: []NativeCommandAction{{Type: tt.actionType, Command: tt.actionCommand, Path: "AGENTS.md"}}}})
+				applyActivityObservation(&profile, open, repeats, activityObservation{at: at, head: "head", update: activityUpdate{Type: UpdateToolStarted, ItemID: strconv.Itoa(i), Tool: "commandExecution", Command: tt.command, CWD: cwd, NativeActions: []NativeCommandAction{{Type: tt.actionType, Command: tt.actionCommand, Path: "AGENTS.md"}}}})
 			}
 			span := profile.Spans[1]
 			if span.Kind != tt.kind || span.WaitReason != tt.waitReason || span.Actions[0].Repeat != tt.wantRepeat {
@@ -432,7 +293,7 @@ func TestActivityObservationCapacity(t *testing.T) {
 	p := workflowmetrics.ActivityProfile{}
 	open, repeats := map[string]int{}, map[string]int{}
 	for i := range activitySpanLimit + 1 {
-		applyActivityObservation(&p, open, repeats, nil, activityObservation{at: time.Unix(int64(i), 0), update: activityUpdate{Type: UpdateToolStarted, ItemID: strconv.Itoa(i), Tool: "Bash", Command: "true"}})
+		applyActivityObservation(&p, open, repeats, activityObservation{at: time.Unix(int64(i), 0), update: activityUpdate{Type: UpdateToolStarted, ItemID: strconv.Itoa(i), Tool: "Bash", Command: "true"}})
 	}
 	if len(p.Spans) != activitySpanLimit || len(open) != activitySpanLimit || p.Dropped != 1 {
 		t.Fatalf("spans=%d open=%d dropped=%d", len(p.Spans), len(open), p.Dropped)
@@ -452,7 +313,7 @@ func TestActivityObservationCapacity(t *testing.T) {
 	if len(o.update.NativeActions) != 0 || o.update.ActionsDropped != len(actions) {
 		t.Fatalf("oversized actions retained: %+v", o.update)
 	}
-	applyActivityObservation(&p, map[string]int{}, map[string]int{}, nil, o)
+	applyActivityObservation(&p, map[string]int{}, map[string]int{}, o)
 }
 
 func TestActivityRecorderRetainsWholeAttemptAndRecentWork(t *testing.T) {
@@ -499,8 +360,8 @@ func TestActivityRecorderRetainsWholeAttemptAndRecentWork(t *testing.T) {
 		if err != nil || len(raw) > 128*1024 || public.ProjectionOmitted == 0 || public.Dropped != 0 {
 			t.Fatalf("bounded projection: bytes=%d omitted=%d dropped=%d err=%v", len(raw), public.ProjectionOmitted, public.Dropped, err)
 		}
-		if public.Spans[len(public.Spans)-1].ID != activityHash("thread\x00turn\x001059") || len(public.Spans[len(public.Spans)-1].Sources) == 0 {
-			t.Fatal("recent instruction-attributed work was lost")
+		if public.Spans[len(public.Spans)-1].ID != activityHash("thread\x00turn\x001059") {
+			t.Fatal("recent work was lost")
 		}
 		summary := (&tracker.NativeRuntimeObservation{Activity: &public}).WithoutActivitySpans().Activity
 		for _, p := range []workflowmetrics.ActivityProfile{profile, public, *summary} {
@@ -535,21 +396,6 @@ func BenchmarkActivityNativeObserve(b *testing.B) {
 				<-recorder.queue
 			}
 		})
-	}
-}
-
-func BenchmarkActivityInstructionSnapshot(b *testing.B) {
-	workspace := b.TempDir()
-	if err := os.WriteFile(filepath.Join(workspace, "AGENTS.md"), []byte(strings.Repeat("private instruction\n", 512)), 0600); err != nil {
-		b.Fatal(err)
-	}
-	sources := []activityInstruction{}
-	b.ReportAllocs()
-	for b.Loop() {
-		profile := workflowmetrics.ActivityProfile{}
-		snapshots := 0
-		observation := activityObservation{update: activityUpdate{NativeActions: []NativeCommandAction{{Type: "read", Path: "AGENTS.md"}}}}
-		snapshotActivityReads(&profile, &sources, &snapshots, workspace, &observation)
 	}
 }
 

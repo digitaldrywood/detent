@@ -450,12 +450,12 @@ func TestDispatchCapacityMultiProjectDistinctIdentities(t *testing.T) {
 		Protocol: "stream-json",
 		Command:  "agy",
 	}
-	customCfg, err := config.ParseWorkflow([]byte("---\nagents:\n  backends:\n    - id: antigravity\n      kind: antigravity\n      command: agy\n      provider: google\n      options:\n        home: /var/tmp/example-agy-home\n        effort: medium\n    - id: claude-design\n      kind: claude_code\n  routes:\n    - name: design\n      backend: claude-design\n      selector:\n        labels:\n          include: [agent:claude-design]\n    - name: default\n      default: true\n      backend: antigravity\n      model: gemini-4-neon-medium\n---\nWork on the issue.\n"))
+	customCfg, err := config.ParseWorkflow([]byte("---\nagents:\n  backends:\n    - id: antigravity\n      kind: antigravity\n      command: agy\n      provider: google\n      options:\n        home: /var/tmp/example-agy-home\n        effort: medium\n    - id: claude\n      kind: claude_code\n  routes:\n    - name: claude\n      backend: claude\n      selector:\n        labels:\n          include: [agent:claude]\n    - name: default\n      default: true\n      backend: antigravity\n      model: gemini-4-neon-medium\n---\nWork on the issue.\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	customAntigravity := customCfg.Config.AgentBackendConfigs()[0]
-	claudeDesign := customCfg.Config.AgentBackendConfigs()[1]
+	claudeBackend := customCfg.Config.AgentBackendConfigs()[1]
 
 	reports := []providercapacity.Report{
 		{
@@ -468,11 +468,11 @@ func TestDispatchCapacityMultiProjectDistinctIdentities(t *testing.T) {
 			},
 		},
 		{
-			Backend:  "claude-design",
+			Backend:  "claude",
 			Provider: "anthropic",
 			Models:   []string{"provider_default"},
 			LocalBackends: []providercapacity.LocalBackend{
-				{Identity: config.ProviderIdentity(claudeDesign), Models: []string{"provider_default"}},
+				{Identity: config.ProviderIdentity(claudeBackend), Models: []string{"provider_default"}},
 			},
 		},
 	}
@@ -514,10 +514,10 @@ func TestDispatchCapacityMultiProjectDistinctIdentities(t *testing.T) {
 			wantModel:   "gemini-4-neon-medium",
 		},
 		{
-			name:        "non-catalog claude-design candidate resolves to provider_default",
+			name:        "non-catalog claude candidate resolves to provider_default",
 			cfg:         customCfg.Config,
-			issue:       connector.Issue{State: "Todo", Labels: []string{"agent:claude-design"}},
-			wantBackend: "claude-design",
+			issue:       connector.Issue{State: "Todo", Labels: []string{"agent:claude"}},
+			wantBackend: "claude",
 			wantModel:   "provider_default",
 		},
 		{
@@ -534,8 +534,8 @@ func TestDispatchCapacityMultiProjectDistinctIdentities(t *testing.T) {
 				Workflow:      config.Workflow{Config: test.cfg},
 				Workspace:     &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}},
 				AgentBackends: map[string]AgentBackend{
-					"antigravity":   nonCatalogAgentBackend{},
-					"claude-design": nonCatalogAgentBackend{},
+					"antigravity": nonCatalogAgentBackend{},
+					"claude":      nonCatalogAgentBackend{},
 				},
 			})
 			if err != nil {

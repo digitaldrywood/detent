@@ -170,7 +170,7 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 			}
 			rows.Placement = placement
 			plan, err := d.HydrateNativeClaimPlan(ctx, scope, request, now, rows, descriptor)
-			if errors.Is(err, ErrNoClaimableWork) {
+			if errors.Is(err, ErrNoClaimableWork) || errors.Is(err, corestore.ErrNotFound) {
 				position = ClaimCandidateCursor(candidate)
 				continue
 			}
@@ -1436,7 +1436,11 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 	if checks.BackendSignedOut(requirement.Backend) {
 		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner reported that the selected backend is not signed in")
 	}
-	reports, err := w.RunnerProviderReports(ctx, runnerID)
+	rawReports, err := w.RunnerProviderReports(ctx, runnerID)
+	if err != nil {
+		return providercapacity.Reservation{}, err
+	}
+	reports, err := runnerfleet.ApplyTenantProviderDeclarations(ctx, w, rawReports)
 	if err != nil {
 		return providercapacity.Reservation{}, err
 	}
@@ -1461,7 +1465,8 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 	if err != nil {
 		return providercapacity.Reservation{}, err
 	}
-	if capacity.MaxConcurrent > 0 && used >= capacity.MaxConcurrent {
+	maxConcurrent := runnerfleet.ProviderConcurrencyLimit(selected.MaxConcurrent, capacity.MaxConcurrent)
+	if maxConcurrent > 0 && used >= maxConcurrent {
 		return providercapacity.Reservation{}, ProviderWait("provider_capacity", "Shared provider concurrency is fully reserved")
 	}
 	return providercapacity.Reservation{Requirement: requirement, Report: *selected, Reason: "Current provider account capacity is available"}, nil
@@ -1778,6 +1783,9 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 	plan.Issue.LastActivityAt = plan.Item.LastActivityAt
 	if plan.LinkedRecord != nil {
 		record := plan.LinkedRecord
+		if record.OrganizationID != scope.Organization || record.ProjectID != scope.Project || record.WorkItemID != plan.Item.NativeID {
+			return hubrecords.NativeClaimPlan{}, artifact.ErrIntegrity
+		}
 		linked := tracker.LinkedIssueSource{URL: record.URL, Status: "pending"}
 		if record.SnapshotObjectKey != "" {
 			snapshot, err := eventstore.NewContent(d.DetailsFor(ctx)).LinkedIssueSnapshot(ctx, scope.Organization, eventstore.Reference(record.SnapshotObjectKey, record.SnapshotSHA256, record.SnapshotBytes, record.SnapshotContentBytes))
@@ -1791,6 +1799,8 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 		}
 		plan.Linked = &linked
 		plan.Issue.LinkedSource = &linked
+	} else {
+		plan.Issue.LinkedSource = nil
 	}
 	if plan.Project.Core.Profile == "github_compatible" && !NativeCompatibleClaimSource(d.CutoverSourceReference, plan.Project, plan.Issue, plan.Candidate) {
 		return hubrecords.NativeClaimPlan{}, errNativeClaimPlanRefused

@@ -60,6 +60,7 @@ func (s *Service) StoreObservation(ctx context.Context, writer tenantstore.Write
 		} else if !accepted {
 			return nil
 		}
+		report.Receipt = canonicalReceipt(report.Receipt)
 	}
 	if err := writer.ReplaceRunnerUpdateObservation(ctx, identity.RunnerID, report); err != nil {
 		return err
@@ -426,6 +427,9 @@ func (s *Service) markUrgent(ctx context.Context, scope hubapi.Scope, request Ur
 		if replay != nil {
 			raw, readErr := s.replayReceipt(ctx, content, *replay)
 			return raw, readErr
+		}
+		if s.deps.OnUrgentMarked != nil {
+			s.deps.OnUrgentMarked(ctx, scope.Organization)
 		}
 		return value, nil
 	}

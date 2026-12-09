@@ -9,8 +9,6 @@ import (
 	"os/exec"
 	"strings"
 
-	"gopkg.in/yaml.v3"
-
 	"github.com/digitaldrywood/detent/internal/cli/doctor"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
@@ -100,16 +98,6 @@ type doctorShipSkill = doctor.ShipSkill
 func checkDoctorWorkflowLint(ctx context.Context, projectID string, project globalconfig.Project, cfg workflowconfig.Config, prompt string, workflowTokenThreshold int, deps doctorDeps) []doctorCheck {
 	return doctorCheckResultsFrom(doctor.CheckWorkflowLint(ctx, projectID, project, cfg, prompt, workflowTokenThreshold, doctorCheckDeps(deps)))
 }
-
-func doctorRequiredCheckMatchesJob(required string, jobID string, jobName string) bool {
-	return doctor.RequiredCheckMatchesJob(required, jobID, jobName)
-}
-
-func doctorYAMLMapValue(node *yaml.Node, key string) *yaml.Node {
-	return doctor.YAMLMapValue(node, key)
-}
-
-func doctorYAMLScalarValue(node *yaml.Node) string { return doctor.YAMLScalarValue(node) }
 
 func probeDoctorShipSkill(codexHome string) (doctorShipSkill, error) {
 	return doctor.ProbeShipSkill(codexHome)

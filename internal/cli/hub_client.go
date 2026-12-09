@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	githubconnector "github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/hubclient"
@@ -27,12 +28,14 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspacerunner"
+	"github.com/digitaldrywood/detent/internal/workspacesession"
 )
 
 type hubSchedulingOptions struct {
 	applyProjectConfiguration func(context.Context, string, runnerauth.ProjectConfiguration) runnerauth.ProjectConfiguration
 	hubProcessReceipts        bool
 	workspaceSupport          func() workspacerunner.Support
+	workspaceCapabilities     func() workspacesession.Capabilities
 	processStore              releasedExecutionProcessStore
 	releasedStopped           func(context.Context, tracker.NativeWorkItemID, tracker.NativeAttempt) (bool, error)
 	retireReleasedScratch     func(context.Context, workspace.AttemptWorkspace, string) (bool, error)
@@ -43,6 +46,9 @@ type hubSchedulingOptions struct {
 	runtimeConfig             func() globalconfig.Config
 	intakeToken               githubconnector.TokenSource
 	problems                  func() []runnerauth.Problem
+	isolationReport           func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem)
+	providerRefresh           func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time)
+	now                       func() time.Time
 }
 
 func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version string, options ...hubSchedulingOptions) (orchestrator.SchedulingSource, error) {
@@ -126,12 +132,15 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 		probes := providerReportProbes{models: runnerProviderModels}
 		if usage != nil {
 			probes.refreshCapacity = runnerProviderCapacityRefresh
+			if setupOptions.providerRefresh != nil {
+				probes.refreshCapacity = setupOptions.providerRefresh
+			}
 		} else {
 			probes.account = runnerProviderAccountInfo
 		}
 		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, time.Now, probes, usage)
 	} else if len(nativeProjects) > 0 && len(checkouts) > 0 {
-		providerReports = runnerProviderReports(ctx, projects.providerConfiguration, account, time.Now, runnerProviderModels, nil)
+		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, time.Now, providerReportProbes{models: runnerProviderModels})
 	}
 	prepareProject := projects.prepare
 	setupResults := make(map[string]string, len(checkouts))
@@ -234,6 +243,9 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 			if setupOptions.runtimeConfig != nil {
 				current = setupOptions.runtimeConfig()
 			}
+			if setupOptions.isolationReport != nil {
+				return setupOptions.isolationReport(ctx, current)
+			}
 			return probeRunnerIsolation(ctx, current)
 		},
 		ProviderReports: providerReports,
@@ -242,11 +254,12 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 		Machine: hubclient.Machine{
 			ID: tracker.MachineID(machineID), Hostname: hostname, DisplayName: displayName,
 			Capabilities: hubMachineCapabilities(cfg), Capacity: capacity, Version: strings.TrimSpace(version),
-			WorkspaceCapabilities: workspaceLaneCapabilities(context.Background(), cfg, support),
-			WorkspaceIsolation:    support.TerminalIsolation(),
+			CurrentWorkspaceCapabilities: setupOptions.workspaceCapabilities,
+			WorkspaceIsolation:           support.TerminalIsolation(),
 		},
 		HeartbeatInterval: min(clientConfig.HeartbeatInterval(), providercapacity.MaxAge/2),
 		LeaseTTL:          clientConfig.LeaseTTL(),
+		Now:               setupOptions.now,
 	})
 	if err != nil {
 		return nil, err

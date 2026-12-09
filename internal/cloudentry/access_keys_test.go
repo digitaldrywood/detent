@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -77,8 +78,65 @@ func TestAccessKeyCrossOrganizationMCP(t *testing.T) {
 		t.Fatalf("organization_list=%s failed=%v", orgs, failed)
 	}
 	catalog, failed := call("tools/list", nil)
-	if failed || !strings.Contains(string(catalog), `"organization_id"`) {
-		t.Fatalf("catalog missing organization selector; failed=%v", failed)
+	if failed {
+		t.Fatalf("tools/list failed: %s", catalog)
+	}
+	var listed struct {
+		Tools []operatortool.Definition `json:"tools"`
+	}
+	if err := json.Unmarshal(catalog, &listed); err != nil || len(listed.Tools) == 0 {
+		t.Fatalf("decode tools/list=%s err=%v", catalog, err)
+	}
+	accountScoped := map[string]bool{
+		operatortool.OrganizationList: true,
+		operatortool.ConnectionInfo:   true,
+		operatortool.OAuthGrantList:   true,
+		operatortool.OAuthGrantRevoke: true,
+	}
+	advertised := make(map[string]operatortool.Definition, len(listed.Tools))
+	for _, tool := range listed.Tools {
+		advertised[tool.Name] = tool
+		var schema struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+			Required   []string                   `json:"required"`
+		}
+		if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
+			t.Fatalf("decode schema for %s: %v", tool.Name, err)
+		}
+		_, hasProp := schema.Properties["organization_id"]
+		hasReq := slices.Contains(schema.Required, "organization_id")
+		if accountScoped[tool.Name] {
+			if hasProp || hasReq {
+				t.Fatalf("account-scoped tool %s unexpectedly advertised organization_id (prop=%v req=%v)", tool.Name, hasProp, hasReq)
+			}
+			continue
+		}
+		if !hasProp || !hasReq {
+			t.Fatalf("org-scoped tool %s missing organization_id in schema (prop=%v req=%v)", tool.Name, hasProp, hasReq)
+		}
+	}
+	for _, requiredTool := range []string{
+		operatortool.OrganizationSession,
+		operatortool.WorkList,
+		operatortool.WorkItem,
+		operatortool.WorkComments,
+		operatortool.WorkRuns,
+		operatortool.ListChanges,
+		operatortool.GetChange,
+		operatortool.ReadAttachment,
+	} {
+		if _, ok := advertised[requiredTool]; !ok {
+			t.Fatalf("tools/list missing expected tool %s", requiredTool)
+		}
+	}
+	if !strings.Contains(advertised[operatortool.OrganizationSession].Description, "requires organization_id") {
+		t.Fatalf("organization_session description = %q, want stateless per-call organization_id guidance", advertised[operatortool.OrganizationSession].Description)
+	}
+	if sessionRaw, failed := call(operatortool.OrganizationSession, map[string]any{"organization_id": "org_alpha"}); failed {
+		t.Fatalf("organization_session failed: %s", sessionRaw)
+	}
+	if missingOrg, failed := call(operatortool.WorkList, map[string]any{}); !failed || !strings.Contains(string(missingOrg), `"organization_required"`) {
+		t.Fatalf("work_list without organization_id after organization_session = %s failed=%v, want organization_required", missingOrg, failed)
 	}
 	for _, org := range []string{"org_alpha", "org_beta"} {
 		raw, failed := call("list_projects", map[string]any{"organization_id": org})

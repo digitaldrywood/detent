@@ -48,7 +48,10 @@ func buildCacheSandbox(ctx context.Context, cmd *exec.Cmd, boundaries []buildCac
 		if err != nil {
 			return nil, err
 		}
-		reservation, _ = ctx.Value(validationScratchKey{}).(validationScratchReservation)
+		reservation, reserved = ctx.Value(validationScratchKey{}).(validationScratchReservation)
+		if !reserved {
+			return nil, errors.Join(errors.New("validation scratch reservation missing"), release())
+		}
 	}
 	firstFile := len(cmd.ExtraFiles)
 	const volumeName = ".detent-tmpfs"

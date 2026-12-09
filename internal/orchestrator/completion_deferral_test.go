@@ -227,8 +227,6 @@ func TestDeferredCompletionRestartAndRecovery(t *testing.T) {
 		},
 		{name: "canonical server wrapper", recoveredState: "In Progress", retryCount: 1, wantTerminal: store.WorkAttemptTerminalCapacity, forgeClass: forgeavailability.ClassServer},
 		{name: "native server wrapper", recoveredState: "In Progress", retryCount: 1, wantTerminal: store.WorkAttemptTerminalCapacity, forgeClass: forgeavailability.ClassServer, native: true},
-		{name: "canonical approval wrapper", recoveredState: "In Progress", retryCount: 1, wantTerminal: store.WorkAttemptTerminalCapacity, forgeClass: forgeavailability.ClassTransport, approvalDenied: true},
-		{name: "native approval wrapper", recoveredState: "In Progress", retryCount: 1, wantTerminal: store.WorkAttemptTerminalCapacity, forgeClass: forgeavailability.ClassTransport, approvalDenied: true, native: true},
 		{name: "canonical mixed wrapper", recoveredState: "In Progress", retryCount: 1, wantTerminal: store.WorkAttemptTerminalCapacity, forgeClass: forgeavailability.ClassServer, mixed: true},
 		{name: "native mixed wrapper", recoveredState: "In Progress", retryCount: 1, wantTerminal: store.WorkAttemptTerminalCapacity, forgeClass: forgeavailability.ClassServer, mixed: true, native: true},
 	}
@@ -387,12 +385,6 @@ func TestDeferredCompletionRestartAndRecovery(t *testing.T) {
 				availability, typed := forgeavailability.As(decoded.Err)
 				if !typed || availability.Scope.Host != "forge.example.test" || availability.Scope.Operation != "gh pr create" || availability.Class != tt.forgeClass {
 					t.Fatalf("restored worker availability = %+v, want original forge scope/class", availability)
-				}
-				if !tt.mixed {
-					var command *runpkg.DeliverableCommandError
-					if !errors.As(decoded.Err, &command) || command.ApprovalDenied != tt.approvalDenied || command.Arguments != "" || command.Command != "" || command.Body != "" {
-						t.Fatalf("restored summarized command = %+v", command)
-					}
 				}
 			}
 			if _, ok := restartedState.Claimed[issue.ID]; !ok {

@@ -46,8 +46,7 @@ func TestRunnerQuarantinedRebaseReachesFirstTurn(t *testing.T) {
 	if agent.request.Workspace != first.Path || result.FinalState != FinalStateCompleted {
 		t.Fatalf("retry workspace = %q, state = %q", agent.request.Workspace, result.FinalState)
 	}
-	entries, err := os.ReadDir(filepath.Join(root, ".detent", "quarantine"))
-	if err != nil || len(entries) != 1 {
-		t.Fatalf("quarantines = %v, err = %v", entries, err)
+	if _, err := os.Stat(filepath.Join(root, ".detent", "quarantine")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected quarantine directory: err = %v", err)
 	}
 }

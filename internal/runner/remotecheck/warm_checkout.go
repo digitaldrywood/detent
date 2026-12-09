@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 var defaultLockfiles = []string{
@@ -19,17 +21,27 @@ var defaultLockfiles = []string{
 }
 
 type WarmCheckout struct {
-	mu                 sync.Mutex
-	Dir                string
-	Remote             string
-	RemoteURL          string
-	Lockfiles          []string
-	CacheBaseDir       string
-	GoMemLimit         string
-	GoGC               string
-	GoFlags            string
-	OnLockfilesChanged func(ctx context.Context, dir string, env []string) error
-	lastLockDigest     string
+	mu                  sync.Mutex
+	Dir                 string
+	Remote              string
+	RemoteURL           string
+	Lockfiles           []string
+	CacheBaseDir        string
+	WorkspaceRoot       string
+	SharedCacheDir      string
+	GoMemLimit          string
+	GoGC                string
+	GoFlags             string
+	MinFreeBytes        uint64
+	MaxGoCacheBytes     uint64
+	MaxCacheBytes       uint64
+	MaxSharedCacheBytes uint64
+	StaleAge            time.Duration
+	Now                 func() time.Time
+	Active              *ActiveTracker
+	FreeBytes           func(path string) (uint64, error)
+	OnLockfilesChanged  func(ctx context.Context, dir string, env []string) error
+	lastLockDigest      string
 }
 
 type PrepareResult struct {
@@ -92,6 +104,8 @@ func (w *WarmCheckout) Prepare(ctx context.Context, headSHA, gitRef string) (Pre
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	w.pruneDisk(ctx)
+
 	remote := strings.TrimSpace(w.Remote)
 	if remote == "" {
 		remote = "origin"
@@ -106,7 +120,9 @@ func (w *WarmCheckout) Prepare(ctx context.Context, headSHA, gitRef string) (Pre
 	if !validFetchTarget(fetchTarget) || !validFetchTarget(strings.TrimSpace(headSHA)) {
 		return PrepareResult{}, fmt.Errorf("invalid fetch target %q or head %q", fetchTarget, headSHA)
 	}
-	_ = os.RemoveAll(filepath.Join(w.Dir, ".git", "hooks"))
+	if err := os.RemoveAll(filepath.Join(w.Dir, ".git", "hooks")); err != nil && !os.IsNotExist(err) {
+		return PrepareResult{}, fmt.Errorf("clear warm checkout hooks: %w", err)
+	}
 	fetchArgs := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "fetch", "--no-tags", "--", remote, fetchTarget}
 	if defaultBranch := w.resolveDefaultBranch(ctx, remote); defaultBranch != "" {
 		fetchArgs = append(fetchArgs, "+refs/heads/"+defaultBranch+":refs/remotes/"+remote+"/"+defaultBranch)
@@ -148,11 +164,65 @@ func (w *WarmCheckout) Prepare(ctx context.Context, headSHA, gitRef string) (Pre
 		}
 	}
 	w.lastLockDigest = digest
+	w.touchActiveDirs()
 	return PrepareResult{
 		HeadSHA:          actualHead,
 		LockfilesChanged: changed,
 		Env:              env,
 	}, nil
+}
+
+func (w *WarmCheckout) CleanScratch(ctx context.Context) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.touchActiveDirs()
+	w.pruneDisk(ctx)
+}
+
+func (w *WarmCheckout) pruneCachesIfNeeded() {
+	w.pruneDisk(context.Background())
+}
+
+func existingAncestor(path string) string {
+	path = strings.TrimSpace(path)
+	for path != "" {
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return ""
+		}
+		path = parent
+	}
+	return ""
+}
+
+func dirSizeBytes(root string, limit uint64) (uint64, bool) {
+	if _, err := os.Stat(root); err != nil {
+		return 0, false
+	}
+	var total uint64
+	if err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil || info.Size() <= 0 {
+			return nil
+		}
+		total += uint64(info.Size())
+		if limit > 0 && total > limit {
+			return fs.SkipAll
+		}
+		return nil
+	}); err != nil {
+		return total, true
+	}
+	return total, true
 }
 
 func (w *WarmCheckout) computeLockfileDigest() (string, error) {
@@ -198,6 +268,9 @@ func (w *WarmCheckout) buildEnv() ([]string, error) {
 			"XDG_CONFIG_HOME="+xdgConfig,
 			"XDG_CACHE_HOME="+xdgCache,
 			"XDG_DATA_HOME="+xdgData,
+			"TMPDIR="+goTmp,
+			"TMP="+goTmp,
+			"TEMP="+goTmp,
 			"GOTMPDIR="+goTmp,
 			"GOCACHE="+goCache,
 			"GOLANGCI_LINT_CACHE="+lintCache,

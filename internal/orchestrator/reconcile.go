@@ -8,7 +8,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/provenance"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
-	"github.com/digitaldrywood/detent/internal/staleness"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 )
@@ -740,11 +739,16 @@ func blockedStatusCauseRecorded(reason string) bool {
 	return !blockedStatusReasonUnknown(reason)
 }
 
+const (
+	reasonBlockedCauseUnrecorded = "blocked, cause unrecorded"
+	reasonBlockedOutsideDetent   = "blocked outside Detent; no cause recorded by the tracker"
+)
+
 func blockedStatusReasonUnknown(reason string) bool {
 	reason = strings.TrimSpace(reason)
 	return reason == "" ||
-		strings.EqualFold(reason, staleness.ReasonBlockedCauseUnrecorded) ||
-		strings.EqualFold(reason, staleness.ReasonBlockedOutsideDetent)
+		strings.EqualFold(reason, reasonBlockedCauseUnrecorded) ||
+		strings.EqualFold(reason, reasonBlockedOutsideDetent)
 }
 
 // blockedStatusReason applies the operator-facing cause precedence: Detent's
@@ -762,5 +766,5 @@ func blockedStatusReason(issue connector.Issue, terminalStates []string, detentC
 	if blockedRefsUnresolved(issue.BlockedBy, terminalStates) {
 		return blockedReasonDependency
 	}
-	return staleness.ReasonBlockedOutsideDetent
+	return reasonBlockedOutsideDetent
 }

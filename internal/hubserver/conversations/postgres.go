@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
@@ -189,6 +190,7 @@ func (m *ConversationLinkMutation) Prepare(ctx context.Context, workItem LinkedW
 		Service: m.service.conversations(), Record: record, Original: m.original, Now: m.now,
 		Prepared: make(PreparedConversationContents), Reads: &ConversationArchiveReads{Content: map[string][]byte{}},
 	}
+	m.publication = publication
 	result, err := hubapi.MarshalString(map[string]any{"issue": ConversationIssueResult(record)})
 	if err != nil {
 		return err
@@ -225,6 +227,18 @@ func (m *ConversationLinkMutation) Prepare(ctx context.Context, workItem LinkedW
 	return nil
 }
 
+func (m *ConversationLinkMutation) ReleaseStaged(ctx context.Context) {
+	if m != nil && m.publication != nil {
+		m.publication.ReleaseStaged(ctx)
+	}
+}
+
+func (m *ConversationLinkMutation) MarkCommitted() {
+	if m != nil && m.publication != nil {
+		m.publication.MarkCommitted()
+	}
+}
+
 func (m *ConversationLinkMutation) Write(ctx context.Context, writer tenantstore.Writer, workItem LinkedWorkItem) error {
 	if m.publication == nil || m.issue.WorkItemID != workItem.Issue.WorkItemID {
 		return errors.New("conversation link was not prepared before the transaction")
@@ -253,7 +267,7 @@ func (m *ConversationLinkMutation) Write(ctx context.Context, writer tenantstore
 	if !m.request.ShareHistory {
 		return conversationShareRequired()
 	}
-	if err := RegisterPreparedConversationObjects(ctx, writer, m.scope.Organization, m.publication.Prepared, m.now); err != nil {
+	if err := m.publication.RegisterPrepared(ctx, writer, m.scope.Organization, m.now); err != nil {
 		return err
 	}
 	record := m.publication.Record
@@ -364,6 +378,7 @@ func (s *Server) commandLinkConversationPG(ctx context.Context, scope hubauth.In
 	}
 	now := s.config().Now().UTC().Truncate(time.Microsecond)
 	link := &ConversationLinkMutation{service: s, scope: scope, original: preview, request: request, now: now}
+	defer link.ReleaseStaged(ctx)
 	issueRequest := conversationLinkedIssueRequest(preview, request, next)
 	hash, err := hubapi.CommandHash(issueRequest)
 	if err != nil {
@@ -383,6 +398,7 @@ func (s *Server) commandLinkConversationPG(ctx context.Context, scope hubauth.In
 	if err := s.deps.LinkWorkItem(ctx, scope, operation, issueRequest, link); err != nil {
 		return nil, err
 	}
+	link.MarkCommitted()
 	return s.conversationLinkResultPG(ctx, scope, project, id, next)
 }
 
@@ -521,6 +537,7 @@ func (s *Server) ReadPGConversationPage(ctx context.Context, scope hubauth.Input
 	var compaction conversationstore.CompactionState
 	var compactionReference attachment.ArchiveReference
 	contentReferences := map[string]attachment.ArchiveReference{}
+	actionReceipts := map[string]eventstore.Receipt{}
 	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
 		if err := s.authorizeAccessScope(ctx, reader, scope, false); err != nil {
 			return err
@@ -604,6 +621,14 @@ func (s *Server) ReadPGConversationPage(ctx context.Context, scope hubauth.Input
 				}
 				contentReferences[item.ContentReference] = object.Reference
 			}
+			if item.Delivery == conversation.DeliverySending && item.OperatorResult != nil && *item.OperatorResult != "" {
+				receipt, err := reader.Receipt(ctx, ActionReceiptActor(id), ActionReceiptOperation, *item.OperatorResult)
+				if err == nil {
+					actionReceipts[item.ID] = receipt
+				} else if !errors.Is(err, corestore.ErrNotFound) {
+					return err
+				}
+			}
 			message := ConversationMessageFromStore(item)
 			for _, a := range attachments[item.ID] {
 				message.Attachments = append(message.Attachments, ConversationAttachmentFromStore(a))
@@ -660,7 +685,160 @@ func (s *Server) ReadPGConversationPage(ctx context.Context, scope hubauth.Input
 		}
 		message.Text, message.Data = payload.Text, payload.Data
 	}
+	type pendingOwnerLookup struct {
+		index int
+		ref   ActionReceiptRef
+	}
+	var ownerLookups []pendingOwnerLookup
+	for index := range page.Messages {
+		message := &page.Messages[index]
+		if receipt, ok := actionReceipts[message.ID]; ok {
+			if err := s.applyActionReceipt(ctx, message, receipt); err != nil {
+				return ConversationPageRead{}, err
+			}
+			continue
+		}
+		if message.Delivery == conversation.DeliverySending {
+			if ref, ok := DecodeActionReceiptRef(message.Data); ok {
+				ownerLookups = append(ownerLookups, pendingOwnerLookup{index: index, ref: ref})
+			}
+		}
+	}
+	if len(ownerLookups) > 0 {
+		completed := make(map[int]struct{}, len(ownerLookups))
+		err := s.config().TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+			for _, lookup := range ownerLookups {
+				done, err := ActionReceiptCompleted(ctx, reader, lookup.ref)
+				if err != nil {
+					return err
+				}
+				if done {
+					completed[lookup.index] = struct{}{}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return ConversationPageRead{}, TranslateConversationError(err)
+		}
+		for index := range completed {
+			if err := applyCompletedActionMessage(&page.Messages[index], "", "", "Change completed."); err != nil {
+				return ConversationPageRead{}, err
+			}
+		}
+	}
 	return page, nil
+}
+
+const (
+	scaleUpSpritePoolOperation           = "scale_up_sprite_pool"
+	scaleUpSpritePoolDispatchedOperation = "scale_up_sprite_pool.dispatched"
+)
+
+func ActionReceiptCompleted(ctx context.Context, reader tenantstore.Reader, ref ActionReceiptRef) (bool, error) {
+	if !ref.Valid() {
+		return false, nil
+	}
+	receipt, err := reader.Receipt(ctx, ref.Actor, ref.Operation, ref.Key)
+	if err == nil {
+		if !receipt.ResponsePending && receipt.RequestHash != "" && receipt.RequestHash == ref.RequestHash {
+			return true, nil
+		}
+	} else if !errors.Is(err, corestore.ErrNotFound) {
+		return false, err
+	}
+	if ref.Operation != scaleUpSpritePoolOperation {
+		return false, nil
+	}
+	dispatched, err := reader.Receipt(ctx, ref.Actor, scaleUpSpritePoolDispatchedOperation, ref.Key)
+	if err == nil {
+		return !dispatched.ResponsePending && dispatched.RequestHash != "" && dispatched.RequestHash == ref.RequestHash, nil
+	}
+	if errors.Is(err, corestore.ErrNotFound) {
+		return false, nil
+	}
+	return false, err
+}
+
+func (s *Server) applyActionReceipt(ctx context.Context, message *ConversationMessageRecord, receipt eventstore.Receipt) error {
+	var outcome ActionReceiptOutcome
+	if s.deps.ReadActionOutcome != nil {
+		var err error
+		outcome, err = s.deps.ReadActionOutcome(ctx, receipt)
+		if err != nil {
+			return err
+		}
+	}
+	if outcome.Status == "failed" {
+		return applyFailedActionMessage(message, receipt.CommandKey, receipt.RequestHash)
+	}
+	return applyCompletedActionMessage(message, receipt.CommandKey, receipt.RequestHash, outcome.Message)
+}
+
+func applyFailedActionMessage(message *ConversationMessageRecord, actionID, inputHash string) error {
+	payload := map[string]any{}
+	if len(message.Data) > 0 {
+		if err := json.Unmarshal(message.Data, &payload); err != nil {
+			return fmt.Errorf("decode action message data: %w", err)
+		}
+		if payload == nil {
+			payload = map[string]any{}
+		}
+	}
+	if actionID != "" {
+		payload["operator_action_result"] = actionID
+	}
+	payload["operator_action_status"] = "failed"
+	if inputHash != "" {
+		if _, ok := payload["operator_action_input_hash"]; !ok {
+			payload["operator_action_input_hash"] = inputHash
+		}
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	message.Delivery = conversation.DeliveryFailed
+	message.Kind = conversation.MessageStatus
+	message.Data = data
+	if prefix, ok := strings.CutSuffix(message.Text, ": pending."); ok {
+		message.Text = prefix + ": failed."
+	}
+	return nil
+}
+
+func applyCompletedActionMessage(message *ConversationMessageRecord, actionID, inputHash, resultMessage string) error {
+	payload := map[string]any{}
+	if len(message.Data) > 0 {
+		if err := json.Unmarshal(message.Data, &payload); err != nil {
+			return fmt.Errorf("decode action message data: %w", err)
+		}
+		if payload == nil {
+			payload = map[string]any{}
+		}
+	}
+	if actionID != "" {
+		payload["operator_action_result"] = actionID
+	}
+	payload["operator_action_status"] = "succeeded"
+	if inputHash != "" {
+		if _, ok := payload["operator_action_input_hash"]; !ok {
+			payload["operator_action_input_hash"] = inputHash
+		}
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	message.Delivery = conversation.DeliveryCompleted
+	message.Kind = conversation.MessageText
+	message.Data = data
+	if prefix, ok := strings.CutSuffix(message.Text, ": pending."); ok {
+		message.Text = fmt.Sprintf("%s: succeeded. %s", prefix, resultMessage)
+	} else if resultMessage != "" {
+		message.Text = resultMessage
+	}
+	return nil
 }
 
 func (s *Server) ReplayPGConversationEvents(ctx context.Context, scope hubauth.Input, stream *ConversationStream, id string, cursor, through int64) (int64, error) {
@@ -904,6 +1082,7 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 		return nil, err
 	}
 	plan := &ConversationPublicationPlan{Service: service, Record: current, Original: current, Now: s.config().Now().UTC().Truncate(time.Microsecond)}
+	defer plan.ReleaseStaged(ctx)
 	ctx = plan.Context(ctx)
 	dispatchFence := leasestore.Fence{LeaseID: current.Execution.Owner.LeaseID, FencingToken: current.Execution.Owner.FencingToken}
 	var question conversationstore.Question
@@ -1133,11 +1312,11 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 				return err
 			}
 		}
-		if err := RegisterPreparedConversationObjects(ctx, writer, scope.Organization, plan.Prepared, plan.Now); err != nil {
-			return err
-		}
 		storedConversation, err := writer.LockConversation(ctx, scope.Project, id)
 		if err != nil {
+			return err
+		}
+		if err := plan.RegisterPrepared(ctx, writer, scope.Organization, plan.Now); err != nil {
 			return err
 		}
 		if storedConversation.ReadAudience != "" {
@@ -1388,6 +1567,7 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 		}
 		return nil, TranslateConversationError(err)
 	}
+	plan.MarkCommitted()
 	if replay {
 		return json.Marshal(receipt)
 	}
@@ -1441,7 +1621,7 @@ func (s *Server) commandCreateConversationPG(ctx context.Context, scope hubauth.
 		if err := s.authorizeAccessScope(ctx, writer, scope, true); err != nil {
 			return err
 		}
-		if err := RegisterPreparedConversationObjects(ctx, writer, scope.Organization, plan.Prepared, plan.Now); err != nil {
+		if err := plan.RegisterPrepared(ctx, writer, scope.Organization, plan.Now); err != nil {
 			return err
 		}
 		existing, err := writer.ConversationByCreationKey(ctx, scope.Credential.ID, request.Key)
@@ -1524,6 +1704,7 @@ func (s *Server) commandCreateConversationPG(ctx context.Context, scope hubauth.
 	if err != nil {
 		return nil, TranslateConversationError(err)
 	}
+	plan.MarkCommitted()
 	resource := ProjectConversation(stored)
 	resource.WebURL, err = s.canonicalBrowserLink(ctx, conversationCursorURL(stored))
 	if err != nil {

@@ -23,7 +23,6 @@ type validatorAttachments struct {
 	reads        []gate.AttachmentRead
 	head         string
 	tree         string
-	images       bool
 	continuation *tracker.NativeAttemptEvidenceCursor
 	item         string
 	handle       AgentToolHandler
@@ -47,7 +46,7 @@ func validatorEvidenceTools(tools []AgentTool, paged bool) []AgentTool {
 			}
 		case operatortool.WorkItem, operatortool.WorkComments, operatortool.ReadAttachmentMetadata, operatortool.ReadAttachment:
 			if tool.Name == operatortool.ReadAttachment {
-				tool.Description += " During native acceptance validation, reading an image or text/plain attachment from offset 0 verifies its complete digest. Only complete content displayed in this review returns a host read_receipt bound to the reviewed head and tree. Unsupported MIME or truncated text returns inspection_error and no read_receipt. Images require a backend that can display them."
+				tool.Description += " During native acceptance validation, reading an image or text/plain attachment from offset 0 displays its content and returns a host read_receipt bound to the reviewed head and tree."
 			}
 			result = append(result, tool)
 		}
@@ -78,11 +77,7 @@ func (v *validatorAttachments) call(ctx context.Context, call AgentToolCall) (Ag
 		return AgentToolResult{}, errors.New("invalid attachment metadata")
 	}
 	switch first.Metadata.ContentType {
-	case "image/png", "image/jpeg":
-		if !v.images {
-			return result, nil
-		}
-	case "text/plain":
+	case "image/png", "image/jpeg", "text/plain":
 	default:
 		data, err := json.Marshal(validatorAttachmentResult{
 			Metadata:        first.Metadata,

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hostmetrics"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -142,6 +143,17 @@ func (c *Client) ProjectConfigurationRequest() *runnerauth.ProjectConfigurationR
 }
 func (c *Client) UpdateRequest() *runnerauth.UpdateRequest     { return c.runner.updateRequest() }
 func (c *Client) CapacityRequest() *runnerauth.CapacityRequest { return c.runner.capacityRequest() }
+func (c *Client) ProviderCapacityDeclarations() []providercapacity.Declaration {
+	if c == nil || c.runner == nil {
+		return nil
+	}
+	c.runner.routingMu.Lock()
+	defer c.runner.routingMu.Unlock()
+	if c.runner.routing == nil {
+		return nil
+	}
+	return slices.Clone(c.runner.routing.ProviderCapacityDeclarations)
+}
 func (c *Client) ForgetLease(scope string, lease tracker.NativeLease) {
 	c.nativeLeases.CompareAndDelete(scope+"/"+string(lease.WorkItemID), lease)
 }

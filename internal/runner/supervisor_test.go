@@ -4,19 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	"github.com/digitaldrywood/detent/internal/testenv"
 )
 
@@ -886,78 +882,4 @@ type orderRecordingBackend struct {
 func (b orderRecordingBackend) Run(context.Context, RunRequest) (RunResult, error) {
 	*b.order = append(*b.order, "run")
 	return RunResult{}, nil
-}
-
-type workerGitHubGovernorBackend struct {
-	policy    workergithub.Policy
-	poll      chan<- time.Time
-	result    RunResult
-	probeDone <-chan struct{}
-}
-
-func (b workerGitHubGovernorBackend) Run(ctx context.Context, _ RunRequest) (RunResult, error) {
-	governedCtx, stop, err := startWorkerGitHubGovernor(ctx, b.policy, nil)
-	if err != nil {
-		return b.result, err
-	}
-	b.poll <- time.Now()
-	select {
-	case <-b.probeDone:
-	case <-ctx.Done():
-		return b.result, ctx.Err()
-	}
-	if governedCtx.Err() != nil {
-		return b.result, context.Cause(governedCtx)
-	}
-	return b.result, stop()
-}
-
-func TestWorkerGitHubPeriodicMonitorFailureThroughSupervisor(t *testing.T) {
-	t.Parallel()
-
-	poll := make(chan time.Time, 1)
-	probeDone := make(chan struct{})
-	var calls atomic.Int64
-	policy := workergithub.Policy{
-		Enabled:            true,
-		CredentialMode:     workergithub.CredentialDistinct,
-		Token:              "worker-token",
-		CredentialIdentity: "github-rest:worker",
-		RateLimitURL:       "https://api.github.test/rate_limit",
-		GraphQLURL:         "https://api.github.test/graphql",
-		MinRemaining:       1000,
-		OrchestratorFloor:  1000,
-		Poll:               poll,
-		PrincipalID:        42,
-		Principal:          connector.IssueActor{Login: "detent-worker[bot]"},
-		HTTPClient: workerGitHubHTTPClientFunc(func(*http.Request) (*http.Response, error) {
-			if calls.Add(1) > 1 {
-				close(probeDone)
-				return nil, errors.New("periodic DNS failure")
-			}
-			return workerGitHubRateLimitResponse(), nil
-		}),
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
-	backend := workerGitHubGovernorBackend{
-		policy:    policy,
-		poll:      poll,
-		result:    RunResult{FinalState: FinalStateCompleted, TurnStarted: true, Tokens: TokenTotals{InputTokens: 2_000_000, OutputTokens: 1_000_000, TotalTokens: 3_000_000}},
-		probeDone: probeDone,
-	}
-	supervisor, err := NewSupervisor(backend, SupervisorConfig{})
-	if err != nil {
-		t.Fatalf("NewSupervisor() error = %v", err)
-	}
-	completion := supervisor.Run(t.Context(), RunRequest{Issue: connector.Issue{ID: "issue-2028"}, Attempt: 4})
-
-	if completion.Err != nil || completion.Result.FinalState != FinalStateCompleted {
-		t.Fatalf("completion = %#v, want successful active turn after probe failure", completion)
-	}
-	if completion.Retryable || completion.RetryAttempt != 0 || completion.RetryDelay != 0 {
-		t.Fatalf("generic retry state = %v, %d, %s; want completed turn", completion.Retryable, completion.RetryAttempt, completion.RetryDelay)
-	}
-	if completion.Result.Tokens.TotalTokens != 3_000_000 {
-		t.Fatalf("tokens = %#v, want actual usage intact", completion.Result.Tokens)
-	}
 }

@@ -133,6 +133,9 @@ func TestInSessionRequestReviewSnapshotsWorkingTreeWithoutGitDir(t *testing.T) {
 	if agy.req.ReadOnly {
 		t.Fatalf("expected antigravity review to run with ReadOnly=false in standalone snapshot")
 	}
+	if agy.req.MaxTurns != cfg.Agent.MaxTurns {
+		t.Fatalf("review turn MaxTurns = %d, want %d", agy.req.MaxTurns, cfg.Agent.MaxTurns)
+	}
 	if agy.hasGitDir {
 		t.Fatalf("expected standalone snapshot to have no .git directory")
 	}

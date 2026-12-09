@@ -9,6 +9,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
+	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -275,6 +276,50 @@ func (s *session) MessageSequences(ctx context.Context, conversationID string, m
 
 func (s *session) ExpiredConversationAttachments(ctx context.Context, now time.Time, limit int) ([]conversationstore.Attachment, error) {
 	return conversationrecords.ExpiredConversationAttachments(ctx, s.transactionHandle(), now, limit)
+}
+
+func (s *session) DeletedConversationAttachments(ctx context.Context, after conversationstore.AttachmentReclaimCursor, limit int) ([]conversationstore.Attachment, error) {
+	return conversationrecords.DeletedConversationAttachments(ctx, s.transactionHandle(), after, limit)
+}
+
+func (s *session) ExpiredConversationPublicationOwners(ctx context.Context, cutoff time.Time, limit int) ([]artifactstore.ArchiveOwner, error) {
+	return conversationrecords.ExpiredConversationPublicationOwners(ctx, s.transactionHandle(), cutoff, limit)
+}
+
+func (s *session) HasConversationAttachmentReclaimLease(ctx context.Context, archiveID, id string, leaseStartedAt time.Time) (bool, error) {
+	return conversationrecords.HasConversationAttachmentReclaimLease(ctx, s.transactionHandle(), archiveID, id, leaseStartedAt)
+}
+
+func (s *session) FindConversationAttachmentArchive(ctx context.Context, ref attachment.ArchiveReference) (attachment.ArchiveReference, bool, error) {
+	return conversationrecords.FindConversationAttachmentArchive(ctx, s.transactionHandle(), ref)
+}
+
+func (s *session) PlanDeletedConversationAttachmentReclaim(ctx context.Context, project tracker.ProjectID, conversationID, id string, now time.Time) (conversationstore.AttachmentReclaimPlan, error) {
+	return conversationrecords.PlanDeletedConversationAttachmentReclaim(ctx, s.transactionHandle(), s, project, conversationID, id, now)
+}
+
+func (s *session) RequireConversationStagingOwner(ctx context.Context, owner artifactstore.ArchiveOwner) error {
+	return conversationrecords.RequireConversationStagingOwner(ctx, s.transactionHandle(), s, owner)
+}
+
+func (s *session) ReleaseConversationPublicationOwner(ctx context.Context, owner artifactstore.ArchiveOwner) error {
+	return conversationrecords.ReleaseConversationPublicationOwner(ctx, s.transactionHandle(), owner)
+}
+
+func (s *session) FinalizeDeletedConversationAttachmentReclaim(ctx context.Context, project tracker.ProjectID, conversationID, id string, leaseStartedAt time.Time) (bool, error) {
+	return conversationrecords.FinalizeDeletedConversationAttachmentReclaim(ctx, s.transactionHandle(), s, project, conversationID, id, leaseStartedAt)
+}
+
+func (s *session) ReleaseConversationStagingOwner(ctx context.Context, owner artifactstore.ArchiveOwner, ref attachment.ArchiveReference, now time.Time) error {
+	return conversationrecords.ReleaseConversationStagingOwner(ctx, s.transactionHandle(), s, owner, ref, now)
+}
+
+func (s *session) PlanExpiredConversationStagingOwnerReclaim(ctx context.Context, owner artifactstore.ArchiveOwner, now time.Time, allowDelete bool) (conversationstore.AttachmentReclaimPlan, error) {
+	return conversationrecords.PlanExpiredConversationStagingOwnerReclaim(ctx, s.transactionHandle(), s, owner, now, allowDelete)
+}
+
+func (s *session) FinalizeExpiredConversationStagingOwnerReclaim(ctx context.Context, owner artifactstore.ArchiveOwner, leaseStartedAt time.Time) (bool, error) {
+	return conversationrecords.FinalizeExpiredConversationStagingOwnerReclaim(ctx, s.transactionHandle(), s, owner, leaseStartedAt)
 }
 
 func (s *session) CompactionCandidates(ctx context.Context, cursor string, before, now time.Time, limit int) (conversationstore.CompactionPage, error) {

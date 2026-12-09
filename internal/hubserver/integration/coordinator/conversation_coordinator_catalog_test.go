@@ -113,7 +113,9 @@ func TestCoordinatorCatalogMatchesOperatorCatalog(t *testing.T) {
 			if !result.Success || !strings.Contains(result.Content, "proposed") {
 				t.Fatalf("write was not proposed: %#v", result)
 			}
-			response := f.Request(t, user, http.MethodPost, f.Base+"/conversations/"+conversationID+"/actions", f.lastProposal(t, user, conversationID))
+			staleAction := f.lastProposal(t, user, conversationID)
+			staleAction.Status = chat.ActionApproved
+			response := f.Request(t, user, http.MethodPost, f.Base+"/conversations/"+conversationID+"/actions", staleAction)
 			hubfixture.RequireStatus(t, response, http.StatusConflict)
 			if !strings.Contains(response.Body.String(), "current revision is 1") {
 				t.Fatalf("stale confirmation did not name the conflict: %s", response.Body.String())
@@ -148,6 +150,7 @@ func TestCoordinatorCatalogMatchesOperatorCatalog(t *testing.T) {
 			if strings.Contains(related(), second) {
 				t.Fatal("proposal applied before confirmation")
 			}
+			action.Status = chat.ActionApproved
 			hubfixture.RequireStatus(t, f.Request(t, user, http.MethodPost, f.Base+"/conversations/"+conversationID+"/actions", action), http.StatusOK)
 			if !strings.Contains(related(), second) {
 				t.Fatalf("confirmed catalog write did not apply: %s", related())

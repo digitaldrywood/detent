@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 )
 
 type checkRunTelemetrySummary struct {
@@ -55,10 +54,6 @@ func (c *Connector) fetchPullRequestCI(ctx context.Context, repo pullRequestRepo
 	requiredFailures := requiredStatusCheckFailures(checkRuns, statuses, c.requiredChecks)
 	state := combinedCIState(checkRunsState(checkRuns), commitStatusesState(statuses))
 	state = combinedCIState(requiredStatusCheckState(requiredFailures, c.localStatus), state)
-	transientFailures, err := c.transientCheckRunFailures(ctx, repo, checkRuns)
-	if err != nil {
-		return pullRequestCI{}, err
-	}
 	return pullRequestCI{
 		checkRuns:             append([]restCheckRun(nil), checkRuns...),
 		workflowRuns:          append([]restWorkflowRun(nil), workflowRuns...),
@@ -74,7 +69,6 @@ func (c *Connector) fetchPullRequestCI(ctx context.Context, repo pullRequestRepo
 		UnstartedChecks:       telemetry.UnstartedChecks,
 		StaleSuccessfulChecks: staleSuccessfulChecks,
 		RequiredFailures:      requiredFailures,
-		TransientFailures:     transientFailures,
 	}, nil
 }
 
@@ -116,53 +110,6 @@ func pullRequestCheckInventory(checkRuns []restCheckRun, statuses []restCommitSt
 		})
 	}
 	return checks
-}
-
-func (c *Connector) transientCheckRunFailures(ctx context.Context, repo pullRequestRepo, checkRuns []restCheckRun) ([]connector.PullRequestCheck, error) {
-	failures := make([]connector.PullRequestCheck, 0)
-	for _, checkRun := range effectiveCheckRuns(checkRuns) {
-		if !completedFailedCheckRun(checkRun) {
-			continue
-		}
-		text := checkRunTransientText(checkRun)
-		detail := firstNonBlank(checkRun.Output.Text, checkRun.Output.Summary, checkRun.Output.Title)
-		if checkRun.ID > 0 {
-			annotations, err := fetchRESTCheckRunAnnotations(ctx, c.client, restCheckRunAnnotationsPath(repo, checkRun.ID))
-			if err != nil {
-				if pullRequestHydrationThrottleError(err) {
-					return nil, fmt.Errorf("fetch github check run annotations: %w", err)
-				}
-				if c.logger != nil {
-					c.logger.DebugContext(ctx, "fetch github check run annotations failed", "check_run_id", checkRun.ID, "check_run_name", checkRun.Name, "error", err)
-				}
-			} else {
-				text = strings.TrimSpace(text + "\n" + checkRunAnnotationTransientText(annotations))
-				for _, annotation := range annotations {
-					if strings.EqualFold(annotation.AnnotationLevel, "failure") && strings.TrimSpace(annotation.Message) != "" {
-						detail = strings.TrimSpace(annotation.Path + ": " + annotation.Message)
-						break
-					}
-				}
-			}
-		}
-		for index := range checkRuns {
-			if checkRuns[index].ID == checkRun.ID && checkRuns[index].Name == checkRun.Name {
-				checkRuns[index].FailureDetail = runtimeoutput.Truncate(detail, 2048).Value
-			}
-		}
-		if !transientCheckFailureText(text) && !transientCheckConclusion(checkRun.Conclusion) {
-			continue
-		}
-		failures = append(failures, connector.PullRequestCheck{
-			ID:            checkRun.ID,
-			WorkflowRunID: checkRunWorkflowRunID(checkRun),
-			Name:          strings.TrimSpace(checkRun.Name),
-			Status:        strings.ToLower(strings.TrimSpace(checkRun.Status)),
-			Conclusion:    strings.ToLower(strings.TrimSpace(checkRun.Conclusion)),
-			DetailsURL:    firstNonBlank(checkRun.DetailsURL, checkRun.HTMLURL),
-		})
-	}
-	return failures, nil
 }
 
 func pullRequestHydrationThrottleError(err error) bool {
@@ -227,59 +174,6 @@ func normalizedCheckRunStatus(checkRun restCheckRun) string {
 		return "completed"
 	}
 	return status
-}
-
-func checkRunTransientText(checkRun restCheckRun) string {
-	return strings.Join([]string{
-		checkRun.Name,
-		checkRun.Conclusion,
-		checkRun.Output.Title,
-		checkRun.Output.Summary,
-		checkRun.Output.Text,
-	}, "\n")
-}
-
-func checkRunAnnotationTransientText(annotations []restCheckRunAnnotation) string {
-	parts := make([]string, 0, len(annotations)*3)
-	for _, annotation := range annotations {
-		parts = append(parts, annotation.Path, annotation.Message, annotation.RawDetails)
-	}
-	return strings.Join(parts, "\n")
-}
-
-func transientCheckConclusion(conclusion string) bool {
-	switch strings.ToLower(strings.TrimSpace(conclusion)) {
-	case "timed_out", "startup_failure":
-		return true
-	default:
-		return false
-	}
-}
-
-func transientCheckFailureText(text string) bool {
-	text = strings.ToLower(strings.Join(strings.Fields(text), " "))
-	if text == "" {
-		return false
-	}
-	for _, phrase := range []string{
-		"signal: killed",
-		"compile: signal: killed",
-		"out of memory",
-		"oom",
-		"oom-kill",
-		"oom killed",
-		"exit code 137",
-		"killed process",
-		"runner lost communication",
-		"the hosted runner",
-		"operation was canceled by the runner",
-		"no space left on device",
-	} {
-		if strings.Contains(text, phrase) {
-			return true
-		}
-	}
-	return false
 }
 
 func firstNonBlank(values ...string) string {

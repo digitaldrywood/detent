@@ -112,6 +112,7 @@ func TestBinaryLifetime(t *testing.T) {
 		{name: "long initializer cleanup", long: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			executable, err := os.Executable()
 			if err != nil {
 				t.Fatal(err)

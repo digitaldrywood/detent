@@ -202,7 +202,7 @@ func runNativeExecutionReadToolsKeepHostAuthority(t *testing.T, factories scenar
 			if err := h.Scheduler.Heartbeat(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			observed := time.Now().UTC()
+			observed := time.Now().UTC().Truncate(time.Microsecond)
 			h.Scheduler.ObserveNativeAdmission("local", tracker.NativeAdmissionContext{ObservedAt: observed, PolicyID: h.Descriptor.ID, WorkflowStates: []string{"Todo"}, LabelExclude: test.exclude})
 			if err := h.Scheduler.Heartbeat(t.Context()); err != nil {
 				t.Fatal(err)
@@ -295,8 +295,8 @@ func runNativeExecutionReadToolsKeepHostAuthority(t *testing.T, factories scenar
 		t.Fatal("native execution omitted its read tools")
 	}
 	tools, handler := source.AgentTools()
-	if len(tools) != 14 {
-		t.Fatalf("native tools = %d, want 14", len(tools))
+	if len(tools) != 15 {
+		t.Fatalf("native tools = %d, want 15", len(tools))
 	}
 	diagnosticArgs, err := json.Marshal(map[string]any{"project_id": h.Project, "runner_id": file.Identity.RunnerID, "issue_id": issue.ID})
 	if err != nil {
@@ -754,6 +754,11 @@ func runNativeChangeOversizedReviewRecovery(t *testing.T, factories scenariotest
 			err = h.Native.Transport().Request(t.Context(), http.MethodGet, h.Native.Scope()+path+"?view=bounded&section=reviews&cursor="+first.Read.Sections["reviews"].NextCursor, nil, &next)
 			if err != nil || next.Fragment == nil || next.Read.Sections["reviews"].Complete || len(next.Detail.Reviews) != 0 {
 				t.Fatalf("oversized continuation did not return a bounded fragment: %v", err)
+			}
+			var second operatortool.ChangeResult
+			err = h.Native.Transport().Request(t.Context(), http.MethodGet, h.Native.Scope()+path+"?view=bounded&section=reviews&cursor="+next.Read.Sections["reviews"].NextCursor, nil, &second)
+			if err != nil || second.Fragment == nil || second.Fragment.Offset == 0 || second.Detail == nil || !reflect.DeepEqual(second.Detail.Summary, first.Detail.Summary) {
+				t.Fatalf("nonzero-offset fragment did not preserve change summary: err=%v fragment=%+v got=%+v want=%+v", err, second.Fragment, second.Detail, first.Detail.Summary)
 			}
 			newer, err := h.Admin.CreateChange(t.Context(), fixture.item, tracker.CreateChange{Mutation: api.NativeMutationKey(), Title: "Newer independent Change"})
 			if err != nil {

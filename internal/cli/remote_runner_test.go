@@ -715,3 +715,79 @@ func (s *hostMetricsScheduling) RunHostMetrics(ctx context.Context, root string,
 	<-s.release
 	close(s.flushed)
 }
+
+type shutdownActiveScheduling struct {
+	*fakehubscheduling.Source
+	onSetUpdateOwner func()
+}
+
+func (s *shutdownActiveScheduling) SetUpdateOwner(func(context.Context, *runnerauth.UpdateRequest) *runnerauth.UpdateObservation) {
+	if s.onSetUpdateOwner != nil {
+		s.onSetUpdateOwner()
+	}
+}
+
+func TestStartRemoteRunnerAttachesUpdateOwnerAfterShutdownActivation(t *testing.T) {
+	dir := t.TempDir()
+	workflowPath := filepath.Join(dir, "project.md")
+	workflow := "---\ntracker:\n  kind: hub_native\n---\n\nPrompt.\n"
+	if err := os.WriteFile(workflowPath, []byte(workflow), 0600); err != nil {
+		t.Fatal(err)
+	}
+	global := globalconfig.Config{
+		Global:   globalconfig.Settings{MaxConcurrentAgents: 1},
+		Client:   globalconfig.HubClient{URL: "https://hub.example.test"},
+		Projects: []globalconfig.Project{{ID: "project-1", Workdir: dir, Workflow: workflowPath, Weight: 1, Paused: true}},
+	}
+	shutdown := NewShutdownController()
+	restart := NewRestartRequest()
+	cfg := BootConfig{
+		Global:   global,
+		Version:  "dev",
+		Isolated: &IsolatedRuntimeInfo{},
+		Runner:   orchestrator.FakeRunner{},
+		Shutdown: shutdown,
+		Restart:  restart,
+	}
+	var activeWhenAttached atomic.Bool
+	var restartAccepted atomic.Bool
+	attached := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	scheduling := &shutdownActiveScheduling{
+		Source: &fakehubscheduling.Source{Connector: fakehub.New(fakehub.Config{})},
+		onSetUpdateOwner: func() {
+			activeWhenAttached.Store(shutdown.Active())
+			restartAccepted.Store(requestUpdateRestart(shutdown, restart, "/usr/local/bin/detent"))
+			select {
+			case attached <- struct{}{}:
+			default:
+			}
+		},
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- startRemoteRunner(ctx, cfg, func(context.Context, globalconfig.Config, string, ...hubSchedulingOptions) (orchestrator.SchedulingSource, error) {
+			return scheduling, nil
+		})
+	}()
+
+	select {
+	case <-attached:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for SetUpdateOwner")
+	}
+	if !activeWhenAttached.Load() {
+		t.Fatal("SetUpdateOwner was called while shutdown controller was inactive")
+	}
+	if !restartAccepted.Load() {
+		t.Fatal("requestUpdateRestart was declined when update owner attached")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("startRemoteRunner() error = %v, want nil on update restart drain", err)
+	}
+	if restart.Binary() != "/usr/local/bin/detent" {
+		t.Fatalf("restart.Binary() = %q, want %q", restart.Binary(), "/usr/local/bin/detent")
+	}
+}

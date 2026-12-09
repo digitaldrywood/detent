@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/digitaldrywood/detent/internal/hubclient/provider"
 	"github.com/digitaldrywood/detent/internal/hubserver/changelanding"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -315,13 +316,13 @@ func TestProviderProjectBackendReservations(t *testing.T) {
 	r.ReportCapacity(t)
 	reports := []providercapacity.Report{
 		{Provider: "openai", Backend: "codex-code", AccountAlias: "runner", Models: []string{"sol", "code-model", "astra", "other-code-model", "provider_default"}, Availability: "unknown", ObservedAt: now},
-		{Provider: "anthropic", Backend: "claude-design", AccountAlias: "runner", Models: []string{"opus", "design-model", "provider_default"}, Availability: "unknown", ObservedAt: now},
+		{Provider: "anthropic", Backend: "claude", AccountAlias: "runner", Models: []string{"opus", "design-model", "provider_default"}, Availability: "unknown", ObservedAt: now},
 	}
 	hubfixture.PublishCapacity(t, code, r, reports...)
 	for _, test := range []struct {
 		fixture        hubfixture.Native
 		backend, model string
-	}{{code, "codex-code", "sol"}, {otherCode, "codex-code", "astra"}, {design, "claude-design", "opus"}} {
+	}{{code, "codex-code", "sol"}, {otherCode, "codex-code", "astra"}, {design, "claude", "opus"}} {
 		t.Run(test.model, func(t *testing.T) {
 			f := test.fixture
 			hubfixture.ApprovePolicy(t, hub, f.Base+"/policy", hubfixture.Policy())
@@ -926,5 +927,352 @@ func TestProviderPhaseSwapIsTenantScoped(t *testing.T) {
 	hubfixture.Decode(t, response, &renewed)
 	if renewed.ID != local.lease.ID || renewed.FencingToken != local.lease.FencingToken || renewed.ProviderReservation == nil || renewed.ProviderReservation.Requirement != code {
 		t.Fatalf("audit swap changed the existing reservation: %+v", renewed)
+	}
+}
+
+func TestReplacementRunnerHubProviderCapacity(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
+	clock := &providerTestClock{value: now}
+	hub := hubfixture.Open(t, hubfixture.Config{Clock: clock.Now})
+	tenantA := hubfixture.NewNative(t, hub, "", "alpha")
+	tenantB := hubfixture.NewNative(t, hub, tenantA.Project.OrganizationID+"_other", "beta")
+	for _, f := range []hubfixture.Native{tenantA, tenantB} {
+		hubfixture.ApprovePolicy(t, hub, f.Base+"/policy", hubfixture.Policy())
+	}
+
+	declPath := func(org tracker.OrganizationID) string {
+		return "/api/v2/organizations/" + string(org) + "/provider-capacity"
+	}
+	decls := []providercapacity.Declaration{{
+		Provider:           "openai",
+		Backend:            "codex",
+		AccountAlias:       "team-codex",
+		SharedAccountAlias: "shared-openai",
+		MaxConcurrent:      1,
+	}}
+	// Store operator declarations in both independent tenants through the Hub capacity owner.
+	for _, f := range []hubfixture.Native{tenantA, tenantB} {
+		put := hub.Request(t, http.MethodPut, declPath(f.Project.OrganizationID), hubfixture.AdminToken, runnerfleet.ProviderCapacityDeclarationSet{Declarations: decls})
+		hubfixture.RequireStatus(t, put, http.StatusOK)
+		var saved runnerfleet.ProviderCapacityDeclarationSet
+		hubfixture.Decode(t, put, &saved)
+		if !reflect.DeepEqual(saved.Declarations, decls) {
+			t.Fatalf("saved declarations = %+v, want %+v", saved.Declarations, decls)
+		}
+		get := hub.Request(t, http.MethodGet, declPath(f.Project.OrganizationID), hubfixture.AdminToken, nil)
+		hubfixture.RequireStatus(t, get, http.StatusOK)
+		var loaded runnerfleet.ProviderCapacityDeclarationSet
+		hubfixture.Decode(t, get, &loaded)
+		if !reflect.DeepEqual(loaded.Declarations, decls) {
+			t.Fatalf("loaded declarations = %+v, want %+v", loaded.Declarations, decls)
+		}
+	}
+	// Reject invalid declarations.
+	hubfixture.RequireStatus(t, hub.Request(t, http.MethodPut, declPath(tenantA.Project.OrganizationID), hubfixture.AdminToken, runnerfleet.ProviderCapacityDeclarationSet{
+		Declarations: []providercapacity.Declaration{{Provider: "bad provider", Backend: "codex"}},
+	}), http.StatusUnprocessableEntity)
+
+	// Enroll two clean runners in tenantA (runnerA and replacement runnerB) and one in tenantB.
+	enrollRunner := func(f hubfixture.Native) hubfixture.Runner {
+		t.Helper()
+		r := hubfixture.PrepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+		r.Enroll(t)
+		r.ReportCapacity(t)
+		return r
+	}
+	runnerA := enrollRunner(tenantA)
+	runnerB := enrollRunner(tenantA)
+	runnerOtherTenant := enrollRunner(tenantB)
+
+	// Worker credentials cannot mutate Hub provider declarations.
+	hubfixture.RequireStatus(t, hub.Request(t, http.MethodPut, declPath(tenantA.Project.OrganizationID), runnerA.Redemption.Credential, runnerfleet.ProviderCapacityDeclarationSet{Declarations: decls}), http.StatusForbidden)
+
+	// Both clean runners report live observations (no local report file: max_concurrent=0, shared_account_alias="").
+	heartbeatLive := func(f hubfixture.Native, r hubfixture.Runner, report providercapacity.Report) runnerauth.RoutingSnapshot {
+		t.Helper()
+		resp := hub.Request(t, http.MethodPost, f.Base+"/machines/"+string(r.Binding.MachineID)+"/heartbeat", r.Redemption.Credential, map[string]any{
+			"backend_isolation": r.Redemption.BackendIsolation,
+			"display_name":      "runner",
+			"capacity":          2,
+			"version":           "test",
+			"provider_reports":  []providercapacity.Report{report},
+		})
+		hubfixture.RequireStatus(t, resp, http.StatusOK)
+		var snap runnerauth.RoutingSnapshot
+		hubfixture.Decode(t, resp, &snap)
+		return snap
+	}
+
+	liveA := providercapacity.Report{Provider: "openai", Backend: "codex", AccountAlias: "runner-a", Models: []string{"test-model", "provider_default"}, Availability: "unknown", ObservedAt: now}
+	snapA := heartbeatLive(tenantA, runnerA, liveA)
+	if !reflect.DeepEqual(snapA.ProviderCapacityDeclarations, decls) {
+		t.Fatalf("runnerA heartbeat declarations = %+v, want %+v", snapA.ProviderCapacityDeclarations, decls)
+	}
+
+	// RunnerB (replacement host, clean workspace, missing local report) reports live observation with subscription exhaustion (must stay out of eligibility).
+	percent := 100.0
+	liveB := providercapacity.Report{
+		Provider:     "openai",
+		Backend:      "codex",
+		AccountAlias: "runner-b",
+		Billing:      "subscription",
+		UsageWindows: []providercapacity.UsageWindow{{Kind: "five_hour", PercentUsed: &percent, ObservedAt: now}},
+		Models:       []string{"test-model", "provider_default"},
+		Availability: "exhausted",
+		ObservedAt:   now,
+	}
+	snapB := heartbeatLive(tenantA, runnerB, liveB)
+	if !reflect.DeepEqual(snapB.ProviderCapacityDeclarations, decls) {
+		t.Fatalf("runnerB heartbeat declarations = %+v, want %+v", snapB.ProviderCapacityDeclarations, decls)
+	}
+
+	liveOther := providercapacity.Report{Provider: "openai", Backend: "codex", AccountAlias: "tenant-b-runner", Models: []string{"test-model", "provider_default"}, Availability: "unknown", ObservedAt: now}
+	heartbeatLive(tenantB, runnerOtherTenant, liveOther)
+
+	// Verify storage preserves raw runner observations rather than baking operator declarations into runner_provider_reports.
+	var storedRaw []providercapacity.Report
+	if err := hub.Config.TenantRepository.ReadTenant(t.Context(), tenantA.Project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+		var err error
+		storedRaw, err = reader.RunnerProviderReports(t.Context(), runnerA.Binding.RunnerID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(storedRaw) != 1 || storedRaw[0].AccountAlias != "runner-a" || storedRaw[0].SharedAccountAlias != "" || storedRaw[0].MaxConcurrent != 0 {
+		t.Fatalf("stored raw observation was mutated by Hub declarations: %+v", storedRaw)
+	}
+
+	issueA1 := tenantA.Create(t, "alpha-1")
+	issueA2 := tenantA.Create(t, "alpha-2")
+	issueB1 := tenantB.Create(t, "beta-1")
+
+	// RunnerA claims issueA1 and progresses under Hub-declared shared concurrency limit = 1.
+	claimA := hubfixture.ProviderClaim(runnerA, issueA1, "alpha-1")
+	resp := hub.Request(t, http.MethodPost, tenantA.Base+"/claims", runnerA.Redemption.Credential, claimA)
+	hubfixture.RequireStatus(t, resp, http.StatusOK)
+	var leaseA tracker.NativeLease
+	hubfixture.Decode(t, resp, &leaseA)
+	if leaseA.ProviderReservation == nil || leaseA.ProviderReservation.Report.AccountAlias != "team-codex" || leaseA.ProviderReservation.Report.SharedAccountAlias != "shared-openai" || leaseA.ProviderReservation.Report.MaxConcurrent != 1 {
+		t.Fatalf("runnerA reservation did not combine Hub declaration: %+v", leaseA.ProviderReservation)
+	}
+	// Runner-side progress admission validates combined live observation + Hub declarations.
+	startIdentity := tracker.NativeExecutionIdentity{Role: leaseA.ProviderReservation.Role, Backend: "codex", Model: "test-model"}
+	if err := provider.ValidateStart(leaseA.ProviderReservation, startIdentity, func() ([]providercapacity.Report, error) {
+		return providercapacity.ApplyDeclarations([]providercapacity.Report{liveA}, snapA.ProviderCapacityDeclarations), nil
+	}, func(err error) error { return err }); err != nil {
+		t.Fatalf("runnerA ValidateStart failed: %v", err)
+	}
+	// Retain existing admission fence: wrong backend is refused.
+	if err := provider.ValidateStart(leaseA.ProviderReservation, tracker.NativeExecutionIdentity{Role: leaseA.ProviderReservation.Role, Backend: "claude", Model: "test-model"}, func() ([]providercapacity.Report, error) {
+		return providercapacity.ApplyDeclarations([]providercapacity.Report{liveA}, snapA.ProviderCapacityDeclarations), nil
+	}, func(err error) error { return err }); !errors.Is(err, provider.ErrIdentityMismatch) {
+		t.Fatalf("wrong backend start error = %v, want ErrIdentityMismatch", err)
+	}
+	startEventA := hubfixture.StartedEvent(leaseA)
+	startEventA.Data.Identity = &startIdentity
+	hubfixture.RequireStatus(t, hub.Request(t, http.MethodPost, tenantA.Base+"/work-items/"+string(issueA1.WorkItemID)+"/events", runnerA.Redemption.Credential, startEventA), http.StatusOK)
+
+	// Replacement RunnerB is blocked by Hub-declared shared concurrency limit = 1 while RunnerA holds the reservation.
+	claimB := hubfixture.ProviderClaim(runnerB, issueA2, "alpha-2")
+	refusedB := hub.Request(t, http.MethodPost, tenantA.Base+"/claims", runnerB.Redemption.Credential, claimB)
+	hubfixture.RequireStatus(t, refusedB, http.StatusConflict)
+	var refusal hubapi.NativeError
+	hubfixture.Decode(t, refusedB, &refusal)
+	if refusal.Code != "provider_capacity" {
+		t.Fatalf("runnerB refusal = %+v, want provider_capacity", refusal)
+	}
+
+	// Independent tenantB with the same shared_account_alias is unaffected and claims + progresses.
+	claimOther := hubfixture.ProviderClaim(runnerOtherTenant, issueB1, "beta-1")
+	respOther := hub.Request(t, http.MethodPost, tenantB.Base+"/claims", runnerOtherTenant.Redemption.Credential, claimOther)
+	hubfixture.RequireStatus(t, respOther, http.StatusOK)
+	var leaseOther tracker.NativeLease
+	hubfixture.Decode(t, respOther, &leaseOther)
+	startEventOther := hubfixture.StartedEvent(leaseOther)
+	startEventOther.Data.Identity = &startIdentity
+	hubfixture.RequireStatus(t, hub.Request(t, http.MethodPost, tenantB.Base+"/work-items/"+string(issueB1.WorkItemID)+"/events", runnerOtherTenant.Redemption.Credential, startEventOther), http.StatusOK)
+
+	// Clearing the Hub declaration between heartbeat and claim immediately removes the retired shared pool and limit
+	// without requiring a new heartbeat from RunnerB.
+	hubfixture.RequireStatus(t, hub.Request(t, http.MethodPut, declPath(tenantA.Project.OrganizationID), hubfixture.AdminToken, runnerfleet.ProviderCapacityDeclarationSet{Declarations: []providercapacity.Declaration{}}), http.StatusOK)
+	clearedRouting, err := readRunnerRouting(t, hub, tenantA.Project.OrganizationID, runnerB.Binding.RunnerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(clearedRouting.ProviderCapacity) != 1 || clearedRouting.ProviderCapacity[0].AccountAlias != "runner-b" || clearedRouting.ProviderCapacity[0].SharedAccountAlias != "" || clearedRouting.ProviderCapacity[0].MaxConcurrent != 0 {
+		t.Fatalf("routing retained cleared declaration: %+v", clearedRouting.ProviderCapacity)
+	}
+	issueCleared := tenantA.Create(t, "alpha-cleared")
+	claimCleared := hubfixture.ProviderClaim(runnerB, issueCleared, "alpha-cleared")
+	respCleared := hub.Request(t, http.MethodPost, tenantA.Base+"/claims", runnerB.Redemption.Credential, claimCleared)
+	hubfixture.RequireStatus(t, respCleared, http.StatusOK)
+	var leaseCleared tracker.NativeLease
+	hubfixture.Decode(t, respCleared, &leaseCleared)
+	if leaseCleared.ProviderReservation == nil || leaseCleared.ProviderReservation.Report.AccountAlias != "runner-b" || leaseCleared.ProviderReservation.Report.SharedAccountAlias != "" || leaseCleared.ProviderReservation.Report.MaxConcurrent != 0 {
+		t.Fatalf("claim after clearing declaration retained stale pool: %+v", leaseCleared.ProviderReservation)
+	}
+	hubfixture.RequireStatus(t, hub.Request(t, http.MethodPost, tenantA.Base+"/leases/"+string(leaseCleared.ID)+"/release", runnerB.Redemption.Credential, tracker.NativeLeaseMutation{FencingToken: leaseCleared.FencingToken, Reason: "completed"}), http.StatusNoContent)
+
+	// Restore declaration so RunnerB's release-and-claim verification exercises the declared shared pool.
+	hubfixture.RequireStatus(t, hub.Request(t, http.MethodPut, declPath(tenantA.Project.OrganizationID), hubfixture.AdminToken, runnerfleet.ProviderCapacityDeclarationSet{Declarations: decls}), http.StatusOK)
+
+	// Release RunnerA's lease; replacement RunnerB now claims and progresses without copying RunnerA's local file.
+	hubfixture.RequireStatus(t, hub.Request(t, http.MethodPost, tenantA.Base+"/leases/"+string(leaseA.ID)+"/release", runnerA.Redemption.Credential, tracker.NativeLeaseMutation{FencingToken: leaseA.FencingToken, Reason: "completed"}), http.StatusNoContent)
+	respB := hub.Request(t, http.MethodPost, tenantA.Base+"/claims", runnerB.Redemption.Credential, claimB)
+	hubfixture.RequireStatus(t, respB, http.StatusOK)
+	var leaseB tracker.NativeLease
+	hubfixture.Decode(t, respB, &leaseB)
+	if leaseB.ProviderReservation == nil || leaseB.ProviderReservation.Report.AccountAlias != "team-codex" || leaseB.ProviderReservation.Report.SharedAccountAlias != "shared-openai" || leaseB.ProviderReservation.Report.MaxConcurrent != 1 {
+		t.Fatalf("runnerB reservation did not inherit Hub declaration: %+v", leaseB.ProviderReservation)
+	}
+	if err := provider.ValidateStart(leaseB.ProviderReservation, startIdentity, func() ([]providercapacity.Report, error) {
+		return providercapacity.ApplyDeclarations([]providercapacity.Report{liveB}, snapB.ProviderCapacityDeclarations), nil
+	}, func(err error) error { return err }); err != nil {
+		t.Fatalf("runnerB ValidateStart failed: %v", err)
+	}
+	startEventB := hubfixture.StartedEvent(leaseB)
+	startEventB.Data.Identity = &startIdentity
+	hubfixture.RequireStatus(t, hub.Request(t, http.MethodPost, tenantA.Base+"/work-items/"+string(issueA2.WorkItemID)+"/events", runnerB.Redemption.Credential, startEventB), http.StatusOK)
+
+	// Unavailable live provider on a third clean runner: Hub declarations must NOT fabricate availability,
+	// and the Hub must identify the observation failure in routing and capacity views.
+	runnerUnavailable := enrollRunner(tenantA)
+	probeProblem := runnerauth.NewProblem("backend_probe_failed")
+	probeProblem.Subject = "provider_capacity"
+	probeProblem.Check = "provider capacity observation"
+	probeProblem.ErrorOutput = "agent provider model catalog unavailable: provider models for backend codex: dial failed"
+	probeProblem.ReportedAt = now
+	unavailResp := hub.Request(t, http.MethodPost, tenantA.Base+"/machines/"+string(runnerUnavailable.Binding.MachineID)+"/heartbeat", runnerUnavailable.Redemption.Credential, map[string]any{
+		"backend_isolation": runnerUnavailable.Redemption.BackendIsolation,
+		"display_name":      "runner-unavailable",
+		"capacity":          2,
+		"version":           "test",
+		"provider_reports":  []providercapacity.Report{},
+		"problems":          []runnerauth.Problem{probeProblem},
+	})
+	hubfixture.RequireStatus(t, unavailResp, http.StatusOK)
+
+	issueA3 := tenantA.Create(t, "alpha-3")
+	refusedUnavail := hub.Request(t, http.MethodPost, tenantA.Base+"/claims", runnerUnavailable.Redemption.Credential, hubfixture.ProviderClaim(runnerUnavailable, issueA3, "alpha-3"))
+	hubfixture.RequireStatus(t, refusedUnavail, http.StatusConflict)
+	var unavailErr hubapi.NativeError
+	hubfixture.Decode(t, refusedUnavail, &unavailErr)
+	if unavailErr.Code != "provider_incompatible" {
+		t.Fatalf("unavailable live provider refusal = %+v, want provider_incompatible", unavailErr)
+	}
+	routingUnavail, err := readRunnerRouting(t, hub, tenantA.Project.OrganizationID, runnerUnavailable.Binding.RunnerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if routingUnavail.Health != "needs_attention" || !slices.ContainsFunc(routingUnavail.Problems, func(p runnerauth.Problem) bool {
+		return p.Code == "backend_probe_failed" && p.Subject == "provider_capacity" && strings.Contains(p.ErrorOutput, "model catalog unavailable")
+	}) {
+		t.Fatalf("Hub routing did not identify provider observation failure: health=%s problems=%+v", routingUnavail.Health, routingUnavail.Problems)
+	}
+	capResp := hub.Request(t, http.MethodGet, runnerUnavailable.IdentityPath()+"/capacity?backend=codex", hubfixture.AdminToken, nil)
+	hubfixture.RequireStatus(t, capResp, http.StatusOK)
+	var capView runnerauth.CapacityView
+	hubfixture.Decode(t, capResp, &capView)
+	if !slices.ContainsFunc(capView.Limits, func(l runnerauth.CapacityLimit) bool {
+		return l.Owner == "provider" && strings.Contains(l.Constraint, "model catalog unavailable")
+	}) {
+		t.Fatalf("Hub capacity view did not identify provider observation failure: %+v", capView.Limits)
+	}
+
+	// Partial provider failure in the same heartbeat: healthy codex remains claimable while failed claude is refused and identified.
+	runnerPartial := enrollRunner(tenantA)
+	partialProblem := runnerauth.NewProblem("backend_probe_failed")
+	partialProblem.Subject = "provider_capacity/claude"
+	partialProblem.Check = "provider capacity observation"
+	partialProblem.ErrorOutput = "agent provider model catalog unavailable: provider models for backend claude: dial failed"
+	partialProblem.ReportedAt = now
+	livePartial := providercapacity.Report{Provider: "openai", Backend: "codex", AccountAlias: "runner-partial", Models: []string{"test-model", "provider_default"}, Availability: "unknown", ObservedAt: now}
+	hubfixture.RequireStatus(t, hub.Request(t, http.MethodPost, tenantA.Base+"/machines/"+string(runnerPartial.Binding.MachineID)+"/heartbeat", runnerPartial.Redemption.Credential, map[string]any{
+		"backend_isolation": runnerPartial.Redemption.BackendIsolation,
+		"display_name":      "runner-partial",
+		"capacity":          2,
+		"version":           "test",
+		"provider_reports":  []providercapacity.Report{livePartial},
+		"problems":          []runnerauth.Problem{partialProblem},
+	}), http.StatusOK)
+	issueClaude := tenantA.Create(t, "alpha-claude")
+	claimClaude := hubfixture.ProviderClaim(runnerPartial, issueClaude, "alpha-claude")
+	claimClaude.ProviderCandidates[0].Requirement.Backend = "claude"
+	refusedClaude := hub.Request(t, http.MethodPost, tenantA.Base+"/claims", runnerPartial.Redemption.Credential, claimClaude)
+	hubfixture.RequireStatus(t, refusedClaude, http.StatusConflict)
+	capClaudeResp := hub.Request(t, http.MethodGet, runnerPartial.IdentityPath()+"/capacity?backend=claude", hubfixture.AdminToken, nil)
+	hubfixture.RequireStatus(t, capClaudeResp, http.StatusOK)
+	var capClaude runnerauth.CapacityView
+	hubfixture.Decode(t, capClaudeResp, &capClaude)
+	if !slices.ContainsFunc(capClaude.Limits, func(l runnerauth.CapacityLimit) bool {
+		return l.Owner == "provider" && strings.Contains(l.Constraint, "backend claude")
+	}) {
+		t.Fatalf("Hub capacity view did not identify partial claude failure: %+v", capClaude.Limits)
+	}
+	capCodexResp := hub.Request(t, http.MethodGet, runnerPartial.IdentityPath()+"/capacity?backend=codex", hubfixture.AdminToken, nil)
+	hubfixture.RequireStatus(t, capCodexResp, http.StatusOK)
+	var capCodex runnerauth.CapacityView
+	hubfixture.Decode(t, capCodexResp, &capCodex)
+	if capCodex.Status != "applied" && capCodex.Status != "partially_applied" {
+		t.Fatalf("healthy codex capacity view lost during partial claude failure: %+v", capCodex)
+	}
+}
+
+func TestProviderCapacityDeclarationsConcurrentReplace(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
+	hub := hubfixture.Open(t, hubfixture.Config{Clock: func() time.Time { return now }})
+	tenant := hubfixture.NewNative(t, hub, "", "concurrent-decl")
+	path := "/api/v2/organizations/" + string(tenant.Project.OrganizationID) + "/provider-capacity"
+
+	makeSet := func(prefix string, count int) []providercapacity.Declaration {
+		set := make([]providercapacity.Declaration, 0, count)
+		for i := range count {
+			set = append(set, providercapacity.Declaration{
+				Provider:           "openai",
+				Backend:            fmt.Sprintf("%s-%02d", prefix, i),
+				AccountAlias:       fmt.Sprintf("%s-alias-%02d", prefix, i),
+				SharedAccountAlias: prefix + "-pool",
+				MaxConcurrent:      2,
+			})
+		}
+		return set
+	}
+	// Two disjoint sets of 20 backends each: an unserialized union would produce 40 rows (> 32 limit) and fail validation.
+	setA := makeSet("alpha", 20)
+	setB := makeSet("beta", 20)
+
+	for range 5 {
+		hubfixture.RequireStatus(t, hub.Request(t, http.MethodPut, path, hubfixture.AdminToken, runnerfleet.ProviderCapacityDeclarationSet{Declarations: []providercapacity.Declaration{}}), http.StatusOK)
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		var wg sync.WaitGroup
+		for _, set := range [][]providercapacity.Declaration{setA, setB} {
+			wg.Go(func() {
+				<-start
+				resp := hub.Request(t, http.MethodPut, path, hubfixture.AdminToken, runnerfleet.ProviderCapacityDeclarationSet{Declarations: set})
+				if resp.Code != http.StatusOK {
+					errs <- fmt.Errorf("PUT status = %d body = %s", resp.Code, resp.Body.String())
+					return
+				}
+				errs <- nil
+			})
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		get := hub.Request(t, http.MethodGet, path, hubfixture.AdminToken, nil)
+		hubfixture.RequireStatus(t, get, http.StatusOK)
+		var loaded runnerfleet.ProviderCapacityDeclarationSet
+		hubfixture.Decode(t, get, &loaded)
+		if !reflect.DeepEqual(loaded.Declarations, setA) && !reflect.DeepEqual(loaded.Declarations, setB) {
+			t.Fatalf("concurrent PUTs produced merged or partial declaration set (len=%d): %+v", len(loaded.Declarations), loaded.Declarations)
+		}
 	}
 }

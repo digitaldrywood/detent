@@ -14,22 +14,24 @@ import (
 	"github.com/digitaldrywood/detent/internal/testutil/fakehubscheduling"
 )
 
-func WithStubHostPressure(factory project.OrchestratorFactory) project.OrchestratorFactory {
+func StubHostPressure(
+	base func(orchestrator.Config, orchestrator.Dependencies) (*orchestrator.Orchestrator, error),
+) func(orchestrator.Config, orchestrator.Dependencies) (*orchestrator.Orchestrator, error) {
+	if base == nil {
+		base = orchestrator.New
+	}
 	return func(cfg orchestrator.Config, deps orchestrator.Dependencies) (*orchestrator.Orchestrator, error) {
-		sample := func(context.Context) (hostpressure.Sample, error) { return hostpressure.Sample{}, nil }
+		noPressure := func(context.Context) (hostpressure.Sample, error) { return hostpressure.Sample{}, nil }
 		if deps.ReadMemoryPressure == nil {
-			deps.ReadMemoryPressure = sample
+			deps.ReadMemoryPressure = noPressure
 		}
 		if deps.ReadIOPressure == nil {
-			deps.ReadIOPressure = sample
+			deps.ReadIOPressure = noPressure
 		}
 		if deps.ReadCPUPressure == nil {
-			deps.ReadCPUPressure = sample
+			deps.ReadCPUPressure = noPressure
 		}
-		if factory != nil {
-			return factory(cfg, deps)
-		}
-		return orchestrator.New(cfg, deps)
+		return base(cfg, deps)
 	}
 }
 
@@ -69,7 +71,7 @@ func New(cfg project.Config, deps project.Dependencies) (*project.Project, error
 			return fakehub.New(fakehub.Config{Issues: cfg.Tracker.Issues}), nil
 		}
 	}
-	deps.OrchestratorFactory = WithStubHostPressure(deps.OrchestratorFactory)
+	deps.OrchestratorFactory = StubHostPressure(deps.OrchestratorFactory)
 	return project.New(cfg, deps)
 }
 

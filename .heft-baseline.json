@@ -5,24 +5,24 @@
       "files": 114,
       "loc": 30890,
       "test-files": 147,
-      "test-funcs": 614
+      "test-funcs": 617
     },
     "github.com/digitaldrywood/detent/internal/cloudentry": {
       "files": 60,
-      "loc": 11969
+      "loc": 11990
     },
     "github.com/digitaldrywood/detent/internal/hubclient/api": {
       "files": 48
     },
     "github.com/digitaldrywood/detent/internal/hubserver": {
       "files": 247,
-      "loc": 48568,
+      "loc": 49311,
       "test-files": 357,
-      "test-funcs": 912
+      "test-funcs": 919
     },
     "github.com/digitaldrywood/detent/internal/hubserver/postgres": {
       "files": 146,
-      "loc": 26678
+      "loc": 26696
     },
     "github.com/digitaldrywood/detent/internal/orchestrator": {
       "files": 103,

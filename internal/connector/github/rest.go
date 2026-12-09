@@ -68,12 +68,6 @@ func restWorkflowRunRerunFailedJobsPath(repo pullRequestRepo, runID int64) strin
 	return restWorkflowRunPath(repo, runID) + "/rerun-failed-jobs"
 }
 
-func restCheckRunAnnotationsPath(repo pullRequestRepo, checkRunID int64) string {
-	values := url.Values{}
-	values.Set("per_page", "100")
-	return "/repos/" + url.PathEscape(repo.Owner) + "/" + url.PathEscape(repo.Name) + "/check-runs/" + strconv.FormatInt(checkRunID, 10) + "/annotations?" + values.Encode()
-}
-
 func restCreateCommitStatusPath(repo pullRequestRepo, sha string) string {
 	return "/repos/" + url.PathEscape(repo.Owner) + "/" + url.PathEscape(repo.Name) + "/statuses/" + url.PathEscape(sha)
 }
@@ -116,23 +110,6 @@ func fetchRESTCheckRuns(ctx context.Context, client *Client, path string) ([]res
 		}
 	}
 	return checkRuns, nil
-}
-
-func fetchRESTCheckRunAnnotations(ctx context.Context, client *Client, path string) ([]restCheckRunAnnotation, error) {
-	annotations := []restCheckRunAnnotation{}
-	for path != "" {
-		var page []restCheckRunAnnotation
-		headers, err := client.rest(ctx, http.MethodGet, path, nil, &page)
-		if err != nil {
-			return nil, err
-		}
-		annotations = append(annotations, page...)
-		path, err = client.nextRESTPage(headers)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return annotations, nil
 }
 
 func fetchRESTWorkflowRunsForCheckRuns(ctx context.Context, client *Client, repo pullRequestRepo, checkRuns []restCheckRun) ([]restWorkflowRun, error) {

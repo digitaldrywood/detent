@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -38,7 +39,7 @@ func dispatchPostgresFiles() fs.FS {
 	return os.DirFS("../../hubserver/postgres")
 }
 
-var dispatchPostgresTemplate = pgtest.NewTemplate(func(ctx context.Context, db *sql.DB) error {
+var dispatchPostgresTemplate = pgtest.NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
 	roles, err := fs.ReadFile(dispatchPostgresFiles(), "roles.sql")
 	if err != nil {
 		return err
@@ -73,7 +74,7 @@ func (p dispatchHostedProvider) Memberships(context.Context, string, string) ([]
 	return []auth.Membership{member}, nil
 }
 
-var dispatchPostgresFixtures = make(chan struct{}, 4)
+var dispatchPostgresFixtures = make(chan struct{}, min(8, max(4, runtime.GOMAXPROCS(0))))
 var dispatchPostgresAdmins sync.Map
 
 func DispatchPostgresDatabase(t *testing.T) *sql.DB {
@@ -93,7 +94,7 @@ func dispatchPostgresDatabase(t *testing.T, skipShort bool) *sql.DB {
 	}
 	admin := dispatchPostgresTemplate.Database(t)
 	connection := dispatchPostgresTemplate.Connection(t, admin, "", "")
-	if _, err := admin.ExecContext(t.Context(), "ALTER DATABASE "+pgx.Identifier{connection.Database}.Sanitize()+" CONNECTION LIMIT 16"); err != nil {
+	if _, err := admin.ExecContext(t.Context(), "ALTER DATABASE "+pgx.Identifier{connection.Database}.Sanitize()+" CONNECTION LIMIT 64"); err != nil {
 		t.Fatal(err)
 	}
 	dispatchPostgresAdmins.Store(connection.Database, admin)

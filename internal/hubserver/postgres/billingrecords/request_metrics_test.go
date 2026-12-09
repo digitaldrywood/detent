@@ -43,6 +43,7 @@ func readMetrics(t *testing.T, r *postgres.Repository, org tracker.OrganizationI
 }
 
 func TestRequestMetricsConcurrentMerge(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name            string
@@ -117,6 +118,7 @@ func TestRequestMetricsConcurrentMerge(t *testing.T) {
 }
 
 func TestRequestMetricsBucketRoundTripAndPages(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	r, _ := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
@@ -164,6 +166,7 @@ func TestRequestMetricsBucketRoundTripAndPages(t *testing.T) {
 }
 
 func TestRequestMetricsCallerLimit(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	r, _ := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), postgres.PoolConfig{MaxConnections: 10, ServingConnections: 2, BackgroundConnections: 8})
 	start := make(chan struct{})
@@ -227,6 +230,7 @@ func TestRequestMetricsCallerLimit(t *testing.T) {
 }
 
 func TestRequestMetricsRejectInvalidBatch(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	r, _ := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	for _, tc := range []struct {
@@ -305,6 +309,7 @@ func seedMetric(t *testing.T, pool *pgxpool.Pool, org tracker.OrganizationID, gr
 }
 
 func TestRequestMetricsRetentionBoundaries(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 31, 12, 34, 56, 123456789, time.UTC)
 	r, pool := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	cases := []struct {
@@ -366,6 +371,7 @@ func TestRequestMetricsRetentionBoundaries(t *testing.T) {
 }
 
 func TestRequestMetricsRetentionResumes(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	r, pool := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	for i := range metricsstore.RetentionLimit + 1 {
@@ -387,6 +393,7 @@ func TestRequestMetricsRetentionResumes(t *testing.T) {
 }
 
 func TestRequestMetricsWriteRetention(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	r, _ := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	for _, tc := range []struct {
@@ -422,6 +429,7 @@ func TestRequestMetricsWriteRetention(t *testing.T) {
 }
 
 func TestRequestMetricsConcurrentRetention(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	r, pool := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), postgres.PoolConfig{MaxConnections: 10, ServingConnections: 2, BackgroundConnections: 8})
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
@@ -456,6 +464,7 @@ func TestRequestMetricsConcurrentRetention(t *testing.T) {
 }
 
 func TestRequestMetricsRetentionBatchLimits(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	r, pool := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	runtime := pgstoretest.RuntimeFor(t, pool, pool)
@@ -515,6 +524,7 @@ func TestRequestMetricsRetentionBatchLimits(t *testing.T) {
 }
 
 func TestRequestMetricsImportedAggregates(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
 	r, pool := pgstoretest.RepositoryFor(t, pgstoretest.Template.Database(t), pgstoretest.SmallPool())
 	for tenant, org := range []tracker.OrganizationID{"org_first", "org_second"} {

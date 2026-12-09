@@ -17,9 +17,6 @@ func runGitAt(ctx context.Context, dir string, args ...string) (string, error) {
 func runGitAtWithEnv(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	return gitexec.WithEnv(ctx, dir, env, args...)
 }
-func runGitAtWithInput(ctx context.Context, dir string, env []string, output bool, input string, args ...string) (string, error) {
-	return gitexec.WithInput(ctx, dir, env, output, input, args...)
-}
 func gitPathFor(ctx context.Context, dir, path string) (string, error) {
 	return gitexec.PathFor(ctx, dir, path)
 }
@@ -37,10 +34,6 @@ func remoteGitArgs(args ...string) []string {
 
 func remoteDefaultBranch(ctx context.Context, path, remote string) (string, error) {
 	return gitexec.RemoteDefaultBranch(ctx, path, remote)
-}
-
-func remoteDefaultBranchHead(ctx context.Context, path, remote string) (string, string, error) {
-	return gitexec.RemoteDefaultBranchHead(ctx, path, remote)
 }
 
 func remoteBranchHead(ctx context.Context, path, remote, branch string) (string, bool, error) {

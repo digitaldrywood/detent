@@ -265,7 +265,7 @@ describe("composer slash help and skills", () => {
 });
 
 
-it("requires a click to apply a slash proposal even when automatic chat confirmation is enabled", async () => {
+it("requires a click to apply a slash proposal even when localStorage has chat confirmation off", async () => {
   const preference = "detent:chat-confirmation:slash-test";
   localStorage.setItem(preference, "off");
   const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}"));
@@ -273,7 +273,7 @@ it("requires a click to apply a slash proposal even when automatic chat confirma
     const client = { bootstrap: { actor: { principal_id: "slash-test" }, api_base: "/api", csrf_token: "test" } } as unknown as ConversationClient;
     render(<ClientContext value={client}><InlineActionCard text="Move the item" proposal={{ conversation_id: "chat", action: { request_id: "slash", project_id: "project", kind: "move_item", requires_confirmation: true, arguments: { state: "Todo" } } }} /></ClientContext>);
     expect(fetch).not.toHaveBeenCalled();
-    expect((screen.getByRole("checkbox", { name: "Ask me to confirm chat changes" }) as HTMLInputElement).disabled).toBe(true);
+    expect(screen.queryByRole("checkbox")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Approve" }));
     await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Change completed."));
     expect(fetch).toHaveBeenCalledOnce();

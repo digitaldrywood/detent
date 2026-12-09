@@ -1,9 +1,12 @@
 package hubserver
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/credits"
@@ -31,7 +34,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversations/contenthttp"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations/contentrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -40,6 +45,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/threads"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -232,18 +238,18 @@ func (s *Service) getArtifactReference(c echo.Context) error {
 }
 
 func artifactReadGrantRequest(c echo.Context) bool {
-	return conversations.ArtifactReadGrantRequest(c)
+	return contenthttp.ArtifactReadGrantRequest(c)
 }
 
-func (s *Service) artifactHTTP() conversations.ArtifactHTTP {
-	return conversations.NewArtifactHTTP(conversations.ArtifactHTTPDeps{
+func (s *Service) artifactHTTP() contenthttp.ArtifactHTTP {
+	return contenthttp.NewArtifactHTTP(contenthttp.ArtifactHTTPDeps{
 		StorageAvailable: s.config.TenantRepository != nil,
 		Hosted:           s.config.Hosted != nil,
 		Now:              s.config.Clock,
 		APIError:         s.NativeAPIError,
 		InvalidRequest:   s.InvalidAPIRequest,
 		Refused:          s.RefusedAPIError,
-		Bind: func(ctx context.Context, scope hubscope.NativeScope, options hubapi.NativeCommandOptions, req conversations.BindArtifactServiceRequest) (json.RawMessage, error) {
+		Bind: func(ctx context.Context, scope hubscope.NativeScope, options hubapi.NativeCommandOptions, req contenthttp.BindArtifactServiceRequest) (json.RawMessage, error) {
 			return s.executeProjectRecordMutation(ctx, scope, options, req.Mutation, req)
 		},
 		PublisherToken:  s.artifactPublisherToken,
@@ -347,8 +353,8 @@ func (s *Service) updateCloudContentSettings(c echo.Context) error {
 	return s.contentSettingsHTTP().UpdateCloudContentSettings(c)
 }
 
-func (s *Service) attachmentHTTP() conversations.AttachmentHTTP {
-	return conversations.NewAttachmentHTTP(conversations.AttachmentHTTPDeps{
+func (s *Service) attachmentHTTP() contenthttp.AttachmentHTTP {
+	return contenthttp.NewAttachmentHTTP(contenthttp.AttachmentHTTPDeps{
 		StorageAvailable:  s.config.TenantRepository != nil,
 		APIError:          s.NativeAPIError,
 		CheckEvidence:     s.checkAttachmentEvidence,
@@ -366,8 +372,8 @@ func (s *Service) attachmentHTTP() conversations.AttachmentHTTP {
 	})
 }
 
-func (s *Service) attachmentArchiveHTTP() conversations.AttachmentArchiveHTTP {
-	return conversations.NewAttachmentArchiveHTTP(conversations.AttachmentArchiveHTTPDeps{
+func (s *Service) attachmentArchiveHTTP() contenthttp.AttachmentArchiveHTTP {
+	return contenthttp.NewAttachmentArchiveHTTP(contenthttp.AttachmentArchiveHTTPDeps{
 		Now:                   s.config.Clock,
 		APIError:              s.NativeAPIError,
 		InvalidRequest:        s.InvalidAPIRequest,
@@ -383,14 +389,14 @@ func (s *Service) attachmentArchiveHTTP() conversations.AttachmentArchiveHTTP {
 	})
 }
 
-func (s *Service) contentSettingsHTTP() conversations.ContentSettingsHTTP {
-	return conversations.NewContentSettingsHTTP(conversations.ContentSettingsHTTPDeps{
+func (s *Service) contentSettingsHTTP() contenthttp.ContentSettingsHTTP {
+	return contenthttp.NewContentSettingsHTTP(contenthttp.ContentSettingsHTTPDeps{
 		StorageAvailable: s.config.TenantRepository != nil,
 		APIError:         s.NativeAPIError,
 		InvalidRequest:   s.InvalidAPIRequest,
 		ReadProject:      s.ReadProjectMetadata,
 		MutationFeature:  hostedMutationFeature,
-		UpdateProject: func(ctx context.Context, scope hubscope.NativeScope, options hubapi.NativeCommandOptions, req conversations.ContentSettingsRequest) (json.RawMessage, error) {
+		UpdateProject: func(ctx context.Context, scope hubscope.NativeScope, options hubapi.NativeCommandOptions, req contenthttp.ContentSettingsRequest) (json.RawMessage, error) {
 			return s.executeProjectRecordMutation(ctx, scope, options, req.Mutation, req)
 		},
 	})
@@ -424,8 +430,8 @@ func (s *Service) executeThreadTool(ctx context.Context, call operatortool.Call)
 	return threads.NewHTTP(s.threadHTTPDeps()).ExecuteTool(ctx, call, escapeCoordinatorData)
 }
 
-func (s *Service) artifactCatalogHTTP() conversations.ArtifactCatalogHTTP {
-	return conversations.NewArtifactCatalogHTTP(conversations.ArtifactCatalogHTTPDeps{
+func (s *Service) artifactCatalogHTTP() contenthttp.ArtifactCatalogHTTP {
+	return contenthttp.NewArtifactCatalogHTTP(contenthttp.ArtifactCatalogHTTPDeps{
 		StorageAvailable: s.database.postgres != nil,
 		Hosted:           s.config.Hosted != nil,
 		Now:              s.config.Clock,
@@ -830,6 +836,9 @@ func (s *Service) spriteCommandDeps() coordinator.SpriteCommandDeps {
 		Update: func(ctx context.Context, scope hubscope.NativeScope, command tracker.Mutation, change coordinator.SpriteChange, resolve func(sprites.PoolSettings) (sprites.PoolSettings, *string, error)) error {
 			return s.projectSpriteOps().ExecuteSpritePoolSettingsCommand(ctx, scope, command, change, resolve)
 		},
+		ScaleUp: func(ctx context.Context, scope hubscope.NativeScope, command tracker.Mutation, change coordinator.SpriteChange, validate func(sprites.PoolSettings) error) error {
+			return s.projectSpriteOps().ExecuteSpritePoolScaleUpCommand(ctx, scope, command, change, change.Revision, validate, s.startSpritePoolForQueue)
+		},
 		RecheckMutation: s.RecheckProjectRecordMutation,
 		StartPool:       s.startSpritePoolForQueue,
 	}
@@ -896,8 +905,11 @@ func (s *Service) postConversationAction(c echo.Context) error {
 	return s.actionHTTPDeps().Post(c)
 }
 
-func (s *Service) prepareCoordinatorAnswerComment(ctx context.Context, scope hubscope.NativeScope, item corestore.WorkItem, conversationID string, request tracker.Transition, now time.Time) (*coordinatorAnswerComment, error) {
-	comment, err := coordinator.PrepareAnswerComment(ctx, scope, item, conversationID, request, now, s.RunDetailStore())
+func (s *Service) prepareCoordinatorAnswerComment(ctx context.Context, scope hubscope.NativeScope, item corestore.WorkItem, conversationID string, request tracker.Transition, now time.Time, details attachment.DetailStore) (*coordinatorAnswerComment, error) {
+	if details == nil {
+		details = s.RunDetailStore()
+	}
+	comment, err := coordinator.PrepareAnswerComment(ctx, scope, item, conversationID, request, now, details)
 	if err != nil {
 		return nil, err
 	}
@@ -916,7 +928,238 @@ func (c *coordinatorAnswerComment) write(ctx context.Context, w tenantstore.Writ
 	return c.Write(ctx, w)
 }
 
-func (s *Service) publishCoordinatorDecision(ctx context.Context, action chat.Action) error {
+func (s *Service) claimCoordinatorDecision(ctx context.Context, action chat.Action) (coordinator.ActionClaim, error) {
+	if action.ConversationID == "" || action.Mutation.Source != "chat" {
+		return coordinator.ActionClaim{}, nil
+	}
+	runtime, ok := s.conversations.Coordinator.(*coordinator.Coordinator)
+	if !ok {
+		return coordinator.ActionClaim{}, operatortool.ErrAccessDenied
+	}
+	return coordinator.ClaimDecision(ctx, action, runtime.Write, s.coordinatorActionOwnerReceipt(ctx, action))
+}
+
+func (s *Service) coordinatorActionOwnerReceipt(ctx context.Context, action chat.Action) conversations.ActionReceiptRef {
+	scope, err := coordinator.NativeScope(ctx, tracker.ProjectID(action.ProjectID), false)
+	if err != nil || scope.Credential.ID == "" || action.RequestID == "" {
+		return conversations.ActionReceiptRef{}
+	}
+	if scope.Organization == "" {
+		scope.Organization = tracker.OrganizationID(action.OrganizationID)
+	}
+	operation, key, requestHash := s.coordinatorActionOwnerOperation(ctx, scope, action)
+	if operation == "" || key == "" || requestHash == "" {
+		return conversations.ActionReceiptRef{}
+	}
+	return conversations.ActionReceiptRef{
+		Actor:       scope.Credential.ID,
+		Operation:   operation,
+		Key:         key,
+		RequestHash: requestHash,
+	}
+}
+
+func (s *Service) coordinatorActionOwnerOperation(ctx context.Context, scope hubscope.NativeScope, action chat.Action) (string, string, string) {
+	retryKey := cmp.Or(action.Mutation.RetryIdentity, action.RequestID)
+	switch string(action.Kind) {
+	case operatortool.FileIssue:
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(action.Arguments, &fields) != nil {
+			return "", "", ""
+		}
+		delete(fields, "request_id")
+		raw, err := json.Marshal(fields)
+		if err != nil {
+			return "", "", ""
+		}
+		request, err := operatortool.DecodeFileIssue(raw)
+		if err != nil || request.ProjectID != action.ProjectID {
+			return "", "", ""
+		}
+		var priority *int
+		if request.Priority != nil {
+			priority = new(*request.Priority - 1)
+		}
+		state := request.State
+		if state == "" {
+			project, err := s.ReadProjectRecord(ctx, scope)
+			if err != nil {
+				return "", "", ""
+			}
+			state = defaultNativeIssueState(project.States)
+		}
+		input := tracker.CreateIssue{
+			Mutation: tracker.Mutation{IdempotencyKey: retryKey},
+			Title:    request.Title,
+			Body:     request.Description,
+			State:    state,
+			Labels:   request.Labels,
+			Priority: priority,
+		}
+		hash, err := hubapi.CommandHash(input)
+		if err != nil {
+			return "", "", ""
+		}
+		return nativeIssueCreationOperation(scope), retryKey, hash
+	case "set_sprite_pool", "scale_up_sprite_pool":
+		var change coordinator.SpriteChange
+		if coordinator.DecodeArguments(action.Arguments, &change) != nil {
+			return "", "", ""
+		}
+		hash, err := hubapi.CommandHash(change)
+		if err != nil {
+			return "", "", ""
+		}
+		return string(action.Kind), retryKey, hash
+	case string(chat.ActionArchiveItems):
+		var archive chat.IssueArchive
+		if coordinator.DecodeArguments(action.Arguments, &archive) != nil {
+			return "", "", ""
+		}
+		hash, err := hubapi.CommandHash(archive)
+		if err != nil {
+			return "", "", ""
+		}
+		return projectOperationID(scope, http.MethodPost, "/work-items/archive"), retryKey, hash
+	case string(chat.ActionIssueSplit):
+		var split chat.IssueSplit
+		if coordinator.DecodeArguments(action.Arguments, &split) != nil || split.ParentID == "" {
+			return "", "", ""
+		}
+		hash, err := hubapi.CommandHash(split)
+		if err != nil {
+			return "", "", ""
+		}
+		return projectOperationID(scope, http.MethodPost, "/work-items/"+split.ParentID+"/split"), retryKey, hash
+	case "update_project_integration":
+		r, err := projectCommandInput[operatortool.IntegrationInput](action.Arguments)
+		if err != nil {
+			return "", "", ""
+		}
+		request := updateProjectIntegrationRequest{
+			Mutation:           tracker.Mutation{IdempotencyKey: r.RequestID},
+			ExpectedRevision:   r.Input.ExpectedRevision,
+			Intake:             r.Input.Intake,
+			Projection:         r.Input.Projection,
+			RepositoryEnabled:  r.Input.RepositoryEnabled,
+			DuplicateChallenge: r.Input.DuplicateChallenge,
+			States:             r.Input.States,
+			WorkflowMarkdown:   r.Input.WorkflowMarkdown,
+		}
+		hash, err := hubapi.CommandHash(request)
+		if err != nil {
+			return "", "", ""
+		}
+		return projectOperationID(scope, http.MethodPut, "/integration"), r.RequestID, hash
+	case "approve_project_policy":
+		var request operatortool.ProjectRequest[operatortool.PolicyApprovalInput]
+		if operatortool.DecodeProjectArguments(action.Arguments, &request) != nil {
+			return "", "", ""
+		}
+		change := policy.Change{
+			ExpectedID:       request.Input.ExpectedID,
+			ObservedPolicyID: request.Input.ObservedPolicyID,
+			Policy:           request.Input.Policy,
+		}
+		hash, err := hubapi.CommandHash(struct {
+			Change           policy.Change
+			RepositoryPolicy bool
+		}{change, request.Input.RepositoryPolicy})
+		if err != nil {
+			return "", "", ""
+		}
+		return projectOperationID(scope, http.MethodPut, "/policy"), request.RequestID, hash
+	case "set_model_selection":
+		var input operatortool.ProjectRequest[operatortool.ModelSelectionInput]
+		if operatortool.DecodeModelSelectionArguments(operatortool.Call{Name: string(action.Kind), Arguments: action.Arguments}, &input) != nil {
+			return "", "", ""
+		}
+		request := cloudModelSelectionRequest{
+			Mutation:         tracker.Mutation{IdempotencyKey: input.RequestID},
+			ExpectedRevision: input.Input.ExpectedRevision,
+			Selection:        input.Input.Selection,
+		}
+		hash, err := hubapi.CommandHash(request)
+		if err != nil {
+			return "", "", ""
+		}
+		operation := projectOperationID(scope, http.MethodPut, "/model-selection")
+		if scope.Project == "" {
+			operation = http.MethodPut + " /api/v2/organizations/" + string(scope.Organization) + "/model-selection"
+		}
+		return operation, input.RequestID, hash
+	case operatortool.AddComment:
+		var request struct {
+			operatortool.WorkArguments
+			ReasonDetail string `json:"reason_detail,omitempty"`
+		}
+		if operatortool.DecodeArguments(action.Arguments, &request) != nil || request.Identifier == "" || request.Body == nil {
+			return "", "", ""
+		}
+		input := tracker.CreateComment{
+			Mutation: tracker.Mutation{IdempotencyKey: retryKey},
+			Body:     *request.Body,
+		}
+		hash, err := hubapi.CommandHash(input)
+		if err != nil {
+			return "", "", ""
+		}
+		return projectOperationID(scope, http.MethodPost, "/work-items/"+request.Identifier+"/comments"), retryKey, hash
+	case operatortool.EditItem:
+		var request struct {
+			operatortool.WorkArguments
+			ReasonDetail string `json:"reason_detail,omitempty"`
+		}
+		if operatortool.DecodeArguments(action.Arguments, &request) != nil || request.Identifier == "" {
+			return "", "", ""
+		}
+		input := tracker.UpdateIssue{
+			Mutation:         tracker.Mutation{IdempotencyKey: retryKey},
+			ExpectedRevision: tracker.Revision(request.ExpectedRevision),
+			Type:             request.Type,
+			Title:            request.Title,
+			Body:             request.Body,
+			Labels:           request.Labels,
+			Priority:         tracker.SetPriority(request.Priority),
+		}
+		hash, err := hubapi.CommandHash(input)
+		if err != nil {
+			return "", "", ""
+		}
+		return projectOperationID(scope, http.MethodPatch, "/work-items/"+request.Identifier), retryKey, hash
+	case operatortool.MoveItem:
+		var request struct {
+			operatortool.WorkArguments
+			ReasonDetail string `json:"reason_detail,omitempty"`
+		}
+		if operatortool.DecodeArguments(action.Arguments, &request) != nil || request.Identifier == "" {
+			return "", "", ""
+		}
+		payload := struct {
+			tracker.Transition
+			ConversationID string                       `json:"conversation_id,omitempty"`
+			Stop           *coordinatorStopRunArguments `json:"stop,omitempty"`
+		}{
+			Transition: tracker.Transition{
+				Mutation:         tracker.Mutation{IdempotencyKey: retryKey},
+				ExpectedRevision: tracker.Revision(request.ExpectedRevision),
+				State:            request.State,
+				Reason:           "user_requested",
+				ReasonDetail:     request.ReasonDetail,
+			},
+			ConversationID: action.ConversationID,
+		}
+		hash, err := hubapi.CommandHash(payload)
+		if err != nil {
+			return "", "", ""
+		}
+		return nativeOperation(scope, http.MethodPost, "/work-items/"+request.Identifier+"/workflow"), retryKey, hash
+	default:
+		return "", "", ""
+	}
+}
+
+func (s *Service) publishCoordinatorDecision(ctx context.Context, action chat.Action, claim coordinator.ActionClaim) error {
 	if action.ConversationID == "" || action.Mutation.Source != "chat" {
 		return nil
 	}
@@ -924,7 +1167,7 @@ func (s *Service) publishCoordinatorDecision(ctx context.Context, action chat.Ac
 	if !ok {
 		return operatortool.ErrAccessDenied
 	}
-	return coordinator.PublishDecision(ctx, action, runtime.Write)
+	return coordinator.PublishDecision(ctx, action, claim, runtime.Write)
 }
 
 func (s *Service) attachCoordinatorConnection(ctx context.Context) error {
@@ -938,15 +1181,181 @@ func (s *Service) moveAnswerDeps() coordinator.MoveAnswerDeps {
 	return coordinator.MoveAnswerDeps{ReadTenant: s.readConversationTenant, ReadAttempt: s.readNativeAttemptTenant}
 }
 
+func (s *Service) readCoordinatorActionOutcome(ctx context.Context, receipt eventstore.Receipt) (conversations.ActionReceiptOutcome, error) {
+	raw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, receipt)
+	if err != nil {
+		return conversations.ActionReceiptOutcome{}, err
+	}
+	var outcome conversations.ActionReceiptOutcome
+	if err := json.Unmarshal(raw, &outcome); err != nil {
+		return conversations.ActionReceiptOutcome{}, err
+	}
+	return outcome, nil
+}
+
+func (s *Service) recordCoordinatorActionCompletion(ctx context.Context, action chat.Action, result chat.ActionExecution) error {
+	if action.ConversationID == "" || action.Mutation.Source != "chat" || action.Mutation.InputHash == "" {
+		return nil
+	}
+	status := action.Status
+	if status == "" {
+		status = chat.ActionSucceeded
+	}
+	raw, err := json.Marshal(conversations.ActionReceiptOutcome{
+		Status:  string(status),
+		Message: result.Message,
+	})
+	if err != nil {
+		return err
+	}
+	receipt, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{
+		OrganizationID: tracker.OrganizationID(action.OrganizationID),
+		ActorID:        conversations.ActionReceiptActor(action.ConversationID),
+		Operation:      conversations.ActionReceiptOperation,
+		CommandKey:     action.ID,
+		RequestHash:    action.Mutation.InputHash,
+	}, raw)
+	if err != nil {
+		return err
+	}
+	return s.writeConversationTenant(ctx, tracker.OrganizationID(action.OrganizationID), func(w tenantstore.Writer) error {
+		_, err := w.PutReceipt(ctx, receipt)
+		return err
+	})
+}
+
+func (s *Service) readCoordinatorActionState(ctx context.Context, action chat.Action) (coordinator.ActionState, error) {
+	var state coordinator.ActionState
+	var decisionData json.RawMessage
+	var decisionRef attachment.ArchiveReference
+	hasDecisionRef := false
+	var completedReceipt eventstore.Receipt
+	hasCompletedReceipt := false
+	var proposalData json.RawMessage
+	var proposalRef attachment.ArchiveReference
+	hasProposalRef := false
+	err := s.readConversationTenant(ctx, tracker.OrganizationID(action.OrganizationID), func(r tenantstore.Reader) error {
+		decisions, err := r.FilteredMessages(ctx, conversationstore.MessageFilter{ConversationID: action.ConversationID, OperatorResult: action.ID, Limit: 1})
+		if err != nil {
+			return err
+		}
+		if len(decisions.Items) > 0 {
+			item := decisions.Items[0]
+			state.Decision = coordinator.DecisionStatusFromStore(item)
+			state.Claim = coordinator.ActionClaim{
+				Decision:  state.Decision,
+				MessageID: item.ID,
+				Sequence:  item.Sequence,
+				CreatedAt: item.CreatedAt,
+			}
+			decisionData = item.Data
+			if item.ContentReference != "" {
+				object, err := r.ConversationContent(ctx, item.ContentReference)
+				if err != nil {
+					return err
+				}
+				decisionRef = object.Reference
+				hasDecisionRef = true
+			}
+			if state.Decision == chat.ActionPending {
+				receipt, err := r.Receipt(ctx, conversations.ActionReceiptActor(action.ConversationID), conversations.ActionReceiptOperation, action.ID)
+				if err == nil {
+					completedReceipt = receipt
+					hasCompletedReceipt = true
+				} else if !errors.Is(err, corestore.ErrNotFound) {
+					return err
+				}
+			}
+		}
+		proposals, err := r.FilteredMessages(ctx, conversationstore.MessageFilter{ConversationID: action.ConversationID, OperatorActionID: action.ID, Limit: 1})
+		if err != nil {
+			return err
+		}
+		if len(proposals.Items) > 0 {
+			proposalData = proposals.Items[0].Data
+			if proposals.Items[0].ContentReference != "" {
+				object, err := r.ConversationContent(ctx, proposals.Items[0].ContentReference)
+				if err != nil {
+					return err
+				}
+				proposalRef = object.Reference
+				hasProposalRef = true
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return coordinator.ActionState{}, err
+	}
+	if hasDecisionRef {
+		var content conversations.ConversationContent
+		if err := s.readConversationObject(ctx, action.OrganizationID, decisionRef, &content); err != nil {
+			return coordinator.ActionState{}, err
+		}
+		decisionData = content.Data
+	}
+	state.InputHash = coordinator.DecodeDecisionInputHash(decisionData)
+	state.Claim.InputHash = state.InputHash
+	if hasCompletedReceipt {
+		outcome, err := s.readCoordinatorActionOutcome(ctx, completedReceipt)
+		if err != nil {
+			return coordinator.ActionState{}, err
+		}
+		if state.InputHash == "" {
+			state.InputHash = completedReceipt.RequestHash
+			state.Claim.InputHash = completedReceipt.RequestHash
+		}
+		if chat.ActionStatus(outcome.Status) == chat.ActionFailed {
+			state.RecoveredDecision = chat.ActionFailed
+		} else {
+			state.CompletedResult = &chat.ActionExecution{Message: outcome.Message}
+		}
+	} else if state.Decision == chat.ActionPending {
+		ownerRef, ok := conversations.DecodeActionReceiptRef(decisionData)
+		if !ok {
+			ownerRef = s.coordinatorActionOwnerReceipt(ctx, action)
+		}
+		if ownerRef.Valid() {
+			var ownerCompleted bool
+			err := s.readConversationTenant(ctx, tracker.OrganizationID(action.OrganizationID), func(r tenantstore.Reader) error {
+				var err error
+				ownerCompleted, err = conversations.ActionReceiptCompleted(ctx, r, ownerRef)
+				return err
+			})
+			if err != nil {
+				return coordinator.ActionState{}, err
+			}
+			if ownerCompleted {
+				state.CompletedResult = &chat.ActionExecution{Message: "Change completed."}
+			}
+		}
+	}
+	if hasProposalRef {
+		var content conversations.ConversationContent
+		if err := s.readConversationObject(ctx, action.OrganizationID, proposalRef, &content); err != nil {
+			return coordinator.ActionState{}, err
+		}
+		proposalData = content.Data
+	}
+	if proposal, ok := coordinator.DecodeProposalAction(proposalData); ok {
+		state.Proposal = proposal
+	}
+	return state, nil
+}
+
 func (s *Service) actionHTTPDeps() coordinator.ActionHTTPDeps {
 	return coordinator.ActionHTTPDeps{
 		InvalidRequest:   s.InvalidAPIRequest,
 		APIError:         s.NativeAPIError,
 		ReadConversation: s.readPGConversation,
 		Authorize:        s.authorizeConversationScopePG,
+		AuthorizeAction:  s.authorizeCoordinatorAction,
+		ReadState:        s.readCoordinatorActionState,
+		Claim:            s.claimCoordinatorDecision,
 		CatalogWrite:     coordinatorCatalogWrite,
 		Execute:          s.executeCoordinatorAction,
 		Publish:          s.publishCoordinatorDecision,
+		RecordCompletion: s.recordCoordinatorActionCompletion,
 	}
 }
 
@@ -958,9 +1367,9 @@ func (s *Service) validateCoordinatorMoveAnswer(ctx context.Context, scope hubsc
 var coordinatorCatalogWrite = coordinator.CatalogWrite
 var coordinatorCatalogRequirement = coordinator.CatalogRequirement
 
-type bindArtifactServiceRequest = conversations.BindArtifactServiceRequest
+type bindArtifactServiceRequest = contenthttp.BindArtifactServiceRequest
 
-type cloudContentSettingsRequest = conversations.ContentSettingsRequest
+type cloudContentSettingsRequest = contenthttp.ContentSettingsRequest
 
 type conversationArchiveStore = conversations.ArchiveStore
 

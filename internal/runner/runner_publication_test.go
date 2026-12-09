@@ -2,7 +2,6 @@ package runner
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -18,14 +17,11 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
-	"github.com/digitaldrywood/detent/internal/compute"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/forgeavailability"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
-	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/testenv"
-	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
@@ -715,232 +711,6 @@ exit /b %errorlevel%
 	}
 }
 
-func TestRunnerRunRecoversPushedPullRequestDeliverable(t *testing.T) {
-	t.Parallel()
-
-	const branch = "detent/acme_widgets_18"
-	const arguments = `{"base":"main","body":"Fixes #18","head":"detent/acme_widgets_18","repository_full_name":"acme/widgets","title":"fix(runner): recover delivery"}`
-	tests := []struct {
-		name                   string
-		recoveryUpdates        []AgentUpdate
-		recoveryErr            error
-		wantErr                bool
-		wantInterrupted        error
-		wantPullRequestUpdated bool
-		wantFailureCalls       int
-	}{
-		{
-			name: "retry creates pull request",
-			recoveryUpdates: []AgentUpdate{
-				{Type: AgentUpdateToolStarted, ItemID: "lookup", Tool: "codex_apps/github.search_issues", Delta: `{"query":"repo:acme/widgets is:pr is:open head:detent/acme_widgets_18"}`},
-				{Type: AgentUpdateToolCompleted, ItemID: "lookup", Tool: "codex_apps/github.search_issues", Status: "completed", Delta: `{"issues":[]}`},
-				{Type: AgentUpdateToolStarted, ItemID: "create", Tool: "codex_apps/github.create_pull_request", Delta: arguments},
-				{Type: AgentUpdateToolCompleted, ItemID: "create", Tool: "codex_apps/github.create_pull_request", Status: "completed", Delta: `{"url":"https://github.test/acme/widgets/pull/18"}`},
-				{Type: AgentUpdateTurnCompleted, TurnID: "turn-2", Status: "completed"},
-			},
-			wantPullRequestUpdated: true,
-		},
-		{
-			name: "retry adopts existing pull request",
-			recoveryUpdates: []AgentUpdate{
-				{Type: AgentUpdateToolStarted, ItemID: "lookup", Tool: "codex_apps/github.search_issues", Delta: `{"query":"repo:acme/widgets is:pr is:open head:detent/acme_widgets_18"}`},
-				{Type: AgentUpdateToolCompleted, ItemID: "lookup", Tool: "codex_apps/github.search_issues", Status: "completed", Delta: `{"issues":[{"head_ref_name":"detent/acme_widgets_18","url":"https://github.test/acme/widgets/pull/17"}]}`},
-				{Type: AgentUpdateTurnCompleted, TurnID: "turn-2", Status: "completed"},
-			},
-			wantPullRequestUpdated: true,
-		},
-		{
-			name: "retry interruption remains retryable",
-			recoveryUpdates: []AgentUpdate{
-				{Type: AgentUpdateTurnStarted, ThreadID: "thread-1", TurnID: "turn-2"},
-			},
-			recoveryErr:     context.Canceled,
-			wantInterrupted: context.Canceled,
-		},
-		{
-			name: "unrecoverable retry surfaces pushed branch",
-			recoveryUpdates: []AgentUpdate{
-				{Type: AgentUpdateToolStarted, ItemID: "lookup", Tool: "codex_apps/github.search_issues", Delta: `{"query":"repo:acme/widgets is:pr is:open head:detent/acme_widgets_18"}`},
-				{Type: AgentUpdateToolCompleted, ItemID: "lookup", Tool: "codex_apps/github.search_issues", Status: "completed", Delta: `{"issues":[]}`},
-				{Type: AgentUpdateToolStarted, ItemID: "create", Tool: "codex_apps/github.create_pull_request", Delta: arguments},
-				{Type: AgentUpdateToolCompleted, ItemID: "create", Tool: "codex_apps/github.create_pull_request", Status: "failed", BackendErrorMessage: "HTTP 503: unavailable", BackendErrorBody: `{"status":503,"message":"unavailable"}`},
-				{Type: AgentUpdateTurnCompleted, TurnID: "turn-2", Status: "completed"},
-			},
-			wantErr:          true,
-			wantFailureCalls: 1,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			workspaceBackend := &fakeDeliverableWorkspaceBackend{
-				fakeWorkspaceBackend: &fakeWorkspaceBackend{
-					info: workspace.Info{Path: t.TempDir(), Branch: branch},
-					recoveryStates: []workspace.RecoveryState{
-						{HeadSHA: "dispatch-head"},
-						{HeadSHA: "current-head"},
-					},
-				},
-				deliverableState: workspace.DeliverableState{CommitsAhead: 1, RemoteBranchExists: true},
-			}
-			backend := &deliverableRecoveryAgentBackend{turns: [][]AgentUpdate{
-				{
-					{Type: AgentUpdateToolStarted, ItemID: "push", Tool: "commandExecution", Delta: "git push -u origin HEAD"},
-					{Type: AgentUpdateToolCompleted, ItemID: "push", Tool: "commandExecution", Status: "completed", Delta: "branch pushed"},
-					{Type: AgentUpdateToolStarted, ItemID: "create", Tool: "codex_apps/github.create_pull_request", Delta: arguments},
-					{Type: AgentUpdateToolCompleted, ItemID: "create", Tool: "codex_apps/github.create_pull_request", Status: "failed", BackendErrorMessage: "HTTP 502: upstream unavailable", BackendErrorBody: `{"status":502,"message":"upstream unavailable"}`},
-					{Type: AgentUpdateTurnCompleted, TurnID: "turn-1", Status: "completed"},
-				},
-				tt.recoveryUpdates,
-			}, errors: []error{nil, tt.recoveryErr}}
-			runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
-				Workflow:     config.Workflow{Config: config.Config{}, Prompt: "Work on {{ issue.identifier }}"},
-				Workspace:    workspaceBackend,
-				AgentBackend: backend,
-			})
-			if err != nil {
-				t.Fatalf("NewRunner() error = %v", err)
-			}
-
-			runner.startCompute = func(compute.Rates) func() *compute.Usage {
-				return func() *compute.Usage {
-					return &compute.Usage{CPUSeconds: 1, AvgMemoryBytes: 1e9, WallSeconds: 2, ComputeUSD: .001}
-				}
-			}
-			result, runErr := runner.Run(t.Context(), RunRequest{Issue: connector.Issue{
-				ID: "issue-18", Identifier: "acme/widgets#18", Title: "Recover delivery", State: "In Progress",
-				BranchName: branch, PRRepository: "acme/widgets",
-			}})
-			if result.Compute == nil || result.Compute.CPUSeconds != 2 || result.Compute.WallSeconds != 4 || result.Compute.ComputeUSD != .002 {
-				t.Fatalf("recovery compute = %+v, want both turns", result.Compute)
-			}
-			if tt.wantInterrupted != nil {
-				var recoveryErr *DeliverableRecoveryError
-				if !errors.Is(runErr, tt.wantInterrupted) || errors.As(runErr, &recoveryErr) || result.FinalState == FinalStateNeedsHumanAttention {
-					t.Fatalf("Run() interruption = state %q error %T %v, want preserved %v", result.FinalState, runErr, runErr, tt.wantInterrupted)
-				}
-			} else if tt.wantErr {
-				var recoveryErr *DeliverableRecoveryError
-				if !errors.As(runErr, &recoveryErr) {
-					t.Fatalf("Run() error = %T %v, want DeliverableRecoveryError", runErr, runErr)
-				}
-				if recoveryErr.Branch != branch || !strings.Contains(runErr.Error(), branch) || result.FinalState != FinalStateNeedsHumanAttention {
-					t.Fatalf("recovery error/result = %#v/%#v, want branch %q and needs-human state", recoveryErr, result, branch)
-				}
-				if result.DiffStats.HeadSHA != "current-head" {
-					t.Fatalf("DiffStats.HeadSHA = %q, want fresh current head", result.DiffStats.HeadSHA)
-				}
-				if !result.DiffStats.DeliveryStateChecked || result.DiffStats.CommitsAhead != 1 || !result.DiffStats.RemoteBranchExists {
-					t.Fatalf("DiffStats delivery state = %#v, want checked pushed commit", result.DiffStats)
-				}
-				for _, want := range []string{"codex_apps/github.create_pull_request", "status=failed", arguments, "HTTP 503: unavailable", `{"status":503,"message":"unavailable"}`} {
-					if !strings.Contains(runErr.Error(), want) {
-						t.Fatalf("recovery error missing %q: %v", want, runErr)
-					}
-				}
-				if strings.Contains(runErr.Error(), ": null") {
-					t.Fatalf("recovery error contains terminal null detail: %v", runErr)
-				}
-			} else if runErr != nil || result.FinalState != FinalStateCompleted {
-				t.Fatalf("Run() = state %q error %v, want completed", result.FinalState, runErr)
-			}
-			if result.PullRequestUpdated != tt.wantPullRequestUpdated || !result.PullRequestHeadPushed {
-				t.Fatalf("delivery result = updated %v pushed %v, want updated %v pushed true", result.PullRequestUpdated, result.PullRequestHeadPushed, tt.wantPullRequestUpdated)
-			}
-			if len(backend.requests) != 2 {
-				t.Fatalf("RunTurn requests = %d, want implementation and one deliverable retry", len(backend.requests))
-			}
-			if backend.failureCalls != tt.wantFailureCalls {
-				t.Fatalf("failure decision calls = %d, want %d", backend.failureCalls, tt.wantFailureCalls)
-			}
-			recoveryRequest := backend.requests[1]
-			if recoveryRequest.Resume.ThreadID != "thread-1" || recoveryRequest.Resume.SessionID != "session-1" {
-				t.Fatalf("recovery resume = %#v, want first turn identity", recoveryRequest.Resume)
-			}
-			for _, want := range []string{branch, arguments, "existing open pull request", "Do not edit"} {
-				if !strings.Contains(recoveryRequest.Prompt, want) {
-					t.Fatalf("recovery prompt missing %q:\n%s", want, recoveryRequest.Prompt)
-				}
-			}
-		})
-	}
-}
-
-func TestRunnerDeliverableRecoveryPreservesActivityAcrossTurns(t *testing.T) {
-	t.Parallel()
-
-	const branch = "detent/acme_widgets_18"
-	const arguments = `{"head":"detent/acme_widgets_18","repository_full_name":"acme/widgets"}`
-	backend := &deliverableRecoveryAgentBackend{turns: [][]AgentUpdate{
-		{
-			{Type: AgentUpdateToolStarted, ItemID: "push", Tool: "commandExecution", Delta: "git push origin HEAD"},
-			{Type: AgentUpdateToolCompleted, ItemID: "push", Tool: "commandExecution", Status: "completed", Delta: "branch pushed"},
-			{Type: AgentUpdateToolStarted, ItemID: "create", Tool: "codex_apps/github.create_pull_request", Delta: arguments},
-			{Type: AgentUpdateToolCompleted, ItemID: "create", Tool: "codex_apps/github.create_pull_request", Status: "failed", BackendErrorMessage: "HTTP 502"},
-			{Type: AgentUpdateTurnCompleted, ThreadID: "thread-1", TurnID: "turn-1", Status: "completed"},
-		},
-		{{Type: AgentUpdateTurnStarted, ThreadID: "thread-1", TurnID: "turn-2"}},
-	}}
-	probe := &activityCheckpointProbe{SessionStore: &fakeSessionStore{sessionID: 7}, started: make(chan struct{}), release: make(chan struct{}), profiles: make(chan store.WorkflowPhaseEvent, 8)}
-	close(probe.release)
-	runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource,
-		Workflow:     config.Workflow{Config: config.Config{Agent: config.Agent{MaxTurns: 1}}, Prompt: "Work"},
-		Workspace:    &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Branch: branch}},
-		AgentBackend: backend,
-		Store:        probe,
-	})
-	if err != nil {
-		t.Fatalf("NewRunner() error = %v", err)
-	}
-
-	result, runErr := runner.Run(t.Context(), RunRequest{Issue: connector.Issue{
-		ID: "issue-18", Identifier: "acme/widgets#18", BranchName: branch, PRRepository: "acme/widgets",
-	}})
-	var recoveryErr *DeliverableRecoveryError
-	if !errors.As(runErr, &recoveryErr) || errors.Is(runErr, ErrSessionTurnLimitExceeded) || result.FinalState != FinalStateNeedsHumanAttention {
-		t.Fatalf("work stopped before the recovery outcome: %q, %v", result.FinalState, runErr)
-	}
-	if len(backend.requests) != 2 {
-		t.Fatalf("RunTurn requests = %d, want initial and recovery", len(backend.requests))
-	}
-	var receipt workflowmetrics.ActivityProfile
-	for len(probe.profiles) > 0 {
-		if err := json.Unmarshal([]byte((<-probe.profiles).MetadataJSON), &receipt); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if len(receipt.Spans) != 2 || receipt.Summary == nil || receipt.FinishedAt.IsZero() {
-		t.Fatalf("recovery replaced earlier activity: %+v", receipt)
-	}
-}
-
-func TestPullRequestLookupAdoptsExactHead(t *testing.T) {
-	t.Parallel()
-
-	const branch = "detent/acme_widgets_18"
-	tests := []struct {
-		name string
-		body string
-		want bool
-	}{
-		{name: "exact head", body: `{"issues":[{"head_ref_name":"detent/acme_widgets_18","url":"https://github.test/acme/widgets/pull/18"}]}`, want: true},
-		{name: "nested exact head", body: `{"pull_requests":[{"url":"https://github.test/acme/widgets/pull/18","head":{"ref":"detent/acme_widgets_18"}}]}`, want: true},
-		{name: "unrelated head", body: `{"issues":[{"head_ref_name":"detent/acme_widgets_17","url":"https://github.test/acme/widgets/pull/17"}]}`},
-		{name: "url without head", body: `{"issues":[{"url":"https://github.test/acme/widgets/pull/18","pull_request":{}}]}`},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			got := pullRequestLookupAdopts(AgentUpdate{Delta: tt.body}, branch)
-			if got != tt.want {
-				t.Fatalf("pullRequestLookupAdopts() = %v, want %v for %s", got, tt.want, tt.body)
-			}
-		})
-	}
-}
-
 func TestDeliverableCommandErrorNeverReportsNullDetail(t *testing.T) {
 	t.Parallel()
 
@@ -981,36 +751,6 @@ func TestDeliverableCommandErrorNeverReportsNullDetail(t *testing.T) {
 			}
 			if strings.Contains(got, "null") {
 				t.Fatalf("Error() = %q, want no null detail", got)
-			}
-		})
-	}
-}
-
-func TestRecoverablePullRequestDeliverableRequiresOnlyPullRequestFailure(t *testing.T) {
-	t.Parallel()
-
-	pullRequestErr := &DeliverableCommandError{OperationClass: "pull_request", Operation: "codex_apps/github.create_pull_request"}
-	pushErr := &DeliverableCommandError{OperationClass: "push", Operation: "git push"}
-	tests := []struct {
-		name   string
-		err    error
-		pushed bool
-		want   bool
-	}{
-		{name: "only pull request failed after push", err: pullRequestErr, pushed: true, want: true},
-		{name: "branch was not pushed", err: pullRequestErr, pushed: false},
-		{name: "push also failed", err: errors.Join(pullRequestErr, pushErr), pushed: true},
-		{name: "unrelated turn error also occurred", err: errors.Join(pullRequestErr, errors.New("agent transport failed")), pushed: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			_, got := recoverablePullRequestDeliverable(agentTurnExecution{
-				result: RunResult{PullRequestHeadPushed: tt.pushed},
-				err:    tt.err,
-			})
-			if got != tt.want {
-				t.Fatalf("recoverablePullRequestDeliverable() = %v, want %v", got, tt.want)
 			}
 		})
 	}

@@ -20,6 +20,8 @@ type activityIssueAttempt struct {
 	live                  bool
 	durationSeconds       float64
 	durationComplete      bool
+	livePhaseOpen         bool
+	phaseStartedAt        time.Time
 }
 
 func activityLaneRole(lane tracker.NativeState) string {
@@ -198,8 +200,15 @@ func activityIssueWork(issue *operatortool.ActivityIssue, attempts []activityIss
 				if overlapsOther(index) {
 					issue.Partial = true
 				}
-				if attempt.durationSeconds > 0 {
-					to := hubapi.MinTime(attempt.started.Add(time.Duration(attempt.durationSeconds*float64(time.Second))), attempt.ended)
+				workedSeconds := attempt.durationSeconds
+				if attempt.live && attempt.livePhaseOpen {
+					issue.WorkedRunning = true
+					if !attempt.phaseStartedAt.IsZero() && attempt.ended.After(attempt.phaseStartedAt) {
+						workedSeconds += attempt.ended.Sub(attempt.phaseStartedAt).Seconds()
+					}
+				}
+				if workedSeconds > 0 {
+					to := hubapi.MinTime(attempt.started.Add(time.Duration(workedSeconds*float64(time.Second))), attempt.ended)
 					if to.After(attempt.started) {
 						interval := activityWorkInterval{attempt.started, to}
 						all = append(all, interval)

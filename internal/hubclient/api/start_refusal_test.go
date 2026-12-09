@@ -23,6 +23,8 @@ func TestPreStartRefusalForReason(t *testing.T) {
 		{name: "orchestrator_release", reason: "orchestrator_release"},
 		{name: "lost", reason: "lost"},
 		{name: "checkpointed", reason: "checkpointed"},
+		{name: "global slot unavailable", reason: "global_slot_unavailable"},
+		{name: "global capacity full", reason: "global_capacity_full"},
 		{name: "invalid characters", reason: "exec --token=secret"},
 		{name: "memory pressure", reason: "MEMORY_PRESSURE_HIGH", wantStage: tracker.StartRefusalStageDispatch, wantSig: "memory_pressure_high"},
 		{name: "worker host unavailable", reason: "worker_host_unavailable", wantStage: tracker.StartRefusalStageDispatch, wantSig: "worker_host_unavailable"},

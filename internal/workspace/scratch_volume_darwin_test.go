@@ -2,16 +2,19 @@ package workspace
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
-	"time"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/toolcache"
+	"github.com/digitaldrywood/detent/internal/workspace/internal/scratchvol"
 )
 
 type cancelAfterMountContext struct {
@@ -48,8 +51,7 @@ func isMountedDirectory(parent, mount string) bool {
 func registerScratchVolumeCleanup(t testing.TB, root string) {
 	t.Helper()
 	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
-		defer cancel()
+		cleanup := testenv.WaitContext(t, context.WithoutCancel(t.Context()))
 		if err := CleanupScratchVolumes(cleanup, root); err != nil {
 			t.Error(err)
 		}
@@ -102,7 +104,7 @@ func assertNoScratchVolumesUnder(t testing.TB, root string) {
 }
 
 func TestReleasedScratchVolumePreservesIndependentAllocation(t *testing.T) {
-	root, err := filepath.EvalSymlinks(t.TempDir())
+	root, err := filepath.EvalSymlinks(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,6 +160,7 @@ func TestReleasedScratchVolumePreservesIndependentAllocation(t *testing.T) {
 }
 
 func TestScratchVolumeLifecycleCleanup(t *testing.T) {
+	t.Parallel()
 	const budget = 64 << 20
 	tests := []struct {
 		name            string
@@ -180,7 +183,8 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			rawRoot := t.TempDir()
+			t.Parallel()
+			rawRoot := privateTempDir(t)
 			canonicalRoot, err := filepath.EvalSymlinks(rawRoot)
 			if err != nil {
 				t.Fatal(err)
@@ -208,7 +212,7 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 
 			var siblingRoot, siblingMarker string
 			if tc.preserveSibling {
-				siblingRoot, err = filepath.EvalSymlinks(t.TempDir())
+				siblingRoot, err = filepath.EvalSymlinks(privateTempDir(t))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -236,7 +240,7 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(orphanDir, scratchVolumeImage), []byte("unmounted-orphan"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				failRoot, err := filepath.EvalSymlinks(t.TempDir())
+				failRoot, err := filepath.EvalSymlinks(privateTempDir(t))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -264,8 +268,7 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 				}
 			}
 
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-			defer cancel()
+			cleanupCtx := testenv.WaitContext(t, context.WithoutCancel(ctx))
 			if err := CleanupScratchVolumes(cleanupCtx, cleanupRoot); err != nil {
 				t.Fatalf("CleanupScratchVolumes(%s) error = %v", cleanupRoot, err)
 			}
@@ -278,6 +281,174 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 					t.Fatalf("sibling scratch volume affected by cleanup: %q, %v", data, err)
 				}
 			}
+		})
+	}
+}
+
+func TestCleanupScratchVolumesOmittedMounts(t *testing.T) {
+	const budget = 64 << 20
+	tests := []struct {
+		name              string
+		failFirst         bool
+		failSecond        bool
+		uncertainSecond   bool
+		wantErr           bool
+		wantFirstRemoved  bool
+		wantSecondRemoved bool
+	}{
+		{
+			name:              "omitted mount is detached via kernel mount table",
+			wantFirstRemoved:  true,
+			wantSecondRemoved: true,
+		},
+		{
+			name:              "partial detach failure preserves omitted mount backing file when detach fails",
+			failFirst:         true,
+			failSecond:        true,
+			wantErr:           true,
+			wantFirstRemoved:  false,
+			wantSecondRemoved: false,
+		},
+		{
+			name:              "partial detach failure detaches omitted mount while preserving failed backing file",
+			failFirst:         true,
+			failSecond:        false,
+			wantErr:           true,
+			wantFirstRemoved:  false,
+			wantSecondRemoved: true,
+		},
+		{
+			name:              "uncertain ownership preserves omitted mount and backing file",
+			uncertainSecond:   true,
+			wantErr:           true,
+			wantFirstRemoved:  true,
+			wantSecondRemoved: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			registerScratchVolumeCleanup(t, root)
+			ctx := t.Context()
+			firstOwner := AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_55555555555555555555555555555555"}
+			secondOwner := AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_66666666666666666666666666666666"}
+			firstOuter, err := firstOwner.PrepareScratch(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			secondOuter, err := secondOwner.PrepareScratch(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := prepareIsolatedScratchVolume(ctx, root, firstOuter, budget); err != nil {
+				t.Fatal(err)
+			}
+			secondMount, err := prepareIsolatedScratchVolume(ctx, root, secondOuter, budget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			firstImage := filepath.Join(firstOuter, scratchVolumeImage)
+			secondImage := filepath.Join(secondOuter, scratchVolumeImage)
+
+			origRun := scratchvol.RunImageCommand
+			origLookup := scratchvol.LookupDeviceImages
+			t.Cleanup(func() {
+				scratchvol.RunImageCommand = origRun
+				scratchvol.LookupDeviceImages = origLookup
+			})
+			if tc.uncertainSecond {
+				scratchvol.LookupDeviceImages = func(lookupCtx context.Context) (scratchvol.DeviceImageRegistry, error) {
+					registry, err := origLookup(lookupCtx)
+					if err != nil {
+						return scratchvol.DeviceImageRegistry{}, err
+					}
+					for dev, owner := range registry.Devices {
+						if owner == secondImage {
+							delete(registry.Devices, dev)
+						}
+					}
+					delete(registry.Images, secondImage)
+					return registry, nil
+				}
+			}
+			scratchvol.RunImageCommand = func(cmdCtx context.Context, plist []byte, args ...string) ([]byte, error) {
+				if len(args) == 0 && len(plist) > 0 {
+					decoded, err := origRun(cmdCtx, plist)
+					if err != nil {
+						return nil, err
+					}
+					var payload map[string]any
+					if err := json.Unmarshal(decoded, &payload); err != nil {
+						return nil, err
+					}
+					if images, ok := payload["images"].([]any); ok {
+						filtered := make([]any, 0, len(images))
+						for _, raw := range images {
+							entry, ok := raw.(map[string]any)
+							if !ok {
+								continue
+							}
+							imagePath, _ := entry["image-path"].(string)
+							if imagePath == secondImage {
+								continue
+							}
+							if !tc.failFirst && imagePath == firstImage {
+								continue
+							}
+							filtered = append(filtered, raw)
+						}
+						payload["images"] = filtered
+					}
+					return json.Marshal(payload)
+				}
+				if len(args) > 0 && args[0] == "detach" {
+					target := args[len(args)-1]
+					if tc.failSecond && target == secondMount {
+						return nil, errors.New("injected second detach failure")
+					}
+					if tc.failFirst && target != secondMount && !slices.Contains(args, secondMount) {
+						return nil, errors.New("injected first detach failure")
+					}
+				}
+				return origRun(cmdCtx, plist, args...)
+			}
+
+			cleanupCtx := testenv.WaitContext(t, context.WithoutCancel(ctx))
+			err = CleanupScratchVolumes(cleanupCtx, root)
+			if tc.wantErr && err == nil {
+				t.Fatal("CleanupScratchVolumes() = nil, want error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("CleanupScratchVolumes() = %v, want nil", err)
+			}
+			_, firstStatErr := os.Lstat(firstImage)
+			if tc.wantFirstRemoved && !errors.Is(firstStatErr, os.ErrNotExist) {
+				t.Fatalf("first image stat = %v, want ErrNotExist", firstStatErr)
+			}
+			if !tc.wantFirstRemoved && firstStatErr != nil {
+				t.Fatalf("first image stat = %v, want preserved backing file", firstStatErr)
+			}
+			_, secondStatErr := os.Lstat(secondImage)
+			if tc.wantSecondRemoved && !errors.Is(secondStatErr, os.ErrNotExist) {
+				t.Fatalf("second image stat = %v, want ErrNotExist", secondStatErr)
+			}
+			if !tc.wantSecondRemoved && secondStatErr != nil {
+				t.Fatalf("second image stat = %v, want preserved backing file", secondStatErr)
+			}
+
+			if tc.uncertainSecond && !isMountedDirectory(secondOuter, secondMount) {
+				t.Fatal("uncertain ownership detached omitted mount")
+			}
+
+			scratchvol.RunImageCommand = origRun
+			scratchvol.LookupDeviceImages = origLookup
+			if err := CleanupScratchVolumes(cleanupCtx, root); err != nil {
+				t.Fatalf("final CleanupScratchVolumes() = %v", err)
+			}
+			assertNoScratchVolumesUnder(t, root)
 		})
 	}
 }

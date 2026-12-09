@@ -3,6 +3,7 @@ package conversations
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"log/slog"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventbroker"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
@@ -90,6 +92,42 @@ type Deps struct {
 	ResolveWorkItems               func(context.Context, Queryer, []*ConversationRecord) error
 	APIError                       func(echo.Context, error) error
 	InvalidRequest                 func(echo.Context, error) error
+	ReadActionOutcome              func(context.Context, eventstore.Receipt) (ActionReceiptOutcome, error)
+}
+
+const ActionReceiptOperation = "conversation.action"
+
+type ActionReceiptOutcome struct {
+	Status  string `json:"status,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+type ActionReceiptRef struct {
+	Actor       string `json:"actor,omitempty"`
+	Operation   string `json:"operation,omitempty"`
+	Key         string `json:"key,omitempty"`
+	RequestHash string `json:"request_hash,omitempty"`
+}
+
+func (r ActionReceiptRef) Valid() bool {
+	return r.Actor != "" && r.Operation != "" && r.Key != "" && r.RequestHash != ""
+}
+
+func DecodeActionReceiptRef(data []byte) (ActionReceiptRef, bool) {
+	if len(data) == 0 {
+		return ActionReceiptRef{}, false
+	}
+	var payload struct {
+		Receipt ActionReceiptRef `json:"operator_action_receipt"`
+	}
+	if json.Unmarshal(data, &payload) != nil || !payload.Receipt.Valid() {
+		return ActionReceiptRef{}, false
+	}
+	return payload.Receipt, true
+}
+
+func ActionReceiptActor(conversationID string) string {
+	return "conversation:" + conversationID
 }
 
 type Server struct {

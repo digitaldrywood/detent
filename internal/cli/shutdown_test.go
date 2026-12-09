@@ -973,7 +973,7 @@ func TestRunWithShutdownPublishesDrainStatusDuringBlockedConnectorRefresh(t *tes
 				cfg.Tracker.Kind = workflowconfig.TrackerHubNative
 				cfg.Polling.IntervalMS = 60000
 				var err error
-				project, err = projectpkg.New(projectpkg.Config{Project: globalconfig.Project{ID: "selected", Workdir: t.TempDir()}, Workflow: workflowconfig.Workflow{Config: cfg, Prompt: "Test workflow prompt."}}, projectpkg.Dependencies{Connector: backend, Scheduling: shutdownBlockingScheduling{backend: backend}, Runner: orchestrator.FakeRunner{}})
+				project, err = projectpkg.New(projectpkg.Config{Project: globalconfig.Project{ID: "selected", Workdir: t.TempDir()}, Workflow: workflowconfig.Workflow{Config: cfg, Prompt: "Test workflow prompt."}}, projectpkg.Dependencies{Connector: backend, Scheduling: shutdownBlockingScheduling{backend: backend}, Runner: orchestrator.FakeRunner{}, OrchestratorFactory: projectfixture.StubHostPressure(nil)})
 				if err != nil {
 					t.Fatal(err)
 				}

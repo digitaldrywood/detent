@@ -306,7 +306,7 @@ func TestWorkerDoesNotCompleteCancelledJobAsSourceFailure(t *testing.T) {
 		RunnerOS:        "linux",
 		RunnerArch:      "amd64",
 		AllowedCommands: []string{"go test ./..."},
-		RenewInterval: 5 * time.Millisecond,
+		RenewInterval:   5 * time.Millisecond,
 		RunCommand: func(ctx context.Context, _ string, _ []string, _ string) (int, string, error) {
 			<-ctx.Done()
 			return 137, "killed", ctx.Err()
@@ -384,6 +384,120 @@ func TestSubmitAndWaitInvokesOnPollWhileRunning(t *testing.T) {
 	}
 	if len(seen) != 2 || seen[0] != tracker.RemoteCheckJobStatusQueued || seen[1] != tracker.RemoteCheckJobStatusRunning {
 		t.Fatalf("OnPoll statuses = %v, want [queued running]", seen)
+	}
+}
+
+type timedHubClient struct {
+	fakeHubClient
+	startAt   time.Time
+	runAfter  time.Duration
+	finishAt  time.Duration
+	hasRun    bool
+	hasFinish bool
+}
+
+func (c *timedHubClient) SubmitRemoteCheckJob(_ context.Context, req tracker.RemoteCheckJobSubmitRequest) (tracker.RemoteCheckJob, error) {
+	c.startAt = time.Now()
+	c.job = tracker.RemoteCheckJob{
+		JobID:   "chk_timed",
+		HeadSHA: req.HeadSHA,
+		Command: req.Command,
+		Status:  tracker.RemoteCheckJobStatusQueued,
+	}
+	return c.job, nil
+}
+
+func (c *timedHubClient) GetRemoteCheckJob(_ context.Context, _ string) (tracker.RemoteCheckJob, error) {
+	elapsed := time.Since(c.startAt)
+	job := c.job
+	if c.hasFinish && elapsed >= c.finishAt {
+		code := 0
+		job.Status = tracker.RemoteCheckJobStatusCompleted
+		job.ExitCode = &code
+		return job, nil
+	}
+	if c.hasRun && elapsed >= c.runAfter {
+		job.Status = tracker.RemoteCheckJobStatusRunning
+		return job, nil
+	}
+	job.Status = tracker.RemoteCheckJobStatusQueued
+	return job, nil
+}
+
+func TestSubmitAndWaitTimeouts(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name          string
+		queueTimeout  time.Duration
+		execTimeout   time.Duration
+		hasRun        bool
+		runAfter      time.Duration
+		hasFinish     bool
+		finishAt      time.Duration
+		wantErr       error
+		wantStatus    string
+		wantCancelled bool
+	}{
+		{
+			name:         "queued wait does not eat into execution budget",
+			queueTimeout: 30 * time.Minute,
+			execTimeout:  30 * time.Minute,
+			hasRun:       true,
+			runAfter:     15 * time.Minute,
+			hasFinish:    true,
+			finishAt:     40 * time.Minute,
+			wantStatus:   tracker.RemoteCheckJobStatusCompleted,
+		},
+		{
+			name:          "execution exceeding budget times out and cancels remote job",
+			queueTimeout:  30 * time.Minute,
+			execTimeout:   30 * time.Minute,
+			hasRun:        true,
+			runAfter:      10 * time.Minute,
+			wantErr:       context.DeadlineExceeded,
+			wantCancelled: true,
+		},
+		{
+			name:          "queue wait exceeding budget times out and cancels remote job",
+			queueTimeout:  30 * time.Minute,
+			execTimeout:   30 * time.Minute,
+			wantErr:       context.DeadlineExceeded,
+			wantCancelled: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				hub := &timedHubClient{
+					hasRun:    tc.hasRun,
+					runAfter:  tc.runAfter,
+					hasFinish: tc.hasFinish,
+					finishAt:  tc.finishAt,
+				}
+				job, err := SubmitAndWait(t.Context(), hub, tracker.RemoteCheckJobSubmitRequest{
+					IdempotencyKey: "idem-timeout-" + tc.name,
+					HeadSHA:        strings.Repeat("d", 40),
+					Command:        "make check-landing",
+				}, SubmitOptions{
+					PollInitial:      5 * time.Second,
+					PollMax:          30 * time.Second,
+					QueueTimeout:     tc.queueTimeout,
+					ExecutionTimeout: tc.execTimeout,
+				})
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("SubmitAndWait() error = %v, want %v", err, tc.wantErr)
+				}
+				if tc.wantStatus != "" && job.Status != tc.wantStatus {
+					t.Fatalf("job.Status = %q, want %q", job.Status, tc.wantStatus)
+				}
+				cancelled := len(hub.cancelledIDs) == 1 && hub.cancelledIDs[0] == "chk_timed"
+				if cancelled != tc.wantCancelled {
+					t.Fatalf("cancelledIDs = %v, wantCancelled = %v", hub.cancelledIDs, tc.wantCancelled)
+				}
+			})
+		})
 	}
 }
 
@@ -708,4 +822,82 @@ func TestWorkerBeginDrainDoesNotCancelInFlightClaim(t *testing.T) {
 			t.Fatalf("completed = %+v, want single clean completion", hub.completed)
 		}
 	})
+}
+
+func TestWarmCheckoutPrunesCachesAndScratch(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	goTmp := filepath.Join(base, "gotmp")
+	goCache := filepath.Join(base, "gocache")
+	lintCache := filepath.Join(base, "golangci-lint-cache")
+
+	seed := func(t *testing.T, goCacheSize int) {
+		t.Helper()
+		for _, dir := range []string{goTmp, goCache, lintCache} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(goTmp, "leaked.tmp"), []byte("scratch"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(goCache, "blob"), make([]byte, goCacheSize), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(lintCache, "lint.db"), []byte("lint"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Within limits: gotmp is wiped, gocache and lint cache are preserved.
+	seed(t, 128)
+	wc := &WarmCheckout{
+		CacheBaseDir:    base,
+		MaxGoCacheBytes: 1024,
+		MinFreeBytes:    1024,
+		FreeBytes:       func(string) (uint64, error) { return 4096, nil },
+	}
+	wc.pruneCachesIfNeeded()
+	if _, err := os.Stat(filepath.Join(goTmp, "leaked.tmp")); !os.IsNotExist(err) {
+		t.Fatalf("gotmp leaked file still exists: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(goCache, "blob")); err != nil {
+		t.Fatalf("gocache should be preserved within limit: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(lintCache, "lint.db")); err != nil {
+		t.Fatalf("lint cache should be preserved when disk space is healthy: %v", err)
+	}
+
+	// Over MaxGoCacheBytes: gocache is pruned, lint cache preserved.
+	seed(t, 2048)
+	wc.pruneCachesIfNeeded()
+	if _, err := os.Stat(goCache); !os.IsNotExist(err) {
+		t.Fatalf("gocache should be pruned when exceeding MaxGoCacheBytes: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(lintCache, "lint.db")); err != nil {
+		t.Fatalf("lint cache should be preserved when disk space is healthy: %v", err)
+	}
+
+	// Low free disk space: both gocache and lint cache are pruned.
+	seed(t, 128)
+	wc.FreeBytes = func(string) (uint64, error) { return 512, nil }
+	wc.pruneCachesIfNeeded()
+	if _, err := os.Stat(goCache); !os.IsNotExist(err) {
+		t.Fatalf("gocache should be pruned under low free disk space: %v", err)
+	}
+	if _, err := os.Stat(lintCache); !os.IsNotExist(err) {
+		t.Fatalf("lint cache should be pruned under low free disk space: %v", err)
+	}
+
+	// CleanScratch removes gotmp after job completion.
+	if err := os.MkdirAll(goTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goTmp, "after.tmp"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wc.CleanScratch(t.Context())
+	if _, err := os.Stat(goTmp); !os.IsNotExist(err) {
+		t.Fatalf("CleanScratch should remove gotmp: %v", err)
+	}
 }

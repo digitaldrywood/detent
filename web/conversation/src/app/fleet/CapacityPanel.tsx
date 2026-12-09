@@ -8,7 +8,7 @@ import { cn } from "../../lib/utils.ts";
 import { runnerUpdateStatusLabel } from "./format.ts";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../../components/ui/table.tsx";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../components/ui/tooltip.tsx";
-import { billingLabel, deduplicateProviderCapacities, ProviderFreshness, UsageWindowCell } from "./ProviderUsage.tsx";
+import { deduplicateProviderCapacities, ProviderCapacityCell } from "./ProviderUsage.tsx";
 import { fleetHosts } from "./capacity.ts";
 
 const CHECK_ONLY_TAGS = new Set(["remote_check", "remote-check", "check_worker", "check-worker"]);
@@ -66,6 +66,26 @@ export function CapacityPanel({ runners, appUpdates, onOpen, showProviders = tru
   const total = hosts.reduce((count, host) => count + host.capacity, 0);
   const free = hosts.reduce((count, host) => count + host.free, 0);
   const unavailable = hosts.reduce((count, host) => count + Math.max(0, host.capacity - host.used - host.free), 0);
+  const hostRows = hosts.map((host) => {
+    const agentRunners = host.runners.filter((runner) => !isCheckOnlyRunner(runner));
+    const providers = showProviders
+      ? agentRunners.flatMap((runner) => deduplicateProviderCapacities(runner.provider_capacity).map((entry) => ({ runner, ...entry })))
+      : [];
+    return { host, agentRunners, providers };
+  });
+  const providerColumnMap = new Map<string, string>();
+  if (showProviders) {
+    for (const { providers } of hostRows) {
+      for (const { capacity } of providers) {
+        const label = capacity.backend.trim();
+        const key = label.toLowerCase();
+        if (key && !providerColumnMap.has(key)) providerColumnMap.set(key, label);
+      }
+    }
+  }
+  const providerColumns = [...providerColumnMap.entries()]
+    .map(([key, label]) => ({ key, label }))
+    .sort((left, right) => left.key.localeCompare(right.key));
   return (
     <section aria-label="Capacity right now" className="min-w-0 space-y-3">
       <h2 className="text-sm font-medium">Capacity right now</h2>
@@ -83,15 +103,15 @@ export function CapacityPanel({ runners, appUpdates, onOpen, showProviders = tru
               <TableHead className="w-[1%]">Runner</TableHead>
               {appUpdates ? <TableHead className="w-[1%]">Version</TableHead> : null}
               <TableHead className="w-[1%]">Slots</TableHead>
-              {showProviders ? <TableHead>Providers</TableHead> : null}
+              {providerColumns.map((column) => (
+                <TableHead key={column.key} className="whitespace-nowrap">
+                  {column.label}
+                </TableHead>
+              ))}
             </TableRow>
           </TableHeader>
           <TableBody>
-            {hosts.map((host) => {
-              const agentRunners = host.runners.filter((runner) => !isCheckOnlyRunner(runner));
-              const providers = showProviders
-                ? agentRunners.flatMap((runner) => deduplicateProviderCapacities(runner.provider_capacity).map((entry) => ({ runner, ...entry })))
-                : [];
+            {hostRows.map(({ host, agentRunners, providers }) => {
               return <TableRow key={host.runner.machine_id} data-testid="runner-capacity" className="hover:bg-transparent">
                 <TableCell className="w-[1%] align-top">
                   <div className="space-y-1">
@@ -130,45 +150,29 @@ export function CapacityPanel({ runners, appUpdates, onOpen, showProviders = tru
                     {host.capacity > 64 ? <span className="text-muted-foreground">+{host.capacity - 64}</span> : null}
                   </div>
                 </TableCell>
-                {showProviders ? <TableCell className="align-top whitespace-normal">
-                  {providers.length > 0 ? (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {providers.map(({ runner, capacity, aliases }) => {
-                        const runnerName = runner.display_name || runner.hostname;
-                        const tooltipParts = [billingLabel(capacity)];
-                        if (capacity.account_label) tooltipParts.push(capacity.account_label);
-                        if (aliases.length > 0) tooltipParts.push(`${aliases.length === 1 ? "Alias" : "Aliases"}: ${aliases.join(", ")}`);
-                        const providerTooltip = tooltipParts.join(" · ");
-                        const providerAriaLabel = `${capacity.backend} · ${providerTooltip}`;
-                        return <div
-                          key={`${runner.id}-${capacity.provider}-${capacity.backend}-${capacity.billing ?? "unknown"}-${capacity.account_label ?? capacity.account_alias}`}
-                          data-testid="provider-capacity-item"
-                          aria-label={`${runnerName} ${capacity.backend} provider capacity`}
-                          className="inline-flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-border/60 bg-muted/25 px-2 py-1"
-                        >
-                          <Tooltip>
-                            <TooltipTrigger render={<span tabIndex={0} aria-label={providerAriaLabel} className="font-medium text-foreground" />}>
-                              {agentRunners.length > 1 ? `${runnerName} · ` : ""}{capacity.backend}
-                            </TooltipTrigger>
-                            <TooltipPopup side="top">{providerTooltip}</TooltipPopup>
-                          </Tooltip>
-                          {capacity.account_label ? <Tooltip>
-                            <TooltipTrigger render={<span tabIndex={0} aria-label={`Signed in as ${capacity.account_label}`} className="max-w-36 truncate text-muted-foreground" />}>
-                              {capacity.account_label}
-                            </TooltipTrigger>
-                            <TooltipPopup side="top">{capacity.account_label}</TooltipPopup>
-                          </Tooltip> : null}
-                          {capacity.billing === "api_key"
-                            ? <Link to="/usage" className="text-muted-foreground hover:underline">View runner-reported API spend in Usage</Link>
-                            : <>
-                              {(capacity.usage_windows ?? []).map((window) => <UsageWindowCell key={window.kind} capacity={capacity} kind={window.kind} now={now} showLabel compact />)}
-                              <ProviderFreshness capacity={capacity} now={now} />
-                            </>}
-                        </div>;
-                      })}
-                    </div>
-                  ) : null}
-                </TableCell> : null}
+                {providerColumns.map((column) => {
+                  const matching = providers.filter(({ capacity }) => capacity.backend.trim().toLowerCase() === column.key);
+                  return (
+                    <TableCell key={column.key} className="align-top">
+                      {matching.length > 0 ? (
+                        <div className="space-y-1.5">
+                          {matching.map(({ runner, capacity, aliases }) => (
+                            <ProviderCapacityCell
+                              key={`${runner.id}-${capacity.provider}-${capacity.backend}-${capacity.billing ?? "unknown"}-${capacity.account_label ?? capacity.account_alias}`}
+                              runnerName={runner.display_name || runner.hostname}
+                              showRunnerName={agentRunners.length > 1}
+                              capacity={capacity}
+                              aliases={aliases}
+                              now={now}
+                            />
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="text-muted-foreground/40" aria-label="Not configured">–</span>
+                      )}
+                    </TableCell>
+                  );
+                })}
               </TableRow>;
             })}
           </TableBody>
