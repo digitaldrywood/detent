@@ -202,6 +202,68 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 			}
 		})
 	}
+	t.Run("pre-start refusal preserved across handoff", func(t *testing.T) {
+		f := newReceiptFixture(t)
+		for index, binding := range f.bindings {
+			path := "/api/v2/organizations/org_startup/runners/" + binding.RunnerID + "/lifecycle"
+			processA := runnerauth.LifecycleReport{ProcessID: fmt.Sprintf("process-a-%d", index), Sequence: 1, State: runnerauth.LifecycleStarting, Version: "1.2.3", BuildRevision: strings.Repeat("a", 40)}
+			startLifecycle(t, f, index, processA)
+
+			prematureReady := runnerauth.LifecycleReport{ProcessID: fmt.Sprintf("process-b-%d", index), Sequence: 2, State: runnerauth.LifecycleReady, Version: "1.2.3", BuildRevision: strings.Repeat("b", 40)}
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], prematureReady), http.StatusConflict)
+
+			processBStart := prematureReady
+			processBStart.Sequence = 1
+			processBStart.State = runnerauth.LifecycleStarting
+			startLifecycle(t, f, index, processBStart)
+
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], prematureReady), http.StatusConflict)
+
+			if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+				owner := r.(runnerstore.LifecycleReader)
+				current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
+				if err != nil {
+					return err
+				}
+				if current == nil || current.ProcessID != processBStart.ProcessID || current.State != runnerauth.LifecycleStarting || current.Sequence != 1 {
+					t.Fatalf("replayed pre-start refusal changed current owner: %+v", current)
+				}
+				history, err := owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
+				if err != nil {
+					return err
+				}
+				var refusals []runnerstore.LifecycleTransition
+				for _, entry := range history {
+					if entry.Refusal != "" {
+						refusals = append(refusals, entry)
+					}
+				}
+				if len(refusals) != 1 || refusals[0].Refusal != runnerstore.LifecycleInvalidTransition || refusals[0].LifecycleReport != prematureReady {
+					t.Fatalf("expected exactly one typed refusal for %+v, got refusals=%+v history=%+v", prematureReady, refusals, history)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			freshReady := prematureReady
+			freshReady.Sequence = 3
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], freshReady), http.StatusNoContent)
+			if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+				owner := r.(runnerstore.LifecycleReader)
+				current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
+				if err != nil {
+					return err
+				}
+				if current == nil || current.ProcessID != freshReady.ProcessID || current.State != runnerauth.LifecycleReady || current.Sequence != 3 {
+					t.Fatalf("fresh sequence did not advance runner to ready: %+v", current)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
 }
 
 func TestPostgresRunnerLifecycleHistoryIsBounded(t *testing.T) {

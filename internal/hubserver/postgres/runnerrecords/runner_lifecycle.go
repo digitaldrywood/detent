@@ -95,10 +95,13 @@ func (s *Store) RefuseRunnerLifecycle(ctx context.Context, id string, report run
  ) OR EXISTS (
   SELECT 1 FROM runner_lifecycle
   WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3 AND sequence<=$4
- ) OR COALESCE((
+ ) OR (NOT EXISTS (
+  SELECT 1 FROM runner_lifecycle
+  WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3
+ ) AND COALESCE((
   SELECT MAX(GREATEST(sequence,coalesced_through_sequence)) FROM runner_lifecycle_transitions
   WHERE organization_id=$1 AND runner_id=$2 AND accepted_slot IS NOT NULL AND process_id=$3
- ),$4::bigint)<$4
+ ),0)<$4)
  ON CONFLICT(organization_id,runner_id,refusal_slot) WHERE refusal_slot IS NOT NULL DO UPDATE SET
  transition_id=DEFAULT,process_id=EXCLUDED.process_id,sequence=EXCLUDED.sequence,state=EXCLUDED.state,version=EXCLUDED.version,
  build_revision=EXCLUDED.build_revision,target_version=EXCLUDED.target_version,reason=EXCLUDED.reason,error_code=EXCLUDED.error_code,
@@ -192,6 +195,9 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
 		}
 		next.processGeneration = generation + 1
 		next.rolloutGeneration = 0
+		if err := s.db.QueryRow(ctx, `SELECT COALESCE(MAX(sequence),0) FROM runner_lifecycle_transitions WHERE organization_id=$1 AND runner_id=$2 AND refusal_slot IS NOT NULL AND process_id=$3`, s.organization, id, r.ProcessID).Scan(&next.refusedThroughSequence); err != nil {
+			return s.mapError(ctx, err)
+		}
 		if old != nil && old.State == runnerauth.LifecycleShuttingDown {
 			stopped := *old
 			stopped.State = runnerauth.LifecycleStopped
