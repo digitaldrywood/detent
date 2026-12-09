@@ -2,12 +2,14 @@ package changeapi
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -117,6 +119,123 @@ func TestImplementationEvidenceAuthorizationAndProvenance(t *testing.T) {
 		}
 		if !slices.Equal(got, want) {
 			t.Fatalf("readImplementationEvidence() = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("overlapping caller artifact uses locked evidence metadata and deduplicates", func(t *testing.T) {
+		forged := tracker.ChangeArtifact{
+			Kind:         "artifact",
+			URI:          "attachment:" + attDeleted.Metadata.ID,
+			SHA256:       strings.Repeat("0", 64),
+			Availability: "available",
+		}
+		ordinary := tracker.ChangeArtifact{
+			Kind:         "log",
+			URI:          "https://example.invalid/build.log",
+			SHA256:       strings.Repeat("b", 64),
+			Availability: "available",
+		}
+		req := tracker.PublishChangeVersion{
+			EvidenceAttachmentIDs: []string{attDeleted.Metadata.ID},
+			ChangeVersionInput: tracker.ChangeVersionInput{
+				Artifacts: []tracker.ChangeArtifact{forged, forged, ordinary},
+			},
+		}
+		evidenceReq, err := implementationEvidenceIDs(scope, req, run)
+		if err != nil {
+			t.Fatalf("implementationEvidenceIDs() error = %v", err)
+		}
+		evidence, err := readImplementationEvidence(t.Context(), scope, item, evidenceReq, read)
+		if err != nil {
+			t.Fatalf("readImplementationEvidence() error = %v", err)
+		}
+		merged, captures, err := mergeImplementationEvidence(req.Artifacts, evidence)
+		if err != nil {
+			t.Fatalf("mergeImplementationEvidence() error = %v", err)
+		}
+		wantArtifacts := []tracker.ChangeArtifact{
+			{Kind: "artifact", URI: "attachment:" + attDeleted.Metadata.ID, SHA256: sha, Availability: "missing"},
+			ordinary,
+		}
+		wantCaptures := []tracker.ChangeEvidenceCapture{
+			{AttachmentID: attDeleted.Metadata.ID, AttemptID: "attempt_1", Caption: "Deleted screenshot"},
+		}
+		if !slices.Equal(merged, wantArtifacts) {
+			t.Fatalf("merged artifacts = %+v, want %+v", merged, wantArtifacts)
+		}
+		if !slices.Equal(captures, wantCaptures) {
+			t.Fatalf("merged captures = %+v, want %+v", captures, wantCaptures)
+		}
+	})
+
+	t.Run("artifact limit applies to resulting merged set", func(t *testing.T) {
+		makeOrdinary := func(n int) []tracker.ChangeArtifact {
+			artifacts := make([]tracker.ChangeArtifact, n)
+			for i := range n {
+				artifacts[i] = tracker.ChangeArtifact{
+					Kind:         "log",
+					URI:          fmt.Sprintf("https://example.invalid/artifact-%d.log", i),
+					SHA256:       sha,
+					Availability: "available",
+				}
+			}
+			return artifacts
+		}
+		maxOrdinary := changerequest.MaxArtifacts - 1
+		overlapping := makeOrdinary(maxOrdinary)
+		overlapping[0] = tracker.ChangeArtifact{
+			Kind:         "artifact",
+			URI:          "attachment:" + attExplicit.Metadata.ID,
+			SHA256:       sha,
+			Availability: "available",
+		}
+		for _, tc := range []struct {
+			name    string
+			req     tracker.PublishChangeVersion
+			wantErr bool
+		}{
+			{
+				name: "63 ordinary artifacts with overlapping retained evidence fits",
+				req: tracker.PublishChangeVersion{
+					EvidenceAttachmentIDs: []string{attExplicit.Metadata.ID},
+					ChangeVersionInput:    tracker.ChangeVersionInput{Artifacts: overlapping},
+				},
+			},
+			{
+				name: "63 ordinary artifacts with human attachment linked in outcome fits",
+				req: tracker.PublishChangeVersion{
+					ChangeVersionInput: tracker.ChangeVersionInput{
+						Outcome:   "Matches " + attHumanDesign.Metadata.Markdown(string(scope.Organization)),
+						Artifacts: makeOrdinary(maxOrdinary),
+					},
+				},
+			},
+			{
+				name: "63 ordinary artifacts plus non-overlapping retained evidence exceeds limit",
+				req: tracker.PublishChangeVersion{
+					EvidenceAttachmentIDs: []string{attExplicit.Metadata.ID},
+					ChangeVersionInput:    tracker.ChangeVersionInput{Artifacts: makeOrdinary(maxOrdinary)},
+				},
+				wantErr: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				evidenceReq, err := implementationEvidenceIDs(scope, tc.req, run)
+				if err != nil {
+					t.Fatalf("implementationEvidenceIDs() error = %v", err)
+				}
+				evidence, err := readImplementationEvidence(t.Context(), scope, item, evidenceReq, read)
+				if err != nil {
+					t.Fatalf("readImplementationEvidence() error = %v", err)
+				}
+				merged, _, err := mergeImplementationEvidence(tc.req.Artifacts, evidence)
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("mergeImplementationEvidence() err = %v, wantErr %v", err, tc.wantErr)
+				}
+				if !tc.wantErr && len(merged) != maxOrdinary {
+					t.Fatalf("len(merged) = %d, want %d", len(merged), maxOrdinary)
+				}
+			})
 		}
 	})
 

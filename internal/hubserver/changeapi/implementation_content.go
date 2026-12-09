@@ -62,7 +62,7 @@ func implementationEvidenceIDs(scope hubscope.NativeScope, request tracker.Publi
 	}
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
-	if len(ids)+len(request.Artifacts)+1 > changerequest.MaxArtifacts {
+	if len(explicit)+1 > changerequest.MaxArtifacts {
 		return implementationEvidenceRequest{}, hubapi.NativePublicInvalid("At most 64 artifact references are permitted")
 	}
 	for _, id := range ids {
@@ -115,6 +115,40 @@ func readImplementationEvidence(ctx context.Context, scope hubscope.NativeScope,
 		})
 	}
 	return evidence, nil
+}
+
+func mergeImplementationEvidence(base []tracker.ChangeArtifact, evidence []implementationEvidence) ([]tracker.ChangeArtifact, []tracker.ChangeEvidenceCapture, error) {
+	if len(evidence) == 0 {
+		return slices.Clone(base), nil, nil
+	}
+	byURI := make(map[string]tracker.ChangeArtifact, len(evidence))
+	for _, retained := range evidence {
+		byURI[retained.artifact.URI] = retained.artifact
+	}
+	merged := make([]tracker.ChangeArtifact, 0, len(base)+len(evidence))
+	included := make(map[string]bool, len(evidence))
+	for _, artifact := range base {
+		if retained, ok := byURI[artifact.URI]; ok {
+			if !included[retained.URI] {
+				merged = append(merged, retained)
+				included[retained.URI] = true
+			}
+			continue
+		}
+		merged = append(merged, artifact)
+	}
+	captures := make([]tracker.ChangeEvidenceCapture, 0, len(evidence))
+	for _, retained := range evidence {
+		if !included[retained.artifact.URI] {
+			merged = append(merged, retained.artifact)
+			included[retained.artifact.URI] = true
+		}
+		captures = append(captures, retained.capture)
+	}
+	if len(merged)+1 > changerequest.MaxArtifacts {
+		return nil, nil, hubapi.NativePublicInvalid("At most 64 artifact references are permitted")
+	}
+	return merged, captures, nil
 }
 
 func bindImplementationEvidence(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, item tracker.NativeWorkItemID, req implementationEvidenceRequest, expected []implementationEvidence) error {

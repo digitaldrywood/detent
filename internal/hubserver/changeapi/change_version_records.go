@@ -122,6 +122,10 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 	}); err != nil {
 		return nil, hubapi.ProjectRecordError(err)
 	}
+	mergedArtifacts, evidenceCaptures, err := mergeImplementationEvidence(request.Artifacts, evidence)
+	if err != nil {
+		return nil, err
+	}
 	now, err := s.deps.CurrentTime()
 	if err != nil {
 		return nil, err
@@ -142,17 +146,8 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 		checks = append(checks, tracker.ChangeCheckExpectation{ChangeCheckSpec: spec, CheckRunID: hubcontent.PayloadNativeID(ctx, "check")})
 	}
 	version := tracker.ChangeVersion{ChangeVersionInput: request.ChangeVersionInput, ID: hubcontent.PayloadNativeID(ctx, "version"), ChangeID: change.ID, Number: int64(change.Revision), Policy: approval.Policy, ReviewPolicy: approval.ReviewPolicy, Checks: checks, Actor: scope.Actor(), CreatedAt: hubcontent.PayloadTimestamp(ctx, now)}
-	seenArtifacts := make(map[string]bool, len(version.Artifacts))
-	for _, artifact := range version.Artifacts {
-		seenArtifacts[artifact.URI] = true
-	}
-	for _, retained := range evidence {
-		if !seenArtifacts[retained.artifact.URI] {
-			version.Artifacts = append(version.Artifacts, retained.artifact)
-			seenArtifacts[retained.artifact.URI] = true
-		}
-		version.EvidenceCaptures = append(version.EvidenceCaptures, retained.capture)
-	}
+	version.Artifacts = mergedArtifacts
+	version.EvidenceCaptures = evidenceCaptures
 	versionRaw, err := json.Marshal(version)
 	if err != nil {
 		return nil, err

@@ -21,15 +21,22 @@ import (
 
 func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 	for _, tc := range []struct {
-		name, role string
-		existing   bool
+		name, role        string
+		existing          bool
+		cleanContinuation bool
 	}{
 		{name: "creation", role: runner.RoleCode},
 		{name: "same head continuation", role: runner.RoleRework, existing: true},
+		{name: "clean same head continuation", role: runner.RoleRework, existing: true, cleanContinuation: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			h := newNativeChangeHub(t, true)
+			if tc.cleanContinuation {
+				if _, err := h.admin.ApproveChangeReviewPolicy(ctx, tracker.ApproveChangeReviewPolicy{Mutation: nativeMutationKey(), Policy: tracker.ChangeReviewPolicy{PolicyID: h.descriptor.ID, RequireReview: true, RequiredChecks: []tracker.ChangeCheckSpec{}}}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			issue := h.createInProgress(t, tc.name)
 			item := tracker.NativeWorkItemID(issue.ID)
 			h.claim(t, issue.ID)
@@ -38,7 +45,11 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 			e.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
 				return nativeChangeSourceFixture(ctx, t, base, head), nil
 			})
-			if err := e.Start(ctx, tracker.NativeExecutionIdentity{Role: tc.role, Backend: "codex", Model: "test"}); err != nil {
+			startRole := tc.role
+			if tc.cleanContinuation {
+				startRole = runner.RoleCode
+			}
+			if err := e.Start(ctx, tracker.NativeExecutionIdentity{Role: startRole, Backend: "codex", Model: "test"}); err != nil {
 				t.Fatal(err)
 			}
 			head := nativeChangeFixtureHead("c")
@@ -49,6 +60,10 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 			}
 			diff, _ := diffSource(ctx)
 			caption := "Screenshot captured from " + nativeChangeFixtureHead("d")
+			type expectedEvidence struct {
+				meta      attachment.Metadata
+				attemptID string
+			}
 			seedEvidence := func(id, workItem, attempt string, deletedAt *time.Time) attachment.Metadata {
 				t.Helper()
 				evidence := attachment.Metadata{ID: id, ProjectID: string(h.project), WorkItemID: workItem, Name: "screen.png", ContentType: "image/png", Size: 100, SHA256: strings.Repeat("f", 64), Width: 2, Height: 2, CreatedAt: time.Now().UTC(), DeletedAt: deletedAt}
@@ -63,9 +78,11 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 				return evidence
 			}
 			evidence := seedEvidence("att_0123456789abcdef0123456789abcdef", issue.ID, e.data.AttemptID, nil)
-			wantEvidence := []attachment.Metadata{evidence}
+			wantEvidence := []expectedEvidence{{meta: evidence, attemptID: e.data.AttemptID}}
 			var original tracker.ChangeRequest
 			var originalVersion string
+			var deletedEvidence attachment.Metadata
+			finalDiff := diff
 			if tc.existing {
 				var err error
 				original, err = h.admin.CreateChange(ctx, item, tracker.CreateChange{Mutation: nativeMutationKey(), Title: "Human title", Body: "Human description"})
@@ -77,9 +94,44 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if tc.cleanContinuation {
+					if err := e.Finish(ctx, "succeeded"); err != nil {
+						t.Fatal(err)
+					}
+					if err := h.scheduler.ReleaseClaim(ctx, issue.ID, "completed"); err != nil {
+						t.Fatal(err)
+					}
+					h.move(t, issue.ID, "In Review")
+					if _, err := h.admin.ReviewChange(ctx, item, original.ID, originalVersion, tracker.ReviewChange{
+						Mutation: nativeMutationKey(),
+						Decision: "changes_requested",
+						Body:     "Attach remaining evidence and rationale.",
+					}); err != nil {
+						t.Fatal(err)
+					}
+					h.claim(t, issue.ID)
+					e = h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+					e.SetRepository(nativeChangeRepository)
+					e.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+						return nativeChangeSourceFixture(ctx, t, base, head), nil
+					})
+					if err := e.Start(ctx, tracker.NativeExecutionIdentity{Role: tc.role, Backend: "codex", Model: "test"}); err != nil {
+						t.Fatal(err)
+					}
+					emptyDiffSource := func(context.Context) (tracker.AttemptDiffRequest, bool) {
+						return tracker.AttemptDiffRequest{BaseSHA: head, HeadSHA: head, Files: []tracker.AttemptDiffFile{}, CommitBound: true}, true
+					}
+					e.SetDiffSource(emptyDiffSource)
+					if err := e.Checkpoint(ctx, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: head, ExternalEffect: "none", EffectState: "none"}); err != nil {
+						t.Fatal(err)
+					}
+					finalDiff, _ = emptyDiffSource(ctx)
+				}
+				added := seedEvidence("att_1123456789abcdef0123456789abcdef", issue.ID, e.data.AttemptID, nil)
+				deletedEvidence = seedEvidence("att_2123456789abcdef0123456789abcdef", issue.ID, e.data.AttemptID, new(time.Now().UTC()))
 				wantEvidence = append(wantEvidence,
-					seedEvidence("att_1123456789abcdef0123456789abcdef", issue.ID, e.data.AttemptID, nil),
-					seedEvidence("att_2123456789abcdef0123456789abcdef", issue.ID, e.data.AttemptID, new(time.Now().UTC())),
+					expectedEvidence{meta: added, attemptID: e.data.AttemptID},
+					expectedEvidence{meta: deletedEvidence, attemptID: e.data.AttemptID},
 				)
 			}
 
@@ -124,13 +176,17 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 					version = candidate
 				}
 			}
+			if version.BaseSHA != diff.BaseSHA || version.HeadSHA != head {
+				t.Fatalf("published version source = %s..%s, want %s..%s", version.BaseSHA, version.HeadSHA, diff.BaseSHA, head)
+			}
 			if len(version.Artifacts) != len(wantEvidence) {
 				t.Fatalf("retained screenshots missing or duplicated: %+v", version.Artifacts)
 			}
 			if len(version.EvidenceCaptures) != len(wantEvidence) {
 				t.Fatalf("retained screenshot provenance missing or duplicated: %+v", version.EvidenceCaptures)
 			}
-			for i, meta := range wantEvidence {
+			for i, want := range wantEvidence {
+				meta := want.meta
 				got := version.Artifacts[i]
 				availability := "available"
 				if meta.DeletedAt != nil {
@@ -140,7 +196,7 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 					t.Fatalf("screenshot lost identity or availability: %+v", got)
 				}
 				capture := version.EvidenceCaptures[i]
-				if capture.AttachmentID != meta.ID || capture.AttemptID != e.data.AttemptID || capture.Caption != caption {
+				if capture.AttachmentID != meta.ID || capture.AttemptID != want.attemptID || capture.Caption != caption {
 					t.Fatalf("screenshot lost capture provenance: %+v", capture)
 				}
 			}
@@ -152,7 +208,7 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 			}
 			if tc.existing {
 				for _, old := range detail.Versions {
-					if old.ID == originalVersion && (len(old.Artifacts) != 1 || old.Outcome != "" || old.Artifacts[0].URI != "attachment:"+evidence.ID) {
+					if old.ID == originalVersion && (len(old.Artifacts) != 1 || old.Outcome != "" || old.Artifacts[0].URI != "attachment:"+evidence.ID || old.BaseSHA != diff.BaseSHA || old.HeadSHA != head) {
 						t.Fatalf("publication edited old version: %+v", old)
 					}
 				}
@@ -169,12 +225,38 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 			if err != nil || replay.ID != version.ID || !slices.Equal(replay.EvidenceCaptures, version.EvidenceCaptures) {
 				t.Fatalf("publication replay = %s, %v", replay.ID, err)
 			}
-			again, _, err := e.publishChangeVersion(ctx, change.ChangeID, diff)
+			again, _, err := e.publishChangeVersion(ctx, change.ChangeID, finalDiff)
 			if err != nil || again != version.ID {
 				t.Fatalf("completion replay = %s, %v", again, err)
 			}
 
 			if tc.existing {
+				t.Run("overlapping deleted caller artifact uses Hub metadata", func(t *testing.T) {
+					overlap := published
+					overlap.ExpectedVersionID = version.ID
+					overlap.IdempotencyKey = nativeMutationKey().IdempotencyKey
+					overlap.Artifacts = []tracker.ChangeArtifact{{
+						Kind:         "artifact",
+						URI:          "attachment:" + deletedEvidence.ID,
+						SHA256:       strings.Repeat("0", 64),
+						Availability: "available",
+					}}
+					got, err := h.native.PublishChangeVersion(t.Context(), item, change.ChangeID, overlap)
+					if err != nil {
+						t.Fatalf("PublishChangeVersion() error = %v", err)
+					}
+					if len(got.Artifacts) != len(wantEvidence) {
+						t.Fatalf("overlapping artifact duplicated or dropped entries: %+v", got.Artifacts)
+					}
+					idx := slices.IndexFunc(got.Artifacts, func(a tracker.ChangeArtifact) bool { return a.URI == "attachment:"+deletedEvidence.ID })
+					if idx < 0 {
+						t.Fatalf("deleted attachment artifact missing: %+v", got.Artifacts)
+					}
+					if got.Artifacts[idx].SHA256 != deletedEvidence.SHA256 || got.Artifacts[idx].Availability != "missing" {
+						t.Fatalf("caller metadata overrode Hub attachment record: %+v", got.Artifacts[idx])
+					}
+					version = got
+				})
 				otherIssue := h.createInProgress(t, "Evidence belongs to another work item")
 				other := seedEvidence("att_3123456789abcdef0123456789abcdef", otherIssue.ID, "", nil)
 				for _, refusal := range []struct {
