@@ -11,9 +11,12 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
 func retentionBackend(t *testing.T) *LocalGit {
@@ -1820,6 +1823,8 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 					t.Fatal(err)
 				}
 				keep := tc.replace(t, backend, info)
+				legacyScratchFile := filepath.Join(info.Path, filepath.FromSlash(workerScratchRelativePath), "idle.tmp")
+				retentionFixture(t, legacyScratchFile, now.Add(-2*time.Hour))
 
 				restarted, err := NewLocalGit(LocalGitOptions{
 					Root:       backend.root,
@@ -1836,16 +1841,22 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 					Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
 						return map[string]time.Time{issue.ID: now.Add(-2 * time.Hour)}, nil
 					},
+					ScratchState: func(context.Context, string) (bool, bool, error) {
+						return false, true, nil
+					},
 				}
 				totals, err := restarted.SweepRetention(t.Context(), request)
 				if err == nil {
 					t.Fatalf("expected ownership mismatch error, got nil (totals=%+v)", totals)
 				}
-				if totals.Workspaces.Count != 0 || totals.Ownership.Count != 0 {
+				if totals.Workspaces.Count != 0 || totals.Attempts.Count != 0 || totals.Ownership.Count != 0 {
 					t.Fatalf("unexpected removals on ownership mismatch: %+v", totals)
 				}
 				if _, err := os.Stat(keep); err != nil {
 					t.Fatalf("replacement content at owned path was removed: %v", err)
+				}
+				if _, err := os.Stat(legacyScratchFile); err != nil {
+					t.Fatalf("replacement legacy scratch file was removed before ownership verification: %v", err)
 				}
 			})
 		}
@@ -2286,7 +2297,9 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		for _, tc := range []struct {
 			name         string
 			attachOrigin bool
+			skipWindows  bool
 			mutate       func(t *testing.T, backend *LocalGit, info Info) string
+			verifyAfter  func(t *testing.T, backend *LocalGit, info Info, record cleanupOwnershipRecord)
 		}{
 			{
 				name:         "untracked unpublished file",
@@ -2303,6 +2316,62 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				mutate: func(t *testing.T, _ *LocalGit, info Info) string {
 					keep := filepath.Join(info.Path, "README.md")
 					if err := os.WriteFile(keep, []byte("unpublished local edit\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return keep
+				},
+			},
+			{
+				name:         "staged-only edit with working tree restored",
+				attachOrigin: true,
+				mutate: func(t *testing.T, _ *LocalGit, info Info) string {
+					keep := filepath.Join(info.Path, "README.md")
+					original, err := os.ReadFile(keep)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(keep, []byte("staged only edit\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					runGit(t, info.Path, "add", "README.md")
+					if err := os.WriteFile(keep, original, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return keep
+				},
+				verifyAfter: func(t *testing.T, backend *LocalGit, _ Info, record cleanupOwnershipRecord) {
+					indexPath := filepath.Join(record.WorktreeGitDir, "index")
+					stageOut, err := gitexec.WithEnv(t.Context(), backend.sourceRoot, []string{"GIT_INDEX_FILE=" + indexPath}, "ls-files", "--stage", "README.md")
+					if err != nil {
+						t.Fatalf("inspect preserved worktree index: %v", err)
+					}
+					fields := strings.Fields(stageOut)
+					if len(fields) < 2 {
+						t.Fatalf("unexpected ls-files --stage output: %q", stageOut)
+					}
+					got := runGit(t, backend.sourceRoot, "cat-file", "blob", fields[1])
+					if got != "staged only edit\n" {
+						t.Fatalf("staged README.md content = %q, want %q", got, "staged only edit\n")
+					}
+				},
+			},
+			{
+				name:         "deleted tracked file",
+				attachOrigin: true,
+				mutate: func(t *testing.T, _ *LocalGit, info Info) string {
+					if err := os.Remove(filepath.Join(info.Path, "README.md")); err != nil {
+						t.Fatal(err)
+					}
+					return info.Path
+				},
+			},
+			{
+				name:         "executable bit changed",
+				attachOrigin: true,
+				skipWindows:  true,
+				mutate: func(t *testing.T, _ *LocalGit, info Info) string {
+					keep := filepath.Join(info.Path, "README.md")
+					if err := os.Chmod(keep, 0o755); err != nil {
 						t.Fatal(err)
 					}
 					return keep
@@ -2329,6 +2398,9 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
+				if tc.skipWindows && runtime.GOOS == "windows" {
+					t.Skip("POSIX executable bit check is Unix-only")
+				}
 				backend := retentionBackend(t)
 				if tc.attachOrigin {
 					attachBareOrigin(t, backend.sourceRoot)
@@ -2373,7 +2445,100 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				if _, err := os.Stat(record.WorktreeGitDir); err != nil {
 					t.Fatalf("worktree registration was removed despite preserving checkout: %v", err)
 				}
+				if tc.verifyAfter != nil {
+					tc.verifyAfter(t, backend, info, record)
+				}
 			})
+		}
+	})
+
+	t.Run("preserves large-blob early mismatch without blocking independent job", func(t *testing.T) {
+		t.Parallel()
+		backend := retentionBackend(t)
+		const blobSize = 2 * 1024 * 1024
+		published := bytes.Repeat([]byte("A"), blobSize)
+		if err := os.WriteFile(filepath.Join(backend.sourceRoot, "large.bin"), published, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, backend.sourceRoot, "add", "large.bin")
+		runGit(t, backend.sourceRoot, "commit", "-m", "add large blob")
+		attachBareOrigin(t, backend.sourceRoot)
+		t.Cleanup(func() { _ = os.RemoveAll(workerScratchGroup(backend.root)) })
+
+		issue1 := Issue{ID: "wi_large_1", Identifier: "repo#1031"}
+		issue2 := Issue{ID: "wi_large_2", Identifier: "repo#1032"}
+		info1, err := backend.Create(t.Context(), issue1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info2, err := backend.Create(t.Context(), issue2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec1, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(info1.Path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec2, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(info2.Path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		scratch2, err := PrepareWorkerScratch(t.Context(), info2.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		retentionFixture(t, filepath.Join(scratch2, "job2.tmp"), now.Add(-2*time.Hour))
+
+		modified := append([]byte{'B'}, published[1:]...)
+		largePath := filepath.Join(info1.Path, "large.bin")
+		if err := os.WriteFile(largePath, modified, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		breakWorktreeAdminHead(t, rec1.WorktreeGitDir)
+
+		restarted, err := NewLocalGit(LocalGitOptions{
+			Root:       backend.root,
+			SourceRoot: backend.sourceRoot,
+			AutoBranch: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+
+		totals, err := restarted.SweepRetention(t.Context(), RetentionRequest{
+			Now: now,
+			Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+				return map[string]time.Time{
+					issue1.ID: now.Add(-2 * time.Hour),
+					issue2.ID: now.Add(-2 * time.Hour),
+				}, nil
+			},
+		})
+		if !errors.Is(err, ErrWorkspacePreserved) {
+			t.Fatalf("expected ErrWorkspacePreserved for large-blob mismatch, got %v (totals=%+v)", err, totals)
+		}
+		got, readErr := os.ReadFile(largePath)
+		if readErr != nil {
+			t.Fatalf("modified large blob was not preserved: %v", readErr)
+		}
+		if len(got) != blobSize || got[0] != 'B' {
+			t.Fatalf("preserved large blob was altered: len=%d first=%q", len(got), got[:1])
+		}
+		if _, err := os.Stat(rec1.WorktreeGitDir); err != nil {
+			t.Fatalf("job 1 worktree registration was removed despite large-blob mismatch: %v", err)
+		}
+		if _, err := os.Stat(info2.Path); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("independent job 2 checkout was not retired: %v", err)
+		}
+		if _, err := os.Stat(WorkerScratchRoot(info2.Path)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("independent job 2 scratch was not retired: %v", err)
+		}
+		if _, err := os.Stat(rec2.WorktreeGitDir); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("independent job 2 registration was not retired: %v", err)
+		}
+		if totals.Workspaces.Count != 1 || totals.Attempts.Count != 1 || totals.Ownership.Count != 1 {
+			t.Fatalf("unexpected totals after large-blob mismatch and job 2 retirement: %+v", totals)
 		}
 	})
 
