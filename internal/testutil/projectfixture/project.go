@@ -1,15 +1,39 @@
 package projectfixture
 
 import (
+	"context"
 	"fmt"
 
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/hostpressure"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehubscheduling"
 )
+
+func StubHostPressure(
+	base func(orchestrator.Config, orchestrator.Dependencies) (*orchestrator.Orchestrator, error),
+) func(orchestrator.Config, orchestrator.Dependencies) (*orchestrator.Orchestrator, error) {
+	if base == nil {
+		base = orchestrator.New
+	}
+	return func(cfg orchestrator.Config, deps orchestrator.Dependencies) (*orchestrator.Orchestrator, error) {
+		noPressure := func(context.Context) (hostpressure.Sample, error) { return hostpressure.Sample{}, nil }
+		if deps.ReadMemoryPressure == nil {
+			deps.ReadMemoryPressure = noPressure
+		}
+		if deps.ReadIOPressure == nil {
+			deps.ReadIOPressure = noPressure
+		}
+		if deps.ReadCPUPressure == nil {
+			deps.ReadCPUPressure = noPressure
+		}
+		return base(cfg, deps)
+	}
+}
 
 func New(cfg project.Config, deps project.Dependencies) (*project.Project, error) {
 	if cfg.Workflow.Config.Tracker.Kind == "" {
@@ -47,6 +71,7 @@ func New(cfg project.Config, deps project.Dependencies) (*project.Project, error
 			return fakehub.New(fakehub.Config{Issues: cfg.Tracker.Issues}), nil
 		}
 	}
+	deps.OrchestratorFactory = StubHostPressure(deps.OrchestratorFactory)
 	return project.New(cfg, deps)
 }
 
