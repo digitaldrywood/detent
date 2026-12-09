@@ -624,7 +624,7 @@ func cleanupManagedRunnerSetupWorktree(ctx context.Context, repoDir, worktreeDir
 
 func removeRunnerSetupWorktreeLocked(ctx context.Context, repoDir, worktreeDir, gitCommonDir, worktreeAdminDir string, logger *slog.Logger) {
 	if worktreeAdminDir == "" {
-		worktreeAdminDir = runnerSetupFindWorktreeAdminDir(ctx, worktreeDir, gitCommonDir)
+		worktreeAdminDir = runnerSetupFindWorktreeAdminDir(ctx, worktreeDir, gitCommonDir, logger)
 	}
 	if !runnerSetupPathExists(worktreeDir) && worktreeAdminDir == "" {
 		return
@@ -645,7 +645,7 @@ func removeRunnerSetupWorktreeLocked(ctx context.Context, repoDir, worktreeDir, 
 	}
 }
 
-func runnerSetupFindWorktreeAdminDir(ctx context.Context, worktreeDir, gitCommonDir string) string {
+func runnerSetupFindWorktreeAdminDir(ctx context.Context, worktreeDir, gitCommonDir string, logger *slog.Logger) string {
 	if adminDir := runnerSetupWorktreeAdminDir(ctx, worktreeDir, gitCommonDir); adminDir != "" {
 		return adminDir
 	}
@@ -661,7 +661,11 @@ func runnerSetupFindWorktreeAdminDir(ctx context.Context, worktreeDir, gitCommon
 	if err != nil {
 		return ""
 	}
-	defer func() { _ = root.Close() }()
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil && logger != nil {
+			logger.Warn("close runner project setup worktrees root failed", "error", closeErr)
+		}
+	}()
 	entries, err := os.ReadDir(worktreesRoot)
 	if err != nil {
 		return ""
