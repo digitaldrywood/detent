@@ -28,7 +28,8 @@ JOIN runner_identities r ON r.organization_id=p.organization_id AND r.runner_id=
 JOIN api_tokens t ON t.organization_id=r.organization_id AND t.id=r.token_id AND t.scope='worker' AND t.key_kind='service' AND t.revoked_at IS NULL AND t.created_at<=$3 AND (t.expires_at IS NULL OR t.expires_at>$3)
 LEFT JOIN provider_capacity_declarations d ON d.organization_id=p.organization_id AND d.backend=p.backend AND d.provider=p.provider
 WHERE p.organization_id=$1 AND p.provider=$2
-AND (($5<>'' AND COALESCE(NULLIF(d.shared_account_alias,''),p.shared_account_alias)=$5) OR ($5='' AND p.runner_id=$4 AND COALESCE(NULLIF(d.account_alias,''),p.account_alias)=$6))`, tx.Organization, key.Provider, now, key.RunnerID, key.SharedAccountAlias, key.AccountAlias, key.Backend).Scan(&result.SelectedReport, &result.MaxConcurrent, &result.State)
+AND COALESCE(NULLIF(d.shared_account_alias,''),p.shared_account_alias)=$5
+AND ($5<>'' OR (p.runner_id=$4 AND COALESCE(NULLIF(d.account_alias,''),p.account_alias)=$6))`, tx.Organization, key.Provider, now, key.RunnerID, key.SharedAccountAlias, key.AccountAlias, key.Backend).Scan(&result.SelectedReport, &result.MaxConcurrent, &result.State)
 	return result, pgcore.MapError(ctx, err)
 }
 

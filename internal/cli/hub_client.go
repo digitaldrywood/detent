@@ -48,6 +48,7 @@ type hubSchedulingOptions struct {
 	problems                  func() []runnerauth.Problem
 	isolationReport           func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem)
 	providerRefresh           func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time)
+	now                       func() time.Time
 }
 
 func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version string, options ...hubSchedulingOptions) (orchestrator.SchedulingSource, error) {
@@ -258,6 +259,7 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 		},
 		HeartbeatInterval: min(clientConfig.HeartbeatInterval(), providercapacity.MaxAge/2),
 		LeaseTTL:          clientConfig.LeaseTTL(),
+		Now:               setupOptions.now,
 	})
 	if err != nil {
 		return nil, err
