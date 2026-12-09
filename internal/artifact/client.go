@@ -22,16 +22,22 @@ func (c *Client) request(ctx context.Context, method, path string, input, output
 	if err != nil {
 		return ErrAuthorization
 	}
-	body, err := json.Marshal(input)
-	if err != nil {
-		return ErrInvalid
+	var bodyReader io.Reader
+	if input != nil {
+		body, err := json.Marshal(input)
+		if err != nil {
+			return ErrInvalid
+		}
+		bodyReader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.Origin+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, c.Origin+path, bodyReader)
 	if err != nil {
 		return ErrInvalid
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
+	if input != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -63,6 +69,15 @@ func (c *Client) Reserve(ctx context.Context, r Reservation) (Upload, error) {
 	var u Upload
 	err := c.request(ctx, http.MethodPost, "/v1/uploads", r, &u)
 	return u, err
+}
+
+func (c *Client) Objects(ctx context.Context, id string) ([]Object, error) {
+	var objects []Object
+	if !ValidID(id, "artifact") {
+		return nil, ErrInvalid
+	}
+	err := c.request(ctx, http.MethodGet, "/v1/uploads/"+id+"/objects", nil, &objects)
+	return objects, err
 }
 
 func (c *Client) Append(ctx context.Context, id string, p Part) (Object, error) {
