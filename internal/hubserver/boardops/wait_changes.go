@@ -236,11 +236,11 @@ func (s *Service) DeliverBoardWaiter(ctx context.Context, scope hubscope.NativeS
 	if err != nil {
 		return seq, grant, false, false, err
 	}
-	w.Advance(out.sequence, out.grantVersion)
 	if out.result.ResyncRequired || out.hasChanges {
 		w.Deliver(WaitOutcome{Result: out.result})
 		return out.sequence, out.grantVersion, true, false, nil
 	}
+	w.Advance(out.sequence, out.grantVersion)
 	return out.sequence, out.grantVersion, false, out.more, nil
 }
 
@@ -377,20 +377,20 @@ func (s *Service) checkWaitForChanges(
 					continue
 				}
 
-				itemRow, cached := items[itemID]
-				if !cached && !missing[itemID] {
-					loaded, loadErr := r.WorkItem(ctx, scope.Project, itemID)
-					if errors.Is(loadErr, corestore.ErrNotFound) {
-						missing[itemID] = true
-					} else if loadErr != nil {
-						return loadErr
-					} else {
-						items[itemID] = loaded
-						itemRow = loaded
-						cached = true
-					}
-				}
 				if scope.Credential.HostedRole == "reporter" {
+					itemRow, cached := items[itemID]
+					if !cached && !missing[itemID] {
+						loaded, loadErr := r.WorkItem(ctx, scope.Project, itemID)
+						if errors.Is(loadErr, corestore.ErrNotFound) {
+							missing[itemID] = true
+						} else if loadErr != nil {
+							return loadErr
+						} else {
+							items[itemID] = loaded
+							itemRow = loaded
+							cached = true
+						}
+					}
 					if cached && !scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(itemRow.ActorPrincipalID)}) {
 						continue
 					}
@@ -415,8 +415,9 @@ func (s *Service) checkWaitForChanges(
 					Status:         row.Status,
 					EntityRevision: row.EntityRevision,
 				}
-				if cached {
-					change.State = hubapi.StringValue(itemRow.WorkflowStateName)
+				if row.Topic == "work_item" && row.Status != "" {
+					change.State = row.Status
+					change.Status = ""
 				}
 				if row.EntityID != "" && row.EntityID != string(itemID) {
 					change.EntityID = row.EntityID
@@ -453,7 +454,7 @@ func (s *Service) checkWaitForChanges(
 		Changes:        changes,
 		ResyncRequired: resyncRequired,
 		ResyncReason:   resyncReason,
-		HasMore:        !resyncRequired && out.hasChanges && since < head.Sequence,
+		HasMore:        !resyncRequired && since < head.Sequence,
 	}
 	return out, nil
 }

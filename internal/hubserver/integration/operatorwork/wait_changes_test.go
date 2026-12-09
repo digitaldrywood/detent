@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/internal/hubdeps"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
@@ -97,7 +98,7 @@ func seedWaitWorkItem(t *testing.T, h *hubfixture.Hosted, id tracker.NativeWorkI
 	now := h.Now().UTC()
 	state := "Todo"
 	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
-		_, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{
+		created, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{
 			OrganizationID:    h.Primary,
 			ProjectID:         h.Project,
 			NativeID:          id,
@@ -109,6 +110,34 @@ func seedWaitWorkItem(t *testing.T, h *hubfixture.Hosted, id tracker.NativeWorkI
 			UpdatedAt:         now,
 			LastActivityAt:    now,
 		})
+		if err != nil {
+			return err
+		}
+		itemRaw, err := json.Marshal(tracker.NativeIssue{
+			NativeReference: tracker.NativeReference{
+				OrganizationID: h.Primary,
+				ProjectID:      h.Project,
+				WorkItemID:     created.NativeID,
+				Number:         int(created.Number),
+				Revision:       tracker.Revision(created.Revision),
+			},
+			Title: created.Title,
+			State: state,
+		})
+		if err != nil {
+			return err
+		}
+		version, err := eventstore.NewContent(h.Config.RunDetails).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{
+			OrganizationID: h.Primary,
+			ProjectID:      h.Project,
+			WorkItemID:     created.NativeID,
+			RecordID:       string(created.NativeID),
+			Revision:       created.Revision,
+		}, itemRaw)
+		if err != nil {
+			return err
+		}
+		_, err = w.CreateCollaborationVersion(t.Context(), version)
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -124,7 +153,35 @@ func updateWaitWorkItemState(t *testing.T, h *hubfixture.Hosted, id tracker.Nati
 		}
 		row.WorkflowStateName = new(state)
 		row.UpdatedAt = h.Now().UTC()
-		_, err = w.UpdateWorkItem(t.Context(), row)
+		updated, err := w.UpdateWorkItem(t.Context(), row)
+		if err != nil {
+			return err
+		}
+		itemRaw, err := json.Marshal(tracker.NativeIssue{
+			NativeReference: tracker.NativeReference{
+				OrganizationID: h.Primary,
+				ProjectID:      h.Project,
+				WorkItemID:     updated.NativeID,
+				Number:         int(updated.Number),
+				Revision:       tracker.Revision(updated.Revision),
+			},
+			Title: updated.Title,
+			State: state,
+		})
+		if err != nil {
+			return err
+		}
+		version, err := eventstore.NewContent(h.Config.RunDetails).PrepareCollaborationVersion(t.Context(), eventstore.CollaborationVersion{
+			OrganizationID: h.Primary,
+			ProjectID:      h.Project,
+			WorkItemID:     updated.NativeID,
+			RecordID:       string(updated.NativeID),
+			Revision:       updated.Revision,
+		}, itemRaw)
+		if err != nil {
+			return err
+		}
+		_, err = w.CreateCollaborationVersion(t.Context(), version)
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -160,7 +217,7 @@ func TestWaitForChangesSelectionAndRegistrationRace(t *testing.T) {
 		t.Fatalf("tools/list missing wait_for_changes: %s", string(listReply.Result))
 	}
 
-	// Establish initial cursor with timeout_seconds=0.
+	// 1. Cursor-first bootstrap through actual MCP entry points: establish cursor, read work_item snapshot, mutate, then wait from cursor.
 	zero := 0
 	initial := decodeWaitMCPResult(t, mcp("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
 		ProjectID:      string(h.Project),
@@ -169,6 +226,17 @@ func TestWaitForChangesSelectionAndRegistrationRace(t *testing.T) {
 	}))
 	if initial.Cursor == "" || len(initial.Changes) != 0 || initial.TimedOut || initial.ResyncRequired {
 		t.Fatalf("unexpected initial result: %+v", initial)
+	}
+	itemRaw := hubfixture.MCPData(t, mcp("tools/call", operatortool.WorkItem, map[string]any{
+		"project_id": string(h.Project),
+		"reference":  "wi_one",
+	}), false)
+	var itemSnap operatortool.WorkReadResult[operatortool.NativeItem]
+	if err := json.Unmarshal(itemRaw, &itemSnap); err != nil {
+		t.Fatalf("unmarshal work_item result: %v (raw=%s)", err, string(itemRaw))
+	}
+	if itemSnap.Data.ChangeSequence != initial.Sequence || itemSnap.Data.State != "Todo" {
+		t.Fatalf("work_item bootstrap = %+v, want change_sequence=%d state=Todo", itemSnap.Data, initial.Sequence)
 	}
 
 	// Start blocking wait on [wi_one, wi_two].
@@ -210,17 +278,41 @@ func TestWaitForChangesSelectionAndRegistrationRace(t *testing.T) {
 		t.Fatalf("unexpected first change: %+v", changed.Changes[0])
 	}
 
-	// Change during registration: mutate wi_one after changed.Sequence, then call with after_sequence.
-	afterSeq := changed.Sequence
+	// 2. work_item change_sequence bootstrap + two successive moves of wi_one (Todo -> Done -> Todo) before reconnect.
+	beforeMovesRaw := hubfixture.MCPData(t, mcp("tools/call", operatortool.WorkItem, map[string]any{
+		"project_id": string(h.Project),
+		"reference":  "wi_one",
+	}), false)
+	var beforeMoves operatortool.WorkReadResult[operatortool.NativeItem]
+	if err := json.Unmarshal(beforeMovesRaw, &beforeMoves); err != nil {
+		t.Fatalf("unmarshal work_item before moves: %v", err)
+	}
+	if beforeMoves.Data.ChangeSequence < changed.Sequence {
+		t.Fatalf("work_item change_sequence = %d, want >= %d", beforeMoves.Data.ChangeSequence, changed.Sequence)
+	}
 	updateWaitWorkItemState(t, h, "wi_one", "Done")
-	raced := decodeWaitMCPResult(t, mcp("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+	updateWaitWorkItemState(t, h, "wi_one", "Todo")
+	replayed := decodeWaitMCPResult(t, mcp("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
 		ProjectID:      string(h.Project),
 		WorkItemIDs:    []string{"wi_one", "wi_two"},
-		AfterSequence:  &afterSeq,
+		AfterSequence:  &beforeMoves.Data.ChangeSequence,
 		TimeoutSeconds: &waitSec,
 	}))
-	if len(raced.Changes) == 0 || raced.Changes[0].WorkItemID != "wi_one" || raced.Changes[0].State != "Done" {
-		t.Fatalf("change during registration was missed: %+v", raced)
+	var states []string
+	var revisions []int64
+	for _, ch := range replayed.Changes {
+		if ch.WorkItemID == "wi_one" && ch.Topic == "work_item" {
+			states = append(states, ch.State)
+			if ch.EntityRevision != nil {
+				revisions = append(revisions, *ch.EntityRevision)
+			}
+		}
+	}
+	if len(states) != 2 || states[0] != "Done" || states[1] != "Todo" {
+		t.Fatalf("two successive moves replayed states = %v (changes=%+v), want [Done, Todo]", states, replayed.Changes)
+	}
+	if len(revisions) != 2 || revisions[0] >= revisions[1] {
+		t.Fatalf("two successive moves revisions = %v, want strictly increasing", revisions)
 	}
 }
 
