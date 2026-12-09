@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/agentidentity"
+	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/telemetry"
@@ -611,14 +612,19 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 			t.Fatalf("after active turn snapshot = %+v", snap)
 		}
 
-		// Older poll result arriving later must not overwrite the newer active turn.
+		// Older poll result arriving later (even with a status-level ResetAt hint after the active turn)
+		// must not overwrite the newer active turn's availability, window reset, or top-level reset.
 		stalePollAt := base.Add(5 * time.Minute)
+		staleResetHint := newer.Add(time.Hour)
 		if err := usage.PollProvider(t.Context(), cfg, capacityReadBackend{
 			account: "agy-late",
 			read: func(context.Context) (CapacityObservation, error) {
 				return CapacityObservation{
 					Billing: "subscription",
-					Status:  CapacityStatus{Available: true},
+					Status: CapacityStatus{
+						Available: true,
+						Details:   backendcapacity.Details{ResetAt: &staleResetHint},
+					},
 					RateLimits: &telemetry.RateLimits{
 						Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &p40, ObservedAt: &stalePollAt},
 					},
@@ -628,7 +634,7 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 			t.Fatal(err)
 		}
 		snap = usage.Snapshot(cfg.ID)
-		if snap.Availability != "exhausted" || !snap.ResetAt.Equal(exhaustedReset) || len(snap.Windows) != 1 || *snap.Windows[0].PercentUsed != 100 {
+		if snap.Availability != "exhausted" || !snap.ResetAt.Equal(exhaustedReset) || len(snap.Windows) != 1 || *snap.Windows[0].PercentUsed != 100 || !snap.Windows[0].ResetAt.Equal(exhaustedReset) {
 			t.Fatalf("older poll overwrote active turn: %+v", snap)
 		}
 	})
@@ -951,7 +957,7 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 			t.Fatalf("windows after stale cross-account capacity poll = %+v, want 100%% preserved", snap.Windows)
 		}
 
-		if err := usage.PollProvider(t.Context(), config.AgentBackend{ID: "codex", Kind: config.AgentBackendClaudeCode}, accountOnlyBackend{
+		if err := usage.PollProvider(t.Context(), cfg, accountOnlyBackend{
 			info: func(context.Context, AgentProcessRequest) (AgentAccountInfo, error) {
 				return AgentAccountInfo{AccountKnown: true, AccountLabel: "a@example.com", Billing: "api_key"}, nil
 			},

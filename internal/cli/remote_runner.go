@@ -73,7 +73,9 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 			return workspacesession.Capabilities{}
 		}
 	}
-	loadProviderWorkflow := func(loadCtx context.Context, selected globalconfig.Project) (workflowconfig.Workflow, error) {
+	var discoveredWorkflowsMu sync.Mutex
+	discoveredWorkflows := make(map[string]workflowconfig.Workflow)
+	loadHeartbeatProviderWorkflow := func(loadCtx context.Context, selected globalconfig.Project) (workflowconfig.Workflow, error) {
 		workflow, err := project.LoadWorkflowContext(loadCtx, selected)
 		if !errors.Is(err, workflowconfig.ErrNoProjectDefinition) {
 			return workflow, err
@@ -83,7 +85,27 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 				return loaded.Workflow(), nil
 			}
 		}
-		return project.LoadWorkflowForScheduling(loadCtx, selected, scheduling)
+		discoveredWorkflowsMu.Lock()
+		cached, ok := discoveredWorkflows[selected.ID]
+		discoveredWorkflowsMu.Unlock()
+		if ok {
+			return cached, nil
+		}
+		return workflowconfig.Workflow{}, err
+	}
+	loadPollerProviderWorkflow := func(loadCtx context.Context, selected globalconfig.Project) (workflowconfig.Workflow, error) {
+		workflow, err := loadHeartbeatProviderWorkflow(loadCtx, selected)
+		if !errors.Is(err, workflowconfig.ErrNoProjectDefinition) {
+			return workflow, err
+		}
+		workflow, err = project.LoadWorkflowForScheduling(loadCtx, selected, scheduling)
+		if err != nil {
+			return workflowconfig.Workflow{}, err
+		}
+		discoveredWorkflowsMu.Lock()
+		discoveredWorkflows[selected.ID] = workflow
+		discoveredWorkflowsMu.Unlock()
+		return workflow, nil
 	}
 	scheduling, err = newScheduling(ctx, cfg.Global, cfg.Version, hubSchedulingOptions{
 		hubProcessReceipts:    true,
@@ -96,7 +118,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		logger:          logger,
 		applyProjects:   selected.ApplyProjects,
 		runtimeConfig:   selected.Current,
-		projectWorkflow: loadProviderWorkflow,
+		projectWorkflow: loadHeartbeatProviderWorkflow,
 		releasedStopped: func(ctx context.Context, item tracker.NativeWorkItemID, attempt tracker.NativeAttempt) (bool, error) {
 			return remoteReleasedStopped(ctx, item, attempt)
 		},
@@ -280,7 +302,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 				runProviderUsagePoller(runCtx, providerUsagePoller{
 					configuration: selected.Current,
 					usage:         usage,
-					loadWorkflow:  loadProviderWorkflow,
+					loadWorkflow:  loadPollerProviderWorkflow,
 					buildBackend:  cfg.providerPollBackend,
 					logger:        logger,
 				})

@@ -21,25 +21,35 @@ import (
 const (
 	ProviderAvailabilityMaxAge = 2 * time.Hour
 	maxModelCatalogEntries     = 64
+	maxProviderUsageEntries    = 64
 )
 
 var ErrInvalidModelCatalog = errors.New("provider model catalog invalid")
 
 type ProviderUsage struct {
-	mu                sync.Mutex
-	windows           map[string][]providercapacity.UsageWindow
-	windowExhausted   map[string]map[string]bool
-	availability      map[string]providerAvailabilityState
-	modelCatalogs     map[modelCatalogKey]providerModelCatalog
-	modelCatalogSeq   uint64
-	billing           map[string]string
-	accountLabels     map[string]string
-	accountIDs        map[string]string
-	accountObserved   map[string]bool
-	accountObservedAt map[string]time.Time
-	capacityMu        sync.Mutex
-	capacity          map[capacityReadKey]*capacityRead
-	capacityAccounts  map[capacityReadKey]capacityReadKey
+	mu               sync.Mutex
+	entries          map[providerUsageKey]*providerUsageEntry
+	modelCatalogs    map[modelCatalogKey]providerModelCatalog
+	modelCatalogSeq  uint64
+	capacityMu       sync.Mutex
+	capacity         map[capacityReadKey]*capacityRead
+	capacityAccounts map[capacityReadKey]capacityReadKey
+}
+
+type providerUsageKey struct {
+	backend  string
+	identity string
+}
+
+type providerUsageEntry struct {
+	windows           []providercapacity.UsageWindow
+	windowExhausted   map[string]bool
+	availability      providerAvailabilityState
+	billing           string
+	accountLabel      string
+	accountID         string
+	accountObserved   bool
+	accountObservedAt time.Time
 }
 
 type providerAvailabilityState struct {
@@ -82,7 +92,7 @@ type capacityRead struct {
 	at          time.Time
 	observation CapacityObservation
 	err         error
-	waiters     []string
+	waiters     []providerUsageKey
 }
 
 func (u *ProviderUsage) RefreshCapacity(ctx context.Context, cfg config.AgentBackend, backend AgentBackend, now time.Time) (CapacityObservation, error) {
@@ -93,6 +103,7 @@ func (u *ProviderUsage) RefreshCapacity(ctx context.Context, cfg config.AgentBac
 	if !ok {
 		return CapacityObservation{}, ErrCapacityReadUnsupported
 	}
+	identity := config.ProviderIdentity(cfg)
 	provider := configuredCapacityScope(agentselect.RouteSelection{BackendID: cfg.ID}, cfg, agentidentity.Identity{}).Provider
 	if cfg.Kind == config.AgentBackendCodex && provider != "" && provider != "openai" {
 		return CapacityObservation{}, ErrCapacityReadUnsupported
@@ -102,7 +113,7 @@ func (u *ProviderUsage) RefreshCapacity(ctx context.Context, cfg config.AgentBac
 	account := strings.TrimSpace(reader.CapacityAccount())
 	if u == nil || account == "" {
 		observation, err := reader.ReadCapacity(ctx)
-		u.observeCapacity(cfg.ID, observation, now, err)
+		u.observeCapacity(cfg.ID, identity, observation, now, err)
 		return observation, err
 	}
 	if provider == "" && cfg.Kind == config.AgentBackendCodex {
@@ -135,10 +146,10 @@ func (u *ProviderUsage) RefreshCapacity(ctx context.Context, cfg config.AgentBac
 			return CapacityObservation{}, ctx.Err()
 		case <-read.done:
 		}
-		u.observeCapacity(cfg.ID, read.observation, read.at, read.err)
+		u.observeCapacity(cfg.ID, identity, read.observation, read.at, read.err)
 		return read.observation, read.err
 	}
-	read = &capacityRead{done: make(chan struct{}), at: now, waiters: []string{cfg.ID}}
+	read = &capacityRead{done: make(chan struct{}), at: now, waiters: []providerUsageKey{{backend: cfg.ID, identity: identity}}}
 	if u.capacity == nil {
 		u.capacity = make(map[capacityReadKey]*capacityRead)
 	}
@@ -159,8 +170,8 @@ func (u *ProviderUsage) RefreshCapacity(ctx context.Context, cfg config.AgentBac
 	waiters := slices.Clone(read.waiters)
 	close(read.done)
 	u.capacityMu.Unlock()
-	for _, id := range waiters {
-		u.observeCapacity(id, read.observation, read.at, read.err)
+	for _, waiter := range waiters {
+		u.observeCapacity(waiter.backend, waiter.identity, read.observation, read.at, read.err)
 	}
 	return read.observation, read.err
 }
@@ -169,9 +180,9 @@ func (u *ProviderUsage) PollProvider(ctx context.Context, cfg config.AgentBacken
 	if u == nil || cfg.Disabled || backend == nil {
 		return nil
 	}
+	identity := config.ProviderIdentity(cfg)
 	var catalogErr error
 	if catalogProvider, ok := backend.(AgentModelCatalogProvider); ok {
-		identity := config.ProviderIdentity(cfg)
 		models, err := catalogProvider.ListModels(ctx, AgentProcessRequest{})
 		if err != nil {
 			u.ObserveModelCatalogError(cfg.ID, identity, err, now)
@@ -212,7 +223,7 @@ func (u *ProviderUsage) PollProvider(ctx context.Context, cfg config.AgentBacken
 	if err != nil {
 		return err
 	}
-	u.observeAccountAndBilling(cfg.ID, "", info.AccountLabel, info.AccountKnown, info.Authenticated, info.Billing, now)
+	u.observeAccountAndBilling(cfg.ID, identity, "", info.AccountLabel, info.AccountKnown, info.Authenticated, info.Billing, now)
 	return catalogErr
 }
 
@@ -422,55 +433,118 @@ func isAuthenticatedAccount(accountID, label, billing string) bool {
 	return normalized != "unknown"
 }
 
-func (u *ProviderUsage) latestObservedAtLocked(backend string) time.Time {
-	var latest time.Time
-	if avail, ok := u.availability[backend]; ok && avail.observedAt.After(latest) {
-		latest = avail.observedAt
+func (u *ProviderUsage) soleNamedIdentityLocked(backend string) (providerUsageKey, *providerUsageEntry, int) {
+	var soleKey providerUsageKey
+	var soleEntry *providerUsageEntry
+	count := 0
+	for k, e := range u.entries {
+		if k.backend != backend || k.identity == "" {
+			continue
+		}
+		count++
+		if count == 1 {
+			soleKey = k
+			soleEntry = e
+		}
 	}
-	for _, window := range u.windows[backend] {
+	return soleKey, soleEntry, count
+}
+
+func (u *ProviderUsage) resolveKeyLocked(backend, identity string) providerUsageKey {
+	if identity != "" {
+		target := providerUsageKey{backend: backend, identity: identity}
+		if _, exists := u.entries[target]; exists {
+			return target
+		}
+		_, _, namedCount := u.soleNamedIdentityLocked(backend)
+		if namedCount == 0 {
+			unscoped := providerUsageKey{backend: backend}
+			if existing, exists := u.entries[unscoped]; exists {
+				delete(u.entries, unscoped)
+				u.entries[target] = existing
+			}
+		}
+		return target
+	}
+	if soleKey, _, namedCount := u.soleNamedIdentityLocked(backend); namedCount == 1 {
+		return soleKey
+	}
+	return providerUsageKey{backend: backend}
+}
+
+func (u *ProviderUsage) entryLocked(key providerUsageKey, create bool) *providerUsageEntry {
+	if key.backend == "" {
+		return nil
+	}
+	if existing, ok := u.entries[key]; ok {
+		return existing
+	}
+	if !create {
+		return nil
+	}
+	if u.entries == nil {
+		u.entries = make(map[providerUsageKey]*providerUsageEntry)
+	}
+	if len(u.entries) >= maxProviderUsageEntries {
+		return nil
+	}
+	entry := &providerUsageEntry{}
+	u.entries[key] = entry
+	return entry
+}
+
+func (u *ProviderUsage) latestObservedAtLocked(key providerUsageKey) time.Time {
+	entry := u.entryLocked(key, false)
+	if entry == nil {
+		return time.Time{}
+	}
+	var latest time.Time
+	if entry.availability.observedAt.After(latest) {
+		latest = entry.availability.observedAt
+	}
+	for _, window := range entry.windows {
 		if window.ObservedAt.After(latest) {
 			latest = window.ObservedAt
 		}
 	}
-	if at, ok := u.accountObservedAt[backend]; ok && at.After(latest) {
-		latest = at
+	if entry.accountObservedAt.After(latest) {
+		latest = entry.accountObservedAt
 	}
 	return latest
 }
 
-func (u *ProviderUsage) recordAccountObservedAtLocked(backend string, at time.Time) {
-	if backend == "" || at.IsZero() {
+func (u *ProviderUsage) recordAccountObservedAtLocked(key providerUsageKey, at time.Time) {
+	if key.backend == "" || at.IsZero() {
+		return
+	}
+	entry := u.entryLocked(key, true)
+	if entry == nil {
 		return
 	}
 	at = at.UTC()
-	if u.accountObservedAt == nil {
-		u.accountObservedAt = make(map[string]time.Time)
-	}
-	if prev, exists := u.accountObservedAt[backend]; exists {
-		if at.After(prev) {
-			u.accountObservedAt[backend] = at
-		}
-		return
-	}
-	if len(u.accountObservedAt) < 32 {
-		u.accountObservedAt[backend] = at
+	if at.After(entry.accountObservedAt) {
+		entry.accountObservedAt = at
 	}
 }
 
-func (u *ProviderUsage) wouldSwitchAccountLocked(backend, accountID, label string) bool {
+func (u *ProviderUsage) wouldSwitchAccountLocked(key providerUsageKey, accountID, label string) bool {
 	accountID = strings.TrimSpace(accountID)
 	label = strings.TrimSpace(label)
 	if !providercapacity.ValidAccountLabel(label) {
 		label = ""
 	}
-	prevID := u.accountIDs[backend]
-	prevLabel := u.accountLabels[backend]
+	entry := u.entryLocked(key, false)
+	var prevID, prevLabel string
+	if entry != nil {
+		prevID = entry.accountID
+		prevLabel = entry.accountLabel
+	}
 	return (prevID != "" && accountID != "" && prevID != accountID) ||
 		(prevLabel != "" && label != prevLabel) ||
 		(accountID == "" && label == "")
 }
 
-func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObservation, observedAt time.Time, err error) {
+func (u *ProviderUsage) observeCapacity(backend, identity string, observation CapacityObservation, observedAt time.Time, err error) {
 	if u == nil || backend == "" {
 		return
 	}
@@ -486,32 +560,33 @@ func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObse
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	latest := u.latestObservedAtLocked(backend)
+	key := u.resolveKeyLocked(backend, identity)
+	latest := u.latestObservedAtLocked(key)
 	stale := !obsAt.IsZero() && !latest.IsZero() && obsAt.Before(latest)
 	hasAccount := observation.AccountKnown || observation.AccountID != "" || strings.TrimSpace(observation.AccountLabel) != ""
 	if stale {
-		if hasAccount && u.wouldSwitchAccountLocked(backend, observation.AccountID, observation.AccountLabel) {
+		if hasAccount && u.wouldSwitchAccountLocked(key, observation.AccountID, observation.AccountLabel) {
 			return
 		}
 	} else {
 		if hasAccount {
-			u.observeAccountLocked(backend, observation.AccountID, observation.AccountLabel)
-			u.recordAccountObservedAtLocked(backend, obsAt)
+			u.observeAccountLocked(key, observation.AccountID, observation.AccountLabel)
+			u.recordAccountObservedAtLocked(key, obsAt)
 		}
-		u.observeBillingLocked(backend, observation.Billing)
+		u.observeBillingLocked(key, observation.Billing)
 	}
 	if err == nil {
-		u.observeWindowsLocked(backend, observation.RateLimits)
-		availability, resetAt, at := u.availabilityFromCapacityLocked(backend, observation, observedAt)
+		u.observeWindowsLocked(key, observation.RateLimits)
+		availability, resetAt, at := u.availabilityFromCapacityLocked(key, observation, observedAt)
 		if availability != "" {
-			u.observeAvailabilityLocked(backend, availability, resetAt, at)
+			u.observeAvailabilityLocked(key, availability, resetAt, at)
 		}
 	} else if !stale && (observation.Authenticated || isAuthenticatedAccount(observation.AccountID, observation.AccountLabel, observation.Billing)) {
-		u.observeAvailabilityLocked(backend, "unknown", time.Time{}, obsAt)
+		u.observeAvailabilityLocked(key, "unknown", time.Time{}, obsAt)
 	}
 }
 
-func (u *ProviderUsage) observeAccountAndBilling(backend, accountID, label string, accountKnown, authenticated bool, billing string, observedAt time.Time) {
+func (u *ProviderUsage) observeAccountAndBilling(backend, identity, accountID, label string, accountKnown, authenticated bool, billing string, observedAt time.Time) {
 	if u == nil || backend == "" {
 		return
 	}
@@ -520,17 +595,18 @@ func (u *ProviderUsage) observeAccountAndBilling(backend, accountID, label strin
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	latest := u.latestObservedAtLocked(backend)
+	key := u.resolveKeyLocked(backend, identity)
+	latest := u.latestObservedAtLocked(key)
 	if !observedAt.IsZero() && !latest.IsZero() && observedAt.Before(latest) {
 		return
 	}
 	if accountKnown || accountID != "" || strings.TrimSpace(label) != "" {
-		u.observeAccountLocked(backend, accountID, label)
-		u.recordAccountObservedAtLocked(backend, observedAt)
+		u.observeAccountLocked(key, accountID, label)
+		u.recordAccountObservedAtLocked(key, observedAt)
 	}
-	u.observeBillingLocked(backend, billing)
+	u.observeBillingLocked(key, billing)
 	if authenticated || isAuthenticatedAccount(accountID, label, billing) {
-		u.observeAvailabilityLocked(backend, "unknown", time.Time{}, observedAt)
+		u.observeAvailabilityLocked(key, "unknown", time.Time{}, observedAt)
 	}
 }
 
@@ -540,20 +616,19 @@ func (u *ProviderUsage) Observe(backend string, limits *telemetry.RateLimits) {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.observeWindowsLocked(backend, limits)
-	if availability, resetAt, at := u.availabilityFromRateLimitsLocked(backend, limits); availability != "" {
-		u.observeAvailabilityLocked(backend, availability, resetAt, at)
+	key := u.resolveKeyLocked(backend, "")
+	u.observeWindowsLocked(key, limits)
+	if availability, resetAt, at := u.availabilityFromRateLimitsLocked(key, limits); availability != "" {
+		u.observeAvailabilityLocked(key, availability, resetAt, at)
 	}
 }
 
-func (u *ProviderUsage) observeWindowsLocked(backend string, limits *telemetry.RateLimits) {
-	if limits == nil || backend == "" {
+func (u *ProviderUsage) observeWindowsLocked(key providerUsageKey, limits *telemetry.RateLimits) {
+	if limits == nil || key.backend == "" {
 		return
 	}
-	if u.windows == nil {
-		u.windows = make(map[string][]providercapacity.UsageWindow)
-	}
-	if _, exists := u.windows[backend]; !exists && len(u.windows) >= 32 {
+	entry := u.entryLocked(key, true)
+	if entry == nil {
 		return
 	}
 	for _, bucket := range []*telemetry.RateLimitBucket{limits.Primary, limits.Secondary} {
@@ -568,7 +643,7 @@ func (u *ProviderUsage) observeWindowsLocked(backend string, limits *telemetry.R
 		if bucket.ResetAt != nil && bucket.ResetAt.After(window.ObservedAt) {
 			window.ResetAt = bucket.ResetAt.UTC()
 		}
-		windows := u.windows[backend]
+		windows := entry.windows
 		found := false
 		updated := false
 		for index, prior := range windows {
@@ -586,15 +661,12 @@ func (u *ProviderUsage) observeWindowsLocked(backend string, limits *telemetry.R
 			windows = append(windows, window)
 			updated = true
 		}
-		u.windows[backend] = windows
+		entry.windows = windows
 		if updated {
-			if u.windowExhausted == nil {
-				u.windowExhausted = make(map[string]map[string]bool)
+			if entry.windowExhausted == nil {
+				entry.windowExhausted = make(map[string]bool)
 			}
-			if u.windowExhausted[backend] == nil {
-				u.windowExhausted[backend] = make(map[string]bool)
-			}
-			u.windowExhausted[backend][window.Kind] = rateLimitBucketExhausted(bucket)
+			entry.windowExhausted[window.Kind] = rateLimitBucketExhausted(bucket)
 		}
 	}
 }
@@ -603,29 +675,61 @@ func (u *ProviderUsage) Windows(backend string) []providercapacity.UsageWindow {
 	return u.Snapshot(backend).Windows
 }
 
-func (u *ProviderUsage) Snapshot(backend string) ProviderUsageSnapshot {
-	if u == nil {
+func snapshotEntry(entry *providerUsageEntry) ProviderUsageSnapshot {
+	if entry == nil {
 		return ProviderUsageSnapshot{Billing: "unknown"}
 	}
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	windows := slices.Clone(u.windows[backend])
+	windows := slices.Clone(entry.windows)
 	for i, window := range windows {
 		if window.PercentUsed != nil {
 			percent := *window.PercentUsed
 			windows[i].PercentUsed = &percent
 		}
 	}
-	avail := u.availability[backend]
 	return ProviderUsageSnapshot{
-		Billing:          (providercapacity.Report{Billing: u.billing[backend]}).BillingBasis(),
-		AccountLabel:     u.accountLabels[backend],
-		AccountObserved:  u.accountObserved[backend],
-		Availability:     avail.availability,
-		ResetAt:          avail.resetAt,
-		StatusObservedAt: avail.observedAt,
+		Billing:          (providercapacity.Report{Billing: entry.billing}).BillingBasis(),
+		AccountLabel:     entry.accountLabel,
+		AccountObserved:  entry.accountObserved,
+		Availability:     entry.availability.availability,
+		ResetAt:          entry.availability.resetAt,
+		StatusObservedAt: entry.availability.observedAt,
 		Windows:          windows,
 	}
+}
+
+func (u *ProviderUsage) Snapshot(backend string) ProviderUsageSnapshot {
+	if u == nil || backend == "" {
+		return ProviderUsageSnapshot{Billing: "unknown"}
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if entry, ok := u.entries[providerUsageKey{backend: backend}]; ok {
+		return snapshotEntry(entry)
+	}
+	if _, soleEntry, namedCount := u.soleNamedIdentityLocked(backend); namedCount == 1 {
+		return snapshotEntry(soleEntry)
+	}
+	return ProviderUsageSnapshot{Billing: "unknown"}
+}
+
+func (u *ProviderUsage) SnapshotForIdentity(backend, identity string) ProviderUsageSnapshot {
+	if u == nil || backend == "" {
+		return ProviderUsageSnapshot{Billing: "unknown"}
+	}
+	if identity == "" {
+		return u.Snapshot(backend)
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if entry, ok := u.entries[providerUsageKey{backend: backend, identity: identity}]; ok {
+		return snapshotEntry(entry)
+	}
+	if _, _, namedCount := u.soleNamedIdentityLocked(backend); namedCount == 0 {
+		if entry, ok := u.entries[providerUsageKey{backend: backend}]; ok {
+			return snapshotEntry(entry)
+		}
+	}
+	return ProviderUsageSnapshot{Billing: "unknown"}
 }
 
 func (u *ProviderUsage) ObserveUpdate(backend string, update AgentUpdate) {
@@ -634,29 +738,27 @@ func (u *ProviderUsage) ObserveUpdate(backend string, update AgentUpdate) {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.observeWindowsLocked(backend, update.RateLimits)
-	if availability, resetAt, at := u.availabilityFromRateLimitsLocked(backend, update.RateLimits); availability != "" {
-		u.observeAvailabilityLocked(backend, availability, resetAt, at)
+	key := u.resolveKeyLocked(backend, "")
+	u.observeWindowsLocked(key, update.RateLimits)
+	if availability, resetAt, at := u.availabilityFromRateLimitsLocked(key, update.RateLimits); availability != "" {
+		u.observeAvailabilityLocked(key, availability, resetAt, at)
 	}
-	u.observeBillingLocked(backend, update.Billing)
+	u.observeBillingLocked(key, update.Billing)
 }
 
-func (u *ProviderUsage) observeAvailabilityLocked(backend, availability string, resetAt, observedAt time.Time) {
-	if backend == "" || availability == "" || observedAt.IsZero() {
+func (u *ProviderUsage) observeAvailabilityLocked(key providerUsageKey, availability string, resetAt, observedAt time.Time) {
+	if key.backend == "" || availability == "" || observedAt.IsZero() {
 		return
 	}
 	if availability != "available" && availability != "exhausted" && availability != "unknown" {
 		return
 	}
-	if u.availability == nil {
-		u.availability = make(map[string]providerAvailabilityState)
-	}
-	prior, exists := u.availability[backend]
-	if !exists && len(u.availability) >= 32 {
+	entry := u.entryLocked(key, true)
+	if entry == nil {
 		return
 	}
 	observedAt = observedAt.UTC()
-	if exists && prior.observedAt.After(observedAt) {
+	if entry.availability.availability != "" && entry.availability.observedAt.After(observedAt) {
 		return
 	}
 	if !resetAt.IsZero() {
@@ -665,16 +767,16 @@ func (u *ProviderUsage) observeAvailabilityLocked(backend, availability string, 
 			resetAt = time.Time{}
 		}
 	}
-	u.availability[backend] = providerAvailabilityState{
+	entry.availability = providerAvailabilityState{
 		availability: availability,
 		resetAt:      resetAt,
 		observedAt:   observedAt,
 	}
 }
 
-func (u *ProviderUsage) availabilityFromCapacityLocked(backend string, observation CapacityObservation, observedAt time.Time) (string, time.Time, time.Time) {
+func (u *ProviderUsage) availabilityFromCapacityLocked(key providerUsageKey, observation CapacityObservation, observedAt time.Time) (string, time.Time, time.Time) {
 	_, _, incomingAt := availabilityFromRateLimits(observation.RateLimits)
-	limitAvail, limitReset, limitObserved := u.availabilityFromRateLimitsLocked(backend, observation.RateLimits)
+	limitAvail, limitReset, limitObserved := u.availabilityFromRateLimitsLocked(key, observation.RateLimits)
 	at := limitObserved
 	if at.IsZero() && !observedAt.IsZero() {
 		at = observedAt.UTC()
@@ -698,22 +800,34 @@ func (u *ProviderUsage) availabilityFromCapacityLocked(backend string, observati
 		}
 		availability = "unknown"
 	}
-	resetAt := limitReset
-	if observation.Status.Details.ResetAt != nil && observation.Status.Details.ResetAt.After(at) {
-		resetAt = observation.Status.Details.ResetAt.UTC()
+	hintAt := incomingAt
+	if hintAt.IsZero() && !observedAt.IsZero() {
+		hintAt = observedAt.UTC()
 	}
-	if availability != "exhausted" && observation.Status.Details.ResetAt == nil {
+	resetAt := limitReset
+	appliedHint := false
+	if observation.Status.Details.ResetAt != nil && !hintAt.Before(at) && observation.Status.Details.ResetAt.After(at) {
+		resetAt = observation.Status.Details.ResetAt.UTC()
+		appliedHint = true
+	}
+	if availability != "exhausted" && !appliedHint {
 		resetAt = time.Time{}
 	}
 	return availability, resetAt, at
 }
 
-func (u *ProviderUsage) availabilityFromRateLimitsLocked(backend string, limits *telemetry.RateLimits) (string, time.Time, time.Time) {
+func (u *ProviderUsage) availabilityFromRateLimitsLocked(key providerUsageKey, limits *telemetry.RateLimits) (string, time.Time, time.Time) {
 	incomingAvail, incomingReset, incomingAt := availabilityFromRateLimits(limits)
 	if incomingAt.IsZero() {
 		return "", time.Time{}, time.Time{}
 	}
-	mergedAvail, mergedReset, mergedAt := availabilityFromWindows(u.windows[backend], u.windowExhausted[backend], incomingAt)
+	var windows []providercapacity.UsageWindow
+	var exhaustedByKind map[string]bool
+	if entry := u.entryLocked(key, false); entry != nil {
+		windows = entry.windows
+		exhaustedByKind = entry.windowExhausted
+	}
+	mergedAvail, mergedReset, mergedAt := availabilityFromWindows(windows, exhaustedByKind, incomingAt)
 	if incomingAvail == "exhausted" && mergedAvail != "exhausted" {
 		return incomingAvail, incomingReset, incomingAt
 	}
@@ -837,25 +951,27 @@ func availabilityFromRateLimits(limits *telemetry.RateLimits) (string, time.Time
 }
 
 func (u *ProviderUsage) ObserveBilling(backend, billing string) {
+	u.ObserveBillingForIdentity(backend, "", billing)
+}
+
+func (u *ProviderUsage) ObserveBillingForIdentity(backend, identity, billing string) {
 	if u == nil || backend == "" {
 		return
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.observeBillingLocked(backend, billing)
+	u.observeBillingLocked(u.resolveKeyLocked(backend, identity), billing)
 }
 
-func (u *ProviderUsage) observeBillingLocked(backend, billing string) {
-	if backend == "" || billing == "" || !providercapacity.ValidBilling(billing) {
+func (u *ProviderUsage) observeBillingLocked(key providerUsageKey, billing string) {
+	if key.backend == "" || billing == "" || !providercapacity.ValidBilling(billing) {
 		return
 	}
-	if u.billing == nil {
-		u.billing = make(map[string]string)
-	}
-	if _, exists := u.billing[backend]; !exists && len(u.billing) >= 32 {
+	entry := u.entryLocked(key, true)
+	if entry == nil {
 		return
 	}
-	u.billing[backend] = billing
+	entry.billing = billing
 }
 
 func (u *ProviderUsage) Billing(backend string) string {
@@ -863,56 +979,49 @@ func (u *ProviderUsage) Billing(backend string) string {
 }
 
 func (u *ProviderUsage) ObserveAccount(backend, accountID, label string) {
+	u.ObserveAccountForIdentity(backend, "", accountID, label)
+}
+
+func (u *ProviderUsage) ObserveAccountForIdentity(backend, identity, accountID, label string) {
 	if u == nil || backend == "" {
 		return
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.observeAccountLocked(backend, accountID, label)
+	u.observeAccountLocked(u.resolveKeyLocked(backend, identity), accountID, label)
 }
 
-func (u *ProviderUsage) observeAccountLocked(backend, accountID, label string) {
+func (u *ProviderUsage) observeAccountLocked(key providerUsageKey, accountID, label string) {
 	accountID = strings.TrimSpace(accountID)
 	label = strings.TrimSpace(label)
 	if !providercapacity.ValidAccountLabel(label) {
 		label = ""
 	}
-	if u.accountObserved == nil {
-		u.accountObserved = make(map[string]bool)
+	entry := u.entryLocked(key, true)
+	if entry == nil {
+		return
 	}
-	if _, exists := u.accountObserved[backend]; exists || len(u.accountObserved) < 32 {
-		u.accountObserved[backend] = true
-	}
-	prevID := u.accountIDs[backend]
-	prevLabel := u.accountLabels[backend]
+	entry.accountObserved = true
+	prevID := entry.accountID
+	prevLabel := entry.accountLabel
 	switched := (prevID != "" && accountID != "" && prevID != accountID) ||
 		(prevLabel != "" && label != prevLabel) ||
 		(accountID == "" && label == "")
 	if switched {
-		delete(u.windows, backend)
-		delete(u.windowExhausted, backend)
-		delete(u.availability, backend)
+		entry.windows = nil
+		entry.windowExhausted = nil
+		entry.availability = providerAvailabilityState{}
 	}
 	if label == "" {
-		delete(u.accountLabels, backend)
+		entry.accountLabel = ""
 		if accountID == "" {
-			delete(u.accountIDs, backend)
+			entry.accountID = ""
 		}
 	} else {
-		if u.accountLabels == nil {
-			u.accountLabels = make(map[string]string)
-		}
-		if _, exists := u.accountLabels[backend]; exists || len(u.accountLabels) < 32 {
-			u.accountLabels[backend] = label
-		}
+		entry.accountLabel = label
 	}
 	if accountID != "" {
-		if u.accountIDs == nil {
-			u.accountIDs = make(map[string]string)
-		}
-		if _, exists := u.accountIDs[backend]; exists || len(u.accountIDs) < 32 {
-			u.accountIDs[backend] = accountID
-		}
+		entry.accountID = accountID
 	}
 }
 
@@ -921,10 +1030,5 @@ func (u *ProviderUsage) ObserveAccountLabel(backend, label string) {
 }
 
 func (u *ProviderUsage) AccountLabel(backend string) string {
-	if u == nil {
-		return ""
-	}
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	return u.accountLabels[backend]
+	return u.Snapshot(backend).AccountLabel
 }

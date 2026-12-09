@@ -73,6 +73,9 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 	}
 
 	info, infoErr := b.AccountInfo(ctx, runner.AgentProcessRequest{})
+	if infoErr != nil {
+		return runner.CapacityObservation{}, infoErr
+	}
 	obs := runner.CapacityObservation{
 		Billing:       info.Billing,
 		AccountLabel:  info.AccountLabel,
@@ -80,28 +83,17 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 		Authenticated: info.Authenticated,
 		Status:        runner.CapacityStatus{Available: true, Detail: "Provider usage is diagnostic only"},
 	}
-	if infoErr == nil {
-		if info.Billing == "api_key" || (info.AccountKnown && !info.Authenticated) {
-			return obs, nil
-		}
+	if info.Billing == "api_key" || (info.AccountKnown && !info.Authenticated) {
+		return obs, nil
 	}
 
 	token, tokenErr := b.readOAuthAccessToken(ctx, now)
 	if tokenErr != nil || token == "" {
-		if infoErr == nil {
-			return obs, nil
-		}
-		if tokenErr != nil {
-			return runner.CapacityObservation{}, tokenErr
-		}
-		return runner.CapacityObservation{}, infoErr
+		return obs, nil
 	}
 
 	usage, usageErr := b.fetchOAuthUsage(ctx, token)
 	if usageErr != nil {
-		if infoErr == nil {
-			return obs, nil
-		}
 		return runner.CapacityObservation{}, usageErr
 	}
 

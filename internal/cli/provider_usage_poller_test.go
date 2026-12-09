@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,6 +23,7 @@ import (
 
 	"go.uber.org/goleak"
 
+	"github.com/digitaldrywood/detent/internal/claudecode"
 	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
 	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
@@ -685,13 +688,13 @@ func TestProviderUsagePoller(t *testing.T) {
 		})
 	})
 
-	t.Run("distinct provider identities sharing one backend ID preserve both discovery catalogs across a poll round", func(t *testing.T) {
+	t.Run("distinct provider identities sharing one backend ID preserve both discovery catalogs and isolate account usage across a poll round", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			writeWorkflow := func(name, provider, routeModel string) globalconfig.Project {
 				t.Helper()
 				path := filepath.Join(t.TempDir(), "WORKFLOW.md")
-				raw := fmt.Sprintf("---\nagents:\n  backends:\n    - id: codex-shared\n      kind: codex\n      provider: %s\n  routes:\n    - name: default\n      default: true\n      backend: codex-shared\n      model: %s\n---\nWork on the issue.\n", provider, routeModel)
+				raw := fmt.Sprintf("---\nagents:\n  backends:\n    - id: codex-shared\n      kind: codex\n      provider: %s\n    - id: shared-usage\n      kind: antigravity\n      provider: %s\n  routes:\n    - name: default\n      default: true\n      backend: codex-shared\n      model: %s\n---\nWork on the issue.\n", provider, provider, routeModel)
 				if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -715,6 +718,37 @@ func TestProviderUsagePoller(t *testing.T) {
 					interval:      time.Hour,
 					jitter:        func(d time.Duration) time.Duration { return d },
 					buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+						if backend.ID == "shared-usage" {
+							return fakePollerCapacityBackend{
+								account: backend.Provider + "-home",
+								read: func(context.Context) (runner.CapacityObservation, error) {
+									now := time.Now().UTC()
+									pct := 25.0
+									label := "acct-a@example.com"
+									acctID := "acct-a"
+									if backend.Provider == "provider-b" {
+										pct = 80.0
+										label = "acct-b@example.com"
+										acctID = "acct-b"
+									}
+									return runner.CapacityObservation{
+										Billing:       "subscription",
+										AccountID:     acctID,
+										AccountLabel:  label,
+										AccountKnown:  true,
+										Authenticated: true,
+										Status:        runner.CapacityStatus{Available: true},
+										RateLimits: &telemetry.RateLimits{
+											Primary: &telemetry.RateLimitBucket{
+												WindowKind:  "five_hour",
+												PercentUsed: &pct,
+												ObservedAt:  &now,
+											},
+										},
+									}, nil
+								},
+							}, nil
+						}
 						return fakePollerCatalogAndCapacityBackend{
 							account: backend.Provider + "-home",
 							list: func(context.Context, runner.AgentProcessRequest) ([]runner.AgentModel, error) {
@@ -737,20 +771,44 @@ func TestProviderUsagePoller(t *testing.T) {
 				models: cachedProviderModels(usage),
 			}, usage)
 			reports, err := source()
-			if err != nil || len(reports) != 1 {
-				t.Fatalf("source() = (%+v, %v), want 1 merged backend report", reports, err)
+			if err != nil || len(reports) != 2 {
+				t.Fatalf("source() = (%+v, %v), want 2 merged backend reports", reports, err)
 			}
 			if err := providercapacity.Validate(reports); err != nil {
 				t.Fatalf("Validate() = %v", err)
 			}
-			if len(reports[0].LocalBackends) != 2 {
-				t.Fatalf("LocalBackends = %+v, want 2 distinct identities", reports[0].LocalBackends)
+			codexIdx := slices.IndexFunc(reports, func(r providercapacity.Report) bool { return r.Backend == "codex-shared" })
+			usageIdx := slices.IndexFunc(reports, func(r providercapacity.Report) bool { return r.Backend == "shared-usage" })
+			if codexIdx < 0 || usageIdx < 0 {
+				t.Fatalf("missing expected reports: %+v", reports)
 			}
-			if !slices.Contains(reports[0].LocalBackends[0].Models, "discovered-a") || !slices.Contains(reports[0].LocalBackends[1].Models, "discovered-b") {
-				t.Fatalf("distinct identity discovery models lost: %+v", reports[0].LocalBackends)
+			codexReport := reports[codexIdx]
+			if len(codexReport.LocalBackends) != 2 {
+				t.Fatalf("LocalBackends = %+v, want 2 distinct identities", codexReport.LocalBackends)
 			}
-			if !slices.Contains(reports[0].Models, "discovered-a") || !slices.Contains(reports[0].Models, "discovered-b") {
-				t.Fatalf("merged report models missing discovery models: %+v", reports[0].Models)
+			if !slices.Contains(codexReport.LocalBackends[0].Models, "discovered-a") || !slices.Contains(codexReport.LocalBackends[1].Models, "discovered-b") {
+				t.Fatalf("distinct identity discovery models lost: %+v", codexReport.LocalBackends)
+			}
+			if !slices.Contains(codexReport.Models, "discovered-a") || !slices.Contains(codexReport.Models, "discovered-b") {
+				t.Fatalf("merged report models missing discovery models: %+v", codexReport.Models)
+			}
+			usageReport := reports[usageIdx]
+			if len(usageReport.LocalBackends) != 2 {
+				t.Fatalf("shared-usage LocalBackends = %+v, want 2 distinct identities", usageReport.LocalBackends)
+			}
+			if usageReport.Provider != "provider-a" || usageReport.AccountLabel != "acct-a@example.com" || usageReport.Availability != "available" || firstPercent(usageReport.UsageWindows) != 25 {
+				t.Fatalf("shared-usage report misattributed provider/account = %+v, want provider-a / acct-a@example.com / 25%%", usageReport)
+			}
+			snapA := usage.SnapshotForIdentity("shared-usage", usageReport.LocalBackends[0].Identity)
+			snapB := usage.SnapshotForIdentity("shared-usage", usageReport.LocalBackends[1].Identity)
+			if snapA.AccountLabel != "acct-a@example.com" || firstPercent(snapA.Windows) != 25 {
+				t.Fatalf("identity A snapshot = %+v, want acct-a@example.com / 25%%", snapA)
+			}
+			if snapB.AccountLabel != "acct-b@example.com" || firstPercent(snapB.Windows) != 80 {
+				t.Fatalf("identity B snapshot = %+v, want acct-b@example.com / 80%%", snapB)
+			}
+			if ambiguous := usage.Snapshot("shared-usage"); ambiguous.AccountLabel != "" || len(ambiguous.Windows) != 0 {
+				t.Fatalf("unscoped Snapshot(shared-usage) = %+v, want empty for ambiguous multi-identity backend", ambiguous)
 			}
 
 			cancel()
@@ -820,8 +878,8 @@ func TestProviderUsagePoller(t *testing.T) {
 			if err != nil {
 				t.Fatalf("boundary source() error = %v", err)
 			}
-			if len(boundaryReports) != 2 {
-				t.Fatalf("boundaryReports = %d, want 2 (codex-shared + claude-peer)", len(boundaryReports))
+			if len(boundaryReports) != 3 {
+				t.Fatalf("boundaryReports = %d, want 3 (codex-shared + shared-usage + claude-peer)", len(boundaryReports))
 			}
 			if err := providercapacity.Validate(boundaryReports); err != nil {
 				t.Fatalf("boundary Validate() = %v", err)
@@ -1105,7 +1163,7 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 			t.Cleanup(func() { slog.SetDefault(prevLogger) })
 
 			root := t.TempDir()
-			workflowPath := filepath.Join(root, "WORKFLOW.md")
+			workflowPath := filepath.Join(t.TempDir(), "WORKFLOW.md")
 			wantBackend := "codex"
 			var cloudMarkdown string
 			if tc.cloudWorkflow {
@@ -1119,6 +1177,12 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 			var received [][]providercapacity.Report
 			var heartbeater remoterunner.Heartbeater
 			var schedulingSource orchestrator.SchedulingSource
+			var projectFetches atomic.Int32
+			var holdAfterProjectFetch atomic.Int32
+			holdAfterProjectFetch.Store(math.MaxInt32)
+			releaseProject := make(chan struct{})
+			var releaseProjectOnce sync.Once
+			t.Cleanup(func() { releaseProjectOnce.Do(func() { close(releaseProject) }) })
 			hbReceived := make(chan struct{}, 8)
 			hubServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
@@ -1130,6 +1194,14 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 						"features":              []string{"native_issues", "scoped_collaboration", "repository_policy", tracker.NativeProviderCapacityCapability},
 					})
 				case r.URL.Path == "/api/v2/organizations/org_test/projects/prj_test":
+					n := projectFetches.Add(1)
+					if tc.cloudWorkflow && n > holdAfterProjectFetch.Load() {
+						select {
+						case <-releaseProject:
+						case <-r.Context().Done():
+							return
+						}
+					}
 					_ = json.NewEncoder(w).Encode(tracker.NativeProject{Profile: "native", WorkflowMarkdown: cloudMarkdown})
 				case strings.HasSuffix(r.URL.Path, "/policy/observed"):
 					_ = json.NewEncoder(w).Encode(map[string]any{})
@@ -1236,7 +1308,7 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 						NativeProjects:           map[string]string{"native": "prj_test"},
 						HeartbeatIntervalSeconds: 1,
 					},
-					Projects: []globalconfig.Project{{ID: "native", Workflow: workflowPath, Workdir: root, Weight: 1}},
+					Projects: []globalconfig.Project{{ID: "native", Workflow: workflowPath, Weight: 1}},
 				},
 			}
 
@@ -1256,6 +1328,23 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 							heartbeater = hb
 						}
 						hbMu.Unlock()
+						if tc.cloudWorkflow {
+							// On a Cloud-only workflow registry miss (manager is not yet populated),
+							// heartbeat construction must not block on ProjectWorkflowMarkdown.
+							// Allow Negotiate's single project check on the initial heartbeat, and hold
+							// any additional project fetch (such as ProjectWorkflowMarkdown).
+							beforeHB := projectFetches.Load()
+							holdAfterProjectFetch.Store(beforeHB + 1)
+							if hb, ok := src.(remoterunner.Heartbeater); ok {
+								if hbErr := hb.Heartbeat(ctx); hbErr != nil {
+									t.Errorf("Heartbeat() on Cloud-only registry miss while project response held = %v, want nil", hbErr)
+								}
+								if got := projectFetches.Load(); got != beforeHB+1 {
+									t.Errorf("Heartbeat() triggered %d Hub project fetches on registry miss, want %d (Negotiate only, 0 from provider reports)", got-beforeHB, 1)
+								}
+							}
+							releaseProjectOnce.Do(func() { close(releaseProject) })
+						}
 					}
 					return src, err
 				})
@@ -1513,6 +1602,102 @@ Work on the issue.
 		t.Fatalf("warning log count = %d, want 1: %q", got, logged)
 	}
 	if !strings.Contains(logged, "backend=pi") || !strings.Contains(logged, "error=provider_error") {
+		t.Fatalf("warning log missing classified error: %q", logged)
+	}
+}
+
+func TestProviderUsagePollerClaudeUsageErrorPreservesExhaustedHeartbeatAndLogsOnce(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, time.December, 8, 17, 0, 0, 0, time.UTC)
+	priorAt := now.Add(-15 * time.Minute)
+	priorReset := now.Add(2 * time.Hour)
+	validExpiry := now.Add(time.Hour).UnixMilli()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+	}))
+	t.Cleanup(server.Close)
+
+	dir := t.TempDir()
+	workflowPath := filepath.Join(dir, "WORKFLOW.md")
+	raw := `---
+agents:
+  backends:
+    - id: claude
+      kind: claude_code
+---
+Work on the issue.
+`
+	if err := os.WriteFile(workflowPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configDir := t.TempDir()
+	creds := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-file","expiresAt":%d}}`, validExpiry)
+	if err := os.WriteFile(filepath.Join(configDir, ".credentials.json"), []byte(creds), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := globalconfig.Config{
+		Client:   globalconfig.HubClient{IdentityFile: "enrolled"},
+		Projects: []globalconfig.Project{{ID: "p1", Workflow: workflowPath}},
+	}
+	usage := &runner.ProviderUsage{}
+	full := 100.0
+	usage.ObserveAccount("claude", "acct-claude", "user@example.com")
+	usage.ObserveBilling("claude", "subscription")
+	usage.Observe("claude", &telemetry.RateLimits{
+		Primary: &telemetry.RateLimitBucket{
+			WindowKind:  "five_hour",
+			PercentUsed: &full,
+			Status:      telemetry.RateLimitStatusExhausted,
+			ObservedAt:  &priorAt,
+			ResetAt:     &priorReset,
+		},
+	})
+
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+
+	var logBuf bytes.Buffer
+	poller := providerUsagePoller{
+		configuration: func() globalconfig.Config { return cfg },
+		usage:         usage,
+		timeout:       5 * time.Second,
+		now:           func() time.Time { return now },
+		logger:        slog.New(slog.NewTextHandler(&logBuf, nil)),
+		buildBackend: func(workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+			return claudecode.NewAgentBackend(claudecode.Options{
+				CommandFactoryWithArgs: func(ctx context.Context, _ []string) *exec.Cmd {
+					return exec.CommandContext(ctx, "sh", "-c", "printf '%s' \"$1\"", "sh", `{"loggedIn":true,"authMethod":"claude.ai","email":"user@example.com"}`)
+				},
+				ConfigDir:    configDir,
+				UsageURL:     server.URL,
+				HTTPClient:   client,
+				ReadKeychain: func(context.Context, string) ([]byte, error) { return nil, errors.New("disabled") },
+				Now:          func() time.Time { return now },
+			})
+		},
+	}
+
+	poller.pollOnce(t.Context())
+
+	source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, "example-runner", func() time.Time { return now }, providerReportProbes{
+		models: cachedProviderModels(usage),
+	}, usage)
+	reports, err := source()
+	if err != nil || len(reports) != 1 {
+		t.Fatalf("source() = (%+v, %v), want 1 claude report", reports, err)
+	}
+	got := reports[0]
+	if got.Availability != "exhausted" || !got.ResetAt.Equal(priorReset) || got.AccountLabel != "user@example.com" || firstPercent(got.UsageWindows) != 100 {
+		t.Fatalf("heartbeat report after Claude 429 = %+v, want prior exhausted status and reset preserved", got)
+	}
+	logged := logBuf.String()
+	if count := strings.Count(logged, "provider status poll failed"); count != 1 {
+		t.Fatalf("warning log count = %d, want 1: %q", count, logged)
+	}
+	if !strings.Contains(logged, "backend=claude") || !strings.Contains(logged, "error=provider_error") {
 		t.Fatalf("warning log missing classified error: %q", logged)
 	}
 }

@@ -279,7 +279,11 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 func withProviderUsageAt(reports []providercapacity.Report, usage []*runner.ProviderUsage, observedAt time.Time) []providercapacity.Report {
 	for i := range reports {
 		if len(usage) > 0 && usage[0] != nil {
-			snap := usage[0].Snapshot(reports[i].Backend)
+			identity := ""
+			if len(reports[i].LocalBackends) > 0 {
+				identity = reports[i].LocalBackends[0].Identity
+			}
+			snap := usage[0].SnapshotForIdentity(reports[i].Backend, identity)
 			reports[i].Billing = snap.Billing
 			if snap.AccountObserved {
 				if snap.AccountLabel == "" {
@@ -375,8 +379,15 @@ func withProviderAccount(ctx context.Context, reports []providercapacity.Report,
 	}
 	for i := range reports {
 		reports[i].Billing = "unknown"
+		identity := ""
+		if len(reports[i].LocalBackends) > 0 {
+			identity = reports[i].LocalBackends[0].Identity
+		}
 		for _, backend := range backends {
 			if backend.ID != reports[i].Backend || backend.Disabled {
+				continue
+			}
+			if identity != "" && workflowconfig.ProviderIdentity(backend) != identity {
 				continue
 			}
 			observed, err := account(ctx, backend)
@@ -392,14 +403,14 @@ func withProviderAccount(ctx context.Context, reports []providercapacity.Report,
 						reports[i].AccountLabel = ""
 					}
 					if len(usage) > 0 && usage[0] != nil {
-						usage[0].ObserveAccountLabel(reports[i].Backend, reports[i].AccountLabel)
+						usage[0].ObserveAccountForIdentity(reports[i].Backend, identity, "", reports[i].AccountLabel)
 					}
 				}
 			}
 			break
 		}
 		if len(usage) > 0 && usage[0] != nil {
-			usage[0].ObserveBilling(reports[i].Backend, reports[i].Billing)
+			usage[0].ObserveBillingForIdentity(reports[i].Backend, identity, reports[i].Billing)
 		}
 	}
 	return reports
