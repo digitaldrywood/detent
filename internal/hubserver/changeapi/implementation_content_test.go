@@ -176,6 +176,10 @@ func TestImplementationEvidenceAuthorizationAndProvenance(t *testing.T) {
 				if err != nil {
 					t.Fatalf("readImplementationEvidence() error = %v", err)
 				}
+				remaining := nonEvidenceArtifacts(scope, req.Artifacts, evidence)
+				if !slices.Equal(remaining, []tracker.ChangeArtifact{ordinary}) {
+					t.Fatalf("nonEvidenceArtifacts() = %+v, want [%+v]", remaining, ordinary)
+				}
 				merged, captures, err := mergeImplementationEvidence(scope, req.Artifacts, evidence)
 				if err != nil {
 					t.Fatalf("mergeImplementationEvidence() error = %v", err)

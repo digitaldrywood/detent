@@ -117,6 +117,24 @@ func readImplementationEvidence(ctx context.Context, scope hubscope.NativeScope,
 	return evidence, nil
 }
 
+func nonEvidenceArtifacts(scope hubscope.NativeScope, base []tracker.ChangeArtifact, evidence []implementationEvidence) []tracker.ChangeArtifact {
+	if len(evidence) == 0 || len(base) == 0 {
+		return base
+	}
+	owned := make(map[string]bool, len(evidence))
+	for _, retained := range evidence {
+		owned[retained.capture.AttachmentID] = true
+	}
+	remaining := make([]tracker.ChangeArtifact, 0, len(base))
+	for _, artifact := range base {
+		if ref, ok := attachment.URIReference(artifact.URI, string(scope.Organization), string(scope.Project)); ok && owned[ref.ID] {
+			continue
+		}
+		remaining = append(remaining, artifact)
+	}
+	return remaining
+}
+
 func mergeImplementationEvidence(scope hubscope.NativeScope, base []tracker.ChangeArtifact, evidence []implementationEvidence) ([]tracker.ChangeArtifact, []tracker.ChangeEvidenceCapture, error) {
 	if len(evidence) == 0 {
 		return slices.Clone(base), nil, nil

@@ -32,6 +32,13 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			h := newNativeChangeHub(t, true)
+			testsupport.NativeChangeWrite(t, h.config, func(w tenantstore.Writer) error {
+				project, err := w.ProjectMetadata(ctx, h.project)
+				if err != nil {
+					return err
+				}
+				return w.UpdateProjectContent(ctx, h.project, project.Core.ContentSettingsRevision, true)
+			})
 			if tc.cleanContinuation {
 				if _, err := h.admin.ApproveChangeReviewPolicy(ctx, tracker.ApproveChangeReviewPolicy{Mutation: nativeMutationKey(), Policy: tracker.ChangeReviewPolicy{PolicyID: h.descriptor.ID, RequireReview: true, RequiredChecks: []tracker.ChangeCheckSpec{}}}); err != nil {
 					t.Fatal(err)
@@ -273,6 +280,14 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 					edit   func(*tracker.PublishChangeVersion)
 					status int
 				}{
+					{"un-uploaded visual artifact still rejected", h.native, func(q *tracker.PublishChangeVersion) {
+						q.Artifacts = []tracker.ChangeArtifact{{
+							Kind:         "artifact",
+							URI:          "https://example.invalid/screen.png",
+							SHA256:       strings.Repeat("b", 64),
+							Availability: "available",
+						}}
+					}, http.StatusUnprocessableEntity},
 					{"foreign attachment", h.native, func(q *tracker.PublishChangeVersion) {
 						q.EvidenceAttachmentIDs = []string{other.ID}
 					}, http.StatusUnprocessableEntity},
