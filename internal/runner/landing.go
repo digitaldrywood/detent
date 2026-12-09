@@ -116,7 +116,10 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 				result.Gate = *options.Validation
 			}
 			runResult.NativeLanding.Pipeline, runResult.NativeLanding.PipelineDropped = result.Pipeline, result.PipelineDropped
-			runResult.NativeLanding.Path, runResult.NativeLanding.Packages = result.Path, result.Packages
+			if runResult.NativeLanding.Path == "" {
+				runResult.NativeLanding.Path = result.Path
+			}
+			runResult.NativeLanding.Packages = result.Packages
 			runResult.NativeLanding.CI = result.CI
 			runResult.NativeLanding.SecurityAudit = result.SecurityAudit
 			runResult.NativeLanding.Rebased = result.Rebased
