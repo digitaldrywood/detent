@@ -374,7 +374,7 @@ func (d *dashboardDelivery) deliver(ctx context.Context) {
 		if state.err == nil && observed && !sub.more && !sub.initial && state.live &&
 			sub.sequence == state.head.Sequence && sub.sequence >= state.head.ReplayFloor &&
 			access.Live && access == sub.access && (access.ExpiresAt.IsZero() || now.Before(access.ExpiresAt)) &&
-			now.Before(sub.authAt) {
+			(sub.waiter != nil || now.Before(sub.authAt)) {
 			sub.epoch = d.epoch
 			continue
 		}
@@ -386,7 +386,7 @@ func (d *dashboardDelivery) deliver(ctx context.Context) {
 				more, err = d.service.dashboardPage(ctx, d, sub)
 			}
 			if err == nil && observed {
-				if !now.Before(sub.authAt) || access != sub.access {
+				if sub.waiter == nil && (!now.Before(sub.authAt) || access != sub.access) {
 					sub.authAt = now.Add(20 * time.Second)
 				}
 				sub.access = access

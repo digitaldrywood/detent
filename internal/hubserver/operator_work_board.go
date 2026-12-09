@@ -40,7 +40,7 @@ func (s *Service) executeWaitForChanges(ctx context.Context, call operatortool.C
 	hooks := boardops.WaitHooks{WorkPage: s.workPageService()}
 	if d := s.dashboard; d != nil {
 		hooks.Register = func(reg boardops.WaitRegistration) (<-chan struct{}, func(), bool) {
-			sub := &dashboardSubscription{scope: reg.Scope, sequence: reg.Sequence, grantVersion: reg.GrantVersion, access: reg.Access, authAt: s.config.Clock().Add(20 * time.Second), waiter: reg.Waiter}
+			sub := &dashboardSubscription{scope: reg.Scope, sequence: reg.Sequence, grantVersion: reg.GrantVersion, access: reg.Access, waiter: reg.Waiter}
 			if !d.add(sub) {
 				return nil, nil, false
 			}

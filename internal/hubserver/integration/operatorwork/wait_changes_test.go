@@ -64,9 +64,9 @@ func decodeWaitMCPResult(t *testing.T, reply hubfixture.MCPReply) operatortool.W
 	return out
 }
 
-func seedWaitOperator(t *testing.T, h *hubfixture.Hosted, rawToken string) string {
+func seedWaitOperatorWithRole(t *testing.T, h *hubfixture.Hosted, rawToken, role string) string {
 	t.Helper()
-	user := h.User(t, "waiter", "member", "waiter@example.test", "read", "")
+	user := h.User(t, "waiter", role, "waiter@example.test", "read", "")
 	now := h.Now().UTC().Add(-time.Minute)
 	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
 		member, err := w.AccessMember(t.Context(), user.Identity.Subject)
@@ -91,6 +91,11 @@ func seedWaitOperator(t *testing.T, h *hubfixture.Hosted, rawToken string) strin
 		t.Fatal(err)
 	}
 	return rawToken
+}
+
+func seedWaitOperator(t *testing.T, h *hubfixture.Hosted, rawToken string) string {
+	t.Helper()
+	return seedWaitOperatorWithRole(t, h, rawToken, "member")
 }
 
 func seedWaitWorkItem(t *testing.T, h *hubfixture.Hosted, id tracker.NativeWorkItemID, number int64) {
@@ -314,6 +319,32 @@ func TestWaitForChangesSelectionAndRegistrationRace(t *testing.T) {
 	if len(revisions) != 2 || revisions[0] >= revisions[1] {
 		t.Fatalf("two successive moves revisions = %v, want strictly increasing", revisions)
 	}
+
+	// 3. Round-trip a cursor at the advertised maximum selection size (32 distinct 128-byte IDs).
+	maxIDs := make([]string, operatortool.MaxWaitWorkItems)
+	for i := range maxIDs {
+		prefix := fmt.Sprintf("wi_max_%02d_", i)
+		maxIDs[i] = prefix + strings.Repeat("a", 128-len(prefix))
+		seedWaitWorkItem(t, h, tracker.NativeWorkItemID(maxIDs[i]), int64(100+i))
+	}
+	maxInitial := decodeWaitMCPResult(t, mcp("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+		ProjectID:      string(h.Project),
+		WorkItemIDs:    maxIDs,
+		TimeoutSeconds: &zero,
+	}))
+	if maxInitial.Cursor == "" || len(maxInitial.Cursor) > 4096 || maxInitial.ResyncRequired {
+		t.Fatalf("unexpected max-selection initial result: len=%d res=%+v", len(maxInitial.Cursor), maxInitial)
+	}
+	updateWaitWorkItemState(t, h, tracker.NativeWorkItemID(maxIDs[31]), "Done")
+	maxResumed := decodeWaitMCPResult(t, mcp("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+		ProjectID:      string(h.Project),
+		WorkItemIDs:    maxIDs,
+		Cursor:         maxInitial.Cursor,
+		TimeoutSeconds: &zero,
+	}))
+	if maxResumed.ResyncRequired || len(maxResumed.Changes) == 0 || maxResumed.Changes[0].WorkItemID != maxIDs[31] || maxResumed.Changes[0].State != "Done" {
+		t.Fatalf("max-selection cursor round-trip failed: %+v", maxResumed)
+	}
 }
 
 func TestWaitForChangesIdleTimeoutCancellationAndReconnect(t *testing.T) {
@@ -423,7 +454,7 @@ func TestWaitForChangesExpiryGapPermissionsAndRevocation(t *testing.T) {
 		})
 	})
 	seedWaitWorkItem(t, h, "wi_item", 1)
-	token := seedWaitOperator(t, h, "wait_exp_tok")
+	token := seedWaitOperatorWithRole(t, h, "wait_exp_tok", "admin")
 	mcp := hubfixture.MCP(t, h.Handler(), hubfixture.MCPPath(h.Primary), token)
 	zero := 0
 
@@ -475,6 +506,30 @@ func TestWaitForChangesExpiryGapPermissionsAndRevocation(t *testing.T) {
 		t.Fatalf("unexpected permission change result: %+v", perm)
 	}
 
+	// 3b. Role change that preserves read access (admin -> member) returns permissions_changed and a usable fresh cursor.
+	if _, err := h.Admin.ExecContext(t.Context(), `UPDATE hosted_members SET role = 'member' WHERE organization_id = $1 AND email = 'waiter@example.test'`, h.Primary); err != nil {
+		t.Fatal(err)
+	}
+	roleChanged := decodeWaitMCPResult(t, mcp("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+		ProjectID:      string(h.Project),
+		WorkItemIDs:    []string{"wi_item"},
+		Cursor:         perm.Cursor,
+		TimeoutSeconds: &zero,
+	}))
+	if !roleChanged.ResyncRequired || roleChanged.ResyncReason != "permissions_changed" || len(roleChanged.Changes) != 0 || roleChanged.Cursor == "" {
+		t.Fatalf("unexpected role change result: %+v", roleChanged)
+	}
+	updateWaitWorkItemState(t, h, "wi_item", "Done")
+	afterRoleChange := decodeWaitMCPResult(t, mcp("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+		ProjectID:      string(h.Project),
+		WorkItemIDs:    []string{"wi_item"},
+		Cursor:         roleChanged.Cursor,
+		TimeoutSeconds: &zero,
+	}))
+	if afterRoleChange.ResyncRequired || len(afterRoleChange.Changes) == 0 || afterRoleChange.Changes[0].WorkItemID != "wi_item" || afterRoleChange.Changes[0].State != "Done" {
+		t.Fatalf("resuming after role change failed: %+v", afterRoleChange)
+	}
+
 	// 4. Nonexistent work item is rejected cleanly.
 	notFoundReply := mcp("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
 		ProjectID:      string(h.Project),
@@ -494,7 +549,7 @@ func TestWaitForChangesExpiryGapPermissionsAndRevocation(t *testing.T) {
 		reply, err := waitMCPCallWithContext(t.Context(), h.Handler(), hubfixture.MCPPath(h.Primary), token, operatortool.WaitForChangesArguments{
 			ProjectID:      string(h.Project),
 			WorkItemIDs:    []string{"wi_item"},
-			Cursor:         perm.Cursor,
+			Cursor:         afterRoleChange.Cursor,
 			TimeoutSeconds: &waitSec,
 		})
 		revokedDone <- waitOut{reply: reply, err: err}
@@ -518,15 +573,20 @@ func TestWaitForChangesManyIdleWaitersShareReadsAndHoldNoDBConnections(t *testin
 	t.Parallel()
 	const waiters = 16
 	registered := make(chan struct{}, waiters)
-	recoveryCh := make(chan time.Time, 8)
+	recoveryCh := make(chan time.Time)
 	now := time.Now().UTC().Truncate(time.Microsecond)
+	var clockMu sync.Mutex
 
 	h := hubfixture.NewHostedSecurity(t, func(cfg *hubfixture.Config) {
-		cfg.Clock = func() time.Time { return now }
+		cfg.Clock = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
 		*cfg = hubserver.WithDeps(*cfg, hubdeps.Deps{
 			DashboardDelivery: &hubdeps.DashboardDelivery{
 				NewTimer: func(dur time.Duration) hubdeps.Timer {
-					if dur == 20*time.Second {
+					if dur == time.Duration(operatortool.DefaultWaitSeconds)*time.Second {
 						registered <- struct{}{}
 						return hubdeps.Timer{C: make(chan time.Time), Reset: func(time.Duration) {}, Stop: func() {}}
 					}
@@ -541,7 +601,7 @@ func TestWaitForChangesManyIdleWaitersShareReadsAndHoldNoDBConnections(t *testin
 	seedWaitWorkItem(t, h, "wi_shared", 1)
 	token := seedWaitOperator(t, h, "wait_many_idle_tok")
 
-	waitSec := 20
+	waitSec := operatortool.DefaultWaitSeconds
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 
@@ -583,28 +643,33 @@ func TestWaitForChangesManyIdleWaitersShareReadsAndHoldNoDBConnections(t *testin
 		return nil
 	})
 
-	workItemScans := func() int64 {
+	tableScans := func(tables string) int64 {
 		t.Helper()
 		if _, err := h.Admin.ExecContext(t.Context(), `SELECT pg_stat_clear_snapshot()`); err != nil {
 			t.Fatal(err)
 		}
 		var scans int64
-		if err := h.Admin.QueryRowContext(t.Context(), `SELECT COALESCE(SUM(COALESCE(seq_scan, 0) + COALESCE(idx_scan, 0)), 0) FROM pg_stat_user_tables WHERE relname IN ('issues', 'native_board_items', 'native_board_deltas')`).Scan(&scans); err != nil {
+		if err := h.Admin.QueryRowContext(t.Context(), `SELECT COALESCE(SUM(COALESCE(seq_scan, 0) + COALESCE(idx_scan, 0)), 0) FROM pg_stat_user_tables WHERE relname = ANY(string_to_array($1, ','))`, tables).Scan(&scans); err != nil {
 			t.Fatal(err)
 		}
 		return scans
 	}
-	scansBefore := workItemScans()
+	workItemScansBefore := tableScans("issues,native_board_items,native_board_deltas")
+	projectScansBefore := tableScans("projects")
 
-	// Fire 5 idle recovery ticks across all 16 waiters and verify no work-item snapshot reads occur while idle.
-	const ticks = 5
-	for i := range ticks {
-		recoveryCh <- now.Add(time.Duration(i+1) * time.Second)
+	// Advance the service clock past 20 seconds across 5 idle recovery ticks and verify idle waiters share one read per tick without per-observer snapshots.
+	tickOffsets := []time.Duration{5 * time.Second, 15 * time.Second, 21 * time.Second, 25 * time.Second, 29 * time.Second}
+	baseNow := now
+	for _, offset := range tickOffsets {
+		clockMu.Lock()
+		now = baseNow.Add(offset)
+		tickTime := now
+		clockMu.Unlock()
+		recoveryCh <- tickTime
 	}
+	// One final send ensures the previous deliver(tick) pass has completed and returned to select.
+	recoveryCh <- baseNow.Add(30 * time.Second)
 	testenv.WaitUntil(t, t.Context(), func() error {
-		if len(recoveryCh) != 0 {
-			return fmt.Errorf("waiting for %d recovery ticks to drain", len(recoveryCh))
-		}
 		var activeConns int
 		if err := h.Admin.QueryRowContext(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state IN ('active', 'idle in transaction', 'idle in transaction (aborted)') AND pid <> pg_backend_pid()`).Scan(&activeConns); err != nil {
 			return err
@@ -614,8 +679,11 @@ func TestWaitForChangesManyIdleWaitersShareReadsAndHoldNoDBConnections(t *testin
 		}
 		return nil
 	})
-	if scansAfter := workItemScans(); scansAfter != scansBefore {
-		t.Fatalf("issues/board snapshot scans increased during %d idle ticks across %d waiters: before=%d after=%d", ticks, waiters, scansBefore, scansAfter)
+	if workItemScansAfter := tableScans("issues,native_board_items,native_board_deltas"); workItemScansAfter != workItemScansBefore {
+		t.Fatalf("issues/board snapshot scans increased during %d idle ticks across %d waiters: before=%d after=%d", len(tickOffsets), waiters, workItemScansBefore, workItemScansAfter)
+	}
+	if projectScanDelta := tableScans("projects") - projectScansBefore; projectScanDelta > int64(len(tickOffsets)+2) {
+		t.Fatalf("projects scans during %d idle ticks across %d waiters past 20s = %d, want <= %d (shared reads only, no per-observer ReadTenantSnapshot)", len(tickOffsets), waiters, projectScanDelta, len(tickOffsets)+2)
 	}
 
 	// Verify a concurrent MCP read succeeds immediately while all 16 waiters remain idle.

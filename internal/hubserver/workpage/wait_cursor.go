@@ -5,8 +5,9 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -29,9 +30,28 @@ type WaitCursor struct {
 func waitCursorScope(caller Caller, project tracker.ProjectID, workItemIDs []string) string {
 	sorted := slices.Clone(workItemIDs)
 	slices.Sort(sorted)
-	params := url.Values{"work_item_id": sorted}
-	path := "/api/v2/organizations/" + url.PathEscape(string(caller.Organization)) + "/projects/" + url.PathEscape(string(project)) + "/work-items/wait"
-	return cursorScopeFingerprint(caller, path, params)
+	h := sha256.New()
+	writePart := func(value string) {
+		var length [8]byte
+		binary.BigEndian.PutUint64(length[:], uint64(len(value)))
+		_, _ = h.Write(length[:])
+		_, _ = h.Write([]byte(value))
+	}
+	writePart("work_items_wait_v1")
+	writePart(string(caller.Organization))
+	writePart(string(project))
+	writePart(caller.CredentialID)
+	writePart(caller.PrincipalID)
+	if caller.Hosted {
+		writePart("hosted")
+		writePart(caller.SessionID)
+	} else {
+		writePart("api")
+	}
+	for _, id := range sorted {
+		writePart(id)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func EncodeWaitCursor(cursor WaitCursor, key []byte) (string, error) {
