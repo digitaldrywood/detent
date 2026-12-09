@@ -250,6 +250,7 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		{name: "non-checkout workdir inside repo with workflow ref", mode: "workdir_workspaces_ref"},
 		{name: "stale dirty bootstrap checkout with workflow ref", mode: "stale_checkout_ref"},
 		{name: "matching head with untracked sentinel at install path", mode: "matching_head_untracked_sentinel"},
+		{name: "clean sparse checkout at matching head with workflow ref", mode: "sparse_checkout_ref"},
 		{name: "legacy non-checkout workdir with source_root", mode: "legacy_source_root"},
 		{name: "legacy non-checkout workdir via workflow path", mode: "legacy_workflow_path"},
 		{name: "legacy non-checkout workdir via nested workflow path", mode: "legacy_nested_workflow_path"},
@@ -341,6 +342,28 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 				writeFile(repo, "tools/bin/setup-cli", "keep-me\n")
 				cfg = globalconfig.Project{
 					ID:          "project-matching-head-sentinel",
+					Workdir:     repo,
+					Workflow:    "WORKFLOW.md",
+					WorkflowRef: "HEAD",
+				}
+
+			case "sparse_checkout_ref":
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				writeFile(repo, "setup.sh", hookScript)
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.ts", "setup.sh")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "sparse checkout setup revision")
+				expectedHead = strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+				runWorkflowSourceGit(t, repo, "sparse-checkout", "init", "--cone")
+				if _, err := os.Stat(filepath.Join(repo, "tools")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected sparse checkout to omit tools directory, stat err = %v", err)
+				}
+				if status := strings.TrimSpace(runWorkflowSourceGit(t, repo, "status", "--porcelain=v1")); status != "" {
+					t.Fatalf("expected clean sparse checkout, status = %q", status)
+				}
+				cfg = globalconfig.Project{
+					ID:          "project-sparse-ref",
 					Workdir:     repo,
 					Workflow:    "WORKFLOW.md",
 					WorkflowRef: "HEAD",
@@ -514,8 +537,18 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 				if actualHead != expectedHead {
 					t.Fatalf("stale checkout HEAD mutated: got %s, want %s", actualHead, expectedHead)
 				}
-				if dirty, err := os.ReadFile(dirtyFile); err != nil || string(dirty) != "keep-me\n" {
-					t.Fatalf("dirty file in stale checkout was modified: %q, err = %v", dirty, err)
+				if dirtyFile != "" {
+					if dirty, err := os.ReadFile(dirtyFile); err != nil || string(dirty) != "keep-me\n" {
+						t.Fatalf("dirty file in stale checkout was modified: %q, err = %v", dirty, err)
+					}
+				}
+				if tc.mode == "sparse_checkout_ref" {
+					if _, err := os.Stat(filepath.Join(repo, "tools")); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("sparse checkout was materialized: tools stat err = %v", err)
+					}
+					if sparse := strings.TrimSpace(runWorkflowSourceGit(t, repo, "config", "--bool", "--get", "core.sparseCheckout")); sparse != "true" {
+						t.Fatalf("sparse checkout config changed: got %q, want true", sparse)
+					}
 				}
 				worktrees := runWorkflowSourceGit(t, repo, "worktree", "list", "--porcelain")
 				if count := strings.Count(worktrees, "detent-runner-setup-"); count != 1 {
@@ -756,6 +789,9 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			"echo 'cli --token \"alpha beta\"' >&2",
 			"echo 'clone https://alice:superpass@example.com/org/repo.git' >&2",
 			"echo 'clone https://tokenonlysecret@example.com/org/repo.git' >&2",
+			"echo 'DATABASE_URL=postgres://app:dbpass9@db.example.com:5432/detent?sslmode=require' >&2",
+			"echo 'postgresql://admin:shortpw@localhost:5432/app' >&2",
+			"echo 'redis://:rdpw7@cache.example.com:6379/0' >&2",
 			"echo 'Error: MODULE_NOT_FOUND tools/scripts/runner-setup.ts' >&2",
 			"exit 1",
 		}, "\n") + "\n"
@@ -777,7 +813,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		if len(msg) > 2500 {
 			t.Fatalf("error output not bounded: len=%d", len(msg))
 		}
-		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "tokenonlysecret"} {
+		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7"} {
 			if strings.Contains(msg, secret) {
 				t.Fatalf("error leaked secret %q: %q", secret, msg)
 			}

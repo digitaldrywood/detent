@@ -34,7 +34,7 @@ const (
 )
 
 var (
-	runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
+	runnerSetupURLCredentials = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/?#"']+@`)
 	runnerSetupPEMBegin       = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupPEMEnd         = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupSourceLock     = workspace.AcquireSourceOperation
@@ -171,7 +171,7 @@ func (b *runnerSetupOutput) String() string {
 }
 
 func sanitizeRunnerSetupOutput(raw string) string {
-	redacted := runnerSetupURLCredentials.ReplaceAllString(raw, "https://[redacted]@")
+	redacted := runnerSetupURLCredentials.ReplaceAllString(raw, "${1}[redacted]@")
 	return runnerauth.SanitizeProblem(runnerauth.Problem{ErrorOutput: redacted}).ErrorOutput
 }
 
@@ -567,6 +567,9 @@ func runnerSetupDirectRootAtRevision(ctx context.Context, dir, revision, script 
 	if err != nil || toplevel == "" {
 		return "", false
 	}
+	if runnerSetupCheckoutIsSparse(ctx, toplevel) {
+		return "", false
+	}
 	head, err := runRunnerSetupGitOutput(ctx, toplevel, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil || strings.TrimSpace(string(head)) != revision {
 		return "", false
@@ -576,6 +579,18 @@ func runnerSetupDirectRootAtRevision(ctx context.Context, dir, revision, script 
 		return "", false
 	}
 	return resolvedRoot, true
+}
+
+func runnerSetupCheckoutIsSparse(ctx context.Context, toplevel string) bool {
+	output, err := runRunnerSetupGitOutput(ctx, toplevel, "config", "--bool", "--get", "core.sparseCheckout")
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return false
+		}
+		return true
+	}
+	return strings.TrimSpace(string(output)) == "true"
 }
 
 func runnerSetupCheckoutIsClean(ctx context.Context, toplevel string) bool {
@@ -592,7 +607,7 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonD
 		return "", nil, fmt.Errorf("lock runner project repository: %s", sanitizeRunnerSetupOutput(err.Error()))
 	}
 	removeRunnerSetupWorktreeLocked(ctx, repoDir, worktreeDir, gitCommonDir, "", logger)
-	addErr := runRunnerSetupGit(ctx, repoDir, "-c", "core.hooksPath="+os.DevNull, "worktree", "add", "--detach", worktreeDir, revision)
+	addErr := runRunnerSetupGit(ctx, repoDir, "-c", "core.hooksPath="+os.DevNull, "-c", "core.sparseCheckout=false", "worktree", "add", "--detach", worktreeDir, revision)
 	var worktreeAdminDir string
 	if addErr == nil {
 		worktreeAdminDir = runnerSetupWorktreeAdminDir(ctx, worktreeDir, gitCommonDir, logger)

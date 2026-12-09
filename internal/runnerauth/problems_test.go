@@ -93,6 +93,8 @@ func TestProblemDetails(t *testing.T) {
 		{"double-quoted argument", `cli --token "alpha beta"` + "\nError: MODULE_NOT_FOUND", "beta", "MODULE_NOT_FOUND"},
 		{"escaped double-quoted argument", `cli --password "first\"second"` + "\nError: MODULE_NOT_FOUND", "second", "MODULE_NOT_FOUND"},
 		{"URL", "https://user:private-password@example.test failed", "private-password", "failed"},
+		{"postgres URL", "DATABASE_URL=postgres://app:dbpass9@db.example.com:5432/detent\nError: MODULE_NOT_FOUND", "dbpass9", "MODULE_NOT_FOUND"},
+		{"redis URL", "redis://:rdpw7@cache.example.com:6379/0\nError: MODULE_NOT_FOUND", "rdpw7", "MODULE_NOT_FOUND"},
 		{"long field name", "ARTIFACTORY_DEPLOYMENT_ACCESS_TOKEN='short-value'\nError: MODULE_NOT_FOUND", "short-value", "MODULE_NOT_FOUND"},
 		{"unquoted leading comma", "PASSWORD=,sample\nError: MODULE_NOT_FOUND", "sample", "MODULE_NOT_FOUND"},
 		{"unquoted embedded comma", "PASSWORD=first,second\nError: MODULE_NOT_FOUND", "second", "MODULE_NOT_FOUND"},
