@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,12 +22,15 @@ import (
 
 	"go.uber.org/goleak"
 
+	"github.com/digitaldrywood/detent/internal/claudecode"
 	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
 	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
+	"github.com/digitaldrywood/detent/internal/piagent"
+	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/telemetry"
@@ -645,10 +649,13 @@ func TestProviderUsagePoller(t *testing.T) {
 			}, usage)
 
 			<-catalogStarted
-			// While ListModels is blocked, heartbeat report generation must return immediately without blocking.
 			reports, err := source()
-			if err != nil || len(reports) != 1 {
-				t.Fatalf("while catalog probe held open, source() = (%+v, %v), want immediate report", reports, err)
+			if !errors.Is(err, providercapacity.ErrCatalogUnavailable) || len(reports) != 0 {
+				t.Fatalf("while catalog probe held open, source() = (%+v, %v), want ErrCatalogUnavailable with no reports", reports, err)
+			}
+			claudeCfg := workflowconfig.AgentBackend{ID: "claude", Kind: workflowconfig.AgentBackendClaudeCode}
+			if claudeModels, claudeErr := cachedProviderModels(usage)(t.Context(), claudeCfg); claudeErr != nil || claudeModels != nil {
+				t.Fatalf("cachedProviderModels(claude) while cold = (%+v, %v), want (nil, nil)", claudeModels, claudeErr)
 			}
 
 			// Release the first probe (ListModels fails transiently, ReadCapacity succeeds at 18%):
@@ -1113,6 +1120,7 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 			var hbMu sync.Mutex
 			var received [][]providercapacity.Report
 			var heartbeater remoterunner.Heartbeater
+			var schedulingSource orchestrator.SchedulingSource
 			hbReceived := make(chan struct{}, 8)
 			hubServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
@@ -1140,6 +1148,10 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 					default:
 					}
 					_ = json.NewEncoder(w).Encode(map[string]any{})
+				case strings.Contains(r.URL.Path, "/policy"):
+					_ = json.NewEncoder(w).Encode(map[string]any{})
+				case strings.HasSuffix(r.URL.Path, "/claims"):
+					_ = json.NewEncoder(w).Encode(map[string]any{"claims": []any{}})
 				default:
 					http.NotFound(w, r)
 				}
@@ -1238,11 +1250,12 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 					}
 					src, err := newHubScheduling(ctx, g, version, opts...)
 					if err == nil {
+						hbMu.Lock()
+						schedulingSource = src
 						if hb, ok := src.(remoterunner.Heartbeater); ok {
-							hbMu.Lock()
 							heartbeater = hb
-							hbMu.Unlock()
 						}
+						hbMu.Unlock()
 					}
 					return src, err
 				})
@@ -1268,6 +1281,30 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 				t.Fatalf("startRemoteRunner exited before initial heartbeat: %v", err)
 			case <-ctx.Done():
 				t.Fatal("timed out waiting for non-blocking heartbeat")
+			}
+
+			hbMu.Lock()
+			pendingBatches := slices.Clone(received)
+			sched := schedulingSource
+			hbMu.Unlock()
+			for i, batch := range pendingBatches {
+				if len(batch) != 0 {
+					t.Fatalf("pending heartbeat batch[%d] = %+v, want empty reports while catalog discovery is pending", i, batch)
+				}
+			}
+			if sched == nil {
+				t.Fatal("scheduling source not captured")
+			}
+			testPolicy := policy.Descriptor{
+				SourceRevision: strings.Repeat("a", 40),
+				SourceDigest:   policy.Digest([]byte("source")),
+				ConfigDigest:   policy.Digest([]byte("config")),
+				Gates:          policy.Gates{Kind: "command", PlanReview: "human", PlanStopDigest: policy.Digest([]byte("Plan Review")), AutomatedReview: "optional", MergeMethod: "squash"},
+			}.WithID()
+			if !tc.cloudWorkflow {
+				if _, claimErr := sched.FetchCandidateIssues(ctx, orchestrator.SchedulingRequest{ProjectID: "native", Policy: testPolicy}); !errors.Is(claimErr, orchestrator.ErrSchedulingUnavailable) || !errors.Is(claimErr, providercapacity.ErrCatalogUnavailable) {
+					t.Fatalf("FetchCandidateIssues while catalog discovery pending = %v, want ErrSchedulingUnavailable wrapping ErrCatalogUnavailable", claimErr)
+				}
 			}
 
 			releaseOnce.Do(func() { close(releaseCatalog) })
@@ -1487,4 +1524,93 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.w.Write(p)
+}
+
+func TestProviderUsagePollerClaudeAndPiAuthHandling(t *testing.T) {
+	t.Run("claude logged in without email or billing records unknown availability with poll timestamp", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		workflowPath := filepath.Join(root, "WORKFLOW.md")
+		if err := os.WriteFile(workflowPath, []byte("---\nagents:\n  backends:\n    - id: claude\n      kind: claude_code\n---\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := globalconfig.Config{
+			Projects: []globalconfig.Project{{ID: "native", Workflow: workflowPath, Workdir: root, Weight: 1}},
+		}
+		usage := &runner.ProviderUsage{}
+		pollTime := time.Date(2026, time.December, 7, 18, 0, 0, 0, time.UTC)
+		poller := providerUsagePoller{
+			configuration: func() globalconfig.Config { return cfg },
+			usage:         usage,
+			now:           func() time.Time { return pollTime },
+			timeout:       5 * time.Second,
+			buildBackend: func(workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+				return claudecode.NewAgentBackend(claudecode.Options{
+					CommandFactoryWithArgs: func(ctx context.Context, _ []string) *exec.Cmd {
+						return exec.CommandContext(ctx, "sh", "-c", `printf '{"loggedIn":true}'`)
+					},
+				})
+			},
+		}
+		poller.pollOnce(t.Context())
+
+		snap := usage.Snapshot("claude")
+		if snap.Availability != "unknown" || !snap.StatusObservedAt.Equal(pollTime) || snap.Billing != "unknown" || snap.AccountLabel != "" {
+			t.Fatalf("claude snapshot = %+v, want unknown availability at %v with empty label and unknown billing", snap, pollTime)
+		}
+	})
+
+	t.Run("pi unavailable home preserves prior observation and logs one classified warning", func(t *testing.T) {
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+		t.Setenv("HOME", "")
+		t.Setenv("USERPROFILE", "")
+
+		root := t.TempDir()
+		workflowPath := filepath.Join(root, "WORKFLOW.md")
+		if err := os.WriteFile(workflowPath, []byte("---\nagents:\n  backends:\n    - id: pi\n      kind: pi_agent\n      provider: anthropic\n---\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := globalconfig.Config{
+			Projects: []globalconfig.Project{{ID: "native", Workflow: workflowPath, Workdir: root, Weight: 1}},
+		}
+		usage := &runner.ProviderUsage{}
+		priorTime := time.Date(2026, time.December, 7, 17, 0, 0, 0, time.UTC)
+		pct := 22.0
+		usage.ObserveAccount("pi", "acc_pi", "pi@example.com")
+		usage.ObserveBilling("pi", "subscription")
+		usage.Observe("pi", &telemetry.RateLimits{
+			Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &pct, ObservedAt: &priorTime},
+		})
+
+		var logBuf bytes.Buffer
+		poller := providerUsagePoller{
+			configuration: func() globalconfig.Config { return cfg },
+			usage:         usage,
+			now:           func() time.Time { return priorTime.Add(time.Hour) },
+			timeout:       5 * time.Second,
+			logger:        slog.New(slog.NewTextHandler(&logBuf, nil)),
+			buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+				return piagent.NewAgentBackend(piagent.Options{
+					BackendID: backend.ID,
+					Provider:  backend.Provider,
+					CommandFactory: func(ctx context.Context, _ []string) *exec.Cmd {
+						return exec.CommandContext(ctx, "sh", "-c", `printf 'pi 1.0.0\n'`)
+					},
+				})
+			},
+		}
+		poller.pollOnce(t.Context())
+
+		snap := usage.Snapshot("pi")
+		if snap.Availability != "available" || !snap.StatusObservedAt.Equal(priorTime) || snap.AccountLabel != "pi@example.com" || snap.Billing != "subscription" || firstPercent(snap.Windows) != 22 {
+			t.Fatalf("pi snapshot after unavailable home = %+v, want prior valid observation preserved", snap)
+		}
+		logs := logBuf.String()
+		if count := strings.Count(logs, "provider status poll failed"); count != 1 {
+			t.Fatalf("warning count = %d, want 1; logs=%s", count, logs)
+		}
+		if !strings.Contains(logs, "backend=pi") || !strings.Contains(logs, "error=provider_error") {
+			t.Fatalf("logs = %q, want backend=pi and classified error=provider_error", logs)
+		}
+	})
 }

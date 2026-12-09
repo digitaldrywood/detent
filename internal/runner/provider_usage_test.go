@@ -1078,6 +1078,47 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 	})
 }
 
+func TestProviderUsageModelCatalogTurnoverAtLimit(t *testing.T) {
+	t.Parallel()
+
+	usage := &ProviderUsage{}
+	base := time.Date(2026, time.December, 7, 12, 0, 0, 0, time.UTC)
+	for i := range maxModelCatalogEntries {
+		id := fmt.Sprintf("identity-%02d", i)
+		if err := usage.ObserveModels("codex", id, []AgentModel{{ID: fmt.Sprintf("gpt-%02d", i), Model: fmt.Sprintf("gpt-%02d", i)}}, base.Add(time.Duration(i)*time.Minute)); err != nil {
+			t.Fatalf("ObserveModels(%s) = %v", id, err)
+		}
+	}
+
+	if err := usage.ObserveModels("codex", "identity-00", []AgentModel{{ID: "gpt-00-refreshed", Model: "gpt-00-refreshed"}}, base.Add(2*time.Hour)); err != nil {
+		t.Fatalf("refresh identity-00 = %v", err)
+	}
+
+	if err := usage.ObserveModels("codex", "identity-64", []AgentModel{{ID: "gpt-64", Model: "gpt-64"}}, base.Add(3*time.Hour)); err != nil {
+		t.Fatalf("ObserveModels(identity-64) = %v", err)
+	}
+	if models, ok, err := usage.ModelCatalogStatus("codex", "identity-64"); !ok || err != nil || len(models) != 1 || models[0].ID != "gpt-64" {
+		t.Fatalf("ModelCatalogStatus(identity-64) = (%+v, %t, %v), want gpt-64", models, ok, err)
+	}
+	if _, ok, err := usage.ModelCatalogStatus("codex", "identity-01"); ok || err != nil {
+		t.Fatalf("ModelCatalogStatus(identity-01) = (ok=%t, err=%v), want evicted", ok, err)
+	}
+	if models, ok, err := usage.ModelCatalogStatus("codex", "identity-00"); !ok || err != nil || len(models) != 1 || models[0].ID != "gpt-00-refreshed" {
+		t.Fatalf("ModelCatalogStatus(identity-00) = (%+v, %t, %v), want refreshed entry retained", models, ok, err)
+	}
+
+	usage.ObserveModelCatalogError("codex", "identity-65", ErrSubscriptionAuthRequired, base.Add(4*time.Hour))
+	if _, ok, err := usage.ModelCatalogStatus("codex", "identity-65"); ok || !errors.Is(err, ErrSubscriptionAuthRequired) {
+		t.Fatalf("ModelCatalogStatus(identity-65) = (ok=%t, err=%v), want ErrSubscriptionAuthRequired", ok, err)
+	}
+	if _, ok, err := usage.ModelCatalogStatus("codex", "identity-02"); ok || err != nil {
+		t.Fatalf("ModelCatalogStatus(identity-02) = (ok=%t, err=%v), want evicted", ok, err)
+	}
+	if len(usage.modelCatalogs) != maxModelCatalogEntries {
+		t.Fatalf("len(modelCatalogs) = %d, want bounded %d", len(usage.modelCatalogs), maxModelCatalogEntries)
+	}
+}
+
 type pollCatalogCapacityBackend struct {
 	account string
 	list    func(context.Context, AgentProcessRequest) ([]AgentModel, error)

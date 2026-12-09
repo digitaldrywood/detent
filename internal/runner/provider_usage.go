@@ -231,6 +231,28 @@ func validateModelCatalog(models []AgentModel) error {
 	return nil
 }
 
+const maxModelCatalogEntries = 64
+
+func (u *ProviderUsage) evictOldestModelCatalogLocked() {
+	var (
+		oldestKey modelCatalogKey
+		oldestAt  time.Time
+		found     bool
+	)
+	for k, v := range u.modelCatalogs {
+		if !found ||
+			v.observedAt.Before(oldestAt) ||
+			(v.observedAt.Equal(oldestAt) && (k.backend < oldestKey.backend || (k.backend == oldestKey.backend && k.identity < oldestKey.identity))) {
+			oldestKey = k
+			oldestAt = v.observedAt
+			found = true
+		}
+	}
+	if found {
+		delete(u.modelCatalogs, oldestKey)
+	}
+}
+
 func (u *ProviderUsage) ObserveModels(backend, identity string, models []AgentModel, observedAt time.Time) error {
 	if u == nil || backend == "" {
 		return nil
@@ -244,8 +266,8 @@ func (u *ProviderUsage) ObserveModels(backend, identity string, models []AgentMo
 		u.modelCatalogs = make(map[modelCatalogKey]providerModelCatalog)
 	}
 	key := modelCatalogKey{backend: backend, identity: identity}
-	if _, exists := u.modelCatalogs[key]; !exists && len(u.modelCatalogs) >= 64 {
-		return nil
+	if _, exists := u.modelCatalogs[key]; !exists && len(u.modelCatalogs) >= maxModelCatalogEntries {
+		u.evictOldestModelCatalogLocked()
 	}
 	if !observedAt.IsZero() {
 		observedAt = observedAt.UTC()
@@ -280,8 +302,8 @@ func (u *ProviderUsage) ObserveModelCatalogError(backend, identity string, err e
 				return
 			}
 		}
-	} else if len(u.modelCatalogs) >= 64 {
-		return
+	} else if len(u.modelCatalogs) >= maxModelCatalogEntries {
+		u.evictOldestModelCatalogLocked()
 	}
 	u.modelCatalogs[key] = providerModelCatalog{
 		observedAt: observedAt,
