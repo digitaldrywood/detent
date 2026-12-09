@@ -1777,6 +1777,34 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 					return keep
 				},
 			},
+			{
+				name: "restored directory with dangling .git pointer after registration removal",
+				replace: func(t *testing.T, backend *LocalGit, info Info) string {
+					record, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(info.Path))
+					if err != nil {
+						t.Fatal(err)
+					}
+					gitPointer, err := os.ReadFile(filepath.Join(info.Path, ".git"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.RemoveAll(record.WorktreeGitDir); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.RemoveAll(info.Path); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.MkdirAll(info.Path, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(info.Path, ".git"), gitPointer, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					keep := filepath.Join(info.Path, "unpublished.txt")
+					retentionFixture(t, keep, now.Add(-2*time.Hour))
+					return keep
+				},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -1788,13 +1816,23 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				}
 				keep := tc.replace(t, backend, info)
 
+				restarted, err := NewLocalGit(LocalGitOptions{
+					Root:       backend.root,
+					SourceRoot: backend.sourceRoot,
+					AutoBranch: true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+
 				request := RetentionRequest{
 					Now: now,
 					Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
 						return map[string]time.Time{issue.ID: now.Add(-2 * time.Hour)}, nil
 					},
 				}
-				totals, err := backend.SweepRetention(t.Context(), request)
+				totals, err := restarted.SweepRetention(t.Context(), request)
 				if err == nil {
 					t.Fatalf("expected ownership mismatch error, got nil (totals=%+v)", totals)
 				}
@@ -2072,11 +2110,266 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		}
 	})
 
+	t.Run("attempt discovery fails closed on unreadable or mismatched ownership record", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			corrupt func(t *testing.T, backend *LocalGit, info Info)
+		}{
+			{
+				name: "mismatched source common dir",
+				corrupt: func(t *testing.T, backend *LocalGit, info Info) {
+					otherSource := initSourceRepo(t)
+					otherCommon, err := gitCommonDir(t.Context(), otherSource)
+					if err != nil {
+						t.Fatal(err)
+					}
+					record, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(info.Path))
+					if err != nil {
+						t.Fatal(err)
+					}
+					record.SourceCommonDir = otherCommon
+					if err := backend.writeOwnershipRecord(record); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "unreadable corrupt ownership record",
+				corrupt: func(t *testing.T, backend *LocalGit, info Info) {
+					recPath := filepath.Join(backend.root, cleanupOwnershipRecordRelativePath(info.Path))
+					if err := os.WriteFile(recPath, []byte("{corrupt-json"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				backend := retentionBackend(t)
+				attempt := AttemptWorkspace{
+					Organization: "org_first",
+					Project:      "prj_example",
+					Attempt:      "attempt_55555555555555555555555555555555",
+				}
+				issue := Issue{ID: "wi_attempt_mismatch", Identifier: "prj_example#555", AttemptWorkspace: attempt}
+				info, err := backend.Create(t.Context(), issue)
+				if err != nil {
+					t.Fatal(err)
+				}
+				keep := filepath.Join(info.Path, "unpublished.txt")
+				retentionFixture(t, keep, now.Add(-2*time.Hour))
+				execDir := filepath.Join(backend.root, attempt.Key()+"-execution")
+				execFile := filepath.Join(execDir, "worker-1", "scratch.txt")
+				retentionFixture(t, execFile, now.Add(-2*time.Hour))
+				if err := os.Chtimes(info.Path, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(execDir, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+				tc.corrupt(t, backend, info)
+
+				totals, err := backend.SweepRetention(t.Context(), RetentionRequest{
+					Now:          now,
+					Organization: "org_first",
+					Project:      "prj_example",
+				})
+				if err == nil {
+					t.Fatalf("expected ownership verification error, got nil (totals=%+v)", totals)
+				}
+				if totals.Workspaces.Count != 0 || totals.Attempts.Count != 0 || totals.Ownership.Count != 0 {
+					t.Fatalf("unexpected removals on invalid attempt ownership record: %+v", totals)
+				}
+				if _, err := os.Stat(keep); err != nil {
+					t.Fatalf("checkout content was removed despite invalid ownership record: %v", err)
+				}
+				if _, err := os.Stat(execFile); err != nil {
+					t.Fatalf("sibling execution dir was removed despite invalid ownership record: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("preserves sibling execution dir across root page boundaries while checkout is held", func(t *testing.T) {
+		t.Parallel()
+		backend := retentionBackend(t)
+		heldAttempt := AttemptWorkspace{
+			Organization: "org_first",
+			Project:      "prj_example",
+			Attempt:      "attempt_66666666666666666666666666666666",
+		}
+		heldIssue := Issue{ID: "wi_held_paged", Identifier: "prj_example#666", AttemptWorkspace: heldAttempt}
+		heldInfo, err := backend.Create(t.Context(), heldIssue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		heldExecDir := filepath.Join(backend.root, heldAttempt.Key()+"-execution")
+		heldExecFile := filepath.Join(heldExecDir, "worker-1", "state.txt")
+		retentionFixture(t, heldExecFile, now.Add(-2*time.Hour))
+		if err := os.Chtimes(heldInfo.Path, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(heldExecDir, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+
+		releaseSession, err := HoldSession(t.Context(), heldInfo.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessionReleased := false
+		t.Cleanup(func() {
+			if !sessionReleased {
+				releaseSession()
+			}
+		})
+
+		otherCount := maxAttemptRootScans + 20
+		otherExecDirs := make([]string, 0, otherCount)
+		for i := range otherCount {
+			attempt := AttemptWorkspace{
+				Organization: "org_first",
+				Project:      "prj_example",
+				Attempt:      fmt.Sprintf("attempt_%032x", 0x7000+i),
+			}
+			execDir := filepath.Join(backend.root, attempt.Key()+"-execution")
+			retentionFixture(t, filepath.Join(execDir, "worker-1", "scratch.txt"), now.Add(-2*time.Hour))
+			if err := os.Chtimes(execDir, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			otherExecDirs = append(otherExecDirs, execDir)
+		}
+
+		req := RetentionRequest{Now: now, Organization: "org_first", Project: "prj_example"}
+		for pass := 1; pass <= 8; pass++ {
+			if _, err := backend.SweepRetention(t.Context(), req); err != nil {
+				t.Fatalf("held pass %d error = %v", pass, err)
+			}
+			if _, err := os.Stat(heldExecFile); err != nil {
+				t.Fatalf("pass %d removed held sibling execution dir across page boundary: %v", pass, err)
+			}
+		}
+		for _, execDir := range otherExecDirs {
+			if _, err := os.Stat(execDir); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("unrelated orphan execution dir still exists after bounded passes: %s (%v)", execDir, err)
+			}
+		}
+
+		releaseSession()
+		sessionReleased = true
+		for pass := 1; pass <= 4; pass++ {
+			if _, err := backend.SweepRetention(t.Context(), req); err != nil {
+				t.Fatalf("post-release pass %d error = %v", pass, err)
+			}
+			_, wsErr := os.Stat(heldInfo.Path)
+			_, execErr := os.Stat(heldExecDir)
+			if errors.Is(wsErr, fs.ErrNotExist) && errors.Is(execErr, fs.ErrNotExist) {
+				break
+			}
+		}
+		if _, err := os.Stat(heldInfo.Path); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("released checkout still exists: %v", err)
+		}
+		if _, err := os.Stat(heldExecDir); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("released sibling execution dir still exists: %v", err)
+		}
+	})
+
+	t.Run("preserves registered nonterminal and lookup-failed attempt scratch beneath expired checkout", func(t *testing.T) {
+		t.Parallel()
+		backend := retentionBackend(t)
+		t.Cleanup(func() { _ = os.RemoveAll(workerScratchGroup(backend.root)) })
+
+		issue := Issue{ID: "wi_scratch_state", Identifier: "repo#1015"}
+		info, err := backend.Create(t.Context(), issue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scratchPath, err := PrepareWorkerScratch(t.Context(), info.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scratchFile := filepath.Join(scratchPath, "job.tmp")
+		retentionFixture(t, scratchFile, now.Add(-2*time.Hour))
+		if err := os.Chtimes(scratchPath, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+
+		var stateRegistered, stateTerminal bool
+		var stateErr error
+		makeReq := func(at time.Time) RetentionRequest {
+			return RetentionRequest{
+				Now: at,
+				Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+					return map[string]time.Time{issue.ID: now.Add(-2 * time.Hour)}, nil
+				},
+				ScratchState: func(_ context.Context, path string) (bool, bool, error) {
+					if filepath.Clean(path) == filepath.Clean(scratchPath) {
+						return stateRegistered, stateTerminal, stateErr
+					}
+					return false, true, nil
+				},
+			}
+		}
+
+		// Pass 1: registered nonterminal attempt with no live PID; checkout retires, scratch and ownership record stay.
+		stateRegistered, stateTerminal, stateErr = true, false, nil
+		totals1, err1 := backend.SweepRetention(t.Context(), makeReq(now))
+		if err1 != nil {
+			t.Fatalf("pass 1 error = %v", err1)
+		}
+		if totals1.Workspaces.Count != 1 || totals1.Attempts.Count != 0 || totals1.Ownership.Count != 0 {
+			t.Fatalf("pass 1 unexpected totals: %+v", totals1)
+		}
+		if _, err := os.Stat(scratchFile); err != nil {
+			t.Fatalf("pass 1 removed registered nonterminal attempt scratch: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(backend.root, cleanupOwnershipRecordRelativePath(info.Path))); err != nil {
+			t.Fatalf("pass 1 dropped ownership record while attempt scratch was nonterminal: %v", err)
+		}
+
+		// Pass 2: ScratchState lookup fails; attempt scratch and ownership record still survive.
+		stateRegistered, stateTerminal, stateErr = false, false, errors.New("scratch state unavailable")
+		totals2, err2 := backend.SweepRetention(t.Context(), makeReq(now.Add(initialRetentionFailureBackoff+time.Minute)))
+		if err2 == nil {
+			t.Fatalf("pass 2 expected ScratchState error, got nil (totals=%+v)", totals2)
+		}
+		if totals2.Attempts.Count != 0 || totals2.Ownership.Count != 0 {
+			t.Fatalf("pass 2 unexpected removals on ScratchState error: %+v", totals2)
+		}
+		if _, err := os.Stat(scratchFile); err != nil {
+			t.Fatalf("pass 2 removed attempt scratch when ScratchState failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(backend.root, cleanupOwnershipRecordRelativePath(info.Path))); err != nil {
+			t.Fatalf("pass 2 dropped ownership record when ScratchState failed: %v", err)
+		}
+
+		// Pass 3: ScratchState authorizes terminal cleanup; attempt scratch, parent and ownership record retire.
+		stateRegistered, stateTerminal, stateErr = true, true, nil
+		totals3, err3 := backend.SweepRetention(t.Context(), makeReq(now.Add(4*initialRetentionFailureBackoff)))
+		if err3 != nil {
+			t.Fatalf("pass 3 error = %v", err3)
+		}
+		if totals3.Attempts.Count != 1 || totals3.Ownership.Count != 1 {
+			t.Fatalf("pass 3 unexpected totals: %+v", totals3)
+		}
+		if _, err := os.Stat(WorkerScratchRoot(info.Path)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("pass 3 did not retire scratch root after terminal authorization: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(backend.root, cleanupOwnershipRecordRelativePath(info.Path))); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("pass 3 did not retire ownership record after scratch cleanup: %v", err)
+		}
+	})
+
 	t.Run("bounds attempt root directory enumeration per pass and reaches remaining entries on later passes", func(t *testing.T) {
 		t.Parallel()
 		backend := retentionBackend(t)
+		t.Cleanup(func() { _ = os.RemoveAll(workerScratchGroup(backend.root)) })
 		totalDirs := maxAttemptRootScans + 10
 		execDirs := make([]string, 0, totalDirs)
+		scratchDirs := make([]string, 0, totalDirs)
+		scratchGroup := workerScratchGroup(backend.root)
 		for i := range totalDirs {
 			attempt := AttemptWorkspace{
 				Organization: "org_first",
@@ -2089,23 +2382,59 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			execDirs = append(execDirs, execDir)
+
+			scratchParent := filepath.Join(scratchGroup, fmt.Sprintf("orphan-ws-%03d", i))
+			scratchAttempt := filepath.Join(scratchParent, fmt.Sprintf("attempt-orphan-%03d", i))
+			retentionFixture(t, filepath.Join(scratchAttempt, "job.tmp"), now.Add(-2*time.Hour))
+			if err := os.Chtimes(scratchAttempt, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			scratchDirs = append(scratchDirs, scratchAttempt)
 		}
 
 		var rootPages []int
+		var scratchGroupPages []int
+		var passRootCalls int
 		backend.onRetentionDirPage = func(dir string, count int) {
-			if dir == "." {
+			switch dir {
+			case ".":
+				passRootCalls++
 				rootPages = append(rootPages, count)
+			case scratchGroup:
+				scratchGroupPages = append(scratchGroupPages, count)
 			}
 		}
 
-		req := RetentionRequest{Now: now, Organization: "org_first", Project: "prj_example"}
-		totalRemoved := 0
-		for pass := 1; pass <= 6 && totalRemoved < totalDirs; pass++ {
-			totals, err := backend.SweepRetention(t.Context(), req)
-			if err != nil {
+		req := RetentionRequest{
+			Now:          now,
+			Organization: "org_first",
+			Project:      "prj_example",
+			ScratchState: func(context.Context, string) (bool, bool, error) {
+				return false, true, nil
+			},
+		}
+		for pass := 1; pass <= 8; pass++ {
+			passRootCalls = 0
+			if _, err := backend.SweepRetention(t.Context(), req); err != nil {
 				t.Fatalf("pass %d error = %v", pass, err)
 			}
-			totalRemoved += totals.Attempts.Count
+			if passRootCalls != 1 {
+				t.Fatalf("pass %d enumerated root %d times, want 1", pass, passRootCalls)
+			}
+			remaining := 0
+			for _, d := range execDirs {
+				if _, err := os.Stat(d); err == nil {
+					remaining++
+				}
+			}
+			for _, d := range scratchDirs {
+				if _, err := os.Stat(d); err == nil {
+					remaining++
+				}
+			}
+			if remaining == 0 {
+				break
+			}
 		}
 		if len(rootPages) < 2 {
 			t.Fatalf("expected multiple bounded root enumeration passes, got %v", rootPages)
@@ -2115,12 +2444,22 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				t.Fatalf("pass %d enumerated %d root entries, exceeds bound %d (pages=%v)", idx+1, pageSize, maxAttemptRootScans, rootPages)
 			}
 		}
-		if totalRemoved != totalDirs {
-			t.Fatalf("removed %d of %d attempt execution dirs across bounded passes (pages=%v)", totalRemoved, totalDirs, rootPages)
+		if len(scratchGroupPages) < 2 {
+			t.Fatalf("expected multiple bounded scratch group enumeration passes, got %v", scratchGroupPages)
+		}
+		for idx, pageSize := range scratchGroupPages {
+			if pageSize > maxAttemptRootScans {
+				t.Fatalf("pass %d enumerated %d scratch group entries, exceeds bound %d (pages=%v)", idx+1, pageSize, maxAttemptRootScans, scratchGroupPages)
+			}
 		}
 		for _, execDir := range execDirs {
 			if _, err := os.Stat(execDir); !errors.Is(err, fs.ErrNotExist) {
 				t.Fatalf("attempt execution dir still exists after bounded passes: %s (%v)", execDir, err)
+			}
+		}
+		for _, scratchDir := range scratchDirs {
+			if _, err := os.Stat(scratchDir); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("external scratch attempt dir still exists after bounded passes: %s (%v)", scratchDir, err)
 			}
 		}
 	})

@@ -313,6 +313,8 @@ type LocalGit struct {
 	onRetentionDirPage     func(string, int)
 	ownershipRegistryPager *retentionDirPager
 	attemptRootPager       *retentionDirPager
+	attemptExecTracker     *attemptExecTracker
+	scratchBasePagers      map[string]*retentionDirPager
 	retentionCursorMu      sync.Mutex
 	attemptCheckoutCursor  string
 	attemptExecCursor      string
@@ -456,6 +458,10 @@ func ReconfigureBackendContext(ctx context.Context, current Backend, kind string
 				next.cleanupInventory = previous.cleanupInventory
 				next.ownershipRegistryPager = previous.ownershipRegistryPager
 				next.attemptRootPager = previous.attemptRootPager
+				next.attemptExecTracker = previous.attemptExecTracker
+				previous.retentionCursorMu.Lock()
+				next.scratchBasePagers = previous.scratchBasePagers
+				previous.retentionCursorMu.Unlock()
 			}
 		}
 	case *Filesystem:
@@ -524,6 +530,7 @@ func newLocalGitContext(ctx context.Context, opts LocalGitOptions, policy *commi
 		cleanupInventory:       &cleanupInventoryScanner{},
 		ownershipRegistryPager: &retentionDirPager{},
 		attemptRootPager:       &retentionDirPager{},
+		attemptExecTracker:     &attemptExecTracker{},
 		createMu:               &sync.Mutex{},
 		commits:                commits,
 		root:                   root,
