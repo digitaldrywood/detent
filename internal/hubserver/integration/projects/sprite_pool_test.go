@@ -1749,6 +1749,9 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 		allowed            bool
 		status             string
 		steps              []projectops.SpriteLoginStep
+		afterChecks        *runnerauth.LocalChecks
+		afterStatus        string
+		afterSteps         []projectops.SpriteLoginStep
 	}{
 		{name: "no setup observation withholds unknown provider and GitHub commands", status: "awaiting_setup"},
 		{name: "unobserved isolation IDs cannot identify the provider kind", backendIDs: []string{"design", "codex"}, status: "awaiting_setup"},
@@ -1765,6 +1768,7 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 		{name: "signing-only failure", checks: &spriteMemberReady, problems: []runnerauth.Problem{commitSigningProblem}, allowed: true, status: "ready", steps: []projectops.SpriteLoginStep{{Check: "commit_signing"}}},
 		{name: "login and signing both pending", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"claude_code"}}, problems: []runnerauth.Problem{commitSigningProblem}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "provider", Command: "claude auth login"}, {Check: "commit_signing"}}},
 		{name: "unallocated member with provider sign-in problem", unallocated: true, checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "failed", ProviderKinds: []string{"codex"}, BackendSignIn: []runnerauth.BackendSignIn{{ID: "codex", Kind: "codex", Status: runnerauth.BackendSignInFailed}}}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "provider", Command: "codex login --device-auth"}}},
+		{name: "unallocated member with GitHub checkout authentication failure clears when checkout passes", unallocated: true, checks: &runnerauth.LocalChecks{Checkout: "failed", CheckoutMessage: "authentication failed", CheckoutFix: "gh auth login --hostname github.com --git-protocol https", Doctor: "passed", Provider: "passed", ProviderKinds: []string{"codex"}}, status: "awaiting_login", steps: []projectops.SpriteLoginStep{{Check: "github", Command: "gh auth login --hostname github.com --git-protocol https"}, {Check: "github", Command: "gh auth setup-git"}}, afterChecks: &spriteMemberReady, afterStatus: "ready"},
 		{name: "Pi backend without authentication status", checks: &runnerauth.LocalChecks{Checkout: "passed", Doctor: "passed", Provider: "pending", ProviderKinds: []string{"pi_agent"}}, allowed: true, status: "ready"},
 		{name: "verified sleeping member", checks: &spriteMemberReady, heartbeatAgo: time.Minute, allowed: true, status: "sleeping"},
 		{name: "failed wake is unreachable", checks: &spriteMemberReady, heartbeatAgo: time.Minute, wakeFailed: true, allowed: true, status: "unreachable"},
@@ -1870,6 +1874,26 @@ func TestProjectSpriteLoginReadiness(t *testing.T) {
 			for i, step := range view.Members[0].WaitingFor {
 				if step != test.steps[i] {
 					t.Fatalf("waiting_for[%d]=%+v, want %+v", i, step, test.steps[i])
+				}
+			}
+			if test.afterChecks != nil {
+				body := map[string]any{"display_name": runner.DisplayName, "capacity": runner.Capacity, "version": runner.Version, "sprite_name": runner.SpriteName, "local_checks": test.afterChecks}
+				response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/machines/"+string(runner.MachineID)+"/heartbeat", runner.Credential, body)
+				hubfixture.RequireStatus(t, response, http.StatusOK)
+				response = hubfixture.Request(t, f.Hub.Handler(), http.MethodGet, poolPath, hubfixture.AdminToken, nil)
+				hubfixture.RequireStatus(t, response, http.StatusOK)
+				var updated projectops.SpritePoolView
+				hubfixture.Decode(t, response, &updated)
+				if len(updated.Members) != 1 || updated.Members[0].Status != test.afterStatus {
+					t.Fatalf("after update members=%+v, want status %s", updated.Members, test.afterStatus)
+				}
+				if len(updated.Members[0].WaitingFor) != len(test.afterSteps) {
+					t.Fatalf("after update waiting for %+v, want %+v", updated.Members[0].WaitingFor, test.afterSteps)
+				}
+				for i, step := range updated.Members[0].WaitingFor {
+					if step != test.afterSteps[i] {
+						t.Fatalf("after update waiting_for[%d]=%+v, want %+v", i, step, test.afterSteps[i])
+					}
 				}
 			}
 		})

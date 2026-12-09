@@ -642,7 +642,7 @@ func (s *SpriteService) DescribeSpritePoolMembers(ctx context.Context, scope hub
 		if member.RunnerID == "" {
 			continue
 		}
-		runner, err := s.SpritePoolRunner(ctx, scope, member.RunnerID)
+		runner, projectChecks, err := s.spritePoolRunnerRecord(ctx, scope, member.RunnerID)
 		if err != nil {
 			return err
 		}
@@ -653,16 +653,18 @@ func (s *SpriteService) DescribeSpritePoolMembers(ctx context.Context, scope hub
 		failed := spriteFactValue(facts.WakeFailedAt)
 		var checks runnerauth.LocalChecks
 		observed := false
-		if err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
-			var err error
-			checks, err = r.RunnerLocalChecks(ctx, member.RunnerID, member.AllocationProjectID)
-			observed = err == nil
-			if errors.Is(err, corestore.ErrNotFound) {
-				return nil
+		if member.AllocationProjectID != "" {
+			if err := s.accessRead(ctx, scope.Organization, func(r tenantstore.Reader) error {
+				var err error
+				checks, err = r.RunnerLocalChecks(ctx, member.RunnerID, member.AllocationProjectID)
+				observed = err == nil
+				if errors.Is(err, corestore.ErrNotFound) {
+					return nil
+				}
+				return err
+			}); err != nil {
+				return err
 			}
-			return err
-		}); err != nil {
-			return err
 		}
 		failedAt, parseErr := hubapi.ParseTimeValue(failed)
 		if runner.State != "active" || runner.Health == "revoked" || runner.Health == "expired" || parseErr == nil && !failedAt.IsZero() && !failedAt.Before(runner.LastHeartbeatAt) {
@@ -683,7 +685,7 @@ func (s *SpriteService) DescribeSpritePoolMembers(ctx context.Context, scope hub
 				}
 				member.WaitingFor = spriteSigningSteps(runner.Problems, member.AllocationProjectID)
 			} else {
-				member.WaitingFor = spriteProblemSteps(runner.Problems)
+				member.WaitingFor = spriteProblemSteps(runner, projectChecks, scope.Project)
 				if slices.ContainsFunc(member.WaitingFor, func(step SpriteLoginStep) bool { return step.Check == "provider" || step.Check == "github" }) {
 					member.Status = "awaiting_login"
 					continue
@@ -833,14 +835,26 @@ func spriteSigningSteps(problems []runnerauth.Problem, project tracker.ProjectID
 	return nil
 }
 
-func spriteProblemSteps(problems []runnerauth.Problem) []SpriteLoginStep {
+func spriteProblemSteps(runner runnerauth.Runner, projectChecks map[tracker.ProjectID]runnerauth.LocalChecks, scopeProject tracker.ProjectID) []SpriteLoginStep {
 	var steps []SpriteLoginStep
-	for _, problem := range problems {
+	for _, problem := range runner.Problems {
+		if problem.ProjectID != "" && (!runner.AllowsProject(tracker.ProjectID(problem.ProjectID)) || scopeProject != "" && problem.ProjectID != string(scopeProject)) {
+			continue
+		}
 		if problem.Message == "not signed in" && problem.FixCommand != "" && !slices.ContainsFunc(steps, func(step SpriteLoginStep) bool { return step.Command == problem.FixCommand }) {
 			steps = append(steps, SpriteLoginStep{Check: "provider", Command: problem.FixCommand})
 		}
 	}
-	steps = append(steps, spriteSigningSteps(problems, "")...)
+	for project, checks := range projectChecks {
+		if !runner.AllowsProject(project) || scopeProject != "" && project != scopeProject {
+			continue
+		}
+		if checks.Checkout != "passed" && strings.Contains(checks.CheckoutFix, "gh auth") {
+			steps = append(steps, SpriteLoginStep{Check: "github", Command: spriteGitHubLoginCommand}, SpriteLoginStep{Check: "github", Command: "gh auth setup-git"})
+			break
+		}
+	}
+	steps = append(steps, spriteSigningSteps(runner.Problems, scopeProject)...)
 	return steps
 }
 
@@ -1232,10 +1246,16 @@ func (s *SpriteService) SpritePoolRecordAuthority(ctx context.Context, scope hub
 }
 
 func (s *SpriteService) SpritePoolRunner(ctx context.Context, scope hubscope.NativeScope, id string) (runnerauth.Runner, error) {
+	result, _, err := s.spritePoolRunnerRecord(ctx, scope, id)
+	return result, err
+}
+
+func (s *SpriteService) spritePoolRunnerRecord(ctx context.Context, scope hubscope.NativeScope, id string) (runnerauth.Runner, map[tracker.ProjectID]runnerauth.LocalChecks, error) {
 	var result runnerauth.Runner
+	var checks map[tracker.ProjectID]runnerauth.LocalChecks
 	repository, ok := s.deps.Repository.(tenantstore.SnapshotRepository)
 	if !ok {
-		return result, hubapi.NativeWorkItemStorageUnavailable()
+		return result, nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
 	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		if err := s.deps.Auth.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
@@ -1255,9 +1275,10 @@ func (s *SpriteService) SpritePoolRunner(ctx context.Context, scope hubscope.Nat
 			return err
 		}
 		result = s.deps.Runtime.RunnerFromRoutingRecord(record, now, urgent)
+		checks = record.Record.Checks
 		return nil
 	})
-	return result, hubapi.ProjectRecordError(err)
+	return result, checks, hubapi.ProjectRecordError(err)
 }
 
 func (s *SpriteService) updateSpritePoolMember(ctx context.Context, scope hubscope.NativeScope, name string, update func(*runnerstore.SpriteMembership) error) error {

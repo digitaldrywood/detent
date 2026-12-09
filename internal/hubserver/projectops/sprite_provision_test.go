@@ -32,6 +32,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/sprites"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -871,5 +872,63 @@ func TestCreatePoolSpriteNamedForkDistinctEnrollments(t *testing.T) {
 	}
 	if strings.Contains(scriptC, "Inherited runner identity reset started") {
 		t.Fatal("from-scratch member unexpectedly used ForkBootstrapScript reset block")
+	}
+}
+
+func TestSpriteProblemStepsAuthorizedCheckouts(t *testing.T) {
+	t.Parallel()
+	ghFailed := runnerauth.LocalChecks{
+		Checkout:        "failed",
+		CheckoutMessage: "authentication failed",
+		CheckoutFix:     "gh auth login --hostname github.com --git-protocol https",
+	}
+	ghPassed := runnerauth.LocalChecks{Checkout: "passed"}
+	wantGitHub := []SpriteLoginStep{
+		{Check: "github", Command: spriteGitHubLoginCommand},
+		{Check: "github", Command: "gh auth setup-git"},
+	}
+
+	for _, test := range []struct {
+		name         string
+		runner       runnerauth.Runner
+		checks       map[tracker.ProjectID]runnerauth.LocalChecks
+		scopeProject tracker.ProjectID
+		want         []SpriteLoginStep
+	}{
+		{
+			name:   "authorized project with failed GitHub checkout emits both commands",
+			runner: runnerauth.Runner{Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}}},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": ghFailed},
+			want:   wantGitHub,
+		},
+		{
+			name:   "unauthorized project checkout failure is ignored",
+			runner: runnerauth.Runner{Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}}},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_revoked": ghFailed, "prj_granted": ghPassed},
+		},
+		{
+			name:         "scoped project filters out other projects checkout failures",
+			runner:       runnerauth.Runner{Routing: runnerauth.Routing{Scope: "organization"}},
+			checks:       map[tracker.ProjectID]runnerauth.LocalChecks{"prj_other": ghFailed, "prj_selected": ghPassed},
+			scopeProject: "prj_selected",
+		},
+		{
+			name:   "passing checkout emits no GitHub commands",
+			runner: runnerauth.Runner{Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}}},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": ghPassed},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			got := spriteProblemSteps(test.runner, test.checks, test.scopeProject)
+			if len(got) != len(test.want) {
+				t.Fatalf("spriteProblemSteps() = %+v, want %+v", got, test.want)
+			}
+			for i := range got {
+				if got[i] != test.want[i] {
+					t.Fatalf("spriteProblemSteps()[%d] = %+v, want %+v", i, got[i], test.want[i])
+				}
+			}
+		})
 	}
 }
