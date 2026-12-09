@@ -1697,11 +1697,205 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if err := <-lDone2; !errors.Is(err, context.Canceled) {
 				t.Fatalf("legacy run 2 exit = %v, want context.Canceled", err)
 			}
+
+			activeRoot := t.TempDir()
+			activeConfigPath := filepath.Join(activeRoot, "global.yaml")
+			activeMaxSize := 32
+			activeMaxBackups := 1
+			if err := globalconfig.Write(activeConfigPath, globalconfig.Config{
+				APIVersion:      globalconfig.APIVersion,
+				Kind:            globalconfig.Kind,
+				Global:          globalconfig.Settings{MaxConcurrentAgents: 1, Scheduling: globalconfig.SchedulingWeighted},
+				Client:          globalconfig.HubClient{URL: "https://hub.example.test", TokenEnvironment: "DETENT_TEST_HUB_WORKER_TOKEN"},
+				LogMaxSizeBytes: &activeMaxSize,
+				LogMaxBackups:   &activeMaxBackups,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			activeOutPath, activeErrPath := service.LogPaths(service.Config{ConfigPath: activeConfigPath})
+			activeStdout := openServiceLogFixture(t, activeOutPath)
+			defer activeStdout.Close()
+			activeStderr := openServiceLogFixture(t, activeErrPath)
+			defer activeStderr.Close()
+			if _, err := activeStderr.WriteString(strings.Repeat("a", 64) + "ACTIVE-INIT-0016"); err != nil {
+				t.Fatal(err)
+			}
+			startActiveEnrolled := func(runCtx context.Context, outStream, errStream *os.File) (*ShutdownController, <-chan error) {
+				controller := NewShutdownController()
+				cmd := NewRootCommand(runCtx, func(opts *options) {
+					opts.shutdown = controller
+					opts.lookupEnv = func(key string) string {
+						switch key {
+						case service.ManagerEnvironment:
+							return string(manager)
+						case "DETENT_TEST_HUB_WORKER_TOKEN":
+							return "test-token"
+						default:
+							return ""
+						}
+					}
+				}, WithLoggerFunc(func(_ RuntimeSettings, _, _ io.Writer, _ bool) *slog.LevelVar {
+					return nil
+				}))
+				cmd.SilenceErrors = true
+				cmd.SetOut(outStream)
+				cmd.SetErr(errStream)
+				cmd.SetArgs([]string{"--config", activeConfigPath, "--headless"})
+				done := make(chan error, 1)
+				go func() {
+					defer close(done)
+					done <- cmd.Execute()
+				}()
+				testenv.WaitUntil(t, runCtx, func() error {
+					if controller.Active() {
+						return nil
+					}
+					select {
+					case err := <-done:
+						return fmt.Errorf("active enrolled runner stopped before activation: %w", err)
+					default:
+						return errors.New("active enrolled runner has not activated")
+					}
+				})
+				return controller, done
+			}
+			driveActiveOutTicks := func(runCtx context.Context, outStream *os.File, markers ...string) {
+				t.Helper()
+				for i, marker := range markers {
+					if _, err := outStream.WriteString(strings.Repeat("t", 64) + marker); err != nil {
+						t.Fatal(err)
+					}
+					testenv.WaitUntil(t, runCtx, func() error {
+						out1, err := os.ReadFile(rotatedLogPath(activeOutPath, 1))
+						if err != nil {
+							return err
+						}
+						if !strings.HasSuffix(string(out1), marker) {
+							return fmt.Errorf("active tick %d: out.1 = %q, waiting for %s", i+1, string(out1), marker)
+						}
+						curOut, err := os.ReadFile(activeOutPath)
+						if err != nil {
+							return err
+						}
+						if len(curOut) != 0 {
+							return fmt.Errorf("active tick %d: active out log size = %d, waiting for truncate", i+1, len(curOut))
+						}
+						return nil
+					})
+				}
+			}
+
+			aCtx1, aCancel1 := context.WithCancel(t.Context())
+			_, aDone1 := startActiveEnrolled(aCtx1, activeStdout, activeStderr)
+			t.Cleanup(func() {
+				aCancel1()
+				<-aDone1
+			})
+			activeBackup1 := rotatedLogPath(activeErrPath, 1)
+			assertServiceLogText(t, activeErrPath, "")
+			initBackup1, err := os.ReadFile(activeBackup1)
+			if err != nil || len(initBackup1) != activeMaxSize || !strings.HasSuffix(string(initBackup1), "ACTIVE-INIT-0016") {
+				t.Fatalf("active init err.1 = %q, %v; want len %d ending with ACTIVE-INIT-0016", string(initBackup1), err, activeMaxSize)
+			}
+
+			activeMovedAside := filepath.Join(t.TempDir(), "active-moved-aside.log")
+			if err := os.Rename(activeErrPath, activeMovedAside); err != nil {
+				t.Fatal(err)
+			}
+			foreignActiveBody := strings.Repeat("A", 80) + "FOREIGN-ACTV-016"
+			if len(foreignActiveBody) != 96 {
+				t.Fatalf("len(foreignActiveBody) = %d, want 96", len(foreignActiveBody))
+			}
+			if err := os.WriteFile(activeErrPath, []byte(foreignActiveBody), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			foreignActiveInfo, err := os.Lstat(activeErrPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			driveActiveOutTicks(aCtx1, activeStdout, "ACTIVE-1-OUT-016", "ACTIVE-2-OUT-016")
+
+			assertActiveForeignPreserved := func(stage string) {
+				t.Helper()
+				assertServiceLogText(t, activeErrPath, foreignActiveBody)
+				gotInfo, err := os.Lstat(activeErrPath)
+				if err != nil {
+					t.Fatalf("%s: lstat active err: %v", stage, err)
+				}
+				if !os.SameFile(gotInfo, foreignActiveInfo) {
+					t.Fatalf("%s: foreign active err inode changed", stage)
+				}
+				assertServiceLogText(t, activeBackup1, string(initBackup1))
+			}
+			assertActiveForeignPreserved("after periodic maintenance")
+			if _, err := activeStderr.WriteString("-moved-stream"); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, activeMovedAside, "-moved-stream")
+			assertActiveForeignPreserved("after write to moved stream")
+
+			aCancel1()
+			if err := <-aDone1; !errors.Is(err, context.Canceled) {
+				t.Fatalf("active run 1 exit = %v, want context.Canceled", err)
+			}
+			if err := errors.Join(activeStdout.Close(), activeStderr.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			activeStdout2 := openServiceLogFixture(t, activeOutPath)
+			defer activeStdout2.Close()
+			activeStderr2 := openServiceLogFixture(t, activeMovedAside)
+			defer activeStderr2.Close()
+			aCtx2, aCancel2 := context.WithCancel(t.Context())
+			_, aDone2 := startActiveEnrolled(aCtx2, activeStdout2, activeStderr2)
+			t.Cleanup(func() {
+				aCancel2()
+				<-aDone2
+			})
+			driveActiveOutTicks(aCtx2, activeStdout2, "ACTIVE-3-OUT-016", "ACTIVE-4-OUT-016")
+			assertActiveForeignPreserved("after restart with non-matching stream")
+			aCancel2()
+			if err := <-aDone2; !errors.Is(err, context.Canceled) {
+				t.Fatalf("active run 2 exit = %v, want context.Canceled", err)
+			}
+			if err := errors.Join(activeStdout2.Close(), activeStderr2.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Remove(activeErrPath); err != nil {
+				t.Fatal(err)
+			}
+			activeStdout3 := openServiceLogFixture(t, activeOutPath)
+			defer activeStdout3.Close()
+			activeStderr3 := openServiceLogFixture(t, activeErrPath)
+			defer activeStderr3.Close()
+			if _, err := activeStderr3.WriteString(strings.Repeat("r", 64) + "RECOVER-ACTV-016"); err != nil {
+				t.Fatal(err)
+			}
+			aCtx3, aCancel3 := context.WithCancel(t.Context())
+			_, aDone3 := startActiveEnrolled(aCtx3, activeStdout3, activeStderr3)
+			t.Cleanup(func() {
+				aCancel3()
+				<-aDone3
+			})
+			assertServiceLogText(t, activeErrPath, "")
+			recoveredBackup1, err := os.ReadFile(activeBackup1)
+			if err != nil || len(recoveredBackup1) != activeMaxSize || !strings.HasSuffix(string(recoveredBackup1), "RECOVER-ACTV-016") {
+				t.Fatalf("recovered active err.1 = %q, %v; want len %d ending with RECOVER-ACTV-016", string(recoveredBackup1), err, activeMaxSize)
+			}
+			if _, err := activeStderr3.WriteString("-recovered"); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, activeErrPath, "-recovered")
+			aCancel3()
+			if err := <-aDone3; !errors.Is(err, context.Canceled) {
+				t.Fatalf("active run 3 exit = %v, want context.Canceled", err)
+			}
 		})
 	}
 
 	t.Run("identity-bound", func(t *testing.T) {
-		for _, scenario := range []string{"symlinked log directory", "hard-linked active log"} {
+		for _, scenario := range []string{"symlinked log directory", "symlinked active log", "hard-linked active log"} {
 			t.Run(scenario, func(t *testing.T) {
 				root := t.TempDir()
 				installA := filepath.Join(root, "install-a")
@@ -1758,11 +1952,20 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 					if err := os.MkdirAll(filepath.Dir(errA), 0o700); err != nil {
 						t.Fatal(err)
 					}
-					if err := os.Link(outB, outA); err != nil {
-						t.Fatal(err)
-					}
-					if err := os.Link(errB, errA); err != nil {
-						t.Fatal(err)
+					if scenario == "symlinked active log" {
+						if err := os.Symlink(outB, outA); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Symlink(errB, errA); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						if err := os.Link(outB, outA); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Link(errB, errA); err != nil {
+							t.Fatal(err)
+						}
 					}
 					var err error
 					streamOutA, err = os.OpenFile(outA, os.O_WRONLY|os.O_APPEND, 0o600)
@@ -1847,6 +2050,10 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 
 				assertServiceLogText(t, outB, wantOutB)
 				assertServiceLogText(t, errB, wantErrB)
+				if scenario == "symlinked active log" {
+					assertServiceLogSymlink(t, outA, outB)
+					assertServiceLogSymlink(t, errA, errB)
+				}
 				for path, want := range backupsB {
 					assertServiceLogText(t, path, want)
 				}
