@@ -40,6 +40,21 @@ func References(ctx context.Context, tx pgcore.Transaction, project tracker.Proj
 	return result, nil
 }
 
+func ReferencesByAttempt(ctx context.Context, tx pgcore.Transaction, project tracker.ProjectID, item tracker.NativeWorkItemID, attemptID string, limit int) ([]artifact.Reference, error) {
+	if project == "" || item == "" || attemptID == "" || limit < 1 || limit > 64 {
+		return nil, corestore.ErrInvalidPage
+	}
+	rows, err := tx.Queries.ArtifactReferenceListLatestByAttempt(ctx, pgquery.ArtifactReferenceListLatestByAttemptParams{OrganizationID: tx.Organization, ProjectID: project, WorkItemID: string(item), AttemptID: attemptID, PageLimit: int32(limit)})
+	if err != nil {
+		return nil, pgcore.MapError(ctx, err)
+	}
+	result := make([]artifact.Reference, 0, len(rows))
+	for _, row := range rows {
+		result = append(result, artifactReferenceRecord(row))
+	}
+	return result, nil
+}
+
 func AppendReference(ctx context.Context, tx pgcore.Transaction, reference artifact.Reference) (artifact.Reference, error) {
 	if err := tx.CheckOrganization(tracker.OrganizationID(reference.OrganizationID)); err != nil {
 		return artifact.Reference{}, err

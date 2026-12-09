@@ -81,6 +81,13 @@ func TestArtifactReferencesAreImmutableAndTenantScoped(t *testing.T) {
 			if !reflect.DeepEqual(got, reference) {
 				t.Fatalf("stored reference = %+v, want %+v", got, reference)
 			}
+			byAttempt, err := r.ArtifactReferencesByAttempt(t.Context(), tracker.ProjectID(reference.ProjectID), tracker.NativeWorkItemID(reference.WorkItemID), reference.AttemptID, 64)
+			if err != nil {
+				return err
+			}
+			if len(byAttempt) != 1 || byAttempt[0].ArtifactID != reference.ArtifactID {
+				t.Fatalf("by-attempt references = %+v, want [%s]", byAttempt, reference.ArtifactID)
+			}
 			return nil
 		}); err != nil {
 			t.Fatal(err)
