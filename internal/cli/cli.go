@@ -163,6 +163,7 @@ type BootConfig struct {
 
 	remoteHeartbeatTicker  remoterunner.Ticker
 	remoteWorkspaceSupport func() workspacerunner.Support
+	orchestratorFactory    func(orchestrator.Config, orchestrator.Dependencies) (*orchestrator.Orchestrator, error)
 }
 
 type IsolatedRuntimeInfo struct {
