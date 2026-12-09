@@ -19,6 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/forgeavailability"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/toolcache"
@@ -247,8 +248,8 @@ func runPausedGitHubLanding(t *testing.T, fixture landingFixture, opts workspace
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	if scenario == "bootstrap" {
-		if runtime.GOOS == "linux" && testing.Short() {
-			t.Skip("requires Bubblewrap and Linux namespaces")
+		if runtime.GOOS == "linux" {
+			ctx = isolation.WithPolicy(ctx, isolation.Policy{Tier: isolation.NativeTrusted})
 		}
 		t.Setenv("HOME", t.TempDir())
 		pinRoot, err := workspace.PrepareExecutionScratchRoot()
