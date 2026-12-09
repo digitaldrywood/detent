@@ -8,7 +8,7 @@ import { ClientContext } from "../../src/app/client.ts";
 import { RunnersSettings } from "../../src/app/fleet/RunnersSection.tsx";
 import { searchSettings, settingsSearchItems } from "../../src/components/settings/settingsSearch.ts";
 import type { ConversationClient } from "../../src/runtime/bootstrap.ts";
-import type { SpritePool, ProjectSpriteAllocation, ProjectSpriteMetrics } from "../../src/contracts/account.ts";
+import type { FleetRunner, SpritePool, ProjectSpriteAllocation, ProjectSpriteMetrics } from "../../src/contracts/account.ts";
 import { ProjectSpriteControls } from "../../src/app/account/ProjectSpriteControls.tsx";
 import fleet from "../../src/contracts/fixtures/account-fleet.json";
 
@@ -560,5 +560,219 @@ describe("Sprite pool setup and attention", () => {
     expect(dialog.queryByText(/SPRITE_ORG/)).toBeNull();
     expect(dialog.queryByText(/sprite-ready.*sprite console/)).toBeNull();
     expect(dialog.queryByText("sprite console -o example-org-one -s sprite-ready")).toBeNull();
+  });
+
+  it("refreshes fleet readiness alongside pool state when clicking Reload pool", async () => {
+    let currentPool: typeof SpritePool.Type = {
+      ...emptyPool,
+      max_runners: 2,
+      members: [
+        {
+          ...member,
+          name: "sprite-alpha",
+          organization: "example-org-one",
+          runner_id: "runner_sprite_alpha",
+          status: "awaiting_login",
+          waiting_for: [{ check: "provider", command: "codex login --device-auth" }],
+        },
+      ],
+    };
+    let currentRunners: FleetRunner[] = [
+      {
+        ...(fleet.runners[0] as unknown as FleetRunner),
+        id: "runner_sprite_alpha",
+        display_name: "sprite-alpha",
+        health: "needs_attention",
+        sprite: { name: "sprite-alpha", organization: "example-org-one", status: "running", can_wake: false, wake_failed: false },
+        problems: [
+          {
+            check: "backend_missing",
+            code: "backend_missing",
+            message: "Codex login required.",
+            fix_hint: "Sign in to Codex inside the Sprite.",
+            fix_command: "codex login --device-auth",
+            first_seen: "2026-12-08T12:00:00Z",
+          },
+        ],
+      },
+    ];
+    let fleetRequests = 0;
+    let poolRequests = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      if (String(input).endsWith("/sprite-pool")) {
+        poolRequests += 1;
+        return new Response(JSON.stringify(currentPool));
+      }
+      if (String(input).endsWith("/secrets/fly_sprites_token")) {
+        return new Response(JSON.stringify({ kind: "fly_sprites_token", present: true, organization_slug: "example-org-one" }));
+      }
+      if (String(input).endsWith("/fleet")) {
+        fleetRequests += 1;
+        return new Response(JSON.stringify({ ...fleet, runners: currentRunners }));
+      }
+      throw new Error(`Unexpected request ${input}`);
+    }));
+    const client = {
+      account: {
+        organization: { id: "org_build", name: "Build" },
+        actor: { can_manage: true, can_manage_runners: false },
+        projects: [{ id: "project_build", name: "detent.build", can_write: true }],
+        base_path: "/organizations/org_build",
+      },
+      http: { origin: "", apiBase: "/api/v2/organizations/org_build", csrfToken: "csrf" },
+    } as unknown as ConversationClient;
+    const router = createRouter({
+      routeTree: createRootRoute({ component: RunnersSettings }),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    render(<ClientContext.Provider value={client}><RouterProvider router={router as never} /></ClientContext.Provider>);
+
+    const card = await screen.findByTestId("host-card");
+    const attentionButton = await within(card).findByRole("button", { name: /Awaiting login|Needs attention/ });
+    expect(attentionButton).toBeDefined();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Configure pool" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Organization Sprite pool" }));
+    expect(await dialog.findByText("codex login --device-auth")).toBeDefined();
+
+    currentPool = {
+      ...currentPool,
+      members: [
+        {
+          ...member,
+          name: "sprite-alpha",
+          organization: "example-org-one",
+          runner_id: "runner_sprite_alpha",
+          status: "ready",
+          waiting_for: [],
+        },
+      ],
+    };
+    currentRunners = [
+      {
+        ...currentRunners[0]!,
+        health: "healthy",
+        problems: [],
+      },
+    ];
+    const fleetBefore = fleetRequests;
+    const poolBefore = poolRequests;
+
+    fireEvent.click(dialog.getByRole("button", { name: "Reload pool" }));
+
+    await waitFor(() => {
+      expect(poolRequests).toBeGreaterThan(poolBefore);
+      expect(fleetRequests).toBeGreaterThan(fleetBefore);
+    });
+    await waitFor(() => {
+      expect(dialog.queryByText("codex login --device-auth")).toBeNull();
+    });
+    await waitFor(() => {
+      expect(within(card).queryByRole("button", { name: /Awaiting login|Needs attention/ })).toBeNull();
+    });
+  });
+
+  it("isolates readiness and setup actions by runner_id when two enrolled Sprites share a name", async () => {
+    const sharedPool: typeof SpritePool.Type = {
+      ...emptyPool,
+      max_runners: 2,
+      members: [
+        {
+          ...member,
+          name: "sprite-shared",
+          organization: "example-org-one",
+          runner_id: "runner_signing_only",
+          status: "ready",
+          waiting_for: [{ check: "commit_signing", command: "" }],
+        },
+      ],
+    };
+    const sharedRunners: FleetRunner[] = [
+      {
+        ...(fleet.runners[0] as unknown as FleetRunner),
+        id: "runner_healthy_same_name",
+        display_name: "sprite-shared (healthy)",
+        health: "healthy",
+        sprite: { name: "sprite-shared", organization: "example-org-one", status: "running", can_wake: false, wake_failed: false },
+        problems: [],
+      },
+      {
+        ...(fleet.runners[0] as unknown as FleetRunner),
+        id: "runner_signing_only",
+        display_name: "sprite-shared (signing)",
+        health: "needs_attention",
+        sprite: { name: "sprite-shared", organization: "example-org-one", status: "running", can_wake: false, wake_failed: false },
+        problems: [
+          {
+            check: "commit_signing",
+            code: "settings_invalid",
+            message: "Commit signing unavailable; runner commits are unsigned.",
+            fix_hint: "Configure commit signing.",
+            first_seen: "2026-12-08T12:00:00Z",
+          },
+        ],
+      },
+    ];
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      if (String(input).endsWith("/sprite-pool")) return new Response(JSON.stringify(sharedPool));
+      if (String(input).endsWith("/secrets/fly_sprites_token")) {
+        return new Response(JSON.stringify({ kind: "fly_sprites_token", present: true, organization_slug: "example-org-one" }));
+      }
+      if (String(input).endsWith("/fleet")) return new Response(JSON.stringify({ ...fleet, runners: sharedRunners }));
+      throw new Error(`Unexpected request ${input}`);
+    }));
+    const client = {
+      account: {
+        organization: { id: "org_build", name: "Build" },
+        actor: { can_manage: true, can_manage_runners: false },
+        projects: [{ id: "project_build", name: "detent.build", can_write: true }],
+        base_path: "/organizations/org_build",
+      },
+      http: { origin: "", apiBase: "/api/v2/organizations/org_build", csrfToken: "csrf" },
+    } as unknown as ConversationClient;
+
+    const listRouter = createRouter({
+      routeTree: createRootRoute({ component: RunnersSettings }),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    const listView = render(<ClientContext.Provider value={client}><RouterProvider router={listRouter as never} /></ClientContext.Provider>);
+
+    const healthyCard = await waitFor(() => {
+      const element = document.getElementById("runner-runner_healthy_same_name");
+      expect(element).toBeTruthy();
+      return element!;
+    });
+    const signingCard = document.getElementById("runner-runner_signing_only")!;
+    expect(signingCard).toBeTruthy();
+
+    await waitFor(() => {
+      expect(within(signingCard).getByRole("button", { name: "Needs attention commands for sprite-shared (signing)" })).toBeDefined();
+    });
+    expect(within(healthyCard).queryByRole("button", { name: /Needs attention/ })).toBeNull();
+
+    fireEvent.click(within(signingCard).getByRole("button", { name: "Needs attention commands for sprite-shared (signing)" }));
+    expect(await screen.findByTestId("sprite-commit-signing-guidance")).toBeDefined();
+    listView.unmount();
+
+    const healthyDetailRouter = createRouter({
+      routeTree: createRootRoute({ component: () => <RunnersSettings runnerId="runner_healthy_same_name" /> }),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    const healthyDetail = render(<ClientContext.Provider value={client}><RouterProvider router={healthyDetailRouter as never} /></ClientContext.Provider>);
+    expect(await screen.findByText("sprite-shared (healthy)")).toBeDefined();
+    await waitFor(() => {
+      expect(screen.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
+    });
+    expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
+    healthyDetail.unmount();
+
+    const signingDetailRouter = createRouter({
+      routeTree: createRootRoute({ component: () => <RunnersSettings runnerId="runner_signing_only" /> }),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    render(<ClientContext.Provider value={client}><RouterProvider router={signingDetailRouter as never} /></ClientContext.Provider>);
+    expect(await screen.findByText("sprite-shared (signing)")).toBeDefined();
+    const guidance = await screen.findByTestId("sprite-commit-signing-guidance");
+    expect(guidance.textContent).toContain("#2001");
   });
 });
