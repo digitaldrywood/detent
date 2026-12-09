@@ -3433,4 +3433,103 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("landing removal failure enters cooldown and does not starve next eligible landing checkout", func(t *testing.T) {
+		t.Parallel()
+		backend := retentionBackend(t)
+		head := strings.TrimSpace(runGit(t, backend.sourceRoot, "rev-parse", "HEAD"))
+
+		info1, err := backend.infoForIssue(Issue{Identifier: "DD-LAND-01", Landing: &LandOptions{HeadSHA: head}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		info2, err := backend.infoForIssue(Issue{Identifier: "DD-LAND-02", Landing: &LandOptions{HeadSHA: head}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		landing1 := info1.Path
+		landing2 := info2.Path
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", landing1, head)
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", landing2, head)
+
+		adminDir1 := strings.TrimSpace(runGit(t, landing1, "rev-parse", "--absolute-git-dir"))
+		savedHead1, err := os.ReadFile(filepath.Join(adminDir1, "HEAD"))
+		if err != nil {
+			t.Fatalf("read landing1 admin HEAD: %v", err)
+		}
+		breakWorktreeAdminHead(t, adminDir1)
+
+		expiredAt := now.Add(-2 * time.Hour)
+		if err := os.Chtimes(landing1, expiredAt, expiredAt); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(landing2, expiredAt, expiredAt); err != nil {
+			t.Fatal(err)
+		}
+
+		var scannedPaths []string
+		backend.scanWorkspacePaths = func(_ context.Context, path string) ([]int, error) {
+			scannedPaths = append(scannedPaths, path)
+			return nil, nil
+		}
+
+		// Pass 1: bounded to 1 removal slot; landing1 fails after taking the slot and enters cooldown.
+		totals1, err1 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), RetentionRequest{Now: now})
+		if err1 == nil {
+			t.Fatalf("pass 1 expected error for broken landing1 worktree, got nil (totals=%+v)", totals1)
+		}
+		if totals1.Landing.Count != 0 {
+			t.Fatalf("pass 1 unexpected landing removals: %+v", totals1.Landing)
+		}
+		if _, err := os.Stat(landing1); err != nil {
+			t.Fatalf("pass 1 unexpectedly removed landing1: %v", err)
+		}
+		if _, err := os.Stat(landing2); err != nil {
+			t.Fatalf("pass 1 exceeded batch bound of 1 and removed landing2: %v", err)
+		}
+
+		// Pass 2 (10m later, before cooldown expires): landing1 is skipped; landing2 is retired.
+		scannedPaths = nil
+		totals2, err2 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), RetentionRequest{Now: now.Add(10 * time.Minute)})
+		if err2 != nil {
+			t.Fatalf("pass 2 expected nil error while landing1 is in cooldown, got %v", err2)
+		}
+		for _, scanned := range scannedPaths {
+			if scanned == landing1 {
+				t.Fatalf("pass 2 consumed scan budget on cooling-down landing1: %v", scannedPaths)
+			}
+		}
+		if totals2.Landing.Count != 1 || totals2.Landing.Bytes == 0 {
+			t.Fatalf("pass 2 unexpected landing totals: %+v", totals2.Landing)
+		}
+		if _, err := os.Stat(landing2); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("pass 2 did not retire eligible landing2: %v", err)
+		}
+		if list := runGit(t, backend.sourceRoot, "worktree", "list", "--porcelain"); strings.Contains(list, filepath.ToSlash(landing2)) {
+			t.Fatalf("pass 2 left landing2 registered: %s", list)
+		}
+		if _, err := os.Stat(landing1); err != nil {
+			t.Fatalf("pass 2 unexpectedly removed landing1: %v", err)
+		}
+
+		// Condition clears: restore landing1 admin HEAD.
+		if err := os.WriteFile(filepath.Join(adminDir1, "HEAD"), savedHead1, 0o600); err != nil {
+			t.Fatalf("restore landing1 admin HEAD: %v", err)
+		}
+
+		// Pass 3 (after cooldown expires): landing1 is retried and retired.
+		totals3, err3 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), RetentionRequest{Now: now.Add(initialRetentionFailureBackoff + time.Minute)})
+		if err3 != nil {
+			t.Fatalf("pass 3 expected landing1 retirement to succeed after cooldown, got %v", err3)
+		}
+		if totals3.Landing.Count != 1 || totals3.Landing.Bytes == 0 {
+			t.Fatalf("pass 3 unexpected landing totals: %+v", totals3.Landing)
+		}
+		if _, err := os.Stat(landing1); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("pass 3 did not retire landing1: %v", err)
+		}
+		if list := runGit(t, backend.sourceRoot, "worktree", "list", "--porcelain"); strings.Contains(list, filepath.ToSlash(landing1)) {
+			t.Fatalf("pass 3 left landing1 registered: %s", list)
+		}
+	})
 }

@@ -793,6 +793,11 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, sourceCommon
 	if err != nil {
 		return err
 	}
+	sweepNow := request.Now
+	if sweepNow.IsZero() {
+		sweepNow = time.Now()
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	active := map[string]bool{}
 	for _, issue := range request.Active {
 		active[issueKey(issue)] = true
@@ -851,6 +856,9 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, sourceCommon
 		if scope != "" || nativeWorkspaceKeyPattern.MatchString(key) || active[issueKey] {
 			continue
 		}
+		if l.retentionCooldownActive(path, sweepNow) {
+			continue
+		}
 		relative, err := filepath.Rel(l.root, path)
 		if err != nil {
 			failures = append(failures, err)
@@ -888,20 +896,24 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, sourceCommon
 			break
 		}
 		if err := preserveLandingRecord(ctx, path); err != nil {
+			l.recordRetentionFailure(path, sweepNow)
 			failures = append(failures, err)
 			continue
 		}
 		release, lockErr := l.acquireSourceOperation(ctx)
 		if lockErr != nil {
+			l.recordRetentionFailure(path, sweepNow)
 			failures = append(failures, lockErr)
 			continue
 		}
 		removeErr := l.removeLandingWorktree(ctx, l.sourceRoot, path)
 		release()
 		if removeErr != nil {
+			l.recordRetentionFailure(path, sweepNow)
 			failures = append(failures, removeErr)
 			continue
 		}
+		l.clearRetentionFailure(path)
 		total.Count++
 		total.Bytes += size
 		if err := l.removeOwnershipRecord(path); err != nil {
