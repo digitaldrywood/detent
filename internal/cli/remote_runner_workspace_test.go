@@ -79,7 +79,12 @@ func TestRemoteRunnerWorkspaceLane(t *testing.T) {
 			}
 
 			ticks := make(chan time.Time, 2)
-			tick := func() { ticks <- time.Now() }
+			tick := func() {
+				select {
+				case ticks <- time.Now():
+				default:
+				}
+			}
 			heartbeatStarted := make(chan struct{})
 			want := workspacesession.Capabilities{}
 			var supportSource func() workspacerunner.Support
@@ -106,6 +111,7 @@ func TestRemoteRunnerWorkspaceLane(t *testing.T) {
 			cfg.Client = globalconfig.HubClient{
 				URL: server.URL, IdentityFile: identityPath, OrganizationID: "org_test",
 				NativeProjects: map[string]string{selected.ID: "prj_test"}, HeartbeatIntervalSeconds: 1,
+				RequestTimeoutMS:     30000,
 				ProviderCapacityFile: writeProviderCapacityFixture(t, root),
 			}
 			ctx, cancel := context.WithCancel(t.Context())
@@ -117,9 +123,38 @@ func TestRemoteRunnerWorkspaceLane(t *testing.T) {
 				runErr = startRemoteRunner(ctx, BootConfig{
 					Global: cfg, Headless: true, Version: "dev", RuntimeDBPath: statePath,
 					Shutdown: NewShutdownController(),
-					remoteHeartbeatTicker: func(time.Duration) (<-chan time.Time, func()) {
+					remoteHeartbeatTicker: func(interval time.Duration) (<-chan time.Time, func()) {
 						close(heartbeatStarted)
-						return ticks, func() {}
+						merged := make(chan time.Time, 2)
+						stop := make(chan struct{})
+						var wg sync.WaitGroup
+						ticker := time.NewTicker(interval)
+						wg.Go(func() {
+							defer ticker.Stop()
+							for {
+								select {
+								case <-stop:
+									return
+								case now := <-ticks:
+									select {
+									case merged <- now:
+									default:
+									}
+								case now := <-ticker.C:
+									select {
+									case merged <- now:
+									default:
+									}
+								}
+							}
+						})
+						var stopOnce sync.Once
+						return merged, func() {
+							stopOnce.Do(func() {
+								close(stop)
+								wg.Wait()
+							})
+						}
 					},
 					remoteWorkspaceSupport: supportSource,
 				}, schedulingFactory)
