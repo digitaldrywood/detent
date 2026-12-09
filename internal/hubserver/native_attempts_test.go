@@ -615,7 +615,7 @@ func TestNativeRecoveryAfterReassignmentAndRestart(t *testing.T) {
 func TestNativeWorkerMutationsRequireCurrentItemFence(t *testing.T) {
 	t.Parallel()
 	clock := &leaseTestClock{value: time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)}
-	f := newNativeFixture(t, newClockedPostgresNativeServiceWithAdmin(t, Config{Clock: clock.Now}, postgresStartupTemplate.Template.Database(t)), "", "fence")
+	f := newNativeFixture(t, newClockedPostgresNativeServiceWithAdmin(t, Config{Clock: clock.Now}, postgresStartupTemplate.Database(t)), "", "fence")
 	approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
 	leased, other, fresh := f.create(t, "leased"), f.create(t, "other"), f.create(t, "fresh")
 	runners := [2]runnerFixture{}

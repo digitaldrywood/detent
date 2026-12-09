@@ -471,6 +471,7 @@ func TestBinaryStderrDrainsOversizedRecords(t *testing.T) {
 }
 
 func TestBinaryStderrFloodAndCleanup(t *testing.T) {
+	skipShortPostgres(t)
 	for _, tc := range []struct {
 		name    string
 		expired bool
@@ -854,7 +855,15 @@ func TestPostgresRoleWaitsForOwnerBackendExit(t *testing.T) {
 	}
 }
 
+func skipShortPostgres(t *testing.T) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping live PostgreSQL test in -short mode")
+	}
+}
+
 func TestPostgresParallelIsolation(t *testing.T) {
+	skipShortPostgres(t)
 	var names sync.Map
 	t.Run("parallel fixtures", func(t *testing.T) {
 		for _, name := range []string{"one", "two", "three", "four", "five", "six", "seven", "eight"} {
@@ -952,6 +961,7 @@ func TestPostgresOwnership(t *testing.T) {
 }
 
 func TestBinaryDurabilitySettingsAndURLPreservation(t *testing.T) {
+	skipShortPostgres(t)
 	postgres, err := exec.LookPath("postgres")
 	if err != nil {
 		t.Fatal(err)
@@ -1023,6 +1033,7 @@ func TestBinaryDurabilitySettingsAndURLPreservation(t *testing.T) {
 }
 
 func TestTemplatesShareBinaryClusterAndKeepOwnership(t *testing.T) {
+	skipShortPostgres(t)
 	if os.Getenv(Environment) != "binary" {
 		binary, err := os.Executable()
 		if err != nil {
@@ -1079,6 +1090,7 @@ func TestTemplatesShareBinaryClusterAndKeepOwnership(t *testing.T) {
 }
 
 func TestOwnerMigrationFailureKeepsBinaryLifetime(t *testing.T) {
+	skipShortPostgres(t)
 	ctx, cancel := testContext(t)
 	defer cancel()
 	sentinel := errors.New("initial migration failed")
@@ -1108,6 +1120,7 @@ func TestOwnerMigrationFailureKeepsBinaryLifetime(t *testing.T) {
 }
 
 func TestSharedBinaryClusterSupportsFixtureConnectionBudget(t *testing.T) {
+	skipShortPostgres(t)
 	ctx, cancel := testContext(t)
 	defer cancel()
 	const templateCount = 16
@@ -1200,6 +1213,7 @@ func TestSharedBinaryClusterSupportsFixtureConnectionBudget(t *testing.T) {
 }
 
 func TestBinaryStartsUnderLongTempDirectory(t *testing.T) {
+	skipShortPostgres(t)
 	if _, err := exec.LookPath("postgres"); err != nil {
 		t.Fatal(err)
 	}
@@ -1226,6 +1240,7 @@ func TestBinaryStartsUnderLongTempDirectory(t *testing.T) {
 }
 
 func TestTemplatePreparesClonesOnlyAfterItsFirstFixture(t *testing.T) {
+	skipShortPostgres(t)
 	p := NewTemplate(migrateFixture)
 	ctx, cancel := testContext(t)
 	defer cancel()

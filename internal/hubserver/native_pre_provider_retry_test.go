@@ -151,7 +151,7 @@ func newNonShortPreProviderRetryFixture(t *testing.T) (nativeFixture, policy.Des
 		mu.Unlock()
 	}
 
-	admin := postgresStartupTemplate.Template.Database(t)
+	admin := postgresStartupTemplate.Database(t)
 	cfg := Config{
 		RunDetails: &verifiedAttemptDetails{},
 		Clock:      currentNow,
