@@ -4606,6 +4606,16 @@ type ProjectWorkflowTransition struct {
 	TransitionRank int64
 }
 
+type ProviderCapacityDeclaration struct {
+	OrganizationID     tracker.OrganizationID
+	Backend            string
+	Provider           string
+	AccountAlias       string
+	SharedAccountAlias string
+	MaxConcurrent      int32
+	UpdatedAt          time.Time
+}
+
 type ProviderReservation struct {
 	OrganizationID     tracker.OrganizationID
 	LeaseID            string

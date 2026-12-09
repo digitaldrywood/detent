@@ -217,7 +217,11 @@ func (p *ConversationPublicationPlan) ReleaseStaged(ctx context.Context) {
 	if repo == nil {
 		return
 	}
-	now := p.Service.Server.config().Now().UTC().Truncate(time.Microsecond)
+	nowFn := p.Service.Server.config().Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC().Truncate(time.Microsecond)
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
 	defer cancel()
 	if err := repo.WriteTenant(cleanupCtx, stages[0].owner.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
@@ -247,7 +251,11 @@ func (p *ConversationPublicationPlan) releaseStagedOwner(ctx context.Context, st
 	if repo == nil {
 		return
 	}
-	now := p.Service.Server.config().Now().UTC().Truncate(time.Microsecond)
+	nowFn := p.Service.Server.config().Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC().Truncate(time.Microsecond)
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
 	defer cancel()
 	if err := repo.WriteTenant(cleanupCtx, stage.owner.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
