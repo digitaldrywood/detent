@@ -41,27 +41,29 @@ func DeliveryConfig(override *hubdeps.DashboardDelivery) hubdeps.DashboardDelive
 }
 
 type SSEStream[F any] struct {
-	Logger       *slog.Logger
 	Frames       <-chan F
 	Decode       func(F) (sequence int64, event, data string, terminal bool)
 	Done         <-chan struct{}
 	Closed       func() bool
 	Remove       func()
-	SetAbort     func(func())
+	SetDeadline  func(time.Time) bool
 	NewTimer     func(time.Duration) (<-chan time.Time, func(time.Duration), func())
 	HeartbeatDur func() time.Duration
 }
 
-func ServeSSE[F any](c echo.Context, stream SSEStream[F]) error {
+func NewSSEDeadline(c echo.Context, logger *slog.Logger) func(time.Time) bool {
 	controller := http.NewResponseController(c.Response().Writer)
-	setDeadline := func(at time.Time) bool {
+	return func(at time.Time) bool {
 		if err := controller.SetWriteDeadline(at); err != nil && !errors.Is(err, http.ErrNotSupported) {
-			stream.Logger.ErrorContext(c.Request().Context(), "set dashboard write deadline", "error", err)
+			logger.ErrorContext(c.Request().Context(), "set dashboard write deadline", "error", err)
 			return false
 		}
 		return true
 	}
-	stream.SetAbort(func() { setDeadline(time.Now()) })
+}
+
+func ServeSSE[F any](c echo.Context, stream SSEStream[F]) error {
+	setDeadline := stream.SetDeadline
 	defer func() { stream.Remove(); setDeadline(time.Time{}) }()
 
 	c.Response().Header().Set(echo.HeaderContentType, "text/event-stream")
