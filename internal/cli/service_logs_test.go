@@ -2751,27 +2751,47 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			t.Fatalf("expected directory scan to observe replaced slot %s", targetBase)
 		}
 
-		assertPreserved := func(stage string) {
+		assertPreserved := func(stage, wantBody string, wantInfo os.FileInfo) {
 			t.Helper()
-			assertServiceLogText(t, targetSlot, replacementBody)
+			assertServiceLogText(t, targetSlot, wantBody)
 			gotInfo, err := os.Lstat(targetSlot)
 			if err != nil {
 				t.Fatalf("%s: lstat %s: %v", stage, targetBase, err)
 			}
-			if !os.SameFile(gotInfo, replacementInfo) {
+			if !os.SameFile(gotInfo, wantInfo) {
 				t.Fatalf("%s: replaced slot %s identity changed", stage, targetBase)
 			}
 			assertServiceLogText(t, renamed, originalBody)
 			assertServiceLogText(t, errPath, activeBody)
 		}
-		assertPreserved("initial detection")
+		assertPreserved("initial detection", replacementBody, replacementInfo)
 
 		log.onBackupProbe = nil
 		for pass := 1; pass <= 4; pass++ {
 			if err := log.retain(rotation); err != nil {
 				t.Fatalf("follow-up pass %d retain() error = %v", pass, err)
 			}
-			assertPreserved(fmt.Sprintf("follow-up pass %d", pass))
+			assertPreserved(fmt.Sprintf("follow-up pass %d", pass), replacementBody, replacementInfo)
+		}
+
+		renamedSecond := filepath.Join(filepath.Dir(errPath), "renamed-oversized-slot-2.log")
+		secondReplacementBody := strings.Repeat("S", 32) + "-KEEP-SECOND-FULL"
+		if err := os.Rename(targetSlot, renamedSecond); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(targetSlot, []byte(secondReplacementBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		secondReplacementInfo, err := os.Lstat(targetSlot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for pass := 1; pass <= 4; pass++ {
+			if err := log.retain(rotation); err != nil {
+				t.Fatalf("second replacement pass %d retain() error = %v", pass, err)
+			}
+			assertPreserved(fmt.Sprintf("second replacement pass %d", pass), secondReplacementBody, secondReplacementInfo)
+			assertServiceLogText(t, renamedSecond, replacementBody)
 		}
 
 		if err := log.close(); err != nil {
@@ -2793,7 +2813,8 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			if err := restartedLog.retain(rotation); err != nil {
 				t.Fatalf("post-restart pass %d retain() error = %v", pass, err)
 			}
-			assertPreserved(fmt.Sprintf("post-restart pass %d", pass))
+			assertPreserved(fmt.Sprintf("post-restart pass %d", pass), secondReplacementBody, secondReplacementInfo)
+			assertServiceLogText(t, renamedSecond, replacementBody)
 		}
 
 		if err := os.Remove(targetSlot); err != nil {

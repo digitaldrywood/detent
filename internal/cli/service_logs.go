@@ -1356,7 +1356,7 @@ func isKnownMismatchedBackupInRoot(dirRoot *os.Root, base, streamID string, inde
 	case "owned":
 		return fileID != marker.fileID || info.Size() != marker.size || info.ModTime().UnixNano() != marker.mtimeNano, nil
 	case "mismatch":
-		return fileID == marker.fileID, nil
+		return true, nil
 	default:
 		return true, nil
 	}
@@ -1400,9 +1400,9 @@ func recordMismatchedBackupInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.R
 		return nil
 	}
 	markerName := serviceLogSlotMarkerName(base, streamID, index)
-	if existing, exists, valid, err := readServiceLogSlotMarkerInRoot(dirRoot, markerName); err != nil {
+	if _, exists, _, err := readServiceLogSlotMarkerInRoot(dirRoot, markerName); err != nil {
 		return err
-	} else if exists && (!valid || existing.kind == "owned") {
+	} else if exists {
 		return nil
 	}
 	info, err := dirRoot.Lstat(name)
@@ -1429,22 +1429,12 @@ func isStaleServiceLogSlotMarkerInRoot(dirRoot *os.Root, base, streamID, name st
 		return false
 	}
 	slotName := rotatedLogPath(base, wantIndex)
-	slotInfo, err := dirRoot.Lstat(slotName)
-	if errors.Is(err, os.ErrNotExist) {
-		return true
-	}
-	if err != nil {
+	_, err := dirRoot.Lstat(slotName)
+	if !errors.Is(err, os.ErrNotExist) {
 		return false
 	}
-	marker, exists, valid, err := readServiceLogSlotMarkerInRoot(dirRoot, name)
-	if err != nil || !exists || !valid {
-		return false
-	}
-	if marker.kind == "owned" {
-		return false
-	}
-	actualFileID, ok := service.FileIdentityInRoot(dirRoot, slotName, slotInfo)
-	return !ok || actualFileID != marker.fileID
+	_, exists, valid, err := readServiceLogSlotMarkerInRoot(dirRoot, name)
+	return err == nil && exists && valid
 }
 
 func validRootEntryName(name string) bool {
