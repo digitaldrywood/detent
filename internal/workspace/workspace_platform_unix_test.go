@@ -2416,7 +2416,7 @@ func TestValidationUsesFreshManagedGoCache(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			t.Setenv("HOME", t.TempDir())
+			t.Setenv("HOME", privateTempDir(t))
 			t.Setenv(toolcache.BuildCacheNamespaceEnvironment, namespace)
 			pinRoot, err := PrepareExecutionScratchRoot()
 			if err != nil {

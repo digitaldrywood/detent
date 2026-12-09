@@ -102,7 +102,7 @@ func assertNoScratchVolumesUnder(t testing.TB, root string) {
 }
 
 func TestReleasedScratchVolumePreservesIndependentAllocation(t *testing.T) {
-	root, err := filepath.EvalSymlinks(t.TempDir())
+	root, err := filepath.EvalSymlinks(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +182,7 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			rawRoot := t.TempDir()
+			rawRoot := privateTempDir(t)
 			canonicalRoot, err := filepath.EvalSymlinks(rawRoot)
 			if err != nil {
 				t.Fatal(err)
@@ -210,7 +210,7 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 
 			var siblingRoot, siblingMarker string
 			if tc.preserveSibling {
-				siblingRoot, err = filepath.EvalSymlinks(t.TempDir())
+				siblingRoot, err = filepath.EvalSymlinks(privateTempDir(t))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -238,7 +238,7 @@ func TestScratchVolumeLifecycleCleanup(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(orphanDir, scratchVolumeImage), []byte("unmounted-orphan"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				failRoot, err := filepath.EvalSymlinks(t.TempDir())
+				failRoot, err := filepath.EvalSymlinks(privateTempDir(t))
 				if err != nil {
 					t.Fatal(err)
 				}
