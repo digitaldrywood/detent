@@ -702,6 +702,69 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", activeDir)
 	})
 
+	t.Run("cleanup does not delete linked worktree targeted by managed path symlink", func(t *testing.T) {
+		repo := initWorkflowSourceRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "add", "base.txt")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "base commit")
+		baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+		runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
+		if err := os.WriteFile(filepath.Join(repo, "WORKFLOW.md"), []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "setup.sh"), []byte("#!/bin/sh\necho ok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "setup.sh")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "newer setup revision")
+		runWorkflowSourceGit(t, repo, "checkout", baseHead)
+
+		activeBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		activeDir := filepath.Join(activeBase, "active-worktree")
+		runWorkflowSourceGit(t, repo, "worktree", "add", "--detach", activeDir, "HEAD")
+		activeSentinel := filepath.Join(activeDir, "dirty-active.txt")
+		if err := os.WriteFile(activeSentinel, []byte("keep-active\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		commonDir, err := runnerSetupGitCommonDir(t.Context(), repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		managedDir := runnerSetupManagedWorktreeDir(commonDir, "runner-symlink-target", "project-symlink-target")
+		if err := os.Symlink(activeDir, managedDir); err != nil {
+			t.Fatal(err)
+		}
+
+		setup := NewRunnerSetup("runner-symlink-target", nil, nil)
+		cfg := globalconfig.Project{
+			ID:          "project-symlink-target",
+			Workdir:     repo,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: "refs/heads/newer-setup",
+		}
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("Prepare() error = %v", err)
+		}
+
+		worktrees := runWorkflowSourceGit(t, repo, "worktree", "list", "--porcelain")
+		if !strings.Contains(worktrees, "worktree "+activeDir) {
+			t.Fatalf("active worktree registration was deleted through managed path symlink:\n%s", worktrees)
+		}
+		if got, err := os.ReadFile(activeSentinel); err != nil || string(got) != "keep-active\n" {
+			t.Fatalf("active worktree sentinel = %q, err = %v; want keep-active", got, err)
+		}
+		if gotHead := strings.TrimSpace(runWorkflowSourceGit(t, activeDir, "rev-parse", "HEAD")); gotHead != baseHead {
+			t.Fatalf("active worktree HEAD = %q, want %q", gotHead, baseHead)
+		}
+		runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", activeDir)
+	})
+
 	t.Run("separate runners sharing linked checkouts preserve installed tools", func(t *testing.T) {
 		repo := initWorkflowSourceRepo(t)
 		outDir := t.TempDir()
@@ -825,6 +888,8 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			"echo 'DATABASE_URL=postgres://app:dbpass9@db.example.com:5432/detent?sslmode=require' >&2",
 			"echo 'postgresql://admin:shortpw@localhost:5432/app' >&2",
 			"echo 'redis://:rdpw7@cache.example.com:6379/0' >&2",
+			`printf "+ PASSWORD='ml1\nmltail1'\n" >&2`,
+			`printf 'PASSWORD="ml2\nmltail2"\n' >&2`,
 			"echo 'Error: MODULE_NOT_FOUND tools/scripts/runner-setup.ts' >&2",
 			"exit 1",
 		}, "\n") + "\n"
@@ -846,7 +911,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		if len(msg) > 2500 {
 			t.Fatalf("error output not bounded: len=%d", len(msg))
 		}
-		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7"} {
+		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7", "mltail1", "mltail2"} {
 			if strings.Contains(msg, secret) {
 				t.Fatalf("error leaked secret %q: %q", secret, msg)
 			}

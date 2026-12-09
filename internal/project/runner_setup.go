@@ -344,7 +344,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 				return nil
 			}
 		}
-		checkoutReady := !useWorkflowRef || useDirect || runnerSetupPathExists(managedWorktreeDir)
+		checkoutReady := !useWorkflowRef || useDirect || runnerSetupManagedDirExists(managedWorktreeDir)
 		if previous == hash && runnerSetupMarkerMatches(marker, hash) && checkoutReady {
 			return nil
 		}
@@ -355,7 +355,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 
 	if useWorkflowRef {
 		if useDirect {
-			if runnerSetupPathExists(managedWorktreeDir) {
+			if runnerSetupEntryExists(managedWorktreeDir) {
 				cleanupManagedRunnerSetupWorktree(ctx, cfg.Workdir, managedWorktreeDir, gitCommonDir, "", s.logger)
 			}
 		} else {
@@ -649,18 +649,27 @@ func cleanupManagedRunnerSetupWorktree(ctx context.Context, repoDir, worktreeDir
 }
 
 func removeRunnerSetupWorktreeLocked(ctx context.Context, repoDir, worktreeDir, gitCommonDir, worktreeAdminDir string, logger *slog.Logger) {
+	info, lstatErr := os.Lstat(worktreeDir)
+	isSymlink := lstatErr == nil && info.Mode()&os.ModeSymlink != 0
 	if worktreeAdminDir == "" {
 		worktreeAdminDir = runnerSetupFindWorktreeAdminDir(ctx, worktreeDir, gitCommonDir, logger)
 	}
-	if !runnerSetupPathExists(worktreeDir) && worktreeAdminDir == "" {
+	if lstatErr != nil && worktreeAdminDir == "" {
 		return
 	}
-	removeErr := runRunnerSetupGit(ctx, repoDir, "worktree", "remove", "--force", worktreeDir)
-	if removeErr == nil && !runnerSetupPathExists(worktreeDir) && (worktreeAdminDir == "" || !runnerSetupPathExists(worktreeAdminDir)) {
-		return
-	}
-	if err := os.RemoveAll(worktreeDir); err != nil && logger != nil {
-		logger.Warn("remove runner project setup checkout failed", "error", err)
+	var removeErr error
+	if isSymlink {
+		if err := os.Remove(worktreeDir); err != nil && !errors.Is(err, os.ErrNotExist) && logger != nil {
+			logger.Warn("remove runner project setup checkout failed", "error", err)
+		}
+	} else {
+		removeErr = runRunnerSetupGit(ctx, repoDir, "worktree", "remove", "--force", worktreeDir)
+		if removeErr == nil && !runnerSetupEntryExists(worktreeDir) && (worktreeAdminDir == "" || !runnerSetupEntryExists(worktreeAdminDir)) {
+			return
+		}
+		if err := os.RemoveAll(worktreeDir); err != nil && logger != nil {
+			logger.Warn("remove runner project setup checkout failed", "error", err)
+		}
 	}
 	if worktreeAdminDir != "" {
 		if adminErr := os.RemoveAll(worktreeAdminDir); adminErr != nil && logger != nil {
@@ -682,6 +691,14 @@ func runnerSetupCanonicalPath(p string) string {
 	return cleaned
 }
 
+func runnerSetupCanonicalWorktreePath(p string) string {
+	cleaned := filepath.Clean(p)
+	if parent, err := filepath.EvalSymlinks(filepath.Dir(cleaned)); err == nil {
+		return filepath.Join(filepath.Clean(parent), filepath.Base(cleaned))
+	}
+	return cleaned
+}
+
 func runnerSetupAdminMatchesWorktree(root *os.Root, worktreesRoot, entryName, target string) bool {
 	raw, err := root.ReadFile(filepath.Join(entryName, "gitdir"))
 	if err != nil {
@@ -694,7 +711,7 @@ func runnerSetupAdminMatchesWorktree(root *os.Root, worktreesRoot, entryName, ta
 	if !filepath.IsAbs(gitdir) {
 		gitdir = filepath.Join(worktreesRoot, entryName, gitdir)
 	}
-	return runnerSetupCanonicalPath(filepath.Dir(gitdir)) == target
+	return runnerSetupCanonicalWorktreePath(filepath.Dir(gitdir)) == target
 }
 
 func runnerSetupFindWorktreeAdminDir(ctx context.Context, worktreeDir, gitCommonDir string, logger *slog.Logger) string {
@@ -704,7 +721,7 @@ func runnerSetupFindWorktreeAdminDir(ctx context.Context, worktreeDir, gitCommon
 	if gitCommonDir == "" || worktreeDir == "" {
 		return ""
 	}
-	target := runnerSetupCanonicalPath(worktreeDir)
+	target := runnerSetupCanonicalWorktreePath(worktreeDir)
 	worktreesRoot := runnerSetupCanonicalPath(filepath.Join(gitCommonDir, "worktrees"))
 	root, err := os.OpenRoot(worktreesRoot)
 	if err != nil {
@@ -734,6 +751,10 @@ func runnerSetupWorktreeAdminDir(ctx context.Context, worktreeDir, gitCommonDir 
 	if gitCommonDir == "" || worktreeDir == "" {
 		return ""
 	}
+	info, err := os.Lstat(worktreeDir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return ""
+	}
 	output, err := runRunnerSetupGitOutput(ctx, worktreeDir, "rev-parse", "--path-format=absolute", "--git-dir")
 	if err != nil {
 		return ""
@@ -757,7 +778,7 @@ func runnerSetupWorktreeAdminDir(ctx context.Context, worktreeDir, gitCommonDir 
 			logger.Warn("close runner project setup worktrees root failed", "error", closeErr)
 		}
 	}()
-	if !runnerSetupAdminMatchesWorktree(root, worktreesRoot, rel, runnerSetupCanonicalPath(worktreeDir)) {
+	if !runnerSetupAdminMatchesWorktree(root, worktreesRoot, rel, runnerSetupCanonicalWorktreePath(worktreeDir)) {
 		return ""
 	}
 	return adminDir
@@ -813,6 +834,16 @@ func expandRunnerSetupPath(path string) (string, error) {
 func runnerSetupPathExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+func runnerSetupEntryExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+func runnerSetupManagedDirExists(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir()
 }
 
 func validateRunnerSetupPath(dir, script string) (string, error) {

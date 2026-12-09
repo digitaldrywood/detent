@@ -106,6 +106,13 @@ func TestProblemDetails(t *testing.T) {
 		{"long field name", "ARTIFACTORY_DEPLOYMENT_ACCESS_TOKEN='short-value'\nError: MODULE_NOT_FOUND", "short-value", "MODULE_NOT_FOUND"},
 		{"unquoted leading comma", "PASSWORD=,sample\nError: MODULE_NOT_FOUND", "sample", "MODULE_NOT_FOUND"},
 		{"unquoted embedded comma", "PASSWORD=first,second\nError: MODULE_NOT_FOUND", "second", "MODULE_NOT_FOUND"},
+		{"multiline single-quoted password", "+ PASSWORD='line1\nmlpass2'\nError: MODULE_NOT_FOUND", "mlpass2", "MODULE_NOT_FOUND"},
+		{"multiline double-quoted password", `PASSWORD="line1` + "\n" + `mlpass3"` + "\nError: MODULE_NOT_FOUND", "mlpass3", "MODULE_NOT_FOUND"},
+		{"multiline export single-quoted password", "+ export 'DB_PASSWORD=exp1\nexp2'\nError: MODULE_NOT_FOUND", "exp2", "MODULE_NOT_FOUND"},
+		{"multiline flag single-quoted password", "+ cli --password 'arg1\narg2'\nError: MODULE_NOT_FOUND", "arg2", "MODULE_NOT_FOUND"},
+		{"multiline apostrophe password", "+ PASSWORD='line1\npa'\\''mlpass4'\nError: MODULE_NOT_FOUND", "mlpass4", "MODULE_NOT_FOUND"},
+		{"unclosed single-quoted password preserves later diagnostic", "+ PASSWORD='unclosed\nError: MODULE_NOT_FOUND", "unclosed", "MODULE_NOT_FOUND"},
+		{"unclosed double-quoted password preserves later diagnostic", "+ PASSWORD=\"unclosed\nError: MODULE_NOT_FOUND", "unclosed", "MODULE_NOT_FOUND"},
 		{"bounded", strings.Repeat("error ", 600), "", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
