@@ -30,17 +30,22 @@ const (
 	runnerSetupOutputLimit    = 1500
 	runnerSetupCleanupTimeout = 15 * time.Second
 	runnerSetupMaxSymlinkHops = 40
+	runnerSetupPEMOverlap     = 64
 )
 
 var (
 	runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
+	runnerSetupPEMBegin       = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
+	runnerSetupPEMEnd         = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupSourceLock     = workspace.AcquireSourceOperation
 )
 
 type runnerSetupOutput struct {
-	mu        sync.Mutex
-	data      []byte
-	truncated bool
+	mu           sync.Mutex
+	data         []byte
+	pending      []byte
+	truncated    bool
+	inPrivateKey bool
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
@@ -51,6 +56,101 @@ func (b *runnerSetupOutput) Write(p []byte) (int, error) {
 func (b *runnerSetupOutput) append(p []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if len(p) == 0 {
+		return
+	}
+	for len(p) > 0 {
+		idx := bytes.IndexByte(p, '\n')
+		if idx >= 0 {
+			if len(b.pending) > 0 {
+				b.pending = append(b.pending, p[:idx+1]...)
+				b.processLineLocked(b.pending)
+				b.pending = b.pending[:0]
+			} else {
+				b.processLineLocked(p[:idx+1])
+			}
+			p = p[idx+1:]
+			continue
+		}
+		b.pending = append(b.pending, p...)
+		p = nil
+		b.trimPendingLocked()
+	}
+}
+
+func (b *runnerSetupOutput) processLineLocked(line []byte) {
+	for len(line) > 0 {
+		if b.inPrivateKey {
+			end := runnerSetupPEMEnd.FindIndex(line)
+			if end == nil {
+				return
+			}
+			b.inPrivateKey = false
+			line = line[end[1]:]
+			if bytes.Equal(line, []byte("\n")) || bytes.Equal(line, []byte("\r\n")) {
+				return
+			}
+			continue
+		}
+		begin := runnerSetupPEMBegin.FindIndex(line)
+		if begin == nil {
+			b.appendRawLocked(line)
+			return
+		}
+		if begin[0] > 0 {
+			b.appendRawLocked(line[:begin[0]])
+		}
+		b.appendRawLocked([]byte("[redacted]"))
+		b.inPrivateKey = true
+		rest := line[begin[1]:]
+		if end := runnerSetupPEMEnd.FindIndex(rest); end != nil {
+			b.inPrivateKey = false
+			line = rest[end[1]:]
+			continue
+		}
+		if len(rest) > 0 && rest[len(rest)-1] == '\n' {
+			b.appendRawLocked([]byte("\n"))
+		}
+		return
+	}
+}
+
+func (b *runnerSetupOutput) trimPendingLocked() {
+	if len(b.pending) <= runnerSetupOutputLimit {
+		return
+	}
+	if b.inPrivateKey {
+		if end := runnerSetupPEMEnd.FindIndex(b.pending); end != nil {
+			b.inPrivateKey = false
+			rest := b.pending[end[1]:]
+			b.pending = append(b.pending[:0], rest...)
+			b.trimPendingLocked()
+			return
+		}
+		if len(b.pending) > runnerSetupPEMOverlap {
+			keep := copy(b.pending, b.pending[len(b.pending)-runnerSetupPEMOverlap:])
+			b.pending = b.pending[:keep]
+		}
+		return
+	}
+	if begin := runnerSetupPEMBegin.FindIndex(b.pending); begin != nil {
+		if begin[0] > 0 {
+			b.appendRawLocked(b.pending[:begin[0]])
+		}
+		b.appendRawLocked([]byte("[redacted]"))
+		b.inPrivateKey = true
+		rest := b.pending[begin[1]:]
+		b.pending = append(b.pending[:0], rest...)
+		b.trimPendingLocked()
+		return
+	}
+	flushLen := len(b.pending) - runnerSetupPEMOverlap
+	b.appendRawLocked(b.pending[:flushLen])
+	keep := copy(b.pending, b.pending[flushLen:])
+	b.pending = b.pending[:keep]
+}
+
+func (b *runnerSetupOutput) appendRawLocked(p []byte) {
 	if len(p) == 0 {
 		return
 	}
@@ -70,6 +170,10 @@ func (b *runnerSetupOutput) append(p []byte) {
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if len(b.pending) > 0 {
+		b.processLineLocked(b.pending)
+		b.pending = b.pending[:0]
+	}
 	if len(b.data) == 0 {
 		if b.truncated {
 			return "[output truncated]"
@@ -507,11 +611,14 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 	}
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
 		workflowDir := filepath.Dir(workflowPath)
-		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) || runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) {
 			return workflowDir, nil
 		}
-		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && runnerSetupPathExists(filepath.Join(toplevel, script)) {
+		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" {
 			return toplevel, nil
+		}
+		if runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+			return workflowDir, nil
 		}
 		if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, script)) {
 			return workdir, nil

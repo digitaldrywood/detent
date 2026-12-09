@@ -1,9 +1,11 @@
 package project
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -486,16 +488,17 @@ func (s workflowGitRefSource) displayPath() string {
 func runWorkflowGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...) // #nosec G204 -- workflow refs and paths are operator config and are passed as git arguments, not shell.
 	cmd.WaitDelay = workflowGitWaitDelay
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		var bounded runnerSetupOutput
-		bounded.append(output)
-		if detail := sanitizeRunnerSetupOutput(bounded.String()); detail != "" {
+	var stdout bytes.Buffer
+	var diag runnerSetupOutput
+	cmd.Stdout = io.MultiWriter(&stdout, &diag)
+	cmd.Stderr = &diag
+	if err := cmd.Run(); err != nil {
+		if detail := sanitizeRunnerSetupOutput(diag.String()); detail != "" {
 			return nil, fmt.Errorf("git -C %s %s: %w\n%s", dir, strings.Join(args, " "), errors.Join(err, ctx.Err()), detail)
 		}
 		return nil, fmt.Errorf("git -C %s %s: %w", dir, strings.Join(args, " "), errors.Join(err, ctx.Err()))
 	}
-	return output, nil
+	return stdout.Bytes(), nil
 }
 
 func newGitRefWorkflowWatcher(cfg globalconfig.Project, interval time.Duration, logger *slog.Logger) (*gitRefWorkflowWatcher, error) {

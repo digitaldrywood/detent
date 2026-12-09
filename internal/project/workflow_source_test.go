@@ -37,6 +37,14 @@ func TestMain(m *testing.M) {
 	if err := testenv.ClearGitEnvironment(); err != nil {
 		panic(err)
 	}
+	if ceiling := filepath.Clean(os.TempDir()); ceiling != "" {
+		if resolved, err := filepath.EvalSymlinks(ceiling); err == nil && resolved != ceiling {
+			ceiling += string(os.PathListSeparator) + filepath.Clean(resolved)
+		}
+		if err := os.Setenv("GIT_CEILING_DIRECTORIES", ceiling); err != nil {
+			panic(err)
+		}
+	}
 	switch os.Getenv(workflowGitHelperModeEnv) {
 	case "git":
 		os.Exit(runWorkflowGitParentHelper())
