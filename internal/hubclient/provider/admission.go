@@ -51,7 +51,7 @@ func ValidateStart(reservation *providercapacity.Reservation, identity tracker.N
 	}
 	reports, err := reportsSource()
 	var partial *providercapacity.PartialCatalogError
-	if err != nil && !(errors.As(err, &partial) && len(reports) > 0) {
+	if err != nil && (!errors.As(err, &partial) || len(reports) == 0) {
 		return reject(err)
 	}
 	if err := providercapacity.Validate(reports); err != nil {
