@@ -20,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -111,6 +112,79 @@ func TestRunnerUpdateObservationOwner(t *testing.T) {
 			}
 			if test.foreign && (view.Observation == nil || view.Observation.Receipt != nil || view.Observation.Running != build) {
 				t.Fatalf("foreign receipt replaced build observation: %+v", view)
+			}
+		})
+	}
+}
+
+func TestRunnerUpdateFollowHubAdvancesAfterNanosecondRunningReceipt(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		subMicroNsec int
+	}{
+		{"nanoseconds below half microsecond", 123},
+		{"nanoseconds above half microsecond", 789},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			started := time.Date(2026, 12, 8, 23, 16, 27, 123456000, time.UTC).Add(time.Duration(test.subMicroNsec))
+			clock := hubtest.NewClock(started)
+			f := newUpdateHTTPFixture(t, clock)
+			f.service.deps.Version = "v0.203.0"
+
+			commit := strings.Repeat("a", 40)
+			sha := strings.Repeat("b", 64)
+			running := runnerauth.BuildEvidence{Version: "0.203.0", Commit: commit, Source: "release", SHA256: sha, OS: "linux", Architecture: "amd64", VerifiedRelease: true, ObservedAt: started}
+			applied := running
+			request203 := runnerauth.UpdateRequest{ID: "update_203", RequestedAt: canonicalTime(started), Service: "detent", Version: "0.203.0", Release: true, FromRelease: true, FollowHub: true, ExpectedBuildRevision: strings.Repeat("c", 64)}
+			if err := f.h.Repository.WriteTenant(t.Context(), f.h.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+				identity, err := w.RunnerIdentity(t.Context(), f.runner.Identity.RunnerID)
+				if err != nil {
+					return err
+				}
+				if err := w.CreateRunnerUpdateRequest(t.Context(), runnerstore.UpdateRequestRecord{OrganizationID: f.h.Organization, RunnerID: identity.RunnerID, Request: request203}); err != nil {
+					return err
+				}
+				return w.SetRunnerUpdateDesired(t.Context(), identity.RunnerID, identity.Revision, request203.ID)
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			receipt := runnerauth.UpdateReceipt{Request: request203, Status: "running", Applied: &applied, Running: &running, ObservedAt: started}
+			putResp := performHubAPIRequest(t, f.h, http.MethodPut, f.path+"/receipt", f.actor.Token, ReceiptWrite{Receipt: receipt, Running: running})
+			requireNativeStatus(t, putResp, http.StatusNoContent)
+
+			f.service.deps.Version = "v0.204.0"
+			later := started.Add(5 * time.Minute)
+			clock.Set(later)
+			heartbeatBuild := running
+			heartbeatBuild.ObservedAt = later
+			heartbeat := &runnerauth.UpdateObservation{
+				Discovery: "up_to_date", Protocol: 1, Service: "detent", Supported: true,
+				Running: heartbeatBuild, Receipt: &receipt, ObservedAt: later,
+			}
+			heartbeat.Revision = heartbeat.BuildRevision()
+			if err := f.h.Repository.WriteTenant(t.Context(), f.h.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+				identity, err := w.RunnerIdentity(t.Context(), f.runner.Identity.RunnerID)
+				if err != nil {
+					return err
+				}
+				return f.service.StoreObservation(t.Context(), w, identity, heartbeat, 2, heartbeat.Running.Version, heartbeat.Running.OS, heartbeat.Running.Architecture, later, true)
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			getResp := performHubAPIRequest(t, f.h, http.MethodGet, f.path, f.admin.Token, nil)
+			requireNativeStatus(t, getResp, http.StatusOK)
+			var view runnerauth.UpdateView
+			decodeHubResponse(t, getResp, &view)
+			if view.Observation == nil || view.Observation.Discovery != "up_to_date" {
+				t.Fatalf("observation discovery stayed stale: %+v", view.Observation)
+			}
+			if !view.Observation.ObservedAt.Equal(canonicalTime(later)) {
+				t.Fatalf("observation observed_at=%s want=%s", view.Observation.ObservedAt, canonicalTime(later))
+			}
+			if view.Desired == nil || !view.Desired.FollowHub || view.Desired.Version != "0.204.0" {
+				t.Fatalf("follow_hub did not advance to 0.204.0: desired=%+v", view.Desired)
 			}
 		})
 	}
