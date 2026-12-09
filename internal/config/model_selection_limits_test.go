@@ -37,6 +37,36 @@ func TestModelSelectionValidation(t *testing.T) {
 			},
 		},
 		{
+			name: "disabled with invalid stage name fails closed",
+			selection: ModelSelection{
+				Enabled: new(false),
+				Stages: map[string]ModelSelectionStage{
+					"bogus": {Backend: new(AgentBackendCodex)},
+				},
+			},
+			wantProblem: "agents.model_selection.stages.bogus is not a supported stage",
+		},
+		{
+			name: "disabled with invalid backend fails closed",
+			selection: ModelSelection{
+				Enabled: new(false),
+				Stages: map[string]ModelSelectionStage{
+					"code": {Backend: new("unknown_backend")},
+				},
+			},
+			wantProblem: "agents.model_selection.stages.code.backend must be one of",
+		},
+		{
+			name: "disabled with invalid effort fails closed",
+			selection: ModelSelection{
+				Enabled: new(false),
+				Stages: map[string]ModelSelectionStage{
+					"code": {Effort: new("turbo")},
+				},
+			},
+			wantProblem: "agents.model_selection.stages.code.effort must be one of",
+		},
+		{
 			name:        "enabled without stages fails",
 			selection:   ModelSelection{Enabled: new(true)},
 			wantProblem: "agents.model_selection.stages is required when enabled",
@@ -696,34 +726,48 @@ func TestModelSelectionLegacyJSONDecoding(t *testing.T) {
 		t.Fatalf("unpinned plan effort = %q, want empty", got)
 	}
 
-	// Flat v2 project override omitting enabled still restores active state when pinning code backend over legacy cleared backend_kinds org.
-	v2PinnedCodeRaw, err := MarshalStoredModelSelection(ModelSelection{
-		Stages: map[string]ModelSelectionStage{
-			"code": {Backend: new(AgentBackendCodex)},
-		},
-	})
-	if err != nil {
-		t.Fatalf("MarshalStoredModelSelection(v2PinnedCode) error = %v", err)
-	}
-	v2PinnedCode, err := UnmarshalStoredModelSelectionWithBase(v2PinnedCodeRaw, orgClearedCustomLevelRaw)
-	if err != nil {
-		t.Fatalf("UnmarshalStoredModelSelectionWithBase(v2PinnedCode) error = %v", err)
-	}
-	v2PinnedCodeEffective := ResolveCloudModelSelection(orgClearedCustomLevel, v2PinnedCode)
-	if !v2PinnedCodeEffective.Active() {
-		t.Fatalf("v2 pinned code effective should be active: %+v", v2PinnedCodeEffective)
-	}
-	if got := selectionString(v2PinnedCodeEffective.Stages["code"].Backend); got != AgentBackendCodex {
-		t.Fatalf("v2 pinned code backend = %q, want %q", got, AgentBackendCodex)
-	}
-	if got := selectionString(v2PinnedCodeEffective.Stages["code"].Model); got != "gpt-6-astra" {
-		t.Fatalf("v2 pinned code model = %q, want %q", got, "gpt-6-astra")
-	}
-	if got := selectionString(v2PinnedCodeEffective.Stages["code"].Effort); got != "medium" {
-		t.Fatalf("v2 pinned code effort = %q, want %q", got, "medium")
-	}
-	if got := selectionString(v2PinnedCodeEffective.Stages["plan"].Model); got != "" {
-		t.Fatalf("v2 unpinned plan model = %q, want empty", got)
+	// Flat v2 project override pinning code backend over legacy cleared backend_kinds org preserves inherited level when enabled is omitted or true, and stays disabled when false.
+	for _, tc := range []struct {
+		name       string
+		enabled    *bool
+		wantActive bool
+	}{
+		{name: "enabled omitted", enabled: nil, wantActive: true},
+		{name: "enabled true", enabled: new(true), wantActive: true},
+		{name: "enabled false", enabled: new(false), wantActive: false},
+	} {
+		v2PinnedCodeRaw, err := MarshalStoredModelSelection(ModelSelection{
+			Enabled: tc.enabled,
+			Stages: map[string]ModelSelectionStage{
+				"code": {Backend: new(AgentBackendCodex)},
+			},
+		})
+		if err != nil {
+			t.Fatalf("%s: MarshalStoredModelSelection(v2PinnedCode) error = %v", tc.name, err)
+		}
+		v2PinnedCode, err := UnmarshalStoredModelSelectionWithBase(v2PinnedCodeRaw, orgClearedCustomLevelRaw)
+		if err != nil {
+			t.Fatalf("%s: UnmarshalStoredModelSelectionWithBase(v2PinnedCode) error = %v", tc.name, err)
+		}
+		v2PinnedCodeEffective := ResolveCloudModelSelection(orgClearedCustomLevel, v2PinnedCode)
+		if v2PinnedCodeEffective.Active() != tc.wantActive {
+			t.Fatalf("%s: v2 pinned code effective active = %t, want %t (%+v)", tc.name, v2PinnedCodeEffective.Active(), tc.wantActive, v2PinnedCodeEffective)
+		}
+		if !tc.wantActive {
+			continue
+		}
+		if got := selectionString(v2PinnedCodeEffective.Stages["code"].Backend); got != AgentBackendCodex {
+			t.Fatalf("%s: v2 pinned code backend = %q, want %q", tc.name, got, AgentBackendCodex)
+		}
+		if got := selectionString(v2PinnedCodeEffective.Stages["code"].Model); got != "gpt-6-astra" {
+			t.Fatalf("%s: v2 pinned code model = %q, want %q", tc.name, got, "gpt-6-astra")
+		}
+		if got := selectionString(v2PinnedCodeEffective.Stages["code"].Effort); got != "medium" {
+			t.Fatalf("%s: v2 pinned code effort = %q, want %q", tc.name, got, "medium")
+		}
+		if got := selectionString(v2PinnedCodeEffective.Stages["plan"].Model); got != "" {
+			t.Fatalf("%s: v2 unpinned plan model = %q, want empty", tc.name, got)
+		}
 	}
 
 	// Non-empty legacy backend_kinds membership is preserved on read and across v2 writes while provenance sources are stripped.

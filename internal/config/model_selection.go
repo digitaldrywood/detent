@@ -187,7 +187,7 @@ func UnmarshalStoredModelSelectionWithBases(data []byte, baseData ...[]byte) (Mo
 		}
 	}
 	if raw.FormatVersion != 0 {
-		if raw.Enabled == nil && base != nil && base.BackendKinds != nil && len(*base.BackendKinds) == 0 && base.Enabled != nil && *base.Enabled {
+		if (raw.Enabled == nil || *raw.Enabled) && base != nil && base.BackendKinds != nil && len(*base.BackendKinds) == 0 && base.Enabled != nil && *base.Enabled {
 			for _, st := range mergeLegacyStages(base.Stages, raw.Stages) {
 				if selectionString(st.Backend) != "" {
 					return flattenLegacyModelSelection(raw, base), nil
@@ -759,9 +759,6 @@ func (p ModelSelection) Validate() []string {
 func (p ModelSelection) ValidateWithBackends(backends []AgentBackend) []string {
 	var problems []string
 	add := func(field, reason string) { problems = append(problems, "agents.model_selection."+field+" "+reason) }
-	if !p.Active() {
-		return problems
-	}
 	configuredIDs := make(map[string]struct{}, len(backends))
 	for _, backend := range backends {
 		if backend.Disabled {
@@ -771,7 +768,7 @@ func (p ModelSelection) ValidateWithBackends(backends []AgentBackend) []string {
 			configuredIDs[id] = struct{}{}
 		}
 	}
-	if len(p.Stages) == 0 {
+	if p.Active() && len(p.Stages) == 0 {
 		add("stages", "is required when enabled")
 	}
 	for name, stage := range p.Stages {

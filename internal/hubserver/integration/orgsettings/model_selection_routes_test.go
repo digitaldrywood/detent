@@ -175,20 +175,23 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		t.Fatalf("project legacy effective plan stage = %+v, want gpt-6-astra/low", projectGot.Effective.Stages["plan"])
 	}
 
-	// Current HTTP mutations reject legacy ladder fields without advancing revision.
+	// Current HTTP mutations reject legacy ladder fields and invalid disabled stage rows without advancing revision.
 	for _, tc := range []struct {
-		name string
-		path string
-		rev  tracker.Revision
+		name      string
+		path      string
+		rev       tracker.Revision
+		selection json.RawMessage
 	}{
-		{"org mutation rejects legacy preset", orgPath, orgGot.Revision},
-		{"project mutation rejects legacy preset", projectPath, projectGot.Revision},
+		{"org mutation rejects legacy preset", orgPath, orgGot.Revision, json.RawMessage(`{"enabled":true,"preset":"sol_first"}`)},
+		{"project mutation rejects legacy preset", projectPath, projectGot.Revision, json.RawMessage(`{"enabled":true,"preset":"sol_first"}`)},
+		{"org mutation rejects disabled invalid stage and backend", orgPath, orgGot.Revision, json.RawMessage(`{"enabled":false,"stages":{"bogus":{"backend":"unknown_backend"}}}`)},
+		{"project mutation rejects disabled invalid stage and backend", projectPath, projectGot.Revision, json.RawMessage(`{"enabled":false,"stages":{"bogus":{"backend":"unknown_backend"}}}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reqBody := map[string]any{
-				"idempotency_key":   "legacy-reject-" + tc.name,
+				"idempotency_key":   "strict-reject-" + tc.name,
 				"expected_revision": strconv.FormatInt(int64(tc.rev), 10),
-				"selection":         json.RawMessage(`{"enabled":true,"preset":"sol_first"}`),
+				"selection":         tc.selection,
 			}
 			res := h.Request(t, owner, http.MethodPut, tc.path, reqBody)
 			hubfixture.RequireStatus(t, res, http.StatusUnprocessableEntity)
@@ -197,7 +200,7 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 			hubfixture.RequireStatus(t, afterRes, http.StatusOK)
 			hubfixture.Decode(t, afterRes, &after)
 			if after.Revision != tc.rev {
-				t.Fatalf("revision advanced on rejected legacy mutation: got %d, want %d", after.Revision, tc.rev)
+				t.Fatalf("revision advanced on rejected mutation: got %d, want %d", after.Revision, tc.rev)
 			}
 		})
 	}
@@ -444,6 +447,7 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		projectModelPath := pinHub.Base + "/model-selection"
 		for _, tc := range []struct {
 			name       string
+			enabled    *bool
 			stage      config.ModelSelectionStage
 			wantModel  string
 			wantEffort string
@@ -460,6 +464,20 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 				wantModel:  "gpt-6.2-sol",
 				wantEffort: "high",
 			},
+			{
+				name:       "flat PUT with enabled true inherits org level model and effort",
+				enabled:    new(true),
+				stage:      config.ModelSelectionStage{Backend: new(config.AgentBackendCodex)},
+				wantModel:  "gpt-6-astra",
+				wantEffort: "medium",
+			},
+			{
+				name:       "flat PUT with enabled true and explicit model and effort",
+				enabled:    new(true),
+				stage:      config.ModelSelectionStage{Backend: new(config.AgentBackendCodex), Model: new("gpt-6.2-sol"), Effort: new("high")},
+				wantModel:  "gpt-6.2-sol",
+				wantEffort: "high",
+			},
 		} {
 			var cur projectsettings.ModelSelection
 			curRes := pinHub.Request(t, pinOwner, http.MethodGet, projectModelPath, nil)
@@ -470,6 +488,7 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 				Mutation:         tracker.Mutation{IdempotencyKey: "pin-flat-" + tc.name},
 				ExpectedRevision: cur.Revision,
 				Selection: &config.ModelSelection{
+					Enabled: tc.enabled,
 					Stages: map[string]config.ModelSelectionStage{
 						"code": tc.stage,
 					},
