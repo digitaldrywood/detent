@@ -27,20 +27,25 @@ import (
 )
 
 const (
-	runnerSetupOutputLimit    = 1500
-	runnerSetupCleanupTimeout = 15 * time.Second
-	runnerSetupMaxSymlinkHops = 40
+	runnerSetupOutputLimit      = 1500
+	runnerSetupPEMMarkerOverlap = 128
+	runnerSetupCleanupTimeout   = 15 * time.Second
+	runnerSetupMaxSymlinkHops   = 40
 )
 
 var (
 	runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
+	runnerSetupPEMBegin       = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
+	runnerSetupPEMEnd         = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupSourceLock     = workspace.AcquireSourceOperation
 )
 
 type runnerSetupOutput struct {
-	mu        sync.Mutex
-	data      []byte
-	truncated bool
+	mu           sync.Mutex
+	data         []byte
+	pending      []byte
+	truncated    bool
+	inPrivateKey bool
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
@@ -51,6 +56,111 @@ func (b *runnerSetupOutput) Write(p []byte) (int, error) {
 func (b *runnerSetupOutput) append(p []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	for len(p) > 0 {
+		nl := bytes.IndexByte(p, '\n')
+		if nl >= 0 && len(b.pending)+nl <= runnerSetupOutputLimit {
+			if len(b.pending) == 0 {
+				b.processSegment(p[:nl], true)
+			} else {
+				b.pending = append(b.pending, p[:nl]...)
+				b.processSegment(b.pending, true)
+				b.pending = b.pending[:0]
+			}
+			p = p[nl+1:]
+			continue
+		}
+		limit := runnerSetupOutputLimit
+		if nl >= 0 && nl < limit {
+			limit = nl
+		}
+		if limit > len(p) {
+			limit = len(p)
+		}
+		b.pending = append(b.pending, p[:limit]...)
+		b.compactPending()
+		p = p[limit:]
+	}
+}
+
+func (b *runnerSetupOutput) compactPending() {
+	for len(b.pending) > runnerSetupOutputLimit {
+		if b.inPrivateKey {
+			if loc := runnerSetupPEMEnd.FindIndex(b.pending); loc != nil {
+				b.inPrivateKey = false
+				b.pending = append(b.pending[:0], b.pending[loc[1]:]...)
+				continue
+			}
+			keep := min(len(b.pending), runnerSetupPEMMarkerOverlap)
+			copy(b.pending, b.pending[len(b.pending)-keep:])
+			b.pending = b.pending[:keep]
+			b.truncated = true
+			return
+		}
+		if loc := runnerSetupPEMBegin.FindIndex(b.pending); loc != nil {
+			if loc[0] > 0 {
+				b.appendTail(b.pending[:loc[0]])
+			}
+			b.appendTail([]byte("[redacted]"))
+			b.inPrivateKey = true
+			b.pending = append(b.pending[:0], b.pending[loc[1]:]...)
+			continue
+		}
+		flush := len(b.pending) - runnerSetupPEMMarkerOverlap
+		b.appendTail(b.pending[:flush])
+		copy(b.pending, b.pending[flush:])
+		b.pending = b.pending[:runnerSetupPEMMarkerOverlap]
+		return
+	}
+}
+
+func (b *runnerSetupOutput) processSegment(segment []byte, hasNewline bool) {
+	if hasNewline {
+		segment = bytes.TrimRight(segment, "\r")
+	}
+	if len(segment) == 0 {
+		if hasNewline && !b.inPrivateKey {
+			b.appendTail([]byte{'\n'})
+		}
+		return
+	}
+	for len(segment) > 0 {
+		if b.inPrivateKey {
+			loc := runnerSetupPEMEnd.FindIndex(segment)
+			if loc == nil {
+				return
+			}
+			b.inPrivateKey = false
+			segment = segment[loc[1]:]
+			if len(segment) == 0 {
+				if hasNewline && len(b.data) > 0 && b.data[len(b.data)-1] != '\n' {
+					b.appendTail([]byte{'\n'})
+				}
+				return
+			}
+			continue
+		}
+		loc := runnerSetupPEMBegin.FindIndex(segment)
+		if loc == nil {
+			b.appendTail(segment)
+			if hasNewline {
+				b.appendTail([]byte{'\n'})
+			}
+			return
+		}
+		if loc[0] > 0 {
+			b.appendTail(segment[:loc[0]])
+		}
+		b.appendTail([]byte("[redacted]"))
+		b.inPrivateKey = true
+		segment = segment[loc[1]:]
+		if len(segment) == 0 && hasNewline {
+			b.appendTail([]byte{'\n'})
+			return
+		}
+	}
+}
+
+func (b *runnerSetupOutput) appendTail(p []byte) {
 	if len(p) == 0 {
 		return
 	}
@@ -70,14 +180,22 @@ func (b *runnerSetupOutput) append(p []byte) {
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.data) == 0 {
-		if b.truncated {
+	snapshot := runnerSetupOutput{
+		data:         append([]byte(nil), b.data...),
+		truncated:    b.truncated,
+		inPrivateKey: b.inPrivateKey,
+	}
+	if len(b.pending) > 0 {
+		snapshot.processSegment(b.pending, false)
+	}
+	if len(snapshot.data) == 0 {
+		if snapshot.truncated {
 			return "[output truncated]"
 		}
 		return ""
 	}
-	raw := b.data
-	if b.truncated {
+	raw := snapshot.data
+	if snapshot.truncated {
 		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
 			raw = raw[idx+1:]
 		} else {
@@ -507,11 +625,16 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 	}
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
 		workflowDir := filepath.Dir(workflowPath)
-		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) || runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) {
 			return workflowDir, nil
 		}
-		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && runnerSetupPathExists(filepath.Join(toplevel, script)) {
+		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" {
 			return toplevel, nil
+		} else if err != nil && ctx.Err() != nil {
+			return "", err
+		}
+		if runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+			return workflowDir, nil
 		}
 		if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, script)) {
 			return workdir, nil
