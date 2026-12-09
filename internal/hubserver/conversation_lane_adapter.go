@@ -73,7 +73,7 @@ func (s *Service) artifactPublisherToken(ctx context.Context, scope hubscope.Nat
 	return id, err
 }
 
-func (s *Service) readArtifactReferences(ctx context.Context, scope hubscope.NativeScope, item string) ([]artifact.Reference, error) {
+func (s *Service) readArtifactReferences(ctx context.Context, scope hubscope.NativeScope, item, attemptID string) ([]artifact.Reference, error) {
 	if s.config.TenantRepository == nil {
 		return nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
@@ -87,6 +87,10 @@ func (s *Service) readArtifactReferences(ctx context.Context, scope hubscope.Nat
 	var refs []artifact.Reference
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		var err error
+		if attemptID != "" {
+			refs, err = r.ArtifactReferencesByAttempt(ctx, scope.Project, tracker.NativeWorkItemID(item), attemptID, 64)
+			return err
+		}
 		refs, err = r.ArtifactReferences(ctx, scope.Project, tracker.NativeWorkItemID(item), 64)
 		return err
 	})

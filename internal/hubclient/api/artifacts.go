@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"net/url"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -15,6 +16,18 @@ func (c *NativeClient) Artifacts(ctx context.Context, item tracker.NativeWorkIte
 		return nil, err
 	}
 	err = c.client.request(ctx, http.MethodGet, c.base()+path+"/artifacts", nil, &refs)
+	return refs, err
+}
+
+func (c *NativeClient) AttemptArtifacts(ctx context.Context, item tracker.NativeWorkItemID, attemptID string) ([]artifact.Reference, error) {
+	var refs []artifact.Reference
+	path, err := NativeItemPath(item)
+	if err != nil || !artifact.ValidID(attemptID, "attempt") {
+		return nil, artifact.ErrInvalid
+	}
+	query := url.Values{}
+	query.Set("attempt_id", attemptID)
+	err = c.client.request(ctx, http.MethodGet, c.base()+path+"/artifacts?"+query.Encode(), nil, &refs)
 	return refs, err
 }
 

@@ -81,6 +81,25 @@ func TestArtifactReferencesAreImmutableAndTenantScoped(t *testing.T) {
 			if !reflect.DeepEqual(got, reference) {
 				t.Fatalf("stored reference = %+v, want %+v", got, reference)
 			}
+			byAttempt, err := r.ArtifactReferencesByAttempt(t.Context(), tracker.ProjectID(reference.ProjectID), tracker.NativeWorkItemID(reference.WorkItemID), reference.AttemptID, 64)
+			if err != nil {
+				return err
+			}
+			if len(byAttempt) != 1 {
+				t.Fatalf("by-attempt references len = %d, want 1", len(byAttempt))
+			}
+			byAttempt[0].ExpiresAt = byAttempt[0].ExpiresAt.UTC()
+			byAttempt[0].ObservedAt = byAttempt[0].ObservedAt.UTC()
+			if !reflect.DeepEqual(byAttempt[0], reference) {
+				t.Fatalf("by-attempt reference = %+v, want %+v", byAttempt[0], reference)
+			}
+			otherAttempt, err := r.ArtifactReferencesByAttempt(t.Context(), tracker.ProjectID(reference.ProjectID), tracker.NativeWorkItemID(reference.WorkItemID), artifact.NewID("attempt"), 64)
+			if err != nil {
+				return err
+			}
+			if len(otherAttempt) != 0 {
+				t.Fatalf("unrelated attempt references = %+v, want empty", otherAttempt)
+			}
 			return nil
 		}); err != nil {
 			t.Fatal(err)
@@ -99,6 +118,13 @@ func TestArtifactReferencesAreImmutableAndTenantScoped(t *testing.T) {
 		got, err := r.ArtifactReference(t.Context(), "prj_first", "wi_first_1", references[0].ArtifactID, 1)
 		if !errors.Is(err, corestore.ErrNotFound) {
 			t.Fatalf("cross-tenant reference lookup = %+v, %v", got, err)
+		}
+		crossAttempt, err := r.ArtifactReferencesByAttempt(t.Context(), tracker.ProjectID(references[0].ProjectID), tracker.NativeWorkItemID(references[0].WorkItemID), references[0].AttemptID, 64)
+		if err != nil {
+			return err
+		}
+		if len(crossAttempt) != 0 {
+			t.Fatalf("cross-tenant by-attempt lookup = %+v, want empty", crossAttempt)
 		}
 		return nil
 	}); err != nil {

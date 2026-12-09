@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -1369,6 +1371,8 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 		finalizeDiffOnly            bool
 		finalizeAll                 bool
 		clearReplacementService     bool
+		seedPriorArtifacts          int
+		wantRestoreErr              error
 		wantErr                     error
 		wantSettled                 bool
 		wantLogState                string
@@ -1397,6 +1401,24 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			publishLogPart0:             false,
 			publishLogPart0AfterRestore: true,
 			interruptSecondPartSeal:     true,
+			clearReplacementService:     true,
+			wantErr:                     artifact.ErrMissing,
+			wantSettled:                 false,
+		},
+		{
+			name:                    "acknowledged log displaced past work-item artifact limit with unset artifact service fails RestoreCompletion",
+			publishLogPart0:         true,
+			seedPriorArtifacts:      64,
+			clearReplacementService: true,
+			wantRestoreErr:          artifact.ErrMissing,
+			wantSettled:             false,
+		},
+		{
+			name:                        "late receipt displaced past work-item artifact limit after restore with unset artifact service prevents settlement on PrepareFinish",
+			publishLogPart0:             false,
+			publishLogPart0AfterRestore: true,
+			interruptSecondPartSeal:     true,
+			seedPriorArtifacts:          64,
 			clearReplacementService:     true,
 			wantErr:                     artifact.ErrMissing,
 			wantSettled:                 false,
@@ -1543,6 +1565,56 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			}
 
 			savedCompletion := e1.CompletionState()
+			targetLogID := e1.artifacts.log.ArtifactID
+			targetAttemptID := e1.data.AttemptID
+			if tc.seedPriorArtifacts > 0 {
+				now := h.clock().UTC()
+				h.reopen(func(w tenantstore.Writer) error {
+					for i := range tc.seedPriorArtifacts {
+						priorRef := artifact.Reference{
+							SchemaVersion: 1,
+							Scope: artifact.Scope{
+								OrganizationID: string(h.organization),
+								ProjectID:      string(h.project),
+								WorkItemID:     issue.ID,
+								RunID:          artifact.NewID("run"),
+								AttemptID:      artifact.NewID("attempt"),
+							},
+							ServiceID:    tracked.serviceID,
+							ArtifactID:   fmt.Sprintf("artifact_0000000000000000000000000000%04x", i+1),
+							ManifestID:   artifact.NewID("manifest"),
+							Revision:     1,
+							SHA256:       artifact.Digest([]byte(fmt.Sprintf("prior-artifact-%d", i+1))),
+							Kind:         "log",
+							State:        "complete",
+							Availability: "available",
+							Bytes:        16,
+							Objects:      1,
+							ExpiresAt:    now.Add(24 * time.Hour),
+							ObservedAt:   now,
+						}
+						if _, err := w.AppendArtifactReference(ctx, priorRef); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			}
+			assertDisplacedFromUnfiltered := func() {
+				t.Helper()
+				unfiltered, err := h.native.Artifacts(ctx, tracker.NativeWorkItemID(issue.ID))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(unfiltered) != 64 {
+					t.Fatalf("unfiltered work-item artifacts len = %d, want 64", len(unfiltered))
+				}
+				for _, ref := range unfiltered {
+					if ref.ArtifactID == targetLogID {
+						t.Fatalf("target log %s was not displaced from unfiltered work-item artifacts", targetLogID)
+					}
+				}
+			}
 			if err := os.RemoveAll(dir1); err != nil {
 				t.Fatal(err)
 			}
@@ -1557,12 +1629,56 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			} else {
 				fixtureArtifactConfiguration(t, replacement, tracked.serviceID, 4<<20)
 			}
-			if _, err := replacement.RestoreCompletion(ctx, orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, claimed, savedCompletion); err != nil {
-				t.Fatalf("RestoreCompletion failed: %v", err)
+			if tc.seedPriorArtifacts > 0 && tc.publishLogPart0 {
+				assertDisplacedFromUnfiltered()
+			}
+			_, restoreErr := replacement.RestoreCompletion(ctx, orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, claimed, savedCompletion)
+			if tc.wantRestoreErr != nil {
+				if !errors.Is(restoreErr, tc.wantRestoreErr) {
+					t.Fatalf("RestoreCompletion error = %v, want %v", restoreErr, tc.wantRestoreErr)
+				}
+				if e2, ok := replacement.RunExecution(issue.ID).(*nativeExecution); ok && (e2.data.AttemptID == targetAttemptID || e2.settled) {
+					t.Fatalf("failed RestoreCompletion registered or settled execution: attempt=%q settled=%v", e2.data.AttemptID, e2.settled)
+				}
+				h.reopen(func(w tenantstore.Writer) error {
+					attempt, err := w.Attempt(ctx, targetAttemptID)
+					if err != nil {
+						return err
+					}
+					if attempt.Status != "running" {
+						t.Fatalf("attempt status after rejected RestoreCompletion = %q, want running", attempt.Status)
+					}
+					return nil
+				})
+				parts, finalizes := tracked.snapshot()
+				if len(parts) != 0 || len(finalizes) != 0 {
+					t.Fatalf("rejected RestoreCompletion triggered artifact writes: parts=%+v finalizes=%+v", parts, finalizes)
+				}
+				changes, err := h.admin.Changes(ctx, tracker.NativeWorkItemID(issue.ID))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(changes) != 0 {
+					t.Fatalf("rejected RestoreCompletion opened change on Hub: %+v", changes)
+				}
+				byAttempt, err := h.native.AttemptArtifacts(ctx, tracker.NativeWorkItemID(issue.ID), targetAttemptID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(byAttempt) != 1 || byAttempt[0].ArtifactID != targetLogID {
+					t.Fatalf("attempt-scoped artifacts = %+v, want [%s]", byAttempt, targetLogID)
+				}
+				return
+			}
+			if restoreErr != nil {
+				t.Fatalf("RestoreCompletion failed: %v", restoreErr)
 			}
 			if tc.publishLogPart0AfterRestore {
 				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
 					t.Fatal(err)
+				}
+				if tc.seedPriorArtifacts > 0 {
+					assertDisplacedFromUnfiltered()
 				}
 			}
 			e2 := replacement.RunExecution(issue.ID).(*nativeExecution)
