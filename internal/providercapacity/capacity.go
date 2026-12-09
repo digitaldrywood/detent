@@ -19,6 +19,43 @@ const MaxAge = 2 * time.Minute
 var ErrCatalogUnavailable = errors.New("agent provider model catalog unavailable")
 var ErrBackendAbsent = errors.New("selected provider backend is absent from the current runner report")
 
+type BackendCatalogFailure struct {
+	Backend string
+	Err     error
+}
+
+func (f BackendCatalogFailure) Error() string {
+	if f.Backend == "" {
+		return f.Err.Error()
+	}
+	return fmt.Sprintf("provider models for backend %s: %v", f.Backend, f.Err)
+}
+
+func (f BackendCatalogFailure) Unwrap() error {
+	return f.Err
+}
+
+type PartialCatalogError struct {
+	Failures []BackendCatalogFailure
+}
+
+func (e *PartialCatalogError) Error() string {
+	parts := make([]string, 0, len(e.Failures))
+	for _, failure := range e.Failures {
+		parts = append(parts, failure.Error())
+	}
+	return fmt.Sprintf("%s: %s", ErrCatalogUnavailable.Error(), strings.Join(parts, "; "))
+}
+
+func (e *PartialCatalogError) Unwrap() []error {
+	errs := make([]error, 0, len(e.Failures)+1)
+	errs = append(errs, ErrCatalogUnavailable)
+	for _, failure := range e.Failures {
+		errs = append(errs, failure)
+	}
+	return errs
+}
+
 var token = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$`)
 var alias = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
 

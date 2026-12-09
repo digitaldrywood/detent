@@ -138,7 +138,7 @@ func (r Runner) CapacityView(backend string, now time.Time) CapacityView {
 	if !knownProvider || matchingProviders > 1 {
 		if !knownProvider {
 			for _, problem := range r.Problems {
-				if problem.Code == "backend_probe_failed" && problem.Subject == "provider_capacity" {
+				if problem.Code == "backend_probe_failed" && (problem.Subject == "provider_capacity" || backend != "" && problem.Subject == "provider_capacity/"+backend) {
 					constraint := problem.Message
 					if problem.ErrorOutput != "" {
 						constraint = problem.Message + " " + problem.ErrorOutput

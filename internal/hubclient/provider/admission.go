@@ -50,7 +50,8 @@ func ValidateStart(reservation *providercapacity.Reservation, identity tracker.N
 		return reject(&IdentityMismatchError{fields: fields})
 	}
 	reports, err := reportsSource()
-	if err != nil {
+	var partial *providercapacity.PartialCatalogError
+	if err != nil && !(errors.As(err, &partial) && len(reports) > 0) {
 		return reject(err)
 	}
 	if err := providercapacity.Validate(reports); err != nil {

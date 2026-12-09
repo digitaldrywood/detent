@@ -374,9 +374,18 @@ func ProviderCapacityDeclarations(ctx context.Context, tx pgcore.Transaction) ([
 	return declarations, nil
 }
 
+func lockProviderCapacityDeclarations(ctx context.Context, tx pgcore.Transaction) error {
+	key := fmt.Sprintf("provider_capacity_declarations:%d:%s", len(tx.Organization), tx.Organization)
+	var acquired any
+	return pgcore.MapError(ctx, tx.DB.QueryRow(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, key).Scan(&acquired))
+}
+
 func ReplaceProviderCapacityDeclarations(ctx context.Context, tx pgcore.Transaction, declarations []providercapacity.Declaration, now time.Time) error {
 	if now.IsZero() || providercapacity.ValidateDeclarations(declarations) != nil {
 		return runnerstore.ErrInvalidRecord
+	}
+	if err := lockProviderCapacityDeclarations(ctx, tx); err != nil {
+		return err
 	}
 	if len(declarations) == 0 {
 		if _, err := tx.DB.Exec(ctx, `DELETE FROM provider_capacity_declarations WHERE organization_id=$1`, tx.Organization); err != nil {

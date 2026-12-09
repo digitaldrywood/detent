@@ -285,11 +285,7 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 			}
 		}
 		if request.ProviderReports != nil {
-			combinedReports, err := ApplyTenantProviderDeclarations(ctx, w, request.ProviderReports)
-			if err != nil {
-				return err
-			}
-			equal, err := w.RunnerProviderReportsMatch(ctx, identity.RunnerID, combinedReports)
+			equal, err := w.RunnerProviderReportsMatch(ctx, identity.RunnerID, request.ProviderReports)
 			if err != nil {
 				return err
 			}
@@ -298,7 +294,7 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 				if err != nil {
 					return err
 				}
-				if err := w.ReplaceRunnerProviderReports(ctx, identity.RunnerID, MergeRunnerProviderReports(previousReports, combinedReports, receivedAt)); err != nil {
+				if err := w.ReplaceRunnerProviderReports(ctx, identity.RunnerID, MergeRunnerProviderReports(previousReports, request.ProviderReports, receivedAt)); err != nil {
 					return err
 				}
 			}

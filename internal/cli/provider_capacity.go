@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"os"
 	"reflect"
@@ -22,7 +21,6 @@ type providerReportProbes struct {
 	models          func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error)
 	account         func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error)
 	refreshCapacity func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time)
-	declarations    func() []providercapacity.Declaration
 }
 
 func runnerProviderReports(ctx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, models func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error), billing func(context.Context, workflowconfig.AgentBackend) (string, error), usage ...*runner.ProviderUsage) func() ([]providercapacity.Report, error) {
@@ -53,10 +51,6 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 	return func() ([]providercapacity.Report, error) {
 		cfg := configuration()
 		backends, routes := runnerProviderConfigs(ctx, cfg)
-		var declarations []providercapacity.Declaration
-		if probes.declarations != nil {
-			declarations = probes.declarations()
-		}
 		if cfg.Client.ProviderCapacityFile != "" {
 			reports, err := providercapacity.Load(cfg.Client.ProviderCapacityFile)
 			if err == nil {
@@ -78,7 +72,6 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 				triggerProviderCapacityRefresh(ctx, reports, backends, probes.refreshCapacity, usage, now().UTC())
 				reports = withProviderAccount(ctx, reports, backends, probes.account, usage)
 				reports = withProviderUsage(reports, usage)
-				reports = providercapacity.ApplyDeclarations(reports, declarations)
 				return reports, providercapacity.Validate(reports)
 			}
 			if !errors.Is(err, os.ErrNotExist) {
@@ -86,11 +79,15 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 			}
 		}
 		var reports []providercapacity.Report
-		var catalogErrors []error
+		var failures []providercapacity.BackendCatalogFailure
 		for _, backend := range backends {
 			catalog, err := probes.models(ctx, backend)
 			if err != nil {
-				catalogErrors = append(catalogErrors, fmt.Errorf("provider models for backend %s: %w", backend.ID, err))
+				if idx := slices.IndexFunc(failures, func(existing providercapacity.BackendCatalogFailure) bool { return existing.Backend == backend.ID }); idx >= 0 {
+					failures[idx].Err = errors.Join(failures[idx].Err, err)
+				} else {
+					failures = append(failures, providercapacity.BackendCatalogFailure{Backend: backend.ID, Err: err})
+				}
 				continue
 			}
 			identity := workflowconfig.ProviderIdentity(backend)
@@ -136,14 +133,19 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 				reports = append(reports, report)
 			}
 		}
-		if len(reports) == 0 && len(catalogErrors) > 0 {
-			return nil, fmt.Errorf("%w: %w", providercapacity.ErrCatalogUnavailable, errors.Join(catalogErrors...))
+		if len(reports) == 0 && len(failures) > 0 {
+			return nil, &providercapacity.PartialCatalogError{Failures: failures}
 		}
 		triggerProviderCapacityRefresh(ctx, reports, backends, probes.refreshCapacity, usage, now().UTC())
 		reports = withProviderAccount(ctx, reports, backends, probes.account, usage)
 		reports = withProviderUsage(reports, usage)
-		reports = providercapacity.ApplyDeclarations(reports, declarations)
-		return reports, providercapacity.Validate(reports)
+		if err := providercapacity.Validate(reports); err != nil {
+			return nil, err
+		}
+		if len(failures) > 0 {
+			return reports, &providercapacity.PartialCatalogError{Failures: failures}
+		}
+		return reports, nil
 	}
 }
 

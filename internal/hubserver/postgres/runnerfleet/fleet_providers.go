@@ -15,8 +15,8 @@ import (
 func RunnerProviderAccount(ctx context.Context, tx pgcore.Transaction, key runnerstore.ProviderAccountKey, now time.Time) (runnerstore.ProviderAccountCapacity, error) {
 	var result runnerstore.ProviderAccountCapacity
 	err := tx.DB.QueryRow(ctx, `SELECT
-    COALESCE(bool_or(p.runner_id=$4 AND p.backend=$7 AND p.account_alias=$6),false),
-    COALESCE(min(NULLIF(p.max_concurrent,0)),0)::integer,
+    COALESCE(bool_or(p.runner_id=$4 AND p.backend=$7 AND COALESCE(NULLIF(d.account_alias,''),p.account_alias)=$6),false),
+    COALESCE(min(NULLIF(COALESCE(NULLIF(d.max_concurrent,0),p.max_concurrent),0)),0)::integer,
     CASE
         WHEN count(*)=0 THEN 'unknown'
         WHEN bool_or(CASE WHEN p.observed_at>$3 OR p.observed_at+interval '2 minutes'<=$3 OR p.reset_at<=$3 THEN 'unknown' ELSE p.availability END='exhausted') THEN 'exhausted'
@@ -26,8 +26,9 @@ func RunnerProviderAccount(ctx context.Context, tx pgcore.Transaction, key runne
 FROM runner_provider_reports p
 JOIN runner_identities r ON r.organization_id=p.organization_id AND r.runner_id=p.runner_id AND r.removed_at IS NULL AND r.expires_at>$3
 JOIN api_tokens t ON t.organization_id=r.organization_id AND t.id=r.token_id AND t.scope='worker' AND t.key_kind='service' AND t.revoked_at IS NULL AND t.created_at<=$3 AND (t.expires_at IS NULL OR t.expires_at>$3)
+LEFT JOIN provider_capacity_declarations d ON d.organization_id=p.organization_id AND d.backend=p.backend AND d.provider=p.provider
 WHERE p.organization_id=$1 AND p.provider=$2
-AND (($5<>'' AND p.shared_account_alias=$5) OR ($5='' AND p.runner_id=$4 AND p.account_alias=$6))`, tx.Organization, key.Provider, now, key.RunnerID, key.SharedAccountAlias, key.AccountAlias, key.Backend).Scan(&result.SelectedReport, &result.MaxConcurrent, &result.State)
+AND (($5<>'' AND COALESCE(NULLIF(d.shared_account_alias,''),p.shared_account_alias)=$5) OR ($5='' AND p.runner_id=$4 AND COALESCE(NULLIF(d.account_alias,''),p.account_alias)=$6))`, tx.Organization, key.Provider, now, key.RunnerID, key.SharedAccountAlias, key.AccountAlias, key.Backend).Scan(&result.SelectedReport, &result.MaxConcurrent, &result.State)
 	return result, pgcore.MapError(ctx, err)
 }
 

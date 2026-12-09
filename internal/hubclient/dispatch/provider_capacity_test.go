@@ -1120,6 +1120,7 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
 	var receivedProblems []runnerauth.Problem
+	var receivedReports []providercapacity.Report
 	hubDeclarations := []providercapacity.Declaration{{
 		Provider:           "openai",
 		Backend:            "codex",
@@ -1149,12 +1150,14 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": "prj_test", "organization_id": "org_test", "profile": "native"})
 		case "/api/v2/organizations/org_test/projects/prj_test/machines/" + string(machineID) + "/heartbeat":
 			var payload struct {
-				Problems []runnerauth.Problem `json:"problems"`
+				Problems        []runnerauth.Problem      `json:"problems"`
+				ProviderReports []providercapacity.Report `json:"provider_reports"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 				t.Errorf("decode heartbeat: %v", err)
 			}
 			receivedProblems = payload.Problems
+			receivedReports = payload.ProviderReports
 			_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
 				RunnerID:                     file.Identity.RunnerID,
 				Revision:                     1,
@@ -1221,7 +1224,45 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 	if len(receivedProblems) != 0 {
 		t.Fatalf("healthy heartbeat problems = %+v, want empty", receivedProblems)
 	}
+	if len(receivedReports) != 1 || receivedReports[0].AccountAlias != "local-runner" || receivedReports[0].SharedAccountAlias != "" || receivedReports[0].MaxConcurrent != 0 {
+		t.Fatalf("heartbeat transport did not preserve raw observation: %+v", receivedReports)
+	}
 	if len(okScheduler.machine.ProviderReports) != 1 || okScheduler.machine.ProviderReports[0].AccountAlias != "hub-codex" || okScheduler.machine.ProviderReports[0].SharedAccountAlias != "shared-team" || okScheduler.machine.ProviderReports[0].MaxConcurrent != 2 {
 		t.Fatalf("scheduler provider reports did not apply Hub declarations: %+v", okScheduler.machine.ProviderReports)
+	}
+
+	// 3. Partial provider failure preserves healthy report AND publishes failed backend problem in the same heartbeat.
+	partialScheduler := &Scheduler{
+		client:            client,
+		now:               func() time.Time { return now },
+		heartbeatInterval: time.Minute,
+		nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now.Add(-2 * time.Minute)},
+		machine:           Machine{BackendIsolation: isolation.Report{"codex": {isolation.Sandbox}}, ID: machineID, Hostname: "host-1", DisplayName: "host-1", Capacity: 2, Version: "test"},
+		providerReports: func() ([]providercapacity.Report, error) {
+			return []providercapacity.Report{{
+				Provider:     "openai",
+				Backend:      "codex",
+				AccountAlias: "local-runner",
+				Models:       []string{"sol", "provider_default"},
+				Availability: "unknown",
+				ObservedAt:   now,
+			}}, &providercapacity.PartialCatalogError{Failures: []providercapacity.BackendCatalogFailure{{Backend: "claude", Err: errors.New("dial failed")}}}
+		},
+	}
+	if err := partialScheduler.heartbeatNativeMachine(t.Context(), source, nil); err != nil {
+		t.Fatalf("partial heartbeat err = %v, want nil", err)
+	}
+	if len(receivedReports) != 1 || receivedReports[0].Backend != "codex" || receivedReports[0].AccountAlias != "local-runner" || receivedReports[0].SharedAccountAlias != "" || receivedReports[0].MaxConcurrent != 0 {
+		t.Fatalf("partial heartbeat did not preserve raw healthy report: %+v", receivedReports)
+	}
+	if len(receivedProblems) != 1 || receivedProblems[0].Code != "backend_probe_failed" || receivedProblems[0].Subject != "provider_capacity/claude" || !strings.Contains(receivedProblems[0].ErrorOutput, "provider models for backend claude") {
+		t.Fatalf("partial heartbeat problems = %+v", receivedProblems)
+	}
+	reservation := &providercapacity.Reservation{
+		Requirement: providercapacity.Requirement{Role: runner.RoleCode, Backend: "codex", Model: "sol"},
+		Report:      providercapacity.Report{Provider: "openai", Backend: "codex", AccountAlias: "hub-codex", SharedAccountAlias: "shared-team", MaxConcurrent: 2},
+	}
+	if err := provider.ValidateStart(reservation, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "sol"}, partialScheduler.ProviderObservations(), func(err error) error { return err }); err != nil {
+		t.Fatalf("ValidateStart on healthy backend during partial failure = %v, want nil", err)
 	}
 }

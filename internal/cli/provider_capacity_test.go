@@ -28,7 +28,6 @@ func TestRunnerProviderReports(t *testing.T) {
 	for _, test := range []struct {
 		name, account, alias                  string
 		file, missing, malformed, fail, usage bool
-		hubDecl                               bool
 		billing                               string
 		billingFail                           bool
 	}{
@@ -42,8 +41,8 @@ func TestRunnerProviderReports(t *testing.T) {
 		{name: "native API key with explicit file", file: true, billing: "api_key"},
 		{name: "native subscription with explicit file", file: true, billing: "subscription"},
 		{name: "unavailable native auth", file: true, billingFail: true},
-		{name: "missing explicit file falls back to live with hub declarations", account: "replacement", alias: "hub-account", file: true, missing: true, hubDecl: true},
-		{name: "missing explicit file with unavailable live provider fails", account: "replacement", file: true, missing: true, fail: true, hubDecl: true},
+		{name: "missing explicit file falls back to live raw observation", account: "replacement", alias: "replacement", file: true, missing: true},
+		{name: "missing explicit file with unavailable live provider fails", account: "replacement", file: true, missing: true, fail: true},
 		{name: "malformed explicit file does not fall back", file: true, malformed: true},
 		{name: "catalog failure remains instance owned", fail: true},
 	} {
@@ -113,11 +112,6 @@ func TestRunnerProviderReports(t *testing.T) {
 					return runner.AgentAccountInfo{Billing: observed}, err
 				}
 			}
-			if test.hubDecl {
-				probes.declarations = func() []providercapacity.Declaration {
-					return []providercapacity.Declaration{{Provider: "openai", Backend: "codex", AccountAlias: "hub-account", SharedAccountAlias: "shared-team", MaxConcurrent: 3}}
-				}
-			}
 			source := runnerProviderReportsWithProbes(t.Context(), func() globalconfig.Config { return cfg }, test.account, func() time.Time { return now }, probes, usage)
 			for range 6 {
 				reports, err := source()
@@ -147,20 +141,12 @@ func TestRunnerProviderReports(t *testing.T) {
 					}
 				} else {
 					report := reports[0]
-					wantMax := 0
-					wantShared := ""
-					if test.hubDecl {
-						wantMax = 3
-						wantShared = "shared-team"
-					}
-					if report.Provider != "openai" || report.Backend != "codex" || report.AccountAlias != test.alias || report.SharedAccountAlias != wantShared || report.MaxConcurrent != wantMax || report.Availability != "unknown" || !report.ObservedAt.Equal(now) || !reflect.DeepEqual(report.Models, []string{"sol", "astra", "provider_default"}) {
+					if report.Provider != "openai" || report.Backend != "codex" || report.AccountAlias != test.alias || report.SharedAccountAlias != "" || report.MaxConcurrent != 0 || report.Availability != "unknown" || !report.ObservedAt.Equal(now) || !reflect.DeepEqual(report.Models, []string{"sol", "astra", "provider_default"}) {
 						t.Fatalf("default report=%+v", report)
 					}
-					if !test.hubDecl {
-						raw, err := json.Marshal(report)
-						if err != nil || strings.Contains(string(raw), "max_concurrent") {
-							t.Fatalf("default account limit was serialized: %s, %v", raw, err)
-						}
+					raw, err := json.Marshal(report)
+					if err != nil || strings.Contains(string(raw), "max_concurrent") {
+						t.Fatalf("default account limit was serialized: %s, %v", raw, err)
 					}
 				}
 				now = now.Add(30 * time.Second)
@@ -283,7 +269,11 @@ func TestRunnerProviderProjectReports(t *testing.T) {
 				if failed == "codex-code" {
 					healthy.Backend, healthy.Model, provider = "claude", "opus", "anthropic"
 				}
-				if err != nil || len(reports) != 1 || !reports[0].Supports(healthy) || reports[0].Provider != provider || reports[0].AccountAlias != "runner" || reports[0].Availability != "unknown" {
+				var partial *providercapacity.PartialCatalogError
+				if !errors.As(err, &partial) || !errors.Is(err, providercapacity.ErrCatalogUnavailable) || len(partial.Failures) != 1 || partial.Failures[0].Backend != failed {
+					t.Fatalf("partial failure error for %s = %v, want PartialCatalogError naming backend", failed, err)
+				}
+				if len(reports) != 1 || !reports[0].Supports(healthy) || reports[0].Provider != provider || reports[0].AccountAlias != "runner" || reports[0].Availability != "unknown" {
 					t.Fatalf("healthy report lost after %s catalog failure: reports=%+v err=%v", failed, reports, err)
 				}
 				if reports[0].Backend == failed {

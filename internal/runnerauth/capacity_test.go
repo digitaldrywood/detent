@@ -43,6 +43,15 @@ func TestRunnerCapacityEvidence(t *testing.T) {
 			p.ReportedAt = now
 			r.Problems = []Problem{p}
 		}, -1, "unknown"},
+		{"partial backend observation failure", func(r *Runner) {
+			r.ProviderCapacity = []providercapacity.View{{Report: providercapacity.Report{Provider: "anthropic", Backend: "claude", AccountAlias: "local", MaxConcurrent: 6, ObservedAt: now}, State: "available"}}
+			p := NewProblem("backend_probe_failed")
+			p.Subject = "provider_capacity/codex"
+			p.Check = "provider capacity observation"
+			p.ErrorOutput = "agent provider model catalog unavailable: provider models for backend codex: dial failed"
+			p.ReportedAt = now
+			r.Problems = []Problem{p}
+		}, -1, "unknown"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			r := Runner{Binding: Binding{RunnerID: "runner"}, Routing: Routing{CapacityLimit: 6}, HostCapacity: 6, ReportedCapacity: 6, LastHeartbeatAt: now, Health: "online", ConnectionHealth: "online",
@@ -54,7 +63,7 @@ func TestRunnerCapacityEvidence(t *testing.T) {
 			if view.Status != test.status || test.effective < 0 && view.Effective != nil || test.effective >= 0 && (view.Effective == nil || *view.Effective != test.effective) {
 				t.Fatalf("view=%+v", view)
 			}
-			if test.name == "provider observation failure" {
+			if test.name == "provider observation failure" || test.name == "partial backend observation failure" {
 				last := view.Limits[len(view.Limits)-1]
 				if last.Owner != "provider" || !strings.Contains(last.Constraint, "catalog unavailable") || !last.ObservedAt.Equal(now) {
 					t.Fatalf("provider failure limit = %+v", last)
