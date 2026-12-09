@@ -101,13 +101,14 @@ func TestListMounts(t *testing.T) {
 
 func TestCleanupFallbackOwnership(t *testing.T) {
 	tests := []struct {
-		name         string
-		hdiutilImage string
-		iokitOwners  map[string]string
-		iokitErr     error
-		wantDetach   bool
-		wantErr      bool
-		wantRemoved  bool
+		name          string
+		hdiutilImage  string
+		hdiutilNested bool
+		iokitOwners   map[string]string
+		iokitErr      error
+		wantDetach    bool
+		wantErr       bool
+		wantRemoved   bool
 	}{
 		{
 			name:         "foreign image reported by hdiutil is preserved",
@@ -122,6 +123,22 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 			wantDetach:  false,
 			wantErr:     true,
 			wantRemoved: false,
+		},
+		{
+			name:          "foreign outer mount omitted by hdiutil protects hdiutil-listed nested image",
+			hdiutilNested: true,
+			iokitOwners:   map[string]string{"/dev/disk20s1": "/tmp/other.dmg"},
+			wantDetach:    false,
+			wantErr:       true,
+			wantRemoved:   false,
+		},
+		{
+			name:          "uncertain outer mount omitted by hdiutil protects hdiutil-listed nested image",
+			hdiutilNested: true,
+			iokitOwners:   map[string]string{},
+			wantDetach:    false,
+			wantErr:       true,
+			wantRemoved:   false,
 		},
 		{
 			name:        "uncertain device ownership is preserved",
@@ -223,6 +240,15 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 							},
 						})
 					}
+					if tc.hdiutilNested && nestedImagePath != "" {
+						images = append(images, map[string]any{
+							"image-path": nestedImagePath,
+							"system-entities": []map[string]any{
+								{"dev-entry": "/dev/disk21"},
+								{"dev-entry": "/dev/disk21s1", "mount-point": nestedMountPoint},
+							},
+						})
+					}
 					return json.Marshal(map[string]any{"images": images})
 				}
 				if len(args) > 0 && args[0] == "detach" {
@@ -267,7 +293,7 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 				t.Fatalf("detached = %t (targets=%v), want %t", detached, detachTargets, tc.wantDetach)
 			}
 			for _, target := range detachTargets {
-				if target == nestedMountPoint || target == "/dev/disk21s1" {
+				if target == nestedMountPoint || target == "/dev/disk21" || target == "/dev/disk21s1" {
 					t.Fatalf("nested mount beneath foreign/failed mount was detached: %v", detachTargets)
 				}
 			}

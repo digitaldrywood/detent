@@ -289,14 +289,6 @@ func detachWithFailures(ctx context.Context, root string, failures *detachFailur
 	if err != nil {
 		return fmt.Errorf("decode attached scratch volumes: %w", err)
 	}
-	type attachedEntity struct {
-		Device string `json:"dev-entry"`
-		Mount  string `json:"mount-point"`
-	}
-	type attachedImage struct {
-		Path     string           `json:"image-path"`
-		Entities []attachedEntity `json:"system-entities"`
-	}
 	var result struct {
 		Images []attachedImage `json:"images"`
 	}
@@ -333,6 +325,11 @@ func detachWithFailures(ctx context.Context, root string, failures *detachFailur
 		}
 		return cmp.Compare(a.Path, b.Path)
 	})
+	enclosingErr, abort := resolveEnclosingMounts(ctx, root, ownedImages, knownForeignMounts, knownForeignDevices, failures)
+	detachErrors = errors.Join(detachErrors, enclosingErr)
+	if abort {
+		return detachErrors
+	}
 	for _, image := range ownedImages {
 		recordImageFailure := func() {
 			failures.addImage(image.Path)
@@ -554,12 +551,134 @@ func HasVolume(root string) (bool, error) {
 	return overflow || len(mounts) > 0, err
 }
 
+type attachedEntity struct {
+	Device string `json:"dev-entry"`
+	Mount  string `json:"mount-point"`
+}
+
+type attachedImage struct {
+	Path     string           `json:"image-path"`
+	Entities []attachedEntity `json:"system-entities"`
+}
+
+func resolveEnclosingMounts(ctx context.Context, root string, ownedImages []attachedImage, knownForeignMounts, knownForeignDevices map[string]struct{}, failures *detachFailures) (error, bool) {
+	if len(ownedImages) == 0 {
+		return nil, false
+	}
+	mounts, overflow, err := listMountsWithin(root, false)
+	if err != nil || overflow {
+		failures.clear()
+		if err == nil {
+			err = errors.New("verify scratch mounts: mount table truncated")
+		}
+		return err, true
+	}
+	slices.SortFunc(mounts, func(a, b mountedVolume) int {
+		if c := cmp.Compare(len(a.Mount), len(b.Mount)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Mount, b.Mount)
+	})
+	var toVerify []mountedVolume
+	for _, mount := range mounts {
+		if !mountEnclosesOwnedImage(mount.Mount, ownedImages) {
+			continue
+		}
+		if _, foreign := knownForeignDevices[mount.Device]; foreign || withinAnyMount(knownForeignMounts, mount.Mount) || filepath.Base(mount.Mount) != MountName {
+			knownForeignMounts[mount.Mount] = struct{}{}
+			failures.addMount(mount.Mount)
+			continue
+		}
+		if ownedImageHasMount(ownedImages, mount) {
+			continue
+		}
+		toVerify = append(toVerify, mount)
+	}
+	if len(toVerify) == 0 {
+		return nil, false
+	}
+	registry, lookupErr := LookupDeviceImages(ctx)
+	if lookupErr != nil {
+		for _, mount := range toVerify {
+			knownForeignMounts[mount.Mount] = struct{}{}
+			failures.addImage(filepath.Join(filepath.Dir(mount.Mount), ImageName))
+			failures.addMount(mount.Mount)
+		}
+		return fmt.Errorf("verify scratch mount ownership: %w", lookupErr), false
+	}
+	var verifyErrors error
+	for _, mount := range toVerify {
+		imagePath := filepath.Join(filepath.Dir(mount.Mount), ImageName)
+		if withinAnyMount(knownForeignMounts, mount.Mount) || failures.containsMountOrAncestor(mount.Mount) {
+			knownForeignMounts[mount.Mount] = struct{}{}
+			failures.addImage(imagePath)
+			failures.addMount(mount.Mount)
+			continue
+		}
+		if err := validateBacking(imagePath); err != nil {
+			knownForeignMounts[mount.Mount] = struct{}{}
+			failures.addImage(imagePath)
+			failures.addMount(mount.Mount)
+			verifyErrors = errors.Join(verifyErrors, err)
+			continue
+		}
+		ownerPath, ok := registry.Devices[mount.Device]
+		if !ok {
+			knownForeignMounts[mount.Mount] = struct{}{}
+			failures.addImage(imagePath)
+			failures.addMount(mount.Mount)
+			verifyErrors = errors.Join(verifyErrors, errors.New("remaining scratch mount ownership is uncertain"))
+			continue
+		}
+		canonicalOwner, err := workpath.CanonicalExistingPath(ownerPath)
+		if err != nil || canonicalOwner != imagePath {
+			knownForeignMounts[mount.Mount] = struct{}{}
+			failures.addImage(imagePath)
+			failures.addMount(mount.Mount)
+			verifyErrors = errors.Join(verifyErrors, errors.Join(err, errors.New("remaining scratch mount does not belong to its owned image")))
+		}
+	}
+	return verifyErrors, false
+}
+
+func mountEnclosesOwnedImage(mountPath string, images []attachedImage) bool {
+	for _, image := range images {
+		if workpath.PathWithin(mountPath, image.Path) {
+			return true
+		}
+		for _, entity := range image.Entities {
+			if entity.Mount != "" && entity.Mount != mountPath && workpath.PathWithin(mountPath, entity.Mount) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func ownedImageHasMount(images []attachedImage, mount mountedVolume) bool {
+	for _, image := range images {
+		if filepath.Join(filepath.Dir(image.Path), MountName) != mount.Mount {
+			continue
+		}
+		for _, entity := range image.Entities {
+			if entity.Mount == mount.Mount && entity.Device == mount.Device {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type mountedVolume struct {
 	Mount  string
 	Device string
 }
 
 func listMounts(root string) ([]mountedVolume, bool, error) {
+	return listMountsWithin(root, true)
+}
+
+func listMountsWithin(root string, scratchOnly bool) ([]mountedVolume, bool, error) {
 	mounts := make([]unix.Statfs_t, mountTableLimit)
 	listed, err := getMountTable(mounts, unix.MNT_NOWAIT)
 	if err != nil {
@@ -571,12 +690,20 @@ func listMounts(root string) ([]mountedVolume, bool, error) {
 	var matched []mountedVolume
 	for _, mount := range mounts[:listed] {
 		mountPath := unix.ByteSliceToString(mount.Mntonname[:])
-		if filepath.Base(mountPath) == MountName && workpath.PathWithin(root, mountPath) {
-			matched = append(matched, mountedVolume{
-				Mount:  mountPath,
-				Device: unix.ByteSliceToString(mount.Mntfromname[:]),
-			})
+		if !workpath.PathWithin(root, mountPath) {
+			continue
 		}
+		if scratchOnly {
+			if filepath.Base(mountPath) != MountName {
+				continue
+			}
+		} else if mountPath == root {
+			continue
+		}
+		matched = append(matched, mountedVolume{
+			Mount:  mountPath,
+			Device: unix.ByteSliceToString(mount.Mntfromname[:]),
+		})
 	}
 	return matched, false, nil
 }
