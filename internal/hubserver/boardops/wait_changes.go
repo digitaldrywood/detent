@@ -1,4 +1,4 @@
-package hubserver
+package boardops
 
 import (
 	"context"
@@ -25,23 +25,23 @@ const (
 	waitInitialMaxPage = 16
 )
 
-type boardWaitOutcome struct {
-	result operatortool.WaitForChangesResult
-	err    error
+type WaitOutcome struct {
+	Result operatortool.WaitForChangesResult
+	Err    error
 }
 
-type boardWaiter struct {
+type Waiter struct {
 	mu           sync.Mutex
 	workItems    map[tracker.NativeWorkItemID]struct{}
 	canonicalIDs []string
 	sequence     int64
 	grantVersion string
 	key          []byte
-	done         chan boardWaitOutcome
+	done         chan WaitOutcome
 	sent         bool
 }
 
-func (w *boardWaiter) deliver(outcome boardWaitOutcome) {
+func (w *Waiter) Deliver(outcome WaitOutcome) {
 	w.mu.Lock()
 	if w.sent {
 		w.mu.Unlock()
@@ -55,17 +55,31 @@ func (w *boardWaiter) deliver(outcome boardWaitOutcome) {
 	}
 }
 
-func (w *boardWaiter) position() (int64, string) {
+func (w *Waiter) Position() (int64, string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.sequence, w.grantVersion
 }
 
-func (w *boardWaiter) advance(sequence int64, grantVersion string) {
+func (w *Waiter) Advance(sequence int64, grantVersion string) {
 	w.mu.Lock()
 	w.sequence = sequence
 	w.grantVersion = grantVersion
 	w.mu.Unlock()
+}
+
+type WaitRegistration struct {
+	Scope        hubscope.NativeScope
+	Sequence     int64
+	GrantVersion string
+	Access       viewstore.BoardDeliveryAccess
+	Waiter       *Waiter
+}
+
+type WaitHooks struct {
+	WorkPage *workpage.Service
+	Register func(WaitRegistration) (done <-chan struct{}, remove func(), ok bool)
+	NewTimer func(time.Duration) (<-chan time.Time, func())
 }
 
 type waitCheckOutput struct {
@@ -77,7 +91,21 @@ type waitCheckOutput struct {
 	grantVersion string
 }
 
-func (s *Service) executeWaitForChanges(ctx context.Context, call operatortool.Call) (operatortool.Result, error) {
+func waitPageCaller(scope hubscope.NativeScope) workpage.Caller {
+	caller := workpage.Caller{
+		Organization: scope.Organization,
+		CredentialID: scope.Credential.ID,
+		HostedRole:   scope.Credential.HostedRole,
+		PrincipalID:  scope.Actor().PrincipalID,
+		Hosted:       scope.Credential.Hosted != nil,
+	}
+	if scope.Credential.Hosted != nil {
+		caller.SessionID = scope.Credential.Hosted.SessionID
+	}
+	return caller
+}
+
+func (s *Service) ExecuteWaitForChanges(ctx context.Context, call operatortool.Call, hooks WaitHooks) (operatortool.Result, error) {
 	args, err := operatortool.DecodeWaitForChangesArguments(call.Arguments)
 	if err != nil {
 		return operatortool.Result{}, err
@@ -103,9 +131,8 @@ func (s *Service) executeWaitForChanges(ctx context.Context, call operatortool.C
 		selected[tracker.NativeWorkItemID(id)] = struct{}{}
 	}
 
-	caller := workPageCaller(scope)
-	wp := s.workPageService()
-	decoded, expired, key, err := wp.ReadWaitCursor(ctx, caller, scope.Project, canonicalIDs, args.Cursor)
+	caller := waitPageCaller(scope)
+	decoded, expired, key, err := hooks.WorkPage.ReadWaitCursor(ctx, caller, scope.Project, canonicalIDs, args.Cursor)
 	if err != nil {
 		return operatortool.Result{}, safeWaitError(err)
 	}
@@ -126,74 +153,70 @@ func (s *Service) executeWaitForChanges(ctx context.Context, call operatortool.C
 		timeoutSeconds = *args.TimeoutSeconds
 	}
 
-	out, err := s.checkWaitForChanges(ctx, scope, selected, canonicalIDs, since, expectedGrant, hasCursor, expired, hasAfter, waitScanPageSize, waitInitialMaxPage, key)
+	out, err := s.checkWaitForChanges(ctx, scope, selected, canonicalIDs, since, expectedGrant, hasCursor, expired, hasAfter, waitScanPageSize, waitInitialMaxPage, key, hooks.WorkPage)
 	if err != nil {
 		return operatortool.Result{}, safeWaitError(err)
 	}
 	if out.result.ResyncRequired || out.hasChanges || timeoutSeconds == 0 {
 		return operatortool.EncodeResult(out.result)
 	}
-
-	d := s.dashboard
-	if d == nil {
+	if hooks.Register == nil || hooks.NewTimer == nil {
 		return operatortool.Result{}, safeWaitError(hubapi.NativeWorkItemStorageUnavailable())
 	}
 
-	waiter := &boardWaiter{
+	waiter := &Waiter{
 		workItems:    selected,
 		canonicalIDs: canonicalIDs,
 		sequence:     out.sequence,
 		grantVersion: out.grantVersion,
 		key:          key,
-		done:         make(chan boardWaitOutcome, 1),
+		done:         make(chan WaitOutcome, 1),
 	}
-	now := s.config.Clock()
-	sub := &dashboardSubscription{
-		scope:        scope,
-		sequence:     out.sequence,
-		grantVersion: out.grantVersion,
-		access:       out.access,
-		authAt:       now.Add(20 * time.Second),
-		waiter:       waiter,
-	}
-	if !d.add(sub) {
+	subDone, remove, ok := hooks.Register(WaitRegistration{
+		Scope:        scope,
+		Sequence:     out.sequence,
+		GrantVersion: out.grantVersion,
+		Access:       out.access,
+		Waiter:       waiter,
+	})
+	if !ok {
 		return operatortool.Result{}, safeWaitError(hubapi.NativeWorkItemStorageUnavailable())
 	}
-	defer d.remove(sub)
+	defer remove()
 
-	timer := d.config.NewTimer(time.Duration(timeoutSeconds) * time.Second)
-	defer timer.Stop()
+	timerCh, stopTimer := hooks.NewTimer(time.Duration(timeoutSeconds) * time.Second)
+	defer stopTimer()
 
 	select {
 	case outcome := <-waiter.done:
-		if outcome.err != nil {
-			return operatortool.Result{}, safeWaitError(outcome.err)
+		if outcome.Err != nil {
+			return operatortool.Result{}, safeWaitError(outcome.Err)
 		}
-		return operatortool.EncodeResult(outcome.result)
+		return operatortool.EncodeResult(outcome.Result)
 	case <-ctx.Done():
 		return operatortool.Result{}, ctx.Err()
-	case <-sub.done:
+	case <-subDone:
 		select {
 		case outcome := <-waiter.done:
-			if outcome.err != nil {
-				return operatortool.Result{}, safeWaitError(outcome.err)
+			if outcome.Err != nil {
+				return operatortool.Result{}, safeWaitError(outcome.Err)
 			}
-			return operatortool.EncodeResult(outcome.result)
+			return operatortool.EncodeResult(outcome.Result)
 		default:
 			return operatortool.Result{}, safeWaitError(hubapi.NativeWorkItemStorageUnavailable())
 		}
-	case <-timer.C:
-		d.remove(sub)
+	case <-timerCh:
+		remove()
 		select {
 		case outcome := <-waiter.done:
-			if outcome.err != nil {
-				return operatortool.Result{}, safeWaitError(outcome.err)
+			if outcome.Err != nil {
+				return operatortool.Result{}, safeWaitError(outcome.Err)
 			}
-			return operatortool.EncodeResult(outcome.result)
+			return operatortool.EncodeResult(outcome.Result)
 		default:
 		}
-		seq, grant := waiter.position()
-		encoded, err := workpage.EncodeWaitCursor(wp.NewWaitCursor(caller, scope.Project, canonicalIDs, seq, grant), key)
+		seq, grant := waiter.Position()
+		encoded, err := workpage.EncodeWaitCursor(hooks.WorkPage.NewWaitCursor(caller, scope.Project, canonicalIDs, seq, grant), key)
 		if err != nil {
 			return operatortool.Result{}, safeWaitError(err)
 		}
@@ -207,22 +230,18 @@ func (s *Service) executeWaitForChanges(ctx context.Context, call operatortool.C
 	}
 }
 
-func (s *Service) deliverBoardWaiter(ctx context.Context, d *dashboardDelivery, sub *dashboardSubscription) (bool, error) {
-	w := sub.waiter
-	seq, grant := w.position()
-	out, err := s.checkWaitForChanges(ctx, sub.scope, w.workItems, w.canonicalIDs, seq, grant, true, false, false, min(d.config.PageSize, corestore.MaxPageSize), 1, w.key)
+func (s *Service) DeliverBoardWaiter(ctx context.Context, scope hubscope.NativeScope, w *Waiter, pageSize int, wp *workpage.Service) (int64, string, bool, bool, error) {
+	seq, grant := w.Position()
+	out, err := s.checkWaitForChanges(ctx, scope, w.workItems, w.canonicalIDs, seq, grant, true, false, false, min(pageSize, corestore.MaxPageSize), 1, w.key, wp)
 	if err != nil {
-		return false, err
+		return seq, grant, false, false, err
 	}
-	sub.sequence = out.sequence
-	sub.grantVersion = out.grantVersion
-	w.advance(out.sequence, out.grantVersion)
+	w.Advance(out.sequence, out.grantVersion)
 	if out.result.ResyncRequired || out.hasChanges {
-		sub.terminal = true
-		w.deliver(boardWaitOutcome{result: out.result})
-		return false, nil
+		w.Deliver(WaitOutcome{Result: out.result})
+		return out.sequence, out.grantVersion, true, false, nil
 	}
-	return out.more, nil
+	return out.sequence, out.grantVersion, false, out.more, nil
 }
 
 func (s *Service) checkWaitForChanges(
@@ -238,13 +257,14 @@ func (s *Service) checkWaitForChanges(
 	pageSize int,
 	maxPages int,
 	key []byte,
+	wp *workpage.Service,
 ) (waitCheckOutput, error) {
-	repository, ok := s.config.TenantRepository.(tenantstore.SnapshotRepository)
+	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
 	if !ok {
 		return waitCheckOutput{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	now := s.config.Clock()
-	authority := s.accessAuthority(scope, false)
+	now := s.deps.Clock()
+	authority := s.deps.AccessAuthority(scope, false)
 	subject := viewstore.BoardDeliverySubject{
 		CredentialID:   authority.CredentialID,
 		CredentialHash: authority.Hash,
@@ -261,7 +281,7 @@ func (s *Service) checkWaitForChanges(
 	var grantVersion string
 
 	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		if err := s.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
+		if err := s.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
 			return err
 		}
 		project, err := r.Project(ctx, scope.Project)
@@ -288,7 +308,7 @@ func (s *Service) checkWaitForChanges(
 		out.access = state.Access[0]
 		head = state.Head
 
-		grantVersion, err = s.boardAccessVersion(ctx, r, scope)
+		grantVersion, err = s.BoardAccessVersion(ctx, r, scope)
 		if err != nil {
 			return err
 		}
@@ -416,8 +436,8 @@ func (s *Service) checkWaitForChanges(
 		return waitCheckOutput{}, err
 	}
 
-	caller := workPageCaller(scope)
-	encoded, err := workpage.EncodeWaitCursor(s.workPageService().NewWaitCursor(caller, scope.Project, canonicalIDs, since, grantVersion), key)
+	caller := waitPageCaller(scope)
+	encoded, err := workpage.EncodeWaitCursor(wp.NewWaitCursor(caller, scope.Project, canonicalIDs, since, grantVersion), key)
 	if err != nil {
 		return waitCheckOutput{}, err
 	}
