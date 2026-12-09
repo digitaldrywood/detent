@@ -82,5 +82,8 @@ func NewRecoveredExecution(host executioncontract.ExecutionHost, ctx context.Con
 			}
 		}
 	}
+	if err := execution.reconcileArtifacts(ctx); err != nil {
+		return nil, err
+	}
 	return execution, nil
 }
