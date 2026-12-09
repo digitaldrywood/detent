@@ -46,57 +46,58 @@ const (
 )
 
 type Service struct {
-	archiveEncoder          attachment.ArchiveEncoder
-	changeColumnAfter       any
-	dashboard               *dashboardDelivery
-	releaseNotes            []releasenotes.Build
-	boardAccess             boardops.AccessCache
-	writerStatsAt           atomic.Int64
-	writerWaits             atomic.Int64
-	writerWaited            atomic.Int64
-	requestMetrics          *tenantRequestMetrics
-	maintenance             *hubmaintenance.Scheduler
-	runnerPublishedReleases sync.Map
-	tokenUseWork            sync.WaitGroup
-	mcpHTTP                 *mcp.HTTPHandler
-	operatorChat            *chat.Service
-	administration          *operatoradmin.Executor
-	billing                 *hostedBillingWorker
-	issueMailer             *issueMailer
-	sourceVerification      chan struct{}
-	runtimeMu               sync.Mutex
-	hostedAuthLogger        *slog.Logger
-	hostedSessions          *auth.Service
-	echo                    *echo.Echo
-	database                *database
-	config                  Config
-	outbox                  *outboxWorker
-	ready                   atomic.Bool
-	wakeSpriteRunnersAfter  func(context.Context, hubscope.NativeScope, json.RawMessage)
-	startSpriteLifecycle    func(context.Context, hubscope.NativeScope, string)
-	startSpritePoolForQueue func(context.Context, hubscope.NativeScope)
-	wakePausedSpriteRunner  func(context.Context, hubscope.NativeScope, string)
-	spriteWakeMu            sync.Mutex
-	spriteWakes             map[spriteWakeKey]*spriteLifecyclePass
-	spriteWakeWork          sync.WaitGroup
-	secretRewrapOnce        sync.Once
-	secretRewrapReady       chan struct{}
-	secretRewrapDone        chan struct{}
-	workerCancel            context.CancelFunc
-	workerDone              chan struct{}
-	boardRefresh            chan struct{}
-	cleanupPollCursors      sync.Map
-	boardRefreshCursor      string
-	boardRetentionScope     hubscope.NativeScope
-	workerStopOnce          sync.Once
-	pullRequests            *pullRequestCache
-	notifications           *notificationBroker
-	conversations           *conversationService
-	closeOnce               sync.Once
-	closeErr                error
-	clientBuild             appClientBuild
-	localOrganization       string
-	workspaces              *workspaceService
+	archiveEncoder             attachment.ArchiveEncoder
+	changeColumnAfter          any
+	dashboard                  *dashboardDelivery
+	releaseNotes               []releasenotes.Build
+	boardAccess                boardops.AccessCache
+	writerStatsAt              atomic.Int64
+	writerWaits                atomic.Int64
+	writerWaited               atomic.Int64
+	requestMetrics             *tenantRequestMetrics
+	maintenance                *hubmaintenance.Scheduler
+	runnerPublishedReleases    sync.Map
+	tokenUseWork               sync.WaitGroup
+	mcpHTTP                    *mcp.HTTPHandler
+	operatorChat               *chat.Service
+	administration             *operatoradmin.Executor
+	billing                    *hostedBillingWorker
+	issueMailer                *issueMailer
+	sourceVerification         chan struct{}
+	runtimeMu                  sync.Mutex
+	hostedAuthLogger           *slog.Logger
+	hostedSessions             *auth.Service
+	echo                       *echo.Echo
+	database                   *database
+	config                     Config
+	outbox                     *outboxWorker
+	ready                      atomic.Bool
+	wakeSpriteRunnersAfter     func(context.Context, hubscope.NativeScope, json.RawMessage)
+	startSpriteLifecycle       func(context.Context, hubscope.NativeScope, string)
+	startSpritePoolForQueue    func(context.Context, hubscope.NativeScope)
+	wakePausedSpriteRunner     func(context.Context, hubscope.NativeScope, string)
+	wakeSpritesForUrgentUpdate func(context.Context, tracker.OrganizationID)
+	spriteWakeMu               sync.Mutex
+	spriteWakes                map[spriteWakeKey]*spriteLifecyclePass
+	spriteWakeWork             sync.WaitGroup
+	secretRewrapOnce           sync.Once
+	secretRewrapReady          chan struct{}
+	secretRewrapDone           chan struct{}
+	workerCancel               context.CancelFunc
+	workerDone                 chan struct{}
+	boardRefresh               chan struct{}
+	cleanupPollCursors         sync.Map
+	boardRefreshCursor         string
+	boardRetentionScope        hubscope.NativeScope
+	workerStopOnce             sync.Once
+	pullRequests               *pullRequestCache
+	notifications              *notificationBroker
+	conversations              *conversationService
+	closeOnce                  sync.Once
+	closeErr                   error
+	clientBuild                appClientBuild
+	localOrganization          string
+	workspaces                 *workspaceService
 }
 
 type healthResponse struct {

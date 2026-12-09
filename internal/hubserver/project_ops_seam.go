@@ -441,6 +441,39 @@ func (s *Service) configureSpriteLifecycle(workerCtx context.Context) {
 	s.wakePausedSpriteRunner = func(ctx context.Context, scope hubscope.NativeScope, runnerID string) {
 		s.schedulePausedSpriteRunnerWake(ctx, workerCtx, scope, runnerID)
 	}
+	s.wakeSpritesForUrgentUpdate = func(ctx context.Context, organization tracker.OrganizationID) {
+		s.scheduleUrgentUpdateSpriteWake(ctx, workerCtx, organization)
+	}
+}
+
+func (s *Service) scheduleUrgentUpdateSpriteWake(ctx, workerCtx context.Context, organization tracker.OrganizationID) {
+	if s.config.SecretKeys == nil || workerCtx.Err() != nil || ctx.Err() != nil || organization == "" {
+		return
+	}
+	key := spriteWakeKey{organization: organization, runnerID: "urgent_update"}
+	s.spriteWakeMu.Lock()
+	if workerCtx.Err() != nil || s.spriteWakes[key] != nil {
+		s.spriteWakeMu.Unlock()
+		return
+	}
+	wakeContext, cancel := context.WithTimeout(s.freshRunDetailContext(workerCtx), runnerauth.MaxEnrollmentTTL)
+	pass := &spriteLifecyclePass{done: make(chan struct{}), cancel: cancel}
+	s.spriteWakes[key] = pass
+	s.spriteWakeWork.Add(1)
+	s.spriteWakeMu.Unlock()
+	go func() {
+		defer s.spriteWakeWork.Done()
+		defer func() {
+			s.spriteWakeMu.Lock()
+			delete(s.spriteWakes, key)
+			close(pass.done)
+			s.spriteWakeMu.Unlock()
+		}()
+		defer cancel()
+		if _, err := s.projectSpriteOps().WakeOrganizationSpritesForUpdate(wakeContext, hubscope.NativeScope{Organization: organization}); err != nil && wakeContext.Err() == nil {
+			s.config.Logger.Warn("sprite runners could not be woken for urgent update", "organization", organization, "error", err)
+		}
+	}()
 }
 
 func (s *Service) schedulePausedSpriteRunnerWake(ctx, workerCtx context.Context, scope hubscope.NativeScope, runnerID string) {

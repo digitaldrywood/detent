@@ -427,6 +427,9 @@ func (s *Service) markUrgent(ctx context.Context, scope hubapi.Scope, request Ur
 			raw, readErr := s.replayReceipt(ctx, content, *replay)
 			return raw, readErr
 		}
+		if s.deps.OnUrgentMarked != nil {
+			s.deps.OnUrgentMarked(ctx, scope.Organization)
+		}
 		return value, nil
 	}
 	if errors.Is(err, corestore.ErrUniqueViolation) || errors.Is(err, corestore.ErrSerializationFailure) {

@@ -149,13 +149,6 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 	if err := update.PrepareWorkers(ctx); err != nil {
 		return fmt.Errorf("prepare runner worker artifacts: %w", err)
 	}
-	if owner, ok := scheduling.(interface {
-		SetUpdateOwner(func(context.Context, *runnerauth.UpdateRequest) *runnerauth.UpdateObservation)
-	}); ok {
-		owner.SetUpdateOwner(func(ctx context.Context, request *runnerauth.UpdateRequest) *runnerauth.UpdateObservation {
-			return update.EnrolledUpdate(ctx, update.RunningBuild(), request)
-		})
-	}
 	projectEvents := hub.New[project.Event](hub.WithBuffer(16))
 	provider := project.Dependencies{
 		Scheduling: scheduling, Logger: logger, GlobalDispatchGate: gate, Events: projectEvents,
@@ -235,6 +228,13 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 			close(workspaceDone)
 			workers.Wait()
 		}()
+		if owner, ok := scheduling.(interface {
+			SetUpdateOwner(func(context.Context, *runnerauth.UpdateRequest) *runnerauth.UpdateObservation)
+		}); ok {
+			owner.SetUpdateOwner(func(ctx context.Context, request *runnerauth.UpdateRequest) *runnerauth.UpdateObservation {
+				return update.EnrolledUpdate(ctx, update.RunningBuild(), request)
+			})
+		}
 		workers.Go(func() { update.Run(runCtx) })
 		current := selected.Current()
 		if lanes := newWorkspaceLanes(runCtx, current, scheduling, logger, support); len(lanes) > 0 {

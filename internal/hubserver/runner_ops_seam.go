@@ -472,6 +472,7 @@ func (s *Service) runnerUpdateService() *runnerupdate.Service {
 		Repository: s.config.TenantRepository, Now: s.config.Clock, Version: s.config.Version,
 		ReleaseClient: s.config.RunnerReleaseClient, VerifySignature: s.config.Deps().VerifyReleaseSignature,
 		Published: &s.runnerPublishedReleases, ApplyUsage: s.ApplyRunnerTenantUsage, Details: s.RunDetailStore, ContentContext: s.ContentContext,
+		OnUrgentMarked: s.wakeSpritesForUrgentUpdate,
 	})
 }
 func minimumRunnerVersion(version string) string { return runnerupdate.MinimumVersion(version) }

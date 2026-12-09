@@ -1466,3 +1466,139 @@ func TestWakeSpriteRunnersSpritesV2ColdFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestMarkUrgentRunnerUpdateWakesSleepingSprites(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name          string
+		spriteNames   []string
+		tagsByIndex   map[int][]string
+		awakeIndex    int
+		deletingIndex int
+		dropPool      bool
+		blockWake     bool
+		replaySameKey bool
+		wantWakePaths []string
+	}{
+		{
+			name:          "wakes sleeping regular and check-worker pool sprites",
+			spriteNames:   []string{"sprite-worker", "sprite-checker"},
+			tagsByIndex:   map[int][]string{1: {"check-worker"}},
+			awakeIndex:    -1,
+			deletingIndex: -1,
+			replaySameKey: true,
+			wantWakePaths: []string{
+				"/v1/sprites/sprite-checker/services/detent-runner/start",
+				"/v1/sprites/sprite-worker/services/detent-runner/start",
+			},
+		},
+		{
+			name:          "skips awake sprite and deleting member",
+			spriteNames:   []string{"sprite-awake", "sprite-sleeping", "sprite-deleting"},
+			awakeIndex:    0,
+			deletingIndex: 2,
+			wantWakePaths: []string{
+				"/v1/sprites/sprite-sleeping/services/detent-runner/start",
+			},
+		},
+		{
+			name:          "no sprite pool configured succeeds without waking",
+			spriteNames:   []string{"sprite-unpooled"},
+			awakeIndex:    -1,
+			deletingIndex: -1,
+			dropPool:      true,
+		},
+		{
+			name:          "non-blocking while sprite wake is in flight",
+			spriteNames:   []string{"sprite-slow"},
+			awakeIndex:    -1,
+			deletingIndex: -1,
+			blockWake:     true,
+			wantWakePaths: []string{
+				"/v1/sprites/sprite-slow/services/detent-runner/start",
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			var wakePaths []string
+			wakeStarted := make(chan struct{})
+			wakeRelease := make(chan struct{})
+			var startedOnce sync.Once
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(wakeRelease) }) }
+			t.Cleanup(release)
+
+			client := &http.Client{Transport: spritesTestTransport(func(request *http.Request) (*http.Response, error) {
+				if tt.blockWake {
+					startedOnce.Do(func() { close(wakeStarted) })
+					select {
+					case <-wakeRelease:
+					case <-request.Context().Done():
+						return nil, request.Context().Err()
+					}
+				}
+				if request.Method == http.MethodPost {
+					mu.Lock()
+					wakePaths = append(wakePaths, request.URL.Path)
+					mu.Unlock()
+				}
+				return spritesTestResponse(`{"type":"complete"}`, http.StatusOK), nil
+			})}
+
+			f, scope, runners := newSpriteWakeFixture(t, client, true, time.Minute, tt.spriteNames...)
+			now := f.service.config.Clock()
+			if !tt.dropPool {
+				setPlacementFixture(t, f, policy.Placement{Mode: "blended"}, max(len(runners), 1))
+				for _, runner := range runners {
+					createSpriteMemberFixture(t, f, runnerstore.SpriteMembership{
+						AllocationProjectID:  f.project.ID,
+						TokenProjectID:       f.project.ID,
+						Name:                 runner.redemption.Hostname,
+						ProviderOrganization: "detent-test",
+						EnrollmentID:         runner.enrollment.ID,
+						State:                "enrolled",
+					})
+				}
+			}
+			for idx, tags := range tt.tagsByIndex {
+				spriteFixtureExec(t, f, `UPDATE runner_identities SET tags=$3 WHERE organization_id=$1 AND runner_id=$2`, scope.Organization, runners[idx].binding.RunnerID, tags)
+			}
+			if tt.awakeIndex >= 0 {
+				placementFixtureHeartbeat(t, f, runners[tt.awakeIndex].binding.RunnerID, now)
+			}
+			if tt.deletingIndex >= 0 {
+				spriteFixtureExec(t, f, `UPDATE runner_sprite_memberships SET state='deleting' WHERE organization_id=$1 AND name=$2`, scope.Organization, runners[tt.deletingIndex].redemption.Hostname)
+			}
+
+			path := "/api/v2/organizations/" + string(scope.Organization) + "/runner-update/urgent"
+			req := urgentRunnerUpdateChange{ExpectedRevision: 0, Version: "0.175.0", Confirm: true, IdempotencyKey: "urgent-wake-test"}
+			response := performHubAPIRequest(t, f.service, http.MethodPut, path, testHubAdminToken, req)
+			requireNativeStatus(t, response, http.StatusAccepted)
+
+			if tt.blockWake {
+				select {
+				case <-wakeStarted:
+				case <-t.Context().Done():
+					t.Fatal("timed out waiting for async sprite wake to start")
+				}
+				release()
+			}
+			f.service.spriteWakeWork.Wait()
+
+			if tt.replaySameKey {
+				replay := performHubAPIRequest(t, f.service, http.MethodPut, path, testHubAdminToken, req)
+				requireNativeStatus(t, replay, http.StatusAccepted)
+				f.service.spriteWakeWork.Wait()
+			}
+
+			mu.Lock()
+			gotPaths := append([]string(nil), wakePaths...)
+			mu.Unlock()
+			if !slices.Equal(gotPaths, tt.wantWakePaths) {
+				t.Fatalf("wake paths = %v, want %v", gotPaths, tt.wantWakePaths)
+			}
+		})
+	}
+}
