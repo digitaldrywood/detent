@@ -3,26 +3,26 @@
   "packages": {
     "github.com/digitaldrywood/detent/internal/cli": {
       "files": 112,
-      "loc": 30843,
+      "loc": 30866,
       "test-files": 147,
-      "test-funcs": 615
+      "test-funcs": 616
     },
     "github.com/digitaldrywood/detent/internal/cloudentry": {
       "files": 59,
-      "loc": 11961
+      "loc": 11969
     },
     "github.com/digitaldrywood/detent/internal/hubclient/api": {
       "files": 48
     },
     "github.com/digitaldrywood/detent/internal/hubserver": {
       "files": 245,
-      "loc": 47789,
+      "loc": 48127,
       "test-files": 355,
-      "test-funcs": 906
+      "test-funcs": 909
     },
     "github.com/digitaldrywood/detent/internal/hubserver/postgres": {
       "files": 146,
-      "loc": 26621
+      "loc": 26678
     },
     "github.com/digitaldrywood/detent/internal/orchestrator": {
       "files": 99,
@@ -32,7 +32,7 @@
     },
     "github.com/digitaldrywood/detent/internal/runner": {
       "files": 53,
-      "loc": 16879,
+      "loc": 16884,
       "test-files": 70,
       "test-funcs": 375
     }

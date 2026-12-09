@@ -563,6 +563,15 @@ func ReadRunnerResponseRouting(ctx context.Context, r tenantstore.Reader, identi
 		return hubapi.NativeRunEventStorageUnavailable()
 	}
 	snapshot.RunnerID, snapshot.Revision, snapshot.Routing = identity.RunnerID, identity.Revision, routing
+	if declReader, ok := r.(runnerstore.ProviderDeclarationReader); ok {
+		declarations, err := declReader.ProviderCapacityDeclarations(ctx)
+		if err != nil {
+			return err
+		}
+		if len(declarations) > 0 {
+			snapshot.ProviderCapacityDeclarations = declarations
+		}
+	}
 	snapshot.RepositoryListRequest = ""
 	listing, err := r.RunnerRepositoryList(ctx, identity.RunnerID)
 	if err != nil && !errors.Is(err, corestore.ErrNotFound) {

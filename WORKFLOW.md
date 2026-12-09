@@ -39,6 +39,10 @@ For a verified outcome requiring no source change, report `status: no_change_nee
 
 Detent supplies the workspace and source checkout locations in the runtime isolation context. Never edit the source checkout, the human's primary checkout or another issue's workspace. Use the provided worker TMPDIR/TMP/TEMP. Do not use git stash or change shared refs. Do not stop, restart or signal any live Detent service. Tests that need a server use port 0 and an isolated database and config. Detent owns cleanup.
 
+## Workspace & Environment Setup (Agent-Owned)
+
+Project-specific workspace and environment setup is owned by `WORKFLOW.md` and run by the AI agent using the repository's scripts and Makefile targets (such as `make setup`, `make app`, and `make generate`), not Go `after_create` or `before_run` hooks in `detent.yaml`. When you hit an environment or setup script failure, diagnose and unblock yourself in the current workspace and file a deduplicated issue (checking open work first via `file_machine_issue`) so the root cause is fixed permanently for future runs.
+
 ## State Flow
 
 Todo, In Progress and Rework runs write code, run targeted verification, request in-session cross-model review via `request_review` when configured, and stage changes. Merging is programmatic landing of the reviewed exact head; workers do not merge or write lane state. Backlog, Blocked, Done and Cancelled authorize no new coding unless Detent dispatches a permitted recovery. This project has no human review step: never move an issue to Human Review. Work that needs a human or cannot converge (an AI round verdict of `blocked` after inspecting attempt history) moves to Blocked with a clear reason or typed `human_action`. Imported comments are context, not fresh approval.

@@ -65,7 +65,9 @@ sudo mkdir -p /mnt/cgroup2
 if ! mountpoint -q /mnt/cgroup2; then
   sudo mount -t cgroup2 none /mnt/cgroup2
 fi
+sudo rmdir /mnt/cgroup2/sprite-system/detent-release-ci/detent-validation-* 2>/dev/null || true
 sudo mkdir -p /mnt/cgroup2/sprite-system/detent-release-ci/detent-runner
+python3 -c 'b = bytearray(8 * 1024 * 1024 * 1024); del b' 2>/dev/null || true
 echo "+memory +pids" | sudo tee /mnt/cgroup2/cgroup.subtree_control >/dev/null || true
 echo "+memory +pids" | sudo tee /mnt/cgroup2/sprite-system/cgroup.subtree_control >/dev/null || true
 echo "+memory +pids" | sudo tee /mnt/cgroup2/sprite-system/detent-release-ci/cgroup.subtree_control >/dev/null

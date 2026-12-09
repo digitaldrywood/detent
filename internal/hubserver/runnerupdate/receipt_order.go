@@ -58,7 +58,7 @@ func acceptReceipt(state runnerstore.UpdateState, urgent runnerstore.UrgentUpdat
 	if nextAt.After(previousAt) {
 		return true, true
 	}
-	if reflect.DeepEqual(next, previous) {
+	if reflect.DeepEqual(canonicalReceipt(next), canonicalReceipt(previous)) {
 		return true, true
 	}
 	if previous.Applied != nil && next.Applied == nil || previous.VerifiedTarget != nil && next.VerifiedTarget == nil && next.Applied == nil || previous.Running != nil && next.Running == nil || previous.ExecutionArtifact && !next.ExecutionArtifact {
@@ -78,7 +78,35 @@ func acceptReceipt(state runnerstore.UpdateState, urgent runnerstore.UrgentUpdat
 	case "restart_requested":
 		return true, next.Status == "running"
 	case "running":
-		return true, next.Status == "applied" && next.Applied != nil && !running.Matches(*next.Applied) && running.ObservedAt.After(state.Observation.Running.ObservedAt)
+		return true, next.Status == "applied" && next.Applied != nil && !running.Matches(*next.Applied) && canonicalTime(running.ObservedAt).After(canonicalTime(state.Observation.Running.ObservedAt))
 	}
 	return true, false
+}
+
+func canonicalBuild(build *runnerauth.BuildEvidence) *runnerauth.BuildEvidence {
+	if build == nil {
+		return nil
+	}
+	copied := *build
+	copied.ObservedAt = canonicalTime(copied.ObservedAt)
+	return &copied
+}
+
+func canonicalReceipt(receipt *runnerauth.UpdateReceipt) *runnerauth.UpdateReceipt {
+	if receipt == nil {
+		return nil
+	}
+	copied := *receipt
+	copied.ObservedAt = canonicalTime(copied.ObservedAt)
+	copied.Request.RequestedAt = canonicalTime(copied.Request.RequestedAt)
+	copied.Applied = canonicalBuild(copied.Applied)
+	copied.Running = canonicalBuild(copied.Running)
+	copied.VerifiedTarget = canonicalBuild(copied.VerifiedTarget)
+	if copied.PreviousFailure != nil {
+		failure := *copied.PreviousFailure
+		failure.ObservedAt = canonicalTime(failure.ObservedAt)
+		failure.Request.RequestedAt = canonicalTime(failure.Request.RequestedAt)
+		copied.PreviousFailure = &failure
+	}
+	return &copied
 }

@@ -162,6 +162,7 @@ func (s *Service) runnerCapacityDeps() runnerfleet.CapacityDeps {
 		Details:           s.RunDetailStore,
 		ReadRouting:       s.readRunnerRouting,
 		AuthorizeCapacity: s.authorizeRunnerCapacity,
+		NotifyDispatch:    s.runnerNotifyDispatch(),
 		PlansEnabled:      func() bool { return s.database.plansService().Plans() != nil },
 		Entitlement: func(ctx context.Context, query hubapi.NativeQueryer, now time.Time) (hostedplans.HostedEntitlement, error) {
 			return hubapi.FeatureResult(s.database.plansService().Entitlement(ctx, query, now))
@@ -177,6 +178,14 @@ func (s *Service) persistRunnerCapacityCommand(ctx context.Context, scope hubsco
 
 func (s *Service) updateRunnerCapacity(c echo.Context) error {
 	return s.runnerCapacityDeps().UpdateRunnerCapacity(c)
+}
+
+func (s *Service) getProviderCapacityDeclarations(c echo.Context) error {
+	return s.runnerCapacityDeps().GetProviderCapacityDeclarations(c)
+}
+
+func (s *Service) putProviderCapacityDeclarations(c echo.Context) error {
+	return s.runnerCapacityDeps().PutProviderCapacityDeclarations(c)
 }
 
 func (s *Service) runnerCapacityView(ctx context.Context, query hubapi.NativeQueryer, r runnerauth.Runner, backend string, now time.Time) (runnerauth.CapacityView, error) {
@@ -262,6 +271,7 @@ func (s *Service) runnerDiffDeps() executionapi.DiffDeps {
 	return executionapi.DiffDeps{
 		Repository:     s.config.TenantRepository,
 		Now:            s.config.Clock,
+		Logger:         s.config.Logger,
 		HTTPError:      s.NativeAPIError,
 		InvalidRequest: s.InvalidAPIRequest,
 		Details:        s.RunDetailStore,

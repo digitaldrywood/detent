@@ -1,4 +1,4 @@
-package conversations
+package contenthttp
 
 import (
 	"net/http"

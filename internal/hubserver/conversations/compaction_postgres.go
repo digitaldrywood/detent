@@ -119,6 +119,7 @@ func (c *ConversationService) compactConversationEventsPG(ctx context.Context, c
 		state.ScannedSequence = max(state.ScannedSequence, scanThrough)
 	}
 	plan := &ConversationPublicationPlan{Service: c, Record: ConversationRecordFromStore(candidate), Now: now}
+	defer plan.ReleaseStaged(ctx)
 	var sequences []int64
 	if len(events.Items) > 0 {
 		var summary tracker.EventCompaction
@@ -172,11 +173,12 @@ func (c *ConversationService) compactConversationEventsPG(ctx context.Context, c
 		if err != nil || !changed {
 			return err
 		}
-		return RegisterPreparedConversationObjects(ctx, writer, organization, plan.Prepared, now)
+		return plan.RegisterPrepared(ctx, writer, organization, now)
 	})
 	if err != nil || !changed {
 		return processed, 0, err
 	}
+	plan.MarkCommitted()
 	if len(sequences) > 0 {
 		c.Broker.Notify(candidate.ID)
 	}

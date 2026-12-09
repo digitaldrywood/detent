@@ -1,6 +1,7 @@
 package executionrecords_test
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -29,15 +30,18 @@ func TestClaimPreviewDistinguishesProvenanceFromLinkedSources(t *testing.T) {
 	}
 	content := eventstore.NewContent(pgstoretest.NewHistoryObjects())
 	for index, test := range []struct {
-		name      string
-		sourceKey string
-		linked    bool
+		name        string
+		sourceKey   string
+		linked      bool
+		skipVersion bool
+		wantError   bool
 	}{
-		{"native", "", false},
-		{"import provenance", "github:external_example", false},
-		{"progress check", "progress-check:example", false},
-		{"cutover github url without linked source", "github:https://github.com/example-org/example-project/issues/4", false},
-		{"present linked source", "github:https://github.com/example-org/example-project/issues/5", true},
+		{"native", "", false, false, false},
+		{"import provenance", "github:external_example", false, false, false},
+		{"progress check", "progress-check:example", false, false, false},
+		{"cutover github url without linked source", "github:https://github.com/example-org/example-project/issues/4", false, false, false},
+		{"present linked source", "github:https://github.com/example-org/example-project/issues/5", true, false, false},
+		{"missing required version", "github:https://github.com/example-org/example-project/issues/6", false, true, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			id := tracker.NativeWorkItemID(fmt.Sprintf("wi_example_%d", index))
@@ -52,8 +56,10 @@ func TestClaimPreviewDistinguishesProvenanceFromLinkedSources(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if _, err := w.CreateCollaborationVersion(t.Context(), version); err != nil {
-					return err
+				if !test.skipVersion {
+					if _, err := w.CreateCollaborationVersion(t.Context(), version); err != nil {
+						return err
+					}
 				}
 				if test.linked {
 					_, err = w.CreateLinkedSource(t.Context(), eventstore.LinkedSource{OrganizationID: organization, ProjectID: project, WorkItemID: id, URL: "https://github.com/example-org/example-project/issues/5"})
@@ -70,7 +76,11 @@ func TestClaimPreviewDistinguishesProvenanceFromLinkedSources(t *testing.T) {
 				if len(rows) != 1 {
 					t.Fatalf("claim preview rows=%d, want 1", len(rows))
 				}
-				if rows[0].Err != nil {
+				if test.wantError {
+					if !errors.Is(rows[0].Err, corestore.ErrNotFound) {
+						t.Errorf("missing required record error=%v, want not found", rows[0].Err)
+					}
+				} else if rows[0].Err != nil {
 					t.Errorf("claim preview error=%v", rows[0].Err)
 				}
 				if got := rows[0].LinkedSource != nil; got != test.linked {

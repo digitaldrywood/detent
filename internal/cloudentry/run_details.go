@@ -47,6 +47,29 @@ func (d tenantDetailStore) StoreDetail(ctx context.Context, organization string,
 	return ref, nil
 }
 
+func (d tenantDetailStore) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
+	if organization != d.allocation.ID || ref.Validate(organization) != nil {
+		return attachment.ErrInvalid
+	}
+	prepared, compressed, err := attachment.PrepareArchive(organization, ref.SchemaVersion, bytes.NewReader(content))
+	if err != nil {
+		return err
+	}
+	if prepared.SHA256 != ref.SHA256 || prepared.CompressedSize != ref.CompressedSize || prepared.UncompressedSize != ref.UncompressedSize || prepared.Codec != ref.Codec || prepared.Kind != ref.Kind || prepared.Retention != ref.Retention {
+		return attachment.ErrInvalid
+	}
+	unlock := d.service.attachmentLocks.lock(organization, false)
+	defer unlock()
+	storage, err := d.current(ctx)
+	if err != nil {
+		return err
+	}
+	if err := storage.PutArchive(ctx, ref, compressed); err != nil {
+		return err
+	}
+	return attachment.StoreArchive(ctx, storage, organization, ref, compressed)
+}
+
 func (d tenantDetailStore) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
 	if organization != d.allocation.ID {
 		return nil, attachment.ErrInvalid

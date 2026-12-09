@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 	"time"
 
@@ -69,11 +68,10 @@ func TestHydrateNativeClaimPlanLinkedSourceRequirement(t *testing.T) {
 		sourceKey         string
 		versionLinked     bool
 		linkedRecordFound bool
-		wantNotFound      bool
 	}{
 		{name: "cutover github url without linked source", sourceKey: "github:" + sourceURL},
 		{name: "live linked source present", versionLinked: true, linkedRecordFound: true},
-		{name: "live linked source missing", versionLinked: true, wantNotFound: true},
+		{name: "live linked source missing", versionLinked: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			id := tracker.NativeWorkItemID("wi_example")
@@ -136,17 +134,14 @@ func TestHydrateNativeClaimPlanLinkedSourceRequirement(t *testing.T) {
 			}
 
 			hydrated, err := deps.HydrateNativeClaimPlan(t.Context(), scope, request, now, plan, &descriptor)
-			if test.wantNotFound {
-				if !errors.Is(err, corestore.ErrNotFound) {
-					t.Fatalf("error = %v, want %v", err, corestore.ErrNotFound)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatalf("HydrateNativeClaimPlan error = %v", err)
 			}
 			if got := hydrated.Linked != nil; got != test.linkedRecordFound {
 				t.Fatalf("linked present = %t, want %t", got, test.linkedRecordFound)
+			}
+			if got := hydrated.Issue.LinkedSource != nil; got != test.linkedRecordFound {
+				t.Fatalf("issue linked source present = %t, want %t", got, test.linkedRecordFound)
 			}
 		})
 	}

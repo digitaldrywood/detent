@@ -76,7 +76,7 @@ func CaptureWithGit(ctx context.Context, directory, base, head string, git check
 	slices.Sort(paths)
 	paths = slices.Compact(paths)
 	for _, path := range paths {
-		if !checkpoint.PathAllowed(path) || strings.HasPrefix(strings.ToLower(path), ".detent/") {
+		if !checkpoint.PathAllowed(path) {
 			return capture, fmt.Errorf("%w: excluded source path %q", checkpoint.ErrUnsafe, path)
 		}
 	}

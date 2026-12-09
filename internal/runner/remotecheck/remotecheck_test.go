@@ -387,6 +387,120 @@ func TestSubmitAndWaitInvokesOnPollWhileRunning(t *testing.T) {
 	}
 }
 
+type timedHubClient struct {
+	fakeHubClient
+	startAt   time.Time
+	runAfter  time.Duration
+	finishAt  time.Duration
+	hasRun    bool
+	hasFinish bool
+}
+
+func (c *timedHubClient) SubmitRemoteCheckJob(_ context.Context, req tracker.RemoteCheckJobSubmitRequest) (tracker.RemoteCheckJob, error) {
+	c.startAt = time.Now()
+	c.job = tracker.RemoteCheckJob{
+		JobID:   "chk_timed",
+		HeadSHA: req.HeadSHA,
+		Command: req.Command,
+		Status:  tracker.RemoteCheckJobStatusQueued,
+	}
+	return c.job, nil
+}
+
+func (c *timedHubClient) GetRemoteCheckJob(_ context.Context, _ string) (tracker.RemoteCheckJob, error) {
+	elapsed := time.Since(c.startAt)
+	job := c.job
+	if c.hasFinish && elapsed >= c.finishAt {
+		code := 0
+		job.Status = tracker.RemoteCheckJobStatusCompleted
+		job.ExitCode = &code
+		return job, nil
+	}
+	if c.hasRun && elapsed >= c.runAfter {
+		job.Status = tracker.RemoteCheckJobStatusRunning
+		return job, nil
+	}
+	job.Status = tracker.RemoteCheckJobStatusQueued
+	return job, nil
+}
+
+func TestSubmitAndWaitTimeouts(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name          string
+		queueTimeout  time.Duration
+		execTimeout   time.Duration
+		hasRun        bool
+		runAfter      time.Duration
+		hasFinish     bool
+		finishAt      time.Duration
+		wantErr       error
+		wantStatus    string
+		wantCancelled bool
+	}{
+		{
+			name:         "queued wait does not eat into execution budget",
+			queueTimeout: 30 * time.Minute,
+			execTimeout:  30 * time.Minute,
+			hasRun:       true,
+			runAfter:     15 * time.Minute,
+			hasFinish:    true,
+			finishAt:     40 * time.Minute,
+			wantStatus:   tracker.RemoteCheckJobStatusCompleted,
+		},
+		{
+			name:          "execution exceeding budget times out and cancels remote job",
+			queueTimeout:  30 * time.Minute,
+			execTimeout:   30 * time.Minute,
+			hasRun:        true,
+			runAfter:      10 * time.Minute,
+			wantErr:       context.DeadlineExceeded,
+			wantCancelled: true,
+		},
+		{
+			name:          "queue wait exceeding budget times out and cancels remote job",
+			queueTimeout:  30 * time.Minute,
+			execTimeout:   30 * time.Minute,
+			wantErr:       context.DeadlineExceeded,
+			wantCancelled: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				hub := &timedHubClient{
+					hasRun:    tc.hasRun,
+					runAfter:  tc.runAfter,
+					hasFinish: tc.hasFinish,
+					finishAt:  tc.finishAt,
+				}
+				job, err := SubmitAndWait(t.Context(), hub, tracker.RemoteCheckJobSubmitRequest{
+					IdempotencyKey: "idem-timeout-" + tc.name,
+					HeadSHA:        strings.Repeat("d", 40),
+					Command:        "make check-landing",
+				}, SubmitOptions{
+					PollInitial:      5 * time.Second,
+					PollMax:          30 * time.Second,
+					QueueTimeout:     tc.queueTimeout,
+					ExecutionTimeout: tc.execTimeout,
+				})
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("SubmitAndWait() error = %v, want %v", err, tc.wantErr)
+				}
+				if tc.wantStatus != "" && job.Status != tc.wantStatus {
+					t.Fatalf("job.Status = %q, want %q", job.Status, tc.wantStatus)
+				}
+				cancelled := len(hub.cancelledIDs) == 1 && hub.cancelledIDs[0] == "chk_timed"
+				if cancelled != tc.wantCancelled {
+					t.Fatalf("cancelledIDs = %v, wantCancelled = %v", hub.cancelledIDs, tc.wantCancelled)
+				}
+			})
+		})
+	}
+}
+
 func TestWarmCheckoutInitializesFromRemoteURL(t *testing.T) {
 	t.Parallel()
 	bareDir, workDir := initTestRepo(t)

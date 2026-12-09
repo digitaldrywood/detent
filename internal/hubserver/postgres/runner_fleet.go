@@ -518,5 +518,15 @@ func (s *session) RunnerHasUnreleasedProjectLease(ctx context.Context, runnerID 
 	return runnerfleet.RunnerHasUnreleasedProjectLease(ctx, s.transactionHandle(), runnerID, project)
 }
 
+func (s *session) ProviderCapacityDeclarations(ctx context.Context) ([]providercapacity.Declaration, error) {
+	return runnerfleet.ProviderCapacityDeclarations(ctx, s.transactionHandle())
+}
+
+func (s *session) ReplaceProviderCapacityDeclarations(ctx context.Context, declarations []providercapacity.Declaration, now time.Time) error {
+	return runnerfleet.ReplaceProviderCapacityDeclarations(ctx, s.transactionHandle(), declarations, now)
+}
+
 var _ runnerstore.Reader = (*session)(nil)
 var _ runnerstore.Writer = (*session)(nil)
+var _ runnerstore.ProviderDeclarationReader = (*session)(nil)
+var _ runnerstore.ProviderDeclarationWriter = (*session)(nil)

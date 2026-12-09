@@ -108,17 +108,18 @@ type AttemptWorkerInventory struct {
 }
 
 type RoutingSnapshot struct {
-	ProjectConfiguration        *ProjectConfiguration        `json:"project_configuration,omitempty"`
-	RepositoryListRequest       string                       `json:"repository_list_request,omitempty"`
-	HostMetricsAcknowledged     []hostmetrics.Acknowledgment `json:"host_metrics_acknowledged,omitempty"`
-	Changes                     *HeartbeatChanges            `json:"changes,omitempty"`
-	TargetRunnerVersion         string                       `json:"target_runner_version,omitempty"`
-	ClaimState                  *ClaimState                  `json:"claim_state,omitempty"`
-	ProjectConfigurationRequest *ProjectConfigurationRequest `json:"project_configuration_request,omitempty"`
-	GitHubIntake                *tracker.GitHubBatchTask     `json:"github_intake,omitempty"`
-	RunnerID                    string                       `json:"runner_id"`
-	Revision                    int64                        `json:"revision"`
-	Routing                     Routing                      `json:"routing"`
+	ProviderCapacityDeclarations []providercapacity.Declaration `json:"provider_capacity_declarations,omitempty"`
+	ProjectConfiguration         *ProjectConfiguration          `json:"project_configuration,omitempty"`
+	RepositoryListRequest        string                         `json:"repository_list_request,omitempty"`
+	HostMetricsAcknowledged      []hostmetrics.Acknowledgment   `json:"host_metrics_acknowledged,omitempty"`
+	Changes                      *HeartbeatChanges              `json:"changes,omitempty"`
+	TargetRunnerVersion          string                         `json:"target_runner_version,omitempty"`
+	ClaimState                   *ClaimState                    `json:"claim_state,omitempty"`
+	ProjectConfigurationRequest  *ProjectConfigurationRequest   `json:"project_configuration_request,omitempty"`
+	GitHubIntake                 *tracker.GitHubBatchTask       `json:"github_intake,omitempty"`
+	RunnerID                     string                         `json:"runner_id"`
+	Revision                     int64                          `json:"revision"`
+	Routing                      Routing                        `json:"routing"`
 }
 
 type HeartbeatChanges struct {
