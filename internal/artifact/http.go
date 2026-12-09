@@ -161,13 +161,19 @@ func (h *HTTPServer) finalize(c echo.Context) error {
 		return err
 	}
 	var request struct {
-		State   string   `json:"state"`
-		Capture *Capture `json:"capture,omitempty"`
+		State   string          `json:"state"`
+		Capture *Capture        `json:"capture,omitempty"`
+		Prefix  *FinalizePrefix `json:"prefix,omitempty"`
 	}
 	if err := Decode(c.Request().Body, &request, MaxManifestBytes); err != nil {
 		return err
 	}
-	ref, err := h.service.Finalize(c.Request().Context(), u.ArtifactID, request.State, request.Capture)
+	var ref Reference
+	if request.Prefix != nil {
+		ref, err = h.service.FinalizeWithPrefix(c.Request().Context(), u.ArtifactID, request.State, request.Capture, *request.Prefix)
+	} else {
+		ref, err = h.service.Finalize(c.Request().Context(), u.ArtifactID, request.State, request.Capture)
+	}
 	if err != nil {
 		return err
 	}

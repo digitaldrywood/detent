@@ -150,7 +150,13 @@ func TestUploadRecoveryAndImmutableManifests(t *testing.T) {
 			if err != nil || pref.State != "partial" {
 				t.Fatalf("partial: %v %v", pref, err)
 			}
-			ref, err := s.Finalize(t.Context(), u.ArtifactID, "complete", nil)
+			if _, err := s.FinalizeWithPrefix(t.Context(), u.ArtifactID, "complete", nil, FinalizePrefix{Objects: -1, Bytes: 0}); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("invalid finalize prefix: %v", err)
+			}
+			if _, err := s.FinalizeWithPrefix(t.Context(), u.ArtifactID, "complete", nil, FinalizePrefix{Objects: 0, Bytes: 0}); !errors.Is(err, ErrConflict) {
+				t.Fatalf("mismatched finalize prefix: %v", err)
+			}
+			ref, err := s.FinalizeWithPrefix(t.Context(), u.ArtifactID, "complete", nil, FinalizePrefix{Objects: 1, Bytes: int64(len(part.Data))})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -160,7 +166,10 @@ func TestUploadRecoveryAndImmutableManifests(t *testing.T) {
 			if _, err := s.Append(t.Context(), u.ArtifactID, testPart(1, "later")); !errors.Is(err, ErrConflict) {
 				t.Fatalf("append completed: %v", err)
 			}
-			final, err := s.Finalize(t.Context(), u.ArtifactID, "complete", nil)
+			if _, err := s.FinalizeWithPrefix(t.Context(), u.ArtifactID, "complete", nil, FinalizePrefix{Objects: 2, Bytes: int64(len(part.Data))}); !errors.Is(err, ErrConflict) {
+				t.Fatalf("finalize retry mismatched prefix: %v", err)
+			}
+			final, err := s.FinalizeWithPrefix(t.Context(), u.ArtifactID, "complete", nil, FinalizePrefix{Objects: 1, Bytes: int64(len(part.Data))})
 			if err != nil || final != ref {
 				t.Fatalf("finalize retry: %v", err)
 			}

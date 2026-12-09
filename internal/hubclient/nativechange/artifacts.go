@@ -1356,8 +1356,13 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 		state = "interrupted"
 	}
 	if a.log.State != "complete" && a.log.State != "interrupted" {
-		if _, err := a.client.Finalize(ctx, a.log.ArtifactID, state, nil); err != nil {
+		prefix := artifact.FinalizePrefix{Objects: a.sequence, Bytes: a.logBaseBytes + a.uploaded}
+		ref, err := a.client.FinalizeWithPrefix(ctx, a.log.ArtifactID, state, nil, prefix)
+		if err != nil {
 			return err
+		}
+		if ref.ArtifactID != a.log.ArtifactID || ref.State != state || ref.Objects != prefix.Objects || ref.Bytes != prefix.Bytes {
+			return fmt.Errorf("finalize log artifact %s: sealed (%s, %d, %d) != expected (%s, %d, %d): %w", a.log.ArtifactID, ref.State, ref.Objects, ref.Bytes, state, prefix.Objects, prefix.Bytes, artifact.ErrConflict)
 		}
 		a.log.State = state
 	}
@@ -1434,8 +1439,13 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 				a.diffSequence++
 				a.diffBytes += int64(len(part.Data))
 			}
-			if _, err := a.client.Finalize(ctx, a.diff.ArtifactID, "complete", &bundle.Capture); err != nil {
+			prefix := artifact.FinalizePrefix{Objects: a.diffSequence, Bytes: a.diffBytes}
+			ref, err := a.client.FinalizeWithPrefix(ctx, a.diff.ArtifactID, "complete", &bundle.Capture, prefix)
+			if err != nil {
 				return err
+			}
+			if ref.ArtifactID != a.diff.ArtifactID || ref.State != "complete" || ref.Objects != prefix.Objects || ref.Bytes != prefix.Bytes {
+				return fmt.Errorf("finalize diff artifact %s: sealed (%s, %d, %d) != expected (complete, %d, %d): %w", a.diff.ArtifactID, ref.State, ref.Objects, ref.Bytes, prefix.Objects, prefix.Bytes, artifact.ErrConflict)
 			}
 			a.diff.State = "complete"
 		}

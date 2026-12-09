@@ -90,13 +90,22 @@ func (c *Client) Append(ctx context.Context, id string, p Part) (Object, error) 
 }
 
 func (c *Client) Finalize(ctx context.Context, id, state string, capture *Capture) (Reference, error) {
+	return c.finalize(ctx, id, state, capture, nil)
+}
+
+func (c *Client) FinalizeWithPrefix(ctx context.Context, id, state string, capture *Capture, prefix FinalizePrefix) (Reference, error) {
+	return c.finalize(ctx, id, state, capture, &prefix)
+}
+
+func (c *Client) finalize(ctx context.Context, id, state string, capture *Capture, prefix *FinalizePrefix) (Reference, error) {
 	var ref Reference
 	if !ValidID(id, "artifact") {
 		return ref, ErrInvalid
 	}
 	err := c.request(ctx, http.MethodPost, "/v1/uploads/"+id+"/finalize", struct {
-		State   string   `json:"state"`
-		Capture *Capture `json:"capture,omitempty"`
-	}{state, capture}, &ref)
+		State   string          `json:"state"`
+		Capture *Capture        `json:"capture,omitempty"`
+		Prefix  *FinalizePrefix `json:"prefix,omitempty"`
+	}{state, capture, prefix}, &ref)
 	return ref, err
 }

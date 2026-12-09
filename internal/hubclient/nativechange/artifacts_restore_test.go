@@ -87,6 +87,13 @@ type trackedArtifactService struct {
 	partCalls        []recordedPartUpload
 	finalizes        []string
 	freshReserveKind map[string]bool
+	beforeFinalize   func(context.Context, string)
+}
+
+func (s *trackedArtifactService) setBeforeFinalize(fn func(context.Context, string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.beforeFinalize = fn
 }
 
 func (s *trackedArtifactService) setFailManifestPut(enabled bool) {
@@ -191,7 +198,11 @@ func newTrackedArtifactServiceWithReservedLimit(t *testing.T, h *nativeChangeHub
 		} else if r.Method == http.MethodPost && len(parts) == 4 && parts[1] == "uploads" && parts[3] == "finalize" {
 			tracked.mu.Lock()
 			tracked.finalizes = append(tracked.finalizes, parts[2])
+			hook := tracked.beforeFinalize
 			tracked.mu.Unlock()
+			if hook != nil {
+				hook(r.Context(), parts[2])
+			}
 		}
 		handler.ServeHTTP(w, r)
 	}))
@@ -1370,6 +1381,7 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 		interruptSecondPartSeal             bool
 		appendSecondPartAfterRestore        bool
 		interruptSecondPartSealAfterRestore bool
+		pauseFinalizeAndAppendSecondPart    bool
 		prepareCleanWorkspace               bool
 		finalizeDiffOnly                    bool
 		finalizeAll                         bool
@@ -1480,6 +1492,16 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			wantSettled:     true,
 			wantLogState:    "complete",
 			wantFinalizes:   0,
+		},
+		{
+			name:                             "unacknowledged log part arriving while finalize is in flight returns conflict without sealing and resumes after acknowledgment",
+			publishLogPart0:                  true,
+			finalizeDiffOnly:                 true,
+			pauseFinalizeAndAppendSecondPart: true,
+			wantErr:                          artifact.ErrConflict,
+			wantSettled:                      true,
+			wantLogState:                     "interrupted",
+			wantFinalizes:                    1,
 		},
 		{
 			name:             "acknowledged uploading log with finalized diff finalizes interrupted and settles on PrepareFinish",
@@ -1745,6 +1767,96 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 				if tc.seedPriorArtifacts > 0 {
 					assertDisplacedFromUnfiltered()
 				}
+			}
+
+			if tc.pauseFinalizeAndAppendSecondPart {
+				paused := make(chan struct{})
+				release := make(chan struct{})
+				var pauseOnce, releaseOnce sync.Once
+				t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+				tracked.setBeforeFinalize(func(reqCtx context.Context, artifactID string) {
+					if artifactID != targetLogID {
+						return
+					}
+					pauseOnce.Do(func() { close(paused) })
+					select {
+					case <-release:
+					case <-reqCtx.Done():
+					}
+				})
+				prepareErrCh := make(chan error, 1)
+				go func() {
+					prepareErrCh <- e2.PrepareFinish(ctx, "succeeded", "completed change", nil)
+				}()
+				select {
+				case <-paused:
+				case err := <-prepareErrCh:
+					t.Fatalf("PrepareFinish returned before finalize paused: %v", err)
+				}
+				part1 := []byte(strings.Repeat("b", 64<<10))
+				if _, err := e1.artifacts.client.Append(ctx, targetLogID, artifact.Part{
+					Sequence:  1,
+					MediaType: "text/plain; charset=utf-8",
+					SHA256:    artifact.Digest(part1),
+					Data:      part1,
+				}); err != nil {
+					t.Fatalf("in-flight second part append failed: %v", err)
+				}
+				releaseOnce.Do(func() { close(release) })
+				prepareErr := <-prepareErrCh
+				if !errors.Is(prepareErr, tc.wantErr) {
+					t.Fatalf("PrepareFinish error after in-flight append = %v, want %v", prepareErr, tc.wantErr)
+				}
+				if e2.settled {
+					t.Fatal("PrepareFinish settled execution despite in-flight unacknowledged part")
+				}
+				if e2.artifacts.finished {
+					t.Fatal("failed PrepareFinish marked artifacts finished")
+				}
+				changes, err := h.admin.Changes(ctx, tracker.NativeWorkItemID(issue.ID))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(changes) != 0 {
+					t.Fatalf("rejected PrepareFinish opened change on Hub: %+v", changes)
+				}
+				u, err := tracked.service.Upload(ctx, targetLogID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if u.State != "uploading" || u.ManifestRevision != 2 {
+					t.Fatalf("upload after rejected in-flight finalize = (state=%q, rev=%d), want (uploading, 2)", u.State, u.ManifestRevision)
+				}
+
+				tracked.setBeforeFinalize(nil)
+				tracked.resetCounters()
+				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
+					t.Fatal(err)
+				}
+				if err := e2.PrepareFinish(ctx, "succeeded", "completed change", nil); err != nil {
+					t.Fatalf("resumed PrepareFinish after acknowledgment failed: %v", err)
+				}
+				if e2.settled != tc.wantSettled {
+					t.Fatalf("settled after resume = %v, want %v", e2.settled, tc.wantSettled)
+				}
+				if !e2.artifacts.finished {
+					t.Fatal("resumed PrepareFinish did not mark artifacts finished")
+				}
+				parts, finalizes := tracked.snapshot()
+				if len(parts) != 0 || len(finalizes) != tc.wantFinalizes {
+					t.Fatalf("resumed PrepareFinish artifact writes: parts=%+v finalizes=%+v, want 0 parts and %d finalizes", parts, finalizes, tc.wantFinalizes)
+				}
+				if e2.artifacts.log.State != tc.wantLogState {
+					t.Fatalf("resumed log artifact state = %q, want %q", e2.artifacts.log.State, tc.wantLogState)
+				}
+				_, finalRef, err := tracked.service.Manifest(ctx, targetLogID, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if finalRef.State != tc.wantLogState || finalRef.Objects != 2 || finalRef.Bytes != 128<<10 {
+					t.Fatalf("finalized log manifest = (state=%q, objects=%d, bytes=%d), want (%q, 2, %d)", finalRef.State, finalRef.Objects, finalRef.Bytes, tc.wantLogState, 128<<10)
+				}
+				return
 			}
 
 			prepareErr := e2.PrepareFinish(ctx, "succeeded", "completed change", nil)

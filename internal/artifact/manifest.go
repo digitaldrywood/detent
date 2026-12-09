@@ -67,6 +67,11 @@ type Capture struct {
 	WorkingTree  bool   `json:"working_tree"`
 }
 
+type FinalizePrefix struct {
+	Objects int   `json:"objects"`
+	Bytes   int64 `json:"bytes"`
+}
+
 type Manifest struct {
 	SchemaVersion int `json:"schema_version"`
 	Scope
