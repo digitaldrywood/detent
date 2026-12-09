@@ -275,8 +275,8 @@ func (r countingProviderRunner) Run(context.Context, runner.RunRequest) (runner.
 }
 
 func TestNativePreStartRefusalReceiptsRoundTrip(t *testing.T) {
-	database := testsupport.DispatchPostgresDatabaseAlways(t)
-	h := newNativeChangeHubConfigured(t, "Human Review", hubserverPlanStates(), true, false, testsupport.DispatchPostgresOrganizationConfigAlways(t, hubserver.Config{Conversation: &hubserver.ConversationConfig{Enabled: true}}, database))
+	database := testsupport.DispatchPostgresDatabase(t)
+	h := newNativeChangeHubConfigured(t, "Human Review", hubserverPlanStates(), true, false, testsupport.DispatchPostgresOrganizationConfig(t, hubserver.Config{Conversation: &hubserver.ConversationConfig{Enabled: true}}, database))
 	fixtureClient(h.admin.Transport()).baseURL.Scheme = "https"
 	identityPath := filepath.Join(t.TempDir(), "private", "identity.json")
 	file, err := runnerauth.Initialize(identityPath, fixtureClient(h.admin.Transport()).baseURL.String())
@@ -500,7 +500,7 @@ func TestNativePreStartRefusalReceiptsRoundTrip(t *testing.T) {
 	}
 
 	// 5) Another populated tenant in the same PostgreSQL database has no effect in either direction.
-	other := newNativeChangeHubConfigured(t, "Human Review", hubserverPlanStates(), true, false, testsupport.DispatchPostgresOrganizationConfigAlways(t, hubserver.Config{Conversation: &hubserver.ConversationConfig{Enabled: true}}, database))
+	other := newNativeChangeHubConfigured(t, "Human Review", hubserverPlanStates(), true, false, testsupport.DispatchPostgresOrganizationConfig(t, hubserver.Config{Conversation: &hubserver.ConversationConfig{Enabled: true}}, database))
 	fixtureClient(other.admin.Transport()).baseURL.Scheme = "https"
 	otherItem := createIndependentNativeIssue(t, other.admin, tracker.CreateIssue{Mutation: nativeMutationKey(), Title: "Other tenant item", Body: issueContractTestSections, State: "Todo"})
 	otherIdentityPath := filepath.Join(t.TempDir(), "other", "identity.json")
