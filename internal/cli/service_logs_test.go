@@ -635,7 +635,7 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 				assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
 				assertServiceLogText(t, rotatedLogPath(path, 2), "older")
 			case "backup 1 replaced":
-				wantEntries = 3
+				wantEntries = 4
 				assertServiceLogText(t, path, "diagnostic stderr")
 				assertServiceLogText(t, rotatedLogPath(path, 1), "replacement backup")
 				assertServiceLogText(t, rotatedLogPath(path, 2), "older")
@@ -652,7 +652,7 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 				assertServiceLogText(t, foreign, "untouched")
 				assertServiceLogText(t, rotatedLogPath(path, 2), "older")
 			case "backup 2 replaced", "backup 2 created":
-				wantEntries = 3
+				wantEntries = 4
 				assertServiceLogText(t, path, "diagnostic stderr")
 				assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
 				assertServiceLogText(t, rotatedLogPath(path, 2), "replacement backup")
@@ -669,7 +669,7 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 				assertServiceLogText(t, rotatedLogPath(path, 2), "untouched")
 				assertServiceLogText(t, foreign, "untouched")
 			case "dense shift source replaced":
-				wantEntries = maxBackups + 2
+				wantEntries = maxBackups + 3
 				assertServiceLogText(t, path, "diagnostic stderr")
 				assertServiceLogText(t, rotatedLogPath(path, 32), "replacement backup")
 				assertServiceLogText(t, renamed, "b32")
@@ -741,6 +741,69 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 				afterRestartEntries, err := os.ReadDir(dir)
 				if err != nil || len(afterRestartEntries) != 4 {
 					t.Fatalf("files after restart = %v, %v; want 4 files", afterRestartEntries, err)
+				}
+			}
+			if scenario == "backup 2 replaced" || scenario == "backup 2 created" || scenario == "backup 1 replaced" {
+				if err := log.retain(logRotation{MaxSizeBytes: 4, MaxBackups: maxBackups}); err != nil {
+					t.Fatalf("maintenance pass retain() error = %v", err)
+				}
+				assertServiceLogText(t, path, "diagnostic stderr")
+				if scenario == "backup 1 replaced" {
+					assertServiceLogText(t, rotatedLogPath(path, 1), "replacement backup")
+					assertServiceLogText(t, rotatedLogPath(path, 2), "older")
+				} else {
+					assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
+					assertServiceLogText(t, rotatedLogPath(path, 2), "replacement backup")
+				}
+
+				if _, err := stream.WriteString("-after"); err != nil {
+					t.Fatal(err)
+				}
+				if err := log.close(); err != nil {
+					t.Fatalf("close serviceLog before restart: %v", err)
+				}
+				if err := stream.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				restartedStream := openServiceLogFixture(t, path)
+				defer restartedStream.Close()
+				restartedLog := serviceLog{path: path, stream: restartedStream}
+				defer func() {
+					if err := restartedLog.close(); err != nil {
+						t.Fatalf("close restarted serviceLog: %v", err)
+					}
+				}()
+				if err := restartedLog.retain(logRotation{MaxSizeBytes: 4, MaxBackups: maxBackups}); err != nil {
+					t.Fatalf("post-restart retain() error = %v", err)
+				}
+				assertServiceLogText(t, path, "diagnostic stderr-after")
+				if scenario == "backup 1 replaced" {
+					assertServiceLogText(t, rotatedLogPath(path, 1), "replacement backup")
+					assertServiceLogText(t, rotatedLogPath(path, 2), "older")
+				} else {
+					assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
+					assertServiceLogText(t, rotatedLogPath(path, 2), "replacement backup")
+				}
+				if _, err := restartedStream.WriteString("-live"); err != nil {
+					t.Fatal(err)
+				}
+				assertServiceLogText(t, path, "diagnostic stderr-after-live")
+
+				if scenario == "backup 2 replaced" {
+					if err := os.Remove(rotatedLogPath(path, 2)); err != nil {
+						t.Fatal(err)
+					}
+					if err := restartedLog.retain(logRotation{MaxSizeBytes: 4, MaxBackups: maxBackups}); err != nil {
+						t.Fatalf("post-removal retain() error = %v", err)
+					}
+					assertServiceLogText(t, path, "")
+					assertServiceLogText(t, rotatedLogPath(path, 1), "live")
+					assertServiceLogText(t, rotatedLogPath(path, 2), "ewer")
+					afterRecoveryEntries, err := os.ReadDir(dir)
+					if err != nil || len(afterRecoveryEntries) != 3 {
+						t.Fatalf("files after recovery = %v, %v; want 3 files", afterRecoveryEntries, err)
+					}
 				}
 			}
 		})
@@ -2112,7 +2175,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 					assertServiceLogText(t, rotatedLogPath(errPath, i), fmt.Sprintf("slot-%03d", i))
 				}
 				entries, err := os.ReadDir(filepath.Dir(errPath))
-				wantEntries := tc.maxBackups + 2
+				wantEntries := tc.maxBackups + 3
 				if err != nil || len(entries) != wantEntries {
 					t.Fatalf("files after replaced eviction = %v, %v; want %d files", entries, err, wantEntries)
 				}
