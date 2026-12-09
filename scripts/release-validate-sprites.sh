@@ -134,10 +134,11 @@ case "$DETENT_MODE" in
     DETENT_HUBSERVER_SHARD=3/3 TEST_PARALLEL=12 bash scripts/check-release.sh 12 hubserver-shard
     ;;
   full-1)
-    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 bash scripts/check-release.sh 4 full
+    env -u DETENT_API_TOKEN go test -p 1 -parallel 2 -timeout=15m ./internal/workspace
+    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 bash scripts/check-release.sh 4 full
     ;;
   full-2)
-    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 bash scripts/check-release.sh 4 full
+    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 bash scripts/check-release.sh 4 full
     ;;
 esac
 if [ "$(git rev-parse HEAD)" != "$DETENT_SHA" ] || [ -n "$(git status --porcelain)" ]; then

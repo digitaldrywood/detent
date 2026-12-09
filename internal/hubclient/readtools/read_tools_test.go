@@ -202,7 +202,7 @@ func runNativeExecutionReadToolsKeepHostAuthority(t *testing.T, factories scenar
 			if err := h.Scheduler.Heartbeat(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			observed := time.Now().UTC()
+			observed := time.Now().UTC().Truncate(time.Microsecond)
 			h.Scheduler.ObserveNativeAdmission("local", tracker.NativeAdmissionContext{ObservedAt: observed, PolicyID: h.Descriptor.ID, WorkflowStates: []string{"Todo"}, LabelExclude: test.exclude})
 			if err := h.Scheduler.Heartbeat(t.Context()); err != nil {
 				t.Fatal(err)
