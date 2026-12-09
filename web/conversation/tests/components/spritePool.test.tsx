@@ -587,10 +587,11 @@ describe("Sprite pool setup and attention", () => {
             ? []
             : [
                 {
-                  code: "backend_unauthenticated",
+                  code: "backend_missing",
                   subject: "codex",
-                  message: "Codex sign-in required on this Sprite.",
-                  fix_hint: "Sign in to Codex inside the Sprite console.",
+                  check: "provider sign-in",
+                  message: "not signed in",
+                  fix_hint: "Sign in on this runner, then wait for its next heartbeat.",
                   fix_command: "codex login --device-auth",
                   first_seen: "2026-12-08T00:00:00Z",
                 },
@@ -691,10 +692,11 @@ describe("Sprite pool setup and attention", () => {
       sprite: { name: "sprite-shared", organization: "example-org-two", status: "awaiting_login", can_wake: false, wake_failed: false },
       problems: [
         {
-          code: "backend_unauthenticated",
+          code: "backend_missing",
           subject: "claude_code",
-          message: "Claude Code sign-in required.",
-          fix_hint: "Sign in to Claude Code inside the Sprite console.",
+          check: "provider sign-in",
+          message: "not signed in",
+          fix_hint: "Sign in on this runner, then wait for its next heartbeat.",
           fix_command: "claude auth login",
           first_seen: "2026-12-08T00:00:00Z",
         },
