@@ -5269,6 +5269,13 @@ type RunnerLifecycle struct {
 	CoalescedDigest         string
 }
 
+type RunnerLifecyclePrestartFence struct {
+	OrganizationID         tracker.OrganizationID
+	RunnerID               string
+	ProcessID              string
+	RefusedThroughSequence int64
+}
+
 type RunnerLifecycleTransition struct {
 	OrganizationID           tracker.OrganizationID
 	RunnerID                 string
@@ -5290,6 +5297,7 @@ type RunnerLifecycleTransition struct {
 	AcceptedSlot             pgtype.Int2
 	CoalescedThroughSequence int64
 	CoalescedDigest          string
+	PreStartRefusal          bool
 }
 
 type RunnerLocalCheck struct {

@@ -346,6 +346,33 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
+
+				unseenStart := runnerauth.LifecycleReport{
+					ProcessID:     fmt.Sprintf("process-unseen-%d", index),
+					Sequence:      1,
+					State:         runnerauth.LifecycleStarting,
+					Version:       "1.2.3",
+					BuildRevision: strings.Repeat("b", 40),
+				}
+				startLifecycle(t, f, index, unseenStart)
+
+				unseenReady := unseenStart
+				unseenReady.Sequence = 2
+				unseenReady.State = runnerauth.LifecycleReady
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], unseenReady), http.StatusNoContent)
+				if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+					owner := r.(runnerstore.LifecycleReader)
+					current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
+					if err != nil {
+						return err
+					}
+					if current == nil || current.ProcessID != unseenReady.ProcessID || current.State != runnerauth.LifecycleReady || current.Sequence != 2 {
+						t.Fatalf("unseen process did not reach ready at sequence 2: %+v", current)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 		})
 	})

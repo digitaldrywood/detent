@@ -1,11 +1,25 @@
 -- +goose Up
-ALTER TABLE runner_identities
- ADD COLUMN evicted_prestart_refused_through bigint NOT NULL DEFAULT 0 CHECK (evicted_prestart_refused_through >= 0);
+CREATE TABLE runner_lifecycle_prestart_fences (
+ organization_id text NOT NULL,
+ runner_id text NOT NULL,
+ process_id text NOT NULL CHECK (process_id <> ''),
+ refused_through_sequence bigint NOT NULL CHECK (refused_through_sequence > 0),
+ PRIMARY KEY(organization_id,runner_id,process_id),
+ FOREIGN KEY(organization_id,runner_id) REFERENCES runner_identities(organization_id,runner_id) ON DELETE CASCADE
+);
+ALTER TABLE runner_lifecycle_prestart_fences OWNER TO detent_migration;
+REVOKE ALL ON runner_lifecycle_prestart_fences FROM PUBLIC,detent_platform;
+GRANT SELECT,INSERT,UPDATE,DELETE ON runner_lifecycle_prestart_fences TO detent_runtime;
+ALTER TABLE runner_lifecycle_prestart_fences ENABLE ROW LEVEL SECURITY;
+ALTER TABLE runner_lifecycle_prestart_fences FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON runner_lifecycle_prestart_fences TO detent_runtime,detent_migration
+ USING(organization_id=NULLIF(current_setting('detent.organization_id',true),''))
+ WITH CHECK(organization_id=NULLIF(current_setting('detent.organization_id',true),''));
+
 ALTER TABLE runner_lifecycle_transitions
  ADD COLUMN pre_start_refusal boolean NOT NULL DEFAULT false CHECK (NOT pre_start_refusal OR refusal_slot IS NOT NULL);
 
 -- +goose Down
 ALTER TABLE runner_lifecycle_transitions
  DROP COLUMN pre_start_refusal;
-ALTER TABLE runner_identities
- DROP COLUMN evicted_prestart_refused_through;
+DROP TABLE runner_lifecycle_prestart_fences;
