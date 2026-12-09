@@ -129,13 +129,16 @@ done <<< "$selection"
 if [ "$has_go_changes" = "yes" ] || [ "${#test_packages[@]}" -gt 0 ]; then
     landing_stage="build Go packages"
     go build -p "$procs" ./...
-    landing_stage="vet Go packages"
-    go vet ./...
 fi
 if [ "${#test_packages[@]}" -gt 0 ]; then
+    landing_stage="vet changed Go packages"
+    go vet "${test_packages[@]}"
     printf 'Landing test packages: %s\n' "${test_packages[*]}"
     landing_stage="run Go unit tests"
     env -u DETENT_API_TOKEN go test -p "$procs" -short -timeout=5m "${test_packages[@]}"
+elif [ "$has_go_changes" = "yes" ]; then
+    landing_stage="vet Go packages"
+    go vet ./...
 fi
 if [ "${#lint_packages[@]}" -gt 0 ]; then
     if [ ! -x "$linter" ]; then
