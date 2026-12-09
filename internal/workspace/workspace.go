@@ -310,9 +310,11 @@ type LocalGit struct {
 	createMu              *sync.Mutex
 	removeOwnedPath       func(string, string) error
 	scanWorkspacePaths    workspaceProcessScanner
-	retentionCursorMu     sync.Mutex
-	attemptCheckoutCursor string
-	attemptExecCursor     string
+	retentionCursorMu        sync.Mutex
+	attemptCheckoutCursor    string
+	attemptExecCursor        string
+	completedRetentionCursor string
+	retentionCooldowns       map[string]retentionFailureCooldown
 }
 
 type PathError = workpath.PathError

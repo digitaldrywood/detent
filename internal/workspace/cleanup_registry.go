@@ -33,6 +33,7 @@ type cleanupOwnershipRecord struct {
 	Identifier      string `json:"identifier,omitempty"`
 	Branch          string `json:"branch,omitempty"`
 	SourceCommonDir string `json:"source_common_dir"`
+	WorktreeGitDir  string `json:"worktree_git_dir,omitempty"`
 	CleanupStarted  bool   `json:"cleanup_started,omitempty"`
 	// WorkspaceSession records that the worktree belongs to a workspace
 	// session, so a later pass does not have to infer it from a branch name.
@@ -170,6 +171,14 @@ func (l *LocalGit) recordCleanupOwnership(ctx context.Context, info Info, issue 
 	if err != nil {
 		return fmt.Errorf("resolve cleanup ownership source: %w", err)
 	}
+	var worktreeGitDir string
+	if isDir {
+		if gitDir, ok, gitDirErr := readLinkedWorktreeGitDir(path); gitDirErr == nil && ok {
+			if resolved, ok := resolveOwnedWorktreeGitDir(sourceCommonDir, path, gitDir); ok {
+				worktreeGitDir = resolved
+			}
+		}
+	}
 	record := cleanupOwnershipRecord{
 		Schema:           cleanupOwnershipSchema,
 		Path:             path,
@@ -179,6 +188,7 @@ func (l *LocalGit) recordCleanupOwnership(ctx context.Context, info Info, issue 
 		Identifier:       strings.TrimSpace(issue.Identifier),
 		Branch:           strings.TrimSpace(info.Branch),
 		SourceCommonDir:  sourceCommonDir,
+		WorktreeGitDir:   worktreeGitDir,
 		WorkspaceSession: sessionOwned(info, issue),
 	}
 	if record.Key == "" {
@@ -194,9 +204,13 @@ func (l *LocalGit) recordCleanupOwnership(ctx context.Context, info Info, issue 
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("read previous cleanup ownership: %w", err)
 	}
+	previousValid := err == nil && l.validOwnershipRecord(ctx, cleanupOwnershipRecordRelativePath(path), previous)
+	if record.WorktreeGitDir == "" && previousValid {
+		record.WorktreeGitDir = previous.WorktreeGitDir
+	}
 	if issue.ReviewVersionID != "" && issue.Source != nil && issue.Source.Version.ID == issue.ReviewVersionID && issue.Source.Version.Source != nil {
 		record.ReviewHeadSHA = issue.Source.Version.HeadSHA
-	} else if err == nil && l.validOwnershipRecord(ctx, cleanupOwnershipRecordRelativePath(path), previous) {
+	} else if previousValid {
 		record.ReviewHeadSHA = previous.ReviewHeadSHA
 	}
 	if err := l.writeOwnershipRecord(record); err != nil {
@@ -338,7 +352,66 @@ func (l *LocalGit) validOwnershipRecord(ctx context.Context, relativePath string
 		return false
 	}
 	sourceCommonDir, err := gitCommonDir(ctx, l.sourceRoot)
-	return err == nil && sourceCommonDir == filepath.Clean(record.SourceCommonDir)
+	if err != nil || sourceCommonDir != filepath.Clean(record.SourceCommonDir) {
+		return false
+	}
+	if record.WorktreeGitDir != "" {
+		if !validWorktreeGitDirPath(sourceCommonDir, record.WorktreeGitDir) {
+			return false
+		}
+	}
+	return true
+}
+
+func validWorktreeGitDirPath(sourceCommonDir, gitDir string) bool {
+	cleanGitDir := filepath.Clean(gitDir)
+	adminParent := filepath.Join(filepath.Clean(sourceCommonDir), "worktrees")
+	name := filepath.Base(cleanGitDir)
+	return filepath.Dir(cleanGitDir) == adminParent && name != "" && name != "." && name != ".."
+}
+
+func resolveOwnedWorktreeGitDir(sourceCommonDir, workspacePath, gitDir string) (string, bool) {
+	canonicalGitDir, err := canonicalExistingPath(gitDir)
+	if err != nil || !validWorktreeGitDirPath(sourceCommonDir, canonicalGitDir) {
+		return "", false
+	}
+	adminParent := filepath.Join(filepath.Clean(sourceCommonDir), "worktrees")
+	adminRoot, err := os.OpenRoot(adminParent)
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = adminRoot.Close() }()
+	name := filepath.Base(canonicalGitDir)
+	info, err := adminRoot.Lstat(name)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
+	if !worktreeRegistrationMatchesPath(adminRoot, name, workspacePath) {
+		return "", false
+	}
+	return canonicalGitDir, true
+}
+
+func worktreeRegistrationMatchesPath(adminRoot *os.Root, name, workspacePath string) bool {
+	gitdirFile := filepath.Join(name, "gitdir")
+	info, err := adminRoot.Lstat(gitdirFile)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	data, err := adminRoot.ReadFile(gitdirFile)
+	if err != nil {
+		return false
+	}
+	target := strings.TrimSpace(string(data))
+	if target == "" {
+		return false
+	}
+	if !filepath.IsAbs(target) {
+		return false
+	}
+	targetDir := bestEffortCanonicalPath(filepath.Dir(target))
+	expectedDir := bestEffortCanonicalPath(workspacePath)
+	return filepath.Base(target) == ".git" && targetDir == expectedDir
 }
 
 func (record cleanupOwnershipRecord) requiresAttemptOwner() bool {

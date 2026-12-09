@@ -14,7 +14,18 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace/internal/workpath"
 )
 
-const maxAttemptRetentionScans = 32
+const (
+	maxAttemptRetentionScans       = 32
+	maxCompletedRetentionScans     = 32
+	maxRetentionCooldownEntries    = 256
+	initialRetentionFailureBackoff = 30 * time.Minute
+	maxRetentionFailureBackoff     = 4 * time.Hour
+)
+
+type retentionFailureCooldown struct {
+	attempts   int
+	retryAfter time.Time
+}
 
 // RetentionRequest supplies authoritative tracker and process ownership evidence.
 // Missing or failed evidence never authorizes deleting a workspace or scratch.
@@ -95,12 +106,16 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		recordError(err)
 	}
+	sweepNow := request.Now
+	if sweepNow.IsZero() {
+		sweepNow = time.Now()
+	}
 	var records []cleanupOwnershipRecord
-	var issues []Issue
 	type attemptCandidate struct {
 		relativePath string
 		fullPath     string
 		scope        string
+		record       *cleanupOwnershipRecord
 	}
 	attemptByPath := map[string]attemptCandidate{}
 	checkoutCountByScope := map[string]int{}
@@ -140,7 +155,8 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 				activeAttemptScopes[scope] = true
 				continue
 			}
-			attemptByPath[relativePath] = attemptCandidate{relativePath: relativePath, fullPath: record.Path, scope: scope}
+			recordCopy := record
+			attemptByPath[relativePath] = attemptCandidate{relativePath: relativePath, fullPath: record.Path, scope: scope, record: &recordCopy}
 			continue
 		}
 		if _, err := root.Lstat(relativePath); errors.Is(err, fs.ErrNotExist) {
@@ -154,7 +170,6 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 			continue
 		}
 		records = append(records, record)
-		issues = append(issues, Issue{ProjectID: record.ProjectID, ID: record.IssueID, Identifier: record.Identifier})
 	}
 	var execCandidates []struct{ name, scope string }
 	if attemptScoped {
@@ -202,6 +217,10 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 		if activeAttemptScopes[item.scope] {
 			continue
 		}
+		if l.retentionCooldownActive(item.fullPath, sweepNow) {
+			activeAttemptScopes[item.scope] = true
+			continue
+		}
 		execPath := filepath.Join(l.root, item.scope+"-execution")
 		release, ok := l.acquireAttemptScopeCleanup(item.fullPath, execPath)
 		if !ok {
@@ -228,7 +247,7 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 			activeAttemptScopes[item.scope] = true
 			continue
 		}
-		removed, removeErr := l.removeExpiredWorkspaceLocked(ctx, root, item.fullPath, true, &totals.Workspaces, &totals.Ownership)
+		removed, removeErr := l.removeExpiredWorkspaceLocked(ctx, root, item.fullPath, item.record, true, &totals.Workspaces, &totals.Attempts, &totals.Ownership)
 		release()
 		if removed && countedCheckouts[item.relativePath] {
 			checkoutCountByScope[item.scope]--
@@ -236,29 +255,64 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 		if !removed || removeErr != nil {
 			activeAttemptScopes[item.scope] = true
 		}
+		if removeErr != nil {
+			l.recordRetentionFailure(item.fullPath, sweepNow)
+		} else if removed {
+			l.clearRetentionFailure(item.fullPath)
+		}
 		recordError(removeErr)
 	}
-	if len(issues) > 0 && request.Completed != nil {
-		completed, err := request.Completed(ctx, issues)
-		recordError(err)
-		if err == nil {
-			for _, record := range records {
-				since, ok := completed[record.IssueID]
-				if !ok || since.IsZero() || request.Now.Before(since.Add(time.Hour)) {
-					continue
+	if len(records) > 0 && request.Completed != nil {
+		completedCursor := l.getCompletedRetentionCursor()
+		rotated := rotateScopeCandidates(records, completedCursor, func(r cleanupOwnershipRecord) string { return r.Path })
+		eligible := make([]cleanupOwnershipRecord, 0, min(len(rotated), maxCompletedRetentionScans))
+		issues := make([]Issue, 0, min(len(rotated), maxCompletedRetentionScans))
+		completedStopped := false
+		for _, record := range rotated {
+			if l.retentionCooldownActive(record.Path, sweepNow) {
+				continue
+			}
+			if len(eligible) >= maxCompletedRetentionScans {
+				completedStopped = true
+				break
+			}
+			eligible = append(eligible, record)
+			issues = append(issues, Issue{ProjectID: record.ProjectID, ID: record.IssueID, Identifier: record.Identifier})
+		}
+		var lastCompletedPath string
+		if len(issues) > 0 {
+			completed, err := request.Completed(ctx, issues)
+			recordError(err)
+			if err == nil {
+				for _, record := range eligible {
+					if cleanupBatchExhausted(ctx) {
+						completedStopped = true
+						break
+					}
+					lastCompletedPath = record.Path
+					since, ok := completed[record.IssueID]
+					if !ok || since.IsZero() || request.Now.Before(since.Add(time.Hour)) {
+						continue
+					}
+					pids, err := scanOwnedWorkspaceProcessIDs(ctx, record.Path, l.scanWorkspacePaths)
+					if err != nil {
+						recordError(err)
+						continue
+					}
+					if len(pids) > 0 {
+						continue
+					}
+					removed, removeErr := l.removeExpiredWorkspace(ctx, root, record, &totals.Workspaces, &totals.Attempts, &totals.Ownership)
+					if removeErr != nil {
+						l.recordRetentionFailure(record.Path, sweepNow)
+					} else if removed {
+						l.clearRetentionFailure(record.Path)
+					}
+					recordError(removeErr)
 				}
-				pids, err := scanOwnedWorkspaceProcessIDs(ctx, record.Path, l.scanWorkspacePaths)
-				if err != nil {
-					recordError(err)
-					continue
-				}
-				if len(pids) > 0 {
-					continue
-				}
-				_, removeErr := l.removeExpiredWorkspace(ctx, root, record, &totals.Workspaces, &totals.Ownership)
-				recordError(removeErr)
 			}
 		}
+		l.setCompletedRetentionCursor(nextRetentionCursor(completedStopped, lastCompletedPath, completedCursor))
 	}
 	recordError(l.sweepQuarantine(ctx, root, request.Now, &totals.Quarantine))
 	recordError(sweepHookLogs(root, request.Now, &totals.HookLogs))
@@ -334,6 +388,79 @@ func (l *LocalGit) setAttemptRetentionCursors(checkoutCursor, execCursor string)
 	l.retentionCursorMu.Lock()
 	l.attemptCheckoutCursor = checkoutCursor
 	l.attemptExecCursor = execCursor
+	l.retentionCursorMu.Unlock()
+}
+
+func (l *LocalGit) getCompletedRetentionCursor() string {
+	l.retentionCursorMu.Lock()
+	defer l.retentionCursorMu.Unlock()
+	return l.completedRetentionCursor
+}
+
+func (l *LocalGit) setCompletedRetentionCursor(cursor string) {
+	l.retentionCursorMu.Lock()
+	l.completedRetentionCursor = cursor
+	l.retentionCursorMu.Unlock()
+}
+
+func (l *LocalGit) retentionCooldownActive(path string, now time.Time) bool {
+	key := filepath.Clean(path)
+	l.retentionCursorMu.Lock()
+	defer l.retentionCursorMu.Unlock()
+	entry, ok := l.retentionCooldowns[key]
+	if !ok {
+		return false
+	}
+	if !now.Before(entry.retryAfter) {
+		return false
+	}
+	return true
+}
+
+func (l *LocalGit) recordRetentionFailure(path string, now time.Time) {
+	key := filepath.Clean(path)
+	l.retentionCursorMu.Lock()
+	defer l.retentionCursorMu.Unlock()
+	if l.retentionCooldowns == nil {
+		l.retentionCooldowns = make(map[string]retentionFailureCooldown)
+	}
+	entry := l.retentionCooldowns[key]
+	entry.attempts++
+	backoff := initialRetentionFailureBackoff
+	for i := 1; i < entry.attempts && backoff < maxRetentionFailureBackoff; i++ {
+		backoff *= 2
+		if backoff > maxRetentionFailureBackoff {
+			backoff = maxRetentionFailureBackoff
+		}
+	}
+	entry.retryAfter = now.Add(backoff)
+	if _, exists := l.retentionCooldowns[key]; !exists && len(l.retentionCooldowns) >= maxRetentionCooldownEntries {
+		for existingKey, existing := range l.retentionCooldowns {
+			if !now.Before(existing.retryAfter) {
+				delete(l.retentionCooldowns, existingKey)
+			}
+		}
+		if len(l.retentionCooldowns) >= maxRetentionCooldownEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			for existingKey, existing := range l.retentionCooldowns {
+				if oldestKey == "" || existing.retryAfter.Before(oldestTime) {
+					oldestKey = existingKey
+					oldestTime = existing.retryAfter
+				}
+			}
+			if oldestKey != "" {
+				delete(l.retentionCooldowns, oldestKey)
+			}
+		}
+	}
+	l.retentionCooldowns[key] = entry
+}
+
+func (l *LocalGit) clearRetentionFailure(path string) {
+	key := filepath.Clean(path)
+	l.retentionCursorMu.Lock()
+	delete(l.retentionCooldowns, key)
 	l.retentionCursorMu.Unlock()
 }
 

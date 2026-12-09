@@ -1,13 +1,16 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1312,5 +1315,310 @@ func TestIndependentFilesystemKeyOmitted(t *testing.T) {
 	if _, err := os.Stat(current.Path); err != nil {
 		t.Fatal(err)
 	}
+}
 
+func breakWorktreeAdminHead(t *testing.T, worktreeGitDir string) {
+	t.Helper()
+	if err := os.Remove(filepath.Join(worktreeGitDir, "HEAD")); err != nil {
+		t.Fatalf("remove worktree admin HEAD: %v", err)
+	}
+}
+
+func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 8, 14, 0, 0, 0, time.UTC)
+
+	t.Run("reproduces git worktree remove exit 128 and retires after restart", func(t *testing.T) {
+		t.Parallel()
+		backend := retentionBackend(t)
+		t.Cleanup(func() { _ = os.RemoveAll(workerScratchGroup(backend.root)) })
+
+		issue := Issue{ID: "wi_sub_1", Identifier: "repo#101"}
+		info, err := backend.Create(t.Context(), issue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(info.Path))
+		if err != nil {
+			t.Fatalf("readOwnershipRecord() error = %v", err)
+		}
+		if record.WorktreeGitDir == "" {
+			t.Fatalf("expected WorktreeGitDir recorded by Create, got %+v", record)
+		}
+		if _, err := os.Stat(record.WorktreeGitDir); err != nil {
+			t.Fatalf("recorded WorktreeGitDir missing: %v", err)
+		}
+
+		scratchPath, err := PrepareWorkerScratch(t.Context(), info.Path)
+		if err != nil {
+			t.Fatalf("PrepareWorkerScratch() error = %v", err)
+		}
+		retentionFixture(t, filepath.Join(scratchPath, "job.tmp"), now.Add(-2*time.Hour))
+		breakWorktreeAdminHead(t, record.WorktreeGitDir)
+
+		operatorPath := filepath.Join(backend.root, "operator-manual")
+		runGit(t, backend.sourceRoot, "worktree", "add", "-b", "operator/manual", operatorPath, "HEAD")
+		foreignPath := filepath.Join(backend.root, "foreign-repo")
+		if err := os.MkdirAll(foreignPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, foreignPath, "init")
+		retentionFixture(t, filepath.Join(foreignPath, "keep.txt"), now.Add(-2*time.Hour))
+
+		// Reproduce real git worktree remove --force exit 128 on the fixture.
+		cmd := exec.CommandContext(t.Context(), "git", "-C", backend.sourceRoot, "worktree", "remove", "--force", info.Path)
+		if output, rmErr := cmd.CombinedOutput(); rmErr == nil {
+			t.Fatalf("expected git worktree remove --force to fail with exit 128, succeeded: %s", output)
+		} else {
+			var exitErr *exec.ExitError
+			if !errors.As(rmErr, &exitErr) || exitErr.ExitCode() != 128 {
+				t.Fatalf("git worktree remove exit = %v, want exit 128: %s", rmErr, output)
+			}
+		}
+
+		// Simulate runner restart with a fresh LocalGit instance and captured logger.
+		var logs bytes.Buffer
+		restarted, err := NewLocalGit(LocalGitOptions{
+			Root:       backend.root,
+			SourceRoot: backend.sourceRoot,
+			AutoBranch: true,
+			Logger:     slog.New(slog.NewTextHandler(&logs, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+
+		request := RetentionRequest{
+			Now: now,
+			Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+				return map[string]time.Time{issue.ID: now.Add(-2 * time.Hour)}, nil
+			},
+		}
+		totals, err := restarted.SweepRetention(t.Context(), request)
+		if err != nil {
+			t.Fatalf("restarted SweepRetention() error = %v", err)
+		}
+		if _, err := os.Stat(info.Path); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("owned checkout still exists: %v", err)
+		}
+		if _, err := os.Stat(WorkerScratchRoot(info.Path)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("job tmp still exists: %v", err)
+		}
+		if _, err := os.Stat(record.WorktreeGitDir); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("matching git registration still exists: %v", err)
+		}
+		if list := runGit(t, backend.sourceRoot, "worktree", "list", "--porcelain"); strings.Contains(list, filepath.Base(info.Path)) {
+			t.Fatalf("git worktree list still contains retired checkout: %s", list)
+		}
+		if totals.Workspaces.Count != 1 || totals.Workspaces.Bytes == 0 || totals.Attempts.Count != 1 || totals.Attempts.Bytes == 0 || totals.Ownership.Count != 1 {
+			t.Fatalf("unexpected local cleanup reporting totals: %+v", totals)
+		}
+		logText := logs.String()
+		if !strings.Contains(logText, "git worktree remove failed during retention") {
+			t.Fatalf("expected git removal failure log, got:\n%s", logText)
+		}
+		if !strings.Contains(logText, "retired owned worktree after git removal failure") {
+			t.Fatalf("expected actual reclamation log, got:\n%s", logText)
+		}
+		if _, err := os.Stat(operatorPath); err != nil {
+			t.Fatalf("operator worktree was not preserved: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(foreignPath, "keep.txt")); err != nil {
+			t.Fatalf("foreign checkout was not preserved: %v", err)
+		}
+	})
+
+	t.Run("two-job fixture bounds work per pass, skips unremovable item, preserves foreign checkout, and progresses after condition clears", func(t *testing.T) {
+		t.Parallel()
+		var logs bytes.Buffer
+		backend, err := NewLocalGit(LocalGitOptions{
+			Root:       filepath.Join(t.TempDir(), "workspaces"),
+			SourceRoot: initSourceRepo(t),
+			AutoBranch: true,
+			Logger:     slog.New(slog.NewTextHandler(&logs, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(workerScratchGroup(backend.root)) })
+
+		// Deterministic lexicographical ordering: job1 sorts before job2.
+		issue1 := Issue{ID: "wi_job_1", Identifier: "repo#1001"}
+		issue2 := Issue{ID: "wi_job_2", Identifier: "repo#1002"}
+		info1, err := backend.Create(t.Context(), issue1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info2, err := backend.Create(t.Context(), issue2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec1, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(info1.Path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec2, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(info2.Path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec1.WorktreeGitDir == "" || rec2.WorktreeGitDir == "" || rec1.WorktreeGitDir == rec2.WorktreeGitDir {
+			t.Fatalf("expected distinct WorktreeGitDir identities: rec1=%+v rec2=%+v", rec1, rec2)
+		}
+
+		scratch1, err := PrepareWorkerScratch(t.Context(), info1.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		retentionFixture(t, filepath.Join(scratch1, "job1.tmp"), now.Add(-2*time.Hour))
+		scratch2, err := PrepareWorkerScratch(t.Context(), info2.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		retentionFixture(t, filepath.Join(scratch2, "job2.tmp"), now.Add(-2*time.Hour))
+
+		// Job 1 has a broken admin HEAD (exit 128) AND is locked (unremovable until unlocked).
+		runGit(t, backend.sourceRoot, "worktree", "lock", info1.Path)
+		breakWorktreeAdminHead(t, rec1.WorktreeGitDir)
+
+		// Foreign checkout in the same root must never be touched.
+		foreignPath := filepath.Join(backend.root, "foreign-checkout")
+		if err := os.MkdirAll(foreignPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, foreignPath, "init")
+		retentionFixture(t, filepath.Join(foreignPath, "foreign.txt"), now.Add(-2*time.Hour))
+
+		var scannedPaths []string
+		backend.scanWorkspacePaths = func(_ context.Context, path string) ([]int, error) {
+			scannedPaths = append(scannedPaths, path)
+			return nil, nil
+		}
+
+		makeReq := func(at time.Time) RetentionRequest {
+			return RetentionRequest{
+				Now: at,
+				Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+					return map[string]time.Time{
+						issue1.ID: now.Add(-2 * time.Hour),
+						issue2.ID: now.Add(-2 * time.Hour),
+					}, nil
+				},
+			}
+		}
+
+		// Pass 1: bounded to 1 removal attempt; job 1 fails (locked) and enters cooldown.
+		totals1, err1 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), makeReq(now))
+		if err1 == nil {
+			t.Fatalf("pass 1 expected error for locked worktree, got nil (totals=%+v)", totals1)
+		}
+		if totals1.Workspaces.Count != 0 || totals1.Attempts.Count != 0 || totals1.Ownership.Count != 0 {
+			t.Fatalf("pass 1 unexpected removals: %+v", totals1)
+		}
+		if _, err := os.Stat(info1.Path); err != nil {
+			t.Fatalf("pass 1 removed locked job 1 checkout: %v", err)
+		}
+		if _, err := os.Stat(WorkerScratchRoot(info1.Path)); err != nil {
+			t.Fatalf("pass 1 removed locked job 1 job tmp: %v", err)
+		}
+		if _, err := os.Stat(rec1.WorktreeGitDir); err != nil {
+			t.Fatalf("pass 1 removed locked job 1 git registration: %v", err)
+		}
+		if _, err := os.Stat(info2.Path); err != nil {
+			t.Fatalf("pass 1 exceeded batch bound of 1 and removed job 2: %v", err)
+		}
+
+		// Pass 2 (10m later, before cooldown expires): job 1 is skipped; job 2 is retired.
+		scannedPaths = nil
+		totals2, err2 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), makeReq(now.Add(10*time.Minute)))
+		if err2 != nil {
+			t.Fatalf("pass 2 expected nil error while job 1 is in cooldown, got %v", err2)
+		}
+		for _, scanned := range scannedPaths {
+			if scanned == info1.Path {
+				t.Fatalf("pass 2 consumed scan budget on unremovable job 1: %v", scannedPaths)
+			}
+		}
+		if _, err := os.Stat(info2.Path); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("pass 2 did not retire independent eligible job 2: %v", err)
+		}
+		if _, err := os.Stat(WorkerScratchRoot(info2.Path)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("pass 2 did not retire job 2 job tmp: %v", err)
+		}
+		if _, err := os.Stat(rec2.WorktreeGitDir); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("pass 2 did not retire job 2 git registration: %v", err)
+		}
+		if totals2.Workspaces.Count != 1 || totals2.Attempts.Count != 1 || totals2.Ownership.Count != 1 {
+			t.Fatalf("pass 2 unexpected totals: %+v", totals2)
+		}
+		if _, err := os.Stat(info1.Path); err != nil {
+			t.Fatalf("pass 2 unexpectedly removed locked job 1: %v", err)
+		}
+
+		// Condition clears: remove the lock file (broken admin HEAD still forces git worktree remove exit 128).
+		if err := os.Remove(filepath.Join(rec1.WorktreeGitDir, "locked")); err != nil {
+			t.Fatalf("remove worktree lock: %v", err)
+		}
+
+		// Pass 3 (after cooldown expires): job 1 is retired with its job tmp and Git registration.
+		totals3, err3 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), makeReq(now.Add(initialRetentionFailureBackoff+time.Minute)))
+		if err3 != nil {
+			t.Fatalf("pass 3 expected job 1 retirement to succeed after unlock, got %v", err3)
+		}
+		if _, err := os.Stat(info1.Path); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("pass 3 did not retire job 1 checkout: %v", err)
+		}
+		if _, err := os.Stat(WorkerScratchRoot(info1.Path)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("pass 3 did not retire job 1 job tmp: %v", err)
+		}
+		if _, err := os.Stat(rec1.WorktreeGitDir); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("pass 3 did not retire job 1 git registration: %v", err)
+		}
+		if totals3.Workspaces.Count != 1 || totals3.Attempts.Count != 1 || totals3.Ownership.Count != 1 {
+			t.Fatalf("pass 3 unexpected totals: %+v", totals3)
+		}
+		if _, err := os.Stat(filepath.Join(foreignPath, "foreign.txt")); err != nil {
+			t.Fatalf("foreign checkout was not preserved: %v", err)
+		}
+		logText := logs.String()
+		if !strings.Contains(logText, "git worktree remove failed during retention") || !strings.Contains(logText, "retired owned worktree after git removal failure") {
+			t.Fatalf("expected failure and reclamation logs, got:\n%s", logText)
+		}
+	})
+
+	t.Run("fails closed on ownership mismatch without inferring permission from name or git discovery", func(t *testing.T) {
+		t.Parallel()
+		backend := retentionBackend(t)
+		issue := Issue{ID: "wi_mismatch", Identifier: "repo#1003"}
+		info, err := backend.Create(t.Context(), issue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Replace the owned worktree directory with an unrelated foreign git checkout while keeping the old record.
+		if err := os.RemoveAll(info.Path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(info.Path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, info.Path, "init")
+		retentionFixture(t, filepath.Join(info.Path, "foreign.txt"), now.Add(-2*time.Hour))
+
+		request := RetentionRequest{
+			Now: now,
+			Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+				return map[string]time.Time{issue.ID: now.Add(-2 * time.Hour)}, nil
+			},
+		}
+		totals, err := backend.SweepRetention(t.Context(), request)
+		if err == nil {
+			t.Fatalf("expected ownership mismatch error, got nil (totals=%+v)", totals)
+		}
+		if totals.Workspaces.Count != 0 || totals.Ownership.Count != 0 {
+			t.Fatalf("unexpected removals on ownership mismatch: %+v", totals)
+		}
+		if _, err := os.Stat(filepath.Join(info.Path, "foreign.txt")); err != nil {
+			t.Fatalf("foreign checkout at owned path was removed: %v", err)
+		}
+	})
 }
