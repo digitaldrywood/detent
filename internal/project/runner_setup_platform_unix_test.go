@@ -788,6 +788,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			`printf '%s\n' 'cli --password "quoted\"escaped-secret"' >&2`,
 			"echo 'cli --token \"alpha beta\"' >&2",
 			"echo 'clone https://alice:superpass@example.com/org/repo.git' >&2",
+			`echo "clone https://alice:pa'ss9@example.com/org/repo.git" >&2`,
 			"echo 'clone https://tokenonlysecret@example.com/org/repo.git' >&2",
 			"echo 'DATABASE_URL=postgres://app:dbpass9@db.example.com:5432/detent?sslmode=require' >&2",
 			"echo 'postgresql://admin:shortpw@localhost:5432/app' >&2",
@@ -813,7 +814,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		if len(msg) > 2500 {
 			t.Fatalf("error output not bounded: len=%d", len(msg))
 		}
-		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7"} {
+		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7"} {
 			if strings.Contains(msg, secret) {
 				t.Fatalf("error leaked secret %q: %q", secret, msg)
 			}
