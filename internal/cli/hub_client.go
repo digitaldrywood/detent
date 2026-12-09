@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	githubconnector "github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/hubclient"
@@ -45,6 +46,8 @@ type hubSchedulingOptions struct {
 	runtimeConfig             func() globalconfig.Config
 	intakeToken               githubconnector.TokenSource
 	problems                  func() []runnerauth.Problem
+	isolationReport           func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem)
+	providerRefresh           func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time)
 }
 
 func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version string, options ...hubSchedulingOptions) (orchestrator.SchedulingSource, error) {
@@ -128,6 +131,9 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 		probes := providerReportProbes{models: runnerProviderModels}
 		if usage != nil {
 			probes.refreshCapacity = runnerProviderCapacityRefresh
+			if setupOptions.providerRefresh != nil {
+				probes.refreshCapacity = setupOptions.providerRefresh
+			}
 		} else {
 			probes.account = runnerProviderAccountInfo
 		}
@@ -235,6 +241,9 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 			current := cfg
 			if setupOptions.runtimeConfig != nil {
 				current = setupOptions.runtimeConfig()
+			}
+			if setupOptions.isolationReport != nil {
+				return setupOptions.isolationReport(ctx, current)
 			}
 			return probeRunnerIsolation(ctx, current)
 		},
