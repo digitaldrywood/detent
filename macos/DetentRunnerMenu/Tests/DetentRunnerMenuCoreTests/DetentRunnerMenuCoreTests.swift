@@ -50,6 +50,52 @@ final class AsyncStubTransport: HTTPTransport, @unchecked Sendable {
     }
 }
 
+final class ContinuationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var parked: CheckedContinuation<HTTPResponseData, Error>?
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var isParked = false
+    private var isReleased = false
+
+    func park(_ continuation: CheckedContinuation<HTTPResponseData, Error>) {
+        let readyToResume: CheckedContinuation<Void, Never>? = lock.withLock {
+            parked = continuation
+            isParked = true
+            let w = waiter
+            waiter = nil
+            return w
+        }
+        readyToResume?.resume()
+    }
+
+    func waitUntilParked() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let alreadyParked: Bool = lock.withLock {
+                if isParked {
+                    return true
+                }
+                waiter = continuation
+                return false
+            }
+            if alreadyParked {
+                continuation.resume()
+            }
+        }
+    }
+
+    func release(returning response: HTTPResponseData) {
+        let toResume: CheckedContinuation<HTTPResponseData, Error>? = lock.withLock {
+            guard !isReleased, let p = parked else {
+                return nil
+            }
+            isReleased = true
+            parked = nil
+            return p
+        }
+        toResume?.resume(returning: response)
+    }
+}
+
 @MainActor
 final class DetentRunnerMenuCoreTests: XCTestCase {
     private func sampleIdentity(hubURL: String = "https://cloud.detent.build/organizations/org_example") throws -> RunnerIdentity {
@@ -289,20 +335,17 @@ final class DetentRunnerMenuCoreTests: XCTestCase {
 
     func testStaleInFlightRefreshDoesNotOverwriteNewerTogglePauseResult() async throws {
         let identity = try sampleIdentity()
-        var resumeStaleRefresh: CheckedContinuation<HTTPResponseData, Error>?
-        var staleRefreshStarted: CheckedContinuation<Void, Never>?
+        let gate = ContinuationGate()
+        let staleResponse = HTTPResponseData(statusCode: 200, body: self.runnerJSON(state: "active", used: 0, capacityLimit: 4, revision: 5))
+        defer { gate.release(returning: staleResponse) }
 
         let transport = AsyncStubTransport(handlers: [
             // Initial refresh: active, rev 5.
-            { _ in HTTPResponseData(statusCode: 200, body: self.runnerJSON(state: "active", used: 0, capacityLimit: 4, revision: 5)) },
-            // Stale refresh: suspends until after pause completes, then returns old rev 5 active.
+            { _ in staleResponse },
+            // Stale refresh: atomically parks until test releases it after pause completes.
             { _ in
-                await withCheckedContinuation { (started: CheckedContinuation<Void, Never>) in
-                    staleRefreshStarted?.resume()
-                    started.resume()
-                }
-                return try await withCheckedThrowingContinuation { continuation in
-                    resumeStaleRefresh = continuation
+                try await withCheckedThrowingContinuation { continuation in
+                    gate.park(continuation)
                 }
             },
             // Pause mutation: returns rev 6 draining.
@@ -319,16 +362,7 @@ final class DetentRunnerMenuCoreTests: XCTestCase {
         let staleTask = Task { @MainActor in
             await controller.refresh()
         }
-        // Wait until stale refresh is suspended inside transport.
-        await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
-            if resumeStaleRefresh != nil {
-                ready.resume()
-            } else {
-                staleRefreshStarted = ready
-            }
-        }
-        // Yield once so resumeStaleRefresh is assigned.
-        await Task.yield()
+        await gate.waitUntilParked()
 
         let paused = await controller.togglePauseResume()
         XCTAssertEqual(paused.visualState, .paused)
@@ -336,7 +370,7 @@ final class DetentRunnerMenuCoreTests: XCTestCase {
         XCTAssertEqual(controller.lastStatus?.revision, 6)
 
         // Now complete the older refresh with stale revision 5 ("active").
-        resumeStaleRefresh?.resume(returning: HTTPResponseData(statusCode: 200, body: self.runnerJSON(state: "active", used: 0, capacityLimit: 4, revision: 5)))
+        gate.release(returning: staleResponse)
         let afterStale = await staleTask.value
 
         XCTAssertEqual(afterStale.visualState, .paused)
