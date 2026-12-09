@@ -54,6 +54,10 @@ type nativeArtifacts struct {
 func (e *nativeExecution) attemptDiffCommits() (base, head string, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.attemptDiffCommitsLocked()
+}
+
+func (e *nativeExecution) attemptDiffCommitsLocked() (base, head string, err error) {
 	handoff := e.data.Handoff
 	if e.pending != nil && e.pending.Data.Handoff != nil {
 		handoff = e.pending.Data.Handoff
@@ -1146,6 +1150,23 @@ func (e *nativeExecution) FinalizeArtifacts(ctx context.Context, directory strin
 
 func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, directory string, expected int) error {
 	diffBase, diffHead, diffErr := e.attemptDiffCommits()
+	return e.finalizeArtifactsWithCommits(ctx, diffBase, diffHead, diffErr, directory, expected)
+}
+
+func (e *nativeExecution) finalizeRestoredArtifactsLocked(ctx context.Context) error {
+	a := &e.artifacts
+	a.mu.Lock()
+	restored := a.restored
+	finished := a.finished
+	a.mu.Unlock()
+	if !restored || finished {
+		return nil
+	}
+	diffBase, diffHead, diffErr := e.attemptDiffCommitsLocked()
+	return e.finalizeArtifactsWithCommits(ctx, diffBase, diffHead, diffErr, "", 0)
+}
+
+func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diffBase, diffHead string, diffErr error, directory string, expected int) error {
 	a := &e.artifacts
 	a.mu.Lock()
 	defer a.mu.Unlock()
