@@ -115,8 +115,8 @@ func (b *chunkAuditBackend) RunTurn(ctx context.Context, req AgentTurnRequest, u
 			output = `{"verdict":"undetermined","summary":"Potential p2","findings":[{"id":"lead","certainty":"undetermined","body":"Potential cross-file bypass","path":"a.go","unresolved_fact":"Whether caller authenticates"}]}`
 		}
 		if input.Verification != nil {
-			if input.Chunk.Index == 0 && (!agentResumeEmpty(req.Resume) || req.Model != "complex-model") {
-				b.t.Fatal("chunked verification resumed lower-model conversation")
+			if input.Chunk.Index == 0 && (!agentResumeEmpty(req.Resume) || req.Model != "audit-model") {
+				b.t.Fatal("chunked verification resumed initial conversation or changed model")
 			}
 			result := securityaudit.Result{Verdict: securityaudit.VerdictPass, Summary: "Caller enforces authorization", Findings: append([]securityaudit.Finding(nil), input.Verification.Findings...)}
 			for index := range result.Findings {
@@ -191,8 +191,7 @@ func TestRunnerChunkedAudit(t *testing.T) {
 				cfg := config.Default()
 				cfg.Agents.ModelSelection.Enabled = new(false)
 				if strings.HasPrefix(mode, "chunked verification") {
-					cfg.Agents.ModelSelection.ComplexModel = new("complex-model")
-					backend.models = []AgentModel{{ID: "complex-model", Model: "complex-model", SupportedReasoningEfforts: []string{"low", "medium", "high"}}}
+					backend.models = []AgentModel{{ID: "audit-model", Model: "audit-model", SupportedReasoningEfforts: []string{"low", "medium", "high"}}}
 				}
 				cfg.Agents.Backends = []config.AgentBackend{{ID: "audit", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "test-audit"}}
 				cfg.Agents.Routes = []config.AgentRoute{{Name: "audit", Role: RoleSecurityAudit, Backend: "audit", Model: "audit-model", Default: true}}

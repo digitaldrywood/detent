@@ -2467,7 +2467,6 @@ func (s *runnerRun) selectBackendAndIdentity(ctx context.Context) error {
 		return resolvedOverride.Err
 	}
 	s.planWorkflow = s.workflow
-	s.workflow.Config.Agent = s.workflow.Config.EffectiveModelSelection().SessionAgent(s.workflow.Config.Agent, resolvedOverride.Selection.Level)
 	s.sessionModel = agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForSelection(s.agentRuntime.router, s.role, s.selection))
 	s.runtimeIdentity = agentselect.ConfiguredRuntimeIdentity(s.selection, s.backendConfig, s.role, s.sessionModel, s.startedAt)
 	s.runtimeIdentity.Selection = resolvedOverride.Selection
@@ -4550,7 +4549,6 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	if err := r.agentPreflightError(resolvedSelection.Err, cleanupPreflight()); err != nil {
 		return gate.ValidatorResult{}, err
 	}
-	workflow.Config.Agent = workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, resolvedSelection.Selection.Level)
 	selectedModel = resolvedSelection.Model
 	sessionModel := agentselect.EffectiveModel("", selectedModel, agentselect.DefaultModelForSelection(agentRuntime.router, role, selection))
 

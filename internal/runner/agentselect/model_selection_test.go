@@ -23,6 +23,21 @@ func selectionCatalog() []AgentModel {
 	}
 }
 
+func defaultTestStageSelection() config.ModelSelection {
+	return config.ModelSelection{
+		Enabled: new(true),
+		Stages: map[string]config.ModelSelectionStage{
+			roleCode:          {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+			rolePlan:          {Model: new("gpt-6-astra"), Effort: new("low")},
+			"rework":          {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+			"merge":           {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+			roleRoutine:       {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+			roleValidator:     {Model: new("gpt-6-astra"), Effort: new("medium")},
+			roleSecurityAudit: {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+		},
+	}
+}
+
 func TestCustomSelectionSettings(t *testing.T) {
 	for _, tt := range []struct {
 		name                      string
@@ -30,19 +45,15 @@ func TestCustomSelectionSettings(t *testing.T) {
 		kind, role, model, effort string
 	}{
 		{name: "disabled", mutate: func(p *config.ModelSelection) { p.Enabled = new(false) }, model: "", effort: ""},
-		{name: "cleared eligible backends", mutate: func(p *config.ModelSelection) { p.BackendKinds = &[]string{} }, model: "", effort: ""},
-		{name: "custom backend excluded", kind: config.AgentBackendClaudeCode, model: "", effort: ""},
-		{name: "cleared fallback", mutate: func(p *config.ModelSelection) { p.FallbackOrder = &[]string{} }, model: "gpt-5.6-sol", effort: "medium"},
+		{name: "cleared stages", mutate: func(p *config.ModelSelection) { p.Stages = map[string]config.ModelSelectionStage{} }, model: "", effort: ""},
+		{name: "unconfigured stage", role: roleReview, model: "", effort: ""},
 		{name: "stage defaults", mutate: func(p *config.ModelSelection) {
-			p.Stages = map[string]config.ModelSelectionStage{"merge": {Model: new("complex"), Effort: new("high")}}
+			p.Stages["merge"] = config.ModelSelectionStage{Model: new("gpt-6-astra"), Effort: new("high")}
 		}, role: "merge", model: "gpt-6-astra", effort: "high"},
-		{name: "role rule", mutate: func(p *config.ModelSelection) {
-			p.Rules = &[]config.ModelSelectionRule{{Name: "merge-complex", Roles: []string{"merge"}, Level: "complex", Selector: selector.Selector{Fields: []selector.FieldEquals{{Name: "Complex", Value: "yes"}}}}}
-		}, role: "merge", model: "gpt-6-astra", effort: "medium"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := config.Default()
-			cfg.Agents.ModelSelection.Preset = new("sol_first")
+			cfg.Agents.ModelSelection = defaultTestStageSelection()
 			if tt.mutate != nil {
 				tt.mutate(&cfg.Agents.ModelSelection)
 			}
@@ -55,11 +66,10 @@ func TestCustomSelectionSettings(t *testing.T) {
 			}
 			backend := &catalogAgentBackend{models: selectionCatalog()}
 			got := Resolve(context.Background(), ResolveRequest[testProcessRequest]{
-				SelectionRequest: SelectionRequest{Issue: connector.Issue{Fields: map[string]string{"Complex": "yes"}}},
-				Role:             role,
-				Config:           cfg,
-				BackendConfig:    config.AgentBackend{Kind: kind},
-				Backend:          backend,
+				Role:          role,
+				Config:        cfg,
+				BackendConfig: config.AgentBackend{Kind: kind},
+				Backend:       backend,
 			})
 			if got.Err != nil || got.Model != tt.model || got.Effort != tt.effort {
 				t.Fatalf("selection=%+v", got)
@@ -70,55 +80,48 @@ func TestCustomSelectionSettings(t *testing.T) {
 
 func TestAutomaticModelSelection(t *testing.T) {
 	for _, tt := range []struct {
-		name, body, role, label, base, projectEffort, model, effort string
-		cloud                                                       bool
+		name, body, role, base, projectEffort, model, effort string
+		cloud                                                bool
 	}{
 		{name: "cloud code high", cloud: true, body: "effort: high", model: "gpt-6.1-sol", effort: "high"},
 		{name: "cloud plan clamps high", cloud: true, role: rolePlan, body: "effort: high", model: "gpt-6-astra", effort: "low"},
 		{name: "cloud validator clamps high", cloud: true, role: roleValidator, body: "effort: high", model: "gpt-6-astra", effort: "medium"},
-		{name: "cloud complex stays sol", cloud: true, label: "complexity:complex", body: "effort: high", model: "gpt-6.1-sol", effort: "high"},
-		{name: "cloud very complex clamps high", cloud: true, label: "complexity:very-complex", body: "effort: high", model: "gpt-6-astra", effort: "medium"},
 		{name: "missing metadata", model: "gpt-5.6-sol", effort: "medium"},
-		{name: "generic enhancement", label: "enhancement", model: "gpt-5.6-sol", effort: "medium"},
-		{name: "high effort", body: "effort: high", model: "gpt-5.6-sol", effort: "medium"},
-		{name: "complex metadata", label: "complexity:complex", model: "gpt-6-astra", effort: "medium"},
-		{name: "very complex", label: "complexity:very-complex", model: "gpt-6-astra", effort: "high"},
+		{name: "high effort clamped to stage", body: "effort: high", model: "gpt-5.6-sol", effort: "medium"},
 		{name: "model only", body: "model: gpt-6-astra", model: "gpt-6-astra", effort: "medium"},
-		{name: "explicit low", body: "effort: low", label: "complexity:very-complex", model: "gpt-6-astra", effort: "low"},
-		{name: "xhigh signal", body: "effort: xhigh", model: "gpt-5.6-sol", effort: "medium"},
-		{name: "max signal", body: "effort: max", model: "gpt-5.6-sol", effort: "medium"},
-		{name: "both explicit", body: "model: gpt-5.6-sol\neffort: max", label: "complexity:very-complex", model: "gpt-5.6-sol", effort: "high"},
+		{name: "explicit low", body: "effort: low", model: "gpt-5.6-sol", effort: "low"},
+		{name: "xhigh signal clamped", body: "effort: xhigh", model: "gpt-5.6-sol", effort: "medium"},
+		{name: "max signal clamped", body: "effort: max", model: "gpt-5.6-sol", effort: "medium"},
 		{name: "role fields", body: "model: gpt-6-astra\neffort: high\ncode:\n  model: gpt-5.6-sol\n  effort: low", model: "gpt-5.6-sol", effort: "low"},
 		{name: "role model issue effort", body: "effort: xhigh\ncode:\n  model: gpt-5.6-sol", model: "gpt-5.6-sol", effort: "medium"},
 		{name: "role effort issue model", body: "model: gpt-5.6-sol\ncode:\n  effort: xhigh", model: "gpt-5.6-sol", effort: "medium"},
 		{name: "code inherited in rework", role: "rework", body: "code:\n  model: gpt-6-astra\n  effort: low", model: "gpt-6-astra", effort: "low"},
 		{name: "entering rework", role: "rework", model: "gpt-5.6-sol", effort: "medium"},
-		{name: "routine stays normal", role: roleRoutine, label: "complexity:very-complex", body: "effort: xhigh", model: "gpt-5.6-sol", effort: "medium"},
-		{name: "merge stays normal", role: "merge", label: "complexity:very-complex", model: "gpt-5.6-sol", effort: "medium"},
-		{name: "validator stays normal", role: roleValidator, label: "complexity:complex", model: "gpt-5.6-sol", effort: "medium"},
-		{name: "role specific merge signal", role: "merge", body: "merge:\n  effort: xhigh", model: "gpt-5.6-sol", effort: "medium"},
-		{name: "route pin", base: "gpt-5.6-sol", label: "complexity:very-complex", model: "gpt-5.6-sol", effort: "high"},
+		{name: "routine stage", role: roleRoutine, body: "effort: xhigh", model: "gpt-5.6-sol", effort: "medium"},
+		{name: "merge stage", role: "merge", model: "gpt-5.6-sol", effort: "medium"},
+		{name: "validator stage", role: roleValidator, model: "gpt-6-astra", effort: "medium"},
+		{name: "route pin", base: "gpt-5.6-sol", model: "gpt-5.6-sol", effort: "medium"},
 		{name: "issue wins route", base: "gpt-6-astra", body: "model: gpt-5.6-sol", model: "gpt-5.6-sol", effort: "medium"},
-		{name: "project effort not complexity", projectEffort: "xhigh", model: "gpt-5.6-sol", effort: "medium"},
+		{name: "project effort clamped", projectEffort: "xhigh", model: "gpt-5.6-sol", effort: "medium"},
 		{name: "issue effort wins project", projectEffort: "high", body: "effort: low", model: "gpt-5.6-sol", effort: "low"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := config.Default()
-			cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first")}
+			cfg.Agents.ModelSelection = defaultTestStageSelection()
 			if tt.cloud {
-				cfg.Agents.ModelSelection = config.ResolveCloudModelSelection(config.ModelSelection{Preset: new("sol_first"), NormalModel: new("gpt-6.1-sol"), Levels: map[string]config.ModelSelectionDefaults{
-					"normal": {Effort: new("high")}, "complex": {Model: new("normal"), Effort: new("high")}, "very_complex": {Effort: new("medium")},
-				}, Stages: map[string]config.ModelSelectionStage{
-					rolePlan: {Model: new("complex"), Effort: new("low"), IssueComplexity: new(false)}, roleValidator: {Model: new("complex"), Effort: new("medium")},
-				}}, config.ModelSelection{})
+				cfg.Agents.ModelSelection = config.ResolveCloudModelSelection(config.ModelSelection{
+					Enabled: new(true),
+					Stages: map[string]config.ModelSelectionStage{
+						roleCode:      {Model: new("gpt-6.1-sol"), Effort: new("high")},
+						rolePlan:      {Model: new("gpt-6-astra"), Effort: new("low")},
+						roleValidator: {Model: new("gpt-6-astra"), Effort: new("medium")},
+					},
+				}, config.ModelSelection{})
 			}
 			cfg.Agent.Effort.Code = tt.projectEffort
 			issue := connector.Issue{Priority: new(1), State: "Rework"}
 			if tt.body != "" {
 				issue.Description = "```detent-agent\nschema: 1\n" + tt.body + "\n```"
-			}
-			if tt.label != "" {
-				issue.Labels = []string{tt.label}
 			}
 			backend := &catalogAgentBackend{models: selectionCatalog(), defaultModel: "gpt-6-astra"}
 			role := tt.role
@@ -149,22 +152,16 @@ func TestAutomaticModelSelection(t *testing.T) {
 
 func TestAutomaticModelSelectionFailures(t *testing.T) {
 	for _, tt := range []struct {
-		name, body, unavailable     string
-		wantErrorDetail             string
-		catalog                     []AgentModel
-		catalogErr                  error
-		fallbackReason              string
-		fallback, failure, rejected bool
-		clearFallbackOrder          bool
+		name, body        string
+		wantErrorDetail   string
+		catalog           []AgentModel
+		catalogErr        error
+		failure, rejected bool
 	}{
-		{name: "Astra unavailable", catalog: selectionCatalog()[1:2], fallback: true},
-		{name: "Astra retired", catalog: []AgentModel{selectionCatalog()[1], {ID: "gpt-6-astra", Upgrade: "replacement"}}, fallback: true},
-		{name: "neither available", failure: true},
-		{name: "catalog unavailable", catalogErr: errors.New("catalog transport details"), fallback: true, fallbackReason: "automatic model selection: model catalog unavailable: catalog transport details"},
-		{name: "catalog unavailable with fail configured", catalogErr: errors.New("catalog transport details"), unavailable: "fail", failure: true, wantErrorDetail: "catalog transport details"},
-		{name: "catalog unavailable with empty fallback order", catalogErr: errors.New("catalog transport details"), clearFallbackOrder: true, failure: true, wantErrorDetail: "catalog transport details"},
+		{name: "configured model unavailable", catalog: selectionCatalog()[2:3], failure: true},
+		{name: "configured model retired", catalog: []AgentModel{{ID: "gpt-5.6-sol", Upgrade: "replacement"}}, failure: true},
+		{name: "catalog unavailable", catalogErr: errors.New("catalog transport details"), failure: true, wantErrorDetail: "catalog transport details"},
 		{name: "catalog unavailable with explicit model", catalogErr: errors.New("catalog transport details"), body: "model: gpt-6-astra", failure: true, wantErrorDetail: "catalog transport details"},
-		{name: "fail configured", catalog: selectionCatalog()[1:2], unavailable: "fail", failure: true},
 		{name: "invalid explicit model", catalog: selectionCatalog(), body: "model: absent", rejected: true},
 		{name: "invalid explicit effort", catalog: selectionCatalog(), body: "effort: absent", rejected: true},
 		{name: "invalid role inherits global effort", catalog: selectionCatalog(), body: "effort: low\ncode:\n  effort: absent", rejected: true},
@@ -172,14 +169,8 @@ func TestAutomaticModelSelectionFailures(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := config.Default()
-			cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first")}
-			if tt.unavailable != "" {
-				cfg.Agents.ModelSelection.Unavailable = &tt.unavailable
-			}
-			if tt.clearFallbackOrder {
-				cfg.Agents.ModelSelection.FallbackOrder = &[]string{}
-			}
-			issue := connector.Issue{Labels: []string{"complexity:complex"}}
+			cfg.Agents.ModelSelection = defaultTestStageSelection()
+			issue := connector.Issue{}
 			if tt.body != "" {
 				issue.Description = "```detent-agent\nschema: 1\n" + tt.body + "\n```"
 			}
@@ -193,15 +184,6 @@ func TestAutomaticModelSelectionFailures(t *testing.T) {
 			})
 			if (got.Err != nil) != tt.failure || (len(got.Rejections) > 0) != tt.rejected {
 				t.Fatalf("selection = %+v", got)
-			}
-			if (got.Selection.FallbackReason != "") != tt.fallback {
-				t.Fatalf("fallback = %+v", got.Selection)
-			}
-			if tt.fallbackReason != "" && got.Selection.FallbackReason != tt.fallbackReason {
-				t.Fatalf("fallback reason = %q, want %q", got.Selection.FallbackReason, tt.fallbackReason)
-			}
-			if tt.fallback && (got.Model != "gpt-5.6-sol" || got.Selection.RequestedModel != "gpt-6-astra") {
-				t.Fatalf("fallback identity = %+v", got)
 			}
 			if tt.wantErrorDetail != "" && (got.Err == nil || !strings.Contains(got.Err.Error(), tt.wantErrorDetail)) {
 				t.Fatalf("selection error = %v, want containing %q", got.Err, tt.wantErrorDetail)
@@ -281,7 +263,10 @@ func TestConfiguredEffortCeiling(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			cfg := config.Default()
-			cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first"), NormalModel: new("gpt-6-astra"), Levels: map[string]config.ModelSelectionDefaults{"normal": {Effort: new("low")}}}
+			cfg.Agents.ModelSelection = config.ModelSelection{
+				Enabled: new(true),
+				Stages:  map[string]config.ModelSelectionStage{roleCode: {Model: new("gpt-6-astra"), Effort: new("low")}},
+			}
 			req := SelectionRequest{Issue: connector.Issue{Description: "```detent-agent\nschema: 1\neffort: " + test.effort + "\n```"}}
 			if test.resume {
 				identity := agentidentity.Configured("codex", "codex", "default", roleCode, "gpt-6-astra", "", "xhigh", "", time.Now())
@@ -307,14 +292,14 @@ func TestConfiguredEffortCeiling(t *testing.T) {
 func TestResumeCatalogFailureDoesNotCreateIssueRejection(t *testing.T) {
 	t.Parallel()
 	cfg := config.Default()
-	cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first")}
+	cfg.Agents.ModelSelection = defaultTestStageSelection()
 	identity := agentidentity.Configured("codex", "codex", "default", roleCode, "gpt-6-astra", "", "xhigh", "", time.Now())
 	req := SelectionRequest{
 		Issue:       connector.Issue{Description: "```detent-agent\nschema: 1\neffort: medium\n```"},
 		Resume:      true,
 		ResumeState: store.AgentResumeState{ProviderThreadID: "thread-1", RuntimeIdentity: identity},
 	}
-	diagnostic := errors.New("stderr: failed to initialize sqlite state runtime")
+	diagnostic := errors.New("stderr: failed to initialize state runtime")
 	got := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
 		SelectionRequest: req,
 		Role:             roleCode,
@@ -335,7 +320,7 @@ func TestUltracodeEffortCeiling(t *testing.T) {
 	t.Parallel()
 	for _, resume := range []bool{false, true} {
 		cfg := config.Default()
-		cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first")}
+		cfg.Agents.ModelSelection = defaultTestStageSelection()
 		cfg.Agent.Effort.Code = "ultracode"
 		req := SelectionRequest{}
 		if resume {
@@ -374,19 +359,14 @@ func TestEffortCeilingPolicyBoundaries(t *testing.T) {
 		want            string
 		wantError       bool
 	}{
-		{name: "policy permits xhigh", mutate: func(p *config.ModelSelection) {
-			p.Levels = map[string]config.ModelSelectionDefaults{"normal": {Effort: new("xhigh")}}
-		}, body: "effort: xhigh", want: "xhigh"},
 		{name: "stage permits xhigh", mutate: func(p *config.ModelSelection) {
-			p.Stages = map[string]config.ModelSelectionStage{"merge": {Effort: new("xhigh")}}
+			p.Stages["merge"] = config.ModelSelectionStage{Model: new("gpt-5.6-sol"), Effort: new("xhigh")}
 		}, role: "merge", body: "effort: xhigh", want: "xhigh"},
 		{name: "other stage does not raise ceiling", mutate: func(p *config.ModelSelection) {
-			p.Stages = map[string]config.ModelSelectionStage{"merge": {Effort: new("xhigh")}}
+			p.Stages["merge"] = config.ModelSelectionStage{Model: new("gpt-5.6-sol"), Effort: new("xhigh")}
 		}, body: "effort: xhigh", want: "medium"},
 		{name: "disabled", mutate: func(p *config.ModelSelection) { p.Enabled = new(false) }, body: "model: gpt-6-astra\neffort: max", want: "max"},
 		{name: "disabled catalog unavailable", mutate: func(p *config.ModelSelection) { p.Enabled = new(false) }, body: "model: gpt-6-astra", catalogErr: errors.New("initialize failed without automatic selection"), wantDetail: "initialize failed without automatic selection", wantError: true, wantNoRejection: true},
-		{name: "excluded backend", kind: config.AgentBackendClaudeCode, body: "model: gpt-6-astra\neffort: xhigh", want: "xhigh"},
-		{name: "fallback stays bounded", catalog: selectionCatalog()[1:2], body: "effort: xhigh", want: "medium"},
 		{name: "resume no issue override", resume: true, want: "medium"},
 		{name: "resume role override", resume: true, body: "code:\n  effort: low", want: "low"},
 		{name: "resume unknown effort falls back", resume: true, body: "effort: unknown", want: "medium"},
@@ -396,7 +376,7 @@ func TestEffortCeilingPolicyBoundaries(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			cfg := config.Default()
-			cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first")}
+			cfg.Agents.ModelSelection = defaultTestStageSelection()
 			if test.mutate != nil {
 				test.mutate(&cfg.Agents.ModelSelection)
 			}
@@ -452,11 +432,11 @@ func testIssueConfigurationErrorClassification(t *testing.T) {
 	}{
 		{name: "invalid issue effort", effort: "normal"},
 		{name: "corrected effort", effort: "low"},
-		{name: "catalog unavailable falls back", effort: "low", catalogError: errors.New("catalog unavailable")},
+		{name: "catalog unavailable fails", effort: "low", catalogError: errors.New("catalog unavailable"), wantError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.Default()
-			cfg.Agents.ModelSelection.Preset = new("sol_first")
+			cfg.Agents.ModelSelection = defaultTestStageSelection()
 			backend := &catalogAgentBackend{models: selectionCatalog(), err: tc.catalogError}
 			issue := connector.Issue{Description: "```detent-agent\nschema: 1\neffort: " + tc.effort + "\n```"}
 			selection := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
@@ -478,30 +458,16 @@ func testIssueConfigurationErrorClassification(t *testing.T) {
 func testResumeEffortClampProvenance(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct{ name, body, want, clamped string }{
-		{name: "unchanged custom effort rule", body: "effort: xhigh", want: "high"},
+		{name: "clamped above stage ceiling", body: "effort: xhigh", want: "medium", clamped: "xhigh"},
 		{name: "lower request clears provenance", body: "effort: low", want: "low"},
-		{name: "new clamp replaces provenance", body: "effort: medium", want: "low", clamped: "medium"},
-		{name: "role request keeps custom rule", body: "code:\n  effort: xhigh", want: "high"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			cfg := config.Default()
-			cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first"), NormalModel: new("gpt-6-astra"), Levels: map[string]config.ModelSelectionDefaults{"normal": {Effort: new("low")}, "very_complex": {Effort: new("high")}}, Rules: &[]config.ModelSelectionRule{{Name: "custom_effort", Level: "very_complex", Efforts: []string{"xhigh"}}}}
+			cfg.Agents.ModelSelection = defaultTestStageSelection()
 			backend := &catalogAgentBackend{models: selectionCatalog()}
-			issue := connector.Issue{Description: "```detent-agent\nschema: 1\neffort: xhigh\n```"}
-			fresh := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
-				SelectionRequest: SelectionRequest{Issue: issue},
-				Role:             roleCode,
-				Config:           cfg,
-				BackendConfig:    config.AgentBackend{Kind: config.AgentBackendCodex},
-				Backend:          backend,
-			})
-			if fresh.Err != nil || fresh.Effort != "high" || fresh.Selection.EffortClampedFrom != "xhigh" {
-				t.Fatalf("fresh selection = %+v", fresh)
-			}
-			identity := agentidentity.Configured("codex", "codex", "default", roleCode, fresh.Model, "", fresh.Effort, "", time.Now())
-			identity.Selection = fresh.Selection
-			issue.Description = "```detent-agent\nschema: 1\n" + tt.body + "\n```"
+			identity := agentidentity.Configured("codex", "codex", "default", roleCode, "gpt-5.6-sol", "", "xhigh", "", time.Now())
+			issue := connector.Issue{Description: "```detent-agent\nschema: 1\n" + tt.body + "\n```"}
 			req := SelectionRequest{Issue: issue, Resume: true, ResumeState: store.AgentResumeState{ProviderThreadID: "thread-1", RuntimeIdentity: identity}}
 			got := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
 				SelectionRequest: req,
@@ -529,7 +495,10 @@ func testUnknownOverrideFallsBack(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := config.Default()
-			cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first"), NormalModel: new("gpt-6-astra"), Levels: map[string]config.ModelSelectionDefaults{"normal": {Effort: new("low")}}}
+			cfg.Agents.ModelSelection = config.ModelSelection{
+				Enabled: new(true),
+				Stages:  map[string]config.ModelSelectionStage{roleCode: {Model: new("gpt-6-astra"), Effort: new("low")}},
+			}
 			backend := &catalogAgentBackend{models: selectionCatalog()}
 			issue := connector.Issue{Description: "```detent-agent\nschema: 1\n" + tt.body + "\n```"}
 			got := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
@@ -555,7 +524,7 @@ func testInvalidOverrideSchemaRemainsTerminal(t *testing.T) {
 		for _, resume := range []bool{false, true} {
 			t.Run(body+strconv.FormatBool(resume), func(t *testing.T) {
 				cfg := config.Default()
-				cfg.Agents.ModelSelection.Preset = new("sol_first")
+				cfg.Agents.ModelSelection = defaultTestStageSelection()
 				req := SelectionRequest{Issue: connector.Issue{Description: "```detent-agent\n" + body + "\n```"}}
 				if resume {
 					req.Resume = true
@@ -581,7 +550,7 @@ func testInvalidOverrideSchemaRemainsTerminal(t *testing.T) {
 func testStageBackendRoutingAndNonCatalogBackend(t *testing.T) {
 	t.Parallel()
 	orgPolicy := config.ModelSelection{
-		Preset: new("sol_first"),
+		Enabled: new(true),
 		Stages: map[string]config.ModelSelectionStage{
 			roleReview: {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon")},
 		},
@@ -640,6 +609,85 @@ func testStageBackendRoutingAndNonCatalogBackend(t *testing.T) {
 	})
 	if agentSel.Err != nil || agentSel.Model != "gemini-4-neon-high" {
 		t.Fatalf("ResolveAgentSelection(review, antigravity) = %+v", agentSel)
+	}
+
+	// Exact configured backend ID from a recovered legacy policy routes to that backend.
+	recoveredID, err := config.UnmarshalStoredModelSelection([]byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"}},"stages":{"review":{"backend":"agy-review","model":"gemini-4-neon-medium"}}}`))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection() error = %v", err)
+	}
+	if problems := recoveredID.ValidateWithBackends(cfg.Agents.Backends); len(problems) > 0 {
+		t.Fatalf("ValidateWithBackends() = %v, want valid configured backend ID", problems)
+	}
+	set.ModelSelection = recoveredID
+	sel, backend, backendCfg, err = SelectBackendForRole(set, connector.Issue{}, selector.Context{}, roleReview)
+	if err != nil {
+		t.Fatalf("SelectBackendForRole(review, exact id) error = %v", err)
+	}
+	if sel.BackendID != "agy-review" || backend != agyBackend || backendCfg.Kind != config.AgentBackendAntigravity || sel.Model != "gemini-4-neon-medium" {
+		t.Fatalf("review exact-id selection = %+v backendCfg=%+v", sel, backendCfg)
+	}
+
+	// Legacy Codex-only policy applies to Codex routes, leaves unpinned Claude Code routes alone, and honors pinned stage backends.
+	legacyCodexOnly, err := config.UnmarshalStoredModelSelection([]byte(`{"enabled":true,"normal_model":"gpt-6.1-sol","backend_kinds":["codex"],"default_level":"normal","levels":{"normal":{"model":"normal","effort":"high"}},"stages":{"code":{"issue_complexity":true},"review":{"backend":"claude_code","model":"claude-fable-5-2"}}}`))
+	if err != nil {
+		t.Fatalf("UnmarshalStoredModelSelection(legacyCodexOnly) error = %v", err)
+	}
+	legacyCfg := config.Default()
+	legacyCfg.Agents.ModelSelection = legacyCodexOnly
+	codexSel := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+		Role:          roleCode,
+		Config:        legacyCfg,
+		BackendConfig: config.AgentBackend{ID: "codex-main", Kind: config.AgentBackendCodex},
+		Backend:       codexBackend,
+	})
+	if codexSel.Err != nil || codexSel.Model != "gpt-6.1-sol" || codexSel.Effort != "high" {
+		t.Fatalf("legacy Codex-only Code on Codex = %+v, want gpt-6.1-sol/high", codexSel)
+	}
+	claudeSel := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+		Role:          roleCode,
+		Config:        legacyCfg,
+		BackendConfig: config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode},
+		Backend:       &nonCatalogAgentBackend{},
+	})
+	if claudeSel.Err != nil || claudeSel.Model != "" || claudeSel.Effort != "" {
+		t.Fatalf("legacy Codex-only Code on Claude Code = %+v, want empty model and effort", claudeSel)
+	}
+	claudeReviewSel := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+		Role:          roleReview,
+		Config:        legacyCfg,
+		BackendConfig: config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode},
+		Backend:       &nonCatalogAgentBackend{},
+	})
+	if claudeReviewSel.Err != nil || claudeReviewSel.Model != "claude-fable-5-2" {
+		t.Fatalf("legacy Codex-only pinned Review on Claude Code = %+v, want claude-fable-5-2", claudeReviewSel)
+	}
+
+	// Flat v2 stage with explicit codex backend applies to Codex and does not apply to Claude Code.
+	pinnedCodexCfg := config.Default()
+	pinnedCodexCfg.Agents.ModelSelection = config.ModelSelection{
+		Enabled: new(true),
+		Stages: map[string]config.ModelSelectionStage{
+			roleCode: {Backend: new(config.AgentBackendCodex), Model: new("gpt-6.1-sol"), Effort: new("high")},
+		},
+	}
+	pinnedCodexOnCodex := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+		Role:          roleCode,
+		Config:        pinnedCodexCfg,
+		BackendConfig: config.AgentBackend{ID: "codex-main", Kind: config.AgentBackendCodex},
+		Backend:       codexBackend,
+	})
+	if pinnedCodexOnCodex.Err != nil || pinnedCodexOnCodex.Model != "gpt-6.1-sol" || pinnedCodexOnCodex.Effort != "high" {
+		t.Fatalf("pinned codex stage on Codex = %+v, want gpt-6.1-sol/high", pinnedCodexOnCodex)
+	}
+	pinnedCodexOnClaude := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+		Role:          roleCode,
+		Config:        pinnedCodexCfg,
+		BackendConfig: config.AgentBackend{ID: "claude-main", Kind: config.AgentBackendClaudeCode},
+		Backend:       &nonCatalogAgentBackend{},
+	})
+	if pinnedCodexOnClaude.Err != nil || pinnedCodexOnClaude.Model != "" || pinnedCodexOnClaude.Effort != "" {
+		t.Fatalf("pinned codex stage on Claude Code = %+v, want empty model and effort", pinnedCodexOnClaude)
 	}
 }
 

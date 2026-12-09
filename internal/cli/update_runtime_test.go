@@ -614,7 +614,7 @@ func TestRuntimeUpdateScheduleAndDrain(t *testing.T) {
 	t.Run("exec failure preserves claiming", testUpdateRestartExecFailurePreservesClaiming)
 	t.Run("wait for idle honors ceiling", testWaitForRuntimeUpdateIdleHonorsCeiling)
 	t.Run("races manual drain without overwriting owner", testRequestUpdateRestartRacesManualDrainWithoutOverwritingOwner)
-	t.Run("drain ceiling includes selected session levels", testDrainCeilingIncludesSelectedSessionLevels)
+	t.Run("drain ceiling includes configured session duration", testDrainCeilingIncludesConfiguredSessionDuration)
 }
 
 func testHubRuntimeUpdateSchedule(t *testing.T) {
@@ -1009,14 +1009,14 @@ func testRequestUpdateRestartRacesManualDrainWithoutOverwritingOwner(t *testing.
 	}
 }
 
-func testDrainCeilingIncludesSelectedSessionLevels(t *testing.T) {
+func testDrainCeilingIncludesConfiguredSessionDuration(t *testing.T) {
 	t.Parallel()
 	for _, hours := range []int{12, 24} {
 		t.Run((time.Duration(hours) * time.Hour).String(), func(t *testing.T) {
 			cfg := workflowconfig.Default()
 			cfg.Tracker.Kind = workflowconfig.TrackerHubNative
 			duration := hours * 60 * 60 * 1000
-			cfg.Agents.ModelSelection.Levels = map[string]workflowconfig.ModelSelectionDefaults{"high": {MaxSessionDurationMS: &duration}}
+			cfg.Agent.MaxSessionDurationMS = duration
 			tracked := newShutdownRuntimeProjectWithConfig(t, "fixture", cfg, orchestrator.FakeRunner{})
 			registry := project.NewRegistry()
 			if err := registry.Set(tracked); err != nil {

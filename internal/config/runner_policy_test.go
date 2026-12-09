@@ -68,7 +68,9 @@ func TestRunnerPolicyCanonicalInputs(t *testing.T) {
 			w.Config.Agent.RateWindowPacing = RateWindowPacing{Mode: RateWindowPacingFloor, FloorPercent: 35}.Normalized()
 		}, true},
 		{"host pacing freshness", func(w *Workflow) { w.Config.Agent.RateWindowPacing.StaleAfterSeconds = 600 }, true},
-		{"model selection", func(w *Workflow) { w.Config.Agents.ModelSelection.NormalModel = new("gpt-6-sol") }, true},
+		{"model selection", func(w *Workflow) {
+			w.Config.Agents.ModelSelection.Stages = map[string]ModelSelectionStage{"code": {Model: new("gpt-6-sol")}}
+		}, true},
 		{"empty extra domains", func(w *Workflow) { w.Config.Worker.ExtraNetworkDomains = []string{} }, true},
 		{"project domain grant", func(w *Workflow) {
 			w.Config.Worker.ExtraNetworkDomains = []string{"fonts.googleapis.com", "fonts.gstatic.com"}

@@ -387,12 +387,13 @@ func testProviderSchedulerEndToEnd(t *testing.T, unavailable string) {
 		{Name: "unsupported-backend", Backend: "antigravity", Model: "gemini-4-neon-medium", Selector: selector.Selector{Labels: selector.Labels{Include: []string{"unsupported-backend"}}}},
 		{Name: "default", Backend: "codex", Default: true},
 	}
-	cfg.Agents.ModelSelection.Preset = new("sol_first")
-	modelUnavailable := "fallback"
-	if unavailable == "fail" {
-		modelUnavailable = "fail"
+	cfg.Agents.ModelSelection = config.ModelSelection{
+		Enabled: new(true),
+		Stages: map[string]config.ModelSelectionStage{
+			runner.RoleCode:   {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+			runner.RoleRework: {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+		},
 	}
-	cfg.Agents.ModelSelection.Unavailable = &modelUnavailable
 	localRunner, err := runner.NewRunner(runner.Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: cfg}, Workspace: &providerPreviewWorkspace{}, AgentBackend: backend, AgentBackends: map[string]runner.AgentBackend{"codex": backend, "antigravity": backend}})
 	if err != nil {
 		t.Fatal(err)

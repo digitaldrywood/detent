@@ -101,14 +101,6 @@ func (r *Runner) DispatchCapacity(_ context.Context, req RunRequest) (providerca
 				}
 			}
 			model = requested.Model
-			if hasCatalog && models != nil && !slices.Contains(models, model) && baseModel == "" && explicitModel == "" && policy.Unavailable != nil && *policy.Unavailable == "fallback" && policy.FallbackOrder != nil {
-				for _, candidate := range *policy.FallbackOrder {
-					if fallback := policy.Model(candidate); slices.Contains(models, fallback) {
-						model = fallback
-						break
-					}
-				}
-			}
 		} else if overrideErr == nil && explicitModel != "" && (models == nil || slices.Contains(models, explicitModel)) {
 			if hasCatalog {
 				model = explicitModel
