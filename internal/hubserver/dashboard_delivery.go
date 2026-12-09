@@ -427,23 +427,18 @@ func (s *Service) serveDashboardEvents(c echo.Context, scope hubscope.NativeScop
 	sub := &dashboardSubscription{request: c.Request().Clone(c.Request().Context()), claims: c.Get(hostedSharedClaimsKey), scope: scope, params: c.QueryParams(), workspace: workspace, item: item, board: board, initial: initial, sequence: sequence}
 	sub.params.Del("board")
 	sub.params.Del("since")
-	var setAbort func()
-	sub.abort = func() {
-		if setAbort != nil {
-			setAbort()
-		}
-	}
+	setDeadline := boardops.NewSSEDeadline(c, s.config.Logger)
+	sub.abort = func() { setDeadline(time.Now()) }
 	if !d.add(sub) {
 		return c.NoContent(http.StatusTooManyRequests)
 	}
 	return boardops.ServeSSE(c, boardops.SSEStream[dashboardFrame]{
-		Logger:   s.config.Logger,
-		Frames:   sub.frames,
-		Decode:   func(f dashboardFrame) (int64, string, string, bool) { return f.sequence, f.event, f.data, f.terminal },
-		Done:     sub.done,
-		Closed:   sub.closed.Load,
-		Remove:   func() { d.remove(sub) },
-		SetAbort: func(fn func()) { setAbort = fn },
+		Frames:      sub.frames,
+		Decode:      func(f dashboardFrame) (int64, string, string, bool) { return f.sequence, f.event, f.data, f.terminal },
+		Done:        sub.done,
+		Closed:      sub.closed.Load,
+		Remove:      func() { d.remove(sub) },
+		SetDeadline: setDeadline,
 		NewTimer: func(dur time.Duration) (<-chan time.Time, func(time.Duration), func()) {
 			t := d.config.NewTimer(dur)
 			return t.C, t.Reset, t.Stop
