@@ -932,6 +932,9 @@ func TestOpenRegularServiceLogActiveMarkerOwnership(t *testing.T) {
 		_ = f.Close()
 		t.Fatal("OpenRegularServiceLog() succeeded with symlinked active marker, want error")
 	}
+	if _, err := os.Lstat(logPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("logPath after refused symlink-marker create = %v, want os.ErrNotExist", err)
+	}
 	data, err := os.ReadFile(foreignTarget)
 	if err != nil || string(data) != "untouched" {
 		t.Fatalf("foreign target = %q, %v; want untouched", data, err)
@@ -1013,9 +1016,72 @@ func TestOpenRegularServiceLogActiveMarkerOwnership(t *testing.T) {
 		_ = f.Close()
 		t.Fatal("OpenRegularServiceLog(recreate in replaced-dir) succeeded with another installation's marker, want error")
 	}
+	if _, err := os.Lstat(logA); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("logA after refused foreign-marker recreate = %v, want os.ErrNotExist", err)
+	}
 	gotBMarker, exists, valid, err = ReadActiveLogMarkerInRoot(replacedRoot, "service.err.log")
 	if err != nil || !exists || !valid || gotBMarker != wantBMarker {
 		t.Fatalf("replaced-dir marker after refused recreate = (%+v, %v, %v, %v); want %+v", gotBMarker, exists, valid, err, wantBMarker)
+	}
+
+	raceDir := filepath.Join(t.TempDir(), "race-logs")
+	raceLog := filepath.Join(raceDir, "service.err.log")
+	raceMarker := filepath.Join(raceDir, ActiveLogMarkerName("service.err.log"))
+	foreignMarkerContent := "active " + installIDB + " foreign-file-id\n"
+	if f, err := openRegularServiceLogWithHooks(raceLog, nil, func() {
+		if writeErr := os.WriteFile(raceMarker, []byte(foreignMarkerContent), 0o600); writeErr != nil {
+			t.Errorf("write concurrent foreign marker: %v", writeErr)
+		}
+	}); err == nil {
+		_ = f.Close()
+		t.Fatal("openRegularServiceLogWithHooks(concurrent foreign marker) succeeded, want error")
+	}
+	if _, err := os.Lstat(raceLog); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("raceLog after concurrent foreign-marker refusal = %v, want os.ErrNotExist", err)
+	}
+	raceMarkerData, err := os.ReadFile(raceMarker)
+	if err != nil || string(raceMarkerData) != foreignMarkerContent {
+		t.Fatalf("raceMarker after concurrent refusal = %q, %v; want %q", raceMarkerData, err, foreignMarkerContent)
+	}
+
+	legacyDir := filepath.Join(t.TempDir(), "legacy-logs")
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyLog := filepath.Join(legacyDir, "service.err.log")
+	if err := os.WriteFile(legacyLog, []byte("legacy-content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyFile, err := OpenRegularServiceLog(legacyLog)
+	if err != nil {
+		t.Fatalf("OpenRegularServiceLog(legacy) error = %v", err)
+	}
+	legacyInfo, err := legacyFile.Stat()
+	if err != nil {
+		_ = legacyFile.Close()
+		t.Fatal(err)
+	}
+	legacyFileID, ok := FileIdentity(legacyFile, legacyInfo)
+	if !ok || legacyFileID == "" {
+		_ = legacyFile.Close()
+		t.Fatal("FileIdentity(legacy) returned empty")
+	}
+	if err := legacyFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	legacyInstallID, err := ActiveLogInstallIdentity(legacyDir, "service.err.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyRoot, err := os.OpenRoot(legacyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacyRoot.Close()
+	gotLegacyMarker, exists, valid, err := ReadActiveLogMarkerInRoot(legacyRoot, "service.err.log")
+	wantLegacyMarker := ActiveLogMarker{InstallID: legacyInstallID, FileID: legacyFileID, LegacyPending: true}
+	if err != nil || !exists || !valid || gotLegacyMarker != wantLegacyMarker {
+		t.Fatalf("legacy marker = (%+v, %v, %v, %v); want %+v", gotLegacyMarker, exists, valid, err, wantLegacyMarker)
 	}
 }
 

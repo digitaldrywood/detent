@@ -111,6 +111,20 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 	if before != nil && !SingleLinkInRoot(root, base, before) {
 		return nil, fmt.Errorf("create service log: %s has multiple links", base)
 	}
+	installID, idErr := ActiveLogInstallIdentity(dir, base)
+	if idErr != nil {
+		return nil, fmt.Errorf("resolve service log installation identity: %w", idErr)
+	}
+	if recorded, exists, valid, readErr := ReadActiveLogMarkerInRoot(root, base); readErr != nil {
+		return nil, fmt.Errorf("verify service log identity: %w", readErr)
+	} else if exists {
+		if !valid {
+			return nil, fmt.Errorf("verify service log identity: active log marker %s is not a valid marker", ActiveLogMarkerName(base))
+		}
+		if recorded.InstallID != installID {
+			return nil, fmt.Errorf("verify service log identity: active log marker %s belongs to another installation", ActiveLogMarkerName(base))
+		}
+	}
 	if beforeOpenFile != nil {
 		beforeOpenFile()
 	}
@@ -118,7 +132,8 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 		return nil, fmt.Errorf("create service log directory: %s changed during open", filepath.Base(dir))
 	}
 	var file *os.File
-	if before == nil {
+	created := before == nil
+	if created {
 		file, err = root.OpenFile(base, os.O_WRONLY|os.O_CREATE|os.O_EXCL|os.O_APPEND, 0o600)
 		if err != nil {
 			return nil, fmt.Errorf("create service log: %w", err)
@@ -130,50 +145,55 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 		}
 	}
 	opened, statErr := file.Stat()
+	fail := func(err error) error {
+		ret := errors.Join(err, file.Close())
+		if created && statErr == nil && opened != nil && sameOwnedRegularFileInRoot(dir, dirBefore, root, base, opened) {
+			if removeErr := root.Remove(base); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				ret = errors.Join(ret, removeErr)
+			}
+		}
+		return ret
+	}
 	singleLink := statErr == nil && SingleLinkFile(file, opened)
 	after, lstatErr := root.Lstat(base)
 	dirAfter, dirLstatErr := os.Lstat(dir)
 	if err := errors.Join(statErr, lstatErr, dirLstatErr); err != nil {
-		return nil, errors.Join(fmt.Errorf("verify service log: %w", err), file.Close())
+		return nil, fail(fmt.Errorf("verify service log: %w", err))
 	}
 	if !dirAfter.IsDir() || !os.SameFile(dirBefore, dirAfter) {
-		return nil, errors.Join(fmt.Errorf("create service log directory: %s changed during open", filepath.Base(dir)), file.Close())
+		return nil, fail(fmt.Errorf("create service log directory: %s changed during open", filepath.Base(dir)))
 	}
 	if !opened.Mode().IsRegular() || !after.Mode().IsRegular() || !os.SameFile(opened, after) || (before != nil && !os.SameFile(before, opened)) {
-		return nil, errors.Join(fmt.Errorf("create service log: %s changed during open", base), file.Close())
+		return nil, fail(fmt.Errorf("create service log: %s changed during open", base))
 	}
 	if !singleLink || !SingleLinkFileInfo(after) {
-		return nil, errors.Join(fmt.Errorf("create service log: %s has multiple links", base), file.Close())
+		return nil, fail(fmt.Errorf("create service log: %s has multiple links", base))
 	}
 	if fileID, ok := FileIdentity(file, opened); ok && fileID != "" {
-		installID, idErr := ActiveLogInstallIdentity(dir, base)
-		if idErr != nil {
-			return nil, errors.Join(fmt.Errorf("resolve service log installation identity: %w", idErr), file.Close())
-		}
-		written, markerErr := WriteActiveLogMarkerInRoot(dir, dirBefore, root, base, installID, fileID, opened, before == nil)
+		written, markerErr := WriteActiveLogMarkerInRoot(dir, dirBefore, root, base, installID, fileID, opened, created, !created)
 		if markerErr != nil {
-			return nil, errors.Join(fmt.Errorf("record service log identity: %w", markerErr), file.Close())
+			return nil, fail(fmt.Errorf("record service log identity: %w", markerErr))
 		}
-		if before == nil {
+		if created {
 			if !written {
-				return nil, errors.Join(fmt.Errorf("record service log identity: %s changed during open", base), file.Close())
+				return nil, fail(fmt.Errorf("record service log identity: %s changed during open", base))
 			}
 		} else if !written {
 			recorded, exists, valid, readErr := ReadActiveLogMarkerInRoot(root, base)
 			if readErr != nil {
-				return nil, errors.Join(fmt.Errorf("verify service log identity: %w", readErr), file.Close())
+				return nil, fail(fmt.Errorf("verify service log identity: %w", readErr))
 			}
 			if !exists {
-				return nil, errors.Join(fmt.Errorf("verify service log identity: %s changed during open", base), file.Close())
+				return nil, fail(fmt.Errorf("verify service log identity: %s changed during open", base))
 			}
 			if !valid {
-				return nil, errors.Join(fmt.Errorf("verify service log identity: active log marker %s is not a valid marker", ActiveLogMarkerName(base)), file.Close())
+				return nil, fail(fmt.Errorf("verify service log identity: active log marker %s is not a valid marker", ActiveLogMarkerName(base)))
 			}
 			if recorded.InstallID != installID || recorded.FileID != fileID {
-				return nil, errors.Join(fmt.Errorf("verify service log identity: %s does not match active log identity", base), file.Close())
+				return nil, fail(fmt.Errorf("verify service log identity: %s does not match active log identity", base))
 			}
 			if !sameOwnedRegularFileInRoot(dir, dirBefore, root, base, opened) {
-				return nil, errors.Join(fmt.Errorf("verify service log identity: %s changed during open", base), file.Close())
+				return nil, fail(fmt.Errorf("verify service log identity: %s changed during open", base))
 			}
 		}
 	}
@@ -181,8 +201,9 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 }
 
 type ActiveLogMarker struct {
-	InstallID string
-	FileID    string
+	InstallID     string
+	FileID        string
+	LegacyPending bool
 }
 
 func ActiveLogInstallIdentity(dir, base string) (string, error) {
@@ -207,12 +228,23 @@ func ActiveLogMarkerName(base string) string {
 
 func parseActiveLogMarker(raw []byte) (ActiveLogMarker, bool) {
 	fields := strings.Fields(string(raw))
-	if len(fields) != 3 || fields[0] != "active" || fields[1] == "" || fields[2] == "" {
+	if len(fields) != 3 && len(fields) != 4 {
 		return ActiveLogMarker{}, false
 	}
+	if fields[0] != "active" || fields[1] == "" || fields[2] == "" {
+		return ActiveLogMarker{}, false
+	}
+	legacyPending := false
+	if len(fields) == 4 {
+		if fields[3] != "legacy" {
+			return ActiveLogMarker{}, false
+		}
+		legacyPending = true
+	}
 	return ActiveLogMarker{
-		InstallID: fields[1],
-		FileID:    fields[2],
+		InstallID:     fields[1],
+		FileID:        fields[2],
+		LegacyPending: legacyPending,
 	}, true
 }
 
@@ -262,7 +294,7 @@ func ReadActiveLogMarkerInRoot(dirRoot *os.Root, base string) (marker ActiveLogM
 	return parsed, true, true, nil
 }
 
-func WriteActiveLogMarkerInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base, installID, fileID string, logInfo os.FileInfo, replace bool) (written bool, retErr error) {
+func WriteActiveLogMarkerInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base, installID, fileID string, logInfo os.FileInfo, replace, legacyPending bool) (written bool, retErr error) {
 	markerName := ActiveLogMarkerName(base)
 	if installID == "" || fileID == "" || logInfo == nil || !validRootEntryName(base) || !validRootEntryName(markerName) {
 		return false, nil
@@ -316,7 +348,11 @@ func WriteActiveLogMarkerInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Roo
 			}
 		}
 	}()
-	_, writeErr := io.WriteString(tmpFile, fmt.Sprintf("active %s %s\n", installID, fileID))
+	content := fmt.Sprintf("active %s %s\n", installID, fileID)
+	if legacyPending {
+		content = fmt.Sprintf("active %s %s legacy\n", installID, fileID)
+	}
+	_, writeErr := io.WriteString(tmpFile, content)
 	closeErr := tmpFile.Close()
 	if err := errors.Join(writeErr, closeErr); err != nil {
 		return false, err

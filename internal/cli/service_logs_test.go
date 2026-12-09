@@ -1180,7 +1180,12 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			defer stdout2.Close()
 			stderr2 := openServiceLogFixture(t, errPath)
 			defer stderr2.Close()
-			if err := os.WriteFile(rotatedLogPath(errPath, 4), []byte("restart-gap-excess"), 0o600); err != nil {
+			foreignExcessPath := rotatedLogPath(errPath, 4)
+			if err := os.WriteFile(foreignExcessPath, []byte("restart-gap-excess"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			foreignExcessInfo, err := os.Lstat(foreignExcessPath)
+			if err != nil {
 				t.Fatal(err)
 			}
 			if _, err := stderr2.WriteString(strings.Repeat("r", 64) + "RESTART-TAIL-016"); err != nil {
@@ -1205,9 +1210,11 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if _, err := os.Stat(rotatedLogPath(errPath, 3)); !os.IsNotExist(err) {
 				t.Fatalf("unexpected third backup after restart: %v", err)
 			}
-			if _, err := os.Stat(rotatedLogPath(errPath, 4)); !os.IsNotExist(err) {
-				t.Fatalf("gapped excess backup %s.4 still exists after restart: %v", filepath.Base(errPath), err)
+			afterForeignInfo, err := os.Lstat(foreignExcessPath)
+			if err != nil || !os.SameFile(foreignExcessInfo, afterForeignInfo) {
+				t.Fatalf("unmarked foreign excess backup %s identity changed after restart: err=%v", filepath.Base(foreignExcessPath), err)
 			}
+			assertServiceLogText(t, foreignExcessPath, "restart-gap-excess")
 			assertServiceLogSymlink(t, rotatedLogPath(errPath, 5), foreignPath)
 
 			// Verify subsequent appends continue cleanly on active descriptors.
@@ -1289,6 +1296,11 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if err != nil || len(d2Restart) != loweredMaxSize || string(d2Restart) != "MAINT-ERR-TAIL16" {
 				t.Fatalf("after restart trimmed err.2 = %q (len %d), %v; want len %d == MAINT-ERR-TAIL16", string(d2Restart), len(d2Restart), err, loweredMaxSize)
 			}
+			afterTrimForeignInfo, err := os.Lstat(foreignExcessPath)
+			if err != nil || !os.SameFile(foreignExcessInfo, afterTrimForeignInfo) {
+				t.Fatalf("unmarked foreign excess backup %s identity changed after lowered-budget restart: err=%v", filepath.Base(foreignExcessPath), err)
+			}
+			assertServiceLogText(t, foreignExcessPath, "restart-gap-excess")
 			assertServiceLogText(t, errPath, "after-restart")
 			if _, err := stderr3.WriteString("-ok"); err != nil {
 				t.Fatal(err)
@@ -2803,14 +2815,38 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 
 	t.Run("sparse directory with large backup limit", func(t *testing.T) {
 		t.Parallel()
+		const largeMaxBackups = 100000
+		rotation := logRotation{MaxSizeBytes: 16, MaxBackups: largeMaxBackups}
+
+		idleRoot := t.TempDir()
+		_, idleErrPath := service.LogPaths(service.Config{ConfigPath: filepath.Join(idleRoot, "global.yaml")})
+		idleStream := openServiceLogFixture(t, idleErrPath)
+		defer idleStream.Close()
+		idleProbes := 0
+		idleLog := serviceLog{
+			path:   idleErrPath,
+			stream: idleStream,
+			onBackupProbe: func(string) {
+				idleProbes++
+			},
+		}
+		defer func() {
+			if err := idleLog.close(); err != nil {
+				t.Fatalf("close idle serviceLog: %v", err)
+			}
+		}()
+		if err := idleLog.retain(rotation); err != nil {
+			t.Fatalf("idle retain() with no backups error = %v", err)
+		}
+		if idleProbes != 0 {
+			t.Fatalf("idle retain() probed %d backup slots with no backups, want 0", idleProbes)
+		}
+
 		root := t.TempDir()
 		configPath := filepath.Join(root, "global.yaml")
 		_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
 		stream := openServiceLogFixture(t, errPath)
 		defer stream.Close()
-
-		const largeMaxBackups = 100000
-		rotation := logRotation{MaxSizeBytes: 16, MaxBackups: largeMaxBackups}
 
 		probes := 0
 		log := serviceLog{
@@ -2825,13 +2861,6 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 				t.Fatalf("close serviceLog: %v", err)
 			}
 		}()
-
-		if err := log.retain(rotation); err != nil {
-			t.Fatalf("idle retain() with no backups error = %v", err)
-		}
-		if probes != 0 {
-			t.Fatalf("idle retain() probed %d backup slots with no backups, want 0", probes)
-		}
 
 		oversized := strings.Repeat("z", 48) + "SPARSE-TAIL-0016"
 		if err := os.WriteFile(rotatedLogPath(errPath, 1), []byte(oversized), 0o600); err != nil {

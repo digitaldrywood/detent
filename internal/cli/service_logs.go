@@ -227,7 +227,7 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 	if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
 		return log.close()
 	}
-	installID, ownedActive, err := ensureActiveLogIdentityInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo)
+	installID, ownedActive, allowLegacy, err := ensureActiveLogIdentityInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo)
 	if err != nil {
 		return errors.Join(err, log.close())
 	}
@@ -246,7 +246,12 @@ func (log *serviceLog) retainWithCopy(rotation logRotation, copySnapshot func(io
 		return errors.Join(pruneErr, log.close())
 	}
 	if needRotate {
-		owned, shiftedMin, shiftedMax, removedMax, err := log.rotateActiveInRoot(dir, dirInfo, dirRoot, base, installID, streamInfo, rotation, copySnapshot)
+		if allowLegacy {
+			if recorded, exists, valid, err := service.ReadActiveLogMarkerInRoot(dirRoot, base); err == nil && exists && valid {
+				allowLegacy = recorded.LegacyPending
+			}
+		}
+		owned, shiftedMin, shiftedMax, removedMax, err := log.rotateActiveInRoot(dir, dirInfo, dirRoot, base, installID, streamInfo, rotation, allowLegacy, copySnapshot)
 		if err != nil {
 			return errors.Join(pruneErr, err)
 		}
@@ -281,6 +286,7 @@ func (log *serviceLog) rotateActiveInRoot(
 	installID string,
 	streamInfo os.FileInfo,
 	rotation logRotation,
+	allowLegacy bool,
 	copySnapshot func(io.Writer, io.Reader) (int64, error),
 ) (owned bool, shiftedMin, shiftedMax int, removedMax bool, retErr error) {
 	if rotation.MaxBackups < 1 {
@@ -325,7 +331,7 @@ func (log *serviceLog) rotateActiveInRoot(
 				log.resetRotateState()
 				return true, 0, 0, false, fmt.Errorf("log backup %s has multiple links", name)
 			}
-			mismatched, needsOwnedRecord, err := inspectBackupSlotMarkerInRoot(dirRoot, base, installID, index, name, info)
+			mismatched, needsOwnedRecord, err := inspectBackupSlotMarkerInRoot(dirRoot, base, installID, index, name, info, allowLegacy)
 			if err != nil {
 				log.resetRotateState()
 				return true, 0, 0, false, err
@@ -927,11 +933,14 @@ func (log *serviceLog) scanAndPruneLogBackupsWithHook(dirInfo, streamInfo os.Fil
 	}
 	pruneRoot := log.pruneRoot
 	base := filepath.Base(log.path)
-	installID, err := service.ActiveLogInstallIdentity(dir, base)
+	streamID, _ := service.FileIdentity(log.stream, streamInfo)
+	installID, ownedActive, allowLegacy, err := ensureActiveLogIdentityInRoot(dir, dirInfo, pruneRoot, base, streamID, streamInfo)
 	if err != nil {
 		return nil, errors.Join(pruneErr, err)
 	}
-	streamID, _ := service.FileIdentity(log.stream, streamInfo)
+	if !ownedActive {
+		return nil, errors.Join(pruneErr, log.close())
+	}
 	var excess []excessBackupCandidate
 	for _, entry := range entries {
 		name := entry.Name()
@@ -974,7 +983,7 @@ func (log *serviceLog) scanAndPruneLogBackupsWithHook(dirInfo, streamInfo os.Fil
 			pruneErr = errors.Join(pruneErr, recordMismatchedBackupInRoot(dir, dirInfo, pruneRoot, base, installID, streamID, streamInfo, index, name))
 			continue
 		}
-		mismatched, needsOwnedRecord, err := inspectBackupSlotMarkerInRoot(pruneRoot, base, installID, index, name, info)
+		mismatched, needsOwnedRecord, err := inspectBackupSlotMarkerInRoot(pruneRoot, base, installID, index, name, info, allowLegacy)
 		if err != nil {
 			pruneErr = errors.Join(pruneErr, err)
 			continue
@@ -1026,6 +1035,11 @@ func (log *serviceLog) scanAndPruneLogBackupsWithHook(dirInfo, streamInfo os.Fil
 		}
 		if candidate.index > 0 {
 			pruneErr = errors.Join(pruneErr, removeServiceLogSlotMarkerInRoot(dir, dirInfo, pruneRoot, base, installID, streamInfo, candidate.index))
+		}
+	}
+	if doneReading && allowLegacy && pruneErr == nil && sameOwnedRegularFileInRoot(dir, dirInfo, pruneRoot, base, streamInfo) && service.SingleLinkFile(log.stream, streamInfo) {
+		if _, err := service.WriteActiveLogMarkerInRoot(dir, dirInfo, pruneRoot, base, installID, streamID, streamInfo, true, false); err != nil {
+			pruneErr = errors.Join(pruneErr, err)
 		}
 	}
 	return oversized, pruneErr
@@ -1451,11 +1465,11 @@ func writeServiceLogSlotMarkerInRoot(dir string, dirInfo os.FileInfo, dirRoot *o
 }
 
 func isKnownMismatchedBackupInRoot(dirRoot *os.Root, base, installID string, index int, name string, info os.FileInfo) (bool, error) {
-	mismatched, _, err := inspectBackupSlotMarkerInRoot(dirRoot, base, installID, index, name, info)
+	mismatched, _, err := inspectBackupSlotMarkerInRoot(dirRoot, base, installID, index, name, info, false)
 	return mismatched, err
 }
 
-func inspectBackupSlotMarkerInRoot(dirRoot *os.Root, base, installID string, index int, name string, info os.FileInfo) (bool, bool, error) {
+func inspectBackupSlotMarkerInRoot(dirRoot *os.Root, base, installID string, index int, name string, info os.FileInfo, allowLegacy bool) (bool, bool, error) {
 	if index <= 0 {
 		return false, false, nil
 	}
@@ -1468,7 +1482,10 @@ func inspectBackupSlotMarkerInRoot(dirRoot *os.Root, base, installID string, ind
 		return false, false, err
 	}
 	if !exists {
-		return false, true, nil
+		if allowLegacy {
+			return false, true, nil
+		}
+		return true, false, nil
 	}
 	if !valid || !marker.matchesOwner(installID, index) {
 		return true, false, nil
@@ -1629,23 +1646,23 @@ func parseRotatedLogIndex(base, name string) (int, bool) {
 	return index, true
 }
 
-func ensureActiveLogIdentityInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base, streamID string, streamInfo os.FileInfo) (string, bool, error) {
+func ensureActiveLogIdentityInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, base, streamID string, streamInfo os.FileInfo) (string, bool, bool, error) {
 	if streamID == "" || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
-		return "", false, nil
+		return "", false, false, nil
 	}
 	installID, err := service.ActiveLogInstallIdentity(dir, base)
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
 	recorded, exists, valid, err := service.ReadActiveLogMarkerInRoot(dirRoot, base)
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
 	if exists {
-		return installID, valid && recorded.InstallID == installID && recorded.FileID == streamID, nil
+		return installID, valid && recorded.InstallID == installID && recorded.FileID == streamID, recorded.LegacyPending, nil
 	}
-	written, err := service.WriteActiveLogMarkerInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, false)
-	return installID, written, err
+	written, err := service.WriteActiveLogMarkerInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, false, true)
+	return installID, written, written, err
 }
 
 func moveFileNoReplaceInRoot(dirRoot *os.Root, from, to string) error {
