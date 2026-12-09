@@ -1,11 +1,14 @@
 package projectfixture
 
 import (
+	"context"
 	"fmt"
 
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/hostpressure"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehubscheduling"
@@ -46,6 +49,23 @@ func New(cfg project.Config, deps project.Dependencies) (*project.Project, error
 		deps.ConnectorFactory = func(cfg workflowconfig.Config) (connector.Connector, error) {
 			return fakehub.New(fakehub.Config{Issues: cfg.Tracker.Issues}), nil
 		}
+	}
+	baseFactory := deps.OrchestratorFactory
+	if baseFactory == nil {
+		baseFactory = orchestrator.New
+	}
+	deps.OrchestratorFactory = func(orchCfg orchestrator.Config, orchDeps orchestrator.Dependencies) (*orchestrator.Orchestrator, error) {
+		sample := func(context.Context) (hostpressure.Sample, error) { return hostpressure.Sample{}, nil }
+		if orchDeps.ReadMemoryPressure == nil {
+			orchDeps.ReadMemoryPressure = sample
+		}
+		if orchDeps.ReadIOPressure == nil {
+			orchDeps.ReadIOPressure = sample
+		}
+		if orchDeps.ReadCPUPressure == nil {
+			orchDeps.ReadCPUPressure = sample
+		}
+		return baseFactory(orchCfg, orchDeps)
 	}
 	return project.New(cfg, deps)
 }
