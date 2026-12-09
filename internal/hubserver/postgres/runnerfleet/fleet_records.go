@@ -176,7 +176,7 @@ func fleetProblemRecords(ctx context.Context, tx pgcore.Transaction, records []r
 }
 
 func fleetCheckRecords(ctx context.Context, tx pgcore.Transaction, records []runnerstore.FleetRecord, indices map[string]int, ids []string) error {
-	rows, err := tx.DB.Query(ctx, `SELECT runner_id,project_id,checkout,setup,checkout_message,checkout_fix FROM runner_local_checks WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id,project_id`, tx.Organization, ids)
+	rows, err := tx.DB.Query(ctx, `SELECT runner_id,project_id,checkout,setup,checkout_message,checkout_fix,provider,backend_ids,backend_kinds,backend_sign_in_statuses FROM runner_local_checks WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id,project_id`, tx.Organization, ids)
 	if err != nil {
 		return pgcore.MapError(ctx, err)
 	}
@@ -185,12 +185,40 @@ func fleetCheckRecords(ctx context.Context, tx pgcore.Transaction, records []run
 		var id string
 		var project tracker.ProjectID
 		var checks runnerauth.LocalChecks
-		if err := rows.Scan(&id, &project, &checks.Checkout, &checks.Setup, &checks.CheckoutMessage, &checks.CheckoutFix); err != nil {
+		var signIn backendSignInColumns
+		if err := rows.Scan(&id, &project, &checks.Checkout, &checks.Setup, &checks.CheckoutMessage, &checks.CheckoutFix, &checks.Provider, &signIn.ids, &signIn.kinds, &signIn.statuses); err != nil {
 			return pgcore.MapError(ctx, err)
+		}
+		if err := signIn.decode(&checks); err != nil {
+			return err
 		}
 		records[indices[id]].Checks[project] = checks
 	}
-	return pgcore.MapError(ctx, rows.Err())
+	if err := pgcore.MapError(ctx, rows.Err()); err != nil {
+		return err
+	}
+	providerRows, err := tx.DB.Query(ctx, `SELECT runner_id,project_id,position,kind FROM runner_local_check_providers WHERE organization_id=$1 AND runner_id=ANY($2) ORDER BY runner_id,project_id,position`, tx.Organization, ids)
+	if err != nil {
+		return pgcore.MapError(ctx, err)
+	}
+	defer providerRows.Close()
+	for providerRows.Next() {
+		var id string
+		var project tracker.ProjectID
+		var position int
+		var kind string
+		if err := providerRows.Scan(&id, &project, &position, &kind); err != nil {
+			return pgcore.MapError(ctx, err)
+		}
+		record := &records[indices[id]]
+		checks, ok := record.Checks[project]
+		if !ok || position != len(checks.ProviderKinds) {
+			return corestore.ErrInvalidPage
+		}
+		checks.ProviderKinds = append(checks.ProviderKinds, kind)
+		record.Checks[project] = checks
+	}
+	return pgcore.MapError(ctx, providerRows.Err())
 }
 
 func fleetIsolationRecords(ctx context.Context, tx pgcore.Transaction, records []runnerstore.FleetRecord, indices map[string]int, ids []string) error {
