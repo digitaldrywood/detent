@@ -67,12 +67,28 @@ type recordedPartUpload struct {
 }
 
 type trackedArtifactService struct {
-	service   *artifact.Service
-	remote    *artifact.RemoteHub
-	serviceID string
-	mu        sync.Mutex
-	partCalls []recordedPartUpload
-	finalizes []string
+	service          *artifact.Service
+	remote           *artifact.RemoteHub
+	serviceID        string
+	mu               sync.Mutex
+	partCalls        []recordedPartUpload
+	finalizes        []string
+	freshReserveKind map[string]bool
+}
+
+func (s *trackedArtifactService) setFreshReserveKind(kind string, enabled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.freshReserveKind == nil {
+		s.freshReserveKind = make(map[string]bool)
+	}
+	s.freshReserveKind[kind] = enabled
+}
+
+func (s *trackedArtifactService) shouldForceFreshReserve(kind string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.freshReserveKind[kind]
 }
 
 func (s *trackedArtifactService) resetCounters() {
@@ -117,7 +133,32 @@ func newTrackedArtifactServiceWithReservedLimit(t *testing.T, h *nativeChangeHub
 			return
 		}
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-		if r.Method == http.MethodPut && len(parts) == 4 && parts[1] == "uploads" && parts[3] == "parts" {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/uploads" {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			var reservation artifact.Reservation
+			if json.Unmarshal(body, &reservation) == nil && tracked.shouldForceFreshReserve(reservation.Kind) {
+				now := h.clock().UTC().Truncate(time.Second)
+				fresh := artifact.Upload{
+					ArtifactID:    artifact.NewID("artifact"),
+					Reservation:   reservation,
+					PartLimit:     artifact.MaxChunkBytes,
+					State:         "uploading",
+					ReservedBytes: reservation.Bytes,
+					CreatedAt:     now,
+					Deadline:      now.Add(600 * time.Second),
+					ExpiresAt:     now.Add(3600 * time.Second),
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(fresh)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		} else if r.Method == http.MethodPut && len(parts) == 4 && parts[1] == "uploads" && parts[3] == "parts" {
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
 				w.WriteHeader(http.StatusBadRequest)
@@ -197,6 +238,7 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 		appendSecondPart          bool
 		finalizeOnOriginal        bool
 		keepWorkspace             bool
+		deleteLogFile             bool
 		deleteLogPart0            bool
 		corruptLocalLog           bool
 		corruptLocalBase          bool
@@ -207,6 +249,8 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 		mismatchPartialDiff       bool
 		sealDiffWithoutPublish    bool
 		clearReplacementService   bool
+		freshReserveLog           bool
+		freshReserveDiff          bool
 		publishMismatchedDiffHead bool
 		savedDiffMismatchHead     bool
 		reservedBytesLimit        int64
@@ -365,6 +409,30 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			wantLogObjects:         2,
 			wantResumeParts:        1,
 			verifyFinalLogContents: true,
+		},
+		{
+			name:                   "unacknowledged committed part with surviving part-0 and deleted log is rejected until receipt arrives then finalizes interrupted",
+			publishAfterPart0:      false,
+			keepWorkspace:          true,
+			deleteLogFile:          true,
+			wantLogState:           "interrupted",
+			wantLogObjects:         1,
+			wantResumeParts:        0,
+			verifyFinalLogContents: true,
+		},
+		{
+			name:              "configured service returning fresh log reservation ID rejects mismatch before appending or finalizing",
+			publishAfterPart0: true,
+			freshReserveLog:   true,
+			expectRestoreErr:  artifact.ErrConflict,
+		},
+		{
+			name:               "configured service returning fresh diff reservation ID rejects mismatch before appending or finalizing",
+			publishAfterPart0:  true,
+			finalizeOnOriginal: true,
+			freshReserveDiff:   true,
+			emptyWorkspace:     true,
+			expectRestoreErr:   artifact.ErrConflict,
 		},
 		{
 			name:              "stale Hub receipt behind artifact service revision is rejected explicitly",
@@ -621,6 +689,12 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			dir2 := ""
 			if tc.keepWorkspace {
 				dir2 = dir1
+				if tc.deleteLogFile {
+					logPath := filepath.Join(dir1, ".detent", "artifacts", e1.data.AttemptID, "log")
+					if err := os.Remove(logPath); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if tc.deleteLogPart0 {
 					part0Path := filepath.Join(dir1, ".detent", "artifacts", e1.data.AttemptID, "part-0")
 					if err := os.Remove(part0Path); err != nil {
@@ -661,6 +735,12 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			}
 
 			tracked.resetCounters()
+			if tc.freshReserveLog {
+				tracked.setFreshReserveKind("log", true)
+			}
+			if tc.freshReserveDiff {
+				tracked.setFreshReserveKind("diff", true)
+			}
 			replacement, err := newTestScheduler(h.native.Transport(), SchedulerConfig{OrganizationID: h.organization, NativeProjects: map[string]tracker.ProjectID{"local": h.project}, Machine: fixtureSchedulerMachine(h.scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.leaseHold})
 			if err != nil {
 				t.Fatal(err)
@@ -675,10 +755,10 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				if !errors.Is(restoreErr, tc.expectRestoreErr) {
 					t.Fatalf("RestoreCompletion error = %v, want %v", restoreErr, tc.expectRestoreErr)
 				}
-				if tc.publishMismatchedDiffHead {
+				if tc.publishMismatchedDiffHead || tc.freshReserveLog || tc.freshReserveDiff {
 					parts, finalizes := tracked.snapshot()
 					if len(parts) != 0 || len(finalizes) != 0 {
-						t.Fatalf("mismatched published diff triggered writes: parts=%+v finalizes=%+v", parts, finalizes)
+						t.Fatalf("rejected restore triggered writes: parts=%+v finalizes=%+v", parts, finalizes)
 					}
 				}
 				return
@@ -804,6 +884,9 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				}
 				if e2.artifacts.finished {
 					t.Fatal("second FinalizeArtifacts with unacknowledged log part marked artifacts finished")
+				}
+				if parts, finalizes := tracked.snapshot(); len(parts) != 0 || len(finalizes) != 0 {
+					t.Fatalf("unacknowledged log part triggered writes before receipt arrived: parts=%+v finalizes=%+v", parts, finalizes)
 				}
 				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
 					t.Fatal(err)
@@ -1004,7 +1087,7 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				wantTail = publishedSecondPart + wantTail
 			} else if tc.secondRestartTail != "" {
 				wantTail = tc.secondRestartTail + wantTail
-			} else if tc.finalizeOnOriginal || tc.keepWorkspace {
+			} else if tc.finalizeOnOriginal || (tc.keepWorkspace && !tc.deleteLogFile) {
 				wantTail = unuploaded
 			}
 			wantBytes := int64(len(part0) + len(wantTail))
