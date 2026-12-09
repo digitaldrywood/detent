@@ -129,29 +129,17 @@ func TestImplementationEvidenceAuthorizationAndProvenance(t *testing.T) {
 			SHA256:       strings.Repeat("0", 64),
 			Availability: "available",
 		}
+		forgedURL := tracker.ChangeArtifact{
+			Kind:         "artifact",
+			URI:          "/organizations/" + string(scope.Organization) + "/api/v2/projects/" + string(scope.Project) + "/attachments/" + attDeleted.Metadata.ID,
+			SHA256:       strings.Repeat("0", 64),
+			Availability: "available",
+		}
 		ordinary := tracker.ChangeArtifact{
 			Kind:         "log",
 			URI:          "https://example.invalid/build.log",
 			SHA256:       strings.Repeat("b", 64),
 			Availability: "available",
-		}
-		req := tracker.PublishChangeVersion{
-			EvidenceAttachmentIDs: []string{attDeleted.Metadata.ID},
-			ChangeVersionInput: tracker.ChangeVersionInput{
-				Artifacts: []tracker.ChangeArtifact{forged, forged, ordinary},
-			},
-		}
-		evidenceReq, err := implementationEvidenceIDs(scope, req, run)
-		if err != nil {
-			t.Fatalf("implementationEvidenceIDs() error = %v", err)
-		}
-		evidence, err := readImplementationEvidence(t.Context(), scope, item, evidenceReq, read)
-		if err != nil {
-			t.Fatalf("readImplementationEvidence() error = %v", err)
-		}
-		merged, captures, err := mergeImplementationEvidence(req.Artifacts, evidence)
-		if err != nil {
-			t.Fatalf("mergeImplementationEvidence() error = %v", err)
 		}
 		wantArtifacts := []tracker.ChangeArtifact{
 			{Kind: "artifact", URI: "attachment:" + attDeleted.Metadata.ID, SHA256: sha, Availability: "missing"},
@@ -160,11 +148,45 @@ func TestImplementationEvidenceAuthorizationAndProvenance(t *testing.T) {
 		wantCaptures := []tracker.ChangeEvidenceCapture{
 			{AttachmentID: attDeleted.Metadata.ID, AttemptID: "attempt_1", Caption: "Deleted screenshot"},
 		}
-		if !slices.Equal(merged, wantArtifacts) {
-			t.Fatalf("merged artifacts = %+v, want %+v", merged, wantArtifacts)
-		}
-		if !slices.Equal(captures, wantCaptures) {
-			t.Fatalf("merged captures = %+v, want %+v", captures, wantCaptures)
+		for _, tc := range []struct {
+			name      string
+			artifacts []tracker.ChangeArtifact
+		}{
+			{
+				name:      "attachment URI and project URL",
+				artifacts: []tracker.ChangeArtifact{forged, forgedURL, forged, ordinary},
+			},
+			{
+				name:      "project URL only",
+				artifacts: []tracker.ChangeArtifact{forgedURL, ordinary},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := tracker.PublishChangeVersion{
+					EvidenceAttachmentIDs: []string{attDeleted.Metadata.ID},
+					ChangeVersionInput: tracker.ChangeVersionInput{
+						Artifacts: tc.artifacts,
+					},
+				}
+				evidenceReq, err := implementationEvidenceIDs(scope, req, run)
+				if err != nil {
+					t.Fatalf("implementationEvidenceIDs() error = %v", err)
+				}
+				evidence, err := readImplementationEvidence(t.Context(), scope, item, evidenceReq, read)
+				if err != nil {
+					t.Fatalf("readImplementationEvidence() error = %v", err)
+				}
+				merged, captures, err := mergeImplementationEvidence(scope, req.Artifacts, evidence)
+				if err != nil {
+					t.Fatalf("mergeImplementationEvidence() error = %v", err)
+				}
+				if !slices.Equal(merged, wantArtifacts) {
+					t.Fatalf("merged artifacts = %+v, want %+v", merged, wantArtifacts)
+				}
+				if !slices.Equal(captures, wantCaptures) {
+					t.Fatalf("merged captures = %+v, want %+v", captures, wantCaptures)
+				}
+			})
 		}
 	})
 
@@ -228,7 +250,7 @@ func TestImplementationEvidenceAuthorizationAndProvenance(t *testing.T) {
 				if err != nil {
 					t.Fatalf("readImplementationEvidence() error = %v", err)
 				}
-				merged, _, err := mergeImplementationEvidence(tc.req.Artifacts, evidence)
+				merged, _, err := mergeImplementationEvidence(scope, tc.req.Artifacts, evidence)
 				if (err != nil) != tc.wantErr {
 					t.Fatalf("mergeImplementationEvidence() err = %v, wantErr %v", err, tc.wantErr)
 				}

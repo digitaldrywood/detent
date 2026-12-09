@@ -235,12 +235,20 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 					overlap := published
 					overlap.ExpectedVersionID = version.ID
 					overlap.IdempotencyKey = nativeMutationKey().IdempotencyKey
-					overlap.Artifacts = []tracker.ChangeArtifact{{
-						Kind:         "artifact",
-						URI:          "attachment:" + deletedEvidence.ID,
-						SHA256:       strings.Repeat("0", 64),
-						Availability: "available",
-					}}
+					overlap.Artifacts = []tracker.ChangeArtifact{
+						{
+							Kind:         "artifact",
+							URI:          "attachment:" + deletedEvidence.ID,
+							SHA256:       strings.Repeat("0", 64),
+							Availability: "available",
+						},
+						{
+							Kind:         "artifact",
+							URI:          "/organizations/" + string(h.organization) + "/api/v2/projects/" + string(h.project) + "/attachments/" + deletedEvidence.ID,
+							SHA256:       strings.Repeat("0", 64),
+							Availability: "available",
+						},
+					}
 					got, err := h.native.PublishChangeVersion(t.Context(), item, change.ChangeID, overlap)
 					if err != nil {
 						t.Fatalf("PublishChangeVersion() error = %v", err)

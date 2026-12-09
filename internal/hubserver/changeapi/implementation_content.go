@@ -117,31 +117,33 @@ func readImplementationEvidence(ctx context.Context, scope hubscope.NativeScope,
 	return evidence, nil
 }
 
-func mergeImplementationEvidence(base []tracker.ChangeArtifact, evidence []implementationEvidence) ([]tracker.ChangeArtifact, []tracker.ChangeEvidenceCapture, error) {
+func mergeImplementationEvidence(scope hubscope.NativeScope, base []tracker.ChangeArtifact, evidence []implementationEvidence) ([]tracker.ChangeArtifact, []tracker.ChangeEvidenceCapture, error) {
 	if len(evidence) == 0 {
 		return slices.Clone(base), nil, nil
 	}
-	byURI := make(map[string]tracker.ChangeArtifact, len(evidence))
+	byID := make(map[string]tracker.ChangeArtifact, len(evidence))
 	for _, retained := range evidence {
-		byURI[retained.artifact.URI] = retained.artifact
+		byID[retained.capture.AttachmentID] = retained.artifact
 	}
 	merged := make([]tracker.ChangeArtifact, 0, len(base)+len(evidence))
 	included := make(map[string]bool, len(evidence))
 	for _, artifact := range base {
-		if retained, ok := byURI[artifact.URI]; ok {
-			if !included[retained.URI] {
-				merged = append(merged, retained)
-				included[retained.URI] = true
+		if ref, ok := attachment.URIReference(artifact.URI, string(scope.Organization), string(scope.Project)); ok {
+			if retained, ok := byID[ref.ID]; ok {
+				if !included[ref.ID] {
+					merged = append(merged, retained)
+					included[ref.ID] = true
+				}
+				continue
 			}
-			continue
 		}
 		merged = append(merged, artifact)
 	}
 	captures := make([]tracker.ChangeEvidenceCapture, 0, len(evidence))
 	for _, retained := range evidence {
-		if !included[retained.artifact.URI] {
+		if !included[retained.capture.AttachmentID] {
 			merged = append(merged, retained.artifact)
-			included[retained.artifact.URI] = true
+			included[retained.capture.AttachmentID] = true
 		}
 		captures = append(captures, retained.capture)
 	}

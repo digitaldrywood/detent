@@ -122,7 +122,7 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 	}); err != nil {
 		return nil, hubapi.ProjectRecordError(err)
 	}
-	mergedArtifacts, evidenceCaptures, err := mergeImplementationEvidence(request.Artifacts, evidence)
+	mergedArtifacts, evidenceCaptures, err := mergeImplementationEvidence(scope, request.Artifacts, evidence)
 	if err != nil {
 		return nil, err
 	}
