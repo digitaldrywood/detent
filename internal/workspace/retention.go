@@ -20,6 +20,7 @@ const (
 	maxAttemptRetentionScans       = 32
 	maxAttemptRootScans            = 64
 	maxOwnershipRegistryScans      = 32
+	maxScratchChildScans           = 32
 	maxRetentionCooldownEntries    = 256
 	initialRetentionFailureBackoff = 30 * time.Minute
 	maxRetentionFailureBackoff     = 4 * time.Hour
@@ -371,6 +372,7 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 		attemptRecords = append(attemptRecords, candidate)
 	}
 	checkoutScans := maxAttemptRetentionScans / 2
+	scratchChildBudget := maxScratchChildScans
 	checkoutCursor, execCursorBefore := l.getAttemptRetentionCursors()
 	attemptRecords = rotateScopeCandidates(attemptRecords, checkoutCursor, func(c attemptCandidate) string { return c.scope })
 	var lastScannedScope string
@@ -436,7 +438,7 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 			activeAttemptScopes[item.scope] = true
 			continue
 		}
-		removed, pending, removeErr := l.removeExpiredWorkspaceLocked(ctx, root, sourceCommonDir, item.fullPath, item.record, true, request, &totals.Workspaces, &totals.Attempts, &totals.Ownership)
+		removed, pending, budgetExhausted, removeErr := l.removeExpiredWorkspaceLocked(ctx, root, sourceCommonDir, item.fullPath, item.record, true, request, &scratchChildBudget, &totals.Workspaces, &totals.Attempts, &totals.Ownership)
 		release()
 		if removed && countedCheckouts[item.relativePath] {
 			checkoutCountByScope[item.scope]--
@@ -444,7 +446,7 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 		if !removed || removeErr != nil {
 			activeAttemptScopes[item.scope] = true
 		}
-		if removeErr != nil || pending {
+		if removeErr != nil || (pending && !budgetExhausted) {
 			l.recordRetentionFailure(item.fullPath, sweepNow)
 		} else if removed {
 			l.clearRetentionFailure(item.fullPath)
@@ -486,8 +488,8 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 					recordError(statErr)
 					continue
 				}
-				removed, pending, removeErr := l.removeExpiredWorkspace(ctx, root, sourceCommonDir, record, request, &totals.Workspaces, &totals.Attempts, &totals.Ownership)
-				if removeErr != nil || pending {
+				removed, pending, budgetExhausted, removeErr := l.removeExpiredWorkspace(ctx, root, sourceCommonDir, record, request, &scratchChildBudget, &totals.Workspaces, &totals.Attempts, &totals.Ownership)
+				if removeErr != nil || (pending && !budgetExhausted) {
 					l.recordRetentionFailure(record.Path, sweepNow)
 				} else if removed {
 					l.clearRetentionFailure(record.Path)
@@ -498,7 +500,7 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 	}
 	recordError(l.sweepQuarantine(ctx, root, request.Now, &totals.Quarantine))
 	recordError(sweepHookLogs(root, request.Now, &totals.HookLogs))
-	recordError(l.sweepAttempts(ctx, root, rootEntries, attemptScoped, request, &totals.Attempts))
+	recordError(l.sweepAttempts(ctx, root, rootEntries, attemptScoped, request, &scratchChildBudget, &totals.Attempts))
 	if attemptScoped {
 		var readyExecCandidates []attemptExecCandidate
 		if rootPageErr == nil {
@@ -1075,22 +1077,82 @@ func sweepHookLogs(root *os.Root, now time.Time, total *RemovalTotal) error {
 	return err
 }
 
+func (p *retentionDirPager) close() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.dir == nil {
+		return nil
+	}
+	err := p.dir.Close()
+	p.dir = nil
+	return err
+}
+
+func (l *LocalGit) closeScratchPager(p *retentionDirPager) {
+	if err := p.close(); err != nil {
+		l.logger.Warn("close retention pager", "error", err)
+	}
+}
+
 func (l *LocalGit) scratchBasePager(group string) *retentionDirPager {
 	key := filepath.Clean(group)
 	l.retentionCursorMu.Lock()
-	defer l.retentionCursorMu.Unlock()
+	var evicted *retentionDirPager
 	if l.scratchBasePagers == nil {
 		l.scratchBasePagers = make(map[string]*retentionDirPager)
 	}
 	pager, ok := l.scratchBasePagers[key]
 	if !ok {
+		if len(l.scratchBasePagers) >= maxRetentionCooldownEntries {
+			for existingKey, existing := range l.scratchBasePagers {
+				evicted = existing
+				delete(l.scratchBasePagers, existingKey)
+				break
+			}
+		}
 		pager = &retentionDirPager{}
 		l.scratchBasePagers[key] = pager
+	}
+	l.retentionCursorMu.Unlock()
+	if evicted != nil {
+		l.closeScratchPager(evicted)
 	}
 	return pager
 }
 
-func (l *LocalGit) sweepAttempts(ctx context.Context, root *os.Root, rootEntries []fs.DirEntry, rootPaged bool, request RetentionRequest, total *RemovalTotal) error {
+func (l *LocalGit) releaseScratchPager(path string) {
+	key := filepath.Clean(path)
+	l.retentionCursorMu.Lock()
+	pager, ok := l.scratchBasePagers[key]
+	if ok {
+		delete(l.scratchBasePagers, key)
+	}
+	l.retentionCursorMu.Unlock()
+	if ok {
+		l.closeScratchPager(pager)
+	}
+}
+
+func dirEmpty(root *os.Root, name string) (bool, error) {
+	dir, err := root.Open(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	entries, readErr := dir.ReadDir(1)
+	closeErr := dir.Close()
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return false, errors.Join(readErr, closeErr)
+	}
+	return len(entries) == 0, closeErr
+}
+
+func (l *LocalGit) sweepAttempts(ctx context.Context, root *os.Root, rootEntries []fs.DirEntry, rootPaged bool, request RetentionRequest, scratchBudget *int, total *RemovalTotal) error {
 	if request.ScratchState == nil {
 		return nil
 	}
@@ -1110,29 +1172,29 @@ func (l *LocalGit) sweepAttempts(ctx context.Context, root *os.Root, rootEntries
 			parents = append(parents, filepath.Join(entry.Name(), workerScratchRelativePath))
 		}
 	}
-	failures := []error{l.sweepScratchParents(ctx, root, l.root, parents, request, total)}
-	failures = append(failures, l.sweepExternalScratch(ctx, request, total))
+	failures := []error{l.sweepScratchParents(ctx, root, l.root, parents, request, scratchBudget, total)}
+	failures = append(failures, l.sweepExternalScratch(ctx, request, scratchBudget, total))
 	return errors.Join(failures...)
 }
 
 // sweepExternalScratch sweeps the OS temp scratch of every workspace under
 // this root, including workspaces that no longer exist, and the scratch an
 // earlier runner left under the base shared by every user.
-func (l *LocalGit) sweepExternalScratch(ctx context.Context, request RetentionRequest, total *RemovalTotal) error {
+func (l *LocalGit) sweepExternalScratch(ctx context.Context, request RetentionRequest, scratchBudget *int, total *RemovalTotal) error {
 	current := workerScratchBase()
-	err := l.sweepScratchBase(ctx, current, request, total)
+	err := l.sweepScratchBase(ctx, current, request, scratchBudget, total)
 	if base, baseErr := ExistingExecutionScratchRoot(); baseErr == nil && base != "" {
-		err = errors.Join(err, l.sweepScratchBase(ctx, base, request, total))
+		err = errors.Join(err, l.sweepScratchBase(ctx, base, request, scratchBudget, total))
 	}
 	if shared := sharedWorkerScratchBase(); shared != current {
 		if _, statErr := os.Lstat(workerScratchGroupIn(shared, l.root)); !errors.Is(statErr, fs.ErrPermission) {
-			err = errors.Join(err, l.sweepScratchBase(ctx, shared, request, total))
+			err = errors.Join(err, l.sweepScratchBase(ctx, shared, request, scratchBudget, total))
 		}
 	}
 	return err
 }
 
-func (l *LocalGit) sweepScratchBase(ctx context.Context, base string, request RetentionRequest, total *RemovalTotal) error {
+func (l *LocalGit) sweepScratchBase(ctx context.Context, base string, request RetentionRequest, scratchBudget *int, total *RemovalTotal) error {
 	group := workerScratchGroupIn(base, l.root)
 	if _, err := os.Lstat(group); errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -1158,12 +1220,12 @@ func (l *LocalGit) sweepScratchBase(ctx context.Context, base string, request Re
 			parents = append(parents, entry.Name())
 		}
 	}
-	err = l.sweepScratchParents(ctx, root, group, parents, request, total)
+	err = l.sweepScratchParents(ctx, root, group, parents, request, scratchBudget, total)
 	for _, parent := range parents {
 		if _, statErr := os.Lstat(filepath.Join(l.root, parent)); !errors.Is(statErr, fs.ErrNotExist) {
 			continue
 		}
-		if remaining, readErr := fs.ReadDir(root.FS(), parent); readErr != nil || len(remaining) > 0 {
+		if empty, readErr := dirEmpty(root, parent); readErr != nil || !empty {
 			continue
 		}
 		if removeErr := root.Remove(parent); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
@@ -1173,22 +1235,39 @@ func (l *LocalGit) sweepScratchBase(ctx context.Context, base string, request Re
 	return err
 }
 
-func (l *LocalGit) sweepScratchParents(ctx context.Context, root *os.Root, base string, parents []string, request RetentionRequest, total *RemovalTotal) error {
+func (l *LocalGit) sweepScratchParents(ctx context.Context, root *os.Root, base string, parents []string, request RetentionRequest, scratchBudget *int, total *RemovalTotal) error {
 	var failures []error
 	for _, parent := range parents {
+		if scratchBudget != nil && *scratchBudget <= 0 {
+			break
+		}
 		if err := retentionDirectory(root, parent); err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
 				failures = append(failures, err)
 			}
 			continue
 		}
-		attempts, err := fs.ReadDir(root.FS(), filepath.ToSlash(parent))
+		limit := maxScratchChildScans
+		if scratchBudget != nil && *scratchBudget < limit {
+			limit = *scratchBudget
+		}
+		fullParent := filepath.Join(base, parent)
+		attempts, _, eof, err := l.scratchBasePager(fullParent).nextPage(root, filepath.ToSlash(parent), limit, false)
+		if l.onRetentionDirPage != nil {
+			l.onRetentionDirPage(fullParent, len(attempts))
+		}
+		if eof || err != nil {
+			l.releaseScratchPager(fullParent)
+		}
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			failures = append(failures, err)
 			continue
+		}
+		if scratchBudget != nil {
+			*scratchBudget = max(0, *scratchBudget-len(attempts))
 		}
 		for _, attempt := range attempts {
 			if !attempt.IsDir() || !strings.HasPrefix(attempt.Name(), "attempt-") {

@@ -993,7 +993,7 @@ func (l *LocalGit) Create(ctx context.Context, issue Issue) (result Info, return
 			return Info{}, err
 		}
 	}
-	if err := l.recordCleanupOwnership(ctx, info, issue, true); err != nil {
+	if err := l.recordCleanupOwnershipWithIdentity(ctx, info, issue, true, created); err != nil {
 		return Info{}, err
 	}
 

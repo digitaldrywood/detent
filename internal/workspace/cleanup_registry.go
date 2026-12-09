@@ -162,6 +162,10 @@ func (l *LocalGit) CleanupIssues(ctx context.Context, cursor string, limit int) 
 }
 
 func (l *LocalGit) recordCleanupOwnership(ctx context.Context, info Info, issue Issue, isDir bool) error {
+	return l.recordCleanupOwnershipWithIdentity(ctx, info, issue, isDir, false)
+}
+
+func (l *LocalGit) recordCleanupOwnershipWithIdentity(ctx context.Context, info Info, issue Issue, isDir, mintIdentity bool) error {
 	if isDir && !l.isSourceWorktree(ctx, info.Path) && l.isGitWorkspace(ctx, info.Path) {
 		return fmt.Errorf("refusing to record cleanup ownership for git workspace not managed by source: %s", info.Path)
 	}
@@ -179,11 +183,11 @@ func (l *LocalGit) recordCleanupOwnership(ctx context.Context, info Info, issue 
 	}
 	previousValid := err == nil && l.validOwnershipRecordWithSource(cleanupOwnershipRecordRelativePath(path), previous, sourceCommonDir)
 	var worktreeGitDir, worktreeIdentity string
-	if isDir {
+	if isDir && mintIdentity {
 		if gitDir, ok, gitDirErr := readLinkedWorktreeGitDir(path); gitDirErr == nil && ok {
 			if resolved, ok := resolveOwnedWorktreeGitDir(sourceCommonDir, path, gitDir); ok {
 				worktreeGitDir = resolved
-				identity, idErr := ensureOwnedWorktreeIdentity(sourceCommonDir, worktreeGitDir, previousValid, previous)
+				identity, idErr := writeOwnedWorktreeIdentity(sourceCommonDir, worktreeGitDir)
 				if idErr != nil {
 					return fmt.Errorf("record worktree identity: %w", idErr)
 				}
@@ -402,7 +406,7 @@ func generateWorktreeIdentity() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
-func ensureOwnedWorktreeIdentity(sourceCommonDir, worktreeGitDir string, previousValid bool, previous cleanupOwnershipRecord) (_ string, returnErr error) {
+func writeOwnedWorktreeIdentity(sourceCommonDir, worktreeGitDir string) (_ string, returnErr error) {
 	adminParent := filepath.Join(filepath.Clean(sourceCommonDir), "worktrees")
 	adminRoot, err := os.OpenRoot(adminParent)
 	if err != nil {
@@ -412,11 +416,6 @@ func ensureOwnedWorktreeIdentity(sourceCommonDir, worktreeGitDir string, previou
 		returnErr = errors.Join(returnErr, adminRoot.Close())
 	}()
 	adminName := filepath.Base(filepath.Clean(worktreeGitDir))
-	if previousValid && filepath.Clean(previous.WorktreeGitDir) == filepath.Clean(worktreeGitDir) && validWorktreeIdentity(previous.WorktreeIdentity) {
-		if worktreeRegistrationMatchesIdentity(adminRoot, adminName, previous.WorktreeIdentity) {
-			return previous.WorktreeIdentity, nil
-		}
-	}
 	identity, err := generateWorktreeIdentity()
 	if err != nil {
 		return "", err
