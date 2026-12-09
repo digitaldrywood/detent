@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/workpage"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -477,20 +479,54 @@ func TestWaitForChangesManyIdleWaitersShareReadsAndHoldNoDBConnections(t *testin
 		}
 	}
 
-	// Verify 16 idle waiters hold 0 database connections and do not starve concurrent reads.
-	var activeConns int
-	if err := h.Admin.QueryRowContext(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state IN ('active', 'idle in transaction', 'idle in transaction (aborted)') AND pid <> pg_backend_pid()`).Scan(&activeConns); err != nil {
-		t.Fatal(err)
-	}
-	if activeConns != 0 {
-		t.Fatalf("active/in-transaction DB connections while %d waiters idle = %d, want 0", waiters, activeConns)
-	}
+	// Verify 16 idle waiters settle to 0 active/in-transaction database connections and do not multiply snapshot reads.
+	testenv.WaitUntil(t, t.Context(), func() error {
+		var activeConns int
+		if err := h.Admin.QueryRowContext(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state IN ('active', 'idle in transaction', 'idle in transaction (aborted)') AND pid <> pg_backend_pid()`).Scan(&activeConns); err != nil {
+			return err
+		}
+		if activeConns != 0 {
+			return fmt.Errorf("active/in-transaction DB connections while %d waiters idle = %d, want 0", waiters, activeConns)
+		}
+		return nil
+	})
 
-	// Fire 5 idle recovery ticks across all 16 waiters and verify a concurrent MCP read succeeds immediately.
+	workItemScans := func() int64 {
+		t.Helper()
+		if _, err := h.Admin.ExecContext(t.Context(), `SELECT pg_stat_clear_snapshot()`); err != nil {
+			t.Fatal(err)
+		}
+		var scans int64
+		if err := h.Admin.QueryRowContext(t.Context(), `SELECT COALESCE(SUM(COALESCE(seq_scan, 0) + COALESCE(idx_scan, 0)), 0) FROM pg_stat_user_tables WHERE relname IN ('issues', 'native_board_items', 'native_board_deltas')`).Scan(&scans); err != nil {
+			t.Fatal(err)
+		}
+		return scans
+	}
+	scansBefore := workItemScans()
+
+	// Fire 5 idle recovery ticks across all 16 waiters and verify no work-item snapshot reads occur while idle.
 	const ticks = 5
 	for i := range ticks {
 		recoveryCh <- now.Add(time.Duration(i+1) * time.Second)
 	}
+	testenv.WaitUntil(t, t.Context(), func() error {
+		if len(recoveryCh) != 0 {
+			return fmt.Errorf("waiting for %d recovery ticks to drain", len(recoveryCh))
+		}
+		var activeConns int
+		if err := h.Admin.QueryRowContext(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state IN ('active', 'idle in transaction', 'idle in transaction (aborted)') AND pid <> pg_backend_pid()`).Scan(&activeConns); err != nil {
+			return err
+		}
+		if activeConns != 0 {
+			return fmt.Errorf("active/in-transaction DB connections after idle ticks = %d, want 0", activeConns)
+		}
+		return nil
+	})
+	if scansAfter := workItemScans(); scansAfter != scansBefore {
+		t.Fatalf("issues/board snapshot scans increased during %d idle ticks across %d waiters: before=%d after=%d", ticks, waiters, scansBefore, scansAfter)
+	}
+
+	// Verify a concurrent MCP read succeeds immediately while all 16 waiters remain idle.
 	mcp := hubfixture.MCP(t, h.Handler(), hubfixture.MCPPath(h.Primary), token)
 	listReply := mcp("tools/call", operatortool.WorkList, map[string]any{
 		"project_id": string(h.Project),
