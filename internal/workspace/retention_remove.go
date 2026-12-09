@@ -226,24 +226,53 @@ func (l *LocalGit) removeRecordedWorktreeCheckout(
 		return false, false, err
 	}
 	sourceWorktree := l.isSourceWorktree(ctx, cleanFullPath)
-	_, gitErr := l.runGit(ctx, "worktree", "remove", "--force", cleanFullPath)
-	if gitErr != nil && sourceWorktree {
-		gitErr = l.retrySourceWorktreeRemoveAfterPermissionRemediation(ctx, cleanFullPath, gitErr)
+	_, initialGitErr := l.runGit(ctx, "worktree", "remove", "--force", cleanFullPath)
+	gitErr := initialGitErr
+	if initialGitErr != nil {
+		l.logger.Warn("git worktree remove failed during retention", "path", cleanFullPath, "error", initialGitErr)
+		if sourceWorktree {
+			gitErr = l.retrySourceWorktreeRemoveAfterPermissionRemediation(ctx, cleanFullPath, initialGitErr)
+		}
 	}
 	if gitErr == nil {
+		var reclaimedBytes int64
+		checkoutMissing := false
 		if _, statErr := root.Lstat(relativePath); statErr == nil {
+			beforeBytes := total.Bytes
 			if err := removeRetentionPath(root, relativePath, total); err != nil {
 				return false, false, err
 			}
-			return false, false, nil
+			reclaimedBytes = total.Bytes - beforeBytes
 		} else if !errors.Is(statErr, fs.ErrNotExist) {
 			return false, false, statErr
+		} else {
+			checkoutMissing = true
+			reclaimedBytes = size
 		}
-		total.Count++
-		total.Bytes += size
+		regExists, regErr := verifyOwnedWorktreeRegistration(sourceCommonDir, record.WorktreeGitDir, cleanFullPath, record.WorktreeIdentity)
+		if regErr != nil {
+			return false, false, fmt.Errorf("retire owned worktree %s: %w", cleanFullPath, regErr)
+		}
+		if regExists {
+			if err := l.removeOwnedWorktreeRegistration(ctx, sourceCommonDir, record.WorktreeGitDir, cleanFullPath, record.WorktreeIdentity); err != nil {
+				return false, false, err
+			}
+		}
+		if checkoutMissing {
+			total.Count++
+			total.Bytes += size
+		}
+		if initialGitErr != nil || regExists {
+			l.logger.Info(
+				"retired owned worktree after git removal failure",
+				"path", cleanFullPath,
+				"worktree_git_dir", record.WorktreeGitDir,
+				"bytes", reclaimedBytes,
+				"registration_removed", true,
+			)
+		}
 		return false, false, nil
 	}
-	l.logger.Warn("git worktree remove failed during retention", "path", cleanFullPath, "error", gitErr)
 	return false, false, l.retireOwnedWorktreeAfterGitFailure(ctx, root, relativePath, sourceCommonDir, record, attempt, gitErr, total)
 }
 
@@ -386,7 +415,7 @@ func (l *LocalGit) verifyOwnedWorktreeHeadPublished(ctx context.Context, sourceC
 	headRel := filepath.Join(adminName, "HEAD")
 	info, err := adminRoot.Lstat(headRel)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return l.verifyOwnedWorktreeHeadReflogPublished(ctx, adminRoot, adminName, record)
 	}
 	if err != nil {
 		return fmt.Errorf("%w: inspect worktree HEAD: %w", ErrWorkspacePreserved, err)
@@ -399,23 +428,84 @@ func (l *LocalGit) verifyOwnedWorktreeHeadPublished(ctx context.Context, sourceC
 		return fmt.Errorf("%w: read worktree HEAD: %w", ErrWorkspacePreserved, err)
 	}
 	rawHead := strings.TrimSpace(string(data))
-	if rawHead == "" || strings.HasPrefix(rawHead, "ref:") {
+	if rawHead == "" {
+		return l.verifyOwnedWorktreeHeadReflogPublished(ctx, adminRoot, adminName, record)
+	}
+	if strings.HasPrefix(rawHead, "ref:") {
 		return nil
 	}
-	shaOut, err := l.runGit(ctx, "rev-parse", "--verify", rawHead+"^{commit}")
-	if err != nil {
-		return fmt.Errorf("%w: resolve detached worktree HEAD: %w", ErrWorkspacePreserved, err)
+	return l.verifyOwnedWorktreeCommitPublished(ctx, rawHead, "detached worktree HEAD", record)
+}
+
+func (l *LocalGit) verifyOwnedWorktreeHeadReflogPublished(ctx context.Context, adminRoot *os.Root, adminName string, record cleanupOwnershipRecord) error {
+	logsDirRel := filepath.Join(adminName, "logs")
+	logsDirInfo, err := adminRoot.Lstat(logsDirRel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
 	}
-	detachedHead := strings.TrimSpace(shaOut)
+	if err != nil {
+		return fmt.Errorf("%w: inspect worktree HEAD reflog dir: %w", ErrWorkspacePreserved, err)
+	}
+	if !logsDirInfo.IsDir() {
+		return fmt.Errorf("%w: worktree HEAD reflog dir is not a directory", ErrWorkspacePreserved)
+	}
+	logRel := filepath.Join(logsDirRel, "HEAD")
+	logInfo, err := adminRoot.Lstat(logRel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: inspect worktree HEAD reflog: %w", ErrWorkspacePreserved, err)
+	}
+	if !logInfo.Mode().IsRegular() {
+		return fmt.Errorf("%w: worktree HEAD reflog is not a regular file", ErrWorkspacePreserved)
+	}
+	data, err := adminRoot.ReadFile(logRel)
+	if err != nil {
+		return fmt.Errorf("%w: read worktree HEAD reflog: %w", ErrWorkspacePreserved, err)
+	}
+	lastLine := lastNonEmptyReflogLine(string(data))
+	if lastLine == "" {
+		return nil
+	}
+	fields := strings.Fields(lastLine)
+	if len(fields) < 2 {
+		return fmt.Errorf("%w: malformed worktree HEAD reflog entry", ErrWorkspacePreserved)
+	}
+	return l.verifyOwnedWorktreeCommitPublished(ctx, fields[1], "worktree HEAD reflog tip", record)
+}
+
+func lastNonEmptyReflogLine(content string) string {
+	trimmed := strings.TrimRight(content, "\r\n")
+	for trimmed != "" {
+		idx := strings.LastIndexByte(trimmed, '\n')
+		line := strings.TrimSpace(trimmed[idx+1:])
+		if line != "" {
+			return line
+		}
+		if idx < 0 {
+			break
+		}
+		trimmed = strings.TrimRight(trimmed[:idx], "\r\n")
+	}
+	return ""
+}
+
+func (l *LocalGit) verifyOwnedWorktreeCommitPublished(ctx context.Context, revision, label string, record cleanupOwnershipRecord) error {
+	shaOut, err := l.runGit(ctx, "rev-parse", "--verify", revision+"^{commit}")
+	if err != nil {
+		return fmt.Errorf("%w: resolve %s: %w", ErrWorkspacePreserved, label, err)
+	}
+	commitSHA := strings.TrimSpace(shaOut)
 	if record.WorkspaceSession {
-		return checkRevisionReachableFromRefs(ctx, l.sourceRoot, detachedHead, record.Path)
+		return checkRevisionReachableFromRefs(ctx, l.sourceRoot, commitSHA, record.Path)
 	}
-	count, err := retainedGitCommitCount(ctx, l.sourceRoot, detachedHead, record.Branch)
+	count, err := retainedGitCommitCount(ctx, l.sourceRoot, commitSHA, record.Branch)
 	if err != nil {
-		return fmt.Errorf("%w: inspect detached HEAD %s: %w", ErrWorkspacePreserved, detachedHead, err)
+		return fmt.Errorf("%w: inspect %s %s: %w", ErrWorkspacePreserved, label, commitSHA, err)
 	}
 	if count != 0 {
-		return fmt.Errorf("%w: detached HEAD %s contains commits absent from remote refs", ErrWorkspacePreserved, detachedHead)
+		return fmt.Errorf("%w: %s %s contains commits absent from remote refs", ErrWorkspacePreserved, label, commitSHA)
 	}
 	return nil
 }

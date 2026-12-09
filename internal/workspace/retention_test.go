@@ -3100,9 +3100,12 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		for _, tc := range []struct {
 			name             string
 			workspaceSession bool
+			removeAdminHead  bool
 		}{
 			{name: "workspace session", workspaceSession: true},
 			{name: "issue checkout", workspaceSession: false},
+			{name: "workspace session with missing admin HEAD", workspaceSession: true, removeAdminHead: true},
+			{name: "issue checkout with missing admin HEAD", workspaceSession: false, removeAdminHead: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -3135,6 +3138,9 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				if detachedTip == firstCommit {
 					t.Fatalf("expected revert commit to advance detached HEAD past %s", firstCommit)
 				}
+				if tc.removeAdminHead {
+					breakWorktreeAdminHead(t, record.WorktreeGitDir)
+				}
 
 				restarted, err := NewLocalGit(LocalGitOptions{
 					Root:       backend.root,
@@ -3164,11 +3170,20 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				if _, err := os.Stat(record.WorktreeGitDir); err != nil {
 					t.Fatalf("detached worktree registration was removed: %v", err)
 				}
-				if got := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD")); got != detachedTip {
-					t.Fatalf("detached HEAD = %s, want %s", got, detachedTip)
+				reflogData, err := os.ReadFile(filepath.Join(record.WorktreeGitDir, "logs", "HEAD"))
+				if err != nil {
+					t.Fatalf("detached worktree reflog was not preserved: %v", err)
 				}
-				if got := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD~1")); got != firstCommit {
-					t.Fatalf("detached HEAD~1 = %s, want %s", got, firstCommit)
+				if !strings.Contains(string(reflogData), firstCommit) || !strings.Contains(string(reflogData), detachedTip) {
+					t.Fatalf("detached worktree reflog missing commits %s / %s:\n%s", firstCommit, detachedTip, string(reflogData))
+				}
+				if !tc.removeAdminHead {
+					if got := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD")); got != detachedTip {
+						t.Fatalf("detached HEAD = %s, want %s", got, detachedTip)
+					}
+					if got := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD~1")); got != firstCommit {
+						t.Fatalf("detached HEAD~1 = %s, want %s", got, firstCommit)
+					}
 				}
 			})
 		}
@@ -3269,6 +3284,153 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 					t.Fatalf("edited CRLF registration was removed: %v", statErr)
 				}
 			})
+		}
+	})
+
+	t.Run("logs failure and removes remaining registration after permission remediation on partial removal", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("unix directory permissions")
+		}
+		backend := retentionBackend(t)
+		lockedRel := filepath.Join("locked", "tracked.txt")
+		if err := os.MkdirAll(filepath.Join(backend.sourceRoot, "locked"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(backend.sourceRoot, lockedRel), []byte("tracked\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, backend.sourceRoot, "add", lockedRel)
+		runGit(t, backend.sourceRoot, "commit", "-m", "add tracked dir for partial removal")
+		attachBareOrigin(t, backend.sourceRoot)
+
+		issue := Issue{ID: "wi_partial_perm_remove", Identifier: "repo#1043"}
+		info, err := backend.Create(t.Context(), issue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(info.Path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lockedDir := filepath.Join(info.Path, "locked")
+		if err := os.Chmod(lockedDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { restoreWritableTree(t, info.Path) })
+
+		var logs bytes.Buffer
+		restarted, err := NewLocalGit(LocalGitOptions{
+			Root:       backend.root,
+			SourceRoot: backend.sourceRoot,
+			AutoBranch: true,
+			Logger:     slog.New(slog.NewTextHandler(&logs, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+
+		totals, err := restarted.SweepRetention(t.Context(), RetentionRequest{
+			Now: now,
+			Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+				return map[string]time.Time{issue.ID: now.Add(-2 * time.Hour)}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("SweepRetention() error = %v", err)
+		}
+		if totals.Workspaces.Count != 1 || totals.Ownership.Count != 1 {
+			t.Fatalf("unexpected totals after permission remediation: %+v", totals)
+		}
+		if _, statErr := os.Stat(info.Path); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("checkout still exists after permission remediation: %v", statErr)
+		}
+		if _, statErr := os.Stat(record.WorktreeGitDir); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("worktree registration still exists after permission remediation: %v", statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(backend.root, cleanupOwnershipRecordRelativePath(info.Path))); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("ownership record still exists after permission remediation: %v", statErr)
+		}
+		logText := logs.String()
+		failIdx := strings.Index(logText, "git worktree remove failed during retention")
+		retireIdx := strings.Index(logText, "retired owned worktree after git removal failure")
+		if failIdx < 0 || retireIdx < 0 || failIdx >= retireIdx {
+			t.Fatalf("expected failure log before retirement log, got:\n%s", logText)
+		}
+	})
+
+	t.Run("bounds landing worktree registration discovery across passes", func(t *testing.T) {
+		t.Parallel()
+		backend := retentionBackend(t)
+		attachBareOrigin(t, backend.sourceRoot)
+
+		sourceCommonDir, err := gitCommonDir(t.Context(), backend.sourceRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		adminParent := filepath.Join(sourceCommonDir, "worktrees")
+		operatorRoot := t.TempDir()
+		operatorCount := maxLandingRegistrationScans + 6
+		operatorPaths := make([]string, 0, operatorCount)
+		for i := range operatorCount {
+			opPath := filepath.Join(operatorRoot, fmt.Sprintf("operator-%03d", i))
+			runGit(t, backend.sourceRoot, "worktree", "add", "--detach", opPath, "HEAD")
+			operatorPaths = append(operatorPaths, opPath)
+		}
+		landingCount := 4
+		landingPaths := make([]string, 0, landingCount)
+		for i := range landingCount {
+			landingPath := filepath.Join(backend.root, fmt.Sprintf("landing-example-%02d", i))
+			runGit(t, backend.sourceRoot, "worktree", "add", "--detach", landingPath, "HEAD")
+			if err := os.Chtimes(landingPath, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			landingPaths = append(landingPaths, landingPath)
+		}
+
+		var landingPages []int
+		backend.onRetentionDirPage = func(dir string, count int) {
+			if filepath.Clean(dir) == filepath.Clean(adminParent) {
+				landingPages = append(landingPages, count)
+			}
+		}
+
+		req := RetentionRequest{Now: now}
+		removedTotal := 0
+		for pass := 1; pass <= 12; pass++ {
+			totals, err := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), req)
+			if err != nil {
+				t.Fatalf("pass %d SweepRetention() error = %v", pass, err)
+			}
+			if totals.Landing.Count > 1 {
+				t.Fatalf("pass %d removed %d landing worktrees, exceeds 1-removal budget", pass, totals.Landing.Count)
+			}
+			removedTotal += totals.Landing.Count
+			if removedTotal == landingCount {
+				break
+			}
+		}
+		if removedTotal != landingCount {
+			t.Fatalf("removed %d landing worktrees across bounded passes, want %d", removedTotal, landingCount)
+		}
+		if len(landingPages) < 2 {
+			t.Fatalf("expected multiple bounded landing registration pages, got %v", landingPages)
+		}
+		for idx, pageSize := range landingPages {
+			if pageSize > maxLandingRegistrationScans {
+				t.Fatalf("landing page %d enumerated %d registrations, exceeds bound %d (pages=%v)", idx+1, pageSize, maxLandingRegistrationScans, landingPages)
+			}
+		}
+		for _, landingPath := range landingPaths {
+			if _, statErr := os.Stat(landingPath); !errors.Is(statErr, fs.ErrNotExist) {
+				t.Fatalf("expired landing worktree still exists: %s (%v)", landingPath, statErr)
+			}
+		}
+		for _, opPath := range operatorPaths {
+			if _, statErr := os.Stat(opPath); statErr != nil {
+				t.Fatalf("operator worktree was disturbed: %s (%v)", opPath, statErr)
+			}
 		}
 	})
 }

@@ -20,6 +20,7 @@ const (
 	maxAttemptRetentionScans       = 32
 	maxAttemptRootScans            = 64
 	maxOwnershipRegistryScans      = 32
+	maxLandingRegistrationScans    = 32
 	maxScratchChildScans           = 32
 	maxRetentionCooldownEntries    = 256
 	initialRetentionFailureBackoff = 30 * time.Minute
@@ -530,7 +531,7 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 			nextRetentionCursor(execStopped, execCursorAfter, execCursorBefore),
 		)
 	}
-	recordError(l.sweepLanding(ctx, root, request, &totals.Landing))
+	recordError(l.sweepLanding(ctx, root, sourceCommonDir, request, &totals.Landing))
 	l.logger.Info("workspace retention sweep", "workdir", l.root, "totals", totals, "errors", len(failures))
 	return totals, errors.Join(failures...)
 }
@@ -765,13 +766,30 @@ func (l *LocalGit) sweepAttemptExecutionDirs(ctx context.Context, root *os.Root,
 	return stopped, lastScope, errors.Join(failures...)
 }
 
-func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, request RetentionRequest, total *RemovalTotal) error {
-	release, err := l.acquireSourceOperation(ctx)
+func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, sourceCommonDir string, request RetentionRequest, total *RemovalTotal) error {
+	if cleanupBatchExhausted(ctx) {
+		return nil
+	}
+	if sourceCommonDir == "" {
+		var err error
+		sourceCommonDir, err = gitCommonDir(ctx, l.sourceRoot)
+		if err != nil {
+			return err
+		}
+	}
+	adminParent := filepath.Join(filepath.Clean(sourceCommonDir), "worktrees")
+	adminRoot, err := os.OpenRoot(adminParent)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	defer release()
-	output, err := l.runGit(ctx, "worktree", "list", "--porcelain", "-z")
+	defer l.closeRetentionRoot(adminRoot)
+	entries, _, _, err := l.landingWorktreePager.nextPage(adminRoot, ".", maxLandingRegistrationScans, true)
+	if l.onRetentionDirPage != nil {
+		l.onRetentionDirPage(adminParent, len(entries))
+	}
 	if err != nil {
 		return err
 	}
@@ -781,16 +799,43 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, request Rete
 		active[legacyIssueKey(issue)] = true
 	}
 	var failures []error
-	for _, entry := range strings.Split(output, "\x00\x00") {
-		var path string
-		locked := false
-		for _, field := range strings.Split(entry, "\x00") {
-			if value, ok := strings.CutPrefix(field, "worktree "); ok {
-				path = value
-			}
-			locked = locked || field == "locked" || strings.HasPrefix(field, "locked ")
+	for _, entry := range entries {
+		if cleanupBatchExhausted(ctx) {
+			break
 		}
-		if locked || path == "" || !pathWithin(l.root, path) {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if _, lockErr := adminRoot.Lstat(filepath.Join(name, "locked")); lockErr == nil {
+			continue
+		} else if !errors.Is(lockErr, fs.ErrNotExist) {
+			failures = append(failures, lockErr)
+			continue
+		}
+		gitdirRel := filepath.Join(name, "gitdir")
+		gitdirInfo, err := adminRoot.Lstat(gitdirRel)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		if !gitdirInfo.Mode().IsRegular() {
+			continue
+		}
+		data, err := adminRoot.ReadFile(gitdirRel)
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		target := filepath.Clean(strings.TrimSpace(string(data)))
+		if target == "" || !filepath.IsAbs(target) || filepath.Base(target) != ".git" {
+			continue
+		}
+		path := filepath.Dir(target)
+		if !pathWithin(l.root, path) {
 			continue
 		}
 		landing := isLandingWorkspacePath(path) && filepath.Dir(filepath.Dir(filepath.Dir(path))) == filepath.Join(l.root, ".detent")
@@ -815,7 +860,8 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, request Rete
 		var size int64
 		var at time.Time
 		if errors.Is(err, fs.ErrNotExist) {
-			at, err = l.missingLandingWorktreeTime(ctx, path)
+			at = gitdirInfo.ModTime()
+			err = nil
 		} else if err == nil {
 			err = retentionDirectory(root, relative)
 			at = info.ModTime()
@@ -838,12 +884,22 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, request Rete
 		if len(pids) > 0 {
 			continue
 		}
+		if !takeCleanupSlot(ctx) {
+			break
+		}
 		if err := preserveLandingRecord(ctx, path); err != nil {
 			failures = append(failures, err)
 			continue
 		}
-		if err := l.removeLandingWorktree(ctx, l.sourceRoot, path); err != nil {
-			failures = append(failures, err)
+		release, lockErr := l.acquireSourceOperation(ctx)
+		if lockErr != nil {
+			failures = append(failures, lockErr)
+			continue
+		}
+		removeErr := l.removeLandingWorktree(ctx, l.sourceRoot, path)
+		release()
+		if removeErr != nil {
+			failures = append(failures, removeErr)
 			continue
 		}
 		total.Count++
@@ -853,36 +909,6 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, request Rete
 		}
 	}
 	return errors.Join(failures...)
-}
-
-func (l *LocalGit) missingLandingWorktreeTime(ctx context.Context, path string) (time.Time, error) {
-	common, err := gitCommonDir(ctx, l.sourceRoot)
-	if err != nil {
-		return time.Time{}, err
-	}
-	parent := filepath.Join(common, "worktrees")
-	entries, err := os.ReadDir(parent)
-	if err != nil {
-		return time.Time{}, err
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		gitdir := filepath.Join(parent, entry.Name(), "gitdir")
-		data, err := os.ReadFile(gitdir)
-		if err != nil {
-			return time.Time{}, err
-		}
-		if filepath.Clean(strings.TrimSpace(string(data))) == filepath.Join(path, ".git") {
-			info, err := os.Stat(gitdir)
-			if err != nil {
-				return time.Time{}, err
-			}
-			return info.ModTime(), nil
-		}
-	}
-	return time.Time{}, fmt.Errorf("landing registration metadata missing: %s", path)
 }
 
 func (l *LocalGit) closeRetentionRoot(root *os.Root) {
