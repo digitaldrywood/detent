@@ -247,7 +247,7 @@ func (r operatorWorkReads) ReadWork(ctx context.Context, name string, request op
 		if request.Cursor != "" {
 			return operatortool.Result{}, operatortool.ErrInvalidArguments
 		}
-		artifacts, err := s.readArtifactReferences(ctx, scope, request.Reference)
+		artifacts, err := s.readArtifactReferences(ctx, scope, request.Reference, "")
 		if err != nil {
 			return operatortool.Result{}, err
 		}

@@ -456,7 +456,7 @@ func verifyDiffPrefix(artifactID string, bundle artifact.GitCapture, objects []a
 }
 
 func (a *nativeArtifacts) latestLogReceiptLocked(ctx context.Context, native *api.NativeClient, artifactID string) (artifact.Reference, bool, error) {
-	refs, err := native.Artifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID))
+	refs, err := native.AttemptArtifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID), a.reservation.AttemptID)
 	if err != nil {
 		return artifact.Reference{}, false, fmt.Errorf("read artifact receipts: %w", err)
 	}
@@ -673,7 +673,7 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 }
 
 func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *api.NativeClient, attemptID, spoolDir string) error {
-	refs, err := native.Artifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID))
+	refs, err := native.AttemptArtifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID), attemptID)
 	if err != nil {
 		return fmt.Errorf("read artifact receipts: %w", err)
 	}
@@ -789,7 +789,7 @@ func reconcileUnconfiguredArtifacts(ctx context.Context, native *api.NativeClien
 	if scope.WorkItemID == "" || scope.AttemptID == "" {
 		return nil
 	}
-	refs, err := native.Artifacts(ctx, tracker.NativeWorkItemID(scope.WorkItemID))
+	refs, err := native.AttemptArtifacts(ctx, tracker.NativeWorkItemID(scope.WorkItemID), scope.AttemptID)
 	if err != nil {
 		return fmt.Errorf("read artifact receipts: %w", err)
 	}
@@ -803,7 +803,7 @@ func reconcileUnconfiguredArtifacts(ctx context.Context, native *api.NativeClien
 }
 
 func (a *nativeArtifacts) reconcileSealedDiffLocked(ctx context.Context, native *api.NativeClient, u artifact.Upload, bundle artifact.GitCapture) (artifact.Upload, error) {
-	refs, err := native.Artifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID))
+	refs, err := native.AttemptArtifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID), a.reservation.AttemptID)
 	if err != nil {
 		return artifact.Upload{}, fmt.Errorf("read artifact receipts: %w", err)
 	}
@@ -1362,7 +1362,7 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 				}
 				u = reconciled
 			} else if a.restored && native != nil {
-				refs, err := native.Artifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID))
+				refs, err := native.AttemptArtifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID), a.reservation.AttemptID)
 				if err != nil {
 					return fmt.Errorf("read artifact receipts: %w", err)
 				}

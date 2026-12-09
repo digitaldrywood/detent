@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/labstack/echo/v4"
 
@@ -96,7 +97,11 @@ func (s ArtifactHTTP) ArtifactReceipt(c echo.Context) error {
 }
 
 func (s ArtifactHTTP) ArtifactReferences(c echo.Context) error {
-	refs, err := s.deps.References(c.Request().Context(), hubscope.NativeRequestScope(c), c.Param("item"))
+	attemptID := strings.TrimSpace(c.QueryParam("attempt_id"))
+	if attemptID != "" && !artifact.ValidID(attemptID, "attempt") {
+		return s.deps.APIError(c, hubapi.NativePublicInvalid("Invalid attempt_id"))
+	}
+	refs, err := s.deps.References(c.Request().Context(), hubscope.NativeRequestScope(c), c.Param("item"), attemptID)
 	if err != nil {
 		return s.deps.APIError(c, err)
 	}
