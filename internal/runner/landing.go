@@ -232,6 +232,10 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 					telemetry.WorkAttemptIDKey, req.WorkAttemptID, "change", target.ChangeID, "version", target.VersionID, "kind", refusal.Kind, "reason", refusal.Reason)
 				refused := r.refusedLanding(req, target, refusal.Kind, refusal.Reason)
 				refused.NativeLanding.ConflictFiles = refusal.ConflictFiles
+				if refusal.Kind == workspace.LandRefusalConflict && len(refusal.ConflictFiles) > 0 {
+					refused.NativeLanding.Path = "merge_resolution_pending"
+					refused.NativeLanding.BaseSHA = result.BaseBefore
+				}
 				if refusal.Kind == workspace.LandRefusalProtected && refusal.TargetBranch != "" && !target.GitHubPullRequest {
 					action := fmt.Sprintf("Allow the runner to push to branch %s in repository %s, or enable GitHub pull request mode for this project. Then resume landing of the reviewed version.", refusal.TargetBranch, target.Repository)
 					refused.NativeLanding.BaseRef = refusal.TargetBranch

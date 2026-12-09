@@ -429,6 +429,8 @@ func TestLandNativeChange(t *testing.T) {
 		wantErr             string
 		wantRecorded        int
 		wantRefusal         string
+		wantPath            string
+		wantBaseSHA         string
 		wantGitHub          bool
 		quota               bool
 		prepared            *NativeLandingTarget
@@ -453,6 +455,8 @@ func TestLandNativeChange(t *testing.T) {
 		{name: "CI waiting retains reviewed identity without recording a merge", stub: landingStub{target: githubTarget}, backend: landingBackend{result: workspace.LandResult{CI: &tracker.NativeLandingCIReceipt{HeadSHA: head, PullRequest: 7, State: "pending", TriggerLabel: "run-full-ci", Triggered: true}}}, wantOutput: RunOutputNativeLandingRefused, wantGitHub: true},
 		{name: "a refusal is reported, not recorded", stub: landingStub{target: target}, backend: landingBackend{err: &workspace.LandRefusal{Kind: workspace.LandRefusalProtected, Reason: "the base branch main refused the push"}},
 			wantOutput: RunOutputNativeLandingRefused, wantRefusal: workspace.LandRefusalProtected},
+		{name: "a native rebase conflict with files requests merge resolution", stub: landingStub{target: target}, backend: landingBackend{result: workspace.LandResult{BaseBefore: strings.Repeat("b", 40)}, err: &workspace.LandRefusal{Kind: workspace.LandRefusalConflict, Reason: "rebasing the reviewed head conflicts", ConflictFiles: []string{"feature.txt"}}},
+			wantOutput: RunOutputNativeLandingRefused, wantRefusal: workspace.LandRefusalConflict, wantPath: "merge_resolution_pending", wantBaseSHA: strings.Repeat("b", 40)},
 		{name: "a GitHub conflict retains reviewed identity without a landing receipt", stub: landingStub{target: NativeLandingTarget{ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: head, Method: "merge", Repository: "https://github.com/example/repo", GitHubPullRequest: true}}, backend: landingBackend{err: &workspace.LandRefusal{Kind: workspace.LandRefusalConflict, Reason: "Pull Request is not mergeable (HTTP 405)"}},
 			wantOutput: RunOutputNativeLandingRefused, wantRefusal: workspace.LandRefusalConflict, wantGitHub: true},
 		{name: "an atomic GitHub head refusal retains reviewed identity without a receipt", stub: landingStub{target: NativeLandingTarget{ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: head, Method: "merge", Repository: "https://github.com/example/repo", GitHubPullRequest: true}}, backend: landingBackend{err: &workspace.LandRefusal{Kind: workspace.LandRefusalHeadMoved, Reason: "Head branch was modified (HTTP 409)"}},
@@ -582,6 +586,9 @@ func TestLandNativeChange(t *testing.T) {
 			}
 			if result.NativeLanding.RefusalKind != test.wantRefusal || result.NativeLanding.Landed != (test.wantRefusal == "" && !test.gateFailure && backend.result.CI == nil) {
 				t.Fatalf("landing = %#v", result.NativeLanding)
+			}
+			if test.wantPath != "" && result.NativeLanding.Path != test.wantPath || test.wantBaseSHA != "" && result.NativeLanding.BaseSHA != test.wantBaseSHA {
+				t.Fatalf("landing path/base = (%q, %q), want (%q, %q)", result.NativeLanding.Path, result.NativeLanding.BaseSHA, test.wantPath, test.wantBaseSHA)
 			}
 			if result.NativeLanding.ChangeID != target.ChangeID || result.NativeLanding.VersionID != target.VersionID || result.NativeLanding.HeadSHA != head || test.wantRefusal != "" && result.NativeLanding.MergeSHA != "" {
 				t.Fatalf("landing lost exact reviewed identity or invented a merge: %#v", result.NativeLanding)
