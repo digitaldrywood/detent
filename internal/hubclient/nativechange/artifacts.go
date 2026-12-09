@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
@@ -23,12 +25,16 @@ type nativeArtifacts struct {
 	client        *artifact.Client
 	directory     string
 	base          string
+	head          string
 	finished      bool
 	incomplete    bool
 	restored      bool
 	spooledChunks int
 	uploaded      int64
 	sequence      int
+	diffSequence  int
+	diffBytes     int64
+	diffManifest  *artifact.Manifest
 	reservation   artifact.Reservation
 	log           artifact.Upload
 	diff          artifact.Upload
@@ -36,13 +42,29 @@ type nativeArtifacts struct {
 	capture       func(context.Context, string, string) (artifact.GitCapture, error)
 }
 
-func (e *nativeExecution) attemptDiffBase() string {
+func (e *nativeExecution) attemptDiffCommits() (base, head string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.lastDiff != nil && artifact.ValidHash(e.lastDiff.BaseSHA, 40) {
-		return e.lastDiff.BaseSHA
+	if e.lastDiff != nil {
+		if artifact.ValidHash(e.lastDiff.BaseSHA, 40) {
+			base = e.lastDiff.BaseSHA
+		}
+		if artifact.ValidHash(e.lastDiff.HeadSHA, 40) {
+			head = e.lastDiff.HeadSHA
+		}
 	}
-	return ""
+	if e.change != nil {
+		if base == "" && artifact.ValidHash(e.change.BaseSHA, 40) {
+			base = e.change.BaseSHA
+		}
+		if head == "" && artifact.ValidHash(e.change.HeadSHA, 40) {
+			head = e.change.HeadSHA
+		}
+	}
+	if head == "" && artifact.ValidHash(e.worktreeHead, 40) {
+		head = e.worktreeHead
+	}
+	return base, head
 }
 
 func (a *nativeArtifacts) bindServiceLocked(ctx context.Context, client *api.Client, native *api.NativeClient, lease tracker.NativeLease, data tracker.NativeRunData) (bool, error) {
@@ -151,6 +173,150 @@ func localFrozenPrefixMatches(spoolDir string, objects int, totalBytes int64) (b
 	return frozenBytes == totalBytes, nil
 }
 
+func readArtifactManifest(ctx context.Context, native *api.NativeClient, ref artifact.Reference) (artifact.Manifest, error) {
+	grant, err := native.ArtifactGrant(ctx, tracker.NativeWorkItemID(ref.WorkItemID), ref.ArtifactID, ref.Revision)
+	if err != nil {
+		return artifact.Manifest{}, fmt.Errorf("request artifact read grant %s rev %d: %w", ref.ArtifactID, ref.Revision, err)
+	}
+	if !artifact.ValidOrigin(grant.Origin) || grant.SHA256 != ref.SHA256 {
+		return artifact.Manifest{}, fmt.Errorf("verify artifact read grant %s rev %d: %w", ref.ArtifactID, ref.Revision, artifact.ErrIntegrity)
+	}
+	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
+	httpClient := &http.Client{
+		Transport:     transport,
+		Timeout:       30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	path := fmt.Sprintf("/v1/artifacts/%s/manifests/%d", ref.ArtifactID, ref.Revision)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, grant.Origin+path, nil)
+	if err != nil {
+		return artifact.Manifest{}, fmt.Errorf("build artifact manifest request: %w", artifact.ErrInvalid)
+	}
+	req.Header.Set("Authorization", "Bearer "+grant.Token)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return artifact.Manifest{}, fmt.Errorf("fetch artifact manifest %s rev %d: %w", ref.ArtifactID, ref.Revision, artifact.ErrStorage)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusNotFound {
+			return artifact.Manifest{}, fmt.Errorf("fetch artifact manifest %s rev %d: %w", ref.ArtifactID, ref.Revision, artifact.ErrMissing)
+		}
+		return artifact.Manifest{}, fmt.Errorf("fetch artifact manifest %s rev %d (status %d): %w", ref.ArtifactID, ref.Revision, resp.StatusCode, artifact.ErrStorage)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, artifact.MaxManifestBytes+1))
+	if err != nil || int64(len(raw)) > artifact.MaxManifestBytes {
+		return artifact.Manifest{}, fmt.Errorf("read artifact manifest %s rev %d: %w", ref.ArtifactID, ref.Revision, artifact.ErrIntegrity)
+	}
+	if artifact.Digest(raw) != ref.SHA256 {
+		return artifact.Manifest{}, fmt.Errorf("verify artifact manifest digest %s rev %d: %w", ref.ArtifactID, ref.Revision, artifact.ErrIntegrity)
+	}
+	var manifest artifact.Manifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return artifact.Manifest{}, fmt.Errorf("decode artifact manifest %s rev %d: %w", ref.ArtifactID, ref.Revision, artifact.ErrIntegrity)
+	}
+	if manifest.Scope != ref.Scope || manifest.ArtifactID != ref.ArtifactID || manifest.Revision != ref.Revision || manifest.Kind != ref.Kind || manifest.TotalBytes != ref.Bytes || len(manifest.Objects) != ref.Objects {
+		return artifact.Manifest{}, fmt.Errorf("verify artifact manifest %s rev %d: %w", ref.ArtifactID, ref.Revision, artifact.ErrIntegrity)
+	}
+	if manifest.Kind == "log" || manifest.State == "complete" {
+		if err := manifest.Validate(); err != nil {
+			return artifact.Manifest{}, fmt.Errorf("validate artifact manifest %s rev %d: %w", ref.ArtifactID, ref.Revision, artifact.ErrIntegrity)
+		}
+	}
+	return manifest, nil
+}
+
+func verifyLocalLogPrefix(ctx context.Context, native *api.NativeClient, spoolDir string, ref artifact.Reference) (localExists bool, verified bool, resultErr error) {
+	if spoolDir == "" {
+		return false, false, nil
+	}
+	logPath := filepath.Join(spoolDir, "log")
+	info, err := os.Stat(logPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	if info.Size() == 0 {
+		return false, false, nil
+	}
+	if ref.Objects == 0 {
+		if ref.Bytes != 0 {
+			return true, false, fmt.Errorf("verify log artifact receipt %s: %w", ref.ArtifactID, artifact.ErrIntegrity)
+		}
+		return true, true, nil
+	}
+	if info.Size() < ref.Bytes {
+		return true, false, fmt.Errorf("reconcile log artifact %s: local log size %d is shorter than acknowledged prefix %d: %w", ref.ArtifactID, info.Size(), ref.Bytes, artifact.ErrConflict)
+	}
+	manifest, err := readArtifactManifest(ctx, native, ref)
+	if err != nil {
+		return true, false, err
+	}
+	file, err := os.Open(logPath)
+	if err != nil {
+		return true, false, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
+	var offset int64
+	for seq, obj := range manifest.Objects {
+		if obj.Sequence != seq || obj.Offset != offset || obj.Size < 0 {
+			return true, false, fmt.Errorf("verify log manifest %s object %d: %w", ref.ArtifactID, seq, artifact.ErrIntegrity)
+		}
+		buf := make([]byte, obj.Size)
+		if _, err := file.ReadAt(buf, offset); err != nil {
+			return true, false, fmt.Errorf("read local log prefix part %d: %w", seq, err)
+		}
+		if artifact.Digest(buf) != obj.SHA256 {
+			return true, false, fmt.Errorf("reconcile log artifact %s: local log prefix mismatch at part %d: %w", ref.ArtifactID, seq, artifact.ErrIntegrity)
+		}
+		frozen, frozenErr := os.ReadFile(filepath.Join(spoolDir, "part-"+strconv.Itoa(seq)))
+		if frozenErr == nil && !bytes.Equal(frozen, buf) {
+			return true, false, fmt.Errorf("reconcile log artifact %s: frozen part %d mismatch: %w", ref.ArtifactID, seq, artifact.ErrIntegrity)
+		}
+		if frozenErr != nil && !errors.Is(frozenErr, os.ErrNotExist) {
+			return true, false, frozenErr
+		}
+		offset += obj.Size
+	}
+	if offset != ref.Bytes {
+		return true, false, fmt.Errorf("verify log manifest %s total bytes: %w", ref.ArtifactID, artifact.ErrIntegrity)
+	}
+	return true, true, nil
+}
+
+func verifyDiffPrefix(artifactID string, bundle artifact.GitCapture, committed int, committedBytes int64, manifest *artifact.Manifest) error {
+	if committed == 0 {
+		return nil
+	}
+	if len(bundle.Parts) < committed {
+		return fmt.Errorf("verify diff artifact %s: captured %d parts, fewer than acknowledged %d: %w", artifactID, len(bundle.Parts), committed, artifact.ErrConflict)
+	}
+	var prefixBytes int64
+	for i := range committed {
+		part := bundle.Parts[i]
+		if part.Sequence != i {
+			return fmt.Errorf("verify diff artifact %s: part %d sequence %d mismatch: %w", artifactID, i, part.Sequence, artifact.ErrIntegrity)
+		}
+		prefixBytes += int64(len(part.Data))
+		if manifest != nil {
+			if i >= len(manifest.Objects) {
+				return fmt.Errorf("verify diff artifact %s: manifest missing part %d: %w", artifactID, i, artifact.ErrIntegrity)
+			}
+			obj := manifest.Objects[i]
+			if obj.Sequence != part.Sequence || obj.Size != int64(len(part.Data)) || obj.SHA256 != part.SHA256 || obj.MediaType != part.MediaType || obj.Path != part.Path || obj.Side != part.Side {
+				return fmt.Errorf("verify diff artifact %s: captured part %d does not match acknowledged manifest: %w", artifactID, i, artifact.ErrIntegrity)
+			}
+		}
+	}
+	if prefixBytes != committedBytes {
+		return fmt.Errorf("verify diff artifact %s: captured prefix bytes %d != acknowledged %d: %w", artifactID, prefixBytes, committedBytes, artifact.ErrIntegrity)
+	}
+	return nil
+}
+
 func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *api.NativeClient, attemptID, spoolDir string) error {
 	refs, err := native.Artifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID))
 	if err != nil {
@@ -185,12 +351,20 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 			if ref.Availability != "available" || ref.Objects < 0 || ref.Bytes < 0 || ref.Kind != "log" {
 				return fmt.Errorf("verify log artifact receipt: %w", artifact.ErrIntegrity)
 			}
-			matched, err := localFrozenPrefixMatches(spoolDir, ref.Objects, ref.Bytes)
+			finalized := u.State == "complete" || u.State == "interrupted" || ref.State == "complete" || ref.State == "interrupted"
+			frozenMatched, err := localFrozenPrefixMatches(spoolDir, ref.Objects, ref.Bytes)
 			if err != nil {
 				return err
 			}
-			if u.ManifestRevision > ref.Revision && !matched {
+			if u.ManifestRevision > ref.Revision && !frozenMatched {
 				return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d (receipt revision %d): %w", u.ArtifactID, u.ManifestRevision, ref.Revision, artifact.ErrConflict)
+			}
+			var logExists, prefixVerified bool
+			if !finalized && ref.Objects > 0 {
+				logExists, prefixVerified, err = verifyLocalLogPrefix(ctx, native, spoolDir, ref)
+				if err != nil {
+					return err
+				}
 			}
 			a.log = u
 			if a.log.State == "" && (ref.State == "complete" || ref.State == "interrupted") {
@@ -198,9 +372,9 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 			}
 			a.sequence = ref.Objects
 			if ref.Objects > 0 {
-				if matched {
+				if prefixVerified {
 					a.uploaded = ref.Bytes
-				} else {
+				} else if !logExists {
 					a.uploaded = 0
 					if a.log.State != "complete" {
 						a.incomplete = true
@@ -238,7 +412,16 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 			}
 			if ref.State == "complete" && (u.State == "complete" || u.State == "") {
 				u.State = "complete"
-				a.diff = u
+			}
+			a.diff = u
+			a.diffSequence = ref.Objects
+			a.diffBytes = ref.Bytes
+			if u.State != "complete" && ref.Objects > 0 && u.ManifestRevision >= ref.Revision && u.ManifestRevision > 0 {
+				manifest, err := readArtifactManifest(ctx, native, ref)
+				if err != nil {
+					return err
+				}
+				a.diffManifest = &manifest
 			}
 		} else if u.ManifestRevision > 0 {
 			return fmt.Errorf("reconcile diff artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
@@ -251,7 +434,7 @@ func (e *nativeExecution) reconcileArtifacts(ctx context.Context) error {
 	if e.scheduler == nil || e.scheduler.client == nil || e.claim.source == nil || e.claim.source.NativeClient() == nil {
 		return nil
 	}
-	diffBase := e.attemptDiffBase()
+	diffBase, diffHead := e.attemptDiffCommits()
 	a := &e.artifacts
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -261,6 +444,9 @@ func (e *nativeExecution) reconcileArtifacts(ctx context.Context) error {
 	}
 	if a.base == "" && diffBase != "" {
 		a.base = diffBase
+	}
+	if a.head == "" && diffHead != "" {
+		a.head = diffHead
 	}
 	a.restored = true
 	if err := a.reconcileWithHubLocked(ctx, e.claim.source.NativeClient(), e.data.AttemptID, a.directory); err != nil {
@@ -287,12 +473,15 @@ func (a *nativeArtifacts) captureGit(ctx context.Context, directory, base, head 
 }
 
 func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string) error {
-	diffBase := e.attemptDiffBase()
+	diffBase, diffHead := e.attemptDiffCommits()
 	a := &e.artifacts
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.directory != "" {
 		return nil
+	}
+	if a.restored && a.head == "" && diffHead != "" {
+		a.head = diffHead
 	}
 	client := e.scheduler.client
 	native := e.claim.source.NativeClient()
@@ -489,7 +678,7 @@ func (e *nativeExecution) FinalizeArtifacts(ctx context.Context, directory strin
 }
 
 func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, directory string, expected int) error {
-	diffBase := e.attemptDiffBase()
+	diffBase, diffHead := e.attemptDiffCommits()
 	a := &e.artifacts
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -519,7 +708,14 @@ func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, d
 		a.directory = spoolDir
 	}
 	var bundle artifact.GitCapture
+	loadedSavedDiff := false
 	if a.diff.State != "complete" {
+		if a.base == "" && diffBase != "" {
+			a.base = diffBase
+		}
+		if a.restored && a.head == "" && diffHead != "" {
+			a.head = diffHead
+		}
 		var bundlePath string
 		if a.directory != "" {
 			bundlePath = filepath.Join(a.directory, "diff.json")
@@ -533,18 +729,35 @@ func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, d
 			if err := json.Unmarshal(saved, &bundle); err != nil {
 				return errors.Join(artifact.ErrIntegrity, err)
 			}
-		} else if errors.Is(err, os.ErrNotExist) {
-			if a.base == "" && diffBase != "" {
-				a.base = diffBase
+			if a.base != "" && bundle.Capture.Base != a.base || a.head != "" && bundle.Capture.Head != a.head {
+				a.incomplete = true
+				return fmt.Errorf("verify saved artifact diff: %w", artifact.ErrIntegrity)
 			}
+			loadedSavedDiff = true
+		} else if errors.Is(err, os.ErrNotExist) {
 			if a.base == "" || directory == "" && a.capture == nil {
 				a.incomplete = true
 				return fmt.Errorf("capture artifact diff: missing base or workspace: %w", artifact.ErrMissing)
 			}
-			bundle, err = a.captureGit(ctx, directory, a.base, "HEAD")
+			headRef := a.head
+			if headRef == "" {
+				if a.restored {
+					a.incomplete = true
+					return fmt.Errorf("capture artifact diff: missing recorded head: %w", artifact.ErrMissing)
+				}
+				headRef = "HEAD"
+			}
+			bundle, err = a.captureGit(ctx, directory, a.base, headRef)
 			if err != nil {
 				a.incomplete = true
+				if (a.restored || artifact.ValidHash(headRef, 40)) && errors.Is(err, artifact.ErrInvalid) {
+					return fmt.Errorf("capture artifact diff %s..%s: %w", a.base, headRef, errors.Join(artifact.ErrMissing, err))
+				}
 				return err
+			}
+			if bundle.Capture.Base != a.base || artifact.ValidHash(headRef, 40) && bundle.Capture.Head != headRef {
+				a.incomplete = true
+				return fmt.Errorf("verify captured artifact diff %s..%s: %w", a.base, headRef, artifact.ErrIntegrity)
 			}
 			if bundlePath != "" {
 				data, err := json.Marshal(bundle)
@@ -557,6 +770,11 @@ func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, d
 			}
 		} else {
 			return err
+		}
+		if a.diffSequence > 0 {
+			if err := verifyDiffPrefix(a.diff.ArtifactID, bundle, a.diffSequence, a.diffBytes, a.diffManifest); err != nil {
+				return err
+			}
 		}
 	}
 	if err := a.flush(ctx, true); err != nil {
@@ -576,27 +794,37 @@ func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, d
 		a.log.State = state
 	}
 	if a.diff.State != "complete" {
-		r := a.reservation
-		r.Kind, r.Key = "diff", e.data.AttemptID+":diff"
-		u, err := a.client.Reserve(ctx, r)
-		if err != nil {
-			return err
+		if a.diff.ArtifactID == "" {
+			r := a.reservation
+			r.Kind, r.Key = "diff", e.data.AttemptID+":diff"
+			u, err := a.client.Reserve(ctx, r)
+			if err != nil {
+				return err
+			}
+			if !artifact.ValidID(u.ArtifactID, "artifact") || !uploadMatchesReservation(u, r) {
+				return fmt.Errorf("verify diff artifact reservation: %w", artifact.ErrIntegrity)
+			}
+			if u.ManifestRevision > 0 && a.diffSequence == 0 && !loadedSavedDiff {
+				return fmt.Errorf("reconcile diff artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
+			}
+			a.diff = u
 		}
-		if !artifact.ValidID(u.ArtifactID, "artifact") || !uploadMatchesReservation(u, r) {
-			return fmt.Errorf("verify diff artifact reservation: %w", artifact.ErrIntegrity)
-		}
-		if u.State != "complete" {
-			for _, part := range bundle.Parts {
-				if _, err := a.client.Append(ctx, u.ArtifactID, part); err != nil {
+		if a.diff.State != "complete" {
+			if err := verifyDiffPrefix(a.diff.ArtifactID, bundle, a.diffSequence, a.diffBytes, a.diffManifest); err != nil {
+				return err
+			}
+			for _, part := range bundle.Parts[a.diffSequence:] {
+				if _, err := a.client.Append(ctx, a.diff.ArtifactID, part); err != nil {
 					return err
 				}
+				a.diffSequence++
+				a.diffBytes += int64(len(part.Data))
 			}
 		}
-		if _, err := a.client.Finalize(ctx, u.ArtifactID, "complete", &bundle.Capture); err != nil {
+		if _, err := a.client.Finalize(ctx, a.diff.ArtifactID, "complete", &bundle.Capture); err != nil {
 			return err
 		}
-		u.State = "complete"
-		a.diff = u
+		a.diff.State = "complete"
 	}
 	a.finished = true
 	return nil
