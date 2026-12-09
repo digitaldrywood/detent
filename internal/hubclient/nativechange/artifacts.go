@@ -375,8 +375,11 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 	logRefs := make(map[string]artifact.Reference)
 	diffRefs := make(map[string]artifact.Reference)
 	for _, ref := range refs {
-		if ref.Scope != a.reservation.Scope || ref.ServiceID != a.reservation.ServiceID {
+		if ref.Scope != a.reservation.Scope {
 			continue
+		}
+		if ref.ServiceID != a.reservation.ServiceID {
+			return fmt.Errorf("reconcile artifact %s: receipt service %s does not match configured service %s: %w", ref.ArtifactID, ref.ServiceID, a.reservation.ServiceID, artifact.ErrConflict)
 		}
 		switch ref.Kind {
 		case "log":
@@ -506,17 +509,88 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 	return nil
 }
 
+func reconcileUnconfiguredArtifacts(ctx context.Context, native *api.NativeClient, scope artifact.Scope) error {
+	if scope.WorkItemID == "" || scope.AttemptID == "" {
+		return nil
+	}
+	refs, err := native.Artifacts(ctx, tracker.NativeWorkItemID(scope.WorkItemID))
+	if err != nil {
+		return fmt.Errorf("read artifact receipts: %w", err)
+	}
+	for _, ref := range refs {
+		if ref.Scope != scope {
+			continue
+		}
+		return fmt.Errorf("reconcile artifact %s on service %s: artifact service unavailable: %w", ref.ArtifactID, ref.ServiceID, artifact.ErrMissing)
+	}
+	return nil
+}
+
+func (a *nativeArtifacts) reconcileSealedDiffLocked(ctx context.Context, native *api.NativeClient, u artifact.Upload, bundle artifact.GitCapture) (artifact.Upload, error) {
+	refs, err := native.Artifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID))
+	if err != nil {
+		return artifact.Upload{}, fmt.Errorf("read artifact receipts: %w", err)
+	}
+	var latest artifact.Reference
+	found := false
+	for _, ref := range refs {
+		if ref.Scope != a.reservation.Scope || ref.ServiceID != a.reservation.ServiceID || ref.Kind != "diff" || ref.ArtifactID != u.ArtifactID {
+			continue
+		}
+		if !found || ref.Revision > latest.Revision {
+			latest = ref
+			found = true
+		}
+	}
+	if !found || u.ManifestRevision > latest.Revision {
+		return artifact.Upload{}, fmt.Errorf("reconcile diff artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
+	}
+	if latest.Availability != "available" || latest.Objects < 0 || latest.Bytes < 0 || latest.Kind != "diff" {
+		return artifact.Upload{}, fmt.Errorf("verify diff artifact receipt: %w", artifact.ErrIntegrity)
+	}
+	manifest, err := readArtifactManifest(ctx, native, latest)
+	if err != nil {
+		return artifact.Upload{}, err
+	}
+	if manifest.Capture == nil || *manifest.Capture != bundle.Capture {
+		return artifact.Upload{}, fmt.Errorf("verify sealed diff artifact %s capture: %w", u.ArtifactID, artifact.ErrIntegrity)
+	}
+	if err := verifyDiffPrefix(u.ArtifactID, bundle, manifest.Objects); err != nil {
+		return artifact.Upload{}, err
+	}
+	if manifest.State == "complete" && len(manifest.Objects) != len(bundle.Parts) {
+		return artifact.Upload{}, fmt.Errorf("verify sealed diff artifact %s: sealed %d objects != captured %d parts: %w", u.ArtifactID, len(manifest.Objects), len(bundle.Parts), artifact.ErrIntegrity)
+	}
+	if latest.State == "complete" && (u.State == "complete" || u.State == "") {
+		u.State = "complete"
+	}
+	a.diffSequence = latest.Objects
+	a.diffBytes = latest.Bytes
+	a.diffObjects = manifest.Objects
+	return u, nil
+}
+
 func (e *nativeExecution) reconcileArtifacts(ctx context.Context) error {
 	if e.scheduler == nil || e.scheduler.client == nil || e.claim.source == nil || e.claim.source.NativeClient() == nil {
 		return nil
 	}
 	diffBase, diffHead := e.attemptDiffCommits()
+	native := e.claim.source.NativeClient()
 	a := &e.artifacts
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	configured, err := a.bindServiceLocked(ctx, e.scheduler.client, e.claim.source.NativeClient(), e.claim.lease, e.data)
-	if err != nil || !configured {
+	configured, err := a.bindServiceLocked(ctx, e.scheduler.client, native, e.claim.lease, e.data)
+	if err != nil {
 		return err
+	}
+	if !configured {
+		return reconcileUnconfiguredArtifacts(ctx, native, artifact.Scope{
+			OrganizationID: string(native.OrganizationID()),
+			ProjectID:      string(native.ProjectID()),
+			WorkItemID:     string(e.claim.lease.WorkItemID),
+			RunID:          e.data.RunID,
+			AttemptID:      e.data.AttemptID,
+		})
 	}
 	if a.base == "" && diffBase != "" {
 		a.base = diffBase
@@ -525,7 +599,7 @@ func (e *nativeExecution) reconcileArtifacts(ctx context.Context) error {
 		a.head = diffHead
 	}
 	a.restored = true
-	if err := a.reconcileWithHubLocked(ctx, e.claim.source.NativeClient(), e.data.AttemptID, a.directory); err != nil {
+	if err := a.reconcileWithHubLocked(ctx, native, e.data.AttemptID, a.directory); err != nil {
 		return err
 	}
 	if a.log.State != "complete" {
@@ -562,8 +636,20 @@ func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string
 	client := e.scheduler.client
 	native := e.claim.source.NativeClient()
 	configured, err := a.bindServiceLocked(ctx, client, native, e.claim.lease, e.data)
-	if err != nil || !configured {
+	if err != nil {
 		return err
+	}
+	if !configured {
+		if e.reconnecting {
+			return reconcileUnconfiguredArtifacts(ctx, native, artifact.Scope{
+				OrganizationID: string(native.OrganizationID()),
+				ProjectID:      string(native.ProjectID()),
+				WorkItemID:     string(e.claim.lease.WorkItemID),
+				RunID:          e.data.RunID,
+				AttemptID:      e.data.AttemptID,
+			})
+		}
+		return nil
 	}
 	journalRoot := directory
 	if a.capture != nil {
@@ -790,7 +876,6 @@ func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, d
 		a.directory = spoolDir
 	}
 	var bundle artifact.GitCapture
-	loadedSavedDiff := false
 	if a.diff.State != "complete" {
 		if a.base == "" && diffBase != "" {
 			a.base = diffBase
@@ -815,7 +900,6 @@ func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, d
 				a.incomplete = true
 				return fmt.Errorf("verify saved artifact diff: %w", artifact.ErrIntegrity)
 			}
-			loadedSavedDiff = true
 		} else if errors.Is(err, os.ErrNotExist) {
 			if a.base == "" || directory == "" && a.capture == nil {
 				a.incomplete = true
@@ -863,8 +947,15 @@ func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, d
 			if !artifact.ValidID(u.ArtifactID, "artifact") || !uploadMatchesReservation(u, r) {
 				return fmt.Errorf("verify diff artifact reservation: %w", artifact.ErrIntegrity)
 			}
-			if u.ManifestRevision > 0 && a.diffSequence == 0 && !loadedSavedDiff {
-				return fmt.Errorf("reconcile diff artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
+			if u.ManifestRevision > 0 {
+				if e.claim.source == nil || e.claim.source.NativeClient() == nil {
+					return fmt.Errorf("reconcile diff artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
+				}
+				reconciled, err := a.reconcileSealedDiffLocked(ctx, e.claim.source.NativeClient(), u, bundle)
+				if err != nil {
+					return err
+				}
+				u = reconciled
 			}
 			a.diff = u
 		}

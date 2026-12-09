@@ -199,9 +199,11 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 		omitDiffBase           bool
 		advanceCloneHead       bool
 		missingRecordedHead    bool
-		partialDiffPart0       bool
-		mismatchPartialDiff    bool
-		secondRestartTail      string
+		partialDiffPart0        bool
+		mismatchPartialDiff     bool
+		sealDiffWithoutPublish  bool
+		clearReplacementService bool
+		secondRestartTail       string
 		appendAfterResume      string
 		prepareAfterResume     bool
 		emptyWorkspace         bool
@@ -345,6 +347,20 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			emptyWorkspace:    true,
 			expectFinalizeErr: artifact.ErrMissing,
 		},
+		{
+			name:                   "unacknowledged sealed diff rejects both initial and retried finalization until Hub receipt arrives",
+			publishAfterPart0:      true,
+			sealDiffWithoutPublish: true,
+			wantLogState:           "interrupted",
+			wantLogObjects:         1,
+			wantResumeParts:        0,
+		},
+		{
+			name:                    "replacement runner with empty artifact service rejects restore when acknowledged receipt exists",
+			publishAfterPart0:       true,
+			clearReplacementService: true,
+			expectRestoreErr:        artifact.ErrMissing,
+		},
 	}
 
 	for _, tc := range scenarios {
@@ -459,6 +475,27 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tc.sealDiffWithoutPublish {
+				bundle, err := artifact.CaptureGit(ctx, dir1, base, head, 3)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := e1.artifacts.reservation
+				r.Kind, r.Key = "diff", e1.data.AttemptID+":diff"
+				u, err := e1.artifacts.client.Reserve(ctx, r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				origDiffID = u.ArtifactID
+				for _, part := range bundle.Parts {
+					if _, err := e1.artifacts.client.Append(ctx, origDiffID, part); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := e1.artifacts.client.Finalize(ctx, origDiffID, "complete", &bundle.Capture); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.finalizeOnOriginal {
 				if err := e1.FinalizeArtifacts(ctx, dir1); err != nil {
 					t.Fatal(err)
@@ -516,7 +553,11 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			fixtureArtifactConfiguration(t, replacement, tracked.serviceID, 4<<20)
+			if tc.clearReplacementService {
+				fixtureArtifactConfiguration(t, replacement, "", 0)
+			} else {
+				fixtureArtifactConfiguration(t, replacement, tracked.serviceID, 4<<20)
+			}
 			_, restoreErr := replacement.RestoreCompletion(ctx, orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, claimed, nil)
 			if tc.expectRestoreErr != nil {
 				if !errors.Is(restoreErr, tc.expectRestoreErr) {
@@ -593,6 +634,23 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				}
 			}
 
+			if tc.sealDiffWithoutPublish {
+				if err := e2.FinalizeArtifacts(ctx, dir2); !errors.Is(err, artifact.ErrConflict) {
+					t.Fatalf("first FinalizeArtifacts with unacknowledged sealed diff = %v, want %v", err, artifact.ErrConflict)
+				}
+				if e2.artifacts.finished {
+					t.Fatal("first FinalizeArtifacts with unacknowledged sealed diff marked artifacts finished")
+				}
+				if err := e2.FinalizeArtifacts(ctx, dir2); !errors.Is(err, artifact.ErrConflict) {
+					t.Fatalf("second FinalizeArtifacts with unacknowledged sealed diff = %v, want %v", err, artifact.ErrConflict)
+				}
+				if e2.artifacts.finished {
+					t.Fatal("second FinalizeArtifacts with unacknowledged sealed diff marked artifacts finished")
+				}
+				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
+					t.Fatal(err)
+				}
+			}
 			finalizeErr := e2.FinalizeArtifacts(ctx, dir2)
 			if tc.expectFinalizeErr != nil {
 				if !errors.Is(finalizeErr, tc.expectFinalizeErr) {
@@ -640,6 +698,19 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				for i, call := range diffParts {
 					if call.Sequence != i+1 {
 						t.Fatalf("resumed diff part[%d] sequence = %d, want %d (all=%+v)", i, call.Sequence, i+1, diffParts)
+					}
+				}
+			}
+			if tc.sealDiffWithoutPublish {
+				if e2.artifacts.diff.ArtifactID != origDiffID {
+					t.Fatalf("reconciled sealed diff upload identity = %q, want %q", e2.artifacts.diff.ArtifactID, origDiffID)
+				}
+				if len(diffParts) != 0 {
+					t.Fatalf("reconciled sealed diff uploaded duplicate parts: %+v", diffParts)
+				}
+				for _, finalizedID := range resumeFinalizes {
+					if finalizedID == origDiffID {
+						t.Fatalf("reconciled sealed diff finalized again: %+v", resumeFinalizes)
 					}
 				}
 			}
