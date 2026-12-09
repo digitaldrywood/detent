@@ -1387,6 +1387,7 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 		finalizeAll                         bool
 		clearReplacementService             bool
 		seedPriorArtifacts                  int
+		seedSameAttemptVersionArtifacts     int
 		wantRestoreErr                      error
 		wantErr                             error
 		wantSettled                         bool
@@ -1502,6 +1503,23 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			wantSettled:                      true,
 			wantLogState:                     "interrupted",
 			wantFinalizes:                    1,
+		},
+		{
+			name:                            "acknowledged log with 64 same-attempt version-scoped artifacts and unset artifact service fails RestoreCompletion",
+			publishLogPart0:                 true,
+			seedSameAttemptVersionArtifacts: 64,
+			clearReplacementService:         true,
+			wantRestoreErr:                  artifact.ErrMissing,
+			wantSettled:                     false,
+		},
+		{
+			name:                            "acknowledged uploading log and finalized diff with 64 same-attempt version-scoped artifacts finalize interrupted and settle on PrepareFinish",
+			publishLogPart0:                 true,
+			finalizeDiffOnly:                true,
+			seedSameAttemptVersionArtifacts: 64,
+			wantSettled:                     true,
+			wantLogState:                    "interrupted",
+			wantFinalizes:                   1,
 		},
 		{
 			name:             "acknowledged uploading log with finalized diff finalizes interrupted and settles on PrepareFinish",
@@ -1626,7 +1644,8 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			savedCompletion := e1.CompletionState()
 			targetLogID := e1.artifacts.log.ArtifactID
 			targetAttemptID := e1.data.AttemptID
-			if tc.seedPriorArtifacts > 0 {
+			targetRunID := e1.data.RunID
+			if tc.seedPriorArtifacts > 0 || tc.seedSameAttemptVersionArtifacts > 0 {
 				now := h.clock().UTC()
 				h.reopen(func(w tenantstore.Writer) error {
 					for i := range tc.seedPriorArtifacts {
@@ -1653,6 +1672,34 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 							ObservedAt:   now,
 						}
 						if _, err := w.AppendArtifactReference(ctx, priorRef); err != nil {
+							return err
+						}
+					}
+					for i := range tc.seedSameAttemptVersionArtifacts {
+						versionRef := artifact.Reference{
+							SchemaVersion: 1,
+							Scope: artifact.Scope{
+								OrganizationID: string(h.organization),
+								ProjectID:      string(h.project),
+								WorkItemID:     issue.ID,
+								RunID:          targetRunID,
+								AttemptID:      targetAttemptID,
+								VersionID:      artifact.NewID("version"),
+							},
+							ServiceID:    tracked.serviceID,
+							ArtifactID:   fmt.Sprintf("artifact_0000000000000000000000000000%04x", tc.seedPriorArtifacts+i+1),
+							ManifestID:   artifact.NewID("manifest"),
+							Revision:     1,
+							SHA256:       artifact.Digest([]byte(fmt.Sprintf("same-attempt-version-artifact-%d", i+1))),
+							Kind:         "screenshot",
+							State:        "complete",
+							Availability: "available",
+							Bytes:        16,
+							Objects:      1,
+							ExpiresAt:    now.Add(24 * time.Hour),
+							ObservedAt:   now,
+						}
+						if _, err := w.AppendArtifactReference(ctx, versionRef); err != nil {
 							return err
 						}
 					}
@@ -1688,7 +1735,7 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			} else {
 				fixtureArtifactConfiguration(t, replacement, tracked.serviceID, 4<<20)
 			}
-			if tc.seedPriorArtifacts > 0 && tc.publishLogPart0 {
+			if (tc.seedPriorArtifacts > 0 || tc.seedSameAttemptVersionArtifacts > 0) && tc.publishLogPart0 {
 				assertDisplacedFromUnfiltered()
 			}
 			_, restoreErr := replacement.RestoreCompletion(ctx, orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, claimed, savedCompletion)
@@ -1764,7 +1811,7 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
 					t.Fatal(err)
 				}
-				if tc.seedPriorArtifacts > 0 {
+				if tc.seedPriorArtifacts > 0 || tc.seedSameAttemptVersionArtifacts > 0 {
 					assertDisplacedFromUnfiltered()
 				}
 			}

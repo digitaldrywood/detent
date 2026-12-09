@@ -64,7 +64,21 @@ func TestArtifactReferencesAreImmutableAndTenantScoped(t *testing.T) {
 				t.Fatalf("created reference = %+v, want %+v", created, reference)
 			}
 			_, err = w.AppendArtifactReference(t.Context(), reference)
-			return err
+			if err != nil {
+				return err
+			}
+			for i := range 64 {
+				versionScoped := reference
+				versionScoped.VersionID = artifact.NewID("version")
+				versionScoped.ArtifactID = fmt.Sprintf("artifact_0000000000000000000000000001%04x", i+1)
+				versionScoped.ManifestID = artifact.NewID("manifest")
+				versionScoped.SHA256 = artifact.Digest([]byte(fmt.Sprintf("version-%d-%d", index, i)))
+				versionScoped.Kind = "screenshot"
+				if _, err := w.AppendArtifactReference(t.Context(), versionScoped); err != nil {
+					return err
+				}
+			}
+			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
