@@ -1264,8 +1264,8 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read pending slot-1 marker: %v", err)
 			}
-			if fields := strings.Fields(string(pendingMarkerRaw)); len(fields) != 7 || fields[0] != "owned" {
-				t.Fatalf("pending slot-1 marker = %q, want 7-field transition marker", string(pendingMarkerRaw))
+			if fields := strings.Fields(string(pendingMarkerRaw)); len(fields) != 9 || fields[0] != "owned" || fields[2] != "1" {
+				t.Fatalf("pending slot-1 marker = %q, want 9-field transition marker for slot 1", string(pendingMarkerRaw))
 			}
 
 			ctx3, cancel3 := context.WithCancel(t.Context())
@@ -1282,8 +1282,8 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read reconciled slot-1 marker: %v", err)
 			}
-			if fields := strings.Fields(string(finalMarkerRaw)); len(fields) != 4 || fields[0] != "owned" {
-				t.Fatalf("reconciled slot-1 marker = %q, want 4-field owned marker", string(finalMarkerRaw))
+			if fields := strings.Fields(string(finalMarkerRaw)); len(fields) != 6 || fields[0] != "owned" || fields[2] != "1" {
+				t.Fatalf("reconciled slot-1 marker = %q, want 6-field owned marker for slot 1", string(finalMarkerRaw))
 			}
 			d2Restart, err := os.ReadFile(rotatedLogPath(errPath, 2))
 			if err != nil || len(d2Restart) != loweredMaxSize || string(d2Restart) != "MAINT-ERR-TAIL16" {
@@ -2181,6 +2181,198 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("foreign backup moved with slot marker", func(t *testing.T) {
+			for _, scenario := range []string{"other installation", "other stream", "other slot"} {
+				t.Run(scenario, func(t *testing.T) {
+					root := t.TempDir()
+					installA := filepath.Join(root, "install-a")
+					installB := filepath.Join(root, "install-b")
+					outA, errA := service.LogPaths(service.Config{ConfigPath: filepath.Join(installA, "global.yaml")})
+					_, errB := service.LogPaths(service.Config{ConfigPath: filepath.Join(installB, "global.yaml")})
+
+					streamOutA := openServiceLogFixture(t, outA)
+					defer streamOutA.Close()
+					streamErrA := openServiceLogFixture(t, errA)
+					defer streamErrA.Close()
+					logOutA := serviceLog{path: outA, stream: streamOutA}
+					defer func() { _ = logOutA.close() }()
+					logErrA := serviceLog{path: errA, stream: streamErrA}
+					defer func() { _ = logErrA.close() }()
+
+					dirA := filepath.Dir(errA)
+					baseErr := filepath.Base(errA)
+					baseOut := filepath.Base(outA)
+
+					var movedBackupInfo os.FileInfo
+					var wantMovedBody string
+					var wantMovedMarker string
+					var excessPath, excessMarkerPath, wantExcessBody, wantExcessMarker string
+					var orphanMarkerPath, wantOrphanMarker string
+
+					switch scenario {
+					case "other installation":
+						streamErrB := openServiceLogFixture(t, errB)
+						defer streamErrB.Close()
+						logErrB := serviceLog{path: errB, stream: streamErrB}
+						defer func() { _ = logErrB.close() }()
+						for idx := 1; idx <= 4; idx++ {
+							if _, err := fmt.Fprintf(streamErrB, "%sINSTALL-B-SLOT-%d", strings.Repeat("b", 48), idx); err != nil {
+								t.Fatal(err)
+							}
+							if err := logErrB.retain(logRotation{MaxSizeBytes: 32, MaxBackups: 4}); err != nil {
+								t.Fatalf("install-b retain(%d) error = %v", idx, err)
+							}
+						}
+						dirB := filepath.Dir(errB)
+						srcSlot1 := rotatedLogPath(errB, 1)
+						srcMarker1 := filepath.Join(dirB, serviceLogSlotMarkerName(baseErr, 1))
+						srcSlot4 := rotatedLogPath(errB, 4)
+						srcMarker4 := filepath.Join(dirB, serviceLogSlotMarkerName(baseErr, 4))
+						srcMarker3 := filepath.Join(dirB, serviceLogSlotMarkerName(baseErr, 3))
+
+						wantMovedBytes, err := os.ReadFile(srcSlot1)
+						if err != nil {
+							t.Fatal(err)
+						}
+						wantMovedBody = string(wantMovedBytes)
+						wantMovedMarkerBytes, err := os.ReadFile(srcMarker1)
+						if err != nil {
+							t.Fatal(err)
+						}
+						wantMovedMarker = string(wantMovedMarkerBytes)
+						movedBackupInfo, err = os.Lstat(srcSlot1)
+						if err != nil {
+							t.Fatal(err)
+						}
+
+						wantExcessBytes, err := os.ReadFile(srcSlot4)
+						if err != nil {
+							t.Fatal(err)
+						}
+						wantExcessBody = string(wantExcessBytes)
+						wantExcessMarkerBytes, err := os.ReadFile(srcMarker4)
+						if err != nil {
+							t.Fatal(err)
+						}
+						wantExcessMarker = string(wantExcessMarkerBytes)
+						wantOrphanMarkerBytes, err := os.ReadFile(srcMarker3)
+						if err != nil {
+							t.Fatal(err)
+						}
+						wantOrphanMarker = string(wantOrphanMarkerBytes)
+
+						if err := os.Rename(srcSlot1, rotatedLogPath(errA, 1)); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Rename(srcMarker1, filepath.Join(dirA, serviceLogSlotMarkerName(baseErr, 1))); err != nil {
+							t.Fatal(err)
+						}
+						excessPath = rotatedLogPath(errA, 4)
+						excessMarkerPath = filepath.Join(dirA, serviceLogSlotMarkerName(baseErr, 4))
+						if err := os.Rename(srcSlot4, excessPath); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Rename(srcMarker4, excessMarkerPath); err != nil {
+							t.Fatal(err)
+						}
+						orphanMarkerPath = filepath.Join(dirA, serviceLogSlotMarkerName(baseErr, 3))
+						if err := os.Rename(srcMarker3, orphanMarkerPath); err != nil {
+							t.Fatal(err)
+						}
+					case "other stream":
+						if _, err := streamOutA.WriteString(strings.Repeat("o", 48) + "OUT-STREAM-TAIL1"); err != nil {
+							t.Fatal(err)
+						}
+						if err := logOutA.retain(logRotation{MaxSizeBytes: 32, MaxBackups: 2}); err != nil {
+							t.Fatalf("install-a stdout retain() error = %v", err)
+						}
+						srcSlot1 := rotatedLogPath(outA, 1)
+						srcMarker1 := filepath.Join(dirA, serviceLogSlotMarkerName(baseOut, 1))
+						wantMovedBytes, err := os.ReadFile(srcSlot1)
+						if err != nil {
+							t.Fatal(err)
+						}
+						wantMovedBody = string(wantMovedBytes)
+						wantMovedMarkerBytes, err := os.ReadFile(srcMarker1)
+						if err != nil {
+							t.Fatal(err)
+						}
+						wantMovedMarker = string(wantMovedMarkerBytes)
+						movedBackupInfo, err = os.Lstat(srcSlot1)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Rename(srcSlot1, rotatedLogPath(errA, 1)); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Rename(srcMarker1, filepath.Join(dirA, serviceLogSlotMarkerName(baseErr, 1))); err != nil {
+							t.Fatal(err)
+						}
+					case "other slot":
+						for idx := 1; idx <= 2; idx++ {
+							if _, err := fmt.Fprintf(streamErrA, "%sERR-STREAM-SLOT%d", strings.Repeat("e", 48), idx); err != nil {
+								t.Fatal(err)
+							}
+							if err := logErrA.retain(logRotation{MaxSizeBytes: 32, MaxBackups: 2}); err != nil {
+								t.Fatalf("install-a stderr retain(%d) error = %v", idx, err)
+							}
+						}
+						if err := os.Remove(rotatedLogPath(errA, 1)); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Remove(filepath.Join(dirA, serviceLogSlotMarkerName(baseErr, 1))); err != nil {
+							t.Fatal(err)
+						}
+						srcSlot2 := rotatedLogPath(errA, 2)
+						srcMarker2 := filepath.Join(dirA, serviceLogSlotMarkerName(baseErr, 2))
+						wantMovedBytes, err := os.ReadFile(srcSlot2)
+						if err != nil {
+							t.Fatal(err)
+						}
+						wantMovedBody = string(wantMovedBytes)
+						wantMovedMarkerBytes, err := os.ReadFile(srcMarker2)
+						if err != nil {
+							t.Fatal(err)
+						}
+						wantMovedMarker = string(wantMovedMarkerBytes)
+						movedBackupInfo, err = os.Lstat(srcSlot2)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Rename(srcSlot2, rotatedLogPath(errA, 1)); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Rename(srcMarker2, filepath.Join(dirA, serviceLogSlotMarkerName(baseErr, 1))); err != nil {
+							t.Fatal(err)
+						}
+					}
+
+					activeBody := strings.Repeat("a", 48) + "INSTALL-A-ACTIVE"
+					if _, err := streamErrA.WriteString(activeBody); err != nil {
+						t.Fatal(err)
+					}
+					if err := logErrA.retain(logRotation{MaxSizeBytes: 16, MaxBackups: 2}); err != nil {
+						t.Fatalf("install-a retain(%s) error = %v", scenario, err)
+					}
+
+					assertServiceLogText(t, errA, activeBody)
+					assertServiceLogText(t, rotatedLogPath(errA, 1), wantMovedBody)
+					gotMovedInfo, err := os.Lstat(rotatedLogPath(errA, 1))
+					if err != nil || !os.SameFile(movedBackupInfo, gotMovedInfo) {
+						t.Fatalf("moved backup identity changed for %s: err=%v", scenario, err)
+					}
+					assertServiceLogText(t, filepath.Join(dirA, serviceLogSlotMarkerName(baseErr, 1)), wantMovedMarker)
+					if excessPath != "" {
+						assertServiceLogText(t, excessPath, wantExcessBody)
+						assertServiceLogText(t, excessMarkerPath, wantExcessMarker)
+					}
+					if orphanMarkerPath != "" {
+						assertServiceLogText(t, orphanMarkerPath, wantOrphanMarker)
+					}
+				})
+			}
+		})
 	})
 }
 
@@ -4017,8 +4209,8 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 				if err != nil {
 					t.Fatalf("read finalized slot-1 marker: %v", err)
 				}
-				if fields := strings.Fields(string(markerRaw)); len(fields) != 4 || fields[0] != "owned" {
-					t.Fatalf("finalized slot-1 marker = %q, want 4-field owned marker", string(markerRaw))
+				if fields := strings.Fields(string(markerRaw)); len(fields) != 6 || fields[0] != "owned" || fields[2] != "1" {
+					t.Fatalf("finalized slot-1 marker = %q, want 6-field owned marker for slot 1", string(markerRaw))
 				}
 
 				if _, err := restartedStream.WriteString(strings.Repeat("b", 32) + "AFTER-RECOVER-16"); err != nil {
