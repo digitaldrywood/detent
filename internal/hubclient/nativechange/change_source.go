@@ -52,9 +52,21 @@ func (e *nativeExecution) requireRecoveredSource(detail tracker.ChangeDetail, di
 	if e.recoveredSource == nil || detail.Change.ID == e.recoveredSource.ChangeID && detail.Change.CurrentVersion == e.recoveredSource.VersionID {
 		return nil
 	}
+	if detail.Change.ID != e.recoveredSource.ChangeID {
+		return errors.New("the current Change version differs from the recovered source; reconcile the newer version before publishing")
+	}
+	expectedBase := diff.BaseSHA
+	if diff.HeadSHA != "" && diff.HeadSHA == diff.BaseSHA && len(diff.Files) == 0 {
+		for _, recovered := range detail.Versions {
+			if recovered.ID == e.recoveredSource.VersionID && recovered.HeadSHA == diff.HeadSHA && recovered.BaseSHA != "" && recovered.BaseSHA != recovered.HeadSHA {
+				expectedBase = recovered.BaseSHA
+				break
+			}
+		}
+	}
 	for _, version := range detail.Versions {
-		if detail.Change.ID == e.recoveredSource.ChangeID && version.ID == detail.Change.CurrentVersion && version.AttemptID == e.data.AttemptID && version.RunID == e.data.RunID &&
-			version.HeadSHA == diff.HeadSHA && version.BaseSHA == diff.BaseSHA && version.PolicyID == e.data.PolicyID {
+		if version.ID == detail.Change.CurrentVersion && version.AttemptID == e.data.AttemptID && version.RunID == e.data.RunID &&
+			version.HeadSHA == diff.HeadSHA && version.BaseSHA == expectedBase && version.PolicyID == e.data.PolicyID {
 			return nil
 		}
 	}
