@@ -79,41 +79,192 @@ func (s *Store) RunnerLifecycleReceipt(ctx context.Context, id string, r runnera
  (SELECT '' FROM runner_lifecycle_transitions
   WHERE organization_id=$1 AND runner_id=$2 AND accepted_slot IS NOT NULL AND process_id=$3 AND sequence<$4 AND $4<=coalesced_through_sequence AND coalesced_digest=$6 AND coalesced_digest<>''),
  (SELECT refusal FROM runner_lifecycle_transitions
-  WHERE organization_id=$1 AND runner_id=$2 AND refusal_slot=($4::bigint % 64)::smallint AND process_id=$3 AND sequence=$4)
+  WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3 AND sequence=$4 AND refusal_slot IS NOT NULL
+  ORDER BY transition_id DESC LIMIT 1)
  )`, s.organization, id, r.ProcessID, r.Sequence, digest, coalescedDigest).Scan(&refusal)
 	return runnerstore.LifecycleRefusal(refusal.String), refusal.Valid, s.mapError(ctx, err)
 }
 
+type refusalSlotRow struct {
+	slot         int16
+	processID    string
+	sequence     int64
+	transitionID int64
+	hasAccepted  bool
+}
+
+func (s *Store) refusalSlots(ctx context.Context, id string) ([64]*refusalSlotRow, error) {
+	var slots [64]*refusalSlotRow
+	rows, err := s.db.Query(ctx, `SELECT t.refusal_slot,t.process_id,t.sequence,t.transition_id,
+ EXISTS (
+  SELECT 1 FROM runner_lifecycle_transitions a
+  WHERE a.organization_id=t.organization_id AND a.runner_id=t.runner_id AND a.accepted_slot IS NOT NULL AND a.process_id=t.process_id
+ )
+ FROM runner_lifecycle_transitions t
+ WHERE t.organization_id=$1 AND t.runner_id=$2 AND t.refusal_slot IS NOT NULL`, s.organization, id)
+	if err != nil {
+		return slots, s.mapError(ctx, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var row refusalSlotRow
+		if err := rows.Scan(&row.slot, &row.processID, &row.sequence, &row.transitionID, &row.hasAccepted); err != nil {
+			return slots, s.mapError(ctx, err)
+		}
+		if row.slot >= 0 && row.slot < 64 {
+			slots[row.slot] = &row
+		}
+	}
+	return slots, s.mapError(ctx, rows.Err())
+}
+
+func firstEmptyRefusalSlot(slots [64]*refusalSlotRow, start int16) (int16, bool) {
+	for offset := int16(1); offset < 64; offset++ {
+		slot := (start + offset) % 64
+		if slots[slot] == nil {
+			return slot, true
+		}
+	}
+	return 0, false
+}
+
+func oldestRefusalSlot(slots [64]*refusalSlotRow, match func(*refusalSlotRow) bool) (int16, bool) {
+	var best *refusalSlotRow
+	for _, row := range slots {
+		if row == nil || !match(row) {
+			continue
+		}
+		if best == nil || row.transitionID < best.transitionID {
+			best = row
+		}
+	}
+	if best == nil {
+		return 0, false
+	}
+	return best.slot, true
+}
+
+func chooseRefusalSlot(slots [64]*refusalSlotRow, currentProcessID, processID string, sequence int64, hasAccepted bool) (int16, bool) {
+	preferred := int16(sequence % 64)
+	existing := slots[preferred]
+	isCurrent := currentProcessID != "" && currentProcessID == processID
+	isStale := currentProcessID != "" && !isCurrent && hasAccepted
+
+	if isStale {
+		if existing == nil || (existing.processID == processID && existing.sequence < sequence) {
+			return preferred, true
+		}
+		return 0, false
+	}
+
+	if existing == nil {
+		return preferred, true
+	}
+	if existing.processID == processID {
+		if existing.sequence < sequence {
+			return preferred, true
+		}
+		return 0, false
+	}
+	if isCurrent && existing.hasAccepted {
+		return preferred, true
+	}
+	for _, row := range slots {
+		if row != nil && row.processID == processID && row.sequence%64 == sequence%64 {
+			if row.sequence < sequence {
+				return row.slot, true
+			}
+			return 0, false
+		}
+	}
+	if slot, ok := firstEmptyRefusalSlot(slots, preferred); ok {
+		return slot, true
+	}
+	if slot, ok := oldestRefusalSlot(slots, func(row *refusalSlotRow) bool {
+		return row.processID != currentProcessID && row.hasAccepted
+	}); ok {
+		return slot, true
+	}
+	if isCurrent {
+		if slot, ok := oldestRefusalSlot(slots, func(row *refusalSlotRow) bool {
+			return row.processID == currentProcessID && row.sequence < sequence
+		}); ok {
+			return slot, true
+		}
+		return preferred, true
+	}
+	if slot, ok := oldestRefusalSlot(slots, func(row *refusalSlotRow) bool {
+		return row.processID == currentProcessID
+	}); ok {
+		return slot, true
+	}
+	return oldestRefusalSlot(slots, func(row *refusalSlotRow) bool {
+		return row.processID != processID || row.sequence < sequence
+	})
+}
+
+func (s *Store) advanceRefusedThrough(ctx context.Context, id string, current *runnerLifecycle, report runnerauth.LifecycleReport) error {
+	if current == nil || current.ProcessID != report.ProcessID || report.Sequence <= current.Sequence || report.Sequence <= current.refusedThroughSequence {
+		return nil
+	}
+	_, err := s.db.Exec(ctx, `UPDATE runner_lifecycle SET refused_through_sequence=$4
+ WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3 AND refused_through_sequence<$4 AND sequence<$4`, s.organization, id, report.ProcessID, report.Sequence)
+	return s.mapError(ctx, err)
+}
+
 func (s *Store) RefuseRunnerLifecycle(ctx context.Context, id string, report runnerauth.LifecycleReport, digest string, refusal runnerstore.LifecycleRefusal, now time.Time) error {
-	next := runnerLifecycle{Lifecycle: runnerauth.Lifecycle{LifecycleReport: report, LastTransitionAt: now}}
-	args := append(lifecycleArgs(string(s.organization), id, next), digest, refusal)
-	_, err := s.db.Exec(ctx, `INSERT INTO runner_lifecycle_transitions(organization_id,runner_id,`+lifecycleColumns+`,report_digest,refusal,refusal_slot)
- SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,($4::bigint % 64)::smallint
- WHERE NOT EXISTS (
-  SELECT 1 FROM runner_lifecycle
-  WHERE organization_id=$1 AND runner_id=$2
- ) OR EXISTS (
-  SELECT 1 FROM runner_lifecycle
-  WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3 AND sequence<=$4
- ) OR (NOT EXISTS (
-  SELECT 1 FROM runner_lifecycle
-  WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3
- ) AND COALESCE((
-  SELECT MAX(GREATEST(sequence,coalesced_through_sequence)) FROM runner_lifecycle_transitions
-  WHERE organization_id=$1 AND runner_id=$2 AND accepted_slot IS NOT NULL AND process_id=$3
- ),0)<$4)
+	current, err := s.currentLifecycle(ctx, id)
+	if errors.Is(err, corestore.ErrNotFound) {
+		current = nil
+		err = nil
+	}
+	if err != nil {
+		return err
+	}
+	var hasAccepted bool
+	if current != nil && current.ProcessID == report.ProcessID {
+		if report.Sequence < current.Sequence {
+			return nil
+		}
+		if report.Sequence > current.Sequence && report.Sequence <= current.refusedThroughSequence {
+			return nil
+		}
+	} else if current != nil {
+		var maxAccepted int64
+		if err := s.db.QueryRow(ctx, `SELECT COALESCE(MAX(GREATEST(sequence,coalesced_through_sequence)),0) FROM runner_lifecycle_transitions WHERE organization_id=$1 AND runner_id=$2 AND accepted_slot IS NOT NULL AND process_id=$3`, s.organization, id, report.ProcessID).Scan(&maxAccepted); err != nil {
+			return s.mapError(ctx, err)
+		}
+		hasAccepted = maxAccepted > 0
+		if hasAccepted && report.Sequence <= maxAccepted {
+			return nil
+		}
+	}
+	slots, err := s.refusalSlots(ctx, id)
+	if err != nil {
+		return err
+	}
+	for _, row := range slots {
+		if row != nil && row.processID == report.ProcessID && row.sequence == report.Sequence {
+			return s.advanceRefusedThrough(ctx, id, current, report)
+		}
+	}
+	var currentProcessID string
+	if current != nil {
+		currentProcessID = current.ProcessID
+	}
+	if slot, ok := chooseRefusalSlot(slots, currentProcessID, report.ProcessID, report.Sequence, hasAccepted); ok {
+		next := runnerLifecycle{Lifecycle: runnerauth.Lifecycle{LifecycleReport: report, LastTransitionAt: now}}
+		args := append(lifecycleArgs(string(s.organization), id, next), digest, refusal, slot)
+		if _, err := s.db.Exec(ctx, `INSERT INTO runner_lifecycle_transitions(organization_id,runner_id,`+lifecycleColumns+`,report_digest,refusal,refusal_slot)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
  ON CONFLICT(organization_id,runner_id,refusal_slot) WHERE refusal_slot IS NOT NULL DO UPDATE SET
  transition_id=DEFAULT,process_id=EXCLUDED.process_id,sequence=EXCLUDED.sequence,state=EXCLUDED.state,version=EXCLUDED.version,
  build_revision=EXCLUDED.build_revision,target_version=EXCLUDED.target_version,reason=EXCLUDED.reason,error_code=EXCLUDED.error_code,
- last_transition_at=EXCLUDED.last_transition_at,report_digest=EXCLUDED.report_digest,refusal=EXCLUDED.refusal
- WHERE (runner_lifecycle_transitions.process_id=EXCLUDED.process_id AND runner_lifecycle_transitions.sequence<EXCLUDED.sequence)
- OR (runner_lifecycle_transitions.process_id<>EXCLUDED.process_id AND EXCLUDED.process_id=COALESCE((SELECT process_id FROM runner_lifecycle WHERE organization_id=$1 AND runner_id=$2),''))`, args...)
-	if err != nil {
-		return s.mapError(ctx, err)
+ last_transition_at=EXCLUDED.last_transition_at,report_digest=EXCLUDED.report_digest,refusal=EXCLUDED.refusal`, args...); err != nil {
+			return s.mapError(ctx, err)
+		}
 	}
-	_, err = s.db.Exec(ctx, `UPDATE runner_lifecycle SET refused_through_sequence=$4
- WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3 AND refused_through_sequence<$4 AND sequence<$4`, s.organization, id, report.ProcessID, report.Sequence)
-	return s.mapError(ctx, err)
+	return s.advanceRefusedThrough(ctx, id, current, report)
 }
 
 func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerauth.LifecycleReport, previousGeneration int64, digest, coalescedDigest string, rollout runnerstore.Rollout, now time.Time) error {
