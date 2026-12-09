@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -246,6 +247,9 @@ func runPausedGitHubLanding(t *testing.T, fixture landingFixture, opts workspace
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	if scenario == "bootstrap" {
+		if runtime.GOOS == "linux" && testing.Short() {
+			t.Skip("requires Bubblewrap and Linux namespaces")
+		}
 		t.Setenv("HOME", t.TempDir())
 		pinRoot, err := workspace.PrepareExecutionScratchRoot()
 		if err != nil {
