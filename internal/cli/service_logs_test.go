@@ -949,6 +949,44 @@ func TestScheduledTaskBootLogs(t *testing.T) {
 				if consoleOut.Len() != 0 || consoleErr.Len() != 0 {
 					t.Fatalf("service output escaped to console: %q, %q", consoleOut.String(), consoleErr.String())
 				}
+
+				if err := os.Rename(errPath, filepath.Join(t.TempDir(), "orig-err.log")); err != nil {
+					t.Fatal(err)
+				}
+				const foreignBody = "foreign replacement\n"
+				if err := os.WriteFile(errPath, []byte(foreignBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				foreignInfo, err := os.Lstat(errPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				restartCmd := NewRootCommand(t.Context(), func(opts *options) {
+					opts.lookupEnv = func(key string) string {
+						if key == service.ManagerEnvironment {
+							return string(manager)
+						}
+						return ""
+					}
+				}, WithLoggerFunc(func(_ RuntimeSettings, stdout, stderr io.Writer, _ bool) *slog.LevelVar {
+					t.Fatal("logger should not be configured after mismatched service log identity")
+					return nil
+				}), WithBootFunc(func(_ context.Context, _ BootConfig) error {
+					t.Fatal("boot should not run after mismatched service log identity")
+					return nil
+				}))
+				restartCmd.SilenceErrors = true
+				restartCmd.SetOut(io.Discard)
+				restartCmd.SetErr(io.Discard)
+				restartCmd.SetArgs([]string{"--config", configPath, "--headless"})
+				if err := restartCmd.Execute(); err == nil {
+					t.Fatal("scheduled-task restart succeeded on foreign replacement stderr log, want error")
+				}
+				afterForeignInfo, err := os.Lstat(errPath)
+				if err != nil || !os.SameFile(foreignInfo, afterForeignInfo) {
+					t.Fatalf("foreign replacement stderr identity changed on refused restart: err=%v", err)
+				}
+				assertServiceLogText(t, errPath, foreignBody)
 			} else {
 				assertServiceLogText(t, outPath, "prior\n")
 				assertServiceLogText(t, errPath, "prior\n")

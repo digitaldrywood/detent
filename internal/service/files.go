@@ -149,8 +149,27 @@ func openRegularServiceLogWithHooks(path string, beforeOpenRoot, beforeOpenFile 
 		if markerErr != nil {
 			return nil, errors.Join(fmt.Errorf("record service log identity: %w", markerErr), file.Close())
 		}
-		if before == nil && !written {
-			return nil, errors.Join(fmt.Errorf("record service log identity: %s changed during open", base), file.Close())
+		if before == nil {
+			if !written {
+				return nil, errors.Join(fmt.Errorf("record service log identity: %s changed during open", base), file.Close())
+			}
+		} else if !written {
+			recordedID, exists, valid, readErr := ReadActiveLogMarkerInRoot(root, base)
+			if readErr != nil {
+				return nil, errors.Join(fmt.Errorf("verify service log identity: %w", readErr), file.Close())
+			}
+			if !exists {
+				return nil, errors.Join(fmt.Errorf("verify service log identity: %s changed during open", base), file.Close())
+			}
+			if !valid {
+				return nil, errors.Join(fmt.Errorf("verify service log identity: active log marker %s is not a valid marker", ActiveLogMarkerName(base)), file.Close())
+			}
+			if recordedID != fileID {
+				return nil, errors.Join(fmt.Errorf("verify service log identity: %s does not match active log identity", base), file.Close())
+			}
+			if !sameOwnedRegularFileInRoot(dir, dirBefore, root, base, opened) {
+				return nil, errors.Join(fmt.Errorf("verify service log identity: %s changed during open", base), file.Close())
+			}
 		}
 	}
 	return file, nil

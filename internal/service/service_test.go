@@ -829,18 +829,35 @@ func TestOpenRegularServiceLogActiveMarkerOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	reopenedSame, err := OpenRegularServiceLog(logPath)
+	if err != nil {
+		t.Fatalf("OpenRegularServiceLog(same) error = %v", err)
+	}
+	if err := reopenedSame.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := os.Rename(logPath, filepath.Join(t.TempDir(), "orig.log")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(logPath, []byte("foreign replacement"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := OpenRegularServiceLog(logPath)
+	foreignInfo, err := os.Lstat(logPath)
 	if err != nil {
-		t.Fatalf("OpenRegularServiceLog(replaced) error = %v", err)
-	}
-	if err := reopened.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if reopened, err := OpenRegularServiceLog(logPath); err == nil {
+		_ = reopened.Close()
+		t.Fatal("OpenRegularServiceLog(replaced) succeeded on mismatched active log identity, want error")
+	}
+	afterInfo, err := os.Lstat(logPath)
+	if err != nil || !os.SameFile(foreignInfo, afterInfo) {
+		t.Fatalf("foreign replacement identity changed after refused open: err=%v", err)
+	}
+	foreignData, err := os.ReadFile(logPath)
+	if err != nil || string(foreignData) != "foreign replacement" {
+		t.Fatalf("foreign replacement content = %q, %v; want %q", foreignData, err, "foreign replacement")
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -849,7 +866,7 @@ func TestOpenRegularServiceLogActiveMarkerOwnership(t *testing.T) {
 	defer root.Close()
 	gotID, exists, valid, err := ReadActiveLogMarkerInRoot(root, "service.err.log")
 	if err != nil || !exists || !valid || gotID != createdID {
-		t.Fatalf("active marker after opening foreign replacement = (%q, %v, %v, %v); want original %q", gotID, exists, valid, err, createdID)
+		t.Fatalf("active marker after refused foreign replacement = (%q, %v, %v, %v); want original %q", gotID, exists, valid, err, createdID)
 	}
 
 	if err := os.Remove(logPath); err != nil {
@@ -877,10 +894,18 @@ func TestOpenRegularServiceLogActiveMarkerOwnership(t *testing.T) {
 		t.Fatalf("active marker after recreation = (%q, %v, %v, %v); want %q", gotID, exists, valid, err, recreatedID)
 	}
 
+	markerPath := filepath.Join(dir, ActiveLogMarkerName("service.err.log"))
+	if err := os.WriteFile(markerPath, []byte("invalid marker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := OpenRegularServiceLog(logPath); err == nil {
+		_ = f.Close()
+		t.Fatal("OpenRegularServiceLog(existing) succeeded with invalid active marker, want error")
+	}
+
 	if err := os.Remove(logPath); err != nil {
 		t.Fatal(err)
 	}
-	markerPath := filepath.Join(dir, ActiveLogMarkerName("service.err.log"))
 	foreignTarget := filepath.Join(t.TempDir(), "foreign-target")
 	if err := os.WriteFile(foreignTarget, []byte("untouched"), 0o600); err != nil {
 		t.Fatal(err)
@@ -898,5 +923,67 @@ func TestOpenRegularServiceLogActiveMarkerOwnership(t *testing.T) {
 	data, err := os.ReadFile(foreignTarget)
 	if err != nil || string(data) != "untouched" {
 		t.Fatalf("foreign target = %q, %v; want untouched", data, err)
+	}
+}
+
+func TestMoveFileNoReplaceInRootDirectoryReplacement(t *testing.T) {
+	t.Parallel()
+	rootDir := t.TempDir()
+	logsA := filepath.Join(rootDir, "logs-a")
+	logsB := filepath.Join(rootDir, "logs-b")
+	movedLogsA := filepath.Join(rootDir, "logs-a-moved")
+	if err := os.MkdirAll(logsA, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(logsB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logsA, "from.log"), []byte("from-a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logsA, "existing.log"), []byte("existing-a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logsB, "from.log"), []byte("from-b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logsB, "to.log"), []byte("to-b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dirRoot, err := os.OpenRoot(logsA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dirRoot.Close()
+
+	if err := MoveFileNoReplaceInRoot(dirRoot, "from.log", "existing.log"); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("MoveFileNoReplaceInRoot(existing) error = %v, want os.ErrExist", err)
+	}
+	if err := MoveFileNoReplaceInRoot(dirRoot, "missing.log", "to.log"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("MoveFileNoReplaceInRoot(missing) error = %v, want os.ErrNotExist", err)
+	}
+
+	if err := os.Rename(logsA, movedLogsA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(logsB, logsA); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := MoveFileNoReplaceInRoot(dirRoot, "from.log", "to.log"); err != nil {
+		t.Fatalf("MoveFileNoReplaceInRoot(after dir swap) error = %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(movedLogsA, "from.log")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("original from.log still exists after handle-bound move: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(movedLogsA, "to.log")); err != nil || string(data) != "from-a" {
+		t.Fatalf("original dir to.log = %q, %v; want from-a", data, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(logsA, "from.log")); err != nil || string(data) != "from-b" {
+		t.Fatalf("replacement dir from.log = %q, %v; want from-b", data, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(logsA, "to.log")); err != nil || string(data) != "to-b" {
+		t.Fatalf("replacement dir to.log = %q, %v; want to-b", data, err)
 	}
 }
