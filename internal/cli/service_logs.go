@@ -681,10 +681,11 @@ func (log *serviceLog) trimOversizedLogBackupsInRoot(
 		if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) {
 			return errors.Join(trimErr, log.close())
 		}
-		if probed := log.probedSlotInfo(candidate.index); probed != nil && !os.SameFile(probed, candidate.info) {
-			return errors.Join(trimErr, log.close())
-		}
 		name := rotatedLogPath(base, candidate.index)
+		if probed := log.probedSlotInfo(candidate.index); probed != nil && !sameBackupSlotInfo(candidate.info, probed) {
+			recordErr := recordMismatchedBackupInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo, candidate.index, name)
+			return errors.Join(trimErr, recordErr, log.close())
+		}
 		if log.onBackupProbe != nil {
 			log.onBackupProbe(name)
 		}
@@ -782,10 +783,11 @@ func trimOversizedLogBackupInRoot(
 	}()
 	tail := io.NewSectionReader(source, max(0, sourceInfo.Size()-maxSizeBytes), maxSizeBytes)
 	_, copyErr := copySnapshot(snapshot, tail)
+	trimmedInfo, statErr := snapshot.Stat()
 	closeErr := snapshot.Close()
 	sourceClosed = true
 	sourceCloseErr := source.Close()
-	if err := errors.Join(copyErr, closeErr, sourceCloseErr); err != nil {
+	if err := errors.Join(copyErr, statErr, closeErr, sourceCloseErr); err != nil {
 		return nil, false, fmt.Errorf("trim service log backup: %w", err)
 	}
 	if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, base, streamInfo) ||
@@ -800,7 +802,7 @@ func trimOversizedLogBackupInRoot(
 		return nil, false, err
 	}
 	published = true
-	return snapshotInfo, true, nil
+	return trimmedInfo, true, nil
 }
 
 func (log *serviceLog) scanAndPruneLogBackups(dirInfo, streamInfo os.FileInfo, rotation logRotation) ([]oversizedBackupCandidate, error) {

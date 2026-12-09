@@ -2620,16 +2620,87 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			t.Fatalf("expected directory scan to observe replaced slot %s", targetBase)
 		}
 
-		assertServiceLogText(t, targetSlot, replacementBody)
-		gotInfo, err := os.Lstat(targetSlot)
+		assertPreserved := func(stage string) {
+			t.Helper()
+			assertServiceLogText(t, targetSlot, replacementBody)
+			gotInfo, err := os.Lstat(targetSlot)
+			if err != nil {
+				t.Fatalf("%s: lstat %s: %v", stage, targetBase, err)
+			}
+			if !os.SameFile(gotInfo, replacementInfo) {
+				t.Fatalf("%s: replaced slot %s identity changed", stage, targetBase)
+			}
+			assertServiceLogText(t, renamed, originalBody)
+			assertServiceLogText(t, errPath, activeBody)
+		}
+		assertPreserved("initial detection")
+
+		log.onBackupProbe = nil
+		for pass := 1; pass <= 4; pass++ {
+			if err := log.retain(rotation); err != nil {
+				t.Fatalf("follow-up pass %d retain() error = %v", pass, err)
+			}
+			assertPreserved(fmt.Sprintf("follow-up pass %d", pass))
+		}
+
+		if err := log.close(); err != nil {
+			t.Fatalf("close serviceLog before restart: %v", err)
+		}
+		if err := stream.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		restartedStream := openServiceLogFixture(t, errPath)
+		defer restartedStream.Close()
+		restartedLog := serviceLog{path: errPath, stream: restartedStream}
+		defer func() {
+			if err := restartedLog.close(); err != nil {
+				t.Fatalf("close restarted serviceLog: %v", err)
+			}
+		}()
+		for pass := 1; pass <= 4; pass++ {
+			if err := restartedLog.retain(rotation); err != nil {
+				t.Fatalf("post-restart pass %d retain() error = %v", pass, err)
+			}
+			assertPreserved(fmt.Sprintf("post-restart pass %d", pass))
+		}
+
+		if err := os.Remove(targetSlot); err != nil {
+			t.Fatal(err)
+		}
+		rotated := false
+		for pass := 1; pass <= 8; pass++ {
+			if err := restartedLog.retain(rotation); err != nil {
+				t.Fatalf("recovery pass %d retain() error = %v", pass, err)
+			}
+			active, err := os.ReadFile(errPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(active) == 0 {
+				rotated = true
+				break
+			}
+		}
+		if !rotated {
+			t.Fatalf("expected rotation to recover after removing replaced slot %s", targetBase)
+		}
+		assertServiceLogText(t, errPath, "")
+		assertServiceLogText(t, rotatedLogPath(errPath, 1), "ACTIVE-DENSE-016")
+		for pass := 1; pass <= 4; pass++ {
+			if err := restartedLog.retain(rotation); err != nil {
+				t.Fatalf("stale marker cleanup pass %d retain() error = %v", pass, err)
+			}
+		}
+		entries, err := os.ReadDir(filepath.Dir(errPath))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !os.SameFile(gotInfo, replacementInfo) {
-			t.Fatalf("replaced slot %s identity changed after maintenance pass", targetBase)
+		for _, entry := range entries {
+			if _, _, _, isMarker := parseServiceLogMismatchMarkerName(base, entry.Name()); isMarker {
+				t.Fatalf("stale mismatch marker %s remained after recovery", entry.Name())
+			}
 		}
-		assertServiceLogText(t, renamed, originalBody)
-		assertServiceLogText(t, errPath, activeBody)
 	})
 
 	t.Run("multi-pass shift refuses occupied destination", func(t *testing.T) {
