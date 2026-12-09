@@ -533,6 +533,32 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 				}
 			}
 		}
+
+		var beforeInvalid projectsettings.ModelSelection
+		beforeInvalidRes := pinHub.Request(t, pinOwner, http.MethodGet, projectModelPath, nil)
+		hubfixture.RequireStatus(t, beforeInvalidRes, http.StatusOK)
+		hubfixture.Decode(t, beforeInvalidRes, &beforeInvalid)
+
+		invalidPutReq := orgsettings.ModelRequest{
+			Mutation:         tracker.Mutation{IdempotencyKey: "pin-flat-misspelled-stage"},
+			ExpectedRevision: beforeInvalid.Revision,
+			Selection: &config.ModelSelection{
+				Stages: map[string]config.ModelSelectionStage{
+					"code": {Backend: new(config.AgentBackendCodex)},
+					"pla":  {Model: new("gpt-6.1-sol")},
+				},
+			},
+		}
+		invalidPutRes := pinHub.Request(t, pinOwner, http.MethodPut, projectModelPath, invalidPutReq)
+		hubfixture.RequireStatus(t, invalidPutRes, http.StatusUnprocessableEntity)
+
+		var afterInvalid projectsettings.ModelSelection
+		afterInvalidRes := pinHub.Request(t, pinOwner, http.MethodGet, projectModelPath, nil)
+		hubfixture.RequireStatus(t, afterInvalidRes, http.StatusOK)
+		hubfixture.Decode(t, afterInvalidRes, &afterInvalid)
+		if afterInvalid.Revision != beforeInvalid.Revision {
+			t.Fatalf("misspelled stage PUT advanced revision: got %d, want %d", afterInvalid.Revision, beforeInvalid.Revision)
+		}
 	})
 
 	t.Run("legacy codex-only org policy applies to codex and leaves claude_code route to choose its own model", func(t *testing.T) {
@@ -658,6 +684,61 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		if afterClaudeSel.Model != "" || afterClaudeSel.Effort != "" {
 			t.Fatalf("after plan edit Code on Claude Code = %q/%q, want empty model and effort", afterClaudeSel.Model, afterClaudeSel.Effort)
 		}
+
+		// Toggle Automatic selection off and back on; recovered provider restriction must survive both PUTs.
+		for _, toggle := range []struct {
+			key     string
+			enabled bool
+		}{
+			{key: "codex-only-disable", enabled: false},
+			{key: "codex-only-reenable", enabled: true},
+		} {
+			var cur projectsettings.ModelSelection
+			curRes := codexOnlyHub.Request(t, codexOnlyOwner, http.MethodGet, orgModelPath, nil)
+			hubfixture.RequireStatus(t, curRes, http.StatusOK)
+			hubfixture.Decode(t, curRes, &cur)
+
+			toggleDraft := cur.Effective
+			toggleDraft.Enabled = new(toggle.enabled)
+			toggleDraft.Stages = maps.Clone(cur.Effective.Stages)
+			togglePutRes := codexOnlyHub.Request(t, codexOnlyOwner, http.MethodPut, orgModelPath, orgsettings.ModelRequest{
+				Mutation:         tracker.Mutation{IdempotencyKey: toggle.key},
+				ExpectedRevision: cur.Revision,
+				Selection:        &toggleDraft,
+			})
+			hubfixture.RequireStatus(t, togglePutRes, http.StatusOK)
+		}
+
+		var toggledDelivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		toggledRes := codexOnlyHub.Request(t, codexOnlyOwner, http.MethodGet, codexOnlyHub.Base, nil)
+		hubfixture.RequireStatus(t, toggledRes, http.StatusOK)
+		hubfixture.Decode(t, toggledRes, &toggledDelivered)
+
+		toggledResolved := loadRunnerWorkflow(t, toggledDelivered.ModelSelection)
+		toggledCodexSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        toggledResolved.Config,
+			BackendConfig: codexBackend,
+		})
+		if toggledCodexSel.Err != nil {
+			t.Fatalf("after org toggle agentselect.Resolve(code, codex) error = %v", toggledCodexSel.Err)
+		}
+		if toggledCodexSel.Model != "gpt-6.1-sol" || toggledCodexSel.Effort != "high" {
+			t.Fatalf("after org toggle Code on Codex = %q/%q, want gpt-6.1-sol/high", toggledCodexSel.Model, toggledCodexSel.Effort)
+		}
+		toggledClaudeSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        toggledResolved.Config,
+			BackendConfig: claudeBackend,
+		})
+		if toggledClaudeSel.Err != nil {
+			t.Fatalf("after org toggle agentselect.Resolve(code, claude_code) error = %v", toggledClaudeSel.Err)
+		}
+		if toggledClaudeSel.Model != "" || toggledClaudeSel.Effort != "" {
+			t.Fatalf("after org toggle Code on Claude Code = %q/%q, want empty model and effort", toggledClaudeSel.Model, toggledClaudeSel.Effort)
+		}
 	})
 
 	t.Run("legacy multi-backend org policy preserves excluded provider restriction across flat plan edit", func(t *testing.T) {
@@ -742,6 +823,82 @@ func TestCloudModelSelectionLegacyReadAndStrictMutation(t *testing.T) {
 		hubfixture.RequireStatus(t, afterRes, http.StatusOK)
 		hubfixture.Decode(t, afterRes, &afterDelivered)
 		assertCodeResolution(t, "after plan edit", loadRunnerWorkflow(t, afterDelivered.ModelSelection).Config)
+
+		// Analogous project write path: a project override narrowed to Codex must keep excluding Claude Code across off/on PUTs.
+		projectCodexReceipt, err := multiContent.PrepareReceipt(t.Context(), eventstore.Receipt{OrganizationID: multiHub.Primary}, []byte(`{"enabled":true,"backend_kinds":["codex"],"stages":{"code":{"model":"gpt-6.1-sol","effort":"high"}}}`))
+		if err != nil {
+			t.Fatalf("PrepareReceipt(project codex-only) error = %v", err)
+		}
+		if err := multiHub.Repository.WriteTenant(t.Context(), multiHub.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			rec, err := w.ProjectRecord(t.Context(), multiHub.Project)
+			if err != nil {
+				return err
+			}
+			rec.Settings.ModelKey = projectCodexReceipt.PayloadObjectKey
+			rec.Settings.ModelSHA256 = projectCodexReceipt.PayloadSHA256
+			rec.Settings.ModelBytes = projectCodexReceipt.PayloadBytes
+			rec.Settings.ModelContentBytes = projectCodexReceipt.PayloadContentBytes
+			return w.UpdateProjectModel(t.Context(), rec.Settings)
+		}); err != nil {
+			t.Fatalf("seed project codex-only override: %v", err)
+		}
+
+		projectModelPath := multiHub.Base + "/model-selection"
+		for _, toggle := range []struct {
+			key     string
+			enabled bool
+		}{
+			{key: "project-codex-only-disable", enabled: false},
+			{key: "project-codex-only-reenable", enabled: true},
+		} {
+			var cur projectsettings.ModelSelection
+			curRes := multiHub.Request(t, multiOwner, http.MethodGet, projectModelPath, nil)
+			hubfixture.RequireStatus(t, curRes, http.StatusOK)
+			hubfixture.Decode(t, curRes, &cur)
+
+			toggleDraft := cur.Effective
+			toggleDraft.Enabled = new(toggle.enabled)
+			toggleDraft.Stages = maps.Clone(cur.Effective.Stages)
+			togglePutRes := multiHub.Request(t, multiOwner, http.MethodPut, projectModelPath, orgsettings.ModelRequest{
+				Mutation:         tracker.Mutation{IdempotencyKey: toggle.key},
+				ExpectedRevision: cur.Revision,
+				Selection:        &toggleDraft,
+			})
+			hubfixture.RequireStatus(t, togglePutRes, http.StatusOK)
+		}
+
+		var projectToggledDelivered struct {
+			ModelSelection config.ModelSelection `json:"model_selection"`
+		}
+		projectToggledRes := multiHub.Request(t, multiOwner, http.MethodGet, multiHub.Base, nil)
+		hubfixture.RequireStatus(t, projectToggledRes, http.StatusOK)
+		hubfixture.Decode(t, projectToggledRes, &projectToggledDelivered)
+
+		projectToggledCfg := loadRunnerWorkflow(t, projectToggledDelivered.ModelSelection).Config
+		projectCodexSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+			Role:          "code",
+			Config:        projectToggledCfg,
+			BackendConfig: codexBackend,
+		})
+		if projectCodexSel.Err != nil {
+			t.Fatalf("after project toggle agentselect.Resolve(code, codex) error = %v", projectCodexSel.Err)
+		}
+		if projectCodexSel.Model != "gpt-6.1-sol" || projectCodexSel.Effort != "high" {
+			t.Fatalf("after project toggle Code on Codex = %q/%q, want gpt-6.1-sol/high", projectCodexSel.Model, projectCodexSel.Effort)
+		}
+		for _, excluded := range []config.AgentBackend{claudeBackend, agyBackend} {
+			excludedSel := agentselect.Resolve(t.Context(), agentselect.ResolveRequest[struct{}]{
+				Role:          "code",
+				Config:        projectToggledCfg,
+				BackendConfig: excluded,
+			})
+			if excludedSel.Err != nil {
+				t.Fatalf("after project toggle agentselect.Resolve(code, %s) error = %v", excluded.Kind, excludedSel.Err)
+			}
+			if excludedSel.Model != "" || excludedSel.Effort != "" {
+				t.Fatalf("after project toggle Code on %s = %q/%q, want empty model and effort", excluded.Kind, excludedSel.Model, excludedSel.Effort)
+			}
+		}
 	})
 
 	t.Run("revision-zero organization defaults apply to codex and leave claude_code route to choose its own model", func(t *testing.T) {

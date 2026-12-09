@@ -201,10 +201,6 @@ func preserveRecoveredAllowedBackends(cleaned *config.ModelSelection, previous c
 	if allowed == "" {
 		return
 	}
-	active := (cleaned.Enabled != nil && *cleaned.Enabled) || (cleaned.Enabled == nil && previous.Active())
-	if !active {
-		return
-	}
 	effective := config.ResolveModelSelection(ModelDefaults(), *cleaned)
 	hasUnpinnedStage := false
 	for _, stage := range effective.Stages {
