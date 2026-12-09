@@ -310,13 +310,19 @@ func (log *serviceLog) rotateActiveInRoot(
 				log.resetRotateState()
 				return true, 0, 0, false, fmt.Errorf("log backup %s has multiple links", name)
 			}
-			mismatched, err := isKnownMismatchedBackupInRoot(dirRoot, base, index, name, info)
+			mismatched, needsOwnedRecord, err := inspectBackupSlotMarkerInRoot(dirRoot, base, index, name, info)
 			if err != nil {
 				log.resetRotateState()
 				return true, 0, 0, false, err
 			}
 			if mismatched {
 				return false, 0, 0, false, log.close()
+			}
+			if needsOwnedRecord {
+				if err := recordOwnedBackupInRoot(dir, dirInfo, dirRoot, base, streamID, streamInfo, index, name, info); err != nil {
+					log.resetRotateState()
+					return true, 0, 0, false, err
+				}
 			}
 			log.rotateProbedSlots = append(log.rotateProbedSlots, info)
 			if index == rotation.MaxBackups {
@@ -943,7 +949,11 @@ func (log *serviceLog) scanAndPruneLogBackupsWithHook(dirInfo, streamInfo os.Fil
 			}
 			continue
 		}
-		mismatched, hasPendingTransition, err := inspectBackupSlotMarkerInRoot(pruneRoot, base, index, name, info)
+		if probed := log.probedSlotInfo(index); probed != nil && !sameBackupSlotInfo(info, probed) {
+			pruneErr = errors.Join(pruneErr, recordMismatchedBackupInRoot(dir, dirInfo, pruneRoot, base, streamID, streamInfo, index, name))
+			continue
+		}
+		mismatched, needsOwnedRecord, err := inspectBackupSlotMarkerInRoot(pruneRoot, base, index, name, info)
 		if err != nil {
 			pruneErr = errors.Join(pruneErr, err)
 			continue
@@ -951,12 +961,12 @@ func (log *serviceLog) scanAndPruneLogBackupsWithHook(dirInfo, streamInfo os.Fil
 		if mismatched {
 			continue
 		}
-		if hasPendingTransition {
-			pruneErr = errors.Join(pruneErr, recordOwnedBackupInRoot(dir, dirInfo, pruneRoot, base, streamID, streamInfo, index, name, info))
-		}
 		if index > rotation.MaxBackups {
 			excess = append(excess, excessBackupCandidate{name: name, index: index, info: info})
 			continue
+		}
+		if needsOwnedRecord {
+			pruneErr = errors.Join(pruneErr, recordOwnedBackupInRoot(dir, dirInfo, pruneRoot, base, streamID, streamInfo, index, name, info))
 		}
 		if rotation.MaxSizeBytes > 0 && info.Size() > rotation.MaxSizeBytes {
 			oversized = append(oversized, oversizedBackupCandidate{index: index, info: info})
@@ -1413,7 +1423,7 @@ func inspectBackupSlotMarkerInRoot(dirRoot *os.Root, base string, index int, nam
 		return false, false, err
 	}
 	if !exists {
-		return false, false, nil
+		return false, true, nil
 	}
 	if !valid {
 		return true, false, nil
