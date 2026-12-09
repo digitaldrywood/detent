@@ -50,29 +50,59 @@ type nativeArtifacts struct {
 	capture       func(context.Context, string, string) (artifact.GitCapture, error)
 }
 
-func (e *nativeExecution) attemptDiffCommits() (base, head string) {
+func (e *nativeExecution) attemptDiffCommits() (base, head string, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.lastDiff != nil {
-		if artifact.ValidHash(e.lastDiff.BaseSHA, 40) {
-			base = e.lastDiff.BaseSHA
+	handoff := e.data.Handoff
+	if e.pending != nil && e.pending.Data.Handoff != nil {
+		handoff = e.pending.Data.Handoff
+	}
+	if e.deferredCheckpoint != nil {
+		handoff = &e.deferredCheckpoint.Handoff
+	}
+	if handoff != nil {
+		if artifact.ValidHash(handoff.BaseSHA, 40) {
+			base = handoff.BaseSHA
 		}
-		if artifact.ValidHash(e.lastDiff.HeadSHA, 40) {
-			head = e.lastDiff.HeadSHA
+		if artifact.ValidHash(handoff.HeadSHA, 40) {
+			head = handoff.HeadSHA
 		}
 	}
+	if artifact.ValidHash(e.worktreeHead, 40) {
+		if head != "" && head != e.worktreeHead {
+			return "", "", fmt.Errorf("reconcile attempt diff commits: checkpoint head %s != worktree head %s: %w", head, e.worktreeHead, artifact.ErrIntegrity)
+		}
+		head = e.worktreeHead
+	}
 	if e.change != nil {
-		if base == "" && artifact.ValidHash(e.change.BaseSHA, 40) {
+		if artifact.ValidHash(e.change.BaseSHA, 40) {
+			if base != "" && base != e.change.BaseSHA {
+				return "", "", fmt.Errorf("reconcile attempt diff commits: base %s != change base %s: %w", base, e.change.BaseSHA, artifact.ErrIntegrity)
+			}
 			base = e.change.BaseSHA
 		}
-		if head == "" && artifact.ValidHash(e.change.HeadSHA, 40) {
+		if artifact.ValidHash(e.change.HeadSHA, 40) {
+			if head != "" && head != e.change.HeadSHA {
+				return "", "", fmt.Errorf("reconcile attempt diff commits: head %s != change head %s: %w", head, e.change.HeadSHA, artifact.ErrIntegrity)
+			}
 			head = e.change.HeadSHA
 		}
 	}
-	if head == "" && artifact.ValidHash(e.worktreeHead, 40) {
-		head = e.worktreeHead
+	if e.lastDiff != nil {
+		if artifact.ValidHash(e.lastDiff.HeadSHA, 40) {
+			if head != "" && head != e.lastDiff.HeadSHA {
+				return base, head, fmt.Errorf("reconcile attempt diff commits: cached diff head %s != attempt head %s: %w", e.lastDiff.HeadSHA, head, artifact.ErrIntegrity)
+			}
+			head = e.lastDiff.HeadSHA
+		}
+		if artifact.ValidHash(e.lastDiff.BaseSHA, 40) {
+			if base != "" && base != e.lastDiff.BaseSHA {
+				return base, head, fmt.Errorf("reconcile attempt diff commits: cached diff base %s != attempt base %s: %w", e.lastDiff.BaseSHA, base, artifact.ErrIntegrity)
+			}
+			base = e.lastDiff.BaseSHA
+		}
 	}
-	return base, head
+	return base, head, nil
 }
 
 func (a *nativeArtifacts) bindServiceLocked(ctx context.Context, client *api.Client, native *api.NativeClient, lease tracker.NativeLease, data tracker.NativeRunData) (bool, error) {
@@ -683,7 +713,7 @@ func (e *nativeExecution) reconcileArtifacts(ctx context.Context) error {
 	if e.scheduler == nil || e.scheduler.client == nil || e.claim.source == nil || e.claim.source.NativeClient() == nil {
 		return nil
 	}
-	diffBase, diffHead := e.attemptDiffCommits()
+	diffBase, diffHead, diffErr := e.attemptDiffCommits()
 	native := e.claim.source.NativeClient()
 	a := &e.artifacts
 	a.mu.Lock()
@@ -701,7 +731,7 @@ func (e *nativeExecution) reconcileArtifacts(ctx context.Context) error {
 			AttemptID:      e.data.AttemptID,
 		})
 	}
-	if a.base == "" && diffBase != "" {
+	if diffErr == nil && a.base == "" && diffBase != "" {
 		a.base = diffBase
 	}
 	if a.head == "" && diffHead != "" {
@@ -732,7 +762,7 @@ func (a *nativeArtifacts) captureGit(ctx context.Context, directory, base, head 
 }
 
 func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string) error {
-	diffBase, diffHead := e.attemptDiffCommits()
+	diffBase, diffHead, diffErr := e.attemptDiffCommits()
 	a := &e.artifacts
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -771,7 +801,7 @@ func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string
 	if err := os.MkdirAll(spoolDir, 0o700); err != nil {
 		return err
 	}
-	if a.base == "" && diffBase != "" {
+	if diffErr == nil && a.base == "" && diffBase != "" {
 		a.base = diffBase
 	}
 	basePath := filepath.Join(spoolDir, "base")
@@ -971,7 +1001,7 @@ func (e *nativeExecution) FinalizeArtifacts(ctx context.Context, directory strin
 }
 
 func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, directory string, expected int) error {
-	diffBase, diffHead := e.attemptDiffCommits()
+	diffBase, diffHead, diffErr := e.attemptDiffCommits()
 	a := &e.artifacts
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -980,6 +1010,10 @@ func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, d
 	}
 	if a.directory == "" && a.client == nil {
 		return nil
+	}
+	if diffErr != nil {
+		a.incomplete = true
+		return diffErr
 	}
 	if a.directory == "" && (directory != "" || a.capture != nil && a.journalRoot != "") {
 		journalRoot := directory
@@ -1016,6 +1050,14 @@ func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, d
 		}
 	}
 	if a.diff.State != "complete" {
+		if a.base != "" && diffBase != "" && a.base != diffBase {
+			a.incomplete = true
+			return fmt.Errorf("verify attempt diff base (%s != %s): %w", a.base, diffBase, artifact.ErrIntegrity)
+		}
+		if a.head != "" && diffHead != "" && a.head != diffHead {
+			a.incomplete = true
+			return fmt.Errorf("verify attempt diff head (%s != %s): %w", a.head, diffHead, artifact.ErrIntegrity)
+		}
 		if a.base == "" && diffBase != "" {
 			a.base = diffBase
 		}
@@ -1076,49 +1118,6 @@ func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, d
 		} else {
 			return err
 		}
-		if a.diff.ArtifactID == "" {
-			r := a.reservation
-			r.Kind, r.Key = "diff", e.data.AttemptID+":diff"
-			u, err := a.client.Reserve(ctx, r)
-			if err != nil {
-				return err
-			}
-			if !artifact.ValidID(u.ArtifactID, "artifact") || !uploadMatchesReservation(u, r) {
-				return fmt.Errorf("verify diff artifact reservation: %w", artifact.ErrIntegrity)
-			}
-			if u.ManifestRevision > 0 {
-				if e.claim.source == nil || e.claim.source.NativeClient() == nil {
-					return fmt.Errorf("reconcile diff artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
-				}
-				reconciled, err := a.reconcileSealedDiffLocked(ctx, e.claim.source.NativeClient(), u, bundle)
-				if err != nil {
-					return err
-				}
-				u = reconciled
-			}
-			a.diff = u
-		}
-		if a.diff.State != "complete" && len(a.diffObjects) == 0 && (a.restored || a.diff.RetainedBytes > 0 || a.diffSequence > 0) {
-			objects, err := a.client.Objects(ctx, a.diff.ArtifactID)
-			if err != nil {
-				return err
-			}
-			totalBytes, err := validateVerifiedObjects(a.diff.ArtifactID, objects)
-			if err != nil {
-				return err
-			}
-			if a.diffSequence > 0 && (len(objects) != a.diffSequence || totalBytes != a.diffBytes) {
-				return fmt.Errorf("reconcile diff artifact %s: verified objects (%d, %d) != acknowledged (%d, %d): %w", a.diff.ArtifactID, len(objects), totalBytes, a.diffSequence, a.diffBytes, artifact.ErrConflict)
-			}
-			a.diffObjects = objects
-			a.diffSequence = len(objects)
-			a.diffBytes = totalBytes
-		}
-		if len(a.diffObjects) > 0 {
-			if err := verifyDiffPrefix(a.diff.ArtifactID, bundle, a.diffObjects); err != nil {
-				return err
-			}
-		}
 	}
 	var native *api.NativeClient
 	if e.claim.source != nil {
@@ -1141,19 +1140,64 @@ func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, d
 		a.log.State = state
 	}
 	if a.diff.State != "complete" {
-		for _, part := range bundle.Parts[a.diffSequence:] {
-			obj, err := a.client.Append(ctx, a.diff.ArtifactID, part)
+		if a.diff.ArtifactID == "" {
+			r := a.reservation
+			r.Kind, r.Key = "diff", e.data.AttemptID+":diff"
+			u, err := a.client.Reserve(ctx, r)
 			if err != nil {
 				return err
 			}
-			a.diffObjects = append(a.diffObjects, obj)
-			a.diffSequence++
-			a.diffBytes += int64(len(part.Data))
+			if !artifact.ValidID(u.ArtifactID, "artifact") || !uploadMatchesReservation(u, r) {
+				return fmt.Errorf("verify diff artifact reservation: %w", artifact.ErrIntegrity)
+			}
+			if u.ManifestRevision > 0 {
+				if native == nil {
+					return fmt.Errorf("reconcile diff artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
+				}
+				reconciled, err := a.reconcileSealedDiffLocked(ctx, native, u, bundle)
+				if err != nil {
+					return err
+				}
+				u = reconciled
+			}
+			a.diff = u
 		}
-		if _, err := a.client.Finalize(ctx, a.diff.ArtifactID, "complete", &bundle.Capture); err != nil {
-			return err
+		if a.diff.State != "complete" {
+			if len(a.diffObjects) == 0 && (a.restored || a.diff.RetainedBytes > 0 || a.diffSequence > 0) {
+				objects, err := a.client.Objects(ctx, a.diff.ArtifactID)
+				if err != nil {
+					return err
+				}
+				totalBytes, err := validateVerifiedObjects(a.diff.ArtifactID, objects)
+				if err != nil {
+					return err
+				}
+				if a.diffSequence > 0 && (len(objects) != a.diffSequence || totalBytes != a.diffBytes) {
+					return fmt.Errorf("reconcile diff artifact %s: verified objects (%d, %d) != acknowledged (%d, %d): %w", a.diff.ArtifactID, len(objects), totalBytes, a.diffSequence, a.diffBytes, artifact.ErrConflict)
+				}
+				a.diffObjects = objects
+				a.diffSequence = len(objects)
+				a.diffBytes = totalBytes
+			}
+			if len(a.diffObjects) > 0 {
+				if err := verifyDiffPrefix(a.diff.ArtifactID, bundle, a.diffObjects); err != nil {
+					return err
+				}
+			}
+			for _, part := range bundle.Parts[a.diffSequence:] {
+				obj, err := a.client.Append(ctx, a.diff.ArtifactID, part)
+				if err != nil {
+					return err
+				}
+				a.diffObjects = append(a.diffObjects, obj)
+				a.diffSequence++
+				a.diffBytes += int64(len(part.Data))
+			}
+			if _, err := a.client.Finalize(ctx, a.diff.ArtifactID, "complete", &bundle.Capture); err != nil {
+				return err
+			}
+			a.diff.State = "complete"
 		}
-		a.diff.State = "complete"
 	}
 	a.finished = true
 	return nil
