@@ -380,13 +380,10 @@ func resolveOwnedWorktreeGitDir(sourceCommonDir, workspacePath, gitDir string) (
 	if err != nil {
 		return "", false
 	}
-	defer func() { _ = adminRoot.Close() }()
 	name := filepath.Base(canonicalGitDir)
 	info, err := adminRoot.Lstat(name)
-	if err != nil || !info.IsDir() {
-		return "", false
-	}
-	if !worktreeRegistrationMatchesPath(adminRoot, name, workspacePath) {
+	matched := err == nil && info.IsDir() && worktreeRegistrationMatchesPath(adminRoot, name, workspacePath)
+	if closeErr := adminRoot.Close(); closeErr != nil || !matched {
 		return "", false
 	}
 	return canonicalGitDir, true

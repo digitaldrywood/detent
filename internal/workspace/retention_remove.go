@@ -179,7 +179,7 @@ func verifyCheckoutGitFile(root *os.Root, relativePath, fullPath, expectedGitDir
 		return false, fmt.Errorf("inspect checkout .git: %w", err)
 	}
 	if !info.Mode().IsRegular() {
-		return false, fmt.Errorf("checkout .git is not a linked worktree file")
+		return false, errors.New("checkout .git is not a linked worktree file")
 	}
 	data, err := root.ReadFile(gitFile)
 	if err != nil {
@@ -187,7 +187,7 @@ func verifyCheckoutGitFile(root *os.Root, relativePath, fullPath, expectedGitDir
 	}
 	value, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir: ")
 	if !ok || strings.TrimSpace(value) == "" {
-		return false, fmt.Errorf("checkout .git has invalid gitdir pointer")
+		return false, errors.New("checkout .git has invalid gitdir pointer")
 	}
 	target := strings.TrimSpace(value)
 	if !filepath.IsAbs(target) {
@@ -200,7 +200,7 @@ func verifyCheckoutGitFile(root *os.Root, relativePath, fullPath, expectedGitDir
 	return true, nil
 }
 
-func verifyOwnedWorktreeRegistration(sourceCommonDir, worktreeGitDir, expectedWorkspacePath string) (bool, error) {
+func verifyOwnedWorktreeRegistration(sourceCommonDir, worktreeGitDir, expectedWorkspacePath string) (matched bool, returnErr error) {
 	adminParent := filepath.Join(filepath.Clean(sourceCommonDir), "worktrees")
 	adminRoot, err := os.OpenRoot(adminParent)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -209,7 +209,9 @@ func verifyOwnedWorktreeRegistration(sourceCommonDir, worktreeGitDir, expectedWo
 	if err != nil {
 		return false, fmt.Errorf("open worktrees admin dir: %w", err)
 	}
-	defer func() { _ = adminRoot.Close() }()
+	defer func() {
+		returnErr = errors.Join(returnErr, adminRoot.Close())
+	}()
 	return verifyOwnedWorktreeRegistrationInRoot(adminRoot, filepath.Base(worktreeGitDir), expectedWorkspacePath)
 }
 
