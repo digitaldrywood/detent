@@ -42,10 +42,7 @@ func TestReleasedScratchRemovesInaccessibleGoCache(t *testing.T) {
 	}
 	for _, mode := range []string{"worker exit", "recovery batch"} {
 		t.Run(mode, func(t *testing.T) {
-			root := t.TempDir()
-			if err := os.Chmod(root, 0o700); err != nil {
-				t.Fatal(err)
-			}
+			root := privateTempDir(t)
 			owner := AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}
 			scratch, release, err := owner.AcquireScratch(t.Context(), root)
 			if err != nil {
