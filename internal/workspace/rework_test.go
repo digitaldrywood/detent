@@ -627,6 +627,7 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 		dirtyStagedDeleteReplaced bool
 		dirtyConflict             bool
 		untrackedTargetCollision  bool
+		patchIDEquivalentConflict bool
 		interruptAfterReset       bool
 		interruptAfterRebase      bool
 		conflict                  bool
@@ -750,6 +751,15 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			wantStatus:         MergePrepareStatusConflict,
 		},
 		{
+			name:                      "stale base with patch-ID equivalent commit and different content reports conflict and preserves checkpoint",
+			requireCurrentBase:        true,
+			advanceBase:               true,
+			itemCommit:                true,
+			patchIDEquivalentConflict: true,
+			conflict:                  true,
+			wantStatus:                MergePrepareStatusConflict,
+		},
+		{
 			name:               "stale base without current-base intent preserves existing head",
 			requireCurrentBase: false,
 			advanceBase:        true,
@@ -770,7 +780,12 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 			oldBase := strings.TrimSpace(runGit(t, f.remote, "rev-parse", "refs/heads/main"))
 
 			if tc.itemCommit {
-				writeCheckpointFile(t, f.info.Path, "feature.txt", "item work\n")
+				itemContent := "item work\n"
+				if tc.patchIDEquivalentConflict {
+					runGit(t, f.info.Path, "reset", "--hard", oldBase)
+					itemContent = "return \"two words\"\n"
+				}
+				writeCheckpointFile(t, f.info.Path, "feature.txt", itemContent)
 				runGit(t, f.info.Path, "add", "feature.txt")
 				runGit(t, f.info.Path, "commit", "-m", "item work")
 				if tc.mergeCommitOnlyFile {
@@ -818,6 +833,10 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 					writeCheckpointFile(t, f.source, "target-tracked.txt", "upstream tracked bytes\n")
 					runGit(t, f.source, "add", "target-tracked.txt")
 					runGit(t, f.source, "commit", "-m", "upstream tracks local untracked path")
+				} else if tc.patchIDEquivalentConflict {
+					writeCheckpointFile(t, f.source, "feature.txt", "return \"twowords\"\n")
+					runGit(t, f.source, "add", "feature.txt")
+					runGit(t, f.source, "commit", "-m", "upstream patch-id equivalent literal")
 				} else if tc.conflict {
 					writeCheckpointFile(t, f.source, "feature.txt", "upstream conflict\n")
 					runGit(t, f.source, "add", "feature.txt")
@@ -829,6 +848,12 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				}
 				runGit(t, f.source, "push", "origin", "main")
 				currentBase = strings.TrimSpace(runGit(t, f.remote, "rev-parse", "refs/heads/main"))
+				if tc.patchIDEquivalentConflict {
+					runGit(t, f.info.Path, "fetch", "origin", "main")
+					if cherry := strings.TrimSpace(runGit(t, f.info.Path, "cherry", currentBase, headBefore)); !strings.HasPrefix(cherry, "- ") {
+						t.Fatalf("expected matching patch ID in fixture, got git cherry = %q", cherry)
+					}
+				}
 			}
 
 			issue := f.issue
@@ -902,6 +927,11 @@ func TestPrepareReworkRequireCurrentBase(t *testing.T) {
 				}
 				if headAfter != headBefore {
 					t.Fatalf("conflict changed HEAD from %s to %s", headBefore, headAfter)
+				}
+				if tc.patchIDEquivalentConflict {
+					if got := readFile(t, filepath.Join(f.info.Path, "feature.txt")); got != "return \"two words\"\n" {
+						t.Fatalf("patch-ID equivalent conflict substituted checkpoint content: %q", got)
+					}
 				}
 				if tc.mergeCommitOnlyFile {
 					if got := readFile(t, filepath.Join(f.info.Path, "merge-only.txt")); got != "merge resolution file\n" {
