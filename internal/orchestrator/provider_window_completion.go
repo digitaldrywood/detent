@@ -19,7 +19,7 @@ func (o *Orchestrator) handleModelPermitDeferred(
 	if !errors.Is(event.Err, runpkg.ErrModelPermitUnavailable) {
 		return false
 	}
-	o.releaseBackendCapacityProbe(state, running)
+	o.releaseBackendCapacityProbe(ctx, state, running)
 	releaseDispatchRecoveryAdmission(state, event.IssueID)
 	o.completeDurableWorkAttempt(
 		ctx,

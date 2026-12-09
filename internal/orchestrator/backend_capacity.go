@@ -135,8 +135,26 @@ func (o *Orchestrator) providerOutageClient() providerOutageStore {
 	if o == nil || o.scheduling == nil {
 		return nil
 	}
-	store, _ := o.scheduling.(providerOutageStore)
+	store, ok := o.scheduling.(providerOutageStore)
+	if !ok {
+		return nil
+	}
 	return store
+}
+
+func (o *Orchestrator) mutateProviderOutage(ctx context.Context, mutation tracker.ProviderOutageMutation) (tracker.ProviderOutageMutationResponse, bool, error) {
+	client := o.providerOutageClient()
+	if client == nil {
+		return tracker.ProviderOutageMutationResponse{}, false, nil
+	}
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	writeCtx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
+	defer cancel()
+	response, err := client.MutateProviderOutage(writeCtx, o.cfg.Project.ID, mutation)
+	return response, true, err
 }
 
 func (o *Orchestrator) syncProviderOutagesFromHub(ctx context.Context, state *State, now time.Time) {
@@ -199,7 +217,7 @@ func (o *Orchestrator) handleBackendCapacityError(
 	capacityErr *backendcapacity.Error,
 ) {
 	running = o.restoreBackendCapacityIssueState(ctx, state, running, event.CompletedAt)
-	outage := o.registerBackendOutage(state, capacityErr, event.CompletedAt, running.CapacityProbe)
+	outage := o.registerBackendOutageWithContext(ctx, state, capacityErr, event.CompletedAt, running.CapacityProbe)
 	o.completeDurableWorkAttemptWithMetadata(
 		ctx,
 		state,
@@ -239,6 +257,16 @@ func (o *Orchestrator) handleBackendCapacityError(
 }
 
 func (o *Orchestrator) registerBackendOutage(
+	state *State,
+	capacityErr *backendcapacity.Error,
+	observedAt time.Time,
+	capacityProbe bool,
+) BackendOutage {
+	return o.registerBackendOutageWithContext(context.Background(), state, capacityErr, observedAt, capacityProbe)
+}
+
+func (o *Orchestrator) registerBackendOutageWithContext(
+	ctx context.Context,
 	state *State,
 	capacityErr *backendcapacity.Error,
 	observedAt time.Time,
@@ -318,16 +346,16 @@ func (o *Orchestrator) registerBackendOutage(
 			nextProbeAt := existing.NextProbeAt
 			mutation.NextProbeAt = &nextProbeAt
 		}
-		writeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		response, err := client.MutateProviderOutage(writeCtx, o.cfg.Project.ID, mutation)
-		cancel()
-		if err != nil {
-			if o.logger != nil {
-				o.logger.Warn("provider outage hub report failed", "project_id", o.cfg.Project.ID, "backend_id", existing.Scope.BackendID, "error", err)
+		response, called, err := o.mutateProviderOutage(ctx, mutation)
+		if called {
+			if err != nil {
+				if o.logger != nil {
+					o.logger.Warn("provider outage hub report failed", "project_id", o.cfg.Project.ID, "backend_id", existing.Scope.BackendID, "error", err)
+				}
+			} else if response.Outage != nil {
+				existing = backendOutageFromProvider(*response.Outage)
+				state.BackendOutages[key] = existing
 			}
-		} else if response.Outage != nil {
-			existing = backendOutageFromProvider(*response.Outage)
-			state.BackendOutages[key] = existing
 		}
 	}
 	return existing
@@ -413,7 +441,7 @@ func (o *Orchestrator) refreshBackendCapacity(ctx context.Context, state *State,
 			outage.LastProbeDetail = observation.Status.Detail
 			if observation.Status.Available && !observation.Status.Exhausted {
 				outage.LastProbeResult = "status_available"
-				o.completeBackendCapacityRecovery(state, key, outage, now, "live_status")
+				o.completeBackendCapacityRecoveryWithContext(ctx, state, key, outage, now, "live_status")
 				continue
 			}
 			if observation.Status.Exhausted {
@@ -593,7 +621,7 @@ func (o *Orchestrator) handleValidatorCapacityEvent(state *State, event validato
 		}
 		if event.CapacityErr.Details.Type == backendcapacity.ErrorTypeTransientOverload {
 			if event.CapacityProbe {
-				o.releaseBackendCapacityProbe(state, Running{CapacityScope: event.Scope, CapacityProbe: true})
+				o.releaseBackendCapacityProbe(context.Background(), state, Running{CapacityScope: event.Scope, CapacityProbe: true})
 			}
 			return
 		}
@@ -626,7 +654,7 @@ func (o *Orchestrator) handleValidatorCapacityEvent(state *State, event validato
 	}
 }
 
-func (o *Orchestrator) releaseBackendCapacityProbe(state *State, running Running) {
+func (o *Orchestrator) releaseBackendCapacityProbe(ctx context.Context, state *State, running Running) {
 	if state == nil || !running.CapacityProbe {
 		return
 	}
@@ -640,19 +668,19 @@ func (o *Orchestrator) releaseBackendCapacityProbe(state *State, running Running
 	outage.ProbeFencingToken = 0
 	outage.ProbeClaimedAt = time.Time{}
 	outage.ProbeExpiresAt = time.Time{}
-	if client := o.providerOutageClient(); client != nil && !isGitHubCapacityOutage(outage) {
-		writeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		response, err := client.MutateProviderOutage(writeCtx, o.cfg.Project.ID, tracker.ProviderOutageMutation{
+	if !isGitHubCapacityOutage(outage) {
+		response, called, err := o.mutateProviderOutage(ctx, tracker.ProviderOutageMutation{
 			Action: "release_probe",
 			Scope:  providerScopeFromBackend(outage.Scope),
 		})
-		cancel()
-		if err != nil {
-			if o.logger != nil {
-				o.logger.Warn("provider outage hub release probe failed", "project_id", o.cfg.Project.ID, "backend_id", outage.Scope.BackendID, "error", err)
+		if called {
+			if err != nil {
+				if o.logger != nil {
+					o.logger.Warn("provider outage hub release probe failed", "project_id", o.cfg.Project.ID, "backend_id", outage.Scope.BackendID, "error", err)
+				}
+			} else if response.Outage != nil {
+				outage = backendOutageFromProvider(*response.Outage)
 			}
-		} else if response.Outage != nil {
-			outage = backendOutageFromProvider(*response.Outage)
 		}
 	}
 	state.BackendOutages[key] = outage
@@ -827,15 +855,23 @@ func (o *Orchestrator) completeBackendCapacityRecovery(
 	recoveredAt time.Time,
 	source string,
 ) {
+	o.completeBackendCapacityRecoveryWithContext(context.Background(), state, key, outage, recoveredAt, source)
+}
+
+func (o *Orchestrator) completeBackendCapacityRecoveryWithContext(
+	ctx context.Context,
+	state *State,
+	key string,
+	outage BackendOutage,
+	recoveredAt time.Time,
+	source string,
+) {
 	delete(state.BackendOutages, key)
-	if client := o.providerOutageClient(); client != nil && !isGitHubCapacityOutage(outage) {
-		writeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, err := client.MutateProviderOutage(writeCtx, o.cfg.Project.ID, tracker.ProviderOutageMutation{
+	if !isGitHubCapacityOutage(outage) {
+		if _, called, err := o.mutateProviderOutage(ctx, tracker.ProviderOutageMutation{
 			Action: "recover",
 			Scope:  providerScopeFromBackend(outage.Scope),
-		})
-		cancel()
-		if err != nil && o.logger != nil {
+		}); called && err != nil && o.logger != nil {
 			o.logger.Warn("provider outage hub recovery failed", "project_id", o.cfg.Project.ID, "backend_id", outage.Scope.BackendID, "error", err)
 		}
 	}

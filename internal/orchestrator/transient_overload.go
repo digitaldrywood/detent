@@ -29,7 +29,7 @@ func (o *Orchestrator) handleTransientOverload(
 		}
 		delete(state.Claimed, running.Issue.ID)
 	}
-	o.releaseBackendCapacityProbe(state, running)
+	o.releaseBackendCapacityProbe(ctx, state, running)
 	delay := event.RetryDelay
 	if delay <= 0 {
 		delay = o.cfg.OverloadRetryDelay
