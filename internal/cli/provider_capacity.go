@@ -65,6 +65,7 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 						}
 						reports[i].LocalBackends = append(reports[i].LocalBackends, providercapacity.LocalBackend{
 							Identity: identity,
+							Provider: runnerProviderName(backend),
 							Models:   slices.Clone(reports[i].Models),
 						})
 					}
@@ -97,9 +98,12 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 				report = reports[index]
 			}
 			localIndex := slices.IndexFunc(report.LocalBackends, func(existing providercapacity.LocalBackend) bool { return existing.Identity == identity })
-			local := providercapacity.LocalBackend{Identity: identity}
+			local := providercapacity.LocalBackend{Identity: identity, Provider: runnerProviderName(backend)}
 			if localIndex >= 0 {
 				local = report.LocalBackends[localIndex]
+				if local.Provider == "" {
+					local.Provider = runnerProviderName(backend)
+				}
 			}
 			required := make(map[string]struct{}, len(report.Models)+len(routes)+1)
 			for _, id := range report.Models {
@@ -276,14 +280,86 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 	return withProviderUsageAt(reports, usage, time.Time{})
 }
 
+func selectProviderUsageSnapshot(store *runner.ProviderUsage, report providercapacity.Report, observedAt time.Time) (runner.ProviderUsageSnapshot, string) {
+	if len(report.LocalBackends) == 0 {
+		return store.SnapshotForIdentity(report.Backend, ""), ""
+	}
+	if len(report.LocalBackends) == 1 {
+		return store.SnapshotForIdentity(report.Backend, report.LocalBackends[0].Identity), ""
+	}
+	refTime := observedAt
+	if refTime.IsZero() {
+		refTime = report.ObservedAt
+	}
+	bestSnap := store.SnapshotForIdentity(report.Backend, report.LocalBackends[0].Identity)
+	bestProvider := report.LocalBackends[0].Provider
+	bestRank, bestPct := rankProviderUsageSnapshot(bestSnap, observedAt, refTime)
+	for _, local := range report.LocalBackends[1:] {
+		cand := store.SnapshotForIdentity(report.Backend, local.Identity)
+		candRank, candPct := rankProviderUsageSnapshot(cand, observedAt, refTime)
+		if providerUsageSnapshotBetter(cand, candRank, candPct, bestSnap, bestRank, bestPct) {
+			bestSnap = cand
+			bestProvider = local.Provider
+			bestRank = candRank
+			bestPct = candPct
+		}
+	}
+	return bestSnap, bestProvider
+}
+
+func rankProviderUsageSnapshot(snap runner.ProviderUsageSnapshot, observedAt, refTime time.Time) (int, float64) {
+	maxPct := -1.0
+	for _, w := range snap.Windows {
+		if w.PercentUsed != nil && *w.PercentUsed > maxPct {
+			maxPct = *w.PercentUsed
+		}
+	}
+	stale := !observedAt.IsZero() && !snap.StatusObservedAt.IsZero() && observedAt.Sub(snap.StatusObservedAt) > providerAvailabilityMaxAge
+	expiredReset := snap.Availability == "exhausted" && !snap.ResetAt.IsZero() && !snap.ResetAt.After(refTime)
+	if !stale && !expiredReset {
+		switch snap.Availability {
+		case "exhausted":
+			return 4, maxPct
+		case "available":
+			if maxPct >= 0 {
+				return 3, maxPct
+			}
+			return 2, maxPct
+		}
+	}
+	if !snap.StatusObservedAt.IsZero() || snap.AccountObserved || snap.AccountLabel != "" || (snap.Billing != "" && snap.Billing != "unknown") || len(snap.Windows) > 0 {
+		return 1, maxPct
+	}
+	return 0, maxPct
+}
+
+func providerUsageSnapshotBetter(cand runner.ProviderUsageSnapshot, candRank int, candPct float64, best runner.ProviderUsageSnapshot, bestRank int, bestPct float64) bool {
+	if candRank != bestRank {
+		return candRank > bestRank
+	}
+	switch candRank {
+	case 4:
+		if !cand.ResetAt.Equal(best.ResetAt) {
+			return cand.ResetAt.After(best.ResetAt)
+		}
+		if candPct != bestPct {
+			return candPct > bestPct
+		}
+	case 3:
+		if candPct != bestPct {
+			return candPct > bestPct
+		}
+	}
+	return cand.StatusObservedAt.After(best.StatusObservedAt)
+}
+
 func withProviderUsageAt(reports []providercapacity.Report, usage []*runner.ProviderUsage, observedAt time.Time) []providercapacity.Report {
 	for i := range reports {
 		if len(usage) > 0 && usage[0] != nil {
-			identity := ""
-			if len(reports[i].LocalBackends) > 0 {
-				identity = reports[i].LocalBackends[0].Identity
+			snap, selectedProvider := selectProviderUsageSnapshot(usage[0], reports[i], observedAt)
+			if selectedProvider != "" {
+				reports[i].Provider = selectedProvider
 			}
-			snap := usage[0].SnapshotForIdentity(reports[i].Backend, identity)
 			reports[i].Billing = snap.Billing
 			if snap.AccountObserved {
 				if snap.AccountLabel == "" {

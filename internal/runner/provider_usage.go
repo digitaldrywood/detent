@@ -29,6 +29,7 @@ var ErrInvalidModelCatalog = errors.New("provider model catalog invalid")
 type ProviderUsage struct {
 	mu               sync.Mutex
 	entries          map[providerUsageKey]*providerUsageEntry
+	usageEntrySeq    uint64
 	modelCatalogs    map[modelCatalogKey]providerModelCatalog
 	modelCatalogSeq  uint64
 	capacityMu       sync.Mutex
@@ -50,6 +51,7 @@ type providerUsageEntry struct {
 	accountID         string
 	accountObserved   bool
 	accountObservedAt time.Time
+	seq               uint64
 }
 
 type providerAvailabilityState struct {
@@ -477,6 +479,10 @@ func (u *ProviderUsage) entryLocked(key providerUsageKey, create bool) *provider
 		return nil
 	}
 	if existing, ok := u.entries[key]; ok {
+		if create {
+			u.usageEntrySeq++
+			existing.seq = u.usageEntrySeq
+		}
 		return existing
 	}
 	if !create {
@@ -486,11 +492,33 @@ func (u *ProviderUsage) entryLocked(key providerUsageKey, create bool) *provider
 		u.entries = make(map[providerUsageKey]*providerUsageEntry)
 	}
 	if len(u.entries) >= maxProviderUsageEntries {
-		return nil
+		u.evictOldestEntryLocked()
 	}
-	entry := &providerUsageEntry{}
+	u.usageEntrySeq++
+	entry := &providerUsageEntry{seq: u.usageEntrySeq}
 	u.entries[key] = entry
 	return entry
+}
+
+func (u *ProviderUsage) evictOldestEntryLocked() {
+	var oldestKey providerUsageKey
+	var oldestAt time.Time
+	var oldestSeq uint64
+	hasOldest := false
+	for k, e := range u.entries {
+		obsAt := u.latestObservedAtLocked(k)
+		if !hasOldest ||
+			obsAt.Before(oldestAt) ||
+			(obsAt.Equal(oldestAt) && e.seq < oldestSeq) {
+			oldestKey = k
+			oldestAt = obsAt
+			oldestSeq = e.seq
+			hasOldest = true
+		}
+	}
+	if hasOldest {
+		delete(u.entries, oldestKey)
+	}
 }
 
 func (u *ProviderUsage) latestObservedAtLocked(key providerUsageKey) time.Time {
@@ -733,12 +761,16 @@ func (u *ProviderUsage) SnapshotForIdentity(backend, identity string) ProviderUs
 }
 
 func (u *ProviderUsage) ObserveUpdate(backend string, update AgentUpdate) {
+	u.ObserveUpdateForIdentity(backend, "", update)
+}
+
+func (u *ProviderUsage) ObserveUpdateForIdentity(backend, identity string, update AgentUpdate) {
 	if u == nil || backend == "" {
 		return
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	key := u.resolveKeyLocked(backend, "")
+	key := u.resolveKeyLocked(backend, identity)
 	u.observeWindowsLocked(key, update.RateLimits)
 	if availability, resetAt, at := u.availabilityFromRateLimitsLocked(key, update.RateLimits); availability != "" {
 		u.observeAvailabilityLocked(key, availability, resetAt, at)

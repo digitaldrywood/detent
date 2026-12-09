@@ -1114,6 +1114,90 @@ func TestProviderUsagePollProviderAndAvailabilityPrecedence(t *testing.T) {
 			t.Fatalf("after stale weekly exhaustion snapshot = %+v, want available with zero ResetAt at %v", snap, t2)
 		}
 	})
+
+	t.Run("evicts oldest entry once capacity reaches limit so new identities record readings", func(t *testing.T) {
+		t.Parallel()
+		usage := &ProviderUsage{}
+		for i := range maxProviderUsageEntries {
+			at := base.Add(time.Duration(i) * time.Minute)
+			pct := float64(i % 90)
+			usage.ObserveUpdateForIdentity("codex", fmt.Sprintf("id-%02d", i), AgentUpdate{
+				Billing: "subscription",
+				RateLimits: &telemetry.RateLimits{
+					Primary: &telemetry.RateLimitBucket{
+						WindowKind:  "five_hour",
+						PercentUsed: &pct,
+						ObservedAt:  &at,
+					},
+				},
+			})
+		}
+		newestAt := base.Add(2 * time.Hour)
+		newestPct := 42.0
+		usage.ObserveUpdateForIdentity("codex", "id-new", AgentUpdate{
+			Billing: "subscription",
+			RateLimits: &telemetry.RateLimits{
+				Primary: &telemetry.RateLimitBucket{
+					WindowKind:  "five_hour",
+					PercentUsed: &newestPct,
+					ObservedAt:  &newestAt,
+				},
+			},
+		})
+		gotNew := usage.SnapshotForIdentity("codex", "id-new")
+		if gotNew.Availability != "available" || len(gotNew.Windows) != 1 || gotNew.Windows[0].PercentUsed == nil || *gotNew.Windows[0].PercentUsed != 42 {
+			t.Fatalf("new identity snapshot after eviction = %+v, want available 42%%", gotNew)
+		}
+		if evicted := usage.SnapshotForIdentity("codex", "id-00"); evicted.Availability != "" || len(evicted.Windows) != 0 {
+			t.Fatalf("oldest identity id-00 was not evicted: %+v", evicted)
+		}
+		if len(usage.entries) != maxProviderUsageEntries {
+			t.Fatalf("entries len = %d, want %d", len(usage.entries), maxProviderUsageEntries)
+		}
+	})
+
+	t.Run("active turn update for one identity supersedes its polled reading without clobbering sibling identity", func(t *testing.T) {
+		t.Parallel()
+		usage := &ProviderUsage{}
+		cfgA := config.AgentBackend{ID: "shared-codex", Kind: config.AgentBackendCodex, Provider: "provider-a"}
+		cfgB := config.AgentBackend{ID: "shared-codex", Kind: config.AgentBackendCodex, Provider: "provider-b"}
+		idA := config.ProviderIdentity(cfgA)
+		idB := config.ProviderIdentity(cfgB)
+
+		pollAt := base
+		pctA := 15.0
+		pctB := 80.0
+		usage.ObserveUpdateForIdentity(cfgA.ID, idA, AgentUpdate{
+			Billing: "subscription",
+			RateLimits: &telemetry.RateLimits{
+				Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &pctA, ObservedAt: &pollAt},
+			},
+		})
+		usage.ObserveUpdateForIdentity(cfgB.ID, idB, AgentUpdate{
+			Billing: "subscription",
+			RateLimits: &telemetry.RateLimits{
+				Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &pctB, ObservedAt: &pollAt},
+			},
+		})
+
+		turnAt := base.Add(10 * time.Minute)
+		turnPctA := 65.0
+		usage.ObserveUpdateForIdentity(cfgA.ID, idA, AgentUpdate{
+			Billing: "subscription",
+			RateLimits: &telemetry.RateLimits{
+				Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &turnPctA, ObservedAt: &turnAt},
+			},
+		})
+
+		snapA := usage.SnapshotForIdentity(cfgA.ID, idA)
+		snapB := usage.SnapshotForIdentity(cfgB.ID, idB)
+		if len(snapA.Windows) != 1 || snapA.Windows[0].PercentUsed == nil || *snapA.Windows[0].PercentUsed != 65 || !snapA.StatusObservedAt.Equal(turnAt) {
+			t.Fatalf("identity A snapshot = %+v, want 65%% at %v", snapA, turnAt)
+		}
+		if len(snapB.Windows) != 1 || snapB.Windows[0].PercentUsed == nil || *snapB.Windows[0].PercentUsed != 80 || !snapB.StatusObservedAt.Equal(pollAt) {
+			t.Fatalf("identity B snapshot = %+v, want 80%% at %v", snapB, pollAt)
+		}
+	})
 }
 
 type pollCatalogCapacityBackend struct {

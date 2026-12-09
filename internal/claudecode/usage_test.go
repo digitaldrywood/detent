@@ -75,15 +75,23 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 			wantAPICalled:  true,
 		},
 		{
-			name:           "expired oauth token preserves account info without calling usage endpoint",
+			name:           "expired oauth token returns error without calling usage endpoint",
 			authStatusJSON: `{"loggedIn":true,"authMethod":"claude.ai","email":"expired@example.com"}`,
 			credsJSON:      `{"claudeAiOauth":{"accessToken":"tok-old","expiresAt":` + jsonInt(expiredAt) + `}}`,
 			usageStatus:    http.StatusOK,
 			usageBody:      `{}`,
-			wantBilling:    "subscription",
-			wantAccount:    "expired@example.com",
-			wantAvailable:  true,
 			wantAPICalled:  false,
+			wantErr:        true,
+			wantErrClass:   "provider_error",
+		},
+		{
+			name:           "keychain read failure propagates error and preserves prior exhausted observation",
+			authStatusJSON: `{"loggedIn":true,"authMethod":"claude.ai","email":"user@example.com"}`,
+			usageStatus:    http.StatusOK,
+			usageBody:      `{}`,
+			wantAPICalled:  false,
+			wantErr:        true,
+			wantErrClass:   "provider_error",
 		},
 		{
 			name:           "api_key billing skips oauth usage call",
@@ -148,6 +156,10 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 				readKeychain = func(context.Context, string) ([]byte, error) {
 					return nil, errors.New("keychain should not be called")
 				}
+			} else {
+				readKeychain = func(context.Context, string) ([]byte, error) {
+					return nil, errors.New("keychain read failed")
+				}
 			}
 
 			client := &http.Client{Transport: &http.Transport{}}
@@ -184,7 +196,7 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 				if apiCalled != tt.wantAPICalled {
 					t.Fatalf("apiCalled = %v, want %v", apiCalled, tt.wantAPICalled)
 				}
-				if tt.usageStatus == http.StatusTooManyRequests {
+				if tt.usageStatus == http.StatusTooManyRequests || (tt.credsJSON == "" && !tt.missingCLI) {
 					usage := &runner.ProviderUsage{}
 					priorAt := now.Add(-15 * time.Minute)
 					priorReset := now.Add(2 * time.Hour)
@@ -201,11 +213,11 @@ func TestReadCapacityOAuthUsage(t *testing.T) {
 						},
 					})
 					if pollErr := usage.PollProvider(t.Context(), config.AgentBackend{ID: "claude", Kind: config.AgentBackendClaudeCode}, backend, now); pollErr == nil {
-						t.Fatal("PollProvider() = nil, want HTTP 429 error")
+						t.Fatalf("PollProvider() = nil, want %q error", tt.wantErrClass)
 					}
 					snap := usage.Snapshot("claude")
 					if snap.Availability != "exhausted" || !snap.ResetAt.Equal(priorReset) || !snap.StatusObservedAt.Equal(priorAt) || len(snap.Windows) != 1 || snap.Windows[0].PercentUsed == nil || *snap.Windows[0].PercentUsed != 100 {
-						t.Fatalf("prior exhausted observation not preserved after 429: %+v", snap)
+						t.Fatalf("prior exhausted observation not preserved after failure: %+v", snap)
 					}
 				}
 				return

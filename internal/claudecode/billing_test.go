@@ -76,15 +76,16 @@ func TestNativeClaudeBilling(t *testing.T) {
 			usage := &runner.ProviderUsage{}
 			obsAt := time.Date(2026, time.December, 7, 19, 0, 0, 0, time.UTC)
 			pollErr := usage.PollProvider(t.Context(), config.AgentBackend{ID: "claude", Kind: config.AgentBackendClaudeCode}, backend, obsAt)
-			if (pollErr != nil) != test.fails {
-				t.Fatalf("PollProvider() err = %v, want fails=%t", pollErr, test.fails)
+			wantPollFail := test.fails || (test.wantAuth && test.want != "api_key")
+			if (pollErr != nil) != wantPollFail {
+				t.Fatalf("PollProvider() err = %v, want fails=%t", pollErr, wantPollFail)
 			}
 			snap := usage.Snapshot("claude")
-			if !test.fails && test.wantAuth {
+			if !wantPollFail && test.wantAuth {
 				if snap.Availability != "unknown" || !snap.StatusObservedAt.Equal(obsAt) || snap.Billing != test.want || snap.AccountLabel != test.wantLabel {
 					t.Fatalf("PollProvider() snapshot = %+v, want unknown availability at %v with billing=%q label=%q", snap, obsAt, test.want, test.wantLabel)
 				}
-			} else if !test.fails && (snap.Availability != "" || !snap.StatusObservedAt.IsZero()) {
+			} else if !wantPollFail && (snap.Availability != "" || !snap.StatusObservedAt.IsZero()) {
 				t.Fatalf("unauthenticated PollProvider() snapshot = %+v, want empty availability and zero observed timestamp", snap)
 			}
 		})

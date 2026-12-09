@@ -302,7 +302,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 			processRSS:         r.processRSS,
 			reserveScratch:     r.reserveSessionWorkerScratch(sessionID, r.securityAuditRoot, auditWorkspace),
 		}, auditTools, auditToolHandler, func(updateCtx context.Context, update AgentUpdate) error {
-			r.providerUsage.ObserveUpdate(runtimeIdentity.BackendID, update)
+			r.providerUsage.ObserveUpdateForIdentity(runtimeIdentity.BackendID, config.ProviderIdentity(backendConfig), update)
 			if update.Type == AgentUpdateToolStarted || update.Type == AgentUpdateToolOutput || update.Type == AgentUpdateToolCompleted {
 				if !hasCheckout {
 					return ErrSecurityAuditToolUse

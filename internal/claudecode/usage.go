@@ -88,8 +88,11 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 	}
 
 	token, tokenErr := b.readOAuthAccessToken(ctx, now)
-	if tokenErr != nil || token == "" {
-		return obs, nil
+	if tokenErr != nil {
+		return runner.CapacityObservation{}, tokenErr
+	}
+	if token == "" {
+		return runner.CapacityObservation{}, errors.New("claude oauth credentials unavailable")
 	}
 
 	usage, usageErr := b.fetchOAuthUsage(ctx, token)
@@ -138,14 +141,36 @@ func claudeKeychainServiceName(configDir string, customDir bool) string {
 	return claudeKeychainServicePrefix + "-" + hex.EncodeToString(sum[:])[:8]
 }
 
+func readRegularCredentialsFile(path string) ([]byte, error) {
+	file, err := openRegularCredentialsFile(path)
+	if err != nil {
+		return nil, err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(file, maxUsageResponseBytes))
+	closeErr := file.Close()
+	if readErr != nil {
+		return nil, errors.Join(readErr, closeErr)
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return raw, nil
+}
+
 func (b *AgentBackend) readOAuthAccessToken(ctx context.Context, now time.Time) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	var fileErr error
 	configDir, customDir := b.resolveClaudeConfigDir()
 	if configDir != "" {
-		raw, err := os.ReadFile(filepath.Join(configDir, ".credentials.json"))
+		raw, err := readRegularCredentialsFile(filepath.Join(configDir, ".credentials.json"))
 		if err == nil {
 			if token, ok := parseClaudeOAuthToken(raw, now); ok {
 				return token, nil
 			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			fileErr = err
 		}
 	}
 
@@ -160,9 +185,14 @@ func (b *AgentBackend) readOAuthAccessToken(ctx context.Context, now time.Time) 
 			if token, ok := parseClaudeOAuthToken(raw, now); ok {
 				return token, nil
 			}
+		} else {
+			return "", fmt.Errorf("read claude oauth credentials: %w", err)
 		}
 	}
 
+	if fileErr != nil {
+		return "", fmt.Errorf("read claude oauth credentials: %w", fileErr)
+	}
 	return "", errors.New("claude oauth credentials unavailable")
 }
 
@@ -190,6 +220,9 @@ func readMacOSKeychainCredentials(ctx context.Context, service string) ([]byte, 
 	output := newTailBuffer(maxUsageResponseBytes)
 	cmd.Stdout = output
 	if err := commandshell.RunCommand(ctx, cmd); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("claude keychain credentials unavailable: %w", ctxErr)
+		}
 		return nil, errors.New("claude keychain credentials unavailable")
 	}
 	return []byte(strings.TrimSpace(output.String())), nil

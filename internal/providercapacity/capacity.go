@@ -116,6 +116,7 @@ func ValidUsageKind(kind string) bool {
 
 type LocalBackend struct {
 	Identity string
+	Provider string
 	Models   []string
 }
 

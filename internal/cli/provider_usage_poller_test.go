@@ -796,8 +796,8 @@ func TestProviderUsagePoller(t *testing.T) {
 			if len(usageReport.LocalBackends) != 2 {
 				t.Fatalf("shared-usage LocalBackends = %+v, want 2 distinct identities", usageReport.LocalBackends)
 			}
-			if usageReport.Provider != "provider-a" || usageReport.AccountLabel != "acct-a@example.com" || usageReport.Availability != "available" || firstPercent(usageReport.UsageWindows) != 25 {
-				t.Fatalf("shared-usage report misattributed provider/account = %+v, want provider-a / acct-a@example.com / 25%%", usageReport)
+			if usageReport.Provider != "provider-b" || usageReport.AccountLabel != "acct-b@example.com" || usageReport.Availability != "available" || firstPercent(usageReport.UsageWindows) != 80 {
+				t.Fatalf("shared-usage report = %+v, want most-constrained provider-b / acct-b@example.com / 80%%", usageReport)
 			}
 			snapA := usage.SnapshotForIdentity("shared-usage", usageReport.LocalBackends[0].Identity)
 			snapB := usage.SnapshotForIdentity("shared-usage", usageReport.LocalBackends[1].Identity)
@@ -809,6 +809,32 @@ func TestProviderUsagePoller(t *testing.T) {
 			}
 			if ambiguous := usage.Snapshot("shared-usage"); ambiguous.AccountLabel != "" || len(ambiguous.Windows) != 0 {
 				t.Fatalf("unscoped Snapshot(shared-usage) = %+v, want empty for ambiguous multi-identity backend", ambiguous)
+			}
+
+			// Active turn on identity A supersedes identity B in the heartbeat when more constrained.
+			activeAt := time.Now().UTC().Add(5 * time.Minute)
+			activePct := 95.0
+			usage.ObserveUpdateForIdentity("shared-usage", usageReport.LocalBackends[0].Identity, runner.AgentUpdate{
+				Billing: "subscription",
+				RateLimits: &telemetry.RateLimits{
+					Primary: &telemetry.RateLimitBucket{
+						WindowKind:  "five_hour",
+						PercentUsed: &activePct,
+						ObservedAt:  &activeAt,
+					},
+				},
+			})
+			reports, err = source()
+			if err != nil {
+				t.Fatalf("source() after active turn = %v", err)
+			}
+			usageIdx = slices.IndexFunc(reports, func(r providercapacity.Report) bool { return r.Backend == "shared-usage" })
+			if usageIdx < 0 {
+				t.Fatalf("missing shared-usage report after active turn: %+v", reports)
+			}
+			updatedReport := reports[usageIdx]
+			if updatedReport.Provider != "provider-a" || updatedReport.AccountLabel != "acct-a@example.com" || firstPercent(updatedReport.UsageWindows) != 95 {
+				t.Fatalf("shared-usage report after identity A turn = %+v, want provider-a / acct-a@example.com / 95%%", updatedReport)
 			}
 
 			cancel()
@@ -1164,13 +1190,20 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 
 			root := t.TempDir()
 			workflowPath := filepath.Join(t.TempDir(), "WORKFLOW.md")
+			projectWorkdir := ""
 			wantBackend := "codex"
 			var cloudMarkdown string
 			if tc.cloudWorkflow {
 				wantBackend = "codex-cloud"
 				cloudMarkdown = "---\nagents:\n  backends:\n    - id: codex-cloud\n      kind: codex\n  routes:\n    - name: default\n      default: true\n      backend: codex-cloud\n      model: gpt-cloud-route\ntracker:\n  kind: hub_native\n  repository: owner/repository\n---\nCloud instructions.\n"
-			} else if err := os.WriteFile(workflowPath, []byte("---\nagent:\n  backends:\n    - id: codex\n      kind: codex\ntracker:\n  kind: hub_native\n  repository: owner/repository\n---\n"), 0o600); err != nil {
-				t.Fatal(err)
+			} else {
+				projectWorkdir = filepath.Join(root, "repo")
+				if err := os.MkdirAll(filepath.Join(projectWorkdir, ".git"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(workflowPath, []byte("---\nagent:\n  backends:\n    - id: codex\n      kind: codex\ntracker:\n  kind: hub_native\n  repository: owner/repository\n---\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			var hbMu sync.Mutex
@@ -1203,7 +1236,7 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 						}
 					}
 					_ = json.NewEncoder(w).Encode(tracker.NativeProject{Profile: "native", WorkflowMarkdown: cloudMarkdown})
-				case strings.HasSuffix(r.URL.Path, "/policy/observed"):
+				case strings.HasSuffix(r.URL.Path, "/policy"), strings.HasSuffix(r.URL.Path, "/policy/observed"):
 					_ = json.NewEncoder(w).Encode(map[string]any{})
 				case strings.HasSuffix(r.URL.Path, "/work-items"):
 					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
@@ -1308,7 +1341,7 @@ func TestTokenAuthenticatedRemoteRunnerPollsAndDeliversNonBlockingHeartbeat(t *t
 						NativeProjects:           map[string]string{"native": "prj_test"},
 						HeartbeatIntervalSeconds: 1,
 					},
-					Projects: []globalconfig.Project{{ID: "native", Workflow: workflowPath, Weight: 1}},
+					Projects: []globalconfig.Project{{ID: "native", Workflow: workflowPath, Workdir: projectWorkdir, Weight: 1}},
 				},
 			}
 

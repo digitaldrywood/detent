@@ -1091,6 +1091,7 @@ func (r *Runner) runAgentTurn(
 	budgetCostOffsetUSD float64,
 	sessionModel string,
 	backendKind string,
+	providerIdentity ...string,
 ) (execution agentTurnExecution) {
 	if runRequest.Execution != nil {
 		if err := runRequest.Execution.Validate(ctx); err != nil {
@@ -1183,7 +1184,11 @@ func (r *Runner) runAgentTurn(
 	}
 	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, turnRequest, runRequest.AgentTools, runRequest.AgentToolHandler, wrapConversationUpdates(conversation, func(updateCtx context.Context, update AgentUpdate) error {
 		eventAt := r.now()
-		r.providerUsage.ObserveUpdate(initialIdentity.BackendID, update)
+		turnProviderIdentity := ""
+		if len(providerIdentity) > 0 {
+			turnProviderIdentity = providerIdentity[0]
+		}
+		r.providerUsage.ObserveUpdateForIdentity(initialIdentity.BackendID, turnProviderIdentity, update)
 		head, headObservedAt := progress.diffStats.HeadSHA, progress.diffStatsHeadObservedAt
 		if snapshot := liveDiff.Load(); snapshot != nil {
 			head, headObservedAt = snapshot.stats.HeadSHA, snapshot.headObservedAt
@@ -3036,7 +3041,7 @@ func (s *runnerRun) runWithCheckpoint(_ context.Context, sessionCtx context.Cont
 			runReq.resumedThreadBaseline = &prior
 		}
 	}
-	execution := s.r.runAgentTurn(sessionCtx, s.backend, request, runReq, s.info, s.workspaceIssue, s.workflow.Config.Agent, s.workflow.Config.Gate.CITriggerLabel, s.targetRefObserver, s.runStartedAt, s.sessionID, identity, s.budgetProjection, costOffsetUSD, s.sessionModel, s.backendConfig.Kind)
+	execution := s.r.runAgentTurn(sessionCtx, s.backend, request, runReq, s.info, s.workspaceIssue, s.workflow.Config.Agent, s.workflow.Config.Gate.CITriggerLabel, s.targetRefObserver, s.runStartedAt, s.sessionID, identity, s.budgetProjection, costOffsetUSD, s.sessionModel, s.backendConfig.Kind, config.ProviderIdentity(s.backendConfig))
 	s.sessionPriorTokens = addAgentTokenTotals(s.sessionPriorTokens, execution.result.Tokens)
 	completedResume := AgentResume{ThreadID: execution.turnResult.ThreadID, SessionID: execution.turnResult.SessionID}
 	if !agentResumeEmpty(completedResume) {
@@ -4689,7 +4694,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		reserveScratch:      r.reserveSessionWorkerScratch(sessionID, turnWorkspace, ""),
 	}, validationTools, validationHandler, func(updateCtx context.Context, update AgentUpdate) error {
 		eventAt := r.now()
-		r.providerUsage.ObserveUpdate(runtimeIdentity.BackendID, update)
+		r.providerUsage.ObserveUpdateForIdentity(runtimeIdentity.BackendID, config.ProviderIdentity(backendConfig), update)
 		observeActivity(activityProfile, update, eventAt, workspaceIssue.PullRequestHeadSHA, runStartedAt)
 		if update.Type == AgentUpdateTokenUsage {
 			update.Tokens = usage.Normalize(update.Tokens)
