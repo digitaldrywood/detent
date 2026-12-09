@@ -383,7 +383,7 @@ func detachWithFailures(ctx context.Context, root string, failures *detachFailur
 			}
 		}
 	}
-	mounts, overflow, err := listMounts(root)
+	allMounts, overflow, err := listMountsWithin(root, false)
 	if err != nil || overflow {
 		failures.clear()
 		if err == nil {
@@ -391,12 +391,21 @@ func detachWithFailures(ctx context.Context, root string, failures *detachFailur
 		}
 		return errors.Join(detachErrors, err)
 	}
-	slices.SortFunc(mounts, func(a, b mountedVolume) int {
+	slices.SortFunc(allMounts, func(a, b mountedVolume) int {
 		if c := cmp.Compare(len(a.Mount), len(b.Mount)); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.Mount, b.Mount)
 	})
+	var mounts []mountedVolume
+	for _, mount := range allMounts {
+		if filepath.Base(mount.Mount) != MountName {
+			knownForeignMounts[mount.Mount] = struct{}{}
+			failures.addMount(mount.Mount)
+			continue
+		}
+		mounts = append(mounts, mount)
+	}
 	var remaining []mountedVolume
 	for _, mount := range mounts {
 		imagePath := filepath.Join(filepath.Dir(mount.Mount), ImageName)
