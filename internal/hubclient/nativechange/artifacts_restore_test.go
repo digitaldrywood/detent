@@ -350,9 +350,11 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			expectRestoreErr:          artifact.ErrIntegrity,
 		},
 		{
-			name:              "unacknowledged committed part without Hub receipt is rejected explicitly",
+			name:              "unacknowledged committed part without Hub receipt is rejected until receipt arrives then finalizes interrupted",
 			publishAfterPart0: false,
-			expectFinalizeErr: artifact.ErrConflict,
+			wantLogState:      "interrupted",
+			wantLogObjects:    1,
+			wantResumeParts:   0,
 		},
 		{
 			name:              "stale Hub receipt behind artifact service revision is rejected explicitly",
@@ -722,6 +724,23 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				}
 			}
 
+			if !tc.publishAfterPart0 {
+				if err := e2.FinalizeArtifacts(ctx, dir2); !errors.Is(err, artifact.ErrConflict) {
+					t.Fatalf("first FinalizeArtifacts with unacknowledged log part = %v, want %v", err, artifact.ErrConflict)
+				}
+				if e2.artifacts.finished {
+					t.Fatal("first FinalizeArtifacts with unacknowledged log part marked artifacts finished")
+				}
+				if err := e2.FinalizeArtifacts(ctx, dir2); !errors.Is(err, artifact.ErrConflict) {
+					t.Fatalf("second FinalizeArtifacts with unacknowledged log part = %v, want %v", err, artifact.ErrConflict)
+				}
+				if e2.artifacts.finished {
+					t.Fatal("second FinalizeArtifacts with unacknowledged log part marked artifacts finished")
+				}
+				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.sealDiffWithoutPublish {
 				if err := e2.FinalizeArtifacts(ctx, dir2); !errors.Is(err, artifact.ErrConflict) {
 					t.Fatalf("first FinalizeArtifacts with unacknowledged sealed diff = %v, want %v", err, artifact.ErrConflict)

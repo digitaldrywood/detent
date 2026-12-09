@@ -81,7 +81,7 @@ func TestArtifactJournalReplay(t *testing.T) {
 				t.Fatal(err)
 			}
 			if scenario == "restart after short chunk" {
-				if err := e.artifacts.flush(t.Context(), true); err != nil {
+				if err := e.artifacts.flush(t.Context(), nil, true); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -93,7 +93,7 @@ func TestArtifactJournalReplay(t *testing.T) {
 				}
 				input += " after restart"
 			}
-			if err := e.artifacts.flush(t.Context(), true); err != nil {
+			if err := e.artifacts.flush(t.Context(), nil, true); err != nil {
 				t.Fatal(err)
 			}
 			var got []byte
