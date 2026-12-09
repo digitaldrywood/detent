@@ -16,7 +16,7 @@
     },
     "github.com/digitaldrywood/detent/internal/hubserver": {
       "files": 247,
-      "loc": 49311,
+      "loc": 49314,
       "test-files": 357,
       "test-funcs": 919
     },
