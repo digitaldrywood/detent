@@ -380,6 +380,96 @@ func verifyDiffPrefix(artifactID string, bundle artifact.GitCapture, objects []a
 	return nil
 }
 
+func (a *nativeArtifacts) latestLogReceiptLocked(ctx context.Context, native *api.NativeClient, artifactID string) (artifact.Reference, bool, error) {
+	refs, err := native.Artifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID))
+	if err != nil {
+		return artifact.Reference{}, false, fmt.Errorf("read artifact receipts: %w", err)
+	}
+	var latest artifact.Reference
+	found := false
+	for _, ref := range refs {
+		if ref.Scope != a.reservation.Scope || ref.Kind != "log" || ref.ArtifactID != artifactID {
+			continue
+		}
+		if ref.ServiceID != a.reservation.ServiceID {
+			return artifact.Reference{}, false, fmt.Errorf("reconcile artifact %s: receipt service %s does not match configured service %s: %w", ref.ArtifactID, ref.ServiceID, a.reservation.ServiceID, artifact.ErrConflict)
+		}
+		if !found || ref.Revision > latest.Revision {
+			latest = ref
+			found = true
+		}
+	}
+	return latest, found, nil
+}
+
+func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *api.NativeClient, u artifact.Upload, ref artifact.Reference, hasRef bool, spoolDir string) error {
+	if hasRef {
+		if ref.Availability != "available" || ref.Objects < 0 || ref.Bytes < 0 || ref.Kind != "log" {
+			return fmt.Errorf("verify log artifact receipt: %w", artifact.ErrIntegrity)
+		}
+		finalized := u.State == "complete" || u.State == "interrupted" || ref.State == "complete" || ref.State == "interrupted"
+		segOffset, hasSegOffset, err := readLogSegmentOffset(spoolDir)
+		if err != nil {
+			return err
+		}
+		frozenMatched, err := localFrozenPrefixMatches(spoolDir, segOffset, ref.Objects, ref.Bytes)
+		if err != nil {
+			return err
+		}
+		if u.ManifestRevision > ref.Revision && !frozenMatched {
+			return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d (receipt revision %d): %w", u.ArtifactID, u.ManifestRevision, ref.Revision, artifact.ErrConflict)
+		}
+		var logExists, prefixVerified bool
+		if !finalized && ref.Objects > 0 {
+			logExists, prefixVerified, err = verifyLocalLogPrefix(ctx, native, spoolDir, ref, segOffset)
+			if err != nil {
+				return err
+			}
+		}
+		a.log = u
+		if a.log.State == "" && (ref.State == "complete" || ref.State == "interrupted") {
+			a.log.State = ref.State
+		}
+		a.sequence = ref.Objects
+		if ref.Objects > 0 {
+			if prefixVerified {
+				a.uploaded = ref.Bytes - segOffset.Bytes
+				a.logBaseBytes = segOffset.Bytes
+				if segOffset.Sequence > 0 && a.log.State != "complete" {
+					a.incomplete = true
+				}
+			} else if !logExists {
+				a.uploaded = 0
+				a.logBaseBytes = ref.Bytes
+				if !finalized && spoolDir != "" {
+					wantOffset := logSegmentOffset{Sequence: ref.Objects, Bytes: ref.Bytes}
+					if !hasSegOffset || segOffset != wantOffset {
+						if err := writeLogSegmentOffset(spoolDir, wantOffset); err != nil {
+							return err
+						}
+					}
+				}
+				if a.log.State != "complete" {
+					a.incomplete = true
+				}
+			}
+		}
+		return nil
+	}
+	if u.ManifestRevision > 0 {
+		if spoolDir == "" {
+			return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
+		}
+		if _, statErr := os.Stat(filepath.Join(spoolDir, "part-0")); errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
+		} else if statErr != nil {
+			return statErr
+		}
+		a.log = u
+	}
+	return nil
+}
+
 func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *api.NativeClient, attemptID, spoolDir string) error {
 	refs, err := native.Artifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID))
 	if err != nil {
@@ -413,67 +503,9 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 		if !artifact.ValidID(u.ArtifactID, "artifact") || !uploadMatchesReservation(u, a.reservation) {
 			return fmt.Errorf("verify log artifact reservation: %w", artifact.ErrIntegrity)
 		}
-		if ref, ok := logRefs[u.ArtifactID]; ok {
-			if ref.Availability != "available" || ref.Objects < 0 || ref.Bytes < 0 || ref.Kind != "log" {
-				return fmt.Errorf("verify log artifact receipt: %w", artifact.ErrIntegrity)
-			}
-			finalized := u.State == "complete" || u.State == "interrupted" || ref.State == "complete" || ref.State == "interrupted"
-			segOffset, hasSegOffset, err := readLogSegmentOffset(spoolDir)
-			if err != nil {
-				return err
-			}
-			frozenMatched, err := localFrozenPrefixMatches(spoolDir, segOffset, ref.Objects, ref.Bytes)
-			if err != nil {
-				return err
-			}
-			if u.ManifestRevision > ref.Revision && !frozenMatched {
-				return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d (receipt revision %d): %w", u.ArtifactID, u.ManifestRevision, ref.Revision, artifact.ErrConflict)
-			}
-			var logExists, prefixVerified bool
-			if !finalized && ref.Objects > 0 {
-				logExists, prefixVerified, err = verifyLocalLogPrefix(ctx, native, spoolDir, ref, segOffset)
-				if err != nil {
-					return err
-				}
-			}
-			a.log = u
-			if a.log.State == "" && (ref.State == "complete" || ref.State == "interrupted") {
-				a.log.State = ref.State
-			}
-			a.sequence = ref.Objects
-			if ref.Objects > 0 {
-				if prefixVerified {
-					a.uploaded = ref.Bytes - segOffset.Bytes
-					a.logBaseBytes = segOffset.Bytes
-					if segOffset.Sequence > 0 && a.log.State != "complete" {
-						a.incomplete = true
-					}
-				} else if !logExists {
-					a.uploaded = 0
-					a.logBaseBytes = ref.Bytes
-					if !finalized && spoolDir != "" {
-						wantOffset := logSegmentOffset{Sequence: ref.Objects, Bytes: ref.Bytes}
-						if !hasSegOffset || segOffset != wantOffset {
-							if err := writeLogSegmentOffset(spoolDir, wantOffset); err != nil {
-								return err
-							}
-						}
-					}
-					if a.log.State != "complete" {
-						a.incomplete = true
-					}
-				}
-			}
-		} else if u.ManifestRevision > 0 {
-			if spoolDir == "" {
-				return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
-			}
-			if _, statErr := os.Stat(filepath.Join(spoolDir, "part-0")); errors.Is(statErr, os.ErrNotExist) {
-				return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
-			} else if statErr != nil {
-				return statErr
-			}
-			a.log = u
+		ref, ok := logRefs[u.ArtifactID]
+		if err := a.reconcileLogUploadLocked(ctx, native, u, ref, ok, spoolDir); err != nil {
+			return err
 		}
 	}
 	if len(diffRefs) > 0 || a.diff.ArtifactID != "" {
@@ -780,33 +812,41 @@ func (e *nativeExecution) appendArtifactLog(ctx context.Context, delta string, u
 		a.spooledChunks++
 		return nil
 	}
-	err = a.flush(ctx, false)
+	var native *api.NativeClient
+	if e.claim.source != nil {
+		native = e.claim.source.NativeClient()
+	}
+	err = a.flush(ctx, native, false)
 	if errors.Is(err, artifact.ErrQuota) || errors.Is(err, artifact.ErrInvalid) {
 		a.incomplete = true
 	}
 	return err
 }
 
-func (a *nativeArtifacts) flush(ctx context.Context, final bool) (resultErr error) {
+func (a *nativeArtifacts) flush(ctx context.Context, native *api.NativeClient, final bool) (resultErr error) {
 	if a.log.ArtifactID == "" {
 		u, err := a.client.Reserve(ctx, a.reservation)
 		if err != nil {
 			return err
 		}
-		if !uploadMatchesReservation(u, a.reservation) {
+		if !artifact.ValidID(u.ArtifactID, "artifact") || !uploadMatchesReservation(u, a.reservation) {
 			return fmt.Errorf("verify log artifact reservation: %w", artifact.ErrIntegrity)
 		}
 		if u.ManifestRevision > 0 && a.sequence == 0 {
-			if a.directory == "" {
-				return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
+			var ref artifact.Reference
+			var hasRef bool
+			if native != nil {
+				ref, hasRef, err = a.latestLogReceiptLocked(ctx, native, u.ArtifactID)
+				if err != nil {
+					return err
+				}
 			}
-			if _, statErr := os.Stat(filepath.Join(a.directory, "part-0")); errors.Is(statErr, os.ErrNotExist) {
-				return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d: %w", u.ArtifactID, u.ManifestRevision, artifact.ErrConflict)
-			} else if statErr != nil {
-				return statErr
+			if err := a.reconcileLogUploadLocked(ctx, native, u, ref, hasRef, a.directory); err != nil {
+				return err
 			}
+		} else {
+			a.log = u
 		}
-		a.log = u
 	}
 	if a.log.State == "complete" || a.log.State == "interrupted" || a.directory == "" {
 		return nil
@@ -1025,7 +1065,11 @@ func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, d
 			}
 		}
 	}
-	if err := a.flush(ctx, true); err != nil {
+	var native *api.NativeClient
+	if e.claim.source != nil {
+		native = e.claim.source.NativeClient()
+	}
+	if err := a.flush(ctx, native, true); err != nil {
 		if !errors.Is(err, artifact.ErrQuota) {
 			return err
 		}
