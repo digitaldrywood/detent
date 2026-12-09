@@ -28,19 +28,24 @@ import (
 
 const (
 	runnerSetupOutputLimit    = 1500
+	runnerSetupPEMOverlap     = 128
 	runnerSetupCleanupTimeout = 15 * time.Second
 	runnerSetupMaxSymlinkHops = 40
 )
 
 var (
 	runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
+	runnerSetupPEMBegin       = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`)
+	runnerSetupPEMEnd         = regexp.MustCompile(`-----END [A-Z ]*PRIVATE KEY-----`)
 	runnerSetupSourceLock     = workspace.AcquireSourceOperation
 )
 
 type runnerSetupOutput struct {
-	mu        sync.Mutex
-	data      []byte
-	truncated bool
+	mu           sync.Mutex
+	data         []byte
+	pending      []byte
+	inPrivateKey bool
+	truncated    bool
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
@@ -51,33 +56,139 @@ func (b *runnerSetupOutput) Write(p []byte) (int, error) {
 func (b *runnerSetupOutput) append(p []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(p) == 0 {
+	for len(p) > 0 {
+		limit := min(len(p), runnerSetupOutputLimit)
+		if idx := bytes.IndexByte(p[:limit], '\n'); idx >= 0 {
+			b.pending = append(b.pending, p[:idx+1]...)
+			p = p[idx+1:]
+			b.processCompletePending()
+			continue
+		}
+		b.pending = append(b.pending, p[:limit]...)
+		p = p[limit:]
+		b.trimPending()
+	}
+}
+
+func (b *runnerSetupOutput) processCompletePending() {
+	if len(b.pending) == 0 {
 		return
+	}
+	filtered, nextInKey := filterRunnerSetupPEM(b.pending, b.inPrivateKey, true)
+	b.inPrivateKey = nextInKey
+	b.pending = b.pending[:0]
+	if len(filtered) > 0 {
+		b.data, b.truncated = appendRunnerSetupTail(b.data, b.truncated, filtered)
+	}
+}
+
+func (b *runnerSetupOutput) trimPending() {
+	for len(b.pending) > runnerSetupOutputLimit+runnerSetupPEMOverlap {
+		if b.inPrivateKey {
+			if loc := runnerSetupPEMEnd.FindIndex(b.pending); loc != nil {
+				b.inPrivateKey = false
+				rest := b.pending[loc[1]:]
+				copy(b.pending, rest)
+				b.pending = b.pending[:len(rest)]
+				continue
+			}
+			keep := b.pending[len(b.pending)-runnerSetupPEMOverlap:]
+			copy(b.pending, keep)
+			b.pending = b.pending[:len(keep)]
+			return
+		}
+		if loc := runnerSetupPEMBegin.FindIndex(b.pending); loc != nil {
+			if loc[0] > 0 {
+				b.data, b.truncated = appendRunnerSetupTail(b.data, b.truncated, b.pending[:loc[0]])
+			}
+			b.data, b.truncated = appendRunnerSetupTail(b.data, b.truncated, []byte("[redacted]"))
+			b.inPrivateKey = true
+			rest := b.pending[loc[1]:]
+			copy(b.pending, rest)
+			b.pending = b.pending[:len(rest)]
+			continue
+		}
+		cut := len(b.pending) - runnerSetupPEMOverlap
+		b.data, b.truncated = appendRunnerSetupTail(b.data, b.truncated, b.pending[:cut])
+		keep := b.pending[cut:]
+		copy(b.pending, keep)
+		b.pending = b.pending[:len(keep)]
+		return
+	}
+}
+
+func filterRunnerSetupPEM(in []byte, inPrivateKey bool, complete bool) ([]byte, bool) {
+	hadNewline := len(in) > 0 && in[len(in)-1] == '\n'
+	var out []byte
+	for len(in) > 0 {
+		if inPrivateKey {
+			loc := runnerSetupPEMEnd.FindIndex(in)
+			if loc == nil {
+				return out, true
+			}
+			inPrivateKey = false
+			in = in[loc[1]:]
+			if bytes.Equal(in, []byte("\r\n")) || bytes.Equal(in, []byte("\n")) {
+				return out, false
+			}
+			continue
+		}
+		loc := runnerSetupPEMBegin.FindIndex(in)
+		if loc == nil {
+			out = append(out, in...)
+			return out, false
+		}
+		out = append(out, in[:loc[0]]...)
+		out = append(out, "[redacted]"...)
+		inPrivateKey = true
+		in = in[loc[1]:]
+		if runnerSetupPEMEnd.FindIndex(in) == nil {
+			if complete && hadNewline {
+				out = append(out, '\n')
+			}
+			return out, true
+		}
+	}
+	return out, inPrivateKey
+}
+
+func appendRunnerSetupTail(dst []byte, truncated bool, p []byte) ([]byte, bool) {
+	if len(p) == 0 {
+		return dst, truncated
 	}
 	if len(p) > runnerSetupOutputLimit {
-		b.data = append(b.data[:0], p[len(p)-runnerSetupOutputLimit:]...)
-		b.truncated = true
-		return
+		dst = append(dst[:0], p[len(p)-runnerSetupOutputLimit:]...)
+		return dst, true
 	}
-	if overflow := len(b.data) + len(p) - runnerSetupOutputLimit; overflow > 0 {
-		copy(b.data, b.data[overflow:])
-		b.data = b.data[:len(b.data)-overflow]
-		b.truncated = true
+	if overflow := len(dst) + len(p) - runnerSetupOutputLimit; overflow > 0 {
+		copy(dst, dst[overflow:])
+		dst = dst[:len(dst)-overflow]
+		truncated = true
 	}
-	b.data = append(b.data, p...)
+	dst = append(dst, p...)
+	return dst, truncated
 }
 
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.data) == 0 {
-		if b.truncated {
+	raw := b.data
+	truncated := b.truncated
+	if len(b.pending) > 0 {
+		filtered, _ := filterRunnerSetupPEM(b.pending, b.inPrivateKey, false)
+		if len(filtered) > 0 {
+			combined := make([]byte, len(raw), len(raw)+len(filtered))
+			copy(combined, raw)
+			raw, truncated = appendRunnerSetupTail(combined, truncated, filtered)
+		}
+	}
+	if len(raw) == 0 {
+		if truncated {
 			return "[output truncated]"
 		}
 		return ""
 	}
-	raw := b.data
-	if b.truncated {
+	if truncated {
 		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
 			raw = raw[idx+1:]
 		} else {
@@ -507,11 +618,17 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 	}
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
 		workflowDir := filepath.Dir(workflowPath)
-		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) || runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+		if workdir != "" && filepath.Clean(workdir) == filepath.Clean(workflowDir) {
+			return workdir, nil
+		}
+		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) {
 			return workflowDir, nil
 		}
-		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && runnerSetupPathExists(filepath.Join(toplevel, script)) {
+		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" {
 			return toplevel, nil
+		}
+		if runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+			return workflowDir, nil
 		}
 		if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, script)) {
 			return workdir, nil
