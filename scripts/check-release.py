@@ -287,6 +287,8 @@ def full_packages(exclude=(), shard=None):
     excluded = set(exclude)
     if os.environ.get("DETENT_FULL_EXCLUDE_HUBSERVER") == "true" and shard is None:
         excluded.add("github.com/digitaldrywood/detent/internal/hubserver")
+    if os.environ.get("DETENT_FULL_EXCLUDE_WORKSPACE") == "true" and shard is None:
+        excluded.add("github.com/digitaldrywood/detent/internal/workspace")
     present = {pkg for pkg in listed if pkg not in excluded}
     ordered = [pkg for pkg in FULL_PRIORITY_PACKAGES if pkg in present]
     prioritized = set(ordered)
