@@ -2,7 +2,9 @@ package remoterunner
 
 import (
 	"context"
+	"crypto/rand"
 	"log/slog"
+	"math/big"
 	"time"
 )
 
@@ -32,6 +34,10 @@ func RunHeartbeats(ctx context.Context, source Heartbeater, newTicker Ticker, lo
 }
 
 func systemTicker(interval time.Duration) (<-chan time.Time, func()) {
+	offset, err := rand.Int(rand.Reader, big.NewInt(int64(interval/10+1)))
+	if err == nil {
+		interval -= time.Duration(offset.Int64())
+	}
 	ticker := time.NewTicker(interval)
 	return ticker.C, ticker.Stop
 }

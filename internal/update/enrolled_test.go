@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -618,6 +620,128 @@ func TestSchedulerDevelopmentBuildSkipsDiscovery(t *testing.T) {
 			}
 			if updater.applyCalls != 1 || reservations != 1 || restarts != 1 || !updater.applyOptions[0].FromRelease {
 				t.Fatalf("explicit release owner changed: applies=%d reservations=%d restarts=%d options=%+v", updater.applyCalls, reservations, restarts, updater.applyOptions)
+			}
+		})
+	}
+}
+
+func TestSchedulerHubOwnedTarget(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("authorized=%t", allow), func(t *testing.T) {
+			now := time.Now().UTC()
+			running := runnerauth.BuildEvidence{Version: "1.2.3", Commit: strings.Repeat("a", 40), Source: "release", SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64", ObservedAt: now}
+			updater := &schedulerUpdaterStub{checkStatus: Status{LatestVersion: "1.2.9", UpdateAvailable: true}, applyStatus: Status{Action: ActionUpdated, LatestVersion: "1.2.2", LatestCommit: strings.Repeat("c", 40), BinarySHA256: strings.Repeat("d", 64), VerifiedRelease: true}}
+			scheduler, err := NewScheduler(SchedulerConfig{CheckInterval: time.Hour, Updater: updater, RunningBuild: running, StatePath: filepath.Join(t.TempDir(), "state.json"), Now: func() time.Time { return now }, ReserveIdle: func(context.Context) (func(), bool) { return func() {}, true }, ReserveDrain: schedulerDrainReservation, RequestRestart: func(string) bool { return true }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			states := []runnerauth.LifecycleState{}
+			scheduler.SetLifecycleReporter(func(_ context.Context, state runnerauth.LifecycleState, reason, target, requestID string) error {
+				states = append(states, state)
+				if state == runnerauth.LifecycleUpdating && !allow {
+					return ErrRefused
+				}
+				if state == runnerauth.LifecycleUpdating && (target != "1.2.2" || requestID != "hub-selected") {
+					t.Errorf("authorized target=%s", target)
+				}
+				if state == runnerauth.LifecycleShuttingDown && (reason != "update" || target != "1.2.2") {
+					t.Errorf("shutdown reason=%s target=%s", reason, target)
+				}
+				return nil
+			})
+			observation := scheduler.EnrolledUpdate(t.Context(), running, nil)
+			request := runnerauth.UpdateRequest{ID: "hub-selected", Service: "detent", Version: "1.2.2", ExpectedBuildRevision: observation.Revision, Release: true, RequestedAt: now}
+			observation = scheduler.EnrolledUpdate(t.Context(), running, &request)
+			if !allow {
+				if updater.applyCalls != 1 || observation.Receipt == nil || observation.Receipt.Status != "refused" || len(states) != 3 || states[2] != runnerauth.LifecycleReady {
+					t.Fatalf("rejected offer applied: calls=%d states=%v", updater.applyCalls, states)
+				}
+				return
+			}
+			if updater.applyCalls != 1 || updater.applyOptions[0].ExpectedVersion != "1.2.2" || updater.applyOptions[0].FollowHub || !updater.applyOptions[0].ExactRelease || observation.Receipt == nil || observation.Receipt.Status != "restart_requested" {
+				t.Fatalf("Hub target ignored: calls=%d observation=%+v", updater.applyCalls, observation)
+			}
+			if !slices.Equal(states, []runnerauth.LifecycleState{runnerauth.LifecycleDraining, runnerauth.LifecycleUpdating, runnerauth.LifecycleShuttingDown}) {
+				t.Fatalf("update transitions=%v", states)
+			}
+			scheduler.EnrolledUpdate(t.Context(), running, &request)
+			if updater.applyCalls != 1 {
+				t.Fatal("settled Hub request applied again")
+			}
+		})
+	}
+}
+
+func TestSchedulerDeferredRestartReportsInstalledVersion(t *testing.T) {
+	for _, offer := range []string{"1.2.4", "1.2.5"} {
+		t.Run("offer="+offer, func(t *testing.T) {
+			now := time.Now().UTC()
+			running := runnerauth.BuildEvidence{Version: "1.2.3", Commit: strings.Repeat("a", 40), Source: "release", SHA256: strings.Repeat("b", 64), OS: "linux", Architecture: "amd64", ObservedAt: now}
+			updater := &schedulerUpdaterStub{applyStatus: Status{Action: ActionUpdated, LatestVersion: "1.2.4", LatestCommit: strings.Repeat("c", 40), BinarySHA256: strings.Repeat("d", 64), VerifiedRelease: true, Binary: "installed-controller"}}
+			var restarts []string
+			restartAvailable := false
+			scheduler, err := NewScheduler(SchedulerConfig{
+				CheckInterval: time.Hour, Updater: updater, RunningBuild: running, StatePath: filepath.Join(t.TempDir(), "state.json"),
+				Now:          func() time.Time { return now },
+				ReserveIdle:  func(context.Context) (func(), bool) { return func() {}, true },
+				ReserveDrain: schedulerDrainReservation,
+				RequestRestart: func(binary string) bool {
+					restarts = append(restarts, binary)
+					return restartAvailable
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var shutdownTargets []string
+			hubState := runnerauth.LifecycleReady
+			hubTransitionAt := now
+			expireHub := func(at time.Time) {
+				if hubState == runnerauth.LifecycleShuttingDown && !at.Before(hubTransitionAt.Add(runnerauth.RunnerReadyTimeout)) {
+					hubState = runnerauth.LifecycleStopped
+					hubTransitionAt = at
+				}
+			}
+			scheduler.SetLifecycleReporter(func(_ context.Context, state runnerauth.LifecycleState, _, target, _ string) error {
+				expireHub(now)
+				if hubState == runnerauth.LifecycleStopped {
+					return errors.New("lifecycle transition refused: stopped")
+				}
+				hubState = state
+				hubTransitionAt = now
+				if state == runnerauth.LifecycleShuttingDown {
+					shutdownTargets = append(shutdownTargets, target)
+				}
+				return nil
+			})
+			observation := scheduler.EnrolledUpdate(t.Context(), running, nil)
+			request := runnerauth.UpdateRequest{ID: "first", Service: "detent", Version: "1.2.4", ExpectedBuildRevision: observation.Revision, Release: true, RequestedAt: now}
+			scheduler.EnrolledUpdate(t.Context(), running, &request)
+			if status := scheduler.Status(); status.State != "applied_restart_deferred" {
+				t.Fatalf("expected installed release with deferred restart, got %+v", status)
+			}
+			if hubState != runnerauth.LifecycleReady {
+				t.Fatalf("hub state after declined restart = %s, want %s", hubState, runnerauth.LifecycleReady)
+			}
+			now = now.Add(runnerauth.RunnerReadyTimeout + time.Second)
+			expireHub(now)
+			if hubState != runnerauth.LifecycleReady {
+				t.Fatalf("hub state after ready timeout = %s, want %s", hubState, runnerauth.LifecycleReady)
+			}
+			updater.applyStatus = Status{}
+			updater.applyErr = errors.New("release unavailable")
+			request.ID, request.Version = "next", offer
+			restartAvailable = true
+			scheduler.EnrolledUpdate(t.Context(), running, &request)
+			if hubState != runnerauth.LifecycleShuttingDown {
+				t.Fatalf("hub state after retry restart = %s, want %s", hubState, runnerauth.LifecycleShuttingDown)
+			}
+			if !slices.Equal(shutdownTargets, []string{"1.2.4", "1.2.4"}) {
+				t.Errorf("shutdown targets = %v, want the installed version on both attempts", shutdownTargets)
+			}
+			wantRestarts := []string{"installed-controller", "installed-controller"}
+			if updater.applyCalls != 1 || !slices.Equal(restarts, wantRestarts) {
+				t.Errorf("restart calls = %v, want %v", restarts, wantRestarts)
 			}
 		})
 	}

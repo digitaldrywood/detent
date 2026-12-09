@@ -328,8 +328,12 @@ func TestSSHNativePublication(t *testing.T) {
 				t.Fatal(err)
 			}
 			fixtureArtifactConfiguration(t, h.scheduler, binding.ServiceID, 4<<20)
-			remote, disconnect := nativeSSHExecution(t, ctx, e, root)
-			remote.(runner.RepositoryExecution).SetRepository(nativeChangeRepository)
+			connect := func() (runner.Execution, func()) {
+				remote, disconnect := nativeSSHExecution(t, ctx, e, root)
+				remote.(runner.RepositoryExecution).SetRepository(nativeChangeRepository)
+				return remote, disconnect
+			}
+			remote, disconnect := connect()
 			if err := remote.Start(ctx, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
 				t.Fatal(err)
 			}
@@ -383,7 +387,7 @@ func TestSSHNativePublication(t *testing.T) {
 				if _, err := os.Stat(filepath.Join(checkout, ".detent", "artifacts")); !errors.Is(err, os.ErrNotExist) {
 					t.Fatal("central journal written remotely")
 				}
-				remote, _ = nativeSSHExecution(t, ctx, e, root)
+				remote, _ = connect()
 				setCommitDiff(remote)
 				artifacts = remote.(runner.ArtifactExecution)
 				if err := artifacts.PrepareArtifacts(ctx, checkout); err != nil {
@@ -413,6 +417,10 @@ func TestSSHNativePublication(t *testing.T) {
 				disconnect()
 				// Frozen captures can finish centrally with no SSH connection.
 				err = e.FinalizeArtifacts(ctx, "unavailable remote checkout")
+				if err == nil {
+					remote, _ = connect()
+					setCommitDiff(remote)
+				}
 			}
 			if err != nil {
 				t.Fatal(err)
