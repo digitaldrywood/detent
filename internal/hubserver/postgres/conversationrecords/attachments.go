@@ -146,12 +146,12 @@ func ConversationContentReferenced(ctx context.Context, tx pgcore.Transaction, c
 	var referenced bool
 	err := tx.DB.QueryRow(ctx, `SELECT
 		EXISTS(SELECT 1 FROM conversation_attachments WHERE organization_id=$1 AND content_attachment_id=$2 AND id<>$3) OR
-		EXISTS(SELECT 1 FROM conversations WHERE organization_id=$1 AND content_attachment_id=$2) OR
-		EXISTS(SELECT 1 FROM conversation_messages WHERE organization_id=$1 AND content_attachment_id=$2) OR
-		EXISTS(SELECT 1 FROM conversation_questions WHERE organization_id=$1 AND content_attachment_id=$2) OR
-		EXISTS(SELECT 1 FROM conversation_commands WHERE organization_id=$1 AND content_attachment_id=$2) OR
-		EXISTS(SELECT 1 FROM conversation_events WHERE organization_id=$1 AND content_attachment_id=$2) OR
-		EXISTS(SELECT 1 FROM conversation_tool_revisions WHERE organization_id=$1 AND content_attachment_id=$2) OR
+		EXISTS(SELECT 1 FROM conversations WHERE organization_id=$1 AND content_attachment_id=$2 AND content_attachment_id<>'') OR
+		EXISTS(SELECT 1 FROM conversation_messages WHERE organization_id=$1 AND content_attachment_id=$2 AND content_attachment_id<>'') OR
+		EXISTS(SELECT 1 FROM conversation_questions WHERE organization_id=$1 AND content_attachment_id=$2 AND content_attachment_id<>'') OR
+		EXISTS(SELECT 1 FROM conversation_commands WHERE organization_id=$1 AND content_attachment_id=$2 AND content_attachment_id<>'') OR
+		EXISTS(SELECT 1 FROM conversation_events WHERE organization_id=$1 AND content_attachment_id=$2 AND content_attachment_id<>'') OR
+		EXISTS(SELECT 1 FROM conversation_tool_revisions WHERE organization_id=$1 AND content_attachment_id=$2 AND content_attachment_id<>'') OR
 		EXISTS(SELECT 1 FROM issue_archive_message_payloads WHERE organization_id=$1 AND content_id=$2)`,
 		tx.Organization, contentID, excludeAttachmentID).Scan(&referenced)
 	return referenced, pgcore.MapError(ctx, err)
