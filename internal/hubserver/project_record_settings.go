@@ -174,36 +174,41 @@ func (s *Service) planProjectRecordModel(ctx context.Context, record projectstor
 		if problems := submitted.Validate(); len(problems) > 0 {
 			return record, nil, hubapi.NativePublicInvalid(strings.Join(problems, "; "))
 		}
+		var prevOverride workflowconfig.ModelSelection
 		if record.Settings.ModelKey != "" {
 			prevRaw, err := eventstore.NewContent(s.RunDetailStore()).Receipt(ctx, eventstore.Receipt{OrganizationID: record.Core.OrganizationID, PayloadObjectKey: record.Settings.ModelKey, PayloadSHA256: record.Settings.ModelSHA256, PayloadBytes: record.Settings.ModelBytes, PayloadContentBytes: record.Settings.ModelContentBytes})
 			if err != nil {
 				return record, nil, err
 			}
-			prevOverride, err := workflowconfig.UnmarshalStoredModelSelectionWithBases(prevRaw, orgsettings.LegacyModelDefaultsRaw(), orgRaw)
+			prevOverride, err = workflowconfig.UnmarshalStoredModelSelectionWithBases(prevRaw, orgsettings.LegacyModelDefaultsRaw(), orgRaw)
 			if err != nil {
 				return record, nil, err
 			}
-			if allowed := workflowconfig.NormalizeAllowedBackends(prevOverride.Sources["allowed_backends"]); allowed != "" {
-				candidateEffective := workflowconfig.ResolveCloudModelSelection(inherited.Effective, cleaned)
-				for _, stage := range candidateEffective.Stages {
-					backend := ""
-					if stage.Backend != nil {
-						backend = strings.TrimSpace(*stage.Backend)
-					}
-					model := ""
-					if stage.Model != nil {
-						model = strings.TrimSpace(*stage.Model)
-					}
-					effort := ""
-					if stage.Effort != nil {
-						effort = strings.TrimSpace(*stage.Effort)
-					}
-					if backend == "" && (model != "" || effort != "") {
-						cleaned.Sources = map[string]string{"allowed_backends": allowed}
-						break
-					}
-				}
+		}
+		prevEffective := workflowconfig.ResolveCloudModelSelection(inherited.Effective, prevOverride)
+		candidateEffective := workflowconfig.ResolveCloudModelSelection(inherited.Effective, cleaned)
+		for name, stage := range candidateEffective.Stages {
+			if stageField(stage.Backend) != "" || (stageField(stage.Model) == "" && stageField(stage.Effort) == "") {
+				continue
 			}
+			_, explicitlySubmitted := cleaned.Stages[name]
+			var allowed string
+			if explicitlySubmitted {
+				allowed = prevEffective.StageAllowedBackends(name)
+			} else {
+				allowed = prevOverride.StageAllowedBackends(name)
+			}
+			if allowed == "" {
+				continue
+			}
+			prevStage, ok := prevEffective.Stages[name]
+			if !ok || !projectStageEqual(stage, prevStage) {
+				continue
+			}
+			if cleaned.Sources == nil {
+				cleaned.Sources = map[string]string{}
+			}
+			cleaned.Sources[workflowconfig.StageAllowedBackendsKey(name)] = allowed
 		}
 		raw, err = workflowconfig.MarshalStoredModelSelection(cleaned)
 		if err != nil {
@@ -280,4 +285,17 @@ func (s *Service) projectRecordSlugSettings(c echo.Context, scope hubscope.Nativ
 		return s.NativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
 	return c.JSON(http.StatusOK, map[string]string{"slug": input.Slug})
+}
+
+func stageField(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return strings.TrimSpace(*value)
+}
+
+func projectStageEqual(a, b workflowconfig.ModelSelectionStage) bool {
+	return stageField(a.Backend) == stageField(b.Backend) &&
+		stageField(a.Model) == stageField(b.Model) &&
+		stageField(a.Effort) == stageField(b.Effort)
 }
