@@ -1,0 +1,438 @@
+package nativechange
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
+	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/tracker"
+)
+
+func TestPublicationRetainsAttemptEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, role        string
+		existing          bool
+		cleanContinuation bool
+		requireVisual     bool
+	}{
+		{name: "creation", role: runner.RoleCode, requireVisual: true},
+		{name: "same head continuation", role: runner.RoleRework, existing: true, requireVisual: true},
+		{name: "clean same head continuation", role: runner.RoleRework, existing: true, cleanContinuation: true, requireVisual: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			h := newNativeChangeHub(t, true)
+			if tc.requireVisual {
+				testsupport.NativeChangeWrite(t, h.config, func(w tenantstore.Writer) error {
+					project, err := w.ProjectMetadata(ctx, h.project)
+					if err != nil {
+						return err
+					}
+					return w.UpdateProjectContent(ctx, h.project, project.Core.ContentSettingsRevision, true)
+				})
+			}
+			if tc.cleanContinuation {
+				if _, err := h.admin.ApproveChangeReviewPolicy(ctx, tracker.ApproveChangeReviewPolicy{Mutation: nativeMutationKey(), Policy: tracker.ChangeReviewPolicy{PolicyID: h.descriptor.ID, RequireReview: true, RequiredChecks: []tracker.ChangeCheckSpec{}}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			issue := h.createInProgress(t, tc.name)
+			item := tracker.NativeWorkItemID(issue.ID)
+			h.claim(t, issue.ID)
+			e := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+			e.SetRepository(nativeChangeRepository)
+			e.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+				return nativeChangeSourceFixture(ctx, t, base, head), nil
+			})
+			startRole := tc.role
+			if tc.cleanContinuation {
+				startRole = runner.RoleCode
+			}
+			if err := e.Start(ctx, tracker.NativeExecutionIdentity{Role: startRole, Backend: "codex", Model: "test"}); err != nil {
+				t.Fatal(err)
+			}
+			head := nativeChangeFixtureHead("c")
+			diffSource := nativeChangeDiff(head, "README.md")
+			e.SetDiffSource(diffSource)
+			if err := e.Checkpoint(ctx, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: head, ExternalEffect: "none", EffectState: "none"}); err != nil {
+				t.Fatal(err)
+			}
+			diff, _ := diffSource(ctx)
+			caption := "Screenshot captured from " + nativeChangeFixtureHead("d")
+			type expectedEvidence struct {
+				meta      attachment.Metadata
+				attemptID string
+			}
+			seedEvidence := func(id, workItem, attempt string, deletedAt *time.Time) attachment.Metadata {
+				t.Helper()
+				evidence := attachment.Metadata{ID: id, ProjectID: string(h.project), WorkItemID: workItem, Name: "screen.png", ContentType: "image/png", Size: 100, SHA256: strings.Repeat("f", 64), Width: 2, Height: 2, CreatedAt: time.Now().UTC(), DeletedAt: deletedAt}
+				testsupport.NativeChangeWrite(t, h.config, func(w tenantstore.Writer) error {
+					identity, err := w.RunnerForLease(ctx, string(e.claim.lease.ID))
+					if err != nil {
+						return err
+					}
+					evidence.Uploader = identity.TokenID
+					return w.CreateAttachment(ctx, attachmentstore.Record{OrganizationID: h.organization, Metadata: evidence, Kind: "attachment", EvidenceAttemptID: attempt, EvidenceCaption: caption})
+				})
+				return evidence
+			}
+			evidence := seedEvidence("att_0123456789abcdef0123456789abcdef", issue.ID, e.data.AttemptID, nil)
+			wantEvidence := []expectedEvidence{{meta: evidence, attemptID: e.data.AttemptID}}
+			var original tracker.ChangeRequest
+			var originalVersion string
+			var deletedEvidence attachment.Metadata
+			var humanDesign attachment.Metadata
+			finalDiff := diff
+			if tc.existing {
+				humanDesign = attachment.Metadata{
+					ID:          "att_4123456789abcdef0123456789abcdef",
+					ProjectID:   string(h.project),
+					Name:        "design.png",
+					ContentType: "image/png",
+					Size:        100,
+					SHA256:      strings.Repeat("e", 64),
+					Width:       2,
+					Height:      2,
+					CreatedAt:   time.Now().UTC(),
+				}
+				testsupport.NativeChangeWrite(t, h.config, func(w tenantstore.Writer) error {
+					identity, err := w.RunnerForLease(ctx, string(e.claim.lease.ID))
+					if err != nil {
+						return err
+					}
+					humanDesign.Uploader = identity.TokenID
+					return w.CreateAttachment(ctx, attachmentstore.Record{OrganizationID: h.organization, Metadata: humanDesign, Kind: "attachment"})
+				})
+				currentIssue, err := h.admin.Issue(ctx, item)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bodyWithDesign := currentIssue.Body + "\n\nDesign: " + humanDesign.Markdown(string(h.organization))
+				if _, err := h.admin.UpdateIssue(ctx, item, tracker.UpdateIssue{Mutation: nativeMutationKey(), ExpectedRevision: currentIssue.Revision, Body: &bodyWithDesign}); err != nil {
+					t.Fatal(err)
+				}
+				original, err = h.admin.CreateChange(ctx, item, tracker.CreateChange{Mutation: nativeMutationKey(), Title: "Human title", Body: "Human description"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.preparedOutcome = "succeeded"
+				originalVersion, _, err = e.publishChangeVersion(ctx, original.ID, diff)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.cleanContinuation {
+					if err := e.Finish(ctx, "succeeded"); err != nil {
+						t.Fatal(err)
+					}
+					if err := h.scheduler.ReleaseClaim(ctx, issue.ID, "completed"); err != nil {
+						t.Fatal(err)
+					}
+					h.move(t, issue.ID, "In Review")
+					if _, err := h.admin.ReviewChange(ctx, item, original.ID, originalVersion, tracker.ReviewChange{
+						Mutation: nativeMutationKey(),
+						Decision: "changes_requested",
+						Body:     "Attach remaining evidence and rationale.",
+					}); err != nil {
+						t.Fatal(err)
+					}
+					h.claim(t, issue.ID)
+					e = h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+					e.SetRepository(nativeChangeRepository)
+					e.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+						return nativeChangeSourceFixture(ctx, t, base, head), nil
+					})
+					if err := e.Start(ctx, tracker.NativeExecutionIdentity{Role: tc.role, Backend: "codex", Model: "test"}); err != nil {
+						t.Fatal(err)
+					}
+					recovered, err := e.RecoverChangeSource(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if recovered.Version.ID != originalVersion {
+						t.Fatalf("recovered version = %q, want %q", recovered.Version.ID, originalVersion)
+					}
+					emptyDiffSource := func(context.Context) (tracker.AttemptDiffRequest, bool) {
+						return tracker.AttemptDiffRequest{BaseSHA: head, HeadSHA: head, Files: []tracker.AttemptDiffFile{}, CommitBound: true}, true
+					}
+					e.SetDiffSource(emptyDiffSource)
+					if err := e.Checkpoint(ctx, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: head, ExternalEffect: "none", EffectState: "none"}); err != nil {
+						t.Fatal(err)
+					}
+					finalDiff, _ = emptyDiffSource(ctx)
+				}
+				added := seedEvidence("att_1123456789abcdef0123456789abcdef", issue.ID, e.data.AttemptID, nil)
+				deletedEvidence = seedEvidence("att_2123456789abcdef0123456789abcdef", issue.ID, e.data.AttemptID, new(time.Now().UTC()))
+				wantEvidence = append(wantEvidence,
+					expectedEvidence{meta: added, attemptID: e.data.AttemptID},
+					expectedEvidence{meta: deletedEvidence, attemptID: e.data.AttemptID},
+				)
+			}
+
+			var published tracker.PublishChangeVersion
+			publishPosts := 0
+			transport := fixtureClient(h.native.Transport()).requests.Load()
+			fixtureClient(h.native.Transport()).requests.Store(executionRoundTrip(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/versions") {
+					publishPosts++
+					body, err := r.GetBody()
+					if err != nil {
+						return nil, err
+					}
+					defer body.Close()
+					if err := json.NewDecoder(body).Decode(&published); err != nil {
+						return nil, err
+					}
+				}
+				return transport.RoundTrip(r)
+			}))
+			rationale := "Replace the old command. The published evidence covers the same UI sources."
+			status := "status: complete"
+			if tc.existing {
+				rationale += "\n\nMatches human design " + humanDesign.Markdown(string(h.organization))
+				status = "status: blocked\nreason_code: host_publication_pending"
+			}
+			completionMessage := rationale + "\n\n```detent-status\nschema: 1\n" + status + "\nblockers: []\nhuman_action: null\n```"
+			if tc.cleanContinuation {
+				h.failChanges.dropVersions.Store(true)
+				if err := e.PrepareFinish(ctx, "succeeded", completionMessage, nil); err != nil {
+					t.Fatal(err)
+				}
+				first := e.NativeChange()
+				if first == nil || first.VersionID != "" || first.Error == "" || e.settled {
+					t.Fatalf("first PrepareFinish did not record lost publish acknowledgment: change=%+v settled=%v", first, e.settled)
+				}
+				if e.recoveredSource == nil || e.recoveredSource.VersionID != originalVersion {
+					t.Fatalf("recoveredSource after dropped publish response = %+v, want prior version %q", e.recoveredSource, originalVersion)
+				}
+			}
+			if err := e.PrepareFinish(ctx, "succeeded", completionMessage, nil); err != nil {
+				t.Fatal(err)
+			}
+			fixtureClient(h.native.Transport()).requests.Store(transport)
+			if publishPosts != 1 {
+				t.Fatalf("version publish POST count = %d, want 1", publishPosts)
+			}
+			change := e.NativeChange()
+			if change == nil || change.VersionID == "" || change.VersionError != "" {
+				t.Fatalf("completion did not publish: %+v", change)
+			}
+			if tc.existing && (change.ChangeID != original.ID || change.VersionID == originalVersion) {
+				t.Fatalf("continuation did not publish a version on the existing Change: %+v", change)
+			}
+			detail, err := h.admin.Change(ctx, item, change.ChangeID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.cleanContinuation && len(detail.Versions) != 2 {
+				t.Fatalf("clean continuation created %d versions, want 2", len(detail.Versions))
+			}
+			var version tracker.ChangeVersion
+			for _, candidate := range detail.Versions {
+				if candidate.ID == detail.Change.CurrentVersion {
+					version = candidate
+				}
+			}
+			if version.BaseSHA != diff.BaseSHA || version.HeadSHA != head {
+				t.Fatalf("published version source = %s..%s, want %s..%s", version.BaseSHA, version.HeadSHA, diff.BaseSHA, head)
+			}
+			if len(version.Artifacts) != len(wantEvidence) {
+				t.Fatalf("retained screenshots missing or duplicated: %+v", version.Artifacts)
+			}
+			if len(version.EvidenceCaptures) != len(wantEvidence) {
+				t.Fatalf("retained screenshot provenance missing or duplicated: %+v", version.EvidenceCaptures)
+			}
+			for i, want := range wantEvidence {
+				meta := want.meta
+				got := version.Artifacts[i]
+				availability := "available"
+				if meta.DeletedAt != nil {
+					availability = "missing"
+				}
+				if got.URI != "attachment:"+meta.ID || got.SHA256 != meta.SHA256 || got.Availability != availability {
+					t.Fatalf("screenshot lost identity or availability: %+v", got)
+				}
+				capture := version.EvidenceCaptures[i]
+				if capture.AttachmentID != meta.ID || capture.AttemptID != want.attemptID || capture.Caption != caption {
+					t.Fatalf("screenshot lost capture provenance: %+v", capture)
+				}
+			}
+			if !strings.Contains(detail.Change.Body, rationale) || strings.Contains(detail.Change.Body, "detent-status") {
+				t.Fatalf("Change description lost the outcome: %q", detail.Change.Body)
+			}
+			if tc.existing && !strings.HasPrefix(detail.Change.Body, original.Body+"\n\n") {
+				t.Fatalf("human description replaced: %q", detail.Change.Body)
+			}
+			if tc.existing {
+				for _, old := range detail.Versions {
+					if old.ID == originalVersion && (len(old.Artifacts) != 1 || old.Outcome != "" || old.Artifacts[0].URI != "attachment:"+evidence.ID || old.BaseSHA != diff.BaseSHA || old.HeadSHA != head) {
+						t.Fatalf("publication edited old version: %+v", old)
+					}
+				}
+				currentIssue, err := h.admin.Issue(ctx, item)
+				if err != nil {
+					t.Fatal(err)
+				}
+				replacementBody := "Replacement issue body without design link\n\n" + issueContractTestSections
+				if _, err := h.admin.UpdateIssue(ctx, item, tracker.UpdateIssue{Mutation: nativeMutationKey(), ExpectedRevision: currentIssue.Revision, Body: &replacementBody}); err != nil {
+					t.Fatal(err)
+				}
+				var retained bool
+				var gotRecord attachmentstore.Record
+				testsupport.NativeChangeWrite(t, h.config, func(w tenantstore.Writer) error {
+					refs, err := w.AttachmentReferences(ctx, h.project, humanDesign.ID, corestore.MaxPageSize)
+					if err != nil {
+						return err
+					}
+					for _, ref := range refs {
+						if ref.WorkItemID == item && ref.CommentID == "" && ref.RetainWithWorkItem {
+							retained = true
+						}
+					}
+					gotRecord, err = w.Attachment(ctx, h.project, humanDesign.ID)
+					return err
+				})
+				if !retained {
+					t.Fatalf("outcome-linked human design lost retained work-item reference after issue body edit")
+				}
+				if gotRecord.Metadata.ID != humanDesign.ID || gotRecord.Metadata.WorkItemID != string(item) || gotRecord.Metadata.DeletedAt != nil || gotRecord.ObjectDeletedAt != nil {
+					t.Fatalf("outcome-linked human design unreadable after issue body edit: %+v", gotRecord)
+				}
+			}
+			bounded, err := h.native.RuntimeChange(ctx, item, change.ChangeID)
+			if err != nil || bounded.Change.Body != detail.Change.Body {
+				t.Fatalf("bounded Change read lost the description: %q, %v", bounded.Change.Body, err)
+			}
+			current := slices.IndexFunc(bounded.Versions, func(v tracker.ChangeVersion) bool { return v.ID == version.ID })
+			if current < 0 || !slices.Equal(bounded.Versions[current].EvidenceCaptures, version.EvidenceCaptures) {
+				t.Fatalf("bounded Change read lost capture provenance: %+v", bounded.Versions)
+			}
+			replay, err := h.native.PublishChangeVersion(ctx, item, change.ChangeID, published)
+			if err != nil || replay.ID != version.ID || !slices.Equal(replay.EvidenceCaptures, version.EvidenceCaptures) {
+				t.Fatalf("publication replay = %s, %v", replay.ID, err)
+			}
+			again, _, err := e.publishChangeVersion(ctx, change.ChangeID, finalDiff)
+			if err != nil || again != version.ID {
+				t.Fatalf("completion replay = %s, %v", again, err)
+			}
+
+			if tc.existing {
+				t.Run("overlapping deleted caller artifact uses Hub metadata", func(t *testing.T) {
+					overlap := published
+					overlap.ExpectedVersionID = version.ID
+					overlap.IdempotencyKey = nativeMutationKey().IdempotencyKey
+					overlap.Artifacts = []tracker.ChangeArtifact{
+						{
+							Kind:         "artifact",
+							URI:          "attachment:" + deletedEvidence.ID,
+							SHA256:       strings.Repeat("0", 64),
+							Availability: "available",
+						},
+						{
+							Kind:         "artifact",
+							URI:          "/organizations/" + string(h.organization) + "/api/v2/projects/" + string(h.project) + "/attachments/" + deletedEvidence.ID,
+							SHA256:       strings.Repeat("0", 64),
+							Availability: "available",
+						},
+					}
+					got, err := h.native.PublishChangeVersion(t.Context(), item, change.ChangeID, overlap)
+					if err != nil {
+						t.Fatalf("PublishChangeVersion() error = %v", err)
+					}
+					if len(got.Artifacts) != len(wantEvidence) {
+						t.Fatalf("overlapping artifact duplicated or dropped entries: %+v", got.Artifacts)
+					}
+					idx := slices.IndexFunc(got.Artifacts, func(a tracker.ChangeArtifact) bool { return a.URI == "attachment:"+deletedEvidence.ID })
+					if idx < 0 {
+						t.Fatalf("deleted attachment artifact missing: %+v", got.Artifacts)
+					}
+					if got.Artifacts[idx].SHA256 != deletedEvidence.SHA256 || got.Artifacts[idx].Availability != "missing" {
+						t.Fatalf("caller metadata overrode Hub attachment record: %+v", got.Artifacts[idx])
+					}
+					version = got
+				})
+				otherIssue := h.createInProgress(t, "Evidence belongs to another work item")
+				other := seedEvidence("att_3123456789abcdef0123456789abcdef", otherIssue.ID, "", nil)
+				for _, refusal := range []struct {
+					name          string
+					client        *api.NativeClient
+					edit          func(*tracker.PublishChangeVersion)
+					status        int
+					requireVisual bool
+				}{
+					{"un-uploaded visual artifact still rejected", h.native, func(q *tracker.PublishChangeVersion) {
+						q.Artifacts = []tracker.ChangeArtifact{{
+							Kind:         "artifact",
+							URI:          "https://example.invalid/screen.png",
+							SHA256:       strings.Repeat("b", 64),
+							Availability: "available",
+						}}
+					}, http.StatusUnprocessableEntity, true},
+					{"foreign attachment", h.native, func(q *tracker.PublishChangeVersion) {
+						q.EvidenceAttachmentIDs = []string{other.ID}
+					}, http.StatusUnprocessableEntity, false},
+					{"foreign attachment linked in outcome", h.native, func(q *tracker.PublishChangeVersion) {
+						q.EvidenceAttachmentIDs = nil
+						q.Outcome = other.Markdown(string(h.organization))
+					}, http.StatusUnprocessableEntity, false},
+					{"operator publication cannot claim an implementation outcome", h.admin, func(q *tracker.PublishChangeVersion) {}, http.StatusUnprocessableEntity, false},
+					{"stale fence", h.native, func(q *tracker.PublishChangeVersion) {
+						q.FencingToken++
+					}, http.StatusConflict, false},
+				} {
+					if refusal.requireVisual && !tc.requireVisual {
+						continue
+					}
+					t.Run(refusal.name, func(t *testing.T) {
+						request := published
+						request.ExpectedVersionID = version.ID
+						request.IdempotencyKey = nativeMutationKey().IdempotencyKey
+						refusal.edit(&request)
+						_, err := refusal.client.PublishChangeVersion(t.Context(), item, change.ChangeID, request)
+						var apiErr *api.APIError
+						if !errors.As(err, &apiErr) || apiErr.Status != refusal.status {
+							t.Fatalf("publication refusal = %v, want HTTP %d", err, refusal.status)
+						}
+					})
+				}
+				if tc.cleanContinuation {
+					t.Run("unrelated replacement version rejected", func(t *testing.T) {
+						replacement := tracker.PublishChangeVersion{
+							Mutation:          nativeMutationKey(),
+							ExpectedVersionID: version.ID,
+							SourceBundle:      published.SourceBundle,
+							ChangeVersionInput: tracker.ChangeVersionInput{
+								BaseSHA:      published.BaseSHA,
+								HeadSHA:      published.HeadSHA,
+								MergeBaseSHA: published.MergeBaseSHA,
+								Repository:   published.Repository,
+								Code:         published.Code,
+								Artifacts:    []tracker.ChangeArtifact{},
+								PolicyID:     published.PolicyID,
+								Source:       published.Source,
+							},
+						}
+						if _, err := h.admin.PublishChangeVersion(t.Context(), item, change.ChangeID, replacement); err != nil {
+							t.Fatalf("operator replacement publish failed: %v", err)
+						}
+						if _, _, err := e.publishChangeVersion(t.Context(), change.ChangeID, finalDiff); err == nil || !strings.Contains(err.Error(), "differs from the recovered source") {
+							t.Fatalf("unrelated replacement version error = %v, want recovered-source mismatch", err)
+						}
+					})
+				}
+			}
+
+		})
+	}
+}

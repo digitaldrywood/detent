@@ -40,6 +40,7 @@ func (s *VersionPublication) PrepareChangeVersionRun(ctx context.Context, scope 
 	}
 	prepared := &PreparedVersionRun{sessionID: -1}
 	var event eventstore.Event
+	var currentVersionRow *eventstore.Version
 	err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		var err error
 		prepared.workItem, err = r.WorkItem(ctx, scope.Project, change.WorkItemID)
@@ -79,8 +80,16 @@ func (s *VersionPublication) PrepareChangeVersionRun(ctx context.Context, scope 
 			if err != nil {
 				return err
 			}
-			if diff.OrganizationID != scope.Organization || diff.AttemptID != request.AttemptID || diff.WorkItemID != change.WorkItemID || diff.IssueID != prepared.workItem.ID || diff.BaseSHA != request.BaseSHA || diff.HeadSHA != request.HeadSHA || diff.Producer.ID != request.AttemptID || diff.Producer.RunnerID != scope.Credential.Runner.RunnerID || diff.Producer.LeaseID != request.LeaseID || diff.Producer.FencingToken != request.FencingToken {
+			sameHeadEmpty := diff.BaseSHA == diff.HeadSHA && diff.HeadSHA == request.HeadSHA && diff.FileCount == 0 && !diff.Truncated && change.CurrentVersion != "" && request.ExpectedVersionID == change.CurrentVersion
+			if diff.OrganizationID != scope.Organization || diff.AttemptID != request.AttemptID || diff.WorkItemID != change.WorkItemID || diff.IssueID != prepared.workItem.ID || (diff.BaseSHA != request.BaseSHA && !sameHeadEmpty) || diff.HeadSHA != request.HeadSHA || diff.Producer.ID != request.AttemptID || diff.Producer.RunnerID != scope.Credential.Runner.RunnerID || diff.Producer.LeaseID != request.LeaseID || diff.Producer.FencingToken != request.FencingToken {
 				return s.deps.ExecutionConflict("Version source must match the publishing attempt's persisted final diff")
+			}
+			if sameHeadEmpty {
+				row, err := r.Version(ctx, change.ID, change.CurrentVersion)
+				if err != nil {
+					return err
+				}
+				currentVersionRow = &row
 			}
 			prepared.diff = &diff
 		}
@@ -89,7 +98,17 @@ func (s *VersionPublication) PrepareChangeVersionRun(ctx context.Context, scope 
 	if err != nil {
 		return nil, hubapi.ProjectRecordError(err)
 	}
-	payload, err := eventstore.NewContent(s.deps.RunDetailStore()).Event(ctx, event)
+	content := eventstore.NewContent(s.deps.RunDetailStore())
+	if currentVersionRow != nil {
+		currentVersion, err := content.Version(ctx, *currentVersionRow)
+		if err != nil {
+			return nil, err
+		}
+		if currentVersion.ID != change.CurrentVersion || currentVersion.HeadSHA != request.HeadSHA || currentVersion.BaseSHA != request.BaseSHA || currentVersion.BaseSHA == currentVersion.HeadSHA {
+			return nil, s.deps.ExecutionConflict("Version source must match the publishing attempt's persisted final diff")
+		}
+	}
+	payload, err := content.Event(ctx, event)
 	if err != nil {
 		return nil, err
 	}
