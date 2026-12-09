@@ -59,7 +59,19 @@ func TestRunnerSetupLifecycle(t *testing.T) {
 					runWorkflowSourceGit(t, root, "commit", "-m", "setup fixture")
 				}
 			}
-			script := "printf 'run\\n' >> trace\nmkdir -p tools\nprintf '#!/bin/sh\\nprintf cli-ready' > tools/setup-cli\nchmod +x tools/setup-cli\n"
+			traceTarget := "trace"
+			traceFile := filepath.Join(root, "trace")
+			cliPathFile := ""
+			if ref {
+				outDir := t.TempDir()
+				traceFile = filepath.Join(outDir, "trace")
+				traceTarget = traceFile
+				cliPathFile = filepath.Join(outDir, "cli-path")
+			}
+			script := "printf 'run\\n' >> " + traceTarget + "\nmkdir -p tools\nprintf '#!/bin/sh\\nprintf cli-ready' > tools/setup-cli\nchmod +x tools/setup-cli\n"
+			if cliPathFile != "" {
+				script += "printf '%s/tools/setup-cli' \"$PWD\" > " + cliPathFile + "\n"
+			}
 			write(script)
 			if ref {
 				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("exit 9\n"), 0o600); err != nil {
@@ -72,7 +84,7 @@ func TestRunnerSetupLifecycle(t *testing.T) {
 			second := NewRunnerSetup("runner-two", nil, logger)
 			assertRuns := func(want int) {
 				t.Helper()
-				content, err := os.ReadFile(filepath.Join(root, "trace"))
+				content, err := os.ReadFile(traceFile)
 				if err != nil || strings.Count(string(content), "\n") != want {
 					t.Fatalf("setup runs = %q, error = %v; want %d", content, err, want)
 				}
@@ -91,7 +103,15 @@ func TestRunnerSetupLifecycle(t *testing.T) {
 				if err := runner.Prepare(t.Context(), cfg); err != nil {
 					t.Fatal(err)
 				}
-				output, err := exec.CommandContext(t.Context(), filepath.Join(root, "tools", "setup-cli")).Output()
+				cliPath := filepath.Join(root, "tools", "setup-cli")
+				if cliPathFile != "" {
+					raw, err := os.ReadFile(cliPathFile)
+					if err != nil {
+						t.Fatal(err)
+					}
+					cliPath = strings.TrimSpace(string(raw))
+				}
+				output, err := exec.CommandContext(t.Context(), cliPath).Output()
 				if err != nil || string(output) != "cli-ready" {
 					t.Fatalf("next turn CLI = %q, error = %v", output, err)
 				}
@@ -112,7 +132,7 @@ func TestRunnerSetupLifecycle(t *testing.T) {
 				t.Fatal(err)
 			}
 			assertRuns(15)
-			write("printf 'failure\\n' >> trace\nexit 7\n")
+			write("printf 'failure\\n' >> " + traceTarget + "\nexit 7\n")
 			for range 2 {
 				if err := first.Prepare(t.Context(), cfg); err == nil {
 					t.Fatal("failing setup succeeded")
@@ -128,8 +148,8 @@ func TestRunnerSetupLifecycle(t *testing.T) {
 			}
 			assertRuns(18)
 			if ref {
-				if _, err := os.Stat(filepath.Join(root, ".git", "detent-runner-setup")); !os.IsNotExist(err) {
-					t.Fatalf("stateless setup created a reusable local receipt: %v", err)
+				if matches, err := filepath.Glob(filepath.Join(root, ".git", "detent-runner-setup*.marker")); err != nil || len(matches) > 0 {
+					t.Fatalf("stateless setup created a reusable local receipt: %v %v", matches, err)
 				}
 				for range 2 {
 					if err := first.Prepare(t.Context(), cfg); err != nil {
@@ -229,6 +249,7 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 	}{
 		{name: "non-checkout workdir inside repo with workflow ref", mode: "workdir_workspaces_ref"},
 		{name: "stale dirty bootstrap checkout with workflow ref", mode: "stale_checkout_ref"},
+		{name: "matching head with untracked sentinel at install path", mode: "matching_head_untracked_sentinel"},
 		{name: "legacy non-checkout workdir with source_root", mode: "legacy_source_root"},
 		{name: "legacy non-checkout workdir via workflow path", mode: "legacy_workflow_path"},
 		{name: "legacy non-checkout workdir via nested workflow path", mode: "legacy_nested_workflow_path"},
@@ -305,6 +326,24 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 					Workdir:     repo,
 					Workflow:    "WORKFLOW.md",
 					WorkflowRef: "refs/heads/newer-setup",
+				}
+
+			case "matching_head_untracked_sentinel":
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				writeFile(repo, "tools/scripts/runner-setup.sh", hookScript)
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.ts", "tools/scripts/runner-setup.sh")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "matching head setup revision")
+				expectedHead = strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+				dirtyFile = filepath.Join(repo, "tools", "bin", "setup-cli")
+				writeFile(repo, "tools/bin/setup-cli", "keep-me\n")
+				cfg = globalconfig.Project{
+					ID:          "project-matching-head-sentinel",
+					Workdir:     repo,
+					Workflow:    "WORKFLOW.md",
+					WorkflowRef: "HEAD",
 				}
 
 			case "legacy_source_root":
@@ -539,6 +578,92 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		}
 		runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", unrelatedDir)
 	})
+
+	t.Run("separate runners sharing linked checkouts preserve installed tools", func(t *testing.T) {
+		repo := initWorkflowSourceRepo(t)
+		outDir := t.TempDir()
+		traceOne := filepath.Join(outDir, "trace-one")
+		traceTwo := filepath.Join(outDir, "trace-two")
+		cliPathOneFile := filepath.Join(outDir, "cli-one")
+		cliPathTwoFile := filepath.Join(outDir, "cli-two")
+
+		writeFile := func(dir, rel, content string) {
+			t.Helper()
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		writeFile(repo, "package.json", `{"name":"example","version":"1.0.0"}`)
+		runWorkflowSourceGit(t, repo, "add", "package.json")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "base commit")
+		baseHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+		runWorkflowSourceGit(t, repo, "checkout", "-b", "newer-setup")
+		writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+		writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+		setupScript := "#!/bin/sh\nset -eu\nmkdir -p tools/bin\nprintf '#!/bin/sh\\nprintf cli-ready' > tools/bin/setup-cli\nchmod +x tools/bin/setup-cli\nif [ ! -f " + cliPathOneFile + " ]; then\n  printf '%s/tools/bin/setup-cli' \"$PWD\" > " + cliPathOneFile + "\n  printf 'run\\n' >> " + traceOne + "\nelse\n  printf '%s/tools/bin/setup-cli' \"$PWD\" > " + cliPathTwoFile + "\n  printf 'run\\n' >> " + traceTwo + "\nfi\n"
+		writeFile(repo, "tools/scripts/runner-setup.sh", setupScript)
+		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.sh")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "newer setup revision")
+		runWorkflowSourceGit(t, repo, "checkout", baseHead)
+
+		linkedDir := filepath.Join(t.TempDir(), "linked-checkout")
+		runWorkflowSourceGit(t, repo, "worktree", "add", "--detach", linkedDir, baseHead)
+
+		localStore := &memoryRunnerSetupStore{}
+		first := NewRunnerSetup("runner-one", localStore, nil)
+		second := NewRunnerSetup("runner-two", localStore, nil)
+
+		cfgOne := globalconfig.Project{ID: "project-shared", Workdir: repo, Workflow: "WORKFLOW.md", WorkflowRef: "refs/heads/newer-setup"}
+		cfgTwo := globalconfig.Project{ID: "project-shared", Workdir: linkedDir, Workflow: "WORKFLOW.md", WorkflowRef: "refs/heads/newer-setup"}
+
+		if err := first.Prepare(t.Context(), cfgOne); err != nil {
+			t.Fatalf("first runner Prepare failed: %v", err)
+		}
+		cliOneBytes, err := os.ReadFile(cliPathOneFile)
+		if err != nil {
+			t.Fatalf("read first runner CLI path: %v", err)
+		}
+		cliOne := strings.TrimSpace(string(cliOneBytes))
+
+		if err := second.Prepare(t.Context(), cfgTwo); err != nil {
+			t.Fatalf("second runner Prepare failed: %v", err)
+		}
+		cliTwoBytes, err := os.ReadFile(cliPathTwoFile)
+		if err != nil {
+			t.Fatalf("read second runner CLI path: %v", err)
+		}
+		cliTwo := strings.TrimSpace(string(cliTwoBytes))
+
+		if cliOne == cliTwo {
+			t.Fatalf("distinct runners shared managed setup checkout path %q", cliOne)
+		}
+		if out, err := exec.CommandContext(t.Context(), cliOne).Output(); err != nil || string(out) != "cli-ready" {
+			t.Fatalf("first runner CLI after second runner Prepare = %q, err = %v", out, err)
+		}
+		if out, err := exec.CommandContext(t.Context(), cliTwo).Output(); err != nil || string(out) != "cli-ready" {
+			t.Fatalf("second runner CLI = %q, err = %v", out, err)
+		}
+
+		if err := first.Prepare(t.Context(), cfgOne); err != nil {
+			t.Fatalf("first runner cached Prepare failed: %v", err)
+		}
+		if err := second.Prepare(t.Context(), cfgTwo); err != nil {
+			t.Fatalf("second runner cached Prepare failed: %v", err)
+		}
+		if raw, err := os.ReadFile(traceOne); err != nil || strings.Count(string(raw), "\n") != 1 {
+			t.Fatalf("first runner runs = %q, err = %v; want 1", raw, err)
+		}
+		if raw, err := os.ReadFile(traceTwo); err != nil || strings.Count(string(raw), "\n") != 1 {
+			t.Fatalf("second runner runs = %q, err = %v; want 1", raw, err)
+		}
+		runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", linkedDir)
+	})
 }
 
 func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
@@ -562,6 +687,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			"echo 'GITHUB_TOKEN=" + githubToken + "' >&2",
 			"echo \"ARTIFACTORY_DEPLOYMENT_ACCESS_TOKEN='short-secret-val'\" >&2",
 			"echo \"cli --password 'first second'\" >&2",
+			`printf '%s\n' 'cli --password "quoted\"escaped-secret"' >&2`,
 			"echo 'cli --token \"alpha beta\"' >&2",
 			"echo 'clone https://alice:superpass@example.com/org/repo.git' >&2",
 			"echo 'clone https://tokenonlysecret@example.com/org/repo.git' >&2",
@@ -586,7 +712,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		if len(msg) > 2500 {
 			t.Fatalf("error output not bounded: len=%d", len(msg))
 		}
-		for _, secret := range []string{"top-secret-bearer-value", githubToken, "short-secret-val", "first", "second", "alpha", "beta", "superpass", "tokenonlysecret"} {
+		for _, secret := range []string{"top-secret-bearer-value", githubToken, "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "tokenonlysecret"} {
 			if strings.Contains(msg, secret) {
 				t.Fatalf("error leaked secret %q: %q", secret, msg)
 			}

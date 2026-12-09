@@ -83,16 +83,18 @@ func TestValidateReportedProblems(t *testing.T) {
 }
 
 func TestProblemDetails(t *testing.T) {
-	for _, test := range []struct{ name, input, forbidden string }{
-		{"API key", "OPENAI_API_KEY=sk-private-key failed", "sk-private-key"},
-		{"JSON", `{"access_token":"private-token", "error":"not signed in"}`, "private-token"},
-		{"header", "Authorization: Bearer private-token\nnot signed in", "private-token"},
-		{"argument", "codex --api-key private-key login status", "private-key"},
-		{"single-quoted argument", "cli --password 'first second'\nError: MODULE_NOT_FOUND", "second"},
-		{"double-quoted argument", `cli --token "alpha beta"` + "\nError: MODULE_NOT_FOUND", "beta"},
-		{"URL", "https://user:private-password@example.test failed", "private-password"},
-		{"long field name", "ARTIFACTORY_DEPLOYMENT_ACCESS_TOKEN='short-value'\nError: MODULE_NOT_FOUND", "short-value"},
-		{"bounded", strings.Repeat("error ", 600), ""},
+	for _, test := range []struct{ name, input, forbidden, required string }{
+		{"API key", "OPENAI_API_KEY=sk-private-key failed", "sk-private-key", ""},
+		{"JSON", `{"access_token":"private-token", "error":"not signed in"}`, "private-token", "not signed in"},
+		{"JSON escaped quote", `{"access_token":"first\"second", "error":"MODULE_NOT_FOUND"}`, "second", "MODULE_NOT_FOUND"},
+		{"header", "Authorization: Bearer private-token\nnot signed in", "private-token", "not signed in"},
+		{"argument", "codex --api-key private-key login status", "private-key", "login status"},
+		{"single-quoted argument", "cli --password 'first second'\nError: MODULE_NOT_FOUND", "second", "MODULE_NOT_FOUND"},
+		{"double-quoted argument", `cli --token "alpha beta"` + "\nError: MODULE_NOT_FOUND", "beta", "MODULE_NOT_FOUND"},
+		{"escaped double-quoted argument", `cli --password "first\"second"` + "\nError: MODULE_NOT_FOUND", "second", "MODULE_NOT_FOUND"},
+		{"URL", "https://user:private-password@example.test failed", "private-password", "failed"},
+		{"long field name", "ARTIFACTORY_DEPLOYMENT_ACCESS_TOKEN='short-value'\nError: MODULE_NOT_FOUND", "short-value", "MODULE_NOT_FOUND"},
+		{"bounded", strings.Repeat("error ", 600), "", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := SanitizeProblem(Problem{ErrorOutput: test.input, Check: test.input})
@@ -100,7 +102,10 @@ func TestProblemDetails(t *testing.T) {
 				t.Fatal("output was not bounded")
 			}
 			if test.forbidden != "" && strings.Contains(p.ErrorOutput+p.Check, test.forbidden) {
-				t.Fatal("credential was reported")
+				t.Fatalf("credential %q was reported in %q / %q", test.forbidden, p.ErrorOutput, p.Check)
+			}
+			if test.required != "" && (!strings.Contains(p.ErrorOutput, test.required) || !strings.Contains(p.Check, test.required)) {
+				t.Fatalf("diagnostic %q was lost in %q / %q", test.required, p.ErrorOutput, p.Check)
 			}
 		})
 	}

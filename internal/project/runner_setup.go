@@ -287,6 +287,8 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		marker             string
 		gitCommonDir       string
 		managedWorktreeDir string
+		directDir          string
+		directHeadMatches  bool
 		useDirect          bool
 		execDir            string
 		cleanup            func()
@@ -301,16 +303,17 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		if err != nil {
 			return fmt.Errorf("resolve runner project repository: %w", err)
 		}
-		managedWorktreeDir = runnerSetupManagedWorktreeDir(gitCommonDir, cfg.ID)
-		if directDir, ok := runnerSetupCheckoutMatchesRevision(ctx, cfg.Workdir, workflow.Definition.Revision, hooks.RunnerSetup); ok {
+		managedWorktreeDir = runnerSetupManagedWorktreeDir(gitCommonDir, s.runnerID, cfg.ID)
+		if s.store != nil {
+			marker = runnerSetupMarkerForOwner(gitCommonDir, s.runnerID, cfg.ID)
+		}
+		directDir, directHeadMatches = runnerSetupDirectRootAtRevision(ctx, cfg.Workdir, workflow.Definition.Revision, hooks.RunnerSetup)
+		if directHeadMatches && runnerSetupCheckoutIsClean(ctx, directDir) {
 			useDirect = true
 			execDir = directDir
 			hashRoot = filepath.Clean(directDir)
 		} else {
 			hashRoot = filepath.Clean(managedWorktreeDir)
-		}
-		if s.store != nil {
-			marker = runnerSetupMarkerForGitDir(gitCommonDir)
 		}
 	} else {
 		sourceDir, err := runnerSetupLocalSourceDir(ctx, cfg, workflow.Config, hooks.RunnerSetup)
@@ -323,16 +326,21 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		}
 		hashRoot = filepath.Clean(sourceDir)
 		if s.store != nil {
-			marker = runnerSetupMarker(sourceDir)
+			marker = runnerSetupMarkerForOwner(filepath.Join(sourceDir, ".git"), s.runnerID, cfg.ID)
 		}
 	}
 
-	digest := sha256.Sum256(append([]byte(hooks.Shell+"\x00"+hashRoot+"\x00"), content...))
-	hash := hex.EncodeToString(digest[:])
+	hash := runnerSetupHash(hooks.Shell, hashRoot, content)
 	if s.store != nil {
 		previous, err := s.store.ProjectRunnerSetupHash(ctx, s.runnerID, cfg.ID)
 		if err != nil {
 			return err
+		}
+		if useWorkflowRef && !useDirect && directHeadMatches {
+			directHash := runnerSetupHash(hooks.Shell, filepath.Clean(directDir), content)
+			if previous == directHash && runnerSetupMarkerMatches(marker, directHash) {
+				return nil
+			}
 		}
 		checkoutReady := !useWorkflowRef || useDirect || runnerSetupPathExists(managedWorktreeDir)
 		if previous == hash && runnerSetupMarkerMatches(marker, hash) && checkoutReady {
@@ -540,12 +548,21 @@ func hasRemainingPathComponents(parts []string) bool {
 	return false
 }
 
-func runnerSetupManagedWorktreeDir(gitCommonDir, projectID string) string {
-	sum := sha256.Sum256([]byte(projectID))
-	return filepath.Join(gitCommonDir, "detent-runner-setup-"+hex.EncodeToString(sum[:8]))
+func runnerSetupHash(shell, hashRoot string, content []byte) string {
+	digest := sha256.Sum256(append([]byte(shell+"\x00"+hashRoot+"\x00"), content...))
+	return hex.EncodeToString(digest[:])
 }
 
-func runnerSetupCheckoutMatchesRevision(ctx context.Context, dir, revision, script string) (string, bool) {
+func runnerSetupOwnerKey(runnerID, projectID string) string {
+	sum := sha256.Sum256([]byte(runnerID + "\x00" + projectID))
+	return hex.EncodeToString(sum[:8])
+}
+
+func runnerSetupManagedWorktreeDir(gitCommonDir, runnerID, projectID string) string {
+	return filepath.Join(gitCommonDir, "detent-runner-setup-"+runnerSetupOwnerKey(runnerID, projectID))
+}
+
+func runnerSetupDirectRootAtRevision(ctx context.Context, dir, revision, script string) (string, bool) {
 	toplevel, err := runnerSetupGitToplevel(ctx, dir)
 	if err != nil || toplevel == "" {
 		return "", false
@@ -554,24 +571,16 @@ func runnerSetupCheckoutMatchesRevision(ctx context.Context, dir, revision, scri
 	if err != nil || strings.TrimSpace(string(head)) != revision {
 		return "", false
 	}
-	diffOut, err := runRunnerSetupGitOutput(ctx, toplevel, "diff", "--name-only", "-z", "HEAD")
-	if err != nil {
-		return "", false
-	}
-	relScript := path.Clean(filepath.ToSlash(script))
-	for _, entry := range bytes.Split(diffOut, []byte{0}) {
-		if len(entry) == 0 {
-			continue
-		}
-		if string(entry) != relScript {
-			return "", false
-		}
-	}
 	resolvedRoot, err := validateRunnerSetupPath(toplevel, script)
 	if err != nil {
 		return "", false
 	}
 	return resolvedRoot, true
+}
+
+func runnerSetupCheckoutIsClean(ctx context.Context, toplevel string) bool {
+	statusOut, err := runRunnerSetupGitOutput(ctx, toplevel, "status", "--porcelain=v1", "-z", "--untracked-files=normal")
+	return err == nil && len(statusOut) == 0
 }
 
 func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonDir, worktreeDir, revision, script string, logger *slog.Logger) (string, func(), error) {
@@ -797,18 +806,14 @@ func runnerSetupLocalContent(dir, script string) (string, []byte, error) {
 	return root, content, nil
 }
 
-func runnerSetupMarker(workdir string) string {
-	return runnerSetupMarkerForGitDir(filepath.Join(workdir, ".git"))
-}
-
-func runnerSetupMarkerForGitDir(gitDir string) string {
+func runnerSetupMarkerForOwner(gitDir, runnerID, projectID string) string {
 	if gitDir == "" {
 		return ""
 	}
 	if info, err := os.Stat(gitDir); err != nil || !info.IsDir() {
 		return ""
 	}
-	return filepath.Join(gitDir, "detent-runner-setup")
+	return filepath.Join(gitDir, "detent-runner-setup-"+runnerSetupOwnerKey(runnerID, projectID)+".marker")
 }
 
 func runnerSetupMarkerMatches(marker string, hash string) bool {
