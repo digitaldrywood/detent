@@ -188,32 +188,32 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 	t.Parallel()
 
 	type scenario struct {
-		name                   string
-		publishAfterPart0      bool
-		appendSecondPart       bool
-		finalizeOnOriginal     bool
-		keepWorkspace          bool
-		deleteLogPart0         bool
-		corruptLocalLog        bool
-		corruptLocalBase       bool
-		omitDiffBase           bool
-		advanceCloneHead       bool
-		missingRecordedHead    bool
+		name                    string
+		publishAfterPart0       bool
+		appendSecondPart        bool
+		finalizeOnOriginal      bool
+		keepWorkspace           bool
+		deleteLogPart0          bool
+		corruptLocalLog         bool
+		corruptLocalBase        bool
+		omitDiffBase            bool
+		advanceCloneHead        bool
+		missingRecordedHead     bool
 		partialDiffPart0        bool
 		mismatchPartialDiff     bool
 		sealDiffWithoutPublish  bool
 		clearReplacementService bool
 		secondRestartTail       string
-		appendAfterResume      string
-		prepareAfterResume     bool
-		emptyWorkspace         bool
-		expectRestoreErr       error
-		expectPrepareErr       error
-		expectFinalizeErr      error
-		wantLogState           string
-		wantLogObjects         int
-		wantResumeParts        int
-		verifyFinalLogContents bool
+		appendAfterResume       string
+		prepareAfterResume      bool
+		emptyWorkspace          bool
+		expectRestoreErr        error
+		expectPrepareErr        error
+		expectFinalizeErr       error
+		wantLogState            string
+		wantLogObjects          int
+		wantResumeParts         int
+		verifyFinalLogContents  bool
 	}
 
 	scenarios := []scenario{
