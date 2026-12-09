@@ -798,8 +798,12 @@ func (log *serviceLog) scanAndPruneLogBackupsWithHook(dirInfo, streamInfo os.Fil
 	var excess []excessBackupCandidate
 	for _, entry := range entries {
 		name := entry.Name()
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		isSnapshot := isServiceLogSnapshotName(base, name)
 		index, ok := parseRotatedLogIndex(base, name)
-		if !ok || !entry.Type().IsRegular() {
+		if !ok && !isSnapshot {
 			continue
 		}
 		if log.onBackupProbe != nil {
@@ -816,7 +820,7 @@ func (log *serviceLog) scanAndPruneLogBackupsWithHook(dirInfo, streamInfo os.Fil
 		if !service.SingleLinkInRoot(pruneRoot, name, info) {
 			continue
 		}
-		if index > rotation.MaxBackups {
+		if isSnapshot || index > rotation.MaxBackups {
 			excess = append(excess, excessBackupCandidate{name: name, info: info})
 			continue
 		}
@@ -981,6 +985,11 @@ func rotateLogBackupsInRoot(dir string, dirInfo os.FileInfo, dirRoot *os.Root, b
 
 func validRootEntryName(name string) bool {
 	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`)
+}
+
+func isServiceLogSnapshotName(base, name string) bool {
+	suffix, ok := strings.CutPrefix(name, base+".snapshot-")
+	return ok && suffix != ""
 }
 
 func parseRotatedLogIndex(base, name string) (int, bool) {

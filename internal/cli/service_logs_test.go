@@ -2678,6 +2678,10 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			if _, err := os.Lstat(rotatedLogPath(errPath, 3)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("expected mid-shift gap at slot 3 before restart, got %v", err)
 			}
+			stagedSnapshotPath := filepath.Join(filepath.Dir(errPath), filepath.Base(errPath)+".snapshot-abandoned")
+			if err := os.WriteFile(stagedSnapshotPath, []byte("staged-before-crash"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			if err := stream.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -2690,8 +2694,10 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 					t.Fatalf("close restarted serviceLog: %v", err)
 				}
 			}()
-			if err := restartedLog.retain(rotation); err != nil {
-				t.Fatalf("post-restart retain() error = %v", err)
+			for pass := 1; pass <= 2; pass++ {
+				if err := restartedLog.retain(rotation); err != nil {
+					t.Fatalf("post-restart pass %d retain() error = %v", pass, err)
+				}
 			}
 			assertServiceLogText(t, errPath, "")
 			assertServiceLogText(t, rotatedLogPath(errPath, 1), "MIDSHIFT-TAIL-16")
