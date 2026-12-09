@@ -14,13 +14,14 @@ import { useAccountApi, useAccountBootstrap } from "./context.ts";
 import { useResource } from "./useResource.ts";
 import { SpriteSetupActions, spriteSetupPlanFromPoolMember } from "../fleet/SpriteSetupActions.tsx";
 
-export function SpritePoolCard({ projectId, canManage, compact = false, attentionOnly = false, onAttentionChange, onMembersChange }: {
+export function SpritePoolCard({ projectId, canManage, compact = false, attentionOnly = false, onAttentionChange, onMembersChange, onReload }: {
   readonly projectId: string;
   readonly canManage: boolean;
   readonly compact?: boolean;
   readonly attentionOnly?: boolean;
   readonly onAttentionChange?: (projectId: string, needsAttention: boolean) => void;
   readonly onMembersChange?: (members: readonly SpritePoolMember[]) => void;
+  readonly onReload?: () => Promise<void> | void;
 }): React.ReactElement {
   const api = useAccountApi();
   const account = useAccountBootstrap();
@@ -49,7 +50,7 @@ export function SpritePoolCard({ projectId, canManage, compact = false, attentio
 
   async function reload(): Promise<void> {
     setError((current) => current?.status === 403 ? current : null);
-    await Promise.all([pool.refresh(), token.refresh()]);
+    await Promise.all([pool.refresh(), token.refresh(), onReload?.()]);
   }
 
   async function save(): Promise<void> {
