@@ -2,6 +2,7 @@ package scratchvol
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -183,6 +185,19 @@ func (f *detachFailures) empty() bool {
 	return len(f.images) == 0 && len(f.mounts) == 0
 }
 
+func (f *detachFailures) containsMountOrAncestor(target string) bool {
+	return withinAnyMount(f.mounts, target)
+}
+
+func withinAnyMount(mounts map[string]struct{}, target string) bool {
+	for mount := range mounts {
+		if workpath.PathWithin(mount, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func Cleanup(ctx context.Context, root string) (err error) {
 	if strings.TrimSpace(root) == "" {
 		return nil
@@ -274,14 +289,16 @@ func detachWithFailures(ctx context.Context, root string, failures *detachFailur
 	if err != nil {
 		return fmt.Errorf("decode attached scratch volumes: %w", err)
 	}
+	type attachedEntity struct {
+		Device string `json:"dev-entry"`
+		Mount  string `json:"mount-point"`
+	}
+	type attachedImage struct {
+		Path     string           `json:"image-path"`
+		Entities []attachedEntity `json:"system-entities"`
+	}
 	var result struct {
-		Images []struct {
-			Path     string `json:"image-path"`
-			Entities []struct {
-				Device string `json:"dev-entry"`
-				Mount  string `json:"mount-point"`
-			} `json:"system-entities"`
-		} `json:"images"`
+		Images []attachedImage `json:"images"`
 	}
 	if err := json.Unmarshal(data, &result); err != nil {
 		return fmt.Errorf("read attached scratch volumes: %w", err)
@@ -292,6 +309,7 @@ func detachWithFailures(ctx context.Context, root string, failures *detachFailur
 	var detachErrors error
 	knownForeignMounts := make(map[string]struct{})
 	knownForeignDevices := make(map[string]struct{})
+	var ownedImages []attachedImage
 	for _, image := range result.Images {
 		if filepath.Base(image.Path) != ImageName || !workpath.PathWithin(root, image.Path) {
 			for _, entity := range image.Entities {
@@ -307,6 +325,15 @@ func detachWithFailures(ctx context.Context, root string, failures *detachFailur
 			}
 			continue
 		}
+		ownedImages = append(ownedImages, image)
+	}
+	slices.SortFunc(ownedImages, func(a, b attachedImage) int {
+		if c := cmp.Compare(len(a.Path), len(b.Path)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Path, b.Path)
+	})
+	for _, image := range ownedImages {
 		recordImageFailure := func() {
 			failures.addImage(image.Path)
 			for _, entity := range image.Entities {
@@ -314,6 +341,24 @@ func detachWithFailures(ctx context.Context, root string, failures *detachFailur
 					failures.addMount(entity.Mount)
 				}
 			}
+		}
+		underForeignOrFailed := withinAnyMount(knownForeignMounts, image.Path) || failures.containsMountOrAncestor(image.Path)
+		if !underForeignOrFailed {
+			for _, entity := range image.Entities {
+				if _, foreign := knownForeignDevices[entity.Device]; foreign {
+					underForeignOrFailed = true
+					break
+				}
+				if entity.Mount != "" && (withinAnyMount(knownForeignMounts, entity.Mount) || failures.containsMountOrAncestor(entity.Mount)) {
+					underForeignOrFailed = true
+					break
+				}
+			}
+		}
+		if underForeignOrFailed {
+			recordImageFailure()
+			detachErrors = errors.Join(detachErrors, errors.New("attached scratch image is beneath a foreign or failed mount"))
+			continue
 		}
 		if err := validateBacking(image.Path); err != nil {
 			recordImageFailure()
@@ -349,6 +394,12 @@ func detachWithFailures(ctx context.Context, root string, failures *detachFailur
 		}
 		return errors.Join(detachErrors, err)
 	}
+	slices.SortFunc(mounts, func(a, b mountedVolume) int {
+		if c := cmp.Compare(len(a.Mount), len(b.Mount)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Mount, b.Mount)
+	})
 	var remaining []mountedVolume
 	for _, mount := range mounts {
 		imagePath := filepath.Join(filepath.Dir(mount.Mount), ImageName)
@@ -356,7 +407,7 @@ func detachWithFailures(ctx context.Context, root string, failures *detachFailur
 			failures.addMount(mount.Mount)
 			continue
 		}
-		if _, foreign := knownForeignMounts[mount.Mount]; foreign {
+		if withinAnyMount(knownForeignMounts, mount.Mount) {
 			failures.addImage(imagePath)
 			failures.addMount(mount.Mount)
 			detachErrors = errors.Join(detachErrors, errors.New("remaining scratch mount belongs to another disk image"))
@@ -366,6 +417,11 @@ func detachWithFailures(ctx context.Context, root string, failures *detachFailur
 			failures.addImage(imagePath)
 			failures.addMount(mount.Mount)
 			detachErrors = errors.Join(detachErrors, errors.New("remaining scratch mount belongs to another disk image"))
+			continue
+		}
+		if failures.containsMountOrAncestor(mount.Mount) {
+			failures.addImage(imagePath)
+			failures.addMount(mount.Mount)
 			continue
 		}
 		remaining = append(remaining, mount)
@@ -383,6 +439,11 @@ func detachWithFailures(ctx context.Context, root string, failures *detachFailur
 	}
 	for _, mount := range remaining {
 		imagePath := filepath.Join(filepath.Dir(mount.Mount), ImageName)
+		if failures.containsMountOrAncestor(mount.Mount) {
+			failures.addImage(imagePath)
+			failures.addMount(mount.Mount)
+			continue
+		}
 		if err := validateBacking(imagePath); err != nil {
 			failures.addImage(imagePath)
 			failures.addMount(mount.Mount)

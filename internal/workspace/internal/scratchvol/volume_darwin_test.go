@@ -162,10 +162,13 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 				t.Fatal(err)
 			}
 			var nestedImagePath string
+			var nestedMountPoint string
 			const nestedContent = "foreign-mounted-file"
 			if !tc.wantRemoved {
-				nestedImagePath = filepath.Join(mountPoint, "nested", ImageName)
-				if err := os.MkdirAll(filepath.Dir(nestedImagePath), 0o700); err != nil {
+				nestedDir := filepath.Join(mountPoint, "nested")
+				nestedMountPoint = filepath.Join(nestedDir, MountName)
+				nestedImagePath = filepath.Join(nestedDir, ImageName)
+				if err := os.MkdirAll(nestedMountPoint, 0o700); err != nil {
 					t.Fatal(err)
 				}
 				if err := os.WriteFile(nestedImagePath, []byte(nestedContent), 0o600); err != nil {
@@ -173,7 +176,8 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 				}
 			}
 			independentDir := filepath.Join(root, "attempt-2")
-			if err := os.MkdirAll(independentDir, 0o700); err != nil {
+			independentMountPoint := filepath.Join(independentDir, MountName)
+			if err := os.MkdirAll(independentMountPoint, 0o700); err != nil {
 				t.Fatal(err)
 			}
 			independentImagePath := filepath.Join(independentDir, ImageName)
@@ -194,11 +198,17 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 
 			mountTableLimit = 8
 			getMountTable = func(buf []unix.Statfs_t, _ int) (int, error) {
-				buf[0] = makeStatfsEntry(mountPoint, "/dev/disk20s1")
-				return 1, nil
+				n := 0
+				if nestedMountPoint != "" {
+					buf[n] = makeStatfsEntry(nestedMountPoint, "/dev/disk21s1")
+					n++
+				}
+				buf[n] = makeStatfsEntry(mountPoint, "/dev/disk20s1")
+				n++
+				return n, nil
 			}
 
-			detached := false
+			var detachTargets []string
 			RunImageCommand = func(_ context.Context, plist []byte, args ...string) ([]byte, error) {
 				if len(args) > 0 && args[0] == "info" {
 					return []byte("<plist/>"), nil
@@ -216,7 +226,7 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 					return json.Marshal(map[string]any{"images": images})
 				}
 				if len(args) > 0 && args[0] == "detach" {
-					detached = true
+					detachTargets = append(detachTargets, args[len(args)-1])
 					return nil, nil
 				}
 				t.Fatalf("unexpected RunImageCommand call: %v", args)
@@ -227,17 +237,22 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 				if tc.iokitErr != nil {
 					return DeviceImageRegistry{}, tc.iokitErr
 				}
+				devices := make(map[string]string)
 				if tc.iokitOwners == nil {
-					return DeviceImageRegistry{
-						Devices: map[string]string{"/dev/disk20s1": imagePath},
-						Images:  map[string]struct{}{imagePath: {}},
-					}, nil
+					devices["/dev/disk20s1"] = imagePath
+				} else {
+					for dev, owner := range tc.iokitOwners {
+						devices[dev] = owner
+					}
 				}
-				images := make(map[string]struct{}, len(tc.iokitOwners))
-				for _, owner := range tc.iokitOwners {
+				if nestedImagePath != "" {
+					devices["/dev/disk21s1"] = nestedImagePath
+				}
+				images := make(map[string]struct{}, len(devices))
+				for _, owner := range devices {
 					images[owner] = struct{}{}
 				}
-				return DeviceImageRegistry{Devices: tc.iokitOwners, Images: images}, nil
+				return DeviceImageRegistry{Devices: devices, Images: images}, nil
 			}
 
 			err = Cleanup(t.Context(), root)
@@ -247,8 +262,14 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 			if !tc.wantErr && err != nil {
 				t.Fatalf("Cleanup() = %v, want nil", err)
 			}
+			detached := len(detachTargets) > 0
 			if detached != tc.wantDetach {
-				t.Fatalf("detached = %t, want %t", detached, tc.wantDetach)
+				t.Fatalf("detached = %t (targets=%v), want %t", detached, detachTargets, tc.wantDetach)
+			}
+			for _, target := range detachTargets {
+				if target == nestedMountPoint || target == "/dev/disk21s1" {
+					t.Fatalf("nested mount beneath foreign/failed mount was detached: %v", detachTargets)
+				}
 			}
 			_, statErr := os.Lstat(imagePath)
 			if tc.wantRemoved && !errors.Is(statErr, os.ErrNotExist) {

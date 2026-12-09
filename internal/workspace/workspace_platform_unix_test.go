@@ -2231,7 +2231,7 @@ func newHookDaemonFixture(t *testing.T) *hookDaemonFixture {
 	tmpPath := pidPath + ".tmp"
 	f := &hookDaemonFixture{
 		pidPath: pidPath,
-		command: "mkfifo " + shellQuote(hold) + " && { cat 0<>" + shellQuote(hold) + " & echo $! > " + shellQuote(tmpPath) + " && mv " + shellQuote(tmpPath) + " " + shellQuote(pidPath) + "; }",
+		command: "mkfifo " + shellQuote(hold) + " && { cat 0<>" + shellQuote(hold) + " >/dev/null 2>&1 & echo $! > " + shellQuote(tmpPath) + " && mv " + shellQuote(tmpPath) + " " + shellQuote(pidPath) + "; }",
 	}
 	t.Cleanup(func() {
 		data, err := os.ReadFile(f.pidPath)
