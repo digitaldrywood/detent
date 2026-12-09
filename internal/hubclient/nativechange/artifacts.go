@@ -41,6 +41,7 @@ type nativeArtifacts struct {
 	diffSequence  int
 	diffBytes     int64
 	diffObjects   []artifact.Object
+	diffCapture   *artifact.Capture
 	reservation   artifact.Reservation
 	log           artifact.Upload
 	diff          artifact.Upload
@@ -174,7 +175,19 @@ func writeLogSegmentOffset(spoolDir string, offset logSegmentOffset) error {
 	if err != nil {
 		return err
 	}
-	return writeArtifactFile(filepath.Join(spoolDir, "log-offset"), raw)
+	tmp, err := os.CreateTemp(spoolDir, "log-offset-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	_, writeErr := tmp.Write(raw)
+	if err := errors.Join(writeErr, tmp.Sync(), tmp.Close()); err != nil {
+		return errors.Join(err, os.Remove(tmpPath))
+	}
+	if err := os.Rename(tmpPath, filepath.Join(spoolDir, "log-offset")); err != nil {
+		return errors.Join(err, os.Remove(tmpPath))
+	}
+	return nil
 }
 
 func localFrozenPrefixMatches(spoolDir string, base logSegmentOffset, objects int, totalBytes int64) (bool, error) {
@@ -440,12 +453,10 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 					a.logBaseBytes = ref.Bytes
 					if !finalized && spoolDir != "" {
 						wantOffset := logSegmentOffset{Sequence: ref.Objects, Bytes: ref.Bytes}
-						if !hasSegOffset {
+						if !hasSegOffset || segOffset != wantOffset {
 							if err := writeLogSegmentOffset(spoolDir, wantOffset); err != nil {
 								return err
 							}
-						} else if segOffset != wantOffset {
-							return fmt.Errorf("reconcile log artifact %s: local log offset (%d, %d) != receipt (%d, %d): %w", u.ArtifactID, segOffset.Sequence, segOffset.Bytes, wantOffset.Sequence, wantOffset.Bytes, artifact.ErrConflict)
 						}
 					}
 					if a.log.State != "complete" {
@@ -482,12 +493,29 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 			if u.ManifestRevision > ref.Revision {
 				return fmt.Errorf("reconcile diff artifact %s: unacknowledged revision %d (receipt revision %d): %w", u.ArtifactID, u.ManifestRevision, ref.Revision, artifact.ErrConflict)
 			}
-			if ref.State == "complete" && (u.State == "complete" || u.State == "") {
+			var diffCapture *artifact.Capture
+			if ref.State == "complete" || u.State == "complete" {
+				if ref.State != "complete" || (u.State != "complete" && u.State != "") {
+					return fmt.Errorf("reconcile diff artifact %s: upload state %q != receipt state %q: %w", u.ArtifactID, u.State, ref.State, artifact.ErrConflict)
+				}
+				manifest, err := readArtifactManifest(ctx, native, ref)
+				if err != nil {
+					return err
+				}
+				if manifest.State != "complete" || manifest.Capture == nil {
+					return fmt.Errorf("verify diff artifact %s capture: %w", u.ArtifactID, artifact.ErrIntegrity)
+				}
+				if a.base != "" && manifest.Capture.Base != a.base || a.head != "" && manifest.Capture.Head != a.head {
+					return fmt.Errorf("verify diff artifact %s capture (%s..%s != %s..%s): %w", u.ArtifactID, manifest.Capture.Base, manifest.Capture.Head, a.base, a.head, artifact.ErrIntegrity)
+				}
 				u.State = "complete"
+				capture := *manifest.Capture
+				diffCapture = &capture
 			}
 			a.diff = u
 			a.diffSequence = ref.Objects
 			a.diffBytes = ref.Bytes
+			a.diffCapture = diffCapture
 			if u.State != "complete" && ref.Objects > 0 {
 				objects, err := a.client.Objects(ctx, u.ArtifactID)
 				if err != nil {
@@ -567,6 +595,8 @@ func (a *nativeArtifacts) reconcileSealedDiffLocked(ctx context.Context, native 
 	a.diffSequence = latest.Objects
 	a.diffBytes = latest.Bytes
 	a.diffObjects = manifest.Objects
+	capture := *manifest.Capture
+	a.diffCapture = &capture
 	return u, nil
 }
 
@@ -876,6 +906,20 @@ func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, d
 		a.directory = spoolDir
 	}
 	var bundle artifact.GitCapture
+	if a.diff.State == "complete" && a.diffCapture != nil {
+		checkBase := a.base
+		if checkBase == "" {
+			checkBase = diffBase
+		}
+		checkHead := a.head
+		if checkHead == "" {
+			checkHead = diffHead
+		}
+		if checkBase != "" && a.diffCapture.Base != checkBase || checkHead != "" && a.diffCapture.Head != checkHead {
+			a.incomplete = true
+			return fmt.Errorf("verify diff artifact %s capture (%s..%s != %s..%s): %w", a.diff.ArtifactID, a.diffCapture.Base, a.diffCapture.Head, checkBase, checkHead, artifact.ErrIntegrity)
+		}
+	}
 	if a.diff.State != "complete" {
 		if a.base == "" && diffBase != "" {
 			a.base = diffBase
