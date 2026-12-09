@@ -1204,6 +1204,32 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			defer stdout3.Close()
 			stderr3 := openServiceLogFixture(t, errPath)
 			defer stderr3.Close()
+			errTrimInterrupt := errors.New("interrupted before marker update")
+			interruptedTrimLog := serviceLog{
+				path:   errPath,
+				stream: stderr3,
+				onTrimAfterRename: func(name string) error {
+					if name == filepath.Base(rotatedLogPath(errPath, 1)) {
+						return errTrimInterrupt
+					}
+					return nil
+				},
+			}
+			if err := interruptedTrimLog.retain(logRotation{MaxSizeBytes: int64(loweredMaxSize), MaxBackups: maxBackups}); !errors.Is(err, errTrimInterrupt) {
+				t.Fatalf("interrupted lowered-budget trim error = %v, want %v", err, errTrimInterrupt)
+			}
+			if err := interruptedTrimLog.close(); err != nil {
+				t.Fatalf("close interruptedTrimLog: %v", err)
+			}
+			slot1MarkerPath := filepath.Join(filepath.Dir(errPath), serviceLogSlotMarkerName(filepath.Base(errPath), 1))
+			pendingMarkerRaw, err := os.ReadFile(slot1MarkerPath)
+			if err != nil {
+				t.Fatalf("read pending slot-1 marker: %v", err)
+			}
+			if fields := strings.Fields(string(pendingMarkerRaw)); len(fields) != 7 || fields[0] != "owned" {
+				t.Fatalf("pending slot-1 marker = %q, want 7-field transition marker", string(pendingMarkerRaw))
+			}
+
 			ctx3, cancel3 := context.WithCancel(t.Context())
 			_, done3 := startEnrolled(ctx3, stdout3, stderr3)
 			t.Cleanup(func() {
@@ -1214,6 +1240,13 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if err != nil || len(d1Restart) != loweredMaxSize || string(d1Restart) != "RESTART-TAIL-016" {
 				t.Fatalf("after restart trimmed err.1 = %q (len %d), %v; want len %d == RESTART-TAIL-016", string(d1Restart), len(d1Restart), err, loweredMaxSize)
 			}
+			finalMarkerRaw, err := os.ReadFile(slot1MarkerPath)
+			if err != nil {
+				t.Fatalf("read reconciled slot-1 marker: %v", err)
+			}
+			if fields := strings.Fields(string(finalMarkerRaw)); len(fields) != 4 || fields[0] != "owned" {
+				t.Fatalf("reconciled slot-1 marker = %q, want 4-field owned marker", string(finalMarkerRaw))
+			}
 			d2Restart, err := os.ReadFile(rotatedLogPath(errPath, 2))
 			if err != nil || len(d2Restart) != loweredMaxSize || string(d2Restart) != "MAINT-ERR-TAIL16" {
 				t.Fatalf("after restart trimmed err.2 = %q (len %d), %v; want len %d == MAINT-ERR-TAIL16", string(d2Restart), len(d2Restart), err, loweredMaxSize)
@@ -1223,6 +1256,27 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				t.Fatal(err)
 			}
 			assertServiceLogText(t, errPath, "after-restart-ok")
+			if _, err := stderr3.WriteString(strings.Repeat("l", 32) + "LOWER-ROTATE-016"); err != nil {
+				t.Fatal(err)
+			}
+			testenv.WaitUntil(t, ctx3, func() error {
+				b1, err := os.ReadFile(rotatedLogPath(errPath, 1))
+				if err != nil {
+					return err
+				}
+				if string(b1) != "LOWER-ROTATE-016" {
+					return fmt.Errorf("err.1 = %q, waiting for LOWER-ROTATE-016", string(b1))
+				}
+				active, err := os.ReadFile(errPath)
+				if err != nil {
+					return err
+				}
+				if len(active) != 0 {
+					return fmt.Errorf("active err log size = %d, waiting for truncate", len(active))
+				}
+				return nil
+			})
+			assertServiceLogText(t, rotatedLogPath(errPath, 2), "RESTART-TAIL-016")
 			cancel3()
 			if err := <-done3; !errors.Is(err, context.Canceled) {
 				t.Fatalf("third run exit = %v, want context.Canceled", err)
@@ -3345,6 +3399,145 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 		}
 		assertServiceLogText(t, errPath, "")
 		assertServiceLogText(t, backup1, "SECOND-OVER-0016")
+	})
+
+	t.Run("trim interrupted before marker update recovers on maintenance and restart", func(t *testing.T) {
+		t.Parallel()
+		for _, scenario := range []string{"after rename", "after rename with external replacement", "before rename"} {
+			t.Run(scenario, func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				configPath := filepath.Join(root, "global.yaml")
+				_, errPath := service.LogPaths(service.Config{ConfigPath: configPath})
+				stream := openServiceLogFixture(t, errPath)
+				defer stream.Close()
+
+				if _, err := stream.WriteString(strings.Repeat("a", 48) + "TRIM-FIRST-00016"); err != nil {
+					t.Fatal(err)
+				}
+				initialLog := serviceLog{path: errPath, stream: stream}
+				defer func() {
+					if err := initialLog.close(); err != nil {
+						t.Fatalf("close initialLog: %v", err)
+					}
+				}()
+				if err := initialLog.retain(logRotation{MaxSizeBytes: 32, MaxBackups: 2}); err != nil {
+					t.Fatalf("initial retain() error = %v", err)
+				}
+				backup1 := rotatedLogPath(errPath, 1)
+				backup2 := rotatedLogPath(errPath, 2)
+				assertServiceLogText(t, errPath, "")
+				assertServiceLogText(t, backup1, strings.Repeat("a", 16)+"TRIM-FIRST-00016")
+
+				errInterrupted := errors.New("simulated trim interruption")
+				interruptedLog := serviceLog{path: errPath, stream: stream}
+				defer func() {
+					if err := interruptedLog.close(); err != nil {
+						t.Fatalf("close interruptedLog: %v", err)
+					}
+				}()
+				if scenario == "before rename" {
+					interruptedLog.onTrimBeforeRename = func(name string) error {
+						if name == filepath.Base(backup1) {
+							return errInterrupted
+						}
+						return nil
+					}
+				} else {
+					interruptedLog.onTrimAfterRename = func(name string) error {
+						if name == filepath.Base(backup1) {
+							return errInterrupted
+						}
+						return nil
+					}
+				}
+				lowered := logRotation{MaxSizeBytes: 16, MaxBackups: 2}
+				if err := interruptedLog.retain(lowered); !errors.Is(err, errInterrupted) {
+					t.Fatalf("interrupted retain() error = %v, want %v", err, errInterrupted)
+				}
+
+				if scenario == "before rename" {
+					assertServiceLogText(t, backup1, strings.Repeat("a", 16)+"TRIM-FIRST-00016")
+				} else {
+					assertServiceLogText(t, backup1, "TRIM-FIRST-00016")
+				}
+
+				if scenario == "after rename with external replacement" {
+					movedAside := filepath.Join(t.TempDir(), "moved-aside.log")
+					if err := os.Rename(backup1, movedAside); err != nil {
+						t.Fatal(err)
+					}
+					foreignBody := "foreign-replacement-during-interrupted-trim"
+					if err := os.WriteFile(backup1, []byte(foreignBody), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					foreignInfo, err := os.Lstat(backup1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := stream.WriteString(strings.Repeat("b", 32) + "NEXT-ACTIVE-0016"); err != nil {
+						t.Fatal(err)
+					}
+					recoveredLog := serviceLog{path: errPath, stream: stream}
+					defer func() {
+						if err := recoveredLog.close(); err != nil {
+							t.Fatalf("close recoveredLog: %v", err)
+						}
+					}()
+					if err := recoveredLog.retain(lowered); err != nil {
+						t.Fatalf("recovered retain() error = %v", err)
+					}
+					assertServiceLogText(t, backup1, foreignBody)
+					gotInfo, err := os.Lstat(backup1)
+					if err != nil || !os.SameFile(gotInfo, foreignInfo) {
+						t.Fatalf("foreign replacement identity changed: %v", err)
+					}
+					assertServiceLogText(t, errPath, strings.Repeat("b", 32)+"NEXT-ACTIVE-0016")
+					return
+				}
+
+				if err := initialLog.close(); err != nil {
+					t.Fatalf("close initialLog before restart: %v", err)
+				}
+				if err := interruptedLog.close(); err != nil {
+					t.Fatalf("close interruptedLog before restart: %v", err)
+				}
+				if err := stream.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				restartedStream := openServiceLogFixture(t, errPath)
+				defer restartedStream.Close()
+				restartedLog := serviceLog{path: errPath, stream: restartedStream}
+				defer func() {
+					if err := restartedLog.close(); err != nil {
+						t.Fatalf("close restartedLog: %v", err)
+					}
+				}()
+
+				if err := restartedLog.retain(lowered); err != nil {
+					t.Fatalf("post-restart retain() error = %v", err)
+				}
+				assertServiceLogText(t, backup1, "TRIM-FIRST-00016")
+				markerRaw, err := os.ReadFile(filepath.Join(filepath.Dir(errPath), serviceLogSlotMarkerName(filepath.Base(errPath), 1)))
+				if err != nil {
+					t.Fatalf("read finalized slot-1 marker: %v", err)
+				}
+				if fields := strings.Fields(string(markerRaw)); len(fields) != 4 || fields[0] != "owned" {
+					t.Fatalf("finalized slot-1 marker = %q, want 4-field owned marker", string(markerRaw))
+				}
+
+				if _, err := restartedStream.WriteString(strings.Repeat("b", 32) + "AFTER-RECOVER-16"); err != nil {
+					t.Fatal(err)
+				}
+				if err := restartedLog.retain(lowered); err != nil {
+					t.Fatalf("post-recovery rotation retain() error = %v", err)
+				}
+				assertServiceLogText(t, errPath, "")
+				assertServiceLogText(t, backup1, "AFTER-RECOVER-16")
+				assertServiceLogText(t, backup2, "TRIM-FIRST-00016")
+			})
+		}
 	})
 }
 
