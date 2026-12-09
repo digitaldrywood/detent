@@ -474,3 +474,55 @@ func TestWaitForChangesCommitBetweenInitialCheckAndRegister(t *testing.T) {
 		t.Fatalf("commit between initial check and register = %+v, want seq %d state In Progress", got, wantSeq)
 	}
 }
+
+func TestWaitForChangesReporterReplayFailsClosedOnMissingOrReassignedItem(t *testing.T) {
+	t.Parallel()
+	svc, wp, repo, scope, ctx := newFakeWaitEnv(t)
+
+	scope.Credential.HostedRole = "reporter"
+	owner := scope.Actor().PrincipalID
+	item := repo.items["wi_selected"]
+	item.ActorPrincipalID = &owner
+	repo.items["wi_selected"] = item
+	ctx = context.WithValue(ctx, hubscope.NativeOperatorScopeKey{}, func(context.Context) (hubscope.NativeScope, error) {
+		return scope, nil
+	})
+
+	zero := 0
+	initial := runWaitCall(t, svc, ctx, operatortool.WaitForChangesArguments{
+		ProjectID:      string(scope.Project),
+		WorkItemIDs:    []string{"wi_selected"},
+		TimeoutSeconds: &zero,
+	}, WaitHooks{WorkPage: wp})
+
+	other := "user_other"
+	item.ActorPrincipalID = &other
+	repo.items["wi_selected"] = item
+	repo.appendDelta(viewstore.BoardDelta{
+		WorkItemID:     "wi_selected",
+		Topic:          "work_item",
+		EntityID:       "wi_selected",
+		EntityRevision: new(int64(2)),
+		Kind:           "upsert",
+		Status:         "Done",
+		RelatedID:      "wi_selected",
+	})
+	delete(repo.items, "wi_selected")
+	lastSeq := repo.appendDelta(viewstore.BoardDelta{
+		WorkItemID: "wi_selected",
+		Topic:      "work_item",
+		EntityID:   "wi_selected",
+		Kind:       "delete",
+		RelatedID:  "wi_selected",
+	})
+
+	replayed := runWaitCall(t, svc, ctx, operatortool.WaitForChangesArguments{
+		ProjectID:      string(scope.Project),
+		WorkItemIDs:    []string{"wi_selected"},
+		Cursor:         initial.Cursor,
+		TimeoutSeconds: &zero,
+	}, WaitHooks{WorkPage: wp})
+	if len(replayed.Changes) != 0 || replayed.Sequence != lastSeq {
+		t.Fatalf("reporter replay leaked unowned/missing item deltas: %+v (want empty changes at seq %d)", replayed, lastSeq)
+	}
+}

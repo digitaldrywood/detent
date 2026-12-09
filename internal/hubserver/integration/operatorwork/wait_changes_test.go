@@ -64,19 +64,21 @@ func decodeWaitMCPResult(t *testing.T, reply hubfixture.MCPReply) operatortool.W
 	return out
 }
 
-func seedWaitOperatorWithRole(t *testing.T, h *hubfixture.Hosted, rawToken, role string) string {
+func seedWaitOperatorUser(t *testing.T, h *hubfixture.Hosted, name, email, rawToken, role string) (string, string) {
 	t.Helper()
-	user := h.User(t, "waiter", role, "waiter@example.test", "read", "")
+	user := h.User(t, name, role, email, "read", "")
 	now := h.Now().UTC().Add(-time.Minute)
+	var principalID string
 	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
 		member, err := w.AccessMember(t.Context(), user.Identity.Subject)
 		if err != nil {
 			return err
 		}
+		principalID = member.PrincipalID
 		return w.CreateAccessCredential(t.Context(), accessstore.Credential{
 			OrganizationID: h.Primary,
 			ID:             "key_" + rawToken,
-			Name:           "Example waiter key",
+			Name:           "Example " + name + " key",
 			Hash:           apikey.HashToken(rawToken),
 			Scope:          "operator",
 			KeyScope:       "read",
@@ -90,7 +92,13 @@ func seedWaitOperatorWithRole(t *testing.T, h *hubfixture.Hosted, rawToken, role
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return rawToken
+	return rawToken, principalID
+}
+
+func seedWaitOperatorWithRole(t *testing.T, h *hubfixture.Hosted, rawToken, role string) string {
+	t.Helper()
+	token, _ := seedWaitOperatorUser(t, h, "waiter", "waiter@example.test", rawToken, role)
+	return token
 }
 
 func seedWaitOperator(t *testing.T, h *hubfixture.Hosted, rawToken string) string {
@@ -98,10 +106,14 @@ func seedWaitOperator(t *testing.T, h *hubfixture.Hosted, rawToken string) strin
 	return seedWaitOperatorWithRole(t, h, rawToken, "member")
 }
 
-func seedWaitWorkItem(t *testing.T, h *hubfixture.Hosted, id tracker.NativeWorkItemID, number int64) {
+func seedWaitWorkItemWithActor(t *testing.T, h *hubfixture.Hosted, id tracker.NativeWorkItemID, number int64, actorPrincipalID string) {
 	t.Helper()
 	now := h.Now().UTC()
 	state := "Todo"
+	var actorPtr *string
+	if actorPrincipalID != "" {
+		actorPtr = &actorPrincipalID
+	}
 	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
 		created, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{
 			OrganizationID:    h.Primary,
@@ -111,6 +123,7 @@ func seedWaitWorkItem(t *testing.T, h *hubfixture.Hosted, id tracker.NativeWorkI
 			Revision:          1,
 			Title:             "Example " + string(id),
 			WorkflowStateName: &state,
+			ActorPrincipalID:  actorPtr,
 			CreatedAt:         now,
 			UpdatedAt:         now,
 			LastActivityAt:    now,
@@ -128,6 +141,7 @@ func seedWaitWorkItem(t *testing.T, h *hubfixture.Hosted, id tracker.NativeWorkI
 			},
 			Title: created.Title,
 			State: state,
+			Actor: tracker.Actor{PrincipalID: actorPrincipalID},
 		})
 		if err != nil {
 			return err
@@ -146,6 +160,45 @@ func seedWaitWorkItem(t *testing.T, h *hubfixture.Hosted, id tracker.NativeWorkI
 		return err
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func seedWaitWorkItem(t *testing.T, h *hubfixture.Hosted, id tracker.NativeWorkItemID, number int64) {
+	t.Helper()
+	seedWaitWorkItemWithActor(t, h, id, number, "")
+}
+
+func waitBoardProjectionClean(t *testing.T, h *hubfixture.Hosted) {
+	t.Helper()
+	testenv.WaitUntil(t, t.Context(), func() error {
+		var dirty int
+		if err := h.Admin.QueryRowContext(t.Context(), `SELECT count(*) FROM native_board_dirty WHERE organization_id = $1 AND project_id = $2`, h.Primary, h.Project).Scan(&dirty); err != nil {
+			return err
+		}
+		if dirty != 0 {
+			return fmt.Errorf("native_board_dirty still has %d rows", dirty)
+		}
+		return nil
+	})
+}
+
+func requireWorkItemStateChange(t *testing.T, changes []operatortool.WorkItemChange, selected []string, wantID, wantState string) {
+	t.Helper()
+	allowed := make(map[string]struct{}, len(selected))
+	for _, id := range selected {
+		allowed[id] = struct{}{}
+	}
+	found := false
+	for _, ch := range changes {
+		if _, ok := allowed[ch.WorkItemID]; !ok {
+			t.Fatalf("unselected work item %q leaked into changes: %+v", ch.WorkItemID, changes)
+		}
+		if ch.WorkItemID == wantID && ch.Topic == "work_item" && ch.State == wantState {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("changes = %+v, want work_item transition for %q to state %q", changes, wantID, wantState)
 	}
 }
 
@@ -213,6 +266,7 @@ func TestWaitForChangesSelectionAndRegistrationRace(t *testing.T) {
 	seedWaitWorkItem(t, h, "wi_one", 1)
 	seedWaitWorkItem(t, h, "wi_two", 2)
 	seedWaitWorkItem(t, h, "wi_three", 3)
+	waitBoardProjectionClean(t, h)
 	token := seedWaitOperator(t, h, "wait_sel_tok")
 	mcp := hubfixture.MCP(t, h.Handler(), hubfixture.MCPPath(h.Primary), token)
 
@@ -274,14 +328,7 @@ func TestWaitForChangesSelectionAndRegistrationRace(t *testing.T) {
 	if len(changed.Changes) == 0 || changed.Cursor == "" || changed.Sequence <= initial.Sequence {
 		t.Fatalf("unexpected change result: %+v", changed)
 	}
-	for _, ch := range changed.Changes {
-		if ch.WorkItemID == "wi_three" {
-			t.Fatalf("unselected work item wi_three leaked into changes: %+v", changed.Changes)
-		}
-	}
-	if changed.Changes[0].WorkItemID != "wi_two" || changed.Changes[0].State != "Done" {
-		t.Fatalf("unexpected first change: %+v", changed.Changes[0])
-	}
+	requireWorkItemStateChange(t, changed.Changes, []string{"wi_one", "wi_two"}, "wi_two", "Done")
 
 	// 2. work_item change_sequence bootstrap + two successive moves of wi_one (Todo -> Done -> Todo) before reconnect.
 	beforeMovesRaw := hubfixture.MCPData(t, mcp("tools/call", operatortool.WorkItem, map[string]any{
@@ -342,9 +389,10 @@ func TestWaitForChangesSelectionAndRegistrationRace(t *testing.T) {
 		Cursor:         maxInitial.Cursor,
 		TimeoutSeconds: &zero,
 	}))
-	if maxResumed.ResyncRequired || len(maxResumed.Changes) == 0 || maxResumed.Changes[0].WorkItemID != maxIDs[31] || maxResumed.Changes[0].State != "Done" {
+	if maxResumed.ResyncRequired || len(maxResumed.Changes) == 0 {
 		t.Fatalf("max-selection cursor round-trip failed: %+v", maxResumed)
 	}
+	requireWorkItemStateChange(t, maxResumed.Changes, maxIDs, maxIDs[31], "Done")
 }
 
 func TestWaitForChangesIdleTimeoutCancellationAndReconnect(t *testing.T) {
@@ -366,6 +414,7 @@ func TestWaitForChangesIdleTimeoutCancellationAndReconnect(t *testing.T) {
 	})
 	seedWaitWorkItem(t, h, "wi_alpha", 1)
 	seedWaitWorkItem(t, h, "wi_beta", 2)
+	waitBoardProjectionClean(t, h)
 	token := seedWaitOperator(t, h, "wait_idle_tok")
 	waitSec := 5
 
@@ -421,9 +470,10 @@ func TestWaitForChangesIdleTimeoutCancellationAndReconnect(t *testing.T) {
 		Cursor:         idle.Cursor,
 		TimeoutSeconds: &waitSec,
 	}))
-	if len(resumed.Changes) == 0 || resumed.Changes[0].WorkItemID != "wi_alpha" || resumed.Changes[0].State != "Done" {
+	if len(resumed.Changes) == 0 {
 		t.Fatalf("reconnect missed change: %+v", resumed)
 	}
+	requireWorkItemStateChange(t, resumed.Changes, []string{"wi_alpha", "wi_beta"}, "wi_alpha", "Done")
 }
 
 func TestWaitForChangesExpiryGapPermissionsAndRevocation(t *testing.T) {
@@ -526,9 +576,101 @@ func TestWaitForChangesExpiryGapPermissionsAndRevocation(t *testing.T) {
 		Cursor:         roleChanged.Cursor,
 		TimeoutSeconds: &zero,
 	}))
-	if afterRoleChange.ResyncRequired || len(afterRoleChange.Changes) == 0 || afterRoleChange.Changes[0].WorkItemID != "wi_item" || afterRoleChange.Changes[0].State != "Done" {
+	if afterRoleChange.ResyncRequired || len(afterRoleChange.Changes) == 0 {
 		t.Fatalf("resuming after role change failed: %+v", afterRoleChange)
 	}
+	requireWorkItemStateChange(t, afterRoleChange.Changes, []string{"wi_item"}, "wi_item", "Done")
+
+	// 3c. Reporter item-access loss during replay filters out unowned/reassigned/deleted items without leaking them.
+	repToken, repSubject := seedWaitOperatorUser(t, h, "wait-reporter", "wait-reporter@example.test", "wait_rep_tok", "reporter")
+	seedWaitWorkItemWithActor(t, h, "wi_rep_keep", 10, repSubject)
+	seedWaitWorkItemWithActor(t, h, "wi_rep_lost", 11, repSubject)
+	seedWaitWorkItemWithActor(t, h, "wi_rep_other", 12, "user_other_owner")
+	waitBoardProjectionClean(t, h)
+	repMCP := hubfixture.MCP(t, h.Handler(), hubfixture.MCPPath(h.Primary), repToken)
+
+	hubfixture.MCPData(t, repMCP("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+		ProjectID:      string(h.Project),
+		WorkItemIDs:    []string{"wi_rep_other"},
+		TimeoutSeconds: &zero,
+	}), true)
+
+	repInitial := decodeWaitMCPResult(t, repMCP("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+		ProjectID:      string(h.Project),
+		WorkItemIDs:    []string{"wi_rep_keep", "wi_rep_lost"},
+		TimeoutSeconds: &zero,
+	}))
+	if repInitial.Cursor == "" || repInitial.ResyncRequired || len(repInitial.Changes) != 0 {
+		t.Fatalf("unexpected reporter initial result: %+v", repInitial)
+	}
+
+	if _, err := h.Admin.ExecContext(t.Context(), `UPDATE issues SET actor_principal_id = 'user_other_owner' WHERE organization_id = $1 AND project_id = $2 AND native_id = 'wi_rep_lost'`, h.Primary, h.Project); err != nil {
+		t.Fatal(err)
+	}
+	updateWaitWorkItemState(t, h, "wi_rep_lost", "Done")
+	updateWaitWorkItemState(t, h, "wi_rep_keep", "Done")
+	repAfterLoss := decodeWaitMCPResult(t, repMCP("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+		ProjectID:      string(h.Project),
+		WorkItemIDs:    []string{"wi_rep_keep", "wi_rep_lost"},
+		Cursor:         repInitial.Cursor,
+		TimeoutSeconds: &zero,
+	}))
+	if repAfterLoss.ResyncRequired || len(repAfterLoss.Changes) == 0 {
+		t.Fatalf("unexpected reporter replay after item-access loss: %+v", repAfterLoss)
+	}
+	requireWorkItemStateChange(t, repAfterLoss.Changes, []string{"wi_rep_keep"}, "wi_rep_keep", "Done")
+
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.DeleteWorkItem(t.Context(), h.Project, "wi_rep_lost")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	repAfterDelete := decodeWaitMCPResult(t, repMCP("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+		ProjectID:      string(h.Project),
+		WorkItemIDs:    []string{"wi_rep_keep", "wi_rep_lost"},
+		Cursor:         repAfterLoss.Cursor,
+		TimeoutSeconds: &zero,
+	}))
+	if !repAfterDelete.ResyncRequired || repAfterDelete.ResyncReason != "permissions_changed" || len(repAfterDelete.Changes) != 0 || repAfterDelete.Sequence <= repAfterLoss.Sequence {
+		t.Fatalf("deleted unowned item leaked or did not force resync: %+v (prev seq=%d)", repAfterDelete, repAfterLoss.Sequence)
+	}
+
+	// 3d. Downgrading a member to reporter requires resync and never leaks unowned item updates even if the fresh cursor is reused.
+	if _, err := h.Admin.ExecContext(t.Context(), `UPDATE hosted_members SET role = 'reporter' WHERE organization_id = $1 AND email = 'waiter@example.test'`, h.Primary); err != nil {
+		t.Fatal(err)
+	}
+	downgraded := decodeWaitMCPResult(t, mcp("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+		ProjectID:      string(h.Project),
+		WorkItemIDs:    []string{"wi_item"},
+		Cursor:         afterRoleChange.Cursor,
+		TimeoutSeconds: &zero,
+	}))
+	if !downgraded.ResyncRequired || downgraded.ResyncReason != "permissions_changed" || len(downgraded.Changes) != 0 || downgraded.Cursor == "" {
+		t.Fatalf("unexpected member->reporter downgrade result: %+v", downgraded)
+	}
+	updateWaitWorkItemState(t, h, "wi_item", "Todo")
+	afterDowngrade := decodeWaitMCPResult(t, mcp("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+		ProjectID:      string(h.Project),
+		WorkItemIDs:    []string{"wi_item"},
+		Cursor:         downgraded.Cursor,
+		TimeoutSeconds: &zero,
+	}))
+	if afterDowngrade.ResyncRequired || len(afterDowngrade.Changes) != 0 || afterDowngrade.Sequence <= downgraded.Sequence {
+		t.Fatalf("downgraded reporter leaked unowned item change: %+v (prev seq=%d)", afterDowngrade, downgraded.Sequence)
+	}
+	if _, err := h.Admin.ExecContext(t.Context(), `UPDATE hosted_members SET role = 'member' WHERE organization_id = $1 AND email = 'waiter@example.test'`, h.Primary); err != nil {
+		t.Fatal(err)
+	}
+	restored := decodeWaitMCPResult(t, mcp("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+		ProjectID:      string(h.Project),
+		WorkItemIDs:    []string{"wi_item"},
+		Cursor:         afterDowngrade.Cursor,
+		TimeoutSeconds: &zero,
+	}))
+	if !restored.ResyncRequired || restored.ResyncReason != "permissions_changed" || restored.Cursor == "" {
+		t.Fatalf("unexpected reporter->member restore result: %+v", restored)
+	}
+	afterRoleChange = restored
 
 	// 4. Nonexistent work item is rejected cleanly.
 	notFoundReply := mcp("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
@@ -599,6 +741,7 @@ func TestWaitForChangesManyIdleWaitersShareReadsAndHoldNoDBConnections(t *testin
 		})
 	})
 	seedWaitWorkItem(t, h, "wi_shared", 1)
+	waitBoardProjectionClean(t, h)
 	token := seedWaitOperator(t, h, "wait_many_idle_tok")
 
 	waitSec := operatortool.DefaultWaitSeconds

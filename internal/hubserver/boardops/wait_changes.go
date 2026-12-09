@@ -391,10 +391,7 @@ func (s *Service) checkWaitForChanges(
 							cached = true
 						}
 					}
-					if cached && !scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(itemRow.ActorPrincipalID)}) {
-						continue
-					}
-					if !cached && row.Kind != "delete" {
+					if !cached || !scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(itemRow.ActorPrincipalID)}) {
 						continue
 					}
 				}
