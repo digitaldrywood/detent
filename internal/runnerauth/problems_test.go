@@ -88,6 +88,8 @@ func TestProblemDetails(t *testing.T) {
 		{"JSON", `{"access_token":"private-token", "error":"not signed in"}`, "private-token"},
 		{"header", "Authorization: Bearer private-token\nnot signed in", "private-token"},
 		{"argument", "codex --api-key private-key login status", "private-key"},
+		{"single-quoted argument", "cli --password 'first second'\nError: MODULE_NOT_FOUND", "second"},
+		{"double-quoted argument", `cli --token "alpha beta"` + "\nError: MODULE_NOT_FOUND", "beta"},
 		{"URL", "https://user:private-password@example.test failed", "private-password"},
 		{"long field name", "ARTIFACTORY_DEPLOYMENT_ACCESS_TOKEN='short-value'\nError: MODULE_NOT_FOUND", "short-value"},
 		{"bounded", strings.Repeat("error ", 600), ""},

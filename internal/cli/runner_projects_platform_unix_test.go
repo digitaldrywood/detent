@@ -318,8 +318,7 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 					if err := os.WriteFile(filepath.Join(target, "WORKFLOW.md"), []byte(workflow), 0600); err != nil {
 						return err
 					}
-					tracePath := filepath.Join(root, "setup-trace")
-					script := "printf 'setup\\n' >> " + tracePath + "\n"
+					script := "printf 'setup\\n' >> trace\n"
 					if test.setupFailure {
 						script = "echo 'MODULE_NOT_FOUND: missing helper' >&2\necho 'API_KEY=secret-cli-value' >&2\nexit 7\n"
 					}
@@ -460,9 +459,8 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 				t.Fatal("new project was not assigned to scheduler")
 			}
 			later := filepath.Join(workspaceRoot, "prj_later")
-			tracePath := filepath.Join(root, "setup-trace")
 			if test.setupFailure {
-				if err := os.WriteFile(filepath.Join(later, "setup.sh"), []byte("printf 'setup\\n' >> "+tracePath+"\n"), 0600); err != nil {
+				if err := os.WriteFile(filepath.Join(later, "setup.sh"), []byte("printf 'setup\\n' >> trace\n"), 0600); err != nil {
 					t.Fatal(err)
 				}
 				runDoctorWorkflowSourceGit(t, later, "add", "setup.sh")
@@ -481,7 +479,7 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 			if cloneCalls != wantClones || p.checks["prj_later"].Setup != "passed" || p.checks["prj_later"].CheckoutMessage != "" || applied.Client.NativeProjects["prj_later"] != "prj_later" {
 				t.Fatalf("resume: clones %d, checks %+v, configuration %+v", cloneCalls, p.checks, applied.Client.NativeProjects)
 			}
-			trace, err := os.ReadFile(tracePath)
+			trace, err := os.ReadFile(filepath.Join(later, "trace"))
 			if err != nil || strings.Count(string(trace), "\n") != 1 {
 				t.Fatalf("hook did not run exactly once: %q %v", trace, err)
 			}
