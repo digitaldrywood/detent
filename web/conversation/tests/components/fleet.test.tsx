@@ -82,7 +82,8 @@ describe("runner rows", () => {
     ["below threshold", 79.9, 30_000, null],
     ["weekly", 40, 30_000, null],
     ["zero", 0, 30_000, null],
-    ["stale", 85, 120_000, "Stale"],
+    ["between hourly polls", 85, 55 * 60 * 1000, "At risk"],
+    ["stale", 85, 2 * 60 * 60 * 1000, "Stale"],
     ["future", 85, -1_000, "Stale"],
     ["unknown", undefined, undefined, "Unknown"],
   ])("shows subscription usage only in details: %s", (_name, percent, age, status) => {

@@ -96,6 +96,7 @@ type Scheduler struct {
 	lastIsolationAt       time.Time
 	lastIsolation         isolationpolicy.Report
 	providerReports       func() ([]providercapacity.Report, error)
+	providerReportErr     map[tracker.ProjectID]error
 	claimPolicies         map[string]claimPolicy
 	nativeProjects        map[string]*NativeConnector
 	nativeClaims          map[string]nativeClaim
