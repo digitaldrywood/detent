@@ -300,21 +300,21 @@ type LocalGitOptions struct {
 type LocalGit struct {
 	cleanupInventory *cleanupInventoryScanner
 
-	commits                  commitPolicy
-	uses                     *workspaceUses
-	root                     string
-	sourceRoot               string
-	autoBranch               bool
-	hooks                    Hooks
-	logger                   *slog.Logger
-	createMu                 *sync.Mutex
-	removeOwnedPath          func(string, string) error
-	scanWorkspacePaths       workspaceProcessScanner
-	retentionCursorMu        sync.Mutex
-	attemptCheckoutCursor    string
-	attemptExecCursor        string
-	completedRetentionCursor string
-	retentionCooldowns       map[string]retentionFailureCooldown
+	commits                 commitPolicy
+	uses                    *workspaceUses
+	root                    string
+	sourceRoot              string
+	autoBranch              bool
+	hooks                   Hooks
+	logger                  *slog.Logger
+	createMu                *sync.Mutex
+	removeOwnedPath         func(string, string) error
+	scanWorkspacePaths      workspaceProcessScanner
+	retentionCursorMu       sync.Mutex
+	attemptCheckoutCursor   string
+	attemptExecCursor       string
+	ownershipRegistryCursor string
+	retentionCooldowns      map[string]retentionFailureCooldown
 }
 
 type PathError = workpath.PathError
