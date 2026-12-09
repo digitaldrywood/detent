@@ -556,6 +556,11 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 		if u.ManifestRevision > ref.Revision && u.State != "uploading" {
 			return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d (receipt revision %d): %w", u.ArtifactID, u.ManifestRevision, ref.Revision, artifact.ErrConflict)
 		}
+		var (
+			verifiedObjects int
+			verifiedBytes   int64
+			haveObjects     bool
+		)
 		if !finalized || u.ManifestRevision > ref.Revision {
 			objects, err := a.client.Objects(ctx, u.ArtifactID)
 			if err != nil {
@@ -565,6 +570,7 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 			if err != nil {
 				return err
 			}
+			verifiedObjects, verifiedBytes, haveObjects = len(objects), totalBytes, true
 			if len(objects) < ref.Objects || (len(objects) == ref.Objects && totalBytes != ref.Bytes) {
 				return fmt.Errorf("reconcile log artifact %s: verified objects (%d, %d) != receipt (%d, %d): %w", u.ArtifactID, len(objects), totalBytes, ref.Objects, ref.Bytes, artifact.ErrConflict)
 			}
@@ -594,6 +600,7 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 				return err
 			}
 		}
+		prevID, prevSeq, prevUploaded, prevBase := a.log.ArtifactID, a.sequence, a.uploaded, a.logBaseBytes
 		a.log = u
 		a.logPendingSpool = false
 		if a.log.State == "" && (ref.State == "complete" || ref.State == "interrupted") {
@@ -604,6 +611,10 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 			if prefixMatch == localLogPrefixFull {
 				a.uploaded = ref.Bytes - segOffset.Bytes
 				a.logBaseBytes = segOffset.Bytes
+				if prevID == u.ArtifactID && !finalized && haveObjects && prevSeq > ref.Objects && verifiedObjects == prevSeq && verifiedBytes == prevBase+prevUploaded && segOffset.Bytes == prevBase && u.ManifestRevision > ref.Revision {
+					a.sequence = prevSeq
+					a.uploaded = prevUploaded
+				}
 				if segOffset.Sequence > 0 && a.log.State != "complete" {
 					a.incomplete = true
 				}
@@ -1234,11 +1245,11 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 			}
 		}
 		a.directory = spoolDir
-	} else if !reconciled && a.directory == "" && a.client != nil && (a.restored || reconnecting) && e.claim.source != nil && e.claim.source.NativeClient() != nil {
-		if err := a.reconcileWithHubLocked(ctx, e.claim.source.NativeClient(), e.data.AttemptID, ""); err != nil {
+	} else if !reconciled && a.client != nil && (a.restored || reconnecting) && e.claim.source != nil && e.claim.source.NativeClient() != nil {
+		if err := a.reconcileWithHubLocked(ctx, e.claim.source.NativeClient(), e.data.AttemptID, a.directory); err != nil {
 			return err
 		}
-		if a.log.State != "complete" {
+		if a.directory == "" && a.log.State != "complete" {
 			a.incomplete = true
 		}
 	}

@@ -1370,6 +1370,7 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 		interruptSecondPartSeal             bool
 		appendSecondPartAfterRestore        bool
 		interruptSecondPartSealAfterRestore bool
+		prepareCleanWorkspace               bool
 		finalizeDiffOnly                    bool
 		finalizeAll                         bool
 		clearReplacementService             bool
@@ -1401,6 +1402,24 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			name:                                "unsealed verified log part arriving after restore prevents settlement on PrepareFinish",
 			publishLogPart0:                     true,
 			finalizeDiffOnly:                    true,
+			interruptSecondPartSealAfterRestore: true,
+			wantErr:                             artifact.ErrConflict,
+			wantSettled:                         false,
+		},
+		{
+			name:                         "sealed unacknowledged log part arriving after PrepareArtifacts on clean workspace prevents settlement on PrepareFinish",
+			publishLogPart0:              true,
+			finalizeDiffOnly:             true,
+			prepareCleanWorkspace:        true,
+			appendSecondPartAfterRestore: true,
+			wantErr:                      artifact.ErrConflict,
+			wantSettled:                  false,
+		},
+		{
+			name:                                "unsealed verified log part arriving after PrepareArtifacts on clean workspace prevents settlement on PrepareFinish",
+			publishLogPart0:                     true,
+			finalizeDiffOnly:                    true,
+			prepareCleanWorkspace:               true,
 			interruptSecondPartSealAfterRestore: true,
 			wantErr:                             artifact.ErrConflict,
 			wantSettled:                         false,
@@ -1691,6 +1710,13 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			if restoreErr != nil {
 				t.Fatalf("RestoreCompletion failed: %v", restoreErr)
 			}
+			e2 := replacement.RunExecution(issue.ID).(*nativeExecution)
+			if tc.prepareCleanWorkspace {
+				dir2 := nativeChangeSourceRepo(t)
+				if err := e2.PrepareArtifacts(ctx, dir2); err != nil {
+					t.Fatalf("PrepareArtifacts on clean replacement workspace failed: %v", err)
+				}
+			}
 			if tc.appendSecondPartAfterRestore || tc.interruptSecondPartSealAfterRestore {
 				part1 := []byte(strings.Repeat("b", 64<<10))
 				if tc.interruptSecondPartSealAfterRestore {
@@ -1720,7 +1746,6 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 					assertDisplacedFromUnfiltered()
 				}
 			}
-			e2 := replacement.RunExecution(issue.ID).(*nativeExecution)
 
 			prepareErr := e2.PrepareFinish(ctx, "succeeded", "completed change", nil)
 			if tc.wantErr != nil {
