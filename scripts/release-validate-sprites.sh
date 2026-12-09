@@ -84,18 +84,24 @@ exec sudo --preserve-env=ORIG_PATH,DETENT_BRANCH,DETENT_SHA,DETENT_MODE unshare 
   exec setpriv --reuid=sprite --regid=sprite --init-groups env HOME=/home/sprite USER=sprite LOGNAME=sprite bash -s <<'\''INNER'\''
 set -euo pipefail
 umask 0022
-export PATH="/usr/lib/postgresql/17/bin:$ORIG_PATH"
+export PATH="/usr/local/go/bin:/usr/lib/postgresql/17/bin:$ORIG_PATH"
 export PLAYWRIGHT_BROWSERS_PATH=/home/sprite/.cache/ms-playwright
 export GOCACHE=/home/sprite/.cache/detent-validate/go-build
 export GOLANGCI_LINT_CACHE=/home/sprite/.cache/detent-validate/golangci-lint
 export DETENT_TOOLS_CACHE=/home/sprite/.cache/detent-validate/tools
 export XDG_CACHE_HOME=/home/sprite/.cache/detent-validate/xdg
-disk_pct=$(df --output=pcent / | tail -n 1 | tr -dc "0-9")
-if [ "${disk_pct:-0}" -gt 75 ]; then
-  rm -rf "$GOCACHE" "$GOLANGCI_LINT_CACHE" /home/sprite/detent/tmp/fanout.*
+gocache_mb=$(du -sm "$GOCACHE" 2>/dev/null | awk "{print \$1}" || echo 0)
+lintcache_mb=$(du -sm "$GOLANGCI_LINT_CACHE" 2>/dev/null | awk "{print \$1}" || echo 0)
+if [ "${gocache_mb:-0}" -gt 4096 ]; then
+  rm -rf "$GOCACHE"
 fi
+if [ "${lintcache_mb:-0}" -gt 2048 ]; then
+  rm -rf "$GOLANGCI_LINT_CACHE"
+fi
+rm -rf /home/sprite/detent/tmp/fanout.* 2>/dev/null || true
 mkdir -p -m 700 "$GOCACHE" "$GOLANGCI_LINT_CACHE" "$DETENT_TOOLS_CACHE" "$XDG_CACHE_HOME" /home/sprite/detent/tmp
 cd /home/sprite/detent
+git gc --auto --quiet || true
 git fetch origin "+refs/heads/$DETENT_BRANCH:refs/remotes/origin/$DETENT_BRANCH"
 out=$(mktemp -d /home/sprite/detent/tmp/fanout.XXXXXX)
 chmod 700 "$out"
@@ -134,8 +140,8 @@ case "$DETENT_MODE" in
     DETENT_HUBSERVER_SHARD=3/3 TEST_PARALLEL=12 bash scripts/check-release.sh 12 hubserver-shard
     ;;
   full-1)
-    env -u DETENT_API_TOKEN go test -p 1 -parallel 1 -timeout=15m ./internal/workspace
     DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 bash scripts/check-release.sh 4 full
+    env -u DETENT_API_TOKEN go test -p 1 -parallel 1 -timeout=15m ./internal/workspace
     ;;
   full-2)
     DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 bash scripts/check-release.sh 4 full
