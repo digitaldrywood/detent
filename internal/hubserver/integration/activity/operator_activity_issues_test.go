@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -519,21 +520,43 @@ func TestActivityObjectLimitUsesProjectedTiming(t *testing.T) {
 		}
 	}
 
+	livePhases := [][]tracker.NativePhase{
+		{{Name: "implement", StartedAt: now.Add(-2 * time.Minute)}},
+		{
+			{Name: "prepare", StartedAt: now.Add(-2 * time.Minute), FinishedAt: now.Add(-90 * time.Second)},
+			{Name: "implement", StartedAt: now.Add(-60 * time.Second)},
+		},
+	}
 	for i := range liveCount {
 		issue := f.issue(t, f.project, fmt.Sprintf("Live item %d", i))
 		startedAt := now.Add(-2 * time.Minute)
 		runtime := &tracker.NativeRuntimeObservation{
 			Phase:    "implement",
 			Identity: agentidentity.Configured("codex", "codex", "", "code", "a", "openai", "high", "", startedAt),
-			Phases:   []tracker.NativePhase{{Name: "implement", StartedAt: startedAt}},
+			Phases:   livePhases[i],
 		}
 		f.storeAttempt(t, issue, fmt.Sprintf("projected_live_%02d", i), "running", startedAt, now.Add(-time.Second), runtime, true)
 	}
 
+	var objectReads atomic.Int64
+	details := f.service.runDetailStore().(*memoryRunDetails)
+	details.mu.Lock()
+	prevRead := details.beforeRead
+	details.beforeRead = func(context.Context) error {
+		objectReads.Add(1)
+		return nil
+	}
+	details.mu.Unlock()
 	response := f.page(t, "owner", "/api/v2/organizations/"+string(f.organization)+"/activity?limit=100")
+	details.mu.Lock()
+	details.beforeRead = prevRead
+	details.mu.Unlock()
 	requireNativeStatus(t, response, http.StatusOK)
 	var report operatortool.ActivityReport
 	decodeHubResponse(t, response, &report)
+	if got := objectReads.Load(); got != 0 {
+		t.Fatalf("object reads for healthy org with %d live and %d finished projected attempts = %d, want 0", liveCount, finishedCount, got)
+	}
 
 	if report.Partial || report.IssuesPartial {
 		t.Fatalf("healthy org above ObjectLimit marked partial: partial=%t issues_partial=%t", report.Partial, report.IssuesPartial)
@@ -543,6 +566,36 @@ func TestActivityObjectLimitUsesProjectedTiming(t *testing.T) {
 	}
 	if len(report.Running) != liveCount || len(report.Finished) != finishedCount {
 		t.Fatalf("attempts running=%d finished=%d, want %d/%d", len(report.Running), len(report.Finished), liveCount, finishedCount)
+	}
+	wantLive := map[string]struct {
+		stageStarted time.Time
+		elapsed      float64
+		worked       float64
+	}{
+		"projected_live_00": {stageStarted: now.Add(-2 * time.Minute), elapsed: 120, worked: 120},
+		"projected_live_01": {stageStarted: now.Add(-60 * time.Second), elapsed: 60, worked: 90},
+	}
+	wantLiveByTitle := map[string]float64{
+		"Live item 0": 120,
+		"Live item 1": 90,
+	}
+	for _, attempt := range report.Running {
+		want, ok := wantLive[attempt.AttemptID]
+		if !ok {
+			t.Fatalf("unexpected running attempt: %+v", attempt)
+		}
+		if attempt.Partial || attempt.Stage != "code" || attempt.Phase != "implement" || attempt.StageStartedAt == nil || !attempt.StageStartedAt.Equal(want.stageStarted) || attempt.StageElapsedSeconds == nil || *attempt.StageElapsedSeconds != want.elapsed {
+			t.Fatalf("live attempt %s projected timing mismatch: %+v", attempt.AttemptID, attempt)
+		}
+	}
+	for _, issue := range report.RunningIssues {
+		wantWorked, ok := wantLiveByTitle[issue.Title]
+		if !ok {
+			t.Fatalf("unexpected running issue: %+v", issue)
+		}
+		if issue.Partial || !issue.WorkedRunning || issue.WorkedSeconds != wantWorked || len(issue.WorkedByRole) != 1 || issue.WorkedByRole[0].Role != "code" || issue.WorkedByRole[0].Seconds != wantWorked {
+			t.Fatalf("live issue %q projected work mismatch: %+v", issue.Title, issue)
+		}
 	}
 	for _, issue := range report.FinishedIssues {
 		if issue.Partial || issue.WorkedSeconds != 60 || len(issue.WorkedByRole) != 1 || issue.WorkedByRole[0].Role != "code" || issue.WorkedByRole[0].Seconds != 60 {
@@ -558,15 +611,22 @@ func TestActivityObjectLimitUsesProjectedTiming(t *testing.T) {
 			projectedFinishedCount++
 		}
 	}
-	if projectedFinishedCount != finishedCount+liveCount-activitystore.ObjectLimit {
-		t.Fatalf("projected finished attempts without fabricated StageStartedAt = %d, want %d", projectedFinishedCount, finishedCount+liveCount-activitystore.ObjectLimit)
+	if projectedFinishedCount != finishedCount {
+		t.Fatalf("projected finished attempts without fabricated StageStartedAt = %d, want %d", projectedFinishedCount, finishedCount)
 	}
 
-	t.Run("corrupt run detail marks partial without 500", func(t *testing.T) {
+	t.Run("unprojected live attempt falls back to object store and corrupt run detail marks partial without 500", func(t *testing.T) {
+		if _, err := f.admin.ExecContext(t.Context(), `UPDATE report_event_facts SET phase_timing_live='',phase_started_at=NULL WHERE organization_id=$1 AND event_id='event_projected_live_00'`, f.organization); err != nil {
+			t.Fatal(err)
+		}
+		var fallbackReads atomic.Int64
 		details := f.service.runDetailStore().(*memoryRunDetails)
 		details.mu.Lock()
 		prev := details.beforeRead
-		details.beforeRead = func(context.Context) error { return artifact.ErrIntegrity }
+		details.beforeRead = func(context.Context) error {
+			fallbackReads.Add(1)
+			return nil
+		}
 		details.mu.Unlock()
 		t.Cleanup(func() {
 			details.mu.Lock()
@@ -574,6 +634,20 @@ func TestActivityObjectLimitUsesProjectedTiming(t *testing.T) {
 			details.mu.Unlock()
 		})
 		resp := f.page(t, "owner", "/api/v2/organizations/"+string(f.organization)+"/activity?limit=100")
+		requireNativeStatus(t, resp, http.StatusOK)
+		var recovered operatortool.ActivityReport
+		decodeHubResponse(t, resp, &recovered)
+		if got := fallbackReads.Load(); got != 1 {
+			t.Fatalf("fallback object reads for 1 unprojected live attempt = %d, want 1", got)
+		}
+		if recovered.Partial || recovered.IssuesPartial {
+			t.Fatalf("unprojected live attempt fallback marked partial: partial=%t issues_partial=%t", recovered.Partial, recovered.IssuesPartial)
+		}
+
+		details.mu.Lock()
+		details.beforeRead = func(context.Context) error { return artifact.ErrIntegrity }
+		details.mu.Unlock()
+		resp = f.page(t, "owner", "/api/v2/organizations/"+string(f.organization)+"/activity?limit=100")
 		requireNativeStatus(t, resp, http.StatusOK)
 		var degraded operatortool.ActivityReport
 		decodeHubResponse(t, resp, &degraded)

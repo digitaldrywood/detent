@@ -1,6 +1,8 @@
 package progresscheck
 
 import (
+	"encoding/json"
+
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -11,14 +13,14 @@ const RetrievedEvidenceCapability = "progress_retrieved_evidence"
 type Publication struct {
 	tracker.Mutation
 	RoundInput
-	Checklist        *tracker.ExecutionChecklist `json:"checklist,omitempty"`
-	AttemptID        string                      `json:"attempt_id,omitempty"`
-	EvidenceRevision string                      `json:"evidence_revision,omitempty"`
-	ExpectedRevision tracker.Revision            `json:"expected_revision,string,omitempty"`
-	RequestID        string                      `json:"request_id"`
-	PolicyID         string                      `json:"policy_id"`
-	Instance         string                      `json:"instance"`
-	Decision         Decision                    `json:"decision"`
+	Checklist        json.RawMessage  `json:"checklist,omitempty"`
+	AttemptID        string           `json:"attempt_id,omitempty"`
+	EvidenceRevision string           `json:"evidence_revision,omitempty"`
+	ExpectedRevision tracker.Revision `json:"expected_revision,string,omitempty"`
+	RequestID        string           `json:"request_id"`
+	PolicyID         string           `json:"policy_id"`
+	Instance         string           `json:"instance"`
+	Decision         Decision         `json:"decision"`
 }
 
 type TerminalEvidence struct {

@@ -52,7 +52,7 @@ func SecretEnvironment(active int, versions ...int) func(string) string {
 	}
 }
 
-var Postgres = pgtest.NewTemplate(func(ctx context.Context, db *sql.DB) error {
+var Postgres = pgtest.NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
 	migrations, err := postgres.MigrationFiles()
 	if err != nil {
 		return err

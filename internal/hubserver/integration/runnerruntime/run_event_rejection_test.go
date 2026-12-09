@@ -230,13 +230,6 @@ func TestNativeRunEventRejectionsLogged(t *testing.T) {
 		{"runtime launch", "runtime_validation", "data.runtime.worker_launch", "", func(e *tracker.NativeRunEvent) {
 			e.Data.Runtime = &tracker.NativeRuntimeObservation{WorkerLaunch: &tracker.NativeWorkerLaunch{}}
 		}},
-		{"runtime launch policy", "execution_validation", "data.runtime.worker_launch.policy_id", "", func(e *tracker.NativeRunEvent) {
-			e.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", WorkerLaunch: &tracker.NativeWorkerLaunch{
-				PID: 1, ProcessStart: now, ExecutionVersion: "test", ExecutionCommit: strings.Repeat("a", 40),
-				ExecutionSHA256: strings.Repeat("b", 64), ControlVersion: "test", PolicyID: hubapi.NewID("policy"),
-				Protocol: 1, SelectedAt: now,
-			}}
-		}},
 		{"runtime pipeline", "runtime_validation", "data.runtime.pipeline", "", func(e *tracker.NativeRunEvent) {
 			e.Data.Runtime = &tracker.NativeRuntimeObservation{PipelineDropped: -1}
 		}},
@@ -426,5 +419,15 @@ func TestNativeRunEventRejectionsLogged(t *testing.T) {
 			assertRefusal(t, response, tracker.PublicationRejection{Category: "body_decode", Field: test.field}, "", "")
 		})
 	}
-
+	t.Run("runtime launch policy drift accepted", func(t *testing.T) {
+		event := start
+		event.Type, event.IdempotencyKey, event.Data.Sequence, event.Data.Outcome = "run.finished", "runtime-launch-policy-drift", 2, "succeeded"
+		event.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "completed", WorkerLaunch: &tracker.NativeWorkerLaunch{
+			PID: 1, ProcessStart: now, ExecutionVersion: "test", ExecutionCommit: strings.Repeat("a", 40),
+			ExecutionSHA256: strings.Repeat("b", 64), ControlVersion: "test", PolicyID: hubapi.NewID("policy"),
+			Protocol: 1, SelectedAt: now,
+		}}
+		response := f.Hub.Request(t, http.MethodPost, path, worker, event)
+		hubfixture.RequireStatus(t, response, http.StatusOK)
+	})
 }

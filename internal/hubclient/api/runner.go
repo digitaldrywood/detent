@@ -590,10 +590,7 @@ func (c *NativeClient) heartbeatMachine(ctx context.Context, machine Machine, ca
 	c.ApplyHeartbeatChanges(snapshot.Changes)
 	c.client.runner.ApplyRouting(snapshot)
 	if err := runnerauth.SaveRoutingCache(c.client.runner.path, snapshot); err != nil {
-		c.client.runner.RejectSettings(true)
 		slog.Default().Warn("runner routing cache not updated", "error", err)
-	} else {
-		c.client.runner.RejectSettings(false)
 	}
 	reported, err := snapshot.Routing.Availability.Capacity(time.Now(), capacity)
 	if err != nil {
@@ -651,6 +648,7 @@ func (r *RunnerState) ApplyRouting(snapshot runnerauth.RoutingSnapshot) {
 		r.configurations[tracker.ProjectID(snapshot.ProjectConfiguration.ProjectID)] = *snapshot.ProjectConfiguration
 	}
 	r.routing = &snapshot
+	r.settingsRejected = false
 }
 
 func (r *RunnerState) IsolationTier() string {

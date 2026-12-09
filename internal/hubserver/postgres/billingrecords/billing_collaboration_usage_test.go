@@ -21,6 +21,7 @@ import (
 )
 
 func TestCollaborationBytesAdjustsExistingTenantCounterAtomically(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second", "org_missing", "org_overflow", "org_negative"} {
@@ -145,6 +146,7 @@ func TestCollaborationBytesAdjustsExistingTenantCounterAtomically(t *testing.T) 
 }
 
 func TestNewOrganizationsOwnCollaborationCounters(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1})
 	for _, org := range []tracker.OrganizationID{"org_new_first", "org_new_second"} {

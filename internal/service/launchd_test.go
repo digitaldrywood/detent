@@ -30,6 +30,8 @@ func TestLaunchdPlistIncludesRuntimeSettings(t *testing.T) {
 		"<string>/Users/name &amp; operator/.config/detent-runner/logs/service.err.log</string>",
 		"<key>ThrottleInterval</key>",
 		"<integer>60</integer>",
+		"<key>LimitLoadToSessionType</key>",
+		"<string>Aqua</string>",
 		"<key>RunAtLoad</key>",
 		"<key>SuccessfulExit</key>",
 		"<string>/Users/name/bin:/usr/bin</string>",

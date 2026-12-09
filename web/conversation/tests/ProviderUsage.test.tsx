@@ -1,7 +1,14 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { deduplicateProviderCapacities, ProviderUsage, UsageWindowCell } from "../src/app/fleet/ProviderUsage";
+import {
+  deduplicateProviderCapacities,
+  ProviderCapacityCell,
+  ProviderUsage,
+  usageBarTone,
+  UsageWindowCell,
+  windowElapsedPercent,
+} from "../src/app/fleet/ProviderUsage";
 import type { ProviderCapacity } from "../src/contracts/account";
 
 afterEach(() => {
@@ -13,7 +20,7 @@ const now = Date.parse("2026-12-04T21:00:00Z");
 function makeCapacity(percentUsed: number | undefined, overrides: Partial<ProviderCapacity> = {}): ProviderCapacity {
   return {
     provider: "anthropic",
-    backend: "claude-design",
+    backend: "claude",
     account_alias: "example-account",
     billing: "subscription",
     availability: "unknown",
@@ -79,7 +86,7 @@ describe("deduplicateProviderCapacities", () => {
       usage_windows: [{ kind: "five_hour", percent_used: 90, observed_at: "2026-12-04T20:55:00.123100Z", reset_at: "2026-12-04T21:00:00Z" }],
     });
     const newerUnknown = makeCapacity(undefined, {
-      backend: "claude-design",
+      backend: "claude-alt",
       account_alias: "default",
       usage_windows: [{ kind: "five_hour", percent_used: undefined, observed_at: "2026-12-04T20:55:00.123900Z", reset_at: "2026-12-05T01:00:00Z" }],
     });
@@ -88,5 +95,71 @@ describe("deduplicateProviderCapacities", () => {
     expect(result[0]!.capacity.backend).toBe("claude");
     expect(result[0]!.capacity.usage_windows?.[0]?.percent_used).toBeUndefined();
     expect(result[0]!.capacity.usage_windows?.[0]?.observed_at).toBe("2026-12-04T20:55:00.123900Z");
+  });
+});
+
+describe("usageBarTone", () => {
+  it.each([
+    [0, false, undefined, "green"],
+    [59.9, false, undefined, "green"],
+    [60, false, undefined, "yellow"],
+    [84.9, false, undefined, "yellow"],
+    [85, false, undefined, "red"],
+    [100, false, undefined, "red"],
+    [40, true, undefined, "muted"],
+    [95, true, undefined, "muted"],
+    [undefined, false, undefined, "muted"],
+    [80, false, 80, "green"],
+    [85, false, 80, "green"],
+    [86, false, 80, "yellow"],
+    [62, false, 43, "yellow"],
+    [63, false, 43, "red"],
+    [100, false, 99, "red"],
+    [95, true, 43, "muted"],
+  ] as const)("maps percent=%s dimmed=%s elapsed=%s to %s", (percent, dimmed, elapsed, expected) => {
+    expect(usageBarTone(percent, dimmed, elapsed)).toBe(expected);
+  });
+});
+
+describe("windowElapsedPercent and ProviderCapacityCell pace/reset display", () => {
+  it.each([
+    { kind: "weekly", resetOffsetMs: 4 * 24 * 60 * 60 * 1000, expected: 43 },
+    { kind: "seven_day", resetOffsetMs: 3.5 * 24 * 60 * 60 * 1000, expected: 50 },
+    { kind: "five_hour", resetOffsetMs: 2.5 * 60 * 60 * 1000, expected: 50 },
+    { kind: "weekly", resetOffsetMs: -1000, expected: null },
+    { kind: "weekly", resetOffsetMs: 8 * 24 * 60 * 60 * 1000, expected: null },
+    { kind: "unknown_kind", resetOffsetMs: 3 * 60 * 60 * 1000, expected: null },
+  ])("computes elapsed pace for $kind", ({ kind, resetOffsetMs, expected }) => {
+    const resetAt = new Date(now + resetOffsetMs).toISOString();
+    expect(windowElapsedPercent({ kind, reset_at: resetAt }, now)).toBe(expected);
+  });
+
+  it("renders inline pace marker and reset countdown for five_hour and weekly rows", () => {
+    const capacity = makeCapacity(undefined, {
+      usage_windows: [
+        {
+          kind: "five_hour",
+          percent_used: 20,
+          observed_at: "2026-12-04T20:59:30Z",
+          reset_at: new Date(now + 2 * 60 * 60 * 1000).toISOString(),
+        },
+        {
+          kind: "weekly",
+          percent_used: 61,
+          observed_at: "2026-12-04T20:59:30Z",
+          reset_at: new Date(now + 4 * 24 * 60 * 60 * 1000).toISOString(),
+        },
+      ],
+    });
+    const { container } = render(
+      <ProviderCapacityCell runnerName="Example host" capacity={capacity} aliases={[]} now={now} />,
+    );
+    const fiveHourRow = container.querySelector('[data-usage-window="five_hour"]')!;
+    expect(fiveHourRow.querySelector('[data-pace-marker="60"]')).toBeTruthy();
+    expect(fiveHourRow.querySelector("[data-reset-countdown]")?.textContent).toBe("2h");
+
+    const weeklyRow = container.querySelector('[data-usage-window="weekly"]')!;
+    expect(weeklyRow.querySelector('[data-pace-marker="43"]')).toBeTruthy();
+    expect(weeklyRow.querySelector("[data-reset-countdown]")?.textContent).toBe("4d");
   });
 });

@@ -157,7 +157,7 @@ func TestLocalGitCleanupRecordedLanding(t *testing.T) {
 			runGit(t, source, "push", "origin", "main")
 			runGit(t, source, "push", "origin", "--delete", info.Branch)
 			if tt.method == "squash" {
-				count, err := retainedGitCommitCount(t.Context(), info.Path, "HEAD")
+				count, err := retainedGitCommitCount(t.Context(), info.Path, "HEAD", info.PublishBranch())
 				if err != nil || count == 0 {
 					t.Fatalf("original head should fail live branch proof: count %d, %v", count, err)
 				}
@@ -434,39 +434,6 @@ func TestFilesystemPreservationSurvivesRestartAndResumption(t *testing.T) {
 				if err != nil || string(content) != "completed render" {
 					t.Fatalf("retained artifact = %q, error = %v", content, err)
 				}
-			}
-		})
-	}
-}
-
-func TestRetainedGitCommitCountBoundsRemoteRefOutput(t *testing.T) {
-	t.Parallel()
-	source := initSourceRepo(t)
-	runGit(t, source, "remote", "add", "origin", initBareRemote(t))
-	runGit(t, source, "push", "-u", "origin", "main")
-	runGit(t, source, "push", "origin", "HEAD:refs/heads/extra-branch-name")
-
-	tests := []struct {
-		name      string
-		limit     int
-		wantErr   bool
-		wantCount int
-	}{
-		{name: "within limit succeeds", limit: maxRetainedRemoteRefsBytes, wantCount: 0},
-		{name: "over limit fails closed", limit: 32, wantErr: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			count, err := retainedGitCommitCountWithinLimit(t.Context(), source, "HEAD", tt.limit)
-			if tt.wantErr {
-				if err == nil || !strings.Contains(err.Error(), "exceeded") {
-					t.Fatalf("retainedGitCommitCountWithinLimit() = (%d, %v), want exceeded error", count, err)
-				}
-				return
-			}
-			if err != nil || count != tt.wantCount {
-				t.Fatalf("retainedGitCommitCountWithinLimit() = (%d, %v), want (%d, nil)", count, err, tt.wantCount)
 			}
 		})
 	}

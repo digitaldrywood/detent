@@ -75,13 +75,12 @@ func TestHookDaemonWorkspaceTeardown(t *testing.T) {
 				if !errors.As(err, &failure) || failure.ExitCode != 19 {
 					t.Fatalf("create error = %v", err)
 				}
-				entries, _ := filepath.Glob(filepath.Join(opts.Root, ".detent", "quarantine", "*", "evidence"))
-				if len(entries) != 1 || gitfixture.ReadFile(t, entries[0]) != "evidence\n" {
-					t.Fatalf("quarantine evidence %v after %v", entries, err)
+				if _, statErr := os.Stat(filepath.Join(opts.Root, "EXAMPLE-1")); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("failed workspace was not cleaned up: %v", statErr)
 				}
 			case "cleanup after failed setup":
 				var failure *workspace.HookError
-				if !errors.As(err, &failure) || failure.ExitCode != 19 || !strings.Contains(err.Error(), "quarantine failed") {
+				if !errors.As(err, &failure) || failure.ExitCode != 19 || !strings.Contains(err.Error(), "cleanup failed workspace") {
 					t.Fatalf("locked failed workspace = %v", err)
 				}
 				if daemon.Alive(t) {
@@ -199,12 +198,6 @@ func TestHookDaemonWorkspaceTeardown(t *testing.T) {
 				}
 				if _, err := next.Create(ctx, issue); err != nil {
 					t.Fatalf("recover stale worktree = %v", err)
-				}
-				if mode == "stale dirty worktree quarantine" {
-					entries, _ := filepath.Glob(filepath.Join(opts.Root, ".detent", "quarantine", "*", "evidence"))
-					if len(entries) != 1 || gitfixture.ReadFile(t, entries[0]) != "stale\n" {
-						t.Fatalf("quarantine evidence %v", entries)
-					}
 				}
 				if !retained.Alive(t) {
 					t.Fatal("retained sibling service stopped during stale worktree recovery")
@@ -695,8 +688,11 @@ func TestLandingHookRetainsVerifiedService(t *testing.T) {
 					return err
 				})
 				_, retryErr = backend.Create(t.Context(), issue)
-				if retryErr == nil || !strings.Contains(retryErr.Error(), "workspace quarantined at") {
-					t.Fatalf("failed landing was not quarantined after process exit: %v", retryErr)
+				if retryErr == nil {
+					t.Fatal("expected retry to report prior failed setup before cleanup")
+				}
+				if _, statErr := os.Stat(filepath.Join(opts.Root, ".detent", "landing", head, "EXAMPLE-1")); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("failed landing workspace was not cleaned up after process exit: %v", statErr)
 				}
 				return
 			}
@@ -740,7 +736,7 @@ func TestFailedLandingHookCannotBeReusedBeforeQuarantine(t *testing.T) {
 	issue := workspace.Issue{Identifier: "EXAMPLE-1", Landing: &workspace.LandOptions{HeadSHA: head, Repository: repository}}
 	_, err = backend.Create(t.Context(), issue)
 	var hook *workspace.HookError
-	if !errors.As(err, &hook) || hook.ExitCode != 19 || !strings.Contains(err.Error(), "quarantine failed") {
+	if !errors.As(err, &hook) || hook.ExitCode != 19 || !strings.Contains(err.Error(), "cleanup failed workspace") {
 		t.Fatalf("locked failed workspace: %v", err)
 	}
 	if _, err := backend.Create(t.Context(), issue); !errors.Is(err, workspace.ErrWorkspacePreserved) {
@@ -755,8 +751,11 @@ func TestFailedLandingHookCannotBeReusedBeforeQuarantine(t *testing.T) {
 	}
 	path := filepath.Join(root, ".detent", "landing", head, "EXAMPLE-1")
 	gitfixture.Git(t, source, "worktree", "unlock", path)
-	if _, err := restarted.Create(t.Context(), issue); err == nil || !strings.Contains(err.Error(), "workspace quarantined at") {
-		t.Fatalf("retiring unlocked failed workspace: %v", err)
+	if _, err := restarted.Create(t.Context(), issue); err == nil {
+		t.Fatal("expected retiring unlocked failed workspace to return setup error")
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("unlocked failed workspace was not cleaned up: %v", statErr)
 	}
 	opts.Hooks.AfterCreate = "echo ready > hook-ready"
 	reconfigured, err := workspace.ReconfigureBackend(restarted, workspace.KindLocalGit, opts)

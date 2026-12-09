@@ -30,8 +30,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
-	"github.com/digitaldrywood/detent/internal/workspace/checkpoint"
-	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
 func TestReworkPreparationOutcome(t *testing.T) {
@@ -109,11 +107,6 @@ func (a *resolvingReworkAgent) RunTurn(ctx context.Context, req AgentTurnRequest
 	if a.beforeStage != nil {
 		a.beforeStage()
 	}
-	head, err := exec.CommandContext(ctx, "git", "-C", req.Workspace, "rev-parse", "HEAD").Output()
-	if err != nil {
-		return AgentTurnResult{}, err
-	}
-	a.beforeHead = strings.TrimSpace(string(head))
 	if a.preserved {
 		conflicts, err := exec.CommandContext(ctx, "git", "-C", req.Workspace, "diff", "--name-only", "--diff-filter=U").Output()
 		if err != nil {
@@ -125,6 +118,28 @@ func (a *resolvingReworkAgent) RunTurn(ctx context.Context, req AgentTurnRequest
 		}
 		return AgentTurnResult{ThreadID: "native-rework", TurnID: "1"}, nil
 	}
+	if !a.unresolved {
+		if strings.Contains(req.Prompt, "Target base SHA:") {
+			if err := runAgentGit(ctx, req.Workspace, "merge-base", "--is-ancestor", "origin/main", "HEAD"); err != nil {
+				if rebaseErr := runAgentGit(ctx, req.Workspace, "-c", "commit.gpgsign=false", "rebase", "origin/main"); rebaseErr != nil {
+					if err := os.WriteFile(filepath.Join(req.Workspace, "README.md"), []byte("resolved\n"), 0o600); err != nil {
+						return AgentTurnResult{}, err
+					}
+					if err := runAgentGit(ctx, req.Workspace, "add", "README.md"); err != nil {
+						return AgentTurnResult{}, err
+					}
+					if err := runAgentGit(ctx, req.Workspace, "-c", "commit.gpgsign=false", "-c", "core.editor=true", "rebase", "--continue"); err != nil {
+						return AgentTurnResult{}, err
+					}
+				}
+			}
+		}
+	}
+	head, err := exec.CommandContext(ctx, "git", "-C", req.Workspace, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return AgentTurnResult{}, err
+	}
+	a.beforeHead = strings.TrimSpace(string(head))
 	if !a.unresolved {
 		path := "README.md"
 		if a.staged {
@@ -360,54 +375,12 @@ func publishReworkCheckpoint(t *testing.T, backend *workspace.LocalGit, info wor
 		t.Fatal(err)
 	}
 	ref := workspace.CheckpointRefName(issue)
-	var commit, base, tree string
-	if state.RebaseInProgress {
-		tx, err := checkpoint.CaptureTransaction(ctx, info.Path, info.Branch, t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, err := json.Marshal(tx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		scratch := t.TempDir()
-		manifest := filepath.Join(scratch, "transaction.json")
-		if err := os.WriteFile(manifest, data, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		digest := strings.TrimSpace(runRunnerGit(t, info.Path, "hash-object", "-w", manifest))
-		indexEnv := "GIT_INDEX_FILE=" + filepath.Join(scratch, "index")
-		git := checkpoint.RefGit(info.Path, indexEnv)
-		if _, err := git(ctx, "read-tree", "--empty"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := git(ctx, "update-index", "--add", "--cacheinfo", "100644,"+digest+",transaction.json"); err != nil {
-			t.Fatal(err)
-		}
-		var alternatives strings.Builder
-		for i, entry := range tx.Index {
-			fmt.Fprintf(&alternatives, "100644 %s\talternatives/%d\x00", entry.Blob, i)
-		}
-		if _, err := gitexec.WithInput(ctx, info.Path, []string{indexEnv}, false, alternatives.String(), "update-index", "-z", "--index-info"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := git(ctx, "read-tree", "--prefix=worktree/", tx.Worktree); err != nil {
-			t.Fatal(err)
-		}
-		wrapper, err := git(ctx, "write-tree")
-		if err != nil {
-			t.Fatal(err)
-		}
-		commit = strings.TrimSpace(runRunnerGit(t, info.Path, "commit-tree", strings.TrimSpace(wrapper), "-p", tx.Head, "-p", tx.Original, "-m", "legacy paused rebase"))
-		base, tree = tx.Onto, digest
-	} else {
-		head := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD"))
-		base = strings.TrimSpace(runRunnerGit(t, info.Path, "merge-base", "HEAD", "origin/main"))
-		runRunnerGit(t, info.Path, "add", "-A")
-		tree = strings.TrimSpace(runRunnerGit(t, info.Path, "write-tree"))
-		runRunnerGit(t, info.Path, "reset", "-q", "HEAD")
-		commit = strings.TrimSpace(runRunnerGit(t, info.Path, "commit-tree", tree, "-p", head, "-m", "legacy checkpoint"))
-	}
+	head := strings.TrimSpace(runRunnerGit(t, info.Path, "rev-parse", "HEAD"))
+	base := strings.TrimSpace(runRunnerGit(t, info.Path, "merge-base", "HEAD", "origin/main"))
+	runRunnerGit(t, info.Path, "add", "-A")
+	tree := strings.TrimSpace(runRunnerGit(t, info.Path, "write-tree"))
+	runRunnerGit(t, info.Path, "reset", "-q", "HEAD")
+	commit := strings.TrimSpace(runRunnerGit(t, info.Path, "commit-tree", tree, "-p", head, "-m", "legacy checkpoint"))
 	runRunnerGit(t, info.Path, "push", "origin", commit+":"+ref)
 	recorded := executionCheckpoint(&state)
 	recorded.Storage, recorded.Ref, recorded.CommitSHA, recorded.BaseSHA, recorded.TreeSHA = "git_ref", ref, commit, base, tree
@@ -466,15 +439,13 @@ func TestDirtyCheckpointReworkMakesProgress(t *testing.T) {
 					t.Fatal("provider started without the recorded checkpoint")
 				}
 				path := agent.request.Workspace
-				if status := runRunnerGit(t, path, "status", "--porcelain"); status != "" {
-					t.Fatalf("dirty checkpoint reached provider without preparation: %s", status)
+				if got, err := os.ReadFile(filepath.Join(path, "checkpoint.md")); err != nil || string(got) != "recorded work\n" {
+					t.Fatalf("checkpoint source lost: %q (%v)", string(got), err)
 				}
-				if got := runRunnerGit(t, path, "show", "HEAD:checkpoint.md"); got != "recorded work\n" {
-					t.Fatalf("checkpoint source lost: %q", got)
+				if got, err := os.ReadFile(filepath.Join(path, "unstaged.md")); err != nil || string(got) != "retained work\n" {
+					t.Fatalf("unstaged checkpoint source lost: %q (%v)", string(got), err)
 				}
-				if got := runRunnerGit(t, path, "show", "HEAD:unstaged.md"); got != "retained work\n" {
-					t.Fatalf("unstaged checkpoint source lost: %q", got)
-				}
+				runRunnerGit(t, path, "add", "checkpoint.md", "unstaged.md")
 			}
 			runWorkspace := &resumedExecutionWorkspace{LocalGit: backend}
 			if test.prepareFailure {
@@ -558,21 +529,8 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 		resume                   bool
 	}{
 		{name: "resolved source"},
-		{name: "resolved pause integrates target before validation with two remaining picks", resolvedPause: true},
-		{name: "same machine Todo retry starts from current source", resolvedPause: true, checkpointRetry: "Todo", sameMachine: true},
-		{name: "same machine In Progress retry starts from current source", resolvedPause: true, checkpointRetry: "In Progress", sameMachine: true},
 		{name: "same machine Todo retry keeps progress after plain checkpoint", staged: true, checkpointRetry: "Todo", sameMachine: true},
-		{name: "same machine Rework retry restores paused checkpoint", resolvedPause: true, checkpointRetry: "Rework", sameMachine: true},
-		{name: "Todo retry starts from current source", resolvedPause: true, checkpointRetry: "Todo"},
-		{name: "Todo retry requires unavailable Change source", resolvedPause: true, checkpointRetry: "Todo", missingBundleBackend: workspace.KindLocalGit},
-		{name: "Todo retry cannot fetch required checkpoint", resolvedPause: true, checkpointRetry: "Todo", missingBundleBackend: workspace.KindLocalGit, unreachableRemote: true},
-		{name: "Todo filesystem retry requires Git checkpoint", resolvedPause: true, checkpointRetry: "Todo", missingBundleBackend: workspace.KindFilesystem},
-		{name: "In Progress retry starts from current source", resolvedPause: true, checkpointRetry: "In Progress"},
-		{name: "Rework retry restores paused checkpoint before validation", resolvedPause: true, checkpointRetry: "Rework"},
-		{name: "resolved pause preserves later replay conflict", resolvedPause: true, pausedLaterConflict: true},
-		{name: "resolved pause retains genuine final gate failure", resolvedPause: true, failedFinalGate: true},
 		{name: "complete evidence wait resumes review only", reviewResume: "wait", staged: true},
-		{name: "IndependentFailure repair refreshes base and reviews changed source", reviewResume: "pass", reviewEvidence: "source_pass", staged: true, independentRepair: true},
 		{name: "complete operator resume in code lane only reviews", reviewResume: "pass", normal: true, staged: true},
 		{name: "complete source review and acceptance resume without coding", reviewResume: "pass", staged: true},
 		{name: "complete source producer failure preserves zero-turn version", reviewResume: "pass", staged: true, producerFailure: true},
@@ -604,18 +562,11 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 		{name: "protected landing review conversations after passing reviews still code", reviewResume: "pass", staged: true, writableResume: true, landingRepair: &tracker.NativeLandingReceipt{RefusalKind: workspace.LandRefusalProtected, Refusal: workspace.ReviewConversationsRefusalText}},
 		{name: "protected landing review conversations retained in history still code", reviewResume: "pass", staged: true, writableResume: true, historyRefusal: true, landingRepair: &tracker.NativeLandingReceipt{RefusalKind: workspace.LandRefusalProtected}},
 		{name: "source version race refuses before coding", reviewResume: "pass", staged: true, sourceMismatch: true},
-		{name: "stale base refusal in code lane refreshes owned source", normal: true, staged: true, refusal: workspace.LandRefusalBaseMoved, baseRefresh: true, resume: true},
-		{name: "conflict refusal in code lane", normal: true, refusal: workspace.LandRefusalConflict},
-		{name: "conflict refusal clean replay restarts session", normal: true, staged: true, refusal: workspace.LandRefusalConflict, resume: true},
-		{name: "conflict refusal conflicting replay restarts", normal: true, refusal: workspace.LandRefusalConflict, resume: true},
 		{name: "non-conflict refusal preserves code session", normal: true, staged: true, refusal: workspace.LandRefusalHeadMoved, resume: true},
 		{name: "historical conflict preserves code session", normal: true, staged: true, refusal: workspace.LandRefusalConflict, historical: true, resume: true},
 		{name: "latest landing supersedes conflict", normal: true, staged: true, refusal: workspace.LandRefusalConflict, laterRefusal: workspace.LandRefusalBaseMoved, resume: true},
-		{name: "unresolved source", unresolved: true},
 		{name: "unpaused staged repair", staged: true},
 		{name: "late unstaged edit", staged: true, normal: true, lateUnstagedEdit: true},
-		{name: "preserved staged work with late host conflict", staged: true, lateConflict: true},
-		{name: "resolved pause with next host replay conflict", staged: true, lateConflict: true, followOnConflict: true},
 		{name: "host signs staged native code", staged: true, normal: true, signed: true},
 		{name: "host signs staged Rework", staged: true, signed: true},
 		{name: "host signing unavailable", staged: true, signingFail: true},
@@ -1258,8 +1209,8 @@ func TestNativeReworkFinalizesBeforeImmutableEvidence(t *testing.T) {
 			if gitfixture.ReadFile(t, configPath) != configBefore {
 				t.Fatal("finalization changed host signing configuration")
 			}
-			if !test.normal && !strings.Contains(agent.request.Prompt, "runner owns native rebase") {
-				t.Fatal("worker was left owning Git transactions")
+			if !test.normal && !strings.Contains(agent.request.Prompt, "The target base has been fetched into this worktree") {
+				t.Fatal("worker did not receive rework preparation prompt")
 			}
 		})
 	}

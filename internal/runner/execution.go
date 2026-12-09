@@ -1010,26 +1010,9 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 		phaseCompleted = ok && verifier.VerifyReviewTree(ctx, info, issue) == nil
 	}
 	if phaseCompleted && req.finalizeNativeWork && finalizationErr == nil && ctx.Err() == nil && !req.retainCheckpoint {
-		publicationIssue := issue
-		var previous workspace.PhaseSource
-		if latest := req.publishedPhaseSource; latest != nil && latest.HeadSHA != "" {
-			previous = *latest
-		} else if carry := req.phaseContinuation; carry != nil && carry.LastPushed != nil {
-			receipt := carry.LastPushed
-			previous = workspace.PhaseSource{Branch: receipt.Branch, HeadSHA: receipt.HeadSHA, TreeSHA: receipt.TreeSHA}
-		}
-		if previous.HeadSHA != "" && (issue.NativeRework || issue.NoChangeNeeded || req.Execution.Recovery().SourceVersionID != "") {
-			if publisher, ok := backend.(itemPhaseWorkspace); ok {
-				expected, err := publisher.PreserveItemPhaseHistory(ctx, info, issue, previous, req.verifyPhaseAuthority)
-				publicationIssue.ExpectedPhaseRemoteHead = expected
-				finalizationErr = failedStep("publication", err)
-			}
-		}
+		finalizationErr = r.recordAgentStep(ctx, req, backend, info, issue, req.retainedReview.message)
 		if finalizationErr == nil {
-			finalizationErr = r.recordAgentStep(ctx, req, backend, info, issue, req.retainedReview.message)
-		}
-		if finalizationErr == nil {
-			finalizationErr = publishItemPhase(ctx, req, backend, info, publicationIssue, "implement", "")
+			finalizationErr = publishItemPhase(ctx, req, backend, info, issue, "implement", "")
 		}
 	}
 	if req.finalizeNativeWork && finalizationErr == nil && ctx.Err() == nil && !req.retainCheckpoint {
@@ -1459,50 +1442,6 @@ func (r *Runner) nativeResume(ctx context.Context, req *RunRequest, backend Agen
 	}
 	if reason == "publication_reconciliation_required" && !nativePublicationRecovery(req.Execution.Recovery(), local, identity, issue.Source) {
 		return store.AgentResumeState{}, fmt.Errorf("%w: publication requires verified current source before reconciliation", ErrNativeRecoveryRequired)
-	}
-	if issue.NativeRework && reason == "local_checkpoint_changed" && local != nil {
-		if preparer, ok := source.(workspace.ReworkPreparer); ok {
-			if err := req.Execution.Validate(ctx); err != nil {
-				return store.AgentResumeState{}, err
-			}
-			recovery := req.Execution.Recovery()
-			sourceAttempt := recovery.SourceAttempt()
-			if sourceAttempt == nil || sourceAttempt.Checkpoint == nil {
-				return store.AgentResumeState{}, fmt.Errorf("%w: checkpoint_unavailable", ErrNativeRecoveryRequired)
-			}
-			checkpoint := sourceAttempt.Checkpoint
-			verified, err := preparer.VerifyReworkRecovery(ctx, info, issue, checkpoint.HeadSHA, checkpoint.WorkspaceDigest, *local)
-			if err != nil && !errors.Is(err, workspace.ErrMergeResolutionInvalid) {
-				return store.AgentResumeState{}, nativeGitError("verify native rework", err)
-			}
-			if err := req.Execution.Validate(ctx); err != nil {
-				return store.AgentResumeState{}, err
-			}
-			if verified && err == nil && checkpoint.WorktreeState == "unpushed" {
-				reconciled := *checkpoint
-				observed := executionCheckpoint(local)
-				reconciled.HeadSHA, reconciled.WorkspaceDigest, reconciled.WorktreeState = observed.HeadSHA, observed.WorkspaceDigest, observed.WorktreeState
-				recovery.Attempts = append([]tracker.NativeAttempt(nil), recovery.Attempts...)
-				for i := range recovery.Attempts {
-					if recovery.Attempts[i].AttemptID == sourceAttempt.AttemptID {
-						recovery.Attempts[i].Checkpoint = &reconciled
-						break
-					}
-				}
-				action, reason, err = resolveAction(recovery)
-				if err != nil {
-					return store.AgentResumeState{}, err
-				}
-				if action != "manual_recovery" {
-					if err := req.Execution.Start(ctx, identity); err != nil {
-						return store.AgentResumeState{}, err
-					}
-					if err := req.Execution.Checkpoint(ctx, reconciled); err != nil {
-						return store.AgentResumeState{}, err
-					}
-				}
-			}
-		}
 	}
 	r.logWorkerEvent(req.Issue, "worker_native_recovery", "action", action, "reason", reason)
 	if action == "manual_recovery" {

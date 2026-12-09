@@ -29,12 +29,31 @@ func TestNativeRoundVerdictComparesEvidenceAndCannotOverrideRefusal(t *testing.T
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", worker.redemption.Credential, event), http.StatusOK)
 
 	const criterion = "Complete the requested work."
+	criteriaRev, err := progresscheck.CriteriaRevision([]string{criterion})
+	if err != nil {
+		t.Fatal(err)
+	}
 	tree := strings.Repeat("c", 40)
 	input := progresscheck.Publication{
 		Mutation:  tracker.Mutation{LeaseID: lease.ID, FencingToken: lease.FencingToken},
 		AttemptID: event.Data.AttemptID, PolicyID: lease.PolicyID,
-		RoundInput: progresscheck.RoundInput{Phase: "workspace_preparation", Action: "continue", NextPhase: "implement"},
+		RoundInput: progresscheck.RoundInput{Phase: "workspace_preparation", Action: "continue", NextPhase: "implement", CriteriaRevision: criteriaRev},
 	}
+	missingRev := input
+	missingRev.RoundID, missingRev.IdempotencyKey, missingRev.CriteriaRevision = "missing-criteria-rev", "missing-criteria-rev", ""
+	requireNativeError(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", worker.redemption.Credential, missingRev), http.StatusConflict, "criteria_revision_mismatch")
+	legacyChecklistResp := performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", worker.redemption.Credential, progresscheck.Publication{
+		Mutation:  tracker.Mutation{IdempotencyKey: "legacy-checklist", LeaseID: lease.ID, FencingToken: lease.FencingToken},
+		AttemptID: event.Data.AttemptID, PolicyID: lease.PolicyID,
+		Checklist: []byte(`{"revision":"rev-legacy","policy_id":"` + lease.PolicyID + `"}`),
+	})
+	requireNativeStatus(t, legacyChecklistResp, http.StatusOK)
+	var echoed tracker.ExecutionChecklist
+	decodeHubResponse(t, legacyChecklistResp, &echoed)
+	if echoed.AttemptID != event.Data.AttemptID || echoed.PolicyID != lease.PolicyID || echoed.Revision != "rev-legacy" || echoed.FrozenAt.IsZero() {
+		t.Fatalf("legacy checklist echo = %+v", echoed)
+	}
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodGet, path+"/progress?checklist_attempt="+event.Data.AttemptID, worker.redemption.Credential, nil), http.StatusOK)
 	first := input
 	first.RoundID, first.IdempotencyKey = "setup before source", "setup before source"
 	setup := performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", worker.redemption.Credential, first)
@@ -99,6 +118,14 @@ func TestNativeRoundVerdictComparesEvidenceAndCannotOverrideRefusal(t *testing.T
 				t.Fatal("acceptance criterion was not present in the issue body")
 			}
 			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPatch, path, testHubAdminToken, tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "change criteria"}, ExpectedRevision: current.Revision, Body: &body}), http.StatusOK)
+			stale := input
+			stale.RoundID, stale.IdempotencyKey = "stale-after-edit", "stale-after-edit"
+			requireNativeError(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", worker.redemption.Credential, stale), http.StatusConflict, "criteria_revision_mismatch")
+			updatedRev, revErr := progresscheck.CriteriaRevision([]string{criterion, "Preserve the existing behavior."})
+			if revErr != nil {
+				t.Fatal(revErr)
+			}
+			input.CriteriaRevision = updatedRev
 		}
 		input.RoundID, input.IdempotencyKey = round.key, round.key
 		input.Phase, input.HeadSHA, input.TreeSHA = "project_gate", round.head, tree
@@ -200,6 +227,7 @@ func TestNativeRoundVerdictComparesEvidenceAndCannotOverrideRefusal(t *testing.T
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", replacement.redemption.Credential, nextEvent), http.StatusOK)
 	checkLatest(replacement.redemption.Credential, path, previous)
 	replacementRound := first
+	replacementRound.CriteriaRevision = input.CriteriaRevision
 	replacementRound.RoundID, replacementRound.IdempotencyKey = "replacement round", "replacement round"
 	replacementRound.AttemptID, replacementRound.LeaseID, replacementRound.FencingToken = nextEvent.Data.AttemptID, next.ID, next.FencingToken
 	response := performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", replacement.redemption.Credential, replacementRound)
@@ -284,6 +312,10 @@ func TestNativeRoundVerdictDetectsRepeatedPreStartFailureAcrossClaims(t *testing
 	worker.enroll(t)
 	path := f.base + "/work-items/" + string(issue.WorkItemID)
 
+	criteriaRev, err := progresscheck.CriteriaRevision([]string{"Complete the requested work."})
+	if err != nil {
+		t.Fatal(err)
+	}
 	lease1 := nativeAttemptFixtureLease(t, worker, issue, "prestart-1")
 	event1 := nativeStartedEvent(lease1)
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", worker.redemption.Credential, event1), http.StatusOK)
@@ -294,6 +326,7 @@ func TestNativeRoundVerdictDetectsRepeatedPreStartFailureAcrossClaims(t *testing
 			RoundID: "prestart-round-1", Phase: "workspace_preparation",
 			Action: progresscheck.RoundContinue, NextPhase: "implement",
 			FailureSignature: "pre_provider|lease_released|provider_capacity_unavailable",
+			CriteriaRevision: criteriaRev,
 		},
 	}
 	resp1 := performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", worker.redemption.Credential, round1)
@@ -316,6 +349,7 @@ func TestNativeRoundVerdictDetectsRepeatedPreStartFailureAcrossClaims(t *testing
 			RoundID: "prestart-round-2", Phase: "workspace_preparation",
 			Action: progresscheck.RoundContinue, NextPhase: "implement",
 			FailureSignature: "pre_provider|lease_released|provider_capacity_unavailable",
+			CriteriaRevision: criteriaRev,
 		},
 	}
 	resp2 := performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", worker.redemption.Credential, round2)

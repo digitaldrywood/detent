@@ -13,6 +13,7 @@ import (
 )
 
 func TestPostgresHostedReportUsesTypedFactsAndMarksMissingSubtabData(t *testing.T) {
+	t.Parallel()
 	from := time.Date(2026, time.November, 3, 10, 0, 0, 0, time.UTC)
 	to := from.Add(time.Hour)
 	project := tracker.ProjectID("project_reports")
@@ -167,6 +168,7 @@ func TestPostgresHostedReportUsesTypedFactsAndMarksMissingSubtabData(t *testing.
 }
 
 func TestPostgresReportMissingImportsRemainUnknown(t *testing.T) {
+	t.Parallel()
 	for _, check := range []struct {
 		name     string
 		history  []reportstore.ProjectHistory

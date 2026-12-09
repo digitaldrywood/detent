@@ -10,6 +10,7 @@ import (
 )
 
 func TestRevalidationRejectsChangedAuthorityAndHoldsLocks(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct{ name, change string }{
 		{"revoked", `UPDATE api_tokens SET revoked_at='2026-11-06' WHERE organization_id='first'`},
 		{"rotated", `UPDATE api_tokens SET token_hash='rotated' WHERE organization_id='first'`},

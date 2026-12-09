@@ -940,13 +940,13 @@ func runAgentBackendTurnWithToolsUsingLimitPreservingScratch(
 				return nil
 			}
 		}
-		governedCtx, stopGovernor, err := startWorkerGitHubGovernor(turnCtx, request.workerGitHub, boundedUpdateHandler)
-		if err != nil {
+		if err := checkWorkerGitHubLaunchBudget(turnCtx, request.workerGitHub, boundedUpdateHandler); err != nil {
 			return AgentTurnResult{}, err
 		}
+		runCtx := turnCtx
 		if request.acknowledgeProcess != nil {
-			launchCtx := governedCtx
-			governedCtx = procgroup.WithStartAcknowledgement(governedCtx, func(identity procgroup.Identity) error {
+			launchCtx := runCtx
+			runCtx = procgroup.WithStartAcknowledgement(runCtx, func(identity procgroup.Identity) error {
 				updateMu.Lock()
 				defer updateMu.Unlock()
 				return request.acknowledgeProcess(launchCtx, identity, request.TempDir)
@@ -956,17 +956,16 @@ func runAgentBackendTurnWithToolsUsingLimitPreservingScratch(
 		var runErr error
 		if len(tools) > 0 {
 			if toolBackend, ok := backend.(AgentToolBackend); ok {
-				result, runErr = toolBackend.RunTurnWithTools(governedCtx, request, tools, toolHandler, boundedUpdateHandler)
+				result, runErr = toolBackend.RunTurnWithTools(runCtx, request, tools, toolHandler, boundedUpdateHandler)
 			} else {
-				result, runErr = backend.RunTurn(governedCtx, request, boundedUpdateHandler)
+				result, runErr = backend.RunTurn(runCtx, request, boundedUpdateHandler)
 			}
 		} else {
-			result, runErr = backend.RunTurn(governedCtx, request, boundedUpdateHandler)
+			result, runErr = backend.RunTurn(runCtx, request, boundedUpdateHandler)
 		}
-		runErr = preserveCancellation(governedCtx, runErr, "runner.agent_backend")
+		runErr = preserveCancellation(runCtx, runErr, "runner.agent_backend")
 		cancelTurn(nil)
 		memoryGovernorWG.Wait()
-		runErr = errors.Join(runErr, stopGovernor())
 		if cause := context.Cause(turnCtx); errors.Is(cause, ErrSessionMemoryCeilingExceeded) {
 			return result, errors.Join(cause, runErr)
 		}
@@ -1533,7 +1532,11 @@ func buildRunPrompt(workflow config.Workflow, req *RunRequest, mode string, prom
 
 func appendReworkPreparation(prompt string, preparation workspace.MergePrepareResult) string {
 	if preparation.Status != "" {
-		prompt += "\n\nThe runner owns native rebase preparation and finalization. Resolve source conflicts in this worktree and stage the resolved files with git add. Do not run rebase, rebase --continue, branch/ref updates, or signing workarounds. During a paused rebase, leave the resolved index for the runner to finalize; leave additional changes staged for the runner when no rebase is paused.\n" + preparation.Message
+		target := ""
+		if strings.TrimSpace(preparation.BaseSHA) != "" {
+			target = " Target base SHA: " + strings.TrimSpace(preparation.BaseSHA) + "."
+		}
+		prompt += "\n\nThe target base has been fetched into this worktree." + target + " If your branch does not yet include this target base or has conflicts, run normal git rebase, git merge, git rebase --continue/--abort, and git commit on this disposable attempt branch to integrate it and resolve conflicts.\n" + preparation.Message
 	}
 	return prompt
 }
@@ -1847,13 +1850,12 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			run.retireItemLanding()
 		}
 	})
-	if usage, ok := run.runWorkspace.(workspace.Usage); ok {
-		release, err := usage.Use(ctx, run.workspaceIssue)
-		if err != nil {
-			return RunResult{}, err
-		}
-		run.addCleanup(release)
+	heldCtx, releaseUse, err := workspace.AcquireWorkspaceUse(ctx, run.runWorkspace, run.workspaceIssue)
+	if err != nil {
+		return RunResult{}, err
 	}
+	ctx = heldCtx
+	run.addCleanup(releaseUse)
 	r.logWorkerEvent(run.req.Issue, "worker_workspace_create_started", telemetry.WorkAttemptIDKey, run.req.WorkAttemptID)
 	if err := r.publishWorkspaceCreateStarted(run.req); err != nil {
 		return RunResult{}, err
@@ -2089,12 +2091,10 @@ func (s *runnerRun) prepareWorkspaceIssue(ctx context.Context) error {
 }
 
 func (s *runnerRun) prepareNativeLanding(ctx context.Context) (context.Context, RunResult, bool, error) {
-	initialTarget, initialErr := s.landing.LandingTarget(ctx)
-	if initialErr != nil && !errors.Is(initialErr, ErrLandingNotReviewed) {
+	if _, initialErr := s.landing.LandingTarget(ctx); initialErr != nil && !errors.Is(initialErr, ErrLandingNotReviewed) {
 		return ctx, RunResult{}, false, fmt.Errorf("resolve landing target: %w", initialErr)
 	}
-	deferLandingStart := initialErr == nil && initialTarget.MergeResolution && !initialTarget.GitHubPullRequest
-	if runtime, ok := s.req.Execution.(LandingRuntimeExecution); ok && !deferLandingStart {
+	if runtime, ok := s.req.Execution.(LandingRuntimeExecution); ok {
 		if err := runtime.StartLanding(ctx, s.req.WorkAttemptID, s.req.Generation); err != nil {
 			var refusal *workspace.LandRefusal
 			if errors.As(err, &refusal) {
@@ -2620,17 +2620,6 @@ func (s *runnerRun) finishNativeExecutionSetup(ctx context.Context) error {
 		}
 	}
 	s.afterRunPending = true
-	if freezer, ok := s.req.Execution.(interface {
-		FreezeExecutionChecklist(context.Context, tracker.ExecutionChecklist) error
-	}); ok && s.mode == RunModeImplement && s.req.phaseReceipts {
-		list, err := progresscheck.FreezeChecklist(s.req.Issue.Description, s.workflow.Config)
-		if err == nil {
-			err = freezer.FreezeExecutionChecklist(ctx, list)
-		}
-		if err != nil {
-			s.r.logger.WarnContext(ctx, "freeze execution checklist", "error", err, "issue_id", s.req.Issue.ID)
-		}
-	}
 	if artifacts, ok := s.req.Execution.(ArtifactExecution); ok {
 		if err := artifacts.PrepareArtifacts(ctx, s.info.Path); err != nil {
 			return err
@@ -3007,7 +2996,7 @@ func (s *runnerRun) prepareTurnRequest(sessionCtx context.Context) {
 		processRSS:            s.r.processRSS,
 	}
 	if s.mode == RunModePlan {
-		s.turnRequest.MaxTurns = 1
+		s.turnRequest.MaxTurns = s.workflow.Config.Agent.MaxTurns
 	}
 	if s.nativeImplement {
 		s.turnRequest.TurnTimeout = s.turnRequest.MaxDuration
@@ -4267,12 +4256,13 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 			return gate.ValidatorResult{}, fmt.Errorf("%w: native review requires the held item workspace", ErrValidatorInfrastructure)
 		}
 	}
-	if usage, ok := runWorkspace.(workspace.Usage); ok && req.retainedReview == nil {
-		release, err := usage.Use(ctx, workspaceIssue)
+	if req.retainedReview == nil {
+		heldCtx, releaseUse, err := workspace.AcquireWorkspaceUse(ctx, runWorkspace, workspaceIssue)
 		if err != nil {
 			return gate.ValidatorResult{}, err
 		}
-		defer release()
+		ctx = heldCtx
+		defer releaseUse()
 	}
 	r.logWorkerEvent(req.Issue, "worker_check_workspace_create_started")
 	ctx, stopHooks := runworkspace.WithHooks(ctx)
@@ -4382,7 +4372,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		if req.NativeVersion.Validation != nil {
 			tree = req.NativeVersion.Validation.TreeSHA
 		}
-		attachments = &validatorAttachments{continuation: req.EvidenceContinuation, item: req.Issue.ID, head: req.NativeVersion.HeadSHA, tree: tree, images: backendConfig.Kind == config.AgentBackendCodex || backendConfig.Kind == config.AgentBackendAntigravity, handle: req.EvidenceHandler}
+		attachments = &validatorAttachments{continuation: req.EvidenceContinuation, item: req.Issue.ID, head: req.NativeVersion.HeadSHA, tree: tree, handle: req.EvidenceHandler}
 		reads := validatorEvidenceTools(req.EvidenceTools, req.EvidenceContinuation != nil)
 		validationTools = append(validationTools, reads...)
 		commandHandler := validationHandler
@@ -6342,7 +6332,7 @@ func prepareAgentProcessRequest(ctx context.Context, process AgentProcessRequest
 	return process, cleanup, nil
 }
 
-func startWorkerGitHubGovernor(ctx context.Context, policy workergithub.Policy, onUpdate AgentUpdateHandler) (context.Context, func() error, error) {
+func checkWorkerGitHubLaunchBudget(ctx context.Context, policy workergithub.Policy, onUpdate AgentUpdateHandler) error {
 	var onRateLimits func(*telemetry.RateLimits) error
 	if onUpdate != nil {
 		onRateLimits = func(rateLimits *telemetry.RateLimits) error {
@@ -6352,5 +6342,5 @@ func startWorkerGitHubGovernor(ctx context.Context, policy workergithub.Policy, 
 			})
 		}
 	}
-	return workergithub.StartGovernor(ctx, policy, onRateLimits)
+	return workergithub.CheckLaunchBudget(ctx, policy, onRateLimits)
 }

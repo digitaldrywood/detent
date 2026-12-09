@@ -3,6 +3,7 @@ package hubserver
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -594,25 +595,101 @@ func TestNativeClaimTenantPersistsProviderReservationAtomicallyAndReplaysIt(t *t
 	if len(singlePreview.Items) != 1 || singlePreview.Items[0].WorkItemID != sharedPreview.Items[0].WorkItemID {
 		t.Fatalf("single-candidate preview changed first result: one=%+v two=%+v", singlePreview.Items, sharedPreview.Items)
 	}
+	t.Run("preview_cutover_github_source_key_without_linked_row", func(t *testing.T) {
+		if _, err := admin.ExecContext(t.Context(), "UPDATE issues SET native_source_key='github:https://github.com/example-org/example-project/issues/1' WHERE organization_id=$1 AND native_id=$2", organization.ID, items[0].WorkItemID); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			deadline, _ := t.Deadline()
+			ctx, cancel := context.WithDeadline(context.WithoutCancel(t.Context()), deadline)
+			defer cancel()
+			if _, err := admin.ExecContext(ctx, "UPDATE issues SET native_source_key=NULL WHERE organization_id=$1 AND native_id=$2", organization.ID, items[0].WorkItemID); err != nil {
+				t.Error(err)
+			}
+		})
+		response := performHubAPIRequest(t, service, http.MethodPost, claimPath+"/preview", secret, tracker.NativeCapacityPreview{NativeClaim: previewClaim, Limit: 2})
+		requireNativeStatus(t, response, http.StatusOK)
+		var page tracker.NativeCapacityPage
+		decodeHubResponse(t, response, &page)
+		if len(page.Items) != 2 {
+			t.Fatalf("cutover imported issue skipped from preview: %+v", page)
+		}
+	})
+	seedMissingLinkedSource := func(ctx context.Context, targetItems []tracker.NativeIssue, revisionOffset int64) error {
+		content := eventstore.NewContent(service.RunDetailStore())
+		for index, item := range targetItems {
+			var version eventstore.CollaborationVersion
+			if err := repository.ReadTenant(ctx, organization.ID, corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				version, err = r.CollaborationVersion(ctx, string(item.WorkItemID), int64(item.Revision))
+				return err
+			}); err != nil {
+				return err
+			}
+			raw, err := content.CollaborationVersion(ctx, version)
+			if err != nil {
+				return err
+			}
+			var decoded tracker.NativeIssue
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				return err
+			}
+			nextRevision := int64(item.Revision) + revisionOffset
+			decoded.Revision = tracker.Revision(nextRevision)
+			decoded.LinkedSource = &tracker.LinkedIssueSource{URL: fmt.Sprintf("https://github.com/example-org/example-project/issues/%d", index+1), Status: "pending"}
+			updatedRaw, err := json.Marshal(decoded)
+			if err != nil {
+				return err
+			}
+			updated, err := content.PrepareCollaborationVersion(ctx, eventstore.CollaborationVersion{OrganizationID: version.OrganizationID, ProjectID: version.ProjectID, WorkItemID: version.WorkItemID, RecordID: version.RecordID, Revision: nextRevision}, updatedRaw)
+			if err != nil {
+				return err
+			}
+			if err := repository.WriteTenant(ctx, organization.ID, corestore.Serving, func(w tenantstore.Writer) error {
+				_, err := w.CreateCollaborationVersion(ctx, updated)
+				return err
+			}); err != nil {
+				return err
+			}
+			if _, err := admin.ExecContext(ctx, "UPDATE issues SET revision=$1 WHERE organization_id=$2 AND native_id=$3", nextRevision, organization.ID, item.WorkItemID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	restoreIssueRevisions := func(ctx context.Context, targetItems []tracker.NativeIssue) error {
+		for _, item := range targetItems {
+			if _, err := admin.ExecContext(ctx, "UPDATE issues SET revision=$1 WHERE organization_id=$2 AND native_id=$3", item.Revision, organization.ID, item.WorkItemID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	for _, test := range []struct {
-		name       string
-		breakSQL   string
-		restoreSQL string
-		wantItems  int
+		name      string
+		breakFn   func(context.Context) error
+		restoreFn func(context.Context) error
+		wantItems int
 	}{
-		{"linked_source", "UPDATE issues SET native_source_key='github:https://github.com/example-org/example-project/issues/1' WHERE organization_id=$1 AND native_id=$2", "UPDATE issues SET native_source_key=NULL WHERE organization_id=$1 AND native_id=$2", 1},
-		{"all_linked_sources", "UPDATE issues SET native_source_key='github:https://github.com/example-org/example-project/issues/'||native_id WHERE organization_id=$1 AND project_id=(SELECT project_id FROM issues WHERE organization_id=$1 AND native_id=$2)", "UPDATE issues SET native_source_key=NULL WHERE organization_id=$1 AND project_id=(SELECT project_id FROM issues WHERE organization_id=$1 AND native_id=$2)", 0},
-		{"item_version", "UPDATE issues SET revision=revision+100 WHERE organization_id=$1 AND native_id=$2", "UPDATE issues SET revision=revision-100 WHERE organization_id=$1 AND native_id=$2", 1},
+		{"linked_source", func(ctx context.Context) error { return seedMissingLinkedSource(ctx, items[:1], 50) }, func(ctx context.Context) error { return restoreIssueRevisions(ctx, items[:1]) }, 1},
+		{"all_linked_sources", func(ctx context.Context) error { return seedMissingLinkedSource(ctx, items[:2], 51) }, func(ctx context.Context) error { return restoreIssueRevisions(ctx, items[:2]) }, 0},
+		{"item_version", func(ctx context.Context) error {
+			_, err := admin.ExecContext(ctx, "UPDATE issues SET revision=revision+100 WHERE organization_id=$1 AND native_id=$2", organization.ID, items[0].WorkItemID)
+			return err
+		}, func(ctx context.Context) error {
+			_, err := admin.ExecContext(ctx, "UPDATE issues SET revision=revision-100 WHERE organization_id=$1 AND native_id=$2", organization.ID, items[0].WorkItemID)
+			return err
+		}, 1},
 	} {
 		t.Run("preview_missing_"+test.name, func(t *testing.T) {
-			if _, err := admin.ExecContext(t.Context(), test.breakSQL, organization.ID, items[0].WorkItemID); err != nil {
+			if err := test.breakFn(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
 				deadline, _ := t.Deadline()
 				ctx, cancel := context.WithDeadline(context.WithoutCancel(t.Context()), deadline)
 				defer cancel()
-				if _, err := admin.ExecContext(ctx, test.restoreSQL, organization.ID, items[0].WorkItemID); err != nil {
+				if err := test.restoreFn(ctx); err != nil {
 					t.Error(err)
 				}
 			})

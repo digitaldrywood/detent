@@ -82,7 +82,8 @@ type Host interface {
 	CollaborationVersionRecord(row pgquery.CollaborationVersion) eventstore.CollaborationVersion
 	ProjectPolicyCurrentRecord(row pgquery.PolicyGetProjectCurrentRow) policystore.Revision
 	ReportEventProjectionSQL() (insertSQL, selectSQL string)
-	ReportEventProjectionFields(p *reportstore.EventProjection) []any
+	ReportEventProjectionArgs(p *reportstore.EventProjection) []any
+	ScanReportEventProjection(row interface{ Scan(...any) error }) (reportstore.EventProjection, error)
 	RunnerSessionColumns() string
 	ScanRunnerSession(row interface{ Scan(...any) error }) (runnersession.Record, error)
 }

@@ -17,6 +17,9 @@ import (
 )
 
 func ActionError(err error) error {
+	if errors.Is(err, mutation.ErrUncertain) {
+		return mutation.ErrUncertain
+	}
 	var request *operatortool.RequestError
 	if errors.As(err, &request) {
 		return &hubapi.NativeError{Code: cmp.Or(request.Code, "invalid_request"), Message: request.Message, Status: http.StatusUnprocessableEntity, PublicMessage: true}

@@ -81,10 +81,10 @@ func (s *session) DiagnosticsSnapshot(ctx context.Context, projects []tracker.Pr
 		return cmp.Or(a.RecordedAt.Compare(b.RecordedAt), cmp.Compare(a.ID, b.ID))
 	})
 
-	rows, err = s.db.Query(ctx, `WITH RECURSIVE lease_machines AS ( SELECT first.machine_id,1 AS depth FROM (SELECT l.machine_id FROM leases l WHERE l.organization_id=$1 ORDER BY l.machine_id LIMIT 1) first UNION ALL SELECT next.machine_id,m.depth+1 FROM lease_machines m CROSS JOIN LATERAL ( SELECT l.machine_id FROM leases l WHERE l.organization_id=$1 AND l.machine_id>m.machine_id ORDER BY l.machine_id LIMIT 1 ) next WHERE m.depth<=$8 ), windowed AS MATERIALIZED ( SELECT l.lease_id FROM lease_machines m CROSS JOIN LATERAL ( SELECT l.lease_id FROM leases l WHERE l.organization_id=$1 AND l.machine_id=m.machine_id AND l.expires_at>$3 ORDER BY l.expires_at LIMIT $7 ) l WHERE m.depth<=$8 LIMIT $7 ), selected AS MATERIALIZED (
-SELECT l.lease_id,l.acquired_at,least(coalesce(l.released_at,l.expires_at),l.expires_at) AS finished_at FROM windowed w CROSS JOIN LATERAL (SELECT * FROM leases l WHERE l.organization_id=$1 AND l.lease_id=w.lease_id LIMIT 1) l
-CROSS JOIN LATERAL (SELECT i.project_id,i.actor_principal_id FROM issues i WHERE i.organization_id=$1 AND i.id=l.issue_id LIMIT 1) i
-WHERE i.project_id=ANY($2) AND ($6='' OR i.actor_principal_id=$6) AND l.acquired_at<$4 AND least(coalesce(l.released_at,l.expires_at),l.expires_at)>$3 ORDER BY l.acquired_at,l.lease_id LIMIT $5
+	rows, err = s.db.Query(ctx, `WITH RECURSIVE lease_machines AS ( SELECT first.machine_id,1 AS depth FROM (SELECT l.machine_id FROM leases l WHERE l.organization_id=$1 ORDER BY l.machine_id LIMIT 1) first UNION ALL SELECT next.machine_id,m.depth+1 FROM lease_machines m CROSS JOIN LATERAL ( SELECT l.machine_id FROM leases l WHERE l.organization_id=$1 AND l.machine_id>m.machine_id ORDER BY l.machine_id LIMIT 1 ) next WHERE m.depth<=$8 ), windowed AS MATERIALIZED ( SELECT l.lease_id,l.acquired_at,least(coalesce(l.released_at,l.expires_at),l.expires_at) AS finished_at,l.issue_id FROM lease_machines m CROSS JOIN LATERAL ( SELECT l.lease_id,l.acquired_at,l.released_at,l.expires_at,l.issue_id FROM leases l WHERE l.organization_id=$1 AND l.machine_id=m.machine_id AND l.expires_at>$3 ORDER BY l.expires_at LIMIT $7 ) l WHERE m.depth<=$8 LIMIT $7 ), selected AS MATERIALIZED (
+SELECT w.lease_id,w.acquired_at,w.finished_at FROM windowed w
+CROSS JOIN LATERAL (SELECT i.project_id,i.actor_principal_id FROM issues i WHERE i.organization_id=$1 AND i.id=w.issue_id LIMIT 1) i
+WHERE w.acquired_at<$4 AND w.finished_at>$3 AND i.project_id=ANY($2) AND ($6='' OR i.actor_principal_id=$6) ORDER BY w.acquired_at,w.lease_id LIMIT $5
 ) SELECT '' AS lease_id,$3::timestamptz AS acquired_at,$3::timestamptz AS finished_at,EXISTS(SELECT 1 FROM lease_machines WHERE depth>$8) OR (SELECT count(*) FROM windowed)>=$7 AS clipped UNION ALL SELECT s.*,false FROM selected s ORDER BY acquired_at,lease_id`, s.organization, ids, from, to, diagnosticstore.Limit+1, principal, reportrecords.MaxOverviewCandidateRows+1, reportrecords.MaxReportProjects)
 	if err != nil {
 		return out, mapError(ctx, err)
@@ -167,11 +167,11 @@ const diagnosticsAttemptCandidatesQuery = `WITH completed AS MATERIALIZED (
  WHERE i.project_id=ANY($2) AND a.started_at<$4 AND a.updated_at>=$3 AND ($6='' OR i.actor_principal_id=$6)
  ORDER BY a.updated_at DESC,a.id DESC LIMIT $5
 )
-SELECT '' AS id,'' AS project_id,'' AS native_id,'' AS status,$3::timestamptz AS started_at,$3::timestamptz AS updated_at,NULL::timestamptz AS failed_at,(SELECT count(*) FROM completed)>$8 OR (SELECT count(*) FROM running)>$8 AS clipped
+SELECT '' AS id,'' AS project_id,'' AS native_id,'' AS status,$3::timestamptz AS started_at,$3::timestamptz AS updated_at,NULL::timestamptz AS failed_at,'' AS outcome_event_id,(SELECT count(*) FROM completed)>$8 OR (SELECT count(*) FROM running)>$8 AS clipped
 UNION ALL
-SELECT a.id,a.project_id,a.native_id,a.status,a.started_at,a.updated_at,outcome.recorded_at,false
-FROM selected a LEFT JOIN LATERAL (SELECT f.outcome_event_id FROM report_attempt_facts f WHERE f.organization_id=$1 AND f.attempt_id=a.id LIMIT 1) f ON true
-LEFT JOIN LATERAL (SELECT outcome.recorded_at FROM collaboration_events outcome WHERE outcome.organization_id=$1 AND outcome.id=f.outcome_event_id LIMIT 1) outcome ON true
+SELECT a.id,a.project_id,a.native_id,a.status,a.started_at,a.updated_at,outcome.recorded_at,CASE WHEN f.outcome_event_id=f.latest_event_id THEN f.outcome_event_id ELSE '' END,false
+FROM selected a LEFT JOIN LATERAL (SELECT f.outcome_event_id,f.latest_event_id FROM report_attempt_facts f WHERE f.organization_id=$1 AND f.attempt_id=a.id LIMIT 1) f ON true
+LEFT JOIN LATERAL (SELECT outcome.recorded_at FROM collaboration_events outcome WHERE outcome.organization_id=$1 AND outcome.id=f.outcome_event_id AND f.outcome_event_id<>f.latest_event_id LIMIT 1) outcome ON true
 ORDER BY updated_at DESC,id DESC`
 
 func (s *session) diagnosticAttempts(ctx context.Context, projects []string, from, to time.Time, principal string, out *diagnosticstore.Snapshot) error {
@@ -179,10 +179,12 @@ func (s *session) diagnosticAttempts(ctx context.Context, projects []string, fro
 	if err != nil {
 		return mapError(ctx, err)
 	}
+	var outcomeEventIDs []string
 	for rows.Next() {
 		var attempt diagnosticstore.Attempt
+		var outcomeEventID string
 		var clipped bool
-		if err := rows.Scan(&attempt.ID, &attempt.ProjectID, &attempt.WorkItemID, &attempt.Status, &attempt.StartedAt, &attempt.UpdatedAt, &attempt.FailureAt, &clipped); err != nil {
+		if err := rows.Scan(&attempt.ID, &attempt.ProjectID, &attempt.WorkItemID, &attempt.Status, &attempt.StartedAt, &attempt.UpdatedAt, &attempt.FailureAt, &outcomeEventID, &clipped); err != nil {
 			rows.Close()
 			return mapError(ctx, err)
 		}
@@ -194,6 +196,7 @@ func (s *session) diagnosticAttempts(ctx context.Context, projects []string, fro
 			continue
 		}
 		out.AttemptRecords = append(out.AttemptRecords, attempt)
+		outcomeEventIDs = append(outcomeEventIDs, outcomeEventID)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -201,6 +204,7 @@ func (s *session) diagnosticAttempts(ctx context.Context, projects []string, fro
 	}
 	if len(out.AttemptRecords) > diagnosticstore.AttemptLimit {
 		out.AttemptRecords = out.AttemptRecords[:diagnosticstore.AttemptLimit]
+		outcomeEventIDs = outcomeEventIDs[:diagnosticstore.AttemptLimit]
 		out.Partial = true
 		out.AttemptsPartial = true
 	}
@@ -222,6 +226,43 @@ func (s *session) diagnosticAttempts(ctx context.Context, projects []string, fro
 				return eventstore.ErrInvalidRecord
 			}
 			out.AttemptRecords[index].Event = eventRecord(event)
+			if out.AttemptRecords[index].FailureAt == nil && outcomeEventIDs[index] != "" && event.ID == outcomeEventIDs[index] {
+				at := out.AttemptRecords[index].Event.RecordedAt
+				out.AttemptRecords[index].FailureAt = &at
+			}
+		}
+	}
+	var missingOutcomeIDs []string
+	missingPositions := make(map[string][]int)
+	for index := range out.AttemptRecords {
+		if out.AttemptRecords[index].FailureAt == nil && outcomeEventIDs[index] != "" {
+			id := outcomeEventIDs[index]
+			if _, seen := missingPositions[id]; !seen {
+				missingOutcomeIDs = append(missingOutcomeIDs, id)
+			}
+			missingPositions[id] = append(missingPositions[id], index)
+		}
+	}
+	if len(missingOutcomeIDs) > 0 {
+		outcomeRows, err := s.db.Query(ctx, `SELECT id,recorded_at FROM collaboration_events WHERE organization_id=$1 AND id=ANY($2::text[])`, s.organization, missingOutcomeIDs)
+		if err != nil {
+			return mapError(ctx, err)
+		}
+		for outcomeRows.Next() {
+			var id string
+			var recordedAt time.Time
+			if err := outcomeRows.Scan(&id, &recordedAt); err != nil {
+				outcomeRows.Close()
+				return mapError(ctx, err)
+			}
+			for _, index := range missingPositions[id] {
+				at := recordedAt
+				out.AttemptRecords[index].FailureAt = &at
+			}
+		}
+		outcomeRows.Close()
+		if err := outcomeRows.Err(); err != nil {
+			return mapError(ctx, err)
 		}
 	}
 	for _, attempt := range out.AttemptRecords {
@@ -233,17 +274,34 @@ func (s *session) diagnosticAttempts(ctx context.Context, projects []string, fro
 	return nil
 }
 
+const diagnosticsUsageQuery = `WITH req AS MATERIALIZED (
+ SELECT r.attempt_id,r.project_id FROM unnest($2::text[],$3::text[]) r(attempt_id,project_id) ORDER BY r.attempt_id LIMIT $4
+), current_rows AS MATERIALIZED (
+ SELECT u.attempt_id,u.period,u.provider,u.model,u.cost_estimate AS cost,u.input+u.output AS tokens,u.complete,u.project_id=r.project_id AS owned
+ FROM req r
+ JOIN report_usage_current u ON u.organization_id=$1 AND u.attempt_id=r.attempt_id
+), combined AS (
+ SELECT attempt_id,period,provider,model,cost,tokens,complete,owned FROM current_rows
+ UNION ALL
+ SELECT u.attempt_id,u.period,u.provider,u.model,u.cost_estimate AS cost,u.input+u.output AS tokens,true AS complete,u.project_id=r.project_id AND upper(u.currency)='USD' AS owned
+ FROM req r
+ JOIN attempt_usage u ON u.organization_id=$1 AND u.attempt_id=r.attempt_id
+ WHERE NOT EXISTS (SELECT 1 FROM current_rows c WHERE c.attempt_id=r.attempt_id)
+)
+SELECT u.attempt_id,u.period,u.cost,u.tokens,u.complete,u.owned
+FROM combined u
+ORDER BY u.attempt_id,u.period,u.provider,u.model
+LIMIT $5`
+
 func (s *session) diagnosticUsage(ctx context.Context, out *diagnosticstore.Snapshot) error {
+	if len(out.AttemptRecords) == 0 {
+		return nil
+	}
 	ids, owners := make([]string, len(out.AttemptRecords)), make([]string, len(out.AttemptRecords))
 	for index, attempt := range out.AttemptRecords {
 		ids[index], owners[index] = attempt.ID, string(attempt.ProjectID)
 	}
-	rows, err := s.db.Query(ctx, `SELECT u.attempt_id,u.period,u.cost,u.tokens,u.complete,u.owned FROM (SELECT u.attempt_id,u.period,u.provider,u.model,u.cost,u.tokens,u.complete,u.project_id=r.project_id AND upper(u.currency)='USD' AS owned
- FROM (SELECT r.attempt_id,r.project_id FROM unnest($2::text[],$3::text[]) r(attempt_id,project_id) ORDER BY r.attempt_id LIMIT $4) r
- LEFT JOIN LATERAL (SELECT true AS present FROM report_usage_current c WHERE c.organization_id=$1 AND c.attempt_id=r.attempt_id LIMIT 1) c ON true
- CROSS JOIN LATERAL (SELECT u.attempt_id,u.project_id,u.period,u.provider,u.model,u.input+u.output AS tokens,u.cost_estimate AS cost,u.complete,'USD' AS currency FROM report_usage_current u WHERE c.present AND u.organization_id=$1 AND u.attempt_id=r.attempt_id
- UNION ALL SELECT u.attempt_id,u.project_id,u.period,u.provider,u.model,u.input+u.output,u.cost_estimate,true,u.currency FROM attempt_usage u WHERE c.present IS NULL AND u.organization_id=$1 AND u.attempt_id=r.attempt_id) u LIMIT $5
-) u ORDER BY u.attempt_id,u.period,u.provider,u.model`, s.organization, ids, owners, len(ids), diagnosticstore.Limit+1)
+	rows, err := s.db.Query(ctx, diagnosticsUsageQuery, s.organization, ids, owners, len(ids), diagnosticstore.Limit+1)
 	if err != nil {
 		return mapError(ctx, err)
 	}
@@ -327,7 +385,7 @@ func (s *session) ReadAnalyticsFailurePage(ctx context.Context, q diagnosticstor
  ) SELECT e.*,a.status AS attempt_status,a.started_at AS attempt_started_at,a.updated_at AS attempt_updated_at,coalesce(la.runner_id,'') AS attempt_runner_id,
  coalesce(i.native_id,'') AS item_id,
  coalesce(a.project_id=$2 AND i.native_id=e.work_item_id AND ($6='' OR coalesce(i.actor_principal_id,'')=$6) AND ($7='' OR i.native_id=$7) AND f.failed AND (af.outcome_event_id=e.id OR af.outcome_event_id IS NULL AND af.latest_event_id=e.id),false) AS eligible,
- af.latest_event_id IS NULL OR f.event_id IS NULL AS projection_missing
+ af.latest_event_id IS NULL OR (af.outcome_event_id=e.id OR af.outcome_event_id IS NULL AND af.latest_event_id=e.id) AND f.event_id IS NULL AS projection_missing
  FROM examined e LEFT JOIN attempt_metadata a ON a.attempt_id=e.attempt_id LEFT JOIN item_metadata i ON i.project_id=a.project_id AND i.issue_id=a.issue_id LEFT JOIN attempt_facts af ON af.attempt_id=e.attempt_id
  LEFT JOIN LATERAL(SELECT la.runner_id FROM runner_lease_assignments la WHERE la.organization_id=$1 AND la.lease_id=a.lease_id LIMIT 1)la ON true
  LEFT JOIN LATERAL(SELECT f.event_id,f.failed FROM report_event_facts f WHERE f.organization_id=$1 AND f.event_id=e.id LIMIT 1)f ON true

@@ -605,7 +605,19 @@ func TestEnrolledUpdateOwnerKeepsHeartbeatsAvailable(t *testing.T) {
 	}
 }
 
-func TestHubRuntimeUpdateSchedule(t *testing.T) {
+func TestRuntimeUpdateScheduleAndDrain(t *testing.T) {
+	t.Parallel()
+	t.Run("hub schedule", testHubRuntimeUpdateSchedule)
+	t.Run("idle is conservative", testRuntimeUpdateIdleIsConservative)
+	t.Run("idle reservation blocks dispatch", testRuntimeUpdateIdleReservationBlocksDispatch)
+	t.Run("request update restart uses shutdown drain state", testRequestUpdateRestartUsesShutdownDrainState)
+	t.Run("exec failure preserves claiming", testUpdateRestartExecFailurePreservesClaiming)
+	t.Run("wait for idle honors ceiling", testWaitForRuntimeUpdateIdleHonorsCeiling)
+	t.Run("races manual drain without overwriting owner", testRequestUpdateRestartRacesManualDrainWithoutOverwritingOwner)
+	t.Run("drain ceiling includes selected session levels", testDrainCeilingIncludesSelectedSessionLevels)
+}
+
+func testHubRuntimeUpdateSchedule(t *testing.T) {
 	t.Parallel()
 	identityPath := filepath.Join(t.TempDir(), "private", "runner.json")
 	identity, err := runnerauth.Initialize(identityPath, "https://hub.example.test")
@@ -665,7 +677,7 @@ func TestHubRuntimeUpdateSchedule(t *testing.T) {
 	}
 }
 
-func TestRuntimeUpdateIdleIsConservative(t *testing.T) {
+func testRuntimeUpdateIdleIsConservative(t *testing.T) {
 	t.Parallel()
 
 	if runtimeUpdateIdle(context.Background(), nil) {
@@ -737,7 +749,7 @@ func TestRuntimeUpdateIdleIsConservative(t *testing.T) {
 	})
 }
 
-func TestRuntimeUpdateIdleReservationBlocksDispatch(t *testing.T) {
+func testRuntimeUpdateIdleReservationBlocksDispatch(t *testing.T) {
 	t.Parallel()
 
 	candidates := []scheduler.ProjectCandidate{{ID: "detent"}, {ID: "video", Pool: "video"}}
@@ -779,7 +791,7 @@ func TestRuntimeUpdateIdleReservationBlocksDispatch(t *testing.T) {
 	}
 }
 
-func TestRequestUpdateRestartUsesShutdownDrainState(t *testing.T) {
+func testRequestUpdateRestartUsesShutdownDrainState(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -836,7 +848,7 @@ func TestRequestUpdateRestartUsesShutdownDrainState(t *testing.T) {
 	}
 }
 
-func TestUpdateRestartExecFailurePreservesClaiming(t *testing.T) {
+func testUpdateRestartExecFailurePreservesClaiming(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name          string
@@ -927,7 +939,7 @@ func TestUpdateRestartExecFailurePreservesClaiming(t *testing.T) {
 	}
 }
 
-func TestWaitForRuntimeUpdateIdleHonorsCeiling(t *testing.T) {
+func testWaitForRuntimeUpdateIdleHonorsCeiling(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -968,7 +980,7 @@ func TestWaitForRuntimeUpdateIdleHonorsCeiling(t *testing.T) {
 	}
 }
 
-func TestRequestUpdateRestartRacesManualDrainWithoutOverwritingOwner(t *testing.T) {
+func testRequestUpdateRestartRacesManualDrainWithoutOverwritingOwner(t *testing.T) {
 	t.Parallel()
 
 	for range 100 {
@@ -997,7 +1009,7 @@ func TestRequestUpdateRestartRacesManualDrainWithoutOverwritingOwner(t *testing.
 	}
 }
 
-func TestDrainCeilingIncludesSelectedSessionLevels(t *testing.T) {
+func testDrainCeilingIncludesSelectedSessionLevels(t *testing.T) {
 	t.Parallel()
 	for _, hours := range []int{12, 24} {
 		t.Run((time.Duration(hours) * time.Hour).String(), func(t *testing.T) {

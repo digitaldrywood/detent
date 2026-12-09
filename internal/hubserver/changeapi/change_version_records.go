@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/labstack/echo/v4"
 
@@ -103,6 +104,7 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 	if err != nil {
 		return nil, err
 	}
+	now = now.UTC().Truncate(time.Microsecond)
 	approval, err := authority.Prepare(ctx, scope, change, request, now)
 	if err != nil {
 		return nil, err

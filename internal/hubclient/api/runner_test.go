@@ -170,6 +170,191 @@ func TestRunnerAvailabilityHeartbeatAndClaim(t *testing.T) {
 	if _, ok := client.nativeLeases.Load(native.base() + "/" + string(lease.WorkItemID)); ok {
 		t.Fatal("released claim retained its lease")
 	}
+
+	for _, cacheCase := range []struct {
+		name            string
+		unwritableCache bool
+	}{
+		{name: "writable cache"},
+		{name: "unwritable cache", unwritableCache: true},
+	} {
+		t.Run(cacheCase.name, func(t *testing.T) {
+			t.Parallel()
+			casePath := filepath.Join(t.TempDir(), "private", "runner.json")
+			caseFile, err := runnerauth.Initialize(casePath, "https://hub.example.test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			caseFile.Identity.OrganizationID = "org_test"
+			caseFile.Identity.ExpiresAt = time.Now().Add(24 * time.Hour)
+			if err := runnerauth.Save(casePath, caseFile); err != nil {
+				t.Fatal(err)
+			}
+			if cacheCase.unwritableCache {
+				if err := os.Mkdir(runnerauth.RoutingCachePath(casePath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			type heartbeatRecord struct {
+				Capacity         int  `json:"capacity"`
+				SettingsRejected bool `json:"settings_rejected"`
+			}
+			var heartbeats []heartbeatRecord
+			caseClaims := 0
+			currentSnapshot := runnerauth.RoutingSnapshot{
+				RunnerID: caseFile.Identity.RunnerID,
+				Revision: 1,
+				Routing: runnerauth.Routing{
+					DisplayName:           "Runner",
+					State:                 "active",
+					IsolationTier:         "native-trusted",
+					CapacityLimit:         3,
+					ProjectCapacityLimits: map[tracker.ProjectID]int{"prj_paused": 0},
+					Availability:          runnerauth.Availability{Timezone: "UTC", Windows: []string{"Mon-Sun 00:00-24:00"}, WindowSlots: map[string]int{"Mon-Sun 00:00-24:00": 2}},
+				}.Normalized(),
+			}
+			caseTransport := executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+				body := `{}`
+				switch {
+				case strings.HasSuffix(request.URL.Path, "/capabilities"):
+					body = `{"features":[]}`
+				case strings.HasSuffix(request.URL.Path, "/heartbeat"):
+					var record heartbeatRecord
+					if err := json.NewDecoder(request.Body).Decode(&record); err != nil {
+						return nil, err
+					}
+					heartbeats = append(heartbeats, record)
+					encoded, err := json.Marshal(currentSnapshot)
+					if err != nil {
+						return nil, err
+					}
+					body = string(encoded)
+				case strings.HasSuffix(request.URL.Path, "/claims"):
+					caseClaims++
+					body = `{"lease_id":"lease_example","work_item_id":"wi_example","fencing_token":"1","isolation_policy":{"tier":"native-trusted"},"dependency_ready":true}`
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: request}, nil
+			})
+
+			caseClient, err := New(Config{URL: caseFile.HubURL, IdentityFile: casePath, HTTPClient: &http.Client{Transport: caseTransport}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			caseNative, err := caseClient.Native("org_test", "prj_test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			caseMachine := Machine{ID: caseFile.Identity.MachineID, Capacity: 3, Version: "test"}
+
+			if err := caseNative.HeartbeatMachine(t.Context(), caseMachine); err != nil {
+				t.Fatalf("initial heartbeat failed: %v", err)
+			}
+			if caseClient.RoutingRevision() != 1 || caseClient.IsolationTier() != "native-trusted" || !caseClient.ProjectAtZeroCapacity("prj_paused") || caseClient.ProjectAtZeroCapacity("prj_test") {
+				t.Fatalf("applied routing mismatch: rev=%d tier=%q paused=%v active=%v", caseClient.RoutingRevision(), caseClient.IsolationTier(), caseClient.ProjectAtZeroCapacity("prj_paused"), caseClient.ProjectAtZeroCapacity("prj_test"))
+			}
+			heartbeats = nil
+			if err := caseNative.HeartbeatMachine(t.Context(), caseMachine); err != nil {
+				t.Fatalf("follow-up heartbeat failed: %v", err)
+			}
+			if len(heartbeats) != 1 || heartbeats[0].SettingsRejected || heartbeats[0].Capacity != 2 {
+				t.Fatalf("follow-up heartbeat = %+v, want accepted capacity 2", heartbeats)
+			}
+			if _, err := caseNative.Claim(t.Context(), tracker.NativeClaim{}); err != nil || caseClaims != 1 {
+				t.Fatalf("eligible claim = %v, calls = %d", err, caseClaims)
+			}
+
+			currentSnapshot = runnerauth.RoutingSnapshot{
+				RunnerID: caseFile.Identity.RunnerID,
+				Revision: 2,
+				Routing: runnerauth.Routing{
+					DisplayName:   "Runner",
+					State:         "paused",
+					IsolationTier: "native-trusted",
+					CapacityLimit: 3,
+				},
+			}
+			if err := caseNative.HeartbeatMachine(t.Context(), caseMachine); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("invalid routing error = %v, want ErrUnavailable", err)
+			}
+			if caseClient.RoutingRevision() != 1 || caseClient.IsolationTier() != "native-trusted" {
+				t.Fatalf("invalid routing overwrote applied state: rev=%d tier=%q", caseClient.RoutingRevision(), caseClient.IsolationTier())
+			}
+
+			currentSnapshot = runnerauth.RoutingSnapshot{
+				RunnerID: caseFile.Identity.RunnerID,
+				Revision: 3,
+				Routing: runnerauth.Routing{
+					DisplayName:           "Runner",
+					State:                 "active",
+					IsolationTier:         "sandbox",
+					CapacityLimit:         3,
+					ProjectCapacityLimits: map[tracker.ProjectID]int{"prj_paused": 0},
+					Availability:          runnerauth.Availability{Timezone: "UTC", Windows: []string{"Mon-Sun 00:00-24:00"}, WindowSlots: map[string]int{"Mon-Sun 00:00-24:00": 0}},
+				}.Normalized(),
+			}
+			heartbeats = nil
+			if err := caseNative.HeartbeatMachine(t.Context(), caseMachine); err != nil {
+				t.Fatalf("recovery heartbeat failed: %v", err)
+			}
+			if len(heartbeats) < 2 || !heartbeats[0].SettingsRejected || heartbeats[len(heartbeats)-1].SettingsRejected || heartbeats[len(heartbeats)-1].Capacity != 0 {
+				t.Fatalf("recovery heartbeats = %+v, want rejected then accepted capacity 0", heartbeats)
+			}
+			if caseClient.RoutingRevision() != 3 || caseClient.IsolationTier() != "sandbox" {
+				t.Fatalf("recovered routing mismatch: rev=%d tier=%q", caseClient.RoutingRevision(), caseClient.IsolationTier())
+			}
+			if _, err := caseNative.Claim(t.Context(), tracker.NativeClaim{}); !errors.Is(err, ErrNoClaimableWork) || caseClaims != 1 {
+				t.Fatalf("paused claim = %v, calls = %d", err, caseClaims)
+			}
+
+			emptyPath := filepath.Join(t.TempDir(), "private", "runner.json")
+			emptyFile, err := runnerauth.Initialize(emptyPath, caseFile.HubURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			emptyFile.Identity.OrganizationID = "org_test"
+			emptyFile.Identity.ExpiresAt = time.Now().Add(24 * time.Hour)
+			if err := runnerauth.Save(emptyPath, emptyFile); err != nil {
+				t.Fatal(err)
+			}
+			if cacheCase.unwritableCache {
+				if err := os.Mkdir(runnerauth.RoutingCachePath(emptyPath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			secondClient, err := New(Config{URL: emptyFile.HubURL, IdentityFile: emptyPath, HTTPClient: &http.Client{Transport: caseTransport}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			secondNative, err := secondClient.Native("org_test", "prj_test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if secondClient.RoutingRevision() != 0 || secondClient.IsolationTier() != "" {
+				t.Fatalf("empty runner state before heartbeat: rev=%d tier=%q", secondClient.RoutingRevision(), secondClient.IsolationTier())
+			}
+			if _, err := secondNative.Claim(t.Context(), tracker.NativeClaim{}); !errors.Is(err, ErrUnavailable) || caseClaims != 1 {
+				t.Fatalf("claim before routing arrived = %v, calls = %d", err, caseClaims)
+			}
+			currentSnapshot.RunnerID = emptyFile.Identity.RunnerID
+			currentSnapshot.Revision = 4
+			currentSnapshot.Routing.IsolationTier = "native-trusted"
+			currentSnapshot.Routing.Availability = runnerauth.Availability{Timezone: "UTC", Windows: []string{"Mon-Sun 00:00-24:00"}, WindowSlots: map[string]int{"Mon-Sun 00:00-24:00": 2}}
+			heartbeats = nil
+			if err := secondNative.HeartbeatMachine(t.Context(), Machine{ID: emptyFile.Identity.MachineID, Capacity: 3, Version: "test"}); err != nil {
+				t.Fatalf("empty runner heartbeat failed: %v", err)
+			}
+			if secondClient.RoutingRevision() != 4 || secondClient.IsolationTier() != "native-trusted" || !secondClient.ProjectAtZeroCapacity("prj_paused") {
+				t.Fatalf("reconstructed routing mismatch: rev=%d tier=%q paused=%v", secondClient.RoutingRevision(), secondClient.IsolationTier(), secondClient.ProjectAtZeroCapacity("prj_paused"))
+			}
+			if len(heartbeats) < 2 || heartbeats[len(heartbeats)-1].SettingsRejected || heartbeats[len(heartbeats)-1].Capacity != 2 {
+				t.Fatalf("empty runner heartbeats = %+v, want accepted capacity 2", heartbeats)
+			}
+			if _, err := secondNative.Claim(t.Context(), tracker.NativeClaim{}); err != nil || caseClaims != 2 {
+				t.Fatalf("reconstructed claim = %v, calls = %d", err, caseClaims)
+			}
+		})
+	}
 }
 
 func TestUnchangedCredentialReadLeavesLockMetadataUnwritten(t *testing.T) {

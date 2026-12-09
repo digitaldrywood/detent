@@ -23,7 +23,6 @@ const (
 	localProgressPatchLimit  = 8 << 20
 	worktreeReworkBasePrefix = reviewcommand.WorktreeReworkBasePrefix
 	worktreeReworkDefaultRef = reviewcommand.WorktreeReworkDefaultRef
-	worktreeReworkPendingRef = worktreeReworkBasePrefix + "pending"
 )
 
 type LocalProgressProvider interface {

@@ -354,6 +354,7 @@ func (s *Service) registerRunnerRoutes(e *echo.Echo) {
 	e.GET(runnerBase, s.listRunnerRouting, admin)
 	e.GET(runnerBase+"/:runner/routing", s.getRunnerRouting, s.requireAPIScope(hubapi.APIScopeWorker, hubapi.APIScopeAdmin))
 	e.PUT(runnerBase+"/:runner/routing", s.updateRunnerRouting, admin)
+	e.PUT(runnerBase+"/:runner/state", s.updateRunnerSelfState, worker)
 	e.PUT(runnerBase+"/:runner/capacity", s.updateRunnerCapacity, admin)
 	e.PUT("/api/v2/organizations/:organization/machines/:machine/routing", s.updateRunnerHost, admin)
 	e.POST(hubapi.NativeBase+"/leases/:lease/validate", s.validateRunnerLease, s.RequireNativeScope(hubapi.APIScopeWorker))
@@ -472,6 +473,7 @@ func (s *Service) runnerUpdateService() *runnerupdate.Service {
 		Repository: s.config.TenantRepository, Now: s.config.Clock, Version: s.config.Version,
 		ReleaseClient: s.config.RunnerReleaseClient, VerifySignature: s.config.Deps().VerifyReleaseSignature,
 		Published: &s.runnerPublishedReleases, ApplyUsage: s.ApplyRunnerTenantUsage, Details: s.RunDetailStore, ContentContext: s.ContentContext,
+		OnUrgentMarked: s.wakeSpritesForUrgentUpdate,
 	})
 }
 func minimumRunnerVersion(version string) string { return runnerupdate.MinimumVersion(version) }

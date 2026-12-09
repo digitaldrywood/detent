@@ -68,6 +68,10 @@ func (s *Service) updateRunnerRouting(c echo.Context) error {
 	return s.runnerRoutingDeps().UpdateRunnerRouting(c)
 }
 
+func (s *Service) updateRunnerSelfState(c echo.Context) error {
+	return s.runnerRoutingDeps().UpdateRunnerSelfState(c)
+}
+
 func (s *Service) updateRunnerRoutingCommand(ctx context.Context, scope hubscope.NativeScope, resource string, request runnerRoutingRequest) (any, error) {
 	return s.runnerRoutingDeps().UpdateRunnerRoutingCommand(ctx, scope, resource, runnerfleet.RunnerRoutingRequest(request))
 }

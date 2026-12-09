@@ -294,11 +294,12 @@ Tool annotations remain descriptive: `readOnlyHint` and `destructiveHint` let th
 client decide when to prompt. Claude Code, Codex and other clients own their local
 confirmation policy. Use a narrower API key to limit a client's authority.
 
-Luna's browser client shows proposed changes inline in the conversation and asks
-for confirmation by default. **Ask me to confirm chat changes** is a per-user,
-per-browser preference. Turning it off makes that client submit proposed calls
-directly. The server stores conversation messages, not pending approval actions;
-submitted calls are checked against current authority and expected revisions.
+Luna's browser client shows proposed changes inline in the conversation and
+requires explicit approval or cancellation through the authenticated
+conversation action owner. Both completion and cancellation are recorded
+durably in the conversation so every browser for the same authorized actor
+agrees on the proposal state; submitted calls are checked against current
+authority, durable decisions and expected revisions.
 
 `action_result` remains a bounded read of completed connection receipts for
 credential delivery and attachment object-deletion status. It never executes a

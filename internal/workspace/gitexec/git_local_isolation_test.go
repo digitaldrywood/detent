@@ -15,10 +15,13 @@ func TestIsLocalGitCommandAndApplyLocalIsolation(t *testing.T) {
 		wantLocal bool
 	}{
 		{name: "cat-file blob", args: []string{"git", "-C", "/repo", "cat-file", "blob", "abc"}, wantLocal: true},
+		{name: "cat-file batch-check is fenced", args: []string{"git", "-C", "/repo", "cat-file", "--batch-check=%(objectname) %(objecttype)"}, wantLocal: false},
 		{name: "cat-file filters is fenced", args: []string{"git", "-C", "/repo", "cat-file", "--filters", "HEAD:file.go"}, wantLocal: false},
 		{name: "symbolic-ref read", args: []string{"git", "-C", "/repo", "symbolic-ref", "--quiet", "--short", "HEAD"}, wantLocal: true},
 		{name: "symbolic-ref write is fenced", args: []string{"git", "-C", "/repo", "symbolic-ref", "HEAD", "refs/heads/other"}, wantLocal: false},
 		{name: "symbolic-ref abbreviated delete is fenced", args: []string{"git", "-C", "/repo", "symbolic-ref", "--del", "HEAD"}, wantLocal: false},
+		{name: "for-each-ref bounded refname is local", args: []string{"git", "-C", "/repo", "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes"}, wantLocal: true},
+		{name: "for-each-ref unbounded is fenced", args: []string{"git", "-C", "/repo", "for-each-ref", "--format=%(refname)", "refs/remotes"}, wantLocal: false},
 		{name: "for-each-ref is fenced", args: []string{"git", "-C", "/repo", "for-each-ref", "--format=%(signature:grade)", "refs/heads"}, wantLocal: false},
 		{name: "diff-tree raw", args: []string{"git", "-C", "/repo", "diff-tree", "--root", "--no-commit-id", "--raw", "--no-abbrev", "--no-renames", "-r", "-m", "-z", "abc"}, wantLocal: true},
 		{name: "diff-tree output file is fenced", args: []string{"git", "-C", "/repo", "diff-tree", "--output=/tmp/out", "abc"}, wantLocal: false},

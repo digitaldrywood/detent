@@ -4426,6 +4426,7 @@ type ProjectOnboardingPage struct {
 	PageRunnersItemLocalChecksValueBackendSignInItemKind      []string
 	PageRunnersItemLocalChecksValueBackendS605ef26c606d9b86   []string
 	PageRunnersItemLocalChecksValueBackendSignIn              []int64
+	PageRunnersItemRunnerCheckOnly                            []bool
 }
 
 type ProjectOnboardingPageAccess struct {
@@ -4776,12 +4777,26 @@ type RemoteCheckJob struct {
 	UpdatedAt           time.Time
 }
 
-type ReportAttemptFact struct {
+type ReportActivityTypicalRollup struct {
 	OrganizationID tracker.OrganizationID
-	AttemptID      string
-	FirstEventID   string
-	LatestEventID  string
-	OutcomeEventID *string
+	ProjectID      tracker.ProjectID
+	WindowDays     int32
+	LaneName       string
+	SampleCount    int32
+	SecondsSum     float64
+	P50Seconds     float64
+	P90Seconds     float64
+	Partial        bool
+	RefreshedAt    time.Time
+}
+
+type ReportAttemptFact struct {
+	OrganizationID  tracker.OrganizationID
+	AttemptID       string
+	FirstEventID    string
+	LatestEventID   string
+	OutcomeEventID  *string
+	EventsCompacted bool
 }
 
 type ReportEscapeFact struct {
@@ -4825,6 +4840,10 @@ type ReportEventFact struct {
 	PhaseTimingStatus       string
 	ActivityStage           string
 	ActivityNoChangeStatus  string
+	RuntimePhase            string
+	PhaseStartedAt          *time.Time
+	PhasesDropped           int32
+	PhaseTimingLive         string
 }
 
 type ReportHourlyActor struct {
@@ -5472,6 +5491,14 @@ type RunnerProjectSkill struct {
 	UserInvocable  bool
 	Invocation     string
 	ReportedAt     time.Time
+}
+
+type RunnerProjectSkillReport struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	RunnerID       string
+	ReportedAt     time.Time
+	HasSkills      bool
 }
 
 type RunnerProviderModelEffort struct {

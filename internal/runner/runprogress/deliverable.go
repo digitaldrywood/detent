@@ -178,14 +178,11 @@ func deliverableToolKey(update Update) string {
 	return strings.TrimSpace(update.TurnID) + "\x00" + strings.TrimSpace(update.Tool)
 }
 
-func deliverableOperationClass(tool string, command string, deliverableRecoveryBranch string) string {
+func deliverableOperationClass(tool string, command string, _ string) string {
 	lowerTool := strings.ToLower(strings.TrimSpace(tool))
 	lowerCommand := strings.ToLower(strings.TrimSpace(command))
 	if GitPushCommand(lowerCommand) {
 		return "push"
-	}
-	if pullRequestLookupCommand(lowerTool, lowerCommand, deliverableRecoveryBranch) {
-		return "pull_request_lookup"
 	}
 	if pullRequestCommand(lowerCommand) ||
 		(strings.Contains(lowerTool, "pull_request") &&
@@ -204,99 +201,10 @@ func newDeliverableToolInvocation(tool string, command string, deliverableRecove
 	}
 }
 
-func pullRequestLookupCommand(tool string, arguments string, branch string) bool {
-	branch = strings.ToLower(strings.TrimSpace(branch))
-	if branch == "" || !strings.Contains(arguments, branch) {
-		return false
-	}
-	if strings.Contains(tool, "list_pull_requests") {
-		return true
-	}
-	return strings.Contains(tool, "search_issues") && (strings.Contains(arguments, "is:pr") || strings.Contains(arguments, "pull_request"))
-}
-
-func PullRequestLookupAdopts(update Update, branch string) bool {
-	branch = strings.TrimSpace(branch)
-	if branch == "" {
-		return false
-	}
-	for _, raw := range []string{update.Delta, update.BackendErrorBody, update.BackendErrorMessage} {
-		var payload any
-		if json.Unmarshal([]byte(strings.TrimSpace(raw)), &payload) == nil && pullRequestPayloadMatchesHead(payload, branch) {
-			return true
-		}
-	}
-	return false
-}
-
-func pullRequestPayloadMatchesHead(payload any, branch string) bool {
-	switch value := payload.(type) {
-	case []any:
-		for _, item := range value {
-			if pullRequestPayloadMatchesHead(item, branch) {
-				return true
-			}
-		}
-	case map[string]any:
-		if pullRequestObjectMatchesHead(value, branch) {
-			return true
-		}
-		for _, nested := range value {
-			if pullRequestPayloadMatchesHead(nested, branch) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func pullRequestObjectMatchesHead(value map[string]any, branch string) bool {
-	if !pullRequestObject(value) {
-		return false
-	}
-	for _, key := range []string{"head_ref_name", "headRefName", "head_branch", "headBranch", "source_branch", "sourceBranch"} {
-		if stringValue(value[key]) == branch {
-			return true
-		}
-	}
-	switch head := value["head"].(type) {
-	case string:
-		return strings.TrimSpace(head) == branch
-	case map[string]any:
-		for _, key := range []string{"ref", "name", "branch"} {
-			if stringValue(head[key]) == branch {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func pullRequestObject(value map[string]any) bool {
-	for _, key := range []string{"url", "html_url", "htmlUrl"} {
-		if strings.Contains(strings.ToLower(stringValue(value[key])), "/pull/") {
-			return true
-		}
-	}
-	if strings.EqualFold(stringValue(value["type"]), "pull_request") || strings.EqualFold(stringValue(value["kind"]), "pull_request") {
-		return true
-	}
-	_, ok := value["pull_request"]
-	return ok
-}
-
-func stringValue(value any) string {
-	text, ok := value.(string)
-	if !ok {
-		return ""
-	}
-	return strings.TrimSpace(text)
-}
-
 func deliverableInvocationOperation(invocation deliverableToolInvocation) string {
 	tool := strings.TrimSpace(invocation.tool)
 	lowerTool := strings.ToLower(tool)
-	if strings.Contains(lowerTool, "pull_request") || strings.Contains(lowerTool, "search_issues") || strings.Contains(lowerTool, "list_pull_requests") {
+	if strings.Contains(lowerTool, "pull_request") {
 		return tool
 	}
 	lowerCommand := strings.ToLower(invocation.command)

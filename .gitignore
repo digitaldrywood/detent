@@ -17,3 +17,4 @@ detent-release.key
 /config.reference.yaml
 
 /static/release-notes.json
+/macos/DetentRunnerMenu/.build/

@@ -22,6 +22,7 @@ func TestLocalGitReviewWorkspaceCleanup(t *testing.T) {
 	for _, recorded := range []bool{false, true} {
 		for _, mode := range []string{"closed", "current review", "published review", "edited published review", "live worker", "live lease", "checkpoint", "main checkpoint", "unpushed"} {
 			t.Run(fmt.Sprintf("%s/recorded=%v", mode, recorded), func(t *testing.T) {
+				t.Parallel()
 				source := initSourceRepo(t)
 				publishCleanupSource(t, source)
 				backend, err := NewLocalGit(LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: source, AutoBranch: true})
@@ -85,14 +86,6 @@ func TestLocalGitReviewWorkspaceCleanup(t *testing.T) {
 							if mode == "unpushed" {
 								runGit(t, info.Path, "add", "README.md")
 								runGit(t, info.Path, "commit", "-m", "unpublished source")
-							} else {
-								plan, err := backend.PrepareCheckpoint(t.Context(), info, candidate)
-								if err != nil {
-									t.Fatal(err)
-								}
-								if err := WriteCheckpointRecord(plan, CheckpointRecord{Status: "local_only", Published: false}); err != nil {
-									t.Fatal(err)
-								}
 							}
 						}
 					}
@@ -115,7 +108,7 @@ func TestLocalGitReviewWorkspaceCleanup(t *testing.T) {
 					}
 				}
 				if published {
-					if count, err := retainedGitCommitCount(t.Context(), infos[1].Path, "HEAD"); err != nil || count == 0 {
+					if count, err := retainedGitCommitCount(t.Context(), infos[1].Path, "HEAD", infos[1].PublishBranch()); err != nil || count == 0 {
 						t.Fatalf("fixture review must be absent from Git remotes: count=%d error=%v", count, err)
 					}
 				}

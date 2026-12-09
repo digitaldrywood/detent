@@ -18,6 +18,7 @@ import (
 )
 
 func TestOrganizationModelUpdatesWaitForProjectModelValidation(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1})
 	org := tracker.OrganizationID("org_models_lock")
@@ -64,6 +65,7 @@ func TestOrganizationModelUpdatesWaitForProjectModelValidation(t *testing.T) {
 }
 
 func TestOrganizationModelsEnforceTenantRevisionAndRollback(t *testing.T) {
+	t.Parallel()
 	admin := pgstoretest.Template.Database(t)
 	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {

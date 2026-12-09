@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -948,19 +947,4 @@ func (o *Orchestrator) finishImplementDependencyDeferral(
 		Event:   "implement_dependency_deferred",
 		Message: "deferred " + issueLabel(issue) + " while declared dependencies remain unresolved",
 	})
-}
-
-func appendQuotedEvidence(b *strings.Builder, label string, values []string) {
-	if len(values) == 0 {
-		return
-	}
-	b.WriteString("\n- ")
-	b.WriteString(label)
-	b.WriteString(": ")
-	for index, value := range values {
-		if index > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteString(strconv.Quote(value))
-	}
 }

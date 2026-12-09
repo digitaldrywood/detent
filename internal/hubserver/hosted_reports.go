@@ -13,6 +13,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
+	"github.com/digitaldrywood/detent/internal/hubserver/activity"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/reportstore"
@@ -231,39 +232,38 @@ func (s *Service) ReportRollupMaintenanceFeature() hubmaintenance.Feature {
 			cur.mu.Lock()
 			defer cur.mu.Unlock()
 			if cur.generation != selected.Generation {
-				cur.generation = selected.Generation
-				cur.step = 0
+				cur.generation, cur.step = selected.Generation, 0
 			}
-			org := tracker.OrganizationID(selected.Organization)
-			now := time.Now().UTC()
+			org, now := tracker.OrganizationID(selected.Organization), time.Now().UTC()
 			if s.config.Clock != nil {
 				now = s.config.Clock().UTC()
 			}
 			var projects []reportstore.ReportProjectMeta
 			err := s.config.TenantRepository.ReadTenant(ctx, org, corestore.Background, func(reader tenantstore.Reader) error {
-				rollupReader, ok := reader.(reportstore.RollupReader)
-				if !ok {
-					return nil
+				if rollupReader, ok := reader.(reportstore.RollupReader); ok {
+					var err error
+					projects, err = rollupReader.ListActiveReportProjectMeta(ctx, reportRollupMaxActive)
+					return err
 				}
-				var err error
-				projects, err = rollupReader.ListActiveReportProjectMeta(ctx, reportRollupMaxActive)
-				return err
+				return nil
 			})
 			if err != nil || len(projects) == 0 {
 				return hubmaintenance.Outcome{Items: 1}, err
 			}
 			target := projects[cur.step%len(projects)]
 			if err := s.config.TenantRepository.WriteTenant(ctx, org, corestore.Background, func(writer tenantstore.Writer) error {
-				rollupWriter, ok := writer.(reportstore.RollupWriter)
-				if !ok {
-					return nil
+				if rollupWriter, ok := writer.(reportstore.RollupWriter); ok {
+					return rollupWriter.RefreshReportShippedRollup(ctx, target.ProjectID, now)
 				}
-				return rollupWriter.RefreshReportShippedRollup(ctx, target.ProjectID, now)
+				return nil
 			}); err != nil {
 				return hubmaintenance.Outcome{Items: 1}, err
 			}
 			if err := s.RefreshReportHourlyRollupsSlice(ctx, org, target.ProjectID, target.CreatedAt, now); err != nil {
 				s.config.Logger.WarnContext(ctx, "refresh report hourly rollups", "project_id", target.ProjectID, "error", err)
+			}
+			if err := activity.RefreshProjectTypicalRollup(ctx, s.config.TenantRepository, org, target.ProjectID, now); err != nil {
+				s.config.Logger.WarnContext(ctx, "refresh activity typical rollups", "project_id", target.ProjectID, "error", err)
 			}
 			cur.step++
 			return hubmaintenance.Outcome{Progress: true, Items: 1}, nil

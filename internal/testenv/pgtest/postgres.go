@@ -64,19 +64,58 @@ type binaryCluster struct {
 	closed  bool
 }
 
+type schemaFingerprint struct {
+	classes     int
+	attributes  int
+	constraints int
+	triggers    int
+	rls         int
+	forceRLS    int
+	policies    int
+	procs       int
+	classACLs   string
+	procACLs    string
+	schemaACLs  string
+	databaseACL string
+}
+
+func readSchemaFingerprint(ctx context.Context, db *sql.DB) (schemaFingerprint, error) {
+	var fp schemaFingerprint
+	err := db.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')),
+		(SELECT count(*) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE a.attnum > 0 AND NOT a.attisdropped AND n.nspname NOT IN ('pg_catalog', 'information_schema')),
+		(SELECT count(*) FROM pg_constraint con JOIN pg_namespace n ON n.oid = con.connamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')),
+		(SELECT count(*) FROM pg_trigger tg JOIN pg_class c ON c.oid = tg.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE NOT tg.tgisinternal AND n.nspname NOT IN ('pg_catalog', 'information_schema')),
+		(SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relrowsecurity AND n.nspname NOT IN ('pg_catalog', 'information_schema')),
+		(SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relforcerowsecurity AND n.nspname NOT IN ('pg_catalog', 'information_schema')),
+		(SELECT count(*) FROM pg_policy),
+		(SELECT count(*) FROM pg_proc pr JOIN pg_namespace n ON n.oid = pr.pronamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')),
+		COALESCE((SELECT md5(string_agg(n.nspname || ':' || c.relname || ':' || c.relowner::text || ':' || COALESCE(c.relacl::text, ''), E'\n' ORDER BY n.nspname, c.relname)) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'), ''),
+		COALESCE((SELECT md5(string_agg(n.nspname || ':' || pr.proname || ':' || oidvectortypes(pr.proargtypes) || ':' || pr.proowner::text || ':' || COALESCE(pr.proacl::text, ''), E'\n' ORDER BY n.nspname, pr.proname, oidvectortypes(pr.proargtypes))) FROM pg_proc pr JOIN pg_namespace n ON n.oid = pr.pronamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'), ''),
+		COALESCE((SELECT md5(string_agg(n.nspname || ':' || n.nspowner::text || ':' || COALESCE(n.nspacl::text, ''), E'\n' ORDER BY n.nspname)) FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'), ''),
+		(SELECT d.datdba::text || ':' || COALESCE(d.datacl::text, '') FROM pg_database d WHERE d.datname = current_database())`).Scan(
+		&fp.classes, &fp.attributes, &fp.constraints, &fp.triggers, &fp.rls, &fp.forceRLS, &fp.policies, &fp.procs,
+		&fp.classACLs, &fp.procACLs, &fp.schemaACLs, &fp.databaseACL)
+	return fp, err
+}
+
 type Template struct {
-	cluster   *binaryCluster
-	once      sync.Once
-	migrate   func(context.Context, *sql.DB) error
-	server    *server
-	name      string
-	err       error
-	prepareMu sync.Mutex
-	prepared  []string
-	preparing int
-	requests  int
-	closing   bool
-	prepares  sync.WaitGroup
+	cluster     *binaryCluster
+	once        sync.Once
+	migrate     func(context.Context, *sql.DB) error
+	reuse       bool
+	truncateSQL string
+	fingerprint schemaFingerprint
+	server      *server
+	name        string
+	err         error
+	prepareMu   sync.Mutex
+	prepared    []string
+	idle        []string
+	preparing   int
+	requests    int
+	closing     bool
+	prepares    sync.WaitGroup
 }
 
 type server struct {
@@ -96,6 +135,12 @@ func NewTemplate(migrate func(context.Context, *sql.DB) error) *Template {
 		processCluster.tempDir = os.TempDir()
 	}
 	processCluster.mu.Unlock()
+	return p
+}
+
+func NewPooledTemplate(migrate func(context.Context, *sql.DB) error) *Template {
+	p := NewTemplate(migrate)
+	p.reuse = true
 	return p
 }
 
@@ -119,7 +164,7 @@ func (p *Template) DatabaseContext(ctx context.Context, t testing.TB) *sql.DB {
 	if p.err != nil {
 		t.Fatalf("initialize PostgreSQL fixture: %v", p.err)
 	}
-	db, cleanup, err := p.clone(ctx, func(context.Context, *sql.DB) error { return nil })
+	db, cleanup, err := p.cloneFor(ctx, t.Failed, func(context.Context, *sql.DB) error { return nil })
 	if err != nil {
 		t.Fatalf("clone PostgreSQL fixture: %v", err)
 	}
@@ -237,6 +282,9 @@ func (p *Template) initialize(ctx context.Context, selection string) (resultErr 
 	if err == nil {
 		err = p.migrate(ctx, db)
 	}
+	if err == nil && p.reuse {
+		err = p.inspectReusableTables(ctx, db)
+	}
 	if err = errors.Join(err, db.Close()); err != nil {
 		return fmt.Errorf("migrate PostgreSQL template: %w", err)
 	}
@@ -245,16 +293,101 @@ func (p *Template) initialize(ctx context.Context, selection string) (resultErr 
 	return err
 }
 
-func (p *Template) clone(ctx context.Context, setup func(context.Context, *sql.DB) error) (_ *sql.DB, _ func(context.Context) error, resultErr error) {
+func (p *Template) inspectReusableTables(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, "RESET ROLE"); err != nil {
+		return err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT schemaname, tablename FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND tablename <> 'goose_db_version' ORDER BY schemaname, tablename`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var tables []string
+	for rows.Next() {
+		var schema, table string
+		if err := rows.Scan(&schema, &table); err != nil {
+			return err
+		}
+		tables = append(tables, pgx.Identifier{schema, table}.Sanitize())
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(tables) == 0 {
+		p.reuse = false
+		return nil
+	}
+	for _, table := range tables {
+		var nonEmpty bool
+		if err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM "+table+")").Scan(&nonEmpty); err != nil {
+			return err
+		}
+		if nonEmpty {
+			p.reuse = false
+			return nil
+		}
+	}
+	fp, err := readSchemaFingerprint(ctx, db)
+	if err != nil {
+		return err
+	}
+	p.fingerprint = fp
+	p.truncateSQL = `DO $$
+DECLARE
+	r record;
+BEGIN
+	SET LOCAL session_replication_role = replica;
+	FOR r IN
+		SELECT n.nspname, c.relname
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind = 'r'
+		  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+		  AND c.relname <> 'goose_db_version'
+		  AND pg_relation_size(c.oid) > 0
+	LOOP
+		EXECUTE format('DELETE FROM %I.%I', r.nspname, r.relname);
+	END LOOP;
+	FOR r IN
+		SELECT schemaname, sequencename, start_value
+		FROM pg_sequences
+		WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+		  AND sequencename <> 'goose_db_version_id_seq'
+		  AND last_value IS NOT NULL
+	LOOP
+		PERFORM setval(format('%I.%I', r.schemaname, r.sequencename), r.start_value, false);
+	END LOOP;
+END
+$$`
+	return nil
+}
+
+func (p *Template) clone(ctx context.Context, setup func(context.Context, *sql.DB) error) (*sql.DB, func(context.Context) error, error) {
+	return p.cloneFor(ctx, nil, setup)
+}
+
+func (p *Template) cloneFor(ctx context.Context, failed func() bool, setup func(context.Context, *sql.DB) error) (_ *sql.DB, _ func(context.Context) error, resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
+	var name string
+	var ok bool
 	var err error
-	name, ok := p.takePrepared()
+	if p.reuse {
+		name, ok = p.takeIdle()
+	}
+	if !ok {
+		name, ok = p.takePrepared()
+	}
 	if !ok {
 		name, err = p.server.create(ctx, p.name)
 	}
-	p.prepare(ctx)
+	if !p.reuse {
+		p.prepare(ctx)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -265,14 +398,20 @@ func (p *Template) clone(ctx context.Context, setup func(context.Context, *sql.D
 		return nil, nil, errors.Join(err, p.server.drop(cleanupCtx, name))
 	}
 	cleanup := func(ctx context.Context) error {
-		return errors.Join(db.Close(), p.server.drop(ctx, name))
+		closeErr := db.Close()
+		if p.reuse && closeErr == nil && (failed == nil || !failed()) {
+			if p.resetAndReturn(ctx, name) {
+				return nil
+			}
+		}
+		return errors.Join(closeErr, p.server.drop(ctx, name))
 	}
 	complete := false
 	defer func() {
 		if !complete {
 			cleanupCtx, cancel := cleanupContext(ctx)
 			defer cancel()
-			resultErr = errors.Join(resultErr, cleanup(cleanupCtx))
+			resultErr = errors.Join(resultErr, db.Close(), p.server.drop(cleanupCtx, name))
 		}
 	}()
 	err = db.PingContext(ctx)
@@ -318,10 +457,62 @@ func (p *Template) prepare(ctx context.Context) {
 	}
 }
 
+func (p *Template) takeIdle() (string, bool) {
+	p.prepareMu.Lock()
+	defer p.prepareMu.Unlock()
+	if len(p.idle) == 0 {
+		return "", false
+	}
+	last := len(p.idle) - 1
+	name := p.idle[last]
+	p.idle = p.idle[:last]
+	return name, true
+}
+
+func (p *Template) resetAndReturn(ctx context.Context, name string) bool {
+	p.prepareMu.Lock()
+	closing := p.closing
+	p.prepareMu.Unlock()
+	if closing || p.truncateSQL == "" || p.server == nil {
+		return false
+	}
+	if _, err := p.server.admin.ExecContext(ctx, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`, name); err != nil {
+		return false
+	}
+	if _, err := p.server.admin.ExecContext(ctx, "ALTER DATABASE "+identifier(name)+fmt.Sprintf(" CONNECTION LIMIT %d", connectionLimit)); err != nil {
+		return false
+	}
+	if _, err := p.server.admin.ExecContext(ctx, "ALTER DATABASE "+identifier(name)+" RESET ALL"); err != nil {
+		return false
+	}
+	db, err := p.server.database(name)
+	if err != nil {
+		return false
+	}
+	fp, err := readSchemaFingerprint(ctx, db)
+	if err != nil || fp != p.fingerprint {
+		_ = db.Close()
+		return false
+	}
+	_, err = db.ExecContext(ctx, p.truncateSQL)
+	closeErr := db.Close()
+	if err != nil || closeErr != nil {
+		return false
+	}
+	p.prepareMu.Lock()
+	defer p.prepareMu.Unlock()
+	if p.closing {
+		return false
+	}
+	p.idle = append(p.idle, name)
+	return true
+}
+
 func (p *Template) stopPreparing() {
 	p.prepareMu.Lock()
 	p.closing = true
 	p.prepared = nil
+	p.idle = nil
 	p.prepareMu.Unlock()
 	p.prepares.Wait()
 }
@@ -348,8 +539,26 @@ func (p *Template) closeDatabases(ctx context.Context) error {
 		}
 	}
 	p.server.mu.Unlock()
-	for _, name := range names {
-		err = errors.Join(err, p.server.drop(ctx, name))
+	if len(names) > 0 {
+		workers := min(adminConnectionLimit, len(names))
+		work := make(chan string, len(names))
+		for _, name := range names {
+			work <- name
+		}
+		close(work)
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Go(func() {
+				var workerErr error
+				for name := range work {
+					workerErr = errors.Join(workerErr, p.server.drop(ctx, name))
+				}
+				errs[i] = workerErr
+			})
+		}
+		wg.Wait()
+		err = errors.Join(errs...)
 	}
 	if p.name != "" {
 		err = errors.Join(err, p.server.drop(ctx, p.name))
@@ -386,7 +595,7 @@ func (s *server) create(ctx context.Context, template string) (string, error) {
 	s.mu.Lock()
 	s.owned[name] = struct{}{}
 	s.mu.Unlock()
-	_, err := s.admin.ExecContext(ctx, "CREATE DATABASE "+identifier(name)+" TEMPLATE "+identifier(template)+" STRATEGY FILE_COPY"+fmt.Sprintf(" CONNECTION LIMIT %d", connectionLimit))
+	_, err := s.admin.ExecContext(ctx, "CREATE DATABASE "+identifier(name)+" TEMPLATE "+identifier(template)+fmt.Sprintf(" CONNECTION LIMIT %d", connectionLimit))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) {
@@ -587,7 +796,7 @@ wait "$watchdog" 2>/dev/null
 exit "$status"
 `
 	cmd := exec.CommandContext(processCtx, "/bin/sh")
-	cmd.Args = []string{"/bin/sh", "-c", supervise, "pgtest", "postgres", "-D", "data", "-h", "", "-k", socketDir, "-c", "lc_messages=C", "-c", "logging_collector=off", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off", "-c", "max_connections=" + strconv.Itoa(binaryConnectionLimit())}
+	cmd.Args = []string{"/bin/sh", "-c", supervise, "pgtest", "postgres", "-D", "data", "-h", "", "-k", socketDir, "-c", "lc_messages=C", "-c", "logging_collector=off", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off", "-c", "autovacuum=off", "-c", "max_locks_per_transaction=256", "-c", "checkpoint_timeout=1h", "-c", "max_wal_size=4GB", "-c", "max_connections=" + strconv.Itoa(binaryConnectionLimit())}
 	cmd.Dir = dir
 	cmd.Env = init.Env
 	cmd.Stdin = lifetime

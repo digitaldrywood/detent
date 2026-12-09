@@ -1,11 +1,26 @@
 package runner
 
 import (
+	"context"
 	"strings"
 	"testing"
 
+	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
+
+type recaptureExecution struct {
+	testExecution
+	capture func(context.Context, string, string) (tracker.ChangeSourceCapture, error)
+}
+
+func (e *recaptureExecution) SetChangeSource(source func(context.Context, string, string) (tracker.ChangeSourceCapture, error)) {
+	e.capture = source
+}
+
+func (*recaptureExecution) RecoverChangeSource(context.Context) (workspace.ChangeSource, error) {
+	return workspace.ChangeSource{}, nil
+}
 
 func TestRoundThreeLegacyPublishedRecapture(t *testing.T) {
 	root := t.TempDir()
@@ -37,7 +52,7 @@ func TestRoundThreeLegacyPublishedRecapture(t *testing.T) {
 	issue.RecoveryAttemptWorkspace.Attempt = "attempt_22222222222222222222222222222222"
 	recapture := func(backend *workspace.LocalGit) error {
 		t.Helper()
-		execution := &resolutionExecution{}
+		execution := &recaptureExecution{}
 		if err := recoverRunChangeSource(t.Context(), RunRequest{Execution: execution}, backend, &issue, false, true); err != nil {
 			return err
 		}

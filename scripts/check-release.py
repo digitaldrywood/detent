@@ -18,9 +18,28 @@ STEPS = (
     "security", "browser",
 )
 PRIORITY = (
-    "assets", "generated", "full", "race", "browser", "lint", "app",
-    "migrations", "build", "windows-build-amd64",
-    "windows-vet", "windows-build-arm64", "vet", "subprocess-lifecycle", "security",
+    "assets",
+    "race", "browser", "app", "lint",
+    "generated", "migrations", "subprocess-lifecycle", "build", "vet",
+    "windows-build-amd64", "windows-vet", "windows-build-arm64",
+    "security", "full",
+)
+FULL_PRIORITY_PACKAGES = (
+    "github.com/digitaldrywood/detent/internal/hubserver",
+    "github.com/digitaldrywood/detent/internal/hubclient/publication",
+    "github.com/digitaldrywood/detent/internal/cli",
+    "github.com/digitaldrywood/detent/internal/workspace",
+    "github.com/digitaldrywood/detent/internal/workspace/validationcmd",
+    "github.com/digitaldrywood/detent/internal/hubclient/dispatch",
+    "github.com/digitaldrywood/detent/internal/hubclient/nochange",
+    "github.com/digitaldrywood/detent/internal/hubclient/changesource",
+    "github.com/digitaldrywood/detent/internal/runner",
+    "github.com/digitaldrywood/detent/internal/hubclient/validation",
+    "github.com/digitaldrywood/detent/internal/workspace/landing",
+    "github.com/digitaldrywood/detent/internal/hubclient/recovery",
+    "github.com/digitaldrywood/detent/internal/hubclient/reviewevidence",
+    "github.com/digitaldrywood/detent/internal/hubserver/reports",
+    "github.com/digitaldrywood/detent/internal/hubserver/postgres/executionrecords",
 )
 SMOKE_SPECS = (
     "tests/visual/hub-login.spec.js",
@@ -28,24 +47,26 @@ SMOKE_SPECS = (
 )
 
 
-def dependencies(step):
-    if step in ("assets", "generated", "migrations"):
+def dependencies(step, active_steps=STEPS):
+    if step == "assets":
         return set()
-    if step == "app":
-        return {"assets"}
-    if step == "race":
-        return {"assets", "generated", "full"}
-    return {"assets", "generated"}
+    if step == "full":
+        return {other for other in active_steps if other != "full"}
+    return {"assets"}
 
 
 MULTI_PROCESS_STEPS = frozenset(("full", "race", "browser", "app", "lint"))
 
 
 def process_budget(step, total):
-    if step in ("full", "race"):
+    if step == "full":
         return max(1, total // 2)
-    if step in ("browser", "app", "lint"):
+    if step == "race":
+        return max(1, (total * 3) // 8)
+    if step in ("browser", "app"):
         return max(1, total // 4)
+    if step == "lint":
+        return max(1, total // 8) if total >= 16 else max(1, total // 4)
     return 1
 
 
@@ -60,10 +81,41 @@ def core_share(budget, total):
     return max(1, (os.cpu_count() or 1) * budget // total)
 
 
+def step_procs(step, budget, total):
+    if step == "full":
+        cores = core_share(budget, total)
+        if cores >= 16:
+            return 8
+        if cores >= 8:
+            return 4
+        return max(1, min(budget, 2))
+    if total >= 8 and step in (
+        "generated", "build", "vet", "windows-build-amd64", "windows-vet", "windows-build-arm64",
+    ):
+        return max(2, budget)
+    return budget
+
+
+def step_parallel(step, budget, total):
+    if step == "full":
+        cores = core_share(budget, total)
+        return 4 if cores >= 8 else max(1, cores // step_procs(step, budget, total))
+    if step == "race":
+        return max(1, min(2, budget))
+    return step_procs(step, budget, total)
+
+
 def step_environment(step, budget, total):
-    cores = (os.cpu_count() or 1) if step == "race" else core_share(budget, total)
-    env = dict(os.environ, TEST_PROCS=str(budget), GOMAXPROCS=str(cores))
-    env["GOFLAGS"] = shlex.join([*shlex.split(env.get("GOFLAGS", "")), f"-p={budget}"])
+    cores = max(2, core_share(budget, total))
+    go_procs = step_procs(step, budget, total)
+    test_parallel = step_parallel(step, budget, total)
+    env = dict(
+        os.environ,
+        TEST_PROCS=str(go_procs),
+        TEST_PARALLEL=str(test_parallel),
+        GOMAXPROCS=str(cores),
+    )
+    env["GOFLAGS"] = shlex.join([*shlex.split(env.get("GOFLAGS", "")), f"-p={go_procs}"])
     return env
 
 
@@ -72,7 +124,8 @@ def run_step(step, budget, total, directory):
     result = 1
     with (directory / f"{step}.log").open("w") as log:
         try:
-            command = ["bash", "scripts/check-release.sh", str(budget), step]
+            procs = step_procs(step, budget, total) if step == "full" else budget
+            command = ["bash", "scripts/check-release.sh", str(procs), step]
             env = step_environment(step, budget, total)
             result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT,
                                     check=False).returncode
@@ -86,7 +139,14 @@ def run_checks(total):
     scratch.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="check-release.", dir=scratch)).resolve()
     print(f"Release checks: process budget={total}; logs: {directory}", flush=True)
-    steps = [step for step in STEPS if step != "security" or os.environ.get("DETENT_RELEASE_REQUIRE_AUDIT") == "true"]
+    only_raw = os.environ.get("DETENT_ONLY_STEPS", "").strip()
+    only_steps = {s.strip() for s in only_raw.split(",") if s.strip()} if only_raw else None
+    steps = [
+        step for step in STEPS
+        if (only_steps is None or step in only_steps)
+        and (step != "security" or os.environ.get("DETENT_RELEASE_REQUIRE_AUDIT") == "true")
+        and (step != "full" or os.environ.get("DETENT_SKIP_FULL") != "true")
+    ]
     pending = [step for step in PRIORITY if step in steps]
     running = {}
     completed = {}
@@ -96,7 +156,7 @@ def run_checks(total):
         while pending or running:
             for step in pending[:]:
                 budget = step_budget(step, total, available, len(pending) == 1)
-                if budget > available or not dependencies(step).issubset(satisfied):
+                if budget > available or not dependencies(step, steps).issubset(satisfied):
                     continue
                 print(f"Starting {step}: budget={budget}; log: {directory / (step + '.log')}", flush=True)
                 running[executor.submit(run_step, step, budget, total, directory)] = (step, budget)
@@ -215,8 +275,62 @@ def browser_specs():
         return ["tests/visual"]
 
 
+def full_packages(exclude=(), shard=None):
+    try:
+        listed = [
+            line.strip()
+            for line in subprocess.check_output(["go", "list", "./..."], stderr=subprocess.PIPE).decode().splitlines()
+            if line.strip()
+        ]
+    except (OSError, subprocess.CalledProcessError, UnicodeError):
+        return ["./..."]
+    excluded = set(exclude)
+    if os.environ.get("DETENT_FULL_EXCLUDE_HUBSERVER") == "true" and shard is None:
+        excluded.add("github.com/digitaldrywood/detent/internal/hubserver")
+    if os.environ.get("DETENT_FULL_EXCLUDE_WORKSPACE") == "true" and shard is None:
+        excluded.add("github.com/digitaldrywood/detent/internal/workspace")
+    present = {pkg for pkg in listed if pkg not in excluded}
+    ordered = [pkg for pkg in FULL_PRIORITY_PACKAGES if pkg in present]
+    prioritized = set(ordered)
+    ordered.extend(pkg for pkg in listed if pkg in present and pkg not in prioritized)
+    shard_spec = shard if shard is not None else os.environ.get("DETENT_FULL_SHARD", "").strip()
+    if shard_spec:
+        match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", shard_spec)
+        if not match:
+            raise ValueError(f"invalid shard={shard_spec!r}; expected index/total (e.g. 1/2)")
+        index, total = int(match.group(1)), int(match.group(2))
+        if index > total:
+            raise ValueError(f"invalid shard={shard_spec!r}; index exceeds total")
+        ordered = [pkg for idx, pkg in enumerate(ordered) if idx % total == index - 1]
+    return ordered or ["./..."]
+
+
+def hubserver_shard_pattern(shard_spec):
+    match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", shard_spec.strip())
+    if not match:
+        raise ValueError(f"invalid DETENT_HUBSERVER_SHARD={shard_spec!r}; expected index/total (e.g. 1/3)")
+    index, total = int(match.group(1)), int(match.group(2))
+    if index > total:
+        raise ValueError(f"invalid DETENT_HUBSERVER_SHARD={shard_spec!r}; index exceeds total")
+    output = subprocess.check_output(
+        ["go", "test", "-list", "^Test", "./internal/hubserver"],
+        stderr=subprocess.PIPE,
+    ).decode()
+    tests = sorted({line.strip() for line in output.splitlines() if line.strip().startswith("Test")})
+    selected = [name for idx, name in enumerate(tests) if idx % total == index - 1]
+    if not selected:
+        raise ValueError(f"hubserver shard {shard_spec} selected 0 tests")
+    return "^(" + "|".join(re.escape(name) for name in selected) + ")$"
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["browser-specs"]:
         print("\n".join(browser_specs()))
+    elif sys.argv[1:] == ["full-packages"]:
+        print("\n".join(full_packages()))
+    elif sys.argv[1:] == ["race-packages"]:
+        print("\n".join(full_packages(shard=os.environ.get("DETENT_RACE_SHARD", "").strip())))
+    elif len(sys.argv) == 3 and sys.argv[1] == "hubserver-shard":
+        print(hubserver_shard_pattern(sys.argv[2]))
     else:
         raise SystemExit(run_checks(int(sys.argv[1])))

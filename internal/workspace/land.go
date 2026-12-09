@@ -24,11 +24,6 @@ type IntegrationVerifier interface {
 	VerifyIntegratedChange(context.Context, Info, Issue, LandOptions, string, string) (LandResult, error)
 }
 
-type LandingConflictResolver interface {
-	InspectLandingConflict(context.Context, Info, Issue, LandOptions) (string, bool, error)
-	ResolveLandingConflict(context.Context, Info, Issue, LandOptions, func(context.Context, string, []string) error) (LandingResolution, error)
-}
-
 type (
 	GitHubRESTClient          = landing.GitHubRESTClient
 	LandOptions               = landing.LandOptions
@@ -36,7 +31,6 @@ type (
 	LandRefusal               = landing.LandRefusal
 	GitHubPublication         = landing.GitHubPublication
 	GitHubPublicationPush     = landing.GitHubPublicationPush
-	LandingResolution         = landing.LandingResolution
 	ReviewConversation        = landing.ReviewConversation
 	ReviewConversationComment = landing.ReviewConversationComment
 )
@@ -52,8 +46,6 @@ const (
 	ReviewConversationsResolvedText = landing.ReviewConversationsResolvedText
 	landingConflictOpenFlags        = landing.ConflictOpenFlags
 )
-
-var ErrLandingConflictUnresolved = landing.ErrLandingConflictUnresolved
 
 func issueForLanding(issue Issue) landing.Issue {
 	return landing.Issue{
@@ -165,14 +157,6 @@ func (l *LocalGit) GitHubPublicationIdentity(ctx context.Context, info Info, iss
 
 func (l *LocalGit) LandChangeViaGitHub(ctx context.Context, info Info, issue Issue, opts LandOptions) (LandResult, error) {
 	return l.landingHost(issue).LandChangeViaGitHub(ctx, info, issueForLanding(issue), opts)
-}
-
-func (l *LocalGit) InspectLandingConflict(ctx context.Context, info Info, issue Issue, opts LandOptions) (string, bool, error) {
-	return l.landingHost(issue).InspectLandingConflict(ctx, info, issueForLanding(issue), opts)
-}
-
-func (l *LocalGit) ResolveLandingConflict(ctx context.Context, info Info, issue Issue, opts LandOptions, resolve func(context.Context, string, []string) error) (LandingResolution, error) {
-	return l.landingHost(issue).ResolveLandingConflict(ctx, info, issueForLanding(issue), opts, resolve)
 }
 
 func (l *LocalGit) createLandingWorktree(ctx context.Context, info Info, issue Issue) (Info, bool, error) {

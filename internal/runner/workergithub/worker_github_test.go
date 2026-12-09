@@ -27,7 +27,6 @@ import (
 	githubconnector "github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/telemetry"
-	"github.com/digitaldrywood/detent/internal/testenv"
 )
 
 func TestNewWorkerGitHubPolicy(t *testing.T) {
@@ -378,112 +377,82 @@ func TestWorkerGitHubSentinelResolvesAndInjects(t *testing.T) {
 	}
 }
 
-func TestWorkerGitHubGovernorPublishesBudgetAttribution(t *testing.T) {
+func TestWorkerGitHubLaunchBudgetAdmission(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name            string
-		mode            CredentialMode
-		reserve         int64
-		wantConsumer    string
-		wantFamily      string
-		wantAttribution string
+		name         string
+		mode         CredentialMode
+		remaining    int64
+		reserve      int64
+		wantConsumer string
+		wantReserved bool
 	}{
-		{name: "distinct principal attributes worker pool", mode: CredentialDistinct, reserve: 1000, wantConsumer: telemetry.RESTConsumerWorker, wantFamily: "worker credential", wantAttribution: "worker"},
-		{name: "shared principal leaves pool attribution indeterminate", mode: CredentialShared, reserve: 1250, wantConsumer: telemetry.RESTConsumerSharedPool, wantFamily: "shared credential pool", wantAttribution: "indeterminate"},
+		{name: "distinct principal publishes worker budget", mode: CredentialDistinct, remaining: 4200, reserve: 1000, wantConsumer: telemetry.RESTConsumerWorker},
+		{name: "shared principal publishes shared pool budget", mode: CredentialShared, remaining: 4200, reserve: 1250, wantConsumer: telemetry.RESTConsumerSharedPool},
+		{name: "shared principal refuses launch at reserve", mode: CredentialShared, remaining: 1250, reserve: 1250, wantConsumer: telemetry.RESTConsumerSharedPool, wantReserved: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			server := workerGitHubRateLimitServer(t, func(int64) int64 { return 4200 })
+			var rateLimitCalls atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/graphql":
+					_, _ = w.Write([]byte(`{"data":{"viewer":{"databaseId":42,"login":"detent-worker[bot]","__typename":"Bot"}}}`))
+				case "/rate_limit":
+					rateLimitCalls.Add(1)
+					_, _ = fmt.Fprintf(w, `{"resources":{"core":{"limit":5000,"used":%d,"remaining":%d,"reset":%d}}}`, 5000-tt.remaining, tt.remaining, time.Now().Add(time.Hour).Unix())
+				default:
+					http.NotFound(w, r)
+				}
+			}))
 			t.Cleanup(server.Close)
 			var logs bytes.Buffer
 			policy := workerGitHubTestPolicy(server, &logs)
 			policy.CredentialMode = tt.mode
 			policy.MinRemaining = tt.reserve
 			var rateLimits *telemetry.RateLimits
-			governedCtx, stop, err := StartGovernor(context.Background(), policy, func(got *telemetry.RateLimits) error {
+			err := CheckLaunchBudget(t.Context(), policy, func(got *telemetry.RateLimits) error {
 				rateLimits = got
 				return nil
 			})
-			if err != nil {
-				t.Fatalf("StartGovernor() error = %v", err)
+			if gotReserved := errors.Is(err, ErrRESTReserved); gotReserved != tt.wantReserved {
+				t.Fatalf("CheckLaunchBudget() error = %v, wantReserved=%t", err, tt.wantReserved)
 			}
-			if governedCtx == nil {
-				t.Fatal("governed context is nil")
+			if rateLimitCalls.Load() != 1 {
+				t.Fatalf("rateLimitCalls = %d, want exactly 1 pre-launch probe", rateLimitCalls.Load())
 			}
-			if err := stop(); err != nil {
-				t.Fatalf("stop governor error = %v", err)
-			}
-			if rateLimits == nil || len(rateLimits.GitHubRESTBudgets) != 1 {
-				t.Fatalf("RateLimits = %#v, want one governed budget", rateLimits)
-			}
-			budget := rateLimits.GitHubRESTBudgets[0]
-			if budget.Consumer != tt.wantConsumer || budget.EndpointFamily != tt.wantFamily || budget.Remaining != 4200 || budget.MinRemainingReserve != tt.reserve {
-				t.Fatalf("budget = %#v, want consumer %q family %q reserve %d", budget, tt.wantConsumer, tt.wantFamily, tt.reserve)
-			}
-			for _, want := range []string{"consumer=" + tt.wantConsumer, "remaining=4200", "reserve=" + strconv.FormatInt(tt.reserve, 10), "credential_identity=github-rest:", "usage_attribution=" + tt.wantAttribution} {
-				if !strings.Contains(logs.String(), want) {
-					t.Fatalf("logs = %q, want containing %q", logs.String(), want)
-				}
+			if rateLimits == nil || len(rateLimits.GitHubRESTBudgets) != 1 || rateLimits.GitHubRESTBudgets[0].Consumer != tt.wantConsumer {
+				t.Fatalf("RateLimits = %#v, want consumer %q", rateLimits, tt.wantConsumer)
 			}
 		})
 	}
 }
 
-func TestWorkerGitHubGovernorStopsAtReserve(t *testing.T) {
+func TestWorkerGitHubLaunchProbeFailureIsInstanceDiagnostic(t *testing.T) {
 	t.Parallel()
-
-	server := workerGitHubRateLimitServer(t, func(call int64) int64 {
-		if call == 1 {
-			return 1300
-		}
-		return 1200
-	})
-	t.Cleanup(server.Close)
 	var logs bytes.Buffer
-	poll := make(chan time.Time, 1)
-	policy := workerGitHubTestPolicy(server, &logs)
-	policy.CredentialMode = CredentialShared
-	policy.MinRemaining = 1250
-	policy.Poll = poll
-	governedCtx, stop, err := StartGovernor(context.Background(), policy, nil)
-	if err != nil {
-		t.Fatalf("StartGovernor() error = %v", err)
+	policy := Policy{
+		Enabled:            true,
+		CredentialMode:     CredentialDistinct,
+		Token:              "worker-token",
+		CredentialIdentity: "github-rest:worker",
+		RateLimitURL:       "https://api.github.test/rate_limit",
+		MinRemaining:       1000,
+		PrincipalID:        42,
+		Principal:          connector.IssueActor{Login: "detent-worker[bot]"},
+		HTTPClient: workerGitHubHTTPClientFunc(func(*http.Request) (*http.Response, error) {
+			return nil, context.DeadlineExceeded
+		}),
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 	}
-	poll <- time.Now()
-	<-governedCtx.Done()
-	if !errors.Is(context.Cause(governedCtx), ErrRESTReserved) {
-		t.Fatalf("context cause = %v, want ErrRESTReserved", context.Cause(governedCtx))
+	if err := CheckLaunchBudget(t.Context(), policy, nil); err != nil {
+		t.Fatalf("CheckLaunchBudget() error = %v, want nil on probe outage", err)
 	}
-	if err := stop(); !errors.Is(err, ErrRESTReserved) {
-		t.Fatalf("stop governor error = %v, want ErrRESTReserved", err)
-	}
-	for _, want := range []string{"consumer=shared_pool", "credential_identity=github-rest:worker"} {
-		if !strings.Contains(context.Cause(governedCtx).Error(), want) {
-			t.Fatalf("context cause = %q, want containing %q", context.Cause(governedCtx), want)
-		}
-	}
-	for _, want := range []string{"remaining=1200", "worker_reserved_headroom=1250", "orchestrator_dispatch_floor=1000"} {
-		if !strings.Contains(logs.String(), want) {
-			t.Fatalf("logs = %q, want containing %q", logs.String(), want)
-		}
-	}
-}
-
-func TestWorkerGitHubGovernorRefusesLaunchAtReserve(t *testing.T) {
-	t.Parallel()
-
-	server := workerGitHubRateLimitServer(t, func(int64) int64 { return 1000 })
-	defer server.Close()
-	var logs bytes.Buffer
-	policy := workerGitHubTestPolicy(server, &logs)
-	_, _, err := StartGovernor(context.Background(), policy, nil)
-	if !errors.Is(err, ErrRESTReserved) {
-		t.Fatalf("StartGovernor() error = %v, want ErrRESTReserved", err)
-	}
-	if !strings.Contains(logs.String(), "worker_reserved_headroom=1000") {
-		t.Fatalf("logs = %q, want reserved headroom warning", logs.String())
+	if !strings.Contains(logs.String(), "scope=instance") || !strings.Contains(logs.String(), "operation=launch_probe") {
+		t.Fatalf("logs = %q, want instance launch_probe diagnostic", logs.String())
 	}
 }
 
@@ -576,16 +545,9 @@ func TestRunnerWorkerGitHubBudgetRecoveryOwnership(t *testing.T) {
 			if err != nil || policy.PrincipalID != 42 || policy.Principal.Login != fmt.Sprintf("current-user-%d", actor.Load()) {
 				t.Fatalf("renamed launch principal = %+v, error=%v", policy.Principal, err)
 			}
-			_, stop, err := StartGovernor(t.Context(), policy, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := stop(); err != nil {
-				t.Fatal(err)
-			}
 		}
-		if ids, budgets := identityReads.Load()-beforeIdentity, budgetReads.Load()-beforeBudget; ids != 10 || budgets != 20 {
-			t.Fatalf("%s batch reads: identity=%d current_budget=%d, want10/20", phase, ids, budgets)
+		if ids, budgets := identityReads.Load()-beforeIdentity, budgetReads.Load()-beforeBudget; ids != 10 || budgets != 10 {
+			t.Fatalf("%s batch reads: identity=%d current_budget=%d, want 10/10", phase, ids, budgets)
 		}
 	}
 	beforeIdentity, beforeBudget := identityReads.Load(), budgetReads.Load()
@@ -660,128 +622,6 @@ func TestWorkerGitHubSharedReserveValidation(t *testing.T) {
 	}
 }
 
-func TestWorkerGitHubGovernorBoundsStalledProbe(t *testing.T) {
-	t.Parallel()
-
-	requestStarted := make(chan struct{}, 1)
-	cancelProbe := make(chan context.CancelFunc, 1)
-	policy := Policy{
-		Enabled:            true,
-		CredentialMode:     CredentialDistinct,
-		Token:              "worker-token",
-		CredentialIdentity: "github-rest:worker",
-		GraphQLURL:         "https://api.github.test/graphql",
-		RateLimitURL:       "https://api.github.test/rate_limit",
-		HTTPClient: workerGitHubHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
-			requestStarted <- struct{}{}
-			<-request.Context().Done()
-			return nil, request.Context().Err()
-		}),
-		ProbeContext: func(ctx context.Context) (context.Context, context.CancelFunc) {
-			probeCtx, cancel := context.WithCancel(ctx)
-			cancelProbe <- cancel
-			return probeCtx, cancel
-		},
-	}
-	preclassifyWorkerGitHubPolicy(&policy)
-	type governorResult struct {
-		ctxErr error
-		stop   func() error
-		err    error
-	}
-	result := make(chan governorResult, 1)
-	go func() {
-		ctx, stop, err := StartGovernor(context.Background(), policy, nil)
-		result <- governorResult{ctxErr: ctx.Err(), stop: stop, err: err}
-	}()
-
-	var cancel context.CancelFunc
-	select {
-	case cancel = <-cancelProbe:
-	case <-testenv.WaitContext(t, t.Context()).Done():
-		t.Fatal("probe context was not created")
-	}
-	select {
-	case <-requestStarted:
-	case <-testenv.WaitContext(t, t.Context()).Done():
-		t.Fatal("probe request did not start")
-	}
-	cancel()
-	select {
-	case got := <-result:
-		if got.err != nil || got.ctxErr != nil {
-			t.Fatalf("launch probe timeout stopped governor: error=%v context=%v", got.err, got.ctxErr)
-		}
-		if err := got.stop(); err != nil {
-			t.Fatalf("stop governor: %v", err)
-		}
-	case <-testenv.WaitContext(t, t.Context()).Done():
-		t.Fatal("governor did not return after the probe context was canceled")
-	}
-}
-
-func TestWorkerGitHubProbeFailureIsInstanceDiagnostic(t *testing.T) {
-	t.Parallel()
-	for _, phase := range []string{"launch", "periodic"} {
-		t.Run(phase, func(t *testing.T) {
-			t.Parallel()
-			synctest.Test(t, func(t *testing.T) {
-				var logs bytes.Buffer
-				poll := make(chan time.Time, 1)
-				observed := make(chan struct{}, 1)
-				var calls atomic.Int64
-				policy := Policy{
-					Enabled: true, CredentialMode: CredentialDistinct,
-					Token: "worker-token", CredentialIdentity: "github-rest:worker",
-					RateLimitURL: "https://api.github.test/rate_limit",
-					MinRemaining: 1000, Poll: poll,
-					HTTPClient: workerGitHubHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
-						call := calls.Add(1)
-						if (phase == "launch" && call == 1) || (phase == "periodic" && call == 2) {
-							<-request.Context().Done()
-							observed <- struct{}{}
-							return nil, request.Context().Err()
-						}
-						return workerGitHubRateLimitResponse(), nil
-					}),
-					ProbeContext: func(ctx context.Context) (context.Context, context.CancelFunc) {
-						if (phase == "launch" && calls.Load() == 0) || (phase == "periodic" && calls.Load() == 1) {
-							return context.WithDeadline(ctx, time.Now().Add(-time.Second))
-						}
-						return context.WithCancel(ctx)
-					},
-					Logger: slog.New(slog.NewTextHandler(&logs, nil)),
-				}
-				preclassifyWorkerGitHubPolicy(&policy)
-				governedCtx, stop, err := StartGovernor(t.Context(), policy, nil)
-				if err != nil || governedCtx.Err() != nil {
-					t.Fatalf("launch: error=%v context=%v", err, governedCtx.Err())
-				}
-				if phase == "periodic" {
-					poll <- time.Now()
-					select {
-					case <-observed:
-					case <-time.After(2 * time.Second):
-						t.Fatal("periodic timeout was not observed")
-					}
-				}
-				synctest.Wait()
-				if governedCtx.Err() != nil {
-					t.Fatalf("probe timeout canceled active turn: %v", governedCtx.Err())
-				}
-				if err := stop(); err != nil {
-					t.Fatal(err)
-				}
-				if !strings.Contains(logs.String(), "scope=instance") ||
-					!strings.Contains(logs.String(), "operation="+phase+"_probe") ||
-					!strings.Contains(logs.String(), context.DeadlineExceeded.Error()) {
-					t.Fatalf("probe failure lacks instance attribution: %s", logs.String())
-				}
-			})
-		})
-	}
-}
-
 func TestMergeAgentRateLimitsPreservesWorkerAndProviderBudgets(t *testing.T) {
 	t.Parallel()
 
@@ -794,32 +634,6 @@ func TestMergeAgentRateLimitsPreservesWorkerAndProviderBudgets(t *testing.T) {
 	if len(merged.GitHubRESTBudgets) != 1 || merged.GitHubRESTBudgets[0].Consumer != telemetry.RESTConsumerWorker {
 		t.Fatalf("merged worker budgets = %#v", merged.GitHubRESTBudgets)
 	}
-}
-
-func workerGitHubRateLimitServer(t *testing.T, remaining func(int64) int64) *httptest.Server {
-	t.Helper()
-	var calls atomic.Int64
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/graphql":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"data":{"viewer":{"databaseId":42,"login":"detent-worker[bot]","__typename":"Bot"}}}`))
-		case "/rate_limit":
-			if r.Header.Get("Authorization") != "Bearer worker-token" {
-				t.Errorf("Authorization = %q, want worker bearer token", r.Header.Get("Authorization"))
-			}
-			value := remaining(calls.Add(1))
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprintf(w, `{"resources":{"core":{"limit":5000,"used":%s,"remaining":%s,"reset":%s}}}`,
-				strconv.FormatInt(5000-value, 10),
-				strconv.FormatInt(value, 10),
-				strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10),
-			)
-		default:
-			t.Errorf("path = %q, want /graphql or /rate_limit", r.URL.Path)
-			http.NotFound(w, r)
-		}
-	}))
 }
 
 func workerGitHubPrincipalServer(t *testing.T, orchestratorUserID int64) *httptest.Server {
@@ -854,7 +668,6 @@ func workerGitHubTestPolicy(server *httptest.Server, logs *bytes.Buffer) Policy 
 		GraphQLURL:         server.URL + "/graphql",
 		MinRemaining:       1000,
 		OrchestratorFloor:  1000,
-		PollInterval:       time.Hour,
 		HTTPClient:         server.Client(),
 		Logger:             slog.New(slog.NewTextHandler(logs, nil)),
 		ProjectID:          "detent",
@@ -868,27 +681,12 @@ func (f workerGitHubHTTPClientFunc) Do(request *http.Request) (*http.Response, e
 	return f(request)
 }
 
-func workerGitHubRateLimitResponse() *http.Response {
-	resetAt := time.Now().Add(time.Hour).Unix()
-	body := fmt.Sprintf(`{"resources":{"core":{"limit":5000,"used":800,"remaining":4200,"reset":%d}}}`, resetAt)
-	return &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     make(http.Header),
-		Body:       io.NopCloser(strings.NewReader(body)),
-	}
-}
-
 func workerGitHubPrincipalResponse() *http.Response {
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     make(http.Header),
 		Body:       io.NopCloser(strings.NewReader(`{"data":{"viewer":{"databaseId":42,"login":"detent-worker[bot]","__typename":"Bot"}}}`)),
 	}
-}
-
-func preclassifyWorkerGitHubPolicy(policy *Policy) {
-	policy.PrincipalID = 42
-	policy.Principal.Login = "detent-worker[bot]"
 }
 
 func TestWorkerGitHubFilteredEnvironment(t *testing.T) {
@@ -991,7 +789,7 @@ func TestWorkerGitHubClassificationSecondaryCooldown(t *testing.T) {
 				cancel()
 				return &http.Response{StatusCode: status, Header: http.Header{"Retry-After": []string{"60"}}, Body: io.NopCloser(strings.NewReader(`{"message":"You have exceeded a secondary rate limit"}`))}, nil
 			})
-			_, _, err := StartGovernor(ctx, policy, nil)
+			_, err := policy.ClassifyCredential(ctx)
 			if errors.Is(err, ErrBudgetMonitor) {
 				t.Fatalf("secondary throttle registered monitor failure: %v", err)
 			}

@@ -72,6 +72,7 @@ func TestNativeOptionalReportsNegotiateHubSupport(t *testing.T) {
 		Architecture          string          `json:"architecture"`
 		WorkspaceCapabilities json.RawMessage `json:"workspace_capabilities"`
 		WorkspaceIsolation    string          `json:"workspace_isolation"`
+		SpriteName            string          `json:"sprite_name,omitempty"`
 	}
 	type checkoutHeartbeat struct {
 		originalHeartbeat

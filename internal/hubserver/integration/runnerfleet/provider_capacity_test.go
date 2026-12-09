@@ -315,13 +315,13 @@ func TestProviderProjectBackendReservations(t *testing.T) {
 	r.ReportCapacity(t)
 	reports := []providercapacity.Report{
 		{Provider: "openai", Backend: "codex-code", AccountAlias: "runner", Models: []string{"sol", "code-model", "astra", "other-code-model", "provider_default"}, Availability: "unknown", ObservedAt: now},
-		{Provider: "anthropic", Backend: "claude-design", AccountAlias: "runner", Models: []string{"opus", "design-model", "provider_default"}, Availability: "unknown", ObservedAt: now},
+		{Provider: "anthropic", Backend: "claude", AccountAlias: "runner", Models: []string{"opus", "design-model", "provider_default"}, Availability: "unknown", ObservedAt: now},
 	}
 	hubfixture.PublishCapacity(t, code, r, reports...)
 	for _, test := range []struct {
 		fixture        hubfixture.Native
 		backend, model string
-	}{{code, "codex-code", "sol"}, {otherCode, "codex-code", "astra"}, {design, "claude-design", "opus"}} {
+	}{{code, "codex-code", "sol"}, {otherCode, "codex-code", "astra"}, {design, "claude", "opus"}} {
 		t.Run(test.model, func(t *testing.T) {
 			f := test.fixture
 			hubfixture.ApprovePolicy(t, hub, f.Base+"/policy", hubfixture.Policy())

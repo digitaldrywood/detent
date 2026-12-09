@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/reviewseverity"
 )
 
 type pullRequestDiffFingerprintCacheKey struct {
@@ -1318,10 +1317,7 @@ func pullRequestLatestCodexReviewState(pullRequest pullRequestNode) string {
 }
 
 func pullRequestCodexReviewStateFromReviews(reviews []pullRequestReview) string {
-	reviewState, bodySeverity := pullRequestCodexReviewStateInputsFromReviews(reviews)
-	if bodySeverity != "" {
-		return bodySeverity
-	}
+	reviewState, _ := pullRequestCodexReviewStateInputsFromReviews(reviews)
 	return reviewState
 }
 
@@ -1344,22 +1340,13 @@ func pullRequestCodexReviewBodySeverityFromReviews(reviews []pullRequestReview) 
 }
 
 func pullRequestCodexReviewStateInputsFromReviews(reviews []pullRequestReview) (string, string) {
-	bodySeverity := ""
 	reviewState := ""
 	for _, review := range reviews {
-		switch reviewBodySeverity(review.Body) {
-		case "P1":
-			bodySeverity = "P1"
-		case "P2":
-			if bodySeverity == "" {
-				bodySeverity = "P2"
-			}
-		}
 		if state := strings.ToUpper(strings.TrimSpace(review.State)); state != "" {
 			reviewState = state
 		}
 	}
-	return reviewState, bodySeverity
+	return reviewState, ""
 }
 
 func pullRequestCodexReviewSubmittedAt(pullRequest pullRequestNode) *time.Time {
@@ -1393,26 +1380,8 @@ func pullRequestLatestCodexReviewCommitSHA(pullRequest pullRequestNode) string {
 	return ""
 }
 
-func pullRequestCodexReviewFindings(pullRequest pullRequestNode) []connector.PullRequestFinding {
-	findings := []connector.PullRequestFinding{}
-	for _, review := range pullRequest.LatestReviews.Nodes {
-		if !containsReviewSeverity(review.Body, "P1") {
-			continue
-		}
-		findings = append(findings, connector.PullRequestFinding{
-			Body: strings.TrimSpace(review.Body),
-			URL:  strings.TrimSpace(review.URL),
-		})
-	}
-	return findings
-}
-
-func containsReviewSeverity(body string, severity string) bool {
-	return reviewseverity.Contains(body, severity)
-}
-
-func reviewBodySeverity(body string) string {
-	return reviewseverity.BodySeverity(body)
+func pullRequestCodexReviewFindings(_ pullRequestNode) []connector.PullRequestFinding {
+	return []connector.PullRequestFinding{}
 }
 
 func pullRequestCheckNames(checks []connector.PullRequestCheck) []string {

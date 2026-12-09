@@ -206,11 +206,12 @@ func (s *switchableDetailStore) ReadDetail(ctx context.Context, organization str
 	return s.get().ReadDetail(ctx, organization, ref)
 }
 
-type reviewGuardContextKey struct{}
+type changeReviewGuardContextKey struct{}
 
 type changeReviewLockRepository struct {
 	tenantstore.Repository
-	locked atomic.Bool
+	writing *atomic.Bool
+	locked  atomic.Bool
 }
 
 type changeReviewLockWriter struct {
@@ -220,6 +221,7 @@ type changeReviewLockWriter struct {
 
 type changeReviewDetailReadGuard struct {
 	attachment.DetailStore
+	writing    *atomic.Bool
 	readInside atomic.Bool
 }
 
@@ -303,11 +305,14 @@ func (w changeLandingLockWriter) AppendEvidence(ctx context.Context, evidence ev
 }
 
 func (r *changeReviewLockRepository) WriteTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, write func(tenantstore.Writer) error) error {
-	if workload != corestore.Serving {
+	if ctx.Value(changeReviewGuardContextKey{}) == nil {
 		return r.Repository.WriteTenant(ctx, organization, workload, write)
 	}
+	if r.writing != nil {
+		r.writing.Store(true)
+		defer r.writing.Store(false)
+	}
 	r.locked.Store(false)
-	ctx = context.WithValue(ctx, reviewGuardContextKey{}, true)
 	return r.Repository.WriteTenant(ctx, organization, workload, func(w tenantstore.Writer) error {
 		return write(changeReviewLockWriter{Writer: w, repository: r})
 	})
@@ -329,7 +334,7 @@ func (w changeReviewLockWriter) AppendEvidence(ctx context.Context, evidence eve
 }
 
 func (s *changeReviewDetailReadGuard) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
-	if ctx.Value(reviewGuardContextKey{}) != nil {
+	if ctx.Value(changeReviewGuardContextKey{}) != nil && s.writing != nil && s.writing.Load() {
 		s.readInside.Store(true)
 		return nil, errors.New("archive read while Change writer is held")
 	}
@@ -524,13 +529,15 @@ func TestApprovedChangeReviewRejectsPolicyChangedAfterPreflight(t *testing.T) {
 		})
 	}
 	originalDetails := service.config.RunDetails
-	guardDetails := &changeReviewDetailReadGuard{DetailStore: originalDetails}
+	var writing atomic.Bool
+	guardDetails := &changeReviewDetailReadGuard{DetailStore: originalDetails, writing: &writing}
 	service.config.RunDetails = guardDetails
 	service.config.TenantRepository = &changeReviewLockRepository{Repository: interleaved}
 	if err := service.config.TenantRepository.WriteTenant(t.Context(), organization, corestore.Background, func(tenantstore.Writer) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	response := f.request(t, owner, http.MethodPost, changePath+"/versions/"+version.ID+"/reviews", approve)
+	reviewCtx := context.WithValue(context.Background(), changeReviewGuardContextKey{}, true)
+	response := f.requestWithContext(t, reviewCtx, owner, http.MethodPost, changePath+"/versions/"+version.ID+"/reviews", approve)
 	service.config.RunDetails = originalDetails
 	service.config.TenantRepository = repository
 	requireNativeStatus(t, response, http.StatusConflict)
@@ -1463,11 +1470,13 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	approve := tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: "approve-version"}, ExpectedRevision: detail.Change.Revision, ExpectedVersionID: version.ID, Decision: "approved", Body: "Reviewed current source"}
 	reviewPath := changePath + "/versions/" + version.ID + "/reviews"
 	originalDetails := detailProxy.get()
-	guardDetails := &changeReviewDetailReadGuard{DetailStore: originalDetails}
-	lockRepository := &changeReviewLockRepository{Repository: repository}
+	var writing atomic.Bool
+	guardDetails := &changeReviewDetailReadGuard{DetailStore: originalDetails, writing: &writing}
+	lockRepository := &changeReviewLockRepository{Repository: repository, writing: &writing}
 	detailProxy.set(guardDetails)
 	repoProxy.set(lockRepository)
-	approved := f.request(t, owner, http.MethodPost, reviewPath, approve)
+	reviewCtx := context.WithValue(context.Background(), changeReviewGuardContextKey{}, true)
+	approved := f.requestWithContext(t, reviewCtx, owner, http.MethodPost, reviewPath, approve)
 	detailProxy.set(originalDetails)
 	repoProxy.set(repository)
 	requireNativeStatus(t, approved, http.StatusOK)

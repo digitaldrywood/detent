@@ -25,7 +25,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
-	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -51,7 +50,6 @@ func TestSSHErrorRoundTrip(t *testing.T) {
 		}},
 		{"not found", store.ErrNotFound, store.ErrNotFound, nil},
 		{"unsupported phase receipts", ErrPhaseReceiptsUnsupported, ErrPhaseReceiptsUnsupported, nil},
-		{"superseded checklist", errors.Join(progresscheck.ErrChecklistSuperseded, errors.New("issue revision changed")), progresscheck.ErrChecklistSuperseded, nil},
 		{"superseded Change source", ErrChangeSourceVersionSuperseded, ErrChangeSourceVersionSuperseded, nil},
 		{"superseded Change source identities", fmt.Errorf("%w (Change %q, selected version %q, current version %q)", ErrChangeSourceVersionSuperseded, "change_example", "version_selected", "version_current"), ErrChangeSourceVersionSuperseded, func(err error) bool {
 			return strings.Contains(err.Error(), `Change "change_example", selected version "version_selected", current version "version_current"`)
@@ -929,9 +927,19 @@ func (e *sshReleaseDeliveryTestExecution) ReconcileReleaseDelivery(ctx context.C
 	return e.result, nil
 }
 
+type sshMergeResolutionExecution struct {
+	testExecution
+	publication bool
+}
+
+func (e *sshMergeResolutionExecution) PrepareMergeResolution(context.Context) error {
+	e.publication = true
+	return nil
+}
+
 func TestSSHWorkerPreparesMergeResolutionPublication(t *testing.T) {
 	t.Parallel()
-	owner := &resolutionExecution{}
+	owner := &sshMergeResolutionExecution{}
 	request := RunRequest{Execution: owner}
 	wire := NewSSHRunRequest(request)
 	wire.Native = true

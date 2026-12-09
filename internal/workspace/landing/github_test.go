@@ -437,6 +437,7 @@ func TestLocalGitLandChangeViaGitHubAlreadyMerged(t *testing.T) {
 		{name: "merge commit outside target", external: true, invalid: "ancestry"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			fixture := newLandingFixture(t)
 			base := fixture.remoteMain(t)
 			repository := "https://github.com/example/repo"

@@ -52,7 +52,7 @@ func (p shortSkippingTemplate) Database(t *testing.T) *sql.DB {
 	return p.Template.Database(t)
 }
 
-var postgresStartupTemplate = shortSkippingTemplate{pgtest.NewTemplate(func(ctx context.Context, db *sql.DB) error {
+var postgresStartupTemplate = shortSkippingTemplate{pgtest.NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, postgres.RolesSQL()); err != nil {
 		return err
 	}

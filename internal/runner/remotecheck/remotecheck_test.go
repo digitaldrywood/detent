@@ -306,7 +306,7 @@ func TestWorkerDoesNotCompleteCancelledJobAsSourceFailure(t *testing.T) {
 		RunnerOS:        "linux",
 		RunnerArch:      "amd64",
 		AllowedCommands: []string{"go test ./..."},
-		RenewInterval: 5 * time.Millisecond,
+		RenewInterval:   5 * time.Millisecond,
 		RunCommand: func(ctx context.Context, _ string, _ []string, _ string) (int, string, error) {
 			<-ctx.Done()
 			return 137, "killed", ctx.Err()
@@ -708,4 +708,82 @@ func TestWorkerBeginDrainDoesNotCancelInFlightClaim(t *testing.T) {
 			t.Fatalf("completed = %+v, want single clean completion", hub.completed)
 		}
 	})
+}
+
+func TestWarmCheckoutPrunesCachesAndScratch(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	goTmp := filepath.Join(base, "gotmp")
+	goCache := filepath.Join(base, "gocache")
+	lintCache := filepath.Join(base, "golangci-lint-cache")
+
+	seed := func(t *testing.T, goCacheSize int) {
+		t.Helper()
+		for _, dir := range []string{goTmp, goCache, lintCache} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(goTmp, "leaked.tmp"), []byte("scratch"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(goCache, "blob"), make([]byte, goCacheSize), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(lintCache, "lint.db"), []byte("lint"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Within limits: gotmp is wiped, gocache and lint cache are preserved.
+	seed(t, 128)
+	wc := &WarmCheckout{
+		CacheBaseDir:    base,
+		MaxGoCacheBytes: 1024,
+		MinFreeBytes:    1024,
+		FreeBytes:       func(string) (uint64, error) { return 4096, nil },
+	}
+	wc.pruneCachesIfNeeded()
+	if _, err := os.Stat(filepath.Join(goTmp, "leaked.tmp")); !os.IsNotExist(err) {
+		t.Fatalf("gotmp leaked file still exists: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(goCache, "blob")); err != nil {
+		t.Fatalf("gocache should be preserved within limit: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(lintCache, "lint.db")); err != nil {
+		t.Fatalf("lint cache should be preserved when disk space is healthy: %v", err)
+	}
+
+	// Over MaxGoCacheBytes: gocache is pruned, lint cache preserved.
+	seed(t, 2048)
+	wc.pruneCachesIfNeeded()
+	if _, err := os.Stat(goCache); !os.IsNotExist(err) {
+		t.Fatalf("gocache should be pruned when exceeding MaxGoCacheBytes: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(lintCache, "lint.db")); err != nil {
+		t.Fatalf("lint cache should be preserved when disk space is healthy: %v", err)
+	}
+
+	// Low free disk space: both gocache and lint cache are pruned.
+	seed(t, 128)
+	wc.FreeBytes = func(string) (uint64, error) { return 512, nil }
+	wc.pruneCachesIfNeeded()
+	if _, err := os.Stat(goCache); !os.IsNotExist(err) {
+		t.Fatalf("gocache should be pruned under low free disk space: %v", err)
+	}
+	if _, err := os.Stat(lintCache); !os.IsNotExist(err) {
+		t.Fatalf("lint cache should be pruned under low free disk space: %v", err)
+	}
+
+	// CleanScratch removes gotmp after job completion.
+	if err := os.MkdirAll(goTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goTmp, "after.tmp"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wc.CleanScratch(t.Context())
+	if _, err := os.Stat(goTmp); !os.IsNotExist(err) {
+		t.Fatalf("CleanScratch should remove gotmp: %v", err)
+	}
 }

@@ -210,6 +210,7 @@ test("Runners enrolls a host through the hub with a masked command", async ({ pa
 
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByRole("heading", { name: "Enroll a runner" })).toBeVisible();
+  await dialog.getByRole("button", { name: "Need manual token, custom concurrency, or a Fly Sprite?" }).click();
   await dialog.getByLabel("Runner scope").selectOption("projects");
   const projects = await page.evaluate(async () => (await (await fetch("/app/bootstrap")).json()).projects);
   expect(projects.length).toBeGreaterThan(0);
@@ -248,16 +249,16 @@ test("Runners enrolls a host through the hub with a masked command", async ({ pa
   expect(errors, "console errors while enrolling a runner").toEqual([]);
 });
 
-test("the first-run setup wizard renders all four steps against the hub", async ({ page }) => {
+test("the first-run setup wizard renders all three steps against the hub", async ({ page }) => {
   const errors = watchConsole(page);
   await openAs(page, "owner", `/projects/${hub.fixture.project_id}/setup`);
 
   const steps = page.getByRole("list", { name: "Setup steps" }).getByRole("listitem");
-  await expect(steps).toHaveCount(4);
+  await expect(steps).toHaveCount(3);
   await expect(steps.first()).toContainText("Runner");
   await expect(steps.locator('[aria-current="step"]')).toHaveCount(1);
-  await page.getByRole("list", { name: "Setup steps" }).getByRole("button", { name: /Run files/ }).click();
-  await expect(page.getByRole("heading", { level: 1, name: "Where should run files go?" })).toBeVisible();
+  await page.getByRole("list", { name: "Setup steps" }).getByRole("button", { name: /Repository/ }).click();
+  await expect(page.getByRole("heading", { level: 1, name: /Which repository is/ })).toBeVisible();
   await expectNoSeriousAxeViolations(page, "/projects/:project/setup");
   expect(errors, "console errors on the wizard").toEqual([]);
 });

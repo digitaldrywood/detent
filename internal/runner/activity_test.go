@@ -20,7 +20,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/procgroup"
-	"github.com/digitaldrywood/detent/internal/runner/activityprofile"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -418,10 +417,10 @@ func TestActivityRecorderAuditsActiveAndInterruptedRuns(t *testing.T) {
 				}
 			}
 			nativeRead := audits[0].Profile.Spans[0].Actions
-			if len(nativeRead) != 1 || nativeRead[0].Repeat != 1 || nativeRead[0].SourceCoverage != "recorder_snapshot" || len(nativeRead[0].Sources) != 1 || nativeRead[0].Sources[0].Hash != activityprofile.Hash(instructions) || nativeRead[0].CausalAttribution != "unknown_provider_origin" || len(audits[0].Profile.CoverageNotes) == 0 {
+			if len(nativeRead) != 1 || nativeRead[0].Repeat != 1 || nativeRead[0].CausalAttribution != "unknown_provider_origin" || len(audits[0].Profile.CoverageNotes) == 0 {
 				t.Fatalf("native read checkpoint=%+v", nativeRead)
 			}
-			if audits[0].Profile.Spans[2].Repeat != 2 || audits[0].Profile.Spans[2].Sources[1].MatchedLine != 2 || audits[0].Profile.Spans[8].PendingSeconds != 3 {
+			if audits[0].Profile.Spans[2].Repeat != 2 || audits[0].Profile.Spans[8].PendingSeconds != 3 {
 				t.Fatalf("evidence=%+v", audits[0].Profile.Spans)
 			}
 			observeActivity(recorder, AgentUpdate{Type: AgentUpdateTurnCompleted, TurnID: "turn", Status: "interrupted"}, at.Add(20*time.Second), "", time.Time{})

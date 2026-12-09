@@ -164,14 +164,7 @@ func (e *nativeExecution) PhaseReceipts(ctx context.Context, command string) (*t
 		e.phasePlanDigest = continuation.Plan.InputDigest
 	}
 	reviewState := e.stepReviewState() + e.phasePlanDigest
-	landing := e.pendingLandingResolution()
-	resumeLanding := landing != nil && e.executionRole() == runner.RoleMerge && pinned.AttemptID == e.data.AttemptID &&
-		pinned.HeadSHA == landing.HeadSHA && pinned.PolicyID == lease.PolicyID
 	e.mu.Unlock()
-	if resumeLanding {
-		continuation.LastPushed = &pinned
-		return &continuation, nil
-	}
 	if planPending {
 		continuation.LastPushed, continuation.NextPhase = &pinned, runner.RunModePlan
 		return &continuation, nil
@@ -303,36 +296,6 @@ func (e *nativeExecution) RecordPhaseReceipt(ctx context.Context, phase, branch,
 	return e.executionError(ctx, err)
 }
 
-func (e *nativeExecution) ExecutionChecklist(ctx context.Context) (*tracker.ExecutionChecklist, error) {
-	e.mu.Lock()
-	attempt := e.data.AttemptID
-	e.mu.Unlock()
-	return e.claim.source.NativeClient().ExecutionChecklist(ctx, e.claim.lease.WorkItemID, attempt)
-}
-
-func (e *nativeExecution) FreezeExecutionChecklist(ctx context.Context, list tracker.ExecutionChecklist) error {
-	lease := e.claim.lease
-	e.mu.Lock()
-	attempt := e.data.AttemptID
-	e.mu.Unlock()
-	input := progresscheck.Publication{
-		Mutation:  tracker.Mutation{IdempotencyKey: attempt + ":checklist:" + list.Revision, LeaseID: lease.ID, FencingToken: lease.FencingToken},
-		AttemptID: attempt, PolicyID: lease.PolicyID, Checklist: &list,
-	}
-	client := e.claim.source.NativeClient()
-	recorded, err := client.PublishExecutionChecklist(ctx, lease.WorkItemID, input)
-	if nativeTransportUnavailable(err) && ctx.Err() == nil {
-		recorded, err = client.PublishExecutionChecklist(ctx, lease.WorkItemID, input)
-	}
-	if err == nil && (recorded.AttemptID != attempt || recorded.PolicyID != lease.PolicyID || recorded.Revision != list.Revision) {
-		return errors.New("hub checklist differs from the frozen execution criteria")
-	}
-	if err == nil {
-		e.frozenChecklist.Store(&recorded)
-	}
-	return e.executionError(ctx, err)
-}
-
 func (e *nativeExecution) LatestRoundVerdict(ctx context.Context) (*progresscheck.RoundVerdict, error) {
 	return e.claim.source.NativeClient().LatestRoundVerdict(ctx, e.claim.lease.WorkItemID)
 }
@@ -399,9 +362,6 @@ func (e *nativeExecution) publishRoundVerdict(ctx context.Context, input progres
 	err = e.executionError(ctx, err)
 	var refusal *APIError
 	if !errors.Is(err, runner.ErrExecutionAuthorityUnavailable) && errors.As(err, &refusal) && refusal.Status >= 400 && refusal.Status < 500 {
-		if refusal.Code == progresscheck.ChecklistSupersededCode {
-			return errors.Join(progresscheck.ErrChecklistSuperseded, err)
-		}
 		switch refusal.Status {
 		case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
 		default:

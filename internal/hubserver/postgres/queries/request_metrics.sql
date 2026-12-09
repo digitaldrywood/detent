@@ -69,19 +69,37 @@ WHERE x.organization_id=sqlc.arg(organization_id) AND x.day<sqlc.arg(cutoff)
 ORDER BY day,route,caller_kind,status_class LIMIT 200 FOR UPDATE SKIP LOCKED)
 DELETE FROM request_days t USING expired e WHERE t.organization_id=e.organization_id AND t.day=e.day AND t.route=e.route AND t.caller_kind=e.caller_kind AND t.status_class=e.status_class;
 
--- name: TakeExpiredRequestMinute :one
-WITH expired AS (SELECT x.organization_id,x.minute,x.route,x.caller_kind,x.caller_id,x.status_class FROM request_minutes x
-WHERE x.organization_id=sqlc.arg(organization_id) AND x.minute<sqlc.arg(cutoff)
-ORDER BY minute,route,caller_kind,caller_id,status_class LIMIT 1 FOR UPDATE SKIP LOCKED)
-DELETE FROM request_minutes t USING expired e
-WHERE t.organization_id=e.organization_id AND t.minute=e.minute AND t.route=e.route AND t.caller_kind=e.caller_kind AND t.caller_id=e.caller_id AND t.status_class=e.status_class
-RETURNING t.*;
+-- name: ExpireAndRollupRequestMinutes :one
+WITH expired AS (
+ SELECT x.organization_id,x.minute,x.route,x.caller_kind,x.caller_id,x.status_class FROM request_minutes x
+ WHERE x.organization_id=sqlc.arg(organization_id) AND x.minute<sqlc.arg(minute_cutoff)
+ ORDER BY x.minute,x.route,x.caller_kind,x.caller_id,x.status_class LIMIT 200 FOR UPDATE SKIP LOCKED
+), deleted AS (
+ DELETE FROM request_minutes t USING expired e
+ WHERE t.organization_id=e.organization_id AND t.minute=e.minute AND t.route=e.route AND t.caller_kind=e.caller_kind AND t.caller_id=e.caller_id AND t.status_class=e.status_class
+ RETURNING t.organization_id,(date_trunc('day',t.minute AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')::timestamptz AS day,t.route,t.caller_kind,t.status_class,t.count,t.sum_ms,t.max_ms
+), grouped AS (
+ SELECT organization_id,day,route,caller_kind,status_class,
+  sum(count)::bigint AS count,sum(sum_ms)::double precision AS sum_ms,max(max_ms)::double precision AS max_ms
+ FROM deleted
+ WHERE day>=sqlc.arg(day_cutoff)::timestamptz
+ GROUP BY organization_id,day,route,caller_kind,status_class
+ ORDER BY organization_id,day,route,caller_kind,status_class
+), merged AS (
+ INSERT INTO request_days(organization_id,day,route,caller_kind,status_class,count,sum_ms,max_ms)
+ SELECT organization_id,day,route,caller_kind,status_class,count,sum_ms,max_ms FROM grouped
+ ON CONFLICT(organization_id,day,route,caller_kind,status_class) DO UPDATE SET
+  count=request_days.count+excluded.count,
+  sum_ms=request_days.sum_ms+excluded.sum_ms,
+  max_ms=greatest(request_days.max_ms,excluded.max_ms)
+)
+SELECT count(*)::bigint FROM deleted;
 
 -- name: ExpireRequestMetricWindows :execrows
 WITH expired AS (SELECT w.organization_id,w.minute FROM request_metric_windows w
 WHERE w.organization_id=sqlc.arg(organization_id) AND w.minute<sqlc.arg(cutoff)
 AND NOT EXISTS(SELECT 1 FROM request_minutes m WHERE m.organization_id=w.organization_id AND m.minute=w.minute)
-ORDER BY w.minute LIMIT 1 FOR UPDATE SKIP LOCKED)
+ORDER BY w.minute LIMIT 10 FOR UPDATE SKIP LOCKED)
 DELETE FROM request_metric_windows t USING expired e WHERE t.organization_id=e.organization_id AND t.minute=e.minute;
 
 -- name: RequestMetricTotals :many

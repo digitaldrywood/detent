@@ -80,7 +80,7 @@ func (o *Orchestrator) applyTargetedReconcile(
 	o.updateTargetedIssueEntries(state, issue)
 
 	if normalizeState(issue.State) == normalizeState(blockedStatusState) {
-		if !o.recoverCauseBlockedIssue(ctx, state, issue, now) {
+		if !o.recoverBlockedIssue(ctx, state, issue, now) {
 			o.setBlockedStatusIssue(ctx, state, issue, now)
 		}
 	} else {

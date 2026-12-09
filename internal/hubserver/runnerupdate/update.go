@@ -27,6 +27,7 @@ type Deps struct {
 	ApplyUsage      func(ctx context.Context, writer billingstore.Writer, now time.Time, receiptID string, completion, heartbeat bool) error
 	Details         func() attachment.DetailStore
 	ContentContext  func(context.Context) context.Context
+	OnUrgentMarked  func(context.Context, tracker.OrganizationID)
 }
 
 type Service struct {

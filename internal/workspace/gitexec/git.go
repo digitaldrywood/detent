@@ -277,6 +277,24 @@ func IsLocalGitCommand(cmd *exec.Cmd) bool {
 			return true
 		}
 		return false
+	case "for-each-ref":
+		var hasCount, hasFormat bool
+		positional := 0
+		for _, a := range rest {
+			if strings.HasPrefix(a, "-") {
+				switch a {
+				case "--count=1":
+					hasCount = true
+				case "--format=%(refname)":
+					hasFormat = true
+				default:
+					return false
+				}
+				continue
+			}
+			positional++
+		}
+		return hasCount && hasFormat && positional == 1
 	case "symbolic-ref":
 		positional := 0
 		for _, a := range rest {

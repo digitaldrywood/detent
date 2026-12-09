@@ -24,7 +24,6 @@ import (
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/selector"
-	"github.com/digitaldrywood/detent/internal/staleness"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/toolcache"
@@ -135,8 +134,6 @@ type Config struct {
 	ForgeHost                     string
 	OutputTruncationMaxBytes      int
 	EfficiencyThresholds          efficiency.Thresholds
-	Staleness                     staleness.Config
-	StalenessDelivery             staleness.DeliveryConfig
 	StrandedActiveThreshold       time.Duration
 	DispatchStallThreshold        time.Duration
 	MemoryPressureSomeAvg60Max    float64
@@ -202,35 +199,33 @@ type candidateChangeWaiter interface {
 }
 
 type Dependencies struct {
-	TrimHostCache        func(context.Context, toolcache.Policy, time.Time) error
-	Connector            connector.Connector
-	Scheduling           SchedulingSource
-	Runner               Runner
-	WorkspaceReaper      WorkspaceReaper
-	WorkflowMetrics      WorkflowMetricsRecorder
-	LaneLedger           store.LaneLedgerStore
-	Efficiency           efficiency.Recorder
-	LifecycleExporter    efficiency.LifecycleExporter
-	WorkAttempts         store.WorkAttemptStore
-	MergeRequiredChecks  store.MergeRequiredCheckStore
-	AgentResume          store.AgentResumeStore
-	OrphanSessions       store.OrphanSessionStore
-	ValidatorMemo        store.ValidatorMemoStore
-	SecurityAudits       store.SecurityAuditStore
-	StalenessWarnings    store.StalenessWarningStore
-	Activity             *activity.Broker
-	Release              releasepkg.Coordinator
-	GlobalDispatchGate   scheduler.ProjectDispatchGate
-	DispatchPacer        runpkg.DispatchPacer
-	ReadMemoryPressure   func(context.Context) (hostpressure.Sample, error)
-	ReadIOPressure       func(context.Context) (hostpressure.Sample, error)
-	ReadCPUPressure      func(context.Context) (hostpressure.Sample, error)
-	Now                  func() time.Time
-	Logger               *slog.Logger
-	WorkerProcesses      WorkerProcessStore
-	ReapWorkerProcess    WorkerProcessReapFunc
-	WorkerReapGrace      time.Duration
-	NewStalenessNotifier func(staleness.DeliveryConfig) (staleness.Notifier, error)
+	TrimHostCache       func(context.Context, toolcache.Policy, time.Time) error
+	Connector           connector.Connector
+	Scheduling          SchedulingSource
+	Runner              Runner
+	WorkspaceReaper     WorkspaceReaper
+	WorkflowMetrics     WorkflowMetricsRecorder
+	LaneLedger          store.LaneLedgerStore
+	Efficiency          efficiency.Recorder
+	LifecycleExporter   efficiency.LifecycleExporter
+	WorkAttempts        store.WorkAttemptStore
+	MergeRequiredChecks store.MergeRequiredCheckStore
+	AgentResume         store.AgentResumeStore
+	OrphanSessions      store.OrphanSessionStore
+	ValidatorMemo       store.ValidatorMemoStore
+	SecurityAudits      store.SecurityAuditStore
+	Activity            *activity.Broker
+	Release             releasepkg.Coordinator
+	GlobalDispatchGate  scheduler.ProjectDispatchGate
+	DispatchPacer       runpkg.DispatchPacer
+	ReadMemoryPressure  func(context.Context) (hostpressure.Sample, error)
+	ReadIOPressure      func(context.Context) (hostpressure.Sample, error)
+	ReadCPUPressure     func(context.Context) (hostpressure.Sample, error)
+	Now                 func() time.Time
+	Logger              *slog.Logger
+	WorkerProcesses     WorkerProcessStore
+	ReapWorkerProcess   WorkerProcessReapFunc
+	WorkerReapGrace     time.Duration
 }
 
 type WorkerProcessStore interface {
@@ -308,7 +303,6 @@ type Orchestrator struct {
 	securityAuditMu         sync.Mutex
 	securityAuditWG         sync.WaitGroup
 	securityAuditRuns       map[string]struct{}
-	stalenessWarningStore   store.StalenessWarningStore
 	activity                *activity.Broker
 	release                 releasepkg.Coordinator
 	capacityController      runpkg.CapacityController
@@ -327,10 +321,8 @@ type Orchestrator struct {
 	workerProcesses         WorkerProcessStore
 	reapWorkerProcess       WorkerProcessReapFunc
 	workerReapGrace         time.Duration
-	newStalenessNotifier    func(staleness.DeliveryConfig) (staleness.Notifier, error)
 	mergeWorkerLimit        runDurationLimitFactory
 	mergeWorkerStartupTimer mergeWorkerStartupTimerFactory
-	deliverableRecoveryWait func(context.Context, time.Duration) bool
 	heartbeats              *heartbeatManager
 	hydrationSkipStreaks    map[string]int
 	hydrationWarned         bool
@@ -626,10 +618,6 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 	if workerReapGrace <= 0 {
 		workerReapGrace = procgroup.DefaultTerminationGrace
 	}
-	newStalenessNotifier := deps.NewStalenessNotifier
-	if newStalenessNotifier == nil {
-		newStalenessNotifier = staleness.NewNotifier
-	}
 	readMemoryPressure := deps.ReadMemoryPressure
 	if readMemoryPressure == nil {
 		readMemoryPressure = hostpressure.ReadMemory
@@ -685,13 +673,11 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 		validatorMemo:           validatorMemo,
 		securityAuditStore:      securityAuditStore,
 		securityAuditRuns:       map[string]struct{}{},
-		stalenessWarningStore:   deps.StalenessWarnings,
 		activity:                deps.Activity,
 		release:                 deps.Release,
 		workerProcesses:         workerProcesses,
 		reapWorkerProcess:       reapWorkerProcess,
 		workerReapGrace:         workerReapGrace,
-		newStalenessNotifier:    newStalenessNotifier,
 		projectID:               cfg.Project.ID,
 		capacityController:      capacityController,
 		providerCapacity:        providerCapacity,

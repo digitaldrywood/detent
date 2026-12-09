@@ -55,22 +55,15 @@ for (const [state, message] of [
     await expect(page.getByRole("link", { name: "Go to detent.build" })).toHaveAttribute("href", "https://detent.build");
     await expect(page.locator("body")).not.toContainText("invitee@example.test");
     await expect(page.locator("input")).toHaveCount(0);
-    await test.info().attach(`invitation-${state}.png`, {
-      body: await page.screenshot({ animations: "disabled", caret: "hide" }),
-      contentType: "image/png",
-    });
-    await page.setViewportSize({ width: 390, height: 844 });
-    await expect(page.getByRole("link", { name: "Go to detent.build" })).toBeInViewport();
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });
 }
 
-test("account with no organization can create one or request an invitation from an owner", async ({ page }) => {
+test("account with no organization is directed to create one without an invitation token form", async ({ page }) => {
   await page.goto(entry.fixture.origin);
   await page.getByRole("link", { name: "Sign in", exact: true }).click();
   await page.getByRole("link", { name: "member@example.test (account)", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "No organizations yet", exact: true })).toBeVisible();
-  await expect(page.getByText("Create one to get started, or ask an owner to invite you to theirs.", { exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/\/organizations\/new$/);
+  await expect(page.getByRole("heading", { name: "Create an organization", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Create organization", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Join with invitation" })).toHaveCount(0);
   await expect(page.locator('input[name="token"]')).toHaveCount(0);

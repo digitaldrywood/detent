@@ -29,6 +29,7 @@ func runNoChangeCompletion(t *testing.T, factories scenariotest.Constructors) {
 	scenariotest.RepositoryRootOnce.Do(func() { scenariotest.NativeChangeFixtureRoot = os.Getenv("TMPDIR") })
 	for _, reported := range []string{"current", "stale", "empty Change already integrated", "restored without verification target"} {
 		t.Run(reported, func(t *testing.T) {
+			t.Parallel()
 			h := scenariotest.NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
 			issue := h.CreateInProgress(t, "Verify existing behavior")
 			h.Claim(t, issue.ID)
@@ -275,10 +276,6 @@ func runNoChangeRequiredGates(t *testing.T, factories scenariotest.Constructors)
 				t.Fatal(err)
 			}
 			owner := execution.(*scenariotest.OwnedExecution)
-			checklist, err := h.Admin.ExecutionChecklist(t.Context(), tracker.NativeWorkItemID(issue.ID), owner.CompletionData().AttemptID)
-			if err != nil || checklist == nil || checklist.PolicyID != next.ID || checklist.FrozenAt.IsZero() {
-				t.Fatalf("runner did not report the frozen checklist: %+v, %v", checklist, err)
-			}
 			change := result.NativeChange
 			wantCalls := 3 + boolCount(test.audit)
 			if test.advanceDuringReview {

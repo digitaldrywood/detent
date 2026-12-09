@@ -1106,6 +1106,10 @@ func (s *pausedArchiveRead) Open(ctx context.Context, _ string) (io.ReadCloser, 
 	}
 }
 
+func (*pausedArchiveRead) Walk(context.Context, string, func(attachment.Object) error) error {
+	return nil
+}
+
 func TestHostedArchiveBindingStorage(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {

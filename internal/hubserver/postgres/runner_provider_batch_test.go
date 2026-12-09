@@ -37,14 +37,26 @@ import (
 
 type providerBatchProbe struct {
 	pgquery.DBTX
-	mutations int64
-	failTable string
+	mutations   int64
+	childWrites map[string]int
+	failTable   string
 }
 
 func (p *providerBatchProbe) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
 	if strings.HasPrefix(query, "INSERT INTO runner_provider_") {
 		if p.failTable != "" && strings.HasPrefix(query, "INSERT INTO "+p.failTable+" ") {
 			return p.DBTX.Exec(ctx, "SELECT 1/0")
+		}
+	}
+	trimmed := strings.TrimSpace(query)
+	if strings.HasPrefix(trimmed, "INSERT INTO ") || strings.HasPrefix(trimmed, "DELETE FROM ") {
+		for _, table := range []string{"runner_provider_report_models", "runner_provider_model_efforts", "runner_provider_usage_windows"} {
+			if strings.Contains(trimmed, table) {
+				if p.childWrites == nil {
+					p.childWrites = make(map[string]int)
+				}
+				p.childWrites[table]++
+			}
 		}
 	}
 	result, err := p.DBTX.Exec(ctx, query, args...)
@@ -134,11 +146,12 @@ func TestRunnerProviderReportsPreserveFidelity(t *testing.T) {
 		}
 	}
 	expected := make(map[string][]providercapacity.Report)
-	write := func(t *testing.T, org tracker.OrganizationID, runner string, reports []providercapacity.Report, failTable string, rollback bool) {
+	write := func(t *testing.T, org tracker.OrganizationID, runner string, reports []providercapacity.Report, failTable string, rollback bool) *providerBatchProbe {
 		t.Helper()
 		sentinel := errors.New("rollback requested")
+		var probe *providerBatchProbe
 		err := repository.transaction(t.Context(), org, corestore.Serving, false, func(s *session) error {
-			probe := &providerBatchProbe{DBTX: s.db, failTable: failTable}
+			probe = &providerBatchProbe{DBTX: s.db, failTable: failTable}
 			s.db = probe
 			if err := s.ReplaceRunnerProviderReports(t.Context(), runner, reports); err != nil {
 				return err
@@ -163,6 +176,7 @@ func TestRunnerProviderReportsPreserveFidelity(t *testing.T) {
 			}
 			expected[string(org)+runner] = reports
 		}
+		return probe
 	}
 	check := func(t *testing.T) {
 		t.Helper()
@@ -344,14 +358,15 @@ func TestRunnerProviderReportsPreserveFidelity(t *testing.T) {
 		})
 	}
 	for _, tc := range []struct {
-		name   string
-		change func(*providercapacity.Report)
+		name          string
+		change        func(*providercapacity.Report)
+		noChildWrites bool
 	}{
-		{"parent", func(r *providercapacity.Report) { r.MaxConcurrent++ }},
-		{"model", func(r *providercapacity.Report) { r.ModelDetails[0].Label = "Changed" }},
-		{"effort", func(r *providercapacity.Report) { r.ModelDetails[0].ReasoningEfforts[0] = "extra" }},
-		{"window", func(r *providercapacity.Report) { r.UsageWindows[1].PercentUsed = new(90.0) }},
-		{"observation", func(r *providercapacity.Report) { r.ObservedAt = r.ObservedAt.Add(time.Second) }},
+		{"parent", func(r *providercapacity.Report) { r.MaxConcurrent++ }, true},
+		{"model", func(r *providercapacity.Report) { r.ModelDetails[0].Label = "Changed" }, false},
+		{"effort", func(r *providercapacity.Report) { r.ModelDetails[0].ReasoningEfforts[0] = "extra" }, false},
+		{"window", func(r *providercapacity.Report) { r.UsageWindows[1].PercentUsed = new(90.0) }, false},
+		{"observation", func(r *providercapacity.Report) { r.ObservedAt = r.ObservedAt.Add(time.Second) }, true},
 	} {
 		t.Run("changed_"+tc.name, func(t *testing.T) {
 			reports := batchProviderReports(now, 2, 3)
@@ -361,7 +376,10 @@ func TestRunnerProviderReportsPreserveFidelity(t *testing.T) {
 				t.Fatal(err)
 			}
 			tc.change(&reports[0])
-			write(t, "org_first", "runner_first", reports, "", false)
+			probe := write(t, "org_first", "runner_first", reports, "", false)
+			if tc.noChildWrites && len(probe.childWrites) != 0 {
+				t.Errorf("changed_%s executed child table writes %v, want none", tc.name, probe.childWrites)
+			}
 			check(t)
 		})
 	}
@@ -394,6 +412,9 @@ func TestRunnerProviderReportsPreserveFidelity(t *testing.T) {
 						}
 						if step.unchanged && probe.mutations != 0 {
 							t.Errorf("unchanged skills mutated %d rows", probe.mutations)
+						}
+						if step.name == "fresh" && probe.mutations != 1 {
+							t.Errorf("freshness-only skill heartbeat mutated %d statements (want 1 header upsert for %d skills)", probe.mutations, size)
 						}
 						got, truncated, err := s.RunnerProjectSkills(t.Context(), "prj_report", "runner_first", step.at, runnerstore.MaxProjectSkills)
 						if err != nil {
