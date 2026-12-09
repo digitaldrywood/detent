@@ -354,6 +354,7 @@ func (s *Service) registerRunnerRoutes(e *echo.Echo) {
 	e.GET(runnerBase, s.listRunnerRouting, admin)
 	e.GET(runnerBase+"/:runner/routing", s.getRunnerRouting, s.requireAPIScope(hubapi.APIScopeWorker, hubapi.APIScopeAdmin))
 	e.PUT(runnerBase+"/:runner/routing", s.updateRunnerRouting, admin)
+	e.PUT(runnerBase+"/:runner/state", s.updateRunnerSelfState, worker)
 	e.PUT(runnerBase+"/:runner/capacity", s.updateRunnerCapacity, admin)
 	e.PUT("/api/v2/organizations/:organization/machines/:machine/routing", s.updateRunnerHost, admin)
 	e.POST(hubapi.NativeBase+"/leases/:lease/validate", s.validateRunnerLease, s.RequireNativeScope(hubapi.APIScopeWorker))
