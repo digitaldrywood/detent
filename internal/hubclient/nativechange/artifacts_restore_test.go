@@ -476,7 +476,20 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			publishAfterPart0:       true,
 			appendSecondPart:        true,
 			interruptSecondPartSeal: true,
-			expectRestoreErr:        artifact.ErrConflict,
+			prepareAfterResume:      true,
+			expectPrepareErr:        artifact.ErrConflict,
+		},
+		{
+			name:                    "verified log part 1 before seal with intact local staging replays part 1 to heal seal and completes",
+			publishAfterPart0:       true,
+			appendSecondPart:        true,
+			interruptSecondPartSeal: true,
+			keepWorkspace:           true,
+			prepareAfterResume:      true,
+			wantLogState:            "interrupted",
+			wantLogObjects:          3,
+			wantResumeParts:         2,
+			verifyFinalLogContents:  true,
 		},
 		{
 			name:                   "verified log part 0 before first seal keeps manifest revision 0 without Hub receipt and is rejected on clean runner",
@@ -631,8 +644,10 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 				}
 			}
 			var committedPart1 string
+			var appendedPart1 string
 			if tc.appendSecondPart {
 				part1 := strings.Repeat("b", 64<<10)
+				appendedPart1 = part1
 				if tc.interruptSecondPartSeal {
 					tracked.setFailManifestPut(true)
 				}
@@ -944,9 +959,31 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 					if tc.corruptLocalBase && e2.artifacts.base != base {
 						t.Fatalf("conflicting local base overwrote attempt base = %q, want %q", e2.artifacts.base, base)
 					}
-					parts, _ := tracked.snapshot()
-					if len(parts) != 0 {
-						t.Fatalf("failed PrepareArtifacts uploaded parts: %+v", parts)
+					parts, finalizes := tracked.snapshot()
+					if len(parts) != 0 || len(finalizes) != 0 {
+						t.Fatalf("failed PrepareArtifacts triggered writes: parts=%+v finalizes=%+v", parts, finalizes)
+					}
+					if tc.interruptSecondPartSeal {
+						if err := e2.FinalizeArtifacts(ctx, dir2); !errors.Is(err, tc.expectPrepareErr) {
+							t.Fatalf("FinalizeArtifacts after rejected PrepareArtifacts = %v, want %v", err, tc.expectPrepareErr)
+						}
+						if err := e2.FinalizeArtifacts(ctx, ""); !errors.Is(err, tc.expectPrepareErr) {
+							t.Fatalf("FinalizeArtifacts without workspace after rejected PrepareArtifacts = %v, want %v", err, tc.expectPrepareErr)
+						}
+						if e2.artifacts.finished {
+							t.Fatal("failed FinalizeArtifacts marked artifacts finished")
+						}
+						parts, finalizes := tracked.snapshot()
+						if len(parts) != 0 || len(finalizes) != 0 {
+							t.Fatalf("unsealed verified log part triggered writes: parts=%+v finalizes=%+v", parts, finalizes)
+						}
+						u, err := tracked.service.Upload(ctx, origLogID)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if u.State != "uploading" {
+							t.Fatalf("upload state after rejected unsealed log part = %q, want uploading", u.State)
+						}
 					}
 					return
 				}
@@ -1072,7 +1109,7 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			var diffParts []recordedPartUpload
 			for _, call := range resumeParts {
 				if call.ArtifactID == origLogID {
-					if (call.Sequence == 0 && (!tc.interruptFirstPartSeal || !tc.keepWorkspace)) || (tc.appendSecondPart && call.Sequence == 1) {
+					if (call.Sequence == 0 && (!tc.interruptFirstPartSeal || !tc.keepWorkspace)) || (tc.appendSecondPart && (!tc.interruptSecondPartSeal || !tc.keepWorkspace) && call.Sequence == 1) {
 						t.Fatalf("repeated committed part %d for %s: %+v", call.Sequence, origLogID, resumeParts)
 					}
 					logParts = append(logParts, call)
@@ -1083,6 +1120,9 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			}
 			if len(logParts) != tc.wantResumeParts {
 				t.Fatalf("resumed log part uploads = %+v, want %d", logParts, tc.wantResumeParts)
+			}
+			if tc.interruptSecondPartSeal && tc.keepWorkspace && (len(logParts) != 2 || logParts[0].Sequence != 1 || logParts[1].Sequence != 2) {
+				t.Fatalf("resumed log part uploads for healed second part = %+v, want sequences 1 and 2", logParts)
 			}
 			if tc.spoolAfterResume != "" && (len(logParts) != 1 || logParts[0].Sequence != 1) {
 				t.Fatalf("resumed log part uploads for staged tail = %+v, want 1 PUT at sequence 1", logParts)
@@ -1217,6 +1257,8 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			wantTail := tc.spoolAfterResume + tc.appendAfterResume
 			if tc.truncateLogAfterPart0 {
 				wantTail = committedPart1 + wantTail
+			} else if tc.interruptSecondPartSeal && tc.keepWorkspace {
+				wantTail = unuploaded + appendedPart1 + wantTail
 			} else if tc.secondRestartPublishPart1 {
 				wantTail = publishedSecondPart + wantTail
 			} else if tc.secondRestartTail != "" {
