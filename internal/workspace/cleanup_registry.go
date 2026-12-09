@@ -22,19 +22,21 @@ var nativeWorkspaceKeyPattern = regexp.MustCompile(`^(.+)-(prj_[a-z0-9]+)_([1-9]
 const (
 	cleanupOwnershipSchema      = 1
 	cleanupOwnershipRegistryDir = ".detent/cleanup-ownership"
+	worktreeIdentityFileName    = "detent-worktree-identity"
 )
 
 type cleanupOwnershipRecord struct {
-	Schema          int    `json:"schema"`
-	Path            string `json:"path"`
-	Key             string `json:"key"`
-	ProjectID       string `json:"project_id,omitempty"`
-	IssueID         string `json:"issue_id,omitempty"`
-	Identifier      string `json:"identifier,omitempty"`
-	Branch          string `json:"branch,omitempty"`
-	SourceCommonDir string `json:"source_common_dir"`
-	WorktreeGitDir  string `json:"worktree_git_dir,omitempty"`
-	CleanupStarted  bool   `json:"cleanup_started,omitempty"`
+	Schema           int    `json:"schema"`
+	Path             string `json:"path"`
+	Key              string `json:"key"`
+	ProjectID        string `json:"project_id,omitempty"`
+	IssueID          string `json:"issue_id,omitempty"`
+	Identifier       string `json:"identifier,omitempty"`
+	Branch           string `json:"branch,omitempty"`
+	SourceCommonDir  string `json:"source_common_dir"`
+	WorktreeGitDir   string `json:"worktree_git_dir,omitempty"`
+	WorktreeIdentity string `json:"worktree_identity,omitempty"`
+	CleanupStarted   bool   `json:"cleanup_started,omitempty"`
 	// WorkspaceSession records that the worktree belongs to a workspace
 	// session, so a later pass does not have to infer it from a branch name.
 	WorkspaceSession bool   `json:"workspace_session,omitempty"`
@@ -171,11 +173,21 @@ func (l *LocalGit) recordCleanupOwnership(ctx context.Context, info Info, issue 
 	if err != nil {
 		return fmt.Errorf("resolve cleanup ownership source: %w", err)
 	}
-	var worktreeGitDir string
+	previous, err := l.readOwnershipRecord(cleanupOwnershipRecordRelativePath(path))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("read previous cleanup ownership: %w", err)
+	}
+	previousValid := err == nil && l.validOwnershipRecordWithSource(cleanupOwnershipRecordRelativePath(path), previous, sourceCommonDir)
+	var worktreeGitDir, worktreeIdentity string
 	if isDir {
 		if gitDir, ok, gitDirErr := readLinkedWorktreeGitDir(path); gitDirErr == nil && ok {
 			if resolved, ok := resolveOwnedWorktreeGitDir(sourceCommonDir, path, gitDir); ok {
 				worktreeGitDir = resolved
+				identity, idErr := ensureOwnedWorktreeIdentity(sourceCommonDir, worktreeGitDir, previousValid, previous)
+				if idErr != nil {
+					return fmt.Errorf("record worktree identity: %w", idErr)
+				}
+				worktreeIdentity = identity
 			}
 		}
 	}
@@ -189,6 +201,7 @@ func (l *LocalGit) recordCleanupOwnership(ctx context.Context, info Info, issue 
 		Branch:           strings.TrimSpace(info.Branch),
 		SourceCommonDir:  sourceCommonDir,
 		WorktreeGitDir:   worktreeGitDir,
+		WorktreeIdentity: worktreeIdentity,
 		WorkspaceSession: sessionOwned(info, issue),
 	}
 	if record.Key == "" {
@@ -200,13 +213,9 @@ func (l *LocalGit) recordCleanupOwnership(ctx context.Context, info Info, issue 
 	if record.Identifier != "" && !issueOwnsKey(issue, record.Key) {
 		return fmt.Errorf("cleanup ownership issue does not match workspace key %q", record.Key)
 	}
-	previous, err := l.readOwnershipRecord(cleanupOwnershipRecordRelativePath(path))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("read previous cleanup ownership: %w", err)
-	}
-	previousValid := err == nil && l.validOwnershipRecord(ctx, cleanupOwnershipRecordRelativePath(path), previous)
 	if record.WorktreeGitDir == "" && previousValid {
 		record.WorktreeGitDir = previous.WorktreeGitDir
+		record.WorktreeIdentity = previous.WorktreeIdentity
 	}
 	if issue.ReviewVersionID != "" && issue.Source != nil && issue.Source.Version.ID == issue.ReviewVersionID && issue.Source.Version.Source != nil {
 		record.ReviewHeadSHA = issue.Source.Version.HeadSHA
@@ -366,12 +375,100 @@ func (l *LocalGit) validOwnershipRecordWithSource(relativePath string, record cl
 	if sourceCommonDir != filepath.Clean(record.SourceCommonDir) {
 		return false
 	}
+	if (record.WorktreeGitDir == "") != (record.WorktreeIdentity == "") {
+		return false
+	}
 	if record.WorktreeGitDir != "" {
-		if !validWorktreeGitDirPath(sourceCommonDir, record.WorktreeGitDir) {
+		if !validWorktreeGitDirPath(sourceCommonDir, record.WorktreeGitDir) || !validWorktreeIdentity(record.WorktreeIdentity) {
 			return false
 		}
 	}
 	return true
+}
+
+func validWorktreeIdentity(identity string) bool {
+	if len(identity) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(identity)
+	return err == nil
+}
+
+func generateWorktreeIdentity() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+func ensureOwnedWorktreeIdentity(sourceCommonDir, worktreeGitDir string, previousValid bool, previous cleanupOwnershipRecord) (_ string, returnErr error) {
+	adminParent := filepath.Join(filepath.Clean(sourceCommonDir), "worktrees")
+	adminRoot, err := os.OpenRoot(adminParent)
+	if err != nil {
+		return "", fmt.Errorf("open worktrees admin dir: %w", err)
+	}
+	defer func() {
+		returnErr = errors.Join(returnErr, adminRoot.Close())
+	}()
+	adminName := filepath.Base(filepath.Clean(worktreeGitDir))
+	if previousValid && filepath.Clean(previous.WorktreeGitDir) == filepath.Clean(worktreeGitDir) && validWorktreeIdentity(previous.WorktreeIdentity) {
+		if worktreeRegistrationMatchesIdentity(adminRoot, adminName, previous.WorktreeIdentity) {
+			return previous.WorktreeIdentity, nil
+		}
+	}
+	identity, err := generateWorktreeIdentity()
+	if err != nil {
+		return "", err
+	}
+	targetPath := filepath.Join(adminName, worktreeIdentityFileName)
+	tempPath, err := cleanupOwnershipTemporaryPath(targetPath)
+	if err != nil {
+		return "", err
+	}
+	file, err := adminRoot.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			returnErr = errors.Join(returnErr, file.Close())
+		}
+		if cleanupErr := adminRoot.Remove(tempPath); cleanupErr != nil && !errors.Is(cleanupErr, fs.ErrNotExist) {
+			returnErr = errors.Join(returnErr, cleanupErr)
+		}
+	}()
+	if _, err := file.WriteString(identity + "\n"); err != nil {
+		return "", err
+	}
+	if err := file.Sync(); err != nil {
+		return "", err
+	}
+	if err := file.Close(); err != nil {
+		return "", err
+	}
+	closed = true
+	if err := adminRoot.Rename(tempPath, targetPath); err != nil {
+		return "", err
+	}
+	return identity, nil
+}
+
+func worktreeRegistrationMatchesIdentity(adminRoot *os.Root, adminName, expectedIdentity string) bool {
+	if !validWorktreeIdentity(expectedIdentity) {
+		return false
+	}
+	identityPath := filepath.Join(adminName, worktreeIdentityFileName)
+	info, err := adminRoot.Lstat(identityPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	data, err := adminRoot.ReadFile(identityPath)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(data)) == expectedIdentity
 }
 
 func validWorktreeGitDirPath(sourceCommonDir, gitDir string) bool {

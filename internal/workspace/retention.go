@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/workspace/internal/workpath"
@@ -16,11 +18,69 @@ import (
 
 const (
 	maxAttemptRetentionScans       = 32
+	maxAttemptRootScans            = 64
 	maxOwnershipRegistryScans      = 32
 	maxRetentionCooldownEntries    = 256
 	initialRetentionFailureBackoff = 30 * time.Minute
 	maxRetentionFailureBackoff     = 4 * time.Hour
 )
+
+type retentionDirPager struct {
+	mu  sync.Mutex
+	dir *os.File
+}
+
+func (p *retentionDirPager) nextPage(root *os.Root, relPath string, limit int) ([]fs.DirEntry, error) {
+	if p == nil || limit <= 0 {
+		return nil, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	reused := p.dir != nil
+	if p.dir == nil {
+		dir, err := root.Open(relPath)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		p.dir = dir
+	}
+	entries, err := p.dir.ReadDir(limit)
+	if err != nil && !errors.Is(err, io.EOF) {
+		closeErr := p.dir.Close()
+		p.dir = nil
+		return nil, errors.Join(err, closeErr)
+	}
+	if len(entries) == 0 && reused {
+		closeErr := p.dir.Close()
+		p.dir = nil
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		dir, openErr := root.Open(relPath)
+		if errors.Is(openErr, fs.ErrNotExist) {
+			return nil, nil
+		}
+		if openErr != nil {
+			return nil, openErr
+		}
+		p.dir = dir
+		entries, err = p.dir.ReadDir(limit)
+		if err != nil && !errors.Is(err, io.EOF) {
+			closeErr := p.dir.Close()
+			p.dir = nil
+			return nil, errors.Join(err, closeErr)
+		}
+	}
+	if errors.Is(err, io.EOF) || len(entries) < limit {
+		closeErr := p.dir.Close()
+		p.dir = nil
+		return entries, closeErr
+	}
+	return entries, nil
+}
 
 type retentionFailureCooldown struct {
 	attempts   int
@@ -102,9 +162,12 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 		}
 	}
 	attemptScoped := workpath.AttemptScopePrefix(request.Organization, request.Project) != ""
-	entries, err := os.ReadDir(filepath.Join(l.root, cleanupOwnershipRegistryDir))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	entries, err := l.ownershipRegistryPager.nextPage(root, cleanupOwnershipRegistryDir, maxOwnershipRegistryScans)
+	if err != nil {
 		recordError(err)
+	}
+	if l.onRetentionDirPage != nil {
+		l.onRetentionDirPage(cleanupOwnershipRegistryDir, len(entries))
 	}
 	var sourceCommonDir string
 	if len(entries) > 0 || attemptScoped {
@@ -131,18 +194,10 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 	attemptByPath := map[string]attemptCandidate{}
 	checkoutCountByScope := map[string]int{}
 	countedCheckouts := map[string]bool{}
-	registryCursor := l.getOwnershipRegistryCursor()
-	rotatedEntries := rotateScopeCandidates(entries, registryCursor, func(e os.DirEntry) string { return e.Name() })
-	inspectedRegistry := 0
-	var lastRegistryEntry string
-	registryStopped := false
-	for _, entry := range rotatedEntries {
-		if inspectedRegistry >= maxOwnershipRegistryScans || cleanupBatchExhausted(ctx) {
-			registryStopped = true
+	for _, entry := range entries {
+		if cleanupBatchExhausted(ctx) {
 			break
 		}
-		inspectedRegistry++
-		lastRegistryEntry = entry.Name()
 		relative := filepath.Join(cleanupOwnershipRegistryDir, entry.Name())
 		record, err := readOwnershipRecordFromRoot(root, relative)
 		if err != nil || !l.validOwnershipRecordWithSource(relative, record, sourceCommonDir) {
@@ -188,7 +243,7 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 			continue
 		}
 		if _, err := root.Lstat(relativePath); errors.Is(err, fs.ErrNotExist) {
-			if (request.Completed == nil && !record.CleanupStarted) || !hasPendingCleanupArtifacts(record) {
+			if !hasPendingCleanupArtifacts(record) {
 				recordError(removeRetentionPath(root, relative, &totals.Ownership))
 				continue
 			}
@@ -204,12 +259,14 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 		}
 		records = append(records, record)
 	}
-	l.setOwnershipRegistryCursor(nextRetentionCursor(registryStopped, lastRegistryEntry, registryCursor))
 	var execCandidates []struct{ name, scope string }
 	if attemptScoped {
-		rootEntries, err := fs.ReadDir(root.FS(), ".")
+		rootEntries, err := l.attemptRootPager.nextPage(root, ".", maxAttemptRootScans)
 		if err != nil {
 			recordError(err)
+		}
+		if l.onRetentionDirPage != nil {
+			l.onRetentionDirPage(".", len(rootEntries))
 		}
 		for _, entry := range rootEntries {
 			if !entry.IsDir() {
@@ -292,7 +349,7 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 			activeAttemptScopes[item.scope] = true
 			continue
 		}
-		removed, removeErr := l.removeExpiredWorkspaceLocked(ctx, root, sourceCommonDir, item.fullPath, item.record, true, &totals.Workspaces, &totals.Attempts, &totals.Ownership)
+		removed, pending, removeErr := l.removeExpiredWorkspaceLocked(ctx, root, sourceCommonDir, item.fullPath, item.record, true, &totals.Workspaces, &totals.Attempts, &totals.Ownership)
 		release()
 		if removed && countedCheckouts[item.relativePath] {
 			checkoutCountByScope[item.scope]--
@@ -300,7 +357,7 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 		if !removed || removeErr != nil {
 			activeAttemptScopes[item.scope] = true
 		}
-		if removeErr != nil {
+		if removeErr != nil || pending {
 			l.recordRetentionFailure(item.fullPath, sweepNow)
 		} else if removed {
 			l.clearRetentionFailure(item.fullPath)
@@ -342,8 +399,8 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 					recordError(statErr)
 					continue
 				}
-				removed, removeErr := l.removeExpiredWorkspace(ctx, root, sourceCommonDir, record, &totals.Workspaces, &totals.Attempts, &totals.Ownership)
-				if removeErr != nil {
+				removed, pending, removeErr := l.removeExpiredWorkspace(ctx, root, sourceCommonDir, record, &totals.Workspaces, &totals.Attempts, &totals.Ownership)
+				if removeErr != nil || pending {
 					l.recordRetentionFailure(record.Path, sweepNow)
 				} else if removed {
 					l.clearRetentionFailure(record.Path)
@@ -426,18 +483,6 @@ func (l *LocalGit) setAttemptRetentionCursors(checkoutCursor, execCursor string)
 	l.retentionCursorMu.Lock()
 	l.attemptCheckoutCursor = checkoutCursor
 	l.attemptExecCursor = execCursor
-	l.retentionCursorMu.Unlock()
-}
-
-func (l *LocalGit) getOwnershipRegistryCursor() string {
-	l.retentionCursorMu.Lock()
-	defer l.retentionCursorMu.Unlock()
-	return l.ownershipRegistryCursor
-}
-
-func (l *LocalGit) setOwnershipRegistryCursor(cursor string) {
-	l.retentionCursorMu.Lock()
-	l.ownershipRegistryCursor = cursor
 	l.retentionCursorMu.Unlock()
 }
 

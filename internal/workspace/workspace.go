@@ -300,21 +300,23 @@ type LocalGitOptions struct {
 type LocalGit struct {
 	cleanupInventory *cleanupInventoryScanner
 
-	commits                 commitPolicy
-	uses                    *workspaceUses
-	root                    string
-	sourceRoot              string
-	autoBranch              bool
-	hooks                   Hooks
-	logger                  *slog.Logger
-	createMu                *sync.Mutex
-	removeOwnedPath         func(string, string) error
-	scanWorkspacePaths      workspaceProcessScanner
-	retentionCursorMu       sync.Mutex
-	attemptCheckoutCursor   string
-	attemptExecCursor       string
-	ownershipRegistryCursor string
-	retentionCooldowns      map[string]retentionFailureCooldown
+	commits                commitPolicy
+	uses                   *workspaceUses
+	root                   string
+	sourceRoot             string
+	autoBranch             bool
+	hooks                  Hooks
+	logger                 *slog.Logger
+	createMu               *sync.Mutex
+	removeOwnedPath        func(string, string) error
+	scanWorkspacePaths     workspaceProcessScanner
+	onRetentionDirPage     func(string, int)
+	ownershipRegistryPager *retentionDirPager
+	attemptRootPager       *retentionDirPager
+	retentionCursorMu      sync.Mutex
+	attemptCheckoutCursor  string
+	attemptExecCursor      string
+	retentionCooldowns     map[string]retentionFailureCooldown
 }
 
 type PathError = workpath.PathError
@@ -452,6 +454,8 @@ func ReconfigureBackendContext(ctx context.Context, current Backend, kind string
 			next.createMu = previous.createMu
 			if next.root == previous.root && next.sourceRoot == previous.sourceRoot {
 				next.cleanupInventory = previous.cleanupInventory
+				next.ownershipRegistryPager = previous.ownershipRegistryPager
+				next.attemptRootPager = previous.attemptRootPager
 			}
 		}
 	case *Filesystem:
@@ -516,17 +520,19 @@ func newLocalGitContext(ctx context.Context, opts LocalGitOptions, policy *commi
 		scan = workspaceProcessScanner(opts.ProcessSource)
 	}
 	return &LocalGit{
-		uses:               &workspaceUses{},
-		cleanupInventory:   &cleanupInventoryScanner{},
-		createMu:           &sync.Mutex{},
-		commits:            commits,
-		root:               root,
-		sourceRoot:         sourceRoot,
-		autoBranch:         opts.AutoBranch,
-		hooks:              hooks,
-		logger:             logger,
-		removeOwnedPath:    removeWorkspacePath,
-		scanWorkspacePaths: scan,
+		uses:                   &workspaceUses{},
+		cleanupInventory:       &cleanupInventoryScanner{},
+		ownershipRegistryPager: &retentionDirPager{},
+		attemptRootPager:       &retentionDirPager{},
+		createMu:               &sync.Mutex{},
+		commits:                commits,
+		root:                   root,
+		sourceRoot:             sourceRoot,
+		autoBranch:             opts.AutoBranch,
+		hooks:                  hooks,
+		logger:                 logger,
+		removeOwnedPath:        removeWorkspacePath,
+		scanWorkspacePaths:     scan,
 	}, nil
 }
 
