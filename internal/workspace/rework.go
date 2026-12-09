@@ -342,7 +342,7 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 					}
 					head = rebasedHead
 				} else {
-					if _, rebaseErr := l.runCommit(ctx, info.Path, nil, "-c", "core.hooksPath="+os.DevNull, "rebase", base); rebaseErr != nil {
+					if _, rebaseErr := l.runCommit(ctx, info.Path, nil, "-c", "core.hooksPath="+os.DevNull, "rebase", "--reapply-cherry-picks", base); rebaseErr != nil {
 						active, stateErr := rebaseInProgress(ctx, info.Path)
 						if stateErr != nil {
 							if dirtySnap.hasTracked() {
