@@ -73,7 +73,13 @@ func TestStartupIsolatesWorkflowLoadFailure(t *testing.T) {
 				run := &workflowStartupRunner{started: make(chan struct{}, 1)}
 				tracker := fakehub.New(fakehub.Config{Issues: []connector.Issue{{ID: "1", Identifier: "TEST-1", Title: "Healthy work", State: "Todo", AssignedToWorker: true}}})
 				manager, err := projectfixture.NewManager(project.ManagerConfig{Projects: projects}, project.ManagerDependencies{
-					ProjectFactory: withRunnerFactory(t.Context(), project.Dependencies{Runner: run, Connector: tracker, Scheduling: &fakehubscheduling.Source{Connector: tracker}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, nil, nil, serviceapi.Connection{}, nil),
+					ProjectFactory: withRunnerFactory(t.Context(), project.Dependencies{
+						Runner:              run,
+						Connector:           tracker,
+						Scheduling:          &fakehubscheduling.Source{Connector: tracker},
+						OrchestratorFactory: projectfixture.WithZeroHostPressure(nil),
+						Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
+					}, nil, nil, serviceapi.Connection{}, nil),
 				})
 				if err != nil {
 					t.Fatal(err)

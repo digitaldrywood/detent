@@ -120,6 +120,12 @@ func TestRunnerCapacityOwner(t *testing.T) {
 				if err := os.Chmod(path, 0400); err != nil {
 					t.Fatal(err)
 				}
+				if f, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+					_ = f.Close()
+					t.Skip("requires an unprivileged runner that enforces file mode 0400")
+				} else if !errors.Is(err, os.ErrPermission) {
+					t.Fatalf("open read-only configuration for write: %v", err)
+				}
 			case "different selected path":
 				other := cfg
 				other.Path = filepath.Join(root, "other.yaml")

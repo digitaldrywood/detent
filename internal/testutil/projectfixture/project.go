@@ -50,8 +50,12 @@ func New(cfg project.Config, deps project.Dependencies) (*project.Project, error
 			return fakehub.New(fakehub.Config{Issues: cfg.Tracker.Issues}), nil
 		}
 	}
-	innerFactory := deps.OrchestratorFactory
-	deps.OrchestratorFactory = func(orchCfg orchestrator.Config, orchDeps orchestrator.Dependencies) (*orchestrator.Orchestrator, error) {
+	deps.OrchestratorFactory = WithZeroHostPressure(deps.OrchestratorFactory)
+	return project.New(cfg, deps)
+}
+
+func WithZeroHostPressure(inner project.OrchestratorFactory) project.OrchestratorFactory {
+	return func(orchCfg orchestrator.Config, orchDeps orchestrator.Dependencies) (*orchestrator.Orchestrator, error) {
 		zeroPressure := func(context.Context) (hostpressure.Sample, error) {
 			return hostpressure.Sample{}, nil
 		}
@@ -64,12 +68,11 @@ func New(cfg project.Config, deps project.Dependencies) (*project.Project, error
 		if orchDeps.ReadCPUPressure == nil {
 			orchDeps.ReadCPUPressure = zeroPressure
 		}
-		if innerFactory != nil {
-			return innerFactory(orchCfg, orchDeps)
+		if inner != nil {
+			return inner(orchCfg, orchDeps)
 		}
 		return orchestrator.New(orchCfg, orchDeps)
 	}
-	return project.New(cfg, deps)
 }
 
 func NewManager(cfg project.ManagerConfig, deps project.ManagerDependencies) (*project.Manager, error) {
