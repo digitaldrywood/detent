@@ -15,9 +15,11 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/buildinfo"
 	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
+	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/project"
+	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/service"
 	"github.com/digitaldrywood/detent/internal/workspacerunner"
 )
@@ -160,6 +162,7 @@ type BootConfig struct {
 
 	remoteHeartbeatTicker  remoterunner.Ticker
 	remoteWorkspaceSupport func() workspacerunner.Support
+	providerPollBackend    func(workflowconfig.AgentBackend) (runner.AgentBackend, error)
 }
 
 type IsolatedRuntimeInfo struct {

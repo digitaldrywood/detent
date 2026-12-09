@@ -8,7 +8,7 @@ import { cn } from "../../lib/utils.ts";
 import { useNowMinute } from "../../hooks/useNowMinute.ts";
 import { formatLocalTime, formatRelativeTime } from "./format.ts";
 
-const usageMaxAge = 2 * 60 * 1000;
+const usageMaxAge = 2 * 60 * 60 * 1000;
 
 type UsageWindow = NonNullable<ProviderCapacity["usage_windows"]>[number];
 

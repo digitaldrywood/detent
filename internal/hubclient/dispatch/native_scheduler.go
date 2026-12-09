@@ -90,7 +90,7 @@ func (s *Scheduler) Heartbeat(ctx context.Context) error {
 		s.mu.Unlock()
 	}
 	for _, source := range s.nativeProjectSnapshot() {
-		if err := s.heartbeatNativeMachine(ctx, source, projectOwner); err != nil {
+		if err := s.heartbeatNativeMachine(ctx, source, projectOwner, false); err != nil {
 			result = errors.Join(result, err)
 			continue
 		}
@@ -101,10 +101,10 @@ func (s *Scheduler) Heartbeat(ctx context.Context) error {
 }
 
 func (s *Scheduler) ensureNativeMachine(ctx context.Context, source *NativeConnector) error {
-	return s.heartbeatNativeMachine(ctx, source, nil)
+	return s.heartbeatNativeMachine(ctx, source, nil, true)
 }
 
-func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeConnector, projectOwner func(context.Context, string, *runnerauth.ProjectConfigurationRequest) runnerauth.ProjectConfiguration) error {
+func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeConnector, projectOwner func(context.Context, string, *runnerauth.ProjectConfigurationRequest) runnerauth.ProjectConfiguration, requireProviderReports bool) error {
 	if s.controlPaused.Load() {
 		return nil
 	}
@@ -141,9 +141,10 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	}()
 	s.mu.Lock()
 	last := s.nativeHeartbeats[project]
+	lastReportErr := s.providerReportErr[project]
 	owner := s.updateOwner
 	s.mu.Unlock()
-	if ownerView == nil && !last.IsZero() && now.Before(last.Add(s.heartbeatInterval)) {
+	if ownerView == nil && !last.IsZero() && now.Before(last.Add(s.heartbeatInterval)) && (!requireProviderReports || lastReportErr == nil) {
 		return nil
 	}
 	var update *runnerauth.UpdateObservation
@@ -311,7 +312,8 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	}
 
 	machine.HostMetrics = nil
-	if reportErr == nil {
+	nonFatalCatalogErr := !requireProviderReports && errors.Is(reportErr, providercapacity.ErrCatalogUnavailable)
+	if reportErr == nil || nonFatalCatalogErr {
 		s.mu.Lock()
 		if s.providerReports != nil {
 			if declarations := s.client.ProviderCapacityDeclarations(); len(declarations) > 0 {
@@ -319,6 +321,14 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 			}
 		}
 		s.nativeHeartbeats[project] = s.now()
+		if reportErr == nil {
+			delete(s.providerReportErr, project)
+		} else {
+			if s.providerReportErr == nil {
+				s.providerReportErr = make(map[tracker.ProjectID]error)
+			}
+			s.providerReportErr[project] = reportErr
+		}
 		if projectConfig != nil {
 			if s.configHeartbeats == nil {
 				s.configHeartbeats = make(map[tracker.ProjectID]time.Time)
@@ -326,9 +336,19 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 			s.configHeartbeats[project] = s.now()
 		}
 		s.mu.Unlock()
+	} else {
+		s.mu.Lock()
+		if s.providerReportErr == nil {
+			s.providerReportErr = make(map[tracker.ProjectID]error)
+		}
+		s.providerReportErr[project] = reportErr
+		s.mu.Unlock()
 	}
 	heartbeat.Unlock()
 	locked = false
+	if nonFatalCatalogErr {
+		reportErr = nil
+	}
 	if reportErr == nil {
 		s.reconcileReleasedExecutions(ctx, source)
 	}

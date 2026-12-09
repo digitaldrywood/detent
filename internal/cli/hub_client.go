@@ -44,10 +44,10 @@ type hubSchedulingOptions struct {
 	setupStore                store.ProjectRunnerSetupStore
 	logger                    *slog.Logger
 	runtimeConfig             func() globalconfig.Config
+	projectWorkflow           func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)
 	intakeToken               githubconnector.TokenSource
 	problems                  func() []runnerauth.Problem
 	isolationReport           func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem)
-	providerRefresh           func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time)
 	now                       func() time.Time
 }
 
@@ -126,21 +126,25 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 	if projects.logger == nil {
 		projects.logger = slog.Default()
 	}
+	var scheduler *hubclient.Scheduler
 	var providerReports func() ([]providercapacity.Report, error)
 	account := firstNonBlankString(cfg.InstanceName, cfg.Global.Identity.Name, machineID)
-	if clientConfig.ProviderCapacityFile != "" || clientConfig.IdentityFile != "" {
-		probes := providerReportProbes{models: runnerProviderModels}
+	if runnerPublishesProviderReports(cfg) {
+		probes := providerReportProbes{
+			models: runnerProviderModels,
+			workflow: func(loadCtx context.Context, selected globalconfig.Project) (workflowconfig.Workflow, error) {
+				if setupOptions.projectWorkflow != nil {
+					return setupOptions.projectWorkflow(loadCtx, selected)
+				}
+				return project.LoadWorkflowForScheduling(loadCtx, selected, scheduler)
+			},
+		}
 		if usage != nil {
-			probes.refreshCapacity = runnerProviderCapacityRefresh
-			if setupOptions.providerRefresh != nil {
-				probes.refreshCapacity = setupOptions.providerRefresh
-			}
-		} else {
+			probes.models = cachedProviderModels(usage)
+		} else if clientConfig.ProviderCapacityFile != "" || clientConfig.IdentityFile != "" {
 			probes.account = runnerProviderAccountInfo
 		}
 		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, time.Now, probes, usage)
-	} else if len(nativeProjects) > 0 && len(checkouts) > 0 {
-		providerReports = runnerProviderReportsWithProbes(ctx, projects.providerConfiguration, account, time.Now, providerReportProbes{models: runnerProviderModels})
 	}
 	prepareProject := projects.prepare
 	setupResults := make(map[string]string, len(checkouts))
@@ -181,7 +185,7 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 			return releasedExecutionWorkersStopped(ctx, setupOptions.processStore, item, attempt)
 		}
 	}
-	scheduler, err := hubclient.NewScheduler(client, hubclient.SchedulerConfig{
+	scheduler, err = hubclient.NewScheduler(client, hubclient.SchedulerConfig{
 		HubProcessReceipts:    setupOptions.hubProcessReceipts,
 		ReleasedStopped:       releasedStopped,
 		RetireReleasedScratch: setupOptions.retireReleasedScratch,

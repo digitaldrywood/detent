@@ -81,7 +81,6 @@ func TestRemoteRunnerWorkspaceLane(t *testing.T) {
 				merged.isolationReport = func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem) {
 					return isolation.Report{}, nil
 				}
-				merged.providerRefresh = func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time) {}
 				merged.now = clock
 				return newHubScheduling(ctx, cfg, version, merged)
 			}
@@ -152,6 +151,9 @@ func TestRemoteRunnerWorkspaceLane(t *testing.T) {
 						return ticks, func() {}
 					},
 					remoteWorkspaceSupport: supportSource,
+					providerPollBackend: func(workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+						return nil, errors.New("provider poll disabled in workspace lane test")
+					},
 				}, schedulingFactory)
 			}()
 			t.Cleanup(func() {

@@ -104,14 +104,17 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 		if kind == "" {
 			continue
 		}
+		bucketStatus := telemetry.RateLimitStatusAvailable
 		if remaining <= 0 {
 			exhausted = true
+			bucketStatus = telemetry.RateLimitStatusExhausted
 		}
 		percent := antigravityPercentUsed(remaining)
 		observed := now
 		entry := &telemetry.RateLimitBucket{
 			WindowKind:  kind,
 			PercentUsed: &percent,
+			Status:      bucketStatus,
 			ObservedAt:  &observed,
 		}
 		if resetAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(bucket.ResetTime)); err == nil && resetAt.After(now) {

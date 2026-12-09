@@ -38,7 +38,6 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	usage := &runner.ProviderUsage{}
-	defer usage.Wait()
 	defer cancel()
 	logger := slog.Default()
 	gate, err := buildGlobalDispatchPools(cfg.Global)
@@ -74,6 +73,18 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 			return workspacesession.Capabilities{}
 		}
 	}
+	loadProviderWorkflow := func(loadCtx context.Context, selected globalconfig.Project) (workflowconfig.Workflow, error) {
+		workflow, err := project.LoadWorkflowContext(loadCtx, selected)
+		if !errors.Is(err, workflowconfig.ErrNoProjectDefinition) {
+			return workflow, err
+		}
+		if manager != nil {
+			if loaded, ok := manager.Registry().Get(project.ID(selected.ID)); ok {
+				return loaded.Workflow(), nil
+			}
+		}
+		return project.LoadWorkflowForScheduling(loadCtx, selected, scheduling)
+	}
 	scheduling, err = newScheduling(ctx, cfg.Global, cfg.Version, hubSchedulingOptions{
 		hubProcessReceipts:    true,
 		workspaceSupport:      func() workspacerunner.Support { return support },
@@ -81,10 +92,11 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		applyProjectConfiguration: func(ctx context.Context, id string, desired runnerauth.ProjectConfiguration) runnerauth.ProjectConfiguration {
 			return selected.ApplyHubConfiguration(ctx, id, desired)
 		},
-		providerUsage: usage,
-		logger:        logger,
-		applyProjects: selected.ApplyProjects,
-		runtimeConfig: selected.Current,
+		providerUsage:   usage,
+		logger:          logger,
+		applyProjects:   selected.ApplyProjects,
+		runtimeConfig:   selected.Current,
+		projectWorkflow: loadProviderWorkflow,
 		releasedStopped: func(ctx context.Context, item tracker.NativeWorkItemID, attempt tracker.NativeAttempt) (bool, error) {
 			return remoteReleasedStopped(ctx, item, attempt)
 		},
@@ -262,6 +274,17 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		}
 		if heartbeat, ok := scheduling.(remoterunner.Heartbeater); ok {
 			workers.Go(func() { remoterunner.RunHeartbeats(runCtx, heartbeat, cfg.remoteHeartbeatTicker, logger) })
+		}
+		if runnerPublishesProviderReports(cfg.Global) {
+			workers.Go(func() {
+				runProviderUsagePoller(runCtx, providerUsagePoller{
+					configuration: selected.Current,
+					usage:         usage,
+					loadWorkflow:  loadProviderWorkflow,
+					buildBackend:  cfg.providerPollBackend,
+					logger:        logger,
+				})
+			})
 		}
 		<-runCtx.Done()
 		return context.Cause(runCtx)

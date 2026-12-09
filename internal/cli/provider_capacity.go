@@ -18,9 +18,9 @@ import (
 )
 
 type providerReportProbes struct {
-	models          func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error)
-	account         func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error)
-	refreshCapacity func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time)
+	models   func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error)
+	account  func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error)
+	workflow func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)
 }
 
 func runnerProviderReports(ctx context.Context, configuration func() globalconfig.Config, account string, now func() time.Time, models func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error), billing func(context.Context, workflowconfig.AgentBackend) (string, error), usage ...*runner.ProviderUsage) func() ([]providercapacity.Report, error) {
@@ -50,7 +50,7 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 	}
 	return func() ([]providercapacity.Report, error) {
 		cfg := configuration()
-		backends, routes := runnerProviderConfigs(ctx, cfg)
+		backends, routes := runnerProviderConfigs(ctx, cfg, probes.workflow)
 		if cfg.Client.ProviderCapacityFile != "" {
 			reports, err := providercapacity.Load(cfg.Client.ProviderCapacityFile)
 			if err == nil {
@@ -69,9 +69,9 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 						})
 					}
 				}
-				triggerProviderCapacityRefresh(ctx, reports, backends, probes.refreshCapacity, usage, now().UTC())
+				observedAt := now().UTC()
 				reports = withProviderAccount(ctx, reports, backends, probes.account, usage)
-				reports = withProviderUsage(reports, usage)
+				reports = withProviderUsageAt(reports, usage, observedAt)
 				return reports, providercapacity.Validate(reports)
 			}
 			if !errors.Is(err, os.ErrNotExist) {
@@ -101,11 +101,30 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 			if localIndex >= 0 {
 				local = report.LocalBackends[localIndex]
 			}
+			required := make(map[string]struct{}, len(report.Models)+len(routes)+1)
+			for _, id := range report.Models {
+				required[id] = struct{}{}
+			}
+			for _, route := range routes {
+				if route.BackendID == backend.ID {
+					required[route.Model] = struct{}{}
+				}
+			}
+			required["provider_default"] = struct{}{}
+			discoveredBudget := providercapacity.MaxModels - len(required)
 			for _, model := range catalog {
 				for _, id := range []string{model.ID, model.Model} {
-					if id != "" && !slices.Contains(local.Models, id) {
-						local.Models = append(local.Models, id)
+					if id == "" || !providercapacity.ValidModelID(id) || slices.Contains(local.Models, id) {
+						continue
 					}
+					if _, isRequired := required[id]; !isRequired {
+						if discoveredBudget <= 0 {
+							continue
+						}
+						required[id] = struct{}{}
+						discoveredBudget--
+					}
+					local.Models = append(local.Models, id)
 				}
 			}
 			for _, route := range routes {
@@ -136,9 +155,9 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 		if len(reports) == 0 && len(failures) > 0 {
 			return nil, &providercapacity.PartialCatalogError{Failures: failures}
 		}
-		triggerProviderCapacityRefresh(ctx, reports, backends, probes.refreshCapacity, usage, now().UTC())
+		observedAt := now().UTC()
 		reports = withProviderAccount(ctx, reports, backends, probes.account, usage)
-		reports = withProviderUsage(reports, usage)
+		reports = withProviderUsageAt(reports, usage, observedAt)
 		if err := providercapacity.Validate(reports); err != nil {
 			return nil, err
 		}
@@ -165,13 +184,17 @@ type runnerProviderRoute struct {
 	Model     string
 }
 
-func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config) ([]workflowconfig.AgentBackend, []runnerProviderRoute) {
+func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config, loadWorkflow ...func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)) ([]workflowconfig.AgentBackend, []runnerProviderRoute) {
+	loader := project.LoadWorkflowContext
+	if len(loadWorkflow) > 0 && loadWorkflow[0] != nil {
+		loader = loadWorkflow[0]
+	}
 	var workflows []workflowconfig.Config
 	if len(cfg.Projects) == 0 {
 		workflows = append(workflows, workflowconfig.Default().WithAgentDefaults(cfg.Global.Agents, cfg.Global.Budget))
 	}
 	for _, selected := range project.ManagerConfigFromGlobal(cfg).Projects {
-		workflow, err := project.LoadWorkflowContext(ctx, selected)
+		workflow, err := loader(ctx, selected)
 		if err != nil {
 			slog.Warn("Runner provider project definition unavailable", "project", selected.ID, "error", err)
 			continue
@@ -209,6 +232,35 @@ func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config) ([]work
 	return backends, routes
 }
 
+func runnerPublishesProviderReports(cfg globalconfig.Config) bool {
+	if cfg.Client.ProviderCapacityFile != "" || cfg.Client.IdentityFile != "" {
+		return true
+	}
+	return len(cfg.Client.NativeProjects) > 0 && len(project.ManagerConfigFromGlobal(cfg).Projects) > 0
+}
+
+var errModelCatalogPending = errors.New("model catalog discovery pending")
+
+func backendSupportsModelCatalog(cfg workflowconfig.AgentBackend) bool {
+	return cfg.Kind == workflowconfig.AgentBackendCodex
+}
+
+func cachedProviderModels(usage *runner.ProviderUsage) func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+	return func(_ context.Context, cfg workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
+		models, ok, err := usage.ModelCatalogStatus(cfg.ID, workflowconfig.ProviderIdentity(cfg))
+		if ok {
+			return models, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if backendSupportsModelCatalog(cfg) {
+			return nil, errModelCatalogPending
+		}
+		return nil, nil
+	}
+}
+
 func runnerProviderModels(ctx context.Context, cfg workflowconfig.AgentBackend) ([]runner.AgentModel, error) {
 	backend, err := buildAgentBackend(cfg)
 	if err != nil {
@@ -221,6 +273,10 @@ func runnerProviderModels(ctx context.Context, cfg workflowconfig.AgentBackend) 
 }
 
 func withProviderUsage(reports []providercapacity.Report, usage []*runner.ProviderUsage) []providercapacity.Report {
+	return withProviderUsageAt(reports, usage, time.Time{})
+}
+
+func withProviderUsageAt(reports []providercapacity.Report, usage []*runner.ProviderUsage, observedAt time.Time) []providercapacity.Report {
 	for i := range reports {
 		if len(usage) > 0 && usage[0] != nil {
 			snap := usage[0].Snapshot(reports[i].Backend)
@@ -229,9 +285,13 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 				if snap.AccountLabel == "" {
 					reports[i].AccountLabel = ""
 					reports[i].UsageWindows = nil
+					reports[i].Availability = "unknown"
+					reports[i].ResetAt = time.Time{}
 				} else {
 					if reports[i].AccountLabel != snap.AccountLabel {
 						reports[i].UsageWindows = nil
+						reports[i].Availability = "unknown"
+						reports[i].ResetAt = time.Time{}
 					}
 					reports[i].AccountLabel = snap.AccountLabel
 				}
@@ -240,6 +300,33 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 			}
 			if len(snap.Windows) > 0 {
 				reports[i].UsageWindows = mergeUsageWindows(reports[i].UsageWindows, snap.Windows)
+			}
+			if snap.Availability != "" && (snap.Availability != "unknown" || reports[i].Availability == "" || reports[i].Availability == "unknown") {
+				fileNewer := reports[i].Availability != "" && reports[i].Availability != "unknown" &&
+					!reports[i].ObservedAt.IsZero() &&
+					(snap.StatusObservedAt.IsZero() || reports[i].ObservedAt.After(snap.StatusObservedAt))
+				if !fileNewer {
+					refTime := observedAt
+					if refTime.IsZero() {
+						refTime = reports[i].ObservedAt
+					}
+					stale := !observedAt.IsZero() && !snap.StatusObservedAt.IsZero() && observedAt.Sub(snap.StatusObservedAt) > providerAvailabilityMaxAge
+					expiredReset := snap.Availability == "exhausted" && !snap.ResetAt.IsZero() && !snap.ResetAt.After(refTime)
+					if stale || expiredReset {
+						reports[i].Availability = "unknown"
+						reports[i].ResetAt = time.Time{}
+					} else {
+						reports[i].Availability = snap.Availability
+						if !observedAt.IsZero() && snap.StatusObservedAt.After(reports[i].ObservedAt) && observedAt.After(reports[i].ObservedAt) {
+							reports[i].ObservedAt = observedAt
+						}
+						if !snap.ResetAt.IsZero() && snap.ResetAt.After(reports[i].ObservedAt) {
+							reports[i].ResetAt = snap.ResetAt
+						} else {
+							reports[i].ResetAt = time.Time{}
+						}
+					}
+				}
 			}
 		}
 		reports[i].Billing = reports[i].BillingBasis()
@@ -280,32 +367,6 @@ func runnerProviderAccountInfo(ctx context.Context, cfg workflowconfig.AgentBack
 		return runner.AgentAccountInfo{Billing: billing}, err
 	}
 	return runner.AgentAccountInfo{Billing: "unknown"}, nil
-}
-
-func runnerProviderCapacityRefresh(ctx context.Context, cfg workflowconfig.AgentBackend, usage *runner.ProviderUsage, now time.Time) {
-	if usage == nil || cfg.Disabled {
-		return
-	}
-	backend, err := buildAgentBackend(cfg)
-	if err != nil {
-		return
-	}
-	usage.RefreshProviderAsync(ctx, cfg, backend, now)
-}
-
-func triggerProviderCapacityRefresh(ctx context.Context, reports []providercapacity.Report, backends []workflowconfig.AgentBackend, refresh func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time), usage []*runner.ProviderUsage, now time.Time) {
-	if refresh == nil || len(usage) == 0 || usage[0] == nil {
-		return
-	}
-	for _, report := range reports {
-		for _, backend := range backends {
-			if backend.ID != report.Backend || backend.Disabled {
-				continue
-			}
-			refresh(ctx, backend, usage[0], now)
-			break
-		}
-	}
 }
 
 func withProviderAccount(ctx context.Context, reports []providercapacity.Report, backends []workflowconfig.AgentBackend, account func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error), usage []*runner.ProviderUsage) []providercapacity.Report {
