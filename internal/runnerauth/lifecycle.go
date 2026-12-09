@@ -2,6 +2,7 @@ package runnerauth
 
 import (
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -85,8 +86,32 @@ func (l Lifecycle) Effective(now time.Time) Lifecycle {
 	return l
 }
 
+func (l Lifecycle) MatchesBuild(build BuildEvidence) bool {
+	return strings.TrimPrefix(build.Version, "v") == strings.TrimPrefix(l.Version, "v") && build.Commit == l.BuildRevision
+}
+
+func (l Lifecycle) SupersededByHeartbeat(update *UpdateObservation, heartbeatAt time.Time, version string, now time.Time) bool {
+	effective := l.Effective(now)
+	if update != nil {
+		observedAt := update.ReceivedAt
+		if observedAt.IsZero() {
+			observedAt = heartbeatAt
+		}
+		return observedAt.After(l.LastTransitionAt) && !l.MatchesBuild(update.Running)
+	}
+	return version != "" && heartbeatAt.After(effective.LastTransitionAt) && strings.TrimPrefix(version, "v") != strings.TrimPrefix(l.Version, "v")
+}
+
 func (r *Runner) ApplyLifecycle(now time.Time) {
+	r.ApplyLifecycleForVersion(now, "")
+}
+
+func (r *Runner) ApplyLifecycleForVersion(now time.Time, version string) {
 	if r.Lifecycle == nil {
+		return
+	}
+	if r.Lifecycle.SupersededByHeartbeat(r.Update, r.LastHeartbeatAt, version, now) {
+		r.Lifecycle = nil
 		return
 	}
 	current := r.Lifecycle.Effective(now)

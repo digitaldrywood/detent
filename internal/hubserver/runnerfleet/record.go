@@ -75,7 +75,7 @@ func FromRecordWithCheckOnly(record runnerstore.FleetRecord, now time.Time, urge
 		runner.Health = "offline"
 	}
 	runner.ConnectionHealth = runner.Health
-	runner.ApplyLifecycle(now)
+	runner.ApplyLifecycleForVersion(now, machine.Version)
 	if !record.Update.UrgentPolicyChecked || record.Update.UrgentAllowed {
 		runnerupdate.ApplyUrgentRouting(&runner, runnerupdate.UrgentUpdate{Revision: urgent.Revision, Request: urgent.Request}, machine.Version)
 	}

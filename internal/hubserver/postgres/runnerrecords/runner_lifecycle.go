@@ -125,6 +125,11 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
 		next.rolloutRestarting = old.rolloutRestarting
 	}
 	if old != nil && old.ProcessID == r.ProcessID {
+		if expired, err := s.expireStarting(ctx, id, old, now); err != nil {
+			return err
+		} else if expired {
+			next.acceptedHistorySlot = old.acceptedHistorySlot
+		}
 		if r.Sequence <= old.Sequence || r.Sequence <= old.refusedThroughSequence || old.Version != r.Version || old.BuildRevision != r.BuildRevision || !lifecycleTransition(old.State, r.State) {
 			return corestore.ErrRevisionConflict
 		}
@@ -168,6 +173,11 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
 				return runnerstore.LifecycleStartConflict{Generation: generation}
 			}
 			return corestore.ErrRevisionConflict
+		}
+		if expired, err := s.expireStarting(ctx, id, old, now); err != nil {
+			return err
+		} else if expired {
+			next.acceptedHistorySlot = old.acceptedHistorySlot
 		}
 		next.processGeneration = generation + 1
 		next.rolloutGeneration = 0
@@ -310,6 +320,19 @@ func (s *Store) RunnerStartDeadlines(ctx context.Context, now time.Time, limit i
 	return ids, s.mapError(ctx, rows.Err())
 }
 
+func (s *Store) expireStarting(ctx context.Context, id string, current *runnerLifecycle, now time.Time) (bool, error) {
+	if current == nil || current.State != runnerauth.LifecycleStarting || now.Before(current.LastTransitionAt.Add(runnerauth.RunnerReadyTimeout)) {
+		return false, nil
+	}
+	previous := *current
+	current.Lifecycle = current.Effective(now)
+	current.coalescedDigest = ""
+	if err := s.storeRunnerLifecycle(ctx, id, current, ""); err != nil {
+		return false, err
+	}
+	return true, s.recordRolloutOutcome(ctx, id, &previous, current)
+}
+
 func (s *Store) ExpireRunnerStart(ctx context.Context, id string, now time.Time) error {
 	if err := s.LockRunnerUpdate(ctx, id); err != nil {
 		return err
@@ -324,12 +347,12 @@ func (s *Store) ExpireRunnerStart(ctx context.Context, id string, now time.Time)
 	if current == nil || current.State != runnerauth.LifecycleStarting && current.State != runnerauth.LifecycleShuttingDown || now.Before(current.LastTransitionAt.Add(runnerauth.RunnerReadyTimeout)) {
 		return nil
 	}
-	previous := *current
-	if current.State == runnerauth.LifecycleShuttingDown {
-		current.State = runnerauth.LifecycleStopped
-	} else {
-		current.Lifecycle = current.Effective(now)
+	if current.State == runnerauth.LifecycleStarting {
+		_, err := s.expireStarting(ctx, id, current, now)
+		return err
 	}
+	previous := *current
+	current.State = runnerauth.LifecycleStopped
 	current.LastTransitionAt = now
 	current.coalescedDigest = ""
 	if err := s.storeRunnerLifecycle(ctx, id, current, ""); err != nil {

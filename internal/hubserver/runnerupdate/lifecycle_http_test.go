@@ -350,6 +350,104 @@ func TestPostgresLegacyRunnerOfferBudget(t *testing.T) {
 			}
 		})
 	}
+	t.Run("rollback after failed upgrade", func(t *testing.T) {
+		version := "1.4.0"
+		clock := time.Now().UTC().Truncate(time.Microsecond)
+		f := newReceiptFixtureWithClock(t, &version, 2, func() time.Time { return clock })
+		clock = time.Now().UTC().Truncate(time.Microsecond).Add(time.Second)
+		service := New(Deps{Repository: f.service.Repository, Now: func() time.Time { return clock }, Version: version})
+		heartbeat, ok := f.service.Repository.(interface {
+			WriteRunnerHeartbeat(context.Context, tracker.OrganizationID, string, string, func(context.Context, tenantstore.Writer) error) error
+		})
+		if !ok {
+			t.Fatal("runner heartbeat owner unavailable")
+		}
+		admin := f.service.AdminKey(t)
+		for i := range 3 {
+			startLifecycle(t, f, 0, runnerauth.LifecycleReport{
+				ProcessID:     fmt.Sprintf("rollback-%d", i),
+				Sequence:      1,
+				State:         runnerauth.LifecycleStarting,
+				Version:       version,
+				BuildRevision: strings.Repeat("b", 40),
+			})
+		}
+		path0 := "/api/v2/organizations/org_startup/runners/" + f.bindings[0].RunnerID + "/update"
+		readView := func() runnerauth.UpdateView {
+			t.Helper()
+			response := performHubAPIRequest(t, f.service, http.MethodGet, path0, admin.Token, nil)
+			requireNativeStatus(t, response, http.StatusOK)
+			var view runnerauth.UpdateView
+			if err := json.Unmarshal(response.Body.Bytes(), &view); err != nil {
+				t.Fatal(err)
+			}
+			return view
+		}
+		failed := readView()
+		if failed.Health != "needs_attention" || failed.Lifecycle == nil || failed.Lifecycle.State != runnerauth.LifecycleStartFailed || failed.Lifecycle.Version != version || failed.Lifecycle.ConsecutiveFailedStarts != 3 {
+			t.Fatalf("failed upgrade view=%+v", failed)
+		}
+		sendLegacyHeartbeat := func(supported bool) {
+			t.Helper()
+			clock = clock.Add(time.Second)
+			running := runnerauth.BuildEvidence{
+				Version: "1.2.3", Commit: strings.Repeat("a", 40), SHA256: strings.Repeat("1", 64),
+				Source: "release", VerifiedRelease: true, OS: "linux", Architecture: "amd64", ObservedAt: clock,
+			}
+			observation := runnerauth.UpdateObservation{
+				Protocol: 1, Service: "detent", Discovery: "unknown", Supported: supported, Running: running, ObservedAt: clock,
+			}
+			observation.Revision = observation.BuildRevision()
+			if err := heartbeat.WriteRunnerHeartbeat(t.Context(), "org_startup", f.credentials[0].ID, f.bindings[0].RunnerID, func(ctx context.Context, w tenantstore.Writer) error {
+				identity, err := w.RunnerIdentity(ctx, f.bindings[0].RunnerID)
+				if err != nil {
+					return err
+				}
+				return service.StoreObservation(ctx, w, identity, &observation, 2, running.Version, running.OS, running.Architecture, clock, true)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sendLegacyHeartbeat(false)
+		recovered := readView()
+		if recovered.Desired != nil || recovered.Health != "active" || recovered.Lifecycle != nil || recovered.Observation == nil || recovered.Observation.Running.Version != "1.2.3" {
+			t.Fatalf("unsupported legacy rollback view=%+v", recovered)
+		}
+		if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+			history, err := r.(runnerstore.LifecycleReader).RunnerLifecycleHistory(t.Context(), f.bindings[0].RunnerID, 100)
+			if err != nil {
+				return err
+			}
+			if len(history) != 3 || history[0].State != runnerauth.LifecycleStartFailed || history[0].Version != version || history[0].ConsecutiveFailedStarts != 3 {
+				t.Fatalf("rollback lost failed upgrade history: %+v", history)
+			}
+			records, err := r.(runnerstore.FleetReader).FleetRecords(t.Context(), 10)
+			if err != nil {
+				return err
+			}
+			for _, rec := range records {
+				if rec.Identity.RunnerID != f.bindings[0].RunnerID {
+					continue
+				}
+				fleetRunner := runnerauth.Runner{
+					Health: "online", ConnectionHealth: "online",
+					LastHeartbeatAt: clock, Update: rec.Update.Observation, Lifecycle: rec.Lifecycle,
+				}
+				fleetRunner.ApplyLifecycleForVersion(clock, "1.2.3")
+				if fleetRunner.Health != "online" || fleetRunner.ConnectionHealth != "online" || fleetRunner.Lifecycle != nil {
+					t.Fatalf("fleet rollback runner=%+v", fleetRunner)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sendLegacyHeartbeat(true)
+		supportedView := readView()
+		if supportedView.Desired == nil || !supportedView.Desired.FollowHub || supportedView.Desired.Version != version || supportedView.Health != "active" || supportedView.Lifecycle != nil {
+			t.Fatalf("supported legacy rollback view=%+v", supportedView)
+		}
+	})
 }
 
 func TestPostgresRunnerTargetOffers(t *testing.T) {
@@ -718,11 +816,16 @@ func TestPostgresRunnerTargetOffers(t *testing.T) {
 }
 
 func TestPostgresRunnerStartDeadline(t *testing.T) {
-	f := newReceiptFixture(t)
-	service := New(Deps{Repository: f.service.Repository, Now: time.Now})
+	clock := time.Now().UTC().Truncate(time.Microsecond)
+	f := newReceiptFixtureWithClock(t, new(string), 2, func() time.Time { return clock })
+	clock = time.Now().UTC().Truncate(time.Microsecond).Add(time.Second)
+	service := New(Deps{Repository: f.service.Repository, Now: func() time.Time { return clock }})
 	var deadline time.Time
 	buildRevision := strings.Repeat("a", 40)
 	for index, binding := range f.bindings {
+		if index > 0 {
+			clock = clock.Add(time.Millisecond)
+		}
 		report := runnerauth.LifecycleReport{ProcessID: fmt.Sprintf("deadline-%d", index), Sequence: 1, State: runnerauth.LifecycleStarting, Version: "1.2.3", BuildRevision: buildRevision}
 		path := "/api/v2/organizations/org_startup/runners/" + binding.RunnerID + "/lifecycle"
 		requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], report), http.StatusNoContent)
@@ -774,11 +877,43 @@ func TestPostgresRunnerStartDeadline(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	clock = deadline.Add(time.Second)
+	lateReady := runnerauth.LifecycleReport{ProcessID: "deadline-1", Sequence: 3, State: runnerauth.LifecycleReady, Version: "1.2.3", BuildRevision: buildRevision}
+	path1 := "/api/v2/organizations/org_startup/runners/" + f.bindings[1].RunnerID + "/lifecycle"
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path1, f.tokens[1], lateReady), http.StatusNoContent)
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path1, f.tokens[1], lateReady), http.StatusNoContent)
+	if used, err := service.ExpireStarts(t.Context(), "org_startup", clock.Add(runnerauth.RunnerReadyTimeout), 10); err != nil || used != 0 {
+		t.Fatalf("expire after late ready used=%d error=%v", used, err)
+	}
+	if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+		owner := r.(runnerstore.LifecycleReader)
+		current, err := owner.RunnerLifecycle(t.Context(), f.bindings[1].RunnerID)
+		if err != nil {
+			return err
+		}
+		if current.State != runnerauth.LifecycleReady || current.Sequence != 3 || current.ConsecutiveFailedStarts != 0 {
+			t.Fatalf("late ready state=%+v", current)
+		}
+		history, err := owner.RunnerLifecycleHistory(t.Context(), f.bindings[1].RunnerID, 100)
+		if err != nil {
+			return err
+		}
+		if len(history) != 4 ||
+			history[0].State != runnerauth.LifecycleReady || history[0].Sequence != 3 || history[0].Refusal != "" ||
+			history[1].State != runnerauth.LifecycleStartFailed || history[1].ErrorCode != "ready_timeout" || history[1].ConsecutiveFailedStarts != 1 || history[1].Refusal != "" ||
+			history[2].Refusal != runnerstore.LifecycleInvalidTransition ||
+			history[3].State != runnerauth.LifecycleStarting {
+			t.Fatalf("late ready history=%+v", history)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	report := runnerauth.LifecycleReport{ProcessID: "deadline-0", Sequence: 3, State: runnerauth.LifecycleReady, Version: "1.2.3", BuildRevision: buildRevision}
 	path0 := "/api/v2/organizations/org_startup/runners/" + f.bindings[0].RunnerID + "/lifecycle"
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path0, f.tokens[0], report), http.StatusNoContent)
 
-	now := time.Now().UTC().Truncate(time.Microsecond)
+	now := clock
 	build := runnerauth.BuildEvidence{Version: report.Version, Commit: report.BuildRevision, SHA256: strings.Repeat("b", 64), Source: "release", VerifiedRelease: true, OS: "linux", Architecture: "amd64", ObservedAt: now}
 	observation := runnerauth.UpdateObservation{Protocol: 1, Service: "detent", Discovery: "unknown", Running: build, ObservedAt: now, ReceivedAt: now}
 	observation.Revision = observation.BuildRevision()
@@ -794,7 +929,7 @@ func TestPostgresRunnerStartDeadline(t *testing.T) {
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path0, f.tokens[0], report), http.StatusNoContent)
 	report.Sequence, report.State, report.Reason, report.TargetVersion = 6, runnerauth.LifecycleReady, "", ""
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path0, f.tokens[0], report), http.StatusNoContent)
-	if used, err := service.ExpireStarts(t.Context(), "org_startup", time.Now().UTC().Add(2*runnerauth.RunnerReadyTimeout), 10); err != nil {
+	if used, err := service.ExpireStarts(t.Context(), "org_startup", clock.Add(2*runnerauth.RunnerReadyTimeout), 10); err != nil {
 		t.Fatalf("expire after deferred restart: used=%d error=%v", used, err)
 	}
 	if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {

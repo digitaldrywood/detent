@@ -39,4 +39,37 @@ func TestLifecycleHealth(t *testing.T) {
 			t.Fatalf("legacy runner=%+v", r)
 		}
 	})
+	t.Run("legacy heartbeat after failed upgrade", func(t *testing.T) {
+		failedAt := now.Add(-time.Minute)
+		failed := Lifecycle{
+			LifecycleReport:  LifecycleReport{State: LifecycleStartFailed, Version: "1.4.0", BuildRevision: "new-rev", ErrorCode: "repeated_start"},
+			LastTransitionAt: failedAt,
+		}
+		preUpgrade := Runner{
+			Health: "online", ConnectionHealth: "online", LastHeartbeatAt: failedAt.Add(-time.Second),
+			Update:    &UpdateObservation{Running: BuildEvidence{Version: "1.2.3", Commit: "old-rev"}, ReceivedAt: failedAt.Add(-time.Second)},
+			Lifecycle: &failed,
+		}
+		preUpgrade.ApplyLifecycleForVersion(now, "1.2.3")
+		if preUpgrade.Health != "needs_attention" || preUpgrade.Lifecycle == nil || preUpgrade.Lifecycle.Version != "1.4.0" {
+			t.Fatalf("pre-upgrade observation superseded failed lifecycle: %+v", preUpgrade)
+		}
+		rolledBack := Runner{
+			Health: "online", ConnectionHealth: "online", LastHeartbeatAt: now,
+			Update:    &UpdateObservation{Running: BuildEvidence{Version: "1.2.3", Commit: "old-rev"}, ReceivedAt: now},
+			Lifecycle: &failed,
+		}
+		rolledBack.ApplyLifecycleForVersion(now, "1.2.3")
+		if rolledBack.Health != "online" || rolledBack.ConnectionHealth != "online" || rolledBack.Lifecycle != nil {
+			t.Fatalf("legacy rollback inherited failed lifecycle: %+v", rolledBack)
+		}
+		protocol1 := Runner{
+			Health: "online", ConnectionHealth: "online", LastHeartbeatAt: now,
+			Lifecycle: &failed,
+		}
+		protocol1.ApplyLifecycleForVersion(now, "1.2.3")
+		if protocol1.Health != "online" || protocol1.ConnectionHealth != "online" || protocol1.Lifecycle != nil {
+			t.Fatalf("protocol 1 legacy rollback inherited failed lifecycle: %+v", protocol1)
+		}
+	})
 }

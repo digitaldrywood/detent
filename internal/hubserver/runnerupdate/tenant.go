@@ -72,10 +72,11 @@ func (s *Service) StoreObservation(ctx context.Context, writer tenantstore.Write
 			return err
 		}
 	}
-	if lifecycle == nil && !report.Supported {
+	supportsLifecycle := lifecycle != nil && lifecycle.MatchesBuild(report.Running)
+	if !supportsLifecycle && !report.Supported {
 		return nil
 	}
-	return s.reconcileTarget(ctx, writer, identity, state, *report, now, lifecycle != nil, releasePublished)
+	return s.reconcileTarget(ctx, writer, identity, state, *report, now, supportsLifecycle, releasePublished)
 }
 
 func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer, identity runnerstore.Identity, state runnerstore.UpdateState, report runnerauth.UpdateObservation, now time.Time, lifecycle bool, published bool) error {
@@ -226,7 +227,7 @@ func (s *Service) runner(ctx context.Context, reader tenantstore.Reader, runnerI
 			return runnerauth.Runner{}, err
 		}
 		runner.Lifecycle = lifecycle
-		runner.ApplyLifecycle(now)
+		runner.ApplyLifecycleForVersion(now, machine.Version)
 	}
 	if err := ApplyAvailableRouting(ctx, reader, &runner, state, urgent, machine.Version, s.deps.Version); err != nil {
 		return runnerauth.Runner{}, err
