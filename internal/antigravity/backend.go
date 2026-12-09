@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
@@ -109,7 +110,7 @@ func (b *AgentBackend) argv(ctx context.Context, req runner.AgentTurnRequest) ([
 	if req.Model != "" {
 		args = append(args, "--model", req.Model)
 	}
-	if effort := b.effort(req); effort != "" {
+	if effort := b.effort(req); effort != "" && modelEffortSuffix(req.Model) == "" {
 		args = append(args, "--effort", effort)
 	}
 	if b.toolDirectory != "" {
@@ -118,7 +119,20 @@ func (b *AgentBackend) argv(ctx context.Context, req runner.AgentTurnRequest) ([
 	return append(args, "--print="), nil
 }
 
+func modelEffortSuffix(model string) string {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	for _, tier := range []string{"minimal", "low", "medium", "high", "max"} {
+		if strings.HasSuffix(lower, "-"+tier) {
+			return tier
+		}
+	}
+	return ""
+}
+
 func (b *AgentBackend) effort(req runner.AgentTurnRequest) string {
+	if suffix := modelEffortSuffix(req.Model); suffix != "" {
+		return suffix
+	}
 	if req.ReasoningEffort != "" {
 		return req.ReasoningEffort
 	}

@@ -595,3 +595,33 @@ func TestNewAgentBackendRequiresLaunchContract(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildArgsEffortFlag(t *testing.T) {
+	backend := newRestrictedBackend(t)
+	for _, tc := range []struct {
+		name           string
+		model          string
+		effort         string
+		wantEffortFlag bool
+		wantReported   string
+	}{
+		{name: "base model includes effort", model: "gemini-4-neon", effort: "low", wantEffortFlag: true, wantReported: "low"},
+		{name: "medium-suffixed model omits conflicting effort and reports medium", model: "gemini-4-neon-medium", effort: "low", wantEffortFlag: false, wantReported: "medium"},
+		{name: "high-suffixed model omits effort and reports high", model: "gemini-4-neon-high", effort: "high", wantEffortFlag: false, wantReported: "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := runner.AgentTurnRequest{Model: tc.model, ReasoningEffort: tc.effort}
+			args, err := backend.argv(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasEffort := slices.Contains(args, "--effort")
+			if hasEffort != tc.wantEffortFlag {
+				t.Fatalf("argv(%q, %q) = %v, has --effort=%t want %t", tc.model, tc.effort, args, hasEffort, tc.wantEffortFlag)
+			}
+			if got := backend.effort(req); got != tc.wantReported {
+				t.Fatalf("effort(%q, %q) = %q, want %q", tc.model, tc.effort, got, tc.wantReported)
+			}
+		})
+	}
+}
