@@ -16,9 +16,9 @@
     },
     "github.com/digitaldrywood/detent/internal/hubserver": {
       "files": 247,
-      "loc": 49314,
+      "loc": 49341,
       "test-files": 357,
-      "test-funcs": 919
+      "test-funcs": 920
     },
     "github.com/digitaldrywood/detent/internal/hubserver/postgres": {
       "files": 146,
