@@ -290,6 +290,137 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 				}
 			})
 		}
+		t.Run("evicted before start", func(t *testing.T) {
+			f := newReceiptFixture(t)
+			for index, binding := range f.bindings {
+				path := "/api/v2/organizations/org_startup/runners/" + binding.RunnerID + "/lifecycle"
+				var firstPremature runnerauth.LifecycleReport
+				for n := range 65 {
+					premature := runnerauth.LifecycleReport{
+						ProcessID:     fmt.Sprintf("process-pre-%d-%d", index, n),
+						Sequence:      2,
+						State:         runnerauth.LifecycleReady,
+						Version:       "1.2.3",
+						BuildRevision: strings.Repeat("b", 40),
+					}
+					if n == 0 {
+						firstPremature = premature
+					}
+					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], premature), http.StatusConflict)
+				}
+
+				firstStart := firstPremature
+				firstStart.Sequence = 1
+				firstStart.State = runnerauth.LifecycleStarting
+				startLifecycle(t, f, index, firstStart)
+
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], firstPremature), http.StatusConflict)
+
+				if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+					owner := r.(runnerstore.LifecycleReader)
+					current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
+					if err != nil {
+						return err
+					}
+					if current == nil || current.ProcessID != firstStart.ProcessID || current.State != runnerauth.LifecycleStarting || current.Sequence != 1 {
+						t.Fatalf("replayed evicted pre-start refusal changed current owner: %+v", current)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				freshReady := firstPremature
+				freshReady.Sequence = 3
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], freshReady), http.StatusNoContent)
+				if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+					owner := r.(runnerstore.LifecycleReader)
+					current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
+					if err != nil {
+						return err
+					}
+					if current == nil || current.ProcessID != freshReady.ProcessID || current.State != runnerauth.LifecycleReady || current.Sequence != 3 {
+						t.Fatalf("fresh sequence did not advance runner to ready: %+v", current)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	})
+	t.Run("out-of-order gap refusal recorded once", func(t *testing.T) {
+		f := newReceiptFixture(t)
+		for index, binding := range f.bindings {
+			path := "/api/v2/organizations/org_startup/runners/" + binding.RunnerID + "/lifecycle"
+			start := runnerauth.LifecycleReport{
+				ProcessID:     fmt.Sprintf("process-gap-%d", index),
+				Sequence:      1,
+				State:         runnerauth.LifecycleStarting,
+				Version:       "1.2.3",
+				BuildRevision: strings.Repeat("a", 40),
+			}
+			startLifecycle(t, f, index, start)
+
+			ready := start
+			ready.Sequence = 3
+			ready.State = runnerauth.LifecycleReady
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], ready), http.StatusNoContent)
+
+			gapDraining := start
+			gapDraining.Sequence = 2
+			gapDraining.State = runnerauth.LifecycleDraining
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], gapDraining), http.StatusConflict)
+
+			var readyBefore runnerauth.Lifecycle
+			var historyBefore []runnerstore.LifecycleTransition
+			if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+				owner := r.(runnerstore.LifecycleReader)
+				current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
+				if err != nil {
+					return err
+				}
+				if current == nil || current.ProcessID != ready.ProcessID || current.State != runnerauth.LifecycleReady || current.Sequence != 3 {
+					t.Fatalf("gap refusal changed current state: %+v", current)
+				}
+				readyBefore = *current
+				history, err := owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
+				if err != nil {
+					return err
+				}
+				if len(history) != 3 || history[0].Refusal != runnerstore.LifecycleInvalidTransition || history[0].LifecycleReport != gapDraining {
+					t.Fatalf("expected recorded gap refusal at head of 3-row history, got %+v", history)
+				}
+				historyBefore = history
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], gapDraining), http.StatusConflict)
+			if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+				owner := r.(runnerstore.LifecycleReader)
+				current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
+				if err != nil {
+					return err
+				}
+				if current == nil || current.LifecycleReport != readyBefore.LifecycleReport || !current.LastTransitionAt.Equal(readyBefore.LastTransitionAt) {
+					t.Fatalf("replayed gap refusal changed ready state: got=%+v want=%+v", current, readyBefore)
+				}
+				history, err := owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
+				if err != nil {
+					return err
+				}
+				if !slices.EqualFunc(history, historyBefore, func(left, right runnerstore.LifecycleTransition) bool {
+					return left.LifecycleReport == right.LifecycleReport && left.LastTransitionAt.Equal(right.LastTransitionAt) && left.Refusal == right.Refusal && left.RolloutRequestID == right.RolloutRequestID
+				}) {
+					t.Fatalf("replayed gap refusal changed history: got=%+v want=%+v", history, historyBefore)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
 	})
 }
 

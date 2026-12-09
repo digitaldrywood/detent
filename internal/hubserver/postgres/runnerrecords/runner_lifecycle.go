@@ -91,6 +91,7 @@ type refusalSlotRow struct {
 	sequence     int64
 	transitionID int64
 	hasAccepted  bool
+	preStart     bool
 }
 
 func (s *Store) refusalSlots(ctx context.Context, id string) ([64]*refusalSlotRow, error) {
@@ -99,7 +100,8 @@ func (s *Store) refusalSlots(ctx context.Context, id string) ([64]*refusalSlotRo
  EXISTS (
   SELECT 1 FROM runner_lifecycle_transitions a
   WHERE a.organization_id=t.organization_id AND a.runner_id=t.runner_id AND a.accepted_slot IS NOT NULL AND a.process_id=t.process_id
- )
+ ),
+ t.pre_start_refusal
  FROM runner_lifecycle_transitions t
  WHERE t.organization_id=$1 AND t.runner_id=$2 AND t.refusal_slot IS NOT NULL`, s.organization, id)
 	if err != nil {
@@ -108,7 +110,7 @@ func (s *Store) refusalSlots(ctx context.Context, id string) ([64]*refusalSlotRo
 	defer rows.Close()
 	for rows.Next() {
 		var row refusalSlotRow
-		if err := rows.Scan(&row.slot, &row.processID, &row.sequence, &row.transitionID, &row.hasAccepted); err != nil {
+		if err := rows.Scan(&row.slot, &row.processID, &row.sequence, &row.transitionID, &row.hasAccepted, &row.preStart); err != nil {
 			return slots, s.mapError(ctx, err)
 		}
 		if row.slot >= 0 && row.slot < 64 {
@@ -224,7 +226,13 @@ func (s *Store) RefuseRunnerLifecycle(ctx context.Context, id string, report run
 	var hasAccepted bool
 	if current != nil && current.ProcessID == report.ProcessID {
 		if report.Sequence < current.Sequence {
-			return nil
+			var minAccepted int64
+			if err := s.db.QueryRow(ctx, `SELECT COALESCE(MIN(sequence),0) FROM runner_lifecycle_transitions WHERE organization_id=$1 AND runner_id=$2 AND accepted_slot IS NOT NULL AND process_id=$3`, s.organization, id, report.ProcessID).Scan(&minAccepted); err != nil {
+				return s.mapError(ctx, err)
+			}
+			if minAccepted == 0 || report.Sequence < minAccepted {
+				return nil
+			}
 		}
 		if report.Sequence > current.Sequence && report.Sequence <= current.refusedThroughSequence {
 			return nil
@@ -252,15 +260,21 @@ func (s *Store) RefuseRunnerLifecycle(ctx context.Context, id string, report run
 	if current != nil {
 		currentProcessID = current.ProcessID
 	}
+	preStart := current == nil || (current.ProcessID != report.ProcessID && !hasAccepted)
 	if slot, ok := chooseRefusalSlot(slots, currentProcessID, report.ProcessID, report.Sequence, hasAccepted); ok {
+		if evicted := slots[slot]; evicted != nil && evicted.preStart && evicted.processID != report.ProcessID {
+			if _, err := s.db.Exec(ctx, `UPDATE runner_identities SET evicted_prestart_refused_through=GREATEST(evicted_prestart_refused_through,$3) WHERE organization_id=$1 AND runner_id=$2`, s.organization, id, evicted.sequence); err != nil {
+				return s.mapError(ctx, err)
+			}
+		}
 		next := runnerLifecycle{Lifecycle: runnerauth.Lifecycle{LifecycleReport: report, LastTransitionAt: now}}
-		args := append(lifecycleArgs(string(s.organization), id, next), digest, refusal, slot)
-		if _, err := s.db.Exec(ctx, `INSERT INTO runner_lifecycle_transitions(organization_id,runner_id,`+lifecycleColumns+`,report_digest,refusal,refusal_slot)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+		args := append(lifecycleArgs(string(s.organization), id, next), digest, refusal, slot, preStart)
+		if _, err := s.db.Exec(ctx, `INSERT INTO runner_lifecycle_transitions(organization_id,runner_id,`+lifecycleColumns+`,report_digest,refusal,refusal_slot,pre_start_refusal)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
  ON CONFLICT(organization_id,runner_id,refusal_slot) WHERE refusal_slot IS NOT NULL DO UPDATE SET
  transition_id=DEFAULT,process_id=EXCLUDED.process_id,sequence=EXCLUDED.sequence,state=EXCLUDED.state,version=EXCLUDED.version,
  build_revision=EXCLUDED.build_revision,target_version=EXCLUDED.target_version,reason=EXCLUDED.reason,error_code=EXCLUDED.error_code,
- last_transition_at=EXCLUDED.last_transition_at,report_digest=EXCLUDED.report_digest,refusal=EXCLUDED.refusal`, args...); err != nil {
+ last_transition_at=EXCLUDED.last_transition_at,report_digest=EXCLUDED.report_digest,refusal=EXCLUDED.refusal,pre_start_refusal=EXCLUDED.pre_start_refusal`, args...); err != nil {
 			return s.mapError(ctx, err)
 		}
 	}
@@ -346,7 +360,13 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
 		}
 		next.processGeneration = generation + 1
 		next.rolloutGeneration = 0
-		if err := s.db.QueryRow(ctx, `SELECT COALESCE(MAX(sequence),0) FROM runner_lifecycle_transitions WHERE organization_id=$1 AND runner_id=$2 AND refusal_slot IS NOT NULL AND process_id=$3`, s.organization, id, r.ProcessID).Scan(&next.refusedThroughSequence); err != nil {
+		if err := s.db.QueryRow(ctx, `SELECT GREATEST(
+ COALESCE((SELECT MAX(sequence) FROM runner_lifecycle_transitions WHERE organization_id=$1 AND runner_id=$2 AND refusal_slot IS NOT NULL AND process_id=$3),0),
+ (SELECT evicted_prestart_refused_through FROM runner_identities WHERE organization_id=$1 AND runner_id=$2)
+)`, s.organization, id, r.ProcessID).Scan(&next.refusedThroughSequence); err != nil {
+			return s.mapError(ctx, err)
+		}
+		if _, err := s.db.Exec(ctx, `UPDATE runner_lifecycle_transitions SET pre_start_refusal=false WHERE organization_id=$1 AND runner_id=$2 AND refusal_slot IS NOT NULL AND process_id=$3 AND pre_start_refusal`, s.organization, id, r.ProcessID); err != nil {
 			return s.mapError(ctx, err)
 		}
 		if old != nil && old.State == runnerauth.LifecycleShuttingDown {
