@@ -1,4 +1,4 @@
-package conversations
+package contenthttp
 
 import (
 	"context"
@@ -13,6 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
@@ -77,7 +78,7 @@ type AttachmentArchiveHTTPDeps struct {
 	WriteAuthority        func(context.Context, tenantstore.Writer, hubscope.NativeScope, *attachment.EvidenceRequest) (corestore.WorkItem, error)
 	AuthorizeFence        func(context.Context, tenantstore.Writer, hubscope.NativeScope, corestore.WorkItem, tracker.Mutation) error
 	QuotaLimit            func(context.Context, tenantstore.Reader) (int64, error)
-	ReadConversation      func(context.Context, hubscope.NativeScope, string) (ConversationRecord, error)
+	ReadConversation      func(context.Context, hubscope.NativeScope, string) (conversations.ConversationRecord, error)
 	Authorize             func(context.Context, accessstore.Reader, hubscope.NativeScope, bool) error
 	ReadTenant            func(context.Context, tracker.OrganizationID, func(tenantstore.Reader) error) error
 	WriteTenant           func(context.Context, tracker.OrganizationID, func(tenantstore.Writer) error) error
