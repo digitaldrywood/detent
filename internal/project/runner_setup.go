@@ -27,20 +27,25 @@ import (
 )
 
 const (
-	runnerSetupOutputLimit    = 1500
-	runnerSetupCleanupTimeout = 15 * time.Second
-	runnerSetupMaxSymlinkHops = 40
+	runnerSetupOutputLimit         = 1500
+	runnerSetupPEMMarkerLookbehind = 64
+	runnerSetupCleanupTimeout      = 15 * time.Second
+	runnerSetupMaxSymlinkHops      = 40
 )
 
 var (
 	runnerSetupURLCredentials = regexp.MustCompile(`https?://[^\s/@]+@`)
+	runnerSetupPEMBegin       = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	runnerSetupPEMEnd         = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	runnerSetupSourceLock     = workspace.AcquireSourceOperation
 )
 
 type runnerSetupOutput struct {
-	mu        sync.Mutex
-	data      []byte
-	truncated bool
+	mu           sync.Mutex
+	data         []byte
+	lineBuf      []byte
+	inPrivateKey bool
+	truncated    bool
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
@@ -51,6 +56,106 @@ func (b *runnerSetupOutput) Write(p []byte) (int, error) {
 func (b *runnerSetupOutput) append(p []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	for len(p) > 0 {
+		chunk := p
+		if len(chunk) > runnerSetupOutputLimit {
+			chunk = chunk[:runnerSetupOutputLimit]
+		}
+		if nl := bytes.IndexByte(chunk, '\n'); nl >= 0 {
+			b.lineBuf = append(b.lineBuf, chunk[:nl+1]...)
+			p = p[nl+1:]
+			b.processCompleteLine(b.lineBuf)
+			b.lineBuf = b.lineBuf[:0]
+			continue
+		}
+		b.lineBuf = append(b.lineBuf, chunk...)
+		p = p[len(chunk):]
+		b.flushLongPartialLine()
+	}
+}
+
+func (b *runnerSetupOutput) processCompleteLine(line []byte) {
+	for len(line) > 0 {
+		if b.inPrivateKey {
+			endLoc := runnerSetupPEMEnd.FindIndex(line)
+			if endLoc == nil {
+				return
+			}
+			b.inPrivateKey = false
+			line = line[endLoc[1]:]
+			if len(bytes.TrimRight(line, "\r\n")) == 0 {
+				return
+			}
+			continue
+		}
+		beginLoc := runnerSetupPEMBegin.FindIndex(line)
+		if beginLoc == nil {
+			b.appendTail(line)
+			return
+		}
+		if beginLoc[0] > 0 {
+			b.appendTail(line[:beginLoc[0]])
+		}
+		b.appendTail([]byte("[redacted]"))
+		rest := line[beginLoc[1]:]
+		if endLoc := runnerSetupPEMEnd.FindIndex(rest); endLoc != nil {
+			line = rest[endLoc[1]:]
+			if len(line) == 0 {
+				return
+			}
+			continue
+		}
+		if bytes.HasSuffix(line, []byte("\n")) {
+			b.appendTail([]byte("\n"))
+		}
+		b.inPrivateKey = true
+		return
+	}
+}
+
+func (b *runnerSetupOutput) flushLongPartialLine() {
+	if len(b.lineBuf) <= runnerSetupOutputLimit {
+		return
+	}
+	if b.inPrivateKey {
+		if endLoc := runnerSetupPEMEnd.FindIndex(b.lineBuf); endLoc != nil {
+			b.inPrivateKey = false
+			rest := append([]byte(nil), b.lineBuf[endLoc[1]:]...)
+			b.lineBuf = b.lineBuf[:0]
+			if len(rest) > 0 {
+				b.lineBuf = append(b.lineBuf, rest...)
+				b.flushLongPartialLine()
+			}
+			return
+		}
+		keep := min(len(b.lineBuf), runnerSetupPEMMarkerLookbehind)
+		copy(b.lineBuf, b.lineBuf[len(b.lineBuf)-keep:])
+		b.lineBuf = b.lineBuf[:keep]
+		return
+	}
+	if beginLoc := runnerSetupPEMBegin.FindIndex(b.lineBuf); beginLoc != nil {
+		if beginLoc[0] > 0 {
+			b.appendTail(b.lineBuf[:beginLoc[0]])
+		}
+		b.appendTail([]byte("[redacted]"))
+		rest := append([]byte(nil), b.lineBuf[beginLoc[1]:]...)
+		b.lineBuf = b.lineBuf[:0]
+		b.inPrivateKey = true
+		if len(rest) > 0 {
+			b.lineBuf = append(b.lineBuf, rest...)
+			b.flushLongPartialLine()
+		}
+		return
+	}
+	flushLen := len(b.lineBuf) - runnerSetupPEMMarkerLookbehind
+	if flushLen > 0 {
+		b.appendTail(b.lineBuf[:flushLen])
+		copy(b.lineBuf, b.lineBuf[flushLen:])
+		b.lineBuf = b.lineBuf[:runnerSetupPEMMarkerLookbehind]
+	}
+}
+
+func (b *runnerSetupOutput) appendTail(p []byte) {
 	if len(p) == 0 {
 		return
 	}
@@ -69,15 +174,25 @@ func (b *runnerSetupOutput) append(p []byte) {
 
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if len(b.data) == 0 {
-		if b.truncated {
+	snapshot := runnerSetupOutput{
+		data:         append([]byte(nil), b.data...),
+		inPrivateKey: b.inPrivateKey,
+		truncated:    b.truncated,
+	}
+	pending := append([]byte(nil), b.lineBuf...)
+	b.mu.Unlock()
+
+	if len(pending) > 0 {
+		snapshot.processCompleteLine(pending)
+	}
+	if len(snapshot.data) == 0 {
+		if snapshot.truncated {
 			return "[output truncated]"
 		}
 		return ""
 	}
-	raw := b.data
-	if b.truncated {
+	raw := snapshot.data
+	if snapshot.truncated {
 		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
 			raw = raw[idx+1:]
 		} else {
@@ -507,11 +622,11 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 	}
 	if workflowPath, err := plainWorkflowPath(cfg.Workflow); err == nil {
 		workflowDir := filepath.Dir(workflowPath)
-		if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) || runnerSetupPathExists(filepath.Join(workflowDir, script)) {
-			return workflowDir, nil
+		if repoRoot := runnerSetupGitRepoRoot(ctx, workflowPath); repoRoot != "" {
+			return repoRoot, nil
 		}
-		if toplevel, err := runnerSetupGitToplevel(ctx, workflowDir); err == nil && toplevel != "" && runnerSetupPathExists(filepath.Join(toplevel, script)) {
-			return toplevel, nil
+		if runnerSetupPathExists(filepath.Join(workflowDir, script)) {
+			return workflowDir, nil
 		}
 		if workdir != "" && runnerSetupPathExists(filepath.Join(workdir, script)) {
 			return workdir, nil
@@ -519,6 +634,33 @@ func runnerSetupLocalSourceDir(ctx context.Context, cfg globalconfig.Project, wo
 		return workflowDir, nil
 	}
 	return workdir, nil
+}
+
+func runnerSetupGitRepoRoot(ctx context.Context, workflowPath string) string {
+	workflowDir := filepath.Dir(workflowPath)
+	if runnerSetupPathExists(filepath.Join(workflowDir, ".git")) {
+		return workflowDir
+	}
+	toplevel, err := runnerSetupGitToplevel(ctx, workflowDir)
+	if err != nil || toplevel == "" {
+		return ""
+	}
+	resolvedTop := toplevel
+	if evalTop, err := filepath.EvalSymlinks(toplevel); err == nil {
+		resolvedTop = evalTop
+	}
+	resolvedWorkflow := workflowPath
+	if evalPath, err := filepath.EvalSymlinks(workflowPath); err == nil {
+		resolvedWorkflow = evalPath
+	}
+	checkPath := workflowPath
+	if rel, err := filepath.Rel(resolvedTop, resolvedWorkflow); err == nil && filepath.IsLocal(rel) {
+		checkPath = rel
+	}
+	if runRunnerSetupGit(ctx, toplevel, "check-ignore", "-q", "--", checkPath) == nil {
+		return ""
+	}
+	return toplevel
 }
 
 func expandRunnerSetupPath(path string) (string, error) {
