@@ -57,6 +57,7 @@ func TestLandingRetention(t *testing.T) {
 		{name: "locked", age: 2 * time.Hour},
 		{name: "missing", age: 2 * time.Hour, remove: true},
 		{name: "unregistered", age: 2 * time.Hour},
+		{name: "operator landing-manual", age: 2 * time.Hour},
 		{name: "staging", age: 2 * time.Hour, remove: true},
 		{name: "legacy receipt", age: 2 * time.Hour, remove: true},
 	} {
@@ -70,13 +71,26 @@ func TestLandingRetention(t *testing.T) {
 				t.Fatal(err)
 			}
 			path := info.Path
+			recordIssue := issue
 			if test.name == "staging" {
 				path = filepath.Join(backend.root, "landing-"+info.Key)
+				recordIssue = Issue{}
+			} else if test.name == "operator landing-manual" {
+				path = filepath.Join(backend.root, "landing-manual")
 			}
 			if test.name == "unregistered" {
 				retentionFixture(t, filepath.Join(path, "keep"), time.Now())
 			} else {
 				runGit(t, backend.sourceRoot, "worktree", "add", "--detach", path, head)
+				if test.name != "operator landing-manual" {
+					if err := backend.recordCleanupOwnershipWithIdentity(t.Context(), Info{Path: path, Key: filepath.Base(path)}, recordIssue, true, true); err != nil {
+						t.Fatalf("recordCleanupOwnershipWithIdentity(%s) error = %v", path, err)
+					}
+				} else {
+					if err := os.WriteFile(filepath.Join(path, "unpublished.txt"), []byte("operator draft\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 			now := time.Now()
 			at := now.Add(-test.age)
@@ -3378,15 +3392,42 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 			runGit(t, backend.sourceRoot, "worktree", "add", "--detach", opPath, "HEAD")
 			operatorPaths = append(operatorPaths, opPath)
 		}
+		stalePath := filepath.Join(operatorRoot, "operator-stale")
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", stalePath, "HEAD")
+		staleAdminDir := strings.TrimSpace(runGit(t, stalePath, "rev-parse", "--absolute-git-dir"))
+		if err := os.RemoveAll(stalePath); err != nil {
+			t.Fatal(err)
+		}
+
+		manualPath := filepath.Join(backend.root, "landing-manual")
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", manualPath, "HEAD")
+		manualAdminDir := strings.TrimSpace(runGit(t, manualPath, "rev-parse", "--absolute-git-dir"))
+		manualFile := filepath.Join(manualPath, "unpublished.txt")
+		if err := os.WriteFile(manualFile, []byte("operator unpublished work\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(manualPath, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+
 		landingCount := 4
 		landingPaths := make([]string, 0, landingCount)
+		landingAdminDirs := make([]string, 0, landingCount)
 		for i := range landingCount {
 			landingPath := filepath.Join(backend.root, fmt.Sprintf("landing-example-%02d", i))
 			runGit(t, backend.sourceRoot, "worktree", "add", "--detach", landingPath, "HEAD")
+			if err := backend.recordCleanupOwnershipWithIdentity(t.Context(), Info{Path: landingPath, Key: filepath.Base(landingPath)}, Issue{}, true, true); err != nil {
+				t.Fatalf("recordCleanupOwnershipWithIdentity(%s) error = %v", landingPath, err)
+			}
+			adminDir := strings.TrimSpace(runGit(t, landingPath, "rev-parse", "--absolute-git-dir"))
+			if i == 0 {
+				breakWorktreeAdminHead(t, adminDir)
+			}
 			if err := os.Chtimes(landingPath, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
 				t.Fatal(err)
 			}
 			landingPaths = append(landingPaths, landingPath)
+			landingAdminDirs = append(landingAdminDirs, adminDir)
 		}
 
 		var landingPages []int
@@ -3395,10 +3436,16 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				landingPages = append(landingPages, count)
 			}
 		}
+		var gitCommands [][]string
+		backend.onGitCommand = func(args []string) {
+			copied := make([]string, len(args))
+			copy(copied, args)
+			gitCommands = append(gitCommands, copied)
+		}
 
 		req := RetentionRequest{Now: now}
 		removedTotal := 0
-		for pass := 1; pass <= 12; pass++ {
+		for pass := 1; pass <= 16; pass++ {
 			totals, err := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), req)
 			if err != nil {
 				t.Fatalf("pass %d SweepRetention() error = %v", pass, err)
@@ -3422,10 +3469,37 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				t.Fatalf("landing page %d enumerated %d registrations, exceeds bound %d (pages=%v)", idx+1, pageSize, maxLandingRegistrationScans, landingPages)
 			}
 		}
-		for _, landingPath := range landingPaths {
+		sawWorktreeRemove := false
+		for _, args := range gitCommands {
+			if len(args) >= 2 && args[0] == "worktree" && args[1] == "list" {
+				t.Fatalf("landing retention ran full git worktree list: %v", args)
+			}
+			if len(args) >= 2 && args[0] == "worktree" && args[1] == "prune" {
+				t.Fatalf("landing retention ran repo-wide git worktree prune: %v", args)
+			}
+			if len(args) >= 2 && args[0] == "worktree" && args[1] == "remove" {
+				sawWorktreeRemove = true
+			}
+		}
+		if !sawWorktreeRemove {
+			t.Fatalf("expected landing retention to attempt git worktree remove, observed git commands: %v", gitCommands)
+		}
+		for i, landingPath := range landingPaths {
 			if _, statErr := os.Stat(landingPath); !errors.Is(statErr, fs.ErrNotExist) {
 				t.Fatalf("expired landing worktree still exists: %s (%v)", landingPath, statErr)
 			}
+			if _, statErr := os.Stat(landingAdminDirs[i]); !errors.Is(statErr, fs.ErrNotExist) {
+				t.Fatalf("expired landing registration still exists: %s (%v)", landingAdminDirs[i], statErr)
+			}
+		}
+		if got, err := os.ReadFile(manualFile); err != nil || string(got) != "operator unpublished work\n" {
+			t.Fatalf("operator landing-manual unpublished file lost or altered: got=%q err=%v", string(got), err)
+		}
+		if _, statErr := os.Stat(manualAdminDir); statErr != nil {
+			t.Fatalf("operator landing-manual registration was removed: %v", statErr)
+		}
+		if _, statErr := os.Stat(staleAdminDir); statErr != nil {
+			t.Fatalf("unrelated stale registration was pruned: %v", statErr)
 		}
 		for _, opPath := range operatorPaths {
 			if _, statErr := os.Stat(opPath); statErr != nil {
@@ -3451,6 +3525,12 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		landing2 := info2.Path
 		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", landing1, head)
 		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", landing2, head)
+		if err := backend.recordCleanupOwnershipWithIdentity(t.Context(), info1, Issue{Identifier: "DD-LAND-01", Landing: &LandOptions{HeadSHA: head}}, true, true); err != nil {
+			t.Fatalf("recordCleanupOwnershipWithIdentity(landing1) error = %v", err)
+		}
+		if err := backend.recordCleanupOwnershipWithIdentity(t.Context(), info2, Issue{Identifier: "DD-LAND-02", Landing: &LandOptions{HeadSHA: head}}, true, true); err != nil {
+			t.Fatalf("recordCleanupOwnershipWithIdentity(landing2) error = %v", err)
+		}
 
 		adminDir1 := strings.TrimSpace(runGit(t, landing1, "rev-parse", "--absolute-git-dir"))
 		savedHead1, err := os.ReadFile(filepath.Join(adminDir1, "HEAD"))

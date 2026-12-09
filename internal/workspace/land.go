@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"path/filepath"
 
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -119,6 +120,9 @@ func (l *LocalGit) landingHost(issue Issue) *landing.Host {
 		CleanupWorkspace: func(ctx context.Context, info Info) error {
 			_, err := l.cleanupWorkspace(ctx, info, issue)
 			return err
+		},
+		RecordLandingOwnership: func(ctx context.Context, path string) error {
+			return l.recordCleanupOwnershipWithIdentity(ctx, Info{Path: path, Key: filepath.Base(path)}, Issue{}, true, true)
 		},
 		RemoveOwnershipRecord:   l.removeOwnershipRecord,
 		RemoveWorkspacePath:     removeWorkspacePath,

@@ -311,6 +311,7 @@ type LocalGit struct {
 	removeOwnedPath        func(string, string) error
 	scanWorkspacePaths     workspaceProcessScanner
 	onRetentionDirPage     func(string, int)
+	onGitCommand           func([]string)
 	ownershipRegistryPager *retentionDirPager
 	attemptRootPager       *retentionDirPager
 	landingWorktreePager   *retentionDirPager
@@ -2447,6 +2448,9 @@ func hookLogFileName(name string, at time.Time, pid int) string {
 }
 
 func (l *LocalGit) runGit(ctx context.Context, args ...string) (string, error) {
+	if l.onGitCommand != nil {
+		l.onGitCommand(args)
+	}
 	return runGitAt(ctx, l.sourceRoot, args...)
 }
 

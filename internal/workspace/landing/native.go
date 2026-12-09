@@ -120,6 +120,9 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 		}
 		if rejectedPush == nil {
 			_, err = runGitAt(ctx, info.Path, "worktree", "add", "--detach", staging, base)
+			if err == nil {
+				err = h.recordLandingOwnership(ctx, staging)
+			}
 		} else {
 			_, err = runGitAt(ctx, staging, "reset", "--hard", base)
 		}
@@ -296,6 +299,9 @@ func (h *Host) auditDeliveredLanding(ctx context.Context, info model.Info, base,
 			h.Logger.Warn("landing audit worktree left behind", "path", path, "error", err)
 		}
 	}()
+	if err := h.recordLandingOwnership(ctx, path); err != nil {
+		return nil, err
+	}
 	return h.auditIntegratedLanding(ctx, path, base, head, opts)
 }
 

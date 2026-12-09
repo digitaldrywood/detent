@@ -59,6 +59,7 @@ type Host struct {
 	ValidateCreatedWorktree   func(ctx context.Context, path string) error
 	WorkspacePathForIssue     func(key string) (string, error)
 	CleanupWorkspace          func(ctx context.Context, info model.Info) error
+	RecordLandingOwnership    func(ctx context.Context, path string) error
 	RemoveOwnershipRecord     func(path string) error
 	RemoveWorkspacePath       func(root, path string) error
 	EnsurePrivateDirs         func(base, path string) error

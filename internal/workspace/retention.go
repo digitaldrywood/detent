@@ -324,6 +324,9 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 			recordError(err)
 			continue
 		}
+		if isLandingRetentionPath(l.root, record.Path) {
+			continue
+		}
 		if active[record.Key] || nativeOwnershipActive(record, request.Active) {
 			continue
 		}
@@ -840,20 +843,35 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, sourceCommon
 			continue
 		}
 		path := filepath.Dir(target)
-		if !pathWithin(l.root, path) {
-			continue
-		}
-		landing := isLandingWorkspacePath(path) && filepath.Dir(filepath.Dir(filepath.Dir(path))) == filepath.Join(l.root, ".detent")
-		staging := filepath.Dir(path) == l.root && strings.HasPrefix(filepath.Base(path), "landing-")
-		if !landing && !staging {
+		if !isLandingRetentionPath(l.root, path) {
 			continue
 		}
 		key := filepath.Base(path)
 		if filepath.Dir(path) == l.root {
+			key = strings.TrimPrefix(key, "landing-audit-")
 			key = strings.TrimPrefix(key, "landing-")
 		}
 		scope, issueKey := splitCheckoutIssueKey(key)
 		if scope != "" || nativeWorkspaceKeyPattern.MatchString(key) || active[issueKey] {
+			continue
+		}
+		recordRel := cleanupOwnershipRecordRelativePath(path)
+		record, recordErr := readOwnershipRecordFromRoot(root, recordRel)
+		if errors.Is(recordErr, fs.ErrNotExist) {
+			continue
+		}
+		if recordErr != nil {
+			failures = append(failures, recordErr)
+			continue
+		}
+		expectedAdminDir := filepath.Clean(filepath.Join(adminParent, name))
+		if !l.validOwnershipRecordWithSource(recordRel, record, sourceCommonDir) ||
+			record.WorktreeGitDir == "" ||
+			filepath.Clean(record.WorktreeGitDir) != expectedAdminDir ||
+			!worktreeRegistrationMatchesIdentity(adminRoot, name, record.WorktreeIdentity) {
+			continue
+		}
+		if nativeOwnershipActive(record, request.Active) {
 			continue
 		}
 		if l.retentionCooldownActive(path, sweepNow) {
@@ -865,16 +883,24 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, sourceCommon
 			continue
 		}
 		info, err := root.Lstat(relative)
+		checkoutExists := true
 		var size int64
 		var at time.Time
 		if errors.Is(err, fs.ErrNotExist) {
+			checkoutExists = false
 			at = gitdirInfo.ModTime()
 			err = nil
 		} else if err == nil {
 			err = retentionDirectory(root, relative)
+			if err == nil {
+				gitFileExists, gitFileErr := verifyCheckoutGitFile(root, relative, path, record.WorktreeGitDir)
+				if gitFileErr != nil || !gitFileExists {
+					continue
+				}
+			}
 			at = info.ModTime()
 			if err == nil && !request.Now.Before(at.Add(time.Hour)) {
-				size, err = retentionBytes(root, relative)
+				size, err = retentionBytesWritable(root, relative)
 			}
 		}
 		if err != nil {
@@ -895,32 +921,35 @@ func (l *LocalGit) sweepLanding(ctx context.Context, root *os.Root, sourceCommon
 		if !takeCleanupSlot(ctx) {
 			break
 		}
-		if err := preserveLandingRecord(ctx, path); err != nil {
-			l.recordRetentionFailure(path, sweepNow)
-			failures = append(failures, err)
-			continue
+		if checkoutExists {
+			if err := preserveLandingRecord(ctx, path); err != nil {
+				l.recordRetentionFailure(path, sweepNow)
+				failures = append(failures, err)
+				continue
+			}
 		}
-		release, lockErr := l.acquireSourceOperation(ctx)
-		if lockErr != nil {
-			l.recordRetentionFailure(path, sweepNow)
-			failures = append(failures, lockErr)
-			continue
-		}
-		removeErr := l.removeLandingWorktree(ctx, l.sourceRoot, path)
-		release()
+		removeErr := l.removeOwnedLandingWorktree(ctx, root, relative, path, sourceCommonDir, record, checkoutExists, size, total)
 		if removeErr != nil {
 			l.recordRetentionFailure(path, sweepNow)
 			failures = append(failures, removeErr)
 			continue
 		}
 		l.clearRetentionFailure(path)
-		total.Count++
-		total.Bytes += size
 		if err := l.removeOwnershipRecord(path); err != nil {
 			failures = append(failures, err)
 		}
 	}
 	return errors.Join(failures...)
+}
+
+func isLandingRetentionPath(root, path string) bool {
+	clean := filepath.Clean(path)
+	if !pathWithin(root, clean) {
+		return false
+	}
+	landing := isLandingWorkspacePath(clean) && filepath.Dir(filepath.Dir(filepath.Dir(clean))) == filepath.Join(root, ".detent")
+	staging := filepath.Dir(clean) == root && strings.HasPrefix(filepath.Base(clean), "landing-")
+	return landing || staging
 }
 
 func (l *LocalGit) closeRetentionRoot(root *os.Root) {

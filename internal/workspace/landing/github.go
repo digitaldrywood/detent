@@ -880,6 +880,9 @@ func (h *Host) prepareGitHubLanding(ctx context.Context, info model.Info, issue 
 	if _, err := runGitAt(ctx, info.Path, "worktree", "add", "--detach", staging, base); err != nil {
 		return "", gate.CommandResult{}, fmt.Errorf("add landing validation worktree: %w", err)
 	}
+	if err := h.recordLandingOwnership(ctx, staging); err != nil {
+		return "", gate.CommandResult{}, err
+	}
 	head, err := h.combine(ctx, staging, opts.Method, opts.HeadSHA, base, opts.Message)
 	if err != nil {
 		return "", gate.CommandResult{}, err

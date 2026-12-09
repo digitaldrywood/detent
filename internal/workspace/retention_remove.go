@@ -373,6 +373,122 @@ func (l *LocalGit) retireOwnedWorktreeAfterGitFailure(ctx context.Context, root 
 	return nil
 }
 
+func (l *LocalGit) removeOwnedLandingWorktree(
+	ctx context.Context,
+	root *os.Root,
+	relativePath, fullPath, sourceCommonDir string,
+	record cleanupOwnershipRecord,
+	checkoutExists bool,
+	estimatedSize int64,
+	total *RemovalTotal,
+) error {
+	cleanFullPath := filepath.Clean(fullPath)
+	if err := l.uses.CheckWorkspaceSetupRemoval(l.root, cleanFullPath); err != nil {
+		return err
+	}
+	if err := l.uses.Stop(ctx, cleanFullPath); err != nil {
+		return err
+	}
+	regExists, err := verifyOwnedWorktreeRegistration(sourceCommonDir, record.WorktreeGitDir, cleanFullPath, record.WorktreeIdentity)
+	if err != nil {
+		return fmt.Errorf("retire owned landing worktree %s: %w", cleanFullPath, err)
+	}
+	if !checkoutExists {
+		if !regExists {
+			l.uses.SetSetupFailed(cleanFullPath, false)
+			return hookproc.ClearWorkspaceSetupPending(l.root, cleanFullPath)
+		}
+		if err := l.removeOwnedWorktreeRegistration(ctx, sourceCommonDir, record.WorktreeGitDir, cleanFullPath, record.WorktreeIdentity); err != nil {
+			return err
+		}
+		total.Count++
+		l.uses.SetSetupFailed(cleanFullPath, false)
+		return hookproc.ClearWorkspaceSetupPending(l.root, cleanFullPath)
+	}
+	if !regExists {
+		return fmt.Errorf("retire owned landing worktree %s: worktree registration missing", cleanFullPath)
+	}
+	gitFileExists, err := verifyCheckoutGitFile(root, relativePath, cleanFullPath, record.WorktreeGitDir)
+	if err != nil {
+		return fmt.Errorf("retire owned landing worktree %s: %w", cleanFullPath, err)
+	}
+	if !gitFileExists {
+		return fmt.Errorf("retire owned landing worktree %s: checkout .git missing", cleanFullPath)
+	}
+	sourceWorktree := l.isSourceWorktree(ctx, cleanFullPath)
+	_, initialGitErr := l.runGit(ctx, "worktree", "remove", "--force", cleanFullPath)
+	gitErr := initialGitErr
+	if initialGitErr != nil {
+		l.logger.Warn("git worktree remove failed during retention", "path", cleanFullPath, "error", initialGitErr)
+		if sourceWorktree {
+			gitErr = l.retrySourceWorktreeRemoveAfterPermissionRemediation(ctx, cleanFullPath, initialGitErr)
+		}
+	}
+	if gitErr == nil {
+		var reclaimedBytes int64
+		checkoutMissing := false
+		if _, statErr := root.Lstat(relativePath); statErr == nil {
+			beforeBytes := total.Bytes
+			if err := removeRetentionPath(root, relativePath, total); err != nil {
+				return err
+			}
+			reclaimedBytes = total.Bytes - beforeBytes
+		} else if !errors.Is(statErr, fs.ErrNotExist) {
+			return statErr
+		} else {
+			checkoutMissing = true
+			reclaimedBytes = estimatedSize
+		}
+		regExists, regErr := verifyOwnedWorktreeRegistration(sourceCommonDir, record.WorktreeGitDir, cleanFullPath, record.WorktreeIdentity)
+		if regErr != nil {
+			return fmt.Errorf("retire owned landing worktree %s: %w", cleanFullPath, regErr)
+		}
+		if regExists {
+			if err := l.removeOwnedWorktreeRegistration(ctx, sourceCommonDir, record.WorktreeGitDir, cleanFullPath, record.WorktreeIdentity); err != nil {
+				return err
+			}
+		}
+		if checkoutMissing {
+			total.Count++
+			total.Bytes += estimatedSize
+		}
+		if initialGitErr != nil || regExists {
+			l.logger.Info(
+				"retired owned worktree after git removal failure",
+				"path", cleanFullPath,
+				"worktree_git_dir", record.WorktreeGitDir,
+				"bytes", reclaimedBytes,
+				"registration_removed", true,
+			)
+		}
+		l.uses.SetSetupFailed(cleanFullPath, false)
+		return hookproc.ClearWorkspaceSetupPending(l.root, cleanFullPath)
+	}
+	regExists, err = verifyOwnedWorktreeRegistration(sourceCommonDir, record.WorktreeGitDir, cleanFullPath, record.WorktreeIdentity)
+	if err != nil {
+		return fmt.Errorf("retire owned landing worktree %s: %w", cleanFullPath, errors.Join(gitErr, err))
+	}
+	if !regExists {
+		return fmt.Errorf("retire owned landing worktree %s: %w", cleanFullPath, errors.Join(gitErr, errors.New("worktree registration missing")))
+	}
+	beforeBytes := total.Bytes
+	if err := removeRetentionPath(root, relativePath, total); err != nil {
+		return errors.Join(gitErr, err)
+	}
+	if err := l.removeOwnedWorktreeRegistration(ctx, sourceCommonDir, record.WorktreeGitDir, cleanFullPath, record.WorktreeIdentity); err != nil {
+		return errors.Join(gitErr, err)
+	}
+	l.logger.Info(
+		"retired owned worktree after git removal failure",
+		"path", cleanFullPath,
+		"worktree_git_dir", record.WorktreeGitDir,
+		"bytes", total.Bytes-beforeBytes,
+		"registration_removed", true,
+	)
+	l.uses.SetSetupFailed(cleanFullPath, false)
+	return hookproc.ClearWorkspaceSetupPending(l.root, cleanFullPath)
+}
+
 type fallbackTreeEntry struct {
 	mode    string
 	objType string

@@ -395,6 +395,9 @@ func (h *Host) LandChange(ctx context.Context, info model.Info, issue Issue, opt
 	if _, err := runGitAt(ctx, normalized.Path, "worktree", "add", "--detach", staging, targetHead); err != nil {
 		return LandResult{}, fmt.Errorf("add landing worktree: %w", err)
 	}
+	if err := h.recordLandingOwnership(ctx, staging); err != nil {
+		return LandResult{}, err
+	}
 
 	mergeSHA, err := h.combine(ctx, staging, method, head, targetHead, opts.Message)
 	rebased := false
@@ -638,7 +641,18 @@ func (h *Host) RemoveLandingWorktree(ctx context.Context, workspacePath, staging
 	if registered {
 		return fmt.Errorf("landing worktree registration remains: %s", staging)
 	}
-	return h.RemoveWorkspacePath(h.Root, staging)
+	removeErr := h.RemoveWorkspacePath(h.Root, staging)
+	if removeErr == nil && h.RemoveOwnershipRecord != nil {
+		return h.RemoveOwnershipRecord(staging)
+	}
+	return removeErr
+}
+
+func (h *Host) recordLandingOwnership(ctx context.Context, path string) error {
+	if h.RecordLandingOwnership == nil {
+		return nil
+	}
+	return h.RecordLandingOwnership(ctx, path)
 }
 
 func (h *Host) landingWorktreeRegistered(ctx context.Context, path string) (bool, error) {
