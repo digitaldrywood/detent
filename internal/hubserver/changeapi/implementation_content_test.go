@@ -117,8 +117,12 @@ func TestImplementationEvidenceAuthorizationAndProvenance(t *testing.T) {
 				capture:  tracker.ChangeEvidenceCapture{AttachmentID: attLinkedEvidence.Metadata.ID, AttemptID: "attempt_0", Caption: "Prior handoff"},
 			},
 		}
-		if !slices.Equal(got, want) {
-			t.Fatalf("readImplementationEvidence() = %+v, want %+v", got, want)
+		if !slices.Equal(got.evidence, want) {
+			t.Fatalf("readImplementationEvidence().evidence = %+v, want %+v", got.evidence, want)
+		}
+		wantRetained := []string{attExplicit.Metadata.ID, attLinkedEvidence.Metadata.ID, attHumanDesign.Metadata.ID}
+		if !slices.Equal(got.retained, wantRetained) {
+			t.Fatalf("readImplementationEvidence().retained = %+v, want %+v", got.retained, wantRetained)
 		}
 	})
 
@@ -176,11 +180,11 @@ func TestImplementationEvidenceAuthorizationAndProvenance(t *testing.T) {
 				if err != nil {
 					t.Fatalf("readImplementationEvidence() error = %v", err)
 				}
-				remaining := nonEvidenceArtifacts(scope, req.Artifacts, evidence)
+				remaining := nonEvidenceArtifacts(scope, req.Artifacts, evidence.evidence)
 				if !slices.Equal(remaining, []tracker.ChangeArtifact{ordinary}) {
 					t.Fatalf("nonEvidenceArtifacts() = %+v, want [%+v]", remaining, ordinary)
 				}
-				merged, captures, err := mergeImplementationEvidence(scope, req.Artifacts, evidence)
+				merged, captures, err := mergeImplementationEvidence(scope, req.Artifacts, evidence.evidence)
 				if err != nil {
 					t.Fatalf("mergeImplementationEvidence() error = %v", err)
 				}
@@ -254,7 +258,7 @@ func TestImplementationEvidenceAuthorizationAndProvenance(t *testing.T) {
 				if err != nil {
 					t.Fatalf("readImplementationEvidence() error = %v", err)
 				}
-				merged, _, err := mergeImplementationEvidence(scope, tc.req.Artifacts, evidence)
+				merged, _, err := mergeImplementationEvidence(scope, tc.req.Artifacts, evidence.evidence)
 				if (err != nil) != tc.wantErr {
 					t.Fatalf("mergeImplementationEvidence() err = %v, wantErr %v", err, tc.wantErr)
 				}

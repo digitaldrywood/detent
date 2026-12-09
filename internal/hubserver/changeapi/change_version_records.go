@@ -104,7 +104,7 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 	} else if len(request.SourceBundle) > 0 {
 		return nil, hubapi.NativePublicInvalid("Source bundle requires immutable source metadata")
 	}
-	var evidence []implementationEvidence
+	var evidence implementationAttachments
 	var callerArtifacts []tracker.ChangeArtifact
 	if err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		if len(evidenceReq.ids) > 0 {
@@ -119,12 +119,12 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 				return err
 			}
 		}
-		callerArtifacts = nonEvidenceArtifacts(scope, request.Artifacts, evidence)
+		callerArtifacts = nonEvidenceArtifacts(scope, request.Artifacts, evidence.evidence)
 		return s.deps.ValidateVersionAttachments(ctx, r, scope, callerArtifacts)
 	}); err != nil {
 		return nil, hubapi.ProjectRecordError(err)
 	}
-	mergedArtifacts, evidenceCaptures, err := mergeImplementationEvidence(scope, request.Artifacts, evidence)
+	mergedArtifacts, evidenceCaptures, err := mergeImplementationEvidence(scope, request.Artifacts, evidence.evidence)
 	if err != nil {
 		return nil, err
 	}

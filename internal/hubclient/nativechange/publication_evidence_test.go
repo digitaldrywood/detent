@@ -25,21 +25,24 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 		name, role        string
 		existing          bool
 		cleanContinuation bool
+		requireVisual     bool
 	}{
-		{name: "creation", role: runner.RoleCode},
-		{name: "same head continuation", role: runner.RoleRework, existing: true},
-		{name: "clean same head continuation", role: runner.RoleRework, existing: true, cleanContinuation: true},
+		{name: "creation", role: runner.RoleCode, requireVisual: true},
+		{name: "same head continuation", role: runner.RoleRework, existing: true, requireVisual: true},
+		{name: "clean same head continuation", role: runner.RoleRework, existing: true, cleanContinuation: true, requireVisual: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			h := newNativeChangeHub(t, true)
-			testsupport.NativeChangeWrite(t, h.config, func(w tenantstore.Writer) error {
-				project, err := w.ProjectMetadata(ctx, h.project)
-				if err != nil {
-					return err
-				}
-				return w.UpdateProjectContent(ctx, h.project, project.Core.ContentSettingsRevision, true)
-			})
+			if tc.requireVisual {
+				testsupport.NativeChangeWrite(t, h.config, func(w tenantstore.Writer) error {
+					project, err := w.ProjectMetadata(ctx, h.project)
+					if err != nil {
+						return err
+					}
+					return w.UpdateProjectContent(ctx, h.project, project.Core.ContentSettingsRevision, true)
+				})
+			}
 			if tc.cleanContinuation {
 				if _, err := h.admin.ApproveChangeReviewPolicy(ctx, tracker.ApproveChangeReviewPolicy{Mutation: nativeMutationKey(), Policy: tracker.ChangeReviewPolicy{PolicyID: h.descriptor.ID, RequireReview: true, RequiredChecks: []tracker.ChangeCheckSpec{}}}); err != nil {
 					t.Fatal(err)
@@ -362,10 +365,11 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 				otherIssue := h.createInProgress(t, "Evidence belongs to another work item")
 				other := seedEvidence("att_3123456789abcdef0123456789abcdef", otherIssue.ID, "", nil)
 				for _, refusal := range []struct {
-					name   string
-					client *api.NativeClient
-					edit   func(*tracker.PublishChangeVersion)
-					status int
+					name          string
+					client        *api.NativeClient
+					edit          func(*tracker.PublishChangeVersion)
+					status        int
+					requireVisual bool
 				}{
 					{"un-uploaded visual artifact still rejected", h.native, func(q *tracker.PublishChangeVersion) {
 						q.Artifacts = []tracker.ChangeArtifact{{
@@ -374,19 +378,22 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 							SHA256:       strings.Repeat("b", 64),
 							Availability: "available",
 						}}
-					}, http.StatusUnprocessableEntity},
+					}, http.StatusUnprocessableEntity, true},
 					{"foreign attachment", h.native, func(q *tracker.PublishChangeVersion) {
 						q.EvidenceAttachmentIDs = []string{other.ID}
-					}, http.StatusUnprocessableEntity},
+					}, http.StatusUnprocessableEntity, false},
 					{"foreign attachment linked in outcome", h.native, func(q *tracker.PublishChangeVersion) {
 						q.EvidenceAttachmentIDs = nil
 						q.Outcome = other.Markdown(string(h.organization))
-					}, http.StatusUnprocessableEntity},
-					{"operator publication cannot claim an implementation outcome", h.admin, func(q *tracker.PublishChangeVersion) {}, http.StatusUnprocessableEntity},
+					}, http.StatusUnprocessableEntity, false},
+					{"operator publication cannot claim an implementation outcome", h.admin, func(q *tracker.PublishChangeVersion) {}, http.StatusUnprocessableEntity, false},
 					{"stale fence", h.native, func(q *tracker.PublishChangeVersion) {
 						q.FencingToken++
-					}, http.StatusConflict},
+					}, http.StatusConflict, false},
 				} {
+					if refusal.requireVisual && !tc.requireVisual {
+						continue
+					}
 					t.Run(refusal.name, func(t *testing.T) {
 						request := published
 						request.ExpectedVersionID = version.ID

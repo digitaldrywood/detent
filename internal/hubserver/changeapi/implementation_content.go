@@ -10,6 +10,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
@@ -44,7 +45,7 @@ func implementationEvidenceIDs(scope hubscope.NativeScope, request tracker.Publi
 	if role != "code" && role != "rework" {
 		return implementationEvidenceRequest{}, hubapi.NativePublicInvalid("Implementation content requires a code or rework attempt")
 	}
-	refs, err := attachment.MarkdownReferences(request.Outcome, string(scope.Organization), string(scope.Project))
+	refs, err := conversations.CloudContentAttachmentReferences(request.Outcome, scope)
 	if err != nil {
 		var refusal *attachment.VisualReferenceError
 		if errors.As(err, &refusal) {
@@ -78,43 +79,54 @@ type implementationEvidence struct {
 	capture  tracker.ChangeEvidenceCapture
 }
 
-func readImplementationEvidence(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, req implementationEvidenceRequest, read func(context.Context, tracker.ProjectID, string) (attachmentstore.Record, error)) ([]implementationEvidence, error) {
-	var evidence []implementationEvidence
+type implementationAttachments struct {
+	evidence []implementationEvidence
+	retained []string
+}
+
+func readImplementationEvidence(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, req implementationEvidenceRequest, read func(context.Context, tracker.ProjectID, string) (attachmentstore.Record, error)) (implementationAttachments, error) {
+	var result implementationAttachments
 	for _, id := range req.ids {
 		row, err := read(ctx, scope.Project, id)
 		if errors.Is(err, corestore.ErrNotFound) {
-			return nil, hubapi.NativePublicInvalid("Implementation evidence must be a retained attachment of this work item")
+			return implementationAttachments{}, hubapi.NativePublicInvalid("Implementation evidence must be a retained attachment of this work item")
 		}
 		if err != nil {
-			return nil, err
+			return implementationAttachments{}, err
 		}
 		meta := row.Metadata
 		if row.OrganizationID != scope.Organization || meta.ProjectID != string(scope.Project) || meta.WorkItemID != string(item) ||
 			meta.ID != id || meta.Validate() != nil || row.Kind != "attachment" ||
 			meta.AuthorizedPrincipal != "" || row.PendingContent != nil {
-			return nil, hubapi.NativePublicInvalid("Implementation evidence must be a retained attachment of this work item")
+			return implementationAttachments{}, hubapi.NativePublicInvalid("Implementation evidence must be a retained attachment of this work item")
 		}
+		available := meta.DeletedAt == nil && row.ObjectDeletedAt == nil
 		if row.EvidenceAttemptID == "" {
 			if req.explicit[id] {
-				return nil, hubapi.NativePublicInvalid("Implementation evidence must be a retained attachment of this work item")
+				return implementationAttachments{}, hubapi.NativePublicInvalid("Implementation evidence must be a retained attachment of this work item")
+			}
+			if available {
+				result.retained = append(result.retained, id)
 			}
 			continue
 		}
 		availability := "available"
-		if meta.DeletedAt != nil || row.ObjectDeletedAt != nil {
+		if !available {
 			availability = "missing"
+		} else {
+			result.retained = append(result.retained, id)
 		}
 		kind := "log"
 		switch meta.ContentType {
 		case "image/png", "image/jpeg", "application/pdf":
 			kind = "artifact"
 		}
-		evidence = append(evidence, implementationEvidence{
+		result.evidence = append(result.evidence, implementationEvidence{
 			artifact: tracker.ChangeArtifact{Kind: kind, URI: "attachment:" + id, SHA256: meta.SHA256, Availability: availability},
 			capture:  tracker.ChangeEvidenceCapture{AttachmentID: id, AttemptID: row.EvidenceAttemptID, Caption: row.EvidenceCaption},
 		})
 	}
-	return evidence, nil
+	return result, nil
 }
 
 func nonEvidenceArtifacts(scope hubscope.NativeScope, base []tracker.ChangeArtifact, evidence []implementationEvidence) []tracker.ChangeArtifact {
@@ -171,7 +183,7 @@ func mergeImplementationEvidence(scope hubscope.NativeScope, base []tracker.Chan
 	return merged, captures, nil
 }
 
-func bindImplementationEvidence(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, item tracker.NativeWorkItemID, req implementationEvidenceRequest, expected []implementationEvidence) error {
+func bindImplementationEvidence(ctx context.Context, w tenantstore.Writer, scope hubscope.NativeScope, item tracker.NativeWorkItemID, req implementationEvidenceRequest, expected implementationAttachments) error {
 	if len(req.ids) == 0 {
 		return nil
 	}
@@ -183,14 +195,11 @@ func bindImplementationEvidence(ctx context.Context, w tenantstore.Writer, scope
 	if err != nil {
 		return err
 	}
-	if !slices.Equal(expected, current) {
+	if !slices.Equal(expected.evidence, current.evidence) || !slices.Equal(expected.retained, current.retained) {
 		return corestore.ErrRevisionConflict
 	}
-	for _, evidence := range current {
-		if evidence.artifact.Availability != "available" {
-			continue
-		}
-		if err := w.BindAttachment(ctx, attachmentstore.Reference{ProjectID: scope.Project, AttachmentID: evidence.capture.AttachmentID, WorkItemID: item, RetainWithWorkItem: true}); err != nil {
+	for _, id := range current.retained {
+		if err := w.BindAttachment(ctx, attachmentstore.Reference{ProjectID: scope.Project, AttachmentID: id, WorkItemID: item, RetainWithWorkItem: true}); err != nil {
 			return err
 		}
 	}
