@@ -98,6 +98,14 @@ func TestHTTPArtifactAccessWithoutRunners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	listed, err := client.Objects(t.Context(), u.ArtifactID)
+	if err != nil || len(listed) != 1 || listed[0] != obj {
+		t.Fatalf("Objects() = (%+v, %v), want [%+v]", listed, err, obj)
+	}
+	unauthClient := &Client{Origin: server.URL, Token: func(context.Context) (string, error) { return "member", nil }}
+	if _, err := unauthClient.Objects(t.Context(), u.ArtifactID); !errors.Is(err, ErrDenied) {
+		t.Fatalf("unauthorized Objects() error = %v, want %v", err, ErrDenied)
+	}
 	ref, err := client.Finalize(t.Context(), u.ArtifactID, "complete", nil)
 	if err != nil {
 		t.Fatal(err)

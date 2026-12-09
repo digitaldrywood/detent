@@ -378,6 +378,20 @@ func (s *Service) Append(ctx context.Context, id string, p Part) (Object, error)
 	return obj, nil
 }
 
+func (s *Service) Objects(ctx context.Context, id string) ([]Object, error) {
+	u, err := s.Upload(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !s.now().Before(u.ExpiresAt) {
+		return nil, ErrExpired
+	}
+	if u.State == "deleted" || u.State == "deletion_pending" {
+		return nil, ErrMissing
+	}
+	return s.objects(ctx, id)
+}
+
 func (s *Service) objects(ctx context.Context, id string) ([]Object, error) {
 	result, err := s.command(ctx, CatalogCommand{Operation: "objects", UploadID: id, Limit: MaxObjects})
 	if err != nil {

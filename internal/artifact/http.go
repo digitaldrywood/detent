@@ -44,6 +44,7 @@ func NewHTTPServer(service *Service, authorizer Authorizer) (*HTTPServer, error)
 	h.echo.Use(h.boundary)
 	h.echo.GET("/healthz", func(c echo.Context) error { return c.NoContent(http.StatusNoContent) })
 	h.echo.POST("/v1/uploads", h.reserve)
+	h.echo.GET("/v1/uploads/:artifact/objects", h.objects)
 	h.echo.PUT("/v1/uploads/:artifact/parts", h.append)
 	h.echo.POST("/v1/uploads/:artifact/finalize", h.finalize)
 	h.echo.GET("/v1/artifacts/:artifact/manifests/:revision", h.manifest)
@@ -124,6 +125,18 @@ func (h *HTTPServer) upload(c echo.Context) (Upload, error) {
 		return Upload{}, err
 	}
 	return u, nil
+}
+
+func (h *HTTPServer) objects(c echo.Context) error {
+	u, err := h.upload(c)
+	if err != nil {
+		return err
+	}
+	objects, err := h.service.Objects(c.Request().Context(), u.ArtifactID)
+	if err != nil {
+		return err
+	}
+	return c.JSON(http.StatusOK, objects)
 }
 
 func (h *HTTPServer) append(c echo.Context) error {
