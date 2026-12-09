@@ -88,7 +88,11 @@ func (s *Store) RefuseRunnerLifecycle(ctx context.Context, id string, report run
 	next := runnerLifecycle{Lifecycle: runnerauth.Lifecycle{LifecycleReport: report, LastTransitionAt: now}}
 	args := append(lifecycleArgs(string(s.organization), id, next), digest, refusal)
 	_, err := s.db.Exec(ctx, `INSERT INTO runner_lifecycle_transitions(organization_id,runner_id,`+lifecycleColumns+`,report_digest,refusal,refusal_slot)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,($4::bigint % 64)::smallint)
+ SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,($4::bigint % 64)::smallint
+ WHERE NOT EXISTS (
+  SELECT 1 FROM runner_lifecycle
+  WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3 AND sequence>$4
+ )
  ON CONFLICT(organization_id,runner_id,refusal_slot) WHERE refusal_slot IS NOT NULL DO UPDATE SET
  transition_id=DEFAULT,process_id=EXCLUDED.process_id,sequence=EXCLUDED.sequence,state=EXCLUDED.state,version=EXCLUDED.version,
  build_revision=EXCLUDED.build_revision,target_version=EXCLUDED.target_version,reason=EXCLUDED.reason,error_code=EXCLUDED.error_code,

@@ -63,6 +63,16 @@ func TestLifecycleReportsRoutingTransitions(t *testing.T) {
 			if err := owner.ObserveRouting(t.Context(), "active"); err != nil {
 				t.Fatal(err)
 			}
+			if err := owner.ReportTransition(t.Context(), runnerauth.LifecycleDraining, "", "1.2.4", "update_example"); err != nil {
+				t.Fatal(err)
+			}
+			if err := owner.ObserveRouting(t.Context(), "active"); err != nil {
+				t.Fatal(err)
+			}
+			if err := owner.ReportTransition(t.Context(), runnerauth.LifecycleUpdating, "", "1.2.4", "update_example"); err != nil {
+				t.Fatal(err)
+			}
+			report(runnerauth.LifecycleReady)
 			states := []runnerauth.LifecycleState{}
 			for i, r := range reports {
 				states = append(states, r.State)
@@ -70,7 +80,15 @@ func TestLifecycleReportsRoutingTransitions(t *testing.T) {
 					t.Fatalf("transition identity=%+v", r)
 				}
 			}
-			if !slices.Equal(states, []runnerauth.LifecycleState{runnerauth.LifecycleStarting, runnerauth.LifecycleReady, runnerauth.LifecycleDraining, runnerauth.LifecycleReady}) {
+			if !slices.Equal(states, []runnerauth.LifecycleState{
+				runnerauth.LifecycleStarting,
+				runnerauth.LifecycleReady,
+				runnerauth.LifecycleDraining,
+				runnerauth.LifecycleReady,
+				runnerauth.LifecycleDraining,
+				runnerauth.LifecycleUpdating,
+				runnerauth.LifecycleReady,
+			}) {
 				t.Fatalf("routing transitions=%v", states)
 			}
 		})

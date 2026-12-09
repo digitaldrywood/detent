@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -264,7 +265,14 @@ func TestPostgresRunnerLifecycleHistoryIsBounded(t *testing.T) {
 			report.State = runnerauth.LifecycleReady
 			post(report, http.StatusNoContent)
 		}
-		read(64)
+		beforeReplay, beforeHistory := read(64)
+		post(delayedReplay, http.StatusConflict)
+		if current, afterHistory := read(64); current.LifecycleReport != beforeReplay.LifecycleReport || !current.LastTransitionAt.Equal(beforeReplay.LastTransitionAt) ||
+			!slices.EqualFunc(afterHistory, beforeHistory, func(a, b runnerstore.LifecycleTransition) bool {
+				return a.LifecycleReport == b.LifecycleReport && a.LastTransitionAt.Equal(b.LastTransitionAt) && a.Refusal == b.Refusal && a.RolloutRequestID == b.RolloutRequestID
+			}) {
+			t.Fatalf("evicted accepted replay changed owner or history: current=%+v want=%+v history=%+v", current, beforeReplay, afterHistory)
+		}
 		report.ProcessID, report.Sequence, report.State = "new-process", 1, runnerauth.LifecycleStarting
 		startLifecycle(t, f, index, report)
 		post(first, http.StatusConflict)

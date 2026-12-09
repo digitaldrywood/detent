@@ -126,7 +126,7 @@ func (l *Lifecycle) ObserveRouting(ctx context.Context, state string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.routingState = state
-	if l.report.State != runnerauth.LifecycleReady && l.report.State != runnerauth.LifecycleDraining {
+	if l.report.State != runnerauth.LifecycleReady && (l.report.State != runnerauth.LifecycleDraining || l.report.TargetVersion != "") {
 		return nil
 	}
 	next := runnerauth.LifecycleReady
