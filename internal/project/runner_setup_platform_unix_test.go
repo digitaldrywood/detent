@@ -530,6 +530,33 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 				if out, err := exec.CommandContext(t.Context(), installedCLI).Output(); err != nil || string(out) != "cli-ready" {
 					t.Fatalf("checkout-relative CLI after managed setup checkout recreation = %q, err = %v", out, err)
 				}
+
+				updateDir := filepath.Join(t.TempDir(), "update-helper")
+				runWorkflowSourceGit(t, repo, "worktree", "add", updateDir, "newer-setup")
+				writeFile(updateDir, "package.json", `{"name":"example","version":"3.0.0"}`)
+				writeFile(updateDir, "tools/scripts/runner-setup.ts", helperScript+"# updated helper\n")
+				runWorkflowSourceGit(t, updateDir, "add", "package.json", "tools/scripts/runner-setup.ts")
+				runWorkflowSourceGit(t, updateDir, "commit", "-m", "update helper and manifest with unchanged hook")
+				runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", updateDir)
+
+				if err := setup.Prepare(t.Context(), cfg); err != nil {
+					t.Fatalf("Prepare after ref advance with unchanged hook failed: %v", err)
+				}
+				gotManifest, err = os.ReadFile(manifestOut)
+				if err != nil || string(gotManifest) != `{"name":"example","version":"3.0.0"}` {
+					t.Fatalf("manifest after ref advance = %q, err = %v; want version 3.0.0", gotManifest, err)
+				}
+				gotTrace, err = os.ReadFile(traceFile)
+				if err != nil || strings.Count(string(gotTrace), "\n") != 3 {
+					t.Fatalf("setup runs after ref advance = %q, err = %v; want 3", gotTrace, err)
+				}
+				if err := setup.Prepare(t.Context(), cfg); err != nil {
+					t.Fatalf("cached Prepare after ref advance failed: %v", err)
+				}
+				gotTrace, err = os.ReadFile(traceFile)
+				if err != nil || strings.Count(string(gotTrace), "\n") != 3 {
+					t.Fatalf("reused setup runs after ref advance = %q, err = %v; want 3", gotTrace, err)
+				}
 			}
 
 			if expectedHead != "" {
@@ -783,6 +810,11 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			"echo 'GITHUB_TOKEN=" + githubToken + "' >&2",
 			"echo 'PASSWORD=,sample' >&2",
 			"echo 'PASSWORD=part1,part2' >&2",
+			`printf '%s\n' "+ PASSWORD='pa'\''ss9'" >&2`,
+			`printf '%s\n' "+ API_KEY='trace1'\''trace2 trace3'" >&2`,
+			`printf '%s\n' "+ export 'DB_PASSWORD=exp1'\''exp2 exp3'" >&2`,
+			`printf '%s\n' "+ cli --password 'arg1'\''arg2 arg3'" >&2`,
+			`printf '%s\n' "+ TOKEN='bs\\'\''tail1 tail2'" >&2`,
 			"echo \"ARTIFACTORY_DEPLOYMENT_ACCESS_TOKEN='short-secret-val'\" >&2",
 			"echo \"cli --password 'first second'\" >&2",
 			`printf '%s\n' 'cli --password "quoted\"escaped-secret"' >&2`,
@@ -814,7 +846,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		if len(msg) > 2500 {
 			t.Fatalf("error output not bounded: len=%d", len(msg))
 		}
-		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7"} {
+		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7"} {
 			if strings.Contains(msg, secret) {
 				t.Fatalf("error leaked secret %q: %q", secret, msg)
 			}

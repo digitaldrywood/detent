@@ -86,7 +86,13 @@ func TestProblemDetails(t *testing.T) {
 	for _, test := range []struct{ name, input, forbidden, required string }{
 		{"API key", "OPENAI_API_KEY=sk-private-key failed", "sk-private-key", ""},
 		{"JSON", `{"access_token":"private-token", "error":"not signed in"}`, "private-token", "not signed in"},
+		{"compact JSON", `{"access_token":"private-token","error":"MODULE_NOT_FOUND"}`, "private-token", "MODULE_NOT_FOUND"},
 		{"JSON escaped quote", `{"access_token":"first\"second", "error":"MODULE_NOT_FOUND"}`, "second", "MODULE_NOT_FOUND"},
+		{"bash xtrace apostrophe password", "+ PASSWORD='pa'\\''ss9'\nError: MODULE_NOT_FOUND", "ss9", "MODULE_NOT_FOUND"},
+		{"bash xtrace apostrophe spaced password", "+ API_KEY='first'\\''second third'\nError: MODULE_NOT_FOUND", "third", "MODULE_NOT_FOUND"},
+		{"bash xtrace export apostrophe password", "+ export 'DB_PASSWORD=exp1'\\''exp2 exp3'\nError: MODULE_NOT_FOUND", "exp3", "MODULE_NOT_FOUND"},
+		{"bash xtrace backslash apostrophe password", "+ TOKEN='foo\\'\\''bar baz'\nError: MODULE_NOT_FOUND", "baz", "MODULE_NOT_FOUND"},
+		{"bash xtrace flag apostrophe password", "+ cli --password 'arg1'\\''arg2 arg3'\nError: MODULE_NOT_FOUND", "arg3", "MODULE_NOT_FOUND"},
 		{"header", "Authorization: Bearer private-token\nnot signed in", "private-token", "not signed in"},
 		{"argument", "codex --api-key private-key login status", "private-key", "login status"},
 		{"single-quoted argument", "cli --password 'first second'\nError: MODULE_NOT_FOUND", "second", "MODULE_NOT_FOUND"},

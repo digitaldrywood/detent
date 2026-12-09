@@ -284,6 +284,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 	var (
 		content            []byte
 		hashRoot           string
+		hashRevision       string
 		marker             string
 		gitCommonDir       string
 		managedWorktreeDir string
@@ -295,6 +296,7 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		preserveCheckout   bool
 	)
 	if useWorkflowRef {
+		hashRevision = workflow.Definition.Revision
 		content, err = readRunnerSetupFromRevision(ctx, cfg.Workdir, workflow.Definition.Revision, hooks.RunnerSetup)
 		if err != nil {
 			return fmt.Errorf("read runner project setup from workflow ref: %w", err)
@@ -330,14 +332,14 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		}
 	}
 
-	hash := runnerSetupHash(hooks.Shell, hashRoot, content)
+	hash := runnerSetupHash(hooks.Shell, hashRoot, hashRevision, content)
 	if s.store != nil {
 		previous, err := s.store.ProjectRunnerSetupHash(ctx, s.runnerID, cfg.ID)
 		if err != nil {
 			return err
 		}
 		if useWorkflowRef && !useDirect && directHeadMatches {
-			directHash := runnerSetupHash(hooks.Shell, filepath.Clean(directDir), content)
+			directHash := runnerSetupHash(hooks.Shell, filepath.Clean(directDir), hashRevision, content)
 			if previous == directHash && runnerSetupMarkerMatches(marker, directHash) {
 				return nil
 			}
@@ -548,8 +550,8 @@ func hasRemainingPathComponents(parts []string) bool {
 	return false
 }
 
-func runnerSetupHash(shell, hashRoot string, content []byte) string {
-	digest := sha256.Sum256(append([]byte(shell+"\x00"+hashRoot+"\x00"), content...))
+func runnerSetupHash(shell, hashRoot, revision string, content []byte) string {
+	digest := sha256.Sum256(append([]byte(shell+"\x00"+hashRoot+"\x00"+revision+"\x00"), content...))
 	return hex.EncodeToString(digest[:])
 }
 

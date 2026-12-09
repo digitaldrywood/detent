@@ -145,11 +145,18 @@ func sameProblem(a, b Problem) bool {
 	return a.Code == b.Code && a.ProjectID == b.ProjectID && a.Subject == b.Subject && a.Check == b.Check
 }
 
+const (
+	problemSecretShellTail = `(?:\\[^\r\n]|'[^'\r\n]*'?|"(?:\\[^\r\n]|[^"\\\r\n])*"?|[^\s"'\\]+)*`
+	problemSecretValue     = `(?:(?:"(?:\\[^\r\n]|[^"\\\r\n])*"?|'[^'\r\n]*'?|\\[^\r\n])(?:"(?:\\[^\r\n]|[^"\\\r\n])*"?|'[^'\r\n]*'?|\\[^\r\n]|[^\s"'\\,}\]]+)*|[^\s"'\\]+` + problemSecretShellTail + `)`
+)
+
 var problemSecrets = []*regexp.Regexp{
 	regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`),
 	regexp.MustCompile(`(?i)(?:authorization|cookie|set-cookie)\s*:[^\r\n]*`),
-	regexp.MustCompile(`(?i)["']?(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*)["']?\s*[:=]\s*(?:"(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|[^\s]+)`),
-	regexp.MustCompile(`(?i)--[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*\s+(?:"(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|[^\s]+)`),
+	regexp.MustCompile(`(?i)'[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*=[^'\r\n]*'?` + problemSecretShellTail),
+	regexp.MustCompile(`(?i)"[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*=(?:\\[^\r\n]|[^"\\\r\n])*"?` + problemSecretShellTail),
+	regexp.MustCompile(`(?i)["']?(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*)["']?\s*[:=]\s*` + problemSecretValue),
+	regexp.MustCompile(`(?i)--[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*\s+` + problemSecretValue),
 	regexp.MustCompile(`(?i)bearer\s+[^\s"']+`),
 	regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/?#"]+@`),
 	regexp.MustCompile(`(?:sk-[a-zA-Z0-9_-]+|gh[pousr]_[a-zA-Z0-9_]+|eyJ[a-zA-Z0-9_.=-]+)`),
