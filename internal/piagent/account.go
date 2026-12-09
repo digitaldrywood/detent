@@ -43,7 +43,7 @@ func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProc
 
 	authPath, err := b.resolveAuthPath(process)
 	if err != nil {
-		return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, nil
+		return runner.AgentAccountInfo{Billing: "unknown"}, err
 	}
 	info, authenticated, err := readPiAuthFile(probeCtx, authPath, b.options.Provider)
 	if err != nil {

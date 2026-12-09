@@ -171,3 +171,29 @@ func TestAgentBackendAccountInfo(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentBackendAccountInfoUnavailableHomeReturnsError(t *testing.T) {
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("HOME", "")
+
+	ranCmd := false
+	backend, err := NewAgentBackend(Options{
+		BackendID: "pi",
+		Provider:  "anthropic",
+		CommandFactory: func(ctx context.Context, args []string) *exec.Cmd {
+			ranCmd = true
+			return exec.CommandContext(ctx, "sh", "-c", "printf 'pi 1.0.0\\n'")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := backend.AccountInfo(t.Context(), runner.AgentProcessRequest{})
+	if err == nil {
+		t.Fatalf("AccountInfo() with unavailable home = (%+v, nil), want error", info)
+	}
+	if info.AccountKnown || info.Authenticated || ranCmd {
+		t.Fatalf("AccountInfo() with unavailable home = %+v (ranCmd=%t), want unknown unauthenticated without running CLI", info, ranCmd)
+	}
+}

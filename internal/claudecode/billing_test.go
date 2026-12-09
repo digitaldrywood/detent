@@ -5,7 +5,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/runner"
 )
 
@@ -34,15 +36,17 @@ func TestNativeClaudeBilling(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name, raw, want, wantLabel string
+		wantAuth                   bool
 		fails                      bool
 	}{
-		{"subscription", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"none","email":"private@example.com"}`, "subscription", "private@example.com", false},
-		{"oauth token", `{"loggedIn":true,"authMethod":"oauth_token"}`, "subscription", "", false},
-		{"key overrides login", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"ANTHROPIC_API_KEY","email":"operator@example.com"}`, "api_key", "operator@example.com", false},
-		{"third party", `{"loggedIn":true,"authMethod":"third_party"}`, "api_key", "", false},
-		{"not signed in", `{"loggedIn":false,"authMethod":"none","email":"private@example.com"}`, "unknown", "", false},
-		{"old client", `{}`, "unknown", "", false},
-		{"invalid", `private@example.com`, "unknown", "", true},
+		{"subscription", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"none","email":"private@example.com"}`, "subscription", "private@example.com", true, false},
+		{"oauth token", `{"loggedIn":true,"authMethod":"oauth_token"}`, "subscription", "", true, false},
+		{"key overrides login", `{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"ANTHROPIC_API_KEY","email":"operator@example.com"}`, "api_key", "operator@example.com", true, false},
+		{"third party", `{"loggedIn":true,"authMethod":"third_party"}`, "api_key", "", true, false},
+		{"logged in without email or billing", `{"loggedIn":true}`, "unknown", "", true, false},
+		{"not signed in", `{"loggedIn":false,"authMethod":"none","email":"private@example.com"}`, "unknown", "", false, false},
+		{"old client", `{}`, "unknown", "", false, false},
+		{"invalid", `private@example.com`, "unknown", "", false, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "status.json")
@@ -58,11 +62,26 @@ func TestNativeClaudeBilling(t *testing.T) {
 				t.Fatalf("billing = %q, err = %v, want %q", got, err, test.want)
 			}
 			info, err := backend.AccountInfo(t.Context(), runner.AgentProcessRequest{})
-			if info.Billing != test.want || info.AccountLabel != test.wantLabel || (err != nil) != test.fails {
-				t.Fatalf("account info = %+v, err = %v, want (%q, %q)", info, err, test.want, test.wantLabel)
+			if info.Billing != test.want || info.AccountLabel != test.wantLabel || info.Authenticated != test.wantAuth || (err != nil) != test.fails {
+				t.Fatalf("account info = %+v, err = %v, want (billing=%q label=%q auth=%t)", info, err, test.want, test.wantLabel, test.wantAuth)
 			}
 			if err != nil && strings.Contains(err.Error(), "private@example.com") {
 				t.Fatal("native content leaked into error")
+			}
+			if !test.fails {
+				usage := &runner.ProviderUsage{}
+				pollAt := time.Date(2026, time.December, 7, 15, 0, 0, 0, time.UTC)
+				if err := usage.PollProvider(t.Context(), config.AgentBackend{ID: "claude", Kind: config.AgentBackendClaudeCode}, backend, pollAt); err != nil {
+					t.Fatalf("PollProvider() = %v", err)
+				}
+				snap := usage.Snapshot("claude")
+				if test.wantAuth {
+					if snap.Availability != "unknown" || !snap.StatusObservedAt.Equal(pollAt) {
+						t.Fatalf("authenticated PollProvider() snapshot = %+v, want unknown at %v", snap, pollAt)
+					}
+				} else if snap.Availability != "" || !snap.StatusObservedAt.IsZero() {
+					t.Fatalf("unauthenticated PollProvider() snapshot = %+v, want empty availability and zero timestamp", snap)
+				}
 			}
 		})
 	}

@@ -63,8 +63,9 @@ func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProc
 		label = ""
 	}
 	return runner.AgentAccountInfo{
-		Billing:      claudeBilling(claudeEvent{APIKeySource: status.APIKeySource, AuthSource: status.AuthMethod}),
-		AccountLabel: label,
-		AccountKnown: true,
+		Billing:       claudeBilling(claudeEvent{APIKeySource: status.APIKeySource, AuthSource: status.AuthMethod}),
+		AccountLabel:  label,
+		AccountKnown:  true,
+		Authenticated: true,
 	}, nil
 }
