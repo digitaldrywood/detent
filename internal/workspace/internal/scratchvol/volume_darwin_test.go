@@ -101,14 +101,15 @@ func TestListMounts(t *testing.T) {
 
 func TestCleanupFallbackOwnership(t *testing.T) {
 	tests := []struct {
-		name          string
-		hdiutilImage  string
-		hdiutilNested bool
-		iokitOwners   map[string]string
-		iokitErr      error
-		wantDetach    bool
-		wantErr       bool
-		wantRemoved   bool
+		name               string
+		hdiutilImage       string
+		hdiutilNested      bool
+		enclosingMountName string
+		iokitOwners        map[string]string
+		iokitErr           error
+		wantDetach         bool
+		wantErr            bool
+		wantRemoved        bool
 	}{
 		{
 			name:         "foreign image reported by hdiutil is preserved",
@@ -141,6 +142,14 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 			wantRemoved:   false,
 		},
 		{
+			name:               "foreign non-scratch enclosing mount omitted by hdiutil protects omitted nested image",
+			enclosingMountName: "external",
+			iokitOwners:        map[string]string{},
+			wantDetach:         false,
+			wantErr:            true,
+			wantRemoved:        false,
+		},
+		{
 			name:        "uncertain device ownership is preserved",
 			iokitOwners: map[string]string{},
 			wantDetach:  false,
@@ -171,12 +180,17 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 			}
 			scratchDir := filepath.Join(root, "attempt-1")
 			mountPoint := filepath.Join(scratchDir, MountName)
+			if tc.enclosingMountName != "" {
+				mountPoint = filepath.Join(root, tc.enclosingMountName)
+			}
 			if err := os.MkdirAll(mountPoint, 0o700); err != nil {
 				t.Fatal(err)
 			}
 			imagePath := filepath.Join(scratchDir, ImageName)
-			if err := os.WriteFile(imagePath, []byte("stale-or-owned"), 0o600); err != nil {
-				t.Fatal(err)
+			if tc.enclosingMountName == "" {
+				if err := os.WriteFile(imagePath, []byte("stale-or-owned"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			var nestedImagePath string
 			var nestedMountPoint string
@@ -297,12 +311,14 @@ func TestCleanupFallbackOwnership(t *testing.T) {
 					t.Fatalf("nested mount beneath foreign/failed mount was detached: %v", detachTargets)
 				}
 			}
-			_, statErr := os.Lstat(imagePath)
-			if tc.wantRemoved && !errors.Is(statErr, os.ErrNotExist) {
-				t.Fatalf("backing file stat = %v, want ErrNotExist", statErr)
-			}
-			if !tc.wantRemoved && statErr != nil {
-				t.Fatalf("backing file stat = %v, want preserved backing file", statErr)
+			if tc.enclosingMountName == "" {
+				_, statErr := os.Lstat(imagePath)
+				if tc.wantRemoved && !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("backing file stat = %v, want ErrNotExist", statErr)
+				}
+				if !tc.wantRemoved && statErr != nil {
+					t.Fatalf("backing file stat = %v, want preserved backing file", statErr)
+				}
 			}
 			if nestedImagePath != "" {
 				got, readErr := os.ReadFile(nestedImagePath)
