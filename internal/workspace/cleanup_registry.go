@@ -319,6 +319,10 @@ func (l *LocalGit) readOwnershipRecord(relativePath string) (_ cleanupOwnershipR
 	defer func() {
 		returnErr = errors.Join(returnErr, root.Close())
 	}()
+	return readOwnershipRecordFromRoot(root, relativePath)
+}
+
+func readOwnershipRecordFromRoot(root *os.Root, relativePath string) (cleanupOwnershipRecord, error) {
 	info, err := root.Lstat(relativePath)
 	if err != nil {
 		return cleanupOwnershipRecord{}, err
@@ -338,7 +342,15 @@ func (l *LocalGit) readOwnershipRecord(relativePath string) (_ cleanupOwnershipR
 }
 
 func (l *LocalGit) validOwnershipRecord(ctx context.Context, relativePath string, record cleanupOwnershipRecord) bool {
-	if record.Schema != cleanupOwnershipSchema || record.Path == "" || record.Key == "" || record.SourceCommonDir == "" {
+	sourceCommonDir, err := gitCommonDir(ctx, l.sourceRoot)
+	if err != nil {
+		return false
+	}
+	return l.validOwnershipRecordWithSource(relativePath, record, sourceCommonDir)
+}
+
+func (l *LocalGit) validOwnershipRecordWithSource(relativePath string, record cleanupOwnershipRecord, sourceCommonDir string) bool {
+	if sourceCommonDir == "" || record.Schema != cleanupOwnershipSchema || record.Path == "" || record.Key == "" || record.SourceCommonDir == "" {
 		return false
 	}
 	path, err := validateWorkspacePath(l.root, record.Path)
@@ -351,8 +363,7 @@ func (l *LocalGit) validOwnershipRecord(ctx context.Context, relativePath string
 	if record.Identifier != "" && !issueOwnsKey(record.issue(), record.Key) {
 		return false
 	}
-	sourceCommonDir, err := gitCommonDir(ctx, l.sourceRoot)
-	if err != nil || sourceCommonDir != filepath.Clean(record.SourceCommonDir) {
+	if sourceCommonDir != filepath.Clean(record.SourceCommonDir) {
 		return false
 	}
 	if record.WorktreeGitDir != "" {
