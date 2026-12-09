@@ -692,8 +692,97 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 			if err != nil || len(entries) != wantEntries {
 				t.Fatalf("files after replaced snapshot = %v, %v; want %d files", entries, err, wantEntries)
 			}
+			if scenario == "snapshot replaced" || scenario == "snapshot replaced on copy error" {
+				abandonedBeforeMaintenance := createAbandonedSnapshotFixture(t, path, stream, "abandoned-before-maintenance")
+				if err := log.retain(logRotation{MaxSizeBytes: 4, MaxBackups: maxBackups}); err != nil {
+					t.Fatalf("maintenance pass retain() error = %v", err)
+				}
+				if _, err := os.Lstat(abandonedBeforeMaintenance); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("abandoned snapshot after maintenance pass = %v, want not exist", err)
+				}
+				assertServiceLogText(t, snapshotPath, "replacement snapshot")
+				assertServiceLogText(t, path, "")
+				assertServiceLogText(t, rotatedLogPath(path, 1), "derr")
+				assertServiceLogText(t, rotatedLogPath(path, 2), "ewer")
+
+				if _, err := stream.WriteString("after-restart"); err != nil {
+					t.Fatal(err)
+				}
+				abandonedBeforeRestart := createAbandonedSnapshotFixture(t, path, stream, "abandoned-before-restart")
+				if err := log.close(); err != nil {
+					t.Fatalf("close serviceLog before restart: %v", err)
+				}
+				if err := stream.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				restartedStream := openServiceLogFixture(t, path)
+				defer restartedStream.Close()
+				restartedLog := serviceLog{path: path, stream: restartedStream}
+				defer func() {
+					if err := restartedLog.close(); err != nil {
+						t.Fatalf("close restarted serviceLog: %v", err)
+					}
+				}()
+				if err := restartedLog.retain(logRotation{MaxSizeBytes: 4, MaxBackups: maxBackups}); err != nil {
+					t.Fatalf("post-restart retain() error = %v", err)
+				}
+				if _, err := os.Lstat(abandonedBeforeRestart); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("abandoned snapshot after restart = %v, want not exist", err)
+				}
+				assertServiceLogText(t, snapshotPath, "replacement snapshot")
+				assertServiceLogText(t, path, "")
+				assertServiceLogText(t, rotatedLogPath(path, 1), "tart")
+				assertServiceLogText(t, rotatedLogPath(path, 2), "derr")
+				if _, err := restartedStream.WriteString("live"); err != nil {
+					t.Fatal(err)
+				}
+				assertServiceLogText(t, path, "live")
+				afterRestartEntries, err := os.ReadDir(dir)
+				if err != nil || len(afterRestartEntries) != 4 {
+					t.Fatalf("files after restart = %v, %v; want 4 files", afterRestartEntries, err)
+				}
+			}
 		})
 	}
+}
+
+func createAbandonedSnapshotFixture(t *testing.T, logPath string, stream *os.File, content string) string {
+	t.Helper()
+	dir := filepath.Dir(logPath)
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamInfo, err := stream.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamID, ok := service.FileIdentity(stream, streamInfo)
+	if !ok {
+		t.Fatalf("service.FileIdentity(%s) returned false", logPath)
+	}
+	dirRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := dirRoot.Close(); err != nil {
+			t.Fatalf("close dirRoot: %v", err)
+		}
+	}()
+	name, file, _, owned, err := createSnapshotInRoot(dir, dirInfo, dirRoot, filepath.Base(logPath), streamID)
+	if err != nil || !owned {
+		t.Fatalf("createSnapshotInRoot() owned=%v err=%v", owned, err)
+	}
+	if _, err := file.WriteString(content); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, name)
 }
 
 func openServiceLogFixture(t *testing.T, path string) *os.File {
@@ -2679,8 +2768,9 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			if _, err := os.Lstat(rotatedLogPath(errPath, 3)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("expected mid-shift gap at slot 3 before restart, got %v", err)
 			}
-			stagedSnapshotPath := filepath.Join(filepath.Dir(errPath), filepath.Base(errPath)+".snapshot-abandoned")
-			if err := os.WriteFile(stagedSnapshotPath, []byte("staged-before-crash"), 0o600); err != nil {
+			stagedSnapshotPath := createAbandonedSnapshotFixture(t, errPath, stream, "staged-before-crash")
+			foreignSnapshotPath := filepath.Join(filepath.Dir(errPath), filepath.Base(errPath)+".snapshot-foreign")
+			if err := os.WriteFile(foreignSnapshotPath, []byte("keep-foreign-snapshot"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			if err := stream.Close(); err != nil {
@@ -2706,17 +2796,16 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 				assertServiceLogText(t, rotatedLogPath(errPath, i), fmt.Sprintf("slot-%03d", i-1))
 			}
 			assertServiceLogText(t, unrelatedPath, "keep-unrelated")
+			assertServiceLogText(t, foreignSnapshotPath, "keep-foreign-snapshot")
+			if _, err := os.Lstat(stagedSnapshotPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("abandoned snapshot after mid-shift restart = %v, want not exist", err)
+			}
 			entries, err := os.ReadDir(filepath.Dir(errPath))
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, entry := range entries {
-				if strings.HasPrefix(entry.Name(), filepath.Base(errPath)+".snapshot-") {
-					t.Fatalf("abandoned snapshot left after mid-shift restart: %s", entry.Name())
-				}
-			}
-			if len(entries) != maxBackups+2 {
-				t.Fatalf("files after mid-shift restart = %d, want %d", len(entries), maxBackups+2)
+			if len(entries) != maxBackups+3 {
+				t.Fatalf("files after mid-shift restart = %d, want %d", len(entries), maxBackups+3)
 			}
 			if _, err := restartedStream.WriteString("post-restart-append"); err != nil {
 				t.Fatal(err)

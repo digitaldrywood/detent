@@ -15,3 +15,11 @@ func SingleLinkFile(_ *os.File, _ os.FileInfo) bool {
 func SingleLinkInRoot(_ *os.Root, _ string, _ os.FileInfo) bool {
 	return false
 }
+
+func FileIdentity(_ *os.File, _ os.FileInfo) (string, bool) {
+	return "", false
+}
+
+func FileIdentityInRoot(_ *os.Root, _ string, _ os.FileInfo) (string, bool) {
+	return "", false
+}

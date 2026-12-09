@@ -3,6 +3,7 @@
 package service
 
 import (
+	"fmt"
 	"os"
 
 	"golang.org/x/sys/windows"
@@ -39,4 +40,36 @@ func SingleLinkInRoot(root *os.Root, name string, info os.FileInfo) bool {
 		return false
 	}
 	return SingleLinkFile(file, opened)
+}
+
+func FileIdentity(file *os.File, info os.FileInfo) (string, bool) {
+	if file == nil || info == nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	var handleInfo windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &handleInfo); err != nil {
+		return "", false
+	}
+	if handleInfo.NumberOfLinks != 1 {
+		return "", false
+	}
+	return fmt.Sprintf("%x_%x_%x", handleInfo.VolumeSerialNumber, handleInfo.FileIndexHigh, handleInfo.FileIndexLow), true
+}
+
+func FileIdentityInRoot(root *os.Root, name string, info os.FileInfo) (string, bool) {
+	if root == nil || info == nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	file, err := root.Open(name)
+	if err != nil {
+		return "", false
+	}
+	defer func() {
+		_ = file.Close()
+	}()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(opened, info) {
+		return "", false
+	}
+	return FileIdentity(file, opened)
 }
