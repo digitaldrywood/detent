@@ -784,12 +784,21 @@ func spriteLoginSteps(checks runnerauth.LocalChecks, observed bool, runner runne
 		steps = append(steps, SpriteLoginStep{Check: "provider", Command: command})
 	}
 	if !observed || !checks.ProviderReady() {
-		for _, problem := range runner.Problems {
-			if problem.Message == "not signed in" && problem.FixCommand != "" && (problem.ProjectID == "" || problem.ProjectID == string(project)) {
-				appendProviderCommand(problem.FixCommand)
-			}
+		if observed && len(checks.BackendSignIn) > 0 {
+			spriteProviderStepsFromChecks(checks, runner.Problems, project, appendProviderCommand)
 		}
-		if len(steps) == 0 && observed {
+		addedProblemCommand := false
+		for _, problem := range runner.Problems {
+			if problem.Message != "not signed in" || problem.FixCommand == "" || (problem.ProjectID != "" && problem.ProjectID != string(project)) {
+				continue
+			}
+			if observed && backendSignInCoversProblem(checks.BackendSignIn, project, problem) {
+				continue
+			}
+			appendProviderCommand(problem.FixCommand)
+			addedProblemCommand = true
+		}
+		if observed && len(checks.BackendSignIn) == 0 && !addedProblemCommand {
 			spriteProviderStepsFromChecks(checks, runner.Problems, project, appendProviderCommand)
 		}
 	}
@@ -799,17 +808,72 @@ func spriteLoginSteps(checks runnerauth.LocalChecks, observed bool, runner runne
 	return steps
 }
 
+func spriteBackendSignInCommand(result runnerauth.BackendSignIn) string {
+	if result.Kind == "antigravity" {
+		return runnerauth.AntigravityLoginCommand(result.Home)
+	}
+	return spriteProviderLoginCommand(result.Kind)
+}
+
+func problemMatchesBackendID(subject string, project tracker.ProjectID, id string) bool {
+	subject = strings.TrimSpace(subject)
+	if subject == "" {
+		return false
+	}
+	if subject == id || (project != "" && subject == string(project)+"/"+id) {
+		return true
+	}
+	if idx := strings.LastIndex(subject, "/"); idx >= 0 && subject[idx+1:] == id {
+		return true
+	}
+	return false
+}
+
+func matchingSignInProblemCommand(problems []runnerauth.Problem, project tracker.ProjectID, id string) string {
+	for _, problem := range problems {
+		if problem.Message != "not signed in" || problem.FixCommand == "" {
+			continue
+		}
+		if problem.ProjectID != "" && project != "" && problem.ProjectID != string(project) {
+			continue
+		}
+		if problemMatchesBackendID(problem.Subject, project, id) {
+			return problem.FixCommand
+		}
+	}
+	return ""
+}
+
+func backendSignInCoversProblem(results []runnerauth.BackendSignIn, project tracker.ProjectID, problem runnerauth.Problem) bool {
+	if len(results) == 0 {
+		return false
+	}
+	subject := strings.TrimSpace(problem.Subject)
+	for _, result := range results {
+		if subject != "" {
+			if problemMatchesBackendID(subject, project, result.ID) {
+				return true
+			}
+			continue
+		}
+		if problem.FixCommand != "" && problem.FixCommand == spriteBackendSignInCommand(result) {
+			return true
+		}
+	}
+	return false
+}
+
 func spriteProviderStepsFromChecks(checks runnerauth.LocalChecks, problems []runnerauth.Problem, project tracker.ProjectID, appendProviderCommand func(string)) {
 	if len(checks.BackendSignIn) > 0 {
 		for _, result := range checks.BackendSignIn {
 			if result.Status != runnerauth.BackendSignInFailed || runnerauth.BackendExecutableMissing(problems, string(project), result.ID) {
 				continue
 			}
-			if result.Kind == "antigravity" {
-				appendProviderCommand(runnerauth.AntigravityLoginCommand(result.Home))
+			if command := matchingSignInProblemCommand(problems, project, result.ID); command != "" {
+				appendProviderCommand(command)
 				continue
 			}
-			appendProviderCommand(spriteProviderLoginCommand(result.Kind))
+			appendProviderCommand(spriteBackendSignInCommand(result))
 		}
 		return
 	}
@@ -850,29 +914,52 @@ func spriteProblemSteps(runner runnerauth.Runner, projectChecks map[tracker.Proj
 		}
 		steps = append(steps, SpriteLoginStep{Check: "provider", Command: command})
 	}
+	authorizedProjects := make([]tracker.ProjectID, 0, len(projectChecks))
+	for _, project := range slices.Sorted(maps.Keys(projectChecks)) {
+		if !runner.AllowsProject(project) || scopeProject != "" && project != scopeProject {
+			continue
+		}
+		authorizedProjects = append(authorizedProjects, project)
+		checks := projectChecks[project]
+		if !checks.ProviderReady() && len(checks.BackendSignIn) > 0 {
+			spriteProviderStepsFromChecks(checks, runner.Problems, project, appendProviderCommand)
+		}
+	}
 	projectsWithProblem := make(map[tracker.ProjectID]bool)
 	for _, problem := range runner.Problems {
 		if problem.ProjectID != "" && (!runner.AllowsProject(tracker.ProjectID(problem.ProjectID)) || scopeProject != "" && problem.ProjectID != string(scopeProject)) {
 			continue
 		}
-		if problem.Message == "not signed in" && problem.FixCommand != "" {
-			if problem.ProjectID != "" {
-				project := tracker.ProjectID(problem.ProjectID)
-				if checks, ok := projectChecks[project]; ok && checks.ProviderReady() {
-					continue
-				}
-				projectsWithProblem[project] = true
-			}
-			appendProviderCommand(problem.FixCommand)
-		}
-	}
-	needsGitHub := false
-	for _, project := range slices.Sorted(maps.Keys(projectChecks)) {
-		if !runner.AllowsProject(project) || scopeProject != "" && project != scopeProject {
+		if problem.Message != "not signed in" || problem.FixCommand == "" {
 			continue
 		}
+		if problem.ProjectID != "" {
+			project := tracker.ProjectID(problem.ProjectID)
+			if checks, ok := projectChecks[project]; ok {
+				if checks.ProviderReady() || backendSignInCoversProblem(checks.BackendSignIn, project, problem) {
+					continue
+				}
+			}
+			projectsWithProblem[project] = true
+			appendProviderCommand(problem.FixCommand)
+			continue
+		}
+		covered := false
+		for _, project := range authorizedProjects {
+			if backendSignInCoversProblem(projectChecks[project].BackendSignIn, project, problem) {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		appendProviderCommand(problem.FixCommand)
+	}
+	needsGitHub := false
+	for _, project := range authorizedProjects {
 		checks := projectChecks[project]
-		if !checks.ProviderReady() && !projectsWithProblem[project] {
+		if !checks.ProviderReady() && len(checks.BackendSignIn) == 0 && !projectsWithProblem[project] {
 			spriteProviderStepsFromChecks(checks, runner.Problems, project, appendProviderCommand)
 		}
 		if checks.Checkout != "passed" && strings.Contains(checks.CheckoutFix, "gh auth") {

@@ -948,6 +948,30 @@ func TestSpriteProblemStepsAuthorizedCheckouts(t *testing.T) {
 			runner: runnerauth.Runner{Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}}},
 			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": {Checkout: "passed", Provider: "failed", ProviderKinds: []string{"codex", "claude_code"}}},
 		},
+		{
+			name: "project-scoped retained Codex problem with signed-in Codex and failed Claude leaves only Claude login",
+			runner: runnerauth.Runner{
+				Routing: runnerauth.Routing{Scope: "project", ProjectIDs: []tracker.ProjectID{"prj_granted"}},
+				Problems: []runnerauth.Problem{{
+					Code:       "backend_missing",
+					ProjectID:  "prj_granted",
+					Subject:    "prj_granted/codex",
+					Check:      "codex login status",
+					Message:    "not signed in",
+					FixCommand: "codex login --device-auth",
+				}},
+			},
+			checks: map[tracker.ProjectID]runnerauth.LocalChecks{"prj_granted": {
+				Checkout:      "passed",
+				Provider:      "failed",
+				ProviderKinds: []string{"codex", "claude_code"},
+				BackendSignIn: []runnerauth.BackendSignIn{
+					{ID: "codex", Kind: "codex", Status: runnerauth.BackendSignedIn},
+					{ID: "claude", Kind: "claude_code", Status: runnerauth.BackendSignInFailed},
+				},
+			}},
+			want: []SpriteLoginStep{{Check: "provider", Command: "claude auth login"}},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
