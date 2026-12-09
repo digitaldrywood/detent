@@ -666,20 +666,28 @@ func TestNativeClaimTenantPersistsProviderReservationAtomicallyAndReplaysIt(t *t
 		return nil
 	}
 	for _, test := range []struct {
-		name      string
-		breakFn   func(context.Context) error
-		restoreFn func(context.Context) error
-		wantItems int
+		name           string
+		breakFn        func(context.Context) error
+		restoreFn      func(context.Context) error
+		wantItems      int
+		wantIncomplete bool
 	}{
-		{"linked_source", func(ctx context.Context) error { return seedMissingLinkedSource(ctx, items[:1], 50) }, func(ctx context.Context) error { return restoreIssueRevisions(ctx, items[:1]) }, 1},
-		{"all_linked_sources", func(ctx context.Context) error { return seedMissingLinkedSource(ctx, items[:2], 51) }, func(ctx context.Context) error { return restoreIssueRevisions(ctx, items[:2]) }, 0},
+		{"linked_source", func(ctx context.Context) error { return seedMissingLinkedSource(ctx, items[:1], 50) }, func(ctx context.Context) error { return restoreIssueRevisions(ctx, items[:1]) }, 2, false},
+		{"all_linked_sources", func(ctx context.Context) error { return seedMissingLinkedSource(ctx, items[:2], 51) }, func(ctx context.Context) error { return restoreIssueRevisions(ctx, items[:2]) }, 2, false},
 		{"item_version", func(ctx context.Context) error {
 			_, err := admin.ExecContext(ctx, "UPDATE issues SET revision=revision+100 WHERE organization_id=$1 AND native_id=$2", organization.ID, items[0].WorkItemID)
 			return err
 		}, func(ctx context.Context) error {
 			_, err := admin.ExecContext(ctx, "UPDATE issues SET revision=revision-100 WHERE organization_id=$1 AND native_id=$2", organization.ID, items[0].WorkItemID)
 			return err
-		}, 1},
+		}, 1, true},
+		{"all_item_versions", func(ctx context.Context) error {
+			_, err := admin.ExecContext(ctx, "UPDATE issues SET revision=revision+100 WHERE organization_id=$1 AND project_id=(SELECT project_id FROM issues WHERE organization_id=$1 AND native_id=$2)", organization.ID, items[0].WorkItemID)
+			return err
+		}, func(ctx context.Context) error {
+			_, err := admin.ExecContext(ctx, "UPDATE issues SET revision=revision-100 WHERE organization_id=$1 AND project_id=(SELECT project_id FROM issues WHERE organization_id=$1 AND native_id=$2)", organization.ID, items[0].WorkItemID)
+			return err
+		}, 0, true},
 	} {
 		t.Run("preview_missing_"+test.name, func(t *testing.T) {
 			if err := test.breakFn(t.Context()); err != nil {
@@ -704,12 +712,27 @@ func TestNativeClaimTenantPersistsProviderReservationAtomicallyAndReplaysIt(t *t
 				if len(page.Items) != test.wantItems || test.wantItems == 1 && page.Items[0].WorkItemID != items[1].WorkItemID || page.Next == 0 {
 					t.Fatalf("incomplete candidate affected valid results or cursor: %+v", page)
 				}
-				if !strings.Contains(logs.String(), "skip incomplete preview candidate") || !strings.Contains(logs.String(), string(items[0].WorkItemID)) {
-					t.Fatalf("missing candidate diagnostic: %s", logs.String())
+				if test.wantIncomplete {
+					if !strings.Contains(logs.String(), "skip incomplete preview candidate") || !strings.Contains(logs.String(), string(items[0].WorkItemID)) {
+						t.Fatalf("missing candidate diagnostic: %s", logs.String())
+					}
+				} else {
+					for _, item := range page.Items {
+						if item.LinkedSource != nil {
+							t.Fatalf("missing linked_issue_sources row left LinkedSource populated on %s: %+v", item.WorkItemID, item.LinkedSource)
+						}
+					}
 				}
 			}
-			if _, err := service.readNativeClaimPlan(t.Context(), scope, request, now); !errors.Is(err, corestore.ErrNotFound) {
-				t.Fatalf("claim plan accepted missing related data: %v", err)
+			plan, err := service.readNativeClaimPlan(t.Context(), scope, request, now)
+			if test.wantIncomplete {
+				if !errors.Is(err, corestore.ErrNotFound) {
+					t.Fatalf("claim plan accepted missing related data: %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("claim plan rejected missing optional linked source: %v", err)
+			} else if plan.Linked != nil || plan.Issue.LinkedSource != nil {
+				t.Fatalf("claim plan kept stale linked source: linked=%+v issue=%+v", plan.Linked, plan.Issue.LinkedSource)
 			}
 		})
 	}

@@ -1778,6 +1778,9 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 	plan.Issue.LastActivityAt = plan.Item.LastActivityAt
 	if plan.LinkedRecord != nil {
 		record := plan.LinkedRecord
+		if record.OrganizationID != scope.Organization || record.ProjectID != scope.Project || record.WorkItemID != plan.Item.NativeID {
+			return hubrecords.NativeClaimPlan{}, artifact.ErrIntegrity
+		}
 		linked := tracker.LinkedIssueSource{URL: record.URL, Status: "pending"}
 		if record.SnapshotObjectKey != "" {
 			snapshot, err := eventstore.NewContent(d.DetailsFor(ctx)).LinkedIssueSnapshot(ctx, scope.Organization, eventstore.Reference(record.SnapshotObjectKey, record.SnapshotSHA256, record.SnapshotBytes, record.SnapshotContentBytes))
@@ -1791,8 +1794,8 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 		}
 		plan.Linked = &linked
 		plan.Issue.LinkedSource = &linked
-	} else if plan.Issue.LinkedSource != nil {
-		return hubrecords.NativeClaimPlan{}, fmt.Errorf("read linked source: %w", corestore.ErrNotFound)
+	} else {
+		plan.Issue.LinkedSource = nil
 	}
 	if plan.Project.Core.Profile == "github_compatible" && !NativeCompatibleClaimSource(d.CutoverSourceReference, plan.Project, plan.Issue, plan.Candidate) {
 		return hubrecords.NativeClaimPlan{}, errNativeClaimPlanRefused
