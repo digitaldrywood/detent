@@ -59,12 +59,10 @@ func nativeClaimOutranks(left, right nativeClaimRankPosition) bool {
 }
 
 type nativeClaimRankCompetitor struct {
-	scope      hubscope.NativeScope
-	request    tracker.NativeClaim
-	plans      []hubrecords.NativeClaimPlan
-	cursor     claimstore.SelectionCursor
-	incomplete bool
-	signedOut  map[string]bool
+	scope     hubscope.NativeScope
+	request   tracker.NativeClaim
+	plans     []hubrecords.NativeClaimPlan
+	signedOut map[string]bool
 }
 
 func readNativeClaimRanking(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope) (*runnerstore.ProjectRanking, error) {
@@ -180,14 +178,14 @@ func (d Deps) nativeClaimOutranked(ctx context.Context, scope hubscope.NativeSco
 				cursor.SourceRevision, cursor.Position = sourceRevision, claimstore.CandidateCursor{}
 			}
 			query.After = cursor.Position
-			query.Limit = quota + 1
+			query.Limit = quota
 			page, err := r.CandidatePage(ctx, query)
 			if err != nil {
 				return err
 			}
 			var outranking []claimstore.Candidate
 			for _, candidate := range page.Items {
-				if len(outranking) == quota || !nativeClaimOutranks(nativeClaimRankPosition{rank: ranked.Rank, preferred: ranked.ProjectID == preferred, candidate: candidate}, self) {
+				if !nativeClaimOutranks(nativeClaimRankPosition{rank: ranked.Rank, preferred: ranked.ProjectID == preferred, candidate: candidate}, self) {
 					break
 				}
 				outranking = append(outranking, candidate)
@@ -195,8 +193,6 @@ func (d Deps) nativeClaimOutranked(ctx context.Context, scope hubscope.NativeSco
 			if len(outranking) == 0 {
 				continue
 			}
-			incomplete := len(page.Items) > quota && nativeClaimOutranks(nativeClaimRankPosition{rank: ranked.Rank, preferred: ranked.ProjectID == preferred, candidate: page.Items[quota]}, self)
-			cursor.Position = ClaimCandidateCursor(outranking[len(outranking)-1])
 			rows, err := batch.ClaimPreviewPlanRows(ctx, ranked.ProjectID, outranking)
 			if err != nil {
 				return err
@@ -205,7 +201,7 @@ func (d Deps) nativeClaimOutranked(ctx context.Context, scope hubscope.NativeSco
 				return corestore.ErrRevisionConflict
 			}
 			shared := hubrecords.NativeClaimPlan{Project: project, Policy: current}
-			competitor := nativeClaimRankCompetitor{scope: projectScope, request: projectRequest, cursor: cursor, incomplete: incomplete}
+			competitor := nativeClaimRankCompetitor{scope: projectScope, request: projectRequest}
 			for index, row := range rows {
 				if errors.Is(row.Err, corestore.ErrNotFound) {
 					continue
@@ -228,7 +224,7 @@ func (d Deps) nativeClaimOutranked(ctx context.Context, scope hubscope.NativeSco
 			if err := ReadNativeClaimChangeFacts(ctx, r, projectScope, competitor.plans); err != nil {
 				return err
 			}
-			if len(competitor.plans) > 0 || incomplete {
+			if len(competitor.plans) > 0 {
 				checks, err := ReadRunnerLocalChecks(ctx, r, identity.RunnerID, ranked.ProjectID)
 				if err != nil {
 					return err
@@ -249,37 +245,23 @@ func (d Deps) nativeClaimOutranked(ctx context.Context, scope hubscope.NativeSco
 	if err != nil {
 		return false, err
 	}
-	var pending []claimstore.SelectionCursor
 	providerAvailable := make(map[string]bool)
 	for _, competitor := range competitors {
-		claimable, excluded, err := d.nativeClaimRankCompetitorClaimable(ctx, competitor, request, identity, machine, reports, providerAvailable, now)
+		claimable, err := d.nativeClaimRankCompetitorClaimable(ctx, competitor, request, identity, machine, reports, providerAvailable, now)
 		if err != nil || claimable {
 			return claimable, err
 		}
-		if competitor.incomplete && !excluded {
-			pending = append(pending, competitor.cursor)
-		}
 	}
-	if len(pending) == 0 {
-		return false, nil
-	}
-	return true, d.WriteNativeClaimCommand(ctx, scope, func(ctx context.Context, w tenantstore.Writer) error {
-		for _, cursor := range pending {
-			if _, err := w.PutSelectionCursor(ctx, cursor, cursor.Revision); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	return false, nil
 }
 
-func (d Deps) nativeClaimRankCompetitorClaimable(ctx context.Context, competitor nativeClaimRankCompetitor, request tracker.NativeClaim, identity runnerstore.Identity, machine leasestore.Machine, reports []providercapacity.Report, providerAvailable map[string]bool, now time.Time) (bool, bool, error) {
+func (d Deps) nativeClaimRankCompetitorClaimable(ctx context.Context, competitor nativeClaimRankCompetitor, request tracker.NativeClaim, identity runnerstore.Identity, machine leasestore.Machine, reports []providercapacity.Report, providerAvailable map[string]bool, now time.Time) (bool, error) {
 	plans := competitor.plans
 	if err := d.PrepareNativeClaimLegacyAuditFacts(ctx, competitor.scope, plans); err != nil {
-		return false, false, err
+		return false, err
 	}
 	if err := d.PrepareNativeClaimApprovals(ctx, competitor.scope, plans); err != nil {
-		return false, false, err
+		return false, err
 	}
 	var descriptor *policy.Descriptor
 	var resolver *runner.BoardIdentityResolver
@@ -290,7 +272,7 @@ func (d Deps) nativeClaimRankCompetitorClaimable(ctx context.Context, competitor
 				continue
 			}
 			if err != nil {
-				return false, false, err
+				return false, err
 			}
 			rows = recovered
 		}
@@ -299,11 +281,11 @@ func (d Deps) nativeClaimRankCompetitorClaimable(ctx context.Context, competitor
 			continue
 		}
 		if err != nil {
-			return false, false, err
+			return false, err
 		}
 		descriptor = &plan.Descriptor
 		if plan.Descriptor.Requirements.Match(identity.RunnerID, string(identity.MachineID), identity.Tags) != nil {
-			return false, true, nil
+			return false, nil
 		}
 		if !d.nativeClaimIssueContractAllowed(plan) {
 			continue
@@ -315,14 +297,14 @@ func (d Deps) nativeClaimRankCompetitorClaimable(ctx context.Context, competitor
 		if plan.LandingRequired {
 			available, reason, err := d.nativeClaimForeignLandingAvailable(ctx, competitor.scope, request, now)
 			if err != nil {
-				return false, false, err
+				return false, err
 			}
 			if !available {
 				if reason != "" {
 					refused := competitor.request
 					refused.WorkItemID = plan.Candidate.WorkItemID
 					if err := d.recordRequestedClaimRefusal(ctx, competitor.scope, refused, now, true, reason, nil); err != nil && !errors.Is(err, corestore.ErrRevisionConflict) {
-						return false, false, err
+						return false, err
 					}
 				}
 				continue
@@ -332,7 +314,7 @@ func (d Deps) nativeClaimRankCompetitorClaimable(ctx context.Context, competitor
 			if resolver == nil {
 				resolver, err = d.nativeClaimRankResolver(ctx, competitor.scope, plan)
 				if err != nil {
-					return false, false, err
+					return false, err
 				}
 			}
 			index := nativeClaimRankProviderIndex(resolver, plan, request, reports, landing)
@@ -345,7 +327,7 @@ func (d Deps) nativeClaimRankCompetitorClaimable(ctx context.Context, competitor
 				if !known {
 					available, err = d.nativeClaimRankProviderAvailable(ctx, competitor.scope.Organization, identity.RunnerID, report, now)
 					if err != nil {
-						return false, false, err
+						return false, err
 					}
 					providerAvailable[report.Backend] = available
 				}
@@ -356,14 +338,14 @@ func (d Deps) nativeClaimRankCompetitorClaimable(ctx context.Context, competitor
 		}
 		allowed, err := d.nativeClaimRankBudgetAllowed(ctx, competitor.scope, plan, machine, now)
 		if err != nil {
-			return false, false, err
+			return false, err
 		}
 		if !allowed {
 			continue
 		}
-		return true, false, nil
+		return true, nil
 	}
-	return false, false, nil
+	return false, nil
 }
 
 func (d Deps) nativeClaimRankBudgetAllowed(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.NativeClaimPlan, machine leasestore.Machine, now time.Time) (bool, error) {
