@@ -207,6 +207,7 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 		secondRestartTail         string
 		secondRestartPublishPart1 bool
 		appendAfterResume         string
+		spoolAfterResume          string
 		prepareAfterResume        bool
 		emptyWorkspace            bool
 		expectRestoreErr          error
@@ -350,11 +351,14 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			expectRestoreErr:          artifact.ErrIntegrity,
 		},
 		{
-			name:              "unacknowledged committed part without Hub receipt is rejected until receipt arrives then finalizes interrupted",
-			publishAfterPart0: false,
-			wantLogState:      "interrupted",
-			wantLogObjects:    1,
-			wantResumeParts:   0,
+			name:                   "unacknowledged committed part without Hub receipt is rejected until receipt arrives then finalizes interrupted",
+			publishAfterPart0:      false,
+			prepareAfterResume:     true,
+			spoolAfterResume:       "staged-before-receipt\n",
+			wantLogState:           "interrupted",
+			wantLogObjects:         2,
+			wantResumeParts:        1,
+			verifyFinalLogContents: true,
 		},
 		{
 			name:              "stale Hub receipt behind artifact service revision is rejected explicitly",
@@ -718,6 +722,11 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 					}
 				}
 			}
+			if tc.spoolAfterResume != "" {
+				if err := e2.SpoolArtifactLog(ctx, tc.spoolAfterResume); err != nil {
+					t.Fatalf("SpoolArtifactLog after resume failed: %v", err)
+				}
+			}
 			if tc.appendAfterResume != "" {
 				if err := e2.ArtifactLog(ctx, tc.appendAfterResume); err != nil {
 					t.Fatalf("ArtifactLog after resume failed: %v", err)
@@ -794,6 +803,9 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			}
 			if len(logParts) != tc.wantResumeParts {
 				t.Fatalf("resumed log part uploads = %+v, want %d", logParts, tc.wantResumeParts)
+			}
+			if tc.spoolAfterResume != "" && (len(logParts) != 1 || logParts[0].Sequence != 1) {
+				t.Fatalf("resumed log part uploads for staged tail = %+v, want 1 PUT at sequence 1", logParts)
 			}
 			if tc.partialDiffPart0 {
 				if e2.artifacts.diff.ArtifactID != origDiffID {
@@ -922,11 +934,11 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			if logRef.Objects != tc.wantLogObjects {
 				t.Fatalf("final log receipt objects = %d, want %d", logRef.Objects, tc.wantLogObjects)
 			}
-			wantTail := tc.appendAfterResume
+			wantTail := tc.spoolAfterResume + tc.appendAfterResume
 			if tc.secondRestartPublishPart1 {
-				wantTail = publishedSecondPart + tc.appendAfterResume
+				wantTail = publishedSecondPart + wantTail
 			} else if tc.secondRestartTail != "" {
-				wantTail = tc.secondRestartTail + tc.appendAfterResume
+				wantTail = tc.secondRestartTail + wantTail
 			} else if tc.finalizeOnOriginal || tc.keepWorkspace {
 				wantTail = unuploaded
 			}

@@ -23,6 +23,7 @@ import (
 type logSegmentOffset struct {
 	Sequence int   `json:"sequence"`
 	Bytes    int64 `json:"bytes"`
+	Pending  bool  `json:"pending,omitempty"`
 }
 
 type nativeArtifacts struct {
@@ -164,10 +165,52 @@ func readLogSegmentOffset(spoolDir string) (logSegmentOffset, bool, error) {
 	if err := json.Unmarshal(raw, &offset); err != nil {
 		return logSegmentOffset{}, false, fmt.Errorf("decode local log offset: %w", artifact.ErrIntegrity)
 	}
+	if offset.Pending {
+		if offset.Sequence != 0 || offset.Bytes != 0 {
+			return logSegmentOffset{}, false, fmt.Errorf("validate local log offset: %w", artifact.ErrIntegrity)
+		}
+		return offset, true, nil
+	}
 	if offset.Sequence < 0 || offset.Bytes < 0 || (offset.Sequence == 0) != (offset.Bytes == 0) {
 		return logSegmentOffset{}, false, fmt.Errorf("validate local log offset: %w", artifact.ErrIntegrity)
 	}
 	return offset, true, nil
+}
+
+func markPendingLogSegmentOffset(spoolDir string) error {
+	if spoolDir == "" {
+		return nil
+	}
+	if _, hasOffset, err := readLogSegmentOffset(spoolDir); err != nil {
+		return err
+	} else if hasOffset {
+		return nil
+	}
+	info, err := os.Stat(filepath.Join(spoolDir, "log"))
+	if err == nil && info.Size() > 0 {
+		return nil
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return writeLogSegmentOffset(spoolDir, logSegmentOffset{Pending: true})
+}
+
+func clearPendingLogSegmentOffset(spoolDir string) error {
+	if spoolDir == "" {
+		return nil
+	}
+	offset, hasOffset, err := readLogSegmentOffset(spoolDir)
+	if err != nil {
+		return err
+	}
+	if !hasOffset || !offset.Pending {
+		return nil
+	}
+	if err := os.Remove(filepath.Join(spoolDir, "log-offset")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func writeLogSegmentOffset(spoolDir string, offset logSegmentOffset) error {
@@ -191,7 +234,7 @@ func writeLogSegmentOffset(spoolDir string, offset logSegmentOffset) error {
 }
 
 func localFrozenPrefixMatches(spoolDir string, base logSegmentOffset, objects int, totalBytes int64) (bool, error) {
-	if spoolDir == "" {
+	if spoolDir == "" || base.Pending {
 		return false, nil
 	}
 	if objects < base.Sequence || totalBytes < base.Bytes {
@@ -420,7 +463,7 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 			return fmt.Errorf("reconcile log artifact %s: unacknowledged revision %d (receipt revision %d): %w", u.ArtifactID, u.ManifestRevision, ref.Revision, artifact.ErrConflict)
 		}
 		var logExists, prefixVerified bool
-		if !finalized && ref.Objects > 0 {
+		if !finalized && ref.Objects > 0 && !segOffset.Pending {
 			logExists, prefixVerified, err = verifyLocalLogPrefix(ctx, native, spoolDir, ref, segOffset)
 			if err != nil {
 				return err
@@ -438,7 +481,7 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 				if segOffset.Sequence > 0 && a.log.State != "complete" {
 					a.incomplete = true
 				}
-			} else if !logExists {
+			} else if !logExists || segOffset.Pending {
 				a.uploaded = 0
 				a.logBaseBytes = ref.Bytes
 				if !finalized && spoolDir != "" {
@@ -452,6 +495,10 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 				if a.log.State != "complete" {
 					a.incomplete = true
 				}
+			}
+		} else if segOffset.Pending && !finalized {
+			if err := clearPendingLogSegmentOffset(spoolDir); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -758,6 +805,11 @@ func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string
 	if err := a.reconcileWithHubLocked(ctx, native, e.data.AttemptID, spoolDir); err != nil {
 		return err
 	}
+	if a.restored && a.log.ArtifactID == "" {
+		if err := markPendingLogSegmentOffset(spoolDir); err != nil {
+			return err
+		}
+	}
 	a.directory = spoolDir
 	return nil
 }
@@ -846,6 +898,9 @@ func (a *nativeArtifacts) flush(ctx context.Context, native *api.NativeClient, f
 			}
 		} else {
 			a.log = u
+			if err := clearPendingLogSegmentOffset(a.directory); err != nil {
+				return err
+			}
 		}
 	}
 	if a.log.State == "complete" || a.log.State == "interrupted" || a.directory == "" {
