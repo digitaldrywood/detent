@@ -373,7 +373,10 @@ func (s *Service) computeAndStoreReportHourlyRollups(ctx context.Context, org tr
 		}
 		if historyReader, ok := reader.(reportstore.HistoryReader); ok {
 			hasHistory = true
-			history, err = historyReader.ReadHistory(ctx, query)
+			historyQuery := query
+			historyQuery.TransitionsOnly = true
+			historyQuery.ToState = "Rework"
+			history, err = historyReader.ReadHistory(ctx, historyQuery)
 			if err != nil {
 				return err
 			}
