@@ -63,9 +63,13 @@ func nativeAuthoredSources(sources ProjectDefinitionSources, version int) (Proje
 			retainAuthoredPath(root, []string{"worker"}, "extra_network_domains", "allow_local_binding")
 			retainAuthoredPath(root, []string{"server"}, "kanban")
 			retainAuthoredPath(root, []string{"server", "kanban"}, "allowed_transitions")
-			for _, path := range []string{"deliverable.output_root", "deliverable.review_url", "agent.max_concurrent_agents", "agent.max_concurrent_agents_by_state", "agent.rate_window_pacing", "agent.shutdown", "agent.lessons.path", "agent.knowledge.sources", "agent.skills.path", "agent.budget.pricing_path", "budget.pricing_path"} {
+			for _, path := range []string{"deliverable.output_root", "deliverable.review_url", "agent.max_concurrent_agents", "agent.max_concurrent_agents_by_state", "agent.rate_window_pacing", "agent.shutdown"} {
 				removeAuthoredPath(root, strings.Split(path, "."))
 			}
+			for _, path := range []string{"agent.lessons.path", "agent.skills.path", "agent.budget.pricing_path", "budget.pricing_path"} {
+				sanitizeAuthoredRepoPath(root, strings.Split(path, "."))
+			}
+			sanitizeAuthoredKnowledgeSources(root)
 			empty = emptyAuthoredOverlay(root)
 			sortAuthoredMappings(&node)
 			raw, err = yaml.Marshal(&node)
@@ -220,6 +224,68 @@ func removeAuthoredPath(node *yaml.Node, path []string) {
 	if child.Kind == yaml.MappingNode && previous > 0 && len(child.Content) == 0 {
 		node.Content = append(node.Content[:index], node.Content[index+2:]...)
 	}
+}
+
+func sanitizeAuthoredRepoPath(root *yaml.Node, path []string) {
+	if root == nil || len(path) == 0 {
+		return
+	}
+	parent := root
+	for _, segment := range path[:len(path)-1] {
+		parent = mappingValue(parent, segment)
+		if parent == nil {
+			return
+		}
+	}
+	index := mappingKeyIndex(parent, path[len(path)-1])
+	if index < 0 {
+		return
+	}
+	val := parent.Content[index+1]
+	if val != nil && val.Kind == yaml.ScalarNode {
+		if cleaned, ok := sanitizeNativeRepoPath(val.Value); ok {
+			val.Value = cleaned
+			val.Tag = "!!str"
+			return
+		}
+	}
+	removeAuthoredPath(root, path)
+}
+
+func sanitizeAuthoredKnowledgeSources(root *yaml.Node) {
+	if root == nil {
+		return
+	}
+	sources := mappingValue(mappingValue(mappingValue(root, "agent"), "knowledge"), "sources")
+	if sources == nil {
+		return
+	}
+	if sources.Kind != yaml.SequenceNode {
+		removeAuthoredPath(root, []string{"agent", "knowledge", "sources"})
+		return
+	}
+	filtered := make([]*yaml.Node, 0, len(sources.Content))
+	for _, item := range sources.Content {
+		if item == nil || item.Kind != yaml.MappingNode {
+			continue
+		}
+		pathNode := mappingValue(item, "path")
+		if pathNode == nil || pathNode.Kind != yaml.ScalarNode {
+			continue
+		}
+		cleaned, ok := sanitizeNativeRepoPath(pathNode.Value)
+		if !ok {
+			continue
+		}
+		pathNode.Value = cleaned
+		pathNode.Tag = "!!str"
+		filtered = append(filtered, item)
+	}
+	if len(filtered) == 0 {
+		removeAuthoredPath(root, []string{"agent", "knowledge", "sources"})
+		return
+	}
+	sources.Content = filtered
 }
 
 func authoredSourceFiles(sources ProjectDefinitionSources) map[string]string {

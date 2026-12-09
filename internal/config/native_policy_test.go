@@ -161,3 +161,146 @@ func TestNativePolicyPriorityMaps(t *testing.T) {
 		})
 	}
 }
+
+func TestNativePolicyBindsApprovedInputsAndExcludesHostPaths(t *testing.T) {
+	t.Parallel()
+
+	pinnedRev := strings.Repeat("a", 40)
+	detentYAML := strings.Join([]string{
+		"schema: 1",
+		"tracker:",
+		"  kind: hub_native",
+		"  repository: example-org/example-project",
+		"  api_key: secret-token-value",
+		"agent:",
+		"  lessons:",
+		"    enabled: true",
+		"    path: ./docs/lessons.md",
+		"  knowledge:",
+		"    enabled: true",
+		"    sources:",
+		"      - name: Team Guide",
+		"        path: ./docs/knowledge.md",
+		"      - name: Host Absolute",
+		"        path: /host/only/secret.md",
+		"      - name: Home Relative",
+		"        path: ~/private/notes.md",
+		"      - name: Parent Escape",
+		"        path: ../outside/repo.md",
+		"  skills:",
+		"    enabled: true",
+		"    path: .detent/custom-skills",
+		"budget:",
+		"  pricing_path: ./config/pricing.yaml",
+	}, "\n") + "\n"
+
+	parsed, err := ParseProjectDefinition(ProjectDefinitionSources{
+		Workflow:     []byte("Run the approved workflow.\n"),
+		Config:       []byte(detentYAML),
+		HasConfig:    true,
+		WorkflowPath: pinnedRev + ":WORKFLOW.md",
+		ConfigPath:   pinnedRev + ":detent.yaml",
+	})
+	if err != nil {
+		t.Fatalf("ParseProjectDefinition() error = %v", err)
+	}
+	parsed.Definition.Revision = pinnedRev
+
+	descriptor, err := ResolvePolicy(parsed)
+	if err != nil {
+		t.Fatalf("ResolvePolicy() error = %v", err)
+	}
+	raw, err := json.Marshal(descriptor)
+	if err != nil {
+		t.Fatalf("json.Marshal(descriptor) error = %v", err)
+	}
+	published := string(raw)
+	for _, want := range []string{"docs/lessons.md", "docs/knowledge.md", ".detent/custom-skills", "config/pricing.yaml", pinnedRev} {
+		if !strings.Contains(published, want) {
+			t.Fatalf("published descriptor missing approved input %q: %s", want, published)
+		}
+	}
+	for _, forbidden := range []string{"/host/only/secret.md", "~/private/notes.md", "../outside/repo.md", "secret-token-value"} {
+		if strings.Contains(published, forbidden) {
+			t.Fatalf("published descriptor leaked forbidden host value %q: %s", forbidden, published)
+		}
+	}
+
+	resolvedPolicy, err := ResolveNativePolicy(descriptor)
+	if err != nil {
+		t.Fatalf("ResolveNativePolicy() error = %v", err)
+	}
+	sharedWorkflow, err := resolvedPolicy.Workflow()
+	if err != nil {
+		t.Fatalf("resolvedPolicy.Workflow() error = %v", err)
+	}
+	selection := ResolveCloudModelSelection(ModelSelection{}, ModelSelection{})
+	execution, err := NewExecutionConfiguration(sharedWorkflow, descriptor, selection)
+	if err != nil {
+		t.Fatalf("NewExecutionConfiguration() error = %v", err)
+	}
+
+	conflicting := Workflow{Config: Default()}
+	conflicting.Config.Agent.Lessons.Path = "/conflict/lessons.md"
+	conflicting.Config.Agent.Knowledge.Sources = []KnowledgeSource{{Name: "Conflict", Path: "/conflict/knowledge.md"}}
+	conflicting.Config.Agent.Knowledge.Configured = true
+	conflicting.Config.Agent.Skills.Path = "conflict/skills"
+	conflicting.Config.Budget.PricingPath = "/conflict/pricing.yaml"
+	conflicting.Config.Agent.Budget.PricingPath = "/conflict/agent-pricing.yaml"
+
+	for _, tc := range []struct {
+		name  string
+		local Workflow
+	}{
+		{"clean host", Workflow{Config: Default()}},
+		{"conflicting host", conflicting},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			applied, err := ApplyNativePolicy(tc.local, descriptor)
+			if err != nil {
+				t.Fatalf("ApplyNativePolicy() error = %v", err)
+			}
+			executed, err := ApplyExecutionConfiguration(tc.local, descriptor, execution)
+			if err != nil {
+				t.Fatalf("ApplyExecutionConfiguration() error = %v", err)
+			}
+			for label, got := range map[string]Workflow{"ApplyNativePolicy": applied, "ApplyExecutionConfiguration": executed} {
+				if got.Definition.Revision != pinnedRev {
+					t.Errorf("%s Revision = %q, want %q", label, got.Definition.Revision, pinnedRev)
+				}
+				if got.Config.Agent.Lessons.Path != "docs/lessons.md" {
+					t.Errorf("%s Lessons.Path = %q, want docs/lessons.md", label, got.Config.Agent.Lessons.Path)
+				}
+				wantSources := []KnowledgeSource{{Name: "Team Guide", Path: "docs/knowledge.md"}}
+				if !reflect.DeepEqual(got.Config.Agent.Knowledge.Sources, wantSources) {
+					t.Errorf("%s Knowledge.Sources = %#v, want %#v", label, got.Config.Agent.Knowledge.Sources, wantSources)
+				}
+				if got.Config.Agent.Skills.Path != ".detent/custom-skills" {
+					t.Errorf("%s Skills.Path = %q, want .detent/custom-skills", label, got.Config.Agent.Skills.Path)
+				}
+				if got.Config.Budget.PricingPath != "config/pricing.yaml" {
+					t.Errorf("%s Budget.PricingPath = %q, want config/pricing.yaml", label, got.Config.Budget.PricingPath)
+				}
+			}
+		})
+	}
+
+	// Host-only pricing path falls back to built-in default pricing and is excluded from published policy.
+	hostPricingCfg := Default()
+	hostPricingCfg.Tracker.Kind = TrackerHubNative
+	hostPricingCfg.Budget.PricingPath = "/host/only/pricing.yaml"
+	hostPricingDesc, err := ResolvePolicy(Workflow{Config: hostPricingCfg})
+	if err != nil {
+		t.Fatalf("ResolvePolicy(host pricing) error = %v", err)
+	}
+	if strings.Contains(string(hostPricingDesc.Configuration.Behavior), "/host/only/pricing.yaml") {
+		t.Fatal("host-only pricing path leaked into published behavior")
+	}
+	appliedDefault, err := ApplyNativePolicy(conflicting, hostPricingDesc)
+	if err != nil {
+		t.Fatalf("ApplyNativePolicy(host pricing) error = %v", err)
+	}
+	if appliedDefault.Config.Budget.PricingPath != Default().Budget.PricingPath {
+		t.Fatalf("PricingPath = %q, want built-in default %q", appliedDefault.Config.Budget.PricingPath, Default().Budget.PricingPath)
+	}
+}

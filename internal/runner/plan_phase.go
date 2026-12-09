@@ -6,6 +6,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/knowledge"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner/agentselect"
@@ -19,7 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
-func (r *Runner) runPlanPhase(ctx context.Context, req RunRequest, workflow config.Workflow, runtime agentRuntime, backend workspace.Backend, info workspace.Info, issue workspace.Issue, checker BudgetChecker, estimator DispatchEstimator) (string, string, RunResult, error) {
+func (r *Runner) runPlanPhase(ctx context.Context, req RunRequest, workflow config.Workflow, runtime agentRuntime, backend workspace.Backend, info workspace.Info, issue workspace.Issue, checker BudgetChecker, estimator DispatchEstimator, useResolvedKnowledge bool, resolvedKnowledge []knowledge.ResolvedSource) (string, string, RunResult, error) {
 	if !workflow.Config.Plan.Enabled {
 		return "", "", RunResult{}, errors.New("native plan state requires planning to be enabled")
 	}
@@ -35,7 +36,13 @@ func (r *Runner) runPlanPhase(ctx context.Context, req RunRequest, workflow conf
 		PublishedSource: req.publishedPhaseSource,
 		Description:     req.Issue.Description, HumanReview: review != gate.PlanReviewAutomated, AutomatedReview: review != gate.PlanReviewHuman, Now: r.now,
 		Prompt: func() (string, error) {
-			return buildRunPrompt(workflow, &req, RunModePlan, PromptOptions{PlanOnly: true, WorkspacePath: info.Path, Branch: info.Branch}, workspace.MergePrepareResult{})
+			return buildRunPrompt(workflow, &req, RunModePlan, PromptOptions{
+				PlanOnly:             true,
+				WorkspacePath:        info.Path,
+				Branch:               info.Branch,
+				UseResolvedKnowledge: useResolvedKnowledge,
+				ResolvedKnowledge:    resolvedKnowledge,
+			}, workspace.MergePrepareResult{})
 		},
 		OpenAgent: func() (func(context.Context, string) (string, error), error) {
 			var generate func(context.Context, string) (string, error)
@@ -119,11 +126,11 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 			if err := r.enforceSessionTokenCeiling(agentConfig, req.Issue, update); err != nil {
 				return err
 			}
-			return r.enforceSessionBudgetProjection(projection, totalCost, budgetModel, provider.Kind, update)
+			return r.enforceSessionBudgetProjection(ctx, projection, totalCost, budgetModel, provider.Kind, update)
 		})
 		totalTokens += turnTokens.TotalTokens
 		if projection != nil {
-			totalCost += r.usageCostUSD(budgetModel, turnTokens.InputTokens, turnTokens.CachedInputTokens, turnTokens.OutputTokens, provider.Kind)
+			totalCost += r.usageCostUSDForContext(ctx, budgetModel, turnTokens.InputTokens, turnTokens.CachedInputTokens, turnTokens.OutputTokens, provider.Kind)
 		}
 		return text, err
 	}

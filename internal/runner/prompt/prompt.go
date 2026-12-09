@@ -61,6 +61,8 @@ type PromptOptions struct {
 	PriorAttempt              PriorAttempt
 	RecoveryState             *workspace.RecoveryState
 	ReviewConversationRefusal string
+	UseResolvedKnowledge      bool
+	ResolvedKnowledge         []knowledge.ResolvedSource
 }
 
 type ValidatorPromptOptions struct {
@@ -109,7 +111,7 @@ func BuildPrompt(workflow config.Workflow, issue connector.Issue, opts PromptOpt
 		rendered = appendPlanOnlyBlock(rendered)
 	}
 
-	rendered, err = appendKnowledgeBlock(rendered, workflow.Config.Agent.Knowledge)
+	rendered, err = appendKnowledgeBlock(rendered, workflow.Config.Agent.Knowledge, opts)
 	if err != nil {
 		return "", err
 	}
@@ -190,7 +192,7 @@ func BuildRoutinePrompt(workflow config.Workflow, issue connector.Issue, routine
 	b.WriteString("\"issues\":[]}` when no actionable finding meets the criteria.")
 
 	prompt := prependWorkspaceIsolationBlock(b.String(), workflow.Config, opts.WorkspacePath, opts.Branch)
-	return appendKnowledgeBlock(prompt, workflow.Config.Agent.Knowledge)
+	return appendKnowledgeBlock(prompt, workflow.Config.Agent.Knowledge, opts)
 }
 
 func BuildAdmissionPrompt(issue connector.Issue, request AdmissionRequest, opts PromptOptions) (string, error) {
@@ -339,7 +341,7 @@ func BuildMergeFallbackPrompt(workflow config.Workflow, issue connector.Issue, o
 
 	prompt := prependWorkspaceIsolationBlock(b.String(), workflow.Config, opts.WorkspacePath, opts.Branch)
 	var err error
-	prompt, err = appendKnowledgeBlock(prompt, workflow.Config.Agent.Knowledge)
+	prompt, err = appendKnowledgeBlock(prompt, workflow.Config.Agent.Knowledge, opts)
 	if err != nil {
 		return "", err
 	}
@@ -920,8 +922,21 @@ func GitHubIssueNumber(identifier string) string {
 	return number
 }
 
-func appendKnowledgeBlock(prompt string, cfg config.Knowledge) (string, error) {
-	if !cfg.Enabled || len(cfg.Sources) == 0 {
+func appendKnowledgeBlock(prompt string, cfg config.Knowledge, opts PromptOptions) (string, error) {
+	if !cfg.Enabled {
+		return prompt, nil
+	}
+	if opts.UseResolvedKnowledge {
+		if len(opts.ResolvedKnowledge) == 0 {
+			return prompt, nil
+		}
+		block := knowledge.BuildBlockFromResolved(opts.ResolvedKnowledge, knowledge.Options{MaxBytes: cfg.MaxBytes})
+		if strings.TrimSpace(block) == "" {
+			return prompt, nil
+		}
+		return strings.TrimRight(prompt, " \t\r\n") + "\n\n" + block, nil
+	}
+	if len(cfg.Sources) == 0 {
 		return prompt, nil
 	}
 

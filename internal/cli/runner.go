@@ -528,9 +528,7 @@ func buildRunnerDependenciesWithIdentity(
 		return runnerpkg.Dependencies{}, err
 	}
 
-	pricing, err := budget.PricingForConfig(budget.Config{
-		PricingPath: cfg.Budget.PricingPath,
-	})
+	pricing, err := resolveStartupPricing(ctx, workflow, projectWorkdir)
 	if err != nil {
 		return runnerpkg.Dependencies{}, fmt.Errorf("load pricing: %w", err)
 	}
@@ -556,6 +554,30 @@ func buildRunnerDependenciesWithIdentity(
 		Logger:             logger,
 		ServiceConnection:  serviceConnection,
 	}, nil
+}
+
+func resolveStartupPricing(ctx context.Context, workflow workflowconfig.Workflow, projectWorkdir string) (budget.PricingTable, error) {
+	pricingPath := strings.TrimSpace(workflow.Config.Budget.PricingPath)
+	if pricingPath == "" || pricingPath == budget.DefaultPricingPath {
+		return budget.DefaultPricingTable(), nil
+	}
+	if workflow.Config.Tracker.Kind == workflowconfig.TrackerHubNative {
+		if _, ok := workflowconfig.SanitizeNativeRepoPath(pricingPath); ok {
+			if strings.TrimSpace(projectWorkdir) != "" {
+				resolved, err := runnerpkg.ResolveApprovedInputs(ctx, projectWorkdir, workflow)
+				if err == nil && resolved.Pricing != nil {
+					return resolved.Pricing, nil
+				}
+				if workflow.Config.Policy.ID == "" {
+					return nil, err
+				}
+			}
+			if workflow.Config.Policy.ID != "" {
+				return budget.DefaultPricingTable(), nil
+			}
+		}
+	}
+	return budget.PricingForConfig(budget.Config{PricingPath: pricingPath})
 }
 
 func buildBudgetDispatchGuards(

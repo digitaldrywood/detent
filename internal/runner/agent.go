@@ -1262,7 +1262,7 @@ func (r *Runner) runAgentTurn(
 			return err
 		}
 		observedModel := agentselect.EffectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model, sessionModel)
-		if err := r.enforceSessionBudgetProjection(budgetProjection, budgetCostOffsetUSD, observedModel, backendKind, update); err != nil {
+		if err := r.enforceSessionBudgetProjection(ctx, budgetProjection, budgetCostOffsetUSD, observedModel, backendKind, update); err != nil {
 			return err
 		}
 		return nil
@@ -1327,7 +1327,7 @@ func (r *Runner) runAgentTurn(
 	result.TurnStartRefused = !turnStarted && turnResult.TurnID == "" && failure != nil && failure.Provider == "codex" && failure.Operation == "turn/start" && failure.RPCCode != nil
 	result.ReportedCostMicros, result.CostSource = turnResult.ReportedCostMicros, turnResult.CostSource
 	usageCtx, usageCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
-	turnErr = errors.Join(turnErr, usageReport.report(usageCtx, runRequest.Execution, result, sessionModel, backendKind, r.usageCostUSD, true))
+	turnErr = errors.Join(turnErr, usageReport.report(usageCtx, runRequest.Execution, result, sessionModel, backendKind, r.usagePricerForContext(ctx), true))
 	usageCancel()
 	return agentTurnExecution{
 		turnResult:      turnResult,
@@ -1731,6 +1731,7 @@ type runnerRun struct {
 	initialArtifactEvidence workspaceArtifactEvidenceObservation
 	targetRefObserver       func(context.Context) *DeliverableTargetRefEvidence
 	promptOptions           PromptOptions
+	approvedInputs          ResolvedApprovedInputs
 
 	selection       agentselect.RouteSelection
 	backend         AgentBackend
@@ -1905,6 +1906,18 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		}
 		if err := run.finishNativeExecutionSetup(ctx); err != nil {
 			return RunResult{}, err
+		}
+	}
+	if run.workflow.Config.Tracker.Kind == config.TrackerHubNative {
+		resolved, err := ResolveApprovedInputs(ctx, run.info.Path, run.workflow)
+		if err != nil {
+			return RunResult{}, err
+		}
+		run.approvedInputs = resolved
+		run.promptOptions.UseResolvedKnowledge = true
+		run.promptOptions.ResolvedKnowledge = resolved.Knowledge
+		if resolved.Pricing != nil {
+			ctx = withRunPricing(ctx, resolved.Pricing)
 		}
 	}
 	if run.planPhase {
@@ -2641,7 +2654,7 @@ func (s *runnerRun) finishNativeExecutionSetup(ctx context.Context) error {
 }
 
 func (s *runnerRun) executePlanPhase(ctx context.Context) (RunResult, bool, error) {
-	plan, wait, admission, err := s.r.runPlanPhase(ctx, s.req, s.planWorkflow, s.agentRuntime, s.runWorkspace, s.info, s.workspaceIssue, s.budgetChecker, s.dispatchEstimator)
+	plan, wait, admission, err := s.r.runPlanPhase(ctx, s.req, s.planWorkflow, s.agentRuntime, s.runWorkspace, s.info, s.workspaceIssue, s.budgetChecker, s.dispatchEstimator, s.promptOptions.UseResolvedKnowledge, s.promptOptions.ResolvedKnowledge)
 	if admission.BudgetRefusal != nil {
 		s.afterRunPending = false
 		return admission, true, nil
@@ -3225,7 +3238,7 @@ func (s *runnerRun) handleRoundDeadline(ctx context.Context, sessionCtx context.
 		execution.result.Output = ""
 		prior := *execution
 		s.priorSource = &prior
-		s.sourceCostOffsetUSD = s.r.usageCostUSD(s.sessionModel, execution.result.Tokens.InputTokens, execution.result.Tokens.CachedInputTokens, execution.result.Tokens.OutputTokens, s.backendConfig.Kind)
+		s.sourceCostOffsetUSD = s.r.usageCostUSDForContext(ctx, s.sessionModel, execution.result.Tokens.InputTokens, execution.result.Tokens.CachedInputTokens, execution.result.Tokens.OutputTokens, s.backendConfig.Kind)
 		return false, true, RunResult{}, nil, false
 	}
 }
@@ -3273,7 +3286,7 @@ func (s *runnerRun) finalizeTurnExecution(ctx context.Context, cancelSession con
 	turnErr := execution.err
 	cleanupErr := execution.cleanupErr
 	result := execution.result
-	result.TokenUSD = s.r.usageCostUSD(agentselect.EffectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model, s.sessionModel), result.Tokens.InputTokens, result.Tokens.CachedInputTokens, result.Tokens.OutputTokens, s.backendConfig.Kind)
+	result.TokenUSD = s.r.usageCostUSDForContext(ctx, agentselect.EffectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model, s.sessionModel), result.Tokens.InputTokens, result.Tokens.CachedInputTokens, result.Tokens.OutputTokens, s.backendConfig.Kind)
 	result.TurnCount = execution.turnCount
 	result.TurnStarted = execution.turnStarted
 	result.TurnStartRefused = result.TurnStartRefused && !execution.turnStarted && turns == 0
@@ -4735,7 +4748,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	runResult.Compute = stopCompute()
 	runResult.ReportedCostMicros, runResult.CostSource = turnResult.ReportedCostMicros, turnResult.CostSource
 	usageCtx, usageCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
-	turnErr = errors.Join(turnErr, usageReport.report(usageCtx, req.usageExecution, runResult, sessionModel, backendConfig.Kind, r.usageCostUSD, true))
+	turnErr = errors.Join(turnErr, usageReport.report(usageCtx, req.usageExecution, runResult, sessionModel, backendConfig.Kind, r.usagePricerForContext(ctx), true))
 	usageCancel()
 	workerReapErr := r.reapSessionWorkerProcessWithWorkspace(
 		sessionCtx,
@@ -4906,7 +4919,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		if !sessionStarted {
 			return gate.ValidatorResult{}, errors.New("native validation session is unavailable")
 		}
-		finalization = r.sessionFinalization(sessionID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0)
+		finalization = r.sessionFinalization(ctx, sessionID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0)
 		return req.complete(ctx, validation, finalization)
 	}
 	return validation, nil
@@ -5501,7 +5514,7 @@ func (r *Runner) finishSession(
 	if result.FinalState == "" {
 		result.FinalState = FinalStateCompleted
 	}
-	finalization := r.sessionFinalization(sessionID, issue, startedAt, finishedAt, result, model, backendKind, turns, turnResult, resumedFromSessionID)
+	finalization := r.sessionFinalization(ctx, sessionID, issue, startedAt, finishedAt, result, model, backendKind, turns, turnResult, resumedFromSessionID)
 	usageModel, actualCostUSD := finalization.Usage.Model, finalization.Usage.CostUSD
 	projectedCostUSD, projectionOvershootUSD := finalization.Usage.ProjectedCostUSD, finalization.Usage.ProjectionOvershootUSD
 
@@ -5622,11 +5635,33 @@ func (r *Runner) recordAgentSessionPhase(
 }
 
 func (r *Runner) usageCostUSD(model string, inputTokens int64, cachedInputTokens int64, outputTokens int64, backendKind string) float64 {
+	return r.usageCostUSDWithPricing(r.pricing, model, inputTokens, cachedInputTokens, outputTokens, backendKind)
+}
+
+func (r *Runner) usageCostUSDForContext(ctx context.Context, model string, inputTokens int64, cachedInputTokens int64, outputTokens int64, backendKind string) float64 {
+	pricing := runPricingFromContext(ctx)
+	if pricing == nil {
+		pricing = r.pricing
+	}
+	return r.usageCostUSDWithPricing(pricing, model, inputTokens, cachedInputTokens, outputTokens, backendKind)
+}
+
+func (r *Runner) usagePricerForContext(ctx context.Context) usagePricer {
+	pricing := runPricingFromContext(ctx)
+	if pricing == nil {
+		return r.usageCostUSD
+	}
+	return func(model string, inputTokens, cachedInputTokens, outputTokens int64, backendKind string) float64 {
+		return r.usageCostUSDWithPricing(pricing, model, inputTokens, cachedInputTokens, outputTokens, backendKind)
+	}
+}
+
+func (r *Runner) usageCostUSDWithPricing(pricing budget.PricingTable, model string, inputTokens int64, cachedInputTokens int64, outputTokens int64, backendKind string) float64 {
 	model = strings.TrimSpace(model)
 	if model == "" {
 		r.logger.Debug("usage event model unavailable; using fallback pricing", "backend_kind", strings.TrimSpace(backendKind))
 	}
-	cost, ok := budget.UsageCostUSD(r.pricing, model, inputTokens, cachedInputTokens, outputTokens)
+	cost, ok := budget.UsageCostUSD(pricing, model, inputTokens, cachedInputTokens, outputTokens)
 	if !ok {
 		r.logger.Warn("usage event model pricing not found", "model", model, "backend_kind", strings.TrimSpace(backendKind))
 		return 0
@@ -5661,6 +5696,7 @@ func (r *Runner) enforceSessionTokenCeiling(cfg config.Agent, issue connector.Is
 }
 
 func (r *Runner) enforceSessionBudgetProjection(
+	ctx context.Context,
 	projection *dispatchBudgetProjection,
 	costOffsetUSD float64,
 	model string,
@@ -5670,7 +5706,8 @@ func (r *Runner) enforceSessionBudgetProjection(
 	if projection == nil || projection.EstimateSource != budget.EstimateSourceHistorical || projection.CostUSD <= 0 || update.Type != AgentUpdateTokenUsage {
 		return nil
 	}
-	observedCostUSD := costOffsetUSD + r.usageCostUSD(
+	observedCostUSD := costOffsetUSD + r.usageCostUSDForContext(
+		ctx,
 		model,
 		update.Tokens.InputTokens,
 		update.Tokens.CachedInputTokens,

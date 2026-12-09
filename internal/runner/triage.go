@@ -149,7 +149,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 			return err
 		}
 		observedModel := agentselect.EffectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model, model)
-		return r.enforceSessionBudgetProjection(budgetProjection, 0, observedModel, backendConfig.Kind, update)
+		return r.enforceSessionBudgetProjection(ctx, budgetProjection, 0, observedModel, backendConfig.Kind, update)
 	}, r.turnLimit)
 	if cause := context.Cause(sessionCtx); durationLimitError(cause) {
 		turnErr = errors.Join(firstCancellationCause(turnErr, cause, "runner.session"), cause)
