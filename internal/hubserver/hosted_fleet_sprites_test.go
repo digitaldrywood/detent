@@ -8,6 +8,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 )
 
 func TestHostedFleetSprites(t *testing.T) {
@@ -192,6 +193,77 @@ func TestHostedFleetSpriteOrganizationSelection(t *testing.T) {
 				return
 			}
 			t.Fatalf("runner %s missing from fleet snapshot", runners[0].binding.RunnerID)
+		})
+	}
+}
+
+func TestHostedFleetSpriteMissingExecutablePreservesGrantFilter(t *testing.T) {
+	t.Parallel()
+	f, scope, runners := newSpriteWakeFixture(t, nil, false, 0, "customer-host")
+	r := runners[0]
+	spriteFixtureExec(t, f, "UPDATE machines SET sprite_name=$1 WHERE organization_id=$2 AND id=$3", "customer-host", scope.Organization, r.binding.MachineID)
+
+	projectID := string(scope.Project)
+	response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(r.binding.MachineID)+"/heartbeat", r.redemption.Credential, map[string]any{
+		"display_name":      "customer-host",
+		"capacity":          1,
+		"version":           "test",
+		"os":                "linux",
+		"architecture":      "amd64",
+		"protocol_major":    2,
+		"backend_isolation": r.redemption.BackendIsolation,
+		"local_checks": &runnerauth.LocalChecks{
+			Checkout:      "passed",
+			Configuration: "passed",
+			Doctor:        "passed",
+			Provider:      "failed",
+			ProviderKinds: []string{"claude_code"},
+			BackendSignIn: []runnerauth.BackendSignIn{{ID: "design", Kind: "claude_code", Status: runnerauth.BackendSignInFailed}},
+		},
+		"problems": []runnerauth.Problem{{
+			Code:       "backend_missing",
+			ProjectID:  projectID,
+			Subject:    projectID + "/design",
+			Check:      "claude --version",
+			Message:    "A configured agent backend is unavailable.",
+			FixHint:    "Install the configured backend and verify its command can run on the runner.",
+			FixCommand: "npm install -g @anthropic-ai/claude-code",
+		}},
+	})
+	requireNativeStatus(t, response, http.StatusOK)
+
+	for _, tc := range []struct {
+		name        string
+		projects    []appBootstrapProject
+		wantInstall bool
+	}{
+		{name: "granted project sees install action and no login action", projects: []appBootstrapProject{{ID: projectID}}, wantInstall: true},
+		{name: "ungranted caller hides project install action", projects: nil, wantInstall: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fleet, _, err := f.service.readHostedFleetSnapshotTenant(t.Context(), scope.Credential, tc.projects, "", f.service.config.Clock())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, candidate := range fleet.Runners {
+				if candidate.ID != r.binding.RunnerID {
+					continue
+				}
+				var hasInstall, hasLogin bool
+				for _, problem := range candidate.Problems {
+					if problem.ProjectID == projectID && problem.FixCommand == "npm install -g @anthropic-ai/claude-code" {
+						hasInstall = true
+					}
+					if problem.FixCommand == "claude auth login" {
+						hasLogin = true
+					}
+				}
+				if hasInstall != tc.wantInstall || hasLogin {
+					t.Fatalf("problems = %+v, want install=%t login=false", candidate.Problems, tc.wantInstall)
+				}
+				return
+			}
+			t.Fatalf("runner %s missing from fleet snapshot", r.binding.RunnerID)
 		})
 	}
 }

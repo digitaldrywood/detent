@@ -298,7 +298,7 @@ func TestRunnerCloudProjects(t *testing.T) {
 								}
 								if providerCommand != "" {
 									report, problems := probeRunnerIsolation(t.Context(), applied)
-									if !slices.Contains(report["orders/codex"], isolation.NativeTrusted) || len(problems) != 0 {
+									if !slices.Contains(report["prj_orders/codex"], isolation.NativeTrusted) || len(problems) != 0 {
 										t.Fatalf("configured provider disappeared after preparation: report=%v problems=%+v", report, problems)
 									}
 								}
