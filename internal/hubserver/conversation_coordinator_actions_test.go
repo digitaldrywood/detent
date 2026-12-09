@@ -2053,6 +2053,13 @@ func (a *scaleUpCompleteFailArchive) PublishContent(ctx context.Context, organiz
 	return a.conversationContentFixture.PublishContent(ctx, organization, content)
 }
 
+func (a *scaleUpCompleteFailArchive) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
+	if len(a.failSubstring) > 0 && bytes.Contains(content, a.failSubstring) && a.failedOnce.CompareAndSwap(false, true) {
+		return errors.New("injected publication interruption")
+	}
+	return a.conversationContentFixture.PublishContentReference(ctx, organization, ref, content)
+}
+
 type scaleUpCompleteFailRepository struct {
 	*postgres.Repository
 	failCompleteOnce   atomic.Bool

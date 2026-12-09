@@ -34,6 +34,7 @@ type ConversationPublicationPlan struct {
 	questionIDs      []string
 	questionCursor   int
 	Now              time.Time
+	Workload         corestore.Workload
 	revisions        map[string]int64
 	Messages         map[string]ConversationMessageRecord
 	stageID          string
@@ -44,6 +45,13 @@ type ConversationPublicationPlan struct {
 type stagedArchiveOwner struct {
 	owner artifactstore.ArchiveOwner
 	ref   attachment.ArchiveReference
+}
+
+func (p *ConversationPublicationPlan) workload() corestore.Workload {
+	if p != nil && p.Workload != 0 {
+		return p.Workload
+	}
+	return corestore.Serving
 }
 
 func (p *ConversationPublicationPlan) Event(ctx context.Context, body any) error {
@@ -106,7 +114,11 @@ func (p *ConversationPublicationPlan) stagePreparedObject(ctx context.Context, e
 	}
 	at := p.Now
 	if at.IsZero() {
-		at = p.Service.Server.config().Now().UTC().Truncate(time.Microsecond)
+		nowFn := p.Service.Server.config().Now
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		at = nowFn().UTC().Truncate(time.Microsecond)
 	}
 	if p.stageID == "" {
 		p.stageID = hubapi.NewID("pub")
@@ -117,7 +129,7 @@ func (p *ConversationPublicationPlan) stagePreparedObject(ctx context.Context, e
 	}
 	archive := expected
 	var stage artifactstore.ArchiveOwner
-	if err := repo.WriteTenant(ctx, p.Record.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+	if err := repo.WriteTenant(ctx, p.Record.OrganizationID, p.workload(), func(w tenantstore.Writer) error {
 		archive = expected
 		if err := w.LockArchiveAccounting(ctx); err != nil {
 			return err
@@ -224,7 +236,7 @@ func (p *ConversationPublicationPlan) ReleaseStaged(ctx context.Context) {
 	now := nowFn().UTC().Truncate(time.Microsecond)
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
 	defer cancel()
-	if err := repo.WriteTenant(cleanupCtx, stages[0].owner.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+	if err := repo.WriteTenant(cleanupCtx, stages[0].owner.OrganizationID, p.workload(), func(w tenantstore.Writer) error {
 		maintenance, hasMaintenance := w.(conversationstore.AttachmentMaintenanceWriter)
 		for _, stage := range stages {
 			if hasMaintenance {
@@ -258,7 +270,7 @@ func (p *ConversationPublicationPlan) releaseStagedOwner(ctx context.Context, st
 	now := nowFn().UTC().Truncate(time.Microsecond)
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
 	defer cancel()
-	if err := repo.WriteTenant(cleanupCtx, stage.owner.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+	if err := repo.WriteTenant(cleanupCtx, stage.owner.OrganizationID, p.workload(), func(w tenantstore.Writer) error {
 		if maintenance, ok := w.(conversationstore.AttachmentMaintenanceWriter); ok {
 			return maintenance.ReleaseConversationStagingOwner(cleanupCtx, stage.owner, stage.ref, now)
 		}
