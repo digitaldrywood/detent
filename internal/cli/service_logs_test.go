@@ -1936,7 +1936,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 	}
 
 	t.Run("identity-bound", func(t *testing.T) {
-		for _, scenario := range []string{"symlinked log directory", "symlinked active log", "hard-linked active log"} {
+		for _, scenario := range []string{"symlinked log directory", "symlinked active log", "hard-linked active log", "replaced log directory"} {
 			t.Run(scenario, func(t *testing.T) {
 				root := t.TempDir()
 				installA := filepath.Join(root, "install-a")
@@ -1959,9 +1959,15 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				}
 
 				outB, errB := service.LogPaths(service.Config{ConfigPath: configB})
-				outStreamB := openServiceLogFixture(t, outB)
+				outStreamB, err := service.OpenRegularServiceLog(outB)
+				if err != nil {
+					t.Fatal(err)
+				}
 				defer outStreamB.Close()
-				errStreamB := openServiceLogFixture(t, errB)
+				errStreamB, err := service.OpenRegularServiceLog(errB)
+				if err != nil {
+					t.Fatal(err)
+				}
 				defer errStreamB.Close()
 				wantOutB := strings.Repeat("b", 64) + "INSTALL-B-OUT"
 				wantErrB := strings.Repeat("e", 64) + "INSTALL-B-ERR"
@@ -1984,12 +1990,56 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 
 				outA, errA := service.LogPaths(service.Config{ConfigPath: configA})
 				var streamOutA, streamErrA *os.File
-				if scenario == "symlinked log directory" {
+				var infoOutB, infoErrB os.FileInfo
+				switch scenario {
+				case "symlinked log directory":
 					if err := os.Symlink(filepath.Dir(errB), filepath.Join(installA, "logs")); err != nil {
 						t.Fatal(err)
 					}
 					streamOutA, streamErrA = outStreamB, errStreamB
-				} else {
+				case "replaced log directory":
+					// Initialize installation A's own log directory first, then stop A and replace
+					// its entire log directory with installation B's real log directory (valid markers + backups).
+					initOutA, err := service.OpenRegularServiceLog(outA)
+					if err != nil {
+						t.Fatal(err)
+					}
+					initErrA, err := service.OpenRegularServiceLog(errA)
+					if err != nil {
+						_ = initOutA.Close()
+						t.Fatal(err)
+					}
+					if err := errors.Join(initOutA.Close(), initErrA.Close()); err != nil {
+						t.Fatal(err)
+					}
+					infoOutB, err = outStreamB.Stat()
+					if err != nil {
+						t.Fatal(err)
+					}
+					infoErrB, err = errStreamB.Stat()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := errors.Join(outStreamB.Close(), errStreamB.Close()); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.RemoveAll(filepath.Dir(errA)); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Rename(filepath.Dir(errB), filepath.Dir(errA)); err != nil {
+						t.Fatal(err)
+					}
+					streamOutA, err = os.OpenFile(outA, os.O_WRONLY|os.O_APPEND, 0o600)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer streamOutA.Close()
+					streamErrA, err = os.OpenFile(errA, os.O_WRONLY|os.O_APPEND, 0o600)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer streamErrA.Close()
+				default:
 					if err := os.MkdirAll(filepath.Dir(errA), 0o700); err != nil {
 						t.Fatal(err)
 					}
@@ -2021,6 +2071,10 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 					defer streamErrA.Close()
 				}
 
+				if stdout, stderr, err := openScheduledTaskLogs(configA); err == nil {
+					_ = errors.Join(stdout.Close(), stderr.Close())
+					t.Fatalf("openScheduledTaskLogs() succeeded for %s, want error", scenario)
+				}
 				scheduledCmd := NewRootCommand(t.Context(), func(opts *options) {
 					opts.lookupEnv = func(key string) string {
 						switch key {
@@ -2089,14 +2143,41 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 					}
 				}
 
-				assertServiceLogText(t, outB, wantOutB)
-				assertServiceLogText(t, errB, wantErrB)
-				if scenario == "symlinked active log" {
-					assertServiceLogSymlink(t, outA, outB)
-					assertServiceLogSymlink(t, errA, errB)
-				}
-				for path, want := range backupsB {
-					assertServiceLogText(t, path, want)
+				if scenario == "replaced log directory" {
+					assertServiceLogText(t, outA, wantOutB)
+					assertServiceLogText(t, errA, wantErrB)
+					gotOutInfo, err := os.Lstat(outA)
+					if err != nil || !os.SameFile(infoOutB, gotOutInfo) {
+						t.Fatalf("replaced-dir stdout identity changed: err=%v", err)
+					}
+					gotErrInfo, err := os.Lstat(errA)
+					if err != nil || !os.SameFile(infoErrB, gotErrInfo) {
+						t.Fatalf("replaced-dir stderr identity changed: err=%v", err)
+					}
+					for _, check := range []struct {
+						index int
+						want  string
+					}{
+						{index: 1, want: "b-backup-1"},
+						{index: 2, want: "b-backup-2"},
+						{index: 4, want: "b-backup-4"},
+					} {
+						assertServiceLogText(t, rotatedLogPath(errA, check.index), check.want)
+					}
+					if _, err := streamErrA.WriteString("-still-writable"); err != nil {
+						t.Fatal(err)
+					}
+					assertServiceLogText(t, errA, wantErrB+"-still-writable")
+				} else {
+					assertServiceLogText(t, outB, wantOutB)
+					assertServiceLogText(t, errB, wantErrB)
+					if scenario == "symlinked active log" {
+						assertServiceLogSymlink(t, outA, outB)
+						assertServiceLogSymlink(t, errA, errB)
+					}
+					for path, want := range backupsB {
+						assertServiceLogText(t, path, want)
+					}
 				}
 			})
 		}
@@ -2164,9 +2245,15 @@ func TestServiceLogRetentionRejectsSymlinkedLogDirectory(t *testing.T) {
 				configA := filepath.Join(installA, "global.yaml")
 				configB := filepath.Join(installB, "global.yaml")
 				outB, errB := service.LogPaths(service.Config{ConfigPath: configB})
-				outStreamB := openServiceLogFixture(t, outB)
+				outStreamB, err := service.OpenRegularServiceLog(outB)
+				if err != nil {
+					t.Fatal(err)
+				}
 				defer outStreamB.Close()
-				errStreamB := openServiceLogFixture(t, errB)
+				errStreamB, err := service.OpenRegularServiceLog(errB)
+				if err != nil {
+					t.Fatal(err)
+				}
 				defer errStreamB.Close()
 
 				wantOutB := strings.Repeat("b", 64) + "INSTALL-B-STDOUT"
