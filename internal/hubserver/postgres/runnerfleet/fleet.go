@@ -329,18 +329,16 @@ func runnerRoutingRecords(ctx context.Context, tx pgcore.Transaction, project tr
 	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.DB.Query(ctx, `WITH effective_reports AS (
+	rows, err := tx.DB.Query(ctx, `WITH selected AS (
 SELECT p.organization_id,p.runner_id,p.backend,p.provider,
     COALESCE(NULLIF(d.account_alias,''),p.account_alias) AS account_alias,
-    COALESCE(NULLIF(d.shared_account_alias,''),p.shared_account_alias) AS shared_account_alias,
-    COALESCE(NULLIF(d.max_concurrent,0),p.max_concurrent) AS max_concurrent,
-    p.availability,p.observed_at,p.reset_at
+    COALESCE(NULLIF(d.shared_account_alias,''),p.shared_account_alias) AS shared_account_alias
 FROM runner_provider_reports p
 LEFT JOIN provider_capacity_declarations d ON d.organization_id=p.organization_id AND d.backend=p.backend AND d.provider=p.provider
-WHERE p.organization_id=$1
+WHERE p.organization_id=$1 AND p.runner_id=ANY($2)
 )
 SELECT selected.runner_id,selected.backend,account.*,usage.*
-FROM effective_reports selected
+FROM selected
 CROSS JOIN LATERAL (SELECT
     COALESCE(bool_or(p.runner_id=selected.runner_id AND p.backend=selected.backend AND p.account_alias=selected.account_alias),false),
     COALESCE(min(NULLIF(p.max_concurrent,0)),0)::integer,
@@ -350,27 +348,31 @@ CROSS JOIN LATERAL (SELECT
         WHEN bool_or(CASE WHEN p.observed_at>$3 OR p.observed_at+interval '2 minutes'<=$3 OR p.reset_at<=$3 THEN 'unknown' ELSE p.availability END='unknown') THEN 'unknown'
         ELSE 'available'
     END, count(*)
-FROM (SELECT p.* FROM effective_reports p
+FROM (SELECT p.runner_id,p.backend,p.availability,p.observed_at,p.reset_at,
+    COALESCE(NULLIF(d.account_alias,''),p.account_alias) AS account_alias,
+    COALESCE(NULLIF(d.max_concurrent,0),p.max_concurrent) AS max_concurrent
+FROM runner_provider_reports p
 JOIN runner_identities r ON r.organization_id=p.organization_id AND r.runner_id=p.runner_id AND r.removed_at IS NULL AND r.expires_at>$3
 JOIN api_tokens t ON t.organization_id=r.organization_id AND t.id=r.token_id AND t.scope='worker' AND t.key_kind='service' AND t.revoked_at IS NULL AND t.created_at<=$3 AND (t.expires_at IS NULL OR t.expires_at>$3)
+LEFT JOIN provider_capacity_declarations d ON d.organization_id=p.organization_id AND d.backend=p.backend AND d.provider=p.provider
 WHERE p.organization_id=$1 AND p.provider=selected.provider
-AND ((selected.shared_account_alias<>'' AND p.shared_account_alias=selected.shared_account_alias) OR (selected.shared_account_alias='' AND p.runner_id=selected.runner_id AND p.account_alias=selected.account_alias)) LIMIT 10001) p) account
+AND ((selected.shared_account_alias<>'' AND COALESCE(NULLIF(d.shared_account_alias,''),p.shared_account_alias)=selected.shared_account_alias) OR (selected.shared_account_alias='' AND p.runner_id=selected.runner_id AND COALESCE(NULLIF(d.account_alias,''),p.account_alias)=selected.account_alias)) LIMIT 10001) p) account
 CROSS JOIN LATERAL (SELECT count(DISTINCT CASE
 WHEN p.requirement_backend='git' AND p.requirement_role='merge' AND p.session_id ~ '^landing/[^/]+/[^/]+$'
 THEN p.machine_id||'/'||p.project_id||'/'||split_part(p.session_id,'/',2)||'/'||p.runner_id ELSE p.lease_id END),
 coalesce(min(nullif(p.max_concurrent,0)) FILTER(WHERE NOT EXISTS(
-SELECT 1 FROM effective_reports fresh
+SELECT 1 FROM runner_provider_reports fresh
 JOIN runner_identities fr ON fr.organization_id=fresh.organization_id AND fr.runner_id=fresh.runner_id AND fr.removed_at IS NULL AND fr.expires_at>$3
 JOIN api_tokens ft ON ft.organization_id=fr.organization_id AND ft.id=fr.token_id AND ft.scope='worker' AND ft.key_kind='service' AND ft.revoked_at IS NULL AND ft.created_at<=$3 AND (ft.expires_at IS NULL OR ft.expires_at>$3)
+LEFT JOIN provider_capacity_declarations fd ON fd.organization_id=fresh.organization_id AND fd.backend=fresh.backend AND fd.provider=fresh.provider
 WHERE fresh.organization_id=p.organization_id AND fresh.runner_id=p.runner_id AND fresh.provider=p.provider AND fresh.backend=p.backend
-AND fresh.account_alias=p.account_alias AND fresh.shared_account_alias=p.shared_account_alias
+AND COALESCE(NULLIF(fd.account_alias,''),fresh.account_alias)=p.account_alias AND COALESCE(NULLIF(fd.shared_account_alias,''),fresh.shared_account_alias)=p.shared_account_alias
 AND fresh.observed_at<=$3 AND fresh.observed_at+interval '2 minutes'>$3)),0), count(*)
 FROM (SELECT p.*,l.session_id,l.machine_id,i.project_id,a.runner_id FROM provider_reservations p JOIN leases l ON l.organization_id=p.organization_id AND l.lease_id=p.lease_id
 JOIN issues i ON i.organization_id=l.organization_id AND i.id=l.issue_id
 JOIN runner_lease_assignments a ON a.organization_id=l.organization_id AND a.lease_id=l.lease_id
 WHERE p.organization_id=$1 AND p.provider=selected.provider AND l.released_at IS NULL AND l.expires_at>$3
-AND ((selected.shared_account_alias<>'' AND p.shared_account_alias=selected.shared_account_alias) OR (selected.shared_account_alias='' AND p.shared_account_alias='' AND a.runner_id=selected.runner_id AND p.account_alias=selected.account_alias)) LIMIT 10001) p) usage
-WHERE selected.organization_id=$1 AND selected.runner_id=ANY($2)`, tx.Organization, ids, now)
+AND ((selected.shared_account_alias<>'' AND p.shared_account_alias=selected.shared_account_alias) OR (selected.shared_account_alias='' AND p.shared_account_alias='' AND a.runner_id=selected.runner_id AND p.account_alias=selected.account_alias)) LIMIT 10001) p) usage`, tx.Organization, ids, now)
 	if err != nil {
 		return nil, pgcore.MapError(ctx, err)
 	}

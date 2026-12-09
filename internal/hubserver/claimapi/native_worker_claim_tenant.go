@@ -1445,11 +1445,9 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 		return providercapacity.Reservation{}, err
 	}
 	var selected *providercapacity.Report
-	var rawSelected *providercapacity.Report
 	for index := range reports {
 		if reports[index].Supports(requirement) {
 			selected = &reports[index]
-			rawSelected = &rawReports[index]
 			break
 		}
 	}
@@ -1460,20 +1458,8 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 	if err != nil {
 		return providercapacity.Reservation{}, err
 	}
-	declarationAdjusted := rawSelected.AccountAlias != selected.AccountAlias || rawSelected.SharedAccountAlias != selected.SharedAccountAlias
 	if !capacity.SelectedReport {
-		if !declarationAdjusted {
-			return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner no longer advertises the selected backend")
-		}
-		currentReports, err := w.RunnerProviderReports(ctx, runnerID)
-		if err != nil {
-			return providercapacity.Reservation{}, err
-		}
-		if !slices.ContainsFunc(currentReports, func(r providercapacity.Report) bool {
-			return r.Supports(requirement) && r.Provider == selected.Provider
-		}) {
-			return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner no longer advertises the selected backend")
-		}
+		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner no longer advertises the selected backend")
 	}
 	used, err := w.ProviderReservationUsage(ctx, *selected, runnerID, "", now)
 	if err != nil {
