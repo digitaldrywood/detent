@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,7 +32,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
@@ -1767,5 +1770,132 @@ func storeClaimPreviewRevision(t *testing.T, f nativeFixture, issue tracker.Nati
 		return err
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type providerLockHookRepository struct {
+	*postgres.Repository
+	beforeLock func(runnerstore.ProviderAccountKey) error
+}
+
+func (r *providerLockHookRepository) WriteRunnerCommand(ctx context.Context, organization tracker.OrganizationID, credentialID, runnerID string, write func(context.Context, tenantstore.Writer) error) error {
+	return r.Repository.WriteRunnerCommand(ctx, organization, credentialID, runnerID, func(ctx context.Context, w tenantstore.Writer) error {
+		return write(ctx, &providerLockHookWriter{
+			Writer:                    w,
+			ProviderDeclarationWriter: w.(runnerstore.ProviderDeclarationWriter),
+			CheckpointAttemptReader:   w.(leasestore.CheckpointAttemptReader),
+			SpriteReader:              w.(postgres.SpriteReader),
+			beforeLock:                r.beforeLock,
+		})
+	})
+}
+
+type providerLockHookWriter struct {
+	tenantstore.Writer
+	runnerstore.ProviderDeclarationWriter
+	leasestore.CheckpointAttemptReader
+	postgres.SpriteReader
+	beforeLock func(runnerstore.ProviderAccountKey) error
+}
+
+func (w *providerLockHookWriter) LockRunnerProviderAccount(ctx context.Context, key runnerstore.ProviderAccountKey, now time.Time) (runnerstore.ProviderAccountCapacity, error) {
+	if w.beforeLock != nil {
+		if err := w.beforeLock(key); err != nil {
+			return runnerstore.ProviderAccountCapacity{}, err
+		}
+	}
+	return w.Writer.LockRunnerProviderAccount(ctx, key, now)
+}
+
+func TestNativeClaimEmptyToSharedProviderTransitionRefusesStaleClaim(t *testing.T) {
+	t.Parallel()
+	f := newNativeFixture(t, nil, "", "Empty to shared transition")
+	service := f.service
+	now := service.config.Clock()
+
+	enroll := func(name string, report providercapacity.Report) runnerFixture {
+		t.Helper()
+		r := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+		r.redemption.Hostname = name
+		r.redemption.Capacity = 2
+		r.enroll(t)
+		publishCapacity(t, f, r, report)
+		return r
+	}
+
+	runnerA := enroll("runner-a", providercapacity.Report{
+		Provider: "openai", Backend: "codex", AccountAlias: "acct-a", SharedAccountAlias: "shared-pool",
+		MaxConcurrent: 1, Availability: "available", ObservedAt: now, Models: []string{"test-model", "provider_default"},
+	})
+	runnerB := enroll("runner-b", providercapacity.Report{
+		Provider: "openai", Backend: "codex", AccountAlias: "acct-b", SharedAccountAlias: "",
+		MaxConcurrent: 1, Availability: "available", ObservedAt: now, Models: []string{"test-model", "provider_default"},
+	})
+
+	issue1 := f.create(t, "alpha-1")
+	issue2 := f.create(t, "alpha-2")
+
+	claimA := performHubAPIRequest(t, service, http.MethodPost, f.base+"/claims", runnerA.redemption.Credential, providerClaim(runnerA, issue1, "alpha-1"))
+	requireNativeStatus(t, claimA, http.StatusOK)
+
+	declPath := "/api/v2/organizations/" + string(f.project.OrganizationID) + "/provider-capacity"
+	originalRepo := service.config.TenantRepository.(*postgres.Repository)
+	var transitioned atomic.Bool
+	service.config.TenantRepository = &providerLockHookRepository{
+		Repository: originalRepo,
+		beforeLock: func(key runnerstore.ProviderAccountKey) error {
+			if key.RunnerID != runnerB.binding.RunnerID || key.SharedAccountAlias != "" {
+				return nil
+			}
+			if !transitioned.CompareAndSwap(false, true) {
+				return nil
+			}
+			resp := performHubAPIRequest(t, service, http.MethodPut, declPath, testHubAdminToken, runnerfleet.ProviderCapacityDeclarationSet{
+				Declarations: []providercapacity.Declaration{{
+					Provider:           "openai",
+					Backend:            "codex",
+					SharedAccountAlias: "shared-pool",
+					MaxConcurrent:      1,
+				}},
+			})
+			if resp.Code != http.StatusOK {
+				return fmt.Errorf("PUT provider-capacity status = %d body = %s", resp.Code, resp.Body.String())
+			}
+			return nil
+		},
+	}
+	t.Cleanup(func() { service.config.TenantRepository = originalRepo })
+
+	staleResp := performHubAPIRequest(t, service, http.MethodPost, f.base+"/claims", runnerB.redemption.Credential, providerClaim(runnerB, issue2, "alpha-2"))
+	service.config.TenantRepository = originalRepo
+
+	if !transitioned.Load() {
+		t.Fatalf("expected empty-to-shared declaration transition hook to fire before account lock (status=%d body=%s)", staleResp.Code, staleResp.Body.String())
+	}
+	requireNativeStatus(t, staleResp, http.StatusConflict)
+	var staleErr hubapi.NativeError
+	decodeHubResponse(t, staleResp, &staleErr)
+	if staleErr.Code != "provider_incompatible" {
+		t.Fatalf("stale empty-to-shared claim error = %+v, want provider_incompatible", staleErr)
+	}
+
+	var hasLease bool
+	if err := originalRepo.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		hasLease, err = r.RunnerHasActiveLease(t.Context(), runnerB.binding.RunnerID, now)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if hasLease {
+		t.Fatal("runnerB received an active lease despite empty-to-shared transition into a full pool")
+	}
+
+	retryResp := performHubAPIRequest(t, service, http.MethodPost, f.base+"/claims", runnerB.redemption.Credential, providerClaim(runnerB, issue2, "alpha-2"))
+	requireNativeStatus(t, retryResp, http.StatusConflict)
+	var retryErr hubapi.NativeError
+	decodeHubResponse(t, retryResp, &retryErr)
+	if retryErr.Code != "provider_capacity" {
+		t.Fatalf("post-transition claim error = %+v, want provider_capacity", retryErr)
 	}
 }

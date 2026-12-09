@@ -1436,7 +1436,11 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 	if checks.BackendSignedOut(requirement.Backend) {
 		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner reported that the selected backend is not signed in")
 	}
-	reports, err := w.RunnerProviderReports(ctx, runnerID)
+	rawReports, err := w.RunnerProviderReports(ctx, runnerID)
+	if err != nil {
+		return providercapacity.Reservation{}, err
+	}
+	reports, err := runnerfleet.ApplyTenantProviderDeclarations(ctx, w, rawReports)
 	if err != nil {
 		return providercapacity.Reservation{}, err
 	}
@@ -1461,7 +1465,8 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 	if err != nil {
 		return providercapacity.Reservation{}, err
 	}
-	if capacity.MaxConcurrent > 0 && used >= capacity.MaxConcurrent {
+	maxConcurrent := runnerfleet.ProviderConcurrencyLimit(selected.MaxConcurrent, capacity.MaxConcurrent)
+	if maxConcurrent > 0 && used >= maxConcurrent {
 		return providercapacity.Reservation{}, ProviderWait("provider_capacity", "Shared provider concurrency is fully reserved")
 	}
 	return providercapacity.Reservation{Requirement: requirement, Report: *selected, Reason: "Current provider account capacity is available"}, nil

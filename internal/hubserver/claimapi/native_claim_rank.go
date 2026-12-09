@@ -18,6 +18,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/policy"
@@ -116,6 +117,10 @@ func (d Deps) nativeClaimOutranked(ctx context.Context, scope hubscope.NativeSco
 		}
 		preferred := ranking.Preferred
 		reports, err = r.RunnerProviderReports(ctx, identity.RunnerID)
+		if err != nil {
+			return err
+		}
+		reports, err = runnerfleet.ApplyTenantProviderDeclarations(ctx, r, reports)
 		if err != nil {
 			return err
 		}

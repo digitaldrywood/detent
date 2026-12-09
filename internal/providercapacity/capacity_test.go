@@ -2,9 +2,11 @@ package providercapacity
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -223,8 +225,8 @@ func TestLoadReports(t *testing.T) {
 			}
 		})
 	}
-	if _, err := Load(filepath.Join(t.TempDir(), "missing")); err == nil {
-		t.Fatal("missing file accepted")
+	if _, err := Load(filepath.Join(t.TempDir(), "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing file err = %v, want os.ErrNotExist", err)
 	}
 }
 
@@ -317,5 +319,53 @@ func TestReportBilling(t *testing.T) {
 				t.Fatalf("billing = %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+func TestDeclarationValidationAndApply(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name  string
+		decls []Declaration
+		valid bool
+	}{
+		{"empty", nil, true},
+		{"valid declaration", []Declaration{{Provider: "openai", Backend: "codex", AccountAlias: "team-a", SharedAccountAlias: "shared-a", MaxConcurrent: 2}}, true},
+		{"optional aliases and zero limit", []Declaration{{Provider: "openai", Backend: "codex"}}, true},
+		{"invalid provider", []Declaration{{Provider: "bad provider", Backend: "codex"}}, false},
+		{"invalid backend", []Declaration{{Provider: "openai", Backend: ""}}, false},
+		{"invalid account alias", []Declaration{{Provider: "openai", Backend: "codex", AccountAlias: "user@example.com"}}, false},
+		{"invalid shared alias", []Declaration{{Provider: "openai", Backend: "codex", SharedAccountAlias: strings.Repeat("a", 65)}}, false},
+		{"negative limit", []Declaration{{Provider: "openai", Backend: "codex", MaxConcurrent: -1}}, false},
+		{"oversized limit", []Declaration{{Provider: "openai", Backend: "codex", MaxConcurrent: 10001}}, false},
+		{"duplicate backend", []Declaration{{Provider: "openai", Backend: "codex"}, {Provider: "openai", Backend: "codex"}}, false},
+		{"too many declarations", make([]Declaration, 33), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := ValidateDeclarations(test.decls); (err == nil) != test.valid {
+				t.Fatalf("ValidateDeclarations() = %v, valid = %t", err, test.valid)
+			}
+		})
+	}
+
+	now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
+	live := []Report{
+		{Provider: "openai", Backend: "codex", AccountAlias: "runner-2", Models: []string{"sol", "provider_default"}, Availability: "unknown", ObservedAt: now},
+		{Provider: "anthropic", Backend: "claude", AccountAlias: "runner-2", Models: []string{"opus", "provider_default"}, Availability: "unknown", ObservedAt: now},
+	}
+	decls := []Declaration{
+		{Provider: "openai", Backend: "codex", AccountAlias: "team-codex", SharedAccountAlias: "shared-openai", MaxConcurrent: 3},
+		{Provider: "openai", Backend: "claude", AccountAlias: "wrong-provider", SharedAccountAlias: "wrong", MaxConcurrent: 1},
+		{Provider: "google", Backend: "antigravity", AccountAlias: "absent-live", SharedAccountAlias: "shared-google", MaxConcurrent: 2},
+	}
+	got := ApplyDeclarations(live, decls)
+	if len(got) != 2 {
+		t.Fatalf("ApplyDeclarations fabricated or dropped reports: %+v", got)
+	}
+	if got[0].AccountAlias != "team-codex" || got[0].SharedAccountAlias != "shared-openai" || got[0].MaxConcurrent != 3 || !reflect.DeepEqual(got[0].Models, live[0].Models) {
+		t.Fatalf("matching declaration not applied: %+v", got[0])
+	}
+	if got[1].AccountAlias != "runner-2" || got[1].SharedAccountAlias != "" || got[1].MaxConcurrent != 0 {
+		t.Fatalf("mismatched provider declaration modified report: %+v", got[1])
 	}
 }

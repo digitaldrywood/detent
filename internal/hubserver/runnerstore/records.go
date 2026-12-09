@@ -351,6 +351,15 @@ type ProviderCatalogReader interface {
 	RunnerProviderCatalog(context.Context, []tracker.ProjectID, time.Time) ([]ProviderCatalogModel, error)
 }
 
+type ProviderDeclarationReader interface {
+	ProviderCapacityDeclarations(context.Context) ([]providercapacity.Declaration, error)
+}
+
+type ProviderDeclarationWriter interface {
+	ProviderDeclarationReader
+	ReplaceProviderCapacityDeclarations(context.Context, []providercapacity.Declaration, time.Time) error
+}
+
 type Reader interface {
 	RunnerEnrollmentByTokenHash(context.Context, string) (Enrollment, error)
 	RunnerEnrollment(context.Context, string) (Enrollment, error)

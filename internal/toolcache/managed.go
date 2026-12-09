@@ -88,7 +88,7 @@ func NewManaged(ctx context.Context, root, owner string) (cache *Managed, err er
 	if err != nil {
 		return nil, err
 	}
-	defer func() { err = errors.Join(err, lock.Close()) }()
+	defer func() { err = errors.Join(err, releaseCacheLock(lock)) }()
 	marker := filepath.Join(maintenance, ".detent-owner")
 	file, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	switch {
@@ -134,13 +134,13 @@ func (m *Managed) Use(ctx context.Context) (context.Context, func() error, error
 		return ctx, nil, err
 	}
 	if info, err := os.Stat(m.root); err != nil || !info.IsDir() {
-		return ctx, nil, errors.Join(errors.New("managed cache unavailable"), err, lock.Close())
+		return ctx, nil, errors.Join(errors.New("managed cache unavailable"), err, releaseCacheLock(lock))
 	}
 	if runtime.GOOS == "darwin" {
 		var epoch [16]byte
 		_, _ = rand.Read(epoch[:])
 		if _, err := lock.WriteAt(epoch[:], 0); err != nil {
-			return ctx, nil, errors.Join(fmt.Errorf("mark cache consumer change: %w", err), lock.Close())
+			return ctx, nil, errors.Join(fmt.Errorf("mark cache consumer change: %w", err), releaseCacheLock(lock))
 		}
 	}
 	return context.WithValue(m.WithContext(ctx), consumerContextKey{}, cacheConsumer{root: m.root, lock: lock}), sync.OnceValue(lock.Close), nil
@@ -244,7 +244,7 @@ func (m *Managed) Maintain(ctx context.Context, policy Policy, now time.Time) (r
 	if queue == nil {
 		return busy()
 	}
-	defer func() { err = errors.Join(err, queue.Close()) }()
+	defer func() { err = errors.Join(err, releaseCacheLock(queue)) }()
 
 	_, err = trim(ctx, m.root, policy, now, &report, true)
 	return report, err
@@ -263,12 +263,12 @@ func (s *InactiveReclaimer) Reclaim(ctx context.Context, root string, bytes int6
 	if err != nil || queue == nil {
 		return 0, true, err
 	}
-	defer func() { err = errors.Join(err, queue.Close()) }()
+	defer func() { err = errors.Join(err, releaseCacheLock(queue)) }()
 	consumers, err := m.tryLock(ctx, "consumers", false)
 	if err != nil || consumers == nil {
 		return 0, true, err
 	}
-	defer func() { err = errors.Join(err, consumers.Close()) }()
+	defer func() { err = errors.Join(err, releaseCacheLock(consumers)) }()
 	if runtime.GOOS == "darwin" {
 		epoch, err := readCacheConsumerEpoch(consumers)
 		if err != nil {

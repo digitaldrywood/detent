@@ -74,7 +74,7 @@ func TestRunnerProviderAccountLockScopesCurrentReports(t *testing.T) {
 	}{
 		{organization: "org_first", key: runnerstore.ProviderAccountKey{RunnerID: "runner_2", Provider: "example-provider", Backend: "example", AccountAlias: "account_shared", SharedAccountAlias: "shared_account"}, wantSelected: true, wantCapacity: 4, wantState: "available"},
 		{organization: "org_second", key: runnerstore.ProviderAccountKey{RunnerID: "runner_1", Provider: "example-provider", Backend: "example", AccountAlias: "account_shared", SharedAccountAlias: "shared_account"}, wantSelected: true, wantCapacity: 2, wantState: "available"},
-		{organization: "org_first", key: runnerstore.ProviderAccountKey{RunnerID: "runner_2", Provider: "example-provider", Backend: "example", AccountAlias: "account_shared"}, wantSelected: true, wantCapacity: 0, wantState: "available"},
+		{organization: "org_first", key: runnerstore.ProviderAccountKey{RunnerID: "runner_2", Provider: "example-provider", Backend: "example", AccountAlias: "account_shared"}, wantSelected: false, wantCapacity: 0, wantState: "unknown"},
 		{organization: "org_first", key: runnerstore.ProviderAccountKey{RunnerID: "runner_2", Provider: "example-provider", Backend: "other", AccountAlias: "account_shared", SharedAccountAlias: "shared_account"}, wantSelected: false, wantCapacity: 4, wantState: "available"},
 	} {
 		err := repository.WriteTenant(t.Context(), check.organization, corestore.Serving, func(w tenantstore.Writer) error {
