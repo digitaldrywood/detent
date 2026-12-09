@@ -1364,19 +1364,21 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 	t.Parallel()
 
 	type scenario struct {
-		name                        string
-		publishLogPart0             bool
-		publishLogPart0AfterRestore bool
-		interruptSecondPartSeal     bool
-		finalizeDiffOnly            bool
-		finalizeAll                 bool
-		clearReplacementService     bool
-		seedPriorArtifacts          int
-		wantRestoreErr              error
-		wantErr                     error
-		wantSettled                 bool
-		wantLogState                string
-		wantFinalizes               int
+		name                                string
+		publishLogPart0                     bool
+		publishLogPart0AfterRestore         bool
+		interruptSecondPartSeal             bool
+		appendSecondPartAfterRestore        bool
+		interruptSecondPartSealAfterRestore bool
+		finalizeDiffOnly                    bool
+		finalizeAll                         bool
+		clearReplacementService             bool
+		seedPriorArtifacts                  int
+		wantRestoreErr                      error
+		wantErr                             error
+		wantSettled                         bool
+		wantLogState                        string
+		wantFinalizes                       int
 	}
 
 	scenarios := []scenario{
@@ -1386,6 +1388,22 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			interruptSecondPartSeal: true,
 			wantErr:                 artifact.ErrConflict,
 			wantSettled:             false,
+		},
+		{
+			name:                         "sealed unacknowledged log part arriving after restore prevents settlement on PrepareFinish",
+			publishLogPart0:              true,
+			finalizeDiffOnly:             true,
+			appendSecondPartAfterRestore: true,
+			wantErr:                      artifact.ErrConflict,
+			wantSettled:                  false,
+		},
+		{
+			name:                                "unsealed verified log part arriving after restore prevents settlement on PrepareFinish",
+			publishLogPart0:                     true,
+			finalizeDiffOnly:                    true,
+			interruptSecondPartSealAfterRestore: true,
+			wantErr:                             artifact.ErrConflict,
+			wantSettled:                         false,
 		},
 		{
 			name:                        "unsealed verified log part with receipt published after restore prevents settlement on PrepareFinish",
@@ -1673,6 +1691,27 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			if restoreErr != nil {
 				t.Fatalf("RestoreCompletion failed: %v", restoreErr)
 			}
+			if tc.appendSecondPartAfterRestore || tc.interruptSecondPartSealAfterRestore {
+				part1 := []byte(strings.Repeat("b", 64<<10))
+				if tc.interruptSecondPartSealAfterRestore {
+					tracked.setFailManifestPut(true)
+				}
+				_, appendErr := e1.artifacts.client.Append(ctx, targetLogID, artifact.Part{
+					Sequence:  1,
+					MediaType: "text/plain; charset=utf-8",
+					SHA256:    artifact.Digest(part1),
+					Data:      part1,
+				})
+				if tc.interruptSecondPartSealAfterRestore {
+					tracked.setFailManifestPut(false)
+					if !errors.Is(appendErr, artifact.ErrStorage) {
+						t.Fatalf("interrupted late second seal error = %v, want %v", appendErr, artifact.ErrStorage)
+					}
+				} else if appendErr != nil {
+					t.Fatalf("late second part append failed: %v", appendErr)
+				}
+				tracked.resetCounters()
+			}
 			if tc.publishLogPart0AfterRestore {
 				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
 					t.Fatal(err)
@@ -1704,6 +1743,15 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 				}
 				if len(changes) != 0 {
 					t.Fatalf("rejected PrepareFinish opened change on Hub: %+v", changes)
+				}
+				if tc.appendSecondPartAfterRestore || tc.interruptSecondPartSealAfterRestore {
+					u, err := tracked.service.Upload(ctx, targetLogID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if u.State != "uploading" {
+						t.Fatalf("upload state after rejected PrepareFinish = %q, want uploading", u.State)
+					}
 				}
 				return
 			}

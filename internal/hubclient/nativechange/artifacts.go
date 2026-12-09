@@ -1179,6 +1179,7 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 	if a.finished {
 		return nil
 	}
+	reconciled := false
 	if a.directory == "" && a.client == nil {
 		if (!a.restored && !reconnecting) || e.scheduler == nil || e.scheduler.client == nil || e.claim.source == nil || e.claim.source.NativeClient() == nil {
 			return nil
@@ -1206,6 +1207,7 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 		if err := a.reconcileWithHubLocked(ctx, native, e.data.AttemptID, a.directory); err != nil {
 			return err
 		}
+		reconciled = true
 		if a.log.State != "complete" {
 			a.incomplete = true
 		}
@@ -1232,6 +1234,13 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 			}
 		}
 		a.directory = spoolDir
+	} else if !reconciled && a.directory == "" && a.client != nil && (a.restored || reconnecting) && e.claim.source != nil && e.claim.source.NativeClient() != nil {
+		if err := a.reconcileWithHubLocked(ctx, e.claim.source.NativeClient(), e.data.AttemptID, ""); err != nil {
+			return err
+		}
+		if a.log.State != "complete" {
+			a.incomplete = true
+		}
 	}
 	if a.logPendingSpool {
 		return fmt.Errorf("reconcile log artifact %s: unacknowledged verified objects without local spool: %w", a.log.ArtifactID, artifact.ErrConflict)
