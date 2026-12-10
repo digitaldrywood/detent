@@ -29,9 +29,9 @@
     },
     "github.com/digitaldrywood/detent/internal/runner": {
       "files": 53,
-      "loc": 17103,
+      "loc": 17125,
       "test-files": 72,
-      "test-funcs": 376
+      "test-funcs": 377
     }
   }
 }
