@@ -84,11 +84,24 @@ type WaitHooks struct {
 
 type waitCheckOutput struct {
 	result       operatortool.WaitForChangesResult
+	scope        hubscope.NativeScope
 	access       viewstore.BoardDeliveryAccess
 	hasChanges   bool
 	more         bool
 	sequence     int64
 	grantVersion string
+}
+
+func effectiveWaitScope(scope hubscope.NativeScope, access viewstore.BoardDeliveryAccess) hubscope.NativeScope {
+	effective := scope
+	if access.MemberRole != "" {
+		if effective.Credential.HostedRole == "" {
+			effective.Credential.HostedRole = access.MemberRole
+		} else {
+			effective.Credential.HostedRole = hubapi.LesserHostedRole(access.MemberRole, effective.Credential.HostedRole)
+		}
+	}
+	return effective
 }
 
 func waitPageCaller(scope hubscope.NativeScope) workpage.Caller {
@@ -173,7 +186,7 @@ func (s *Service) ExecuteWaitForChanges(ctx context.Context, call operatortool.C
 		done:         make(chan WaitOutcome, 1),
 	}
 	subDone, remove, ok := hooks.Register(WaitRegistration{
-		Scope:        scope,
+		Scope:        out.scope,
 		Sequence:     out.sequence,
 		GrantVersion: out.grantVersion,
 		Access:       out.access,
@@ -306,9 +319,10 @@ func (s *Service) checkWaitForChanges(
 			return accessstore.ErrDenied
 		}
 		out.access = state.Access[0]
+		out.scope = effectiveWaitScope(scope, out.access)
 		head = state.Head
 
-		grantVersion, err = s.BoardAccessVersion(ctx, r, scope)
+		grantVersion, err = s.BoardAccessVersion(ctx, r, out.scope)
 		if err != nil {
 			return err
 		}
@@ -322,7 +336,7 @@ func (s *Service) checkWaitForChanges(
 				if err != nil {
 					return err
 				}
-				if scope.Credential.HostedRole == "reporter" && !scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(row.ActorPrincipalID)}) {
+				if out.scope.Credential.HostedRole == "reporter" && !out.scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(row.ActorPrincipalID)}) {
 					return corestore.ErrNotFound
 				}
 				items[itemID] = row
@@ -377,7 +391,7 @@ func (s *Service) checkWaitForChanges(
 					continue
 				}
 
-				if scope.Credential.HostedRole == "reporter" {
+				if out.scope.Credential.HostedRole == "reporter" {
 					itemRow, cached := items[itemID]
 					if !cached && !missing[itemID] {
 						loaded, loadErr := r.WorkItem(ctx, scope.Project, itemID)
@@ -391,7 +405,7 @@ func (s *Service) checkWaitForChanges(
 							cached = true
 						}
 					}
-					if !cached || !scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(itemRow.ActorPrincipalID)}) {
+					if !cached || !out.scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(itemRow.ActorPrincipalID)}) {
 						continue
 					}
 				}
@@ -434,7 +448,7 @@ func (s *Service) checkWaitForChanges(
 		return waitCheckOutput{}, err
 	}
 
-	caller := waitPageCaller(scope)
+	caller := waitPageCaller(out.scope)
 	encoded, err := workpage.EncodeWaitCursor(wp.NewWaitCursor(caller, scope.Project, canonicalIDs, since, grantVersion), key)
 	if err != nil {
 		return waitCheckOutput{}, err

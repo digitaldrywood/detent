@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/explain"
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -29,6 +31,7 @@ type fakeWaitRepo struct {
 	items        map[tracker.NativeWorkItemID]corestore.WorkItem
 	deltas       []viewstore.BoardDelta
 	replayFloor  int64
+	memberRole   string
 	onAfterDelta func(after int64, rows []viewstore.BoardDelta)
 }
 
@@ -82,10 +85,11 @@ func (r *fakeWaitReader) BoardAccessRevisions(_ context.Context, _, _ string) ([
 func (r *fakeWaitReader) BoardDeliveryState(_ context.Context, _ tracker.ProjectID, subjects []viewstore.BoardDeliverySubject, _ time.Time) (viewstore.BoardDeliveryState, error) {
 	r.repo.mu.Lock()
 	head := viewstore.BoardSequence{Sequence: int64(len(r.repo.deltas)), ReplayFloor: r.repo.replayFloor}
+	memberRole := r.repo.memberRole
 	r.repo.mu.Unlock()
 	access := make([]viewstore.BoardDeliveryAccess, len(subjects))
 	for i := range subjects {
-		access[i] = viewstore.BoardDeliveryAccess{Live: true}
+		access[i] = viewstore.BoardDeliveryAccess{Live: true, MemberRole: memberRole}
 	}
 	return viewstore.BoardDeliveryState{
 		Head:        head,
@@ -524,5 +528,111 @@ func TestWaitForChangesReporterReplayFailsClosedOnMissingOrReassignedItem(t *tes
 	}, WaitHooks{WorkPage: wp})
 	if len(replayed.Changes) != 0 || replayed.Sequence != lastSeq {
 		t.Fatalf("reporter replay leaked unowned/missing item deltas: %+v (want empty changes at seq %d)", replayed, lastSeq)
+	}
+}
+
+func TestWaitForChangesRoleDowngradeAfterScopeResolution(t *testing.T) {
+	t.Parallel()
+	svc, wp, repo, scope, ctx := newFakeWaitEnv(t)
+
+	scope.Credential.HostedRole = "member"
+	owner := scope.Actor().PrincipalID
+	other := "user_other"
+	todo := "Todo"
+	repo.items["wi_owned"] = corestore.WorkItem{
+		OrganizationID:    scope.Organization,
+		ProjectID:         scope.Project,
+		NativeID:          "wi_owned",
+		Revision:          1,
+		WorkflowStateName: &todo,
+		ActorPrincipalID:  &owner,
+	}
+	repo.items["wi_unowned"] = corestore.WorkItem{
+		OrganizationID:    scope.Organization,
+		ProjectID:         scope.Project,
+		NativeID:          "wi_unowned",
+		Revision:          1,
+		WorkflowStateName: &todo,
+		ActorPrincipalID:  &other,
+	}
+
+	ctx = context.WithValue(ctx, hubscope.NativeOperatorScopeKey{}, func(context.Context) (hubscope.NativeScope, error) {
+		repo.mu.Lock()
+		repo.memberRole = "reporter"
+		repo.mu.Unlock()
+		return scope, nil
+	})
+
+	zero := 0
+	after := int64(0)
+	repo.appendDelta(viewstore.BoardDelta{
+		WorkItemID:     "wi_unowned",
+		Topic:          "work_item",
+		EntityID:       "wi_unowned",
+		EntityRevision: new(int64(2)),
+		Kind:           "upsert",
+		Status:         "In Progress",
+		RelatedID:      "wi_unowned",
+	})
+
+	for _, tc := range []struct {
+		name string
+		args operatortool.WaitForChangesArguments
+	}{
+		{
+			name: "initial_head",
+			args: operatortool.WaitForChangesArguments{
+				ProjectID:      string(scope.Project),
+				WorkItemIDs:    []string{"wi_owned", "wi_unowned"},
+				TimeoutSeconds: &zero,
+			},
+		},
+		{
+			name: "initial_after_sequence",
+			args: operatortool.WaitForChangesArguments{
+				ProjectID:      string(scope.Project),
+				WorkItemIDs:    []string{"wi_owned", "wi_unowned"},
+				AfterSequence:  &after,
+				TimeoutSeconds: &zero,
+			},
+		},
+	} {
+		raw, err := json.Marshal(tc.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = svc.ExecuteWaitForChanges(ctx, operatortool.Call{Name: operatortool.WaitForChanges, Arguments: raw}, WaitHooks{WorkPage: wp})
+		if !errors.Is(err, explain.ErrNotFound) {
+			t.Fatalf("%s: expected ErrNotFound for unowned item after member->reporter downgrade, got %v", tc.name, err)
+		}
+	}
+
+	caller := waitPageCaller(scope)
+	_, _, key, err := wp.ReadWaitCursor(ctx, caller, scope.Project, []string{"wi_owned", "wi_unowned"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodedCursor, err := workpage.EncodeWaitCursor(wp.NewWaitCursor(caller, scope.Project, []string{"wi_owned", "wi_unowned"}, 1, ""), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownedSeq := repo.appendDelta(viewstore.BoardDelta{
+		WorkItemID:     "wi_owned",
+		Topic:          "work_item",
+		EntityID:       "wi_owned",
+		EntityRevision: new(int64(2)),
+		Kind:           "upsert",
+		Status:         "Done",
+		RelatedID:      "wi_owned",
+	})
+
+	replayed := runWaitCall(t, svc, ctx, operatortool.WaitForChangesArguments{
+		ProjectID:      string(scope.Project),
+		WorkItemIDs:    []string{"wi_owned", "wi_unowned"},
+		Cursor:         encodedCursor,
+		TimeoutSeconds: &zero,
+	}, WaitHooks{WorkPage: wp})
+	if len(replayed.Changes) != 1 || replayed.Changes[0].WorkItemID != "wi_owned" || replayed.Changes[0].Sequence != ownedSeq || replayed.Changes[0].State != "Done" {
+		t.Fatalf("replay after member->reporter downgrade leaked unowned item or missed owned item: %+v", replayed)
 	}
 }

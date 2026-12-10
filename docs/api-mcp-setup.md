@@ -788,7 +788,7 @@ Existing tools retain their limits and response shapes.
 
 `wait_for_changes` performs a bounded read-only wait (default `timeout_seconds: 25`, maximum `30`; `0` returns immediately) on up to 32 canonical `work_item_ids` in one authorized project, reusing the hosted board change feed and permission checks without holding a database connection while idle.
 
-To avoid a race between an initial snapshot read and the first wait, call `wait_for_changes` with `timeout_seconds: 0` first to obtain a cursor at the current head, read initial snapshots with `work_item` or `work_list`, and then wait using the returned `cursor`. When bootstrapping from a single snapshot read, you may also pass its snapshot-consistent `change_sequence` as `after_sequence`. Pass the returned `cursor` on subsequent calls and across reconnects (`cursor` and `after_sequence` are mutually exclusive). If `has_more` is `true` (even when `changes` is empty on a `timeout_seconds: 0` scan), follow the returned `cursor` to finish catching up.
+To avoid a race between an initial snapshot read and the first wait, call `wait_for_changes` with `timeout_seconds: 0` first to obtain a cursor at the current head, read initial snapshots with `work_list` or `work_item`, and then wait using the returned `cursor`. When bootstrapping from a single `work_item` read, you may also pass its snapshot-consistent `change_sequence` as `after_sequence`. Pass the returned `cursor` on subsequent calls and across reconnects (`cursor` and `after_sequence` are mutually exclusive). If `has_more` is `true` (even when `changes` is empty on a `timeout_seconds: 0` scan), follow the returned `cursor` to finish catching up.
 
 Request example:
 
