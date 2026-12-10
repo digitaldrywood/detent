@@ -4429,11 +4429,13 @@ func budgetRefusalFromDecision(issue connector.Issue, refusal budget.Refusal) *B
 
 func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValue gate.ValidatorResult, returnErr error) {
 	role := RoleValidator
+	runtimePhase := "validation"
 	if req.implementationReview {
 		if req.NativeVersion == nil {
 			return gate.ValidatorResult{}, errors.New("independent native review requires an immutable version")
 		}
 		role = RoleReview
+		runtimePhase = "review"
 	}
 	release := r.keepAwake(ctx)
 	defer release()
@@ -4559,6 +4561,9 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 				return receipt.Command == configured.Run && (req.retainedReview != nil && req.retainedReview.validation != nil &&
 					req.retainedReview.validation.ReceiptID != "" && receipt.ReceiptID == req.retainedReview.validation.ReceiptID || commands.canReuse(ctx, receipt))
 			}) {
+				if err := r.observeRuntimePhase(ctx, req.usageExecution, req.workAttemptID, req.generation, runtimePhase, r.now()); err != nil {
+					r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+				}
 				if _, err := commands.execute(ctx, configured.Run, true); err != nil {
 					return gate.ValidatorResult{}, err
 				}
@@ -4657,7 +4662,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		return gate.ValidatorResult{}, err
 	}
 	runReq.StartedAt = startedAt
-	activityProfile := r.startActivityProfile(ctx, runReq, sessionID, info.Path, workflow, "validation")
+	activityProfile := r.startActivityProfile(ctx, runReq, sessionID, info.Path, workflow, runtimePhase)
 	defer activityProfile.Finish()
 	sessionDuration := durationFromMillis(workflow.Config.Agent.MaxSessionDurationMS)
 	sessionCtx, cancelSession := r.sessionLimit(
@@ -4681,6 +4686,9 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 	progress.apply(AgentUpdate{Type: AgentUpdateRuntimeIdentity, RuntimeIdentity: runtimeIdentity}, eventAt)
 	if err := r.publishRunUpdate(sessionCtx, runReq, info, workspaceIssue, progress, runResult, eventAt, runStartedAt, sessionID, false, false); err != nil {
 		return gate.ValidatorResult{}, err
+	}
+	if err := r.observeRuntimePhase(sessionCtx, req.usageExecution, req.workAttemptID, req.generation, runtimePhase, eventAt, runtimeIdentity); err != nil {
+		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
 	}
 	var output strings.Builder
 	usage := runobserve.NewSessionTokenUsage(false)
@@ -4797,6 +4805,11 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		progress.apply(update, eventAt)
 		if err := turnObservationError(updateCtx, r.publishRunUpdate(updateCtx, runReq, info, workspaceIssue, progress, runResult, eventAt, runStartedAt, sessionID, providerUpdateIsActivity(update), isCompletedAgentTurn(update))); err != nil {
 			return err
+		}
+		if providerUpdateIsActivity(update) {
+			if err := turnObservationError(updateCtx, r.observeRuntimePhase(updateCtx, req.usageExecution, req.workAttemptID, req.generation, runtimePhase, eventAt, runResult.RuntimeIdentity)); err != nil {
+				return err
+			}
 		}
 		if err := r.enforceSessionTokenCeiling(workflow.Config.Agent, req.Issue, update); err != nil {
 			return err

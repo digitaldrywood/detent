@@ -67,3 +67,36 @@ func TestReadNativeRuntimeCallerContext(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateNativeRuntimePostImplementationPhases(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	reject := func(err error, _, _ string) error { return err }
+	validGitHub := func(*tracker.NativeGitHubScope) error { return nil }
+
+	for _, tc := range []struct {
+		name    string
+		phase   string
+		wantErr bool
+	}{
+		{name: "finalizing", phase: "finalizing"},
+		{name: "security_audit", phase: "security_audit"},
+		{name: "review", phase: "review"},
+		{name: "validation", phase: "validation"},
+		{name: "unknown rejected", phase: "unknown_phase", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			obs := &tracker.NativeRuntimeObservation{
+				LocalAttemptID: 1,
+				Phase:          tc.phase,
+				HeartbeatAt:    now,
+				Phases:         []tracker.NativePhase{{Name: tc.phase, StartedAt: now}},
+			}
+			err := ValidateNativeRuntime(reject, validGitHub, obs)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateNativeRuntime(%q) error = %v, wantErr=%v", tc.phase, err, tc.wantErr)
+			}
+		})
+	}
+}

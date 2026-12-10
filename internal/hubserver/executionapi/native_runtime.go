@@ -97,13 +97,13 @@ func ValidateNativeRuntime(nativeRejection func(error, string, string) error, va
 		r.Completion.Source = "host_native_completion"
 		r.Completion.Coverage = "recorded_host_completion_branch_only; independent_of_provider_disposition_and_claim_release"
 	}
-	if !slices.Contains([]string{"implementation", "rework", "planning", "merging", "validation", "completed", "waiting_cache_admission", "waiting_cache_consumers"}, r.Phase) || r.LocalAttemptID < 0 || len(r.Phases) > 128 || r.PhasesDropped < 0 {
+	if !validNativeRuntimePhase(r.Phase) || r.LocalAttemptID < 0 || len(r.Phases) > 128 || r.PhasesDropped < 0 {
 		return nativeRejection(hubapi.NativePublicInvalid("Runtime observations require bounded phase and attempt identity"), "runtime_validation", "data.runtime")
 	}
 	for i, p := range r.Phases {
 		failureReason := ""
 		switch {
-		case !slices.Contains([]string{"implementation", "rework", "planning", "merging", "validation", "completed", "waiting_cache_admission", "waiting_cache_consumers"}, p.Name):
+		case !validNativeRuntimePhase(p.Name):
 			failureReason = "invalid_name"
 		case p.StartedAt.IsZero():
 			failureReason = "missing_start"
@@ -280,6 +280,15 @@ func (d RuntimeDeps) GetNativeRuntime(c echo.Context) error {
 func (d RuntimeDeps) ReadNativeRuntime(ctx context.Context, scope hubscope.NativeScope, item, attemptID string, admission ...tracker.NativeAdmissionContext) (tracker.NativeRuntimeEvidence, error) {
 	ctx = d.RequestDetails(d.DetailContext(ctx))
 	return d.ReadNativeRuntimeTenant(ctx, scope, item, attemptID, admission...)
+}
+
+func validNativeRuntimePhase(phase string) bool {
+	switch phase {
+	case "implementation", "rework", "planning", "merging", "finalizing", "security_audit", "review", "validation", "completed", "waiting_cache_admission", "waiting_cache_consumers":
+		return true
+	default:
+		return false
+	}
 }
 
 func validNativeRESTCredential(identity string) bool {

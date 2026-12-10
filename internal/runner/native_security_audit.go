@@ -68,6 +68,9 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 	if !ok {
 		return false, errors.New("native security audit producer is unavailable")
 	}
+	if err := r.observeRuntimePhase(ctx, req.Execution, req.WorkAttemptID, req.Generation, "security_audit", r.now()); err != nil {
+		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+	}
 	input, err := execution.SecurityAuditVersion(ctx)
 	if err != nil || input.Version == nil {
 		return err == nil, err
@@ -119,7 +122,7 @@ func (r *Runner) auditNativeChange(ctx context.Context, req RunRequest) (approve
 			}
 		}
 	}
-	_, err = r.Audit(ctx, SecurityAuditRequest{usageExecution: req.Execution, Issue: req.Issue, Snapshot: snapshot, WorkspacePath: workspacePath, StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate, evidence: publisher,
+	_, err = r.Audit(ctx, SecurityAuditRequest{usageExecution: req.Execution, workAttemptID: req.WorkAttemptID, generation: req.Generation, Issue: req.Issue, Snapshot: snapshot, WorkspacePath: workspacePath, StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate, evidence: publisher,
 		complete: func(ctx context.Context, audit SecurityAuditExecution) error {
 			run := audit.auditRun(snapshot)
 			review := tracker.SecurityAuditReview{VersionID: input.Version.ID, Identity: audit.RuntimeIdentity, SessionID: audit.SessionID, DiffDigest: input.Diff.Digest, Run: run}
@@ -186,7 +189,7 @@ func (r *Runner) auditNativeLanding(ctx context.Context, req RunRequest, target 
 	if evidence, ok := req.Execution.(ValidationEvidenceExecution); ok {
 		publisher = evidence
 	}
-	_, err = r.Audit(ctx, SecurityAuditRequest{landing: true, usageExecution: req.Execution, Issue: issue, Snapshot: snapshot, WorkspacePath: strings.TrimSpace(files.WorkspacePath), StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate, evidence: publisher,
+	_, err = r.Audit(ctx, SecurityAuditRequest{landing: true, usageExecution: req.Execution, workAttemptID: req.WorkAttemptID, generation: req.Generation, Issue: issue, Snapshot: snapshot, WorkspacePath: strings.TrimSpace(files.WorkspacePath), StartedAt: r.now(), SelectorContext: req.SelectorContext, OnUsageUpdate: req.OnUsageUpdate, evidence: publisher,
 		complete: func(ctx context.Context, audit SecurityAuditExecution) error {
 			run := audit.auditRun(snapshot)
 			dispositions, err := r.nativeAuditDispositions(ctx, run.ID)

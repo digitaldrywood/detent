@@ -766,3 +766,95 @@ func TestNativeCompletionDefersCompletedRuntimeHeartbeatUntilValidationEnds(t *t
 		})
 	}
 }
+
+func TestNativeRuntimePhaseMapping(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		req  RunRequest
+		want string
+	}{
+		{name: "explicit finalizing", req: RunRequest{runtimePhase: "finalizing"}, want: "finalizing"},
+		{name: "explicit security_audit", req: RunRequest{runtimePhase: "security_audit"}, want: "security_audit"},
+		{name: "explicit review", req: RunRequest{runtimePhase: "review"}, want: "review"},
+		{name: "explicit validation", req: RunRequest{runtimePhase: "validation"}, want: "validation"},
+		{name: "plan mode", req: RunRequest{Mode: RunModePlan}, want: "planning"},
+		{name: "merge mode", req: RunRequest{Mode: RunModeMerge}, want: "merging"},
+		{name: "rework state", req: RunRequest{Mode: RunModeImplement, Issue: connector.Issue{State: "Rework"}}, want: "rework"},
+		{name: "default implementation", req: RunRequest{Mode: RunModeImplement}, want: "implementation"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := nativeRuntimePhase(tc.req); got != tc.want {
+				t.Fatalf("nativeRuntimePhase() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNativePostImplementationStagesReportActivePhasesAndActivity(t *testing.T) {
+	t.Parallel()
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	now := t0
+
+	var stages []string
+	execution := &nativeStageFailureExecution{
+		onValidator: func() {
+			now = now.Add(2 * time.Minute)
+		},
+	}
+
+	agent := &fakeCodexClient{updates: []AgentUpdate{
+		{Type: AgentUpdateMessageDelta, Delta: "Source is complete."},
+		{Type: AgentUpdateTurnCompleted, Status: "completed"},
+	}}
+	r, err := NewRunner(Dependencies{
+		ProcessSource: emptyProcessSource,
+		Now:           func() time.Time { return now },
+		Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
+			Run:             "true",
+			AutomatedReview: gate.AutomatedReviewRequired,
+			SecurityAudit:   gate.SecurityAuditConfig{Enabled: true},
+			Validator:       gate.ValidatorConfig{Enabled: true},
+		}}},
+		Workspace:    &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}},
+		AgentBackend: agent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = r.Run(t.Context(), RunRequest{
+		Execution:            execution,
+		Issue:                connector.Issue{ID: "native", Identifier: "native#1"},
+		Mode:                 RunModeImplement,
+		WorkAttemptID:        42,
+		Generation:           3,
+		DeferExecutionFinish: true,
+		NativeReviewContinuation: &NativeReviewContinuation{
+			Source:       tracker.NativeChangeReference{ChangeID: "chg_example", VersionID: "ver_example", HeadSHA: "deadbeef"},
+			FinalMessage: "Source is complete.",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	for _, obs := range execution.observations {
+		if len(stages) == 0 || stages[len(stages)-1] != obs.Phase {
+			stages = append(stages, obs.Phase)
+		}
+		if obs.LocalAttemptID != 42 || obs.Generation != 3 {
+			t.Fatalf("observation identity = (%d, %d), want (42, 3) for phase %q", obs.LocalAttemptID, obs.Generation, obs.Phase)
+		}
+	}
+	want := []string{"finalizing", "security_audit", "review", "validation", "completed"}
+	if len(stages) != len(want) {
+		t.Fatalf("observed phases = %v, want %v", stages, want)
+	}
+	for i := range want {
+		if stages[i] != want[i] {
+			t.Fatalf("observed phases = %v, want %v", stages, want)
+		}
+	}
+}

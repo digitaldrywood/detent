@@ -138,6 +138,10 @@ func ActivityBoundary(previous *tracker.NativeRuntimeObservation, role string, s
 			stage = "rework"
 		case runner.RolePlan:
 			stage = "planning"
+		case runner.RoleReview:
+			stage = "review"
+		case runner.RoleSecurityAudit:
+			stage = "security_audit"
 		case runner.RoleValidator:
 			stage = "validation"
 		default:

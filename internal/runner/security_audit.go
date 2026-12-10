@@ -242,6 +242,13 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 		return execution, err
 	}
 
+	auditPhase := "security_audit"
+	if req.landing {
+		auditPhase = "merging"
+	}
+	if err := r.observeRuntimePhase(cacheCtx, req.usageExecution, req.workAttemptID, req.generation, auditPhase, r.now(), runtimeIdentity); err != nil {
+		r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+	}
 	runResult := RunResult{FinalState: FinalStateCompleted, RuntimeIdentity: runtimeIdentity}
 	modelProvider, serviceTier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
 	if resolvedSelection.Effort != "" {
@@ -353,6 +360,11 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 			}
 			if update.Type == AgentUpdateTokenUsage && update.Tokens.ThreadTotal == nil {
 				runResult.Tokens = addAgentTokenTotals(previousUsage, runResult.Tokens)
+			}
+			if providerUpdateIsActivity(update) {
+				if err := turnObservationError(updateCtx, r.observeRuntimePhase(updateCtx, req.usageExecution, req.workAttemptID, req.generation, auditPhase, r.now(), runResult.RuntimeIdentity)); err != nil {
+					return err
+				}
 			}
 			if req.OnUsageUpdate != nil {
 				if err := turnObservationError(updateCtx, req.OnUsageUpdate(UsageUpdate{DetentSessionID: sessionID, Tokens: runResult.Tokens, RuntimeIdentity: runResult.RuntimeIdentity, RateLimits: runResult.RateLimits})); err != nil {

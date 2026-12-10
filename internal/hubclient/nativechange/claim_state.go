@@ -64,6 +64,15 @@ func (e *nativeExecution) activeWorkerDead(now time.Time, observation *tracker.N
 	return tracker.NativeAttemptWorker{}, false, nil
 }
 
+func isActivePostImplementationPhase(phase string) bool {
+	switch phase {
+	case "finalizing", "security_audit", "review", "validation":
+		return true
+	default:
+		return false
+	}
+}
+
 func (e *nativeExecution) confirmActiveWorkerStillLive(worker tracker.NativeAttemptWorker) bool {
 	e.workerLaunchMu.Lock()
 	sameActive := e.worker != nil && *e.worker == worker && !e.workerExited
@@ -73,10 +82,13 @@ func (e *nativeExecution) confirmActiveWorkerStillLive(worker tracker.NativeAtte
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.pending != nil || e.data.Outcome != "" || e.preparedOutcome != "" {
+	if e.pending != nil || e.data.Outcome != "" {
 		return false
 	}
 	if e.data.Runtime != nil && e.data.Runtime.Phase == "completed" {
+		return false
+	}
+	if e.preparedOutcome != "" && (e.data.Runtime == nil || !isActivePostImplementationPhase(e.data.Runtime.Phase)) {
 		return false
 	}
 	return true
@@ -118,7 +130,8 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 	// turn-end heartbeat cannot expire a live publication or review.
 	outage := !e.completionOutageDeadline.IsZero()
 	liveReview := reviewing && e.settled && e.change != nil && e.change.VersionID != "" && e.data.Outcome == ""
-	finalizing := pending || e.preparedOutcome != "" || liveReview || (localWorker && observation != nil && observation.Phase == "completed")
+	activePostImpl := observation != nil && isActivePostImplementationPhase(observation.Phase)
+	finalizing := pending || (e.preparedOutcome != "" && !activePostImpl) || liveReview || (localWorker && observation != nil && observation.Phase == "completed")
 	if controller && !finalizing && !outage {
 		now := e.scheduler.now()
 		e.mu.Unlock()

@@ -233,3 +233,83 @@ func TestObserveRuntimeUpdatesLocalHeartbeatBeforeHubPublishWindow(t *testing.T)
 		t.Fatalf("live worker waiting on remote check was reaped: override=%d cause=%v", state.Override, context.Cause(ctx))
 	}
 }
+
+func TestClaimStatePostImplementationFinalizationActivityAndStaleDetection(t *testing.T) {
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	worker := tracker.NativeAttemptWorker{
+		PID:       4242,
+		PGID:      4242,
+		StartedAt: t0,
+		StartKey:  "start-4242",
+	}
+
+	for _, phase := range []string{"finalizing", "security_audit", "review", "validation"} {
+		t.Run(phase, func(t *testing.T) {
+			now := t0
+			origObserve := observeAttemptWorkers
+			t.Cleanup(func() { observeAttemptWorkers = origObserve })
+			observeAttemptWorkers = func(_ []procgroup.Identity) ([]procgroup.Observation, error) {
+				return []procgroup.Observation{{Alive: true, GroupObserved: true, ChildCount: 0}}, nil
+			}
+
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			supported := true
+			workerCopy := worker
+			e := &nativeExecution{
+				scheduler: &executionAuthority{
+					leaseTTL: 90 * time.Minute,
+					now:      func() time.Time { return now },
+				},
+				worker:             &workerCopy,
+				cancel:             cancel,
+				supervisorCause:    func() error { return context.Cause(ctx) },
+				runtimeSupported:   &supported,
+				runtimePublishedAt: t0,
+				preparedOutcome:    "succeeded",
+				data: tracker.NativeRunData{
+					Runtime: &tracker.NativeRuntimeObservation{
+						Phase:       "implementation",
+						HeartbeatAt: t0,
+						Phases:      []tracker.NativePhase{{Name: "implementation", StartedAt: t0}},
+					},
+				},
+			}
+
+			now = t0.Add(4 * time.Minute)
+			if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{
+				Phase:       phase,
+				HeartbeatAt: now,
+			}); err != nil {
+				t.Fatalf("ObserveRuntime(%q) error = %v", phase, err)
+			}
+			if e.data.Runtime.Phase != phase || !e.data.Runtime.HeartbeatAt.Equal(now) {
+				t.Fatalf("runtime = %+v, want phase=%q heartbeat=%v", e.data.Runtime, phase, now)
+			}
+
+			// Active phase observation keeps the worker renewable past the original start window.
+			now = t0.Add(8 * time.Minute)
+			state, err := e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() during active %s error = %v", phase, err)
+			}
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("active %s worker was reaped: override=%d cause=%v", phase, state.Override, context.Cause(ctx))
+			}
+
+			// Lease renewal checks alone do not count as activity; silence reaches stale detection.
+			now = t0.Add(9 * time.Minute)
+			state, err = e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() during silent %s error = %v", phase, err)
+			}
+			if state.Override != -1 {
+				t.Fatalf("silent %s worker override = %d, want -1", phase, state.Override)
+			}
+			if !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
+				t.Fatalf("silent %s worker cancel cause = %v, want ErrWorkerProcessReap", phase, context.Cause(ctx))
+			}
+		})
+	}
+}

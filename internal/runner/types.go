@@ -612,6 +612,7 @@ type RunRequest struct {
 	phaseReceipts             bool
 	phaseContinuation         *tracker.NativePhaseContinuation
 	publishedPhaseSource      *workspace.PhaseSource
+	runtimePhase              string
 }
 
 type NativeReviewContinuation struct {
@@ -686,6 +687,8 @@ type retainedReviewWorkspace struct {
 type ValidatorRequest struct {
 	retainedReview       *retainedReviewWorkspace
 	usageExecution       Execution
+	workAttemptID        int64
+	generation           uint64
 	observationPeer      *SSHPeer
 	complete             func(context.Context, gate.ValidatorResult, *sessionmodel.Finalization) (gate.ValidatorResult, error)
 	SecurityAudit        *NativeSecurityAuditEvidence
@@ -708,6 +711,8 @@ type ValidatorRequest struct {
 type SecurityAuditRequest struct {
 	landing         bool
 	usageExecution  Execution
+	workAttemptID   int64
+	generation      uint64
 	complete        func(context.Context, SecurityAuditExecution) error
 	evidence        ValidationEvidenceExecution
 	OnUsageUpdate   UsageUpdateHandler
