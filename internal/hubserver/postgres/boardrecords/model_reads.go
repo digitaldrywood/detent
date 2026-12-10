@@ -26,6 +26,7 @@ const WorkOrderPendingSQL = `SELECT EXISTS(SELECT 1 FROM native_board_items WHER
 type SearchTargets struct {
 	Budget        time.Duration
 	DefaultBudget time.Duration
+	OrgSlots      int
 	Deadline      *time.Time
 	BudgetLimits  *bool
 	Admitted      *bool
@@ -432,9 +433,11 @@ func BeginSearch(ctx context.Context, tx pgcore.Transaction, search SearchTarget
 	if initial {
 		milliseconds := max(1, (time.Until(*search.Deadline) - boardSearchTimeoutMargin/2).Milliseconds())
 		lockKey := fmt.Sprintf("board-search:%q:%q", tx.Organization, selection.ReporterPrincipalID)
-		const statement = `SELECT set_config('statement_timeout',$1,true) IS NOT NULL AND pg_try_advisory_xact_lock(hashtextextended($2,0))`
+		orgSlots := max(1, search.OrgSlots)
+		orgKey := fmt.Sprintf("board-search-org:%q", tx.Organization)
+		const statement = `SELECT CASE WHEN set_config('statement_timeout',$1,true) IS NOT NULL AND pg_try_advisory_xact_lock(hashtextextended($2,0)) THEN EXISTS (SELECT 1 FROM generate_series(0,$3::int-1) AS slot WHERE pg_try_advisory_xact_lock(hashtextextended($4||':'||slot::text,0)) LIMIT 1) ELSE false END`
 		if len(batches) > 0 {
-			batches[0].Queue(statement, fmt.Sprintf("%dms", milliseconds), lockKey).QueryRow(func(row pgx.Row) error {
+			batches[0].Queue(statement, fmt.Sprintf("%dms", milliseconds), lockKey, orgSlots, orgKey).QueryRow(func(row pgx.Row) error {
 				if err := row.Scan(search.Admitted); err != nil {
 					return err
 				}
@@ -446,7 +449,7 @@ func BeginSearch(ctx context.Context, tx pgcore.Transaction, search SearchTarget
 			return ctx, cancel, nil
 		}
 		var admitted bool
-		err := tx.DB.QueryRow(ctx, statement, fmt.Sprintf("%dms", milliseconds), lockKey).Scan(&admitted)
+		err := tx.DB.QueryRow(ctx, statement, fmt.Sprintf("%dms", milliseconds), lockKey, orgSlots, orgKey).Scan(&admitted)
 		if err != nil {
 			return ctx, cancel, pgcore.MapError(ctx, err)
 		}

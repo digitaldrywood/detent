@@ -60,6 +60,7 @@ func (s *session) boardSearchTargets() boardrecords.SearchTargets {
 	return boardrecords.SearchTargets{
 		Budget:        s.searchBudget,
 		DefaultBudget: defaultBoardSearchBudget,
+		OrgSlots:      s.searchOrgSlots,
 		Deadline:      &s.searchDeadline,
 		BudgetLimits:  &s.searchBudgetLimits,
 		Admitted:      &s.searchAdmitted,
