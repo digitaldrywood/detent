@@ -38,20 +38,23 @@ var (
 	runnerSetupURLCredentials    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/?#"]+@`)
 	runnerSetupPEMBegin          = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupPEMEnd            = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
-	runnerSetupQuotedSecretStart = regexp.MustCompile(`(?i)(?:'(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)=|"(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)=|["']?(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)["']?\s*[:=]\s*['"]|--(?:[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=))|\b(?:machine[ \t]+\S+|default)(?:[ \t]+(?:login|account)[ \t]+\S+)*[ \t]+password[ \t]+['"]|(?m:^[ \t]*(?:(?:login|account)[ \t]+\S+[ \t]+)*password[ \t]+['"]))`)
+	runnerSetupQuotedSecretStart = regexp.MustCompile(`(?i)(?:'(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)=|"(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)=|["']?(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)["']?\s*[:=]\s*['"]|["']?(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)["']?\s*:\s*\[|--(?:[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=))|\b(?:machine[ \t]+\S+|default)(?:[ \t]+(?:login|account)[ \t]+\S+)*[ \t]+password[ \t]+['"]|(?m:^[ \t]*(?:(?:login|account)[ \t]+\S+[ \t]+)*password[ \t]+['"]))`)
 	runnerSetupSourceLock        = workspace.AcquireSourceOperation
 )
 
 type runnerSetupOutput struct {
-	mu               sync.Mutex
-	data             []byte
-	pending          []byte
-	inPEM            bool
-	secretQuote      byte
-	secretEscaped    bool
-	secretTail       bool
-	secretStructured bool
-	truncated        bool
+	mu                 sync.Mutex
+	data               []byte
+	pending            []byte
+	inPEM              bool
+	secretQuote        byte
+	secretEscaped      bool
+	secretTail         bool
+	secretStructured   bool
+	secretArrayDepth   int
+	secretArrayQuote   byte
+	secretArrayEscaped bool
+	truncated          bool
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
@@ -91,6 +94,17 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 			}
 			b.inPEM = false
 			buf = buf[loc[1]:]
+			continue
+		}
+		if b.secretArrayDepth > 0 {
+			consumed, closed := consumeStructuredArrayBytes(buf, &b.secretArrayDepth, &b.secretArrayQuote, &b.secretArrayEscaped)
+			if !closed {
+				return nil
+			}
+			b.secretArrayDepth = 0
+			b.secretArrayQuote = 0
+			b.secretArrayEscaped = false
+			buf = buf[consumed:]
 			continue
 		}
 		if b.secretQuote != 0 {
@@ -134,6 +148,15 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 		}
 		match := buf[quotedLoc[0]:quotedLoc[1]]
 		quote := match[len(match)-1]
+		if quote == '[' {
+			b.appendRing(buf[:quotedLoc[0]])
+			b.appendRing([]byte("[redacted]"))
+			b.secretArrayDepth = 1
+			b.secretArrayQuote = 0
+			b.secretArrayEscaped = false
+			buf = buf[quotedLoc[1]:]
+			continue
+		}
 		switch quote {
 		case '=', ':':
 			if idx := bytes.IndexAny(match, `'"`); idx >= 0 {
@@ -148,6 +171,39 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 		buf = buf[quotedLoc[1]:]
 	}
 	return nil
+}
+
+func consumeStructuredArrayBytes(buf []byte, depth *int, quote *byte, escaped *bool) (int, bool) {
+	for i, c := range buf {
+		if *quote != 0 {
+			if *quote == '"' {
+				if *escaped {
+					*escaped = false
+					continue
+				}
+				if c == '\\' {
+					*escaped = true
+					continue
+				}
+			}
+			if c == *quote {
+				*quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			*quote = c
+		case '[':
+			*depth++
+		case ']':
+			*depth--
+			if *depth == 0 {
+				return i + 1, true
+			}
+		}
+	}
+	return len(buf), false
 }
 
 func consumeQuotedSecretBytes(buf []byte, quote byte, escaped *bool) (int, bool) {
@@ -208,7 +264,7 @@ func consumeSecretShellTail(buf []byte, escaped *bool, structured bool) (int, by
 
 func (b *runnerSetupOutput) processLine(line []byte) {
 	rem := b.consumeSecrets(line)
-	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && len(rem) > 0 {
+	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretArrayDepth == 0 && len(rem) > 0 {
 		b.appendRing(rem)
 	}
 }
@@ -220,7 +276,7 @@ func (b *runnerSetupOutput) flushOversizedPending() {
 		return
 	}
 	flush := len(rem) - runnerSetupPEMMarkerOverlap
-	if !b.inPEM && b.secretQuote == 0 && !b.secretTail {
+	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretArrayDepth == 0 {
 		b.appendRing(rem[:flush])
 	}
 	b.pending = append(b.pending[:0], rem[flush:]...)
@@ -246,14 +302,17 @@ func (b *runnerSetupOutput) appendRing(p []byte) {
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
 	snap := runnerSetupOutput{
-		data:             append([]byte(nil), b.data...),
-		pending:          append([]byte(nil), b.pending...),
-		inPEM:            b.inPEM,
-		secretQuote:      b.secretQuote,
-		secretEscaped:    b.secretEscaped,
-		secretTail:       b.secretTail,
-		secretStructured: b.secretStructured,
-		truncated:        b.truncated,
+		data:               append([]byte(nil), b.data...),
+		pending:            append([]byte(nil), b.pending...),
+		inPEM:              b.inPEM,
+		secretQuote:        b.secretQuote,
+		secretEscaped:      b.secretEscaped,
+		secretTail:         b.secretTail,
+		secretStructured:   b.secretStructured,
+		secretArrayDepth:   b.secretArrayDepth,
+		secretArrayQuote:   b.secretArrayQuote,
+		secretArrayEscaped: b.secretArrayEscaped,
+		truncated:          b.truncated,
 	}
 	b.mu.Unlock()
 	if len(snap.pending) > 0 {

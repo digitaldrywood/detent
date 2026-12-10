@@ -152,7 +152,7 @@ const (
 	problemSecretDoubleQuoted    = `(?:"(?:\\[\s\S]|[^"\\])*"|"(?:\\[^\r\n]|[^"\\\r\n])*)`
 	problemSecretShellTail       = `(?:\\[^\r\n]|` + problemSecretSingleQuoted + `|` + problemSecretDoubleQuoted + `|[^\s"'\\]+)*`
 	problemSecretShellValue      = `(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n]|[^\s"'\\]+)` + problemSecretShellTail
-	problemSecretStructuredArray = `\[(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|[^\]\r\n])*\]?`
+	problemSecretStructuredArray = `(?:\[(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|[^\]])*\]|\[(?:[\s,]*(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `))*[ \t,]*[^\]\r\n]*)`
 	problemSecretStructuredValue = `(?:` + problemSecretStructuredArray + `|(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n])(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n]|[^\s"'\\,}\]]+)*|[^\s"'\\]+` + problemSecretShellTail + `)`
 	problemBasicAuthSingleQuoted = `(?:'[^'\r\n:]*:[^']*'|'[^'\r\n:]*:[^'\r\n]*)`
 	problemBasicAuthDoubleQuoted = `(?:"(?:\\[^\r\n]|[^"\\\r\n:])*:(?:\\[\s\S]|[^"\\])*"|"(?:\\[^\r\n]|[^"\\\r\n:])*:(?:\\[^\r\n]|[^"\\\r\n])*)`
@@ -164,6 +164,7 @@ const (
 
 var problemSecrets = []*regexp.Regexp{
 	regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`),
+	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?\s*:\s*` + problemSecretStructuredArray),
 	regexp.MustCompile(`(?i)(?:(?:proxy-)?authorization|(?:set-)?cookie)\s*:[^\r\n]*`),
 	regexp.MustCompile(`(?i)'` + problemSecretKeyName + `=(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),
 	regexp.MustCompile(`(?i)"` + problemSecretKeyName + `=(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),
