@@ -845,11 +845,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			}
 		case request := <-o.credentialChanges:
 			state.syncWorkerProgress()
-			reqCtx := request.ctx
-			if reqCtx == nil {
-				reqCtx = ctx
-			}
-			scheduled, err := o.scheduleBackendCredentialProbe(reqCtx, &state, request.scope, request.at)
+			scheduled, err := o.scheduleBackendCredentialProbe(ctx, &state, request.scope, request.at)
 			request.reply <- backendCredentialChangeReply{scheduled: scheduled, err: err}
 			if err == nil && scheduled {
 				o.startTick(&state, request.at)

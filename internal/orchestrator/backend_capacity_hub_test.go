@@ -18,14 +18,14 @@ import (
 
 type memoryHubProviderOutageScheduling struct {
 	SchedulingSource
-	mu          sync.Mutex
-	now         func() time.Time
-	outages     map[string]providercapacity.Outage
-	claimsByID  map[string]Claimed
-	releasedIDs []string
-	onList      func() error
-	onReport    func(key string, mutation tracker.ProviderOutageMutation) error
-	onObserve   func(key string, mutation tracker.ProviderOutageMutation) error
+	mu                 sync.Mutex
+	now                func() time.Time
+	outages            map[string]providercapacity.Outage
+	claimsByID         map[string]Claimed
+	releasedIDs        []string
+	onList             func() error
+	onReport           func(key string, mutation tracker.ProviderOutageMutation) error
+	onObserve          func(key string, mutation tracker.ProviderOutageMutation) error
 	onRecover          func(key string, mutation tracker.ProviderOutageMutation) error
 	onClear            func(filter string) error
 	onCredentialChange func() error

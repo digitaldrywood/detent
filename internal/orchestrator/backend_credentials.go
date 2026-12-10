@@ -16,7 +16,6 @@ type backendCredentialChangeReply struct {
 }
 
 type backendCredentialChangeRequest struct {
-	ctx   context.Context
 	scope backendcapacity.Scope
 	at    time.Time
 	reply chan backendCredentialChangeReply
@@ -27,7 +26,6 @@ func (o *Orchestrator) BackendCredentialChanged(ctx context.Context, scope backe
 		ctx = context.Background()
 	}
 	request := backendCredentialChangeRequest{
-		ctx:   ctx,
 		scope: scope.Normalize(),
 		at:    o.clockNow(),
 		reply: make(chan backendCredentialChangeReply, 1),
