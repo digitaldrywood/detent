@@ -497,7 +497,7 @@ func TestConversationPublicationRechecksTokenExpiry(t *testing.T) {
 	if len(uploaded) == 0 {
 		t.Fatal("expired publication uploaded no objects")
 	}
-	var wantBytes int64 = beforeBytes
+	wantBytes := beforeBytes
 	if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
 		for _, ref := range uploaded {
 			object, err := r.ArchiveObjectByReference(t.Context(), ref)
