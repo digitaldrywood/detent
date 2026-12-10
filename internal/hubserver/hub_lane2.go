@@ -26,6 +26,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/workitemread"
+	"github.com/digitaldrywood/detent/internal/hubserver/workpage"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -609,6 +611,7 @@ func (s *Service) runnerClaimDeps() claimapi.Deps {
 		ReadCurrentChangePolicy:          readCurrentChangePolicyRows,
 		ReadReleaseDeliveryFacts:         readNativeClaimReleaseDeliveryFacts,
 		ReadReleaseDeliveryContractFacts: readReleaseDeliveryContractFacts,
+		PreviewBodyRead:                  s.previewBodyRead,
 		SpriteAllocationAllowed:          spriteAllocationRunnerAllowedFacts,
 		RefusedAPIError:                  s.RefusedAPIError,
 	}
@@ -628,6 +631,14 @@ func (s *Service) claimNativeIssueTenant(ctx context.Context, scope hubscope.Nat
 func (s *Service) readNativeClaimCandidates(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, now time.Time) (nativeClaimCandidateScan, error) {
 	scan, err := s.runnerClaimDeps().ReadNativeClaimCandidates(ctx, scope, request, now)
 	return nativeClaimCandidateScan{plans: scan.Plans, replay: scan.Replay, pageNext: scan.PageNext, cursor: scan.Cursor}, err
+}
+
+func (s *Service) previewBodyRead(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, revision tracker.Revision, changeID, versionID, body string) (*tracker.NativeRecoveryBodyRead, error) {
+	itemPath := "/api/v2/organizations/" + url.PathEscape(string(scope.Organization)) + "/projects/" + url.PathEscape(string(scope.Project)) + "/work-items/" + url.PathEscape(string(item))
+	return workitemread.IssueBodyRead(revision, changeID, versionID, body, func() (workpage.Cursor, []byte, error) {
+		_, cursor, key, err := s.readNativePageLimit(ctx, scope, itemPath, url.Values{"view": {"recovery"}}, 1, 1)
+		return cursor, key, err
+	})
 }
 
 func (s *Service) previewProviderCandidatesTenant(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeCapacityPreview, now time.Time) ([]byte, error) {

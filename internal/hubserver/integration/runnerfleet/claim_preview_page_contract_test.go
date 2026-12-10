@@ -1,10 +1,16 @@
 package runnerfleet_test
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -95,6 +101,149 @@ func TestNativeClaimPreviewPageBytes(t *testing.T) {
 	hubfixture.Decode(t, resp, &lease)
 	if lease.WorkItemID != largeID || lease.FencingToken == 0 || resp.Body.Len() > 1<<20 {
 		t.Fatalf("large candidate lease item=%s bytes=%d", lease.WorkItemID, resp.Body.Len())
+	}
+}
+
+func TestNativeClaimPreviewOversizedSchedulingInputs(t *testing.T) {
+	t.Parallel()
+	f := hubfixture.NewDefaultNative(t, hubfixture.Config{})
+	runner := hubfixture.PrepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+	runner.Enroll(t)
+	runner.ReportCapacity(t)
+
+	otherProject := hubfixture.NewNative(t, f.Hub, f.Project.OrganizationID, "Other project")
+	foreignProject := hubfixture.NewNativeInOrganization(t, f.Hub)
+
+	otherProjectRunner := hubfixture.PrepareRunner(t, otherProject, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+	otherProjectRunner.Enroll(t)
+	foreignRunner := hubfixture.PrepareRunner(t, foreignProject, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+	foreignRunner.Enroll(t)
+	noReadRunner := hubfixture.PrepareRunner(t, f, runnerauth.Heartbeat)
+	noReadRunner.Enroll(t)
+	peerRunner := hubfixture.PrepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+	peerRunner.Enroll(t)
+
+	large := f.Create(t, "Oversized scheduling candidate")
+	large.Body = strings.Repeat("\x01", 200<<10) + "\n\n```detent-agent\nschema: 1\nmodel: example-oversized-model\n```\n\n" + large.Body
+	large.Revision++
+	seedClaimPreviewRevision(t, f, large)
+
+	successor := f.Create(t, "Successor candidate")
+
+	request := tracker.NativeCapacityPreview{NativeClaim: tracker.NativeClaim{PolicyID: hubfixture.Policy().ID, MachineID: runner.Binding.MachineID}}
+
+	legacyResp := f.Hub.Request(t, http.MethodPost, f.Base+"/claims/preview", runner.Redemption.Credential, request)
+	if legacyResp.Code == http.StatusOK {
+		var legacyPage tracker.NativeCapacityPage
+		if err := json.Unmarshal(legacyResp.Body.Bytes(), &legacyPage); err == nil {
+			for _, item := range legacyPage.Items {
+				if item.WorkItemID == large.WorkItemID && item.Body == "" {
+					t.Fatal("legacy runner without fragment opt-in received omitted body")
+				}
+			}
+		}
+	}
+
+	encodedRequest, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previewReq := httptest.NewRequest(http.MethodPost, f.Base+"/claims/preview", bytes.NewReader(encodedRequest))
+	previewReq.Header.Set("Authorization", "Bearer "+runner.Redemption.Credential)
+	previewReq.Header.Set("Content-Type", "application/json")
+	previewReq.Header.Set("X-Detent-Preview-Body", "fragments")
+	previewResp := httptest.NewRecorder()
+	f.Hub.Handler().ServeHTTP(previewResp, previewReq)
+	hubfixture.RequireStatus(t, previewResp, http.StatusOK)
+	if previewResp.Body.Len() > 1<<20 {
+		t.Fatalf("preview page has %d bytes, exceeds 1 MiB limit", previewResp.Body.Len())
+	}
+
+	var page tracker.NativeCapacityPage
+	if err := json.Unmarshal(previewResp.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 2 {
+		t.Fatalf("preview items = %d, want 2 (large + successor)", len(page.Items))
+	}
+	if page.Items[0].WorkItemID != large.WorkItemID || page.Items[1].WorkItemID != successor.WorkItemID {
+		t.Fatalf("continuation order = [%s, %s], want [%s, %s]", page.Items[0].WorkItemID, page.Items[1].WorkItemID, large.WorkItemID, successor.WorkItemID)
+	}
+	gotLarge := page.Items[0]
+	if gotLarge.Body != "" || gotLarge.BodyRead == nil || !slices.Contains(gotLarge.OmittedFields, "body") {
+		t.Fatalf("oversized candidate did not use body fragments: body=%d read=%+v omitted=%v", len(gotLarge.Body), gotLarge.BodyRead, gotLarge.OmittedFields)
+	}
+	if !reflect.DeepEqual(gotLarge.IssueContract, large.IssueContract) || gotLarge.Actor.PrincipalID != large.Actor.PrincipalID || gotLarge.Revision != large.Revision || gotLarge.Title != large.Title || !gotLarge.DependencyReady {
+		t.Fatalf("oversized candidate lost scheduling metadata: got=%+v", gotLarge)
+	}
+
+	cursor := gotLarge.BodyRead.Cursor
+	for _, unauthorized := range []struct {
+		name   string
+		token  string
+		status int
+	}{
+		{name: "other organization runner", token: foreignRunner.Redemption.Credential, status: http.StatusUnauthorized},
+		{name: "unassigned project runner", token: otherProjectRunner.Redemption.Credential, status: http.StatusNotFound},
+		{name: "runner without read scope", token: noReadRunner.Redemption.Credential, status: http.StatusForbidden},
+		{name: "peer runner replaying cursor", token: peerRunner.Redemption.Credential, status: http.StatusUnprocessableEntity},
+	} {
+		t.Run(unauthorized.name, func(t *testing.T) {
+			path := f.Base + "/work-items/" + string(large.WorkItemID) + "?view=recovery&limit=1&cursor=" + url.QueryEscape(cursor)
+			resp := f.Hub.Request(t, http.MethodGet, path, unauthorized.token, nil)
+			if resp.Code != unauthorized.status {
+				t.Fatalf("status = %d, want %d (body=%s)", resp.Code, unauthorized.status, resp.Body.String())
+			}
+		})
+	}
+
+	var assembled []byte
+	fragments := 0
+	for int64(len(assembled)) < gotLarge.BodyRead.TotalBytes {
+		path := f.Base + "/work-items/" + string(large.WorkItemID) + "?view=recovery&limit=1&cursor=" + url.QueryEscape(cursor)
+		resp := f.Hub.Request(t, http.MethodGet, path, runner.Redemption.Credential, nil)
+		hubfixture.RequireStatus(t, resp, http.StatusOK)
+		if resp.Body.Len() > 1<<20 {
+			t.Fatalf("fragment %d has %d bytes, exceeds 1 MiB limit", fragments, resp.Body.Len())
+		}
+		var fragment tracker.NativeRecovery
+		hubfixture.Decode(t, resp, &fragment)
+		if fragment.Continuation == nil || fragment.Continuation.Section != "issue_body" || fragment.Continuation.Revision != large.Revision || fragment.Continuation.Offset != int64(len(assembled)) {
+			t.Fatalf("unexpected fragment %d: %+v", fragments, fragment.Continuation)
+		}
+		assembled = append(assembled, fragment.Continuation.Data...)
+		cursor = fragment.Continuation.NextCursor
+		fragments++
+	}
+	digest := sha256.Sum256(assembled)
+	if hex.EncodeToString(digest[:]) != gotLarge.BodyRead.SHA256 {
+		t.Fatal("assembled body digest mismatch")
+	}
+	var restoredBody string
+	if err := json.Unmarshal(assembled, &restoredBody); err != nil {
+		t.Fatalf("unmarshal restored body: %v", err)
+	}
+	if restoredBody != large.Body {
+		t.Fatal("restored body does not match stored revision")
+	}
+
+	claim := request.NativeClaim
+	claim.WorkItemID, claim.SessionID, claim.TTLSeconds = large.WorkItemID, "oversized-candidate", 90
+	claim.ProtocolMajor, claim.Capabilities = tracker.NativeProtocolMajor, []string{"native_issues", "scoped_collaboration"}
+	claimResp := f.Hub.Request(t, http.MethodPost, f.Base+"/claims", runner.Redemption.Credential, claim)
+	hubfixture.RequireStatus(t, claimResp, http.StatusOK)
+	var lease tracker.NativeLease
+	hubfixture.Decode(t, claimResp, &lease)
+	if lease.WorkItemID != large.WorkItemID || lease.FencingToken == 0 || claimResp.Body.Len() > 1<<20 {
+		t.Fatalf("oversized candidate lease item=%s fence=%d bytes=%d", lease.WorkItemID, lease.FencingToken, claimResp.Body.Len())
+	}
+
+	large.Revision++
+	seedClaimPreviewRevision(t, f, large)
+	stalePath := f.Base + "/work-items/" + string(large.WorkItemID) + "?view=recovery&limit=1&cursor=" + url.QueryEscape(gotLarge.BodyRead.Cursor)
+	staleResp := f.Hub.Request(t, http.MethodGet, stalePath, runner.Redemption.Credential, nil)
+	if staleResp.Code != http.StatusConflict {
+		t.Fatalf("stale revision cursor status = %d, want 409", staleResp.Code)
 	}
 }
 

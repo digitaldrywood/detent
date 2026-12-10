@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
@@ -46,7 +47,7 @@ func (p nativeClaimPreviewPage) finish(after tracker.WorkItemID) ([]byte, error)
 	return append(p, footer...), nil
 }
 
-func (p nativeClaimPreviewPage) add(issue nativeClaimPreviewIssue) (nativeClaimPreviewPage, bool, error) {
+func (p nativeClaimPreviewPage) add(issue nativeClaimPreviewIssue, bodyRead func(string) (*tracker.NativeRecoveryBodyRead, error)) (nativeClaimPreviewPage, bool, error) {
 	encoded, err := encodePreviewIssue(issue)
 	if err != nil {
 		return nil, false, err
@@ -58,12 +59,27 @@ func (p nativeClaimPreviewPage) add(issue nativeClaimPreviewIssue) (nativeClaimP
 			return nil, false, err
 		}
 	}
+	if len(nativePreviewPagePrefix)+len(encoded) > nativePreviewItemsBudget && bodyRead != nil && issue.Body != "" {
+		ref, err := bodyRead(issue.Body)
+		if err != nil {
+			return nil, false, err
+		}
+		issue.Body = ""
+		issue.BodyRead = ref
+		if !slices.Contains(issue.OmittedFields, "body") {
+			issue.OmittedFields = append(issue.OmittedFields, "body")
+		}
+		encoded, err = encodePreviewIssue(issue)
+		if err != nil {
+			return nil, false, err
+		}
+	}
 	if len(p) != len(nativePreviewPagePrefix) {
 		if len(p)+1+len(encoded) > nativePreviewItemsBudget {
 			return p, false, nil
 		}
 		p = append(p, ',')
-	} else if len(p)+len(encoded)+len(`]}`) > nativePreviewPageLimit {
+	} else if len(p)+len(encoded) > nativePreviewItemsBudget {
 		return nil, false, errPreviewInputsTooLarge
 	}
 	return append(p, encoded...), true, nil
@@ -72,7 +88,7 @@ func (p nativeClaimPreviewPage) add(issue nativeClaimPreviewIssue) (nativeClaimP
 func schedulingPreviewIssue(issue tracker.NativeIssue) tracker.NativeIssue {
 	projected := tracker.NativeIssue{
 		NativeReference: issue.NativeReference, Title: issue.Title, Body: issue.Body, State: issue.State,
-		Actor: tracker.Actor{PrincipalID: issue.Actor.PrincipalID}, IssueContract: issue.IssueContract,
+		Actor: tracker.Actor{Kind: issue.Actor.Kind, PrincipalID: issue.Actor.PrincipalID}, IssueContract: issue.IssueContract,
 		ReleaseDelivery: issue.ReleaseDelivery, ListChange: issue.ListChange,
 		CreatedAt: issue.CreatedAt, UpdatedAt: issue.UpdatedAt, ClosedAt: issue.ClosedAt, Terminal: issue.Terminal,
 		Priority: issue.Priority, Labels: issue.Labels, Assignees: issue.Assignees,

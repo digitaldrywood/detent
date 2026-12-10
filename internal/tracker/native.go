@@ -119,8 +119,9 @@ type NativeIssue struct {
 	Type               string              `json:"type,omitempty"`
 	ReportContext      *ReportContext      `json:"report_context,omitempty"`
 	Verification       *NativeVerification `json:"verification,omitempty"`
-	Title              string              `json:"title"`
-	Body               string              `json:"body"`
+	Title              string                  `json:"title"`
+	Body               string                  `json:"body"`
+	BodyRead           *NativeRecoveryBodyRead `json:"body_read,omitempty"`
 	Snippet            string              `json:"snippet,omitempty"`
 	SearchScore        float64             `json:"search_score,omitempty"`
 	State              string              `json:"state"`
