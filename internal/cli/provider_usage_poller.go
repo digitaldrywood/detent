@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"math/big"
+	"os"
 	"reflect"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/project"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 )
 
@@ -27,9 +29,15 @@ type providerWorkflowObservation struct {
 	config  workflowconfig.Config
 }
 
+type providerCapacityFileObservation struct {
+	path    string
+	reports []providercapacity.Report
+}
+
 type providerUsagePoller struct {
 	publishConfigs func(*providerConfigurationSnapshot)
 	workflows      map[string]providerWorkflowObservation
+	capacityFile   providerCapacityFileObservation
 	configuration  func() globalconfig.Config
 	usage          *runner.ProviderUsage
 	loadWorkflow   func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)
@@ -125,8 +133,32 @@ func (p *providerUsagePoller) pollOnce(ctx context.Context) {
 		return
 	}
 	p.workflows = workflows
+	snapshot := &providerConfigurationSnapshot{
+		backends:         backends,
+		routes:           routes,
+		capacityFilePath: cfg.Client.ProviderCapacityFile,
+	}
+	if cfg.Client.ProviderCapacityFile != "" {
+		reports, err := providercapacity.Load(cfg.Client.ProviderCapacityFile)
+		switch {
+		case err == nil:
+			p.capacityFile = providerCapacityFileObservation{path: cfg.Client.ProviderCapacityFile, reports: reports}
+			snapshot.capacityReports = reports
+		case errors.Is(err, os.ErrNotExist):
+			p.capacityFile = providerCapacityFileObservation{}
+		default:
+			p.logger.Warn("provider capacity file load failed", "error", safeProviderPollError(err))
+			if p.capacityFile.path == cfg.Client.ProviderCapacityFile && len(p.capacityFile.reports) > 0 {
+				snapshot.capacityReports = p.capacityFile.reports
+			} else {
+				snapshot.capacityErr = err
+			}
+		}
+	} else {
+		p.capacityFile = providerCapacityFileObservation{}
+	}
 	if p.publishConfigs != nil {
-		p.publishConfigs(&providerConfigurationSnapshot{backends, routes})
+		p.publishConfigs(snapshot)
 	}
 	for _, backendCfg := range backends {
 		if ctx.Err() != nil {
@@ -137,13 +169,19 @@ func (p *providerUsagePoller) pollOnce(ctx context.Context) {
 }
 
 func (p providerUsagePoller) pollBackend(ctx context.Context, backendCfg workflowconfig.AgentBackend) {
+	pollCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+	if pollCtx.Err() != nil {
+		return
+	}
 	backend, err := p.buildBackend(backendCfg)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		p.logger.Warn("provider status poll skipped", "backend", backendCfg.ID, "error", safeProviderPollError(err))
 		return
 	}
-	pollCtx, cancel := context.WithTimeout(ctx, p.timeout)
-	defer cancel()
 	if err := p.usage.PollProvider(pollCtx, backendCfg, backend, p.now().UTC()); err != nil {
 		if ctx.Err() != nil {
 			return

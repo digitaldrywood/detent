@@ -798,7 +798,7 @@ func claudeUsageConfigDir(command string) (string, bool) {
 	return dir, !strings.Contains(command, "CLAUDE_CONFIG_DIR=") || filepath.IsAbs(dir)
 }
 
-var piDirectCommandPattern = regexp.MustCompile(`^(?:(?:/usr/bin/)?env[ \t]+)?(?:PI_CODING_AGENT_DIR=(?:"((?:\$HOME|\$\{HOME\})?/[a-zA-Z0-9_./ -]*)"|'(/[^']*)'|(/[a-zA-Z0-9_./-]*))[ \t]+)?(?:/(?:[a-zA-Z0-9_.-]+/)*)?pi$`)
+var piDirectCommandPattern = regexp.MustCompile(`^(?:(?:/usr/bin/)?env[ \t]+)?(?:PI_CODING_AGENT_DIR=(?:"((?:\$HOME|\$\{HOME\})?/[a-zA-Z0-9_./ -]*)"|'(/[^']*)'|((?:\$HOME|\$\{HOME\}|~)?/[a-zA-Z0-9_./-]*))[ \t]+)?(?:/(?:[a-zA-Z0-9_.-]+/)*)?pi$`)
 
 func piAuthDirFromCommand(command string) (string, bool) {
 	if !piDirectCommandPattern.MatchString(command) {

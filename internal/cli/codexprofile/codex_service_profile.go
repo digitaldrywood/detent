@@ -12,6 +12,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/digitaldrywood/detent/internal/regularfile"
 	servicepkg "github.com/digitaldrywood/detent/internal/service"
 )
 
@@ -273,7 +274,7 @@ func userScopeSkillFiles(userHome string) ([]string, error) {
 }
 
 func writeWorkerCodexConfig(source string, destination string, disabledSkills []string) error {
-	raw, err := os.ReadFile(source)
+	raw, err := regularfile.ReadFile(source)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read Codex config %s: %w", source, err)
 	}

@@ -53,14 +53,22 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 		cfg := configuration()
 		var backends []workflowconfig.AgentBackend
 		var routes []runnerProviderRoute
+		var snapshot *providerConfigurationSnapshot
 		if probes.configs == nil {
 			backends, routes = runnerProviderConfigs(ctx, cfg, probes.workflow)
-		} else if snapshot := probes.configs(); snapshot != nil {
+		} else if snapshot = probes.configs(); snapshot != nil {
 			backends, routes = snapshot.backends, snapshot.routes
 		}
 		if cfg.Client.ProviderCapacityFile != "" {
-			reports, err := providercapacity.Load(cfg.Client.ProviderCapacityFile)
-			if err == nil {
+			var reports []providercapacity.Report
+			var err error
+			if probes.configs == nil {
+				reports, err = providercapacity.Load(cfg.Client.ProviderCapacityFile)
+			} else if snapshot != nil && snapshot.capacityFilePath == cfg.Client.ProviderCapacityFile {
+				reports = cloneProviderCapacityReports(snapshot.capacityReports)
+				err = snapshot.capacityErr
+			}
+			if err == nil && len(reports) > 0 {
 				for i := range reports {
 					for _, backend := range backends {
 						if backend.ID != reports[i].Backend {
@@ -82,7 +90,7 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 				reports = withProviderUsageAt(reports, usage, observedAt)
 				return reports, providercapacity.Validate(reports)
 			}
-			if !errors.Is(err, os.ErrNotExist) {
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return nil, err
 			}
 		}
@@ -190,8 +198,30 @@ func runnerProviderCommandIdentity(backend workflowconfig.AgentBackend) string {
 }
 
 type providerConfigurationSnapshot struct {
-	backends []workflowconfig.AgentBackend
-	routes   []runnerProviderRoute
+	backends         []workflowconfig.AgentBackend
+	routes           []runnerProviderRoute
+	capacityFilePath string
+	capacityReports  []providercapacity.Report
+	capacityErr      error
+}
+
+func cloneProviderCapacityReports(reports []providercapacity.Report) []providercapacity.Report {
+	if len(reports) == 0 {
+		return nil
+	}
+	cloned := slices.Clone(reports)
+	for i := range cloned {
+		cloned[i].Models = slices.Clone(cloned[i].Models)
+		cloned[i].ModelDetails = slices.Clone(cloned[i].ModelDetails)
+		cloned[i].UsageWindows = slices.Clone(cloned[i].UsageWindows)
+		if len(cloned[i].LocalBackends) > 0 {
+			cloned[i].LocalBackends = slices.Clone(cloned[i].LocalBackends)
+			for j := range cloned[i].LocalBackends {
+				cloned[i].LocalBackends[j].Models = slices.Clone(cloned[i].LocalBackends[j].Models)
+			}
+		}
+	}
+	return cloned
 }
 
 type runnerProviderRoute struct {

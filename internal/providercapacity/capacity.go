@@ -1,6 +1,7 @@
 package providercapacity
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/digitaldrywood/detent/internal/regularfile"
 )
 
 const MaxAge = 2 * time.Minute
@@ -308,15 +311,14 @@ func (r Report) Detail(model string) (ModelDetail, bool) {
 }
 
 func Load(path string) (reports []Report, resultErr error) {
-	file, err := os.Open(path)
+	raw, err := regularfile.ReadFileLimit(path, 256*1024+1)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("provider capacity report file is unavailable: %w", os.ErrNotExist)
 		}
 		return nil, errors.New("provider capacity report file is unavailable")
 	}
-	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
-	decoder := json.NewDecoder(io.LimitReader(file, 256*1024+1))
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&reports); err != nil {
 		return nil, errors.New("provider capacity report file must contain only the supported report fields")

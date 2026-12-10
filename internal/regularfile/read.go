@@ -7,14 +7,18 @@ import (
 )
 
 func ReadFile(path string) ([]byte, error) {
-	return read(path, os.OpenFile)
+	return read(path, os.OpenFile, 0)
+}
+
+func ReadFileLimit(path string, limit int64) ([]byte, error) {
+	return read(path, os.OpenFile, limit)
 }
 
 func ReadRootFile(root *os.Root, path string) ([]byte, error) {
-	return read(path, root.OpenFile)
+	return read(path, root.OpenFile, 0)
 }
 
-func read(path string, open func(string, int, os.FileMode) (*os.File, error)) ([]byte, error) {
+func read(path string, open func(string, int, os.FileMode) (*os.File, error), limit int64) ([]byte, error) {
 	file, err := open(path, os.O_RDONLY|nonblock, 0)
 	if err != nil {
 		return nil, err
@@ -26,6 +30,10 @@ func read(path string, open func(string, int, os.FileMode) (*os.File, error)) ([
 	if err != nil {
 		return nil, errors.Join(err, file.Close())
 	}
-	raw, err := io.ReadAll(file)
+	var reader io.Reader = file
+	if limit > 0 {
+		reader = io.LimitReader(file, limit)
+	}
+	raw, err := io.ReadAll(reader)
 	return raw, errors.Join(err, file.Close())
 }
