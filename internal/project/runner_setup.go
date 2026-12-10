@@ -34,18 +34,22 @@ const (
 )
 
 var (
-	runnerSetupURLCredentials = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/?#"]+@`)
-	runnerSetupPEMBegin       = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
-	runnerSetupPEMEnd         = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
-	runnerSetupSourceLock     = workspace.AcquireSourceOperation
+	runnerSetupURLCredentials    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/?#"]+@`)
+	runnerSetupPEMBegin          = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
+	runnerSetupPEMEnd            = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
+	runnerSetupQuotedSecretStart = regexp.MustCompile(`(?i)(?:'[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*=|"[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*=|["']?[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*["']?\s*[:=]\s*['"]|--[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*\s+['"])`)
+	runnerSetupSourceLock        = workspace.AcquireSourceOperation
 )
 
 type runnerSetupOutput struct {
-	mu        sync.Mutex
-	data      []byte
-	pending   []byte
-	inPEM     bool
-	truncated bool
+	mu            sync.Mutex
+	data          []byte
+	pending       []byte
+	inPEM         bool
+	secretQuote   byte
+	secretEscaped bool
+	secretTail    bool
+	truncated     bool
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
@@ -76,7 +80,7 @@ func (b *runnerSetupOutput) append(p []byte) {
 	}
 }
 
-func (b *runnerSetupOutput) consumePEMMarkers(buf []byte) []byte {
+func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 	for len(buf) > 0 {
 		if b.inPEM {
 			loc := runnerSetupPEMEnd.FindIndex(buf)
@@ -87,33 +91,113 @@ func (b *runnerSetupOutput) consumePEMMarkers(buf []byte) []byte {
 			buf = buf[loc[1]:]
 			continue
 		}
-		loc := runnerSetupPEMBegin.FindIndex(buf)
-		if loc == nil {
+		if b.secretQuote != 0 {
+			consumed, closed := consumeQuotedSecretBytes(buf, b.secretQuote, &b.secretEscaped)
+			if !closed {
+				return nil
+			}
+			b.secretQuote = 0
+			b.secretEscaped = false
+			b.secretTail = true
+			buf = buf[consumed:]
+			continue
+		}
+		if b.secretTail {
+			consumed, nextQuote, done := consumeSecretShellTail(buf, &b.secretEscaped)
+			buf = buf[consumed:]
+			if nextQuote != 0 {
+				b.secretTail = false
+				b.secretQuote = nextQuote
+				b.secretEscaped = false
+				continue
+			}
+			if !done {
+				return nil
+			}
+			b.secretTail = false
+			continue
+		}
+		pemLoc := runnerSetupPEMBegin.FindIndex(buf)
+		quotedLoc := runnerSetupQuotedSecretStart.FindIndex(buf)
+		if pemLoc == nil && quotedLoc == nil {
 			return buf
 		}
-		b.appendRing(buf[:loc[0]])
+		if pemLoc != nil && (quotedLoc == nil || pemLoc[0] <= quotedLoc[0]) {
+			b.appendRing(buf[:pemLoc[0]])
+			b.appendRing([]byte("[redacted]"))
+			b.inPEM = true
+			buf = buf[pemLoc[1]:]
+			continue
+		}
+		match := buf[quotedLoc[0]:quotedLoc[1]]
+		quote := match[len(match)-1]
+		if quote == '=' {
+			quote = match[0]
+		}
+		b.appendRing(buf[:quotedLoc[0]])
 		b.appendRing([]byte("[redacted]"))
-		b.inPEM = true
-		buf = buf[loc[1]:]
+		b.secretQuote = quote
+		b.secretEscaped = false
+		buf = buf[quotedLoc[1]:]
 	}
 	return nil
 }
 
+func consumeQuotedSecretBytes(buf []byte, quote byte, escaped *bool) (int, bool) {
+	for i, c := range buf {
+		if quote == '"' {
+			if *escaped {
+				*escaped = false
+				continue
+			}
+			if c == '\\' {
+				*escaped = true
+				continue
+			}
+		}
+		if c == quote {
+			return i + 1, true
+		}
+	}
+	return len(buf), false
+}
+
+func consumeSecretShellTail(buf []byte, escaped *bool) (int, byte, bool) {
+	for i, c := range buf {
+		if *escaped {
+			*escaped = false
+			if c == '\n' || c == '\r' {
+				return i, 0, true
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			return i + 1, c, false
+		case '\\':
+			*escaped = true
+		case ' ', '\t', '\n', '\r', ',', '}', ']':
+			return i, 0, true
+		}
+	}
+	return len(buf), 0, false
+}
+
 func (b *runnerSetupOutput) processLine(line []byte) {
-	rem := b.consumePEMMarkers(line)
-	if !b.inPEM && len(rem) > 0 {
+	rem := b.consumeSecrets(line)
+	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && len(rem) > 0 {
 		b.appendRing(rem)
 	}
 }
 
 func (b *runnerSetupOutput) flushOversizedPending() {
-	rem := b.consumePEMMarkers(b.pending)
+	rem := b.consumeSecrets(b.pending)
 	if len(rem) <= runnerSetupOutputLimit {
 		b.pending = append(b.pending[:0], rem...)
 		return
 	}
 	flush := len(rem) - runnerSetupPEMMarkerOverlap
-	if !b.inPEM {
+	if !b.inPEM && b.secretQuote == 0 && !b.secretTail {
 		b.appendRing(rem[:flush])
 	}
 	b.pending = append(b.pending[:0], rem[flush:]...)
@@ -139,10 +223,13 @@ func (b *runnerSetupOutput) appendRing(p []byte) {
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
 	snap := runnerSetupOutput{
-		data:      append([]byte(nil), b.data...),
-		pending:   append([]byte(nil), b.pending...),
-		inPEM:     b.inPEM,
-		truncated: b.truncated,
+		data:          append([]byte(nil), b.data...),
+		pending:       append([]byte(nil), b.pending...),
+		inPEM:         b.inPEM,
+		secretQuote:   b.secretQuote,
+		secretEscaped: b.secretEscaped,
+		secretTail:    b.secretTail,
+		truncated:     b.truncated,
 	}
 	b.mu.Unlock()
 	if len(snap.pending) > 0 {
@@ -286,6 +373,8 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		hashRoot           string
 		hashRevision       string
 		marker             string
+		directMarker       string
+		managedMarkerName  string
 		gitCommonDir       string
 		managedWorktreeDir string
 		directDir          string
@@ -307,13 +396,15 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		}
 		managedWorktreeDir = runnerSetupManagedWorktreeDir(gitCommonDir, s.runnerID, cfg.ID)
 		if s.store != nil {
-			marker = runnerSetupMarkerForOwner(gitCommonDir, s.runnerID, cfg.ID)
+			directMarker = runnerSetupMarkerForOwner(gitCommonDir, s.runnerID, cfg.ID)
+			managedMarkerName = runnerSetupManagedMarkerName(s.runnerID, cfg.ID)
 		}
 		directDir, directHeadMatches = runnerSetupDirectRootAtRevision(ctx, cfg.Workdir, workflow.Definition.Revision, hooks.RunnerSetup)
 		if directHeadMatches && runnerSetupCheckoutIsClean(ctx, directDir) {
 			useDirect = true
 			execDir = directDir
 			hashRoot = filepath.Clean(directDir)
+			marker = directMarker
 		} else {
 			hashRoot = filepath.Clean(managedWorktreeDir)
 		}
@@ -340,12 +431,15 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		}
 		if useWorkflowRef && !useDirect && directHeadMatches {
 			directHash := runnerSetupHash(hooks.Shell, filepath.Clean(directDir), hashRevision, content)
-			if previous == directHash && runnerSetupMarkerMatches(marker, directHash) {
+			if previous == directHash && runnerSetupMarkerMatches(directMarker, directHash) {
 				return nil
 			}
 		}
-		checkoutReady := !useWorkflowRef || useDirect || runnerSetupManagedDirExists(managedWorktreeDir)
-		if previous == hash && runnerSetupMarkerMatches(marker, hash) && checkoutReady {
+		if useWorkflowRef && !useDirect {
+			if previous == hash && runnerSetupManagedCheckoutReady(ctx, managedWorktreeDir, gitCommonDir, hashRevision, hooks.RunnerSetup, managedMarkerName, hash, s.logger) {
+				return nil
+			}
+		} else if previous == hash && runnerSetupMarkerMatches(marker, hash) {
 			return nil
 		}
 		if err := s.store.SetProjectRunnerSetupHash(ctx, s.runnerID, cfg.ID, ""); err != nil {
@@ -395,7 +489,13 @@ func (s *RunnerSetup) Prepare(ctx context.Context, cfg globalconfig.Project) (er
 		}
 		return fmt.Errorf("runner project setup %s: %w", hooks.RunnerSetup, err)
 	}
-	if marker != "" {
+	if useWorkflowRef && !useDirect {
+		if managedMarkerName != "" {
+			if err := writeRunnerSetupManagedMarker(execDir, managedMarkerName, hash); err != nil {
+				return fmt.Errorf("record runner project setup in checkout: %w", err)
+			}
+		}
+	} else if marker != "" {
 		if err := os.WriteFile(marker, []byte(hash), 0o600); err != nil {
 			return fmt.Errorf("record runner project setup in checkout: %w", err)
 		}
@@ -721,6 +821,10 @@ func runnerSetupFindWorktreeAdminDir(ctx context.Context, worktreeDir, gitCommon
 	if gitCommonDir == "" || worktreeDir == "" {
 		return ""
 	}
+	ownerName := filepath.Base(filepath.Clean(worktreeDir))
+	if ownerName == "" || ownerName == "." || ownerName == ".." || !filepath.IsLocal(ownerName) {
+		return ""
+	}
 	target := runnerSetupCanonicalWorktreePath(worktreeDir)
 	worktreesRoot := runnerSetupCanonicalPath(filepath.Join(gitCommonDir, "worktrees"))
 	root, err := os.OpenRoot(worktreesRoot)
@@ -732,17 +836,8 @@ func runnerSetupFindWorktreeAdminDir(ctx context.Context, worktreeDir, gitCommon
 			logger.Warn("close runner project setup worktrees root failed", "error", closeErr)
 		}
 	}()
-	entries, err := os.ReadDir(worktreesRoot)
-	if err != nil {
-		return ""
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		if runnerSetupAdminMatchesWorktree(root, worktreesRoot, entry.Name(), target) {
-			return filepath.Join(worktreesRoot, entry.Name())
-		}
+	if runnerSetupAdminMatchesWorktree(root, worktreesRoot, ownerName, target) {
+		return filepath.Join(worktreesRoot, ownerName)
 	}
 	return ""
 }
@@ -872,6 +967,48 @@ func runnerSetupLocalContent(dir, script string) (string, []byte, error) {
 		return "", nil, fmt.Errorf("read runner project setup: %w", err)
 	}
 	return root, content, nil
+}
+
+func runnerSetupManagedMarkerName(runnerID, projectID string) string {
+	return ".detent-runner-setup-" + runnerSetupOwnerKey(runnerID, projectID) + ".marker"
+}
+
+func writeRunnerSetupManagedMarker(worktreeDir, markerName, hash string) error {
+	root, err := os.OpenRoot(worktreeDir)
+	if err != nil {
+		return err
+	}
+	writeErr := root.WriteFile(markerName, []byte(hash), 0o600)
+	return errors.Join(writeErr, root.Close())
+}
+
+func runnerSetupManagedCheckoutReady(ctx context.Context, worktreeDir, gitCommonDir, revision, script, markerName, hash string, logger *slog.Logger) bool {
+	if !runnerSetupManagedDirExists(worktreeDir) {
+		return false
+	}
+	if markerName != "" {
+		root, err := os.OpenRoot(worktreeDir)
+		if err != nil {
+			return false
+		}
+		recorded, readErr := root.ReadFile(markerName)
+		closeErr := root.Close()
+		if closeErr != nil && logger != nil {
+			logger.Warn("close runner project setup checkout failed", "error", closeErr)
+		}
+		if readErr != nil || string(recorded) != hash {
+			return false
+		}
+	}
+	if runnerSetupWorktreeAdminDir(ctx, worktreeDir, gitCommonDir, logger) == "" {
+		return false
+	}
+	head, err := runRunnerSetupGitOutput(ctx, worktreeDir, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil || strings.TrimSpace(string(head)) != revision {
+		return false
+	}
+	_, err = validateRunnerSetupPath(worktreeDir, script)
+	return err == nil
 }
 
 func runnerSetupMarkerForOwner(gitDir, runnerID, projectID string) string {

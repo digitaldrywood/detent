@@ -531,6 +531,23 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 					t.Fatalf("checkout-relative CLI after managed setup checkout recreation = %q, err = %v", out, err)
 				}
 
+				if err := os.RemoveAll(setupCheckoutDir); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(setupCheckoutDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := setup.Prepare(t.Context(), cfg); err != nil {
+					t.Fatalf("Prepare after empty replacement managed setup directory failed: %v", err)
+				}
+				gotTrace, err = os.ReadFile(traceFile)
+				if err != nil || strings.Count(string(gotTrace), "\n") != 3 {
+					t.Fatalf("setup runs after empty replacement managed setup directory = %q, err = %v; want 3", gotTrace, err)
+				}
+				if out, err := exec.CommandContext(t.Context(), installedCLI).Output(); err != nil || string(out) != "cli-ready" {
+					t.Fatalf("checkout-relative CLI after empty replacement managed setup directory = %q, err = %v", out, err)
+				}
+
 				updateDir := filepath.Join(t.TempDir(), "update-helper")
 				runWorkflowSourceGit(t, repo, "worktree", "add", updateDir, "newer-setup")
 				writeFile(updateDir, "package.json", `{"name":"example","version":"3.0.0"}`)
@@ -547,15 +564,15 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 					t.Fatalf("manifest after ref advance = %q, err = %v; want version 3.0.0", gotManifest, err)
 				}
 				gotTrace, err = os.ReadFile(traceFile)
-				if err != nil || strings.Count(string(gotTrace), "\n") != 3 {
-					t.Fatalf("setup runs after ref advance = %q, err = %v; want 3", gotTrace, err)
+				if err != nil || strings.Count(string(gotTrace), "\n") != 4 {
+					t.Fatalf("setup runs after ref advance = %q, err = %v; want 4", gotTrace, err)
 				}
 				if err := setup.Prepare(t.Context(), cfg); err != nil {
 					t.Fatalf("cached Prepare after ref advance failed: %v", err)
 				}
 				gotTrace, err = os.ReadFile(traceFile)
-				if err != nil || strings.Count(string(gotTrace), "\n") != 3 {
-					t.Fatalf("reused setup runs after ref advance = %q, err = %v; want 3", gotTrace, err)
+				if err != nil || strings.Count(string(gotTrace), "\n") != 4 {
+					t.Fatalf("reused setup runs after ref advance = %q, err = %v; want 4", gotTrace, err)
 				}
 			}
 
@@ -763,6 +780,36 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 			t.Fatalf("active worktree HEAD = %q, want %q", gotHead, baseHead)
 		}
 		runWorkflowSourceGit(t, repo, "worktree", "remove", "--force", activeDir)
+	})
+
+	t.Run("worktree registration lookup stays scoped to managed checkout owner", func(t *testing.T) {
+		repo := initWorkflowSourceRepo(t)
+		commonDir, err := runnerSetupGitCommonDir(t.Context(), repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		managedDir := runnerSetupManagedWorktreeDir(commonDir, "runner-scoped-lookup", "project-scoped-lookup")
+		unrelatedAdmin := filepath.Join(commonDir, "worktrees", "unrelated-attempt")
+		if err := os.MkdirAll(unrelatedAdmin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(unrelatedAdmin, "gitdir"), []byte(filepath.Join(managedDir, ".git")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := runnerSetupFindWorktreeAdminDir(t.Context(), managedDir, commonDir, nil); got != "" {
+			t.Fatalf("runnerSetupFindWorktreeAdminDir() = %q, want empty when only unrelated registration exists", got)
+		}
+
+		ownerAdmin := filepath.Join(commonDir, "worktrees", filepath.Base(managedDir))
+		if err := os.MkdirAll(ownerAdmin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ownerAdmin, "gitdir"), []byte(filepath.Join(managedDir, ".git")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := runnerSetupFindWorktreeAdminDir(t.Context(), managedDir, commonDir, nil); got != ownerAdmin {
+			t.Fatalf("runnerSetupFindWorktreeAdminDir() = %q, want %q", got, ownerAdmin)
+		}
 	})
 
 	t.Run("separate runners sharing linked checkouts preserve installed tools", func(t *testing.T) {
@@ -1003,6 +1050,68 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			if strings.Contains(logs.String(), leaked) {
 				t.Fatalf("log leaked multiline PEM fragment %q: %s", leaked, logs.String())
 			}
+		}
+	})
+
+	t.Run("multiline quoted password spanning truncation boundary", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			opening   string
+			shortTail string
+			closing   string
+		}{
+			{
+				name:      "double quoted",
+				opening:   `PASSWORD="first-line` + "\n" + strings.Repeat("middle-secret-line\n", 4),
+				shortTail: "shortPass99",
+				closing:   "\"\n",
+			},
+			{
+				name:      "single quoted",
+				opening:   "+ PASSWORD='first-line\n" + strings.Repeat("middle-secret-line\n", 4),
+				shortTail: "shortSingle99",
+				closing:   "'\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				cfg := globalconfig.Project{ID: "project-diag-quoted-ml", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+				if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				secretTail := tc.shortTail + tc.closing
+				tailPadLen := runnerSetupOutputLimit - len(secretTail) - len(boundaryTailErr) - 20
+				tailPad := strings.Repeat("pad ", (tailPadLen-1)/4)
+				tailPad += strings.Repeat(" ", tailPadLen-1-len(tailPad)) + "\n"
+				payload := strings.Repeat("p", 200) + "\n" + tc.opening + secretTail + tailPad + boundaryTailErr
+				if err := os.WriteFile(filepath.Join(root, "quoted-stderr.txt"), []byte(payload), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat quoted-stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&logs, nil))
+				setup := NewRunnerSetup("runner-diag", nil, logger)
+
+				err := setup.Prepare(t.Context(), cfg)
+				if err == nil {
+					t.Fatal("expected setup failure")
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("error missing later diagnostic: %q", msg)
+				}
+				if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("log missing later diagnostic: %s", logs.String())
+				}
+				if strings.Contains(msg, tc.shortTail) {
+					t.Fatalf("error leaked multiline quoted secret continuation %q: %q", tc.shortTail, msg)
+				}
+				if strings.Contains(logs.String(), tc.shortTail) {
+					t.Fatalf("log leaked multiline quoted secret continuation %q: %s", tc.shortTail, logs.String())
+				}
+			})
 		}
 	})
 
