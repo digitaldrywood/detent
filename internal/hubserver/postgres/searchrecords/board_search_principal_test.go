@@ -14,9 +14,13 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgstoretest"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/searchstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
@@ -30,9 +34,31 @@ type principalSearchGate struct {
 	once           sync.Once
 }
 
+type searchQueryLogKey struct{}
+
+type searchQueryLog struct {
+	mu      sync.Mutex
+	queries []string
+}
+
+func (l *searchQueryLog) record(sql string) {
+	l.mu.Lock()
+	l.queries = append(l.queries, sql)
+	l.mu.Unlock()
+}
+
+func (l *searchQueryLog) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.queries...)
+}
+
 type principalSearchTracer struct{}
 
 func (principalSearchTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, query pgx.TraceQueryStartData) context.Context {
+	if log, ok := ctx.Value(searchQueryLogKey{}).(*searchQueryLog); ok {
+		log.record(query.SQL)
+	}
 	if gate, ok := ctx.Value(principalSearchGateKey{}).(*principalSearchGate); ok && strings.Contains(query.SQL, "terms @@") {
 		gate.once.Do(func() {
 			close(gate.ready)
@@ -61,8 +87,110 @@ func (d *firedDeadline) Err() error {
 	}
 }
 
+func assertNoSearchScanExecuted(t *testing.T, queries []string) {
+	t.Helper()
+	for _, sql := range queries {
+		for _, forbidden := range []string{"native_work_item_search", "native_work_item_fingerprints", "native_board_sequences"} {
+			if strings.Contains(sql, forbidden) {
+				t.Fatalf("refused search executed %s query: %s", forbidden, sql)
+			}
+		}
+	}
+}
+
+func seedMemberServiceCredentials(t *testing.T, f searchFixture, org tracker.OrganizationID, count int) []tracker.Actor {
+	t.Helper()
+	ctx := t.Context()
+	now := pgstoretest.HistoryAt()
+	actors := make([]tracker.Actor, 0, count)
+	if err := f.repository.WriteTenant(ctx, org, corestore.Background, func(w tenantstore.Writer) error {
+		for i := range count {
+			id := fmt.Sprintf("key_svc_%s_%d", org, i+1)
+			cred := accessstore.Credential{
+				OrganizationID: org,
+				ID:             id,
+				Name:           fmt.Sprintf("service-%d", i+1),
+				Hash:           fmt.Sprintf("hash_%s_%d", org, i+1),
+				Fingerprint:    fmt.Sprintf("fp_%s_%d", org, i+1),
+				Scope:          "operator",
+				NativeOnly:     true,
+				CreatedAt:      now,
+				UpdatedAt:      now,
+				UserID:         "first",
+				MembershipID:   "membership_first",
+				KeyScope:       string(apikey.ScopeRead),
+				ProjectAccess:  "selected",
+				Kind:           "service",
+			}
+			if err := w.CreateAccessCredential(ctx, cred); err != nil {
+				return err
+			}
+			actor := hubauth.Actor(hubauth.Credential{
+				ID:               cred.ID,
+				HostedMembership: cred.MembershipID,
+				HostedPrincipal:  "first",
+				HostedKeyScope:   apikey.Scope(cred.KeyScope),
+				HostedKeyKind:    cred.Kind,
+			}, org)
+			if actor.Kind != "integration" || actor.PrincipalID != cred.ID || actor.ViaKey != cred.ID {
+				return fmt.Errorf("unexpected service actor for %s: %+v", cred.ID, actor)
+			}
+			actors = append(actors, actor)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var ownedCount int
+	if err := f.admin.QueryRowContext(ctx, `SELECT count(*) FROM api_tokens WHERE organization_id=$1 AND hosted_user_id='first' AND hosted_membership_id='membership_first' AND key_kind='service'`, org).Scan(&ownedCount); err != nil {
+		t.Fatal(err)
+	}
+	if ownedCount != count {
+		t.Fatalf("tenant %s service credentials owned by member first = %d, want %d", org, ownedCount, count)
+	}
+	return actors
+}
+
+func seedBoardSearchProjectActor(t *testing.T, f searchFixture, org tracker.OrganizationID, project tracker.ProjectID, actor tracker.Actor, ids []tracker.NativeWorkItemID) {
+	t.Helper()
+	ctx := t.Context()
+	if err := f.repository.WriteTenant(ctx, org, corestore.Background, func(w tenantstore.Writer) error {
+		_, err := w.CreateProjectRecord(ctx, projectstore.Record{Core: corestore.Project{OrganizationID: org, ID: project, Name: "Example " + string(project), Profile: "native"}, States: []tracker.NativeState{{Name: "Todo", Dispatchable: true}}})
+		if err != nil {
+			return err
+		}
+		for index, id := range ids {
+			if _, err := w.CreateWorkItem(ctx, corestore.WorkItem{OrganizationID: org, ProjectID: project, NativeID: id, Number: int64(index + 1), Title: "Example", ActorKind: new(actor.Kind), ActorPrincipalID: new(actor.PrincipalID), WorkflowStateName: new("Todo")}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for index, id := range ids {
+		ref, err := f.objects.StoreDetail(ctx, string(org), []byte(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.repository.WriteTenant(ctx, org, corestore.Background, func(w tenantstore.Writer) error {
+			issue := &tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: org, ProjectID: project, WorkItemID: id, Revision: 1, Number: index + 1}, Title: "Example", State: "Todo", CreatedAt: pgstoretest.HistoryAt(), UpdatedAt: pgstoretest.HistoryAt(), Actor: actor}
+			row := viewstore.BoardRecord{OrganizationID: org, ProjectID: project, WorkItemID: id, SourceRevision: 1, ActorPrincipalID: actor.PrincipalID, Position: viewstore.BoardPosition{State: "Todo", Identifier: string(id)}, CreatedAt: pgstoretest.HistoryAt(), UpdatedAt: pgstoretest.HistoryAt(), Payload: ref, PageIssue: issue, ListIssue: issue, ReporterRelations: &viewstore.BoardReporterRelations{}, Display: viewstore.BoardDisplay{Ready: true, Exact: true, Title: issue.Title, Actor: issue.Actor}}
+			if err := w.ReplaceBoardItem(ctx, viewstore.BoardUpdate{ProjectID: project, WorkItemID: id, ExpectedRevision: 1, Current: &row}); err != nil {
+				return err
+			}
+			full := *issue
+			full.Body = "abcabcabcabcabc"
+			return publishSearchBody(ctx, f, w, full)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestBoardSearchPrincipalAdmission(t *testing.T) {
-	poolConfig := postgres.PoolConfig{MaxConnections: 6, ServingConnections: 4, BackgroundConnections: 1}
+	poolConfig := postgres.PoolConfig{MaxConnections: 5, ServingConnections: 3, BackgroundConnections: 1}
 	f := newBoardSearchFixtureWithPool(t, poolConfig)
 	ctx := t.Context()
 	for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
@@ -119,17 +247,17 @@ func TestBoardSearchPrincipalAdmission(t *testing.T) {
 					t.Fatalf("hostile search failed before acquiring admission: %v", hostileErr)
 				}
 				for _, model := range []bool{false, true} {
-					read := func(tenant tracker.OrganizationID, selection viewstore.BoardSelection) error {
-						return repository.ReadTenant(ctx, tenant, corestore.Serving, func(r tenantstore.Reader) error {
+					read := func(readCtx context.Context, tenant tracker.OrganizationID, selection viewstore.BoardSelection) error {
+						return repository.ReadTenant(readCtx, tenant, corestore.Serving, func(r tenantstore.Reader) error {
 							var rows []viewstore.BoardRecord
 							var err error
 							if model {
 								page, readErr := r.(interface {
 									BoardModelPages(context.Context, viewstore.BoardSelection, *viewstore.BoardSelection, accessstore.Authority) (viewstore.BoardModelPage, error)
-								}).BoardModelPages(ctx, selection, nil, accessstore.Authority{})
+								}).BoardModelPages(readCtx, selection, nil, accessstore.Authority{})
 								rows, err = page.Records, readErr
 							} else {
-								rows, err = r.BoardPage(ctx, selection)
+								rows, err = r.BoardPage(readCtx, selection)
 							}
 							if err == nil && (len(rows) != 1 || rows[0].OrganizationID != tenant || rows[0].ProjectID != selection.ProjectID || rows[0].PageIssue.Actor.PrincipalID != selection.ReporterPrincipalID) {
 								return fmt.Errorf("search returned unexpected reporter rows: %+v", rows)
@@ -137,20 +265,30 @@ func TestBoardSearchPrincipalAdmission(t *testing.T) {
 							return err
 						})
 					}
-					same := viewstore.BoardSelection{ProjectID: "prj_first", SearchText: "example", Limit: 1, Reporter: true, ReporterPrincipalID: "example"}
-					if err := read(org, same); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, searchstore.ErrBusy) {
+					same := viewstore.BoardSelection{ProjectID: "prj_first", SearchText: "example", SearchRanked: model, Limit: 1, Reporter: true, ReporterPrincipalID: "example"}
+					log := &searchQueryLog{}
+					if err := read(context.WithValue(ctx, searchQueryLogKey{}, log), org, same); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, searchstore.ErrBusy) {
 						t.Fatalf("model=%t same principal escaped concurrency bound: %v", model, err)
+					}
+					assertNoSearchScanExecuted(t, log.snapshot())
+					if model {
+						fpLog := &searchQueryLog{}
+						fp := viewstore.BoardSelection{ProjectID: "prj_first", Fingerprint: "example-key", SearchRanked: true, Limit: 1, Reporter: true, ReporterPrincipalID: "example"}
+						if err := read(context.WithValue(ctx, searchQueryLogKey{}, fpLog), org, fp); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, searchstore.ErrBusy) {
+							t.Fatalf("ranked fingerprint same principal escaped concurrency bound: %v", err)
+						}
+						assertNoSearchScanExecuted(t, fpLog.snapshot())
 					}
 					other := same
 					other.ProjectID, other.ReporterPrincipalID = "prj_second", "another"
-					if err := read(org, other); err != nil {
+					if err := read(ctx, org, other); err != nil {
 						t.Fatalf("model=%t second principal in same tenant starved: %v", model, err)
 					}
 					otherTenant := tracker.OrganizationID("org_first")
 					if org == otherTenant {
 						otherTenant = "org_second"
 					}
-					if err := read(otherTenant, same); err != nil {
+					if err := read(ctx, otherTenant, same); err != nil {
 						t.Fatalf("model=%t same principal in other tenant starved: %v", model, err)
 					}
 				}
@@ -241,14 +379,19 @@ func TestBoardSearchBoundsAggregateOccupancyAcrossTenants(t *testing.T) {
 		}
 	}
 
-	t.Run("serving_4_bounds_service_principals_and_preserves_serving_reads_writes", func(t *testing.T) {
+	t.Run("serving_4_bounds_one_members_service_principals_and_preserves_serving_reads_writes", func(t *testing.T) {
 		poolConfig := postgres.PoolConfig{MaxConnections: 6, ServingConnections: 4, BackgroundConnections: 1}
 		f := newBoardSearchFixtureWithPool(t, poolConfig)
 		ctx := t.Context()
+		actorsByOrg := map[tracker.OrganizationID][]tracker.Actor{}
 		for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
-			seedBoardSearchProject(t, f, org, "prj_svc_1", "svc_1", []tracker.NativeWorkItemID{"wi_svc_1"})
-			seedBoardSearchProject(t, f, org, "prj_svc_2", "svc_2", []tracker.NativeWorkItemID{"wi_svc_2"})
-			seedBoardSearchProject(t, f, org, "prj_svc_3", "svc_3", []tracker.NativeWorkItemID{"wi_svc_3"})
+			actors := seedMemberServiceCredentials(t, f, org, 3)
+			actorsByOrg[org] = actors
+			for i, actor := range actors {
+				project := tracker.ProjectID(fmt.Sprintf("prj_svc_%d", i+1))
+				item := tracker.NativeWorkItemID(fmt.Sprintf("wi_svc_%d", i+1))
+				seedBoardSearchProjectActor(t, f, org, project, actor, []tracker.NativeWorkItemID{item})
+			}
 		}
 		config := f.pool.Config()
 		config.ConnConfig.Tracer = multitracer.New(config.ConnConfig.Tracer, principalSearchTracer{})
@@ -268,21 +411,33 @@ func TestBoardSearchBoundsAggregateOccupancyAcrossTenants(t *testing.T) {
 			}
 		})
 
-		stop1 := startHostileSearch(t, repository, "org_first", "prj_svc_1", "svc_1")
-		stop2 := startHostileSearch(t, repository, "org_first", "prj_svc_2", "svc_2")
+		orgFirstActors := actorsByOrg["org_first"]
+		orgSecondActors := actorsByOrg["org_second"]
 
-		third := viewstore.BoardSelection{ProjectID: "prj_svc_3", SearchText: "example", Limit: 1, Reporter: true, ReporterPrincipalID: "svc_3"}
+		stop1 := startHostileSearch(t, repository, "org_first", "prj_svc_1", orgFirstActors[0].PrincipalID)
+		stop2 := startHostileSearch(t, repository, "org_first", "prj_svc_2", orgFirstActors[1].PrincipalID)
+
+		third := viewstore.BoardSelection{ProjectID: "prj_svc_3", SearchText: "example", SearchRanked: true, Limit: 1, Reporter: true, ReporterPrincipalID: orgFirstActors[2].PrincipalID}
 		for _, model := range []bool{false, true} {
-			if err := readSearch(ctx, repository, "org_first", third, model); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, searchstore.ErrBusy) {
-				t.Fatalf("model=%t third distinct service principal escaped org aggregate cap: %v", model, err)
+			log := &searchQueryLog{}
+			if err := readSearch(context.WithValue(ctx, searchQueryLogKey{}, log), repository, "org_first", third, model); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, searchstore.ErrBusy) {
+				t.Fatalf("model=%t third service principal of same member escaped org aggregate cap: %v", model, err)
 			}
+			assertNoSearchScanExecuted(t, log.snapshot())
 		}
+		fpLog := &searchQueryLog{}
+		thirdFP := viewstore.BoardSelection{ProjectID: "prj_svc_3", Fingerprint: "example-key", SearchRanked: true, Limit: 1, Reporter: true, ReporterPrincipalID: orgFirstActors[2].PrincipalID}
+		if err := readSearch(context.WithValue(ctx, searchQueryLogKey{}, fpLog), repository, "org_first", thirdFP, true); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, searchstore.ErrBusy) {
+			t.Fatalf("ranked fingerprint third service principal escaped org aggregate cap: %v", err)
+		}
+		assertNoSearchScanExecuted(t, fpLog.snapshot())
 
 		verifyOrdinaryServingReadWrite(t, repository, "org_first", "wi_serving_write_1", 100)
 		verifyOrdinaryServingReadWrite(t, repository, "org_second", "wi_serving_write_2", 100)
 
+		secondTenantThird := viewstore.BoardSelection{ProjectID: "prj_svc_3", SearchText: "example", SearchRanked: true, Limit: 1, Reporter: true, ReporterPrincipalID: orgSecondActors[2].PrincipalID}
 		for _, model := range []bool{false, true} {
-			if err := readSearch(ctx, repository, "org_second", third, model); err != nil {
+			if err := readSearch(ctx, repository, "org_second", secondTenantThird, model); err != nil {
 				t.Fatalf("model=%t second tenant search starved by org_first cap: %v", model, err)
 			}
 		}
@@ -297,17 +452,23 @@ func TestBoardSearchBoundsAggregateOccupancyAcrossTenants(t *testing.T) {
 			}
 		}
 		if err := readSearch(ctx, repository, "org_first", third, false); err != nil {
-			t.Fatalf("third principal could not search after slots were released: %v", err)
+			t.Fatalf("third service principal could not search after slots were released: %v", err)
 		}
 	})
 
-	t.Run("serving_2_bounds_org_to_one_slot_below_serving_capacity", func(t *testing.T) {
+	t.Run("serving_2_bounds_org_below_serving_capacity_and_recovers_after_release", func(t *testing.T) {
 		poolConfig := postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1}
 		f := newBoardSearchFixtureWithPool(t, poolConfig)
 		ctx := t.Context()
+		actorsByOrg := map[tracker.OrganizationID][]tracker.Actor{}
 		for _, org := range []tracker.OrganizationID{"org_first", "org_second"} {
-			seedBoardSearchProject(t, f, org, "prj_svc_1", "svc_1", []tracker.NativeWorkItemID{"wi_svc_1"})
-			seedBoardSearchProject(t, f, org, "prj_svc_2", "svc_2", []tracker.NativeWorkItemID{"wi_svc_2"})
+			actors := seedMemberServiceCredentials(t, f, org, 2)
+			actorsByOrg[org] = actors
+			for i, actor := range actors {
+				project := tracker.ProjectID(fmt.Sprintf("prj_svc_%d", i+1))
+				item := tracker.NativeWorkItemID(fmt.Sprintf("wi_svc_%d", i+1))
+				seedBoardSearchProjectActor(t, f, org, project, actor, []tracker.NativeWorkItemID{item})
+			}
 		}
 		config := f.pool.Config()
 		config.ConnConfig.Tracer = multitracer.New(config.ConnConfig.Tracer, principalSearchTracer{})
@@ -327,24 +488,33 @@ func TestBoardSearchBoundsAggregateOccupancyAcrossTenants(t *testing.T) {
 			}
 		})
 
-		stop1 := startHostileSearch(t, repository, "org_first", "prj_svc_1", "svc_1")
+		orgFirstActors := actorsByOrg["org_first"]
+		orgSecondActors := actorsByOrg["org_second"]
 
-		second := viewstore.BoardSelection{ProjectID: "prj_svc_2", SearchText: "example", Limit: 1, Reporter: true, ReporterPrincipalID: "svc_2"}
+		stop1 := startHostileSearch(t, repository, "org_first", "prj_svc_1", orgFirstActors[0].PrincipalID)
+
+		second := viewstore.BoardSelection{ProjectID: "prj_svc_2", SearchText: "example", SearchRanked: true, Limit: 1, Reporter: true, ReporterPrincipalID: orgFirstActors[1].PrincipalID}
 		for _, model := range []bool{false, true} {
-			if err := readSearch(ctx, repository, "org_first", second, model); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, searchstore.ErrBusy) {
+			log := &searchQueryLog{}
+			if err := readSearch(context.WithValue(ctx, searchQueryLogKey{}, log), repository, "org_first", second, model); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, searchstore.ErrBusy) {
 				t.Fatalf("model=%t second service principal escaped serving=2 org cap: %v", model, err)
 			}
+			assertNoSearchScanExecuted(t, log.snapshot())
 		}
 
 		verifyOrdinaryServingReadWrite(t, repository, "org_first", "wi_serving_write_small_1", 101)
-		if err := readSearch(ctx, repository, "org_second", second, false); err != nil {
+		secondTenant := viewstore.BoardSelection{ProjectID: "prj_svc_2", SearchText: "example", Limit: 1, Reporter: true, ReporterPrincipalID: orgSecondActors[1].PrincipalID}
+		if err := readSearch(ctx, repository, "org_second", secondTenant, false); err != nil {
 			t.Fatalf("second tenant search starved on serving=2 pool: %v", err)
 		}
 		stop1()
+		if err := readSearch(ctx, repository, "org_first", second, true); err != nil {
+			t.Fatalf("second principal could not search after serving=2 slot released: %v", err)
+		}
 	})
 
-	t.Run("smallest_supported_pool_serving_1_still_admits_search", func(t *testing.T) {
-		poolConfig := postgres.PoolConfig{MaxConnections: 3, ServingConnections: 1, BackgroundConnections: 1}
+	t.Run("smallest_supported_pool_serving_1_bounds_search_and_preserves_serving_recovery", func(t *testing.T) {
+		poolConfig := postgres.PoolConfig{MaxConnections: 3, ServingConnections: 1, BackgroundConnections: 1, SearchBudget: 150 * time.Millisecond}
 		f := newBoardSearchFixtureWithPool(t, poolConfig)
 		ctx := t.Context()
 		selection := viewstore.BoardSelection{ProjectID: "prj_first", SearchText: "example", Limit: 1, Reporter: true, ReporterPrincipalID: "example"}
@@ -353,5 +523,27 @@ func TestBoardSearchBoundsAggregateOccupancyAcrossTenants(t *testing.T) {
 				t.Fatalf("smallest supported pool failed search for %s: %v", org, err)
 			}
 		}
+
+		blocker, err := f.admin.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := blocker.Rollback(); err != nil {
+				t.Error(err)
+			}
+		}()
+		if _, err := blocker.ExecContext(ctx, "LOCK TABLE native_work_item_search IN ACCESS EXCLUSIVE MODE"); err != nil {
+			t.Fatal(err)
+		}
+		bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		err = readSearch(bounded, f.repository, "org_first", selection, true)
+		var pgErr *pgconn.PgError
+		timedOut := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &pgErr) && pgErr.Code == "57014")
+		if !timedOut || !errors.Is(err, searchstore.ErrBusy) {
+			t.Fatalf("smallest supported pool hostile search did not fail closed within budget: %v", err)
+		}
+		verifyOrdinaryServingReadWrite(t, f.repository, "org_first", "wi_serving_write_smallest_1", 102)
 	})
 }

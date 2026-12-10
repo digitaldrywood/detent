@@ -36,7 +36,10 @@ const (
 )
 
 func boardSearchOrgSlots(serving int) int {
-	return max(1, min(serving/2, maxBoardSearchOrgSlots))
+	if serving <= 2 {
+		return 1
+	}
+	return min(serving-1, max(2, min(serving/2, maxBoardSearchOrgSlots)))
 }
 
 type Repository struct {

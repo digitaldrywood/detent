@@ -3,8 +3,6 @@ package postgres
 import (
 	"context"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/boardrecords"
@@ -52,8 +50,8 @@ func (s *session) BoardModelPages(ctx context.Context, selection viewstore.Board
 	return reader.ModelPages(ctx, s.transactionHandle(), selection, work, authority)
 }
 
-func (s *session) beginBoardSearch(ctx context.Context, selection viewstore.BoardSelection, batches ...*pgx.Batch) (context.Context, context.CancelFunc, error) {
-	return boardrecords.BeginSearch(ctx, s.transactionHandle(), s.boardSearchTargets(), selection, batches...)
+func (s *session) beginBoardSearch(ctx context.Context, selection viewstore.BoardSelection) (context.Context, context.CancelFunc, error) {
+	return boardrecords.BeginSearch(ctx, s.transactionHandle(), s.boardSearchTargets(), selection)
 }
 
 func (s *session) boardSearchTargets() boardrecords.SearchTargets {

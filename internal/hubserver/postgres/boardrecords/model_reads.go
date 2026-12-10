@@ -351,8 +351,7 @@ SELECT coalesce((SELECT sequence FROM native_board_sequences WHERE organization_
 
 func (r ModelReader) boardSearchModelPages(ctx context.Context, tx pgcore.Transaction, selection viewstore.BoardSelection, work *viewstore.BoardSelection) (viewstore.BoardModelPage, error) {
 	var result viewstore.BoardModelPage
-	batch := &pgx.Batch{}
-	ctx, cancel, err := BeginSearch(ctx, tx, r.Search, selection, batch)
+	ctx, cancel, err := BeginSearch(ctx, tx, r.Search, selection)
 	defer cancel()
 	if err != nil {
 		return result, err
@@ -361,6 +360,7 @@ func (r ModelReader) boardSearchModelPages(ctx context.Context, tx pgcore.Transa
 	if _, _, err := r.Where(tx.Organization, selection); err != nil {
 		return result, err
 	}
+	batch := &pgx.Batch{}
 	var numberPending bool
 	batch.Queue(boardModelMetadataSQL, tx.Organization, selection.ProjectID).QueryRow(func(row pgx.Row) error {
 		return row.Scan(&result.Sequence, &result.Pending, &result.OldestPendingAt)
@@ -411,7 +411,7 @@ func (r ModelReader) boardSearchModelPages(ctx context.Context, tx pgcore.Transa
 	return result, err
 }
 
-func BeginSearch(ctx context.Context, tx pgcore.Transaction, search SearchTargets, selection viewstore.BoardSelection, batches ...*pgx.Batch) (context.Context, context.CancelFunc, error) {
+func BeginSearch(ctx context.Context, tx pgcore.Transaction, search SearchTargets, selection viewstore.BoardSelection) (context.Context, context.CancelFunc, error) {
 	if selection.SearchText == "" && selection.Fingerprint == "" {
 		return ctx, func() {}, nil
 	}
@@ -436,18 +436,6 @@ func BeginSearch(ctx context.Context, tx pgcore.Transaction, search SearchTarget
 		orgSlots := max(1, search.OrgSlots)
 		orgKey := fmt.Sprintf("board-search-org:%q", tx.Organization)
 		const statement = `SELECT CASE WHEN set_config('statement_timeout',$1,true) IS NOT NULL AND pg_try_advisory_xact_lock(hashtextextended($2,0)) THEN EXISTS (SELECT 1 FROM generate_series(0,$3::int-1) AS slot WHERE pg_try_advisory_xact_lock(hashtextextended($4||':'||slot::text,0)) LIMIT 1) ELSE false END`
-		if len(batches) > 0 {
-			batches[0].Queue(statement, fmt.Sprintf("%dms", milliseconds), lockKey, orgSlots, orgKey).QueryRow(func(row pgx.Row) error {
-				if err := row.Scan(search.Admitted); err != nil {
-					return err
-				}
-				if !*search.Admitted {
-					return errBoardSearchRefused
-				}
-				return nil
-			})
-			return ctx, cancel, nil
-		}
 		var admitted bool
 		err := tx.DB.QueryRow(ctx, statement, fmt.Sprintf("%dms", milliseconds), lockKey, orgSlots, orgKey).Scan(&admitted)
 		if err != nil {
