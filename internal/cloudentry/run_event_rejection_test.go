@@ -107,12 +107,12 @@ type hostedRunAccountingSnapshot struct {
 func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name           string
-		wantStatus     int
-		wantCode       string
-		withUsage      bool
-		useObserved    bool
-		expectWinning  bool
+		name          string
+		wantStatus    int
+		wantCode      string
+		withUsage     bool
+		useObserved   bool
+		expectWinning bool
 	}{
 		{name: "lease release after hydration", wantStatus: http.StatusConflict},
 		{name: "authority revoked after hydration", wantStatus: http.StatusForbidden},
