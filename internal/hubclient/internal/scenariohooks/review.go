@@ -80,7 +80,7 @@ func (r *ReviewDispatch) CheckReplacement(t *testing.T, ctx context.Context, req
 		t.Fatalf("obsolete review ran: %+v, %v", result, err)
 	}
 	detail, readErr := admin.Change(t.Context(), tracker.NativeWorkItemID(req.Issue.ID), req.NativeReviewContinuation.Source.ChangeID)
-	if readErr != nil || len(detail.Reviews) != 1 || detail.Reviews[0].SecurityAudit == nil || detail.Summary.Status == "reviewed" {
+	if readErr != nil || len(detail.Reviews) != 0 || detail.Summary.Status == "reviewed" {
 		t.Fatalf("obsolete owner published evidence: %+v, %v", detail.Reviews, readErr)
 	}
 	r.results <- runner.Completion{Result: result, Err: err}

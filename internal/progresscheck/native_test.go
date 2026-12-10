@@ -485,3 +485,58 @@ func TestNativePreStartAndReviewSetupRefusals(t *testing.T) {
 		}
 	})
 }
+
+func TestNativeVersionNextStepIgnoresLegacySecurityAudit(t *testing.T) {
+	t.Parallel()
+	const policyID = "policy_legacy_audit"
+	for _, test := range []struct {
+		name    string
+		status  string
+		reviews []tracker.ChangeReview
+		want    string
+	}{
+		{name: "unreviewed retained version advances to acceptance", status: "needs_evidence", want: "acceptance"},
+		{name: "reviewed retained version advances to merge", status: "reviewed", want: "merge"},
+		{
+			name:   "historical security audit rejection does not route back to implement",
+			status: "reviewed",
+			reviews: []tracker.ChangeReview{{
+				ID:            "review_legacy_audit",
+				VersionID:     "ver_1",
+				Decision:      "changes_requested",
+				SecurityAudit: &tracker.SecurityAuditReview{VersionID: "ver_1", Verdict: "rework"},
+			}},
+			want: "merge",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			version := tracker.ChangeVersion{
+				ID: "ver_1",
+				ChangeVersionInput: tracker.ChangeVersionInput{
+					BaseSHA:  strings.Repeat("a", 40),
+					HeadSHA:  strings.Repeat("b", 40),
+					PolicyID: policyID,
+					Validation: &gate.CommandResult{
+						Stage:    gate.StageSourceFinalization,
+						Command:  "make check-landing",
+						HeadSHA:  strings.Repeat("b", 40),
+						TreeSHA:  strings.Repeat("c", 40),
+						ExitCode: 0,
+					},
+				},
+			}
+			version.Policy.Gates.SecurityAudit = true
+			recovery := tracker.NativeRecovery{
+				ChangeDetail: &tracker.ChangeDetail{
+					Change:   tracker.ChangeRequest{ID: "chg_1", CurrentVersion: "ver_1"},
+					Versions: []tracker.ChangeVersion{version},
+					Reviews:  test.reviews,
+					Summary:  tracker.ChangeSummary{Status: test.status, SecurityAudit: "not_required"},
+				},
+			}
+			if got := nativeVersionNextStep(recovery, version, policyID); got != test.want {
+				t.Fatalf("nativeVersionNextStep() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}

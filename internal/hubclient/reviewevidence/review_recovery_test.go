@@ -31,7 +31,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnersession"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/scheduler"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -52,7 +51,6 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 	for _, test := range []struct {
 		name, stage, verdict                 string
 		refusal                              string
-		publicationField                     string
 		finalizationFault                    string
 		committedFinalization                bool
 		legacySourceFinalization             bool
@@ -66,15 +64,9 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 		{name: "tool-directed host publication handoff", hostHandoff: true},
 		{name: "source", stage: "source", restore: true},
 		{name: "deferred review after worker heartbeat expires", stage: "source", expiredHeartbeat: true},
-		{name: "security", stage: "security"},
-		{name: "security reviewer version", stage: "security", publicationField: "run.reviewer_version"},
-		{name: "security reviewer digest", stage: "security", publicationField: "run.reviewer_digest"},
-		{name: "security source rejection", stage: "security", publicationField: "run.head_sha"},
-		{name: "security findings", stage: "security", verdict: "rework"},
 		{name: "validator", stage: "validator"},
 		{name: "stopped published source", stage: "validator", stopped: true},
 		{name: "replacement after validator finalization failure", stage: "validator", finalizationFault: "finish", stopped: true},
-		{name: "restored security", stage: "security", restore: true},
 		{name: "source findings", stage: "source", verdict: "rework"},
 		{name: "acceptance findings", stage: "validator", verdict: "rework"},
 		{name: "malformed acceptance", stage: "validator", malformed: true},
@@ -275,60 +267,6 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 							}
 							reconciledPublication.Add(1)
 						}
-					}
-					return transport.RoundTrip(request)
-				}))
-			}
-			var rejectedVersion tracker.ChangeVersion
-			var publicationRefusals atomic.Int32
-			if test.publicationField != "" {
-				provider.FailStage = "publication"
-				transport := scenariotest.FixtureClient(h.Native.Transport()).Requests.Load()
-				scenariotest.FixtureClient(h.Native.Transport()).Requests.Store(scenariotest.ExecutionRoundTrip(func(request *http.Request) (*http.Response, error) {
-					if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/reviews") && !provider.Available.Load() {
-						var review tracker.ReviewChange
-						if err := json.NewDecoder(request.Body).Decode(&review); err != nil {
-							return nil, err
-						}
-						if review.SecurityAudit != nil {
-							switch test.publicationField {
-							case "run.reviewer_version":
-								review.SecurityAudit.Run.ReviewerVersion = "old"
-							case "run.reviewer_digest":
-								review.SecurityAudit.Run.ReviewerDigest = "old"
-							case "run.head_sha":
-								review.SecurityAudit.Run.HeadSHA = strings.Repeat("a", 40)
-							}
-						}
-						raw, err := json.Marshal(review)
-						if err != nil {
-							return nil, err
-						}
-						if err := request.Body.Close(); err != nil {
-							return nil, err
-						}
-						request.Body = io.NopCloser(bytes.NewReader(raw))
-						request.ContentLength = int64(len(raw))
-						response, err := transport.RoundTrip(request)
-						if err != nil {
-							return nil, err
-						}
-						if response.StatusCode == http.StatusUnprocessableEntity {
-							publicationRefusals.Add(1)
-							if test.publicationField == "run.reviewer_digest" {
-								data, err := io.ReadAll(response.Body)
-								if err != nil {
-									return nil, err
-								}
-								if err := response.Body.Close(); err != nil {
-									return nil, err
-								}
-								data = bytes.ReplaceAll(data, []byte("run.reviewer_version"), []byte("run.reviewer_digest"))
-								response.Body = io.NopCloser(bytes.NewReader(data))
-								response.ContentLength = int64(len(data))
-							}
-						}
-						return response, nil
 					}
 					return transport.RoundTrip(request)
 				}))
@@ -547,36 +485,10 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 				switch test.stage {
 				case "source":
 					failureReached = provider.SourceCalls.Load() > 0
-				case "security":
-					failureReached = provider.SecurityCalls() > 0
 				case "validator":
 					failureReached = provider.ValidatorCalls.Load() > 0
 				}
-				if test.publicationField != "" {
-					failureReached = publicationRefusals.Load() > 0
-				}
 				if state.Retry[issue.ID].CompletionDeferred && (deferred || failureReached) {
-					if !deferred && test.publicationField != "" {
-						owner := h.Scheduler.RunExecution(issue.ID).(*scenariotest.OwnedExecution)
-						outcome := owner.CompletionSnapshot().PreparedOutcome
-						if publicationRefusals.Load() == 0 {
-							t.Fatal("audit publication rejection was not exercised")
-						}
-						if test.publicationField == "run.head_sha" {
-							if outcome != "failed" {
-								t.Fatalf("source rejection became reviewer continuation: %s", outcome)
-							}
-							return
-						}
-						if outcome != "interrupted" {
-							t.Fatalf("reviewer rejection failed the source attempt: outcome=%s", outcome)
-						}
-						detail, err := h.Admin.CurrentChange(deadline, current.WorkItemID)
-						if err != nil || len(detail.Versions) != 1 || len(detail.Reviews) != 0 || detail.Summary.Status == "reviewed" {
-							t.Fatalf("rejected audit changed published source or became accepted: %+v, %v", detail, err)
-						}
-						rejectedVersion = detail.Versions[0]
-					}
 					if !deferred && test.stopped {
 						owner := completions.Hold().RunExecution(issue.ID).(*scenariotest.OwnedExecution)
 						change := publishedSource()
@@ -611,7 +523,7 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 						}
 						h.Complete(t, issue.ID, result.NativeChange)
 						detail, err := h.Admin.Change(t.Context(), current.WorkItemID, change.ChangeID)
-						if err != nil || len(detail.Versions) != 1 || detail.Versions[0].ID != change.VersionID || detail.Versions[0].HeadSHA != change.HeadSHA || len(detail.Reviews) != 3 || detail.Summary.Status != "reviewed" || provider.SecurityCalls() != 1 || provider.SourceCalls.Load() != 1 || provider.ValidatorCalls.Load() != 2 {
+						if err != nil || len(detail.Versions) != 1 || detail.Versions[0].ID != change.VersionID || detail.Versions[0].HeadSHA != change.HeadSHA || len(detail.Reviews) != 2 || detail.Summary.Status != "reviewed" || provider.SecurityCalls() != 0 || provider.SourceCalls.Load() != 1 || provider.ValidatorCalls.Load() != 2 {
 							t.Fatalf("recovery changed source or bypassed independent review: detail=%+v error=%v", detail, err)
 						}
 						if test.finalizationFault != "" {
@@ -642,7 +554,7 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						if len(detail.Reviews) != 1 || detail.Reviews[0].SecurityAudit == nil || detail.Summary.Status == "reviewed" {
+						if len(detail.Reviews) != 0 || detail.Summary.Status == "reviewed" {
 							t.Fatalf("obsolete owner published evidence: %+v", detail.Reviews)
 						}
 						return
@@ -745,7 +657,7 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if detail.Summary.Status == "reviewed" || len(detail.Reviews) != 2 || provider.WritableCalls != 1 {
+					if detail.Summary.Status == "reviewed" || len(detail.Reviews) != 1 || provider.WritableCalls != 1 {
 						t.Fatalf("malformed acceptance approved: %+v", detail)
 					}
 					return
@@ -759,7 +671,7 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 					if test.hostHandoff {
 						wantVersions++
 					}
-					if deferred != (test.stage != "") || len(detail.Versions) != wantVersions || len(detail.Reviews) != 3 || detail.Summary.Status != "reviewed" || provider.WritableCalls != 1 {
+					if deferred != (test.stage != "") || len(detail.Versions) != wantVersions || len(detail.Reviews) != 2 || detail.Summary.Status != "reviewed" || provider.WritableCalls != 1 || provider.SecurityCalls() != 0 {
 						t.Fatalf("invalid recovery: deferred=%v versions=%d reviews=%+v writable=%d", deferred, len(detail.Versions), detail.Reviews, provider.WritableCalls)
 					}
 					version := detail.Versions[len(detail.Versions)-1]
@@ -770,9 +682,6 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 							}
 						}
 						t.Logf("normal deferred completion reviewed retained version=%s B=%s tree=%s without another implementing turn", version.ID, version.HeadSHA, version.Validation.TreeSHA)
-					}
-					if test.publicationField != "" && (version.ID != rejectedVersion.ID || version.BaseSHA != rejectedVersion.BaseSHA || version.HeadSHA != rejectedVersion.HeadSHA || detail.Reviews[0].SecurityAudit == nil || detail.Reviews[0].SecurityAudit.Run.ReviewerVersion != securityaudit.ReviewerVersion || detail.Reviews[0].SecurityAudit.Run.ReviewerDigest != securityaudit.ReviewerDigest()) {
-						t.Fatal("reviewer continuation replaced source or accepted outdated audit evidence")
 					}
 					if test.hostHandoff {
 						if detail.Versions[0].ID != previousVersion.ID || version.HeadSHA == previousVersion.HeadSHA || version.Validation == nil || version.Validation.HeadSHA != version.HeadSHA || version.Validation.TreeSHA == "" || version.Source == nil || version.Source.HeadSHA != version.HeadSHA {
@@ -828,10 +737,10 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 						}
 						sessions[session] = true
 					}
-					calls := map[string]int32{"source": provider.SourceCalls.Load(), "security": provider.SecurityCalls(), "validator": provider.ValidatorCalls.Load()}
+					calls := map[string]int32{"source": provider.SourceCalls.Load(), "validator": provider.ValidatorCalls.Load()}
 					for stage, count := range calls {
 						want := int32(1)
-						if stage == test.stage && test.publicationField == "" && test.finalizationFault == "" {
+						if stage == test.stage && test.finalizationFault == "" {
 							want++
 						}
 						if count != want {

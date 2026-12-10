@@ -27,7 +27,6 @@ import (
 
 type sourceRepairAgent struct {
 	scenariotest.CommittingAgent
-	auditRework    bool
 	requests       []runner.AgentTurnRequest
 	workspaceHooks *sourceLoopWorkspace
 	gateRepair     bool
@@ -96,7 +95,7 @@ func (a *sourceRepairAgent) RunTurnWithTools(ctx context.Context, request runner
 			body = fmt.Sprintf(`{"action":"continue","next_phase":"implement","reason":"Fixture evaluated the timed-out round %d."}`, a.roundVerdicts)
 		case strings.Contains(request.Prompt, "\nPhase: merge\n"):
 			body = `{"action":"done","reason":"The reviewed source landed."}`
-		case a.Validator == "pass" && (!a.gateRepair || index != 0) && (!a.auditRework || index != 0) && a.SourceVerdict != "rework":
+		case a.Validator == "pass" && (!a.gateRepair || index != 0) && a.SourceVerdict != "rework":
 			body = `{"action":"continue","next_phase":"merge","reason":"The independent checks passed for the current source."}`
 		}
 		return runner.AgentTurnResult{}, update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: body})
@@ -177,23 +176,6 @@ func (a *sourceRepairAgent) RunTurnWithTools(ctx context.Context, request runner
 	if review && (!request.ReadOnly || request.Workspace != a.Workspace) {
 		return runner.AgentTurnResult{}, errors.New("independent reviewer did not receive the retained source with read-only access")
 	}
-	if strings.Contains(request.Prompt, "Detent's independent security auditor") {
-		a.Calls++
-		if request.Resume.ThreadID != "" || request.Resume.SessionID != "" || request.Workspace == a.Workspace {
-			return runner.AgentTurnResult{}, errors.New("audit reused implementer session or workspace")
-		}
-		body := `{"verdict":"pass","summary":"Checked security","findings":[]}`
-		if a.WritableCalls == 1 && a.auditRework {
-			body = `{"verdict":"fail","summary":"Checked authorization","findings":[{"id":"auth","certainty":"confirmed","severity":"p1","body":"Missing authorization","status":"unresolved"}]}`
-		}
-		if err := update(runner.AgentUpdate{Type: runner.AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 1 << 30, GroupID: 1 << 30, StartedAt: time.Now()}}); err != nil {
-			return runner.AgentTurnResult{}, err
-		}
-		if err := update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: body}); err != nil {
-			return runner.AgentTurnResult{}, err
-		}
-		return runner.AgentTurnResult{ThreadID: "thread-audit", TurnID: "audit-turn", AuthenticationMode: "api_key"}, nil
-	}
 	if !review && a.WritableCalls > 0 {
 		if request.Workspace != a.Workspace || request.Resume.ThreadID != "thread-native" ||
 			(!strings.Contains(request.Prompt, "Checked") && !strings.Contains(request.Prompt, "Exercise the missing acceptance case.") && (!a.gateRepair || !strings.Contains(request.Prompt, "repair required"))) {
@@ -219,8 +201,6 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 	for _, test := range []struct {
 		name           string
 		sourceReview   bool
-		audit          bool
-		auditRework    bool
 		ssh            bool
 		verdict        string
 		gateRepair     bool
@@ -234,8 +214,6 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 		deadlineRound  string
 		deadlineRounds int
 	}{
-		{name: "audit repair before acceptance", audit: true, auditRework: true, verdict: "pass", wantVersions: 2, wantCalls: 5, wantReviewed: true},
-		{name: "old audit approval cannot approve repaired head", audit: true, verdict: "rework", wantVersions: 2, wantCalls: 6, wantReviewed: true},
 		{name: "accepted source lands and records completion", land: true, verdict: "pass", wantVersions: 1, wantCalls: 2, wantReviewed: true},
 		{name: "gate repair", gateRepair: true, verdict: "pass", wantVersions: 1, wantCalls: 3, wantReviewed: true},
 		{name: "verdict chooses implementation after approval", verdict: "pass", roundChoice: `{"action":"continue","next_phase":"implement","reason":"Exercise the missing acceptance case."}`, wantReason: "Exercise the missing acceptance case.", wantVersions: 2, wantCalls: 4, wantReviewed: true},
@@ -252,7 +230,6 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 			h := scenariotest.NewPlannerHub(t, "In Review", []tracker.NativeState{{Name: "Todo", Dispatchable: true, Transitions: []string{"In Progress", "Done"}}, {Name: "In Progress", Dispatchable: true, Transitions: []string{"In Review", "Done", "Todo"}}, {Name: "In Review", Transitions: []string{"In Progress", "Done"}}, {Name: "Done", Terminal: true, Transitions: []string{"Todo"}}}, factories)
 			next := h.Descriptor
 			next.Gates.Validator = true
-			next.Gates.SecurityAudit = test.audit
 			if test.sourceReview {
 				next.Gates.AutomatedReview = gate.AutomatedReviewRequired
 			}
@@ -283,7 +260,7 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 			}
 			loopWorkspace := &sourceLoopWorkspace{LocalGit: backend.(*workspace.LocalGit)}
 			sessions := api.NewRunnerSessions(h.Native)
-			provider := &sourceRepairAgent{deadlineRound: test.deadlineRound, deadlineRounds: test.deadlineRounds, gateRepair: test.gateRepair, workspaceHooks: loopWorkspace, auditRework: test.auditRework, CommittingAgent: scenariotest.CommittingAgent{Staged: true, Complete: true, Validator: test.verdict}}
+			provider := &sourceRepairAgent{deadlineRound: test.deadlineRound, deadlineRounds: test.deadlineRounds, gateRepair: test.gateRepair, workspaceHooks: loopWorkspace, CommittingAgent: scenariotest.CommittingAgent{Staged: true, Complete: true, Validator: test.verdict}}
 			t.Cleanup(func() {
 				if provider.oldWait != nil {
 					if err := provider.oldInput.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
@@ -303,7 +280,7 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 			if test.gateRepair {
 				command += " && { test -f REPAIR.md || { printf '%s\\n' 'repair required'; exit 1; }; }"
 			}
-			agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: scenariotest.EmptyProcessSource, Store: sessions, ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Agent: config.Agent{MaxTurns: 1, MaxRetryBackoffMS: 1}, Gate: gate.Config{Run: command, SecurityAudit: gate.SecurityAuditConfig{Enabled: test.audit}, AutomatedReview: next.Gates.AutomatedReview, Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: loopWorkspace, AgentBackend: provider, ReapWorkspaceProcesses: func(context.Context, string, time.Duration) (int, error) { return 0, nil }})
+			agent, err := runner.NewRunner(runner.Dependencies{ProcessSource: scenariotest.EmptyProcessSource, Store: sessions, ProjectID: "local", Workflow: config.Workflow{Config: config.Config{Agent: config.Agent{MaxTurns: 1, MaxRetryBackoffMS: 1}, Gate: gate.Config{Run: command, AutomatedReview: next.Gates.AutomatedReview, Validator: gate.ValidatorConfig{Enabled: true}}}, Prompt: "Complete the issue"}, Workspace: loopWorkspace, AgentBackend: provider, ReapWorkspaceProcesses: func(context.Context, string, time.Duration) (int, error) { return 0, nil }})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -436,12 +413,6 @@ func runNativeSourceReviewLoop(t *testing.T, factories scenariotest.Constructors
 			}
 			if test.wantReviewed {
 				wantReviews := 2
-				if test.audit {
-					wantReviews = 3
-					if !test.auditRework {
-						wantReviews = 4
-					}
-				}
 				if test.sourceReview {
 					wantReviews = 3
 				}

@@ -65,6 +65,10 @@ func TestChangeLandingPreservesCompatiblePolicyEvidence(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if test.name == "legacy security audit gate does not block landing" {
+				approved := h.Request(t, owner, http.MethodPost, path+"/versions/"+version.ID+"/reviews", tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: "approve"}, Decision: "approved", Body: "Approve under legacy security_audit policy"})
+				hubfixture.RequireStatus(t, approved, http.StatusOK)
+			}
 			landed := h.Request(t, owner, http.MethodPost, path+"/versions/"+version.ID+"/landing", tracker.LandChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: "landing"}, MergeSHA: strings.Repeat("d", 40), BaseRef: "main", Method: "squash"})
 			hubfixture.RequireStatus(t, landed, test.wantStatus)
 			if test.wantStatus == http.StatusOK {

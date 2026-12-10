@@ -66,9 +66,6 @@ func (s *Workflow) PrepareChangeReviewWorkflow(ctx context.Context, scope hubsco
 		}
 		return &ReviewWorkflow{Transition: transition, evaluatedAt: now}, true, nil
 	}
-	if approval.Policy.Gates.SecurityAudit {
-		return nil, false, hubapi.NativeWorkItemStorageUnavailable()
-	}
 	plan := &ReviewWorkflow{audits: map[int64][]eventstore.AuditDisposition{}, evaluatedAt: now}
 	var evidence []eventstore.Evidence
 	var prior bool

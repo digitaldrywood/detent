@@ -32,7 +32,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
-	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
@@ -66,7 +65,6 @@ type SettlementScenario struct {
 	Integrate               bool
 	IntegrateHead           bool
 	IntegrateChanged        bool
-	IntegrateAudit          bool
 	IntegrationIncorporated bool
 	IntegrationConflict     bool
 	LandingRestart          bool
@@ -143,14 +141,6 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 			}
 			if test.Land || test.MergeResolution || test.IntegrationConflict || test.ReviewDispositions || test.RequiredPR {
 				h.ConfigureProjectCheckout(t, NativeChangeRepository)
-			}
-			if test.IntegrateAudit {
-				previous := h.Descriptor.ID
-				h.Descriptor.Gates.SecurityAudit = true
-				h.Descriptor = h.Descriptor.WithID()
-				if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: previous, Policy: h.Descriptor}); err != nil {
-					t.Fatal(err)
-				}
 			}
 			issue := h.CreateInProgress(t, "Native change")
 			if test.ReleasedBlocked {
@@ -588,12 +578,6 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 			}
 			if err := execution.Start(guarded, tracker.NativeExecutionIdentity{Role: test.Role, Backend: "codex", Model: "test"}); err != nil {
 				t.Fatal(err)
-			}
-			if test.IntegrateAudit {
-				sessionID := h.CompletedSession(t, guarded, execution, "code")
-				if err := execution.(runner.RuntimeExecution).ObserveRuntime(guarded, tracker.NativeRuntimeObservation{Phase: "implementation", Activity: &workflowmetrics.ActivityProfile{Schema: 1, SessionID: sessionID}}); err != nil {
-					t.Fatal(err)
-				}
 			}
 			if test.MergeResolution {
 				if err := execution.(runner.MergeResolutionExecution).PrepareMergeResolution(t.Context()); err != nil {
@@ -1268,11 +1252,8 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 						if err != nil || len(detail.Versions) != wantVersions || detail.Change.CurrentVersion != change.VersionID || detail.Change.CurrentLanding() != nil {
 							t.Fatalf("changed source did not retain its new version: detail=%+v error=%v", detail, err)
 						}
-						if test.IntegrateAudit && !test.IntegrateHead && (change.Reviewed || detail.Summary.Status == "reviewed") {
-							t.Fatal("new source reused the prior head's security audit")
-						}
 						if test.IntegrateHead && (!change.Reviewed || detail.Summary.Status != "reviewed") {
-							t.Fatal("unchanged published source lost its existing audit")
+							t.Fatal("unchanged published source lost its existing review status")
 						}
 						if err := owner.Finish(ctx, "succeeded"); err != nil {
 							t.Fatal(err)

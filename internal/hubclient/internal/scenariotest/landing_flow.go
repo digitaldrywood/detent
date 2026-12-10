@@ -28,13 +28,11 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/githubfake"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
 	"github.com/digitaldrywood/detent/internal/hubserver"
-	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnersession"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -63,7 +61,6 @@ func RunLandingScenarios(t *testing.T, factories Constructors) {
 		{name: "audited already incorporated landing", audited: "incorporated"},
 		{name: "incorporated audit excludes 200 unrelated target commits", audited: "advanced"},
 		{name: "audited already incorporated receipt retry", audited: "receipt"},
-		{name: "stale audit returns to its evidence producer", refusal: "stale_audit"},
 		{name: "conflict receipt returns to Rework", refusal: "conflict"},
 		{name: "protected base holds for a human and resumes the same version", refusal: "base_protected"},
 		{name: "landing command failure receipt returns to Rework", refusal: "validation"},
@@ -149,7 +146,7 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 	}
 	provider := NewReviewAgent()
 	if scenario == "clean" {
-		provider.FailStage = "security"
+		provider.FailStage = "validator"
 	}
 	epilogueFailure := scenario == "cleanup_epilogue"
 	var diagnostics bytes.Buffer
@@ -205,8 +202,8 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 			t.Fatal("replacement reused the dead publisher attempt")
 		}
 		continuation, err := replacement.PhaseReceipts(t.Context(), "true")
-		if err != nil || continuation == nil || continuation.NextPhase != "security_audit" || continuation.LastPushed == nil || continuation.LastPushed.HeadSHA != published.HeadSHA {
-			t.Fatalf("replacement did not resume at the missing audit: %+v %v", continuation, err)
+		if err != nil || continuation == nil || continuation.NextPhase != "acceptance" || continuation.LastPushed == nil || continuation.LastPushed.HeadSHA != published.HeadSHA {
+			t.Fatalf("replacement did not resume at the missing acceptance review: %+v %v", continuation, err)
 		}
 		result, err = agent.Run(t.Context(), runner.RunRequest{Execution: replacement, ProjectID: "local", Issue: candidate, Mode: runner.RunModeImplement})
 		if err != nil || result.TurnStarted || provider.WritableCalls != 1 || result.NativeChange == nil || result.NativeChange.VersionID != published.VersionID || !result.NativeChange.Reviewed {
@@ -292,15 +289,6 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 		t.Fatal(err)
 	}
 	base := strings.TrimSpace(string(baseOutput))
-	if scenario == "receipt" {
-		info, err := backend.Create(t.Context(), workspace.Issue{ID: issue.ID, Identifier: issue.Identifier, ProjectID: "local", Landing: &workspace.LandOptions{Repository: NativeChangeRepository, HeadSHA: change.HeadSHA}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := workspace.RecordLanding(t.Context(), info, change.HeadSHA, workspace.LandResult{MergeSHA: base, BaseBefore: base, BaseRef: "main", Method: "squash"}); err != nil {
-			t.Fatal(err)
-		}
-	}
 	if !held {
 		candidates := h.CandidatesIn(t, "Merging")
 		if len(candidates) != 1 || candidates[0].ID != issue.ID {
@@ -403,22 +391,10 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 			t.Fatalf("Hub did not acknowledge and release the same landed attempt: %+v", attempt)
 		}
 	}
-	audit := landed.SecurityAudit
-	auditHead := landed.MergeSHA
-	if incorporated {
-		auditHead = change.HeadSHA
+	if landed.SecurityAudit != nil || landed.HeadSHA != change.HeadSHA || provider.SecurityCalls() != 0 {
+		t.Fatalf("landing should not run retired security audit: %+v, audit calls=%d", landed, provider.SecurityCalls())
 	}
-	if prompt := provider.SecurityPrompt(); incorporated && (prompt == nil || !strings.Contains(*prompt, "CHANGE.md") || strings.Contains(*prompt, "INDEPENDENT.md")) {
-		t.Fatal("incorporated landing audit must contain only the reviewed delta files")
-	}
-	wantAuditCalls := int32(2)
-	if publishingAttempt != "" {
-		wantAuditCalls++
-	}
-	if audit == nil || !audit.Landing || audit.Verdict != "pass" || audit.VersionID != change.VersionID || audit.Run.BaseSHA != landed.BaseSHA || audit.Run.HeadSHA != auditHead || landed.HeadSHA != change.HeadSHA || provider.SecurityCalls() != wantAuditCalls {
-		t.Fatalf("landing lost generated exact-source audit evidence: %+v, audit calls=%d", landed, provider.SecurityCalls())
-	}
-	if incorporated && (landed.BaseSHA != change.BaseSHA || landed.MergeSHA != base || landed.HeadSHA == base) {
+	if incorporated && (landed.BaseSHA != base || landed.MergeSHA != base || landed.HeadSHA == base) {
 		t.Fatalf("incorporated source changed target identity: %+v, target=%s", landed, base)
 	}
 	if scenario == "target" {
@@ -455,37 +431,30 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 	} else if detail.Versions[0].Landing.Incorporation != nil {
 		t.Fatal("normal landing received an incorporation proof")
 	}
-	retained := detail.Versions[0].Landing.SecurityAudit
-	if retained == nil || !retained.Landing || retained.SessionID != audit.SessionID || retained.DiffDigest != audit.DiffDigest || retained.Verdict != "pass" {
-		t.Fatalf("Hub landing lost audit identity: %+v", retained)
+	if detail.Versions[0].Landing.SecurityAudit != nil {
+		t.Fatalf("Hub landing should not record retired security audit: %+v", detail.Versions[0].Landing.SecurityAudit)
 	}
 	if publishingAttempt != "" {
 		if detail.Versions[0].AttemptID != publishingAttempt || landingOwner.CompletionData().AttemptID == publishingAttempt || landingOwner.CompletionData().AttemptID == reviewAttempt {
 			t.Fatal("landing replaced source attribution or reused the dead publisher")
 		}
 		h.Seed(func(w tenantstore.Writer) error {
-			var auditBound, acceptanceBound bool
+			var acceptanceBound bool
 			for _, review := range detail.Reviews {
-				var sessionID int64
-				if review.SecurityAudit != nil && !review.SecurityAudit.Landing {
-					sessionID = review.SecurityAudit.SessionID
-				} else if review.Validator != nil {
-					sessionID = review.Validator.SessionID
-				} else {
+				if review.Validator == nil {
 					continue
 				}
-				session, err := w.(runnersession.Reader).RunnerSession(t.Context(), h.Project, sessionID)
+				session, err := w.(runnersession.Reader).RunnerSession(t.Context(), h.Project, review.Validator.SessionID)
 				if err != nil {
 					return err
 				}
 				if review.VersionID != change.VersionID || session.AttemptID != reviewAttempt || review.Decision != "approved" {
 					t.Fatalf("retained source review has the wrong owner: review=%+v session=%+v", review, session)
 				}
-				auditBound = auditBound || review.SecurityAudit != nil
-				acceptanceBound = acceptanceBound || review.Validator != nil
+				acceptanceBound = true
 			}
-			if !auditBound || !acceptanceBound {
-				t.Fatal("replacement attempt did not audit and accept retained source")
+			if !acceptanceBound {
+				t.Fatal("replacement attempt did not accept retained source")
 			}
 			receipt, err := w.LatestLandingReceipt(t.Context(), h.Project, tracker.NativeWorkItemID(issue.ID))
 			if err == nil && (receipt.AttemptID != landingOwner.CompletionData().AttemptID || receipt.VersionID != change.VersionID) {
@@ -493,13 +462,6 @@ func testNativeExecutionLandsAuditedVersion(t *testing.T, scenario string, facto
 			}
 			return err
 		})
-	}
-	recorded := false
-	for _, review := range detail.Reviews {
-		recorded = recorded || review.Decision == "approved" && review.SecurityAudit != nil && review.SecurityAudit.Landing && review.SecurityAudit.SessionID == audit.SessionID && review.SecurityAudit.DiffDigest == audit.DiffDigest && review.SecurityAudit.Run.BaseSHA == landed.BaseSHA && review.SecurityAudit.Run.HeadSHA == auditHead
-	}
-	if !recorded {
-		t.Fatal("Hub accepted landing without its generated audit approval")
 	}
 	if scenario == "receipt" {
 		if landingRequests != 2 {
@@ -579,7 +541,6 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	if sourceEdited {
 		refusalKinds = nil
 	}
-	staleAudit := len(refusalKinds) > 0 && refusalKinds[0] == "stale_audit"
 	directWait := len(refusalKinds) > 0 && refusalKinds[0] == "direct_capacity_wait"
 	if directWait {
 		refusalKinds[0] = "admission_refused"
@@ -619,16 +580,6 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	if github {
 		next := h.Descriptor
 		next.Gates.GitHubPullRequest = true
-		next = next.WithID()
-		if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.Descriptor.ID, Policy: next}); err != nil {
-			t.Fatal(err)
-		}
-		h.Descriptor = next
-	}
-	if staleAudit {
-		next := h.Descriptor
-		next.Gates.AutomatedReview = gate.AutomatedReviewOff
-		next.Gates.SecurityAudit, next.Gates.Validator = true, true
 		next = next.WithID()
 		if _, err := h.Admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: h.Descriptor.ID, Policy: next}); err != nil {
 			t.Fatal(err)
@@ -702,9 +653,6 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 		t.Fatal(err)
 	}
 	sourceValidation := gate.CommandResult{Attribution: "unknown", Command: "go test -short ./...", HeadSHA: head, TreeSHA: strings.Repeat("a", 40), DurationNS: int64(time.Second)}
-	if staleAudit {
-		sourceValidation.Command, sourceValidation.ReceiptID, sourceValidation.Execution = "make pr-gate", "timing_example", "executed"
-	}
 	if err := work.(runner.SourceValidationExecution).RecordSourceValidation(guarded, sourceValidation); err != nil {
 		t.Fatal(err)
 	}
@@ -731,10 +679,6 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 	}
 	if state := h.State(t, issue.ID); state != "Human Review" {
 		t.Fatalf("after the run the item is in %s", state)
-	}
-	if staleAudit {
-		testNativeLandingStaleAudit(t, h, issue, change, sourceValidation)
-		return
 	}
 
 	// Nothing lands before the review.
@@ -1387,114 +1331,6 @@ func testNativeLandingUsesCurrentMachine(t *testing.T, h *NativeChangeHub, item 
 	}
 }
 
-// TestNativeExecutionLandingTargetRefusesUnreviewed checks the landing
-// target of an item that reached the landing lane without a reviewed
-// version: it is a refusal the run reports, not a landing.
-func testNativeLandingStaleAudit(t *testing.T, h *NativeChangeHub, issue connector.Issue, change *runner.NativeChange, validation gate.CommandResult) {
-	t.Helper()
-	item := tracker.NativeWorkItemID(issue.ID)
-	current, err := h.Admin.Issue(t.Context(), item)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := h.Admin.Transition(t.Context(), item, tracker.Transition{Mutation: api.NativeMutationKey(), ExpectedRevision: current.Revision, State: "Merging", Reason: "user_requested"}); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC()
-	audit := tracker.SecurityAuditReview{VersionID: change.VersionID, SessionID: 42, Verdict: "pass", DiffDigest: policy.Digest([]byte("diff")), Run: securityaudit.Run{
-		ID: 42, InvocationID: "audit_example", ProjectID: string(h.Project), IssueID: issue.ID,
-		Repository: NativeChangeRepository, BaseSHA: change.BaseSHA, HeadSHA: change.HeadSHA,
-		ReviewerVersion: securityaudit.ReviewerVersion, ReviewerDigest: policy.Digest([]byte("previous reviewer instructions")),
-		WorkerPID: 1, WorkerPGID: 1, WorkerStartedAt: now, StartedAt: now, CompletedAt: now,
-		ExitStatus: securityaudit.ExitStatusSuccess, OutputBytes: 1, OutputDigest: securityaudit.OutputDigest("result"), Verdict: "pass", Summary: "No findings",
-	}}
-	validator := gate.ValidatorResult{VersionID: change.VersionID, Repository: NativeChangeRepository, BaseSHA: change.BaseSHA, HeadSHA: change.HeadSHA, SessionID: 43, Verdict: gate.ValidatorVerdictPass, Submitted: true, Summary: "Acceptance verified"}
-	h.Seed(func(w tenantstore.Writer) error {
-		for _, review := range []tracker.ChangeReview{
-			{ID: "review_audit_example", VersionID: change.VersionID, Decision: "approved", SecurityAudit: &audit, Actor: tracker.Actor{Kind: "runner", PrincipalID: "worker"}, CreatedAt: now},
-			{ID: "review_validator_example", VersionID: change.VersionID, Decision: "approved", Validator: &validator, Actor: tracker.Actor{Kind: "runner", PrincipalID: "worker"}, CreatedAt: now},
-		} {
-			raw, err := json.Marshal(review)
-			if err != nil {
-				return err
-			}
-			row, err := h.PrepareEvidence(eventstore.Evidence{OrganizationID: h.Organization, ChangeID: change.ChangeID, VersionID: new(change.VersionID), Kind: "review", SourceKey: new(review.ID)}, raw)
-			if err != nil {
-				return err
-			}
-			if _, err := w.AppendEvidence(t.Context(), row); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	detail, err := h.Admin.Change(t.Context(), item, change.ChangeID)
-	if err != nil || len(detail.Versions) != 1 || detail.Summary.Status != "needs_evidence" || detail.Summary.NativeReview != "not_required" || detail.Summary.Checks != "not_required" || !reflect.DeepEqual(detail.Versions[0].Validation, &validation) {
-		t.Fatalf("stale audit did not preserve the validated current version: %+v, %v", detail, err)
-	}
-	if evaluation := securityaudit.Evaluate(audit.Run, nil, securityaudit.Key{ProjectID: string(h.Project), Repository: NativeChangeRepository, BaseSHA: change.BaseSHA, HeadSHA: change.HeadSHA}, "", []string{"p1", "p2"}); evaluation.Reason != securityaudit.ReasonReviewerMismatch {
-		t.Fatalf("expected only stale reviewer evidence, got %+v", evaluation)
-	}
-	candidates := h.CandidatesIn(t, "Merging")
-	if len(candidates) != 1 || candidates[0].ID != issue.ID {
-		t.Fatalf("stale source audit stranded a validated Merging item: %+v", candidates)
-	}
-	if _, err := h.Scheduler.AdoptClaim(t.Context(), candidates[0], now); err != nil {
-		t.Fatal(err)
-	}
-	landing := h.Scheduler.RunExecution(issue.ID)
-	if landing == nil {
-		t.Fatal("claimed landing execution is missing")
-	}
-	guarded, stop, err := landing.Guard(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stop()
-	if err := landing.(runner.LandingRuntimeExecution).StartLanding(guarded, 168, 27); err != nil {
-		var refusal *workspace.LandRefusal
-		if !errors.As(err, &refusal) || refusal.Kind != workspace.LandRefusalNothing {
-			t.Fatal(err)
-		}
-	}
-	target, err := landing.(runner.LandingExecution).LandingTarget(guarded)
-	if !errors.Is(err, runner.ErrLandingNotReviewed) || !target.ReviewPending || target.HeadSHA != change.HeadSHA || target.VersionID != change.VersionID {
-		t.Fatalf("stale audit bypassed landing authority or lost source: %+v, %v", target, err)
-	}
-	if err := landing.(runner.LandingExecution).RecordLanding(guarded, runner.NativeLanding{ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: target.HeadSHA, Landed: true, MergeSHA: strings.Repeat("e", 40), BaseRef: "main", Method: "squash"}); err == nil {
-		t.Fatal("stale audit authorized an actual landing")
-	}
-	refusal := runner.NativeLanding{ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: target.HeadSHA, RefusalKind: workspace.LandRefusalNothing, Refusal: "the current version needs fresh security audit evidence"}
-	if err := landing.(runner.LandingRuntimeExecution).ObserveLanding(guarded, refusal); err != nil {
-		t.Fatal(err)
-	}
-	if err := landing.Finish(guarded, "succeeded"); err != nil {
-		t.Fatal(err)
-	}
-	states, err := h.Connector.WorkflowStates(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	lane, allowed := connector.CompletionLane(states, "Merging", "Rework", true)
-	if !allowed || lane != "Rework" {
-		t.Fatalf("stale audit has no producer lane: %q, %t", lane, allowed)
-	}
-	if err := h.Connector.UpdateIssueState(t.Context(), issue.ID, lane); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.Scheduler.ReleaseClaim(t.Context(), issue.ID, "completed"); err != nil {
-		t.Fatal(err)
-	}
-	stop()
-	if candidates := h.CandidatesIn(t, "Rework"); len(candidates) != 1 || candidates[0].ID != issue.ID {
-		t.Fatalf("missing audit producer was not dispatchable: %+v", candidates)
-	}
-	detail, err = h.Admin.Change(t.Context(), item, change.ChangeID)
-	if err != nil || detail.Change.CurrentVersion != change.VersionID || detail.Change.Landed != nil || len(detail.Versions) != 1 || detail.Versions[0].HeadSHA != change.HeadSHA || !reflect.DeepEqual(detail.Versions[0].Validation, &validation) {
-		t.Fatalf("audit recovery changed the validated source: %+v, %v", detail, err)
-	}
-}
-
 type incorporationRejectionTransport struct {
 	next http.RoundTripper
 	t    *testing.T
@@ -1513,17 +1349,13 @@ func (transport incorporationRejectionTransport) RoundTrip(request *http.Request
 	if err != nil {
 		return nil, err
 	}
-	for _, mismatch := range []string{"audit base", "audit head", "forged equal trees", "wrong target", "missing objects", "corrupt objects"} {
+	for _, mismatch := range []string{"forged equal trees", "wrong target", "missing objects", "corrupt objects"} {
 		var candidate tracker.LandChangeVersion
 		if err := json.Unmarshal(raw, &candidate); err != nil {
 			return nil, err
 		}
 		candidate.IdempotencyKey = "reject-" + strings.ReplaceAll(mismatch, " ", "-")
 		switch mismatch {
-		case "audit base":
-			candidate.Receipt.SecurityAudit.Run.BaseSHA = strings.Repeat("f", 40)
-		case "audit head":
-			candidate.Receipt.SecurityAudit.Run.HeadSHA = strings.Repeat("f", 40)
 		case "forged equal trees":
 			candidate.Receipt.Incorporation.TargetTreeSHA, candidate.Receipt.Incorporation.MergeTreeSHA = strings.Repeat("a", 40), strings.Repeat("a", 40)
 		case "wrong target":

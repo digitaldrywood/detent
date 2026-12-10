@@ -538,9 +538,6 @@ func nativeVersionNextStep(recovery tracker.NativeRecovery, version tracker.Chan
 	if !currentSourceGate(recovery, version) {
 		return "project_gate"
 	}
-	if detail.Summary.SecurityAudit != "passed" && version.Policy.Gates.SecurityAudit {
-		return "security_audit"
-	}
 	if !implementationReviewed {
 		return "implementation_review"
 	}
@@ -608,8 +605,6 @@ func terminalReviewState(detail *tracker.ChangeDetail, version tracker.ChangeVer
 			}
 		case review.Validator != nil:
 			acceptance = review
-		case review.SecurityAudit != nil && review.Decision == "changes_requested" && detail.Summary.SecurityAudit != "passed":
-			rejected = rejected || terminalReviewRejected(review)
 		}
 	}
 	implementationReviewed = version.Policy.Gates.AutomatedReview != gate.AutomatedReviewRequired ||
