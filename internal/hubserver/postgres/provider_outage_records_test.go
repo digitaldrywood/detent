@@ -626,6 +626,55 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 			t.Fatalf("fresh reader lost committed defer: got %+v, want unowned attempt 1 next=%s result=failed detail=%q", persisted, deferNextProbeAt, "canary error")
 		}
 	})
+	t.Run("older report after newer metered commit", func(t *testing.T) {
+		key := scope
+		key.Provider = "other-provider"
+		older := seed
+		older.Scope = key
+		newer := older
+		newer.LastObservedAt = baseTime
+		newer.UpdatedAt = baseTime
+		newer.Kind = "usage_limit"
+		newer.Reason = "metered capacity exhausted"
+		newer.Trigger = "provider_status"
+		newer.ResetAt = baseTime.Add(time.Hour)
+		newer.ResumeAt = newer.ResetAt.Add(time.Minute)
+		newer.NextProbeAt = baseTime.Add(5 * time.Minute)
+
+		if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+			_, err := w.UpsertProviderOutage(ctx, newer)
+			return err
+		}); err != nil {
+			t.Fatalf("commit newer metered outage: %v", err)
+		}
+		older.UpdatedAt = baseTime.Add(time.Second)
+		var returned providercapacity.Outage
+		if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+			var err error
+			returned, err = w.UpsertProviderOutage(ctx, older)
+			return err
+		}); err != nil {
+			t.Fatalf("apply delayed 503: %v", err)
+		}
+		var persisted providercapacity.Outage
+		if err := repository.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			var found bool
+			var err error
+			persisted, found, err = r.MatchingProviderOutage(ctx, key)
+			if err == nil && !found {
+				return fmt.Errorf("missing committed outage")
+			}
+			return err
+		}); err != nil {
+			t.Fatalf("read committed outage: %v", err)
+		}
+		for _, got := range []providercapacity.Outage{returned, persisted} {
+			if got != newer {
+				t.Fatalf("outage after older 503 = %+v, want %+v", got, newer)
+			}
+		}
+	})
+
 }
 
 func TestMatchingProviderOutageForReportPrecedence(t *testing.T) {

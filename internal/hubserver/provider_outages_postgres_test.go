@@ -592,11 +592,20 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 	wideReport := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
 		Action:    "report",
 		Scope:     backendWideScope,
-		Kind:      "http_503",
-		ErrorType: "provider_outage",
+		Kind:      "usage_limit",
+		ErrorType: "usage_limit",
+		Billing:   "metered",
 		Reason:    "backend-wide codex outage",
 	})
 	requireNativeStatus(t, wideReport, http.StatusOK)
+	var wideReportResponse tracker.ProviderOutageMutationResponse
+	decodeHubResponse(t, wideReport, &wideReportResponse)
+	wide := wideReportResponse.Outage
+	if wide == nil {
+		t.Fatal("missing backend-wide outage after report")
+	}
+	setNow(wide.NextProbeAt)
+	publishAll()
 	specificReport := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
 		Action:    "report",
 		Scope:     codexScope,
@@ -605,6 +614,58 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		Reason:    "provider-specific openai outage",
 	})
 	requireNativeStatus(t, specificReport, http.StatusOK)
+
+	t.Run("wide status refresh with narrower outage", func(t *testing.T) {
+		refresh := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action:                "observe_status",
+			Scope:                 backendWideScope,
+			LastProbeResult:       "status_exhausted",
+			ExpectedDetectedAt:    &wide.DetectedAt,
+			ExpectedProbeAttempts: &wide.ProbeAttempts,
+			ExpectedUpdatedAt:     &wide.UpdatedAt,
+		})
+		requireNativeStatus(t, refresh, http.StatusOK)
+		var refreshed tracker.ProviderOutageMutationResponse
+		decodeHubResponse(t, refresh, &refreshed)
+		var replacement tracker.ProviderOutageList
+		decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &replacement)
+		if len(replacement.Items) != 2 || replacement.Items[0].Scope != backendWideScope || replacement.Items[1].Scope != codexScope {
+			t.Fatalf("replacement outage scopes = %+v, want wide and specific", replacement.Items)
+		}
+		replacementWide := replacement.Items[0]
+		if refreshed.Outage == nil || *refreshed.Outage != replacementWide {
+			t.Fatalf("status refresh = %+v, replacement wide outage = %+v", refreshed.Outage, replacementWide)
+		}
+		if replacementWide.ProbeAttempts != wide.ProbeAttempts+1 || replacementWide.ProbeDueReason != "waiting_for_provider_status" {
+			t.Fatalf("refreshed wide outage = %+v, want a supported status read with sibling providers still waiting", replacementWide)
+		}
+		if replacement.Items[1].ProbeAttempts != 0 || replacement.Items[1].Kind != "http_503" {
+			t.Fatalf("specific outage changed by wide status refresh: %+v", replacement.Items[1])
+		}
+
+		specific := replacement.Items[1]
+		wrongScopeRecovery := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action:                "recover",
+			Scope:                 backendWideScope,
+			ExpectedDetectedAt:    &specific.DetectedAt,
+			ExpectedProbeAttempts: &specific.ProbeAttempts,
+			ExpectedUpdatedAt:     &specific.UpdatedAt,
+		})
+		requireNativeStatus(t, wrongScopeRecovery, http.StatusConflict)
+
+		sibling := codexReport(getNow())
+		sibling.Provider = "other-provider"
+		sibling.AccountAlias = "local-other-provider"
+		sibling.Models = []string{"sibling-model"}
+		for index, runner := range []runnerFixture{runnerA1, runnerA2} {
+			publishCapacity(t, tenantA, runner, sibling)
+			id := fmt.Sprintf("sibling-after-wide-refresh-%d", index)
+			issue := tenantA.create(t, id)
+			if resp := claimFor(tenantA, runner, issue, "codex", "sibling-model", id); resp.StatusCode != http.StatusConflict {
+				t.Fatalf("runner %d sibling provider claim = %d, want 409", index+1, resp.StatusCode)
+			}
+		}
+	})
 
 	clearSpecificRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
 		Action:      "clear",
@@ -1131,4 +1192,35 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 	if resp := claimFor(tenantA, runnerA2, issueWaitingStatus, "codex", "test-model", "claim-waiting-provider-status"); resp.StatusCode != http.StatusConflict {
 		t.Fatalf("replacement canary claim while waiting_for_provider_status status = %d, want 409", resp.StatusCode)
 	}
+	t.Run("older 503 cannot reverse the newer metered decision", func(t *testing.T) {
+		newer := listAfterStaleFlag.Items[0]
+		olderAt := newer.LastObservedAt.Add(-time.Second)
+		report := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action:     "report",
+			Scope:      codexScope,
+			Kind:       "http_503",
+			ErrorType:  "provider_outage",
+			Reason:     "older provider error",
+			Trigger:    "worker_failure",
+			ObservedAt: &olderAt,
+		})
+		requireNativeStatus(t, report, http.StatusOK)
+		var delayed tracker.ProviderOutageMutationResponse
+		decodeHubResponse(t, report, &delayed)
+		var replacement tracker.ProviderOutageList
+		decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &replacement)
+		if delayed.Outage == nil || *delayed.Outage != newer || len(replacement.Items) != 1 || replacement.Items[0] != newer {
+			t.Errorf("late report = %+v, replacement read = %+v, want preserved metered decision %+v", delayed.Outage, replacement.Items, newer)
+		}
+
+		if delayed.Outage != nil && delayed.Outage.NextProbeAt.After(getNow()) {
+			setNow(delayed.Outage.NextProbeAt)
+			publishAll()
+		}
+		issue := tenantA.create(t, "tenant-a-waiting-after-delayed-503")
+		if resp := claimFor(tenantA, runnerA2, issue, "codex", "test-model", "claim-after-delayed-503"); resp.StatusCode != http.StatusConflict {
+			t.Fatalf("replacement canary claim after delayed 503 = %d, want 409", resp.StatusCode)
+		}
+	})
+
 }

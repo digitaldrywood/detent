@@ -124,15 +124,23 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			if mutation.ObservedAt != nil && !mutation.ObservedAt.IsZero() && !mutation.ObservedAt.After(now) {
 				observedAt = mutation.ObservedAt.UTC()
 			}
-			rawObservedAt := observedAt
-			existing, found, err := w.MatchingProviderOutage(ctx, outageScope)
+			readOutage := w.ProviderOutage
+			if mutation.CapacityProbe {
+				readOutage = w.MatchingProviderOutage
+			}
+			existing, found, err := readOutage(ctx, outageScope)
 			if err != nil {
 				return err
 			}
 			priorLastProbeAt := existing.LastProbeAt
 			priorNextProbeAt := existing.NextProbeAt
 			priorResumeAt := existing.ResumeAt
-			if found && !existing.LastObservedAt.IsZero() && observedAt.Before(existing.LastObservedAt) {
+			if found && observedAt.Before(existing.LastObservedAt) {
+				if !mutation.CapacityProbe {
+					evaluated := existing.EvaluateProbe(now)
+					response.Outage = &evaluated
+					return nil
+				}
 				observedAt = existing.LastObservedAt
 			}
 			if mutation.CapacityProbe {
@@ -214,7 +222,7 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 				if existing.QuotaReadUnsupported && existing.NextProbeAt.Before(existing.ResumeAt) {
 					existing.NextProbeAt = existing.ResumeAt
 				}
-				if found && !priorLastProbeAt.IsZero() && !rawObservedAt.After(priorLastProbeAt) {
+				if found && !priorLastProbeAt.IsZero() && !observedAt.After(priorLastProbeAt) {
 					if !priorNextProbeAt.IsZero() && existing.NextProbeAt.Before(priorNextProbeAt) {
 						existing.NextProbeAt = priorNextProbeAt
 					}
@@ -237,7 +245,7 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			if err != nil {
 				return err
 			}
-			existing, found, err := w.MatchingProviderOutage(ctx, outageScope)
+			existing, found, err := w.ProviderOutage(ctx, outageScope)
 			if err != nil || !found {
 				return err
 			}
@@ -275,7 +283,7 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 				return err
 			}
 			if !updated {
-				current, stillFound, readErr := w.MatchingProviderOutage(ctx, outageScope)
+				current, stillFound, readErr := w.ProviderOutage(ctx, outageScope)
 				if readErr != nil || !stillFound {
 					return readErr
 				}

@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 )
 
@@ -100,6 +101,24 @@ func (s *session) ListProviderOutages(ctx context.Context) ([]providercapacity.O
 		items = append(items, item)
 	}
 	return items, mapError(ctx, rows.Err())
+}
+
+func (s *session) ProviderOutage(ctx context.Context, scope providercapacity.OutageScope) (providercapacity.Outage, bool, error) {
+	scope = scope.Normalize()
+	if err := scope.Validate(); err != nil {
+		return providercapacity.Outage{}, false, claimstore.ErrInvalidCandidateFact
+	}
+	item, err := scanProviderOutage(s.db.QueryRow(ctx, `SELECT `+providerOutageColumns+`
+		FROM provider_outages
+		WHERE organization_id=$1 AND backend_id=$2 AND backend_kind=$3 AND provider=$4`,
+		s.organization, scope.BackendID, scope.BackendKind, scope.Provider))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return providercapacity.Outage{}, false, nil
+	}
+	if err != nil {
+		return providercapacity.Outage{}, false, mapError(ctx, err)
+	}
+	return item, true, nil
 }
 
 func (s *session) MatchingProviderOutage(ctx context.Context, scope providercapacity.OutageScope) (providercapacity.Outage, bool, error) {
@@ -196,7 +215,7 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 		reason=EXCLUDED.reason,
 		trigger=EXCLUDED.trigger,
 		detected_at=LEAST(provider_outages.detected_at,EXCLUDED.detected_at),
-		last_observed_at=GREATEST(provider_outages.last_observed_at,EXCLUDED.last_observed_at),
+		last_observed_at=EXCLUDED.last_observed_at,
 		reset_at=EXCLUDED.reset_at,
 		resume_at=EXCLUDED.resume_at,
 		next_probe_at=CASE
@@ -266,6 +285,7 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 		END,
 		quota_read_unsupported=provider_outages.quota_read_unsupported,
 		updated_at=GREATEST(provider_outages.updated_at,EXCLUDED.updated_at)
+	WHERE provider_outages.last_observed_at<=EXCLUDED.last_observed_at
 	RETURNING `+providerOutageColumns,
 		s.organization,
 		scope.BackendID,
@@ -287,6 +307,16 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 		recordTime(updatedAt),
 		staleActiveProbe,
 	))
+	if errors.Is(err, pgx.ErrNoRows) {
+		current, found, readErr := s.ProviderOutage(ctx, scope)
+		if readErr != nil {
+			return providercapacity.Outage{}, readErr
+		}
+		if !found {
+			return providercapacity.Outage{}, corestore.ErrNotFound
+		}
+		return current, nil
+	}
 	if err != nil {
 		return providercapacity.Outage{}, mapError(ctx, err)
 	}
@@ -657,7 +687,7 @@ func (s *session) RecoverProviderOutage(ctx context.Context, scope providercapac
 		WHERE organization_id=$1
 			AND backend_id=$2
 			AND backend_kind=$3
-			AND ($4='' OR provider='' OR provider=$4)
+			AND (provider=$4 OR ($5 AND ($4='' OR provider='')))
 			AND (
 				(
 					NOT $5
@@ -685,9 +715,12 @@ func (s *session) RecoverProviderOutage(ctx context.Context, scope providercapac
 		nullableRecordTime(observed.UpdatedAt),
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
-		if _, found, readErr := s.MatchingProviderOutage(ctx, scope); readErr != nil {
+		if capacityProbe {
+			return providercapacity.Outage{}, false, claimstore.ErrProviderProbeNotOwned
+		}
+		if _, found, readErr := s.ProviderOutage(ctx, scope); readErr != nil {
 			return providercapacity.Outage{}, false, readErr
-		} else if found || capacityProbe {
+		} else if found {
 			return providercapacity.Outage{}, false, claimstore.ErrProviderProbeNotOwned
 		}
 		return providercapacity.Outage{}, false, nil
