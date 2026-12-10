@@ -250,6 +250,7 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		{name: "non-checkout workdir inside repo with workflow ref", mode: "workdir_workspaces_ref"},
 		{name: "stale dirty bootstrap checkout with workflow ref", mode: "stale_checkout_ref"},
 		{name: "matching head with untracked sentinel at install path", mode: "matching_head_untracked_sentinel"},
+		{name: "matching head with assume-unchanged manifest edit", mode: "matching_head_assume_unchanged"},
 		{name: "clean sparse checkout at matching head with workflow ref", mode: "sparse_checkout_ref"},
 		{name: "legacy non-checkout workdir with source_root", mode: "legacy_source_root"},
 		{name: "legacy non-checkout workdir via workflow path", mode: "legacy_workflow_path"},
@@ -281,6 +282,7 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 
 			var cfg globalconfig.Project
 			var dirtyFile string
+			var dirtyContent string
 			var expectedHead string
 
 			switch tc.mode {
@@ -339,9 +341,33 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 				expectedHead = strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
 
 				dirtyFile = filepath.Join(repo, "tools", "bin", "setup-cli")
-				writeFile(repo, "tools/bin/setup-cli", "keep-me\n")
+				dirtyContent = "keep-me\n"
+				writeFile(repo, "tools/bin/setup-cli", dirtyContent)
 				cfg = globalconfig.Project{
 					ID:          "project-matching-head-sentinel",
+					Workdir:     repo,
+					Workflow:    "WORKFLOW.md",
+					WorkflowRef: "HEAD",
+				}
+
+			case "matching_head_assume_unchanged":
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.ts", helperScript)
+				writeFile(repo, "tools/scripts/runner-setup.sh", hookScript)
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.ts", "tools/scripts/runner-setup.sh")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "matching head assume-unchanged revision")
+				expectedHead = strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+				runWorkflowSourceGit(t, repo, "update-index", "--assume-unchanged", "package.json")
+				dirtyFile = filepath.Join(repo, "package.json")
+				dirtyContent = `{"name":"example","version":"9.9.9-local"}`
+				writeFile(repo, "package.json", dirtyContent)
+				if status := strings.TrimSpace(runWorkflowSourceGit(t, repo, "status", "--porcelain=v1")); status != "" {
+					t.Fatalf("expected empty porcelain status with assume-unchanged edit, status = %q", status)
+				}
+				cfg = globalconfig.Project{
+					ID:          "project-matching-head-assume-unchanged",
 					Workdir:     repo,
 					Workflow:    "WORKFLOW.md",
 					WorkflowRef: "HEAD",
@@ -582,8 +608,12 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 					t.Fatalf("stale checkout HEAD mutated: got %s, want %s", actualHead, expectedHead)
 				}
 				if dirtyFile != "" {
-					if dirty, err := os.ReadFile(dirtyFile); err != nil || string(dirty) != "keep-me\n" {
-						t.Fatalf("dirty file in stale checkout was modified: %q, err = %v", dirty, err)
+					wantDirty := dirtyContent
+					if wantDirty == "" {
+						wantDirty = "keep-me\n"
+					}
+					if dirty, err := os.ReadFile(dirtyFile); err != nil || string(dirty) != wantDirty {
+						t.Fatalf("dirty file in stale checkout was modified: %q, want %q, err = %v", dirty, wantDirty, err)
 					}
 				}
 				if tc.mode == "sparse_checkout_ref" {
@@ -937,6 +967,11 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			"echo 'redis://:rdpw7@cache.example.com:6379/0' >&2",
 			`printf "+ PASSWORD='ml1\nmltail1'\n" >&2`,
 			`printf 'PASSWORD="ml2\nmltail2"\n' >&2`,
+			"echo '+ curl --user alice:cu1pass https://example.com/pkg' >&2",
+			"echo '+ curl --user=alice:cu2pass https://example.com/pkg' >&2",
+			"echo '+ curl -u alice:cu3pass https://example.com/pkg' >&2",
+			`echo "+ curl -u 'alice:cu4pass' https://example.com/pkg" >&2`,
+			"echo '+ curl -ualice:cu5pass https://example.com/pkg' >&2",
 			"echo 'Error: MODULE_NOT_FOUND tools/scripts/runner-setup.ts' >&2",
 			"exit 1",
 		}, "\n") + "\n"
@@ -958,7 +993,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		if len(msg) > 2500 {
 			t.Fatalf("error output not bounded: len=%d", len(msg))
 		}
-		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7", "mltail1", "mltail2"} {
+		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7", "mltail1", "mltail2", "cu1pass", "cu2pass", "cu3pass", "cu4pass", "cu5pass"} {
 			if strings.Contains(msg, secret) {
 				t.Fatalf("error leaked secret %q: %q", secret, msg)
 			}

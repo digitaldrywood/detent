@@ -113,6 +113,16 @@ func TestProblemDetails(t *testing.T) {
 		{"multiline apostrophe password", "+ PASSWORD='line1\npa'\\''mlpass4'\nError: MODULE_NOT_FOUND", "mlpass4", "MODULE_NOT_FOUND"},
 		{"unclosed single-quoted password preserves later diagnostic", "+ PASSWORD='unclosed\nError: MODULE_NOT_FOUND", "unclosed", "MODULE_NOT_FOUND"},
 		{"unclosed double-quoted password preserves later diagnostic", "+ PASSWORD=\"unclosed\nError: MODULE_NOT_FOUND", "unclosed", "MODULE_NOT_FOUND"},
+		{"curl --user basic auth", "+ curl --user alice:s3cr3t https://example.com\nError: MODULE_NOT_FOUND", "s3cr3t", "MODULE_NOT_FOUND"},
+		{"curl --user= basic auth", "+ curl --user=alice:eqpass9 https://example.com\nError: MODULE_NOT_FOUND", "eqpass9", "MODULE_NOT_FOUND"},
+		{"curl --user quoted basic auth", "+ curl --user 'alice:qpass9' https://example.com\nError: MODULE_NOT_FOUND", "qpass9", "MODULE_NOT_FOUND"},
+		{"curl --user double-quoted basic auth", `+ curl --user "alice:dqpass9" https://example.com` + "\nError: MODULE_NOT_FOUND", "dqpass9", "MODULE_NOT_FOUND"},
+		{"curl -u basic auth", "+ curl -u alice:shpass9 https://example.com\nError: MODULE_NOT_FOUND", "shpass9", "MODULE_NOT_FOUND"},
+		{"curl -u attached basic auth", "+ curl -ualice:atpass9 https://example.com\nError: MODULE_NOT_FOUND", "atpass9", "MODULE_NOT_FOUND"},
+		{"curl -u quoted basic auth", "+ curl -u 'alice:sqpass9' https://example.com\nError: MODULE_NOT_FOUND", "sqpass9", "MODULE_NOT_FOUND"},
+		{"curl --proxy-user basic auth", "+ curl --proxy-user proxy:pxpass9 https://example.com\nError: MODULE_NOT_FOUND", "pxpass9", "MODULE_NOT_FOUND"},
+		{"curl -U basic auth", "+ curl -U proxy:pxpass8 https://example.com\nError: MODULE_NOT_FOUND", "pxpass8", "MODULE_NOT_FOUND"},
+		{"non-credential -u flag preserved", "+ git push -u origin main\nError: MODULE_NOT_FOUND", "", "origin"},
 		{"bounded", strings.Repeat("error ", 600), "", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {

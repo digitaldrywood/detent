@@ -37,7 +37,7 @@ var (
 	runnerSetupURLCredentials    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/?#"]+@`)
 	runnerSetupPEMBegin          = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupPEMEnd            = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
-	runnerSetupQuotedSecretStart = regexp.MustCompile(`(?i)(?:'[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*=|"[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*=|["']?[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*["']?\s*[:=]\s*['"]|--[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*\s+['"])`)
+	runnerSetupQuotedSecretStart = regexp.MustCompile(`(?i)(?:'[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*=|"[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*=|["']?[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*["']?\s*[:=]\s*['"]|--[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:))`)
 	runnerSetupSourceLock        = workspace.AcquireSourceOperation
 )
 
@@ -131,8 +131,13 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 		}
 		match := buf[quotedLoc[0]:quotedLoc[1]]
 		quote := match[len(match)-1]
-		if quote == '=' {
+		switch quote {
+		case '=':
 			quote = match[0]
+		case ':':
+			if idx := bytes.IndexAny(match, `'"`); idx >= 0 {
+				quote = match[idx]
+			}
 		}
 		b.appendRing(buf[:quotedLoc[0]])
 		b.appendRing([]byte("[redacted]"))
@@ -697,7 +702,27 @@ func runnerSetupCheckoutIsSparse(ctx context.Context, toplevel string) bool {
 
 func runnerSetupCheckoutIsClean(ctx context.Context, toplevel string) bool {
 	statusOut, err := runRunnerSetupGitOutput(ctx, toplevel, "status", "--porcelain=v1", "-z", "--untracked-files=normal")
-	return err == nil && len(statusOut) == 0
+	if err != nil || len(statusOut) != 0 {
+		return false
+	}
+	indexOut, err := runRunnerSetupGitOutput(ctx, toplevel, "ls-files", "-v", "-z")
+	if err != nil {
+		return false
+	}
+	for len(indexOut) > 0 {
+		var entry []byte
+		if idx := bytes.IndexByte(indexOut, 0); idx >= 0 {
+			entry = indexOut[:idx]
+			indexOut = indexOut[idx+1:]
+		} else {
+			entry = indexOut
+			indexOut = nil
+		}
+		if len(entry) < 2 || entry[0] != 'H' || entry[1] != ' ' {
+			return false
+		}
+	}
+	return true
 }
 
 func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonDir, worktreeDir, revision, script string, logger *slog.Logger) (string, func(), error) {
