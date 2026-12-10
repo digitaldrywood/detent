@@ -31,11 +31,15 @@ func (r *Runner) audit(ctx context.Context, req SecurityAuditRequest) (SecurityA
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	workflow, _, _, _ := r.runtimeSnapshot()
+	workflow, _, _, _, backend := r.runtimeSnapshotWithWorkspace()
 	if timeout := durationFromMillis(gateSecurityAuditConfig(workflow.Config).TurnTimeoutMS); timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
+	}
+	ctx, err := withNativePricing(ctx, workflow, backend, req.WorkspacePath)
+	if err != nil {
+		return SecurityAuditExecution{}, err
 	}
 	originalComplete := req.complete
 	originalUsage := req.OnUsageUpdate
@@ -373,7 +377,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 		usageCtx, usageCancel := context.WithTimeout(context.WithoutCancel(ctx), r.afterRunTimeout)
 		usageResult := runResult
 		usageResult.TurnStarted = turnStarted
-		turnErr = errors.Join(turnErr, usageReport.report(usageCtx, req.usageExecution, usageResult, sessionModel, backendConfig.Kind, r.usageCostUSD, true))
+		turnErr = errors.Join(turnErr, usageReport.report(usageCtx, req.usageExecution, usageResult, sessionModel, backendConfig.Kind, r.usagePricerForContext(ctx), true))
 		usageCancel()
 		execution.RuntimeIdentity = runResult.RuntimeIdentity
 		execution.SessionID = sessionID

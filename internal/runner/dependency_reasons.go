@@ -118,7 +118,7 @@ func (r *Runner) generateTextTurn(ctx context.Context, backend AgentBackend, req
 	})
 	usage.ReportedCostMicros, usage.CostSource = result.ReportedCostMicros, result.CostSource
 	usageCtx, cancelUsage := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	usageErr := reportTurnUsage(usageCtx, execution, usage, request.Model, backendKind, r.usageCostUSD, r.logger)
+	usageErr := reportTurnUsage(usageCtx, execution, usage, request.Model, backendKind, r.usagePricerForContext(ctx), r.logger)
 	cancelUsage()
 	if err := errors.Join(finish(errors.Join(err, cleanupErr)), usageErr); err != nil {
 		return "", err
@@ -136,7 +136,11 @@ func (r *Runner) installDependencyReasonGenerator(ctx context.Context, req RunRe
 	generate := func(ctx context.Context, prompt string) (string, error) {
 		ctx = workspace.WithAttemptWorkspace(ctx, attempt)
 		ctx = workspace.WithValidationProcessOwner(ctx, owner)
-		workflow, runtime, _, _ := r.runtimeSnapshot()
+		workflow, runtime, _, _, source := r.runtimeSnapshotWithWorkspace()
+		ctx, err := withNativePricing(ctx, workflow, source, "")
+		if err != nil {
+			return "", err
+		}
 		role, selection, backend, backendConfig, err := agentselect.SelectReadOnlyBackend(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), req.executionRole())
 		if err != nil {
 			return "", err

@@ -46,6 +46,23 @@ func WithEnv(ctx context.Context, dir string, env []string, args ...string) (str
 	return WithEnvCapture(ctx, dir, env, true, args...)
 }
 
+func WithEnvStdout(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	return withInputCommand(ctx, dir, env, true, "", runWithSeparateStderr, args...)
+}
+
+func runWithSeparateStderr(ctx context.Context, cmd *exec.Cmd) error {
+	output := cmd.Stderr
+	stderr := &boundedLimitWriter{limit: 64 << 10}
+	cmd.Stderr = stderr
+	err := RunCommand(ctx, cmd)
+	if err != nil {
+		diagnostics, _ := stderr.snapshot()
+		_, writeErr := io.WriteString(output, diagnostics)
+		return errors.Join(err, writeErr)
+	}
+	return nil
+}
+
 func WithEnvCapture(ctx context.Context, dir string, env []string, fileOutput bool, args ...string) (string, error) {
 	return WithInput(ctx, dir, env, fileOutput, "", args...)
 }

@@ -367,7 +367,7 @@ func IsolatedEnvironment() []string {
 }
 
 func ReadPublicationSource(ctx context.Context, path string, args ...string) (string, error) {
-	return withCommandEnvironment(ctx, path, IsolatedEnvironment(), true, "", RunCommand, args...)
+	return withCommandEnvironment(ctx, path, IsolatedEnvironment(), true, "", runWithSeparateStderr, args...)
 }
 
 func readIsolatedScratch(ctx context.Context, scratch string, args ...string) (string, error) {

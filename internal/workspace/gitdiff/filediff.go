@@ -85,7 +85,7 @@ func CommitFileDiffs(ctx context.Context, workspacePath, baseRef, head string, m
 	if !gitexec.ValidHead(head) {
 		return FileDiffs{}, errors.New("finalized diff requires an immutable commit")
 	}
-	observed, err := gitexec.Run(ctx, workspacePath, "rev-parse", "--verify", "HEAD^{commit}")
+	observed, err := gitexec.WithEnvStdout(ctx, workspacePath, nil, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
 		return FileDiffs{}, fmt.Errorf("read finalized worktree head: %w", err)
 	}
@@ -104,7 +104,7 @@ func gitFileDiffs(ctx context.Context, workspacePath string, env []string, resul
 		args := append([]string{"diff", "--no-ext-diff", "--find-renames"}, flags...)
 		return DiagnosticArgs(append(args, revisions...)...)
 	}
-	numstat, err := gitexec.WithEnv(ctx, workspacePath, env, diffArgs("--numstat", "-z")...)
+	numstat, err := gitexec.WithEnvStdout(ctx, workspacePath, env, diffArgs("--numstat", "-z")...)
 	if err != nil {
 		return FileDiffs{}, fmt.Errorf("git diff numstat: %w", err)
 	}
@@ -112,7 +112,7 @@ func gitFileDiffs(ctx context.Context, workspacePath string, env []string, resul
 	if err != nil {
 		return FileDiffs{}, err
 	}
-	statuses, err := gitexec.WithEnv(ctx, workspacePath, env, diffArgs("--name-status", "-z")...)
+	statuses, err := gitexec.WithEnvStdout(ctx, workspacePath, env, diffArgs("--name-status", "-z")...)
 	if err != nil {
 		return FileDiffs{}, fmt.Errorf("git diff name-status: %w", err)
 	}
@@ -135,7 +135,7 @@ func gitFileDiffs(ctx context.Context, workspacePath string, env []string, resul
 }
 
 func gitResolve(ctx context.Context, workspacePath, revision string) string {
-	output, err := gitexec.Run(ctx, workspacePath, "rev-parse", "--verify", "--quiet", revision+"^{commit}")
+	output, err := gitexec.WithEnvStdout(ctx, workspacePath, nil, "rev-parse", "--verify", "--quiet", revision+"^{commit}")
 	if err != nil {
 		return ""
 	}
@@ -260,7 +260,7 @@ func attachGitPatches(files []FileDiff, sections []string) {
 
 func AttemptBase(ctx context.Context, workspacePath string) string {
 	if branch := attemptDefaultBranch(ctx, workspacePath); branch != "" {
-		if output, err := gitexec.Run(ctx, workspacePath, "merge-base", "HEAD", "refs/remotes/"+gitexec.DefaultRemote+"/"+branch); err == nil && strings.TrimSpace(output) != "" {
+		if output, err := gitexec.WithEnvStdout(ctx, workspacePath, nil, "merge-base", "HEAD", "refs/remotes/"+gitexec.DefaultRemote+"/"+branch); err == nil && strings.TrimSpace(output) != "" {
 			return strings.TrimSpace(output)
 		}
 	}
@@ -270,7 +270,7 @@ func AttemptBase(ctx context.Context, workspacePath string) string {
 const attemptRemoteTimeout = 5 * time.Second
 
 func attemptDefaultBranch(ctx context.Context, workspacePath string) string {
-	if output, err := gitexec.Run(ctx, workspacePath, "symbolic-ref", "--quiet", "--short", "refs/remotes/"+gitexec.DefaultRemote+"/HEAD"); err == nil {
+	if output, err := gitexec.WithEnvStdout(ctx, workspacePath, nil, "symbolic-ref", "--quiet", "--short", "refs/remotes/"+gitexec.DefaultRemote+"/HEAD"); err == nil {
 		if branch := strings.TrimPrefix(strings.TrimSpace(output), gitexec.DefaultRemote+"/"); branch != "" {
 			return branch
 		}
@@ -310,7 +310,7 @@ func AdvanceDiffBaseWithFetch(ctx context.Context, workspacePath, baseRef, targe
 			return baseRef
 		}
 	}
-	output, err := gitexec.Run(ctx, workspacePath, "merge-base", head, remoteHead)
+	output, err := gitexec.WithEnvStdout(ctx, workspacePath, nil, "merge-base", head, remoteHead)
 	if err != nil {
 		return baseRef
 	}

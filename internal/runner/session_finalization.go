@@ -14,14 +14,14 @@ import (
 	"github.com/digitaldrywood/detent/internal/store"
 )
 
-func (r *Runner) sessionFinalization(sessionID int64, issue connector.Issue, startedAt, finishedAt time.Time, result RunResult, model, backendKind string, turns int64, turnResult AgentTurnResult, resumedFromSessionID int64) *sessionmodel.Finalization {
+func (r *Runner) sessionFinalization(ctx context.Context, sessionID int64, issue connector.Issue, startedAt, finishedAt time.Time, result RunResult, model, backendKind string, turns int64, turnResult AgentTurnResult, resumedFromSessionID int64) *sessionmodel.Finalization {
 	if result.FinalState == "" {
 		result.FinalState = FinalStateCompleted
 	}
 	requestedModel := strings.TrimSpace(model)
 	resolvedModel := agentselect.EffectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model)
 	usageModel := agentselect.EffectiveModel(resolvedModel, requestedModel)
-	actualCostUSD := r.usageCostUSD(usageModel, result.Tokens.InputTokens, result.Tokens.CachedInputTokens, result.Tokens.OutputTokens, backendKind)
+	actualCostUSD := r.usageCostUSDForContext(ctx, usageModel, result.Tokens.InputTokens, result.Tokens.CachedInputTokens, result.Tokens.OutputTokens, backendKind)
 	projectedCostUSD, projectionOvershootUSD := budgetProjectionCosts(result.budgetProjection, actualCostUSD)
 
 	value := &sessionmodel.Finalization{

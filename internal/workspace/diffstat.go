@@ -74,7 +74,7 @@ func fetchReviewHead(ctx context.Context, path, fallbackBranch string, issue Iss
 		if issue.Source.Version.HeadSHA != strings.TrimSpace(issue.PullRequestHeadSHA) {
 			return "", refuse(LandRefusalHeadMoved, "retained review source differs from the requested head")
 		}
-		head, err := runGitAt(ctx, path, "rev-parse", "--verify", issue.Source.Version.HeadSHA+"^{commit}")
+		head, err := readGitAt(ctx, path, "rev-parse", "--verify", issue.Source.Version.HeadSHA+"^{commit}")
 		return strings.TrimSpace(head), err
 	}
 	branch := strings.TrimSpace(issue.PullRequestBranch)
@@ -114,7 +114,7 @@ func fetchReviewHead(ctx context.Context, path, fallbackBranch string, issue Iss
 			sourceErr = errors.Join(sourceErr, fmt.Errorf("fetch review head: %w", err))
 			continue
 		}
-		remoteHead, err := runGitAt(ctx, path, "rev-parse", "--verify", remoteRef)
+		remoteHead, err := readGitAt(ctx, path, "rev-parse", "--verify", remoteRef)
 		if err != nil {
 			return "", err
 		}
@@ -140,7 +140,7 @@ func (l *LocalGit) Head(ctx context.Context, info Info, issue Issue) (string, er
 	if err != nil {
 		return "", err
 	}
-	head, err := runGitAt(ctx, normalized.Path, "rev-parse", "--verify", "HEAD")
+	head, err := readGitAt(ctx, normalized.Path, "rev-parse", "--verify", "HEAD")
 	return strings.TrimSpace(head), err
 }
 

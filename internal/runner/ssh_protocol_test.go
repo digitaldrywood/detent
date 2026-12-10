@@ -814,7 +814,7 @@ func TestSSHWorkerSessionFinalizationReachesOwner(t *testing.T) {
 				t.Fatalf("start validator session = %d, %v", id, err)
 			}
 			finishedAt := time.Unix(200, 0).UTC()
-			finalization := worker.sessionFinalization(id, connector.Issue{ID: "issue", Identifier: "owner/repository#1"}, time.Unix(100, 0).UTC(), finishedAt, RunResult{Tokens: TokenTotals{TotalTokens: 73}}, "example-model", "codex", 1, AgentTurnResult{ThreadID: "thread"}, 0)
+			finalization := worker.sessionFinalization(t.Context(), id, connector.Issue{ID: "issue", Identifier: "owner/repository#1"}, time.Unix(100, 0).UTC(), finishedAt, RunResult{Tokens: TokenTotals{TotalTokens: 73}}, "example-model", "codex", 1, AgentTurnResult{ThreadID: "thread"}, 0)
 			if finalization.Phase == nil {
 				t.Fatal("worker session store dropped the agent phase owner")
 			}
