@@ -23,8 +23,9 @@ import (
 const runnerDeltaRetention = 2048
 
 type ChangeTracker struct {
-	changes map[string][]string
-	prior   map[string]runnerstore.ObservedState
+	changes       map[string][]string
+	prior         map[string]runnerstore.ObservedState
+	revivedLeases map[string]map[string]struct{}
 }
 
 func (t *ChangeTracker) MarkPrior(runnerID string, state runnerstore.ObservedState) {
@@ -55,15 +56,36 @@ func (t *ChangeTracker) Mark(runnerID string, fields ...string) {
 	t.changes[runnerID] = existing
 }
 
-func (t *ChangeTracker) MarkLeaseRunner(ctx context.Context, tx pgcore.Transaction, leaseID string, runnerID *string) {
+func (t *ChangeTracker) resolveLeaseRunner(ctx context.Context, tx pgcore.Transaction, leaseID string, runnerID *string) string {
 	if runnerID != nil && *runnerID != "" {
-		t.Mark(*runnerID, "occupied_slots")
-		return
+		return *runnerID
 	}
 	var assigned string
-	if err := tx.DB.QueryRow(ctx, `SELECT runner_id FROM runner_lease_assignments WHERE organization_id=$1 AND lease_id=$2`, tx.Organization, leaseID).Scan(&assigned); err == nil && assigned != "" {
-		t.Mark(assigned, "occupied_slots")
+	if err := tx.DB.QueryRow(ctx, `SELECT runner_id FROM runner_lease_assignments WHERE organization_id=$1 AND lease_id=$2`, tx.Organization, leaseID).Scan(&assigned); err == nil {
+		return assigned
 	}
+	return ""
+}
+
+func (t *ChangeTracker) MarkLeaseRunner(ctx context.Context, tx pgcore.Transaction, leaseID string, runnerID *string) {
+	if id := t.resolveLeaseRunner(ctx, tx, leaseID, runnerID); id != "" {
+		t.Mark(id, "occupied_slots")
+	}
+}
+
+func (t *ChangeTracker) MarkRevivedLease(ctx context.Context, tx pgcore.Transaction, leaseID string, runnerID *string) {
+	id := t.resolveLeaseRunner(ctx, tx, leaseID, runnerID)
+	if id == "" {
+		return
+	}
+	t.Mark(id, "occupied_slots")
+	if t.revivedLeases == nil {
+		t.revivedLeases = make(map[string]map[string]struct{})
+	}
+	if t.revivedLeases[id] == nil {
+		t.revivedLeases[id] = make(map[string]struct{})
+	}
+	t.revivedLeases[id][leaseID] = struct{}{}
 }
 
 func (t *ChangeTracker) MarkTokenRunner(ctx context.Context, tx pgcore.Transaction, tokenID string) {
@@ -100,6 +122,24 @@ func (t *ChangeTracker) Flush(ctx context.Context, tx pgcore.Transaction, now ti
 		obs, _ := rec.Observe(now)
 		fields := slices.Clone(t.changes[id])
 		slices.Sort(fields)
+		if revived := t.revivedLeases[id]; len(revived) > 0 {
+			priorRec := rec
+			priorRec.Leases = make([]runnerstore.WaitRunnerLease, 0, len(rec.Leases))
+			for _, lease := range rec.Leases {
+				if _, skip := revived[lease.LeaseID]; !skip {
+					priorRec.Leases = append(priorRec.Leases, lease)
+				}
+			}
+			priorObs, _ := priorRec.Observe(now)
+			if len(runnerstore.DiffObservedState(priorObs, obs)) == 0 {
+				continue
+			}
+			if priorObs.OccupiedSlots < obs.OccupiedSlots {
+				if err := insertRunnerChangeDelta(ctx, tx, id, priorObs, []string{"occupied_slots"}, now, &head); err != nil {
+					return false, err
+				}
+			}
+		}
 		if prior, hasPrior := t.prior[id]; hasPrior {
 			if len(runnerstore.DiffObservedState(prior, obs)) == 0 {
 				continue
@@ -117,6 +157,7 @@ func (t *ChangeTracker) Flush(ctx context.Context, tx pgcore.Transaction, now ti
 	}
 	t.changes = nil
 	t.prior = nil
+	t.revivedLeases = nil
 	if wrote && head > runnerDeltaRetention {
 		if err := trimRunnerDeltas(ctx, tx, head); err != nil {
 			return false, err
@@ -493,10 +534,23 @@ func RunnerWaitRecords(ctx context.Context, tx pgcore.Transaction, runnerIDs []s
 	}
 
 	leaseRows, err := tx.DB.Query(ctx,
-		`SELECT a.runner_id,l.lease_id,i.project_id,CASE WHEN l.landing_capacity>0 THEN i.project_id ELSE '' END,l.session_id,l.landing_capacity,l.expires_at
+		`SELECT a.runner_id,l.lease_id,i.project_id,
+		        CASE WHEN l.landing_capacity>0 OR (lower(trim(coalesce(i.workflow_state_name,'')))='merging' AND landing_policy.gate_github_pull_request IS FALSE) THEN i.project_id ELSE '' END,
+		        l.session_id,l.landing_capacity,l.expires_at
 		 FROM runner_lease_assignments a
 		 JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id
 		 JOIN issues i ON i.organization_id=l.organization_id AND i.id=l.issue_id
+		 LEFT JOIN LATERAL (
+		  SELECT approved.gate_github_pull_request
+		  FROM change_issue_links link
+		  JOIN change_requests change ON change.organization_id=link.organization_id AND change.project_id=link.project_id AND change.id=link.change_id
+		  JOIN change_versions version ON version.organization_id=change.organization_id AND version.change_id=change.id AND version.id=change.current_version_id
+		  JOIN policy_revisions approved ON approved.organization_id=version.organization_id AND approved.project_id=i.project_id AND approved.policy_id=version.policy_revision_id
+		  JOIN projects project ON project.organization_id=i.organization_id AND project.id=i.project_id AND project.profile IN ('native','github_compatible')
+		  WHERE l.landing_capacity=0 AND lower(trim(coalesce(i.workflow_state_name,'')))='merging'
+		    AND link.organization_id=i.organization_id AND link.project_id=i.project_id AND link.work_item_id=i.native_id
+		  ORDER BY link.created_at DESC,link.change_id DESC LIMIT 1
+		 ) landing_policy ON true
 		 WHERE a.organization_id=$1 AND a.runner_id=ANY($2::text[]) AND l.released_at IS NULL AND l.expires_at>$3
 		 ORDER BY a.runner_id,l.lease_id`,
 		tx.Organization, runnerIDs, now,

@@ -24,6 +24,7 @@ type RunnerWaitState struct {
 	OccupiedSlots      int    `json:"o"`
 	ConfiguredSlots    int    `json:"f"`
 	VerifiedReleaseKey string `json:"v,omitempty"`
+	NextWindowAt       int64  `json:"na,omitempty"`
 }
 
 func RunnerReleaseDigest(version string) string {

@@ -5095,6 +5095,25 @@ type RunnerBackendIsolation struct {
 	Tiers          []string
 }
 
+type RunnerChangeDelta struct {
+	OrganizationID         tracker.OrganizationID
+	Sequence               int64
+	RunnerID               string
+	ConnectionStatus       string
+	RoutingState           string
+	OccupiedSlots          int32
+	ConfiguredSlots        int32
+	VerifiedRunningRelease string
+	ChangedFields          string
+	OccurredAt             time.Time
+}
+
+type RunnerChangeSequence struct {
+	OrganizationID tracker.OrganizationID
+	Sequence       int64
+	ReplayFloor    int64
+}
+
 type RunnerCheckoutRepository struct {
 	OrganizationID tracker.OrganizationID
 	RunnerID       string

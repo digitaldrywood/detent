@@ -114,14 +114,49 @@ func runnerAccessVersion(scope hubscope.NativeScope) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func toWaitState(obs runnerstore.ObservedState) workpage.RunnerWaitState {
+func nextWindowUnix(at time.Time) int64 {
+	if at.IsZero() {
+		return 0
+	}
+	return at.UTC().Unix()
+}
+
+func toWaitState(obs runnerstore.ObservedState, nextWindow time.Time) workpage.RunnerWaitState {
 	return workpage.RunnerWaitState{
 		ConnectionStatus:   obs.ConnectionStatus,
 		RoutingState:       obs.RoutingState,
 		OccupiedSlots:      obs.OccupiedSlots,
 		ConfiguredSlots:    obs.ConfiguredSlots,
 		VerifiedReleaseKey: workpage.RunnerReleaseDigest(obs.VerifiedRunningRelease),
+		NextWindowAt:       nextWindowUnix(nextWindow),
 	}
+}
+
+func availabilityGapCrossed(rec runnerstore.WaitRunnerRecord, nextWindowUnix int64, at time.Time) bool {
+	if nextWindowUnix <= 0 {
+		return false
+	}
+	first := time.Unix(nextWindowUnix, 0).UTC()
+	if at.Before(first) {
+		return false
+	}
+	second := rec.NextAvailabilityTransition(first)
+	return !second.IsZero() && !at.Before(second)
+}
+
+func availabilityGapMissed(rec runnerstore.WaitRunnerRecord, nextWindowUnix int64, now time.Time, hasDiff bool) bool {
+	if nextWindowUnix <= 0 {
+		return false
+	}
+	first := time.Unix(nextWindowUnix, 0).UTC()
+	if now.Before(first) {
+		return false
+	}
+	if !hasDiff {
+		return true
+	}
+	second := rec.NextAvailabilityTransition(first)
+	return !second.IsZero() && !now.Before(second)
 }
 
 func diffWaitState(before workpage.RunnerWaitState, after runnerstore.ObservedState) []string {
@@ -390,12 +425,12 @@ func observeRunnerWaitRecords(canonicalIDs []string, records []runnerstore.WaitR
 		if !ok {
 			obs := runnerstore.ObservedState{ConnectionStatus: "revoked", RoutingState: "disabled"}
 			observed[i] = obs
-			states[i] = toWaitState(obs)
+			states[i] = toWaitState(obs, time.Time{})
 			continue
 		}
 		obs, next := rec.Observe(now)
 		observed[i] = obs
-		states[i] = toWaitState(obs)
+		states[i] = toWaitState(obs, rec.NextAvailabilityTransition(now))
 		if !next.IsZero() && (earliest.IsZero() || next.Before(earliest)) {
 			earliest = next
 		}
@@ -499,6 +534,11 @@ func (s *Service) checkRunnerWaitForChanges(
 			return nil
 		}
 
+		recordByID := make(map[string]runnerstore.WaitRunnerRecord, len(records))
+		for _, rec := range records {
+			recordByID[rec.RunnerID] = rec
+		}
+
 		workingStates = slices.Clone(cursorStates)
 		if since < head.Sequence {
 			limit := min(pageSize, corestore.MaxPageSize)
@@ -511,12 +551,22 @@ func (s *Service) checkRunnerWaitForChanges(
 				if !ok {
 					continue
 				}
+				rec, hasRec := recordByID[d.RunnerID]
+				if hasRec && availabilityGapCrossed(rec, workingStates[idx].NextWindowAt, d.OccurredAt) {
+					resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
+					changes = []operatortool.RunnerChange{}
+					break
+				}
 				diff := diffWaitState(workingStates[idx], d.State)
 				if len(diff) == 0 {
 					since = d.Sequence
 					continue
 				}
-				workingStates[idx] = toWaitState(d.State)
+				var nextWin time.Time
+				if hasRec {
+					nextWin = rec.NextAvailabilityTransition(d.OccurredAt)
+				}
+				workingStates[idx] = toWaitState(d.State, nextWin)
 				changes = append(changes, operatortool.RunnerChange{
 					RunnerID:               d.RunnerID,
 					Sequence:               d.Sequence,
@@ -529,14 +579,20 @@ func (s *Service) checkRunnerWaitForChanges(
 				})
 				since = d.Sequence
 			}
-			if len(deltas) < limit {
+			if !resyncRequired && len(deltas) < limit {
 				since = head.Sequence
 			}
 		}
 
-		if since == head.Sequence {
+		if !resyncRequired && since == head.Sequence {
 			for i, id := range canonicalIDs {
+				rec, hasRec := recordByID[id]
 				diff := diffWaitState(workingStates[i], currentObserved[i])
+				if hasRec && availabilityGapMissed(rec, workingStates[i].NextWindowAt, now, len(diff) > 0) {
+					resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
+					changes = []operatortool.RunnerChange{}
+					break
+				}
 				if len(diff) == 0 {
 					continue
 				}

@@ -578,7 +578,11 @@ func (s *session) mutateLease(ctx context.Context, fence leasestore.Fence, opera
 		return leasestore.Lease{}, tracker.ErrStaleFencingToken
 	}
 	if operation == "release" || operation == "expire" {
-		s.markLeaseRunnerChanged(ctx, row.LeaseID, row.RunnerID)
+		s.markLeaseRunnerChanged(ctx, row.LeaseID, row.RunnerID, false)
+	} else if operation == "renew" && row.WasExpired {
+		s.markLeaseRunnerChanged(ctx, row.LeaseID, row.RunnerID, true)
+	} else if operation == "renew" && row.PrevLandingCapacity == 0 && row.LandingCapacity > 0 {
+		s.markLeaseRunnerChanged(ctx, row.LeaseID, row.RunnerID, false)
 	}
 	return leasestore.Lease{
 		OrganizationID: row.OrganizationID, LeaseID: row.LeaseID, FencingToken: row.FencingToken,
@@ -601,7 +605,7 @@ func (s *session) expire(ctx context.Context, row pgquery.Lease, now time.Time, 
 		return leasestore.Lease{}, corestore.ErrSerializationFailure
 	}
 	if err == nil {
-		s.markLeaseRunnerChanged(ctx, row.LeaseID, row.RunnerID)
+		s.markLeaseRunnerChanged(ctx, row.LeaseID, row.RunnerID, false)
 	}
 	return leasestore.Lease(row), mapError(ctx, err)
 }

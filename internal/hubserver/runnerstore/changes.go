@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/activehours"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 )
@@ -128,14 +129,13 @@ func (r WaitRunnerRecord) Observe(now time.Time) (ObservedState, time.Time) {
 				if routingState == "active" {
 					routingState = "outside_hours"
 				}
-				trackNext(status.NextOpen)
 			} else {
 				if capVal, capErr := avail.Capacity(now, configuredSlots); capErr == nil {
 					configuredSlots = capVal
 				}
-				trackNext(status.NextClose)
 			}
 		}
+		trackNext(r.NextAvailabilityTransition(now))
 	}
 
 	slots := make(map[string]struct{}, len(r.Leases))
@@ -167,6 +167,50 @@ func (r WaitRunnerRecord) Observe(now time.Time) (ObservedState, time.Time) {
 		ConfiguredSlots:        configuredSlots,
 		VerifiedRunningRelease: verifiedRelease,
 	}, nextTransition
+}
+
+func (r WaitRunnerRecord) NextAvailabilityTransition(now time.Time) time.Time {
+	if len(r.Availability.Windows) == 0 {
+		return time.Time{}
+	}
+	if r.State != "" && r.State != "active" && len(r.Availability.WindowSlots) == 0 {
+		return time.Time{}
+	}
+	var earliest time.Time
+	track := func(at time.Time) {
+		if at.IsZero() || !at.After(now) {
+			return
+		}
+		if earliest.IsZero() || at.Before(earliest) {
+			earliest = at
+		}
+	}
+	avail := runnerauth.Availability{
+		Timezone:     r.Availability.Timezone,
+		Windows:      r.Availability.Windows,
+		WindowSlots:  r.Availability.WindowSlots,
+		HardDeadline: r.Availability.HardDeadline,
+	}
+	if status, err := avail.Evaluate(now); err == nil {
+		if !status.Open {
+			track(status.NextOpen)
+		} else {
+			track(status.NextClose)
+		}
+	}
+	for _, window := range r.Availability.Windows {
+		if _, ok := r.Availability.WindowSlots[window]; !ok {
+			continue
+		}
+		if ws, err := activehours.Evaluate(activehours.Config{Timezone: r.Availability.Timezone, Windows: []string{window}}, now, time.Time{}); err == nil {
+			if !ws.Open {
+				track(ws.NextOpen)
+			} else {
+				track(ws.NextClose)
+			}
+		}
+	}
+	return earliest
 }
 
 func landingCapacityKey(machine, project, session string) string {

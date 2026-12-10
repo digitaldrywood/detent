@@ -565,8 +565,12 @@ func (s *session) markRunnerChanged(runnerID string, fields ...string) {
 	}
 }
 
-func (s *session) markLeaseRunnerChanged(ctx context.Context, leaseID string, runnerID *string) {
+func (s *session) markLeaseRunnerChanged(ctx context.Context, leaseID string, runnerID *string, revived bool) {
 	if s.flushesBoardDeltas && !s.readOnly {
+		if revived {
+			s.runnerChanges.MarkRevivedLease(ctx, s.transactionHandle(), leaseID, runnerID)
+			return
+		}
 		s.runnerChanges.MarkLeaseRunner(ctx, s.transactionHandle(), leaseID, runnerID)
 	}
 }

@@ -1835,8 +1835,8 @@ WITH lease_locked AS MATERIALIZED (
  UPDATE machines m SET last_heartbeat_at=greatest(m.last_heartbeat_at,at.now),updated_at=greatest(m.updated_at,at.now)
  FROM lease_changed c,at WHERE m.organization_id=c.organization_id AND m.id=c.machine_id AND $4::text<>'expire'
 )
-SELECT lease_changed.organization_id,lease_changed.lease_id,lease_changed.fencing_token,lease_changed.issue_id,lease_changed.machine_id,lease_changed.session_id,lease_changed.work_item_revision,lease_changed.landing_capacity,lease_changed.acquired_at,lease_changed.renewed_at,lease_changed.expires_at,lease_changed.released_at,lease_changed.release_reason,lease_changed.project_id AS lease_project_id,lease_changed.runner_id,lease_changed.isolation_tier,true AS applied FROM lease_changed
-UNION ALL SELECT lease_locked.organization_id,lease_locked.lease_id,lease_locked.fencing_token,lease_locked.issue_id,lease_locked.machine_id,lease_locked.session_id,lease_locked.work_item_revision,lease_locked.landing_capacity,lease_locked.acquired_at,lease_locked.renewed_at,lease_locked.expires_at,lease_locked.released_at,lease_locked.release_reason,lease_locked.project_id AS lease_project_id,lease_locked.runner_id,lease_locked.isolation_tier,false AS applied FROM lease_locked WHERE NOT EXISTS (SELECT 1 FROM lease_changed)
+SELECT lease_changed.organization_id,lease_changed.lease_id,lease_changed.fencing_token,lease_changed.issue_id,lease_changed.machine_id,lease_changed.session_id,lease_changed.work_item_revision,lease_changed.landing_capacity,lease_changed.acquired_at,lease_changed.renewed_at,lease_changed.expires_at,lease_changed.released_at,lease_changed.release_reason,lease_changed.project_id AS lease_project_id,lease_changed.runner_id,lease_changed.isolation_tier,true AS applied,COALESCE(lease_locked.expires_at<=at.now,false)::boolean AS was_expired,lease_locked.landing_capacity AS prev_landing_capacity FROM lease_changed,lease_locked,at
+UNION ALL SELECT lease_locked.organization_id,lease_locked.lease_id,lease_locked.fencing_token,lease_locked.issue_id,lease_locked.machine_id,lease_locked.session_id,lease_locked.work_item_revision,lease_locked.landing_capacity,lease_locked.acquired_at,lease_locked.renewed_at,lease_locked.expires_at,lease_locked.released_at,lease_locked.release_reason,lease_locked.project_id AS lease_project_id,lease_locked.runner_id,lease_locked.isolation_tier,false AS applied,false AS was_expired,lease_locked.landing_capacity AS prev_landing_capacity FROM lease_locked WHERE NOT EXISTS (SELECT 1 FROM lease_changed)
 `
 
 type MutateLeaseCommandParams struct {
@@ -1851,23 +1851,25 @@ type MutateLeaseCommandParams struct {
 }
 
 type MutateLeaseCommandRow struct {
-	OrganizationID   tracker.OrganizationID
-	LeaseID          string
-	FencingToken     int64
-	IssueID          int64
-	MachineID        string
-	SessionID        string
-	WorkItemRevision int64
-	LandingCapacity  int64
-	AcquiredAt       time.Time
-	RenewedAt        time.Time
-	ExpiresAt        time.Time
-	ReleasedAt       *time.Time
-	ReleaseReason    string
-	LeaseProjectID   *tracker.ProjectID
-	RunnerID         *string
-	IsolationTier    *string
-	Applied          bool
+	OrganizationID      tracker.OrganizationID
+	LeaseID             string
+	FencingToken        int64
+	IssueID             int64
+	MachineID           string
+	SessionID           string
+	WorkItemRevision    int64
+	LandingCapacity     int64
+	AcquiredAt          time.Time
+	RenewedAt           time.Time
+	ExpiresAt           time.Time
+	ReleasedAt          *time.Time
+	ReleaseReason       string
+	LeaseProjectID      *tracker.ProjectID
+	RunnerID            *string
+	IsolationTier       *string
+	Applied             bool
+	WasExpired          bool
+	PrevLandingCapacity int64
 }
 
 func (q *Queries) MutateLeaseCommand(ctx context.Context, arg MutateLeaseCommandParams) (MutateLeaseCommandRow, error) {
@@ -1900,6 +1902,8 @@ func (q *Queries) MutateLeaseCommand(ctx context.Context, arg MutateLeaseCommand
 		&i.RunnerID,
 		&i.IsolationTier,
 		&i.Applied,
+		&i.WasExpired,
+		&i.PrevLandingCapacity,
 	)
 	return i, err
 }
