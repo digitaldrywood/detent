@@ -73,6 +73,18 @@ func TestLifecycleReportsRoutingTransitions(t *testing.T) {
 				t.Fatal(err)
 			}
 			report(runnerauth.LifecycleReady)
+			if err := owner.Drain(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := owner.Drain(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := owner.ObserveRouting(t.Context(), "active"); err != nil {
+				t.Fatal(err)
+			}
+			if err := owner.Shutdown(t.Context(), "drain_complete"); err != nil {
+				t.Fatal(err)
+			}
 			states := []runnerauth.LifecycleState{}
 			for i, r := range reports {
 				states = append(states, r.State)
@@ -88,6 +100,8 @@ func TestLifecycleReportsRoutingTransitions(t *testing.T) {
 				runnerauth.LifecycleDraining,
 				runnerauth.LifecycleUpdating,
 				runnerauth.LifecycleReady,
+				runnerauth.LifecycleDraining,
+				runnerauth.LifecycleShuttingDown,
 			}) {
 				t.Fatalf("routing transitions=%v", states)
 			}

@@ -17,11 +17,12 @@ import (
 )
 
 type Lifecycle struct {
-	routingState string
-	mu           sync.Mutex
-	report       runnerauth.LifecycleReport
-	activation   runnerauth.LifecycleCommand
-	send         func(context.Context, runnerauth.LifecycleCommand) error
+	routingState     string
+	shutdownDraining bool
+	mu               sync.Mutex
+	report           runnerauth.LifecycleReport
+	activation       runnerauth.LifecycleCommand
+	send             func(context.Context, runnerauth.LifecycleCommand) error
 }
 
 func StartLifecycle(ctx context.Context, settings globalconfig.HubClient, build buildinfo.Info, version string) (*Lifecycle, error) {
@@ -66,10 +67,23 @@ func (l *Lifecycle) ReportTransition(ctx context.Context, state runnerauth.Lifec
 	if err := l.reportLocked(ctx, state, reason, target, requestID); err != nil {
 		return err
 	}
-	if state == runnerauth.LifecycleReady && (l.routingState == "draining" || l.routingState == "disabled") {
+	if state == runnerauth.LifecycleReady && (l.shutdownDraining || l.routingState == "draining" || l.routingState == "disabled") {
 		return l.reportLocked(ctx, runnerauth.LifecycleDraining, "", "", "")
 	}
 	return nil
+}
+
+func (l *Lifecycle) Drain(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.shutdownDraining = true
+	if l.report.State != runnerauth.LifecycleReady {
+		return nil
+	}
+	return l.reportLocked(ctx, runnerauth.LifecycleDraining, "", "", "")
 }
 
 func (l *Lifecycle) Shutdown(ctx context.Context, reason string) error {
@@ -126,7 +140,7 @@ func (l *Lifecycle) ObserveRouting(ctx context.Context, state string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.routingState = state
-	if l.report.State != runnerauth.LifecycleReady && (l.report.State != runnerauth.LifecycleDraining || l.report.TargetVersion != "") {
+	if l.shutdownDraining || (l.report.State != runnerauth.LifecycleReady && (l.report.State != runnerauth.LifecycleDraining || l.report.TargetVersion != "")) {
 		return nil
 	}
 	next := runnerauth.LifecycleReady

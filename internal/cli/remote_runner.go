@@ -259,8 +259,18 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		cancel()
 		<-workspaceDone
 	}()
+	var onDrain func(context.Context)
+	if lifecycle != nil {
+		onDrain = func(ctx context.Context) {
+			reportCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer done()
+			if err := lifecycle.Drain(reportCtx); err != nil {
+				logger.Warn("report runner draining", "error", err)
+			}
+		}
+	}
 	return runWithShutdown(ctx, runningShutdownConfig{
-		Controller: cfg.Shutdown, Registry: manager.Registry(), Logger: logger,
+		Controller: cfg.Shutdown, Registry: manager.Registry(), Logger: logger, OnDrain: onDrain,
 	}, func(parent context.Context) error {
 		runCtx, stop := context.WithCancel(parent)
 		var workers sync.WaitGroup

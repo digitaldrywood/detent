@@ -14,8 +14,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,7 +31,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/gotestreceipt"
 	"github.com/digitaldrywood/detent/internal/hub"
 	"github.com/digitaldrywood/detent/internal/instancelock"
+	"github.com/digitaldrywood/detent/internal/isolation"
 	projectpkg "github.com/digitaldrywood/detent/internal/project"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
@@ -42,13 +47,25 @@ import (
 	"github.com/digitaldrywood/detent/internal/tui"
 )
 
+type drainHoldRunner struct {
+	*shutdownBlockingRunner
+}
+
+func (drainHoldRunner) DispatchCapacity(context.Context, runner.RunRequest) (providercapacity.Requirement, error) {
+	return providercapacity.Requirement{Role: "code", Backend: "fake-backend", Model: "provider_default"}, nil
+}
+
 func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 	t.Setenv("GOCACHEPROG", "fixture-native-cache")
+	t.Setenv("CODEX_HOME", t.TempDir())
 	cases := []struct {
 		name            string
 		missingCheckout bool
+		holdWork        bool
 		stop            func(*ShutdownController, context.CancelFunc)
+		escalate        func(*ShutdownController)
 		wantErr         error
+		wantStates      []runnerauth.LifecycleState
 		wantReason      string
 	}{
 		{
@@ -56,6 +73,7 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 			missingCheckout: false,
 			stop:            func(_ *ShutdownController, cancel context.CancelFunc) { cancel() },
 			wantErr:         context.Canceled,
+			wantStates:      []runnerauth.LifecycleState{runnerauth.LifecycleStarting, runnerauth.LifecycleReady, runnerauth.LifecycleShuttingDown},
 			wantReason:      "signal",
 		},
 		{
@@ -63,18 +81,51 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 			missingCheckout: true,
 			stop:            func(_ *ShutdownController, cancel context.CancelFunc) { cancel() },
 			wantErr:         context.Canceled,
+			wantStates:      []runnerauth.LifecycleState{runnerauth.LifecycleStarting, runnerauth.LifecycleReady, runnerauth.LifecycleShuttingDown},
 			wantReason:      "signal",
 		},
 		{
 			name:       "controller drain",
+			holdWork:   true,
 			stop:       func(controller *ShutdownController, _ context.CancelFunc) { controller.RequestDrain() },
 			wantErr:    nil,
+			wantStates: []runnerauth.LifecycleState{runnerauth.LifecycleStarting, runnerauth.LifecycleReady, runnerauth.LifecycleDraining, runnerauth.LifecycleShuttingDown},
 			wantReason: "drain_complete",
+		},
+		{
+			name:     "signal interrupt",
+			holdWork: true,
+			stop: func(controller *ShutdownController, _ context.CancelFunc) {
+				if request, handled := controller.RequestInterruptKind(); !handled || request != ShutdownRequestDrain {
+					t.Errorf("first RequestInterruptKind() = (%v, %t), want (drain, true)", request, handled)
+				}
+			},
+			wantErr:    nil,
+			wantStates: []runnerauth.LifecycleState{runnerauth.LifecycleStarting, runnerauth.LifecycleReady, runnerauth.LifecycleDraining, runnerauth.LifecycleShuttingDown},
+			wantReason: "signal",
+		},
+		{
+			name:     "signal force escalation",
+			holdWork: true,
+			stop: func(controller *ShutdownController, _ context.CancelFunc) {
+				if request, handled := controller.RequestInterruptKind(); !handled || request != ShutdownRequestDrain {
+					t.Errorf("first RequestInterruptKind() = (%v, %t), want (drain, true)", request, handled)
+				}
+			},
+			escalate: func(controller *ShutdownController) {
+				if request, handled := controller.RequestInterruptKind(); !handled || request != ShutdownRequestForce {
+					t.Errorf("second RequestInterruptKind() = (%v, %t), want (force, true)", request, handled)
+				}
+			},
+			wantErr:    ErrShutdownForced,
+			wantStates: []runnerauth.LifecycleState{runnerauth.LifecycleStarting, runnerauth.LifecycleReady, runnerauth.LifecycleDraining, runnerauth.LifecycleShuttingDown},
+			wantReason: "signal",
 		},
 		{
 			name:       "controller force",
 			stop:       func(controller *ShutdownController, _ context.CancelFunc) { controller.RequestForce() },
 			wantErr:    ErrShutdownForced,
+			wantStates: []runnerauth.LifecycleState{runnerauth.LifecycleStarting, runnerauth.LifecycleReady, runnerauth.LifecycleShuttingDown},
 			wantReason: "operator_stop",
 		},
 	}
@@ -84,6 +135,8 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 				observations := make(chan *runnerauth.UpdateObservation, 1)
 				var firstRequest sync.Once
 				reports := make(chan runnerauth.LifecycleReport, 8)
+				drainingReported := make(chan struct{}, 1)
+				var workClaimed atomic.Bool
 				var identity runnerauth.File
 				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					w.Header().Set("Content-Type", "application/json")
@@ -106,16 +159,96 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 						default:
 							t.Error("unexpected lifecycle report")
 						}
+						if report.State == runnerauth.LifecycleDraining {
+							select {
+							case drainingReported <- struct{}{}:
+							default:
+							}
+						}
 						w.WriteHeader(http.StatusNoContent)
 						return
 					case r.URL.Path == "/api/v2/capabilities":
-						response = map[string]any{"version": "dev", "protocol_majors": []int{2}, "event_schema_versions": []int{1}, "features": []string{"native_issues", "scoped_collaboration", "repository_policy", tracker.NativeRunnerUpdateCapability, tracker.NativeProviderCapacityCapability}}
+						response = map[string]any{"version": "dev", "protocol_majors": []int{2}, "event_schema_versions": []int{1}, "features": []string{"native_issues", "scoped_collaboration", "repository_policy", tracker.NativeDispatchPriorityCapability, tracker.NativeRunnerUpdateCapability, tracker.NativeProviderCapacityCapability}}
 					case strings.HasSuffix(r.URL.Path, "/runners/"+identity.Identity.RunnerID):
 						response = identity.Identity
 					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/runners/"+identity.Identity.RunnerID+"/update/receipt"):
 						response = (*runnerauth.UpdateReceipt)(nil)
 					case strings.HasSuffix(r.URL.Path, "/projects/prj_test"):
 						response = tracker.NativeProject{Profile: "native"}
+					case strings.HasSuffix(r.URL.Path, "/projects/prj_test/policy"), strings.HasSuffix(r.URL.Path, "/projects/prj_test/policy/observed"):
+						response = map[string]any{}
+					case strings.HasSuffix(r.URL.Path, "/routing"), strings.HasSuffix(r.URL.Path, "/validate"):
+						response = runnerauth.Runner{
+							OrganizationID:   identity.Identity.OrganizationID,
+							Binding:          identity.Identity.Binding,
+							HostCapacity:     1,
+							ReportedCapacity: 1,
+							Routing:          runnerauth.Routing{DisplayName: "Runner", State: "active", CapacityLimit: 1}.Normalized(),
+						}
+					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/work-items"):
+						if tc.holdWork {
+							response = tracker.Page[tracker.NativeIssue]{Items: []tracker.NativeIssue{{
+								NativeReference:    tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_drain_hold", Number: 1},
+								Title:              "Active drain work",
+								State:              "Todo",
+								SchedulingEligible: new(true),
+								DependencyReady:    true,
+							}}}
+						} else {
+							response = tracker.Page[tracker.NativeIssue]{}
+						}
+					case strings.HasSuffix(r.URL.Path, "/claims/preview"):
+						if tc.holdWork && !workClaimed.Load() {
+							response = tracker.NativeCapacityPage{Items: []tracker.NativeIssue{{
+								NativeReference:    tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_drain_hold", Number: 1},
+								Title:              "Active drain work",
+								State:              "Todo",
+								SchedulingEligible: new(true),
+								DependencyReady:    true,
+							}}}
+						} else {
+							response = tracker.NativeCapacityPage{}
+						}
+					case strings.HasSuffix(r.URL.Path, "/claims"):
+						var claim tracker.NativeClaim
+						if err := json.NewDecoder(r.Body).Decode(&claim); err != nil {
+							t.Error(err)
+							w.WriteHeader(http.StatusBadRequest)
+							return
+						}
+						if tc.holdWork && workClaimed.CompareAndSwap(false, true) {
+							response = tracker.NativeLease{
+								ID:                  "lease_drain_hold",
+								WorkItemID:          "wi_drain_hold",
+								MachineID:           identity.Identity.MachineID,
+								SessionID:           claim.SessionID,
+								PolicyID:            claim.PolicyID,
+								FencingToken:        1,
+								ServerTime:          time.Now(),
+								ExpiresAt:           time.Now().Add(time.Hour),
+								ProviderReservation: &providercapacity.Reservation{Requirement: providercapacity.Requirement{Role: "code", Backend: "fake-backend", Model: "provider_default"}},
+								IsolationPolicy:     &isolation.Policy{Tier: isolation.NativeTrusted},
+							}
+						} else {
+							w.WriteHeader(http.StatusConflict)
+							response = map[string]string{"code": "no_claimable_work"}
+						}
+					case strings.Contains(r.URL.Path, "/work-items/wi_drain_hold"):
+						drainIssue := tracker.NativeIssue{
+							NativeReference:    tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_drain_hold", Number: 1},
+							Title:              "Active drain work",
+							State:              "Todo",
+							SchedulingEligible: new(true),
+							DependencyReady:    true,
+						}
+						if r.URL.Query().Get("view") == "recovery" {
+							response = tracker.NativeRecovery{Issue: drainIssue}
+						} else {
+							response = drainIssue
+						}
+					case strings.Contains(r.URL.Path, "/leases/"):
+						w.WriteHeader(http.StatusNoContent)
+						return
 					case strings.HasSuffix(r.URL.Path, "/heartbeat"):
 						var report struct {
 							Update *runnerauth.UpdateObservation `json:"update"`
@@ -172,7 +305,29 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 				}
 				cfg.Global.Path = filepath.Join(root, "global.yaml")
 				cfg.Global.Client = globalconfig.HubClient{URL: hubURL, IdentityFile: filepath.Join(root, "private", "runner.json"), OrganizationID: "org_test", NativeProjects: map[string]string{"test": "prj_test"}, ProviderCapacityFile: writeProviderCapacityFixture(t, root)}
-				if tc.missingCheckout {
+				var workRunner *shutdownBlockingRunner
+				var releaseWork chan struct{}
+				if tc.holdWork {
+					raw, err := json.Marshal([]providercapacity.Report{{Provider: "openai", Backend: "fake-backend", AccountAlias: "runner", Models: []string{"provider_default"}, Availability: "unknown", ObservedAt: time.Now().UTC()}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(cfg.Global.Client.ProviderCapacityFile, raw, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					workdir := filepath.Join(root, "repo-test")
+					if err := os.MkdirAll(filepath.Join(workdir, ".git"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					workflowPath := filepath.Join(workdir, "WORKFLOW.md")
+					if err := os.WriteFile(workflowPath, []byte("---\ntracker:\n  kind: hub_native\npolling:\n  interval_ms: 60000\nagents:\n  backends:\n    - id: codex\n      kind: codex\n      command: nonexistent-probe-binary\n---\nWork the issue.\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					releaseWork = make(chan struct{})
+					workRunner = &shutdownBlockingRunner{started: make(chan struct{}, 1), canceled: make(chan struct{}, 1), release: releaseWork}
+					cfg.Runner = drainHoldRunner{shutdownBlockingRunner: workRunner}
+					cfg.Global.Projects = []globalconfig.Project{{ID: "test", Workdir: workdir, Workflow: workflowPath, Weight: 1, Priority: 3}}
+				} else if tc.missingCheckout {
 					cfg.Global.Projects = []globalconfig.Project{{ID: "test", Workdir: filepath.Join(root, "missing"), Workflow: filepath.Join(root, "missing", "WORKFLOW.md"), Weight: 1, Priority: 3}}
 				}
 				if err := globalconfig.Write(cfg.Global.Path, cfg.Global, globalconfig.WithMissingProjectPaths()); err != nil {
@@ -185,6 +340,13 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 					done <- startRunningWithDependencies(ctx, cfg, startRunningDependencies{})
 				}()
 				t.Cleanup(func() {
+					if releaseWork != nil {
+						select {
+						case <-releaseWork:
+						default:
+							close(releaseWork)
+						}
+					}
 					cancel()
 					if !joined {
 						err := <-done
@@ -211,7 +373,38 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 					}
 					return nil
 				})
+				if workRunner != nil {
+					select {
+					case <-workRunner.started:
+					case err := <-done:
+						joined = true
+						t.Fatalf("headless runtime stopped before active work started: %v", err)
+					case <-waitCtx.Done():
+						t.Fatalf("active work wait ended: %v", context.Cause(waitCtx))
+					}
+				}
 				tc.stop(cfg.Shutdown, cancel)
+				if workRunner != nil {
+					select {
+					case <-drainingReported:
+					case err := <-done:
+						joined = true
+						t.Fatalf("headless runtime exited before reporting draining: %v", err)
+					case <-waitCtx.Done():
+						t.Fatalf("draining report wait ended: %v", context.Cause(waitCtx))
+					}
+					select {
+					case err := <-done:
+						joined = true
+						t.Fatalf("headless runtime exited while active work was still held open: %v", err)
+					default:
+					}
+					if tc.escalate != nil {
+						tc.escalate(cfg.Shutdown)
+					} else {
+						close(releaseWork)
+					}
+				}
 				err = <-done
 				joined = true
 				if tc.wantErr == nil {
@@ -226,12 +419,15 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 				}
 				close(reports)
 				var lifecycle []runnerauth.LifecycleReport
+				var gotStates []runnerauth.LifecycleState
 				for report := range reports {
 					lifecycle = append(lifecycle, report)
+					gotStates = append(gotStates, report.State)
 				}
-				if len(lifecycle) != 3 || lifecycle[0].State != runnerauth.LifecycleStarting || lifecycle[0].Version != "dev" || lifecycle[0].BuildRevision == "" ||
-					lifecycle[1].State != runnerauth.LifecycleReady || lifecycle[2].State != runnerauth.LifecycleShuttingDown || lifecycle[2].Reason != tc.wantReason {
-					t.Fatalf("process lifecycle reports = %+v, want shutting_down reason %q", lifecycle, tc.wantReason)
+				if !slices.Equal(gotStates, tc.wantStates) ||
+					lifecycle[0].Version != "dev" || lifecycle[0].BuildRevision == "" ||
+					lifecycle[len(lifecycle)-1].Reason != tc.wantReason {
+					t.Fatalf("process lifecycle reports = %+v, want states %v with shutting_down reason %q", lifecycle, tc.wantStates, tc.wantReason)
 				}
 
 			}(t)
