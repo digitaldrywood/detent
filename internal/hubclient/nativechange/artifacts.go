@@ -36,6 +36,7 @@ type nativeArtifacts struct {
 	finished        bool
 	incomplete      bool
 	restored        bool
+	reconnected     bool
 	logPendingSpool bool
 	spooledChunks   int
 	logBaseBytes    int64
@@ -107,6 +108,51 @@ func (e *nativeExecution) attemptDiffCommitsLocked() (base, head string, err err
 			}
 			base = e.lastDiff.BaseSHA
 		}
+	}
+	return base, head, nil
+}
+
+func (e *nativeExecution) loadRecordedAttemptDiffCommits(ctx context.Context) (base, head string, err error) {
+	if e.claim.source == nil || e.claim.source.NativeClient() == nil || e.data.AttemptID == "" {
+		return "", "", nil
+	}
+	native := e.claim.source.NativeClient()
+	path, err := api.NativeAttemptDiffPath(e.data.AttemptID)
+	if err != nil {
+		return "", "", err
+	}
+	var diff tracker.AttemptDiff
+	if err := native.Transport().Request(ctx, http.MethodGet, native.Scope()+path, nil, &diff); err != nil {
+		var apiErr *api.APIError
+		if errors.As(err, &apiErr) && apiErr != nil && apiErr.Status == http.StatusNotFound {
+			return "", "", nil
+		}
+		return "", "", fmt.Errorf("read recorded attempt diff: %w", err)
+	}
+	if diff.AttemptID != e.data.AttemptID || diff.Producer.LeaseID != e.claim.lease.ID || diff.Producer.FencingToken != e.claim.lease.FencingToken {
+		return "", "", fmt.Errorf("verify recorded attempt diff: %w", artifact.ErrConflict)
+	}
+	if artifact.ValidHash(diff.BaseSHA, 40) {
+		base = diff.BaseSHA
+	}
+	if artifact.ValidHash(diff.HeadSHA, 40) {
+		head = diff.HeadSHA
+	}
+	return base, head, nil
+}
+
+func mergeAttemptDiffCommits(base, head, recordedBase, recordedHead string) (string, string, error) {
+	if recordedBase != "" {
+		if base != "" && base != recordedBase {
+			return "", "", fmt.Errorf("reconcile attempt diff commits: base %s != recorded diff base %s: %w", base, recordedBase, artifact.ErrIntegrity)
+		}
+		base = recordedBase
+	}
+	if recordedHead != "" {
+		if head != "" && head != recordedHead {
+			return "", "", fmt.Errorf("reconcile attempt diff commits: head %s != recorded diff head %s: %w", head, recordedHead, artifact.ErrIntegrity)
+		}
+		head = recordedHead
 	}
 	return base, head, nil
 }
@@ -958,6 +1004,7 @@ func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string
 	if a.directory != "" {
 		return nil
 	}
+	recovered := a.restored || a.reconnected || reconnecting
 	if a.restored && a.head == "" && diffHead != "" {
 		a.head = diffHead
 	}
@@ -968,7 +1015,7 @@ func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string
 		return err
 	}
 	if !configured {
-		if reconnecting || a.restored {
+		if recovered {
 			return reconcileUnconfiguredArtifacts(ctx, native, artifact.Scope{
 				OrganizationID: string(native.OrganizationID()),
 				ProjectID:      string(native.ProjectID()),
@@ -990,6 +1037,19 @@ func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string
 	if err := os.MkdirAll(spoolDir, 0o700); err != nil {
 		return err
 	}
+	if recovered && diffErr == nil && (a.base == "" && diffBase == "" || a.restored && a.head == "" && diffHead == "") {
+		recordedBase, recordedHead, err := e.loadRecordedAttemptDiffCommits(ctx)
+		if err != nil {
+			return err
+		}
+		diffBase, diffHead, err = mergeAttemptDiffCommits(diffBase, diffHead, recordedBase, recordedHead)
+		if err != nil {
+			return err
+		}
+		if a.restored && a.head == "" && diffHead != "" {
+			a.head = diffHead
+		}
+	}
 	if diffErr == nil && a.base == "" && diffBase != "" {
 		a.base = diffBase
 	}
@@ -1006,7 +1066,7 @@ func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string
 		a.base = savedBase
 		a.incomplete = true
 	} else if errors.Is(err, os.ErrNotExist) {
-		if a.base == "" && !a.restored && (!reconnecting || diffHead == "") {
+		if a.base == "" && !recovered {
 			capture, err := a.captureGit(ctx, directory, "HEAD", "HEAD")
 			if err != nil {
 				return err
@@ -1024,10 +1084,10 @@ func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string
 	if err := a.reconcileWithHubLocked(ctx, native, e.data.AttemptID, spoolDir); err != nil {
 		return err
 	}
-	if (a.restored || reconnecting) && a.log.State != "complete" {
+	if recovered && a.log.State != "complete" {
 		a.incomplete = true
 	}
-	if (a.restored || reconnecting) && a.log.ArtifactID == "" {
+	if recovered && a.log.ArtifactID == "" {
 		if err := markPendingLogSegmentOffset(spoolDir); err != nil {
 			return err
 		}
@@ -1111,7 +1171,7 @@ func (a *nativeArtifacts) flush(ctx context.Context, native *api.NativeClient, f
 		if !artifact.ValidID(u.ArtifactID, "artifact") || !uploadMatchesReservation(u, a.reservation) {
 			return fmt.Errorf("verify log artifact reservation: %w", artifact.ErrIntegrity)
 		}
-		if (u.ManifestRevision > 0 || u.RetainedBytes > 0 || a.restored || u.State != "uploading" && u.State != "") && a.sequence == 0 {
+		if (u.ManifestRevision > 0 || u.RetainedBytes > 0 || a.restored || a.reconnected || u.State != "uploading" && u.State != "") && a.sequence == 0 {
 			var ref artifact.Reference
 			var hasRef bool
 			if native != nil {
@@ -1228,9 +1288,10 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 	if a.finished {
 		return nil
 	}
+	recovered := a.restored || a.reconnected || reconnecting
 	reconciled := false
 	if a.directory == "" && a.client == nil {
-		if (!a.restored && !reconnecting) || e.scheduler == nil || e.scheduler.client == nil || e.claim.source == nil || e.claim.source.NativeClient() == nil {
+		if !recovered || e.scheduler == nil || e.scheduler.client == nil || e.claim.source == nil || e.claim.source.NativeClient() == nil {
 			return nil
 		}
 		native := e.claim.source.NativeClient()
@@ -1283,12 +1344,22 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 			}
 		}
 		a.directory = spoolDir
-	} else if !reconciled && a.client != nil && (a.restored || reconnecting) && e.claim.source != nil && e.claim.source.NativeClient() != nil {
+	} else if !reconciled && a.client != nil && recovered && e.claim.source != nil && e.claim.source.NativeClient() != nil {
 		if err := a.reconcileWithHubLocked(ctx, e.claim.source.NativeClient(), e.data.AttemptID, a.directory); err != nil {
 			return err
 		}
 		if a.directory == "" && a.log.State != "complete" {
 			a.incomplete = true
+		}
+	}
+	if recovered && (a.base == "" && diffBase == "" || a.head == "" && diffHead == "") {
+		recordedBase, recordedHead, err := e.loadRecordedAttemptDiffCommits(ctx)
+		if err != nil {
+			return err
+		}
+		diffBase, diffHead, err = mergeAttemptDiffCommits(diffBase, diffHead, recordedBase, recordedHead)
+		if err != nil {
+			return err
 		}
 	}
 	if a.logPendingSpool {
@@ -1429,7 +1500,7 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 					return err
 				}
 				u = reconciled
-			} else if a.restored && native != nil {
+			} else if recovered && native != nil {
 				refs, err := native.AttemptArtifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID), a.reservation.AttemptID)
 				if err != nil {
 					return fmt.Errorf("read artifact receipts: %w", err)
@@ -1452,7 +1523,7 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 			a.diff = u
 		}
 		if a.diff.State != "complete" {
-			if len(a.diffObjects) == 0 && (a.restored || a.diff.RetainedBytes > 0 || a.diffSequence > 0) {
+			if len(a.diffObjects) == 0 && (recovered || a.diff.RetainedBytes > 0 || a.diffSequence > 0) {
 				objects, err := a.client.Objects(ctx, a.diff.ArtifactID)
 				if err != nil {
 					return err

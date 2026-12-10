@@ -2152,6 +2152,7 @@ func TestReconnectActiveAttemptUsesRecordedDiffHead(t *testing.T) {
 	for _, tc := range []struct {
 		name                string
 		includeRecordedA    bool
+		omitRecordedCommits bool
 		spoolShortLogOnly   bool
 		replacementLogDelta string
 		wantLogState        string
@@ -2173,6 +2174,14 @@ func TestReconnectActiveAttemptUsesRecordedDiffHead(t *testing.T) {
 			name:             "replacement checkout at B missing recorded commit A reports missing evidence",
 			includeRecordedA: false,
 			wantErr:          artifact.ErrMissing,
+		},
+		{
+			name:                "replacement checkout at B without saved base or recorded pair rejects finalization without publishing complete diff",
+			includeRecordedA:    false,
+			omitRecordedCommits: true,
+			spoolShortLogOnly:   true,
+			replacementLogDelta: "replacement log delta\n",
+			wantErr:             artifact.ErrMissing,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2208,22 +2217,27 @@ func TestReconnectActiveAttemptUsesRecordedDiffHead(t *testing.T) {
 			commitA := revParse(dir1)
 
 			e1.SetRepository(nativeChangeRepository)
-			e1.SetDiffSource(func(ctx context.Context) (tracker.AttemptDiffRequest, bool) {
-				diff, err := workspace.GitCommitFileDiffs(ctx, dir1, base, commitA, tracker.MaxDiffBytes)
-				if err != nil {
-					return tracker.AttemptDiffRequest{}, false
-				}
-				req := tracker.AttemptDiffRequest{BaseSHA: diff.BaseSHA, HeadSHA: diff.HeadSHA, CommitBound: true}
-				for _, f := range diff.Files {
-					req.Files = append(req.Files, tracker.AttemptDiffFile{Path: f.Path, Status: f.Status, Additions: f.Additions, Deletions: f.Deletions, Patch: f.Patch})
-				}
-				return req, true
-			})
-			if err := e1.Start(ctx, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
+			if !tc.omitRecordedCommits {
+				e1.SetDiffSource(func(ctx context.Context) (tracker.AttemptDiffRequest, bool) {
+					diff, err := workspace.GitCommitFileDiffs(ctx, dir1, base, commitA, tracker.MaxDiffBytes)
+					if err != nil {
+						return tracker.AttemptDiffRequest{}, false
+					}
+					req := tracker.AttemptDiffRequest{BaseSHA: diff.BaseSHA, HeadSHA: diff.HeadSHA, CommitBound: true}
+					for _, f := range diff.Files {
+						req.Files = append(req.Files, tracker.AttemptDiffFile{Path: f.Path, Status: f.Status, Additions: f.Additions, Deletions: f.Deletions, Patch: f.Patch})
+					}
+					return req, true
+				})
+			}
+			identity := tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}
+			if err := e1.Start(ctx, identity); err != nil {
 				t.Fatal(err)
 			}
-			if err := e1.Checkpoint(ctx, tracker.NativeCheckpoint{Resume: "fresh_checkout", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: commitA, ExternalEffect: "none", EffectState: "none"}); err != nil {
-				t.Fatal(err)
+			if !tc.omitRecordedCommits {
+				if err := e1.Checkpoint(ctx, tracker.NativeCheckpoint{Resume: "fresh_checkout", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: commitA, ExternalEffect: "none", EffectState: "none"}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.spoolShortLogOnly {
 				if err := e1.ArtifactLog(ctx, "short local log delta\n"); err != nil {
@@ -2282,14 +2296,24 @@ func TestReconnectActiveAttemptUsesRecordedDiffHead(t *testing.T) {
 			if !e2.reconnecting || e2.artifacts.restored {
 				t.Fatalf("expected active-attempt reconnect (reconnecting=true, restored=false), got reconnecting=%v restored=%v", e2.reconnecting, e2.artifacts.restored)
 			}
-			if e2.worktreeHead != commitA {
+			if tc.omitRecordedCommits {
+				if e2.worktreeHead != "" {
+					t.Fatalf("reconnecting worktreeHead = %q, want empty", e2.worktreeHead)
+				}
+			} else if e2.worktreeHead != commitA {
 				t.Fatalf("reconnecting worktreeHead = %q, want %q", e2.worktreeHead, commitA)
 			}
-			if tc.includeRecordedA {
-				e2.artifacts.base = base
+			if err := e2.Start(ctx, identity); err != nil {
+				t.Fatalf("Start on active-attempt reconnect failed: %v", err)
+			}
+			if e2.reconnecting {
+				t.Fatal("expected Start to clear reconnecting on active-attempt reconnect")
 			}
 			if err := e2.PrepareArtifacts(ctx, dir2); err != nil {
 				t.Fatalf("PrepareArtifacts on active-attempt reconnect failed: %v", err)
+			}
+			if tc.omitRecordedCommits && e2.artifacts.base != "" {
+				t.Fatalf("PrepareArtifacts fabricated base = %q on reconnected attempt without saved base or recorded pair", e2.artifacts.base)
 			}
 			if tc.replacementLogDelta != "" {
 				if err := e2.ArtifactLog(ctx, tc.replacementLogDelta); err != nil {
@@ -2302,7 +2326,19 @@ func TestReconnectActiveAttemptUsesRecordedDiffHead(t *testing.T) {
 					t.Fatalf("FinalizeArtifacts error = %v, want %v", finalizeErr, tc.wantErr)
 				}
 				if e2.artifacts.diff.State == "complete" {
-					t.Fatalf("FinalizeArtifacts sealed diff despite missing recorded commit A: %+v", e2.artifacts.diff)
+					t.Fatalf("FinalizeArtifacts sealed diff despite missing evidence: %+v", e2.artifacts.diff)
+				}
+				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
+					t.Fatal(err)
+				}
+				refs, err := h.native.AttemptArtifacts(ctx, tracker.NativeWorkItemID(claimed.ID), e1.data.AttemptID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, ref := range refs {
+					if ref.Kind == "diff" && ref.State == "complete" {
+						t.Fatalf("unexpected complete diff receipt published: %+v", ref)
+					}
 				}
 				return
 			}
