@@ -108,7 +108,6 @@ func (t *ChangeTracker) Flush(ctx context.Context, tx pgcore.Transaction, now ti
 				if err := insertRunnerChangeDelta(ctx, tx, id, prior, []string{"connection_status"}, now, &head); err != nil {
 					return false, err
 				}
-				wrote = true
 			}
 		}
 		if err := insertRunnerChangeDelta(ctx, tx, id, obs, fields, now, &head); err != nil {
@@ -225,17 +224,17 @@ func IdentityChangedFields(prevHeartbeat time.Time, prevState string, prevCapaci
 	return fields
 }
 
-func UpdateRunnerIdentityTracked(ctx context.Context, tx pgcore.Transaction, row runnerstore.Identity, now time.Time, track bool) ([]string, *runnerstore.ObservedState, error) {
+func UpdateRunnerIdentityTracked(ctx context.Context, tx pgcore.Transaction, row runnerstore.Identity, now time.Time, tracker *ChangeTracker) error {
 	var prevHeartbeat time.Time
 	var prevState string
 	var prevCapacity int64
 	hasPrev := false
-	if track {
+	if tracker != nil {
 		err := tx.DB.QueryRow(ctx, `SELECT last_heartbeat_at,state,capacity_limit FROM runner_identities WHERE organization_id=$1 AND runner_id=$2`, tx.Organization, row.RunnerID).Scan(&prevHeartbeat, &prevState, &prevCapacity)
 		if err == nil {
 			hasPrev = true
 		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil, pgcore.MapError(ctx, err)
+			return pgcore.MapError(ctx, err)
 		}
 	}
 	var fields []string
@@ -245,7 +244,7 @@ func UpdateRunnerIdentityTracked(ctx context.Context, tx pgcore.Transaction, row
 		if slices.Contains(fields, "connection_status") {
 			records, err := RunnerWaitRecords(ctx, tx, []string{row.RunnerID}, now)
 			if err != nil {
-				return nil, nil, err
+				return err
 			}
 			if len(records) == 1 {
 				obs, _ := records[0].Observe(now)
@@ -254,12 +253,47 @@ func UpdateRunnerIdentityTracked(ctx context.Context, tx pgcore.Transaction, row
 		}
 	}
 	if err := UpdateRunnerIdentity(ctx, tx, row); err != nil {
-		return nil, nil, err
+		return err
 	}
-	if !hasPrev {
-		return nil, nil, nil
+	if tracker != nil && hasPrev {
+		if prior != nil {
+			tracker.MarkPrior(row.RunnerID, *prior)
+		}
+		if len(fields) > 0 {
+			tracker.Mark(row.RunnerID, fields...)
+		}
 	}
-	return fields, prior, nil
+	return nil
+}
+
+func UpdateHeartbeatIdentityTracked(ctx context.Context, tx pgcore.Transaction, prev, row runnerstore.Identity, now time.Time, tracker *ChangeTracker) error {
+	var fields []string
+	var prior *runnerstore.ObservedState
+	if tracker != nil {
+		fields = IdentityChangedFields(prev.LastHeartbeatAt, prev.State, prev.CapacityLimit, row)
+		if slices.Contains(fields, "connection_status") {
+			records, err := RunnerWaitRecords(ctx, tx, []string{row.RunnerID}, now)
+			if err != nil {
+				return err
+			}
+			if len(records) == 1 {
+				obs, _ := records[0].Observe(now)
+				prior = &obs
+			}
+		}
+	}
+	if err := UpdateRunnerIdentity(ctx, tx, row); err != nil {
+		return err
+	}
+	if tracker != nil {
+		if prior != nil {
+			tracker.MarkPrior(row.RunnerID, *prior)
+		}
+		if len(fields) > 0 {
+			tracker.Mark(row.RunnerID, fields...)
+		}
+	}
+	return nil
 }
 
 func UpdateRunnerRoutingTracked(ctx context.Context, tx pgcore.Transaction, expectedRevision int64, row runnerstore.Identity, now time.Time, track bool) ([]string, error) {

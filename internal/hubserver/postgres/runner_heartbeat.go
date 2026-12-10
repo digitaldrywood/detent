@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -186,22 +185,9 @@ func (h *runnerHeartbeatSession) LockRunnerUpdate(_ context.Context, id string) 
 
 func (h *runnerHeartbeatSession) UpdateRunnerIdentity(ctx context.Context, row runnerstore.Identity) error {
 	if row.RunnerID == h.identity.RunnerID {
-		changedFields := runnerfleet.IdentityChangedFields(h.identity.LastHeartbeatAt, h.identity.State, h.identity.CapacityLimit, row)
-		if h.flushesBoardDeltas && !h.readOnly && slices.Contains(changedFields, "connection_status") {
-			now := h.changeClock()
-			records, err := runnerfleet.RunnerWaitRecords(ctx, h.transactionHandle(), []string{row.RunnerID}, now)
-			if err != nil {
-				return err
-			}
-			if len(records) == 1 {
-				obs, _ := records[0].Observe(now)
-				h.markRunnerPriorState(row.RunnerID, obs)
-			}
-		}
-		if err := runnerfleet.UpdateRunnerIdentity(ctx, h.transactionHandle(), row); err != nil {
+		if err := runnerfleet.UpdateHeartbeatIdentityTracked(ctx, h.transactionHandle(), h.identity, row, h.changeClock(), h.activeRunnerChangeTracker()); err != nil {
 			return err
 		}
-		h.markRunnerChanged(row.RunnerID, changedFields...)
 		h.identity.DisplayName = row.DisplayName
 		h.identity.CapacityLimit = row.CapacityLimit
 		h.identity.ReportedCapacity = row.ReportedCapacity

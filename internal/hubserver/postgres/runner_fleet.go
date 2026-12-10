@@ -477,15 +477,7 @@ func (s *session) AssignRunnerLease(ctx context.Context, row runnerstore.LeaseAs
 }
 
 func (s *session) UpdateRunnerIdentity(ctx context.Context, row runnerstore.Identity) error {
-	fields, prior, err := runnerfleet.UpdateRunnerIdentityTracked(ctx, s.transactionHandle(), row, s.changeClock(), s.flushesBoardDeltas && !s.readOnly)
-	if err != nil {
-		return err
-	}
-	if prior != nil {
-		s.markRunnerPriorState(row.RunnerID, *prior)
-	}
-	s.markRunnerChanged(row.RunnerID, fields...)
-	return nil
+	return runnerfleet.UpdateRunnerIdentityTracked(ctx, s.transactionHandle(), row, s.changeClock(), s.activeRunnerChangeTracker())
 }
 
 func (s *session) UpdateRunnerRouting(ctx context.Context, expectedRevision int64, row runnerstore.Identity) error {
@@ -560,10 +552,11 @@ func (s *session) changeClock() time.Time {
 	return time.Now().UTC()
 }
 
-func (s *session) markRunnerPriorState(runnerID string, state runnerstore.ObservedState) {
+func (s *session) activeRunnerChangeTracker() *runnerfleet.ChangeTracker {
 	if s.flushesBoardDeltas && !s.readOnly {
-		s.runnerChanges.MarkPrior(runnerID, state)
+		return &s.runnerChanges
 	}
+	return nil
 }
 
 func (s *session) markRunnerChanged(runnerID string, fields ...string) {
