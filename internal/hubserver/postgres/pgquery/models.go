@@ -5275,6 +5275,7 @@ type RunnerLifecycleProcessFence struct {
 	ProcessID               string
 	AcceptedThroughSequence int64
 	RefusedThroughSequence  int64
+	StartRefused            bool
 }
 
 type RunnerLifecycleTransition struct {

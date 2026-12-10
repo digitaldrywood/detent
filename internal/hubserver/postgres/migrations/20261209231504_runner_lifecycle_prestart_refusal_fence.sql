@@ -5,7 +5,9 @@ CREATE TABLE runner_lifecycle_process_fences (
  process_id text NOT NULL CHECK (process_id <> ''),
  accepted_through_sequence bigint NOT NULL DEFAULT 0 CHECK (accepted_through_sequence >= 0),
  refused_through_sequence bigint NOT NULL DEFAULT 0 CHECK (refused_through_sequence >= 0),
+ start_refused boolean NOT NULL DEFAULT false,
  CHECK (accepted_through_sequence > 0 OR refused_through_sequence > 0),
+ CHECK (NOT start_refused OR refused_through_sequence >= 1),
  PRIMARY KEY(organization_id,runner_id,process_id),
  FOREIGN KEY(organization_id,runner_id) REFERENCES runner_identities(organization_id,runner_id) ON DELETE CASCADE
 );
