@@ -56,17 +56,47 @@ func (*AgentBackend) VerifyResume(context.Context, runner.AgentProcessRequest, r
 }
 
 type infrastructureError struct {
-	err     error
-	startup bool
+	err      error
+	startup  bool
+	provider bool
 }
 
 func (e *infrastructureError) Error() string { return e.err.Error() }
 func (e *infrastructureError) Unwrap() error { return e.err }
 
-func (*AgentBackend) ClassifyCapacityError(err error, _ *telemetry.RateLimits, _ time.Time) (backendcapacity.Details, bool) {
-	var failure *infrastructureError
-	if errors.Is(err, context.Canceled) || !errors.As(err, &failure) {
+var antigravityCapacityRules = backendcapacity.Rules{
+	Kinds: []string{
+		"usage_limit_exceeded",
+		"rate_limit_exceeded",
+		"rateLimitExceeded",
+		"RESOURCE_EXHAUSTED",
+		"dailyLimitExceeded",
+	},
+	Phrases: []string{
+		"individual quota reached",
+		"usage limit reached",
+	},
+}
+
+func (b *AgentBackend) ClassifyCapacityError(err error, limits *telemetry.RateLimits, now time.Time) (backendcapacity.Details, bool) {
+	if b == nil || err == nil {
 		return backendcapacity.Details{}, false
+	}
+	return ClassifyCapacityError(err, limits, now)
+}
+
+func ClassifyCapacityError(err error, _ *telemetry.RateLimits, now time.Time) (backendcapacity.Details, bool) {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return backendcapacity.Details{}, false
+	}
+	var failure *infrastructureError
+	if !errors.As(err, &failure) {
+		return backendcapacity.Details{}, false
+	}
+	if failure.provider {
+		if details, ok := backendcapacity.Classify(err.Error(), nil, now, antigravityCapacityRules); ok {
+			return details, true
+		}
 	}
 	if errors.Is(err, context.DeadlineExceeded) && !failure.startup {
 		return backendcapacity.Details{}, false
@@ -79,6 +109,13 @@ func (*AgentBackend) ClassifyCapacityError(err error, _ *telemetry.RateLimits, _
 		}
 	}
 	return details, true
+}
+
+func (b *AgentBackend) now() time.Time {
+	if b != nil && b.options.Now != nil {
+		return b.options.Now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func (b *AgentBackend) argv(ctx context.Context, req runner.AgentTurnRequest) ([]string, error) {

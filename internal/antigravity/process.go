@@ -20,7 +20,7 @@ import (
 
 func (b *AgentBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest, onUpdate runner.AgentUpdateHandler) (result runner.AgentTurnResult, turnErr error) {
 	defer func() {
-		if details, ok := b.ClassifyCapacityError(turnErr, nil, time.Time{}); ok {
+		if details, ok := b.ClassifyCapacityError(turnErr, nil, b.now()); ok {
 			turnErr = backendcapacity.NewError(backendcapacity.Scope{BackendID: b.options.BackendID, BackendKind: BackendKind, Provider: b.provider(req)}, details, turnErr)
 		}
 	}()
@@ -147,7 +147,7 @@ func (b *AgentBackend) RunTurn(ctx context.Context, req runner.AgentTurnRequest,
 				turnErr = errors.Join(turnErr, waitErr)
 			}
 		} else if waitErr != nil {
-			turnErr = errors.Join(turnErr, &infrastructureError{err: fmt.Errorf("antigravity process exit: %w", waitErr)})
+			turnErr = errors.Join(turnErr, &infrastructureError{err: fmt.Errorf("antigravity process exit: %w", waitErr), provider: true})
 		}
 		cancel()
 		closePipe(input, &turnErr)
