@@ -18,7 +18,34 @@ const (
 
 var observeAttemptWorkers = procgroup.Observe
 
-func (e *nativeExecution) activeWorkerDead(now time.Time, observation *tracker.NativeRuntimeObservation) (tracker.NativeAttemptWorker, bool, error) {
+func (e *nativeExecution) workerObservationDead(now time.Time, worker tracker.NativeAttemptWorker, observed procgroup.Observation, observation *tracker.NativeRuntimeObservation) (bool, error) {
+	lastHeartbeat := worker.StartedAt
+	if observation != nil && !observation.HeartbeatAt.IsZero() {
+		lastHeartbeat = observation.HeartbeatAt
+	}
+	if observed.Stale || !observed.Alive {
+		grace := deadWorkerExitGrace
+		if e.scheduler.leaseTTL > 0 && e.scheduler.leaseTTL < grace {
+			grace = e.scheduler.leaseTTL
+		}
+		if lastHeartbeat.IsZero() || !now.Before(lastHeartbeat.Add(grace)) {
+			return true, errors.New("attempt worker process exited")
+		}
+		return false, nil
+	}
+	if observed.GroupObserved && observed.ChildCount == 0 {
+		window := deadWorkerSilentWindow
+		if e.scheduler.leaseTTL > 0 && e.scheduler.leaseTTL < window {
+			window = e.scheduler.leaseTTL
+		}
+		if !lastHeartbeat.IsZero() && !now.Before(lastHeartbeat.Add(window)) {
+			return true, errors.New("attempt worker silent with no active child processes")
+		}
+	}
+	return false, nil
+}
+
+func (e *nativeExecution) activeWorkerDead(now time.Time, observation *tracker.NativeRuntimeObservation) (tracker.NativeAttemptWorker, procgroup.Observation, bool, error) {
 	e.workerLaunchMu.Lock()
 	var worker *tracker.NativeAttemptWorker
 	if e.worker != nil && !e.workerExited {
@@ -27,7 +54,7 @@ func (e *nativeExecution) activeWorkerDead(now time.Time, observation *tracker.N
 	}
 	e.workerLaunchMu.Unlock()
 	if worker == nil {
-		return tracker.NativeAttemptWorker{}, false, nil
+		return tracker.NativeAttemptWorker{}, procgroup.Observation{}, false, nil
 	}
 	observed, err := observeAttemptWorkers([]procgroup.Identity{{
 		PID:       int(worker.PID),
@@ -35,33 +62,13 @@ func (e *nativeExecution) activeWorkerDead(now time.Time, observation *tracker.N
 		StartedAt: worker.StartedAt,
 	}})
 	if err != nil || len(observed) != 1 {
-		return tracker.NativeAttemptWorker{}, false, nil
+		return tracker.NativeAttemptWorker{}, procgroup.Observation{}, false, nil
 	}
-	o := observed[0]
-	lastHeartbeat := worker.StartedAt
-	if observation != nil && !observation.HeartbeatAt.IsZero() {
-		lastHeartbeat = observation.HeartbeatAt
+	dead, reason := e.workerObservationDead(now, *worker, observed[0], observation)
+	if !dead {
+		return tracker.NativeAttemptWorker{}, procgroup.Observation{}, false, nil
 	}
-	if o.Stale || !o.Alive {
-		grace := deadWorkerExitGrace
-		if e.scheduler.leaseTTL > 0 && e.scheduler.leaseTTL < grace {
-			grace = e.scheduler.leaseTTL
-		}
-		if lastHeartbeat.IsZero() || !now.Before(lastHeartbeat.Add(grace)) {
-			return *worker, true, errors.New("attempt worker process exited")
-		}
-		return tracker.NativeAttemptWorker{}, false, nil
-	}
-	if o.GroupObserved && o.ChildCount == 0 {
-		window := deadWorkerSilentWindow
-		if e.scheduler.leaseTTL > 0 && e.scheduler.leaseTTL < window {
-			window = e.scheduler.leaseTTL
-		}
-		if !lastHeartbeat.IsZero() && !now.Before(lastHeartbeat.Add(window)) {
-			return *worker, true, errors.New("attempt worker silent with no active child processes")
-		}
-	}
-	return tracker.NativeAttemptWorker{}, false, nil
+	return *worker, observed[0], true, reason
 }
 
 func isActivePostImplementationPhase(phase string) bool {
@@ -73,7 +80,7 @@ func isActivePostImplementationPhase(phase string) bool {
 	}
 }
 
-func (e *nativeExecution) confirmActiveWorkerStillLive(worker tracker.NativeAttemptWorker) bool {
+func (e *nativeExecution) confirmActiveWorkerStillLive(worker tracker.NativeAttemptWorker, observed procgroup.Observation) bool {
 	e.workerLaunchMu.Lock()
 	sameActive := e.worker != nil && *e.worker == worker && !e.workerExited
 	e.workerLaunchMu.Unlock()
@@ -91,7 +98,8 @@ func (e *nativeExecution) confirmActiveWorkerStillLive(worker tracker.NativeAtte
 	if e.preparedOutcome != "" && (e.data.Runtime == nil || !isActivePostImplementationPhase(e.data.Runtime.Phase)) {
 		return false
 	}
-	return true
+	dead, _ := e.workerObservationDead(e.scheduler.now(), worker, observed, e.data.Runtime)
+	return dead
 }
 
 func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.ExecutionState, error) {
@@ -135,7 +143,7 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 	if controller && !finalizing && !outage {
 		now := e.scheduler.now()
 		e.mu.Unlock()
-		if worker, dead, reason := e.activeWorkerDead(now, observation); dead && e.confirmActiveWorkerStillLive(worker) {
+		if worker, observed, dead, reason := e.activeWorkerDead(now, observation); dead && e.confirmActiveWorkerStillLive(worker, observed) {
 			e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, reason))
 			return executioncontract.ExecutionState{Override: -1}, nil
 		}

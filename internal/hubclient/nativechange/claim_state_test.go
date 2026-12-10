@@ -246,9 +246,13 @@ func TestClaimStatePostImplementationFinalizationActivityAndStaleDetection(t *te
 	for _, phase := range []string{"finalizing", "security_audit", "review", "validation"} {
 		t.Run(phase, func(t *testing.T) {
 			now := t0
+			var onObserve func()
 			origObserve := observeAttemptWorkers
 			t.Cleanup(func() { observeAttemptWorkers = origObserve })
 			observeAttemptWorkers = func(_ []procgroup.Identity) ([]procgroup.Observation, error) {
+				if onObserve != nil {
+					onObserve()
+				}
 				return []procgroup.Observation{{Alive: true, GroupObserved: true, ChildCount: 0}}, nil
 			}
 
@@ -298,8 +302,35 @@ func TestClaimStatePostImplementationFinalizationActivityAndStaleDetection(t *te
 				t.Fatalf("active %s worker was reaped: override=%d cause=%v", phase, state.Override, context.Cause(ctx))
 			}
 
-			// Lease renewal checks alone do not count as activity; silence reaches stale detection.
 			now = t0.Add(9 * time.Minute)
+			onObserve = func() {
+				if err := e.ObserveRuntime(t.Context(), tracker.NativeRuntimeObservation{
+					Phase:       phase,
+					HeartbeatAt: now,
+				}); err != nil {
+					t.Errorf("ObserveRuntime(%q) during process inspection error = %v", phase, err)
+				}
+			}
+			state, err = e.ClaimState(t.Context())
+			onObserve = nil
+			if err != nil {
+				t.Fatalf("ClaimState() with fresh %s activity during inspection error = %v", phase, err)
+			}
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("worker with fresh %s activity during inspection was reaped: override=%d cause=%v", phase, state.Override, context.Cause(ctx))
+			}
+
+			// Lease renewal checks alone do not count as activity; silence reaches stale detection.
+			now = t0.Add(13 * time.Minute)
+			state, err = e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() during pre-expiry %s error = %v", phase, err)
+			}
+			if state.Override != 1 || ctx.Err() != nil {
+				t.Fatalf("active %s worker before expiry was reaped: override=%d cause=%v", phase, state.Override, context.Cause(ctx))
+			}
+
+			now = t0.Add(14 * time.Minute)
 			state, err = e.ClaimState(t.Context())
 			if err != nil {
 				t.Fatalf("ClaimState() during silent %s error = %v", phase, err)
