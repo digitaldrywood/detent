@@ -3,6 +3,7 @@ package postgres_test
 import (
 	"errors"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgstoretest"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -270,5 +272,123 @@ func TestScheduledDecisionProjectDeletionReleasesStorage(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestScheduledClassificationRetentionPreservesConcurrentReplacement(t *testing.T) {
+	t.Parallel()
+	admin := pgstoretest.Template.Database(t)
+	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
+	ctx := t.Context()
+	pgstoretest.SeedRepository(t, repository, "org_first")
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if err := repository.WriteTenant(ctx, "org_first", corestore.Serving, func(w tenantstore.Writer) error {
+		claimed, err := w.(policystore.ScheduledWriter).ClaimScheduledClassification(ctx, "prj_first", "job", "expired_receipt", now.Add(-2*time.Minute), now.Add(-time.Minute))
+		if err != nil || !claimed {
+			t.Fatalf("seed expired claim = %t, %v; want true", claimed, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	replaced := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unlock := func() { releaseOnce.Do(func() { close(release) }) }
+	renewed := make(chan error, 1)
+	pruned := make(chan error, 1)
+	renewDone := false
+	pruneStarted := false
+	pruneDone := false
+	t.Cleanup(func() {
+		unlock()
+		if !renewDone {
+			<-renewed
+		}
+		if pruneStarted && !pruneDone {
+			<-pruned
+		}
+	})
+
+	go func() {
+		renewed <- repository.WriteTenant(ctx, "org_first", corestore.Serving, func(w tenantstore.Writer) error {
+			claimed, err := w.(policystore.ScheduledWriter).ClaimScheduledClassification(ctx, "prj_first", "job", "live_receipt", now, now.Add(time.Minute))
+			if err != nil {
+				return err
+			}
+			if !claimed {
+				return errors.New("concurrent replacement did not claim expired row")
+			}
+			close(replaced)
+			<-release
+			return nil
+		})
+	}()
+
+	select {
+	case <-replaced:
+	case err := <-renewed:
+		renewDone = true
+		t.Fatalf("replacement exited before holding lock: %v", err)
+	}
+
+	pruneStarted = true
+	go func() {
+		pruned <- repository.WriteTenant(ctx, "org_first", corestore.Background, func(w tenantstore.Writer) error {
+			return w.PruneRequestBillingUsage(ctx, now, 128)
+		})
+	}()
+
+	testenv.WaitUntil(t, ctx, func() error {
+		select {
+		case err := <-pruned:
+			pruneDone = true
+			if err != nil {
+				t.Fatalf("retention exited before waiting on replacement: %v", err)
+			}
+			return nil
+		default:
+		}
+		var waiting bool
+		if err := admin.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity
+			WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%scheduled_ci_classification_claims%'
+		)`).Scan(&waiting); err != nil {
+			return err
+		}
+		if !waiting {
+			return errors.New("retention is not yet waiting on replaced claim row")
+		}
+		return nil
+	})
+
+	unlock()
+	if err := <-renewed; err != nil {
+		renewDone = true
+		t.Fatalf("replacement commit: %v", err)
+	}
+	renewDone = true
+	if !pruneDone {
+		if err := <-pruned; err != nil {
+			pruneDone = true
+			t.Fatalf("retention commit: %v", err)
+		}
+		pruneDone = true
+	}
+
+	if err := repository.WriteTenant(ctx, "org_first", corestore.Serving, func(w tenantstore.Writer) error {
+		owner := w.(policystore.ScheduledWriter)
+		locked, err := owner.LockScheduledClassification(ctx, "prj_first", "job", "live_receipt", now)
+		if err != nil || !locked {
+			t.Fatalf("live replacement claim lock after concurrent retention = %t, %v; want true", locked, err)
+		}
+		released, err := owner.ReleaseScheduledClassification(ctx, "prj_first", "job", "live_receipt", &now)
+		if err != nil || !released {
+			t.Fatalf("live replacement claim release after concurrent retention = %t, %v; want true", released, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

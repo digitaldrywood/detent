@@ -156,12 +156,12 @@ const (
 	)
 	DELETE FROM hosted_usage_windows t USING expired e WHERE t.organization_id=$1 AND t.window_start=e.window_start AND t.metric=e.metric`
 	PruneScheduledClaimsSQL = `WITH expired AS MATERIALIZED (
-		SELECT organization_id,project_id,job_key FROM scheduled_ci_classification_claims
+		SELECT organization_id,project_id,job_key,receipt_id FROM scheduled_ci_classification_claims
 		WHERE organization_id=$1 AND expires_at <= $2
 		ORDER BY expires_at,project_id,job_key LIMIT $3
 	)
 	DELETE FROM scheduled_ci_classification_claims t USING expired e
-	WHERE t.organization_id=e.organization_id AND t.project_id=e.project_id AND t.job_key=e.job_key`
+	WHERE t.organization_id=e.organization_id AND t.project_id=e.project_id AND t.job_key=e.job_key AND t.receipt_id=e.receipt_id AND t.expires_at <= $2`
 )
 
 func PruneRequestBillingUsage(ctx context.Context, tx pgcore.Transaction, cutoff time.Time, limit int) error {
