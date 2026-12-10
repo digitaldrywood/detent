@@ -53,7 +53,6 @@ func TestResolveApprovedInputsPinnedRevisionCleanVsConflictingWorkspaces(t *test
 	runApprovedInputGit(t, seedDir, "remote", "add", "origin", originDir)
 	runApprovedInputGit(t, seedDir, "push", "-u", "origin", "main")
 
-	// Build and approve policy from pinned revision.
 	parsed, err := config.ParseProjectDefinition(config.ProjectDefinitionSources{
 		Workflow:     []byte("Run the assigned issue.\n"),
 		Config:       []byte(detentYAML),
@@ -83,7 +82,6 @@ func TestResolveApprovedInputsPinnedRevisionCleanVsConflictingWorkspaces(t *test
 		t.Fatalf("NewExecutionConfiguration() error = %v", err)
 	}
 
-	// Clean runner workspace and clean local config.
 	cleanWorkspace := filepath.Join(t.TempDir(), "clean")
 	runApprovedInputGit(t, "", "clone", originDir, cleanWorkspace)
 	cleanWorkflow, err := config.ApplyExecutionConfiguration(config.Workflow{Config: config.Default()}, descriptor, execution)
@@ -91,7 +89,6 @@ func TestResolveApprovedInputsPinnedRevisionCleanVsConflictingWorkspaces(t *test
 		t.Fatalf("ApplyExecutionConfiguration(clean) error = %v", err)
 	}
 
-	// Conflicting runner workspace with both conflicting local config AND conflicting local files.
 	conflictingWorkspace := filepath.Join(t.TempDir(), "conflicting")
 	runApprovedInputGit(t, "", "clone", originDir, conflictingWorkspace)
 	writeApprovedInputFile(t, conflictingWorkspace, "docs/knowledge.md", "CONFLICTING LOCAL KNOWLEDGE\n")
@@ -148,13 +145,11 @@ func TestResolveApprovedInputsPinnedRevisionCleanVsConflictingWorkspaces(t *test
 		t.Fatalf("custom price = %+v, want %+v", cleanPrice, wantPrice)
 	}
 
-	// Verify rendered knowledge block uses resolved bytes identically on both hosts.
 	cleanBlock := knowledge.BuildBlockFromResolved(cleanInputs.Knowledge, knowledge.Options{MaxBytes: cleanWorkflow.Config.Agent.Knowledge.MaxBytes})
 	conflictingBlock := knowledge.BuildBlockFromResolved(conflictingInputs.Knowledge, knowledge.Options{MaxBytes: conflictingWorkflow.Config.Agent.Knowledge.MaxBytes})
 	if cleanBlock != conflictingBlock || !strings.Contains(cleanBlock, "Approved team knowledge from pinned revision.") || strings.Contains(cleanBlock, "CONFLICTING") {
 		t.Fatalf("rendered knowledge block mismatch:\nclean=%q\nconflicting=%q", cleanBlock, conflictingBlock)
 	}
-	// Verify prompt.BuildPrompt respects UseResolvedKnowledge.
 	rendered, err := prompt.BuildPrompt(conflictingWorkflow, testApprovedInputIssue(), prompt.PromptOptions{
 		WorkspacePath:        conflictingWorkspace,
 		UseResolvedKnowledge: true,
@@ -182,7 +177,6 @@ func TestResolveApprovedInputsMissingRequiredInputsAndDefaults(t *testing.T) {
 	runApprovedInputGit(t, repo, "commit", "-m", "init")
 	pinnedRev := strings.TrimSpace(runApprovedInputGit(t, repo, "rev-parse", "HEAD"))
 
-	// Built-in pricing default and absent default .detent/skills succeed cleanly.
 	defaultWorkflow := config.Workflow{Config: config.Default()}
 	defaultWorkflow.Config.Tracker.Kind = config.TrackerHubNative
 	defaultWorkflow.Definition.Revision = pinnedRev
@@ -192,6 +186,21 @@ func TestResolveApprovedInputsMissingRequiredInputsAndDefaults(t *testing.T) {
 	}
 	if resolved.Pricing != nil {
 		t.Fatalf("default pricing path should preserve built-in pricing default (nil override), got %+v", resolved.Pricing)
+	}
+
+	unpinnedHashWorkflow := config.Workflow{Config: config.Default(), SourceHash: strings.Repeat("a", 64)}
+	unpinnedHashWorkflow.Config.Tracker.Kind = config.TrackerHubNative
+	unpinnedHashWorkflow.Definition.Revision = unpinnedHashWorkflow.SourceHash
+	unpinnedHashWorkflow.Config.Agent.Knowledge = config.Knowledge{
+		Enabled: true,
+		Sources: []config.KnowledgeSource{{Name: "Readme", Path: "README.md"}},
+	}
+	unpinnedResolved, err := ResolveApprovedInputs(ctx, repo, unpinnedHashWorkflow)
+	if err != nil {
+		t.Fatalf("ResolveApprovedInputs(unpinned source hash) error = %v", err)
+	}
+	if unpinnedResolved.Revision != "" || len(unpinnedResolved.Knowledge) != 1 || unpinnedResolved.Knowledge[0].Content != "hello\n" {
+		t.Fatalf("ResolveApprovedInputs(unpinned source hash) = %+v", unpinnedResolved)
 	}
 
 	for _, tc := range []struct {
@@ -453,12 +462,10 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 			t.Fatalf("%s prompt leaked conflicting knowledge: %q", label, p)
 		}
 	}
-	// 1 turn * (21*0.002 + 300*0.0002 + 45*0.02) = 0.042 + 0.060 + 0.900 = 1.002
 	if math.Abs(cleanCost-1.002) > 0.0001 || math.Abs(conflictingCost-cleanCost) > 0.0001 {
 		t.Fatalf("Runner.Run TokenUSD mismatch: clean=%.6f, conflicting=%.6f, want 1.002", cleanCost, conflictingCost)
 	}
 
-	// Missing required input fails before starting agent turn with Hub-readable failure.
 	missingWorkflow, err := config.ApplyExecutionConfiguration(config.Workflow{Config: config.Default()}, descriptor, execution)
 	if err != nil {
 		t.Fatal(err)

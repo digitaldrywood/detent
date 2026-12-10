@@ -285,7 +285,6 @@ func TestNativePolicyBindsApprovedInputsAndExcludesHostPaths(t *testing.T) {
 		})
 	}
 
-	// Host-only pricing path falls back to built-in default pricing and is excluded from published policy.
 	hostPricingCfg := Default()
 	hostPricingCfg.Tracker.Kind = TrackerHubNative
 	hostPricingCfg.Budget.PricingPath = "/host/only/pricing.yaml"

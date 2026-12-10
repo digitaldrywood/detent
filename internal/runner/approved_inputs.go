@@ -18,6 +18,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/knowledge"
 	"github.com/digitaldrywood/detent/internal/skills"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
@@ -113,10 +114,7 @@ func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow c
 		ctx = context.Background()
 	}
 	cfg := workflow.Config
-	revision := strings.TrimSpace(workflow.Definition.Revision)
-	if revision == "" && cfg.Policy.Workflow != nil {
-		revision = strings.TrimSpace(cfg.Policy.Workflow.Revision)
-	}
+	revision := resolvePinnedRevision(workflow)
 
 	needKnowledge := cfg.Agent.Knowledge.Enabled && len(cfg.Agent.Knowledge.Sources) > 0
 	needLessons := cfg.Agent.Lessons.Enabled
@@ -339,7 +337,45 @@ func runGitBytes(ctx context.Context, dir string, args ...string) ([]byte, error
 	return stdout.Bytes(), nil
 }
 
+func resolvePinnedRevision(workflow config.Workflow) string {
+	cfg := workflow.Config
+	if cfg.Policy.Workflow != nil {
+		if rev := strings.TrimSpace(cfg.Policy.Workflow.Revision); isGitCommitSHA(rev) {
+			return rev
+		}
+	}
+	sourceHash := strings.TrimSpace(workflow.SourceHash)
+	if rev := strings.TrimSpace(workflow.Definition.Revision); rev != "" && rev != sourceHash && isGitCommitSHA(rev) {
+		return rev
+	}
+	if rev := strings.TrimSpace(cfg.Policy.SourceRevision); rev != "" && rev != sourceHash && isGitCommitSHA(rev) {
+		return rev
+	}
+	return ""
+}
+
+func isGitCommitSHA(value string) bool {
+	if len(value) != 40 {
+		return false
+	}
+	for i := range len(value) {
+		c := value[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
 func ensureGitRevision(ctx context.Context, dir, revision string) error {
+	if _, err := runGitBytes(ctx, dir, "cat-file", "-e", revision+"^{commit}"); err == nil {
+		return nil
+	}
+	release, err := workspace.AcquireGitCommonDirLock(ctx, dir)
+	if err != nil {
+		return fmt.Errorf("pinned commit unavailable: %w", err)
+	}
+	defer release()
 	if _, err := runGitBytes(ctx, dir, "cat-file", "-e", revision+"^{commit}"); err == nil {
 		return nil
 	}

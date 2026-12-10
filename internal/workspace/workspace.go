@@ -593,15 +593,18 @@ func (l *sourceOperationLock) acquire(ctx context.Context) (func(), error) {
 }
 
 func (l *LocalGit) acquireSourceOperation(ctx context.Context) (func(), error) {
-	key := l.sourceRoot
-	if key != "" {
-		commonDir, err := gitCommonDir(ctx, key)
-		if err != nil {
-			return nil, fmt.Errorf("source git common dir: %w", err)
-		}
-		key = commonDir
+	if l.sourceRoot == "" {
+		return sourceOperationLockFor("").acquire(ctx)
 	}
-	return sourceOperationLockFor(key).acquire(ctx)
+	return AcquireGitCommonDirLock(ctx, l.sourceRoot)
+}
+
+func AcquireGitCommonDirLock(ctx context.Context, dir string) (func(), error) {
+	commonDir, err := gitCommonDir(ctx, dir)
+	if err != nil {
+		return nil, fmt.Errorf("source git common dir: %w", err)
+	}
+	return sourceOperationLockFor(commonDir).acquire(ctx)
 }
 
 type worktreeOperationLock struct {
