@@ -128,7 +128,7 @@ func (a hubChangeApplication) ReadChange(ctx context.Context, name string, args 
 		case operatortool.ArtifactServices:
 			value.Services, err = a.service.artifactServicesCommand(ctx, scope)
 		case operatortool.ArtifactReferences:
-			value.Artifacts, err = a.service.readArtifactReferences(ctx, scope, args.ItemID)
+			value.Artifacts, err = a.service.readArtifactReferences(ctx, scope, args.ItemID, "")
 		case operatortool.GetArtifactReference:
 			var reference artifact.Reference
 			reference, err = a.service.artifactReferenceCommand(ctx, scope, args.ItemID, args.ArtifactID, args.Revision, a.service.config.Clock())

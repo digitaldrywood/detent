@@ -26,6 +26,7 @@ func NewExecution(host executioncontract.ExecutionHost, view executioncontract.E
 		execution.workerBootstrapping = attempt.Runtime != nil && attempt.Runtime.WorkerLaunch != nil && attempt.Runtime.WorkerLaunch.Bootstrap
 		execution.reconnecting = true
 		execution.workerFromRecovery = true
+		execution.artifacts.reconnected = true
 		if attempt.Checkpoint != nil {
 			execution.worktreeState = attempt.Checkpoint.WorktreeState
 			execution.worktreeHead = attempt.Checkpoint.HeadSHA
@@ -81,6 +82,9 @@ func NewRecoveredExecution(host executioncontract.ExecutionHost, ctx context.Con
 				execution.change.SecurityAudit = restored.SecurityAudit
 			}
 		}
+	}
+	if err := execution.reconcileArtifacts(ctx); err != nil {
+		return nil, err
 	}
 	return execution, nil
 }
