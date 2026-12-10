@@ -75,7 +75,11 @@ func (s *Service) updateNativeIssueCommand(ctx context.Context, scope hubscope.N
 	if s.config.TenantRepository == nil {
 		return nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	return s.executeWorkItemRecordMutation(ctx, scope, options, request.Mutation, request, "")
+	result, err := s.executeWorkItemRecordMutation(ctx, scope, options, request.Mutation, request, "")
+	if err == nil && request.Assignees != nil && len(*request.Assignees) == 0 && s.wakeSpriteRunnersAfter != nil {
+		s.wakeSpriteRunnersAfter(ctx, scope, result)
+	}
+	return result, err
 }
 
 func (s *Service) changeNativeDependencyCommand(ctx context.Context, scope hubscope.NativeScope, item string, request tracker.DependencyMutation) (json.RawMessage, error) {
@@ -155,7 +159,7 @@ func (s *Service) operatorNativeWork(ctx context.Context, scope hubscope.NativeS
 	case operatortool.TransferItem:
 		return s.transferNativeSourceCommand(ctx, scope, request.Identifier, sourceTransferRequest{Mutation: command, ExpectedRevision: tracker.Revision(request.ExpectedRevision), VersionID: request.VersionID, DestinationRunnerID: request.DestinationRunnerID})
 	case operatortool.EditItem:
-		return s.updateNativeIssueCommand(ctx, scope, request.Identifier, tracker.UpdateIssue{Mutation: command, ExpectedRevision: tracker.Revision(request.ExpectedRevision), Type: request.Type, Title: request.Title, Body: request.Body, Labels: request.Labels, Priority: tracker.SetPriority(request.Priority)})
+		return s.updateNativeIssueCommand(ctx, scope, request.Identifier, tracker.UpdateIssue{Mutation: command, ExpectedRevision: tracker.Revision(request.ExpectedRevision), Type: request.Type, Title: request.Title, Body: request.Body, Labels: request.Labels, Assignees: request.Assignees, Priority: tracker.SetPriority(request.Priority)})
 	case operatortool.AddComment:
 		return s.createNativeCommentCommand(ctx, scope, request.Identifier, tracker.CreateComment{Mutation: command, Body: *request.Body})
 	case operatortool.VerifyFix:

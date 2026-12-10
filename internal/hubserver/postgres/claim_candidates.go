@@ -248,7 +248,7 @@ func (s *session) CandidatePage(ctx context.Context, query claimstore.CandidateQ
  AND (cardinality(@states::text[])=0 OR lower(trim(ws.name))=ANY(@states) OR eligibility.recorded_recovery OR eligibility.landing_recovery)
  AND (cardinality(@authors::text[])=0 OR f.author_login=ANY(@authors))
  AND (cardinality(@repositories::text[])=0 OR f.repository=ANY(@repositories))
- AND (NOT @filterAssignees OR f.assignees && @assignees::text[])
+ AND (CASE WHEN @filterAssignees THEN f.assignees && @assignees::text[] WHEN @runner AND NOT @includeAssigned THEN coalesce(cardinality(f.assignees),0)=0 ELSE true END)
  AND NOT EXISTS (SELECT 1 FROM unnest(@includeLabels::text[]) required(label) WHERE NOT EXISTS
  (SELECT 1 FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id AND lower(btrim(l.label))=required.label))
  AND NOT EXISTS(SELECT 1 FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id AND lower(btrim(l.label))=ANY(@excludeLabels::text[]))
@@ -275,7 +275,7 @@ func (s *session) CandidatePage(ctx context.Context, query claimstore.CandidateQ
 		"excludeSatisfied": !query.IncludeLeasedAnchor && query.WorkItemID == "" || query.ExcludeSatisfiedAnchor,
 		"states":           normalizedClaimValues(query.States), "authors": normalizedClaimValues(query.Authors), "repositories": normalizedClaimValues(query.Repositories),
 		"filterAssignees": len(query.Assignees) > 0, "assignees": normalizedClaimValues(query.Assignees), "includeLabels": normalizedClaimValues(query.IncludeLabels), "excludeLabels": normalizedClaimValues(query.ExcludeLabels),
-		"item": query.WorkItemID, "items": query.WorkItemIDs, "runner": query.RunnerSelection, "runnerID": query.RunnerID, "prioritizeUnblockers": query.PrioritizeUnblockers,
+		"item": query.WorkItemID, "items": query.WorkItemIDs, "runner": query.RunnerSelection, "includeAssigned": query.IncludeAssigned, "runnerID": query.RunnerID, "prioritizeUnblockers": query.PrioritizeUnblockers,
 		"afterItem": query.After.WorkItemID, "afterLane": query.After.LaneRank, "afterPriority": query.After.Priority, "afterAging": query.After.AgingBoost,
 		"afterLanding": query.After.LandingRank, "afterCreated": query.After.Created, "afterState": query.After.StateRank, "afterLabel": query.After.LabelRank,
 		"afterUnblocker": query.After.UnblockerRank, "afterRank": query.After.Rank, "limit": query.Limit,

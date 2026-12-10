@@ -1017,12 +1017,13 @@ func (s *Service) coordinatorActionOwnerOperation(ctx context.Context, scope hub
 			state = defaultNativeIssueState(project.States)
 		}
 		input := tracker.CreateIssue{
-			Mutation: tracker.Mutation{IdempotencyKey: retryKey},
-			Title:    request.Title,
-			Body:     request.Description,
-			State:    state,
-			Labels:   request.Labels,
-			Priority: priority,
+			Mutation:  tracker.Mutation{IdempotencyKey: retryKey},
+			Title:     request.Title,
+			Body:      request.Description,
+			State:     state,
+			Labels:    request.Labels,
+			Assignees: request.Assignees,
+			Priority:  priority,
 		}
 		hash, err := hubapi.CommandHash(input)
 		if err != nil {
@@ -1148,6 +1149,7 @@ func (s *Service) coordinatorActionOwnerOperation(ctx context.Context, scope hub
 			Title:            request.Title,
 			Body:             request.Body,
 			Labels:           request.Labels,
+			Assignees:        request.Assignees,
 			Priority:         tracker.SetPriority(request.Priority),
 		}
 		hash, err := hubapi.CommandHash(input)

@@ -49,11 +49,12 @@ type ResidenceEventInput struct {
 }
 
 type ResidenceIssueInput struct {
-	ID      string
-	Created time.Time
-	Initial string
-	Partial bool
-	Events  []ResidenceEventInput
+	ID            string
+	Created       time.Time
+	Initial       string
+	Partial       bool
+	HumanAssigned bool
+	Events        []ResidenceEventInput
 }
 
 type MaintenanceDeps struct {
@@ -444,7 +445,7 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 			if err != nil {
 				return err
 			}
-			candidates, err = reader.CandidatePage(ctx, claimstore.CandidateQuery{ProjectID: project.Core.ID, Scope: string(project.Core.ID), AvailableAt: now, Limit: corestore.MaxPageSize})
+			candidates, err = reader.CandidatePage(ctx, claimstore.CandidateQuery{ProjectID: project.Core.ID, Scope: string(project.Core.ID), AvailableAt: now, Limit: corestore.MaxPageSize, RunnerSelection: true})
 			if err != nil {
 				return err
 			}
@@ -765,7 +766,7 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 	issues := make([]ResidenceIssueInput, len(residence.Issues))
 	positions := map[tracker.NativeWorkItemID]int{}
 	for index, row := range residence.Issues {
-		issues[index] = ResidenceIssueInput{ID: string(row.WorkItemID), Created: row.CreatedAt, Initial: row.InitialState}
+		issues[index] = ResidenceIssueInput{ID: string(row.WorkItemID), Created: row.CreatedAt, Initial: row.InitialState, HumanAssigned: row.HumanAssigned}
 		positions[row.WorkItemID] = index
 	}
 	for _, row := range residence.Events {

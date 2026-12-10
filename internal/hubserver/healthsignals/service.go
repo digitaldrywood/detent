@@ -19,8 +19,9 @@ func (s *Service) RecoveryReason(text string) string {
 }
 
 type ResidenceIssue struct {
-	ID      string
-	Partial bool
+	ID            string
+	Partial       bool
+	HumanAssigned bool
 }
 type ResidenceSpan struct {
 	Lane     string

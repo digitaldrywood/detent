@@ -169,7 +169,7 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 				states = append(states, state.Name)
 			}
 		}
-		candidates, err = r.CandidatePage(ctx, claimstore.CandidateQuery{ProjectID: scope.Project, Scope: string(scope.Project), WorkItemID: issue.WorkItemID, States: states, AvailableAt: now, Limit: 1, RunnerSelection: true})
+		candidates, err = r.CandidatePage(ctx, claimstore.CandidateQuery{ProjectID: scope.Project, Scope: string(scope.Project), WorkItemID: issue.WorkItemID, States: states, AvailableAt: now, Limit: 1, RunnerSelection: true, IncludeAssigned: true})
 		if err != nil {
 			return err
 		}
@@ -380,6 +380,9 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 			entry.Outcome, entry.ReasonCode, entry.Reason, entry.AnsweredExclusion = "skipped", "retry_backoff", "Waiting for pre-provider retry deadline", runnerRetry
 		case !found:
 			entry.Unavailable = append(entry.Unavailable, "runner_specific_candidate_selection")
+		case len(selected.Assignees) == 0 && len(candidates.Items[0].Assignees) > 0:
+			entry.SelectorObservedAt = &selected.ObservedAt
+			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "human_assigned", "Item is assigned to a human owner; clear assignees to return it to automated dispatch"
 		case !runtimeAdmissionSelects(selected, candidates.Items[0], historicalLanding):
 			entry.SelectorObservedAt = &selected.ObservedAt
 			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "no_claimable_work", "Current claim selectors do not select this item"
@@ -417,7 +420,11 @@ func runtimeAdmissionSelects(selected tracker.NativeAdmissionContext, item claim
 	if !historicalLanding && !contains(selected.WorkflowStates, item.State) || len(selected.Authors) > 0 && !contains(selected.Authors, item.Author) {
 		return false
 	}
-	if len(selected.Assignees) > 0 && !slices.ContainsFunc(item.Assignees, func(value string) bool { return contains(selected.Assignees, value) }) {
+	if len(selected.Assignees) > 0 {
+		if !slices.ContainsFunc(item.Assignees, func(value string) bool { return contains(selected.Assignees, value) }) {
+			return false
+		}
+	} else if len(item.Assignees) > 0 {
 		return false
 	}
 	for _, label := range selected.LabelInclude {

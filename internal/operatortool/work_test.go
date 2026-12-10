@@ -223,6 +223,7 @@ func TestToolArgumentValidationDetails(t *testing.T) {
 		{"comment null body", AddComment, `{"project_id":"detent","identifier":"259","body":null}`, "body: must be a string"},
 		{"edit missing revision", EditItem, `{"project_id":"detent","identifier":"259","title":"title"}`, "expected_revision: is required"},
 		{"edit rejected label", EditItem, `{"project_id":"detent","identifier":"259","expected_revision":"1","labels":[""]}`, "labels[0]: must contain at least 1 characters"},
+		{"edit rejected blank assignee", EditItem, `{"project_id":"detent","identifier":"259","expected_revision":"1","assignees":[" "]}`, "assignees[0]: must not be blank"},
 		{"comments rejected limit", ListComments, `{"project_id":"detent","identifier":"259","limit":201}`, "limit: must be at most 200"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -238,6 +239,51 @@ func TestToolArgumentValidationDetails(t *testing.T) {
 			}
 			if detail.Code != "invalid_request" || detail.Message != test.message {
 				t.Fatalf("detail = %+v, want invalid_request with %q", detail, test.message)
+			}
+		})
+	}
+}
+
+func TestWorkAndFileIssueAssignees(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		raw       string
+		wantCount int
+		wantErr   bool
+	}{
+		{name: "edit assigns human owner", raw: `{"project_id":"prj_example","identifier":"wi_1","expected_revision":"2","assignees":["alice@example.com"]}`, wantCount: 1},
+		{name: "edit clears assignees", raw: `{"project_id":"prj_example","identifier":"wi_1","expected_revision":"2","assignees":[]}`, wantCount: 0},
+		{name: "edit rejects blank assignee", raw: `{"project_id":"prj_example","identifier":"wi_1","expected_revision":"2","assignees":[" "]}`, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req, err := DecodeWorkArguments(EditItem, json.RawMessage(tc.raw))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("DecodeWorkArguments() err = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if !tc.wantErr && (req.Assignees == nil || len(*req.Assignees) != tc.wantCount) {
+				t.Fatalf("Assignees = %v, want len %d", req.Assignees, tc.wantCount)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name      string
+		raw       string
+		wantCount int
+		wantErr   bool
+	}{
+		{name: "file_issue with assignee", raw: `{"project_id":"prj_example","title":"Manual task","assignees":["alice@example.com"]}`, wantCount: 1},
+		{name: "file_issue rejects blank assignee", raw: `{"project_id":"prj_example","title":"Manual task","assignees":[" "]}`, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req, err := DecodeFileIssue(json.RawMessage(tc.raw))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("DecodeFileIssue() err = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if !tc.wantErr && len(req.Assignees) != tc.wantCount {
+				t.Fatalf("Assignees = %v, want len %d", req.Assignees, tc.wantCount)
 			}
 		})
 	}

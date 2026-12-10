@@ -224,6 +224,9 @@ func validateWorkItemRecordCreateInput(ctx context.Context, scope hubscope.Nativ
 	if _, machine := issueorigin.Parse(request.Body); machine && scope.Credential.HostedRole != "reporter" && request.ChallengeToken != "" {
 		return hubapi.NativePublicInvalid("Machine reports do not accept duplicate challenges")
 	}
+	if scope.Credential.HostedRole == "reporter" && len(request.Assignees) > 0 {
+		return operatortool.ErrAccessDenied
+	}
 	if err := hubrecords.ValidateNativeIssueType(request.Type, scope.Credential.HostedRole == "reporter"); err != nil {
 		return err
 	}
