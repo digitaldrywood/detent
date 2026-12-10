@@ -868,3 +868,17 @@ it("shows the first unready setup step for the active project and hides setup on
   mounted.rerender(view(true));
   expect(screen.queryByRole("button", { name: /^Setup/ })).toBeNull();
 });
+
+it("updates sidebar project counts live from SidebarDataProvider counts on non-work routes", async () => {
+  useUiStateStore.setState({ sidebarProjectWorkingSetKeys: PROJECTS.map(sidebarProjectScopeKey) });
+  const harness = await renderSidebar({}, { path: "/diagnostics" });
+  harness.setCounts({ proj_alpha: { running: 2, blocked: 1 }, proj_beta: { running: 0, blocked: 0 } });
+  const working = within(screen.getByRole("list", { name: "Project working set" }));
+  const alpha = working.getByRole("button", { name: "alpha" });
+  expect(within(alpha).getByLabelText("1 blocked issues").textContent).toBe("1");
+  expect(within(alpha).getByLabelText("2 active runners").textContent).toBe("2");
+
+  harness.setCounts({ proj_alpha: { running: 3, blocked: 0 }, proj_beta: { running: 0, blocked: 0 } });
+  expect(within(alpha).queryByLabelText(/blocked issues/)).toBeNull();
+  expect(within(alpha).getByLabelText("3 active runners").textContent).toBe("3");
+});
