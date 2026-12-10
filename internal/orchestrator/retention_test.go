@@ -262,7 +262,12 @@ func TestRetentionSweepsSupersededAttemptForOpenIssue(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 11, 27, 15, 0, 0, 0, time.UTC)
 	root := t.TempDir()
-	backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: root, SourceRoot: e2eInitSourceRepo(t)})
+	source := e2eInitSourceRepo(t)
+	remote := t.TempDir()
+	e2eRunCommand(t, remote, "git", "init", "--bare")
+	e2eRunGit(t, source, "remote", "add", "origin", remote)
+	e2eRunGit(t, source, "push", "-u", "origin", "main")
+	backend, err := workspace.NewLocalGit(workspace.LocalGitOptions{Root: root, SourceRoot: source, AutoBranch: true})
 	if err != nil {
 		t.Fatal(err)
 	}

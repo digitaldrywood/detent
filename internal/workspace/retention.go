@@ -399,25 +399,24 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 		if item.record == nil {
 			relRecord := cleanupOwnershipRecordRelativePath(item.fullPath)
 			loaded, loadErr := readOwnershipRecordFromRoot(root, relRecord)
-			if loadErr == nil {
-				if sourceCommonDir == "" || !l.validOwnershipRecordWithSource(relRecord, loaded, sourceCommonDir) {
-					activeAttemptScopes[item.scope] = true
-					l.recordRetentionFailure(item.fullPath, sweepNow)
-					recordError(fmt.Errorf("retire owned worktree %s: ownership record verification failed", item.fullPath))
-					continue
-				}
-				if (loaded.IssueID != "" && activeForeignIssueIDs[loaded.IssueID]) || (loaded.Identifier != "" && activeForeignIdentifiers[loaded.Identifier]) || nativeOwnershipActive(loaded, request.Active) {
-					activeAttemptScopes[item.scope] = true
-					continue
-				}
-				recordCopy := loaded
-				item.record = &recordCopy
-			} else if !errors.Is(loadErr, fs.ErrNotExist) {
+			if loadErr != nil {
 				activeAttemptScopes[item.scope] = true
 				l.recordRetentionFailure(item.fullPath, sweepNow)
 				recordError(fmt.Errorf("retire owned worktree %s: read ownership record: %w", item.fullPath, loadErr))
 				continue
 			}
+			if sourceCommonDir == "" || !l.validOwnershipRecordWithSource(relRecord, loaded, sourceCommonDir) {
+				activeAttemptScopes[item.scope] = true
+				l.recordRetentionFailure(item.fullPath, sweepNow)
+				recordError(fmt.Errorf("retire owned worktree %s: ownership record verification failed", item.fullPath))
+				continue
+			}
+			if (loaded.IssueID != "" && activeForeignIssueIDs[loaded.IssueID]) || (loaded.Identifier != "" && activeForeignIdentifiers[loaded.Identifier]) || nativeOwnershipActive(loaded, request.Active) {
+				activeAttemptScopes[item.scope] = true
+				continue
+			}
+			recordCopy := loaded
+			item.record = &recordCopy
 		}
 		execPath := filepath.Join(l.root, item.scope+"-execution")
 		release, ok := l.acquireAttemptScopeCleanup(item.fullPath, execPath)
@@ -445,7 +444,7 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 			activeAttemptScopes[item.scope] = true
 			continue
 		}
-		removed, pending, budgetExhausted, removeErr := l.removeExpiredWorkspaceLocked(ctx, root, sourceCommonDir, item.fullPath, item.record, true, request, &scratchChildBudget, &totals.Workspaces, &totals.Attempts, &totals.Ownership)
+		removed, pending, budgetExhausted, removeErr := l.removeExpiredWorkspaceLocked(ctx, root, sourceCommonDir, item.fullPath, item.record, request, &scratchChildBudget, &totals.Workspaces, &totals.Attempts, &totals.Ownership)
 		release()
 		if removed && countedCheckouts[item.relativePath] {
 			checkoutCountByScope[item.scope]--
