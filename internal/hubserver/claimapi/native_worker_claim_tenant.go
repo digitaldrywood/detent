@@ -937,6 +937,9 @@ func (d Deps) ClaimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 		if !allowed {
 			return ErrNoClaimableWork
 		}
+		if err := runnerauth.ValidateHostServicesBudget(identity.HostServices); err != nil {
+			return hubapi.NativePublicInvalid(err.Error())
+		}
 		if err := w.LockRelationshipGraph(ctx); err != nil {
 			return err
 		}
