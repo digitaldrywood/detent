@@ -1052,9 +1052,19 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 	}
 	var prior conversationstore.Command
 	var priorFound bool
+	var pending int
 	err = s.config().TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
 		var err error
 		prior, priorFound, err = reader.Command(ctx, id, command.Key)
+		if err != nil || priorFound {
+			return err
+		}
+		if err := s.authorizeAccessScope(ctx, reader, scope, true); err != nil {
+			return err
+		}
+		if command.Kind != conversation.CommandContinue && command.Kind != conversation.CommandCancel {
+			pending, err = reader.PendingUserMessages(ctx, id)
+		}
 		return err
 	})
 	if err != nil {
@@ -1183,6 +1193,9 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 		if err := conversationRequireOwner(current.Execution.Owner, command.Expected); err != nil {
 			return nil, err
 		}
+		if s.config().ConversationDispatch == nil {
+			return nil, ConversationDispatchUnavailable()
+		}
 		message.Kind, message.Text, message.Data = conversation.MessageContinue, command.Text, CoordinatorConnectionData(ctx)
 		message.Delivery = conversation.DeliverySaved
 	case conversation.CommandRetry:
@@ -1231,6 +1244,9 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 		}
 		message.AttemptID, message.ThreadID, message.TurnID = "", "", ""
 		message.UpdatedAt = plan.Now
+		if current.WorkItemID != "" && !conversationExecutionLive(current.Execution.Status) && s.config().ConversationDispatch == nil {
+			return nil, ConversationDispatchUnavailable()
+		}
 
 	case conversation.CommandCancel:
 		if current.WorkItemID != "" {
@@ -1246,6 +1262,9 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 
 	if len(command.Attachments) > 0 {
 		err := s.config().TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+			if err := s.authorizeConversationAttachmentPG(ctx, reader, scope, ConversationRecordToStore(current), true); err != nil {
+				return err
+			}
 			var err error
 			message.Attachments, err = loadCommandAttachmentsPG(ctx, reader, scope, id, command.Attachments, plan.Now)
 			return err
@@ -1253,6 +1272,10 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 		if err != nil {
 			return nil, TranslateConversationError(err)
 		}
+	}
+	if command.Kind != conversation.CommandContinue && command.Kind != conversation.CommandCancel && pending >= service.Config.ControlQueueSize {
+		service.Logger.Warn("conversation.queue_full", "conversation_id", id, "kind", command.Kind, "queued", pending, "limit", service.Config.ControlQueueSize)
+		return nil, ConversationQueueFull()
 	}
 	if command.Kind == conversation.CommandMessage || command.Kind == conversation.CommandAnswer || command.Kind == conversation.CommandInterrupt || command.Kind == conversation.CommandContinue || command.Kind == conversation.CommandRetry {
 		if err := PreparePGConversationMessage(ctx, plan, &message); err != nil {
@@ -1595,6 +1618,42 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 	return json.Marshal(result)
 }
 
+func lookupConversationCreationReplayPG(ctx context.Context, reader tenantstore.Reader, scope hubauth.Input, request ConversationCreateRequest, commandKey, hash string) (ConversationRecord, *conversation.Receipt, bool, error) {
+	existing, err := reader.ConversationByCreationKey(ctx, scope.Credential.ID, request.Key)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, corestore.ErrNotFound) {
+			return ConversationRecord{}, nil, false, nil
+		}
+		return ConversationRecord{}, nil, false, err
+	}
+	if existing.OrganizationID != scope.Organization || existing.ProjectID != scope.Project || existing.CreationHash != hash {
+		return ConversationRecord{}, nil, false, &hubapi.Error{Code: "idempotency_conflict", Message: "Idempotency key has different content", Status: 409, Public: true}
+	}
+	stored := ConversationRecordFromStore(existing)
+	if stored.ReadAudience != "" {
+		audience, err := ConversationReadAudienceRecord(ctx, reader, scope.Organization, scope.Credential)
+		if err != nil || audience != stored.ReadAudience {
+			return ConversationRecord{}, nil, false, hubapi.NotFound()
+		}
+	}
+	if err := AuthorizeConversationLinkedItemPG(ctx, reader, scope, stored); err != nil {
+		return ConversationRecord{}, nil, false, err
+	}
+	var receipt *conversation.Receipt
+	if request.FirstMessage != nil {
+		commandRecord, found, err := reader.Command(ctx, existing.ID, commandKey)
+		if err != nil {
+			return ConversationRecord{}, nil, false, err
+		}
+		if !found {
+			return ConversationRecord{}, nil, false, errors.New("conversation creation receipt is missing")
+		}
+		copy := commandRecord.Receipt
+		receipt = &copy
+	}
+	return stored, receipt, true, nil
+}
+
 func (s *Server) commandCreateConversationPG(ctx context.Context, scope hubauth.Input, request ConversationCreateRequest, command conversation.Command, record ConversationRecord, plan *ConversationPublicationPlan) (json.RawMessage, error) {
 	hash, err := hubapi.CommandHash(request)
 	if err != nil {
@@ -1624,30 +1683,13 @@ func (s *Server) commandCreateConversationPG(ctx context.Context, scope hubauth.
 		if err := plan.RegisterPrepared(ctx, writer, scope.Organization, plan.Now); err != nil {
 			return err
 		}
-		existing, err := writer.ConversationByCreationKey(ctx, scope.Credential.ID, request.Key)
-		if err == nil {
-			if existing.CreationHash != hash {
-				return &hubapi.Error{Code: "idempotency_conflict", Message: "Idempotency key has different content", Status: 409, Public: true}
-			}
-			stored = ConversationRecordFromStore(existing)
-			if err := AuthorizeConversationLinkedItemPG(ctx, writer, scope, stored); err != nil {
-				return err
-			}
-			if request.FirstMessage != nil {
-				commandRecord, found, err := writer.Command(ctx, existing.ID, command.Key)
-				if err != nil {
-					return err
-				}
-				if !found {
-					return errors.New("conversation creation receipt is missing")
-				}
-				copy := commandRecord.Receipt
-				receipt = &copy
-			}
-			return nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, corestore.ErrNotFound) {
+		existingRecord, existingReceipt, found, err := lookupConversationCreationReplayPG(ctx, writer, scope, request, command.Key, hash)
+		if err != nil {
 			return err
+		}
+		if found {
+			stored, receipt = existingRecord, existingReceipt
+			return nil
 		}
 		if record.SubjectWorkItemID != "" {
 			if _, err := writer.WorkItem(ctx, record.ProjectID, tracker.NativeWorkItemID(record.SubjectWorkItemID)); err != nil {
