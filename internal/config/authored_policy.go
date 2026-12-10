@@ -250,15 +250,16 @@ func sanitizeAuthoredRepoPath(root *yaml.Node, path []string) {
 			return
 		}
 	}
-	index := mappingKeyIndex(parent, path[len(path)-1])
+	key := path[len(path)-1]
+	index := mappingKeyIndex(parent, key)
 	if index < 0 {
 		return
 	}
 	val := parent.Content[index+1]
 	if val != nil && val.Kind == yaml.ScalarNode {
 		if cleaned, ok := sanitizeNativeRepoPath(val.Value); ok {
-			val.Value = cleaned
-			val.Tag = "!!str"
+			parent.Content[index] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}
+			parent.Content[index+1] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: cleaned}
 			return
 		}
 	}

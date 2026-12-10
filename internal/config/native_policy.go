@@ -124,7 +124,11 @@ func sanitizeNativeRepoPath(raw string) (string, bool) {
 	if len(trimmed) >= 2 && trimmed[1] == ':' && ((trimmed[0] >= 'a' && trimmed[0] <= 'z') || (trimmed[0] >= 'A' && trimmed[0] <= 'Z')) {
 		return "", false
 	}
-	cleaned := path.Clean(strings.ReplaceAll(trimmed, `\`, "/"))
+	slashPath := strings.ReplaceAll(trimmed, `\`, "/")
+	if strings.Contains(slashPath, "://") {
+		return "", false
+	}
+	cleaned := path.Clean(slashPath)
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") || !filepath.IsLocal(cleaned) {
 		return "", false
 	}

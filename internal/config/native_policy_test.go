@@ -191,8 +191,10 @@ func TestNativePolicyBindsApprovedInputsAndExcludesHostPaths(t *testing.T) {
 		"  skills:",
 		"    enabled: true",
 		"    path: .detent/custom-skills",
+		"  budget:",
+		"    pricing_path: https://user:url-credential-sentinel@example.invalid/prices.yaml",
 		"budget:",
-		"  pricing_path: ./config/pricing.yaml",
+		"  pricing_path: ./config/pricing.yaml # inline-credential-sentinel",
 	}, "\n") + "\n"
 
 	parsed, err := ParseProjectDefinition(ProjectDefinitionSources{
@@ -221,9 +223,9 @@ func TestNativePolicyBindsApprovedInputsAndExcludesHostPaths(t *testing.T) {
 			t.Fatalf("published descriptor missing approved input %q: %s", want, published)
 		}
 	}
-	for _, forbidden := range []string{"/host/only/secret.md", "~/private/notes.md", "../outside/repo.md", "secret-token-value", "knowledge-credential-sentinel"} {
+	for _, forbidden := range []string{"/host/only/secret.md", "~/private/notes.md", "../outside/repo.md", "secret-token-value", "knowledge-credential-sentinel", "url-credential-sentinel", "inline-credential-sentinel"} {
 		if strings.Contains(published, forbidden) {
-			t.Fatalf("published descriptor leaked forbidden host value %q: %s", forbidden, published)
+			t.Errorf("published descriptor leaked forbidden host value %q", forbidden)
 		}
 	}
 
