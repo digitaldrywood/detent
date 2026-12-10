@@ -602,6 +602,53 @@ budget:
 	if unpinnedFailure == nil || unpinnedFailure.ErrorClass != "issue_configuration" || unpinnedFailure.Stage != "pre_provider" || !strings.Contains(unpinnedFailure.Error, "approved revision input unavailable") {
 		t.Fatalf("Hub-readable unpinned PrepareFinish failure = %+v, want issue_configuration / pre_provider for revision", unpinnedFailure)
 	}
+
+	unreadableDefaultWorkflow := config.Workflow{Config: config.Default()}
+	unreadableDefaultWorkflow.Config.Tracker = config.Tracker{Kind: config.TrackerHubNative}
+	unreadableDefaultWorkflow.Config.Agents = config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: config.DefaultAgentBackendID, Model: "gpt-5-codex", Default: true}}}
+	unreadableDefaultWorkflow.Config.Codex = config.Codex{ApprovalPolicy: config.StringValue("never")}
+	unreadableDefaultWorkflow.Definition.Revision = strings.Repeat("b", 40)
+
+	unreadableDefaultWS, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
+		Root:       filepath.Join(t.TempDir(), "workspaces"),
+		SourceRoot: cleanSource,
+		AutoBranch: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unreadableDefaultBackend := &approvedInputTestBackend{}
+	unreadableDefaultHubExec := &readToolTestExecution{}
+	unreadableDefaultRunner, err := NewRunner(Dependencies{
+		ProjectID:    "example-project",
+		Workflow:     unreadableDefaultWorkflow,
+		Workspace:    unreadableDefaultWS,
+		AgentBackend: unreadableDefaultBackend,
+		Pricing:      budget.DefaultPricingTable(),
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unreadableDefaultIssue := issue
+	unreadableDefaultIssue.ID = "wi_unreadable_default_skills"
+	unreadableDefaultIssue.Identifier = "example-org/example-project#4"
+	_, err = unreadableDefaultRunner.Run(ctx, RunRequest{
+		ProjectID: "example-project",
+		Execution: unreadableDefaultHubExec,
+		Issue:     unreadableDefaultIssue,
+		Mode:      RunModeImplement,
+	})
+	if err == nil {
+		t.Fatal("Runner.Run(unreadable pinned commit with default-path skills only) = nil, want error")
+	}
+	if unreadableDefaultBackend.calls != 0 {
+		t.Fatalf("unreadableDefaultBackend.calls = %d, want 0", unreadableDefaultBackend.calls)
+	}
+	unreadableDefaultFailure := unreadableDefaultHubExec.completionFailure
+	if unreadableDefaultFailure == nil || unreadableDefaultFailure.ErrorClass != "issue_configuration" || unreadableDefaultFailure.Stage != "pre_provider" || !strings.Contains(unreadableDefaultFailure.Error, "approved revision input unavailable") {
+		t.Fatalf("Hub-readable unreadable-pin PrepareFinish failure = %+v, want issue_configuration / pre_provider for revision", unreadableDefaultFailure)
+	}
 }
 
 func TestNativeCompletionDefersCompletedRuntimeHeartbeatUntilValidationEnds(t *testing.T) {

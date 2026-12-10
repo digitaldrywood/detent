@@ -330,4 +330,38 @@ budget:
 	if appliedDefault.Config.Budget.PricingPath != Default().Budget.PricingPath {
 		t.Fatalf("PricingPath = %q, want built-in default %q", appliedDefault.Config.Budget.PricingPath, Default().Budget.PricingPath)
 	}
+
+	rejectedBudgetCommentParsed, err := ParseProjectDefinition(ProjectDefinitionSources{
+		Workflow: []byte("Run the approved workflow.\n"),
+		Config: []byte(strings.Join([]string{
+			"schema: 1",
+			"tracker:",
+			"  kind: hub_native",
+			"  repository: example-org/example-project",
+			"# rejected-budget-parent-credential-sentinel",
+			"budget:",
+			"  enabled: true",
+			"  pricing_path: /host/only/pricing.yaml",
+		}, "\n") + "\n"),
+		HasConfig:    true,
+		WorkflowPath: pinnedRev + ":WORKFLOW.md",
+		ConfigPath:   pinnedRev + ":detent.yaml",
+	})
+	if err != nil {
+		t.Fatalf("ParseProjectDefinition(rejected budget comment) error = %v", err)
+	}
+	rejectedBudgetCommentParsed.Definition.Revision = pinnedRev
+	rejectedBudgetCommentDesc, err := ResolvePolicy(rejectedBudgetCommentParsed)
+	if err != nil {
+		t.Fatalf("ResolvePolicy(rejected budget comment) error = %v", err)
+	}
+	rejectedBudgetRaw, err := json.Marshal(rejectedBudgetCommentDesc)
+	if err != nil {
+		t.Fatalf("json.Marshal(rejectedBudgetCommentDesc) error = %v", err)
+	}
+	for _, forbidden := range []string{"/host/only/pricing.yaml", "rejected-budget-parent-credential-sentinel"} {
+		if strings.Contains(string(rejectedBudgetRaw), forbidden) {
+			t.Errorf("published descriptor leaked forbidden host value %q", forbidden)
+		}
+	}
 }

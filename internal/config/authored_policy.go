@@ -273,10 +273,10 @@ func sanitizeAuthoredRepoPath(root *yaml.Node, path []string) {
 	if index < 0 {
 		return
 	}
+	clearAuthoredPathAncestorComments(root, path[:len(path)-1])
 	val := parent.Content[index+1]
 	if val != nil && val.Kind == yaml.ScalarNode {
 		if cleaned, ok := sanitizeNativeRepoPath(val.Value); ok {
-			clearAuthoredPathAncestorComments(root, path[:len(path)-1])
 			parent.Content[index] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}
 			parent.Content[index+1] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: cleaned}
 			return
@@ -318,11 +318,11 @@ func sanitizeAuthoredKnowledgeSources(root *yaml.Node) {
 		clearAuthoredComments(item)
 		filtered = append(filtered, item)
 	}
+	clearAuthoredPathAncestorComments(root, []string{"agent", "knowledge"})
 	if len(filtered) == 0 {
 		removeAuthoredPath(root, []string{"agent", "knowledge", "sources"})
 		return
 	}
-	clearAuthoredPathAncestorComments(root, []string{"agent", "knowledge"})
 	knowledge.Content[index] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "sources"}
 	knowledge.Content[index+1] = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: filtered}
 }
