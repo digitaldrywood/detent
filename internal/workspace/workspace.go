@@ -300,27 +300,28 @@ type LocalGitOptions struct {
 type LocalGit struct {
 	cleanupInventory *cleanupInventoryScanner
 
-	commits                commitPolicy
-	uses                   *workspaceUses
-	root                   string
-	sourceRoot             string
-	autoBranch             bool
-	hooks                  Hooks
-	logger                 *slog.Logger
-	createMu               *sync.Mutex
-	removeOwnedPath        func(string, string) error
-	scanWorkspacePaths     workspaceProcessScanner
-	onRetentionDirPage     func(string, int)
-	onRetentionGit         func(...string)
-	ownershipRegistryPager *retentionDirPager
-	attemptRootPager       *retentionDirPager
-	landingWorktreePager   *retentionDirPager
-	attemptExecTracker     *attemptExecTracker
-	scratchBasePagers      map[string]*retentionDirPager
-	retentionCursorMu      sync.Mutex
-	attemptCheckoutCursor  string
-	attemptExecCursor      string
-	retentionCooldowns     map[string]retentionFailureCooldown
+	commits                        commitPolicy
+	uses                           *workspaceUses
+	root                           string
+	sourceRoot                     string
+	autoBranch                     bool
+	hooks                          Hooks
+	logger                         *slog.Logger
+	createMu                       *sync.Mutex
+	removeOwnedPath                func(string, string) error
+	scanWorkspacePaths             workspaceProcessScanner
+	onRetentionDirPage             func(string, int)
+	onRetentionGit                 func(...string)
+	afterRetentionGitRemoveFailure func(string)
+	ownershipRegistryPager         *retentionDirPager
+	attemptRootPager               *retentionDirPager
+	landingWorktreePager           *retentionDirPager
+	attemptExecTracker             *attemptExecTracker
+	scratchBasePagers              map[string]*retentionDirPager
+	retentionCursorMu              sync.Mutex
+	attemptCheckoutCursor          string
+	attemptExecCursor              string
+	retentionCooldowns             map[string]retentionFailureCooldown
 }
 
 type PathError = workpath.PathError

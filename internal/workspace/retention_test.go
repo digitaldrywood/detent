@@ -3482,6 +3482,178 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		if failIdx < 0 || retireIdx < 0 || failIdx >= retireIdx {
 			t.Fatalf("expected failure log before retirement log, got:\n%s", logText)
 		}
+
+		// Replacement directory installed between Git removal failure and remediation must be preserved untouched.
+		replacedIssue := Issue{ID: "wi_partial_perm_replaced", Identifier: "repo#1044"}
+		replacedInfo, err := backend.Create(t.Context(), replacedIssue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replacedLockedDir := filepath.Join(replacedInfo.Path, "locked")
+		if err := os.Chmod(replacedLockedDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		movedAside := filepath.Join(t.TempDir(), "moved-aside")
+		t.Cleanup(func() {
+			restoreWritableTree(t, replacedInfo.Path)
+			restoreWritableTree(t, movedAside)
+		})
+
+		const replacementContent = "unpublished replacement bytes\n"
+		replacementFile := filepath.Join(replacedInfo.Path, "unpublished.txt")
+		replacementProtectedDir := filepath.Join(replacedInfo.Path, "protected")
+		restartedReplaced, err := NewLocalGit(LocalGitOptions{
+			Root:       backend.root,
+			SourceRoot: backend.sourceRoot,
+			AutoBranch: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restartedReplaced.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+		replaced := false
+		restartedReplaced.afterRetentionGitRemoveFailure = func(path string) {
+			if filepath.Clean(path) != filepath.Clean(replacedInfo.Path) {
+				return
+			}
+			if err := os.Rename(replacedInfo.Path, movedAside); err != nil {
+				t.Errorf("move partial checkout aside: %v", err)
+				return
+			}
+			if err := os.MkdirAll(replacementProtectedDir, 0o700); err != nil {
+				t.Errorf("create replacement directory: %v", err)
+				return
+			}
+			if err := os.WriteFile(replacementFile, []byte(replacementContent), 0o600); err != nil {
+				t.Errorf("write replacement file: %v", err)
+				return
+			}
+			if err := os.Chmod(replacementProtectedDir, 0o500); err != nil {
+				t.Errorf("chmod replacement dir: %v", err)
+				return
+			}
+			replaced = true
+		}
+
+		replacedTotals, replacedErr := restartedReplaced.SweepRetention(t.Context(), RetentionRequest{
+			Now: now,
+			Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+				return map[string]time.Time{replacedIssue.ID: now.Add(-2 * time.Hour)}, nil
+			},
+		})
+		if !replaced {
+			t.Fatalf("expected afterRetentionGitRemoveFailure hook to fire")
+		}
+		if !errors.Is(replacedErr, ErrWorkspacePreserved) {
+			t.Fatalf("expected ErrWorkspacePreserved for post-failure replacement, got %v (totals=%+v)", replacedErr, replacedTotals)
+		}
+		if replacedTotals.Workspaces.Count != 0 {
+			t.Fatalf("expected zero workspace removals for replacement directory, got %+v", replacedTotals)
+		}
+		gotBytes, err := os.ReadFile(replacementFile)
+		if err != nil {
+			t.Fatalf("replacement unpublished file lost after git failure: %v", err)
+		}
+		if string(gotBytes) != replacementContent {
+			t.Fatalf("replacement unpublished file bytes = %q, want %q", string(gotBytes), replacementContent)
+		}
+		dirInfo, err := os.Stat(replacementProtectedDir)
+		if err != nil {
+			t.Fatalf("replacement protected dir missing: %v", err)
+		}
+		if dirInfo.Mode().Perm() != 0o500 {
+			t.Fatalf("replacement protected dir permissions mutated to %o, want 500", dirInfo.Mode().Perm())
+		}
+	})
+
+	t.Run("retires clean checkout with uninitialized submodule while preserving initialized submodule with unverified work", func(t *testing.T) {
+		t.Parallel()
+		backend := retentionBackend(t)
+		subRepo := initSourceRepo(t)
+		if err := os.WriteFile(filepath.Join(subRepo, "lib.txt"), []byte("submodule v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, subRepo, "add", "lib.txt")
+		runGit(t, subRepo, "commit", "-m", "add submodule content")
+
+		runGit(t, backend.sourceRoot, "-c", "protocol.file.allow=always", "submodule", "add", subRepo, "deps/sub")
+		runGit(t, backend.sourceRoot, "commit", "-m", "add submodule gitlink")
+		attachBareOrigin(t, backend.sourceRoot)
+
+		cleanIssue := Issue{ID: "wi_sub_clean", Identifier: "repo#1045"}
+		cleanInfo, err := backend.Create(t.Context(), cleanIssue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanRecord, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(cleanInfo.Path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanSubEntries, err := os.ReadDir(filepath.Join(cleanInfo.Path, "deps", "sub"))
+		if err != nil {
+			t.Fatalf("read uninitialized submodule dir: %v", err)
+		}
+		if len(cleanSubEntries) != 0 {
+			t.Fatalf("expected uninitialized submodule dir to be empty, got %d entries", len(cleanSubEntries))
+		}
+
+		dirtyIssue := Issue{ID: "wi_sub_dirty", Identifier: "repo#1046"}
+		dirtyInfo, err := backend.Create(t.Context(), dirtyIssue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dirtyRecord, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(dirtyInfo.Path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, dirtyInfo.Path, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "deps/sub")
+		const unverifiedSubContent = "unverified submodule work\n"
+		unverifiedSubFile := filepath.Join(dirtyInfo.Path, "deps", "sub", "unverified.txt")
+		if err := os.WriteFile(unverifiedSubFile, []byte(unverifiedSubContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		restarted, err := NewLocalGit(LocalGitOptions{
+			Root:       backend.root,
+			SourceRoot: backend.sourceRoot,
+			AutoBranch: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+
+		totals, sweepErr := restarted.SweepRetention(t.Context(), RetentionRequest{
+			Now: now,
+			Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
+				return map[string]time.Time{
+					cleanIssue.ID: now.Add(-2 * time.Hour),
+					dirtyIssue.ID: now.Add(-2 * time.Hour),
+				}, nil
+			},
+		})
+		if !errors.Is(sweepErr, ErrWorkspacePreserved) {
+			t.Fatalf("expected ErrWorkspacePreserved for initialized submodule, got %v (totals=%+v)", sweepErr, totals)
+		}
+		if totals.Workspaces.Count != 1 || totals.Ownership.Count != 1 {
+			t.Fatalf("expected only clean uninitialized-submodule checkout to retire, got totals=%+v", totals)
+		}
+		if _, statErr := os.Stat(cleanInfo.Path); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("clean checkout with uninitialized submodule was not retired: %v", statErr)
+		}
+		if _, statErr := os.Stat(cleanRecord.WorktreeGitDir); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("clean checkout registration still exists: %v", statErr)
+		}
+		gotSubBytes, err := os.ReadFile(unverifiedSubFile)
+		if err != nil {
+			t.Fatalf("initialized submodule unverified file was removed: %v", err)
+		}
+		if string(gotSubBytes) != unverifiedSubContent {
+			t.Fatalf("initialized submodule unverified file = %q, want %q", string(gotSubBytes), unverifiedSubContent)
+		}
+		if _, statErr := os.Stat(dirtyRecord.WorktreeGitDir); statErr != nil {
+			t.Fatalf("initialized submodule registration was removed: %v", statErr)
+		}
 	})
 
 	t.Run("bounds landing worktree registration discovery across passes", func(t *testing.T) {
