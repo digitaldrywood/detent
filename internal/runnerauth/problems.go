@@ -146,13 +146,14 @@ func sameProblem(a, b Problem) bool {
 }
 
 const (
-	problemSecretKeyName         = `(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth)`
+	problemSecretKeyName         = `(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
 	problemSecretFlagName        = `(?:[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)`
 	problemSecretSingleQuoted    = `(?:'[^']*'|'[^'\r\n]*)`
 	problemSecretDoubleQuoted    = `(?:"(?:\\[\s\S]|[^"\\])*"|"(?:\\[^\r\n]|[^"\\\r\n])*)`
 	problemSecretShellTail       = `(?:\\[^\r\n]|` + problemSecretSingleQuoted + `|` + problemSecretDoubleQuoted + `|[^\s"'\\]+)*`
 	problemSecretShellValue      = `(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n]|[^\s"'\\]+)` + problemSecretShellTail
-	problemSecretStructuredValue = `(?:(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n])(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n]|[^\s"'\\,}\]]+)*|[^\s"'\\]+` + problemSecretShellTail + `)`
+	problemSecretStructuredArray = `\[(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|[^\]\r\n])*\]?`
+	problemSecretStructuredValue = `(?:` + problemSecretStructuredArray + `|(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n])(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n]|[^\s"'\\,}\]]+)*|[^\s"'\\]+` + problemSecretShellTail + `)`
 	problemBasicAuthSingleQuoted = `(?:'[^'\r\n:]*:[^']*'|'[^'\r\n:]*:[^'\r\n]*)`
 	problemBasicAuthDoubleQuoted = `(?:"(?:\\[^\r\n]|[^"\\\r\n:])*:(?:\\[\s\S]|[^"\\])*"|"(?:\\[^\r\n]|[^"\\\r\n:])*:(?:\\[^\r\n]|[^"\\\r\n])*)`
 	problemBasicAuthPair         = `(?:(?:` + problemBasicAuthDoubleQuoted + `|` + problemBasicAuthSingleQuoted + `)` + problemSecretShellTail + `|[^\s"'\\:]*:` + problemSecretShellTail + `)`
@@ -163,7 +164,7 @@ const (
 
 var problemSecrets = []*regexp.Regexp{
 	regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`),
-	regexp.MustCompile(`(?i)(?:authorization|cookie|set-cookie)\s*:[^\r\n]*`),
+	regexp.MustCompile(`(?i)(?:(?:proxy-)?authorization|(?:set-)?cookie)\s*:[^\r\n]*`),
 	regexp.MustCompile(`(?i)'` + problemSecretKeyName + `=(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),
 	regexp.MustCompile(`(?i)"` + problemSecretKeyName + `=(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),
 	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?\s*=\s*` + problemSecretShellValue),

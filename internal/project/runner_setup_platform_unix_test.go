@@ -1120,6 +1120,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			`printf '%s\n' "PASSWORD='example phrase',suffix9" >&2`,
 			`printf '%s\n' 'cli --password "quoted phrase",flagsuffix9' >&2`,
 			`printf '%s\n' '{"access_token":"json-secret-val","error":"json-diag-kept"}' >&2`,
+			`printf '%s\n' '{"headers":{"Cookie":"session=json-cookie-9","Set-Cookie":["sid=json-setcookie-9"],"Authorization":"Basic anNvbjoxMjM="},"error":"json-header-diag-kept"}' >&2`,
 			`echo "+ curl --cookie 'session=short123' https://example.com/pkg" >&2`,
 			"echo '+ curl --cookie=session=ckeq123 https://example.com/pkg' >&2",
 			`echo "+ curl -b 'session=ckshort456' https://example.com/pkg" >&2`,
@@ -1140,13 +1141,13 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			t.Fatal("expected setup failure")
 		}
 		msg := err.Error()
-		if !strings.Contains(msg, "MODULE_NOT_FOUND") || !strings.Contains(msg, "json-diag-kept") {
+		if !strings.Contains(msg, "MODULE_NOT_FOUND") || !strings.Contains(msg, "json-diag-kept") || !strings.Contains(msg, "json-header-diag-kept") {
 			t.Fatalf("error missing diagnostic tail: %q", msg)
 		}
 		if len(msg) > 2500 {
 			t.Fatalf("error output not bounded: len=%d", len(msg))
 		}
-		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7", "mltail1", "mltail2", "cu1pass", "cu2pass", "cu3pass", "cu4pass", "cu5pass", "suffix9", "flagsuffix9", "json-secret-val", "short123", "ckeq123", "ckshort456", "dXNlcjpwdw==", "fixture-pass"} {
+		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7", "mltail1", "mltail2", "cu1pass", "cu2pass", "cu3pass", "cu4pass", "cu5pass", "suffix9", "flagsuffix9", "json-secret-val", "json-cookie-9", "json-setcookie-9", "anNvbjoxMjM=", "short123", "ckeq123", "ckshort456", "dXNlcjpwdw==", "fixture-pass"} {
 			if strings.Contains(msg, secret) {
 				t.Fatalf("error leaked secret %q: %q", secret, msg)
 			}
