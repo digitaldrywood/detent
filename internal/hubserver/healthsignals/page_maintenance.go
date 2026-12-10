@@ -278,12 +278,18 @@ func (m *Maintainer) maintainHealthRunner(ctx context.Context, organization trac
 		row := page[0]
 		*after = runnerstore.UpdateProjectionCursor{DisplayName: row.DisplayName, RunnerID: row.RunnerID}
 		identity, err := reader.RunnerIdentity(ctx, row.RunnerID)
+		if errors.Is(err, corestore.ErrNotFound) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
 		runner = Runner{ID: identity.RunnerID, CreatedAt: identity.CreatedAt, Heartbeat: identity.LastHeartbeatAt}
 		found = true
 		credential, err := reader.AccessCredential(ctx, identity.TokenID)
+		if errors.Is(err, corestore.ErrNotFound) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -651,6 +657,9 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 			data := attemptValues[index]
 			if data.RunnerID == "" {
 				row, err := reader.Attempt(ctx, attempt.ID)
+				if errors.Is(err, corestore.ErrNotFound) {
+					continue
+				}
 				if err != nil {
 					return err
 				}
@@ -1156,6 +1165,9 @@ func (m *Maintainer) MaintainWaitItem(ctx context.Context, organization tracker.
 	err := repository.ReadTenantSnapshot(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
 		var err error
 		project, err = reader.ProjectRecord(ctx, reference.ProjectID)
+		if errors.Is(err, corestore.ErrNotFound) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -1171,6 +1183,10 @@ func (m *Maintainer) MaintainWaitItem(ctx context.Context, organization tracker.
 		}
 		found = true
 		version, err = reader.CollaborationVersion(ctx, string(item.NativeID), item.Revision)
+		if errors.Is(err, corestore.ErrNotFound) {
+			found = false
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -1356,7 +1372,9 @@ func (m *Maintainer) MaintainQuestions(ctx context.Context, organization tracker
 			var err error
 			project, err = reader.Project(ctx, row.ProjectID)
 			return err
-		}); err != nil {
+		}); errors.Is(err, corestore.ErrNotFound) {
+			continue
+		} else if err != nil {
 			return err
 		}
 		if project.Profile != "native" || project.DeletedAt != nil {
@@ -1437,6 +1455,9 @@ func readHealthDependencySource(ctx context.Context, reader tenantstore.Reader, 
 				listed[string(edge.RelatedWorkItemID)] = true
 			}
 			blocker, err := reader.WorkItem(ctx, edge.RelatedProjectID, edge.RelatedWorkItemID)
+			if errors.Is(err, corestore.ErrNotFound) {
+				continue
+			}
 			if err != nil {
 				return out, false, err
 			}

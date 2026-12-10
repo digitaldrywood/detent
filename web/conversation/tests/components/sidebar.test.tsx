@@ -659,10 +659,11 @@ it("shares project events while reading every page, filtering and resolving find
   const project = finding("hf_project", "project", "p1", 9);
   let resolved = false;
   mocks.listHealthFindings.mockImplementation(async (id, cursor) => {
-    if (resolved) return { items: [], last_tick_at: null };
-    if (id === "p2") return { items: [runner], last_tick_at: null };
-    if (cursor) return { items: [project], last_tick_at: null };
-    return { items: [item, runner, finding("hf_watch", "project", "p1", 8, "watch"), finding("hf_closed", "project", "p1", 7, "attention", "2026-10-06T12:00:00Z")], next_cursor: "page2", last_tick_at: null };
+    const tick = "2026-10-06T12:00:00Z";
+    if (resolved) return { items: [], last_tick_at: tick };
+    if (id === "p2") return { items: [runner], last_tick_at: tick };
+    if (cursor) return { items: [project], last_tick_at: tick };
+    return { items: [item, runner, finding("hf_watch", "project", "p1", 8, "watch"), finding("hf_closed", "project", "p1", 7, "attention", "2026-10-06T12:00:00Z")], next_cursor: "page2", last_tick_at: tick };
   });
   mocks.getWorkItem.mockResolvedValue({ number: 550, title: "Open findings" });
   const onActivity = vi.fn();
