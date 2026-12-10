@@ -566,7 +566,7 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 			})
 		case strings.HasSuffix(r.URL.Path, "/features") || strings.Contains(r.URL.Path, "capabilit") || r.URL.Path == "/api/v1/hub":
 			_ = json.NewEncoder(w).Encode(map[string]any{"features": []string{tracker.NativeProjectCheckoutCapability}})
-		case strings.HasSuffix(r.URL.Path, "/policy-observations") || strings.HasSuffix(r.URL.Path, "/policy"):
+		case strings.HasSuffix(r.URL.Path, "/policy/observed") || strings.HasSuffix(r.URL.Path, "/policy-observations") || strings.HasSuffix(r.URL.Path, "/policy"):
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.NotFound(w, r)
@@ -642,7 +642,21 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 				return checks
 			},
 		}
-		t.Cleanup(func() { _ = p.retention.close() })
+		t.Cleanup(func() {
+			p.mu.Lock()
+			runs := make([]*runnerProjectPreparation, 0, len(p.preparing))
+			for _, run := range p.preparing {
+				if run != nil {
+					run.cancel()
+					runs = append(runs, run)
+				}
+			}
+			p.mu.Unlock()
+			for _, run := range runs {
+				<-run.done
+			}
+			_ = p.retention.close()
+		})
 		return p, scheduler, &applied
 	}
 
@@ -657,11 +671,17 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 		if err := p.refresh(ctx, scheduler); err != nil {
 			return err
 		}
-		if len(applied.Projects) != 2 {
+		p.mu.Lock()
+		preparing := len(p.preparing)
+		p.mu.Unlock()
+		if len(applied.Projects) != 2 || preparing > 0 {
 			return errors.New("waiting for both projects to finish preparation")
 		}
 		return nil
 	})
+	if problems := p.reportedProblems(); len(problems) > 0 {
+		t.Fatalf("unexpected setup problems during provisioning: %+v\nlogs:\n%s", problems, logs.String())
+	}
 
 	alphaWorkdir := filepath.Join(workspaceRoot, "prj_alpha")
 	betaWorkdir := filepath.Join(workspaceRoot, "prj_beta")
