@@ -17,11 +17,11 @@ import (
 
 type memoryHubProviderOutageScheduling struct {
 	SchedulingSource
-	mu           sync.Mutex
-	now          func() time.Time
-	outages      map[string]providercapacity.Outage
-	claimsByID   map[string]Claimed
-	releasedIDs  []string
+	mu          sync.Mutex
+	now         func() time.Time
+	outages     map[string]providercapacity.Outage
+	claimsByID  map[string]Claimed
+	releasedIDs []string
 }
 
 func (m *memoryHubProviderOutageScheduling) HeartbeatInterval() time.Duration {
