@@ -53,8 +53,10 @@ func TestOAuthClientMigrationAndBackfill(t *testing.T) {
 		ids[i] = "oauth_client_" + sealed
 	}
 	const broken = "oauth_client_!unreadable"
-	created := formatTime(now.Add(-5 * 24 * time.Hour))
-	expiresAt := formatTime(now.Add(7 * 24 * time.Hour))
+	createdAt := now.Add(-5 * 24 * time.Hour)
+	expiresAtTime := now.Add(7 * 24 * time.Hour)
+	created := formatTime(createdAt)
+	expiresAt := formatTime(expiresAtTime)
 	for _, id := range append(slices.Clone(ids), broken) {
 		for _, statement := range []struct {
 			query string
@@ -88,12 +90,17 @@ func TestOAuthClientMigrationAndBackfill(t *testing.T) {
 	if len(orderedIDs) != len(ids) {
 		t.Fatalf("ordered clients=%d want=%d", len(orderedIDs), len(ids))
 	}
-	for _, id := range append(slices.Clone(orderedIDs), broken) {
-		var accessHash, refreshHash string
-		if err := storage.reader.QueryRowContext(ctx, `SELECT g.access_hash,t.token_hash FROM platform.oauth_grants g JOIN platform.oauth_refresh_tokens t ON t.grant_id=g.id WHERE g.client_id=$1 AND g.revoked_at IS NULL`, id).Scan(&accessHash, &refreshHash); err != nil || accessHash != apikey.HashToken("access_"+id) || refreshHash != apikey.HashToken("refresh_"+id) {
-			t.Fatalf("live grant changed by migration: %v", err)
+	assertLiveGrants := func(stage string) {
+		t.Helper()
+		for _, id := range append(slices.Clone(orderedIDs), broken) {
+			var accessHash, refreshHash string
+			var accessExpiresAt, refreshExpiresAt time.Time
+			if err := storage.reader.QueryRowContext(ctx, `SELECT g.access_hash,t.token_hash,g.access_expires_at,t.expires_at FROM platform.oauth_grants g JOIN platform.oauth_refresh_tokens t ON t.grant_id=g.id WHERE g.client_id=$1 AND g.revoked_at IS NULL`, id).Scan(&accessHash, &refreshHash, &accessExpiresAt, &refreshExpiresAt); err != nil || accessHash != apikey.HashToken("access_"+id) || refreshHash != apikey.HashToken("refresh_"+id) || !accessExpiresAt.Equal(expiresAtTime) || !refreshExpiresAt.Equal(expiresAtTime) {
+				t.Fatalf("live grant changed %s: access_expires_at=%v refresh_expires_at=%v err=%v", stage, accessExpiresAt, refreshExpiresAt, err)
+			}
 		}
 	}
+	assertLiveGrants("before backfill")
 	if _, err := admin.ExecContext(ctx, `CREATE FUNCTION public.fail_second_client() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected insert failure'; END $$; CREATE TRIGGER fail_second_client BEFORE INSERT ON platform.oauth_client_redirect_uris FOR EACH ROW WHEN (NEW.client_id=`+sqlLiteral(orderedIDs[1])+` AND NEW.position=1) EXECUTE FUNCTION public.fail_second_client()`); err != nil {
 		t.Fatal(err)
 	}
@@ -132,6 +139,7 @@ func TestOAuthClientMigrationAndBackfill(t *testing.T) {
 			t.Fatalf("backfilled registration differs: %v", err)
 		}
 	}
+	assertLiveGrants("after backfill")
 	if _, err := admin.ExecContext(ctx, `CREATE TRIGGER refuse_backfill_rewrite BEFORE INSERT ON platform.oauth_client_redirect_uris FOR EACH ROW EXECUTE FUNCTION public.fail_second_client()`); err != nil {
 		t.Fatal(err)
 	}
