@@ -20,7 +20,6 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/gate"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -1131,12 +1130,6 @@ func TestLocalGitNativeLanding(t *testing.T) {
 	}{
 		{name: "AlreadyContains ancestor returns the existing landing", invalid: -1, alreadyContains: "ancestor"},
 		{name: "AlreadyContains squash trailer returns the existing landing", invalid: -1, alreadyContains: "squash"},
-		{name: "audited ancestor returns the existing landing", invalid: -1, alreadyContains: "ancestor", audit: "pass"},
-		{name: "audited squash trailer returns the existing landing", invalid: -1, alreadyContains: "squash", audit: "pass"},
-		{name: "audited incorporated delta returns the existing landing", invalid: -1, alreadyContains: "content", audit: "pass"},
-		{name: "blocking incorporated audit refuses receipt", invalid: -1, alreadyContains: "content", audit: "rework"},
-		{name: "stale incorporated audit refuses receipt", invalid: -1, alreadyContains: "content", audit: "stale"},
-		{name: "failed incorporated audit refuses receipt", invalid: -1, alreadyContains: "content", audit: "failure"},
 		{name: "legacy rolling preserves the validated head", invalid: -1, rolling: true},
 		{name: "legacy rolling moved base resquashes", invalid: -1, moved: true, rolling: true},
 		{name: "clean validated head skips gate", invalid: -1},
@@ -1144,19 +1137,11 @@ func TestLocalGitNativeLanding(t *testing.T) {
 		{name: "wrong head receipt refuses", invalid: 0, receiptMismatch: "head"},
 		{name: "wrong tree receipt refuses", invalid: 0, receiptMismatch: "tree"},
 		{name: "moved base resquashes without a gate", invalid: -1, moved: true},
-		{name: "audit refreshed after approval base advances", invalid: -1, audit: "pass", advanced: true},
-		{name: "audit refreshed after rejected push", invalid: -1, audit: "pass", moved: true},
-		{name: "audit captures above prompt limit", invalid: -1, audit: "pass", patchBytes: 300 << 10},
-		{name: "audit captures above tracker limit", invalid: -1, audit: "pass", patchBytes: 21 << 20},
-		{name: "stale audit refuses push", invalid: -1, audit: "stale"},
-		{name: "blocking audit refuses push", invalid: -1, audit: "rework"},
-		{name: "backend failure refuses push without finding", invalid: -1, audit: "failure"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			f := newLandingFixture(t)
 			fixtureBase := f.remoteMain(t)
-			var audits []securityaudit.Run
 			issue := workspace.Issue{Identifier: "native"}
 			info, err := f.backend.Create(t.Context(), issue)
 			if err != nil {
@@ -1174,8 +1159,6 @@ func TestLocalGitNativeLanding(t *testing.T) {
 			gitfixture.Git(t, info.Path, "commit", "-m", file)
 			head := strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD"))
 			tree := strings.TrimSpace(gitfixture.Git(t, info.Path, "rev-parse", "HEAD^{tree}"))
-			originalPatch := gitfixture.Git(t, info.Path, "diff", "--no-ext-diff", "--no-textconv", "--find-renames", fixtureBase, head, "--")
-			originalHash := sha256.Sum256([]byte(originalPatch))
 			options := workspace.LandOptions{Native: true, HeadSHA: head, Method: "squash", TargetBranch: "main", Message: file, ValidationCommand: "exit 73", Validation: &gate.CommandResult{Command: "exit 73", HeadSHA: head, TreeSHA: tree, DurationNS: int64(time.Second)}}
 			options.ChangeID = "change_native"
 			options.SourceBaseSHA = fixtureBase
@@ -1190,38 +1173,6 @@ func TestLocalGitNativeLanding(t *testing.T) {
 					options.Validation.TreeSHA = strings.Repeat("a", 40)
 				default:
 					options.Validation = nil
-				}
-			}
-			if test.audit != "" {
-				options.Repository = workspace.RepositoryURL(t.Context(), info.Path)
-				options.SecurityAuditRequired = true
-				options.SecurityAudit = func(_ context.Context, diff workspace.FileDiffs) (*tracker.SecurityAuditReview, error) {
-					if test.audit == "failure" {
-						return nil, errors.New("backend unavailable")
-					}
-					var captured strings.Builder
-					for _, changed := range diff.Files {
-						captured.WriteString(changed.Patch)
-					}
-					if diff.Truncated || sha256.Sum256([]byte(captured.String())) != originalHash {
-						t.Errorf("audit captured %d of %d bytes; truncated=%v", captured.Len(), len(originalPatch), diff.Truncated)
-					}
-					if test.patchBytes > 0 && (len(originalPatch) <= test.patchBytes || !strings.Contains(captured.String(), "+late security change")) {
-						t.Error("large audit lost the late-file change")
-					}
-					now := time.Now()
-					run := securityaudit.Run{ID: 1, InvocationID: fmt.Sprintf("audit-%d", len(audits)), ProjectID: "project", Repository: options.Repository, BaseSHA: diff.BaseSHA, HeadSHA: diff.HeadSHA, ReviewerVersion: securityaudit.ReviewerVersion, ReviewerDigest: securityaudit.ReviewerDigest(), ExitStatus: securityaudit.ExitStatusSuccess, OutputDigest: securityaudit.OutputDigest("pass"), OutputBytes: 4, Verdict: "pass", Summary: "No findings", WorkerPID: 1, WorkerPGID: 1, WorkerStartedAt: now, StartedAt: now, CompletedAt: now}
-					audits = append(audits, run)
-					if test.audit == "stale" {
-						run.BaseSHA = f.head
-					}
-					verdict := "pass"
-					if test.audit == "rework" {
-						run.Verdict = "fail"
-						run.Findings = []securityaudit.Finding{{ID: "auth", Severity: "p1", Body: "Missing authorization"}}
-						verdict = "rework"
-					}
-					return &tracker.SecurityAuditReview{Landing: true, Verdict: verdict, Run: run}, nil
 				}
 			}
 			if test.alreadyContains != "" {
@@ -1261,7 +1212,7 @@ func TestLocalGitNativeLanding(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
 			result, err := f.backend.LandChange(ctx, info, issue, options)
-			if test.invalid == 0 || test.audit != "" && test.audit != "pass" {
+			if test.invalid == 0 {
 				if err == nil || result.MergeSHA != "" || f.remoteMain(t) != base {
 					t.Fatalf("refused work advanced the target: %+v, %v", result, err)
 				}
@@ -1276,27 +1227,9 @@ func TestLocalGitNativeLanding(t *testing.T) {
 				if result.MergeSHA != base {
 					t.Fatalf("already delivered change did not reuse the base: %+v", result)
 				}
-				if test.audit != "" {
-					wantBase = fixtureBase
-				}
 			}
 			if err != nil || result.Gate.Command != "" || result.MergeSHA == "" || result.BaseBefore != wantBase || result.Path != wantPath {
 				t.Fatalf("landing = %+v, base %s, path %s: %v", result, wantBase, wantPath, err)
-			}
-			if test.audit == "pass" {
-				wantAudits, wantAuditHead := 1, result.MergeSHA
-				if test.moved {
-					wantAudits = 2
-				}
-				if test.alreadyContains == "content" {
-					wantAuditHead = options.HeadSHA
-				}
-				if len(audits) != wantAudits || result.SecurityAudit == nil || result.SecurityAudit.Run.BaseSHA != wantBase || result.SecurityAudit.Run.HeadSHA != wantAuditHead {
-					t.Fatalf("landing reused audit for another identity: audits=%+v result=%+v", audits, result)
-				}
-				if test.moved && audits[0].BaseSHA == audits[1].BaseSHA {
-					t.Fatal("rejected push reused the previous audit base")
-				}
 			}
 			if f.remoteMain(t) != result.MergeSHA {
 				t.Fatal("remote did not advance to the landing head")

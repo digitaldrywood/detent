@@ -1,7 +1,6 @@
 package changerules
 
 import (
-	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
@@ -16,8 +15,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/issuecontract"
 	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/policy"
-	"github.com/digitaldrywood/detent/internal/runnerauth"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -188,25 +185,6 @@ func ValidateVersionEvidence(organization tracker.OrganizationID, project tracke
 		return hubapi.Rejection(hubapi.Invalid("Validation artifact must identify complete evidence from the publishing attempt"), "version_validation", "validation")
 	}
 	return nil
-}
-
-func SecurityAuditRejection(message, field string) error {
-	rejection := runnerauth.PublicationRejection{Category: "security_audit", Field: field}
-	if !rejection.Valid() {
-		rejection.Field = "review"
-	}
-	return &hubapi.Error{Code: "invalid_request", Message: message, Status: http.StatusUnprocessableEntity, Details: map[string]any{"rejection": rejection}}
-}
-
-func SecurityAuditEvaluationField(evaluation securityaudit.Evaluation) string {
-	if evaluation.Reason == securityaudit.ReasonDiffTooLarge {
-		return "run.diff_bytes"
-	}
-	field, _, _ := strings.Cut(evaluation.Detail, " ")
-	if (runnerauth.PublicationRejection{Category: "security_audit", Field: field}).Valid() {
-		return field
-	}
-	return "run"
 }
 
 var releaseBranchPattern = regexp.MustCompile(`^release/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)

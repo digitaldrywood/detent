@@ -1932,11 +1932,11 @@ func TestPromotionReadKeepsRecoveredWorkersObservable(t *testing.T) {
 	for _, refresh := range []bool{false, true} {
 		t.Run(fmt.Sprintf("refresh=%t", refresh), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				o, tracker, issue := mergingSecurityAuditFixture()
+				cfg := normalizeConfig(Config{AutoPromote: AutoPromoteConfig{Enabled: true, SourceState: "Human Review", PassState: "Merging", Gate: gate.Config{Kind: gate.KindCommand, RequireAutomatedReview: new(false)}}})
+				issue := autoPromoteTickIssue("promo-1", nil, &connector.PullRequest{Number: 1, URL: "https://github.com/example-org/example-project/pull/1", State: "OPEN", HeadSHA: "head", MergeableState: "clean", CIStatus: "success"})
 				issue.State = "Human Review"
-				slow := &slowPromotionHydrator{mergingSecurityAuditConnector: tracker, started: make(chan struct{}), release: make(chan struct{})}
-				o.connector = slow
-				o.done = make(chan struct{})
+				slow := &slowPromotionHydrator{autoPromoteTickConnector: &autoPromoteTickConnector{stateIssues: []connector.Issue{issue}}, started: make(chan struct{}), release: make(chan struct{})}
+				o := &Orchestrator{cfg: cfg, connector: slow, done: make(chan struct{})}
 				state := newState(o.cfg)
 				state.LastRefreshAt = time.Now().Add(-time.Minute)
 				o.publishState(t.Context(), &state)
@@ -1958,7 +1958,7 @@ func TestPromotionReadKeepsRecoveredWorkersObservable(t *testing.T) {
 					close(done)
 				}()
 				<-slow.started
-				defer func() { close(slow.release); <-done; o.securityAuditWG.Wait() }()
+				defer func() { close(slow.release); <-done }()
 				for _, message := range []string{"working", "still working"} {
 					progress := state.Running["recovered-0"].progress
 					if err := progress.observe(t.Context(), runpkg.UsageUpdate{LastMessage: message}); err != nil {
@@ -1997,12 +1997,12 @@ func TestPromotionReadKeepsRecoveredWorkersObservable(t *testing.T) {
 }
 
 type slowPromotionHydrator struct {
-	*mergingSecurityAuditConnector
+	*autoPromoteTickConnector
 	started chan struct{}
 	release chan struct{}
 }
 
-func (c *slowPromotionHydrator) HydratePullRequest(ctx context.Context, issue connector.Issue) (connector.Issue, error) {
+func (c *slowPromotionHydrator) HydratePullRequestReviewThreads(ctx context.Context, issue connector.Issue) (connector.Issue, error) {
 	close(c.started)
 	select {
 	case <-c.release:

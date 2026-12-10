@@ -280,7 +280,6 @@ type Orchestrator struct {
 	orphanSessions          store.OrphanSessionStore
 	supervisor              *runpkg.Supervisor
 	validator               Validator
-	securityAuditor         SecurityAuditor
 	reaper                  WorkspaceReaper
 	quarantineWarnings      map[string]struct{}
 	trimHostCache           func(context.Context, toolcache.Policy, time.Time) error
@@ -299,10 +298,6 @@ type Orchestrator struct {
 	validatorResults        map[string]validatorStageResult
 	validatorFailures       map[string]validatorStageFailure
 	validatorMemo           store.ValidatorMemoStore
-	securityAuditStore      store.SecurityAuditStore
-	securityAuditMu         sync.Mutex
-	securityAuditWG         sync.WaitGroup
-	securityAuditRuns       map[string]struct{}
 	activity                *activity.Broker
 	release                 releasepkg.Coordinator
 	capacityController      runpkg.CapacityController
@@ -485,10 +480,6 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 	if candidate, ok := runner.(Validator); ok {
 		validator = candidate
 	}
-	var securityAuditor SecurityAuditor
-	if candidate, ok := runner.(SecurityAuditor); ok {
-		securityAuditor = candidate
-	}
 	var capacityController runpkg.CapacityController
 	var providerCapacity runpkg.ProviderCapacityResolver
 	if candidate, ok := runner.(runpkg.ProviderCapacityResolver); ok {
@@ -542,12 +533,6 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 	if validatorMemo == nil {
 		if candidate, ok := deps.WorkflowMetrics.(store.ValidatorMemoStore); ok {
 			validatorMemo = candidate
-		}
-	}
-	securityAuditStore := deps.SecurityAudits
-	if securityAuditStore == nil {
-		if candidate, ok := deps.WorkflowMetrics.(store.SecurityAuditStore); ok {
-			securityAuditStore = candidate
 		}
 	}
 	agentResume := deps.AgentResume
@@ -663,7 +648,6 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 		orphanSessions:          orphanSessions,
 		supervisor:              supervisor,
 		validator:               validator,
-		securityAuditor:         securityAuditor,
 		reaper:                  reaper,
 		trimHostCache:           deps.TrimHostCache,
 		logger:                  logger,
@@ -675,8 +659,6 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 		validatorResults:        map[string]validatorStageResult{},
 		validatorFailures:       map[string]validatorStageFailure{},
 		validatorMemo:           validatorMemo,
-		securityAuditStore:      securityAuditStore,
-		securityAuditRuns:       map[string]struct{}{},
 		activity:                deps.Activity,
 		release:                 deps.Release,
 		workerProcesses:         workerProcesses,
@@ -1778,7 +1760,6 @@ func (o *Orchestrator) releaseShutdownClaims(ctx context.Context, state *State) 
 	o.supervisor.Wait()
 	o.releaseRunningSlots(state)
 	o.validatorWG.Wait()
-	o.securityAuditWG.Wait()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), heartbeatOperationTimeout)
 	defer cancel()
 	for issueID := range claims {

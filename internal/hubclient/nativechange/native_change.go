@@ -246,9 +246,6 @@ func (e *nativeExecution) settleIntegratedChange(ctx context.Context, detail tra
 			}
 			return false, fmt.Errorf("verify delivered source: %w", err)
 		}
-		if version.Policy.Gates.SecurityAudit && !version.Policy.Gates.GitHubPullRequest && e.claim.recovery.Issue.ReleaseDelivery == nil {
-			return false, nil
-		}
 		landing := runner.NativeLanding{ChangeID: detail.Change.ID, VersionID: version.ID, HeadSHA: version.HeadSHA, Landed: true, MergeSHA: result.MergeSHA, BaseRef: result.BaseRef, Method: result.Method, Rebased: result.Rebased}
 		if err := e.recordLanding(ctx, landing); err != nil {
 			return false, err
@@ -585,7 +582,7 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 		// Imported versions have no implementing attempt. Native reviews need
 		// that recorded session, so publish this execution's validated source
 		// rather than repeatedly auditing an unreviewable imported version.
-		if version.AttemptID == "" && detail.Summary.NativeReview != "changes_requested" && (version.Policy.Gates.SecurityAudit || version.Policy.Gates.Validator || version.Policy.Gates.AutomatedReview == gate.AutomatedReviewRequired) {
+		if version.AttemptID == "" && detail.Summary.NativeReview != "changes_requested" && (version.Policy.Gates.Validator || version.Policy.Gates.AutomatedReview == gate.AutomatedReviewRequired) {
 			v := version
 			currentVersion = &v
 			break
@@ -628,7 +625,7 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 // report on it. It reads the policy the version was published under, so the
 // answer does not depend on a second request succeeding.
 func acceptedOnPublish(version tracker.ChangeVersion) bool {
-	return version.Policy.Gates.AutomatedReview != gate.AutomatedReviewRequired && !version.Policy.Gates.Validator && !version.Policy.Gates.SecurityAudit && version.ReviewPolicy.ID != "" && !version.ReviewPolicy.RequireReview && len(version.ReviewPolicy.RequiredChecks) == 0
+	return version.Policy.Gates.AutomatedReview != gate.AutomatedReviewRequired && !version.Policy.Gates.Validator && version.ReviewPolicy.ID != "" && !version.ReviewPolicy.RequireReview && len(version.ReviewPolicy.RequiredChecks) == 0
 }
 
 // SetRepository names the repository a published version refers to.

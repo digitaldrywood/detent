@@ -25,9 +25,6 @@ func validateChangeVersion(input tracker.ChangeVersionInput) error {
 func validateChangeVersionEvidence(scope hubscope.NativeScope, item string, request tracker.PublishChangeVersion) error {
 	return hubapi.FromFeatureError(changerules.ValidateVersionEvidence(scope.Organization, scope.Project, item, request))
 }
-func securityAuditRejection(message, field string) error {
-	return hubapi.FromFeatureError(changerules.SecurityAuditRejection(message, field))
-}
 
 func validateReleasePick(r tracker.AssociateReleasePick) error {
 	return hubapi.FromFeatureError(changerules.ValidateReleasePick(r))

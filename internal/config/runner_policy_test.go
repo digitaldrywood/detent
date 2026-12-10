@@ -238,7 +238,7 @@ func TestRunnerPolicyAuthoredDefinition(t *testing.T) {
 	}
 }
 
-func TestRunnerPolicyEquivalentOptoutRetainsSecurityAudit(t *testing.T) {
+func TestRunnerPolicyEquivalentIgnoresLegacySecurityAudit(t *testing.T) {
 	t.Parallel()
 	workflow, err := ParseProjectDefinition(ProjectDefinitionSources{
 		WorkflowPath: "WORKFLOW.md",
@@ -256,8 +256,8 @@ func TestRunnerPolicyEquivalentOptoutRetainsSecurityAudit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if current.Match(approved) != nil || !current.Gates.SecurityAudit {
-		t.Fatal("runtime projection changed identity or lost the audit")
+	if current.Match(approved) != nil || current.Gates.SecurityAudit {
+		t.Fatal("runtime projection changed identity or re-enabled retired audit gate")
 	}
 }
 
@@ -589,7 +589,7 @@ func TestNativeSharedPolicyBehavior(t *testing.T) {
 		{"prose", base, "Updated guidance.\n", true},
 		{"model", base + "codex:\n  model: example-model\n", "Existing guidance.\n", true},
 		{"command", strings.Replace(base, "make check-landing", "make other-check", 1), "Existing guidance.\n", false},
-		{"audit", strings.Replace(base, "enabled: false", "enabled: true", 1), "Existing guidance.\n", false},
+		{"audit", strings.Replace(base, "enabled: false", "enabled: true", 1), "Existing guidance.\n", true},
 		{"network", base + "worker:\n  extra_network_domains: [example.com]\n", "Existing guidance.\n", false},
 		{"local binding", base + "worker:\n  allow_local_binding: true\n", "Existing guidance.\n", false},
 		{"host hook", base + "hooks:\n  before_run: host-preparation\n", "Existing guidance.\n", true},

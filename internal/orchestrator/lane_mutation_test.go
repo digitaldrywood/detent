@@ -63,14 +63,13 @@ func openLaneMutationTestStore(
 type runtimeFixture struct {
 	autoPromoteWorkflowMetricsRecorder
 	validatorMemoFixture
-	*securityAuditMemoryStore
 	attempts runtimeFixtureAttempts
 	ledger   runtimeFixtureLedger
 	resume   store.AgentResumeState
 }
 
 func newRuntimeFixture() *runtimeFixture {
-	return &runtimeFixture{securityAuditMemoryStore: newSecurityAuditMemoryStore()}
+	return &runtimeFixture{}
 }
 
 type RuntimeFixtureForTest = runtimeFixture

@@ -27,7 +27,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runnersession"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -147,13 +146,6 @@ func (s *Landing) LandChangeRecord(c echo.Context) error {
 		return s.deps.NativeAPIError(c, hubapi.NativePublicInvalid("Release landing must retain the reviewed base and head"))
 	}
 	if err := s.verifyChangeLandingIncorporation(ctx, version, request); err != nil {
-		return s.deps.NativeAPIError(c, err)
-	}
-	auditHead := request.MergeSHA
-	if request.Receipt != nil && request.Receipt.Incorporation != nil {
-		auditHead = version.HeadSHA
-	}
-	if err := validateChangeLandingSecurityAudit(ctx, detail, scope, version, request, associated, auditHead); err != nil {
 		return s.deps.NativeAPIError(c, err)
 	}
 	quality, err := changeLandingQuality(issue, detail, version, now)
@@ -428,39 +420,6 @@ func (s *Landing) verifyChangeLandingIncorporation(ctx context.Context, version 
 	<-s.deps.SourceVerification
 	if err != nil {
 		return hubapi.NativePublicInvalid("landing incorporation objects do not prove the reviewed range")
-	}
-	return nil
-}
-
-func validateChangeLandingSecurityAudit(ctx context.Context, detail tracker.ChangeDetail, scope hubscope.NativeScope, version tracker.ChangeVersion, request tracker.LandChangeVersion, associated bool, auditHead string) error {
-	if !version.Policy.Gates.SecurityAudit || version.Policy.Gates.GitHubPullRequest || associated {
-		return nil
-	}
-	if request.Receipt == nil || request.Receipt.SecurityAudit == nil || request.Receipt.BaseSHA == "" || request.Receipt.MergeSHA != request.MergeSHA || request.Receipt.Incorporation != nil && request.Receipt.BaseSHA != version.BaseSHA {
-		return hubapi.NativePublicInvalid("landing requires security audit evidence for its exact base and head")
-	}
-	audit := *request.Receipt.SecurityAudit
-	securityaudit.NormalizeAttribution(&audit.Run)
-	evaluation := securityaudit.Evaluate(audit.Run, nil, securityaudit.Key{ProjectID: string(scope.Project), Repository: version.Repository, PRNumber: audit.Run.PRNumber, BaseSHA: request.Receipt.BaseSHA, HeadSHA: auditHead}, "", []string{"none"})
-	auditRaw, err := hubapi.MarshalNative(audit)
-	if err != nil {
-		return err
-	}
-	recorded := false
-	for _, review := range detail.Reviews {
-		if review.VersionID != version.ID || review.SecurityAudit == nil || !review.SecurityAudit.Landing || review.Decision != "approved" {
-			continue
-		}
-		reviewRaw, err := hubapi.MarshalNative(review.SecurityAudit)
-		if err != nil {
-			return err
-		}
-		if auditRaw == reviewRaw {
-			recorded = true
-		}
-	}
-	if !evaluation.Allowed || audit.Verdict != "pass" || !audit.Landing || !recorded {
-		return hubapi.NativePublicInvalid("landing security audit does not match recorded approval for the integrated change")
 	}
 	return nil
 }

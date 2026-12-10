@@ -819,11 +819,9 @@ func (s *Service) changeValidatorDeps() changeapi.ValidatorDeps {
 		RunnerSessionFence:                s.runnerSessionFence,
 		ReadRunnerSessionPayload:          s.readRunnerSessionPayload,
 		VerifyRunnerSessionFinalization:   s.verifyRunnerSessionFinalization,
-		HydrateWorkItemRecord:             s.HydrateWorkItemRecord,
-		PrepareValidatorAuditDispositions: s.prepareValidatorAuditDispositions,
-		NativeRejection:                   nativeRejection,
-		SecurityAuditRejection:            securityAuditRejection,
-		RunnerSessionFenceWithOwner:       s.reviewRunnerSessionFence,
+		HydrateWorkItemRecord:           s.HydrateWorkItemRecord,
+		NativeRejection:                 nativeRejection,
+		RunnerSessionFenceWithOwner:     s.reviewRunnerSessionFence,
 	}
 }
 

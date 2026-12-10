@@ -11,7 +11,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubclient/reviewevidence"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runner"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -66,23 +65,6 @@ func PrepareVersion(ctx context.Context, reader VersionReader, host VersionAutho
 				return runner.NativeValidation{}, nil
 			}
 
-		} else if stage == "security_audit" {
-			if !version.Policy.Gates.SecurityAudit || detail.Summary.SecurityAudit == "passed" && detail.Summary.Status != "stale_policy" {
-				return runner.NativeValidation{}, nil
-			}
-			for _, review := range detail.Reviews {
-				if review.VersionID == version.ID && review.SecurityAudit != nil && (review.Decision == "changes_requested" || review.SecurityAudit.Verdict == "wait") {
-					state.Change.SecurityAudit = review.SecurityAudit
-					state.Change.Reviewed = false
-					host.ApplyAuditHumanAction(review.SecurityAudit)
-					return runner.NativeValidation{}, nil
-				}
-			}
-			for _, review := range detail.Reviews {
-				if review.VersionID == version.ID && review.SecurityAudit != nil && !review.SecurityAudit.Landing && review.Decision == "approved" && review.SecurityAudit.Run.BaseSHA == version.BaseSHA && review.SecurityAudit.Run.HeadSHA == version.HeadSHA && review.SecurityAudit.Run.ReviewerVersion == securityaudit.ReviewerVersion && review.SecurityAudit.Run.ReviewerDigest == securityaudit.ReviewerDigest() {
-					return runner.NativeValidation{}, nil
-				}
-			}
 		} else if !version.Policy.Gates.Validator || detail.Summary.Status == "reviewed" {
 			return runner.NativeValidation{}, nil
 		}

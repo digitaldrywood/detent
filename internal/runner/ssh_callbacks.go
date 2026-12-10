@@ -196,11 +196,6 @@ func NewSSHCallbackHandler(request RunRequest, sessions SessionStore, checker Bu
 					return NativeValidation{}, nil
 				}
 				return invokeSSHMethod(ctx, request.Execution, name, arguments)
-			case "SecurityAuditVersion":
-				if _, ok := request.Execution.(NativeSecurityAuditExecution); !ok {
-					return NativeValidation{}, nil
-				}
-				return invokeSSHMethod(ctx, request.Execution, name, arguments)
 			case "ReviewVersion":
 				if _, ok := request.Execution.(NativeReviewExecution); !ok {
 					return NativeValidation{}, nil

@@ -13,7 +13,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/runner/workergithub"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -37,7 +36,7 @@ func TestPreflightCleanupFailurePrecedence(t *testing.T) {
 			t.Fatalf("external fallback scratch retained: %v", err)
 		}
 	})
-	for _, role := range []string{RoleCode, RoleValidator, RoleSecurityAudit} {
+	for _, role := range []string{RoleCode, RoleValidator} {
 		for _, failCleanup := range []bool{false, true} {
 			name := role + "/selection_only"
 			if failCleanup {
@@ -79,15 +78,6 @@ func TestPreflightCleanupFailurePrecedence(t *testing.T) {
 					_, err = runner.Run(workspace.WithProcessSource(t.Context(), emptyProcessSource), RunRequest{Issue: issue})
 				case RoleValidator:
 					_, err = runner.Validate(workspace.WithProcessSource(t.Context(), emptyProcessSource), testValidatorRequest(issue))
-				case RoleSecurityAudit:
-					_, err = runner.Audit(workspace.WithProcessSource(t.Context(), emptyProcessSource), SecurityAuditRequest{
-						Issue: issue,
-						Snapshot: securityaudit.Snapshot{
-							Repository: "digitaldrywood/detent", PRNumber: 2564,
-							BaseSHA: "base", HeadSHA: "head",
-							Diff: "diff --git a/file b/file\n+change\n",
-						},
-					})
 				}
 				if err == nil || !backend.catalogCalled {
 					t.Fatalf("error = %v, catalog called = %v", err, backend.catalogCalled)

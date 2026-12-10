@@ -31,7 +31,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runner"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -1141,20 +1140,6 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 				publicationOwner.SetDiffSource(test.Source)
 			}
 			finishErr := finish(guarded, test.Outcome)
-			if test.IntegrateAudit && finishErr == nil {
-				owner := execution.(*OwnedExecution)
-				change := owner.NativeChange()
-				now := time.Now().UTC()
-				sessionID := h.CompletedSession(t, guarded, execution, "security_audit")
-				audit := tracker.SecurityAuditReview{VersionID: change.VersionID, SessionID: sessionID, DiffDigest: policy.Digest([]byte("diff")), Verdict: "pass", Run: securityaudit.Run{ID: sessionID, InvocationID: "integration-audit", ProjectID: string(h.Project), IssueID: string(item), Repository: NativeChangeRepository, BaseSHA: change.BaseSHA, HeadSHA: change.HeadSHA, ReviewerVersion: securityaudit.ReviewerVersion, ReviewerDigest: securityaudit.ReviewerDigest(), WorkerPID: 1, WorkerPGID: 1, WorkerStartedAt: now, StartedAt: now, CompletedAt: now, ExitStatus: securityaudit.ExitStatusSuccess, OutputBytes: 1, OutputDigest: securityaudit.OutputDigest("result"), Verdict: "pass", Summary: "No findings"}}
-				audit.DiffDigest = retainedCapture.Source.DiffSHA256
-				if err := owner.RecordSecurityAudit(guarded, audit); err != nil {
-					t.Fatal(err)
-				}
-				if !owner.NativeChange().Reviewed {
-					t.Fatal("source audit did not approve the initial version")
-				}
-			}
 			if test.StaleFinalDiff {
 				owner := execution.(*OwnedExecution)
 				var stored tracker.AttemptDiff

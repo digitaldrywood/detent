@@ -372,7 +372,7 @@ func TestAttemptAllowanceLiveHead(t *testing.T) {
 		unavailable                                     string
 		receipt                                         string
 		wantErr                                         bool
-		merged, validator, audit, auditRunning, pending bool
+		merged, validator, pending bool
 	}{
 		{name: "merge discovered during hydration", merged: true, ci: "green", mergeable: "clean", want: "Done"},
 		{name: "fresh corrected merged receipt", receipt: "valid", ci: "green", mergeable: "clean", want: "Done"},
@@ -381,15 +381,11 @@ func TestAttemptAllowanceLiveHead(t *testing.T) {
 		{name: "missing merged reference remains held", receipt: "missing reference", ci: "green", mergeable: "clean", want: "Rework"},
 		{name: "current human action remains held", receipt: "human action", ci: "green", mergeable: "clean", want: "Rework"},
 		{name: "validator pending", validator: true, pending: true, ci: "green", mergeable: "clean"},
-		{name: "audit missing starts before merging", audit: true, pending: true, ci: "green", mergeable: "clean"},
-		{name: "audit missing for non-merging destination", audit: true, pending: true, ci: "green", mergeable: "clean", passState: "Done"},
-		{name: "audit running", audit: true, auditRunning: true, pending: true, ci: "green", mergeable: "clean"},
 		{name: "green replacement head promotes", newHead: true, ci: "green", mergeable: "clean", want: "Merging"},
 		{name: "disabled promotion parks", disabled: true, ci: "green", mergeable: "clean", want: "Rework"},
 		{name: "observed lane is preserved", preserve: true, ci: "green", mergeable: "clean", want: ""},
 		{name: "green head promotes", ci: "green", mergeable: "clean", want: "Merging"},
 		{name: "pending CI waits", ci: "pending", mergeable: "blocked", pending: true},
-		{name: "pending CI and missing audit wait", ci: "pending", mergeable: "blocked", audit: true, pending: true},
 		{name: "missing required check parks despite running CI", ci: "pending", mergeable: "blocked", requiredChecks: []connector.PullRequestCheck{{Name: "Required", Status: "missing", Conclusion: "missing"}}, want: "Rework"},
 		{name: "queued required check waits", ci: "pending", mergeable: "blocked", requiredChecks: []connector.PullRequestCheck{{Name: "Required", Status: "queued"}}, pending: true},
 		{name: "failing head parks", ci: "failure", mergeable: "blocked", want: "Rework"},
@@ -437,16 +433,8 @@ func TestAttemptAllowanceLiveHead(t *testing.T) {
 				cfg.AutoPromote.PassState = tt.passState
 			}
 			cfg.AutoPromote.Gate.Validator.Enabled = tt.validator
-			cfg.AutoPromote.Gate.SecurityAudit.Enabled = tt.audit
-			audits := &securityAuditMemoryStore{}
 			orch := newAttemptTriageLogicOrchestrator(cfg, tracker, now)
 			orch.validatorMemo = &validatorMemoFixture{}
-			orch.securityAuditStore = audits
-			orch.securityAuditRuns = make(map[string]struct{})
-			if tt.auditRunning {
-				orch.securityAuditRuns[orch.securityAuditIdentity(live).cacheKey] = struct{}{}
-			}
-			t.Cleanup(orch.securityAuditWG.Wait)
 			state := newState(cfg)
 			attempt := store.WorkAttempt{ID: 4, WorkerType: runpkg.RunModeTriage, WorkerMetadataJSON: marshalWorkAttemptJSON(map[string]any{"attempt_allowance_triage": fallbackAttemptTriageNote(issue, "Smoke failed earlier"), "attempt_allowance_preserve_lane": tt.preserve})}
 			err := orch.publishAttemptTriage(t.Context(), &state, issue, attempt, now)
@@ -460,12 +448,6 @@ func TestAttemptAllowanceLiveHead(t *testing.T) {
 				return
 			}
 			if tt.pending {
-				if tt.audit && !tt.auditRunning && tt.ci != "pending" {
-					orch.securityAuditWG.Wait()
-					if _, err := audits.LatestSecurityAuditRun(t.Context(), orch.securityAuditIdentity(live).key); err != nil {
-						t.Fatalf("missing audit was not started: %v", err)
-					}
-				}
 				if tt.validator {
 					if _, _, ready := orch.validatorStageResult(t.Context(), live); !ready {
 						t.Fatal("missing validator was not started")

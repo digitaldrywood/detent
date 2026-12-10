@@ -1004,37 +1004,6 @@ func (o *Orchestrator) completeProgrammaticMergeWorkerResult(
 		}
 		return false
 	}
-	audit := o.securityAuditEvaluation(ctx, issue)
-	if auditDecision, pending := gate.EvaluateSecurityAudit(o.cfg.AutoPromote.Gate.SecurityAudit, audit); pending {
-		if auditDecision.Reason == gate.ReasonSecurityAuditMissing {
-			o.startSecurityAuditStage(ctx, issue, event.CompletedAt)
-			audit = o.securityAuditEvaluation(ctx, issue)
-			auditDecision, _ = gate.EvaluateSecurityAudit(o.cfg.AutoPromote.Gate.SecurityAudit, audit)
-		}
-		// An audit can finish between launch and this read. A passing result
-		// proceeds directly; findings use the existing publication and Rework path.
-		if auditDecision.Reason == gate.ReasonSecurityAuditFindings {
-			if err := o.publishSecurityAuditFindings(ctx, issue, audit); err != nil {
-				running.Issue = issue
-				o.failProgrammaticMergeWorkerResult(ctx, state, event, running, "merge_worker_rework_failed", err)
-				return true
-			}
-			o.reworkMergeWorkerResult(ctx, state, event, running, issue, string(auditDecision.Reason), nil, securityAuditFindingsComment(issue, audit, ""))
-			return true
-		}
-		if auditDecision.Action != "" {
-			o.waitForMergeWorkerRetry(ctx, state, event, running, issue,
-				string(auditDecision.Reason), "merge_worker_gate_wait", "Waiting for security audit routing: ")
-			return true
-		}
-	}
-	if len(audit.AllFindings) > 0 {
-		if err := o.publishSecurityAuditFindings(ctx, issue, audit); err != nil {
-			running.Issue = issue
-			o.failProgrammaticMergeWorkerResult(ctx, state, event, running, "merge_worker_rework_failed", err)
-			return true
-		}
-	}
 	if gateRequiresPullRequest(o.cfg.AutoPromote.Gate) {
 		var hydrated bool
 		issue, hydrated = o.hydrateAutoPromoteReviewThreads(ctx, issue)

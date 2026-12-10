@@ -114,28 +114,10 @@ func (o *Orchestrator) autoPromoteHumanReviewIssues(
 		}
 
 		merging := mergeWorkerIssue(issue)
-		var securityAudit securityaudit.Evaluation
 		if merging {
-			// The tick already hydrated this PR. Merging consumes only its
-			// exact-head/base audit here; merge preparation owns fresh checks,
-			// reviews, threads, and the final live eligibility verification.
-			if issue.PullRequest == nil || pullRequestHydrationBlocksProgress(issue.PullRequest) {
-				continue
-			}
-			securityAudit = o.securityAuditEvaluation(ctx, issue)
-			if verdict, pending := gate.EvaluateSecurityAudit(cfg.Gate.SecurityAudit, securityAudit); pending && verdict.Action == gate.ActionRework {
-				// A lane-changing verdict still needs a live identity check. Reuse
-				// the existing refresh only for that side effect, never for a
-				// passing or running audit whose lane stays unchanged.
-				issue, securityAudit = o.liveSecurityAuditEvaluation(ctx, issue)
-				if !mergeWorkerIssue(issue) || issue.PullRequest == nil || pullRequestHydrationBlocksProgress(issue.PullRequest) {
-					continue
-				}
-			}
-		} else {
-			issue, securityAudit = o.liveSecurityAuditEvaluation(ctx, issue)
+			continue
 		}
-		if !merging && gateRequiresPullRequest(cfg.Gate) {
+		if gateRequiresPullRequest(cfg.Gate) {
 			var hydrated bool
 			issue, hydrated = o.hydrateAutoPromoteReviewThreads(ctx, issue)
 			if !hydrated {
@@ -160,33 +142,9 @@ func (o *Orchestrator) autoPromoteHumanReviewIssues(
 		summary.CompletedFinalState = autoPromoteCompletedFinalState(state, issueID)
 		summary.OperationalCompletionAccepted = autoPromoteOperationalCompletionAccepted(state, issue)
 		summary.AutomatedReviewWaitExpired = autoPromoteReviewWaitExpired(state, issueID, cfg, now)
-		summary.SecurityAudit = securityAudit
-		var decision AutoPromoteDecision
-		if merging {
-			// Merging consumes only the audit verdict here; its other gates remain
-			// owned by merge preparation. Passing audits leave the lane unchanged.
-			auditDecision, pending := gate.EvaluateSecurityAudit(cfg.Gate.SecurityAudit, securityAudit)
-			if !pending {
-				continue
-			}
-			decision = autoPromoteDecision(autoPromoteActionFromGate(auditDecision.Action), autoPromoteReasonFromGate(auditDecision.Reason))
-			decision.Findings = autoPromoteFindingsFromGate(auditDecision.Findings)
-		} else {
-			decision = EvaluateAutoPromote(issue, summary, cfg, now)
-			if repairOnly && (decision.Action != AutoPromoteActionRework ||
-				(decision.Reason != AutoPromoteReasonUnresolvedReviewThreads && decision.Reason != AutoPromoteReasonCINotGreen)) {
-				continue
-			}
-		}
-		if decision.Reason == AutoPromoteReasonSecurityAuditMissing {
-			o.startSecurityAuditStage(ctx, issue, now)
-			if auditDecision, pending := gate.EvaluateSecurityAudit(cfg.Gate.SecurityAudit, o.securityAuditEvaluation(ctx, issue)); pending {
-				decision = autoPromoteDecision(autoPromoteActionFromGate(auditDecision.Action), autoPromoteReasonFromGate(auditDecision.Reason))
-			} else {
-				decision = autoPromoteDecision(AutoPromoteActionPromote, AutoPromoteReasonReady)
-			}
-			recordAutoPromoteSnapshotDecision(state, issueID, decision)
-			o.logAutoPromoteDecision(issue, decision, "")
+		decision := EvaluateAutoPromote(issue, summary, cfg, now)
+		if repairOnly && (decision.Action != AutoPromoteActionRework ||
+			(decision.Reason != AutoPromoteReasonUnresolvedReviewThreads && decision.Reason != AutoPromoteReasonCINotGreen)) {
 			continue
 		}
 		var validatorReady bool
@@ -470,7 +428,7 @@ func (o *Orchestrator) restoreDurableGateWaitCompletionState(
 		if completedOK {
 			if completed.GateWaitReason == completedReworkGateWaitReason &&
 				(!reworkCurrent || !completedReworkGateWaitEvidenceCurrent(completed, issue) ||
-					!reworkGateWaitWorkpadComplete(issue) || !reworkGateWaitAuditReady(autoCfg.Gate, o.securityAuditEvaluation(ctx, issue))) {
+					!reworkGateWaitWorkpadComplete(issue)) {
 				delete(state.Completed, issueID)
 			}
 			continue
@@ -582,8 +540,7 @@ func (o *Orchestrator) latestSuccessfulGateWaitAttemptFromHistory(
 	attempts []store.WorkAttempt,
 ) (store.WorkAttempt, bool) {
 	if normalizeState(issue.State) == normalizeState(normalizeAutoPromoteConfig(o.cfg.AutoPromote).ReworkState) &&
-		(!reworkGateWaitPullRequestReady(issue) || !reworkGateWaitWorkpadComplete(issue) ||
-			!reworkGateWaitAuditReady(o.cfg.AutoPromote.Gate, o.securityAuditEvaluation(ctx, issue))) {
+		(!reworkGateWaitPullRequestReady(issue) || !reworkGateWaitWorkpadComplete(issue)) {
 		return store.WorkAttempt{}, false
 	}
 	for _, attempt := range attempts {
@@ -3083,12 +3040,6 @@ func (o *Orchestrator) applyAutoPromoteDecisionWithTarget(
 		return "", false
 	}
 
-	if decision.Reason == AutoPromoteReasonSecurityAuditFindings || len(summary.SecurityAudit.AllFindings) > 0 {
-		if err := o.publishSecurityAuditFindings(ctx, issue, summary.SecurityAudit); err != nil {
-			o.logSecurityAuditFailure(issue, "publication_failed", err)
-			return "", false
-		}
-	}
 	issueID := strings.TrimSpace(issue.ID)
 	transitionReason := string(decision.Reason)
 	body := autoPromoteComment(summary, decision, displayStateName(issue.State), targetState)

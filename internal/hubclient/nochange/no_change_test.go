@@ -72,7 +72,7 @@ func runNoChangeCompletion(t *testing.T, factories scenariotest.Constructors) {
 			for _, read := range []struct {
 				name string
 				read func(context.Context) (runner.NativeValidation, error)
-			}{{"review", e.ReviewVersion}, {"validator", e.ValidatorVersion}, {"security_audit", e.SecurityAuditVersion}} {
+			}{{"review", e.ReviewVersion}, {"validator", e.ValidatorVersion}} {
 				input, err := read.read(t.Context())
 				if err != nil || input.Version == nil || input.Version.BaseSHA != base || input.Version.HeadSHA != base || input.Diff == nil || len(input.Diff.Files) != 0 {
 					t.Fatalf("%s did not receive current-base evidence: %+v, %v", read.name, input, err)

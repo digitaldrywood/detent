@@ -24,7 +24,7 @@ func Target(ctx context.Context, client Reader, item tracker.NativeWorkItemID, d
 	for _, version := range detail.Versions {
 		if version.ID == detail.Change.CurrentVersion {
 			target.HeadSHA, target.Number = version.HeadSHA, version.Number
-			target.BaseSHA, target.SecurityAudit = version.BaseSHA, version.Policy.Gates.SecurityAudit
+			target.BaseSHA = version.BaseSHA
 			target.Repository, target.GitHubPullRequest = version.Repository, version.Policy.Gates.GitHubPullRequest
 			target.External = version.External
 			target.Validation = version.Validation

@@ -33,7 +33,7 @@ Read `AGENTS.md` and the governing sections of `docs/invariants.md` before chang
 - If you cannot finish, explain the blocker plainly in your final message. Unfinished acceptance stays on this issue; never delegate it to a follow-up issue.
 - End with a short summary: what changed, how you validated it, and what a reviewer should check. Record pending host publication without claiming it succeeded.
 
-For a verified outcome requiring no source change, report `status: no_change_needed` in the final `detent-status` block, with `fields.completion_verified_sha` identifying the full inspected SHA and `fields.completion_evidence` recording commands, results and attachment references. Detent runs the required review, validation and security audit on the current base; stale evidence must be re-verified. Accepted evidence is the closure reason without a Change, commit or landing. Rejections return to implementation with the findings. Empty Changes require the same accepted evidence.
+For a verified outcome requiring no source change, report `status: no_change_needed` in the final `detent-status` block, with `fields.completion_verified_sha` identifying the full inspected SHA and `fields.completion_evidence` recording commands, results and attachment references. Detent runs the required review and validation on the current base; stale evidence must be re-verified. Accepted evidence is the closure reason without a Change, commit or landing. Rejections return to implementation with the findings. Empty Changes require the same accepted evidence.
 
 ## Isolation Contract
 
@@ -83,7 +83,7 @@ Land the exact reviewed candidate through the project’s configured delivery pa
 
 ## Review
 
-Every change gets independent review and a per-change security audit bound to its exact base and head before landing; P1/P2 findings send it to Rework. A project turns the audit off with `gate.security_audit.enabled: false`. There is no human review step.
+Every change gets independent review bound to its exact base and head before landing; P1/P2 findings send it to Rework. Security reviews are driven by project workflow instructions (`WORKFLOW.md` / in-session review), not a hard-coded Go `security_audit` gate. There is no human review step.
 
 - A failure and a pass on the same head and tree are a flaky test, a High defect under INV-19. Report it as a finding starting "INV-19 High flaky test" with both receipt IDs and the failing test. When the flaky test exercises source this change adds or modifies it is p1 and blocks; otherwise it is a pre-existing defect reported at p2 without blocking an otherwise passing candidate.
 - Do not demand documentation-text tests or a visual attachment for a documentary criterion.
@@ -98,7 +98,7 @@ A changed head or base, a rebase, different error text, attempt counts, new rece
 
 For finalization gate failures, read the failing package and test. A demonstrated defect in base code independent of the change, or broken Detent gate or validator tooling, uses system_defect with a stable key and reproduction evidence identifying the base and source. Repetition alone does not prove a base defect. Keep instance failures attributed to the instance.
 
-Contradictory or unverifiable acceptance criteria use the existing Issue Contract correction path: reroute to implement with the corrected pre-merge criterion and its evidence, without granting extra tracker writes. A genuine unresolved human decision uses the existing typed human_action path through implementation. The merge step runs the existing landing pipeline, including review, validation and security audit. Never bypass gates or propose attempt limits, parks, brakes or spending caps.
+Contradictory or unverifiable acceptance criteria use the existing Issue Contract correction path: reroute to implement with the corrected pre-merge criterion and its evidence, without granting extra tracker writes. A genuine unresolved human decision uses the existing typed human_action path through implementation. The merge step runs the existing landing pipeline, including review and validation. Never bypass gates or propose attempt limits, parks, brakes or spending caps.
 
 ## Evidence Policy
 
@@ -168,7 +168,7 @@ Agents may author and correct the required sections for a bounded defect repair 
 
 An issue that adds a new screen, panel or flow, or reshapes an existing layout, carries an approved design attached before admission and stays in Backlog until a human attaches one, unless a human asked for it to be filed. Small fixes, copy changes and in-place adjustments need none. When a design is attached, Acceptance criteria include: "Browser screenshots of every designed screen and state, at the designed viewports and themes, match the attached design in layout, content, components and states." The implementer attaches those screenshots with attach_evidence; the validator opens the design and each screenshot and names every visible difference, and an unexplained difference leaves the criterion not verified.
 
-A genuine unresolved product decision, missing authorization or physical action uses Blocked with a `human_action` naming the concrete dependency; missing author confirmation is not one. INV-15 still requires human-authored scope for visible UI additions. Once the pre-merge criteria, review, security audit, validation and landing pass, the change lands and the issue completes. Do not add human sign-off, live acceptance or post-deployment verification to completion.
+A genuine unresolved product decision, missing authorization or physical action uses Blocked with a `human_action` naming the concrete dependency; missing author confirmation is not one. INV-15 still requires human-authored scope for visible UI additions. Once the pre-merge criteria, review, validation and landing pass, the change lands and the issue completes. Do not add human sign-off, live acceptance or post-deployment verification to completion.
 
 ## Scheduled CI repair contract
 

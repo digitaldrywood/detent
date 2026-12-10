@@ -152,20 +152,10 @@ func TestNativeImplementationReviewSSHCallbacksRemainSeparate(t *testing.T) {
 	if err := transport.RecordValidator(t.Context(), validator); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := transport.SecurityAuditVersion(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	audit := tracker.SecurityAuditReview{SessionID: 125, Verdict: "pass"}
-	if err := transport.RecordSecurityAudit(t.Context(), audit); err != nil {
-		t.Fatal(err)
-	}
-	if execution.auditResult.SessionID != 125 {
-		t.Fatal("SSH lost security audit result")
-	}
 	if !reflect.DeepEqual(execution.reviewResult, review) || !reflect.DeepEqual(execution.validatorResult, validator) {
 		t.Fatalf("SSH confused source and acceptance records: source=%+v acceptance=%+v", execution.reviewResult, execution.validatorResult)
 	}
-	if want := []string{"prepare review", "review version", "record review", "validator version", "record validator", "audit version", "record audit"}; !reflect.DeepEqual(events, want) {
+	if want := []string{"prepare review", "review version", "record review", "validator version", "record validator"}; !reflect.DeepEqual(events, want) {
 		t.Fatalf("SSH lost separate review callbacks: got %v, want %v", events, want)
 	}
 	execution.recordError = ErrExecutionAuthorityUnavailable

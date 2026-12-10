@@ -9,9 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
-	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
@@ -19,9 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/devruntime"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
-	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/project"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehubscheduling"
 )
@@ -277,26 +273,4 @@ func (c devRuntimeConnector) PullRequestValidationDiff(ctx context.Context, issu
 
 type devRuntimeRunner struct {
 	orchestrator.FakeRunner
-}
-
-func (devRuntimeRunner) Audit(ctx context.Context, request orchestrator.SecurityAuditRequest) (orchestrator.SecurityAuditExecution, error) {
-	if err := ctx.Err(); err != nil {
-		return orchestrator.SecurityAuditExecution{}, err
-	}
-	snapshot := request.Snapshot
-	if snapshot.IssueID != "mock-issue-autopromote" || snapshot.Repository != "example-org/example-project" || snapshot.PRNumber != 9001 || snapshot.BaseSHA != "isolated-mock-base" || snapshot.HeadSHA != "isolated-mock-head" || snapshot.Diff != devRuntimeAuditPatch || snapshot.DiffTruncated {
-		return orchestrator.SecurityAuditExecution{}, errors.New("isolated mock audit source does not match the fixture")
-	}
-	output := `{"verdict":"pass","summary":"Simulated isolated-runtime audit of the synthetic example fixture; no provider or worker process ran.","findings":[]}`
-	result, err := securityaudit.ParseOutput(output)
-	if err != nil {
-		return orchestrator.SecurityAuditExecution{}, err
-	}
-	startedAt := time.Now().UTC()
-	return orchestrator.SecurityAuditExecution{
-		InvocationID: "isolated-mock-" + uuid.NewString(), AuthenticationMode: "isolated_mock",
-		WorkerProcess:    procgroup.Identity{PID: 4200, GroupID: 4200, StartedAt: startedAt},
-		ProviderThreadID: "isolated-mock-thread", ProviderSessionID: "isolated-mock-session",
-		Output: output, Result: result, StartedAt: startedAt, CompletedAt: startedAt,
-	}, nil
 }

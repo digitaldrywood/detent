@@ -60,9 +60,9 @@ func TestSummarizeVersionReview(t *testing.T) {
 		checks string
 		status string
 	}{
-		{"unchanged source audit cannot be cleared by pass", audits("v1", false, true), "approved", "success", "needs_evidence"},
-		{"unchanged landing audit cannot be cleared by pass", audits("v1", true, true), "approved", "success", "needs_evidence"},
-		{"new source version can pass after blocking audit", audits("old", false, true), "approved", "success", "reviewed"},
+		{"historical source audit does not block reviewed status", audits("v1", false, true), "approved", "success", "reviewed"},
+		{"historical landing audit does not block reviewed status", audits("v1", true, true), "approved", "success", "reviewed"},
+		{"new source version can pass after historical audit", audits("old", false, true), "approved", "success", "reviewed"},
 		{"reviewed", func(_ *tracker.ChangeDetail, _ *time.Time) {}, "approved", "success", "reviewed"},
 		{"required source acceptance only", stages(gate.AutomatedReviewRequired, true, acceptancePass), "approved", "success", "needs_evidence"},
 		{"required source reversed retained acceptance", stages(gate.AutomatedReviewRequired, true, acceptancePass, sourcePass), "approved", "success", "needs_evidence"},
@@ -187,7 +187,7 @@ func TestSummarizePolicyAndExternalAuthority(t *testing.T) {
 		{name: "validator added", stale: true, edit: func(v *tracker.ChangeVersion, _ *policy.Descriptor, _ *tracker.ChangeReviewPolicy) {
 			v.Policy.Gates.Validator = false
 		}},
-		{name: "security audit added", stale: true, edit: func(v *tracker.ChangeVersion, _ *policy.Descriptor, _ *tracker.ChangeReviewPolicy) {
+		{name: "security audit added ignored", stale: false, edit: func(v *tracker.ChangeVersion, _ *policy.Descriptor, _ *tracker.ChangeReviewPolicy) {
 			v.Policy.Gates.SecurityAudit = false
 		}},
 		{name: "required source review added", stale: true, edit: func(v *tracker.ChangeVersion, _ *policy.Descriptor, _ *tracker.ChangeReviewPolicy) {
@@ -596,9 +596,9 @@ func TestReviewState(t *testing.T) {
 		{name: "acceptance findings need implementation", edit: func(d *tracker.ChangeDetail) {
 			d.Reviews = append(d.Reviews, tracker.ChangeReview{VersionID: "v1", Decision: "changes_requested", Validator: &gate.ValidatorResult{Verdict: "rework"}})
 		}, want: connector.ChangeReview{Current: true, ChangesRequested: true}},
-		{name: "security findings survive later pass on unchanged source", edit: func(d *tracker.ChangeDetail) {
+		{name: "historical security audit review does not block current version", edit: func(d *tracker.ChangeDetail) {
 			d.Reviews = append(d.Reviews, tracker.ChangeReview{VersionID: "v1", Decision: "changes_requested", SecurityAudit: &tracker.SecurityAuditReview{Verdict: "rework"}}, tracker.ChangeReview{VersionID: "v1", Decision: "approved", SecurityAudit: &tracker.SecurityAuditReview{Verdict: "pass"}})
-		}, want: connector.ChangeReview{Current: true, ChangesRequested: true}},
+		}, want: connector.ChangeReview{Current: true, Reviewed: true}},
 		{name: "findings on older version do not restart implementation", edit: func(d *tracker.ChangeDetail) {
 			d.Reviews = append(d.Reviews, tracker.ChangeReview{VersionID: "old", Decision: "changes_requested", ImplementationReview: &gate.ValidatorResult{Verdict: "rework"}})
 		}, want: connector.ChangeReview{Current: true, Reviewed: true}},

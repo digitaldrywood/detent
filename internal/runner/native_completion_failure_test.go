@@ -17,7 +17,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
@@ -476,63 +475,6 @@ budget:
 		})
 		t.Run(mode+"/filesystem", func(t *testing.T) {
 			checkPricingReload(t, workspace.KindFilesystem, mode, cleanSource, budget.DefaultPricingTable())
-		})
-	}
-
-	for _, host := range []struct {
-		name, source string
-		filesystem   bool
-		startup      budget.PricingTable
-	}{
-		{"clean", cleanSource, false, budget.DefaultPricingTable()},
-		{"conflicting", conflictingSource, false, budget.PricingTable{"gpt-5-codex": {USDPerInputToken: 0.9}}},
-		{"filesystem", cleanSource, true, budget.DefaultPricingTable()},
-	} {
-		t.Run("audit/"+host.name, func(t *testing.T) {
-			wf, err := config.ApplyExecutionConfiguration(config.Workflow{Config: config.Default()}, descriptor, execution)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wf.Config.Agents.Routes = []config.AgentRoute{{Name: "audit", Role: RoleSecurityAudit, Backend: config.DefaultAgentBackendID, Model: "gpt-5-codex", Default: true}}
-			backend := &fakeCodexClient{
-				updates: []AgentUpdate{
-					{Type: AgentUpdateTokenUsage, Tokens: AgentTokenUsage{InputTokens: 321, CachedInputTokens: 300, OutputTokens: 45, TotalTokens: 366}},
-					{Type: AgentUpdateMessageDelta, Delta: `{"verdict":"pass","summary":"No findings","findings":[]}`},
-				},
-				result: AgentTurnResult{ThreadID: "audit-thread", SessionID: "audit-session", TurnID: "audit-turn"},
-			}
-			var wsBackend workspace.Backend = &fakeWorkspaceBackend{}
-			workspacePath := host.source
-			if host.filesystem {
-				wsBackend, err = workspace.NewBackend(workspace.KindFilesystem, workspace.LocalGitOptions{
-					Root:       filepath.Join(t.TempDir(), "workspaces"),
-					SourceRoot: host.source,
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				workspacePath = t.TempDir()
-			}
-			r, err := NewRunner(Dependencies{
-				ProcessSource: emptyProcessSource, ProjectID: "example-project", Workflow: wf,
-				Workspace: wsBackend, AgentBackend: backend, Pricing: host.startup,
-				Store: &fakeSessionStore{sessionID: 1}, SecurityAuditRoot: t.TempDir(),
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			hub := &recordingUsageExecution{}
-			_, err = r.Audit(t.Context(), SecurityAuditRequest{
-				Issue: issue, WorkspacePath: workspacePath, usageExecution: hub,
-				Snapshot: securityaudit.Snapshot{ProjectID: "example-project", IssueID: issue.ID,
-					Repository: "example-org/example-project", BaseSHA: "base", HeadSHA: pinnedRev, Diff: "+example change"},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(hub.entries) != 1 || math.Abs(hub.entries[0].CostEstimate-1.002) > 0.00000001 {
-				t.Fatalf("Hub audit usage = %+v, want one approved estimate of 1.002", hub.entries)
-			}
 		})
 	}
 

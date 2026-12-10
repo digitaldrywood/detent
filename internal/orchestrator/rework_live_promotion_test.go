@@ -9,7 +9,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/forgeavailability"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
-	"github.com/digitaldrywood/detent/internal/workpad"
 )
 
 func TestReworkLivePullRequestPromotion(t *testing.T) {
@@ -139,97 +138,32 @@ func (c *liveReworkConnector) HydratePullRequest(context.Context, connector.Issu
 	return issue, nil
 }
 
-func TestReworkLiveSecurityAudit(t *testing.T) {
+func TestReworkLiveSecurityAuditRetired(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
 		name      string
 		passState string
 		audit     securityaudit.Evaluation
-		want      AutoPromoteAction
 	}{
-		{name: "non-merging destination requires audit", passState: "Done", audit: securityaudit.Evaluation{Reason: securityaudit.ReasonMissing}, want: AutoPromoteActionAwaitReview},
-		{name: "not run", audit: securityaudit.Evaluation{Reason: securityaudit.ReasonMissing}, want: AutoPromoteActionAwaitReview},
-		{name: "pass", audit: securityaudit.Evaluation{Allowed: true, Reason: securityaudit.ReasonReady}, want: AutoPromoteActionPromote},
-		{name: "running", audit: securityaudit.Evaluation{Running: true}, want: AutoPromoteActionAwaitReview},
-		{name: "failed", audit: securityaudit.Evaluation{Reason: securityaudit.ReasonFailed}, want: AutoPromoteActionAwaitReview},
-		{name: "findings", audit: securityaudit.Evaluation{Reason: securityaudit.ReasonUnresolvedFindings}, want: AutoPromoteActionRework},
+		{name: "non-merging destination promotes", passState: "Done", audit: securityaudit.Evaluation{Reason: securityaudit.ReasonMissing}},
+		{name: "not run promotes", audit: securityaudit.Evaluation{Reason: securityaudit.ReasonMissing}},
+		{name: "pass promotes", audit: securityaudit.Evaluation{Allowed: true, Reason: securityaudit.ReasonReady}},
+		{name: "running promotes", audit: securityaudit.Evaluation{Running: true}},
+		{name: "failed promotes", audit: securityaudit.Evaluation{Reason: securityaudit.ReasonFailed}},
+		{name: "findings promote", audit: securityaudit.Evaluation{Reason: securityaudit.ReasonUnresolvedFindings}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			issue := autoPromoteTickIssue("audit-rework", nil, &connector.PullRequest{Number: 42, URL: "https://github.com/digitaldrywood/detent/pull/42", State: "OPEN", HeadSHA: "head", MergeableState: "clean", CIStatus: "success"})
+			issue := autoPromoteTickIssue("audit-rework", nil, &connector.PullRequest{Number: 42, URL: "https://github.com/example-org/example-project/pull/42", State: "OPEN", HeadSHA: "head", MergeableState: "clean", CIStatus: "success"})
 			issue.State = "Rework"
 			summary := AutoPromoteSummaryFromIssue(issue)
 			summary.SecurityAudit = tt.audit
 			cfg := AutoPromoteConfig{Enabled: true, PassState: tt.passState, Gate: gate.Config{Kind: gate.KindCommand, RequireAutomatedReview: new(false), SecurityAudit: gate.SecurityAuditConfig{Enabled: true}}}
 			got := EvaluateAutoPromote(issue, summary, cfg, time.Now())
-			if got.Action != tt.want {
-				t.Fatalf("decision = %#v, want %s", got, tt.want)
+			if got.Action != AutoPromoteActionPromote {
+				t.Fatalf("decision = %#v, want %s", got, AutoPromoteActionPromote)
 			}
 		})
 	}
-}
-
-func TestCompletedReworkStartsCurrentHeadAuditBeforePromotion(t *testing.T) {
-	t.Parallel()
-	o, tracker, issue := mergingSecurityAuditFixture()
-	o.cfg.AutoPromote.Gate.RequireAutomatedReview = new(false)
-	o.cfg.AutoPromote.Gate.AutomatedReview = gate.AutomatedReviewOff
-	issue.State = "Rework"
-	issue.AssignedToWorker = true
-	issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusComplete}
-	tracker.stateIssues = []connector.Issue{issue}
-	old := securityAuditPassingRun(issue)
-	old.HeadSHA = "previous-head"
-	if _, err := o.securityAuditStore.RecordSecurityAuditRun(t.Context(), old); err != nil {
-		t.Fatal(err)
-	}
-	auditor := &pendingReworkAuditor{started: make(chan struct{}), release: make(chan struct{})}
-	o.securityAuditor = auditor
-	t.Cleanup(func() { close(auditor.release); o.securityAuditWG.Wait() })
-	state := newState(o.cfg)
-	now := time.Now()
-	state.Completed[issue.ID] = Completed{Issue: cloneIssue(issue), FinalState: FinalStateCompleted,
-		CompletedAt: now.Add(-time.Minute), GateWaitReason: completedReworkGateWaitReason}
-	o.autoPromoteHumanReviewIssues(t.Context(), &state, []connector.Issue{issue}, now)
-	select {
-	case <-auditor.started:
-	case <-t.Context().Done():
-		t.Fatal("current-head audit did not start")
-	}
-	o.autoPromoteHumanReviewIssues(t.Context(), &state, []connector.Issue{issue}, now.Add(time.Minute))
-	if len(tracker.updates) != 0 || !o.securityAuditEvaluation(t.Context(), issue).Running {
-		t.Fatalf("promoted while current-head audit pending: updates=%+v", tracker.updates)
-	}
-	var reason string
-	plan := newDispatchPlanner(o.cfg).plan(&state, []connector.Issue{issue}, now.Add(time.Minute), dispatchPlanHooks{
-		decision: func(d dispatchPlanDecision) { reason = d.SkipReason },
-	})
-	if len(plan.Dispatches) != 0 || reason != dispatchSkipAwaitingGate {
-		t.Fatalf("dispatch while audit pending = %v, reason = %q; want awaiting_gate", plan.DispatchOrder(), reason)
-	}
-	auditor.release <- struct{}{}
-	o.securityAuditWG.Wait()
-	if got := o.securityAuditEvaluation(t.Context(), issue); !got.Allowed || got.RunID == old.ID {
-		t.Fatalf("current-head audit = %+v", got)
-	}
-	o.autoPromoteHumanReviewIssues(t.Context(), &state, []connector.Issue{issue}, now.Add(2*time.Minute))
-	if len(tracker.updates) != 1 || tracker.updates[0].state != "Merging" {
-		t.Fatalf("updates after trusted pass = %+v decisions=%+v", tracker.updates, state.AutoPromoteDecisions)
-	}
-}
-
-type pendingReworkAuditor struct {
-	started chan struct{}
-	release chan struct{}
-}
-
-func (a *pendingReworkAuditor) Audit(ctx context.Context, request SecurityAuditRequest) (SecurityAuditExecution, error) {
-	close(a.started)
-	select {
-	case <-a.release:
-	case <-ctx.Done():
-		return SecurityAuditExecution{}, ctx.Err()
-	}
-	return (&securityAuditTestAuditor{}).Audit(ctx, request)
 }
 
 func (c *liveReworkConnector) HydratePullRequestReviewThreads(_ context.Context, issue connector.Issue) (connector.Issue, error) {

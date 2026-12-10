@@ -299,7 +299,6 @@ func (o *Orchestrator) evaluateImplementCompletionCandidate(
 		decision.WorkpadStatus = implementProgressArtifactSnapshotFromIssue(issue, true).WorkpadStatus
 		_, decision.HumanAction = implementProgressBlockedHumanAction(issue)
 	}
-	decision.SecurityAudit = o.securityAuditEvaluation(ctx, issue)
 	if workpadCurrent && !pullRequestMerged(issue.PullRequest) {
 		blockers, rejected, deferred := o.evaluateImplementDependencyDeferral(ctx, issue)
 		decision.DependencyBlockers = blockers

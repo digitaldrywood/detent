@@ -34,7 +34,6 @@ type Lifecycle interface {
 	runner.MergeResolutionExecution
 	runner.NativeReviewContinuationExecution
 	runner.NativeReviewExecution
-	runner.NativeSecurityAuditExecution
 	runner.NativeSourceIterationExecution
 	runner.NativeValidatorExecution
 	runner.NoChangeExecution

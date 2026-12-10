@@ -3,7 +3,6 @@
 package landing_test
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,8 +11,6 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
-	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/gitfixture"
 )
@@ -50,18 +47,10 @@ func TestLocalGitRebasedNativeLanding(t *testing.T) {
 			gitfixture.Git(t, f.source, "commit", "-m", "add extra helper on base")
 			gitfixture.Git(t, f.source, "push", "origin", "main")
 			tree := strings.TrimSpace(gitfixture.Git(t, f.info.Path, "rev-parse", "HEAD^{tree}"))
-			baseBefore := f.remoteMain(t)
-			options := workspace.LandOptions{LandingMode: mode, Native: true, HeadSHA: head, Method: "squash", TargetBranch: "main", Message: "rebased", ValidationCommand: "go test .", Validation: &gate.CommandResult{Command: "go test .", HeadSHA: head, TreeSHA: tree, DurationNS: int64(time.Second)}, Repository: workspace.RepositoryURL(t.Context(), f.info.Path), SecurityAuditRequired: true}
-			options.SecurityAudit = func(_ context.Context, diff workspace.FileDiffs) (*tracker.SecurityAuditReview, error) {
-				if diff.HeadSHA == head || diff.BaseSHA != baseBefore || diff.Truncated {
-					t.Errorf("rebase reused published source identity: %+v", diff)
-				}
-				now := time.Now()
-				return &tracker.SecurityAuditReview{Landing: true, Verdict: "pass", Run: securityaudit.Run{ID: 1, InvocationID: "rebase-audit", ProjectID: "project", Repository: options.Repository, BaseSHA: diff.BaseSHA, HeadSHA: diff.HeadSHA, ReviewerVersion: securityaudit.ReviewerVersion, ReviewerDigest: securityaudit.ReviewerDigest(), ExitStatus: securityaudit.ExitStatusSuccess, OutputDigest: securityaudit.OutputDigest("pass"), OutputBytes: 4, Verdict: "pass", Summary: "No findings", WorkerPID: 1, WorkerPGID: 1, WorkerStartedAt: now, StartedAt: now, CompletedAt: now}}, nil
-			}
+			options := workspace.LandOptions{LandingMode: mode, Native: true, HeadSHA: head, Method: "squash", TargetBranch: "main", Message: "rebased", ValidationCommand: "go test .", Validation: &gate.CommandResult{Command: "go test .", HeadSHA: head, TreeSHA: tree, DurationNS: int64(time.Second)}, Repository: workspace.RepositoryURL(t.Context(), f.info.Path)}
 			result, err := f.backend.LandChange(t.Context(), f.info, f.issue, options)
-			if err == nil && (result.SecurityAudit == nil || result.SecurityAudit.Run.BaseSHA != result.BaseBefore || result.SecurityAudit.Run.HeadSHA != result.MergeSHA) {
-				t.Fatalf("rebased landing has no exact audit: %+v", result)
+			if err != nil {
+				t.Fatalf("rebased landing failed: %v (%+v)", err, result)
 			}
 			if len(result.Pipeline) < 1 {
 				t.Fatalf("missing rebase timing: %+v", result)

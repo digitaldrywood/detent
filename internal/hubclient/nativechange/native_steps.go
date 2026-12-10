@@ -183,9 +183,6 @@ func (e *nativeExecution) PhaseReceipts(ctx context.Context, command string) (*t
 	if current := e.claim.recovery.Change; current != nil && current.HeadSHA == pinned.HeadSHA {
 		version = current.VersionID
 	}
-	if gates.SecurityAudit {
-		requirePhase("security_audit", "")
-	}
 	if gates.AutomatedReview == gate.AutomatedReviewRequired {
 		requirePhase("implementation_review", version)
 	}

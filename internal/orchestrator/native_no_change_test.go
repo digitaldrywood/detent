@@ -29,7 +29,7 @@ func TestNoChangeCompletionRequiresCurrentSourceGateReceipts(t *testing.T) {
 		{name: "missing review cannot close", missing: "review", want: "Todo"},
 		{name: "missing validation cannot close", missing: "validator", want: "Todo"},
 		{name: "stale validator receipt cannot close", missing: "current source", want: "Todo"},
-		{name: "configured audit cannot be bypassed", audit: true, want: "Todo"},
+		{name: "legacy audit config does not block completion", audit: true, want: "Done"},
 		{name: "command gate cannot be bypassed", missing: "command", want: "Todo"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

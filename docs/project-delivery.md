@@ -35,14 +35,13 @@ After the agent finishes, the runner publishes an immutable Change version and r
 | Command gate | `gate.run`, `gate.required_status_checks` | The project's validation command; for native projects the local gate is the CI. |
 | Implementation review | Native review | An independent read-only review in a fresh session, bound to the version. |
 | Acceptance validation | `gate.validator` | Evidence for each acceptance criterion; `gate.validator.unverified_criteria` (default `rework`) decides whether gaps return the work. |
-| Security audit | `gate.security_audit.enabled` (default `true`) | A review of the exact base and head; confirmed P1/P2 findings return the work. |
 | Human review | `review.human` (default `false`) | When true, the Change waits in `Human Review` for a person to approve or request changes. |
 
-A `rework` verdict returns the issue to the project's rework lane on the same source. Missing review evidence defers completion and retries with backoff; it never moves the issue to `Blocked`. See [native review](native-review.md), [cross-model work and review](cross-model-review.md) (for assigning separate work and review backends/models and enabling in-session `request_review`), and the [per-change security audit](config.md#per-change-security-audit).
+A `rework` verdict returns the issue to the project's rework lane on the same source. Missing review evidence defers completion and retries with backoff; it never moves the issue to `Blocked`. See [native review](native-review.md) and [cross-model work and review](cross-model-review.md) (for assigning separate work and review backends/models and enabling in-session `request_review`). Security audits are driven by the project's workflow (`WORKFLOW.md` / in-session review), not a hard-coded Detent gate.
 
 ## Landing
 
-An accepted version moves to `Merging`, where the runner that holds the project lands the head on the base branch with plain git and the Hub finishes the issue in `Done`. `gate.landing_mode` accepts only `per_landing`: each landing is validated individually. A rebase, an earlier batch member or a concurrent base update requires fresh evidence, including another security audit, for the resulting commit. `deliverable.github_pull_request: true` selects GitHub pull request delivery instead; GitHub branch protection and required reviews then remain authoritative. Release automation (`release.enabled`) is available only for `tracker.kind: github` projects.
+An accepted version moves to `Merging`, where the runner that holds the project lands the head on the base branch with plain git and the Hub finishes the issue in `Done`. `gate.landing_mode` accepts only `per_landing`: each landing is validated individually. A rebase, an earlier batch member or a concurrent base update requires fresh validation evidence for the resulting commit. `deliverable.github_pull_request: true` selects GitHub pull request delivery instead; GitHub branch protection and required reviews then remain authoritative. Release automation (`release.enabled`) is available only for `tracker.kind: github` projects.
 
 ## Failures and retries
 

@@ -23,11 +23,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/connector"
-	"github.com/digitaldrywood/detent/internal/gate"
 	hubapi "github.com/digitaldrywood/detent/internal/hubclient/api"
-	"github.com/digitaldrywood/detent/internal/hubclient/checkpoint"
 	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
-	"github.com/digitaldrywood/detent/internal/hubclient/nativechange"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -46,11 +43,8 @@ import (
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
-	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/runnersession"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
-	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 )
@@ -661,7 +655,7 @@ func TestChangeVersionRecordPublishesImmutableSourceAndRevisionAtomically(t *tes
 }
 
 func TestChangeVersionRecordPublishesRunningSource(t *testing.T) {
-	for _, mode := range []string{"current", "audit", "independent audit", "independent audit pending", "independent audit over bound", "independent audit duplicate many", "independent audit self", "independent audit cycle", "independent audit terminal", "default approval", "default revert", "atomic rollback", "concurrent pin", "imported approval", "imported observation", "pinned"} {
+	for _, mode := range []string{"current", "default approval", "default revert", "atomic rollback", "concurrent pin", "imported approval", "imported observation", "pinned"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			repository, admin := projectRecordPostgresWithAdmin(t, 4)
@@ -720,17 +714,8 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	if len(reviewModes) > 0 {
 		reviewMode = reviewModes[0]
 	}
-	independentAudit := strings.HasPrefix(reviewMode, "independent audit")
-	auditMode := reviewMode == "audit" || independentAudit
-	if auditMode {
-		previous := descriptor.ID
-		descriptor.Gates.SecurityAudit = true
-		descriptor = descriptor.WithID()
-		requireNativeStatus(t, f.request(t, owner, http.MethodPut, f.base+"/policy", policy.Change{ExpectedID: previous, Policy: descriptor}), http.StatusOK)
-		reviewPolicy = defaultChangeReviewPolicy(descriptor)
-	}
 	var originalReview eventstore.ReviewPolicy
-	if reviewMode != "current" && !auditMode {
+	if reviewMode != "current" {
 		oldRules := reviewPolicy
 		if reviewMode == "pinned" {
 			var principal string
@@ -930,18 +915,6 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 		start.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", LocalAttemptID: 42, Generation: 1, Activity: &workflowmetrics.ActivityProfile{Schema: 1, AttemptID: 42, Generation: 1, SessionID: 42}}
 	}
 	requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/work-items/"+string(item.WorkItemID)+"/events", workerToken, start), http.StatusOK)
-	if auditMode {
-		ctx := hubapi.WithMutationAuthority(t.Context(), native.Scope(), tracker.NativeLease{ID: tracker.LeaseID(lease.LeaseID), FencingToken: tracker.FencingToken(lease.FencingToken)}, nil)
-		sessions := hubapi.NewRunnerSessions(native)
-		id, err := sessions.StartSession(ctx, store.SessionStart{IssueID: string(item.WorkItemID), StartedAt: now, AgentRole: "code", Model: "example-model"})
-		if err != nil {
-			t.Fatalf("coding session setup: %v", err)
-		}
-		if err := sessions.FinishSession(ctx, id, store.SessionFinish{CompletedAt: now, FinalState: "completed"}); err != nil {
-			t.Fatalf("coding session setup: %v", err)
-		}
-		start.Data.Runtime.Activity.SessionID = id
-	}
 	finish := start
 	finish.IdempotencyKey = "source-run-finish"
 	finish.Type = "run.finished"
@@ -955,9 +928,6 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	input := changeTestInput()
 	input.AttemptID, input.RunID, input.PolicyID = start.Data.AttemptID, start.Data.RunID, descriptor.ID
 	bundle := changeTestSource(t, &input)
-	if auditMode {
-		input.Validation = &gate.CommandResult{Command: "make check", HeadSHA: input.HeadSHA, TreeSHA: strings.Repeat("d", 40), DurationNS: 1}
-	}
 	request := tracker.PublishChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: "publish-version", LeaseID: tracker.LeaseID(lease.LeaseID), FencingToken: tracker.FencingToken(lease.FencingToken)}, ExpectedVersionID: "", ChangeVersionInput: input, SourceBundle: bundle}
 	if running {
 		diff := tracker.AttemptDiffRequest{Producer: tracker.DiffProducer{Kind: tracker.DiffSourceAttempt, ID: attemptID, RunnerID: runnerID, LeaseID: tracker.LeaseID(lease.LeaseID), FencingToken: tracker.FencingToken(lease.FencingToken)}, Generation: tracker.DiffGeneration{Source: tracker.DiffSourceAttempt, Seq: 2}, BaseSHA: input.BaseSHA, HeadSHA: input.HeadSHA}
@@ -969,7 +939,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 			requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/work-items/"+string(item.WorkItemID)+"/events", workerToken, observation), http.StatusOK)
 		}
 	}
-	if reviewMode != "current" && !auditMode {
+	if reviewMode != "current" {
 		if reviewMode == "imported observation" {
 			observed := performHubAPIRequest(t, service, http.MethodPost, f.base+"/policy/observed", workerToken, policy.Observation{Descriptor: descriptor})
 			requireNativeStatus(t, observed, http.StatusNoContent)
@@ -1107,7 +1077,7 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	requireNativeStatus(t, versionResponse, http.StatusOK)
 	var version tracker.ChangeVersion
 	decodeHubResponse(t, versionResponse, &version)
-	if running && !auditMode {
+	if running {
 		finish.Data.Sequence = 4
 		requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/work-items/"+string(item.WorkItemID)+"/events", workerToken, finish), http.StatusOK)
 	}
@@ -1139,252 +1109,6 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	requireNativeStatus(t, sourceResponse, http.StatusOK)
 	if !bytes.Equal(sourceResponse.Body.Bytes(), bundle) {
 		t.Fatal("hydrated source differed from published immutable bundle")
-	}
-	if running && (auditMode) {
-		ctx := hubapi.WithMutationAuthority(t.Context(), native.Scope(), tracker.NativeLease{ID: tracker.LeaseID(lease.LeaseID), FencingToken: tracker.FencingToken(lease.FencingToken)}, nil)
-		sessions := hubapi.NewRunnerSessions(native)
-		id, err := sessions.StartSession(ctx, store.SessionStart{IssueID: string(item.WorkItemID), StartedAt: now, AgentRole: "security_audit", Model: "example-model"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := sessions.FinishSession(ctx, id, store.SessionFinish{CompletedAt: now, FinalState: "completed"}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := sessions.RecordUsageEvent(ctx, store.UsageEvent{IssueID: string(item.WorkItemID), SessionID: id, StartedAt: now, FinishedAt: now, Outcome: "completed"}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := sessions.RecordWorkflowPhaseEvent(ctx, store.WorkflowPhaseEvent{IssueID: string(item.WorkItemID), SessionID: id, StartedAt: now, FinishedAt: now, PhaseType: store.WorkflowPhaseTypeAgentSession, PhaseName: "agent_active", Status: "completed"}); err != nil {
-			t.Fatal(err)
-		}
-		observation := start
-		observation.Type, observation.Data.Sequence, observation.IdempotencyKey = "run.observed", 4, "audit-runtime"
-		observation.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "validation", LocalAttemptID: 42, Generation: 1, Activity: &workflowmetrics.ActivityProfile{Schema: 1, AttemptID: 42, Generation: 1, SessionID: id}}
-		requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/work-items/"+string(item.WorkItemID)+"/events", workerToken, observation), http.StatusOK)
-		audit := tracker.SecurityAuditReview{VersionID: version.ID, SessionID: id, DiffDigest: version.Source.DiffSHA256, Verdict: "pass", Run: securityaudit.Run{ID: id, InvocationID: "review-invocation", ProjectID: string(projectID), IssueID: string(item.WorkItemID), Repository: version.Repository, BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA, ReviewerVersion: securityaudit.ReviewerVersion, ReviewerDigest: securityaudit.ReviewerDigest(), AuthenticationMode: "api_key", ExitStatus: securityaudit.ExitStatusSuccess, WorkerPID: 1, WorkerPGID: 1, WorkerStartedAt: now, StartedAt: now, CompletedAt: now, OutputBytes: 1, OutputDigest: securityaudit.OutputDigest("result"), Verdict: "pass", Summary: "No findings"}}
-		if independentAudit {
-			result := independentRepairReview(version, now).Validator
-			audit.Verdict, audit.Run.Verdict, audit.Run.Summary = "rework", securityaudit.VerdictFail, "Independent source failure"
-			audit.Run.Findings = []securityaudit.Finding{{ID: "independent-input", Severity: "p1", Body: result.Findings[0].Body, CheckCommand: result.Findings[0].CheckCommand, CheckDiagnostic: result.Findings[0].CheckDiagnostic}}
-			audit.Run.Checks = []securityaudit.CheckComparison{{Head: gate.CommandObservation(result.Commands[0]), Base: *result.Commands[0].BaseReproduction}}
-			if reviewMode == "independent audit over bound" || reviewMode == "independent audit duplicate many" {
-				for index := 0; index < corestore.MaxPageSize; index++ {
-					finding, check := audit.Run.Findings[0], audit.Run.Checks[0]
-					finding.ID = fmt.Sprintf("independent-%d", index)
-					if reviewMode == "independent audit over bound" {
-						diagnostic := fmt.Sprintf("input%c%c.go:4:2: invalid input", 'a'+rune(index/26), 'a'+rune(index%26))
-						finding.Body, finding.CheckDiagnostic = diagnostic, diagnostic
-						finding.CheckCommand = fmt.Sprintf("check-input-%d", index)
-						check.Head.Command, check.Base.Command = finding.CheckCommand, finding.CheckCommand
-						check.Head.Output, check.Base.Output = diagnostic, diagnostic
-					}
-					audit.Run.Findings = append(audit.Run.Findings, finding)
-					audit.Run.Checks = append(audit.Run.Checks, check)
-				}
-			}
-			audit.Run.Findings = append(audit.Run.Findings, securityaudit.Finding{ID: "resolved-history", Status: "resolved", Severity: "p1", Body: "Resolved historical finding remains in instructions"})
-			securityaudit.NormalizeAttribution(&audit.Run)
-		}
-		wantRefusal := ""
-		wantItems := 2
-		if independentAudit {
-			failures := (tracker.ChangeReview{Decision: "changes_requested", SecurityAudit: &audit}).IndependentFailures()
-			wantFailures := 1
-			if reviewMode == "independent audit over bound" || reviewMode == "independent audit duplicate many" {
-				wantFailures = corestore.MaxPageSize + 1
-			}
-			if len(failures) != wantFailures {
-				t.Fatalf("audit fixture proved %d independent failures, want %d", len(failures), wantFailures)
-			}
-			request := independentRepairRequest(failures[0], change.ID)
-			switch reviewMode {
-			case "independent audit pending":
-				response := f.request(t, owner, http.MethodPost, f.base+"/work-items", tracker.CreateIssue{Mutation: tracker.Mutation{IdempotencyKey: "uninitialized-item"}, Title: "Uninitialized unrelated issue", Body: workItemRecordBody, State: "Todo"})
-				requireNativeStatus(t, response, http.StatusOK)
-				var unrelated tracker.NativeIssue
-				decodeHubResponse(t, response, &unrelated)
-				var uninitialized eventstore.CollaborationVersion
-				if err := repository.ReadTenant(t.Context(), orgID, corestore.Serving, func(r tenantstore.Reader) error {
-					var err error
-					uninitialized, err = r.CollaborationVersion(t.Context(), string(unrelated.WorkItemID), int64(unrelated.Revision))
-					return err
-				}); err != nil {
-					t.Fatal(err)
-				}
-				details.mu.Lock()
-				original := bytes.Clone(details.data[uninitialized.PayloadObjectKey])
-				delete(details.data, uninitialized.PayloadObjectKey)
-				details.mu.Unlock()
-				t.Cleanup(func() {
-					details.mu.Lock()
-					details.data[uninitialized.PayloadObjectKey] = original
-					details.mu.Unlock()
-				})
-				if _, err := admin.ExecContext(t.Context(), "UPDATE issues SET doctor_identity_revision=NULL WHERE organization_id=$1 AND project_id=$2 AND native_id=$3", orgID, projectID, unrelated.WorkItemID); err != nil {
-					t.Fatal(err)
-				}
-				wantRefusal = "Canonical repair identity coverage is pending"
-			case "independent audit over bound":
-				wantRefusal, wantItems = "Independent repair batch exceeds the request limit", 1
-			case "independent audit self":
-				response := f.request(t, owner, http.MethodGet, f.base+"/work-items/"+string(item.WorkItemID), nil)
-				requireNativeStatus(t, response, http.StatusOK)
-				var current tracker.NativeIssue
-				decodeHubResponse(t, response, &current)
-				response = f.request(t, owner, http.MethodPatch, f.base+"/work-items/"+string(item.WorkItemID), tracker.UpdateIssue{Mutation: tracker.Mutation{IdempotencyKey: "self-origin"}, ExpectedRevision: current.Revision, Body: &request.Body})
-				requireNativeStatus(t, response, http.StatusOK)
-				wantRefusal, wantItems = "Dependencies cannot form a cycle", 1
-			case "independent audit cycle", "independent audit terminal":
-				request.IdempotencyKey = "existing-repair"
-				if reviewMode == "independent audit terminal" {
-					request.State, request.Body = "Done", request.Body+"\n\ndetent:no-dispatch"
-				}
-				response := f.request(t, owner, http.MethodPost, f.base+"/work-items", request)
-				requireNativeStatus(t, response, http.StatusOK)
-				var repair tracker.NativeIssue
-				decodeHubResponse(t, response, &repair)
-				if reviewMode == "independent audit cycle" {
-					response = f.request(t, owner, http.MethodPost, f.base+"/work-items/"+string(repair.WorkItemID)+"/dependencies", tracker.DependencyMutation{Mutation: tracker.Mutation{IdempotencyKey: "cycle-owner"}, ExpectedRevision: repair.Revision, RelatedWorkItemID: item.WorkItemID, Operation: "add"})
-					requireNativeStatus(t, response, http.StatusOK)
-					wantRefusal = "Dependencies cannot form a cycle"
-				} else {
-					wantRefusal = "Repair owner is terminal and cannot accept new work"
-				}
-			}
-		}
-		connector, err := hubapi.NewNativeConnector(native)
-		if err != nil {
-			t.Fatal(err)
-		}
-		activeLease := tracker.NativeLease{ID: tracker.LeaseID(lease.LeaseID), WorkItemID: item.WorkItemID, FencingToken: tracker.FencingToken(lease.FencingToken), PolicyID: descriptor.ID}
-		claim := executioncontract.ExecutionClaim{Source: connector, Lease: activeLease, Deadline: lease.ExpiresAt}
-		execution, err := nativechange.NewRecoveredExecution(reviewExecutionHost{client: client, claim: claim}, ctx, claim, checkpoint.State{Data: observation.Data, Diff: &tracker.AttemptDiffRequest{BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}, PreparedFinalization: &tracker.NativeFinalization{Changed: true, ChangeID: change.ID, VersionID: version.ID, BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		wrongRole, err := sessions.StartSession(ctx, store.SessionStart{IssueID: string(item.WorkItemID), StartedAt: now, AgentRole: "code", Model: "example-model"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := sessions.FinishSession(ctx, wrongRole, store.SessionFinish{CompletedAt: now, FinalState: "completed"}); err != nil {
-			t.Fatal(err)
-		}
-		incomplete, err := sessions.StartSession(ctx, store.SessionStart{IssueID: string(item.WorkItemID), StartedAt: now, AgentRole: "security_audit", Model: "example-model"})
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		err = execution.(runner.NativeSecurityAuditExecution).RecordSecurityAudit(ctx, audit)
-		if err != nil {
-			var apiError *hubapi.APIError
-			if errors.As(err, &apiError) {
-				t.Fatalf("running-source audit publication: status=%d code=%s rejection=%+v message=%s", apiError.Status, apiError.Code, apiError.Rejection, apiError.Message)
-			}
-			t.Fatal(err)
-		}
-		if err := execution.(runner.NativeSecurityAuditExecution).RecordSecurityAudit(ctx, audit); err != nil {
-			t.Fatal(err)
-		}
-		detail, err := native.RuntimeChange(ctx, item.WorkItemID, change.ID)
-		if independentAudit {
-			wantDependencies := 1
-			if wantRefusal != "" {
-				wantDependencies = 0
-			}
-			if err != nil || len(detail.Reviews) != 1 || len(detail.Reviews[0].RepairDependencies) != wantDependencies || detail.Summary.Status != "needs_evidence" || detail.Reviews[0].RepairRefusal != wantRefusal || detail.Reviews[0].Decision != "changes_requested" || detail.Reviews[0].SecurityAudit == nil {
-				t.Fatalf("independent audit lost canonical repair evidence: reviews=%+v error=%v", detail.Reviews, err)
-			}
-			var repairs []corestore.WorkItem
-			var producer leasestore.Lease
-			if err := repository.ReadTenant(t.Context(), orgID, corestore.Serving, func(r tenantstore.Reader) error {
-				var err error
-				producer, err = r.Lease(t.Context(), string(activeLease.ID))
-				if err != nil {
-					return err
-				}
-				repairs, err = r.WorkItems(t.Context(), projectID, 0, 10)
-				return err
-			}); err != nil || len(repairs) != wantItems {
-				t.Fatalf("independent audit replay changed repair owners: items=%+v error=%v", repairs, err)
-			}
-			if producer.ReleasedAt != nil || producer.FencingToken != int64(activeLease.FencingToken) {
-				t.Fatalf("review cancelled or replaced its active producer lease: %+v", producer)
-			}
-			response := f.request(t, owner, http.MethodGet, f.base+"/work-items/"+string(item.WorkItemID)+"/comments", nil)
-			requireNativeStatus(t, response, http.StatusOK)
-			var comments tracker.Page[tracker.NativeComment]
-			decodeHubResponse(t, response, &comments)
-			if len(comments.Items) != 1 || !strings.Contains(comments.Items[0].Body, audit.Run.Summary) {
-				t.Fatalf("review replay lost or duplicated rework instructions: %+v", comments.Items)
-			}
-			for _, finding := range audit.Run.Findings {
-				if !strings.Contains(comments.Items[0].Body, finding.Body) {
-					t.Fatalf("review instructions omitted finding %s", finding.ID)
-				}
-			}
-			response = f.request(t, owner, http.MethodGet, f.base+"/work-items/"+string(item.WorkItemID), nil)
-			requireNativeStatus(t, response, http.StatusOK)
-			var current tracker.NativeIssue
-			decodeHubResponse(t, response, &current)
-			var blockedBy []tracker.NativeWorkItemID
-			if err := repository.ReadTenant(t.Context(), orgID, corestore.Serving, func(r tenantstore.Reader) error {
-				page, err := r.Relationships(t.Context(), projectID, item.WorkItemID, corestore.RelationshipCursor{}, corestore.MaxPageSize)
-				for _, edge := range page.Items {
-					if edge.Type == "dependency" && edge.Direction == "blocked_by" {
-						blockedBy = append(blockedBy, edge.RelatedWorkItemID)
-					}
-				}
-				return err
-			}); err != nil {
-				t.Fatal(err)
-			}
-			slices.Sort(blockedBy)
-			wantBlockedBy := slices.Sorted(slices.Values(detail.Reviews[0].RepairDependencies))
-			if current.State != item.State || current.Terminal || !slices.Equal(blockedBy, wantBlockedBy) {
-				t.Fatalf("independent audit bypassed ordinary worker workflow: dependencies=%v want=%v issue=%+v", blockedBy, wantBlockedBy, current)
-			}
-		} else if err != nil || len(detail.Reviews) != 1 || detail.Summary.Status != "reviewed" {
-			t.Fatalf("audit publication or replay lost its evidence: reviews=%d status=%s error=%v", len(detail.Reviews), detail.Summary.Status, err)
-		}
-		for _, test := range []struct {
-			name string
-			edit func(*tracker.SecurityAuditReview)
-		}{
-			{name: "coding session", edit: func(a *tracker.SecurityAuditReview) {
-				a.SessionID, a.Run.ID = start.Data.Runtime.Activity.SessionID, start.Data.Runtime.Activity.SessionID
-			}},
-			{name: "wrong session role", edit: func(a *tracker.SecurityAuditReview) { a.SessionID, a.Run.ID = wrongRole, wrongRole }},
-			{name: "unfinished audit session", edit: func(a *tracker.SecurityAuditReview) { a.SessionID, a.Run.ID = incomplete, incomplete }},
-			{name: "different repository", edit: func(a *tracker.SecurityAuditReview) {
-				a.Run.Repository = "https://github.com/example-org/other-project"
-			}},
-			{name: "different digest", edit: func(a *tracker.SecurityAuditReview) { a.DiffDigest = strings.Repeat("0", 64) }},
-			{name: "stale reviewer", edit: func(a *tracker.SecurityAuditReview) { a.Run.ReviewerDigest = strings.Repeat("0", 64) }},
-			{name: "foreign project", edit: func(a *tracker.SecurityAuditReview) { a.Run.ProjectID = "prj_other" }},
-		} {
-			t.Run(test.name, func(t *testing.T) {
-				invalid := audit
-				test.edit(&invalid)
-				invalid.Run.InvocationID = "refused-" + test.name
-				if err := execution.(runner.NativeSecurityAuditExecution).RecordSecurityAudit(ctx, invalid); err == nil {
-					t.Fatal("invalid audit acquired review authority")
-				}
-			})
-		}
-		foreignRequest := tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: "foreign-audit", LeaseID: activeLease.ID, FencingToken: activeLease.FencingToken}, ExpectedVersionID: version.ID, Decision: "approved", SecurityAudit: &audit}
-		_, err = foreign.ReviewChange(ctx, item.WorkItemID, change.ID, version.ID, foreignRequest)
-		if !errors.As(err, &refusal) || refusal.Status != http.StatusNotFound {
-			t.Fatalf("foreign audit error=%v, want not found", err)
-		}
-		foreignRequest.IdempotencyKey = "stale-audit-fence"
-		foreignRequest.FencingToken++
-		_, err = native.ReviewChange(ctx, item.WorkItemID, change.ID, version.ID, foreignRequest)
-		if !errors.As(err, &refusal) || refusal.Code != "stale_fencing_token" {
-			t.Fatalf("stale audit fence error=%v", err)
-		}
-		detail, err = native.RuntimeChange(ctx, item.WorkItemID, change.ID)
-		if err != nil || len(detail.Reviews) != 1 {
-			t.Fatalf("refused audits changed review evidence: reviews=%d error=%v", len(detail.Reviews), err)
-		}
 	}
 	if running {
 		return

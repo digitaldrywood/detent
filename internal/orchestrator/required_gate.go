@@ -19,7 +19,6 @@ func (o *Orchestrator) refreshRequiredGateEvidence(ctx context.Context, state *S
 			continue
 		}
 		summary := AutoPromoteSummaryFromIssue(issue)
-		summary.SecurityAudit = o.securityAuditEvaluation(ctx, issue)
 		if gate.Effective(cfg.Gate).Validator.Enabled {
 			summary.Validator, _, _ = o.validatorStageResult(ctx, issue)
 		}

@@ -101,11 +101,6 @@ type NativeValidatorExecution interface {
 	RecordValidator(context.Context, gate.ValidatorResult) error
 }
 
-type NativeSecurityAuditExecution interface {
-	SecurityAuditVersion(context.Context) (NativeValidation, error)
-	RecordSecurityAudit(context.Context, tracker.SecurityAuditReview) error
-}
-
 type NativeReviewExecution interface {
 	ReviewVersion(context.Context) (NativeValidation, error)
 	RecordReview(context.Context, gate.ValidatorResult) error
@@ -1719,15 +1714,7 @@ func prepareNoChangeReviewWorkspace(ctx context.Context, req RunRequest, input N
 
 func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err error) {
 	defer func() { err = failedStep("validator", err) }()
-	if approved, err := r.auditNativeChange(ctx, req); err != nil || !approved {
-		return err
-	}
 	workflow, runtime, _, _ := r.runtimeSnapshot()
-	if gate.Effective(workflow.Config.Gate).SecurityAudit.Enabled {
-		if err := publishReviewedPhase(ctx, req, "security_audit", nil); err != nil {
-			return err
-		}
-	}
 	if approved, err := r.reviewNativeChange(ctx, req); err != nil || !approved {
 		if err != nil {
 			return &NativeImplementationReviewError{Err: err}

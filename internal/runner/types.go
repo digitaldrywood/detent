@@ -26,7 +26,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -181,10 +180,6 @@ type GitHubRESTBudgetProber interface {
 
 type Validator interface {
 	Validate(context.Context, ValidatorRequest) (gate.ValidatorResult, error)
-}
-
-type SecurityAuditor interface {
-	Audit(context.Context, SecurityAuditRequest) (SecurityAuditExecution, error)
 }
 
 // WorkspaceReaper runs concurrently with workers. Implementations must serialize
@@ -703,34 +698,6 @@ type ValidatorRequest struct {
 	SelectorContext      selector.Context
 	OnUsageUpdate        UsageUpdateHandler
 	OnActivityUpdate     AgentActivityUpdateHandler
-}
-
-type SecurityAuditRequest struct {
-	landing         bool
-	usageExecution  Execution
-	complete        func(context.Context, SecurityAuditExecution) error
-	evidence        ValidationEvidenceExecution
-	OnUsageUpdate   UsageUpdateHandler
-	Issue           connector.Issue
-	Snapshot        securityaudit.Snapshot
-	WorkspacePath   string
-	StartedAt       time.Time
-	SelectorContext selector.Context
-}
-
-type SecurityAuditExecution struct {
-	Verification       *securityaudit.Verification
-	RuntimeIdentity    agentidentity.Identity
-	SessionID          int64
-	InvocationID       string
-	AuthenticationMode string
-	WorkerProcess      procgroup.Identity
-	ProviderThreadID   string
-	ProviderSessionID  string
-	Output             string
-	Result             securityaudit.Result
-	StartedAt          time.Time
-	CompletedAt        time.Time
 }
 
 type RunResult struct {

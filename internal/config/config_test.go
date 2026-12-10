@@ -2497,15 +2497,14 @@ func TestParseWorkflowGateSecurityAuditConfig(t *testing.T) {
 
 	for _, test := range []struct {
 		name, setting string
-		enabled       bool
 	}{
-		{"default native", "", true},
-		{"explicit native opt out", "gate:\n  security_audit:\n    enabled: false\n", false},
-		{"explicit native enabled", "gate:\n  security_audit:\n    enabled: true\n", true},
-		{"partial audit config", "gate:\n  security_audit:\n    max_attempts: 4\n", true},
-		{"default native github pull request", "deliverable:\n  github_pull_request: true\n", true},
-		{"native github pull request opt out", "deliverable:\n  github_pull_request: true\ngate:\n  security_audit:\n    enabled: false\n", false},
-		{"native github pull request enabled", "deliverable:\n  github_pull_request: true\ngate:\n  security_audit:\n    enabled: true\n", true},
+		{"default native", ""},
+		{"explicit native opt out", "gate:\n  security_audit:\n    enabled: false\n"},
+		{"legacy native enabled", "gate:\n  security_audit:\n    enabled: true\n"},
+		{"legacy partial audit config", "gate:\n  security_audit:\n    max_attempts: 4\n"},
+		{"default native github pull request", "deliverable:\n  github_pull_request: true\n"},
+		{"native github pull request opt out", "deliverable:\n  github_pull_request: true\ngate:\n  security_audit:\n    enabled: false\n"},
+		{"legacy native github pull request enabled", "deliverable:\n  github_pull_request: true\ngate:\n  security_audit:\n    enabled: true\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			workflow, err := ParseWorkflow([]byte("---\ntracker:\n  kind: hub_native\n" + test.setting + "---\nPrompt\n"))
@@ -2515,8 +2514,8 @@ func TestParseWorkflowGateSecurityAuditConfig(t *testing.T) {
 			if err := workflow.Config.Validate(); err != nil {
 				t.Fatal(err)
 			}
-			if workflow.Config.Gate.SecurityAudit.Enabled != test.enabled {
-				t.Fatalf("security audit enabled = %t, want %t", workflow.Config.Gate.SecurityAudit.Enabled, test.enabled)
+			if workflow.Config.Gate.SecurityAudit.Enabled {
+				t.Fatalf("security audit enabled = true, want false (retired gate)")
 			}
 		})
 	}
@@ -2544,14 +2543,8 @@ Prompt
 	}
 
 	audit := workflow.Config.Gate.SecurityAudit
-	if !audit.Enabled || audit.Model != "gpt-5-security" || audit.MaxAttempts != 4 || audit.TurnTimeoutMS != 180000 {
-		t.Fatalf("Gate.SecurityAudit = %#v", audit)
-	}
-	if audit.MaxDiffBytes == nil || *audit.MaxDiffBytes != 131072 {
-		t.Fatalf("Gate.SecurityAudit.MaxDiffBytes = %v", audit.MaxDiffBytes)
-	}
-	if got := audit.BlockOn; !reflect.DeepEqual(got, []string{"p1", "p2"}) {
-		t.Fatalf("Gate.SecurityAudit.BlockOn = %#v", got)
+	if audit.Enabled {
+		t.Fatalf("Gate.SecurityAudit.Enabled = true, want false: %#v", audit)
 	}
 }
 

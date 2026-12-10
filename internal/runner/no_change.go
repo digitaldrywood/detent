@@ -7,7 +7,6 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -36,9 +35,6 @@ func (c *NativeChange) NoChangeAccepted(cfg gate.Config) bool {
 		return false
 	}
 	if !noChangeReviewAccepted(cfg, n, c.Validator, cfg.Validator.Enabled) {
-		return false
-	}
-	if cfg.SecurityAudit.Enabled && !noChangeSecurityAuditAccepted(cfg, n, c.SecurityAudit) {
 		return false
 	}
 	return true
@@ -87,12 +83,4 @@ func noChangeReviewAccepted(cfg gate.Config, n *tracker.NativeNoChangeCompletion
 	validator.Enabled = true
 	_, stopped := gate.EvaluateValidator(validator, *result)
 	return !stopped
-}
-
-func noChangeSecurityAuditAccepted(cfg gate.Config, n *tracker.NativeNoChangeCompletion, audit *tracker.SecurityAuditReview) bool {
-	if audit == nil || audit.Landing || audit.VersionID != n.VersionID() || audit.Verdict != "pass" || audit.SessionID <= 0 || audit.SessionID != audit.Run.ID {
-		return false
-	}
-	key := securityaudit.Key{ProjectID: audit.Run.ProjectID, Repository: n.Repository, BaseSHA: n.VerifiedSHA, HeadSHA: n.VerifiedSHA}
-	return securityaudit.Evaluate(audit.Run, nil, key, "", cfg.SecurityAudit.BlockOn).Allowed
 }

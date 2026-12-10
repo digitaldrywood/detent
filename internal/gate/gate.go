@@ -236,7 +236,7 @@ func DefaultConfig() Config {
 		RequireAutomatedReview: new(true),
 		CIFailureAction:        CIFailureActionRework,
 		Validator:              effectiveValidatorConfig(ValidatorConfig{}),
-		SecurityAudit:          effectiveSecurityAuditConfig(SecurityAuditConfig{Enabled: true}),
+		SecurityAudit:          SecurityAuditConfig{},
 		Artifact:               effectiveArtifactConfig(ArtifactConfig{}),
 	}
 }
@@ -464,7 +464,6 @@ func Validate(prefix string, cfg Config) []string {
 		}
 	}
 	problems = append(problems, validateValidator(prefix+".validator", cfg.Validator)...)
-	problems = append(problems, validateSecurityAudit(prefix+".security_audit", cfg.SecurityAudit)...)
 	problems = append(problems, validateArtifact(prefix+".artifact", cfg.Artifact)...)
 	return problems
 }
@@ -522,9 +521,6 @@ func InstructionsForGitHubHost(cfg Config, hostname string) string {
 		if cfg.Validator.Enabled {
 			instructions += " A validator-agent review is required before promotion; its structured verdict, score, and configured blocking severities are part of the gate decision."
 		}
-		if cfg.SecurityAudit.Enabled {
-			instructions += " Audit exact SHAs."
-		}
 		return instructions
 	}
 }
@@ -567,9 +563,6 @@ func evaluateCommand(cfg Config, summary Summary, now time.Time, opts Evaluation
 		out.Findings = cloneFindings(summary.P1Findings)
 		return out
 	}
-	if out, ok := EvaluateSecurityAudit(cfg.SecurityAudit, summary.SecurityAudit); ok {
-		return out
-	}
 	if out, ok := EvaluateValidator(cfg.Validator, summary.Validator); ok {
 		return out
 	}
@@ -584,43 +577,8 @@ func evaluateCommand(cfg Config, summary Summary, now time.Time, opts Evaluation
 	return decision(ActionPass, ReasonReady)
 }
 
-// EvaluateSecurityAudit evaluates trusted audit evidence independently of the source lane.
-func EvaluateSecurityAudit(cfg SecurityAuditConfig, evaluation securityaudit.Evaluation) (Decision, bool) {
-	cfg = effectiveSecurityAuditConfig(cfg)
-	if !cfg.Enabled {
-		return Decision{}, false
-	}
-	if evaluation.Allowed && evaluation.Reason == securityaudit.ReasonReady {
-		return Decision{}, false
-	}
-	if evaluation.Running {
-		return decision(ActionWait, ReasonSecurityAuditWait), true
-	}
-	switch evaluation.Reason {
-	case "", securityaudit.ReasonMissing, securityaudit.ReasonStale:
-		return decision(ActionWait, ReasonSecurityAuditMissing), true
-	case securityaudit.ReasonUnresolvedFindings:
-		out := decision(ActionRework, ReasonSecurityAuditFindings)
-		out.Findings = make([]Finding, 0, len(evaluation.Findings))
-		for _, finding := range evaluation.Findings {
-			if finding.Attribution == "" {
-				finding.Attribution = "unknown"
-			}
-			out.Findings = append(out.Findings, Finding{
-				Attribution:         finding.Attribution,
-				AttributionEvidence: finding.AttributionEvidence,
-				CheckCommand:        finding.CheckCommand,
-				CheckDiagnostic:     finding.CheckDiagnostic,
-				Severity:            finding.Severity,
-				Body:                finding.Body,
-				Path:                finding.Path,
-				Line:                finding.Line,
-			})
-		}
-		return out, true
-	default:
-		return decision(ActionWait, ReasonSecurityAuditFailed), true
-	}
+func EvaluateSecurityAudit(SecurityAuditConfig, securityaudit.Evaluation) (Decision, bool) {
+	return Decision{}, false
 }
 
 func evaluateHumanReview(cfg Config, labels []string, summary Summary) Decision {
@@ -751,6 +709,7 @@ func effectiveValidatorConfig(cfg ValidatorConfig) ValidatorConfig {
 }
 
 func effectiveSecurityAuditConfig(cfg SecurityAuditConfig) SecurityAuditConfig {
+	cfg.Enabled = false
 	cfg.Model = strings.TrimSpace(cfg.Model)
 	if cfg.MaxAttempts == 0 {
 		cfg.MaxAttempts = DefaultSecurityAuditMaxAttempts
@@ -816,27 +775,6 @@ func validateValidator(prefix string, cfg ValidatorConfig) []string {
 	cfg = effectiveValidatorConfig(cfg)
 	if !invalidScore && (cfg.MinScore <= 0 || cfg.MinScore > 1) {
 		problems = append(problems, prefix+".min_score must be greater than 0 and less than or equal to 1")
-	}
-	return problems
-}
-
-func validateSecurityAudit(prefix string, cfg SecurityAuditConfig) []string {
-	var problems []string
-	for _, severity := range cfg.BlockOn {
-		switch normalizeSeverity(severity) {
-		case "p1", "p2", "p3":
-		default:
-			problems = append(problems, prefix+".block_on severities must be p1, p2, or p3")
-		}
-	}
-	if cfg.MaxAttempts < 0 {
-		problems = append(problems, prefix+".max_attempts must be greater than 0")
-	}
-	if cfg.TurnTimeoutMS < 0 {
-		problems = append(problems, prefix+".turn_timeout_ms must be greater than 0")
-	}
-	if cfg.MaxDiffBytes != nil && *cfg.MaxDiffBytes <= 0 {
-		problems = append(problems, prefix+".max_diff_bytes must be greater than 0")
 	}
 	return problems
 }

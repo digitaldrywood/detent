@@ -93,7 +93,7 @@ func TestReleaseDeliveryLandingTarget(t *testing.T) {
 			if name == "release delivery" && target.SourceMergeSHA != strings.Repeat("d", 40) {
 				t.Fatalf("landing lost source provenance: %+v", target)
 			}
-			if target.GitHubPullRequest != (name == "release delivery") || !target.SecurityAudit || target.BaseRef != expected || target.HeadSHA != version.HeadSHA || target.External == nil || target.External.ID != "7" {
+			if target.GitHubPullRequest != (name == "release delivery") || target.SecurityAudit || target.BaseRef != expected || target.HeadSHA != version.HeadSHA || target.External == nil || target.External.ID != "7" {
 				t.Fatalf("landing target=%+v", target)
 			}
 		})

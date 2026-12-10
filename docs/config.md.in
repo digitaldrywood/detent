@@ -1185,46 +1185,11 @@ only to resettable budget pacing and never clears a per-issue hard hold.
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 <!-- END GENERATED CONFIG REFERENCE -->
 
-### Per-change security audit
+### Per-change security audit (retired)
 
-`gate.security_audit.enabled` defaults to `true` for every tracker. The audit
-reviews each immutable base/head before merge. P1/P2 findings send the change to
-Rework when confirmed; non-blocking findings remain recorded on the Change or
-pull request. A potentially P1/P2 lead that cannot be established from the
-supplied evidence has certainty `undetermined`, no severity, and an explicit
-unresolved fact. The same stage verifies it once using the effective model
-selection's complex model in a fresh session, with all supplied evidence and
-the original deadline and capacity reservation. Confirmed findings go to Rework;
-disproved leads remain recorded as rejected with their reasoning. If verification
-still cannot decide, native completion uses the existing Blocked `human_action`
-park, naming the lead, both verdicts and the unresolved fact. Both audit verdicts
-are retained on the Change. Prior unresolved findings remain blocking when their
-context is absent; their unresolved severity cannot change.
-Backend and runner failures are instance failures and do not become findings.
-
-For `tracker.kind: hub_native`, audits run for both plain git delivery
-(`deliverable.github_pull_request: false`, the default) and GitHub pull request
-delivery (`deliverable.github_pull_request: true`). Migrating to the native
-tracker requires no audit opt-in: keep the default or explicitly set
-`gate.security_audit.enabled: true` in the approved project policy. GitHub pull
-request delivery is not required for the audit.
-
-The effective model selection's `stages.security_audit` selects the backend,
-model and effort. Codex and Claude use their ordinary authentication, including
-subscription and metered accounts. Each audit consumes provider tokens and
-runtime, reported with other stage usage; metered accounts incur their usual
-provider charges. Native direct landing also audits the integrated base/head
-before push. A rebase, an earlier batch member or a concurrent base update
-requires fresh evidence for the resulting commit and incurs another audit.
-
-To disable it, explicitly set the existing project gate policy in `detent.yaml`
-(or update that policy through the project's existing configuration API/MCP owner):
-
-```yaml
-gate:
-  security_audit:
-    enabled: false
-```
-
-An explicit `false` wins over the default. Repository-owned native policy changes
-still require approval through the existing trusted-revision policy owner.
+The Detent-enforced per-change `security_audit` hard gate has been retired in
+favor of workflow-driven security reviews in `WORKFLOW.md` and in-session
+`request_review`. Legacy `gate.security_audit` keys in `detent.yaml` are still
+accepted during config parsing and ignored so existing configurations do not
+fail startup or reload. Historical `security_audit` review records and audit
+dispositions remain readable on persisted Changes.

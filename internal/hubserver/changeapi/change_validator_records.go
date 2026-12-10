@@ -13,7 +13,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
-	"github.com/digitaldrywood/detent/internal/hubserver/releaseaudits"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runnersession"
@@ -21,17 +20,16 @@ import (
 )
 
 type preparedValidatorReview struct {
-	attempt              leasestore.Attempt
-	event                eventstore.Event
-	session              runnersession.Record
-	change               eventstore.Change
-	issue                corestore.WorkItem
-	evidence             changerules.ValidatorReviewEvidence
-	auditDispositionRows []eventstore.AuditDisposition
+	attempt  leasestore.Attempt
+	event    eventstore.Event
+	session  runnersession.Record
+	change   eventstore.Change
+	issue    corestore.WorkItem
+	evidence changerules.ValidatorReviewEvidence
 }
 
 func (s *validator) prepareValidatorReviewRecord(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, version tracker.ChangeVersion, source eventstore.Version, request tracker.ReviewChange) (*preparedValidatorReview, tracker.MachineID, error) {
-	if scope.Credential.Scope != hubapi.APIScopeWorker || request.Validator == nil && request.ImplementationReview == nil && request.SecurityAudit == nil {
+	if scope.Credential.Scope != hubapi.APIScopeWorker || request.Validator == nil && request.ImplementationReview == nil {
 		machine, err := changerules.ValidateValidatorReviewEvidence(scope, change, version, request, changerules.ValidatorReviewEvidence{}, s.deps.NativeRejection)
 		return nil, machine, err
 	}
@@ -40,9 +38,6 @@ func (s *validator) prepareValidatorReviewRecord(ctx context.Context, scope hubs
 		if result != nil {
 			resultID = result.SessionID
 		}
-	}
-	if request.SecurityAudit != nil {
-		resultID = request.SecurityAudit.SessionID
 	}
 	if source.ImplementingSessionID < 0 || source.SourceObjectKey == "" || source.ImplementingMachineID == "" {
 		return nil, "", hubapi.NativePublicInvalid("worker review requires recorded source and review sessions")
@@ -87,9 +82,6 @@ func (s *validator) prepareValidatorReviewRecord(ctx context.Context, scope hubs
 			return fmt.Errorf("read review session: %w", err)
 		}
 		if p.session.AttemptID != p.attempt.ID && p.session.ID == source.ImplementingSessionID && source.ImplementingMachineID == string(scope.Credential.Runner.MachineID) {
-			if request.SecurityAudit != nil {
-				return s.deps.SecurityAuditRejection("security audit must come from a session separate from the implementing session under its active execution authority", "execution_session")
-			}
 			refusal := hubapi.NativeInvalid("validator review must come from a session separate from the implementing session under its active execution authority")
 			if request.Validator != nil && request.ImplementationReview == nil {
 				return s.deps.NativeRejection(refusal, "acceptance_validation", "validator.session_id")
@@ -98,9 +90,6 @@ func (s *validator) prepareValidatorReviewRecord(ctx context.Context, scope hubs
 		}
 		if p.session.AttemptID != p.attempt.ID || p.session.IssueID != string(change.WorkItemID) || p.session.PolicyID != approved.PolicyID || p.session.CompletedAt == nil || p.session.FinalState != "completed" {
 			return tracker.ErrStaleFencingToken
-		}
-		if request.SecurityAudit != nil && p.session.Role != "security_audit" {
-			return s.deps.SecurityAuditRejection("security audit requires a recorded audit session", "execution_session")
 		}
 		reviews, ok := r.(eventstore.ValidatorReviewReader)
 		if !ok {
@@ -157,12 +146,6 @@ func (s *validator) prepareValidatorReviewRecord(ctx context.Context, scope hubs
 		}
 		p.evidence.Reviews = append(p.evidence.Reviews, review)
 	}
-	if request.SecurityAudit != nil {
-		p.evidence.AuditDispositions, p.auditDispositionRows, err = s.deps.PrepareValidatorAuditDispositions(ctx, scope, change.ID, request.SecurityAudit.Run)
-		if err != nil {
-			return nil, "", err
-		}
-	}
 	machine, err := changerules.ValidateValidatorReviewEvidence(scope, change, version, request, p.evidence, s.deps.NativeRejection)
 	return p, machine, err
 }
@@ -194,9 +177,6 @@ func (s *validator) lockValidatorReviewRecord(ctx context.Context, w tenantstore
 	}
 	if !reflect.DeepEqual(session, p.session) {
 		return corestore.ErrRevisionConflict
-	}
-	if request.SecurityAudit != nil {
-		return releaseaudits.LockValidatorAuditDispositions(ctx, w, scope, request.SecurityAudit.Run.ID, p.auditDispositionRows)
 	}
 	return nil
 }

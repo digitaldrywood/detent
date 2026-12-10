@@ -151,7 +151,7 @@ func (e *receiptReviewExecution) RecordValidator(_ context.Context, result gate.
 }
 
 func TestNativeReviewPublicationRetry(t *testing.T) {
-	for _, step := range []string{"security_audit", "review", "validator"} {
+	for _, step := range []string{"review", "validator"} {
 		t.Run(step, func(t *testing.T) {
 			for _, failure := range []struct {
 				name, operation string
@@ -165,20 +165,13 @@ func TestNativeReviewPublicationRetry(t *testing.T) {
 				{name: "phase rejected", operation: "phase"},
 				{name: "phase committed response lost", operation: "phase", committed: true},
 			} {
-				if step == "security_audit" && failure.operation != "" {
-					continue
-				}
 				t.Run(failure.name, func(t *testing.T) {
 					output := `{"verdict":"pass","score":1,"summary":"No findings","findings":[],"criteria_evidence":[]}`
-					if step == "security_audit" {
-						output = `{"verdict":"pass","summary":"No findings","findings":[]}`
-					}
 					var observeUsage func()
 					agent := &completedTurnBackend{fakeCodexClient: fakeCodexClient{updates: []AgentUpdate{{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 4242, GroupID: 4242, StartedAt: time.Now()}}, {Type: AgentUpdateTokenUsage, Model: "test-model", Tokens: AgentTokenUsage{InputTokens: 100, OutputTokens: 10, TotalTokens: 110}}, {Type: AgentUpdateMessageDelta, Delta: output}}}, afterTurn: func() { observeUsage() }}
 					agent.result.AuthenticationMode = "api_key"
 					cfg := config.Default()
 					cfg.Tracker.Kind = config.TrackerHubNative
-					cfg.Gate.SecurityAudit.Enabled = step == "security_audit"
 					cfg.Gate.AutomatedReview = gate.AutomatedReviewOff
 					if step == "review" {
 						cfg.Gate.AutomatedReview = gate.AutomatedReviewRequired
@@ -202,9 +195,6 @@ func TestNativeReviewPublicationRetry(t *testing.T) {
 					invoke := func(e *receiptReviewExecution) error {
 						req := RunRequest{Execution: e, Issue: connector.Issue{ID: "wi_example", Identifier: "prj_example#1"}, retainedReview: &retainedReviewWorkspace{backend: worktree, info: worktree.info}}
 						switch step {
-						case "security_audit":
-							_, err := r.auditNativeChange(t.Context(), req)
-							return err
 						case "review":
 							_, err := r.reviewNativeChange(t.Context(), req)
 							return err

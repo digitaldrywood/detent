@@ -9,9 +9,6 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
-	"github.com/digitaldrywood/detent/internal/tracker"
-	"github.com/digitaldrywood/detent/internal/workspace/gitdiff"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
 )
@@ -89,7 +86,7 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 		if err := h.VerifyLandingWorktree(ctx, info, issue, opts); err != nil {
 			return LandResult{}, err
 		}
-		if kept, ok := keptLanding(ctx, info.Path, opts.HeadSHA, baseRef); ok && (!opts.SecurityAuditRequired || kept.SecurityAudit != nil) {
+		if kept, ok := keptLanding(ctx, info.Path, opts.HeadSHA, baseRef); ok {
 			return kept, nil
 		}
 		head, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
@@ -104,18 +101,6 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 			return LandResult{}, err
 		}
 		if delivered.MergeSHA != "" {
-			if opts.SecurityAuditRequired {
-				delivered.BaseBefore = opts.SourceBaseSHA
-				auditHead := delivered.MergeSHA
-				if delivered.Incorporation != nil {
-					auditHead = delivered.Incorporation.SourceHeadSHA
-				}
-				delivered.SecurityAudit, err = h.auditDeliveredLanding(ctx, info, delivered.BaseBefore, auditHead, opts)
-				if err != nil {
-					delivered.MergeSHA = ""
-					return delivered, err
-				}
-			}
 			return delivered, RecordLanding(ctx, info, opts.HeadSHA, delivered)
 		}
 		if rejectedPush == nil {
@@ -202,9 +187,6 @@ func (h *Host) integrateNativeChange(ctx context.Context, info model.Info, issue
 			}
 		}
 	}
-	if err == nil && opts.SecurityAuditRequired {
-		result.SecurityAudit, err = h.auditIntegratedLanding(ctx, staging, base, merged, opts)
-	}
 	if err == nil {
 		result.MergeSHA = merged
 	}
@@ -276,66 +258,4 @@ func nonemptyLandingPaths(value string) []string {
 		}
 	}
 	return paths
-}
-
-func (h *Host) auditDeliveredLanding(ctx context.Context, info model.Info, base, head string, opts LandOptions) (*tracker.SecurityAuditReview, error) {
-	if !validLandingHead(base) || base == head {
-		return nil, errors.New("landing security audit requires the reviewed source base")
-	}
-	path := filepath.Join(h.Root, "landing-audit-"+info.Key)
-	if err := h.RemoveLandingWorktree(ctx, h.SourceRoot, path); err != nil {
-		return nil, err
-	}
-	if _, err := runGitAt(ctx, info.Path, "worktree", "add", "--detach", path, head); err != nil {
-		return nil, err
-	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-		if err := h.RemoveLandingWorktree(cleanup, h.SourceRoot, path); err != nil {
-			h.Logger.Warn("landing audit worktree left behind", "path", path, "error", err)
-		}
-	}()
-	return h.auditIntegratedLanding(ctx, path, base, head, opts)
-}
-
-func (h *Host) auditIntegratedLanding(ctx context.Context, path, base, head string, opts LandOptions) (*tracker.SecurityAuditReview, error) {
-	if opts.SecurityAudit == nil {
-		return nil, errors.New("landing security audit producer is unavailable")
-	}
-	if _, err := runGitAt(ctx, path, "diff", "--quiet", head, "--"); err != nil {
-		return nil, fmt.Errorf("landing security audit requires the integrated source tree: %w", err)
-	}
-	diff, err := gitdiff.FileDiffsFrom(ctx, path, base, tracker.MaxChangeDiffBytes)
-	if err != nil {
-		return nil, err
-	}
-	if diff.Truncated {
-		return nil, errors.New("landing security audit diff exceeds the source capture limit")
-	}
-	for _, file := range diff.Files {
-		if file.Patch == "" {
-			return nil, errors.New("landing security audit source patch is incomplete")
-		}
-	}
-	if diff.BaseSHA != base || diff.HeadSHA != head {
-		return nil, errors.New("landing security audit diff differs from the integrated change")
-	}
-	diff.WorkspacePath = path
-	audit, err := opts.SecurityAudit(ctx, diff)
-	if err != nil {
-		return nil, err
-	}
-	if audit == nil {
-		return nil, errors.New("landing security audit evidence is unavailable")
-	}
-	run := audit.Run
-	evaluation := securityaudit.Evaluate(run, nil, securityaudit.Key{ProjectID: run.ProjectID, Repository: opts.Repository, PRNumber: run.PRNumber, BaseSHA: base, HeadSHA: head}, "", []string{"none"})
-	if !evaluation.Allowed {
-		return nil, errors.New("landing security audit evidence differs from the integrated change")
-	}
-	if audit.Verdict != "pass" {
-		return audit, h.NewValidationError(h.ValidationStageLanding, gate.CommandResult{}, fmt.Errorf("security audit requires %s", audit.Verdict))
-	}
-	return audit, nil
 }

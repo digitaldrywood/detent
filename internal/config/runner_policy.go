@@ -82,7 +82,7 @@ func resolvePolicyDescriptor(workflow Workflow, revision, sourceDigest, configDi
 			HumanReview: cfg.Review.Human,
 			AutoPromote: cfg.Agent.AutoPromote.Enabled, AutomatedReview: g.AutomatedReview,
 			RequiredChecks: len(g.RequiredStatusChecks), Validator: g.Validator.Enabled,
-			SecurityAudit: g.SecurityAudit.Enabled, MergeMethod: cfg.Deliverable.EffectiveMergeMethod(),
+			SecurityAudit: false, MergeMethod: cfg.Deliverable.EffectiveMergeMethod(),
 			GitHubPullRequest: cfg.Deliverable.GitHubPullRequest,
 		},
 	}

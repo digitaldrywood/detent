@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -49,7 +50,7 @@ func (s *runnerRun) runTriage(ctx context.Context) (result RunResult, err error)
 	if err != nil {
 		return result, err
 	}
-	path, err := r.prepareSecurityAuditWorkspace()
+	path, err := r.prepareReadOnlyWorkspace()
 	if err != nil {
 		return result, fmt.Errorf("%w: %w", ErrWorkspacePreparation, err)
 	}
@@ -170,4 +171,16 @@ func (s *runnerRun) runTriage(ctx context.Context) (result RunResult, err error)
 	finishedAt := r.now().UTC()
 	result.Tokens.RuntimeSeconds = runtimeSeconds(startedAt, finishedAt)
 	return result, errors.Join(turnErr, r.finishSession(context.WithoutCancel(ctx), sessionID, sessionStarted, req.WorkAttemptID, req.Issue, startedAt, finishedAt, result, model, backendConfig.Kind, 1, turn, 0))
+}
+
+func (r *Runner) prepareReadOnlyWorkspace() (string, error) {
+	root := filepath.Clean(r.securityAuditRoot)
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", fmt.Errorf("create read-only workspace root: %w", err)
+	}
+	path, err := os.MkdirTemp(root, "run-")
+	if err != nil {
+		return "", fmt.Errorf("create read-only workspace: %w", err)
+	}
+	return path, nil
 }

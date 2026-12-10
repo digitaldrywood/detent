@@ -23,7 +23,6 @@ func TestApplyApprovedNativePolicy(t *testing.T) {
 			d.Gates.Kind = gate.KindCommand
 			d.Gates.AutomatedReview = gate.AutomatedReviewOff
 			d.Gates.Validator = false
-			d.Gates.SecurityAudit = true
 		}},
 		{"unknown behavior", func(_ *policy.Descriptor, b map[string]json.RawMessage) {
 			b["RetiredBehavior"] = json.RawMessage(`{"Enabled":true}`)

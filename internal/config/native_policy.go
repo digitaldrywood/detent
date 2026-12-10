@@ -287,7 +287,7 @@ func ApplyNativePolicy(workflow Workflow, descriptor policy.Descriptor) (Workflo
 		cfg.Gate.AutomatedReview = descriptor.Gates.AutomatedReview
 	}
 	cfg.Gate.Validator.Enabled = descriptor.Gates.Validator
-	cfg.Gate.SecurityAudit.Enabled = descriptor.Gates.SecurityAudit
+	cfg.Gate.SecurityAudit.Enabled = false
 	cfg.Plan.Enabled = descriptor.Gates.PlanEnabled
 	if gate.EffectivePlan(cfg.Plan).Review != descriptor.Gates.PlanReview {
 		cfg.Plan.Review = descriptor.Gates.PlanReview

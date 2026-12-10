@@ -29,7 +29,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runnersession"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -49,7 +48,7 @@ func (s *Review) ReviewChangeRecordCommand(ctx context.Context, scope hubscope.N
 	}
 	if strings.TrimSpace(request.IdempotencyKey) == "" || len(request.IdempotencyKey) > 128 || len(request.Body) > 64<<10 {
 		refusal := hubapi.NativePublicInvalid("An idempotency key of at most 128 bytes and a review body up to 64 KiB are required")
-		if len(request.Body) > 64<<10 && scope.Credential.Scope == hubapi.APIScopeWorker && request.Validator != nil && request.ImplementationReview == nil && request.SecurityAudit == nil {
+		if len(request.Body) > 64<<10 && scope.Credential.Scope == hubapi.APIScopeWorker && request.Validator != nil && request.ImplementationReview == nil {
 			return nil, s.deps.NativeRejection(refusal, "acceptance_validation", "body")
 		}
 		return nil, refusal
@@ -67,12 +66,6 @@ func (s *Review) ReviewChangeRecordCommand(ctx context.Context, scope hubscope.N
 			gate.NormalizeAttribution(&normalized)
 			*result = &normalized
 		}
-	}
-	if request.SecurityAudit != nil {
-		normalized := *request.SecurityAudit
-		normalized.Run.Findings = slices.Clone(normalized.Run.Findings)
-		securityaudit.NormalizeAttribution(&normalized.Run)
-		request.SecurityAudit = &normalized
 	}
 prepareReview:
 	if err := ctx.Err(); err != nil {
@@ -110,15 +103,6 @@ prepareReview:
 	now, err := s.deps.CurrentTime()
 	if err != nil {
 		return nil, err
-	}
-	if request.SecurityAudit != nil && request.SecurityAudit.Landing {
-		summary, err := s.deps.SelectedCandidateChangeSummary(ctx, scope, item, changeID, now)
-		if err != nil {
-			return nil, fmt.Errorf("read landing audit candidate status: %w", err)
-		}
-		if summary.Status != "reviewed" {
-			return nil, s.deps.Validator.SecurityAuditRejection("landing security audit requires a reviewed current version", "version_id")
-		}
 	}
 	if request.Bundle != nil {
 		if err := s.deps.ValidateReviewBundleRecord(ctx, scope, change, version, *request.Bundle, now); err != nil {

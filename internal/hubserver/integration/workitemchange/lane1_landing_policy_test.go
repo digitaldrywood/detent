@@ -27,6 +27,7 @@ func TestChangeLandingPreservesCompatiblePolicyEvidence(t *testing.T) {
 		{name: "unchanged", wantStatus: http.StatusOK},
 		{name: "non-gate configuration", changePolicy: func(p *policy.Descriptor) { p.ConfigDigest = policy.Digest([]byte("updated configuration")) }, wantStatus: http.StatusOK},
 		{name: "merge method", changePolicy: func(p *policy.Descriptor) { p.Gates.MergeMethod = "merge" }, wantStatus: http.StatusOK},
+		{name: "legacy security audit gate does not block landing", changePolicy: func(p *policy.Descriptor) { p.Gates.SecurityAudit = true }, wantStatus: http.StatusOK},
 		{name: "validator requirement", changePolicy: func(p *policy.Descriptor) { p.Gates.Validator = true }, wantStatus: http.StatusConflict},
 	} {
 		t.Run(test.name, func(t *testing.T) {

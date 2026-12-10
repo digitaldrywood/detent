@@ -53,15 +53,14 @@ func TestAuditDispositionSummaryPreservesReviewHistory(t *testing.T) {
 				policyID = "changed"
 			}
 			detail.Summary = SummarizeCurrentVersionWithAuditDispositions(detail, policyID, version.ReviewPolicy.ID, now, false, dispositions)
-			cleared := !test.unresolved && !test.mismatch && !test.stalePolicy && !test.wrongRun
-			if (detail.Summary.SecurityAudit == "passed") != cleared {
-				t.Fatalf("audit status = %q, want cleared=%t", detail.Summary.SecurityAudit, cleared)
+			if detail.Summary.SecurityAudit != "not_required" {
+				t.Fatalf("audit status = %q, want not_required", detail.Summary.SecurityAudit)
 			}
-			want := cleared && !test.pending
+			want := !test.pending && !test.stalePolicy
 			if (detail.Summary.Status == "reviewed") != want {
 				t.Fatalf("summary = %+v, want reviewed=%t", detail.Summary, want)
 			}
-			if state := ReviewState(detail, version.ID, version.HeadSHA); state.Reviewed != want || state.Current && state.ChangesRequested == cleared {
+			if state := ReviewState(detail, version.ID, version.HeadSHA); state.Reviewed != want || state.ChangesRequested {
 				t.Fatalf("gate = %+v, want reviewed=%t", state, want)
 			}
 			if !reflect.DeepEqual(detail.Reviews[1], review) {

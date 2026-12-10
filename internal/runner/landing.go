@@ -99,12 +99,6 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 		return nil
 	}
 	options.Authorize = authorizeLanding
-	if target.SecurityAudit && !target.GitHubPullRequest {
-		options.SecurityAuditRequired = true
-		options.SecurityAudit = func(ctx context.Context, diff workspace.FileDiffs) (*tracker.SecurityAuditReview, error) {
-			return r.auditNativeLanding(ctx, req, target, diff)
-		}
-	}
 	var result workspace.LandResult
 	defer func() {
 		if runResult.NativeLanding != nil {
@@ -121,7 +115,6 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 			}
 			runResult.NativeLanding.Packages = result.Packages
 			runResult.NativeLanding.CI = result.CI
-			runResult.NativeLanding.SecurityAudit = result.SecurityAudit
 			runResult.NativeLanding.Rebased = result.Rebased
 			if result.Gate.Command != "" {
 				runResult.NativeLanding.Gate = &result.Gate
@@ -177,17 +170,6 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 		if result.MergeSHA == "" {
 			if IsCapacityError(err) || errors.Is(err, github.ErrRateLimited) || errors.Is(err, forgeavailability.ErrUnavailable) {
 				return RunResult{WorkspaceBranch: info.Branch, NativeLanding: &NativeLanding{ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: target.HeadSHA}}, err
-			}
-			if result.SecurityAudit != nil && result.SecurityAudit.Verdict == "wait" {
-				refused := r.refusedLanding(req, target, "", result.SecurityAudit.Run.HumanAction())
-				refused.NativeLanding.SecurityAudit = result.SecurityAudit
-				refused.FinalMessage = result.SecurityAudit.Run.CompletionMessage(refused.FinalMessage)
-				return refused, nil
-			}
-			if result.SecurityAudit != nil && result.SecurityAudit.Verdict == "rework" {
-				refused := r.refusedLanding(req, target, "", result.SecurityAudit.Run.Summary)
-				refused.NativeLanding.GateFailed = true
-				return refused, nil
 			}
 			var validation *workspace.ValidationError
 			if errors.As(err, &validation) {
@@ -251,7 +233,7 @@ func (r *Runner) landNativeChange(ctx context.Context, req RunRequest, landing L
 		r.logWorkerEventLevel(slog.LevelWarn, req.Issue, "worker_native_landing_warning",
 			telemetry.WorkAttemptIDKey, req.WorkAttemptID, "change", target.ChangeID, "version", target.VersionID, "merge_sha", result.MergeSHA, "error", err.Error())
 	}
-	landed := NativeLanding{Incorporation: result.Incorporation, SecurityAudit: result.SecurityAudit, Pipeline: result.Pipeline, PipelineDropped: result.PipelineDropped, Path: result.Path, Packages: result.Packages, CI: result.CI, ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: target.HeadSHA, BaseSHA: result.BaseBefore, Landed: true, MergeSHA: result.MergeSHA, BaseRef: result.BaseRef, Method: result.Method, Rebased: result.Rebased}
+	landed := NativeLanding{Incorporation: result.Incorporation, Pipeline: result.Pipeline, PipelineDropped: result.PipelineDropped, Path: result.Path, Packages: result.Packages, CI: result.CI, ChangeID: target.ChangeID, VersionID: target.VersionID, HeadSHA: target.HeadSHA, BaseSHA: result.BaseBefore, Landed: true, MergeSHA: result.MergeSHA, BaseRef: result.BaseRef, Method: result.Method, Rebased: result.Rebased}
 	if result.Gate.Command != "" {
 		landed.Gate = &result.Gate
 	}

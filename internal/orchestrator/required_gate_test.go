@@ -20,18 +20,6 @@ func TestRequiredGateReportsConfiguredEvidence(t *testing.T) {
 		reason  string
 	}{
 		{name: "passed", state: "passed", reason: string(gate.ReasonReady)},
-		{name: "audit running", prepare: func(_ *connector.Issue, s *AutoPromoteSummary) {
-			s.SecurityAudit = securityaudit.Evaluation{Running: true}
-		}, state: "pending", reason: string(gate.ReasonSecurityAuditWait)},
-		{name: "audit missing", prepare: func(_ *connector.Issue, s *AutoPromoteSummary) {
-			s.SecurityAudit = securityaudit.Evaluation{Reason: securityaudit.ReasonMissing}
-		}, state: "pending", reason: string(gate.ReasonSecurityAuditMissing)},
-		{name: "audit failed", prepare: func(_ *connector.Issue, s *AutoPromoteSummary) {
-			s.SecurityAudit = securityaudit.Evaluation{RunID: 13, Reason: securityaudit.ReasonFailed}
-		}, state: "pending", reason: string(gate.ReasonSecurityAuditFailed)},
-		{name: "audit findings", prepare: func(_ *connector.Issue, s *AutoPromoteSummary) {
-			s.SecurityAudit = securityaudit.Evaluation{RunID: 13, Reason: securityaudit.ReasonUnresolvedFindings}
-		}, state: "failed", reason: string(gate.ReasonSecurityAuditFindings)},
 		{name: "dirty", prepare: func(_ *connector.Issue, s *AutoPromoteSummary) { s.MergeableState = "dirty" }, state: "failed", reason: string(AutoPromoteReasonMergeConflicts)},
 		{name: "review thread", prepare: func(_ *connector.Issue, s *AutoPromoteSummary) {
 			s.UnresolvedReviewThreads = []connector.PullRequestReviewThread{{}}

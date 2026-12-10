@@ -166,16 +166,16 @@ func TestPostgresAuditDispositionIdentityAndReplay(t *testing.T) {
 				t.Fatal(err)
 			}
 			state, err := connector.ReadChangeReview(ctx, string(lease.WorkItemID), changeID, versionID, version.HeadSHA)
-			if err != nil || state.Reviewed || state.Current && state.ChangesRequested == want {
-				t.Errorf("canonical gate: %+v, want audit cleared=%t: %v", state, want, err)
+			if err != nil || state.Reviewed || state.ChangesRequested {
+				t.Errorf("canonical gate: %+v, want non-blocking historical audit: %v", state, err)
 			}
 
 			if detail.Change.CurrentVersion == versionID {
 				host := &auditDispositionVersionAuthority{}
 				change := &runner.NativeChange{ChangeID: changeID, VersionID: versionID}
 				prepared, err := validation.PrepareVersion(ctx, native, host, validation.VersionState{Change: change, Diff: &tracker.AttemptDiffRequest{BaseSHA: version.BaseSHA, HeadSHA: version.HeadSHA}, Lease: lease}, "security_audit")
-				if err != nil || prepared.Version != nil || change.Reviewed || (change.SecurityAudit == nil) != want || host.humanAction == want {
-					t.Fatalf("audit consumer: prepared=%+v change=%+v human action=%t cleared=%t error=%v", prepared, change, host.humanAction, want, err)
+				if err != nil || prepared.Version != nil || change.Reviewed || change.SecurityAudit != nil || host.humanAction {
+					t.Fatalf("audit consumer: prepared=%+v change=%+v human action=%t error=%v", prepared, change, host.humanAction, err)
 				}
 			}
 		}
@@ -256,13 +256,9 @@ func TestPostgresAuditDispositionIdentityAndReplay(t *testing.T) {
 		validationChange := change
 		validationChange.CurrentVersion = versionID
 		validationReview := tracker.ReviewChange{Decision: "approved", Mutation: tracker.Mutation{FencingToken: lease.FencingToken}, SecurityAudit: &tracker.SecurityAuditReview{VersionID: versionID, SessionID: sessionID, DiffDigest: strings.Repeat("d", 64), Verdict: gate.ValidatorVerdictPass, Run: run}}
-		validationEvidence := changerules.ValidatorReviewEvidence{SourceSession: sessionID + 100, SourceMachine: "example_source", Current: f.Data[index], AuditDispositions: values}
-		if _, err := changerules.ValidateValidatorReviewEvidence(scope, validationChange, validationVersion, validationReview, validationEvidence, keepRejection); (err == nil) != (index == 0) {
-			t.Fatalf("authoritative exact-source clearing rejected: %v", err)
-		}
-		validationEvidence.AuditDispositions = nil
+		validationEvidence := changerules.ValidatorReviewEvidence{SourceSession: sessionID + 100, SourceMachine: "example_source", Current: f.Data[index]}
 		if _, err := changerules.ValidateValidatorReviewEvidence(scope, validationChange, validationVersion, validationReview, validationEvidence, keepRejection); err == nil {
-			t.Fatal("authoritative validator accepted unresolved finding")
+			t.Fatal("retired security audit review gate should be rejected")
 		}
 		wrongSource := run
 		wrongSource.HeadSHA = strings.Repeat("f", 40)

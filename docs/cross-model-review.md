@@ -2,7 +2,7 @@
 
 [Back to README](../README.md#documentation)
 
-Detent lets you assign one backend and model to implementation (`code`, `rework`, `merge`) and a different backend and model to review (`review`, `validator`, `security_audit`). You do not need to install or configure an external MCP server.
+Detent lets you assign one backend and model to implementation (`code`, `rework`, `merge`) and a different backend and model to review (`review`, `validator`). You do not need to install or configure an external MCP server.
 
 ## How it works
 
@@ -43,7 +43,7 @@ Configure the stage routing in Detent Cloud (either as an organization default o
 
 - **Cloud UI**: Open **Settings → Projects → \<project\> → Models** (or **Settings → Organization → Model selection**), enable the project override if needed, and set the **Backend**, **Model**, and **Effort ceiling** columns in the **Stages** table:
   - `code`, `rework`, `merge` → your work backend and model (for example `Antigravity` / `gemini-4-neon-medium` / `medium`).
-  - `review`, `validator`, `security_audit` → your review backend and model (for example `Claude Code` / `claude-fable-5-2` / `high`).
+  - `review`, `validator` → your review backend and model (for example `Claude Code` / `claude-fable-5-2` / `high`).
 - **MCP or HTTP API**: Read the current revision with `get_project_model_selection` (or `GET /api/v2/organizations/{org}/projects/{project}/model-selection`), then update with `update_project_model_selection` (or `PUT` to the same endpoint):
 
 ```json
@@ -57,8 +57,7 @@ Configure the stage routing in Detent Cloud (either as an organization default o
       "rework": { "backend": "antigravity", "model": "gemini-4-neon-medium", "effort": "medium", "issue_complexity": false },
       "merge": { "backend": "antigravity", "model": "gemini-4-neon-medium", "effort": "medium", "issue_complexity": false },
       "review": { "backend": "claude_code", "model": "claude-fable-5-2", "effort": "high", "issue_complexity": false },
-      "validator": { "backend": "claude_code", "model": "claude-fable-5-2", "effort": "high", "issue_complexity": false },
-      "security_audit": { "backend": "claude_code", "model": "claude-fable-5-2", "effort": "high", "issue_complexity": false }
+      "validator": { "backend": "claude_code", "model": "claude-fable-5-2", "effort": "high", "issue_complexity": false }
     }
   }
 }

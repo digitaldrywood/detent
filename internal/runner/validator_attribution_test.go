@@ -7,9 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/gate"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
@@ -59,19 +57,5 @@ func TestValidatorCommandAttributionDoesNotChangeFailure(t *testing.T) {
 				t.Fatalf("review=%#v err=%v", review, err)
 			}
 		})
-	}
-}
-
-func TestAuditRunAttributionRetainsSourceBoundProof(t *testing.T) {
-	base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
-	diagnostic := "source.go:4: invalid input"
-	observation := failureattribution.Observation{Command: "check-input", HeadSHA: head, ExitCode: 1, Output: diagnostic, Complete: true}
-	reproduction := observation
-	reproduction.HeadSHA = base
-	snapshot := securityaudit.Snapshot{BaseSHA: base, HeadSHA: head, Checks: []securityaudit.CheckComparison{{Head: observation, Base: reproduction}}}
-	execution := SecurityAuditExecution{Result: securityaudit.Result{Verdict: "fail", Findings: []securityaudit.Finding{{ID: "input", Severity: "p1", Body: diagnostic, CheckCommand: observation.Command, CheckDiagnostic: diagnostic}}}}
-	run := execution.auditRun(snapshot)
-	if run.Attribution != "independent" || run.Verdict != "fail" || len(run.Findings) != 1 || run.Findings[0].Attribution != "independent" || run.Findings[0].AttributionEvidence == nil || run.Findings[0].AttributionEvidence.BaseSHA != base || run.Findings[0].AttributionEvidence.Command != observation.Command {
-		t.Fatalf("audit outcome lost source-bound attribution: %#v", run)
 	}
 }

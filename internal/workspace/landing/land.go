@@ -14,7 +14,6 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/tracker"
-	"github.com/digitaldrywood/detent/internal/workspace/gitdiff"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/hookproc"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/model"
@@ -87,8 +86,6 @@ type LandOptions struct {
 	ReviewDispositions    []tracker.ReviewDisposition
 	ExpectedBaseSHA       string
 	SourceBaseSHA         string
-	SecurityAuditRequired bool
-	SecurityAudit         func(context.Context, gitdiff.FileDiffs) (*tracker.SecurityAuditReview, error) `json:"-"`
 	Native                bool
 	Validation            *gate.CommandResult
 	LandingMode           string
@@ -129,7 +126,6 @@ type LandOptions struct {
 
 type LandResult struct {
 	Incorporation       *tracker.LandingIncorporation   `json:"incorporation,omitempty"`
-	SecurityAudit       *tracker.SecurityAuditReview    `json:"security_audit,omitempty"`
 	Pipeline            []gate.PipelineTiming           `json:"pipeline,omitempty"`
 	PipelineDropped     int                             `json:"pipeline_dropped,omitempty"`
 	Path                string                          `json:"path,omitempty"`

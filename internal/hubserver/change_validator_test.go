@@ -71,23 +71,6 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 	implementationReview := func(r *tracker.ReviewChange) {
 		r.ImplementationReview, r.Validator = r.Validator, nil
 	}
-	blockingAudit := func(r *tracker.ReviewChange) {
-		r.SecurityAudit.Run.Verdict = "fail"
-		r.SecurityAudit.Run.Findings = []securityaudit.Finding{{ID: "auth", Severity: "p1", Body: "authorization bypass"}}
-		r.SecurityAudit.Verdict = "rework"
-		r.Decision = "changes_requested"
-	}
-	landingAudit := func(r *tracker.ReviewChange) {
-		r.SecurityAudit.Landing = true
-		r.SecurityAudit.VersionID = r.ExpectedVersionID
-		r.SecurityAudit.Run.BaseSHA = strings.Repeat("d", 40)
-		r.SecurityAudit.Run.HeadSHA = strings.Repeat("e", 40)
-	}
-	largeFindingIdentities := func(r *tracker.ReviewChange) {
-		for i := range 5800 {
-			r.SecurityAudit.Run.Findings = append(r.SecurityAudit.Run.Findings, securityaudit.Finding{ID: fmt.Sprintf("finding-%06d-%s", i, strings.Repeat("i", 64)), Status: "resolved", Severity: "p1", Body: "Resolved"})
-		}
-	}
 	multipleReceipts := func(r *tracker.ReviewChange) {
 		r.Validator.CriteriaEvidence[0] = gate.CriterionEvidence{Criterion: "Complete the requested work.", Kind: "receipt", Reference: "make check-app; npx playwright test", ReceiptIDs: []string{"timing_app", "timing_browser"}, Behavior: "Application and browser checks exercise the requested behavior"}
 		r.Validator.Commands = []gate.CommandResult{{ReceiptID: "timing_app", Command: "make check-app", HeadSHA: r.Validator.HeadSHA, TreeSHA: strings.Repeat("d", 40)}, {ReceiptID: "timing_browser", Command: "npx playwright test", HeadSHA: r.Validator.HeadSHA, TreeSHA: strings.Repeat("d", 40)}}
@@ -133,7 +116,6 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 		}, http.StatusOK, "reviewed", nil},
 
 		{"attempt changes during preparation", func(_ *tracker.ReviewChange) {}, http.StatusConflict, "needs_evidence", nil},
-		{"security audit attempt changes during preparation", func(_ *tracker.ReviewChange) {}, http.StatusConflict, "needs_evidence", nil},
 		{"required acceptance before source", func(_ *tracker.ReviewChange) {}, http.StatusUnprocessableEntity, "needs_evidence", &stageCase{mode: gate.AutomatedReviewRequired}},
 		{"required acceptance after source pass", func(_ *tracker.ReviewChange) {}, http.StatusOK, "reviewed", &stageCase{mode: gate.AutomatedReviewRequired, sourceVerdicts: []string{"pass"}}},
 		{"required acceptance after source rework", func(_ *tracker.ReviewChange) {}, http.StatusUnprocessableEntity, "needs_evidence", &stageCase{mode: gate.AutomatedReviewRequired, sourceVerdicts: []string{"rework"}}},
@@ -148,93 +130,6 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 		{"implementation review is not acceptance", implementationReview, http.StatusOK, "needs_evidence", nil},
 		{"implementation review is not human approval", implementationReview, http.StatusOK, "needs_evidence", nil},
 		{"implementation review does not leave stale human approval", implementationReview, http.StatusOK, "needs_evidence", nil},
-		{"security audit undetermined lead waits for human", func(r *tracker.ReviewChange) {
-			r.SecurityAudit.Run.Verdict = securityaudit.VerdictUndetermined
-			r.SecurityAudit.Run.Findings = []securityaudit.Finding{{ID: "auth", Certainty: securityaudit.CertaintyUndetermined, Body: "Potential p2 cross-tenant access", UnresolvedFact: "Whether the caller validates tenant authorization"}}
-			r.SecurityAudit.Verdict = "wait"
-			r.Decision = "commented"
-		}, http.StatusOK, "needs_evidence", nil},
-		{"security audit rejected lead is retained and passes", func(r *tracker.ReviewChange) {
-			r.SecurityAudit.Run.Findings = []securityaudit.Finding{{ID: "auth", Certainty: securityaudit.CertaintyDisproved, Status: "rejected", Body: "Caller enforces tenant authorization"}}
-		}, http.StatusOK, "reviewed", nil},
-		{"security audit large finding identities", largeFindingIdentities, http.StatusOK, "reviewed", nil},
-		{"security audit landing large identities", func(r *tracker.ReviewChange) {
-			landingAudit(r)
-			largeFindingIdentities(r)
-		}, http.StatusOK, "reviewed", nil},
-		{"security audit landing shared identities", func(r *tracker.ReviewChange) {
-			landingAudit(r)
-			largeFindingIdentities(r)
-			r.SecurityAudit.Run.Findings = r.SecurityAudit.Run.Findings[:300]
-		}, http.StatusOK, "reviewed", nil},
-		{"security audit landing large blocking identities", func(r *tracker.ReviewChange) {
-			landingAudit(r)
-			blockingAudit(r)
-			largeFindingIdentities(r)
-		}, http.StatusOK, "needs_evidence", nil},
-		{"security audit large summary", func(r *tracker.ReviewChange) {
-			r.SecurityAudit.Run.Summary = strings.Repeat("s", (1<<20)-(16<<10))
-		}, http.StatusOK, "reviewed", nil},
-		{"security audit large blocking findings", func(r *tracker.ReviewChange) {
-			blockingAudit(r)
-			r.SecurityAudit.Run.Findings[0].Body = strings.Repeat("f", (1<<20)-(16<<10))
-			r.SecurityAudit.Run.Findings = append(r.SecurityAudit.Run.Findings, securityaudit.Finding{ID: "resolved", Status: "resolved", Severity: "p1", Body: "Already addressed"})
-		}, http.StatusOK, "needs_evidence", nil},
-		{"security audit metered pass", func(_ *tracker.ReviewChange) {}, http.StatusOK, "reviewed", nil},
-		{"security audit run-detail backed pass", func(_ *tracker.ReviewChange) {}, http.StatusOK, "reviewed", nil},
-		{"security audit before required implementation review", func(_ *tracker.ReviewChange) {}, http.StatusOK, "needs_evidence", &stageCase{mode: gate.AutomatedReviewRequired}},
-		{"security audit blocking finding before required implementation review", blockingAudit, http.StatusOK, "needs_evidence", &stageCase{mode: gate.AutomatedReviewRequired}},
-		{"security audit stale head before required implementation review", func(r *tracker.ReviewChange) { r.SecurityAudit.Run.HeadSHA = "other" }, http.StatusUnprocessableEntity, "needs_evidence", &stageCase{mode: gate.AutomatedReviewRequired}},
-		{"security audit OS identity clock precedes audit clock", func(r *tracker.ReviewChange) {
-			r.SecurityAudit.Run.WorkerStartedAt = r.SecurityAudit.Run.StartedAt.Add(-2 * time.Second)
-		}, http.StatusOK, "reviewed", nil},
-		{"security audit OS identity clock follows audit clock", func(r *tracker.ReviewChange) {
-			r.SecurityAudit.Run.WorkerStartedAt = r.SecurityAudit.Run.CompletedAt.Add(2 * time.Second)
-		}, http.StatusOK, "reviewed", nil},
-		{"security audit missing run", func(r *tracker.ReviewChange) { r.SecurityAudit.Run.ID = 0 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"security audit missing session", func(r *tracker.ReviewChange) { r.SecurityAudit.SessionID = 0 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"security audit foreign issue", func(r *tracker.ReviewChange) { r.SecurityAudit.Run.IssueID = "wi_other" }, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"security audit foreign project", func(r *tracker.ReviewChange) { r.SecurityAudit.Run.ProjectID = "prj_other" }, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"security audit foreign session", func(r *tracker.ReviewChange) { r.SecurityAudit.Run.ID = 99 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"security audit p2 finding", func(r *tracker.ReviewChange) {
-			r.SecurityAudit.Run.Verdict = "fail"
-			r.SecurityAudit.Run.Findings = []securityaudit.Finding{{ID: "auth", Severity: "p2", Body: "Missing authorization"}}
-			r.SecurityAudit.Verdict = "rework"
-			r.Decision = "changes_requested"
-		}, http.StatusOK, "needs_evidence", nil},
-		{"security audit missing invocation", func(r *tracker.ReviewChange) { r.SecurityAudit.Run.InvocationID = "" }, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"security audit stale base", func(r *tracker.ReviewChange) { r.SecurityAudit.Run.BaseSHA = "other" }, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"security audit stale head", func(r *tracker.ReviewChange) { r.SecurityAudit.Run.HeadSHA = "other" }, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"security audit old reviewer", func(r *tracker.ReviewChange) { r.SecurityAudit.Run.ReviewerDigest = "other" }, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"security audit implementing session", func(r *tracker.ReviewChange) { r.SecurityAudit.Run.ID = 41; r.SecurityAudit.SessionID = 41 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"security audit backend failure", func(r *tracker.ReviewChange) { r.SecurityAudit.Run.ExitStatus = securityaudit.ExitStatusFailed }, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"security audit reconciliation without a provider session", func(_ *tracker.ReviewChange) {}, http.StatusOK, "reviewed", nil},
-		{"security audit reconciliation reuses implementing session", func(r *tracker.ReviewChange) { r.SecurityAudit.Run.ID = 41; r.SecurityAudit.SessionID = 41 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"security audit landing pass", landingAudit, http.StatusOK, "reviewed", nil},
-		{"security audit landing incorporated unverified proof", func(r *tracker.ReviewChange) {
-			r.SecurityAudit.Landing = true
-			r.SecurityAudit.VersionID = r.ExpectedVersionID
-		}, http.StatusOK, "reviewed", nil},
-		{"security audit landing after configuration change", landingAudit, http.StatusOK, "reviewed", nil},
-		{"security audit landing requires merge phase", landingAudit, http.StatusUnprocessableEntity, "reviewed", nil},
-		{"security audit landing requires reviewed candidate", landingAudit, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"security audit landing stale version", func(r *tracker.ReviewChange) { landingAudit(r); r.SecurityAudit.VersionID = "other" }, http.StatusUnprocessableEntity, "reviewed", nil},
-		{"security audit landing backend failure", func(r *tracker.ReviewChange) {
-			landingAudit(r)
-			r.SecurityAudit.Run.ExitStatus = securityaudit.ExitStatusFailed
-		}, http.StatusUnprocessableEntity, "reviewed", nil},
-		{"security audit landing blocking finding", func(r *tracker.ReviewChange) {
-			landingAudit(r)
-			r.SecurityAudit.Run.Verdict = "fail"
-			r.SecurityAudit.Run.Findings = []securityaudit.Finding{{ID: "auth", Severity: "p1", Body: "Authorization bypass"}}
-			r.SecurityAudit.Verdict = "rework"
-			r.Decision = "changes_requested"
-		}, http.StatusOK, "needs_evidence", nil},
-		{"security audit blocking finding", blockingAudit, http.StatusOK, "needs_evidence", nil},
-		{"security audit advisory", func(r *tracker.ReviewChange) {
-			r.SecurityAudit.Run.Verdict = "fail"
-			r.SecurityAudit.Run.Findings = []securityaudit.Finding{{ID: "advisory", Severity: "p3", Body: "advisory finding"}}
-		}, http.StatusOK, "reviewed", nil},
 		{"implementation review same session", func(r *tracker.ReviewChange) {
 			implementationReview(r)
 			r.ImplementationReview.SessionID = 41
@@ -278,18 +173,12 @@ func TestChangeValidatorSessionAuthority(t *testing.T) {
 		{"validator reconciliation for recovered source without a provider session", multipleReceipts, http.StatusOK, "reviewed", nil},
 		{"validator positive to zero self review", func(r *tracker.ReviewChange) { r.Validator.SessionID = 41 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"implementation review positive to zero self review", func(r *tracker.ReviewChange) { implementationReview(r); r.ImplementationReview.SessionID = 41 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"security audit positive to zero self review", func(r *tracker.ReviewChange) { r.SecurityAudit.SessionID, r.SecurityAudit.Run.ID = 41, 41 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"validator source zero current implementer self review", func(r *tracker.ReviewChange) { r.Validator.SessionID = 71 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"implementation review source zero current implementer self review", func(r *tracker.ReviewChange) { implementationReview(r); r.ImplementationReview.SessionID = 71 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"security audit source zero current implementer self review", func(r *tracker.ReviewChange) { r.SecurityAudit.SessionID, r.SecurityAudit.Run.ID = 71, 71 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"validator source zero same attempt self review", func(_ *tracker.ReviewChange) {}, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"implementation review source zero same attempt self review", implementationReview, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"security audit source zero same attempt self review", func(_ *tracker.ReviewChange) {}, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"implementation review for recovered source without a provider session", implementationReview, http.StatusOK, "needs_evidence", nil},
-		{"security audit for recovered source without a provider session", func(_ *tracker.ReviewChange) {}, http.StatusOK, "reviewed", nil},
 		{"validator reconciliation reuses implementing session", func(r *tracker.ReviewChange) { r.Validator.SessionID = 41 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"same machine audit session cannot validate acceptance", func(_ *tracker.ReviewChange) {}, http.StatusUnprocessableEntity, "needs_evidence", nil},
-		{"audit from another machine does not collide", func(_ *tracker.ReviewChange) {}, http.StatusOK, "reviewed", nil},
 		{"oversized acceptance body", func(r *tracker.ReviewChange) { r.Body = strings.Repeat("private-payload", 6000) }, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"missing session", func(r *tracker.ReviewChange) { r.Validator.SessionID = 0 }, http.StatusUnprocessableEntity, "needs_evidence", nil},
 		{"another head", func(r *tracker.ReviewChange) { r.Validator.HeadSHA = r.Validator.BaseSHA }, http.StatusUnprocessableEntity, "needs_evidence", nil},

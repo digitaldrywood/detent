@@ -14,7 +14,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
@@ -222,13 +221,24 @@ func TestGateWaitHelpersTolerateMissingState(t *testing.T) {
 }
 
 func reworkGateWaitTestIssue(status string) connector.Issue {
-	issue := securityAuditTestIssue()
-	issue.AssignedToWorker = true
-	issue.State = "Rework"
-	issue.PullRequest.State = "OPEN"
-	issue.PullRequest.MergeableState = "clean"
-	issue.PullRequest.CIStatus = "success"
-	issue.Comments = []connector.IssueComment{{Body: fmt.Sprintf("## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: %s\nblockers: []\nhuman_action: null\n```", status)}}
+	issue := connector.Issue{
+		ID:               "issue-rework-gate",
+		Identifier:       "example-org/example-project#42",
+		URL:              "https://github.com/example-org/example-project/issues/42",
+		Title:            "Rework gate wait",
+		State:            "Rework",
+		AssignedToWorker: true,
+		PullRequest: &connector.PullRequest{
+			Number:         42,
+			URL:            "https://github.com/example-org/example-project/pull/42",
+			State:          "OPEN",
+			BaseSHA:        strings.Repeat("a", 40),
+			HeadSHA:        strings.Repeat("b", 40),
+			MergeableState: "clean",
+			CIStatus:       "success",
+		},
+		Comments: []connector.IssueComment{{Body: fmt.Sprintf("## Codex Workpad\n\n```detent-status\nschema: 1\nstatus: %s\nblockers: []\nhuman_action: null\n```", status)}},
+	}
 	return issue
 }
 
@@ -236,29 +246,20 @@ func assertReworkGateWaitSafety(t *testing.T, stateIndex uint8, mergeIndex uint8
 	t.Helper()
 	statuses := []string{workpad.StatusComplete, workpad.StatusBlocked, workpad.StatusInProgress, ""}
 	mergeabilities := []string{"clean", "dirty", "conflicting"}
-	severities := []string{"p1", "p2", "p3", ""}
 	status := statuses[int(stateIndex)%len(statuses)]
 	mergeability := mergeabilities[int(mergeIndex)%len(mergeabilities)]
-	severity := severities[int(severityIndex)%len(severities)]
 	issue := reworkGateWaitTestIssue(status)
 	issue.PullRequest.MergeableState = mergeability
 	issue.WorkpadSignal = &workpad.Signal{Source: workpad.SourceStructured, Status: status}
-	run := securityAuditPassingRun(issue)
-	if severity != "" {
-		run.Verdict = securityaudit.VerdictFail
-		run.Findings = []securityaudit.Finding{{ID: "repair", Severity: severity}}
-	}
-	key := securityaudit.Key{ProjectID: run.ProjectID, Repository: run.Repository, PRNumber: run.PRNumber, BaseSHA: run.BaseSHA, HeadSHA: run.HeadSHA}
-	audit := securityaudit.Evaluate(run, nil, key, run.ServiceIdentity, []string{"p1", "p2"})
-	cfg := normalizeConfig(Config{ActiveStates: []string{"Rework"}, AutoPromote: AutoPromoteConfig{Enabled: true, GateWaitState: autoPromoteGateWaitSource, Gate: gate.Config{Kind: gate.KindCommand, SecurityAudit: gate.SecurityAuditConfig{Enabled: true, BlockOn: []string{"p1", "p2"}}}}})
-	decision := implementCompletionProgressDecision{Issue: issue, Outcome: store.WorkAttemptTerminalNoProgress, WorkpadStatus: status, SecurityAudit: audit, CurrentSignature: autoPromoteReworkSignature{PRNumber: int64(issue.PullRequest.Number), HeadSHA: issue.PullRequest.HeadSHA}, WorkspaceDiffStats: DiffStats{Status: "clean"}}
+	cfg := normalizeConfig(Config{ActiveStates: []string{"Rework"}, AutoPromote: AutoPromoteConfig{Enabled: true, GateWaitState: autoPromoteGateWaitSource, Gate: gate.Config{Kind: gate.KindCommand}}})
+	decision := implementCompletionProgressDecision{Issue: issue, Outcome: store.WorkAttemptTerminalNoProgress, WorkpadStatus: status, CurrentSignature: autoPromoteReworkSignature{PRNumber: int64(issue.PullRequest.Number), HeadSHA: issue.PullRequest.HeadSHA}, WorkspaceDiffStats: DiffStats{Status: "clean"}}
 	if !metadata {
 		decision.WorkpadStatus = ""
 	}
 	got, reason := completedReworkGateWaitProgress(Running{Issue: issue}, decision, cfg, FinalStateCompleted)
-	wantWait := metadata && status == workpad.StatusComplete && mergeability == "clean" && (severity == "" || severity == "p3")
+	wantWait := metadata && status == workpad.StatusComplete && mergeability == "clean"
 	if (reason != "") != wantWait || (got.Outcome == store.WorkAttemptTerminalSuccess) != wantWait {
-		t.Fatalf("status=%s mergeability=%s severity=%s metadata=%t: outcome=%s reason=%s wantWait=%t", status, mergeability, severity, metadata, got.Outcome, reason, wantWait)
+		t.Fatalf("status=%s mergeability=%s severityIndex=%d metadata=%t: outcome=%s reason=%s wantWait=%t", status, mergeability, severityIndex, metadata, got.Outcome, reason, wantWait)
 	}
 }
 
@@ -283,14 +284,11 @@ func TestReworkGateWaitReloadReconcilesRepairs(t *testing.T) {
 	for _, tt := range []struct {
 		name         string
 		mergeability string
-		severity     string
 		status       string
 		wantWait     bool
 	}{
 		{name: "valid completed wait", mergeability: "clean", status: workpad.StatusComplete, wantWait: true},
 		{name: "dirty to dirty", mergeability: "dirty", status: workpad.StatusComplete},
-		{name: "configured P2 remains unresolved", mergeability: "clean", severity: "p2", status: workpad.StatusComplete},
-		{name: "nonblocking P3", mergeability: "clean", severity: "p3", status: workpad.StatusComplete, wantWait: true},
 		{name: "blocked Workpad", mergeability: "clean", status: workpad.StatusBlocked},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -308,23 +306,15 @@ func TestReworkGateWaitReloadReconcilesRepairs(t *testing.T) {
 			if err := db.CompleteWorkAttempt(ctx, store.WorkAttemptCompletion{AttemptID: id, CompletedAt: now, TerminalState: store.WorkAttemptTerminalSuccess, WorkerMetadataJSON: attempt.WorkerMetadataJSON}); err != nil {
 				t.Fatal(err)
 			}
-			run := securityAuditPassingRun(issue)
-			run.RecordedAt = now
-			if tt.severity != "" {
-				run.Verdict = securityaudit.VerdictFail
-				run.Findings = []securityaudit.Finding{{ID: "repair", Severity: tt.severity, Body: "Repair the configured blocking finding."}}
+			cfg := normalizeConfig(Config{
+				ActiveStates: []string{"Todo", "In Progress", "Rework"},
+				AutoPromote:  AutoPromoteConfig{Enabled: true, GateWaitState: autoPromoteGateWaitSource, Gate: gate.Config{Kind: gate.KindCommand}},
+			})
+			orch := &Orchestrator{
+				cfg:          cfg,
+				connector:    &implementProgressConnector{hydrated: issue, refreshed: issue},
+				workAttempts: db,
 			}
-			if _, err := db.RecordSecurityAuditRun(ctx, run); err != nil {
-				t.Fatal(err)
-			}
-			orch := securityAuditTestOrchestrator(db)
-			orch.cfg.ActiveStates = []string{"Todo", "In Progress", "Rework"}
-			orch.cfg.AutoPromote.Enabled = true
-			orch.cfg.AutoPromote.GateWaitState = autoPromoteGateWaitSource
-			orch.cfg.AutoPromote.Gate.SecurityAudit.BlockOn = []string{"p1", "p2"}
-			orch.cfg = normalizeConfig(orch.cfg)
-			orch.connector = &implementProgressConnector{hydrated: issue, refreshed: issue}
-			orch.workAttempts = db
 			for _, cached := range []bool{false, true} {
 				state := newState(orch.cfg)
 				if cached {
@@ -334,9 +324,6 @@ func TestReworkGateWaitReloadReconcilesRepairs(t *testing.T) {
 				decision := orch.dispatchPlanner().dispatchableIssueDecision(issue, &state, false, now.Add(time.Hour), "")
 				if wait := decision.reason == dispatchSkipAwaitingGate; wait != tt.wantWait || decision.dispatchable == tt.wantWait {
 					t.Fatalf("cached=%t dispatch=%#v, want wait=%t", cached, decision, tt.wantWait)
-				}
-				if tt.severity == "p2" && state.RequiredGates[issue.ID].State != "failed" {
-					t.Fatalf("audit gate = %#v", state.RequiredGates[issue.ID])
 				}
 			}
 		})
@@ -390,7 +377,7 @@ func TestReworkGateWaitRestoreDispatchesCurrentHeadValidatorRework(t *testing.T)
 				ProjectID:     "detent",
 				IssueID:       issue.ID,
 				HeadSHA:       issue.PullRequest.HeadSHA,
-				Repository:    "digitaldrywood/detent",
+				Repository:    "example-org/example-project",
 				BaseSHA:       issue.PullRequest.BaseSHA,
 				DiffDigest:    "digest-rework",
 				ContextDigest: validatorStageIdentityForIssue(issue).ContextDigest,

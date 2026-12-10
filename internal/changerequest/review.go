@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
-	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/policy"
@@ -242,7 +241,7 @@ func CompatiblePolicyIdentities(version *CompatibilityVersion, approved Compatib
 }
 
 func gatesSatisfied(version, current CompatibilityGates) bool {
-	if current.Validator && !version.Validator || current.SecurityAudit && !version.SecurityAudit ||
+	if current.Validator && !version.Validator ||
 		current.HumanReview && !version.HumanReview || current.PlanEnabled && !version.PlanEnabled ||
 		current.GitHubPullRequest && !version.GitHubPullRequest ||
 		current.AutomatedReview == gate.AutomatedReviewRequired && version.AutomatedReview != gate.AutomatedReviewRequired {
@@ -285,42 +284,13 @@ func summarize(detail tracker.ChangeDetail, policyID, reviewPolicyID string, now
 	if !current.ReviewPolicy.RequireReview {
 		summary.NativeReview = "not_required"
 	}
-	summary.SecurityAudit = "pending"
-	if !current.Policy.Gates.SecurityAudit {
-		summary.SecurityAudit = "not_required"
-	}
-	auditBlocked := false
-	auditPassed := !current.Policy.Gates.SecurityAudit
+	summary.SecurityAudit = "not_required"
 	validatorPassed := !current.Policy.Gates.Validator
 	implementationReviewed := current.Policy.Gates.AutomatedReview != gate.AutomatedReviewRequired
 	latest := map[string]string{}
 	staleApproval := priorApproval
 	for _, review := range detail.Reviews {
 		if review.SecurityAudit != nil {
-			if review.VersionID == current.ID {
-				run := review.SecurityAudit.Run
-				key := securityaudit.Key{ProjectID: string(detail.Change.ProjectID), Repository: current.Repository, PRNumber: run.PRNumber, BaseSHA: current.BaseSHA, HeadSHA: current.HeadSHA}
-				evaluation := securityaudit.Evaluate(run, nil, key, "", []string{"none"})
-				allowed := evaluation.Allowed && review.Decision == "approved"
-				if values := dispositions[run.ID]; len(values) > 0 {
-					workflow, err := config.ApplyNativePolicy(config.Workflow{Config: config.Default()}, current.Policy)
-					allowed = false
-					if err == nil {
-						matched := make([]securityaudit.Disposition, 0, len(values))
-						for _, value := range values {
-							if value.AuditRunID == run.ID {
-								matched = append(matched, value)
-							}
-						}
-						evaluation = securityaudit.Evaluate(run, matched, key, securityaudit.ServiceIdentity(string(detail.Change.ProjectID)), workflow.Config.Gate.SecurityAudit.BlockOn)
-						allowed = evaluation.Allowed
-					}
-				}
-				auditBlocked = auditBlocked || review.Decision == "changes_requested" && !allowed
-				if !review.SecurityAudit.Landing {
-					auditPassed = allowed
-				}
-			}
 			continue
 		}
 
@@ -384,14 +354,11 @@ func summarize(detail tracker.ChangeDetail, policyID, reviewPolicyID string, now
 			summary.Checks = "missing"
 		}
 	}
-	if current.Policy.Gates.SecurityAudit && !auditBlocked && auditPassed && policyID == current.PolicyID && reviewPolicyID == current.ReviewPolicy.ID {
-		summary.SecurityAudit = "passed"
-	}
 	checksSatisfied := slices.Contains([]string{"success", "not_required"}, summary.Checks)
 	if !checksSatisfied {
 		summary.Messages = append(summary.Messages, "Current version checks are "+summary.Checks+". Missing or stale evidence does not pass review.")
 	}
-	if !auditBlocked && auditPassed && validatorPassed && implementationReviewed && checksSatisfied && slices.Contains([]string{"approved", "not_required"}, summary.NativeReview) {
+	if validatorPassed && implementationReviewed && checksSatisfied && slices.Contains([]string{"approved", "not_required"}, summary.NativeReview) {
 		summary.Status = "reviewed"
 	}
 	if policyID != current.PolicyID || reviewPolicyID != current.ReviewPolicy.ID {
@@ -425,7 +392,7 @@ func ReviewState(detail tracker.ChangeDetail, versionID, headSHA string) connect
 			}
 		}
 	}
-	sourceRework, validatorRework, auditRework := false, false, false
+	sourceRework, validatorRework := false, false
 	var unsatisfiableCriteria []string
 	for _, review := range detail.Reviews {
 		if review.VersionID != versionID {
@@ -440,11 +407,9 @@ func ReviewState(detail tracker.ChangeDetail, versionID, headSHA string) connect
 				unsatisfiableCriteria = review.Validator.UnsatisfiableCriteria()
 			}
 			validatorRework = review.Validator.Verdict != gate.ValidatorVerdictPass && len(unsatisfiableCriteria) == 0
-		case review.SecurityAudit != nil:
-			auditRework = auditRework || review.Decision == "changes_requested" && detail.Summary.SecurityAudit != "passed" && detail.Summary.Status != "landed"
 		}
 	}
-	result.ChangesRequested = result.ChangesRequested || sourceRework || validatorRework || auditRework
+	result.ChangesRequested = result.ChangesRequested || sourceRework || validatorRework
 	result.UnsatisfiableCriteria = unsatisfiableCriteria
 	result.Reviewed = (detail.Summary.Status == "reviewed" || detail.Summary.Status == "landed") && !result.ChangesRequested && !result.CriteriaWait()
 	return result

@@ -135,22 +135,20 @@ func TestEffectiveSelectsGateDefaults(t *testing.T) {
 	}
 }
 
-func TestEffectiveSecurityAuditDefaults(t *testing.T) {
+func TestEffectiveSecurityAuditDisabled(t *testing.T) {
 	t.Parallel()
 
 	cfg := DefaultConfig().SecurityAudit
-	if !cfg.Enabled || cfg.MaxAttempts != DefaultSecurityAuditMaxAttempts || cfg.TurnTimeoutMS != DefaultSecurityAuditTurnTimeoutMS {
-		t.Fatalf("SecurityAudit = %#v", cfg)
+	if cfg.Enabled {
+		t.Fatalf("default SecurityAudit.Enabled = true, want false")
 	}
-	if cfg.MaxDiffBytes == nil || *cfg.MaxDiffBytes != securityaudit.DefaultMaxDiffBytes {
-		t.Fatalf("SecurityAudit.MaxDiffBytes = %v", cfg.MaxDiffBytes)
-	}
-	if !slices.Equal(cfg.BlockOn, []string{"p1", "p2"}) {
-		t.Fatalf("SecurityAudit.BlockOn = %#v", cfg.BlockOn)
+	effective := Effective(Config{SecurityAudit: SecurityAuditConfig{Enabled: true}}).SecurityAudit
+	if effective.Enabled {
+		t.Fatalf("effective SecurityAudit.Enabled = true, want false")
 	}
 }
 
-func TestEvaluateSecurityAudit(t *testing.T) {
+func TestEvaluateSecurityAuditRetired(t *testing.T) {
 	t.Parallel()
 
 	base := Summary{
@@ -162,48 +160,25 @@ func TestEvaluateSecurityAudit(t *testing.T) {
 		SecurityAudit: SecurityAuditConfig{Enabled: true},
 	}
 
-	tests := []struct {
+	for _, tt := range []struct {
 		name       string
 		evaluation securityaudit.Evaluation
-		want       Decision
 	}{
-		{
-			name:       "missing waits",
-			evaluation: securityaudit.Evaluation{Reason: securityaudit.ReasonMissing},
-			want:       Decision{Action: ActionWait, Reason: ReasonSecurityAuditMissing},
-		},
-		{
-			name:       "backend failure waits",
-			evaluation: securityaudit.Evaluation{Reason: securityaudit.ReasonFailed},
-			want:       Decision{Action: ActionWait, Reason: ReasonSecurityAuditFailed},
-		},
-		{
-			name: "finding reworks",
-			evaluation: securityaudit.Evaluation{
-				Reason:   securityaudit.ReasonUnresolvedFindings,
-				Findings: []securityaudit.Finding{{Severity: "p1", Body: "Bypass", Path: "auth.go", Line: 12}},
-			},
-			want: Decision{
-				Action:   ActionRework,
-				Reason:   ReasonSecurityAuditFindings,
-				Findings: []Finding{{Attribution: "unknown", Severity: "p1", Body: "Bypass", Path: "auth.go", Line: 12}},
-			},
-		},
-		{
-			name:       "trusted exact head continues",
-			evaluation: securityaudit.Evaluation{Allowed: true, Reason: securityaudit.ReasonReady},
-			want:       Decision{Action: ActionPass, Reason: ReasonReady},
-		},
-	}
-
-	for _, tt := range tests {
+		{name: "missing passes", evaluation: securityaudit.Evaluation{Reason: securityaudit.ReasonMissing}},
+		{name: "backend failure passes", evaluation: securityaudit.Evaluation{Reason: securityaudit.ReasonFailed}},
+		{name: "findings pass", evaluation: securityaudit.Evaluation{
+			Reason:   securityaudit.ReasonUnresolvedFindings,
+			Findings: []securityaudit.Finding{{Severity: "p1", Body: "Bypass", Path: "auth.go", Line: 12}},
+		}},
+		{name: "ready passes", evaluation: securityaudit.Evaluation{Allowed: true, Reason: securityaudit.ReasonReady}},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			summary := base
 			summary.SecurityAudit = tt.evaluation
 			got := Evaluate(cfg, nil, summary, time.Now(), EvaluationOptions{})
-			if got.Action != tt.want.Action || got.Reason != tt.want.Reason || !slices.Equal(got.Findings, tt.want.Findings) {
-				t.Fatalf("Evaluate() = %#v, want %#v", got, tt.want)
+			if got.Action != ActionPass || got.Reason != ReasonReady {
+				t.Fatalf("Evaluate() = %#v, want pass/ready", got)
 			}
 		})
 	}
