@@ -444,6 +444,7 @@ type AttemptDiff struct {
 	CreatedAt             time.Time
 	ManifestExpired       bool
 	BodyReferencesIndexed bool
+	SupersededAt          *time.Time
 }
 
 type AttemptDiffBodyReference struct {

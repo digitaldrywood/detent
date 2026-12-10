@@ -503,7 +503,7 @@ type fanOutTransport struct {
 }
 
 func (f *fanOutTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	if strings.HasPrefix(request.URL.Path, "/internal/v1/attachments/") {
+	if strings.HasPrefix(request.URL.Path, "/internal/v1/attachments/") || request.URL.Path == "/internal/v1/diff-bodies/prune" {
 		recorder := httptest.NewRecorder()
 		recorder.WriteHeader(http.StatusServiceUnavailable)
 		return recorder.Result(), nil
