@@ -1895,6 +1895,16 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 	if err := run.selectBackendAndIdentity(ctx); err != nil {
 		return RunResult{}, err
 	}
+	if run.workflow.Config.Tracker.Kind == config.TrackerHubNative {
+		resolved, err := approvedinputs.Resolve(ctx, run.info.Path, run.workflow)
+		if err != nil {
+			return RunResult{}, err
+		}
+		resolved.ApplyPromptOptions(&run.promptOptions)
+		if resolved.Pricing != nil {
+			ctx = approvedinputs.WithPricing(ctx, resolved.Pricing)
+		}
+	}
 	if result, refused, err := run.prepareResumeAndAdmission(ctx); refused || err != nil {
 		return result, err
 	}
@@ -1906,16 +1916,6 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		}
 		if err := run.finishNativeExecutionSetup(ctx); err != nil {
 			return RunResult{}, err
-		}
-	}
-	if run.workflow.Config.Tracker.Kind == config.TrackerHubNative {
-		resolved, err := approvedinputs.Resolve(ctx, run.info.Path, run.workflow)
-		if err != nil {
-			return RunResult{}, err
-		}
-		resolved.ApplyPromptOptions(&run.promptOptions)
-		if resolved.Pricing != nil {
-			ctx = approvedinputs.WithPricing(ctx, resolved.Pricing)
 		}
 	}
 	if run.planPhase {
@@ -4327,6 +4327,7 @@ func (r *Runner) checkDispatchBudget(ctx context.Context, checker BudgetChecker,
 		Model:      model,
 		Now:        now,
 		Estimate:   estimate,
+		Pricing:    approvedinputs.PricingFromContext(ctx),
 	})
 	if err != nil {
 		return RunResult{}, false, fmt.Errorf("check dispatch budget: %w", err)

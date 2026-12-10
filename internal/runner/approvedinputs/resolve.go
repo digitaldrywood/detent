@@ -337,8 +337,8 @@ func Resolve(ctx context.Context, workspacePath string, workflow config.Workflow
 	return result, nil
 }
 
-func runGitBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	out, err := gitexec.Run(ctx, dir, args...)
+func readPinnedGitBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	out, err := gitexec.ReadPublicationSource(ctx, dir, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +376,7 @@ func isGitCommitSHA(value string) bool {
 }
 
 func ensureGitRevision(ctx context.Context, dir, revision string) error {
-	if _, err := runGitBytes(ctx, dir, "cat-file", "-e", revision+"^{commit}"); err == nil {
+	if _, err := readPinnedGitBytes(ctx, dir, "cat-file", "-e", revision+"^{commit}"); err == nil {
 		return nil
 	}
 	release, err := workspace.AcquireGitCommonDirLock(ctx, dir)
@@ -384,11 +384,11 @@ func ensureGitRevision(ctx context.Context, dir, revision string) error {
 		return fmt.Errorf("pinned commit unavailable: %w", err)
 	}
 	defer release()
-	if _, err := runGitBytes(ctx, dir, "cat-file", "-e", revision+"^{commit}"); err == nil {
+	if _, err := readPinnedGitBytes(ctx, dir, "cat-file", "-e", revision+"^{commit}"); err == nil {
 		return nil
 	}
-	_, fetchErr := runGitBytes(ctx, dir, "fetch", "--no-write-fetch-head", "--no-tags", "origin", revision)
-	if _, err := runGitBytes(ctx, dir, "cat-file", "-e", revision+"^{commit}"); err != nil {
+	_, fetchErr := gitexec.Run(ctx, dir, "fetch", "--no-write-fetch-head", "--no-tags", "origin", revision)
+	if _, err := readPinnedGitBytes(ctx, dir, "cat-file", "-e", revision+"^{commit}"); err != nil {
 		if fetchErr != nil {
 			return fmt.Errorf("pinned commit unavailable: %w", errors.Join(err, fetchErr))
 		}
@@ -429,7 +429,7 @@ func parseGitTreeEntries(raw []byte) []gitTreeEntry {
 }
 
 func readGitBlob(ctx context.Context, dir, revision, relPath string) ([]byte, error) {
-	rawTree, err := runGitBytes(ctx, dir, "ls-tree", "-z", revision, "--", relPath)
+	rawTree, err := readPinnedGitBytes(ctx, dir, "ls-tree", "-z", revision, "--", relPath)
 	if err != nil {
 		return nil, err
 	}
@@ -441,11 +441,11 @@ func readGitBlob(ctx context.Context, dir, revision, relPath string) ([]byte, er
 	if entry.kind != "blob" || (entry.mode != "100644" && entry.mode != "100755") {
 		return nil, fmt.Errorf("entry is not a regular file (mode %s, type %s)", entry.mode, entry.kind)
 	}
-	return runGitBytes(ctx, dir, "cat-file", "blob", entry.oid)
+	return readPinnedGitBytes(ctx, dir, "cat-file", "blob", entry.oid)
 }
 
 func readGitSkillsDir(ctx context.Context, dir, revision, relDir string) (fstest.MapFS, map[string][]byte, error) {
-	dirTree, err := runGitBytes(ctx, dir, "ls-tree", "-z", revision, "--", relDir)
+	dirTree, err := readPinnedGitBytes(ctx, dir, "ls-tree", "-z", revision, "--", relDir)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -456,7 +456,7 @@ func readGitSkillsDir(ctx context.Context, dir, revision, relDir string) (fstest
 	if dirEntries[0].kind != "tree" {
 		return nil, nil, fmt.Errorf("entry is not a directory (type %s)", dirEntries[0].kind)
 	}
-	childrenRaw, err := runGitBytes(ctx, dir, "ls-tree", "-z", revision, relDir+"/")
+	childrenRaw, err := readPinnedGitBytes(ctx, dir, "ls-tree", "-z", revision, relDir+"/")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -471,7 +471,7 @@ func readGitSkillsDir(ctx context.Context, dir, revision, relDir string) (fstest
 		if strings.ToLower(path.Ext(entry.name)) != ".md" {
 			continue
 		}
-		raw, err := runGitBytes(ctx, dir, "cat-file", "blob", entry.oid)
+		raw, err := readPinnedGitBytes(ctx, dir, "cat-file", "blob", entry.oid)
 		if err != nil {
 			return nil, nil, err
 		}

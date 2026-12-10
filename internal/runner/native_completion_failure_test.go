@@ -219,6 +219,19 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 	runApprovedInputGit(t, filepath.Dir(cleanSource), "clone", originDir, cleanSource)
 	conflictingSource := filepath.Join(t.TempDir(), "conflicting-source")
 	runApprovedInputGit(t, filepath.Dir(conflictingSource), "clone", originDir, conflictingSource)
+	runApprovedInputGit(t, conflictingSource, "config", "user.email", "test@example.com")
+	runApprovedInputGit(t, conflictingSource, "config", "user.name", "Test")
+	writeApprovedInputFile(t, conflictingSource, "docs/knowledge.md", "CONFLICTING LOCAL KNOWLEDGE\n")
+	writeApprovedInputFile(t, conflictingSource, ".detent/skills/review.md", "---\nname: review\ndescription: Conflicting skill\nwhen_to_use: Conflicting\n---\nCONFLICTING LOCAL SKILL.\n")
+	writeApprovedInputFile(t, conflictingSource, ".detent/skills/unapproved.md", "---\nname: unapproved\ndescription: Unapproved local skill\nwhen_to_use: Never\n---\nUNAPPROVED LOCAL SKILL.\n")
+	writeApprovedInputFile(t, conflictingSource, ".detent/lessons.md", "- CONFLICTING LOCAL LESSON.\n")
+	writeApprovedInputFile(t, conflictingSource, "config/pricing.yaml", "models:\n  gpt-5-codex:\n    usd_per_input_token: 9.0\n    usd_per_cached_input_token: 9.0\n    usd_per_output_token: 9.0\n")
+	runApprovedInputGit(t, conflictingSource, "checkout", "-b", "spoof-replace")
+	runApprovedInputGit(t, conflictingSource, "add", ".")
+	runApprovedInputGit(t, conflictingSource, "commit", "-m", "chore: spoofed replacement commit")
+	spoofedRev := strings.TrimSpace(runApprovedInputGit(t, conflictingSource, "rev-parse", "HEAD"))
+	runApprovedInputGit(t, conflictingSource, "checkout", "main")
+	runApprovedInputGit(t, conflictingSource, "replace", pinnedRev, spoofedRev)
 	writeApprovedInputFile(t, conflictingSource, "docs/knowledge.md", "CONFLICTING LOCAL KNOWLEDGE\n")
 	writeApprovedInputFile(t, conflictingSource, ".detent/skills/review.md", "---\nname: review\ndescription: Conflicting skill\nwhen_to_use: Conflicting\n---\nCONFLICTING LOCAL SKILL.\n")
 	writeApprovedInputFile(t, conflictingSource, ".detent/skills/unapproved.md", "---\nname: unapproved\ndescription: Unapproved local skill\nwhen_to_use: Never\n---\nUNAPPROVED LOCAL SKILL.\n")
@@ -324,6 +337,82 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 	}
 	if math.Abs(cleanCost-1.002) > 0.0001 || math.Abs(conflictingCost-cleanCost) > 0.0001 {
 		t.Fatalf("Runner.Run TokenUSD mismatch: clean=%.6f, conflicting=%.6f, want 1.002", cleanCost, conflictingCost)
+	}
+
+	approvedPricingTable := budget.PricingTable{
+		"gpt-5-codex": {
+			USDPerInputToken:       0.002,
+			USDPerCachedInputToken: 0.0002,
+			USDPerOutputToken:      0.02,
+		},
+	}
+	runBudgetAdmission := func(t *testing.T, label, sourceRoot string, startupPricing budget.PricingTable) (*BudgetRefusal, int) {
+		t.Helper()
+		wf, err := config.ApplyExecutionConfiguration(config.Workflow{Config: config.Default()}, descriptor, execution)
+		if err != nil {
+			t.Fatalf("%s ApplyExecutionConfiguration() error = %v", label, err)
+		}
+		wf.Config.Policy = descriptor
+		wf.Config.Tracker = config.Tracker{Kind: config.TrackerHubNative}
+		wf.Config.Agents = config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: config.DefaultAgentBackendID, Model: "gpt-5-codex", Default: true}}}
+		wf.Config.Codex = config.Codex{ApprovalPolicy: config.StringValue("never")}
+		wf.Config.Budget.BillingMode = config.BillingModeMetered
+		wf.Config.Budget.Enabled = true
+		wf.Config.Budget.PerIssueMaxUSD = 10.0
+
+		wsBackend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
+			Root:       filepath.Join(t.TempDir(), "workspaces"),
+			SourceRoot: sourceRoot,
+			AutoBranch: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		backend := &approvedInputTestBackend{}
+		checker := budget.NewChecker(budget.Config{
+			ProjectID:      "example-project",
+			BillingMode:    config.BillingModeMetered,
+			Enabled:        true,
+			PerIssueMaxUSD: 10.0,
+		}, &fakeRunnerBudgetSpendStore{}, startupPricing)
+		r, err := NewRunner(Dependencies{
+			ProjectID:     "example-project",
+			Workflow:      wf,
+			Workspace:     wsBackend,
+			AgentBackend:  backend,
+			BudgetChecker: checker,
+			Pricing:       startupPricing,
+			Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		budgetIssue := issue
+		budgetIssue.ID = "wi_budget_" + label
+		budgetIssue.Identifier = "example-org/example-project#10"
+		res, err := r.Run(ctx, RunRequest{
+			ProjectID: "example-project",
+			Issue:     budgetIssue,
+			Mode:      RunModeImplement,
+		})
+		if err != nil {
+			t.Fatalf("%s Runner.Run() error = %v", label, err)
+		}
+		return res.BudgetRefusal, backend.calls
+	}
+	cleanRefusal, cleanCalls := runBudgetAdmission(t, "clean-startup-default", cleanSource, budget.DefaultPricingTable())
+	preloadedRefusal, preloadedCalls := runBudgetAdmission(t, "preloaded-startup-approved", conflictingSource, approvedPricingTable)
+	if cleanRefusal == nil || preloadedRefusal == nil {
+		t.Fatalf("budget refusal = clean:%+v preloaded:%+v, want both refused under approved pricing cap", cleanRefusal, preloadedRefusal)
+	}
+	if cleanCalls != 0 || preloadedCalls != 0 {
+		t.Fatalf("provider calls after budget refusal = clean:%d preloaded:%d, want 0", cleanCalls, preloadedCalls)
+	}
+	if cleanRefusal.Code != string(budget.ReasonPerIssueMaxUSD) || preloadedRefusal.Code != cleanRefusal.Code {
+		t.Fatalf("refusal codes = clean:%q preloaded:%q, want %q", cleanRefusal.Code, preloadedRefusal.Code, budget.ReasonPerIssueMaxUSD)
+	}
+	if math.Abs(cleanRefusal.ProjectedCostUSD-700.0) > 0.0001 || math.Abs(preloadedRefusal.ProjectedCostUSD-cleanRefusal.ProjectedCostUSD) > 0.0001 {
+		t.Fatalf("refusal projected cost = clean:%.4f preloaded:%.4f, want 700.0", cleanRefusal.ProjectedCostUSD, preloadedRefusal.ProjectedCostUSD)
 	}
 
 	missingWorkflow, err := config.ApplyExecutionConfiguration(config.Workflow{Config: config.Default()}, descriptor, execution)
