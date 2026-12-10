@@ -225,8 +225,8 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		t.Fatalf("ProbeExpiresAt after renew = %s, want %s", listRenewed.Items[0].ProbeExpiresAt, renewed.ExpiresAt)
 	}
 
-	// Advance controlled clock past probe expiry: expiry allows progress and explains why it is due.
-	setNow(renewed.ExpiresAt.Add(time.Second))
+	// Advance controlled clock to the probe expiry boundary: expiry allows progress and explains why it is due.
+	setNow(renewed.ExpiresAt)
 	publishAll()
 	var listExpired tracker.ProviderOutageList
 	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listExpired)
@@ -234,21 +234,73 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		t.Fatalf("expired probe read = %+v, want eligible probe_claim_expired", listExpired.Items)
 	}
 
-	// Delayed claim_probe from the expired lease must be refused and must not refresh probe TTL before runner A2 claims.
-	delayedExpiredClaim := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
-		Action:       "claim_probe",
-		Scope:        codexScope,
-		ProbeIssueID: string(issueA1.WorkItemID),
-		LeaseID:      lease1.ID,
-		FencingToken: int64(lease1.FencingToken),
-	})
-	if delayedExpiredClaim.Code != http.StatusConflict {
-		t.Fatalf("delayed claim_probe with expired lease status = %d, want 409 (body=%s)", delayedExpiredClaim.Code, delayedExpiredClaim.Body.String())
+	// Delayed claim_probe and late probe results from the expired owner at expiry before runner A2 claims must all be refused and leave the expired claim untouched.
+	lateAtExpiryMutations := []tracker.ProviderOutageMutation{
+		{
+			Action:       "claim_probe",
+			Scope:        codexScope,
+			ProbeIssueID: string(issueA1.WorkItemID),
+			LeaseID:      lease1.ID,
+			FencingToken: int64(lease1.FencingToken),
+		},
+		{
+			Action:       "release_probe",
+			Scope:        codexScope,
+			ProbeIssueID: string(issueA1.WorkItemID),
+			LeaseID:      lease1.ID,
+			FencingToken: int64(lease1.FencingToken),
+			ProbeAttempt: 1,
+		},
+		{
+			Action:          "defer_probe",
+			Scope:           codexScope,
+			ProbeIssueID:    string(issueA1.WorkItemID),
+			LeaseID:         lease1.ID,
+			FencingToken:    int64(lease1.FencingToken),
+			ProbeAttempt:    1,
+			LastProbeResult: "failed",
+			LastProbeDetail: "late runner A1 defer at expiry",
+		},
+		{
+			Action:        "report",
+			Scope:         codexScope,
+			Kind:          "http_503",
+			ErrorType:     "provider_outage",
+			Reason:        "late runner A1 probe 503 at expiry",
+			CapacityProbe: true,
+			ProbeIssueID:  string(issueA1.WorkItemID),
+			LeaseID:       lease1.ID,
+			FencingToken:  int64(lease1.FencingToken),
+			ProbeAttempt:  1,
+		},
+		{
+			Action:        "recover",
+			Scope:         codexScope,
+			CapacityProbe: true,
+			ProbeIssueID:  string(issueA1.WorkItemID),
+			LeaseID:       lease1.ID,
+			FencingToken:  int64(lease1.FencingToken),
+			ProbeAttempt:  1,
+		},
+	}
+	for _, mutation := range lateAtExpiryMutations {
+		lateRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, mutation)
+		if lateRec.Code != http.StatusConflict {
+			t.Fatalf("late %s at expiry before replacement claim status = %d, want 409 (body=%s)", mutation.Action, lateRec.Code, lateRec.Body.String())
+		}
 	}
 	var listStillExpired tracker.ProviderOutageList
 	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listStillExpired)
-	if len(listStillExpired.Items) != 1 || !listStillExpired.Items[0].ProbeEligible || listStillExpired.Items[0].ProbeDueReason != "probe_claim_expired" || listStillExpired.Items[0].ProbeAttempts != 1 || !listStillExpired.Items[0].ProbeExpiresAt.Equal(renewed.ExpiresAt) {
-		t.Fatalf("outage after delayed expired claim_probe = %+v, want unchanged expired claim at %s attempt 1", listStillExpired.Items, renewed.ExpiresAt)
+	if len(listStillExpired.Items) != 1 ||
+		!listStillExpired.Items[0].ProbeEligible ||
+		listStillExpired.Items[0].ProbeDueReason != "probe_claim_expired" ||
+		listStillExpired.Items[0].ProbeIssueID != string(issueA1.WorkItemID) ||
+		listStillExpired.Items[0].ProbeLeaseID != string(lease1.ID) ||
+		listStillExpired.Items[0].ProbeFencingToken != int64(lease1.FencingToken) ||
+		listStillExpired.Items[0].ProbeAttempts != 1 ||
+		!listStillExpired.Items[0].ProbeExpiresAt.Equal(renewed.ExpiresAt) ||
+		!listStillExpired.Items[0].NextProbeAt.IsZero() {
+		t.Fatalf("outage after late expired mutations = %+v, want unchanged expired claim at %s attempt 1", listStillExpired.Items, renewed.ExpiresAt)
 	}
 
 	// Runner A2 claims the next probe immediately after expiry.

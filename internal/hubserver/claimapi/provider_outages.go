@@ -252,8 +252,8 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			existing.LastProbeResult = cmp.Or(strings.TrimSpace(mutation.LastProbeResult), "status_unknown")
 			existing.LastProbeDetail = strings.TrimSpace(mutation.LastProbeDetail)
 			existing.UpdatedAt = now
-			saved, err := w.UpsertProviderOutage(ctx, existing)
-			if err != nil {
+			saved, updated, err := w.ObserveProviderOutageStatus(ctx, existing)
+			if err != nil || !updated {
 				return err
 			}
 			evaluated := saved.EvaluateProbe(now)
@@ -378,7 +378,7 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			return nil
 
 		case "recover":
-			deleted, found, err := w.RecoverProviderOutage(ctx, outageScope, probeOwner, mutation.CapacityProbe)
+			deleted, found, err := w.RecoverProviderOutage(ctx, outageScope, probeOwner, mutation.CapacityProbe, now)
 			if errors.Is(err, claimstore.ErrProviderProbeNotOwned) {
 				return ProviderWait("provider_probe_stale", "Provider outage probe ownership has changed")
 			}

@@ -1,6 +1,7 @@
 package postgres_test
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -50,12 +51,12 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 	claimAt := baseTime
 	claimExpiresAt := baseTime.Add(10 * time.Minute)
 	cases := []struct {
-		name   string
-		mutate func(existing providercapacity.Outage) providercapacity.Outage
+		name  string
+		write func(w tenantstore.Writer, existing providercapacity.Outage) (providercapacity.Outage, error)
 	}{
 		{
 			name: "ordinary_report_after_stale_read",
-			mutate: func(existing providercapacity.Outage) providercapacity.Outage {
+			write: func(w tenantstore.Writer, existing providercapacity.Outage) (providercapacity.Outage, error) {
 				existing.Reason = "provider unavailable again"
 				existing.LastObservedAt = baseTime.Add(5 * time.Second)
 				existing.ResumeAt = baseTime.Add(2 * time.Minute)
@@ -67,12 +68,12 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 				existing.ProbeClaimedAt = time.Time{}
 				existing.ProbeExpiresAt = time.Time{}
 				existing.UpdatedAt = baseTime.Add(5 * time.Second)
-				return existing
+				return w.UpsertProviderOutage(ctx, existing)
 			},
 		},
 		{
 			name: "status_observation_after_stale_read",
-			mutate: func(existing providercapacity.Outage) providercapacity.Outage {
+			write: func(w tenantstore.Writer, existing providercapacity.Outage) (providercapacity.Outage, error) {
 				existing.LastProbeAt = baseTime.Add(5 * time.Second)
 				existing.NextProbeAt = baseTime.Add(time.Minute)
 				existing.ProbeAttempts++
@@ -85,7 +86,14 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 				existing.ProbeClaimedAt = time.Time{}
 				existing.ProbeExpiresAt = time.Time{}
 				existing.UpdatedAt = baseTime.Add(5 * time.Second)
-				return existing
+				saved, updated, err := w.ObserveProviderOutageStatus(ctx, existing)
+				if err != nil {
+					return providercapacity.Outage{}, err
+				}
+				if !updated {
+					return providercapacity.Outage{}, fmt.Errorf("expected existing outage row to be matched")
+				}
+				return saved, nil
 			},
 		},
 	}
@@ -125,18 +133,21 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 						return err
 					}
 					if !found {
-						t.Errorf("tx A did not find seeded outage")
-						return nil
+						return fmt.Errorf("tx A did not find seeded outage")
 					}
 					close(aRead)
 					<-bCommitted
-					saved, err = w.UpsertProviderOutage(ctx, tc.mutate(existing))
+					saved, err = tc.write(w, existing)
 					return err
 				})
 				aDone <- txResult{outage: saved, err: err}
 			}()
 
-			<-aRead
+			select {
+			case <-aRead:
+			case res := <-aDone:
+				t.Fatalf("tx A exited before reading outage: err=%v outage=%+v", res.err, res.outage)
+			}
 
 			var claimed providercapacity.Outage
 			if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
@@ -233,12 +244,12 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 		{
 			name: "ordinary_report_does_not_resurrect_recovered_probe",
 			transition: func(w tenantstore.Writer, owner claimstore.ProviderOutageProbeOwner) (providercapacity.Outage, error) {
-				deleted, found, err := w.RecoverProviderOutage(ctx, scope, owner, true)
+				deleted, found, err := w.RecoverProviderOutage(ctx, scope, owner, true, baseTime.Add(4*time.Second))
 				if err != nil {
 					return providercapacity.Outage{}, err
 				}
 				if !found {
-					t.Errorf("tx B expected active outage to recover")
+					return providercapacity.Outage{}, fmt.Errorf("tx B expected active outage to recover")
 				}
 				return deleted, nil
 			},
@@ -302,8 +313,7 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 						return err
 					}
 					if !found || existing.ProbeIssueID != owner.IssueID {
-						t.Errorf("tx A expected active probe claim, got found=%t outage=%+v", found, existing)
-						return nil
+						return fmt.Errorf("tx A expected active probe claim, got found=%t outage=%+v", found, existing)
 					}
 					close(aRead)
 					<-bCommitted
@@ -316,7 +326,11 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 				aDone <- txResult{outage: saved, err: err}
 			}()
 
-			<-aRead
+			select {
+			case <-aRead:
+			case res := <-aDone:
+				t.Fatalf("tx A exited before reading claimed outage: err=%v outage=%+v", res.err, res.outage)
+			}
 
 			if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
 				_, err := tc.transition(w, owner)
@@ -367,4 +381,97 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("status_observation_does_not_recreate_recovered_outage", func(t *testing.T) {
+		if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+			if _, _, err := w.DeleteProviderOutage(ctx, scope); err != nil {
+				return err
+			}
+			_, err := w.UpsertProviderOutage(ctx, seed)
+			return err
+		}); err != nil {
+			t.Fatalf("reset provider outage: %v", err)
+		}
+
+		aRead := make(chan struct{})
+		bCommitted := make(chan struct{})
+		t.Cleanup(func() {
+			select {
+			case <-bCommitted:
+			default:
+				close(bCommitted)
+			}
+		})
+
+		type txResult struct {
+			outage  providercapacity.Outage
+			updated bool
+			err     error
+		}
+		aDone := make(chan txResult, 1)
+		go func() {
+			var saved providercapacity.Outage
+			var updated bool
+			err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+				existing, found, err := w.MatchingProviderOutage(ctx, scope)
+				if err != nil {
+					return err
+				}
+				if !found {
+					return fmt.Errorf("tx A did not find seeded outage")
+				}
+				close(aRead)
+				<-bCommitted
+				existing.LastProbeAt = baseTime.Add(5 * time.Second)
+				existing.NextProbeAt = baseTime.Add(time.Minute)
+				existing.ProbeAttempts++
+				existing.LastProbeResult = "status_exhausted"
+				existing.LastProbeDetail = "delayed status observation"
+				existing.UpdatedAt = baseTime.Add(5 * time.Second)
+				saved, updated, err = w.ObserveProviderOutageStatus(ctx, existing)
+				return err
+			})
+			aDone <- txResult{outage: saved, updated: updated, err: err}
+		}()
+
+		select {
+		case <-aRead:
+		case res := <-aDone:
+			t.Fatalf("tx A exited before reading outage: err=%v outage=%+v", res.err, res.outage)
+		}
+
+		if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+			_, found, err := w.RecoverProviderOutage(ctx, scope, claimstore.ProviderOutageProbeOwner{}, false, baseTime.Add(4*time.Second))
+			if err != nil {
+				return err
+			}
+			if !found {
+				return fmt.Errorf("tx B expected active outage to recover")
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("tx B recover outage: %v", err)
+		}
+		close(bCommitted)
+
+		res := <-aDone
+		if res.err != nil {
+			t.Fatalf("tx A observe status failed: %v", res.err)
+		}
+		if res.updated {
+			t.Fatalf("tx A observe status unexpectedly updated recovered outage: %+v", res.outage)
+		}
+
+		var outages []providercapacity.Outage
+		if err := repository.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			outages, err = r.ListProviderOutages(ctx)
+			return err
+		}); err != nil {
+			t.Fatalf("replacement list outages: %v", err)
+		}
+		if len(outages) != 0 {
+			t.Fatalf("replacement saw recreated outage after recovery: %+v", outages)
+		}
+	})
 }
