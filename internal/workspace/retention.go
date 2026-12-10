@@ -45,6 +45,7 @@ type RetentionTotals struct {
 	Landing    RemovalTotal `json:"landing"`
 	Clones     RemovalTotal `json:"clones,omitempty"`
 	Staging    RemovalTotal `json:"staging,omitempty"`
+	Scanned    int          `json:"scanned,omitempty"`
 }
 
 type RetentionSweeper interface {
@@ -277,7 +278,7 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 	}
 	recordError(l.sweepLanding(ctx, root, request, &totals.Landing))
 	if request.ProjectCheckouts != nil {
-		recordError(sweepProjectCheckouts(ctx, *request.ProjectCheckouts, l.scanWorkspacePaths, &totals.Clones, &totals.Staging))
+		recordError(sweepProjectCheckouts(ctx, *request.ProjectCheckouts, l.scanWorkspacePaths, &totals.Clones, &totals.Staging, &totals.Scanned))
 	}
 	l.logger.Info("workspace retention sweep", "workdir", l.root, "totals", totals, "errors", len(failures))
 	return totals, errors.Join(failures...)

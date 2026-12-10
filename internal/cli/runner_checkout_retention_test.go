@@ -198,6 +198,7 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 		cloneURL = "https://github.com/" + repo + ".git"
 	)
 
+	var reflogCommit string
 	tests := []struct {
 		name           string
 		setup          func(t *testing.T, base, origin, workspaceRoot, clonePath string) (activeIDs map[string]struct{}, scanner workspace.ProcessSource, cleanup func())
@@ -335,6 +336,31 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			verifySurvived: func(t *testing.T, _, clonePath string) {
 				if out := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", "refs/tags/v-local-only")); out == "" {
 					t.Fatal("local tag did not survive")
+				}
+			},
+		},
+		{
+			name: "unpushed commit retained only in reflog",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				origHead := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "HEAD"))
+				if err := os.WriteFile(filepath.Join(clonePath, "reflog-only.txt"), []byte("reflog-only\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runDoctorWorkflowSourceGit(t, clonePath, "add", "reflog-only.txt")
+				runDoctorWorkflowSourceGit(t, clonePath, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "reflog-only commit")
+				reflogCommit = strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "HEAD"))
+				runDoctorWorkflowSourceGit(t, clonePath, "reset", "--hard", origHead)
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				if reflogCommit == "" {
+					t.Fatal("reflog commit SHA was not recorded")
+				}
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", reflogCommit+"^{commit}")); got != reflogCommit {
+					t.Fatalf("reflog commit %s is not readable after sweep: got %q", reflogCommit, got)
+				}
+				if got := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "show", reflogCommit+":reflog-only.txt")); got != "reflog-only" {
+					t.Fatalf("reflog commit content = %q, want %q", got, "reflog-only")
 				}
 			},
 		},
@@ -633,6 +659,86 @@ func TestRunnerCheckoutRetentionSerializesCommonDir(t *testing.T) {
 	if _, err := os.Lstat(target.Workdir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("clone still exists after lock release: %v", err)
 	}
+
+	t.Run("replaces candidate with borrowed checkout while waiting on lock", func(t *testing.T) {
+		t.Parallel()
+		subBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		subOrigin := initRetentionOriginRepo(t, filepath.Join(subBase, "origin"))
+		subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+		if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		baseClone := cloneOriginForRetentionTest(t, subOrigin, cloneURL)
+		owned := globalconfig.Project{ID: "prj_swap", Workdir: filepath.Join(subWorkspaceRoot, "prj_swap")}
+		if err := prepareRunnerCheckoutWithClone(t.Context(), owned, cloneURL, baseClone); err != nil {
+			t.Fatal(err)
+		}
+		borrowedReplacement := filepath.Join(subBase, "borrowed-replacement")
+		if err := baseClone(t.Context(), cloneURL, borrowedReplacement); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(borrowedReplacement, ".git", workspace.CheckoutIdentityFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("borrowed replacement unexpectedly has identity marker: %v", err)
+		}
+
+		_, subRelease, err := workspace.AcquireSourceCommonDirLock(t.Context(), owned.Workdir)
+		if err != nil {
+			t.Fatalf("AcquireSourceCommonDirLock() error = %v", err)
+		}
+		subReleased := false
+		defer func() {
+			if !subReleased {
+				subRelease()
+			}
+		}()
+
+		subCtx := workspace.WithProcessSource(t.Context(), func(context.Context, string) ([]int, error) { return nil, nil })
+		subSweepDone := make(chan workspace.RetentionTotals, 1)
+		go func() {
+			report, _ := workspace.SweepProjectCheckouts(subCtx, workspace.RetentionRequest{
+				Now: time.Now().UTC(),
+				ProjectCheckouts: &workspace.ProjectCheckoutRetention{
+					WorkspaceRoot: subWorkspaceRoot,
+				},
+			}, nil)
+			subSweepDone <- report
+		}()
+
+		select {
+		case report := <-subSweepDone:
+			t.Fatalf("sweep completed while common-dir lock was held: %+v", report)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		movedAside := filepath.Join(subBase, "moved-owned")
+		if err := os.Rename(owned.Workdir, movedAside); err != nil {
+			t.Fatalf("move owned checkout aside: %v", err)
+		}
+		if err := os.Rename(borrowedReplacement, owned.Workdir); err != nil {
+			t.Fatalf("install borrowed replacement: %v", err)
+		}
+
+		subReleased = true
+		subRelease()
+
+		select {
+		case report := <-subSweepDone:
+			if report.Clones.Count != 0 {
+				t.Fatalf("retired clones after replacement = %d, want 0", report.Clones.Count)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for sweep after releasing common-dir lock")
+		}
+		if _, err := os.Stat(filepath.Join(owned.Workdir, ".git")); err != nil {
+			t.Fatalf("borrowed replacement did not survive lock handoff: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(owned.Workdir, ".git", workspace.CheckoutIdentityFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("borrowed replacement unexpectedly has identity marker: %v", err)
+		}
+	})
 }
 
 func TestRunnerCheckoutRetentionBoundedPasses(t *testing.T) {
@@ -653,12 +759,23 @@ func TestRunnerCheckoutRetentionBoundedPasses(t *testing.T) {
 			t.Fatalf("prepare %s: %v", id, err)
 		}
 	}
+	operatorDirs := make([]string, 0, 10)
+	for _, name := range []string{"op_01", "op_02", "op_03", "op_04", "op_05", "op_06", "op_07", "op_08", "op_09", "op_10"} {
+		dir := filepath.Join(workspaceRoot, name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		operatorDirs = append(operatorDirs, dir)
+	}
 
 	ctx := workspace.WithProcessSource(t.Context(), func(context.Context, string) ([]int, error) { return nil, nil })
 	totalRetired := 0
 	var totalBytes int64
 	passes := 0
-	for passes < 5 && totalRetired < 5 {
+	totalScanned := 0
+	maxScanned := 0
+	lastScanned := 2
+	for passes < 25 && (totalRetired < 5 || lastScanned == 2) {
 		passes++
 		report, err := workspace.SweepProjectCheckouts(ctx, workspace.RetentionRequest{
 			Now: time.Now().UTC(),
@@ -670,17 +787,33 @@ func TestRunnerCheckoutRetentionBoundedPasses(t *testing.T) {
 		if err != nil {
 			t.Fatalf("pass %d error = %v", passes, err)
 		}
+		if report.Scanned > 2 {
+			t.Fatalf("pass %d examined %d entries, want <= 2", passes, report.Scanned)
+		}
 		if report.Clones.Count > 2 {
 			t.Fatalf("pass %d retired %d clones, want <= 2", passes, report.Clones.Count)
 		}
+		if report.Scanned > maxScanned {
+			maxScanned = report.Scanned
+		}
+		lastScanned = report.Scanned
+		totalScanned += report.Scanned
 		totalRetired += report.Clones.Count
 		totalBytes += report.Clones.Bytes
 	}
 	if totalRetired != 5 || totalBytes <= 0 {
 		t.Fatalf("bounded passes retired %d clones (%d bytes) in %d passes, want 5 clones", totalRetired, totalBytes, passes)
 	}
-	if passes < 3 {
-		t.Fatalf("bounded passes finished in %d passes, expected at least 3 for 5 clones with budget 2", passes)
+	if maxScanned != 2 {
+		t.Fatalf("max entries examined per pass = %d, want 2", maxScanned)
+	}
+	if totalScanned < 15 || passes < 8 {
+		t.Fatalf("bounded passes examined %d entries across %d passes, expected at least 15 entries over >= 8 passes with budget 2", totalScanned, passes)
+	}
+	for _, dir := range operatorDirs {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("operator directory %s did not survive bounded passes: %v", dir, err)
+		}
 	}
 }
 
