@@ -692,104 +692,126 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 		}
 	})
 	t.Run("superseded process refusal with same sequence after handoff", func(t *testing.T) {
-		f := newReceiptFixture(t)
-		for index, binding := range f.bindings {
-			path := "/api/v2/organizations/org_startup/runners/" + binding.RunnerID + "/lifecycle"
-			startA := runnerauth.LifecycleReport{
-				ProcessID:     fmt.Sprintf("process-handoff-a-%d", index),
-				Sequence:      1,
-				State:         runnerauth.LifecycleStarting,
-				Version:       "1.2.3",
-				BuildRevision: strings.Repeat("a", 40),
-			}
-			startLifecycle(t, f, index, startA)
-			readyA := startA
-			readyA.Sequence = 2
-			readyA.State = runnerauth.LifecycleReady
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], readyA), http.StatusNoContent)
-
-			startB := runnerauth.LifecycleReport{
-				ProcessID:     fmt.Sprintf("process-handoff-b-%d", index),
-				Sequence:      1,
-				State:         runnerauth.LifecycleStarting,
-				Version:       "1.2.4",
-				BuildRevision: strings.Repeat("b", 40),
-			}
-			startLifecycle(t, f, index, startB)
-			readyB := startB
-			readyB.Sequence = 2
-			readyB.State = runnerauth.LifecycleReady
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], readyB), http.StatusNoContent)
-
-			invalidB := startB
-			invalidB.Sequence = 3
-			invalidB.State = runnerauth.LifecycleStarting
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], invalidB), http.StatusConflict)
-
-			delayedShutdownA := startA
-			delayedShutdownA.Sequence = 3
-			delayedShutdownA.State = runnerauth.LifecycleShuttingDown
-			delayedShutdownA.Reason = "signal"
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], delayedShutdownA), http.StatusConflict)
-
-			var currentBefore runnerauth.Lifecycle
-			var historyBefore []runnerstore.LifecycleTransition
-			if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
-				owner := r.(runnerstore.LifecycleReader)
-				current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
-				if err != nil {
-					return err
-				}
-				if current == nil || current.ProcessID != startB.ProcessID || current.State != runnerauth.LifecycleReady || current.Sequence != 2 {
-					t.Fatalf("delayed refusal changed current owner: got=%+v want process %s ready(2)", current, startB.ProcessID)
-				}
-				currentBefore = *current
-				history, err := owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
-				if err != nil {
-					return err
-				}
-				var countA, countB int
-				for _, entry := range history {
-					if entry.Refusal == runnerstore.LifecycleInvalidTransition && entry.LifecycleReport == delayedShutdownA {
-						countA++
+		for _, tc := range []struct {
+			name             string
+			refusalsB        int
+			wantRefusalCount int
+			wantCountBFirst  int
+		}{
+			{name: "slots available", refusalsB: 1, wantRefusalCount: 2, wantCountBFirst: 1},
+			{name: "full refusal history", refusalsB: 64, wantRefusalCount: 64, wantCountBFirst: 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newReceiptFixture(t)
+				for index, binding := range f.bindings {
+					path := "/api/v2/organizations/org_startup/runners/" + binding.RunnerID + "/lifecycle"
+					startA := runnerauth.LifecycleReport{
+						ProcessID:     fmt.Sprintf("process-handoff-a-%d", index),
+						Sequence:      1,
+						State:         runnerauth.LifecycleStarting,
+						Version:       "1.2.3",
+						BuildRevision: strings.Repeat("a", 40),
 					}
-					if entry.Refusal == runnerstore.LifecycleInvalidTransition && entry.LifecycleReport == invalidB {
-						countB++
+					startLifecycle(t, f, index, startA)
+					readyA := startA
+					readyA.Sequence = 2
+					readyA.State = runnerauth.LifecycleReady
+					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], readyA), http.StatusNoContent)
+
+					startB := runnerauth.LifecycleReport{
+						ProcessID:     fmt.Sprintf("process-handoff-b-%d", index),
+						Sequence:      1,
+						State:         runnerauth.LifecycleStarting,
+						Version:       "1.2.4",
+						BuildRevision: strings.Repeat("b", 40),
+					}
+					startLifecycle(t, f, index, startB)
+					readyB := startB
+					readyB.Sequence = 2
+					readyB.State = runnerauth.LifecycleReady
+					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], readyB), http.StatusNoContent)
+
+					invalidB := startB
+					invalidB.Sequence = 3
+					invalidB.State = runnerauth.LifecycleStarting
+					for offset := range tc.refusalsB {
+						refusedB := invalidB
+						refusedB.Sequence = 3 + int64(offset)
+						requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], refusedB), http.StatusConflict)
+					}
+
+					delayedShutdownA := startA
+					delayedShutdownA.Sequence = 3
+					delayedShutdownA.State = runnerauth.LifecycleShuttingDown
+					delayedShutdownA.Reason = "signal"
+					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], delayedShutdownA), http.StatusConflict)
+
+					var currentBefore runnerauth.Lifecycle
+					var historyBefore []runnerstore.LifecycleTransition
+					if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+						owner := r.(runnerstore.LifecycleReader)
+						current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
+						if err != nil {
+							return err
+						}
+						if current == nil || current.ProcessID != startB.ProcessID || current.State != runnerauth.LifecycleReady || current.Sequence != 2 {
+							t.Fatalf("delayed refusal changed current owner: got=%+v want process %s ready(2)", current, startB.ProcessID)
+						}
+						currentBefore = *current
+						history, err := owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
+						if err != nil {
+							return err
+						}
+						var countA, countBFirst, totalRefusals int
+						for _, entry := range history {
+							if entry.Refusal != "" {
+								totalRefusals++
+							}
+							if entry.Refusal == runnerstore.LifecycleInvalidTransition && entry.LifecycleReport == delayedShutdownA {
+								countA++
+							}
+							if entry.Refusal == runnerstore.LifecycleInvalidTransition && entry.LifecycleReport == invalidB {
+								countBFirst++
+							}
+						}
+						if totalRefusals != tc.wantRefusalCount || countA != 1 || countBFirst != tc.wantCountBFirst {
+							t.Fatalf("refusal history mismatch: totalRefusals=%d want %d, countA=%d want 1, countBFirst=%d want %d", totalRefusals, tc.wantRefusalCount, countA, countBFirst, tc.wantCountBFirst)
+						}
+						if len(history) != 4+tc.wantRefusalCount || history[0].Refusal != runnerstore.LifecycleInvalidTransition || history[0].LifecycleReport != delayedShutdownA {
+							t.Fatalf("expected latest history entry to be A(seq=3) refusal within bound %d, got len=%d first=%+v", 4+tc.wantRefusalCount, len(history), history[0])
+						}
+						historyBefore = history
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+
+					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], delayedShutdownA), http.StatusConflict)
+					requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], invalidB), http.StatusConflict)
+					if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+						owner := r.(runnerstore.LifecycleReader)
+						current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
+						if err != nil {
+							return err
+						}
+						if current == nil || current.LifecycleReport != currentBefore.LifecycleReport || !current.LastTransitionAt.Equal(currentBefore.LastTransitionAt) {
+							t.Fatalf("replayed refusals changed current owner: got=%+v want=%+v", current, currentBefore)
+						}
+						history, err := owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
+						if err != nil {
+							return err
+						}
+						if !slices.EqualFunc(history, historyBefore, func(left, right runnerstore.LifecycleTransition) bool {
+							return left.LifecycleReport == right.LifecycleReport && left.LastTransitionAt.Equal(right.LastTransitionAt) && left.Refusal == right.Refusal && left.RolloutRequestID == right.RolloutRequestID
+						}) {
+							t.Fatalf("replayed refusals changed history: got=%+v want=%+v", history, historyBefore)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
 					}
 				}
-				if countA != 1 || countB != 1 {
-					t.Fatalf("expected one refusal each for A(seq=3) and B(seq=3), got countA=%d countB=%d history=%+v", countA, countB, history)
-				}
-				historyBefore = history
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], delayedShutdownA), http.StatusConflict)
-			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], invalidB), http.StatusConflict)
-			if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
-				owner := r.(runnerstore.LifecycleReader)
-				current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
-				if err != nil {
-					return err
-				}
-				if current == nil || current.LifecycleReport != currentBefore.LifecycleReport || !current.LastTransitionAt.Equal(currentBefore.LastTransitionAt) {
-					t.Fatalf("replayed refusals changed current owner: got=%+v want=%+v", current, currentBefore)
-				}
-				history, err := owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
-				if err != nil {
-					return err
-				}
-				if !slices.EqualFunc(history, historyBefore, func(left, right runnerstore.LifecycleTransition) bool {
-					return left.LifecycleReport == right.LifecycleReport && left.LastTransitionAt.Equal(right.LastTransitionAt) && left.Refusal == right.Refusal && left.RolloutRequestID == right.RolloutRequestID
-				}) {
-					t.Fatalf("replayed refusals changed history: got=%+v want=%+v", history, historyBefore)
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
+			})
 		}
 	})
 }
