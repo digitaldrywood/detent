@@ -20,34 +20,33 @@ var ErrWorkerProtocolIncompatible = errors.New("execution worker protocol is inc
 var ErrWorkerCriticalUpdate = errors.New("critical security release requires the existing exceptional update drain")
 
 type WorkerArtifacts struct {
-	service                *Service
-	root                   string
-	installationID         string
-	mu                     sync.Mutex
-	prepareMu              sync.Mutex
-	reclaimMu              sync.Mutex
-	live                   map[string]int
-	latest                 string
-	latestArchive          string
-	prepared               Status
-	refusal                error
-	stageScan              *os.File
-	stageChildScan         *os.File
-	stageChildPath         string
-	stageChildGenID        string
-	stageChildUnexpected   bool
-	stageScanBudget        int
-	stageReclaimBudget     int
-	passStaleLockGens      map[string]string
-	verifyStaleLockGens    map[string]string
-	staleLockCursor        string
-	passMaxTrackedGen      string
-	passCandidateOverflow  bool
-	passRemainingStageGens map[string]struct{}
-	passRemainingOverflow  bool
-	beforeArchiveRename    func(string) error
-	beforeInstallRename    func(string) error
-	beforeStaleLockRemove  func(string)
+	service               *Service
+	root                  string
+	installationRoot      string
+	installationID        string
+	mu                    sync.Mutex
+	prepareMu             sync.Mutex
+	reclaimMu             sync.Mutex
+	live                  map[string]int
+	latest                string
+	latestArchive         string
+	prepared              Status
+	refusal               error
+	stageScan             *os.File
+	stageSubdirScan       *os.File
+	stageSubdirPath       string
+	stageChildScan        *os.File
+	stageChildDir         string
+	stageChildPath        string
+	stageChildGenID       string
+	stageChildUnexpected  bool
+	stageScanBudget       int
+	stageReclaimBudget    int
+	rootLockState         stageLockPassState
+	subdirLockState       stageLockPassState
+	beforeArchiveRename   func(string) error
+	beforeInstallRename   func(string) error
+	beforeStaleLockRemove func(string)
 }
 
 type WorkerArtifact struct {
@@ -72,14 +71,24 @@ func (a *WorkerArtifact) Retain() (*WorkerArtifact, error) {
 }
 
 func NewWorkerArtifacts(service *Service, root string) (*WorkerArtifacts, error) {
-	if service == nil || !filepath.IsAbs(root) {
+	return NewControllerWorkerArtifacts(service, root, root)
+}
+
+func NewControllerWorkerArtifacts(service *Service, installationRoot, root string) (*WorkerArtifacts, error) {
+	if service == nil || !filepath.IsAbs(installationRoot) || !filepath.IsAbs(root) {
 		return nil, errors.New("worker artifacts require a release service and an absolute cache root")
 	}
+	cleanInstall := filepath.Clean(installationRoot)
+	cleanRoot := filepath.Clean(root)
+	if cleanRoot != cleanInstall && filepath.Dir(cleanRoot) != cleanInstall {
+		return nil, errors.New("worker artifact controller cache root must be inside the installation root")
+	}
 	return &WorkerArtifacts{
-		service:        service,
-		root:           root,
-		installationID: canonicalInstallationID(root),
-		live:           make(map[string]int),
+		service:          service,
+		root:             cleanRoot,
+		installationRoot: cleanInstall,
+		installationID:   canonicalInstallationID(cleanInstall),
+		live:             make(map[string]int),
 	}, nil
 }
 

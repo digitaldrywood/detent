@@ -838,7 +838,15 @@ func TestWorkerArtifactsReclaimInterruptedStaging(t *testing.T) {
 	for _, stage := range []string{"install", "archive"} {
 		t.Run(stage, func(t *testing.T) {
 			t.Parallel()
-			gen1, fixture, publish := runnableWorkerArtifactFixture(t)
+			base, fixture, publish := runnableWorkerArtifactFixture(t)
+			t.Cleanup(func() { _ = base.Close() })
+			installationRoot := base.root
+
+			gen1Service := *base.service
+			gen1, err := NewControllerWorkerArtifacts(&gen1Service, installationRoot, filepath.Join(installationRoot, "controller-1001"))
+			if err != nil {
+				t.Fatal(err)
+			}
 			t.Cleanup(func() { _ = gen1.Close() })
 			root := gen1.root
 
@@ -910,7 +918,7 @@ func TestWorkerArtifactsReclaimInterruptedStaging(t *testing.T) {
 			symlinkCreated := os.Symlink(symlinkTarget, symlinkStage) == nil
 
 			gen2Service := *gen1.service
-			gen2, err := NewWorkerArtifacts(&gen2Service, root)
+			gen2, err := NewControllerWorkerArtifacts(&gen2Service, installationRoot, filepath.Join(installationRoot, "controller-1002"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -942,7 +950,7 @@ func TestWorkerArtifactsReclaimInterruptedStaging(t *testing.T) {
 			case res := <-gen2Done:
 				t.Fatalf("active generation PrepareLaunch exited before staging: artifact=%v err=%v", res.artifact, res.err)
 			}
-			gen2LockPath := stagingLockPathForEntry(t, root, activeStagingPath)
+			gen2LockPath := stagingLockPathForEntry(t, gen2.root, activeStagingPath)
 
 			publish("1.0.3")
 			var abandonedPath string
@@ -992,7 +1000,7 @@ func TestWorkerArtifactsReclaimInterruptedStaging(t *testing.T) {
 			offlineClient := &workerReleaseFixture{listErr: errors.New("offline after restart")}
 			restartedService := *gen1.service
 			restartedService.cfg.Client = offlineClient
-			gen3, err := NewWorkerArtifacts(&restartedService, root)
+			gen3, err := NewControllerWorkerArtifacts(&restartedService, installationRoot, filepath.Join(installationRoot, "controller-1003"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1062,11 +1070,9 @@ func TestWorkerArtifactsReclaimInterruptedStaging(t *testing.T) {
 			if res.err != nil {
 				t.Fatalf("active generation PrepareLaunch failed after retention: %v", res.err)
 			}
-			t.Cleanup(func() {
-				if err := res.artifact.Release(); err != nil {
-					t.Error(err)
-				}
-			})
+			if err := res.artifact.Release(); err != nil {
+				t.Fatalf("active generation Release() failed: %v", err)
+			}
 			launched, err := gen2.AcquireLaunch(t.Context(), nil, nil)
 			if err != nil {
 				t.Fatalf("AcquireLaunch after retention failed: %v", err)

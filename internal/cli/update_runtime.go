@@ -132,11 +132,14 @@ func newRuntimeUpdateScheduler(
 		if !ok {
 			return nil, errors.New("worker release service is unavailable")
 		}
-		artifactRoot := filepath.Join(filepath.Dir(runtimeUpdateStatePath(cfg)), "workers")
+		workersRoot := filepath.Join(filepath.Dir(runtimeUpdateStatePath(cfg)), "workers")
+		artifactRoot := workersRoot
 		if cfg.Restart != nil && cfg.Restart.control != nil {
-			artifactRoot = filepath.Join(artifactRoot, fmt.Sprintf("controller-%d", os.Getpid()))
+			artifactRoot = filepath.Join(workersRoot, fmt.Sprintf("controller-%d", os.Getpid()))
+			schedulerConfig.WorkerArtifacts, err = detentupdate.NewControllerWorkerArtifacts(service, workersRoot, artifactRoot)
+		} else {
+			schedulerConfig.WorkerArtifacts, err = detentupdate.NewWorkerArtifacts(service, artifactRoot)
 		}
-		schedulerConfig.WorkerArtifacts, err = detentupdate.NewWorkerArtifacts(service, artifactRoot)
 		if err != nil {
 			return nil, err
 		}
