@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/changerequest"
+	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -289,7 +290,7 @@ func (s *RecordReader) selectedChangeDetail(ctx context.Context, scope hubscope.
 		return tracker.ChangeDetail{}, hubapi.ProjectRecordError(err)
 	}
 	policyID, reviewPolicyID := changerequest.CurrentPolicyIdentities(current, currentApproval.Policy, currentApproval.ReviewPolicy)
-	if useVersionPolicy && current != nil && current.PolicyID != "" && current.ReviewPolicy.ID != "" {
+	if useVersionPolicy && current != nil && current.PolicyID != "" && current.ReviewPolicy.ID != "" && current.Policy.Gates.LandingMode != gate.LandingRollingBarrier {
 		policyID, reviewPolicyID = current.PolicyID, current.ReviewPolicy.ID
 	}
 	result.Summary, err = s.deps.SummarizeChangeWithAuditDispositions(ctx, scope, result, policyID, reviewPolicyID, now, false)
