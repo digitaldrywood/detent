@@ -216,6 +216,27 @@ func TestResolveMissingRequiredInputsAndDefaults(t *testing.T) {
 	if resolved.Pricing != nil {
 		t.Fatalf("default pricing path should preserve built-in pricing default (nil override), got %+v", resolved.Pricing)
 	}
+	if len(resolved.Skills.Skills) != 0 || len(resolved.SkillBytes) != 0 {
+		t.Fatalf("Resolve(defaults with absent .detent/skills) = %+v, want empty skills", resolved.Skills)
+	}
+
+	unavailableDefault := defaultWorkflow
+	unavailableDefault.Definition.Revision = strings.Repeat("b", 40)
+	if _, err := Resolve(ctx, repo, unavailableDefault); err == nil {
+		t.Fatalf("Resolve(defaults with unavailable revision) = nil, want revision error")
+	} else {
+		var inputErr *Error
+		if !errors.As(err, &inputErr) {
+			t.Fatalf("error type = %T, want *Error (%v)", err, err)
+		}
+		if inputErr.Kind != "revision" || inputErr.Revision != unavailableDefault.Definition.Revision {
+			t.Fatalf("Error = %+v, want kind=revision revision=%q", inputErr, unavailableDefault.Definition.Revision)
+		}
+		failure := inputErr.NativeTerminalFailure()
+		if failure.ErrorClass != "issue_configuration" || failure.Stage != "pre_provider" {
+			t.Fatalf("NativeTerminalFailure = %+v, want issue_configuration / pre_provider", failure)
+		}
+	}
 
 	writeTestFile(t, repo, "README.md", "CONFLICTING LOCAL README\n")
 	writeTestFile(t, repo, ".detent/lessons.md", "CONFLICTING LOCAL LESSONS\n")

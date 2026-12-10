@@ -183,14 +183,11 @@ func Resolve(ctx context.Context, workspacePath string, workflow config.Workflow
 	}
 
 	if err := ensureGitRevision(ctx, workspacePath, revision); err != nil {
-		if requiredInput {
-			return Result{}, &Error{
-				Kind:     "revision",
-				Revision: revision,
-				Err:      err,
-			}
+		return Result{}, &Error{
+			Kind:     "revision",
+			Revision: revision,
+			Err:      err,
 		}
-		return result, nil
 	}
 	readBlob := func(relPath string) ([]byte, error) {
 		return readGitBlob(ctx, workspacePath, revision, relPath)
