@@ -163,7 +163,7 @@ export function ProjectSpriteControls({ projectId, canManage }: {
           {member.waiting_for?.length ? <div className="space-y-2">
             <p>In {member.name}’s Sprite console, run these login commands. This member stays not ready until both provider and GitHub checks pass.</p>
             {member.waiting_for.map((step) => <div key={`${step.check}:${step.command}`}>
-              <p className="text-xs text-muted-foreground">{step.check === "github" ? "GitHub" : "Provider"}</p>
+              <p className="text-xs text-muted-foreground">{step.check === "github" ? "GitHub" : step.check === "signing" ? "Commit signing" : "Provider"}</p>
               <CopyableCommand value={step.command} label={`${step.check} login for ${member.name}`} />
             </div>)}
           </div> : null}

@@ -446,3 +446,84 @@ func TestSpriteLeaseUsageCountsUnassignedLeasesAndExpiryBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestSpriteSigningKeyOwnershipPersistenceAndUniqueness(t *testing.T) {
+	t.Parallel()
+	admin := pgstoretest.Template.Database(t)
+	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
+	now := time.Date(2026, 12, 10, 20, 0, 0, 0, time.UTC)
+	org := tracker.OrganizationID("org_signing_keys")
+	pgstoretest.SeedRepository(t, repository, org)
+	for _, id := range []string{"alpha", "beta"} {
+		pgstoretest.SeedRunnerIdentity(t, repository, org, id, "machine_"+id, now, true)
+	}
+
+	if err := repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.CreateRunnerSpriteMembership(t.Context(), runnerstore.SpriteMembership{
+			OrganizationID:          org,
+			Name:                    "sprite-alpha",
+			ProviderOrganization:    "example-org",
+			EnrollmentID:            "enrollment_alpha",
+			State:                   "enrolled",
+			IdleSince:               now,
+			CreatedAt:               now,
+			SigningKeyGitHubHost:    "github.com",
+			SigningKeyGitHubAccount: "alice-example",
+			SigningKeyGitHubID:      1001,
+			SigningKeyFingerprint:   "SHA256:alpha",
+			SigningKeyState:         "active",
+			SigningKeyUpdatedAt:     &now,
+		}); err != nil {
+			return err
+		}
+		return w.CreateRunnerSpriteMembership(t.Context(), runnerstore.SpriteMembership{
+			OrganizationID:          org,
+			Name:                    "sprite-beta",
+			ProviderOrganization:    "example-org",
+			EnrollmentID:            "enrollment_beta",
+			State:                   "enrolled",
+			IdleSince:               now,
+			CreatedAt:               now.Add(time.Second),
+			SigningKeyGitHubHost:    "github.com",
+			SigningKeyGitHubAccount: "bob-example",
+			SigningKeyGitHubID:      1001,
+			SigningKeyFingerprint:   "SHA256:beta",
+			SigningKeyState:         "active",
+			SigningKeyUpdatedAt:     &now,
+		})
+	}); err != nil {
+		t.Fatalf("create two members across two GitHub accounts: %v", err)
+	}
+
+	err := repository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+		row, err := w.RunnerSpriteMembershipByEnrollment(t.Context(), "enrollment_beta")
+		if err != nil {
+			return err
+		}
+		row.SigningKeyGitHubAccount = "alice-example"
+		row.SigningKeyGitHubID = 1001
+		return w.UpdateRunnerSpriteMembership(t.Context(), row)
+	})
+	if !errors.Is(err, corestore.ErrUniqueViolation) {
+		t.Fatalf("duplicate active GitHub key ownership err = %v, want ErrUniqueViolation", err)
+	}
+
+	if err := repository.ReadSprite(t.Context(), org, corestore.Serving, func(r postgres.SpriteReader) error {
+		members, err := r.SpritePoolMembers(t.Context())
+		if err != nil {
+			return err
+		}
+		if len(members) != 2 {
+			t.Fatalf("members len = %d, want 2", len(members))
+		}
+		if members[0].SigningKeyGithubAccount != "alice-example" || members[0].SigningKeyGithubID != 1001 || members[0].SigningKeyState != "active" {
+			t.Fatalf("unexpected member 0 signing key: %+v", members[0])
+		}
+		if members[1].SigningKeyGithubAccount != "bob-example" || members[1].SigningKeyGithubID != 1001 || members[1].SigningKeyState != "active" {
+			t.Fatalf("unexpected member 1 signing key: %+v", members[1])
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

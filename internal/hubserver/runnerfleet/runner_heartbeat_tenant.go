@@ -119,6 +119,11 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 			return d.HTTPError(c, hubapi.NativeInvalid(err.Error()))
 		}
 	}
+	if request.SigningKey != nil {
+		if err := request.SigningKey.Validate(); err != nil {
+			return d.HTTPError(c, hubapi.NativeInvalid(err.Error()))
+		}
+	}
 	if request.Skills != nil {
 		if projectID == "" {
 			return d.HTTPError(c, hubapi.NativeNotFound())
@@ -348,6 +353,23 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 		}
 		if request.CheckoutRepository != nil {
 			if err := w.ReplaceRunnerCheckoutReport(ctx, runnerstore.CheckoutReport{OrganizationID: identity.OrganizationID, RunnerID: identity.RunnerID, ProjectID: projectID, Repository: *request.CheckoutRepository, ReportedAt: receivedAt}); err != nil {
+				return err
+			}
+		}
+		if request.SigningKey != nil && identity.EnrollmentID != "" {
+			member, err := w.RunnerSpriteMembershipByEnrollment(ctx, identity.EnrollmentID)
+			if err == nil {
+				member.SigningKeyGitHubHost = strings.TrimSpace(request.SigningKey.GitHubHost)
+				member.SigningKeyGitHubAccount = strings.TrimSpace(request.SigningKey.GitHubAccount)
+				member.SigningKeyGitHubID = request.SigningKey.GitHubKeyID
+				member.SigningKeyFingerprint = strings.TrimSpace(request.SigningKey.Fingerprint)
+				member.SigningKeyState = request.SigningKey.State
+				member.SigningKeyCleanupError = strings.TrimSpace(request.SigningKey.CleanupError)
+				member.SigningKeyUpdatedAt = &receivedAt
+				if err := w.UpdateRunnerSpriteMembership(ctx, member); err != nil {
+					return err
+				}
+			} else if !errors.Is(err, corestore.ErrNotFound) {
 				return err
 			}
 		}

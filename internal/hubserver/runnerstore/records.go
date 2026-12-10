@@ -210,21 +210,36 @@ func ValidCheckoutRepository(repository string) bool {
 }
 
 type SpriteMembership struct {
-	OrganizationID       tracker.OrganizationID
-	Name                 string
-	ProviderOrganization string
-	TokenProjectID       tracker.ProjectID
-	EnrollmentID         string
-	State                string
-	BootstrapLog         string
-	IdleSince            time.Time
-	CreatedAt            time.Time
-	AllocationProjectID  tracker.ProjectID
-	AllocationRevision   int64
+	OrganizationID          tracker.OrganizationID
+	Name                    string
+	ProviderOrganization    string
+	TokenProjectID          tracker.ProjectID
+	EnrollmentID            string
+	State                   string
+	BootstrapLog            string
+	IdleSince               time.Time
+	CreatedAt               time.Time
+	AllocationProjectID     tracker.ProjectID
+	AllocationRevision      int64
+	SigningKeyGitHubHost    string
+	SigningKeyGitHubAccount string
+	SigningKeyGitHubID      int64
+	SigningKeyFingerprint   string
+	SigningKeyState         string
+	SigningKeyCleanupError  string
+	SigningKeyUpdatedAt     *time.Time
 }
 
 func (row SpriteMembership) Validate() error {
 	if row.OrganizationID == "" || row.Name == "" || len(row.Name) > 200 || row.EnrollmentID == "" || row.ProviderOrganization == "" || row.CreatedAt.IsZero() || row.IdleSince.IsZero() || row.AllocationRevision < 0 || row.State != "bootstrapping" && row.State != "enrolled" && row.State != "deleting" && row.State != "deleted" {
+		return ErrInvalidRecord
+	}
+	if row.SigningKeyGitHubID < 0 {
+		return ErrInvalidRecord
+	}
+	switch row.SigningKeyState {
+	case "", "active", "cleanup_pending", "cleanup_uncertain", "cleaned":
+	default:
 		return ErrInvalidRecord
 	}
 	return nil

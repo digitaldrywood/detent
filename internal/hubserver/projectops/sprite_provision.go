@@ -29,6 +29,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace/signing"
 )
 
 func (s *SpriteService) PoolSpriteToken(ctx context.Context, scope hubscope.NativeScope, name string) ([]byte, error) {
@@ -456,6 +457,11 @@ func (s *SpriteService) RetirePoolSpriteReservation(ctx context.Context, scope h
 		updated := spriteMembershipRecord(row)
 		updated.State = "deleting"
 		updated.BootstrapLog += log
+		if updated.SigningKeyGitHubID > 0 && updated.SigningKeyState != "cleaned" {
+			updated.SigningKeyState = "cleanup_pending"
+			now := s.deps.Clock()
+			updated.SigningKeyUpdatedAt = &now
+		}
 		if err := w.UpdateRunnerSpriteMembership(ctx, updated); err != nil {
 			return err
 		}
@@ -889,12 +895,229 @@ func (s *SpriteService) execPoolSprite(ctx context.Context, scope hubscope.Nativ
 	}
 }
 
+var ErrSpriteMemberDraining = errors.New("Sprite member holds active work or pending durable publication; draining before signing key cleanup")
+
 func (s *SpriteService) DeletePoolSprite(_ context.Context, _ hubscope.NativeScope, _ SpritePoolMember) error {
 	return sprites.ErrDeleteForbidden
 }
 
+func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubscope.NativeScope, name string) error {
+	var (
+		member postgres.SpriteMember
+		held   bool
+	)
+	now := s.deps.Clock()
+	err := s.deps.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.LockAccessOrganization(ctx); err != nil {
+			return err
+		}
+		owner, ok := w.(postgres.SpriteWriter)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		if _, err := owner.SpritePoolAuthority(ctx, now); err != nil {
+			return err
+		}
+		row, err := owner.SpriteMember(ctx, name)
+		if err != nil {
+			return err
+		}
+		member = row
+		if row.State == "deleted" && (row.SigningKeyGithubID == 0 || row.SigningKeyState == "cleaned") {
+			return nil
+		}
+		enrollment, err := w.RunnerEnrollment(ctx, row.EnrollmentID)
+		if err != nil {
+			return err
+		}
+		if enrollment.RunnerID != "" {
+			identity, err := w.RunnerIdentity(ctx, enrollment.RunnerID)
+			if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+				return err
+			}
+			if err == nil && identity.State == "active" {
+				identity.State = "draining"
+				if err := w.UpdateRunnerRouting(ctx, identity.Revision, identity); err != nil {
+					return err
+				}
+			}
+		}
+		if enrollment.RevokedAt == nil && enrollment.RedeemedAt == nil {
+			if err := w.RevokeRunnerEnrollment(ctx, enrollment.ID, now); err != nil {
+				return err
+			}
+		}
+		held, err = owner.SpriteMemberHoldsWork(ctx, row.EnrollmentID)
+		if err != nil {
+			return err
+		}
+		updated := spriteMembershipRecord(row)
+		updated.State = "deleting"
+		if updated.SigningKeyGitHubID > 0 && updated.SigningKeyState != "cleaned" && updated.SigningKeyState != "cleanup_uncertain" {
+			updated.SigningKeyState = "cleanup_pending"
+			updated.SigningKeyUpdatedAt = &now
+		}
+		return w.UpdateRunnerSpriteMembership(ctx, updated)
+	})
+	if err != nil {
+		return err
+	}
+	if member.State == "deleted" && (member.SigningKeyGithubID == 0 || member.SigningKeyState == "cleaned") {
+		return nil
+	}
+	if held {
+		return ErrSpriteMemberDraining
+	}
+
+	cleanupOutcome := signing.CleanupOutcomeNotRequired
+	cleanupErrMessage := ""
+	var cleanupErr error
+
+	if member.SigningKeyGithubID > 0 && member.SigningKeyState != "cleaned" {
+		host := strings.TrimSpace(member.SigningKeyGithubHost)
+		if host == "" {
+			host = signing.DefaultGitHubHost
+		}
+		ownership := signing.ManagedKeyOwnership{
+			GitHubHost:    host,
+			GitHubAccount: strings.TrimSpace(member.SigningKeyGithubAccount),
+			GitHubKeyID:   member.SigningKeyGithubID,
+			Fingerprint:   strings.TrimSpace(member.SigningKeyFingerprint),
+		}
+		if s.deps.SigningKeyAuthority != nil {
+			authority := s.deps.SigningKeyAuthority(ctx, host, ownership.GitHubAccount)
+			res, err := signing.CleanupManagedSigning(ctx, signing.CleanupManagedOptions{
+				Ownership: ownership,
+				Authority: authority,
+			})
+			cleanupOutcome = res.Outcome
+			cleanupErr = err
+		} else {
+			cleanupScript := fmt.Sprintf(
+				"set -euo pipefail\ndetent hub runner cleanup-signing --hostname %s --account %s --key-id %d --fingerprint %s\n",
+				sprites.ShellQuote(ownership.GitHubHost),
+				sprites.ShellQuote(ownership.GitHubAccount),
+				ownership.GitHubKeyID,
+				sprites.ShellQuote(ownership.Fingerprint),
+			)
+			_, execErr := s.execPoolSprite(ctx, scope, member.Name, []byte(cleanupScript))
+			if execErr == nil {
+				cleanupOutcome = signing.CleanupOutcomeCleaned
+			} else {
+				cleanupOutcome = signing.CleanupOutcomePending
+				cleanupErr = fmt.Errorf("sprite signing key cleanup unavailable via member exec: %w", execErr)
+			}
+		}
+		if cleanupErr != nil {
+			cleanupErrMessage = sanitizeSigningCleanupError(cleanupErr)
+		}
+	}
+
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	finishedAt := s.deps.Clock()
+	persistErr := s.deps.Repository.WriteTenant(finishCtx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.LockAccessOrganization(finishCtx); err != nil {
+			return err
+		}
+		owner, ok := w.(postgres.SpriteWriter)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		row, err := owner.SpriteMember(finishCtx, name)
+		if err != nil {
+			return err
+		}
+		if row.EnrollmentID != member.EnrollmentID {
+			return corestore.ErrRevisionConflict
+		}
+		updated := spriteMembershipRecord(row)
+		if updated.SigningKeyGitHubID > 0 {
+			switch cleanupOutcome {
+			case signing.CleanupOutcomeCleaned:
+				updated.SigningKeyState = "cleaned"
+				updated.SigningKeyCleanupError = ""
+				updated.SigningKeyUpdatedAt = &finishedAt
+			case signing.CleanupOutcomeUncertain:
+				updated.SigningKeyState = "cleanup_uncertain"
+				updated.SigningKeyCleanupError = cleanupErrMessage
+				updated.SigningKeyUpdatedAt = &finishedAt
+				updated.State = "deleting"
+				return w.UpdateRunnerSpriteMembership(finishCtx, updated)
+			default:
+				updated.SigningKeyState = "cleanup_pending"
+				updated.SigningKeyCleanupError = cleanupErrMessage
+				updated.SigningKeyUpdatedAt = &finishedAt
+				updated.State = "deleting"
+				return w.UpdateRunnerSpriteMembership(finishCtx, updated)
+			}
+		}
+		stillHeld, err := owner.SpriteMemberHoldsWork(finishCtx, row.EnrollmentID)
+		if err != nil {
+			return err
+		}
+		if stillHeld {
+			return ErrSpriteMemberDraining
+		}
+		enrollment, err := w.RunnerEnrollment(finishCtx, row.EnrollmentID)
+		if err != nil {
+			return err
+		}
+		if enrollment.RunnerID != "" {
+			identity, err := w.RunnerIdentity(finishCtx, enrollment.RunnerID)
+			if err == nil && identity.RemovedAt == nil {
+				if cred, credErr := w.AccessCredential(finishCtx, identity.TokenID); credErr == nil && cred.RevokedAt == nil {
+					if err := w.RevokeAccessCredential(finishCtx, identity.TokenID, finishedAt); err != nil {
+						return err
+					}
+				}
+				if err := w.RemoveRunnerIdentity(finishCtx, enrollment.RunnerID, finishedAt); err != nil {
+					return err
+				}
+			}
+		}
+		updated.State = "deleted"
+		return w.UpdateRunnerSpriteMembership(finishCtx, updated)
+	})
+	return errors.Join(cleanupErr, persistErr)
+}
+
+func sanitizeSigningCleanupError(err error) string {
+	switch {
+	case errors.Is(err, signing.ErrInsufficientSigningPermissions):
+		return "insufficient GitHub signing-key permissions"
+	case errors.Is(err, signing.ErrSigningKeyAccountMismatch):
+		return "GitHub account mismatch"
+	case errors.Is(err, signing.ErrSigningKeyWriteUncertain):
+		return "GitHub signing-key deletion outcome uncertain"
+	case errors.Is(err, signing.ErrSigningKeyAuthorityUnavailable):
+		return "GitHub signing-key authority unavailable"
+	default:
+		return "Sprite unreachable or signing-key deletion authority unavailable"
+	}
+}
+
 func spriteMembershipRecord(row postgres.SpriteMember) runnerstore.SpriteMembership {
-	return runnerstore.SpriteMembership{OrganizationID: row.OrganizationID, Name: row.Name, ProviderOrganization: row.ProviderOrganization, TokenProjectID: tracker.ProjectID(row.TokenProjectID), EnrollmentID: row.EnrollmentID, State: row.State, BootstrapLog: row.BootstrapLog, IdleSince: row.IdleSince, CreatedAt: row.CreatedAt, AllocationProjectID: tracker.ProjectID(row.AllocationProjectID), AllocationRevision: row.AllocationRevision}
+	return runnerstore.SpriteMembership{
+		OrganizationID:          row.OrganizationID,
+		Name:                    row.Name,
+		ProviderOrganization:    row.ProviderOrganization,
+		TokenProjectID:          tracker.ProjectID(row.TokenProjectID),
+		EnrollmentID:            row.EnrollmentID,
+		State:                   row.State,
+		BootstrapLog:            row.BootstrapLog,
+		IdleSince:               row.IdleSince,
+		CreatedAt:               row.CreatedAt,
+		AllocationProjectID:     tracker.ProjectID(row.AllocationProjectID),
+		AllocationRevision:      row.AllocationRevision,
+		SigningKeyGitHubHost:    row.SigningKeyGithubHost,
+		SigningKeyGitHubAccount: row.SigningKeyGithubAccount,
+		SigningKeyGitHubID:      row.SigningKeyGithubID,
+		SigningKeyFingerprint:   row.SigningKeyFingerprint,
+		SigningKeyState:         row.SigningKeyState,
+		SigningKeyCleanupError:  row.SigningKeyCleanupError,
+		SigningKeyUpdatedAt:     row.SigningKeyUpdatedAt,
+	}
 }
 
 func (s *SpriteService) spriteMonthlyDecisionRecord(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, admitted bool, now time.Time) (budget.MonthlyDecision, error) {

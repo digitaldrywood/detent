@@ -21,6 +21,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace/signing"
 )
 
 const flySpritesToken = "fly_sprites_token"
@@ -82,8 +83,9 @@ type SpriteDeps struct {
 	HostedEnabled     bool
 	HostedPublicURL   string
 	SecretKeys        *hubsecrets.Keyring
-	SpritesHTTPClient *http.Client
-	API               SpriteAPI
+	SpritesHTTPClient   *http.Client
+	SigningKeyAuthority func(ctx context.Context, host, account string) signing.SigningKeyAuthority
+	API                 SpriteAPI
 	Auth              SpriteAuthorizer
 	Secrets           SpriteSecrets
 	Budget            SpriteBudget
@@ -97,6 +99,12 @@ type SpriteService struct {
 
 func NewSprites(deps SpriteDeps) *SpriteService {
 	return &SpriteService{deps: deps}
+}
+
+func (s *SpriteService) WithSigningKeyAuthority(authority func(ctx context.Context, host, account string) signing.SigningKeyAuthority) *SpriteService {
+	copied := *s
+	copied.deps.SigningKeyAuthority = authority
+	return &copied
 }
 
 func (s *SpriteService) accessRead(ctx context.Context, organization tracker.OrganizationID, read func(tenantstore.Reader) error) error {

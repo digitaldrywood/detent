@@ -803,13 +803,14 @@ type MachineHeartbeatReport struct {
 	WorkspaceCapabilities *workspacesession.Capabilities `json:"workspace_capabilities,omitempty"`
 	WorkspaceIsolation    string                         `json:"workspace_isolation,omitempty"`
 	Skills                *[]skills.ProviderSkill        `json:"skills,omitempty"`
-	CheckoutRepository    *string                        `json:"checkout_repository,omitempty"`
-	ChangeCursor          *string                        `json:"change_cursor,omitempty"`
+	CheckoutRepository    *string                         `json:"checkout_repository,omitempty"`
+	ChangeCursor          *string                         `json:"change_cursor,omitempty"`
+	SigningKey            *runnerauth.SigningKeyOwnership `json:"signing_key,omitempty"`
 }
 
 func HeartbeatPayload(machine Machine, problems []runnerauth.Problem, rejected bool) MachineHeartbeatReport {
 	capabilities, isolation := machine.workspaceReport()
-	return MachineHeartbeatReport{machine.HostMetrics, machine.Admission, runnerSpriteName(machine.Hostname), machine.Update, machine.CapacityConfig, machine.ProjectConfiguration, machine.LocalChecks, problems, 2, rejected, machine.BackendIsolation, machine.ProviderReports, machine.DisplayName, machine.Capacity, machine.Version, runtime.GOOS, runtime.GOARCH, capabilities, isolation, machine.Skills, machine.CheckoutRepository, nil}
+	return MachineHeartbeatReport{machine.HostMetrics, machine.Admission, runnerSpriteName(machine.Hostname), machine.Update, machine.CapacityConfig, machine.ProjectConfiguration, machine.LocalChecks, problems, 2, rejected, machine.BackendIsolation, machine.ProviderReports, machine.DisplayName, machine.Capacity, machine.Version, runtime.GOOS, runtime.GOARCH, capabilities, isolation, machine.Skills, machine.CheckoutRepository, nil, machine.SigningKey}
 }
 
 func (c *NativeClient) hostMetricsSupported() bool {

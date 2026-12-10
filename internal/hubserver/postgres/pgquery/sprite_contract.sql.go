@@ -357,7 +357,7 @@ func (q *Queries) SpriteLeaseUsage(ctx context.Context, arg SpriteLeaseUsagePara
 }
 
 const spriteMember = `-- name: SpriteMember :one
-SELECT organization_id, name, provider_organization, token_project_id, enrollment_id, state, bootstrap_log, idle_since, created_at, allocation_project_id, allocation_revision FROM runner_sprite_memberships WHERE organization_id=$1 AND name=$2
+SELECT organization_id, name, provider_organization, token_project_id, enrollment_id, state, bootstrap_log, idle_since, created_at, allocation_project_id, allocation_revision, signing_key_github_host, signing_key_github_account, signing_key_github_id, signing_key_fingerprint, signing_key_state, signing_key_cleanup_error, signing_key_updated_at FROM runner_sprite_memberships WHERE organization_id=$1 AND name=$2
 `
 
 type SpriteMemberParams struct {
@@ -380,6 +380,13 @@ func (q *Queries) SpriteMember(ctx context.Context, arg SpriteMemberParams) (Run
 		&i.CreatedAt,
 		&i.AllocationProjectID,
 		&i.AllocationRevision,
+		&i.SigningKeyGithubHost,
+		&i.SigningKeyGithubAccount,
+		&i.SigningKeyGithubID,
+		&i.SigningKeyFingerprint,
+		&i.SigningKeyState,
+		&i.SigningKeyCleanupError,
+		&i.SigningKeyUpdatedAt,
 	)
 	return i, err
 }
@@ -439,7 +446,7 @@ func (q *Queries) SpriteMemberPlacementCounts(ctx context.Context, arg SpriteMem
 }
 
 const spriteMembers = `-- name: SpriteMembers :many
-SELECT organization_id, name, provider_organization, token_project_id, enrollment_id, state, bootstrap_log, idle_since, created_at, allocation_project_id, allocation_revision FROM runner_sprite_memberships WHERE organization_id=$1 AND name>$2 ORDER BY name LIMIT $3
+SELECT organization_id, name, provider_organization, token_project_id, enrollment_id, state, bootstrap_log, idle_since, created_at, allocation_project_id, allocation_revision, signing_key_github_host, signing_key_github_account, signing_key_github_id, signing_key_fingerprint, signing_key_state, signing_key_cleanup_error, signing_key_updated_at FROM runner_sprite_memberships WHERE organization_id=$1 AND name>$2 ORDER BY name LIMIT $3
 `
 
 type SpriteMembersParams struct {
@@ -469,6 +476,13 @@ func (q *Queries) SpriteMembers(ctx context.Context, arg SpriteMembersParams) ([
 			&i.CreatedAt,
 			&i.AllocationProjectID,
 			&i.AllocationRevision,
+			&i.SigningKeyGithubHost,
+			&i.SigningKeyGithubAccount,
+			&i.SigningKeyGithubID,
+			&i.SigningKeyFingerprint,
+			&i.SigningKeyState,
+			&i.SigningKeyCleanupError,
+			&i.SigningKeyUpdatedAt,
 		); err != nil {
 			return nil, err
 		}

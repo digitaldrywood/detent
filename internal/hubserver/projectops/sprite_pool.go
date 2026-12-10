@@ -31,6 +31,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace/signing"
 )
 
 type SpritePoolCommand struct {
@@ -44,15 +45,18 @@ type SpritePoolCommand struct {
 }
 
 type SpritePoolMember struct {
-	Name                string            `json:"name"`
-	AllocationProjectID tracker.ProjectID `json:"allocation_project_id,omitempty"`
-	State               string            `json:"state"`
-	BootstrapLog        string            `json:"bootstrap_log"`
-	RunnerID            string            `json:"runner_id"`
-	IdleSince           time.Time         `json:"idle_since"`
-	Status              string            `json:"status,omitempty"`
-	WaitingFor          []SpriteLoginStep `json:"waiting_for,omitempty"`
-	EnrollmentID        string            `json:"-"`
+	Name                   string            `json:"name"`
+	AllocationProjectID    tracker.ProjectID `json:"allocation_project_id,omitempty"`
+	State                  string            `json:"state"`
+	BootstrapLog           string            `json:"bootstrap_log"`
+	RunnerID               string            `json:"runner_id"`
+	IdleSince              time.Time         `json:"idle_since"`
+	Status                 string            `json:"status,omitempty"`
+	WaitingFor             []SpriteLoginStep `json:"waiting_for,omitempty"`
+	SigningKeyAccount      string            `json:"signing_key_account,omitempty"`
+	SigningKeyState        string            `json:"signing_key_state,omitempty"`
+	SigningKeyCleanupError string            `json:"signing_key_cleanup_error,omitempty"`
+	EnrollmentID           string            `json:"-"`
 }
 
 type SpriteLoginStep struct {
@@ -782,6 +786,18 @@ func spriteLoginSteps(checks runnerauth.LocalChecks, observed bool, problems []r
 	if !observed || checks.Checkout != "passed" {
 		steps = append(steps, SpriteLoginStep{Check: "github", Command: "gh auth login"}, SpriteLoginStep{Check: "github", Command: "gh auth setup-git"})
 	}
+	needsSigning := observed && checks.CommitSigning == "unsigned"
+	if !needsSigning {
+		for _, problem := range problems {
+			if problem.Check == "commit_signing" && (problem.ProjectID == "" || problem.ProjectID == string(project)) {
+				needsSigning = true
+				break
+			}
+		}
+	}
+	if needsSigning {
+		steps = append(steps, SpriteLoginStep{Check: "signing", Command: signing.SetupSigningCommand})
+	}
 	return steps
 }
 
@@ -847,7 +863,7 @@ func (s *SpriteService) ReadSpritePoolSnapshot(ctx context.Context, scope hubsco
 				return err
 			}
 			for _, item := range rows {
-				view.Members = append(view.Members, SpritePoolMember{Name: item.Name, AllocationProjectID: tracker.ProjectID(item.AllocationProjectID), State: item.State, BootstrapLog: item.BootstrapLog, EnrollmentID: item.EnrollmentID, RunnerID: item.RunnerID, IdleSince: item.IdleSince})
+				view.Members = append(view.Members, SpritePoolMember{Name: item.Name, AllocationProjectID: tracker.ProjectID(item.AllocationProjectID), State: item.State, BootstrapLog: item.BootstrapLog, EnrollmentID: item.EnrollmentID, RunnerID: item.RunnerID, IdleSince: item.IdleSince, SigningKeyAccount: item.SigningKeyGithubAccount, SigningKeyState: item.SigningKeyState, SigningKeyCleanupError: item.SigningKeyCleanupError})
 			}
 		}
 		return nil
@@ -1214,7 +1230,7 @@ func (s *SpriteService) updateSpritePoolMember(ctx context.Context, scope hubsco
 		if err != nil {
 			return err
 		}
-		member := runnerstore.SpriteMembership{OrganizationID: row.OrganizationID, Name: row.Name, ProviderOrganization: row.ProviderOrganization, TokenProjectID: tracker.ProjectID(row.TokenProjectID), EnrollmentID: row.EnrollmentID, State: row.State, BootstrapLog: row.BootstrapLog, IdleSince: row.IdleSince, CreatedAt: row.CreatedAt, AllocationProjectID: tracker.ProjectID(row.AllocationProjectID), AllocationRevision: row.AllocationRevision}
+		member := spriteMembershipRecord(row)
 		if err := update(&member); err != nil {
 			return err
 		}

@@ -783,7 +783,7 @@ func ReplaceRunnerBackendIsolation(ctx context.Context, tx pgcore.Transaction, r
 func RunnerSpriteMembershipByEnrollment(ctx context.Context, tx pgcore.Transaction, enrollmentID string) (runnerstore.SpriteMembership, error) {
 	var row runnerstore.SpriteMembership
 	var tokenProject, allocationProject string
-	err := tx.DB.QueryRow(ctx, `SELECT organization_id,name,provider_organization,token_project_id,enrollment_id,state,bootstrap_log,idle_since,created_at,allocation_project_id,allocation_revision FROM runner_sprite_memberships WHERE organization_id=$1 AND enrollment_id=$2`, tx.Organization, enrollmentID).Scan(&row.OrganizationID, &row.Name, &row.ProviderOrganization, &tokenProject, &row.EnrollmentID, &row.State, &row.BootstrapLog, &row.IdleSince, &row.CreatedAt, &allocationProject, &row.AllocationRevision)
+	err := tx.DB.QueryRow(ctx, `SELECT organization_id,name,provider_organization,token_project_id,enrollment_id,state,bootstrap_log,idle_since,created_at,allocation_project_id,allocation_revision,signing_key_github_host,signing_key_github_account,signing_key_github_id,signing_key_fingerprint,signing_key_state,signing_key_cleanup_error,signing_key_updated_at FROM runner_sprite_memberships WHERE organization_id=$1 AND enrollment_id=$2`, tx.Organization, enrollmentID).Scan(&row.OrganizationID, &row.Name, &row.ProviderOrganization, &tokenProject, &row.EnrollmentID, &row.State, &row.BootstrapLog, &row.IdleSince, &row.CreatedAt, &allocationProject, &row.AllocationRevision, &row.SigningKeyGitHubHost, &row.SigningKeyGitHubAccount, &row.SigningKeyGitHubID, &row.SigningKeyFingerprint, &row.SigningKeyState, &row.SigningKeyCleanupError, &row.SigningKeyUpdatedAt)
 	if err != nil {
 		return runnerstore.SpriteMembership{}, pgcore.MapError(ctx, err)
 	}
@@ -799,7 +799,7 @@ func CreateRunnerSpriteMembership(ctx context.Context, tx pgcore.Transaction, ro
 	if err := row.Validate(); err != nil {
 		return err
 	}
-	_, err := tx.DB.Exec(ctx, `INSERT INTO runner_sprite_memberships (organization_id,name,provider_organization,token_project_id,enrollment_id,state,bootstrap_log,idle_since,created_at,allocation_project_id,allocation_revision) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, row.OrganizationID, row.Name, row.ProviderOrganization, row.TokenProjectID, row.EnrollmentID, row.State, row.BootstrapLog, row.IdleSince, row.CreatedAt, row.AllocationProjectID, row.AllocationRevision)
+	_, err := tx.DB.Exec(ctx, `INSERT INTO runner_sprite_memberships (organization_id,name,provider_organization,token_project_id,enrollment_id,state,bootstrap_log,idle_since,created_at,allocation_project_id,allocation_revision,signing_key_github_host,signing_key_github_account,signing_key_github_id,signing_key_fingerprint,signing_key_state,signing_key_cleanup_error,signing_key_updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`, row.OrganizationID, row.Name, row.ProviderOrganization, row.TokenProjectID, row.EnrollmentID, row.State, row.BootstrapLog, row.IdleSince, row.CreatedAt, row.AllocationProjectID, row.AllocationRevision, row.SigningKeyGitHubHost, row.SigningKeyGitHubAccount, row.SigningKeyGitHubID, row.SigningKeyFingerprint, row.SigningKeyState, row.SigningKeyCleanupError, row.SigningKeyUpdatedAt)
 	return pgcore.MapError(ctx, err)
 }
 
@@ -810,7 +810,7 @@ func UpdateRunnerSpriteMembership(ctx context.Context, tx pgcore.Transaction, ro
 	if err := row.Validate(); err != nil {
 		return err
 	}
-	result, err := tx.DB.Exec(ctx, `UPDATE runner_sprite_memberships SET provider_organization=$3,token_project_id=$4,enrollment_id=$5,state=$6,bootstrap_log=$7,idle_since=$8,created_at=$9,allocation_project_id=$10,allocation_revision=$11 WHERE organization_id=$1 AND name=$2`, row.OrganizationID, row.Name, row.ProviderOrganization, row.TokenProjectID, row.EnrollmentID, row.State, row.BootstrapLog, row.IdleSince, row.CreatedAt, row.AllocationProjectID, row.AllocationRevision)
+	result, err := tx.DB.Exec(ctx, `UPDATE runner_sprite_memberships SET provider_organization=$3,token_project_id=$4,enrollment_id=$5,state=$6,bootstrap_log=$7,idle_since=$8,created_at=$9,allocation_project_id=$10,allocation_revision=$11,signing_key_github_host=$12,signing_key_github_account=$13,signing_key_github_id=$14,signing_key_fingerprint=$15,signing_key_state=$16,signing_key_cleanup_error=$17,signing_key_updated_at=$18 WHERE organization_id=$1 AND name=$2`, row.OrganizationID, row.Name, row.ProviderOrganization, row.TokenProjectID, row.EnrollmentID, row.State, row.BootstrapLog, row.IdleSince, row.CreatedAt, row.AllocationProjectID, row.AllocationRevision, row.SigningKeyGitHubHost, row.SigningKeyGitHubAccount, row.SigningKeyGitHubID, row.SigningKeyFingerprint, row.SigningKeyState, row.SigningKeyCleanupError, row.SigningKeyUpdatedAt)
 	return updateOwned(ctx, result, err)
 }
 

@@ -13,6 +13,42 @@ type BackendSignIn struct {
 	Status string `json:"status"`
 }
 
+type SigningKeyOwnership struct {
+	GitHubHost    string `json:"github_host"`
+	GitHubAccount string `json:"github_account"`
+	GitHubKeyID   int64  `json:"github_key_id"`
+	Fingerprint   string `json:"fingerprint"`
+	State         string `json:"state"`
+	CleanupError  string `json:"cleanup_error,omitempty"`
+}
+
+func (k SigningKeyOwnership) Validate() error {
+	host := strings.TrimSpace(k.GitHubHost)
+	account := strings.TrimSpace(k.GitHubAccount)
+	fp := strings.TrimSpace(k.Fingerprint)
+	if host == "" || len(host) > 255 || strings.ContainsAny(host, " \t\r\n\x00") {
+		return errors.New("signing key GitHub host is invalid")
+	}
+	if account == "" || len(account) > 200 || strings.ContainsAny(account, " \t\r\n\x00") {
+		return errors.New("signing key GitHub account is invalid")
+	}
+	if k.GitHubKeyID <= 0 {
+		return errors.New("signing key GitHub ID must be positive")
+	}
+	if fp == "" || len(fp) > 200 || !strings.HasPrefix(fp, "SHA256:") || strings.ContainsAny(fp, " \t\r\n\x00") || strings.Contains(strings.ToUpper(fp), "PRIVATE KEY") {
+		return errors.New("signing key fingerprint is invalid")
+	}
+	switch k.State {
+	case "active", "cleanup_pending", "cleanup_uncertain", "cleaned":
+	default:
+		return errors.New("signing key state is invalid")
+	}
+	if len(k.CleanupError) > 500 || strings.ContainsAny(k.CleanupError, "\r\n\x00") || strings.Contains(strings.ToUpper(k.CleanupError), "PRIVATE KEY") {
+		return errors.New("signing key cleanup error is invalid")
+	}
+	return nil
+}
+
 const (
 	BackendSignedIn      = "signed_in"
 	BackendSignInFailed  = "failed"

@@ -31,7 +31,17 @@ func bootstrapScript(organization tracker.OrganizationID, hubURL, setup, command
 if command -v sprite-env >/dev/null 2>&1; then
   sprite-env curl -X POST 'http://sprite/v1/services/detent-runner/stop?duration=1s' >/dev/null 2>&1 || true
 fi
-rm -f -- "$HOME/.config/detent-runner/identity.json" "$HOME/.config/detent-runner/global.yaml" "$HOME/.config/detent-runner/detent.log" "$HOME/.local/lib/detent-sprite-runner/start"
+rm -f -- "$HOME/.config/detent-runner/identity.json" "$HOME/.config/detent-runner/global.yaml" "$HOME/.config/detent-runner/detent.log" "$HOME/.local/lib/detent-sprite-runner/start" "$HOME/.ssh/detent_signing_ed25519" "$HOME/.ssh/detent_signing_ed25519.pub"
+if command -v git >/dev/null 2>&1; then
+  signing_key=$(git config --global --get user.signingkey 2>/dev/null || true)
+  case "$signing_key" in
+    *detent_signing_ed25519|*detent_signing_ed25519.pub)
+      git config --global --unset-all user.signingkey >/dev/null 2>&1 || true
+      git config --global --unset-all commit.gpgsign >/dev/null 2>&1 || true
+      git config --global --unset-all gpg.format >/dev/null 2>&1 || true
+      ;;
+  esac
+fi
 rm -rf -- "$HOME/detent-runner" "${DETENT_LOCAL_WORKSPACE_ROOT:-/tmp/detent-runner/work}"
 printf "Inherited runner identity reset completed\n"
 `
@@ -57,7 +67,7 @@ printf "Runner bootstrap completed\n"
 
 func BootstrapDiagnostic(line string) string {
 	switch line {
-	case "Inherited runner identity reset started", "Inherited runner identity reset completed", "Customer setup started", "Customer setup completed", "Runner bootstrap started", "Runner bootstrap completed":
+	case "Inherited runner identity reset started", "Inherited runner identity reset completed", "Customer setup started", "Customer setup completed", "Runner bootstrap started", "Runner bootstrap completed", "Commit signing configured", "Commit signing requires interactive GitHub authorization":
 		return line
 	}
 	for _, stage := range []struct{ prefix, safe string }{

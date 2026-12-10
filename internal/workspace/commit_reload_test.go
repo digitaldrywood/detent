@@ -1,0 +1,81 @@
+package workspace
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
+
+func TestLocalGitReloadCommitPolicyIfIdle(t *testing.T) {
+	home := t.TempDir()
+	gitConfig := filepath.Join(home, ".gitconfig")
+	t.Setenv("HOME", home)
+	t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	source := initSourceRepo(t)
+	for _, key := range []string{"user.name", "user.email", "commit.gpgsign"} {
+		_ = exec.CommandContext(t.Context(), "git", "-C", source, "config", "--local", "--unset-all", key).Run()
+	}
+	backend, err := NewLocalGitContext(t.Context(), LocalGitOptions{
+		Root:       filepath.Join(t.TempDir(), "workspaces"),
+		SourceRoot: source,
+		AutoBranch: true,
+	})
+	if err != nil {
+		t.Fatalf("NewLocalGitContext() error = %v", err)
+	}
+	if report := backend.CommitReport(); report.Signing != "unsigned" {
+		t.Fatalf("initial signing = %q, want unsigned", report.Signing)
+	}
+	if len(backend.Problems()) == 0 {
+		t.Fatal("expected initial commit_signing problem")
+	}
+
+	release, err := backend.Use(t.Context(), Issue{ID: "1", Identifier: "prj_example#1"})
+	if err != nil {
+		t.Fatalf("Use() error = %v", err)
+	}
+
+	keyPath := filepath.Join(home, ".ssh", "detent_signing_ed25519")
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.CommandContext(t.Context(), "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyPath).CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen: %v (%s)", err, string(out))
+	}
+	for _, pair := range [][2]string{
+		{"user.name", "Example Signer"},
+		{"user.email", "signer@example.invalid"},
+		{"gpg.format", "ssh"},
+		{"user.signingkey", keyPath + ".pub"},
+		{"commit.gpgsign", "true"},
+	} {
+		cmd := exec.CommandContext(t.Context(), "git", "config", "--file", gitConfig, pair[0], pair[1])
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git config %s: %v (%s)", pair[0], err, string(out))
+		}
+	}
+
+	reportWhileActive, reloaded, err := backend.ReloadCommitPolicyIfIdle(t.Context())
+	if err != nil {
+		t.Fatalf("ReloadCommitPolicyIfIdle(active) error = %v", err)
+	}
+	if reloaded || reportWhileActive.Signing != "unsigned" {
+		t.Fatalf("expected active task not to reload policy, reloaded=%t signing=%q", reloaded, reportWhileActive.Signing)
+	}
+
+	release()
+
+	reportIdle, reloaded, err := backend.ReloadCommitPolicyIfIdle(t.Context())
+	if err != nil {
+		t.Fatalf("ReloadCommitPolicyIfIdle(idle) error = %v", err)
+	}
+	if !reloaded || reportIdle.Signing != "ssh" || reportIdle.Identity.Email != "signer@example.invalid" {
+		t.Fatalf("expected idle reload to apply ssh signing, reloaded=%t report=%+v", reloaded, reportIdle)
+	}
+	if got := backend.Problems(); len(got) != 0 {
+		t.Fatalf("expected commit_signing problems cleared after idle reload, got %+v", got)
+	}
+}

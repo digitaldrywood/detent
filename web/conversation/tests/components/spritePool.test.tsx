@@ -193,12 +193,14 @@ describe("Project Sprite count controls", () => {
   });
 
   it("shows only this project's readiness, exact login commands and draining progress", async () => {
-    const login = { ...member, name: "example-login", allocation_project_id: "project_example", status: "awaiting_login", waiting_for: [{ check: "provider", command: "claude auth login" }, { check: "github", command: "gh auth login" }, { check: "github", command: "gh auth setup-git" }] };
+    const login = { ...member, name: "example-login", allocation_project_id: "project_example", status: "awaiting_login", waiting_for: [{ check: "provider", command: "claude auth login" }, { check: "github", command: "gh auth login" }, { check: "github", command: "gh auth setup-git" }, { check: "signing", command: "detent hub runner setup-signing" }] };
     const f = mountProjectControls({ pool: { ...emptyPool, max_runners: 5, members: [login, { ...member, name: "example-ready", allocation_project_id: "project_example", status: "ready" }, { ...member, name: "other-project", allocation_project_id: "project_other", status: "ready" }] } });
     await screen.findByText("Desired 2 · Actual 2 · Ready 1");
     expect(screen.getByText("claude auth login")).toBeDefined();
     expect(screen.getByText("gh auth login")).toBeDefined();
     expect(screen.getByText("gh auth setup-git")).toBeDefined();
+    expect(screen.getByText("Commit signing")).toBeDefined();
+    expect(screen.getByText("detent hub runner setup-signing")).toBeDefined();
     expect(screen.getByText(/stays not ready until both/)).toBeDefined();
     expect(screen.queryByText(/other-project/)).toBeNull();
     f.setPool({ ...emptyPool, max_runners: 5, members: [{ ...login, state: "deleting", status: "draining", waiting_for: [] }] });

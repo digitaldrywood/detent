@@ -5723,17 +5723,24 @@ type RunnerSessionHistory struct {
 }
 
 type RunnerSpriteMembership struct {
-	OrganizationID       tracker.OrganizationID
-	Name                 string
-	ProviderOrganization string
-	TokenProjectID       string
-	EnrollmentID         string
-	State                string
-	BootstrapLog         string
-	IdleSince            time.Time
-	CreatedAt            time.Time
-	AllocationProjectID  string
-	AllocationRevision   int64
+	OrganizationID          tracker.OrganizationID
+	Name                    string
+	ProviderOrganization    string
+	TokenProjectID          string
+	EnrollmentID            string
+	State                   string
+	BootstrapLog            string
+	IdleSince               time.Time
+	CreatedAt               time.Time
+	AllocationProjectID     string
+	AllocationRevision      int64
+	SigningKeyGithubHost    string
+	SigningKeyGithubAccount string
+	SigningKeyGithubID      int64
+	SigningKeyFingerprint   string
+	SigningKeyState         string
+	SigningKeyCleanupError  string
+	SigningKeyUpdatedAt     *time.Time
 }
 
 type RunnerUpdateBuildEvidence struct {

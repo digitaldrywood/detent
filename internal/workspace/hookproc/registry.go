@@ -69,6 +69,20 @@ func (u *Registry) TryCleanup(key string) (func(), bool) {
 	}
 }
 
+func (u *Registry) Active() bool {
+	if u == nil {
+		return false
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, permit := range u.paths {
+		if len(permit) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 type hookLifetime struct {
 	mu        sync.Mutex
 	processes map[*Owner]struct{}

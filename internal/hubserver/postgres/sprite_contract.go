@@ -71,7 +71,7 @@ func (s *session) SpritePoolMembers(ctx context.Context) ([]SpritePoolMember, er
  UNION ALL
  (SELECT name FROM runner_sprite_memberships WHERE organization_id=$1 AND state='deleted' ORDER BY created_at DESC,name DESC LIMIT 20)
 )
-SELECT m.organization_id,m.name,m.provider_organization,m.token_project_id,m.enrollment_id,m.state,m.bootstrap_log,m.idle_since,m.created_at,m.allocation_project_id,m.allocation_revision,COALESCE(r.runner_id,'')
+SELECT m.organization_id,m.name,m.provider_organization,m.token_project_id,m.enrollment_id,m.state,m.bootstrap_log,m.idle_since,m.created_at,m.allocation_project_id,m.allocation_revision,m.signing_key_github_host,m.signing_key_github_account,m.signing_key_github_id,m.signing_key_fingerprint,m.signing_key_state,m.signing_key_cleanup_error,m.signing_key_updated_at,COALESCE(r.runner_id,'')
 FROM selected
 JOIN runner_sprite_memberships m ON m.organization_id=$1 AND m.name=selected.name
 LEFT JOIN runner_identities r ON r.organization_id=m.organization_id AND r.enrollment_id=m.enrollment_id
@@ -83,7 +83,7 @@ ORDER BY m.created_at,m.name`, s.organization)
 	result := []SpritePoolMember{}
 	for rows.Next() {
 		var row SpritePoolMember
-		if err := rows.Scan(&row.OrganizationID, &row.Name, &row.ProviderOrganization, &row.TokenProjectID, &row.EnrollmentID, &row.State, &row.BootstrapLog, &row.IdleSince, &row.CreatedAt, &row.AllocationProjectID, &row.AllocationRevision, &row.RunnerID); err != nil {
+		if err := rows.Scan(&row.OrganizationID, &row.Name, &row.ProviderOrganization, &row.TokenProjectID, &row.EnrollmentID, &row.State, &row.BootstrapLog, &row.IdleSince, &row.CreatedAt, &row.AllocationProjectID, &row.AllocationRevision, &row.SigningKeyGithubHost, &row.SigningKeyGithubAccount, &row.SigningKeyGithubID, &row.SigningKeyFingerprint, &row.SigningKeyState, &row.SigningKeyCleanupError, &row.SigningKeyUpdatedAt, &row.RunnerID); err != nil {
 			return nil, mapError(ctx, err)
 		}
 		result = append(result, row)

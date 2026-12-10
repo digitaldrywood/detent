@@ -1010,7 +1010,14 @@ if ! codex login status >/dev/null 2>&1; then
     printf '  Codex: run codex login (codex login --device-auth on a headless host), or configure a supported OpenAI connector.\n'
 fi
 if ! gh auth status >/dev/null 2>&1; then
-    printf '  GitHub: run gh auth login --hostname github.com --git-protocol https --web, then gh auth setup-git.\n'
+    printf '  GitHub: run gh auth login --hostname github.com --git-protocol https --web, then gh auth setup-git, then detent hub runner setup-signing.\n'
+else
+    if "$bin_dir/detent" hub runner setup-signing --non-interactive --config "$config_path" >/dev/null 2>&1; then
+        printf 'Commit signing configured\n'
+    else
+        printf 'Commit signing requires interactive GitHub authorization\n'
+        printf '  Commit signing: run detent hub runner setup-signing.\n'
+    fi
 fi
 printf '  Managed checkout root: %s\n' "$workspace_root"
 printf '  Each new native project checkout: %s/PROJECT_ID (use the exact prj_ ID from the Hub).\n' "$workspace_root"
