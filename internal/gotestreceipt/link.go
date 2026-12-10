@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -63,8 +64,11 @@ func retireWrapperLinks(dir, currentKey, name string, now time.Time, budget int)
 	if err != nil {
 		return
 	}
-	entries, _ := handle.ReadDir(budget)
-	_ = handle.Close()
+	entries, readErr := handle.ReadDir(budget)
+	closeErr := handle.Close()
+	if (readErr != nil && !errors.Is(readErr, io.EOF)) || closeErr != nil {
+		return
+	}
 	for _, entry := range entries {
 		entryName := entry.Name()
 		if entryName == currentKey || !isWrapperKey(entryName) {
@@ -83,8 +87,11 @@ func retireEntryDir(entryDir, key, name string, isCurrent bool, now time.Time) {
 	if err != nil {
 		return
 	}
-	children, _ := handle.ReadDir(maxEntryDirEntries)
-	_ = handle.Close()
+	children, readErr := handle.ReadDir(maxEntryDirEntries)
+	closeErr := handle.Close()
+	if (readErr != nil && !errors.Is(readErr, io.EOF)) || closeErr != nil {
+		return
+	}
 	removedAny := false
 	keptAny := false
 	sawAny := false
@@ -122,7 +129,9 @@ func retireEntryDir(entryDir, key, name string, isCurrent bool, now time.Time) {
 		keptAny = true
 	}
 	if !isCurrent && !keptAny && (removedAny || (!sawAny && !now.Before(dirInfo.ModTime().Add(stagedGrace)))) {
-		_ = os.Remove(entryDir)
+		if err := os.Remove(entryDir); err != nil {
+			return
+		}
 	}
 }
 
