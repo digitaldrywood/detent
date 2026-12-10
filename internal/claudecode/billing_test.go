@@ -11,6 +11,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/telemetry"
 )
 
 func TestInitBillingObservation(t *testing.T) {
@@ -46,7 +47,7 @@ func TestNativeClaudeBilling(t *testing.T) {
 		{"third party", `{"loggedIn":true,"authMethod":"third_party"}`, "api_key", "", false, true},
 		{"logged in without email or billing", `{"loggedIn":true,"authMethod":"","apiKeySource":"none"}`, "unknown", "", false, true},
 		{"not signed in", `{"loggedIn":false,"authMethod":"none","email":"private@example.com"}`, "unknown", "", false, false},
-		{"old client", `{}`, "unknown", "", false, false},
+		{"old client", `{}`, "unknown", "", true, false},
 		{"invalid", `private@example.com`, "unknown", "", true, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -87,6 +88,30 @@ func TestNativeClaudeBilling(t *testing.T) {
 				}
 			} else if !wantPollFail && (snap.Availability != "" || !snap.StatusObservedAt.IsZero()) {
 				t.Fatalf("unauthenticated PollProvider() snapshot = %+v, want empty availability and zero observed timestamp", snap)
+			}
+			if test.fails {
+				priorUsage := &runner.ProviderUsage{}
+				priorAt := obsAt.Add(-15 * time.Minute)
+				priorReset := obsAt.Add(2 * time.Hour)
+				exhaustedPct := 100.0
+				priorUsage.ObserveAccount("claude", "acct-claude", "user@example.com")
+				priorUsage.ObserveBilling("claude", "subscription")
+				priorUsage.Observe("claude", &telemetry.RateLimits{
+					Primary: &telemetry.RateLimitBucket{
+						WindowKind:  "five_hour",
+						PercentUsed: &exhaustedPct,
+						Status:      telemetry.RateLimitStatusExhausted,
+						ObservedAt:  &priorAt,
+						ResetAt:     &priorReset,
+					},
+				})
+				if err := priorUsage.PollProvider(t.Context(), config.AgentBackend{ID: "claude", Kind: config.AgentBackendClaudeCode}, backend, obsAt); err == nil {
+					t.Fatalf("PollProvider() with prior state = nil, want error")
+				}
+				preserved := priorUsage.Snapshot("claude")
+				if preserved.Availability != "exhausted" || !preserved.ResetAt.Equal(priorReset) || !preserved.StatusObservedAt.Equal(priorAt) || preserved.AccountLabel != "user@example.com" || len(preserved.Windows) != 1 || preserved.Windows[0].PercentUsed == nil || *preserved.Windows[0].PercentUsed != 100 {
+					t.Fatalf("prior exhausted observation not preserved on invalid auth status: %+v", preserved)
+				}
 			}
 		})
 	}

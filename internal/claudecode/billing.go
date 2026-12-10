@@ -48,15 +48,15 @@ func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProc
 		return runner.AgentAccountInfo{Billing: "unknown"}, fmt.Errorf("claude authentication observation unavailable: %w", err)
 	}
 	var status struct {
-		LoggedIn     bool   `json:"loggedIn"`
+		LoggedIn     *bool  `json:"loggedIn"`
 		AuthMethod   string `json:"authMethod"`
 		APIKeySource string `json:"apiKeySource"`
 		Email        string `json:"email"`
 	}
-	if err := json.Unmarshal([]byte(output.String()), &status); err != nil {
+	if err := json.Unmarshal([]byte(output.String()), &status); err != nil || status.LoggedIn == nil {
 		return runner.AgentAccountInfo{Billing: "unknown"}, errors.New("claude authentication observation invalid")
 	}
-	if !status.LoggedIn {
+	if !*status.LoggedIn {
 		return runner.AgentAccountInfo{Billing: "unknown", AccountKnown: true}, nil
 	}
 	label := strings.TrimSpace(status.Email)

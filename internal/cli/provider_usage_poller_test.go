@@ -1806,6 +1806,189 @@ func TestProviderUsagePollerCancellationNoGoroutineLeak(t *testing.T) {
 	}
 }
 
+func TestClaudeProfileConfigDirAndCapacityAccount(t *testing.T) {
+	t.Run("extracts CLAUDE_CONFIG_DIR from configured command", func(t *testing.T) {
+		lookup := func(key string) (string, bool) {
+			if key == "HOME" {
+				return "/users/example", true
+			}
+			return "", false
+		}
+		home := func() (string, error) { return "/users/example", nil }
+		for _, tc := range []struct {
+			name    string
+			command string
+			want    string
+		}{
+			{"plain command", "claude", ""},
+			{"direct assignment", "CLAUDE_CONFIG_DIR=/opt/claude-work claude", "/opt/claude-work"},
+			{"env prefix", "env CLAUDE_CONFIG_DIR=/opt/claude-work claude", "/opt/claude-work"},
+			{"double quoted with env expansion", `CLAUDE_CONFIG_DIR="$HOME/claude work" claude`, "/users/example/claude work"},
+			{"single quoted literal", `CLAUDE_CONFIG_DIR='$HOME/literal' claude`, "$HOME/literal"},
+			{"tilde expansion", "CLAUDE_CONFIG_DIR=~/.claude-alt claude", "/users/example/.claude-alt"},
+			{"last assignment wins", "CLAUDE_CONFIG_DIR=/opt/a CLAUDE_CONFIG_DIR=/opt/b claude", "/opt/b"},
+			{"unrelated suffix ignored", "MY_CLAUDE_CONFIG_DIR=/opt/wrong claude", ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := claudeConfigDirFromCommand(tc.command, lookup, home); got != tc.want {
+					t.Fatalf("claudeConfigDirFromCommand(%q) = %q, want %q", tc.command, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("distinct Claude commands produce distinct CapacityAccount and isolate credentials from parent env", func(t *testing.T) {
+		parentDir := t.TempDir()
+		profileADir := t.TempDir()
+		profileBDir := t.TempDir()
+		t.Setenv("CLAUDE_CONFIG_DIR", parentDir)
+
+		now := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+		validExpiry := now.Add(time.Hour).UnixMilli()
+		writeCreds := func(dir, token string) {
+			t.Helper()
+			raw := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":%q,"expiresAt":%d}}`, token, validExpiry)
+			if err := os.WriteFile(filepath.Join(dir, ".credentials.json"), []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeCreds(parentDir, "tok-parent")
+		writeCreds(profileADir, "tok-profile-a")
+		writeCreds(profileBDir, "tok-profile-b")
+
+		backendACfg := workflowconfig.AgentBackend{
+			ID:      "claude-a",
+			Kind:    workflowconfig.AgentBackendClaudeCode,
+			Command: fmt.Sprintf("env CLAUDE_CONFIG_DIR=%q claude", profileADir),
+		}
+		backendBCfg := workflowconfig.AgentBackend{
+			ID:      "claude-b",
+			Kind:    workflowconfig.AgentBackendClaudeCode,
+			Command: fmt.Sprintf("CLAUDE_CONFIG_DIR=%q claude", profileBDir),
+		}
+		builtA, err := buildClaudeAgentBackend(backendACfg)
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackend(A): %v", err)
+		}
+		builtB, err := buildClaudeAgentBackend(backendBCfg)
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackend(B): %v", err)
+		}
+		readerA, ok := builtA.(runner.AgentCapacityReader)
+		if !ok {
+			t.Fatalf("builtA does not implement AgentCapacityReader")
+		}
+		readerB, ok := builtB.(runner.AgentCapacityReader)
+		if !ok {
+			t.Fatalf("builtB does not implement AgentCapacityReader")
+		}
+		if got := readerA.CapacityAccount(); got != profileADir {
+			t.Fatalf("readerA.CapacityAccount() = %q, want %q", got, profileADir)
+		}
+		if got := readerB.CapacityAccount(); got != profileBDir {
+			t.Fatalf("readerB.CapacityAccount() = %q, want %q", got, profileBDir)
+		}
+
+		// Wrapper commands without CLAUDE_CONFIG_DIR= also get distinct cache keys.
+		wrapA, err := buildClaudeAgentBackend(workflowconfig.AgentBackend{
+			ID:      "claude-wrap-a",
+			Kind:    workflowconfig.AgentBackendClaudeCode,
+			Command: "/usr/local/bin/claude-profile-a",
+		})
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackend(wrapA): %v", err)
+		}
+		wrapB, err := buildClaudeAgentBackend(workflowconfig.AgentBackend{
+			ID:      "claude-wrap-b",
+			Kind:    workflowconfig.AgentBackendClaudeCode,
+			Command: "/usr/local/bin/claude-profile-b",
+		})
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackend(wrapB): %v", err)
+		}
+		wrapKeyA := wrapA.(runner.AgentCapacityReader).CapacityAccount()
+		wrapKeyB := wrapB.(runner.AgentCapacityReader).CapacityAccount()
+		if wrapKeyA == "" || wrapKeyB == "" || wrapKeyA == wrapKeyB {
+			t.Fatalf("wrapper CapacityAccount keys = (%q, %q), want distinct non-empty keys", wrapKeyA, wrapKeyB)
+		}
+
+		// End-to-end consecutive poll of both profiles hits the usage server once per profile
+		// with each profile's own token rather than parentDir's token or a shared cache entry.
+		resetAt := now.Add(3 * time.Hour).Format(time.RFC3339)
+		var tokenCalls sync.Mutex
+		seenTokens := make(map[string]int)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			auth := r.Header.Get("Authorization")
+			tokenCalls.Lock()
+			seenTokens[auth]++
+			tokenCalls.Unlock()
+			switch auth {
+			case "Bearer tok-profile-a":
+				_, _ = w.Write([]byte(`{"five_hour":{"utilization":25,"resets_at":"` + resetAt + `"}}`))
+			case "Bearer tok-profile-b":
+				_, _ = w.Write([]byte(`{"five_hour":{"utilization":80,"resets_at":"` + resetAt + `"}}`))
+			default:
+				http.Error(w, "unexpected token", http.StatusUnauthorized)
+			}
+		}))
+		defer server.Close()
+
+		httpClient := &http.Client{Transport: &http.Transport{}}
+		t.Cleanup(httpClient.CloseIdleConnections)
+
+		makeClaude := func(cfg workflowconfig.AgentBackend, email string) runner.AgentBackend {
+			t.Helper()
+			dir := claudeConfigDirFromCommand(cfg.Command, os.LookupEnv, os.UserHomeDir)
+			acc := dir
+			if acc == "" {
+				acc = workflowconfig.ProviderIdentity(cfg)
+			}
+			b, err := claudecode.NewAgentBackend(claudecode.Options{
+				CommandFactoryWithArgs: func(ctx context.Context, _ []string) *exec.Cmd {
+					payload := fmt.Sprintf(`{"loggedIn":true,"authMethod":"claude.ai","email":%q}`, email)
+					return exec.CommandContext(ctx, "sh", "-c", `printf '%s' "$1"`, "sh", payload)
+				},
+				ConfigDir:       dir,
+				CapacityAccount: acc,
+				UsageURL:        server.URL,
+				HTTPClient:      httpClient,
+				ReadKeychain:    func(context.Context, string) ([]byte, error) { return nil, errors.New("keychain disabled") },
+				Now:             func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return b
+		}
+
+		usage := &runner.ProviderUsage{}
+		if err := usage.PollProvider(t.Context(), backendACfg, makeClaude(backendACfg, "a@example.com"), now); err != nil {
+			t.Fatalf("PollProvider(A): %v", err)
+		}
+		if err := usage.PollProvider(t.Context(), backendBCfg, makeClaude(backendBCfg, "b@example.com"), now.Add(time.Second)); err != nil {
+			t.Fatalf("PollProvider(B): %v", err)
+		}
+
+		tokenCalls.Lock()
+		gotA := seenTokens["Bearer tok-profile-a"]
+		gotB := seenTokens["Bearer tok-profile-b"]
+		gotParent := seenTokens["Bearer tok-parent"]
+		tokenCalls.Unlock()
+		if gotA != 1 || gotB != 1 || gotParent != 0 {
+			t.Fatalf("usage server token calls = (a:%d, b:%d, parent:%d), want (1, 1, 0)", gotA, gotB, gotParent)
+		}
+
+		snapA := usage.SnapshotForIdentity(backendACfg.ID, workflowconfig.ProviderIdentity(backendACfg))
+		snapB := usage.SnapshotForIdentity(backendBCfg.ID, workflowconfig.ProviderIdentity(backendBCfg))
+		if snapA.AccountLabel != "a@example.com" || firstPercent(snapA.Windows) != 25 {
+			t.Fatalf("snapA = %+v, want a@example.com at 25%%", snapA)
+		}
+		if snapB.AccountLabel != "b@example.com" || firstPercent(snapB.Windows) != 80 {
+			t.Fatalf("snapB = %+v, want b@example.com at 80%%", snapB)
+		}
+	})
+}
+
 type fakePollerCatalogAndCapacityBackend struct {
 	account string
 	list    func(context.Context, runner.AgentProcessRequest) ([]runner.AgentModel, error)
