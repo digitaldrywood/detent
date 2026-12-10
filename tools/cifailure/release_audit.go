@@ -16,6 +16,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/codex"
 	"github.com/digitaldrywood/detent/internal/hubclient"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/validationclient"
 	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/releaseaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -138,7 +139,7 @@ func runReleaseAudit(ctx context.Context, input io.Reader, getenv func(string) s
 			return err
 		}
 	}
-	stage, err := releaseaudit.New(provider, native.ReleaseAuditRecords(), releaseAuditReporter{destination: destination}, sandbox)
+	stage, err := releaseaudit.New(provider, validationclient.New(native).ReleaseAuditRecords(), releaseAuditReporter{destination: destination}, sandbox)
 	if err != nil {
 		return err
 	}
