@@ -74,6 +74,11 @@ type seededWaitRunner struct {
 
 func seedWaitRunner(t *testing.T, h *hubfixture.Hosted, suffix string, capacity int64, verifiedVersion string) seededWaitRunner {
 	t.Helper()
+	return seedWaitRunnerWithCredentialExpiry(t, h, suffix, capacity, verifiedVersion, h.Now().UTC().Add(24*time.Hour))
+}
+
+func seedWaitRunnerWithCredentialExpiry(t *testing.T, h *hubfixture.Hosted, suffix string, capacity int64, verifiedVersion string, credExpires time.Time) seededWaitRunner {
+	t.Helper()
 	now := h.Now().UTC()
 	expires := now.Add(24 * time.Hour)
 	runnerID := "runner_" + suffix
@@ -93,7 +98,7 @@ func seedWaitRunner(t *testing.T, h *hubfixture.Hosted, suffix string, capacity 
 			NativeOnly:     true,
 			CreatedAt:      now.Add(-time.Minute),
 			UpdatedAt:      now.Add(-time.Minute),
-			ExpiresAt:      &expires,
+			ExpiresAt:      &credExpires,
 			ProjectAccess:  "all",
 			Kind:           "service",
 		}); err != nil {
@@ -670,6 +675,45 @@ func TestWaitForRunnerChangesOfflineAndReconnect(t *testing.T) {
 	}
 	if fromBefore.Changes[0].Sequence >= fromBefore.Changes[1].Sequence {
 		t.Fatalf("resume sequences = %d, %d; want strictly increasing", fromBefore.Changes[0].Sequence, fromBefore.Changes[1].Sequence)
+	}
+
+	r2 := seedWaitRunnerWithCredentialExpiry(t, h, "offline_expire_2", 2, "0.210.0", clk.Now().Add(10*time.Minute))
+	expireBootReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r2.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expireBoot := decodeRunnerWaitMCPResult(t, expireBootReply)
+
+	clk.Advance(11 * time.Minute)
+	expiredReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r2.runnerID},
+		Cursor:         expireBoot.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired := decodeRunnerWaitMCPResult(t, expiredReply)
+	if !expired.ResyncRequired || expired.ResyncReason != "history_gap" {
+		t.Fatalf("offline-then-expired replay = %+v, want resync_required=true resync_reason=history_gap", expired)
+	}
+	if len(expired.Changes) != 0 {
+		t.Fatalf("offline-then-expired changes = %+v, want empty on resync", expired.Changes)
+	}
+	afterExpireReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r2.runnerID},
+		Cursor:         expired.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterExpire := decodeRunnerWaitMCPResult(t, afterExpireReply)
+	if afterExpire.ResyncRequired || len(afterExpire.Changes) != 0 {
+		t.Fatalf("after offline-then-expired resync = %+v, want idle", afterExpire)
 	}
 }
 

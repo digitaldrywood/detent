@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -19,12 +20,117 @@ import (
 const WaitCursorTTL = time.Hour
 
 type RunnerWaitState struct {
-	ConnectionStatus   string `json:"c"`
-	RoutingState       string `json:"r"`
-	OccupiedSlots      int    `json:"o"`
-	ConfiguredSlots    int    `json:"f"`
-	VerifiedReleaseKey string `json:"v,omitempty"`
-	NextWindowAt       int64  `json:"na,omitempty"`
+	ConnectionStatus   string
+	RoutingState       string
+	OccupiedSlots      int
+	ConfiguredSlots    int
+	VerifiedReleaseKey string
+	NextWindowAt       int64
+}
+
+var (
+	runnerConnectionStatusCodes = map[string]string{
+		"online":  "o",
+		"offline": "f",
+		"expired": "e",
+		"revoked": "r",
+	}
+	runnerConnectionStatusByCode = map[string]string{
+		"o": "online",
+		"f": "offline",
+		"e": "expired",
+		"r": "revoked",
+	}
+	runnerRoutingStateCodes = map[string]string{
+		"active":        "a",
+		"draining":      "g",
+		"drained":       "n",
+		"disabled":      "d",
+		"outside_hours": "h",
+		"paused":        "p",
+	}
+	runnerRoutingStateByCode = map[string]string{
+		"a": "active",
+		"g": "draining",
+		"n": "drained",
+		"d": "disabled",
+		"h": "outside_hours",
+		"p": "paused",
+	}
+)
+
+func encodeWaitCode(value string, table map[string]string) string {
+	if code, ok := table[value]; ok {
+		return code
+	}
+	return "=" + value
+}
+
+func decodeWaitCode(code string, table map[string]string) string {
+	if strings.HasPrefix(code, "=") {
+		return code[1:]
+	}
+	if value, ok := table[code]; ok {
+		return value
+	}
+	return code
+}
+
+func (s RunnerWaitState) MarshalJSON() ([]byte, error) {
+	c := encodeWaitCode(s.ConnectionStatus, runnerConnectionStatusCodes)
+	r := encodeWaitCode(s.RoutingState, runnerRoutingStateCodes)
+	if s.NextWindowAt != 0 {
+		return json.Marshal([]any{c, r, s.OccupiedSlots, s.ConfiguredSlots, s.VerifiedReleaseKey, s.NextWindowAt})
+	}
+	if s.VerifiedReleaseKey != "" {
+		return json.Marshal([]any{c, r, s.OccupiedSlots, s.ConfiguredSlots, s.VerifiedReleaseKey})
+	}
+	return json.Marshal([]any{c, r, s.OccupiedSlots, s.ConfiguredSlots})
+}
+
+func (s *RunnerWaitState) UnmarshalJSON(data []byte) error {
+	var tuple []json.RawMessage
+	if err := json.Unmarshal(data, &tuple); err != nil {
+		return err
+	}
+	if len(tuple) < 4 || len(tuple) > 6 {
+		return fmt.Errorf("invalid runner wait state tuple length %d", len(tuple))
+	}
+	var c, r string
+	var o, f int
+	if err := json.Unmarshal(tuple[0], &c); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(tuple[1], &r); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(tuple[2], &o); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(tuple[3], &f); err != nil {
+		return err
+	}
+	var v string
+	if len(tuple) >= 5 {
+		if err := json.Unmarshal(tuple[4], &v); err != nil {
+			return err
+		}
+	}
+	var na int64
+	if len(tuple) == 6 {
+		if err := json.Unmarshal(tuple[5], &na); err != nil {
+			return err
+		}
+	}
+	*s = RunnerWaitState{
+		ConnectionStatus:   decodeWaitCode(c, runnerConnectionStatusByCode),
+		RoutingState:       decodeWaitCode(r, runnerRoutingStateByCode),
+		OccupiedSlots:      o,
+		ConfiguredSlots:    f,
+		VerifiedReleaseKey: v,
+		NextWindowAt:       na,
+	}
+	return nil
 }
 
 func RunnerReleaseDigest(version string) string {

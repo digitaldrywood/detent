@@ -18,6 +18,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/workpage"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 )
 
 type RunnerWaitOutcome struct {
@@ -144,8 +145,29 @@ func hasUnrecordedTimeTransition(diff, changedFields []string) bool {
 	return false
 }
 
-func hasUnrecordedSnapshotGap(before workpage.RunnerWaitState, after runnerstore.ObservedState, diff []string) bool {
+func expiredAfterOffline(rec runnerstore.WaitRunnerRecord, now time.Time) bool {
+	if rec.LastHeartbeatAt.IsZero() {
+		return false
+	}
+	offlineAt := rec.LastHeartbeatAt.Add(runnerauth.HeartbeatTimeout)
+	if now.Before(offlineAt) {
+		return false
+	}
+	var expiryAt time.Time
+	if !rec.ExpiresAt.IsZero() {
+		expiryAt = rec.ExpiresAt
+	}
+	if rec.CredentialExpiresAt != nil && !rec.CredentialExpiresAt.IsZero() && (expiryAt.IsZero() || rec.CredentialExpiresAt.Before(expiryAt)) {
+		expiryAt = *rec.CredentialExpiresAt
+	}
+	return !expiryAt.IsZero() && offlineAt.Before(expiryAt)
+}
+
+func hasUnrecordedSnapshotGap(rec runnerstore.WaitRunnerRecord, hasRec bool, now time.Time, before workpage.RunnerWaitState, after runnerstore.ObservedState, diff []string) bool {
 	if before.OccupiedSlots-after.OccupiedSlots > 1 {
+		return true
+	}
+	if hasRec && before.ConnectionStatus == "online" && after.ConnectionStatus == "expired" && expiredAfterOffline(rec, now) {
 		return true
 	}
 	if len(diff) <= 1 {
@@ -597,7 +619,8 @@ func (s *Service) checkRunnerWaitForChanges(
 				}
 				diff := diffWaitState(workingStates[idx], d.State)
 				if hasUnrecordedTimeTransition(diff, d.ChangedFields) ||
-					workingStates[idx].OccupiedSlots-d.State.OccupiedSlots > 1 {
+					workingStates[idx].OccupiedSlots-d.State.OccupiedSlots > 1 ||
+					(hasRec && workingStates[idx].ConnectionStatus == "online" && d.State.ConnectionStatus == "expired" && expiredAfterOffline(rec, d.OccurredAt)) {
 					resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
 					changes = []operatortool.RunnerChange{}
 					break
@@ -633,7 +656,7 @@ func (s *Service) checkRunnerWaitForChanges(
 				rec, hasRec := recordByID[id]
 				diff := diffWaitState(workingStates[i], currentObserved[i])
 				if (hasRec && availabilityGapMissed(rec, workingStates[i].NextWindowAt, now, len(diff) > 0)) ||
-					hasUnrecordedSnapshotGap(workingStates[i], currentObserved[i], diff) {
+					hasUnrecordedSnapshotGap(rec, hasRec, now, workingStates[i], currentObserved[i], diff) {
 					resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
 					changes = []operatortool.RunnerChange{}
 					break

@@ -135,6 +135,7 @@ func TestRunnerWaitCursorEncodeVerifyAndBounds(t *testing.T) {
 			OccupiedSlots:      10000,
 			ConfiguredSlots:    10000,
 			VerifiedReleaseKey: RunnerReleaseDigest(longRelease),
+			NextWindowAt:       now.Add(24 * time.Hour).Unix(),
 		}
 	}
 	maxCursor := svc.NewRunnerWaitCursor(caller, maxIDs, 123456789, strings.Repeat("g", 64), maxStates)
