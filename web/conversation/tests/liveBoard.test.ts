@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as disk from "../src/app/work/lib/boardDisk.ts";
-import { boardAccountKey, clearBoardCache, confirmWorkItem, getBoardRead, rejectBoardCache } from "../src/app/work/lib/boardStore.ts";
+import { boardAccountKey, clearBoardCache, confirmWorkItem, getBoardRead, getLiveBoardHandle, rejectBoardCache } from "../src/app/work/lib/boardStore.ts";
 import { LIVE_DELTA_WINDOW_MS, LIVE_FALLBACK_MS } from "../src/app/work/lib/liveBoard.ts";
 import { DEFAULT_VIEW_STATE } from "../src/app/work/lib/viewState.ts";
 import { makeWorkHttp } from "../src/app/work/lib/workHttp.ts";
@@ -19,7 +19,7 @@ class Source extends EventTarget {
 }
 
 const PROJECTS = [{ id: "proj_alpha", name: "alpha" }, { id: "proj_beta", name: "beta" }, { id: "proj_gamma", name: "gamma" }];
-type BoardBody = { projects: { project: { project_id: string }; sequence: number; projection_pending: boolean; work?: unknown }[]; cards: { issue: { work_item_id: string; project_id: string; actor: { kind: string } } }[] };
+type BoardBody = { projects: { project: { project_id: string }; sequence: number; projection_pending: boolean; work?: unknown }[]; cards: { execution?: { id: string; running: boolean; runner_id?: string; expires_at: string }; issue: { work_item_id: string; project_id: string; state: string; actor: { kind: string } } }[] };
 
 let visibility: DocumentVisibilityState = "visible";
 beforeEach(() => {
@@ -367,5 +367,70 @@ describe("the live board", () => {
     expect(bad).toBeGreaterThan(1);
     expect(read.snapshot().error).toBe(`The board could not be shown: ${bad} of ${total} cards do not match this version of the app.`);
     expect(read.snapshot().items).toEqual([]);
+  });
+
+  it("keeps live projectCounts fresh across pushed updates without a mounted board, scopes to working set, and clears on revocation", async () => {
+    const runnersByItem = new Map<string, string>();
+    const alphaItemIds: string[] = [];
+    const { fixture, http, direct, stream, openAll } = await liveBoard((body) => {
+      if (alphaItemIds.length === 0) {
+        for (const card of body.cards) {
+          if (card.issue.project_id === "proj_alpha") alphaItemIds.push(card.issue.work_item_id);
+        }
+      }
+      for (const card of body.cards) {
+        const runner = runnersByItem.get(card.issue.work_item_id);
+        if (runner !== undefined) {
+          card.execution = { id: `exec_${card.issue.work_item_id}`, running: true, runner_id: runner, expires_at: "2099-01-01T00:00:00Z" };
+        }
+      }
+    });
+    const handle = getLiveBoardHandle(fixture.client, http)!;
+    expect(handle).not.toBeNull();
+    const notify = vi.fn();
+    const unsubscribe = handle.subscribe(notify);
+    const release = handle.retain();
+    try {
+      openAll();
+      await vi.advanceTimersByTimeAsync(0);
+      const initial = handle.projectCounts();
+      expect(handle.projectCounts()).toBe(initial);
+      const baseRunning = initial.proj_alpha?.running ?? 0;
+      const baseBlocked = initial.proj_alpha?.blocked ?? 0;
+
+      const [blockedId, runningA, runningB, runningC] = alphaItemIds as [string, string, string, string];
+      const blockedIssue = await direct.getWorkItem("proj_alpha", blockedId);
+
+      await direct.transition({ projectId: "proj_alpha", itemId: blockedId, key: "block-1", expectedRevision: blockedIssue.revision!, state: "Blocked", reason: "user_requested" });
+      runnersByItem.set(runningA, "runner_test_1");
+      runnersByItem.set(runningB, "runner_test_2");
+      stream("proj_alpha").emit("work_item", JSON.stringify({ entity_id: blockedId, kind: "upsert" }), "1");
+      stream("proj_alpha").emit("work_item", JSON.stringify({ entity_id: runningA, kind: "upsert" }), "2");
+      stream("proj_alpha").emit("work_item", JSON.stringify({ entity_id: runningB, kind: "upsert" }), "3");
+      await vi.advanceTimersByTimeAsync(LIVE_DELTA_WINDOW_MS);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(handle.projectCounts().proj_alpha).toEqual({ running: baseRunning + 2, blocked: baseBlocked + 1 });
+
+      const refreshedBlocked = await direct.getWorkItem("proj_alpha", blockedId);
+      await direct.transition({ projectId: "proj_alpha", itemId: blockedId, key: "unblock-1", expectedRevision: refreshedBlocked.revision!, state: "Todo", reason: "user_requested" });
+      runnersByItem.set(runningC, "runner_test_3");
+      stream("proj_alpha").emit("work_item", JSON.stringify({ entity_id: blockedId, kind: "upsert" }), "4");
+      stream("proj_alpha").emit("work_item", JSON.stringify({ entity_id: runningC, kind: "upsert" }), "5");
+      await vi.advanceTimersByTimeAsync(LIVE_DELTA_WINDOW_MS);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(handle.projectCounts().proj_alpha).toEqual({ running: baseRunning + 3, blocked: baseBlocked });
+      expect(notify).toHaveBeenCalled();
+
+      const scoped = getLiveBoardHandle(fixture.client, http, ["proj_alpha"])!;
+      expect(Object.keys(scoped.projectCounts())).toEqual(["proj_alpha"]);
+      expect(scoped.projectCounts().proj_alpha).toEqual({ running: baseRunning + 3, blocked: baseBlocked });
+
+      rejectBoardCache(boardAccountKey(fixture.client), "proj_alpha");
+      expect(handle.projectCounts().proj_alpha).toBeUndefined();
+      expect(handle.projectCounts().proj_beta).toBeDefined();
+    } finally {
+      unsubscribe();
+      release();
+    }
   });
 });

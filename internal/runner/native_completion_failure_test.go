@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -14,10 +15,17 @@ import (
 
 type nativeStageFailureExecution struct {
 	readToolTestExecution
-	stage     string
-	err       error
-	prepared  string
-	onFailure func()
+	stage        string
+	err          error
+	prepared     string
+	onFailure    func()
+	onValidator  func()
+	observations []tracker.NativeRuntimeObservation
+}
+
+func (e *nativeStageFailureExecution) ObserveRuntime(_ context.Context, observation tracker.NativeRuntimeObservation) error {
+	e.observations = append(e.observations, observation)
+	return e.readToolTestExecution.ObserveRuntime(context.Background(), observation)
 }
 
 func (e *nativeStageFailureExecution) PrepareFinish(ctx context.Context, outcome, body string, failure *tracker.NativeTerminalFailure) error {
@@ -43,7 +51,14 @@ func (e *nativeStageFailureExecution) ReviewVersion(context.Context) (NativeVali
 	return NativeValidation{}, nil
 }
 
+func (*nativeStageFailureExecution) PrepareReview(context.Context, tracker.NativeChangeReference) error {
+	return nil
+}
+
 func (e *nativeStageFailureExecution) ValidatorVersion(context.Context) (NativeValidation, error) {
+	if e.onValidator != nil {
+		e.onValidator()
+	}
 	return NativeValidation{}, e.err
 }
 
@@ -127,5 +142,100 @@ func TestNativeCompletionRetainsPostPublicationFailure(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestNativeCompletionDefersCompletedRuntimeHeartbeatUntilValidationEnds(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		validatorErr error
+		wantPrepared string
+	}{
+		{
+			name:         "validator fails after lease TTL",
+			validatorErr: context.DeadlineExceeded,
+			wantPrepared: "failed",
+		},
+		{
+			name:         "validator succeeds after lease TTL",
+			validatorErr: nil,
+			wantPrepared: "succeeded",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			t0 := time.Date(2026, 12, 10, 6, 50, 48, 0, time.UTC)
+			now := t0
+			validationDuration := 25 * time.Minute
+
+			var phaseDuringValidation string
+			execution := &nativeStageFailureExecution{
+				stage: "validator",
+				err:   tc.validatorErr,
+			}
+			execution.onValidator = func() {
+				if len(execution.observations) > 0 {
+					phaseDuringValidation = execution.observations[len(execution.observations)-1].Phase
+				}
+				now = now.Add(validationDuration)
+			}
+
+			agent := &fakeCodexClient{updates: []AgentUpdate{
+				{Type: AgentUpdateMessageDelta, Delta: "Source is complete."},
+				{Type: AgentUpdateTurnCompleted, Status: "completed"},
+			}}
+			r, err := NewRunner(Dependencies{
+				ProcessSource: emptyProcessSource,
+				Now:           func() time.Time { return now },
+				Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
+					Run:       "true",
+					Validator: gate.ValidatorConfig{Enabled: true},
+				}}},
+				Workspace:    &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}},
+				AgentBackend: agent,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, runErr := r.Run(t.Context(), RunRequest{
+				Execution:            execution,
+				Issue:                connector.Issue{ID: "native", Identifier: "native#1"},
+				Mode:                 RunModeImplement,
+				DeferExecutionFinish: true,
+				NativeReviewContinuation: &NativeReviewContinuation{
+					Source:       tracker.NativeChangeReference{ChangeID: "chg_example", VersionID: "ver_example", HeadSHA: "deadbeef"},
+					FinalMessage: "Source is complete.",
+				},
+			})
+			if tc.validatorErr != nil {
+				if !errors.Is(runErr, tc.validatorErr) {
+					t.Fatalf("run error = %v, want %v", runErr, tc.validatorErr)
+				}
+			} else if runErr != nil {
+				t.Fatalf("unexpected run error = %v", runErr)
+			}
+
+			if phaseDuringValidation != "validation" {
+				t.Fatalf("runtime phase during validator = %q, want %q", phaseDuringValidation, "validation")
+			}
+			if len(execution.observations) == 0 {
+				t.Fatal("expected runtime observations")
+			}
+			last := execution.observations[len(execution.observations)-1]
+			wantHeartbeat := t0.Add(validationDuration)
+			if last.Phase != "completed" {
+				t.Fatalf("final runtime phase = %q, want %q", last.Phase, "completed")
+			}
+			if !last.HeartbeatAt.Equal(wantHeartbeat) {
+				t.Fatalf("final completed HeartbeatAt = %v, want %v (post-validation)", last.HeartbeatAt, wantHeartbeat)
+			}
+			if execution.prepared != tc.wantPrepared {
+				t.Fatalf("prepared outcome = %q, want %q", execution.prepared, tc.wantPrepared)
+			}
+		})
 	}
 }

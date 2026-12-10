@@ -43,18 +43,21 @@ func (s *session) AttachmentObjectsExist(ctx context.Context, ids []string) ([]b
 	return result, mapError(ctx, err)
 }
 
-const attachmentReferenced = externalAttachmentObjectReferenced + ` OR
-EXISTS (SELECT 1 FROM archive_objects WHERE organization_id=$1 AND object_key=c.key) OR
+const attachmentReferenced = `EXISTS (SELECT 1 FROM archive_objects WHERE organization_id=$1 AND object_key=c.key) OR
+` + externalAttachmentObjectReferenced + ` OR
 EXISTS (SELECT 1 FROM conversation_content_objects WHERE organization_id=$1 AND object_key=c.key)`
 
 const externalAttachmentObjectReferenced = `EXISTS (SELECT 1 FROM runner_session_history WHERE organization_id=$1 AND payload_object_key=c.key) OR
 EXISTS (SELECT 1 FROM runner_sessions WHERE organization_id=$1 AND payload_object_key=c.key) OR
+EXISTS (SELECT 1 FROM runner_process_receipts WHERE organization_id=$1 AND registration_object_key=c.key) OR
+EXISTS (SELECT 1 FROM runner_process_receipts WHERE organization_id=$1 AND reap_object_key=c.key) OR
 EXISTS (SELECT 1 FROM collaboration_events WHERE organization_id=$1 AND payload_object_key=c.key) OR
 EXISTS (SELECT 1 FROM attempt_diff_body_references WHERE organization_id=$1 AND object_key=c.key) OR
 EXISTS (SELECT 1 FROM native_commands WHERE organization_id=$1 AND payload_object_key=c.key) OR
 EXISTS (SELECT 1 FROM collaboration_versions WHERE organization_id=$1 AND payload_object_key=c.key) OR
 EXISTS (SELECT 1 FROM native_comments WHERE organization_id=$1 AND body_object_key=c.key) OR
 EXISTS (SELECT 1 FROM attachments WHERE organization_id=$1 AND object_key=c.key AND object_deleted_at IS NULL) OR
+EXISTS (SELECT 1 FROM github_webhook_receipts WHERE organization_id=$1 AND payload_object_key=c.key) OR
 EXISTS (SELECT 1 FROM core_work_events WHERE organization_id=$1 AND payload_object_key=c.key) OR
 EXISTS (SELECT 1 FROM native_board_deltas WHERE organization_id=$1 AND current_object_key=c.key) OR
 EXISTS (SELECT 1 FROM native_board_deltas WHERE organization_id=$1 AND previous_object_key=c.key) OR
@@ -97,11 +100,8 @@ EXISTS (SELECT 1 FROM runner_configuration_snapshots WHERE organization_id=$1 AN
 EXISTS (SELECT 1 FROM change_versions WHERE organization_id=$1 AND landed_object_key=c.key) OR
 EXISTS (SELECT 1 FROM project_action_runs WHERE organization_id=$1 AND command_object_key=c.key) OR
 EXISTS (SELECT 1 FROM project_action_runs WHERE organization_id=$1 AND output_object_key=c.key) OR
-EXISTS (SELECT 1 FROM runner_process_receipts WHERE organization_id=$1 AND registration_object_key=c.key) OR
-EXISTS (SELECT 1 FROM runner_process_receipts WHERE organization_id=$1 AND reap_object_key=c.key) OR
 EXISTS (SELECT 1 FROM github_cutovers WHERE organization_id=$1 AND receipt_object_key=c.key) OR
 EXISTS (SELECT 1 FROM github_outbound WHERE organization_id=$1 AND payload_object_key=c.key) OR
-EXISTS (SELECT 1 FROM github_webhook_receipts WHERE organization_id=$1 AND payload_object_key=c.key) OR
 EXISTS (SELECT 1 FROM neutral_import_records WHERE organization_id=$1 AND payload_object_key=c.key) OR
 EXISTS (SELECT 1 FROM hosted_runtime_revisions WHERE organization_id=$1 AND object_key=c.key) OR
 EXISTS (SELECT 1 FROM organization_sprite_pools WHERE organization_id=$1 AND bootstrap_object_key=c.key) OR

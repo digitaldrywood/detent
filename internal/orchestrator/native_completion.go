@@ -290,6 +290,7 @@ func (o *Orchestrator) completeNativeChangeRun(
 		return handoff(fmt.Errorf("read native workflow states: %w", err))
 	}
 	reviewChangesRequested := false
+	var reviewUnsatisfiableCriteria []string
 	repairPending := false
 	if change != nil && change.NoChange == nil {
 		var reviewErr error
@@ -300,6 +301,7 @@ func (o *Orchestrator) completeNativeChangeRun(
 		}
 		repairPending = review.RepairPending
 		reviewChangesRequested = review.ChangesRequested && (report == nil || len(report.Blockers) == 0 && report.HumanAction == "")
+		reviewUnsatisfiableCriteria = review.UnsatisfiableCriteria
 	}
 	if repairPending && !humanReview && !blocked && !clearedBlockers && change != nil && change.VersionError == "" {
 		target := issue.State
@@ -362,9 +364,25 @@ func (o *Orchestrator) completeNativeChangeRun(
 	validatorRework := change != nil && change.Validator != nil && change.Validator.Verdict == "rework" && (report == nil || len(report.Blockers) == 0 && report.HumanAction == "")
 	implementationRework := change != nil && change.ImplementationReview != nil && change.ImplementationReview.Verdict == gate.ValidatorVerdictRework && (report == nil || len(report.Blockers) == 0 && report.HumanAction == "")
 	auditRework := change != nil && change.SecurityAudit != nil && change.SecurityAudit.Verdict == "rework" && (report == nil || len(report.Blockers) == 0 && report.HumanAction == "")
-	if !blocked && !clearedBlockers && !reviewChangesRequested && !validatorRework && !implementationRework && !auditRework && (report == nil || len(report.Blockers) == 0 && report.HumanAction == "") && change != nil && change.VersionError == "" && change.Validator != nil && change.Validator.Verdict == gate.ValidatorVerdictWait {
-		if criteria := change.Validator.UnsatisfiableCriteria(); len(criteria) > 0 {
-			validatorRework = true
+	var unsatisfiableCriteria []string
+	if !blocked && !clearedBlockers && !reviewChangesRequested && !validatorRework && !implementationRework && !auditRework && (report == nil || len(report.Blockers) == 0 && report.HumanAction == "") && change != nil && change.VersionError == "" {
+		switch {
+		case change.Validator != nil && change.Validator.Verdict == gate.ValidatorVerdictWait:
+			unsatisfiableCriteria = change.Validator.UnsatisfiableCriteria()
+		case change.Validator == nil:
+			unsatisfiableCriteria = reviewUnsatisfiableCriteria
+		}
+		if len(unsatisfiableCriteria) > 0 {
+			if o.cfg.IssueContract != nil && !o.cfg.IssueContract.RequiresHumanConfirmation() {
+				validatorRework = true
+			} else {
+				gated := event
+				gated.Result.FinalState = runpkg.FinalStateNeedsHumanAttention
+				if !permissionWaitCompletionAllowed(gated) {
+					return false
+				}
+				return o.parkPermissionWait(ctx, state, event, running, unsatisfiableCriteriaWait(unsatisfiableCriteria))
+			}
 		}
 	}
 	unfinished := publicationRefused || (reviewChangesRequested || auditRework || validatorRework || implementationRework || change != nil && reported && report != nil && report.Invalid == nil && report.Status == workpad.StatusInProgress && len(report.Blockers) == 0 && report.HumanAction == "")
@@ -534,10 +552,10 @@ func (o *Orchestrator) completeNativeChangeRun(
 	if validatorRework {
 		reason = string(AutoPromoteReasonValidatorRework)
 		comment = nativeCompletionComment(change, issue.State, target)
-		if criteria := change.Validator.UnsatisfiableCriteria(); len(criteria) > 0 && o.cfg.IssueContract != nil && !o.cfg.IssueContract.RequiresHumanConfirmation() {
+		if len(unsatisfiableCriteria) > 0 && o.cfg.IssueContract != nil && !o.cfg.IssueContract.RequiresHumanConfirmation() {
 			comment = fmt.Sprintf("The validator requires source-verifiable criteria for Change Request %s (head %s). Moved from %s to %s.", change.ChangeID, shortCommit(change.HeadSHA), displayStateName(issue.State), displayStateName(target))
 			comment = nativeCompletionReason(comment, nil, "", change.Validator)
-			comment += "\n\nRecord equivalent pre-merge criteria and evidence through the existing Change outcome; do not wait for human verification:\n- " + strings.Join(criteria, "\n- ")
+			comment += "\n\nRecord equivalent pre-merge criteria and evidence through the existing Change outcome; do not wait for human verification:\n- " + strings.Join(unsatisfiableCriteria, "\n- ")
 		}
 	}
 	if normalizeState(issue.State) != normalizeState(target) {

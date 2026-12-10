@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hostmetrics"
+	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -172,4 +173,7 @@ func (c *NativeClient) RenewCapacity(ctx context.Context, lease tracker.NativeLe
 }
 func (c *NativeClient) ReleaseAttempt(ctx context.Context, lease tracker.NativeLease, reason string, cancelAttempt bool) error {
 	return c.release(ctx, lease, reason, cancelAttempt, nil)
+}
+func (c *NativeClient) ReadAgentAttachment(ctx context.Context, name string, input operatortool.AttachmentOperationArguments) (any, error) {
+	return c.readAgentAttachment(ctx, name, input)
 }

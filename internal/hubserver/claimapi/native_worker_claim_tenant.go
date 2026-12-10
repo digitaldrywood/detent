@@ -1815,7 +1815,7 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 		}
 		state := changerequest.ReviewState(detail, plan.ChangeVersion.ID, plan.ChangeVersion.HeadSHA)
 		currentVersion := hubapi.ValueOrEmpty(plan.ChangeRecord.CurrentVersionID)
-		plan.ChangeReady = plan.ChangeRecord.OrganizationID == scope.Organization && plan.ChangeRecord.ProjectID == scope.Project && plan.ChangeRecord.WorkItemID == plan.Candidate.WorkItemID && detail.Change.ID == plan.ChangeRecord.ID && int64(detail.Change.Revision) == plan.ChangeRecord.Revision && detail.Change.CurrentVersion == currentVersion && currentVersion == plan.ChangeVersion.ID && state.Current && !state.ChangesRequested && !state.RepairPending && d.ChangeLandingClaimable("Merging", &detail)
+		plan.ChangeReady = plan.ChangeRecord.OrganizationID == scope.Organization && plan.ChangeRecord.ProjectID == scope.Project && plan.ChangeRecord.WorkItemID == plan.Candidate.WorkItemID && detail.Change.ID == plan.ChangeRecord.ID && int64(detail.Change.Revision) == plan.ChangeRecord.Revision && detail.Change.CurrentVersion == currentVersion && currentVersion == plan.ChangeVersion.ID && state.Current && !state.ChangesRequested && !state.CriteriaWait() && !state.RepairPending && d.ChangeLandingClaimable("Merging", &detail)
 		if plan.ChangeReady {
 			plan.Issue.ListChange = &tracker.NativeListChange{LandingPending: true, HeadSHA: plan.ChangeVersion.HeadSHA}
 		}

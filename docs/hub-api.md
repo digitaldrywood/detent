@@ -1508,9 +1508,10 @@ reviews the returned candidates, using supported reads such as `work_item` and
 `work_comments` when needed, and explicitly decides whether they concern the
 same problem. When filing is already authorized and the evidence clearly
 establishes a distinct problem, proceed without another human question: repeat
-`file_issue` with the same `request_id` and unchanged content, the
-`challenge_token`, and `not_duplicate_of` containing the challenged issue
-numbers. The new issue links those matches as related. For an existing problem,
+`file_issue` with the same `request_id`, unchanged content and the
+`challenge_token`, optionally passing `not_duplicate_of` for dismissed
+candidate numbers (which creates no link) and `related_to` only for specific
+challenged candidates to link as related. For an existing problem,
 use the existing issue and comment on its returned `work_item_id` within the
 caller's authorization instead of creating a duplicate. Ask the human only
 when overlap is genuinely ambiguous, a product decision is needed, or the

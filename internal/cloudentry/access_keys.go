@@ -203,7 +203,7 @@ func keyError(c echo.Context, err error) error {
 	}
 	var pending *tenantPendingError
 	if errors.As(err, &pending) {
-		return c.JSON(pending.status, &pending.refusal)
+		return c.JSON(pending.Status, &pending.Refusal)
 	}
 	var refusal *apikey.Refusal
 	if errors.As(err, &refusal) {

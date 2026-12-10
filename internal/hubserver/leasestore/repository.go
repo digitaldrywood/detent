@@ -95,6 +95,14 @@ type FencedLeaseLocker interface {
 	LockLease(context.Context, string) (Lease, error)
 }
 
+type DiffExpiryReader interface {
+	SupersededAttemptDiffCandidates(context.Context, int) ([]string, error)
+}
+
+type DiffExpiryWriter interface {
+	PruneSupersededAttemptDiff(context.Context, string) (bool, error)
+}
+
 type PreProviderRetryRecord struct {
 	OrganizationID   tracker.OrganizationID
 	ProjectID        tracker.ProjectID

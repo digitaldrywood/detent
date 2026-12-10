@@ -217,6 +217,24 @@ func TestResetFromText(t *testing.T) {
 			now:  time.Date(2026, 8, 19, 11, 28, 34, 0, chicago),
 			want: time.Date(2026, 8, 20, 15, 27, 0, 0, time.UTC),
 		},
+		{
+			name: "antigravity individual quota duration reset",
+			text: "run agent turn: antigravity turn ERROR: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 59h23m22s.; Antigravity stderr: error: Individual quota reached. Please upgrade your subscription to increase your limits.",
+			now:  time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC),
+			want: time.Date(2026, 12, 12, 22, 23, 22, 0, time.UTC),
+		},
+		{
+			name: "try again in relative duration",
+			text: "Usage limit reached. Try again in 15M30S.",
+			now:  time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC),
+			want: time.Date(2026, 12, 10, 11, 15, 30, 0, time.UTC),
+		},
+		{
+			name: "excessive duration clamped to maximum",
+			text: "Individual quota reached. Resets in 9999h.",
+			now:  time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC),
+			want: time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC).Add(maxRetryInDuration),
+		},
 	}
 
 	for _, tt := range tests {
@@ -226,6 +244,21 @@ func TestResetFromText(t *testing.T) {
 			got := resetFromText(tt.text, tt.now)
 			if got == nil || !got.Equal(tt.want) {
 				t.Fatalf("resetFromText() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+	for _, tt := range []struct {
+		name string
+		text string
+		now  time.Time
+	}{
+		{name: "zero duration", text: "Resets in 0s.", now: time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)},
+		{name: "zero clock", text: "Resets in 59h23m22s.", now: time.Time{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := resetFromText(tt.text, tt.now); got != nil {
+				t.Fatalf("resetFromText() = %v, want nil", got)
 			}
 		})
 	}

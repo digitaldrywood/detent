@@ -142,7 +142,7 @@ func (s *Service) maintainUpload(ctx context.Context, upload Upload, now time.Ti
 		return err
 	}
 	if upload.State == "uploading" && now.Before(upload.ExpiresAt) && upload.Kind == "log" {
-		_, err := s.sealWithIntentBudget(ctx, id, "interrupted", nil, max(2, budget))
+		_, err := s.sealWithIntentBudget(ctx, id, "interrupted", nil, nil, max(2, budget))
 		return err
 	}
 	return s.deleteWithBudget(ctx, id, budget)

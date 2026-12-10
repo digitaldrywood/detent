@@ -318,6 +318,10 @@ func (s *Service) attemptDiffBodyExists(c echo.Context) error {
 	return s.runnerDiffDeps().AttemptDiffBodyExists(c)
 }
 
+func (s *Service) pruneSupersededAttemptDiffs(c echo.Context) error {
+	return s.runnerDiffDeps().PruneSupersededAttemptDiffs(c)
+}
+
 func (s *Service) manifestDiffBodyExists(ctx context.Context, key string) (bool, error) {
 	return s.runnerDiffDeps().ManifestDiffBodyExists(ctx, key)
 }

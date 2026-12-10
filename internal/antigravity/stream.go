@@ -166,7 +166,7 @@ func (b *AgentBackend) exchange(ctx context.Context, records <-chan scanResult, 
 					return &infrastructureError{err: errors.New("antigravity result omitted its payload"), startup: !started}
 				}
 				if r.Result.Status != "SUCCESS" {
-					return &infrastructureError{err: fmt.Errorf("antigravity turn %s: %s", r.Result.Status, r.Result.Error), startup: !started}
+					return &infrastructureError{err: fmt.Errorf("antigravity turn %s: %s", r.Result.Status, r.Result.Error), startup: !started, provider: true}
 				}
 				if !started {
 					return &infrastructureError{err: errors.New("antigravity succeeded without a conversation"), startup: true}

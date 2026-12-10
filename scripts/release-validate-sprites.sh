@@ -67,7 +67,7 @@ if ! mountpoint -q /mnt/cgroup2; then
 fi
 sudo rmdir /mnt/cgroup2/sprite-system/detent-release-ci/detent-validation-* 2>/dev/null || true
 sudo mkdir -p /mnt/cgroup2/sprite-system/detent-release-ci/detent-runner
-python3 -c 'b = bytearray(8 * 1024 * 1024 * 1024); del b' 2>/dev/null || true
+python3 -c 'b = bytes([1]) * (6 * 1024 * 1024 * 1024); del b' 2>/dev/null || true
 echo "+memory +pids" | sudo tee /mnt/cgroup2/cgroup.subtree_control >/dev/null || true
 echo "+memory +pids" | sudo tee /mnt/cgroup2/sprite-system/cgroup.subtree_control >/dev/null || true
 echo "+memory +pids" | sudo tee /mnt/cgroup2/sprite-system/detent-release-ci/cgroup.subtree_control >/dev/null
@@ -143,15 +143,21 @@ case "$DETENT_MODE" in
     ;;
   full-1)
     DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m bash scripts/check-release.sh 4 full
-    python3 -c "b = bytearray(10 * 1024 * 1024 * 1024); del b" 2>/dev/null || true
-    env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary go test -p 1 -parallel 1 -timeout=5m ./internal/workspace/validationcmd ./internal/workspace/landing
-    python3 -c "b = bytearray(10 * 1024 * 1024 * 1024); del b" 2>/dev/null || true
-    env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary go test -p 1 -parallel 1 -timeout=5m ./internal/workspace
+    python3 -c "b = bytes([1]) * (6 * 1024 * 1024 * 1024); del b" 2>/dev/null || true
+    (while sleep 15; do python3 -c "b = bytes([1]) * (4 * 1024 * 1024 * 1024); del b" 2>/dev/null || true; done) &
+    keep_pid=$!
+    trap "kill $keep_pid 2>/dev/null || true; cleanup" EXIT
+    env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary go test -p 1 -parallel 1 -timeout=5m ./internal/workspace/validationcmd ./internal/workspace/landing ./internal/workspace
+    kill "$keep_pid" 2>/dev/null || true
     ;;
   full-2)
     DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m bash scripts/check-release.sh 4 full
-    python3 -c "b = bytearray(10 * 1024 * 1024 * 1024); del b" 2>/dev/null || true
+    python3 -c "b = bytes([1]) * (6 * 1024 * 1024 * 1024); del b" 2>/dev/null || true
+    (while sleep 15; do python3 -c "b = bytes([1]) * (4 * 1024 * 1024 * 1024); del b" 2>/dev/null || true; done) &
+    keep_pid=$!
+    trap "kill $keep_pid 2>/dev/null || true; cleanup" EXIT
     env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary go test -p 1 -parallel 1 -timeout=6m ./internal/cli
+    kill "$keep_pid" 2>/dev/null || true
     ;;
 esac
 if [ "$(git rev-parse HEAD)" != "$DETENT_SHA" ] || [ -n "$(git status --porcelain)" ]; then

@@ -34,7 +34,8 @@ type ArtifactHTTPDeps struct {
 	Refused          func(echo.Context, int, string, string, any, ...any) error
 	Bind             func(context.Context, hubscope.NativeScope, hubapi.NativeCommandOptions, BindArtifactServiceRequest) (json.RawMessage, error)
 	PublisherToken   func(context.Context, hubscope.NativeScope, string) (string, error)
-	References       func(context.Context, hubscope.NativeScope, string) ([]artifact.Reference, error)
+	References       func(context.Context, hubscope.NativeScope, string, string) ([]artifact.Reference, error)
+	PendingUploads   func(context.Context, hubscope.NativeScope, string, string) ([]artifact.PendingUpload, error)
 	HostedReader     func(echo.Context, string, string) (hubapi.APICredential, error)
 	Services         func(context.Context, hubscope.NativeScope) ([]artifact.Binding, error)
 	ReadGrant        func(context.Context, hubscope.NativeScope, string, string, int64, time.Time) (artifact.Grant, error)
