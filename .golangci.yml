@@ -13,7 +13,6 @@ linters:
     - contextcheck
     - errcheck
     - errorlint
-    - heft
     - fatcontext
     - gosec
     - govet
