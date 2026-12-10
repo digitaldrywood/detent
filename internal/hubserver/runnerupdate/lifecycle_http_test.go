@@ -561,6 +561,26 @@ func TestPostgresRunnerLifecycleHistoryIsBounded(t *testing.T) {
 		if current, after := read(65); current.LifecycleReport != thirdStart || len(after) == 0 || after[0].LifecycleReport != thirdRefusal || after[0].Refusal != runnerstore.LifecycleInvalidTransition || !after[0].LastTransitionAt.Equal(thirdRecordedAt) {
 			t.Fatalf("replayed stale-process refusal overwrote current-process refusal: current=%+v history=%+v", current, after)
 		}
+		replacement := thirdStart
+		replacement.Sequence = 2
+		for range 32 {
+			replacement.Sequence++
+			replacement.State = runnerauth.LifecycleReady
+			post(replacement, http.StatusNoContent)
+			replacement.Sequence++
+			replacement.State = runnerauth.LifecycleDraining
+			post(replacement, http.StatusNoContent)
+		}
+		beforeFullEviction, beforeFullEvictionHistory := read(65)
+		for _, entry := range beforeFullEvictionHistory {
+			if entry.Refusal == "" && entry.ProcessID != replacement.ProcessID {
+				t.Fatalf("expected all 64 accepted slots to belong to %q, found %+v", replacement.ProcessID, entry)
+			}
+		}
+		post(delayedReplay, http.StatusConflict)
+		if current, afterHistory := read(65); current.LifecycleReport != beforeFullEviction.LifecycleReport || !current.LastTransitionAt.Equal(beforeFullEviction.LastTransitionAt) || !sameHistory(afterHistory, beforeFullEvictionHistory) {
+			t.Fatalf("replayed evicted prior-process ready changed owner or history: current=%+v want=%+v history=%+v", current, beforeFullEviction, afterHistory)
+		}
 	}
 }
 

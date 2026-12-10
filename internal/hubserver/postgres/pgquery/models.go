@@ -5269,11 +5269,12 @@ type RunnerLifecycle struct {
 	CoalescedDigest         string
 }
 
-type RunnerLifecyclePrestartFence struct {
-	OrganizationID         tracker.OrganizationID
-	RunnerID               string
-	ProcessID              string
-	RefusedThroughSequence int64
+type RunnerLifecycleProcessFence struct {
+	OrganizationID          tracker.OrganizationID
+	RunnerID                string
+	ProcessID               string
+	AcceptedThroughSequence int64
+	RefusedThroughSequence  int64
 }
 
 type RunnerLifecycleTransition struct {

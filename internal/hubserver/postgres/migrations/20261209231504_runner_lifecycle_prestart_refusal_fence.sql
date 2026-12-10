@@ -1,18 +1,20 @@
 -- +goose Up
-CREATE TABLE runner_lifecycle_prestart_fences (
+CREATE TABLE runner_lifecycle_process_fences (
  organization_id text NOT NULL,
  runner_id text NOT NULL,
  process_id text NOT NULL CHECK (process_id <> ''),
- refused_through_sequence bigint NOT NULL CHECK (refused_through_sequence > 0),
+ accepted_through_sequence bigint NOT NULL DEFAULT 0 CHECK (accepted_through_sequence >= 0),
+ refused_through_sequence bigint NOT NULL DEFAULT 0 CHECK (refused_through_sequence >= 0),
+ CHECK (accepted_through_sequence > 0 OR refused_through_sequence > 0),
  PRIMARY KEY(organization_id,runner_id,process_id),
  FOREIGN KEY(organization_id,runner_id) REFERENCES runner_identities(organization_id,runner_id) ON DELETE CASCADE
 );
-ALTER TABLE runner_lifecycle_prestart_fences OWNER TO detent_migration;
-REVOKE ALL ON runner_lifecycle_prestart_fences FROM PUBLIC,detent_platform;
-GRANT SELECT,INSERT,UPDATE,DELETE ON runner_lifecycle_prestart_fences TO detent_runtime;
-ALTER TABLE runner_lifecycle_prestart_fences ENABLE ROW LEVEL SECURITY;
-ALTER TABLE runner_lifecycle_prestart_fences FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenant_isolation ON runner_lifecycle_prestart_fences TO detent_runtime,detent_migration
+ALTER TABLE runner_lifecycle_process_fences OWNER TO detent_migration;
+REVOKE ALL ON runner_lifecycle_process_fences FROM PUBLIC,detent_platform;
+GRANT SELECT,INSERT,UPDATE,DELETE ON runner_lifecycle_process_fences TO detent_runtime;
+ALTER TABLE runner_lifecycle_process_fences ENABLE ROW LEVEL SECURITY;
+ALTER TABLE runner_lifecycle_process_fences FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON runner_lifecycle_process_fences TO detent_runtime,detent_migration
  USING(organization_id=NULLIF(current_setting('detent.organization_id',true),''))
  WITH CHECK(organization_id=NULLIF(current_setting('detent.organization_id',true),''));
 
@@ -22,4 +24,4 @@ ALTER TABLE runner_lifecycle_transitions
 -- +goose Down
 ALTER TABLE runner_lifecycle_transitions
  DROP COLUMN pre_start_refusal;
-DROP TABLE runner_lifecycle_prestart_fences;
+DROP TABLE runner_lifecycle_process_fences;
