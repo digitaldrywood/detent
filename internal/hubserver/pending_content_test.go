@@ -348,7 +348,7 @@ func TestNativeEventRejectionsLeaveNoContent(t *testing.T) {
 			store.mu.Lock()
 			afterUploads := store.uploads
 			store.mu.Unlock()
-			if name != "allowance" && name != "commit failure" && afterUploads != uploads {
+			if name != "commit failure" && afterUploads != uploads {
 				t.Fatalf("preparation preceded definite rejection: uploads=%d want=%d", afterUploads, uploads)
 			}
 			if name == "commit failure" && !strings.Contains(response.Body.String(), "native_operation_failed") {

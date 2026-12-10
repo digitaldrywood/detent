@@ -285,10 +285,22 @@ func TestNativeEventWriterPersistsContentOutsideTransactions(t *testing.T) {
 						t.Fatalf("stored attempt status=%s, want%s", attempt.Status, status)
 					}
 					probe.mu.Lock()
-					objectIO, active := probe.objectIO, len(probe.active)
+					transactions, statements, maximumStatements, objectIO, active := probe.transactions, probe.statements, probe.maximum, probe.objectIO, len(probe.active)
 					probe.mu.Unlock()
 					if objectIO != 0 || active != 0 {
 						t.Fatalf("run object I/O inside write transaction=%d active_writers=%d", objectIO, active)
+					}
+					t.Logf("writer_txs=%d writer_statements=%d maximum_transaction_statements=%d", transactions, statements, maximumStatements)
+					bound := 100 + 55*len(event.PriorEvents)
+					if name == "finish" && outcome == "failed" {
+						bound += 80
+					}
+					if event.Data.Disposition != nil {
+						bound += 40 * len(event.Data.Disposition.BlockerEvidence)
+					}
+					wantTransactions := int64(1)
+					if transactions != wantTransactions || statements == 0 || statements > bound {
+						t.Errorf("writer_txs=%d (want %d), writer_statements=%d (bound %d), max_tx_statements=%d", transactions, wantTransactions, statements, bound, maximumStatements)
 					}
 
 					keys := []string{}
@@ -468,12 +480,18 @@ func TestConcurrentNativeEventWritesPrepareContentIndependently(t *testing.T) {
 			t.Errorf("request %d cancelled during writer wait: %v", i, requestErrors[i])
 		}
 	}
+	var totalTransactions int64
 	for index, probe := range probes {
 		probe.mu.Lock()
-		objectIO, active := probe.objectIO, len(probe.active)
+		transactions, statements, objectIO, active := probe.transactions, probe.statements, probe.objectIO, len(probe.active)
 		probe.mu.Unlock()
 		if objectIO != 0 || active != 0 {
-			t.Fatalf("request %d object_io_inside_write=%d active_writers=%d", index, objectIO, active)
+			t.Fatalf("request %d writer_txs=%d statements=%d object_io_inside_write=%d active_writers=%d", index, transactions, statements, objectIO, active)
 		}
+		if transactions != 1 || statements == 0 || statements > 100 {
+			t.Fatalf("request %d writer_txs=%d statements=%d, want 1 tx and <=100 total statements", index, transactions, statements)
+		}
+		totalTransactions += transactions
 	}
+	t.Logf("runners=%d writer_txs=%d", len(requests), totalTransactions)
 }
