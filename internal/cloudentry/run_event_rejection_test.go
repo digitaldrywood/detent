@@ -181,6 +181,13 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 			transport := runtimeTransport(func(req *http.Request) (*http.Response, error) {
 				var bodyCopy []byte
 				if req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/blobs/sha256/") {
+					key := strings.TrimPrefix(req.URL.Path, "/private/")
+					tag, _ := req.Context().Value(hostedRunEventRequestTagKey{}).(string)
+					if tag == "" {
+						hookMu.Lock()
+						backgroundPutKeys[key] = struct{}{}
+						hookMu.Unlock()
+					}
 					var err error
 					bodyCopy, err = io.ReadAll(req.Body)
 					if err != nil {
@@ -200,8 +207,6 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 					if isRejectedRequest {
 						puts++
 						rejectedPutKeys = append(rejectedPutKeys, key)
-					} else if tag == "" {
-						backgroundPutKeys[key] = struct{}{}
 					}
 					fire := isRejectedRequest && !triggered && onFirstPut != nil
 					if fire {
@@ -511,10 +516,6 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 			afterPuts := puts
 			injectedErr := hookErr
 			capturedPuts := slices.Clone(rejectedPutKeys)
-			nonRequestKeys := make(map[string]struct{}, len(backgroundPutKeys))
-			for k := range backgroundPutKeys {
-				nonRequestKeys[k] = struct{}{}
-			}
 			hookMu.Unlock()
 			if injectedErr != nil {
 				t.Fatalf("post-prepare hook failed: %v", injectedErr)
@@ -560,6 +561,12 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 			}
 
 			afterKeys := s3BlobKeys()
+			hookMu.Lock()
+			nonRequestKeys := make(map[string]struct{}, len(backgroundPutKeys))
+			for k := range backgroundPutKeys {
+				nonRequestKeys[k] = struct{}{}
+			}
+			hookMu.Unlock()
 			for _, key := range losingKeys {
 				if slices.Contains(afterKeys, key) {
 					t.Fatalf("rejected run event left unreferenced S3 object %s without waiting for OrphanTTL", key)

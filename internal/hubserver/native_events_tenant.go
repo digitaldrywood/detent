@@ -1087,15 +1087,12 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if event.independent != nil && event.independent.refusal != "" {
 				for _, repair := range event.independent.repairs {
 					if repair.priority != nil {
-						unpublished[repair.priority.version.PayloadObjectKey] = struct{}{}
-						unpublished[repair.priority.event.PayloadObjectKey] = struct{}{}
+						addScheduledAttributionUnpublishedKeys(unpublished, *repair.priority)
 					}
-					if repair.record.version.PayloadObjectKey != "" {
-						unpublished[repair.record.version.PayloadObjectKey] = struct{}{}
-					}
-					if repair.record.event.PayloadObjectKey != "" {
-						unpublished[repair.record.event.PayloadObjectKey] = struct{}{}
-					}
+					addScheduledAttributionUnpublishedKeys(unpublished, repair.record)
+				}
+				if event.independent.update != nil {
+					addScheduledAttributionUnpublishedKeys(unpublished, *event.independent.update)
 				}
 			}
 			ref := eventstore.Reference(event.history.PayloadObjectKey, event.history.PayloadSHA256, event.history.PayloadBytes, event.history.PayloadContentBytes)
@@ -1455,7 +1452,25 @@ type runEventContentFlightEntry struct {
 type runEventContentFlight struct {
 	mu        sync.Mutex
 	entries   map[runEventContentFlightKey]*runEventContentFlightEntry
-	uncertain map[runEventContentFlightKey]attachment.ArchiveReference
+	uncertain map[tracker.OrganizationID]map[string]attachment.ArchiveReference
+}
+
+func addScheduledAttributionUnpublishedKeys(unpublished map[string]struct{}, rec scheduledAttributionRecord) {
+	if rec.version.PayloadObjectKey != "" {
+		unpublished[rec.version.PayloadObjectKey] = struct{}{}
+	}
+	if rec.event.PayloadObjectKey != "" {
+		unpublished[rec.event.PayloadObjectKey] = struct{}{}
+	}
+	if rec.fields.Body != "" {
+		unpublished[rec.fields.Body] = struct{}{}
+	}
+	if rec.fields.Contract != nil && *rec.fields.Contract != "" {
+		unpublished[*rec.fields.Contract] = struct{}{}
+	}
+	if rec.fields.Report != nil && *rec.fields.Report != "" {
+		unpublished[*rec.fields.Report] = struct{}{}
+	}
 }
 
 func (f *runEventContentFlight) acquire(ctx context.Context, org tracker.OrganizationID, key string) error {
@@ -1506,6 +1521,17 @@ func (f *runEventContentFlight) release(org tracker.OrganizationID, key string) 
 	}
 }
 
+func (f *runEventContentFlight) deleteUncertainLocked(org tracker.OrganizationID, key string) {
+	orgMap := f.uncertain[org]
+	if orgMap == nil {
+		return
+	}
+	delete(orgMap, key)
+	if len(orgMap) == 0 {
+		delete(f.uncertain, org)
+	}
+}
+
 func (f *runEventContentFlight) releaseCommitted(org tracker.OrganizationID, key string) {
 	if f == nil || key == "" {
 		return
@@ -1513,7 +1539,7 @@ func (f *runEventContentFlight) releaseCommitted(org tracker.OrganizationID, key
 	k := runEventContentFlightKey{org: org, key: key}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.uncertain, k)
+	f.deleteUncertainLocked(org, key)
 	entry := f.entries[k]
 	if entry == nil {
 		return
@@ -1552,11 +1578,14 @@ func (f *runEventContentFlight) endDelete(org tracker.OrganizationID, key string
 	f.mu.Lock()
 	if uncertain != nil {
 		if f.uncertain == nil {
-			f.uncertain = make(map[runEventContentFlightKey]attachment.ArchiveReference)
+			f.uncertain = make(map[tracker.OrganizationID]map[string]attachment.ArchiveReference)
 		}
-		f.uncertain[k] = *uncertain
+		if f.uncertain[org] == nil {
+			f.uncertain[org] = make(map[string]attachment.ArchiveReference)
+		}
+		f.uncertain[org][key] = *uncertain
 	} else {
-		delete(f.uncertain, k)
+		f.deleteUncertainLocked(org, key)
 	}
 	entry := f.entries[k]
 	delete(f.entries, k)
@@ -1572,17 +1601,16 @@ func (f *runEventContentFlight) claimUncertain(org tracker.OrganizationID, limit
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.uncertain) == 0 {
+	orgMap := f.uncertain[org]
+	if len(orgMap) == 0 {
 		return nil
 	}
 	if f.entries == nil {
 		f.entries = make(map[runEventContentFlightKey]*runEventContentFlightEntry)
 	}
-	claimed := make([]attachment.ArchiveReference, 0, min(len(f.uncertain), limit))
-	for k, ref := range f.uncertain {
-		if k.org != org {
-			continue
-		}
+	claimed := make([]attachment.ArchiveReference, 0, min(len(orgMap), limit))
+	for key, ref := range orgMap {
+		k := runEventContentFlightKey{org: org, key: key}
 		if entry := f.entries[k]; entry != nil && (entry.active > 0 || entry.deleting) {
 			continue
 		}

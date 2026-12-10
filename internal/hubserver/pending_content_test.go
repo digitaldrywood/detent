@@ -841,7 +841,7 @@ func TestRunEventArchiveProtectorInFlightAndUncertainClassification(t *testing.T
 			}
 			flight.mu.Lock()
 			leaked := len(flight.entries)
-			_, keptUncertain := flight.uncertain[runEventContentFlightKey{org: org, key: expected.Key}]
+			_, keptUncertain := flight.uncertain[org][expected.Key]
 			flight.mu.Unlock()
 			if leaked != 0 {
 				t.Fatalf("in-flight tracker leaked %d entries", leaked)
