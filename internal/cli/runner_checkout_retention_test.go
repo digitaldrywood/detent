@@ -278,6 +278,25 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			},
 		},
 		{
+			name: "edited assume-unchanged tracked file",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				runDoctorWorkflowSourceGit(t, clonePath, "update-index", "--assume-unchanged", "WORKFLOW.md")
+				if err := os.WriteFile(filepath.Join(clonePath, "WORKFLOW.md"), []byte("assume-unchanged-local-edit\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if status := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "status", "--porcelain", "--untracked-files=all", "--ignored")); status != "" {
+					t.Fatalf("expected git status to hide assume-unchanged edit, got %q", status)
+				}
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				raw, err := os.ReadFile(filepath.Join(clonePath, "WORKFLOW.md"))
+				if err != nil || string(raw) != "assume-unchanged-local-edit\n" {
+					t.Fatalf("assume-unchanged tracked file edit did not survive: %q, %v", raw, err)
+				}
+			},
+		},
+		{
 			name: "untracked file",
 			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				if err := os.WriteFile(filepath.Join(clonePath, "notes.txt"), []byte("untracked\n"), 0o600); err != nil {

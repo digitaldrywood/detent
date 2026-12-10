@@ -126,6 +126,98 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 	if raw, err := os.ReadFile(filepath.Join(borrowedPayloadCheckout, "borrowed-keep.txt")); err != nil || string(raw) != "borrowed-payload\n" {
 		t.Fatalf("retire directory containing borrowed payload did not survive restart: %q, %v", raw, err)
 	}
+
+	t.Run("preserves borrowed replacement swapped during staging process scan", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name     string
+			dirName  string
+			isRetire bool
+		}{
+			{name: "clone staging", dirName: CheckoutStagingPrefix + "swap-clone", isRetire: false},
+			{name: "retire staging", dirName: checkoutRetirePrefix + "swap-retire", isRetire: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				subBase, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				subOrigin := filepath.Join(subBase, "origin")
+				if err := os.MkdirAll(subOrigin, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				runGit(subOrigin, "init", "-q")
+				if err := os.WriteFile(filepath.Join(subOrigin, "README.md"), []byte("hello\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runGit(subOrigin, "add", "README.md")
+				runGit(subOrigin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial")
+
+				subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+				if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				stagingDir := filepath.Join(subWorkspaceRoot, tc.dirName)
+				if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				targetWorkdir := filepath.Join(subWorkspaceRoot, "prj_staging_swap")
+				if err := WriteCheckoutStagingIdentity(stagingDir, targetWorkdir, "prj_staging_swap", repo); err != nil {
+					t.Fatalf("WriteCheckoutStagingIdentity() error = %v", err)
+				}
+				stagedCheckout := filepath.Join(stagingDir, "checkout")
+				runGit(subBase, "clone", "-q", subOrigin, stagedCheckout)
+				runGit(stagedCheckout, "remote", "set-url", "origin", cloneURL)
+				if tc.isRetire {
+					if err := WriteCheckoutIdentity(stagedCheckout, targetWorkdir, "prj_staging_swap", repo); err != nil {
+						t.Fatalf("WriteCheckoutIdentity() error = %v", err)
+					}
+				}
+
+				borrowedReplacement := filepath.Join(subBase, "borrowed-staging-replacement")
+				runGit(subBase, "clone", "-q", subOrigin, borrowedReplacement)
+				if err := os.WriteFile(filepath.Join(borrowedReplacement, "sentinel.txt"), []byte("borrowed-uncommitted\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				swapped := false
+				swapScanner := ProcessSource(func(_ context.Context, path string) ([]int, error) {
+					if !swapped && canonicalCheckoutRetentionPath(path) == canonicalCheckoutRetentionPath(stagingDir) {
+						swapped = true
+						movedAside := filepath.Join(subBase, "moved-staging")
+						if err := os.Rename(stagingDir, movedAside); err != nil {
+							return nil, err
+						}
+						if err := os.Rename(borrowedReplacement, stagingDir); err != nil {
+							return nil, err
+						}
+					}
+					return nil, nil
+				})
+
+				report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), swapScanner), RetentionRequest{
+					Now: time.Now().UTC(),
+					ProjectCheckouts: &ProjectCheckoutRetention{
+						WorkspaceRoot: subWorkspaceRoot,
+					},
+				}, nil)
+				if err != nil {
+					t.Fatalf("SweepProjectCheckouts() error = %v", err)
+				}
+				if !swapped {
+					t.Fatal("process scanner did not fire for staging directory")
+				}
+				if report.Staging.Count != 0 || report.Clones.Count != 0 {
+					t.Fatalf("unexpected removals after staging swap: staging=%+v clones=%+v", report.Staging, report.Clones)
+				}
+				raw, err := os.ReadFile(filepath.Join(stagingDir, "sentinel.txt"))
+				if err != nil || string(raw) != "borrowed-uncommitted\n" {
+					t.Fatalf("borrowed replacement sentinel did not survive staging swap: %q, %v", raw, err)
+				}
+			})
+		}
+	})
 }
 
 func TestRunnerCheckoutRetentionSerializesCommonDir(t *testing.T) {

@@ -357,33 +357,74 @@ func reconcileInterruptedStaging(
 	workdirActive func(string) bool,
 	scanWorkspacePaths workspaceProcessScanner,
 	total *RemovalTotal,
-) error {
+) (resultErr error) {
 	if isActiveCheckoutPath(fullPath) || workdirActive(fullPath) {
 		return nil
 	}
-	checkoutRel := filepath.Join(name, "checkout")
 	checkoutSubdir := filepath.Join(fullPath, "checkout")
 	if isActiveCheckoutPath(checkoutSubdir) || workdirActive(checkoutSubdir) {
 		return nil
 	}
-	stagingIdentity, ok := readVerifiedStagingIdentity(root, name, fullPath)
+	beforeDirInfo, err := root.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !beforeDirInfo.IsDir() || beforeDirInfo.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+	stagingRoot, err := root.OpenRoot(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return nil
+	}
+	defer func() {
+		if stagingRoot != nil {
+			resultErr = errors.Join(resultErr, stagingRoot.Close())
+		}
+	}()
+	stagingRootInfo, err := stagingRoot.Stat(".")
+	if err != nil || !os.SameFile(beforeDirInfo, stagingRootInfo) {
+		return nil
+	}
+	stagingIdentity, ok := readVerifiedStagingIdentityInRoot(stagingRoot, fullPath)
 	if !ok {
 		return nil
 	}
+
+	var checkoutRoot *os.Root
+	var beforeCheckoutInfo os.FileInfo
+	defer func() {
+		if checkoutRoot != nil {
+			resultErr = errors.Join(resultErr, checkoutRoot.Close())
+		}
+	}()
 	if strings.HasPrefix(name, checkoutRetirePrefix) {
-		checkoutInfo, statErr := root.Lstat(checkoutRel)
+		checkoutInfo, statErr := stagingRoot.Lstat("checkout")
 		if statErr == nil {
 			if !checkoutInfo.IsDir() || checkoutInfo.Mode()&os.ModeSymlink != 0 {
 				return nil
 			}
-			movedIdentity, valid := readVerifiedCheckoutIdentity(root, checkoutRel, canonicalCheckoutRetentionPath(stagingIdentity.Workdir))
+			openedCheckoutRoot, openErr := stagingRoot.OpenRoot("checkout")
+			if openErr != nil {
+				return nil
+			}
+			checkoutRoot = openedCheckoutRoot
+			openedInfo, openedStatErr := checkoutRoot.Stat(".")
+			if openedStatErr != nil || !os.SameFile(checkoutInfo, openedInfo) {
+				return nil
+			}
+			movedIdentity, valid := readVerifiedCheckoutIdentityInRoot(checkoutRoot, canonicalCheckoutRetentionPath(stagingIdentity.Workdir))
 			if !valid || movedIdentity.ProjectID != stagingIdentity.ProjectID || movedIdentity.Repository != stagingIdentity.Repository {
 				return nil
 			}
+			beforeCheckoutInfo = checkoutInfo
 		} else if !errors.Is(statErr, fs.ErrNotExist) {
 			return nil
 		}
 	}
+
 	pids, err := scanOwnedWorkspaceProcessIDs(ctx, fullPath, scanWorkspacePaths)
 	if err != nil {
 		return fmt.Errorf("scan processes for interrupted staging %s: %w", name, err)
@@ -391,20 +432,68 @@ func reconcileInterruptedStaging(
 	if len(pids) > 0 {
 		return nil
 	}
-	if hasWorktreeEntries(filepath.Join(checkoutSubdir, ".git", "worktrees")) || hasWorktreeEntries(filepath.Join(fullPath, ".git", "worktrees")) {
+
+	afterDirInfo, err := root.Lstat(name)
+	if err != nil || !afterDirInfo.IsDir() || afterDirInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(beforeDirInfo, afterDirInfo) {
 		return nil
 	}
-	size, err := retentionBytesWritable(root, name)
+	if isActiveCheckoutPath(fullPath) || workdirActive(fullPath) || isActiveCheckoutPath(checkoutSubdir) || workdirActive(checkoutSubdir) {
+		return nil
+	}
+	if _, ok := readVerifiedStagingIdentityInRoot(stagingRoot, fullPath); !ok {
+		return nil
+	}
+	if checkoutRoot != nil {
+		afterCheckoutInfo, statErr := stagingRoot.Lstat("checkout")
+		if statErr != nil || !afterCheckoutInfo.IsDir() || afterCheckoutInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(beforeCheckoutInfo, afterCheckoutInfo) {
+			return nil
+		}
+		if hasWorktreeEntriesInRoot(checkoutRoot, filepath.Join(".git", "worktrees")) {
+			return nil
+		}
+	} else if hasWorktreeEntriesInRoot(stagingRoot, filepath.Join("checkout", ".git", "worktrees")) {
+		return nil
+	}
+	if hasWorktreeEntriesInRoot(stagingRoot, filepath.Join(".git", "worktrees")) {
+		return nil
+	}
+
+	size, err := retentionBytesWritable(stagingRoot, ".")
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("measure interrupted staging %s: %w", name, err)
 	}
-	if err := removeCheckoutTree(root, checkoutRel); err != nil {
-		return fmt.Errorf("remove interrupted staging payload %s: %w", name, err)
+	if checkoutRoot != nil {
+		if err := removeRootContents(checkoutRoot); err != nil {
+			return fmt.Errorf("remove interrupted staging payload %s: %w", name, err)
+		}
+		closeErr := checkoutRoot.Close()
+		checkoutRoot = nil
+		if closeErr != nil {
+			return fmt.Errorf("close interrupted staging payload %s: %w", name, closeErr)
+		}
+		if err := stagingRoot.Remove("checkout"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("remove interrupted staging payload %s: %w", name, err)
+		}
 	}
-	if err := removeCheckoutTree(root, name); err != nil {
+	if err := removeRootContents(stagingRoot); err != nil {
+		return fmt.Errorf("remove interrupted staging %s: %w", name, err)
+	}
+	closeErr := stagingRoot.Close()
+	stagingRoot = nil
+	if closeErr != nil {
+		return fmt.Errorf("close interrupted staging %s: %w", name, closeErr)
+	}
+	finalDirInfo, err := root.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !os.SameFile(beforeDirInfo, finalDirInfo) {
+		return nil
+	}
+	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("remove interrupted staging %s: %w", name, err)
 	}
 	total.Count++
@@ -494,12 +583,21 @@ func retireDetachedClone(
 	if err := root.Mkdir(retireName, 0o700); err != nil {
 		return fmt.Errorf("create retire staging directory for %s: %w", name, err)
 	}
+	if err := WriteCheckoutStagingIdentity(retirePath, fullPath, lockedIdentity.ProjectID, lockedIdentity.Repository); err != nil {
+		cleanupErr := removeCheckoutTree(root, retireName)
+		return errors.Join(fmt.Errorf("record retire staging identity for %s: %w", name, err), cleanupErr)
+	}
 	if err := root.Rename(name, retireCheckoutRel); err != nil {
 		cleanupErr := removeCheckoutTree(root, retireName)
 		if errors.Is(err, fs.ErrNotExist) {
 			return cleanupErr
 		}
 		return errors.Join(fmt.Errorf("stage retired checkout %s: %w", name, err), cleanupErr)
+	}
+	if hook, ok := ctx.Value(retireAfterRenameHookKey{}).(func(string) error); ok && hook != nil {
+		if err := hook(retirePath); err != nil {
+			return err
+		}
 	}
 	if !verifyMovedCheckoutIdentity(root, retireCheckoutRel, fullPath, afterDirInfo, afterGitInfo, lockedIdentity) {
 		if _, statErr := root.Lstat(name); errors.Is(statErr, fs.ErrNotExist) {
@@ -509,25 +607,12 @@ func retireDetachedClone(
 		}
 		return nil
 	}
-	if err := WriteCheckoutStagingIdentity(retirePath, fullPath, lockedIdentity.ProjectID, lockedIdentity.Repository); err != nil {
-		if _, statErr := root.Lstat(name); errors.Is(statErr, fs.ErrNotExist) {
-			if restoreErr := root.Rename(retireCheckoutRel, name); restoreErr == nil {
-				return errors.Join(fmt.Errorf("record retire staging identity for %s: %w", name, err), removeCheckoutTree(root, retireName))
-			}
-		}
-		return fmt.Errorf("record retire staging identity for %s: %w", name, err)
-	}
 	size, err := retentionBytesWritable(root, retireName)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("measure retired checkout %s: %w", name, err)
-	}
-	if hook, ok := ctx.Value(retireAfterRenameHookKey{}).(func(string) error); ok && hook != nil {
-		if err := hook(retirePath); err != nil {
-			return err
-		}
 	}
 	if err := removeCheckoutTree(root, retireCheckoutRel); err != nil {
 		return fmt.Errorf("remove retired checkout payload %s: %w", name, err)
@@ -565,13 +650,12 @@ func verifyMovedCheckoutIdentity(
 		movedIdentity.CreatedAt.Equal(expectedIdentity.CreatedAt)
 }
 
-func readVerifiedStagingIdentity(root *os.Root, name, canonicalPath string) (CheckoutIdentity, bool) {
-	markerRel := filepath.Join(name, CheckoutIdentityFile)
-	markerInfo, err := root.Lstat(markerRel)
+func readVerifiedStagingIdentityInRoot(dirRoot *os.Root, canonicalPath string) (CheckoutIdentity, bool) {
+	markerInfo, err := dirRoot.Lstat(CheckoutIdentityFile)
 	if err != nil || !markerInfo.Mode().IsRegular() {
 		return CheckoutIdentity{}, false
 	}
-	raw, err := root.ReadFile(markerRel)
+	raw, err := dirRoot.ReadFile(CheckoutIdentityFile)
 	if err != nil {
 		return CheckoutIdentity{}, false
 	}
@@ -583,6 +667,33 @@ func readVerifiedStagingIdentity(root *os.Root, name, canonicalPath string) (Che
 		return CheckoutIdentity{}, false
 	}
 	if canonicalCheckoutRetentionPath(identity.StagingDir) != canonicalPath {
+		return CheckoutIdentity{}, false
+	}
+	return identity, true
+}
+
+func readVerifiedCheckoutIdentityInRoot(checkoutRoot *os.Root, canonicalPath string) (CheckoutIdentity, bool) {
+	gitInfo, err := checkoutRoot.Lstat(".git")
+	if err != nil || !gitInfo.IsDir() || gitInfo.Mode()&os.ModeSymlink != 0 {
+		return CheckoutIdentity{}, false
+	}
+	markerRel := filepath.Join(".git", CheckoutIdentityFile)
+	markerInfo, err := checkoutRoot.Lstat(markerRel)
+	if err != nil || !markerInfo.Mode().IsRegular() {
+		return CheckoutIdentity{}, false
+	}
+	raw, err := checkoutRoot.ReadFile(markerRel)
+	if err != nil {
+		return CheckoutIdentity{}, false
+	}
+	var identity CheckoutIdentity
+	if err := json.Unmarshal(raw, &identity); err != nil {
+		return CheckoutIdentity{}, false
+	}
+	if identity.Schema != checkoutIdentitySchema || identity.Workdir == "" {
+		return CheckoutIdentity{}, false
+	}
+	if canonicalCheckoutRetentionPath(identity.Workdir) != canonicalPath {
 		return CheckoutIdentity{}, false
 	}
 	return identity, true
@@ -661,8 +772,7 @@ func checkoutSafeToRetire(ctx context.Context, ceiling, fullPath string, scanWor
 	if hasCheckoutLandingRecords(gitDir) {
 		return false
 	}
-	status, err := runCheckoutRetentionGit(ctx, ceiling, fullPath, "status", "--porcelain", "--untracked-files=all", "--ignored")
-	if err != nil || strings.TrimSpace(status) != "" {
+	if !workingTreeSafeToRetire(ctx, ceiling, fullPath) {
 		return false
 	}
 	if !gitDirRefsSafeToRetire(ctx, ceiling, gitDir) {
@@ -744,8 +854,7 @@ func submodulesSafeToRetire(ctx context.Context, ceiling, fullPath, gitDir strin
 			return false
 		}
 		subFullPath := filepath.Join(fullPath, filepath.FromSlash(subPath))
-		subStatus, err := runCheckoutRetentionGit(ctx, ceiling, subFullPath, "status", "--porcelain", "--untracked-files=all", "--ignored")
-		if err != nil || strings.TrimSpace(subStatus) != "" {
+		if !workingTreeSafeToRetire(ctx, ceiling, subFullPath) {
 			return false
 		}
 		subGitDirRaw, err := runCheckoutRetentionGit(ctx, ceiling, subFullPath, "rev-parse", "--absolute-git-dir")
@@ -810,6 +919,26 @@ func isCheckoutGitDir(dir string) bool {
 	}
 	objectsInfo, err := os.Lstat(filepath.Join(dir, "objects"))
 	return err == nil && objectsInfo.IsDir() && objectsInfo.Mode()&os.ModeSymlink == 0
+}
+
+func workingTreeSafeToRetire(ctx context.Context, ceiling, worktreeDir string) bool {
+	status, err := runCheckoutRetentionGit(ctx, ceiling, worktreeDir, "status", "--porcelain", "--untracked-files=all", "--ignored")
+	if err != nil || strings.TrimSpace(status) != "" {
+		return false
+	}
+	indexEntries, err := runCheckoutRetentionGit(ctx, ceiling, worktreeDir, "ls-files", "-v", "-z")
+	if err != nil {
+		return false
+	}
+	for _, entry := range strings.Split(indexEntries, "\x00") {
+		if entry == "" {
+			continue
+		}
+		if !strings.HasPrefix(entry, "H ") {
+			return false
+		}
+	}
+	return true
 }
 
 func hasWorktreeEntries(worktreesDir string) bool {
@@ -909,6 +1038,55 @@ func newCheckoutRetireName() (string, error) {
 		return "", err
 	}
 	return checkoutRetirePrefix + hex.EncodeToString(raw[:]), nil
+}
+
+func hasWorktreeEntriesInRoot(dirRoot *os.Root, relPath string) bool {
+	f, err := dirRoot.Open(relPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	defer func() { _ = f.Close() }()
+	entries, err := f.Readdirnames(1)
+	if errors.Is(err, io.EOF) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	return len(entries) > 0
+}
+
+func removeRootContents(dirRoot *os.Root) error {
+	if info, err := dirRoot.Stat("."); err == nil {
+		if perm := info.Mode().Perm(); perm&0o700 != 0o700 {
+			_ = dirRoot.Chmod(".", perm|0o700)
+		}
+	}
+	f, err := dirRoot.Open(".")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	names, readErr := f.Readdirnames(-1)
+	closeErr := f.Close()
+	if readErr != nil {
+		return errors.Join(readErr, closeErr)
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	var failures []error
+	for _, child := range names {
+		if err := removeCheckoutTree(dirRoot, child); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
 }
 
 func removeCheckoutTree(root *os.Root, name string) error {
