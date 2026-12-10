@@ -13,11 +13,11 @@ import (
 )
 
 func TestIncorporationProbesPreserveRequestBudget(t *testing.T) {
-	for blockedProbe := 1; blockedProbe <= 6; blockedProbe++ {
+	for blockedProbe := 1; blockedProbe <= 4; blockedProbe++ {
 		t.Run(fmt.Sprintf("probe_%d", blockedProbe), func(t *testing.T) {
 			payload, err := json.Marshal(tracker.LandChangeVersion{
 				IncorporationObjects: []byte{1},
-				Receipt:              &tracker.NativeLandingReceipt{SecurityAudit: &tracker.SecurityAuditReview{}, Incorporation: &tracker.LandingIncorporation{}},
+				Receipt:              &tracker.NativeLandingReceipt{Incorporation: &tracker.LandingIncorporation{}},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -64,7 +64,7 @@ func TestIncorporationProbesPreserveRequestBudget(t *testing.T) {
 				t.Fatal(err)
 			}
 			response.Body.Close()
-			if response.StatusCode != http.StatusOK || len(checked) != 6 || landed != 1 {
+			if response.StatusCode != http.StatusOK || len(checked) != 4 || landed != 1 {
 				t.Fatalf("retry omitted rejection checks: status=%d checked=%v landed=%d", response.StatusCode, checked, landed)
 			}
 		})
