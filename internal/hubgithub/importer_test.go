@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -117,7 +120,10 @@ func TestSharedTransportBackoffAndRequestCounts(t *testing.T) {
 	for _, status := range []int{403, 429} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
-			client := &scriptedRESTClient{t: t, steps: []restStep{{method: http.MethodGet, path: "/repos/org/repo/issues", err: &connectorgithub.StatusError{StatusCode: status, RetryAfter: 2 * time.Minute}}, {method: http.MethodGet, path: "/repos/org/repo/pulls", response: []restPullRequest{}}}}
+			client := &scriptedRESTClient{t: t, steps: []restStep{
+				{method: http.MethodGet, path: "/repos/org/repo/issues", err: &connectorgithub.StatusError{StatusCode: status, RetryAfter: 2 * time.Minute, Err: connectorgithub.ErrRateLimited}},
+				{method: http.MethodGet, path: "/repos/org/repo/pulls", response: []restPullRequest{}},
+			}}
 			transport := NewTransport(nil)
 			transport.client = client
 			transport.now = func() time.Time { return now }
@@ -135,6 +141,121 @@ func TestSharedTransportBackoffAndRequestCounts(t *testing.T) {
 			counts := transport.Counts()
 			if len(counts) != 2 || counts[0].Requests != 1 || counts[1].Requests != 1 || counts[1].Errors != 1 || len(client.steps) != 0 {
 				t.Fatalf("counts = %+v", counts)
+			}
+		})
+	}
+	for _, test := range []struct {
+		name       string
+		permission bool
+		remaining  string
+		want       error
+		pages      int32
+		runs       int32
+	}{
+		{"Actions permission denial permits unrelated outbox write", true, "5000", connectorgithub.ErrAuthenticationFailed, 0, 1},
+		{"verification preserves the reserve during pagination", false, "1003", connectorgithub.ErrRESTBudgetReserved, 1, 1},
+		{"verification completes pagination with allowance", false, "1004", nil, 2, 1},
+		{"verification refuses to spend the reserve on the first request", false, "1000", connectorgithub.ErrRESTBudgetReserved, 0, 0},
+		{"verification defers without a quota observation", false, "", connectorgithub.ErrRESTBudgetReserved, 0, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const actionsRepository = "example-org/private-project"
+			const actionsPath = "/repos/" + actionsRepository + "/actions/runs/123/attempts/1"
+			const issuePath = "/repos/example-org/other-project/issues/17"
+			sha := strings.Repeat("a", 40)
+			var writes, pages, probes, runs atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /rate_limit", func(w http.ResponseWriter, _ *http.Request) {
+				probes.Add(1)
+				w.Header().Set("X-RateLimit-Limit", "5000")
+				w.Header().Set("X-RateLimit-Remaining", test.remaining)
+				w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10))
+				w.Header().Set("X-RateLimit-Resource", "core")
+				_, _ = io.WriteString(w, "{}")
+			})
+			mux.HandleFunc("GET "+actionsPath, func(w http.ResponseWriter, _ *http.Request) {
+				runs.Add(1)
+				if test.permission {
+					w.Header().Set("X-RateLimit-Remaining", "4999")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = io.WriteString(w, `{"message":"Resource not accessible by integration"}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"id":123,"run_attempt":1,"path":".github/workflows/ci.yml","head_sha":"`+sha+`","head_branch":"develop","event":"schedule","repository":{"full_name":"`+actionsRepository+`"},"head_repository":{"full_name":"`+actionsRepository+`"}}`)
+			})
+			mux.HandleFunc("GET /repos/"+actionsRepository+"/actions/jobs/456", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, `{"id":456,"run_id":123,"head_sha":"`+sha+`","name":"Tests","status":"completed","conclusion":"failure"}`)
+			})
+			mux.HandleFunc("GET "+actionsPath+"/jobs", func(w http.ResponseWriter, r *http.Request) {
+				pages.Add(1)
+				if r.URL.Query().Get("page") == "2" {
+					_, _ = io.WriteString(w, `{"jobs":[{"id":456}]}`)
+					return
+				}
+				w.Header().Set("Link", "<"+actionsPath+"/jobs?per_page=100&page=2>; rel=\"next\"")
+				_, _ = io.WriteString(w, `{"jobs":[{"id":457}]}`)
+			})
+			mux.HandleFunc("GET "+issuePath, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, `{"labels":[]}`)
+			})
+			mux.HandleFunc("PUT "+issuePath+"/labels", func(w http.ResponseWriter, _ *http.Request) {
+				writes.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			})
+			server := httptest.NewServer(mux)
+			t.Cleanup(server.Close)
+			config := connectorgithub.ClientConfig{
+				Endpoint: server.URL + "/graphql", TokenSource: connectorgithub.StaticTokenSource("example-token"), HTTPClient: server.Client(),
+			}
+			client, err := connectorgithub.NewClient(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			transport := NewTransport(client)
+			evidence := gate.ScheduledEvidence{
+				Schema: 1, Repository: actionsRepository, OccurrenceKey: strings.Repeat("a", 64),
+				RunID: "123", RunAttempt: "1", JobID: "456", JobName: "Tests", HeadSHA: sha, Conclusion: "failure",
+				RunURL: "https://github.com/" + actionsRepository + "/actions/runs/123/attempts/1",
+				JobURL: "https://github.com/" + actionsRepository + "/actions/jobs/456",
+			}
+			request := githubcontract.GitHubImportRequest{Profile: "native", Repository: actionsRepository, Stage: githubcontract.ScheduledClassificationStage, Scheduled: &evidence}
+			result, err := NewImporter(transport).FetchImportPage(t.Context(), request)
+			if !errors.Is(err, test.want) || test.want == nil && result.Scheduled == nil {
+				t.Fatalf("Actions verification returned %v, want %v", err, test.want)
+			}
+			if test.permission {
+				var status *connectorgithub.StatusError
+				if !errors.As(err, &status) || status.StatusCode != http.StatusForbidden {
+					t.Fatalf("Actions verification returned %v, want HTTP 403", err)
+				}
+			}
+			if test.want == connectorgithub.ErrRESTBudgetReserved {
+				otherClient, err := connectorgithub.NewClient(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := NewImporter(NewTransport(otherClient)).FetchImportPage(t.Context(), request); !errors.Is(err, test.want) {
+					t.Fatalf("verification on a second client with the same credential returned %v, want %v", err, test.want)
+				}
+			}
+			if got := pages.Load(); got != test.pages {
+				t.Fatalf("Actions job pages = %d, want %d", got, test.pages)
+			}
+			if got := runs.Load(); got != test.runs {
+				t.Fatalf("Actions run requests = %d, want %d", got, test.runs)
+			}
+			if got := probes.Load(); got != 1 {
+				t.Fatalf("credential quota probes = %d, want 1", got)
+			}
+			item := testOutboxItem(t, githubcontract.MutationWorkflowLabel, githubcontract.WorkflowLabelDesired{Label: "detent:todo", ManagedPrefix: "detent:"})
+			item.OrganizationID, item.RepositoryOwner, item.RepositoryName = "org_example", "example-org", "other-project"
+			item.BeforeWrite = func(context.Context) error { return nil }
+			outbox, err := NewWriter(transport).Step(t.Context(), item)
+			if err != nil || !outbox.Done {
+				t.Fatalf("unrelated outbox write after Actions verification: done=%t, error=%v", outbox.Done, err)
+			}
+			if got := writes.Load(); got != 1 {
+				t.Fatalf("outbox writes at issue endpoint = %d, want 1", got)
 			}
 		})
 	}
@@ -159,13 +280,29 @@ func TestReconcileNativeProfileDoesNotFetchIssues(t *testing.T) {
 func TestImportScheduledOccurrence(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name      string
-		changeRun func(map[string]any)
-		changeJob func(map[string]any)
-		status    int
-		valid     bool
+		name       string
+		changeRun  func(map[string]any)
+		changeJob  func(map[string]any)
+		status     int
+		valid      bool
+		stage      string
+		conclusion string
+		jobName    string
+		fullName   string
+		jobPage    int
 	}{
-		{name: "failed job while workflow is running", valid: true},
+		{name: "repair verifies a failed job by ID while workflow is running", valid: true},
+		{name: "classification verifies a cancelled job", stage: githubcontract.ScheduledClassificationStage, conclusion: "cancelled", valid: true},
+		{name: "classification verifies a job beyond the page cutoff by ID", stage: githubcontract.ScheduledClassificationStage, valid: true},
+		{name: "repair verifies a job with no attempt field from the first page", jobPage: 1, valid: true},
+		{name: "repair does not page for an unverified job", jobPage: 1},
+		{name: "classification verifies a job with no attempt field from the second page", stage: githubcontract.ScheduledClassificationStage, jobPage: 2, valid: true},
+		{name: "classification verifies a 257-byte job name", stage: githubcontract.ScheduledClassificationStage, jobName: strings.Repeat("x", 257), valid: true},
+		{name: "classification verifies a 512-byte job name", stage: githubcontract.ScheduledClassificationStage, jobName: strings.Repeat("x", 512), valid: true},
+		{name: "classification verifies a truncated job name", stage: githubcontract.ScheduledClassificationStage, jobName: strings.Repeat("x", 512), fullName: "y" + strings.Repeat("x", 512), valid: true},
+		{name: "classification verifies a truncated multibyte job name", stage: githubcontract.ScheduledClassificationStage, jobName: strings.Repeat("x", 511), fullName: "é" + strings.Repeat("x", 511), valid: true},
+		{name: "repair requires the exact job name", jobName: strings.Repeat("x", 256), fullName: "y" + strings.Repeat("x", 256)},
+		{name: "repair refuses a cancelled job", conclusion: "cancelled"},
 		{name: "wrong run", changeRun: func(r map[string]any) { r["id"] = 124 }},
 		{name: "wrong attempt", changeRun: func(r map[string]any) { r["run_attempt"] = 2 }},
 		{name: "unproven tested SHA", changeRun: func(r map[string]any) { r["head_sha"] = strings.Repeat("b", 40) }},
@@ -176,6 +313,7 @@ func TestImportScheduledOccurrence(t *testing.T) {
 		{name: "pull request event", changeRun: func(r map[string]any) { r["event"] = "pull_request" }},
 		{name: "job absent from attempt", changeJob: func(j map[string]any) { j["id"] = 457 }},
 		{name: "job from other run", changeJob: func(j map[string]any) { j["run_id"] = 124 }},
+		{name: "job from other attempt of the same run and commit", changeJob: func(j map[string]any) { j["run_attempt"] = 2 }},
 		{name: "job head mismatch", changeJob: func(j map[string]any) { j["head_sha"] = strings.Repeat("b", 40) }},
 		{name: "job name mismatch", changeJob: func(j map[string]any) { j["name"] = "Deploy" }},
 		{name: "running job", changeJob: func(j map[string]any) { j["status"] = "in_progress" }},
@@ -188,7 +326,16 @@ func TestImportScheduledOccurrence(t *testing.T) {
 			sha := strings.Repeat("a", 40)
 			evidence := gate.ScheduledEvidence{Schema: 1, Repository: "org/repo", OccurrenceKey: strings.Repeat("a", 64), RunID: "123", RunAttempt: "1", JobID: "456", JobName: "Coverage", RunURL: "https://github.com/org/repo/actions/runs/123/attempts/1", JobURL: "https://github.com/org/repo/actions/jobs/456", HeadSHA: sha, Conclusion: "failure"}
 			run := map[string]any{"id": 123, "run_attempt": 1, "path": ".github/workflows/ci.yml", "head_sha": sha, "head_branch": "develop", "event": "schedule", "status": "in_progress", "repository": map[string]any{"full_name": "org/repo"}, "head_repository": map[string]any{"full_name": "org/repo"}}
-			job := map[string]any{"id": 456, "run_id": 123, "name": "Coverage", "head_sha": sha, "status": "completed", "conclusion": "failure", "started_at": "2026-10-11T12:00:00Z", "completed_at": "2026-10-11T12:01:00Z"}
+			job := map[string]any{"id": 456, "run_id": 123, "run_attempt": 1, "name": "Coverage", "head_sha": sha, "status": "completed", "conclusion": "failure", "started_at": "2026-10-11T12:00:00Z", "completed_at": "2026-10-11T12:01:00Z"}
+			if test.jobName != "" {
+				evidence.JobName, job["name"] = test.jobName, test.jobName
+			}
+			if test.fullName != "" {
+				job["name"] = test.fullName
+			}
+			if test.conclusion != "" {
+				evidence.Conclusion, job["conclusion"] = test.conclusion, test.conclusion
+			}
 			if test.changeRun != nil {
 				test.changeRun(run)
 			}
@@ -201,10 +348,31 @@ func TestImportScheduledOccurrence(t *testing.T) {
 				steps[0].err = &connectorgithub.StatusError{StatusCode: test.status}
 			}
 			if test.changeRun == nil && test.status == 0 {
-				steps = append(steps, restStep{method: http.MethodGet, path: path + "/jobs?per_page=100", response: map[string]any{"jobs": []map[string]any{job}}})
+				steps = append(steps, restStep{method: http.MethodGet, path: "/repos/org/repo/actions/jobs/456", response: job})
+				if test.jobPage > 0 {
+					delete(job, "run_attempt")
+					jobsPath := path + "/jobs?per_page=100"
+					firstID := 457
+					if test.valid && test.jobPage == 1 {
+						firstID = 456
+					}
+					firstPage := make([]map[string]any, 100)
+					for index := range firstPage {
+						firstPage[index] = map[string]any{"id": firstID + index}
+					}
+					secondPath := jobsPath + "&page=2"
+					steps = append(steps, restStep{method: http.MethodGet, path: jobsPath, response: map[string]any{"jobs": firstPage}, next: secondPath})
+					if test.jobPage == 2 {
+						steps = append(steps, restStep{method: http.MethodGet, path: secondPath, response: map[string]any{"jobs": []map[string]any{{"id": 456}}}})
+					}
+				}
 			}
 			client := &scriptedRESTClient{t: t, steps: steps}
-			page, err := NewImporter(client).FetchImportPage(t.Context(), githubcontract.GitHubImportRequest{Profile: "native", Repository: "org/repo", Stage: "scheduled", Scheduled: &evidence})
+			stage := test.stage
+			if stage == "" {
+				stage = "scheduled"
+			}
+			page, err := NewImporter(client).FetchImportPage(t.Context(), githubcontract.GitHubImportRequest{Profile: "native", Repository: "org/repo", Stage: stage, Scheduled: &evidence})
 			if (err == nil) != test.valid || (page.Scheduled != nil) != test.valid {
 				t.Fatalf("page=%+v err=%v", page, err)
 			}
