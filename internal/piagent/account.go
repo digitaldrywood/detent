@@ -41,6 +41,10 @@ func (b *AgentBackend) AccountInfo(ctx context.Context, process runner.AgentProc
 	probeCtx, cancel := context.WithTimeout(ctx, accountProbeTimeout)
 	defer cancel()
 
+	if b.options.UnknownAuthDir {
+		return runner.AgentAccountInfo{Billing: "unknown"}, nil
+	}
+
 	authPath, err := b.resolveAuthPath(process)
 	if err != nil {
 		return runner.AgentAccountInfo{Billing: "unknown"}, err

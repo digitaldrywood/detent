@@ -1717,6 +1717,7 @@ Work on the issue.
 	poller := providerUsagePoller{
 		configuration: func() globalconfig.Config { return cfg },
 		usage:         usage,
+		timeout:       defaultProviderUsagePollTimeout,
 		now:           func() time.Time { return priorAt.Add(30 * time.Minute) },
 		logger:        slog.New(slog.NewTextHandler(&logBuf, nil)),
 		buildBackend: func(backend workflowconfig.AgentBackend) (runner.AgentBackend, error) {

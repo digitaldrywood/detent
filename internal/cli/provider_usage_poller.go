@@ -38,6 +38,7 @@ type providerUsagePoller struct {
 	timeout        time.Duration
 	now            func() time.Time
 	jitter         func(time.Duration) time.Duration
+	newTimer       func(time.Duration) (<-chan time.Time, func())
 	logger         *slog.Logger
 }
 
@@ -57,6 +58,12 @@ func runProviderUsagePoller(ctx context.Context, p providerUsagePoller) {
 	if p.jitter == nil {
 		p.jitter = jitterProviderPollInterval
 	}
+	if p.newTimer == nil {
+		p.newTimer = func(delay time.Duration) (<-chan time.Time, func()) {
+			timer := time.NewTimer(delay)
+			return timer.C, func() { timer.Stop() }
+		}
+	}
 	if p.buildBackend == nil {
 		p.buildBackend = buildAgentBackend
 	}
@@ -72,12 +79,13 @@ func runProviderUsagePoller(ctx context.Context, p providerUsagePoller) {
 		if delay <= 0 {
 			delay = p.interval
 		}
-		timer := time.NewTimer(delay)
+		tick, stopTimer := p.newTimer(delay)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
+			stopTimer()
 			return
-		case <-timer.C:
+		case <-tick:
+			stopTimer()
 		}
 		p.pollOnce(ctx)
 	}
@@ -91,9 +99,15 @@ func (p *providerUsagePoller) pollOnce(ctx context.Context) {
 	}
 	workflows := make(map[string]providerWorkflowObservation)
 	backends, routes := collectRunnerProviderConfigs(cfg, func(selected globalconfig.Project) (workflowconfig.Config, bool) {
+		if ctx.Err() != nil {
+			return workflowconfig.Config{}, false
+		}
 		loadCtx, cancel := context.WithTimeout(ctx, p.timeout)
 		defer cancel()
 		workflow, err := loader(loadCtx, selected)
+		if err == nil {
+			err = loadCtx.Err()
+		}
 		if err == nil {
 			workflows[selected.ID] = providerWorkflowObservation{selected, workflow.Config}
 			return workflow.Config, true

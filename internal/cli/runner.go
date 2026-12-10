@@ -697,6 +697,7 @@ func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policie
 		cfg := backend.AntigravityOptions()
 		return antigravity.NewAgentBackend(antigravity.Options{
 			BackendID:       backend.ID,
+			CapacityProfile: workflowconfig.ProviderIdentity(backend),
 			IsolationPolicy: firstIsolationPolicy(policies),
 			CommandFactory: func(ctx context.Context, args []string) *exec.Cmd {
 				return buildClaudeCommandFromConfig(ctx, backend.Command, cfg.Shell, args)
@@ -708,6 +709,7 @@ func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policie
 		return buildCodexAgentBackend(backend.Command, backend.CodexOptions(), policies...)
 	case workflowconfig.AgentBackendPiAgent:
 		cfg := backend.PiAgentOptions()
+		authDir, known := piAuthDirFromCommand(strings.TrimSpace(backend.Command))
 		return piagent.NewAgentBackend(piagent.Options{
 			BackendID:       backend.ID,
 			IsolationPolicy: firstIsolationPolicy(policies),
@@ -715,6 +717,7 @@ func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policie
 				return buildClaudeCommandFromConfig(ctx, backend.Command, cfg.Shell, args)
 			},
 			Provider: backend.Provider, ThinkingLevel: cfg.ThinkingLevel, Tools: cfg.Tools, SessionDir: cfg.SessionDir,
+			AuthDir: authDir, UnknownAuthDir: !known,
 			TurnTimeout: durationFromMillis(cfg.TurnTimeoutMS), StallTimeout: durationFromMillis(cfg.StallTimeoutMS),
 		})
 	case workflowconfig.AgentBackendClaudeCode:
@@ -734,7 +737,11 @@ func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policie
 var claudeConfigDirAssignmentPattern = regexp.MustCompile(`(?:^|[[:space:];])CLAUDE_CONFIG_DIR=(?:"([^"]*)"|'([^']*)'|([^[:space:];|&]+))`)
 
 func claudeConfigDirFromCommand(command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error)) string {
-	matches := claudeConfigDirAssignmentPattern.FindAllStringSubmatch(command, -1)
+	return configDirFromCommand(claudeConfigDirAssignmentPattern, command, lookupEnv, userHomeDir)
+}
+
+func configDirFromCommand(pattern *regexp.Regexp, command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error)) string {
+	matches := pattern.FindAllStringSubmatch(command, -1)
 	if len(matches) == 0 {
 		return ""
 	}
@@ -789,6 +796,16 @@ func claudeUsageConfigDir(command string) (string, bool) {
 	}
 	dir := claudeConfigDirFromCommand(command, os.LookupEnv, os.UserHomeDir)
 	return dir, !strings.Contains(command, "CLAUDE_CONFIG_DIR=") || filepath.IsAbs(dir)
+}
+
+var piDirectCommandPattern = regexp.MustCompile(`^(?:(?:/usr/bin/)?env[ \t]+)?(?:PI_CODING_AGENT_DIR=(?:"((?:\$HOME|\$\{HOME\})?/[a-zA-Z0-9_./ -]*)"|'(/[^']*)'|(/[a-zA-Z0-9_./-]*))[ \t]+)?(?:/(?:[a-zA-Z0-9_.-]+/)*)?pi$`)
+
+func piAuthDirFromCommand(command string) (string, bool) {
+	if !piDirectCommandPattern.MatchString(command) {
+		return "", false
+	}
+	dir := configDirFromCommand(piDirectCommandPattern, command, os.LookupEnv, os.UserHomeDir)
+	return dir, !strings.Contains(command, "PI_CODING_AGENT_DIR=") || filepath.IsAbs(dir)
 }
 
 func buildClaudeAgentBackend(backend workflowconfig.AgentBackend, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {

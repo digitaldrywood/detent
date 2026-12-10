@@ -21,6 +21,7 @@ type Options struct {
 	IsolationPolicy func() (isolation.Policy, error)
 	Provider        string
 	AuthDir         string
+	UnknownAuthDir  bool
 	ThinkingLevel   string
 	Tools           []string
 	SessionDir      string

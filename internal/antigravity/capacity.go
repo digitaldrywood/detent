@@ -46,13 +46,7 @@ func (b *AgentBackend) CapacityAccount() string {
 	if b == nil {
 		return ""
 	}
-	if home := strings.TrimSpace(b.options.Home); home != "" {
-		return home
-	}
-	if id := strings.TrimSpace(b.options.BackendID); id != "" {
-		return id
-	}
-	return BackendKind
+	return b.options.CapacityProfile
 }
 
 func (b *AgentBackend) BillingBasis(ctx context.Context, process runner.AgentProcessRequest) (string, error) {

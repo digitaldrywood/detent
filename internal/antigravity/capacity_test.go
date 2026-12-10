@@ -180,9 +180,8 @@ func TestCapacityAccount(t *testing.T) {
 		opts Options
 		want string
 	}{
-		{"home takes precedence", Options{BackendID: "agy", Home: home}, home},
-		{"backend id fallback", Options{BackendID: "agy-primary"}, "agy-primary"},
-		{"kind fallback", Options{}, BackendKind},
+		{"configured profile", Options{BackendID: "agy", Home: home, CapacityProfile: "profile"}, "profile"},
+		{"unresolved profile", Options{BackendID: "agy-primary"}, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.opts.CommandFactory = func(ctx context.Context, _ []string) *exec.Cmd { return exec.CommandContext(ctx, "true") }
