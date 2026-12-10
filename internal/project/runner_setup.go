@@ -39,6 +39,9 @@ var (
 	runnerSetupPEMBegin          = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupPEMEnd            = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupQuotedSecretStart = regexp.MustCompile(`(?i)(?:'(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)=|"(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)=|["']?(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)["']?\s*[:=]\s*['"]|["']?(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)["']?\s*:\s*\[|--(?:[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=))|\b(?:machine[ \t]+\S+|default)(?:[ \t]+(?:login|account)[ \t]+\S+)*[ \t]+password[ \t]+['"]|(?m:^[ \t]*(?:(?:login|account)[ \t]+\S+[ \t]+)*password[ \t]+['"]))`)
+	runnerSetupHeaderNameStart   = regexp.MustCompile(`(?i)["']?(?:name|key|header)["']?\s*[:=]\s*(?:"(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_-]*)"|'(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_-]*)'|(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_-]*)\b)`)
+	runnerSetupHeaderFieldStart  = regexp.MustCompile(`(?i)["']?(?:name|key|header)["']?\s*[:=]`)
+	runnerSetupHeaderValueStart  = regexp.MustCompile(`(?i)["']?values?["']?\s*[:=]\s*`)
 	runnerSetupSourceLock        = workspace.AcquireSourceOperation
 )
 
@@ -54,6 +57,7 @@ type runnerSetupOutput struct {
 	secretArrayDepth   int
 	secretArrayQuote   byte
 	secretArrayEscaped bool
+	secretHeaderRecord bool
 	truncated          bool
 }
 
@@ -134,10 +138,62 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 			b.secretStructured = false
 			continue
 		}
+		if b.secretHeaderRecord {
+			closeIdx := bytes.IndexByte(buf, '}')
+			valLoc := runnerSetupHeaderValueStart.FindIndex(buf)
+			fieldLoc := runnerSetupHeaderFieldStart.FindIndex(buf)
+			if valLoc != nil && (closeIdx < 0 || valLoc[0] < closeIdx) && (fieldLoc == nil || valLoc[0] < fieldLoc[0]) {
+				b.appendRing(buf[:valLoc[0]])
+				b.appendRing([]byte("[redacted]"))
+				b.secretHeaderRecord = false
+				rest := buf[valLoc[1]:]
+				if len(rest) == 0 {
+					return nil
+				}
+				switch rest[0] {
+				case '[':
+					b.secretArrayDepth = 1
+					b.secretArrayQuote = 0
+					b.secretArrayEscaped = false
+					buf = rest[1:]
+				case '"', '\'':
+					b.secretQuote = rest[0]
+					b.secretEscaped = false
+					b.secretStructured = true
+					buf = rest[1:]
+				default:
+					b.secretTail = true
+					b.secretEscaped = false
+					b.secretStructured = true
+					buf = rest
+				}
+				continue
+			}
+			if closeIdx >= 0 && (fieldLoc == nil || closeIdx < fieldLoc[0]) {
+				b.appendRing(buf[:closeIdx+1])
+				b.secretHeaderRecord = false
+				buf = buf[closeIdx+1:]
+				continue
+			}
+			if fieldLoc != nil {
+				b.appendRing(buf[:fieldLoc[0]])
+				b.secretHeaderRecord = false
+				buf = buf[fieldLoc[0]:]
+				continue
+			}
+			return buf
+		}
 		pemLoc := runnerSetupPEMBegin.FindIndex(buf)
 		quotedLoc := runnerSetupQuotedSecretStart.FindIndex(buf)
-		if pemLoc == nil && quotedLoc == nil {
+		headerNameLoc := runnerSetupHeaderNameStart.FindIndex(buf)
+		if pemLoc == nil && quotedLoc == nil && headerNameLoc == nil {
 			return buf
+		}
+		if headerNameLoc != nil && (pemLoc == nil || headerNameLoc[0] < pemLoc[0]) && (quotedLoc == nil || headerNameLoc[0] < quotedLoc[0]) {
+			b.appendRing(buf[:headerNameLoc[1]])
+			b.secretHeaderRecord = true
+			buf = buf[headerNameLoc[1]:]
+			continue
 		}
 		if pemLoc != nil && (quotedLoc == nil || pemLoc[0] <= quotedLoc[0]) {
 			b.appendRing(buf[:pemLoc[0]])
@@ -312,6 +368,7 @@ func (b *runnerSetupOutput) String() string {
 		secretArrayDepth:   b.secretArrayDepth,
 		secretArrayQuote:   b.secretArrayQuote,
 		secretArrayEscaped: b.secretArrayEscaped,
+		secretHeaderRecord: b.secretHeaderRecord,
 		truncated:          b.truncated,
 	}
 	b.mu.Unlock()

@@ -147,6 +147,10 @@ func sameProblem(a, b Problem) bool {
 
 const (
 	problemSecretKeyName         = `(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
+	problemSecretHeaderField       = `(?:name|key|header)`
+	problemSecretHeaderName        = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_-]*)`
+	problemSecretHeaderValue       = `(?:"` + problemSecretHeaderName + `"|'` + problemSecretHeaderName + `'|` + problemSecretHeaderName + `\b)`
+	problemSecretHeaderRecordValue = `(?:` + problemSecretStructuredArray + `|` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|[^\s"'\\,}\]]+)`
 	problemSecretFlagName        = `(?:[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)`
 	problemSecretSingleQuoted    = `(?:'[^']*'|'[^'\r\n]*)`
 	problemSecretDoubleQuoted    = `(?:"(?:\\[\s\S]|[^"\\])*"|"(?:\\[^\r\n]|[^"\\\r\n])*)`
@@ -164,6 +168,9 @@ const (
 
 var problemSecrets = []*regexp.Regexp{
 	regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`),
+	regexp.MustCompile(`(?i)["']?` + problemSecretHeaderField + `["']?\s*[:=]\s*` + problemSecretHeaderValue + `(?:[\s,;][^{}]*?)?["']?values?["']?\s*[:=]\s*` + problemSecretHeaderRecordValue),
+	regexp.MustCompile(`(?i)["']?values?["']?\s*[:=]\s*` + problemSecretHeaderRecordValue + `[^{}]*?["']?` + problemSecretHeaderField + `["']?\s*[:=]\s*` + problemSecretHeaderValue),
+	regexp.MustCompile(`(?i)\[\s*["']` + problemSecretHeaderName + `["']\s*,\s*` + problemSecretHeaderRecordValue + `(?:\s*\])?`),
 	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?\s*:\s*` + problemSecretStructuredArray),
 	regexp.MustCompile(`(?i)(?:(?:proxy-)?authorization|(?:set-)?cookie)\s*:[^\r\n]*`),
 	regexp.MustCompile(`(?i)'` + problemSecretKeyName + `=(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),

@@ -320,7 +320,7 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 					}
 					script := "printf 'setup\\n' >> trace\n"
 					if test.setupFailure {
-						script = "echo 'API_KEY=secret-cli-value' >&2\nprintf '%s\\n' '{\"headers\":{\"Cookie\":\"session=cli-cookie-9\"}}' >&2\nprintf '{\\n  \"headers\": {\\n    \"Cookie\": [\\n      \"session=cli-ml-cookie-9\"\\n    ]\\n  }\\n}\\n' >&2\necho 'MODULE_NOT_FOUND: missing helper' >&2\nexit 7\n"
+						script = "echo 'API_KEY=secret-cli-value' >&2\nprintf '%s\\n' '{\"headers\":{\"Cookie\":\"session=cli-cookie-9\"}}' >&2\nprintf '{\\n  \"headers\": {\\n    \"Cookie\": [\\n      \"session=cli-ml-cookie-9\"\\n    ]\\n  }\\n}\\n' >&2\nprintf '%s\\n' '{\"headers\":[{\"name\":\"Cookie\",\"value\":\"session=cli-nv-cookie-9\"}]}' >&2\necho 'MODULE_NOT_FOUND: missing helper' >&2\nexit 7\n"
 					}
 					if err := os.WriteFile(filepath.Join(target, "setup.sh"), []byte(script), 0600); err != nil {
 						return err
@@ -448,7 +448,7 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 			}
 			if test.setupFailure {
 				problems := p.reportedProblems()
-				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "MODULE_NOT_FOUND") || strings.Contains(problems[0].ErrorOutput, "secret-cli-value") || strings.Contains(problems[0].ErrorOutput, "cli-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-ml-cookie-9") {
+				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "MODULE_NOT_FOUND") || strings.Contains(problems[0].ErrorOutput, "secret-cli-value") || strings.Contains(problems[0].ErrorOutput, "cli-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-ml-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-nv-cookie-9") {
 					t.Fatalf("setup failure problem diagnostics = %+v", problems)
 				}
 			}
