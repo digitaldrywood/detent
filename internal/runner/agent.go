@@ -1732,7 +1732,6 @@ type runnerRun struct {
 	initialArtifactEvidence workspaceArtifactEvidenceObservation
 	targetRefObserver       func(context.Context) *DeliverableTargetRefEvidence
 	promptOptions           PromptOptions
-	approvedInputs          approvedinputs.Result
 
 	selection       agentselect.RouteSelection
 	backend         AgentBackend
@@ -1914,9 +1913,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		if err != nil {
 			return RunResult{}, err
 		}
-		run.approvedInputs = resolved
-		run.promptOptions.UseResolvedKnowledge = true
-		run.promptOptions.ResolvedKnowledge = resolved.Knowledge
+		resolved.ApplyPromptOptions(&run.promptOptions)
 		if resolved.Pricing != nil {
 			ctx = approvedinputs.WithPricing(ctx, resolved.Pricing)
 		}
@@ -2655,7 +2652,12 @@ func (s *runnerRun) finishNativeExecutionSetup(ctx context.Context) error {
 }
 
 func (s *runnerRun) executePlanPhase(ctx context.Context) (RunResult, bool, error) {
-	plan, wait, admission, err := s.r.runPlanPhase(ctx, s.req, s.planWorkflow, s.agentRuntime, s.runWorkspace, s.info, s.workspaceIssue, s.budgetChecker, s.dispatchEstimator, s.promptOptions.UseResolvedKnowledge, s.promptOptions.ResolvedKnowledge)
+	plan, wait, admission, err := s.r.runPlanPhase(ctx, s.req, s.planWorkflow, s.agentRuntime, s.runWorkspace, s.info, s.workspaceIssue, s.budgetChecker, s.dispatchEstimator, PromptOptions{
+		UseResolvedKnowledge: s.promptOptions.UseResolvedKnowledge,
+		ResolvedKnowledge:    s.promptOptions.ResolvedKnowledge,
+		ResolvedSkills:       s.promptOptions.ResolvedSkills,
+		ResolvedLessons:      s.promptOptions.ResolvedLessons,
+	})
 	if admission.BudgetRefusal != nil {
 		s.afterRunPending = false
 		return admission, true, nil

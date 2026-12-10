@@ -6,7 +6,6 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/gate"
-	"github.com/digitaldrywood/detent/internal/knowledge"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner/agentselect"
@@ -20,7 +19,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
-func (r *Runner) runPlanPhase(ctx context.Context, req RunRequest, workflow config.Workflow, runtime agentRuntime, backend workspace.Backend, info workspace.Info, issue workspace.Issue, checker BudgetChecker, estimator DispatchEstimator, useResolvedKnowledge bool, resolvedKnowledge []knowledge.ResolvedSource) (string, string, RunResult, error) {
+func (r *Runner) runPlanPhase(ctx context.Context, req RunRequest, workflow config.Workflow, runtime agentRuntime, backend workspace.Backend, info workspace.Info, issue workspace.Issue, checker BudgetChecker, estimator DispatchEstimator, resolvedInputs PromptOptions) (string, string, RunResult, error) {
 	if !workflow.Config.Plan.Enabled {
 		return "", "", RunResult{}, errors.New("native plan state requires planning to be enabled")
 	}
@@ -36,13 +35,11 @@ func (r *Runner) runPlanPhase(ctx context.Context, req RunRequest, workflow conf
 		PublishedSource: req.publishedPhaseSource,
 		Description:     req.Issue.Description, HumanReview: review != gate.PlanReviewAutomated, AutomatedReview: review != gate.PlanReviewHuman, Now: r.now,
 		Prompt: func() (string, error) {
-			return buildRunPrompt(workflow, &req, RunModePlan, PromptOptions{
-				PlanOnly:             true,
-				WorkspacePath:        info.Path,
-				Branch:               info.Branch,
-				UseResolvedKnowledge: useResolvedKnowledge,
-				ResolvedKnowledge:    resolvedKnowledge,
-			}, workspace.MergePrepareResult{})
+			opts := resolvedInputs
+			opts.PlanOnly = true
+			opts.WorkspacePath = info.Path
+			opts.Branch = info.Branch
+			return buildRunPrompt(workflow, &req, RunModePlan, opts, workspace.MergePrepareResult{})
 		},
 		OpenAgent: func() (func(context.Context, string) (string, error), error) {
 			var generate func(context.Context, string) (string, error)

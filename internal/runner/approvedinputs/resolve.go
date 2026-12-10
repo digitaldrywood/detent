@@ -8,13 +8,13 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"path/filepath"
 	"strings"
 	"testing/fstest"
 
 	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/knowledge"
+	"github.com/digitaldrywood/detent/internal/runner/prompt"
 	"github.com/digitaldrywood/detent/internal/skills"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -78,6 +78,34 @@ type Result struct {
 	PricingBytes []byte
 }
 
+func (r Result) ApplyPromptOptions(opts *prompt.PromptOptions) {
+	if opts == nil {
+		return
+	}
+	opts.UseResolvedKnowledge = true
+	opts.ResolvedKnowledge = r.Knowledge
+	if len(r.Skills.Skills) > 0 {
+		resolvedSkills := make([]prompt.ResolvedSkill, 0, len(r.Skills.Skills))
+		for _, skill := range r.Skills.Skills {
+			resolvedSkills = append(resolvedSkills, prompt.ResolvedSkill{
+				Name:        skill.Name,
+				Description: skill.Description,
+				WhenToUse:   skill.WhenToUse,
+				Aliases:     append([]string(nil), skill.Aliases...),
+				Path:        skill.BodyPath,
+				Content:     string(r.SkillBytes[skill.BodyPath]),
+			})
+		}
+		opts.ResolvedSkills = resolvedSkills
+	}
+	if len(r.Lessons) > 0 {
+		opts.ResolvedLessons = &prompt.ResolvedLessons{
+			Path:    r.LessonsPath,
+			Content: string(r.Lessons),
+		}
+	}
+}
+
 type pricingContextKey struct{}
 
 func WithPricing(ctx context.Context, pricing budget.PricingTable) context.Context {
@@ -121,11 +149,11 @@ func Resolve(ctx context.Context, workspacePath string, workflow config.Workflow
 	needKnowledge := cfg.Agent.Knowledge.Enabled && len(cfg.Agent.Knowledge.Sources) > 0
 	needLessons := cfg.Agent.Lessons.Enabled
 	skillsPathRaw := strings.TrimSpace(cfg.Agent.Skills.Path)
-	customSkillsPath := skillsPathRaw != "" && skillsPathRaw != skills.DefaultPath
+	needSkills := cfg.Agent.Skills.Enabled
+	customSkillsPath := needSkills && skillsPathRaw != "" && skillsPathRaw != skills.DefaultPath
 	if skillsPathRaw == "" {
 		skillsPathRaw = skills.DefaultPath
 	}
-	needSkills := cfg.Agent.Skills.Enabled
 	pricingPathRaw := effectiveCustomPricingPath(cfg)
 	needPricing := pricingPathRaw != ""
 
@@ -133,8 +161,18 @@ func Resolve(ctx context.Context, workspacePath string, workflow config.Workflow
 	if !needKnowledge && !needLessons && !needSkills && !needPricing {
 		return result, nil
 	}
+	requiredInput := needKnowledge || needLessons || customSkillsPath || needPricing
+	if revision == "" {
+		if requiredInput {
+			return Result{}, &Error{
+				Kind: "revision",
+				Err:  errors.New("authorized project revision is required for approved inputs"),
+			}
+		}
+		return result, nil
+	}
 	if strings.TrimSpace(workspacePath) == "" {
-		if needKnowledge || needLessons || customSkillsPath || needPricing {
+		if requiredInput {
 			return Result{}, &Error{
 				Kind:     "workspace",
 				Revision: revision,
@@ -144,48 +182,21 @@ func Resolve(ctx context.Context, workspacePath string, workflow config.Workflow
 		return result, nil
 	}
 
-	var readBlob func(relPath string) ([]byte, error)
-	var readSkillsDir func(relDir string) (fstest.MapFS, map[string][]byte, error)
-
-	if revision != "" {
-		if err := ensureGitRevision(ctx, workspacePath, revision); err != nil {
-			if needKnowledge || needLessons || customSkillsPath || needPricing {
-				return Result{}, &Error{
-					Kind:     "revision",
-					Revision: revision,
-					Err:      err,
-				}
+	if err := ensureGitRevision(ctx, workspacePath, revision); err != nil {
+		if requiredInput {
+			return Result{}, &Error{
+				Kind:     "revision",
+				Revision: revision,
+				Err:      err,
 			}
-			return result, nil
 		}
-		readBlob = func(relPath string) ([]byte, error) {
-			return readGitBlob(ctx, workspacePath, revision, relPath)
-		}
-		readSkillsDir = func(relDir string) (fstest.MapFS, map[string][]byte, error) {
-			return readGitSkillsDir(ctx, workspacePath, revision, relDir)
-		}
-	} else {
-		root, err := os.OpenRoot(workspacePath)
-		if err != nil {
-			if needKnowledge || needLessons || customSkillsPath || needPricing {
-				return Result{}, &Error{
-					Kind: "workspace",
-					Err:  err,
-				}
-			}
-			return result, nil
-		}
-		defer func() {
-			if closeErr := root.Close(); closeErr != nil {
-				resultErr = errors.Join(resultErr, closeErr)
-			}
-		}()
-		readBlob = func(relPath string) ([]byte, error) {
-			return root.ReadFile(filepath.FromSlash(relPath))
-		}
-		readSkillsDir = func(relDir string) (fstest.MapFS, map[string][]byte, error) {
-			return readRootSkillsDir(root, relDir)
-		}
+		return result, nil
+	}
+	readBlob := func(relPath string) ([]byte, error) {
+		return readGitBlob(ctx, workspacePath, revision, relPath)
+	}
+	readSkillsDir := func(relDir string) (fstest.MapFS, map[string][]byte, error) {
+		return readGitSkillsDir(ctx, workspacePath, revision, relDir)
 	}
 
 	if needKnowledge {
@@ -466,30 +477,6 @@ func readGitSkillsDir(ctx context.Context, dir, revision, relDir string) (fstest
 		}
 		mapFS[entry.name] = &fstest.MapFile{Data: raw, Mode: 0o644}
 		skillBytes[entry.name] = raw
-	}
-	return mapFS, skillBytes, nil
-}
-
-func readRootSkillsDir(root *os.Root, relDir string) (fstest.MapFS, map[string][]byte, error) {
-	entries, err := fs.ReadDir(root.FS(), relDir)
-	if err != nil {
-		return nil, nil, err
-	}
-	mapFS := fstest.MapFS{
-		relDir: &fstest.MapFile{Mode: fs.ModeDir | 0o755},
-	}
-	skillBytes := make(map[string][]byte)
-	for _, entry := range entries {
-		if entry.IsDir() || strings.ToLower(path.Ext(entry.Name())) != ".md" {
-			continue
-		}
-		filePath := path.Join(relDir, entry.Name())
-		raw, err := root.ReadFile(filepath.FromSlash(filePath))
-		if err != nil {
-			return nil, nil, err
-		}
-		mapFS[filePath] = &fstest.MapFile{Data: raw, Mode: 0o644}
-		skillBytes[filePath] = raw
 	}
 	return mapFS, skillBytes, nil
 }

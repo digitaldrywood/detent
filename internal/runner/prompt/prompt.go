@@ -63,6 +63,22 @@ type PromptOptions struct {
 	ReviewConversationRefusal string
 	UseResolvedKnowledge      bool
 	ResolvedKnowledge         []knowledge.ResolvedSource
+	ResolvedSkills            []ResolvedSkill
+	ResolvedLessons           *ResolvedLessons
+}
+
+type ResolvedSkill struct {
+	Name        string
+	Description string
+	WhenToUse   string
+	Aliases     []string
+	Path        string
+	Content     string
+}
+
+type ResolvedLessons struct {
+	Path    string
+	Content string
 }
 
 type ValidatorPromptOptions struct {
@@ -115,6 +131,8 @@ func BuildPrompt(workflow config.Workflow, issue connector.Issue, opts PromptOpt
 	if err != nil {
 		return "", err
 	}
+	rendered = appendResolvedSkillsBlock(rendered, workflow.Config.Agent.Skills, opts)
+	rendered = appendResolvedLessonsBlock(rendered, workflow.Config.Agent.Lessons, opts)
 
 	rendered = appendPriorAttemptBlock(rendered, opts.PriorAttempt)
 	rendered = appendWorkflowInstructionsBlock(rendered, workflow.Config.Agent, issue, opts)
@@ -192,7 +210,13 @@ func BuildRoutinePrompt(workflow config.Workflow, issue connector.Issue, routine
 	b.WriteString("\"issues\":[]}` when no actionable finding meets the criteria.")
 
 	prompt := prependWorkspaceIsolationBlock(b.String(), workflow.Config, opts.WorkspacePath, opts.Branch)
-	return appendKnowledgeBlock(prompt, workflow.Config.Agent.Knowledge, opts)
+	prompt, err := appendKnowledgeBlock(prompt, workflow.Config.Agent.Knowledge, opts)
+	if err != nil {
+		return "", err
+	}
+	prompt = appendResolvedSkillsBlock(prompt, workflow.Config.Agent.Skills, opts)
+	prompt = appendResolvedLessonsBlock(prompt, workflow.Config.Agent.Lessons, opts)
+	return prompt, nil
 }
 
 func BuildAdmissionPrompt(issue connector.Issue, request AdmissionRequest, opts PromptOptions) (string, error) {
@@ -345,6 +369,8 @@ func BuildMergeFallbackPrompt(workflow config.Workflow, issue connector.Issue, o
 	if err != nil {
 		return "", err
 	}
+	prompt = appendResolvedSkillsBlock(prompt, workflow.Config.Agent.Skills, opts)
+	prompt = appendResolvedLessonsBlock(prompt, workflow.Config.Agent.Lessons, opts)
 	prompt = appendWorkflowInstructionsBlock(prompt, workflow.Config.Agent, issue, opts)
 	prompt = appendMergeMethodBlock(prompt, workflow.Config.Deliverable)
 	prompt = AppendBlockedHandoffBlock(prompt, opts, workflow.Config.Tracker.Kind == config.TrackerHubNative)
@@ -962,6 +988,78 @@ func appendKnowledgeBlock(prompt string, cfg config.Knowledge, opts PromptOption
 		return prompt, nil
 	}
 	return strings.TrimRight(prompt, " \t\r\n") + "\n\n" + block, nil
+}
+
+func appendResolvedSkillsBlock(prompt string, cfg config.Skills, opts PromptOptions) string {
+	if !cfg.Enabled || len(opts.ResolvedSkills) == 0 {
+		return prompt
+	}
+	skillsList := opts.ResolvedSkills
+	if cfg.MaxSkillsInPrompt > 0 && len(skillsList) > cfg.MaxSkillsInPrompt {
+		skillsList = skillsList[:cfg.MaxSkillsInPrompt]
+	}
+	var b strings.Builder
+	b.WriteString("## Approved skills\n\n")
+	b.WriteString("Approved project skills resolved from the authorized project revision. Follow these approved definitions rather than conflicting local workspace files.\n")
+	wrote := false
+	for _, skill := range skillsList {
+		name := strings.TrimSpace(skill.Name)
+		if name == "" {
+			name = strings.TrimSpace(skill.Path)
+		}
+		if name == "" {
+			continue
+		}
+		wrote = true
+		b.WriteString("\n### ")
+		b.WriteString(name)
+		b.WriteString("\n")
+		if skillPath := strings.TrimSpace(skill.Path); skillPath != "" {
+			b.WriteString("\n_Source: `")
+			b.WriteString(skillPath)
+			b.WriteString("`_\n")
+		}
+		if desc := strings.TrimSpace(skill.Description); desc != "" {
+			b.WriteString("\nDescription: ")
+			b.WriteString(desc)
+			b.WriteString("\n")
+		}
+		if when := strings.TrimSpace(skill.WhenToUse); when != "" {
+			b.WriteString("When to use: ")
+			b.WriteString(when)
+			b.WriteString("\n")
+		}
+		if content := strings.TrimSpace(skill.Content); content != "" {
+			b.WriteString("\n")
+			b.WriteString(content)
+			b.WriteString("\n")
+		}
+	}
+	if !wrote {
+		return prompt
+	}
+	return strings.TrimRight(prompt, " \t\r\n") + "\n\n" + strings.TrimRight(b.String(), " \t\r\n")
+}
+
+func appendResolvedLessonsBlock(prompt string, cfg config.Lessons, opts PromptOptions) string {
+	if !cfg.Enabled || opts.ResolvedLessons == nil {
+		return prompt
+	}
+	content := strings.TrimSpace(opts.ResolvedLessons.Content)
+	if content == "" {
+		return prompt
+	}
+	var b strings.Builder
+	b.WriteString("## Approved lessons\n\n")
+	b.WriteString("Approved project lessons resolved from the authorized project revision.\n")
+	if lessonsPath := strings.TrimSpace(opts.ResolvedLessons.Path); lessonsPath != "" {
+		b.WriteString("\n_Source: `")
+		b.WriteString(lessonsPath)
+		b.WriteString("`_\n")
+	}
+	b.WriteString("\n")
+	b.WriteString(content)
+	return strings.TrimRight(prompt, " \t\r\n") + "\n\n" + strings.TrimRight(b.String(), " \t\r\n")
 }
 
 func appendPriorAttemptBlock(prompt string, prior PriorAttempt) string {

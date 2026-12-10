@@ -150,20 +150,31 @@ func TestResolvePinnedRevisionCleanVsConflictingWorkspaces(t *testing.T) {
 	if cleanBlock != conflictingBlock || !strings.Contains(cleanBlock, "Approved team knowledge from pinned revision.") || strings.Contains(cleanBlock, "CONFLICTING") {
 		t.Fatalf("rendered knowledge block mismatch:\nclean=%q\nconflicting=%q", cleanBlock, conflictingBlock)
 	}
+	opts := prompt.PromptOptions{
+		WorkspacePath: conflictingWorkspace,
+	}
+	conflictingInputs.ApplyPromptOptions(&opts)
 	rendered, err := prompt.BuildPrompt(conflictingWorkflow, connector.Issue{
 		ID:         "wi_test",
 		Identifier: "example-org/example-project#1",
 		Title:      "Verify approved inputs",
-	}, prompt.PromptOptions{
-		WorkspacePath:        conflictingWorkspace,
-		UseResolvedKnowledge: true,
-		ResolvedKnowledge:    conflictingInputs.Knowledge,
-	})
+	}, opts)
 	if err != nil {
 		t.Fatalf("BuildPrompt() error = %v", err)
 	}
-	if !strings.Contains(rendered, "Approved team knowledge from pinned revision.") || strings.Contains(rendered, "CONFLICTING") {
-		t.Fatalf("rendered prompt leaked conflicting knowledge: %q", rendered)
+	for _, want := range []string{
+		"Approved team knowledge from pinned revision.",
+		"Follow approved checklist.",
+		"- Always verify pinned inputs.",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered prompt missing %q: %q", want, rendered)
+		}
+	}
+	for _, unwanted := range []string{"CONFLICTING", "Conflicting body.", "Unapproved."} {
+		if strings.Contains(rendered, unwanted) {
+			t.Fatalf("rendered prompt leaked %q: %q", unwanted, rendered)
+		}
 	}
 }
 
@@ -192,19 +203,75 @@ func TestResolveMissingRequiredInputsAndDefaults(t *testing.T) {
 		t.Fatalf("default pricing path should preserve built-in pricing default (nil override), got %+v", resolved.Pricing)
 	}
 
-	unpinnedHashWorkflow := config.Workflow{Config: config.Default(), SourceHash: strings.Repeat("a", 64)}
-	unpinnedHashWorkflow.Config.Tracker.Kind = config.TrackerHubNative
-	unpinnedHashWorkflow.Definition.Revision = unpinnedHashWorkflow.SourceHash
-	unpinnedHashWorkflow.Config.Agent.Knowledge = config.Knowledge{
-		Enabled: true,
-		Sources: []config.KnowledgeSource{{Name: "Readme", Path: "README.md"}},
-	}
-	unpinnedResolved, err := Resolve(ctx, repo, unpinnedHashWorkflow)
+	writeTestFile(t, repo, "README.md", "CONFLICTING LOCAL README\n")
+	writeTestFile(t, repo, ".detent/lessons.md", "CONFLICTING LOCAL LESSONS\n")
+	writeTestFile(t, repo, ".detent/skills/local.md", "---\nname: local-only\ndescription: Local skill\nwhen_to_use: Never\n---\nLOCAL SKILL\n")
+	writeTestFile(t, repo, "custom/skills/local.md", "---\nname: custom-local\ndescription: Custom local skill\nwhen_to_use: Never\n---\nCUSTOM LOCAL SKILL\n")
+	writeTestFile(t, repo, "config/local-pricing.yaml", "models:\n  gpt-5-codex:\n    usd_per_input_token: 9.0\n    usd_per_cached_input_token: 9.0\n    usd_per_output_token: 9.0\n")
+
+	unpinnedDefault := config.Workflow{Config: config.Default(), SourceHash: strings.Repeat("a", 64)}
+	unpinnedDefault.Config.Tracker.Kind = config.TrackerHubNative
+	unpinnedDefault.Definition.Revision = unpinnedDefault.SourceHash
+	unpinnedDefaultResolved, err := Resolve(ctx, repo, unpinnedDefault)
 	if err != nil {
-		t.Fatalf("Resolve(unpinned source hash) error = %v", err)
+		t.Fatalf("Resolve(unpinned defaults) error = %v", err)
 	}
-	if unpinnedResolved.Revision != "" || len(unpinnedResolved.Knowledge) != 1 || unpinnedResolved.Knowledge[0].Content != "hello\n" {
-		t.Fatalf("Resolve(unpinned source hash) = %+v", unpinnedResolved)
+	if len(unpinnedDefaultResolved.Skills.Skills) != 0 || len(unpinnedDefaultResolved.SkillBytes) != 0 {
+		t.Fatalf("Resolve(unpinned defaults) leaked local skills: %+v", unpinnedDefaultResolved)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*config.Workflow)
+	}{
+		{
+			name: "unpinned required knowledge rejects conflicting local bytes",
+			mutate: func(w *config.Workflow) {
+				w.Config.Agent.Knowledge = config.Knowledge{
+					Enabled: true,
+					Sources: []config.KnowledgeSource{{Name: "Readme", Path: "README.md"}},
+				}
+			},
+		},
+		{
+			name: "unpinned required lessons rejects conflicting local bytes",
+			mutate: func(w *config.Workflow) {
+				w.Config.Agent.Lessons = config.Lessons{Enabled: true, Path: ".detent/lessons.md"}
+			},
+		},
+		{
+			name: "unpinned custom skills rejects conflicting local bytes",
+			mutate: func(w *config.Workflow) {
+				w.Config.Agent.Skills = config.Skills{Enabled: true, Path: "custom/skills"}
+			},
+		},
+		{
+			name: "unpinned custom pricing rejects conflicting local bytes",
+			mutate: func(w *config.Workflow) {
+				w.Config.Budget.PricingPath = "config/local-pricing.yaml"
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			w := unpinnedDefault
+			tc.mutate(&w)
+			_, err := Resolve(ctx, repo, w)
+			if err == nil {
+				t.Fatalf("Resolve(%s) = nil, want revision error", tc.name)
+			}
+			var inputErr *Error
+			if !errors.As(err, &inputErr) {
+				t.Fatalf("error type = %T, want *Error (%v)", err, err)
+			}
+			if inputErr.Kind != "revision" {
+				t.Fatalf("Error.Kind = %q, want revision", inputErr.Kind)
+			}
+			failure := inputErr.NativeTerminalFailure()
+			if failure.ErrorClass != "issue_configuration" || failure.Stage != "pre_provider" || !strings.Contains(failure.Error, "approved revision input unavailable") {
+				t.Fatalf("NativeTerminalFailure = %+v, want issue_configuration / pre_provider for revision", failure)
+			}
+		})
 	}
 
 	for _, tc := range []struct {

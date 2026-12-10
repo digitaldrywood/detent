@@ -220,6 +220,9 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 	conflictingSource := filepath.Join(t.TempDir(), "conflicting-source")
 	runApprovedInputGit(t, filepath.Dir(conflictingSource), "clone", originDir, conflictingSource)
 	writeApprovedInputFile(t, conflictingSource, "docs/knowledge.md", "CONFLICTING LOCAL KNOWLEDGE\n")
+	writeApprovedInputFile(t, conflictingSource, ".detent/skills/review.md", "---\nname: review\ndescription: Conflicting skill\nwhen_to_use: Conflicting\n---\nCONFLICTING LOCAL SKILL.\n")
+	writeApprovedInputFile(t, conflictingSource, ".detent/skills/unapproved.md", "---\nname: unapproved\ndescription: Unapproved local skill\nwhen_to_use: Never\n---\nUNAPPROVED LOCAL SKILL.\n")
+	writeApprovedInputFile(t, conflictingSource, ".detent/lessons.md", "- CONFLICTING LOCAL LESSON.\n")
 	writeApprovedInputFile(t, conflictingSource, "config/pricing.yaml", "models:\n  gpt-5-codex:\n    usd_per_input_token: 9.0\n    usd_per_cached_input_token: 9.0\n    usd_per_output_token: 9.0\n")
 
 	parsed, err := config.ParseProjectDefinition(config.ProjectDefinitionSources{
@@ -308,11 +311,15 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 	conflictingPrompt, conflictingCost := runIsolated(t, conflictingSource, conflictingLocal)
 
 	for label, p := range map[string]string{"clean": cleanPrompt, "conflicting": conflictingPrompt} {
-		if !strings.Contains(p, "Approved pinned knowledge.") {
-			t.Fatalf("%s prompt missing approved knowledge: %q", label, p)
+		for _, want := range []string{"Approved pinned knowledge.", "Pinned skill.", "- Approved lesson."} {
+			if !strings.Contains(p, want) {
+				t.Fatalf("%s prompt missing approved input %q: %q", label, want, p)
+			}
 		}
-		if strings.Contains(p, "CONFLICTING LOCAL KNOWLEDGE") {
-			t.Fatalf("%s prompt leaked conflicting knowledge: %q", label, p)
+		for _, unwanted := range []string{"CONFLICTING LOCAL KNOWLEDGE", "CONFLICTING LOCAL SKILL", "UNAPPROVED LOCAL SKILL", "CONFLICTING LOCAL LESSON"} {
+			if strings.Contains(p, unwanted) {
+				t.Fatalf("%s prompt leaked conflicting local input %q: %q", label, unwanted, p)
+			}
 		}
 	}
 	if math.Abs(cleanCost-1.002) > 0.0001 || math.Abs(conflictingCost-cleanCost) > 0.0001 {
@@ -368,5 +375,52 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 	failure := hubExec.completionFailure
 	if failure == nil || failure.ErrorClass != "issue_configuration" || failure.Stage != "pre_provider" || !strings.Contains(failure.Error, "approved pricing input unavailable") {
 		t.Fatalf("Hub-readable PrepareFinish failure = %+v, want issue_configuration / pre_provider", failure)
+	}
+
+	unpinnedWorkflow := missingWorkflow
+	unpinnedWorkflow.Config.Budget.PricingPath = "config/pricing.yaml"
+	unpinnedWorkflow.Definition.Revision = ""
+	unpinnedWorkflow.Config.Policy.SourceRevision = ""
+	unpinnedWorkflow.Config.Policy.Workflow = nil
+
+	unpinnedWS, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
+		Root:       filepath.Join(t.TempDir(), "workspaces"),
+		SourceRoot: conflictingSource,
+		AutoBranch: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unpinnedBackend := &approvedInputTestBackend{}
+	unpinnedHubExec := &readToolTestExecution{}
+	unpinnedRunner, err := NewRunner(Dependencies{
+		ProjectID:    "example-project",
+		Workflow:     unpinnedWorkflow,
+		Workspace:    unpinnedWS,
+		AgentBackend: unpinnedBackend,
+		Pricing:      budget.DefaultPricingTable(),
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unpinnedIssue := issue
+	unpinnedIssue.ID = "wi_unpinned"
+	unpinnedIssue.Identifier = "example-org/example-project#3"
+	_, err = unpinnedRunner.Run(ctx, RunRequest{
+		ProjectID: "example-project",
+		Execution: unpinnedHubExec,
+		Issue:     unpinnedIssue,
+		Mode:      RunModeImplement,
+	})
+	if err == nil {
+		t.Fatal("Runner.Run(unpinned required inputs) = nil, want error")
+	}
+	if unpinnedBackend.calls != 0 {
+		t.Fatalf("unpinnedBackend.calls = %d, want 0", unpinnedBackend.calls)
+	}
+	unpinnedFailure := unpinnedHubExec.completionFailure
+	if unpinnedFailure == nil || unpinnedFailure.ErrorClass != "issue_configuration" || unpinnedFailure.Stage != "pre_provider" || !strings.Contains(unpinnedFailure.Error, "approved revision input unavailable") {
+		t.Fatalf("Hub-readable unpinned PrepareFinish failure = %+v, want issue_configuration / pre_provider for revision", unpinnedFailure)
 	}
 }
