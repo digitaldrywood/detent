@@ -106,5 +106,12 @@ func waitVisibilityNarrowed(deliveredRole, refreshedRole string) bool {
 	if refreshedRole == "" {
 		return deliveredRole != ""
 	}
-	return deliveredRole != "reporter" && refreshedRole == "reporter"
+	if deliveredRole != "reporter" && refreshedRole == "reporter" {
+		return true
+	}
+	return roleGrantsImplicitProjectAccess(deliveredRole) && !roleGrantsImplicitProjectAccess(refreshedRole)
+}
+
+func roleGrantsImplicitProjectAccess(role string) bool {
+	return role == "owner" || role == "admin"
 }

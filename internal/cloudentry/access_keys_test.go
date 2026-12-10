@@ -1262,11 +1262,15 @@ func TestAccessKeyMCPWaitForChangesRevokedDuringWait(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		resolveKey      bool
+		startRole       string
+		explicitGrant   bool
 		downgradeToRole string
 	}{
 		{name: "managed_with_resolve_key", resolveKey: true},
 		{name: "entry_revalidation_without_resolve_key", resolveKey: false},
-		{name: "member_downgraded_to_reporter_without_resolve_key", resolveKey: false, downgradeToRole: "reporter"},
+		{name: "member_downgraded_to_reporter_without_resolve_key", resolveKey: false, startRole: "member", explicitGrant: true, downgradeToRole: "reporter"},
+		{name: "admin_demoted_to_member_without_explicit_grant", resolveKey: false, startRole: "admin", explicitGrant: false, downgradeToRole: "member"},
+		{name: "admin_demoted_to_viewer_without_explicit_grant", resolveKey: false, startRole: "admin", explicitGrant: false, downgradeToRole: "viewer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1332,22 +1336,22 @@ func TestAccessKeyMCPWaitForChangesRevokedDuringWait(t *testing.T) {
 			writerKey := createTestAccessKey(t, owner, "global", nil, "")
 			waitBrowser := owner
 			if tc.downgradeToRole != "" {
-				f.provider.Member("user_bob", "porg_alpha", "member")
+				f.provider.Member("user_bob", "porg_alpha", tc.startRole)
 				otherPrincipal := "hosted_" + apikey.HashToken("user_bob_wait")[:32]
 				alphaDB := f.fixtures["org_alpha"].Database
 				if _, err := alphaDB.ExecContext(t.Context(), `INSERT INTO public.api_tokens(organization_id,id,name,token_hash,token_fingerprint,scope,native_only,created_at,updated_at) SELECT organization_id,$1,$2,$3,'','operator',true,created_at,updated_at FROM public.hosted_members WHERE organization_id='org_alpha' AND user_id='user_alice'`, otherPrincipal, otherPrincipal, apikey.HashToken("user_bob_wait_principal")); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := alphaDB.ExecContext(t.Context(), `INSERT INTO public.hosted_members(organization_id,user_id,email,membership_id,role,active,principal_id,notify_issues,created_at,updated_at) SELECT organization_id,'user_bob','bob@example.test','om_user_bob_porg_alpha','member',true,$1,true,created_at,updated_at FROM public.hosted_members WHERE organization_id='org_alpha' AND user_id='user_alice'`, otherPrincipal); err != nil {
+				if _, err := alphaDB.ExecContext(t.Context(), `INSERT INTO public.hosted_members(organization_id,user_id,email,membership_id,role,active,principal_id,notify_issues,created_at,updated_at) SELECT organization_id,'user_bob','bob@example.test','om_user_bob_porg_alpha',$2,true,$1,true,created_at,updated_at FROM public.hosted_members WHERE organization_id='org_alpha' AND user_id='user_alice'`, otherPrincipal, tc.startRole); err != nil {
 					t.Fatal(err)
 				}
-				for _, statement := range []string{
-					`INSERT INTO public.hosted_project_grants(organization_id,user_id,project_id,can_write,manage_runner,explicit) SELECT organization_id,'user_bob',id,true,false,true FROM public.projects WHERE organization_id='org_alpha' AND deleted_at IS NULL`,
-					`INSERT INTO public.token_grants(organization_id,token_id,project_id) SELECT p.organization_id,m.principal_id,p.id FROM public.projects p JOIN public.hosted_members m ON m.organization_id=p.organization_id AND m.user_id='user_bob' WHERE p.organization_id='org_alpha' AND p.deleted_at IS NULL ON CONFLICT DO NOTHING`,
-				} {
-					if _, err := alphaDB.ExecContext(t.Context(), statement); err != nil {
+				if tc.explicitGrant {
+					if _, err := alphaDB.ExecContext(t.Context(), `INSERT INTO public.hosted_project_grants(organization_id,user_id,project_id,can_write,manage_runner,explicit) SELECT organization_id,'user_bob',id,true,false,true FROM public.projects WHERE organization_id='org_alpha' AND deleted_at IS NULL`); err != nil {
 						t.Fatal(err)
 					}
+				}
+				if _, err := alphaDB.ExecContext(t.Context(), `INSERT INTO public.token_grants(organization_id,token_id,project_id) SELECT p.organization_id,m.principal_id,p.id FROM public.projects p JOIN public.hosted_members m ON m.organization_id=p.organization_id AND m.user_id='user_bob' WHERE p.organization_id='org_alpha' AND p.deleted_at IS NULL ON CONFLICT DO NOTHING`); err != nil {
+					t.Fatal(err)
 				}
 				member := newBrowser(t, f.service.Handler())
 				member.Login("/organizations", "user_bob:")
