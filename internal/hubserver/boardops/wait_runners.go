@@ -407,7 +407,6 @@ func (s *Service) recheckRunnerWaitTimeout(
 	if !ok {
 		return operatortool.RunnerWaitForChangesResult{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	now := s.deps.Clock().UTC()
 	authority := s.deps.AccessAuthority(scope, false)
 	subject := viewstore.BoardDeliverySubject{
 		CredentialID:   authority.CredentialID,
@@ -426,7 +425,7 @@ func (s *Service) recheckRunnerWaitTimeout(
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		state, err := reader.RunnerChangeDeliveryState(ctx, []viewstore.BoardDeliverySubject{subject}, now)
+		state, err := reader.RunnerChangeDeliveryState(ctx, []viewstore.BoardDeliverySubject{subject}, s.deps.Clock().UTC())
 		if err != nil {
 			return err
 		}
@@ -440,6 +439,7 @@ func (s *Service) recheckRunnerWaitTimeout(
 		grantVersion = runnerAccessVersion(effective)
 		headSeq = state.Head.Sequence
 		if expectedGrant != "" && expectedGrant != grantVersion {
+			now := s.deps.Clock().UTC()
 			records, err := reader.RunnerWaitRecords(ctx, canonicalIDs, now)
 			if err != nil {
 				return err
@@ -519,7 +519,6 @@ func (s *Service) checkRunnerWaitForChanges(
 	if !ok {
 		return runnerWaitCheckOutput{}, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	now := s.deps.Clock().UTC()
 	authority := s.deps.AccessAuthority(scope, false)
 	subject := viewstore.BoardDeliverySubject{
 		CredentialID:   authority.CredentialID,
@@ -547,7 +546,7 @@ func (s *Service) checkRunnerWaitForChanges(
 		if !ok {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
-		state, err := reader.RunnerChangeDeliveryState(ctx, []viewstore.BoardDeliverySubject{subject}, now)
+		state, err := reader.RunnerChangeDeliveryState(ctx, []viewstore.BoardDeliverySubject{subject}, s.deps.Clock().UTC())
 		if err != nil {
 			return err
 		}
@@ -561,6 +560,7 @@ func (s *Service) checkRunnerWaitForChanges(
 		}
 		head = state.Head
 		grantVersion = runnerAccessVersion(out.scope)
+		now := s.deps.Clock().UTC()
 
 		records, err := reader.RunnerWaitRecords(ctx, canonicalIDs, now)
 		if err != nil {

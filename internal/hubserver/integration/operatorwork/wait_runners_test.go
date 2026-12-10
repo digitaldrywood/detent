@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +27,11 @@ import (
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+type waitMCPOutcome struct {
+	reply hubfixture.MCPReply
+	err   error
+}
 
 func decodeRunnerWaitMCPResult(t *testing.T, reply hubfixture.MCPReply) operatortool.RunnerWaitForChangesResult {
 	t.Helper()
@@ -239,8 +245,9 @@ func seedRunnerActiveLease(t *testing.T, h *hubfixture.Hosted, runner seededWait
 }
 
 type testRunnerClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu     sync.Mutex
+	now    time.Time
+	onRead func(returned time.Time)
 }
 
 func newTestRunnerClock() *testRunnerClock {
@@ -249,8 +256,19 @@ func newTestRunnerClock() *testRunnerClock {
 
 func (c *testRunnerClock) Now() time.Time {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
+	ret := c.now
+	hook := c.onRead
+	c.mu.Unlock()
+	if hook != nil {
+		hook(ret)
+	}
+	return ret
+}
+
+func (c *testRunnerClock) SetOnRead(fn func(returned time.Time)) {
+	c.mu.Lock()
+	c.onRead = fn
+	c.mu.Unlock()
 }
 
 func (c *testRunnerClock) Advance(d time.Duration) {
@@ -324,19 +342,14 @@ func TestWaitForRunnerChangesIdleHeartbeatAndLeaseRenewal(t *testing.T) {
 	}
 
 	waitSec := 25
-	resCh := make(chan operatortool.RunnerWaitForChangesResult, 1)
-	errCh := make(chan error, 1)
+	waitCh := make(chan waitMCPOutcome, 1)
 	go func() {
 		reply, callErr := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
 			RunnerIDs:      []string{r1.runnerID, r2.runnerID},
 			Cursor:         bootstrap.Cursor,
 			TimeoutSeconds: &waitSec,
 		})
-		if callErr != nil {
-			errCh <- callErr
-			return
-		}
-		resCh <- decodeRunnerWaitMCPResult(t, reply)
+		waitCh <- waitMCPOutcome{reply: reply, err: callErr}
 	}()
 
 	testenv.WaitUntil(t, t.Context(), func() error {
@@ -402,10 +415,8 @@ func TestWaitForRunnerChangesIdleHeartbeatAndLeaseRenewal(t *testing.T) {
 	}
 
 	select {
-	case got := <-resCh:
-		t.Fatalf("waiter returned early on idle heartbeat traffic: %+v", got)
-	case callErr := <-errCh:
-		t.Fatalf("waiter errored early: %v", callErr)
+	case outcome := <-waitCh:
+		t.Fatalf("waiter returned early on idle heartbeat traffic: reply=%+v err=%v", outcome.reply, outcome.err)
 	default:
 	}
 
@@ -414,13 +425,65 @@ func TestWaitForRunnerChangesIdleHeartbeatAndLeaseRenewal(t *testing.T) {
 	mu.Unlock()
 	timerCh <- h.Now().UTC()
 
-	select {
-	case callErr := <-errCh:
-		t.Fatalf("waiter error = %v", callErr)
-	case got := <-resCh:
-		if !got.TimedOut || len(got.Changes) != 0 || got.Sequence != bootstrap.Sequence || got.Cursor == "" {
-			t.Fatalf("idle timeout result = %+v, want timed_out=true changes=[] sequence=%d", got, bootstrap.Sequence)
+	outcome := <-waitCh
+	if outcome.err != nil {
+		t.Fatalf("waiter error = %v", outcome.err)
+	}
+	got := decodeRunnerWaitMCPResult(t, outcome.reply)
+	if !got.TimedOut || len(got.Changes) != 0 || got.Sequence != bootstrap.Sequence || got.Cursor == "" {
+		t.Fatalf("idle timeout result = %+v, want timed_out=true changes=[] sequence=%d", got, bootstrap.Sequence)
+	}
+
+	var inHook atomic.Bool
+	var hookCount atomic.Int32
+	var hookErrMu sync.Mutex
+	var hookErr error
+	clk.SetOnRead(func(returned time.Time) {
+		if !inHook.CompareAndSwap(false, true) {
+			return
 		}
+		defer inHook.Store(false)
+		hookCount.Add(1)
+		clk.Advance(time.Second)
+		ts := clk.Now()
+		if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			id, err := w.RunnerIdentity(t.Context(), r1.runnerID)
+			if err != nil {
+				return err
+			}
+			id.LastHeartbeatAt = ts
+			return w.UpdateRunnerIdentity(t.Context(), id)
+		}); err != nil {
+			hookErrMu.Lock()
+			if hookErr == nil {
+				hookErr = err
+			}
+			hookErrMu.Unlock()
+		}
+	})
+	defer clk.SetOnRead(nil)
+
+	raceReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID, r2.runnerID},
+		Cursor:         got.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	clk.SetOnRead(nil)
+	if err != nil {
+		t.Fatalf("replay during concurrent heartbeat error = %v", err)
+	}
+	hookErrMu.Lock()
+	hErr := hookErr
+	hookErrMu.Unlock()
+	if hErr != nil {
+		t.Fatalf("concurrent heartbeat commit error = %v", hErr)
+	}
+	if hookCount.Load() == 0 {
+		t.Fatal("expected concurrent heartbeat hook to run during replay")
+	}
+	raceResult := decodeRunnerWaitMCPResult(t, raceReply)
+	if raceResult.ResyncRequired || len(raceResult.Changes) != 0 || raceResult.Sequence != bootstrap.Sequence {
+		t.Fatalf("replay with heartbeat committed before snapshot acquisition = %+v, want idle with no changes and sequence=%d", raceResult, bootstrap.Sequence)
 	}
 }
 
@@ -443,18 +506,14 @@ func TestWaitForRunnerChangesDrainAndReleaseTransition(t *testing.T) {
 	bootstrap := decodeRunnerWaitMCPResult(t, bootstrapReply)
 
 	waitSec := 25
-	drainCh := make(chan operatortool.RunnerWaitForChangesResult, 1)
+	drainCh := make(chan waitMCPOutcome, 1)
 	go func() {
 		reply, callErr := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
 			RunnerIDs:      []string{r1.runnerID},
 			Cursor:         bootstrap.Cursor,
 			TimeoutSeconds: &waitSec,
 		})
-		if callErr != nil {
-			t.Errorf("drain wait error = %v", callErr)
-			return
-		}
-		drainCh <- decodeRunnerWaitMCPResult(t, reply)
+		drainCh <- waitMCPOutcome{reply: reply, err: callErr}
 	}()
 
 	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
@@ -468,7 +527,11 @@ func TestWaitForRunnerChangesDrainAndReleaseTransition(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	afterDrainState := <-drainCh
+	drainOutcome := <-drainCh
+	if drainOutcome.err != nil {
+		t.Fatalf("drain wait error = %v", drainOutcome.err)
+	}
+	afterDrainState := decodeRunnerWaitMCPResult(t, drainOutcome.reply)
 	if len(afterDrainState.Changes) != 1 || afterDrainState.Changes[0].RoutingState != "draining" || afterDrainState.Changes[0].OccupiedSlots != 1 {
 		t.Fatalf("afterDrainState = %+v, want 1 change with routing_state=draining occupied_slots=1", afterDrainState)
 	}
@@ -624,18 +687,14 @@ func TestWaitForRunnerChangesOfflineAndReconnect(t *testing.T) {
 	}
 
 	waitSec := 25
-	reconnectCh := make(chan operatortool.RunnerWaitForChangesResult, 1)
+	reconnectCh := make(chan waitMCPOutcome, 1)
 	go func() {
 		reply, callErr := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
 			RunnerIDs:      []string{r1.runnerID},
 			Cursor:         offline.Cursor,
 			TimeoutSeconds: &waitSec,
 		})
-		if callErr != nil {
-			t.Errorf("reconnect wait error = %v", callErr)
-			return
-		}
-		reconnectCh <- decodeRunnerWaitMCPResult(t, reply)
+		reconnectCh <- waitMCPOutcome{reply: reply, err: callErr}
 	}()
 
 	clk.Advance(10 * time.Second)
@@ -650,7 +709,11 @@ func TestWaitForRunnerChangesOfflineAndReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reconnected := <-reconnectCh
+	reconnectOutcome := <-reconnectCh
+	if reconnectOutcome.err != nil {
+		t.Fatalf("reconnect wait error = %v", reconnectOutcome.err)
+	}
+	reconnected := decodeRunnerWaitMCPResult(t, reconnectOutcome.reply)
 	if len(reconnected.Changes) != 1 || reconnected.Changes[0].ConnectionStatus != "online" || !slices.Contains(reconnected.Changes[0].ChangedFields, "connection_status") {
 		t.Fatalf("reconnected = %+v, want connection_status=online", reconnected)
 	}
