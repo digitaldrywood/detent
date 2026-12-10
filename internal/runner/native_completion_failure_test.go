@@ -315,13 +315,34 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 		return backend.firstPrompt, res.TokenUSD
 	}
 
-	conflictingLocal := config.Workflow{Config: config.Default()}
-	conflictingLocal.Config.Agent.Lessons.Path = "/host/conflict-lessons.md"
-	conflictingLocal.Config.Agent.Knowledge.Sources = []config.KnowledgeSource{{Name: "Conflict", Path: "/host/conflict.md"}}
-	conflictingLocal.Config.Agent.Skills.Path = "conflict/skills"
-	conflictingLocal.Config.Budget.PricingPath = "/host/conflict-pricing.yaml"
-
-	cleanPrompt, cleanCost := runIsolated(t, cleanSource, config.Workflow{Config: config.Default()})
+	writeApprovedInputFile(t, conflictingSource, "detent.local.yaml", `schema: 1
+agent:
+  lessons:
+    path: conflict/lessons.md
+  knowledge:
+    sources:
+      - name: Conflict
+        path: conflict/knowledge.md
+  skills:
+    path: conflict/skills
+  budget:
+    pricing_path: conflict/agent-pricing.yaml
+budget:
+  pricing_path: conflict/pricing.yaml
+`)
+	loadLocal := func(source string) config.Workflow {
+		t.Helper()
+		workflow, err := config.LoadProjectDefinition(filepath.Join(source, "WORKFLOW.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return workflow
+	}
+	cleanLocal, conflictingLocal := loadLocal(cleanSource), loadLocal(conflictingSource)
+	if conflictingLocal.Config.Budget.PricingPath != "conflict/pricing.yaml" {
+		t.Fatalf("local pricing path = %q, want the conflicting overlay", conflictingLocal.Config.Budget.PricingPath)
+	}
+	cleanPrompt, cleanCost := runIsolated(t, cleanSource, cleanLocal)
 	conflictingPrompt, conflictingCost := runIsolated(t, conflictingSource, conflictingLocal)
 
 	for label, p := range map[string]string{"clean": cleanPrompt, "conflicting": conflictingPrompt} {

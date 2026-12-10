@@ -207,7 +207,7 @@ func (b nativeBehavior) apply(local Config) Config {
 
 func resolveNativePolicy(workflow Workflow) (policy.Descriptor, error) {
 	if workflow.DefinitionSources != nil {
-		sources, err := nativeAuthoredSources(*workflow.DefinitionSources, workflow.Authored.Version)
+		sources, err := nativeAuthoredSources(*workflow.DefinitionSources, workflow.Authored.Version, false)
 		if err != nil {
 			return policy.Descriptor{}, err
 		}
@@ -307,11 +307,11 @@ func validateLocalPolicySnapshot(workflow Workflow, descriptor policy.Descriptor
 	if workflow.DefinitionSources == nil || descriptor.Authored == nil || len(descriptor.Authored.Files) == 0 {
 		return nil
 	}
-	local, err := nativeAuthoredSources(*workflow.DefinitionSources, NativePolicyCanonicalizationVersion)
+	local, err := nativeAuthoredSources(*workflow.DefinitionSources, NativePolicyCanonicalizationVersion, true)
 	if err != nil {
 		return err
 	}
-	approved, err := nativeAuthoredSources(sourcesFromAuthoredFiles(descriptor.Authored.Files), NativePolicyCanonicalizationVersion)
+	approved, err := nativeAuthoredSources(sourcesFromAuthoredFiles(descriptor.Authored.Files), NativePolicyCanonicalizationVersion, true)
 	if err != nil {
 		return err
 	}

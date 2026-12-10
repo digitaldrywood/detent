@@ -19,7 +19,7 @@ const (
 	NativePolicyCanonicalizationVersion = 3
 )
 
-func nativeAuthoredSources(sources ProjectDefinitionSources, version int) (ProjectDefinitionSources, error) {
+func nativeAuthoredSources(sources ProjectDefinitionSources, version int, compareLocal bool) (ProjectDefinitionSources, error) {
 	for _, input := range []struct {
 		raw      *[]byte
 		markdown bool
@@ -66,10 +66,7 @@ func nativeAuthoredSources(sources ProjectDefinitionSources, version int) (Proje
 			for _, path := range []string{"deliverable.output_root", "deliverable.review_url", "agent.max_concurrent_agents", "agent.max_concurrent_agents_by_state", "agent.rate_window_pacing", "agent.shutdown"} {
 				removeAuthoredPath(root, strings.Split(path, "."))
 			}
-			for _, path := range []string{"agent.lessons.path", "agent.skills.path", "agent.budget.pricing_path", "budget.pricing_path"} {
-				sanitizeAuthoredRepoPath(root, strings.Split(path, "."))
-			}
-			sanitizeAuthoredKnowledgeSources(root)
+			normalizeAuthoredInputIdentities(root, compareLocal && input.present != nil)
 			empty = emptyAuthoredOverlay(root)
 			sortAuthoredMappings(&node)
 			raw, err = yaml.Marshal(&node)
@@ -226,6 +223,22 @@ func removeAuthoredPath(node *yaml.Node, path []string) {
 	}
 }
 
+func normalizeAuthoredInputIdentities(root *yaml.Node, exclude bool) {
+	for _, field := range []string{"agent.lessons.path", "agent.skills.path", "agent.budget.pricing_path", "budget.pricing_path"} {
+		path := strings.Split(field, ".")
+		if exclude {
+			removeAuthoredPath(root, path)
+		} else {
+			sanitizeAuthoredRepoPath(root, path)
+		}
+	}
+	if exclude {
+		removeAuthoredPath(root, []string{"agent", "knowledge", "sources"})
+	} else {
+		sanitizeAuthoredKnowledgeSources(root)
+	}
+}
+
 func sanitizeAuthoredRepoPath(root *yaml.Node, path []string) {
 	if root == nil || len(path) == 0 {
 		return
@@ -279,6 +292,8 @@ func sanitizeAuthoredKnowledgeSources(root *yaml.Node) {
 		}
 		pathNode.Value = cleaned
 		pathNode.Tag = "!!str"
+		retainAuthoredKeys(item, "name", "path")
+		clearAuthoredComments(item)
 		filtered = append(filtered, item)
 	}
 	if len(filtered) == 0 {

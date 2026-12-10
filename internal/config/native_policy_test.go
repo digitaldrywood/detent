@@ -181,6 +181,7 @@ func TestNativePolicyBindsApprovedInputsAndExcludesHostPaths(t *testing.T) {
 		"    sources:",
 		"      - name: Team Guide",
 		"        path: ./docs/knowledge.md",
+		"        api_key: knowledge-credential-sentinel",
 		"      - name: Host Absolute",
 		"        path: /host/only/secret.md",
 		"      - name: Home Relative",
@@ -220,7 +221,7 @@ func TestNativePolicyBindsApprovedInputsAndExcludesHostPaths(t *testing.T) {
 			t.Fatalf("published descriptor missing approved input %q: %s", want, published)
 		}
 	}
-	for _, forbidden := range []string{"/host/only/secret.md", "~/private/notes.md", "../outside/repo.md", "secret-token-value"} {
+	for _, forbidden := range []string{"/host/only/secret.md", "~/private/notes.md", "../outside/repo.md", "secret-token-value", "knowledge-credential-sentinel"} {
 		if strings.Contains(published, forbidden) {
 			t.Fatalf("published descriptor leaked forbidden host value %q: %s", forbidden, published)
 		}
@@ -240,13 +241,27 @@ func TestNativePolicyBindsApprovedInputsAndExcludesHostPaths(t *testing.T) {
 		t.Fatalf("NewExecutionConfiguration() error = %v", err)
 	}
 
-	conflicting := Workflow{Config: Default()}
-	conflicting.Config.Agent.Lessons.Path = "/conflict/lessons.md"
-	conflicting.Config.Agent.Knowledge.Sources = []KnowledgeSource{{Name: "Conflict", Path: "/conflict/knowledge.md"}}
-	conflicting.Config.Agent.Knowledge.Configured = true
-	conflicting.Config.Agent.Skills.Path = "conflict/skills"
-	conflicting.Config.Budget.PricingPath = "/conflict/pricing.yaml"
-	conflicting.Config.Agent.Budget.PricingPath = "/conflict/agent-pricing.yaml"
+	localSources := *parsed.DefinitionSources
+	localSources.HasLocalConfig = true
+	localSources.LocalConfig = []byte(`schema: 1
+agent:
+  lessons:
+    path: conflict/lessons.md
+  knowledge:
+    sources:
+      - name: Conflict
+        path: conflict/knowledge.md
+  skills:
+    path: conflict/skills
+  budget:
+    pricing_path: conflict/agent-pricing.yaml
+budget:
+  pricing_path: conflict/pricing.yaml
+`)
+	conflicting, err := ParseProjectDefinition(localSources)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	for _, tc := range []struct {
 		name  string
@@ -283,6 +298,15 @@ func TestNativePolicyBindsApprovedInputsAndExcludesHostPaths(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	localSources.LocalConfig = append(localSources.LocalConfig, []byte("gate:\n  run: make unapproved\n")...)
+	unapproved, err := ParseProjectDefinition(localSources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyExecutionConfiguration(unapproved, descriptor, execution); err == nil || !strings.Contains(err.Error(), "policy_mismatch") {
+		t.Fatalf("ApplyExecutionConfiguration(unapproved gate) error = %v, want policy_mismatch", err)
 	}
 
 	hostPricingCfg := Default()
