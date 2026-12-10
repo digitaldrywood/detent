@@ -796,14 +796,14 @@ func TestNativeRuntimePhaseMapping(t *testing.T) {
 
 type postImplActivityExecution struct {
 	attachmentValidatorExecution
-	observations       []tracker.NativeRuntimeObservation
-	preparedOutcome    string
-	sourceValidations  int
-	auditRecorded      bool
-	reviewRecorded     bool
-	validatorRecorded  bool
-	onPrepareFinish    func()
-	headSHA            string
+	observations      []tracker.NativeRuntimeObservation
+	preparedOutcome   string
+	sourceValidations int
+	auditRecorded     bool
+	reviewRecorded    bool
+	validatorRecorded bool
+	onPrepareFinish   func()
+	headSHA           string
 }
 
 func (e *postImplActivityExecution) ObserveRuntime(_ context.Context, observation tracker.NativeRuntimeObservation) error {
@@ -868,8 +868,8 @@ func (e *postImplActivityExecution) RecordValidator(_ context.Context, _ gate.Va
 }
 
 type postImplActivityBackend struct {
-	turns      int
-	onTurn     func(turn int, emit func(AgentUpdate) error) error
+	turns  int
+	onTurn func(turn int, emit func(AgentUpdate) error) error
 }
 
 func (b *postImplActivityBackend) RunTurn(_ context.Context, _ AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
