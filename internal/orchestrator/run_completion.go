@@ -341,9 +341,9 @@ func (o *Orchestrator) handleRunResult(ctx context.Context, state *State, event 
 		return
 	}
 	if event.Err == nil || event.Result.TurnStarted || running.TurnCount > 0 {
-		o.recoverBackendCapacity(state, running, event.CompletedAt)
+		o.recoverBackendCapacity(ctx, state, running, event.CompletedAt)
 	} else {
-		o.deferBackendCapacityProbe(state, running, event.CompletedAt, event.Err)
+		o.deferBackendCapacityProbe(ctx, state, running, event.CompletedAt, event.Err)
 	}
 
 	if running.Mode != runpkg.RunModeTriage && workspaceIssueTerminal(running.Issue, o.cfg.TerminalStates) {

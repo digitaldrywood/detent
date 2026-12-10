@@ -29,9 +29,9 @@ func (o *Orchestrator) finishObservedLaneRun(ctx context.Context, state *State, 
 	}
 	running.Tokens = tokens
 	if event.Err == nil || event.Result.TurnStarted || running.TurnCount > 0 {
-		o.recoverBackendCapacity(state, running, event.CompletedAt)
+		o.recoverBackendCapacity(ctx, state, running, event.CompletedAt)
 	} else {
-		o.deferBackendCapacityProbe(state, running, event.CompletedAt, event.Err)
+		o.deferBackendCapacityProbe(ctx, state, running, event.CompletedAt, event.Err)
 	}
 	releaseDispatchRecoveryAdmission(state, event.IssueID)
 	if diffStatsPresent(event.Result.DiffStats) {

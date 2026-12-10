@@ -106,7 +106,7 @@ func TestOrchestratorRecoversOutageAndClaimedProbeAcrossRestart(t *testing.T) {
 		backendcapacity.Details{Type: backendcapacity.ErrorTypeProviderOutage, Kind: "http_503", Reason: "upstream 503"},
 		errors.New("unexpected status 503"),
 	))
-	recorded := first.registerBackendOutage(&firstState, capacityErr, current, false)
+	recorded := first.registerBackendOutage(t.Context(), &firstState, capacityErr, current, false)
 	if recorded.NextProbeAt.IsZero() {
 		t.Fatal("registerBackendOutage did not schedule next probe")
 	}
@@ -131,7 +131,7 @@ func TestOrchestratorRecoversOutageAndClaimedProbeAcrossRestart(t *testing.T) {
 		t.Fatalf("ProbeDecision = (%t, %s, %q, %q), want eligible next_probe_due", eligible, dueAt, reason, explanation)
 	}
 
-	if !first.markBackendCapacityProbe(&firstState, scope.Key(), "issue-probe-1", current) {
+	if !first.markBackendCapacityProbe(t.Context(), &firstState, scope.Key(), "issue-probe-1", current) {
 		t.Fatal("first runner failed to claim due probe")
 	}
 

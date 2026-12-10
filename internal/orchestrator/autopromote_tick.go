@@ -2206,7 +2206,7 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 	running.progress = progress
 	o.validatorRuns[identity.Key] = running
 	if capacityProbeKey != "" {
-		o.markBackendCapacityProbe(state, capacityProbeKey, "validator:"+identity.IssueID, now)
+		o.markBackendCapacityProbe(ctx, state, capacityProbeKey, "validator:"+identity.IssueID, now)
 	}
 	o.validatorWG.Add(1)
 	o.validatorMu.Unlock()

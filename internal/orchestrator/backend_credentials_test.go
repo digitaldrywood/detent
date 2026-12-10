@@ -95,8 +95,8 @@ func TestCredentialTriggeredProbeFailureReentersNormalBackoff(t *testing.T) {
 	if !orch.scheduleBackendCredentialProbe(&state, scope, now) {
 		t.Fatal("credential change did not schedule a probe")
 	}
-	orch.markBackendCapacityProbe(&state, scope.Key(), "issue-probe", now)
-	orch.deferBackendCapacityProbe(&state, Running{CapacityScope: scope, CapacityProbe: true}, now.Add(time.Minute), errors.New("workspace setup failed"))
+	orch.markBackendCapacityProbe(t.Context(), &state, scope.Key(), "issue-probe", now)
+	orch.deferBackendCapacityProbe(t.Context(), &state, Running{CapacityScope: scope, CapacityProbe: true}, now.Add(time.Minute), errors.New("workspace setup failed"))
 
 	outage := state.BackendOutages[scope.Key()]
 	wantNextProbe := now.Add(time.Minute).Add(backendCapacityProbeDelayForAttempt(1))

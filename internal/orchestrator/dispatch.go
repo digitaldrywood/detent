@@ -976,7 +976,7 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 	cancel := func() {
 		cancelCause(nil)
 	}
-	o.markBackendCapacityProbe(state, capacityProbeKey, issue.ID, now)
+	o.markBackendCapacityProbe(ctx, state, capacityProbeKey, issue.ID, now)
 	dispatchWorkpadHash, dispatchComments, dispatchWorkpadRead := o.artifactGateDispatchWorkpadSnapshot(runCtx, issue)
 	dispatchProgress := implementProgressArtifactSnapshotFromIssue(issue, false)
 	dispatchArtifactStatus := ""

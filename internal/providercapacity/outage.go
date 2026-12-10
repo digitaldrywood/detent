@@ -144,7 +144,7 @@ func (o Outage) EvaluateProbe(now time.Time) Outage {
 		if !o.ProbeExpiresAt.IsZero() {
 			evaluated.ProbeExplanation = fmt.Sprintf("Probe already claimed for %s until %s", strings.TrimSpace(o.ProbeIssueID), o.ProbeExpiresAt.UTC().Format(time.RFC3339))
 		} else {
-			evaluated.ProbeExplanation = fmt.Sprintf("Probe already claimed for %s", strings.TrimSpace(o.ProbeIssueID))
+			evaluated.ProbeExplanation = "Probe already claimed for " + strings.TrimSpace(o.ProbeIssueID)
 		}
 	case o.ProbeClaimExpired(now):
 		evaluated.ProbeEligible = true

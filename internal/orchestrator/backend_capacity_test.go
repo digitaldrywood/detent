@@ -73,12 +73,12 @@ func TestCodexProviderOutagePausesAndRecoversWithoutParking(t *testing.T) {
 				if paused || key == "" {
 					t.Fatal("due capacity probe did not become eligible")
 				}
-				orch.markBackendCapacityProbe(&state, key, request.Issue.ID, probeAt)
+				orch.markBackendCapacityProbe(t.Context(), &state, key, request.Issue.ID, probeAt)
 				if _, _, paused := orch.backendCapacityDispatch(&state, request, probeAt); !paused {
 					t.Fatal("concurrent probe was allowed")
 				}
 				capacityErr, _ := backendcapacity.As(backendcapacity.NewError(scope, details, providerErr))
-				outage = orch.registerBackendOutage(&state, capacityErr, probeAt, true)
+				outage = orch.registerBackendOutage(t.Context(), &state, capacityErr, probeAt, true)
 				if want := probeAt.Add(backendCapacityProbeDelayForAttempt(probe)); !outage.NextProbeAt.Equal(want) {
 					t.Fatalf("probe %d next time = %s, want %s", probe, outage.NextProbeAt, want)
 				}
@@ -88,7 +88,7 @@ func TestCodexProviderOutagePausesAndRecoversWithoutParking(t *testing.T) {
 				t.Fatal("quota status cleared an HTTP endpoint outage")
 			}
 			recoveredAt := outage.NextProbeAt
-			orch.recoverBackendCapacity(&state, Running{CapacityScope: scope, CapacityProbe: true}, recoveredAt)
+			orch.recoverBackendCapacity(t.Context(), &state, Running{CapacityScope: scope, CapacityProbe: true}, recoveredAt)
 			if len(state.BackendOutages) != 0 || len(state.Blocked) != 0 {
 				t.Fatal("successful probe left the provider or cards parked")
 			}
@@ -296,7 +296,7 @@ func TestBackendCapacityPollsStatusWithoutWorkClaims(t *testing.T) {
 			}}
 			orch := &Orchestrator{cfg: normalizeConfig(Config{BillingMode: "metered"}), capacityController: controller, capacityReader: controller, validatorCapacity: controller}
 			state := newState(normalizeConfig(Config{BillingMode: "metered"}))
-			outage := orch.registerBackendOutage(&state, &backendcapacity.Error{Scope: scope, Details: backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, Kind: "usageLimitExceeded", ResetAt: &resetAt}}, now, false)
+			outage := orch.registerBackendOutage(t.Context(), &state, &backendcapacity.Error{Scope: scope, Details: backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, Kind: "usageLimitExceeded", ResetAt: &resetAt}}, now, false)
 			state.BackendOutages[other.Key()] = BackendOutage{Scope: other, NextProbeAt: resetAt.Add(24 * time.Hour)}
 			trackerHold := BackendOutage{Scope: githubRESTCapacityScope, Kind: githubRESTCapacityKind, NextProbeAt: now, ResumeAt: resetAt}
 			state.BackendOutages[githubRESTCapacityScope.Key()] = trackerHold
@@ -378,7 +378,7 @@ func TestBackendCapacityPollsStatusWithoutWorkClaims(t *testing.T) {
 						t.Fatalf("unsupported reader lost due canary: key=%s paused=%v", key, paused)
 					}
 				}
-				orch.markBackendCapacityProbe(&state, scope.Key(), request.Issue.ID, probeAt)
+				orch.markBackendCapacityProbe(t.Context(), &state, scope.Key(), request.Issue.ID, probeAt)
 				if _, _, paused := orch.validatorCapacityDispatch(&state, request.Issue, probeAt); !paused {
 					t.Fatal("concurrent canary allowed")
 				}
@@ -387,12 +387,12 @@ func TestBackendCapacityPollsStatusWithoutWorkClaims(t *testing.T) {
 					t.Fatal("status polling interfered with active canary")
 				}
 				freshReset := probeAt.Add(time.Hour)
-				failed := orch.registerBackendOutage(&state, &backendcapacity.Error{Scope: scope, Details: backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, Kind: "usageLimitExceeded", ResetAt: &freshReset}}, probeAt, true)
+				failed := orch.registerBackendOutage(t.Context(), &state, &backendcapacity.Error{Scope: scope, Details: backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, Kind: "usageLimitExceeded", ResetAt: &freshReset}}, probeAt, true)
 				if _, _, paused := orch.backendCapacityDispatch(&state, request, freshReset); !paused || !failed.NextProbeAt.Equal(failed.ResumeAt) {
 					t.Fatalf("fresh exhaustion lost pause: %#v", failed)
 				}
-				orch.markBackendCapacityProbe(&state, scope.Key(), request.Issue.ID, failed.NextProbeAt)
-				orch.recoverBackendCapacity(&state, Running{CapacityScope: scope, CapacityProbe: true}, failed.NextProbeAt)
+				orch.markBackendCapacityProbe(t.Context(), &state, scope.Key(), request.Issue.ID, failed.NextProbeAt)
+				orch.recoverBackendCapacity(t.Context(), &state, Running{CapacityScope: scope, CapacityProbe: true}, failed.NextProbeAt)
 				if _, ok := state.BackendOutages[scope.Key()]; ok {
 					t.Fatal("successful unsupported-reader canary did not recover")
 				}
@@ -602,7 +602,7 @@ func TestRegisterBackendOutageRejectsTransientOverload(t *testing.T) {
 	}
 	state := newState(normalizeConfig(Config{}))
 	orch := &Orchestrator{}
-	if outage := orch.registerBackendOutage(&state, overloadErr, time.Now(), false); outage != (BackendOutage{}) || len(state.BackendOutages) != 0 {
+	if outage := orch.registerBackendOutage(t.Context(), &state, overloadErr, time.Now(), false); outage != (BackendOutage{}) || len(state.BackendOutages) != 0 {
 		t.Fatalf("registerBackendOutage() = %#v, outages %#v, want no outage", outage, state.BackendOutages)
 	}
 }
@@ -1047,7 +1047,7 @@ func TestBackendCapacityFailureRefreshesProviderWindow(t *testing.T) {
 		t.Fatal("capacity error did not unwrap")
 	}
 
-	outage := orch.registerBackendOutage(&state, capacityErr, now, false)
+	outage := orch.registerBackendOutage(t.Context(), &state, capacityErr, now, false)
 
 	if !outage.ResetAt.Equal(freshResetAt) || !outage.ResumeAt.Equal(freshResetAt.Add(backendCapacityResetJitter)) {
 		t.Fatalf("fresh provider window = reset %s resume %s", outage.ResetAt, outage.ResumeAt)
@@ -1152,7 +1152,7 @@ func TestBackendCapacityHelperBoundaries(t *testing.T) {
 		Retry:   map[string]Retry{},
 		Claimed: map[string]Claimed{},
 	}
-	registered := orch.registerBackendOutage(&state, capacityErr, time.Time{}, false)
+	registered := orch.registerBackendOutage(t.Context(), &state, capacityErr, time.Time{}, false)
 	if !registered.DetectedAt.Equal(now) || state.BackendOutages[scope.Key()].Kind != "usageLimitExceeded" || state.BackendOutages[scope.Key()].Trigger == "" {
 		t.Fatalf("registered outage = %#v", registered)
 	}
@@ -1165,8 +1165,8 @@ func TestBackendCapacityHelperBoundaries(t *testing.T) {
 	if !state.Retry[running.Issue.ID].DueAt.Equal(registered.NextProbeAt) {
 		t.Fatalf("retry due = %s, want scheduled probe %s", state.Retry[running.Issue.ID].DueAt, registered.NextProbeAt)
 	}
-	orch.markBackendCapacityProbe(&state, "missing", running.Issue.ID, now)
-	orch.recoverBackendCapacity(&state, Running{CapacityScope: backendcapacity.Scope{BackendID: "missing"}}, now)
+	orch.markBackendCapacityProbe(t.Context(), &state, "missing", running.Issue.ID, now)
+	orch.recoverBackendCapacity(t.Context(), &state, Running{CapacityScope: backendcapacity.Scope{BackendID: "missing"}}, now)
 	if _, _, paused := orch.validatorCapacityDispatch(nil, connector.Issue{}, now); paused {
 		t.Fatal("nil validator capacity dispatch paused")
 	}
@@ -1179,9 +1179,9 @@ func TestBackendCapacityHelperBoundaries(t *testing.T) {
 	httpOutage := state.BackendOutages[scope.Key()]
 	httpOutage.Kind = "http_503"
 	state.BackendOutages[scope.Key()] = httpOutage
-	orch.recoverBackendCapacity(&state, Running{CapacityScope: scope, CapacityProbe: true}, now)
+	orch.recoverBackendCapacity(t.Context(), &state, Running{CapacityScope: scope, CapacityProbe: true}, now)
 	state.BackendOutages[scope.Key()] = registered
-	orch.deferBackendCapacityProbe(&state, Running{CapacityScope: scope, CapacityProbe: true}, time.Time{}, errors.New("probe failed"))
+	orch.deferBackendCapacityProbe(t.Context(), &state, Running{CapacityScope: scope, CapacityProbe: true}, time.Time{}, errors.New("probe failed"))
 	if !strings.Contains(logs.String(), "backend capacity recovered") || !strings.Contains(logs.String(), "probe failed") || !strings.Contains(logs.String(), "capacity_trigger") || !strings.Contains(logs.String(), "usageLimitExceeded") {
 		t.Fatalf("capacity logs = %q", logs.String())
 	}
@@ -1552,7 +1552,7 @@ func TestOperatorCapacityRecoveryModes(t *testing.T) {
 				t.Fatal("active workers or configured concurrency changed")
 			}
 			if !tt.wantRamp {
-				orch.recoverBackendCapacity(&state, Running{CapacityScope: scope, CapacityProbe: true}, now)
+				orch.recoverBackendCapacity(t.Context(), &state, Running{CapacityScope: scope, CapacityProbe: true}, now)
 				if reason := dispatchRecoveryBlockReason(&state, now); reason != "" {
 					t.Fatalf("active probe reintroduced recovery: %s", reason)
 				}
@@ -1568,14 +1568,14 @@ func TestOperatorCapacityRecoveryModes(t *testing.T) {
 					}
 				}
 			}
-			renewed := orch.registerBackendOutage(&state, &backendcapacity.Error{Scope: scope, Details: backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, Reason: "renewed quota limit"}}, now, false)
+			renewed := orch.registerBackendOutage(t.Context(), &state, &backendcapacity.Error{Scope: scope, Details: backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, Reason: "renewed quota limit"}}, now, false)
 			if _, ok := state.BackendOutages[scope.Key()]; !ok || !renewed.ResumeAt.After(now) {
 				t.Fatal("renewed outage did not pause capacity")
 			}
 			if _, _, blocked := orch.backendCapacityDispatch(&state, runpkg.RunRequest{}, now); !blocked {
 				t.Fatal("renewed outage permits dispatch")
 			}
-			orch.completeBackendCapacityRecovery(&state, scope.Key(), renewed, now.Add(time.Hour), "live_status")
+			orch.completeBackendCapacityRecovery(t.Context(), &state, scope.Key(), renewed, now.Add(time.Hour), "live_status")
 			_, first, _ := tryReserveDispatchRecovery(&state, "new-one", now.Add(time.Hour))
 			_, second, _ := tryReserveDispatchRecovery(&state, "new-two", now.Add(time.Hour))
 			if !first || second {
@@ -1703,7 +1703,7 @@ func TestBackendCapacityProviderResetWindow(t *testing.T) {
 				t.Fatalf("classification = %#v, %v", details, ok)
 			}
 			capacityErr, _ := backendcapacity.As(backendcapacity.NewError(scope, details, err))
-			outage := orch.registerBackendOutage(&state, capacityErr, now, false)
+			outage := orch.registerBackendOutage(t.Context(), &state, capacityErr, now, false)
 			if want := now.Add(backendCapacityProbeDelay); !outage.NextProbeAt.Equal(want) || !outage.ResumeAt.Equal(resume) {
 				t.Errorf("next probe = %s, want %s; provider resume = %s", outage.NextProbeAt, want, outage.ResumeAt)
 			}
@@ -1801,7 +1801,7 @@ func TestSubscriptionCapacityIgnoresUsageAndLegacyOutages(t *testing.T) {
 					t.Fatalf("legacy quota retry = %#v, want immediate retry with unchanged attempt", retry)
 				}
 			}
-			if outage := orch.registerBackendOutage(&state, &backendcapacity.Error{Scope: scope, Details: backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, ResetAt: &reset}}, now, false); outage.Scope.BackendID != "" {
+			if outage := orch.registerBackendOutage(t.Context(), &state, &backendcapacity.Error{Scope: scope, Details: backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, ResetAt: &reset}}, now, false); outage.Scope.BackendID != "" {
 				t.Fatalf("quota registered an outage: %#v", outage)
 			}
 		})
