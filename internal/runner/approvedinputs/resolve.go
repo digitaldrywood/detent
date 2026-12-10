@@ -442,7 +442,7 @@ func parseGitTreeEntries(raw []byte) []gitTreeEntry {
 }
 
 func readGitBlob(ctx context.Context, dir, revision, relPath string) ([]byte, error) {
-	rawTree, err := readPinnedGitBytes(ctx, dir, "ls-tree", "-z", revision, "--", relPath)
+	rawTree, err := readPinnedGitBytes(ctx, dir, "--literal-pathspecs", "ls-tree", "-z", revision, "--", relPath)
 	if err != nil {
 		return nil, err
 	}
@@ -458,7 +458,7 @@ func readGitBlob(ctx context.Context, dir, revision, relPath string) ([]byte, er
 }
 
 func readGitSkillsDir(ctx context.Context, dir, revision, relDir string) (fstest.MapFS, map[string][]byte, error) {
-	dirTree, err := readPinnedGitBytes(ctx, dir, "ls-tree", "-z", revision, "--", relDir)
+	dirTree, err := readPinnedGitBytes(ctx, dir, "--literal-pathspecs", "ls-tree", "-z", revision, "--", relDir)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -469,7 +469,7 @@ func readGitSkillsDir(ctx context.Context, dir, revision, relDir string) (fstest
 	if dirEntries[0].kind != "tree" {
 		return nil, nil, fmt.Errorf("entry is not a directory (type %s)", dirEntries[0].kind)
 	}
-	childrenRaw, err := readPinnedGitBytes(ctx, dir, "ls-tree", "-z", revision, relDir+"/")
+	childrenRaw, err := readPinnedGitBytes(ctx, dir, "--literal-pathspecs", "ls-tree", "-z", revision, "--", relDir+"/")
 	if err != nil {
 		return nil, nil, err
 	}

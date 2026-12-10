@@ -267,13 +267,15 @@ func sanitizeAuthoredRepoPath(root *yaml.Node, path []string) {
 }
 
 func sanitizeAuthoredKnowledgeSources(root *yaml.Node) {
-	if root == nil {
+	knowledge := mappingValue(mappingValue(root, "agent"), "knowledge")
+	if knowledge == nil || knowledge.Kind != yaml.MappingNode {
 		return
 	}
-	sources := mappingValue(mappingValue(mappingValue(root, "agent"), "knowledge"), "sources")
-	if sources == nil {
+	index := mappingKeyIndex(knowledge, "sources")
+	if index < 0 {
 		return
 	}
+	sources := knowledge.Content[index+1]
 	if sources.Kind != yaml.SequenceNode {
 		removeAuthoredPath(root, []string{"agent", "knowledge", "sources"})
 		return
@@ -301,7 +303,8 @@ func sanitizeAuthoredKnowledgeSources(root *yaml.Node) {
 		removeAuthoredPath(root, []string{"agent", "knowledge", "sources"})
 		return
 	}
-	sources.Content = filtered
+	knowledge.Content[index] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "sources"}
+	knowledge.Content[index+1] = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: filtered}
 }
 
 func authoredSourceFiles(sources ProjectDefinitionSources) map[string]string {

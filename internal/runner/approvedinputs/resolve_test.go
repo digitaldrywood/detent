@@ -294,11 +294,11 @@ func TestResolveMissingRequiredInputsAndDefaults(t *testing.T) {
 		wantKind string
 	}{
 		{
-			name: "missing knowledge source",
+			name: "missing knowledge source cannot select a different file through Git pathspec syntax",
 			mutate: func(w *config.Workflow) {
 				w.Config.Agent.Knowledge = config.Knowledge{
 					Enabled: true,
-					Sources: []config.KnowledgeSource{{Name: "Missing", Path: "docs/missing.md"}},
+					Sources: []config.KnowledgeSource{{Name: "Missing", Path: ":README.md"}},
 				}
 			},
 			wantKind: "knowledge",

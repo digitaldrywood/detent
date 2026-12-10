@@ -204,10 +204,10 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 	runApprovedInputGit(t, seedDir, "config", "user.name", "Test")
 
 	writeApprovedInputFile(t, seedDir, "docs/knowledge.md", "Approved pinned knowledge.\n")
-	writeApprovedInputFile(t, seedDir, ".detent/skills/review.md", "---\nname: review\ndescription: Pinned skill\nwhen_to_use: Always\n---\nPinned skill.\n")
+	writeApprovedInputFile(t, seedDir, "-team-skills/review.md", "---\nname: review\ndescription: Pinned skill\nwhen_to_use: Always\n---\nPinned skill.\n")
 	writeApprovedInputFile(t, seedDir, ".detent/lessons.md", "- Approved lesson.\n")
 	writeApprovedInputFile(t, seedDir, "config/pricing.yaml", "models:\n  gpt-5-codex:\n    usd_per_input_token: 0.002\n    usd_per_cached_input_token: 0.0002\n    usd_per_output_token: 0.02\n")
-	detentYAML := "schema: 1\ntracker:\n  kind: hub_native\n  repository: example-org/example-project\nagent:\n  lessons:\n    enabled: true\n    path: .detent/lessons.md\n  knowledge:\n    enabled: true\n    sources:\n      - name: Team\n        path: docs/knowledge.md\n  skills:\n    enabled: true\n    path: .detent/skills\nbudget:\n  pricing_path: config/pricing.yaml\n"
+	detentYAML := "schema: 1\ntracker:\n  kind: hub_native\n  repository: example-org/example-project\nagent:\n  lessons:\n    enabled: true\n    path: .detent/lessons.md\n  knowledge:\n    enabled: true\n    sources:\n      - name: Team\n        path: docs/knowledge.md\n  skills:\n    enabled: true\n    path: -team-skills\nbudget:\n  pricing_path: config/pricing.yaml\n"
 	writeApprovedInputFile(t, seedDir, "detent.yaml", detentYAML)
 	writeApprovedInputFile(t, seedDir, "WORKFLOW.md", "Work on {{ issue.identifier }}\n")
 	runApprovedInputGit(t, seedDir, "add", ".")
@@ -223,8 +223,8 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 	runApprovedInputGit(t, conflictingSource, "config", "user.email", "test@example.com")
 	runApprovedInputGit(t, conflictingSource, "config", "user.name", "Test")
 	writeApprovedInputFile(t, conflictingSource, "docs/knowledge.md", "CONFLICTING LOCAL KNOWLEDGE\n")
-	writeApprovedInputFile(t, conflictingSource, ".detent/skills/review.md", "---\nname: review\ndescription: Conflicting skill\nwhen_to_use: Conflicting\n---\nCONFLICTING LOCAL SKILL.\n")
-	writeApprovedInputFile(t, conflictingSource, ".detent/skills/unapproved.md", "---\nname: unapproved\ndescription: Unapproved local skill\nwhen_to_use: Never\n---\nUNAPPROVED LOCAL SKILL.\n")
+	writeApprovedInputFile(t, conflictingSource, "-team-skills/review.md", "---\nname: review\ndescription: Conflicting skill\nwhen_to_use: Conflicting\n---\nCONFLICTING LOCAL SKILL.\n")
+	writeApprovedInputFile(t, conflictingSource, "-team-skills/unapproved.md", "---\nname: unapproved\ndescription: Unapproved local skill\nwhen_to_use: Never\n---\nUNAPPROVED LOCAL SKILL.\n")
 	writeApprovedInputFile(t, conflictingSource, ".detent/lessons.md", "- CONFLICTING LOCAL LESSON.\n")
 	writeApprovedInputFile(t, conflictingSource, "config/pricing.yaml", "models:\n  gpt-5-codex:\n    usd_per_input_token: 9.0\n    usd_per_cached_input_token: 9.0\n    usd_per_output_token: 9.0\n")
 	runApprovedInputGit(t, conflictingSource, "checkout", "-b", "spoof-replace")
@@ -235,8 +235,8 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 	runApprovedInputGit(t, conflictingSource, "replace", pinnedRev, spoofedRev)
 	runApprovedInputGit(t, conflictingSource, "config", "--local", "core.fsyncObjectFiles", "true")
 	writeApprovedInputFile(t, conflictingSource, "docs/knowledge.md", "CONFLICTING LOCAL KNOWLEDGE\n")
-	writeApprovedInputFile(t, conflictingSource, ".detent/skills/review.md", "---\nname: review\ndescription: Conflicting skill\nwhen_to_use: Conflicting\n---\nCONFLICTING LOCAL SKILL.\n")
-	writeApprovedInputFile(t, conflictingSource, ".detent/skills/unapproved.md", "---\nname: unapproved\ndescription: Unapproved local skill\nwhen_to_use: Never\n---\nUNAPPROVED LOCAL SKILL.\n")
+	writeApprovedInputFile(t, conflictingSource, "-team-skills/review.md", "---\nname: review\ndescription: Conflicting skill\nwhen_to_use: Conflicting\n---\nCONFLICTING LOCAL SKILL.\n")
+	writeApprovedInputFile(t, conflictingSource, "-team-skills/unapproved.md", "---\nname: unapproved\ndescription: Unapproved local skill\nwhen_to_use: Never\n---\nUNAPPROVED LOCAL SKILL.\n")
 	writeApprovedInputFile(t, conflictingSource, ".detent/lessons.md", "- CONFLICTING LOCAL LESSON.\n")
 	writeApprovedInputFile(t, conflictingSource, "config/pricing.yaml", "models:\n  gpt-5-codex:\n    usd_per_input_token: 9.0\n    usd_per_cached_input_token: 9.0\n    usd_per_output_token: 9.0\n")
 

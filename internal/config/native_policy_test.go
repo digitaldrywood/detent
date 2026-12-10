@@ -178,6 +178,7 @@ func TestNativePolicyBindsApprovedInputsAndExcludesHostPaths(t *testing.T) {
 		"    path: ./docs/lessons.md",
 		"  knowledge:",
 		"    enabled: true",
+		"    # knowledge-collection-credential-sentinel",
 		"    sources:",
 		"      - name: Team Guide",
 		"        path: ./docs/knowledge.md",
@@ -223,7 +224,7 @@ func TestNativePolicyBindsApprovedInputsAndExcludesHostPaths(t *testing.T) {
 			t.Fatalf("published descriptor missing approved input %q: %s", want, published)
 		}
 	}
-	for _, forbidden := range []string{"/host/only/secret.md", "~/private/notes.md", "../outside/repo.md", "secret-token-value", "knowledge-credential-sentinel", "url-credential-sentinel", "inline-credential-sentinel"} {
+	for _, forbidden := range []string{"/host/only/secret.md", "~/private/notes.md", "../outside/repo.md", "secret-token-value", "knowledge-credential-sentinel", "knowledge-collection-credential-sentinel", "url-credential-sentinel", "inline-credential-sentinel"} {
 		if strings.Contains(published, forbidden) {
 			t.Errorf("published descriptor leaked forbidden host value %q", forbidden)
 		}
