@@ -130,6 +130,26 @@ WHERE w.acquired_at<$4 AND w.finished_at>$3 AND i.project_id=ANY($2) AND ($6='' 
 	return out, nil
 }
 
+func (s *session) HealthDiagnosticsSnapshot(ctx context.Context, project tracker.ProjectID, from, to time.Time, includeUsageAndLandings bool) (diagnosticstore.Snapshot, error) {
+	out := diagnosticstore.Snapshot{}
+	if !from.Before(to) || to.Sub(from) > 90*24*time.Hour {
+		return out, corestore.ErrInvalidPage
+	}
+	ids := []string{string(project)}
+	if err := s.diagnosticAttempts(ctx, ids, from, to, "", &out); err != nil {
+		return out, err
+	}
+	if includeUsageAndLandings {
+		if err := s.diagnosticUsage(ctx, &out); err != nil {
+			return out, err
+		}
+		if err := s.diagnosticLandings(ctx, ids, from, to, "", &out); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
 const diagnosticEventPrincipal = `($6='' OR EXISTS(SELECT 1 FROM issues i WHERE i.organization_id=e.organization_id AND i.project_id=e.project_id AND i.native_id=e.work_item_id AND i.actor_principal_id=$6))`
 
 func (s *session) diagnosticEvents(ctx context.Context, source, clip string, ids []string, from, to time.Time, limit int, principal string, bound int) ([]eventstore.Event, bool, error) {
@@ -277,20 +297,21 @@ func (s *session) diagnosticAttempts(ctx context.Context, projects []string, fro
 const diagnosticsUsageQuery = `WITH req AS MATERIALIZED (
  SELECT r.attempt_id,r.project_id FROM unnest($2::text[],$3::text[]) r(attempt_id,project_id) ORDER BY r.attempt_id LIMIT $4
 ), current_rows AS MATERIALIZED (
- SELECT u.attempt_id,u.period,u.provider,u.model,u.cost_estimate AS cost,u.input+u.output AS tokens,u.complete,u.project_id=r.project_id AS owned
+ SELECT u.attempt_id,u.period,u.cost_estimate AS cost,u.input+u.output AS tokens,u.complete,u.project_id=r.project_id AS owned
  FROM req r
  JOIN report_usage_current u ON u.organization_id=$1 AND u.attempt_id=r.attempt_id
 ), combined AS (
- SELECT attempt_id,period,provider,model,cost,tokens,complete,owned FROM current_rows
+ SELECT attempt_id,period,cost,tokens,complete FROM current_rows WHERE owned
  UNION ALL
- SELECT u.attempt_id,u.period,u.provider,u.model,u.cost_estimate AS cost,u.input+u.output AS tokens,true AS complete,u.project_id=r.project_id AND upper(u.currency)='USD' AS owned
+ SELECT u.attempt_id,u.period,u.cost_estimate AS cost,u.input+u.output AS tokens,true AS complete
  FROM req r
- JOIN attempt_usage u ON u.organization_id=$1 AND u.attempt_id=r.attempt_id
+ JOIN attempt_usage u ON u.organization_id=$1 AND u.attempt_id=r.attempt_id AND u.project_id=r.project_id AND upper(u.currency)='USD'
  WHERE NOT EXISTS (SELECT 1 FROM current_rows c WHERE c.attempt_id=r.attempt_id)
 )
-SELECT u.attempt_id,u.period,u.cost,u.tokens,u.complete,u.owned
+SELECT u.attempt_id,u.period,sum(u.cost) AS cost,sum(u.tokens)::bigint AS tokens,bool_and(u.complete) AS complete
 FROM combined u
-ORDER BY u.attempt_id,u.period,u.provider,u.model
+GROUP BY u.attempt_id,u.period
+ORDER BY u.attempt_id,u.period
 LIMIT $5`
 
 func (s *session) diagnosticUsage(ctx context.Context, out *diagnosticstore.Snapshot) error {
@@ -306,15 +327,10 @@ func (s *session) diagnosticUsage(ctx context.Context, out *diagnosticstore.Snap
 		return mapError(ctx, err)
 	}
 	defer rows.Close()
-	scanned := 0
 	for rows.Next() {
 		var usage diagnosticstore.Usage
-		var owned bool
-		if err := rows.Scan(&usage.AttemptID, &usage.Period, &usage.Cost, &usage.Tokens, &usage.Complete, &owned); err != nil {
+		if err := rows.Scan(&usage.AttemptID, &usage.Period, &usage.Cost, &usage.Tokens, &usage.Complete); err != nil {
 			return mapError(ctx, err)
-		}
-		if scanned++; !owned {
-			continue
 		}
 		out.Usage = append(out.Usage, usage)
 		out.Partial, out.UsagePartial = out.Partial || !usage.Complete, out.UsagePartial || !usage.Complete
@@ -322,8 +338,8 @@ func (s *session) diagnosticUsage(ctx context.Context, out *diagnosticstore.Snap
 	if err := rows.Err(); err != nil {
 		return mapError(ctx, err)
 	}
-	if scanned > diagnosticstore.Limit {
-		out.Usage = out.Usage[:min(len(out.Usage), diagnosticstore.Limit)]
+	if len(out.Usage) > diagnosticstore.Limit {
+		out.Usage = out.Usage[:diagnosticstore.Limit]
 		out.Partial, out.UsagePartial = true, true
 	}
 	return nil

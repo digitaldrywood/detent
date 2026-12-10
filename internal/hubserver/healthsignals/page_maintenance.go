@@ -487,11 +487,15 @@ func (m *Maintainer) ReadProjectSource(ctx context.Context, organization tracker
 			}
 		}
 		from := now.Add(-BaselineWindow - LongWindow)
-		diagnosticOwner, ok := reader.(diagnosticstore.Reader)
-		if !ok {
-			return hubapi.NativeWorkItemStorageUnavailable()
+		if healthDiag, ok := reader.(diagnosticstore.HealthReader); ok {
+			diagnostics, err = healthDiag.HealthDiagnosticsSnapshot(ctx, project.Core.ID, from, now, runnerID == "")
+		} else {
+			diagnosticOwner, ok := reader.(diagnosticstore.Reader)
+			if !ok {
+				return hubapi.NativeWorkItemStorageUnavailable()
+			}
+			diagnostics, err = diagnosticOwner.DiagnosticsSnapshot(ctx, []tracker.ProjectID{project.Core.ID}, from, now, now, "")
 		}
-		diagnostics, err = diagnosticOwner.DiagnosticsSnapshot(ctx, []tracker.ProjectID{project.Core.ID}, from, now, now, "")
 		if err != nil {
 			return err
 		}
