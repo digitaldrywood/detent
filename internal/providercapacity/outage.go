@@ -95,6 +95,7 @@ type Outage struct {
 	LastProbeResult      string      `json:"last_probe_result,omitempty"`
 	LastProbeDetail      string      `json:"last_probe_detail,omitempty"`
 	ProbeAttempts        int         `json:"probe_attempts"`
+	ProbeClaimID         string      `json:"probe_claim_id,omitempty"`
 	ProbeIssueID         string      `json:"probe_issue_id,omitempty"`
 	ProbeRunnerID        string      `json:"probe_runner_id,omitempty"`
 	ProbeLeaseID         string      `json:"probe_lease_id,omitempty"`

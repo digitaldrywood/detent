@@ -1369,13 +1369,13 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		}
 
 		for _, attempt := range []int{0, 1} {
-			mutate(runnerA1, tracker.ProviderOutageMutation{Action: "release_probe", ProbeIssueID: claim.ProbeIssueID, ProbeAttempt: attempt}, http.StatusConflict)
+			mutate(runnerA1, tracker.ProviderOutageMutation{Action: "release_probe", ProbeClaimID: first.Outage.ProbeClaimID, ProbeIssueID: claim.ProbeIssueID, ProbeAttempt: attempt}, http.StatusConflict)
 		}
 		var replacement tracker.ProviderOutageList
 		decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &replacement)
 		for _, row := range replacement.Items {
 			if row.Scope == scope && row == *second.Outage {
-				mutate(runnerA1, tracker.ProviderOutageMutation{Action: "release_probe", ProbeIssueID: claim.ProbeIssueID, ProbeAttempt: 2}, http.StatusOK)
+				mutate(runnerA1, tracker.ProviderOutageMutation{Action: "release_probe", ProbeClaimID: second.Outage.ProbeClaimID, ProbeIssueID: claim.ProbeIssueID, ProbeAttempt: 2}, http.StatusOK)
 				return
 			}
 		}
@@ -1414,6 +1414,7 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		setNow(getNow().Add(10 * time.Second))
 		deferred := mutate(runnerA1, tracker.ProviderOutageMutation{
 			Action:          "defer_probe",
+			ProbeClaimID:    firstClaim.Outage.ProbeClaimID,
 			ProbeIssueID:    "issue-cred-1",
 			ProbeAttempt:    firstClaim.Outage.ProbeAttempts,
 			LastProbeResult: "failed",
@@ -1471,6 +1472,82 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		if stillLive == nil || stillLive.ProbeEligible || stillLive.ProbeDueReason != "probe_claimed" || stillLive.ProbeIssueID != "issue-cred-live" || stillLive.ProbeAttempts != 1 || !stillLive.ProbeExpiresAt.Equal(liveClaim.Outage.ProbeExpiresAt) {
 			t.Fatalf("outage after fenced credential_changed = %+v, want live claim %+v preserved", stillLive, liveClaim.Outage)
 		}
+		mutate(runnerA1, tracker.ProviderOutageMutation{Action: "clear", ScopeFilter: scope.BackendID}, http.StatusOK)
+	})
+
+	t.Run("stale release after expiry and credential change cannot clear reclaimed probe", func(t *testing.T) {
+		scope := providercapacity.OutageScope{BackendID: "validator-cred-reset", BackendKind: "codex", Provider: "openai"}
+		mutate := func(runner runnerFixture, request tracker.ProviderOutageMutation, status int) tracker.ProviderOutageMutationResponse {
+			t.Helper()
+			request.Scope = scope
+			rec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runner.redemption.Credential, request)
+			requireNativeStatus(t, rec, status)
+			var response tracker.ProviderOutageMutationResponse
+			if status == http.StatusOK {
+				decodeHubResponse(t, rec, &response)
+			}
+			return response
+		}
+		report := mutate(runnerA1, tracker.ProviderOutageMutation{
+			Action:    "report",
+			Kind:      "http_503",
+			ErrorType: "provider_outage",
+			Reason:    "upstream 503",
+		}, http.StatusOK)
+		setNow(report.Outage.NextProbeAt)
+		claim := tracker.ProviderOutageMutation{
+			Action:          "claim_probe",
+			ProbeIssueID:    "validator:cred-reset-issue",
+			ProbeTTLSeconds: 10,
+		}
+		first := mutate(runnerA1, claim, http.StatusOK)
+		if first.Outage == nil || first.Outage.ProbeAttempts != 1 || first.Outage.ProbeClaimID == "" {
+			t.Fatalf("first claim = %+v, want attempt 1 with durable claim ID", first.Outage)
+		}
+
+		// First probe expires, credential_changed resets probe_attempts to 0, and the same runner reclaims the same issue as attempt 1.
+		setNow(first.Outage.ProbeExpiresAt)
+		scheduled := mutate(runnerA1, tracker.ProviderOutageMutation{Action: "credential_changed"}, http.StatusOK)
+		if scheduled.Outage == nil || scheduled.Outage.ProbeAttempts != 0 || scheduled.Outage.ProbeClaimID != "" || !scheduled.Outage.ProbeEligible {
+			t.Fatalf("credential_changed after expiry = %+v, want eligible attempt 0 with cleared claim ID", scheduled.Outage)
+		}
+		second := mutate(runnerA1, tracker.ProviderOutageMutation{
+			Action:          "claim_probe",
+			ProbeIssueID:    claim.ProbeIssueID,
+			ProbeTTLSeconds: 20,
+		}, http.StatusOK)
+		if second.Outage == nil || second.Outage.ProbeAttempts != 1 || second.Outage.ProbeClaimID == "" || second.Outage.ProbeClaimID == first.Outage.ProbeClaimID || !second.Outage.ProbeExpiresAt.Equal(getNow().Add(20*time.Second)) {
+			t.Fatalf("reclaimed probe after credential_changed = %+v, want attempt 1 with distinct claim ID (first=%q) and 20s expiry", second.Outage, first.Outage.ProbeClaimID)
+		}
+
+		// A delayed release from the expired attempt 1 (with its stale claim ID or omitted claim ID) must return 409 and leave the replacement claim and its expiry intact for runner A2.
+		for _, staleClaimID := range []string{"", first.Outage.ProbeClaimID} {
+			mutate(runnerA1, tracker.ProviderOutageMutation{
+				Action:       "release_probe",
+				ProbeClaimID: staleClaimID,
+				ProbeIssueID: claim.ProbeIssueID,
+				ProbeAttempt: first.Outage.ProbeAttempts,
+			}, http.StatusConflict)
+		}
+
+		var replacement tracker.ProviderOutageList
+		decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &replacement)
+		var preserved *providercapacity.Outage
+		for i := range replacement.Items {
+			if replacement.Items[i].Scope == scope {
+				preserved = &replacement.Items[i]
+				break
+			}
+		}
+		if preserved == nil || *preserved != *second.Outage || !preserved.ProbeExpiresAt.Equal(second.Outage.ProbeExpiresAt) {
+			t.Fatalf("replacement read after stale release = %+v, want preserved claim %+v", preserved, second.Outage)
+		}
+		mutate(runnerA1, tracker.ProviderOutageMutation{
+			Action:       "release_probe",
+			ProbeClaimID: second.Outage.ProbeClaimID,
+			ProbeIssueID: claim.ProbeIssueID,
+			ProbeAttempt: second.Outage.ProbeAttempts,
+		}, http.StatusOK)
 		mutate(runnerA1, tracker.ProviderOutageMutation{Action: "clear", ScopeFilter: scope.BackendID}, http.StatusOK)
 	})
 

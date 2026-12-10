@@ -14,7 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 )
 
-const providerOutageColumns = `backend_id,backend_kind,provider,kind,reason,trigger,detected_at,last_observed_at,reset_at,resume_at,next_probe_at,last_probe_at,last_probe_result,last_probe_detail,probe_attempts,probe_issue_id,probe_runner_id,probe_lease_id,probe_fencing_token,probe_claimed_at,probe_expires_at,quota_read_unsupported,updated_at`
+const providerOutageColumns = `backend_id,backend_kind,provider,kind,reason,trigger,detected_at,last_observed_at,reset_at,resume_at,next_probe_at,last_probe_at,last_probe_result,last_probe_detail,probe_attempts,probe_claim_id,probe_issue_id,probe_runner_id,probe_lease_id,probe_fencing_token,probe_claimed_at,probe_expires_at,quota_read_unsupported,updated_at`
 
 func scanProviderOutage(row pgx.Row) (providercapacity.Outage, error) {
 	var outage providercapacity.Outage
@@ -35,6 +35,7 @@ func scanProviderOutage(row pgx.Row) (providercapacity.Outage, error) {
 		&outage.LastProbeResult,
 		&outage.LastProbeDetail,
 		&outage.ProbeAttempts,
+		&outage.ProbeClaimID,
 		&outage.ProbeIssueID,
 		&outage.ProbeRunnerID,
 		&outage.ProbeLeaseID,
@@ -234,10 +235,10 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 	row, err := scanProviderOutage(s.db.QueryRow(ctx, `INSERT INTO provider_outages (
 		organization_id,backend_id,backend_kind,provider,kind,reason,trigger,
 		detected_at,last_observed_at,reset_at,resume_at,next_probe_at,last_probe_at,
-		last_probe_result,last_probe_detail,probe_attempts,probe_issue_id,probe_runner_id,
+		last_probe_result,last_probe_detail,probe_attempts,probe_claim_id,probe_issue_id,probe_runner_id,
 		probe_lease_id,probe_fencing_token,probe_claimed_at,probe_expires_at,
 		quota_read_unsupported,updated_at
-	) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'','','',0,NULL,NULL,$17,$18)
+	) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'','','','',0,NULL,NULL,$17,$18)
 	ON CONFLICT (organization_id,backend_id,backend_kind,provider) DO UPDATE SET
 		kind=EXCLUDED.kind,
 		reason=EXCLUDED.reason,
@@ -280,6 +281,11 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 				OR $19
 			THEN provider_outages.probe_attempts
 			ELSE GREATEST(provider_outages.probe_attempts,EXCLUDED.probe_attempts)
+		END,
+		probe_claim_id=CASE
+			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			THEN provider_outages.probe_claim_id
+			ELSE ''
 		END,
 		probe_issue_id=CASE
 			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
@@ -363,6 +369,7 @@ func (s *session) ScheduleProviderOutageProbe(ctx context.Context, scope provide
 	row, err := scanProviderOutage(s.db.QueryRow(ctx, `UPDATE provider_outages
 		SET next_probe_at=$5,
 			probe_attempts=0,
+			probe_claim_id='',
 			probe_issue_id='',
 			probe_runner_id='',
 			probe_lease_id='',
@@ -409,6 +416,7 @@ func (s *session) ObserveProviderOutageStatus(ctx context.Context, outage provid
 			last_probe_result=$8,
 			last_probe_detail=$11,
 			probe_attempts=$10,
+			probe_claim_id='',
 			probe_issue_id='',
 			probe_runner_id='',
 			probe_lease_id='',
@@ -485,7 +493,8 @@ func (s *session) ClaimProviderOutageProbe(ctx context.Context, claim claimstore
 		}
 	}
 	row, err := scanProviderOutage(s.db.QueryRow(ctx, `UPDATE provider_outages
-		SET probe_issue_id=$5,
+		SET probe_claim_id='probe_' || replace(gen_random_uuid()::text, '-', ''),
+			probe_issue_id=$5,
 			probe_runner_id=$6,
 			probe_lease_id=$7,
 			probe_fencing_token=$8,
@@ -546,7 +555,8 @@ func (s *session) RetireProviderOutageProbesByLease(ctx context.Context, leaseID
 		return nil
 	}
 	_, err := s.db.Exec(ctx, `UPDATE provider_outages
-		SET probe_issue_id='',
+		SET probe_claim_id='',
+			probe_issue_id='',
 			probe_runner_id='',
 			probe_lease_id='',
 			probe_fencing_token=0,
@@ -562,7 +572,7 @@ func (s *session) RetireProviderOutageProbesByLease(ctx context.Context, leaseID
 	return mapError(ctx, err)
 }
 
-func probeOwnerPredicate(issueParam, runnerParam, leaseParam, tokenParam, attemptParam, nowParam string) string {
+func probeOwnerPredicate(issueParam, runnerParam, leaseParam, tokenParam, attemptParam, claimIDParam, nowParam string) string {
 	return `(
 		probe_issue_id<>''
 		AND (probe_expires_at IS NULL OR probe_expires_at>` + nowParam + `)
@@ -576,6 +586,7 @@ func probeOwnerPredicate(issueParam, runnerParam, leaseParam, tokenParam, attemp
 				AND (` + issueParam + `='' OR probe_issue_id=` + issueParam + `)
 				AND (` + runnerParam + `='' OR probe_runner_id='' OR probe_runner_id=` + runnerParam + `)
 				AND (` + attemptParam + `<=0 OR probe_attempts=` + attemptParam + `)
+				AND (` + claimIDParam + `='' OR probe_claim_id=` + claimIDParam + `)
 			)
 			OR
 			(
@@ -587,6 +598,8 @@ func probeOwnerPredicate(issueParam, runnerParam, leaseParam, tokenParam, attemp
 				AND (probe_runner_id='' OR probe_runner_id=` + runnerParam + `)
 				AND ` + attemptParam + `>0
 				AND probe_attempts=` + attemptParam + `
+				AND ` + claimIDParam + `<>''
+				AND probe_claim_id=` + claimIDParam + `
 			)
 		)
 	)`
@@ -598,7 +611,8 @@ func (s *session) ReleaseProviderOutageProbe(ctx context.Context, scope provider
 		return providercapacity.Outage{}, claimstore.ErrInvalidCandidateFact
 	}
 	row, err := scanProviderOutage(s.db.QueryRow(ctx, `UPDATE provider_outages
-		SET probe_issue_id='',
+		SET probe_claim_id='',
+			probe_issue_id='',
 			probe_runner_id='',
 			probe_lease_id='',
 			probe_fencing_token=0,
@@ -610,7 +624,7 @@ func (s *session) ReleaseProviderOutageProbe(ctx context.Context, scope provider
 			AND backend_id=$2
 			AND backend_kind=$3
 			AND ($4='' OR provider='' OR provider=$4)
-			AND `+probeOwnerPredicate("$6", "$7", "$8", "$9", "$10", "$5")+`
+			AND `+probeOwnerPredicate("$6", "$7", "$8", "$9", "$10", "$11", "$5")+`
 		RETURNING `+providerOutageColumns,
 		s.organization,
 		scope.BackendID,
@@ -622,6 +636,7 @@ func (s *session) ReleaseProviderOutageProbe(ctx context.Context, scope provider
 		clampString(owner.LeaseID, 128),
 		owner.FencingToken,
 		owner.ProbeAttempt,
+		clampString(owner.ClaimID, 128),
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return providercapacity.Outage{}, claimstore.ErrProviderProbeNotOwned
@@ -638,7 +653,8 @@ func (s *session) DeferProviderOutageProbe(ctx context.Context, input claimstore
 		return providercapacity.Outage{}, claimstore.ErrInvalidCandidateFact
 	}
 	row, err := scanProviderOutage(s.db.QueryRow(ctx, `UPDATE provider_outages
-		SET probe_issue_id='',
+		SET probe_claim_id='',
+			probe_issue_id='',
 			probe_runner_id='',
 			probe_lease_id='',
 			probe_fencing_token=0,
@@ -654,7 +670,7 @@ func (s *session) DeferProviderOutageProbe(ctx context.Context, input claimstore
 			AND backend_id=$2
 			AND backend_kind=$3
 			AND ($4='' OR provider='' OR provider=$4)
-			AND `+probeOwnerPredicate("$10", "$11", "$12", "$13", "$14", "$9")+`
+			AND `+probeOwnerPredicate("$10", "$11", "$12", "$13", "$14", "$15", "$9")+`
 		RETURNING `+providerOutageColumns,
 		s.organization,
 		scope.BackendID,
@@ -670,6 +686,7 @@ func (s *session) DeferProviderOutageProbe(ctx context.Context, input claimstore
 		clampString(input.Owner.LeaseID, 128),
 		input.Owner.FencingToken,
 		input.Owner.ProbeAttempt,
+		clampString(input.Owner.ClaimID, 128),
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return providercapacity.Outage{}, claimstore.ErrProviderProbeNotOwned
@@ -701,6 +718,7 @@ func (s *session) ReportProviderOutageProbeFailure(ctx context.Context, outage p
 			last_probe_result=$13,
 			last_probe_detail=$14,
 			probe_attempts=GREATEST(probe_attempts,1),
+			probe_claim_id='',
 			probe_issue_id='',
 			probe_runner_id='',
 			probe_lease_id='',
@@ -712,7 +730,7 @@ func (s *session) ReportProviderOutageProbeFailure(ctx context.Context, outage p
 			AND backend_id=$2
 			AND backend_kind=$3
 			AND ($4='' OR provider='' OR provider=$4)
-			AND `+probeOwnerPredicate("$16", "$17", "$18", "$19", "$20", "$15")+`
+			AND `+probeOwnerPredicate("$16", "$17", "$18", "$19", "$20", "$21", "$15")+`
 		RETURNING `+providerOutageColumns,
 		s.organization,
 		scope.BackendID,
@@ -734,6 +752,7 @@ func (s *session) ReportProviderOutageProbeFailure(ctx context.Context, outage p
 		clampString(owner.LeaseID, 128),
 		owner.FencingToken,
 		owner.ProbeAttempt,
+		clampString(owner.ClaimID, 128),
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return providercapacity.Outage{}, claimstore.ErrProviderProbeNotOwned
@@ -768,7 +787,7 @@ func (s *session) RecoverProviderOutage(ctx context.Context, scope providercapac
 				OR (
 					$5
 					AND last_observed_at<=COALESCE($15,probe_claimed_at)
-					AND `+probeOwnerPredicate("$6", "$7", "$8", "$9", "$10", "$11")+`
+					AND `+probeOwnerPredicate("$6", "$7", "$8", "$9", "$10", "$16", "$11")+`
 				)
 			)
 		RETURNING `+providerOutageColumns,
@@ -787,6 +806,7 @@ func (s *session) RecoverProviderOutage(ctx context.Context, scope providercapac
 		observed.ProbeAttempts,
 		nullableRecordTime(observed.UpdatedAt),
 		nullableRecordTime(observed.ObservedAt),
+		clampString(owner.ClaimID, 128),
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		if capacityProbe {

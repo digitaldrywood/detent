@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,7 @@ type memoryHubProviderOutageScheduling struct {
 	mu                 sync.Mutex
 	now                func() time.Time
 	outages            map[string]providercapacity.Outage
+	nextClaimSeq       int64
 	claimsByID         map[string]Claimed
 	releasedIDs        []string
 	onList             func() error
@@ -159,6 +161,7 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		}
 		outage.NextProbeAt = now
 		outage.ProbeAttempts = 0
+		outage.ProbeClaimID = ""
 		outage.ProbeIssueID = ""
 		outage.ProbeRunnerID = ""
 		outage.ProbeLeaseID = ""
@@ -186,6 +189,8 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		if !eval.ProbeEligible {
 			return tracker.ProviderOutageMutationResponse{}, errors.New("probe already claimed or not due")
 		}
+		m.nextClaimSeq++
+		outage.ProbeClaimID = fmt.Sprintf("probe_%d", m.nextClaimSeq)
 		outage.ProbeIssueID = mutation.ProbeIssueID
 		outage.ProbeRunnerID = "runner-1"
 		outage.ProbeLeaseID = string(mutation.LeaseID)

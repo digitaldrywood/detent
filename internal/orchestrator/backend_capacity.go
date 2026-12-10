@@ -43,6 +43,7 @@ type BackendOutage struct {
 	LastProbeResult      string
 	LastProbeDetail      string
 	ProbeAttempts        int
+	ProbeClaimID         string
 	ProbeIssueID         string
 	ProbeRunnerID        string
 	ProbeLeaseID         string
@@ -93,6 +94,7 @@ func providerOutageFromBackend(outage BackendOutage) providercapacity.Outage {
 		LastProbeResult:      outage.LastProbeResult,
 		LastProbeDetail:      outage.LastProbeDetail,
 		ProbeAttempts:        outage.ProbeAttempts,
+		ProbeClaimID:         outage.ProbeClaimID,
 		ProbeIssueID:         outage.ProbeIssueID,
 		ProbeRunnerID:        outage.ProbeRunnerID,
 		ProbeLeaseID:         outage.ProbeLeaseID,
@@ -124,6 +126,7 @@ func backendOutageFromProvider(outage providercapacity.Outage) BackendOutage {
 		LastProbeResult:      outage.LastProbeResult,
 		LastProbeDetail:      outage.LastProbeDetail,
 		ProbeAttempts:        outage.ProbeAttempts,
+		ProbeClaimID:         outage.ProbeClaimID,
 		ProbeIssueID:         outage.ProbeIssueID,
 		ProbeRunnerID:        outage.ProbeRunnerID,
 		ProbeLeaseID:         outage.ProbeLeaseID,
@@ -215,6 +218,7 @@ type validatorCapacityEvent struct {
 	CapacityErr   *backendcapacity.Error
 	ProbeErr      error
 	CapacityProbe bool
+	ProbeClaimID  string
 	ProbeIssueID  string
 	ProbeAttempt  int
 	CompletedAt   time.Time
@@ -323,6 +327,7 @@ func (o *Orchestrator) registerBackendOutageWithProbe(
 	}
 	existing.ResumeAt = backendCapacityResumeAt(existing.ResetAt, observedAt)
 	if capacityProbe {
+		existing.ProbeClaimID = ""
 		existing.ProbeIssueID = ""
 		existing.ProbeRunnerID = ""
 		existing.ProbeLeaseID = ""
@@ -362,6 +367,7 @@ func (o *Orchestrator) registerBackendOutageWithProbe(
 			LastProbeDetail: existing.LastProbeDetail,
 		}
 		if capacityProbe {
+			mutation.ProbeClaimID = strings.TrimSpace(running.CapacityProbeClaimID)
 			mutation.ProbeIssueID = strings.TrimSpace(running.Issue.ID)
 			mutation.LeaseID = tracker.LeaseID(strings.TrimSpace(running.CapacityProbeLeaseID))
 			mutation.FencingToken = running.CapacityProbeFencingToken
@@ -749,6 +755,7 @@ func (o *Orchestrator) handleValidatorCapacityEvent(state *State, event validato
 		Issue:                connector.Issue{ID: event.ProbeIssueID},
 		CapacityScope:        event.Scope,
 		CapacityProbe:        event.CapacityProbe,
+		CapacityProbeClaimID: event.ProbeClaimID,
 		CapacityProbeAttempt: event.ProbeAttempt,
 	}
 	if event.CapacityErr != nil {
@@ -809,6 +816,7 @@ func (o *Orchestrator) releaseBackendCapacityProbe(ctx context.Context, state *S
 		response, err := client.MutateProviderOutage(writeCtx, o.cfg.Project.ID, tracker.ProviderOutageMutation{
 			Action:       "release_probe",
 			Scope:        providerScopeFromBackend(outage.Scope),
+			ProbeClaimID: strings.TrimSpace(running.CapacityProbeClaimID),
 			ProbeIssueID: strings.TrimSpace(running.Issue.ID),
 			LeaseID:      tracker.LeaseID(strings.TrimSpace(running.CapacityProbeLeaseID)),
 			FencingToken: running.CapacityProbeFencingToken,
@@ -827,6 +835,7 @@ func (o *Orchestrator) releaseBackendCapacityProbe(ctx context.Context, state *S
 			return
 		}
 	}
+	outage.ProbeClaimID = ""
 	outage.ProbeIssueID = ""
 	outage.ProbeRunnerID = ""
 	outage.ProbeLeaseID = ""
@@ -1130,6 +1139,7 @@ func (o *Orchestrator) completeBackendCapacityRecovery(
 			bindObservedOutage(&mutation, observedBefore)
 		}
 		if running.CapacityProbe {
+			mutation.ProbeClaimID = strings.TrimSpace(running.CapacityProbeClaimID)
 			mutation.ProbeIssueID = strings.TrimSpace(running.Issue.ID)
 			mutation.LeaseID = tracker.LeaseID(strings.TrimSpace(running.CapacityProbeLeaseID))
 			mutation.FencingToken = running.CapacityProbeFencingToken
@@ -1185,6 +1195,7 @@ func (o *Orchestrator) deferBackendCapacityProbe(ctx context.Context, state *Sta
 	if failedAt.IsZero() {
 		failedAt = o.clockNow()
 	}
+	outage.ProbeClaimID = ""
 	outage.ProbeIssueID = ""
 	if outage.ProbeAttempts == 0 {
 		outage.ProbeAttempts = 1
@@ -1200,6 +1211,7 @@ func (o *Orchestrator) deferBackendCapacityProbe(ctx context.Context, state *Sta
 			Action:          "defer_probe",
 			Scope:           providerScopeFromBackend(outage.Scope),
 			ObservedAt:      &failedAt,
+			ProbeClaimID:    strings.TrimSpace(running.CapacityProbeClaimID),
 			ProbeIssueID:    strings.TrimSpace(running.Issue.ID),
 			LeaseID:         tracker.LeaseID(strings.TrimSpace(running.CapacityProbeLeaseID)),
 			FencingToken:    running.CapacityProbeFencingToken,

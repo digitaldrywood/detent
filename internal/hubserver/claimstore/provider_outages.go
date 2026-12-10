@@ -14,6 +14,7 @@ var (
 )
 
 type ProviderOutageProbeOwner struct {
+	ClaimID      string
 	IssueID      string
 	RunnerID     string
 	LeaseID      string

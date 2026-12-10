@@ -109,6 +109,7 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 		}
 		outageScope := mutation.Scope.Normalize()
 		probeOwner := claimstore.ProviderOutageProbeOwner{
+			ClaimID:      strings.TrimSpace(mutation.ProbeClaimID),
 			IssueID:      strings.TrimSpace(mutation.ProbeIssueID),
 			RunnerID:     runnerID,
 			LeaseID:      strings.TrimSpace(string(mutation.LeaseID)),
@@ -490,6 +491,7 @@ func validateActiveProbeLease(ctx context.Context, w tenantstore.Writer, leaseID
 }
 
 func clearProbeClaim(outage *providercapacity.Outage) {
+	outage.ProbeClaimID = ""
 	outage.ProbeIssueID = ""
 	outage.ProbeRunnerID = ""
 	outage.ProbeLeaseID = ""

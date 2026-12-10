@@ -208,6 +208,7 @@ type Running struct {
 	CapacityScope               backendcapacity.Scope
 	CapacityProbe               bool
 	CapacityProbeScope          backendcapacity.Scope
+	CapacityProbeClaimID        string
 	CapacityProbeLeaseID        string
 	CapacityProbeFencingToken   int64
 	CapacityProbeAttempt        int

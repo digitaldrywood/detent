@@ -90,6 +90,7 @@ func (o *Orchestrator) scheduleBackendCredentialProbe(ctx context.Context, state
 		}
 		outage.NextProbeAt = changedAt
 		outage.ProbeAttempts = 0
+		outage.ProbeClaimID = ""
 		outage.ProbeIssueID = ""
 		outage.ProbeRunnerID = ""
 		outage.ProbeLeaseID = ""

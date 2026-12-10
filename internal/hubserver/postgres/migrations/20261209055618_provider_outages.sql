@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS provider_outages (
     last_probe_result text NOT NULL DEFAULT '' CHECK (length(last_probe_result) <= 64),
     last_probe_detail text NOT NULL DEFAULT '' CHECK (length(last_probe_detail) <= 1024),
     probe_attempts integer NOT NULL DEFAULT 0 CHECK (probe_attempts >= 0),
+    probe_claim_id text NOT NULL DEFAULT '' CHECK (length(probe_claim_id) <= 128),
     probe_issue_id text NOT NULL DEFAULT '' CHECK (length(probe_issue_id) <= 256),
     probe_runner_id text NOT NULL DEFAULT '' CHECK (length(probe_runner_id) <= 128),
     probe_lease_id text NOT NULL DEFAULT '' CHECK (length(probe_lease_id) <= 128),
@@ -28,7 +29,7 @@ CREATE TABLE IF NOT EXISTS provider_outages (
     updated_at timestamptz NOT NULL,
     PRIMARY KEY (organization_id, backend_id, backend_kind, provider),
     CHECK (backend_id <> '' OR backend_kind <> '' OR provider <> ''),
-    CHECK (probe_issue_id = '' OR probe_expires_at IS NOT NULL)
+    CHECK (probe_issue_id = '' OR (probe_expires_at IS NOT NULL AND probe_claim_id <> ''))
 );
 
 CREATE INDEX IF NOT EXISTS provider_outages_lease_idx
