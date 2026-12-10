@@ -659,16 +659,25 @@ func TestConversationRejectedCreateDoesNotPublish(t *testing.T) {
 		key       string
 		subject   string
 		noFeature bool
+		conflict  bool
 		status    int
 	}{
 		{name: "missing feature", key: "create-feature", noFeature: true, status: http.StatusTooManyRequests},
 		{name: "missing key", status: http.StatusUnprocessableEntity},
 		{name: "long key", key: strings.Repeat("k", 129), status: http.StatusUnprocessableEntity},
 		{name: "missing subject", key: "create-subject", subject: "wi_missing", status: http.StatusNotFound},
+		{name: "idempotency conflict", key: "create-conflict", conflict: true, status: http.StatusConflict},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			objects := &conversationContentFixture{}
 			f := newConversationAPIFixture(t, &ConversationConfig{Enabled: true, ArchiveContents: objects})
+			if test.conflict {
+				initial := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations", f.token, map[string]any{
+					"key":   test.key,
+					"title": "Original conversation",
+				})
+				requireNativeStatus(t, initial, http.StatusCreated)
+			}
 			if test.noFeature {
 				featureless := billingstore.PlanReference{ID: "example-featureless", Version: 1}
 				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
@@ -707,6 +716,14 @@ func TestConversationRejectedCreateDoesNotPublish(t *testing.T) {
 					f.service.database.hostedRuntime.Store(&hostedplans.RuntimeConfig{Plans: hostedplans.HostedPlansConfig{Base: hostedplans.PlanReference{ID: featureless.ID, Version: featureless.Version}, WindowSeconds: 60, RetentionWindows: 10}})
 				}
 			}
+			var beforeBytes int64
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				beforeBytes, err = r.CollaborationBytes(t.Context())
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
 			before := objects.publications
 			response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations", f.token, map[string]any{
 				"key": test.key, "subject_work_item_id": test.subject,
@@ -715,6 +732,17 @@ func TestConversationRejectedCreateDoesNotPublish(t *testing.T) {
 			requireNativeStatus(t, response, test.status)
 			if objects.publications != before {
 				t.Fatalf("rejected conversation published %d objects; want 0", objects.publications-before)
+			}
+			var afterBytes int64
+			if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				afterBytes, err = r.CollaborationBytes(t.Context())
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if afterBytes != beforeBytes {
+				t.Fatalf("rejected conversation changed collaboration_bytes from %d to %d", beforeBytes, afterBytes)
 			}
 		})
 	}

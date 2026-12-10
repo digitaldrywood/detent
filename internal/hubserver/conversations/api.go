@@ -2,6 +2,7 @@ package conversations
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -437,6 +438,10 @@ func (s *Server) CommandCreateConversation(ctx context.Context, scope hubauth.In
 		return nil, err
 	}
 
+	hash, err := hubapi.CommandHash(request)
+	if err != nil {
+		return nil, err
+	}
 	title := request.Title
 	if title == "" {
 		title = ConversationDefaultTitle
@@ -444,20 +449,56 @@ func (s *Server) CommandCreateConversation(ctx context.Context, scope hubauth.In
 			title = DeriveConversationTitle(request.FirstMessage.Text)
 		}
 	}
-	if request.SubjectWorkItemID != "" {
-
-		err := s.config().TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+	var existingRecord ConversationRecord
+	var existingReceipt *conversation.Receipt
+	existingFound := false
+	err = s.config().TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+		existing, err := reader.ConversationByCreationKey(ctx, scope.Credential.ID, request.Key)
+		if err == nil {
+			if existing.CreationHash != hash {
+				return &hubapi.Error{Code: "idempotency_conflict", Message: "Idempotency key has different content", Status: 409, Public: true}
+			}
+			stored := ConversationRecordFromStore(existing)
+			if err := AuthorizeConversationLinkedItemPG(ctx, reader, scope, stored); err != nil {
+				return err
+			}
+			if request.FirstMessage != nil {
+				commandRecord, found, err := reader.Command(ctx, existing.ID, command.Key)
+				if err != nil {
+					return err
+				}
+				if !found {
+					return errors.New("conversation creation receipt is missing")
+				}
+				copy := commandRecord.Receipt
+				existingReceipt = &copy
+			}
+			existingRecord = stored
+			existingFound = true
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, corestore.ErrNotFound) {
+			return err
+		}
+		if request.SubjectWorkItemID != "" {
 			item, err := reader.WorkItem(ctx, scope.Project, tracker.NativeWorkItemID(request.SubjectWorkItemID))
 			if err != nil {
 				return err
 			}
 			title = BoundRunes(fmt.Sprintf("#%d · %s", item.Number, title), conversationTitleMaxRunes)
-			return nil
-		})
-		if err != nil {
-			return nil, TranslateConversationError(err)
 		}
-
+		return nil
+	})
+	if err != nil {
+		return nil, TranslateConversationError(err)
+	}
+	if existingFound {
+		resource := ProjectConversation(existingRecord)
+		resource.WebURL, err = s.canonicalBrowserLink(ctx, conversationCursorURL(existingRecord))
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(ConversationCreatedResponse{Conversation: resource, Receipt: existingReceipt})
 	}
 
 	if command.Key != "" {
