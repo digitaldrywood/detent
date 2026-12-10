@@ -17,50 +17,96 @@ func WithRESTCoreReserve(ctx context.Context, reserve int64) context.Context {
 
 type restCoreQuota struct {
 	remaining  int64
+	inFlight   int64
 	resetAt    time.Time
 	probeAfter time.Time
 }
 
-func (c *Client) chargeRESTCore(ctx context.Context, key string, now time.Time) error {
+func (c *Client) admitRESTBudget(
+	ctx context.Context,
+	backoffKey string,
+	credentialIdentity string,
+	method string,
+	path string,
+	conditional bool,
+	now time.Time,
+) (func(status int, observedCore bool), error) {
+	noop := func(int, bool) {}
+	rollbackFanout, err := c.admitRESTBudgetPolicy(ctx, credentialIdentity, method, path, conditional, now)
+	if err != nil {
+		return noop, err
+	}
+	family := restEndpointFamily(method, path)
+	if restEndpointRateLimitResource(family) != "core" {
+		return noop, nil
+	}
+	releaseCore, err := c.admitRESTCoreQuota(ctx, backoffKey, family, now)
+	if err != nil {
+		rollbackFanout()
+		return noop, err
+	}
+	return releaseCore, nil
+}
+
+func (c *Client) admitRESTCoreQuota(ctx context.Context, key, family string, now time.Time) (func(int, bool), error) {
+	noop := func(int, bool) {}
 	var reserve int64
 	if requested, ok := ctx.Value(restCoreReserveKey{}).(int64); ok {
 		reserve = requested
 	}
-	probe, err := c.restBackoffs.chargeCoreQuota(key, now, reserve, true)
-	if err != nil || !probe {
-		return err
+	window, probe, err := c.restBackoffs.beginCoreQuota(key, now, reserve, true)
+	if err != nil {
+		c.restScope(ctx).Record(family, "reserve-refused")
+		return noop, err
 	}
-	result, err := c.restProbe(ctx, http.MethodGet, "/rate_limit", nil)
-	if err != nil || result.backoffKey != key || result.StatusCode != http.StatusOK {
-		return restCoreBudgetReserved(time.Minute)
+	if probe {
+		result, err := c.restProbe(ctx, http.MethodGet, "/rate_limit", nil)
+		if err != nil || result.backoffKey != key || result.StatusCode != http.StatusOK {
+			c.restScope(ctx).Record(family, "reserve-refused")
+			return noop, restCoreBudgetReserved(time.Minute)
+		}
+		window, _, err = c.restBackoffs.beginCoreQuota(key, time.Now(), reserve, false)
+		if err != nil {
+			c.restScope(ctx).Record(family, "reserve-refused")
+			return noop, err
+		}
 	}
-	_, err = c.restBackoffs.chargeCoreQuota(key, time.Now(), reserve, false)
-	return err
+	if window.IsZero() {
+		return noop, nil
+	}
+	released := false
+	return func(status int, observedCore bool) {
+		if released {
+			return
+		}
+		released = true
+		c.restBackoffs.finishCoreQuota(key, window, status, observedCore)
+	}, nil
 }
 
-func (r *restBackoffRegistry) chargeCoreQuota(key string, now time.Time, reserve int64, allowProbe bool) (bool, error) {
+func (r *restBackoffRegistry) beginCoreQuota(key string, now time.Time, reserve int64, allowProbe bool) (time.Time, bool, error) {
 	if r == nil || key == "" {
 		if reserve > 0 {
-			return false, restCoreBudgetReserved(time.Minute)
+			return time.Time{}, false, restCoreBudgetReserved(time.Minute)
 		}
-		return false, nil
+		return time.Time{}, false, nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	quota, tracked := r.core[key]
 	if quota.resetAt.After(now) {
-		if reserve > 0 && quota.remaining <= reserve {
-			return false, restCoreBudgetReserved(quota.resetAt.Sub(now))
+		if reserve > 0 && quota.remaining-quota.inFlight <= reserve {
+			return time.Time{}, false, restCoreBudgetReserved(quota.resetAt.Sub(now))
 		}
-		quota.remaining = max(0, quota.remaining-1)
+		quota.inFlight++
 		r.core[key] = quota
-		return false, nil
+		return quota.resetAt, false, nil
 	}
 	if reserve == 0 {
-		return false, nil
+		return time.Time{}, false, nil
 	}
 	if !allowProbe || quota.probeAfter.After(now) {
-		return false, restCoreBudgetReserved(quota.probeAfter.Sub(now))
+		return time.Time{}, false, restCoreBudgetReserved(quota.probeAfter.Sub(now))
 	}
 	if !tracked && len(r.core) >= restCoreQuotaCapacity {
 		scanned := 0
@@ -71,13 +117,33 @@ func (r *restBackoffRegistry) chargeCoreQuota(key string, now time.Time, reserve
 			}
 			scanned++
 			if scanned == restCoreQuotaEvictionScan {
-				return false, restCoreBudgetReserved(time.Minute)
+				return time.Time{}, false, restCoreBudgetReserved(time.Minute)
 			}
 		}
 	}
+	quota.inFlight = 0
 	quota.probeAfter = now.Add(time.Minute)
 	r.core[key] = quota
-	return true, nil
+	return time.Time{}, true, nil
+}
+
+func (r *restBackoffRegistry) finishCoreQuota(key string, window time.Time, status int, observed bool) {
+	if r == nil || key == "" || window.IsZero() {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	quota, active := r.core[key]
+	if !active || !quota.resetAt.Equal(window) {
+		return
+	}
+	if quota.inFlight > 0 {
+		quota.inFlight--
+	}
+	if !observed && status > 0 && status != http.StatusNotModified {
+		quota.remaining = max(0, quota.remaining-1)
+	}
+	r.core[key] = quota
 }
 
 func (r *restBackoffRegistry) observeCoreQuota(key string, remaining int64, resetAt time.Time) {
@@ -90,10 +156,13 @@ func (r *restBackoffRegistry) observeCoreQuota(key string, remaining int64, rese
 	if !active || resetAt.Before(quota.resetAt) {
 		return
 	}
-	if resetAt.Equal(quota.resetAt) {
-		remaining = min(remaining, quota.remaining)
+	if resetAt.After(quota.resetAt) {
+		r.core[key] = restCoreQuota{remaining: remaining, resetAt: resetAt}
+		return
 	}
-	r.core[key] = restCoreQuota{remaining: remaining, resetAt: resetAt}
+	quota.remaining = min(remaining, quota.remaining)
+	quota.probeAfter = time.Time{}
+	r.core[key] = quota
 }
 
 func restCoreBudgetReserved(retryAfter time.Duration) error {

@@ -348,9 +348,11 @@ func (c *Client) restTextWithTokenRefresh(ctx context.Context, path, accept stri
 	if err := c.restBackoffError(backoffKey, now); err != nil {
 		return "", false, 0, err
 	}
-	if err := c.restBudgetPolicyError(ctx, credentialIdentity, http.MethodGet, path, false, now); err != nil {
+	releaseBudget, err := c.admitRESTBudget(ctx, backoffKey, credentialIdentity, http.MethodGet, path, false, now)
+	if err != nil {
 		return "", false, 0, err
 	}
+	defer releaseBudget(0, false)
 
 	url, err := c.restURL(path)
 	if err != nil {
@@ -388,7 +390,8 @@ func (c *Client) restTextWithTokenRefresh(ctx context.Context, path, accept stri
 	}
 	connector.ReportProgress(ctx)
 	receivedAt := time.Now()
-	c.recordRESTRateLimitFromHeaders(ctx, backoffKey, credentialIdentity, http.MethodGet, path, resp.StatusCode, resp.Header, raw, receivedAt, false)
+	observedCore := c.recordRESTRateLimitFromHeaders(ctx, backoffKey, credentialIdentity, http.MethodGet, path, resp.StatusCode, resp.Header, raw, receivedAt, false)
+	releaseBudget(resp.StatusCode, observedCore)
 	c.logRESTResponse(ctx, "github rest text response", http.MethodGet, path, family, resp.StatusCode)
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		responseErr := classifyStatusAt(resp.StatusCode, resp.Header, raw, receivedAt)
@@ -530,7 +533,8 @@ func (c *Client) restWithTokenRefresh(ctx context.Context, method string, path s
 		)
 		return nil, err
 	}
-	if err := c.restBudgetPolicyError(ctx, credentialIdentity, method, path, conditional, now); err != nil {
+	releaseBudget, err := c.admitRESTBudget(ctx, backoffKey, credentialIdentity, method, path, conditional, now)
+	if err != nil {
 		c.logger.DebugContext(ctx, "github rest request deferred",
 			"method", strings.ToUpper(strings.TrimSpace(method)),
 			"path", path,
@@ -540,6 +544,7 @@ func (c *Client) restWithTokenRefresh(ctx context.Context, method string, path s
 		)
 		return nil, err
 	}
+	defer releaseBudget(0, false)
 
 	var requestBody io.Reader
 	if body != nil {
@@ -570,11 +575,6 @@ func (c *Client) restWithTokenRefresh(ctx context.Context, method string, path s
 
 	family := restEndpointFamily(method, path)
 	trackerRead := restTrackerRead(method, family)
-	if restEndpointRateLimitResource(family) == "core" {
-		if err := c.chargeRESTCore(ctx, backoffKey, time.Now()); err != nil {
-			return nil, err
-		}
-	}
 	c.logRESTRequest(ctx, "github rest request", method, path, family, body != nil)
 	resp, finishHTTP, err := timedHTTPAttempt(attribution, c.httpClient, req, true, true)
 	if err != nil {
@@ -598,7 +598,8 @@ func (c *Client) restWithTokenRefresh(ctx context.Context, method string, path s
 	}
 	connector.ReportProgress(ctx)
 	receivedAt := time.Now()
-	c.recordRESTRateLimitFromHeaders(ctx, backoffKey, credentialIdentity, method, path, resp.StatusCode, resp.Header, raw, receivedAt, conditional)
+	observedCore := c.recordRESTRateLimitFromHeaders(ctx, backoffKey, credentialIdentity, method, path, resp.StatusCode, resp.Header, raw, receivedAt, conditional)
+	releaseBudget(resp.StatusCode, observedCore)
 	if repository := branchRulesRepository(method, path); repository != "" {
 		if branchRulesUnavailableOnPlan(resp.StatusCode, raw) {
 			c.recordBranchRulesAvailability(ctx, repository, true)
@@ -1018,9 +1019,15 @@ func normalizeRESTBudgetPolicy(policy RESTBudgetPolicy) RESTBudgetPolicy {
 }
 
 func (c *Client) restBudgetPolicyError(ctx context.Context, credentialIdentity string, method string, path string, conditional bool, now time.Time) error {
+	_, err := c.admitRESTBudgetPolicy(ctx, credentialIdentity, method, path, conditional, now)
+	return err
+}
+
+func (c *Client) admitRESTBudgetPolicy(ctx context.Context, credentialIdentity string, method string, path string, conditional bool, now time.Time) (func(), error) {
+	noop := func() {}
 	family := restEndpointFamily(method, path)
 	if !restFanoutEndpointFamily(family) {
-		return nil
+		return noop, nil
 	}
 
 	c.mu.Lock()
@@ -1048,7 +1055,7 @@ func (c *Client) restBudgetPolicyError(ctx context.Context, credentialIdentity s
 			if !allowed {
 				c.restScope(ctx).Record(family, "fanout-deferred")
 				c.recordRESTBudgetThrottleLocked(credentialIdentity, method, path, family, budgetScope, restBudgetGateFanoutCap, fanoutUnits, rateLimit, hasRateLimit, now)
-				return &RESTFanoutDeferralError{
+				return noop, &RESTFanoutDeferralError{
 					EndpointFamily: family,
 					BudgetScope:    budgetScope,
 					FanoutCount:    float64(fanoutUnits) / float64(restFanoutCostUnitsPerRequest),
@@ -1060,7 +1067,7 @@ func (c *Client) restBudgetPolicyError(ctx context.Context, credentialIdentity s
 		} else if fanoutUnits+requestCost > maxUnits {
 			c.restScope(ctx).Record(family, "fanout-deferred")
 			c.recordRESTBudgetThrottleLocked(credentialIdentity, method, path, family, budgetScope, restBudgetGateFanoutCap, fanoutUnits, rateLimit, hasRateLimit, now)
-			return &RESTFanoutDeferralError{
+			return noop, &RESTFanoutDeferralError{
 				EndpointFamily: family,
 				BudgetScope:    budgetScope,
 				FanoutCount:    float64(fanoutUnits) / float64(restFanoutCostUnitsPerRequest),
@@ -1080,16 +1087,24 @@ func (c *Client) restBudgetPolicyError(ctx context.Context, credentialIdentity s
 		}
 		c.restScope(ctx).Record(family, "reserve-refused")
 		c.recordRESTBudgetThrottleLocked(credentialIdentity, method, path, family, budgetScope, restBudgetGateReserve, fanoutUnits, rateLimit, hasRateLimit, now)
-		return &StatusError{
+		return noop, &StatusError{
 			StatusCode: http.StatusTooManyRequests,
 			Body:       "REST remaining budget is reserved for shared GitHub work",
 			Err:        ErrRESTBudgetReserved,
 		}
 	}
+	if reservedScoped {
+		return func() { budget.Add(-requestCost) }, nil
+	}
 	if !scoped {
 		c.restFanoutUnits += requestCost
+		return func() {
+			c.mu.Lock()
+			c.restFanoutUnits = max(0, c.restFanoutUnits-requestCost)
+			c.mu.Unlock()
+		}, nil
 	}
-	return nil
+	return noop, nil
 }
 
 func RESTResourceReserve(resource string, coreReserve int64) int64 {
@@ -1206,7 +1221,7 @@ func (c *Client) rememberRESTBackoffKey(backoffKey string) {
 	c.mu.Unlock()
 }
 
-func (c *Client) recordRESTRateLimitFromHeaders(ctx context.Context, backoffKey string, credentialIdentity string, method string, path string, status int, headers http.Header, body []byte, now time.Time, conditional bool) {
+func (c *Client) recordRESTRateLimitFromHeaders(ctx context.Context, backoffKey string, credentialIdentity string, method string, path string, status int, headers http.Header, body []byte, now time.Time, conditional bool) bool {
 	limit, hasLimit := int64Header(headers, "X-RateLimit-Limit")
 	used, hasUsed := int64Header(headers, "X-RateLimit-Used")
 	remaining, hasRemaining := int64Header(headers, "X-RateLimit-Remaining")
@@ -1231,8 +1246,10 @@ func (c *Client) recordRESTRateLimitFromHeaders(ctx context.Context, backoffKey 
 	if hasReset {
 		resetAt = time.Unix(reset, 0).UTC()
 	}
+	observedCore := false
 	if resource == "core" && hasLimit && hasRemaining && hasReset && limit > 0 && remaining >= 0 && remaining <= limit && resetAt.After(now) {
 		c.restBackoffs.observeCoreQuota(backoffKey, remaining, resetAt)
+		observedCore = true
 	}
 
 	c.mu.Lock()
@@ -1394,6 +1411,7 @@ func (c *Client) recordRESTRateLimitFromHeaders(ctx context.Context, backoffKey 
 			"remaining", remaining,
 		)
 	}
+	return observedCore
 }
 
 func (c *Client) recordRateLimitFromData(ctx context.Context, data json.RawMessage, queryType string, now time.Time) bool {
