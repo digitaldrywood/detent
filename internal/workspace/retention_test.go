@@ -560,17 +560,17 @@ func TestRetentionCompletedResidue(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 9, 14, 12, 0, 0, 0, time.UTC)
 	for _, test := range []struct {
-		name     string
-		foreign  bool
-		checkout bool
-		age      time.Duration
-		remove   bool
-		wantErr  bool
+		name          string
+		foreign       bool
+		checkout      bool
+		age           time.Duration
+		wantErr       bool
+		wantPreserved bool
 	}{
-		{name: "expired residue", age: 8 * 24 * time.Hour, remove: true},
+		{name: "expired replacement residue preserved", age: 8 * 24 * time.Hour, wantErr: true, wantPreserved: true},
 		{name: "recent residue", age: 30 * time.Minute},
 		{name: "foreign git workspace", foreign: true, age: 8 * 24 * time.Hour, wantErr: true},
-		{name: "checkout files remain", checkout: true, age: 8 * 24 * time.Hour, wantErr: true},
+		{name: "checkout files remain", checkout: true, age: 8 * 24 * time.Hour, wantErr: true, wantPreserved: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -584,7 +584,12 @@ func TestRetentionCompletedResidue(t *testing.T) {
 				t.Fatal(err)
 			}
 			runGit(t, backend.sourceRoot, "worktree", "remove", "--force", info.Path)
-			retentionFixture(t, filepath.Join(info.Path, ".detent", "tmp", "residue.tmp"), now)
+			residuePath := filepath.Join(info.Path, ".detent", "tmp", "residue.tmp")
+			retentionFixture(t, residuePath, now)
+			wantBytes, err := os.ReadFile(residuePath)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if test.foreign {
 				runGit(t, info.Path, "init")
 			}
@@ -596,17 +601,17 @@ func TestRetentionCompletedResidue(t *testing.T) {
 			}}
 			total, err := backend.SweepRetention(t.Context(), request)
 			if (err != nil) != test.wantErr {
-				t.Fatalf("sweep error=%v", err)
+				t.Fatalf("sweep error=%v wantErr=%v", err, test.wantErr)
 			}
-			_, err = os.Stat(info.Path)
-			if errors.Is(err, fs.ErrNotExist) != test.remove {
-				t.Fatalf("remove=%v stat=%v total=%+v", test.remove, err, total)
+			if test.wantPreserved && !errors.Is(err, ErrWorkspacePreserved) {
+				t.Fatalf("sweep error=%v, want ErrWorkspacePreserved", err)
 			}
-			if !test.remove {
-				return
+			gotBytes, readErr := os.ReadFile(residuePath)
+			if readErr != nil || !bytes.Equal(gotBytes, wantBytes) {
+				t.Fatalf("replacement residue lost or changed: content=%q err=%v total=%+v", string(gotBytes), readErr, total)
 			}
-			if total.Workspaces.Count != 1 || total.Workspaces.Bytes != 16 || total.Ownership.Count != 1 {
-				t.Fatalf("totals=%+v", total)
+			if total.Workspaces.Count != 0 || total.Ownership.Count != 0 {
+				t.Fatalf("unexpected removal totals=%+v", total)
 			}
 		})
 	}
@@ -1434,6 +1439,21 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		staleTmpIssue := Issue{ID: "wi_sub_stale_tmp", Identifier: "repo#103"}
+		staleTmpInfo, err := backend.Create(t.Context(), staleTmpIssue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, backend.sourceRoot, "worktree", "remove", "--force", staleTmpInfo.Path)
+		staleTmpKeepPath := filepath.Join(staleTmpInfo.Path, ".detent", "tmp", "keep.txt")
+		const staleTmpKeepContent = "operator replacement file under .detent/tmp\n"
+		if err := os.MkdirAll(filepath.Dir(staleTmpKeepPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(staleTmpKeepPath, []byte(staleTmpKeepContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
 		operatorPath := filepath.Join(backend.root, "operator-manual")
 		runGit(t, backend.sourceRoot, "worktree", "add", "-b", "operator/manual", operatorPath, "HEAD")
 		foreignPath := filepath.Join(backend.root, "foreign-repo")
@@ -1460,14 +1480,15 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 			Now: now,
 			Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
 				return map[string]time.Time{
-					issue.ID:      now.Add(-2 * time.Hour),
-					staleIssue.ID: now.Add(-2 * time.Hour),
+					issue.ID:         now.Add(-2 * time.Hour),
+					staleIssue.ID:    now.Add(-2 * time.Hour),
+					staleTmpIssue.ID: now.Add(-2 * time.Hour),
 				}, nil
 			},
 		}
 		totals, err := restarted.SweepRetention(t.Context(), request)
 		if !errors.Is(err, ErrWorkspacePreserved) {
-			t.Fatalf("restarted SweepRetention() error = %v, want ErrWorkspacePreserved for replacement .detent/notes.md", err)
+			t.Fatalf("restarted SweepRetention() error = %v, want ErrWorkspacePreserved for replacement directories", err)
 		}
 		if _, err := os.Stat(info.Path); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("owned checkout still exists: %v", err)
@@ -1483,6 +1504,9 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		}
 		if got, readErr := os.ReadFile(staleNotePath); readErr != nil || string(got) != staleNoteContent {
 			t.Fatalf("replacement .detent/notes.md lost or changed: content=%q err=%v", string(got), readErr)
+		}
+		if got, readErr := os.ReadFile(staleTmpKeepPath); readErr != nil || string(got) != staleTmpKeepContent {
+			t.Fatalf("replacement .detent/tmp/keep.txt lost or changed: content=%q err=%v", string(got), readErr)
 		}
 		if totals.Workspaces.Count != 1 || totals.Workspaces.Bytes == 0 || totals.Attempts.Count != 1 || totals.Attempts.Bytes == 0 || totals.Ownership.Count != 1 {
 			t.Fatalf("unexpected local cleanup reporting totals: %+v", totals)
@@ -2376,7 +2400,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 			issue := Issue{ID: fmt.Sprintf("wi_bounded_%03d", i), Identifier: fmt.Sprintf("repo#%d", 2000+i)}
 			key := issueKey(issue)
 			wsPath := filepath.Join(backend.root, key)
-			retentionFixture(t, filepath.Join(wsPath, ".detent", "tmp", "residue.tmp"), now.Add(-2*time.Hour))
+			retentionFixture(t, filepath.Join(WorkerScratchRoot(wsPath), "job.tmp"), now.Add(-2*time.Hour))
 			record := cleanupOwnershipRecord{
 				Schema:          cleanupOwnershipSchema,
 				Path:            wsPath,
@@ -2419,7 +2443,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		if len(pass1Issues) != maxOwnershipRegistryScans {
 			t.Fatalf("pass 1 discovered %d ownership records, want bounded %d", len(pass1Issues), maxOwnershipRegistryScans)
 		}
-		if totals1.Workspaces.Count != maxOwnershipRegistryScans || totals1.Ownership.Count != maxOwnershipRegistryScans {
+		if totals1.Attempts.Count != maxOwnershipRegistryScans || totals1.Ownership.Count != maxOwnershipRegistryScans {
 			t.Fatalf("pass 1 unexpected totals: %+v", totals1)
 		}
 
@@ -2434,7 +2458,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		if len(pass2Issues) != wantRemaining {
 			t.Fatalf("pass 2 discovered %d remaining records, want %d", len(pass2Issues), wantRemaining)
 		}
-		if totals2.Workspaces.Count != wantRemaining || totals2.Ownership.Count != wantRemaining {
+		if totals2.Attempts.Count != wantRemaining || totals2.Ownership.Count != wantRemaining {
 			t.Fatalf("pass 2 unexpected totals: %+v", totals2)
 		}
 

@@ -51,34 +51,15 @@ func (l *LocalGit) removeExpiredWorkspaceLocked(ctx context.Context, root *os.Ro
 	} else if statErr != nil {
 		return false, false, false, statErr
 	} else {
-		if record.WorktreeGitDir != "" {
-			pending, budgetExhausted, err := l.removeRecordedWorktreeCheckout(ctx, root, relativePath, fullPath, sourceCommonDir, *record, request, scratchBudget, total, attempts)
-			if err != nil {
-				return false, false, budgetExhausted, err
-			}
-			if pending {
-				return false, true, budgetExhausted, nil
-			}
-		} else {
-			if l.isSourceWorktree(ctx, fullPath) || l.isGitWorkspace(ctx, fullPath) {
-				return false, false, false, fmt.Errorf("retire owned worktree %s: ownership record missing worktree registration identity", fullPath)
-			}
-			if err := l.verifyDisposableDotDetentResidue(ctx, root, relativePath, fullPath); err != nil {
-				return false, false, false, err
-			}
-			pending, budgetExhausted, err := l.cleanupOwnedCheckoutScratch(ctx, root, relativePath, fullPath, request, scratchBudget, attempts)
-			if err != nil {
-				return false, false, budgetExhausted, err
-			}
-			if pending {
-				return false, true, budgetExhausted, nil
-			}
-			if err := l.uses.Stop(ctx, fullPath); err != nil {
-				return false, false, false, err
-			}
-			if err := removeRetentionPath(root, relativePath, total); err != nil {
-				return false, false, false, err
-			}
+		if record.WorktreeGitDir == "" {
+			return false, false, false, fmt.Errorf("retire owned worktree %s: %w: ownership record missing worktree registration identity", fullPath, ErrWorkspacePreserved)
+		}
+		pending, budgetExhausted, err := l.removeRecordedWorktreeCheckout(ctx, root, relativePath, fullPath, sourceCommonDir, *record, request, scratchBudget, total, attempts)
+		if err != nil {
+			return false, false, budgetExhausted, err
+		}
+		if pending {
+			return false, true, budgetExhausted, nil
 		}
 	}
 	jobTmpPending, jobTmpBudget, jobTmpErr := l.removeOwnedWorkspaceJobTmp(ctx, fullPath, request, attempts, scratchBudget)
@@ -173,7 +154,7 @@ func (l *LocalGit) removeRecordedWorktreeCheckout(
 		return false, false, fmt.Errorf("retire owned worktree %s: %w", cleanFullPath, err)
 	}
 	if !gitFileExists {
-		return l.removeDotDetentResidueOnly(ctx, root, relativePath, cleanFullPath, record, request, scratchBudget, total, attempts)
+		return false, false, fmt.Errorf("retire owned worktree %s: %w: checkout missing verified .git identity", cleanFullPath, ErrWorkspacePreserved)
 	}
 	regExists, err := verifyOwnedWorktreeRegistration(sourceCommonDir, record.WorktreeGitDir, cleanFullPath, record.WorktreeIdentity)
 	if err != nil {
@@ -245,52 +226,6 @@ func (l *LocalGit) removeRecordedWorktreeCheckout(
 		)
 	}
 	return false, false, nil
-}
-
-func (l *LocalGit) verifyDisposableDotDetentResidue(ctx context.Context, root *os.Root, relativePath, fullPath string) error {
-	entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(relativePath))
-	if err != nil {
-		return err
-	}
-	if l.isGitWorkspace(ctx, fullPath) || len(entries) != 1 || entries[0].Name() != ".detent" || !entries[0].IsDir() || entries[0].Type()&fs.ModeSymlink != 0 {
-		return fmt.Errorf("cannot remove unmanaged workspace %s", fullPath)
-	}
-	detentEntries, err := fs.ReadDir(root.FS(), filepath.ToSlash(filepath.Join(relativePath, ".detent")))
-	if err != nil {
-		return err
-	}
-	for _, entry := range detentEntries {
-		childRel := ".detent/" + entry.Name()
-		if entry.Type()&fs.ModeSymlink != 0 || !entry.IsDir() || !isDisposableRuntimeDir(childRel) {
-			return fmt.Errorf("retire owned worktree %s: %w: directory contains unverified .detent entry %s", fullPath, ErrWorkspacePreserved, childRel)
-		}
-	}
-	return nil
-}
-
-func (l *LocalGit) removeDotDetentResidueOnly(
-	ctx context.Context,
-	root *os.Root,
-	relativePath, fullPath string,
-	record cleanupOwnershipRecord,
-	request RetentionRequest,
-	scratchBudget *int,
-	total, attempts *RemovalTotal,
-) (bool, bool, error) {
-	if _, err := os.Lstat(record.WorktreeGitDir); !errors.Is(err, fs.ErrNotExist) {
-		return false, false, fmt.Errorf("cannot remove workspace %s without .git identity while registration exists", fullPath)
-	}
-	if err := l.verifyDisposableDotDetentResidue(ctx, root, relativePath, fullPath); err != nil {
-		return false, false, err
-	}
-	pending, budgetExhausted, err := l.cleanupOwnedCheckoutScratch(ctx, root, relativePath, fullPath, request, scratchBudget, attempts)
-	if err != nil || pending {
-		return pending, budgetExhausted, err
-	}
-	if err := l.uses.Stop(ctx, fullPath); err != nil {
-		return false, false, err
-	}
-	return false, false, removeRetentionPath(root, relativePath, total)
 }
 
 func (l *LocalGit) retireMissingCheckoutRegistration(ctx context.Context, sourceCommonDir string, record cleanupOwnershipRecord) error {
