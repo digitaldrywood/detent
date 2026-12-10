@@ -246,19 +246,19 @@ func TestNativeClaimPreviewOversizedSchedulingInputs(t *testing.T) {
 		t.Fatalf("stale revision cursor status = %d, want 409", staleResp.Code)
 	}
 
-	t.Run("legacy runner receives final single-item page near 1 MiB without fragment header", func(t *testing.T) {
+	t.Run("legacy runner receives final single-item page at exact base 1 MiB limit without fragment header", func(t *testing.T) {
 		bf := hubfixture.NewDefaultNative(t, hubfixture.Config{})
 		legacyRunner := hubfixture.PrepareRunner(t, bf, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
 		legacyRunner.Enroll(t)
 		legacyRunner.ReportCapacity(t)
 
 		candidate := bf.Create(t, "Legacy boundary candidate")
+		if candidate.Actor.Kind == "" {
+			t.Fatal("expected created candidate to have non-empty actor kind")
+		}
 		req := tracker.NativeCapacityPreview{NativeClaim: tracker.NativeClaim{PolicyID: hubfixture.Policy().ID, MachineID: legacyRunner.Binding.MachineID}}
 
-		const (
-			pageLimit   = 1 << 20
-			itemsBudget = pageLimit - len(`],"next":9223372036854775807}`)
-		)
+		const pageLimit = 1 << 20
 		body := strings.Repeat("\x01", 170<<10) + "\n\n```detent-agent\nschema: 1\nmodel: example-legacy-boundary\n```\n\n" + candidate.Body
 		candidate.Body = body
 		candidate.Revision++
@@ -266,25 +266,47 @@ func TestNativeClaimPreviewOversizedSchedulingInputs(t *testing.T) {
 
 		probe := bf.Hub.Request(t, http.MethodPost, bf.Base+"/claims/preview", legacyRunner.Redemption.Credential, req)
 		hubfixture.RequireStatus(t, probe, http.StatusOK)
+		var probePage tracker.NativeCapacityPage
+		if err := json.Unmarshal(probe.Body.Bytes(), &probePage); err != nil {
+			t.Fatalf("decode probe page: %v", err)
+		}
+		if len(probePage.Items) != 1 {
+			t.Fatalf("probe items = %d, want 1", len(probePage.Items))
+		}
+		item := probePage.Items[0]
+		baseProjected := tracker.NativeIssue{
+			NativeReference: item.NativeReference, Title: item.Title, Body: item.Body, State: item.State,
+			Actor: tracker.Actor{PrincipalID: item.Actor.PrincipalID}, IssueContract: item.IssueContract,
+			ReleaseDelivery: item.ReleaseDelivery, ListChange: item.ListChange,
+			CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt, ClosedAt: item.ClosedAt, Terminal: item.Terminal,
+			Priority: item.Priority, Labels: item.Labels, Assignees: item.Assignees,
+			IgnoreDependencies: item.IgnoreDependencies, DependencyReady: item.DependencyReady, BlockersTruncated: item.BlockersTruncated,
+			Dependencies: item.Dependencies, Blockers: []tracker.NativeDependency{}, Dependents: item.Dependents, OmittedFields: item.OmittedFields,
+		}
+		if item.Provenance != nil {
+			baseProjected.Provenance = &tracker.Provenance{AuthorID: item.Provenance.AuthorID}
+		}
+		baseProjected.Revision++
+		var baseBuf bytes.Buffer
+		enc := json.NewEncoder(&baseBuf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(tracker.NativeCapacityPage{Items: []tracker.NativeIssue{baseProjected}}); err != nil {
+			t.Fatalf("encode base projected page: %v", err)
+		}
+		baseBytes := bytes.TrimSuffix(baseBuf.Bytes(), []byte("\n"))
+		delta := pageLimit - len(baseBytes)
+		if delta <= 0 {
+			t.Fatalf("unexpected non-positive base delta %d (baseBytes=%d)", delta, len(baseBytes))
+		}
 
-		candidate.Body += strings.Repeat("a", (pageLimit-20)-probe.Body.Len())
+		candidate.Body += strings.Repeat("a", delta)
 		candidate.Revision++
 		seedClaimPreviewRevision(t, bf, candidate)
 
-		projectedProbe := bf.Hub.Request(t, http.MethodPost, bf.Base+"/claims/preview", legacyRunner.Redemption.Credential, req)
-		hubfixture.RequireStatus(t, projectedProbe, http.StatusOK)
-
-		targetTotal := pageLimit - 8
-		if delta := targetTotal - projectedProbe.Body.Len(); delta > 0 {
-			candidate.Body += strings.Repeat("a", delta)
-			candidate.Revision++
-			seedClaimPreviewRevision(t, bf, candidate)
-		}
-
 		finalResp := bf.Hub.Request(t, http.MethodPost, bf.Base+"/claims/preview", legacyRunner.Redemption.Credential, req)
 		hubfixture.RequireStatus(t, finalResp, http.StatusOK)
-		if finalResp.Body.Len() > pageLimit || finalResp.Body.Len()-len(`]}`) <= itemsBudget {
-			t.Fatalf("final legacy boundary page length = %d, want prefix+item in (%d, %d]", finalResp.Body.Len(), itemsBudget, pageLimit-len(`]}`))
+		if finalResp.Body.Len() != pageLimit {
+			t.Fatalf("final legacy boundary page length = %d, want exact base limit %d", finalResp.Body.Len(), pageLimit)
 		}
 
 		var finalPage tracker.NativeCapacityPage
@@ -295,8 +317,8 @@ func TestNativeClaimPreviewOversizedSchedulingInputs(t *testing.T) {
 			t.Fatalf("final legacy page items=%d next=%d, want 1 and 0", len(finalPage.Items), finalPage.Next)
 		}
 		got := finalPage.Items[0]
-		if got.WorkItemID != candidate.WorkItemID || got.Body != candidate.Body || got.BodyRead != nil || got.Revision != candidate.Revision {
-			t.Fatalf("legacy boundary candidate lost body or metadata: id=%s bodyMatch=%t read=%+v rev=%d", got.WorkItemID, got.Body == candidate.Body, got.BodyRead, got.Revision)
+		if got.WorkItemID != candidate.WorkItemID || got.Body != candidate.Body || got.BodyRead != nil || got.Revision != candidate.Revision || got.Actor.Kind != "" || got.Actor.PrincipalID != candidate.Actor.PrincipalID {
+			t.Fatalf("legacy boundary candidate lost base projection: id=%s bodyMatch=%t read=%+v rev=%d actor=%+v", got.WorkItemID, got.Body == candidate.Body, got.BodyRead, got.Revision, got.Actor)
 		}
 	})
 }

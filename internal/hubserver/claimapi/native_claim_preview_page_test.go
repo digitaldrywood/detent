@@ -45,29 +45,28 @@ func TestNativeClaimPreviewPageOversizedBodyFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy runner accepts final single-item page between items budget and page limit", func(t *testing.T) {
+	t.Run("legacy runner accepts final single-item page at exact base 1 MiB limit", func(t *testing.T) {
 		probe := baseIssue("wi_boundary", 1, "")
-		probe.NativeIssue = schedulingPreviewIssue(probe.NativeIssue)
+		probe.NativeIssue = tracker.NativeIssue{
+			NativeReference: probe.NativeReference, Title: probe.Title, Body: probe.Body, State: probe.State,
+			Actor: tracker.Actor{PrincipalID: probe.Actor.PrincipalID}, IssueContract: probe.IssueContract,
+			ReleaseDelivery: probe.ReleaseDelivery, ListChange: probe.ListChange,
+			CreatedAt: probe.CreatedAt, UpdatedAt: probe.UpdatedAt, ClosedAt: probe.ClosedAt, Terminal: probe.Terminal,
+			Priority: probe.Priority, Labels: probe.Labels, Assignees: probe.Assignees,
+			IgnoreDependencies: probe.IgnoreDependencies, DependencyReady: probe.DependencyReady, BlockersTruncated: probe.BlockersTruncated,
+			Dependencies: probe.Dependencies, Dependents: probe.Dependents, OmittedFields: probe.OmittedFields,
+			Provenance: &tracker.Provenance{AuthorID: probe.Provenance.AuthorID},
+		}
 		baseEncoded, err := encodePreviewIssue(probe)
 		if err != nil {
-			t.Fatalf("encode probe: %v", err)
+			t.Fatalf("encode base probe: %v", err)
 		}
-		targetEncodedLen := nativePreviewPageLimit - 10 - len(nativePreviewPagePrefix)
-		padLen := targetEncodedLen - len(baseEncoded)
+		padLen := nativePreviewPageLimit - len(nativePreviewPagePrefix) - len(`]}`) - len(baseEncoded)
 		if padLen <= 0 {
 			t.Fatalf("unexpected non-positive padLen %d", padLen)
 		}
 		boundaryBody := strings.Repeat("b", padLen)
 		candidate := baseIssue("wi_boundary", 1, boundaryBody)
-		projected := candidate
-		projected.NativeIssue = schedulingPreviewIssue(projected.NativeIssue)
-		projectedEncoded, err := encodePreviewIssue(projected)
-		if err != nil {
-			t.Fatalf("encode boundary: %v", err)
-		}
-		if got := len(nativePreviewPagePrefix) + len(projectedEncoded); got <= nativePreviewItemsBudget || got+len(`]}`) > nativePreviewPageLimit {
-			t.Fatalf("boundary prefix+encoded = %d, want in (%d, %d]", got, nativePreviewItemsBudget, nativePreviewPageLimit-len(`]}`))
-		}
 
 		page := nativeClaimPreviewPage(nativePreviewPagePrefix)
 		page, added, err := page.add(candidate, nil)
@@ -78,8 +77,8 @@ func TestNativeClaimPreviewPageOversizedBodyFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("finish final boundary page: %v", err)
 		}
-		if len(raw) > nativePreviewPageLimit {
-			t.Fatalf("encoded page %d bytes exceeds limit %d", len(raw), nativePreviewPageLimit)
+		if len(raw) != nativePreviewPageLimit {
+			t.Fatalf("encoded page %d bytes, want exact limit %d", len(raw), nativePreviewPageLimit)
 		}
 		var decoded tracker.NativeCapacityPage
 		if err := json.Unmarshal(raw, &decoded); err != nil {
@@ -88,8 +87,8 @@ func TestNativeClaimPreviewPageOversizedBodyFallback(t *testing.T) {
 		if len(decoded.Items) != 1 || decoded.Next != 0 {
 			t.Fatalf("decoded items=%d next=%d, want 1 item and next=0", len(decoded.Items), decoded.Next)
 		}
-		if decoded.Items[0].Body != boundaryBody || decoded.Items[0].BodyRead != nil {
-			t.Fatalf("legacy boundary item lost complete body: len=%d read=%+v", len(decoded.Items[0].Body), decoded.Items[0].BodyRead)
+		if decoded.Items[0].Body != boundaryBody || decoded.Items[0].BodyRead != nil || decoded.Items[0].Actor.Kind != "" || decoded.Items[0].Actor.PrincipalID != "user_example" {
+			t.Fatalf("legacy boundary item lost base projection: bodyMatch=%t read=%+v actor=%+v", decoded.Items[0].Body == boundaryBody, decoded.Items[0].BodyRead, decoded.Items[0].Actor)
 		}
 	})
 

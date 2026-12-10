@@ -53,7 +53,7 @@ func (p nativeClaimPreviewPage) add(issue nativeClaimPreviewIssue, bodyRead func
 		return nil, false, err
 	}
 	if len(nativePreviewPagePrefix)+len(encoded) > nativePreviewItemsBudget {
-		issue.NativeIssue = schedulingPreviewIssue(issue.NativeIssue)
+		issue.NativeIssue = schedulingPreviewIssue(issue.NativeIssue, bodyRead != nil)
 		encoded, err = encodePreviewIssue(issue)
 		if err != nil {
 			return nil, false, err
@@ -85,10 +85,14 @@ func (p nativeClaimPreviewPage) add(issue nativeClaimPreviewIssue, bodyRead func
 	return append(p, encoded...), true, nil
 }
 
-func schedulingPreviewIssue(issue tracker.NativeIssue) tracker.NativeIssue {
+func schedulingPreviewIssue(issue tracker.NativeIssue, includeActorKind bool) tracker.NativeIssue {
+	actor := tracker.Actor{PrincipalID: issue.Actor.PrincipalID}
+	if includeActorKind {
+		actor.Kind = issue.Actor.Kind
+	}
 	projected := tracker.NativeIssue{
 		NativeReference: issue.NativeReference, Title: issue.Title, Body: issue.Body, State: issue.State,
-		Actor: tracker.Actor{Kind: issue.Actor.Kind, PrincipalID: issue.Actor.PrincipalID}, IssueContract: issue.IssueContract,
+		Actor: actor, IssueContract: issue.IssueContract,
 		ReleaseDelivery: issue.ReleaseDelivery, ListChange: issue.ListChange,
 		CreatedAt: issue.CreatedAt, UpdatedAt: issue.UpdatedAt, ClosedAt: issue.ClosedAt, Terminal: issue.Terminal,
 		Priority: issue.Priority, Labels: issue.Labels, Assignees: issue.Assignees,
