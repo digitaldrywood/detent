@@ -267,9 +267,13 @@ func (s *Scheduler) AdoptClaim(ctx context.Context, issue connector.Issue, _ tim
 	s.mu.Lock()
 	lease, ok := s.claims[strings.TrimSpace(issue.ID)]
 	var localDeadline time.Time
+	var nativeLease tracker.NativeLease
+	var hasNativeLease bool
 	if native, exists := s.nativeClaims[strings.TrimSpace(issue.ID)]; exists {
 		issue.IsolationPolicy = native.lease.IsolationPolicy
 		localDeadline = native.deadline
+		nativeLease = native.lease
+		hasNativeLease = true
 	}
 	s.mu.Unlock()
 	if !ok {
@@ -280,6 +284,10 @@ func (s *Scheduler) AdoptClaim(ctx context.Context, issue connector.Issue, _ tim
 	}
 	claimed := claimedIssue(issue, lease)
 	claimed.LocalLeaseDeadline = localDeadline
+	if hasNativeLease {
+		claimed.LeaseID = string(nativeLease.ID)
+		claimed.FencingToken = int64(nativeLease.FencingToken)
+	}
 	return claimed, nil
 }
 

@@ -2205,11 +2205,23 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 	progress := newWorkerProgress(running, store.WorkAttemptHeartbeat{}, nil, o.cfg.OutputTruncationMaxBytes)
 	running.progress = progress
 	o.validatorRuns[identity.Key] = running
+	o.validatorMu.Unlock()
+
+	probeIssueID := "validator:" + identity.IssueID
+	var claimedProbe BackendOutage
 	if capacityProbeKey != "" {
-		o.markBackendCapacityProbe(ctx, state, capacityProbeKey, "validator:"+identity.IssueID, now)
+		var probeClaimed bool
+		claimedProbe, probeClaimed = o.markBackendCapacityProbeWithLease(ctx, state, capacityProbeKey, probeIssueID, "", 0, now)
+		if !probeClaimed {
+			o.validatorMu.Lock()
+			delete(o.validatorRuns, identity.Key)
+			o.validatorMu.Unlock()
+			progress.close()
+			o.syncProviderOutagesFromHub(ctx, state, now)
+			return
+		}
 	}
 	o.validatorWG.Add(1)
-	o.validatorMu.Unlock()
 
 	selectorContext := o.cfg.SelectorContext
 	retryConfig := Config{
@@ -2260,6 +2272,8 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 						Scope:         capacityScope,
 						ProbeErr:      err,
 						CapacityProbe: true,
+						ProbeIssueID:  probeIssueID,
+						ProbeAttempt:  claimedProbe.ProbeAttempts,
 						CompletedAt:   completedAt,
 					})
 				}
@@ -2288,6 +2302,8 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 						Scope:         capacityErr.Scope,
 						CapacityErr:   capacityErr,
 						CapacityProbe: capacityProbeKey != "",
+						ProbeIssueID:  probeIssueID,
+						ProbeAttempt:  claimedProbe.ProbeAttempts,
 						CompletedAt:   completedAt,
 					})
 					return
@@ -2297,6 +2313,8 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 					Scope:         capacityErr.Scope,
 					CapacityErr:   capacityErr,
 					CapacityProbe: capacityProbeKey != "",
+					ProbeIssueID:  probeIssueID,
+					ProbeAttempt:  claimedProbe.ProbeAttempts,
 					CompletedAt:   completedAt,
 				})
 				return
@@ -2349,6 +2367,8 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 					Scope:         capacityScope,
 					ProbeErr:      err,
 					CapacityProbe: true,
+					ProbeIssueID:  probeIssueID,
+					ProbeAttempt:  claimedProbe.ProbeAttempts,
 					CompletedAt:   completedAt,
 				})
 			}
@@ -2359,6 +2379,8 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 			o.publishValidatorCapacityEvent(ctx, validatorCapacityEvent{
 				Scope:         capacityScope,
 				CapacityProbe: true,
+				ProbeIssueID:  probeIssueID,
+				ProbeAttempt:  claimedProbe.ProbeAttempts,
 				CompletedAt:   completedAt,
 			})
 		}

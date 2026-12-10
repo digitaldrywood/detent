@@ -1575,7 +1575,7 @@ func TestOperatorCapacityRecoveryModes(t *testing.T) {
 			if _, _, blocked := orch.backendCapacityDispatch(&state, runpkg.RunRequest{}, now); !blocked {
 				t.Fatal("renewed outage permits dispatch")
 			}
-			orch.completeBackendCapacityRecovery(t.Context(), &state, scope.Key(), renewed, now.Add(time.Hour), "live_status")
+			orch.completeBackendCapacityRecovery(t.Context(), &state, scope.Key(), renewed, Running{}, now.Add(time.Hour), "live_status")
 			_, first, _ := tryReserveDispatchRecovery(&state, "new-one", now.Add(time.Hour))
 			_, second, _ := tryReserveDispatchRecovery(&state, "new-two", now.Add(time.Hour))
 			if !first || second {

@@ -258,15 +258,131 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		t.Fatalf("second probe claim = %+v, want runnerA2 lease %s attempt 2", listClaim2.Items, lease2.ID)
 	}
 
-	// Runner A2 recovers the outage; both runners see it cleared.
+	// Idempotent claim_probe for the already-granted native lease succeeds without incrementing attempts.
+	idempotentRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:       "claim_probe",
+		Scope:        codexScope,
+		ProbeIssueID: string(issueA2.WorkItemID),
+		LeaseID:      lease2.ID,
+		FencingToken: int64(lease2.FencingToken),
+	})
+	requireNativeStatus(t, idempotentRec, http.StatusOK)
+	var idempotentResp tracker.ProviderOutageMutationResponse
+	decodeHubResponse(t, idempotentRec, &idempotentResp)
+	if idempotentResp.Outage == nil || idempotentResp.Outage.ProbeAttempts != 2 || idempotentResp.Outage.ProbeLeaseID != string(lease2.ID) || idempotentResp.Outage.ProbeFencingToken != int64(lease2.FencingToken) {
+		t.Fatalf("idempotent claim_probe = %+v, want lease2 attempt 2", idempotentResp.Outage)
+	}
+
+	// Late probe completions from expired owner runner A1 must not clear or alter runner A2's reservation.
+	lateMutations := []tracker.ProviderOutageMutation{
+		{
+			Action:       "release_probe",
+			Scope:        codexScope,
+			ProbeIssueID: string(issueA1.WorkItemID),
+			LeaseID:      lease1.ID,
+			FencingToken: int64(lease1.FencingToken),
+			ProbeAttempt: 1,
+		},
+		{
+			Action:          "defer_probe",
+			Scope:           codexScope,
+			ProbeIssueID:    string(issueA1.WorkItemID),
+			LeaseID:         lease1.ID,
+			FencingToken:    int64(lease1.FencingToken),
+			ProbeAttempt:    1,
+			LastProbeResult: "failed",
+			LastProbeDetail: "late runner A1 failure",
+		},
+		{
+			Action:        "report",
+			Scope:         codexScope,
+			Kind:          "http_503",
+			ErrorType:     "provider_outage",
+			Reason:        "late runner A1 probe 503",
+			CapacityProbe: true,
+			ProbeIssueID:  string(issueA1.WorkItemID),
+			LeaseID:       lease1.ID,
+			FencingToken:  int64(lease1.FencingToken),
+			ProbeAttempt:  1,
+		},
+		{
+			Action:        "recover",
+			Scope:         codexScope,
+			CapacityProbe: true,
+			ProbeIssueID:  string(issueA1.WorkItemID),
+			LeaseID:       lease1.ID,
+			FencingToken:  int64(lease1.FencingToken),
+			ProbeAttempt:  1,
+		},
+	}
+	for _, mutation := range lateMutations {
+		lateRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, mutation)
+		if lateRec.Code != http.StatusConflict {
+			t.Fatalf("late %s from expired owner status = %d, want 409 (body=%s)", mutation.Action, lateRec.Code, lateRec.Body.String())
+		}
+	}
+	var listAfterLate tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listAfterLate)
+	if len(listAfterLate.Items) != 1 {
+		t.Fatalf("outage list after late results = %+v, want 1", listAfterLate.Items)
+	}
+	retained := listAfterLate.Items[0]
+	if retained.ProbeIssueID != string(issueA2.WorkItemID) || retained.ProbeRunnerID != runnerA2.binding.RunnerID || retained.ProbeLeaseID != string(lease2.ID) || retained.ProbeFencingToken != int64(lease2.FencingToken) || !retained.ProbeExpiresAt.Equal(lease2.ExpiresAt) || retained.ProbeAttempts != 2 {
+		t.Fatalf("runner A2 reservation altered by late A1 result: %+v, want issue=%s runner=%s lease=%s token=%d expires=%s attempt=2", retained, issueA2.WorkItemID, runnerA2.binding.RunnerID, lease2.ID, lease2.FencingToken, lease2.ExpiresAt)
+	}
+
+	// Runner A2 recovers the outage with its claimed probe ownership; both runners see it cleared.
 	recoverRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, tracker.ProviderOutageMutation{
-		Action: "recover",
-		Scope:  codexScope,
+		Action:        "recover",
+		Scope:         codexScope,
+		CapacityProbe: true,
+		ProbeIssueID:  string(issueA2.WorkItemID),
+		LeaseID:       lease2.ID,
+		FencingToken:  int64(lease2.FencingToken),
+		ProbeAttempt:  2,
 	})
 	requireNativeStatus(t, recoverRec, http.StatusOK)
 	var listAfterRecover tracker.ProviderOutageList
 	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, nil), &listAfterRecover)
 	if len(listAfterRecover.Items) != 0 {
 		t.Fatalf("outages after recovery = %+v, want empty", listAfterRecover.Items)
+	}
+
+	// Persisted live capacity observation (quota_read_unsupported) survives across replacement runners.
+	resetAt := getNow().Add(30 * time.Minute)
+	quotaRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:    "report",
+		Scope:     codexScope,
+		Kind:      "usage_limit",
+		ErrorType: "usage_limit",
+		Billing:   "metered",
+		Reason:    "metered quota exhausted",
+		ResetAt:   &resetAt,
+	})
+	requireNativeStatus(t, quotaRec, http.StatusOK)
+	var quotaResp tracker.ProviderOutageMutationResponse
+	decodeHubResponse(t, quotaRec, &quotaResp)
+	if quotaResp.Outage == nil || quotaResp.Outage.ProbeDueReason != "waiting_for_provider_status" {
+		t.Fatalf("initial metered outage = %+v, want waiting_for_provider_status", quotaResp.Outage)
+	}
+	setNow(quotaResp.Outage.NextProbeAt)
+	obsRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:               "observe_status",
+		Scope:                codexScope,
+		QuotaReadUnsupported: true,
+		LastProbeResult:      "status_unknown",
+		LastProbeDetail:      "provider capacity read unavailable",
+	})
+	requireNativeStatus(t, obsRec, http.StatusOK)
+	var listObserved tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listObserved)
+	if len(listObserved.Items) != 1 || !listObserved.Items[0].QuotaReadUnsupported || listObserved.Items[0].ProbeAttempts != 1 || listObserved.Items[0].ProbeDueReason != "waiting_for_next_probe" || !listObserved.Items[0].NextProbeAt.Equal(quotaResp.Outage.ResumeAt) {
+		t.Fatalf("replacement observed read = %+v, want quota_read_unsupported attempt 1 waiting_for_next_probe at %s", listObserved.Items, quotaResp.Outage.ResumeAt)
+	}
+	setNow(quotaResp.Outage.ResumeAt)
+	var listObservedDue tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listObservedDue)
+	if len(listObservedDue.Items) != 1 || !listObservedDue.Items[0].ProbeEligible || listObservedDue.Items[0].ProbeDueReason != "next_probe_due" {
+		t.Fatalf("replacement observed due read = %+v, want eligible next_probe_due", listObservedDue.Items)
 	}
 }

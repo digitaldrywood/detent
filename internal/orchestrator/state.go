@@ -205,6 +205,9 @@ type Running struct {
 	RSSObservedAt               time.Time
 	CapacityScope               backendcapacity.Scope
 	CapacityProbe               bool
+	CapacityProbeLeaseID        string
+	CapacityProbeFencingToken   int64
+	CapacityProbeAttempt        int
 	ForgeProbeHost              string
 	ForgeWriteCompleted         bool
 	ModelPermitExempt           bool
@@ -225,6 +228,8 @@ type Claimed struct {
 	Issue              connector.Issue
 	ClaimedAt          time.Time
 	Owner              string
+	LeaseID            string
+	FencingToken       int64
 	LeaseRenewedAt     time.Time
 	LeaseExpiresAt     time.Time
 	LocalLeaseDeadline time.Time

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,9 +17,32 @@ import (
 
 type memoryHubProviderOutageScheduling struct {
 	SchedulingSource
-	mu      sync.Mutex
-	now     func() time.Time
-	outages map[string]providercapacity.Outage
+	mu           sync.Mutex
+	now          func() time.Time
+	outages      map[string]providercapacity.Outage
+	claimsByID   map[string]Claimed
+	releasedIDs  []string
+}
+
+func (m *memoryHubProviderOutageScheduling) HeartbeatInterval() time.Duration {
+	return 0
+}
+
+func (m *memoryHubProviderOutageScheduling) AdoptClaim(_ context.Context, issue connector.Issue, now time.Time) (Claimed, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if claim, ok := m.claimsByID[issue.ID]; ok {
+		claim.Issue = cloneIssue(issue)
+		return claim, nil
+	}
+	return Claimed{Issue: cloneIssue(issue), ClaimedAt: now}, nil
+}
+
+func (m *memoryHubProviderOutageScheduling) ReleaseClaim(_ context.Context, issueID string, _ string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.releasedIDs = append(m.releasedIDs, issueID)
+	return nil
 }
 
 func (m *memoryHubProviderOutageScheduling) ListProviderOutages(_ context.Context, _ string) (tracker.ProviderOutageList, error) {
@@ -51,6 +75,9 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		outage.Kind = mutation.Kind
 		outage.Reason = mutation.Reason
 		outage.LastObservedAt = now
+		if mutation.ResetAt != nil {
+			outage.ResetAt = mutation.ResetAt.UTC()
+		}
 		if mutation.ResumeAt != nil {
 			outage.ResumeAt = mutation.ResumeAt.UTC()
 		}
@@ -60,10 +87,42 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		m.outages[key] = outage
 		eval := outage.EvaluateProbe(now)
 		return tracker.ProviderOutageMutationResponse{Outage: &eval, ServerTime: now}, nil
+	case "observe_status":
+		outage, ok := m.outages[key]
+		if !ok {
+			return tracker.ProviderOutageMutationResponse{ServerTime: now}, nil
+		}
+		if outage.ProbeClaimActive(now) {
+			eval := outage.EvaluateProbe(now)
+			return tracker.ProviderOutageMutationResponse{Outage: &eval, ServerTime: now}, nil
+		}
+		observedAt := now
+		if mutation.ObservedAt != nil && !mutation.ObservedAt.IsZero() {
+			observedAt = mutation.ObservedAt.UTC()
+		}
+		outage.LastProbeAt = observedAt
+		outage.QuotaReadUnsupported = mutation.QuotaReadUnsupported
+		if mutation.NextProbeAt != nil && !mutation.NextProbeAt.IsZero() {
+			outage.NextProbeAt = mutation.NextProbeAt.UTC()
+		}
+		outage.ProbeAttempts++
+		outage.LastProbeResult = mutation.LastProbeResult
+		outage.LastProbeDetail = mutation.LastProbeDetail
+		m.outages[key] = outage
+		eval := outage.EvaluateProbe(now)
+		return tracker.ProviderOutageMutationResponse{Outage: &eval, ServerTime: now}, nil
 	case "claim_probe":
 		outage, ok := m.outages[key]
 		if !ok {
 			return tracker.ProviderOutageMutationResponse{}, errors.New("not found")
+		}
+		if mutation.LeaseID != "" && mutation.FencingToken > 0 &&
+			outage.ProbeIssueID == mutation.ProbeIssueID &&
+			outage.ProbeLeaseID == string(mutation.LeaseID) &&
+			outage.ProbeFencingToken == mutation.FencingToken &&
+			outage.ProbeClaimActive(now) {
+			claimed := outage.EvaluateProbe(now)
+			return tracker.ProviderOutageMutationResponse{Outage: &claimed, ServerTime: now}, nil
 		}
 		eval := outage.EvaluateProbe(now)
 		if !eval.ProbeEligible {
@@ -71,6 +130,8 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		}
 		outage.ProbeIssueID = mutation.ProbeIssueID
 		outage.ProbeRunnerID = "runner-1"
+		outage.ProbeLeaseID = string(mutation.LeaseID)
+		outage.ProbeFencingToken = mutation.FencingToken
 		outage.ProbeClaimedAt = now
 		outage.ProbeExpiresAt = now.Add(providercapacity.DefaultOutageProbeTTL)
 		outage.NextProbeAt = time.Time{}
@@ -155,5 +216,262 @@ func TestOrchestratorRecoversOutageAndClaimedProbeAcrossRestart(t *testing.T) {
 	expired := restartedState.BackendOutages[scope.Key()]
 	if expired.ProbeDueReason != "probe_claim_expired" {
 		t.Fatalf("expired ProbeDueReason = %q, want probe_claim_expired", expired.ProbeDueReason)
+	}
+}
+
+type probeLaunchCountingRunner struct {
+	starts  atomic.Int32
+	started chan runpkg.RunRequest
+	release chan struct{}
+}
+
+func (r *probeLaunchCountingRunner) Run(ctx context.Context, req runpkg.RunRequest) (runpkg.RunResult, error) {
+	r.starts.Add(1)
+	if r.started != nil {
+		r.started <- req
+	}
+	if r.release != nil {
+		select {
+		case <-r.release:
+		case <-ctx.Done():
+		}
+	}
+	return runpkg.RunResult{}, nil
+}
+
+func TestDispatchIssueHonorsRejectedProbeClaimAndNativeLeaseProbe(t *testing.T) {
+	t.Parallel()
+
+	current := time.Date(2026, 12, 9, 6, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return current }
+	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	hub := &memoryHubProviderOutageScheduling{
+		now:        clock,
+		claimsByID: map[string]Claimed{},
+	}
+	controller := backendCapacityTestController{scope: scope}
+	cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}, MaxConcurrentAgents: 2})
+
+	first := &Orchestrator{cfg: cfg, scheduling: hub, capacityController: controller, now: clock}
+	firstState := newState(cfg)
+	capacityErr, _ := backendcapacity.As(backendcapacity.NewError(
+		scope,
+		backendcapacity.Details{Type: backendcapacity.ErrorTypeProviderOutage, Kind: "http_503", Reason: "upstream 503"},
+		errors.New("unexpected status 503"),
+	))
+	recorded := first.registerBackendOutage(t.Context(), &firstState, capacityErr, current, false)
+
+	// Both runners observe the due deadline before either claims.
+	current = recorded.NextProbeAt
+	secondRunner := &probeLaunchCountingRunner{started: make(chan runpkg.RunRequest, 1), release: make(chan struct{})}
+	second, err := New(cfg, Dependencies{
+		Connector:  &hubSchedulingConnector{},
+		Scheduling: hub,
+		Runner:     secondRunner,
+		Now:        clock,
+	})
+	if err != nil {
+		t.Fatalf("New(second) error = %v", err)
+	}
+	second.capacityController = controller
+	secondState := newState(cfg)
+	second.refreshBackendCapacity(t.Context(), &secondState, current)
+
+	// First runner wins the Hub probe claim with a native lease.
+	claimedOutage, ok := first.markBackendCapacityProbeWithLease(t.Context(), &firstState, scope.Key(), "issue-probe-1", "lease-1", 7, current)
+	if !ok || claimedOutage.ProbeAttempts != 1 {
+		t.Fatalf("first runner failed to claim due probe: ok=%t outage=%+v", ok, claimedOutage)
+	}
+
+	// Second runner still has the stale pre-claim view and attempts dispatch; Hub rejects claim_probe so no worker starts.
+	issue2 := connector.Issue{ID: "issue-probe-2", Identifier: "ISSUE-2", State: "Todo"}
+	outcome := second.dispatchIssueWithGlobalGrant(t.Context(), &secondState, issue2, 1, current, "", false, false, nil, nil)
+	if outcome.reason != dispatchIssueFailureBackendCapacityPaused {
+		t.Fatalf("rejected probe dispatch reason = %q, want %q", outcome.reason, dispatchIssueFailureBackendCapacityPaused)
+	}
+	if secondRunner.starts.Load() != 0 || len(secondState.Running) != 0 {
+		t.Fatalf("rejected probe claim launched worker: starts=%d running=%d", secondRunner.starts.Load(), len(secondState.Running))
+	}
+	if len(hub.releasedIDs) != 1 || hub.releasedIDs[0] != issue2.ID {
+		t.Fatalf("released claims = %v, want [%s]", hub.releasedIDs, issue2.ID)
+	}
+	if synced := secondState.BackendOutages[scope.Key()]; synced.ProbeIssueID != "issue-probe-1" {
+		t.Fatalf("second runner did not sync winning probe claim: %+v", synced)
+	}
+
+	// First runner dispatches with the native lease that already owns the Hub probe claim:
+	// claim_probe succeeds idempotently without incrementing attempts and launches the worker.
+	firstRunner := &probeLaunchCountingRunner{started: make(chan runpkg.RunRequest, 1), release: make(chan struct{})}
+	defer close(firstRunner.release)
+	firstDispatcher, err := New(cfg, Dependencies{
+		Connector:  &hubSchedulingConnector{},
+		Scheduling: hub,
+		Runner:     firstRunner,
+		Now:        clock,
+	})
+	if err != nil {
+		t.Fatalf("New(firstDispatcher) error = %v", err)
+	}
+	firstDispatcher.capacityController = controller
+	// Seed pre-claim view (as if POST /claims granted the probe before dispatch ran).
+	firstState.BackendOutages[scope.Key()] = recorded
+	hub.claimsByID["issue-probe-1"] = Claimed{LeaseID: "lease-1", FencingToken: 7}
+	issue1 := connector.Issue{ID: "issue-probe-1", Identifier: "ISSUE-1", State: "Todo"}
+	firstOutcome := firstDispatcher.dispatchIssueWithGlobalGrant(t.Context(), &firstState, issue1, 1, current, "", false, false, nil, nil)
+	if !firstOutcome.dispatched {
+		t.Fatalf("native-lease probe dispatch failed: %+v", firstOutcome)
+	}
+	select {
+	case <-firstRunner.started:
+	case <-t.Context().Done():
+		t.Fatal("native-lease probe worker did not start")
+	}
+	running := firstState.Running[issue1.ID]
+	if !running.CapacityProbe || running.CapacityProbeLeaseID != "lease-1" || running.CapacityProbeFencingToken != 7 || running.CapacityProbeAttempt != 1 {
+		t.Fatalf("running probe metadata = %+v, want lease-1 token 7 attempt 1", running)
+	}
+	running.cancel()
+	<-running.done
+}
+
+func TestStartValidatorStageHonorsRejectedProbeClaim(t *testing.T) {
+	t.Parallel()
+
+	current := time.Date(2026, 12, 9, 6, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return current }
+	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	hub := &memoryHubProviderOutageScheduling{now: clock}
+	controller := backendCapacityTestController{scope: scope}
+	cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}})
+
+	first := &Orchestrator{cfg: cfg, scheduling: hub, capacityController: controller, now: clock}
+	firstState := newState(cfg)
+	capacityErr, _ := backendcapacity.As(backendcapacity.NewError(
+		scope,
+		backendcapacity.Details{Type: backendcapacity.ErrorTypeProviderOutage, Kind: "http_503", Reason: "upstream 503"},
+		errors.New("unexpected status 503"),
+	))
+	recorded := first.registerBackendOutage(t.Context(), &firstState, capacityErr, current, false)
+
+	current = recorded.NextProbeAt
+	validator := &backendCapacityTestValidator{requests: make(chan ValidatorRequest, 1)}
+	second := &Orchestrator{
+		cfg:                     cfg,
+		scheduling:              hub,
+		validator:               validator,
+		validatorCapacity:       controller,
+		validatorRuns:           map[string]Running{},
+		validatorResults:        map[string]validatorStageResult{},
+		validatorFailures:       map[string]validatorStageFailure{},
+		validatorCapacityEvents: make(chan validatorCapacityEvent, 1),
+		now:                     clock,
+		done:                    make(chan struct{}),
+	}
+	secondState := newState(cfg)
+	second.refreshBackendCapacity(t.Context(), &secondState, current)
+
+	if !first.markBackendCapacityProbe(t.Context(), &firstState, scope.Key(), "validator:issue-1", current) {
+		t.Fatal("first runner failed to claim validator probe")
+	}
+
+	issue := connector.Issue{
+		ID:          "issue-2",
+		State:       "In Progress",
+		PullRequest: &connector.PullRequest{HeadSHA: "head-2"},
+	}
+	second.startValidatorStage(t.Context(), &secondState, issue, current)
+	second.validatorWG.Wait()
+	select {
+	case req := <-validator.requests:
+		t.Fatalf("rejected validator probe claim started validator: %+v", req)
+	default:
+	}
+	if len(second.validatorRuns) != 0 {
+		t.Fatalf("validatorRuns not cleaned up after rejected probe claim: %+v", second.validatorRuns)
+	}
+	if synced := secondState.BackendOutages[scope.Key()]; synced.ProbeIssueID != "validator:issue-1" {
+		t.Fatalf("second runner did not sync winning validator probe claim: %+v", synced)
+	}
+}
+
+func TestOrchestratorPersistsUnsupportedCapacityReadAcrossRestart(t *testing.T) {
+	t.Parallel()
+
+	current := time.Date(2026, 12, 9, 6, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return current }
+	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	hub := &memoryHubProviderOutageScheduling{now: clock}
+	cfg := normalizeConfig(Config{BillingMode: "metered", ActiveStates: []string{"Todo", "In Progress"}})
+
+	var firstReads atomic.Int32
+	firstController := backendCapacityTestController{
+		scope: scope,
+		read: func(_ context.Context, _ backendcapacity.Scope, _ time.Time) (runpkg.CapacityObservation, error) {
+			firstReads.Add(1)
+			return runpkg.CapacityObservation{}, runpkg.ErrCapacityReadUnsupported
+		},
+	}
+	first := &Orchestrator{
+		cfg:                cfg,
+		scheduling:         hub,
+		capacityController: firstController,
+		capacityReader:     firstController,
+		now:                clock,
+	}
+	firstState := newState(cfg)
+
+	resetAt := current.Add(30 * time.Minute)
+	capacityErr, _ := backendcapacity.As(backendcapacity.NewError(
+		scope,
+		backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, Kind: "usage_limit", Reason: "metered quota exhausted", ResetAt: &resetAt},
+		errors.New("metered quota exhausted"),
+	))
+	recorded := first.registerBackendOutage(t.Context(), &firstState, capacityErr, current, false)
+	if recorded.ProbeDueReason != "waiting_for_provider_status" {
+		t.Fatalf("initial ProbeDueReason = %q, want waiting_for_provider_status", recorded.ProbeDueReason)
+	}
+
+	// Advance clock to NextProbeAt so first runner performs live capacity read and observes ErrCapacityReadUnsupported.
+	current = recorded.NextProbeAt
+	first.refreshBackendCapacity(t.Context(), &firstState, current)
+	if firstReads.Load() != 1 {
+		t.Fatalf("first runner status reads = %d, want 1", firstReads.Load())
+	}
+
+	// Replacement runner restarts with empty memory and its own capacity reader.
+	// It must recover the persisted unsupported-read decision from Hub without performing another status read.
+	var replacementReads atomic.Int32
+	replacementController := backendCapacityTestController{
+		scope: scope,
+		read: func(_ context.Context, _ backendcapacity.Scope, _ time.Time) (runpkg.CapacityObservation, error) {
+			replacementReads.Add(1)
+			return runpkg.CapacityObservation{}, runpkg.ErrCapacityReadUnsupported
+		},
+	}
+	replacement := &Orchestrator{
+		cfg:                cfg,
+		scheduling:         hub,
+		capacityController: replacementController,
+		capacityReader:     replacementController,
+		now:                clock,
+	}
+	replacementState := newState(cfg)
+	replacement.refreshBackendCapacity(t.Context(), &replacementState, current)
+	if replacementReads.Load() != 0 {
+		t.Fatalf("replacement runner performed redundant status read (%d) before delay elapsed", replacementReads.Load())
+	}
+	recovered, ok := replacementState.BackendOutages[scope.Key()]
+	if !ok {
+		t.Fatal("replacement runner did not recover outage after unsupported capacity read")
+	}
+	if !recovered.QuotaReadUnsupported || recovered.ProbeAttempts != 1 || !recovered.NextProbeAt.Equal(recorded.ResumeAt) || recovered.ProbeDueReason != "waiting_for_next_probe" {
+		t.Fatalf("replacement recovered outage = %+v, want QuotaReadUnsupported=true ProbeAttempts=1 NextProbeAt=%s waiting_for_next_probe", recovered, recorded.ResumeAt)
+	}
+
+	// Once ResumeAt arrives, replacement runner sees canary probe is eligible.
+	current = recorded.ResumeAt
+	eligible, dueAt, reason, _ := recovered.ProbeDecision(current)
+	if !eligible || !dueAt.Equal(recorded.ResumeAt) || reason != "next_probe_due" {
+		t.Fatalf("replacement ProbeDecision at ResumeAt = (%t, %s, %q), want eligible next_probe_due at %s", eligible, dueAt, reason, recorded.ResumeAt)
 	}
 }

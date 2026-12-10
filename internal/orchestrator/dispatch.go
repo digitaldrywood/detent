@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/activity"
+	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/budget"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -880,6 +881,38 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 		o.recordMergeFailed(state, issue, now, "work_attempt_start_failed", nil)
 		return dispatchIssueOutcome{reason: dispatchIssueFailureWorkAttemptStart}
 	}
+	var claimedProbe BackendOutage
+	if capacityProbeKey != "" {
+		var probeClaimed bool
+		claimedProbe, probeClaimed = o.markBackendCapacityProbeWithLease(ctx, state, capacityProbeKey, issue.ID, claim.LeaseID, claim.FencingToken, now)
+		if !probeClaimed {
+			delete(state.localAdmitted, issue.ID)
+			if recovery {
+				releaseDispatchRecoveryAdmission(state, issue.ID)
+			}
+			o.releaseGlobalDispatchSlot(globalSlot)
+			o.completeDurableWorkAttempt(ctx, state, Running{
+				Issue:                 issue,
+				Attempt:               attempt,
+				WorkAttemptID:         workAttemptID,
+				Mode:                  runMode,
+				CompletionSourceStart: completionSourceStart,
+				StartedAt:             now,
+				WorkerHost:            workerHost,
+			}, now, store.WorkAttemptTerminalCapacity, backendcapacity.ErrorClass, "provider outage probe already claimed", "waiting", "provider outage probe already claimed")
+			o.logWorkerLifecycle(issue, "worker_capacity_released",
+				telemetry.WorkAttemptIDKey, workAttemptID,
+				"attempt", attempt,
+				"worker_host", strings.TrimSpace(workerHost),
+				"reason", dispatchIssueFailureBackendCapacityPaused,
+			)
+			if abandonErr := o.releaseClaimWithRetry(ctx, state, issue, issue.ID, dispatchIssueFailureBackendCapacityPaused); abandonErr != nil && o.logger != nil {
+				o.logger.Warn("abandon claim after provider probe claim rejected failed", "issue_id", issue.ID, "error", abandonErr)
+			}
+			o.syncProviderOutagesFromHub(ctx, state, now)
+			return dispatchIssueOutcome{reason: dispatchIssueFailureBackendCapacityPaused}
+		}
+	}
 	dispatchSourceState := ""
 	dispatchTargetState := ""
 	dispatchStartSourceState := ""
@@ -887,6 +920,16 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 	if targetState != "" {
 		sourceState := issue.State
 		if err := o.updateIssueState(runCtx, state, issue, targetState, now, "dispatch_start"); err != nil {
+			if capacityProbeKey != "" {
+				o.releaseBackendCapacityProbe(ctx, state, Running{
+					Issue:                     issue,
+					CapacityScope:             capacityScope,
+					CapacityProbe:             true,
+					CapacityProbeLeaseID:      claimedProbe.ProbeLeaseID,
+					CapacityProbeFencingToken: claimedProbe.ProbeFencingToken,
+					CapacityProbeAttempt:      claimedProbe.ProbeAttempts,
+				})
+			}
 			if recovery {
 				releaseDispatchRecoveryAdmission(state, issue.ID)
 			}
@@ -976,7 +1019,6 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 	cancel := func() {
 		cancelCause(nil)
 	}
-	o.markBackendCapacityProbe(ctx, state, capacityProbeKey, issue.ID, now)
 	dispatchWorkpadHash, dispatchComments, dispatchWorkpadRead := o.artifactGateDispatchWorkpadSnapshot(runCtx, issue)
 	dispatchProgress := implementProgressArtifactSnapshotFromIssue(issue, false)
 	dispatchArtifactStatus := ""
@@ -1019,8 +1061,11 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 		CompletionSourceStart:  completionSourceStart,
 		StartedAt:              now,
 		WorkerHost:             workerHost,
-		CapacityScope:          capacityScope,
-		CapacityProbe:          capacityProbeKey != "",
+		CapacityScope:             capacityScope,
+		CapacityProbe:             capacityProbeKey != "",
+		CapacityProbeLeaseID:      claimedProbe.ProbeLeaseID,
+		CapacityProbeFencingToken: claimedProbe.ProbeFencingToken,
+		CapacityProbeAttempt:      claimedProbe.ProbeAttempts,
 		ForgeProbeHost:         reservedForgeProbeHost(state, issue.ID),
 		ModelPermitExempt:      !modelPermitRequired,
 		StopDestination:        o.cfg.StopRunTargetState,

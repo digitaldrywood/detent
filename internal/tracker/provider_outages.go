@@ -29,6 +29,7 @@ type ProviderOutageMutation struct {
 	ProbeIssueID         string                       `json:"probe_issue_id,omitempty"`
 	LeaseID              LeaseID                      `json:"lease_id,omitempty"`
 	FencingToken         int64                        `json:"fencing_token,omitempty"`
+	ProbeAttempt         int                          `json:"probe_attempt,omitempty"`
 	ProbeTTLSeconds      int                          `json:"probe_ttl_seconds,omitempty"`
 	LastProbeResult      string                       `json:"last_probe_result,omitempty"`
 	LastProbeDetail      string                       `json:"last_probe_detail,omitempty"`
