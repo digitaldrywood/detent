@@ -1896,7 +1896,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		return RunResult{}, err
 	}
 	if run.workflow.Config.Tracker.Kind == config.TrackerHubNative {
-		resolved, err := approvedinputs.Resolve(ctx, run.info.Path, run.workflow)
+		resolved, err := approvedinputs.Resolve(ctx, approvedInputRepository(run.runWorkspace, run.workflow, run.info.Path), run.workflow)
 		if err != nil {
 			return RunResult{}, err
 		}

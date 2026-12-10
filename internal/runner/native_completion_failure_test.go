@@ -289,7 +289,7 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 		Title:      "Verify approved inputs",
 	}
 
-	runIsolated := func(t *testing.T, sourceRoot string, local config.Workflow) (string, float64) {
+	runIsolated := func(t *testing.T, kind, sourceRoot string, local config.Workflow) (string, float64) {
 		t.Helper()
 		wf, err := config.ApplyExecutionConfiguration(local, descriptor, execution)
 		if err != nil {
@@ -300,7 +300,7 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 		wf.Config.Agents = config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: config.DefaultAgentBackendID, Model: "gpt-5-codex", Default: true}}}
 		wf.Config.Codex = config.Codex{ApprovalPolicy: config.StringValue("never")}
 
-		wsBackend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
+		wsBackend, err := workspace.NewBackend(kind, workspace.LocalGitOptions{
 			Root:       filepath.Join(t.TempDir(), "workspaces"),
 			SourceRoot: sourceRoot,
 			AutoBranch: true,
@@ -326,7 +326,7 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 			Mode:      RunModeImplement,
 		})
 		if err != nil {
-			t.Fatalf("Runner.Run() error = %v", err)
+			t.Fatalf("Runner.Run(%s) error = %v", kind, err)
 		}
 		return backend.firstPrompt, res.TokenUSD
 	}
@@ -358,23 +358,27 @@ budget:
 	if conflictingLocal.Config.Budget.PricingPath != "conflict/pricing.yaml" {
 		t.Fatalf("local pricing path = %q, want the conflicting overlay", conflictingLocal.Config.Budget.PricingPath)
 	}
-	cleanPrompt, cleanCost := runIsolated(t, cleanSource, cleanLocal)
-	conflictingPrompt, conflictingCost := runIsolated(t, conflictingSource, conflictingLocal)
+	for _, kind := range []string{workspace.KindLocalGit, workspace.KindFilesystem} {
+		t.Run("workspace/"+kind, func(t *testing.T) {
+			cleanPrompt, cleanCost := runIsolated(t, kind, cleanSource, cleanLocal)
+			conflictingPrompt, conflictingCost := runIsolated(t, kind, conflictingSource, conflictingLocal)
 
-	for label, p := range map[string]string{"clean": cleanPrompt, "conflicting": conflictingPrompt} {
-		for _, want := range []string{"Approved pinned knowledge.", "Pinned skill.", "- Approved lesson."} {
-			if !strings.Contains(p, want) {
-				t.Fatalf("%s prompt missing approved input %q: %q", label, want, p)
+			for label, p := range map[string]string{"clean": cleanPrompt, "conflicting": conflictingPrompt} {
+				for _, want := range []string{"Approved pinned knowledge.", "Pinned skill.", "- Approved lesson."} {
+					if !strings.Contains(p, want) {
+						t.Fatalf("%s/%s prompt missing approved input %q: %q", kind, label, want, p)
+					}
+				}
+				for _, unwanted := range []string{"CONFLICTING LOCAL KNOWLEDGE", "CONFLICTING LOCAL SKILL", "UNAPPROVED LOCAL SKILL", "CONFLICTING LOCAL LESSON"} {
+					if strings.Contains(p, unwanted) {
+						t.Fatalf("%s/%s prompt leaked conflicting local input %q: %q", kind, label, unwanted, p)
+					}
+				}
 			}
-		}
-		for _, unwanted := range []string{"CONFLICTING LOCAL KNOWLEDGE", "CONFLICTING LOCAL SKILL", "UNAPPROVED LOCAL SKILL", "CONFLICTING LOCAL LESSON"} {
-			if strings.Contains(p, unwanted) {
-				t.Fatalf("%s prompt leaked conflicting local input %q: %q", label, unwanted, p)
+			if math.Abs(cleanCost-1.002) > 0.0001 || math.Abs(conflictingCost-cleanCost) > 0.0001 {
+				t.Fatalf("Runner.Run(%s) TokenUSD mismatch: clean=%.6f, conflicting=%.6f, want 1.002", kind, cleanCost, conflictingCost)
 			}
-		}
-	}
-	if math.Abs(cleanCost-1.002) > 0.0001 || math.Abs(conflictingCost-cleanCost) > 0.0001 {
-		t.Fatalf("Runner.Run TokenUSD mismatch: clean=%.6f, conflicting=%.6f, want 1.002", cleanCost, conflictingCost)
+		})
 	}
 
 	approvedPricingTable := budget.PricingTable{
@@ -384,7 +388,7 @@ budget:
 			USDPerOutputToken:      0.02,
 		},
 	}
-	checkPricingReload := func(t *testing.T, mode, sourceRoot string, startupPricing budget.PricingTable) {
+	checkPricingReload := func(t *testing.T, kind, mode, sourceRoot string, startupPricing budget.PricingTable) {
 		t.Helper()
 		wf, err := config.ApplyExecutionConfiguration(config.Workflow{Config: config.Default()}, descriptor, execution)
 		if err != nil {
@@ -398,7 +402,7 @@ budget:
 		wf.Config.Budget.Enabled = true
 		wf.Config.Budget.PerIssueMaxUSD = 10.0
 
-		wsBackend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
+		wsBackend, err := workspace.NewBackend(kind, workspace.LocalGitOptions{
 			Root:       filepath.Join(t.TempDir(), "workspaces"),
 			SourceRoot: sourceRoot,
 			AutoBranch: true,
@@ -455,19 +459,24 @@ budget:
 	}
 	for _, mode := range []string{RunModeImplement, RunModeTriage} {
 		t.Run(mode+"/clean", func(t *testing.T) {
-			checkPricingReload(t, mode, cleanSource, budget.DefaultPricingTable())
+			checkPricingReload(t, workspace.KindLocalGit, mode, cleanSource, budget.DefaultPricingTable())
 		})
 		t.Run(mode+"/conflicting", func(t *testing.T) {
-			checkPricingReload(t, mode, conflictingSource, approvedPricingTable)
+			checkPricingReload(t, workspace.KindLocalGit, mode, conflictingSource, approvedPricingTable)
+		})
+		t.Run(mode+"/filesystem", func(t *testing.T) {
+			checkPricingReload(t, workspace.KindFilesystem, mode, cleanSource, budget.DefaultPricingTable())
 		})
 	}
 
 	for _, host := range []struct {
 		name, source string
+		filesystem   bool
 		startup      budget.PricingTable
 	}{
-		{"clean", cleanSource, budget.DefaultPricingTable()},
-		{"conflicting", conflictingSource, budget.PricingTable{"gpt-5-codex": {USDPerInputToken: 0.9}}},
+		{"clean", cleanSource, false, budget.DefaultPricingTable()},
+		{"conflicting", conflictingSource, false, budget.PricingTable{"gpt-5-codex": {USDPerInputToken: 0.9}}},
+		{"filesystem", cleanSource, true, budget.DefaultPricingTable()},
 	} {
 		t.Run("audit/"+host.name, func(t *testing.T) {
 			wf, err := config.ApplyExecutionConfiguration(config.Workflow{Config: config.Default()}, descriptor, execution)
@@ -482,9 +491,21 @@ budget:
 				},
 				result: AgentTurnResult{ThreadID: "audit-thread", SessionID: "audit-session", TurnID: "audit-turn"},
 			}
+			var wsBackend workspace.Backend = &fakeWorkspaceBackend{}
+			workspacePath := host.source
+			if host.filesystem {
+				wsBackend, err = workspace.NewBackend(workspace.KindFilesystem, workspace.LocalGitOptions{
+					Root:       filepath.Join(t.TempDir(), "workspaces"),
+					SourceRoot: host.source,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				workspacePath = t.TempDir()
+			}
 			r, err := NewRunner(Dependencies{
 				ProcessSource: emptyProcessSource, ProjectID: "example-project", Workflow: wf,
-				Workspace: &fakeWorkspaceBackend{}, AgentBackend: backend, Pricing: host.startup,
+				Workspace: wsBackend, AgentBackend: backend, Pricing: host.startup,
 				Store: &fakeSessionStore{sessionID: 1}, SecurityAuditRoot: t.TempDir(),
 			})
 			if err != nil {
@@ -492,7 +513,7 @@ budget:
 			}
 			hub := &recordingUsageExecution{}
 			_, err = r.Audit(t.Context(), SecurityAuditRequest{
-				Issue: issue, WorkspacePath: host.source, usageExecution: hub,
+				Issue: issue, WorkspacePath: workspacePath, usageExecution: hub,
 				Snapshot: securityaudit.Snapshot{ProjectID: "example-project", IssueID: issue.ID,
 					Repository: "example-org/example-project", BaseSHA: "base", HeadSHA: pinnedRev, Diff: "+example change"},
 			})
