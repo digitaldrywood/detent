@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -90,7 +91,28 @@ func (f *fakeGitHubSigningServer) handle(w http.ResponseWriter, r *http.Request)
 			w.WriteHeader(acc.listStatus)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(acc.keys)
+		perPage := 100
+		if raw := r.URL.Query().Get("per_page"); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				perPage = n
+			}
+		}
+		page := 1
+		if raw := r.URL.Query().Get("page"); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				page = n
+			}
+		}
+		start := (page - 1) * perPage
+		if start >= len(acc.keys) {
+			_ = json.NewEncoder(w).Encode([]GitHubSigningKey{})
+			return
+		}
+		end := min(start+perPage, len(acc.keys))
+		if end < len(acc.keys) {
+			w.Header().Set("Link", fmt.Sprintf(`<%s/user/ssh_signing_keys?per_page=%d&page=%d>; rel="next"`, f.server.URL, perPage, page+1))
+		}
+		_ = json.NewEncoder(w).Encode(acc.keys[start:end])
 	case r.Method == http.MethodPost && r.URL.Path == "/user/ssh_signing_keys":
 		acc.createCalls++
 		var req struct {
@@ -201,9 +223,10 @@ func TestSetupManagedSigningEndToEndAndMultiAccountIsolation(t *testing.T) {
 	}
 
 	repeatA, err := SetupManagedSigning(t.Context(), SetupManagedOptions{
-		MemberName: "sprite-alpha",
-		HomeDir:    homeA,
-		Authority:  fake.authority(accountA.token),
+		MemberName:        "sprite-alpha",
+		HomeDir:           homeA,
+		Authority:         fake.authority(accountA.token),
+		ExistingOwnership: &resA.Ownership,
 	})
 	if err != nil {
 		t.Fatalf("repeat SetupManagedSigning(A) error = %v", err)
@@ -281,6 +304,99 @@ func TestSetupManagedSigningPreservesManualKey(t *testing.T) {
 	if _, err := os.Stat(DefaultManagedKeyPath(home)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("managed key should not have been created when manual key works, err = %v", err)
 	}
+
+	t.Run("preserves manually registered key at default path without prior Detent ownership", func(t *testing.T) {
+		t.Parallel()
+		defaultHome := t.TempDir()
+		defaultKey := DefaultManagedKeyPath(defaultHome)
+		if err := os.MkdirAll(filepath.Dir(defaultKey), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.CommandContext(t.Context(), "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", defaultKey).CombinedOutput(); err != nil {
+			t.Fatalf("ssh-keygen default manual key: %v (%s)", err, string(out))
+		}
+		pubBytes, err := os.ReadFile(defaultKey + ".pub")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defaultGitConfig := filepath.Join(defaultHome, ".gitconfig")
+		for _, pair := range [][2]string{
+			{"user.name", "Trial User"},
+			{"user.email", "trial@example.invalid"},
+			{"gpg.format", "ssh"},
+			{"user.signingkey", defaultKey + ".pub"},
+			{"commit.gpgsign", "true"},
+		} {
+			if _, err := runGitConfig(t.Context(), defaultGitConfig, pair[0], pair[1]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		acc := &fakeGitHubAccount{
+			user:   GitHubUser{ID: 701, Login: "trial-user", Name: "Trial User", Email: "trial@example.invalid"},
+			scopes: "read:ssh_signing_key, write:ssh_signing_key",
+			token:  "gho_trial",
+			keys:   []GitHubSigningKey{{ID: 1290086, Title: "Detent sprite-ready-canary signing", Key: normalizePublicKey(string(pubBytes))}},
+		}
+		fake := newFakeGitHubSigningServer(t, acc)
+		recorded := false
+		got, err := SetupManagedSigning(t.Context(), SetupManagedOptions{
+			MemberName: "sprite-ready-canary",
+			HomeDir:    defaultHome,
+			Authority:  fake.authority(acc.token),
+			RecordOwnership: func(context.Context, ManagedKeyOwnership) error {
+				recorded = true
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("SetupManagedSigning at default manual path error = %v", err)
+		}
+		if !got.ReusedManual || got.CreatedKey || got.ReusedKey || got.Ownership.GitHubKeyID != 0 {
+			t.Fatalf("expected manual key at default path to be preserved without claiming ownership, got %+v", got)
+		}
+		if recorded {
+			t.Fatal("manual key at default path must not be recorded as Detent ownership")
+		}
+	})
+
+	t.Run("refuses to adopt pre-existing GitHub key without prior member ownership", func(t *testing.T) {
+		t.Parallel()
+		unownedHome := t.TempDir()
+		unownedKey := DefaultManagedKeyPath(unownedHome)
+		if err := os.MkdirAll(filepath.Dir(unownedKey), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.CommandContext(t.Context(), "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", unownedKey).CombinedOutput(); err != nil {
+			t.Fatalf("ssh-keygen unowned key: %v (%s)", err, string(out))
+		}
+		pubBytes, err := os.ReadFile(unownedKey + ".pub")
+		if err != nil {
+			t.Fatal(err)
+		}
+		acc := &fakeGitHubAccount{
+			user:   GitHubUser{ID: 702, Login: "trial-user", Name: "Trial User", Email: "trial@example.invalid"},
+			scopes: "read:ssh_signing_key, write:ssh_signing_key",
+			token:  "gho_unowned",
+			keys:   []GitHubSigningKey{{ID: 1290086, Title: "Pre-existing user key", Key: normalizePublicKey(string(pubBytes))}},
+		}
+		fake := newFakeGitHubSigningServer(t, acc)
+		recorded := false
+		_, err = SetupManagedSigning(t.Context(), SetupManagedOptions{
+			MemberName: "sprite-unowned",
+			HomeDir:    unownedHome,
+			Authority:  fake.authority(acc.token),
+			RecordOwnership: func(context.Context, ManagedKeyOwnership) error {
+				recorded = true
+				return nil
+			},
+		})
+		if !errors.Is(err, ErrSigningKeyNotOwned) {
+			t.Fatalf("error = %v, want ErrSigningKeyNotOwned", err)
+		}
+		if recorded || acc.createCalls != 0 || len(acc.deleteCalls) != 0 {
+			t.Fatalf("expected no Hub ownership write or GitHub mutation, recorded=%t createCalls=%d deleteCalls=%v", recorded, acc.createCalls, acc.deleteCalls)
+		}
+	})
 }
 
 func TestSetupManagedSigningPermissionsAndUncertainOutcomes(t *testing.T) {
@@ -375,7 +491,32 @@ func TestSetupManagedSigningPermissionsAndUncertainOutcomes(t *testing.T) {
 func TestSetupManagedSigningPartialRollback(t *testing.T) {
 	t.Parallel()
 
-	t.Run("rolls back created GitHub key when ownership recording fails", func(t *testing.T) {
+	t.Run("stops before external GitHub write when pre-write Hub ownership recording fails", func(t *testing.T) {
+		t.Parallel()
+		acc := &fakeGitHubAccount{
+			user:   GitHubUser{ID: 400, Login: "prewrite-user", Name: "Prewrite User", Email: "prewrite@example.invalid"},
+			scopes: "read:ssh_signing_key, write:ssh_signing_key",
+			token:  "gho_prewrite_fail",
+		}
+		fake := newFakeGitHubSigningServer(t, acc)
+		recordErr := errors.New("hub persistence unavailable")
+		_, err := SetupManagedSigning(t.Context(), SetupManagedOptions{
+			MemberName: "sprite-prewrite",
+			HomeDir:    t.TempDir(),
+			Authority:  fake.authority(acc.token),
+			RecordOwnership: func(context.Context, ManagedKeyOwnership) error {
+				return recordErr
+			},
+		})
+		if !errors.Is(err, recordErr) {
+			t.Fatalf("error = %v, want %v", err, recordErr)
+		}
+		if acc.createCalls != 0 || len(acc.keys) != 0 {
+			t.Fatalf("GitHub CreateSigningKey must not be called if pre-write Hub recording fails: createCalls=%d keys=%+v", acc.createCalls, acc.keys)
+		}
+	})
+
+	t.Run("rolls back created GitHub key when active ownership recording fails", func(t *testing.T) {
 		t.Parallel()
 		acc := &fakeGitHubAccount{
 			user:   GitHubUser{ID: 401, Login: "rollback-user", Name: "Rollback User", Email: "rollback@example.invalid"},
@@ -384,12 +525,17 @@ func TestSetupManagedSigningPartialRollback(t *testing.T) {
 		}
 		fake := newFakeGitHubSigningServer(t, acc)
 		recordErr := errors.New("hub persistence unavailable")
+		var states []string
 		_, err := SetupManagedSigning(t.Context(), SetupManagedOptions{
 			MemberName: "sprite-rollback",
 			HomeDir:    t.TempDir(),
 			Authority:  fake.authority(acc.token),
-			RecordOwnership: func(context.Context, ManagedKeyOwnership) error {
-				return recordErr
+			RecordOwnership: func(_ context.Context, owned ManagedKeyOwnership) error {
+				states = append(states, owned.State)
+				if owned.State == "active" {
+					return recordErr
+				}
+				return nil
 			},
 		})
 		if !errors.Is(err, recordErr) {
@@ -401,9 +547,12 @@ func TestSetupManagedSigningPartialRollback(t *testing.T) {
 		if len(acc.keys) != 0 || len(acc.deleteCalls) != 1 {
 			t.Fatalf("expected created key to be rolled back, keys=%+v deleteCalls=%+v", acc.keys, acc.deleteCalls)
 		}
+		if len(states) != 3 || states[0] != "creating" || states[1] != "active" || states[2] != "cleaned" {
+			t.Fatalf("expected creating -> active -> cleaned ownership transitions, got %v", states)
+		}
 	})
 
-	t.Run("reports uncertain rollback when rollback delete fails", func(t *testing.T) {
+	t.Run("retains durable pre-write ownership for retirement when active recording and rollback both fail", func(t *testing.T) {
 		t.Parallel()
 		acc := &fakeGitHubAccount{
 			user:         GitHubUser{ID: 402, Login: "rollback-fail", Name: "Rollback Fail", Email: "rollback-fail@example.invalid"},
@@ -413,11 +562,16 @@ func TestSetupManagedSigningPartialRollback(t *testing.T) {
 		}
 		fake := newFakeGitHubSigningServer(t, acc)
 		recordErr := errors.New("hub persistence unavailable")
+		var durableOwnership ManagedKeyOwnership
 		_, err := SetupManagedSigning(t.Context(), SetupManagedOptions{
 			MemberName: "sprite-rollback-fail",
 			HomeDir:    t.TempDir(),
 			Authority:  fake.authority(acc.token),
-			RecordOwnership: func(context.Context, ManagedKeyOwnership) error {
+			RecordOwnership: func(_ context.Context, owned ManagedKeyOwnership) error {
+				if owned.State == "creating" {
+					durableOwnership = owned
+					return nil
+				}
 				return recordErr
 			},
 		})
@@ -426,6 +580,23 @@ func TestSetupManagedSigningPartialRollback(t *testing.T) {
 		}
 		if len(acc.keys) != 1 {
 			t.Fatalf("expected uncleaned key to remain visible, got %+v", acc.keys)
+		}
+		if durableOwnership.State != "creating" || durableOwnership.GitHubAccount != "rollback-fail" || !strings.HasPrefix(durableOwnership.Fingerprint, "SHA256:") {
+			t.Fatalf("expected durable pre-write ownership recorded before GitHub write, got %+v", durableOwnership)
+		}
+
+		// Later, when GitHub DELETE recovers (even if Sprite disappeared and Hub only has the pre-write record),
+		// retirement resolves the exact key by SHA256 fingerprint and deletes it.
+		acc.deleteStatus = 0
+		cleanupRes, cleanupErr := CleanupManagedSigning(t.Context(), CleanupManagedOptions{
+			Ownership: durableOwnership,
+			Authority: fake.authority(acc.token),
+		})
+		if cleanupErr != nil || cleanupRes.Outcome != CleanupOutcomeCleaned {
+			t.Fatalf("reconciling pre-write ownership failed: res=%+v err=%v", cleanupRes, cleanupErr)
+		}
+		if len(acc.keys) != 0 {
+			t.Fatalf("expected pre-write key to be reconciled and deleted, keys=%+v", acc.keys)
 		}
 	})
 }
@@ -542,4 +713,37 @@ func TestCleanupManagedSigningTruthfulOutcomes(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("paginated list detects key still present on page 2 after uncertain delete", func(t *testing.T) {
+		t.Parallel()
+		keys := make([]GitHubSigningKey, 0, 105)
+		for i := 1; i <= 104; i++ {
+			keys = append(keys, GitHubSigningKey{ID: int64(i), Title: fmt.Sprintf("other-%d", i), Key: "ssh-ed25519 AAAA"})
+		}
+		keys = append(keys, GitHubSigningKey{ID: 777, Title: "Detent sprite-page2 signing", Key: "ssh-ed25519 AAAApage2"})
+		acc := &fakeGitHubAccount{
+			user:         GitHubUser{ID: 502, Login: "owner-user", Name: "Owner", Email: "owner@example.invalid"},
+			scopes:       "read:ssh_signing_key, write:ssh_signing_key",
+			token:        "gho_paginated",
+			keys:         keys,
+			deleteStatus: http.StatusBadGateway,
+			deleteCommit: false,
+		}
+		fake := newFakeGitHubSigningServer(t, acc)
+		res, err := CleanupManagedSigning(t.Context(), CleanupManagedOptions{
+			Ownership: ManagedKeyOwnership{
+				GitHubHost:    "github.com",
+				GitHubAccount: "owner-user",
+				GitHubKeyID:   777,
+				Fingerprint:   "SHA256:examplepage2",
+			},
+			Authority: fake.authority(acc.token),
+		})
+		if res.Outcome != CleanupOutcomePending || !errors.Is(err, ErrSigningKeyWriteUncertain) {
+			t.Fatalf("expected CleanupOutcomePending with ErrSigningKeyWriteUncertain when key remains on page 2, got res=%+v err=%v", res, err)
+		}
+		if acc.listCalls < 2 {
+			t.Fatalf("expected paginated list to fetch at least 2 pages, listCalls=%d", acc.listCalls)
+		}
+	})
 }

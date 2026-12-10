@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
-	"github.com/digitaldrywood/detent/internal/hubserver/projectops"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/workspace/signing"
 )
@@ -185,8 +184,11 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 	leaseID := "lease_active_work"
 	insertSpriteLeaseFixture(t, f, leaseID, "session_active", "", now, now.Add(10*time.Minute))
 
-	if err := ops.RetirePoolSpriteMember(t.Context(), scope, member.Name); !errors.Is(err, projectops.ErrSpriteMemberDraining) {
-		t.Fatalf("RetirePoolSpriteMember while active work held: err = %v, want ErrSpriteMemberDraining", err)
+	// Mark member deleting while active work / pending final publication still holds the lease,
+	// then drive the existing ScaleSpritePool lifecycle owner.
+	spriteFixtureExec(t, f, `UPDATE runner_sprite_memberships SET state='deleting', signing_key_state='cleanup_pending' WHERE organization_id=$1 AND name=$2`, scope.Organization, member.Name)
+	if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
+		t.Fatalf("ScaleSpritePool while active work held: %v", err)
 	}
 	if len(fakeAuth.deleteCalls) != 0 {
 		t.Fatalf("signing key must NOT be revoked while active work still needs it; deleteCalls=%v", fakeAuth.deleteCalls)
@@ -199,10 +201,11 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 		t.Fatalf("unexpected draining member state: %+v", view.Members[0])
 	}
 
+	// Once final publication completes and the lease is released, ScaleSpritePool executes exact-key cleanup.
 	spriteFixtureExec(t, f, `UPDATE leases SET released_at=$1 WHERE organization_id=$2 AND lease_id=$3`, now.Add(time.Minute), scope.Organization, leaseID)
 
-	if err := ops.RetirePoolSpriteMember(t.Context(), scope, member.Name); err != nil {
-		t.Fatalf("RetirePoolSpriteMember after final publication finished: %v", err)
+	if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
+		t.Fatalf("ScaleSpritePool after final publication finished: %v", err)
 	}
 	if len(fakeAuth.deleteCalls) != 1 || fakeAuth.deleteCalls[0] != 1290086 {
 		t.Fatalf("expected exact owned key ID 1290086 deleted, got %v", fakeAuth.deleteCalls)
@@ -217,6 +220,45 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 	if view.Members[0].State != "deleted" || view.Members[0].SigningKeyState != "cleaned" {
 		t.Fatalf("expected member deleted and key cleaned, got %+v", view.Members[0])
 	}
+
+	t.Run("RetirePoolSpriteReservation executes exact-key cleanup on failed provisioning", func(t *testing.T) {
+		f2, scope2, provider2, baseOps2 := newSpritePoolFixture(t, "")
+		setSpriteAllocationFixture(t, f2, 1, 0)
+		if err := baseOps2.ScaleSpritePool(t.Context(), scope2, false); err != nil {
+			t.Fatal(err)
+		}
+		runner2 := provider2.runners[0]
+		view2, err := baseOps2.SpritePoolResponse(t.Context(), scope2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		memberName := view2.Members[0].Name
+		spriteFixtureExec(t, f2, `UPDATE runner_sprite_memberships SET state='bootstrapping', signing_key_github_host='github.com', signing_key_github_account='alice-example', signing_key_github_id=7771, signing_key_fingerprint='SHA256:failedprov', signing_key_state='active' WHERE organization_id=$1 AND name=$2`, scope2.Organization, memberName)
+		_ = runner2
+		fakeAuth2 := &fakeRetirementSigningAuthority{
+			host:    "github.com",
+			account: "alice-example",
+			keys: map[int64]signing.GitHubSigningKey{
+				7771: {ID: 7771, Title: "Detent " + memberName + " signing", Key: "ssh-ed25519 AAAAfailed"},
+			},
+		}
+		ops2 := baseOps2.WithSigningKeyAuthority(func(context.Context, string, string) signing.SigningKeyAuthority {
+			return fakeAuth2
+		})
+		if err := ops2.RetirePoolSpriteReservation(t.Context(), scope2, memberName, "provisioning failed after key creation\n", true); err != nil {
+			t.Fatalf("RetirePoolSpriteReservation() error = %v", err)
+		}
+		if len(fakeAuth2.deleteCalls) != 1 || fakeAuth2.deleteCalls[0] != 7771 {
+			t.Fatalf("expected RetirePoolSpriteReservation to delete owned key 7771, got %v", fakeAuth2.deleteCalls)
+		}
+		after2, err := ops2.SpritePoolResponse(t.Context(), scope2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after2.Members[0].State != "deleted" || after2.Members[0].SigningKeyState != "cleaned" {
+			t.Fatalf("expected failed-provisioning member cleaned, got %+v", after2.Members[0])
+		}
+	})
 }
 
 func TestProjectSpriteRetirementTruthfulCleanupFailures(t *testing.T) {

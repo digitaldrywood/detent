@@ -27,12 +27,21 @@ func (l *LocalGit) ReloadCommitPolicyIfIdle(ctx context.Context) (CommitReport, 
 	if err != nil {
 		return l.CommitReport(), false, err
 	}
-	if l.uses != nil && l.uses.Active() {
+	swapped := false
+	apply := func() {
+		l.commitsMu.Lock()
+		l.commits = next
+		l.commitsMu.Unlock()
+		swapped = true
+	}
+	if l.uses != nil {
+		l.uses.IfIdle(apply)
+	} else {
+		apply()
+	}
+	if !swapped {
 		return l.CommitReport(), false, nil
 	}
-	l.commitsMu.Lock()
-	l.commits = next
-	l.commitsMu.Unlock()
 	return next.Report, true, nil
 }
 

@@ -1348,6 +1348,25 @@ class SpriteBootstrapTests(unittest.TestCase):
                 self.assertIn(expected, result.stdout)
                 self.assertFalse(any(command in ("go", "npm") and args[:1] in (["clean"], ["cache"]) for command, args in self.calls() if [command, args] not in repairs))
 
+    def test_installation_checkpoint_precedes_signing_key_setup(self):
+        gh_hosts = self.home / ".config/gh/hosts.yml"
+        gh_hosts.parent.mkdir(parents=True, exist_ok=True)
+        gh_hosts.write_text("github.com:\n  user: example\n")
+        result = self.run_bootstrap()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        checkpoint_idx = next(
+            i for i, (name, args) in enumerate(calls)
+            if name == "sprite-env" and args[:2] == ["checkpoints", "create"]
+        )
+        signing_indices = [
+            i for i, (name, args) in enumerate(calls)
+            if name == "detent" and args[:3] == ["hub", "runner", "setup-signing"]
+        ]
+        self.assertTrue(signing_indices, f"expected setup-signing invocation in calls: {calls}")
+        self.assertLess(checkpoint_idx, signing_indices[0], "installation checkpoint must be created before per-Sprite signing key setup")
+        self.assertFalse((self.home / ".ssh/detent_signing_ed25519").exists())
+
 
 def setup_revision(manifest):
     canonical = {"schema": manifest["schema"], "platform": manifest["platform"], "bootstrap": manifest["bootstrap"],

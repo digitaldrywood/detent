@@ -4,7 +4,7 @@ ALTER TABLE runner_sprite_memberships
     ADD COLUMN signing_key_github_account text NOT NULL DEFAULT '',
     ADD COLUMN signing_key_github_id bigint NOT NULL DEFAULT 0 CHECK (signing_key_github_id >= 0),
     ADD COLUMN signing_key_fingerprint text NOT NULL DEFAULT '',
-    ADD COLUMN signing_key_state text NOT NULL DEFAULT '' CHECK (signing_key_state IN ('', 'active', 'cleanup_pending', 'cleanup_uncertain', 'cleaned')),
+    ADD COLUMN signing_key_state text NOT NULL DEFAULT '' CHECK (signing_key_state IN ('', 'creating', 'active', 'cleanup_pending', 'cleanup_uncertain', 'cleaned')),
     ADD COLUMN signing_key_cleanup_error text NOT NULL DEFAULT '',
     ADD COLUMN signing_key_updated_at timestamptz;
 

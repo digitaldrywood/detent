@@ -544,7 +544,8 @@ func (s *SpriteService) ScaleSpritePool(ctx context.Context, scope hubscope.Nati
 		return err
 	}
 	for _, member := range view.Members {
-		if member.State == "bootstrapping" {
+		switch member.State {
+		case "bootstrapping":
 			expires, err := s.spriteEnrollmentExpiry(ctx, scope, member.EnrollmentID)
 			if err != nil {
 				return err
@@ -556,6 +557,12 @@ func (s *SpriteService) ScaleSpritePool(ctx context.Context, scope hubscope.Nati
 			if !end.After(s.deps.Clock()) {
 				if err := s.RetirePoolSpriteReservation(ctx, scope, member.Name, "Sprite provisioning did not finish before its enrollment expired\n", true); err != nil {
 					return err
+				}
+			}
+		case "deleting":
+			if spritePoolMemberNeedsSigningKeyCleanup(member) {
+				if err := s.RetirePoolSpriteMember(ctx, scope, member.Name); err != nil && !errors.Is(err, ErrSpriteMemberDraining) {
+					s.deps.Logger.Warn("sprite signing key cleanup deferred", "member", member.Name, "error", err)
 				}
 			}
 		}

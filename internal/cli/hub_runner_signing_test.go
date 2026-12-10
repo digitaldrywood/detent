@@ -3,13 +3,20 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/signing"
 )
 
@@ -126,7 +133,7 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 				auth.mu.Unlock()
 				return nil
 			},
-			reportToHub: func(_ context.Context, _, _, _ string, ownership *runnerauth.SigningKeyOwnership, _ signing.Report) error {
+			reportToHub: func(_ context.Context, _, _, _, _ string, ownership *runnerauth.SigningKeyOwnership, _ signing.Report) error {
 				if ownership != nil {
 					if err := ownership.Validate(); err != nil {
 						return err
@@ -160,6 +167,208 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		}
 		if len(auth.deletedIDs) != 1 || auth.deletedIDs[0] != 501 || len(auth.keys) != 0 {
 			t.Fatalf("expected exact key 501 deleted, deletedIDs=%v keys=%v", auth.deletedIDs, auth.keys)
+		}
+	})
+
+	t.Run("production Hub reporter sends enrolled heartbeat and fails closed when identity or URL is missing", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name         string
+			scope        string
+			projectIDs   []tracker.ProjectID
+			wantHBPrefix string
+		}{
+			{
+				name:         "project-scoped enrolled runner",
+				scope:        "projects",
+				projectIDs:   []tracker.ProjectID{"prj_11111111111111111111111111111111"},
+				wantHBPrefix: "/api/v2/organizations/org_11111111111111111111/projects/prj_11111111111111111111111111111111/machines/",
+			},
+			{
+				name:         "organization-scoped enrolled runner",
+				scope:        "organization",
+				projectIDs:   nil,
+				wantHBPrefix: "/api/v2/organizations/org_11111111111111111111/projects/prj_runner/machines/",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				binding := runnerauth.NewBinding()
+				var (
+					mu             sync.Mutex
+					heartbeatPaths []string
+					recorded       []runnerauth.SigningKeyOwnership
+				)
+				hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v2/capabilities":
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"version":                "test",
+							"minimum_runner_version": "0.0.1",
+							"protocol_majors":        []int{2},
+							"event_schema_versions":  []int{1},
+							"features":               []string{},
+						})
+					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/runners/"+binding.RunnerID):
+						mu.Lock()
+						var current *runnerauth.SigningKeyOwnership
+						if len(recorded) > 0 {
+							last := recorded[len(recorded)-1]
+							current = &last
+						}
+						mu.Unlock()
+						_ = json.NewEncoder(w).Encode(runnerauth.Identity{
+							Binding:        binding,
+							Scope:          tc.scope,
+							OrganizationID: "org_11111111111111111111",
+							ProjectIDs:     tc.projectIDs,
+							Operations:     []string{runnerauth.Heartbeat, runnerauth.Read},
+							ExpiresAt:      time.Now().Add(24 * time.Hour),
+							SigningKey:     current,
+						})
+					case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/heartbeat"):
+						var req struct {
+							DisplayName string                          `json:"display_name"`
+							SigningKey  *runnerauth.SigningKeyOwnership `json:"signing_key"`
+						}
+						if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+							w.WriteHeader(http.StatusBadRequest)
+							return
+						}
+						if strings.TrimSpace(req.DisplayName) == "" {
+							w.WriteHeader(http.StatusUnprocessableEntity)
+							return
+						}
+						mu.Lock()
+						heartbeatPaths = append(heartbeatPaths, r.URL.Path)
+						if req.SigningKey != nil {
+							recorded = append(recorded, *req.SigningKey)
+						}
+						mu.Unlock()
+						_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
+							RunnerID: binding.RunnerID,
+							Revision: 1,
+							Routing: runnerauth.Routing{
+								Scope:         tc.scope,
+								DisplayName:   req.DisplayName,
+								State:         "active",
+								CapacityLimit: 1,
+								ProjectIDs:    tc.projectIDs,
+							},
+						})
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				t.Cleanup(hub.Close)
+
+				home := t.TempDir()
+				runnerDir := filepath.Join(home, "runner")
+				if err := os.MkdirAll(runnerDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				identityPath := filepath.Join(runnerDir, "identity.json")
+				file, err := runnerauth.Initialize(identityPath, hub.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				binding = file.Identity.Binding
+				file.Identity.Scope = tc.scope
+				file.Identity.OrganizationID = "org_11111111111111111111"
+				file.Identity.ProjectIDs = tc.projectIDs
+				file.Identity.Operations = []string{runnerauth.Heartbeat, runnerauth.Read}
+				file.Identity.ExpiresAt = time.Now().Add(24 * time.Hour)
+				if err := runnerauth.Save(identityPath, file); err != nil {
+					t.Fatal(err)
+				}
+
+				auth := &cliFakeSigningAuthority{
+					host:      "github.com",
+					user:      signing.GitHubUser{ID: 9, Login: "enrolled-user", Name: "Enrolled User", Email: "enrolled@example.invalid"},
+					hasScopes: true,
+					nextID:    900,
+				}
+				deps := runnerSigningDeps{
+					homeDir:         func() (string, error) { return home, nil },
+					hostname:        func() (string, error) { return "sprite-enrolled", nil },
+					authorityFor:    func(string) signing.SigningKeyAuthority { return auth },
+					lookupOwnership: lookupRunnerSigningOwnershipFromHub,
+					reportToHub:     reportRunnerSigningToHub,
+				}
+				setupCmd := newHubRunnerSetupSigningCommand("0.174.0", func() (string, error) { return identityPath, nil }, deps)
+				setupCmd.SetOut(io.Discard)
+				if err := setupCmd.ExecuteContext(t.Context()); err != nil {
+					t.Fatalf("setup-signing against fixture Hub failed: %v", err)
+				}
+
+				mu.Lock()
+				gotPaths := append([]string(nil), heartbeatPaths...)
+				gotRecorded := append([]runnerauth.SigningKeyOwnership(nil), recorded...)
+				mu.Unlock()
+				if len(gotPaths) < 2 {
+					t.Fatalf("expected pre-write creating and final active heartbeats, got paths=%v", gotPaths)
+				}
+				for _, p := range gotPaths {
+					if !strings.HasPrefix(p, tc.wantHBPrefix) {
+						t.Fatalf("heartbeat path = %q, want prefix %q", p, tc.wantHBPrefix)
+					}
+				}
+				if len(gotRecorded) < 2 || gotRecorded[0].State != "creating" || gotRecorded[len(gotRecorded)-1].State != "active" || gotRecorded[len(gotRecorded)-1].GitHubKeyID != 901 {
+					t.Fatalf("unexpected recorded ownership sequence: %+v", gotRecorded)
+				}
+
+				// Verify lookupRunnerSigningOwnershipFromHub reads back the recorded ownership.
+				lookedUp, err := lookupRunnerSigningOwnershipFromHub(t.Context(), home, identityPath, "")
+				if err != nil || lookedUp == nil || lookedUp.GitHubKeyID != 901 || lookedUp.State != "active" {
+					t.Fatalf("lookupRunnerSigningOwnershipFromHub() = %+v, err = %v", lookedUp, err)
+				}
+			})
+		}
+
+		// Missing identity file must fail closed instead of returning nil.
+		missingHome := t.TempDir()
+		if err := reportRunnerSigningToHub(t.Context(), missingHome, filepath.Join(missingHome, "missing.json"), "", "0.174.0", &runnerauth.SigningKeyOwnership{
+			GitHubHost:    "github.com",
+			GitHubAccount: "enrolled-user",
+			GitHubKeyID:   1,
+			Fingerprint:   "SHA256:test",
+			State:         "active",
+		}, signing.Report{Signing: "ssh"}); err == nil {
+			t.Fatal("reportRunnerSigningToHub with missing identity must return an error")
+		}
+
+		// Identity with missing Hub URL must fail closed instead of returning nil.
+		noURLHome := t.TempDir()
+		noURLDir := filepath.Join(noURLHome, "runner")
+		if err := os.MkdirAll(noURLDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		noURLPath := filepath.Join(noURLDir, "identity.json")
+		noURLFile, err := runnerauth.Initialize(noURLPath, "http://127.0.0.1:1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		noURLFile.HubURL = ""
+		noURLFile.Identity.Scope = "organization"
+		noURLFile.Identity.OrganizationID = "org_11111111111111111111"
+		noURLFile.Identity.Operations = []string{runnerauth.Heartbeat}
+		noURLFile.Identity.ExpiresAt = time.Now().Add(time.Hour)
+		rawNoURL, err := json.Marshal(noURLFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(noURLPath, rawNoURL, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := reportRunnerSigningToHub(t.Context(), noURLHome, noURLPath, "", "0.174.0", &runnerauth.SigningKeyOwnership{
+			GitHubHost:    "github.com",
+			GitHubAccount: "enrolled-user",
+			GitHubKeyID:   1,
+			Fingerprint:   "SHA256:test",
+			State:         "active",
+		}, signing.Report{Signing: "ssh"}); err == nil {
+			t.Fatal("reportRunnerSigningToHub with missing Hub URL must return an error")
 		}
 	})
 }

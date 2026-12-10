@@ -70,6 +70,7 @@ type Identity struct {
 	ProjectIDs     []tracker.ProjectID    `json:"project_ids"`
 	Operations     []string               `json:"operations"`
 	ExpiresAt      time.Time              `json:"expires_at"`
+	SigningKey     *SigningKeyOwnership   `json:"signing_key,omitempty"`
 }
 
 type Rotation struct {

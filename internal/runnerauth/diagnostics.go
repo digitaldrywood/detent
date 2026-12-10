@@ -32,14 +32,18 @@ func (k SigningKeyOwnership) Validate() error {
 	if account == "" || len(account) > 200 || strings.ContainsAny(account, " \t\r\n\x00") {
 		return errors.New("signing key GitHub account is invalid")
 	}
-	if k.GitHubKeyID <= 0 {
-		return errors.New("signing key GitHub ID must be positive")
+	if k.GitHubKeyID < 0 {
+		return errors.New("signing key GitHub ID must be non-negative")
 	}
 	if fp == "" || len(fp) > 200 || !strings.HasPrefix(fp, "SHA256:") || strings.ContainsAny(fp, " \t\r\n\x00") || strings.Contains(strings.ToUpper(fp), "PRIVATE KEY") {
 		return errors.New("signing key fingerprint is invalid")
 	}
 	switch k.State {
-	case "active", "cleanup_pending", "cleanup_uncertain", "cleaned":
+	case "active":
+		if k.GitHubKeyID <= 0 {
+			return errors.New("signing key GitHub ID must be positive")
+		}
+	case "creating", "cleanup_pending", "cleanup_uncertain", "cleaned":
 	default:
 		return errors.New("signing key state is invalid")
 	}

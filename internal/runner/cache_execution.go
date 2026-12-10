@@ -30,7 +30,13 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (result RunResult, err
 	ctx = r.WorkerCommandContext(ctx, req)
 	ctx = r.withCacheWaitObserver(ctx, req)
 	ctx = gotestreceipt.WithContext(ctx, r.goTestReceipts)
-	return r.runExecution(ctx, req)
+	result, err = r.runExecution(ctx, req)
+	reloadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if _, _, reloadErr := r.ReloadCommitPolicyIfIdle(reloadCtx); reloadErr != nil && r.logger != nil {
+		r.logger.Debug("idle commit policy reload skipped", "error", reloadErr)
+	}
+	return result, err
 }
 
 func (r *Runner) ReapWorkspace(ctx context.Context, issue connector.Issue) (result WorkspaceReapResult, err error) {

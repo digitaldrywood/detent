@@ -1002,6 +1002,12 @@ printf 'Sprite resource profile: %s CPUs; runner Make load limit -l%s; workers r
 if [[ -n $local_root ]]; then
     printf 'Local disk: checkouts in %s; native caches linked into %s.\n' "$workspace_root" "$local_root/cache"
 fi
+printf '\nCreating an installation checkpoint before per-Sprite signing key setup; authentication, checkout readiness and a completed task still need verification (save the id).\n'
+printf 'It holds this runner identity: restore it only on this Sprite, never as a reusable setup.\n'
+chromium_status=$(cat "$scratch/chromium-status.txt")
+rm -rf -- "$scratch"
+sprite-env checkpoints create --comment "detent runner bootstrap $version (recovery only)"
+last_completed='installation checkpoint created'
 printf '\nManual setup still required before dispatch:\n'
 if ! claude auth status >/dev/null 2>&1; then
     printf '  Claude: run claude auth login, or configure a Sprites Anthropic connector.\n'
@@ -1025,12 +1031,6 @@ printf '  The runner clones Cloud-allowed repositories and runs hooks.runner_set
 printf '  Verify Git repository access, checkout setup and reported policy provenance in the Hub; approve policy only if offered.\n'
 printf '  Re-run this script with empty input to restart the service, then route a Todo issue.\n'
 printf '  After auth and checkout changes, take a new recovery checkpoint with sprite-env checkpoints create.\n'
-printf '\nCreating an installation checkpoint; authentication, checkout readiness and a completed task still need verification (save the id).\n'
-printf 'It holds this runner identity: restore it only on this Sprite, never as a reusable setup.\n'
-chromium_status=$(cat "$scratch/chromium-status.txt")
-rm -rf -- "$scratch"
-sprite-env checkpoints create --comment "detent runner bootstrap $version (recovery only)"
-last_completed='installation checkpoint created'
 printf '\nInspect service: sprite-env services get detent-runner\n'
 printf 'Restore this same Sprite: sprite-env checkpoints restore CHECKPOINT_ID\n'
 printf '\nInstalled runner toolset:\n'

@@ -216,8 +216,16 @@ func withRunnerFactoryWithProjectTokens(
 				if reporter, ok := deps.Scheduling.(interface {
 					ReportCommitPolicy(string, workspace.CommitReport)
 				}); ok {
+					projectID := cfg.ID
 					if committed, ok := run.(interface{ CommitReport() workspace.CommitReport }); ok {
-						reporter.ReportCommitPolicy(cfg.ID, committed.CommitReport())
+						reporter.ReportCommitPolicy(projectID, committed.CommitReport())
+					}
+					if observable, ok := run.(interface {
+						SetCommitPolicyObserver(func(workspace.CommitReport))
+					}); ok {
+						observable.SetCommitPolicyObserver(func(report workspace.CommitReport) {
+							reporter.ReportCommitPolicy(projectID, report)
+						})
 					}
 				}
 			}

@@ -197,9 +197,28 @@ func RunnerIdentityRecord(ctx context.Context, reader tenantstore.Reader, record
 	if err != nil {
 		return runnerauth.Identity{}, err
 	}
+	var signingKey *runnerauth.SigningKeyOwnership
+	if record.EnrollmentID != "" {
+		member, memberErr := reader.RunnerSpriteMembershipByEnrollment(ctx, record.EnrollmentID)
+		if memberErr == nil {
+			if member.SigningKeyState != "" && member.SigningKeyState != "cleaned" && (member.SigningKeyGitHubID > 0 || member.SigningKeyFingerprint != "") {
+				signingKey = &runnerauth.SigningKeyOwnership{
+					GitHubHost:    member.SigningKeyGitHubHost,
+					GitHubAccount: member.SigningKeyGitHubAccount,
+					GitHubKeyID:   member.SigningKeyGitHubID,
+					Fingerprint:   member.SigningKeyFingerprint,
+					State:         member.SigningKeyState,
+					CleanupError:  member.SigningKeyCleanupError,
+				}
+			}
+		} else if !errors.Is(memberErr, corestore.ErrNotFound) {
+			return runnerauth.Identity{}, memberErr
+		}
+	}
 	return runnerauth.Identity{
 		Binding: runnerauth.Binding{RunnerID: record.RunnerID, MachineID: record.MachineID}, Scope: record.Scope,
 		OrganizationID: record.OrganizationID, ProjectIDs: projects, Operations: append([]string(nil), record.Operations...), ExpiresAt: record.ExpiresAt,
+		SigningKey: signingKey,
 	}, nil
 }
 

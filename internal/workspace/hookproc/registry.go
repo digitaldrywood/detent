@@ -33,6 +33,7 @@ type Registry struct {
 	failed map[string]struct{}
 	mu     sync.Mutex
 	paths  map[string]chan struct{}
+	active int
 }
 
 func (u *Registry) permit(key string) chan struct{} {
@@ -53,7 +54,18 @@ func (u *Registry) Use(ctx context.Context, key string) (func(), error) {
 	permit := u.permit(key)
 	select {
 	case permit <- struct{}{}:
-		return func() { <-permit }, nil
+		u.mu.Lock()
+		u.active++
+		u.mu.Unlock()
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				u.mu.Lock()
+				u.active--
+				u.mu.Unlock()
+				<-permit
+			})
+		}, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -63,7 +75,18 @@ func (u *Registry) TryCleanup(key string) (func(), bool) {
 	permit := u.permit(key)
 	select {
 	case permit <- struct{}{}:
-		return func() { <-permit }, true
+		u.mu.Lock()
+		u.active++
+		u.mu.Unlock()
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				u.mu.Lock()
+				u.active--
+				u.mu.Unlock()
+				<-permit
+			})
+		}, true
 	default:
 		return nil, false
 	}
@@ -75,12 +98,21 @@ func (u *Registry) Active() bool {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	for _, permit := range u.paths {
-		if len(permit) > 0 {
-			return true
-		}
+	return u.active > 0
+}
+
+func (u *Registry) IfIdle(fn func()) bool {
+	if u == nil {
+		fn()
+		return true
 	}
-	return false
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.active > 0 {
+		return false
+	}
+	fn()
+	return true
 }
 
 type hookLifetime struct {

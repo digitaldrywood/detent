@@ -25,6 +25,7 @@ var (
 	ErrSigningKeyAccountMismatch       = errors.New("GitHub signing-key account does not match owned account")
 	ErrSigningKeyNotFound              = errors.New("GitHub signing key not found")
 	ErrSigningKeyAlreadyRegistered     = errors.New("GitHub signing key already registered")
+	ErrSigningKeyNotOwned              = errors.New("GitHub signing key is already registered without prior Detent ownership")
 	ErrManagedSigningRollbackUncertain = errors.New("managed signing key rollback outcome is uncertain")
 )
 
@@ -296,31 +297,79 @@ func (a *GitHubAuthority) resolvePrimaryEmail(ctx context.Context, id int64, log
 	return fmt.Sprintf("%s@users.noreply.%s", login, a.host)
 }
 
+const (
+	signingKeysPerPage = 100
+	maxSigningKeyPages = 100
+)
+
 func (a *GitHubAuthority) ListSigningKeys(ctx context.Context) ([]GitHubSigningKey, error) {
-	resp, err := a.do(ctx, http.MethodGet, "/user/ssh_signing_keys?per_page=100", nil)
-	if err != nil {
-		if errors.Is(err, ErrInsufficientSigningPermissions) || errors.Is(err, ErrSigningKeyAuthorityUnavailable) {
+	path := fmt.Sprintf("/user/ssh_signing_keys?per_page=%d&page=1", signingKeysPerPage)
+	var allKeys []GitHubSigningKey
+	for page := 1; page <= maxSigningKeyPages; page++ {
+		resp, err := a.do(ctx, http.MethodGet, path, nil)
+		if err != nil {
+			if errors.Is(err, ErrInsufficientSigningPermissions) || errors.Is(err, ErrSigningKeyAuthorityUnavailable) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("list GitHub signing keys: %w", errors.Join(ErrSigningKeyAuthorityUnavailable, err))
+		}
+		switch resp.statusCode {
+		case http.StatusOK:
+		case http.StatusUnauthorized:
+			return nil, fmt.Errorf("GitHub signing key list unauthorized: %w", ErrSigningKeyAuthorityUnavailable)
+		case http.StatusForbidden, http.StatusNotFound:
+			return nil, &InsufficientPermissionsError{Host: a.host, Command: a.setupCommand()}
+		default:
+			return nil, fmt.Errorf("GitHub signing key list returned status %d: %w", resp.statusCode, ErrSigningKeyAuthorityUnavailable)
+		}
+		if err := a.checkOAuthScopes(resp.header, false); err != nil {
 			return nil, err
 		}
-		return nil, fmt.Errorf("list GitHub signing keys: %w", errors.Join(ErrSigningKeyAuthorityUnavailable, err))
+		var keys []GitHubSigningKey
+		if err := json.Unmarshal(resp.body, &keys); err != nil {
+			return nil, fmt.Errorf("decode GitHub signing keys: %w", ErrSigningKeyAuthorityUnavailable)
+		}
+		allKeys = append(allKeys, keys...)
+		linkHeader := strings.TrimSpace(resp.header.Get("Link"))
+		if nextPath, ok := nextLinkPath(linkHeader, a.baseURL); ok {
+			path = nextPath
+			continue
+		}
+		if linkHeader == "" && len(keys) == signingKeysPerPage {
+			path = fmt.Sprintf("/user/ssh_signing_keys?per_page=%d&page=%d", signingKeysPerPage, page+1)
+			continue
+		}
+		return allKeys, nil
 	}
-	switch resp.statusCode {
-	case http.StatusOK:
-	case http.StatusUnauthorized:
-		return nil, fmt.Errorf("GitHub signing key list unauthorized: %w", ErrSigningKeyAuthorityUnavailable)
-	case http.StatusForbidden, http.StatusNotFound:
-		return nil, &InsufficientPermissionsError{Host: a.host, Command: a.setupCommand()}
-	default:
-		return nil, fmt.Errorf("GitHub signing key list returned status %d: %w", resp.statusCode, ErrSigningKeyAuthorityUnavailable)
+	return nil, fmt.Errorf("GitHub signing key list exceeded pagination limit: %w", ErrSigningKeyAuthorityUnavailable)
+}
+
+func nextLinkPath(linkHeader, baseURL string) (string, bool) {
+	if linkHeader == "" {
+		return "", false
 	}
-	if err := a.checkOAuthScopes(resp.header, false); err != nil {
-		return nil, err
+	for part := range strings.SplitSeq(linkHeader, ",") {
+		part = strings.TrimSpace(part)
+		if !strings.Contains(part, `rel="next"`) {
+			continue
+		}
+		start := strings.IndexByte(part, '<')
+		end := strings.IndexByte(part, '>')
+		if start < 0 || end <= start+1 {
+			continue
+		}
+		target := strings.TrimSpace(part[start+1 : end])
+		if strings.HasPrefix(target, baseURL) {
+			rel := strings.TrimPrefix(target, baseURL)
+			if strings.HasPrefix(rel, "/") {
+				return rel, true
+			}
+		}
+		if strings.HasPrefix(target, "/") {
+			return target, true
+		}
 	}
-	var keys []GitHubSigningKey
-	if err := json.Unmarshal(resp.body, &keys); err != nil {
-		return nil, fmt.Errorf("decode GitHub signing keys: %w", ErrSigningKeyAuthorityUnavailable)
-	}
-	return keys, nil
+	return "", false
 }
 
 func (a *GitHubAuthority) CreateSigningKey(ctx context.Context, title, publicKey string) (GitHubSigningKey, error) {

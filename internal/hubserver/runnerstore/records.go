@@ -238,7 +238,7 @@ func (row SpriteMembership) Validate() error {
 		return ErrInvalidRecord
 	}
 	switch row.SigningKeyState {
-	case "", "active", "cleanup_pending", "cleanup_uncertain", "cleaned":
+	case "", "creating", "active", "cleanup_pending", "cleanup_uncertain", "cleaned":
 	default:
 		return ErrInvalidRecord
 	}

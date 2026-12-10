@@ -218,6 +218,23 @@ func (d IdentityDeps) RevokeRunnerIdentityTenant(ctx context.Context, w tenantst
 	if err := w.RemoveRunnerIdentity(ctx, resource, now); err != nil {
 		return err
 	}
+	if identity.EnrollmentID != "" {
+		member, memberErr := w.RunnerSpriteMembershipByEnrollment(ctx, identity.EnrollmentID)
+		if memberErr == nil {
+			if member.SigningKeyState != "cleaned" && (member.SigningKeyGitHubID > 0 || (member.SigningKeyFingerprint != "" && member.SigningKeyState != "")) {
+				member.State = "deleting"
+				if member.SigningKeyState != "cleanup_uncertain" {
+					member.SigningKeyState = "cleanup_pending"
+				}
+				member.SigningKeyUpdatedAt = &now
+				if err := w.UpdateRunnerSpriteMembership(ctx, member); err != nil {
+					return err
+				}
+			}
+		} else if !errors.Is(memberErr, corestore.ErrNotFound) {
+			return memberErr
+		}
+	}
 	return d.ApplyUsage(ctx, w, now, resource, true, false)
 }
 

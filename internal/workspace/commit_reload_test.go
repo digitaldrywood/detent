@@ -78,4 +78,25 @@ func TestLocalGitReloadCommitPolicyIfIdle(t *testing.T) {
 	if got := backend.Problems(); len(got) != 0 {
 		t.Fatalf("expected commit_signing problems cleared after idle reload, got %+v", got)
 	}
+
+	// Verify the next task uses the newly loaded SSH signing policy to produce a verified signed commit.
+	info, err := backend.Create(t.Context(), Issue{ID: "2", Identifier: "prj_example#2"})
+	if err != nil {
+		t.Fatalf("Create() after idle reload error = %v", err)
+	}
+	if _, err := backend.runCommit(t.Context(), info.Path, nil, "commit", "--allow-empty", "-m", "signed after idle reload"); err != nil {
+		t.Fatalf("runCommit after idle reload error = %v", err)
+	}
+	rawPub, err := os.ReadFile(keyPath + ".pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowedSigners := filepath.Join(t.TempDir(), "allowed_signers")
+	if err := os.WriteFile(allowedSigners, []byte("signer@example.invalid "+string(rawPub)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	verifyCmd := exec.CommandContext(t.Context(), "git", "-C", info.Path, "-c", "gpg.format=ssh", "-c", "gpg.ssh.allowedSignersFile="+allowedSigners, "verify-commit", "HEAD")
+	if out, err := verifyCmd.CombinedOutput(); err != nil {
+		t.Fatalf("verify-commit after idle reload failed: %v (%s)", err, string(out))
+	}
 }
