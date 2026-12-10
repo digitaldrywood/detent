@@ -20,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgquery"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/projectreads"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres/runnerfleet"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -257,7 +258,7 @@ type projectAccessKey struct {
 
 type session struct {
 	boardDeltas             []boardAppend
-	runnerChanges           map[string][]string
+	runnerChanges           runnerfleet.ChangeTracker
 	flushesBoardDeltas      bool
 	archiveAccountingLocked bool
 	archiveBillingPresent   bool

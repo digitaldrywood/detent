@@ -476,12 +476,7 @@ func (s *session) RevokeAccessCredential(ctx context.Context, id string, at time
 	if err := accessrecords.RevokeAccessCredential(ctx, s.transactionHandle(), id, at); err != nil {
 		return err
 	}
-	if s.flushesBoardDeltas && !s.readOnly {
-		var runnerID string
-		if err := s.db.QueryRow(ctx, `SELECT runner_id FROM runner_identities WHERE organization_id=$1 AND token_id=$2`, s.organization, id).Scan(&runnerID); err == nil && runnerID != "" {
-			s.markRunnerChanged(runnerID, "connection_status")
-		}
-	}
+	s.markTokenRunnerChanged(ctx, id)
 	return nil
 }
 

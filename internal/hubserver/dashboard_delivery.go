@@ -37,26 +37,26 @@ type dashboardFrame struct {
 }
 
 type dashboardSubscription struct {
-	request      *http.Request
-	claims       any
-	scope        hubscope.NativeScope
-	params       url.Values
-	workspace    string
-	item         string
-	board        bool
-	initial      bool
-	sequence     int64
-	grantVersion string
-	epoch        uint64
-	access       viewstore.BoardDeliveryAccess
-	authAt       time.Time
-	more         bool
-	terminal     bool
-	frames       chan dashboardFrame
-	done         chan struct{}
-	abort        func()
-	closed       atomic.Bool
-	closeOnce    sync.Once
+	request        *http.Request
+	claims         any
+	scope          hubscope.NativeScope
+	params         url.Values
+	workspace      string
+	item           string
+	board          bool
+	initial        bool
+	sequence       int64
+	grantVersion   string
+	epoch          uint64
+	access         viewstore.BoardDeliveryAccess
+	authAt         time.Time
+	more           bool
+	terminal       bool
+	frames         chan dashboardFrame
+	done           chan struct{}
+	abort          func()
+	closed         atomic.Bool
+	closeOnce      sync.Once
 	element        *list.Element
 	waiter         *boardops.Waiter
 	runnerWaiter   *boardops.RunnerWaiter
