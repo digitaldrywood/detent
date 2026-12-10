@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/claudecode"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -792,6 +793,138 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		}
 		if decoded[2].AccountState != "unknown" || decoded[2].AccountLabel != "" {
 			t.Fatalf("antigravity failed-probe report = %+v, want unknown with empty label", decoded[2])
+		}
+	})
+
+	t.Run("distinct claude profiles preserve credential lookup and avoid refresh coalescing", func(t *testing.T) {
+		root := t.TempDir()
+		claudeDir := filepath.Join(root, "profile-claude")
+		designDir := filepath.Join(root, "profile-design")
+		for _, dir := range []string{claudeDir, designDir} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", dir, err)
+			}
+		}
+		validExpiry := now.Add(time.Hour).UnixMilli()
+		if err := os.WriteFile(filepath.Join(claudeDir, ".credentials.json"), []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-claude","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(designDir, ".credentials.json"), []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-design","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		scriptPath := filepath.Join(root, "fake-claude")
+		script := fmt.Sprintf("#!/bin/sh\nif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"claude@example.com\"}'\nelif [ \"$CLAUDE_CONFIG_DIR\" = %q ]; then\n  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"design@example.com\"}'\nelse\n  exit 1\nfi\n", claudeDir, designDir)
+		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		reset5h := now.Add(3 * time.Hour).Format(time.RFC3339)
+		reset7d := now.Add(96 * time.Hour).Format(time.RFC3339)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Header.Get("Authorization") {
+			case "Bearer tok-claude":
+				_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":15,"resets_at":%q},"seven_day":{"utilization":42,"resets_at":%q}}`, reset5h, reset7d)
+			case "Bearer tok-design":
+				_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":75,"resets_at":%q},"seven_day":{"utilization":88,"resets_at":%q}}`, reset5h, reset7d)
+			default:
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		}))
+		t.Cleanup(server.Close)
+
+		client := &http.Client{Transport: &http.Transport{}}
+		t.Cleanup(client.CloseIdleConnections)
+
+		claudeCfg := workflowconfig.AgentBackend{
+			ID:      "claude",
+			Kind:    workflowconfig.AgentBackendClaudeCode,
+			Command: fmt.Sprintf("CLAUDE_CONFIG_DIR=%q %q", claudeDir, scriptPath),
+		}
+		designCfg := workflowconfig.AgentBackend{
+			ID:      "claude-design",
+			Kind:    workflowconfig.AgentBackendClaudeCode,
+			Command: fmt.Sprintf("CLAUDE_CONFIG_DIR=%q %q", designDir, scriptPath),
+		}
+
+		prodClaude, err := buildAgentBackend(claudeCfg)
+		if err != nil {
+			t.Fatalf("buildAgentBackend(claude) error = %v", err)
+		}
+		prodDesign, err := buildAgentBackend(designCfg)
+		if err != nil {
+			t.Fatalf("buildAgentBackend(claude-design) error = %v", err)
+		}
+		claudeAccount := prodClaude.(runner.AgentCapacityReader).CapacityAccount()
+		designAccount := prodDesign.(runner.AgentCapacityReader).CapacityAccount()
+		if claudeAccount == designAccount || claudeAccount != claudeDir || designAccount != designDir {
+			t.Fatalf("CapacityAccount() = (%q, %q), want (%q, %q)", claudeAccount, designAccount, claudeDir, designDir)
+		}
+
+		wrapperA, err := buildAgentBackend(workflowconfig.AgentBackend{ID: "claude", Kind: workflowconfig.AgentBackendClaudeCode, Command: "/bin/claude-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrapperB, err := buildAgentBackend(workflowconfig.AgentBackend{ID: "claude-design", Kind: workflowconfig.AgentBackendClaudeCode, Command: "/bin/claude-b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wrapperA.(runner.AgentCapacityReader).CapacityAccount() == wrapperB.(runner.AgentCapacityReader).CapacityAccount() {
+			t.Fatalf("distinct wrapper commands shared CapacityAccount %q", wrapperA.(runner.AgentCapacityReader).CapacityAccount())
+		}
+
+		overrides := claudecode.Options{
+			UsageURL:   server.URL,
+			HTTPClient: client,
+			Now:        func() time.Time { return now },
+		}
+		claudeBackend, err := buildClaudeAgentBackendWithOptions(claudeCfg.Command, claudeCfg.ClaudeCodeOptions(), overrides)
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackendWithOptions(claude) error = %v", err)
+		}
+		designBackend, err := buildClaudeAgentBackendWithOptions(designCfg.Command, designCfg.ClaudeCodeOptions(), overrides)
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackendWithOptions(claude-design) error = %v", err)
+		}
+
+		usage := &runner.ProviderUsage{}
+		if !usage.RefreshCapacityAsync(t.Context(), claudeCfg, claudeBackend, now) {
+			t.Fatal("RefreshCapacityAsync(claude) = false, want true")
+		}
+		if !usage.RefreshCapacityAsync(t.Context(), designCfg, designBackend, now) {
+			t.Fatal("RefreshCapacityAsync(claude-design) = false, want true (must not coalesce with claude)")
+		}
+		usage.Wait()
+
+		reports := withProviderUsage([]providercapacity.Report{
+			{Provider: "anthropic", Backend: "claude", AccountAlias: "runner", Models: []string{"sonnet"}, Availability: "unknown", ObservedAt: now},
+			{Provider: "anthropic", Backend: "claude-design", AccountAlias: "runner", Models: []string{"sonnet"}, Availability: "unknown", ObservedAt: now},
+		}, []*runner.ProviderUsage{usage})
+		if err := providercapacity.Validate(reports); err != nil {
+			t.Fatalf("Validate(reports) = %v", err)
+		}
+		want := []struct {
+			backend, label string
+			fiveHour       float64
+			weekly         float64
+		}{
+			{"claude", "claude@example.com", 15, 42},
+			{"claude-design", "design@example.com", 75, 88},
+		}
+		for i, w := range want {
+			got := reports[i]
+			if got.Backend != w.backend || got.AccountLabel != w.label || got.AccountState != "signed_in" {
+				t.Fatalf("report[%d] = (%q, %q, %q), want (%q, %q, signed_in)", i, got.Backend, got.AccountLabel, got.AccountState, w.backend, w.label)
+			}
+			byKind := make(map[string]float64, len(got.UsageWindows))
+			for _, win := range got.UsageWindows {
+				if win.PercentUsed != nil {
+					byKind[win.Kind] = *win.PercentUsed
+				}
+			}
+			if byKind["five_hour"] != w.fiveHour || byKind["weekly"] != w.weekly {
+				t.Fatalf("report[%d] usage windows = %v, want five_hour=%.0f weekly=%.0f", i, byKind, w.fiveHour, w.weekly)
+			}
 		}
 	})
 }

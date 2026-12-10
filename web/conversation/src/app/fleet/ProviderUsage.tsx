@@ -136,6 +136,8 @@ export function deduplicateProviderCapacities(capacities: readonly ProviderCapac
       identityKey = `${providerKey}::signed_out:${aliasKey}:${entry.backend.trim()}`;
     } else if (labelKey) {
       identityKey = `${providerKey}::label:${labelKey}`;
+    } else if (entry.account_state === "unknown") {
+      identityKey = `${providerKey}::unknown:${aliasKey}:${entry.backend.trim()}`;
     } else {
       const labels = labelsByProviderAlias.get(`${providerKey}::${aliasKey}`);
       if (labels?.size === 1) {

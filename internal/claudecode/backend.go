@@ -52,6 +52,7 @@ type Options struct {
 	MaxScanTokenSize       int
 	StderrTailBytes        int
 	ConfigDir              string
+	CapacityAccount        string
 	UsageURL               string
 	HTTPClient             *http.Client
 	ReadKeychain           func(ctx context.Context, service string) ([]byte, error)
