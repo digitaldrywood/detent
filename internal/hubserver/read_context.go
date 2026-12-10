@@ -16,7 +16,7 @@ func (s *Service) requestDeadline(next echo.HandlerFunc) echo.HandlerFunc {
 		budget := s.config.RequestBudget
 		switch c.Path() {
 		case hubapi.NativeBase + "/claims/wait", hubapi.NativeBase + "/conversations/:conversation/controls",
-			"/api/v2/organizations/:organization/mcp", "/mcp":
+			"/api/v2/organizations/:organization/mcp", "/mcp", "/internal/v1/keys/call":
 			budget = max(budget, tracker.NativeLongPollRequestBudget)
 		}
 		request := c.Request()

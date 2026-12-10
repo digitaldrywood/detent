@@ -30,6 +30,7 @@ func TestRequestDeadline(t *testing.T) {
 		{name: "longer caller deadline", path: "/runtime", caller: time.Minute, want: time.Minute},
 		{name: "shorter caller deadline", path: "/runtime", caller: time.Second, want: time.Second},
 		{name: "dispatch long poll budget", path: hubapi.NativeBase + "/claims/wait", want: 40 * time.Second},
+		{name: "internal entry key call long poll budget", path: "/internal/v1/keys/call", want: tracker.NativeLongPollRequestBudget},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/cloudentry/tenant"
 	"github.com/digitaldrywood/detent/internal/mcp"
 	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 const AssertionLifetime = 20 * time.Second
@@ -101,23 +102,27 @@ func (s *Client) SignedCallCSRF(ctx context.Context, organization tenant.Organiz
 		request.Header.Set("X-CSRF-Token", csrf)
 	}
 	timeout := 15 * time.Second
-	response, err := (&http.Client{Transport: transport, Timeout: timeout}).Do(request)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer response.Body.Close()
 	limit := int64(tenantCallResponseLimit)
 	if claims.Path == "/internal/v1/keys/catalog" || claims.Path == "/internal/v1/keys/call" {
 		limit = mcp.MaxHTTPResponseBytes
 	}
 	if claims.Path == "/internal/v1/keys/call" {
 		var call struct {
-			Name string `json:"name"`
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
 		}
 		if json.Unmarshal(body, &call) == nil {
 			limit = max(limit, int64(operatortool.ResultByteLimit(call.Name)))
+			if call.Name == operatortool.WaitForChanges {
+				timeout = max(timeout, waitForChangesClientTimeout(call.Arguments))
+			}
 		}
 	}
+	response, err := (&http.Client{Transport: transport, Timeout: timeout}).Do(request)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer response.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {
 		return 0, nil, err
@@ -126,4 +131,16 @@ func (s *Client) SignedCallCSRF(ctx context.Context, organization tenant.Organiz
 		return 0, nil, fmt.Errorf("tenant %s %s response exceeds %d bytes", request.Method, request.URL.Path, limit)
 	}
 	return response.StatusCode, raw, nil
+}
+
+func waitForChangesClientTimeout(raw json.RawMessage) time.Duration {
+	args, err := operatortool.DecodeWaitForChangesArguments(raw)
+	if err != nil {
+		return 0
+	}
+	waitSeconds := operatortool.DefaultWaitSeconds
+	if args.TimeoutSeconds != nil {
+		waitSeconds = *args.TimeoutSeconds
+	}
+	return min(time.Duration(waitSeconds)*time.Second+10*time.Second, tracker.NativeLongPollRequestBudget)
 }

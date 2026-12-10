@@ -473,9 +473,6 @@ func (s *Service) checkWaitForChanges(
 func waitDeltaWorkItemID(row viewstore.BoardDelta) (tracker.NativeWorkItemID, bool) {
 	switch row.Topic {
 	case "card":
-		if row.Status == viewstore.BoardDeltaRelationshipsOnly {
-			return "", false
-		}
 		return row.WorkItemID, row.WorkItemID != ""
 	case "work_item", "activity", "human_action":
 		id := row.RelatedID

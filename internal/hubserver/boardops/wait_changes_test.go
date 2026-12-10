@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/explain"
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
@@ -634,5 +635,52 @@ func TestWaitForChangesRoleDowngradeAfterScopeResolution(t *testing.T) {
 	}, WaitHooks{WorkPage: wp})
 	if len(replayed.Changes) != 1 || replayed.Changes[0].WorkItemID != "wi_owned" || replayed.Changes[0].Sequence != ownedSeq || replayed.Changes[0].State != "Done" {
 		t.Fatalf("replay after member->reporter downgrade leaked unowned item or missed owned item: %+v", replayed)
+	}
+}
+
+func TestWaitForChangesDeliversRelationshipsOnlyCardDelta(t *testing.T) {
+	t.Parallel()
+	svc, wp, repo, scope, ctx := newFakeWaitEnv(t)
+	repo.items["wi_dep"] = corestore.WorkItem{NativeID: "wi_dep", ActorPrincipalID: new("prn_owner")}
+	repo.items["wi_other"] = corestore.WorkItem{NativeID: "wi_other", ActorPrincipalID: new("prn_other")}
+
+	zero := 0
+	initial := runWaitCall(t, svc, ctx, operatortool.WaitForChangesArguments{
+		ProjectID:      string(scope.Project),
+		WorkItemIDs:    []string{"wi_dep"},
+		TimeoutSeconds: &zero,
+	}, WaitHooks{WorkPage: wp})
+
+	repo.appendDelta(viewstore.BoardDelta{
+		WorkItemID:     "wi_other",
+		Topic:          "card",
+		EntityID:       "wi_other",
+		EntityRevision: new(int64(1)),
+		Kind:           "upsert",
+		Status:         viewstore.BoardDeltaRelationshipsOnly,
+		Current:        &attachment.ArchiveReference{Key: "other"},
+	})
+	depSeq := repo.appendDelta(viewstore.BoardDelta{
+		WorkItemID:     "wi_dep",
+		Topic:          "card",
+		EntityID:       "wi_dep",
+		EntityRevision: new(int64(1)),
+		Kind:           "upsert",
+		Status:         viewstore.BoardDeltaRelationshipsOnly,
+		Current:        &attachment.ArchiveReference{Key: "dep"},
+	})
+
+	replayed := runWaitCall(t, svc, ctx, operatortool.WaitForChangesArguments{
+		ProjectID:      string(scope.Project),
+		WorkItemIDs:    []string{"wi_dep"},
+		Cursor:         initial.Cursor,
+		TimeoutSeconds: &zero,
+	}, WaitHooks{WorkPage: wp})
+	if len(replayed.Changes) != 1 {
+		t.Fatalf("changes = %+v, want 1 relationships card delta", replayed.Changes)
+	}
+	ch := replayed.Changes[0]
+	if ch.WorkItemID != "wi_dep" || ch.Sequence != depSeq || ch.Topic != "card" || ch.Kind != "upsert" || ch.Status != viewstore.BoardDeltaRelationshipsOnly {
+		t.Fatalf("change = %+v, want relationships card upsert for wi_dep at seq %d", ch, depSeq)
 	}
 }

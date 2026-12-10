@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
@@ -1163,5 +1164,95 @@ func TestAccessKeyMutationAuditResponses(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type waitLongPollTransport struct {
+	delay time.Duration
+	base  http.RoundTripper
+}
+
+func (w waitLongPollTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path != "/internal/v1/keys/call" {
+		return w.base.RoundTrip(r)
+	}
+	timer := time.NewTimer(w.delay)
+	defer timer.Stop()
+	select {
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	case <-timer.C:
+		body := `{"project_id":"prj_wait","cursor":"cur_idle","sequence":7,"changes":[],"timed_out":true}`
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	}
+}
+
+func TestAccessKeyMCPWaitForChangesLongPollBudget(t *testing.T) {
+	t.Parallel()
+	f := newEntryFixture(t)
+	if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE platform.organizations SET managed=true WHERE id='org_alpha'"); err != nil {
+		t.Fatal(err)
+	}
+	owner := newBrowser(t, f.service.Handler())
+	owner.Login("/organizations", "user_alice:")
+	key := createTestAccessKey(t, owner, "global", nil, "")
+
+	now := time.Now()
+	f.service.config.Now = func() time.Time { return now }
+	f.service.auth.now = f.service.config.Now
+	f.service.registry.now = f.service.config.Now
+	baseTransport := f.service.config.Transport
+
+	for _, test := range []struct {
+		name           string
+		timeoutSeconds *int
+		delay          time.Duration
+	}{
+		{
+			name:  "default 25s idle wait through public mcp",
+			delay: time.Duration(operatortool.DefaultWaitSeconds) * time.Second,
+		},
+		{
+			name:           "maximum 30s idle wait through public mcp",
+			timeoutSeconds: new(operatortool.MaxWaitSeconds),
+			delay:          time.Duration(operatortool.MaxWaitSeconds) * time.Second,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f.service.config.Transport = func(org Organization) (http.RoundTripper, error) {
+					rt, err := baseTransport(org)
+					if err != nil {
+						return nil, err
+					}
+					return waitLongPollTransport{delay: test.delay, base: rt}, nil
+				}
+				client := newBrowser(t, f.service.Handler())
+				call := entryMCPClient(t, client, key.Token, mcp.ProtocolVersion, "/mcp")
+				args := map[string]any{
+					"organization_id": "org_alpha",
+					"project_id":      "prj_wait",
+					"work_item_ids":   []string{"wi_wait_1"},
+				}
+				if test.timeoutSeconds != nil {
+					args["timeout_seconds"] = *test.timeoutSeconds
+				}
+				raw, failed := call(operatortool.WaitForChanges, args)
+				if failed {
+					t.Fatalf("wait_for_changes failed after %s idle wait: %s", test.delay, string(raw))
+				}
+				var got operatortool.WaitForChangesResult
+				if err := json.Unmarshal(raw, &got); err != nil {
+					t.Fatalf("decode wait_for_changes result: %v (%s)", err, string(raw))
+				}
+				if !got.TimedOut || len(got.Changes) != 0 || got.Cursor == "" {
+					t.Fatalf("wait_for_changes = %+v, want empty timed_out result with cursor", got)
+				}
+			})
+		})
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/internal/hubdeps"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/workpage"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/testenv"
@@ -138,6 +139,7 @@ func seedWaitWorkItemWithActor(t *testing.T, h *hubfixture.Hosted, id tracker.Na
 				WorkItemID:     created.NativeID,
 				Number:         int(created.Number),
 				Revision:       tracker.Revision(created.Revision),
+				Profile:        "native",
 			},
 			Title: created.Title,
 			State: state,
@@ -222,6 +224,7 @@ func updateWaitWorkItemState(t *testing.T, h *hubfixture.Hosted, id tracker.Nati
 				WorkItemID:     updated.NativeID,
 				Number:         int(updated.Number),
 				Revision:       tracker.Revision(updated.Revision),
+				Profile:        "native",
 			},
 			Title: updated.Title,
 			State: state,
@@ -843,5 +846,113 @@ func TestWaitForChangesManyIdleWaitersShareReadsAndHoldNoDBConnections(t *testin
 		if !errors.Is(out.err, context.Canceled) {
 			t.Fatalf("cancelled waiter error = %v, want context.Canceled", out.err)
 		}
+	}
+}
+
+func TestWaitForChangesUnselectedBlockerCompletionNotifiesSelectedDependent(t *testing.T) {
+	t.Parallel()
+	h := hubfixture.NewHostedSecurity(t)
+	if _, err := h.Admin.ExecContext(t.Context(), `UPDATE projects SET profile = 'native' WHERE organization_id = $1 AND id = $2`, h.Primary, h.Project); err != nil {
+		t.Fatal(err)
+	}
+
+	writerUser := h.User(t, "dep_writer", "member", "dep_writer@example.test", "write", "")
+	now := h.Now().UTC().Add(-time.Minute)
+	writerToken := "wait_dep_writer_tok"
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		member, err := w.AccessMember(t.Context(), writerUser.Identity.Subject)
+		if err != nil {
+			return err
+		}
+		return w.CreateAccessCredential(t.Context(), accessstore.Credential{
+			OrganizationID: h.Primary,
+			ID:             "key_" + writerToken,
+			Name:           "Example dep writer key",
+			Hash:           apikey.HashToken(writerToken),
+			Scope:          "operator",
+			KeyScope:       "write",
+			ProjectAccess:  "all",
+			Kind:           "personal",
+			UserID:         member.UserID,
+			MembershipID:   member.MembershipID,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	writerMCP := hubfixture.MCP(t, h.Handler(), hubfixture.MCPPath(h.Primary), writerToken)
+	fileItem := func(reqID, title string) string {
+		t.Helper()
+		raw := hubfixture.MCPData(t, writerMCP("tools/call", operatortool.FileIssue, map[string]any{
+			"project_id":  string(h.Project),
+			"title":       title,
+			"description": "## Acceptance criteria\nDone.\n\n## Must not break\nExisting.\n\n## How we know it worked\nTest.\n",
+			"state":       "Todo",
+			"request_id":  reqID,
+		}), false)
+		var created struct {
+			ResourceID string `json:"resource_id"`
+		}
+		if err := json.Unmarshal(raw, &created); err != nil || created.ResourceID == "" {
+			t.Fatalf("decode file_issue result: %v (%s)", err, string(raw))
+		}
+		return created.ResourceID
+	}
+	blockerID := fileItem("req-blocker", "Blocker item")
+	dependentID := fileItem("req-dependent", "Dependent item")
+
+	depReply := writerMCP("tools/call", operatortool.SetDependency, map[string]any{
+		"project_id":        string(h.Project),
+		"identifier":        dependentID,
+		"related":           blockerID,
+		"expected_revision": "1",
+		"operation":         "add",
+		"request_id":        "dep-add-1",
+	})
+	hubfixture.MCPData(t, depReply, false)
+	waitBoardProjectionClean(t, h)
+
+	readToken := seedWaitOperator(t, h, "wait_dep_reader_tok")
+	mcp := hubfixture.MCP(t, h.Handler(), hubfixture.MCPPath(h.Primary), readToken)
+	zero := 0
+	initial := decodeWaitMCPResult(t, mcp("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+		ProjectID:      string(h.Project),
+		WorkItemIDs:    []string{dependentID},
+		TimeoutSeconds: &zero,
+	}))
+
+	// Complete the unselected blocker; the board projection refreshes the dependent via a relationships-only card delta.
+	moveReply := writerMCP("tools/call", operatortool.MoveItem, map[string]any{
+		"project_id":        string(h.Project),
+		"identifier":        blockerID,
+		"target_state":      "Done",
+		"expected_revision": "1",
+		"request_id":        "move-blocker-done",
+	})
+	hubfixture.MCPData(t, moveReply, false)
+	waitBoardProjectionClean(t, h)
+
+	resumed := decodeWaitMCPResult(t, mcp("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+		ProjectID:      string(h.Project),
+		WorkItemIDs:    []string{dependentID},
+		Cursor:         initial.Cursor,
+		TimeoutSeconds: &zero,
+	}))
+	if resumed.ResyncRequired {
+		t.Fatalf("unexpected resync on dependent resume: %+v", resumed)
+	}
+	found := false
+	for _, ch := range resumed.Changes {
+		if ch.WorkItemID != dependentID {
+			t.Fatalf("unselected item %q leaked into dependent changes: %+v", ch.WorkItemID, resumed.Changes)
+		}
+		if ch.Topic == "card" && ch.Kind == "upsert" && ch.Status == viewstore.BoardDeltaRelationshipsOnly {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("resumed changes = %+v, want relationships-only card upsert for %q", resumed.Changes, dependentID)
 	}
 }
