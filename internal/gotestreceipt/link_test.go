@@ -82,7 +82,10 @@ func TestInstallRetiresObsoleteWrapperLinks(t *testing.T) {
 	}
 	baseTime := stagedInfo.ModTime()
 
-	if _, err := install(dir, gen2, func() time.Time { return baseTime }, defaultRetireBudget, maxEntryDirEntries, 0); err != nil {
+	var retirer wrapperRetirer
+	defer retirer.Close()
+
+	if _, err := retirer.install(dir, gen2, func() time.Time { return baseTime }, defaultRetireBudget, maxEntryDirEntries); err != nil {
 		t.Fatalf("install(gen2, fresh) error = %v", err)
 	}
 	if _, err := os.Lstat(interruptedLive); err != nil {
@@ -90,7 +93,7 @@ func TestInstallRetiresObsoleteWrapperLinks(t *testing.T) {
 	}
 
 	agedTime := baseTime.Add(stagedGrace + time.Second)
-	if _, err := install(dir, gen2, func() time.Time { return agedTime }, defaultRetireBudget, maxEntryDirEntries, 1); err != nil {
+	if _, err := retirer.install(dir, gen2, func() time.Time { return agedTime }, defaultRetireBudget, maxEntryDirEntries); err != nil {
 		t.Fatalf("install(gen2, aged) error = %v", err)
 	}
 	if _, err := os.Lstat(interruptedLive); !os.IsNotExist(err) {
@@ -198,8 +201,11 @@ func TestInstallFailsClosedOnOwnershipMismatchAndSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var retirer wrapperRetirer
+	defer retirer.Close()
+
 	agedNow := func() time.Time { return time.Now().Add(stagedGrace + time.Minute) }
-	if _, err := install(dir, live, agedNow, defaultRetireBudget, maxEntryDirEntries, 0); err != nil {
+	if _, err := retirer.install(dir, live, agedNow, defaultRetireBudget, maxEntryDirEntries); err != nil {
 		t.Fatalf("install(live, aged) error = %v", err)
 	}
 
@@ -236,6 +242,37 @@ func TestInstallFailsClosedOnOwnershipMismatchAndSymlinks(t *testing.T) {
 	}
 }
 
+type recordingDirReader struct {
+	t        *testing.T
+	path     string
+	rootDir  string
+	budget   int
+	childCap int
+	file     *os.File
+	onRead   func(path string, count int)
+}
+
+func (r *recordingDirReader) Readdirnames(n int) ([]string, error) {
+	limit := r.childCap
+	if r.path == r.rootDir {
+		limit = r.budget
+	}
+	if n <= 0 || n > limit {
+		r.t.Fatalf("unbounded Readdirnames(%d) on %s (limit=%d)", n, r.path, limit)
+	}
+	names, err := r.file.Readdirnames(n)
+	r.onRead(r.path, len(names))
+	return names, err
+}
+
+func (r *recordingDirReader) Stat() (os.FileInfo, error) {
+	return r.file.Stat()
+}
+
+func (r *recordingDirReader) Close() error {
+	return r.file.Close()
+}
+
 func TestInstallBoundsPerPassRetirementBudget(t *testing.T) {
 	dir := t.TempDir()
 	binDir := t.TempDir()
@@ -244,7 +281,7 @@ func TestInstallBoundsPerPassRetirementBudget(t *testing.T) {
 	name := wrapperFileName()
 
 	const (
-		retainedRootCount = 5
+		retainedRootCount = 10
 		totalDangling     = 6
 		budget            = 3
 		childBudget       = 3
@@ -259,7 +296,9 @@ func TestInstallBoundsPerPassRetirementBudget(t *testing.T) {
 		retainedRootDirs = append(retainedRootDirs, entryDir)
 	}
 
-	gen1Link, err := install(dir, liveGen1, time.Now, budget, childBudget, 0)
+	var setupRetirer wrapperRetirer
+	defer setupRetirer.Close()
+	gen1Link, err := setupRetirer.install(dir, liveGen1, time.Now, budget, childBudget)
 	if err != nil {
 		t.Fatalf("install(liveGen1) error = %v", err)
 	}
@@ -281,8 +320,8 @@ func TestInstallBoundsPerPassRetirementBudget(t *testing.T) {
 	if err := os.MkdirAll(liveDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	retainedLiveChildren := make([]string, 0, childBudget+1)
-	for i := range childBudget + 1 {
+	retainedLiveChildren := make([]string, 0, childBudget+2)
+	for i := range childBudget + 2 {
 		keepFile := filepath.Join(liveDir, fmt.Sprintf("00-keep-%02d", i))
 		if err := os.WriteFile(keepFile, []byte("keep"), 0o600); err != nil {
 			t.Fatal(err)
@@ -299,8 +338,8 @@ func TestInstallBoundsPerPassRetirementBudget(t *testing.T) {
 	if err := os.MkdirAll(mixedDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	retainedMixedChildren := make([]string, 0, childBudget+1)
-	for i := range childBudget + 1 {
+	retainedMixedChildren := make([]string, 0, childBudget+2)
+	for i := range childBudget + 2 {
 		keepFile := filepath.Join(mixedDir, fmt.Sprintf("00-keep-%02d", i))
 		if err := os.WriteFile(keepFile, []byte("keep"), 0o600); err != nil {
 			t.Fatal(err)
@@ -316,6 +355,21 @@ func TestInstallBoundsPerPassRetirementBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	multiTarget := filepath.Join(binDir, "retired-multi-child")
+	multiDir := filepath.Join(dir, sum([]byte(multiTarget))[:16])
+	if err := os.MkdirAll(multiDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	multiLink := filepath.Join(multiDir, name)
+	if err := os.Symlink(multiTarget, multiLink); err != nil {
+		t.Fatal(err)
+	}
+	for range childBudget + 1 {
+		if err := os.Symlink(multiTarget, stagedWrapperPath(multiLink)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	countRemaining := func() int {
 		remaining := 0
 		for _, entryDir := range danglingDirs {
@@ -326,33 +380,86 @@ func TestInstallBoundsPerPassRetirementBudget(t *testing.T) {
 		return remaining
 	}
 
+	var (
+		passRootReads  int
+		passChildReads map[string]int
+		totalRootReads int
+		maxRootReads   int
+		maxChildReads  int
+	)
+	retirer := wrapperRetirer{
+		openDir: func(path string) (dirReader, error) {
+			f, err := os.Open(path)
+			if err != nil {
+				return nil, err
+			}
+			return &recordingDirReader{
+				t:        t,
+				path:     path,
+				rootDir:  dir,
+				budget:   budget,
+				childCap: childBudget,
+				file:     f,
+				onRead: func(readPath string, count int) {
+					if readPath == dir {
+						passRootReads += count
+						return
+					}
+					passChildReads[readPath] += count
+				},
+			}, nil
+		},
+	}
+	defer retirer.Close()
+
 	agedNow := func() time.Time { return time.Now().Add(stagedGrace + time.Minute) }
 
-	liveLink, err := install(dir, live, agedNow, budget, childBudget, 0)
-	if err != nil {
-		t.Fatalf("install(pass=0) error = %v", err)
-	}
-	if got := countRemaining(); got != totalDangling {
-		t.Fatalf("pass 0 behind retained first page removed %d dangling dirs, want 0", totalDangling-got)
-	}
-	if _, err := os.Lstat(liveStaged); err != nil {
-		t.Fatalf("pass 0 behind retained child first page removed staged link too early: %v", err)
-	}
-
+	var liveLink string
 	prev := countRemaining()
-	for pass := 1; pass <= 20; pass++ {
-		if _, err := install(dir, live, agedNow, budget, childBudget, pass); err != nil {
+	for pass := range 30 {
+		passRootReads = 0
+		passChildReads = make(map[string]int)
+		link, err := retirer.install(dir, live, agedNow, budget, childBudget)
+		if err != nil {
 			t.Fatalf("install(pass=%d) error = %v", pass, err)
+		}
+		liveLink = link
+		if passRootReads > budget {
+			t.Fatalf("pass %d read %d root entries, exceeds budget %d", pass, passRootReads, budget)
+		}
+		totalRootReads += passRootReads
+		if passRootReads > maxRootReads {
+			maxRootReads = passRootReads
+		}
+		for readPath, count := range passChildReads {
+			if count > childBudget {
+				t.Fatalf("pass %d read %d child entries from %s, exceeds childBudget %d", pass, count, readPath, childBudget)
+			}
+			if count > maxChildReads {
+				maxChildReads = count
+			}
 		}
 		curr := countRemaining()
 		if removed := prev - curr; removed > budget {
 			t.Fatalf("pass %d removed %d dangling dirs, exceeds budget %d", pass, removed, budget)
 		}
+		if pass == 0 && curr == 0 {
+			t.Fatalf("pass 0 retired all %d dangling dirs in a single pass with budget %d", totalDangling, budget)
+		}
 		prev = curr
 	}
 
+	if maxRootReads == 0 || totalRootReads <= budget {
+		t.Fatalf("root directory reads = (max=%d, total=%d), want bounded multi-pass reads > %d", maxRootReads, totalRootReads, budget)
+	}
+	if maxChildReads == 0 || maxChildReads > childBudget {
+		t.Fatalf("max child directory reads = %d, want in (0, %d]", maxChildReads, childBudget)
+	}
 	if got := countRemaining(); got != 0 {
 		t.Fatalf("remaining dangling dirs after bounded passes = %d, want 0", got)
+	}
+	if _, err := os.Lstat(multiDir); !os.IsNotExist(err) {
+		t.Fatalf("multi-child retired dir %s still present (err=%v)", multiDir, err)
 	}
 	if _, err := os.Lstat(liveStaged); !os.IsNotExist(err) {
 		t.Fatalf("aged staged link behind retained children %s still present (err=%v)", liveStaged, err)
