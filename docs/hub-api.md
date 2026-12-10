@@ -2802,7 +2802,7 @@ below, excluding `pr_number` for initial publication. A refresh supplies the
 existing association's `pr_number`. MCP uses `project_id`, `work_item_id`, `request_id`,
 integer `expected_revision`, and these identities inside `release_pick`.
 The source must be a terminal required dependency with a recorded current
-`develop` landing and a passing security audit for its immutable source version.
+`develop` landing for its immutable source version.
 The delivery must be unfinished, unarchived, unheld, without an active lease or
 existing Change for initial publication, and require normal independent review. A
 refresh retains the existing delivery and Change identities. Explicit release delivery
@@ -2820,7 +2820,7 @@ The receipt contains `work_item_id`, `url`, `pr_number` and the verified source,
 head, base and frozen identities. Publication does not change the delivery's
 revision or lane, create a Change, approve, merge, admit work, push release refs,
 or tag a release. Call `associate_release_pick` with the returned identities and
-current delivery revision; normal native source capture, audit and landing
+current delivery revision; normal native source capture, review and landing
 remain separate mandatory steps.
 
 After a delivery refuses `base_moved`, the release coordinator waits for its
@@ -2842,7 +2842,7 @@ same publication and association requests may be replayed.
 needs current operator/admin authority and a write grant for the selected
 project. Runner and worker credentials cannot associate PRs. The project's
 approved policy must use GitHub PR landing and independent review (native
-review policy, validator, automated review, or security audit). This command
+review policy, validator, or automated review). This command
 never changes project policy, holds, assignees, or deployments. Initial
 association preserves issue state; refresh returns a landing or review delivery
 to source capture through the existing workflow owner.
@@ -2872,7 +2872,7 @@ idempotent and return the original owner receipt. A settled, unheld delivery may
 refresh only its exact base/head, using its current issue revision. The base must
 advance from the previous recorded base; the source issue, Change and merge,
 repository, PR number, head and release branch, and frozen SHA cannot change.
-Refresh repeats the publication hold and audited-source checks and the repository
+Refresh repeats the publication hold, landed-source, and repository
 provenance verification. Other replacements are refused. Current grants are
 checked even on replay.
 
@@ -2880,7 +2880,7 @@ Refresh updates the association and retires the Change's current-version binding
 in one transaction, retaining all prior immutable versions, reviews and checks.
 The existing workflow owner returns the delivery to source capture. The runner
 publishes a new immutable version from the refreshed association with fresh
-validation, review and security audit under the approved policy. Prior evidence
+validation and review under the approved policy. Prior evidence
 cannot authorize that version or land the retired version. Terminal issues and
 landed Changes cannot refresh; refresh never reopens them or resets a release ref.
 
@@ -3128,15 +3128,16 @@ Run and Change details show bounded artifact references, filtered by attempt or
 by selected immutable version. The [native Files / Review](native-review.md)
 viewer reads review bundles through this contract.
 
-Refreshing an existing association may retain a landed source's known v2
-security audit identity as historical provenance. This does not approve new
-work or establish coverage beyond the retained review's actual scope. Recovery
-requires the delivery's current security audit and independent scope review
-policy. Delivery review context identifies the source issue, Change and merge
-so the existing reviewer verifies its required criteria, including any missing
-graph or helper review, against the delivery head. Missing context or required
-coverage returns to Rework. Unknown identities, failed evidence and mismatched
-source or PR identities remain invalid; source history is never rewritten.
+Refreshing an existing association retains any historical security audit
+records only as historical provenance. Those records do not approve new work,
+satisfy current independent review, or establish coverage beyond their actual
+scope. Delivery requires the project's active independent review policy (native
+review policy, validator, or automated review). Delivery review context
+identifies the source issue, Change and merge so the existing reviewer verifies
+its required criteria, including any missing graph or helper review, against
+the delivery head. Missing context or required coverage returns to Rework.
+Unknown identities, failed evidence and mismatched source or PR identities
+remain invalid; source history is never rewritten.
 
 ## Hosted immutable archives
 

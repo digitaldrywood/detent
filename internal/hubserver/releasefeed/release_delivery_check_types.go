@@ -22,7 +22,6 @@ type releaseDeliveryRows struct {
 	facts            eventstore.ReleaseDeliveryFacts
 	lease            leasestore.Lease
 	attempt          hubrecords.TenantAttemptSnapshot
-	reviews          []eventstore.Evidence
 }
 
 type releaseDeliveryCheck struct {

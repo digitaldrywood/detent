@@ -89,10 +89,6 @@ func (s *Delivery) readReleaseDeliveryRows(ctx context.Context, r tenantstore.Re
 		return rows, err
 	}
 	if publishing {
-		rows.reviews, err = facts.ReleaseSourceReviews(ctx, rows.change.ID, rows.sourceVersion.ID)
-		if err != nil {
-			return rows, err
-		}
 		rows.attempt.Attempt, err = r.LatestAttempt(ctx, rows.current.ID)
 		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
 			return rows, err
@@ -194,7 +190,7 @@ func (s *Delivery) prepareReleaseDeliveryCheck(ctx context.Context, scope hubsco
 	if plan.prior.ID != "" && (!plan.found || plan.prior.ID != plan.existing.ChangeID || plan.prior.LandedVersionID != nil) || plan.facts.ConflictingPR {
 		return plan, hubapi.NativeConflict(plan.issue.Revision)
 	}
-	if err = s.checkReleasePublicationRules(ctx, scope, plan, approved); err != nil {
+	if err = s.checkReleasePublicationRules(ctx, plan, approved); err != nil {
 		return plan, err
 	}
 	return plan, nil

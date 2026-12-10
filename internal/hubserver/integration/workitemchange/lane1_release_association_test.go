@@ -17,9 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
-	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
-	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -36,8 +34,6 @@ func TestReleaseAssociation(t *testing.T) {
 		f := seedReleaseAssociation(t, h, verification, "refresh")
 		first := f.associateAndCheckStatus(t)
 		refresh := f.refresh(f.delivery.Revision + 1)
-		hubfixture.RequireStatus(t, h.Request(t, f.owner, http.MethodPost, f.path+"/release-pick", refresh), http.StatusUnprocessableEntity)
-		f.seedAudit(t)
 		response := h.Request(t, f.owner, http.MethodPost, f.path+"/release-pick", refresh)
 		hubfixture.RequireStatus(t, response, http.StatusOK)
 		var updated tracker.ReleaseDelivery
@@ -89,7 +85,6 @@ func TestReleaseAssociation(t *testing.T) {
 	})
 	t.Run("refresh resumes work from landing", func(t *testing.T) {
 		f := seedReleaseAssociation(t, h, verification, "landing")
-		f.seedAudit(t)
 		hubfixture.RequireStatus(t, h.Request(t, f.owner, http.MethodPost, f.path+"/release-pick", f.request), http.StatusOK)
 		issue := f.seedMergingIssue(t)
 		delete(dispatches, f.project)
@@ -325,28 +320,6 @@ func (f releaseAssociationFixture) readChanges(t *testing.T) []tracker.ChangeReq
 	var changes []tracker.ChangeRequest
 	hubfixture.Decode(t, response, &changes)
 	return changes
-}
-
-func (f releaseAssociationFixture) seedAudit(t *testing.T) {
-	t.Helper()
-	now := f.hub.Now()
-	audit := &tracker.SecurityAuditReview{SessionID: 42, DiffDigest: policy.Digest([]byte("diff")), Verdict: "pass", Run: securityaudit.Run{
-		ID: 42, InvocationID: f.version.ID, ProjectID: string(f.project), IssueID: string(f.request.SourceIssueID), Repository: f.version.Repository, BaseSHA: f.version.BaseSHA, HeadSHA: f.version.HeadSHA,
-		ReviewerVersion: securityaudit.ReviewerVersion, ReviewerDigest: securityaudit.ReviewerDigest(), AuthenticationMode: "api_key", ExitStatus: securityaudit.ExitStatusSuccess,
-		WorkerPID: 1, WorkerPGID: 1, WorkerStartedAt: now, StartedAt: now.Add(-time.Second), CompletedAt: now, OutputBytes: 1, OutputDigest: securityaudit.OutputDigest("result"), Verdict: "pass", Summary: "No findings",
-	}}
-	review := tracker.ChangeReview{ID: hubapi.NewID("review"), VersionID: f.version.ID, Decision: "approved", SecurityAudit: audit, Actor: tracker.Actor{Kind: "human", PrincipalID: "example-reviewer"}, CreatedAt: now}
-	organization := f.hub.Primary
-	row, err := f.content.PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: organization, ChangeID: f.version.ChangeID, Kind: "review"}, testJSON(t, review))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = f.hub.Repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
-		_, err := w.AppendEvidence(t.Context(), row)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func (f releaseAssociationFixture) seedMergingIssue(t *testing.T) tracker.NativeIssue {

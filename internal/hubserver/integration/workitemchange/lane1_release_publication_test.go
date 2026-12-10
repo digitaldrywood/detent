@@ -8,9 +8,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/githubcontract"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubtest"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -22,19 +24,25 @@ func TestReleasePublication(t *testing.T) {
 	cfg := hubfixture.HostedSecurityConfig(hubfixture.NewHostedProvider())
 	cfg.ReconcileBackend = backend
 	h := hubfixture.OpenHosted(t, cfg)
-	for _, name := range []string{"publish", "lost response", "missing audit", "wrong source", "source advanced", "wrong repository", "missing dependency", "held delivery", "terminal workflow state", "stale revision", "revoked during verification", "provider revoked during verification", "hold during verification"} {
+	for _, name := range []string{"publish", "lost response", "legacy security audit only policy", "wrong source", "source advanced", "wrong repository", "missing dependency", "held delivery", "terminal workflow state", "stale revision", "revoked during verification", "provider revoked during verification", "hold during verification"} {
 		t.Run(name, func(t *testing.T) {
 			f := seedReleaseAssociation(t, h, backend.releasePickVerification, strings.ReplaceAll(name, " ", "-"))
 			publisher := &releasePublisherProbe{lostResponse: name == "lost response"}
 			backend.publishers[f.version.ChangeID] = publisher
-			if name != "missing audit" {
-				f.seedAudit(t)
-			}
 			request := tracker.PublishReleasePick{Mutation: tracker.Mutation{IdempotencyKey: f.request.IdempotencyKey + "-publish"}, ReleasePickInput: f.request.ReleasePickInput, ExpectedRevision: f.request.ExpectedRevision}
 			request.PRNumber = 0
 			want := http.StatusOK
 			switch name {
-			case "missing audit":
+			case "legacy security audit only policy":
+				descriptor := hubtest.PolicyDescriptor()
+				descriptor.Gates.SecurityAudit = true
+				descriptor.Gates.Validator = false
+				descriptor.Gates.AutomatedReview = gate.AutomatedReviewOff
+				seeded := hubtest.Policy(t, h.Repository, h.Config.RunDetails, tracker.NativeProject{OrganizationID: h.Primary, ID: f.project}, hubtest.PolicyOptions{Descriptor: &descriptor, Now: h.Now()})
+				base := hubfixture.ProjectBase(h.Primary, f.project)
+				var currentRules tracker.ChangeReviewPolicy
+				hubfixture.Decode(t, h.Request(t, f.owner, http.MethodGet, base+"/change-review-policy", nil), &currentRules)
+				hubfixture.RequireStatus(t, h.Request(t, f.owner, http.MethodPut, base+"/change-review-policy", tracker.ApproveChangeReviewPolicy{Mutation: tracker.Mutation{IdempotencyKey: "legacy-audit-only-rules"}, ExpectedID: currentRules.ID, Policy: tracker.ChangeReviewPolicy{PolicyID: seeded.Descriptor.ID, RequireReview: false}}), http.StatusOK)
 				want = http.StatusUnprocessableEntity
 			case "wrong source":
 				request.SourceMergeSHA = strings.Repeat("9", 40)
