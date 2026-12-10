@@ -843,7 +843,7 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonD
 		cleanupManagedRunnerSetupWorktree(ctx, repoDir, worktreeDir, gitCommonDir, worktreeAdminDir, logger)
 	}
 
-	if err := materializeRunnerSetupSubmodules(ctx, repoDir, gitCommonDir, worktreeDir, revision, 0); err != nil {
+	if err := materializeRunnerSetupSubmodules(ctx, repoDir, gitCommonDir, worktreeDir, revision, 0, logger); err != nil {
 		cleanup()
 		return "", nil, fmt.Errorf("materialize runner project setup submodules: %w", err)
 	}
@@ -861,7 +861,7 @@ type runnerSetupSubmoduleEntry struct {
 	relPath string
 }
 
-func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, parentGitDir, targetRoot, revision string, depth int) error {
+func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, parentGitDir, targetRoot, revision string, depth int, logger *slog.Logger) error {
 	if depth >= runnerSetupMaxSubmoduleDepth || parentGitDir == "" || targetRoot == "" || revision == "" {
 		return nil
 	}
@@ -933,14 +933,14 @@ func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, pare
 		if err != nil || relCheck == "." || !filepath.IsLocal(relCheck) {
 			return fmt.Errorf("submodule target %q escapes checkout", entry.relPath)
 		}
-		if err := checkoutRunnerSetupSubmoduleCommit(ctx, subGitDir, resolvedTargetDir, entry.oid); err != nil {
+		if err := checkoutRunnerSetupSubmoduleCommit(ctx, subGitDir, resolvedTargetDir, entry.oid, logger); err != nil {
 			return err
 		}
 		subSourceDir := ""
 		if parentSourceDir != "" {
 			subSourceDir = filepath.Join(parentSourceDir, relOS)
 		}
-		if err := materializeRunnerSetupSubmodules(ctx, subSourceDir, subGitDir, resolvedTargetDir, entry.oid, depth+1); err != nil {
+		if err := materializeRunnerSetupSubmodules(ctx, subSourceDir, subGitDir, resolvedTargetDir, entry.oid, depth+1, logger); err != nil {
 			return err
 		}
 	}
@@ -1026,13 +1026,15 @@ func resolveRunnerSetupSubmoduleGitDir(ctx context.Context, parentSourceDir, par
 	return ""
 }
 
-func checkoutRunnerSetupSubmoduleCommit(ctx context.Context, subGitDir, targetDir, oid string) error {
+func checkoutRunnerSetupSubmoduleCommit(ctx context.Context, subGitDir, targetDir, oid string, logger *slog.Logger) error {
 	tmpDir, err := os.MkdirTemp("", "detent-runner-setup-submodule-*")
 	if err != nil {
 		return err
 	}
 	defer func() {
-		_ = os.RemoveAll(tmpDir)
+		if removeErr := os.RemoveAll(tmpDir); removeErr != nil && logger != nil {
+			logger.Warn("remove runner project setup submodule index temp dir failed", "error", removeErr)
+		}
 	}()
 	env := runnerSetupGitEnvWithIndex(filepath.Join(tmpDir, "index"))
 	if _, err := runRunnerSetupGitCommand(ctx, env, "--git-dir="+subGitDir, "-c", "core.hooksPath="+os.DevNull, "-c", "core.sparseCheckout=false", "read-tree", oid); err != nil {
