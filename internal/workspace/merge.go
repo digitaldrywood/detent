@@ -422,6 +422,10 @@ type ReviewCommandRunner interface {
 	RunReviewCommand(context.Context, Info, Issue, string) (gate.CommandResult, error)
 }
 
+type ReviewSourceReader interface {
+	ReadReviewSource(context.Context, Info, Issue, string, []string, ReviewOutputRange) (gate.CommandResult, error)
+}
+
 type NoChangeReviewPreparer interface {
 	PrepareNoChangeReview(context.Context, Info, Issue, string) (Info, Issue, func() error, error)
 }
@@ -503,6 +507,11 @@ func (l *LocalGit) ReviewCommandEvidence(ctx context.Context, info Info, issue I
 func (l *LocalGit) RunReviewCommand(ctx context.Context, info Info, issue Issue, command string) (gate.CommandResult, error) {
 	ctx = WithAttemptWorkspace(ctx, issue.AttemptWorkspace)
 	return l.reviewRunner(ctx, issue).RunReview(ctx, info, reviewCommandRequest(ctx, issue), command)
+}
+
+func (l *LocalGit) ReadReviewSource(ctx context.Context, info Info, issue Issue, command string, gitArgs []string, selection ReviewOutputRange) (gate.CommandResult, error) {
+	ctx = WithAttemptWorkspace(ctx, issue.AttemptWorkspace)
+	return l.reviewRunner(ctx, issue).ReadSource(ctx, info, reviewCommandRequest(ctx, issue), command, gitArgs, selection)
 }
 
 func (l *LocalGit) RunBaseCommand(ctx context.Context, info Info, issue Issue, base, command string) (gate.CommandResult, error) {

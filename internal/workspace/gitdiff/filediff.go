@@ -66,13 +66,25 @@ func FileDiffsFrom(ctx context.Context, workspacePath string, baseRef string, ma
 	}
 	defer cleanup()
 
-	env := []string{"GIT_INDEX_FILE=" + tempIndex}
-	if _, err := gitexec.WithEnv(ctx, workspacePath, env, "add", "--intent-to-add", "--", "."); err != nil {
-		return FileDiffs{}, fmt.Errorf("git add intent to add: %w", err)
-	}
 	diffBase := gitDiffBase(ctx, workspacePath, baseRef)
 	result := FileDiffs{BaseSHA: gitResolve(ctx, workspacePath, diffBase), HeadSHA: gitResolve(ctx, workspacePath, "HEAD")}
-	return gitFileDiffs(ctx, workspacePath, env, result, maxBytes, diffBase)
+	diffTarget := result.BaseSHA
+	if diffTarget == "" {
+		diffTarget = diffBase
+	}
+	env := []string{"GIT_INDEX_FILE=" + tempIndex}
+	var diffs FileDiffs
+	if err := gitexec.WithDiffInspection(ctx, workspacePath, tempIndex, result.HeadSHA, func(inspectionCtx context.Context) error {
+		if _, err := gitexec.WithEnv(inspectionCtx, workspacePath, env, "add", "--intent-to-add", "--", "."); err != nil {
+			return fmt.Errorf("git add intent to add: %w", err)
+		}
+		var err error
+		diffs, err = gitFileDiffs(inspectionCtx, workspacePath, env, result, maxBytes, diffTarget)
+		return err
+	}); err != nil {
+		return FileDiffs{}, err
+	}
+	return diffs, nil
 }
 
 func CommitFileDiffs(ctx context.Context, workspacePath, baseRef, head string, maxBytes int) (FileDiffs, error) {
@@ -96,7 +108,15 @@ func CommitFileDiffs(ctx context.Context, workspacePath, baseRef, head string, m
 	if base == "" {
 		return FileDiffs{}, errors.New("finalized diff base is unavailable")
 	}
-	return gitFileDiffs(ctx, workspacePath, nil, FileDiffs{BaseSHA: base, HeadSHA: head}, maxBytes, base, head)
+	var diffs FileDiffs
+	if err := gitexec.WithDiffInspection(ctx, workspacePath, "", head, func(inspectionCtx context.Context) error {
+		var err error
+		diffs, err = gitFileDiffs(inspectionCtx, workspacePath, nil, FileDiffs{BaseSHA: base, HeadSHA: head}, maxBytes, base, head)
+		return err
+	}); err != nil {
+		return FileDiffs{}, err
+	}
+	return diffs, nil
 }
 
 func gitFileDiffs(ctx context.Context, workspacePath string, env []string, result FileDiffs, maxBytes int, revisions ...string) (FileDiffs, error) {

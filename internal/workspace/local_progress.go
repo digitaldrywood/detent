@@ -55,12 +55,20 @@ func (l *LocalGit) LocalProgress(ctx context.Context, info Info, issue Issue) (L
 	if err != nil {
 		return LocalProgress{}, err
 	}
-	committed, err := gitProgressPatch(ctx, normalized.Path, strings.TrimSpace(ancestor), head)
+	indexPath, err := gitexec.PathFor(ctx, normalized.Path, "index")
 	if err != nil {
 		return LocalProgress{}, err
 	}
-	tracked, err := gitProgressPatch(ctx, normalized.Path, head)
-	if err != nil {
+	var committed, tracked string
+	if err := gitexec.WithDiffInspection(ctx, normalized.Path, indexPath, head, func(inspectionCtx context.Context) error {
+		var err error
+		committed, err = gitProgressPatch(inspectionCtx, normalized.Path, strings.TrimSpace(ancestor), head)
+		if err != nil {
+			return err
+		}
+		tracked, err = gitProgressPatch(inspectionCtx, normalized.Path, head)
+		return err
+	}); err != nil {
 		return LocalProgress{}, err
 	}
 	verifiedHead, err := readGitAt(ctx, normalized.Path, "rev-parse", "--verify", "HEAD")

@@ -218,6 +218,88 @@ func (r *Runner) RunReview(ctx context.Context, info model.Info, req Request, co
 	})
 }
 
+func validReadSourceArgs(args []string) bool {
+	if len(args) < 4 || args[0] != "--no-pager" || args[1] != "--literal-pathspecs" {
+		return false
+	}
+	switch args[2] {
+	case "show":
+		return len(args) == 6 && args[3] == "--no-ext-diff" && args[4] == "--no-textconv" && !strings.HasPrefix(args[5], "-")
+	case "ls-tree":
+		return len(args) == 8 && args[3] == "-r" && args[4] == "--name-only" && !strings.HasPrefix(args[5], "-") && args[6] == "--"
+	default:
+		return false
+	}
+}
+
+func (r *Runner) ReadSource(ctx context.Context, info model.Info, req Request, command string, gitArgs []string, selection OutputRange) (result gate.CommandResult, resultErr error) {
+	defer func() { gate.ObservePipelineCommand(ctx, &result) }()
+	if strings.TrimSpace(command) == "" || strings.TrimSpace(req.HeadSHA) == "" {
+		return gate.CommandResult{}, errors.New("review command requires a command and immutable head")
+	}
+	if selection.Offset < 0 || selection.Length < 1 || selection.Length > SourcePageBytes {
+		return gate.CommandResult{}, errors.New("invalid review output range")
+	}
+	if !validReadSourceArgs(gitArgs) {
+		return gate.CommandResult{}, errors.New("invalid review source git arguments")
+	}
+	normalized, err := r.NormalizeInfo(info)
+	if err != nil {
+		return gate.CommandResult{}, err
+	}
+	return validationcmd.RunReview(ctx, normalized.Path, req.HeadSHA, command, func(ctx context.Context, command string) (gate.CommandResult, error) {
+		res := gate.CommandResult{
+			Command:  command,
+			ExitCode: -1,
+			Evidence: &gate.CommandEvidence{Checks: []gate.CheckObservation{}},
+		}
+		args := make([]string, 0, len(gitArgs)+8)
+		args = append(args, "-C", normalized.Path, "-c", "core.fsmonitor=false", "-c", "core.hooksPath="+os.DevNull, "-c", "log.showSignature=false")
+		args = append(args, gitArgs...)
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = normalized.Path
+		cmd.WaitDelay = gitexec.WaitDelay
+		cmd.Env = append(gitexec.IsolatedEnvironment(), "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1", "GIT_OPTIONAL_LOCKS=0", "GIT_ATTR_NOSYSTEM=1")
+		source := reviewoutput.Capture{Selection: selection}
+		diagnostics := reviewoutput.Capture{Selection: OutputRange{Length: 4 * 1024}}
+		cmd.Stdout, cmd.Stderr = &source, &diagnostics
+		started := time.Now()
+		res.StartedAt = started.UTC()
+		wait, err := procgroup.StartLocalInspection(ctx, cmd)
+		if err != nil {
+			return res, fmt.Errorf("start review source read: %w", err)
+		}
+		res.Execution = "executed"
+		err = wait()
+		res.FinishedAt = time.Now().UTC()
+		res.DurationNS = time.Since(started).Nanoseconds()
+		if err == nil {
+			res.Output, res.OutputTruncated = source.Result()
+			if diagnostics.Total > 0 {
+				res.Output += "\n[git diagnostics]\n" + string(diagnostics.Page)
+			}
+		} else {
+			res.Output = string(source.Page) + string(diagnostics.Page)
+			res.OutputTruncated = source.Total > int64(len(source.Page))
+		}
+		res.OutputTruncated = res.OutputTruncated || diagnostics.Total > int64(len(diagnostics.Page))
+		res.Evidence.Checks = gate.CheckObservations(res.Output)
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		if err != nil {
+			var exited *exec.ExitError
+			if errors.As(err, &exited) && exited.Exited() {
+				res.ExitCode = exited.ExitCode()
+				return res, nil
+			}
+			return res, fmt.Errorf("review source read failed: %w", err)
+		}
+		res.ExitCode = 0
+		return res, nil
+	})
+}
+
 func (r *Runner) RunBase(ctx context.Context, info model.Info, req Request, base, command string) (gate.CommandResult, error) {
 	return validationcmd.RunBase(ctx, info.Path, base, func() (string, error) {
 		return r.PrepareWorkerScratch(ctx, info.Path, "")

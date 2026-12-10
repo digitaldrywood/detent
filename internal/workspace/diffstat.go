@@ -174,7 +174,7 @@ func (l *LocalGit) RecoveryState(ctx context.Context, info Info, issue Issue) (R
 }
 
 func (l *LocalGit) recoveryStateWithBase(ctx context.Context, normalized Info, issue Issue, base string, excludedRemoteRefs, extraPublished []string, verifiedRemote bool) (RecoveryState, error) {
-	observation, err := gitdiff.Observe(ctx, normalized.Path, true, nil)
+	observation, err := gitdiff.Observe(ctx, normalized.Path, true, gitexec.WithDiffInspection)
 	if err != nil {
 		return RecoveryState{}, err
 	}

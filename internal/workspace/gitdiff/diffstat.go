@@ -152,7 +152,7 @@ func gitDiffStatOutput(ctx context.Context, workspacePath string, includeIndex b
 	var observation Observation
 	err = inspect(ctx, workspacePath, tempIndex, index.HeadSHA, func(inspectionCtx context.Context) error {
 		var err error
-		observation, err = gitDiffWithIndex(inspectionCtx, workspacePath, tempIndex, index, false)
+		observation, err = gitDiffWithIndex(inspectionCtx, workspacePath, tempIndex, index, includeIndex)
 		return err
 	})
 	return observation, err

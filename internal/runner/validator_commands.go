@@ -74,6 +74,12 @@ func (v *validatorCommands) canReuse(ctx context.Context, receipt gate.CommandRe
 }
 
 func (v *validatorCommands) execute(ctx context.Context, command string, validation bool) (receipt gate.CommandResult, resultErr error) {
+	return v.executeWith(ctx, command, validation, func(ctx context.Context) (gate.CommandResult, error) {
+		return v.run.RunReviewCommand(ctx, v.info, v.issue, command)
+	})
+}
+
+func (v *validatorCommands) executeWith(ctx context.Context, command string, validation bool, run func(context.Context) (gate.CommandResult, error)) (receipt gate.CommandResult, resultErr error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	defer func() {
@@ -81,7 +87,7 @@ func (v *validatorCommands) execute(ctx context.Context, command string, validat
 			v.failure = resultErr
 		}
 	}()
-	result, err := v.run.RunReviewCommand(ctx, v.info, v.issue, command)
+	result, err := run(ctx)
 	if err != nil {
 		return result, fmt.Errorf("%w: validation command: %w", ErrValidatorInfrastructure, err)
 	}
@@ -113,7 +119,8 @@ func (v *validatorCommands) tools() ([]AgentTool, AgentToolHandler) {
 		{Name: "detent_run_validation", Description: "Run one required acceptance validation command through the host on the immutable reviewed head; a failed command prevents a passing review unless a later run of the same command passes on the same head and tree. Use detent_read_source for source inspection.", InputSchema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}`)},
 		{Name: "detent_read_source", Description: "Read a file or list files from the pinned review head or base. Returns a host command receipt for source inspection, never test execution. Pages start at byte offset 0 and default to 16384 bytes; length must be 1..16384. Text boundaries align to complete UTF-8 characters; a short length may return one whole character and an offset within a character includes its beginning. Receipts identify the actual byte range, total size, next_offset and eof; request subsequent relevant pages explicitly. A failed read is retained but may be recovered by a successful read; missing criterion evidence remains unverified.", InputSchema: json.RawMessage(`{"type":"object","properties":{"operation":{"type":"string","enum":["read","list"]},"revision":{"type":"string","enum":["head","base"]},"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"length":{"type":"integer","minimum":1,"maximum":16384}},"required":["operation","revision","path"],"additionalProperties":false}`)},
 	}, func(ctx context.Context, call AgentToolCall) (AgentToolResult, error) {
-		var command string
+		var result gate.CommandResult
+		var err error
 		switch call.Name {
 		case "detent_run_validation":
 			var input struct {
@@ -122,19 +129,22 @@ func (v *validatorCommands) tools() ([]AgentTool, AgentToolHandler) {
 			if err := json.Unmarshal(call.Arguments, &input); err != nil {
 				return AgentToolResult{}, err
 			}
-			command = input.Command
+			result, err = v.execute(ctx, input.Command, true)
 		case "detent_read_source":
-			var err error
-			var selection workspace.ReviewOutputRange
-			command, selection, err = v.sourceCommand(call.Arguments)
-			if err != nil {
-				return AgentToolResult{Content: err.Error()}, nil
+			command, gitArgs, selection, parseErr := v.sourceCommand(call.Arguments)
+			if parseErr != nil {
+				return AgentToolResult{Content: parseErr.Error()}, nil
 			}
-			ctx = workspace.WithReviewOutputRange(ctx, selection)
+			if reader, ok := v.run.(workspace.ReviewSourceReader); ok {
+				result, err = v.executeWith(ctx, command, false, func(ctx context.Context) (gate.CommandResult, error) {
+					return reader.ReadReviewSource(ctx, v.info, v.issue, command, gitArgs, selection)
+				})
+			} else {
+				result, err = v.execute(workspace.WithReviewOutputRange(ctx, selection), command, false)
+			}
 		default:
 			return AgentToolResult{Content: "unsupported tool"}, nil
 		}
-		result, err := v.execute(ctx, command, call.Name == "detent_run_validation")
 		if err != nil {
 			return AgentToolResult{}, err
 		}
@@ -143,7 +153,7 @@ func (v *validatorCommands) tools() ([]AgentTool, AgentToolHandler) {
 	}
 }
 
-func (v *validatorCommands) sourceCommand(raw json.RawMessage) (string, workspace.ReviewOutputRange, error) {
+func (v *validatorCommands) sourceCommand(raw json.RawMessage) (string, []string, workspace.ReviewOutputRange, error) {
 	var input struct {
 		Operation string `json:"operation"`
 		Revision  string `json:"revision"`
@@ -154,17 +164,17 @@ func (v *validatorCommands) sourceCommand(raw json.RawMessage) (string, workspac
 	decoder := json.NewDecoder(strings.NewReader(string(raw)))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&input); err != nil {
-		return "", workspace.ReviewOutputRange{}, err
+		return "", nil, workspace.ReviewOutputRange{}, err
 	}
 	selection := workspace.ReviewOutputRange{Offset: input.Offset, Length: workspace.ReviewSourcePageBytes}
 	if input.Length != nil {
 		selection.Length = *input.Length
 	}
 	if selection.Offset < 0 || selection.Length < 1 || selection.Length > workspace.ReviewSourcePageBytes {
-		return "", workspace.ReviewOutputRange{}, errors.New("source offset must be nonnegative and length must be 1..16384 bytes")
+		return "", nil, workspace.ReviewOutputRange{}, errors.New("source offset must be nonnegative and length must be 1..16384 bytes")
 	}
 	if !fs.ValidPath(input.Path) || strings.ContainsAny(input.Path, "\x00\\") {
-		return "", workspace.ReviewOutputRange{}, errors.New("source path must be a repository-relative file or directory")
+		return "", nil, workspace.ReviewOutputRange{}, errors.New("source path must be a repository-relative file or directory")
 	}
 	commit := v.issue.PullRequestHeadSHA
 	switch input.Revision {
@@ -172,10 +182,10 @@ func (v *validatorCommands) sourceCommand(raw json.RawMessage) (string, workspac
 	case "base":
 		commit = v.base
 	default:
-		return "", workspace.ReviewOutputRange{}, errors.New("source revision must be the pinned head or base")
+		return "", nil, workspace.ReviewOutputRange{}, errors.New("source revision must be the pinned head or base")
 	}
 	if !changerequest.ValidHash(commit, 40) && !changerequest.ValidHash(commit, 64) {
-		return "", workspace.ReviewOutputRange{}, errors.New("pinned source revision is unavailable")
+		return "", nil, workspace.ReviewOutputRange{}, errors.New("pinned source revision is unavailable")
 	}
 	args := []string{"--no-pager", "--literal-pathspecs"}
 	switch input.Operation {
@@ -184,9 +194,9 @@ func (v *validatorCommands) sourceCommand(raw json.RawMessage) (string, workspac
 	case "list":
 		args = append(args, "ls-tree", "-r", "--name-only", commit, "--", input.Path)
 	default:
-		return "", workspace.ReviewOutputRange{}, errors.New("source operation must be read or list")
+		return "", nil, workspace.ReviewOutputRange{}, errors.New("source operation must be read or list")
 	}
-	return commandshell.WithArgs("git", v.shell, args), selection, nil
+	return commandshell.WithArgs("git", v.shell, args), args, selection, nil
 }
 
 func (v *validatorCommands) apply(result *gate.ValidatorResult) error {
