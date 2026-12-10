@@ -83,8 +83,8 @@ func BuildKeyCallPayload(call operatortool.Call, args map[string]json.RawMessage
 	}, arguments, nil
 }
 
-func ValidateWaitAccessClaims(claims cloudassert.Claims, args map[string]json.RawMessage) error {
-	if claims.Key == nil || !apikey.HasScope([]string{string(claims.Key.Permission)}, apikey.ScopeRead) {
+func ValidateWaitAccessClaims(delivered, refreshed cloudassert.Claims, args map[string]json.RawMessage) error {
+	if refreshed.Key == nil || !apikey.HasScope([]string{string(refreshed.Key.Permission)}, apikey.ScopeRead) {
 		return &apikey.Refusal{Code: "key_permission_denied", Message: "The key permission does not allow this call"}
 	}
 	var projectID string
@@ -93,8 +93,18 @@ func ValidateWaitAccessClaims(claims cloudassert.Claims, args map[string]json.Ra
 			return operatortool.ErrInvalidArguments
 		}
 	}
-	if projectID != "" && !claims.Key.Allows(projectID) {
+	if projectID != "" && !refreshed.Key.Allows(projectID) {
 		return &apikey.Refusal{Code: "key_project_denied", Message: "The project is outside this key's access context"}
 	}
+	if waitVisibilityNarrowed(delivered.Role, refreshed.Role) {
+		return &apikey.Refusal{Code: "access_denied", Message: "The caller role visibility narrowed during the wait"}
+	}
 	return nil
+}
+
+func waitVisibilityNarrowed(deliveredRole, refreshedRole string) bool {
+	if refreshedRole == "" {
+		return deliveredRole != ""
+	}
+	return deliveredRole != "reporter" && refreshedRole == "reporter"
 }

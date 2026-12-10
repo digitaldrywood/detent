@@ -1260,11 +1260,13 @@ func TestAccessKeyMCPWaitForChangesLongPollBudget(t *testing.T) {
 func TestAccessKeyMCPWaitForChangesRevokedDuringWait(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name       string
-		resolveKey bool
+		name            string
+		resolveKey      bool
+		downgradeToRole string
 	}{
 		{name: "managed_with_resolve_key", resolveKey: true},
 		{name: "entry_revalidation_without_resolve_key", resolveKey: false},
+		{name: "member_downgraded_to_reporter_without_resolve_key", resolveKey: false, downgradeToRole: "reporter"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1327,8 +1329,31 @@ func TestAccessKeyMCPWaitForChangesRevokedDuringWait(t *testing.T) {
 
 			owner := newBrowser(t, f.service.Handler())
 			owner.Login("/organizations", "user_alice:")
-			waitKey := createTestAccessKey(t, owner, "global", nil, "")
 			writerKey := createTestAccessKey(t, owner, "global", nil, "")
+			waitBrowser := owner
+			if tc.downgradeToRole != "" {
+				f.provider.Member("user_bob", "porg_alpha", "member")
+				otherPrincipal := "hosted_" + apikey.HashToken("user_bob_wait")[:32]
+				alphaDB := f.fixtures["org_alpha"].Database
+				if _, err := alphaDB.ExecContext(t.Context(), `INSERT INTO public.api_tokens(organization_id,id,name,token_hash,token_fingerprint,scope,native_only,created_at,updated_at) SELECT organization_id,$1,$2,$3,'','operator',true,created_at,updated_at FROM public.hosted_members WHERE organization_id='org_alpha' AND user_id='user_alice'`, otherPrincipal, otherPrincipal, apikey.HashToken("user_bob_wait_principal")); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := alphaDB.ExecContext(t.Context(), `INSERT INTO public.hosted_members(organization_id,user_id,email,membership_id,role,active,principal_id,notify_issues,created_at,updated_at) SELECT organization_id,'user_bob','bob@example.test','om_user_bob_porg_alpha','member',true,$1,true,created_at,updated_at FROM public.hosted_members WHERE organization_id='org_alpha' AND user_id='user_alice'`, otherPrincipal); err != nil {
+					t.Fatal(err)
+				}
+				for _, statement := range []string{
+					`INSERT INTO public.hosted_project_grants(organization_id,user_id,project_id,can_write,manage_runner,explicit) SELECT organization_id,'user_bob',id,true,false,true FROM public.projects WHERE organization_id='org_alpha' AND deleted_at IS NULL`,
+					`INSERT INTO public.token_grants(organization_id,token_id,project_id) SELECT p.organization_id,m.principal_id,p.id FROM public.projects p JOIN public.hosted_members m ON m.organization_id=p.organization_id AND m.user_id='user_bob' WHERE p.organization_id='org_alpha' AND p.deleted_at IS NULL ON CONFLICT DO NOTHING`,
+				} {
+					if _, err := alphaDB.ExecContext(t.Context(), statement); err != nil {
+						t.Fatal(err)
+					}
+				}
+				member := newBrowser(t, f.service.Handler())
+				member.Login("/organizations", "user_bob:")
+				waitBrowser = member
+			}
+			waitKey := createTestAccessKey(t, waitBrowser, "global", nil, "")
 
 			client := newBrowser(t, f.service.Handler())
 			waitCall := entryMCPClient(t, client, waitKey.Token, mcp.ProtocolVersion, "/mcp")
@@ -1407,9 +1432,13 @@ func TestAccessKeyMCPWaitForChangesRevokedDuringWait(t *testing.T) {
 				<-resolvePassed
 			}
 
-			revoked := attachmentRequest(t, owner, http.MethodDelete, "/api/cloud/account/api-keys/"+waitKey.ID, nil, map[string]string{"Origin": testPublicURL})
-			if revoked.Code != http.StatusNoContent {
-				t.Fatalf("revokeAccountKey status = %d body = %s, want 204", revoked.Code, revoked.Body.String())
+			if tc.downgradeToRole != "" {
+				f.provider.Member("user_bob", "porg_alpha", tc.downgradeToRole)
+			} else {
+				revoked := attachmentRequest(t, owner, http.MethodDelete, "/api/cloud/account/api-keys/"+waitKey.ID, nil, map[string]string{"Origin": testPublicURL})
+				if revoked.Code != http.StatusNoContent {
+					t.Fatalf("revokeAccountKey status = %d body = %s, want 204", revoked.Code, revoked.Body.String())
+				}
 			}
 
 			movedRaw, moveFailed := writerCall(operatortool.MoveItem, map[string]any{

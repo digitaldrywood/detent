@@ -12,6 +12,7 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/cloudentry/tenantcall"
 	"github.com/digitaldrywood/detent/internal/mcp"
 	"github.com/digitaldrywood/detent/internal/mutation"
@@ -116,19 +117,25 @@ func (s *Service) keyOrganizations(ctx context.Context, key accessKey) ([]Organi
 }
 
 func (s *Service) keyTenantCall(ctx context.Context, key accessKey, org Organization, path string, payload any) ([]byte, error) {
+	raw, _, err := s.keyTenantCallWithClaims(ctx, key, org, path, payload)
+	return raw, err
+}
+
+func (s *Service) keyTenantCallWithClaims(ctx context.Context, key accessKey, org Organization, path string, payload any) ([]byte, cloudassert.Claims, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return nil, err
+		return nil, cloudassert.Claims{}, err
 	}
 	claims, err := s.prepareKeyClaims(ctx, key, org, http.MethodPost, path, body, true)
 	if err != nil {
-		return nil, err
+		return nil, cloudassert.Claims{}, err
 	}
 	status, raw, err := s.signedCall(ctx, org, claims, body, "")
 	if err != nil {
-		return nil, err
+		return nil, cloudassert.Claims{}, err
 	}
-	return tenantcall.DecodeKeyCallResponse(status, raw)
+	decoded, err := tenantcall.DecodeKeyCallResponse(status, raw)
+	return decoded, claims, err
 }
 
 func (accessKeyExecutor) OrganizationSelectors() bool { return true }
@@ -236,12 +243,12 @@ func (e accessKeyExecutor) Execute(ctx context.Context, call operatortool.Call) 
 	if err != nil {
 		return operatortool.Result{}, err
 	}
-	raw, err := e.service.keyTenantCall(ctx, key, org, "/internal/v1/keys/call", payload)
+	raw, deliveredClaims, err := e.service.keyTenantCallWithClaims(ctx, key, org, "/internal/v1/keys/call", payload)
 	if err != nil {
 		return operatortool.Result{}, err
 	}
 	if call.Name == operatortool.WaitForChanges {
-		if err := e.revalidateWaitAccess(ctx, org, args); err != nil {
+		if err := e.revalidateWaitAccess(ctx, org, args, deliveredClaims); err != nil {
 			return operatortool.Result{}, err
 		}
 	}
@@ -292,7 +299,7 @@ func (e accessKeyExecutor) Execute(ctx context.Context, call operatortool.Call) 
 	return operatortool.Result{Content: raw}, nil
 }
 
-func (e accessKeyExecutor) revalidateWaitAccess(ctx context.Context, org Organization, args map[string]json.RawMessage) error {
+func (e accessKeyExecutor) revalidateWaitAccess(ctx context.Context, org Organization, args map[string]json.RawMessage, delivered cloudassert.Claims) error {
 	currentKey, err := e.current(ctx)
 	if err != nil {
 		if errors.Is(err, ErrNoSession) || errors.Is(err, sql.ErrNoRows) {
@@ -304,7 +311,7 @@ func (e accessKeyExecutor) revalidateWaitAccess(ctx context.Context, org Organiz
 	if err != nil {
 		return err
 	}
-	return tenantcall.ValidateWaitAccessClaims(claims, args)
+	return tenantcall.ValidateWaitAccessClaims(delivered, claims, args)
 }
 
 func (s *Service) keyOrganizationsJSON(c echo.Context) error {

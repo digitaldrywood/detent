@@ -233,24 +233,110 @@ func (s *Service) ExecuteWaitForChanges(ctx context.Context, call operatortool.C
 			return operatortool.EncodeResult(outcome.Result)
 		default:
 		}
+		timeoutScope := out.scope
 		if hooks.Revalidate != nil {
-			if _, err := hooks.Revalidate(ctx, out.scope); err != nil {
+			revalidated, err := hooks.Revalidate(ctx, timeoutScope)
+			if err != nil {
 				return operatortool.Result{}, safeWaitError(err)
 			}
+			timeoutScope = revalidated
 		}
 		seq, grant := waiter.Position()
-		encoded, err := workpage.EncodeWaitCursor(hooks.WorkPage.NewWaitCursor(waitPageCaller(out.scope), scope.Project, canonicalIDs, seq, grant), key)
+		timeoutResult, err := s.recheckWaitTimeout(ctx, timeoutScope, canonicalIDs, seq, grant, key, hooks.WorkPage)
 		if err != nil {
 			return operatortool.Result{}, safeWaitError(err)
 		}
-		return operatortool.EncodeResult(operatortool.WaitForChangesResult{
-			ProjectID: string(scope.Project),
-			Cursor:    encoded,
-			Sequence:  seq,
-			Changes:   []operatortool.WorkItemChange{},
-			TimedOut:  true,
-		})
+		return operatortool.EncodeResult(timeoutResult)
 	}
+}
+
+func (s *Service) recheckWaitTimeout(
+	ctx context.Context,
+	scope hubscope.NativeScope,
+	canonicalIDs []string,
+	seq int64,
+	expectedGrant string,
+	key []byte,
+	wp *workpage.Service,
+) (operatortool.WaitForChangesResult, error) {
+	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
+	if !ok {
+		return operatortool.WaitForChangesResult{}, hubapi.NativeWorkItemStorageUnavailable()
+	}
+	now := s.deps.Clock()
+	authority := s.deps.AccessAuthority(scope, false)
+	subject := viewstore.BoardDeliverySubject{
+		CredentialID:   authority.CredentialID,
+		CredentialHash: authority.Hash,
+		UserID:         authority.UserID,
+		MembershipID:   authority.MembershipID,
+		SessionHash:    authority.SessionHash,
+	}
+
+	var effective hubscope.NativeScope
+	var grantVersion string
+	var headSeq int64
+	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := s.deps.AuthorizeAccessScope(ctx, r, scope, false); err != nil {
+			return err
+		}
+		project, err := r.Project(ctx, scope.Project)
+		if err != nil {
+			return err
+		}
+		if project.DeletedAt != nil {
+			return corestore.ErrNotFound
+		}
+		deliveryReader, ok := r.(viewstore.BoardDeliveryReader)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		state, err := deliveryReader.BoardDeliveryState(ctx, scope.Project, []viewstore.BoardDeliverySubject{subject}, now)
+		if err != nil {
+			return err
+		}
+		if !state.ProjectLive {
+			return corestore.ErrNotFound
+		}
+		if len(state.Access) != 1 || !state.Access[0].Live {
+			return accessstore.ErrDenied
+		}
+		effective = effectiveWaitScope(scope, state.Access[0])
+		grantVersion, err = s.BoardAccessVersion(ctx, r, effective)
+		if err != nil {
+			return err
+		}
+		headSeq = state.Head.Sequence
+		return nil
+	})
+	if err != nil {
+		return operatortool.WaitForChangesResult{}, err
+	}
+	if expectedGrant != "" && expectedGrant != grantVersion {
+		encoded, err := workpage.EncodeWaitCursor(wp.NewWaitCursor(waitPageCaller(effective), scope.Project, canonicalIDs, headSeq, grantVersion), key)
+		if err != nil {
+			return operatortool.WaitForChangesResult{}, err
+		}
+		return operatortool.WaitForChangesResult{
+			ProjectID:      string(scope.Project),
+			Cursor:         encoded,
+			Sequence:       headSeq,
+			Changes:        []operatortool.WorkItemChange{},
+			ResyncRequired: true,
+			ResyncReason:   "permissions_changed",
+		}, nil
+	}
+	encoded, err := workpage.EncodeWaitCursor(wp.NewWaitCursor(waitPageCaller(effective), scope.Project, canonicalIDs, seq, grantVersion), key)
+	if err != nil {
+		return operatortool.WaitForChangesResult{}, err
+	}
+	return operatortool.WaitForChangesResult{
+		ProjectID: string(scope.Project),
+		Cursor:    encoded,
+		Sequence:  seq,
+		Changes:   []operatortool.WorkItemChange{},
+		TimedOut:  true,
+	}, nil
 }
 
 func (s *Service) DeliverBoardWaiter(ctx context.Context, scope hubscope.NativeScope, w *Waiter, pageSize int, wp *workpage.Service) (int64, string, bool, bool, error) {

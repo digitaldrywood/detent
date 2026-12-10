@@ -484,6 +484,7 @@ func TestWaitForChangesExpiryGapPermissionsAndRevocation(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	var clockMu sync.Mutex
 	registered := make(chan struct{}, 2)
+	waitTimerCh := make(chan time.Time, 2)
 	recoveryCh := make(chan time.Time, 4)
 	h := hubfixture.NewHostedSecurity(t, func(cfg *hubfixture.Config) {
 		cfg.Clock = func() time.Time {
@@ -496,7 +497,7 @@ func TestWaitForChangesExpiryGapPermissionsAndRevocation(t *testing.T) {
 				NewTimer: func(dur time.Duration) hubdeps.Timer {
 					if dur == 10*time.Second {
 						registered <- struct{}{}
-						return hubdeps.Timer{C: make(chan time.Time), Reset: func(time.Duration) {}, Stop: func() {}}
+						return hubdeps.Timer{C: waitTimerCh, Reset: func(time.Duration) {}, Stop: func() {}}
 					}
 					if dur >= 500*time.Millisecond {
 						return hubdeps.Timer{C: recoveryCh, Reset: func(time.Duration) {}, Stop: func() {}}
@@ -683,12 +684,47 @@ func TestWaitForChangesExpiryGapPermissionsAndRevocation(t *testing.T) {
 	})
 	hubfixture.MCPData(t, notFoundReply, true)
 
-	// 5. Access revocation during an active wait fails closed with access denied.
+	// 5. Access revocation during an active wait fails closed with access denied both when the wait timer fires before recovery and on recovery tick.
 	waitSec := 10
 	type waitOut struct {
 		reply hubfixture.MCPReply
 		err   error
 	}
+
+	timeoutToken, _ := seedWaitOperatorUser(t, h, "wait-timeout-rev", "wait-timeout-rev@example.test", "wait_timeout_rev_tok", "member")
+	timeoutMCP := hubfixture.MCP(t, h.Handler(), hubfixture.MCPPath(h.Primary), timeoutToken)
+	timeoutBase := decodeWaitMCPResult(t, timeoutMCP("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+		ProjectID:      string(h.Project),
+		WorkItemIDs:    []string{"wi_item"},
+		TimeoutSeconds: &zero,
+	}))
+	timeoutRevokedDone := make(chan waitOut, 1)
+	go func() {
+		reply, err := waitMCPCallWithContext(t.Context(), h.Handler(), hubfixture.MCPPath(h.Primary), timeoutToken, operatortool.WaitForChangesArguments{
+			ProjectID:      string(h.Project),
+			WorkItemIDs:    []string{"wi_item"},
+			Cursor:         timeoutBase.Cursor,
+			TimeoutSeconds: &waitSec,
+		})
+		timeoutRevokedDone <- waitOut{reply: reply, err: err}
+	}()
+	<-registered
+	clockMu.Lock()
+	timeoutRevokedAt := now
+	clockMu.Unlock()
+	if _, err := h.Admin.ExecContext(t.Context(), `UPDATE api_tokens SET revoked_at = $1 WHERE organization_id = $2 AND token_hash = $3`, timeoutRevokedAt, h.Primary, apikey.HashToken(timeoutToken)); err != nil {
+		t.Fatal(err)
+	}
+	waitTimerCh <- timeoutRevokedAt.Add(time.Second)
+	gotTimeout := <-timeoutRevokedDone
+	if gotTimeout.err != nil {
+		t.Fatalf("revoked timeout wait transport error = %v", gotTimeout.err)
+	}
+	hubfixture.MCPData(t, gotTimeout.reply, true)
+	if strings.Contains(string(gotTimeout.reply.Result), `"timed_out":true`) || strings.Contains(string(gotTimeout.reply.Result), `"cursor"`) {
+		t.Fatalf("revoked wait returned timed_out cursor on timer fire: %s", string(gotTimeout.reply.Result))
+	}
+
 	revokedDone := make(chan waitOut, 1)
 	go func() {
 		reply, err := waitMCPCallWithContext(t.Context(), h.Handler(), hubfixture.MCPPath(h.Primary), token, operatortool.WaitForChangesArguments{
