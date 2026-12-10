@@ -2543,6 +2543,10 @@ type conversationAgentBackend struct {
 
 func (*conversationAgentBackend) SupportsLiveControl() bool { return true }
 
+func (*conversationAgentBackend) ListModels(context.Context, AgentProcessRequest) ([]AgentModel, error) {
+	return []AgentModel{{ID: "example-model", Model: "example-model", SupportedReasoningEfforts: []string{"low", "medium", "high"}}}, nil
+}
+
 func (*conversationAgentBackend) VerifyResume(context.Context, AgentProcessRequest, AgentResume) error {
 	return nil
 }

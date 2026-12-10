@@ -95,6 +95,7 @@ type nativeExecution struct {
 	finalizationSource       *tracker.NativeChangeReference
 	finalizationAttempt      string
 	completionOutageDeadline time.Time
+	preparedAt               time.Time
 	preparedOutcome          string
 	preparedMessage          string
 	preparedDisposition      *tracker.NativeDisposition
@@ -704,6 +705,9 @@ func (e *nativeExecution) PrepareFinish(ctx context.Context, outcome, finalMessa
 	if failure != nil {
 		public := failure.Public()
 		e.preparedFailure = &public
+	}
+	if e.preparedAt.IsZero() {
+		e.preparedAt = e.scheduler.now()
 	}
 	e.preparedOutcome = outcome
 	e.preparedMessage = finalMessage

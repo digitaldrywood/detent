@@ -88,6 +88,13 @@ func TestProviderPreviewAdmission(t *testing.T) {
 					} else {
 						_, _ = w.Write([]byte(`{"code":"provider_capacity","message":"private customer prompt token=secret"}`))
 					}
+				case "/api/v2/organizations/org_test/projects/prj_test/work-items/wi_test":
+					if r.URL.Query().Get("view") == "recovery" {
+						_ = json.NewEncoder(w).Encode(tracker.NativeRecovery{Issue: tracker.NativeIssue{NativeReference: tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_test", Revision: 1}, State: "Todo", Title: "test"}})
+						return
+					}
+					t.Errorf("unexpected request: %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
 				default:
 					t.Errorf("unexpected request: %s", r.URL.Path)
 					w.WriteHeader(http.StatusNotFound)
@@ -168,21 +175,20 @@ func TestProviderPreviewAdmission(t *testing.T) {
 				}
 				return
 			}
-			limit := 1
-			if mode == "drain pending second page" {
-				limit = 2
-			}
-			leases, err := scheduler.claimPreviewCandidates(t.Context(), request, fixtureConnector(native), tracker.NativeClaim{}, limit, mode == "combined empty")
+			result, err := scheduler.claimPreviewCandidates(t.Context(), request, fixtureConnector(native), tracker.NativeClaim{}, mode == "combined empty")
 			if strings.HasPrefix(mode, "drain pending") || mode == "drain during claim" {
 				wantClaims := 0
 				if mode == "drain pending second page" || mode == "drain during claim" {
 					wantClaims = 1
 				}
-				if err != nil || claims != wantClaims || len(leases) != wantClaims {
-					t.Fatalf("draining preview: claims=%d leases=%+v error=%v", claims, leases, err)
+				if err != nil || claims != wantClaims || len(result.Candidates) != wantClaims {
+					t.Fatalf("draining preview: claims=%d candidates=%+v error=%v", claims, result.Candidates, err)
 				}
-				if wantClaims == 1 && (leases[0].ID != "lease-test" || leases[0].WorkItemID != "wi_test" || leases[0].FencingToken != 7) {
-					t.Fatalf("drain lost claim identity: %+v", leases)
+				if wantClaims == 1 {
+					lease := result.Candidates[0].Lease
+					if lease.ID != "lease-test" || lease.WorkItemID != "wi_test" || lease.FencingToken != 7 {
+						t.Fatalf("drain lost claim identity: %+v", lease)
+					}
 				}
 				return
 			}
@@ -1258,5 +1264,270 @@ func TestHeartbeatProviderObservationFailureAndHubDeclarations(t *testing.T) {
 	}
 	if err := provider.ValidateStart(reservation, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "sol"}, partialScheduler.ProviderObservations(), func(err error) error { return err }); err != nil {
 		t.Fatalf("ValidateStart on healthy backend during partial failure = %v, want nil", err)
+	}
+}
+
+func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
+	t.Parallel()
+	type failureSpec struct {
+		status int
+		code   string
+	}
+	tests := []struct {
+		name               string
+		failStage          string
+		failAll            bool
+		failure            failureSpec
+		wantIssues         []string
+		wantAdmitted       []string
+		wantReleasedLeases int
+		wantErr            bool
+	}{
+		{
+			name:               "hydration 404 skips to second candidate",
+			failStage:          "hydrate",
+			failure:            failureSpec{status: http.StatusNotFound, code: "not_found"},
+			wantIssues:         []string{"wi_2"},
+			wantAdmitted:       []string{"wi_2"},
+			wantReleasedLeases: 1,
+		},
+		{
+			name:               "hydration 409 issue_contract_unsatisfied skips to second candidate",
+			failStage:          "hydrate",
+			failure:            failureSpec{status: http.StatusConflict, code: "issue_contract_unsatisfied"},
+			wantIssues:         []string{"wi_2"},
+			wantAdmitted:       []string{"wi_2"},
+			wantReleasedLeases: 1,
+		},
+		{
+			name:               "hydration 409 revision_conflict skips to second candidate",
+			failStage:          "hydrate",
+			failure:            failureSpec{status: http.StatusConflict, code: "revision_conflict"},
+			wantIssues:         []string{"wi_2"},
+			wantAdmitted:       []string{"wi_2"},
+			wantReleasedLeases: 1,
+		},
+		{
+			name:               "hydration 403 forbidden aborts and releases lease",
+			failStage:          "hydrate",
+			failure:            failureSpec{status: http.StatusForbidden, code: "forbidden"},
+			wantReleasedLeases: 1,
+			wantErr:            true,
+		},
+		{
+			name:               "hydration 401 unauthorized aborts and releases lease",
+			failStage:          "hydrate",
+			failure:            failureSpec{status: http.StatusUnauthorized, code: "unauthorized"},
+			wantReleasedLeases: 1,
+			wantErr:            true,
+		},
+		{
+			name:               "all candidates fail hydration 404 returns empty and nil error",
+			failStage:          "hydrate",
+			failAll:            true,
+			failure:            failureSpec{status: http.StatusNotFound, code: "not_found"},
+			wantReleasedLeases: 2,
+		},
+		{
+			name:         "claim 404 skips to second candidate",
+			failStage:    "claim",
+			failure:      failureSpec{status: http.StatusNotFound, code: "not_found"},
+			wantIssues:   []string{"wi_2"},
+			wantAdmitted: []string{"wi_2"},
+		},
+		{
+			name:         "plan phase receipts 404 skips to second candidate",
+			failStage:    "plan_phases",
+			failure:      failureSpec{status: http.StatusNotFound, code: "not_found"},
+			wantIssues:   []string{"wi_2"},
+			wantAdmitted: []string{"wi_2"},
+		},
+		{
+			name:         "plan recovery 404 skips to second candidate",
+			failStage:    "plan_recovery",
+			failure:      failureSpec{status: http.StatusNotFound, code: "not_found"},
+			wantIssues:   []string{"wi_2"},
+			wantAdmitted: []string{"wi_2"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			now := time.Now()
+			items := []tracker.NativeIssue{
+				{NativeReference: tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_1", Revision: 1}, State: "Todo", Title: "first"},
+				{NativeReference: tracker.NativeReference{OrganizationID: "org_test", ProjectID: "prj_test", WorkItemID: "wi_2", Revision: 1}, State: "Todo", Title: "second"},
+			}
+			providerMode := tc.failStage == "plan_phases" || tc.failStage == "plan_recovery"
+			requirement := providercapacity.Requirement{Role: runner.RoleCode, Backend: "codex", Model: "sol"}
+			var (
+				mu             sync.Mutex
+				claimCount     int
+				held           = make(map[tracker.LeaseID]tracker.NativeLease)
+				releaseReasons []string
+			)
+			writeFailure := func(w http.ResponseWriter, spec failureSpec) {
+				w.WriteHeader(spec.status)
+				_ = json.NewEncoder(w).Encode(map[string]string{"code": spec.code, "message": spec.code})
+			}
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/api/v2/capabilities":
+					_ = json.NewEncoder(w).Encode(map[string]any{"protocol_majors": []int{2}, "event_schema_versions": []int{1}, "features": []string{"native_issues", "scoped_collaboration", "repository_policy", tracker.NativeDispatchWaitCapability, tracker.NativeProviderCapacityCapability}})
+				case strings.HasSuffix(r.URL.Path, "/claims/preview"):
+					_ = json.NewEncoder(w).Encode(tracker.NativeCapacityPage{Items: items})
+				case strings.HasSuffix(r.URL.Path, "/phases"):
+					if tc.failStage == "plan_phases" && strings.Contains(r.URL.Path, "/work-items/wi_1/") {
+						writeFailure(w, tc.failure)
+						return
+					}
+					_ = json.NewEncoder(w).Encode([]tracker.NativePhaseReceipt{})
+				case strings.HasSuffix(r.URL.Path, "/claims"):
+					var req tracker.NativeClaim
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						t.Error(err)
+						return
+					}
+					if tc.failStage == "claim" && req.WorkItemID == "wi_1" {
+						writeFailure(w, tc.failure)
+						return
+					}
+					mu.Lock()
+					claimCount++
+					lease := tracker.NativeLease{
+						ID:           tracker.LeaseID(fmt.Sprintf("lease-%d", claimCount)),
+						WorkItemID:   req.WorkItemID,
+						FencingToken: tracker.FencingToken(claimCount),
+						ExpiresAt:    now.Add(time.Minute),
+					}
+					if providerMode {
+						lease.ProviderReservation = &providercapacity.Reservation{Requirement: requirement}
+					}
+					held[lease.ID] = lease
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(lease)
+				case r.URL.Query().Get("view") == "recovery":
+					isFirst := strings.HasSuffix(r.URL.Path, "/wi_1")
+					if tc.failStage == "hydrate" && (tc.failAll || isFirst) {
+						writeFailure(w, tc.failure)
+						return
+					}
+					if tc.failStage == "plan_recovery" && isFirst {
+						writeFailure(w, tc.failure)
+						return
+					}
+					for _, item := range items {
+						if strings.HasSuffix(r.URL.Path, "/"+string(item.WorkItemID)) {
+							_ = json.NewEncoder(w).Encode(tracker.NativeRecovery{Issue: item})
+							return
+						}
+					}
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"code":"not_found"}`))
+				case strings.HasSuffix(r.URL.Path, "/release"):
+					var mutation tracker.NativeLeaseMutation
+					if err := json.NewDecoder(r.Body).Decode(&mutation); err != nil {
+						t.Error(err)
+						return
+					}
+					mu.Lock()
+					for id, lease := range held {
+						if strings.HasSuffix(r.URL.Path, "/"+string(id)+"/release") {
+							if mutation.FencingToken != lease.FencingToken {
+								t.Errorf("release fencing token = %d, want %d", mutation.FencingToken, lease.FencingToken)
+							}
+							releaseReasons = append(releaseReasons, mutation.Reason)
+							delete(held, id)
+							mu.Unlock()
+							w.WriteHeader(http.StatusNoContent)
+							return
+						}
+					}
+					mu.Unlock()
+					t.Errorf("release for unknown lease: %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+
+			client, err := newTestClient(t, Config{URL: "https://hub.test", TokenSource: func() string { return "fixture" }, HTTPClient: providerHandlerClient(handler)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, err := client.Native("org_test", "prj_test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			source, err := NewNativeConnector(native)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scheduler := &Scheduler{
+				client:            client,
+				machine:           Machine{ID: "machine-test", Capacity: 6},
+				now:               func() time.Time { return now },
+				sessionID:         func() (string, error) { return "session-test", nil },
+				leaseTTL:          time.Minute,
+				heartbeatInterval: time.Minute,
+				nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now},
+				claims:            make(map[string]tracker.Lease),
+				nativeClaims:      make(map[string]nativeClaim),
+				claimPolicies:     make(map[string]claimPolicy),
+			}
+			var admitted []string
+			request := orchestrator.SchedulingRequest{
+				ProjectID:      "local",
+				AdmissionLimit: 6,
+				CandidateLimit: 10,
+				WorkflowStates: []string{"Todo"},
+				CandidateReady: func(context.Context, connector.Issue) bool { return true },
+				CandidateAdmitted: func(issue connector.Issue) {
+					admitted = append(admitted, issue.ID)
+				},
+			}
+			if providerMode {
+				scheduler.providerReports = func() ([]providercapacity.Report, error) { return nil, nil }
+				request.ProviderRequirement = func(context.Context, connector.Issue, []providercapacity.Report) (providercapacity.Requirement, error) {
+					return requirement, nil
+				}
+				request.PlanProviderRequirement = func(context.Context, connector.Issue, []providercapacity.Report) (providercapacity.Requirement, error) {
+					return requirement, nil
+				}
+			}
+
+			issues, err := scheduler.fetchNativeCandidate(t.Context(), request, source)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("fetchNativeCandidate err = %v, wantErr = %t", err, tc.wantErr)
+			}
+			var gotIssues []string
+			for _, issue := range issues {
+				gotIssues = append(gotIssues, issue.ID)
+			}
+			if !reflect.DeepEqual(gotIssues, tc.wantIssues) {
+				t.Fatalf("issues = %v, want %v", gotIssues, tc.wantIssues)
+			}
+			if !reflect.DeepEqual(admitted, tc.wantAdmitted) {
+				t.Fatalf("CandidateAdmitted = %v, want %v", admitted, tc.wantAdmitted)
+			}
+			mu.Lock()
+			gotReleases := append([]string(nil), releaseReasons...)
+			remainingHeld := len(held)
+			mu.Unlock()
+			if len(gotReleases) != tc.wantReleasedLeases {
+				t.Fatalf("released leases = %d (%v), want %d", len(gotReleases), gotReleases, tc.wantReleasedLeases)
+			}
+			for _, reason := range gotReleases {
+				if reason != "work_item_hydration_failed" {
+					t.Fatalf("release reason = %q, want %q", reason, "work_item_hydration_failed")
+				}
+			}
+			if remainingHeld != len(tc.wantIssues) {
+				t.Fatalf("remaining held leases = %d, want %d", remainingHeld, len(tc.wantIssues))
+			}
+		})
 	}
 }

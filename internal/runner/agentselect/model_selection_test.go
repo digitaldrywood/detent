@@ -787,3 +787,129 @@ func TestSelectReadOnlyFallbackRoutePrecedence(t *testing.T) {
 		})
 	}
 }
+
+func TestNonCatalogNonCodexSelectionRejectsOverridesAndAvoidsCodexDefaults(t *testing.T) {
+	t.Parallel()
+	const (
+		normalCodex  = "gpt-6.2-sol"
+		complexCodex = "gpt-6.2-astra"
+		stageModel   = "gemini-4-neon-medium"
+		noCatalogMsg = "selected backend does not advertise a model catalog"
+	)
+
+	for _, tt := range []struct {
+		name           string
+		kind           string
+		stageModel     string
+		body           string
+		label          string
+		withCatalog    bool
+		wantModel      string
+		wantRejections []AgentOverrideRejection
+	}{
+		{
+			name:       "non-catalog antigravity rejects global model override and keeps stage model",
+			kind:       config.AgentBackendAntigravity,
+			stageModel: stageModel,
+			body:       "model: " + complexCodex,
+			wantModel:  stageModel,
+			wantRejections: []AgentOverrideRejection{
+				{Field: "model", Value: complexCodex, Reason: noCatalogMsg},
+			},
+		},
+		{
+			name:      "non-catalog antigravity rejects role and global overrides without codex fallback",
+			kind:      config.AgentBackendAntigravity,
+			body:      "model: " + complexCodex + "\ncode:\n  model: " + normalCodex,
+			label:     "complexity:complex",
+			wantModel: "",
+			wantRejections: []AgentOverrideRejection{
+				{Field: "code.model", Value: normalCodex, Reason: noCatalogMsg},
+				{Field: "model", Value: complexCodex, Reason: noCatalogMsg},
+			},
+		},
+		{
+			name:      "non-catalog antigravity without stage model leaves model empty",
+			kind:      config.AgentBackendAntigravity,
+			label:     "complexity:complex",
+			wantModel: "",
+		},
+		{
+			name:        "codex backend without stage model still uses complex default",
+			kind:        config.AgentBackendCodex,
+			label:       "complexity:complex",
+			withCatalog: true,
+			wantModel:   complexCodex,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := config.Default()
+			selection := config.ModelSelection{
+				Preset:       new("sol_first"),
+				NormalModel:  new(normalCodex),
+				ComplexModel: new(complexCodex),
+			}
+			stage := config.ModelSelectionStage{}
+			if tt.kind != "" {
+				stage.Backend = new(tt.kind)
+			}
+			if tt.stageModel != "" {
+				stage.Model = new(tt.stageModel)
+			}
+			if stage.Backend != nil || stage.Model != nil {
+				selection.Stages = map[string]config.ModelSelectionStage{roleCode: stage}
+			}
+			cfg.Agents.ModelSelection = selection
+			issue := connector.Issue{}
+			if tt.body != "" {
+				issue.Description = "```detent-agent\nschema: 1\n" + tt.body + "\n```"
+			}
+			if tt.label != "" {
+				issue.Labels = []string{tt.label}
+			}
+			var backend any = &nonCatalogAgentBackend{}
+			if tt.withCatalog {
+				backend = &catalogAgentBackend{models: []AgentModel{
+					{ID: normalCodex, Model: normalCodex, SupportedReasoningEfforts: []string{"low", "medium", "high"}},
+					{ID: complexCodex, Model: complexCodex, SupportedReasoningEfforts: []string{"low", "medium", "high"}},
+				}}
+			}
+			got := Resolve(t.Context(), ResolveRequest[testProcessRequest]{
+				SelectionRequest: SelectionRequest{Issue: issue},
+				Role:             roleCode,
+				Config:           cfg,
+				BackendConfig:    config.AgentBackend{Kind: tt.kind},
+				Backend:          backend,
+			})
+			if got.Err != nil || got.Model != tt.wantModel {
+				t.Fatalf("Resolve() = %+v, want model %q with nil err", got, tt.wantModel)
+			}
+			if len(got.Rejections) != len(tt.wantRejections) {
+				t.Fatalf("rejections = %+v, want %+v", got.Rejections, tt.wantRejections)
+			}
+			for i, want := range tt.wantRejections {
+				if got.Rejections[i] != want {
+					t.Fatalf("rejections[%d] = %+v, want %+v", i, got.Rejections[i], want)
+				}
+			}
+		})
+	}
+
+	t.Run("ConfiguredSelection with empty backend kind keeps normal default", func(t *testing.T) {
+		t.Parallel()
+		cfg := config.Default()
+		cfg.Agents.ModelSelection = config.ModelSelection{
+			Preset:       new("sol_first"),
+			NormalModel:  new(normalCodex),
+			ComplexModel: new(complexCodex),
+		}
+		got := ConfiguredSelection(ConfiguredRequest{
+			Role:   roleCode,
+			Config: cfg,
+		})
+		if got.Err != nil || got.Model != normalCodex {
+			t.Fatalf("ConfiguredSelection() = %+v, want model %q", got, normalCodex)
+		}
+	})
+}

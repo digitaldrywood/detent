@@ -1128,7 +1128,7 @@ func (r *Runner) runAgentTurn(
 	workerProcessObserved := false
 	conversation := conversationRunFromContext(ctx)
 	freshNativeTurn := runRequest.Execution != nil && runRequest.RetryMode == RetryModeFresh && agentResumeEmpty(turnRequest.Resume)
-	turnRequest = prepareConversationTurn(conversation, turnRequest)
+	turnRequest = prepareConversationTurn(conversation, turnRequest, backend)
 	if freshNativeTurn {
 		turnRequest.Resume = AgentResume{}
 	}
@@ -2603,7 +2603,7 @@ func (s *runnerRun) finishNativeExecutionSetup(ctx context.Context) error {
 		return err
 	}
 	if conv := conversationRunFromContext(ctx); conv != nil {
-		s.turnRequest = applyConversationPreferences(s.turnRequest, conv.Session().Preferences())
+		s.turnRequest = applyConversationPreferences(s.turnRequest, conv.Session().Preferences(), s.backend)
 		if (s.reviewRecovery != nil || s.turnRecovery != nil) && conv.Session().Continuation() {
 			s.reviewRecovery = nil
 			s.turnRecovery = nil

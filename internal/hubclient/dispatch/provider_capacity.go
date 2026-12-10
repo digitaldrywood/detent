@@ -8,46 +8,47 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/claim"
 	"github.com/digitaldrywood/detent/internal/hubclient/recovery"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestrator.SchedulingRequest, source *NativeConnector, claim tracker.NativeClaim, limit int, combinedPreview bool) ([]tracker.NativeLease, error) {
+func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestrator.SchedulingRequest, source *NativeConnector, claimRequest tracker.NativeClaim, combinedPreview bool) (claim.Result, error) {
 	discoveryCtx := ctx
 	if request.BeginDiscovery != nil {
 		var finish context.CancelFunc
 		discoveryCtx, finish = request.BeginDiscovery(ctx)
 		defer finish()
 	}
-	leases := make([]tracker.NativeLease, 0, limit)
 	providerEnabled := s.providerReports != nil
 	if providerEnabled && request.ProviderRequirement == nil {
-		return leases, errors.Join(orchestrator.ErrSchedulingUnavailable, errors.New("provider dispatch needs the local runner's model resolver"))
+		return claim.Result{}, errors.Join(orchestrator.ErrSchedulingUnavailable, errors.New("provider dispatch needs the local runner's model resolver"))
 	}
 	s.mu.Lock()
 	reports := append([]providercapacity.Report(nil), s.machine.ProviderReports...)
 	checks := s.localChecks[request.ProjectID]
 	s.mu.Unlock()
-	preview := tracker.NativeCapacityPreview{NativeClaim: claim, CheckCapacity: combinedPreview}
+	preview := tracker.NativeCapacityPreview{NativeClaim: claimRequest, CheckCapacity: combinedPreview}
 	boundedPreview := combinedPreview
 	if !boundedPreview {
 		var err error
 		boundedPreview, err = source.NativeClient().HubFeature(discoveryCtx, tracker.NativeDispatchWaitCapability)
 		if err != nil {
 			if discoveryCtx.Err() != nil && ctx.Err() == nil {
-				return leases, nil
+				return claim.Result{}, nil
 			}
-			return leases, err
+			return claim.Result{}, err
 		}
 	}
 	if providerEnabled {
-		claim.Capabilities = append(claim.Capabilities, tracker.NativeProviderCapacityCapability)
+		claimRequest.Capabilities = append(claimRequest.Capabilities, tracker.NativeProviderCapacityCapability)
 	}
 	evaluated := 0
 	admissionDeferred := false
 	var waiting error
+	var degraded error
 	for {
 		if boundedPreview && request.CandidateLimit > 0 {
 			preview.Limit = min(100, request.CandidateLimit-evaluated)
@@ -55,22 +56,22 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 		var page tracker.NativeCapacityPage
 		if err := source.NativeClient().Transport().RequestWithHeaders(discoveryCtx, http.MethodPost, source.NativeClient().Scope()+"/claims/preview", http.Header{"X-Detent-Preview-Body": {"fragments"}}, preview, &page); err != nil {
 			if discoveryCtx.Err() != nil && ctx.Err() == nil {
-				return leases, nil
+				return claim.Result{Degraded: degraded}, nil
 			}
-			return leases, err
+			return claim.Result{Degraded: degraded}, err
 		}
 		if discoveryCtx.Err() != nil {
-			return leases, ctx.Err()
+			return claim.Result{Degraded: degraded}, ctx.Err()
 		}
 		if combinedPreview && page.CapacityFull {
-			return leases, nil
+			return claim.Result{Degraded: degraded}, nil
 		}
 		if len(page.Items) > 100 {
-			return leases, errors.Join(orchestrator.ErrSchedulingUnavailable, errors.New("provider candidate page exceeds the negotiated bound"))
+			return claim.Result{Degraded: degraded}, errors.Join(orchestrator.ErrSchedulingUnavailable, errors.New("provider candidate page exceeds the negotiated bound"))
 		}
 		for _, issue := range page.Items {
 			if discoveryCtx.Err() != nil {
-				return leases, ctx.Err()
+				return claim.Result{Degraded: degraded}, ctx.Err()
 			}
 			if request.CandidateLimit > 0 && evaluated >= request.CandidateLimit {
 				break
@@ -82,14 +83,14 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 			if issue.BodyRead != nil || slices.Contains(issue.OmittedFields, "body") {
 				if err := restorePreviewBody(discoveryCtx, source.NativeClient(), &issue); err != nil {
 					if discoveryCtx.Err() != nil && ctx.Err() == nil {
-						return leases, nil
+						return claim.Result{Degraded: degraded}, nil
 					}
 					var failure *APIError
 					if errors.As(err, &failure) && failure != nil && (failure.Status == http.StatusConflict || failure.Status == http.StatusNotFound) {
 						waiting = err
 						continue
 					}
-					return leases, err
+					return claim.Result{Degraded: degraded}, err
 				}
 				candidate = issueFromNative(issue)
 			}
@@ -97,26 +98,36 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 			if request.CandidateReady != nil && !request.CandidateReady(discoveryCtx, candidate) {
 				continue
 			}
-			claim.ProviderCandidates = nil
-			claim.WorkItemID = issue.WorkItemID
+			claimRequest.ProviderCandidates = nil
+			claimRequest.WorkItemID = issue.WorkItemID
 			if providerEnabled {
 				resolve := request.ProviderRequirement
 				if request.PlanProviderRequirement != nil && candidate.NativeLandingHeadSHA == "" {
 					client := source.NativeClient()
 					receipts, err := client.ItemPhaseReceipts(discoveryCtx, issue.WorkItemID)
 					if err != nil {
-						return leases, err
+						if claim.LaterClaimRefused(discoveryCtx, err) {
+							waiting = err
+							degraded = errors.Join(degraded, err)
+							continue
+						}
+						return claim.Result{Degraded: degraded}, err
 					}
 					var recovery tracker.NativeRecovery
 					if len(receipts) == 0 || slices.ContainsFunc(receipts, func(receipt tracker.NativePhaseReceipt) bool { return tracker.IsPlanPhase(receipt.Phase) }) {
 						recovery, err = client.Recovery(discoveryCtx, issue.WorkItemID)
 						if err != nil {
-							return leases, err
+							if claim.LaterClaimRefused(discoveryCtx, err) {
+								waiting = err
+								degraded = errors.Join(degraded, err)
+								continue
+							}
+							return claim.Result{Degraded: degraded}, err
 						}
 					}
 					plan, ok, err := client.ResolvePlan(discoveryCtx, recovery, request.Policy, receipts)
 					if err != nil {
-						return leases, err
+						return claim.Result{Degraded: degraded}, err
 					}
 					if ok && plan.NeedsProvider() {
 						resolve = request.PlanProviderRequirement
@@ -137,9 +148,9 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 					waiting = errors.Join(orchestrator.ErrSchedulingUnavailable, errors.New("selected provider backend is not signed in"))
 					continue
 				}
-				claim.ProviderCandidates = []tracker.NativeCapacityCandidate{{WorkItemID: issue.WorkItemID, Revision: issue.Revision, Requirement: requirement}}
+				claimRequest.ProviderCandidates = []tracker.NativeCapacityCandidate{{WorkItemID: issue.WorkItemID, Revision: issue.Revision, Requirement: requirement}}
 			}
-			lease, err, admitted := s.claimPreviewCandidate(ctx, request, source, claim, candidate)
+			lease, err, admitted := s.claimPreviewCandidate(ctx, request, source, claimRequest, candidate)
 			if !admitted {
 				admissionDeferred = true
 				continue
@@ -150,58 +161,70 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 					predicate = "hub_claim." + diagnosticErrorCode(err)
 				}
 				var requirement *providercapacity.Requirement
-				if len(claim.ProviderCandidates) == 1 {
-					requirement = &claim.ProviderCandidates[0].Requirement
+				if len(claimRequest.ProviderCandidates) == 1 {
+					requirement = &claimRequest.ProviderCandidates[0].Requirement
 				}
 				request.CandidateClaimObserved(ctx, candidate, err == nil, predicate, requirement)
 			}
 			if err == nil {
 				if providerEnabled && lease.ProviderReservation == nil {
-					return leases, errors.Join(orchestrator.ErrSchedulingUnavailable, errors.New("hub omitted the required provider reservation"), source.NativeClient().Release(context.WithoutCancel(ctx), lease, "failed"))
+					return claim.Result{}, errors.Join(orchestrator.ErrSchedulingUnavailable, errors.New("hub omitted the required provider reservation"), source.NativeClient().Release(context.WithoutCancel(ctx), lease, "failed"))
 				}
-				leases = append(leases, lease)
+				hydrated, err := claim.Hydrate(ctx, nativeAdmissionSource{scheduler: s, source: source}, []tracker.NativeLease{lease}, false, nil)
+				if err != nil {
+					return claim.Result{}, err
+				}
+				if len(hydrated.Candidates) == 0 {
+					degraded = errors.Join(degraded, hydrated.Degraded)
+					continue
+				}
 				if request.CandidateAdmitted != nil {
 					request.CandidateAdmitted(candidate)
 				}
-				return leases, nil
+				return claim.Result{Candidates: hydrated.Candidates, Degraded: errors.Join(degraded, hydrated.Degraded)}, nil
+			}
+			if claim.LaterClaimRefused(ctx, err) {
+				waiting = err
+				degraded = errors.Join(degraded, err)
+				continue
 			}
 			var failure *APIError
 			leaseConflict := errors.As(err, &failure) && failure != nil && failure.Code == "lease_conflict"
 			providerDeferred := providerEnabled && failure != nil && (failure.Code == "provider_capacity" || failure.Code == "provider_incompatible" || failure.Code == "provider_candidate_changed")
 			if !errors.Is(err, ErrNoClaimableWork) && !leaseConflict && !providerDeferred {
-				return leases, err
+				return claim.Result{Degraded: degraded}, err
 			}
 			waiting = err
 		}
 		if discoveryCtx.Err() != nil {
-			return leases, ctx.Err()
+			return claim.Result{Degraded: degraded}, ctx.Err()
 		}
-		if !combinedPreview && providerEnabled && len(page.Items) == 0 && page.Next == 0 && len(leases) == 0 {
-			claim.ProviderCandidates = nil
-			claim.WorkItemID = ""
-			lease, err, admitted := s.claimPreviewCandidate(ctx, request, source, claim, connector.Issue{})
+		if !combinedPreview && providerEnabled && len(page.Items) == 0 && page.Next == 0 {
+			claimRequest.ProviderCandidates = nil
+			claimRequest.WorkItemID = ""
+			lease, err, admitted := s.claimPreviewCandidate(ctx, request, source, claimRequest, connector.Issue{})
 			if !admitted {
-				return leases, nil
+				return claim.Result{Degraded: degraded}, nil
 			}
 			if err == nil {
-				return leases, errors.Join(orchestrator.ErrSchedulingUnavailable, errors.New("hub claimed work absent from its provider preview"), source.NativeClient().Release(context.WithoutCancel(ctx), lease, "failed"))
+				return claim.Result{}, errors.Join(orchestrator.ErrSchedulingUnavailable, errors.New("hub claimed work absent from its provider preview"), source.NativeClient().Release(context.WithoutCancel(ctx), lease, "failed"))
 			}
-			return leases, err
+			return claim.Result{Degraded: degraded}, err
 		}
 		if page.Next == 0 || request.CandidateLimit > 0 && evaluated >= request.CandidateLimit {
-			if len(leases) > 0 || admissionDeferred {
-				return leases, nil
+			if admissionDeferred {
+				return claim.Result{Degraded: degraded}, nil
 			}
 			if page.Next != 0 && (waiting == nil || errors.Is(waiting, ErrNoClaimableWork)) {
-				return leases, nil
+				return claim.Result{Degraded: degraded}, nil
 			}
 			if waiting != nil {
-				return leases, waiting
+				return claim.Result{Degraded: degraded}, waiting
 			}
-			return leases, ErrNoClaimableWork
+			return claim.Result{Degraded: degraded}, ErrNoClaimableWork
 		}
 		if page.Next == preview.After {
-			return leases, errors.Join(orchestrator.ErrSchedulingUnavailable, errors.New("hub repeated provider candidate cursor"))
+			return claim.Result{Degraded: degraded}, errors.Join(orchestrator.ErrSchedulingUnavailable, errors.New("hub repeated provider candidate cursor"))
 		}
 		preview.After = page.Next
 	}

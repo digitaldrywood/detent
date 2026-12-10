@@ -44,7 +44,7 @@ func Hydrate(ctx context.Context, source Source, leases []tracker.NativeLease, r
 		}
 		return SchedulingError(cause)
 	}
-	if err != nil && (len(leases) == 0 || !independentFailure(ctx, err) && !laterClaimRefused(ctx, err)) {
+	if err != nil && (len(leases) == 0 || !independentFailure(ctx, err) && !LaterClaimRefused(ctx, err)) {
 		return Result{}, release(leases, err)
 	}
 	degraded := err
@@ -59,7 +59,7 @@ func Hydrate(ctx context.Context, source Source, leases []tracker.NativeLease, r
 				recovery, err = source.Recovery(ctx, lease.WorkItemID)
 			}
 		}
-		if err != nil && laterClaimRefused(ctx, err) {
+		if err != nil && LaterClaimRefused(ctx, err) {
 			if releaseErr := release([]tracker.NativeLease{lease}, nil); releaseErr != nil && !api.ClaimLost(releaseErr) {
 				return Result{}, release(slices.Delete(leases, i, i+1), errors.Join(degraded, err, releaseErr))
 			}
@@ -101,7 +101,7 @@ func independentFailure(ctx context.Context, err error) bool {
 	return errors.Is(err, api.ErrUnavailable)
 }
 
-func laterClaimRefused(ctx context.Context, err error) bool {
+func LaterClaimRefused(ctx context.Context, err error) bool {
 	var failure *api.APIError
 	if ctx.Err() != nil || !errors.As(err, &failure) {
 		return false

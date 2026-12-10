@@ -596,13 +596,15 @@ func (s *Scheduler) fetchNativeCandidate(ctx context.Context, request orchestrat
 	if err != nil {
 		return nil, schedulingError(err)
 	}
+	var hydrated claim.Result
+	preview := false
 	reconnecting := len(leases) > 0
 	if reconnecting {
 		err = nil
-	} else if !source.NativeClient().ClaimHint() {
+	} else if len(request.Filter.Assignees) == 0 && !source.NativeClient().ClaimHint() {
 		return nil, nil
 	} else {
-		preview := s.providerReports != nil || request.CandidateReady != nil
+		preview = s.providerReports != nil || request.CandidateReady != nil
 		combinedPreview := false
 		if s.client.Enrolled() && preview {
 			combinedPreview, err = source.NativeClient().HubFeature(ctx, tracker.NativeClaimPreviewCapacityCapability)
@@ -626,7 +628,7 @@ func (s *Scheduler) fetchNativeCandidate(ctx context.Context, request orchestrat
 			}
 		}
 		if preview {
-			leases, err = s.claimPreviewCandidates(ctx, request, source, claimRequest, limit, combinedPreview)
+			hydrated, err = s.claimPreviewCandidates(ctx, request, source, claimRequest, combinedPreview)
 		} else {
 			for len(leases) < limit {
 				if len(leases) > 0 {
@@ -652,9 +654,15 @@ func (s *Scheduler) fetchNativeCandidate(ctx context.Context, request orchestrat
 	if nativeAdmissionCapacityFull(err) || nativeAdmissionProviderWait(err) {
 		err = nil
 	}
-	hydrated, err := claim.Hydrate(ctx, nativeAdmissionSource{scheduler: s, source: source}, leases, reconnecting, err)
-	if err != nil {
-		return nil, err
+	if preview {
+		if err != nil {
+			return nil, schedulingError(err)
+		}
+	} else {
+		hydrated, err = claim.Hydrate(ctx, nativeAdmissionSource{scheduler: s, source: source}, leases, reconnecting, err)
+		if err != nil {
+			return nil, err
+		}
 	}
 	issues := make([]connector.Issue, 0, len(hydrated.Candidates))
 	claims := make([]nativeClaim, 0, len(hydrated.Candidates))
@@ -840,7 +848,7 @@ func (s *Scheduler) reconnectNativeClaims(ctx context.Context, request *orchestr
 		}
 		renewable := *recovery.ContinuationEligible
 		if renewable && !interrupted {
-			renewable, err = s.nativeClaimRenewable(ctx, nativeClaim{source: source, lease: tracker.NativeLease{ID: held.ID, WorkItemID: held.WorkItemID, FencingToken: held.FencingToken}, recovery: recovery})
+			renewable, err = s.nativeClaimRenewable(ctx, nativeClaim{source: source, lease: tracker.NativeLease{ID: held.ID, WorkItemID: held.WorkItemID, FencingToken: held.FencingToken}, recovery: recovery, deadline: held.ExpiresAt})
 			if err != nil {
 				return nil, err
 			}
@@ -975,8 +983,8 @@ func (s *Scheduler) nativeClaimRenewable(ctx context.Context, claim nativeClaim)
 			}
 		}
 	}
-	if observation == nil || observation.LocalAttemptID == 0 || observation.Generation == 0 {
-		return true, nil
+	if observation == nil {
+		return claim.deadline.IsZero() || s.now().Before(claim.deadline), nil
 	}
 	if observation.Phase == "completed" {
 		return false, nil
@@ -984,7 +992,13 @@ func (s *Scheduler) nativeClaimRenewable(ctx context.Context, claim nativeClaim)
 	if localWorker && observation.WorkerLaunch != nil {
 		return false, nil
 	}
-	return !observation.HeartbeatAt.IsZero() && s.now().Sub(observation.HeartbeatAt) < s.leaseTTL, nil
+	if !observation.HeartbeatAt.IsZero() {
+		return s.now().Sub(observation.HeartbeatAt) < s.leaseTTL, nil
+	}
+	if observation.LocalAttemptID == 0 || observation.Generation == 0 {
+		return claim.deadline.IsZero() || s.now().Before(claim.deadline), nil
+	}
+	return false, nil
 }
 
 func (s *Scheduler) nativeClaimError(ctx context.Context, issueID string, token tracker.FencingToken, err error) error {

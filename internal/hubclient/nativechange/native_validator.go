@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
@@ -374,6 +375,7 @@ func (e *nativeExecution) PrepareSourceIteration(ctx context.Context, expected t
 	e.data.Steps = nil
 	e.publication = nil
 	e.preparedFailure = nil
+	e.preparedAt = time.Time{}
 	e.preparedOutcome, e.preparedMessage = "", ""
 	e.preparedPublisher.Store(false)
 	e.preparedDisposition = nil
