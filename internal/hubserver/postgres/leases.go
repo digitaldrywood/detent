@@ -413,9 +413,19 @@ func (s *session) Claim(ctx context.Context, request leasestore.Claim) (leasesto
 				return leasestore.Lease{}, tracker.ErrLeaseConflict
 			}
 			if request.LandingCapacity > 0 && (current.LandingCapacity == 0 || request.LandingCapacity < current.LandingCapacity) {
+				prevLanding := current.LandingCapacity
 				current, err = s.queries.UpdateLeaseLandingCapacity(ctx, pgquery.UpdateLeaseLandingCapacityParams{OrganizationID: s.organization, LeaseID: current.LeaseID, FencingToken: current.FencingToken, LandingCapacity: request.LandingCapacity})
 				if err != nil {
 					return leasestore.Lease{}, mapError(ctx, err)
+				}
+				if prevLanding == 0 && current.LandingCapacity > 0 {
+					if t := s.activeRunnerChangeTracker(); t != nil {
+						runnerID := current.RunnerID
+						if runnerID == nil && request.RunnerID != "" {
+							runnerID = &request.RunnerID
+						}
+						t.MarkLeaseRunner(ctx, s.transactionHandle(), current.LeaseID, runnerID)
+					}
 				}
 			}
 			return leasestore.Lease(current), nil

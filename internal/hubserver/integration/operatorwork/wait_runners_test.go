@@ -291,7 +291,9 @@ func TestWaitForRunnerChangesIdleHeartbeatAndLeaseRenewal(t *testing.T) {
 	t.Parallel()
 	var mu sync.Mutex
 	var waitTimers []chan time.Time
-	h, clk := newHostedRunnerWait(t, func(cfg *hubfixture.Config) {
+	clk := &testRunnerClock{now: time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)}
+	h := hubfixture.NewHostedSecurity(t, func(cfg *hubfixture.Config) {
+		cfg.Clock = clk.Now
 		*cfg = hubserver.WithDeps(*cfg, hubdeps.Deps{
 			DashboardDelivery: &hubdeps.DashboardDelivery{
 				NewTimer: func(dur time.Duration) hubdeps.Timer {
@@ -1698,5 +1700,107 @@ func TestWaitForRunnerChangesZeroCapacityLandingBatchGrouping(t *testing.T) {
 	afterFinal := decodeRunnerWaitMCPResult(t, afterFinalReply)
 	if len(afterFinal.Changes) != 1 || afterFinal.Changes[0].OccupiedSlots != 0 || !slices.Contains(afterFinal.Changes[0].ChangedFields, "occupied_slots") {
 		t.Fatalf("after releasing final grouped landing lease = %+v, want single occupied_slots=0 drain", afterFinal)
+	}
+
+	var batchItem2 corestore.WorkItem
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		state := "Todo"
+		item1, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{
+			OrganizationID:    h.Primary,
+			ProjectID:         h.Project,
+			NativeID:          "wi_reclaim_group_403",
+			Number:            403,
+			Revision:          1,
+			Title:             "Example reclaim group item 403",
+			WorkflowStateName: &state,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+			LastActivityAt:    now,
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := w.Claim(t.Context(), leasestore.Claim{
+			IssueID:          item1.ID,
+			ExpectedRevision: item1.Revision,
+			MachineID:        string(r1.machineID),
+			RunnerID:         r1.runnerID,
+			SessionID:        "landing/batch-2/a",
+			LeaseID:          "lease_reclaim_group_1",
+			LandingCapacity:  1,
+			TTL:              10 * time.Minute,
+		}); err != nil {
+			return err
+		}
+		batchItem2, err = w.CreateWorkItem(t.Context(), corestore.WorkItem{
+			OrganizationID:    h.Primary,
+			ProjectID:         h.Project,
+			NativeID:          "wi_reclaim_group_404",
+			Number:            404,
+			Revision:          1,
+			Title:             "Example reclaim group item 404",
+			WorkflowStateName: &state,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+			LastActivityAt:    now,
+		})
+		if err != nil {
+			return err
+		}
+		_, err = w.Claim(t.Context(), leasestore.Claim{
+			IssueID:          batchItem2.ID,
+			ExpectedRevision: batchItem2.Revision,
+			MachineID:        string(r1.machineID),
+			RunnerID:         r1.runnerID,
+			SessionID:        "landing/batch-2/b",
+			LeaseID:          "lease_reclaim_group_2",
+			LandingCapacity:  0,
+			TTL:              10 * time.Minute,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reclaimBootstrapReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cReclaim := decodeRunnerWaitMCPResult(t, reclaimBootstrapReply)
+
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		_, err := w.Claim(t.Context(), leasestore.Claim{
+			IssueID:          batchItem2.ID,
+			ExpectedRevision: batchItem2.Revision,
+			MachineID:        string(r1.machineID),
+			RunnerID:         r1.runnerID,
+			SessionID:        "landing/batch-2/b",
+			LeaseID:          "lease_reclaim_group_2_reclaim",
+			LandingCapacity:  1,
+			TTL:              10 * time.Minute,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	seedRunnerActiveLease(t, h, r1, 405, "lease_reclaim_ordinary_3")
+
+	reclaimReplayReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID},
+		Cursor:         cReclaim.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reclaimReplay := decodeRunnerWaitMCPResult(t, reclaimReplayReply)
+	if reclaimReplay.ResyncRequired || len(reclaimReplay.Changes) != 2 ||
+		reclaimReplay.Changes[0].OccupiedSlots != 1 || !slices.Contains(reclaimReplay.Changes[0].ChangedFields, "occupied_slots") ||
+		reclaimReplay.Changes[1].OccupiedSlots != 2 || !slices.Contains(reclaimReplay.Changes[1].ChangedFields, "occupied_slots") {
+		t.Fatalf("replay after reclaim grouping + ordinary claim = %+v, want occupied_slots 1 then 2 without resync", reclaimReplay)
 	}
 }
