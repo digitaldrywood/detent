@@ -33,8 +33,8 @@ func WithPreviewBodyFragments(ctx context.Context) context.Context {
 }
 
 func previewBodyFragments(ctx context.Context) bool {
-	enabled, _ := ctx.Value(previewBodyFragmentsContextKey{}).(bool)
-	return enabled
+	enabled, ok := ctx.Value(previewBodyFragmentsContextKey{}).(bool)
+	return ok && enabled
 }
 
 func (d HTTPDeps) PreviewProviderCandidates(c echo.Context) error {
