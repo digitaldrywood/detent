@@ -1,0 +1,3 @@
+package runnerevents
+
+const SnapshotLatestAttemptFromSQL = snapshotLatestAttemptFromSQL

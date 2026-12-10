@@ -57,8 +57,7 @@ func (r attemptMetadataSnapshotReader) LatestRunEvent(_ context.Context, _ track
 }
 
 func (r attemptMetadataSnapshotReader) ArchiveObjectByKey(_ context.Context, key string) (artifactstore.ArchiveObject, error) {
-	expected, err := attachment.ArchiveKey(string(r.organization), path.Base(key))
-	if err != nil || expected != key {
+	if !attachment.ValidArchiveBlobKey(string(r.organization), key, path.Base(key)) {
 		return artifactstore.ArchiveObject{}, artifact.ErrIntegrity
 	}
 	value, ok := r.metadata.Archives[key]

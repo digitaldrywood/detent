@@ -365,6 +365,9 @@ func TestCorrectionResumeUnavailableRecordsBoundedReasonBeforeFreshTurn(t *testi
 		if !agentResumeEmpty(freshTurnReq.Resume) {
 			t.Fatalf("fresh review correction turn kept resume = %+v", freshTurnReq.Resume)
 		}
+		if !strings.Contains(freshTurnReq.Prompt, "Fix the issue") || !strings.Contains(freshTurnReq.Prompt, "p1: fix the defect") {
+			t.Fatalf("fresh review correction prompt lost issue context or findings: %q", freshTurnReq.Prompt)
+		}
 		assertBoundedResumeTargetNotFound(t, observedBeforeFresh)
 	})
 

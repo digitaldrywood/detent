@@ -54,6 +54,9 @@ func (r Change) Delivery(id string, at time.Time) runnerauth.UpdateRequest {
 }
 
 func canonicalTime(at time.Time) time.Time {
+	if at.IsZero() {
+		return time.Time{}
+	}
 	return time.UnixMicro(at.UnixMicro()).UTC()
 }
 

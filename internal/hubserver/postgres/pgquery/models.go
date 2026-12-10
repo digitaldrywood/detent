@@ -444,6 +444,7 @@ type AttemptDiff struct {
 	CreatedAt             time.Time
 	ManifestExpired       bool
 	BodyReferencesIndexed bool
+	SupersededAt          *time.Time
 }
 
 type AttemptDiffBodyReference struct {
@@ -4604,6 +4605,16 @@ type ProjectWorkflowTransition struct {
 	SourceName     string
 	TargetName     string
 	TransitionRank int64
+}
+
+type ProviderCapacityDeclaration struct {
+	OrganizationID     tracker.OrganizationID
+	Backend            string
+	Provider           string
+	AccountAlias       string
+	SharedAccountAlias string
+	MaxConcurrent      int32
+	UpdatedAt          time.Time
 }
 
 type ProviderReservation struct {

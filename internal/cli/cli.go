@@ -671,17 +671,6 @@ func writeErrorHint(out io.Writer, err error) error {
 
 type projectEdit func(*globalconfig.Project) error
 
-func clearProjectPause(project *globalconfig.Project) {
-	if project == nil {
-		return
-	}
-	project.Paused = false
-	project.PausedReason = ""
-	project.PausedAt = ""
-	project.PausedUntilIssue = ""
-	project.PausedUntil = ""
-}
-
 func newConfigCommand(configPath *string, opts options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "config",

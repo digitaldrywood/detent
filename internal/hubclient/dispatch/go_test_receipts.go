@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/digitaldrywood/detent/internal/gotestreceipt"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/validationclient"
 )
 
 type schedulerGoTestReceipts struct {
@@ -29,7 +30,7 @@ func (s schedulerGoTestReceipts) Attest(ctx context.Context) (gotestreceipt.Atte
 	if err != nil {
 		return gotestreceipt.Attestation{}, err
 	}
-	return native.AttestGoTestReceipts(ctx)
+	return validationclient.New(native).AttestGoTestReceipts(ctx)
 }
 
 func (s schedulerGoTestReceipts) Lookup(ctx context.Context, key string) ([]gotestreceipt.Candidate, error) {
@@ -37,7 +38,7 @@ func (s schedulerGoTestReceipts) Lookup(ctx context.Context, key string) ([]gote
 	if err != nil {
 		return nil, err
 	}
-	return native.LookupGoTestReceipts(ctx, key)
+	return validationclient.New(native).LookupGoTestReceipts(ctx, key)
 }
 
 func (s schedulerGoTestReceipts) Record(ctx context.Context, receipt gotestreceipt.Receipt) error {
@@ -45,5 +46,5 @@ func (s schedulerGoTestReceipts) Record(ctx context.Context, receipt gotestrecei
 	if err != nil {
 		return err
 	}
-	return native.RecordGoTestReceipt(ctx, receipt)
+	return validationclient.New(native).RecordGoTestReceipt(ctx, receipt)
 }

@@ -1,11 +1,11 @@
 package runnerfleet_test
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -235,16 +235,38 @@ func TestPruneHostValidationSessionsUsesRetentionIndex(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := admin.ExecContext(ctx, `INSERT INTO runner_sessions(
-		organization_id,project_id,issue_id,attempt_id,start_key,started_at,completed_at,
-		backend_id,backend_kind,role,model,policy_id,final_state,worker_pid,worker_reaped_at,
-		payload_object_key,payload_sha256,payload_bytes,payload_content_bytes)
+	runnerID := "runner_hv_plan"
+	enrollmentID := "enrollment_" + runnerID
+	pgstoretest.SeedRunnerIdentity(t, repository, org, runnerID, lease.MachineID, now, false)
+	if _, err := admin.ExecContext(ctx, `WITH inserted AS (
+		INSERT INTO runner_sessions(
+			organization_id,project_id,issue_id,attempt_id,start_key,started_at,completed_at,
+			backend_id,backend_kind,role,model,policy_id,final_state,worker_pid,worker_reaped_at,
+			payload_object_key,payload_sha256,payload_bytes,payload_content_bytes)
 		SELECT $1,$2,'wi_1',$3,'hv_'||n,$4,$4::timestamptz - (n || ' minutes')::interval,
 			'host','host',CASE WHEN n%5=0 THEN 'code' ELSE 'host_validation' END,'','p1','completed',n,
 			CASE WHEN n%7=0 THEN NULL ELSE $4::timestamptz - (n || ' minutes')::interval END,
 			'k_'||n,repeat('a',64),10,10
-		FROM generate_series(1,3000) n`,
+		FROM generate_series(1,3000) n
+		RETURNING id, start_key
+	), history AS (
+		INSERT INTO runner_session_history(
+			organization_id,session_id,revision,mutation_key,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes)
+		SELECT $1, id, 1, 'mut_'||start_key, 'hobj_'||start_key, repeat('b',64), 10, 10
+		FROM inserted
+		RETURNING session_id
+	)
+	INSERT INTO runner_process_receipts(
+		organization_id,project_id,session_id,role,runner_id,enrollment_id,machine_id,lease_id,fencing_token,
+		authority_hash,pid,group_id,started_at,started_at_ns,cleanup_root,cleanup_path,history_revision,
+		registration_object_key,registration_sha256,registration_bytes,registration_content_bytes,
+		reap_class,updated_at)
+	SELECT $1,$2,i.id,'host_validation',$5,$6,$7,$8,$9,repeat('c',64),101,101,$4,1000,'/tmp','/tmp/work',1,
+		'robj_'||i.start_key,repeat('d',64),10,10,'registered',$4
+	FROM inserted i
+	JOIN history h ON h.session_id = i.id`,
 		org, lease.ProjectID, event.ID, now,
+		runnerID, enrollmentID, lease.MachineID, lease.LeaseID, lease.FencingToken,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -252,50 +274,83 @@ func TestPruneHostValidationSessionsUsesRetentionIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assertRetentionPlan(t, admin, org, "runner_sessions", "runner_sessions_host_validation_retention_idx",
-		runnerfleet.PruneHostValidationSessionsSQL, org, cutoff, 100)
+	assertRetentionPlan(t, admin, org, runnerfleet.PruneHostValidationSessionsSQL, cutoff, 100)
 }
 
-func assertRetentionPlan(t *testing.T, admin *sql.DB, org tracker.OrganizationID, table, wantIndex, query string, args ...any) {
+func assertRetentionPlan(t *testing.T, admin *sql.DB, org tracker.OrganizationID, query string, cutoff time.Time, limit int) {
 	t.Helper()
-	tx, err := admin.BeginTx(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(t.Context(), `SET LOCAL ROLE detent_runtime_v2`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.ExecContext(t.Context(), `SELECT set_config('detent.organization_id',$1,true)`, string(org)); err != nil {
-		t.Fatal(err)
-	}
-	var raw string
-	if err := tx.QueryRowContext(t.Context(), "EXPLAIN (FORMAT JSON) "+query, args...).Scan(&raw); err != nil {
-		t.Fatal(err)
-	}
-	var plans []struct {
-		Plan map[string]any `json:"Plan"`
-	}
-	if err := json.Unmarshal([]byte(raw), &plans); err != nil {
-		t.Fatal(err)
-	}
-	var walk func(map[string]any)
-	walk = func(node map[string]any) {
-		if node["Node Type"] == "Seq Scan" && node["Relation Name"] == table {
-			t.Fatalf("unexpected Seq Scan on %s:\n%s", table, raw)
-		}
-		if children, ok := node["Plans"].([]any); ok {
-			for _, child := range children {
-				if m, ok := child.(map[string]any); ok {
-					walk(m)
+	for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+		t.Run(mode, func(t *testing.T) {
+			conn, err := admin.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			stmtName := "prune_plan_stmt_" + mode
+			defer func() {
+				_, _ = conn.ExecContext(context.WithoutCancel(t.Context()), "DEALLOCATE "+stmtName)
+			}()
+			tx, err := conn.BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if _, err := tx.ExecContext(t.Context(), `SET LOCAL ROLE detent_runtime_v2`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.ExecContext(t.Context(), `SELECT set_config('detent.organization_id',$1,true)`, string(org)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.ExecContext(t.Context(), `SET LOCAL plan_cache_mode = `+mode); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.ExecContext(t.Context(), `PREPARE `+stmtName+`(text, timestamptz, int) AS `+query); err != nil {
+				t.Fatal(err)
+			}
+			var raw string
+			execSQL := fmt.Sprintf(`EXPLAIN (FORMAT JSON) EXECUTE %s('%s', '%s', %d)`,
+				stmtName, string(org), cutoff.UTC().Format(time.RFC3339Nano), limit)
+			if err := tx.QueryRowContext(t.Context(), execSQL).Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			var plans []struct {
+				Plan map[string]any `json:"Plan"`
+			}
+			if err := json.Unmarshal([]byte(raw), &plans); err != nil {
+				t.Fatal(err)
+			}
+			var sawSessionsIndex, sawReceiptsIndex bool
+			var walk func(map[string]any)
+			walk = func(node map[string]any) {
+				nodeType, _ := node["Node Type"].(string)
+				relation, _ := node["Relation Name"].(string)
+				indexName, _ := node["Index Name"].(string)
+				if nodeType == "Seq Scan" && (relation == "runner_sessions" || relation == "runner_process_receipts") {
+					t.Fatalf("%s: unexpected Seq Scan on %s:\n%s", mode, relation, raw)
+				}
+				if relation == "runner_sessions" && indexName == "runner_sessions_host_validation_retention_idx" {
+					sawSessionsIndex = true
+				}
+				if relation == "runner_process_receipts" && indexName == "runner_process_receipts_pkey" {
+					sawReceiptsIndex = true
+				}
+				if children, ok := node["Plans"].([]any); ok {
+					for _, child := range children {
+						if m, ok := child.(map[string]any); ok {
+							walk(m)
+						}
+					}
 				}
 			}
-		}
-	}
-	for _, p := range plans {
-		walk(p.Plan)
-	}
-	if !strings.Contains(raw, wantIndex) {
-		t.Fatalf("expected index %q on %s:\n%s", wantIndex, table, raw)
+			for _, p := range plans {
+				walk(p.Plan)
+			}
+			if !sawSessionsIndex {
+				t.Fatalf("%s: expected runner_sessions_host_validation_retention_idx on runner_sessions:\n%s", mode, raw)
+			}
+			if !sawReceiptsIndex {
+				t.Fatalf("%s: expected runner_process_receipts_pkey on runner_process_receipts:\n%s", mode, raw)
+			}
+		})
 	}
 }

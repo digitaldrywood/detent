@@ -12,6 +12,94 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+const artifactAttemptPendingUploads = `-- name: ArtifactAttemptPendingUploads :many
+SELECT u.organization_id, u.project_id, u.work_item_id, u.run_id, u.attempt_id, u.service_id, u.id AS artifact_id, u.kind, u.state
+FROM artifact_services s
+JOIN artifact_catalog_uploads u
+  ON u.organization_id=s.organization_id
+ AND u.project_id=s.project_id
+ AND u.service_id=s.id
+ AND u.idempotency_key IN ($2::text || ':log', $2::text || ':diff')
+ AND u.kind IN ('log','diff')
+ AND u.idempotency_key=$2::text || ':' || u.kind
+WHERE s.organization_id=$3
+  AND s.project_id=$4
+  AND u.work_item_id=$5
+  AND u.attempt_id=$2
+  AND u.version_id=''
+  AND u.state<>'deleted'
+UNION ALL
+SELECT a.organization_id, a.project_id, a.work_item_id, a.run_id, a.attempt_id, a.service_id, ''::text AS artifact_id, a.kind, 'authorized'::text AS state
+FROM artifact_upload_authorizations a
+WHERE a.organization_id=$3
+  AND a.project_id=$4
+  AND a.work_item_id=$5
+  AND a.attempt_id=$2
+  AND a.kind IN ('log','diff')
+  AND a.idempotency_key=$2::text || ':' || a.kind
+  AND a.expires_at>$6::timestamptz
+ORDER BY service_id, kind, artifact_id
+LIMIT $1
+`
+
+type ArtifactAttemptPendingUploadsParams struct {
+	PageLimit      int32
+	AttemptID      string
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	WorkItemID     string
+	Now            time.Time
+}
+
+type ArtifactAttemptPendingUploadsRow struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	WorkItemID     string
+	RunID          string
+	AttemptID      string
+	ServiceID      string
+	ArtifactID     string
+	Kind           string
+	State          string
+}
+
+func (q *Queries) ArtifactAttemptPendingUploads(ctx context.Context, arg ArtifactAttemptPendingUploadsParams) ([]ArtifactAttemptPendingUploadsRow, error) {
+	rows, err := q.db.Query(ctx, artifactAttemptPendingUploads,
+		arg.PageLimit,
+		arg.AttemptID,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.WorkItemID,
+		arg.Now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ArtifactAttemptPendingUploadsRow{}
+	for rows.Next() {
+		var i ArtifactAttemptPendingUploadsRow
+		if err := rows.Scan(
+			&i.OrganizationID,
+			&i.ProjectID,
+			&i.WorkItemID,
+			&i.RunID,
+			&i.AttemptID,
+			&i.ServiceID,
+			&i.ArtifactID,
+			&i.Kind,
+			&i.State,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const artifactReferenceGet = `-- name: ArtifactReferenceGet :one
 SELECT organization_id, project_id, work_item_id, service_id, artifact_id, revision, manifest_id, schema_version, run_id, attempt_id, version_id, sha256, kind, state, availability, bytes, objects, expires_at, observed_at FROM artifact_references
 WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3
@@ -162,6 +250,76 @@ func (q *Queries) ArtifactReferenceListLatest(ctx context.Context, arg ArtifactR
 		arg.OrganizationID,
 		arg.ProjectID,
 		arg.WorkItemID,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ArtifactReference{}
+	for rows.Next() {
+		var i ArtifactReference
+		if err := rows.Scan(
+			&i.OrganizationID,
+			&i.ProjectID,
+			&i.WorkItemID,
+			&i.ServiceID,
+			&i.ArtifactID,
+			&i.Revision,
+			&i.ManifestID,
+			&i.SchemaVersion,
+			&i.RunID,
+			&i.AttemptID,
+			&i.VersionID,
+			&i.Sha256,
+			&i.Kind,
+			&i.State,
+			&i.Availability,
+			&i.Bytes,
+			&i.Objects,
+			&i.ExpiresAt,
+			&i.ObservedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const artifactReferenceListLatestByAttempt = `-- name: ArtifactReferenceListLatestByAttempt :many
+SELECT organization_id,project_id,work_item_id,service_id,artifact_id,revision,manifest_id,schema_version,run_id,attempt_id,version_id,sha256,kind,state,availability,bytes,objects,expires_at,observed_at
+FROM (
+    SELECT latest.organization_id, latest.project_id, latest.work_item_id, latest.service_id, latest.artifact_id, latest.revision, latest.manifest_id, latest.schema_version, latest.run_id, latest.attempt_id, latest.version_id, latest.sha256, latest.kind, latest.state, latest.availability, latest.bytes, latest.objects, latest.expires_at, latest.observed_at, latest.artifact_revision_rank,row_number() OVER (PARTITION BY latest.service_id, latest.kind ORDER BY latest.artifact_id) AS service_kind_rank
+    FROM (
+        SELECT r.organization_id, r.project_id, r.work_item_id, r.service_id, r.artifact_id, r.revision, r.manifest_id, r.schema_version, r.run_id, r.attempt_id, r.version_id, r.sha256, r.kind, r.state, r.availability, r.bytes, r.objects, r.expires_at, r.observed_at,row_number() OVER (PARTITION BY r.artifact_id ORDER BY r.revision DESC) AS artifact_revision_rank
+        FROM artifact_references r
+        WHERE r.organization_id=$1 AND r.project_id=$2 AND r.work_item_id=$3 AND r.attempt_id=$4 AND r.version_id=''
+    ) latest
+    WHERE latest.artifact_revision_rank=1
+    ORDER BY service_kind_rank, latest.artifact_id
+    LIMIT $5
+) fair
+ORDER BY artifact_id
+`
+
+type ArtifactReferenceListLatestByAttemptParams struct {
+	OrganizationID tracker.OrganizationID
+	ProjectID      tracker.ProjectID
+	WorkItemID     string
+	AttemptID      string
+	PageLimit      int32
+}
+
+func (q *Queries) ArtifactReferenceListLatestByAttempt(ctx context.Context, arg ArtifactReferenceListLatestByAttemptParams) ([]ArtifactReference, error) {
+	rows, err := q.db.Query(ctx, artifactReferenceListLatestByAttempt,
+		arg.OrganizationID,
+		arg.ProjectID,
+		arg.WorkItemID,
+		arg.AttemptID,
 		arg.PageLimit,
 	)
 	if err != nil {

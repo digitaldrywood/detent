@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubclient"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/validationclient"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -214,7 +215,7 @@ func TestReleaseAuditProjectRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	provider := &hubAuditProvider{t: t}
-	stage, err := releaseaudit.New(provider, native.ReleaseAuditRecords(), hubAuditReporter{}, nil)
+	stage, err := releaseaudit.New(provider, validationclient.New(native).ReleaseAuditRecords(), hubAuditReporter{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

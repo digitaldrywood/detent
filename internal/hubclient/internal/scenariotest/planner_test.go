@@ -30,6 +30,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
 	"github.com/digitaldrywood/detent/internal/hubclient/nativechange"
+	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
@@ -113,13 +114,19 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		states[1].Transitions = append(states[1].Transitions, "Blocked")
 		states = append(states, tracker.NativeState{Name: "Blocked", Transitions: []string{"Todo"}})
 	}
-	h := NewPlannerHub(t, "Human Review", states, factories)
+	fixedNow := time.Now().UTC().Truncate(time.Second)
+	h := NewNativeChangeHubConfigured(t, "Human Review", states, true, false, hubserver.Config{
+		InitialAdminToken:          []byte(NativeChangeAdminToken),
+		Clock:                      func() time.Time { return fixedNow },
+		WebhookMaintenanceInterval: time.Hour,
+	}, factories)
 	checkProvider := planReview == gate.PlanReviewAutomated && !loseLease && !legacy
 	if checkProvider {
 		fixture, _ := SchedulerFixtures.Load(h.Scheduler)
 		cfg := fixture.(*SchedulerFixture).Config
+		cfg.Now = h.Clock
 		cfg.ProviderReports = func() ([]providercapacity.Report, error) {
-			return []providercapacity.Report{{Provider: "openai", Backend: "codex", AccountAlias: "example", Models: []string{"provider_default"}, MaxConcurrent: 1, Availability: "available", ObservedAt: time.Now().UTC()}}, nil
+			return []providercapacity.Report{{Provider: "openai", Backend: "codex", AccountAlias: "example", Models: []string{"provider_default"}, MaxConcurrent: 1, Availability: "available", ObservedAt: h.Clock().UTC()}}, nil
 		}
 		var err error
 		h.Scheduler, err = NewTestScheduler(h.Native.Transport(), cfg)
@@ -407,8 +414,10 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	}
 	agentDeps := runner.Dependencies{ProcessSource: EmptyProcessSource,
 		ProjectID: "local", Store: api.NewRunnerSessions(h.Native),
-		Workflow:  config.Workflow{Config: workflowConfig, Prompt: "Complete the issue"},
-		Workspace: backend, AgentBackend: provider,
+		Workflow:            config.Workflow{Config: workflowConfig, Prompt: "Complete the issue"},
+		Workspace:           backend,
+		AgentBackend:        provider,
+		FinalizationContext: TestDeadlineFinalizationContext(t),
 		ReapWorkspaceProcesses: func(context.Context, string, time.Duration) (int, error) {
 			if failure == "cleanup" {
 				return 0, errors.Join(errors.New("owned child cleanup deadline"), context.DeadlineExceeded)
@@ -459,7 +468,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	}
 	orchCfg := orchestrator.Config{
 		Project: scheduler.ProjectCandidate{ID: "local"}, Policy: h.Descriptor, Plan: plan,
-		PollInterval: time.Hour, MaxConcurrentAgents: 1,
+		PollInterval: time.Hour, FailureRetryBaseDelay: time.Hour, ContinuationRetryDelay: time.Hour, MaxConcurrentAgents: 1,
 		ActiveStates: []string{"Todo", "In Progress"}, ObservedStates: []string{"Human Review"}, TerminalStates: []string{"Done"},
 	}
 	observed := make(chan nativePlanRunObservation, 8)
@@ -474,9 +483,11 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 	if failure == "" {
 		logs = t.Output()
 	}
-	dependencies := orchestrator.Dependencies{Connector: h.Connector, Scheduling: h.Scheduler, Runner: runBackend, Logger: slog.New(slog.NewTextHandler(logs, nil))}
+	var clockNow atomic.Int64
+	clockNow.Store(h.Clock().UTC().UnixNano())
+	dependencies := orchestrator.Dependencies{Connector: h.Connector, Scheduling: h.Scheduler, Runner: runBackend, Now: func() time.Time { return time.Unix(0, clockNow.Load()).UTC() }, Logger: slog.New(slog.NewTextHandler(logs, nil))}
 	released := make(chan error, 1)
-	releaseScheduler := &nativePlanReleaseScheduler{Scheduler: h.Scheduler}
+	releaseScheduler := newNativePlanReleaseScheduler(h.Scheduler, nil)
 	if failure == "workspace" {
 		releaseScheduler.released = released
 	}
@@ -652,9 +663,31 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 			}
 		case <-testenv.WaitContext(t, t.Context()).Done():
 			state, _ := orch.State(t.Context())
-			t.Fatalf("native handoff did not finish: running=%v retry=%v", len(state.Running), state.Retry)
+			receipts, _ := h.Admin.ItemPhaseReceipts(t.Context(), tracker.NativeWorkItemID(issue.ID))
+			recovery, _ := h.Admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
+			lastPhase := "none"
+			if len(receipts) > 0 {
+				lastPhase = receipts[len(receipts)-1].Phase
+			}
+			lastAttempt := "none"
+			if len(recovery.Attempts) > 0 {
+				a := recovery.Attempts[len(recovery.Attempts)-1]
+				lastAttempt = fmt.Sprintf("id=%s status=%s failure=%+v", a.AttemptID, a.Status, a.TerminalFailure)
+			}
+			t.Fatalf("native handoff did not finish: running=%v retry=%v blocked=%v lane=%s last_phase=%s last_attempt=(%s) events=%+v", len(state.Running), state.Retry, state.Blocked, recovery.Issue.State, lastPhase, lastAttempt, state.RecentEvents)
 		}
 	}
+	testenv.WaitUntil(t, t.Context(), func() error {
+		state, err := orch.State(t.Context())
+		if err != nil {
+			return err
+		}
+		if len(state.Running) != 0 {
+			return fmt.Errorf("orchestrator still has %d running workers", len(state.Running))
+		}
+		return nil
+	})
+	releaseScheduler.NotifyAndWaitFetch(t, orch, &clockNow, orchCfg.PollInterval)
 	changes := h.Changes(t, issue.ID)
 	if failure == "workspace" {
 		current, err := h.Admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
@@ -680,7 +713,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 		if a.Status != "failed" || a.TerminalFailure == nil || !strings.Contains(a.TerminalFailure.Error, "owned child cleanup deadline") || a.TerminalFailure.Attribution != "instance" {
 			t.Fatalf("cleanup failure diagnostic incorrect: %+v", a)
 		}
-		if _, err := os.Stat(filepath.Join(provider.workspace, "CHANGE.md")); err != nil {
+		if _, err := os.Stat(filepath.Join(provider.workspacePath(), "CHANGE.md")); err != nil {
 			t.Fatalf("cleanup failure did not preserve finished workspace: %v", err)
 		}
 		return
@@ -708,7 +741,7 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 				t.Fatalf("clean restart did not advance the existing Change cleanly: verified=%d changes=%v", provider.resumeVerified.Load(), changes)
 			}
 		}
-		NativeChangeGit(t, provider.workspace, "merge-base", "--is-ancestor", preserved.HeadSHA, "HEAD")
+		NativeChangeGit(t, provider.workspacePath(), "merge-base", "--is-ancestor", preserved.HeadSHA, "HEAD")
 		return
 	}
 	if failure == "recovery" {
@@ -754,10 +787,10 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 			t.Fatalf("failed native run created a Change or repeated coding: changes=%v work_turns=%d verdict_turns=%d", changes, provider.calls.Load(), provider.verdictCalls.Load())
 		}
 		if failure != "refused" {
-			if _, err := os.Stat(filepath.Join(provider.workspace, "CHANGE.md")); err != nil {
+			if _, err := os.Stat(filepath.Join(provider.workspacePath(), "CHANGE.md")); err != nil {
 				t.Fatalf("failed native source not preserved: %v", err)
 			}
-			staged, err := exec.CommandContext(t.Context(), "git", "-C", provider.workspace, "diff", "--cached", "--name-only").Output()
+			staged, err := exec.CommandContext(t.Context(), "git", "-C", provider.workspacePath(), "diff", "--cached", "--name-only").Output()
 			if err != nil || strings.TrimSpace(string(staged)) != "CHANGE.md" {
 				t.Fatalf("failed native staged source = %q, error=%v", staged, err)
 			}
@@ -873,10 +906,10 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 				wantWorktrees--
 			}
 			if legacyCheckpoint == "unpushed" {
-				if provider.workspace != legacyWorkspacePath {
+				if provider.workspacePath() != legacyWorkspacePath {
 					t.Fatal("recoverable legacy workspace was replaced")
 				}
-				if _, err := os.Stat(filepath.Join(provider.workspace, "legacy-source.txt")); !errors.Is(err, os.ErrNotExist) {
+				if _, err := os.Stat(filepath.Join(provider.workspacePath(), "legacy-source.txt")); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("fresh phase checkout retained unpushed released source: err=%v", err)
 				}
 			}
@@ -887,8 +920,8 @@ func testNativePlannerHandoff(t *testing.T, planReview string, answerHistory, lo
 				t.Fatalf("fresh claim did not record an independently approved new plan: %+v, %v", accepted.Steps, err)
 			}
 		}
-		if plan.Enabled && (provider.planWorkspace == provider.workspace) != (wantWorktrees == 1 || legacy) {
-			t.Fatalf("wrong worktree reuse: plan=%q code=%q", provider.planWorkspace, provider.workspace)
+		if plan.Enabled && (provider.planWorkspacePath() == provider.workspacePath()) != (wantWorktrees == 1 || legacy) {
+			t.Fatalf("wrong worktree reuse: plan=%q code=%q", provider.planWorkspacePath(), provider.workspacePath())
 		}
 		worktrees, err := os.ReadFile(hookLog)
 		if err != nil || len(strings.Fields(string(worktrees))) != wantWorktrees {
@@ -909,9 +942,22 @@ type nativePlanningAgent struct {
 	verdictCalls         atomic.Int64
 	plans                atomic.Int64
 	implementations      atomic.Int64
+	mu                   sync.Mutex
 	workspace            string
 	planWorkspace        string
 	resumeVerified       atomic.Int64
+}
+
+func (a *nativePlanningAgent) workspacePath() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.workspace
+}
+
+func (a *nativePlanningAgent) planWorkspacePath() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.planWorkspace
 }
 
 func (a *nativePlanningAgent) VerifyResume(_ context.Context, _ runner.AgentProcessRequest, resume runner.AgentResume) error {
@@ -932,7 +978,7 @@ func (a *nativePlanningAgent) RunTurn(ctx context.Context, req runner.AgentTurnR
 	}
 
 	if strings.HasPrefix(req.Prompt, "Judge the completed Detent round") {
-		if !req.TextOnly || !req.ReadOnly || req.Resume != (runner.AgentResume{}) || req.Workspace == a.workspace {
+		if !req.TextOnly || !req.ReadOnly || req.Resume != (runner.AgentResume{}) || req.Workspace == a.workspacePath() {
 			return runner.AgentTurnResult{}, errors.New("round verdict was not isolated from the work turn")
 		}
 		a.verdictCalls.Add(1)
@@ -940,7 +986,9 @@ func (a *nativePlanningAgent) RunTurn(ctx context.Context, req runner.AgentTurnR
 	}
 
 	a.calls.Add(1)
+	a.mu.Lock()
 	a.workspace = req.Workspace
+	a.mu.Unlock()
 	if a.failure == "cleanup" || a.failure == "exited" {
 		if err := update(runner.AgentUpdate{Type: runner.AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 2081001, GroupID: 2081001, StartedAt: time.Now()}}); err != nil {
 			return runner.AgentTurnResult{}, err
@@ -962,11 +1010,13 @@ func (a *nativePlanningAgent) RunTurn(ctx context.Context, req runner.AgentTurnR
 	}
 	if plan {
 		a.plans.Add(1)
+		a.mu.Lock()
 		a.planWorkspace = req.Workspace
+		a.mu.Unlock()
 		return runner.AgentTurnResult{}, update(runner.AgentUpdate{Type: runner.AgentUpdateMessageDelta, Delta: "Implement README changes and verify them."})
 	}
 	if review {
-		if !req.ReadOnly || req.Resume != (runner.AgentResume{}) || req.Workspace != a.planWorkspace {
+		if !req.ReadOnly || req.Resume != (runner.AgentResume{}) || req.Workspace != a.planWorkspacePath() {
 			return runner.AgentTurnResult{}, errors.New("plan review did not inspect the retained worktree independently")
 		}
 		if a.humanReview {
@@ -1006,6 +1056,92 @@ type nativePlanRunObservation struct {
 type nativePlanReleaseScheduler struct {
 	*Scheduler
 	released chan<- error
+	wake     chan struct{}
+
+	mu          sync.Mutex
+	fetchResult chan error
+}
+
+func newNativePlanReleaseScheduler(scheduler *Scheduler, released chan<- error) *nativePlanReleaseScheduler {
+	return &nativePlanReleaseScheduler{
+		Scheduler: scheduler,
+		released:  released,
+		wake:      make(chan struct{}),
+	}
+}
+
+func (s *nativePlanReleaseScheduler) FetchCandidateIssues(ctx context.Context, request orchestrator.SchedulingRequest) ([]connector.Issue, error) {
+	issues, err := s.Scheduler.FetchCandidateIssues(ctx, request)
+	s.mu.Lock()
+	ch := s.fetchResult
+	s.fetchResult = nil
+	s.mu.Unlock()
+	if ch != nil {
+		ch <- err
+	}
+	return issues, err
+}
+
+func (s *nativePlanReleaseScheduler) WaitCandidateChanges(ctx context.Context, _ string, changes chan<- struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.wake:
+			select {
+			case changes <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (s *nativePlanReleaseScheduler) NotifyAndWaitFetch(t *testing.T, orch *orchestrator.Orchestrator, clockNow *atomic.Int64, pollInterval time.Duration) {
+	t.Helper()
+	resultCh := make(chan error, 1)
+	s.mu.Lock()
+	s.fetchResult = resultCh
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if s.fetchResult == resultCh {
+			s.fetchResult = nil
+		}
+		s.mu.Unlock()
+	}()
+
+	nextAt := time.Unix(0, clockNow.Add(int64(time.Second))).UTC()
+	wantNextRefresh := nextAt.Add(pollInterval)
+	waitCtx := testenv.WaitContext(t, t.Context())
+	select {
+	case s.wake <- struct{}{}:
+	case <-waitCtx.Done():
+		t.Fatal("candidate change waiter did not accept notification")
+	}
+	select {
+	case err := <-resultCh:
+		if err != nil {
+			t.Fatalf("FetchCandidateIssues after candidate notification: %v", err)
+		}
+	case <-waitCtx.Done():
+		t.Fatal("candidate fetch did not run after notification")
+	}
+	var state orchestrator.State
+	testenv.WaitUntil(t, t.Context(), func() error {
+		var err error
+		state, err = orch.State(t.Context())
+		if err != nil {
+			return err
+		}
+		if state.NextRefreshAt.Before(wantNextRefresh) {
+			return fmt.Errorf("waiting for post-fetch tick to publish: next_refresh_at=%s want>=%s", state.NextRefreshAt, wantNextRefresh)
+		}
+		return nil
+	})
+	if len(state.Running) != 0 {
+		t.Fatalf("candidate notification unexpectedly redispatched work: running=%+v", state.Running)
+	}
 }
 
 func (s *nativePlanReleaseScheduler) ReleaseClaim(ctx context.Context, id, reason string) error {

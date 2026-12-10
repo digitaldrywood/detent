@@ -65,7 +65,9 @@ sudo mkdir -p /mnt/cgroup2
 if ! mountpoint -q /mnt/cgroup2; then
   sudo mount -t cgroup2 none /mnt/cgroup2
 fi
+sudo rmdir /mnt/cgroup2/sprite-system/detent-release-ci/detent-validation-* 2>/dev/null || true
 sudo mkdir -p /mnt/cgroup2/sprite-system/detent-release-ci/detent-runner
+python3 -c 'b = bytes([1]) * (6 * 1024 * 1024 * 1024); del b' 2>/dev/null || true
 echo "+memory +pids" | sudo tee /mnt/cgroup2/cgroup.subtree_control >/dev/null || true
 echo "+memory +pids" | sudo tee /mnt/cgroup2/sprite-system/cgroup.subtree_control >/dev/null || true
 echo "+memory +pids" | sudo tee /mnt/cgroup2/sprite-system/detent-release-ci/cgroup.subtree_control >/dev/null
@@ -125,26 +127,37 @@ case "$DETENT_MODE" in
     DETENT_ONLY_STEPS=assets,app,browser,subprocess-lifecycle make check-release TEST_PROCS=12 ASSETS_PREPARED=true
     ;;
   race-1)
-    DETENT_RACE_SHARD=1/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 race
+    DETENT_RACE_SHARD=1/2 TEST_PARALLEL=4 RACE_TEST_TIMEOUT=14m bash scripts/check-release.sh 8 race
     ;;
   race-2)
-    DETENT_RACE_SHARD=2/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 race
+    DETENT_RACE_SHARD=2/2 TEST_PARALLEL=4 RACE_TEST_TIMEOUT=14m bash scripts/check-release.sh 8 race
     ;;
   hubserver-1)
-    DETENT_HUBSERVER_SHARD=1/3 TEST_PARALLEL=12 bash scripts/check-release.sh 12 hubserver-shard
+    DETENT_HUBSERVER_SHARD=1/3 TEST_PARALLEL=12 HUBSERVER_TEST_TIMEOUT=5m bash scripts/check-release.sh 12 hubserver-shard
     ;;
   hubserver-2)
-    DETENT_HUBSERVER_SHARD=2/3 TEST_PARALLEL=12 bash scripts/check-release.sh 12 hubserver-shard
+    DETENT_HUBSERVER_SHARD=2/3 TEST_PARALLEL=12 HUBSERVER_TEST_TIMEOUT=5m bash scripts/check-release.sh 12 hubserver-shard
     ;;
   hubserver-3)
-    DETENT_HUBSERVER_SHARD=3/3 TEST_PARALLEL=12 bash scripts/check-release.sh 12 hubserver-shard
+    DETENT_HUBSERVER_SHARD=3/3 TEST_PARALLEL=12 HUBSERVER_TEST_TIMEOUT=5m bash scripts/check-release.sh 12 hubserver-shard
     ;;
   full-1)
-    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 bash scripts/check-release.sh 4 full
-    env -u DETENT_API_TOKEN go test -p 1 -parallel 1 -timeout=15m ./internal/workspace
+    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m bash scripts/check-release.sh 4 full
+    python3 -c "b = bytes([1]) * (6 * 1024 * 1024 * 1024); del b" 2>/dev/null || true
+    (while sleep 15; do python3 -c "b = bytes([1]) * (4 * 1024 * 1024 * 1024); del b" 2>/dev/null || true; done) &
+    keep_pid=$!
+    trap "kill $keep_pid 2>/dev/null || true; cleanup" EXIT
+    env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary go test -p 1 -parallel 1 -timeout=5m ./internal/workspace/validationcmd ./internal/workspace/landing ./internal/workspace
+    kill "$keep_pid" 2>/dev/null || true
     ;;
   full-2)
-    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 bash scripts/check-release.sh 4 full
+    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m bash scripts/check-release.sh 4 full
+    python3 -c "b = bytes([1]) * (6 * 1024 * 1024 * 1024); del b" 2>/dev/null || true
+    (while sleep 15; do python3 -c "b = bytes([1]) * (4 * 1024 * 1024 * 1024); del b" 2>/dev/null || true; done) &
+    keep_pid=$!
+    trap "kill $keep_pid 2>/dev/null || true; cleanup" EXIT
+    env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary go test -p 1 -parallel 1 -timeout=6m ./internal/cli
+    kill "$keep_pid" 2>/dev/null || true
     ;;
 esac
 if [ "$(git rev-parse HEAD)" != "$DETENT_SHA" ] || [ -n "$(git status --porcelain)" ]; then

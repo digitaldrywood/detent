@@ -114,13 +114,23 @@ ORDER BY i.project_id,i.native_id LIMIT $11`, append(args, candidateIDs)...)
 		return out, nil
 	}
 	eventLimit := min(query.Limit*100, 100000)
+	typeFilter := `e.type IN ('workflow.transitioned','scheduler.decision')`
+	if query.TransitionsOnly {
+		typeFilter = `e.type='workflow.transitioned'`
+	}
+	eventArgs := []any{tx.Organization, itemProjects, ids, query.To.UTC(), eventLimit + 1}
+	stateFilter := ``
+	if query.ToState != "" {
+		stateFilter = ` AND e.to_state=$6`
+		eventArgs = append(eventArgs, query.ToState)
+	}
 	rows, err = tx.DB.Query(ctx, `SELECT e.work_item_id,e.id,e.version_id,e.recorded_at,e.type,e.from_state,e.to_state,coalesce(f.rework_class,''),coalesce(f.rework_kind,'')
 FROM unnest($2::text[],$3::text[]) AS item(project_id,work_item_id)
 CROSS JOIN LATERAL (SELECT e.organization_id,e.project_id,e.work_item_id,e.sequence,e.id,e.version_id,e.recorded_at,e.type,e.from_state,e.to_state FROM collaboration_events e
- WHERE e.organization_id=$1 AND e.project_id=item.project_id AND e.work_item_id=item.work_item_id AND e.recorded_at<$4 AND e.type IN ('workflow.transitioned','scheduler.decision')
+ WHERE e.organization_id=$1 AND e.project_id=item.project_id AND e.work_item_id=item.work_item_id AND e.recorded_at<$4 AND `+typeFilter+stateFilter+`
  ORDER BY e.sequence LIMIT $5) e
 LEFT JOIN LATERAL (SELECT f.rework_class,f.rework_kind FROM report_event_facts f WHERE f.organization_id=e.organization_id AND f.event_id=e.id AND (f.rework_class<>'' OR f.rework_kind<>'') LIMIT 1) f ON true
-ORDER BY e.project_id,e.work_item_id,e.sequence LIMIT $5`, tx.Organization, itemProjects, ids, query.To.UTC(), eventLimit+1)
+ORDER BY e.project_id,e.work_item_id,e.sequence LIMIT $5`, eventArgs...)
 	if err != nil {
 		return nil, pgcore.MapError(ctx, err)
 	}

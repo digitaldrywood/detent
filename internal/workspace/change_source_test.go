@@ -402,6 +402,17 @@ func TestLocalGitChangeSourceRefusesUnverifiedRecovery(t *testing.T) {
 		emptyCommit bool
 	}{
 		{name: "host setup", path: ".detent/environment.md"},
+		{name: "runtime tmp", path: ".detent/tmp/scratch.txt"},
+		{name: "runtime worker tmp", path: ".detent/worker-tmp/attempt/scratch.txt"},
+		{name: "runtime notes", path: ".detent/notes.md"},
+		{name: "runtime lessons", path: ".detent/lessons.md"},
+		{name: "runtime quarantine", path: ".detent/quarantine/old/file.txt"},
+		{name: "runtime hook logs", path: ".detent/hook-logs/run.log"},
+		{name: "runtime validation", path: ".detent/validation/1/test.png"},
+		{name: "skill env", path: ".detent/skills/.env"},
+		{name: "skill pem", path: ".detent/skills/secret.pem"},
+		{name: "skill tmp", path: ".detent/skills/tmp/scratch.md"},
+		{name: "skill credential", path: ".detent/skills/refresh-openapi-consumers.md", content: "API_TOKEN=ghp_" + strings.Repeat("Z", 36), credential: true},
 		{name: "env", path: ".env"},
 		{name: "local env", path: ".env.local"},
 		{name: "production env", path: "config/.env.production"},
@@ -563,5 +574,79 @@ func TestLocalGitReleaseDeliveryImportsRetainedHeadBeforeReview(t *testing.T) {
 	}
 	if got := strings.TrimSpace(runGit(t, remote, "rev-parse", "refs/heads/release/v1.2")); got != base {
 		t.Fatalf("release branch moved to %s", got)
+	}
+}
+
+func TestCaptureChangeSourceTrackedSkillUpdateAndRestore(t *testing.T) {
+	t.Parallel()
+	source := initSourceRepo(t)
+	remote := initBareRemote(t)
+	repository := "https://github.com/example/source"
+	runGit(t, source, "remote", "add", "origin", repository)
+	runGit(t, source, "config", "url."+remote+".insteadOf", repository)
+	const skillPath = ".detent/skills/refresh-openapi-consumers.md"
+	const before = "# Refresh OpenAPI consumers\n\n- Expo consumer\n- Go/web/iOS consumers\n"
+	const after = "# Refresh OpenAPI consumers\n\n- Go/web/iOS consumers\n"
+	checkpointWrite(t, source, skillPath, before)
+	runGit(t, source, "add", skillPath)
+	runGit(t, source, "commit", "-m", "track normative skill documentation")
+	runGit(t, source, "push", "-u", "origin", "main")
+	base := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+
+	checkpointWrite(t, source, skillPath, after)
+	runGit(t, source, "add", skillPath)
+	runGit(t, source, "commit", "-m", "update tracked skill documentation")
+	head := strings.TrimSpace(runGit(t, source, "rev-parse", "HEAD"))
+
+	capture, err := CaptureChangeSource(t.Context(), source, base, head)
+	if err != nil {
+		t.Fatalf("CaptureChangeSource() error = %v", err)
+	}
+	if err := capture.Source.Validate(base, head, capture.Bundle); err != nil {
+		t.Fatalf("Source.Validate() error = %v", err)
+	}
+	if err := VerifyChangeSource(t.Context(), capture.Source, capture.Bundle); err != nil {
+		t.Fatalf("VerifyChangeSource() error = %v", err)
+	}
+	if !strings.Contains(capture.Patch, "a/"+skillPath) || !strings.Contains(capture.Patch, "-- Expo consumer\n") || !strings.Contains(capture.Patch, " - Go/web/iOS consumers\n") {
+		t.Fatalf("CaptureChangeSource() patch missing expected skill diff:\n%s", capture.Patch)
+	}
+
+	receiver := filepath.Join(t.TempDir(), "receiver")
+	runGit(t, source, "clone", "--no-local", "--branch", "main", remote, receiver)
+	runGit(t, receiver, "remote", "set-url", "origin", repository)
+	runGit(t, receiver, "config", "url."+remote+".insteadOf", repository+".git")
+	runGit(t, receiver, "config", "--add", "url."+remote+".insteadOf", repository)
+	if _, err := runGitAt(t.Context(), receiver, "cat-file", "-e", head+"^{commit}"); err == nil {
+		t.Fatal("receiver already has captured head")
+	}
+	backend, err := NewLocalGit(LocalGitOptions{Root: filepath.Join(t.TempDir(), "workspaces"), SourceRoot: receiver, AutoBranch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := Issue{
+		Identifier: "native#508",
+		Source: &ChangeSource{
+			Version: tracker.ChangeVersion{
+				ChangeVersionInput: tracker.ChangeVersionInput{
+					BaseSHA:    base,
+					HeadSHA:    head,
+					Repository: repository,
+					Source:     &capture.Source,
+				},
+			},
+			Bundle:      capture.Bundle,
+			Transferred: true,
+		},
+	}
+	info, err := backend.Create(t.Context(), issue)
+	if err != nil {
+		t.Fatalf("backend.Create() restore error = %v", err)
+	}
+	if got := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD")); got != head {
+		t.Fatalf("restored head = %s, want %s", got, head)
+	}
+	if got := readFile(t, filepath.Join(info.Path, skillPath)); got != after {
+		t.Fatalf("restored skill content = %q, want %q", got, after)
 	}
 }

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   deduplicateProviderCapacities,
@@ -161,5 +161,38 @@ describe("windowElapsedPercent and ProviderCapacityCell pace/reset display", () 
     const weeklyRow = container.querySelector('[data-usage-window="weekly"]')!;
     expect(weeklyRow.querySelector('[data-pace-marker="43"]')).toBeTruthy();
     expect(weeklyRow.querySelector("[data-reset-countdown]")?.textContent).toBe("4d");
+  });
+
+  it("pins and dismisses provider details on click/tap for touch devices", async () => {
+    const capacity = makeCapacity(42, {
+      account_label: "operator@example.com",
+      usage_windows: [
+        {
+          kind: "weekly",
+          percent_used: 42,
+          observed_at: "2026-12-04T20:59:30Z",
+          reset_at: new Date(now + 4 * 24 * 60 * 60 * 1000).toISOString(),
+        },
+      ],
+    });
+    render(
+      <ProviderCapacityCell runnerName="Example host" capacity={capacity} aliases={["claude-alt"]} now={now} />,
+    );
+    const trigger = screen.getByRole("button", {
+      name: "claude · Subscription · operator@example.com · Alias: claude-alt",
+    });
+    expect(screen.queryByText("operator@example.com")).toBeNull();
+
+    fireEvent.click(trigger);
+    expect(await screen.findByText("operator@example.com")).toBeTruthy();
+    expect(screen.getByText(/Alias: claude-alt/)).toBeTruthy();
+    expect(screen.getByText(/Resets in 4d/)).toBeTruthy();
+    expect(document.querySelector('[data-slot="popover-popup"]')).toBeTruthy();
+    expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
+
+    fireEvent.click(trigger);
+    await waitFor(() => {
+      expect(screen.queryByText("operator@example.com")).toBeNull();
+    });
   });
 });

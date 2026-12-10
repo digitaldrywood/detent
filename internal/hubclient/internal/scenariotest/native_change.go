@@ -2801,6 +2801,9 @@ func NewNativeChangeHubConfigured(t *testing.T, review string, states []tracker.
 	t.Cleanup(func() {
 		requests.Lock()
 		defer requests.Unlock()
+		if service == nil {
+			return
+		}
 		if err := service.Close(); err != nil {
 			t.Error(err)
 		}
@@ -2841,8 +2844,31 @@ func NewNativeChangeHubConfigured(t *testing.T, review string, states []tracker.
 			t.Fatal(err)
 		}
 	}
+	var seedDepth int
 	h.Seed = func(seed func(tenantstore.Writer) error) {
 		t.Helper()
+		if seedDepth == 0 {
+			requests.Lock()
+			if err := service.Close(); err != nil {
+				requests.Unlock()
+				t.Fatal(err)
+			}
+			service = nil
+		}
+		seedDepth++
+		defer func() {
+			seedDepth--
+			if seedDepth == 0 {
+				var openErr error
+				if !t.Failed() {
+					service, openErr = hubserver.Open(t.Context(), config)
+				}
+				requests.Unlock()
+				if openErr != nil {
+					t.Fatal(openErr)
+				}
+			}
+		}()
 		hubclientSeedPostgres(t, config, h.Organization, seed)
 	}
 	h.PrepareEvidence = func(row eventstore.Evidence, raw []byte) (eventstore.Evidence, error) {

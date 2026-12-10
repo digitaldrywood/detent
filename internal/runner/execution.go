@@ -605,10 +605,19 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		outcome = "interrupted"
 		runErr = errors.Join(runErr, context.Cause(guarded))
 	}
+	disposition := NativeDispositionFromMessage(result.FinalMessage)
+	blocked := disposition != nil && disposition.Status == "blocked"
+	_, hasCompletion := req.Execution.(CompletionExecution)
+	willValidate := hasCompletion && outcome == "succeeded" && !blocked && !sourceReviewed && !result.sourceReviewed &&
+		!result.planApprovalWait && result.NativeLanding == nil
 	finishCtx, cancel := r.finalizationContext(context.WithoutCancel(guarded), r.afterRunTimeout, context.DeadlineExceeded)
 	defer cancel()
 	if runtime, ok := req.Execution.(RuntimeExecution); ok {
-		observation := tracker.NativeRuntimeObservation{LocalAttemptID: req.WorkAttemptID, Generation: req.Generation, Phase: "completed", HeartbeatAt: r.now(), Identity: result.RuntimeIdentity}
+		phase := "completed"
+		if willValidate {
+			phase = "validation"
+		}
+		observation := tracker.NativeRuntimeObservation{LocalAttemptID: req.WorkAttemptID, Generation: req.Generation, Phase: phase, HeartbeatAt: r.now(), Identity: result.RuntimeIdentity}
 		if result.GitHubRESTUsage != nil {
 			observation.REST = runobserve.RESTEvidence(*result.GitHubRESTUsage, r.now())
 		}
@@ -622,8 +631,6 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			runErr = errors.Join(runErr, err)
 		}
 	}
-	disposition := NativeDispositionFromMessage(result.FinalMessage)
-	blocked := disposition != nil && disposition.Status == "blocked"
 	sourceUnavailable := errors.Is(runErr, ErrNativeRecoveryRequired) && errors.Is(runErr, connector.ErrTrackerUnavailable)
 	if prepared, ok := req.Execution.(CompletionExecution); ok {
 		prepareCtx, prepareCancel := finishCtx, func() {}
@@ -698,6 +705,21 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		if err != nil {
 			runErr = errors.Join(runErr, err)
 			outcome = "interrupted"
+		}
+	}
+	if willValidate {
+		if runtime, ok := req.Execution.(RuntimeExecution); ok {
+			completedCtx, completedCancel := r.finalizationContext(context.WithoutCancel(guarded), r.afterRunTimeout, context.DeadlineExceeded)
+			if err := runtime.ObserveRuntime(completedCtx, tracker.NativeRuntimeObservation{
+				LocalAttemptID: req.WorkAttemptID,
+				Generation:     req.Generation,
+				Phase:          "completed",
+				HeartbeatAt:    r.now(),
+				Identity:       result.RuntimeIdentity,
+			}); err != nil {
+				r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+			}
+			completedCancel()
 		}
 	}
 	_, prepared := req.Execution.(CompletionExecution)

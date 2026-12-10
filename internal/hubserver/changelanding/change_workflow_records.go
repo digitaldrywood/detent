@@ -258,8 +258,10 @@ func (s *Workflow) prepareChangeWorkflowRoute(ctx context.Context, scope hubscop
 	if err != nil {
 		return nil, false, err
 	}
-	if err := s.deps.ValidateConfiguredWorkflowPolicy(project, approval.Policy, true); err != nil {
-		return nil, false, err
+	if scope.Credential.Scope != hubapi.APIScopeWorker {
+		if err := s.deps.ValidateConfiguredWorkflowPolicy(project, approval.Policy, true); err != nil {
+			return nil, false, err
+		}
 	}
 	workflow, err := hubrecords.ProjectPolicyWorkflow(ctx, string(scope.Organization)+"/"+string(scope.Project), approval.Policy)
 	if err != nil {

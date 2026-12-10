@@ -34,6 +34,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversations/contenthttp"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations/contentrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -72,7 +73,7 @@ func (s *Service) artifactPublisherToken(ctx context.Context, scope hubscope.Nat
 	return id, err
 }
 
-func (s *Service) readArtifactReferences(ctx context.Context, scope hubscope.NativeScope, item string) ([]artifact.Reference, error) {
+func (s *Service) readArtifactReferences(ctx context.Context, scope hubscope.NativeScope, item, attemptID string) ([]artifact.Reference, error) {
 	if s.config.TenantRepository == nil {
 		return nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
@@ -86,6 +87,10 @@ func (s *Service) readArtifactReferences(ctx context.Context, scope hubscope.Nat
 	var refs []artifact.Reference
 	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
 		var err error
+		if attemptID != "" {
+			refs, err = r.ArtifactReferencesByAttempt(ctx, scope.Project, tracker.NativeWorkItemID(item), attemptID, 64)
+			return err
+		}
 		refs, err = r.ArtifactReferences(ctx, scope.Project, tracker.NativeWorkItemID(item), 64)
 		return err
 	})
@@ -98,6 +103,29 @@ func (s *Service) readArtifactReferences(ctx context.Context, scope hubscope.Nat
 		}
 	}
 	return refs, nil
+}
+
+func (s *Service) readArtifactPendingUploads(ctx context.Context, scope hubscope.NativeScope, item, attemptID string) ([]artifact.PendingUpload, error) {
+	if s.config.TenantRepository == nil {
+		return nil, hubapi.NativeWorkItemStorageUnavailable()
+	}
+	row, _, err := s.ReadWorkItemRecord(ctx, scope, item)
+	if err != nil {
+		return nil, err
+	}
+	if !scope.ReporterOwns(tracker.Actor{PrincipalID: hubapi.StringValue(row.ActorPrincipalID)}) {
+		return nil, hubapi.NativeNotFound()
+	}
+	var uploads []artifact.PendingUpload
+	err = s.config.TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		uploads, err = r.ArtifactPendingUploadsByAttempt(ctx, scope.Project, tracker.NativeWorkItemID(item), attemptID, s.config.Clock(), 64)
+		return err
+	})
+	if err != nil {
+		return nil, hubapi.ProjectRecordError(err)
+	}
+	return uploads, nil
 }
 
 func (s *Service) hostedArtifactReader(c echo.Context, principal, sessionHash string) (hubapi.APICredential, error) {
@@ -237,22 +265,23 @@ func (s *Service) getArtifactReference(c echo.Context) error {
 }
 
 func artifactReadGrantRequest(c echo.Context) bool {
-	return conversations.ArtifactReadGrantRequest(c)
+	return contenthttp.ArtifactReadGrantRequest(c)
 }
 
-func (s *Service) artifactHTTP() conversations.ArtifactHTTP {
-	return conversations.NewArtifactHTTP(conversations.ArtifactHTTPDeps{
+func (s *Service) artifactHTTP() contenthttp.ArtifactHTTP {
+	return contenthttp.NewArtifactHTTP(contenthttp.ArtifactHTTPDeps{
 		StorageAvailable: s.config.TenantRepository != nil,
 		Hosted:           s.config.Hosted != nil,
 		Now:              s.config.Clock,
 		APIError:         s.NativeAPIError,
 		InvalidRequest:   s.InvalidAPIRequest,
 		Refused:          s.RefusedAPIError,
-		Bind: func(ctx context.Context, scope hubscope.NativeScope, options hubapi.NativeCommandOptions, req conversations.BindArtifactServiceRequest) (json.RawMessage, error) {
+		Bind: func(ctx context.Context, scope hubscope.NativeScope, options hubapi.NativeCommandOptions, req contenthttp.BindArtifactServiceRequest) (json.RawMessage, error) {
 			return s.executeProjectRecordMutation(ctx, scope, options, req.Mutation, req)
 		},
 		PublisherToken:  s.artifactPublisherToken,
 		References:      s.readArtifactReferences,
+		PendingUploads:  s.readArtifactPendingUploads,
 		HostedReader:    s.hostedArtifactReader,
 		Services:        s.artifactServicesCommand,
 		ReadGrant:       s.artifactReadGrantCommand,
@@ -352,8 +381,8 @@ func (s *Service) updateCloudContentSettings(c echo.Context) error {
 	return s.contentSettingsHTTP().UpdateCloudContentSettings(c)
 }
 
-func (s *Service) attachmentHTTP() conversations.AttachmentHTTP {
-	return conversations.NewAttachmentHTTP(conversations.AttachmentHTTPDeps{
+func (s *Service) attachmentHTTP() contenthttp.AttachmentHTTP {
+	return contenthttp.NewAttachmentHTTP(contenthttp.AttachmentHTTPDeps{
 		StorageAvailable:  s.config.TenantRepository != nil,
 		APIError:          s.NativeAPIError,
 		CheckEvidence:     s.checkAttachmentEvidence,
@@ -371,8 +400,8 @@ func (s *Service) attachmentHTTP() conversations.AttachmentHTTP {
 	})
 }
 
-func (s *Service) attachmentArchiveHTTP() conversations.AttachmentArchiveHTTP {
-	return conversations.NewAttachmentArchiveHTTP(conversations.AttachmentArchiveHTTPDeps{
+func (s *Service) attachmentArchiveHTTP() contenthttp.AttachmentArchiveHTTP {
+	return contenthttp.NewAttachmentArchiveHTTP(contenthttp.AttachmentArchiveHTTPDeps{
 		Now:                   s.config.Clock,
 		APIError:              s.NativeAPIError,
 		InvalidRequest:        s.InvalidAPIRequest,
@@ -388,14 +417,14 @@ func (s *Service) attachmentArchiveHTTP() conversations.AttachmentArchiveHTTP {
 	})
 }
 
-func (s *Service) contentSettingsHTTP() conversations.ContentSettingsHTTP {
-	return conversations.NewContentSettingsHTTP(conversations.ContentSettingsHTTPDeps{
+func (s *Service) contentSettingsHTTP() contenthttp.ContentSettingsHTTP {
+	return contenthttp.NewContentSettingsHTTP(contenthttp.ContentSettingsHTTPDeps{
 		StorageAvailable: s.config.TenantRepository != nil,
 		APIError:         s.NativeAPIError,
 		InvalidRequest:   s.InvalidAPIRequest,
 		ReadProject:      s.ReadProjectMetadata,
 		MutationFeature:  hostedMutationFeature,
-		UpdateProject: func(ctx context.Context, scope hubscope.NativeScope, options hubapi.NativeCommandOptions, req conversations.ContentSettingsRequest) (json.RawMessage, error) {
+		UpdateProject: func(ctx context.Context, scope hubscope.NativeScope, options hubapi.NativeCommandOptions, req contenthttp.ContentSettingsRequest) (json.RawMessage, error) {
 			return s.executeProjectRecordMutation(ctx, scope, options, req.Mutation, req)
 		},
 	})
@@ -429,8 +458,8 @@ func (s *Service) executeThreadTool(ctx context.Context, call operatortool.Call)
 	return threads.NewHTTP(s.threadHTTPDeps()).ExecuteTool(ctx, call, escapeCoordinatorData)
 }
 
-func (s *Service) artifactCatalogHTTP() conversations.ArtifactCatalogHTTP {
-	return conversations.NewArtifactCatalogHTTP(conversations.ArtifactCatalogHTTPDeps{
+func (s *Service) artifactCatalogHTTP() contenthttp.ArtifactCatalogHTTP {
+	return contenthttp.NewArtifactCatalogHTTP(contenthttp.ArtifactCatalogHTTPDeps{
 		StorageAvailable: s.database.postgres != nil,
 		Hosted:           s.config.Hosted != nil,
 		Now:              s.config.Clock,
@@ -904,8 +933,11 @@ func (s *Service) postConversationAction(c echo.Context) error {
 	return s.actionHTTPDeps().Post(c)
 }
 
-func (s *Service) prepareCoordinatorAnswerComment(ctx context.Context, scope hubscope.NativeScope, item corestore.WorkItem, conversationID string, request tracker.Transition, now time.Time) (*coordinatorAnswerComment, error) {
-	comment, err := coordinator.PrepareAnswerComment(ctx, scope, item, conversationID, request, now, s.RunDetailStore())
+func (s *Service) prepareCoordinatorAnswerComment(ctx context.Context, scope hubscope.NativeScope, item corestore.WorkItem, conversationID string, request tracker.Transition, now time.Time, details attachment.DetailStore) (*coordinatorAnswerComment, error) {
+	if details == nil {
+		details = s.RunDetailStore()
+	}
+	comment, err := coordinator.PrepareAnswerComment(ctx, scope, item, conversationID, request, now, details)
 	if err != nil {
 		return nil, err
 	}
@@ -1363,9 +1395,9 @@ func (s *Service) validateCoordinatorMoveAnswer(ctx context.Context, scope hubsc
 var coordinatorCatalogWrite = coordinator.CatalogWrite
 var coordinatorCatalogRequirement = coordinator.CatalogRequirement
 
-type bindArtifactServiceRequest = conversations.BindArtifactServiceRequest
+type bindArtifactServiceRequest = contenthttp.BindArtifactServiceRequest
 
-type cloudContentSettingsRequest = conversations.ContentSettingsRequest
+type cloudContentSettingsRequest = contenthttp.ContentSettingsRequest
 
 type conversationArchiveStore = conversations.ArchiveStore
 

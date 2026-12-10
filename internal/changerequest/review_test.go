@@ -554,6 +554,45 @@ func TestReviewState(t *testing.T) {
 		{name: "acceptance wait needs implementation", edit: func(d *tracker.ChangeDetail) {
 			d.Reviews = append(d.Reviews, tracker.ChangeReview{VersionID: "v1", Decision: "commented", Validator: &gate.ValidatorResult{Verdict: "wait"}})
 		}, want: connector.ChangeReview{Current: true, ChangesRequested: true}},
+		{name: "unsatisfiable acceptance wait records criteria wait without changes requested", edit: func(d *tracker.ChangeDetail) {
+			d.Reviews = append(d.Reviews, tracker.ChangeReview{VersionID: "v1", Decision: "commented", Validator: &gate.ValidatorResult{
+				Verdict:     gate.ValidatorVerdictWait,
+				NotVerified: []string{"Approved mockup images are attached"},
+				CriteriaEvidence: []gate.CriterionEvidence{{
+					Criterion:       "Approved mockup images are attached",
+					Kind:            gate.EvidenceNotVerified,
+					UnverifiedClass: gate.CriterionUnsatisfiable,
+				}},
+			}})
+		}, want: connector.ChangeReview{Current: true, UnsatisfiableCriteria: []string{"Approved mockup images are attached"}}},
+		{name: "unsatisfiable acceptance wait supersedes prior validator rework on same version", edit: func(d *tracker.ChangeDetail) {
+			d.Reviews = append(d.Reviews,
+				tracker.ChangeReview{VersionID: "v1", Decision: "changes_requested", Validator: &gate.ValidatorResult{Verdict: gate.ValidatorVerdictRework}},
+				tracker.ChangeReview{VersionID: "v1", Decision: "commented", Validator: &gate.ValidatorResult{
+					Verdict:     gate.ValidatorVerdictWait,
+					NotVerified: []string{"Approved mockup images are attached"},
+					CriteriaEvidence: []gate.CriterionEvidence{{
+						Criterion:       "Approved mockup images are attached",
+						Kind:            gate.EvidenceNotVerified,
+						UnverifiedClass: gate.CriterionUnsatisfiable,
+					}},
+				}},
+			)
+		}, want: connector.ChangeReview{Current: true, UnsatisfiableCriteria: []string{"Approved mockup images are attached"}}},
+		{name: "unsatisfiable acceptance wait preserves human changes requested", edit: func(d *tracker.ChangeDetail) {
+			d.Reviews = append(d.Reviews,
+				tracker.ChangeReview{VersionID: "v1", Decision: "changes_requested", Actor: tracker.Actor{PrincipalID: "human-1"}},
+				tracker.ChangeReview{VersionID: "v1", Decision: "commented", Validator: &gate.ValidatorResult{
+					Verdict:     gate.ValidatorVerdictWait,
+					NotVerified: []string{"Approved mockup images are attached"},
+					CriteriaEvidence: []gate.CriterionEvidence{{
+						Criterion:       "Approved mockup images are attached",
+						Kind:            gate.EvidenceNotVerified,
+						UnverifiedClass: gate.CriterionUnsatisfiable,
+					}},
+				}},
+			)
+		}, want: connector.ChangeReview{Current: true, ChangesRequested: true, UnsatisfiableCriteria: []string{"Approved mockup images are attached"}}},
 		{name: "acceptance findings need implementation", edit: func(d *tracker.ChangeDetail) {
 			d.Reviews = append(d.Reviews, tracker.ChangeReview{VersionID: "v1", Decision: "changes_requested", Validator: &gate.ValidatorResult{Verdict: "rework"}})
 		}, want: connector.ChangeReview{Current: true, ChangesRequested: true}},
@@ -587,8 +626,12 @@ func TestReviewState(t *testing.T) {
 			if head == "" {
 				head = strings.Repeat("a", 40)
 			}
-			if got := ReviewState(detail, version, head); got != test.want {
+			got := ReviewState(detail, version, head)
+			if !reflect.DeepEqual(got, test.want) {
 				t.Fatalf("review state=%+v want=%+v", got, test.want)
+			}
+			if got.CriteriaWait() && got.AwaitingEvidence() {
+				t.Fatalf("criteria wait must not report AwaitingEvidence: %+v", got)
 			}
 		})
 	}

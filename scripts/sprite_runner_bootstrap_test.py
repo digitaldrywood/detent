@@ -57,12 +57,18 @@ elif name == "dpkg-query":
     if not installed.exists():
         sys.exit(1)
     if args[0] == "-L":
-        print(root / args[-1] / "bin/psql")
-        print("/usr/share/doc/postgresql-client/copyright\n" * 4096)
+        if args[-1].startswith("postgresql-client-"):
+            print(root / args[-1] / "bin/psql")
+            print("/usr/share/doc/postgresql-client/copyright\n" * 4096)
+        elif args[-1].startswith("postgresql-"):
+            major = args[-1].rsplit("-", 1)[1]
+            print(root / "usr/lib/postgresql" / major / "bin/initdb")
+            print(root / "usr/lib/postgresql" / major / "bin/postgres")
+            print("/usr/share/doc/postgresql/copyright\n" * 4096)
     else:
         print("install ok installed " + installed.read_text())
 elif name == "apt-cache":
-    candidates = json.loads(os.environ.get("PSQL_CANDIDATES", '{"postgresql-client-17": "17.10-0ubuntu0.25.10.1"}'))
+    candidates = json.loads(os.environ.get("PSQL_CANDIDATES", '{"postgresql-client-17": "17.10-0ubuntu0.25.10.1", "postgresql-17": "17.10-0ubuntu0.25.10.1"}'))
     candidates["docker.io"] = os.environ.get("DOCKER_CANDIDATE", "29.1.3-0ubuntu3~25.10.1")
     print("  Candidate: " + candidates.get(args[-1], "(none)"))
     print("        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\n" * 4096)
@@ -72,12 +78,12 @@ elif name == "apt-get":
         if package in args:
             shutil.copy(__file__, root / "bin" / binary)
     for arg in args:
-        if arg.startswith(("postgresql-client-", "docker.io=")):
+        if arg.startswith(("postgresql-client-", "postgresql-", "docker.io=")):
             package, version = arg.split("=", 1)
             if package == "docker.io" and version != os.environ.get("DOCKER_CANDIDATE", "29.1.3-0ubuntu3~25.10.1"):
                 sys.exit(100)
             if package.startswith("postgresql-client-"):
-                candidates = json.loads(os.environ.get("PSQL_CANDIDATES", '{"postgresql-client-17": "17.10-0ubuntu0.25.10.1"}'))
+                candidates = json.loads(os.environ.get("PSQL_CANDIDATES", '{"postgresql-client-17": "17.10-0ubuntu0.25.10.1", "postgresql-17": "17.10-0ubuntu0.25.10.1"}'))
                 if candidates.get(package) != version:
                     print(f"E: Version '{version}' for '{package}' was not found", file=sys.stderr)
                     sys.exit(100)
@@ -89,6 +95,22 @@ elif name == "apt-get":
                     binary.parent.mkdir(parents=True, exist_ok=True)
                     binary.write_text('#!/bin/sh\nprintf "psql (PostgreSQL) ' + package.rsplit("-", 1)[1] + '.10\\n"\n')
                     binary.chmod(0o755)
+            elif package.startswith("postgresql-"):
+                candidates = json.loads(os.environ.get("PSQL_CANDIDATES", '{"postgresql-client-17": "17.10-0ubuntu0.25.10.1", "postgresql-17": "17.10-0ubuntu0.25.10.1"}'))
+                if candidates.get(package) != version:
+                    print(f"E: Version '{version}' for '{package}' was not found", file=sys.stderr)
+                    sys.exit(100)
+                major = package.rsplit("-", 1)[1]
+                bin_dir = root / "usr/lib/postgresql" / major / "bin"
+                bin_dir.mkdir(parents=True, exist_ok=True)
+                if not os.environ.get("PG_INITDB_MISSING"):
+                    initdb = bin_dir / "initdb"
+                    initdb.write_text('#!/bin/sh\nprintf "initdb (PostgreSQL) ' + major + '.10\\n"\n')
+                    initdb.chmod(0o755)
+                if not os.environ.get("PG_POSTGRES_MISSING"):
+                    postgres = bin_dir / "postgres"
+                    postgres.write_text('#!/bin/sh\nprintf "postgres (PostgreSQL) ' + major + '.10\\n"\n')
+                    postgres.chmod(0o755)
             (root / (package + ".version")).write_text(version)
 elif name == "detent":
     import hashlib
@@ -1017,26 +1039,29 @@ class SpriteBootstrapTests(unittest.TestCase):
 
     def test_postgresql_repository_candidates_and_partial_installation(self):
         cases = (
-            ("older image", {"postgresql-client-17": "17.10-0ubuntu0.25.10.1"}, "17", None),
-            ("updated revision", {"postgresql-client-17": "17.11-0ubuntu0.25.10.2"}, "17", None),
-            ("resolute", {"postgresql-client-18": "18.6-0ubuntu0.26.04.1"}, "18", None),
-            ("prefer newer client", {"postgresql-client-17": "17.10", "postgresql-client-18": "18.6"}, "18", None),
+            ("older image", {"postgresql-client-17": "17.10-0ubuntu0.25.10.1", "postgresql-17": "17.10-0ubuntu0.25.10.1"}, "17", None),
+            ("updated revision", {"postgresql-client-17": "17.11-0ubuntu0.25.10.2", "postgresql-17": "17.11-0ubuntu0.25.10.2"}, "17", None),
+            ("resolute", {"postgresql-client-18": "18.6-0ubuntu0.26.04.1", "postgresql-18": "18.6-0ubuntu0.26.04.1"}, "18", None),
+            ("prefer newer client", {"postgresql-client-17": "17.10", "postgresql-17": "17.10", "postgresql-client-18": "18.6", "postgresql-18": "18.6"}, "18", None),
             ("no compatible package", {}, None, "configured APT repositories"),
-            ("install fails", {"postgresql-client-18": "18.6"}, None, "PSQL_INSTALL_FAIL"),
-            ("package lacks executable", {"postgresql-client-18": "18.6"}, None, "PSQL_BINARY_MISSING"),
+            ("missing server package", {"postgresql-client-18": "18.6"}, None, "configured APT repositories"),
+            ("install fails", {"postgresql-client-18": "18.6", "postgresql-18": "18.6"}, None, "PSQL_INSTALL_FAIL"),
+            ("package lacks executable", {"postgresql-client-18": "18.6", "postgresql-18": "18.6"}, None, "PSQL_BINARY_MISSING"),
+            ("server lacks initdb", {"postgresql-client-18": "18.6", "postgresql-18": "18.6"}, None, "PG_INITDB_MISSING"),
         )
         link = self.home / ".local/bin/psql"
         for name, candidates, major, failure in cases:
             with self.subTest(name=name):
-                for package in ("postgresql-client-17", "postgresql-client-18"):
+                for package in ("postgresql-client-17", "postgresql-client-18", "postgresql-17", "postgresql-18"):
                     (self.root / (package + ".version")).unlink(missing_ok=True)
                     shutil.rmtree(self.root / package, ignore_errors=True)
+                shutil.rmtree(self.root / "usr", ignore_errors=True)
                 link.unlink(missing_ok=True)
                 link.symlink_to(self.root / "absent/psql")
                 self.env["PSQL_CANDIDATES"] = json.dumps(candidates)
-                for flag in ("PSQL_INSTALL_FAIL", "PSQL_BINARY_MISSING"):
+                for flag in ("PSQL_INSTALL_FAIL", "PSQL_BINARY_MISSING", "PG_INITDB_MISSING", "PG_POSTGRES_MISSING"):
                     self.env.pop(flag, None)
-                if failure and failure.startswith("PSQL_"):
+                if failure and failure.startswith(("PSQL_", "PG_")):
                     self.env[failure] = "1"
                 before = len(self.registrations())
                 result = self.run_bootstrap()
@@ -1049,6 +1074,9 @@ class SpriteBootstrapTests(unittest.TestCase):
                         self.assertIn("Last completed step: GitHub CLI, ripgrep and fd installed.", result.stderr)
                     if failure == "configured APT repositories":
                         self.assertTrue(link.is_symlink())
+                    elif failure == "PG_INITDB_MISSING":
+                        self.assertTrue(link.is_symlink())
+                        self.assertIn("did not install an executable initdb", result.stderr)
                     else:
                         self.assertFalse(link.is_symlink())
                     self.assertEqual(len(self.registrations()), before)
@@ -1057,18 +1085,84 @@ class SpriteBootstrapTests(unittest.TestCase):
                     continue
                 self.assertEqual(result.returncode, 0, result.stderr)
                 package = "postgresql-client-" + major
+                server_package = "postgresql-" + major
                 binary = self.root / package / "bin/psql"
-                self.assertEqual(link.resolve(), binary)
+                initdb = self.root / "usr/lib/postgresql" / major / "bin/initdb"
+                postgres = self.root / "usr/lib/postgresql" / major / "bin/postgres"
+                self.assertEqual(link.resolve(), binary.resolve())
                 self.assertEqual((self.root / (package + ".version")).read_text(), candidates[package])
+                self.assertEqual((self.root / (server_package + ".version")).read_text(), candidates[server_package])
+                self.assertTrue(initdb.is_file())
+                self.assertTrue(postgres.is_file())
+                launcher = (self.home / ".local/lib/detent-sprite-runner/start").read_text()
+                self.assertIn(f"export PATH=/usr/lib/postgresql/{major}/bin:", launcher)
                 before = len(self.calls())
                 rerun = self.run_bootstrap(enrollment="")
                 self.assertEqual(rerun.returncode, 0, rerun.stderr)
                 self.assertFalse(any(command == "apt-get" and args[:1] == ["install"] for command, args in self.calls()[before:]))
                 binary.unlink()
+                initdb.unlink()
                 repair = self.run_bootstrap(enrollment="")
                 self.assertEqual(repair.returncode, 0, repair.stderr)
                 self.assertTrue(link.is_file())
-                self.assertEqual(link.resolve(), binary)
+                self.assertEqual(link.resolve(), binary.resolve())
+                self.assertTrue(initdb.is_file())
+
+    def test_launcher_drops_dac_capabilities_with_setpriv_and_falls_back(self):
+        result = self.run_bootstrap()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        launcher = self.home / ".local/lib/detent-sprite-runner/start"
+        launcher_text = launcher.read_text()
+        self.assertIn("export PATH=/usr/lib/postgresql/17/bin:", launcher_text)
+        self.assertIn("--inh-caps=-dac_override,-dac_read_search --ambient-caps=-dac_override,-dac_read_search --bounding-set=-dac_override,-dac_read_search --", launcher_text)
+
+        setpriv = self.fake_bin / "setpriv"
+        setpriv.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "if [[ -n ${SETPRIV_FAIL:-} ]]; then exit 1; fi\n"
+            + shlex.quote(sys.executable) + " -S -c " + shlex.quote(PYTHON_LOG) + ' "$0" "$@"\n'
+            "while [[ $# -gt 0 ]]; do\n"
+            "    if [[ $1 == -- ]]; then shift; break; fi\n"
+            "    shift\n"
+            "done\n"
+            'exec "$@"\n'
+        )
+        setpriv.chmod(0o755)
+        try:
+            before = len(self.calls())
+            wrapped = subprocess.run(["bash", str(launcher)], env=self.env, text=True, capture_output=True, timeout=20)
+            self.assertEqual(wrapped.returncode, 0, wrapped.stderr)
+            calls = self.calls()[before:]
+            expected_caps = [
+                "--inh-caps=-dac_override,-dac_read_search",
+                "--ambient-caps=-dac_override,-dac_read_search",
+                "--bounding-set=-dac_override,-dac_read_search",
+                "--",
+            ]
+            self.assertIn(["setpriv", expected_caps + ["true"]], calls)
+            self.assertIn([
+                "setpriv",
+                expected_caps + [
+                    str(self.home / ".local/bin/detent"),
+                    "--config",
+                    str(self.home / ".config/detent-runner/global.yaml"),
+                    "--headless",
+                ],
+            ], calls)
+            self.assertIn(["detent", ["--config", str(self.home / ".config/detent-runner/global.yaml"), "--headless"]], calls)
+
+            self.env["SETPRIV_FAIL"] = "1"
+            before = len(self.calls())
+            fallback = subprocess.run(["bash", str(launcher)], env=self.env, text=True, capture_output=True, timeout=20)
+            del self.env["SETPRIV_FAIL"]
+            self.assertEqual(fallback.returncode, 0, fallback.stderr)
+            fallback_calls = self.calls()[before:]
+            self.assertFalse(any(cmd == "setpriv" for cmd, _ in fallback_calls))
+            self.assertIn(["detent", ["--config", str(self.home / ".config/detent-runner/global.yaml"), "--headless"]], fallback_calls)
+        finally:
+            setpriv.unlink(missing_ok=True)
+            self.env.pop("SETPRIV_FAIL", None)
 
     def setup_manifest(self):
         return json.loads((self.home / ".local/lib/detent-sprite-runner/setup-manifest.json").read_text())
@@ -1078,11 +1172,12 @@ class SpriteBootstrapTests(unittest.TestCase):
         bundled = self.home / ".local/bin"
         bundled.mkdir(parents=True)
         (bundled / "codex").symlink_to(self.fake_bin / "codex")
-        for state in ("calls.jsonl", "tokens.txt", "chromium-ready", "postgresql-client-17.version", "docker.io.version"):
+        for state in ("calls.jsonl", "tokens.txt", "chromium-ready", "postgresql-client-17.version", "postgresql-17.version", "docker.io.version"):
             (self.root / state).unlink(missing_ok=True)
         for service in self.root.glob("service-*.json"):
             service.unlink()
         shutil.rmtree(self.root / "postgresql-client-17", ignore_errors=True)
+        shutil.rmtree(self.root / "usr", ignore_errors=True)
 
     def test_setup_revision_is_recorded_credential_free_before_enrollment(self):
         result = self.run_bootstrap()

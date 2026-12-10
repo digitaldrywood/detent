@@ -508,6 +508,7 @@ func (r *WorkerRouter) turnEventsPostgresAttempt(e echo.Context, id string, requ
 		return e.JSON(http.StatusAccepted, WorkerTurnEventsResponse{EventSeq: storedSequence})
 	}
 	plan := &ConversationPublicationPlan{Service: c, Record: current, Original: current, Now: now, Prepared: make(PreparedConversationContents), Reads: &ConversationArchiveReads{Content: map[string][]byte{}}}
+	defer plan.ReleaseStaged(ctx)
 	preparedItems, err := r.preparePGTurnMessages(ctx, scope, plan, request.Events)
 	if err != nil {
 		return s.apiError(e, err)
@@ -515,6 +516,7 @@ func (r *WorkerRouter) turnEventsPostgresAttempt(e echo.Context, id string, requ
 	ctx = context.WithValue(ctx, PgWorkerPublicationKey{}, plan)
 	var result WorkerTurnEventsResponse
 	changed := false
+	registered := false
 	err = s.config().TenantRepository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(writer tenantstore.Writer) error {
 		if _, err := writer.RunnerIdentityByCredential(ctx, scope.Credential.ID); err != nil {
 			return fmt.Errorf("lock turn event runner: %w", err)
@@ -547,9 +549,10 @@ func (r *WorkerRouter) turnEventsPostgresAttempt(e echo.Context, id string, requ
 		if stored.Revision != current.Revision || stored.EventSequence != current.EventSeq || stored.Execution.Owner != current.Execution.Owner {
 			return errConversationTurnSnapshotMoved
 		}
-		if err := RegisterPreparedConversationObjects(ctx, writer, scope.Organization, plan.Prepared, now); err != nil {
+		if err := plan.RegisterPrepared(ctx, writer, scope.Organization, now); err != nil {
 			return err
 		}
+		registered = true
 		execution := record.Execution
 		for index, event := range request.Events {
 			if err := validatePGTurnEvent(ctx, writer, record, execution, event); err != nil {
@@ -601,6 +604,9 @@ func (r *WorkerRouter) turnEventsPostgresAttempt(e echo.Context, id string, requ
 	}
 	if err != nil {
 		return s.apiError(e, staleExecutionError("turn_events", id, TranslateConversationError(err)))
+	}
+	if registered {
+		plan.MarkCommitted()
 	}
 	if changed {
 		var record ConversationRecord

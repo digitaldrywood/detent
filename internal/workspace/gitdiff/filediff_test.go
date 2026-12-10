@@ -348,15 +348,15 @@ func TestAdvanceDiffBaseAfterUpstreamMergeOrRebase(t *testing.T) {
 		{name: "merge origin/develop touching .detent advances base and captures", mode: "merge", wantAdvance: true},
 		{name: "rebase onto origin/develop touching .detent advances base and captures", mode: "rebase", wantAdvance: true},
 		{name: "fast-forward to origin/develop with no own commits advances base to head", mode: "fast_forward", wantAdvance: true},
-		{name: "unverified local remote ref does not advance base and rejects .detent", mode: "unverified_local_ref", wantAdvance: false, wantCaptureErr: true, wantErrContains: `excluded source path ".detent/skills/local.md"`},
+		{name: "unverified local remote ref does not advance base and rejects .detent", mode: "unverified_local_ref", wantAdvance: false, wantCaptureErr: true, wantErrContains: `excluded source path ".detent/local.md"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			dir := gitfixture.SourceRepo(t)
-			writeFileDiffFile(t, dir, ".detent/skills/foo.md", "v1\n")
+			writeFileDiffFile(t, dir, ".detent/environment.md", "v1\n")
 			writeFileDiffFile(t, dir, "app.go", "package app\n")
-			gitfixture.Git(t, dir, "add", ".detent/skills/foo.md", "app.go")
+			gitfixture.Git(t, dir, "add", ".detent/environment.md", "app.go")
 			gitfixture.Git(t, dir, "commit", "-m", "base commit A")
 			commitA := strings.TrimSpace(gitfixture.Git(t, dir, "rev-parse", "HEAD"))
 
@@ -374,8 +374,8 @@ func TestAdvanceDiffBaseAfterUpstreamMergeOrRebase(t *testing.T) {
 			gitfixture.Git(t, dir, "clone", "--branch", "develop", origin, upstream)
 			gitfixture.Git(t, upstream, "config", "user.name", "Test")
 			gitfixture.Git(t, upstream, "config", "user.email", "test@example.com")
-			writeFileDiffFile(t, upstream, ".detent/skills/foo.md", "v2 upstream\n")
-			gitfixture.Git(t, upstream, "add", ".detent/skills/foo.md")
+			writeFileDiffFile(t, upstream, ".detent/environment.md", "v2 upstream\n")
+			gitfixture.Git(t, upstream, "add", ".detent/environment.md")
 			gitfixture.Git(t, upstream, "commit", "-m", "upstream commit B touching .detent")
 			gitfixture.Git(t, upstream, "push", "origin", "develop")
 			commitB := strings.TrimSpace(gitfixture.Git(t, upstream, "rev-parse", "HEAD"))
@@ -391,8 +391,8 @@ func TestAdvanceDiffBaseAfterUpstreamMergeOrRebase(t *testing.T) {
 				gitfixture.Git(t, dir, "fetch", "origin", "develop")
 				gitfixture.Git(t, dir, "reset", "--hard", "origin/develop")
 			case "unverified_local_ref":
-				writeFileDiffFile(t, dir, ".detent/skills/local.md", "local edit\n")
-				gitfixture.Git(t, dir, "add", ".detent/skills/local.md")
+				writeFileDiffFile(t, dir, ".detent/local.md", "local edit\n")
+				gitfixture.Git(t, dir, "add", ".detent/local.md")
 				gitfixture.Git(t, dir, "commit", "-m", "local worker commit")
 				localSHA := strings.TrimSpace(gitfixture.Git(t, dir, "rev-parse", "HEAD"))
 				gitfixture.Git(t, dir, "update-ref", "refs/remotes/origin/develop", localSHA)

@@ -27,11 +27,12 @@ export function HealthFindingsProvider({ projects, children }: { projects: reado
     const failed = new Set<string>();
     const publish = () => {
       const reads = [...byProject.values()];
-      const ticks = reads.map((read) => read.last_tick_at).filter((at): at is string => at !== null);
+      const ticked = reads.filter((read) => read.last_tick_at !== null);
+      const ticks = ticked.map((read) => read.last_tick_at!);
       setState({ scope, value: {
         read: {
-          items: [...new Map(reads.flatMap((read) => read.items).map((finding) => [finding.id, finding])).values()],
-          last_tick_at: ticks.length === projects.length ? ticks.toSorted((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null : null,
+          items: [...new Map(ticked.flatMap((read) => read.items).map((finding) => [finding.id, finding])).values()],
+          last_tick_at: ticks.length > 0 ? ticks.toSorted((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null : null,
         },
         error: failed.size > 0,
       } });

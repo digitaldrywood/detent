@@ -445,6 +445,8 @@ func TestCheckpointDiffRecoversBeforeItsEventIsPublished(t *testing.T) {
 							}
 						}
 						response.WriteHeader(http.StatusNoContent)
+					case request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/artifacts"):
+						io.WriteString(response, "[]")
 					case test.readStatus != 0 && strings.HasSuffix(request.URL.Path, "/release"):
 						response.WriteHeader(http.StatusNoContent)
 					default:

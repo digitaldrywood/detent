@@ -70,6 +70,7 @@ func TestRunTurnStream(t *testing.T) {
 		{mode: "tools_image"},
 		{mode: "tools_image_invalid"},
 		{mode: "error_result", wantError: "antigravity turn ERROR: invalid model selection", capacity: true},
+		{mode: "quota_result", wantError: "antigravity turn ERROR: Individual quota reached."},
 		{mode: "no_result", wantError: "exited before a result", capacity: true},
 		{mode: "no_init", wantError: "outside a conversation", capacity: true},
 		{mode: "foreign_step", wantError: "different conversation", capacity: true},
@@ -85,8 +86,9 @@ func TestRunTurnStream(t *testing.T) {
 		t.Run(fmt.Sprintf("%s/%v/%v", test.mode, test.cancel, test.reject), func(t *testing.T) {
 			dir := t.TempDir()
 			home := t.TempDir()
+			fixedNow := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)
 			var command *exec.Cmd
-			backend, err := NewAgentBackend(Options{Home: home, Provider: "google", Effort: "high", CommandFactory: func(ctx context.Context, args []string) *exec.Cmd {
+			backend, err := NewAgentBackend(Options{Home: home, Provider: "google", Effort: "high", Now: func() time.Time { return fixedNow }, CommandFactory: func(ctx context.Context, args []string) *exec.Cmd {
 				command = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAntigravityProcess$", "--")
 				command.Args = append(command.Args, args...)
 				command.Env = append(os.Environ(), "DETENT_ANTIGRAVITY_FIXTURE="+test.mode, "DETENT_ANTIGRAVITY_EXPECTED_HOME="+home, "GOCOVERDIR="+t.TempDir())
@@ -180,6 +182,13 @@ func TestRunTurnStream(t *testing.T) {
 				}
 				if got := backendcapacity.IsTransientOverload(err); got != test.capacity {
 					t.Fatalf("capacity attribution = %v, want %v: %v", got, test.capacity, err)
+				}
+				if test.mode == "quota_result" {
+					capacityErr, ok := backendcapacity.As(err)
+					wantReset := fixedNow.Add(59*time.Hour + 23*time.Minute + 22*time.Second)
+					if !ok || capacityErr.Details.Type != backendcapacity.ErrorTypeUsageLimit || capacityErr.Details.Kind != "individualquotareached" || capacityErr.Details.ResetAt == nil || !capacityErr.Details.ResetAt.Equal(wantReset) {
+						t.Fatalf("quota capacity error = %#v, %v; want usage_limit with reset %s", capacityErr, ok, wantReset)
+					}
 				}
 				if test.mode == "turn_limit" {
 					var usage runner.AgentTokenUsage
@@ -355,6 +364,10 @@ func TestAntigravityProcess(t *testing.T) {
 	switch mode {
 	case "error_result":
 		send(map[string]any{"event": "result", "result": map[string]any{"conversation_id": "", "status": "ERROR", "error": "invalid model selection"}})
+		os.Exit(1)
+	case "quota_result":
+		fmt.Fprintln(os.Stderr, "error: Individual quota reached. Please upgrade your subscription to increase your limits.")
+		send(map[string]any{"event": "result", "result": map[string]any{"conversation_id": "", "status": "ERROR", "error": "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 59h23m22s."}})
 		os.Exit(1)
 	case "no_init":
 		step(map[string]any{"step_index": 0, "state": "DONE", "step_type": "user_input"})
@@ -559,22 +572,63 @@ func TestRestrictedRequestsNeverLaunchAntigravity(t *testing.T) {
 
 func TestInfrastructureClassification(t *testing.T) {
 	backend := newRestrictedBackend(t)
+	now := time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)
+	wantReset := now.Add(59*time.Hour + 23*time.Minute + 22*time.Second)
 	for _, test := range []struct {
-		err  error
-		want bool
-		kind string
+		err       error
+		want      bool
+		wantType  backendcapacity.ErrorType
+		kind      string
+		wantReset time.Time
 	}{
-		{err: &infrastructureError{err: errors.New("bad frame")}, want: true},
-		{err: &infrastructureError{err: errors.New("launch failed"), startup: true}, want: true, kind: backendcapacity.StartupFailureKind},
-		{err: &infrastructureError{err: context.DeadlineExceeded, startup: true}, want: true, kind: backendcapacity.StartupTimeoutKind},
+		{err: &infrastructureError{err: errors.New("bad frame")}, want: true, wantType: backendcapacity.ErrorTypeTransientOverload},
+		{err: &infrastructureError{err: errors.New("launch failed"), startup: true}, want: true, wantType: backendcapacity.ErrorTypeTransientOverload, kind: backendcapacity.StartupFailureKind},
+		{err: &infrastructureError{err: context.DeadlineExceeded, startup: true}, want: true, wantType: backendcapacity.ErrorTypeTransientOverload, kind: backendcapacity.StartupTimeoutKind},
 		{err: &infrastructureError{err: context.DeadlineExceeded}},
 		{err: &infrastructureError{err: context.Canceled}},
 		{err: errors.New("antigravity turn ERROR: quota exhausted")},
 		{err: fmt.Errorf("antigravity %w", runner.ErrReadOnlyUnsupported)},
+		{
+			err:       fmt.Errorf("run agent turn: %w; Antigravity stderr: error: Individual quota reached. Please upgrade your subscription to increase your limits.", &infrastructureError{err: errors.New("antigravity turn ERROR: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 59h23m22s."), startup: true, provider: true}),
+			want:      true,
+			wantType:  backendcapacity.ErrorTypeUsageLimit,
+			kind:      "individualquotareached",
+			wantReset: wantReset,
+		},
+		{
+			err:      &infrastructureError{err: errors.New("antigravity turn ERROR: Individual quota reached. Please upgrade your subscription to increase your limits."), provider: true},
+			want:     true,
+			wantType: backendcapacity.ErrorTypeUsageLimit,
+			kind:     "individualquotareached",
+		},
+		{
+			err:      &infrastructureError{err: errors.New("antigravity turn ERROR: INDIVIDUAL QUOTA REACHED. Please upgrade your subscription to increase your limits."), startup: false, provider: true},
+			want:     true,
+			wantType: backendcapacity.ErrorTypeUsageLimit,
+			kind:     "individualquotareached",
+		},
+		{
+			err:      &infrastructureError{err: fmt.Errorf("create Antigravity tool directory: %w", errors.New("disk quota exceeded")), startup: true},
+			want:     true,
+			wantType: backendcapacity.ErrorTypeTransientOverload,
+			kind:     backendcapacity.StartupFailureKind,
+		},
+		{
+			err:      &infrastructureError{err: errors.New("antigravity turn ERROR: write /tmp/cache: disk quota exceeded"), startup: false, provider: true},
+			want:     true,
+			wantType: backendcapacity.ErrorTypeTransientOverload,
+		},
 	} {
-		details, ok := backend.ClassifyCapacityError(test.err, nil, time.Time{})
-		if ok != test.want || details.Kind != test.kind {
-			t.Errorf("classification(%v) = %#v, %v", test.err, details, ok)
+		details, ok := backend.ClassifyCapacityError(test.err, nil, now)
+		if ok != test.want || details.Type != test.wantType || details.Kind != test.kind {
+			t.Errorf("classification(%v) = %#v, %v; want ok=%v type=%q kind=%q", test.err, details, ok, test.want, test.wantType, test.kind)
+		}
+		if test.wantReset.IsZero() {
+			if details.ResetAt != nil {
+				t.Errorf("classification(%v) ResetAt = %v, want nil", test.err, details.ResetAt)
+			}
+		} else if details.ResetAt == nil || !details.ResetAt.Equal(test.wantReset) {
+			t.Errorf("classification(%v) ResetAt = %v, want %v", test.err, details.ResetAt, test.wantReset)
 		}
 	}
 }
@@ -593,5 +647,35 @@ func TestNewAgentBackendRequiresLaunchContract(t *testing.T) {
 		if _, err := NewAgentBackend(Options{Home: operator, CommandFactory: factory}); err != nil {
 			t.Errorf("NewAgentBackend with operator Home failed: %v", err)
 		}
+	}
+}
+
+func TestBuildArgsEffortFlag(t *testing.T) {
+	backend := newRestrictedBackend(t)
+	for _, tc := range []struct {
+		name           string
+		model          string
+		effort         string
+		wantEffortFlag bool
+		wantReported   string
+	}{
+		{name: "base model includes effort", model: "gemini-4-neon", effort: "low", wantEffortFlag: true, wantReported: "low"},
+		{name: "medium-suffixed model omits conflicting effort and reports medium", model: "gemini-4-neon-medium", effort: "low", wantEffortFlag: false, wantReported: "medium"},
+		{name: "high-suffixed model omits effort and reports high", model: "gemini-4-neon-high", effort: "high", wantEffortFlag: false, wantReported: "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := runner.AgentTurnRequest{Model: tc.model, ReasoningEffort: tc.effort}
+			args, err := backend.argv(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasEffort := slices.Contains(args, "--effort")
+			if hasEffort != tc.wantEffortFlag {
+				t.Fatalf("argv(%q, %q) = %v, has --effort=%t want %t", tc.model, tc.effort, args, hasEffort, tc.wantEffortFlag)
+			}
+			if got := backend.effort(req); got != tc.wantReported {
+				t.Fatalf("effort(%q, %q) = %q, want %q", tc.model, tc.effort, got, tc.wantReported)
+			}
+		})
 	}
 }

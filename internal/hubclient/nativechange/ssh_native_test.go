@@ -319,7 +319,23 @@ func TestSSHNativePublication(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(artifact.Object{})
 					return
 				}
-				_ = json.NewEncoder(w).Encode(artifact.Reference{})
+				var body struct {
+					State string `json:"state"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+					return
+				}
+				var total int64
+				for _, part := range parts[id] {
+					total += int64(len(part.Data))
+				}
+				_ = json.NewEncoder(w).Encode(artifact.Reference{
+					ArtifactID: id,
+					State:      body.State,
+					Objects:    len(parts[id]),
+					Bytes:      total,
+				})
 			}))
 			defer store.Close()
 			publisherID, _ := testsupport.NativeChangePublisher(t, h.config, h.project)

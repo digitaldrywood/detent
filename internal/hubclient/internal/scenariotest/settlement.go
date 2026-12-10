@@ -1596,9 +1596,9 @@ func RunSettlement(t *testing.T, scenarios []SettlementScenario, factories Const
 					}
 					if test.RestoreRefusal == "policy" {
 						retained := execution.(*OwnedExecution)
-						refused := execution.(runner.ChangeExecution).NativeChange()
-						if refused == nil || refused.VersionID != "" || refused.VersionCode != "policy_mismatch" {
-							t.Fatalf("stale policy publication did not fail closed: %+v", refused)
+						published := execution.(runner.ChangeExecution).NativeChange()
+						if published == nil || published.VersionID == "" || published.VersionCode != "" || published.VersionError != "" {
+							t.Fatalf("pinned policy publication did not succeed: %+v", published)
 						}
 						if _, err := h.Native.ValidateLease(t.Context(), retained.Claim.Lease); err != nil {
 							t.Fatalf("configuration change revoked the fenced lease: %v", err)

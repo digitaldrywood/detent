@@ -120,7 +120,7 @@ func TestRunnerStartupProjectOutcomes(t *testing.T) {
 			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 			retry := make(chan struct{})
 			retried := make(chan struct{}, 1)
-			factory := withRunnerFactoryWithProjectTokens(ctx, project.Dependencies{Runner: &workflowStartupRunner{started: make(chan struct{}, 1)}, Connector: tracker, Scheduling: scheduling, Logger: logger}, nil, nil, serviceapi.Connection{}, nil, nil,
+			factory := withRunnerFactoryWithProjectTokens(ctx, project.Dependencies{Runner: &workflowStartupRunner{started: make(chan struct{}, 1)}, Connector: tracker, Scheduling: scheduling, Logger: logger, OrchestratorFactory: projectfixture.StubHostPressure(nil)}, nil, nil, serviceapi.Connection{}, nil, nil,
 				func(ctx context.Context, selected globalconfig.Project, cfg workflowconfig.Config) (string, error) {
 					token, err := resolveRunnerProjectGitHubToken(ctx, globalconfig.Config{}, selected, cfg, runtimeDeps{
 						lookupEnv: func(string) string { return "" },
@@ -292,7 +292,7 @@ func TestRunnerProviderTimeoutsRecoverWithBackoff(t *testing.T) {
 	tracker := fakehub.New(fakehub.Config{})
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	scheduling := &catalogStartupScheduling{startupNativeScheduling: &startupNativeScheduling{connector: tracker}, source: source}
-	factory := withRunnerFactoryWithProjectTokens(ctx, project.Dependencies{Runner: &workflowStartupRunner{started: make(chan struct{}, 1)}, Connector: tracker, Scheduling: scheduling, Logger: logger}, nil, nil, serviceapi.Connection{}, nil, nil, func(context.Context, globalconfig.Project, workflowconfig.Config) (string, error) { return "", nil }, nil, nil)
+	factory := withRunnerFactoryWithProjectTokens(ctx, project.Dependencies{Runner: &workflowStartupRunner{started: make(chan struct{}, 1)}, Connector: tracker, Scheduling: scheduling, Logger: logger, OrchestratorFactory: projectfixture.StubHostPressure(nil)}, nil, nil, serviceapi.Connection{}, nil, nil, func(context.Context, globalconfig.Project, workflowconfig.Config) (string, error) { return "", nil }, nil, nil)
 	delays := make(chan time.Duration)
 	retry := make(chan struct{})
 	manager, err := projectfixture.NewManager(project.ManagerConfig{Projects: cfg.Projects}, project.ManagerDependencies{ProjectFactory: factory, Logger: logger, RetryJitter: func(time.Duration) time.Duration { return 0 }, RetrySleep: func(ctx context.Context, delay time.Duration) error {
