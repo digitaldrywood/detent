@@ -16,13 +16,13 @@
     },
     "github.com/digitaldrywood/detent/internal/hubserver": {
       "files": 247,
-      "loc": 49375,
+      "loc": 49448,
       "test-files": 357,
-      "test-funcs": 920
+      "test-funcs": 922
     },
     "github.com/digitaldrywood/detent/internal/hubserver/postgres": {
       "files": 146,
-      "loc": 26771
+      "loc": 26777
     },
     "github.com/digitaldrywood/detent/internal/orchestrator": {
       "files": 103,
