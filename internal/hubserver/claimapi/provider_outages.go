@@ -375,6 +375,38 @@ func clearProbeClaim(outage *providercapacity.Outage) {
 	outage.ProbeExpiresAt = time.Time{}
 }
 
+func ClaimTenantProviderOutageProbe(
+	ctx context.Context,
+	w tenantstore.Writer,
+	report providercapacity.Report,
+	issueID string,
+	runnerID string,
+	leaseID string,
+	fencingToken int64,
+	now time.Time,
+	expiresAt time.Time,
+) error {
+	outage, matched, err := matchingProviderOutageForReport(ctx, w, report)
+	if err != nil || !matched {
+		return err
+	}
+	if _, err := w.ClaimProviderOutageProbe(ctx, claimstore.ProviderOutageProbeClaim{
+		Scope:        outage.Scope,
+		IssueID:      issueID,
+		RunnerID:     runnerID,
+		LeaseID:      leaseID,
+		FencingToken: fencingToken,
+		ClaimedAt:    now,
+		ExpiresAt:    expiresAt,
+	}); err != nil {
+		if errors.Is(err, claimstore.ErrProviderProbeUnavailable) {
+			return ProviderWait("provider_capacity", outage.EvaluateProbe(now).ProbeExplanation)
+		}
+		return err
+	}
+	return nil
+}
+
 func matchingProviderOutageForReport(ctx context.Context, r claimstore.ProviderOutageReader, report providercapacity.Report) (providercapacity.Outage, bool, error) {
 	outages, err := r.ListProviderOutages(ctx)
 	if err != nil {

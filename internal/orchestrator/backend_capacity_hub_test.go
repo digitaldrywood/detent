@@ -22,6 +22,8 @@ type memoryHubProviderOutageScheduling struct {
 	outages     map[string]providercapacity.Outage
 	claimsByID  map[string]Claimed
 	releasedIDs []string
+	onList      func() error
+	onRecover   func(key string) error
 }
 
 func (m *memoryHubProviderOutageScheduling) HeartbeatInterval() time.Duration {
@@ -48,6 +50,11 @@ func (m *memoryHubProviderOutageScheduling) ReleaseClaim(_ context.Context, issu
 func (m *memoryHubProviderOutageScheduling) ListProviderOutages(_ context.Context, _ string) (tracker.ProviderOutageList, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.onList != nil {
+		if err := m.onList(); err != nil {
+			return tracker.ProviderOutageList{}, err
+		}
+	}
 	now := m.now()
 	items := make([]providercapacity.Outage, 0, len(m.outages))
 	for _, outage := range m.outages {
@@ -142,6 +149,14 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		claimed := outage.EvaluateProbe(now)
 		return tracker.ProviderOutageMutationResponse{Outage: &claimed, ServerTime: now}, nil
 	case "recover":
+		if m.onRecover != nil {
+			if err := m.onRecover(key); err != nil {
+				return tracker.ProviderOutageMutationResponse{}, err
+			}
+		}
+		if outage, ok := m.outages[key]; ok && !mutation.CapacityProbe && outage.ProbeIssueID != "" {
+			return tracker.ProviderOutageMutationResponse{}, errors.New("provider_probe_stale")
+		}
 		delete(m.outages, key)
 		return tracker.ProviderOutageMutationResponse{ServerTime: now}, nil
 	default:
@@ -474,4 +489,186 @@ func TestOrchestratorPersistsUnsupportedCapacityReadAcrossRestart(t *testing.T) 
 	if !eligible || !dueAt.Equal(recorded.ResumeAt) || reason != "next_probe_due" {
 		t.Fatalf("replacement ProbeDecision at ResumeAt = (%t, %s, %q), want eligible next_probe_due at %s", eligible, dueAt, reason, recorded.ResumeAt)
 	}
+}
+
+func TestOrchestratorLiveStatusRecoveryPreservesHubDecision(t *testing.T) {
+	t.Parallel()
+
+	scope := backendcapacity.Scope{BackendID: "codex-metered", BackendKind: "codex", Provider: "openai"}
+	cfg := normalizeConfig(Config{BillingMode: "metered", ActiveStates: []string{"Todo", "In Progress"}})
+
+	t.Run("rejected_by_concurrent_claim", func(t *testing.T) {
+		t.Parallel()
+		current := time.Date(2026, 12, 10, 5, 0, 0, 0, time.UTC)
+		clock := func() time.Time { return current }
+		hub := &memoryHubProviderOutageScheduling{now: clock}
+
+		resetAt := current.Add(30 * time.Minute)
+		capacityErr, _ := backendcapacity.As(backendcapacity.NewError(
+			scope,
+			backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, Kind: "usage_limit", Reason: "metered quota exhausted", ResetAt: &resetAt},
+			errors.New("metered quota exhausted"),
+		))
+
+		claimExpiresAt := current.Add(15 * time.Minute)
+		controller := backendCapacityTestController{
+			scope: scope,
+			read: func(_ context.Context, _ backendcapacity.Scope, _ time.Time) (runpkg.CapacityObservation, error) {
+				hub.mu.Lock()
+				key := scope.BackendID + "\x00" + scope.BackendKind + "\x00" + scope.Provider
+				outage := hub.outages[key]
+				outage.ProbeIssueID = "wi_winning_probe"
+				outage.ProbeRunnerID = "runner_b"
+				outage.ProbeLeaseID = "lease_b"
+				outage.ProbeFencingToken = 9
+				outage.ProbeClaimedAt = current
+				outage.ProbeExpiresAt = claimExpiresAt
+				outage.NextProbeAt = time.Time{}
+				outage.ProbeAttempts = 1
+				outage.LastProbeResult = "in_progress"
+				hub.outages[key] = outage
+				hub.mu.Unlock()
+				return runpkg.CapacityObservation{
+					Status: runpkg.CapacityStatus{Available: true, Exhausted: false, Detail: "quota available"},
+				}, nil
+			},
+		}
+
+		orch := &Orchestrator{
+			cfg:                cfg,
+			scheduling:         hub,
+			capacityController: controller,
+			capacityReader:     controller,
+			now:                clock,
+		}
+		state := newState(cfg)
+		recorded := orch.registerBackendOutage(t.Context(), &state, capacityErr, current, false)
+		retryDue := recorded.ResumeAt
+		state.Retry["wi_waiting"] = Retry{
+			DueAt:         retryDue,
+			CapacityScope: scope,
+		}
+
+		current = recorded.NextProbeAt
+		orch.refreshBackendCapacity(t.Context(), &state, current)
+
+		kept, ok := state.BackendOutages[scope.Key()]
+		if !ok {
+			t.Fatal("rejected live-status recovery deleted cached outage")
+		}
+		if kept.ProbeIssueID != "wi_winning_probe" || kept.ProbeRunnerID != "runner_b" || kept.ProbeLeaseID != "lease_b" || kept.ProbeFencingToken != 9 {
+			t.Fatalf("cached outage did not preserve winning claim: %+v", kept)
+		}
+		if _, recovered := state.BackendRecoveries[scope.Key()]; recovered {
+			t.Fatal("rejected live-status recovery recorded BackendRecoveries")
+		}
+		if got := state.Retry["wi_waiting"].DueAt; !got.Equal(retryDue) {
+			t.Fatalf("retry hold DueAt = %s, want preserved %s", got, retryDue)
+		}
+	})
+
+	t.Run("uncertain_write_committed_on_hub", func(t *testing.T) {
+		t.Parallel()
+		current := time.Date(2026, 12, 10, 5, 0, 0, 0, time.UTC)
+		clock := func() time.Time { return current }
+		hub := &memoryHubProviderOutageScheduling{now: clock}
+		hub.onRecover = func(key string) error {
+			delete(hub.outages, key)
+			return errors.New("connection reset after commit")
+		}
+
+		resetAt := current.Add(30 * time.Minute)
+		capacityErr, _ := backendcapacity.As(backendcapacity.NewError(
+			scope,
+			backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, Kind: "usage_limit", Reason: "metered quota exhausted", ResetAt: &resetAt},
+			errors.New("metered quota exhausted"),
+		))
+		controller := backendCapacityTestController{
+			scope: scope,
+			read: func(_ context.Context, _ backendcapacity.Scope, _ time.Time) (runpkg.CapacityObservation, error) {
+				return runpkg.CapacityObservation{
+					Status: runpkg.CapacityStatus{Available: true, Exhausted: false, Detail: "quota available"},
+				}, nil
+			},
+		}
+		orch := &Orchestrator{
+			cfg:                cfg,
+			scheduling:         hub,
+			capacityController: controller,
+			capacityReader:     controller,
+			now:                clock,
+		}
+		state := newState(cfg)
+		recorded := orch.registerBackendOutage(t.Context(), &state, capacityErr, current, false)
+		state.Retry["wi_waiting"] = Retry{
+			DueAt:         recorded.ResumeAt,
+			CapacityScope: scope,
+		}
+
+		current = recorded.NextProbeAt
+		orch.refreshBackendCapacity(t.Context(), &state, current)
+
+		if _, stillActive := state.BackendOutages[scope.Key()]; stillActive {
+			t.Fatal("reconciled committed recovery left outage active")
+		}
+		if _, recovered := state.BackendRecoveries[scope.Key()]; !recovered {
+			t.Fatal("reconciled committed recovery did not record BackendRecoveries")
+		}
+		if got := state.Retry["wi_waiting"].DueAt; !got.Equal(current) {
+			t.Fatalf("reconciled retry DueAt = %s, want released %s", got, current)
+		}
+	})
+
+	t.Run("uncertain_write_unreconcilable", func(t *testing.T) {
+		t.Parallel()
+		current := time.Date(2026, 12, 10, 5, 0, 0, 0, time.UTC)
+		clock := func() time.Time { return current }
+		hub := &memoryHubProviderOutageScheduling{now: clock}
+
+		resetAt := current.Add(30 * time.Minute)
+		capacityErr, _ := backendcapacity.As(backendcapacity.NewError(
+			scope,
+			backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, Kind: "usage_limit", Reason: "metered quota exhausted", ResetAt: &resetAt},
+			errors.New("metered quota exhausted"),
+		))
+		controller := backendCapacityTestController{
+			scope: scope,
+			read: func(_ context.Context, _ backendcapacity.Scope, _ time.Time) (runpkg.CapacityObservation, error) {
+				hub.mu.Lock()
+				hub.onRecover = func(_ string) error { return errors.New("hub timeout") }
+				hub.onList = func() error { return errors.New("hub unavailable") }
+				hub.mu.Unlock()
+				return runpkg.CapacityObservation{
+					Status: runpkg.CapacityStatus{Available: true, Exhausted: false, Detail: "quota available"},
+				}, nil
+			},
+		}
+		orch := &Orchestrator{
+			cfg:                cfg,
+			scheduling:         hub,
+			capacityController: controller,
+			capacityReader:     controller,
+			now:                clock,
+		}
+		state := newState(cfg)
+		recorded := orch.registerBackendOutage(t.Context(), &state, capacityErr, current, false)
+		retryDue := recorded.ResumeAt
+		state.Retry["wi_waiting"] = Retry{
+			DueAt:         retryDue,
+			CapacityScope: scope,
+		}
+
+		current = recorded.NextProbeAt
+		orch.refreshBackendCapacity(t.Context(), &state, current)
+
+		if _, stillActive := state.BackendOutages[scope.Key()]; !stillActive {
+			t.Fatal("unreconcilable recovery deleted cached outage")
+		}
+		if _, recovered := state.BackendRecoveries[scope.Key()]; recovered {
+			t.Fatal("unreconcilable recovery recorded BackendRecoveries")
+		}
+		if got := state.Retry["wi_waiting"].DueAt; !got.Equal(retryDue) {
+			t.Fatalf("unreconcilable retry hold DueAt = %s, want preserved %s", got, retryDue)
+		}
+	})
 }

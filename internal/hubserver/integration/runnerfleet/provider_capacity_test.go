@@ -928,3 +928,122 @@ func TestProviderPhaseSwapIsTenantScoped(t *testing.T) {
 		t.Fatalf("audit swap changed the existing reservation: %+v", renewed)
 	}
 }
+
+func TestProviderPhaseSwapClaimsDueOutageProbe(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	hub := hubfixture.Open(t, hubfixture.Config{Clock: func() time.Time { return now }})
+	project := hubfixture.NewNative(t, hub, "", "planning-outage-probe")
+	pinned := hubfixture.Policy()
+	pinned.Gates.PlanEnabled = true
+	pinned.Gates.PlanReview = "automated"
+	pinned.Gates.SecurityAudit = true
+	pinned = pinned.WithID()
+	hubfixture.ApprovePolicy(t, hub, project.Base+"/policy", pinned)
+
+	plan := providercapacity.Requirement{Role: "plan", Backend: "planner", Model: "test-model"}
+	code := providercapacity.Requirement{Role: "code", Backend: "codex", Model: "test-model"}
+
+	type owner struct {
+		runner   hubfixture.Runner
+		lease    tracker.NativeLease
+		sequence int64
+	}
+	claimPlan := func(session string) owner {
+		t.Helper()
+		r := hubfixture.PrepareRunner(t, project, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+		r.Enroll(t)
+		r.ReportCapacity(t)
+		codexReport := hubfixture.CapacityReport(now)
+		codexReport.MaxConcurrent = 2
+		plannerReport := codexReport
+		plannerReport.Backend, plannerReport.AccountAlias, plannerReport.SharedAccountAlias = "planner", "planning", "planning"
+		hubfixture.PublishCapacity(t, project, r, codexReport, plannerReport)
+		issue := project.Create(t, session)
+		request := hubfixture.ProviderClaim(r, issue, session)
+		request.PolicyID = pinned.ID
+		request.ProviderCandidates[0].Requirement = plan
+		response := hub.Request(t, http.MethodPost, project.Base+"/claims", r.Redemption.Credential, request)
+		hubfixture.RequireStatus(t, response, http.StatusOK)
+		var lease tracker.NativeLease
+		hubfixture.Decode(t, response, &lease)
+		event := hubfixture.StartedEvent(lease)
+		event.Data.Identity = new(tracker.WorkerBootstrapIdentity())
+		event.Worker = &tracker.NativeAttemptWorker{PID: 101, PGID: 101, StartedAt: now, StartKey: session + "-bootstrap"}
+		event.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "planning", HeartbeatAt: now, WorkerLaunch: &tracker.NativeWorkerLaunch{
+			Bootstrap: true, PID: 101, ProcessStart: now, ExecutionVersion: "example", ExecutionCommit: strings.Repeat("a", 40),
+			ExecutionSHA256: strings.Repeat("b", 64), ControlVersion: "example", PolicyID: pinned.ID, Protocol: 1, SelectedAt: now,
+		}}
+		path := project.Base + "/work-items/" + string(issue.WorkItemID) + "/events"
+		hubfixture.RequireStatus(t, hub.Request(t, http.MethodPost, path, r.Redemption.Credential, event), http.StatusOK)
+		event.Worker = nil
+		event.Type, event.IdempotencyKey = "run.observed", "bind_phased_worker_"+session
+		event.Data.Sequence++
+		event.Data.Runtime.WorkerLaunch.Bootstrap = false
+		event.Data.Identity = &tracker.NativeExecutionIdentity{Role: code.Role, Backend: code.Backend, Model: code.Model}
+		hubfixture.RequireStatus(t, hub.Request(t, http.MethodPost, path, r.Redemption.Credential, event), http.StatusOK)
+		return owner{runner: r, lease: lease, sequence: event.Data.Sequence}
+	}
+
+	first := claimPlan("phase-probe-first")
+	second := claimPlan("phase-probe-second")
+	replacement := hubfixture.PrepareRunner(t, project, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+	replacement.Enroll(t)
+
+	outageScope := providercapacity.OutageScope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	observedAt := now
+	nextProbeAt := now.Add(time.Minute)
+	reportResp := hub.Request(t, http.MethodPost, project.Base+"/provider-outages", first.runner.Redemption.Credential, tracker.ProviderOutageMutation{
+		Action:      "report",
+		Scope:       outageScope,
+		Kind:        "http_503",
+		Reason:      "provider unavailable",
+		Trigger:     "worker_failure",
+		ObservedAt:  &observedAt,
+		NextProbeAt: &nextProbeAt,
+	})
+	hubfixture.RequireStatus(t, reportResp, http.StatusOK)
+
+	now = nextProbeAt
+	swap := func(o owner) *httptest.ResponseRecorder {
+		t.Helper()
+		return hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(o.lease.ID)+"/renew", o.runner.Redemption.Credential,
+			tracker.NativeLeaseMutation{
+				FencingToken: o.lease.FencingToken,
+				TTLSeconds:   90,
+				ProviderPhase: &tracker.NativeProviderPhaseMutation{
+					Expected:    plan,
+					Requirement: code,
+					Sequence:    o.sequence,
+				},
+			})
+	}
+
+	firstSwap := swap(first)
+	hubfixture.RequireStatus(t, firstSwap, http.StatusOK)
+	var firstRenewed tracker.NativeLease
+	hubfixture.Decode(t, firstSwap, &firstRenewed)
+	if firstRenewed.ProviderReservation == nil || firstRenewed.ProviderReservation.Requirement != code {
+		t.Fatalf("first phase swap reservation = %+v, want %+v", firstRenewed.ProviderReservation, code)
+	}
+
+	secondSwap := swap(second)
+	hubfixture.RequireStatus(t, secondSwap, http.StatusConflict)
+
+	listResp := hub.Request(t, http.MethodGet, project.Base+"/provider-outages", replacement.Redemption.Credential, nil)
+	hubfixture.RequireStatus(t, listResp, http.StatusOK)
+	var list tracker.ProviderOutageList
+	hubfixture.Decode(t, listResp, &list)
+	if len(list.Items) != 1 {
+		t.Fatalf("replacement outage count = %d, want 1", len(list.Items))
+	}
+	got := list.Items[0]
+	if got.ProbeEligible ||
+		got.ProbeLeaseID != string(first.lease.ID) ||
+		got.ProbeFencingToken != int64(first.lease.FencingToken) ||
+		got.ProbeIssueID != string(first.lease.WorkItemID) ||
+		got.ProbeRunnerID != first.runner.Redemption.RunnerID {
+		t.Fatalf("replacement read probe owner = %+v, want first lease %s (token %d, issue %s, runner %s) with ProbeEligible=false",
+			got, first.lease.ID, first.lease.FencingToken, first.lease.WorkItemID, first.runner.Redemption.RunnerID)
+	}
+}

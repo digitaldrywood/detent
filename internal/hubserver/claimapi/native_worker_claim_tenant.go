@@ -1286,25 +1286,18 @@ func (d Deps) ClaimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 				if err := w.CreateProviderReservation(ctx, row); err != nil {
 					return err
 				}
-				outage, matched, err := matchingProviderOutageForReport(ctx, w, selectedReservation.Report)
-				if err != nil {
+				if err := ClaimTenantProviderOutageProbe(
+					ctx,
+					w,
+					selectedReservation.Report,
+					string(item.NativeID),
+					identity.RunnerID,
+					lease.LeaseID,
+					lease.FencingToken,
+					authoritativeNow,
+					lease.ExpiresAt,
+				); err != nil {
 					return err
-				}
-				if matched {
-					if _, err := w.ClaimProviderOutageProbe(ctx, claimstore.ProviderOutageProbeClaim{
-						Scope:        outage.Scope,
-						IssueID:      string(item.NativeID),
-						RunnerID:     identity.RunnerID,
-						LeaseID:      lease.LeaseID,
-						FencingToken: lease.FencingToken,
-						ClaimedAt:    authoritativeNow,
-						ExpiresAt:    lease.ExpiresAt,
-					}); err != nil {
-						if errors.Is(err, claimstore.ErrProviderProbeUnavailable) {
-							return ProviderWait("provider_capacity", outage.EvaluateProbe(authoritativeNow).ProbeExplanation)
-						}
-						return err
-					}
 				}
 			}
 		}

@@ -149,19 +149,67 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 		last_observed_at=EXCLUDED.last_observed_at,
 		reset_at=EXCLUDED.reset_at,
 		resume_at=EXCLUDED.resume_at,
-		next_probe_at=EXCLUDED.next_probe_at,
-		last_probe_at=EXCLUDED.last_probe_at,
-		last_probe_result=EXCLUDED.last_probe_result,
-		last_probe_detail=EXCLUDED.last_probe_detail,
-		probe_attempts=EXCLUDED.probe_attempts,
-		probe_issue_id=EXCLUDED.probe_issue_id,
-		probe_runner_id=EXCLUDED.probe_runner_id,
-		probe_lease_id=EXCLUDED.probe_lease_id,
-		probe_fencing_token=EXCLUDED.probe_fencing_token,
-		probe_claimed_at=EXCLUDED.probe_claimed_at,
-		probe_expires_at=EXCLUDED.probe_expires_at,
-		quota_read_unsupported=EXCLUDED.quota_read_unsupported,
-		updated_at=EXCLUDED.updated_at
+		next_probe_at=CASE
+			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			THEN provider_outages.next_probe_at
+			ELSE EXCLUDED.next_probe_at
+		END,
+		last_probe_at=CASE
+			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			THEN provider_outages.last_probe_at
+			ELSE EXCLUDED.last_probe_at
+		END,
+		last_probe_result=CASE
+			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			THEN provider_outages.last_probe_result
+			ELSE EXCLUDED.last_probe_result
+		END,
+		last_probe_detail=CASE
+			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			THEN provider_outages.last_probe_detail
+			ELSE EXCLUDED.last_probe_detail
+		END,
+		probe_attempts=CASE
+			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			THEN provider_outages.probe_attempts
+			ELSE GREATEST(provider_outages.probe_attempts,EXCLUDED.probe_attempts)
+		END,
+		probe_issue_id=CASE
+			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			THEN provider_outages.probe_issue_id
+			ELSE EXCLUDED.probe_issue_id
+		END,
+		probe_runner_id=CASE
+			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			THEN provider_outages.probe_runner_id
+			ELSE EXCLUDED.probe_runner_id
+		END,
+		probe_lease_id=CASE
+			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			THEN provider_outages.probe_lease_id
+			ELSE EXCLUDED.probe_lease_id
+		END,
+		probe_fencing_token=CASE
+			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			THEN provider_outages.probe_fencing_token
+			ELSE EXCLUDED.probe_fencing_token
+		END,
+		probe_claimed_at=CASE
+			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			THEN provider_outages.probe_claimed_at
+			ELSE EXCLUDED.probe_claimed_at
+		END,
+		probe_expires_at=CASE
+			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			THEN provider_outages.probe_expires_at
+			ELSE EXCLUDED.probe_expires_at
+		END,
+		quota_read_unsupported=CASE
+			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			THEN provider_outages.quota_read_unsupported OR EXCLUDED.quota_read_unsupported
+			ELSE EXCLUDED.quota_read_unsupported
+		END,
+		updated_at=GREATEST(provider_outages.updated_at,EXCLUDED.updated_at)
 	RETURNING `+providerOutageColumns,
 		s.organization,
 		scope.BackendID,

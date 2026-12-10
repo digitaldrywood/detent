@@ -355,11 +355,29 @@ func (s *Service) setLeaseProviderPhase(ctx context.Context, w tenantstore.Write
 	if err := w.DropProviderReservation(ctx, id); err != nil || release {
 		return err
 	}
-	reservation, err := claimapi.SelectTenantProviderRequirement(ctx, w, scope.Credential.Runner.RunnerID, scope.Project, requirement, s.deps.Clock().UTC())
+	now := s.deps.Clock().UTC()
+	reservation, err := claimapi.SelectTenantProviderRequirement(ctx, w, scope.Credential.Runner.RunnerID, scope.Project, requirement, now)
 	if err != nil {
 		return err
 	}
-	return w.CreateProviderReservation(ctx, claimstore.ProviderReservation{OrganizationID: scope.Organization, LeaseID: id, Reservation: reservation})
+	if err := w.CreateProviderReservation(ctx, claimstore.ProviderReservation{OrganizationID: scope.Organization, LeaseID: id, Reservation: reservation}); err != nil {
+		return err
+	}
+	item, err := w.WorkItemByID(ctx, scope.Project, lease.IssueID)
+	if err != nil {
+		return err
+	}
+	return claimapi.ClaimTenantProviderOutageProbe(
+		ctx,
+		w,
+		reservation.Report,
+		string(item.NativeID),
+		scope.Credential.Runner.RunnerID,
+		lease.LeaseID,
+		lease.FencingToken,
+		now,
+		lease.ExpiresAt,
+	)
 }
 
 func (s *Service) renewNativeLeaseWrite(ctx context.Context, scope hubscope.NativeScope, leaseID tracker.LeaseID, write func(legacySelectorChecked bool) error) error {

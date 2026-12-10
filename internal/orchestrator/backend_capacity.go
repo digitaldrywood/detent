@@ -142,10 +142,10 @@ func (o *Orchestrator) providerOutageClient() providerOutageStore {
 	return store
 }
 
-func (o *Orchestrator) syncProviderOutagesFromHub(ctx context.Context, state *State, now time.Time) {
+func (o *Orchestrator) syncProviderOutagesFromHub(ctx context.Context, state *State, now time.Time) bool {
 	client := o.providerOutageClient()
 	if client == nil || state == nil {
-		return
+		return false
 	}
 	readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	list, err := client.ListProviderOutages(readCtx, o.cfg.Project.ID)
@@ -154,7 +154,7 @@ func (o *Orchestrator) syncProviderOutagesFromHub(ctx context.Context, state *St
 		if o.logger != nil {
 			o.logger.Warn("provider outage hub sync failed", "project_id", o.cfg.Project.ID, "error", err)
 		}
-		return
+		return false
 	}
 	if state.BackendOutages == nil {
 		state.BackendOutages = map[string]BackendOutage{}
@@ -178,6 +178,7 @@ func (o *Orchestrator) syncProviderOutagesFromHub(ctx context.Context, state *St
 			releaseBackendCapacityRetries(state, existing.Scope, now)
 		}
 	}
+	return true
 }
 
 type BackendRecovery struct {
@@ -925,8 +926,10 @@ func (o *Orchestrator) completeBackendCapacityRecovery(
 			if o.logger != nil {
 				o.logger.Warn("provider outage hub recovery failed", "project_id", o.cfg.Project.ID, "backend_id", outage.Scope.BackendID, "error", err)
 			}
-			if source == "canary" {
-				o.syncProviderOutagesFromHub(ctx, state, recoveredAt)
+			if !o.syncProviderOutagesFromHub(context.WithoutCancel(ctx), state, recoveredAt) {
+				return
+			}
+			if _, stillActive := state.BackendOutages[key]; stillActive {
 				return
 			}
 		}
