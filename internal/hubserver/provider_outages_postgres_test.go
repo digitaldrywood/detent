@@ -435,12 +435,18 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		t.Fatalf("initial metered outage = %+v, want waiting_for_provider_status", quotaResp.Outage)
 	}
 	setNow(quotaResp.Outage.NextProbeAt)
+	quotaDetectedAt := quotaResp.Outage.DetectedAt
+	quotaAttempts := quotaResp.Outage.ProbeAttempts
+	quotaUpdatedAt := quotaResp.Outage.UpdatedAt
 	obsRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
-		Action:               "observe_status",
-		Scope:                codexScope,
-		QuotaReadUnsupported: true,
-		LastProbeResult:      "status_unknown",
-		LastProbeDetail:      "provider capacity read unavailable",
+		Action:                "observe_status",
+		Scope:                 codexScope,
+		QuotaReadUnsupported:  true,
+		LastProbeResult:       "status_unknown",
+		LastProbeDetail:       "provider capacity read unavailable",
+		ExpectedDetectedAt:    &quotaDetectedAt,
+		ExpectedProbeAttempts: &quotaAttempts,
+		ExpectedUpdatedAt:     &quotaUpdatedAt,
 	})
 	requireNativeStatus(t, obsRec, http.StatusOK)
 	var listObserved tracker.ProviderOutageList
@@ -514,6 +520,18 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		t.Fatalf("delayed live-status recover after defer status = %d, want 409 (body=%s)", delayedRecoverRec.Code, delayedRecoverRec.Body.String())
 	}
 
+	// A delayed observe_status with missing preconditions is refused and leaves runner A2's defer untouched.
+	missingPrecondObsRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:               "observe_status",
+		Scope:                codexScope,
+		QuotaReadUnsupported: false,
+		LastProbeResult:      "status_exhausted",
+		LastProbeDetail:      "delayed status read without preconditions",
+	})
+	if missingPrecondObsRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("delayed observe_status without preconditions status = %d, want 422 (body=%s)", missingPrecondObsRec.Code, missingPrecondObsRec.Body.String())
+	}
+
 	// A delayed observe_status bound to the same stale read also leaves runner A2's defer untouched.
 	delayedObsRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
 		Action:                "observe_status",
@@ -566,5 +584,41 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listCleared)
 	if len(listCleared.Items) != 0 {
 		t.Fatalf("outages after fresh live-status recovery = %+v, want empty", listCleared.Items)
+	}
+
+	// Clearing a provider-specific outage preserves an overlapping backend-wide outage for replacement runners.
+	backendWideScope := providercapacity.OutageScope{BackendID: "codex", BackendKind: "codex"}
+	wideReport := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:    "report",
+		Scope:     backendWideScope,
+		Kind:      "http_503",
+		ErrorType: "provider_outage",
+		Reason:    "backend-wide codex outage",
+	})
+	requireNativeStatus(t, wideReport, http.StatusOK)
+	specificReport := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:    "report",
+		Scope:     codexScope,
+		Kind:      "http_503",
+		ErrorType: "provider_outage",
+		Reason:    "provider-specific openai outage",
+	})
+	requireNativeStatus(t, specificReport, http.StatusOK)
+
+	clearSpecificRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:      "clear",
+		ScopeFilter: "codex/openai",
+	})
+	requireNativeStatus(t, clearSpecificRec, http.StatusOK)
+	var clearSpecificResp tracker.ProviderOutageMutationResponse
+	decodeHubResponse(t, clearSpecificRec, &clearSpecificResp)
+	if len(clearSpecificResp.Cleared) != 1 || clearSpecificResp.Cleared[0].Scope != codexScope {
+		t.Fatalf("provider-specific clear removed = %+v, want only %+v", clearSpecificResp.Cleared, codexScope)
+	}
+
+	var listAfterSpecificClear tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listAfterSpecificClear)
+	if len(listAfterSpecificClear.Items) != 1 || listAfterSpecificClear.Items[0].Scope != backendWideScope || listAfterSpecificClear.Items[0].Reason != "backend-wide codex outage" {
+		t.Fatalf("replacement read after provider-specific clear = %+v, want preserved backend-wide outage %+v", listAfterSpecificClear.Items, backendWideScope)
 	}
 }

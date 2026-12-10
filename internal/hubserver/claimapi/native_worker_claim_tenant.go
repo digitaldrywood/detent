@@ -1491,7 +1491,7 @@ func SelectTenantProviderRequirementForLease(
 	if capacity.MaxConcurrent > 0 && used >= capacity.MaxConcurrent {
 		return providercapacity.Reservation{}, ProviderWait("provider_capacity", "Shared provider concurrency is fully reserved")
 	}
-	if outage, matched, err := matchingProviderOutageForReport(ctx, w, *selected); err != nil {
+	if outage, matched, err := w.MatchingProviderOutageForReport(ctx, *selected); err != nil {
 		return providercapacity.Reservation{}, err
 	} else if matched {
 		evaluated := outage.EvaluateProbe(now)

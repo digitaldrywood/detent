@@ -627,3 +627,106 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 		}
 	})
 }
+
+func TestMatchingProviderOutageForReportPrecedence(t *testing.T) {
+	t.Parallel()
+	admin := pgstoretest.Template.Database(t)
+	pgstoretest.SeedCore(t, admin)
+	repository, _ := pgstoretest.RepositoryFor(t, admin, postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1})
+	ctx := t.Context()
+
+	orgA := tracker.OrganizationID("org_outage_precedence_a")
+	orgB := tracker.OrganizationID("org_outage_precedence_b")
+	pgstoretest.SeedTenantAccess(t, repository, orgA)
+	pgstoretest.SeedTenantAccess(t, repository, orgB)
+
+	baseTime := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)
+	exactScope := providercapacity.OutageScope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	backendWideScope := providercapacity.OutageScope{BackendID: "codex", BackendKind: "codex"}
+	providerOnlyScope := providercapacity.OutageScope{Provider: "openai"}
+	unrelatedScope := providercapacity.OutageScope{BackendID: "claude", BackendKind: "claude", Provider: "anthropic"}
+
+	seed := func(org tracker.OrganizationID, scope providercapacity.OutageScope, reason string) {
+		t.Helper()
+		if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+			_, err := w.UpsertProviderOutage(ctx, providercapacity.Outage{
+				Scope:          scope,
+				Kind:           "http_503",
+				Reason:         reason,
+				DetectedAt:     baseTime,
+				LastObservedAt: baseTime,
+				ResumeAt:       baseTime.Add(5 * time.Minute),
+				NextProbeAt:    baseTime.Add(time.Minute),
+				UpdatedAt:      baseTime,
+			})
+			return err
+		}); err != nil {
+			t.Fatalf("seed outage %+v: %v", scope, err)
+		}
+	}
+
+	seed(orgA, providerOnlyScope, "provider-only")
+	seed(orgA, backendWideScope, "backend-wide")
+	seed(orgA, exactScope, "exact-backend-provider")
+	seed(orgA, unrelatedScope, "unrelated-claude")
+	seed(orgB, exactScope, "other-tenant-exact")
+
+	report := providercapacity.Report{Backend: "codex", Provider: "openai"}
+	readMatch := func(org tracker.OrganizationID, rep providercapacity.Report) (providercapacity.Outage, bool) {
+		t.Helper()
+		var out providercapacity.Outage
+		var found bool
+		if err := repository.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			out, found, err = r.MatchingProviderOutageForReport(ctx, rep)
+			return err
+		}); err != nil {
+			t.Fatalf("MatchingProviderOutageForReport(%s, %+v): %v", org, rep, err)
+		}
+		return out, found
+	}
+
+	got, found := readMatch(orgA, report)
+	if !found || got.Scope != exactScope || got.Reason != "exact-backend-provider" {
+		t.Fatalf("first precedence match = (%+v, %v), want exact scope %+v", got, found, exactScope)
+	}
+
+	if err := repository.WriteTenant(ctx, orgA, corestore.Serving, func(w tenantstore.Writer) error {
+		deleted, ok, err := w.DeleteProviderOutage(ctx, exactScope)
+		if err != nil {
+			return err
+		}
+		if !ok || deleted.Scope != exactScope {
+			return fmt.Errorf("DeleteProviderOutage(%+v) = (%+v, %v)", exactScope, deleted, ok)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("delete exact scope: %v", err)
+	}
+
+	got, found = readMatch(orgA, report)
+	if !found || got.Scope != backendWideScope || got.Reason != "backend-wide" {
+		t.Fatalf("second precedence match after exact delete = (%+v, %v), want backend-wide %+v", got, found, backendWideScope)
+	}
+
+	if err := repository.WriteTenant(ctx, orgA, corestore.Serving, func(w tenantstore.Writer) error {
+		_, _, err := w.DeleteProviderOutage(ctx, backendWideScope)
+		return err
+	}); err != nil {
+		t.Fatalf("delete backend-wide scope: %v", err)
+	}
+
+	got, found = readMatch(orgA, report)
+	if !found || got.Scope != providerOnlyScope || got.Reason != "provider-only" {
+		t.Fatalf("third precedence match = (%+v, %v), want provider-only %+v", got, found, providerOnlyScope)
+	}
+
+	if _, found := readMatch(orgA, providercapacity.Report{Backend: "gemini", Provider: "google"}); found {
+		t.Fatal("unrelated report unexpectedly matched an outage")
+	}
+
+	gotB, foundB := readMatch(orgB, report)
+	if !foundB || gotB.Scope != exactScope || gotB.Reason != "other-tenant-exact" {
+		t.Fatalf("orgB match = (%+v, %v), want untouched other-tenant-exact", gotB, foundB)
+	}
+}

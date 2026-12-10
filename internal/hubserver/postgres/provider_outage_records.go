@@ -121,6 +121,42 @@ func (s *session) MatchingProviderOutage(ctx context.Context, scope providercapa
 	return item, true, nil
 }
 
+func (s *session) MatchingProviderOutageForReport(ctx context.Context, report providercapacity.Report) (providercapacity.Outage, bool, error) {
+	backend := strings.ToLower(strings.TrimSpace(report.Backend))
+	provider := strings.ToLower(strings.TrimSpace(report.Provider))
+	if backend == "" && provider == "" {
+		return providercapacity.Outage{}, false, nil
+	}
+	item, err := scanProviderOutage(s.db.QueryRow(ctx, `SELECT `+providerOutageColumns+`
+		FROM provider_outages
+		WHERE organization_id=$1
+			AND ($3='' OR provider='' OR provider=$3)
+			AND (
+				($2<>'' AND (backend_kind=$2 OR backend_id=$2))
+				OR
+				($3<>'' AND backend_kind='' AND backend_id='' AND provider=$3)
+			)
+		ORDER BY
+			CASE
+				WHEN $2<>'' AND backend_id=$2 AND backend_kind=$2 THEN 3
+				WHEN $2<>'' AND backend_id=$2 THEN 2
+				WHEN $2<>'' AND backend_kind=$2 THEN 1
+				ELSE 0
+			END DESC,
+			CASE WHEN $3<>'' AND provider=$3 THEN 1 ELSE 0 END DESC,
+			backend_id,
+			backend_kind,
+			provider
+		LIMIT 1`, s.organization, backend, provider))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return providercapacity.Outage{}, false, nil
+	}
+	if err != nil {
+		return providercapacity.Outage{}, false, mapError(ctx, err)
+	}
+	return item, true, nil
+}
+
 func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapacity.Outage) (providercapacity.Outage, error) {
 	scope := outage.Scope.Normalize()
 	if err := scope.Validate(); err != nil || outage.DetectedAt.IsZero() || outage.LastObservedAt.IsZero() || outage.ProbeAttempts < 0 || outage.ProbeFencingToken < 0 {
@@ -446,6 +482,7 @@ func (s *session) ReleaseProviderOutageProbe(ctx context.Context, scope provider
 			probe_fencing_token=0,
 			probe_claimed_at=NULL,
 			probe_expires_at=NULL,
+			next_probe_at=CASE WHEN resume_at IS NOT NULL AND resume_at>$5 THEN $5 ELSE next_probe_at END,
 			updated_at=$5
 		WHERE organization_id=$1
 			AND backend_id=$2
@@ -646,7 +683,7 @@ func (s *session) DeleteProviderOutage(ctx context.Context, scope providercapaci
 		return providercapacity.Outage{}, false, claimstore.ErrInvalidCandidateFact
 	}
 	row, err := scanProviderOutage(s.db.QueryRow(ctx, `DELETE FROM provider_outages
-		WHERE organization_id=$1 AND backend_id=$2 AND backend_kind=$3 AND ($4='' OR provider='' OR provider=$4)
+		WHERE organization_id=$1 AND backend_id=$2 AND backend_kind=$3 AND provider=$4
 		RETURNING `+providerOutageColumns,
 		s.organization, scope.BackendID, scope.BackendKind, scope.Provider))
 	if errors.Is(err, pgx.ErrNoRows) {

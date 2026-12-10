@@ -219,12 +219,12 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			return nil
 
 		case "observe_status":
-			existing, found, err := w.MatchingProviderOutage(ctx, outageScope)
-			if err != nil || !found {
+			observed, err := requiredObservedOutage(mutation, "Provider outage status observation")
+			if err != nil {
 				return err
 			}
-			observed, err := observedOutageCondition(existing, mutation)
-			if err != nil {
+			existing, found, err := w.MatchingProviderOutage(ctx, outageScope)
+			if err != nil || !found {
 				return err
 			}
 			if existing.ProbeIssueID != "" || !matchesObservedOutage(existing, observed) {
@@ -393,16 +393,10 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 		case "recover":
 			var observed claimstore.ProviderOutageObserved
 			if !mutation.CapacityProbe {
-				if mutation.ExpectedDetectedAt == nil || mutation.ExpectedDetectedAt.IsZero() ||
-					mutation.ExpectedProbeAttempts == nil || *mutation.ExpectedProbeAttempts < 0 ||
-					mutation.ExpectedUpdatedAt == nil || mutation.ExpectedUpdatedAt.IsZero() {
-					return hubapi.NativePublicInvalid("Live-status provider outage recovery requires expected_detected_at, expected_probe_attempts and expected_updated_at")
-				}
-				observed = claimstore.ProviderOutageObserved{
-					DetectedAt:       mutation.ExpectedDetectedAt.UTC(),
-					ProbeAttempts:    *mutation.ExpectedProbeAttempts,
-					HasProbeAttempts: true,
-					UpdatedAt:        mutation.ExpectedUpdatedAt.UTC(),
+				var err error
+				observed, err = requiredObservedOutage(mutation, "Live-status provider outage recovery")
+				if err != nil {
+					return err
 				}
 			}
 			deleted, found, err := w.RecoverProviderOutage(ctx, outageScope, probeOwner, observed, mutation.CapacityProbe, now)
@@ -440,26 +434,18 @@ func clearProbeClaim(outage *providercapacity.Outage) {
 	outage.ProbeExpiresAt = time.Time{}
 }
 
-func observedOutageCondition(existing providercapacity.Outage, mutation tracker.ProviderOutageMutation) (claimstore.ProviderOutageObserved, error) {
-	observed := claimstore.ProviderOutageObserved{
-		DetectedAt:       existing.DetectedAt.UTC(),
-		ProbeAttempts:    existing.ProbeAttempts,
+func requiredObservedOutage(mutation tracker.ProviderOutageMutation, operation string) (claimstore.ProviderOutageObserved, error) {
+	if mutation.ExpectedDetectedAt == nil || mutation.ExpectedDetectedAt.IsZero() ||
+		mutation.ExpectedProbeAttempts == nil || *mutation.ExpectedProbeAttempts < 0 ||
+		mutation.ExpectedUpdatedAt == nil || mutation.ExpectedUpdatedAt.IsZero() {
+		return claimstore.ProviderOutageObserved{}, hubapi.NativePublicInvalid(operation + " requires expected_detected_at, expected_probe_attempts and expected_updated_at")
+	}
+	return claimstore.ProviderOutageObserved{
+		DetectedAt:       mutation.ExpectedDetectedAt.UTC(),
+		ProbeAttempts:    *mutation.ExpectedProbeAttempts,
 		HasProbeAttempts: true,
-		UpdatedAt:        existing.UpdatedAt.UTC(),
-	}
-	if mutation.ExpectedDetectedAt != nil && !mutation.ExpectedDetectedAt.IsZero() {
-		observed.DetectedAt = mutation.ExpectedDetectedAt.UTC()
-	}
-	if mutation.ExpectedProbeAttempts != nil {
-		if *mutation.ExpectedProbeAttempts < 0 {
-			return claimstore.ProviderOutageObserved{}, hubapi.NativePublicInvalid("expected_probe_attempts must be non-negative")
-		}
-		observed.ProbeAttempts = *mutation.ExpectedProbeAttempts
-	}
-	if mutation.ExpectedUpdatedAt != nil && !mutation.ExpectedUpdatedAt.IsZero() {
-		observed.UpdatedAt = mutation.ExpectedUpdatedAt.UTC()
-	}
-	return observed, nil
+		UpdatedAt:        mutation.ExpectedUpdatedAt.UTC(),
+	}, nil
 }
 
 func matchesObservedOutage(existing providercapacity.Outage, observed claimstore.ProviderOutageObserved) bool {
@@ -486,7 +472,7 @@ func ClaimTenantProviderOutageProbe(
 	now time.Time,
 	expiresAt time.Time,
 ) error {
-	outage, matched, err := matchingProviderOutageForReport(ctx, w, report)
+	outage, matched, err := w.MatchingProviderOutageForReport(ctx, report)
 	if err != nil || !matched {
 		return err
 	}
@@ -507,15 +493,35 @@ func ClaimTenantProviderOutageProbe(
 	return nil
 }
 
-func matchingProviderOutageForReport(ctx context.Context, r claimstore.ProviderOutageReader, report providercapacity.Report) (providercapacity.Outage, bool, error) {
-	outages, err := r.ListProviderOutages(ctx)
-	if err != nil {
-		return providercapacity.Outage{}, false, err
+func RetireTenantProviderOutageProbe(
+	ctx context.Context,
+	w tenantstore.Writer,
+	oldReport providercapacity.Report,
+	keepReport *providercapacity.Report,
+	issueID string,
+	runnerID string,
+	leaseID string,
+	fencingToken int64,
+	now time.Time,
+) error {
+	outage, matched, err := w.MatchingProviderOutageForReport(ctx, oldReport)
+	if err != nil || !matched {
+		return err
 	}
-	for _, outage := range outages {
-		if outage.Scope.MatchesReport(report) {
-			return outage, true, nil
-		}
+	if keepReport != nil && outage.Scope.MatchesReport(*keepReport) {
+		return nil
 	}
-	return providercapacity.Outage{}, false, nil
+	if !outage.ProbeClaimActive(now) || outage.ProbeLeaseID != leaseID || outage.ProbeFencingToken != fencingToken {
+		return nil
+	}
+	_, err = w.ReleaseProviderOutageProbe(ctx, outage.Scope, claimstore.ProviderOutageProbeOwner{
+		IssueID:      issueID,
+		RunnerID:     runnerID,
+		LeaseID:      leaseID,
+		FencingToken: fencingToken,
+	}, now)
+	if errors.Is(err, claimstore.ErrProviderProbeNotOwned) {
+		return nil
+	}
+	return err
 }

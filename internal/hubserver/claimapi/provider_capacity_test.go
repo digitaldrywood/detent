@@ -56,6 +56,10 @@ func (f *fakeProviderStore) ListProviderOutages(context.Context) ([]providercapa
 	return nil, nil
 }
 
+func (f *fakeProviderStore) MatchingProviderOutageForReport(context.Context, providercapacity.Report) (providercapacity.Outage, bool, error) {
+	return providercapacity.Outage{}, false, nil
+}
+
 func TestSelectTenantProviderRequirement(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)

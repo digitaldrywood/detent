@@ -352,14 +352,30 @@ func (s *Service) setLeaseProviderPhase(ctx context.Context, w tenantstore.Write
 	if active.Role != phase.Expected.Role || active.Backend != phase.Expected.Backend {
 		return claimapi.ProviderWait("provider_phase_changed", "Current provider permit differs from the phase being retired")
 	}
-	if err := w.DropProviderReservation(ctx, id); err != nil || release {
+	now := s.deps.Clock().UTC()
+	if err := w.DropProviderReservation(ctx, id); err != nil {
 		return err
+	}
+	if release {
+		if !found {
+			return nil
+		}
+		return claimapi.RetireTenantProviderOutageProbe(
+			ctx,
+			w,
+			current.Reservation.Report,
+			nil,
+			"",
+			scope.Credential.Runner.RunnerID,
+			lease.LeaseID,
+			lease.FencingToken,
+			now,
+		)
 	}
 	item, err := w.WorkItemByID(ctx, scope.Project, lease.IssueID)
 	if err != nil {
 		return err
 	}
-	now := s.deps.Clock().UTC()
 	reservation, err := claimapi.SelectTenantProviderRequirementForLease(
 		ctx,
 		w,
@@ -376,6 +392,21 @@ func (s *Service) setLeaseProviderPhase(ctx context.Context, w tenantstore.Write
 	}
 	if err := w.CreateProviderReservation(ctx, claimstore.ProviderReservation{OrganizationID: scope.Organization, LeaseID: id, Reservation: reservation}); err != nil {
 		return err
+	}
+	if found {
+		if err := claimapi.RetireTenantProviderOutageProbe(
+			ctx,
+			w,
+			current.Reservation.Report,
+			&reservation.Report,
+			string(item.NativeID),
+			scope.Credential.Runner.RunnerID,
+			lease.LeaseID,
+			lease.FencingToken,
+			now,
+		); err != nil {
+			return err
+		}
 	}
 	return claimapi.ClaimTenantProviderOutageProbe(
 		ctx,
