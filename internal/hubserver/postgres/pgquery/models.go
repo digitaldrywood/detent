@@ -5846,18 +5846,34 @@ type RunnerWorkspaceReport struct {
 	Isolation      string
 }
 
-type ScheduledCiDecision struct {
+type ScheduledCiClassificationClaim struct {
 	OrganizationID tracker.OrganizationID
 	ProjectID      tracker.ProjectID
-	Repository     string
-	HeadSHA        string
-	RunID          string
-	RunAttempt     string
-	JobID          string
-	Outcome        string
-	Target         string
-	Reason         string
-	CreatedAt      time.Time
+	JobKey         string
+	ReceiptID      string
+	ExpiresAt      time.Time
+}
+
+type ScheduledCiDecision struct {
+	OrganizationID          tracker.OrganizationID
+	ProjectID               tracker.ProjectID
+	Repository              string
+	HeadSHA                 string
+	RunID                   string
+	RunAttempt              string
+	JobID                   string
+	Outcome                 string
+	Target                  string
+	Reason                  string
+	CreatedAt               time.Time
+	CollaborationBytes      int64
+	ProjectStorageAccounted bool
+}
+
+type ScheduledCiProjectStorage struct {
+	OrganizationID     tracker.OrganizationID
+	ProjectID          tracker.ProjectID
+	CollaborationBytes int64
 }
 
 type SchedulerEventHead struct {
