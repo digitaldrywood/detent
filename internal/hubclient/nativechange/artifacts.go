@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -683,6 +684,22 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 	return nil
 }
 
+func (a *nativeArtifacts) checkPendingUploadsLocked(ctx context.Context, native *api.NativeClient, kinds ...string) error {
+	pending, err := native.AttemptPendingArtifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID), a.reservation.AttemptID)
+	if err != nil {
+		return fmt.Errorf("read pending artifact uploads: %w", err)
+	}
+	for _, upload := range pending {
+		if upload.Scope != a.reservation.Scope || !slices.Contains(kinds, upload.Kind) {
+			continue
+		}
+		if upload.ServiceID != a.reservation.ServiceID {
+			return fmt.Errorf("reconcile pending %s artifact on service %s: service does not match configured service %s: %w", upload.Kind, upload.ServiceID, a.reservation.ServiceID, artifact.ErrConflict)
+		}
+	}
+	return nil
+}
+
 func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *api.NativeClient, attemptID, spoolDir string) error {
 	refs, err := native.AttemptArtifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID), a.reservation.AttemptID)
 	if err != nil {
@@ -707,6 +724,9 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 				diffRefs[ref.ArtifactID] = ref
 			}
 		}
+	}
+	if err := a.checkPendingUploadsLocked(ctx, native, "log", "diff"); err != nil {
+		return err
 	}
 	if len(logRefs) > 0 || a.log.ArtifactID != "" {
 		u, err := a.client.Reserve(ctx, a.reservation)
@@ -1004,7 +1024,10 @@ func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string
 	if err := a.reconcileWithHubLocked(ctx, native, e.data.AttemptID, spoolDir); err != nil {
 		return err
 	}
-	if a.restored && a.log.ArtifactID == "" {
+	if (a.restored || reconnecting) && a.log.State != "complete" {
+		a.incomplete = true
+	}
+	if (a.restored || reconnecting) && a.log.ArtifactID == "" {
 		if err := markPendingLogSegmentOffset(spoolDir); err != nil {
 			return err
 		}
@@ -1076,6 +1099,11 @@ func (e *nativeExecution) appendArtifactLog(ctx context.Context, delta string, u
 
 func (a *nativeArtifacts) flush(ctx context.Context, native *api.NativeClient, final bool) (resultErr error) {
 	if a.log.ArtifactID == "" {
+		if native != nil {
+			if err := a.checkPendingUploadsLocked(ctx, native, "log"); err != nil {
+				return err
+			}
+		}
 		u, err := a.client.Reserve(ctx, a.reservation)
 		if err != nil {
 			return err
@@ -1378,6 +1406,11 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 	}
 	if a.diff.State != "complete" {
 		if a.diff.ArtifactID == "" {
+			if native != nil {
+				if err := a.checkPendingUploadsLocked(ctx, native, "diff"); err != nil {
+					return err
+				}
+			}
 			r := a.reservation
 			r.Kind, r.Key = "diff", e.data.AttemptID+":diff"
 			u, err := a.client.Reserve(ctx, r)
