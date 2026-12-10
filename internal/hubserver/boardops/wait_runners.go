@@ -513,7 +513,8 @@ func (s *Service) checkRunnerWaitForChanges(
 				}
 				diff := diffWaitState(workingStates[idx], d.State)
 				if len(diff) == 0 {
-					diff = slices.Clone(d.ChangedFields)
+					since = d.Sequence
+					continue
 				}
 				workingStates[idx] = toWaitState(d.State)
 				changes = append(changes, operatortool.RunnerChange{

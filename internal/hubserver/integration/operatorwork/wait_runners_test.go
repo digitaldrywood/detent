@@ -288,6 +288,20 @@ func TestWaitForRunnerChangesIdleHeartbeatAndLeaseRenewal(t *testing.T) {
 	token := seedRunnerWaitAdmin(t, h, "admin", "admin@example.test", "runner-idle-admin", "admin", "admin")
 	r1 := seedWaitRunner(t, h, "idle_1", 4, "0.209.0")
 	r2 := seedWaitRunner(t, h, "idle_2", 2, "0.209.0")
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		id, err := w.RunnerIdentity(t.Context(), r2.runnerID)
+		if err != nil {
+			return err
+		}
+		id.Availability = runnerstore.Availability{
+			Timezone:    "UTC",
+			Windows:     []string{"Mon-Fri 09:00-17:00"},
+			WindowSlots: map[string]int{"Mon-Fri 09:00-17:00": 2},
+		}
+		return w.UpdateRunnerRouting(t.Context(), id.Revision, id)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	lease := seedRunnerActiveLease(t, h, r1, 101, "lease_idle_1")
 
 	mcpPath := hubfixture.MCPPath(h.Primary)
@@ -353,6 +367,17 @@ func TestWaitForRunnerChangesIdleHeartbeatAndLeaseRenewal(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("lease renew %d: %v", step, err)
 		}
+	}
+
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		id, err := w.RunnerIdentity(t.Context(), r2.runnerID)
+		if err != nil {
+			return err
+		}
+		id.Tags = []string{"rollout-canary"}
+		return w.UpdateRunnerRouting(t.Context(), id.Revision, id)
+	}); err != nil {
+		t.Fatalf("tag-only routing edit on windowed runner: %v", err)
 	}
 
 	var seqAfterIdle int64
@@ -572,14 +597,41 @@ func TestWaitForRunnerChangesOfflineAndReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	fromBefore := decodeRunnerWaitMCPResult(t, fromBeforeReply)
-	if len(fromBefore.Changes) != 1 || fromBefore.Changes[0].ConnectionStatus != "online" || !slices.Contains(fromBefore.Changes[0].ChangedFields, "connection_status") {
-		t.Fatalf("resume across offline+reconnect = %+v, want reconnect change", fromBefore)
+	if len(fromBefore.Changes) != 2 {
+		t.Fatalf("resume across offline+reconnect = %+v, want 2 changes (offline then online)", fromBefore)
+	}
+	if fromBefore.Changes[0].ConnectionStatus != "offline" || !slices.Contains(fromBefore.Changes[0].ChangedFields, "connection_status") {
+		t.Fatalf("first resume change = %+v, want connection_status=offline", fromBefore.Changes[0])
+	}
+	if fromBefore.Changes[1].ConnectionStatus != "online" || !slices.Contains(fromBefore.Changes[1].ChangedFields, "connection_status") {
+		t.Fatalf("second resume change = %+v, want connection_status=online", fromBefore.Changes[1])
+	}
+	if fromBefore.Changes[0].Sequence >= fromBefore.Changes[1].Sequence {
+		t.Fatalf("resume sequences = %d, %d; want strictly increasing", fromBefore.Changes[0].Sequence, fromBefore.Changes[1].Sequence)
 	}
 }
 
 func TestWaitForRunnerChangesAccessControlAndRevocation(t *testing.T) {
 	t.Parallel()
-	h := hubfixture.NewHostedSecurity(t)
+	var mu sync.Mutex
+	var waitTimers []chan time.Time
+	h, _ := newHostedRunnerWait(t, func(cfg *hubfixture.Config) {
+		*cfg = hubserver.WithDeps(*cfg, hubdeps.Deps{
+			DashboardDelivery: &hubdeps.DashboardDelivery{
+				NewTimer: func(dur time.Duration) hubdeps.Timer {
+					if dur == 25*time.Second {
+						ch := make(chan time.Time, 1)
+						mu.Lock()
+						waitTimers = append(waitTimers, ch)
+						mu.Unlock()
+						return hubdeps.Timer{C: ch, Reset: func(time.Duration) {}, Stop: func() {}}
+					}
+					timer := time.NewTimer(dur)
+					return hubdeps.Timer{C: timer.C, Reset: func(d time.Duration) { timer.Reset(d) }, Stop: func() { timer.Stop() }}
+				},
+			},
+		})
+	})
 	adminToken := seedRunnerWaitAdmin(t, h, "admin", "admin@example.test", "runner-auth-admin", "admin", "admin")
 	readToken := seedRunnerWaitAdmin(t, h, "reader", "reader@example.test", "runner-auth-read", "admin", "read")
 	viewerToken := seedRunnerWaitAdmin(t, h, "viewer", "viewer@example.test", "runner-auth-viewer", "viewer", "admin")
@@ -616,7 +668,6 @@ func TestWaitForRunnerChangesAccessControlAndRevocation(t *testing.T) {
 	}
 	bootstrap := decodeRunnerWaitMCPResult(t, bootstrapReply)
 
-	// Start a live wait and revoke the caller's credential mid-wait; delivery must fail closed.
 	waitSec := 25
 	liveReplyCh := make(chan hubfixture.MCPReply, 1)
 	liveErrCh := make(chan error, 1)
@@ -633,12 +684,20 @@ func TestWaitForRunnerChangesAccessControlAndRevocation(t *testing.T) {
 		liveReplyCh <- reply
 	}()
 
+	testenv.WaitUntil(t, t.Context(), func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(waitTimers) == 0 {
+			return fmt.Errorf("waiting for live runner waiter registration")
+		}
+		return nil
+	})
+
 	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
 		return w.RevokeAccessCredential(t.Context(), "key_"+adminToken, h.Now().UTC())
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Trigger a runner transition so delivery immediately re-checks the revoked waiter.
 	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
 		id, err := w.RunnerIdentity(t.Context(), r1.runnerID)
 		if err != nil {

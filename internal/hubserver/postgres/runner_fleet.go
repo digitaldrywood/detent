@@ -477,16 +477,19 @@ func (s *session) AssignRunnerLease(ctx context.Context, row runnerstore.LeaseAs
 }
 
 func (s *session) UpdateRunnerIdentity(ctx context.Context, row runnerstore.Identity) error {
-	fields, err := runnerfleet.UpdateRunnerIdentityTracked(ctx, s.transactionHandle(), row, s.flushesBoardDeltas && !s.readOnly)
+	fields, prior, err := runnerfleet.UpdateRunnerIdentityTracked(ctx, s.transactionHandle(), row, s.changeClock(), s.flushesBoardDeltas && !s.readOnly)
 	if err != nil {
 		return err
+	}
+	if prior != nil {
+		s.markRunnerPriorState(row.RunnerID, *prior)
 	}
 	s.markRunnerChanged(row.RunnerID, fields...)
 	return nil
 }
 
 func (s *session) UpdateRunnerRouting(ctx context.Context, expectedRevision int64, row runnerstore.Identity) error {
-	fields, err := runnerfleet.UpdateRunnerRoutingTracked(ctx, s.transactionHandle(), expectedRevision, row, s.flushesBoardDeltas && !s.readOnly)
+	fields, err := runnerfleet.UpdateRunnerRoutingTracked(ctx, s.transactionHandle(), expectedRevision, row, s.changeClock(), s.flushesBoardDeltas && !s.readOnly)
 	if err != nil {
 		return err
 	}
@@ -550,6 +553,19 @@ func (s *session) ReplaceProviderCapacityDeclarations(ctx context.Context, decla
 	return runnerfleet.ReplaceProviderCapacityDeclarations(ctx, s.transactionHandle(), declarations, now)
 }
 
+func (s *session) changeClock() time.Time {
+	if s.leaseClock != nil {
+		return s.leaseClock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *session) markRunnerPriorState(runnerID string, state runnerstore.ObservedState) {
+	if s.flushesBoardDeltas && !s.readOnly {
+		s.runnerChanges.MarkPrior(runnerID, state)
+	}
+}
+
 func (s *session) markRunnerChanged(runnerID string, fields ...string) {
 	if s.flushesBoardDeltas && !s.readOnly && len(fields) > 0 {
 		s.runnerChanges.Mark(runnerID, fields...)
@@ -572,11 +588,7 @@ func (s *session) flushRunnerDeltas(ctx context.Context) (bool, error) {
 	if !s.flushesBoardDeltas || s.readOnly {
 		return false, nil
 	}
-	now := time.Now().UTC()
-	if s.leaseClock != nil {
-		now = s.leaseClock().UTC()
-	}
-	return s.runnerChanges.Flush(ctx, s.transactionHandle(), now)
+	return s.runnerChanges.Flush(ctx, s.transactionHandle(), s.changeClock())
 }
 
 func (s *session) RunnerChangeDeliveryState(ctx context.Context, subjects []viewstore.BoardDeliverySubject, now time.Time) (runnerstore.RunnerDeliveryState, error) {
