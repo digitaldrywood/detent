@@ -215,20 +215,20 @@ func (s *Store) RefuseRunnerLifecycle(ctx context.Context, id string, report run
 	if err != nil {
 		return err
 	}
-	var oldestAccepted, retiredThrough int64
-	var evictedRefusal bool
-	if err := s.db.QueryRow(ctx, `SELECT COALESCE(t.sequence,0),
- COALESCE(f.accepted_through_sequence,0),COALESCE($4::bigint <@ f.refused_sequences,false)
- FROM (SELECT MIN(sequence) AS sequence FROM runner_lifecycle_transitions
-       WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3 AND accepted_slot IS NOT NULL) t
- LEFT JOIN runner_lifecycle_process_fences f ON f.organization_id=$1 AND f.runner_id=$2 AND f.process_id=$3`, s.organization, id, report.ProcessID, report.Sequence).Scan(&oldestAccepted, &retiredThrough, &evictedRefusal); err != nil {
+	var hasRetainedAccepted, evictedAccepted, evictedRefusal bool
+	var retiredThrough int64
+	if err := s.db.QueryRow(ctx, `SELECT
+ EXISTS (SELECT 1 FROM runner_lifecycle_transitions
+         WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3 AND accepted_slot IS NOT NULL),
+ COALESCE(f.accepted_through_sequence,0),
+ COALESCE($4::bigint <@ f.accepted_sequences,false),
+ COALESCE($4::bigint <@ f.refused_sequences,false)
+ FROM (SELECT 1) _
+ LEFT JOIN runner_lifecycle_process_fences f ON f.organization_id=$1 AND f.runner_id=$2 AND f.process_id=$3`, s.organization, id, report.ProcessID, report.Sequence).Scan(&hasRetainedAccepted, &retiredThrough, &evictedAccepted, &evictedRefusal); err != nil {
 		return s.mapError(ctx, err)
 	}
-	hasAccepted := oldestAccepted > 0 || retiredThrough > 0
-	if oldestAccepted > 0 && report.Sequence < oldestAccepted || oldestAccepted == 0 && report.Sequence <= retiredThrough {
-		return nil
-	}
-	if evictedRefusal {
+	hasAccepted := hasRetainedAccepted || retiredThrough > 0
+	if evictedAccepted || evictedRefusal {
 		return nil
 	}
 	slots, err := s.refusalSlots(ctx, id)
@@ -439,6 +439,15 @@ func lifecycleArgs(organization string, id string, next runnerLifecycle) []any {
 
 func (s *Store) storeRunnerLifecycle(ctx context.Context, id string, next *runnerLifecycle, digest string) error {
 	next.acceptedHistorySlot = (next.acceptedHistorySlot + 1) % 64
+	if _, err := s.db.Exec(ctx, `INSERT INTO runner_lifecycle_process_fences(organization_id,runner_id,process_id,accepted_through_sequence,accepted_sequences)
+ SELECT organization_id,runner_id,process_id,GREATEST(sequence,coalesced_through_sequence),int8multirange(int8range(sequence,GREATEST(sequence,coalesced_through_sequence),'[]'))
+ FROM runner_lifecycle_transitions
+ WHERE organization_id=$1 AND runner_id=$2 AND accepted_slot=$3
+ ON CONFLICT(organization_id,runner_id,process_id) DO UPDATE SET
+ accepted_through_sequence=GREATEST(runner_lifecycle_process_fences.accepted_through_sequence,EXCLUDED.accepted_through_sequence),
+ accepted_sequences=runner_lifecycle_process_fences.accepted_sequences+EXCLUDED.accepted_sequences`, s.organization, id, next.acceptedHistorySlot); err != nil {
+		return s.mapError(ctx, err)
+	}
 	transitionCoalescedDigest := ""
 	if digest != "" {
 		transitionCoalescedDigest = next.coalescedDigest

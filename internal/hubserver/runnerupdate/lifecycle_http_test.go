@@ -600,6 +600,7 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 		for _, tc := range []struct {
 			name           string
 			handoff        bool
+			acceptedCount  int
 			higherSequence int64
 			higherCount    int
 		}{
@@ -609,6 +610,8 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 			{name: "same modulo slot", higherSequence: 66, higherCount: 1},
 			{name: "higher refusal before handoff", higherSequence: 66, higherCount: 1, handoff: true},
 			{name: "after refusal eviction", higherSequence: 4, higherCount: 65},
+			{name: "after accepted eviction", acceptedCount: 64},
+			{name: "after accepted eviction and handoff", acceptedCount: 64, handoff: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f := newReceiptFixture(t)
@@ -642,6 +645,18 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 					ready := start
 					ready.Sequence, ready.State = 3, runnerauth.LifecycleReady
 					post(ready, http.StatusNoContent)
+					wantOwner := ready
+					for offset := range tc.acceptedCount {
+						next := start
+						next.Sequence = 4 + int64(offset)
+						if offset%2 == 0 {
+							next.State = runnerauth.LifecycleDraining
+						} else {
+							next.State = runnerauth.LifecycleReady
+						}
+						post(next, http.StatusNoContent)
+						wantOwner = next
+					}
 					higher := start
 					higher.Sequence = tc.higherSequence
 					for offset := range tc.higherCount {
@@ -649,7 +664,6 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 						refused.Sequence = tc.higherSequence + int64(offset)
 						post(refused, http.StatusConflict)
 					}
-					wantOwner := ready
 					if tc.handoff {
 						wantOwner = start
 						wantOwner.ProcessID = "replacement"
@@ -675,8 +689,12 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 						}
 						accepted = accepted[expectedRefusals:]
 					}
-					if len(accepted) != 2 || accepted[0].LifecycleReport != ready || accepted[0].Refusal != "" || accepted[1].LifecycleReport != start || accepted[1].Refusal != "" {
-						t.Fatalf("expected accepted start and ready: %+v", history)
+					if tc.acceptedCount == 0 {
+						if len(accepted) != 2 || accepted[0].LifecycleReport != ready || accepted[0].Refusal != "" || accepted[1].LifecycleReport != start || accepted[1].Refusal != "" {
+							t.Fatalf("expected accepted start and ready: %+v", history)
+						}
+					} else if len(history) != 64 || history[0].LifecycleReport != wantOwner || history[0].Refusal != "" {
+						t.Fatalf("expected 64 retained accepted rows with head %+v, got len=%d head=%+v", wantOwner, len(history), history[0])
 					}
 					gap := start
 					gap.Sequence, gap.State = 2, runnerauth.LifecycleDraining
@@ -693,6 +711,9 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 						t.Fatalf("gap refusal altered prior history: got=%+v want=%+v", refused[1:], history)
 					}
 					post(gap, http.StatusConflict)
+					if tc.acceptedCount > 0 {
+						post(start, http.StatusConflict)
+					}
 					if tc.higherCount > 0 {
 						post(higher, http.StatusConflict)
 						higher.State = runnerauth.LifecycleDraining

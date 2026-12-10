@@ -5278,6 +5278,7 @@ type RunnerLifecycleProcessFence struct {
 	RefusedThroughSequence  int64
 	StartRefused            bool
 	RefusedSequences        pgtype.Multirange[pgtype.Range[pgtype.Int8]]
+	AcceptedSequences       pgtype.Multirange[pgtype.Range[pgtype.Int8]]
 }
 
 type RunnerLifecycleTransition struct {
