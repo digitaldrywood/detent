@@ -37,6 +37,7 @@ type Waiter struct {
 	sequence     int64
 	grantVersion string
 	key          []byte
+	revalidate   func(context.Context, hubscope.NativeScope) (hubscope.NativeScope, error)
 	done         chan WaitOutcome
 	sent         bool
 }
@@ -77,9 +78,10 @@ type WaitRegistration struct {
 }
 
 type WaitHooks struct {
-	WorkPage *workpage.Service
-	Register func(WaitRegistration) (done <-chan struct{}, remove func(), ok bool)
-	NewTimer func(time.Duration) (<-chan time.Time, func())
+	WorkPage   *workpage.Service
+	Register   func(WaitRegistration) (done <-chan struct{}, remove func(), ok bool)
+	NewTimer   func(time.Duration) (<-chan time.Time, func())
+	Revalidate func(context.Context, hubscope.NativeScope) (hubscope.NativeScope, error)
 }
 
 type waitCheckOutput struct {
@@ -185,6 +187,7 @@ func (s *Service) ExecuteWaitForChanges(ctx context.Context, call operatortool.C
 		sequence:     out.sequence,
 		grantVersion: out.grantVersion,
 		key:          key,
+		revalidate:   hooks.Revalidate,
 		done:         make(chan WaitOutcome, 1),
 	}
 	subDone, remove, ok := hooks.Register(WaitRegistration{
@@ -230,6 +233,11 @@ func (s *Service) ExecuteWaitForChanges(ctx context.Context, call operatortool.C
 			return operatortool.EncodeResult(outcome.Result)
 		default:
 		}
+		if hooks.Revalidate != nil {
+			if _, err := hooks.Revalidate(ctx, out.scope); err != nil {
+				return operatortool.Result{}, safeWaitError(err)
+			}
+		}
 		seq, grant := waiter.Position()
 		encoded, err := workpage.EncodeWaitCursor(hooks.WorkPage.NewWaitCursor(waitPageCaller(out.scope), scope.Project, canonicalIDs, seq, grant), key)
 		if err != nil {
@@ -247,6 +255,13 @@ func (s *Service) ExecuteWaitForChanges(ctx context.Context, call operatortool.C
 
 func (s *Service) DeliverBoardWaiter(ctx context.Context, scope hubscope.NativeScope, w *Waiter, pageSize int, wp *workpage.Service) (int64, string, bool, bool, error) {
 	seq, grant := w.Position()
+	if w.revalidate != nil {
+		var err error
+		scope, err = w.revalidate(ctx, scope)
+		if err != nil {
+			return seq, grant, false, false, err
+		}
+	}
 	out, err := s.checkWaitForChanges(ctx, scope, w.workItems, w.canonicalIDs, seq, grant, true, false, false, min(pageSize, corestore.MaxPageSize), 1, w.key, wp)
 	if err != nil {
 		return seq, grant, false, false, err
@@ -499,7 +514,11 @@ func safeWaitError(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	if errors.Is(err, accessstore.ErrDenied) {
+	var refusal *apikey.Refusal
+	if errors.As(err, &refusal) {
+		return refusal
+	}
+	if errors.Is(err, operatortool.ErrAccessDenied) || errors.Is(err, accessstore.ErrDenied) {
 		return operatortool.ErrAccessDenied
 	}
 	if errors.Is(err, corestore.ErrNotFound) {

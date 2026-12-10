@@ -292,6 +292,11 @@ func (e accessKeyExecutor) Execute(ctx context.Context, call operatortool.Call) 
 	if err != nil {
 		return operatortool.Result{}, err
 	}
+	if call.Name == operatortool.WaitForChanges {
+		if err := e.revalidateWaitAccess(ctx, org, args); err != nil {
+			return operatortool.Result{}, err
+		}
+	}
 	if call.Name == operatortool.UploadAttachment || call.Name == operatortool.ReadAttachment || call.Name == operatortool.ReadAttachmentMetadata {
 		var authorized struct {
 			EntryUpload     bool              `json:"entry_upload"`
@@ -337,6 +342,33 @@ func (e accessKeyExecutor) Execute(ctx context.Context, call operatortool.Call) 
 		raw = response.body.Bytes()
 	}
 	return operatortool.Result{Content: raw}, nil
+}
+
+func (e accessKeyExecutor) revalidateWaitAccess(ctx context.Context, org Organization, args map[string]json.RawMessage) error {
+	currentKey, err := e.current(ctx)
+	if err != nil {
+		if errors.Is(err, ErrNoSession) || errors.Is(err, sql.ErrNoRows) {
+			return operatortool.ErrAccessDenied
+		}
+		return err
+	}
+	claims, err := e.service.keyClaims(ctx, currentKey, org, http.MethodPost, "/internal/v1/keys/call", nil)
+	if err != nil {
+		return err
+	}
+	if claims.Key == nil || !apikey.HasScope([]string{string(claims.Key.Permission)}, apikey.ScopeRead) {
+		return &apikey.Refusal{Code: "key_permission_denied", Message: "The key permission does not allow this call"}
+	}
+	var projectID string
+	if rawProject, ok := args["project_id"]; ok {
+		if err := json.Unmarshal(rawProject, &projectID); err != nil {
+			return operatortool.ErrInvalidArguments
+		}
+	}
+	if projectID != "" && !claims.Key.Allows(projectID) {
+		return &apikey.Refusal{Code: "key_project_denied", Message: "The project is outside this key's access context"}
+	}
+	return nil
 }
 
 func (s *Service) keyOrganizationsJSON(c echo.Context) error {

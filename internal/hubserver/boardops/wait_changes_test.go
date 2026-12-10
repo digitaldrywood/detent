@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/explain"
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
@@ -722,5 +723,96 @@ func TestWaitForChangesDeliversRelationshipsOnlyCardDelta(t *testing.T) {
 	ch := replayed.Changes[0]
 	if ch.WorkItemID != "wi_dep" || ch.Sequence != depSeq || ch.Topic != "card" || ch.Kind != "upsert" || ch.Status != viewstore.BoardDeltaRelationshipsOnly {
 		t.Fatalf("change = %+v, want relationships card upsert for wi_dep at seq %d", ch, depSeq)
+	}
+}
+
+func TestWaitForChangesRevalidateRejectsRevokedKeyOnDeliveryAndTimeout(t *testing.T) {
+	t.Parallel()
+	revokedErr := &apikey.Refusal{Code: "key_inactive", Message: "The key is expired or revoked"}
+
+	for _, tc := range []struct {
+		name      string
+		trigger   string
+		wantCode  string
+		wantError error
+	}{
+		{name: "revoked before change delivery", trigger: "change", wantCode: "key_inactive"},
+		{name: "revoked before idle timeout", trigger: "timeout", wantCode: "key_inactive"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			svc, wp, repo, scope, ctx := newFakeWaitEnv(t)
+			var registered WaitRegistration
+			regCh := make(chan struct{}, 1)
+			timerCh := make(chan time.Time, 1)
+			subDone := make(chan struct{})
+
+			hooks := WaitHooks{
+				WorkPage: wp,
+				Register: func(reg WaitRegistration) (<-chan struct{}, func(), bool) {
+					registered = reg
+					regCh <- struct{}{}
+					return subDone, func() {}, true
+				},
+				NewTimer: func(time.Duration) (<-chan time.Time, func()) {
+					return timerCh, func() {}
+				},
+				Revalidate: func(context.Context, hubscope.NativeScope) (hubscope.NativeScope, error) {
+					return hubscope.NativeScope{}, revokedErr
+				},
+			}
+
+			waitSec := 5
+			rawArgs, err := json.Marshal(operatortool.WaitForChangesArguments{
+				ProjectID:      string(scope.Project),
+				WorkItemIDs:    []string{"wi_selected"},
+				TimeoutSeconds: &waitSec,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			type callRes struct {
+				res operatortool.Result
+				err error
+			}
+			done := make(chan callRes, 1)
+			go func() {
+				res, err := svc.ExecuteWaitForChanges(ctx, operatortool.Call{
+					Name:      operatortool.WaitForChanges,
+					Arguments: rawArgs,
+				}, hooks)
+				done <- callRes{res: res, err: err}
+			}()
+
+			<-regCh
+			if tc.trigger == "change" {
+				repo.appendDelta(viewstore.BoardDelta{
+					WorkItemID:     "wi_selected",
+					Topic:          "work_item",
+					EntityID:       "wi_selected",
+					EntityRevision: new(int64(2)),
+					Kind:           "upsert",
+					Status:         "Done",
+					RelatedID:      "wi_selected",
+				})
+				_, _, _, _, deliverErr := svc.DeliverBoardWaiter(ctx, registered.Scope, registered.Waiter, 64, wp)
+				if deliverErr == nil {
+					t.Fatal("DeliverBoardWaiter succeeded after revocation")
+				}
+				registered.Waiter.Deliver(WaitOutcome{Err: deliverErr})
+			} else {
+				timerCh <- time.Now()
+			}
+
+			got := <-done
+			var refusal *apikey.Refusal
+			if !errors.As(got.err, &refusal) || refusal.Code != tc.wantCode {
+				t.Fatalf("ExecuteWaitForChanges err = %v (res=%s), want refusal %q", got.err, string(got.res.Content), tc.wantCode)
+			}
+			if len(got.res.Content) != 0 {
+				t.Fatalf("revoked wait returned content %s, want empty", string(got.res.Content))
+			}
+		})
 	}
 }

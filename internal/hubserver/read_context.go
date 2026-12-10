@@ -12,11 +12,17 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/mcp"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-const waitForChangesDeadlineProbeLimit = 64 << 10
+func waitForChangesDeadlineProbeLimit(path string) int64 {
+	if path == "/internal/v1/keys/call" {
+		return hubapi.MaxAPIRequestBodyBytes
+	}
+	return mcp.MaxHTTPRequestBytes
+}
 
 type replayReadCloser struct {
 	io.Reader
@@ -27,13 +33,14 @@ func isWaitForChangesRequest(path string, request *http.Request) bool {
 	if request == nil || request.Method != http.MethodPost || request.Body == nil {
 		return false
 	}
+	limit := waitForChangesDeadlineProbeLimit(path)
 	body := request.Body
-	peek, err := io.ReadAll(io.LimitReader(body, waitForChangesDeadlineProbeLimit+1))
+	peek, err := io.ReadAll(io.LimitReader(body, limit+1))
 	request.Body = replayReadCloser{
 		Reader: io.MultiReader(bytes.NewReader(peek), body),
 		Closer: body,
 	}
-	if err != nil || len(peek) > waitForChangesDeadlineProbeLimit {
+	if err != nil || int64(len(peek)) > limit {
 		return false
 	}
 	if path == "/internal/v1/keys/call" {

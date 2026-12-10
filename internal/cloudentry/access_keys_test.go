@@ -1256,3 +1256,184 @@ func TestAccessKeyMCPWaitForChangesLongPollBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestAccessKeyMCPWaitForChangesRevokedDuringWait(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		resolveKey bool
+	}{
+		{name: "managed_with_resolve_key", resolveKey: true},
+		{name: "entry_revalidation_without_resolve_key", resolveKey: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var resolveCalls atomic.Int32
+			waitEntered := make(chan struct{}, 1)
+			resolvePassed := make(chan struct{}, 1)
+			var waitInFlight atomic.Bool
+			f := newPostgresTenantEntryFixture(t)
+			if _, err := f.service.registry.store.db.ExecContext(t.Context(), "UPDATE platform.organizations SET managed=true WHERE id='org_alpha'"); err != nil {
+				t.Fatal(err)
+			}
+			organization, err := f.service.registry.Organization(t.Context(), "org_alpha")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.resolveKey {
+				f.fixtures["org_alpha"].Config.Hosted.SharedEntry.ResolveKey = func(ctx context.Context, origin entryauthority.Origin) (cloudassert.Claims, error) {
+					claims, err := f.service.resolveTenantKey(ctx, organization, origin)
+					if waitInFlight.Load() {
+						if resolveCalls.Add(1) == 1 {
+							select {
+							case resolvePassed <- struct{}{}:
+							default:
+							}
+						}
+					}
+					return claims, err
+				}
+			}
+			baseTransport := f.service.config.Transport
+			f.service.config.Transport = func(org Organization) (http.RoundTripper, error) {
+				rt, err := baseTransport(org)
+				if err != nil {
+					return nil, err
+				}
+				return runtimeTransport(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path == "/internal/v1/keys/call" && req.Body != nil {
+						raw, err := io.ReadAll(req.Body)
+						if err != nil {
+							return nil, err
+						}
+						req.Body = io.NopCloser(bytes.NewReader(raw))
+						var call struct {
+							Name      string `json:"name"`
+							Arguments struct {
+								Cursor string `json:"cursor"`
+							} `json:"arguments"`
+						}
+						if json.Unmarshal(raw, &call) == nil && call.Name == operatortool.WaitForChanges && call.Arguments.Cursor != "" {
+							waitInFlight.Store(true)
+							select {
+							case waitEntered <- struct{}{}:
+							default:
+							}
+						}
+					}
+					return rt.RoundTrip(req)
+				}), nil
+			}
+
+			owner := newBrowser(t, f.service.Handler())
+			owner.Login("/organizations", "user_alice:")
+			waitKey := createTestAccessKey(t, owner, "global", nil, "")
+			writerKey := createTestAccessKey(t, owner, "global", nil, "")
+
+			client := newBrowser(t, f.service.Handler())
+			waitCall := entryMCPClient(t, client, waitKey.Token, mcp.ProtocolVersion, "/mcp")
+			writerCall := entryMCPClient(t, client, writerKey.Token, mcp.ProtocolVersion, "/mcp")
+
+			rawProjects, failed := writerCall("list_projects", map[string]any{"organization_id": "org_alpha"})
+			if failed {
+				t.Fatalf("list_projects failed: %s", rawProjects)
+			}
+			var projects struct {
+				Data struct {
+					Projects []struct {
+						ID string `json:"project_id"`
+					} `json:"projects"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(rawProjects, &projects); err != nil || len(projects.Data.Projects) == 0 {
+				t.Fatalf("decode projects=%s err=%v", rawProjects, err)
+			}
+			projectID := projects.Data.Projects[0].ID
+			approveEntryFixturePolicy(t, owner, "org_alpha", projectID)
+
+			createdRaw, failed := writerCall(operatortool.FileIssue, map[string]any{
+				"organization_id": "org_alpha",
+				"project_id":      projectID,
+				"request_id":      "wait-revoke-" + tc.name,
+				"title":           "Wait revocation target",
+				"description":     issueContractTestSections,
+			})
+			if failed {
+				t.Fatalf("file_issue failed: %s", createdRaw)
+			}
+			var created struct {
+				Data struct {
+					ID       string `json:"work_item_id"`
+					Revision string `json:"revision"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(createdRaw, &created); err != nil || created.Data.ID == "" {
+				t.Fatalf("decode created work item=%s err=%v", createdRaw, err)
+			}
+			workItemID := created.Data.ID
+
+			bootstrapRaw, failed := waitCall(operatortool.WaitForChanges, map[string]any{
+				"organization_id": "org_alpha",
+				"project_id":      projectID,
+				"work_item_ids":   []string{workItemID},
+				"timeout_seconds": 0,
+			})
+			if failed {
+				t.Fatalf("bootstrap wait_for_changes failed: %s", bootstrapRaw)
+			}
+			var bootstrap operatortool.WaitForChangesResult
+			if err := json.Unmarshal(bootstrapRaw, &bootstrap); err != nil || bootstrap.Cursor == "" {
+				t.Fatalf("decode bootstrap wait=%s err=%v", bootstrapRaw, err)
+			}
+
+			type waitResult struct {
+				raw    json.RawMessage
+				failed bool
+			}
+			waitDone := make(chan waitResult, 1)
+			go func() {
+				raw, failed := waitCall(operatortool.WaitForChanges, map[string]any{
+					"organization_id": "org_alpha",
+					"project_id":      projectID,
+					"work_item_ids":   []string{workItemID},
+					"cursor":          bootstrap.Cursor,
+					"timeout_seconds": operatortool.DefaultWaitSeconds,
+				})
+				waitDone <- waitResult{raw: raw, failed: failed}
+			}()
+
+			<-waitEntered
+			if tc.resolveKey {
+				<-resolvePassed
+			}
+
+			revoked := attachmentRequest(t, owner, http.MethodDelete, "/api/cloud/account/api-keys/"+waitKey.ID, nil, map[string]string{"Origin": testPublicURL})
+			if revoked.Code != http.StatusNoContent {
+				t.Fatalf("revokeAccountKey status = %d body = %s, want 204", revoked.Code, revoked.Body.String())
+			}
+
+			movedRaw, moveFailed := writerCall(operatortool.MoveItem, map[string]any{
+				"organization_id":   "org_alpha",
+				"project_id":        projectID,
+				"identifier":        workItemID,
+				"expected_revision": created.Data.Revision,
+				"target_state":      "Done",
+				"request_id":        "wait-revoke-move-" + tc.name,
+			})
+			if moveFailed {
+				t.Fatalf("move_item failed: %s", movedRaw)
+			}
+
+			res := <-waitDone
+			if !res.failed {
+				t.Fatalf("revoked public /mcp wait succeeded and returned transition: %s", string(res.raw))
+			}
+			if !strings.Contains(string(res.raw), "key_inactive") && !strings.Contains(string(res.raw), "access denied") && !strings.Contains(string(res.raw), "access_denied") {
+				t.Fatalf("revoked public /mcp wait error = %s, want key_inactive or access denied", string(res.raw))
+			}
+			if strings.Contains(string(res.raw), `"Done"`) || strings.Contains(string(res.raw), workItemID) {
+				t.Fatalf("revoked public /mcp wait leaked transition: %s", string(res.raw))
+			}
+		})
+	}
+}

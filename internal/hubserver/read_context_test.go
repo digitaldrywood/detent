@@ -2,6 +2,7 @@ package hubserver
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/mcp"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -27,6 +29,8 @@ func TestRequestDeadline(t *testing.T) {
 	const listRPCBody = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"` + operatortool.WorkList + `","arguments":{"project_id":"prj_example"}}}`
 	const waitKeyBody = `{"name":"` + operatortool.WaitForChanges + `","arguments":{"project_id":"prj_example","work_item_ids":["wi_1"]},"connection_id":"c1"}`
 	const listKeyBody = `{"name":"` + operatortool.WorkList + `","arguments":{"project_id":"prj_example"},"connection_id":"c1"}`
+	largeWaitRPCBody := strings.Repeat(" ", 64<<10+1024) + waitRPCBody
+	largeWaitKeyBody := strings.Repeat(" ", 64<<10+1024) + waitKeyBody
 	for _, tc := range []struct {
 		name   string
 		method string
@@ -41,10 +45,13 @@ func TestRequestDeadline(t *testing.T) {
 		{name: "shorter caller deadline", method: http.MethodGet, path: "/runtime", caller: time.Second, want: time.Second},
 		{name: "dispatch long poll budget", method: http.MethodGet, path: hubapi.NativeBase + "/claims/wait", want: 40 * time.Second},
 		{name: "internal entry key call wait long poll budget", method: http.MethodPost, path: "/internal/v1/keys/call", body: waitKeyBody, want: tracker.NativeLongPollRequestBudget},
+		{name: "internal entry key call large wait long poll budget", method: http.MethodPost, path: "/internal/v1/keys/call", body: largeWaitKeyBody, want: tracker.NativeLongPollRequestBudget},
 		{name: "internal entry key call ordinary tool budget", method: http.MethodPost, path: "/internal/v1/keys/call", body: listKeyBody, want: budget},
 		{name: "hosted mcp wait long poll budget", method: http.MethodPost, path: "/mcp", body: waitRPCBody, want: tracker.NativeLongPollRequestBudget},
+		{name: "hosted mcp large wait long poll budget", method: http.MethodPost, path: "/mcp", body: largeWaitRPCBody, want: tracker.NativeLongPollRequestBudget},
 		{name: "hosted mcp ordinary tool budget", method: http.MethodPost, path: "/mcp", body: listRPCBody, want: budget},
 		{name: "org mcp wait long poll budget", method: http.MethodPost, path: "/api/v2/organizations/:organization/mcp", target: "/api/v2/organizations/org_example/mcp", body: waitRPCBody, want: tracker.NativeLongPollRequestBudget},
+		{name: "org mcp large wait long poll budget", method: http.MethodPost, path: "/api/v2/organizations/:organization/mcp", target: "/api/v2/organizations/org_example/mcp", body: largeWaitRPCBody, want: tracker.NativeLongPollRequestBudget},
 		{name: "org mcp ordinary tool budget", method: http.MethodPost, path: "/api/v2/organizations/:organization/mcp", target: "/api/v2/organizations/org_example/mcp", body: listRPCBody, want: budget},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -103,6 +110,80 @@ func TestRequestDeadline(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRequestDeadlineLargeEnvelopeMaxIdleWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const ordinaryBudget = 30 * time.Second
+		s := Service{config: Config{RequestBudget: ordinaryBudget}}
+		e := echo.New()
+		e.Use(s.requestDeadline)
+		e.POST("/api/v2/organizations/:organization/mcp", func(c echo.Context) error {
+			raw, err := io.ReadAll(io.LimitReader(c.Request().Body, mcp.MaxHTTPRequestBytes+1))
+			if err != nil || len(raw) > mcp.MaxHTTPRequestBytes {
+				return c.NoContent(http.StatusRequestEntityTooLarge)
+			}
+			var rpc struct {
+				Params struct {
+					Name      string          `json:"name"`
+					Arguments json.RawMessage `json:"arguments"`
+				} `json:"params"`
+			}
+			if err := json.Unmarshal(raw, &rpc); err != nil || rpc.Params.Name != operatortool.WaitForChanges {
+				return c.NoContent(http.StatusBadRequest)
+			}
+			args, err := operatortool.DecodeWaitForChangesArguments(rpc.Params.Arguments)
+			if err != nil {
+				return c.NoContent(http.StatusBadRequest)
+			}
+			waitSeconds := operatortool.DefaultWaitSeconds
+			if args.TimeoutSeconds != nil {
+				waitSeconds = *args.TimeoutSeconds
+			}
+			authDelay := time.NewTimer(100 * time.Millisecond)
+			defer authDelay.Stop()
+			select {
+			case <-c.Request().Context().Done():
+				return c.Request().Context().Err()
+			case <-authDelay.C:
+			}
+			waitTimer := time.NewTimer(time.Duration(waitSeconds) * time.Second)
+			defer waitTimer.Stop()
+			select {
+			case <-c.Request().Context().Done():
+				return c.Request().Context().Err()
+			case <-waitTimer.C:
+			}
+			return c.JSON(http.StatusOK, operatortool.WaitForChangesResult{
+				ProjectID: args.ProjectID,
+				Cursor:    "cur_idle",
+				Sequence:  7,
+				Changes:   []operatortool.WorkItemChange{},
+				TimedOut:  true,
+			})
+		})
+
+		baseBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + operatortool.WaitForChanges + `","arguments":{"project_id":"prj_example","work_item_ids":["wi_1"],"timeout_seconds":30}}}`
+		largeBody := strings.Repeat(" ", 64<<10+4096) + baseBody
+		if len(largeBody) <= 64<<10 || len(largeBody) > mcp.MaxHTTPRequestBytes {
+			t.Fatalf("large envelope size = %d, want in (64KiB, %d]", len(largeBody), mcp.MaxHTTPRequestBytes)
+		}
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/v2/organizations/org_example/mcp", strings.NewReader(largeBody)).WithContext(t.Context())
+		req.Header.Set("Content-Type", "application/json")
+		e.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("large-envelope max-duration idle wait status = %d, body = %s, want 200", rec.Code, rec.Body.String())
+		}
+		var got operatortool.WaitForChangesResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode result: %v (%s)", err, rec.Body.String())
+		}
+		if !got.TimedOut || len(got.Changes) != 0 || got.Cursor == "" {
+			t.Fatalf("result = %+v, want empty timed_out result with cursor", got)
+		}
+	})
 }
 
 func TestSharedEntryRequestDeadline(t *testing.T) {
