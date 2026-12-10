@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"sync"
@@ -679,11 +680,82 @@ func TestWaitForChangesRoleDowngradeAfterScopeResolution(t *testing.T) {
 	}
 }
 
+type fakeDetailStore struct {
+	mu   sync.Mutex
+	data map[string][]byte
+}
+
+func (f *fakeDetailStore) StoreDetail(_ context.Context, org string, payload []byte) (attachment.ArchiveReference, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.data == nil {
+		f.data = map[string][]byte{}
+	}
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+	key, err := attachment.ArchiveKey(org, digest)
+	if err != nil {
+		return attachment.ArchiveReference{}, err
+	}
+	f.data[key] = append([]byte(nil), payload...)
+	return attachment.ArchiveReference{
+		Key:              key,
+		SHA256:           digest,
+		CompressedSize:   int64(len(payload)),
+		UncompressedSize: int64(len(payload)),
+		Codec:            "gzip",
+		SchemaVersion:    1,
+		Kind:             "archive",
+		Retention:        attachment.ArchiveRetention,
+	}, nil
+}
+
+func (f *fakeDetailStore) ReadDetail(_ context.Context, _ string, ref attachment.ArchiveReference) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	raw, ok := f.data[ref.Key]
+	if !ok {
+		return nil, corestore.ErrNotFound
+	}
+	return append([]byte(nil), raw...), nil
+}
+
 func TestWaitForChangesDeliversRelationshipsOnlyCardDelta(t *testing.T) {
 	t.Parallel()
 	svc, wp, repo, scope, ctx := newFakeWaitEnv(t)
+	details := &fakeDetailStore{}
+	allowedProjects := map[tracker.ProjectID]bool{scope.Project: true}
+	svc.deps.RunDetailStore = func() attachment.DetailStore { return details }
+	svc.deps.RelationshipProjectAccess = func(_ context.Context, _ hubscope.NativeScope, projects map[tracker.ProjectID]bool) (map[tracker.ProjectID]bool, error) {
+		out := map[tracker.ProjectID]bool{}
+		for p := range projects {
+			if allowedProjects[p] {
+				out[p] = true
+			}
+		}
+		return out, nil
+	}
 	repo.items["wi_dep"] = corestore.WorkItem{NativeID: "wi_dep", ActorPrincipalID: new("prn_owner")}
 	repo.items["wi_other"] = corestore.WorkItem{NativeID: "wi_other", ActorPrincipalID: new("prn_other")}
+
+	storeCard := func(itemID tracker.NativeWorkItemID, blockers []tracker.NativeDependency) *attachment.ArchiveReference {
+		t.Helper()
+		ref, err := viewstore.NewContent(details).PrepareBoard(t.Context(), tracker.NativeBoardCard{
+			Issue: tracker.NativeIssue{
+				NativeReference: tracker.NativeReference{
+					OrganizationID: scope.Organization,
+					ProjectID:      scope.Project,
+					WorkItemID:     itemID,
+					Revision:       1,
+				},
+				Blockers: blockers,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &ref
+	}
 
 	zero := 0
 	initial := runWaitCall(t, svc, ctx, operatortool.WaitForChangesArguments{
@@ -692,6 +764,30 @@ func TestWaitForChangesDeliversRelationshipsOnlyCardDelta(t *testing.T) {
 		TimeoutSeconds: &zero,
 	}, WaitHooks{WorkPage: wp})
 
+	// 1. Hidden cross-project blocker change is suppressed and advances the cursor with an empty change list.
+	hiddenPrev := storeCard("wi_dep", []tracker.NativeDependency{{ID: "wi_hidden", ProjectID: "prj_hidden", State: "Todo"}})
+	hiddenCurr := storeCard("wi_dep", []tracker.NativeDependency{{ID: "wi_hidden", ProjectID: "prj_hidden", State: "Done", Terminal: true}})
+	hiddenSeq := repo.appendDelta(viewstore.BoardDelta{
+		WorkItemID:     "wi_dep",
+		Topic:          "card",
+		EntityID:       "wi_dep",
+		EntityRevision: new(int64(1)),
+		Kind:           "upsert",
+		Status:         viewstore.BoardDeltaRelationshipsOnly,
+		Previous:       hiddenPrev,
+		Current:        hiddenCurr,
+	})
+	afterHidden := runWaitCall(t, svc, ctx, operatortool.WaitForChangesArguments{
+		ProjectID:      string(scope.Project),
+		WorkItemIDs:    []string{"wi_dep"},
+		Cursor:         initial.Cursor,
+		TimeoutSeconds: &zero,
+	}, WaitHooks{WorkPage: wp})
+	if len(afterHidden.Changes) != 0 || afterHidden.Sequence != hiddenSeq || afterHidden.ResyncRequired {
+		t.Fatalf("after hidden blocker = %+v, want empty changes at seq %d", afterHidden, hiddenSeq)
+	}
+
+	// 2. Visible same-project blocker change is delivered.
 	repo.appendDelta(viewstore.BoardDelta{
 		WorkItemID:     "wi_other",
 		Topic:          "card",
@@ -701,6 +797,8 @@ func TestWaitForChangesDeliversRelationshipsOnlyCardDelta(t *testing.T) {
 		Status:         viewstore.BoardDeltaRelationshipsOnly,
 		Current:        &attachment.ArchiveReference{Key: "other"},
 	})
+	visiblePrev := storeCard("wi_dep", []tracker.NativeDependency{{ID: "wi_blocker", ProjectID: scope.Project, State: "Todo"}})
+	visibleCurr := storeCard("wi_dep", []tracker.NativeDependency{{ID: "wi_blocker", ProjectID: scope.Project, State: "Done", Terminal: true}})
 	depSeq := repo.appendDelta(viewstore.BoardDelta{
 		WorkItemID:     "wi_dep",
 		Topic:          "card",
@@ -708,13 +806,14 @@ func TestWaitForChangesDeliversRelationshipsOnlyCardDelta(t *testing.T) {
 		EntityRevision: new(int64(1)),
 		Kind:           "upsert",
 		Status:         viewstore.BoardDeltaRelationshipsOnly,
-		Current:        &attachment.ArchiveReference{Key: "dep"},
+		Previous:       visiblePrev,
+		Current:        visibleCurr,
 	})
 
 	replayed := runWaitCall(t, svc, ctx, operatortool.WaitForChangesArguments{
 		ProjectID:      string(scope.Project),
 		WorkItemIDs:    []string{"wi_dep"},
-		Cursor:         initial.Cursor,
+		Cursor:         afterHidden.Cursor,
 		TimeoutSeconds: &zero,
 	}, WaitHooks{WorkPage: wp})
 	if len(replayed.Changes) != 1 {

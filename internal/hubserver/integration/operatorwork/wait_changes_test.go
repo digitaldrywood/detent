@@ -174,7 +174,7 @@ func waitBoardProjectionClean(t *testing.T, h *hubfixture.Hosted) {
 	t.Helper()
 	testenv.WaitUntil(t, t.Context(), func() error {
 		var dirty int
-		if err := h.Admin.QueryRowContext(t.Context(), `SELECT count(*) FROM native_board_dirty WHERE organization_id = $1 AND project_id = $2`, h.Primary, h.Project).Scan(&dirty); err != nil {
+		if err := h.Admin.QueryRowContext(t.Context(), `SELECT count(*) FROM native_board_dirty WHERE organization_id = $1`, h.Primary).Scan(&dirty); err != nil {
 			return err
 		}
 		if dirty != 0 {
@@ -990,5 +990,160 @@ func TestWaitForChangesUnselectedBlockerCompletionNotifiesSelectedDependent(t *t
 	}
 	if !found {
 		t.Fatalf("resumed changes = %+v, want relationships-only card upsert for %q", resumed.Changes, dependentID)
+	}
+
+	// Hidden cross-project blocker: full viewer (both projects) receives the update; partial viewer (primary project only) advances with an empty change list.
+	privateProject := tracker.ProjectID("prj_hidden_blocker")
+	h.SeedProject(t, privateProject, "Hidden blocker")
+	if _, err := h.Admin.ExecContext(t.Context(), `UPDATE projects SET profile = 'native' WHERE organization_id = $1 AND id = $2`, h.Primary, privateProject); err != nil {
+		t.Fatal(err)
+	}
+
+	partialUser := h.User(t, "partial_viewer", "member", "partial_viewer@example.test", "write", "")
+	fullUser := h.User(t, "full_viewer", "member", "full_viewer@example.test", "write", "")
+	h.Grant(t, fullUser, privateProject, true, false)
+
+	createUserKey := func(user hubfixture.HostedUser, rawToken, keyScope string) string {
+		t.Helper()
+		if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			member, err := w.AccessMember(t.Context(), user.Identity.Subject)
+			if err != nil {
+				return err
+			}
+			return w.CreateAccessCredential(t.Context(), accessstore.Credential{
+				OrganizationID: h.Primary,
+				ID:             "key_" + rawToken,
+				Name:           "Example " + rawToken,
+				Hash:           apikey.HashToken(rawToken),
+				Scope:          "operator",
+				KeyScope:       keyScope,
+				ProjectAccess:  "all",
+				Kind:           "personal",
+				UserID:         member.UserID,
+				MembershipID:   member.MembershipID,
+				CreatedAt:      now,
+				UpdatedAt:      now,
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return rawToken
+	}
+
+	partialToken := createUserKey(partialUser, "wait_partial_viewer_tok", "read")
+	fullToken := createUserKey(fullUser, "wait_full_viewer_tok", "write")
+	partialMCP := hubfixture.MCP(t, h.Handler(), hubfixture.MCPPath(h.Primary), partialToken)
+	fullMCP := hubfixture.MCP(t, h.Handler(), hubfixture.MCPPath(h.Primary), fullToken)
+
+	hiddenRaw := hubfixture.MCPData(t, fullMCP("tools/call", operatortool.FileIssue, map[string]any{
+		"project_id":  string(privateProject),
+		"title":       "Hidden blocker item",
+		"description": "## Acceptance criteria\nDone.\n\n## Must not break\nExisting.\n\n## How we know it worked\nTest.\n",
+		"state":       "Todo",
+		"request_id":  "req-hidden-blocker",
+	}), false)
+	var hiddenCreated struct {
+		ResourceID string `json:"resource_id"`
+	}
+	if err := json.Unmarshal(hiddenRaw, &hiddenCreated); err != nil || hiddenCreated.ResourceID == "" {
+		t.Fatalf("decode hidden file_issue result: %v (%s)", err, string(hiddenRaw))
+	}
+	hiddenID := tracker.NativeWorkItemID(hiddenCreated.ResourceID)
+
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.SetRelationship(t.Context(), corestore.Relationship{
+			OrganizationID:    h.Primary,
+			ProjectID:         h.Project,
+			WorkItemID:        tracker.NativeWorkItemID(dependentID),
+			RelatedProjectID:  privateProject,
+			RelatedWorkItemID: hiddenID,
+			Type:              "dependency",
+			Provenance:        "native",
+		}, "add", h.Now().UTC())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitBoardProjectionClean(t, h)
+
+	partialState := decodeWaitMCPResult(t, partialMCP("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+		ProjectID:      string(h.Project),
+		WorkItemIDs:    []string{dependentID},
+		TimeoutSeconds: &zero,
+	}))
+	fullState := decodeWaitMCPResult(t, fullMCP("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+		ProjectID:      string(h.Project),
+		WorkItemIDs:    []string{dependentID},
+		TimeoutSeconds: &zero,
+	}))
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(t *testing.T)
+	}{
+		{
+			name: "hidden_blocker_done",
+			mutate: func(t *testing.T) {
+				t.Helper()
+				hubfixture.MCPData(t, fullMCP("tools/call", operatortool.MoveItem, map[string]any{
+					"project_id":        string(privateProject),
+					"identifier":        string(hiddenID),
+					"target_state":      "Done",
+					"expected_revision": "1",
+					"request_id":        "move-hidden-blocker-done",
+				}), false)
+			},
+		},
+		{
+			name: "hidden_blocker_title",
+			mutate: func(t *testing.T) {
+				t.Helper()
+				hubfixture.MCPData(t, fullMCP("tools/call", operatortool.EditItem, map[string]any{
+					"project_id":        string(privateProject),
+					"identifier":        string(hiddenID),
+					"title":             "Renamed hidden blocker",
+					"expected_revision": "2",
+					"request_id":        "rename-hidden-blocker",
+				}), false)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.mutate(t)
+			waitBoardProjectionClean(t, h)
+
+			partialNext := decodeWaitMCPResult(t, partialMCP("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+				ProjectID:      string(h.Project),
+				WorkItemIDs:    []string{dependentID},
+				Cursor:         partialState.Cursor,
+				TimeoutSeconds: &zero,
+			}))
+			if partialNext.ResyncRequired || partialNext.Sequence <= partialState.Sequence {
+				t.Fatalf("partial viewer did not advance past hidden blocker delta: prev=%d next=%+v", partialState.Sequence, partialNext)
+			}
+			if len(partialNext.Changes) != 0 {
+				t.Fatalf("partial viewer received changes for hidden blocker update: %+v", partialNext.Changes)
+			}
+			partialState = partialNext
+
+			fullNext := decodeWaitMCPResult(t, fullMCP("tools/call", operatortool.WaitForChanges, operatortool.WaitForChangesArguments{
+				ProjectID:      string(h.Project),
+				WorkItemIDs:    []string{dependentID},
+				Cursor:         fullState.Cursor,
+				TimeoutSeconds: &zero,
+			}))
+			if fullNext.ResyncRequired || fullNext.Sequence <= fullState.Sequence {
+				t.Fatalf("full viewer did not advance: prev=%d next=%+v", fullState.Sequence, fullNext)
+			}
+			foundVisible := false
+			for _, ch := range fullNext.Changes {
+				if ch.WorkItemID == dependentID && ch.Topic == "card" && ch.Kind == "upsert" && ch.Status == viewstore.BoardDeltaRelationshipsOnly {
+					foundVisible = true
+				}
+			}
+			if !foundVisible {
+				t.Fatalf("full viewer changes = %+v, want relationships-only card upsert for %q", fullNext.Changes, dependentID)
+			}
+			fullState = fullNext
+		})
 	}
 }

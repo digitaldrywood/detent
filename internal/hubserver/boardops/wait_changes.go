@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/explain"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -389,8 +390,14 @@ func (s *Service) checkWaitForChanges(
 		SessionHash:    authority.SessionHash,
 	}
 
+	type waitCandidate struct {
+		row    viewstore.BoardDelta
+		itemID tracker.NativeWorkItemID
+	}
+
 	var out waitCheckOutput
 	changes := []operatortool.WorkItemChange{}
+	var candidates []waitCandidate
 	resyncRequired := false
 	resyncReason := ""
 	var head viewstore.BoardSequence
@@ -465,6 +472,7 @@ func (s *Service) checkWaitForChanges(
 			return nil
 		}
 
+		hasDefiniteChange := false
 		for page := 0; page < maxPages && since < head.Sequence; page++ {
 			rows, err := r.BoardDeltas(ctx, scope.Project, since, min(pageSize, corestore.MaxPageSize))
 			if err != nil {
@@ -472,7 +480,7 @@ func (s *Service) checkWaitForChanges(
 			}
 			if len(rows) == 0 && since < head.Sequence {
 				resyncRequired, resyncReason, since = true, "history_gap", head.Sequence
-				changes = []operatortool.WorkItemChange{}
+				candidates = nil
 				return nil
 			}
 			for _, row := range rows {
@@ -481,7 +489,7 @@ func (s *Service) checkWaitForChanges(
 				}
 				if row.Sequence != since+1 {
 					resyncRequired, resyncReason, since = true, "history_gap", head.Sequence
-					changes = []operatortool.WorkItemChange{}
+					candidates = nil
 					return nil
 				}
 				since = row.Sequence
@@ -513,35 +521,12 @@ func (s *Service) checkWaitForChanges(
 					}
 				}
 
-				kind := row.Kind
-				if row.Topic == "card" {
-					if row.Current == nil {
-						kind = "delete"
-					} else {
-						kind = "upsert"
-					}
+				candidates = append(candidates, waitCandidate{row: row, itemID: itemID})
+				if row.Topic != "card" || row.Status != viewstore.BoardDeltaRelationshipsOnly {
+					hasDefiniteChange = true
 				}
-				change := operatortool.WorkItemChange{
-					WorkItemID:     string(itemID),
-					Sequence:       row.Sequence,
-					Topic:          row.Topic,
-					Kind:           kind,
-					Status:         row.Status,
-					EntityRevision: row.EntityRevision,
-				}
-				if row.Topic == "work_item" && row.Status != "" {
-					change.State = row.Status
-					change.Status = ""
-				}
-				if row.EntityID != "" && row.EntityID != string(itemID) {
-					change.EntityID = row.EntityID
-				}
-				if row.RelatedID != "" && row.RelatedID != string(itemID) {
-					change.RelatedID = row.RelatedID
-				}
-				changes = append(changes, change)
 			}
-			if len(changes) > 0 {
+			if hasDefiniteChange || len(candidates) >= pageSize {
 				break
 			}
 		}
@@ -549,6 +534,47 @@ func (s *Service) checkWaitForChanges(
 	})
 	if err != nil {
 		return waitCheckOutput{}, err
+	}
+
+	for _, candidate := range candidates {
+		row := candidate.row
+		itemID := candidate.itemID
+		if row.Topic == "card" && row.Status == viewstore.BoardDeltaRelationshipsOnly {
+			visible, err := s.waitRelationshipDeltaVisible(ctx, out.scope, row)
+			if err != nil {
+				return waitCheckOutput{}, err
+			}
+			if !visible {
+				continue
+			}
+		}
+		kind := row.Kind
+		if row.Topic == "card" {
+			if row.Current == nil {
+				kind = "delete"
+			} else {
+				kind = "upsert"
+			}
+		}
+		change := operatortool.WorkItemChange{
+			WorkItemID:     string(itemID),
+			Sequence:       row.Sequence,
+			Topic:          row.Topic,
+			Kind:           kind,
+			Status:         row.Status,
+			EntityRevision: row.EntityRevision,
+		}
+		if row.Topic == "work_item" && row.Status != "" {
+			change.State = row.Status
+			change.Status = ""
+		}
+		if row.EntityID != "" && row.EntityID != string(itemID) {
+			change.EntityID = row.EntityID
+		}
+		if row.RelatedID != "" && row.RelatedID != string(itemID) {
+			change.RelatedID = row.RelatedID
+		}
+		changes = append(changes, change)
 	}
 
 	caller := waitPageCaller(out.scope)
@@ -571,6 +597,48 @@ func (s *Service) checkWaitForChanges(
 		HasMore:        !resyncRequired && since < head.Sequence,
 	}
 	return out, nil
+}
+
+func (s *Service) waitRelationshipDeltaVisible(ctx context.Context, scope hubscope.NativeScope, row viewstore.BoardDelta) (bool, error) {
+	if row.Previous == nil || row.Current == nil {
+		return false, nil
+	}
+	if s.deps.RunDetailStore == nil || s.deps.RelationshipProjectAccess == nil {
+		return false, hubapi.NativeWorkItemStorageUnavailable()
+	}
+	content := viewstore.NewContent(s.deps.RunDetailStore())
+	var stored [2]tracker.NativeIssue
+	for position, ref := range []*attachment.ArchiveReference{row.Previous, row.Current} {
+		card, err := content.Board(ctx, scope.Organization, *ref)
+		if err != nil {
+			return false, err
+		}
+		if card.Issue.ProjectID != scope.Project || card.Issue.WorkItemID != row.WorkItemID {
+			return false, viewstore.ErrInvalidView
+		}
+		stored[position] = card.Issue
+	}
+	var hydrated map[tracker.NativeWorkItemID]bool
+	if scope.Credential.HostedRole == "reporter" {
+		if s.deps.HydrateWorkItemRelationshipFacts == nil {
+			return false, hubapi.NativeWorkItemStorageUnavailable()
+		}
+		current := stored[1]
+		if err := s.deps.HydrateWorkItemRelationshipFacts(ctx, scope, &current); err != nil {
+			return false, err
+		}
+		hydrated = make(map[tracker.NativeWorkItemID]bool)
+		for _, links := range [][]tracker.NativeDependency{current.Blockers, current.Dependents, current.Related} {
+			for _, link := range links {
+				hydrated[link.ID] = true
+			}
+		}
+	}
+	unchanged, err := s.boardRelationshipsUnchangedForViewer(ctx, scope, stored, hydrated)
+	if err != nil {
+		return false, err
+	}
+	return !unchanged, nil
 }
 
 func waitDeltaWorkItemID(row viewstore.BoardDelta) (tracker.NativeWorkItemID, bool) {
