@@ -55,6 +55,11 @@ func (l *searchQueryLog) snapshot() []string {
 
 type principalSearchTracer struct{}
 
+var (
+	_ pgx.QueryTracer = principalSearchTracer{}
+	_ pgx.BatchTracer = principalSearchTracer{}
+)
+
 func (principalSearchTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, query pgx.TraceQueryStartData) context.Context {
 	if log, ok := ctx.Value(searchQueryLogKey{}).(*searchQueryLog); ok {
 		log.record(query.SQL)
@@ -70,6 +75,21 @@ func (principalSearchTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q
 }
 
 func (principalSearchTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (principalSearchTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
+	if log, ok := ctx.Value(searchQueryLogKey{}).(*searchQueryLog); ok && data.Batch != nil {
+		for _, q := range data.Batch.QueuedQueries {
+			if q != nil {
+				log.record(q.SQL)
+			}
+		}
+	}
+	return ctx
+}
+
+func (principalSearchTracer) TraceBatchQuery(context.Context, *pgx.Conn, pgx.TraceBatchQueryData) {}
+
+func (principalSearchTracer) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
 
 type firedDeadline struct {
 	context.Context
@@ -87,14 +107,21 @@ func (d *firedDeadline) Err() error {
 	}
 }
 
-func assertNoSearchScanExecuted(t *testing.T, queries []string) {
-	t.Helper()
+func forbiddenSearchScan(queries []string) (string, string, bool) {
 	for _, sql := range queries {
 		for _, forbidden := range []string{"native_work_item_search", "native_work_item_fingerprints", "native_board_sequences"} {
 			if strings.Contains(sql, forbidden) {
-				t.Fatalf("refused search executed %s query: %s", forbidden, sql)
+				return forbidden, sql, true
 			}
 		}
+	}
+	return "", "", false
+}
+
+func assertNoSearchScanExecuted(t *testing.T, queries []string) {
+	t.Helper()
+	if forbidden, sql, found := forbiddenSearchScan(queries); found {
+		t.Fatalf("refused search executed %s query: %s", forbidden, sql)
 	}
 }
 
@@ -281,8 +308,12 @@ func TestBoardSearchPrincipalAdmission(t *testing.T) {
 					}
 					other := same
 					other.ProjectID, other.ReporterPrincipalID = "prj_second", "another"
-					if err := read(ctx, org, other); err != nil {
+					admittedLog := &searchQueryLog{}
+					if err := read(context.WithValue(ctx, searchQueryLogKey{}, admittedLog), org, other); err != nil {
 						t.Fatalf("model=%t second principal in same tenant starved: %v", model, err)
+					}
+					if _, _, found := forbiddenSearchScan(admittedLog.snapshot()); !found {
+						t.Fatalf("model=%t admitted search did not record scan SQL (batch/query tracer missed scan)", model)
 					}
 					otherTenant := tracker.OrganizationID("org_first")
 					if org == otherTenant {
