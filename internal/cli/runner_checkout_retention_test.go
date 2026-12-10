@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -439,6 +440,80 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			},
 		},
 		{
+			name: "operator replaces checkout during process scan",
+			setup: func(t *testing.T, base, origin, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				borrowed := filepath.Join(base, "borrowed-during-scan")
+				if err := cloneOriginForRetentionTest(t, origin, cloneURL)(t.Context(), cloneURL, borrowed); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(borrowed, "operator-swap.txt"), []byte("borrowed-during-scan\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				movedAside := filepath.Join(base, "moved-during-scan")
+				swapped := false
+				scanner := workspace.ProcessSource(func(_ context.Context, path string) ([]int, error) {
+					if !swapped && filepath.Clean(path) == filepath.Clean(clonePath) {
+						swapped = true
+						if err := os.Rename(clonePath, movedAside); err != nil {
+							return nil, err
+						}
+						if err := os.Rename(borrowed, clonePath); err != nil {
+							return nil, err
+						}
+					}
+					return nil, nil
+				})
+				return nil, scanner, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				raw, err := os.ReadFile(filepath.Join(clonePath, "operator-swap.txt"))
+				if err != nil || string(raw) != "borrowed-during-scan\n" {
+					t.Fatalf("borrowed checkout contents did not survive post-scan swap: %q, %v", raw, err)
+				}
+				if _, err := os.Stat(filepath.Join(clonePath, ".git", workspace.CheckoutIdentityFile)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("swapped borrowed checkout unexpectedly has identity marker: %v", err)
+				}
+			},
+		},
+		{
+			name: "initialized submodule with unpublished local branch",
+			setup: func(t *testing.T, base, origin, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				subOrigin := initRetentionOriginRepo(t, filepath.Join(base, "sub-origin"))
+				runDoctorWorkflowSourceGit(t, origin, "-c", "protocol.file.allow=always", "submodule", "add", subOrigin, "deps/sub")
+				runDoctorWorkflowSourceGit(t, origin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "add submodule")
+
+				runDoctorWorkflowSourceGit(t, clonePath, "remote", "set-url", "origin", origin)
+				runDoctorWorkflowSourceGit(t, clonePath, "pull", "--ff-only", "origin")
+				runDoctorWorkflowSourceGit(t, clonePath, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
+				runDoctorWorkflowSourceGit(t, clonePath, "remote", "set-url", "origin", cloneURL)
+
+				subWorktree := filepath.Join(clonePath, "deps", "sub")
+				gitlinkSHA := strings.TrimSpace(runDoctorWorkflowSourceGit(t, subWorktree, "rev-parse", "HEAD"))
+				runDoctorWorkflowSourceGit(t, subWorktree, "checkout", "-b", "local-wip")
+				if err := os.WriteFile(filepath.Join(subWorktree, "sub-wip.txt"), []byte("unpublished-submodule-work\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runDoctorWorkflowSourceGit(t, subWorktree, "add", "sub-wip.txt")
+				runDoctorWorkflowSourceGit(t, subWorktree, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "unpublished submodule commit")
+				runDoctorWorkflowSourceGit(t, subWorktree, "checkout", "--detach", gitlinkSHA)
+				if status := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "status", "--porcelain", "--untracked-files=all", "--ignored")); status != "" {
+					t.Fatalf("expected clean parent status with submodule on gitlink HEAD, got %q", status)
+				}
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				subWorktree := filepath.Join(clonePath, "deps", "sub")
+				wipSHA := strings.TrimSpace(runDoctorWorkflowSourceGit(t, subWorktree, "rev-parse", "--verify", "refs/heads/local-wip"))
+				if wipSHA == "" {
+					t.Fatal("submodule local-wip branch did not survive")
+				}
+				content := strings.TrimSpace(runDoctorWorkflowSourceGit(t, subWorktree, "show", wipSHA+":sub-wip.txt"))
+				if content != "unpublished-submodule-work" {
+					t.Fatalf("submodule unpublished commit content = %q, want %q", content, "unpublished-submodule-work")
+				}
+			},
+		},
+		{
 			name:        "clean detached runner clone retires",
 			wantRetired: true,
 		},
@@ -594,151 +669,6 @@ func TestRunnerCheckoutRetentionViaRunnerSweepRetention(t *testing.T) {
 	if !strings.Contains(logs.String(), "workspace retention sweep") {
 		t.Fatalf("expected workspace retention sweep log, got:\n%s", logs.String())
 	}
-}
-
-func TestRunnerCheckoutRetentionSerializesCommonDir(t *testing.T) {
-	t.Parallel()
-	base, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	origin := initRetentionOriginRepo(t, filepath.Join(base, "origin"))
-	workspaceRoot := filepath.Join(base, "workspaces")
-	if err := os.MkdirAll(workspaceRoot, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	const cloneURL = "https://github.com/example-org/example-project.git"
-	target := globalconfig.Project{ID: "prj_locked", Workdir: filepath.Join(workspaceRoot, "prj_locked")}
-	if err := prepareRunnerCheckoutWithClone(t.Context(), target, cloneURL, cloneOriginForRetentionTest(t, origin, cloneURL)); err != nil {
-		t.Fatal(err)
-	}
-
-	_, release, err := workspace.AcquireSourceCommonDirLock(t.Context(), target.Workdir)
-	if err != nil {
-		t.Fatalf("AcquireSourceCommonDirLock() error = %v", err)
-	}
-	released := false
-	defer func() {
-		if !released {
-			release()
-		}
-	}()
-
-	ctx := workspace.WithProcessSource(t.Context(), func(context.Context, string) ([]int, error) { return nil, nil })
-	sweepDone := make(chan workspace.RetentionTotals, 1)
-	go func() {
-		report, _ := workspace.SweepProjectCheckouts(ctx, workspace.RetentionRequest{
-			Now: time.Now().UTC(),
-			ProjectCheckouts: &workspace.ProjectCheckoutRetention{
-				WorkspaceRoot: workspaceRoot,
-			},
-		}, nil)
-		sweepDone <- report
-	}()
-
-	select {
-	case report := <-sweepDone:
-		t.Fatalf("sweep completed while common-dir lock was held: %+v", report)
-	case <-time.After(50 * time.Millisecond):
-	}
-	if _, err := os.Stat(filepath.Join(target.Workdir, ".git")); err != nil {
-		t.Fatalf("clone removed while common-dir lock was held: %v", err)
-	}
-
-	released = true
-	release()
-
-	select {
-	case report := <-sweepDone:
-		if report.Clones.Count != 1 {
-			t.Fatalf("retired clones after lock release = %d, want 1", report.Clones.Count)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for sweep after releasing common-dir lock")
-	}
-	if _, err := os.Lstat(target.Workdir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("clone still exists after lock release: %v", err)
-	}
-
-	t.Run("replaces candidate with borrowed checkout while waiting on lock", func(t *testing.T) {
-		t.Parallel()
-		subBase, err := filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
-		subOrigin := initRetentionOriginRepo(t, filepath.Join(subBase, "origin"))
-		subWorkspaceRoot := filepath.Join(subBase, "workspaces")
-		if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		baseClone := cloneOriginForRetentionTest(t, subOrigin, cloneURL)
-		owned := globalconfig.Project{ID: "prj_swap", Workdir: filepath.Join(subWorkspaceRoot, "prj_swap")}
-		if err := prepareRunnerCheckoutWithClone(t.Context(), owned, cloneURL, baseClone); err != nil {
-			t.Fatal(err)
-		}
-		borrowedReplacement := filepath.Join(subBase, "borrowed-replacement")
-		if err := baseClone(t.Context(), cloneURL, borrowedReplacement); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Stat(filepath.Join(borrowedReplacement, ".git", workspace.CheckoutIdentityFile)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("borrowed replacement unexpectedly has identity marker: %v", err)
-		}
-
-		_, subRelease, err := workspace.AcquireSourceCommonDirLock(t.Context(), owned.Workdir)
-		if err != nil {
-			t.Fatalf("AcquireSourceCommonDirLock() error = %v", err)
-		}
-		subReleased := false
-		defer func() {
-			if !subReleased {
-				subRelease()
-			}
-		}()
-
-		subCtx := workspace.WithProcessSource(t.Context(), func(context.Context, string) ([]int, error) { return nil, nil })
-		subSweepDone := make(chan workspace.RetentionTotals, 1)
-		go func() {
-			report, _ := workspace.SweepProjectCheckouts(subCtx, workspace.RetentionRequest{
-				Now: time.Now().UTC(),
-				ProjectCheckouts: &workspace.ProjectCheckoutRetention{
-					WorkspaceRoot: subWorkspaceRoot,
-				},
-			}, nil)
-			subSweepDone <- report
-		}()
-
-		select {
-		case report := <-subSweepDone:
-			t.Fatalf("sweep completed while common-dir lock was held: %+v", report)
-		case <-time.After(50 * time.Millisecond):
-		}
-
-		movedAside := filepath.Join(subBase, "moved-owned")
-		if err := os.Rename(owned.Workdir, movedAside); err != nil {
-			t.Fatalf("move owned checkout aside: %v", err)
-		}
-		if err := os.Rename(borrowedReplacement, owned.Workdir); err != nil {
-			t.Fatalf("install borrowed replacement: %v", err)
-		}
-
-		subReleased = true
-		subRelease()
-
-		select {
-		case report := <-subSweepDone:
-			if report.Clones.Count != 0 {
-				t.Fatalf("retired clones after replacement = %d, want 0", report.Clones.Count)
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("timed out waiting for sweep after releasing common-dir lock")
-		}
-		if _, err := os.Stat(filepath.Join(owned.Workdir, ".git")); err != nil {
-			t.Fatalf("borrowed replacement did not survive lock handoff: %v", err)
-		}
-		if _, err := os.Stat(filepath.Join(owned.Workdir, ".git", workspace.CheckoutIdentityFile)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("borrowed replacement unexpectedly has identity marker: %v", err)
-		}
-	})
 }
 
 func TestRunnerCheckoutRetentionBoundedPasses(t *testing.T) {
@@ -910,7 +840,7 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	makeProjects := func(t *testing.T, logs *bytes.Buffer) (*runnerProjects, *hubclient.Scheduler, *globalconfig.Config) {
+	makeProjects := func(t *testing.T, logs *bytes.Buffer) (*runnerProjects, *hubclient.Scheduler, *globalconfig.Config, *atomic.Int32) {
 		t.Helper()
 		logger := slog.New(slog.NewTextHandler(logs, nil))
 		cfg := globalconfig.Config{
@@ -924,6 +854,7 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		applied := cfg
+		var runtimeCalls atomic.Int32
 		var scheduler *hubclient.Scheduler
 		p := &runnerProjects{
 			client: client,
@@ -932,6 +863,7 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 			logger: logger,
 			checks: map[string]runnerauth.LocalChecks{},
 			runtime: func() globalconfig.Config {
+				runtimeCalls.Add(1)
 				return applied
 			},
 			apply: func(_ context.Context, next globalconfig.Config) error {
@@ -982,13 +914,13 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 				<-run.done
 			}
 		})
-		return p, scheduler, &applied
+		return p, scheduler, &applied, &runtimeCalls
 	}
 
 	ctx := workspace.WithProcessSource(t.Context(), func(context.Context, string) ([]int, error) { return nil, nil })
 
 	var logs bytes.Buffer
-	p, scheduler, applied := makeProjects(t, &logs)
+	p, scheduler, applied, runtimeCalls := makeProjects(t, &logs)
 
 	// Step 1: Provision both projects and reconcile interrupted staging.
 	testenv.WaitUntil(t, ctx, func() error {
@@ -1022,6 +954,20 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 		}
 	}
 
+	// Steady-state checkoutRetentionScope reuses cached membership without re-enumerating runtime projects.
+	beforeScopeCalls := runtimeCalls.Load()
+	scope1 := p.checkoutRetentionScope(scheduler)
+	scope2 := p.checkoutRetentionScope(scheduler)
+	if scope1 == nil || scope2 == nil {
+		t.Fatal("expected non-nil checkout retention scope")
+	}
+	if got := runtimeCalls.Load() - beforeScopeCalls; got != 0 {
+		t.Fatalf("checkoutRetentionScope() called runtime %d times on unchanged assignments, want 0", got)
+	}
+	if !scope1.IsProjectActive("prj_alpha") || !scope1.IsWorkdirActive(alphaWorkdir) {
+		t.Fatalf("expected prj_alpha and %s to be active in cached retention scope", alphaWorkdir)
+	}
+
 	betaLinkedWorktree := filepath.Join(base, "beta-linked-worktree")
 	runDoctorWorkflowSourceGit(t, betaWorkdir, "worktree", "add", "--detach", betaLinkedWorktree, "HEAD")
 
@@ -1052,7 +998,7 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 	mu.Unlock()
 
 	var restartLogs bytes.Buffer
-	restarted, restartedScheduler, _ := makeProjects(t, &restartLogs)
+	restarted, restartedScheduler, _, _ := makeProjects(t, &restartLogs)
 	restarted.lastRefresh = time.Time{}
 	if err := restarted.refresh(ctx, restartedScheduler); err != nil {
 		t.Fatalf("restarted refresh with live linked worktree: %v", err)

@@ -43,6 +43,8 @@ type ProjectCheckoutRetention struct {
 	WorkspaceRoot    string
 	ActiveWorkdirs   map[string]struct{}
 	ActiveProjectIDs map[string]struct{}
+	IsWorkdirActive  func(canonicalWorkdir string) bool
+	IsProjectActive  func(projectID string) bool
 	Budget           int
 }
 
@@ -276,11 +278,31 @@ func sweepProjectCheckouts(
 		return nil
 	}
 
-	activeWorkdirs := make(map[string]struct{}, len(cfg.ActiveWorkdirs))
-	for workdir := range cfg.ActiveWorkdirs {
-		if workdir != "" {
-			activeWorkdirs[canonicalCheckoutRetentionPath(workdir)] = struct{}{}
+	var activeWorkdirs map[string]struct{}
+	if len(cfg.ActiveWorkdirs) > 0 {
+		activeWorkdirs = make(map[string]struct{}, len(cfg.ActiveWorkdirs))
+		for workdir := range cfg.ActiveWorkdirs {
+			if workdir != "" {
+				activeWorkdirs[canonicalCheckoutRetentionPath(workdir)] = struct{}{}
+			}
 		}
+	}
+	workdirActive := func(canonicalPath string) bool {
+		if cfg.IsWorkdirActive != nil && cfg.IsWorkdirActive(canonicalPath) {
+			return true
+		}
+		_, active := activeWorkdirs[canonicalPath]
+		return active
+	}
+	projectActive := func(projectID string) bool {
+		if projectID == "" {
+			return false
+		}
+		if cfg.IsProjectActive != nil && cfg.IsProjectActive(projectID) {
+			return true
+		}
+		_, active := cfg.ActiveProjectIDs[projectID]
+		return active
 	}
 
 	var failures []error
@@ -311,7 +333,7 @@ func sweepProjectCheckouts(
 			if strings.HasPrefix(name, checkoutRetirePrefix) {
 				targetTotal = clones
 			}
-			if err := reconcileInterruptedStaging(ctx, root, name, fullPath, activeWorkdirs, scanWorkspacePaths, targetTotal); err != nil {
+			if err := reconcileInterruptedStaging(ctx, root, name, fullPath, workdirActive, scanWorkspacePaths, targetTotal); err != nil {
 				failures = append(failures, err)
 			}
 			continue
@@ -319,7 +341,7 @@ func sweepProjectCheckouts(
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
-		if err := retireDetachedClone(ctx, root, canonicalRoot, name, fullPath, activeWorkdirs, cfg.ActiveProjectIDs, scanWorkspacePaths, clones); err != nil {
+		if err := retireDetachedClone(ctx, root, canonicalRoot, name, fullPath, workdirActive, projectActive, scanWorkspacePaths, clones); err != nil {
 			failures = append(failures, err)
 		}
 	}
@@ -332,25 +354,35 @@ func reconcileInterruptedStaging(
 	root *os.Root,
 	name string,
 	fullPath string,
-	activeWorkdirs map[string]struct{},
+	workdirActive func(string) bool,
 	scanWorkspacePaths workspaceProcessScanner,
 	total *RemovalTotal,
 ) error {
-	if isActiveCheckoutPath(fullPath) {
+	if isActiveCheckoutPath(fullPath) || workdirActive(fullPath) {
 		return nil
 	}
-	if _, active := activeWorkdirs[fullPath]; active {
-		return nil
-	}
+	checkoutRel := filepath.Join(name, "checkout")
 	checkoutSubdir := filepath.Join(fullPath, "checkout")
-	if isActiveCheckoutPath(checkoutSubdir) {
+	if isActiveCheckoutPath(checkoutSubdir) || workdirActive(checkoutSubdir) {
 		return nil
 	}
-	if _, active := activeWorkdirs[checkoutSubdir]; active {
+	stagingIdentity, ok := readVerifiedStagingIdentity(root, name, fullPath)
+	if !ok {
 		return nil
 	}
-	if _, ok := readVerifiedStagingIdentity(root, name, fullPath); !ok {
-		return nil
+	if strings.HasPrefix(name, checkoutRetirePrefix) {
+		checkoutInfo, statErr := root.Lstat(checkoutRel)
+		if statErr == nil {
+			if !checkoutInfo.IsDir() || checkoutInfo.Mode()&os.ModeSymlink != 0 {
+				return nil
+			}
+			movedIdentity, valid := readVerifiedCheckoutIdentity(root, checkoutRel, canonicalCheckoutRetentionPath(stagingIdentity.Workdir))
+			if !valid || movedIdentity.ProjectID != stagingIdentity.ProjectID || movedIdentity.Repository != stagingIdentity.Repository {
+				return nil
+			}
+		} else if !errors.Is(statErr, fs.ErrNotExist) {
+			return nil
+		}
 	}
 	pids, err := scanOwnedWorkspaceProcessIDs(ctx, fullPath, scanWorkspacePaths)
 	if err != nil {
@@ -369,7 +401,7 @@ func reconcileInterruptedStaging(
 	if err != nil {
 		return fmt.Errorf("measure interrupted staging %s: %w", name, err)
 	}
-	if err := removeCheckoutTree(root, filepath.Join(name, "checkout")); err != nil {
+	if err := removeCheckoutTree(root, checkoutRel); err != nil {
 		return fmt.Errorf("remove interrupted staging payload %s: %w", name, err)
 	}
 	if err := removeCheckoutTree(root, name); err != nil {
@@ -386,15 +418,12 @@ func retireDetachedClone(
 	canonicalRoot string,
 	name string,
 	fullPath string,
-	activeWorkdirs map[string]struct{},
-	activeProjectIDs map[string]struct{},
+	workdirActive func(string) bool,
+	projectActive func(string) bool,
 	scanWorkspacePaths workspaceProcessScanner,
 	total *RemovalTotal,
 ) error {
-	if isActiveCheckoutPath(fullPath) {
-		return nil
-	}
-	if _, active := activeWorkdirs[fullPath]; active {
+	if isActiveCheckoutPath(fullPath) || workdirActive(fullPath) {
 		return nil
 	}
 	beforeDirInfo, err := root.Lstat(name)
@@ -409,10 +438,8 @@ func retireDetachedClone(
 	if !ok {
 		return nil
 	}
-	if identity.ProjectID != "" {
-		if _, active := activeProjectIDs[identity.ProjectID]; active {
-			return nil
-		}
+	if projectActive(identity.ProjectID) {
+		return nil
 	}
 
 	commonDir, release, err := AcquireSourceCommonDirLock(ctx, fullPath)
@@ -436,17 +463,15 @@ func retireDetachedClone(
 	if lockedIdentity.ProjectID != identity.ProjectID || lockedIdentity.Repository != identity.Repository || !lockedIdentity.CreatedAt.Equal(identity.CreatedAt) {
 		return nil
 	}
-	if lockedIdentity.ProjectID != "" {
-		if _, active := activeProjectIDs[lockedIdentity.ProjectID]; active {
-			return nil
-		}
+	if projectActive(lockedIdentity.ProjectID) {
+		return nil
 	}
 
 	expectedGitDir := canonicalCheckoutRetentionPath(filepath.Join(fullPath, ".git"))
 	if commonDir != expectedGitDir {
 		return nil
 	}
-	if isActiveCheckoutPath(fullPath) {
+	if isActiveCheckoutPath(fullPath) || workdirActive(fullPath) {
 		return nil
 	}
 	if !checkoutRepositoryMatches(ctx, canonicalRoot, fullPath, lockedIdentity.Repository) {
@@ -456,13 +481,6 @@ func retireDetachedClone(
 		return nil
 	}
 
-	size, err := retentionBytesWritable(root, name)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("measure retired checkout %s: %w", name, err)
-	}
 	retireName, err := newCheckoutRetireName()
 	if err != nil {
 		return fmt.Errorf("allocate retire staging name for %s: %w", name, err)
@@ -476,15 +494,35 @@ func retireDetachedClone(
 	if err := root.Mkdir(retireName, 0o700); err != nil {
 		return fmt.Errorf("create retire staging directory for %s: %w", name, err)
 	}
-	if err := WriteCheckoutStagingIdentity(retirePath, fullPath, lockedIdentity.ProjectID, lockedIdentity.Repository); err != nil {
-		return errors.Join(fmt.Errorf("record retire staging identity for %s: %w", name, err), removeCheckoutTree(root, retireName))
-	}
 	if err := root.Rename(name, retireCheckoutRel); err != nil {
 		cleanupErr := removeCheckoutTree(root, retireName)
 		if errors.Is(err, fs.ErrNotExist) {
 			return cleanupErr
 		}
 		return errors.Join(fmt.Errorf("stage retired checkout %s: %w", name, err), cleanupErr)
+	}
+	if !verifyMovedCheckoutIdentity(root, retireCheckoutRel, fullPath, afterDirInfo, afterGitInfo, lockedIdentity) {
+		if _, statErr := root.Lstat(name); errors.Is(statErr, fs.ErrNotExist) {
+			if restoreErr := root.Rename(retireCheckoutRel, name); restoreErr == nil {
+				return removeCheckoutTree(root, retireName)
+			}
+		}
+		return nil
+	}
+	if err := WriteCheckoutStagingIdentity(retirePath, fullPath, lockedIdentity.ProjectID, lockedIdentity.Repository); err != nil {
+		if _, statErr := root.Lstat(name); errors.Is(statErr, fs.ErrNotExist) {
+			if restoreErr := root.Rename(retireCheckoutRel, name); restoreErr == nil {
+				return errors.Join(fmt.Errorf("record retire staging identity for %s: %w", name, err), removeCheckoutTree(root, retireName))
+			}
+		}
+		return fmt.Errorf("record retire staging identity for %s: %w", name, err)
+	}
+	size, err := retentionBytesWritable(root, retireName)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("measure retired checkout %s: %w", name, err)
 	}
 	if hook, ok := ctx.Value(retireAfterRenameHookKey{}).(func(string) error); ok && hook != nil {
 		if err := hook(retirePath); err != nil {
@@ -500,6 +538,31 @@ func retireDetachedClone(
 	total.Count++
 	total.Bytes += size
 	return nil
+}
+
+func verifyMovedCheckoutIdentity(
+	root *os.Root,
+	movedRel string,
+	expectedWorkdir string,
+	expectedDirInfo os.FileInfo,
+	expectedGitInfo os.FileInfo,
+	expectedIdentity CheckoutIdentity,
+) bool {
+	movedDirInfo, err := root.Lstat(movedRel)
+	if err != nil || !movedDirInfo.IsDir() || movedDirInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(expectedDirInfo, movedDirInfo) {
+		return false
+	}
+	movedGitInfo, err := root.Lstat(filepath.Join(movedRel, ".git"))
+	if err != nil || !movedGitInfo.IsDir() || movedGitInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(expectedGitInfo, movedGitInfo) {
+		return false
+	}
+	movedIdentity, ok := readVerifiedCheckoutIdentity(root, movedRel, expectedWorkdir)
+	if !ok {
+		return false
+	}
+	return movedIdentity.ProjectID == expectedIdentity.ProjectID &&
+		movedIdentity.Repository == expectedIdentity.Repository &&
+		movedIdentity.CreatedAt.Equal(expectedIdentity.CreatedAt)
 }
 
 func readVerifiedStagingIdentity(root *os.Root, name, canonicalPath string) (CheckoutIdentity, bool) {
@@ -589,9 +652,6 @@ func checkoutGitHubRepositoryFromRemoteURL(remote string) (string, bool) {
 
 func checkoutSafeToRetire(ctx context.Context, ceiling, fullPath string, scanWorkspacePaths workspaceProcessScanner) bool {
 	gitDir := filepath.Join(fullPath, ".git")
-	if hasWorktreeEntries(filepath.Join(gitDir, "worktrees")) {
-		return false
-	}
 	if !hasOnlyMainWorktree(ctx, ceiling, fullPath) {
 		return false
 	}
@@ -601,17 +661,34 @@ func checkoutSafeToRetire(ctx context.Context, ceiling, fullPath string, scanWor
 	if hasCheckoutLandingRecords(gitDir) {
 		return false
 	}
-	if hasInProgressGitState(gitDir) {
-		return false
-	}
 	status, err := runCheckoutRetentionGit(ctx, ceiling, fullPath, "status", "--porcelain", "--untracked-files=all", "--ignored")
 	if err != nil || strings.TrimSpace(status) != "" {
 		return false
 	}
-	if _, err := runCheckoutRetentionGit(ctx, ceiling, fullPath, "rev-parse", "--verify", "--quiet", "refs/stash"); err == nil {
+	if !gitDirRefsSafeToRetire(ctx, ceiling, gitDir) {
 		return false
 	}
-	heads, err := runCheckoutRetentionGit(ctx, ceiling, fullPath, "for-each-ref", "--format=%(refname)", "refs/heads/")
+	if !submodulesSafeToRetire(ctx, ceiling, fullPath, gitDir) {
+		return false
+	}
+	pids, err := scanOwnedWorkspaceProcessIDs(ctx, fullPath, scanWorkspacePaths)
+	if err != nil || len(pids) > 0 {
+		return false
+	}
+	return true
+}
+
+func gitDirRefsSafeToRetire(ctx context.Context, ceiling, gitDir string) bool {
+	if hasWorktreeEntries(filepath.Join(gitDir, "worktrees")) {
+		return false
+	}
+	if hasInProgressGitState(gitDir) {
+		return false
+	}
+	if _, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "--quiet", "refs/stash"); err == nil {
+		return false
+	}
+	heads, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "for-each-ref", "--format=%(refname)", "refs/heads/")
 	if err != nil {
 		return false
 	}
@@ -620,19 +697,119 @@ func checkoutSafeToRetire(ctx context.Context, ceiling, fullPath string, scanWor
 			return false
 		}
 	}
-	remotes, err := runCheckoutRetentionGit(ctx, ceiling, fullPath, "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/")
+	remotes, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/")
 	if err != nil || strings.TrimSpace(remotes) == "" {
 		return false
 	}
-	unpushed, err := runCheckoutRetentionGit(ctx, ceiling, fullPath, "rev-list", "--count", "HEAD", "--all", "--reflog", "--not", "--remotes")
+	unpushed, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-list", "--count", "HEAD", "--all", "--reflog", "--not", "--remotes")
 	if err != nil || strings.TrimSpace(unpushed) != "0" {
 		return false
 	}
-	pids, err := scanOwnedWorkspaceProcessIDs(ctx, fullPath, scanWorkspacePaths)
-	if err != nil || len(pids) > 0 {
+	return true
+}
+
+func submodulesSafeToRetire(ctx context.Context, ceiling, fullPath, gitDir string) bool {
+	checkedGitDirs := make(map[string]struct{})
+	if !checkModulesDirSafeToRetire(ctx, ceiling, filepath.Join(gitDir, "modules"), checkedGitDirs) {
 		return false
 	}
+	if _, err := os.Lstat(filepath.Join(fullPath, ".gitmodules")); err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	out, err := runCheckoutRetentionGit(ctx, ceiling, fullPath, "submodule", "status", "--recursive")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" {
+			continue
+		}
+		switch line[0] {
+		case '-':
+			continue
+		case ' ':
+		default:
+			return false
+		}
+		rest := strings.TrimSpace(line[1:])
+		_, afterSHA, ok := strings.Cut(rest, " ")
+		if !ok {
+			return false
+		}
+		subPath := strings.TrimSpace(afterSHA)
+		if idx := strings.LastIndex(subPath, " ("); idx > 0 && strings.HasSuffix(subPath, ")") {
+			subPath = subPath[:idx]
+		}
+		if subPath == "" {
+			return false
+		}
+		subFullPath := filepath.Join(fullPath, filepath.FromSlash(subPath))
+		subStatus, err := runCheckoutRetentionGit(ctx, ceiling, subFullPath, "status", "--porcelain", "--untracked-files=all", "--ignored")
+		if err != nil || strings.TrimSpace(subStatus) != "" {
+			return false
+		}
+		subGitDirRaw, err := runCheckoutRetentionGit(ctx, ceiling, subFullPath, "rev-parse", "--absolute-git-dir")
+		if err != nil {
+			return false
+		}
+		subGitDir := canonicalCheckoutRetentionPath(strings.TrimSpace(subGitDirRaw))
+		if subGitDir == "" {
+			return false
+		}
+		if _, seen := checkedGitDirs[subGitDir]; seen {
+			continue
+		}
+		checkedGitDirs[subGitDir] = struct{}{}
+		if !gitDirRefsSafeToRetire(ctx, ceiling, subGitDir) {
+			return false
+		}
+	}
 	return true
+}
+
+func checkModulesDirSafeToRetire(ctx context.Context, ceiling, modulesDir string, checkedGitDirs map[string]struct{}) bool {
+	entries, err := os.ReadDir(modulesDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 {
+			return false
+		}
+		if !entry.IsDir() {
+			continue
+		}
+		candidate := filepath.Join(modulesDir, entry.Name())
+		if isCheckoutGitDir(candidate) {
+			canon := canonicalCheckoutRetentionPath(candidate)
+			if _, seen := checkedGitDirs[canon]; !seen {
+				checkedGitDirs[canon] = struct{}{}
+				if !gitDirRefsSafeToRetire(ctx, ceiling, candidate) {
+					return false
+				}
+			}
+			if !checkModulesDirSafeToRetire(ctx, ceiling, filepath.Join(candidate, "modules"), checkedGitDirs) {
+				return false
+			}
+			continue
+		}
+		if !checkModulesDirSafeToRetire(ctx, ceiling, candidate, checkedGitDirs) {
+			return false
+		}
+	}
+	return true
+}
+
+func isCheckoutGitDir(dir string) bool {
+	headInfo, err := os.Lstat(filepath.Join(dir, "HEAD"))
+	if err != nil || !headInfo.Mode().IsRegular() {
+		return false
+	}
+	objectsInfo, err := os.Lstat(filepath.Join(dir, "objects"))
+	return err == nil && objectsInfo.IsDir() && objectsInfo.Mode()&os.ModeSymlink == 0
 }
 
 func hasWorktreeEntries(worktreesDir string) bool {

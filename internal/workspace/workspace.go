@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/workspace/hookproc"
@@ -91,7 +92,8 @@ var sourceOperationLocks = struct {
 }{bySource: make(map[string]*sourceOperationLock)}
 
 type sourceOperationLock struct {
-	permit chan struct{}
+	permit  chan struct{}
+	waiters atomic.Int32
 }
 
 type Backend interface {
@@ -582,6 +584,15 @@ func sourceOperationLockFor(sourceRoot string) *sourceOperationLock {
 }
 
 func (l *sourceOperationLock) acquire(ctx context.Context) (func(), error) {
+	select {
+	case <-l.permit:
+		return func() {
+			l.permit <- struct{}{}
+		}, nil
+	default:
+	}
+	l.waiters.Add(1)
+	defer l.waiters.Add(-1)
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
