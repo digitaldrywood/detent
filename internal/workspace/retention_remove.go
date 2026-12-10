@@ -510,8 +510,137 @@ func (l *LocalGit) verifyOwnedWorktreeCommitPublished(ctx context.Context, revis
 	return nil
 }
 
-func (l *LocalGit) verifyOwnedWorktreePublishedForFallback(ctx context.Context, root *os.Root, relativePath, sourceCommonDir string, record cleanupOwnershipRecord) (returnErr error) {
-	treeEntries, err := l.verifyOwnedWorktreeIndexPublished(ctx, sourceCommonDir, record)
+func (l *LocalGit) verifyOwnedWorktreePublishedForFallback(ctx context.Context, root *os.Root, relativePath, sourceCommonDir string, record cleanupOwnershipRecord) error {
+	if err := l.verifyOwnedWorktreeHeadPublished(ctx, sourceCommonDir, record); err != nil {
+		return err
+	}
+	refCommit, err := l.verifiedPublishedCommitForFallback(ctx, record)
+	if err != nil {
+		return err
+	}
+	return l.verifyOwnedWorktreeMatchesPublishedCommit(ctx, root, relativePath, sourceCommonDir, record.WorktreeGitDir, refCommit)
+}
+
+func (l *LocalGit) verifyOwnedLandingWorktreePublished(ctx context.Context, root *os.Root, relativePath, sourceCommonDir string, record cleanupOwnershipRecord) error {
+	refCommit, err := l.resolveOwnedLandingWorktreePublishedCommit(ctx, sourceCommonDir, record)
+	if err != nil {
+		return err
+	}
+	return l.verifyOwnedWorktreeMatchesPublishedCommit(ctx, root, relativePath, sourceCommonDir, record.WorktreeGitDir, refCommit)
+}
+
+func (l *LocalGit) verifyOwnedLandingWorktreeIndexPublished(ctx context.Context, sourceCommonDir string, record cleanupOwnershipRecord) error {
+	refCommit, err := l.resolveOwnedLandingWorktreePublishedCommit(ctx, sourceCommonDir, record)
+	if err != nil {
+		return err
+	}
+	_, err = l.verifyOwnedWorktreeIndexForCommit(ctx, sourceCommonDir, record.WorktreeGitDir, refCommit)
+	return err
+}
+
+func (l *LocalGit) resolveOwnedLandingWorktreePublishedCommit(ctx context.Context, sourceCommonDir string, record cleanupOwnershipRecord) (commitSHA string, returnErr error) {
+	adminParent := filepath.Join(filepath.Clean(sourceCommonDir), "worktrees")
+	adminRoot, err := os.OpenRoot(adminParent)
+	if err != nil {
+		return "", fmt.Errorf("%w: open worktrees admin dir for landing HEAD: %w", ErrWorkspacePreserved, err)
+	}
+	defer func() {
+		returnErr = errors.Join(returnErr, adminRoot.Close())
+	}()
+	adminName := filepath.Base(filepath.Clean(record.WorktreeGitDir))
+	headRel := filepath.Join(adminName, "HEAD")
+	info, err := adminRoot.Lstat(headRel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return l.resolveOwnedLandingWorktreeReflogCommit(ctx, adminRoot, adminName, record)
+	}
+	if err != nil {
+		return "", fmt.Errorf("%w: inspect landing worktree HEAD: %w", ErrWorkspacePreserved, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: landing worktree HEAD is not a regular file", ErrWorkspacePreserved)
+	}
+	data, err := adminRoot.ReadFile(headRel)
+	if err != nil {
+		return "", fmt.Errorf("%w: read landing worktree HEAD: %w", ErrWorkspacePreserved, err)
+	}
+	rawHead := strings.TrimSpace(string(data))
+	if rawHead == "" {
+		return l.resolveOwnedLandingWorktreeReflogCommit(ctx, adminRoot, adminName, record)
+	}
+	if refName, ok := strings.CutPrefix(rawHead, "ref:"); ok {
+		refName = strings.TrimSpace(refName)
+		if refName == "" {
+			return "", fmt.Errorf("%w: malformed landing worktree HEAD ref", ErrWorkspacePreserved)
+		}
+		shaOut, err := l.runGit(ctx, "rev-parse", "--verify", refName+"^{commit}")
+		if err != nil {
+			return "", fmt.Errorf("%w: resolve landing worktree ref %s: %w", ErrWorkspacePreserved, refName, err)
+		}
+		output, err := l.runGit(ctx, "rev-list", "--count", "--single-worktree", refName, "--not", "--exclude="+refName, "--all")
+		if err != nil {
+			return "", fmt.Errorf("%w: inspect landing worktree ref %s: %w", ErrWorkspacePreserved, refName, err)
+		}
+		if strings.TrimSpace(output) != "0" {
+			return "", fmt.Errorf("%w: landing worktree ref %s contains commits held by no other ref", ErrWorkspacePreserved, refName)
+		}
+		return strings.TrimSpace(shaOut), nil
+	}
+	return l.verifyLandingDetachedCommitPublished(ctx, rawHead, "landing worktree HEAD", record)
+}
+
+func (l *LocalGit) resolveOwnedLandingWorktreeReflogCommit(ctx context.Context, adminRoot *os.Root, adminName string, record cleanupOwnershipRecord) (string, error) {
+	logRel := filepath.Join(adminName, "logs", "HEAD")
+	logInfo, err := adminRoot.Lstat(logRel)
+	if err != nil {
+		return "", fmt.Errorf("%w: inspect landing worktree HEAD reflog: %w", ErrWorkspacePreserved, err)
+	}
+	if !logInfo.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: landing worktree HEAD reflog is not a regular file", ErrWorkspacePreserved)
+	}
+	data, err := adminRoot.ReadFile(logRel)
+	if err != nil {
+		return "", fmt.Errorf("%w: read landing worktree HEAD reflog: %w", ErrWorkspacePreserved, err)
+	}
+	lastLine := lastNonEmptyReflogLine(string(data))
+	if lastLine == "" {
+		return "", fmt.Errorf("%w: landing worktree HEAD reflog is empty", ErrWorkspacePreserved)
+	}
+	fields := strings.Fields(lastLine)
+	if len(fields) < 2 {
+		return "", fmt.Errorf("%w: malformed landing worktree HEAD reflog entry", ErrWorkspacePreserved)
+	}
+	return l.verifyLandingDetachedCommitPublished(ctx, fields[1], "landing worktree HEAD reflog tip", record)
+}
+
+func (l *LocalGit) verifyLandingDetachedCommitPublished(ctx context.Context, revision, label string, record cleanupOwnershipRecord) (string, error) {
+	shaOut, err := l.runGit(ctx, "rev-parse", "--verify", revision+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("%w: resolve %s: %w", ErrWorkspacePreserved, label, err)
+	}
+	commitSHA := strings.TrimSpace(shaOut)
+	if err := checkRevisionReachableFromRefs(ctx, l.sourceRoot, commitSHA, record.Path); err != nil {
+		return "", err
+	}
+	return commitSHA, nil
+}
+
+func (l *LocalGit) verifyOwnedWorktreeIndexForCommit(ctx context.Context, sourceCommonDir, worktreeGitDir, refCommit string) (map[string]fallbackTreeEntry, error) {
+	treeOutput, err := l.runGit(ctx, "ls-tree", "-r", "-l", "-z", refCommit)
+	if err != nil {
+		return nil, fmt.Errorf("%w: inspect published tree %s: %w", ErrWorkspacePreserved, refCommit, err)
+	}
+	treeEntries, err := parseGitTreeEntries(treeOutput)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrWorkspacePreserved, err)
+	}
+	if err := l.verifyWorktreeIndexMatchesPublishedTree(ctx, sourceCommonDir, worktreeGitDir, treeEntries); err != nil {
+		return nil, err
+	}
+	return treeEntries, nil
+}
+
+func (l *LocalGit) verifyOwnedWorktreeMatchesPublishedCommit(ctx context.Context, root *os.Root, relativePath, sourceCommonDir, worktreeGitDir, refCommit string) (returnErr error) {
+	treeEntries, err := l.verifyOwnedWorktreeIndexForCommit(ctx, sourceCommonDir, worktreeGitDir, refCommit)
 	if err != nil {
 		return err
 	}
@@ -535,7 +664,7 @@ func (l *LocalGit) verifyOwnedWorktreePublishedForFallback(ctx context.Context, 
 		if rel == "" || rel == ".git" {
 			return nil
 		}
-		if rel == ".detent" && d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
+		if isDisposableRuntimeDir(rel) && d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
 			return fs.SkipDir
 		}
 		if d.IsDir() {
@@ -577,14 +706,33 @@ func (l *LocalGit) verifyOwnedWorktreePublishedForFallback(ctx context.Context, 
 	}); err != nil {
 		return err
 	}
-	if len(seenFiles) != len(treeEntries) {
-		for rel := range treeEntries {
-			if _, ok := seenFiles[rel]; !ok {
-				return fmt.Errorf("%w: checkout is missing published file %s", ErrWorkspacePreserved, rel)
-			}
+	for rel := range treeEntries {
+		if isDisposableRuntimePath(rel) {
+			continue
+		}
+		if _, ok := seenFiles[rel]; !ok {
+			return fmt.Errorf("%w: checkout is missing published file %s", ErrWorkspacePreserved, rel)
 		}
 	}
 	return nil
+}
+
+func isDisposableRuntimeDir(rel string) bool {
+	for _, exclude := range gitexec.HandoffDiffExcludes {
+		if rel == strings.TrimSuffix(exclude, "/") {
+			return true
+		}
+	}
+	return false
+}
+
+func isDisposableRuntimePath(rel string) bool {
+	for _, exclude := range gitexec.HandoffDiffExcludes {
+		if strings.HasPrefix(rel, exclude) {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *LocalGit) verifyWorktreeIndexMatchesPublishedTree(
@@ -1011,6 +1159,9 @@ func (l *LocalGit) removeOwnedLandingWorktree(ctx context.Context, root *os.Root
 		return fmt.Errorf("landing worktree registration missing: %s", fullPath)
 	}
 	if !checkoutExists {
+		if err := l.verifyOwnedLandingWorktreeIndexPublished(ctx, sourceCommonDir, record); err != nil {
+			return err
+		}
 		return removeOwnedWorktreeRegistrationLocked(sourceCommonDir, record.WorktreeGitDir, fullPath, record.WorktreeIdentity)
 	}
 	gitFileExists, err := verifyCheckoutGitFile(root, relativePath, fullPath, record.WorktreeGitDir)
@@ -1019,6 +1170,9 @@ func (l *LocalGit) removeOwnedLandingWorktree(ctx context.Context, root *os.Root
 	}
 	if !gitFileExists {
 		return fmt.Errorf("refusing to remove landing workspace without verified .git identity: %s", fullPath)
+	}
+	if err := l.verifyOwnedLandingWorktreePublished(ctx, root, relativePath, sourceCommonDir, record); err != nil {
+		return err
 	}
 	if _, gitErr := l.runGit(ctx, "worktree", "remove", "--force", fullPath); gitErr != nil {
 		l.logger.Warn("landing worktree not removed by git", "path", fullPath, "error", gitErr)

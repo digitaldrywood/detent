@@ -1378,6 +1378,15 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 	t.Run("reproduces git worktree remove exit 128 and retires after restart", func(t *testing.T) {
 		t.Parallel()
 		backend := retentionBackend(t)
+		publishedNote := filepath.Join(backend.sourceRoot, ".detent", "notes.md")
+		if err := os.MkdirAll(filepath.Dir(publishedNote), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(publishedNote, []byte("published human note\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, backend.sourceRoot, "add", ".detent/notes.md")
+		runGit(t, backend.sourceRoot, "commit", "-m", "add published detent note")
 		attachBareOrigin(t, backend.sourceRoot)
 		t.Cleanup(func() { _ = os.RemoveAll(workerScratchGroup(backend.root)) })
 
@@ -1386,6 +1395,11 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if _, err := os.Stat(filepath.Join(info.Path, ".detent", "notes.md")); err != nil {
+			t.Fatalf("published .detent/notes.md missing from checkout: %v", err)
+		}
+		retentionFixture(t, filepath.Join(info.Path, ".detent", "tmp", "scratch.txt"), now.Add(-2*time.Hour))
+		retentionFixture(t, filepath.Join(info.Path, ".detent", "worker-tmp", "scratch.txt"), now.Add(-2*time.Hour))
 		record, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(info.Path))
 		if err != nil {
 			t.Fatalf("readOwnershipRecord() error = %v", err)
@@ -2558,6 +2572,15 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				},
 			},
 			{
+				name:         "untracked .detent/lessons.md",
+				attachOrigin: true,
+				mutate: func(t *testing.T, _ *LocalGit, info Info) string {
+					keep := filepath.Join(info.Path, ".detent", "lessons.md")
+					retentionFixture(t, keep, now.Add(-2*time.Hour))
+					return keep
+				},
+			},
+			{
 				name:         "modified tracked file",
 				attachOrigin: true,
 				mutate: func(t *testing.T, _ *LocalGit, info Info) string {
@@ -3609,6 +3632,104 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		}
 		if list := runGit(t, backend.sourceRoot, "worktree", "list", "--porcelain"); strings.Contains(list, filepath.ToSlash(landing1)) {
 			t.Fatalf("pass 3 left landing1 registered: %s", list)
+		}
+	})
+
+	t.Run("preserves creator-recorded landing checkout with unpublished file while retiring independent clean landing checkout", func(t *testing.T) {
+		t.Parallel()
+		backend := retentionBackend(t)
+		attachBareOrigin(t, backend.sourceRoot)
+		head := strings.TrimSpace(runGit(t, backend.sourceRoot, "rev-parse", "HEAD"))
+		expiredAt := now.Add(-2 * time.Hour)
+
+		dirtyIntact := filepath.Join(backend.root, "landing-01-dirty-intact")
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", dirtyIntact, head)
+		if err := backend.recordLandingOwnership(t.Context(), dirtyIntact); err != nil {
+			t.Fatalf("recordLandingOwnership(dirtyIntact) error = %v", err)
+		}
+		dirtyIntactAdminDir := strings.TrimSpace(runGit(t, dirtyIntact, "rev-parse", "--absolute-git-dir"))
+		dirtyIntactFile := filepath.Join(dirtyIntact, "unpublished.txt")
+		const dirtyIntactContent = "creator-recorded landing unpublished work\n"
+		if err := os.WriteFile(dirtyIntactFile, []byte(dirtyIntactContent), 0o600); err != nil {
+			t.Fatalf("write dirtyIntact unpublished file: %v", err)
+		}
+		if err := os.Chtimes(dirtyIntact, expiredAt, expiredAt); err != nil {
+			t.Fatal(err)
+		}
+
+		dirtyBroken := filepath.Join(backend.root, "landing-02-dirty-broken")
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", dirtyBroken, head)
+		if err := backend.recordLandingOwnership(t.Context(), dirtyBroken); err != nil {
+			t.Fatalf("recordLandingOwnership(dirtyBroken) error = %v", err)
+		}
+		dirtyBrokenAdminDir := strings.TrimSpace(runGit(t, dirtyBroken, "rev-parse", "--absolute-git-dir"))
+		dirtyBrokenFile := filepath.Join(dirtyBroken, ".detent", "lessons.md")
+		const dirtyBrokenContent = "creator-recorded broken-HEAD unpublished note\n"
+		if err := os.MkdirAll(filepath.Dir(dirtyBrokenFile), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dirtyBrokenFile, []byte(dirtyBrokenContent), 0o600); err != nil {
+			t.Fatalf("write dirtyBroken unpublished note: %v", err)
+		}
+		breakWorktreeAdminHead(t, dirtyBrokenAdminDir)
+		if err := os.Chtimes(dirtyBroken, expiredAt, expiredAt); err != nil {
+			t.Fatal(err)
+		}
+
+		cleanLanding := filepath.Join(backend.root, "landing-03-clean")
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", cleanLanding, head)
+		if err := backend.recordLandingOwnership(t.Context(), cleanLanding); err != nil {
+			t.Fatalf("recordLandingOwnership(cleanLanding) error = %v", err)
+		}
+		cleanAdminDir := strings.TrimSpace(runGit(t, cleanLanding, "rev-parse", "--absolute-git-dir"))
+		if err := os.Chtimes(cleanLanding, expiredAt, expiredAt); err != nil {
+			t.Fatal(err)
+		}
+
+		// Pass 1: intact-HEAD dirty landing checkout fails closed with ErrWorkspacePreserved and enters cooldown.
+		totals1, err1 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), RetentionRequest{Now: now})
+		if !errors.Is(err1, ErrWorkspacePreserved) {
+			t.Fatalf("pass 1 expected ErrWorkspacePreserved for dirty intact landing, got %v (totals=%+v)", err1, totals1)
+		}
+		if totals1.Landing.Count != 0 {
+			t.Fatalf("pass 1 unexpected landing removals: %+v", totals1.Landing)
+		}
+
+		// Pass 2: broken-HEAD dirty landing checkout fails closed with ErrWorkspacePreserved and enters cooldown.
+		totals2, err2 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), RetentionRequest{Now: now.Add(time.Minute)})
+		if !errors.Is(err2, ErrWorkspacePreserved) {
+			t.Fatalf("pass 2 expected ErrWorkspacePreserved for dirty broken-HEAD landing, got %v (totals=%+v)", err2, totals2)
+		}
+		if totals2.Landing.Count != 0 {
+			t.Fatalf("pass 2 unexpected landing removals: %+v", totals2.Landing)
+		}
+
+		// Pass 3: both dirty checkouts are skipped in cooldown and the independent clean landing checkout retires.
+		totals3, err3 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), RetentionRequest{Now: now.Add(2 * time.Minute)})
+		if err3 != nil {
+			t.Fatalf("pass 3 expected nil error while dirty checkouts are in cooldown, got %v", err3)
+		}
+		if totals3.Landing.Count != 1 || totals3.Landing.Bytes == 0 {
+			t.Fatalf("pass 3 unexpected landing totals: %+v", totals3.Landing)
+		}
+		if _, statErr := os.Stat(cleanLanding); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("clean landing checkout still exists: %v", statErr)
+		}
+		if _, statErr := os.Stat(cleanAdminDir); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("clean landing registration still exists: %v", statErr)
+		}
+
+		if got, readErr := os.ReadFile(dirtyIntactFile); readErr != nil || string(got) != dirtyIntactContent {
+			t.Fatalf("dirty intact unpublished file lost or changed: content=%q err=%v", string(got), readErr)
+		}
+		if _, statErr := os.Stat(dirtyIntactAdminDir); statErr != nil {
+			t.Fatalf("dirty intact registration was lost: %v", statErr)
+		}
+		if got, readErr := os.ReadFile(dirtyBrokenFile); readErr != nil || string(got) != dirtyBrokenContent {
+			t.Fatalf("dirty broken-HEAD unpublished note lost or changed: content=%q err=%v", string(got), readErr)
+		}
+		if _, statErr := os.Stat(dirtyBrokenAdminDir); statErr != nil {
+			t.Fatalf("dirty broken-HEAD registration was lost: %v", statErr)
 		}
 	})
 }
