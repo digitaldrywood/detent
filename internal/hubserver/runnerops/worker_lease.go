@@ -355,16 +355,26 @@ func (s *Service) setLeaseProviderPhase(ctx context.Context, w tenantstore.Write
 	if err := w.DropProviderReservation(ctx, id); err != nil || release {
 		return err
 	}
+	item, err := w.WorkItemByID(ctx, scope.Project, lease.IssueID)
+	if err != nil {
+		return err
+	}
 	now := s.deps.Clock().UTC()
-	reservation, err := claimapi.SelectTenantProviderRequirement(ctx, w, scope.Credential.Runner.RunnerID, scope.Project, requirement, now)
+	reservation, err := claimapi.SelectTenantProviderRequirementForLease(
+		ctx,
+		w,
+		scope.Credential.Runner.RunnerID,
+		scope.Project,
+		requirement,
+		lease.LeaseID,
+		lease.FencingToken,
+		string(item.NativeID),
+		now,
+	)
 	if err != nil {
 		return err
 	}
 	if err := w.CreateProviderReservation(ctx, claimstore.ProviderReservation{OrganizationID: scope.Organization, LeaseID: id, Reservation: reservation}); err != nil {
-		return err
-	}
-	item, err := w.WorkItemByID(ctx, scope.Project, lease.IssueID)
-	if err != nil {
 		return err
 	}
 	return claimapi.ClaimTenantProviderOutageProbe(

@@ -709,6 +709,18 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 	runMode := o.dispatchMode(ctx, state, issue)
 	capacityRequest := runpkg.RunRequest{Issue: issue, Mode: runMode, SelectorContext: o.selectorContext()}
 	capacityScope, capacityProbeKey, capacityPaused := o.backendCapacityDispatch(state, capacityRequest, now)
+	if capacityPaused && o.scheduling != nil {
+		if key, outage, ok := matchingBackendOutage(state.BackendOutages, capacityScope); ok &&
+			!o.subscriptionQuotaOutage(outage) &&
+			backendCapacityCanary(outage) &&
+			providerOutageFromBackend(outage).ProbeClaimActive(now) &&
+			strings.TrimSpace(outage.ProbeLeaseID) != "" &&
+			outage.ProbeFencingToken > 0 &&
+			strings.TrimSpace(outage.ProbeIssueID) == strings.TrimSpace(issue.ID) {
+			capacityProbeKey = key
+			capacityPaused = false
+		}
+	}
 	if o.scheduling == nil && !githubLookupBackoffAllowsDispatch(state, capacityProbeKey) {
 		return dispatchIssueOutcome{reason: dispatchIssueFailureGitHubLookupPaused}
 	}

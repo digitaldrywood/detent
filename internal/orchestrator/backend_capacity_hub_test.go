@@ -24,6 +24,7 @@ type memoryHubProviderOutageScheduling struct {
 	releasedIDs []string
 	onList      func() error
 	onRecover   func(key string) error
+	onClear     func(filter string) error
 }
 
 func (m *memoryHubProviderOutageScheduling) HeartbeatInterval() time.Duration {
@@ -159,6 +160,20 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		}
 		delete(m.outages, key)
 		return tracker.ProviderOutageMutationResponse{ServerTime: now}, nil
+	case "clear":
+		if m.onClear != nil {
+			if err := m.onClear(mutation.ScopeFilter); err != nil {
+				return tracker.ProviderOutageMutationResponse{}, err
+			}
+		}
+		cleared := []providercapacity.Outage{}
+		for key, outage := range m.outages {
+			if outage.Scope.MatchesFilter(mutation.ScopeFilter) {
+				cleared = append(cleared, outage)
+				delete(m.outages, key)
+			}
+		}
+		return tracker.ProviderOutageMutationResponse{Cleared: cleared, ServerTime: now}, nil
 	default:
 		return tracker.ProviderOutageMutationResponse{ServerTime: now}, nil
 	}
@@ -314,8 +329,35 @@ func TestDispatchIssueHonorsRejectedProbeClaimAndNativeLeaseProbe(t *testing.T) 
 		t.Fatalf("second runner did not sync winning probe claim: %+v", synced)
 	}
 
-	// First runner dispatches with the native lease that already owns the Hub probe claim:
-	// claim_probe succeeds idempotently without incrementing attempts and launches the worker.
+	// Competing lease with the refreshed post-claim snapshot must stay refused even for the same issue.
+	competingRunner := &probeLaunchCountingRunner{started: make(chan runpkg.RunRequest, 1), release: make(chan struct{})}
+	competingDispatcher, err := New(cfg, Dependencies{
+		Connector:  &hubSchedulingConnector{},
+		Scheduling: hub,
+		Runner:     competingRunner,
+		Now:        clock,
+	})
+	if err != nil {
+		t.Fatalf("New(competingDispatcher) error = %v", err)
+	}
+	competingDispatcher.capacityController = controller
+	competingState := newState(cfg)
+	competingDispatcher.refreshBackendCapacity(t.Context(), &competingState, current)
+	if synced := competingState.BackendOutages[scope.Key()]; synced.ProbeLeaseID != "lease-1" || synced.ProbeFencingToken != 7 {
+		t.Fatalf("competing runner refreshed outage = %+v, want active lease-1 token 7", synced)
+	}
+	issue1 := connector.Issue{ID: "issue-probe-1", Identifier: "ISSUE-1", State: "Todo"}
+	hub.claimsByID[issue1.ID] = Claimed{LeaseID: "lease-2", FencingToken: 8}
+	competingOutcome := competingDispatcher.dispatchIssueWithGlobalGrant(t.Context(), &competingState, issue1, 1, current, "", false, false, nil, nil)
+	if competingOutcome.reason != dispatchIssueFailureBackendCapacityPaused {
+		t.Fatalf("competing lease dispatch reason = %q, want %q", competingOutcome.reason, dispatchIssueFailureBackendCapacityPaused)
+	}
+	if competingRunner.starts.Load() != 0 || len(competingState.Running) != 0 {
+		t.Fatalf("competing lease launched worker: starts=%d running=%d", competingRunner.starts.Load(), len(competingState.Running))
+	}
+
+	// First runner dispatches with the refreshed post-claim snapshot and the matching native lease:
+	// claim_probe succeeds idempotently without incrementing attempts and starts exactly one worker.
 	firstRunner := &probeLaunchCountingRunner{started: make(chan runpkg.RunRequest, 1), release: make(chan struct{})}
 	defer close(firstRunner.release)
 	firstDispatcher, err := New(cfg, Dependencies{
@@ -328,10 +370,11 @@ func TestDispatchIssueHonorsRejectedProbeClaimAndNativeLeaseProbe(t *testing.T) 
 		t.Fatalf("New(firstDispatcher) error = %v", err)
 	}
 	firstDispatcher.capacityController = controller
-	// Seed pre-claim view (as if POST /claims granted the probe before dispatch ran).
-	firstState.BackendOutages[scope.Key()] = recorded
-	hub.claimsByID["issue-probe-1"] = Claimed{LeaseID: "lease-1", FencingToken: 7}
-	issue1 := connector.Issue{ID: "issue-probe-1", Identifier: "ISSUE-1", State: "Todo"}
+	firstDispatcher.refreshBackendCapacity(t.Context(), &firstState, current)
+	if synced := firstState.BackendOutages[scope.Key()]; synced.ProbeLeaseID != "lease-1" || synced.ProbeFencingToken != 7 {
+		t.Fatalf("first runner refreshed outage = %+v, want active lease-1 token 7", synced)
+	}
+	hub.claimsByID[issue1.ID] = Claimed{LeaseID: "lease-1", FencingToken: 7}
 	firstOutcome := firstDispatcher.dispatchIssueWithGlobalGrant(t.Context(), &firstState, issue1, 1, current, "", false, false, nil, nil)
 	if !firstOutcome.dispatched {
 		t.Fatalf("native-lease probe dispatch failed: %+v", firstOutcome)
@@ -340,6 +383,9 @@ func TestDispatchIssueHonorsRejectedProbeClaimAndNativeLeaseProbe(t *testing.T) 
 	case <-firstRunner.started:
 	case <-t.Context().Done():
 		t.Fatal("native-lease probe worker did not start")
+	}
+	if firstRunner.starts.Load() != 1 {
+		t.Fatalf("native-lease probe worker starts = %d, want 1", firstRunner.starts.Load())
 	}
 	running := firstState.Running[issue1.ID]
 	if !running.CapacityProbe || running.CapacityProbeLeaseID != "lease-1" || running.CapacityProbeFencingToken != 7 || running.CapacityProbeAttempt != 1 {
@@ -671,4 +717,119 @@ func TestOrchestratorLiveStatusRecoveryPreservesHubDecision(t *testing.T) {
 			t.Fatalf("unreconcilable retry hold DueAt = %s, want preserved %s", got, retryDue)
 		}
 	})
+}
+
+func TestOperatorClearRequiresHubConfirmationAndReconcilesUncertainWrite(t *testing.T) {
+	t.Parallel()
+
+	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}})
+	baseTime := time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name             string
+		configureHub     func(hub *memoryHubProviderOutageScheduling, key string)
+		wantCleared      int
+		wantOutageActive bool
+		wantRecovered    bool
+		wantRetryDueAt   time.Time
+	}{
+		{
+			name: "rejected_clear_preserves_outage_and_retry_hold",
+			configureHub: func(hub *memoryHubProviderOutageScheduling, _ string) {
+				hub.onClear = func(_ string) error {
+					return errors.New("hub rejected operator clear")
+				}
+			},
+			wantCleared:      0,
+			wantOutageActive: true,
+			wantRecovered:    false,
+			wantRetryDueAt:   baseTime.Add(5 * time.Minute),
+		},
+		{
+			name: "uncertain_clear_committed_on_hub_reconciles_and_releases_retry",
+			configureHub: func(hub *memoryHubProviderOutageScheduling, key string) {
+				hub.onClear = func(_ string) error {
+					delete(hub.outages, key)
+					return errors.New("connection reset after commit")
+				}
+			},
+			wantCleared:      1,
+			wantOutageActive: false,
+			wantRecovered:    true,
+			wantRetryDueAt:   baseTime.Add(time.Minute),
+		},
+		{
+			name: "uncertain_clear_unreconcilable_preserves_outage_and_retry_hold",
+			configureHub: func(hub *memoryHubProviderOutageScheduling, _ string) {
+				hub.onClear = func(_ string) error {
+					return errors.New("hub timeout")
+				}
+				hub.onList = func() error {
+					return errors.New("hub unavailable")
+				}
+			},
+			wantCleared:      0,
+			wantOutageActive: true,
+			wantRecovered:    false,
+			wantRetryDueAt:   baseTime.Add(5 * time.Minute),
+		},
+		{
+			name:             "confirmed_clear_removes_outage_and_releases_retry",
+			configureHub:     func(_ *memoryHubProviderOutageScheduling, _ string) {},
+			wantCleared:      1,
+			wantOutageActive: false,
+			wantRecovered:    true,
+			wantRetryDueAt:   baseTime.Add(time.Minute),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			current := baseTime
+			clock := func() time.Time { return current }
+			hub := &memoryHubProviderOutageScheduling{now: clock}
+			orch := &Orchestrator{
+				cfg:                cfg,
+				scheduling:         hub,
+				capacityController: backendCapacityTestController{scope: scope},
+				now:                clock,
+			}
+			state := newState(cfg)
+			capacityErr, _ := backendcapacity.As(backendcapacity.NewError(
+				scope,
+				backendcapacity.Details{Type: backendcapacity.ErrorTypeProviderOutage, Kind: "http_503", Reason: "upstream 503"},
+				errors.New("unexpected status 503"),
+			))
+			orch.registerBackendOutage(t.Context(), &state, capacityErr, current, false)
+
+			retryDue := baseTime.Add(5 * time.Minute)
+			state.Retry["wi_waiting"] = Retry{
+				DueAt:         retryDue,
+				CapacityScope: scope,
+			}
+
+			hubKey := scope.BackendID + "\x00" + scope.BackendKind + "\x00" + scope.Provider
+			tc.configureHub(hub, hubKey)
+
+			clearedAt := baseTime.Add(time.Minute)
+			current = clearedAt
+			cleared := orch.clearBackendCapacity(&state, scope.BackendID, clearedAt)
+			if len(cleared) != tc.wantCleared {
+				t.Fatalf("clearBackendCapacity() len = %d, want %d", len(cleared), tc.wantCleared)
+			}
+			_, stillActive := state.BackendOutages[scope.Key()]
+			if stillActive != tc.wantOutageActive {
+				t.Fatalf("outage active = %t, want %t", stillActive, tc.wantOutageActive)
+			}
+			_, recovered := state.BackendRecoveries[scope.Key()]
+			if recovered != tc.wantRecovered {
+				t.Fatalf("BackendRecoveries recorded = %t, want %t", recovered, tc.wantRecovered)
+			}
+			if got := state.Retry["wi_waiting"].DueAt; !got.Equal(tc.wantRetryDueAt) {
+				t.Fatalf("retry DueAt = %s, want %s", got, tc.wantRetryDueAt)
+			}
+		})
+	}
 }

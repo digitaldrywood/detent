@@ -192,4 +192,162 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 			}
 		})
 	}
+
+	deferNextProbeAt := baseTime.Add(3 * time.Minute)
+	releaseCases := []struct {
+		name          string
+		transition    func(w tenantstore.Writer, owner claimstore.ProviderOutageProbeOwner) (providercapacity.Outage, error)
+		wantNextProbe time.Time
+		wantResult    string
+		wantDetail    string
+		wantAttempts  int
+	}{
+		{
+			name: "ordinary_report_does_not_resurrect_released_probe",
+			transition: func(w tenantstore.Writer, owner claimstore.ProviderOutageProbeOwner) (providercapacity.Outage, error) {
+				return w.ReleaseProviderOutageProbe(ctx, scope, owner, baseTime.Add(4*time.Second))
+			},
+			wantNextProbe: time.Time{},
+			wantResult:    "in_progress",
+			wantDetail:    "canary dispatch started",
+			wantAttempts:  1,
+		},
+		{
+			name: "ordinary_report_does_not_resurrect_deferred_probe_or_lose_backoff",
+			transition: func(w tenantstore.Writer, owner claimstore.ProviderOutageProbeOwner) (providercapacity.Outage, error) {
+				return w.DeferProviderOutageProbe(ctx, claimstore.ProviderOutageProbeDefer{
+					Scope:           scope,
+					Owner:           owner,
+					FailedAt:        baseTime.Add(4 * time.Second),
+					NextProbeAt:     deferNextProbeAt,
+					LastProbeResult: "failed",
+					LastProbeDetail: "canary error",
+					UpdatedAt:       baseTime.Add(4 * time.Second),
+				})
+			},
+			wantNextProbe: deferNextProbeAt,
+			wantResult:    "failed",
+			wantDetail:    "canary error",
+			wantAttempts:  1,
+		},
+	}
+
+	for _, tc := range releaseCases {
+		t.Run(tc.name, func(t *testing.T) {
+			owner := claimstore.ProviderOutageProbeOwner{
+				IssueID:      "wi_runner_b",
+				RunnerID:     "runner_b",
+				LeaseID:      "lease_runner_b",
+				FencingToken: 42,
+				ProbeAttempt: 1,
+			}
+			if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+				if _, _, err := w.DeleteProviderOutage(ctx, scope); err != nil {
+					return err
+				}
+				if _, err := w.UpsertProviderOutage(ctx, seed); err != nil {
+					return err
+				}
+				_, err := w.ClaimProviderOutageProbe(ctx, claimstore.ProviderOutageProbeClaim{
+					Scope:        scope,
+					IssueID:      owner.IssueID,
+					RunnerID:     owner.RunnerID,
+					LeaseID:      owner.LeaseID,
+					FencingToken: owner.FencingToken,
+					ClaimedAt:    claimAt,
+					ExpiresAt:    claimExpiresAt,
+				})
+				return err
+			}); err != nil {
+				t.Fatalf("seed claimed provider outage: %v", err)
+			}
+
+			aRead := make(chan struct{})
+			bCommitted := make(chan struct{})
+			t.Cleanup(func() {
+				select {
+				case <-bCommitted:
+				default:
+					close(bCommitted)
+				}
+			})
+
+			type txResult struct {
+				outage providercapacity.Outage
+				err    error
+			}
+			aDone := make(chan txResult, 1)
+			go func() {
+				var saved providercapacity.Outage
+				err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+					existing, found, err := w.MatchingProviderOutage(ctx, scope)
+					if err != nil {
+						return err
+					}
+					if !found || existing.ProbeIssueID != owner.IssueID {
+						t.Errorf("tx A expected active probe claim, got found=%t outage=%+v", found, existing)
+						return nil
+					}
+					close(aRead)
+					<-bCommitted
+					existing.Reason = "delayed ordinary report"
+					existing.LastObservedAt = baseTime.Add(5 * time.Second)
+					existing.UpdatedAt = baseTime.Add(5 * time.Second)
+					saved, err = w.UpsertProviderOutage(ctx, existing)
+					return err
+				})
+				aDone <- txResult{outage: saved, err: err}
+			}()
+
+			<-aRead
+
+			if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+				_, err := tc.transition(w, owner)
+				return err
+			}); err != nil {
+				t.Fatalf("tx B transition probe: %v", err)
+			}
+			close(bCommitted)
+
+			res := <-aDone
+			if res.err != nil {
+				t.Fatalf("tx A upsert failed: %v", res.err)
+			}
+
+			var persisted providercapacity.Outage
+			var found bool
+			if err := repository.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				persisted, found, err = r.MatchingProviderOutage(ctx, scope)
+				return err
+			}); err != nil {
+				t.Fatalf("read persisted outage: %v", err)
+			}
+			if !found {
+				t.Fatal("persisted outage missing after delayed report")
+			}
+
+			for label, got := range map[string]providercapacity.Outage{
+				"tx A returned": res.outage,
+				"persisted":     persisted,
+			} {
+				if got.ProbeIssueID != "" ||
+					got.ProbeRunnerID != "" ||
+					got.ProbeLeaseID != "" ||
+					got.ProbeFencingToken != 0 ||
+					!got.ProbeClaimedAt.IsZero() ||
+					!got.ProbeExpiresAt.IsZero() {
+					t.Fatalf("%s outage resurrected probe owner: %+v", label, got)
+				}
+				if !got.NextProbeAt.Equal(tc.wantNextProbe) ||
+					got.LastProbeResult != tc.wantResult ||
+					got.LastProbeDetail != tc.wantDetail ||
+					got.ProbeAttempts != tc.wantAttempts {
+					t.Fatalf("%s outage lost committed probe transition: got next=%s result=%q detail=%q attempts=%d, want next=%s result=%q detail=%q attempts=%d",
+						label, got.NextProbeAt, got.LastProbeResult, got.LastProbeDetail, got.ProbeAttempts,
+						tc.wantNextProbe, tc.wantResult, tc.wantDetail, tc.wantAttempts)
+				}
+			}
+		})
+	}
 }

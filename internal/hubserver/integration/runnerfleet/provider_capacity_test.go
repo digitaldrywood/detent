@@ -1042,8 +1042,63 @@ func TestProviderPhaseSwapClaimsDueOutageProbe(t *testing.T) {
 		got.ProbeLeaseID != string(first.lease.ID) ||
 		got.ProbeFencingToken != int64(first.lease.FencingToken) ||
 		got.ProbeIssueID != string(first.lease.WorkItemID) ||
-		got.ProbeRunnerID != first.runner.Redemption.RunnerID {
-		t.Fatalf("replacement read probe owner = %+v, want first lease %s (token %d, issue %s, runner %s) with ProbeEligible=false",
+		got.ProbeRunnerID != first.runner.Redemption.RunnerID ||
+		got.ProbeAttempts != 1 {
+		t.Fatalf("replacement read probe owner = %+v, want first lease %s (token %d, issue %s, runner %s, attempts 1) with ProbeEligible=false",
 			got, first.lease.ID, first.lease.FencingToken, first.lease.WorkItemID, first.runner.Redemption.RunnerID)
+	}
+
+	// Same-backend phase transition: the lease already holding the active probe on codex
+	// advances from plan to code on codex without incrementing probe_attempts, while a
+	// competing lease trying to switch onto codex remains refused.
+	planCodex := providercapacity.Requirement{Role: "plan", Backend: "codex", Model: "test-model"}
+	reworkCodex := providercapacity.Requirement{Role: "rework", Backend: "codex", Model: "test-model"}
+	sameBackendSwap := hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(first.lease.ID)+"/renew", first.runner.Redemption.Credential,
+		tracker.NativeLeaseMutation{
+			FencingToken: first.lease.FencingToken,
+			TTLSeconds:   90,
+			ProviderPhase: &tracker.NativeProviderPhaseMutation{
+				Expected:    code,
+				Requirement: planCodex,
+				Sequence:    first.sequence,
+			},
+		})
+	hubfixture.RequireStatus(t, sameBackendSwap, http.StatusOK)
+
+	planToCodeSameBackend := hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(first.lease.ID)+"/renew", first.runner.Redemption.Credential,
+		tracker.NativeLeaseMutation{
+			FencingToken: first.lease.FencingToken,
+			TTLSeconds:   90,
+			ProviderPhase: &tracker.NativeProviderPhaseMutation{
+				Expected:    planCodex,
+				Requirement: reworkCodex,
+				Sequence:    first.sequence,
+			},
+		})
+	hubfixture.RequireStatus(t, planToCodeSameBackend, http.StatusOK)
+	var advancedLease tracker.NativeLease
+	hubfixture.Decode(t, planToCodeSameBackend, &advancedLease)
+	if advancedLease.ProviderReservation == nil || advancedLease.ProviderReservation.Requirement != reworkCodex {
+		t.Fatalf("same-backend phase advance reservation = %+v, want %+v", advancedLease.ProviderReservation, reworkCodex)
+	}
+
+	competingSwap := swap(second)
+	hubfixture.RequireStatus(t, competingSwap, http.StatusConflict)
+
+	afterResp := hub.Request(t, http.MethodGet, project.Base+"/provider-outages", replacement.Redemption.Credential, nil)
+	hubfixture.RequireStatus(t, afterResp, http.StatusOK)
+	var afterList tracker.ProviderOutageList
+	hubfixture.Decode(t, afterResp, &afterList)
+	if len(afterList.Items) != 1 {
+		t.Fatalf("replacement outage count after same-backend advance = %d, want 1", len(afterList.Items))
+	}
+	after := afterList.Items[0]
+	if after.ProbeEligible ||
+		after.ProbeLeaseID != string(first.lease.ID) ||
+		after.ProbeFencingToken != int64(first.lease.FencingToken) ||
+		after.ProbeIssueID != string(first.lease.WorkItemID) ||
+		after.ProbeAttempts != 1 {
+		t.Fatalf("outage after same-backend advance = %+v, want lease %s token %d attempts 1",
+			after, first.lease.ID, first.lease.FencingToken)
 	}
 }

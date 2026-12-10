@@ -1442,6 +1442,20 @@ func SelectTenantProviderReservation(ctx context.Context, w tenantstore.Writer, 
 }
 
 func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, runnerID string, project tracker.ProjectID, requirement providercapacity.Requirement, now time.Time) (providercapacity.Reservation, error) {
+	return SelectTenantProviderRequirementForLease(ctx, w, runnerID, project, requirement, "", 0, "", now)
+}
+
+func SelectTenantProviderRequirementForLease(
+	ctx context.Context,
+	w tenantstore.Writer,
+	runnerID string,
+	project tracker.ProjectID,
+	requirement providercapacity.Requirement,
+	leaseID string,
+	fencingToken int64,
+	issueID string,
+	now time.Time,
+) (providercapacity.Reservation, error) {
 	checks, err := ReadRunnerLocalChecks(ctx, w, runnerID, project)
 	if err != nil {
 		return providercapacity.Reservation{}, err
@@ -1481,7 +1495,13 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 		return providercapacity.Reservation{}, err
 	} else if matched {
 		evaluated := outage.EvaluateProbe(now)
-		if !evaluated.ProbeEligible {
+		ownsActiveProbe := leaseID != "" &&
+			fencingToken > 0 &&
+			outage.ProbeClaimActive(now) &&
+			outage.ProbeLeaseID == leaseID &&
+			outage.ProbeFencingToken == fencingToken &&
+			(issueID == "" || outage.ProbeIssueID == issueID)
+		if !evaluated.ProbeEligible && !ownsActiveProbe {
 			return providercapacity.Reservation{}, ProviderWait("provider_capacity", evaluated.ProbeExplanation)
 		}
 		return providercapacity.Reservation{Requirement: requirement, Report: *selected, Reason: evaluated.ProbeExplanation}, nil

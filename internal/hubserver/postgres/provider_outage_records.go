@@ -150,62 +150,73 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 		reset_at=EXCLUDED.reset_at,
 		resume_at=EXCLUDED.resume_at,
 		next_probe_at=CASE
-			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
+				OR EXCLUDED.probe_issue_id<>''
+				OR provider_outages.probe_attempts>EXCLUDED.probe_attempts
 			THEN provider_outages.next_probe_at
 			ELSE EXCLUDED.next_probe_at
 		END,
 		last_probe_at=CASE
-			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
+				OR EXCLUDED.probe_issue_id<>''
+				OR provider_outages.probe_attempts>EXCLUDED.probe_attempts
 			THEN provider_outages.last_probe_at
 			ELSE EXCLUDED.last_probe_at
 		END,
 		last_probe_result=CASE
-			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
+				OR EXCLUDED.probe_issue_id<>''
+				OR provider_outages.probe_attempts>EXCLUDED.probe_attempts
 			THEN provider_outages.last_probe_result
 			ELSE EXCLUDED.last_probe_result
 		END,
 		last_probe_detail=CASE
-			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
+				OR EXCLUDED.probe_issue_id<>''
+				OR provider_outages.probe_attempts>EXCLUDED.probe_attempts
 			THEN provider_outages.last_probe_detail
 			ELSE EXCLUDED.last_probe_detail
 		END,
 		probe_attempts=CASE
-			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
+				OR EXCLUDED.probe_issue_id<>''
 			THEN provider_outages.probe_attempts
 			ELSE GREATEST(provider_outages.probe_attempts,EXCLUDED.probe_attempts)
 		END,
 		probe_issue_id=CASE
 			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
 			THEN provider_outages.probe_issue_id
-			ELSE EXCLUDED.probe_issue_id
+			ELSE ''
 		END,
 		probe_runner_id=CASE
 			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
 			THEN provider_outages.probe_runner_id
-			ELSE EXCLUDED.probe_runner_id
+			ELSE ''
 		END,
 		probe_lease_id=CASE
 			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
 			THEN provider_outages.probe_lease_id
-			ELSE EXCLUDED.probe_lease_id
+			ELSE ''
 		END,
 		probe_fencing_token=CASE
 			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
 			THEN provider_outages.probe_fencing_token
-			ELSE EXCLUDED.probe_fencing_token
+			ELSE 0
 		END,
 		probe_claimed_at=CASE
 			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
 			THEN provider_outages.probe_claimed_at
-			ELSE EXCLUDED.probe_claimed_at
+			ELSE NULL
 		END,
 		probe_expires_at=CASE
 			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
 			THEN provider_outages.probe_expires_at
-			ELSE EXCLUDED.probe_expires_at
+			ELSE NULL
 		END,
 		quota_read_unsupported=CASE
-			WHEN provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at)
+			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
+				OR EXCLUDED.probe_issue_id<>''
+				OR provider_outages.probe_attempts>EXCLUDED.probe_attempts
 			THEN provider_outages.quota_read_unsupported OR EXCLUDED.quota_read_unsupported
 			ELSE EXCLUDED.quota_read_unsupported
 		END,

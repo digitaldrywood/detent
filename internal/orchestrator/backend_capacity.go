@@ -1036,12 +1036,21 @@ func (o *Orchestrator) clearBackendCapacity(state *State, scopeFilter string, cl
 	if clearedAt.IsZero() {
 		clearedAt = o.clockNow()
 	}
-	cleared := []BackendOutage{}
+	client := o.providerOutageClient()
+	localKeys := []string{}
+	hubCandidates := map[string]BackendOutage{}
 	for _, key := range sortedKeys(state.BackendOutages) {
 		outage := state.BackendOutages[key]
 		if !backendCapacityScopeMatchesFilter(outage.Scope, scopeFilter) {
 			continue
 		}
+		if client != nil && !isGitHubCapacityOutage(outage) {
+			hubCandidates[key] = outage
+			continue
+		}
+		localKeys = append(localKeys, key)
+	}
+	applyCleared := func(key string, outage BackendOutage, cleared *[]BackendOutage) {
 		outage.LastProbeResult = "operator_cleared"
 		outage.LastProbeDetail = "operator cleared the recorded outage"
 		outage.NextProbeAt = time.Time{}
@@ -1054,7 +1063,7 @@ func (o *Orchestrator) clearBackendCapacity(state *State, scopeFilter string, cl
 			o.activateBackendDispatchRecovery(state, outage, clearedAt)
 		}
 		releaseBackendCapacityRetries(state, outage.Scope, clearedAt)
-		cleared = append(cleared, outage)
+		*cleared = append(*cleared, outage)
 		recordStateEvent(state, telemetry.ActivityEvent{
 			At:      clearedAt,
 			Event:   "backend_capacity_operator_cleared",
@@ -1069,22 +1078,60 @@ func (o *Orchestrator) clearBackendCapacity(state *State, scopeFilter string, cl
 			)
 		}
 	}
-	if client := o.providerOutageClient(); client != nil {
+	cleared := []BackendOutage{}
+	hubConfirmed := true
+	hubSynced := false
+	if client != nil {
 		writeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, err := client.MutateProviderOutage(writeCtx, o.cfg.Project.ID, tracker.ProviderOutageMutation{
+		response, err := client.MutateProviderOutage(writeCtx, o.cfg.Project.ID, tracker.ProviderOutageMutation{
 			Action:      "clear",
 			ScopeFilter: scopeFilter,
 		})
 		cancel()
-		if err != nil && o.logger != nil {
-			o.logger.Warn("provider outage hub clear failed", "project_id", o.cfg.Project.ID, "scope", scopeFilter, "error", err)
+		if err != nil {
+			hubConfirmed = false
+			if o.logger != nil {
+				o.logger.Warn("provider outage hub clear failed", "project_id", o.cfg.Project.ID, "scope", scopeFilter, "error", err)
+			}
+			hubSynced = o.syncProviderOutagesFromHub(context.Background(), state, clearedAt)
+			if hubSynced {
+				for _, key := range sortedKeys(hubCandidates) {
+					if _, stillActive := state.BackendOutages[key]; stillActive {
+						continue
+					}
+					applyCleared(key, hubCandidates[key], &cleared)
+				}
+			}
+		} else {
+			for _, item := range response.Cleared {
+				outage := backendOutageFromProvider(item)
+				key := outage.Scope.Key()
+				if _, exists := hubCandidates[key]; !exists {
+					hubCandidates[key] = outage
+				}
+			}
+			for _, key := range sortedKeys(hubCandidates) {
+				applyCleared(key, hubCandidates[key], &cleared)
+			}
 		}
+	}
+	for _, key := range localKeys {
+		applyCleared(key, state.BackendOutages[key], &cleared)
 	}
 	if full {
 		for key, recovery := range state.DispatchRecoveries {
-			if recovery.Kind == dispatchRecoveryBackendCapacity && backendCapacityScopeMatchesFilter(recovery.BackendScope, scopeFilter) {
-				delete(state.DispatchRecoveries, key)
+			if recovery.Kind != dispatchRecoveryBackendCapacity || !backendCapacityScopeMatchesFilter(recovery.BackendScope, scopeFilter) {
+				continue
 			}
+			if client != nil && !isGitHubCapacityOutage(BackendOutage{Scope: recovery.BackendScope}) && !hubConfirmed {
+				if !hubSynced {
+					continue
+				}
+				if _, _, stillActive := matchingBackendOutage(state.BackendOutages, recovery.BackendScope); stillActive {
+					continue
+				}
+			}
+			delete(state.DispatchRecoveries, key)
 		}
 	}
 	if o.logger != nil {
