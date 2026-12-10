@@ -41,6 +41,13 @@ type ProviderOutageProbeDefer struct {
 	UpdatedAt       time.Time
 }
 
+type ProviderOutageObserved struct {
+	DetectedAt       time.Time
+	ProbeAttempts    int
+	HasProbeAttempts bool
+	UpdatedAt        time.Time
+}
+
 type ProviderOutageReader interface {
 	ListProviderOutages(context.Context) ([]providercapacity.Outage, error)
 	MatchingProviderOutage(context.Context, providercapacity.OutageScope) (providercapacity.Outage, bool, error)
@@ -49,13 +56,13 @@ type ProviderOutageReader interface {
 type ProviderOutageWriter interface {
 	ProviderOutageReader
 	UpsertProviderOutage(context.Context, providercapacity.Outage) (providercapacity.Outage, error)
-	ObserveProviderOutageStatus(context.Context, providercapacity.Outage) (providercapacity.Outage, bool, error)
+	ObserveProviderOutageStatus(context.Context, providercapacity.Outage, ProviderOutageObserved) (providercapacity.Outage, bool, error)
 	ClaimProviderOutageProbe(context.Context, ProviderOutageProbeClaim) (providercapacity.Outage, error)
 	ExtendProviderOutageProbe(context.Context, string, int64, time.Time, time.Time) error
 	ReleaseProviderOutageProbe(context.Context, providercapacity.OutageScope, ProviderOutageProbeOwner, time.Time) (providercapacity.Outage, error)
 	DeferProviderOutageProbe(context.Context, ProviderOutageProbeDefer) (providercapacity.Outage, error)
 	ReportProviderOutageProbeFailure(context.Context, providercapacity.Outage, ProviderOutageProbeOwner) (providercapacity.Outage, error)
-	RecoverProviderOutage(context.Context, providercapacity.OutageScope, ProviderOutageProbeOwner, bool, time.Time) (providercapacity.Outage, bool, error)
+	RecoverProviderOutage(context.Context, providercapacity.OutageScope, ProviderOutageProbeOwner, ProviderOutageObserved, bool, time.Time) (providercapacity.Outage, bool, error)
 	DeleteProviderOutage(context.Context, providercapacity.OutageScope) (providercapacity.Outage, bool, error)
 	ClearProviderOutages(context.Context, string) ([]providercapacity.Outage, error)
 }

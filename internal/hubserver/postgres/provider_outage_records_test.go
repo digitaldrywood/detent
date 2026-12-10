@@ -74,6 +74,12 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 		{
 			name: "status_observation_after_stale_read",
 			write: func(w tenantstore.Writer, existing providercapacity.Outage) (providercapacity.Outage, error) {
+				observed := claimstore.ProviderOutageObserved{
+					DetectedAt:       existing.DetectedAt,
+					ProbeAttempts:    existing.ProbeAttempts,
+					HasProbeAttempts: true,
+					UpdatedAt:        existing.UpdatedAt,
+				}
 				existing.LastProbeAt = baseTime.Add(5 * time.Second)
 				existing.NextProbeAt = baseTime.Add(time.Minute)
 				existing.ProbeAttempts++
@@ -86,14 +92,21 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 				existing.ProbeClaimedAt = time.Time{}
 				existing.ProbeExpiresAt = time.Time{}
 				existing.UpdatedAt = baseTime.Add(5 * time.Second)
-				saved, updated, err := w.ObserveProviderOutageStatus(ctx, existing)
+				saved, updated, err := w.ObserveProviderOutageStatus(ctx, existing, observed)
 				if err != nil {
 					return providercapacity.Outage{}, err
 				}
-				if !updated {
-					return providercapacity.Outage{}, fmt.Errorf("expected existing outage row to be matched")
+				if updated {
+					return providercapacity.Outage{}, fmt.Errorf("expected stale status observation not to overwrite active probe claim: %+v", saved)
 				}
-				return saved, nil
+				current, found, err := w.MatchingProviderOutage(ctx, scope)
+				if err != nil {
+					return providercapacity.Outage{}, err
+				}
+				if !found {
+					return providercapacity.Outage{}, fmt.Errorf("expected claimed outage row to remain")
+				}
+				return current, nil
 			},
 		},
 	}
@@ -244,7 +257,7 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 		{
 			name: "ordinary_report_does_not_resurrect_recovered_probe",
 			transition: func(w tenantstore.Writer, owner claimstore.ProviderOutageProbeOwner) (providercapacity.Outage, error) {
-				deleted, found, err := w.RecoverProviderOutage(ctx, scope, owner, true, baseTime.Add(4*time.Second))
+				deleted, found, err := w.RecoverProviderOutage(ctx, scope, owner, claimstore.ProviderOutageObserved{}, true, baseTime.Add(4*time.Second))
 				if err != nil {
 					return providercapacity.Outage{}, err
 				}
@@ -422,13 +435,19 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 				}
 				close(aRead)
 				<-bCommitted
+				observed := claimstore.ProviderOutageObserved{
+					DetectedAt:       existing.DetectedAt,
+					ProbeAttempts:    existing.ProbeAttempts,
+					HasProbeAttempts: true,
+					UpdatedAt:        existing.UpdatedAt,
+				}
 				existing.LastProbeAt = baseTime.Add(5 * time.Second)
 				existing.NextProbeAt = baseTime.Add(time.Minute)
 				existing.ProbeAttempts++
 				existing.LastProbeResult = "status_exhausted"
 				existing.LastProbeDetail = "delayed status observation"
 				existing.UpdatedAt = baseTime.Add(5 * time.Second)
-				saved, updated, err = w.ObserveProviderOutageStatus(ctx, existing)
+				saved, updated, err = w.ObserveProviderOutageStatus(ctx, existing, observed)
 				return err
 			})
 			aDone <- txResult{outage: saved, updated: updated, err: err}
@@ -441,7 +460,13 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 		}
 
 		if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
-			_, found, err := w.RecoverProviderOutage(ctx, scope, claimstore.ProviderOutageProbeOwner{}, false, baseTime.Add(4*time.Second))
+			observed := claimstore.ProviderOutageObserved{
+				DetectedAt:       seed.DetectedAt,
+				ProbeAttempts:    seed.ProbeAttempts,
+				HasProbeAttempts: true,
+				UpdatedAt:        seed.UpdatedAt,
+			}
+			_, found, err := w.RecoverProviderOutage(ctx, scope, claimstore.ProviderOutageProbeOwner{}, observed, false, baseTime.Add(4*time.Second))
 			if err != nil {
 				return err
 			}
@@ -472,6 +497,133 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 		}
 		if len(outages) != 0 {
 			t.Fatalf("replacement saw recreated outage after recovery: %+v", outages)
+		}
+	})
+
+	t.Run("status_observation_does_not_overwrite_committed_defer", func(t *testing.T) {
+		if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+			if _, _, err := w.DeleteProviderOutage(ctx, scope); err != nil {
+				return err
+			}
+			_, err := w.UpsertProviderOutage(ctx, seed)
+			return err
+		}); err != nil {
+			t.Fatalf("reset provider outage: %v", err)
+		}
+
+		aRead := make(chan struct{})
+		bCommitted := make(chan struct{})
+		t.Cleanup(func() {
+			select {
+			case <-bCommitted:
+			default:
+				close(bCommitted)
+			}
+		})
+
+		type txResult struct {
+			outage  providercapacity.Outage
+			updated bool
+			err     error
+		}
+		aDone := make(chan txResult, 1)
+		go func() {
+			var saved providercapacity.Outage
+			var updated bool
+			err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+				existing, found, err := w.MatchingProviderOutage(ctx, scope)
+				if err != nil {
+					return err
+				}
+				if !found {
+					return fmt.Errorf("tx A did not find seeded outage")
+				}
+				observed := claimstore.ProviderOutageObserved{
+					DetectedAt:       existing.DetectedAt,
+					ProbeAttempts:    existing.ProbeAttempts,
+					HasProbeAttempts: true,
+					UpdatedAt:        existing.UpdatedAt,
+				}
+				close(aRead)
+				<-bCommitted
+				existing.LastProbeAt = baseTime.Add(5 * time.Second)
+				existing.NextProbeAt = baseTime.Add(time.Minute)
+				existing.ProbeAttempts++
+				existing.LastProbeResult = "status_exhausted"
+				existing.LastProbeDetail = "delayed status observation"
+				existing.UpdatedAt = baseTime.Add(5 * time.Second)
+				saved, updated, err = w.ObserveProviderOutageStatus(ctx, existing, observed)
+				return err
+			})
+			aDone <- txResult{outage: saved, updated: updated, err: err}
+		}()
+
+		select {
+		case <-aRead:
+		case res := <-aDone:
+			t.Fatalf("tx A exited before reading outage: err=%v outage=%+v", res.err, res.outage)
+		}
+
+		owner := claimstore.ProviderOutageProbeOwner{
+			IssueID:      "wi_runner_b",
+			RunnerID:     "runner_b",
+			LeaseID:      "lease_runner_b",
+			FencingToken: 42,
+			ProbeAttempt: 1,
+		}
+		if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+			if _, err := w.ClaimProviderOutageProbe(ctx, claimstore.ProviderOutageProbeClaim{
+				Scope:        scope,
+				IssueID:      owner.IssueID,
+				RunnerID:     owner.RunnerID,
+				LeaseID:      owner.LeaseID,
+				FencingToken: owner.FencingToken,
+				ClaimedAt:    claimAt,
+				ExpiresAt:    claimExpiresAt,
+			}); err != nil {
+				return err
+			}
+			_, err := w.DeferProviderOutageProbe(ctx, claimstore.ProviderOutageProbeDefer{
+				Scope:           scope,
+				Owner:           owner,
+				FailedAt:        baseTime.Add(4 * time.Second),
+				NextProbeAt:     deferNextProbeAt,
+				LastProbeResult: "failed",
+				LastProbeDetail: "canary error",
+				UpdatedAt:       baseTime.Add(4 * time.Second),
+			})
+			return err
+		}); err != nil {
+			t.Fatalf("tx B claim and defer probe: %v", err)
+		}
+		close(bCommitted)
+
+		res := <-aDone
+		if res.err != nil {
+			t.Fatalf("tx A observe status failed: %v", res.err)
+		}
+		if res.updated {
+			t.Fatalf("tx A observe status unexpectedly overwrote committed defer: %+v", res.outage)
+		}
+
+		var persisted providercapacity.Outage
+		var found bool
+		if err := repository.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			persisted, found, err = r.MatchingProviderOutage(ctx, scope)
+			return err
+		}); err != nil {
+			t.Fatalf("fresh read after delayed status observation: %v", err)
+		}
+		if !found {
+			t.Fatal("persisted outage missing after delayed status observation")
+		}
+		if persisted.ProbeIssueID != "" ||
+			persisted.ProbeAttempts != 1 ||
+			!persisted.NextProbeAt.Equal(deferNextProbeAt) ||
+			persisted.LastProbeResult != "failed" ||
+			persisted.LastProbeDetail != "canary error" {
+			t.Fatalf("fresh reader lost committed defer: got %+v, want unowned attempt 1 next=%s result=failed detail=%q", persisted, deferNextProbeAt, "canary error")
 		}
 	})
 }

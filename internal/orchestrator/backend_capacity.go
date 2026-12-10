@@ -51,6 +51,7 @@ type BackendOutage struct {
 	ProbeDueReason       string
 	ProbeExplanation     string
 	QuotaReadUnsupported bool
+	UpdatedAt            time.Time
 }
 
 func (o BackendOutage) ProbeDecision(now time.Time) (bool, time.Time, string, string) {
@@ -89,6 +90,7 @@ func providerOutageFromBackend(outage BackendOutage) providercapacity.Outage {
 		ProbeClaimedAt:       outage.ProbeClaimedAt,
 		ProbeExpiresAt:       outage.ProbeExpiresAt,
 		QuotaReadUnsupported: outage.QuotaReadUnsupported,
+		UpdatedAt:            outage.UpdatedAt,
 	}
 }
 
@@ -121,6 +123,7 @@ func backendOutageFromProvider(outage providercapacity.Outage) BackendOutage {
 		ProbeDueReason:       outage.ProbeDueReason,
 		ProbeExplanation:     outage.ProbeExplanation,
 		QuotaReadUnsupported: outage.QuotaReadUnsupported,
+		UpdatedAt:            outage.UpdatedAt,
 	}
 }
 
@@ -443,6 +446,7 @@ func (o *Orchestrator) refreshBackendCapacity(ctx context.Context, state *State,
 			(!outage.LastProbeAt.IsZero() && now.Before(outage.LastProbeAt.Add(backendCapacityProbeDelay))) {
 			continue
 		}
+		observedBefore := outage
 		readCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		observation, err := o.capacityReader.ReadBackendCapacity(readCtx, outage.Scope, now)
 		cancel()
@@ -462,7 +466,7 @@ func (o *Orchestrator) refreshBackendCapacity(ctx context.Context, state *State,
 			outage.LastProbeDetail = observation.Status.Detail
 			if observation.Status.Available && !observation.Status.Exhausted {
 				outage.LastProbeResult = "status_available"
-				o.completeBackendCapacityRecovery(ctx, state, key, outage, Running{}, now, "live_status")
+				o.completeBackendCapacityRecovery(ctx, state, key, outage, observedBefore, Running{}, now, "live_status")
 				continue
 			}
 			if observation.Status.Exhausted {
@@ -474,8 +478,7 @@ func (o *Orchestrator) refreshBackendCapacity(ctx context.Context, state *State,
 		if client := o.providerOutageClient(); client != nil && !isGitHubCapacityOutage(outage) {
 			observedAt := now
 			nextProbeAt := outage.NextProbeAt
-			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			response, mutateErr := client.MutateProviderOutage(writeCtx, o.cfg.Project.ID, tracker.ProviderOutageMutation{
+			mutation := tracker.ProviderOutageMutation{
 				Action:               "observe_status",
 				Scope:                providerScopeFromBackend(outage.Scope),
 				ObservedAt:           &observedAt,
@@ -483,7 +486,10 @@ func (o *Orchestrator) refreshBackendCapacity(ctx context.Context, state *State,
 				QuotaReadUnsupported: outage.QuotaReadUnsupported,
 				LastProbeResult:      outage.LastProbeResult,
 				LastProbeDetail:      outage.LastProbeDetail,
-			})
+			}
+			bindObservedOutage(&mutation, observedBefore)
+			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			response, mutateErr := client.MutateProviderOutage(writeCtx, o.cfg.Project.ID, mutation)
 			cancel()
 			if mutateErr != nil {
 				if o.logger != nil {
@@ -836,7 +842,7 @@ func (o *Orchestrator) recoverBackendCapacity(ctx context.Context, state *State,
 	outage.LastProbeResult = "capacity_available"
 	outage.LastProbeDetail = "canary dispatch reached the provider"
 	outage.NextProbeAt = time.Time{}
-	o.completeBackendCapacityRecovery(ctx, state, key, outage, running, recoveredAt, "canary")
+	o.completeBackendCapacityRecovery(ctx, state, key, outage, outage, running, recoveredAt, "canary")
 }
 
 func (o *Orchestrator) recoverBackendCapacityFromStatus(
@@ -918,9 +924,23 @@ func (o *Orchestrator) recoverBackendCapacityFromStatus(
 		state.BackendOutages[key] = outage
 		return
 	}
+	observedBefore := outage
 	outage.LastProbeResult = "status_available"
 	outage.NextProbeAt = time.Time{}
-	o.completeBackendCapacityRecovery(context.Background(), state, key, outage, running, observedAt, "live_status")
+	o.completeBackendCapacityRecovery(context.Background(), state, key, outage, observedBefore, running, observedAt, "live_status")
+}
+
+func bindObservedOutage(mutation *tracker.ProviderOutageMutation, observed BackendOutage) {
+	if !observed.DetectedAt.IsZero() {
+		detectedAt := observed.DetectedAt.UTC()
+		attempts := observed.ProbeAttempts
+		mutation.ExpectedDetectedAt = &detectedAt
+		mutation.ExpectedProbeAttempts = &attempts
+	}
+	if !observed.UpdatedAt.IsZero() {
+		updatedAt := observed.UpdatedAt.UTC()
+		mutation.ExpectedUpdatedAt = &updatedAt
+	}
 }
 
 func (o *Orchestrator) completeBackendCapacityRecovery(
@@ -928,6 +948,7 @@ func (o *Orchestrator) completeBackendCapacityRecovery(
 	state *State,
 	key string,
 	outage BackendOutage,
+	observedBefore BackendOutage,
 	running Running,
 	recoveredAt time.Time,
 	source string,
@@ -937,6 +958,9 @@ func (o *Orchestrator) completeBackendCapacityRecovery(
 			Action:        "recover",
 			Scope:         providerScopeFromBackend(outage.Scope),
 			CapacityProbe: source == "canary",
+		}
+		if !mutation.CapacityProbe {
+			bindObservedOutage(&mutation, observedBefore)
 		}
 		if running.CapacityProbe {
 			mutation.ProbeIssueID = strings.TrimSpace(running.Issue.ID)

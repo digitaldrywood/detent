@@ -449,9 +449,122 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		t.Fatalf("replacement observed read = %+v, want quota_read_unsupported attempt 1 waiting_for_next_probe at %s", listObserved.Items, quotaResp.Outage.ResumeAt)
 	}
 	setNow(quotaResp.Outage.ResumeAt)
+	publishAll()
 	var listObservedDue tracker.ProviderOutageList
-	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listObservedDue)
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, nil), &listObservedDue)
 	if len(listObservedDue.Items) != 1 || !listObservedDue.Items[0].ProbeEligible || listObservedDue.Items[0].ProbeDueReason != "next_probe_due" {
 		t.Fatalf("replacement observed due read = %+v, want eligible next_probe_due", listObservedDue.Items)
+	}
+
+	// Runner A1 observed this unowned decision before starting a live capacity read.
+	// Before A1 delivers its result, runner A2 claims the due probe, fails, and commits a future retry deadline.
+	observedBeforeRead := listObservedDue.Items[0]
+	issueA3 := tenantA.create(t, "tenant-a-codex-3")
+	claim3Rec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/claims", runnerA2.redemption.Credential, tracker.NativeClaim{
+		PolicyID:      hubTestPolicy().ID,
+		WorkItemID:    issueA3.WorkItemID,
+		MachineID:     runnerA2.binding.MachineID,
+		SessionID:     "probe-claim-3",
+		TTLSeconds:    90,
+		ProtocolMajor: 2,
+		Capabilities:  []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability, tracker.NativeProviderCapacityCapability},
+		ProviderCandidates: []tracker.NativeCapacityCandidate{{
+			WorkItemID:  issueA3.WorkItemID,
+			Revision:    issueA3.Revision,
+			Requirement: providercapacity.Requirement{Role: "implement", Backend: "codex", Model: "test-model"},
+		}},
+	})
+	requireNativeStatus(t, claim3Rec, http.StatusOK)
+	var lease3 tracker.NativeLease
+	decodeHubResponse(t, claim3Rec, &lease3)
+
+	setNow(getNow().Add(10 * time.Second))
+	publishAll()
+	deferRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:          "defer_probe",
+		Scope:           codexScope,
+		ProbeIssueID:    string(issueA3.WorkItemID),
+		LeaseID:         lease3.ID,
+		FencingToken:    int64(lease3.FencingToken),
+		ProbeAttempt:    2,
+		LastProbeResult: "failed",
+		LastProbeDetail: "canary probe failed",
+	})
+	requireNativeStatus(t, deferRec, http.StatusOK)
+	var deferResp tracker.ProviderOutageMutationResponse
+	decodeHubResponse(t, deferRec, &deferResp)
+	if deferResp.Outage == nil || deferResp.Outage.ProbeIssueID != "" || deferResp.Outage.ProbeAttempts != 2 || deferResp.Outage.NextProbeAt.IsZero() {
+		t.Fatalf("deferred outage = %+v, want unowned attempt 2 with future NextProbeAt", deferResp.Outage)
+	}
+
+	// Runner A1 delivers its delayed live-status recovery bound to what it observed before the read.
+	// It must be refused so runner A2's deferred deadline and failure reason survive.
+	expectedDetectedAt := observedBeforeRead.DetectedAt
+	expectedAttempts := observedBeforeRead.ProbeAttempts
+	expectedUpdatedAt := observedBeforeRead.UpdatedAt
+	delayedRecoverRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:                "recover",
+		Scope:                 codexScope,
+		CapacityProbe:         false,
+		ExpectedDetectedAt:    &expectedDetectedAt,
+		ExpectedProbeAttempts: &expectedAttempts,
+		ExpectedUpdatedAt:     &expectedUpdatedAt,
+	})
+	if delayedRecoverRec.Code != http.StatusConflict {
+		t.Fatalf("delayed live-status recover after defer status = %d, want 409 (body=%s)", delayedRecoverRec.Code, delayedRecoverRec.Body.String())
+	}
+
+	// A delayed observe_status bound to the same stale read also leaves runner A2's defer untouched.
+	delayedObsRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:                "observe_status",
+		Scope:                 codexScope,
+		QuotaReadUnsupported:  false,
+		LastProbeResult:       "status_exhausted",
+		LastProbeDetail:       "delayed status read",
+		ExpectedDetectedAt:    &expectedDetectedAt,
+		ExpectedProbeAttempts: &expectedAttempts,
+		ExpectedUpdatedAt:     &expectedUpdatedAt,
+	})
+	requireNativeStatus(t, delayedObsRec, http.StatusOK)
+
+	var listAfterDelayed tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, nil), &listAfterDelayed)
+	if len(listAfterDelayed.Items) != 1 {
+		t.Fatalf("outages after delayed live-status recover = %+v, want 1", listAfterDelayed.Items)
+	}
+	survived := listAfterDelayed.Items[0]
+	if survived.ProbeIssueID != "" ||
+		survived.ProbeAttempts != 2 ||
+		!survived.NextProbeAt.Equal(deferResp.Outage.NextProbeAt) ||
+		survived.LastProbeResult != "failed" ||
+		survived.LastProbeDetail != "canary probe failed" ||
+		survived.ProbeEligible ||
+		survived.ProbeDueReason != "waiting_for_next_probe" {
+		t.Fatalf("deferred decision altered by delayed live-status results: got %+v, want next=%s result=failed detail=%q attempts=2", survived, deferResp.Outage.NextProbeAt, "canary probe failed")
+	}
+
+	// Dispatch before runner A2's deferred deadline remains blocked.
+	issueA4 := tenantA.create(t, "tenant-a-codex-4")
+	if resp := claimFor(tenantA, runnerA1, issueA4, "codex", "test-model", "before-deferred-deadline"); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("claim before deferred deadline status = %d, want 409", resp.StatusCode)
+	}
+
+	// A fresh live-status recovery bound to the current committed decision succeeds and clears the outage.
+	currentDetectedAt := survived.DetectedAt
+	currentAttempts := survived.ProbeAttempts
+	currentUpdatedAt := survived.UpdatedAt
+	freshRecoverRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:                "recover",
+		Scope:                 codexScope,
+		CapacityProbe:         false,
+		ExpectedDetectedAt:    &currentDetectedAt,
+		ExpectedProbeAttempts: &currentAttempts,
+		ExpectedUpdatedAt:     &currentUpdatedAt,
+	})
+	requireNativeStatus(t, freshRecoverRec, http.StatusOK)
+	var listCleared tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listCleared)
+	if len(listCleared.Items) != 0 {
+		t.Fatalf("outages after fresh live-status recovery = %+v, want empty", listCleared.Items)
 	}
 }

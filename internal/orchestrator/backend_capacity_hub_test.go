@@ -99,6 +99,7 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		if mutation.NextProbeAt != nil {
 			outage.NextProbeAt = mutation.NextProbeAt.UTC()
 		}
+		outage.UpdatedAt = now
 		m.outages[key] = outage
 		eval := outage.EvaluateProbe(now)
 		return tracker.ProviderOutageMutationResponse{Outage: &eval, ServerTime: now}, nil
@@ -112,7 +113,13 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		if !ok {
 			return tracker.ProviderOutageMutationResponse{ServerTime: now}, nil
 		}
-		if outage.ProbeClaimActive(now) {
+		if outage.ProbeIssueID != "" {
+			eval := outage.EvaluateProbe(now)
+			return tracker.ProviderOutageMutationResponse{Outage: &eval, ServerTime: now}, nil
+		}
+		if (mutation.ExpectedDetectedAt != nil && !outage.DetectedAt.Equal(mutation.ExpectedDetectedAt.UTC())) ||
+			(mutation.ExpectedProbeAttempts != nil && outage.ProbeAttempts != *mutation.ExpectedProbeAttempts) ||
+			(mutation.ExpectedUpdatedAt != nil && !outage.UpdatedAt.Equal(mutation.ExpectedUpdatedAt.UTC())) {
 			eval := outage.EvaluateProbe(now)
 			return tracker.ProviderOutageMutationResponse{Outage: &eval, ServerTime: now}, nil
 		}
@@ -128,6 +135,7 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		outage.ProbeAttempts++
 		outage.LastProbeResult = mutation.LastProbeResult
 		outage.LastProbeDetail = mutation.LastProbeDetail
+		outage.UpdatedAt = now
 		m.outages[key] = outage
 		eval := outage.EvaluateProbe(now)
 		return tracker.ProviderOutageMutationResponse{Outage: &eval, ServerTime: now}, nil
@@ -158,6 +166,7 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		outage.LastProbeAt = now
 		outage.LastProbeResult = "in_progress"
 		outage.ProbeAttempts++
+		outage.UpdatedAt = now
 		m.outages[key] = outage
 		claimed := outage.EvaluateProbe(now)
 		return tracker.ProviderOutageMutationResponse{Outage: &claimed, ServerTime: now}, nil
@@ -167,8 +176,13 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 				return tracker.ProviderOutageMutationResponse{}, err
 			}
 		}
-		if outage, ok := m.outages[key]; ok && !mutation.CapacityProbe && outage.ProbeIssueID != "" {
-			return tracker.ProviderOutageMutationResponse{}, errors.New("provider_probe_stale")
+		if outage, ok := m.outages[key]; ok && !mutation.CapacityProbe {
+			if outage.ProbeIssueID != "" ||
+				(mutation.ExpectedDetectedAt != nil && !outage.DetectedAt.Equal(mutation.ExpectedDetectedAt.UTC())) ||
+				(mutation.ExpectedProbeAttempts != nil && outage.ProbeAttempts != *mutation.ExpectedProbeAttempts) ||
+				(mutation.ExpectedUpdatedAt != nil && !outage.UpdatedAt.Equal(mutation.ExpectedUpdatedAt.UTC())) {
+				return tracker.ProviderOutageMutationResponse{}, errors.New("provider_probe_stale")
+			}
 		}
 		delete(m.outages, key)
 		return tracker.ProviderOutageMutationResponse{ServerTime: now}, nil
