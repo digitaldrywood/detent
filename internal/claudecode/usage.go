@@ -56,6 +56,9 @@ func (b *AgentBackend) CapacityAccount() string {
 	if dir := strings.TrimSpace(b.options.ConfigDir); dir != "" {
 		return dir
 	}
+	if account := strings.TrimSpace(b.options.CapacityAccount); account != "" {
+		return account
+	}
 	if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
 		return dir
 	}

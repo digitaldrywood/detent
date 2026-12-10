@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -724,10 +725,67 @@ func buildAgentBackendWithIsolation(backend workflowconfig.AgentBackend, policie
 	}
 }
 
+var claudeConfigDirAssignmentPattern = regexp.MustCompile(`(?:^|[[:space:];])CLAUDE_CONFIG_DIR=(?:"([^"]*)"|'([^']*)'|([^[:space:];|&]+))`)
+
+func claudeConfigDirFromCommand(command string, lookupEnv func(string) (string, bool), userHomeDir func() (string, error)) string {
+	match := claudeConfigDirAssignmentPattern.FindStringSubmatch(command)
+	if len(match) == 0 {
+		return ""
+	}
+	var dir string
+	singleQuoted := false
+	switch {
+	case strings.TrimSpace(match[1]) != "":
+		dir = strings.TrimSpace(match[1])
+	case strings.TrimSpace(match[2]) != "":
+		dir = strings.TrimSpace(match[2])
+		singleQuoted = true
+	case strings.TrimSpace(match[3]) != "":
+		dir = strings.TrimSpace(match[3])
+	default:
+		return ""
+	}
+	if !singleQuoted {
+		if lookupEnv == nil {
+			lookupEnv = os.LookupEnv
+		}
+		dir = os.Expand(dir, func(name string) string {
+			value, _ := lookupEnv(name)
+			return value
+		})
+	}
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	if dir == "~" || strings.HasPrefix(dir, "~/") {
+		if userHomeDir == nil {
+			userHomeDir = os.UserHomeDir
+		}
+		home, err := userHomeDir()
+		if err == nil && strings.TrimSpace(home) != "" {
+			dir = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(dir, "~"), "/"))
+		}
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(dir)
+}
+
 func buildClaudeAgentBackend(command string, cfg workflowconfig.ClaudeCodeOptions, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
+	return buildClaudeAgentBackendWithOptions(command, cfg, claudecode.Options{}, policies...)
+}
+
+func buildClaudeAgentBackendWithOptions(command string, cfg workflowconfig.ClaudeCodeOptions, overrides claudecode.Options, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return nil, errors.New("claude command is required")
+	}
+	configDir := claudeConfigDirFromCommand(command, os.LookupEnv, os.UserHomeDir)
+	capacityAccount := configDir
+	if capacityAccount == "" {
+		capacityAccount = command
 	}
 
 	backend, err := claudecode.NewAgentBackend(claudecode.Options{
@@ -743,6 +801,12 @@ func buildClaudeAgentBackend(command string, cfg workflowconfig.ClaudeCodeOption
 		ExtraArgs:              cfg.ExtraArgs,
 		TurnTimeout:            durationFromMillis(cfg.TurnTimeoutMS),
 		StallTimeout:           durationFromMillis(cfg.StallTimeoutMS),
+		ConfigDir:              configDir,
+		CapacityAccount:        capacityAccount,
+		UsageURL:               overrides.UsageURL,
+		HTTPClient:             overrides.HTTPClient,
+		ReadKeychain:           overrides.ReadKeychain,
+		Now:                    overrides.Now,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create claude backend: %w", err)

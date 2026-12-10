@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/agentidentity"
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/procgroup"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 )
@@ -789,7 +790,9 @@ func (s *AppServer) account(ctx context.Context, transport Transport) (account A
 	if response.Account != nil {
 		account.Type = strings.TrimSpace(response.Account.Type)
 		account.PlanType = strings.TrimSpace(response.Account.PlanType)
-		account.Email = strings.TrimSpace(response.Account.Email)
+		if email := strings.TrimSpace(response.Account.Email); providercapacity.ValidAccountEmail(email) {
+			account.Email = email
+		}
 	}
 	return account, nil
 }

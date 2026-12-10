@@ -97,27 +97,50 @@ describe("deduplicateProviderCapacities", () => {
     expect(result[0]!.capacity.usage_windows?.[0]?.observed_at).toBe("2026-12-04T20:55:00.123900Z");
   });
 
-  it("keeps a signed-out separately named backend distinct from a signed-in backend sharing the same alias", () => {
+  it.each([
+    {
+      name: "signed-out",
+      accountState: "signed_out" as const,
+      designWindows: [],
+      wantDesignPercent: undefined,
+    },
+    {
+      name: "explicitly unknown",
+      accountState: "unknown" as const,
+      designWindows: [
+        {
+          kind: "seven_day",
+          percent_used: 82,
+          observed_at: "2026-12-04T20:56:00Z",
+          reset_at: "2026-12-09T15:00:00Z",
+        },
+      ],
+      wantDesignPercent: 82,
+    },
+  ])("keeps a $name separately named backend distinct from a signed-in backend sharing the same alias", ({ accountState, designWindows, wantDesignPercent }) => {
     const signedIn = makeCapacity(35, {
       backend: "claude",
       account_alias: "mac-studio",
       account_label: "operator@example.com",
       account_state: "signed_in",
     });
-    const signedOut = makeCapacity(undefined, {
+    const design = makeCapacity(undefined, {
       backend: "claude-design",
       account_alias: "mac-studio",
       account_label: undefined,
-      account_state: "signed_out",
+      account_state: accountState,
       billing: "unknown",
-      usage_windows: [],
+      usage_windows: designWindows,
     });
-    const result = deduplicateProviderCapacities([signedIn, signedOut]);
+    const result = deduplicateProviderCapacities([signedIn, design]);
     expect(result).toHaveLength(2);
     const byBackend = new Map(result.map((entry) => [entry.capacity.backend, entry.capacity]));
     expect(byBackend.get("claude")?.account_label).toBe("operator@example.com");
-    expect(byBackend.get("claude-design")?.account_state).toBe("signed_out");
+    expect(byBackend.get("claude")?.account_state).toBe("signed_in");
+    expect(byBackend.get("claude")?.usage_windows?.[0]?.percent_used).toBe(35);
+    expect(byBackend.get("claude-design")?.account_state).toBe(accountState);
     expect(byBackend.get("claude-design")?.account_label).toBeUndefined();
+    expect(byBackend.get("claude-design")?.usage_windows?.[0]?.percent_used).toBe(wantDesignPercent);
   });
 });
 
