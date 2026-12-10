@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	connectorgithub "github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -67,7 +68,16 @@ type scheduledClassificationImporter struct{ calls int }
 
 func (i *scheduledClassificationImporter) FetchImportPage(_ context.Context, request hubserver.GitHubImportRequest) (hubserver.GitHubImportPage, error) {
 	i.calls++
-	if request.Scheduled == nil || request.Scheduled.RunID != "1" || request.Scheduled.JobID == "999" {
+	if request.Scheduled == nil {
+		return hubserver.GitHubImportPage{}, errors.New("unknown run or job")
+	}
+	switch request.Scheduled.JobID {
+	case "997":
+		return hubserver.GitHubImportPage{}, &connectorgithub.StatusError{StatusCode: http.StatusForbidden, Err: connectorgithub.ErrRateLimited, RetryAfter: 60 * time.Second}
+	case "998":
+		return hubserver.GitHubImportPage{}, &connectorgithub.StatusError{StatusCode: http.StatusBadGateway, Err: connectorgithub.ErrTransient}
+	}
+	if request.Scheduled.RunID != "1" || request.Scheduled.JobID == "999" {
 		return hubserver.GitHubImportPage{}, errors.New("unknown run or job")
 	}
 	return hubserver.GitHubImportPage{Scheduled: request.Scheduled}, nil
@@ -267,12 +277,14 @@ func TestScheduledCIClassificationPersistsOneDecision(t *testing.T) {
 			call(firstProject, input, http.StatusUnprocessableEntity)
 			input.LogTail = test.log
 			if test.name == "unknown" {
-				unknownRun, unknownJob := input, input
-				unknownRun.RunID, unknownJob.JobID = "2", "999"
+				unknownRun, unknownJob, rateLimitedJob, transientJob := input, input, input, input
+				unknownRun.RunID, unknownJob.JobID, rateLimitedJob.JobID, transientJob.JobID = "2", "999", "997", "998"
 				call(firstProject, unknownRun, http.StatusUnprocessableEntity)
 				for range 2 {
 					call(firstProject, unknownJob, http.StatusUnprocessableEntity)
 				}
+				call(firstProject, rateLimitedJob, http.StatusTooManyRequests)
+				call(firstProject, transientJob, http.StatusServiceUnavailable)
 			}
 			if test.name == "organization budget" {
 				const limit = 6000

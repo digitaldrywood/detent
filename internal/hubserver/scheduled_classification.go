@@ -3,11 +3,13 @@ package hubserver
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/config"
+	"github.com/digitaldrywood/detent/internal/connector"
 	connectorgithub "github.com/digitaldrywood/detent/internal/connector/github"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/githubcontract"
@@ -54,16 +56,44 @@ func (s *Service) verifyScheduledClassification(ctx context.Context, scope hubsc
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if errors.Is(err, connectorgithub.ErrRESTBudgetReserved) {
-			return &hubapi.NativeError{Code: "limit_reached", Status: http.StatusTooManyRequests, PublicMessage: true, Message: "GitHub verification budget is reserved for other operations"}
-		}
-		return invalid
+		return scheduledVerificationError(err, invalid)
 	}
 	job := page.Scheduled
 	if job == nil || job.Repository != repository || job.HeadSHA != input.HeadSHA || job.RunID != input.RunID || job.RunAttempt != input.RunAttempt || job.JobID != input.JobID || job.JobName != input.JobName || job.Conclusion != input.ExitStatus {
 		return invalid
 	}
 	return nil
+}
+
+func scheduledVerificationError(err, invalid error) error {
+	retryAfter := scheduledVerificationRetryAfter(err)
+	if errors.Is(err, connectorgithub.ErrRESTBudgetReserved) {
+		return &hubapi.NativeError{Code: "limit_reached", Status: http.StatusTooManyRequests, PublicMessage: true, Message: "GitHub verification budget is reserved for other operations", RetryAfter: retryAfter}
+	}
+	if errors.Is(err, connectorgithub.ErrRateLimited) || errors.Is(err, connectorgithub.ErrRESTFanoutDeferred) {
+		return &hubapi.NativeError{Code: "limit_reached", Status: http.StatusTooManyRequests, PublicMessage: true, Message: "GitHub verification is temporarily rate limited; retry the request", RetryAfter: retryAfter}
+	}
+	var status *connectorgithub.StatusError
+	if connector.IsRetryable(err) ||
+		(errors.As(err, &status) && status.StatusCode >= http.StatusInternalServerError) ||
+		errors.Is(err, connectorgithub.ErrAuthenticationFailed) ||
+		errors.Is(err, connectorgithub.ErrMissingToken) ||
+		errors.Is(err, connectorgithub.ErrMissingAppConfig) {
+		return &hubapi.NativeError{Code: "service_unavailable", Status: http.StatusServiceUnavailable, PublicMessage: true, Message: "GitHub verification is temporarily unavailable; retry the request", RetryAfter: retryAfter}
+	}
+	return invalid
+}
+
+func scheduledVerificationRetryAfter(err error) int {
+	var status *connectorgithub.StatusError
+	if errors.As(err, &status) && status.RetryAfter > 0 {
+		return max(1, int(math.Ceil(status.RetryAfter.Seconds())))
+	}
+	var fanout *connectorgithub.RESTFanoutDeferralError
+	if errors.As(err, &fanout) && fanout.RetryAfter > 0 {
+		return max(1, int(math.Ceil(fanout.RetryAfter.Seconds())))
+	}
+	return 0
 }
 
 func (s *Service) classifyScheduledFailure(c echo.Context) error {

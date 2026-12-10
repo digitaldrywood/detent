@@ -147,36 +147,39 @@ func TestSharedTransportBackoffAndRequestCounts(t *testing.T) {
 	for _, test := range []struct {
 		name       string
 		permission bool
-		remaining  string
+		limit      int64
+		remaining  int64
 		want       error
 		pages      int32
 		runs       int32
 	}{
-		{"Actions permission denial permits unrelated outbox write", true, "5000", connectorgithub.ErrAuthenticationFailed, 0, 1},
-		{"verification preserves the reserve during pagination", false, "1003", connectorgithub.ErrRESTBudgetReserved, 1, 1},
-		{"verification completes pagination with allowance", false, "1004", nil, 2, 1},
-		{"verification refuses to spend the reserve on the first request", false, "1000", connectorgithub.ErrRESTBudgetReserved, 0, 0},
-		{"verification defers without a quota observation", false, "", connectorgithub.ErrRESTBudgetReserved, 0, 0},
+		{"Actions permission denial permits unrelated outbox write", true, 5000, 5000, connectorgithub.ErrAuthenticationFailed, 0, 1},
+		{"verification preserves the reserve during pagination", false, 5000, 1003, connectorgithub.ErrRESTBudgetReserved, 1, 1},
+		{"verification completes pagination with allowance", false, 5000, 1004, nil, 2, 1},
+		{"verification succeeds under a smaller configured quota", false, 1000, 1000, nil, 2, 1},
+		{"verification preserves scaled reserve under a smaller quota", false, 1000, 203, connectorgithub.ErrRESTBudgetReserved, 1, 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			const actionsRepository = "example-org/private-project"
 			const actionsPath = "/repos/" + actionsRepository + "/actions/runs/123/attempts/1"
 			const issuePath = "/repos/example-org/other-project/issues/17"
 			sha := strings.Repeat("a", 40)
-			var writes, pages, probes, runs atomic.Int32
-			mux := http.NewServeMux()
-			mux.HandleFunc("GET /rate_limit", func(w http.ResponseWriter, _ *http.Request) {
-				probes.Add(1)
-				w.Header().Set("X-RateLimit-Limit", "5000")
-				w.Header().Set("X-RateLimit-Remaining", test.remaining)
-				w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10))
+			var writes, pages, runs atomic.Int32
+			var remaining atomic.Int64
+			remaining.Store(test.remaining)
+			reset := strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)
+			writeRateLimit := func(w http.ResponseWriter) {
+				next := max(0, remaining.Add(-1))
+				w.Header().Set("X-RateLimit-Limit", strconv.FormatInt(test.limit, 10))
+				w.Header().Set("X-RateLimit-Remaining", strconv.FormatInt(next, 10))
+				w.Header().Set("X-RateLimit-Reset", reset)
 				w.Header().Set("X-RateLimit-Resource", "core")
-				_, _ = io.WriteString(w, "{}")
-			})
+			}
+			mux := http.NewServeMux()
 			mux.HandleFunc("GET "+actionsPath, func(w http.ResponseWriter, _ *http.Request) {
 				runs.Add(1)
+				writeRateLimit(w)
 				if test.permission {
-					w.Header().Set("X-RateLimit-Remaining", "4999")
 					w.WriteHeader(http.StatusForbidden)
 					_, _ = io.WriteString(w, `{"message":"Resource not accessible by integration"}`)
 					return
@@ -184,10 +187,12 @@ func TestSharedTransportBackoffAndRequestCounts(t *testing.T) {
 				_, _ = io.WriteString(w, `{"id":123,"run_attempt":1,"path":".github/workflows/ci.yml","head_sha":"`+sha+`","head_branch":"develop","event":"schedule","repository":{"full_name":"`+actionsRepository+`"},"head_repository":{"full_name":"`+actionsRepository+`"}}`)
 			})
 			mux.HandleFunc("GET /repos/"+actionsRepository+"/actions/jobs/456", func(w http.ResponseWriter, _ *http.Request) {
+				writeRateLimit(w)
 				_, _ = io.WriteString(w, `{"id":456,"run_id":123,"head_sha":"`+sha+`","name":"Tests","status":"completed","conclusion":"failure"}`)
 			})
 			mux.HandleFunc("GET "+actionsPath+"/jobs", func(w http.ResponseWriter, r *http.Request) {
 				pages.Add(1)
+				writeRateLimit(w)
 				if r.URL.Query().Get("page") == "2" {
 					_, _ = io.WriteString(w, `{"jobs":[{"id":456}]}`)
 					return
@@ -196,10 +201,12 @@ func TestSharedTransportBackoffAndRequestCounts(t *testing.T) {
 				_, _ = io.WriteString(w, `{"jobs":[{"id":457}]}`)
 			})
 			mux.HandleFunc("GET "+issuePath, func(w http.ResponseWriter, _ *http.Request) {
+				writeRateLimit(w)
 				_, _ = io.WriteString(w, `{"labels":[]}`)
 			})
 			mux.HandleFunc("PUT "+issuePath+"/labels", func(w http.ResponseWriter, _ *http.Request) {
 				writes.Add(1)
+				writeRateLimit(w)
 				w.WriteHeader(http.StatusNoContent)
 			})
 			server := httptest.NewServer(mux)
@@ -230,12 +237,8 @@ func TestSharedTransportBackoffAndRequestCounts(t *testing.T) {
 				}
 			}
 			if test.want == connectorgithub.ErrRESTBudgetReserved {
-				otherClient, err := connectorgithub.NewClient(config)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := NewImporter(NewTransport(otherClient)).FetchImportPage(t.Context(), request); !errors.Is(err, test.want) {
-					t.Fatalf("verification on a second client with the same credential returned %v, want %v", err, test.want)
+				if _, err := NewImporter(transport).FetchImportPage(t.Context(), request); !errors.Is(err, test.want) {
+					t.Fatalf("repeat verification at reserve returned %v, want %v", err, test.want)
 				}
 			}
 			if got := pages.Load(); got != test.pages {
@@ -243,9 +246,6 @@ func TestSharedTransportBackoffAndRequestCounts(t *testing.T) {
 			}
 			if got := runs.Load(); got != test.runs {
 				t.Fatalf("Actions run requests = %d, want %d", got, test.runs)
-			}
-			if got := probes.Load(); got != 1 {
-				t.Fatalf("credential quota probes = %d, want 1", got)
 			}
 			item := testOutboxItem(t, githubcontract.MutationWorkflowLabel, githubcontract.WorkflowLabelDesired{Label: "detent:todo", ManagedPrefix: "detent:"})
 			item.OrganizationID, item.RepositoryOwner, item.RepositoryName = "org_example", "example-org", "other-project"
