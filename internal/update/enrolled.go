@@ -494,7 +494,7 @@ func (s *Scheduler) applyHubRequestLocked(ctx context.Context, running runneraut
 	if _, pending := s.restartBehindControlLocked(ctx); pending {
 		return s.enrolledObservation(running)
 	}
-	if receipt := observed.Receipt; receipt != nil && receipt.Request.Matches(*request) && (receipt.ExecutionReady() || receipt.Status == "restart_requested" || receipt.Status == "running") {
+	if receipt := observed.Receipt; receipt != nil && receipt.Request.Matches(*request) && (receipt.ExecutionReady() || receipt.Status == "restart_requested" || receipt.Status == "running" || receipt.Status == "refused" || receipt.Status == "uncertain") {
 		return observed
 	}
 	if err := s.cfg.ReportLifecycle(ctx, runnerauth.LifecycleDraining, "", request.Version, request.ID); err != nil {

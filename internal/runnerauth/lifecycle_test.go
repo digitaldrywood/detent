@@ -71,5 +71,14 @@ func TestLifecycleHealth(t *testing.T) {
 		if protocol1.Health != "online" || protocol1.ConnectionHealth != "online" || protocol1.Lifecycle != nil {
 			t.Fatalf("protocol 1 legacy rollback inherited failed lifecycle: %+v", protocol1)
 		}
+		staleObservation := Runner{
+			Health: "online", ConnectionHealth: "online", LastHeartbeatAt: now,
+			Update:    &UpdateObservation{Running: BuildEvidence{Version: "1.2.3", Commit: "old-rev"}, ReceivedAt: failedAt.Add(-time.Second)},
+			Lifecycle: &failed,
+		}
+		staleObservation.ApplyLifecycleForVersion(now, "1.2.3")
+		if staleObservation.Health != "online" || staleObservation.ConnectionHealth != "online" || staleObservation.Lifecycle != nil {
+			t.Fatalf("stale observation blocked observation-free legacy rollback: %+v", staleObservation)
+		}
 	})
 }

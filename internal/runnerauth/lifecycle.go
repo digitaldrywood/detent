@@ -97,7 +97,14 @@ func (l Lifecycle) SupersededByHeartbeat(update *UpdateObservation, heartbeatAt 
 		if observedAt.IsZero() {
 			observedAt = heartbeatAt
 		}
-		return observedAt.After(l.LastTransitionAt) && !l.MatchesBuild(update.Running)
+		if observedAt.After(l.LastTransitionAt) {
+			if !l.MatchesBuild(update.Running) {
+				return true
+			}
+			if !heartbeatAt.After(observedAt) {
+				return false
+			}
+		}
 	}
 	return version != "" && heartbeatAt.After(effective.LastTransitionAt) && strings.TrimPrefix(version, "v") != strings.TrimPrefix(l.Version, "v")
 }

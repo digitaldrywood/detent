@@ -12,6 +12,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -1100,6 +1101,29 @@ func TestPostgresLegacyRunnerOfferBudget(t *testing.T) {
 			t.Fatal("runner heartbeat owner unavailable")
 		}
 		admin := f.service.AdminKey(t)
+		sendLegacyHeartbeat := func(supported bool) {
+			t.Helper()
+			clock = clock.Add(time.Second)
+			running := runnerauth.BuildEvidence{
+				Version: "1.2.3", Commit: strings.Repeat("a", 40), SHA256: strings.Repeat("1", 64),
+				Source: "release", VerifiedRelease: true, OS: "linux", Architecture: "amd64", ObservedAt: clock,
+			}
+			observation := runnerauth.UpdateObservation{
+				Protocol: 1, Service: "detent", Discovery: "unknown", Supported: supported, Running: running, ObservedAt: clock,
+			}
+			observation.Revision = observation.BuildRevision()
+			if err := heartbeat.WriteRunnerHeartbeat(t.Context(), "org_startup", f.credentials[0].ID, f.bindings[0].RunnerID, func(ctx context.Context, w tenantstore.Writer) error {
+				identity, err := w.RunnerIdentity(ctx, f.bindings[0].RunnerID)
+				if err != nil {
+					return err
+				}
+				return service.StoreObservation(ctx, w, identity, &observation, 2, running.Version, running.OS, running.Architecture, clock, true)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sendLegacyHeartbeat(false)
+		clock = clock.Add(time.Second)
 		for i := range 3 {
 			startLifecycle(t, f, 0, runnerauth.LifecycleReport{
 				ProcessID:     fmt.Sprintf("rollback-%d", i),
@@ -1124,61 +1148,63 @@ func TestPostgresLegacyRunnerOfferBudget(t *testing.T) {
 		if failed.Health != "needs_attention" || failed.Lifecycle == nil || failed.Lifecycle.State != runnerauth.LifecycleStartFailed || failed.Lifecycle.Version != version || failed.Lifecycle.ConsecutiveFailedStarts != 3 {
 			t.Fatalf("failed upgrade view=%+v", failed)
 		}
-		sendLegacyHeartbeat := func(supported bool) {
+		clock = clock.Add(time.Second)
+		if err := heartbeat.WriteRunnerHeartbeat(t.Context(), "org_startup", f.credentials[0].ID, f.bindings[0].RunnerID, func(ctx context.Context, w tenantstore.Writer) error {
+			identity, err := w.RunnerIdentity(ctx, f.bindings[0].RunnerID)
+			if err != nil {
+				return err
+			}
+			identity.LastHeartbeatAt = clock
+			if err := w.UpdateRunnerIdentity(ctx, identity); err != nil {
+				return err
+			}
+			return w.HeartbeatMachine(ctx, leasestore.Machine{
+				OrganizationID: identity.OrganizationID,
+				ID:             string(identity.MachineID),
+				Version:        "1.2.3",
+			}, clock)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		assertHealthyWithHistory := func(label string) {
 			t.Helper()
-			clock = clock.Add(time.Second)
-			running := runnerauth.BuildEvidence{
-				Version: "1.2.3", Commit: strings.Repeat("a", 40), SHA256: strings.Repeat("1", 64),
-				Source: "release", VerifiedRelease: true, OS: "linux", Architecture: "amd64", ObservedAt: clock,
+			recovered := readView()
+			if recovered.Desired != nil || recovered.Health != "active" || recovered.Lifecycle != nil || recovered.Observation == nil || recovered.Observation.Running.Version != "1.2.3" {
+				t.Fatalf("%s view=%+v", label, recovered)
 			}
-			observation := runnerauth.UpdateObservation{
-				Protocol: 1, Service: "detent", Discovery: "unknown", Supported: supported, Running: running, ObservedAt: clock,
-			}
-			observation.Revision = observation.BuildRevision()
-			if err := heartbeat.WriteRunnerHeartbeat(t.Context(), "org_startup", f.credentials[0].ID, f.bindings[0].RunnerID, func(ctx context.Context, w tenantstore.Writer) error {
-				identity, err := w.RunnerIdentity(ctx, f.bindings[0].RunnerID)
+			if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+				history, err := r.(runnerstore.LifecycleReader).RunnerLifecycleHistory(t.Context(), f.bindings[0].RunnerID, 100)
 				if err != nil {
 					return err
 				}
-				return service.StoreObservation(ctx, w, identity, &observation, 2, running.Version, running.OS, running.Architecture, clock, true)
+				if len(history) != 3 || history[0].State != runnerauth.LifecycleStartFailed || history[0].Version != version || history[0].ConsecutiveFailedStarts != 3 {
+					t.Fatalf("%s lost failed upgrade history: %+v", label, history)
+				}
+				records, err := r.(runnerstore.FleetReader).FleetRecords(t.Context(), 10)
+				if err != nil {
+					return err
+				}
+				for _, rec := range records {
+					if rec.Identity.RunnerID != f.bindings[0].RunnerID {
+						continue
+					}
+					fleetRunner := runnerauth.Runner{
+						Health: "online", ConnectionHealth: "online",
+						LastHeartbeatAt: clock, Update: rec.Update.Observation, Lifecycle: rec.Lifecycle,
+					}
+					fleetRunner.ApplyLifecycleForVersion(clock, "1.2.3")
+					if fleetRunner.Health != "online" || fleetRunner.ConnectionHealth != "online" || fleetRunner.Lifecycle != nil {
+						t.Fatalf("%s fleet rollback runner=%+v", label, fleetRunner)
+					}
+				}
+				return nil
 			}); err != nil {
 				t.Fatal(err)
 			}
 		}
+		assertHealthyWithHistory("observation-free legacy rollback")
 		sendLegacyHeartbeat(false)
-		recovered := readView()
-		if recovered.Desired != nil || recovered.Health != "active" || recovered.Lifecycle != nil || recovered.Observation == nil || recovered.Observation.Running.Version != "1.2.3" {
-			t.Fatalf("unsupported legacy rollback view=%+v", recovered)
-		}
-		if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
-			history, err := r.(runnerstore.LifecycleReader).RunnerLifecycleHistory(t.Context(), f.bindings[0].RunnerID, 100)
-			if err != nil {
-				return err
-			}
-			if len(history) != 3 || history[0].State != runnerauth.LifecycleStartFailed || history[0].Version != version || history[0].ConsecutiveFailedStarts != 3 {
-				t.Fatalf("rollback lost failed upgrade history: %+v", history)
-			}
-			records, err := r.(runnerstore.FleetReader).FleetRecords(t.Context(), 10)
-			if err != nil {
-				return err
-			}
-			for _, rec := range records {
-				if rec.Identity.RunnerID != f.bindings[0].RunnerID {
-					continue
-				}
-				fleetRunner := runnerauth.Runner{
-					Health: "online", ConnectionHealth: "online",
-					LastHeartbeatAt: clock, Update: rec.Update.Observation, Lifecycle: rec.Lifecycle,
-				}
-				fleetRunner.ApplyLifecycleForVersion(clock, "1.2.3")
-				if fleetRunner.Health != "online" || fleetRunner.ConnectionHealth != "online" || fleetRunner.Lifecycle != nil {
-					t.Fatalf("fleet rollback runner=%+v", fleetRunner)
-				}
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
+		assertHealthyWithHistory("unsupported legacy rollback")
 		sendLegacyHeartbeat(true)
 		supportedView := readView()
 		if supportedView.Desired == nil || !supportedView.Desired.FollowHub || supportedView.Desired.Version != version || supportedView.Health != "active" || supportedView.Lifecycle != nil {

@@ -690,8 +690,19 @@ func TestSchedulerHubOwnedTarget(t *testing.T) {
 			request := runnerauth.UpdateRequest{ID: "hub-selected", Service: "detent", Version: "1.2.2", ExpectedBuildRevision: observation.Revision, Release: true, RequestedAt: now}
 			observation = scheduler.EnrolledUpdate(t.Context(), running, &request)
 			if !allow {
-				if updater.applyCalls != 1 || observation.Receipt == nil || observation.Receipt.Status != "refused" || len(states) != 3 || states[2] != runnerauth.LifecycleReady {
+				if updater.applyCalls != 1 || observation.Receipt == nil || observation.Receipt.Status != "refused" || !slices.Equal(states, []runnerauth.LifecycleState{runnerauth.LifecycleDraining, runnerauth.LifecycleUpdating, runnerauth.LifecycleReady}) {
 					t.Fatalf("rejected offer applied: calls=%d states=%v", updater.applyCalls, states)
+				}
+				redelivered := scheduler.EnrolledUpdate(t.Context(), running, &request)
+				if updater.applyCalls != 1 || redelivered.Receipt == nil || redelivered.Receipt.Status != "refused" || !slices.Equal(states, []runnerauth.LifecycleState{runnerauth.LifecycleDraining, runnerauth.LifecycleUpdating, runnerauth.LifecycleReady}) {
+					t.Fatalf("refused offer redelivered: calls=%d states=%v receipt=%+v", updater.applyCalls, states, redelivered.Receipt)
+				}
+				retryRequest := request
+				retryRequest.ID = "hub-retry"
+				retryRequest.RequestedAt = now.Add(time.Second)
+				retried := scheduler.EnrolledUpdate(t.Context(), running, &retryRequest)
+				if updater.applyCalls != 2 || retried.Receipt == nil || retried.Receipt.Status != "refused" || retried.Receipt.Request.ID != "hub-retry" || len(states) != 6 {
+					t.Fatalf("hub-authorized retry ignored: calls=%d states=%v receipt=%+v", updater.applyCalls, states, retried.Receipt)
 				}
 				return
 			}
