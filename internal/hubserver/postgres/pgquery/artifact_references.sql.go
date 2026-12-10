@@ -20,6 +20,8 @@ JOIN artifact_catalog_uploads u
  AND u.project_id=s.project_id
  AND u.service_id=s.id
  AND u.idempotency_key IN ($2::text || ':log', $2::text || ':diff')
+ AND u.kind IN ('log','diff')
+ AND u.idempotency_key=$2::text || ':' || u.kind
 WHERE s.organization_id=$3
   AND s.project_id=$4
   AND u.work_item_id=$5
@@ -34,6 +36,7 @@ WHERE a.organization_id=$3
   AND a.work_item_id=$5
   AND a.attempt_id=$2
   AND a.kind IN ('log','diff')
+  AND a.idempotency_key=$2::text || ':' || a.kind
   AND a.expires_at>$6::timestamptz
 ORDER BY service_id, kind, artifact_id
 LIMIT $1

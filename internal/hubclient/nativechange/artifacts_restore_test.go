@@ -1405,6 +1405,7 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 		seedPriorArtifacts                  int
 		seedSameAttemptVersionArtifacts     int
 		seedOtherServiceScreenshot          bool
+		seedOtherServiceVersionDiffAuth     bool
 		wantRestoreErr                      error
 		wantErr                             error
 		wantSettled                         bool
@@ -1581,6 +1582,15 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			wantFinalizes:              1,
 		},
 		{
+			name:                            "live version-scoped diff authorization on another bound service does not block recovery on configured service",
+			publishLogPart0:                 true,
+			finalizeDiffOnly:                true,
+			seedOtherServiceVersionDiffAuth: true,
+			wantSettled:                     true,
+			wantLogState:                    "interrupted",
+			wantFinalizes:                   1,
+		},
+		{
 			name:             "acknowledged uploading log with finalized diff finalizes interrupted and settles on PrepareFinish",
 			publishLogPart0:  true,
 			finalizeDiffOnly: true,
@@ -1706,14 +1716,28 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			targetLogID := e1.artifacts.log.ArtifactID
 			targetAttemptID := e1.data.AttemptID
 			targetRunID := e1.data.RunID
-			if tc.seedPriorArtifacts > 0 || tc.seedSameAttemptVersionArtifacts > 0 || tc.seedOtherServiceScreenshot {
+			if tc.seedPriorArtifacts > 0 || tc.seedSameAttemptVersionArtifacts > 0 || tc.seedOtherServiceScreenshot || tc.seedOtherServiceVersionDiffAuth {
 				now := h.clock().UTC()
 				var otherServiceID string
-				if tc.seedOtherServiceScreenshot {
+				if tc.seedOtherServiceScreenshot || tc.seedOtherServiceVersionDiffAuth {
 					otherPublisherID, _ := testsupport.NativeChangePublisher(t, h.config, h.project)
 					otherServiceID = artifact.NewID("service")
 					otherBinding := artifact.Binding{ServiceID: otherServiceID, Origin: "https://other.artifacts.example", Mode: "customer", PublisherTokenID: otherPublisherID}
 					if err := h.admin.Transport().Request(ctx, http.MethodPut, h.admin.Scope()+"/onboarding/artifact-services/"+otherBinding.ServiceID, otherBinding, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.seedOtherServiceVersionDiffAuth {
+					versionID := artifact.NewID("version")
+					versionDiffReservation := e1.artifacts.reservation
+					versionDiffReservation.ServiceID = otherServiceID
+					versionDiffReservation.Mode = "customer"
+					versionDiffReservation.HostedOptIn = false
+					versionDiffReservation.VersionID = versionID
+					versionDiffReservation.Kind = "diff"
+					versionDiffReservation.Key = versionID + ":diff"
+					versionDiffReservation.Bytes = 1024
+					if err := h.native.Transport().Request(ctx, http.MethodPost, h.native.Scope()+"/work-items/"+issue.ID+"/artifact-authority", versionDiffReservation, nil); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -2111,6 +2135,9 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			parts, finalizes := tracked.snapshot()
 			if len(parts) != 0 || len(finalizes) != tc.wantFinalizes {
 				t.Fatalf("PrepareFinish artifact writes: parts=%+v finalizes=%+v, want 0 parts and %d finalizes", parts, finalizes, tc.wantFinalizes)
+			}
+			if targetLogID != "" && e2.artifacts.log.ArtifactID != targetLogID {
+				t.Fatalf("restored log artifact ID = %q, want %q", e2.artifacts.log.ArtifactID, targetLogID)
 			}
 			if tc.wantLogState != "" && e2.artifacts.log.State != tc.wantLogState {
 				t.Fatalf("log artifact state = %q, want %q", e2.artifacts.log.State, tc.wantLogState)

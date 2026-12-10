@@ -54,6 +54,8 @@ JOIN artifact_catalog_uploads u
  AND u.project_id=s.project_id
  AND u.service_id=s.id
  AND u.idempotency_key IN (sqlc.arg(attempt_id)::text || ':log', sqlc.arg(attempt_id)::text || ':diff')
+ AND u.kind IN ('log','diff')
+ AND u.idempotency_key=sqlc.arg(attempt_id)::text || ':' || u.kind
 WHERE s.organization_id=sqlc.arg(organization_id)
   AND s.project_id=sqlc.arg(project_id)
   AND u.work_item_id=sqlc.arg(work_item_id)
@@ -68,6 +70,7 @@ WHERE a.organization_id=sqlc.arg(organization_id)
   AND a.work_item_id=sqlc.arg(work_item_id)
   AND a.attempt_id=sqlc.arg(attempt_id)
   AND a.kind IN ('log','diff')
+  AND a.idempotency_key=sqlc.arg(attempt_id)::text || ':' || a.kind
   AND a.expires_at>sqlc.arg(now)::timestamptz
 ORDER BY service_id, kind, artifact_id
 LIMIT sqlc.arg(page_limit);

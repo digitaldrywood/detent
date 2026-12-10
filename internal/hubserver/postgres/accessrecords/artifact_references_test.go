@@ -109,6 +109,32 @@ func TestArtifactReferencesAreImmutableAndTenantScoped(t *testing.T) {
 			}, now); err != nil {
 				return err
 			}
+			versionScope := reference.Scope
+			versionScope.VersionID = artifact.NewID("version")
+			if err := w.AuthorizeArtifactUpload(t.Context(), artifact.Reservation{
+				Scope:        versionScope,
+				ServiceID:    reference.ServiceID,
+				Mode:         "customer",
+				Key:          versionScope.VersionID + ":diff",
+				Kind:         "diff",
+				Bytes:        1024,
+				LeaseID:      fmt.Sprintf("lease_%d", index),
+				FencingToken: 1,
+			}, now); err != nil {
+				return err
+			}
+			if err := w.AuthorizeArtifactUpload(t.Context(), artifact.Reservation{
+				Scope:        versionScope,
+				ServiceID:    reference.ServiceID,
+				Mode:         "customer",
+				Key:          versionScope.VersionID + ":log",
+				Kind:         "log",
+				Bytes:        1024,
+				LeaseID:      fmt.Sprintf("lease_%d", index),
+				FencingToken: 1,
+			}, now); err != nil {
+				return err
+			}
 			return nil
 		}); err != nil {
 			t.Fatal(err)
