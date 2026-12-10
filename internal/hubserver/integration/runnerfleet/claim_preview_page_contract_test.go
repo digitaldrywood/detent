@@ -245,6 +245,60 @@ func TestNativeClaimPreviewOversizedSchedulingInputs(t *testing.T) {
 	if staleResp.Code != http.StatusConflict {
 		t.Fatalf("stale revision cursor status = %d, want 409", staleResp.Code)
 	}
+
+	t.Run("legacy runner receives final single-item page near 1 MiB without fragment header", func(t *testing.T) {
+		bf := hubfixture.NewDefaultNative(t, hubfixture.Config{})
+		legacyRunner := hubfixture.PrepareRunner(t, bf, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+		legacyRunner.Enroll(t)
+		legacyRunner.ReportCapacity(t)
+
+		candidate := bf.Create(t, "Legacy boundary candidate")
+		req := tracker.NativeCapacityPreview{NativeClaim: tracker.NativeClaim{PolicyID: hubfixture.Policy().ID, MachineID: legacyRunner.Binding.MachineID}}
+
+		const (
+			pageLimit   = 1 << 20
+			itemsBudget = pageLimit - len(`],"next":9223372036854775807}`)
+		)
+		body := strings.Repeat("\x01", 170<<10) + "\n\n```detent-agent\nschema: 1\nmodel: example-legacy-boundary\n```\n\n" + candidate.Body
+		candidate.Body = body
+		candidate.Revision++
+		seedClaimPreviewRevision(t, bf, candidate)
+
+		probe := bf.Hub.Request(t, http.MethodPost, bf.Base+"/claims/preview", legacyRunner.Redemption.Credential, req)
+		hubfixture.RequireStatus(t, probe, http.StatusOK)
+
+		candidate.Body += strings.Repeat("a", (pageLimit-20)-probe.Body.Len())
+		candidate.Revision++
+		seedClaimPreviewRevision(t, bf, candidate)
+
+		projectedProbe := bf.Hub.Request(t, http.MethodPost, bf.Base+"/claims/preview", legacyRunner.Redemption.Credential, req)
+		hubfixture.RequireStatus(t, projectedProbe, http.StatusOK)
+
+		targetTotal := pageLimit - 8
+		if delta := targetTotal - projectedProbe.Body.Len(); delta > 0 {
+			candidate.Body += strings.Repeat("a", delta)
+			candidate.Revision++
+			seedClaimPreviewRevision(t, bf, candidate)
+		}
+
+		finalResp := bf.Hub.Request(t, http.MethodPost, bf.Base+"/claims/preview", legacyRunner.Redemption.Credential, req)
+		hubfixture.RequireStatus(t, finalResp, http.StatusOK)
+		if finalResp.Body.Len() > pageLimit || finalResp.Body.Len()-len(`]}`) <= itemsBudget {
+			t.Fatalf("final legacy boundary page length = %d, want prefix+item in (%d, %d]", finalResp.Body.Len(), itemsBudget, pageLimit-len(`]}`))
+		}
+
+		var finalPage tracker.NativeCapacityPage
+		if err := json.Unmarshal(finalResp.Body.Bytes(), &finalPage); err != nil {
+			t.Fatalf("decode final legacy page: %v", err)
+		}
+		if len(finalPage.Items) != 1 || finalPage.Next != 0 {
+			t.Fatalf("final legacy page items=%d next=%d, want 1 and 0", len(finalPage.Items), finalPage.Next)
+		}
+		got := finalPage.Items[0]
+		if got.WorkItemID != candidate.WorkItemID || got.Body != candidate.Body || got.BodyRead != nil || got.Revision != candidate.Revision {
+			t.Fatalf("legacy boundary candidate lost body or metadata: id=%s bodyMatch=%t read=%+v rev=%d", got.WorkItemID, got.Body == candidate.Body, got.BodyRead, got.Revision)
+		}
+	})
 }
 
 func seedClaimPreviewRevision(t *testing.T, f hubfixture.Native, issue tracker.NativeIssue) {

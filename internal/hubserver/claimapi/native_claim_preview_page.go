@@ -79,7 +79,7 @@ func (p nativeClaimPreviewPage) add(issue nativeClaimPreviewIssue, bodyRead func
 			return p, false, nil
 		}
 		p = append(p, ',')
-	} else if len(p)+len(encoded) > nativePreviewItemsBudget {
+	} else if len(p)+len(encoded)+len(`]}`) > nativePreviewPageLimit {
 		return nil, false, errPreviewInputsTooLarge
 	}
 	return append(p, encoded...), true, nil
