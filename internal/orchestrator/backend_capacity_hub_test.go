@@ -1283,3 +1283,75 @@ func TestOrchestratorRefreshBackendCapacityReadsLiveStatusAfterKindChangeExpiry(
 		})
 	}
 }
+
+func TestOrchestratorSpecificReportPreservesWideOutageForSiblingProvider(t *testing.T) {
+	t.Parallel()
+
+	baseTime := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	current := baseTime
+	clock := func() time.Time { return current }
+	cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}, BillingMode: "metered"})
+	wideScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex"}
+	openaiScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	anthropicScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "anthropic"}
+	wideHubKey := wideScope.BackendID + "\x00" + wideScope.BackendKind + "\x00" + wideScope.Provider
+	hub := &memoryHubProviderOutageScheduling{
+		now: clock,
+		outages: map[string]providercapacity.Outage{
+			wideHubKey: {
+				Scope:          providerScopeFromBackend(wideScope),
+				Kind:           "http_503",
+				Reason:         "backend-wide outage",
+				DetectedAt:     baseTime,
+				LastObservedAt: baseTime,
+				ResumeAt:       baseTime.Add(5 * time.Minute),
+				NextProbeAt:    baseTime.Add(5 * time.Minute),
+				UpdatedAt:      baseTime,
+			},
+		},
+	}
+
+	controller := backendCapacityTestController{scope: anthropicScope}
+	runnerA := &Orchestrator{cfg: cfg, scheduling: hub, capacityController: controller, now: clock}
+	stateA := newState(cfg)
+	runnerA.syncProviderOutagesFromHub(t.Context(), &stateA, current)
+
+	current = baseTime.Add(time.Minute)
+	specificErr, _ := backendcapacity.As(backendcapacity.NewError(
+		openaiScope,
+		backendcapacity.Details{Type: backendcapacity.ErrorTypeProviderOutage, Kind: "http_503", Reason: "openai specific outage"},
+		errors.New("openai 503"),
+	))
+	confirmed := runnerA.registerBackendOutage(t.Context(), &stateA, specificErr, current, false)
+	if confirmed.Scope != openaiScope {
+		t.Fatalf("confirmed scope = %+v, want %+v", confirmed.Scope, openaiScope)
+	}
+	if _, widePreserved := stateA.BackendOutages[wideScope.Key()]; !widePreserved {
+		t.Fatalf("runner A overwrote wide outage %q: outages=%+v", wideScope.Key(), stateA.BackendOutages)
+	}
+	if gotSpecific, hasSpecific := stateA.BackendOutages[openaiScope.Key()]; !hasSpecific || gotSpecific.Scope != openaiScope {
+		t.Fatalf("runner A missing confirmed specific outage %q: outages=%+v", openaiScope.Key(), stateA.BackendOutages)
+	}
+
+	runnerB := &Orchestrator{cfg: cfg, scheduling: hub, capacityController: controller, now: clock}
+	stateB := newState(cfg)
+	runnerB.syncProviderOutagesFromHub(t.Context(), &stateB, current)
+
+	siblingReq := runpkg.RunRequest{Issue: connector.Issue{ID: "wi_sibling", State: "Todo"}}
+	scopeA, reasonA, pausedA := runnerA.backendCapacityDispatch(&stateA, siblingReq, current)
+	scopeB, reasonB, pausedB := runnerB.backendCapacityDispatch(&stateB, siblingReq, current)
+	if !pausedA || !pausedB {
+		t.Fatalf("sibling provider dispatch mismatch: runnerA=(paused=%t,reason=%q,scope=%+v) runnerB=(paused=%t,reason=%q,scope=%+v), want both paused",
+			pausedA, reasonA, scopeA, pausedB, reasonB, scopeB)
+	}
+	if scopeA != anthropicScope || scopeB != anthropicScope || reasonA != reasonB {
+		t.Fatalf("sibling provider dispatch decision runnerA=(scope=%+v,reason=%q) runnerB=(scope=%+v,reason=%q), want scope %+v with identical reason",
+			scopeA, reasonA, scopeB, reasonB, anthropicScope)
+	}
+	_, matchedA, okA := matchingBackendOutage(stateA.BackendOutages, anthropicScope)
+	_, matchedB, okB := matchingBackendOutage(stateB.BackendOutages, anthropicScope)
+	if !okA || !okB || matchedA.Scope != wideScope || matchedB.Scope != wideScope {
+		t.Fatalf("sibling provider matched outage runnerA=(%t,%+v) runnerB=(%t,%+v), want wide scope %+v",
+			okA, matchedA.Scope, okB, matchedB.Scope, wideScope)
+	}
+}

@@ -938,4 +938,197 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 	if len(listAfterKindRecover.Items) != 0 {
 		t.Fatalf("outages after live-status recovery at kind-change expiry = %+v, want empty", listAfterKindRecover.Items)
 	}
+
+	// 4. Delayed older HTTP 503 observation must not move NextProbeAt earlier than a committed defer.
+	requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action: "clear",
+	}), http.StatusOK)
+	initialReportAt := getNow()
+	requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:     "report",
+		Scope:      codexScope,
+		Kind:       "http_503",
+		ErrorType:  "provider_outage",
+		Reason:     "initial 503 at T0",
+		ObservedAt: &initialReportAt,
+	}), http.StatusOK)
+
+	deferAt := initialReportAt.Add(6 * time.Minute)
+	setNow(deferAt)
+	publishAll()
+	delayedDeferIssue := tenantA.create(t, "tenant-a-delayed-report-defer")
+	delayedClaimRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/claims", runnerA1.redemption.Credential, tracker.NativeClaim{
+		PolicyID:      hubTestPolicy().ID,
+		WorkItemID:    delayedDeferIssue.WorkItemID,
+		MachineID:     runnerA1.binding.MachineID,
+		SessionID:     "delayed-report-defer-1",
+		TTLSeconds:    90,
+		ProtocolMajor: 2,
+		Capabilities:  []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability, tracker.NativeProviderCapacityCapability},
+		ProviderCandidates: []tracker.NativeCapacityCandidate{{
+			WorkItemID:  delayedDeferIssue.WorkItemID,
+			Revision:    delayedDeferIssue.Revision,
+			Requirement: providercapacity.Requirement{Role: "implement", Backend: "codex", Model: "test-model"},
+		}},
+	})
+	requireNativeStatus(t, delayedClaimRec, http.StatusOK)
+	var delayedLease tracker.NativeLease
+	decodeHubResponse(t, delayedClaimRec, &delayedLease)
+
+	deferCommittedRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:          "defer_probe",
+		Scope:           codexScope,
+		ProbeIssueID:    string(delayedDeferIssue.WorkItemID),
+		LeaseID:         delayedLease.ID,
+		FencingToken:    int64(delayedLease.FencingToken),
+		ProbeAttempt:    1,
+		ObservedAt:      &deferAt,
+		LastProbeResult: "failed",
+		LastProbeDetail: "probe 1 failed at T0+6m",
+	})
+	requireNativeStatus(t, deferCommittedRec, http.StatusOK)
+	var deferCommittedResp tracker.ProviderOutageMutationResponse
+	decodeHubResponse(t, deferCommittedRec, &deferCommittedResp)
+	wantDeferredDeadline := deferAt.Add(providercapacity.OutageProbeDelayForAttempt(1))
+	if deferCommittedResp.Outage == nil || !deferCommittedResp.Outage.NextProbeAt.Equal(wantDeferredDeadline) {
+		t.Fatalf("committed defer outage = %+v, want NextProbeAt=%s", deferCommittedResp.Outage, wantDeferredDeadline)
+	}
+	requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/leases/"+string(delayedLease.ID)+"/release", runnerA1.redemption.Credential, tracker.NativeLeaseMutation{
+		FencingToken: delayedLease.FencingToken,
+		Reason:       "released",
+	}), http.StatusNoContent)
+
+	// Deliver another T0 observation after the committed defer; deadline must remain T0+16m, not T0+10m.
+	setNow(initialReportAt.Add(7 * time.Minute))
+	publishAll()
+	delayedReportRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:     "report",
+		Scope:      codexScope,
+		Kind:       "http_503",
+		ErrorType:  "provider_outage",
+		Reason:     "delayed 503 from T0",
+		ObservedAt: &initialReportAt,
+	})
+	requireNativeStatus(t, delayedReportRec, http.StatusOK)
+	var delayedReportResp tracker.ProviderOutageMutationResponse
+	decodeHubResponse(t, delayedReportRec, &delayedReportResp)
+	if delayedReportResp.Outage == nil || !delayedReportResp.Outage.NextProbeAt.Equal(wantDeferredDeadline) || delayedReportResp.Outage.ProbeAttempts != 1 {
+		t.Fatalf("delayed report outage = %+v, want preserved NextProbeAt=%s ProbeAttempts=1", delayedReportResp.Outage, wantDeferredDeadline)
+	}
+
+	// At T0+10m (the stale computed deadline), replacement runner A2 must still receive HTTP 409.
+	setNow(initialReportAt.Add(providercapacity.OutageProbeDelayForAttempt(1)))
+	publishAll()
+	var listAtDelayedDeadline tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listAtDelayedDeadline)
+	if len(listAtDelayedDeadline.Items) != 1 ||
+		listAtDelayedDeadline.Items[0].ProbeEligible ||
+		listAtDelayedDeadline.Items[0].ProbeDueReason != "waiting_for_next_probe" ||
+		!listAtDelayedDeadline.Items[0].ProbeDueAt.Equal(wantDeferredDeadline) {
+		t.Fatalf("replacement at T0+10m = %+v, want waiting_for_next_probe due=%s", listAtDelayedDeadline.Items, wantDeferredDeadline)
+	}
+	issueAtDelayedDeadline := tenantA.create(t, "tenant-a-delayed-deadline-409")
+	if resp := claimFor(tenantA, runnerA2, issueAtDelayedDeadline, "codex", "test-model", "claim-at-delayed-10m"); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("replacement claim at T0+10m status = %d, want 409", resp.StatusCode)
+	}
+
+	// 5. Ordinary outage report with stale cached QuotaReadUnsupported=true must not reverse a newer supported capacity read.
+	requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action: "clear",
+	}), http.StatusOK)
+	meteredFlagResetAt := getNow().Add(time.Hour)
+	meteredFlagRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:    "report",
+		Scope:     codexScope,
+		Kind:      "usage_limit",
+		ErrorType: "usage_limit",
+		Billing:   "metered",
+		Reason:    "metered quota flag test",
+		ResetAt:   &meteredFlagResetAt,
+	})
+	requireNativeStatus(t, meteredFlagRec, http.StatusOK)
+	var meteredFlagResp tracker.ProviderOutageMutationResponse
+	decodeHubResponse(t, meteredFlagRec, &meteredFlagResp)
+
+	// Runner A1 observes QuotaReadUnsupported=true.
+	setNow(meteredFlagResp.Outage.NextProbeAt)
+	publishAll()
+	flagDet1 := meteredFlagResp.Outage.DetectedAt
+	flagAtt1 := meteredFlagResp.Outage.ProbeAttempts
+	flagUpd1 := meteredFlagResp.Outage.UpdatedAt
+	obsUnsupportedRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:                "observe_status",
+		Scope:                 codexScope,
+		QuotaReadUnsupported:  true,
+		LastProbeResult:       "status_unsupported",
+		LastProbeDetail:       "runner A1 unsupported read",
+		ExpectedDetectedAt:    &flagDet1,
+		ExpectedProbeAttempts: &flagAtt1,
+		ExpectedUpdatedAt:     &flagUpd1,
+	})
+	requireNativeStatus(t, obsUnsupportedRec, http.StatusOK)
+	var obsUnsupportedResp tracker.ProviderOutageMutationResponse
+	decodeHubResponse(t, obsUnsupportedRec, &obsUnsupportedResp)
+	if obsUnsupportedResp.Outage == nil || !obsUnsupportedResp.Outage.QuotaReadUnsupported {
+		t.Fatalf("after A1 observe_status = %+v, want QuotaReadUnsupported=true", obsUnsupportedResp.Outage)
+	}
+
+	// Runner A2 later completes a supported capacity read (QuotaReadUnsupported=false).
+	setNow(getNow().Add(time.Minute))
+	publishAll()
+	flagDet2 := obsUnsupportedResp.Outage.DetectedAt
+	flagAtt2 := obsUnsupportedResp.Outage.ProbeAttempts
+	flagUpd2 := obsUnsupportedResp.Outage.UpdatedAt
+	obsSupportedRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:                "observe_status",
+		Scope:                 codexScope,
+		QuotaReadUnsupported:  false,
+		LastProbeResult:       "status_exhausted",
+		LastProbeDetail:       "runner A2 supported read still exhausted",
+		ExpectedDetectedAt:    &flagDet2,
+		ExpectedProbeAttempts: &flagAtt2,
+		ExpectedUpdatedAt:     &flagUpd2,
+	})
+	requireNativeStatus(t, obsSupportedRec, http.StatusOK)
+	var obsSupportedResp tracker.ProviderOutageMutationResponse
+	decodeHubResponse(t, obsSupportedRec, &obsSupportedResp)
+	if obsSupportedResp.Outage == nil || obsSupportedResp.Outage.QuotaReadUnsupported {
+		t.Fatalf("after A2 observe_status = %+v, want QuotaReadUnsupported=false", obsSupportedResp.Outage)
+	}
+
+	// Runner A1 sends an ordinary report carrying its stale cached QuotaReadUnsupported=true.
+	setNow(getNow().Add(time.Second))
+	publishAll()
+	staleFlagReportRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:               "report",
+		Scope:                codexScope,
+		Kind:                 "usage_limit",
+		ErrorType:            "usage_limit",
+		Billing:              "metered",
+		Reason:               "runner A1 stale ordinary report",
+		ResetAt:              &meteredFlagResetAt,
+		QuotaReadUnsupported: true,
+	})
+	requireNativeStatus(t, staleFlagReportRec, http.StatusOK)
+	var staleFlagReportResp tracker.ProviderOutageMutationResponse
+	decodeHubResponse(t, staleFlagReportRec, &staleFlagReportResp)
+	if staleFlagReportResp.Outage == nil || staleFlagReportResp.Outage.QuotaReadUnsupported {
+		t.Fatalf("after A1 stale report = %+v, want preserved QuotaReadUnsupported=false", staleFlagReportResp.Outage)
+	}
+
+	// At the next deadline, replacement runner A2 must still wait for live status, not admit a canary.
+	setNow(staleFlagReportResp.Outage.NextProbeAt)
+	publishAll()
+	var listAfterStaleFlag tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listAfterStaleFlag)
+	if len(listAfterStaleFlag.Items) != 1 ||
+		listAfterStaleFlag.Items[0].QuotaReadUnsupported ||
+		listAfterStaleFlag.Items[0].ProbeEligible ||
+		listAfterStaleFlag.Items[0].ProbeDueReason != "waiting_for_provider_status" {
+		t.Fatalf("replacement after stale QuotaReadUnsupported report = %+v, want QuotaReadUnsupported=false ineligible waiting_for_provider_status", listAfterStaleFlag.Items)
+	}
+	issueWaitingStatus := tenantA.create(t, "tenant-a-waiting-provider-status")
+	if resp := claimFor(tenantA, runnerA2, issueWaitingStatus, "codex", "test-model", "claim-waiting-provider-status"); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("replacement canary claim while waiting_for_provider_status status = %d, want 409", resp.StatusCode)
+	}
 }

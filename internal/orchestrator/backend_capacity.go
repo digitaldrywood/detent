@@ -283,9 +283,8 @@ func (o *Orchestrator) registerBackendOutageWithProbe(
 		state.BackendOutages = map[string]BackendOutage{}
 	}
 	scope := capacityErr.Scope.Normalize()
-	key, existing, ok := matchingBackendOutage(state.BackendOutages, scope)
+	_, existing, ok := matchingBackendOutage(state.BackendOutages, scope)
 	if !ok {
-		key = scope.Key()
 		existing = BackendOutage{Scope: scope, DetectedAt: observedAt}
 	}
 	existing.Scope = scope
@@ -325,18 +324,17 @@ func (o *Orchestrator) registerBackendOutageWithProbe(
 	}
 	if client := o.providerOutageClient(); client != nil && !isGitHubCapacityOutage(existing) {
 		mutation := tracker.ProviderOutageMutation{
-			Action:               "report",
-			Scope:                providerScopeFromBackend(existing.Scope),
-			Kind:                 existing.Kind,
-			ErrorType:            string(capacityErr.Details.Type),
-			Billing:              o.cfg.BillingMode,
-			Reason:               existing.Reason,
-			Trigger:              existing.Trigger,
-			ObservedAt:           &observedAt,
-			CapacityProbe:        capacityProbe,
-			QuotaReadUnsupported: existing.QuotaReadUnsupported,
-			LastProbeResult:      existing.LastProbeResult,
-			LastProbeDetail:      existing.LastProbeDetail,
+			Action:          "report",
+			Scope:           providerScopeFromBackend(existing.Scope),
+			Kind:            existing.Kind,
+			ErrorType:       string(capacityErr.Details.Type),
+			Billing:         o.cfg.BillingMode,
+			Reason:          existing.Reason,
+			Trigger:         existing.Trigger,
+			ObservedAt:      &observedAt,
+			CapacityProbe:   capacityProbe,
+			LastProbeResult: existing.LastProbeResult,
+			LastProbeDetail: existing.LastProbeDetail,
 		}
 		if capacityProbe {
 			mutation.ProbeIssueID = strings.TrimSpace(running.Issue.ID)
@@ -376,12 +374,14 @@ func (o *Orchestrator) registerBackendOutageWithProbe(
 			return BackendOutage{}
 		}
 		confirmed := backendOutageFromProvider(*response.Outage)
-		state.BackendOutages[key] = confirmed
-		delete(state.BackendRecoveries, key)
+		confirmedKey := confirmed.Scope.Normalize().Key()
+		state.BackendOutages[confirmedKey] = confirmed
+		delete(state.BackendRecoveries, confirmedKey)
 		return confirmed
 	}
-	state.BackendOutages[key] = existing
-	delete(state.BackendRecoveries, key)
+	targetKey := existing.Scope.Normalize().Key()
+	state.BackendOutages[targetKey] = existing
+	delete(state.BackendRecoveries, targetKey)
 	return existing
 }
 

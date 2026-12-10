@@ -124,10 +124,14 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			if mutation.ObservedAt != nil && !mutation.ObservedAt.IsZero() && !mutation.ObservedAt.After(now) {
 				observedAt = mutation.ObservedAt.UTC()
 			}
+			rawObservedAt := observedAt
 			existing, found, err := w.MatchingProviderOutage(ctx, outageScope)
 			if err != nil {
 				return err
 			}
+			priorLastProbeAt := existing.LastProbeAt
+			priorNextProbeAt := existing.NextProbeAt
+			priorResumeAt := existing.ResumeAt
 			if found && !existing.LastObservedAt.IsZero() && observedAt.Before(existing.LastObservedAt) {
 				observedAt = existing.LastObservedAt
 			}
@@ -143,7 +147,6 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 				existing.Reason = strings.TrimSpace(mutation.Reason)
 				existing.Trigger = strings.TrimSpace(mutation.Trigger)
 				existing.LastObservedAt = observedAt
-				existing.QuotaReadUnsupported = existing.QuotaReadUnsupported || mutation.QuotaReadUnsupported
 				existing.ResetAt = time.Time{}
 				if mutation.ResetAt != nil && !mutation.ResetAt.IsZero() {
 					existing.ResetAt = mutation.ResetAt.UTC()
@@ -188,7 +191,6 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			existing.Reason = strings.TrimSpace(mutation.Reason)
 			existing.Trigger = strings.TrimSpace(mutation.Trigger)
 			existing.LastObservedAt = observedAt
-			existing.QuotaReadUnsupported = existing.QuotaReadUnsupported || mutation.QuotaReadUnsupported
 			existing.ResetAt = time.Time{}
 			if mutation.ResetAt != nil && !mutation.ResetAt.IsZero() {
 				existing.ResetAt = mutation.ResetAt.UTC()
@@ -199,14 +201,26 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			}
 			if !existing.ProbeClaimActive(now) {
 				clearProbeClaim(&existing)
+				scheduleAt := observedAt
+				if found && !priorLastProbeAt.IsZero() && scheduleAt.Before(priorLastProbeAt) {
+					scheduleAt = priorLastProbeAt
+				}
 				delay := providercapacity.OutageProbeDelay
 				if providercapacity.IsProviderOutageKind(existing.Kind) {
 					delay = providercapacity.OutageProbeDelayForAttempt(existing.ProbeAttempts)
-					existing.ResumeAt = observedAt.Add(delay)
+					existing.ResumeAt = scheduleAt.Add(delay)
 				}
-				existing.NextProbeAt = providercapacity.OutageBoundedProbeAt(existing.ResumeAt, observedAt.Add(delay), observedAt)
+				existing.NextProbeAt = providercapacity.OutageBoundedProbeAt(existing.ResumeAt, scheduleAt.Add(delay), scheduleAt)
 				if existing.QuotaReadUnsupported && existing.NextProbeAt.Before(existing.ResumeAt) {
 					existing.NextProbeAt = existing.ResumeAt
+				}
+				if found && !priorLastProbeAt.IsZero() && !rawObservedAt.After(priorLastProbeAt) {
+					if !priorNextProbeAt.IsZero() && existing.NextProbeAt.Before(priorNextProbeAt) {
+						existing.NextProbeAt = priorNextProbeAt
+					}
+					if !priorResumeAt.IsZero() && existing.ResumeAt.Before(priorResumeAt) {
+						existing.ResumeAt = priorResumeAt
+					}
 				}
 			}
 			existing.UpdatedAt = now

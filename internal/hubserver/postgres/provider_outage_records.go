@@ -203,6 +203,7 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
 				OR $19
 				OR provider_outages.probe_attempts>EXCLUDED.probe_attempts
+				OR (provider_outages.last_probe_at IS NOT NULL AND provider_outages.last_probe_at>=EXCLUDED.last_observed_at AND provider_outages.next_probe_at IS NOT NULL AND (EXCLUDED.next_probe_at IS NULL OR provider_outages.next_probe_at>EXCLUDED.next_probe_at))
 			THEN provider_outages.next_probe_at
 			ELSE EXCLUDED.next_probe_at
 		END,
@@ -263,13 +264,7 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 			THEN provider_outages.probe_expires_at
 			ELSE NULL
 		END,
-		quota_read_unsupported=CASE
-			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
-				OR $19
-				OR provider_outages.probe_attempts>EXCLUDED.probe_attempts
-			THEN provider_outages.quota_read_unsupported OR EXCLUDED.quota_read_unsupported
-			ELSE EXCLUDED.quota_read_unsupported
-		END,
+		quota_read_unsupported=provider_outages.quota_read_unsupported,
 		updated_at=GREATEST(provider_outages.updated_at,EXCLUDED.updated_at)
 	RETURNING `+providerOutageColumns,
 		s.organization,
@@ -613,13 +608,12 @@ func (s *session) ReportProviderOutageProbeFailure(ctx context.Context, outage p
 			probe_fencing_token=0,
 			probe_claimed_at=NULL,
 			probe_expires_at=NULL,
-			quota_read_unsupported=quota_read_unsupported OR $15,
-			updated_at=$16
+			updated_at=$15
 		WHERE organization_id=$1
 			AND backend_id=$2
 			AND backend_kind=$3
 			AND ($4='' OR provider='' OR provider=$4)
-			AND `+probeOwnerPredicate("$17", "$18", "$19", "$20", "$21", "$16")+`
+			AND `+probeOwnerPredicate("$16", "$17", "$18", "$19", "$20", "$15")+`
 		RETURNING `+providerOutageColumns,
 		s.organization,
 		scope.BackendID,
@@ -635,7 +629,6 @@ func (s *session) ReportProviderOutageProbeFailure(ctx context.Context, outage p
 		nullableRecordTime(outage.LastProbeAt),
 		clampString(outage.LastProbeResult, 64),
 		clampString(outage.LastProbeDetail, 1024),
-		outage.QuotaReadUnsupported,
 		recordTime(updatedAt),
 		clampString(owner.IssueID, 256),
 		clampString(owner.RunnerID, 128),
