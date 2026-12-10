@@ -641,7 +641,7 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 			}
 		}
 		prefixMatch := localLogPrefixAbsent
-		if !finalized && ref.Objects > 0 && !segOffset.Pending {
+		if ref.Objects > 0 && !segOffset.Pending {
 			prefixMatch, err = verifyLocalLogPrefix(ctx, native, spoolDir, ref, segOffset)
 			if err != nil {
 				return err
@@ -666,14 +666,14 @@ func (a *nativeArtifacts) reconcileLogUploadLocked(ctx context.Context, native *
 					a.incomplete = true
 				}
 			} else {
-				if prefixMatch == localLogPrefixTruncated && !finalized && spoolDir != "" {
+				if prefixMatch == localLogPrefixTruncated && spoolDir != "" {
 					if err := os.Remove(filepath.Join(spoolDir, "log")); err != nil && !errors.Is(err, os.ErrNotExist) {
 						return err
 					}
 				}
 				a.uploaded = 0
 				a.logBaseBytes = ref.Bytes
-				if !finalized && spoolDir != "" {
+				if spoolDir != "" {
 					wantOffset := logSegmentOffset{Sequence: ref.Objects, Bytes: ref.Bytes}
 					if !hasSegOffset || segOffset != wantOffset {
 						if err := writeLogSegmentOffset(spoolDir, wantOffset); err != nil {
@@ -1193,7 +1193,23 @@ func (a *nativeArtifacts) flush(ctx context.Context, native *api.NativeClient, f
 	if a.logPendingSpool {
 		return fmt.Errorf("reconcile log artifact %s: unacknowledged verified objects without local spool: %w", a.log.ArtifactID, artifact.ErrConflict)
 	}
-	if a.log.State == "complete" || a.log.State == "interrupted" || a.directory == "" {
+	if a.log.State == "complete" || a.log.State == "interrupted" {
+		if a.directory == "" {
+			return nil
+		}
+		info, err := os.Stat(filepath.Join(a.directory, "log"))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Size() > a.uploaded {
+			return fmt.Errorf("reconcile log artifact %s: %d unacknowledged local log bytes after sealed state %q: %w", a.log.ArtifactID, info.Size()-a.uploaded, a.log.State, artifact.ErrConflict)
+		}
+		return nil
+	}
+	if a.directory == "" {
 		return nil
 	}
 	file, err := os.Open(filepath.Join(a.directory, "log"))
@@ -1459,6 +1475,9 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 			return err
 		}
 		a.incomplete = true
+	}
+	if (a.log.State == "complete" || a.log.State == "interrupted") && a.spooledChunks < expected {
+		return fmt.Errorf("reconcile log artifact %s: %d unacknowledged spooled log chunks after sealed state %q: %w", a.log.ArtifactID, expected-a.spooledChunks, a.log.State, artifact.ErrConflict)
 	}
 	state := "complete"
 	if a.incomplete || a.spooledChunks < expected {

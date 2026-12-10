@@ -2150,13 +2150,15 @@ func TestReconnectActiveAttemptUsesRecordedDiffHead(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name                string
-		includeRecordedA    bool
-		omitRecordedCommits bool
-		spoolShortLogOnly   bool
-		replacementLogDelta string
-		wantLogState        string
-		wantErr             error
+		name                 string
+		includeRecordedA     bool
+		omitRecordedCommits  bool
+		spoolShortLogOnly    bool
+		sealLogBeforeReplace bool
+		replacementLogDelta  string
+		spoolReplacementLog  bool
+		wantLogState         string
+		wantErr              error
 	}{
 		{
 			name:             "replacement checkout at B containing recorded commit A seals manifest for A",
@@ -2169,6 +2171,20 @@ func TestReconnectActiveAttemptUsesRecordedDiffHead(t *testing.T) {
 			spoolShortLogOnly:   true,
 			replacementLogDelta: "replacement log delta\n",
 			wantLogState:        "interrupted",
+		},
+		{
+			name:                 "replacement checkout after sealed log with spooled delta rejects finalization",
+			includeRecordedA:     true,
+			sealLogBeforeReplace: true,
+			replacementLogDelta:  "replacement spooled delta after sealed log\n",
+			spoolReplacementLog:  true,
+			wantErr:              artifact.ErrConflict,
+		},
+		{
+			name:                 "replacement checkout after sealed log with no new bytes finalizes diff idempotently",
+			includeRecordedA:     true,
+			sealLogBeforeReplace: true,
+			wantLogState:         "complete",
 		},
 		{
 			name:             "replacement checkout at B missing recorded commit A reports missing evidence",
@@ -2239,6 +2255,7 @@ func TestReconnectActiveAttemptUsesRecordedDiffHead(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			var originalLogID string
 			if tc.spoolShortLogOnly {
 				if err := e1.ArtifactLog(ctx, "short local log delta\n"); err != nil {
 					t.Fatal(err)
@@ -2253,6 +2270,13 @@ func TestReconnectActiveAttemptUsesRecordedDiffHead(t *testing.T) {
 			} else {
 				if err := e1.ArtifactLog(ctx, strings.Repeat("a", 64<<10)); err != nil {
 					t.Fatal(err)
+				}
+				originalLogID = e1.artifacts.log.ArtifactID
+				if tc.sealLogBeforeReplace {
+					prefix := artifact.FinalizePrefix{Objects: e1.artifacts.sequence, Bytes: e1.artifacts.logBaseBytes + e1.artifacts.uploaded}
+					if _, err := e1.artifacts.client.FinalizeWithPrefix(ctx, originalLogID, "complete", nil, prefix); err != nil {
+						t.Fatal(err)
+					}
 				}
 				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
 					t.Fatal(err)
@@ -2315,18 +2339,40 @@ func TestReconnectActiveAttemptUsesRecordedDiffHead(t *testing.T) {
 			if tc.omitRecordedCommits && e2.artifacts.base != "" {
 				t.Fatalf("PrepareArtifacts fabricated base = %q on reconnected attempt without saved base or recorded pair", e2.artifacts.base)
 			}
+			expectedSpoolChunks := 0
 			if tc.replacementLogDelta != "" {
-				if err := e2.ArtifactLog(ctx, tc.replacementLogDelta); err != nil {
+				if tc.spoolReplacementLog {
+					if err := e2.SpoolArtifactLog(ctx, tc.replacementLogDelta); err != nil {
+						t.Fatalf("SpoolArtifactLog on active-attempt reconnect failed: %v", err)
+					}
+					expectedSpoolChunks = 1
+				} else if err := e2.ArtifactLog(ctx, tc.replacementLogDelta); err != nil {
 					t.Fatalf("ArtifactLog on active-attempt reconnect failed: %v", err)
 				}
 			}
-			finalizeErr := e2.FinalizeArtifacts(ctx, dir2)
+			var finalizeErr error
+			if tc.spoolReplacementLog || tc.sealLogBeforeReplace {
+				finalizeErr = e2.FinalizeArtifactsWithSpoolCount(ctx, dir2, expectedSpoolChunks)
+			} else {
+				finalizeErr = e2.FinalizeArtifacts(ctx, dir2)
+			}
 			if tc.wantErr != nil {
 				if !errors.Is(finalizeErr, tc.wantErr) {
 					t.Fatalf("FinalizeArtifacts error = %v, want %v", finalizeErr, tc.wantErr)
 				}
+				if e2.artifacts.finished {
+					t.Fatal("failed FinalizeArtifacts marked artifacts finished")
+				}
 				if e2.artifacts.diff.State == "complete" {
 					t.Fatalf("FinalizeArtifacts sealed diff despite missing evidence: %+v", e2.artifacts.diff)
+				}
+				if tc.spoolReplacementLog || tc.sealLogBeforeReplace {
+					if err := e2.FinalizeArtifactsWithSpoolCount(ctx, dir2, expectedSpoolChunks); !errors.Is(err, tc.wantErr) {
+						t.Fatalf("retried FinalizeArtifactsWithSpoolCount error = %v, want %v", err, tc.wantErr)
+					}
+					if e2.artifacts.finished {
+						t.Fatal("retried failed FinalizeArtifactsWithSpoolCount marked artifacts finished")
+					}
 				}
 				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
 					t.Fatal(err)
@@ -2344,6 +2390,19 @@ func TestReconnectActiveAttemptUsesRecordedDiffHead(t *testing.T) {
 			}
 			if finalizeErr != nil {
 				t.Fatalf("FinalizeArtifacts failed: %v", finalizeErr)
+			}
+			if tc.sealLogBeforeReplace {
+				if !e2.artifacts.finished {
+					t.Fatal("expected idempotent FinalizeArtifactsWithSpoolCount after sealed log to mark artifacts finished")
+				}
+				tracked.resetCounters()
+				if err := e2.FinalizeArtifactsWithSpoolCount(ctx, dir2, expectedSpoolChunks); err != nil {
+					t.Fatalf("idempotent retry FinalizeArtifactsWithSpoolCount failed: %v", err)
+				}
+				parts, finalized := tracked.snapshot()
+				if len(parts) != 0 || len(finalized) != 0 || len(tracked.reserveSnapshot()) != 0 {
+					t.Fatalf("idempotent retry issued unexpected artifact writes: reserves=%v parts=%v finalized=%v", tracked.reserveSnapshot(), parts, finalized)
+				}
 			}
 			if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
 				t.Fatal(err)
@@ -2369,6 +2428,9 @@ func TestReconnectActiveAttemptUsesRecordedDiffHead(t *testing.T) {
 				if logRef == nil {
 					t.Fatalf("expected sealed log receipt, got %+v", refs)
 				}
+				if originalLogID != "" && logRef.ArtifactID != originalLogID {
+					t.Fatalf("sealed log receipt ArtifactID = %q, want %q", logRef.ArtifactID, originalLogID)
+				}
 				if logRef.State != tc.wantLogState {
 					t.Fatalf("sealed log receipt state = %q, want %q", logRef.State, tc.wantLogState)
 				}
@@ -2378,6 +2440,9 @@ func TestReconnectActiveAttemptUsesRecordedDiffHead(t *testing.T) {
 				}
 				if logManifest.State != tc.wantLogState {
 					t.Fatalf("sealed log manifest state = %q, want %q", logManifest.State, tc.wantLogState)
+				}
+				if tc.sealLogBeforeReplace && (logRef.Objects != 1 || logRef.Bytes != 64<<10) {
+					t.Fatalf("sealed log receipt = (%d objects, %d bytes), want (1, %d)", logRef.Objects, logRef.Bytes, 64<<10)
 				}
 			}
 			manifest, err := readArtifactManifest(ctx, h.native, *diffRef)
