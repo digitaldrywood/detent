@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -789,5 +791,174 @@ func TestStartRemoteRunnerAttachesUpdateOwnerAfterShutdownActivation(t *testing.
 	}
 	if restart.Binary() != "/usr/local/bin/detent" {
 		t.Fatalf("restart.Binary() = %q, want %q", restart.Binary(), "/usr/local/bin/detent")
+	}
+}
+
+type offlineFailingReleaseClient struct {
+	listCalls atomic.Int32
+	err       error
+}
+
+func (c *offlineFailingReleaseClient) ListReleases(context.Context) ([]detentupdate.Release, error) {
+	c.listCalls.Add(1)
+	return nil, c.err
+}
+
+func (c *offlineFailingReleaseClient) GetRelease(context.Context, string) (detentupdate.Release, error) {
+	return detentupdate.Release{}, c.err
+}
+
+func (c *offlineFailingReleaseClient) Download(context.Context, string) ([]byte, error) {
+	return nil, c.err
+}
+
+func TestStartRemoteRunnerReclaimsAbandonedStagingOfflineAcrossPasses(t *testing.T) {
+	dir := t.TempDir()
+	workflowPath := filepath.Join(dir, "project.md")
+	workflow := "---\ntracker:\n  kind: hub_native\n---\n\nPrompt.\n"
+	if err := os.WriteFile(workflowPath, []byte(workflow), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	globalPath := filepath.Join(dir, "global.yaml")
+	global := globalconfig.Config{
+		Path:     globalPath,
+		Global:   globalconfig.Settings{MaxConcurrentAgents: 1},
+		Client:   globalconfig.HubClient{URL: "https://hub.example.test"},
+		Projects: []globalconfig.Project{{ID: "project-1", Workdir: dir, Workflow: workflowPath, Weight: 1, Paused: true}},
+	}
+	offlineClient := &offlineFailingReleaseClient{err: errors.New("release source offline")}
+	tickWaiting := make(chan struct{}, 1)
+	tickRelease := make(chan struct{})
+	cfg := BootConfig{
+		Global:        global,
+		RuntimeDBPath: ":memory:",
+		Version:       "1.0.0",
+		Runner:        orchestrator.FakeRunner{},
+		Shutdown:      NewShutdownController(),
+		releaseClient: offlineClient,
+		updateWait: func(ctx context.Context, _ time.Duration) bool {
+			select {
+			case tickWaiting <- struct{}{}:
+			case <-ctx.Done():
+				return false
+			}
+			select {
+			case <-tickRelease:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		},
+	}
+
+	workersDir := filepath.Join(filepath.Dir(runtimeUpdateStatePath(cfg)), "workers")
+	if err := os.MkdirAll(workersDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	resolvedWorkersDir, err := filepath.EvalSymlinks(workersDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installDigest := sha256.Sum256([]byte(filepath.Clean(resolvedWorkersDir)))
+	installID := hex.EncodeToString(installDigest[:8])
+
+	const preservedCount = 40
+	preservedPaths := make([]string, 0, preservedCount)
+	for i := range preservedCount {
+		p := filepath.Join(workersDir, fmt.Sprintf("sibling-%02d.dat", i))
+		if err := os.WriteFile(p, []byte("keep-sibling"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		preservedPaths = append(preservedPaths, p)
+	}
+
+	const abandonedCount = 10
+	abandonedDirs := make([]string, 0, abandonedCount)
+	abandonedLocks := make([]string, 0, abandonedCount)
+	staleLockBody := []byte("pid=999999\nhostname=test\nstarted_at=2026-01-01T00:00:00Z\n")
+	for i := range abandonedCount {
+		genID := fmt.Sprintf("000000000000%04x", i+1)
+		stageDir := filepath.Join(workersDir, fmt.Sprintf(".install-%s-%s-abandoned", installID, genID))
+		if err := os.MkdirAll(stageDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stageDir, "detent"), []byte("abandoned-worker-binary"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(workersDir, fmt.Sprintf(".stage-%s-%s.lock", installID, genID))
+		if err := os.WriteFile(lockPath, staleLockBody, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		abandonedDirs = append(abandonedDirs, stageDir)
+		abandonedLocks = append(abandonedLocks, lockPath)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- startRemoteRunner(ctx, cfg, func(context.Context, globalconfig.Config, string, ...hubSchedulingOptions) (orchestrator.SchedulingSource, error) {
+			return &fakehubscheduling.Source{Connector: fakehub.New(fakehub.Config{})}, nil
+		})
+	}()
+
+	select {
+	case <-tickWaiting:
+	case err := <-done:
+		t.Fatalf("startRemoteRunner exited on offline PrepareWorkers failure: %v", err)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for scheduler loop after offline PrepareWorkers")
+	}
+
+	remainingAfterFirstPass := 0
+	for _, stageDir := range abandonedDirs {
+		if _, err := os.Stat(stageDir); err == nil {
+			remainingAfterFirstPass++
+		}
+	}
+	if remainingAfterFirstPass == 0 {
+		t.Fatal("expected abandoned staging beyond the first bounded pass to remain after startup")
+	}
+
+	reclaimedAll := func() bool {
+		for _, p := range append(append([]string(nil), abandonedDirs...), abandonedLocks...) {
+			if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+				return false
+			}
+		}
+		return true
+	}
+
+	for range 20 {
+		if reclaimedAll() {
+			break
+		}
+		select {
+		case tickRelease <- struct{}{}:
+		case err := <-done:
+			t.Fatalf("startRemoteRunner exited unexpectedly during offline retention: %v", err)
+		}
+		select {
+		case <-tickWaiting:
+		case err := <-done:
+			t.Fatalf("startRemoteRunner exited unexpectedly after offline retention tick: %v", err)
+		}
+	}
+
+	if !reclaimedAll() {
+		t.Fatal("offline startup scheduler did not reclaim all abandoned stages and locks across bounded passes")
+	}
+	if calls := offlineClient.listCalls.Load(); calls < 2 {
+		t.Fatalf("offline release client listCalls = %d, want >= 2", calls)
+	}
+	for _, p := range preservedPaths {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("preserved sibling %s was removed: %v", p, err)
+		}
+	}
+
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("startRemoteRunner() = %v, want context.Canceled", err)
 	}
 }

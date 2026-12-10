@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/service"
+	detentupdate "github.com/digitaldrywood/detent/internal/update"
 	"github.com/digitaldrywood/detent/internal/workspacerunner"
 )
 
@@ -160,6 +162,8 @@ type BootConfig struct {
 
 	remoteHeartbeatTicker  remoterunner.Ticker
 	remoteWorkspaceSupport func() workspacerunner.Support
+	releaseClient          detentupdate.ReleaseClient
+	updateWait             func(context.Context, time.Duration) bool
 }
 
 type IsolatedRuntimeInfo struct {

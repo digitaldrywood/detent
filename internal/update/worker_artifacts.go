@@ -39,6 +39,10 @@ type WorkerArtifacts struct {
 	stageScanBudget        int
 	stageReclaimBudget     int
 	passStaleLockGens      map[string]string
+	verifyStaleLockGens    map[string]string
+	staleLockCursor        string
+	passMaxTrackedGen      string
+	passCandidateOverflow  bool
 	passRemainingStageGens map[string]struct{}
 	passRemainingOverflow  bool
 	beforeArchiveRename    func(string) error

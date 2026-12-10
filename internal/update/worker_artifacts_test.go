@@ -936,7 +936,12 @@ func TestWorkerArtifactsReclaimInterruptedStaging(t *testing.T) {
 				art, launchErr := gen2.PrepareLaunch(t.Context(), nil, nil)
 				gen2Done <- gen2Result{artifact: art, err: launchErr}
 			}()
-			activeStagingPath := <-activeStaged
+			var activeStagingPath string
+			select {
+			case activeStagingPath = <-activeStaged:
+			case res := <-gen2Done:
+				t.Fatalf("active generation PrepareLaunch exited before staging: artifact=%v err=%v", res.artifact, res.err)
+			}
 			gen2LockPath := stagingLockPathForEntry(t, root, activeStagingPath)
 
 			publish("1.0.3")
@@ -1113,6 +1118,11 @@ func TestWorkerArtifactsReclaimStagingBoundedBudgetAndSchedulerWithoutDownload(t
 	var stagedWG sync.WaitGroup
 	var doneWG sync.WaitGroup
 	crashNow := make(chan struct{})
+	releaseCrash := sync.OnceFunc(func() { close(crashNow) })
+	t.Cleanup(func() {
+		releaseCrash()
+		doneWG.Wait()
+	})
 	errCh := make(chan error, abandonedCount)
 	stagedWG.Add(abandonedCount)
 	for range abandonedCount {
@@ -1121,31 +1131,36 @@ func TestWorkerArtifactsReclaimStagingBoundedBudgetAndSchedulerWithoutDownload(t
 		if err != nil {
 			t.Fatal(err)
 		}
+		var stagedOnce sync.Once
+		markStaged := func() { stagedOnce.Do(stagedWG.Done) }
 		gen.beforeInstallRename = func(staging string) error {
 			info, statErr := os.Stat(filepath.Join(staging, projectName))
 			if statErr != nil {
-				stagedWG.Done()
+				markStaged()
+				releaseCrash()
 				return statErr
 			}
 			bytesMu.Lock()
 			wantTotalBytes += info.Size()
 			bytesMu.Unlock()
-			stagedWG.Done()
+			markStaged()
 			<-crashNow
 			return interruptedErr
 		}
 		doneWG.Add(1)
 		go func() {
 			defer doneWG.Done()
+			defer markStaged()
 			defer func() { _ = gen.Close() }()
 			_, err := gen.PrepareLaunch(t.Context(), nil, nil)
 			if !errors.Is(err, interruptedErr) {
+				releaseCrash()
 				errCh <- fmt.Errorf("PrepareLaunch = %v, want %v", err, interruptedErr)
 			}
 		}()
 	}
 	stagedWG.Wait()
-	close(crashNow)
+	releaseCrash()
 	doneWG.Wait()
 	close(errCh)
 	for err := range errCh {
@@ -1435,6 +1450,90 @@ func TestWorkerArtifactsReclaimPreservesLockAcrossLaterSuccessAndConcurrentRetir
 		cancel()
 		if _, err := gen.ReclaimStaging(cancelledCtx); !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancelled ReclaimStaging() error = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("stale lock cleanup makes progress despite over 128 remaining generations", func(t *testing.T) {
+		t.Parallel()
+		gen, _, _ := workerArtifactFixture(t)
+		t.Cleanup(func() { _ = gen.Close() })
+		root := gen.root
+		staleLockBody := []byte("pid=999999\nhostname=test\nstarted_at=2026-01-01T00:00:00Z\n")
+
+		const remainingWithLock = maxTrackedPassRemainingGens + 12
+		var preservedLocks []string
+		for i := range remainingWithLock {
+			genID := fmt.Sprintf("000000000000%04x", i+1)
+			stageDir := filepath.Join(root, stagingInstallNamePrefix(gen.installationID, genID)+"keep")
+			if err := os.MkdirAll(stageDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(stageDir, "unexpected.txt"), []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			lockPath := stagingLockPath(root, gen.installationID, genID)
+			if err := os.WriteFile(lockPath, staleLockBody, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			preservedLocks = append(preservedLocks, lockPath)
+		}
+		for i := range maxTrackedPassRemainingGens + 5 {
+			genID := fmt.Sprintf("100000000000%04x", i+1)
+			stageDir := filepath.Join(root, stagingInstallNamePrefix(gen.installationID, genID)+"nolock")
+			if err := os.MkdirAll(stageDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(stageDir, projectName), []byte("no-lock"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		reclaimableGenID := "ffffffffffffffff"
+		reclaimableDir := filepath.Join(root, stagingInstallNamePrefix(gen.installationID, reclaimableGenID)+"abandoned")
+		if err := os.MkdirAll(reclaimableDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		reclaimablePayload := []byte("abandoned-worker-binary-payload")
+		if err := os.WriteFile(filepath.Join(reclaimableDir, projectName), reclaimablePayload, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		reclaimableLock := stagingLockPath(root, gen.installationID, reclaimableGenID)
+		if err := os.WriteFile(reclaimableLock, staleLockBody, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		gen.stageScanBudget = 64
+		gen.stageReclaimBudget = 16
+		var reclaimedItems int
+		var reclaimedBytes int64
+		var completedScans int
+		for range 200 {
+			report, err := gen.ReclaimStaging(t.Context())
+			if err != nil {
+				t.Fatalf("ReclaimStaging() error = %v", err)
+			}
+			reclaimedItems += report.ReclaimedItems
+			reclaimedBytes += report.ReclaimedBytes
+			if report.Complete {
+				completedScans++
+				if _, err := os.Stat(reclaimableLock); errors.Is(err, os.ErrNotExist) {
+					break
+				}
+			}
+		}
+		if reclaimedItems != 1 || reclaimedBytes != int64(len(reclaimablePayload)) {
+			t.Fatalf("reclaimed = (%d items, %d bytes), want (1, %d)", reclaimedItems, reclaimedBytes, len(reclaimablePayload))
+		}
+		if _, err := os.Stat(reclaimableDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("reclaimable stage still exists: %v", err)
+		}
+		if _, err := os.Stat(reclaimableLock); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("reclaimable stale lock still exists after %d full scans: %v", completedScans, err)
+		}
+		for _, lockPath := range preservedLocks {
+			if _, err := os.Stat(lockPath); err != nil {
+				t.Fatalf("lock for preserved remaining stage %s was removed: %v", lockPath, err)
+			}
 		}
 	})
 }

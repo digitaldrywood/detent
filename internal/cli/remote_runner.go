@@ -146,15 +146,6 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 	if err != nil {
 		return fmt.Errorf("configure runner worker artifacts: %w", err)
 	}
-	if err := update.PrepareWorkers(ctx); err != nil {
-		return fmt.Errorf("prepare runner worker artifacts: %w", err)
-	}
-	projectEvents := hub.New[project.Event](hub.WithBuffer(16))
-	provider := project.Dependencies{
-		Scheduling: scheduling, Logger: logger, GlobalDispatchGate: gate, Events: projectEvents,
-		GitHubToken:      runtimeGlobalGitHubToken(cfg.Runtime.GitHubToken),
-		ConnectorFactory: cfg.ConnectorFactory, Runner: cfg.Runner,
-	}
 	var inactiveCaches inactiveBuildCaches
 	inactiveCaches.workerArtifacts = update.WorkerArtifacts()
 	if runtime.GOOS != "windows" {
@@ -165,6 +156,18 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 			logger.Warn("close inactive Go cache scan", "error", err)
 		}
 	}()
+	if err := update.PrepareWorkers(ctx); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("prepare runner worker artifacts: %w", err)
+		}
+		logger.Warn("prepare runner worker artifacts failed; continuing startup", "error", err)
+	}
+	projectEvents := hub.New[project.Event](hub.WithBuffer(16))
+	provider := project.Dependencies{
+		Scheduling: scheduling, Logger: logger, GlobalDispatchGate: gate, Events: projectEvents,
+		GitHubToken:      runtimeGlobalGitHubToken(cfg.Runtime.GitHubToken),
+		ConnectorFactory: cfg.ConnectorFactory, Runner: cfg.Runner,
+	}
 	factory := withRunnerFactoryWithProjectTokens(ctx, provider, nil, nil, serviceapi.Connection{}, nil,
 		runnerIsolationPolicy(cfg.Global.Client.IdentityFile),
 		func(ctx context.Context, projectConfig globalconfig.Project, workflow workflowconfig.Config) (string, error) {

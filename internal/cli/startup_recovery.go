@@ -60,15 +60,19 @@ func newDefaultStartupRecovery(_ context.Context, cfg BootConfig) (StartupRecove
 }
 
 func newRuntimeUpdater(cfg BootConfig, executable string, version string) (detentupdate.Updater, error) {
+	client := cfg.releaseClient
+	if client == nil {
+		client = detentupdate.NewGitHubClient(detentupdate.GitHubClientConfig{
+			Token: strings.TrimSpace(cfg.Runtime.GitHubToken.Value),
+		})
+	}
 	updateConfig := detentupdate.Config{
 		CurrentVersion: version,
 		CurrentCommit:  cfg.Build.Commit,
 		ExecutablePath: executable,
 		GOOS:           runtime.GOOS,
 		GOARCH:         runtime.GOARCH,
-		Client: detentupdate.NewGitHubClient(detentupdate.GitHubClientConfig{
-			Token: strings.TrimSpace(cfg.Runtime.GitHubToken.Value),
-		}),
+		Client:         client,
 	}
 	return detentupdate.NewService(updateConfig), nil
 }

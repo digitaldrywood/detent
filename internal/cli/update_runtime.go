@@ -87,6 +87,7 @@ func newRuntimeUpdateScheduler(
 		ReserveIdle:      reserveIdle,
 		ReserveDrain:     reserveDrain,
 		Logger:           logger,
+		Wait:             cfg.updateWait,
 		StatePath:        runtimeUpdateStatePath(cfg),
 		RunningBuild:     runnerRunningBuild(ctx, cfg.Build, cfg.Version),
 		ApplyOptions: detentupdate.ApplyOptions{

@@ -265,12 +265,12 @@ func (a *WorkerArtifacts) ReclaimStaging(ctx context.Context) (StagingReclaimRep
 		entries, err := a.stageScan.ReadDir(1)
 		if errors.Is(err, io.EOF) {
 			errs = append(errs, a.cleanupPassStaleLocks())
-			errs = append(errs, a.closeStageScanLocked())
+			errs = append(errs, a.closeStageScanLocked(true))
 			report.Complete = true
 			return report, errors.Join(errs...)
 		}
 		if err != nil {
-			errs = append(errs, err, a.closeStageScanLocked())
+			errs = append(errs, err, a.closeStageScanLocked(false))
 			return report, errors.Join(errs...)
 		}
 		entry := entries[0]
@@ -292,19 +292,18 @@ func (a *WorkerArtifacts) ReclaimStaging(ctx context.Context) (StagingReclaimRep
 			}
 			if inspection.Status == instancelock.StatusHeld {
 				report.SkippedActive++
+				a.disqualifyLockCandidate(genID)
 				continue
 			}
 			if inspection.Status == instancelock.StatusMissing {
 				continue
 			}
-			if len(a.passStaleLockGens) < maxTrackedPassLockCandidates {
-				a.passStaleLockGens[genID] = entryPath
-			}
+			a.trackPassStaleLockCandidate(genID, entryPath)
 			continue
 		}
 
 		if kind == stagingKindArchive {
-			reclaimedBytes, active, foreign, reclaimErr := a.reclaimBoundArchive(entryPath, genID)
+			reclaimedBytes, active, foreign, lockMissing, reclaimErr := a.reclaimBoundArchive(entryPath, genID)
 			if active {
 				report.SkippedActive++
 				a.markPassRemainingGen(genID)
@@ -312,7 +311,11 @@ func (a *WorkerArtifacts) ReclaimStaging(ctx context.Context) (StagingReclaimRep
 			}
 			if foreign {
 				report.SkippedForeign++
-				a.markPassRemainingGen(genID)
+				if lockMissing {
+					a.disqualifyLockCandidate(genID)
+				} else {
+					a.markPassRemainingGen(genID)
+				}
 				continue
 			}
 			if reclaimErr != nil {
@@ -365,10 +368,10 @@ func (a *WorkerArtifacts) acquireExistingStageLock(genID string) (*instancelock.
 	return lock, false, false, nil
 }
 
-func (a *WorkerArtifacts) reclaimBoundArchive(entryPath, genID string) (int64, bool, bool, error) {
+func (a *WorkerArtifacts) reclaimBoundArchive(entryPath, genID string) (int64, bool, bool, bool, error) {
 	lock, active, foreign, err := a.acquireExistingStageLock(genID)
 	if active || foreign || err != nil {
-		return -1, active, foreign, err
+		return -1, active, foreign, foreign, err
 	}
 	defer func() {
 		discardUpdateError(lock.Close())
@@ -376,22 +379,22 @@ func (a *WorkerArtifacts) reclaimBoundArchive(entryPath, genID string) (int64, b
 
 	info, err := os.Lstat(entryPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return -1, false, false, nil
+		return -1, false, false, false, nil
 	}
 	if err != nil {
-		return -1, false, false, err
+		return -1, false, false, false, err
 	}
 	if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return -1, false, true, nil
+		return -1, false, true, false, nil
 	}
 	size := info.Size()
 	if err := os.Remove(entryPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return -1, false, false, nil
+			return -1, false, false, false, nil
 		}
-		return -1, false, false, err
+		return -1, false, false, false, err
 	}
-	return size, false, false, nil
+	return size, false, false, false, nil
 }
 
 func (a *WorkerArtifacts) startInstallStageReclaim(ctx context.Context, entryPath, genID string, report *StagingReclaimReport, scanBudget int) error {
@@ -403,7 +406,7 @@ func (a *WorkerArtifacts) startInstallStageReclaim(ctx context.Context, entryPat
 	}
 	if foreign {
 		report.SkippedForeign++
-		a.markPassRemainingGen(genID)
+		a.disqualifyLockCandidate(genID)
 		return nil
 	}
 	if err != nil {
@@ -454,7 +457,7 @@ func (a *WorkerArtifacts) resumeInstallStageStep(ctx context.Context, report *St
 	if foreign {
 		closeErr := a.closeStageChildScanLocked()
 		report.SkippedForeign++
-		a.markPassRemainingGen(genID)
+		a.disqualifyLockCandidate(genID)
 		return closeErr
 	}
 	if err != nil {
@@ -540,14 +543,60 @@ func (a *WorkerArtifacts) reclaimInstallStageStepLocked(ctx context.Context, rep
 }
 
 func (a *WorkerArtifacts) cleanupPassStaleLocks() error {
-	if a.passRemainingOverflow || len(a.passStaleLockGens) == 0 {
-		return nil
-	}
 	var errs []error
+	if len(a.verifyStaleLockGens) > 0 {
+		errs = append(errs, a.retireStaleLockBatch(a.verifyStaleLockGens))
+		a.verifyStaleLockGens = nil
+	}
+	if !a.passRemainingOverflow {
+		a.staleLockCursor = ""
+		if len(a.passStaleLockGens) > 0 {
+			for genID := range a.passRemainingStageGens {
+				delete(a.passStaleLockGens, genID)
+			}
+			errs = append(errs, a.retireStaleLockBatch(a.passStaleLockGens))
+		}
+		return errors.Join(errs...)
+	}
+	if len(a.passStaleLockGens) == 0 {
+		if a.passCandidateOverflow && a.passMaxTrackedGen > a.staleLockCursor {
+			a.staleLockCursor = a.passMaxTrackedGen
+		} else {
+			a.staleLockCursor = ""
+		}
+		return errors.Join(errs...)
+	}
+	nextVerify := make(map[string]string, len(a.passStaleLockGens))
+	maxGen := a.passMaxTrackedGen
 	for genID, lockPath := range a.passStaleLockGens {
 		if _, remaining := a.passRemainingStageGens[genID]; remaining {
 			continue
 		}
+		nextVerify[genID] = lockPath
+		if genID > maxGen {
+			maxGen = genID
+		}
+	}
+	if len(nextVerify) == 0 {
+		if a.passCandidateOverflow && maxGen > a.staleLockCursor {
+			a.staleLockCursor = maxGen
+		} else {
+			a.staleLockCursor = ""
+		}
+		return errors.Join(errs...)
+	}
+	a.verifyStaleLockGens = nextVerify
+	if a.passCandidateOverflow && maxGen > a.staleLockCursor {
+		a.staleLockCursor = maxGen
+	} else {
+		a.staleLockCursor = ""
+	}
+	return errors.Join(errs...)
+}
+
+func (a *WorkerArtifacts) retireStaleLockBatch(candidates map[string]string) error {
+	var errs []error
+	for _, lockPath := range candidates {
 		info, err := os.Lstat(lockPath)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -573,7 +622,49 @@ func (a *WorkerArtifacts) cleanupPassStaleLocks() error {
 	return errors.Join(errs...)
 }
 
+func (a *WorkerArtifacts) trackPassStaleLockCandidate(genID, lockPath string) {
+	if _, verifying := a.verifyStaleLockGens[genID]; verifying {
+		return
+	}
+	if _, remaining := a.passRemainingStageGens[genID]; remaining {
+		return
+	}
+	if a.staleLockCursor != "" && genID <= a.staleLockCursor {
+		return
+	}
+	if len(a.passStaleLockGens) < maxTrackedPassLockCandidates {
+		a.passStaleLockGens[genID] = lockPath
+		if genID > a.passMaxTrackedGen {
+			a.passMaxTrackedGen = genID
+		}
+		return
+	}
+	a.passCandidateOverflow = true
+	maxGen := ""
+	for candidate := range a.passStaleLockGens {
+		if candidate > maxGen {
+			maxGen = candidate
+		}
+	}
+	if maxGen != "" && genID < maxGen {
+		delete(a.passStaleLockGens, maxGen)
+		a.passStaleLockGens[genID] = lockPath
+		a.passMaxTrackedGen = ""
+		for candidate := range a.passStaleLockGens {
+			if candidate > a.passMaxTrackedGen {
+				a.passMaxTrackedGen = candidate
+			}
+		}
+	}
+}
+
+func (a *WorkerArtifacts) disqualifyLockCandidate(genID string) {
+	delete(a.passStaleLockGens, genID)
+	delete(a.verifyStaleLockGens, genID)
+}
+
 func (a *WorkerArtifacts) markPassRemainingGen(genID string) {
+	a.disqualifyLockCandidate(genID)
 	if a.passRemainingOverflow {
 		return
 	}
@@ -588,6 +679,8 @@ func (a *WorkerArtifacts) resetStagePassTracking() {
 	a.passStaleLockGens = make(map[string]string)
 	a.passRemainingStageGens = make(map[string]struct{})
 	a.passRemainingOverflow = false
+	a.passMaxTrackedGen = ""
+	a.passCandidateOverflow = false
 }
 
 func (a *WorkerArtifacts) closeStageChildScanLocked() error {
@@ -602,10 +695,16 @@ func (a *WorkerArtifacts) closeStageChildScanLocked() error {
 	return err
 }
 
-func (a *WorkerArtifacts) closeStageScanLocked() error {
+func (a *WorkerArtifacts) closeStageScanLocked(preserveVerify bool) error {
 	a.passStaleLockGens = nil
 	a.passRemainingStageGens = nil
 	a.passRemainingOverflow = false
+	a.passMaxTrackedGen = ""
+	a.passCandidateOverflow = false
+	if !preserveVerify {
+		a.verifyStaleLockGens = nil
+		a.staleLockCursor = ""
+	}
 	childErr := a.closeStageChildScanLocked()
 	if a.stageScan == nil {
 		return childErr
@@ -621,5 +720,5 @@ func (a *WorkerArtifacts) Close() error {
 	}
 	a.reclaimMu.Lock()
 	defer a.reclaimMu.Unlock()
-	return a.closeStageScanLocked()
+	return a.closeStageScanLocked(false)
 }
