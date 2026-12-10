@@ -890,6 +890,7 @@ func runAgentBackendTurnWithToolsUsingLimitPreservingScratch(
 
 		var boundedUpdateHandler AgentUpdateHandler
 		var updateMu sync.Mutex
+		var activeProcess procgroup.Identity
 		var memoryGovernor sync.Once
 		var memoryGovernorWG sync.WaitGroup
 		if onUpdate != nil || request.MaxRSSBytes > 0 {
@@ -908,7 +909,8 @@ func runAgentBackendTurnWithToolsUsingLimitPreservingScratch(
 				if update.Type != AgentUpdateProcessStarted || request.MaxRSSBytes == 0 || update.WorkerProcess.PID <= 0 {
 					return nil
 				}
-				if err := observeAgentRSS(turnCtx, request, update.WorkerProcess, onUpdate); err != nil {
+				activeProcess = update.WorkerProcess
+				if err := observeAgentRSS(turnCtx, request, activeProcess, onUpdate); err != nil {
 					cancelTurn(err)
 					return err
 				}
@@ -928,7 +930,7 @@ func runAgentBackendTurnWithToolsUsingLimitPreservingScratch(
 								return
 							case <-ticker.C:
 								updateMu.Lock()
-								err := observeAgentRSS(turnCtx, request, update.WorkerProcess, onUpdate)
+								err := observeAgentRSS(turnCtx, request, activeProcess, onUpdate)
 								updateMu.Unlock()
 								if err != nil {
 									cancelTurn(err)
