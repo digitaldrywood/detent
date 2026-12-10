@@ -10,6 +10,7 @@ type HostedPageData struct {
 	OAuthClient          string
 	OAuthRequest         string
 	OAuthRedirect        string
+	OAuthRunner          bool
 	FreeSlotUsed         bool
 	CreationKey          string
 	Provisioning         HostedProvisioning

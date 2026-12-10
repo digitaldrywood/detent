@@ -46,6 +46,8 @@ type connectResult struct {
 	Providers        []string           `json:"providers,omitempty"`
 	SelectedProvider string             `json:"selected_provider,omitempty"`
 	Registration     runnerRegistration `json:"registration"`
+	RunnerScope      string             `json:"runner_scope,omitempty"`
+	RunnerProjectIDs []string           `json:"runner_project_ids,omitempty"`
 	ProjectID        string             `json:"project_id,omitempty"`
 	ProjectName      string             `json:"project_name,omitempty"`
 	Repository       string             `json:"repository,omitempty"`
@@ -254,11 +256,41 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 	}
 	orgURL := strings.TrimRight(firstNonBlankString(tokenResp.OrganizationURL, baseURL+"/organizations/"+tokenResp.OrganizationID), "/")
 
+	approved, err := approvedConnectRunnerScope(tokenResp)
+	if err != nil {
+		return err
+	}
+	var backups []connectBackup
+	restore := func(cause error) error {
+		if len(backups) == 0 {
+			return cause
+		}
+		if paths, err := deps.resolvePaths(opts.configPath, opts.workspaceRoot); err == nil {
+			if file, err := runnerauth.Load(paths.identity); err == nil && file.Credential != "" {
+				probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				state, _, _ := probeExistingRunnerIdentity(probeCtx, client, orgURL, tokenResp.OrganizationID, file)
+				cancel()
+				if state == existingRunnerActive {
+					fmt.Fprintf(errOut, "  Kept the newly registered runner identity at %s\n", paths.identity)
+					return cause
+				}
+			}
+		}
+		for _, backup := range backups {
+			if err := os.Rename(backup.backup, backup.original); err != nil {
+				return errors.Join(cause, fmt.Errorf("restore %s from %s: %w", backup.original, backup.backup, err))
+			}
+			fmt.Fprintf(errOut, "  Restored %s\n", backup.original)
+		}
+		return fmt.Errorf("%w; this computer's previous registration was kept, so the project access you approved is not in effect. If the workspace is at its runner limit, remove this computer's existing runner in Detent Cloud and run detent connect again", cause)
+	}
 	action, existingReg, existingWarnings, err := prepareConnectExistingRunner(
 		ctx,
 		client,
 		deps,
 		opts,
+		approved,
+		&backups,
 		orgURL,
 		tokenResp.OrganizationID,
 		tokenResp.OrganizationName,
@@ -275,9 +307,9 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 	if action == existingRunnerKeep {
 		registration = existingReg
 	} else {
-		enrollmentToken, err := createConnectEnrollment(ctx, client, orgURL, tokenResp.OrganizationID, tokenResp.AccessToken)
+		enrollmentToken, err := createConnectEnrollment(ctx, client, orgURL, tokenResp.OrganizationID, tokenResp.AccessToken, approved)
 		if err != nil {
-			return fmt.Errorf("create runner enrollment: %w", err)
+			return restore(fmt.Errorf("create runner enrollment: %w", err))
 		}
 
 		installService := opts.service && deps.startService != nil
@@ -299,12 +331,12 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 
 		if deps.register != nil {
 			if err := deps.register(cmd, regInput); err != nil {
-				return err
+				return restore(err)
 			}
 		} else {
 			registration, err = executeConnectRegistration(cmd, deps, regInput)
 			if err != nil {
-				return err
+				return restore(err)
 			}
 		}
 	}
@@ -318,6 +350,12 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 		SelectedProvider: selectedProvider,
 		Registration:     registration,
 		Warnings:         warnings,
+	}
+	if action != existingRunnerKeep {
+		result.RunnerScope, result.RunnerProjectIDs = approved.scope, approved.projects
+	}
+	if len(backups) > 0 {
+		result.Warnings = append(result.Warnings, "This computer was re-registered as a new runner. If its background service was already running, restart that service so it uses the new registration.")
 	}
 
 	if detectedRepo != "" && !opts.noProject {
@@ -338,6 +376,9 @@ func runConnect(cmd *cobra.Command, deps connectDeps, opts connectOptions) error
 				result.ProjectName = wantProject
 				result.Repository = detectedRepo
 				result.ProjectURL = fmt.Sprintf("%s/work/p/%s", orgURL, url.PathEscape(projectID))
+				if approved.scope == "projects" && !slices.Contains(approved.projects, projectID) {
+					result.Warnings = append(result.Warnings, fmt.Sprintf("This runner serves only the projects you approved, which do not include %s. Run detent connect again and select it to let this runner work on it.", wantProject))
+				}
 			}
 		}
 	}
@@ -492,14 +533,16 @@ func connectOAuthLogin(
 		"state":                 {state},
 		"code_challenge":        {challenge},
 		"code_challenge_method": {"S256"},
+		"runner_scope":          {"choose"},
 		"resource":              {resource},
 		"scope":                 {oauth.ScopeCLI},
 	}
 	authURL := baseURL + "/oauth/authorize?" + authParams.Encode()
 
 	type callbackResult struct {
-		code string
-		err  error
+		code        string
+		runnerScope string
+		err         error
 	}
 	results := make(chan callbackResult, 1)
 
@@ -537,7 +580,7 @@ func connectOAuthLogin(
 			slog.Warn("write oauth callback response", "error", err)
 		}
 		select {
-		case results <- callbackResult{code: code}:
+		case results <- callbackResult{code: code, runnerScope: q.Get("runner_scope")}:
 		default:
 		}
 	})
@@ -588,7 +631,14 @@ func connectOAuthLogin(
 		return oauth.TokenResponse{}, cb.err
 	}
 
-	return exchangeConnectOAuthCode(ctx, client, baseURL, registered.ID, redirectURI, cb.code, verifier, resource)
+	token, err := exchangeConnectOAuthCode(ctx, client, baseURL, registered.ID, redirectURI, cb.code, verifier, resource)
+	if err != nil {
+		return oauth.TokenResponse{}, err
+	}
+	if cb.runnerScope != "" && token.RunnerScope != cb.runnerScope {
+		return oauth.TokenResponse{}, errors.New("the project choice you approved was not returned by Detent Cloud, so nothing was enrolled; run detent connect again")
+	}
+	return token, nil
 }
 
 func registerConnectOAuthClient(ctx context.Context, client *http.Client, baseURL, runnerName, redirectURI string) (oauth.Client, error) {
@@ -679,11 +729,54 @@ const (
 	existingRunnerExpiredOrRevoked
 )
 
+type connectBackup struct {
+	original string
+	backup   string
+}
+
+type connectRunnerScope struct {
+	scope    string
+	projects []string
+	explicit bool
+}
+
+func approvedConnectRunnerScope(response oauth.TokenResponse) (connectRunnerScope, error) {
+	switch {
+	case response.RunnerScope == "projects" && len(response.RunnerProjectIDs) > 0:
+		return connectRunnerScope{scope: "projects", projects: slices.Clone(response.RunnerProjectIDs), explicit: true}, nil
+	case response.RunnerScope == "" || response.RunnerScope == "organization":
+		if len(response.RunnerProjectIDs) == 0 {
+			return connectRunnerScope{scope: "organization", projects: []string{}, explicit: response.RunnerScope == "organization"}, nil
+		}
+	}
+	return connectRunnerScope{}, errors.New("sign-in returned an unusable project choice, so nothing was enrolled; update detent and run detent connect again")
+}
+
+func (s connectRunnerScope) differsFrom(identity runnerauth.Identity) bool {
+	if !s.explicit {
+		return false
+	}
+	if s.scope == "organization" {
+		return identity.Scope == "projects"
+	}
+	if identity.Scope != "projects" || len(identity.ProjectIDs) != len(s.projects) {
+		return true
+	}
+	for _, project := range identity.ProjectIDs {
+		if !slices.Contains(s.projects, string(project)) {
+			return true
+		}
+	}
+	return false
+}
+
 func prepareConnectExistingRunner(
 	ctx context.Context,
 	client *http.Client,
 	deps connectDeps,
 	opts connectOptions,
+	approved connectRunnerScope,
+	backups *[]connectBackup,
 	orgURL, orgID, orgName, runnerName string,
 	in io.Reader,
 	errOut io.Writer,
@@ -730,14 +823,26 @@ func prepareConnectExistingRunner(
 		}
 		if idBackup != "" {
 			fmt.Fprintf(errOut, "  Backed up previous runner identity to %s\n", idBackup)
+			if backups != nil {
+				*backups = append(*backups, connectBackup{original: paths.identity, backup: idBackup})
+			}
 		}
 		if backupConfig && configExists {
 			cfgBackup, err := backupConnectFile(paths.config)
 			if err != nil {
-				return existingRunnerProceed, runnerRegistration{}, nil, fmt.Errorf("back up previous runner config: %w", err)
+				err = fmt.Errorf("back up previous runner config: %w", err)
+				if idBackup != "" {
+					if restoreErr := os.Rename(idBackup, paths.identity); restoreErr != nil {
+						err = errors.Join(err, fmt.Errorf("restore %s from %s: %w", paths.identity, idBackup, restoreErr))
+					}
+				}
+				return existingRunnerProceed, runnerRegistration{}, nil, err
 			}
 			if cfgBackup != "" {
 				fmt.Fprintf(errOut, "  Backed up previous runner config to %s\n", cfgBackup)
+				if backups != nil {
+					*backups = append(*backups, connectBackup{original: paths.config, backup: cfgBackup})
+				}
 			}
 		}
 		return existingRunnerProceed, runnerRegistration{}, nil, nil
@@ -775,7 +880,7 @@ func prepareConnectExistingRunner(
 		return existingRunnerProceed, runnerRegistration{}, nil, fmt.Errorf("this computer is already registered to %s (%s); re-run with detent connect --force to replace it, or pass --config with another path", existingTarget, file.Identity.RunnerID)
 	}
 
-	state := probeExistingRunnerIdentity(ctx, client, orgURL, orgID, file)
+	state, current, verified := probeExistingRunnerIdentity(ctx, client, orgURL, orgID, file)
 	switch state {
 	case existingRunnerExpiredOrRevoked:
 		if opts.force || opts.yes {
@@ -793,6 +898,14 @@ func prepareConnectExistingRunner(
 	case existingRunnerActive:
 		if opts.force {
 			return backupAndProceed(configMismatch)
+		}
+		if approved.differsFrom(current) || approved.scope == "projects" && !verified {
+			fmt.Fprintln(errOut, "  The project access you approved differs from this computer's current registration; re-registering it.")
+			return backupAndProceed(configMismatch)
+		}
+		if !configExists {
+			fmt.Fprintln(errOut, "  This computer's runner configuration is missing; re-registering it.")
+			return backupAndProceed(false)
 		}
 		if isInteractive && !opts.yes {
 			prompt := fmt.Sprintf("This computer is already connected to %s (%s). Re-register as a fresh runner? [y/N] ", firstNonBlankString(orgName, orgID), file.Identity.RunnerID)
@@ -814,7 +927,7 @@ func prepareConnectExistingRunner(
 		}, []string{fmt.Sprintf("Already connected as %s; pass --force to re-register as a fresh runner.", file.Identity.RunnerID)}, nil
 
 	default:
-		if opts.force {
+		if opts.force || approved.differsFrom(file.Identity) || approved.scope == "projects" {
 			return backupAndProceed(configMismatch)
 		}
 		return existingRunnerProceed, runnerRegistration{}, nil, nil
@@ -845,28 +958,30 @@ func handleConnectConfigMismatchOnly(
 	return existingRunnerProceed, runnerRegistration{}, nil, fmt.Errorf("%s points to a different runner configuration; re-run with detent connect --force to replace it, or pass --config with another path", paths.config)
 }
 
-func probeExistingRunnerIdentity(ctx context.Context, client *http.Client, orgURL, orgID string, file runnerauth.File) existingRunnerProbeState {
+func probeExistingRunnerIdentity(ctx context.Context, client *http.Client, orgURL, orgID string, file runnerauth.File) (existingRunnerProbeState, runnerauth.Identity, bool) {
 	endpoint := fmt.Sprintf("%s/api/v2/organizations/%s/runners/%s", strings.TrimRight(orgURL, "/"), url.PathEscape(orgID), url.PathEscape(file.Identity.RunnerID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return existingRunnerUnknown
+		return existingRunnerUnknown, file.Identity, false
 	}
 	req.Header.Set("Authorization", "Bearer "+file.Credential)
 	resp, err := client.Do(req)
 	if err != nil {
-		return existingRunnerUnknown
+		return existingRunnerUnknown, file.Identity, false
 	}
-	if _, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); drainErr != nil {
-		slog.Warn("drain runner identity probe response", "error", drainErr)
-	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	_ = resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusOK:
-		return existingRunnerActive
+		var current runnerauth.Identity
+		if readErr != nil || json.Unmarshal(body, &current) != nil || current.Scope == "" {
+			return existingRunnerActive, file.Identity, false
+		}
+		return existingRunnerActive, current, true
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return existingRunnerExpiredOrRevoked
+		return existingRunnerExpiredOrRevoked, file.Identity, false
 	default:
-		return existingRunnerUnknown
+		return existingRunnerUnknown, file.Identity, false
 	}
 }
 
@@ -886,10 +1001,10 @@ func backupConnectFile(path string) (string, error) {
 	return candidate, nil
 }
 
-func createConnectEnrollment(ctx context.Context, client *http.Client, orgURL, orgID, accessToken string) (string, error) {
+func createConnectEnrollment(ctx context.Context, client *http.Client, orgURL, orgID, accessToken string, approved connectRunnerScope) (string, error) {
 	payload, err := json.Marshal(map[string]any{
-		"scope":       "organization",
-		"project_ids": []string{},
+		"scope":       approved.scope,
+		"project_ids": approved.projects,
 		"operations":  []string{"read", "collaborate", "claim", "heartbeat", "events"},
 		"ttl_seconds": 900,
 	})
@@ -1137,6 +1252,12 @@ func writeConnectResult(cmd *cobra.Command, result connectResult) error {
 	return output.Write(func(w io.Writer) error {
 		lines := []string{
 			fmt.Sprintf("Connected runner %s to %s.", result.Registration.RunnerID, firstNonBlankString(result.OrganizationName, result.OrganizationID)),
+		}
+		switch result.RunnerScope {
+		case "organization":
+			lines = append(lines, "This runner serves all current and future projects.")
+		case "projects":
+			lines = append(lines, fmt.Sprintf("This runner serves only the %d approved project(s).", len(result.RunnerProjectIDs)))
 		}
 		if result.Registration.ServiceRun {
 			lines = append(lines, "Started background service "+result.Registration.Service+".")

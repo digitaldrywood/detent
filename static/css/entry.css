@@ -97,4 +97,6 @@
 .detent-entry .entry-workspaces label { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 8px; overflow-wrap: anywhere; cursor: pointer; }
 .detent-entry .entry-workspaces input { flex-shrink: 0; accent-color: var(--primary); }
 .detent-entry .entry-workspaces input:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+.detent-entry nav.entry-workspaces { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
+.detent-entry .entry-workspaces .entry-project { min-height: 36px; margin-left: 28px; }
 .detent-entry .entry-button:disabled { opacity: 0.5; cursor: default; }

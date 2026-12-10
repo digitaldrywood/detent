@@ -60,6 +60,13 @@ func (s *Service) exchangeOAuthToken(ctx context.Context, client string, form ur
 	if _, err := s.keyClaims(ctx, key, organization, "POST", "/internal/v1/keys/catalog", nil); err != nil {
 		return oauth.TokenResponse{}, oauthCredentialError(err)
 	}
+	var runnerScope string
+	var runnerProjects []string
+	if form.Get("resource") == s.config.PublicURL+"/cli" {
+		if err := s.auth.store.reader.QueryRowContext(ctx, `SELECT runner_scope,runner_project_ids FROM platform.oauth_grants WHERE organization_id=$1 AND id=$2`, organization.ID, grant).Scan(&runnerScope, &runnerProjects); err != nil {
+			return oauth.TokenResponse{}, err
+		}
+	}
 	access, err := s.config.GenerateToken()
 	if err != nil {
 		return oauth.TokenResponse{}, err
@@ -91,6 +98,8 @@ func (s *Service) exchangeOAuthToken(ctx context.Context, client string, form ur
 		OrganizationID:   organization.ID,
 		OrganizationName: organization.Name,
 		OrganizationURL:  s.config.PublicURL + "/organizations/" + organization.ID,
+		RunnerScope:      runnerScope,
+		RunnerProjectIDs: runnerProjects,
 	}, nil
 }
 

@@ -550,18 +550,21 @@ describe("the Enroll dialog", () => {
     expect(draft).toContain("ask me before updating");
     expect(draft).toContain("1.2.3 or newer");
     expect(draft).toContain("`detent connect --url https://hub.example.test`");
+    expect(draft).toContain("\"All current and future projects\"");
     expect(draft).not.toContain("hub runner register");
     expect(draft).not.toContain("creating the enrollment token");
     expect(enrollmentRequests).not.toHaveBeenCalled();
   });
 
-  it("keeps a project-only Luna request off the organization-wide connect command", () => {
+  it("has a project-only Luna request choose that project on the connect approval page", () => {
     const draft = runnerAssistPrompt({ projectOnly: true, hubUrl: "https://hub.example.test", minimumVersion: "1.2.3" });
     expect(draft).toContain("this project only");
     expect(draft).toContain("command -v detent");
-    expect(draft).toContain("create an enrollment limited to this project");
-    expect(draft).toContain("already a runner in this organization");
-    expect(draft).not.toContain("Run `detent connect");
+    expect(draft).toContain("`detent connect --url https://hub.example.test`");
+    expect(draft).toContain("\"Only the projects I select\" and tick this project");
+    expect(draft).toContain("I must not approve");
+    expect(draft).toContain("serves only this project");
+    expect(draft).not.toContain("All current and future projects");
     expect(draft).not.toContain("Sprite pool");
   });
 
