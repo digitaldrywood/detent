@@ -610,7 +610,12 @@ func (s *Service) checkRunnerWaitForChanges(
 			if err != nil {
 				return err
 			}
-			seenScheduleChange := make(map[string]bool)
+			futureScheduleChanges := make(map[string]int)
+			for _, d := range deltas {
+				if slices.Contains(d.ChangedFields, "availability_schedule") {
+					futureScheduleChanges[d.RunnerID]++
+				}
+			}
 			for _, d := range deltas {
 				idx, ok := indexByID[d.RunnerID]
 				if !ok {
@@ -624,12 +629,7 @@ func (s *Service) checkRunnerWaitForChanges(
 				}
 				isScheduleDelta := slices.Contains(d.ChangedFields, "availability_schedule")
 				if isScheduleDelta {
-					if seenScheduleChange[d.RunnerID] {
-						resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
-						changes = []operatortool.RunnerChange{}
-						break
-					}
-					seenScheduleChange[d.RunnerID] = true
+					futureScheduleChanges[d.RunnerID]--
 				}
 				diff := diffWaitState(workingStates[idx], d.State)
 				if hasUnrecordedTimeTransition(diff, d.ChangedFields) ||
@@ -639,15 +639,30 @@ func (s *Service) checkRunnerWaitForChanges(
 					changes = []operatortool.RunnerChange{}
 					break
 				}
-				nextWin := deltaNextAvailability(rec, hasRec, d)
-				if len(diff) == 0 {
-					if isScheduleDelta {
-						workingStates[idx].NextWindowAt = nextWindowUnix(nextWin)
+				nextWindowAt := workingStates[idx].NextWindowAt
+				if isScheduleDelta {
+					if futureScheduleChanges[d.RunnerID] > 0 || len(deltas) == limit {
+						resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
+						changes = []operatortool.RunnerChange{}
+						break
 					}
+					nextWindowAt = nextWindowUnix(deltaNextAvailability(rec, hasRec, d))
+				} else if workingStates[idx].RoutingState != d.State.RoutingState {
+					if futureScheduleChanges[d.RunnerID] > 0 || (len(deltas) == limit && hasRec && len(rec.Availability.Windows) > 0) {
+						resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
+						changes = []operatortool.RunnerChange{}
+						break
+					}
+					nextWindowAt = nextWindowUnix(deltaNextAvailability(rec, hasRec, d))
+				}
+				if len(diff) == 0 {
+					workingStates[idx].NextWindowAt = nextWindowAt
 					since = d.Sequence
 					continue
 				}
-				workingStates[idx] = toWaitState(d.State, nextWin)
+				nextState := toWaitState(d.State, time.Time{})
+				nextState.NextWindowAt = nextWindowAt
+				workingStates[idx] = nextState
 				changes = append(changes, operatortool.RunnerChange{
 					RunnerID:               d.RunnerID,
 					Sequence:               d.Sequence,

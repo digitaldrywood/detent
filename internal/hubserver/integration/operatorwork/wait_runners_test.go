@@ -1102,6 +1102,7 @@ func TestWaitForRunnerChangesAvailabilityWindowReplay(t *testing.T) {
 	r1 := seedWaitRunner(t, h, "avail_1", 2, "0.210.0")
 	r2 := seedWaitRunner(t, h, "avail_2", 2, "0.210.0")
 	r3 := seedWaitRunner(t, h, "avail_3", 2, "0.210.0")
+	r4 := seedWaitRunner(t, h, "avail_4", 2, "0.210.0")
 	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
 		id, err := w.RunnerIdentity(t.Context(), r1.runnerID)
 		if err != nil {
@@ -1133,7 +1134,18 @@ func TestWaitForRunnerChangesAvailabilityWindowReplay(t *testing.T) {
 			Timezone: "UTC",
 			Windows:  []string{"Mon-Fri 09:00-09:15"},
 		}
-		return w.UpdateRunnerRouting(t.Context(), id3.Revision, id3)
+		if err := w.UpdateRunnerRouting(t.Context(), id3.Revision, id3); err != nil {
+			return err
+		}
+		id4, err := w.RunnerIdentity(t.Context(), r4.runnerID)
+		if err != nil {
+			return err
+		}
+		id4.Availability = runnerstore.Availability{
+			Timezone: "UTC",
+			Windows:  []string{"Mon-Fri 09:00-09:15"},
+		}
+		return w.UpdateRunnerRouting(t.Context(), id4.Revision, id4)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1162,6 +1174,17 @@ func TestWaitForRunnerChangesAvailabilityWindowReplay(t *testing.T) {
 	if r2c0.Cursor == "" || len(r2c0.Changes) != 0 || r2c0.ResyncRequired {
 		t.Fatalf("r2 bootstrap = %+v, want cursor and no changes", r2c0)
 	}
+	r4BootstrapReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r4.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r4c0 := decodeRunnerWaitMCPResult(t, r4BootstrapReply)
+	if r4c0.Cursor == "" || len(r4c0.Changes) != 0 || r4c0.ResyncRequired {
+		t.Fatalf("r4 bootstrap = %+v, want cursor and no changes", r4c0)
+	}
 
 	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
 		id2, err := w.RunnerIdentity(t.Context(), r2.runnerID)
@@ -1180,7 +1203,7 @@ func TestWaitForRunnerChangesAvailabilityWindowReplay(t *testing.T) {
 	sendIdleHeartbeat := func() {
 		t.Helper()
 		if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
-			for _, runnerID := range []string{r1.runnerID, r2.runnerID, r3.runnerID} {
+			for _, runnerID := range []string{r1.runnerID, r2.runnerID, r3.runnerID, r4.runnerID} {
 				id, err := w.RunnerIdentity(t.Context(), runnerID)
 				if err != nil {
 					return err
@@ -1208,6 +1231,11 @@ func TestWaitForRunnerChangesAvailabilityWindowReplay(t *testing.T) {
 	}
 
 	advanceOnline(5 * time.Minute) // 08:55 UTC (still outside_hours)
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.ReplaceRunnerUpdateObservation(t.Context(), r4.runnerID, makeVerifiedUpdateObservation("0.211.0", clk.Now()))
+	}); err != nil {
+		t.Fatal(err)
+	}
 	beforeWindowReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
 		RunnerIDs:      []string{r1.runnerID},
 		Cursor:         c0.Cursor,
@@ -1282,6 +1310,44 @@ func TestWaitForRunnerChangesAvailabilityWindowReplay(t *testing.T) {
 	}
 
 	advanceOnline(15 * time.Minute) // 09:20 UTC (after 09:15 window close, cursor c0 still within 1h TTL)
+
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		id4, err := w.RunnerIdentity(t.Context(), r4.runnerID)
+		if err != nil {
+			return err
+		}
+		id4.Availability = runnerstore.Availability{
+			Timezone: "UTC",
+			Windows:  []string{"Mon-Fri 10:00-10:15"},
+		}
+		return w.UpdateRunnerRouting(t.Context(), id4.Revision, id4)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r4ReleaseThenScheduleReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r4.runnerID},
+		Cursor:         r4c0.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r4ReleaseThenSchedule := decodeRunnerWaitMCPResult(t, r4ReleaseThenScheduleReply)
+	if !r4ReleaseThenSchedule.ResyncRequired || r4ReleaseThenSchedule.ResyncReason != "history_gap" || r4ReleaseThenSchedule.Cursor == "" || len(r4ReleaseThenSchedule.Changes) != 0 {
+		t.Fatalf("r4 release before window + schedule edit after window = %+v, want resync_required=true reason=history_gap", r4ReleaseThenSchedule)
+	}
+	r4AfterResyncReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r4.runnerID},
+		Cursor:         r4ReleaseThenSchedule.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r4AfterResync := decodeRunnerWaitMCPResult(t, r4AfterResyncReply)
+	if r4AfterResync.ResyncRequired || len(r4AfterResync.Changes) != 0 {
+		t.Fatalf("r4 after resync = %+v, want idle with no changes or resync", r4AfterResync)
+	}
 
 	r2EditedSpanReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
 		RunnerIDs:      []string{r2.runnerID},
