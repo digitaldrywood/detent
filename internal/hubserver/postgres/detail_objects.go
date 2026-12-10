@@ -114,6 +114,35 @@ func (d *DetailStore) StoreDetail(ctx context.Context, organization string, data
 	return ref, nil
 }
 
+func (d *DetailStore) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, data []byte) error {
+	if ref.Validate(organization) != nil {
+		return attachment.ErrInvalid
+	}
+	prepared, compressed, err := attachment.PrepareArchive(organization, ref.SchemaVersion, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	if prepared.SHA256 != ref.SHA256 || prepared.CompressedSize != ref.CompressedSize || prepared.UncompressedSize != ref.UncompressedSize || prepared.Codec != ref.Codec || prepared.Kind != ref.Kind || prepared.Retention != ref.Retention {
+		return attachment.ErrInvalid
+	}
+	return d.repository.leafTransaction(ctx, tracker.OrganizationID(organization), false, func(s *session) error {
+		return s.putDetailObject(ctx, ref, compressed, d.now().UTC())
+	})
+}
+
+func (d *DetailStore) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	if ref.Validate(organization) != nil {
+		return attachment.ErrInvalid
+	}
+	if err := attachment.CheckDeleteGuard(ctx); err != nil {
+		return err
+	}
+	return d.repository.leafTransaction(ctx, tracker.OrganizationID(organization), false, func(s *session) error {
+		_, err := s.db.Exec(ctx, `DELETE FROM hub_detail_objects WHERE organization_id=$1 AND object_key=$2 AND NOT EXISTS (SELECT 1 FROM (VALUES ($2::text)) AS c(key) WHERE `+attachmentReferenced+`)`, s.organization, ref.Key)
+		return mapError(ctx, err)
+	})
+}
+
 func (d *DetailStore) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
 	if ref.Validate(organization) != nil {
 		return nil, attachment.ErrInvalid

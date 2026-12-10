@@ -65,6 +65,13 @@ func (p *hostedRunEventDetailProxy) PublishContentReference(ctx context.Context,
 	return err
 }
 
+func (p *hostedRunEventDetailProxy) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	if store := p.current(); store != nil {
+		return store.DeleteContent(ctx, organization, ref)
+	}
+	return attachment.ErrInvalid
+}
+
 func (p *hostedRunEventDetailProxy) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
 	if store := p.current(); store != nil {
 		raw, err := store.ReadDetail(ctx, organization, ref)
@@ -457,51 +464,30 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 				losingKeys = append(losingKeys, key)
 			}
 			if len(losingKeys) == 0 {
-				t.Fatalf("expected new unreferenced S3 keys from rejected request: captured=%v", capturedPuts)
+				t.Fatalf("expected new S3 keys uploaded before rejection: captured=%v", capturedPuts)
 			}
 
-			if err := f.service.sweepOrganizationAttachments(t.Context(), organization); err != nil {
-				t.Fatal(err)
-			}
-			afterEarlySweep := s3BlobKeys()
+			afterKeys := s3BlobKeys()
 			for _, key := range losingKeys {
-				if !slices.Contains(afterEarlySweep, key) {
-					t.Fatalf("sweep deleted fresh in-flight S3 object %s before OrphanTTL", key)
+				if slices.Contains(afterKeys, key) {
+					t.Fatalf("rejected run event left unreferenced S3 object %s without waiting for OrphanTTL", key)
 				}
 			}
-
-			store.Mu.Lock()
-			for k, obj := range store.Objects {
-				obj.Created = time.Now().Add(-2 * attachment.OrphanTTL)
-				store.Objects[k] = obj
+			if tc.expectWinning && !slices.Contains(afterKeys, winningUsageKey) {
+				t.Fatalf("rejected run event deleted committed winning usage object %s", winningUsageKey)
 			}
-			store.Mu.Unlock()
-
-			if err := f.service.sweepOrganizationAttachments(t.Context(), organization); err != nil {
-				t.Fatal(err)
-			}
-
-			afterSweep := s3BlobKeys()
-			for _, key := range losingKeys {
-				if slices.Contains(afterSweep, key) {
-					t.Fatalf("hosted S3 sweep failed to reclaim rejected object %s", key)
-				}
-			}
-			if tc.expectWinning && !slices.Contains(afterSweep, winningUsageKey) {
-				t.Fatalf("hosted S3 sweep deleted committed winning usage object %s", winningUsageKey)
-			}
-			if len(afterSweep) > 0 {
+			if len(afterKeys) > 0 {
 				var referenced []bool
 				if err := repo.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
 					var err error
-					referenced, err = r.ReferencedAttachmentObjects(t.Context(), afterSweep)
+					referenced, err = r.ReferencedAttachmentObjects(t.Context(), afterKeys)
 					return err
 				}); err != nil {
 					t.Fatal(err)
 				}
 				for i, ok := range referenced {
 					if !ok {
-						t.Fatalf("unreferenced S3 object %s survived hosted reclamation", afterSweep[i])
+						t.Fatalf("unreferenced S3 object %s survived rejected run event", afterKeys[i])
 					}
 				}
 			}

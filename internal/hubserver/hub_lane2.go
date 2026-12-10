@@ -473,8 +473,12 @@ func normalizeRunnerDependencyDisposition(data *tracker.NativeRunData, project p
 	executionapi.NormalizeRunnerDependencyDisposition(data, project)
 }
 
-func (s *Service) prepareRunnerDependencies(ctx context.Context, scope hubscope.NativeScope, source corestore.WorkItem, event tracker.NativeRunEvent) (*preparedRunnerDependencies, bool, error) {
-	state, changed, err := s.runnerDependencyDeps().PrepareRunnerDependencies(ctx, scope, source, event)
+func (s *Service) prepareRunnerDependencies(ctx context.Context, scope hubscope.NativeScope, details attachment.DetailStore, source corestore.WorkItem, event tracker.NativeRunEvent) (*preparedRunnerDependencies, bool, error) {
+	deps := s.runnerDependencyDeps()
+	if details != nil {
+		deps.Details = func() attachment.DetailStore { return details }
+	}
+	state, changed, err := deps.PrepareRunnerDependencies(ctx, scope, source, event)
 	if state == nil {
 		return nil, changed, err
 	}

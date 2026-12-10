@@ -70,6 +70,25 @@ func (d tenantDetailStore) PublishContentReference(ctx context.Context, organiza
 	return attachment.StoreArchive(ctx, storage, organization, ref, compressed)
 }
 
+func (d tenantDetailStore) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	if organization != d.allocation.ID || ref.Validate(organization) != nil {
+		return attachment.ErrInvalid
+	}
+	if err := attachment.CheckDeleteGuard(ctx); err != nil {
+		return err
+	}
+	unlock := d.service.attachmentLocks.lock(organization, true)
+	defer unlock()
+	storage, err := d.current(ctx)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return storage.Delete(ctx, ref.Key)
+}
+
 func (d tenantDetailStore) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
 	if organization != d.allocation.ID {
 		return nil, attachment.ErrInvalid

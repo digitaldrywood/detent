@@ -21,6 +21,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
@@ -368,10 +369,33 @@ type usageRaceDetails struct {
 
 func (d *usageRaceDetails) StoreDetail(ctx context.Context, organization string, raw []byte) (attachment.ArchiveReference, error) {
 	ref, err := d.DetailStore.StoreDetail(ctx, organization, raw)
+	d.observeUpload(ref.Key, raw, err)
+	return ref, err
+}
+
+func (d *usageRaceDetails) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, raw []byte) error {
+	publisher, ok := d.DetailStore.(attachment.ArchiveContentReferencePublisher)
+	if !ok {
+		return attachment.ErrInvalid
+	}
+	err := publisher.PublishContentReference(ctx, organization, ref, raw)
+	d.observeUpload(ref.Key, raw, err)
+	return err
+}
+
+func (d *usageRaceDetails) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	deleter, ok := d.DetailStore.(attachment.ArchiveContentDeleter)
+	if !ok {
+		return attachment.ErrInvalid
+	}
+	return deleter.DeleteContent(ctx, organization, ref)
+}
+
+func (d *usageRaceDetails) observeUpload(key string, raw []byte, err error) {
 	d.mu.Lock()
 	race := d.armed && err == nil && bytes.Contains(raw, []byte(`"source_id"`))
 	if d.armed && err == nil {
-		d.keys = append(d.keys, ref.Key)
+		d.keys = append(d.keys, key)
 	}
 	if race {
 		d.armed = false
@@ -380,7 +404,6 @@ func (d *usageRaceDetails) StoreDetail(ctx context.Context, organization string,
 	if race {
 		d.raceOnce(raw)
 	}
-	return ref, err
 }
 
 func TestNativeUsageConflictDuringPublicationLeavesOnlyReclaimableObjects(t *testing.T) {
@@ -460,6 +483,24 @@ func TestNativeUsageConflictDuringPublicationLeavesOnlyReclaimableObjects(t *tes
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil || len(winningKeys) == 0 {
 		t.Fatalf("winning usage revision keys=%v err=%v", winningKeys, err)
+	}
+	for _, key := range losingKeys {
+		var present bool
+		if err := admin.QueryRowContext(t.Context(), "SELECT EXISTS(SELECT 1 FROM hub_detail_objects WHERE organization_id=$1 AND object_key=$2)", f.project.OrganizationID, key).Scan(&present); err != nil {
+			t.Fatal(err)
+		}
+		if present {
+			t.Fatalf("rejected losing object %s still present in hub_detail_objects without waiting for OrphanTTL", key)
+		}
+	}
+	for _, key := range winningKeys {
+		var present bool
+		if err := admin.QueryRowContext(t.Context(), "SELECT EXISTS(SELECT 1 FROM hub_detail_objects WHERE organization_id=$1 AND object_key=$2)", f.project.OrganizationID, key).Scan(&present); err != nil {
+			t.Fatal(err)
+		}
+		if !present {
+			t.Fatalf("winning object %s missing after losing publication cleanup", key)
+		}
 	}
 	clock.Advance(attachment.OrphanTTL + time.Second)
 	if _, err := objects.Reclaim(t.Context(), f.project.OrganizationID, clock.Now().Add(-attachment.OrphanTTL)); err != nil {
@@ -680,6 +721,109 @@ func TestNativeEventPendingPublicationRecovery(t *testing.T) {
 			}
 			if got := readPublishedAttempt(t, f); got.Sequence != 2 || got.Outcome != "succeeded" {
 				t.Fatal("archive mutation changed run detail")
+			}
+		})
+	}
+}
+
+type protectorTestRepo struct {
+	tenantstore.Repository
+	referenced map[string]bool
+	readErr    error
+}
+
+type protectorTestReader struct {
+	tenantstore.Reader
+	referenced map[string]bool
+}
+
+func (r protectorTestReader) ConversationContent(context.Context, string) (conversationstore.ContentObject, error) {
+	return conversationstore.ContentObject{}, corestore.ErrNotFound
+}
+
+func (r protectorTestReader) ReferencedAttachmentObjects(_ context.Context, keys []string) ([]bool, error) {
+	out := make([]bool, len(keys))
+	for i, key := range keys {
+		out[i] = r.referenced[key]
+	}
+	return out, nil
+}
+
+func (r *protectorTestRepo) ReadTenant(_ context.Context, _ tracker.OrganizationID, _ corestore.Workload, fn func(tenantstore.Reader) error) error {
+	if r.readErr != nil {
+		return r.readErr
+	}
+	return fn(protectorTestReader{referenced: r.referenced})
+}
+
+type protectorTestDeleter struct {
+	*memoryRunDetails
+	deleted []string
+}
+
+func (d *protectorTestDeleter) DeleteContent(_ context.Context, _ string, ref attachment.ArchiveReference) error {
+	d.deleted = append(d.deleted, ref.Key)
+	return nil
+}
+
+func TestRunEventArchiveProtectorInFlightAndUncertainClassification(t *testing.T) {
+	t.Parallel()
+	const org = tracker.OrganizationID("org_example")
+	payload := []byte(`{"example":"run-event"}`)
+	cases := []struct {
+		name       string
+		concurrent bool
+		referenced bool
+		readErr    error
+		wantDelete bool
+	}{
+		{name: "definite unreferenced releases immediately", wantDelete: true},
+		{name: "concurrent in-flight upload classified as uncertain", concurrent: true, wantDelete: false},
+		{name: "lookup failure classified as uncertain", readErr: errors.New("db unavailable"), wantDelete: false},
+		{name: "committed reference preserved on uncertain error", referenced: true, wantDelete: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			flight := &runEventContentFlight{}
+			store := &protectorTestDeleter{memoryRunDetails: &memoryRunDetails{}}
+			expected, _, err := attachment.PrepareArchive(string(org), 1, bytes.NewReader(payload))
+			if err != nil {
+				t.Fatal(err)
+			}
+			repo := &protectorTestRepo{
+				referenced: map[string]bool{expected.Key: tc.referenced},
+			}
+			first := newRunEventArchiveProtector(store, store, repo, org, time.Now, nil)
+			first.inFlight = flight
+			if _, err := first.StoreDetail(t.Context(), string(org), payload); err != nil {
+				t.Fatal(err)
+			}
+			var second *runEventArchiveProtector
+			if tc.concurrent {
+				second = newRunEventArchiveProtector(store, store, repo, org, time.Now, nil)
+				second.inFlight = flight
+				if _, err := second.StoreDetail(t.Context(), string(org), payload); err != nil {
+					t.Fatal(err)
+				}
+			}
+			repo.readErr = tc.readErr
+			first.Release(t.Context())
+			if tc.wantDelete && len(store.deleted) != 1 {
+				t.Fatalf("deleted=%v want [%s]", store.deleted, expected.Key)
+			}
+			if !tc.wantDelete && len(store.deleted) != 0 {
+				t.Fatalf("unexpected delete for %s: %v", tc.name, store.deleted)
+			}
+			if second != nil {
+				second.MarkCommitted()
+				second.Release(t.Context())
+			}
+			flight.mu.Lock()
+			leaked := len(flight.entries)
+			flight.mu.Unlock()
+			if leaked != 0 {
+				t.Fatalf("in-flight tracker leaked %d entries", leaked)
 			}
 		})
 	}

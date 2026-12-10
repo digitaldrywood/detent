@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
@@ -184,6 +185,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 	}
 	store := attachment.DetailStore(hubrecords.RunEventDetailStore{DetailStore: rawStore})
 	protector := newRunEventArchiveProtector(store, rawStore, s.config.TenantRepository, scope.Organization, s.config.Clock, s.config.Logger)
+	protector.inFlight = &s.runEventInFlight
 	defer protector.Release(ctx)
 	store = protector
 	requestHash, err := hubapi.CommandHash(request)
@@ -530,7 +532,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		}
 	}
 	if usageFactsFound && !termination {
-		usageCosts, err = s.prepareRunnerCostRecords(ctx, scope, request, usageFacts, s.config.Clock().UTC(), usageHistorical...)
+		usageCosts, err = s.prepareRunnerCostRecords(ctx, scope, store, request, usageFacts, s.config.Clock().UTC(), usageHistorical...)
 		if err != nil {
 			return nil, err
 		}
@@ -594,7 +596,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		}
 		var dependencies *preparedRunnerDependencies
 		if !termination && (i != len(events)-1 || !usageCorrection) {
-			prepared, present, err := s.prepareRunnerDependencies(ctx, scope, workItem, event)
+			prepared, present, err := s.prepareRunnerDependencies(ctx, scope, store, workItem, event)
 			if err != nil {
 				return nil, err
 			}
@@ -827,11 +829,11 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				completionItem := workItem
 				if dependencies != nil {
 					completionItem = dependencies.final
-					publication, err = s.prepareEvidenceCommentRecord(ctx, scope, completionItem, dependencies.version, event.Data.CompletionBody, offset)
+					publication, err = s.prepareEvidenceCommentRecord(ctx, scope, store, completionItem, dependencies.version, event.Data.CompletionBody, offset)
 				} else if completionSnapshot {
-					publication, err = s.prepareEvidenceCommentRecord(ctx, scope, workItem, completionVersion, event.Data.CompletionBody, offset)
+					publication, err = s.prepareEvidenceCommentRecord(ctx, scope, store, workItem, completionVersion, event.Data.CompletionBody, offset)
 				} else {
-					publication, err = s.prepareEvidenceComment(ctx, scope, tracker.NativeWorkItemID(item), event.Data.CompletionBody, offset)
+					publication, err = s.prepareEvidenceCommentWithDetails(ctx, scope, store, tracker.NativeWorkItemID(item), event.Data.CompletionBody, offset)
 				}
 				if err != nil {
 					return nil, err
@@ -925,6 +927,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		}
 	}
 	protector.active = false
+	var unpublished map[string]struct{}
 	err = writeCommand(ctx, scope, command, func(ctx context.Context, w tenantstore.Writer) error {
 		if err := s.AuthorizeAccessScope(ctx, w, scope, true); err != nil {
 			return err
@@ -991,7 +994,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		if err != nil {
 			return err
 		}
-		unpublished := map[string]struct{}{}
+		unpublished = map[string]struct{}{}
 		var appended int64
 		for _, event := range prepared {
 			authority := event.authority
@@ -1027,7 +1030,11 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				}
 			}
 			if ref := event.artifactList; ref.Key != "" {
-				if _, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: scope.Organization, ID: "archive_" + ref.SHA256, Reference: ref, CreatedAt: s.config.Clock().UTC()}); err != nil {
+				archiveID := "archive_" + ref.SHA256
+				if ref.ExecutionScoped(string(scope.Organization)) {
+					archiveID = contentArchiveID(string(scope.Organization), ref)
+				}
+				if _, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: scope.Organization, ID: archiveID, Reference: ref, CreatedAt: s.config.Clock().UTC()}); err != nil {
 					return err
 				}
 			}
@@ -1078,7 +1085,11 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				return err
 			}
 			ref := eventstore.Reference(event.history.PayloadObjectKey, event.history.PayloadSHA256, event.history.PayloadBytes, event.history.PayloadContentBytes)
-			if _, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: scope.Organization, ID: "archive_" + ref.SHA256, Reference: ref, CreatedAt: s.config.Clock().UTC()}); err != nil {
+			archiveID := "archive_" + ref.SHA256
+			if ref.ExecutionScoped(string(scope.Organization)) {
+				archiveID = contentArchiveID(string(scope.Organization), ref)
+			}
+			if _, err := w.RegisterArchiveObject(ctx, artifactstore.ArchiveObject{OrganizationID: scope.Organization, ID: archiveID, Reference: ref, CreatedAt: s.config.Clock().UTC()}); err != nil {
 				return err
 			}
 			writtenHistory, err := w.AppendEvent(ctx, event.history)
@@ -1174,7 +1185,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 		}
 		return content.Receipt(ctx, replay)
 	}
-	protector.MarkCommitted()
+	protector.MarkCommitted(unpublished)
 	s.signalNativeDispatch(scope)
 	return response, nil
 }
@@ -1416,16 +1427,118 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 	})
 }
 
+type runEventContentFlightKey struct {
+	org tracker.OrganizationID
+	key string
+}
+
+type runEventContentFlightEntry struct {
+	active   int
+	deleting bool
+	done     chan struct{}
+}
+
+type runEventContentFlight struct {
+	mu      sync.Mutex
+	entries map[runEventContentFlightKey]*runEventContentFlightEntry
+}
+
+func (f *runEventContentFlight) acquire(ctx context.Context, org tracker.OrganizationID, key string) error {
+	if f == nil || key == "" {
+		return nil
+	}
+	k := runEventContentFlightKey{org: org, key: key}
+	for {
+		f.mu.Lock()
+		if f.entries == nil {
+			f.entries = make(map[runEventContentFlightKey]*runEventContentFlightEntry)
+		}
+		entry := f.entries[k]
+		if entry != nil && entry.deleting {
+			wait := entry.done
+			f.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if entry == nil {
+			entry = &runEventContentFlightEntry{}
+			f.entries[k] = entry
+		}
+		entry.active++
+		f.mu.Unlock()
+		return nil
+	}
+}
+
+func (f *runEventContentFlight) release(org tracker.OrganizationID, key string) {
+	if f == nil || key == "" {
+		return
+	}
+	k := runEventContentFlightKey{org: org, key: key}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry := f.entries[k]
+	if entry == nil {
+		return
+	}
+	entry.active--
+	if entry.active <= 0 && !entry.deleting {
+		delete(f.entries, k)
+	}
+}
+
+func (f *runEventContentFlight) beginDelete(org tracker.OrganizationID, key string) bool {
+	if f == nil || key == "" {
+		return true
+	}
+	k := runEventContentFlightKey{org: org, key: key}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry := f.entries[k]
+	if entry == nil {
+		return false
+	}
+	entry.active--
+	if entry.active > 0 || entry.deleting {
+		return false
+	}
+	entry.deleting = true
+	entry.done = make(chan struct{})
+	return true
+}
+
+func (f *runEventContentFlight) endDelete(org tracker.OrganizationID, key string) {
+	if f == nil || key == "" {
+		return
+	}
+	k := runEventContentFlightKey{org: org, key: key}
+	f.mu.Lock()
+	entry := f.entries[k]
+	delete(f.entries, k)
+	f.mu.Unlock()
+	if entry != nil && entry.done != nil {
+		close(entry.done)
+	}
+}
+
 type runEventArchiveProtector struct {
 	attachment.DetailStore
 	publisher attachment.ArchiveContentReferencePublisher
+	deleter   attachment.ArchiveContentDeleter
+	inFlight  *runEventContentFlight
 	repo      tenantstore.Repository
 	org       tracker.OrganizationID
 	now       func() time.Time
 	logger    *slog.Logger
 	stageID   string
 	checked   map[string]struct{}
+	held      map[string]struct{}
 	staged    []artifactstore.ArchiveOwner
+	uploaded  []attachment.ArchiveReference
 	active    bool
 	committed bool
 }
@@ -1442,19 +1555,34 @@ func resolveDetailReferencePublisher(store attachment.DetailStore) attachment.Ar
 	return nil
 }
 
+func resolveDetailContentDeleter(store attachment.DetailStore) attachment.ArchiveContentDeleter {
+	if owner, ok := store.(attachment.ArchiveContentDeleter); ok {
+		return owner
+	}
+	if limited, ok := store.(interface {
+		ContentDeleter() attachment.ArchiveContentDeleter
+	}); ok {
+		return limited.ContentDeleter()
+	}
+	return nil
+}
+
 func newRunEventArchiveProtector(base attachment.DetailStore, raw attachment.DetailStore, repo tenantstore.Repository, org tracker.OrganizationID, now func() time.Time, logger *slog.Logger) *runEventArchiveProtector {
 	if now == nil {
 		now = time.Now
 	}
 	publisher := resolveDetailReferencePublisher(raw)
+	deleter := resolveDetailContentDeleter(raw)
 	return &runEventArchiveProtector{
 		DetailStore: base,
 		publisher:   publisher,
+		deleter:     deleter,
 		repo:        repo,
 		org:         org,
 		now:         now,
 		logger:      logger,
 		checked:     map[string]struct{}{},
+		held:        map[string]struct{}{},
 		active:      true,
 	}
 }
@@ -1463,28 +1591,53 @@ func (p *runEventArchiveProtector) ReferencePublisher() attachment.ArchiveConten
 	return p.publisher
 }
 
+func (p *runEventArchiveProtector) ContentDeleter() attachment.ArchiveContentDeleter {
+	return p.deleter
+}
+
+func (p *runEventArchiveProtector) trackUpload(ctx context.Context, ref attachment.ArchiveReference) error {
+	if ref.Key == "" {
+		return nil
+	}
+	if _, already := p.held[ref.Key]; !already {
+		if err := p.inFlight.acquire(ctx, p.org, ref.Key); err != nil {
+			return err
+		}
+		p.held[ref.Key] = struct{}{}
+		p.uploaded = append(p.uploaded, ref)
+	}
+	return nil
+}
+
+func (p *runEventArchiveProtector) publishScoped(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
+	expected, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(data))
+	if err != nil {
+		return attachment.ArchiveReference{}, err
+	}
+	scoped, err := attachment.ScopedArchiveReference(organization, expected, hubapi.NewID("blob"))
+	if err != nil {
+		return attachment.ArchiveReference{}, err
+	}
+	if err := p.trackUpload(ctx, scoped); err != nil {
+		return attachment.ArchiveReference{}, err
+	}
+	writeErr := p.publisher.PublishContentReference(ctx, organization, scoped, data)
+	if writeErr == nil {
+		return scoped, nil
+	}
+	published, readErr := p.ReadDetail(ctx, organization, scoped)
+	if readErr != nil {
+		return attachment.ArchiveReference{}, hubcontent.ImmutableContentStorageError(fmt.Errorf("reconcile run content upload: %w", errors.Join(writeErr, readErr)))
+	}
+	if !bytes.Equal(published, data) {
+		return attachment.ArchiveReference{}, artifact.ErrIntegrity
+	}
+	return scoped, nil
+}
+
 func (p *runEventArchiveProtector) StoreAttemptDetail(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
 	if p.publisher != nil {
-		expected, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(data))
-		if err != nil {
-			return attachment.ArchiveReference{}, err
-		}
-		scoped, err := attachment.ScopedArchiveReference(organization, expected, hubapi.NewID("blob"))
-		if err != nil {
-			return attachment.ArchiveReference{}, err
-		}
-		writeErr := p.publisher.PublishContentReference(ctx, organization, scoped, data)
-		if writeErr == nil {
-			return scoped, nil
-		}
-		published, readErr := p.ReadDetail(ctx, organization, scoped)
-		if readErr != nil {
-			return attachment.ArchiveReference{}, hubcontent.ImmutableContentStorageError(fmt.Errorf("reconcile run content upload: %w", errors.Join(writeErr, readErr)))
-		}
-		if !bytes.Equal(published, data) {
-			return attachment.ArchiveReference{}, artifact.ErrIntegrity
-		}
-		return scoped, nil
+		return p.publishScoped(ctx, organization, data)
 	}
 	return p.StoreDetail(ctx, organization, data)
 }
@@ -1493,6 +1646,12 @@ func (p *runEventArchiveProtector) StoreDetail(ctx context.Context, organization
 	if p.active {
 		if err := p.protect(ctx, organization, data); err != nil {
 			return attachment.ArchiveReference{}, err
+		}
+	}
+	expected, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(data))
+	if err == nil {
+		if trackErr := p.trackUpload(ctx, expected); trackErr != nil {
+			return attachment.ArchiveReference{}, trackErr
 		}
 	}
 	return p.DetailStore.StoreDetail(ctx, organization, data)
@@ -1603,27 +1762,121 @@ func (p *runEventArchiveProtector) ReleaseCommitted(ctx context.Context, w tenan
 	return nil
 }
 
-func (p *runEventArchiveProtector) MarkCommitted() {
+func (p *runEventArchiveProtector) MarkCommitted(unpublished ...map[string]struct{}) {
 	p.committed = true
 	p.staged = nil
+	var skipped map[string]struct{}
+	if len(unpublished) > 0 {
+		skipped = unpublished[0]
+	}
+	if len(skipped) == 0 {
+		for _, ref := range p.uploaded {
+			delete(p.held, ref.Key)
+			p.inFlight.release(p.org, ref.Key)
+		}
+		p.uploaded = nil
+		return
+	}
+	remaining := p.uploaded[:0]
+	for _, ref := range p.uploaded {
+		if _, isSkipped := skipped[ref.Key]; isSkipped {
+			remaining = append(remaining, ref)
+			continue
+		}
+		delete(p.held, ref.Key)
+		p.inFlight.release(p.org, ref.Key)
+	}
+	p.uploaded = remaining
+}
+
+func (p *runEventArchiveProtector) releaseAllHeld(candidates []attachment.ArchiveReference) {
+	for _, ref := range candidates {
+		if _, ok := p.held[ref.Key]; ok {
+			delete(p.held, ref.Key)
+			p.inFlight.release(p.org, ref.Key)
+		}
+	}
 }
 
 func (p *runEventArchiveProtector) Release(ctx context.Context) {
-	if p == nil || p.committed || len(p.staged) == 0 || p.repo == nil {
+	if p == nil {
 		return
 	}
-	stages := p.staged
-	p.staged = nil
+	var stages []artifactstore.ArchiveOwner
+	if !p.committed {
+		stages = p.staged
+		p.staged = nil
+	}
+	unreferenced := p.uploaded
+	p.uploaded = nil
+	if p.repo == nil {
+		p.releaseAllHeld(unreferenced)
+		return
+	}
+	if len(stages) == 0 && len(unreferenced) == 0 {
+		return
+	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hubapi.DefaultCleanupBudget)
 	defer cancel()
-	if err := p.repo.WriteTenant(cleanupCtx, p.org, corestore.Serving, func(w tenantstore.Writer) error {
-		for _, stage := range stages {
-			if err := w.ReleaseConversationPublicationOwner(cleanupCtx, stage); err != nil {
-				return err
+	if len(stages) > 0 {
+		if err := p.repo.WriteTenant(cleanupCtx, p.org, corestore.Serving, func(w tenantstore.Writer) error {
+			for _, stage := range stages {
+				if err := w.ReleaseConversationPublicationOwner(cleanupCtx, stage); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil && p.logger != nil {
+			p.logger.WarnContext(cleanupCtx, "release run event publication stage", "organization_id", p.org, "count", len(stages), "error", err)
+		}
+	}
+	p.releaseUnreferenced(cleanupCtx, unreferenced)
+}
+
+func (p *runEventArchiveProtector) releaseUnreferenced(ctx context.Context, candidates []attachment.ArchiveReference) {
+	if len(candidates) == 0 {
+		return
+	}
+	if p.deleter == nil {
+		p.releaseAllHeld(candidates)
+		return
+	}
+	for start := 0; start < len(candidates); start += attachment.ReferenceBatchSize {
+		batch := candidates[start:min(start+attachment.ReferenceBatchSize, len(candidates))]
+		keys := make([]string, len(batch))
+		for i, ref := range batch {
+			keys[i] = ref.Key
+		}
+		var referenced []bool
+		if err := p.repo.ReadTenant(ctx, p.org, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			referenced, err = r.ReferencedAttachmentObjects(ctx, keys)
+			return err
+		}); err != nil {
+			if p.logger != nil {
+				p.logger.WarnContext(ctx, "reconcile rejected run event content", "organization_id", p.org, "count", len(keys), "error", err)
+			}
+			p.releaseAllHeld(candidates[start:])
+			return
+		}
+		if len(referenced) != len(batch) {
+			p.releaseAllHeld(candidates[start:])
+			return
+		}
+		for i, ref := range batch {
+			delete(p.held, ref.Key)
+			if referenced[i] {
+				p.inFlight.release(p.org, ref.Key)
+				continue
+			}
+			if !p.inFlight.beginDelete(p.org, ref.Key) {
+				continue
+			}
+			err := p.deleter.DeleteContent(ctx, string(p.org), ref)
+			p.inFlight.endDelete(p.org, ref.Key)
+			if err != nil && p.logger != nil {
+				p.logger.WarnContext(ctx, "delete unreferenced run event content", "organization_id", p.org, "key", ref.Key, "error", err)
 			}
 		}
-		return nil
-	}); err != nil && p.logger != nil {
-		p.logger.WarnContext(cleanupCtx, "release run event publication stage", "organization_id", p.org, "count", len(stages), "error", err)
 	}
 }

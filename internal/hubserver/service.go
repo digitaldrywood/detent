@@ -93,6 +93,7 @@ type Service struct {
 	pullRequests               *pullRequestCache
 	notifications              *notificationBroker
 	conversations              *conversationService
+	runEventInFlight           runEventContentFlight
 	closeOnce                  sync.Once
 	closeErr                   error
 	clientBuild                appClientBuild
