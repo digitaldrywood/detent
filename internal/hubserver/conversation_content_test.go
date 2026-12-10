@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/entryauthority"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -24,7 +25,9 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type conversationContentFixture struct {
@@ -655,28 +658,64 @@ func TestConversationQuotaRejectionChargesUploadedObjects(t *testing.T) {
 func TestConversationRejectedCreateDoesNotPublish(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name      string
-		key       string
-		subject   string
-		noFeature bool
-		conflict  bool
-		status    int
+		name               string
+		key                string
+		subject            string
+		noFeature          bool
+		conflict           bool
+		crossProjectReplay bool
+		restrictedAudience bool
+		status             int
 	}{
 		{name: "missing feature", key: "create-feature", noFeature: true, status: http.StatusTooManyRequests},
 		{name: "missing key", status: http.StatusUnprocessableEntity},
 		{name: "long key", key: strings.Repeat("k", 129), status: http.StatusUnprocessableEntity},
 		{name: "missing subject", key: "create-subject", subject: "wi_missing", status: http.StatusNotFound},
 		{name: "idempotency conflict", key: "create-conflict", conflict: true, status: http.StatusConflict},
+		{name: "cross-project key replay", key: "create-cross-project", crossProjectReplay: true, status: http.StatusConflict},
+		{name: "restricted read audience replay", key: "create-restricted-audience", restrictedAudience: true, status: http.StatusNotFound},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			objects := &conversationContentFixture{}
 			f := newConversationAPIFixture(t, &ConversationConfig{Enabled: true, ArchiveContents: objects})
+			requestBody := map[string]any{
+				"key": test.key, "subject_work_item_id": test.subject,
+				"first_message": map[string]string{"key": "first-message", "text": "rejected opening message"},
+			}
+			targetBase := f.base
 			if test.conflict {
 				initial := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations", f.token, map[string]any{
 					"key":   test.key,
 					"title": "Original conversation",
 				})
 				requireNativeStatus(t, initial, http.StatusCreated)
+			}
+			if test.crossProjectReplay {
+				initial := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations", f.token, requestBody)
+				requireNativeStatus(t, initial, http.StatusCreated)
+				otherProject := tracker.ProjectID(hubapi.NewID("prj"))
+				if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+					if _, err := w.CreateProjectRecord(t.Context(), projectstore.Record{Core: corestore.Project{OrganizationID: f.project.OrganizationID, ID: otherProject, Name: "Other project", Profile: "native", RequireDependencies: true}, States: nativeFixtureStates()}); err != nil {
+						return err
+					}
+					return w.CreateAccessTokenGrant(t.Context(), accessstore.TokenGrant{OrganizationID: f.project.OrganizationID, TokenID: f.ownerID, ProjectID: otherProject})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				targetBase = "/api/v2/organizations/" + string(f.project.OrganizationID) + "/projects/" + string(otherProject)
+			}
+			if test.restrictedAudience {
+				initial := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations", f.token, requestBody)
+				requireNativeStatus(t, initial, http.StatusCreated)
+				var created conversationCreateResponse
+				if err := json.Unmarshal(initial.Body.Bytes(), &created); err != nil {
+					t.Fatal(err)
+				}
+				if result, err := nativeAttemptTestDatabase(t, f.nativeFixture).ExecContext(t.Context(), `UPDATE conversations SET read_audience='different-audience' WHERE organization_id=$1 AND id=$2`, f.project.OrganizationID, created.Conversation.ID); err != nil {
+					t.Fatal(err)
+				} else if count, err := result.RowsAffected(); err != nil || count != 1 {
+					t.Fatalf("read_audience update rows=%d, error=%v", count, err)
+				}
 			}
 			if test.noFeature {
 				featureless := billingstore.PlanReference{ID: "example-featureless", Version: 1}
@@ -725,10 +764,7 @@ func TestConversationRejectedCreateDoesNotPublish(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := objects.publications
-			response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/conversations", f.token, map[string]any{
-				"key": test.key, "subject_work_item_id": test.subject,
-				"first_message": map[string]string{"key": "first-message", "text": "rejected opening message"},
-			})
+			response := performHubAPIRequest(t, f.service, http.MethodPost, targetBase+"/conversations", f.token, requestBody)
 			requireNativeStatus(t, response, test.status)
 			if objects.publications != before {
 				t.Fatalf("rejected conversation published %d objects; want 0", objects.publications-before)

@@ -2,7 +2,6 @@ package conversations
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -453,32 +452,15 @@ func (s *Server) CommandCreateConversation(ctx context.Context, scope hubauth.In
 	var existingReceipt *conversation.Receipt
 	existingFound := false
 	err = s.config().TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
-		existing, err := reader.ConversationByCreationKey(ctx, scope.Credential.ID, request.Key)
-		if err == nil {
-			if existing.CreationHash != hash {
-				return &hubapi.Error{Code: "idempotency_conflict", Message: "Idempotency key has different content", Status: 409, Public: true}
-			}
-			stored := ConversationRecordFromStore(existing)
-			if err := AuthorizeConversationLinkedItemPG(ctx, reader, scope, stored); err != nil {
-				return err
-			}
-			if request.FirstMessage != nil {
-				commandRecord, found, err := reader.Command(ctx, existing.ID, command.Key)
-				if err != nil {
-					return err
-				}
-				if !found {
-					return errors.New("conversation creation receipt is missing")
-				}
-				copy := commandRecord.Receipt
-				existingReceipt = &copy
-			}
+		stored, receipt, found, err := lookupConversationCreationReplayPG(ctx, reader, scope, request, command.Key, hash)
+		if err != nil {
+			return err
+		}
+		if found {
 			existingRecord = stored
+			existingReceipt = receipt
 			existingFound = true
 			return nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, corestore.ErrNotFound) {
-			return err
 		}
 		if request.SubjectWorkItemID != "" {
 			item, err := reader.WorkItem(ctx, scope.Project, tracker.NativeWorkItemID(request.SubjectWorkItemID))
