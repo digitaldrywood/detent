@@ -3,13 +3,21 @@ package runner
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/digitaldrywood/detent/internal/budget"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
+	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
 type nativeStageFailureExecution struct {
@@ -127,5 +135,238 @@ func TestNativeCompletionRetainsPostPublicationFailure(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+type approvedInputTestBackend struct {
+	calls       int
+	firstPrompt string
+}
+
+func (b *approvedInputTestBackend) RunTurn(_ context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
+	b.calls++
+	if b.firstPrompt == "" {
+		b.firstPrompt = req.Prompt
+	}
+	if onUpdate != nil {
+		if err := onUpdate(AgentUpdate{
+			Type: AgentUpdateTokenUsage,
+			Tokens: AgentTokenUsage{
+				InputTokens:       321,
+				CachedInputTokens: 300,
+				OutputTokens:      45,
+				TotalTokens:       366,
+			},
+		}); err != nil {
+			return AgentTurnResult{}, err
+		}
+	}
+	return AgentTurnResult{
+		ThreadID:  "thread-approved",
+		TurnID:    "turn-approved",
+		SessionID: "session-approved",
+	}, nil
+}
+
+func runApprovedInputGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := gitexec.Run(t.Context(), dir, args...)
+	if err != nil {
+		t.Fatalf("git %v failed: %v", args, err)
+	}
+	return out
+}
+
+func writeApprovedInputFile(t *testing.T, root, rel, content string) {
+	t.Helper()
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	originDir := filepath.Join(t.TempDir(), "origin.git")
+	seedDir := filepath.Join(t.TempDir(), "seed")
+	runApprovedInputGit(t, originDir, "init", "--bare", "-b", "main")
+	runApprovedInputGit(t, seedDir, "init", "-b", "main")
+	runApprovedInputGit(t, seedDir, "config", "user.email", "test@example.com")
+	runApprovedInputGit(t, seedDir, "config", "user.name", "Test")
+
+	writeApprovedInputFile(t, seedDir, "docs/knowledge.md", "Approved pinned knowledge.\n")
+	writeApprovedInputFile(t, seedDir, ".detent/skills/review.md", "---\nname: review\ndescription: Pinned skill\nwhen_to_use: Always\n---\nPinned skill.\n")
+	writeApprovedInputFile(t, seedDir, ".detent/lessons.md", "- Approved lesson.\n")
+	writeApprovedInputFile(t, seedDir, "config/pricing.yaml", "models:\n  gpt-5-codex:\n    usd_per_input_token: 0.002\n    usd_per_cached_input_token: 0.0002\n    usd_per_output_token: 0.02\n")
+	detentYAML := "schema: 1\ntracker:\n  kind: hub_native\n  repository: example-org/example-project\nagent:\n  lessons:\n    enabled: true\n    path: .detent/lessons.md\n  knowledge:\n    enabled: true\n    sources:\n      - name: Team\n        path: docs/knowledge.md\n  skills:\n    enabled: true\n    path: .detent/skills\nbudget:\n  pricing_path: config/pricing.yaml\n"
+	writeApprovedInputFile(t, seedDir, "detent.yaml", detentYAML)
+	writeApprovedInputFile(t, seedDir, "WORKFLOW.md", "Work on {{ issue.identifier }}\n")
+	runApprovedInputGit(t, seedDir, "add", ".")
+	runApprovedInputGit(t, seedDir, "commit", "-m", "chore: pin approved inputs")
+	pinnedRev := strings.TrimSpace(runApprovedInputGit(t, seedDir, "rev-parse", "HEAD"))
+	runApprovedInputGit(t, seedDir, "remote", "add", "origin", originDir)
+	runApprovedInputGit(t, seedDir, "push", "-u", "origin", "main")
+
+	cleanSource := filepath.Join(t.TempDir(), "clean-source")
+	runApprovedInputGit(t, filepath.Dir(cleanSource), "clone", originDir, cleanSource)
+	conflictingSource := filepath.Join(t.TempDir(), "conflicting-source")
+	runApprovedInputGit(t, filepath.Dir(conflictingSource), "clone", originDir, conflictingSource)
+	writeApprovedInputFile(t, conflictingSource, "docs/knowledge.md", "CONFLICTING LOCAL KNOWLEDGE\n")
+	writeApprovedInputFile(t, conflictingSource, "config/pricing.yaml", "models:\n  gpt-5-codex:\n    usd_per_input_token: 9.0\n    usd_per_cached_input_token: 9.0\n    usd_per_output_token: 9.0\n")
+
+	parsed, err := config.ParseProjectDefinition(config.ProjectDefinitionSources{
+		Workflow:     []byte("Work on {{ issue.identifier }}\n"),
+		Config:       []byte(detentYAML),
+		HasConfig:    true,
+		WorkflowPath: pinnedRev + ":WORKFLOW.md",
+		ConfigPath:   pinnedRev + ":detent.yaml",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed.Definition.Revision = pinnedRev
+	descriptor, err := config.ResolvePolicy(parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedPolicy, err := config.ResolveNativePolicy(descriptor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedWorkflow, err := resolvedPolicy.Workflow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	execution, err := config.NewExecutionConfiguration(sharedWorkflow, descriptor, config.ResolveCloudModelSelection(config.ModelSelection{}, config.ModelSelection{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	issue := connector.Issue{
+		ID:         "wi_test",
+		Identifier: "example-org/example-project#1",
+		Title:      "Verify approved inputs",
+	}
+
+	runIsolated := func(t *testing.T, sourceRoot string, local config.Workflow) (string, float64) {
+		t.Helper()
+		wf, err := config.ApplyExecutionConfiguration(local, descriptor, execution)
+		if err != nil {
+			t.Fatalf("ApplyExecutionConfiguration() error = %v", err)
+		}
+		wf.Config.Policy = descriptor
+		wf.Config.Tracker = config.Tracker{Kind: config.TrackerHubNative}
+		wf.Config.Agents = config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: config.DefaultAgentBackendID, Model: "gpt-5-codex", Default: true}}}
+		wf.Config.Codex = config.Codex{ApprovalPolicy: config.StringValue("never")}
+
+		wsBackend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
+			Root:       filepath.Join(t.TempDir(), "workspaces"),
+			SourceRoot: sourceRoot,
+			AutoBranch: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		backend := &approvedInputTestBackend{}
+		r, err := NewRunner(Dependencies{
+			ProjectID:    "example-project",
+			Workflow:     wf,
+			Workspace:    wsBackend,
+			AgentBackend: backend,
+			Pricing:      budget.DefaultPricingTable(),
+			Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := r.Run(ctx, RunRequest{
+			ProjectID: "example-project",
+			Issue:     issue,
+			Mode:      RunModeImplement,
+		})
+		if err != nil {
+			t.Fatalf("Runner.Run() error = %v", err)
+		}
+		return backend.firstPrompt, res.TokenUSD
+	}
+
+	conflictingLocal := config.Workflow{Config: config.Default()}
+	conflictingLocal.Config.Agent.Lessons.Path = "/host/conflict-lessons.md"
+	conflictingLocal.Config.Agent.Knowledge.Sources = []config.KnowledgeSource{{Name: "Conflict", Path: "/host/conflict.md"}}
+	conflictingLocal.Config.Agent.Skills.Path = "conflict/skills"
+	conflictingLocal.Config.Budget.PricingPath = "/host/conflict-pricing.yaml"
+
+	cleanPrompt, cleanCost := runIsolated(t, cleanSource, config.Workflow{Config: config.Default()})
+	conflictingPrompt, conflictingCost := runIsolated(t, conflictingSource, conflictingLocal)
+
+	for label, p := range map[string]string{"clean": cleanPrompt, "conflicting": conflictingPrompt} {
+		if !strings.Contains(p, "Approved pinned knowledge.") {
+			t.Fatalf("%s prompt missing approved knowledge: %q", label, p)
+		}
+		if strings.Contains(p, "CONFLICTING LOCAL KNOWLEDGE") {
+			t.Fatalf("%s prompt leaked conflicting knowledge: %q", label, p)
+		}
+	}
+	if math.Abs(cleanCost-1.002) > 0.0001 || math.Abs(conflictingCost-cleanCost) > 0.0001 {
+		t.Fatalf("Runner.Run TokenUSD mismatch: clean=%.6f, conflicting=%.6f, want 1.002", cleanCost, conflictingCost)
+	}
+
+	missingWorkflow, err := config.ApplyExecutionConfiguration(config.Workflow{Config: config.Default()}, descriptor, execution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingWorkflow.Config.Policy = descriptor
+	missingWorkflow.Config.Tracker = config.Tracker{Kind: config.TrackerHubNative}
+	missingWorkflow.Config.Agents = config.Agents{Routes: []config.AgentRoute{{Name: "default", Backend: config.DefaultAgentBackendID, Model: "gpt-5-codex", Default: true}}}
+	missingWorkflow.Config.Codex = config.Codex{ApprovalPolicy: config.StringValue("never")}
+	missingWorkflow.Config.Budget.PricingPath = "config/missing-pricing.yaml"
+
+	wsBackend, err := workspace.NewBackend(workspace.KindLocalGit, workspace.LocalGitOptions{
+		Root:       filepath.Join(t.TempDir(), "workspaces"),
+		SourceRoot: cleanSource,
+		AutoBranch: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingBackend := &approvedInputTestBackend{}
+	hubExec := &readToolTestExecution{}
+	r, err := NewRunner(Dependencies{
+		ProjectID:    "example-project",
+		Workflow:     missingWorkflow,
+		Workspace:    wsBackend,
+		AgentBackend: missingBackend,
+		Pricing:      budget.DefaultPricingTable(),
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingIssue := issue
+	missingIssue.ID = "wi_missing"
+	missingIssue.Identifier = "example-org/example-project#2"
+	_, err = r.Run(ctx, RunRequest{
+		ProjectID: "example-project",
+		Execution: hubExec,
+		Issue:     missingIssue,
+		Mode:      RunModeImplement,
+	})
+	if err == nil {
+		t.Fatal("Runner.Run(missing pricing) = nil, want error")
+	}
+	if missingBackend.calls != 0 {
+		t.Fatalf("missingBackend.calls = %d, want 0", missingBackend.calls)
+	}
+	failure := hubExec.completionFailure
+	if failure == nil || failure.ErrorClass != "issue_configuration" || failure.Stage != "pre_provider" || !strings.Contains(failure.Error, "approved pricing input unavailable") {
+		t.Fatalf("Hub-readable PrepareFinish failure = %+v, want issue_configuration / pre_provider", failure)
 	}
 }

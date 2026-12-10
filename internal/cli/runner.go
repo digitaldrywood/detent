@@ -39,6 +39,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/projectcolor"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	runnerpkg "github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/runner/approvedinputs"
 	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
@@ -564,7 +565,7 @@ func resolveStartupPricing(ctx context.Context, workflow workflowconfig.Workflow
 	if workflow.Config.Tracker.Kind == workflowconfig.TrackerHubNative {
 		if _, ok := workflowconfig.SanitizeNativeRepoPath(pricingPath); ok {
 			if strings.TrimSpace(projectWorkdir) != "" {
-				resolved, err := runnerpkg.ResolveApprovedInputs(ctx, projectWorkdir, workflow)
+				resolved, err := approvedinputs.Resolve(ctx, projectWorkdir, workflow)
 				if err == nil && resolved.Pricing != nil {
 					return resolved.Pricing, nil
 				}

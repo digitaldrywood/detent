@@ -1,4 +1,4 @@
-package runner
+package approvedinputs
 
 import (
 	"bytes"
@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -22,14 +21,14 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
-type ApprovedInputError struct {
+type Error struct {
 	Kind     string
 	Path     string
 	Revision string
 	Err      error
 }
 
-func (e *ApprovedInputError) Error() string {
+func (e *Error) Error() string {
 	var b strings.Builder
 	b.WriteString("approved ")
 	if e.Kind != "" {
@@ -53,11 +52,11 @@ func (e *ApprovedInputError) Error() string {
 	return b.String()
 }
 
-func (e *ApprovedInputError) Unwrap() error {
+func (e *Error) Unwrap() error {
 	return e.Err
 }
 
-func (e *ApprovedInputError) NativeTerminalFailure() tracker.NativeTerminalFailure {
+func (e *Error) NativeTerminalFailure() tracker.NativeTerminalFailure {
 	message := e.Error()
 	return tracker.NativeTerminalFailure{
 		ErrorClass: "issue_configuration",
@@ -67,7 +66,7 @@ func (e *ApprovedInputError) NativeTerminalFailure() tracker.NativeTerminalFailu
 	}
 }
 
-type ResolvedApprovedInputs struct {
+type Result struct {
 	Revision     string
 	Knowledge    []knowledge.ResolvedSource
 	Skills       skills.Result
@@ -79,20 +78,23 @@ type ResolvedApprovedInputs struct {
 	PricingBytes []byte
 }
 
-type runPricingContextKey struct{}
+type pricingContextKey struct{}
 
-func withRunPricing(ctx context.Context, pricing budget.PricingTable) context.Context {
+func WithPricing(ctx context.Context, pricing budget.PricingTable) context.Context {
 	if pricing == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, runPricingContextKey{}, pricing)
+	return context.WithValue(ctx, pricingContextKey{}, pricing)
 }
 
-func runPricingFromContext(ctx context.Context) budget.PricingTable {
+func PricingFromContext(ctx context.Context) budget.PricingTable {
 	if ctx == nil {
 		return nil
 	}
-	pricing, _ := ctx.Value(runPricingContextKey{}).(budget.PricingTable)
+	pricing, ok := ctx.Value(pricingContextKey{}).(budget.PricingTable)
+	if !ok {
+		return nil
+	}
 	return pricing
 }
 
@@ -109,7 +111,7 @@ func effectiveCustomPricingPath(cfg config.Config) string {
 	return pricingPath
 }
 
-func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow config.Workflow) (ResolvedApprovedInputs, error) {
+func Resolve(ctx context.Context, workspacePath string, workflow config.Workflow) (result Result, resultErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -127,13 +129,13 @@ func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow c
 	pricingPathRaw := effectiveCustomPricingPath(cfg)
 	needPricing := pricingPathRaw != ""
 
-	result := ResolvedApprovedInputs{Revision: revision}
+	result = Result{Revision: revision}
 	if !needKnowledge && !needLessons && !needSkills && !needPricing {
 		return result, nil
 	}
 	if strings.TrimSpace(workspacePath) == "" {
 		if needKnowledge || needLessons || customSkillsPath || needPricing {
-			return ResolvedApprovedInputs{}, &ApprovedInputError{
+			return Result{}, &Error{
 				Kind:     "workspace",
 				Revision: revision,
 				Err:      errors.New("workspace path is empty"),
@@ -148,7 +150,7 @@ func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow c
 	if revision != "" {
 		if err := ensureGitRevision(ctx, workspacePath, revision); err != nil {
 			if needKnowledge || needLessons || customSkillsPath || needPricing {
-				return ResolvedApprovedInputs{}, &ApprovedInputError{
+				return Result{}, &Error{
 					Kind:     "revision",
 					Revision: revision,
 					Err:      err,
@@ -166,14 +168,18 @@ func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow c
 		root, err := os.OpenRoot(workspacePath)
 		if err != nil {
 			if needKnowledge || needLessons || customSkillsPath || needPricing {
-				return ResolvedApprovedInputs{}, &ApprovedInputError{
+				return Result{}, &Error{
 					Kind: "workspace",
 					Err:  err,
 				}
 			}
 			return result, nil
 		}
-		defer func() { _ = root.Close() }()
+		defer func() {
+			if closeErr := root.Close(); closeErr != nil {
+				resultErr = errors.Join(resultErr, closeErr)
+			}
+		}()
 		readBlob = func(relPath string) ([]byte, error) {
 			return root.ReadFile(filepath.FromSlash(relPath))
 		}
@@ -187,7 +193,7 @@ func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow c
 		for _, source := range cfg.Agent.Knowledge.Sources {
 			relPath, ok := config.SanitizeNativeRepoPath(source.Path)
 			if !ok {
-				return ResolvedApprovedInputs{}, &ApprovedInputError{
+				return Result{}, &Error{
 					Kind:     "knowledge",
 					Path:     strings.TrimSpace(source.Path),
 					Revision: revision,
@@ -196,7 +202,7 @@ func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow c
 			}
 			raw, err := readBlob(relPath)
 			if err != nil {
-				return ResolvedApprovedInputs{}, &ApprovedInputError{
+				return Result{}, &Error{
 					Kind:     "knowledge",
 					Path:     relPath,
 					Revision: revision,
@@ -215,7 +221,7 @@ func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow c
 	if needSkills {
 		relDir, ok := config.SanitizeNativeRepoPath(skillsPathRaw)
 		if !ok {
-			return ResolvedApprovedInputs{}, &ApprovedInputError{
+			return Result{}, &Error{
 				Kind:     "skills",
 				Path:     skillsPathRaw,
 				Revision: revision,
@@ -225,7 +231,7 @@ func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow c
 		mapFS, skillBytes, err := readSkillsDir(relDir)
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, fs.ErrNotExist) {
 			if customSkillsPath {
-				return ResolvedApprovedInputs{}, &ApprovedInputError{
+				return Result{}, &Error{
 					Kind:     "skills",
 					Path:     relDir,
 					Revision: revision,
@@ -233,7 +239,7 @@ func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow c
 				}
 			}
 		} else if err != nil {
-			return ResolvedApprovedInputs{}, &ApprovedInputError{
+			return Result{}, &Error{
 				Kind:     "skills",
 				Path:     relDir,
 				Revision: revision,
@@ -245,7 +251,7 @@ func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow c
 				MaxSkillsInPrompt: cfg.Agent.Skills.MaxSkillsInPrompt,
 			})
 			if err != nil {
-				return ResolvedApprovedInputs{}, &ApprovedInputError{
+				return Result{}, &Error{
 					Kind:     "skills",
 					Path:     relDir,
 					Revision: revision,
@@ -264,7 +270,7 @@ func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow c
 		}
 		relPath, ok := config.SanitizeNativeRepoPath(lessonsPathRaw)
 		if !ok {
-			return ResolvedApprovedInputs{}, &ApprovedInputError{
+			return Result{}, &Error{
 				Kind:     "lessons",
 				Path:     lessonsPathRaw,
 				Revision: revision,
@@ -273,7 +279,7 @@ func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow c
 		}
 		raw, err := readBlob(relPath)
 		if err != nil {
-			return ResolvedApprovedInputs{}, &ApprovedInputError{
+			return Result{}, &Error{
 				Kind:     "lessons",
 				Path:     relPath,
 				Revision: revision,
@@ -287,7 +293,7 @@ func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow c
 	if needPricing {
 		relPath, ok := config.SanitizeNativeRepoPath(pricingPathRaw)
 		if !ok {
-			return ResolvedApprovedInputs{}, &ApprovedInputError{
+			return Result{}, &Error{
 				Kind:     "pricing",
 				Path:     pricingPathRaw,
 				Revision: revision,
@@ -296,7 +302,7 @@ func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow c
 		}
 		raw, err := readBlob(relPath)
 		if err != nil {
-			return ResolvedApprovedInputs{}, &ApprovedInputError{
+			return Result{}, &Error{
 				Kind:     "pricing",
 				Path:     relPath,
 				Revision: revision,
@@ -305,7 +311,7 @@ func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow c
 		}
 		table, err := budget.DecodePricing(raw)
 		if err != nil {
-			return ResolvedApprovedInputs{}, &ApprovedInputError{
+			return Result{}, &Error{
 				Kind:     "pricing",
 				Path:     relPath,
 				Revision: revision,
@@ -321,20 +327,11 @@ func ResolveApprovedInputs(ctx context.Context, workspacePath string, workflow c
 }
 
 func runGitBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = gitexec.IsolatedEnvironment()
-	cmd.WaitDelay = gitexec.WaitDelay
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			return nil, err
-		}
-		return nil, fmt.Errorf("%w: %s", err, msg)
+	out, err := gitexec.Run(ctx, dir, args...)
+	if err != nil {
+		return nil, err
 	}
-	return stdout.Bytes(), nil
+	return []byte(out), nil
 }
 
 func resolvePinnedRevision(workflow config.Workflow) string {
@@ -379,8 +376,11 @@ func ensureGitRevision(ctx context.Context, dir, revision string) error {
 	if _, err := runGitBytes(ctx, dir, "cat-file", "-e", revision+"^{commit}"); err == nil {
 		return nil
 	}
-	_, _ = runGitBytes(ctx, dir, "fetch", "--no-write-fetch-head", "--no-tags", "origin", revision)
+	_, fetchErr := runGitBytes(ctx, dir, "fetch", "--no-write-fetch-head", "--no-tags", "origin", revision)
 	if _, err := runGitBytes(ctx, dir, "cat-file", "-e", revision+"^{commit}"); err != nil {
+		if fetchErr != nil {
+			return fmt.Errorf("pinned commit unavailable: %w", errors.Join(err, fetchErr))
+		}
 		return fmt.Errorf("pinned commit unavailable: %w", err)
 	}
 	return nil

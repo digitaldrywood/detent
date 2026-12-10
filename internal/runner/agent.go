@@ -33,6 +33,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner/agentselect"
+	"github.com/digitaldrywood/detent/internal/runner/approvedinputs"
 	"github.com/digitaldrywood/detent/internal/runner/dispatchctl"
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
@@ -1731,7 +1732,7 @@ type runnerRun struct {
 	initialArtifactEvidence workspaceArtifactEvidenceObservation
 	targetRefObserver       func(context.Context) *DeliverableTargetRefEvidence
 	promptOptions           PromptOptions
-	approvedInputs          ResolvedApprovedInputs
+	approvedInputs          approvedinputs.Result
 
 	selection       agentselect.RouteSelection
 	backend         AgentBackend
@@ -1909,7 +1910,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		}
 	}
 	if run.workflow.Config.Tracker.Kind == config.TrackerHubNative {
-		resolved, err := ResolveApprovedInputs(ctx, run.info.Path, run.workflow)
+		resolved, err := approvedinputs.Resolve(ctx, run.info.Path, run.workflow)
 		if err != nil {
 			return RunResult{}, err
 		}
@@ -1917,7 +1918,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		run.promptOptions.UseResolvedKnowledge = true
 		run.promptOptions.ResolvedKnowledge = resolved.Knowledge
 		if resolved.Pricing != nil {
-			ctx = withRunPricing(ctx, resolved.Pricing)
+			ctx = approvedinputs.WithPricing(ctx, resolved.Pricing)
 		}
 	}
 	if run.planPhase {
@@ -5639,7 +5640,7 @@ func (r *Runner) usageCostUSD(model string, inputTokens int64, cachedInputTokens
 }
 
 func (r *Runner) usageCostUSDForContext(ctx context.Context, model string, inputTokens int64, cachedInputTokens int64, outputTokens int64, backendKind string) float64 {
-	pricing := runPricingFromContext(ctx)
+	pricing := approvedinputs.PricingFromContext(ctx)
 	if pricing == nil {
 		pricing = r.pricing
 	}
@@ -5647,7 +5648,7 @@ func (r *Runner) usageCostUSDForContext(ctx context.Context, model string, input
 }
 
 func (r *Runner) usagePricerForContext(ctx context.Context) usagePricer {
-	pricing := runPricingFromContext(ctx)
+	pricing := approvedinputs.PricingFromContext(ctx)
 	if pricing == nil {
 		return r.usageCostUSD
 	}

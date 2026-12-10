@@ -1529,7 +1529,7 @@ func workflowConfigWithProjectPaths(project globalconfig.Project, workflow workf
 	if workflow.Deliverable.Kind == workflowconfig.DeliverableArtifact {
 		workflow.Deliverable.OutputRoot = projectRelativePath(workdir, workflow.Deliverable.OutputRoot)
 	}
-	if !(workflow.Tracker.Kind == workflowconfig.TrackerHubNative && workflow.Policy.ID != "") {
+	if workflow.Tracker.Kind != workflowconfig.TrackerHubNative || workflow.Policy.ID == "" {
 		workflow.Agent.Knowledge = knowledgeWithProjectRelativePaths(workdir, workflow.Agent.Knowledge)
 	}
 	return workflow
