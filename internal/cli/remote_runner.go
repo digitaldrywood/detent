@@ -156,6 +156,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		ConnectorFactory: cfg.ConnectorFactory, Runner: cfg.Runner,
 	}
 	var inactiveCaches inactiveBuildCaches
+	inactiveCaches.workerArtifacts = update.WorkerArtifacts()
 	if runtime.GOOS != "windows" {
 		inactiveCaches.retiredRoot = workspace.ExistingExecutionScratchRoot
 	}

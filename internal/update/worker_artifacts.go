@@ -11,21 +11,34 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/digitaldrywood/detent/internal/instancelock"
 )
 
 var ErrWorkerProtocolIncompatible = errors.New("execution worker protocol is incompatible with the controller")
 var ErrWorkerCriticalUpdate = errors.New("critical security release requires the existing exceptional update drain")
 
 type WorkerArtifacts struct {
-	service       *Service
-	root          string
-	mu            sync.Mutex
-	prepareMu     sync.Mutex
-	live          map[string]int
-	latest        string
-	latestArchive string
-	prepared      Status
-	refusal       error
+	service                *Service
+	root                   string
+	installationID         string
+	generationID           string
+	mu                     sync.Mutex
+	prepareMu              sync.Mutex
+	reclaimMu              sync.Mutex
+	live                   map[string]int
+	latest                 string
+	latestArchive          string
+	prepared               Status
+	refusal                error
+	stageScan              *os.File
+	stageScanBudget        int
+	stageReclaimBudget     int
+	passStaleLockGens      map[string]string
+	passRemainingStageGens map[string]struct{}
+	passRemainingOverflow  bool
+	beforeArchiveRename    func(string) error
+	beforeInstallRename    func(string) error
 }
 
 type WorkerArtifact struct {
@@ -53,7 +66,17 @@ func NewWorkerArtifacts(service *Service, root string) (*WorkerArtifacts, error)
 	if service == nil || !filepath.IsAbs(root) {
 		return nil, errors.New("worker artifacts require a release service and an absolute cache root")
 	}
-	return &WorkerArtifacts{service: service, root: root, live: make(map[string]int)}, nil
+	generationID, err := newStagingGenerationID()
+	if err != nil {
+		return nil, err
+	}
+	return &WorkerArtifacts{
+		service:        service,
+		root:           root,
+		installationID: canonicalInstallationID(root),
+		generationID:   generationID,
+		live:           make(map[string]int),
+	}, nil
 }
 
 func (a *WorkerArtifact) Release() error {
@@ -106,6 +129,12 @@ func (a *WorkerArtifacts) PrepareLaunch(ctx context.Context, preflight BinaryPre
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if _, reclaimErr := a.ReclaimStaging(ctx); reclaimErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		discardUpdateError(reclaimErr)
+	}
 	releases, err := a.service.cfg.Client.ListReleases(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("resolve worker release: %w", err)
@@ -128,23 +157,67 @@ func (a *WorkerArtifacts) PrepareLaunch(ctx context.Context, preflight BinaryPre
 	if err := os.MkdirAll(a.root, 0o700); err != nil {
 		return nil, fmt.Errorf("create worker artifact cache: %w", err)
 	}
+	var stageLock *instancelock.Lock
+	stageLockPath := stagingLockPath(a.root, a.installationID, a.generationID)
+	keepStageLockFile := false
+	ensureStageLock := func() error {
+		if stageLock != nil {
+			return nil
+		}
+		lock, lockErr := instancelock.Acquire(stageLockPath)
+		if lockErr != nil {
+			return fmt.Errorf("acquire worker staging lock: %w", lockErr)
+		}
+		stageLock = lock
+		return nil
+	}
+	defer func() {
+		if stageLock == nil {
+			return
+		}
+		discardUpdateError(stageLock.Close())
+		if !keepStageLockFile {
+			removeFile(stageLockPath)
+		}
+	}()
 	service := *a.service
 	assets, err := SelectReleaseAssets(release, service.cfg.GOOS, service.cfg.GOARCH)
 	if err != nil {
 		return nil, fmt.Errorf("select worker platform: %w", err)
 	}
-	cache := &workerArchiveCache{ReleaseClient: service.cfg.Client, root: a.root, assets: assets}
+	cache := &workerArchiveCache{
+		ReleaseClient:     service.cfg.Client,
+		root:              a.root,
+		installationID:    a.installationID,
+		generationID:      a.generationID,
+		assets:            assets,
+		ensureStageLock:   ensureStageLock,
+		beforeRename:      a.beforeArchiveRename,
+		markKeepStageLock: func() { keepStageLockFile = true },
+	}
 	service.cfg.Client = cache
 	status, prepared, err := service.prepareReleaseBinary(ctx, status, release)
 	if err != nil {
 		return nil, fmt.Errorf("verify worker release: %w", err)
 	}
 	binary, mode := prepared.binary, prepared.mode
-	staging, err := os.MkdirTemp(a.root, ".install-")
+	if err := ensureStageLock(); err != nil {
+		return nil, err
+	}
+	staging, err := os.MkdirTemp(a.root, stagingInstallNamePrefix(a.installationID, a.generationID))
 	if err != nil {
 		return nil, fmt.Errorf("stage worker artifact: %w", err)
 	}
-	defer removeWorkerStaging(staging)
+	keepStaging := false
+	defer func() {
+		if keepStaging {
+			return
+		}
+		if removeErr := os.RemoveAll(staging); removeErr != nil {
+			keepStageLockFile = true
+			discardUpdateError(removeErr)
+		}
+	}()
 	name := projectName
 	if service.cfg.GOOS == "windows" {
 		name = windowsExecutableName
@@ -166,6 +239,13 @@ func (a *WorkerArtifacts) PrepareLaunch(ctx context.Context, preflight BinaryPre
 	digest := sha256.Sum256(installed)
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if a.beforeInstallRename != nil {
+		if err := a.beforeInstallRename(staging); err != nil {
+			keepStaging = true
+			keepStageLockFile = true
+			return nil, err
+		}
 	}
 	status.BinarySHA256 = hex.EncodeToString(digest[:])
 	a.mu.Lock()
@@ -211,7 +291,6 @@ func (a *WorkerArtifacts) retainLocked(status Status, directory, archive string)
 		return a.retainLocked(status, directory, archive), nil
 	}, release: func() error {
 		a.mu.Lock()
-		defer a.mu.Unlock()
 		if !released {
 			released = true
 			for _, path := range []string{directory, archive} {
@@ -222,7 +301,10 @@ func (a *WorkerArtifacts) retainLocked(status Status, directory, archive string)
 				}
 			}
 		}
-		return a.pruneLocked()
+		pruneErr := a.pruneLocked()
+		a.mu.Unlock()
+		_, reclaimErr := a.ReclaimStaging(context.Background())
+		return errors.Join(pruneErr, reclaimErr)
 	}}
 }
 
@@ -261,10 +343,15 @@ func removeWorkerStaging(path string) {
 
 type workerArchiveCache struct {
 	ReleaseClient
-	root      string
-	assets    ReleaseAssets
-	checksums []byte
-	path      string
+	root              string
+	installationID    string
+	generationID      string
+	assets            ReleaseAssets
+	checksums         []byte
+	path              string
+	ensureStageLock   func() error
+	beforeRename      func(string) error
+	markKeepStageLock func()
 }
 
 func (c *workerArchiveCache) Download(ctx context.Context, url string) ([]byte, error) {
@@ -299,15 +386,41 @@ func (c *workerArchiveCache) Download(ctx context.Context, url string) ([]byte, 
 	if err := VerifyChecksum(c.checksums, c.assets.Archive.Name, data); err != nil {
 		return nil, err
 	}
-	file, err := os.CreateTemp(c.root, ".archive-")
+	if c.ensureStageLock != nil {
+		if err := c.ensureStageLock(); err != nil {
+			return nil, err
+		}
+	}
+	file, err := os.CreateTemp(c.root, stagingArchiveNamePrefix(c.installationID, c.generationID))
 	if err != nil {
 		return nil, err
 	}
-	defer removeFile(file.Name())
+	stagingPath := file.Name()
+	keepStaging := false
+	defer func() {
+		if keepStaging {
+			return
+		}
+		if removeErr := os.Remove(stagingPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			if c.markKeepStageLock != nil {
+				c.markKeepStageLock()
+			}
+			discardUpdateError(removeErr)
+		}
+	}()
 	if err := writeBinaryTemp(file, data, 0o600); err != nil {
 		return nil, err
 	}
-	if err := os.Rename(file.Name(), path); err != nil {
+	if c.beforeRename != nil {
+		if err := c.beforeRename(stagingPath); err != nil {
+			keepStaging = true
+			if c.markKeepStageLock != nil {
+				c.markKeepStageLock()
+			}
+			return nil, err
+		}
+	}
+	if err := os.Rename(stagingPath, path); err != nil {
 		return nil, err
 	}
 	return data, nil

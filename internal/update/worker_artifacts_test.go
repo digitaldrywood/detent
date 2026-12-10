@@ -21,6 +21,7 @@ import (
 )
 
 type workerReleaseFixture struct {
+	mu sync.Mutex
 	staticReleaseClient
 	listErr        error
 	downloadsByURL map[string]int
@@ -304,16 +305,23 @@ func TestSchedulerRestartsControllerBehindAppliedRelease(t *testing.T) {
 }
 
 func (f *workerReleaseFixture) ListReleases(ctx context.Context) ([]Release, error) {
+	f.mu.Lock()
 	releases := append([]Release(nil), f.releases...)
-	if f.list != nil {
-		f.list()
+	list := f.list
+	listErr := f.listErr
+	f.mu.Unlock()
+	if list != nil {
+		list()
 	}
-	return releases, f.listErr
+	return releases, listErr
 }
 
 func (f *workerReleaseFixture) Download(ctx context.Context, url string) ([]byte, error) {
+	f.mu.Lock()
 	f.downloadsByURL[url]++
-	return f.staticReleaseClient.Download(ctx, url)
+	data, err := f.staticReleaseClient.Download(ctx, url)
+	f.mu.Unlock()
+	return data, err
 }
 
 func workerArtifactFixture(t *testing.T) (*WorkerArtifacts, *workerReleaseFixture, func(string) Release) {
@@ -353,6 +361,7 @@ func workerArtifactFixture(t *testing.T) (*WorkerArtifacts, *workerReleaseFixtur
 		}
 		manifest := testReleaseProvenance(t, "v"+version, testUpdatedCommit)
 		checksums := fmt.Appendf(nil, "%x  %s\n%x  %s\n", sha256.Sum256(archive), archiveName, sha256.Sum256(manifest), provenanceAssetName)
+		f.mu.Lock()
 		f.downloads[root+archiveName] = archive
 		f.downloads[root+provenanceAssetName] = manifest
 		f.downloads[root+checksumName] = checksums
@@ -364,6 +373,7 @@ func workerArtifactFixture(t *testing.T) (*WorkerArtifacts, *workerReleaseFixtur
 			{Name: provenanceAssetName, BrowserDownloadURL: root + provenanceAssetName},
 		}}
 		f.releases = append(f.releases, release)
+		f.mu.Unlock()
 		return release
 	}
 	return a, f, publish
@@ -789,5 +799,391 @@ func TestWorkerDiscoveryRunsOutsideHeartbeat(t *testing.T) {
 				t.Fatal("heartbeat retried failed discovery")
 			}
 		})
+	}
+}
+
+func TestWorkerArtifactsReclaimInterruptedStaging(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{"install", "archive"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			gen1, fixture, publish := workerArtifactFixture(t)
+			t.Cleanup(func() { _ = gen1.Close() })
+			root := gen1.root
+
+			publish("1.0.0")
+			retained, err := gen1.Acquire(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := retained.Release(); err != nil {
+					t.Error(err)
+				}
+			})
+			retainedArchive := gen1.latestArchive
+
+			rollbackPath := filepath.Join(root, ".detent.rollback-keep")
+			if err := os.WriteFile(rollbackPath, []byte("rollback-binary"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			siblingPath := filepath.Join(root, "sibling", "keep.txt")
+			if err := os.MkdirAll(filepath.Dir(siblingPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(siblingPath, []byte("sibling-data"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			legacyInstallDir := filepath.Join(root, ".install-legacy123")
+			if err := os.MkdirAll(legacyInstallDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(legacyInstallDir, "detent"), []byte("unbound"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			legacyArchiveFile := filepath.Join(root, ".archive-legacy123")
+			if err := os.WriteFile(legacyArchiveFile, []byte("unbound-archive"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			foreignInstallID := strings.Repeat("0", stagingIDHexLen)
+			if foreignInstallID == gen1.installationID {
+				foreignInstallID = strings.Repeat("1", stagingIDHexLen)
+			}
+			foreignGenID := strings.Repeat("a", stagingIDHexLen)
+			foreignDir := filepath.Join(root, stagingInstallNamePrefix(foreignInstallID, foreignGenID)+"foreign")
+			if err := os.MkdirAll(foreignDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(foreignDir, "detent"), []byte("foreign-binary"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			foreignLock := stagingLockPath(root, foreignInstallID, foreignGenID)
+			if err := os.WriteFile(foreignLock, []byte("pid=999999\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			missingLockGenID := strings.Repeat("b", stagingIDHexLen)
+			missingLockDir := filepath.Join(root, stagingInstallNamePrefix(gen1.installationID, missingLockGenID)+"nolock")
+			if err := os.MkdirAll(missingLockDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(missingLockDir, "detent"), []byte("no-lock"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			symlinkTarget := filepath.Join(root, "sibling")
+			symlinkGenID := strings.Repeat("c", stagingIDHexLen)
+			symlinkStage := filepath.Join(root, stagingInstallNamePrefix(gen1.installationID, symlinkGenID)+"sym")
+			symlinkLock := stagingLockPath(root, gen1.installationID, symlinkGenID)
+			if err := os.WriteFile(symlinkLock, []byte("pid=999999\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			symlinkCreated := os.Symlink(symlinkTarget, symlinkStage) == nil
+
+			gen2Service := *gen1.service
+			gen2, err := NewWorkerArtifacts(&gen2Service, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = gen2.Close() })
+			publish("1.0.2")
+
+			activeStaged := make(chan string, 1)
+			resumeGen2 := make(chan struct{})
+			var resumeOnce sync.Once
+			releaseGen2 := func() { resumeOnce.Do(func() { close(resumeGen2) }) }
+			t.Cleanup(releaseGen2)
+			gen2.beforeInstallRename = func(staging string) error {
+				activeStaged <- staging
+				<-resumeGen2
+				return nil
+			}
+			type gen2Result struct {
+				artifact *WorkerArtifact
+				err      error
+			}
+			gen2Done := make(chan gen2Result, 1)
+			go func() {
+				art, launchErr := gen2.PrepareLaunch(t.Context(), nil, nil)
+				gen2Done <- gen2Result{artifact: art, err: launchErr}
+			}()
+			activeStagingPath := <-activeStaged
+			gen2LockPath := stagingLockPath(root, gen2.installationID, gen2.generationID)
+
+			publish("1.0.3")
+			var abandonedPath string
+			var expectedBytes int64
+			interruptedErr := errors.New("simulated crash before rename")
+			if stage == "install" {
+				gen1.beforeInstallRename = func(staging string) error {
+					abandonedPath = staging
+					size, sizeErr := stagingDirBytes(staging)
+					if sizeErr != nil {
+						return sizeErr
+					}
+					expectedBytes = size
+					return interruptedErr
+				}
+			} else {
+				gen1.beforeArchiveRename = func(staging string) error {
+					abandonedPath = staging
+					info, statErr := os.Stat(staging)
+					if statErr != nil {
+						return statErr
+					}
+					expectedBytes = info.Size()
+					return interruptedErr
+				}
+			}
+			if _, err := gen1.PrepareLaunch(t.Context(), nil, nil); !errors.Is(err, interruptedErr) {
+				t.Fatalf("interrupted PrepareLaunch = %v, want %v", err, interruptedErr)
+			}
+			if abandonedPath == "" || expectedBytes <= 0 {
+				t.Fatalf("interrupted staging not captured: path=%q bytes=%d", abandonedPath, expectedBytes)
+			}
+			if _, err := os.Stat(abandonedPath); err != nil {
+				t.Fatalf("interrupted staging missing before retention: %v", err)
+			}
+			gen1LockPath := stagingLockPath(root, gen1.installationID, gen1.generationID)
+			if _, err := os.Stat(gen1LockPath); err != nil {
+				t.Fatalf("interrupted generation lock missing before retention: %v", err)
+			}
+
+			offlineClient := &workerReleaseFixture{listErr: errors.New("offline after restart")}
+			restartedService := *gen1.service
+			restartedService.cfg.Client = offlineClient
+			gen3, err := NewWorkerArtifacts(&restartedService, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = gen3.Close() })
+
+			var totalReport StagingReclaimReport
+			for range 10 {
+				report, reclaimErr := gen3.ReclaimStaging(t.Context())
+				if reclaimErr != nil {
+					t.Fatalf("ReclaimStaging() error = %v", reclaimErr)
+				}
+				totalReport.ScannedEntries += report.ScannedEntries
+				totalReport.ReclaimedItems += report.ReclaimedItems
+				totalReport.ReclaimedBytes += report.ReclaimedBytes
+				totalReport.SkippedActive += report.SkippedActive
+				totalReport.SkippedForeign += report.SkippedForeign
+				if report.Complete {
+					totalReport.Complete = true
+					break
+				}
+			}
+			if !totalReport.Complete {
+				t.Fatal("bounded local retention did not complete scan")
+			}
+			if totalReport.ReclaimedItems != 1 || totalReport.ReclaimedBytes != expectedBytes {
+				t.Fatalf("reclaimed = %+v, want 1 item and %d bytes", totalReport, expectedBytes)
+			}
+			if totalReport.SkippedActive == 0 {
+				t.Fatalf("expected active generation staging to be skipped: %+v", totalReport)
+			}
+			if totalReport.SkippedForeign == 0 {
+				t.Fatalf("expected foreign/unowned staging to be skipped: %+v", totalReport)
+			}
+
+			if _, err := os.Stat(abandonedPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("abandoned staging still exists: %v", err)
+			}
+			if _, err := os.Stat(gen1LockPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("abandoned generation lock still exists: %v", err)
+			}
+			for _, mustKeep := range []string{
+				activeStagingPath,
+				gen2LockPath,
+				retained.Status.Binary,
+				retainedArchive,
+				rollbackPath,
+				siblingPath,
+				legacyInstallDir,
+				legacyArchiveFile,
+				foreignDir,
+				foreignLock,
+				missingLockDir,
+			} {
+				if _, err := os.Stat(mustKeep); err != nil {
+					t.Fatalf("required path %s was removed: %v", mustKeep, err)
+				}
+			}
+
+			if symlinkCreated {
+				if _, err := os.Lstat(symlinkStage); err != nil {
+					t.Fatalf("symlink staging entry was removed: %v", err)
+				}
+			}
+
+			releaseGen2()
+			res := <-gen2Done
+			if res.err != nil {
+				t.Fatalf("active generation PrepareLaunch failed after retention: %v", res.err)
+			}
+			t.Cleanup(func() {
+				if err := res.artifact.Release(); err != nil {
+					t.Error(err)
+				}
+			})
+			launched, err := gen2.AcquireLaunch(t.Context(), nil, nil)
+			if err != nil {
+				t.Fatalf("AcquireLaunch after retention failed: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := launched.Release(); err != nil {
+					t.Error(err)
+				}
+			})
+			cmd, err := launched.Command(t.Context(), "--version")
+			if err != nil || cmd.Path != launched.Status.Binary {
+				t.Fatalf("Command() = (%v, %v), want binary %s", cmd, err, launched.Status.Binary)
+			}
+			if _, err := os.Stat(retained.Status.Binary); err != nil {
+				t.Fatalf("in-use retained worker binary missing: %v", err)
+			}
+			_ = fixture
+		})
+	}
+}
+
+func TestWorkerArtifactsReclaimStagingBoundedBudgetAndSchedulerWithoutDownload(t *testing.T) {
+	t.Parallel()
+	base, _, publish := workerArtifactFixture(t)
+	t.Cleanup(func() { _ = base.Close() })
+	root := base.root
+	publish("1.0.0")
+
+	interruptedErr := errors.New("simulated crash")
+	const abandonedCount = 5
+	var bytesMu sync.Mutex
+	var wantTotalBytes int64
+	var stagedWG sync.WaitGroup
+	var doneWG sync.WaitGroup
+	crashNow := make(chan struct{})
+	errCh := make(chan error, abandonedCount)
+	stagedWG.Add(abandonedCount)
+	for range abandonedCount {
+		svc := *base.service
+		gen, err := NewWorkerArtifacts(&svc, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen.beforeInstallRename = func(staging string) error {
+			size, sizeErr := stagingDirBytes(staging)
+			if sizeErr != nil {
+				stagedWG.Done()
+				return sizeErr
+			}
+			bytesMu.Lock()
+			wantTotalBytes += size
+			bytesMu.Unlock()
+			stagedWG.Done()
+			<-crashNow
+			return interruptedErr
+		}
+		doneWG.Add(1)
+		go func() {
+			defer doneWG.Done()
+			defer func() { _ = gen.Close() }()
+			_, err := gen.PrepareLaunch(t.Context(), nil, nil)
+			if !errors.Is(err, interruptedErr) {
+				errCh <- fmt.Errorf("PrepareLaunch = %v, want %v", err, interruptedErr)
+			}
+		}()
+	}
+	stagedWG.Wait()
+	close(crashNow)
+	doneWG.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	offlineService := *base.service
+	offlineService.cfg.Client = &workerReleaseFixture{listErr: errors.New("release source offline")}
+	restarted, err := NewWorkerArtifacts(&offlineService, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+	restarted.stageScanBudget = 4
+	restarted.stageReclaimBudget = 2
+
+	scheduler, err := NewScheduler(SchedulerConfig{
+		WorkerArtifacts: restarted,
+		Updater:         &schedulerUpdaterStub{checkStatus: Status{CurrentVersion: "1.0.0", LatestVersion: "1.0.0", UpdateAvailable: false}},
+		Enabled:         true,
+		AutoApplyEnabled: true,
+		CheckInterval:   time.Hour,
+		StatePath:       filepath.Join(t.TempDir(), "update.json"),
+		ReserveIdle:     func(context.Context) (func(), bool) { return func() {}, true },
+		ReserveDrain:    func(context.Context) (func(), error) { return func() {}, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := scheduler.PrepareWorkers(t.Context()); err == nil {
+		t.Fatal("PrepareWorkers() unexpectedly succeeded while offline")
+	}
+
+	var totalItems int
+	var totalBytes int64
+	passes := 0
+	for range 20 {
+		report, err := restarted.ReclaimStaging(t.Context())
+		if err != nil {
+			t.Fatalf("ReclaimStaging() error = %v", err)
+		}
+		passes++
+		if report.ScannedEntries > restarted.stageScanBudget {
+			t.Fatalf("pass %d scanned %d entries, exceeded budget %d", passes, report.ScannedEntries, restarted.stageScanBudget)
+		}
+		if report.ReclaimedItems > restarted.stageReclaimBudget {
+			t.Fatalf("pass %d reclaimed %d items, exceeded budget %d", passes, report.ReclaimedItems, restarted.stageReclaimBudget)
+		}
+		totalItems += report.ReclaimedItems
+		totalBytes += report.ReclaimedBytes
+		if report.Complete {
+			break
+		}
+	}
+	if passes < 2 {
+		t.Fatalf("expected bounded reclamation to span multiple passes, got %d", passes)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".") {
+			t.Fatalf("abandoned staging or lock remained after bounded retention: %s", entry.Name())
+		}
+	}
+	if totalItems == 0 || totalBytes == 0 || totalBytes > wantTotalBytes {
+		t.Fatalf("unexpected reclaimed totals after startup pass: items=%d bytes=%d max=%d", totalItems, totalBytes, wantTotalBytes)
+	}
+
+	svc := *base.service
+	gen, err := NewWorkerArtifacts(&svc, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oneStage string
+	gen.beforeInstallRename = func(staging string) error {
+		oneStage = staging
+		return interruptedErr
+	}
+	if _, err := gen.PrepareLaunch(t.Context(), nil, nil); !errors.Is(err, interruptedErr) {
+		t.Fatalf("PrepareLaunch = %v, want %v", err, interruptedErr)
+	}
+	_ = gen.Close()
+	restarted.stageScanBudget = defaultStagingScanBudget
+	restarted.stageReclaimBudget = defaultStagingReclaimBudget
+	if _, err := scheduler.CheckNow(t.Context()); err != nil {
+		t.Fatalf("CheckNow() error = %v", err)
+	}
+	if _, err := os.Stat(oneStage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("CheckNow() did not reclaim abandoned staging %s: %v", oneStage, err)
 	}
 }

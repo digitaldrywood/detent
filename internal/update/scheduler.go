@@ -196,12 +196,26 @@ func NewScheduler(cfg SchedulerConfig) (*Scheduler, error) {
 	return scheduler, nil
 }
 
+func (s *Scheduler) reclaimWorkerStaging(ctx context.Context) {
+	if s == nil || s.cfg.WorkerArtifacts == nil {
+		return
+	}
+	report, err := s.cfg.WorkerArtifacts.ReclaimStaging(ctx)
+	if err != nil && ctx.Err() == nil {
+		s.cfg.Logger.Warn("reclaim abandoned worker staging failed", "error", err)
+	}
+	if report.ReclaimedItems > 0 {
+		s.cfg.Logger.Info("reclaimed abandoned worker staging", "items", report.ReclaimedItems, "bytes", report.ReclaimedBytes, "complete", report.Complete)
+	}
+}
+
 func (s *Scheduler) PrepareWorkers(ctx context.Context) error {
 	if s == nil || s.cfg.WorkerArtifacts == nil {
 		return nil
 	}
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
+	s.reclaimWorkerStaging(ctx)
 	_, err := s.prepareWorkersLocked(ctx)
 	if err != nil {
 		return err
@@ -317,6 +331,7 @@ func (s *Scheduler) CheckNow(ctx context.Context) (Status, error) {
 	if err := ctx.Err(); err != nil {
 		return Status{}, err
 	}
+	s.reclaimWorkerStaging(ctx)
 	if installed, pending := s.restartBehindControlLocked(); pending {
 		checkedAt := s.cfg.Now()
 		s.updateStatus(func(status *AutoStatus) {
