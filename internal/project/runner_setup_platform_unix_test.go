@@ -684,65 +684,96 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		}
 	})
 
-	t.Run("matching head with ignored dirty submodule helper", func(t *testing.T) {
-		subRepo := initWorkflowSourceRepo(t)
-		writeFile := func(dir, rel, content string) {
-			t.Helper()
-			full := filepath.Join(dir, rel)
-			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
+	t.Run("matching head with submodule helper", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			deinit bool
+		}{
+			{name: "ignored dirty submodule helper"},
+			{name: "deinitialized submodule helper", deinit: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				subRepo := initWorkflowSourceRepo(t)
+				writeFile := func(dir, rel, content string) {
+					t.Helper()
+					full := filepath.Join(dir, rel)
+					if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
 
-		committedSentinel := filepath.Join(t.TempDir(), "committed-submodule-ran")
-		writeFile(subRepo, "helper.sh", "#!/bin/sh\nprintf 'committed-submodule-ran\\n' >> "+committedSentinel+"\n")
-		runWorkflowSourceGit(t, subRepo, "add", "helper.sh")
-		runWorkflowSourceGit(t, subRepo, "commit", "-m", "add submodule helper")
+				committedSentinel := filepath.Join(t.TempDir(), "committed-submodule-ran")
+				writeFile(subRepo, "helper.sh", "#!/bin/sh\nprintf 'committed-submodule-ran\\n' >> "+committedSentinel+"\n")
+				runWorkflowSourceGit(t, subRepo, "add", "helper.sh")
+				runWorkflowSourceGit(t, subRepo, "commit", "-m", "add submodule helper")
 
-		repo := initWorkflowSourceRepo(t)
-		writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
-		writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
-		writeFile(repo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nif [ ! -f sub/helper.sh ]; then echo 'MODULE_NOT_FOUND: sub/helper.sh' >&2; exit 1; fi\nsh sub/helper.sh\n")
-		runWorkflowSourceGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", subRepo, "sub")
-		runWorkflowSourceGit(t, repo, "config", "submodule.sub.ignore", "all")
-		runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.sh", ".gitmodules", "sub")
-		runWorkflowSourceGit(t, repo, "commit", "-m", "commit hook with local submodule")
-		expectedHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+				repo := initWorkflowSourceRepo(t)
+				writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+				writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+				writeFile(repo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nif [ ! -f sub/helper.sh ]; then echo 'MODULE_NOT_FOUND: sub/helper.sh' >&2; exit 1; fi\nsh sub/helper.sh\n")
+				runWorkflowSourceGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", subRepo, "sub")
+				if !tc.deinit {
+					runWorkflowSourceGit(t, repo, "config", "submodule.sub.ignore", "all")
+				}
+				runWorkflowSourceGit(t, repo, "add", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.sh", ".gitmodules", "sub")
+				runWorkflowSourceGit(t, repo, "commit", "-m", "commit hook with local submodule")
+				expectedHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
 
-		editedSentinel := filepath.Join(t.TempDir(), "edited-submodule-ran")
-		subHelper := filepath.Join(repo, "sub", "helper.sh")
-		editedContent := "#!/bin/sh\nprintf 'edited-submodule-ran\\n' >> " + editedSentinel + "\n"
-		writeFile(repo, "sub/helper.sh", editedContent)
-		if status := strings.TrimSpace(runWorkflowSourceGit(t, repo, "status", "--porcelain=v1")); status != "" {
-			t.Fatalf("expected empty porcelain status with submodule.sub.ignore=all, status = %q", status)
-		}
+				subHelper := filepath.Join(repo, "sub", "helper.sh")
+				editedSentinel := filepath.Join(t.TempDir(), "edited-submodule-ran")
+				editedContent := "#!/bin/sh\nprintf 'edited-submodule-ran\\n' >> " + editedSentinel + "\n"
+				if tc.deinit {
+					runWorkflowSourceGit(t, repo, "submodule", "deinit", "-f", "sub")
+					if _, statErr := os.Stat(filepath.Join(repo, "sub", ".git")); !errors.Is(statErr, os.ErrNotExist) {
+						t.Fatalf("expected deinitialized submodule to omit .git, stat err = %v", statErr)
+					}
+					if _, statErr := os.Stat(subHelper); !errors.Is(statErr, os.ErrNotExist) {
+						t.Fatalf("expected deinitialized submodule to omit helper.sh, stat err = %v", statErr)
+					}
+				} else {
+					writeFile(repo, "sub/helper.sh", editedContent)
+				}
+				if status := strings.TrimSpace(runWorkflowSourceGit(t, repo, "status", "--porcelain=v1")); status != "" {
+					t.Fatalf("expected empty porcelain status, status = %q", status)
+				}
 
-		cfg := globalconfig.Project{
-			ID:          "project-matching-head-dirty-submodule",
-			Workdir:     repo,
-			Workflow:    "WORKFLOW.md",
-			WorkflowRef: "HEAD",
-		}
-		localStore := &memoryRunnerSetupStore{}
-		setup := NewRunnerSetup("runner-one", localStore, nil)
+				cfg := globalconfig.Project{
+					ID:          "project-matching-head-submodule-" + strings.ReplaceAll(tc.name, " ", "-"),
+					Workdir:     repo,
+					Workflow:    "WORKFLOW.md",
+					WorkflowRef: "HEAD",
+				}
+				localStore := &memoryRunnerSetupStore{}
+				setup := NewRunnerSetup("runner-one", localStore, nil)
 
-		if err := setup.Prepare(t.Context(), cfg); err != nil {
-			t.Fatalf("Prepare() error = %v", err)
-		}
-		if got, readErr := os.ReadFile(committedSentinel); readErr != nil || string(got) != "committed-submodule-ran\n" {
-			t.Fatalf("committed submodule helper output = %q, want %q, err = %v", got, "committed-submodule-ran\n", readErr)
-		}
-		if _, statErr := os.Stat(editedSentinel); !errors.Is(statErr, os.ErrNotExist) {
-			t.Fatalf("locally edited submodule helper was executed (sentinel stat err = %v)", statErr)
-		}
-		if actualHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD")); actualHead != expectedHead {
-			t.Fatalf("checkout HEAD mutated: got %s, want %s", actualHead, expectedHead)
-		}
-		if got, readErr := os.ReadFile(subHelper); readErr != nil || string(got) != editedContent {
-			t.Fatalf("edited submodule helper was modified: %q, want %q, err = %v", got, editedContent, readErr)
+				if err := setup.Prepare(t.Context(), cfg); err != nil {
+					t.Fatalf("Prepare() error = %v", err)
+				}
+				if got, readErr := os.ReadFile(committedSentinel); readErr != nil || string(got) != "committed-submodule-ran\n" {
+					t.Fatalf("committed submodule helper output = %q, want %q, err = %v", got, "committed-submodule-ran\n", readErr)
+				}
+				if actualHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD")); actualHead != expectedHead {
+					t.Fatalf("checkout HEAD mutated: got %s, want %s", actualHead, expectedHead)
+				}
+				if tc.deinit {
+					if _, statErr := os.Stat(filepath.Join(repo, "sub", ".git")); !errors.Is(statErr, os.ErrNotExist) {
+						t.Fatalf("deinitialized submodule was reinitialized (.git stat err = %v)", statErr)
+					}
+					if _, statErr := os.Stat(subHelper); !errors.Is(statErr, os.ErrNotExist) {
+						t.Fatalf("deinitialized submodule checkout was populated (helper stat err = %v)", statErr)
+					}
+				} else {
+					if _, statErr := os.Stat(editedSentinel); !errors.Is(statErr, os.ErrNotExist) {
+						t.Fatalf("locally edited submodule helper was executed (sentinel stat err = %v)", statErr)
+					}
+					if got, readErr := os.ReadFile(subHelper); readErr != nil || string(got) != editedContent {
+						t.Fatalf("edited submodule helper was modified: %q, want %q, err = %v", got, editedContent, readErr)
+					}
+				}
+			})
 		}
 	})
 
@@ -1269,6 +1300,48 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 					t.Fatalf("log leaked multiline quoted secret continuation %q: %s", tc.shortTail, logs.String())
 				}
 			})
+		}
+	})
+
+	t.Run("multiline netrc password spanning truncation boundary", func(t *testing.T) {
+		root := t.TempDir()
+		cfg := globalconfig.Project{ID: "project-diag-netrc-trunc", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+		if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const netrcPassword = "netrc99"
+		machineLine := "machine registry.example.org\n"
+		netrcRest := "  login build\n  password " + netrcPassword + "\n"
+		tailPadLen := runnerSetupOutputLimit - len(netrcRest) - len(boundaryTailErr) - 10
+		tailPad := strings.Repeat("pad ", (tailPadLen-1)/4)
+		tailPad += strings.Repeat(" ", tailPadLen-1-len(tailPad)) + "\n"
+		payload := strings.Repeat("p", 200) + "\n" + machineLine + netrcRest + tailPad + boundaryTailErr
+		if err := os.WriteFile(filepath.Join(root, "netrc-stderr.txt"), []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat netrc-stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		setup := NewRunnerSetup("runner-diag", nil, logger)
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("expected setup failure")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+			t.Fatalf("error missing later diagnostic: %q", msg)
+		}
+		if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+			t.Fatalf("log missing later diagnostic: %s", logs.String())
+		}
+		if strings.Contains(msg, netrcPassword) {
+			t.Fatalf("error leaked truncated netrc password %q: %q", netrcPassword, msg)
+		}
+		if strings.Contains(logs.String(), netrcPassword) {
+			t.Fatalf("log leaked truncated netrc password %q: %s", netrcPassword, logs.String())
 		}
 	})
 

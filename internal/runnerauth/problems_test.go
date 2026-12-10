@@ -135,6 +135,8 @@ func TestProblemDetails(t *testing.T) {
 		{"npmrc unscoped _auth", "_auth=dXNlcjpwdw==\nError: MODULE_NOT_FOUND", "dXNlcjpwdw==", "MODULE_NOT_FOUND"},
 		{"netrc password", "machine registry.example.org login build password fixture-pass\nError: MODULE_NOT_FOUND", "fixture-pass", "MODULE_NOT_FOUND"},
 		{"netrc multiline password", "machine registry.example.org\n  login build\n  password netrc-ml-pass\nError: MODULE_NOT_FOUND", "netrc-ml-pass", "MODULE_NOT_FOUND"},
+		{"netrc truncated machine line", "[output truncated]\n  login build\n  password netrc-trunc-pass\nError: MODULE_NOT_FOUND", "netrc-trunc-pass", "MODULE_NOT_FOUND"},
+		{"netrc truncated standalone password line", "[output truncated]\n  password netrc-only-pass\nError: MODULE_NOT_FOUND", "netrc-only-pass", "MODULE_NOT_FOUND"},
 		{"netrc default password", "default login build password netrc-def-pass\nError: MODULE_NOT_FOUND", "netrc-def-pass", "MODULE_NOT_FOUND"},
 		{"bounded", strings.Repeat("error ", 600), "", ""},
 	} {

@@ -180,6 +180,7 @@ var problemSecrets = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\B--cookie(?:=|[ \t]+)` + problemSecretShellValue),
 	regexp.MustCompile(`\B-b[ \t]*` + problemCookiePair),
 	regexp.MustCompile(`(?i)\b(?:machine[ \t]+\S+|default)(?:\s+(?:login|account)[ \t]+\S+)*\s+password[ \t]+` + problemSecretShellValue),
+	regexp.MustCompile(`(?im)^[ \t]*(?:(?:login|account)[ \t]+\S+\s+)*password[ \t]+` + problemSecretShellValue),
 	regexp.MustCompile(`(?i)bearer\s+[^\s"']+`),
 	regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/?#"]+@`),
 	regexp.MustCompile(`(?:sk-[a-zA-Z0-9_-]+|gh[pousr]_[a-zA-Z0-9_]+|eyJ[a-zA-Z0-9_.=-]+)`),
