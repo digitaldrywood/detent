@@ -76,11 +76,12 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 	obs := runner.CapacityObservation{
 		Billing:      info.Billing,
 		AccountLabel: info.AccountLabel,
+		AccountState: info.AccountState,
 		AccountKnown: info.AccountKnown,
 		Status:       runner.CapacityStatus{Available: true, Detail: "Provider usage is diagnostic only"},
 	}
 	if infoErr == nil {
-		if info.Billing == "api_key" || (info.AccountKnown && info.AccountLabel == "" && info.Billing == "unknown") {
+		if info.Billing == "api_key" || info.AccountState == "signed_out" || (info.AccountKnown && info.AccountLabel == "" && info.Billing == "unknown") {
 			return obs, nil
 		}
 	}

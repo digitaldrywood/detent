@@ -614,6 +614,7 @@ export const ProviderCapacity = Schema.Struct({
   backend: Schema.String,
   account_alias: Schema.String,
   account_label: Schema.optional(Schema.String),
+  account_state: Schema.optional(Schema.Literals(["signed_in", "signed_out", "unknown"])),
   shared_account_alias: Schema.optional(Schema.String),
   models: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
   max_concurrent: Schema.optional(Schema.Number),

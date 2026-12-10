@@ -147,7 +147,9 @@ func TestRunnerProviderReports(t *testing.T) {
 				if test.file && !test.missing {
 					public := reports[0]
 					public.LocalBackends = nil
-					if !reflect.DeepEqual(public, explicit) {
+					want := explicit
+					want.AccountState = want.AccountStateValue()
+					if !reflect.DeepEqual(public, want) {
 						t.Fatalf("explicit report replaced: %+v", reports)
 					}
 				} else {
@@ -664,8 +666,8 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			AccountLabel: "old@example.com",
 			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
 		}}, []*runner.ProviderUsage{usage})
-		if reports[0].AccountLabel != "" || len(reports[0].UsageWindows) != 0 {
-			t.Fatalf("signed-out report = %+v, want empty label and windows", reports[0])
+		if reports[0].AccountLabel != "" || reports[0].AccountState != "signed_out" || len(reports[0].UsageWindows) != 0 {
+			t.Fatalf("signed-out report = %+v, want signed_out with empty label and windows", reports[0])
 		}
 	})
 
@@ -682,8 +684,8 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			AccountLabel: "old@example.com",
 			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
 		}}, []*runner.ProviderUsage{usage})
-		if reports[0].AccountLabel != "new@example.com" || len(reports[0].UsageWindows) != 1 || reports[0].UsageWindows[0].Kind != "five_hour" || *reports[0].UsageWindows[0].PercentUsed != 12 {
-			t.Fatalf("switched report = %+v, want new@example.com with only five_hour 12%%", reports[0])
+		if reports[0].AccountLabel != "new@example.com" || reports[0].AccountState != "signed_in" || len(reports[0].UsageWindows) != 1 || reports[0].UsageWindows[0].Kind != "five_hour" || *reports[0].UsageWindows[0].PercentUsed != 12 {
+			t.Fatalf("switched report = %+v, want signed_in new@example.com with only five_hour 12%%", reports[0])
 		}
 	})
 
@@ -699,8 +701,8 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			Backend:      "codex",
 			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
 		}}, []*runner.ProviderUsage{signedOut})
-		if reports[0].AccountLabel != "" || len(reports[0].UsageWindows) != 0 {
-			t.Fatalf("unlabeled signed-out report = %+v, want empty label and windows", reports[0])
+		if reports[0].AccountLabel != "" || reports[0].AccountState != "signed_out" || len(reports[0].UsageWindows) != 0 {
+			t.Fatalf("unlabeled signed-out report = %+v, want signed_out with empty label and windows", reports[0])
 		}
 
 		signedIn := &runner.ProviderUsage{}
@@ -743,8 +745,53 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 			AccountLabel: "agy@example.com",
 			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
 		}}, []*runner.ProviderUsage{usage})
-		if reports[0].AccountLabel != "agy@example.com" || len(reports[0].UsageWindows) != 2 {
-			t.Fatalf("agy file report = %+v, want agy@example.com with both weekly and five_hour", reports[0])
+		if reports[0].AccountLabel != "agy@example.com" || reports[0].AccountState != "signed_in" || len(reports[0].UsageWindows) != 2 {
+			t.Fatalf("agy file report = %+v, want signed_in agy@example.com with both weekly and five_hour", reports[0])
+		}
+	})
+
+	t.Run("signed-in, signed-out separately named claude, and failed-probe reports carry explicit account_state", func(t *testing.T) {
+		usage := &runner.ProviderUsage{}
+		backends := []workflowconfig.AgentBackend{
+			{ID: "claude", Kind: workflowconfig.AgentBackendClaudeCode},
+			{ID: "claude-design", Kind: workflowconfig.AgentBackendClaudeCode},
+			{ID: "antigravity", Kind: workflowconfig.AgentBackendAntigravity},
+		}
+		initial := []providercapacity.Report{
+			{Provider: "anthropic", Backend: "claude", AccountAlias: "runner", Models: []string{"sonnet"}, Availability: "unknown", ObservedAt: now},
+			{Provider: "anthropic", Backend: "claude-design", AccountAlias: "runner", Models: []string{"sonnet"}, Availability: "unknown", ObservedAt: now},
+			{Provider: "antigravity", Backend: "antigravity", AccountAlias: "runner", Models: []string{"gemini"}, Availability: "unknown", ObservedAt: now},
+		}
+		reports := withProviderAccount(t.Context(), initial, backends, func(_ context.Context, cfg workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
+			switch cfg.ID {
+			case "claude":
+				return runner.AgentAccountInfo{Billing: "subscription", AccountLabel: "claude@example.com", AccountState: "signed_in", AccountKnown: true}, nil
+			case "claude-design":
+				return runner.AgentAccountInfo{Billing: "unknown", AccountState: "signed_out", AccountKnown: true}, nil
+			default:
+				return runner.AgentAccountInfo{Billing: "unknown", AccountState: "unknown"}, errors.New("probe failed")
+			}
+		}, []*runner.ProviderUsage{usage})
+		reports = withProviderUsage(reports, []*runner.ProviderUsage{usage})
+		if err := providercapacity.Validate(reports); err != nil {
+			t.Fatalf("Validate(reports) = %v", err)
+		}
+		raw, err := json.Marshal(reports)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded []providercapacity.Report
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if decoded[0].AccountState != "signed_in" || decoded[0].AccountLabel != "claude@example.com" {
+			t.Fatalf("claude report = %+v, want signed_in claude@example.com", decoded[0])
+		}
+		if decoded[1].AccountState != "signed_out" || decoded[1].AccountLabel != "" {
+			t.Fatalf("claude-design report = %+v, want signed_out with empty label", decoded[1])
+		}
+		if decoded[2].AccountState != "unknown" || decoded[2].AccountLabel != "" {
+			t.Fatalf("antigravity failed-probe report = %+v, want unknown with empty label", decoded[2])
 		}
 	})
 }

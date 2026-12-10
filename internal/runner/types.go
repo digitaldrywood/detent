@@ -279,6 +279,7 @@ type AgentBillingProvider interface {
 type AgentAccountInfo struct {
 	Billing      string
 	AccountLabel string
+	AccountState string
 	AccountKnown bool
 }
 

@@ -75,7 +75,7 @@ ORDER BY selected.runner_id,selected.backend,selected.position`, tx.Organization
 }
 
 func RunnerProviderReports(ctx context.Context, tx pgcore.Transaction, runnerID string) ([]providercapacity.Report, error) {
-	rows, err := tx.DB.Query(ctx, `SELECT backend,provider,account_alias,account_label,shared_account_alias,billing,max_concurrent,availability,observed_at,reset_at FROM runner_provider_reports WHERE organization_id=$1 AND runner_id=$2 ORDER BY backend`, tx.Organization, runnerID)
+	rows, err := tx.DB.Query(ctx, `SELECT backend,provider,account_alias,account_label,account_state,shared_account_alias,billing,max_concurrent,availability,observed_at,reset_at FROM runner_provider_reports WHERE organization_id=$1 AND runner_id=$2 ORDER BY backend`, tx.Organization, runnerID)
 	if err != nil {
 		return nil, pgcore.MapError(ctx, err)
 	}
@@ -85,7 +85,7 @@ func RunnerProviderReports(ctx context.Context, tx pgcore.Transaction, runnerID 
 	for rows.Next() {
 		var report providercapacity.Report
 		var resetAt pgtype.Timestamptz
-		if err := rows.Scan(&report.Backend, &report.Provider, &report.AccountAlias, &report.AccountLabel, &report.SharedAccountAlias, &report.Billing, &report.MaxConcurrent, &report.Availability, &report.ObservedAt, &resetAt); err != nil {
+		if err := rows.Scan(&report.Backend, &report.Provider, &report.AccountAlias, &report.AccountLabel, &report.AccountState, &report.SharedAccountAlias, &report.Billing, &report.MaxConcurrent, &report.Availability, &report.ObservedAt, &resetAt); err != nil {
 			return nil, pgcore.MapError(ctx, err)
 		}
 		if resetAt.Valid {
@@ -323,14 +323,15 @@ func upsertRunnerProviderReports(ctx context.Context, tx pgcore.Transaction, tab
 			provider=EXCLUDED.provider,
 			account_alias=EXCLUDED.account_alias,
 			account_label=EXCLUDED.account_label,
+			account_state=EXCLUDED.account_state,
 			shared_account_alias=EXCLUDED.shared_account_alias,
 			billing=EXCLUDED.billing,
 			max_concurrent=EXCLUDED.max_concurrent,
 			availability=EXCLUDED.availability,
 			observed_at=EXCLUDED.observed_at,
 			reset_at=EXCLUDED.reset_at
-		WHERE (runner_provider_reports.provider,runner_provider_reports.account_alias,runner_provider_reports.account_label,runner_provider_reports.shared_account_alias,runner_provider_reports.billing,runner_provider_reports.max_concurrent,runner_provider_reports.availability,runner_provider_reports.observed_at,runner_provider_reports.reset_at)
-			IS DISTINCT FROM (EXCLUDED.provider,EXCLUDED.account_alias,EXCLUDED.account_label,EXCLUDED.shared_account_alias,EXCLUDED.billing,EXCLUDED.max_concurrent,EXCLUDED.availability,EXCLUDED.observed_at,EXCLUDED.reset_at)`
+		WHERE (runner_provider_reports.provider,runner_provider_reports.account_alias,runner_provider_reports.account_label,runner_provider_reports.account_state,runner_provider_reports.shared_account_alias,runner_provider_reports.billing,runner_provider_reports.max_concurrent,runner_provider_reports.availability,runner_provider_reports.observed_at,runner_provider_reports.reset_at)
+			IS DISTINCT FROM (EXCLUDED.provider,EXCLUDED.account_alias,EXCLUDED.account_label,EXCLUDED.account_state,EXCLUDED.shared_account_alias,EXCLUDED.billing,EXCLUDED.max_concurrent,EXCLUDED.availability,EXCLUDED.observed_at,EXCLUDED.reset_at)`
 	if _, err := tx.DB.Exec(ctx, query, args...); err != nil {
 		return pgcore.MapError(ctx, err)
 	}

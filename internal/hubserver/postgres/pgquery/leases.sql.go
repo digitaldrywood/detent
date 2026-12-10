@@ -1356,7 +1356,7 @@ func (q *Queries) LeaseMutationFacts(ctx context.Context, arg LeaseMutationFacts
 }
 
 const leaseMutationReservation = `-- name: LeaseMutationReservation :many
-SELECT r.organization_id, r.lease_id, r.requirement_role, r.requirement_backend, r.requirement_model, r.provider, r.backend, r.account_alias, r.shared_account_alias, r.billing, r.max_concurrent, r.availability, r.observed_at, r.reset_at, r.reason, r.account_label,c.kind, c.position, c.model_id, c.has_detail, c.label, c.model_provider, c.is_default, c.default_reasoning_effort, c.legacy, c.effort, c.window_kind, c.percent_used, c.window_reset_at, c.window_observed_at
+SELECT r.organization_id, r.lease_id, r.requirement_role, r.requirement_backend, r.requirement_model, r.provider, r.backend, r.account_alias, r.shared_account_alias, r.billing, r.max_concurrent, r.availability, r.observed_at, r.reset_at, r.reason, r.account_label, r.account_state,c.kind, c.position, c.model_id, c.has_detail, c.label, c.model_provider, c.is_default, c.default_reasoning_effort, c.legacy, c.effort, c.window_kind, c.percent_used, c.window_reset_at, c.window_observed_at
 FROM provider_reservations r
 CROSS JOIN LATERAL (
  SELECT 0::integer AS kind,0::integer AS position,''::text AS model_id,false AS has_detail,
@@ -1425,6 +1425,7 @@ func (q *Queries) LeaseMutationReservation(ctx context.Context, arg LeaseMutatio
 			&i.ProviderReservation.ResetAt,
 			&i.ProviderReservation.Reason,
 			&i.ProviderReservation.AccountLabel,
+			&i.ProviderReservation.AccountState,
 			&i.Kind,
 			&i.Position,
 			&i.ModelID,

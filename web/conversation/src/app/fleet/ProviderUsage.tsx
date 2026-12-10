@@ -132,7 +132,9 @@ export function deduplicateProviderCapacities(capacities: readonly ProviderCapac
     const aliasKey = (entry.shared_account_alias || entry.account_alias).trim().toLowerCase();
     const labelKey = entry.account_label?.trim().toLowerCase() ?? "";
     let identityKey: string;
-    if (labelKey) {
+    if (entry.account_state === "signed_out") {
+      identityKey = `${providerKey}::signed_out:${aliasKey}:${entry.backend.trim()}`;
+    } else if (labelKey) {
       identityKey = `${providerKey}::label:${labelKey}`;
     } else {
       const labels = labelsByProviderAlias.get(`${providerKey}::${aliasKey}`);
@@ -173,6 +175,10 @@ export function deduplicateProviderCapacities(capacities: readonly ProviderCapac
     const primary = sorted[0]!;
     const aliases = [...new Set(sorted.map((item) => item.backend).filter((backend) => backend !== primary.backend))];
     const accountLabel = sorted.map((item) => item.account_label?.trim()).find((label): label is string => Boolean(label));
+    const accountState = accountLabel
+      ? "signed_in"
+      : sorted.map((item) => item.account_state).find((state) => state === "signed_out" || state === "signed_in")
+        ?? sorted.map((item) => item.account_state).find((state) => state !== undefined);
     const mergedWindows = new Map<string, UsageWindow>();
     for (const item of sorted) {
       for (const window of item.usage_windows ?? []) {
@@ -195,6 +201,7 @@ export function deduplicateProviderCapacities(capacities: readonly ProviderCapac
         billing,
         observed_at: latestObserved,
         ...(accountLabel ? { account_label: accountLabel } : {}),
+        ...(accountState ? { account_state: accountState } : {}),
         ...(usageWindows.length > 0 ? { usage_windows: usageWindows } : {}),
       },
       aliases,
@@ -408,8 +415,9 @@ export function ProviderCapacityCell({
   const windows = capacity.billing === "api_key" ? [] : capacity.usage_windows ?? [];
   const freshness = providerFreshnessInfo(capacity, current);
 
+  const accountText = accountDisplayText(capacity);
   const summaryParts = [billingLabel(capacity)];
-  if (capacity.account_label) summaryParts.push(capacity.account_label);
+  if (accountText) summaryParts.push(accountText);
   if (aliases.length > 0) summaryParts.push(`${aliases.length === 1 ? "Alias" : "Aliases"}: ${aliases.join(", ")}`);
   const cellAriaLabel = `${capacity.backend} · ${summaryParts.join(" · ")}`;
   const triggerClass = cn(
@@ -425,9 +433,9 @@ export function ProviderCapacityCell({
         </span>
         <span className="text-muted-foreground">{billingLabel(capacity)}</span>
       </div>
-      {capacity.account_label ? (
+      {accountText ? (
         <div className="text-muted-foreground">
-          Account: <span className="text-popover-foreground">{capacity.account_label}</span>
+          Account: <span className="text-popover-foreground">{accountText}</span>
         </div>
       ) : null}
       {aliases.length > 0 ? (
@@ -551,6 +559,11 @@ export function ProviderCapacityCell({
             </div>
           ) : capacity.account_label ? (
             <span className="max-w-28 truncate text-muted-foreground">{capacity.account_label}</span>
+          ) : capacity.account_state === "signed_out" ? (
+            <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+              <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-warning" />
+              <span>Not signed in</span>
+            </span>
           ) : (
             <span className="inline-flex items-center gap-1.5 text-muted-foreground">
               <span
@@ -596,6 +609,15 @@ export function ProviderUsage({ capacity, now }: { readonly capacity: ProviderCa
       </li>;
     })}
   </ul>;
+}
+
+export function accountDisplayText(capacity: ProviderCapacity): string | null {
+  const label = capacity.account_label?.trim();
+  if (label) return label;
+  if (capacity.account_state === "signed_out") return "Not signed in";
+  if (capacity.account_state === "unknown") return "Account unknown";
+  if (capacity.account_state === "signed_in") return "Signed in";
+  return null;
 }
 
 export function billingLabel(capacity: ProviderCapacity): string {

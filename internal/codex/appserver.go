@@ -304,6 +304,13 @@ func (a Account) BillingBasis() string {
 	}
 }
 
+func (a Account) AccountState() string {
+	if strings.TrimSpace(a.Email) != "" || strings.TrimSpace(a.Type) != "" {
+		return "signed_in"
+	}
+	return "signed_out"
+}
+
 type UpdateHandler func(Update) error
 
 type UpdateType string
@@ -721,6 +728,7 @@ func (s *AppServer) ReadCapacity(ctx context.Context) (observation runner.Capaci
 	}
 	observation.Billing = account.BillingBasis()
 	observation.AccountLabel = account.Email
+	observation.AccountState = account.AccountState()
 	observation.AccountKnown = true
 	if !account.SubscriptionBased() {
 		return observation, runner.ErrCapacityReadUnsupported

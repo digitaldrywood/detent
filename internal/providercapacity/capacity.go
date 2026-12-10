@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/mail"
 	"os"
 	"regexp"
 	"slices"
@@ -175,6 +176,7 @@ type Report struct {
 	Backend            string         `json:"backend"`
 	AccountAlias       string         `json:"account_alias"`
 	AccountLabel       string         `json:"account_label,omitempty"`
+	AccountState       string         `json:"account_state,omitempty"`
 	SharedAccountAlias string         `json:"shared_account_alias,omitempty"`
 	Models             []string       `json:"models"`
 	ModelDetails       []ModelDetail  `json:"model_details,omitempty"`
@@ -215,6 +217,12 @@ func Validate(reports []Report) error {
 		}
 		if !ValidAccountLabel(r.AccountLabel) {
 			return errors.New("provider account label must be a bounded single-line identifier")
+		}
+		if !ValidAccountState(r.AccountState) {
+			return errors.New("provider account state must be signed_in, signed_out or unknown")
+		}
+		if r.AccountState == "signed_out" && r.AccountLabel != "" {
+			return errors.New("signed-out provider report must not carry an account label")
 		}
 		if seen[r.Backend] {
 			return errors.New("each backend must identify exactly one local account")
@@ -384,6 +392,38 @@ func ValidAccountLabel(label string) bool {
 		}
 	}
 	return true
+}
+
+func ValidAccountEmail(label string) bool {
+	if label == "" || !ValidAccountLabel(label) {
+		return false
+	}
+	if strings.ContainsAny(label, " \t\r\n<>\"'\\;,:") {
+		return false
+	}
+	addr, err := mail.ParseAddress(label)
+	if err != nil || addr.Name != "" || addr.Address != label {
+		return false
+	}
+	local, domain, ok := strings.Cut(addr.Address, "@")
+	if !ok || local == "" || domain == "" || !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") || strings.Contains(domain, "..") {
+		return false
+	}
+	return true
+}
+
+func ValidAccountState(state string) bool {
+	return slices.Contains([]string{"", "signed_in", "signed_out", "unknown"}, state)
+}
+
+func (r Report) AccountStateValue() string {
+	if r.AccountState != "" {
+		return r.AccountState
+	}
+	if r.AccountLabel != "" {
+		return "signed_in"
+	}
+	return "unknown"
 }
 
 func ValidBilling(billing string) bool {
