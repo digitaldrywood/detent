@@ -40,11 +40,11 @@ type SchedulerConfig struct {
 
 	RefreshProjects          func(context.Context, *Scheduler) error
 	ProjectCheckoutRetention func() *workspace.ProjectCheckoutRetention
-	Skills                func(project string) []skills.ProviderSkill
-	PrepareProject        func(context.Context, string) error
-	RunnerSetupDeclared   func(context.Context, string) *bool
-	UpdateOwner           func(context.Context, *runnerauth.UpdateRequest) *runnerauth.UpdateObservation
-	CapacityConfiguration func(context.Context, *runnerauth.CapacityRequest) *runnerauth.CapacityConfig
+	Skills                   func(project string) []skills.ProviderSkill
+	PrepareProject           func(context.Context, string) error
+	RunnerSetupDeclared      func(context.Context, string) *bool
+	UpdateOwner              func(context.Context, *runnerauth.UpdateRequest) *runnerauth.UpdateObservation
+	CapacityConfiguration    func(context.Context, *runnerauth.CapacityRequest) *runnerauth.CapacityConfig
 	// LocalChecks are startup observations by local project, reused by the heartbeat owner.
 	LocalChecks        map[string]runnerauth.LocalChecks
 	GitHubDiscovery    func(context.Context, tracker.GitHubDiscovery) (tracker.GitHubDiscoveryPage, error)
@@ -77,48 +77,48 @@ type Scheduler struct {
 
 	storageConstraint func(context.Context) string
 
-	hostMetrics           *hostmetrics.Collector
-	hostMetricsMu         sync.Mutex
+	hostMetrics              *hostmetrics.Collector
+	hostMetricsMu            sync.Mutex
 	refreshProjects          func(context.Context, *Scheduler) error
 	projectCheckoutRetention func() *workspace.ProjectCheckoutRetention
-	projectsMu            sync.RWMutex
-	skills                func(project string) []skills.ProviderSkill
-	projectConfiguration  func(context.Context, string, *runnerauth.ProjectConfigurationRequest) runnerauth.ProjectConfiguration
-	prepareProject        func(context.Context, string) error
-	runnerSetupDeclared   func(context.Context, string) *bool
-	claimAdmission        func() (func(), bool)
-	updateOwner           func(context.Context, *runnerauth.UpdateRequest) *runnerauth.UpdateObservation
-	capacityConfiguration func(context.Context, *runnerauth.CapacityRequest) *runnerauth.CapacityConfig
-	localChecks           map[string]runnerauth.LocalChecks
-	nativeAdmissions      map[string]tracker.NativeAdmissionObservation
-	githubDiscovery       func(context.Context, tracker.GitHubDiscovery) (tracker.GitHubDiscoveryPage, error)
-	githubIntake          func(context.Context, string) (tracker.GitHubIssueSnapshot, error)
-	problems              func() []runnerauth.Problem
-	isolationReport       func(context.Context) (isolationpolicy.Report, []runnerauth.Problem)
-	lastIsolationAt       time.Time
-	lastIsolation         isolationpolicy.Report
-	providerReports       func() ([]providercapacity.Report, error)
-	claimPolicies         map[string]claimPolicy
-	nativeProjects        map[string]*NativeConnector
-	nativeClaims          map[string]nativeClaim
-	nativeHeartbeats      map[tracker.ProjectID]time.Time
-	configHeartbeats      map[tracker.ProjectID]time.Time
-	checkoutRepository    func(project string) string
-	reportedPolicies      map[string]string
-	client                *Client
-	machine               Machine
-	heartbeatInterval     time.Duration
-	leaseTTL              time.Duration
-	now                   func() time.Time
-	sessionID             func() (string, error)
-	mu                    sync.Mutex
-	nativeHeartbeatMu     map[tracker.ProjectID]*sync.Mutex
-	claims                map[string]tracker.Lease
-	leaseHold             func(context.Context) (func(), error)
-	leaseHoldRelease      func()
-	leaseHoldPending      chan struct{}
-	nativeFetches         int
-	githubBatchRunning    bool
+	projectsMu               sync.RWMutex
+	skills                   func(project string) []skills.ProviderSkill
+	projectConfiguration     func(context.Context, string, *runnerauth.ProjectConfigurationRequest) runnerauth.ProjectConfiguration
+	prepareProject           func(context.Context, string) error
+	runnerSetupDeclared      func(context.Context, string) *bool
+	claimAdmission           func() (func(), bool)
+	updateOwner              func(context.Context, *runnerauth.UpdateRequest) *runnerauth.UpdateObservation
+	capacityConfiguration    func(context.Context, *runnerauth.CapacityRequest) *runnerauth.CapacityConfig
+	localChecks              map[string]runnerauth.LocalChecks
+	nativeAdmissions         map[string]tracker.NativeAdmissionObservation
+	githubDiscovery          func(context.Context, tracker.GitHubDiscovery) (tracker.GitHubDiscoveryPage, error)
+	githubIntake             func(context.Context, string) (tracker.GitHubIssueSnapshot, error)
+	problems                 func() []runnerauth.Problem
+	isolationReport          func(context.Context) (isolationpolicy.Report, []runnerauth.Problem)
+	lastIsolationAt          time.Time
+	lastIsolation            isolationpolicy.Report
+	providerReports          func() ([]providercapacity.Report, error)
+	claimPolicies            map[string]claimPolicy
+	nativeProjects           map[string]*NativeConnector
+	nativeClaims             map[string]nativeClaim
+	nativeHeartbeats         map[tracker.ProjectID]time.Time
+	configHeartbeats         map[tracker.ProjectID]time.Time
+	checkoutRepository       func(project string) string
+	reportedPolicies         map[string]string
+	client                   *Client
+	machine                  Machine
+	heartbeatInterval        time.Duration
+	leaseTTL                 time.Duration
+	now                      func() time.Time
+	sessionID                func() (string, error)
+	mu                       sync.Mutex
+	nativeHeartbeatMu        map[tracker.ProjectID]*sync.Mutex
+	claims                   map[string]tracker.Lease
+	leaseHold                func(context.Context) (func(), error)
+	leaseHoldRelease         func()
+	leaseHoldPending         chan struct{}
+	nativeFetches            int
+	githubBatchRunning       bool
 }
 
 func (s *Scheduler) PauseController() func() {
@@ -162,20 +162,20 @@ func NewScheduler(client *Client, config SchedulerConfig) (*Scheduler, error) {
 
 		refreshProjects:          config.RefreshProjects,
 		projectCheckoutRetention: config.ProjectCheckoutRetention,
-		prepareProject:        config.PrepareProject,
-		runnerSetupDeclared:   config.RunnerSetupDeclared,
-		skills:                config.Skills,
-		capacityConfiguration: config.CapacityConfiguration,
-		updateOwner:           config.UpdateOwner,
-		localChecks:           config.LocalChecks,
-		nativeAdmissions:      make(map[string]tracker.NativeAdmissionObservation),
-		githubIntake:          config.GitHubIntake,
-		githubDiscovery:       config.GitHubDiscovery,
-		problems:              config.Problems,
-		isolationReport:       config.IsolationReport,
-		providerReports:       config.ProviderReports,
-		claimPolicies:         make(map[string]claimPolicy),
-		client:                client, machine: config.Machine, heartbeatInterval: config.HeartbeatInterval,
+		prepareProject:           config.PrepareProject,
+		runnerSetupDeclared:      config.RunnerSetupDeclared,
+		skills:                   config.Skills,
+		capacityConfiguration:    config.CapacityConfiguration,
+		updateOwner:              config.UpdateOwner,
+		localChecks:              config.LocalChecks,
+		nativeAdmissions:         make(map[string]tracker.NativeAdmissionObservation),
+		githubIntake:             config.GitHubIntake,
+		githubDiscovery:          config.GitHubDiscovery,
+		problems:                 config.Problems,
+		isolationReport:          config.IsolationReport,
+		providerReports:          config.ProviderReports,
+		claimPolicies:            make(map[string]claimPolicy),
+		client:                   client, machine: config.Machine, heartbeatInterval: config.HeartbeatInterval,
 		leaseTTL: config.LeaseTTL, now: now, sessionID: sessionID, claims: make(map[string]tracker.Lease),
 		nativeProjects: make(map[string]*NativeConnector), nativeClaims: make(map[string]nativeClaim), nativeHeartbeats: make(map[tracker.ProjectID]time.Time),
 		checkoutRepository: config.CheckoutRepository,

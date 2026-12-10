@@ -19,11 +19,11 @@ const maxAttemptRetentionScans = 32
 // RetentionRequest supplies authoritative tracker and process ownership evidence.
 // Missing or failed evidence never authorizes deleting a workspace or scratch.
 type RetentionRequest struct {
-	Now          time.Time
-	Organization string
-	Project      string
-	Active       []Issue
-	ActivePaths  []string
+	Now              time.Time
+	Organization     string
+	Project          string
+	Active           []Issue
+	ActivePaths      []string
 	Completed        func(context.Context, []Issue) (map[string]time.Time, error)
 	ScratchState     func(context.Context, string) (registered, terminal bool, err error)
 	ProjectCheckouts *ProjectCheckoutRetention

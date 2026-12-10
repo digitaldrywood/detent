@@ -140,8 +140,8 @@ type checkoutRetentionRootState struct {
 }
 
 var checkoutRetentionRoots = struct {
-	mu      sync.Mutex
-	byRoot  map[string]*checkoutRetentionRootState
+	mu     sync.Mutex
+	byRoot map[string]*checkoutRetentionRootState
 }{byRoot: make(map[string]*checkoutRetentionRootState)}
 
 func checkoutRetentionStateFor(canonicalRoot string) *checkoutRetentionRootState {
@@ -196,7 +196,7 @@ func sweepProjectCheckouts(
 	scanWorkspacePaths workspaceProcessScanner,
 	clones *RemovalTotal,
 	staging *RemovalTotal,
-) error {
+) (resultErr error) {
 	if strings.TrimSpace(cfg.WorkspaceRoot) == "" {
 		return nil
 	}
@@ -218,7 +218,7 @@ func sweepProjectCheckouts(
 	if err != nil {
 		return err
 	}
-	defer func() { _ = root.Close() }()
+	defer func() { resultErr = errors.Join(resultErr, root.Close()) }()
 
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
