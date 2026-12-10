@@ -205,48 +205,25 @@ func (s *Store) RefuseRunnerLifecycle(ctx context.Context, id string, report run
 	if err != nil {
 		return err
 	}
-	var hasAccepted bool
-	if current != nil && current.ProcessID == report.ProcessID {
-		var fencedRefusedThrough int64
-		if err := s.db.QueryRow(ctx, `SELECT COALESCE((SELECT refused_through_sequence FROM runner_lifecycle_process_fences WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3),0)`, s.organization, id, report.ProcessID).Scan(&fencedRefusedThrough); err != nil {
-			return s.mapError(ctx, err)
-		}
-		if report.Sequence <= fencedRefusedThrough {
+	var oldestAccepted, retiredThrough, refusedThrough int64
+	var startRefused bool
+	if err := s.db.QueryRow(ctx, `SELECT COALESCE(t.sequence,0),
+ COALESCE(f.accepted_through_sequence,0),COALESCE(f.refused_through_sequence,0),COALESCE(f.start_refused,false)
+ FROM (SELECT MIN(sequence) AS sequence FROM runner_lifecycle_transitions
+       WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3 AND accepted_slot IS NOT NULL) t
+ LEFT JOIN runner_lifecycle_process_fences f ON f.organization_id=$1 AND f.runner_id=$2 AND f.process_id=$3`, s.organization, id, report.ProcessID).Scan(&oldestAccepted, &retiredThrough, &refusedThrough, &startRefused); err != nil {
+		return s.mapError(ctx, err)
+	}
+	hasAccepted := oldestAccepted > 0 || retiredThrough > 0
+	if oldestAccepted > 0 && report.Sequence < oldestAccepted || oldestAccepted == 0 && report.Sequence <= retiredThrough {
+		return nil
+	}
+	if report.Sequence == 1 && !hasAccepted {
+		if startRefused {
 			return nil
 		}
-		if report.Sequence < current.Sequence {
-			var minAccepted int64
-			if err := s.db.QueryRow(ctx, `SELECT COALESCE(MIN(sequence),0) FROM runner_lifecycle_transitions WHERE organization_id=$1 AND runner_id=$2 AND accepted_slot IS NOT NULL AND process_id=$3`, s.organization, id, report.ProcessID).Scan(&minAccepted); err != nil {
-				return s.mapError(ctx, err)
-			}
-			if minAccepted == 0 || report.Sequence < minAccepted {
-				return nil
-			}
-		}
-	} else {
-		var maxAccepted int64
-		var fencedRefusedThrough int64
-		var fencedStartRefused bool
-		if err := s.db.QueryRow(ctx, `SELECT
- GREATEST(
-  COALESCE((SELECT MAX(GREATEST(sequence,coalesced_through_sequence)) FROM runner_lifecycle_transitions WHERE organization_id=$1 AND runner_id=$2 AND accepted_slot IS NOT NULL AND process_id=$3),0),
-  COALESCE((SELECT accepted_through_sequence FROM runner_lifecycle_process_fences WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3),0)
- ),
- COALESCE((SELECT refused_through_sequence FROM runner_lifecycle_process_fences WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3),0),
- COALESCE((SELECT start_refused FROM runner_lifecycle_process_fences WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3),false)`, s.organization, id, report.ProcessID).Scan(&maxAccepted, &fencedRefusedThrough, &fencedStartRefused); err != nil {
-			return s.mapError(ctx, err)
-		}
-		hasAccepted = maxAccepted > 0
-		if hasAccepted && report.Sequence <= maxAccepted {
-			return nil
-		}
-		if report.Sequence == 1 && !hasAccepted {
-			if fencedStartRefused {
-				return nil
-			}
-		} else if report.Sequence <= fencedRefusedThrough {
-			return nil
-		}
+	} else if report.Sequence <= refusedThrough {
+		return nil
 	}
 	slots, err := s.refusalSlots(ctx, id)
 	if err != nil {
@@ -391,12 +368,11 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
 		next.processGeneration = generation + 1
 		next.rolloutGeneration = 0
 		if old != nil {
-			if _, err := s.db.Exec(ctx, `INSERT INTO runner_lifecycle_process_fences(organization_id,runner_id,process_id,accepted_through_sequence,refused_through_sequence)
- VALUES($1,$2,$3,$4,$5)
+			if _, err := s.db.Exec(ctx, `INSERT INTO runner_lifecycle_process_fences(organization_id,runner_id,process_id,accepted_through_sequence)
+ VALUES($1,$2,$3,$4)
  ON CONFLICT(organization_id,runner_id,process_id) DO UPDATE SET
- accepted_through_sequence=GREATEST(runner_lifecycle_process_fences.accepted_through_sequence,EXCLUDED.accepted_through_sequence),
- refused_through_sequence=GREATEST(runner_lifecycle_process_fences.refused_through_sequence,EXCLUDED.refused_through_sequence)`,
-				s.organization, id, old.ProcessID, old.Sequence, old.refusedThroughSequence); err != nil {
+ accepted_through_sequence=GREATEST(runner_lifecycle_process_fences.accepted_through_sequence,EXCLUDED.accepted_through_sequence)`,
+				s.organization, id, old.ProcessID, old.Sequence); err != nil {
 				return s.mapError(ctx, err)
 			}
 		}
