@@ -1052,9 +1052,19 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 	}
 	var prior conversationstore.Command
 	var priorFound bool
+	var pending int
 	err = s.config().TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
 		var err error
 		prior, priorFound, err = reader.Command(ctx, id, command.Key)
+		if err != nil || priorFound {
+			return err
+		}
+		if err := s.authorizeAccessScope(ctx, reader, scope, true); err != nil {
+			return err
+		}
+		if command.Kind != conversation.CommandContinue && command.Kind != conversation.CommandCancel {
+			pending, err = reader.PendingUserMessages(ctx, id)
+		}
 		return err
 	})
 	if err != nil {
@@ -1183,6 +1193,9 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 		if err := conversationRequireOwner(current.Execution.Owner, command.Expected); err != nil {
 			return nil, err
 		}
+		if s.config().ConversationDispatch == nil {
+			return nil, ConversationDispatchUnavailable()
+		}
 		message.Kind, message.Text, message.Data = conversation.MessageContinue, command.Text, CoordinatorConnectionData(ctx)
 		message.Delivery = conversation.DeliverySaved
 	case conversation.CommandRetry:
@@ -1231,6 +1244,9 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 		}
 		message.AttemptID, message.ThreadID, message.TurnID = "", "", ""
 		message.UpdatedAt = plan.Now
+		if current.WorkItemID != "" && !conversationExecutionLive(current.Execution.Status) && s.config().ConversationDispatch == nil {
+			return nil, ConversationDispatchUnavailable()
+		}
 
 	case conversation.CommandCancel:
 		if current.WorkItemID != "" {
@@ -1246,6 +1262,9 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 
 	if len(command.Attachments) > 0 {
 		err := s.config().TenantRepository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(reader tenantstore.Reader) error {
+			if err := s.authorizeConversationAttachmentPG(ctx, reader, scope, ConversationRecordToStore(current), true); err != nil {
+				return err
+			}
 			var err error
 			message.Attachments, err = loadCommandAttachmentsPG(ctx, reader, scope, id, command.Attachments, plan.Now)
 			return err
@@ -1253,6 +1272,10 @@ func (s *Server) commandPostConversationPG(ctx context.Context, scope hubauth.In
 		if err != nil {
 			return nil, TranslateConversationError(err)
 		}
+	}
+	if command.Kind != conversation.CommandContinue && command.Kind != conversation.CommandCancel && pending >= service.Config.ControlQueueSize {
+		service.Logger.Warn("conversation.queue_full", "conversation_id", id, "kind", command.Kind, "queued", pending, "limit", service.Config.ControlQueueSize)
+		return nil, ConversationQueueFull()
 	}
 	if command.Kind == conversation.CommandMessage || command.Kind == conversation.CommandAnswer || command.Kind == conversation.CommandInterrupt || command.Kind == conversation.CommandContinue || command.Kind == conversation.CommandRetry {
 		if err := PreparePGConversationMessage(ctx, plan, &message); err != nil {

@@ -602,7 +602,8 @@ func TestConversationRejectsReorderedWorkerReports(t *testing.T) {
 // written, and the same key succeeds once the queue drains.
 func TestConversationQueueOverflowPersistsNothing(t *testing.T) {
 	t.Parallel()
-	f := newConversationAPIFixture(t, &ConversationConfig{Enabled: true, ControlQueueSize: 3})
+	objects := &conversationContentFixture{}
+	f := newConversationAPIFixture(t, &ConversationConfig{Enabled: true, ControlQueueSize: 3, ArchiveContents: objects})
 	record := f.create(t, f.token, map[string]any{"title": "Bounded"}).Conversation
 	requireNativeStatus(t, f.link(t, f.token, record.ID, "link", true, "Bound the queue"), http.StatusOK)
 	for _, key := range []string{"q1", "q2", "q3"} {
@@ -623,9 +624,29 @@ func TestConversationQueueOverflowPersistsNothing(t *testing.T) {
 		}
 		return total
 	}
+	collaborationBytes := func() int64 {
+		t.Helper()
+		var used int64
+		if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			used, err = r.CollaborationBytes(t.Context())
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return used
+	}
 	before := count("SELECT count(*) FROM conversation_messages WHERE organization_id=$1 AND conversation_id=$2", record.ID)
+	beforePublications := objects.publications
+	beforeBytes := collaborationBytes()
 	overflow := conversation.Command{Key: "q4", Kind: conversation.CommandMessage, Text: "Too many"}
 	requireNativeError(t, f.command(t, f.token, record.ID, overflow), http.StatusServiceUnavailable, "queue_full")
+	if got := objects.publications; got != beforePublications {
+		t.Fatalf("queue_full uploaded %d objects; want 0", got-beforePublications)
+	}
+	if got := collaborationBytes(); got != beforeBytes {
+		t.Fatalf("queue_full changed collaboration_bytes from %d to %d", beforeBytes, got)
+	}
 	if got := count("SELECT count(*) FROM conversation_messages WHERE organization_id=$1 AND conversation_id=$2", record.ID); got != before {
 		t.Fatalf("messages = %d, want %d (queue_full must not append)", got, before)
 	}
