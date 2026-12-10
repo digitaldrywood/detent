@@ -22,6 +22,7 @@ type Lifecycle struct {
 	mu               sync.Mutex
 	report           runnerauth.LifecycleReport
 	activation       runnerauth.LifecycleCommand
+	pending          *runnerauth.LifecycleCommand
 	send             func(context.Context, runnerauth.LifecycleCommand) error
 }
 
@@ -80,6 +81,9 @@ func (l *Lifecycle) Drain(ctx context.Context) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.shutdownDraining = true
+	if err := l.reconcilePendingLocked(ctx, l.matchesPending(runnerauth.LifecycleDraining, "", "", "")); err != nil {
+		return err
+	}
 	if l.report.State != runnerauth.LifecycleReady {
 		return nil
 	}
@@ -89,6 +93,10 @@ func (l *Lifecycle) Drain(ctx context.Context) error {
 func (l *Lifecycle) Shutdown(ctx context.Context, reason string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	samePending := l.pending != nil && l.pending.State == runnerauth.LifecycleShuttingDown && l.pending.Reason == reason
+	if err := l.reconcilePendingLocked(ctx, samePending); err != nil {
+		return err
+	}
 	if l.report.State == runnerauth.LifecycleShuttingDown && l.report.Reason == reason {
 		return nil
 	}
@@ -99,7 +107,82 @@ func (l *Lifecycle) Shutdown(ctx context.Context, reason string) error {
 	return l.reportLocked(ctx, runnerauth.LifecycleShuttingDown, reason, target, "")
 }
 
+func isDefiniteLifecycleRejection(err error) (int, bool) {
+	var apiErr *api.APIError
+	if !errors.As(err, &apiErr) {
+		return 0, false
+	}
+	if apiErr.Status >= http.StatusBadRequest && apiErr.Status < http.StatusInternalServerError && apiErr.Status != http.StatusRequestTimeout {
+		return apiErr.Status, true
+	}
+	return apiErr.Status, false
+}
+
+func (l *Lifecycle) matchesPending(state runnerauth.LifecycleState, reason, target, requestID string) bool {
+	if l.pending == nil {
+		return false
+	}
+	return l.pending.State == state &&
+		l.pending.Reason == reason &&
+		l.pending.TargetVersion == target &&
+		l.pending.UpdateRequestID == requestID
+}
+
+func (l *Lifecycle) reconcilePendingLocked(ctx context.Context, failOnConflict bool) error {
+	if l.pending == nil {
+		return nil
+	}
+	err := l.sendCommandLocked(ctx, *l.pending)
+	if err == nil {
+		return nil
+	}
+	if !failOnConflict {
+		if status, definite := isDefiniteLifecycleRejection(err); definite && status == http.StatusConflict {
+			return nil
+		}
+	}
+	return err
+}
+
+func (l *Lifecycle) sendCommandLocked(ctx context.Context, command runnerauth.LifecycleCommand) error {
+	err := l.send(ctx, command)
+	var refusal *api.APIError
+	if command.State == runnerauth.LifecycleStarting && errors.As(err, &refusal) &&
+		refusal.Status == http.StatusConflict && refusal.Code == runnerauth.LifecycleStartGenerationChanged && refusal.CurrentRevision > 0 {
+		command.PreviousGeneration = int64(refusal.CurrentRevision)
+		err = l.send(ctx, command)
+	}
+	if err != nil {
+		if status, definite := isDefiniteLifecycleRejection(err); definite {
+			l.pending = nil
+			if status == http.StatusConflict {
+				l.report.Sequence = command.Sequence
+			}
+		} else {
+			pending := command
+			l.pending = &pending
+		}
+		return fmt.Errorf("report runner lifecycle: %w", err)
+	}
+	l.pending = nil
+	l.report = command.LifecycleReport
+	l.activation = runnerauth.LifecycleCommand{}
+	if command.State == runnerauth.LifecycleUpdating {
+		l.activation = command
+	}
+	return nil
+}
+
 func (l *Lifecycle) reportLocked(ctx context.Context, state runnerauth.LifecycleState, reason, target, requestID string) error {
+	if l.pending != nil {
+		same := l.matchesPending(state, reason, target, requestID)
+		if err := l.reconcilePendingLocked(ctx, same); err != nil {
+			return err
+		}
+		if same {
+			return nil
+		}
+	}
 	if state == runnerauth.LifecycleUpdating && l.activation.State == state && l.activation.Reason == reason &&
 		l.activation.TargetVersion == target && l.activation.UpdateRequestID == requestID {
 		if err := l.send(ctx, l.activation); err != nil {
@@ -114,38 +197,22 @@ func (l *Lifecycle) reportLocked(ctx context.Context, state runnerauth.Lifecycle
 	if state == runnerauth.LifecycleStartFailed {
 		next.ErrorCode = "startup_error"
 	}
-	command := runnerauth.LifecycleCommand{LifecycleReport: next, UpdateRequestID: requestID}
-	err := l.send(ctx, command)
-	var refusal *api.APIError
-	if state == runnerauth.LifecycleStarting && errors.As(err, &refusal) &&
-		refusal.Status == http.StatusConflict && refusal.Code == runnerauth.LifecycleStartGenerationChanged && refusal.CurrentRevision > 0 {
-		command.PreviousGeneration = int64(refusal.CurrentRevision)
-		err = l.send(ctx, command)
-	}
-	if err != nil {
-		if errors.As(err, &refusal) && refusal.Status == http.StatusConflict {
-			l.report.Sequence = next.Sequence
-		}
-		return fmt.Errorf("report runner lifecycle: %w", err)
-	}
-	l.report = next
-	l.activation = runnerauth.LifecycleCommand{}
-	if state == runnerauth.LifecycleUpdating {
-		l.activation = command
-	}
-	return nil
+	return l.sendCommandLocked(ctx, runnerauth.LifecycleCommand{LifecycleReport: next, UpdateRequestID: requestID})
 }
 
 func (l *Lifecycle) ObserveRouting(ctx context.Context, state string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.routingState = state
-	if l.shutdownDraining || (l.report.State != runnerauth.LifecycleReady && (l.report.State != runnerauth.LifecycleDraining || l.report.TargetVersion != "")) {
-		return nil
-	}
 	next := runnerauth.LifecycleReady
 	if state == "draining" || state == "disabled" {
 		next = runnerauth.LifecycleDraining
+	}
+	if err := l.reconcilePendingLocked(ctx, !l.shutdownDraining && l.matchesPending(next, "", "", "")); err != nil {
+		return err
+	}
+	if l.shutdownDraining || (l.report.State != runnerauth.LifecycleReady && (l.report.State != runnerauth.LifecycleDraining || l.report.TargetVersion != "")) {
+		return nil
 	}
 	if next == l.report.State {
 		return nil

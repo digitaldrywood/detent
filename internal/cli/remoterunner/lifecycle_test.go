@@ -2,6 +2,7 @@ package remoterunner
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"slices"
 	"testing"
@@ -155,6 +156,98 @@ func TestLifecycleReportsShutdownOnce(t *testing.T) {
 			}
 			if len(reports) != 1 || reports[0].State != runnerauth.LifecycleShuttingDown || reports[0].Reason != reason || reports[0].TargetVersion != target {
 				t.Fatalf("shutdown reports = %+v", reports)
+			}
+		})
+	}
+}
+
+func TestLifecycleReconcilesUncertainTransitionBeforeNextReport(t *testing.T) {
+	cases := []struct {
+		name               string
+		observeBeforeClose bool
+		conflictOnReplay   bool
+		wantStates         []runnerauth.LifecycleState
+		wantSequences      []int64
+	}{
+		{
+			name:          "drain response lost then shutdown replays drain first",
+			wantStates:    []runnerauth.LifecycleState{runnerauth.LifecycleStarting, runnerauth.LifecycleReady, runnerauth.LifecycleDraining, runnerauth.LifecycleShuttingDown},
+			wantSequences: []int64{1, 2, 3, 4},
+		},
+		{
+			name:               "drain response lost then observe routing reconciles before shutdown",
+			observeBeforeClose: true,
+			wantStates:         []runnerauth.LifecycleState{runnerauth.LifecycleStarting, runnerauth.LifecycleReady, runnerauth.LifecycleDraining, runnerauth.LifecycleShuttingDown},
+			wantSequences:      []int64{1, 2, 3, 4},
+		},
+		{
+			name:             "drain response lost and replay refused still advances shutdown sequence",
+			conflictOnReplay: true,
+			wantStates:       []runnerauth.LifecycleState{runnerauth.LifecycleStarting, runnerauth.LifecycleReady, runnerauth.LifecycleShuttingDown},
+			wantSequences:    []int64{1, 2, 4},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			committed := map[int64]runnerauth.LifecycleCommand{}
+			var accepted []runnerauth.LifecycleCommand
+			var sent []runnerauth.LifecycleCommand
+			dropped := false
+			owner := NewLifecycle("1.2.3", "revision", func(_ context.Context, command runnerauth.LifecycleCommand) error {
+				sent = append(sent, command)
+				if prev, ok := committed[command.Sequence]; ok {
+					if prev == command {
+						return nil
+					}
+					return &api.APIError{Status: http.StatusConflict}
+				}
+				if command.State == runnerauth.LifecycleDraining && !dropped {
+					dropped = true
+					if !tc.conflictOnReplay {
+						committed[command.Sequence] = command
+						accepted = append(accepted, command)
+					}
+					return io.ErrUnexpectedEOF
+				}
+				if command.State == runnerauth.LifecycleDraining && tc.conflictOnReplay {
+					return &api.APIError{Status: http.StatusConflict}
+				}
+				committed[command.Sequence] = command
+				accepted = append(accepted, command)
+				return nil
+			})
+			if err := owner.Report(t.Context(), runnerauth.LifecycleStarting, "", ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := owner.Report(t.Context(), runnerauth.LifecycleReady, "", ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := owner.Drain(t.Context()); err == nil {
+				t.Fatal("Drain() error = nil, want lost-response error")
+			}
+			if tc.observeBeforeClose {
+				if err := owner.ObserveRouting(t.Context(), "active"); err != nil {
+					t.Fatalf("ObserveRouting() error = %v", err)
+				}
+			}
+			if err := owner.Shutdown(t.Context(), "drain_complete"); err != nil {
+				t.Fatalf("Shutdown() error = %v", err)
+			}
+			var gotStates []runnerauth.LifecycleState
+			var gotSequences []int64
+			for _, cmd := range accepted {
+				gotStates = append(gotStates, cmd.State)
+				gotSequences = append(gotSequences, cmd.Sequence)
+			}
+			if !slices.Equal(gotStates, tc.wantStates) || !slices.Equal(gotSequences, tc.wantSequences) {
+				t.Fatalf("accepted = %+v (states=%v sequences=%v), want states=%v sequences=%v; sent=%+v", accepted, gotStates, gotSequences, tc.wantStates, tc.wantSequences, sent)
+			}
+			last := accepted[len(accepted)-1]
+			if last.State != runnerauth.LifecycleShuttingDown || last.Reason != "drain_complete" {
+				t.Fatalf("final accepted = %+v, want shutting_down with reason drain_complete", last)
+			}
+			if len(sent) < 5 || sent[2] != sent[3] {
+				t.Fatalf("expected exact replay of uncertain drain before shutdown, sent = %+v", sent)
 			}
 		})
 	}

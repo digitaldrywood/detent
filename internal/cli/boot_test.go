@@ -59,14 +59,15 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 	t.Setenv("GOCACHEPROG", "fixture-native-cache")
 	t.Setenv("CODEX_HOME", t.TempDir())
 	cases := []struct {
-		name            string
-		missingCheckout bool
-		holdWork        bool
-		stop            func(*ShutdownController, context.CancelFunc)
-		escalate        func(*ShutdownController)
-		wantErr         error
-		wantStates      []runnerauth.LifecycleState
-		wantReason      string
+		name                   string
+		missingCheckout        bool
+		holdWork               bool
+		dropFirstDrainResponse bool
+		stop                   func(*ShutdownController, context.CancelFunc)
+		escalate               func(*ShutdownController)
+		wantErr                error
+		wantStates             []runnerauth.LifecycleState
+		wantReason             string
 	}{
 		{
 			name:            "missingCheckout=false",
@@ -91,6 +92,15 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 			wantErr:    nil,
 			wantStates: []runnerauth.LifecycleState{runnerauth.LifecycleStarting, runnerauth.LifecycleReady, runnerauth.LifecycleDraining, runnerauth.LifecycleShuttingDown},
 			wantReason: "drain_complete",
+		},
+		{
+			name:                   "controller drain with lost drain acknowledgement",
+			holdWork:               true,
+			dropFirstDrainResponse: true,
+			stop:                   func(controller *ShutdownController, _ context.CancelFunc) { controller.RequestDrain() },
+			wantErr:                nil,
+			wantStates:             []runnerauth.LifecycleState{runnerauth.LifecycleStarting, runnerauth.LifecycleReady, runnerauth.LifecycleDraining, runnerauth.LifecycleShuttingDown},
+			wantReason:             "drain_complete",
 		},
 		{
 			name:     "signal interrupt",
@@ -134,7 +144,11 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 			func(t *testing.T) {
 				observations := make(chan *runnerauth.UpdateObservation, 1)
 				var firstRequest sync.Once
-				reports := make(chan runnerauth.LifecycleReport, 8)
+				var lifecycleMu sync.Mutex
+				var acceptedReports []runnerauth.LifecycleReport
+				committedReports := map[int64]runnerauth.LifecycleReport{}
+				droppedFirstDrain := false
+				replayedDrain := false
 				drainingReported := make(chan struct{}, 1)
 				var workClaimed atomic.Bool
 				var identity runnerauth.File
@@ -154,16 +168,42 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 							w.WriteHeader(http.StatusBadRequest)
 							return
 						}
-						select {
-						case reports <- report:
-						default:
-							t.Error("unexpected lifecycle report")
+						lifecycleMu.Lock()
+						if prev, ok := committedReports[report.Sequence]; ok {
+							if prev == report {
+								if report.State == runnerauth.LifecycleDraining {
+									replayedDrain = true
+								}
+								lifecycleMu.Unlock()
+								w.WriteHeader(http.StatusNoContent)
+								return
+							}
+							lifecycleMu.Unlock()
+							w.WriteHeader(http.StatusConflict)
+							_ = json.NewEncoder(w).Encode(map[string]string{"code": "conflict"})
+							return
 						}
+						if len(acceptedReports) > 0 && report.Sequence != acceptedReports[len(acceptedReports)-1].Sequence+1 {
+							lifecycleMu.Unlock()
+							w.WriteHeader(http.StatusConflict)
+							_ = json.NewEncoder(w).Encode(map[string]string{"code": "conflict"})
+							return
+						}
+						committedReports[report.Sequence] = report
+						acceptedReports = append(acceptedReports, report)
+						dropResponse := tc.dropFirstDrainResponse && report.State == runnerauth.LifecycleDraining && !droppedFirstDrain
+						if dropResponse {
+							droppedFirstDrain = true
+						}
+						lifecycleMu.Unlock()
 						if report.State == runnerauth.LifecycleDraining {
 							select {
 							case drainingReported <- struct{}{}:
 							default:
 							}
+						}
+						if dropResponse {
+							w.Header().Set("X-Test-Drop-Response", "1")
 						}
 						w.WriteHeader(http.StatusNoContent)
 						return
@@ -276,7 +316,12 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 				http.DefaultTransport = readinessRoundTripper(func(r *http.Request) (*http.Response, error) {
 					response := httptest.NewRecorder()
 					handler.ServeHTTP(response, r)
-					return response.Result(), nil
+					res := response.Result()
+					if res.Header.Get("X-Test-Drop-Response") == "1" {
+						_ = res.Body.Close()
+						return nil, io.ErrUnexpectedEOF
+					}
+					return res, nil
 				})
 				t.Cleanup(func() { http.DefaultTransport = previousTransport })
 				hubURL := "https://hub.example.test"
@@ -417,17 +462,25 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 				if cfg.Shutdown.Active() {
 					t.Fatal("shutdown controller still active after run returned")
 				}
-				close(reports)
-				var lifecycle []runnerauth.LifecycleReport
+				lifecycleMu.Lock()
+				lifecycle := slices.Clone(acceptedReports)
+				gotDroppedFirstDrain := droppedFirstDrain
+				gotReplayedDrain := replayedDrain
+				lifecycleMu.Unlock()
 				var gotStates []runnerauth.LifecycleState
-				for report := range reports {
-					lifecycle = append(lifecycle, report)
+				for i, report := range lifecycle {
 					gotStates = append(gotStates, report.State)
+					if report.Sequence != int64(i+1) {
+						t.Fatalf("lifecycle[%d].Sequence = %d, want %d (reports=%+v)", i, report.Sequence, i+1, lifecycle)
+					}
 				}
 				if !slices.Equal(gotStates, tc.wantStates) ||
 					lifecycle[0].Version != "dev" || lifecycle[0].BuildRevision == "" ||
 					lifecycle[len(lifecycle)-1].Reason != tc.wantReason {
 					t.Fatalf("process lifecycle reports = %+v, want states %v with shutting_down reason %q", lifecycle, tc.wantStates, tc.wantReason)
+				}
+				if tc.dropFirstDrainResponse && (!gotDroppedFirstDrain || !gotReplayedDrain) {
+					t.Fatalf("lost-ack drain check: dropped=%t replayed=%t, want both true", gotDroppedFirstDrain, gotReplayedDrain)
 				}
 
 			}(t)
