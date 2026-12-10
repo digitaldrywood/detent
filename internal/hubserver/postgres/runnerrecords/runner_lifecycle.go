@@ -228,6 +228,9 @@ func (s *Store) RefuseRunnerLifecycle(ctx context.Context, id string, report run
 	}
 	var hasAccepted bool
 	if current != nil && current.ProcessID == report.ProcessID {
+		if report.Sequence <= current.refusedThroughSequence {
+			return nil
+		}
 		if report.Sequence < current.Sequence {
 			var minAccepted int64
 			if err := s.db.QueryRow(ctx, `SELECT COALESCE(MIN(sequence),0) FROM runner_lifecycle_transitions WHERE organization_id=$1 AND runner_id=$2 AND accepted_slot IS NOT NULL AND process_id=$3`, s.organization, id, report.ProcessID).Scan(&minAccepted); err != nil {
@@ -236,9 +239,6 @@ func (s *Store) RefuseRunnerLifecycle(ctx context.Context, id string, report run
 			if minAccepted == 0 || report.Sequence < minAccepted {
 				return nil
 			}
-		}
-		if report.Sequence > current.Sequence && report.Sequence <= current.refusedThroughSequence {
-			return nil
 		}
 	} else {
 		var maxAccepted int64
@@ -356,6 +356,20 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
 		}
 	} else {
 		if r.State != runnerauth.LifecycleStarting || r.Sequence != 1 {
+			return corestore.ErrRevisionConflict
+		}
+		var alreadyAccepted bool
+		if err := s.db.QueryRow(ctx, `SELECT
+ EXISTS (
+  SELECT 1 FROM runner_lifecycle_transitions
+  WHERE organization_id=$1 AND runner_id=$2 AND accepted_slot IS NOT NULL AND process_id=$3
+ ) OR EXISTS (
+  SELECT 1 FROM runner_lifecycle_process_fences
+  WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3 AND accepted_through_sequence>0
+ )`, s.organization, id, r.ProcessID).Scan(&alreadyAccepted); err != nil {
+			return s.mapError(ctx, err)
+		}
+		if alreadyAccepted {
 			return corestore.ErrRevisionConflict
 		}
 		var generation int64

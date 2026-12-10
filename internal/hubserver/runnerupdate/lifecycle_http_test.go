@@ -333,6 +333,8 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 				freshReady := firstPremature
 				freshReady.Sequence = 3
 				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], freshReady), http.StatusNoContent)
+				var readyBefore runnerauth.Lifecycle
+				var historyBefore []runnerstore.LifecycleTransition
 				if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
 					owner := r.(runnerstore.LifecycleReader)
 					current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
@@ -341,6 +343,36 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 					}
 					if current == nil || current.ProcessID != freshReady.ProcessID || current.State != runnerauth.LifecycleReady || current.Sequence != 3 {
 						t.Fatalf("fresh sequence did not advance runner to ready: %+v", current)
+					}
+					readyBefore = *current
+					history, err := owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
+					if err != nil {
+						return err
+					}
+					historyBefore = history
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], firstPremature), http.StatusConflict)
+				if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+					owner := r.(runnerstore.LifecycleReader)
+					current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
+					if err != nil {
+						return err
+					}
+					if current == nil || current.LifecycleReport != readyBefore.LifecycleReport || !current.LastTransitionAt.Equal(readyBefore.LastTransitionAt) {
+						t.Fatalf("replayed evicted pre-start refusal after ready changed state: got=%+v want=%+v", current, readyBefore)
+					}
+					history, err := owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
+					if err != nil {
+						return err
+					}
+					if !slices.EqualFunc(history, historyBefore, func(left, right runnerstore.LifecycleTransition) bool {
+						return left.LifecycleReport == right.LifecycleReport && left.LastTransitionAt.Equal(right.LastTransitionAt) && left.Refusal == right.Refusal && left.RolloutRequestID == right.RolloutRequestID
+					}) {
+						t.Fatalf("replayed evicted pre-start refusal after ready changed history: got=%+v want=%+v", history, historyBefore)
 					}
 					return nil
 				}); err != nil {
@@ -580,6 +612,24 @@ func TestPostgresRunnerLifecycleHistoryIsBounded(t *testing.T) {
 		post(delayedReplay, http.StatusConflict)
 		if current, afterHistory := read(65); current.LifecycleReport != beforeFullEviction.LifecycleReport || !current.LastTransitionAt.Equal(beforeFullEviction.LastTransitionAt) || !sameHistory(afterHistory, beforeFullEvictionHistory) {
 			t.Fatalf("replayed evicted prior-process ready changed owner or history: current=%+v want=%+v history=%+v", current, beforeFullEviction, afterHistory)
+		}
+		retiredStartResponse := performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], first)
+		requireNativeStatus(t, retiredStartResponse, http.StatusConflict)
+		var retiredChallenge hubapi.Error
+		if err := json.Unmarshal(retiredStartResponse.Body.Bytes(), &retiredChallenge); err != nil {
+			t.Fatalf("decode retired start conflict: %v (%s)", err, retiredStartResponse.Body.String())
+		}
+		if retiredChallenge.Code == runnerauth.LifecycleStartGenerationChanged {
+			t.Fatalf("retired process start received generation challenge: %+v", retiredChallenge)
+		}
+		retriedFirst := first
+		retriedFirst.PreviousGeneration = 3
+		if retiredChallenge.CurrentRevision > 0 {
+			retriedFirst.PreviousGeneration = int64(retiredChallenge.CurrentRevision)
+		}
+		post(retriedFirst, http.StatusConflict)
+		if current, afterHistory := read(65); current.LifecycleReport != beforeFullEviction.LifecycleReport || !current.LastTransitionAt.Equal(beforeFullEviction.LastTransitionAt) || !sameHistory(afterHistory, beforeFullEvictionHistory) {
+			t.Fatalf("replayed evicted prior-process start changed owner or history: current=%+v want=%+v history=%+v", current, beforeFullEviction, afterHistory)
 		}
 	}
 }
