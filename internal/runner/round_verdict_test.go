@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -238,6 +239,8 @@ func TestRoundVerdict(t *testing.T) {
 	t.Run("format_attempt_history_and_blocked_detail", testFormatAttemptHistoryAndBlockedDetail)
 	t.Run("repeated_no_change_refusal_across_base_updates", testRepeatedNoChangeRefusalAcrossBaseUpdates)
 	t.Run("repeated_pre_start_and_review_setup_refusals", testRepeatedPreStartAndReviewSetupRefusals)
+	t.Run("append_prior_round_verdict_reason", testAppendPriorRoundVerdictReason)
+	t.Run("try_restored_source_finalization_project_gate", testTryRestoredSourceFinalizationProjectGate)
 }
 
 func testRepeatedNoChangeRefusalAcrossBaseUpdates(t *testing.T) {
@@ -434,4 +437,371 @@ func testRepeatedPreStartAndReviewSetupRefusals(t *testing.T) {
 	if !strings.Contains(agent.prompt, "Repeated fenced pre-start or review-setup refusal (dispatch|start_refusal|memory_pressure_high) across 2 distinct attempts (dispatch_refusal:org_1:prj_1:lease_1:1, dispatch_refusal:org_1:prj_1:lease_2:2).") {
 		t.Fatalf("round prompt did not surface repeated zero-attempt start refusals:\n%s", agent.prompt)
 	}
+}
+
+func testAppendPriorRoundVerdictReason(t *testing.T) {
+	t.Parallel()
+	const (
+		headA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		headB = "1111111111111111111111111111111111111111"
+		treeA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		treeB = "cccccccccccccccccccccccccccccccccccccccc"
+	)
+	tests := []struct {
+		name     string
+		previous *progresscheck.RoundVerdict
+		wsHead   string
+		wsTree   string
+		initial  string
+		wantSub  string
+		wantAdd  bool
+	}{
+		{
+			name: "matching project_gate verdict is surfaced to promptOptions",
+			previous: &progresscheck.RoundVerdict{
+				RoundInput: progresscheck.RoundInput{
+					Phase:     "project_gate",
+					Action:    progresscheck.RoundContinue,
+					NextPhase: RunModeImplement,
+					HeadSHA:   headA,
+					TreeSHA:   treeA,
+					Reason:    "check-landing failed gofmt at internal/runnerauth/problems.go:149",
+				},
+			},
+			wsHead:  headA,
+			wsTree:  treeA,
+			initial: "Individual quota reached",
+			wantSub: "Prior round verdict (project_gate on " + headA + "): Fix this failure before reporting complete.",
+			wantAdd: true,
+		},
+		{
+			name: "stale verdict from different tree is skipped",
+			previous: &progresscheck.RoundVerdict{
+				RoundInput: progresscheck.RoundInput{
+					Phase:     "project_gate",
+					Action:    progresscheck.RoundContinue,
+					NextPhase: RunModeImplement,
+					HeadSHA:   headA,
+					TreeSHA:   treeA,
+					Reason:    "check-landing failed gofmt at internal/runnerauth/problems.go:149",
+				},
+			},
+			wsHead:  headA,
+			wsTree:  treeB,
+			initial: "Individual quota reached",
+			wantAdd: false,
+		},
+		{
+			name: "head-only verdict matches current head",
+			previous: &progresscheck.RoundVerdict{
+				RoundInput: progresscheck.RoundInput{
+					Phase:     "project_gate",
+					Action:    progresscheck.RoundContinue,
+					NextPhase: RunModeImplement,
+					HeadSHA:   headA,
+					Reason:    "check-landing failed gofmt at internal/runnerauth/problems.go:149",
+				},
+			},
+			wsHead:  headA,
+			wsTree:  treeA,
+			initial: "",
+			wantSub: "Prior round verdict (project_gate on " + headA + "): Fix this failure before reporting complete.",
+			wantAdd: true,
+		},
+		{
+			name: "head-only verdict with mismatched head is skipped",
+			previous: &progresscheck.RoundVerdict{
+				RoundInput: progresscheck.RoundInput{
+					Phase:     "project_gate",
+					Action:    progresscheck.RoundContinue,
+					NextPhase: RunModeImplement,
+					HeadSHA:   headA,
+					Reason:    "check-landing failed gofmt at internal/runnerauth/problems.go:149",
+				},
+			},
+			wsHead:  headB,
+			wsTree:  treeA,
+			initial: "",
+			wantAdd: false,
+		},
+		{
+			name: "verdict without head or tree omits on-ref clause",
+			previous: &progresscheck.RoundVerdict{
+				RoundInput: progresscheck.RoundInput{
+					Phase:     "project_gate",
+					Action:    progresscheck.RoundContinue,
+					NextPhase: RunModeImplement,
+					Reason:    "check-landing failed gofmt",
+				},
+			},
+			wsHead:  headA,
+			wsTree:  treeA,
+			initial: "",
+			wantSub: "Prior round verdict (project_gate): Fix this failure before reporting complete.",
+			wantAdd: true,
+		},
+		{
+			name: "non-continue action is skipped",
+			previous: &progresscheck.RoundVerdict{
+				RoundInput: progresscheck.RoundInput{
+					Phase:     "project_gate",
+					Action:    progresscheck.RoundBlocked,
+					NextPhase: "",
+					HeadSHA:   headA,
+					TreeSHA:   treeA,
+					Reason:    "already blocked",
+				},
+			},
+			wsHead:  headA,
+			wsTree:  treeA,
+			initial: "",
+			wantAdd: false,
+		},
+		{
+			name: "non-implement next phase is skipped",
+			previous: &progresscheck.RoundVerdict{
+				RoundInput: progresscheck.RoundInput{
+					Phase:     "acceptance",
+					Action:    progresscheck.RoundContinue,
+					NextPhase: "merge",
+					HeadSHA:   headA,
+					TreeSHA:   treeA,
+					Reason:    "ready to land",
+				},
+			},
+			wsHead:  headA,
+			wsTree:  treeA,
+			initial: "",
+			wantAdd: false,
+		},
+		{
+			name: "implement phase verdict is skipped",
+			previous: &progresscheck.RoundVerdict{
+				RoundInput: progresscheck.RoundInput{
+					Phase:     RunModeImplement,
+					Action:    progresscheck.RoundContinue,
+					NextPhase: RunModeImplement,
+					HeadSHA:   headA,
+					TreeSHA:   treeA,
+					Reason:    "turn budget reached",
+				},
+			},
+			wsHead:  headA,
+			wsTree:  treeA,
+			initial: "",
+			wantAdd: false,
+		},
+		{
+			name: "already included reason is not duplicated",
+			previous: &progresscheck.RoundVerdict{
+				RoundInput: progresscheck.RoundInput{
+					Phase:     "project_gate",
+					Action:    progresscheck.RoundContinue,
+					NextPhase: RunModeImplement,
+					HeadSHA:   headA,
+					TreeSHA:   treeA,
+					Reason:    "check-landing failed gofmt at internal/runnerauth/problems.go:149",
+				},
+			},
+			wsHead:  headA,
+			wsTree:  treeA,
+			initial: "check-landing failed gofmt at internal/runnerauth/problems.go:149",
+			wantAdd: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ws := roundVerdictTestWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}, head: tt.wsHead, tree: tt.wsTree}
+			execution := &roundVerdictTestExecution{testExecution: &testExecution{}, previous: tt.previous}
+			run := &runnerRun{
+				r:            &Runner{logger: slog.New(slog.DiscardHandler)},
+				mode:         RunModeImplement,
+				runWorkspace: ws,
+				req: RunRequest{
+					Mode:          RunModeImplement,
+					Execution:     execution,
+					phaseReceipts: true,
+					PriorAttempt:  PriorAttempt{Reason: tt.initial},
+				},
+				promptOptions: PromptOptions{
+					PriorAttempt: PriorAttempt{Reason: tt.initial},
+				},
+			}
+			run.appendPriorRoundVerdictReason(t.Context())
+			got := run.promptOptions.PriorAttempt.Reason
+			if tt.wantAdd {
+				if !strings.Contains(got, tt.wantSub) || !strings.Contains(got, tt.previous.Reason) {
+					t.Fatalf("promptOptions.PriorAttempt.Reason = %q, want substring %q and reason %q", got, tt.wantSub, tt.previous.Reason)
+				}
+				if run.req.PriorAttempt.Reason != got {
+					t.Fatalf("req.PriorAttempt.Reason = %q, want %q", run.req.PriorAttempt.Reason, got)
+				}
+			} else if got != tt.initial {
+				t.Fatalf("promptOptions.PriorAttempt.Reason = %q, want unchanged %q", got, tt.initial)
+			}
+		})
+	}
+}
+
+type restoredGateTestExecution struct {
+	*testExecution
+	previous      *progresscheck.RoundVerdict
+	verdictCalls  int
+	authorityErr  error
+	sourceReceipt *gate.CommandResult
+}
+
+func (e *restoredGateTestExecution) LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error) {
+	return e.previous, nil
+}
+
+func (e *restoredGateTestExecution) RecordRoundVerdict(context.Context, progresscheck.RoundInput) error {
+	e.verdictCalls++
+	return nil
+}
+
+func (e *restoredGateTestExecution) PhaseReceipts(context.Context, string) (*tracker.NativePhaseContinuation, error) {
+	return &tracker.NativePhaseContinuation{}, nil
+}
+
+func (e *restoredGateTestExecution) VerifyPhaseAuthority(context.Context) error {
+	return e.authorityErr
+}
+
+func (e *restoredGateTestExecution) RecordPhaseReceipt(context.Context, string, string, string, string, string) error {
+	return nil
+}
+
+func (e *restoredGateTestExecution) RecordSourceValidation(_ context.Context, receipt gate.CommandResult) error {
+	copy := receipt
+	e.sourceReceipt = &copy
+	return nil
+}
+
+type restoredGateTestWorkspace struct {
+	*fakeWorkspaceBackend
+	head    string
+	tree    string
+	receipt gate.CommandResult
+}
+
+func (w restoredGateTestWorkspace) ItemPhaseHead(context.Context, workspace.Info, workspace.Issue) (string, string, error) {
+	return w.head, w.tree, nil
+}
+
+func (w restoredGateTestWorkspace) Head(context.Context, workspace.Info, workspace.Issue) (string, error) {
+	return w.head, nil
+}
+
+func (w restoredGateTestWorkspace) RunReviewCommand(context.Context, workspace.Info, workspace.Issue, string) (gate.CommandResult, error) {
+	return w.receipt, nil
+}
+
+func testTryRestoredSourceFinalizationProjectGate(t *testing.T) {
+	t.Parallel()
+	const (
+		headSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		treeSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		gateOut = "internal/runnerauth/problems.go:149: File is not properly formatted (gofmt)"
+	)
+	newRun := func(authorityErr error) (*runnerRun, *restoredGateTestExecution, *roundVerdictTestAgent) {
+		agent := &roundVerdictTestAgent{response: `{"action":"blocked","reason":"repeated gofmt failure"}`}
+		ws := restoredGateTestWorkspace{
+			fakeWorkspaceBackend: &fakeWorkspaceBackend{},
+			head:                 headSHA,
+			tree:                 treeSHA,
+			receipt: gate.CommandResult{
+				Command:  "make check-landing",
+				ExitCode: 2,
+				Output:   gateOut,
+				HeadSHA:  headSHA,
+				TreeSHA:  treeSHA,
+			},
+		}
+		wf := config.Workflow{
+			Config: config.Default(),
+			Prompt: "Complete the issue",
+		}
+		wf.Config.Gate.Run = "make check-landing"
+		r, err := NewRunner(Dependencies{
+			Workflow:     wf,
+			Workspace:    ws,
+			AgentBackend: agent,
+			Logger:       slog.New(slog.DiscardHandler),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := &restoredGateTestExecution{
+			testExecution: &testExecution{},
+			authorityErr:  authorityErr,
+			previous: &progresscheck.RoundVerdict{
+				RoundInput: progresscheck.RoundInput{
+					Phase:     "project_gate",
+					Action:    progresscheck.RoundContinue,
+					NextPhase: RunModeImplement,
+					HeadSHA:   headSHA,
+					TreeSHA:   treeSHA,
+					Reason:    gateOut,
+				},
+			},
+		}
+		phaseSource := &tracker.NativePhaseReceipt{Phase: "implement", Branch: "detent/issue", HeadSHA: headSHA, TreeSHA: treeSHA}
+		reviewSource := func(context.Context, *RunResult, *retainedReviewWorkspace) (string, error) { return "", nil }
+		run := &runnerRun{
+			r:              r,
+			workflow:       wf,
+			mode:           RunModeImplement,
+			runWorkspace:   ws,
+			info:           workspace.Info{Path: t.TempDir(), Branch: "detent/issue"},
+			workspaceIssue: workspace.Issue{ID: "wi_1", Identifier: "prj_example#1", PhaseSource: phaseSource},
+			turnRecovery:   &tracker.NativeAttempt{NativeRunData: tracker.NativeRunData{AttemptID: "att_prior", CompletionBody: "done\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"}},
+			phaseSource:    phaseSource,
+			startedAt:      time.Now().UTC(),
+			req: RunRequest{
+				Mode:          RunModeImplement,
+				Issue:         connector.Issue{ID: "wi_1", Identifier: "prj_example#1"},
+				Execution:     exec,
+				phaseReceipts: true,
+				reviewSource:  reviewSource,
+			},
+		}
+		return run, exec, agent
+	}
+
+	t.Run("hands off gate failure to implementation without blocking or calling judge", func(t *testing.T) {
+		t.Parallel()
+		run, exec, agent := newRun(nil)
+		res, handled, err := run.tryRestoredSourceFinalization(t.Context())
+		if err != nil || handled || res.FinalState != "" {
+			t.Fatalf("tryRestoredSourceFinalization() = (%+v, handled=%v, err=%v), want fallthrough (zero, false, nil)", res, handled, err)
+		}
+		if exec.verdictCalls != 0 || agent.prompt != "" {
+			t.Fatalf("restored pre-turn gate failure invoked round judge: verdictCalls=%d prompt=%q", exec.verdictCalls, agent.prompt)
+		}
+		if !strings.Contains(run.promptOptions.PriorAttempt.Reason, gateOut) {
+			t.Fatalf("promptOptions.PriorAttempt.Reason = %q, want gate output %q", run.promptOptions.PriorAttempt.Reason, gateOut)
+		}
+		if !strings.Contains(run.req.PriorAttempt.Reason, gateOut) {
+			t.Fatalf("req.PriorAttempt.Reason = %q, want gate output %q", run.req.PriorAttempt.Reason, gateOut)
+		}
+		if run.req.reviewSource == nil {
+			t.Fatal("req.reviewSource was not restored after fallthrough")
+		}
+		if run.req.finalizeNativeWork || run.req.retainedReview != nil || !run.afterRunPending {
+			t.Fatalf("unexpected fallthrough state: finalizeNativeWork=%v retainedReview=%v afterRunPending=%v", run.req.finalizeNativeWork, run.req.retainedReview != nil, run.afterRunPending)
+		}
+	})
+
+	t.Run("fails closed when phase authority is superseded", func(t *testing.T) {
+		t.Parallel()
+		wantErr := errors.New("phase authority superseded")
+		run, _, _ := newRun(wantErr)
+		_, handled, err := run.tryRestoredSourceFinalization(t.Context())
+		if !handled || !errors.Is(err, wantErr) {
+			t.Fatalf("tryRestoredSourceFinalization() = (handled=%v, err=%v), want handled=true wrapping %v", handled, err, wantErr)
+		}
+	})
 }
