@@ -715,6 +715,81 @@ func TestWaitForRunnerChangesOfflineAndReconnect(t *testing.T) {
 	if afterExpire.ResyncRequired || len(afterExpire.Changes) != 0 {
 		t.Fatalf("after offline-then-expired resync = %+v, want idle", afterExpire)
 	}
+
+	r3 := seedWaitRunner(t, h, "offline_revoke_3", 2, "0.210.0")
+	revokeBootReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r3.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revokeBoot := decodeRunnerWaitMCPResult(t, revokeBootReply)
+
+	clk.Advance(runnerauth.HeartbeatTimeout + time.Second)
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.RevokeAccessCredential(t.Context(), r3.credentialID, clk.Now())
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	revokedAfterOfflineReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r3.runnerID},
+		Cursor:         revokeBoot.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revokedAfterOffline := decodeRunnerWaitMCPResult(t, revokedAfterOfflineReply)
+	if !revokedAfterOffline.ResyncRequired || revokedAfterOffline.ResyncReason != "history_gap" {
+		t.Fatalf("offline-then-revoked replay = %+v, want resync_required=true resync_reason=history_gap", revokedAfterOffline)
+	}
+	if len(revokedAfterOffline.Changes) != 0 {
+		t.Fatalf("offline-then-revoked changes = %+v, want empty on resync", revokedAfterOffline.Changes)
+	}
+	afterRevokeResyncReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r3.runnerID},
+		Cursor:         revokedAfterOffline.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterRevokeResync := decodeRunnerWaitMCPResult(t, afterRevokeResyncReply)
+	if afterRevokeResync.ResyncRequired || len(afterRevokeResync.Changes) != 0 {
+		t.Fatalf("after offline-then-revoked resync = %+v, want idle", afterRevokeResync)
+	}
+
+	r4 := seedWaitRunner(t, h, "online_revoke_4", 2, "0.210.0")
+	directRevokeBootReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r4.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	directRevokeBoot := decodeRunnerWaitMCPResult(t, directRevokeBootReply)
+
+	clk.Advance(10 * time.Second)
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.RevokeAccessCredential(t.Context(), r4.credentialID, clk.Now())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(runnerauth.HeartbeatTimeout + time.Second)
+	directRevokedReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r4.runnerID},
+		Cursor:         directRevokeBoot.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	directRevoked := decodeRunnerWaitMCPResult(t, directRevokedReply)
+	if directRevoked.ResyncRequired || len(directRevoked.Changes) != 1 || directRevoked.Changes[0].ConnectionStatus != "revoked" || !slices.Contains(directRevoked.Changes[0].ChangedFields, "connection_status") {
+		t.Fatalf("direct online-then-revoked replay = %+v, want single connection_status=revoked change", directRevoked)
+	}
 }
 
 func TestWaitForRunnerChangesAccessControlAndRevocation(t *testing.T) {

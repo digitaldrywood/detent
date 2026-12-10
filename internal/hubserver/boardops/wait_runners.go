@@ -145,14 +145,7 @@ func hasUnrecordedTimeTransition(diff, changedFields []string) bool {
 	return false
 }
 
-func expiredAfterOffline(rec runnerstore.WaitRunnerRecord, now time.Time) bool {
-	if rec.LastHeartbeatAt.IsZero() {
-		return false
-	}
-	offlineAt := rec.LastHeartbeatAt.Add(runnerauth.HeartbeatTimeout)
-	if now.Before(offlineAt) {
-		return false
-	}
+func runnerExpiryAt(rec runnerstore.WaitRunnerRecord) time.Time {
 	var expiryAt time.Time
 	if !rec.ExpiresAt.IsZero() {
 		expiryAt = rec.ExpiresAt
@@ -160,14 +153,35 @@ func expiredAfterOffline(rec runnerstore.WaitRunnerRecord, now time.Time) bool {
 	if rec.CredentialExpiresAt != nil && !rec.CredentialExpiresAt.IsZero() && (expiryAt.IsZero() || rec.CredentialExpiresAt.Before(expiryAt)) {
 		expiryAt = *rec.CredentialExpiresAt
 	}
-	return !expiryAt.IsZero() && offlineAt.Before(expiryAt)
+	return expiryAt
+}
+
+func connectionStatusGap(rec runnerstore.WaitRunnerRecord, beforeStatus, afterStatus string, at time.Time) bool {
+	expiryAt := runnerExpiryAt(rec)
+	switch {
+	case beforeStatus == "online" && afterStatus == "expired":
+		if rec.LastHeartbeatAt.IsZero() {
+			return false
+		}
+		offlineAt := rec.LastHeartbeatAt.Add(runnerauth.HeartbeatTimeout)
+		return !at.Before(offlineAt) && !expiryAt.IsZero() && offlineAt.Before(expiryAt)
+	case beforeStatus == "online" && afterStatus == "revoked":
+		if !rec.LastHeartbeatAt.IsZero() && !at.Before(rec.LastHeartbeatAt.Add(runnerauth.HeartbeatTimeout)) {
+			return true
+		}
+		return !expiryAt.IsZero() && !at.Before(expiryAt)
+	case beforeStatus == "offline" && afterStatus == "revoked":
+		return !expiryAt.IsZero() && !at.Before(expiryAt)
+	default:
+		return false
+	}
 }
 
 func hasUnrecordedSnapshotGap(rec runnerstore.WaitRunnerRecord, hasRec bool, now time.Time, before workpage.RunnerWaitState, after runnerstore.ObservedState, diff []string) bool {
 	if before.OccupiedSlots-after.OccupiedSlots > 1 {
 		return true
 	}
-	if hasRec && before.ConnectionStatus == "online" && after.ConnectionStatus == "expired" && expiredAfterOffline(rec, now) {
+	if hasRec && connectionStatusGap(rec, before.ConnectionStatus, after.ConnectionStatus, now) {
 		return true
 	}
 	if len(diff) <= 1 {
@@ -620,7 +634,7 @@ func (s *Service) checkRunnerWaitForChanges(
 				diff := diffWaitState(workingStates[idx], d.State)
 				if hasUnrecordedTimeTransition(diff, d.ChangedFields) ||
 					workingStates[idx].OccupiedSlots-d.State.OccupiedSlots > 1 ||
-					(hasRec && workingStates[idx].ConnectionStatus == "online" && d.State.ConnectionStatus == "expired" && expiredAfterOffline(rec, d.OccurredAt)) {
+					(hasRec && connectionStatusGap(rec, workingStates[idx].ConnectionStatus, d.State.ConnectionStatus, d.OccurredAt)) {
 					resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
 					changes = []operatortool.RunnerChange{}
 					break
