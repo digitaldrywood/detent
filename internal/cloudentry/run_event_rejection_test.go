@@ -20,8 +20,11 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/failureattribution"
+	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
@@ -111,21 +114,25 @@ type hostedRunAccountingSnapshot struct {
 	costRevisions       int64
 }
 
+type hostedRunEventRequestTagKey struct{}
+
 func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name          string
-		wantStatus    int
-		wantCode      string
-		withUsage     bool
-		useObserved   bool
-		expectWinning bool
+		name               string
+		wantStatus         int
+		wantCode           string
+		withUsage          bool
+		useObserved        bool
+		independentFailure bool
+		expectWinning      bool
 	}{
 		{name: "lease release after hydration", wantStatus: http.StatusConflict},
 		{name: "authority revoked after hydration", wantStatus: http.StatusForbidden},
 		{name: "stored usage conflict after hydration", wantStatus: http.StatusConflict, wantCode: "idempotency_conflict", withUsage: true, expectWinning: true},
 		{name: "allowance exhaustion after hydration", wantStatus: http.StatusTooManyRequests, useObserved: true},
 		{name: "commit failure after hydration", wantStatus: http.StatusInternalServerError, wantCode: "native_operation_failed"},
+		{name: "independent repair commit failure after hydration", wantStatus: http.StatusInternalServerError, wantCode: "native_operation_failed", independentFailure: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -164,10 +171,10 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 
 			store := newSpacesFixture(t, false)
 			var hookMu sync.Mutex
-			armed := false
 			triggered := false
 			puts := 0
 			var rejectedPutKeys []string
+			backgroundPutKeys := map[string]struct{}{}
 			var hookErr error
 			var winningUsageKey string
 			var onFirstPut func(path string, body []byte) error
@@ -187,12 +194,16 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 				}
 				if req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/blobs/sha256/") {
 					key := strings.TrimPrefix(req.URL.Path, "/private/")
+					tag, _ := req.Context().Value(hostedRunEventRequestTagKey{}).(string)
+					isRejectedRequest := tag == "rejected-run-event"
 					hookMu.Lock()
-					puts++
-					if armed {
+					if isRejectedRequest {
+						puts++
 						rejectedPutKeys = append(rejectedPutKeys, key)
+					} else if tag == "" {
+						backgroundPutKeys[key] = struct{}{}
 					}
-					fire := armed && !triggered && onFirstPut != nil
+					fire := isRejectedRequest && !triggered && onFirstPut != nil
 					if fire {
 						triggered = true
 					}
@@ -224,9 +235,10 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 			workerToken := leased.Tokens[0]
 			eventPath := "/api/v2/organizations/" + tenant.ID + "/projects/prj_runner/work-items/" + string(lease.WorkItemID) + "/events"
 
-			postEvent := func(event tracker.NativeRunEvent) *httptest.ResponseRecorder {
+			postEvent := func(tag string, event tracker.NativeRunEvent) *httptest.ResponseRecorder {
 				t.Helper()
-				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, eventPath, jsonBody(t, event))
+				ctx := context.WithValue(t.Context(), hostedRunEventRequestTagKey{}, tag)
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, eventPath, jsonBody(t, event))
 				req.Header.Set("Authorization", "Bearer "+workerToken)
 				req.Header.Set("Content-Type", "application/json")
 				rec := httptest.NewRecorder()
@@ -273,7 +285,54 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 				return keys
 			}
 
+			if tc.independentFailure {
+				if _, err := tenant.Database.ExecContext(t.Context(), `UPDATE issues SET doctor_identity_revision = revision WHERE organization_id = $1 AND project_id = 'prj_runner'`, org); err != nil {
+					t.Fatal(err)
+				}
+				if err := repo.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+					return w.PutWorkItemFacts(t.Context(), claimstore.WorkItemFacts{OrganizationID: org, ProjectID: "prj_runner", WorkItemID: lease.WorkItemID})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				headSHA := strings.Repeat("b", 40)
+				checkpointData := leased.Data[0]
+				checkpointData.Sequence = 2
+				checkpointData.Outcome = ""
+				checkpointData.Handoff = &tracker.NativeCheckpoint{
+					Resume:         "fresh_checkout",
+					Availability:   "available",
+					Storage:        "local_only",
+					WorktreeState:  "clean",
+					HeadSHA:        headSHA,
+					ExternalEffect: "none",
+					EffectState:    "none",
+				}
+				checkpointEvent := tracker.NativeRunEvent{
+					Mutation:      tracker.Mutation{IdempotencyKey: "hosted-checkpoint"},
+					Type:          "run.checkpointed",
+					SchemaVersion: 1,
+					OccurredAt:    time.Now().UTC().Truncate(time.Microsecond),
+					Data:          checkpointData,
+				}
+				hubfixture.RequireStatus(t, postEvent("seed-checkpoint", checkpointEvent), http.StatusOK)
+			}
+
+			countUnreferencedArchives := func() int64 {
+				t.Helper()
+				var count int64
+				if err := tenant.Database.QueryRowContext(t.Context(), `SELECT count(*) FROM archive_objects a WHERE a.organization_id=$1
+					AND NOT EXISTS(SELECT 1 FROM archive_object_owners o WHERE o.organization_id=a.organization_id AND o.archive_id=a.id)
+					AND NOT EXISTS(SELECT 1 FROM collaboration_events e WHERE e.organization_id=a.organization_id AND e.payload_object_key=a.object_key)
+					AND NOT EXISTS(SELECT 1 FROM native_attempts n WHERE n.organization_id=a.organization_id AND a.object_key IN (n.payload_object_key, n.checkpoint_object_key, n.artifacts_object_key))
+					AND NOT EXISTS(SELECT 1 FROM native_commands c WHERE c.organization_id=a.organization_id AND c.payload_object_key=a.object_key)
+					AND NOT EXISTS(SELECT 1 FROM cost_observation_revisions r WHERE r.organization_id=a.organization_id AND r.object_key=a.object_key)`, org).Scan(&count); err != nil {
+					t.Fatal(err)
+				}
+				return count
+			}
+
 			before := readSnapshot()
+			beforeUnreferencedArchives := countUnreferencedArchives()
 			beforeKeys := s3BlobKeys()
 			if len(beforeKeys) == 0 {
 				t.Fatal("run.started uploaded no hosted S3 objects")
@@ -282,6 +341,9 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 			now := time.Now().UTC().Truncate(time.Microsecond)
 			eventData := leased.Data[0]
 			eventData.Sequence = 2
+			if tc.independentFailure {
+				eventData.Sequence = 3
+			}
 			eventData.Outcome = "succeeded"
 			event := tracker.NativeRunEvent{
 				Mutation:      tracker.Mutation{IdempotencyKey: "hosted-rejected"},
@@ -294,6 +356,39 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 				event.Type = "run.observed"
 				event.Data.Outcome = ""
 				event.Data.Runtime = &tracker.NativeRuntimeObservation{Phase: "implementation", HeartbeatAt: now}
+			}
+			if tc.independentFailure {
+				baseSHA := strings.Repeat("a", 40)
+				headSHA := strings.Repeat("b", 40)
+				diagnostic := "source.go:4:2: invalid input"
+				base := failureattribution.Observation{Command: "check-input", HeadSHA: baseSHA, ExitCode: 1, Output: diagnostic, Complete: true}
+				normalized := &gate.ValidatorResult{
+					BaseSHA:  baseSHA,
+					HeadSHA:  headSHA,
+					Verdict:  gate.ValidatorVerdictRework,
+					Findings: []gate.Finding{{Severity: "p1", Body: diagnostic, CheckCommand: base.Command, CheckDiagnostic: diagnostic}},
+					Commands: []gate.CommandResult{{
+						Command:          base.Command,
+						ReceiptID:        "timing_0123456789abcdef0123456789abcdef",
+						Stage:            gate.StageSourceFinalization,
+						HeadSHA:          headSHA,
+						TreeSHA:          strings.Repeat("c", 40),
+						ExitCode:         1,
+						StartedAt:        now.Add(-time.Second),
+						FinishedAt:       now,
+						DurationNS:       int64(time.Second),
+						Output:           diagnostic,
+						BaseReproduction: &base,
+					}},
+				}
+				gate.NormalizeAttribution(normalized)
+				cmd := normalized.Commands[0]
+				event.Data.Outcome = "failed"
+				event.Data.Runtime = &tracker.NativeRuntimeObservation{
+					Phase:       "completed",
+					HeartbeatAt: now,
+					Validation:  &cmd,
+				}
 			}
 			if tc.withUsage {
 				event.Data.Usage = []tracker.NativeUsage{{
@@ -344,7 +439,7 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 					if err != nil {
 						return err
 					}
-					winningRef, err := owner.StoreDetail(t.Context(), tenant.ID, conflicting)
+					winningRef, err := owner.StoreDetail(context.WithValue(t.Context(), hostedRunEventRequestTagKey{}, "winning-usage"), tenant.ID, conflicting)
 					if err != nil {
 						return err
 					}
@@ -395,7 +490,7 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 						return w.SetBillingAssignment(t.Context(), billingstore.Assignment{OrganizationID: org, Base: tight}, assignment.Revision)
 					})
 				}
-			case "commit failure after hydration":
+			case "commit failure after hydration", "independent repair commit failure after hydration":
 				for _, stmt := range []string{
 					`CREATE FUNCTION hosted_run_event_commit_failure() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF NEW.organization_id=TG_ARGV[0] THEN RAISE EXCEPTION 'hosted run event commit failure'; END IF; RETURN NEW; END$$`,
 					fmt.Sprintf(`CREATE CONSTRAINT TRIGGER hosted_run_event_commit_failure AFTER INSERT ON native_commands DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hosted_run_event_commit_failure('%s')`, strings.ReplaceAll(tenant.ID, "'", "''")),
@@ -408,16 +503,18 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 
 			hookMu.Lock()
 			beforePuts := puts
-			armed = true
 			hookMu.Unlock()
 
-			response := postEvent(event)
+			response := postEvent("rejected-run-event", event)
 
 			hookMu.Lock()
-			armed = false
 			afterPuts := puts
 			injectedErr := hookErr
 			capturedPuts := slices.Clone(rejectedPutKeys)
+			nonRequestKeys := make(map[string]struct{}, len(backgroundPutKeys))
+			for k := range backgroundPutKeys {
+				nonRequestKeys[k] = struct{}{}
+			}
 			hookMu.Unlock()
 			if injectedErr != nil {
 				t.Fatalf("post-prepare hook failed: %v", injectedErr)
@@ -443,17 +540,9 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 				t.Fatalf("hosted accounting changed on rejected run event: got=%+v want=%+v", after, expectedSnapshot)
 			}
 
-			var unreferencedArchives int64
-			if err := tenant.Database.QueryRowContext(t.Context(), `SELECT count(*) FROM archive_objects a WHERE a.organization_id=$1
-				AND NOT EXISTS(SELECT 1 FROM archive_object_owners o WHERE o.organization_id=a.organization_id AND o.archive_id=a.id)
-				AND NOT EXISTS(SELECT 1 FROM collaboration_events e WHERE e.organization_id=a.organization_id AND e.payload_object_key=a.object_key)
-				AND NOT EXISTS(SELECT 1 FROM native_attempts n WHERE n.organization_id=a.organization_id AND a.object_key IN (n.payload_object_key, n.checkpoint_object_key, n.artifacts_object_key))
-				AND NOT EXISTS(SELECT 1 FROM native_commands c WHERE c.organization_id=a.organization_id AND c.payload_object_key=a.object_key)
-				AND NOT EXISTS(SELECT 1 FROM cost_observation_revisions r WHERE r.organization_id=a.organization_id AND r.object_key=a.object_key)`, org).Scan(&unreferencedArchives); err != nil {
-				t.Fatal(err)
-			}
-			if unreferencedArchives != 0 {
-				t.Fatalf("rejected run event left %d unreferenced registered archive_objects", unreferencedArchives)
+			unreferencedArchives := countUnreferencedArchives()
+			if unreferencedArchives != beforeUnreferencedArchives {
+				t.Fatalf("rejected run event left unreferenced registered archive_objects: before=%d after=%d", beforeUnreferencedArchives, unreferencedArchives)
 			}
 
 			losingKeys := make([]string, 0, len(capturedPuts))
@@ -466,6 +555,9 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 			if len(losingKeys) == 0 {
 				t.Fatalf("expected new S3 keys uploaded before rejection: captured=%v", capturedPuts)
 			}
+			if tc.independentFailure && len(losingKeys) < 4 {
+				t.Fatalf("expected independent repair version/event S3 uploads before deferred commit failure: losingKeys=%v", losingKeys)
+			}
 
 			afterKeys := s3BlobKeys()
 			for _, key := range losingKeys {
@@ -476,21 +568,136 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 			if tc.expectWinning && !slices.Contains(afterKeys, winningUsageKey) {
 				t.Fatalf("rejected run event deleted committed winning usage object %s", winningUsageKey)
 			}
-			if len(afterKeys) > 0 {
+			requestAttributedKeys := make([]string, 0, len(afterKeys))
+			for _, key := range afterKeys {
+				if _, concurrentFixture := nonRequestKeys[key]; concurrentFixture {
+					continue
+				}
+				requestAttributedKeys = append(requestAttributedKeys, key)
+			}
+			if len(requestAttributedKeys) > 0 {
 				var referenced []bool
 				if err := repo.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
 					var err error
-					referenced, err = r.ReferencedAttachmentObjects(t.Context(), afterKeys)
+					referenced, err = r.ReferencedAttachmentObjects(t.Context(), requestAttributedKeys)
 					return err
 				}); err != nil {
 					t.Fatal(err)
 				}
 				for i, ok := range referenced {
 					if !ok {
-						t.Fatalf("unreferenced S3 object %s survived rejected run event", afterKeys[i])
+						t.Fatalf("unreferenced S3 object %s survived rejected run event", requestAttributedKeys[i])
 					}
 				}
 			}
 		})
+	}
+}
+
+func TestHostedDeleteContentPreservesWinnerCommittedBeforeDelete(t *testing.T) {
+	t.Parallel()
+	proxy := &hostedRunEventDetailProxy{fallback: tenantDetailFixture{ConversationArchive: &conversationArchiveFixture{}}}
+	var alphaDB *sql.DB
+	f := newEntryFixtureOn(t, nil, slog.New(slog.DiscardHandler), nil, func(cfg *hubserver.Config) {
+		if cfg.Hosted != nil && cfg.Hosted.OrganizationID == "org_alpha" {
+			alphaDB = configurePostgresTenant(t, cfg)
+			cfg.RunDetails = proxy
+		}
+	})
+	if err := f.service.closeAllocator(); err != nil {
+		t.Fatal(err)
+	}
+	tenant := f.fixtures["org_alpha"]
+	tenant.Database = alphaDB
+	org := tracker.OrganizationID(tenant.ID)
+	organization, err := f.service.readyOrganization(t.Context(), tenant.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrations, err := postgres.MigrationFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := postgres.Open(t.Context(), *tenant.Config.Postgres, migrations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := repo.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	store := newSpacesFixture(t, false)
+	cfg := store.Config()
+	cfg.Endpoint = "https://objects.example.test"
+	storage, err := attachment.NewStorage(t.Context(), cfg, store.Transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.service.attachments = storage
+	f.service.config.Attachments = &cfg
+	owner := tenantDetailStore{service: f.service, allocation: organization}
+	proxy.set(owner)
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	observation := usagecost.Observation{
+		SourceID:        "usage_winner_between_lookup_and_delete",
+		Revision:        1,
+		Provider:        "openai",
+		ProviderAccount: "default",
+		ResourceID:      "example-model",
+		Bucket:          "tokens",
+		Metric:          "input",
+		Currency:        "USD",
+		Model:           "example-model",
+		Input:           42,
+		From:            now.Add(-time.Second),
+		To:              now,
+	}
+	raw, err := json.Marshal(observation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := owner.StoreDetail(t.Context(), tenant.ID, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var referencedBefore []bool
+	if err := repo.ReadTenant(t.Context(), org, corestore.Serving, func(r tenantstore.Reader) error {
+		var err error
+		referencedBefore, err = r.ReferencedAttachmentObjects(t.Context(), []string{ref.Key})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(referencedBefore) != 1 || referencedBefore[0] {
+		t.Fatalf("expected unreferenced before winner commit, got %v", referencedBefore)
+	}
+
+	if err := repo.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+		_, err := w.RecordBillingCosts(t.Context(), []billingstore.CostObservation{{
+			OrganizationID: org,
+			ProjectID:      "prj_runner",
+			Observation:    observation,
+			Reference:      billingstore.AuditReferenceFromArchive(ref),
+			ReceivedAt:     now,
+		}})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := owner.DeleteContent(t.Context(), tenant.ID, ref); err != nil {
+		t.Fatalf("DeleteContent after winner commit: %v", err)
+	}
+
+	got, err := owner.ReadDetail(t.Context(), tenant.ID, ref)
+	if err != nil {
+		t.Fatalf("ReadDetail after DeleteContent: %v", err)
+	}
+	if !bytes.Equal(got, raw) {
+		t.Fatalf("winner payload mismatch: got %q want %q", got, raw)
 	}
 }

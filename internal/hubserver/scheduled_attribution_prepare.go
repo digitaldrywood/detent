@@ -3,6 +3,7 @@ package hubserver
 import (
 	"context"
 
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
@@ -18,7 +19,19 @@ type scheduledAttributionRecord struct {
 }
 
 func (s *Service) prepareScheduledAttributionRecord(ctx context.Context, scope hubscope.NativeScope, plan hubrecords.WorkItemRecordPlan, data tracker.CollaborationData) (scheduledAttributionRecord, error) {
-	deps := operatorcommands.ScheduledAttributionDeps{PrepareFields: s.PrepareWorkItemFields, Details: s.RunDetailStore}
+	return s.prepareScheduledAttributionRecordWithDetails(ctx, scope, nil, plan, data)
+}
+
+func (s *Service) prepareScheduledAttributionRecordWithDetails(ctx context.Context, scope hubscope.NativeScope, details attachment.DetailStore, plan hubrecords.WorkItemRecordPlan, data tracker.CollaborationData) (scheduledAttributionRecord, error) {
+	detailStore := s.RunDetailStore
+	prepareFields := s.PrepareWorkItemFields
+	if details != nil {
+		detailStore = func() attachment.DetailStore { return details }
+		prepareFields = func(ctx context.Context, organization tracker.OrganizationID, plan hubrecords.WorkItemRecordPlan) (hubrecords.WorkItemRecordFields, error) {
+			return s.PrepareWorkItemFieldsWithDetails(ctx, details, organization, plan)
+		}
+	}
+	deps := operatorcommands.ScheduledAttributionDeps{PrepareFields: prepareFields, Details: detailStore}
 	record, err := deps.PrepareRecord(ctx, scope, plan, data)
 	return scheduledAttributionRecord{plan: record.Plan, fields: record.Fields, version: record.Version, event: record.Event}, err
 }

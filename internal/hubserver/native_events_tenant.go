@@ -619,7 +619,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				return nil, err
 			}
 			failures := independentRunFailures(issue, event.Data, effectiveCheckpoint)
-			independent, _, err = s.prepareIndependentRepairs(ctx, scope, issue.WorkItemID, failures, event.Data.AttemptID, s.config.Clock().UTC())
+			independent, _, err = s.prepareIndependentRepairsWithDetails(ctx, scope, store, issue.WorkItemID, failures, event.Data.AttemptID, s.config.Clock().UTC())
 			if err != nil {
 				return nil, err
 			}
@@ -1084,6 +1084,20 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if err := s.applyIndependentRepairs(ctx, w, scope, event.independent); err != nil {
 				return err
 			}
+			if event.independent != nil && event.independent.refusal != "" {
+				for _, repair := range event.independent.repairs {
+					if repair.priority != nil {
+						unpublished[repair.priority.version.PayloadObjectKey] = struct{}{}
+						unpublished[repair.priority.event.PayloadObjectKey] = struct{}{}
+					}
+					if repair.record.version.PayloadObjectKey != "" {
+						unpublished[repair.record.version.PayloadObjectKey] = struct{}{}
+					}
+					if repair.record.event.PayloadObjectKey != "" {
+						unpublished[repair.record.event.PayloadObjectKey] = struct{}{}
+					}
+				}
+			}
 			ref := eventstore.Reference(event.history.PayloadObjectKey, event.history.PayloadSHA256, event.history.PayloadBytes, event.history.PayloadContentBytes)
 			archiveID := "archive_" + ref.SHA256
 			if ref.ExecutionScoped(string(scope.Organization)) {
@@ -1439,8 +1453,9 @@ type runEventContentFlightEntry struct {
 }
 
 type runEventContentFlight struct {
-	mu      sync.Mutex
-	entries map[runEventContentFlightKey]*runEventContentFlightEntry
+	mu        sync.Mutex
+	entries   map[runEventContentFlightKey]*runEventContentFlightEntry
+	uncertain map[runEventContentFlightKey]attachment.ArchiveReference
 }
 
 func (f *runEventContentFlight) acquire(ctx context.Context, org tracker.OrganizationID, key string) error {
@@ -1491,6 +1506,24 @@ func (f *runEventContentFlight) release(org tracker.OrganizationID, key string) 
 	}
 }
 
+func (f *runEventContentFlight) releaseCommitted(org tracker.OrganizationID, key string) {
+	if f == nil || key == "" {
+		return
+	}
+	k := runEventContentFlightKey{org: org, key: key}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.uncertain, k)
+	entry := f.entries[k]
+	if entry == nil {
+		return
+	}
+	entry.active--
+	if entry.active <= 0 && !entry.deleting {
+		delete(f.entries, k)
+	}
+}
+
 func (f *runEventContentFlight) beginDelete(org tracker.OrganizationID, key string) bool {
 	if f == nil || key == "" {
 		return true
@@ -1511,18 +1544,55 @@ func (f *runEventContentFlight) beginDelete(org tracker.OrganizationID, key stri
 	return true
 }
 
-func (f *runEventContentFlight) endDelete(org tracker.OrganizationID, key string) {
+func (f *runEventContentFlight) endDelete(org tracker.OrganizationID, key string, uncertain *attachment.ArchiveReference) {
 	if f == nil || key == "" {
 		return
 	}
 	k := runEventContentFlightKey{org: org, key: key}
 	f.mu.Lock()
+	if uncertain != nil {
+		if f.uncertain == nil {
+			f.uncertain = make(map[runEventContentFlightKey]attachment.ArchiveReference)
+		}
+		f.uncertain[k] = *uncertain
+	} else {
+		delete(f.uncertain, k)
+	}
 	entry := f.entries[k]
 	delete(f.entries, k)
 	f.mu.Unlock()
 	if entry != nil && entry.done != nil {
 		close(entry.done)
 	}
+}
+
+func (f *runEventContentFlight) claimUncertain(org tracker.OrganizationID, limit int) []attachment.ArchiveReference {
+	if f == nil || limit <= 0 {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.uncertain) == 0 {
+		return nil
+	}
+	if f.entries == nil {
+		f.entries = make(map[runEventContentFlightKey]*runEventContentFlightEntry)
+	}
+	claimed := make([]attachment.ArchiveReference, 0, min(len(f.uncertain), limit))
+	for k, ref := range f.uncertain {
+		if k.org != org {
+			continue
+		}
+		if entry := f.entries[k]; entry != nil && (entry.active > 0 || entry.deleting) {
+			continue
+		}
+		f.entries[k] = &runEventContentFlightEntry{deleting: true, done: make(chan struct{})}
+		claimed = append(claimed, ref)
+		if len(claimed) >= limit {
+			break
+		}
+	}
+	return claimed
 }
 
 type runEventArchiveProtector struct {
@@ -1587,8 +1657,22 @@ func newRunEventArchiveProtector(base attachment.DetailStore, raw attachment.Det
 	}
 }
 
+type runEventArchivePublisher struct {
+	protector *runEventArchiveProtector
+}
+
+func (p runEventArchivePublisher) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
+	if err := p.protector.trackUpload(ctx, ref); err != nil {
+		return err
+	}
+	return p.protector.publisher.PublishContentReference(ctx, organization, ref, content)
+}
+
 func (p *runEventArchiveProtector) ReferencePublisher() attachment.ArchiveContentReferencePublisher {
-	return p.publisher
+	if p.publisher == nil {
+		return nil
+	}
+	return runEventArchivePublisher{protector: p}
 }
 
 func (p *runEventArchiveProtector) ContentDeleter() attachment.ArchiveContentDeleter {
@@ -1772,7 +1856,7 @@ func (p *runEventArchiveProtector) MarkCommitted(unpublished ...map[string]struc
 	if len(skipped) == 0 {
 		for _, ref := range p.uploaded {
 			delete(p.held, ref.Key)
-			p.inFlight.release(p.org, ref.Key)
+			p.inFlight.releaseCommitted(p.org, ref.Key)
 		}
 		p.uploaded = nil
 		return
@@ -1784,7 +1868,7 @@ func (p *runEventArchiveProtector) MarkCommitted(unpublished ...map[string]struc
 			continue
 		}
 		delete(p.held, ref.Key)
-		p.inFlight.release(p.org, ref.Key)
+		p.inFlight.releaseCommitted(p.org, ref.Key)
 	}
 	p.uploaded = remaining
 }
@@ -1841,42 +1925,85 @@ func (p *runEventArchiveProtector) releaseUnreferenced(ctx context.Context, cand
 		p.releaseAllHeld(candidates)
 		return
 	}
-	for start := 0; start < len(candidates); start += attachment.ReferenceBatchSize {
-		batch := candidates[start:min(start+attachment.ReferenceBatchSize, len(candidates))]
+	owned := make([]attachment.ArchiveReference, 0, len(candidates))
+	for _, ref := range candidates {
+		delete(p.held, ref.Key)
+		if p.inFlight.beginDelete(p.org, ref.Key) {
+			owned = append(owned, ref)
+		}
+	}
+	if len(owned) == 0 {
+		return
+	}
+	_ = reconcileOwnedRunEventContent(ctx, p.repo, corestore.Serving, p.deleter, p.inFlight, p.org, owned, p.logger)
+}
+
+func (s *Service) reconcileUncertainRunEventContent(ctx context.Context, org tracker.OrganizationID) error {
+	if s.config.TenantRepository == nil {
+		return nil
+	}
+	deleter := resolveDetailContentDeleter(s.RunDetailStore())
+	if deleter == nil {
+		return nil
+	}
+	claimed := s.runEventInFlight.claimUncertain(org, attachment.ReferenceBatchSize)
+	if len(claimed) == 0 {
+		return nil
+	}
+	return reconcileOwnedRunEventContent(ctx, s.config.TenantRepository, corestore.Background, deleter, &s.runEventInFlight, org, claimed, s.config.Logger)
+}
+
+func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, deleter attachment.ArchiveContentDeleter, flight *runEventContentFlight, org tracker.OrganizationID, owned []attachment.ArchiveReference, logger *slog.Logger) error {
+	if len(owned) == 0 {
+		return nil
+	}
+	var reconcileErr error
+	for start := 0; start < len(owned); start += attachment.ReferenceBatchSize {
+		batch := owned[start:min(start+attachment.ReferenceBatchSize, len(owned))]
 		keys := make([]string, len(batch))
 		for i, ref := range batch {
 			keys[i] = ref.Key
 		}
 		var referenced []bool
-		if err := p.repo.ReadTenant(ctx, p.org, corestore.Serving, func(r tenantstore.Reader) error {
+		if err := repo.ReadTenant(ctx, org, workload, func(r tenantstore.Reader) error {
 			var err error
 			referenced, err = r.ReferencedAttachmentObjects(ctx, keys)
 			return err
 		}); err != nil {
-			if p.logger != nil {
-				p.logger.WarnContext(ctx, "reconcile rejected run event content", "organization_id", p.org, "count", len(keys), "error", err)
+			if logger != nil {
+				logger.WarnContext(ctx, "reconcile rejected run event content", "organization_id", org, "count", len(keys), "error", err)
 			}
-			p.releaseAllHeld(candidates[start:])
-			return
+			for _, ref := range owned[start:] {
+				refCopy := ref
+				flight.endDelete(org, ref.Key, &refCopy)
+			}
+			return errors.Join(reconcileErr, err)
 		}
 		if len(referenced) != len(batch) {
-			p.releaseAllHeld(candidates[start:])
-			return
+			err := errors.New("incomplete archive reference lookup")
+			for _, ref := range owned[start:] {
+				refCopy := ref
+				flight.endDelete(org, ref.Key, &refCopy)
+			}
+			return errors.Join(reconcileErr, err)
 		}
 		for i, ref := range batch {
-			delete(p.held, ref.Key)
 			if referenced[i] {
-				p.inFlight.release(p.org, ref.Key)
+				flight.endDelete(org, ref.Key, nil)
 				continue
 			}
-			if !p.inFlight.beginDelete(p.org, ref.Key) {
+			err := deleter.DeleteContent(ctx, string(org), ref)
+			if err != nil {
+				refCopy := ref
+				flight.endDelete(org, ref.Key, &refCopy)
+				if logger != nil {
+					logger.WarnContext(ctx, "delete unreferenced run event content", "organization_id", org, "key", ref.Key, "error", err)
+				}
+				reconcileErr = errors.Join(reconcileErr, err)
 				continue
 			}
-			err := p.deleter.DeleteContent(ctx, string(p.org), ref)
-			p.inFlight.endDelete(p.org, ref.Key)
-			if err != nil && p.logger != nil {
-				p.logger.WarnContext(ctx, "delete unreferenced run event content", "organization_id", p.org, "key", ref.Key, "error", err)
-			}
+			flight.endDelete(org, ref.Key, nil)
 		}
 	}
+	return reconcileErr
 }

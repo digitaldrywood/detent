@@ -3,6 +3,9 @@ package cloudentry
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
 )
@@ -70,6 +73,26 @@ func (d tenantDetailStore) PublishContentReference(ctx context.Context, organiza
 	return attachment.StoreArchive(ctx, storage, organization, ref, compressed)
 }
 
+func (d tenantDetailStore) referenced(ctx context.Context, key string) (bool, error) {
+	status, raw, err := d.service.serviceCall(ctx, d.allocation, "/internal/v1/attachments/exists", attachment.ObjectLookup{Key: key}, nil)
+	if err != nil {
+		return false, err
+	}
+	if status != http.StatusOK {
+		return false, errors.New("attachment existence metadata unavailable")
+	}
+	var result struct {
+		Exists *bool `json:"exists"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return false, err
+	}
+	if result.Exists == nil {
+		return false, errors.New("attachment existence metadata missing")
+	}
+	return *result.Exists, nil
+}
+
 func (d tenantDetailStore) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
 	if organization != d.allocation.ID || ref.Validate(organization) != nil {
 		return attachment.ErrInvalid
@@ -85,6 +108,13 @@ func (d tenantDetailStore) DeleteContent(ctx context.Context, organization strin
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	exists, err := d.referenced(ctx, ref.Key)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
 	}
 	return storage.Delete(ctx, ref.Key)
 }

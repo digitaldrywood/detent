@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -64,6 +65,10 @@ func independentRunFailures(issue tracker.NativeIssue, data tracker.NativeRunDat
 }
 
 func (s *Service) prepareIndependentRepairs(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, failures []failureattribution.Evidence, source string, now time.Time) (*preparedIndependentRepairs, bool, error) {
+	return s.prepareIndependentRepairsWithDetails(ctx, scope, nil, item, failures, source, now)
+}
+
+func (s *Service) prepareIndependentRepairsWithDetails(ctx context.Context, scope hubscope.NativeScope, details attachment.DetailStore, item tracker.NativeWorkItemID, failures []failureattribution.Evidence, source string, now time.Time) (*preparedIndependentRepairs, bool, error) {
 	if len(failures) == 0 {
 		return nil, false, nil
 	}
@@ -129,7 +134,7 @@ func (s *Service) prepareIndependentRepairs(ctx context.Context, scope hubscope.
 				out.refusal = "Repair owner is terminal and cannot accept new work"
 			} else if !repairPlan.Issue.Terminal {
 				if request.Priority != nil && (repairPlan.Issue.Priority == nil || *request.Priority < *repairPlan.Issue.Priority) {
-					planned, err := s.prepareWorkItemMachinePriority(ctx, scope, repairPlan, request.Priority)
+					planned, err := s.prepareWorkItemMachinePriorityWithDetails(ctx, scope, details, repairPlan, request.Priority)
 					if err != nil {
 						return nil, false, err
 					}
@@ -167,7 +172,7 @@ func (s *Service) prepareIndependentRepairs(ctx context.Context, scope hubscope.
 		}
 		repair := independentRepair{priority: priority, selection: selection, target: original, policy: policy, policyFound: policyFound}
 		if out.refusal == "" {
-			repair.record, err = s.prepareScheduledAttributionRecord(ctx, scope, repairPlan, tracker.CollaborationData{})
+			repair.record, err = s.prepareScheduledAttributionRecordWithDetails(ctx, scope, details, repairPlan, tracker.CollaborationData{})
 			if err != nil {
 				return nil, false, err
 			}
@@ -201,7 +206,7 @@ func (s *Service) prepareIndependentRepairs(ctx context.Context, scope hubscope.
 	update.Issue.UpdatedAt, update.Issue.LastActivityAt = now, now
 	update.Fields, update.EventType = []string{"dependencies"}, "dependency.changed"
 	data := tracker.CollaborationData{Operation: "add"}
-	prepared, err := s.prepareScheduledAttributionRecord(ctx, scope, update, data)
+	prepared, err := s.prepareScheduledAttributionRecordWithDetails(ctx, scope, details, update, data)
 	if err != nil {
 		return nil, false, err
 	}

@@ -543,7 +543,13 @@ func (s *Service) planWorkItemRecord(ctx context.Context, scope hubscope.NativeS
 }
 
 func (s *Service) prepareWorkItemField(ctx context.Context, organization tracker.OrganizationID, raw []byte) (string, error) {
-	store := s.RunDetailStore()
+	return s.prepareWorkItemFieldWithDetails(ctx, nil, organization, raw)
+}
+
+func (s *Service) prepareWorkItemFieldWithDetails(ctx context.Context, store attachment.DetailStore, organization tracker.OrganizationID, raw []byte) (string, error) {
+	if store == nil {
+		store = s.RunDetailStore()
+	}
 	if publisher := resolveDetailReferencePublisher(store); publisher != nil {
 		var value json.RawMessage
 		if json.Unmarshal(raw, &value) != nil {
@@ -579,6 +585,10 @@ func (s *Service) prepareWorkItemField(ctx context.Context, organization tracker
 }
 
 func (s *Service) PrepareWorkItemFields(ctx context.Context, organization tracker.OrganizationID, plan hubrecords.WorkItemRecordPlan) (hubrecords.WorkItemRecordFields, error) {
+	return s.PrepareWorkItemFieldsWithDetails(ctx, nil, organization, plan)
+}
+
+func (s *Service) PrepareWorkItemFieldsWithDetails(ctx context.Context, store attachment.DetailStore, organization tracker.OrganizationID, plan hubrecords.WorkItemRecordPlan) (hubrecords.WorkItemRecordFields, error) {
 	var fields hubrecords.WorkItemRecordFields
 	body := plan.Issue.Body
 	if plan.Comment.ID != "" {
@@ -589,7 +599,7 @@ func (s *Service) PrepareWorkItemFields(ctx context.Context, organization tracke
 	if err != nil {
 		return fields, err
 	}
-	fields.Body, err = s.prepareWorkItemField(ctx, organization, rawBody)
+	fields.Body, err = s.prepareWorkItemFieldWithDetails(ctx, store, organization, rawBody)
 	if err != nil {
 		return fields, err
 	}
@@ -599,7 +609,7 @@ func (s *Service) PrepareWorkItemFields(ctx context.Context, organization tracke
 			if err != nil {
 				return fields, err
 			}
-			key, err := s.prepareWorkItemField(ctx, organization, raw)
+			key, err := s.prepareWorkItemFieldWithDetails(ctx, store, organization, raw)
 			if err != nil {
 				return fields, err
 			}
@@ -610,7 +620,7 @@ func (s *Service) PrepareWorkItemFields(ctx context.Context, organization tracke
 			if err != nil {
 				return fields, err
 			}
-			key, err := s.prepareWorkItemField(ctx, organization, raw)
+			key, err := s.prepareWorkItemFieldWithDetails(ctx, store, organization, raw)
 			if err != nil {
 				return fields, err
 			}

@@ -137,11 +137,16 @@ func (s *Service) expireNativeRecords(ctx context.Context, now time.Time) error 
 		}},
 		{"expire command receipts", func(ctx context.Context) error { return s.retainCommandPayloads(ctx, now) }},
 		{"reclaim unreferenced detail objects", func(ctx context.Context) error {
-			if s.database == nil || s.database.detailObjects == nil {
-				return nil
+			var reclaimErr error
+			if s.database != nil && s.database.detailObjects != nil {
+				if _, err := s.database.detailObjects.Reclaim(ctx, organization, now.Add(-attachment.OrphanTTL)); err != nil {
+					reclaimErr = errors.Join(reclaimErr, err)
+				}
 			}
-			_, err := s.database.detailObjects.Reclaim(ctx, organization, now.Add(-attachment.OrphanTTL))
-			return err
+			if err := s.reconcileUncertainRunEventContent(ctx, organization); err != nil {
+				reclaimErr = errors.Join(reclaimErr, err)
+			}
+			return reclaimErr
 		}},
 	})
 }

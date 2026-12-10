@@ -758,10 +758,14 @@ func (r *protectorTestRepo) ReadTenant(_ context.Context, _ tracker.Organization
 
 type protectorTestDeleter struct {
 	*memoryRunDetails
-	deleted []string
+	deleteErr error
+	deleted   []string
 }
 
 func (d *protectorTestDeleter) DeleteContent(_ context.Context, _ string, ref attachment.ArchiveReference) error {
+	if d.deleteErr != nil {
+		return d.deleteErr
+	}
 	d.deleted = append(d.deleted, ref.Key)
 	return nil
 }
@@ -771,22 +775,32 @@ func TestRunEventArchiveProtectorInFlightAndUncertainClassification(t *testing.T
 	const org = tracker.OrganizationID("org_example")
 	payload := []byte(`{"example":"run-event"}`)
 	cases := []struct {
-		name       string
-		concurrent bool
-		referenced bool
-		readErr    error
-		wantDelete bool
+		name              string
+		concurrent        bool
+		winnerCommitsPre  bool
+		referenced        bool
+		readErr           error
+		deleteErr         error
+		wantDelete        bool
+		wantUncertain     bool
+		recoverReferenced bool
+		wantRecoverDelete bool
 	}{
 		{name: "definite unreferenced releases immediately", wantDelete: true},
 		{name: "concurrent in-flight upload classified as uncertain", concurrent: true, wantDelete: false},
-		{name: "lookup failure classified as uncertain", readErr: errors.New("db unavailable"), wantDelete: false},
+		{name: "winner commits before loser deletes preserves blob", concurrent: true, winnerCommitsPre: true, wantDelete: false},
+		{name: "lookup failure hands key to owner and recovers unreferenced at fixed clock", readErr: errors.New("db unavailable"), wantDelete: false, wantUncertain: true, wantRecoverDelete: true},
+		{name: "lookup failure hands key to owner and preserves committed at fixed clock", readErr: errors.New("db unavailable"), wantDelete: false, wantUncertain: true, recoverReferenced: true, wantRecoverDelete: false},
+		{name: "delete failure hands key to owner and recovers unreferenced at fixed clock", deleteErr: errors.New("storage unavailable"), wantDelete: false, wantUncertain: true, wantRecoverDelete: true},
+		{name: "delete failure hands key to owner and preserves committed at fixed clock", deleteErr: errors.New("storage unavailable"), wantDelete: false, wantUncertain: true, recoverReferenced: true, wantRecoverDelete: false},
 		{name: "committed reference preserved on uncertain error", referenced: true, wantDelete: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			fixedNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 			flight := &runEventContentFlight{}
-			store := &protectorTestDeleter{memoryRunDetails: &memoryRunDetails{}}
+			store := &protectorTestDeleter{memoryRunDetails: &memoryRunDetails{}, deleteErr: tc.deleteErr}
 			expected, _, err := attachment.PrepareArchive(string(org), 1, bytes.NewReader(payload))
 			if err != nil {
 				t.Fatal(err)
@@ -794,18 +808,24 @@ func TestRunEventArchiveProtectorInFlightAndUncertainClassification(t *testing.T
 			repo := &protectorTestRepo{
 				referenced: map[string]bool{expected.Key: tc.referenced},
 			}
-			first := newRunEventArchiveProtector(store, store, repo, org, time.Now, nil)
+			first := newRunEventArchiveProtector(store, store, repo, org, func() time.Time { return fixedNow }, nil)
 			first.inFlight = flight
 			if _, err := first.StoreDetail(t.Context(), string(org), payload); err != nil {
 				t.Fatal(err)
 			}
 			var second *runEventArchiveProtector
 			if tc.concurrent {
-				second = newRunEventArchiveProtector(store, store, repo, org, time.Now, nil)
+				second = newRunEventArchiveProtector(store, store, repo, org, func() time.Time { return fixedNow }, nil)
 				second.inFlight = flight
 				if _, err := second.StoreDetail(t.Context(), string(org), payload); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if tc.winnerCommitsPre && second != nil {
+				repo.referenced[expected.Key] = true
+				second.MarkCommitted()
+				second.Release(t.Context())
+				second = nil
 			}
 			repo.readErr = tc.readErr
 			first.Release(t.Context())
@@ -821,10 +841,136 @@ func TestRunEventArchiveProtectorInFlightAndUncertainClassification(t *testing.T
 			}
 			flight.mu.Lock()
 			leaked := len(flight.entries)
+			_, keptUncertain := flight.uncertain[runEventContentFlightKey{org: org, key: expected.Key}]
 			flight.mu.Unlock()
 			if leaked != 0 {
 				t.Fatalf("in-flight tracker leaked %d entries", leaked)
 			}
+			if keptUncertain != tc.wantUncertain {
+				t.Fatalf("uncertain retained=%v want %v", keptUncertain, tc.wantUncertain)
+			}
+			if tc.wantUncertain {
+				repo.readErr = nil
+				store.deleteErr = nil
+				repo.referenced[expected.Key] = tc.recoverReferenced
+				claimed := flight.claimUncertain(org, attachment.ReferenceBatchSize)
+				if len(claimed) != 1 || claimed[0].Key != expected.Key {
+					t.Fatalf("claimed uncertain=%v want [%s]", claimed, expected.Key)
+				}
+				if err := reconcileOwnedRunEventContent(t.Context(), repo, corestore.Background, store, flight, org, claimed, nil); err != nil {
+					t.Fatalf("reconcileOwnedRunEventContent: %v", err)
+				}
+				if tc.wantRecoverDelete && len(store.deleted) != 1 {
+					t.Fatalf("expected uncertain key to be reclaimed after recovery at fixed clock, deleted=%v", store.deleted)
+				}
+				if !tc.wantRecoverDelete && len(store.deleted) != 0 {
+					t.Fatalf("expected committed key to be preserved after recovery at fixed clock, deleted=%v", store.deleted)
+				}
+				flight.mu.Lock()
+				remainingUncertain := len(flight.uncertain)
+				remainingEntries := len(flight.entries)
+				flight.mu.Unlock()
+				if remainingUncertain != 0 || remainingEntries != 0 {
+					t.Fatalf("expected empty tracker after reconciliation, uncertain=%d entries=%d", remainingUncertain, remainingEntries)
+				}
+			}
 		})
+	}
+}
+
+type flakyDeleteDetailStore struct {
+	attachment.DetailStore
+	deleter    attachment.ArchiveContentDeleter
+	mu         sync.Mutex
+	failDelete bool
+}
+
+func (s *flakyDeleteDetailStore) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	s.mu.Lock()
+	fail := s.failDelete
+	s.mu.Unlock()
+	if fail {
+		return errors.New("transient storage delete failure")
+	}
+	return s.deleter.DeleteContent(ctx, organization, ref)
+}
+
+func TestNativeRetentionReconcilesUncertainRunEventContentAtFixedClock(t *testing.T) {
+	t.Parallel()
+	fixedNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	service := newClockedPostgresNativeService(t, Config{Clock: func() time.Time { return fixedNow }})
+	f := newChangeFixture(t, service)
+	org := f.project.OrganizationID
+	objects := service.config.TenantRepository.(*postgres.Repository).DetailStore(func() time.Time { return fixedNow })
+	flaky := &flakyDeleteDetailStore{DetailStore: objects, deleter: objects, failDelete: true}
+	service.config.RunDetails = flaky
+
+	loserPayload := []byte(`{"example":"uncertain-loser"}`)
+	winnerObs := usagecost.Observation{
+		SourceID:        "uncertain_winner",
+		Revision:        1,
+		Provider:        "openai",
+		ProviderAccount: "default",
+		ResourceID:      "example-model",
+		Bucket:          "tokens",
+		Metric:          "input",
+		Currency:        "USD",
+		Model:           "example-model",
+		Input:           7,
+		From:            fixedNow.Add(-time.Second),
+		To:              fixedNow,
+	}
+	winnerPayload, err := json.Marshal(winnerObs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	protector := newRunEventArchiveProtector(flaky, flaky, service.config.TenantRepository, org, func() time.Time { return fixedNow }, nil)
+	protector.inFlight = &service.runEventInFlight
+	loserRef, err := protector.StoreDetail(t.Context(), string(org), loserPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	winnerRef, err := protector.StoreDetail(t.Context(), string(org), winnerPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	protector.Release(t.Context())
+
+	if err := service.config.TenantRepository.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
+		_, err := w.RecordBillingCosts(t.Context(), []billingstore.CostObservation{{
+			OrganizationID: org,
+			ProjectID:      f.project.ID,
+			Observation:    winnerObs,
+			Reference:      billingstore.AuditReferenceFromArchive(winnerRef),
+			ReceivedAt:     fixedNow,
+		}})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	flaky.mu.Lock()
+	flaky.failDelete = false
+	flaky.mu.Unlock()
+	if err := service.expireNativeRecords(t.Context(), fixedNow); err != nil {
+		t.Fatalf("expireNativeRecords: %v", err)
+	}
+
+	if _, err := objects.ReadDetail(t.Context(), string(org), loserRef); !errors.Is(err, artifact.ErrMissing) {
+		t.Fatalf("expected uncertain loser to be reclaimed at fixed clock, got err=%v", err)
+	}
+	gotWinner, err := objects.ReadDetail(t.Context(), string(org), winnerRef)
+	if err != nil {
+		t.Fatalf("expected committed winner to survive reconciliation, got err=%v", err)
+	}
+	if !bytes.Equal(gotWinner, winnerPayload) {
+		t.Fatalf("winner payload mismatch: got %q want %q", gotWinner, winnerPayload)
+	}
+	service.runEventInFlight.mu.Lock()
+	remainingUncertain := len(service.runEventInFlight.uncertain)
+	service.runEventInFlight.mu.Unlock()
+	if remainingUncertain != 0 {
+		t.Fatalf("expected zero remaining uncertain keys, got %d", remainingUncertain)
 	}
 }
