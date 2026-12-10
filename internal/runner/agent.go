@@ -3423,7 +3423,17 @@ func (s *runnerRun) finalizeTurnExecution(ctx context.Context, cancelSession con
 
 func (s *runnerRun) prepareAndHandleSourceRepair(ctx context.Context, sessionCtx context.Context, afterRunCtx context.Context, execution *agentTurnExecution, result *RunResult, turnErr error, verdictAttempted *bool) (bool, bool, bool, error) {
 	resume := AgentResume{ThreadID: execution.turnResult.ThreadID, SessionID: execution.turnResult.SessionID}
+	if s.req.finalizeNativeWork && !s.req.retainCheckpoint {
+		if err := s.r.observeRuntimePhase(afterRunCtx, s.req.Execution, s.req.WorkAttemptID, s.req.Generation, "finalizing", time.Time{}); err != nil && s.r.logger != nil {
+			s.r.logger.Warn("native runtime observation unavailable", "issue_id", s.req.Issue.ID, "error", err)
+		}
+	}
 	cleanupWorkspace, err := s.r.prepareExecutionCompletion(afterRunCtx, s.req, s.runWorkspace, s.info, s.workspaceIssue, resume, result.TurnStarted)
+	if err == nil && s.req.finalizeNativeWork && !s.req.retainCheckpoint {
+		if obsErr := s.r.observeRuntimePhase(afterRunCtx, s.req.Execution, s.req.WorkAttemptID, s.req.Generation, "finalizing", time.Time{}); obsErr != nil && s.r.logger != nil {
+			s.r.logger.Warn("native runtime observation unavailable", "issue_id", s.req.Issue.ID, "error", obsErr)
+		}
+	}
 	var repair *sourceRepair
 	roundBlocked := false
 	if turnErr == nil && errors.As(err, &repair) && (repair.incomplete == nil || !agentResumeEmpty(resume)) {

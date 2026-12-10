@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -793,33 +794,205 @@ func TestNativeRuntimePhaseMapping(t *testing.T) {
 	}
 }
 
+type postImplActivityExecution struct {
+	attachmentValidatorExecution
+	observations       []tracker.NativeRuntimeObservation
+	preparedOutcome    string
+	sourceValidations  int
+	auditRecorded      bool
+	reviewRecorded     bool
+	validatorRecorded  bool
+	onPrepareFinish    func()
+	headSHA            string
+}
+
+func (e *postImplActivityExecution) ObserveRuntime(_ context.Context, observation tracker.NativeRuntimeObservation) error {
+	e.observations = append(e.observations, observation)
+	return nil
+}
+
+func (e *postImplActivityExecution) lastObservation() tracker.NativeRuntimeObservation {
+	if len(e.observations) == 0 {
+		return tracker.NativeRuntimeObservation{}
+	}
+	return e.observations[len(e.observations)-1]
+}
+
+func (e *postImplActivityExecution) PrepareFinish(_ context.Context, outcome, _ string, _ *tracker.NativeTerminalFailure) error {
+	e.preparedOutcome = outcome
+	if e.onPrepareFinish != nil {
+		e.onPrepareFinish()
+	}
+	return nil
+}
+
+func (e *postImplActivityExecution) RecordSourceValidation(_ context.Context, _ gate.CommandResult) error {
+	e.sourceValidations++
+	return nil
+}
+
+func (e *postImplActivityExecution) validationInput() NativeValidation {
+	input, _ := e.attachmentValidatorExecution.ValidatorVersion(context.Background())
+	input.Version.HeadSHA = e.headSHA
+	input.Diff.HeadSHA = e.headSHA
+	input.Version.Policy.Gates.AutomatedReview = gate.AutomatedReviewRequired
+	input.Version.Policy.Gates.Validator = true
+	return input
+}
+
+func (e *postImplActivityExecution) SecurityAuditVersion(context.Context) (NativeValidation, error) {
+	return e.validationInput(), nil
+}
+
+func (e *postImplActivityExecution) RecordSecurityAudit(_ context.Context, _ tracker.SecurityAuditReview) error {
+	e.auditRecorded = true
+	return nil
+}
+
+func (e *postImplActivityExecution) ReviewVersion(context.Context) (NativeValidation, error) {
+	return e.validationInput(), nil
+}
+
+func (e *postImplActivityExecution) RecordReview(_ context.Context, _ gate.ValidatorResult) error {
+	e.reviewRecorded = true
+	return nil
+}
+
+func (e *postImplActivityExecution) ValidatorVersion(context.Context) (NativeValidation, error) {
+	return e.validationInput(), nil
+}
+
+func (e *postImplActivityExecution) RecordValidator(_ context.Context, _ gate.ValidatorResult) error {
+	e.validatorRecorded = true
+	return nil
+}
+
+type postImplActivityBackend struct {
+	turns      int
+	onTurn     func(turn int, emit func(AgentUpdate) error) error
+}
+
+func (b *postImplActivityBackend) RunTurn(_ context.Context, _ AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
+	b.turns++
+	turn := b.turns
+	emit := func(u AgentUpdate) error {
+		if onUpdate == nil {
+			return nil
+		}
+		return onUpdate(u)
+	}
+	if err := b.onTurn(turn, emit); err != nil {
+		return AgentTurnResult{}, err
+	}
+	return AgentTurnResult{
+		ThreadID:  "thread-post-impl",
+		SessionID: "session-post-impl",
+		TurnID:    "turn-post-impl",
+	}, nil
+}
+
+type postImplActivityWorkspace struct {
+	completedExecutionWorkspace
+}
+
+func (*postImplActivityWorkspace) VerifyReviewTree(context.Context, workspace.Info, workspace.Issue) error {
+	return nil
+}
+
 func TestNativePostImplementationStagesReportActivePhasesAndActivity(t *testing.T) {
 	t.Parallel()
 	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	now := t0
+	headSHA := strings.Repeat("b", 40)
 
-	var stages []string
-	execution := &nativeStageFailureExecution{
-		onValidator: func() {
-			now = now.Add(2 * time.Minute)
+	execution := &postImplActivityExecution{headSHA: headSHA}
+	var (
+		phaseDuringFinalizeCommit tracker.NativeRuntimeObservation
+		phaseDuringFinalizeGate   tracker.NativeRuntimeObservation
+		prepareFinishObservations []tracker.NativeRuntimeObservation
+		phaseDuringAudit          tracker.NativeRuntimeObservation
+		phaseDuringReview         tracker.NativeRuntimeObservation
+		phaseDuringValidation     tracker.NativeRuntimeObservation
+	)
+	execution.onPrepareFinish = func() {
+		prepareFinishObservations = append(prepareFinishObservations, execution.lastObservation())
+	}
+
+	ws := &postImplActivityWorkspace{
+		completedExecutionWorkspace: completedExecutionWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{
+				fakeWorkspaceBackend: &fakeWorkspaceBackend{
+					info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"},
+					recoveryStates: []workspace.RecoveryState{
+						{HeadSHA: headSHA, WorkspaceFingerprint: "finalized-digest"},
+					},
+				},
+			},
+			onFinalize: func() {
+				phaseDuringFinalizeCommit = execution.lastObservation()
+				now = now.Add(2 * time.Minute)
+			},
+			onValidation: func() {
+				if phaseDuringFinalizeGate.Phase == "" {
+					phaseDuringFinalizeGate = execution.lastObservation()
+					now = now.Add(2 * time.Minute)
+				}
+			},
 		},
 	}
 
-	agent := &fakeCodexClient{updates: []AgentUpdate{
-		{Type: AgentUpdateMessageDelta, Delta: "Source is complete."},
-		{Type: AgentUpdateTurnCompleted, Status: "completed"},
-	}}
+	backend := &postImplActivityBackend{
+		onTurn: func(turn int, emit func(AgentUpdate) error) error {
+			switch turn {
+			case 1:
+				now = now.Add(1 * time.Minute)
+				if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: "Source is complete."}); err != nil {
+					return err
+				}
+				return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+			case 2:
+				if err := emit(AgentUpdate{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 4242, GroupID: 4242, StartedAt: now}}); err != nil {
+					return err
+				}
+				now = now.Add(2 * time.Minute)
+				if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"verdict":"pass","summary":"No findings","findings":[]}`}); err != nil {
+					return err
+				}
+				phaseDuringAudit = execution.lastObservation()
+				return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+			case 3:
+				now = now.Add(2 * time.Minute)
+				if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"verdict":"pass","score":1.0,"summary":"Review passed","criteria_evidence":[]}`}); err != nil {
+					return err
+				}
+				phaseDuringReview = execution.lastObservation()
+				return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+			case 4:
+				now = now.Add(2 * time.Minute)
+				if err := emit(AgentUpdate{Type: AgentUpdateMessageDelta, Delta: `{"verdict":"pass","score":1.0,"summary":"Acceptance passed","criteria_evidence":[]}`}); err != nil {
+					return err
+				}
+				phaseDuringValidation = execution.lastObservation()
+				return emit(AgentUpdate{Type: AgentUpdateTurnCompleted, Status: "completed"})
+			default:
+				return errors.New("unexpected provider turn")
+			}
+		},
+	}
+
 	r, err := NewRunner(Dependencies{
-		ProcessSource: emptyProcessSource,
-		Now:           func() time.Time { return now },
+		ProcessSource:     emptyProcessSource,
+		Now:               func() time.Time { return now },
+		SecurityAuditRoot: t.TempDir(),
+		Store:             &fakeSessionStore{sessionID: 1},
 		Workflow: config.Workflow{Config: config.Config{Gate: gate.Config{
 			Run:             "true",
 			AutomatedReview: gate.AutomatedReviewRequired,
 			SecurityAudit:   gate.SecurityAuditConfig{Enabled: true},
 			Validator:       gate.ValidatorConfig{Enabled: true},
 		}}},
-		Workspace:    &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Key: "native", Branch: "native"}},
-		AgentBackend: agent,
+		Workspace:    ws,
+		AgentBackend: backend,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -832,23 +1005,49 @@ func TestNativePostImplementationStagesReportActivePhasesAndActivity(t *testing.
 		WorkAttemptID:        42,
 		Generation:           3,
 		DeferExecutionFinish: true,
-		NativeReviewContinuation: &NativeReviewContinuation{
-			Source:       tracker.NativeChangeReference{ChangeID: "chg_example", VersionID: "ver_example", HeadSHA: "deadbeef"},
-			FinalMessage: "Source is complete.",
-		},
 	})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
+
+	if ws.finalizationCalls != 1 || execution.sourceValidations != 1 {
+		t.Fatalf("host finalization calls = (%d, %d), want (1, 1)", ws.finalizationCalls, execution.sourceValidations)
+	}
+	if backend.turns != 4 || !execution.auditRecorded || !execution.reviewRecorded || !execution.validatorRecorded {
+		t.Fatalf("sessions executed: turns=%d audit=%v review=%v validator=%v, want all executed", backend.turns, execution.auditRecorded, execution.reviewRecorded, execution.validatorRecorded)
+	}
+	if phaseDuringFinalizeCommit.Phase != "finalizing" || !phaseDuringFinalizeCommit.HeartbeatAt.Equal(t0.Add(1*time.Minute)) {
+		t.Fatalf("during FinalizeNativeWork: runtime = %+v, want phase=finalizing heartbeat=%v", phaseDuringFinalizeCommit, t0.Add(1*time.Minute))
+	}
+	if phaseDuringFinalizeGate.Phase != "finalizing" || !phaseDuringFinalizeGate.HeartbeatAt.Equal(t0.Add(1*time.Minute)) {
+		t.Fatalf("during RunReviewCommand: runtime = %+v, want phase=finalizing heartbeat=%v", phaseDuringFinalizeGate, t0.Add(1*time.Minute))
+	}
+	if len(prepareFinishObservations) == 0 || prepareFinishObservations[0].Phase != "finalizing" || !prepareFinishObservations[0].HeartbeatAt.Equal(t0.Add(5*time.Minute)) {
+		t.Fatalf("during initial PrepareFinish: observations = %+v, want first phase=finalizing heartbeat=%v", prepareFinishObservations, t0.Add(5*time.Minute))
+	}
+	if phaseDuringAudit.Phase != "security_audit" || !phaseDuringAudit.HeartbeatAt.Equal(t0.Add(7*time.Minute)) {
+		t.Fatalf("during audit session: runtime = %+v, want phase=security_audit heartbeat=%v", phaseDuringAudit, t0.Add(7*time.Minute))
+	}
+	if phaseDuringReview.Phase != "review" || !phaseDuringReview.HeartbeatAt.Equal(t0.Add(9*time.Minute)) {
+		t.Fatalf("during review session: runtime = %+v, want phase=review heartbeat=%v", phaseDuringReview, t0.Add(9*time.Minute))
+	}
+	if phaseDuringValidation.Phase != "validation" || !phaseDuringValidation.HeartbeatAt.Equal(t0.Add(11*time.Minute)) {
+		t.Fatalf("during validator session: runtime = %+v, want phase=validation heartbeat=%v", phaseDuringValidation, t0.Add(11*time.Minute))
+	}
+
+	var stages []string
 	for _, obs := range execution.observations {
-		if len(stages) == 0 || stages[len(stages)-1] != obs.Phase {
-			stages = append(stages, obs.Phase)
-		}
 		if obs.LocalAttemptID != 42 || obs.Generation != 3 {
 			t.Fatalf("observation identity = (%d, %d), want (42, 3) for phase %q", obs.LocalAttemptID, obs.Generation, obs.Phase)
 		}
+		if obs.Phase == "" {
+			continue
+		}
+		if len(stages) == 0 || stages[len(stages)-1] != obs.Phase {
+			stages = append(stages, obs.Phase)
+		}
 	}
-	want := []string{"finalizing", "security_audit", "review", "validation", "completed"}
+	want := []string{"implementation", "finalizing", "security_audit", "review", "validation", "completed"}
 	if len(stages) != len(want) {
 		t.Fatalf("observed phases = %v, want %v", stages, want)
 	}
@@ -856,5 +1055,9 @@ func TestNativePostImplementationStagesReportActivePhasesAndActivity(t *testing.
 		if stages[i] != want[i] {
 			t.Fatalf("observed phases = %v, want %v", stages, want)
 		}
+	}
+	last := execution.lastObservation()
+	if last.Phase != "completed" || !last.HeartbeatAt.Equal(t0.Add(11*time.Minute)) {
+		t.Fatalf("final runtime = %+v, want phase=completed heartbeat=%v", last, t0.Add(11*time.Minute))
 	}
 }
