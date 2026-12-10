@@ -48,7 +48,6 @@ var (
 	hubOperatorResult         = runnerops.OperatorResult
 	scopeHostUsage            = runnerops.ScopeHostUsage
 	scopeProviderUsage        = runnerops.ScopeProviderUsage
-	runnerFromFleetRecord     = runnerops.RunnerFromFleetRecord
 	tenantFleetProviderViews  = runnerops.TenantFleetProviderViews
 )
 
@@ -80,6 +79,10 @@ type releasedExecutionCursorKey struct {
 	organization tracker.OrganizationID
 	project      tracker.ProjectID
 	runner       string
+}
+
+func (s *Service) runnerFromFleetRecord(record runnerstore.FleetRecord, now time.Time, urgent runnerstore.UrgentUpdate) runnerauth.Runner {
+	return runnerfleet.FromRecord(record, now, urgent, s.config.Version)
 }
 
 func (s *Service) runnerOps() *runnerops.Service {

@@ -367,6 +367,11 @@ func newRemoteWorkspaceHub(t *testing.T, identity runnerauth.Identity, head stri
 			w.WriteHeader(http.StatusNoContent)
 			hub.released <- struct{}{}
 			return
+		case strings.HasSuffix(r.URL.Path, "/lifecycle"):
+			var report runnerauth.LifecycleReport
+			decodeWorkspaceHubRequest(t, r, &report)
+			w.WriteHeader(http.StatusNoContent)
+			return
 		case strings.HasSuffix(r.URL.Path, "/heartbeat") && r.URL.Query().Has("attempt_worker_after"):
 			response = runnerauth.AttemptWorkerInventory{
 				RunnerID: identity.RunnerID,

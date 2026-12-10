@@ -4423,6 +4423,17 @@ type ProjectOnboardingPage struct {
 	PageStepsItemDetail                                       []string
 	PageSteps                                                 []int64
 	PageReady                                                 []bool
+	PageRunnersItemRunnerLifecycleValueLifec8ea6fd88cf8986bb  []string
+	PageRunnersItemRunnerLifecycleValueLifec356b72452359a842  []int64
+	PageRunnersItemRunnerLifecycleValueLifecyclereportState   []string
+	PageRunnersItemRunnerLifecycleValueLifecB53bfd7e6cf2129b  []string
+	PageRunnersItemRunnerLifecycleValueLifec31ba2e3e3c1c8032  []string
+	PageRunnersItemRunnerLifecycleValueLifec7d88970c1424b483  []string
+	PageRunnersItemRunnerLifecycleValueLifecyclereportReason  []string
+	PageRunnersItemRunnerLifecycleValueLifec4018a41db5812948  []string
+	PageRunnersItemRunnerLifecycleValueLastTransitionAt       []time.Time
+	PageRunnersItemRunnerLifecycleValueConse6206ae7683f5a82b  []int64
+	PageRunnersItemRunnerLifecycle                            []bool
 	PageRunnersItemLocalChecksValueBackendSignInItemID        []string
 	PageRunnersItemLocalChecksValueBackendSignInItemKind      []string
 	PageRunnersItemLocalChecksValueBackendS605ef26c606d9b86   []string
@@ -5234,6 +5245,73 @@ type RunnerLeaseAssignment struct {
 	AssignedAt     time.Time
 }
 
+type RunnerLifecycle struct {
+	OrganizationID          tracker.OrganizationID
+	RunnerID                string
+	ProcessID               string
+	Sequence                int64
+	State                   string
+	Version                 string
+	BuildRevision           string
+	TargetVersion           string
+	Reason                  string
+	ErrorCode               string
+	ConsecutiveFailedStarts int32
+	LastTransitionAt        time.Time
+	RolloutRequestID        string
+	RolloutVersion          string
+	RolloutRevision         int64
+	RefusedThroughSequence  int64
+	ProcessGeneration       int64
+	AcceptedHistorySlot     int16
+	LastReportDigest        string
+	RolloutRestarting       bool
+	RolloutGeneration       int64
+	CoalescedDigest         string
+}
+
+type RunnerLifecycleEvictedSequence struct {
+	OrganizationID tracker.OrganizationID
+	RunnerID       string
+	ProcessID      string
+	Kind           string
+	StartSequence  int64
+	EndSequence    int64
+}
+
+type RunnerLifecycleProcessFence struct {
+	OrganizationID          tracker.OrganizationID
+	RunnerID                string
+	ProcessID               string
+	AcceptedThroughSequence int64
+	RefusedThroughSequence  int64
+	StartRefused            bool
+}
+
+type RunnerLifecycleTransition struct {
+	OrganizationID           tracker.OrganizationID
+	RunnerID                 string
+	ProcessID                string
+	Sequence                 int64
+	State                    string
+	Version                  string
+	BuildRevision            string
+	TargetVersion            string
+	Reason                   string
+	ErrorCode                string
+	ConsecutiveFailedStarts  int32
+	LastTransitionAt         time.Time
+	TransitionID             int64
+	ReportDigest             string
+	Refusal                  string
+	RolloutRequestID         string
+	RefusalSlot              pgtype.Int2
+	AcceptedSlot             pgtype.Int2
+	CoalescedThroughSequence int64
+	CoalescedDigest          string
+	PreStartRefusal          bool
+}
+
 type RunnerLocalCheck struct {
 	OrganizationID        tracker.OrganizationID
 	RunnerID              string
@@ -5699,6 +5777,14 @@ type RunnerUpdateObservation struct {
 	RunningObservedAt      time.Time
 }
 
+type RunnerUpdatePause struct {
+	OrganizationID  tracker.OrganizationID
+	RunnerID        string
+	Version         string
+	RolloutRevision int64
+	FailedStarts    int32
+}
+
 type RunnerUpdateReceipt struct {
 	OrganizationID            tracker.OrganizationID
 	RunnerID                  string
@@ -5714,17 +5800,31 @@ type RunnerUpdateReceipt struct {
 }
 
 type RunnerUpdateRequest struct {
-	OrganizationID        tracker.OrganizationID
-	RequestID             string
-	RunnerID              *string
-	RequestedAt           time.Time
-	Service               string
-	ExpectedBuildRevision string
-	Version               string
-	Release               bool
-	FromRelease           bool
-	Urgent                bool
-	FollowHub             bool
+	OrganizationID                tracker.OrganizationID
+	RequestID                     string
+	RunnerID                      *string
+	RequestedAt                   time.Time
+	Service                       string
+	ExpectedBuildRevision         string
+	Version                       string
+	Release                       bool
+	FromRelease                   bool
+	Urgent                        bool
+	FollowHub                     bool
+	HoldRevision                  int64
+	HoldOrganizationRevision      int64
+	OrganizationHold              bool
+	AutomaticOfferSlot            pgtype.Int2
+	AutomaticOrganizationRevision int64
+	AutomaticRunnerRevision       int64
+	AutomaticOfferWithdrawn       bool
+}
+
+type RunnerUpdateTarget struct {
+	OrganizationID tracker.OrganizationID
+	RunnerID       string
+	Version        string
+	Revision       int64
 }
 
 type RunnerUrgentUpdate struct {
