@@ -33,9 +33,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
-// Dispatch must not call any workspace operation before acquiring a claim.
-type providerPreviewWorkspace struct{ workspace.Backend }
-
 func TestLocalProviderRevalidation(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)

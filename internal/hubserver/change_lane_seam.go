@@ -814,11 +814,11 @@ func appendBoundedChangeEvidence(detail *tracker.ChangeDetail, row eventstore.Ev
 
 func (s *Service) changeValidatorDeps() changeapi.ValidatorDeps {
 	return changeapi.ValidatorDeps{
-		Repository:                        s.config.TenantRepository,
-		RunDetailStoreFor:                 s.runDetailStoreFor,
-		RunnerSessionFence:                s.runnerSessionFence,
-		ReadRunnerSessionPayload:          s.readRunnerSessionPayload,
-		VerifyRunnerSessionFinalization:   s.verifyRunnerSessionFinalization,
+		Repository:                      s.config.TenantRepository,
+		RunDetailStoreFor:               s.runDetailStoreFor,
+		RunnerSessionFence:              s.runnerSessionFence,
+		ReadRunnerSessionPayload:        s.readRunnerSessionPayload,
+		VerifyRunnerSessionFinalization: s.verifyRunnerSessionFinalization,
 		HydrateWorkItemRecord:           s.HydrateWorkItemRecord,
 		NativeRejection:                 nativeRejection,
 		RunnerSessionFenceWithOwner:     s.reviewRunnerSessionFence,

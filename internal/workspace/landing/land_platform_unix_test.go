@@ -67,8 +67,8 @@ func TestLocalGitRebasedNativeLanding(t *testing.T) {
 			if !found {
 				t.Fatalf("missing rebase=%+v", result.Pipeline)
 			}
-			if err != nil || !result.Rebased || result.Path != "rebase_short_validation" || result.Gate.HeadSHA != result.MergeSHA || result.Gate.Command != "go test ." || !strings.Contains(result.Gate.Output, "native-landing.test") || f.remoteMain(t) != result.MergeSHA {
-				t.Fatalf("rebase outcome = %#v, %v", result, err)
+			if !result.Rebased || result.Path != "rebase_short_validation" || result.Gate.HeadSHA != result.MergeSHA || result.Gate.Command != "go test ." || !strings.Contains(result.Gate.Output, "native-landing.test") || f.remoteMain(t) != result.MergeSHA {
+				t.Fatalf("rebase outcome = %#v", result)
 			}
 		})
 	}

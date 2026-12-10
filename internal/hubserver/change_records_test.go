@@ -22,9 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/changerequest"
-	"github.com/digitaldrywood/detent/internal/connector"
 	hubapi "github.com/digitaldrywood/detent/internal/hubclient/api"
-	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -40,58 +38,12 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
-	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/policy"
-	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/runnersession"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workflowmetrics"
 )
-
-type reviewExecutionHost struct {
-	client *hubapi.Client
-	claim  executioncontract.ExecutionClaim
-}
-
-func (h reviewExecutionHost) Transport() *hubapi.Client  { return h.client }
-func (reviewExecutionHost) Now() time.Time               { return time.Now() }
-func (reviewExecutionHost) LeaseDuration() time.Duration { return time.Hour }
-func (reviewExecutionHost) MachineID() tracker.MachineID { return "" }
-func (h reviewExecutionHost) ExecutionSource(string) *hubapi.NativeConnector {
-	return h.claim.Source
-}
-func (h reviewExecutionHost) ExecutionClaim(item string) (executioncontract.ExecutionClaim, bool) {
-	if h.claim.Lease.WorkItemID == "" || string(h.claim.Lease.WorkItemID) != item {
-		return executioncontract.ExecutionClaim{}, false
-	}
-	return h.claim, true
-}
-func (reviewExecutionHost) RegisterExecution(context.Context, orchestrator.SchedulingRequest, connector.Issue, executioncontract.ExecutionClaim, executioncontract.Execution) error {
-	return nil
-}
-func (reviewExecutionHost) CheckProjectPolicy(context.Context, string, string, policy.Descriptor) error {
-	return nil
-}
-func (reviewExecutionHost) ValidateExecutionPolicy(context.Context, string, string) error { return nil }
-func (reviewExecutionHost) PinnedExecutionPolicy(string) policy.Descriptor {
-	return policy.Descriptor{}
-}
-func (reviewExecutionHost) ExecutionError(_ context.Context, _ string, _ tracker.FencingToken, err error) error {
-	return err
-}
-func (reviewExecutionHost) CleanupExecution(context.Context, string, tracker.FencingToken) {}
-func (reviewExecutionHost) RenewExecution(context.Context, tracker.NativeLease, int) error {
-	return nil
-}
-func (reviewExecutionHost) RemainingExecution(tracker.NativeLease) time.Duration { return time.Hour }
-func (reviewExecutionHost) ExecutionAvailability(tracker.NativeLease) time.Time {
-	return time.Now().Add(time.Hour)
-}
-func (reviewExecutionHost) SetExecutionAvailability(tracker.NativeLease, time.Time) {}
-func (reviewExecutionHost) ProviderObservations() func() ([]providercapacity.Report, error) {
-	return nil
-}
 
 type failingChangeEventRepository struct {
 	tenantstore.Repository

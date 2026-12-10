@@ -133,18 +133,3 @@ func (r *Runner) DispatchCapacity(_ context.Context, req RunRequest) (providerca
 type ProviderCapacityExecution interface {
 	ProviderCapacity() *providercapacity.Reservation
 }
-
-func landingProviderReservation(execution Execution) *providercapacity.Reservation {
-	if owner, ok := execution.(ProviderCapacityExecution); ok {
-		return owner.ProviderCapacity()
-	}
-	return nil
-}
-
-func (r agentRuntime) selectReservedLandingBackend(reservation *providercapacity.Reservation) (agentselect.RouteSelection, AgentBackend, config.AgentBackend, error) {
-	model := reservation.Model
-	if model == "provider_default" {
-		model = ""
-	}
-	return agentselect.BackendForSelection(r.backendSet(), agentselect.RouteSelection{BackendID: reservation.Backend, Model: model})
-}

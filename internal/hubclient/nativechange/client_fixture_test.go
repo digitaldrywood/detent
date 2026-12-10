@@ -256,23 +256,6 @@ func fixtureConfigureScheduler(t testing.TB, h *nativeChangeHub, configure func(
 	h.scheduler = scheduler
 }
 
-func fixtureRunnerRequest(t testing.TB, client *Client, token, method, path string, input, output any) error {
-	t.Helper()
-	fixture := fixtureClient(client)
-	fixture.mu.RLock()
-	config := fixture.config
-	fixture.mu.RUnlock()
-	if err := runnerauth.ValidateHubURL(config.URL); err != nil {
-		return err
-	}
-	config.IdentityFile = ""
-	config.TokenSource = func() string { return token }
-	raw, err := newTestClient(t, config)
-	if err != nil {
-		return err
-	}
-	return raw.Request(t.Context(), method, path, input, output)
-}
 func fixtureRawToken(client *Client) string {
 	fixture := fixtureClient(client)
 	fixture.mu.RLock()

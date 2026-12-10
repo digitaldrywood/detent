@@ -365,14 +365,14 @@ func TestAttemptAllowanceTriageFallbackCompletion(t *testing.T) {
 func TestAttemptAllowanceLiveHead(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
-		name, ci, mergeable, want, passState            string
-		newHead, disabled, preserve                     bool
-		threads                                         []connector.PullRequestReviewThread
-		requiredChecks                                  []connector.PullRequestCheck
-		unavailable                                     string
-		receipt                                         string
-		wantErr                                         bool
-		merged, validator, pending bool
+		name, ci, mergeable, want, passState string
+		newHead, disabled, preserve          bool
+		threads                              []connector.PullRequestReviewThread
+		requiredChecks                       []connector.PullRequestCheck
+		unavailable                          string
+		receipt                              string
+		wantErr                              bool
+		merged, validator, pending           bool
 	}{
 		{name: "merge discovered during hydration", merged: true, ci: "green", mergeable: "clean", want: "Done"},
 		{name: "fresh corrected merged receipt", receipt: "valid", ci: "green", mergeable: "clean", want: "Done"},
