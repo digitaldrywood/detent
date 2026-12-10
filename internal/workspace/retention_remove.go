@@ -834,7 +834,7 @@ func (l *LocalGit) verifyWorktreeIndexMatchesPublishedTree(
 		if !ok {
 			return fmt.Errorf("%w: worktree index contains unpublished entry %s", ErrWorkspacePreserved, relPath)
 		}
-		if expected.objType != "blob" && !(expected.objType == "commit" && expected.mode == "160000") {
+		if expected.objType != "blob" && (expected.objType != "commit" || expected.mode != "160000") {
 			return fmt.Errorf("%w: worktree index entry %s has unsupported git object %s", ErrWorkspacePreserved, relPath, expected.objType)
 		}
 		if mode != expected.mode || sha != expected.sha {
