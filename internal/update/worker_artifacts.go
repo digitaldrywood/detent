@@ -125,16 +125,22 @@ func (a *WorkerArtifacts) AcquireLaunch(ctx context.Context, preflight BinaryPre
 }
 
 func (a *WorkerArtifacts) PrepareLaunch(ctx context.Context, preflight BinaryPreflight, capture func(Status) error) (*WorkerArtifact, error) {
+	return a.prepareLaunch(ctx, preflight, capture, true)
+}
+
+func (a *WorkerArtifacts) prepareLaunch(ctx context.Context, preflight BinaryPreflight, capture func(Status) error, reclaimStaging bool) (*WorkerArtifact, error) {
 	a.prepareMu.Lock()
 	defer a.prepareMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if _, reclaimErr := a.ReclaimStaging(ctx); reclaimErr != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+	if reclaimStaging {
+		if _, reclaimErr := a.ReclaimStaging(ctx); reclaimErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			discardUpdateError(reclaimErr)
 		}
-		discardUpdateError(reclaimErr)
 	}
 	releases, err := a.service.cfg.Client.ListReleases(ctx)
 	if err != nil {

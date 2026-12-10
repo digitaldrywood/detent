@@ -1038,6 +1038,10 @@ func TestWorkerArtifactsReclaimInterruptedStaging(t *testing.T) {
 			if err != nil || cmd.Path != launched.Status.Binary {
 				t.Fatalf("Command() = (%v, %v), want binary %s", cmd, err, launched.Status.Binary)
 			}
+			retainedCmd, err := retained.Command(t.Context(), "--version")
+			if err != nil || retainedCmd.Path != retained.Status.Binary {
+				t.Fatalf("retained Command() = (%v, %v), want binary %s", retainedCmd, err, retained.Status.Binary)
+			}
 			if _, err := os.Stat(retained.Status.Binary); err != nil {
 				t.Fatalf("in-use retained worker binary missing: %v", err)
 			}
@@ -1160,8 +1164,9 @@ func TestWorkerArtifactsReclaimStagingBoundedBudgetAndSchedulerWithoutDownload(t
 			t.Fatalf("abandoned staging or lock remained after bounded retention: %s", entry.Name())
 		}
 	}
-	if totalItems == 0 || totalBytes == 0 || totalBytes > wantTotalBytes {
-		t.Fatalf("unexpected reclaimed totals after startup pass: items=%d bytes=%d max=%d", totalItems, totalBytes, wantTotalBytes)
+	minRemainingAfterOnePass := abandonedCount - restarted.stageReclaimBudget
+	if totalItems < minRemainingAfterOnePass || totalItems > abandonedCount || totalBytes == 0 || totalBytes > wantTotalBytes {
+		t.Fatalf("unexpected reclaimed totals after startup pass: items=%d want=[%d,%d] bytes=%d max=%d", totalItems, minRemainingAfterOnePass, abandonedCount, totalBytes, wantTotalBytes)
 	}
 
 	svc := *base.service

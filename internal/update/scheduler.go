@@ -230,7 +230,7 @@ func (s *Scheduler) PrepareWorkers(ctx context.Context) error {
 }
 
 func (s *Scheduler) prepareWorkersLocked(ctx context.Context) (Status, error) {
-	artifact, err := s.cfg.WorkerArtifacts.PrepareLaunch(ctx, s.cfg.WorkerPreflight, func(status Status) error {
+	artifact, err := s.cfg.WorkerArtifacts.prepareLaunch(ctx, s.cfg.WorkerPreflight, func(status Status) error {
 		if status.Critical {
 			comparison, err := CompareVersions(status.LatestVersion, status.CurrentVersion)
 			if err != nil {
@@ -241,7 +241,7 @@ func (s *Scheduler) prepareWorkersLocked(ctx context.Context) (Status, error) {
 			}
 		}
 		return nil
-	})
+	}, false)
 	if errors.Is(err, ErrWorkerCriticalUpdate) || errors.Is(err, ErrWorkerProtocolIncompatible) {
 		return s.applyExceptionalWorkerUpdateLocked(ctx, s.cfg.ApplyOptions, err)
 	}
