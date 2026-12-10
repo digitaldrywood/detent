@@ -265,19 +265,57 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			if issueID == "" {
 				return hubapi.NativePublicInvalid("Probe claim requires probe_issue_id")
 			}
+			leaseID := strings.TrimSpace(string(mutation.LeaseID))
+			if mutation.FencingToken < 0 || (leaseID != "" && mutation.FencingToken <= 0) || (leaseID == "" && mutation.FencingToken > 0) {
+				return hubapi.NativePublicInvalid("Lease-backed probe claim requires both lease_id and positive fencing_token")
+			}
 			ttl := providercapacity.DefaultOutageProbeTTL
 			if mutation.ProbeTTLSeconds > 0 {
 				ttl = time.Duration(mutation.ProbeTTLSeconds) * time.Second
 				ttl = max(minOutageProbeTTL, min(ttl, maxOutageProbeTTL))
 			}
+			expiresAt := now.Add(ttl)
+			if leaseID != "" {
+				lease, err := w.Lease(ctx, leaseID)
+				if errors.Is(err, corestore.ErrNotFound) {
+					return ProviderWait("provider_probe_stale", "Provider outage probe lease is no longer active")
+				}
+				if err != nil {
+					return err
+				}
+				if lease.ReleasedAt != nil || !lease.ExpiresAt.After(now) || lease.FencingToken != mutation.FencingToken {
+					return ProviderWait("provider_probe_stale", "Provider outage probe lease is expired or stale")
+				}
+				if runnerID != "" && lease.RunnerID != nil && strings.TrimSpace(*lease.RunnerID) != "" && strings.TrimSpace(*lease.RunnerID) != runnerID {
+					return ProviderWait("provider_probe_stale", "Provider outage probe lease belongs to another runner")
+				}
+				if scope.Project != "" && lease.ProjectID != nil && *lease.ProjectID != "" && *lease.ProjectID != scope.Project {
+					return ProviderWait("provider_probe_stale", "Provider outage probe lease belongs to another project")
+				}
+				if scope.Project != "" && lease.IssueID > 0 {
+					item, err := w.WorkItemByID(ctx, scope.Project, lease.IssueID)
+					if errors.Is(err, corestore.ErrNotFound) {
+						return ProviderWait("provider_probe_stale", "Provider outage probe lease work item is no longer active")
+					}
+					if err != nil {
+						return err
+					}
+					if string(item.NativeID) != "" && string(item.NativeID) != issueID {
+						return ProviderWait("provider_probe_stale", "Provider outage probe lease belongs to another work item")
+					}
+				}
+				if lease.ExpiresAt.Before(expiresAt) {
+					expiresAt = lease.ExpiresAt
+				}
+			}
 			claimed, err := w.ClaimProviderOutageProbe(ctx, claimstore.ProviderOutageProbeClaim{
 				Scope:        outageScope,
 				IssueID:      issueID,
 				RunnerID:     runnerID,
-				LeaseID:      string(mutation.LeaseID),
+				LeaseID:      leaseID,
 				FencingToken: mutation.FencingToken,
 				ClaimedAt:    now,
-				ExpiresAt:    now.Add(ttl),
+				ExpiresAt:    expiresAt,
 			})
 			if errors.Is(err, claimstore.ErrProviderProbeUnavailable) {
 				current, found, readErr := w.MatchingProviderOutage(ctx, outageScope)

@@ -230,6 +230,23 @@ func TestUpsertProviderOutagePreservesConcurrentProbeClaim(t *testing.T) {
 			wantDetail:    "canary error",
 			wantAttempts:  1,
 		},
+		{
+			name: "ordinary_report_does_not_resurrect_recovered_probe",
+			transition: func(w tenantstore.Writer, owner claimstore.ProviderOutageProbeOwner) (providercapacity.Outage, error) {
+				deleted, found, err := w.RecoverProviderOutage(ctx, scope, owner, true)
+				if err != nil {
+					return providercapacity.Outage{}, err
+				}
+				if !found {
+					t.Errorf("tx B expected active outage to recover")
+				}
+				return deleted, nil
+			},
+			wantNextProbe: seed.ResumeAt,
+			wantResult:    "",
+			wantDetail:    "",
+			wantAttempts:  0,
+		},
 	}
 
 	for _, tc := range releaseCases {

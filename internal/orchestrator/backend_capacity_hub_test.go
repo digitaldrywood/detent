@@ -23,6 +23,8 @@ type memoryHubProviderOutageScheduling struct {
 	claimsByID  map[string]Claimed
 	releasedIDs []string
 	onList      func() error
+	onReport    func(key string, mutation tracker.ProviderOutageMutation) error
+	onObserve   func(key string, mutation tracker.ProviderOutageMutation) error
 	onRecover   func(key string) error
 	onClear     func(filter string) error
 }
@@ -75,6 +77,11 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 	}
 	switch mutation.Action {
 	case "report":
+		if m.onReport != nil {
+			if err := m.onReport(key, mutation); err != nil {
+				return tracker.ProviderOutageMutationResponse{}, err
+			}
+		}
 		outage := m.outages[key]
 		if outage.DetectedAt.IsZero() {
 			outage.DetectedAt = now
@@ -96,6 +103,11 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		eval := outage.EvaluateProbe(now)
 		return tracker.ProviderOutageMutationResponse{Outage: &eval, ServerTime: now}, nil
 	case "observe_status":
+		if m.onObserve != nil {
+			if err := m.onObserve(key, mutation); err != nil {
+				return tracker.ProviderOutageMutationResponse{}, err
+			}
+		}
 		outage, ok := m.outages[key]
 		if !ok {
 			return tracker.ProviderOutageMutationResponse{ServerTime: now}, nil
@@ -832,4 +844,214 @@ func TestOperatorClearRequiresHubConfirmationAndReconcilesUncertainWrite(t *test
 			}
 		})
 	}
+}
+
+func TestReportAndStatusObservationRequireHubConfirmationAndMatchFreshRunner(t *testing.T) {
+	t.Parallel()
+
+	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}})
+	baseTime := time.Date(2026, 12, 10, 7, 0, 0, 0, time.UTC)
+
+	t.Run("ordinary_report", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name             string
+			configureHub     func(hub *memoryHubProviderOutageScheduling, now time.Time)
+			wantOutageActive bool
+			wantRetry        bool
+			wantPaused       bool
+		}{
+			{
+				name: "rejected_report_does_not_install_local_outage_or_schedule_retry",
+				configureHub: func(hub *memoryHubProviderOutageScheduling, _ time.Time) {
+					hub.onReport = func(_ string, _ tracker.ProviderOutageMutation) error {
+						return errors.New("hub rejected report")
+					}
+				},
+				wantOutageActive: false,
+				wantRetry:        false,
+				wantPaused:       false,
+			},
+			{
+				name: "uncertain_report_committed_on_hub_reconciles_to_hub_facts",
+				configureHub: func(hub *memoryHubProviderOutageScheduling, now time.Time) {
+					hub.onReport = func(key string, mutation tracker.ProviderOutageMutation) error {
+						outage := providercapacity.Outage{
+							Scope:          mutation.Scope.Normalize(),
+							Kind:           mutation.Kind,
+							Reason:         mutation.Reason,
+							DetectedAt:     now,
+							LastObservedAt: now,
+							ResumeAt:       now.Add(15 * time.Minute),
+							NextProbeAt:    now.Add(15 * time.Minute),
+							UpdatedAt:      now,
+						}
+						hub.outages[key] = outage
+						return errors.New("connection reset after commit")
+					}
+				},
+				wantOutageActive: true,
+				wantRetry:        true,
+				wantPaused:       true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				current := baseTime
+				clock := func() time.Time { return current }
+				hub := &memoryHubProviderOutageScheduling{now: clock, outages: map[string]providercapacity.Outage{}}
+				tc.configureHub(hub, current)
+
+				controller := backendCapacityTestController{scope: scope}
+				orig := &Orchestrator{cfg: cfg, scheduling: hub, capacityController: controller, now: clock}
+				origState := newState(cfg)
+				issue := connector.Issue{ID: "wi_report_check", State: "Todo"}
+				origState.Claimed[issue.ID] = Claimed{Issue: issue, ClaimedAt: current}
+				running := Running{Issue: issue, Attempt: 1, CapacityScope: scope, StartedAt: current.Add(-time.Second)}
+
+				capacityErr, _ := backendcapacity.As(backendcapacity.NewError(
+					scope,
+					backendcapacity.Details{Type: backendcapacity.ErrorTypeProviderOutage, Kind: "http_503", Reason: "upstream 503"},
+					errors.New("unexpected status 503"),
+				))
+				orig.handleBackendCapacityError(t.Context(), &origState, runpkg.Completion{
+					CompletedAt: current,
+					Err:         capacityErr,
+				}, running, capacityErr)
+
+				fresh := &Orchestrator{cfg: cfg, scheduling: hub, capacityController: controller, now: clock}
+				freshState := newState(cfg)
+				fresh.refreshBackendCapacity(t.Context(), &freshState, current)
+
+				origOutage, origActive := origState.BackendOutages[scope.Key()]
+				freshOutage, freshActive := freshState.BackendOutages[scope.Key()]
+				if origActive != tc.wantOutageActive || freshActive != tc.wantOutageActive {
+					t.Fatalf("outage active orig=%t fresh=%t, want %t", origActive, freshActive, tc.wantOutageActive)
+				}
+				if origActive && (!origOutage.NextProbeAt.Equal(freshOutage.NextProbeAt) || origOutage.ProbeDueReason != freshOutage.ProbeDueReason) {
+					t.Fatalf("orig outage (%+v) != fresh outage (%+v)", origOutage, freshOutage)
+				}
+
+				retry, hasRetry := origState.Retry[issue.ID]
+				if hasRetry != tc.wantRetry {
+					t.Fatalf("retry scheduled = %t, want %t (retry=%+v)", hasRetry, tc.wantRetry, retry)
+				}
+				if hasRetry && !retry.DueAt.Equal(freshOutage.NextProbeAt) {
+					t.Fatalf("retry DueAt = %s, want Hub-confirmed %s", retry.DueAt, freshOutage.NextProbeAt)
+				}
+
+				req := runpkg.RunRequest{Issue: connector.Issue{ID: "wi_next", State: "Todo"}}
+				_, _, origPaused := orig.backendCapacityDispatch(&origState, req, current)
+				_, _, freshPaused := fresh.backendCapacityDispatch(&freshState, req, current)
+				if origPaused != tc.wantPaused || freshPaused != tc.wantPaused {
+					t.Fatalf("dispatch paused orig=%t fresh=%t, want %t", origPaused, freshPaused, tc.wantPaused)
+				}
+			})
+		}
+	})
+
+	t.Run("observe_status", func(t *testing.T) {
+		t.Parallel()
+		meteredCfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}, BillingMode: "metered"})
+		resetAt := baseTime.Add(30 * time.Minute)
+		cases := []struct {
+			name                     string
+			configureHub             func(hub *memoryHubProviderOutageScheduling, key string, now time.Time)
+			wantQuotaReadUnsupported bool
+			wantProbeAttempts        int
+			wantNextProbeAt          time.Time
+		}{
+			{
+				name: "rejected_observation_preserves_hub_state_and_matches_fresh_runner",
+				configureHub: func(hub *memoryHubProviderOutageScheduling, _ string, _ time.Time) {
+					hub.onObserve = func(_ string, _ tracker.ProviderOutageMutation) error {
+						return errors.New("hub rejected observe_status")
+					}
+				},
+				wantQuotaReadUnsupported: false,
+				wantProbeAttempts:        0,
+				wantNextProbeAt:          baseTime.Add(backendCapacityProbeDelay),
+			},
+			{
+				name: "uncertain_observation_committed_on_hub_reconciles_to_hub_state",
+				configureHub: func(hub *memoryHubProviderOutageScheduling, key string, now time.Time) {
+					hub.onObserve = func(_ string, mutation tracker.ProviderOutageMutation) error {
+						outage := hub.outages[key]
+						outage.LastProbeAt = now
+						outage.QuotaReadUnsupported = mutation.QuotaReadUnsupported
+						if mutation.NextProbeAt != nil {
+							outage.NextProbeAt = mutation.NextProbeAt.UTC()
+						}
+						outage.ProbeAttempts++
+						outage.LastProbeResult = mutation.LastProbeResult
+						outage.LastProbeDetail = mutation.LastProbeDetail
+						hub.outages[key] = outage
+						return errors.New("connection reset after commit")
+					}
+				},
+				wantQuotaReadUnsupported: true,
+				wantProbeAttempts:        1,
+				wantNextProbeAt:          resetAt.Add(backendCapacityResetJitter),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				current := baseTime
+				clock := func() time.Time { return current }
+				hub := &memoryHubProviderOutageScheduling{now: clock, outages: map[string]providercapacity.Outage{}}
+				controller := backendCapacityTestController{
+					scope: scope,
+					read: func(context.Context, backendcapacity.Scope, time.Time) (runpkg.CapacityObservation, error) {
+						return runpkg.CapacityObservation{}, runpkg.ErrCapacityReadUnsupported
+					},
+				}
+				orig := &Orchestrator{
+					cfg:                meteredCfg,
+					scheduling:         hub,
+					capacityController: controller,
+					capacityReader:     controller,
+					now:                clock,
+				}
+				origState := newState(meteredCfg)
+				capacityErr, _ := backendcapacity.As(backendcapacity.NewError(
+					scope,
+					backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, Kind: "usage_limit", Reason: "metered quota", ResetAt: &resetAt},
+					errors.New("metered quota exhausted"),
+				))
+				recorded := orig.registerBackendOutage(t.Context(), &origState, capacityErr, current, false)
+
+				hubKey := scope.BackendID + "\x00" + scope.BackendKind + "\x00" + scope.Provider
+				current = recorded.NextProbeAt
+				tc.configureHub(hub, hubKey, current)
+
+				orig.refreshBackendCapacity(t.Context(), &origState, current)
+
+				fresh := &Orchestrator{cfg: meteredCfg, scheduling: hub, capacityController: controller, now: clock}
+				freshState := newState(meteredCfg)
+				fresh.refreshBackendCapacity(t.Context(), &freshState, current)
+
+				origOutage := origState.BackendOutages[scope.Key()]
+				freshOutage := freshState.BackendOutages[scope.Key()]
+				if origOutage.QuotaReadUnsupported != tc.wantQuotaReadUnsupported || freshOutage.QuotaReadUnsupported != tc.wantQuotaReadUnsupported {
+					t.Fatalf("QuotaReadUnsupported orig=%t fresh=%t, want %t", origOutage.QuotaReadUnsupported, freshOutage.QuotaReadUnsupported, tc.wantQuotaReadUnsupported)
+				}
+				if origOutage.ProbeAttempts != tc.wantProbeAttempts || freshOutage.ProbeAttempts != tc.wantProbeAttempts {
+					t.Fatalf("ProbeAttempts orig=%d fresh=%d, want %d", origOutage.ProbeAttempts, freshOutage.ProbeAttempts, tc.wantProbeAttempts)
+				}
+				if !origOutage.NextProbeAt.Equal(tc.wantNextProbeAt) || !freshOutage.NextProbeAt.Equal(tc.wantNextProbeAt) {
+					t.Fatalf("NextProbeAt orig=%s fresh=%s, want %s", origOutage.NextProbeAt, freshOutage.NextProbeAt, tc.wantNextProbeAt)
+				}
+				origElig, origDue, origReason, _ := origOutage.ProbeDecision(current)
+				freshElig, freshDue, freshReason, _ := freshOutage.ProbeDecision(current)
+				if origElig != freshElig || !origDue.Equal(freshDue) || origReason != freshReason {
+					t.Fatalf("ProbeDecision orig=(%t,%s,%q) != fresh=(%t,%s,%q)", origElig, origDue, origReason, freshElig, freshDue, freshReason)
+				}
+			})
+		}
+	})
 }

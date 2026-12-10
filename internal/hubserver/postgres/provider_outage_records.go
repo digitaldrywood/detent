@@ -126,13 +126,27 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 	if err := scope.Validate(); err != nil || outage.DetectedAt.IsZero() || outage.LastObservedAt.IsZero() || outage.ProbeAttempts < 0 || outage.ProbeFencingToken < 0 {
 		return providercapacity.Outage{}, claimstore.ErrInvalidCandidateFact
 	}
-	probeIssueID := clampString(outage.ProbeIssueID, 256)
-	if probeIssueID != "" && outage.ProbeExpiresAt.IsZero() {
+	staleActiveProbe := clampString(outage.ProbeIssueID, 256) != ""
+	if staleActiveProbe && outage.ProbeExpiresAt.IsZero() {
 		return providercapacity.Outage{}, claimstore.ErrInvalidCandidateFact
 	}
 	updatedAt := outage.UpdatedAt
 	if updatedAt.IsZero() {
 		updatedAt = outage.LastObservedAt
+	}
+	insertNextProbeAt := outage.NextProbeAt
+	insertLastProbeAt := outage.LastProbeAt
+	insertLastProbeResult := clampString(outage.LastProbeResult, 64)
+	insertLastProbeDetail := clampString(outage.LastProbeDetail, 1024)
+	insertProbeAttempts := outage.ProbeAttempts
+	if staleActiveProbe {
+		if insertNextProbeAt.IsZero() {
+			insertNextProbeAt = outage.ResumeAt
+		}
+		insertLastProbeAt = time.Time{}
+		insertLastProbeResult = ""
+		insertLastProbeDetail = ""
+		insertProbeAttempts = 0
 	}
 	row, err := scanProviderOutage(s.db.QueryRow(ctx, `INSERT INTO provider_outages (
 		organization_id,backend_id,backend_kind,provider,kind,reason,trigger,
@@ -140,7 +154,7 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 		last_probe_result,last_probe_detail,probe_attempts,probe_issue_id,probe_runner_id,
 		probe_lease_id,probe_fencing_token,probe_claimed_at,probe_expires_at,
 		quota_read_unsupported,updated_at
-	) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
+	) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'','','',0,NULL,NULL,$17,$18)
 	ON CONFLICT (organization_id,backend_id,backend_kind,provider) DO UPDATE SET
 		kind=EXCLUDED.kind,
 		reason=EXCLUDED.reason,
@@ -151,35 +165,35 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 		resume_at=EXCLUDED.resume_at,
 		next_probe_at=CASE
 			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
-				OR EXCLUDED.probe_issue_id<>''
+				OR $19
 				OR provider_outages.probe_attempts>EXCLUDED.probe_attempts
 			THEN provider_outages.next_probe_at
 			ELSE EXCLUDED.next_probe_at
 		END,
 		last_probe_at=CASE
 			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
-				OR EXCLUDED.probe_issue_id<>''
+				OR $19
 				OR provider_outages.probe_attempts>EXCLUDED.probe_attempts
 			THEN provider_outages.last_probe_at
 			ELSE EXCLUDED.last_probe_at
 		END,
 		last_probe_result=CASE
 			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
-				OR EXCLUDED.probe_issue_id<>''
+				OR $19
 				OR provider_outages.probe_attempts>EXCLUDED.probe_attempts
 			THEN provider_outages.last_probe_result
 			ELSE EXCLUDED.last_probe_result
 		END,
 		last_probe_detail=CASE
 			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
-				OR EXCLUDED.probe_issue_id<>''
+				OR $19
 				OR provider_outages.probe_attempts>EXCLUDED.probe_attempts
 			THEN provider_outages.last_probe_detail
 			ELSE EXCLUDED.last_probe_detail
 		END,
 		probe_attempts=CASE
 			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
-				OR EXCLUDED.probe_issue_id<>''
+				OR $19
 			THEN provider_outages.probe_attempts
 			ELSE GREATEST(provider_outages.probe_attempts,EXCLUDED.probe_attempts)
 		END,
@@ -215,7 +229,7 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 		END,
 		quota_read_unsupported=CASE
 			WHEN (provider_outages.probe_issue_id<>'' AND (provider_outages.probe_expires_at IS NULL OR provider_outages.probe_expires_at>EXCLUDED.updated_at))
-				OR EXCLUDED.probe_issue_id<>''
+				OR $19
 				OR provider_outages.probe_attempts>EXCLUDED.probe_attempts
 			THEN provider_outages.quota_read_unsupported OR EXCLUDED.quota_read_unsupported
 			ELSE EXCLUDED.quota_read_unsupported
@@ -233,19 +247,14 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 		recordTime(outage.LastObservedAt),
 		nullableRecordTime(outage.ResetAt),
 		nullableRecordTime(outage.ResumeAt),
-		nullableRecordTime(outage.NextProbeAt),
-		nullableRecordTime(outage.LastProbeAt),
-		clampString(outage.LastProbeResult, 64),
-		clampString(outage.LastProbeDetail, 1024),
-		outage.ProbeAttempts,
-		probeIssueID,
-		clampString(outage.ProbeRunnerID, 128),
-		clampString(outage.ProbeLeaseID, 128),
-		outage.ProbeFencingToken,
-		nullableRecordTime(outage.ProbeClaimedAt),
-		nullableRecordTime(outage.ProbeExpiresAt),
+		nullableRecordTime(insertNextProbeAt),
+		nullableRecordTime(insertLastProbeAt),
+		insertLastProbeResult,
+		insertLastProbeDetail,
+		insertProbeAttempts,
 		outage.QuotaReadUnsupported,
 		recordTime(updatedAt),
+		staleActiveProbe,
 	))
 	if err != nil {
 		return providercapacity.Outage{}, mapError(ctx, err)

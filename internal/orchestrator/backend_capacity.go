@@ -206,6 +206,10 @@ func (o *Orchestrator) handleBackendCapacityError(
 ) {
 	running = o.restoreBackendCapacityIssueState(ctx, state, running, event.CompletedAt)
 	outage := o.registerBackendOutageWithProbe(ctx, state, capacityErr, event.CompletedAt, running)
+	statusMessage := backendCapacityStatusMessage(outage)
+	if outage.Scope.Normalize() == (backendcapacity.Scope{}) {
+		statusMessage = strings.TrimSpace(capacityErr.Error())
+	}
 	o.completeDurableWorkAttemptWithMetadata(
 		ctx,
 		state,
@@ -215,7 +219,7 @@ func (o *Orchestrator) handleBackendCapacityError(
 		backendcapacity.ErrorClass,
 		event.Err.Error(),
 		"waiting",
-		backendCapacityStatusMessage(outage),
+		statusMessage,
 		nil,
 	)
 	if workspaceIssueTerminal(running.Issue, o.cfg.TerminalStates) {
@@ -223,6 +227,10 @@ func (o *Orchestrator) handleBackendCapacityError(
 		return
 	}
 	running.Issue, _ = o.demoteTerminalAttemptRetry(ctx, state, running.Issue, running.WorkProductPushed, event.CompletedAt)
+	if outage.Scope.Normalize() == (backendcapacity.Scope{}) {
+		o.releaseClaim(state, running.Issue.ID)
+		return
+	}
 	o.scheduleBackendCapacityRetry(state, running, outage)
 	recordStateEvent(state, telemetry.ActivityEvent{
 		At:      event.CompletedAt,
@@ -352,15 +360,22 @@ func (o *Orchestrator) registerBackendOutageWithProbe(
 			if o.logger != nil {
 				o.logger.Warn("provider outage hub report failed", "project_id", o.cfg.Project.ID, "backend_id", existing.Scope.BackendID, "error", err)
 			}
-			if capacityProbe {
-				o.syncProviderOutagesFromHub(ctx, state, observedAt)
-				if current, exists := state.BackendOutages[key]; exists {
-					return current
-				}
+			o.syncProviderOutagesFromHub(context.WithoutCancel(ctx), state, observedAt)
+			if _, current, exists := matchingBackendOutage(state.BackendOutages, scope); exists {
+				return current
 			}
-		} else if response.Outage != nil {
-			existing = backendOutageFromProvider(*response.Outage)
+			return BackendOutage{}
 		}
+		if response.Outage == nil {
+			if _, current, exists := matchingBackendOutage(state.BackendOutages, scope); exists {
+				return current
+			}
+			return BackendOutage{}
+		}
+		confirmed := backendOutageFromProvider(*response.Outage)
+		state.BackendOutages[key] = confirmed
+		delete(state.BackendRecoveries, key)
+		return confirmed
 	}
 	state.BackendOutages[key] = existing
 	delete(state.BackendRecoveries, key)
@@ -474,9 +489,16 @@ func (o *Orchestrator) refreshBackendCapacity(ctx context.Context, state *State,
 				if o.logger != nil {
 					o.logger.Warn("provider outage hub status observation failed", "project_id", o.cfg.Project.ID, "backend_id", outage.Scope.BackendID, "error", mutateErr)
 				}
-			} else if response.Outage != nil {
-				outage = backendOutageFromProvider(*response.Outage)
+				o.syncProviderOutagesFromHub(context.WithoutCancel(ctx), state, now)
+				continue
 			}
+			if response.Outage == nil {
+				delete(state.BackendOutages, key)
+				releaseBackendCapacityRetries(state, outage.Scope, now)
+				continue
+			}
+			state.BackendOutages[key] = backendOutageFromProvider(*response.Outage)
+			continue
 		}
 		state.BackendOutages[key] = outage
 	}
@@ -660,6 +682,9 @@ func (o *Orchestrator) handleValidatorCapacityEvent(state *State, event validato
 			return
 		}
 		outage := o.registerBackendOutageWithProbe(context.Background(), state, event.CapacityErr, event.CompletedAt, probeRunning)
+		if outage.Scope.Normalize() == (backendcapacity.Scope{}) {
+			return
+		}
 		recordStateEvent(state, telemetry.ActivityEvent{
 			At:      event.CompletedAt,
 			Event:   "backend_capacity_paused",
