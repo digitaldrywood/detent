@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
+	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -25,8 +26,9 @@ type memoryHubProviderOutageScheduling struct {
 	onList      func() error
 	onReport    func(key string, mutation tracker.ProviderOutageMutation) error
 	onObserve   func(key string, mutation tracker.ProviderOutageMutation) error
-	onRecover   func(key string, mutation tracker.ProviderOutageMutation) error
-	onClear     func(filter string) error
+	onRecover          func(key string, mutation tracker.ProviderOutageMutation) error
+	onClear            func(filter string) error
+	onCredentialChange func() error
 }
 
 func (m *memoryHubProviderOutageScheduling) HeartbeatInterval() time.Duration {
@@ -141,6 +143,28 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		outage.ProbeAttempts++
 		outage.LastProbeResult = mutation.LastProbeResult
 		outage.LastProbeDetail = mutation.LastProbeDetail
+		outage.UpdatedAt = now
+		m.outages[key] = outage
+		eval := outage.EvaluateProbe(now)
+		return tracker.ProviderOutageMutationResponse{Outage: &eval, ServerTime: now}, nil
+	case "credential_changed":
+		if m.onCredentialChange != nil {
+			if err := m.onCredentialChange(); err != nil {
+				return tracker.ProviderOutageMutationResponse{}, err
+			}
+		}
+		outage, ok := m.outages[key]
+		if !ok || outage.ProbeClaimActive(now) {
+			return tracker.ProviderOutageMutationResponse{ServerTime: now}, nil
+		}
+		outage.NextProbeAt = now
+		outage.ProbeAttempts = 0
+		outage.ProbeIssueID = ""
+		outage.ProbeRunnerID = ""
+		outage.ProbeLeaseID = ""
+		outage.ProbeFencingToken = 0
+		outage.ProbeClaimedAt = time.Time{}
+		outage.ProbeExpiresAt = time.Time{}
 		outage.UpdatedAt = now
 		m.outages[key] = outage
 		eval := outage.EvaluateProbe(now)
@@ -1788,5 +1812,215 @@ func TestUnavailableHubConnectionPreservesRetryHoldsAndDefersValidator(t *testin
 	}
 	if _, probeKey, paused := orch.validatorCapacityDispatch(&state, issue, now.Add(time.Minute)); paused || probeKey != "" {
 		t.Fatalf("validatorCapacityDispatch() after recovery = (probeKey=%q, paused=%t), want unpaused", probeKey, paused)
+	}
+}
+
+func TestDispatchIssueEmptySnapshotAdoptsGrantedProbeAndClearsHubOutage(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name               string
+		carryProbeOnLease  bool
+		listFailsDuringRun bool
+	}{
+		{
+			name:               "granted lease carries probe identity while Hub list fails",
+			carryProbeOnLease:  true,
+			listFailsDuringRun: true,
+		},
+		{
+			name:               "empty snapshot resolves probe by lease and fence from Hub",
+			carryProbeOnLease:  false,
+			listFailsDuringRun: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+			clock := func() time.Time { return now }
+			scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+			providerScope := providerScopeFromBackend(scope)
+			hubKey := providerScope.BackendID + "\x00" + providerScope.BackendKind + "\x00" + providerScope.Provider
+			issue := connector.Issue{ID: "issue-empty-snap", Identifier: "ISSUE-EMPTY", State: "Todo"}
+			claimedOutage := providercapacity.Outage{
+				Scope:             providerScope,
+				Kind:              "http_503",
+				Reason:            "upstream 503",
+				DetectedAt:        now.Add(-10 * time.Minute),
+				LastObservedAt:    now.Add(-10 * time.Minute),
+				ResumeAt:          now.Add(-5 * time.Minute),
+				ProbeAttempts:     1,
+				ProbeIssueID:      issue.ID,
+				ProbeRunnerID:     "runner-1",
+				ProbeLeaseID:      "lease-empty-snap",
+				ProbeFencingToken: 9,
+				ProbeClaimedAt:    now,
+				ProbeExpiresAt:    now.Add(10 * time.Minute),
+				UpdatedAt:         now,
+			}.EvaluateProbe(now)
+
+			claim := Claimed{
+				Issue:        issue,
+				ClaimedAt:    now,
+				LeaseID:      "lease-empty-snap",
+				FencingToken: 9,
+				ServerTime:   now,
+			}
+			if tc.carryProbeOnLease {
+				probeCopy := claimedOutage
+				claim.CapacityProbe = &probeCopy
+			}
+
+			var recoverMutation tracker.ProviderOutageMutation
+			recoverCalled := false
+			hub := &memoryHubProviderOutageScheduling{
+				now: clock,
+				outages: map[string]providercapacity.Outage{
+					hubKey: claimedOutage,
+				},
+				claimsByID: map[string]Claimed{
+					issue.ID: claim,
+				},
+				onList: func() error {
+					if tc.listFailsDuringRun {
+						return errors.New("hub outage read unavailable")
+					}
+					return nil
+				},
+				onRecover: func(_ string, mutation tracker.ProviderOutageMutation) error {
+					recoverCalled = true
+					recoverMutation = mutation
+					return nil
+				},
+			}
+
+			cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}, MaxConcurrentAgents: 2})
+			runner := &probeLaunchCountingRunner{started: make(chan runpkg.RunRequest, 1), release: make(chan struct{})}
+			orch, err := New(cfg, Dependencies{
+				Connector:  &hubSchedulingConnector{},
+				Scheduling: hub,
+				Runner:     runner,
+				Now:        clock,
+			})
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+			orch.capacityController = backendCapacityTestController{scope: scope}
+			state := newState(cfg)
+			// Simulate empty runner snapshot after a failed refresh.
+			state.providerOutagesSynced = false
+
+			outcome := orch.dispatchIssueWithGlobalGrant(t.Context(), &state, issue, 1, now, "", false, false, nil, nil)
+			if !outcome.dispatched {
+				t.Fatalf("dispatchIssueWithGlobalGrant() = %+v, want dispatched", outcome)
+			}
+			<-runner.started
+			close(runner.release)
+
+			running, ok := state.Running[issue.ID]
+			if !ok {
+				t.Fatal("issue not present in state.Running")
+			}
+			if !running.CapacityProbe || running.CapacityProbeScope != scope || running.CapacityProbeLeaseID != "lease-empty-snap" || running.CapacityProbeFencingToken != 9 || running.CapacityProbeAttempt != 1 {
+				t.Fatalf("Running probe fields = (probe=%t scope=%+v lease=%q fence=%d attempt=%d), want adopted probe",
+					running.CapacityProbe, running.CapacityProbeScope, running.CapacityProbeLeaseID, running.CapacityProbeFencingToken, running.CapacityProbeAttempt)
+			}
+
+			// Successful canary completion clears the claimed Hub outage row.
+			orch.recoverBackendCapacity(t.Context(), &state, running, now.Add(time.Minute))
+			if !recoverCalled {
+				t.Fatal("recover mutation was not sent to Hub on canary success")
+			}
+			if !recoverMutation.CapacityProbe || recoverMutation.LeaseID != "lease-empty-snap" || recoverMutation.FencingToken != 9 || recoverMutation.ProbeAttempt != 1 {
+				t.Fatalf("recover mutation = %+v, want fenced canary recovery for lease-empty-snap token 9 attempt 1", recoverMutation)
+			}
+			if len(hub.outages) != 0 {
+				t.Fatalf("hub outages after canary success = %+v, want cleared", hub.outages)
+			}
+		})
+	}
+}
+
+func TestWorkAttemptRetryRecoveryAllowsExpiredProbeWithRetainedIssueIDAndSkewedClock(t *testing.T) {
+	t.Parallel()
+
+	hubNow := time.Date(2026, 12, 10, 12, 30, 0, 0, time.UTC)
+	runnerNow := hubNow.Add(-15 * time.Minute)
+	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	providerOnlyScope := backendcapacity.Scope{Provider: "openai"}
+	issue := connector.Issue{ID: "issue-retry-probe", Identifier: "ISSUE-RETRY", State: "Todo"}
+	intent := workAttemptRetryIntent{
+		Request: WorkAttemptRecoveryRequest{
+			AttemptID: 42,
+			Action:    WorkAttemptRecoveryRetryFresh,
+		},
+		RecordedAt: runnerNow,
+	}
+	receipt := WorkAttemptRecoveryResponse{Attempt: telemetry.WorkAttempt{AttemptID: 42, IssueID: issue.ID, WorkerType: runpkg.RunModeImplement}}
+
+	cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}})
+	hub := &memoryHubProviderOutageScheduling{now: func() time.Time { return hubNow }}
+	orch := &Orchestrator{
+		cfg:                cfg,
+		scheduling:         hub,
+		capacityController: backendCapacityTestController{scope: scope},
+		now:                func() time.Time { return runnerNow },
+	}
+
+	// Expired claim retains ProbeIssueID in PostgreSQL so replacements can explain probe_claim_expired,
+	// and runner clock is 15m behind Hub time. Replacement must queue recovery rather than returning blocked.
+	state := newState(cfg)
+	state.BackendOutages[providerOnlyScope.Key()] = BackendOutage{
+		Scope:             providerOnlyScope,
+		Kind:              "http_503",
+		Reason:            "upstream 503",
+		DetectedAt:        hubNow.Add(-20 * time.Minute),
+		LastObservedAt:    hubNow.Add(-20 * time.Minute),
+		ResumeAt:          hubNow.Add(-10 * time.Minute),
+		ProbeAttempts:     1,
+		ProbeIssueID:      "issue-previous-probe",
+		ProbeLeaseID:      "lease-expired",
+		ProbeFencingToken: 4,
+		ProbeClaimedAt:    hubNow.Add(-10 * time.Minute),
+		ProbeExpiresAt:    hubNow,
+		HubEvaluatedAt:    hubNow,
+		LocalSyncedAt:     runnerNow,
+	}
+	response, err := orch.applyWorkAttemptRetryIntent(t.Context(), &state, issue, intent, receipt, runnerNow)
+	if err != nil {
+		t.Fatalf("applyWorkAttemptRetryIntent() at expiry error = %v", err)
+	}
+	if response.Status != "queued" || len(response.Blockers) != 0 {
+		t.Fatalf("applyWorkAttemptRetryIntent() at expiry with skewed clock = (status=%q blockers=%v), want queued with no blockers", response.Status, response.Blockers)
+	}
+	if retry, queued := state.Retry[issue.ID]; !queued || retry.RecoveryAttemptID != intent.Request.AttemptID {
+		t.Fatalf("state.Retry[%q] = %+v, want queued recovery attempt %d", issue.ID, retry, intent.Request.AttemptID)
+	}
+
+	// Before expiry in Hub time (even with provider-only outage scope), recovery IS blocked.
+	activeState := newState(cfg)
+	activeState.BackendOutages[providerOnlyScope.Key()] = BackendOutage{
+		Scope:             providerOnlyScope,
+		Kind:              "http_503",
+		Reason:            "upstream 503",
+		DetectedAt:        hubNow.Add(-20 * time.Minute),
+		LastObservedAt:    hubNow.Add(-20 * time.Minute),
+		ResumeAt:          hubNow.Add(-10 * time.Minute),
+		ProbeAttempts:     1,
+		ProbeIssueID:      "issue-previous-probe",
+		ProbeLeaseID:      "lease-active",
+		ProbeFencingToken: 4,
+		ProbeClaimedAt:    hubNow.Add(-5 * time.Minute),
+		ProbeExpiresAt:    hubNow.Add(5 * time.Minute),
+		HubEvaluatedAt:    hubNow,
+		LocalSyncedAt:     runnerNow,
+	}
+	blockedResp, err := orch.applyWorkAttemptRetryIntent(t.Context(), &activeState, issue, intent, receipt, runnerNow)
+	if err != nil {
+		t.Fatalf("applyWorkAttemptRetryIntent() while active error = %v", err)
+	}
+	if blockedResp.Status != "blocked" || len(blockedResp.Blockers) != 1 {
+		t.Fatalf("applyWorkAttemptRetryIntent() while claim active = (status=%q blockers=%v), want blocked with 1 blocker", blockedResp.Status, blockedResp.Blockers)
 	}
 }

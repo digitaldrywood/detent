@@ -86,9 +86,9 @@ func isSubscriptionUsageOutage(mutation tracker.ProviderOutageMutation) bool {
 func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.NativeScope, mutation tracker.ProviderOutageMutation, now time.Time) (tracker.ProviderOutageMutationResponse, error) {
 	action := strings.ToLower(strings.TrimSpace(mutation.Action))
 	switch action {
-	case "report", "observe_status", "claim_probe", "defer_probe", "release_probe", "recover", "clear":
+	case "report", "observe_status", "credential_changed", "claim_probe", "defer_probe", "release_probe", "recover", "clear":
 	default:
-		return tracker.ProviderOutageMutationResponse{}, hubapi.NativePublicInvalid("Provider outage action must be report, observe_status, claim_probe, defer_probe, release_probe, recover or clear")
+		return tracker.ProviderOutageMutationResponse{}, hubapi.NativePublicInvalid("Provider outage action must be report, observe_status, credential_changed, claim_probe, defer_probe, release_probe, recover or clear")
 	}
 	if action != "clear" {
 		if err := mutation.Scope.Validate(); err != nil {
@@ -289,6 +289,18 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 				return nil
 			}
 			evaluated := saved.EvaluateProbe(now)
+			response.Outage = &evaluated
+			return nil
+
+		case "credential_changed":
+			scheduled, ok, err := w.ScheduleProviderOutageProbe(ctx, outageScope, now)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return nil
+			}
+			evaluated := scheduled.EvaluateProbe(now)
 			response.Outage = &evaluated
 			return nil
 

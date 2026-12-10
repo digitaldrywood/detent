@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/provenance"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	releasepkg "github.com/digitaldrywood/detent/internal/release"
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
@@ -235,6 +236,8 @@ type Claimed struct {
 	LeaseRenewedAt     time.Time
 	LeaseExpiresAt     time.Time
 	LocalLeaseDeadline time.Time
+	CapacityProbe      *providercapacity.Outage
+	ServerTime         time.Time
 }
 
 type pendingClaimRelease struct {

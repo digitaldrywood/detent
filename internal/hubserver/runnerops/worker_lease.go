@@ -216,6 +216,21 @@ func (s *Service) nativeLeaseResponseDetails(ctx context.Context, r tenantstore.
 	if found {
 		details.ProviderReservation = &reservation.Reservation
 	}
+	details.CapacityProbe = nil
+	if lease.LeaseID != "" && lease.FencingToken > 0 {
+		outages, err := r.ListProviderOutagesByLease(ctx, lease.LeaseID, lease.FencingToken)
+		if err != nil {
+			return hubrecords.NativeLeaseResponseDetails{}, err
+		}
+		now := s.deps.Clock().UTC()
+		for _, outage := range outages {
+			if outage.ProbeClaimActive(now) {
+				evaluated := outage.EvaluateProbe(now)
+				details.CapacityProbe = &evaluated
+				break
+			}
+		}
+	}
 	return details, nil
 }
 
@@ -864,7 +879,7 @@ func (s *Service) writeNativeLeaseResponse(c echo.Context, lease leasestore.Leas
 		return s.deps.NativeAPIError(c, corestore.ErrNotFound)
 	}
 	response := tracker.NativeLease{RunDetailBatching: s.deps.RunDetailStore() != nil, IsolationPolicy: details.IsolationPolicy,
-		ProviderReservation: details.ProviderReservation, ServerTime: s.deps.Clock().UTC(), PolicyID: details.PolicyID,
+		ProviderReservation: details.ProviderReservation, CapacityProbe: details.CapacityProbe, ServerTime: s.deps.Clock().UTC(), PolicyID: details.PolicyID,
 		ID: tracker.LeaseID(lease.LeaseID), WorkItemID: details.WorkItemID, MachineID: tracker.MachineID(lease.MachineID), SessionID: lease.SessionID,
 		FencingToken: tracker.FencingToken(lease.FencingToken), AcquiredAt: lease.AcquiredAt, RenewedAt: lease.RenewedAt, ExpiresAt: lease.ExpiresAt}
 	return c.JSON(http.StatusOK, struct {

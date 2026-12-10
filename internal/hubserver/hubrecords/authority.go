@@ -86,5 +86,6 @@ type NativeLeaseResponseDetails struct {
 	PolicyID            string
 	IsolationPolicy     *isolation.Policy
 	ProviderReservation *providercapacity.Reservation
+	CapacityProbe       *providercapacity.Outage
 	DependencyFacts     *NativeClaimBlockerSummary
 }

@@ -584,6 +584,7 @@ type NativeLease struct {
 	RunDetailBatching   bool                          `json:"run_detail_batching,omitempty"`
 	IsolationPolicy     *isolation.Policy             `json:"isolation_policy,omitempty"`
 	ProviderReservation *providercapacity.Reservation `json:"provider_reservation,omitempty"`
+	CapacityProbe       *providercapacity.Outage      `json:"capacity_probe,omitempty"`
 	ServerTime          time.Time                     `json:"server_time"`
 	PolicyID            string                        `json:"policy_id"`
 	ID                  LeaseID                       `json:"lease_id"`

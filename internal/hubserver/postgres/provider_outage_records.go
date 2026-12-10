@@ -351,6 +351,46 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 	return row, nil
 }
 
+func (s *session) ScheduleProviderOutageProbe(ctx context.Context, scope providercapacity.OutageScope, scheduledAt time.Time) (providercapacity.Outage, bool, error) {
+	scope = scope.Normalize()
+	if err := scope.Validate(); err != nil || scheduledAt.IsZero() {
+		return providercapacity.Outage{}, false, claimstore.ErrInvalidCandidateFact
+	}
+	existing, found, err := s.MatchingProviderOutage(ctx, scope)
+	if err != nil || !found {
+		return providercapacity.Outage{}, false, err
+	}
+	row, err := scanProviderOutage(s.db.QueryRow(ctx, `UPDATE provider_outages
+		SET next_probe_at=$5,
+			probe_attempts=0,
+			probe_issue_id='',
+			probe_runner_id='',
+			probe_lease_id='',
+			probe_fencing_token=0,
+			probe_claimed_at=NULL,
+			probe_expires_at=NULL,
+			updated_at=GREATEST(updated_at,$5)
+		WHERE organization_id=$1
+			AND backend_id=$2
+			AND backend_kind=$3
+			AND provider=$4
+			AND (probe_issue_id='' OR (probe_expires_at IS NOT NULL AND probe_expires_at<=$5))
+		RETURNING `+providerOutageColumns,
+		s.organization,
+		existing.Scope.BackendID,
+		existing.Scope.BackendKind,
+		existing.Scope.Provider,
+		recordTime(scheduledAt),
+	))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return providercapacity.Outage{}, false, nil
+	}
+	if err != nil {
+		return providercapacity.Outage{}, false, mapError(ctx, err)
+	}
+	return row, true, nil
+}
+
 func (s *session) ObserveProviderOutageStatus(ctx context.Context, outage providercapacity.Outage, observed claimstore.ProviderOutageObserved) (providercapacity.Outage, bool, error) {
 	scope := outage.Scope.Normalize()
 	if err := scope.Validate(); err != nil ||

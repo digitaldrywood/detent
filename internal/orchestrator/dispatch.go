@@ -902,7 +902,10 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 		return dispatchIssueOutcome{reason: dispatchIssueFailureWorkAttemptStart}
 	}
 	var claimedProbe BackendOutage
-	if capacityProbeKey != "" {
+	if adoptedKey, adoptedProbe, adopted := o.adoptLeaseClaimedBackendOutage(ctx, state, claim, issue.ID, now); adopted {
+		capacityProbeKey = adoptedKey
+		claimedProbe = adoptedProbe
+	} else if capacityProbeKey != "" {
 		var probeClaimed bool
 		claimedProbe, probeClaimed = o.markBackendCapacityProbeWithLease(ctx, state, capacityProbeKey, issue.ID, claim.LeaseID, claim.FencingToken, now)
 		if !probeClaimed {

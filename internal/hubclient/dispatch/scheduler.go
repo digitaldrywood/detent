@@ -287,6 +287,11 @@ func (s *Scheduler) AdoptClaim(ctx context.Context, issue connector.Issue, _ tim
 	if hasNativeLease {
 		claimed.LeaseID = string(nativeLease.ID)
 		claimed.FencingToken = int64(nativeLease.FencingToken)
+		claimed.ServerTime = nativeLease.ServerTime
+		if nativeLease.CapacityProbe != nil {
+			probe := *nativeLease.CapacityProbe
+			claimed.CapacityProbe = &probe
+		}
 	}
 	return claimed, nil
 }

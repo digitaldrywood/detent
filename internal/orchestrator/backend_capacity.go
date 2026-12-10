@@ -917,6 +917,11 @@ func (o *Orchestrator) markBackendCapacityProbeWithLease(ctx context.Context, st
 		outage.ProbeAttempts++
 	}
 	state.BackendOutages[key] = outage
+	o.recordBackendCapacityProbeStarted(state, outage, issueID, startedAt)
+	return outage, true
+}
+
+func (o *Orchestrator) recordBackendCapacityProbeStarted(state *State, outage BackendOutage, issueID string, startedAt time.Time) {
 	recordStateEvent(state, telemetry.ActivityEvent{
 		At:      startedAt,
 		Event:   "backend_capacity_probe_started",
@@ -934,7 +939,60 @@ func (o *Orchestrator) markBackendCapacityProbeWithLease(ctx context.Context, st
 			"provider_resume_at", outage.ResumeAt,
 		)
 	}
-	return outage, true
+}
+
+func findLeaseClaimedBackendOutage(outages map[string]BackendOutage, leaseID string, fencingToken int64, now time.Time) (string, BackendOutage, bool) {
+	leaseID = strings.TrimSpace(leaseID)
+	if leaseID == "" || fencingToken <= 0 {
+		return "", BackendOutage{}, false
+	}
+	for _, key := range sortedKeys(outages) {
+		outage := outages[key]
+		if strings.TrimSpace(outage.ProbeLeaseID) != leaseID || outage.ProbeFencingToken != fencingToken {
+			continue
+		}
+		if providerOutageFromBackend(outage).ProbeClaimActive(outage.evaluationTime(now)) {
+			return key, outage, true
+		}
+	}
+	return "", BackendOutage{}, false
+}
+
+func (o *Orchestrator) adoptLeaseClaimedBackendOutage(ctx context.Context, state *State, claim Claimed, issueID string, now time.Time) (string, BackendOutage, bool) {
+	if state == nil {
+		return "", BackendOutage{}, false
+	}
+	leaseID := strings.TrimSpace(claim.LeaseID)
+	issueID = strings.TrimSpace(issueID)
+	if claim.CapacityProbe != nil {
+		adopted := backendOutageFromHub(*claim.CapacityProbe, claim.ServerTime, now)
+		if key := adopted.Scope.Normalize().Key(); key != "" {
+			if state.BackendOutages == nil {
+				state.BackendOutages = map[string]BackendOutage{}
+			}
+			state.BackendOutages[key] = adopted
+			if strings.TrimSpace(adopted.ProbeLeaseID) == leaseID &&
+				adopted.ProbeFencingToken == claim.FencingToken &&
+				(issueID == "" || strings.TrimSpace(adopted.ProbeIssueID) == issueID) {
+				o.recordBackendCapacityProbeStarted(state, adopted, issueID, now)
+				return key, adopted, true
+			}
+		}
+	}
+	if o.providerOutageClient() == nil || leaseID == "" || claim.FencingToken <= 0 {
+		return "", BackendOutage{}, false
+	}
+	if key, outage, ok := findLeaseClaimedBackendOutage(state.BackendOutages, leaseID, claim.FencingToken, now); ok {
+		o.recordBackendCapacityProbeStarted(state, outage, issueID, now)
+		return key, outage, true
+	}
+	if !state.providerOutagesSynced && o.syncProviderOutagesFromHub(ctx, state, now) {
+		if key, outage, ok := findLeaseClaimedBackendOutage(state.BackendOutages, leaseID, claim.FencingToken, now); ok {
+			o.recordBackendCapacityProbeStarted(state, outage, issueID, now)
+			return key, outage, true
+		}
+	}
+	return "", BackendOutage{}, false
 }
 
 func (o *Orchestrator) recoverBackendCapacity(ctx context.Context, state *State, running Running, recoveredAt time.Time) {

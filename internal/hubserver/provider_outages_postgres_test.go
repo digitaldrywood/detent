@@ -196,6 +196,9 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 	if lease1.ProviderReservation == nil || !strings.Contains(lease1.ProviderReservation.Reason, "Next probe deadline") {
 		t.Fatalf("lease1 reservation = %+v, want probe due explanation", lease1.ProviderReservation)
 	}
+	if lease1.CapacityProbe == nil || lease1.CapacityProbe.Scope != codexScope || lease1.CapacityProbe.ProbeLeaseID != string(lease1.ID) || lease1.CapacityProbe.ProbeFencingToken != int64(lease1.FencingToken) || lease1.CapacityProbe.ProbeAttempts != 1 {
+		t.Fatalf("lease1 capacity_probe = %+v, want codexScope lease %s token %d attempt 1", lease1.CapacityProbe, lease1.ID, lease1.FencingToken)
+	}
 
 	// Same claimed probe survives restart and blocks runner A2 from starting a second concurrent probe.
 	setNow(wantNextProbe.Add(30 * time.Second))
@@ -1377,6 +1380,98 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 			}
 		}
 		t.Fatalf("replacement probe decision = %+v, want unchanged attempt 2 %+v", replacement.Items, second.Outage)
+	})
+
+	t.Run("credential change persists immediate probe deadline for replacement and fences live claim", func(t *testing.T) {
+		scope := providercapacity.OutageScope{BackendID: "cred-codex", BackendKind: "codex", Provider: "openai"}
+		mutate := func(runner runnerFixture, request tracker.ProviderOutageMutation, status int) tracker.ProviderOutageMutationResponse {
+			t.Helper()
+			request.Scope = scope
+			rec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runner.redemption.Credential, request)
+			requireNativeStatus(t, rec, status)
+			var response tracker.ProviderOutageMutationResponse
+			if status == http.StatusOK {
+				decodeHubResponse(t, rec, &response)
+			}
+			return response
+		}
+		report := mutate(runnerA1, tracker.ProviderOutageMutation{
+			Action:    "report",
+			Kind:      "http_503",
+			ErrorType: "provider_outage",
+			Reason:    "upstream 503",
+		}, http.StatusOK)
+		if report.Outage == nil || report.Outage.ProbeEligible {
+			t.Fatalf("initial report = %+v, want non-eligible outage", report.Outage)
+		}
+		// Advance to first probe, claim and defer so ProbeAttempts=1 and NextProbeAt is in the future.
+		setNow(report.Outage.NextProbeAt)
+		firstClaim := mutate(runnerA1, tracker.ProviderOutageMutation{
+			Action:          "claim_probe",
+			ProbeIssueID:    "issue-cred-1",
+			ProbeTTLSeconds: 60,
+		}, http.StatusOK)
+		setNow(getNow().Add(10 * time.Second))
+		deferred := mutate(runnerA1, tracker.ProviderOutageMutation{
+			Action:          "defer_probe",
+			ProbeIssueID:    "issue-cred-1",
+			ProbeAttempt:    firstClaim.Outage.ProbeAttempts,
+			LastProbeResult: "failed",
+			LastProbeDetail: "setup error",
+		}, http.StatusOK)
+		if deferred.Outage == nil || deferred.Outage.ProbeAttempts != 1 || !deferred.Outage.NextProbeAt.After(getNow()) {
+			t.Fatalf("deferred outage = %+v, want ProbeAttempts=1 and future NextProbeAt", deferred.Outage)
+		}
+
+		// Credential change on runner A1 moves NextProbeAt to now and resets ProbeAttempts to 0 in PostgreSQL.
+		changedAt := getNow().Add(5 * time.Second)
+		setNow(changedAt)
+		scheduled := mutate(runnerA1, tracker.ProviderOutageMutation{Action: "credential_changed"}, http.StatusOK)
+		if scheduled.Outage == nil || !scheduled.Outage.NextProbeAt.Equal(changedAt) || scheduled.Outage.ProbeAttempts != 0 || !scheduled.Outage.ProbeEligible || scheduled.Outage.ProbeDueReason != "next_probe_due" {
+			t.Fatalf("credential_changed outage = %+v, want immediate eligible next_probe_due at %s with 0 attempts", scheduled.Outage, changedAt)
+		}
+
+		// Replacement runner A2 immediately reads the persisted immediate deadline and attempt reset.
+		var replacement tracker.ProviderOutageList
+		decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &replacement)
+		var found *providercapacity.Outage
+		for i := range replacement.Items {
+			if replacement.Items[i].Scope == scope {
+				found = &replacement.Items[i]
+				break
+			}
+		}
+		if found == nil || !found.NextProbeAt.Equal(changedAt) || found.ProbeAttempts != 0 || !found.ProbeEligible || found.ProbeDueReason != "next_probe_due" {
+			t.Fatalf("replacement read after credential_changed = %+v, want immediate eligible probe at %s with 0 attempts", found, changedAt)
+		}
+
+		// Runner A1 claims the due probe; a subsequent credential_changed must leave the live claim fenced.
+		liveClaim := mutate(runnerA1, tracker.ProviderOutageMutation{
+			Action:          "claim_probe",
+			ProbeIssueID:    "issue-cred-live",
+			ProbeTTLSeconds: 120,
+		}, http.StatusOK)
+		if liveClaim.Outage == nil || liveClaim.Outage.ProbeIssueID != "issue-cred-live" || liveClaim.Outage.ProbeAttempts != 1 {
+			t.Fatalf("live claim = %+v, want issue-cred-live attempt 1", liveClaim.Outage)
+		}
+		setNow(changedAt.Add(10 * time.Second))
+		fenced := mutate(runnerA2, tracker.ProviderOutageMutation{Action: "credential_changed"}, http.StatusOK)
+		if fenced.Outage != nil {
+			t.Fatalf("credential_changed during live claim = %+v, want nil (fenced)", fenced.Outage)
+		}
+		var afterFenced tracker.ProviderOutageList
+		decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &afterFenced)
+		var stillLive *providercapacity.Outage
+		for i := range afterFenced.Items {
+			if afterFenced.Items[i].Scope == scope {
+				stillLive = &afterFenced.Items[i]
+				break
+			}
+		}
+		if stillLive == nil || stillLive.ProbeEligible || stillLive.ProbeDueReason != "probe_claimed" || stillLive.ProbeIssueID != "issue-cred-live" || stillLive.ProbeAttempts != 1 || !stillLive.ProbeExpiresAt.Equal(liveClaim.Outage.ProbeExpiresAt) {
+			t.Fatalf("outage after fenced credential_changed = %+v, want live claim %+v preserved", stillLive, liveClaim.Outage)
+		}
+		mutate(runnerA1, tracker.ProviderOutageMutation{Action: "clear", ScopeFilter: scope.BackendID}, http.StatusOK)
 	})
 
 }

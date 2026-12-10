@@ -248,14 +248,22 @@ func (o *Orchestrator) currentWorkAttemptRecoveryBlockers(ctx context.Context, s
 		blockers = append(blockers, "existing resource wait: "+retry.Error+"; recheck "+retry.DueAt.Format(time.RFC3339))
 	}
 	if scope, known := o.backendCapacityScope(runpkg.RunRequest{Issue: issue, Mode: workAttemptRunMode(receipt.Attempt), SelectorContext: o.selectorContext()}); known {
-		for _, key := range sortedKeys(state.BackendOutages) {
-			outage := state.BackendOutages[key]
-			probeAt := outage.NextProbeAt
-			if probeAt.IsZero() {
-				probeAt = outage.ResumeAt
-			}
-			if outage.Scope.Matches(scope) && (outage.ProbeIssueID != "" || now.Before(probeAt)) {
-				blockers = append(blockers, outage.Kind+": "+outage.Reason+"; recheck "+probeAt.Format(time.RFC3339))
+		var outage BackendOutage
+		var matched bool
+		if o.providerOutageClient() == nil {
+			_, outage, matched = matchingBackendOutage(state.BackendOutages, scope)
+		} else {
+			_, outage, matched = matchingBackendOutageForReport(state.BackendOutages, scope)
+		}
+		if matched && !o.subscriptionQuotaOutage(outage) {
+			if eligible, dueAt, _, _ := outage.ProbeDecision(now); !eligible {
+				if dueAt.IsZero() {
+					dueAt = outage.NextProbeAt
+				}
+				if dueAt.IsZero() {
+					dueAt = outage.ResumeAt
+				}
+				blockers = append(blockers, outage.Kind+": "+outage.Reason+"; recheck "+dueAt.Format(time.RFC3339))
 			}
 		}
 	}

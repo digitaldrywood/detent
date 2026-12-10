@@ -3,17 +3,23 @@ package orchestrator
 import (
 	"context"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/telemetry"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+type backendCredentialChangeReply struct {
+	scheduled bool
+	err       error
+}
+
 type backendCredentialChangeRequest struct {
+	ctx   context.Context
 	scope backendcapacity.Scope
 	at    time.Time
-	reply chan bool
+	reply chan backendCredentialChangeReply
 }
 
 func (o *Orchestrator) BackendCredentialChanged(ctx context.Context, scope backendcapacity.Scope) (bool, error) {
@@ -21,9 +27,10 @@ func (o *Orchestrator) BackendCredentialChanged(ctx context.Context, scope backe
 		ctx = context.Background()
 	}
 	request := backendCredentialChangeRequest{
+		ctx:   ctx,
 		scope: scope.Normalize(),
 		at:    o.clockNow(),
-		reply: make(chan bool, 1),
+		reply: make(chan backendCredentialChangeReply, 1),
 	}
 	select {
 	case <-ctx.Done():
@@ -37,32 +44,63 @@ func (o *Orchestrator) BackendCredentialChanged(ctx context.Context, scope backe
 		return false, ctx.Err()
 	case <-o.done:
 		return false, ErrStopped
-	case scheduled := <-request.reply:
-		return scheduled, nil
+	case result := <-request.reply:
+		return result.scheduled, result.err
 	}
 }
 
-func (o *Orchestrator) scheduleBackendCredentialProbe(state *State, scope backendcapacity.Scope, changedAt time.Time) bool {
+func (o *Orchestrator) scheduleBackendCredentialProbe(ctx context.Context, state *State, scope backendcapacity.Scope, changedAt time.Time) (bool, error) {
 	if state == nil {
-		return false
+		return false, nil
 	}
-	key, outage, ok := matchingBackendOutage(state.BackendOutages, scope)
-	if !ok || strings.TrimSpace(outage.ProbeIssueID) != "" {
-		return false
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if changedAt.IsZero() {
 		changedAt = o.clockNow()
 	}
-	outage.NextProbeAt = changedAt
-	outage.ProbeAttempts = 0
-	state.BackendOutages[key] = outage
-	for issueID, retry := range state.Retry {
-		if !retry.CapacityScope.Matches(outage.Scope) {
-			continue
+	scope = scope.Normalize()
+	var (
+		key    string
+		outage BackendOutage
+		ok     bool
+	)
+	if client := o.providerOutageClient(); client != nil && !isGitHubCapacityOutage(BackendOutage{Scope: scope}) {
+		writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		response, err := client.MutateProviderOutage(writeCtx, o.cfg.Project.ID, tracker.ProviderOutageMutation{
+			Action: "credential_changed",
+			Scope:  providerScopeFromBackend(scope),
+		})
+		cancel()
+		if err != nil {
+			return false, err
 		}
-		retry.DueAt = changedAt
-		state.Retry[issueID] = retry
+		if response.Outage == nil {
+			o.syncProviderOutagesFromHub(ctx, state, changedAt)
+			return false, nil
+		}
+		outage = backendOutageFromHub(*response.Outage, response.ServerTime, changedAt)
+		key = outage.Scope.Normalize().Key()
+		if state.BackendOutages == nil {
+			state.BackendOutages = map[string]BackendOutage{}
+		}
+		state.BackendOutages[key] = outage
+	} else {
+		key, outage, ok = matchingBackendOutage(state.BackendOutages, scope)
+		if !ok || providerOutageFromBackend(outage).ProbeClaimActive(outage.evaluationTime(changedAt)) {
+			return false, nil
+		}
+		outage.NextProbeAt = changedAt
+		outage.ProbeAttempts = 0
+		outage.ProbeIssueID = ""
+		outage.ProbeRunnerID = ""
+		outage.ProbeLeaseID = ""
+		outage.ProbeFencingToken = 0
+		outage.ProbeClaimedAt = time.Time{}
+		outage.ProbeExpiresAt = time.Time{}
+		state.BackendOutages[key] = outage
 	}
+	releaseBackendCapacityRetries(state, outage.Scope, changedAt)
 	recordStateEvent(state, telemetry.ActivityEvent{
 		At:      changedAt,
 		Event:   "backend_capacity_credential_changed",
@@ -73,8 +111,8 @@ func (o *Orchestrator) scheduleBackendCredentialProbe(state *State, scope backen
 			"backend_id", outage.Scope.BackendID,
 			"backend_kind", outage.Scope.BackendKind,
 			"provider", outage.Scope.Provider,
-			"probe_at", changedAt,
+			"probe_at", outage.NextProbeAt,
 		)
 	}
-	return true
+	return true, nil
 }
