@@ -96,6 +96,29 @@ describe("deduplicateProviderCapacities", () => {
     expect(result[0]!.capacity.usage_windows?.[0]?.percent_used).toBeUndefined();
     expect(result[0]!.capacity.usage_windows?.[0]?.observed_at).toBe("2026-12-04T20:55:00.123900Z");
   });
+
+  it("keeps a signed-out separately named backend distinct from a signed-in backend sharing the same alias", () => {
+    const signedIn = makeCapacity(35, {
+      backend: "claude",
+      account_alias: "mac-studio",
+      account_label: "operator@example.com",
+      account_state: "signed_in",
+    });
+    const signedOut = makeCapacity(undefined, {
+      backend: "claude-design",
+      account_alias: "mac-studio",
+      account_label: undefined,
+      account_state: "signed_out",
+      billing: "unknown",
+      usage_windows: [],
+    });
+    const result = deduplicateProviderCapacities([signedIn, signedOut]);
+    expect(result).toHaveLength(2);
+    const byBackend = new Map(result.map((entry) => [entry.capacity.backend, entry.capacity]));
+    expect(byBackend.get("claude")?.account_label).toBe("operator@example.com");
+    expect(byBackend.get("claude-design")?.account_state).toBe("signed_out");
+    expect(byBackend.get("claude-design")?.account_label).toBeUndefined();
+  });
 });
 
 describe("usageBarTone", () => {
@@ -194,5 +217,30 @@ describe("windowElapsedPercent and ProviderCapacityCell pace/reset display", () 
     await waitFor(() => {
       expect(screen.queryByText("operator@example.com")).toBeNull();
     });
+  });
+
+  it.each([
+    { accountState: "signed_out" as const, wantText: "Not signed in", inlineVisible: true },
+    { accountState: "unknown" as const, wantText: "Account unknown", inlineVisible: false },
+  ])("renders $accountState account state in the existing provider detail", async ({ accountState, wantText, inlineVisible }) => {
+    const capacity = makeCapacity(undefined, {
+      backend: "claude-design",
+      billing: "unknown",
+      account_label: undefined,
+      account_state: accountState,
+      usage_windows: [],
+    });
+    render(
+      <ProviderCapacityCell runnerName="Example host" capacity={capacity} aliases={[]} now={now} />,
+    );
+    const trigger = screen.getByRole("button", {
+      name: `claude-design · Billing unknown · ${wantText}`,
+    });
+    if (inlineVisible) {
+      expect(screen.getByText(wantText)).toBeTruthy();
+    }
+    fireEvent.click(trigger);
+    expect((await screen.findAllByText(wantText)).length).toBeGreaterThanOrEqual(1);
+    expect(document.querySelector('[data-slot="popover-popup"]')?.textContent).toContain(`Account: ${wantText}`);
   });
 });

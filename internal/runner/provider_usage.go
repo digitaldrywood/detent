@@ -20,6 +20,7 @@ type ProviderUsage struct {
 	windows          map[string][]providercapacity.UsageWindow
 	billing          map[string]string
 	accountLabels    map[string]string
+	accountStates    map[string]string
 	accountIDs       map[string]string
 	accountObserved  map[string]bool
 	capacityMu       sync.Mutex
@@ -32,6 +33,7 @@ type ProviderUsage struct {
 type ProviderUsageSnapshot struct {
 	Billing         string
 	AccountLabel    string
+	AccountState    string
 	AccountObserved bool
 	Windows         []providercapacity.UsageWindow
 }
@@ -258,7 +260,7 @@ func (u *ProviderUsage) RefreshAccountAsync(ctx context.Context, cfg config.Agen
 				info, readErr := read.info, read.err
 				u.capacityMu.Unlock()
 				if readErr == nil {
-					u.observeAccountAndBilling(cfg.ID, "", info.AccountLabel, info.AccountKnown, info.Billing)
+					u.observeAccountAndBilling(cfg.ID, "", info.AccountLabel, info.AccountState, info.AccountKnown, info.Billing)
 				}
 				return false
 			}
@@ -296,7 +298,7 @@ func (u *ProviderUsage) RefreshAccountAsync(ctx context.Context, cfg config.Agen
 		u.capacityMu.Unlock()
 		if err == nil {
 			for _, id := range waiters {
-				u.observeAccountAndBilling(id, "", info.AccountLabel, info.AccountKnown, info.Billing)
+				u.observeAccountAndBilling(id, "", info.AccountLabel, info.AccountState, info.AccountKnown, info.Billing)
 			}
 		}
 	}()
@@ -319,8 +321,8 @@ func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObse
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if observation.AccountKnown || observation.AccountID != "" || strings.TrimSpace(observation.AccountLabel) != "" {
-		u.observeAccountLocked(backend, observation.AccountID, observation.AccountLabel)
+	if observation.AccountKnown || observation.AccountID != "" || strings.TrimSpace(observation.AccountLabel) != "" || (observation.AccountState != "" && observation.AccountState != "unknown") {
+		u.observeAccountLocked(backend, observation.AccountID, observation.AccountLabel, observation.AccountState)
 	}
 	u.observeBillingLocked(backend, observation.Billing)
 	if err == nil {
@@ -328,14 +330,14 @@ func (u *ProviderUsage) observeCapacity(backend string, observation CapacityObse
 	}
 }
 
-func (u *ProviderUsage) observeAccountAndBilling(backend, accountID, label string, accountKnown bool, billing string) {
+func (u *ProviderUsage) observeAccountAndBilling(backend, accountID, label, state string, accountKnown bool, billing string) {
 	if u == nil || backend == "" {
 		return
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if accountKnown || accountID != "" || strings.TrimSpace(label) != "" {
-		u.observeAccountLocked(backend, accountID, label)
+	if accountKnown || accountID != "" || strings.TrimSpace(label) != "" || (state != "" && state != "unknown") {
+		u.observeAccountLocked(backend, accountID, label, state)
 	}
 	u.observeBillingLocked(backend, billing)
 }
@@ -396,7 +398,7 @@ func (u *ProviderUsage) Windows(backend string) []providercapacity.UsageWindow {
 
 func (u *ProviderUsage) Snapshot(backend string) ProviderUsageSnapshot {
 	if u == nil {
-		return ProviderUsageSnapshot{Billing: "unknown"}
+		return ProviderUsageSnapshot{Billing: "unknown", AccountState: "unknown"}
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -407,9 +409,18 @@ func (u *ProviderUsage) Snapshot(backend string) ProviderUsageSnapshot {
 			windows[i].PercentUsed = &percent
 		}
 	}
+	accountState := u.accountStates[backend]
+	if accountState == "" {
+		if u.accountLabels[backend] != "" {
+			accountState = "signed_in"
+		} else {
+			accountState = "unknown"
+		}
+	}
 	return ProviderUsageSnapshot{
 		Billing:         (providercapacity.Report{Billing: u.billing[backend]}).BillingBasis(),
 		AccountLabel:    u.accountLabels[backend],
+		AccountState:    accountState,
 		AccountObserved: u.accountObserved[backend],
 		Windows:         windows,
 	}
@@ -452,19 +463,38 @@ func (u *ProviderUsage) Billing(backend string) string {
 }
 
 func (u *ProviderUsage) ObserveAccount(backend, accountID, label string) {
+	u.ObserveAccountState(backend, accountID, label, "")
+}
+
+func (u *ProviderUsage) ObserveAccountState(backend, accountID, label, state string) {
 	if u == nil || backend == "" {
 		return
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.observeAccountLocked(backend, accountID, label)
+	u.observeAccountLocked(backend, accountID, label, state)
 }
 
-func (u *ProviderUsage) observeAccountLocked(backend, accountID, label string) {
+func (u *ProviderUsage) observeAccountLocked(backend, accountID, label, state string) {
 	accountID = strings.TrimSpace(accountID)
 	label = strings.TrimSpace(label)
 	if !providercapacity.ValidAccountLabel(label) {
 		label = ""
+	}
+	state = strings.TrimSpace(state)
+	if !providercapacity.ValidAccountState(state) {
+		state = ""
+	}
+	if state == "" {
+		if label != "" || accountID != "" {
+			state = "signed_in"
+		} else {
+			state = "signed_out"
+		}
+	}
+	if state == "signed_out" {
+		label = ""
+		accountID = ""
 	}
 	if u.accountObserved == nil {
 		u.accountObserved = make(map[string]bool)
@@ -472,11 +502,18 @@ func (u *ProviderUsage) observeAccountLocked(backend, accountID, label string) {
 	if _, exists := u.accountObserved[backend]; exists || len(u.accountObserved) < 32 {
 		u.accountObserved[backend] = true
 	}
+	if u.accountStates == nil {
+		u.accountStates = make(map[string]string)
+	}
+	if _, exists := u.accountStates[backend]; exists || len(u.accountStates) < 32 {
+		u.accountStates[backend] = state
+	}
 	prevID := u.accountIDs[backend]
 	prevLabel := u.accountLabels[backend]
 	switched := (prevID != "" && accountID != "" && prevID != accountID) ||
 		(prevLabel != "" && label != prevLabel) ||
-		(accountID == "" && label == "")
+		state == "signed_out" ||
+		(accountID == "" && label == "" && state != "signed_in")
 	if switched {
 		delete(u.windows, backend)
 	}

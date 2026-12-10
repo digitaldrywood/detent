@@ -28,6 +28,7 @@ var ErrCapacityReadUnsupported = errors.New("provider capacity read unsupported"
 type CapacityObservation struct {
 	AccountID    string
 	AccountLabel string
+	AccountState string
 	AccountKnown bool
 	Billing      string
 	Status       CapacityStatus
