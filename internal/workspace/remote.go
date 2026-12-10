@@ -13,7 +13,7 @@ import (
 // the repository's name into a local path. It is empty when the remote is
 // not one an https URL can name.
 func RepositoryURL(ctx context.Context, workspacePath string) string {
-	output, err := runGitAt(ctx, workspacePath, "config", "--get", "remote."+defaultGitRemote+".url")
+	output, err := readGitAt(ctx, workspacePath, "config", "--get", "remote."+defaultGitRemote+".url")
 	if err != nil {
 		return ""
 	}

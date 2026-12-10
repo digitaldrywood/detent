@@ -71,7 +71,7 @@ func (l *LocalGit) PrepareMerge(
 			abortRebaseIfInProgress(ctx, normalized.Path),
 		)
 	}
-	localHead, err := runGitAt(ctx, normalized.Path, "rev-parse", "HEAD")
+	localHead, err := readGitAt(ctx, normalized.Path, "rev-parse", "HEAD")
 	if err != nil {
 		return MergePrepareResult{}, errors.Join(
 			fmt.Errorf("inspect local branch head: %w", err),
@@ -101,7 +101,7 @@ func (l *LocalGit) PrepareMerge(
 	}
 	originalHead := strings.TrimSpace(localHead)
 	if _, err := l.runCommit(ctx, normalized.Path, nil, "rebase", targetRef); err != nil {
-		conflicts, conflictErr := runGitAt(ctx, normalized.Path, "diff", "--name-only", "--diff-filter=U", "-z")
+		conflicts, conflictErr := readGitAt(ctx, normalized.Path, "diff", "--name-only", "--diff-filter=U", "-z")
 		var conflictPaths []string
 		if conflictErr == nil && conflicts != "" {
 			conflictPaths = strings.Split(strings.TrimSuffix(conflicts, "\x00"), "\x00")
@@ -136,7 +136,7 @@ func (l *LocalGit) PrepareMerge(
 		return MergePrepareResult{Status: MergePrepareStatusDirty, DiffStat: diffStat}, nil
 	}
 
-	localHead, err = runGitAt(ctx, normalized.Path, "rev-parse", "HEAD")
+	localHead, err = readGitAt(ctx, normalized.Path, "rev-parse", "HEAD")
 	if err != nil {
 		return MergePrepareResult{}, fmt.Errorf("inspect rebased head: %w", err)
 	}
@@ -157,7 +157,7 @@ func (l *LocalGit) PrepareMerge(
 		if err != nil {
 			return MergePrepareResult{}, fmt.Errorf("wait for source repository operation: %w", err)
 		}
-		current, err := runGitAt(ctx, normalized.Path, "rev-parse", "HEAD")
+		current, err := readGitAt(ctx, normalized.Path, "rev-parse", "HEAD")
 		if err != nil {
 			return MergePrepareResult{}, fmt.Errorf("inspect validated head: %w", err)
 		}
@@ -270,7 +270,7 @@ func (l *LocalGit) resolvedMergeHeads(ctx context.Context, info Info, issue Issu
 		return "", "", "", err
 	}
 	defer release()
-	branch, err := runGitAt(ctx, info.Path, "symbolic-ref", "--short", "HEAD")
+	branch, err := readGitAt(ctx, info.Path, "symbolic-ref", "--short", "HEAD")
 	if err != nil {
 		return "", "", "", err
 	}
@@ -295,11 +295,11 @@ func (l *LocalGit) resolvedMergeHeads(ctx context.Context, info Info, issue Issu
 	if _, err := runGitAt(ctx, info.Path, "fetch", remote, "+refs/heads/"+target+":"+ref); err != nil {
 		return "", "", "", err
 	}
-	base, err := runGitAt(ctx, info.Path, "rev-parse", ref)
+	base, err := readGitAt(ctx, info.Path, "rev-parse", ref)
 	if err != nil {
 		return "", "", "", err
 	}
-	head, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
+	head, err := readGitAt(ctx, info.Path, "rev-parse", "HEAD")
 	if err != nil {
 		return "", "", "", err
 	}
@@ -584,7 +584,7 @@ func mergeTargetCommitSubjects(ctx context.Context, directory, head, target stri
 	}
 	args := []string{"--literal-pathspecs", "log", "--format=%s", "--max-count=41", head + ".." + target, "--"}
 	args = append(args, conflicts...)
-	out, err := runGitAt(ctx, directory, args...)
+	out, err := readGitAt(ctx, directory, args...)
 	if err != nil {
 		return nil, fmt.Errorf("read merge target commit subjects: %w", err)
 	}

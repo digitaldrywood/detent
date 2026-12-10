@@ -15,6 +15,12 @@ func runGitAt(ctx context.Context, dir string, args ...string) (string, error) {
 	return runGitAtWithEnv(ctx, dir, nil, args...)
 }
 func runGitAtWithEnv(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	return gitexec.WithEnv(ctx, dir, env, args...)
+}
+func readGitAt(ctx context.Context, dir string, args ...string) (string, error) {
+	return readGitAtWithEnv(ctx, dir, nil, args...)
+}
+func readGitAtWithEnv(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	return gitexec.WithEnvStdout(ctx, dir, env, args...)
 }
 func gitPathFor(ctx context.Context, dir, path string) (string, error) {
