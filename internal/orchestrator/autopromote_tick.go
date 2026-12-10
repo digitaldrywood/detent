@@ -2220,6 +2220,7 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 			o.syncProviderOutagesFromHub(ctx, state, now)
 			return
 		}
+		capacityScope = claimedProbe.Scope
 	}
 	o.validatorWG.Add(1)
 
@@ -2299,7 +2300,7 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 						)
 					}
 					o.publishValidatorCapacityEvent(ctx, validatorCapacityEvent{
-						Scope:         capacityErr.Scope,
+						Scope:         capacityScope,
 						CapacityErr:   capacityErr,
 						CapacityProbe: capacityProbeKey != "",
 						ProbeIssueID:  probeIssueID,
@@ -2310,7 +2311,7 @@ func (o *Orchestrator) startValidatorStage(ctx context.Context, state *State, is
 				}
 				o.validatorMu.Unlock()
 				o.publishValidatorCapacityEvent(ctx, validatorCapacityEvent{
-					Scope:         capacityErr.Scope,
+					Scope:         capacityScope,
 					CapacityErr:   capacityErr,
 					CapacityProbe: capacityProbeKey != "",
 					ProbeIssueID:  probeIssueID,

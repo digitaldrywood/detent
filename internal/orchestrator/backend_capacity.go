@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -153,6 +154,7 @@ func (o *Orchestrator) syncProviderOutagesFromHub(ctx context.Context, state *St
 	readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	list, err := client.ListProviderOutages(readCtx, o.cfg.Project.ID)
 	cancel()
+	state.providerOutagesSynced = err == nil
 	if err != nil {
 		if o.logger != nil {
 			o.logger.Warn("provider outage hub sync failed", "project_id", o.cfg.Project.ID, "error", err)
@@ -403,7 +405,9 @@ func backendCapacityCanary(outage BackendOutage) bool {
 }
 
 func (o *Orchestrator) refreshBackendCapacity(ctx context.Context, state *State, now time.Time) {
-	o.syncProviderOutagesFromHub(ctx, state, now)
+	if o.providerOutageClient() != nil && !o.syncProviderOutagesFromHub(ctx, state, now) {
+		return
+	}
 	if o.cfg.subscriptionBilling() {
 		clearedQuota := false
 		for key, outage := range state.BackendOutages {
@@ -648,7 +652,16 @@ func (o *Orchestrator) validatorCapacityDispatch(
 	if !ok {
 		return backendcapacity.Scope{}, "", false
 	}
-	key, outage, ok := matchingBackendOutage(state.BackendOutages, scope)
+	var key string
+	var outage BackendOutage
+	if o.providerOutageClient() == nil {
+		key, outage, ok = matchingBackendOutage(state.BackendOutages, scope)
+	} else {
+		if !state.providerOutagesSynced {
+			return scope, "", true
+		}
+		key, outage, ok = matchingBackendOutageForReport(state.BackendOutages, scope)
+	}
 	if !ok || o.subscriptionQuotaOutage(outage) {
 		return scope, "", false
 	}
@@ -659,6 +672,34 @@ func (o *Orchestrator) validatorCapacityDispatch(
 		return scope, "", true
 	}
 	return scope, key, false
+}
+
+func matchingBackendOutageForReport(outages map[string]BackendOutage, scope backendcapacity.Scope) (string, BackendOutage, bool) {
+	normalized := providerScopeFromBackend(scope)
+	report := providercapacity.Report{Backend: cmp.Or(normalized.BackendID, normalized.BackendKind), Provider: normalized.Provider}
+	bestRank := -1
+	var bestKey string
+	var bestOutage BackendOutage
+	for key, outage := range outages {
+		match := providerScopeFromBackend(outage.Scope)
+		if !match.MatchesReport(report) {
+			continue
+		}
+		rank := 0
+		if match.BackendID != "" && match.BackendID == report.Backend {
+			rank += 4
+		}
+		if match.BackendKind != "" && match.BackendKind == report.Backend {
+			rank += 2
+		}
+		if match.Provider != "" && match.Provider == report.Provider {
+			rank++
+		}
+		if rank > bestRank || (rank == bestRank && key < bestKey) {
+			bestRank, bestKey, bestOutage = rank, key, outage
+		}
+	}
+	return bestKey, bestOutage, bestRank >= 0
 }
 
 func (o *Orchestrator) publishValidatorCapacityEvent(ctx context.Context, event validatorCapacityEvent) {
@@ -689,7 +730,11 @@ func (o *Orchestrator) handleValidatorCapacityEvent(state *State, event validato
 			}
 			return
 		}
-		outage := o.registerBackendOutageWithProbe(context.Background(), state, event.CapacityErr, event.CompletedAt, probeRunning)
+		capacityErr := *event.CapacityErr
+		if event.CapacityProbe {
+			capacityErr.Scope = event.Scope
+		}
+		outage := o.registerBackendOutageWithProbe(context.Background(), state, &capacityErr, event.CompletedAt, probeRunning)
 		if outage.Scope.Normalize() == (backendcapacity.Scope{}) {
 			return
 		}
@@ -724,7 +769,7 @@ func (o *Orchestrator) releaseBackendCapacityProbe(ctx context.Context, state *S
 	if state == nil || !running.CapacityProbe {
 		return
 	}
-	key, outage, ok := matchingBackendOutage(state.BackendOutages, running.CapacityScope)
+	key, outage, ok := o.claimedBackendOutage(state, running)
 	if !ok {
 		return
 	}
@@ -782,6 +827,15 @@ func matchingBackendOutage(outages map[string]BackendOutage, scope backendcapaci
 	return bestKey, bestOutage, matched
 }
 
+func (o *Orchestrator) claimedBackendOutage(state *State, running Running) (string, BackendOutage, bool) {
+	if running.CapacityProbeLeaseID == "" && o.providerOutageClient() != nil {
+		key := running.CapacityScope.Key()
+		outage, ok := state.BackendOutages[key]
+		return key, outage, ok
+	}
+	return matchingBackendOutage(state.BackendOutages, running.CapacityScope)
+}
+
 func (o *Orchestrator) markBackendCapacityProbe(ctx context.Context, state *State, key string, issueID string, startedAt time.Time) bool {
 	_, ok := o.markBackendCapacityProbeWithLease(ctx, state, key, issueID, "", 0, startedAt)
 	return ok
@@ -793,7 +847,7 @@ func (o *Orchestrator) markBackendCapacityProbeWithLease(ctx context.Context, st
 	}
 	outage, ok := state.BackendOutages[key]
 	if !ok {
-		return BackendOutage{}, true
+		return BackendOutage{}, false
 	}
 	if client := o.providerOutageClient(); client != nil && !isGitHubCapacityOutage(outage) {
 		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -811,9 +865,10 @@ func (o *Orchestrator) markBackendCapacityProbeWithLease(ctx context.Context, st
 			}
 			return BackendOutage{}, false
 		}
-		if response.Outage != nil {
-			outage = backendOutageFromProvider(*response.Outage)
+		if response.Outage == nil {
+			return BackendOutage{}, false
 		}
+		outage = backendOutageFromProvider(*response.Outage)
 	} else {
 		outage.ProbeIssueID = strings.TrimSpace(issueID)
 		outage.ProbeLeaseID = strings.TrimSpace(leaseID)
@@ -849,7 +904,7 @@ func (o *Orchestrator) recoverBackendCapacity(ctx context.Context, state *State,
 	if !running.CapacityProbe {
 		return
 	}
-	key, outage, ok := matchingBackendOutage(state.BackendOutages, running.CapacityScope)
+	key, outage, ok := o.claimedBackendOutage(state, running)
 	if !ok || !backendCapacityCanary(outage) {
 		return
 	}
@@ -1028,7 +1083,7 @@ func (o *Orchestrator) deferBackendCapacityProbe(ctx context.Context, state *Sta
 	if !running.CapacityProbe {
 		return
 	}
-	key, outage, ok := matchingBackendOutage(state.BackendOutages, running.CapacityScope)
+	key, outage, ok := o.claimedBackendOutage(state, running)
 	if !ok {
 		return
 	}

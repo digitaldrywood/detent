@@ -1342,4 +1342,41 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		}
 	})
 
+	t.Run("lease-less probe reclamation fences previous attempt", func(t *testing.T) {
+		scope := providercapacity.OutageScope{BackendID: "validator-codex", Provider: "openai"}
+		mutate := func(runner runnerFixture, request tracker.ProviderOutageMutation, status int) tracker.ProviderOutageMutationResponse {
+			t.Helper()
+			request.Scope = scope
+			rec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runner.redemption.Credential, request)
+			requireNativeStatus(t, rec, status)
+			var response tracker.ProviderOutageMutationResponse
+			if status == http.StatusOK {
+				decodeHubResponse(t, rec, &response)
+			}
+			return response
+		}
+		report := mutate(runnerA1, tracker.ProviderOutageMutation{Action: "report", Kind: "http_503", ErrorType: "provider_outage"}, http.StatusOK)
+		setNow(report.Outage.NextProbeAt)
+		claim := tracker.ProviderOutageMutation{Action: "claim_probe", ProbeIssueID: "validator:example-issue", ProbeTTLSeconds: 10}
+		first := mutate(runnerA1, claim, http.StatusOK)
+		setNow(first.Outage.ProbeExpiresAt)
+		second := mutate(runnerA1, claim, http.StatusOK)
+		if second.Outage == nil || second.Outage.ProbeAttempts != 2 || !second.Outage.ProbeExpiresAt.Equal(getNow().Add(10*time.Second)) {
+			t.Fatalf("reclaimed probe = %+v, want attempt 2 and new expiry", second.Outage)
+		}
+
+		for _, attempt := range []int{0, 1} {
+			mutate(runnerA1, tracker.ProviderOutageMutation{Action: "release_probe", ProbeIssueID: claim.ProbeIssueID, ProbeAttempt: attempt}, http.StatusConflict)
+		}
+		var replacement tracker.ProviderOutageList
+		decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &replacement)
+		for _, row := range replacement.Items {
+			if row.Scope == scope && row == *second.Outage {
+				mutate(runnerA1, tracker.ProviderOutageMutation{Action: "release_probe", ProbeIssueID: claim.ProbeIssueID, ProbeAttempt: 2}, http.StatusOK)
+				return
+			}
+		}
+		t.Fatalf("replacement probe decision = %+v, want unchanged attempt 2 %+v", replacement.Items, second.Outage)
+	})
+
 }

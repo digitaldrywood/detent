@@ -122,6 +122,7 @@ type State struct {
 	ForgeUnavailable          map[string]ForgeCondition
 	CIUnavailable             *CICondition
 	BackendOutages            map[string]BackendOutage
+	providerOutagesSynced     bool
 	BackendRecoveries         map[string]BackendRecovery
 	DiffStats                 map[string]DiffStats
 	ReapedWorkspaces          map[string]time.Time
@@ -529,6 +530,7 @@ func (s State) clone() State {
 		ForgeUnavailable:          maps.Clone(s.ForgeUnavailable),
 		CIUnavailable:             cloneCICondition(s.CIUnavailable),
 		BackendOutages:            maps.Clone(s.BackendOutages),
+		providerOutagesSynced:     s.providerOutagesSynced,
 		BackendRecoveries:         cloneBackendRecoveries(s.BackendRecoveries),
 		DiffStats:                 make(map[string]DiffStats, len(s.DiffStats)),
 		ReapedWorkspaces:          make(map[string]time.Time, len(s.ReapedWorkspaces)),

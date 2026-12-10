@@ -119,7 +119,11 @@ func (r *Runner) ValidatorCapacityScope(req ValidatorRequest) (backendcapacity.S
 	if err != nil {
 		return backendcapacity.Scope{}, false
 	}
-	return configuredCapacityScope(selection, backendConfig, agentidentity.Identity{}), true
+	scope := configuredCapacityScope(selection, backendConfig, agentidentity.Identity{})
+	if scope.Provider == "" {
+		scope.Provider = config.ProviderName(backendConfig)
+	}
+	return scope, true
 }
 
 func (r *Runner) BackendCapacityStatus(

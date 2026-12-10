@@ -517,7 +517,8 @@ func probeOwnerPredicate(issueParam, runnerParam, leaseParam, tokenParam, attemp
 				AND ` + issueParam + `<>''
 				AND probe_issue_id=` + issueParam + `
 				AND (probe_runner_id='' OR probe_runner_id=` + runnerParam + `)
-				AND (` + attemptParam + `<=0 OR probe_attempts=` + attemptParam + `)
+				AND ` + attemptParam + `>0
+				AND probe_attempts=` + attemptParam + `
 			)
 		)
 	)`

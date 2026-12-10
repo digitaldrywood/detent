@@ -487,6 +487,86 @@ func TestStartValidatorStageHonorsRejectedProbeClaim(t *testing.T) {
 	}
 }
 
+func TestReplacementValidatorUsesHubOutageDecision(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name          string
+		firstReadFail bool
+		claimed       bool
+		providerOnly  bool
+	}{
+		{name: "provider-only outage waits then claims when due", providerOnly: true},
+		{name: "unavailable snapshot then active probe blocks both launches", firstReadFail: true, claimed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := time.Date(2026, 12, 9, 6, 0, 0, 0, time.UTC)
+			deadline := current.Add(time.Minute)
+			clock := func() time.Time { return current }
+			scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+			outageScope := providerScopeFromBackend(scope)
+			if tc.providerOnly {
+				outageScope = providercapacity.OutageScope{Provider: scope.Provider}
+			}
+			outage := providercapacity.Outage{Scope: outageScope, Kind: "http_503", NextProbeAt: deadline}
+			if tc.claimed {
+				outage.ProbeIssueID = "validator:first"
+				outage.ProbeAttempts = 1
+				outage.ProbeExpiresAt = deadline
+			}
+			key := backendcapacity.Scope(outageScope).Key()
+			hub := &memoryHubProviderOutageScheduling{now: clock, outages: map[string]providercapacity.Outage{key: outage}}
+			if tc.firstReadFail {
+				hub.onList = func() error { return errors.New("outage list unavailable") }
+			}
+			validator := &backendCapacityTestValidator{requests: make(chan ValidatorRequest, 2)}
+			cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}})
+			replacement := &Orchestrator{
+				cfg: cfg, scheduling: hub, validator: validator,
+				validatorCapacity:       backendCapacityTestController{scope: scope},
+				validatorCapacityEvents: make(chan validatorCapacityEvent, 2),
+				now:                     clock, done: make(chan struct{}),
+			}
+			state := newState(cfg)
+			issue := connector.Issue{ID: "replacement", State: "In Progress", PullRequest: &connector.PullRequest{HeadSHA: "head"}}
+			start := func() {
+				replacement.refreshBackendCapacity(t.Context(), &state, current)
+				replacement.startValidatorStage(t.Context(), &state, issue, current)
+				replacement.validatorWG.Wait()
+			}
+			start()
+			if len(validator.requests) != 0 {
+				t.Fatalf("validator started before Hub confirmed eligibility: %s", current)
+			}
+			hub.onList = nil
+			if tc.claimed {
+				start()
+				if len(validator.requests) != 0 {
+					t.Fatal("validator started while the recovered probe was owned")
+				}
+			}
+			current = deadline
+			start()
+			if len(validator.requests) != 1 {
+				t.Fatalf("validator launches when due = %d, want 1", len(validator.requests))
+			}
+			wantAttempts := outage.ProbeAttempts + 1
+			claimed := hub.outages[key]
+			if claimed.ProbeIssueID != "validator:replacement" || claimed.ProbeAttempts != wantAttempts {
+				t.Fatalf("Hub claim when due = %+v, want replacement attempt %d", claimed, wantAttempts)
+			}
+			select {
+			case event := <-replacement.validatorCapacityEvents:
+				if event.Scope != backendcapacity.Scope(outageScope) || event.ProbeAttempt != wantAttempts {
+					t.Fatalf("validator completion = %+v, want claimed scope and attempt %d", event, wantAttempts)
+				}
+			default:
+				t.Fatal("validator did not report its claimed probe completion")
+			}
+		})
+	}
+}
+
 func TestOrchestratorPersistsUnsupportedCapacityReadAcrossRestart(t *testing.T) {
 	t.Parallel()
 
