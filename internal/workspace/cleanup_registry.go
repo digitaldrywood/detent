@@ -165,6 +165,21 @@ func (l *LocalGit) recordCleanupOwnership(ctx context.Context, info Info, issue 
 	return l.recordCleanupOwnershipWithIdentity(ctx, info, issue, isDir, false)
 }
 
+func (l *LocalGit) recordLandingOwnership(ctx context.Context, path string) error {
+	clean := filepath.Clean(path)
+	return l.recordCleanupOwnershipWithIdentity(ctx, Info{Path: clean, Key: filepath.Base(clean)}, Issue{}, true, true)
+}
+
+func (l *LocalGit) isLandingOrStagingPath(path string) bool {
+	clean := filepath.Clean(path)
+	if !pathWithin(l.root, clean) {
+		return false
+	}
+	landing := isLandingWorkspacePath(clean) && filepath.Dir(filepath.Dir(filepath.Dir(clean))) == filepath.Join(l.root, ".detent")
+	staging := filepath.Dir(clean) == l.root && strings.HasPrefix(filepath.Base(clean), "landing-")
+	return landing || staging
+}
+
 func (l *LocalGit) recordCleanupOwnershipWithIdentity(ctx context.Context, info Info, issue Issue, isDir, mintIdentity bool) error {
 	if isDir && !l.isSourceWorktree(ctx, info.Path) && l.isGitWorkspace(ctx, info.Path) {
 		return fmt.Errorf("refusing to record cleanup ownership for git workspace not managed by source: %s", info.Path)
@@ -564,6 +579,9 @@ func (l *LocalGit) ReconcileResiduals(ctx context.Context, activeIssues []Issue)
 	for _, record := range inventory.records {
 		if cleanupBatchExhausted(ctx) {
 			break
+		}
+		if l.isLandingOrStagingPath(record.Path) {
+			continue
 		}
 		if _, active := activeKeys[record.Key]; active || nativeOwnershipActive(record, activeIssues) {
 			result.ActiveSkipped++

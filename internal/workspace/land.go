@@ -120,6 +120,7 @@ func (l *LocalGit) landingHost(issue Issue) *landing.Host {
 			_, err := l.cleanupWorkspace(ctx, info, issue)
 			return err
 		},
+		RecordOwnership:         l.recordLandingOwnership,
 		RemoveOwnershipRecord:   l.removeOwnershipRecord,
 		RemoveWorkspacePath:     removeWorkspacePath,
 		EnsurePrivateDirs:       ensurePrivateDirectories,

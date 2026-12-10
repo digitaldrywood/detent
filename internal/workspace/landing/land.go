@@ -290,6 +290,11 @@ func (h *Host) CreateLandingWorktree(ctx context.Context, info model.Info, issue
 	}); err != nil {
 		return info, false, h.WorktreeCreationError(err)
 	}
+	if h.RecordOwnership != nil {
+		if err := h.RecordOwnership(ctx, info.Path); err != nil {
+			return info, false, err
+		}
+	}
 	prepared = true
 	return info, true, nil
 }
@@ -394,6 +399,11 @@ func (h *Host) LandChange(ctx context.Context, info model.Info, issue Issue, opt
 	}
 	if _, err := runGitAt(ctx, normalized.Path, "worktree", "add", "--detach", staging, targetHead); err != nil {
 		return LandResult{}, fmt.Errorf("add landing worktree: %w", err)
+	}
+	if h.RecordOwnership != nil {
+		if err := h.RecordOwnership(ctx, staging); err != nil {
+			return LandResult{}, err
+		}
 	}
 
 	mergeSHA, err := h.combine(ctx, staging, method, head, targetHead, opts.Message)
@@ -617,7 +627,13 @@ func (h *Host) RemoveLandingWorktree(ctx context.Context, workspacePath, staging
 		return err
 	}
 	if !registered {
-		return h.RemoveWorkspacePath(h.Root, staging)
+		if err := h.RemoveWorkspacePath(h.Root, staging); err != nil {
+			return err
+		}
+		if h.RemoveOwnershipRecord != nil {
+			return h.RemoveOwnershipRecord(staging)
+		}
+		return nil
 	}
 	if h.IsGitWorkspace(ctx, staging) && !h.IsSourceWorktree(ctx, staging) {
 		return fmt.Errorf("refusing to remove landing workspace not managed by source: %s", staging)
@@ -638,7 +654,13 @@ func (h *Host) RemoveLandingWorktree(ctx context.Context, workspacePath, staging
 	if registered {
 		return fmt.Errorf("landing worktree registration remains: %s", staging)
 	}
-	return h.RemoveWorkspacePath(h.Root, staging)
+	if err := h.RemoveWorkspacePath(h.Root, staging); err != nil {
+		return err
+	}
+	if h.RemoveOwnershipRecord != nil {
+		return h.RemoveOwnershipRecord(staging)
+	}
+	return nil
 }
 
 func (h *Host) landingWorktreeRegistered(ctx context.Context, path string) (bool, error) {
