@@ -311,6 +311,16 @@ func (f *workerReleaseFixture) ListReleases(ctx context.Context) ([]Release, err
 	return releases, f.listErr
 }
 
+func (f *workerReleaseFixture) GetRelease(ctx context.Context, tag string) (Release, error) {
+	if f.list != nil {
+		f.list()
+	}
+	if f.listErr != nil {
+		return Release{}, f.listErr
+	}
+	return f.staticReleaseClient.GetRelease(ctx, tag)
+}
+
 func (f *workerReleaseFixture) Download(ctx context.Context, url string) ([]byte, error) {
 	f.downloadsByURL[url]++
 	return f.staticReleaseClient.Download(ctx, url)

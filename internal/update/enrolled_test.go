@@ -116,11 +116,12 @@ func enrolledSignedReleaseFixture(t *testing.T) (SchedulerConfig, *workerRelease
 
 func TestSchedulerEnrolledLegacyReleaseAdvance(t *testing.T) {
 	t.Parallel()
-	for _, owner := range []string{"enrolled", "automatic", "worker scheduler"} {
+	for _, owner := range []string{"enrolled", "automatic", "worker scheduler", "lifecycle worker scheduler"} {
 		automatic := owner == "automatic"
 		workerDiscovery := owner == "worker scheduler"
+		lifecycleWorker := owner == "lifecycle worker scheduler"
 		for _, failure := range []string{"", "signature", "source outage", "checksum", "provenance", "platform", "digest", "commit", "binary identity", "private source", "unverified", "pinned request", "older applied release", "conflicting target", "invalid receipt", "missing verifier", "running drift"} {
-			if (automatic || workerDiscovery) && failure != "" && failure != "signature" && failure != "source outage" {
+			if (automatic || workerDiscovery || lifecycleWorker) && failure != "" && failure != "signature" && failure != "source outage" {
 				continue
 			}
 			name := owner + "/" + failure
@@ -137,10 +138,18 @@ func TestSchedulerEnrolledLegacyReleaseAdvance(t *testing.T) {
 				now := config.RunningBuild.ObservedAt
 				config.Now = func() time.Time { return now }
 				config.Enabled = automatic
-				if workerDiscovery {
+				restarts := 0
+				if workerDiscovery || lifecycleWorker {
 					config.WorkerArtifacts, err = NewWorkerArtifacts(service, t.TempDir())
 					if err != nil {
 						t.Fatal(err)
+					}
+				}
+				if lifecycleWorker {
+					config.ReserveDrain = schedulerDrainReservation
+					config.RequestRestart = func(string) bool {
+						restarts++
+						return true
 					}
 				}
 				request := runnerauth.UpdateRequest{ID: "legacy-follow", Service: "detent", Release: true, FollowHub: true, Version: "1.0.1", ExpectedBuildRevision: strings.Repeat("b", 64), RequestedAt: now}
@@ -210,6 +219,18 @@ func TestSchedulerEnrolledLegacyReleaseAdvance(t *testing.T) {
 					t.Fatal("scheduler construction downloaded legacy release evidence")
 				}
 				fixture.list = nil
+				var lifecycleStates []runnerauth.LifecycleState
+				if lifecycleWorker {
+					scheduler.SetLifecycleReporter(func(_ context.Context, state runnerauth.LifecycleState, _, _, _ string) error {
+						lifecycleStates = append(lifecycleStates, state)
+						return nil
+					})
+					prepErr := scheduler.PrepareWorkers(t.Context())
+					if (prepErr != nil) != (failure != "") {
+						t.Fatalf("PrepareWorkers() error = %v, wantErr=%t", prepErr, failure != "")
+					}
+					scheduler.Run(t.Context())
+				}
 				observed := scheduler.EnrolledUpdate(t.Context(), config.RunningBuild, nil)
 				if automatic || workerDiscovery {
 					if observed.Supported || observed.Receipt != nil {
@@ -268,6 +289,22 @@ func TestSchedulerEnrolledLegacyReleaseAdvance(t *testing.T) {
 				now = now.Add(config.CheckInterval)
 				if report := scheduler.EnrolledUpdate(t.Context(), config.RunningBuild, nil); !report.Supported || report.Receipt.Status != "running" {
 					t.Fatalf("verified legacy receipt was not retained: %+v", report)
+				}
+				if lifecycleWorker {
+					fixture.list = nil
+					publish("1.0.3")
+					nextOffer := runnerauth.UpdateRequest{ID: "hub-offer-1.0.3", Service: "detent", Release: true, Version: "1.0.3", ExpectedBuildRevision: observed.Revision, RequestedAt: now}
+					result := scheduler.EnrolledUpdate(t.Context(), config.RunningBuild, &nextOffer)
+					if result == nil || result.Receipt == nil || result.Receipt.Status != "restart_requested" || result.Receipt.Applied == nil || result.Receipt.Applied.Version != "1.0.3" || restarts != 1 {
+						t.Fatalf("later Hub offer ignored after legacy receipt recovery: restarts=%d result=%+v", restarts, result)
+					}
+					if !slices.Equal(lifecycleStates, []runnerauth.LifecycleState{runnerauth.LifecycleDraining, runnerauth.LifecycleUpdating, runnerauth.LifecycleUpdating, runnerauth.LifecycleShuttingDown}) {
+						t.Fatalf("later Hub offer lifecycle transitions = %v", lifecycleStates)
+					}
+					upgraded, err := os.ReadFile(service.cfg.ExecutablePath)
+					if err != nil || string(upgraded) != "version: v1.0.3\ncommit: "+testUpdatedCommit+"\n" {
+						t.Fatalf("later Hub offer did not install 1.0.3: %q %v", upgraded, err)
+					}
 				}
 			})
 		}

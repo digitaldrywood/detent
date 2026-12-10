@@ -357,7 +357,20 @@ func (s *Scheduler) refreshEnrolledDiscoveryLocked(ctx context.Context) {
 	pendingVerification := !s.enrolledStateValid && needsSignedReceiptVerification(s.cfg, s.enrolledReceipt)
 	discovery := s.enrolledDiscovery
 	s.mu.RUnlock()
-	refresh := pendingVerification && !s.cfg.Enabled && (lastCheck == nil || !s.cfg.Now().Before(lastCheck.Add(s.cfg.CheckInterval)))
+	refresh := pendingVerification && (s.cfg.ReportLifecycle != nil || !s.cfg.Enabled) && (lastCheck == nil || !s.cfg.Now().Before(lastCheck.Add(s.cfg.CheckInterval)))
+	if s.cfg.ReportLifecycle != nil && pendingVerification && (discovery == "" || refresh) && s.cfg.Updater != nil {
+		checkedAt := s.cfg.Now().UTC()
+		s.updateStatus(func(status *AutoStatus) {
+			s.enrolledDiscovery = "unknown"
+			status.LastCheckAt = &checkedAt
+		})
+		if err := s.verifyEnrolledStateLocked(ctx); err == nil {
+			s.updateStatus(func(status *AutoStatus) { status.LastError = "" })
+		} else {
+			s.updateStatus(func(status *AutoStatus) { status.LastError = "Configured release discovery is unavailable" })
+		}
+		return
+	}
 	if s.cfg.WorkerArtifacts == nil && (discovery == "" || refresh) && s.cfg.Updater != nil {
 		s.updateStatus(func(*AutoStatus) { s.enrolledDiscovery = "unknown" })
 		if !s.cfg.Enabled {

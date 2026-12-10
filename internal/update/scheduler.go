@@ -207,7 +207,19 @@ func (s *Scheduler) PrepareWorkers(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if receipt := s.enrolledObservation(s.cfg.RunningBuild).Receipt; s.cfg.ReportLifecycle == nil && receipt != nil && receipt.Applied != nil && receipt.Applied.VerifiedRelease {
+	if s.cfg.ReportLifecycle != nil {
+		if err := s.verifyEnrolledStateLocked(ctx); err != nil {
+			checkedAt := s.cfg.Now().UTC()
+			s.cfg.Logger.Warn("verify legacy enrolled update receipt failed", "error", err)
+			s.updateStatus(func(status *AutoStatus) {
+				status.LastCheckAt = &checkedAt
+				status.LastError = "Configured release discovery is unavailable"
+				s.enrolledDiscovery = "unknown"
+			})
+		}
+		return nil
+	}
+	if receipt := s.enrolledObservation(s.cfg.RunningBuild).Receipt; receipt != nil && receipt.Applied != nil && receipt.Applied.VerifiedRelease {
 		opts := s.cfg.ApplyOptions
 		opts.ExpectedVersion = receipt.Applied.Version
 		opts.FromRelease = receipt.Request.FromRelease
