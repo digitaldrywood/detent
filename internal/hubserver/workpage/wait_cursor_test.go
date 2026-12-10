@@ -90,3 +90,66 @@ func TestWaitCursorEncodeVerifyAndExpiry(t *testing.T) {
 		t.Fatalf("maxDecoded = %+v, want matching scope and sequence 99", maxDecoded)
 	}
 }
+
+func TestRunnerWaitCursorEncodeVerifyAndBounds(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	svc := New(Deps{Now: func() time.Time { return now }})
+	key := sha256.Sum256([]byte("test-runner-wait-cursor-key"))
+	caller := Caller{Organization: "org_example", CredentialID: "key_1", HostedRole: "admin", PrincipalID: "user_1"}
+
+	states := []RunnerWaitState{
+		{ConnectionStatus: "online", RoutingState: "active", OccupiedSlots: 1, ConfiguredSlots: 4, VerifiedReleaseKey: RunnerReleaseDigest("0.209.0")},
+		{ConnectionStatus: "offline", RoutingState: "draining", OccupiedSlots: 0, ConfiguredSlots: 2},
+	}
+	cursor := svc.NewRunnerWaitCursor(caller, []string{"runner_b", "runner_a"}, 7, "grant_v1", states)
+	encoded, err := EncodeWaitCursor(cursor, key[:])
+	if err != nil {
+		t.Fatalf("EncodeWaitCursor() error = %v", err)
+	}
+	decoded, err := verifySignedWaitCursor(encoded, key[:])
+	if err != nil {
+		t.Fatalf("verifySignedWaitCursor() error = %v", err)
+	}
+	if decoded.Kind != "runners" || decoded.Sequence != 7 || len(decoded.Runners) != 2 {
+		t.Fatalf("decoded = %+v, want kind=runners sequence=7 len(runners)=2", decoded)
+	}
+	if decoded.Scope != runnerWaitCursorScope(caller, []string{"runner_a", "runner_b"}) {
+		t.Fatalf("runner scope order mismatch")
+	}
+	if decoded.Scope == waitCursorScope(caller, "", []string{"runner_a", "runner_b"}) {
+		t.Fatal("runner cursor scope must be domain-separated from work item cursor scope")
+	}
+	if decoded.Scope == runnerWaitCursorScope(caller, []string{"runner_a"}) {
+		t.Fatal("runner cursor scope must bind runner_ids")
+	}
+
+	maxIDs := make([]string, 32)
+	maxStates := make([]RunnerWaitState, 32)
+	longRelease := "0.210.0-" + strings.Repeat("r", 120)
+	for i := range maxIDs {
+		prefix := fmt.Sprintf("runner_%02d_", i)
+		maxIDs[i] = prefix + strings.Repeat("x", 256-len(prefix))
+		maxStates[i] = RunnerWaitState{
+			ConnectionStatus:   "offline",
+			RoutingState:       "outside_hours",
+			OccupiedSlots:      10000,
+			ConfiguredSlots:    10000,
+			VerifiedReleaseKey: RunnerReleaseDigest(longRelease),
+		}
+	}
+	maxCursor := svc.NewRunnerWaitCursor(caller, maxIDs, 123456789, strings.Repeat("g", 64), maxStates)
+	maxEncoded, err := EncodeWaitCursor(maxCursor, key[:])
+	if err != nil {
+		t.Fatalf("EncodeWaitCursor(max runner bounds) error = %v", err)
+	}
+	if len(maxEncoded) > 4096 {
+		t.Fatalf("max-bound encoded runner cursor length = %d, want <= 4096", len(maxEncoded))
+	}
+	maxDecoded, err := verifySignedWaitCursor(maxEncoded, key[:])
+	if err != nil {
+		t.Fatalf("verifySignedWaitCursor(max runner bounds) error = %v", err)
+	}
+	if len(maxDecoded.Runners) != 32 || maxDecoded.Runners[0] != maxStates[0] {
+		t.Fatalf("maxDecoded.Runners mismatch: len=%d first=%+v", len(maxDecoded.Runners), maxDecoded.Runners[0])
+	}
+}

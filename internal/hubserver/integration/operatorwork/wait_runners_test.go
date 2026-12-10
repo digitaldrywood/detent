@@ -1,0 +1,737 @@
+package operatorwork_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/hubserver"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
+	"github.com/digitaldrywood/detent/internal/hubserver/internal/hubdeps"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/workpage"
+	"github.com/digitaldrywood/detent/internal/operatortool"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/testenv"
+	"github.com/digitaldrywood/detent/internal/tracker"
+)
+
+func decodeRunnerWaitMCPResult(t *testing.T, reply hubfixture.MCPReply) operatortool.RunnerWaitForChangesResult {
+	t.Helper()
+	raw := hubfixture.MCPData(t, reply, false)
+	var out operatortool.RunnerWaitForChangesResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal runner wait_for_changes result: %v (raw=%s)", err, string(raw))
+	}
+	return out
+}
+
+func seedRunnerWaitAdmin(t *testing.T, h *hubfixture.Hosted, name, email, rawToken, role, keyScope string) string {
+	t.Helper()
+	user := h.User(t, name, role, email, keyScope, "")
+	now := h.Now().UTC().Add(-time.Minute)
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		member, err := w.AccessMember(t.Context(), user.Identity.Subject)
+		if err != nil {
+			return err
+		}
+		return w.CreateAccessCredential(t.Context(), accessstore.Credential{
+			OrganizationID: h.Primary,
+			ID:             "key_" + rawToken,
+			Name:           "Example " + name + " key",
+			Hash:           apikey.HashToken(rawToken),
+			Scope:          "operator",
+			KeyScope:       keyScope,
+			ProjectAccess:  "all",
+			Kind:           "personal",
+			UserID:         member.UserID,
+			MembershipID:   member.MembershipID,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return rawToken
+}
+
+type seededWaitRunner struct {
+	runnerID     string
+	machineID    tracker.MachineID
+	credentialID string
+}
+
+func seedWaitRunner(t *testing.T, h *hubfixture.Hosted, suffix string, capacity int64, verifiedVersion string) seededWaitRunner {
+	t.Helper()
+	now := h.Now().UTC()
+	expires := now.Add(24 * time.Hour)
+	runnerID := "runner_" + suffix
+	machineID := tracker.MachineID("machine_" + suffix)
+	credID := "cred_" + suffix
+	token := "runner_tok_" + suffix
+	hash := apikey.HashToken(token)
+	operations := []string{runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events, runnerauth.Collaborate}
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{
+			OrganizationID: h.Primary,
+			ID:             credID,
+			Name:           "Example runner " + suffix,
+			Hash:           hash,
+			Fingerprint:    hubapi.TokenFingerprint(hash),
+			Scope:          "worker",
+			NativeOnly:     true,
+			CreatedAt:      now.Add(-time.Minute),
+			UpdatedAt:      now.Add(-time.Minute),
+			ExpiresAt:      &expires,
+			ProjectAccess:  "all",
+			Kind:           "service",
+		}); err != nil {
+			return err
+		}
+		if err := w.CreateRunnerEnrollment(t.Context(), runnerstore.Enrollment{
+			OrganizationID: h.Primary,
+			ID:             "enroll_" + suffix,
+			RunnerID:       runnerID,
+			MachineID:      machineID,
+			TokenHash:      apikey.HashToken("enroll_tok_" + suffix),
+			Scope:          "organization",
+			Operations:     operations,
+			CreatedAt:      now.Add(-time.Minute),
+			ExpiresAt:      expires,
+			CreatedBy:      "test_admin",
+		}); err != nil {
+			return err
+		}
+		if err := w.RedeemRunnerEnrollment(t.Context(), "enroll_"+suffix, runnerID, machineID, now.Add(-time.Minute)); err != nil {
+			return err
+		}
+		if err := w.RegisterMachine(t.Context(), leasestore.Machine{
+			OrganizationID: h.Primary,
+			ID:             string(machineID),
+			Hostname:       "example-host-" + suffix,
+			DisplayName:    "Example Host " + suffix,
+			Capacity:       capacity,
+			Version:        verifiedVersion,
+		}); err != nil {
+			return err
+		}
+		if err := w.CreateRunnerIdentity(t.Context(), runnerstore.Identity{
+			OrganizationID:   h.Primary,
+			RunnerID:         runnerID,
+			MachineID:        machineID,
+			TokenID:          credID,
+			EnrollmentID:     "enroll_" + suffix,
+			Scope:            "organization",
+			State:            "active",
+			DisplayName:      "Example Runner " + suffix,
+			Operations:       operations,
+			CapacityLimit:    capacity,
+			ReportedCapacity: capacity,
+			OS:               "linux",
+			Architecture:     "amd64",
+			CreatedAt:        now.Add(-time.Minute),
+			ExpiresAt:        expires,
+			LastHeartbeatAt:  now,
+		}); err != nil {
+			return err
+		}
+		if verifiedVersion != "" {
+			if err := w.ReplaceRunnerUpdateObservation(t.Context(), runnerID, makeVerifiedUpdateObservation(verifiedVersion, now)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return seededWaitRunner{runnerID: runnerID, machineID: machineID, credentialID: credID}
+}
+
+func makeVerifiedUpdateObservation(version string, at time.Time) *runnerauth.UpdateObservation {
+	sha := strings.Repeat("a", 64)
+	commit := strings.Repeat("b", 40)
+	obs := &runnerauth.UpdateObservation{
+		Discovery:  "up_to_date",
+		Protocol:   1,
+		Service:    "detent",
+		Supported:  true,
+		ObservedAt: at,
+		ReceivedAt: at,
+		Running: runnerauth.BuildEvidence{
+			Version:         version,
+			Commit:          commit,
+			Source:          "release",
+			SHA256:          sha,
+			OS:              "linux",
+			Architecture:    "amd64",
+			VerifiedRelease: true,
+			ObservedAt:      at,
+		},
+	}
+	obs.Revision = obs.BuildRevision()
+	return obs
+}
+
+func isMCPError(reply hubfixture.MCPReply) bool {
+	if reply.Error != nil || len(reply.Result) == 0 {
+		return true
+	}
+	var res struct {
+		IsError bool `json:"isError"`
+	}
+	return json.Unmarshal(reply.Result, &res) == nil && res.IsError
+}
+
+func seedRunnerActiveLease(t *testing.T, h *hubfixture.Hosted, runner seededWaitRunner, itemNum int64, leaseID string) leasestore.Lease {
+	t.Helper()
+	now := h.Now().UTC()
+	var lease leasestore.Lease
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		state := "Todo"
+		item, err := w.CreateWorkItem(t.Context(), corestore.WorkItem{
+			OrganizationID:    h.Primary,
+			ProjectID:         h.Project,
+			NativeID:          tracker.NativeWorkItemID(fmt.Sprintf("wi_runner_%d", itemNum)),
+			Number:            itemNum,
+			Revision:          1,
+			Title:             fmt.Sprintf("Example item %d", itemNum),
+			WorkflowStateName: &state,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+			LastActivityAt:    now,
+		})
+		if err != nil {
+			return fmt.Errorf("create work item: %w", err)
+		}
+		lease, err = w.Claim(t.Context(), leasestore.Claim{
+			IssueID:          item.ID,
+			ExpectedRevision: item.Revision,
+			MachineID:        string(runner.machineID),
+			RunnerID:         runner.runnerID,
+			SessionID:        "session_" + leaseID,
+			LeaseID:          leaseID,
+			TTL:              10 * time.Minute,
+		})
+		if err != nil {
+			return fmt.Errorf("claim lease: %w", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return lease
+}
+
+type testRunnerClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newTestRunnerClock() *testRunnerClock {
+	return &testRunnerClock{now: time.Now().UTC().Truncate(time.Microsecond)}
+}
+
+func (c *testRunnerClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testRunnerClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+func newHostedRunnerWait(t *testing.T, customize ...func(*hubfixture.Config)) (*hubfixture.Hosted, *testRunnerClock) {
+	t.Helper()
+	clk := newTestRunnerClock()
+	opts := append([]func(*hubfixture.Config){func(cfg *hubfixture.Config) {
+		cfg.Clock = clk.Now
+	}}, customize...)
+	h := hubfixture.NewHostedSecurity(t, opts...)
+	return h, clk
+}
+
+func TestWaitForRunnerChangesIdleHeartbeatAndLeaseRenewal(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var waitTimers []chan time.Time
+	h, clk := newHostedRunnerWait(t, func(cfg *hubfixture.Config) {
+		*cfg = hubserver.WithDeps(*cfg, hubdeps.Deps{
+			DashboardDelivery: &hubdeps.DashboardDelivery{
+				NewTimer: func(dur time.Duration) hubdeps.Timer {
+					if dur == 25*time.Second {
+						ch := make(chan time.Time, 1)
+						mu.Lock()
+						waitTimers = append(waitTimers, ch)
+						mu.Unlock()
+						return hubdeps.Timer{C: ch, Reset: func(time.Duration) {}, Stop: func() {}}
+					}
+					timer := time.NewTimer(dur)
+					return hubdeps.Timer{C: timer.C, Reset: func(d time.Duration) { timer.Reset(d) }, Stop: func() { timer.Stop() }}
+				},
+			},
+		})
+	})
+	token := seedRunnerWaitAdmin(t, h, "admin", "admin@example.test", "runner-idle-admin", "admin", "admin")
+	r1 := seedWaitRunner(t, h, "idle_1", 4, "0.209.0")
+	r2 := seedWaitRunner(t, h, "idle_2", 2, "0.209.0")
+	lease := seedRunnerActiveLease(t, h, r1, 101, "lease_idle_1")
+
+	mcpPath := hubfixture.MCPPath(h.Primary)
+	zero := 0
+	bootstrapReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID, r2.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatalf("bootstrap wait_for_changes error = %v", err)
+	}
+	bootstrap := decodeRunnerWaitMCPResult(t, bootstrapReply)
+	if bootstrap.Cursor == "" || len(bootstrap.Changes) != 0 {
+		t.Fatalf("bootstrap = %+v, want cursor and empty changes", bootstrap)
+	}
+
+	waitSec := 25
+	resCh := make(chan operatortool.RunnerWaitForChangesResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		reply, callErr := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+			RunnerIDs:      []string{r1.runnerID, r2.runnerID},
+			Cursor:         bootstrap.Cursor,
+			TimeoutSeconds: &waitSec,
+		})
+		if callErr != nil {
+			errCh <- callErr
+			return
+		}
+		resCh <- decodeRunnerWaitMCPResult(t, reply)
+	}()
+
+	testenv.WaitUntil(t, t.Context(), func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(waitTimers) == 0 {
+			return fmt.Errorf("waiting for runner wait timer registration")
+		}
+		return nil
+	})
+
+	for step := 1; step <= 3; step++ {
+		clk.Advance(10 * time.Second)
+		ts := clk.Now()
+		for _, runner := range []seededWaitRunner{r1, r2} {
+			if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+				id, err := w.RunnerIdentity(t.Context(), runner.runnerID)
+				if err != nil {
+					return err
+				}
+				id.LastHeartbeatAt = ts
+				if err := w.UpdateRunnerIdentity(t.Context(), id); err != nil {
+					return err
+				}
+				return w.ReplaceRunnerUpdateObservation(t.Context(), runner.runnerID, makeVerifiedUpdateObservation("0.209.0", ts))
+			}); err != nil {
+				t.Fatalf("idle heartbeat %d for %s: %v", step, runner.runnerID, err)
+			}
+		}
+		if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			_, err := w.Renew(t.Context(), leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}, 10*time.Minute)
+			return err
+		}); err != nil {
+			t.Fatalf("lease renew %d: %v", step, err)
+		}
+	}
+
+	var seqAfterIdle int64
+	if err := h.Repository.ReadTenant(t.Context(), h.Primary, corestore.Serving, func(r tenantstore.Reader) error {
+		reader := r.(runnerstore.RunnerChangeReader)
+		state, err := reader.RunnerChangeDeliveryState(t.Context(), []viewstore.BoardDeliverySubject{{}}, h.Now().UTC())
+		if err != nil {
+			return err
+		}
+		seqAfterIdle = state.Head.Sequence
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if seqAfterIdle != bootstrap.Sequence {
+		t.Fatalf("runner_change_sequences advanced during idle heartbeats/lease renewals: got %d, want %d", seqAfterIdle, bootstrap.Sequence)
+	}
+
+	select {
+	case got := <-resCh:
+		t.Fatalf("waiter returned early on idle heartbeat traffic: %+v", got)
+	case callErr := <-errCh:
+		t.Fatalf("waiter errored early: %v", callErr)
+	default:
+	}
+
+	mu.Lock()
+	timerCh := waitTimers[0]
+	mu.Unlock()
+	timerCh <- h.Now().UTC()
+
+	select {
+	case callErr := <-errCh:
+		t.Fatalf("waiter error = %v", callErr)
+	case got := <-resCh:
+		if !got.TimedOut || len(got.Changes) != 0 || got.Sequence != bootstrap.Sequence || got.Cursor == "" {
+			t.Fatalf("idle timeout result = %+v, want timed_out=true changes=[] sequence=%d", got, bootstrap.Sequence)
+		}
+	}
+}
+
+func TestWaitForRunnerChangesDrainAndReleaseTransition(t *testing.T) {
+	t.Parallel()
+	h, clk := newHostedRunnerWait(t)
+	token := seedRunnerWaitAdmin(t, h, "admin", "admin@example.test", "runner-drain-admin", "admin", "admin")
+	r1 := seedWaitRunner(t, h, "rollout_1", 4, "0.209.0")
+	lease := seedRunnerActiveLease(t, h, r1, 201, "lease_rollout_1")
+
+	mcpPath := hubfixture.MCPPath(h.Primary)
+	zero := 0
+	bootstrapReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootstrap := decodeRunnerWaitMCPResult(t, bootstrapReply)
+
+	waitSec := 25
+	drainCh := make(chan operatortool.RunnerWaitForChangesResult, 1)
+	go func() {
+		reply, callErr := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+			RunnerIDs:      []string{r1.runnerID},
+			Cursor:         bootstrap.Cursor,
+			TimeoutSeconds: &waitSec,
+		})
+		if callErr != nil {
+			t.Errorf("drain wait error = %v", callErr)
+			return
+		}
+		drainCh <- decodeRunnerWaitMCPResult(t, reply)
+	}()
+
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		id, err := w.RunnerIdentity(t.Context(), r1.runnerID)
+		if err != nil {
+			return err
+		}
+		id.State = "draining"
+		return w.UpdateRunnerRouting(t.Context(), id.Revision, id)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	afterDrainState := <-drainCh
+	if len(afterDrainState.Changes) != 1 || afterDrainState.Changes[0].RoutingState != "draining" || afterDrainState.Changes[0].OccupiedSlots != 1 {
+		t.Fatalf("afterDrainState = %+v, want 1 change with routing_state=draining occupied_slots=1", afterDrainState)
+	}
+
+	clk.Advance(5 * time.Second)
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		_, err := w.Release(t.Context(), leasestore.Fence{LeaseID: lease.LeaseID, FencingToken: lease.FencingToken}, "completed")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(5 * time.Second)
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.ReplaceRunnerUpdateObservation(t.Context(), r1.runnerID, makeVerifiedUpdateObservation("0.210.0", clk.Now()))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	replayReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID},
+		Cursor:         afterDrainState.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed := decodeRunnerWaitMCPResult(t, replayReply)
+	if len(replayed.Changes) != 2 {
+		t.Fatalf("replayed changes = %+v, want 2 independent changes (drain 1->0 and release 0.210.0)", replayed.Changes)
+	}
+	if replayed.Changes[0].OccupiedSlots != 0 || replayed.Changes[0].VerifiedRunningRelease != "0.209.0" || !slices.Contains(replayed.Changes[0].ChangedFields, "occupied_slots") {
+		t.Fatalf("first change = %+v, want occupied_slots=0 release=0.209.0 changed_fields containing occupied_slots", replayed.Changes[0])
+	}
+	if replayed.Changes[1].OccupiedSlots != 0 || replayed.Changes[1].VerifiedRunningRelease != "0.210.0" || !slices.Contains(replayed.Changes[1].ChangedFields, "verified_running_release") {
+		t.Fatalf("second change = %+v, want occupied_slots=0 release=0.210.0 changed_fields containing verified_running_release", replayed.Changes[1])
+	}
+
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		id, err := w.RunnerIdentity(t.Context(), r1.runnerID)
+		if err != nil {
+			return err
+		}
+		id.CapacityLimit = 6
+		return w.UpdateRunnerRouting(t.Context(), id.Revision, id)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	capReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID},
+		Cursor:         replayed.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	capChange := decodeRunnerWaitMCPResult(t, capReply)
+	if len(capChange.Changes) != 1 || capChange.Changes[0].ConfiguredSlots != 6 || !slices.Contains(capChange.Changes[0].ChangedFields, "configured_slots") {
+		t.Fatalf("configured slots change = %+v, want configured_slots=6", capChange)
+	}
+}
+
+func TestWaitForRunnerChangesOfflineAndReconnect(t *testing.T) {
+	t.Parallel()
+	h, clk := newHostedRunnerWait(t)
+	token := seedRunnerWaitAdmin(t, h, "admin", "admin@example.test", "runner-offline-admin", "admin", "admin")
+	r1 := seedWaitRunner(t, h, "offline_1", 2, "0.210.0")
+
+	mcpPath := hubfixture.MCPPath(h.Primary)
+	zero := 0
+	bootstrapReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootstrap := decodeRunnerWaitMCPResult(t, bootstrapReply)
+
+	clk.Advance(runnerauth.HeartbeatTimeout + time.Second)
+	offlineReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID},
+		Cursor:         bootstrap.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	offline := decodeRunnerWaitMCPResult(t, offlineReply)
+	if len(offline.Changes) != 1 || offline.Changes[0].ConnectionStatus != "offline" || !slices.Contains(offline.Changes[0].ChangedFields, "connection_status") {
+		t.Fatalf("offline result = %+v, want connection_status=offline", offline)
+	}
+
+	waitSec := 25
+	reconnectCh := make(chan operatortool.RunnerWaitForChangesResult, 1)
+	go func() {
+		reply, callErr := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+			RunnerIDs:      []string{r1.runnerID},
+			Cursor:         offline.Cursor,
+			TimeoutSeconds: &waitSec,
+		})
+		if callErr != nil {
+			t.Errorf("reconnect wait error = %v", callErr)
+			return
+		}
+		reconnectCh <- decodeRunnerWaitMCPResult(t, reply)
+	}()
+
+	clk.Advance(10 * time.Second)
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		id, err := w.RunnerIdentity(t.Context(), r1.runnerID)
+		if err != nil {
+			return err
+		}
+		id.LastHeartbeatAt = clk.Now()
+		return w.UpdateRunnerIdentity(t.Context(), id)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reconnected := <-reconnectCh
+	if len(reconnected.Changes) != 1 || reconnected.Changes[0].ConnectionStatus != "online" || !slices.Contains(reconnected.Changes[0].ChangedFields, "connection_status") {
+		t.Fatalf("reconnected = %+v, want connection_status=online", reconnected)
+	}
+
+	fromBeforeReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID},
+		Cursor:         bootstrap.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromBefore := decodeRunnerWaitMCPResult(t, fromBeforeReply)
+	if len(fromBefore.Changes) != 1 || fromBefore.Changes[0].ConnectionStatus != "online" || !slices.Contains(fromBefore.Changes[0].ChangedFields, "connection_status") {
+		t.Fatalf("resume across offline+reconnect = %+v, want reconnect change", fromBefore)
+	}
+}
+
+func TestWaitForRunnerChangesAccessControlAndRevocation(t *testing.T) {
+	t.Parallel()
+	h := hubfixture.NewHostedSecurity(t)
+	adminToken := seedRunnerWaitAdmin(t, h, "admin", "admin@example.test", "runner-auth-admin", "admin", "admin")
+	readToken := seedRunnerWaitAdmin(t, h, "reader", "reader@example.test", "runner-auth-read", "admin", "read")
+	viewerToken := seedRunnerWaitAdmin(t, h, "viewer", "viewer@example.test", "runner-auth-viewer", "viewer", "admin")
+	r1 := seedWaitRunner(t, h, "auth_1", 2, "0.210.0")
+
+	mcpPath := hubfixture.MCPPath(h.Primary)
+	zero := 0
+
+	for _, tc := range []struct {
+		name  string
+		token string
+	}{
+		{name: "read key", token: readToken},
+		{name: "viewer role", token: viewerToken},
+	} {
+		reply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, tc.token, operatortool.WaitForChangesArguments{
+			RunnerIDs:      []string{r1.runnerID},
+			TimeoutSeconds: &zero,
+		})
+		if err != nil {
+			t.Fatalf("%s: call error = %v", tc.name, err)
+		}
+		if !isMCPError(reply) {
+			t.Fatalf("%s: expected access refusal, got %+v", tc.name, reply)
+		}
+	}
+
+	bootstrapReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, adminToken, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootstrap := decodeRunnerWaitMCPResult(t, bootstrapReply)
+
+	// Start a live wait and revoke the caller's credential mid-wait; delivery must fail closed.
+	waitSec := 25
+	liveReplyCh := make(chan hubfixture.MCPReply, 1)
+	liveErrCh := make(chan error, 1)
+	go func() {
+		reply, callErr := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, adminToken, operatortool.WaitForChangesArguments{
+			RunnerIDs:      []string{r1.runnerID},
+			Cursor:         bootstrap.Cursor,
+			TimeoutSeconds: &waitSec,
+		})
+		if callErr != nil {
+			liveErrCh <- callErr
+			return
+		}
+		liveReplyCh <- reply
+	}()
+
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.RevokeAccessCredential(t.Context(), "key_"+adminToken, h.Now().UTC())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Trigger a runner transition so delivery immediately re-checks the revoked waiter.
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		id, err := w.RunnerIdentity(t.Context(), r1.runnerID)
+		if err != nil {
+			return err
+		}
+		id.State = "draining"
+		return w.UpdateRunnerRouting(t.Context(), id.Revision, id)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case callErr := <-liveErrCh:
+		t.Fatalf("live revoked wait transport error = %v", callErr)
+	case liveReply := <-liveReplyCh:
+		if !isMCPError(liveReply) {
+			t.Fatalf("live revoked wait succeeded: %+v, want error", liveReply)
+		}
+	}
+
+	revokedReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, adminToken, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID},
+		Cursor:         bootstrap.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isMCPError(revokedReply) {
+		t.Fatalf("revoked key replay succeeded: %+v, want error", revokedReply)
+	}
+}
+
+func TestWaitForRunnerChangesResyncAfterGapAndExpiry(t *testing.T) {
+	t.Parallel()
+	h, clk := newHostedRunnerWait(t)
+	token := seedRunnerWaitAdmin(t, h, "admin", "admin@example.test", "runner-gap-admin", "admin", "admin")
+	r1 := seedWaitRunner(t, h, "gap_1", 2, "0.210.0")
+
+	mcpPath := hubfixture.MCPPath(h.Primary)
+	zero := 0
+
+	missingReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{"runner_does_not_exist"},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isMCPError(missingReply) {
+		t.Fatalf("missing runner bootstrap succeeded: %+v, want error", missingReply)
+	}
+
+	bootstrapReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootstrap := decodeRunnerWaitMCPResult(t, bootstrapReply)
+
+	if _, err := h.Admin.ExecContext(t.Context(),
+		`INSERT INTO runner_change_sequences(organization_id,sequence,replay_floor) VALUES($1,$2,$3)
+		 ON CONFLICT(organization_id) DO UPDATE SET sequence=$2,replay_floor=$3`,
+		string(h.Primary), bootstrap.Sequence+500, bootstrap.Sequence+100,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	gapReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID},
+		Cursor:         bootstrap.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gap := decodeRunnerWaitMCPResult(t, gapReply)
+	if !gap.ResyncRequired || gap.ResyncReason != "history_gap" || gap.Sequence != bootstrap.Sequence+500 || gap.Cursor == "" || len(gap.Changes) != 0 {
+		t.Fatalf("gap result = %+v, want resync_required=true reason=history_gap sequence=%d", gap, bootstrap.Sequence+500)
+	}
+
+	clk.Advance(workpage.WaitCursorTTL + time.Minute)
+	expiredReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID},
+		Cursor:         gap.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired := decodeRunnerWaitMCPResult(t, expiredReply)
+	if !expired.ResyncRequired || expired.ResyncReason != "cursor_expired" || expired.Cursor == "" || len(expired.Changes) != 0 {
+		t.Fatalf("expired result = %+v, want resync_required=true reason=cursor_expired", expired)
+	}
+}

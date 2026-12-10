@@ -1,0 +1,581 @@
+package boardops
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/workpage"
+	"github.com/digitaldrywood/detent/internal/operatortool"
+)
+
+type RunnerWaitOutcome struct {
+	Result operatortool.RunnerWaitForChangesResult
+	Err    error
+}
+
+type RunnerWaiter struct {
+	mu             sync.Mutex
+	canonicalIDs   []string
+	sequence       int64
+	grantVersion   string
+	states         []workpage.RunnerWaitState
+	nextTransition time.Time
+	key            []byte
+	revalidate     func(context.Context, hubscope.NativeScope) (hubscope.NativeScope, error)
+	done           chan RunnerWaitOutcome
+	sent           bool
+}
+
+func (w *RunnerWaiter) Deliver(outcome RunnerWaitOutcome) {
+	w.mu.Lock()
+	if w.sent {
+		w.mu.Unlock()
+		return
+	}
+	w.sent = true
+	w.mu.Unlock()
+	select {
+	case w.done <- outcome:
+	default:
+	}
+}
+
+func (w *RunnerWaiter) Position() (int64, string, []workpage.RunnerWaitState) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sequence, w.grantVersion, slices.Clone(w.states)
+}
+
+func (w *RunnerWaiter) Advance(sequence int64, grantVersion string, states []workpage.RunnerWaitState, nextTransition time.Time) {
+	w.mu.Lock()
+	w.sequence = sequence
+	w.grantVersion = grantVersion
+	w.states = slices.Clone(states)
+	w.nextTransition = nextTransition
+	w.mu.Unlock()
+}
+
+func (w *RunnerWaiter) NextTransition() time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.nextTransition
+}
+
+type RunnerWaitRegistration struct {
+	Scope          hubscope.NativeScope
+	Sequence       int64
+	GrantVersion   string
+	Access         viewstore.BoardDeliveryAccess
+	NextTransition time.Time
+	Waiter         *RunnerWaiter
+}
+
+type runnerWaitCheckOutput struct {
+	result         operatortool.RunnerWaitForChangesResult
+	scope          hubscope.NativeScope
+	access         viewstore.BoardDeliveryAccess
+	hasChanges     bool
+	more           bool
+	sequence       int64
+	grantVersion   string
+	states         []workpage.RunnerWaitState
+	nextTransition time.Time
+}
+
+func runnerAccessVersion(scope hubscope.NativeScope) string {
+	h := sha256.New()
+	write := func(v string) {
+		_, _ = h.Write([]byte(v))
+		_, _ = h.Write([]byte{0})
+	}
+	write("runner_access_v1")
+	write(string(scope.Organization))
+	write(scope.Credential.ID)
+	write(string(scope.Credential.Scope))
+	write(scope.Credential.HostedRole)
+	write(string(scope.Credential.HostedKeyScope))
+	write(string(scope.Credential.HostedProjectAccess))
+	if scope.Credential.EntryKey != nil {
+		write(scope.Credential.EntryKey.Access)
+		write(string(scope.Credential.EntryKey.Permission))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func toWaitState(obs runnerstore.ObservedState) workpage.RunnerWaitState {
+	return workpage.RunnerWaitState{
+		ConnectionStatus:   obs.ConnectionStatus,
+		RoutingState:       obs.RoutingState,
+		OccupiedSlots:      obs.OccupiedSlots,
+		ConfiguredSlots:    obs.ConfiguredSlots,
+		VerifiedReleaseKey: workpage.RunnerReleaseDigest(obs.VerifiedRunningRelease),
+	}
+}
+
+func diffWaitState(before workpage.RunnerWaitState, after runnerstore.ObservedState) []string {
+	var changed []string
+	if before.ConnectionStatus != after.ConnectionStatus {
+		changed = append(changed, "connection_status")
+	}
+	if before.RoutingState != after.RoutingState {
+		changed = append(changed, "routing_state")
+	}
+	if before.OccupiedSlots != after.OccupiedSlots {
+		changed = append(changed, "occupied_slots")
+	}
+	if before.ConfiguredSlots != after.ConfiguredSlots {
+		changed = append(changed, "configured_slots")
+	}
+	if before.VerifiedReleaseKey != workpage.RunnerReleaseDigest(after.VerifiedRunningRelease) {
+		changed = append(changed, "verified_running_release")
+	}
+	return changed
+}
+
+func (s *Service) executeRunnerWaitForChanges(ctx context.Context, call operatortool.Call, args operatortool.WaitForChangesArguments, hooks WaitHooks) (operatortool.Result, error) {
+	ctx, err := operatortool.AuthorizeCurrent(ctx, operatortool.Requirement{Scope: apikey.ScopeAdmin, ResourceKind: "runners", Action: call.Name})
+	if err != nil {
+		return operatortool.Result{}, err
+	}
+	resolve, ok := ctx.Value(hubscope.NativeOperatorScopeKey{}).(func(context.Context) (hubscope.NativeScope, error))
+	if !ok {
+		return operatortool.Result{}, operatortool.ErrAccessDenied
+	}
+	scope, err := resolve(ctx)
+	if err != nil {
+		return operatortool.Result{}, operatortool.ErrAccessDenied
+	}
+	scope.Action = call.Name
+
+	canonicalIDs := operatortool.CanonicalWaitRunners(args.RunnerIDs)
+	caller := waitPageCaller(scope)
+	decoded, expired, key, err := hooks.WorkPage.ReadRunnerWaitCursor(ctx, caller, canonicalIDs, args.Cursor)
+	if err != nil {
+		return operatortool.Result{}, safeWaitError(err)
+	}
+
+	hasCursor := args.Cursor != ""
+	since := int64(0)
+	expectedGrant := ""
+	var cursorStates []workpage.RunnerWaitState
+	if hasCursor {
+		since = decoded.Sequence
+		expectedGrant = decoded.GrantVersion
+		cursorStates = decoded.Runners
+	}
+
+	timeoutSeconds := operatortool.DefaultWaitSeconds
+	if args.TimeoutSeconds != nil {
+		timeoutSeconds = *args.TimeoutSeconds
+	}
+
+	out, err := s.checkRunnerWaitForChanges(ctx, scope, canonicalIDs, since, expectedGrant, cursorStates, hasCursor, expired, waitScanPageSize, key, hooks.WorkPage)
+	if err != nil {
+		return operatortool.Result{}, safeWaitError(err)
+	}
+	if out.result.ResyncRequired || out.hasChanges || timeoutSeconds == 0 {
+		return operatortool.EncodeResult(out.result)
+	}
+	if hooks.RegisterRunner == nil || hooks.NewTimer == nil {
+		return operatortool.Result{}, safeWaitError(hubapi.NativeWorkItemStorageUnavailable())
+	}
+
+	waiter := &RunnerWaiter{
+		canonicalIDs:   canonicalIDs,
+		sequence:       out.sequence,
+		grantVersion:   out.grantVersion,
+		states:         slices.Clone(out.states),
+		nextTransition: out.nextTransition,
+		key:            key,
+		revalidate:     hooks.RevalidateRunner,
+		done:           make(chan RunnerWaitOutcome, 1),
+	}
+	subDone, remove, ok := hooks.RegisterRunner(RunnerWaitRegistration{
+		Scope:          out.scope,
+		Sequence:       out.sequence,
+		GrantVersion:   out.grantVersion,
+		Access:         out.access,
+		NextTransition: out.nextTransition,
+		Waiter:         waiter,
+	})
+	if !ok {
+		return operatortool.Result{}, safeWaitError(hubapi.NativeWorkItemStorageUnavailable())
+	}
+	defer remove()
+
+	timerCh, stopTimer := hooks.NewTimer(time.Duration(timeoutSeconds) * time.Second)
+	defer stopTimer()
+
+	select {
+	case outcome := <-waiter.done:
+		if outcome.Err != nil {
+			return operatortool.Result{}, safeWaitError(outcome.Err)
+		}
+		return operatortool.EncodeResult(outcome.Result)
+	case <-ctx.Done():
+		return operatortool.Result{}, ctx.Err()
+	case <-subDone:
+		select {
+		case outcome := <-waiter.done:
+			if outcome.Err != nil {
+				return operatortool.Result{}, safeWaitError(outcome.Err)
+			}
+			return operatortool.EncodeResult(outcome.Result)
+		default:
+			return operatortool.Result{}, safeWaitError(hubapi.NativeWorkItemStorageUnavailable())
+		}
+	case <-timerCh:
+		remove()
+		select {
+		case outcome := <-waiter.done:
+			if outcome.Err != nil {
+				return operatortool.Result{}, safeWaitError(outcome.Err)
+			}
+			return operatortool.EncodeResult(outcome.Result)
+		default:
+		}
+		timeoutScope := out.scope
+		if hooks.RevalidateRunner != nil {
+			revalidated, err := hooks.RevalidateRunner(ctx, timeoutScope)
+			if err != nil {
+				return operatortool.Result{}, safeWaitError(err)
+			}
+			timeoutScope = revalidated
+		}
+		seq, grant, states := waiter.Position()
+		timeoutResult, err := s.recheckRunnerWaitTimeout(ctx, timeoutScope, canonicalIDs, seq, grant, states, key, hooks.WorkPage)
+		if err != nil {
+			return operatortool.Result{}, safeWaitError(err)
+		}
+		return operatortool.EncodeResult(timeoutResult)
+	}
+}
+
+func (s *Service) DeliverRunnerWaiter(ctx context.Context, scope hubscope.NativeScope, w *RunnerWaiter, pageSize int, wp *workpage.Service) (int64, string, time.Time, bool, bool, error) {
+	seq, grant, states := w.Position()
+	if w.revalidate != nil {
+		var err error
+		scope, err = w.revalidate(ctx, scope)
+		if err != nil {
+			return seq, grant, w.NextTransition(), false, false, err
+		}
+	}
+	out, err := s.checkRunnerWaitForChanges(ctx, scope, w.canonicalIDs, seq, grant, states, true, false, min(pageSize, corestore.MaxPageSize), w.key, wp)
+	if err != nil {
+		return seq, grant, w.NextTransition(), false, false, err
+	}
+	if out.result.ResyncRequired || out.hasChanges {
+		w.Deliver(RunnerWaitOutcome{Result: out.result})
+		return out.sequence, out.grantVersion, out.nextTransition, true, false, nil
+	}
+	w.Advance(out.sequence, out.grantVersion, out.states, out.nextTransition)
+	return out.sequence, out.grantVersion, out.nextTransition, false, out.more, nil
+}
+
+func (s *Service) authorizeRunnerWaitTenant(ctx context.Context, r tenantstore.Reader, effective hubscope.NativeScope) error {
+	if effective.Credential.EntryKey != nil && (effective.Credential.EntryKey.Access != "all" || len(effective.Credential.EntryKey.BlockedProjects) > 0) {
+		return accessstore.ErrDenied
+	}
+	if s.deps.RequireRunnerAdministration != nil {
+		return s.deps.RequireRunnerAdministration(ctx, r, effective)
+	}
+	return s.deps.AuthorizeAccessScope(ctx, r, effective, true)
+}
+
+func (s *Service) recheckRunnerWaitTimeout(
+	ctx context.Context,
+	scope hubscope.NativeScope,
+	canonicalIDs []string,
+	seq int64,
+	expectedGrant string,
+	states []workpage.RunnerWaitState,
+	key []byte,
+	wp *workpage.Service,
+) (operatortool.RunnerWaitForChangesResult, error) {
+	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
+	if !ok {
+		return operatortool.RunnerWaitForChangesResult{}, hubapi.NativeWorkItemStorageUnavailable()
+	}
+	now := s.deps.Clock().UTC()
+	authority := s.deps.AccessAuthority(scope, false)
+	subject := viewstore.BoardDeliverySubject{
+		CredentialID:   authority.CredentialID,
+		CredentialHash: authority.Hash,
+		UserID:         authority.UserID,
+		MembershipID:   authority.MembershipID,
+		SessionHash:    authority.SessionHash,
+	}
+
+	var effective hubscope.NativeScope
+	var grantVersion string
+	var headSeq int64
+	var currentStates []workpage.RunnerWaitState
+	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		reader, ok := r.(runnerstore.RunnerChangeReader)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		state, err := reader.RunnerChangeDeliveryState(ctx, []viewstore.BoardDeliverySubject{subject}, now)
+		if err != nil {
+			return err
+		}
+		if len(state.Access) != 1 || !state.Access[0].Live {
+			return accessstore.ErrDenied
+		}
+		effective = effectiveWaitScope(scope, state.Access[0])
+		if err := s.authorizeRunnerWaitTenant(ctx, r, effective); err != nil {
+			return err
+		}
+		grantVersion = runnerAccessVersion(effective)
+		headSeq = state.Head.Sequence
+		if expectedGrant != "" && expectedGrant != grantVersion {
+			records, err := reader.RunnerWaitRecords(ctx, canonicalIDs, now)
+			if err != nil {
+				return err
+			}
+			currentStates, _, _ = observeRunnerWaitRecords(canonicalIDs, records, now)
+		}
+		return nil
+	})
+	if err != nil {
+		return operatortool.RunnerWaitForChangesResult{}, err
+	}
+	if expectedGrant != "" && expectedGrant != grantVersion {
+		encoded, err := workpage.EncodeWaitCursor(wp.NewRunnerWaitCursor(waitPageCaller(effective), canonicalIDs, headSeq, grantVersion, currentStates), key)
+		if err != nil {
+			return operatortool.RunnerWaitForChangesResult{}, err
+		}
+		return operatortool.RunnerWaitForChangesResult{
+			Cursor:         encoded,
+			Sequence:       headSeq,
+			Changes:        []operatortool.RunnerChange{},
+			ResyncRequired: true,
+			ResyncReason:   "permissions_changed",
+		}, nil
+	}
+	encoded, err := workpage.EncodeWaitCursor(wp.NewRunnerWaitCursor(waitPageCaller(effective), canonicalIDs, seq, grantVersion, states), key)
+	if err != nil {
+		return operatortool.RunnerWaitForChangesResult{}, err
+	}
+	return operatortool.RunnerWaitForChangesResult{
+		Cursor:   encoded,
+		Sequence: seq,
+		Changes:  []operatortool.RunnerChange{},
+		TimedOut: true,
+	}, nil
+}
+
+func observeRunnerWaitRecords(canonicalIDs []string, records []runnerstore.WaitRunnerRecord, now time.Time) ([]workpage.RunnerWaitState, []runnerstore.ObservedState, time.Time) {
+	byID := make(map[string]runnerstore.WaitRunnerRecord, len(records))
+	for _, rec := range records {
+		byID[rec.RunnerID] = rec
+	}
+	states := make([]workpage.RunnerWaitState, len(canonicalIDs))
+	observed := make([]runnerstore.ObservedState, len(canonicalIDs))
+	var earliest time.Time
+	for i, id := range canonicalIDs {
+		rec, ok := byID[id]
+		if !ok {
+			obs := runnerstore.ObservedState{ConnectionStatus: "revoked", RoutingState: "disabled"}
+			observed[i] = obs
+			states[i] = toWaitState(obs)
+			continue
+		}
+		obs, next := rec.Observe(now)
+		observed[i] = obs
+		states[i] = toWaitState(obs)
+		if !next.IsZero() && (earliest.IsZero() || next.Before(earliest)) {
+			earliest = next
+		}
+	}
+	return states, observed, earliest
+}
+
+func (s *Service) checkRunnerWaitForChanges(
+	ctx context.Context,
+	scope hubscope.NativeScope,
+	canonicalIDs []string,
+	since int64,
+	expectedGrant string,
+	cursorStates []workpage.RunnerWaitState,
+	hasCursor bool,
+	cursorExpired bool,
+	pageSize int,
+	key []byte,
+	wp *workpage.Service,
+) (runnerWaitCheckOutput, error) {
+	repository, ok := s.deps.TenantRepository.(tenantstore.SnapshotRepository)
+	if !ok {
+		return runnerWaitCheckOutput{}, hubapi.NativeWorkItemStorageUnavailable()
+	}
+	now := s.deps.Clock().UTC()
+	authority := s.deps.AccessAuthority(scope, false)
+	subject := viewstore.BoardDeliverySubject{
+		CredentialID:   authority.CredentialID,
+		CredentialHash: authority.Hash,
+		UserID:         authority.UserID,
+		MembershipID:   authority.MembershipID,
+		SessionHash:    authority.SessionHash,
+	}
+
+	var out runnerWaitCheckOutput
+	changes := []operatortool.RunnerChange{}
+	resyncRequired := false
+	resyncReason := ""
+	var head runnerstore.ChangeSequence
+	var grantVersion string
+	var workingStates []workpage.RunnerWaitState
+
+	indexByID := make(map[string]int, len(canonicalIDs))
+	for i, id := range canonicalIDs {
+		indexByID[id] = i
+	}
+
+	err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		reader, ok := r.(runnerstore.RunnerChangeReader)
+		if !ok {
+			return hubapi.NativeWorkItemStorageUnavailable()
+		}
+		state, err := reader.RunnerChangeDeliveryState(ctx, []viewstore.BoardDeliverySubject{subject}, now)
+		if err != nil {
+			return err
+		}
+		if len(state.Access) != 1 || !state.Access[0].Live {
+			return accessstore.ErrDenied
+		}
+		out.access = state.Access[0]
+		out.scope = effectiveWaitScope(scope, out.access)
+		if err := s.authorizeRunnerWaitTenant(ctx, r, out.scope); err != nil {
+			return err
+		}
+		head = state.Head
+		grantVersion = runnerAccessVersion(out.scope)
+
+		records, err := reader.RunnerWaitRecords(ctx, canonicalIDs, now)
+		if err != nil {
+			return err
+		}
+		if !hasCursor {
+			if len(records) != len(canonicalIDs) {
+				return corestore.ErrNotFound
+			}
+			for _, rec := range records {
+				if rec.RemovedAt != nil {
+					return corestore.ErrNotFound
+				}
+			}
+		}
+
+		currentStates, currentObserved, earliest := observeRunnerWaitRecords(canonicalIDs, records, now)
+		out.nextTransition = earliest
+
+		if !hasCursor {
+			since = head.Sequence
+			workingStates = currentStates
+			return nil
+		}
+		if cursorExpired {
+			resyncRequired, resyncReason, since, workingStates = true, "cursor_expired", head.Sequence, currentStates
+			return nil
+		}
+		if expectedGrant != "" && expectedGrant != grantVersion {
+			resyncRequired, resyncReason, since, workingStates = true, "permissions_changed", head.Sequence, currentStates
+			return nil
+		}
+		if since < head.ReplayFloor || since > head.Sequence {
+			resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
+			return nil
+		}
+
+		workingStates = slices.Clone(cursorStates)
+		if since < head.Sequence {
+			limit := min(pageSize, corestore.MaxPageSize)
+			deltas, err := reader.RunnerChangeDeltas(ctx, since, head.Sequence, canonicalIDs, limit)
+			if err != nil {
+				return err
+			}
+			for _, d := range deltas {
+				idx, ok := indexByID[d.RunnerID]
+				if !ok {
+					continue
+				}
+				diff := diffWaitState(workingStates[idx], d.State)
+				if len(diff) == 0 {
+					diff = slices.Clone(d.ChangedFields)
+				}
+				workingStates[idx] = toWaitState(d.State)
+				changes = append(changes, operatortool.RunnerChange{
+					RunnerID:               d.RunnerID,
+					Sequence:               d.Sequence,
+					ConnectionStatus:       d.State.ConnectionStatus,
+					RoutingState:           d.State.RoutingState,
+					OccupiedSlots:          d.State.OccupiedSlots,
+					ConfiguredSlots:        d.State.ConfiguredSlots,
+					VerifiedRunningRelease: d.State.VerifiedRunningRelease,
+					ChangedFields:          diff,
+				})
+				since = d.Sequence
+			}
+			if len(deltas) < limit {
+				since = head.Sequence
+			}
+		}
+
+		if since == head.Sequence {
+			for i, id := range canonicalIDs {
+				diff := diffWaitState(workingStates[i], currentObserved[i])
+				if len(diff) == 0 {
+					continue
+				}
+				workingStates[i] = currentStates[i]
+				changes = append(changes, operatortool.RunnerChange{
+					RunnerID:               id,
+					Sequence:               head.Sequence,
+					ConnectionStatus:       currentObserved[i].ConnectionStatus,
+					RoutingState:           currentObserved[i].RoutingState,
+					OccupiedSlots:          currentObserved[i].OccupiedSlots,
+					ConfiguredSlots:        currentObserved[i].ConfiguredSlots,
+					VerifiedRunningRelease: currentObserved[i].VerifiedRunningRelease,
+					ChangedFields:          diff,
+				})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return runnerWaitCheckOutput{}, err
+	}
+
+	caller := waitPageCaller(out.scope)
+	encoded, err := workpage.EncodeWaitCursor(wp.NewRunnerWaitCursor(caller, canonicalIDs, since, grantVersion, workingStates), key)
+	if err != nil {
+		return runnerWaitCheckOutput{}, err
+	}
+
+	out.sequence = since
+	out.grantVersion = grantVersion
+	out.states = workingStates
+	out.hasChanges = len(changes) > 0
+	out.more = !resyncRequired && !out.hasChanges && since < head.Sequence
+	out.result = operatortool.RunnerWaitForChangesResult{
+		Cursor:         encoded,
+		Sequence:       since,
+		Changes:        changes,
+		ResyncRequired: resyncRequired,
+		ResyncReason:   resyncReason,
+		HasMore:        !resyncRequired && since < head.Sequence,
+	}
+	return out, nil
+}

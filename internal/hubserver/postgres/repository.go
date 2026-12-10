@@ -209,6 +209,11 @@ func (r *Repository) begin(ctx context.Context, organization tracker.Organizatio
 		if err := owner.flushBoardDeltas(ctx); err != nil {
 			return err
 		}
+		runnerWrote, err := owner.flushRunnerDeltas(ctx)
+		if err != nil {
+			return err
+		}
+		hasDelivery = hasDelivery || runnerWrote
 	}
 	finishCommit := transactionSpan(ctx, "pg_commit")
 	started := time.Now()
@@ -252,6 +257,7 @@ type projectAccessKey struct {
 
 type session struct {
 	boardDeltas             []boardAppend
+	runnerChanges           map[string][]string
 	flushesBoardDeltas      bool
 	archiveAccountingLocked bool
 	archiveBillingPresent   bool

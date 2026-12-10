@@ -180,7 +180,24 @@ func (s *session) ReplaceRunnerUpdateObservation(ctx context.Context, runnerID s
 	if err != nil {
 		return err
 	}
-	return runnerfleet.ReplaceRunnerUpdateObservation(ctx, s.transactionHandle(), identity, runnerID, observation)
+	var prevVersion string
+	var prevVerified bool
+	if s.flushesBoardDeltas && !s.readOnly {
+		_ = s.db.QueryRow(ctx, `SELECT running_version,running_verified_release FROM runner_update_observations WHERE organization_id=$1 AND runner_id=$2`, s.organization, runnerID).Scan(&prevVersion, &prevVerified)
+	}
+	if err := runnerfleet.ReplaceRunnerUpdateObservation(ctx, s.transactionHandle(), identity, runnerID, observation); err != nil {
+		return err
+	}
+	nextVersion := ""
+	nextVerified := false
+	if observation != nil && observation.Running.VerifiedRelease {
+		nextVersion = observation.Running.Version
+		nextVerified = true
+	}
+	if prevVerified != nextVerified || (nextVerified && prevVersion != nextVersion) {
+		s.markRunnerChanged(runnerID, "verified_running_release")
+	}
+	return nil
 }
 
 func (s *session) SetRunnerUrgentUpdate(ctx context.Context, expectedRevision int64, requestID string, now time.Time) error {
@@ -463,19 +480,69 @@ func (s *session) UpdateRunnerCapacityConfig(ctx context.Context, runnerID strin
 }
 
 func (s *session) AssignRunnerLease(ctx context.Context, row runnerstore.LeaseAssignment) error {
-	return runnerfleet.AssignRunnerLease(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), row)
+	if err := runnerfleet.AssignRunnerLease(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), row); err != nil {
+		return err
+	}
+	s.markRunnerChanged(row.RunnerID, "occupied_slots")
+	return nil
 }
 
 func (s *session) UpdateRunnerIdentity(ctx context.Context, row runnerstore.Identity) error {
-	return runnerfleet.UpdateRunnerIdentity(ctx, s.transactionHandle(), row)
+	var prevHeartbeat time.Time
+	var prevState string
+	var prevCapacity int64
+	hasPrev := false
+	if s.flushesBoardDeltas && !s.readOnly {
+		if err := s.db.QueryRow(ctx, `SELECT last_heartbeat_at,state,capacity_limit FROM runner_identities WHERE organization_id=$1 AND runner_id=$2`, s.organization, row.RunnerID).Scan(&prevHeartbeat, &prevState, &prevCapacity); err == nil {
+			hasPrev = true
+		}
+	}
+	if err := runnerfleet.UpdateRunnerIdentity(ctx, s.transactionHandle(), row); err != nil {
+		return err
+	}
+	if hasPrev {
+		wasOnline := !prevHeartbeat.IsZero() && !row.LastHeartbeatAt.Before(prevHeartbeat) && row.LastHeartbeatAt.Before(prevHeartbeat.Add(runnerauth.HeartbeatTimeout))
+		if !wasOnline {
+			s.markRunnerChanged(row.RunnerID, "connection_status")
+		}
+		if prevState != row.State {
+			s.markRunnerChanged(row.RunnerID, "routing_state")
+		}
+		if prevCapacity != row.CapacityLimit {
+			s.markRunnerChanged(row.RunnerID, "configured_slots")
+		}
+	}
+	return nil
 }
 
 func (s *session) UpdateRunnerRouting(ctx context.Context, expectedRevision int64, row runnerstore.Identity) error {
-	return runnerfleet.UpdateRunnerRouting(ctx, s.transactionHandle(), expectedRevision, row)
+	var prevState, prevTimezone string
+	var prevCapacity int64
+	var prevWindows int
+	hasPrev := false
+	if s.flushesBoardDeltas && !s.readOnly {
+		if err := s.db.QueryRow(ctx, `SELECT state,capacity_limit,availability_timezone,(SELECT count(*) FROM runner_availability_windows w WHERE w.organization_id=runner_identities.organization_id AND w.runner_id=runner_identities.runner_id) FROM runner_identities WHERE organization_id=$1 AND runner_id=$2`, s.organization, row.RunnerID).Scan(&prevState, &prevCapacity, &prevTimezone, &prevWindows); err == nil {
+			hasPrev = true
+		}
+	}
+	if err := runnerfleet.UpdateRunnerRouting(ctx, s.transactionHandle(), expectedRevision, row); err != nil {
+		return err
+	}
+	if !hasPrev || prevState != row.State || prevTimezone != row.Availability.Timezone || prevWindows > 0 || len(row.Availability.Windows) > 0 {
+		s.markRunnerChanged(row.RunnerID, "routing_state")
+	}
+	if !hasPrev || prevCapacity != row.CapacityLimit || prevWindows > 0 || len(row.Availability.Windows) > 0 {
+		s.markRunnerChanged(row.RunnerID, "configured_slots")
+	}
+	return nil
 }
 
 func (s *session) RemoveRunnerIdentity(ctx context.Context, id string, at time.Time) error {
-	return runnerfleet.RemoveRunnerIdentity(ctx, s.transactionHandle(), id, at)
+	if err := runnerfleet.RemoveRunnerIdentity(ctx, s.transactionHandle(), id, at); err != nil {
+		return err
+	}
+	s.markRunnerChanged(id, "connection_status")
+	return nil
 }
 
 func (s *session) RecordRunnerIdentityEvent(ctx context.Context, row runnerstore.Event) error {

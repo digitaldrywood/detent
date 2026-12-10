@@ -100,13 +100,19 @@ func (r *Repository) runnerEventCommand(ctx context.Context, org tracker.Organiz
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	runnerWrote := false
 	if !readOnly {
 		if err := f.Flush(ctx); err != nil {
 			return err
 		}
+		var flushErr error
+		runnerWrote, flushErr = s.flushRunnerDeltas(ctx)
+		if flushErr != nil {
+			return flushErr
+		}
 	}
 	err = tx.Commit(ctx)
-	if err == nil && f.BoardDelivery() {
+	if err == nil && (f.BoardDelivery() || runnerWrote) {
 		r.notifyBoardCommit()
 	}
 	return mapError(ctx, err)

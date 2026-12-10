@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/internal/hubdeps"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -56,8 +57,10 @@ type dashboardSubscription struct {
 	abort        func()
 	closed       atomic.Bool
 	closeOnce    sync.Once
-	element      *list.Element
-	waiter       *boardops.Waiter
+	element        *list.Element
+	waiter         *boardops.Waiter
+	runnerWaiter   *boardops.RunnerWaiter
+	nextTransition time.Time
 }
 
 func (s *dashboardSubscription) close() {
@@ -111,28 +114,40 @@ type dashboardProjectState struct {
 	err    error
 }
 
+type dashboardRunnerOrgState struct {
+	head   runnerstore.ChangeSequence
+	access map[*dashboardSubscription]viewstore.BoardDeliveryAccess
+	err    error
+}
+
 type dashboardDelivery struct {
-	service   *Service
-	config    hubdeps.DashboardDelivery
-	mu        sync.Mutex
-	subs      list.List
-	tenants   map[tracker.OrganizationID]int
-	projects  map[dashboardProjectKey]map[*dashboardSubscription]struct{}
-	closed    bool
-	wake      chan struct{}
-	cancel    context.CancelFunc
-	done      chan struct{}
-	epoch     uint64
-	remaining int
-	states    map[dashboardProjectKey]dashboardProjectState
+	service      *Service
+	config       hubdeps.DashboardDelivery
+	mu           sync.Mutex
+	subs         list.List
+	tenants      map[tracker.OrganizationID]int
+	projects     map[dashboardProjectKey]map[*dashboardSubscription]struct{}
+	runnerOrgs   map[tracker.OrganizationID]map[*dashboardSubscription]struct{}
+	closed       bool
+	wake         chan struct{}
+	cancel       context.CancelFunc
+	done         chan struct{}
+	epoch        uint64
+	remaining    int
+	states       map[dashboardProjectKey]dashboardProjectState
+	runnerStates map[tracker.OrganizationID]dashboardRunnerOrgState
 }
 
 func newDashboardDelivery(s *Service) *dashboardDelivery {
 	return &dashboardDelivery{
 		service: s, config: boardops.DeliveryConfig(s.config.Deps().DashboardDelivery),
-		tenants:  make(map[tracker.OrganizationID]int),
-		projects: make(map[dashboardProjectKey]map[*dashboardSubscription]struct{}),
-		states:   make(map[dashboardProjectKey]dashboardProjectState), wake: make(chan struct{}, 1), done: make(chan struct{}),
+		tenants:      make(map[tracker.OrganizationID]int),
+		projects:     make(map[dashboardProjectKey]map[*dashboardSubscription]struct{}),
+		runnerOrgs:   make(map[tracker.OrganizationID]map[*dashboardSubscription]struct{}),
+		states:       make(map[dashboardProjectKey]dashboardProjectState),
+		runnerStates: make(map[tracker.OrganizationID]dashboardRunnerOrgState),
+		wake:         make(chan struct{}, 1),
+		done:         make(chan struct{}),
 	}
 }
 
@@ -163,15 +178,23 @@ func (d *dashboardDelivery) add(sub *dashboardSubscription) bool {
 	}
 	sub.frames = make(chan dashboardFrame, d.config.QueueSize)
 	sub.done = make(chan struct{})
-	if sub.waiter == nil {
+	if sub.waiter == nil && sub.runnerWaiter == nil {
 		sub.more = true
 	}
 	sub.element = d.subs.PushBack(sub)
-	key := sub.projectKey()
-	if d.projects[key] == nil {
-		d.projects[key] = make(map[*dashboardSubscription]struct{})
+	if sub.runnerWaiter != nil {
+		org := sub.scope.Organization
+		if d.runnerOrgs[org] == nil {
+			d.runnerOrgs[org] = make(map[*dashboardSubscription]struct{})
+		}
+		d.runnerOrgs[org][sub] = struct{}{}
+	} else {
+		key := sub.projectKey()
+		if d.projects[key] == nil {
+			d.projects[key] = make(map[*dashboardSubscription]struct{})
+		}
+		d.projects[key][sub] = struct{}{}
 	}
-	d.projects[key][sub] = struct{}{}
 	d.tenants[sub.scope.Organization]++
 	select {
 	case d.wake <- struct{}{}:
@@ -187,10 +210,18 @@ func (d *dashboardDelivery) remove(sub *dashboardSubscription) {
 	if sub.element != nil {
 		d.subs.Remove(sub.element)
 		sub.element = nil
-		key := sub.projectKey()
-		delete(d.projects[key], sub)
-		if len(d.projects[key]) == 0 {
-			delete(d.projects, key)
+		if sub.runnerWaiter != nil {
+			org := sub.scope.Organization
+			delete(d.runnerOrgs[org], sub)
+			if len(d.runnerOrgs[org]) == 0 {
+				delete(d.runnerOrgs, org)
+			}
+		} else {
+			key := sub.projectKey()
+			delete(d.projects[key], sub)
+			if len(d.projects[key]) == 0 {
+				delete(d.projects, key)
+			}
 		}
 		d.tenants[sub.scope.Organization]--
 		if d.tenants[sub.scope.Organization] == 0 {
@@ -202,9 +233,61 @@ func (d *dashboardDelivery) remove(sub *dashboardSubscription) {
 func (d *dashboardDelivery) changed() {
 	d.epoch++
 	d.states = make(map[dashboardProjectKey]dashboardProjectState)
+	d.runnerStates = make(map[tracker.OrganizationID]dashboardRunnerOrgState)
 	d.mu.Lock()
 	d.remaining = d.subs.Len()
 	d.mu.Unlock()
+}
+
+func (d *dashboardDelivery) runnerOrgState(ctx context.Context, org tracker.OrganizationID, now time.Time) dashboardRunnerOrgState {
+	if state, ok := d.runnerStates[org]; ok {
+		return state
+	}
+	d.mu.Lock()
+	members := d.runnerOrgs[org]
+	subs := make([]*dashboardSubscription, 0, len(members))
+	subjects := make([]viewstore.BoardDeliverySubject, 0, len(members))
+	for sub := range members {
+		authority := d.service.accessAuthority(sub.scope, false)
+		subs = append(subs, sub)
+		subjects = append(subjects, viewstore.BoardDeliverySubject{
+			CredentialID: authority.CredentialID, CredentialHash: authority.Hash, UserID: authority.UserID,
+			MembershipID: authority.MembershipID, SessionHash: authority.SessionHash,
+		})
+	}
+	d.mu.Unlock()
+	if len(subjects) == 0 {
+		return dashboardRunnerOrgState{}
+	}
+	state := dashboardRunnerOrgState{}
+	repository := d.service.config.TenantRepository
+	if repository == nil {
+		state.err = hubapi.NativeWorkItemStorageUnavailable()
+	} else {
+		state.err = repository.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			reader, ok := r.(runnerstore.RunnerChangeReader)
+			if !ok {
+				return hubapi.NativeWorkItemStorageUnavailable()
+			}
+			current, err := reader.RunnerChangeDeliveryState(ctx, subjects, now)
+			if err != nil {
+				return err
+			}
+			if len(current.Access) != len(subs) {
+				return viewstore.ErrInvalidView
+			}
+			state.head = current.Head
+			state.access = make(map[*dashboardSubscription]viewstore.BoardDeliveryAccess, len(subs))
+			for i, sub := range subs {
+				state.access[sub] = current.Access[i]
+			}
+			return nil
+		})
+	}
+	if ctx.Err() == nil {
+		d.runnerStates[org] = state
+	}
+	return state
 }
 
 func (d *dashboardDelivery) projectState(ctx context.Context, key dashboardProjectKey, now time.Time) dashboardProjectState {
@@ -364,6 +447,12 @@ func (d *dashboardDelivery) deliver(ctx context.Context) {
 			continue
 		}
 		now := d.service.config.Clock()
+		if sub.runnerWaiter != nil {
+			if d.deliverRunnerSub(ctx, sub, now) {
+				return
+			}
+			continue
+		}
 		state := d.projectState(ctx, sub.projectKey(), now)
 		access, observed := state.access[sub]
 		if !observed && state.err == nil && sub.waiter != nil {
@@ -417,6 +506,48 @@ func (d *dashboardDelivery) deliver(ctx context.Context) {
 			d.mu.Unlock()
 		}
 	}
+}
+
+func (d *dashboardDelivery) deliverRunnerSub(ctx context.Context, sub *dashboardSubscription, now time.Time) bool {
+	state := d.runnerOrgState(ctx, sub.scope.Organization, now)
+	access, observed := state.access[sub]
+	if !observed && state.err == nil {
+		delete(d.runnerStates, sub.scope.Organization)
+		state = d.runnerOrgState(ctx, sub.scope.Organization, now)
+		access, observed = state.access[sub]
+	}
+	if state.err == nil && observed && !sub.more &&
+		sub.sequence == state.head.Sequence && sub.sequence >= state.head.ReplayFloor &&
+		access.Live && access == sub.access && (access.ExpiresAt.IsZero() || now.Before(access.ExpiresAt)) &&
+		(sub.nextTransition.IsZero() || now.Before(sub.nextTransition)) {
+		sub.epoch = d.epoch
+		return false
+	}
+	more, err := false, state.err
+	if err == nil {
+		more, err = d.service.deliverRunnerWaiter(ctx, d, sub)
+		if err == nil && observed {
+			sub.access = access
+		}
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			d.mu.Lock()
+			d.remaining = max(d.remaining, d.subs.Len())
+			d.mu.Unlock()
+			return true
+		}
+		sub.terminal = true
+		sub.runnerWaiter.Deliver(boardops.RunnerWaitOutcome{Err: err})
+		more = false
+	}
+	sub.epoch, sub.more = d.epoch, more
+	if more {
+		d.mu.Lock()
+		d.remaining = max(d.remaining, d.subs.Len())
+		d.mu.Unlock()
+	}
+	return false
 }
 
 func (s *Service) serveDashboardEvents(c echo.Context, scope hubscope.NativeScope, sequence int64, initial, board bool, workspace, item string) error {

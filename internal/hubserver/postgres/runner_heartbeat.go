@@ -110,6 +110,11 @@ func (r *Repository) writeRunnerCommand(ctx context.Context, organization tracke
 	if err := h.flushBoardDeltas(ctx); err != nil {
 		return err
 	}
+	runnerWrote, err := h.flushRunnerDeltas(ctx)
+	if err != nil {
+		return err
+	}
+	hasDelivery = hasDelivery || runnerWrote
 	err = tx.Commit(ctx)
 	if err == nil && hasDelivery {
 		r.notifyBoardCommit()
@@ -211,10 +216,25 @@ func (h *runnerHeartbeatSession) LockRunnerUpdate(_ context.Context, id string) 
 }
 
 func (h *runnerHeartbeatSession) UpdateRunnerIdentity(ctx context.Context, row runnerstore.Identity) error {
-	if err := h.session.UpdateRunnerIdentity(ctx, row); err != nil {
-		return err
-	}
+	var changedFields []string
 	if row.RunnerID == h.identity.RunnerID {
+		prev := h.identity
+		wasOnline := !prev.LastHeartbeatAt.IsZero() && !row.LastHeartbeatAt.Before(prev.LastHeartbeatAt) && row.LastHeartbeatAt.Before(prev.LastHeartbeatAt.Add(runnerauth.HeartbeatTimeout))
+		if !wasOnline {
+			changedFields = append(changedFields, "connection_status")
+		}
+		if prev.State != row.State {
+			changedFields = append(changedFields, "routing_state")
+		}
+		if prev.CapacityLimit != row.CapacityLimit {
+			changedFields = append(changedFields, "configured_slots")
+		}
+		if err := runnerfleet.UpdateRunnerIdentity(ctx, h.transactionHandle(), row); err != nil {
+			return err
+		}
+		if len(changedFields) > 0 {
+			h.markRunnerChanged(row.RunnerID, changedFields...)
+		}
 		h.identity.DisplayName = row.DisplayName
 		h.identity.CapacityLimit = row.CapacityLimit
 		h.identity.ReportedCapacity = row.ReportedCapacity
@@ -222,8 +242,9 @@ func (h *runnerHeartbeatSession) UpdateRunnerIdentity(ctx context.Context, row r
 		h.identity.Architecture = row.Architecture
 		h.identity.LastHeartbeatAt = pgtransport.Timestamp(row.LastHeartbeatAt)
 		h.identity.ExpiresAt = pgtransport.Timestamp(row.ExpiresAt)
+		return nil
 	}
-	return nil
+	return h.session.UpdateRunnerIdentity(ctx, row)
 }
 
 func (h *runnerHeartbeatSession) SetRunnerUpdateDesired(ctx context.Context, id string, revision int64, requestID string) error {

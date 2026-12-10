@@ -786,9 +786,16 @@ Existing tools retain their limits and response shapes.
 
 `work_board` reads the organization's whole native board in one call, for auditing whether work is moving. Arguments are optional: `project_ids` (default every readable project), `lanes` (`open`, `active` or `all`), `lane` and `exclude_lane` lists, `archived`, `completed_window` and `cursor`. The result matches `GET /api/v2/organizations/{organization}/work-board?format=compact`; see the Hub API work board section for the fields. Use `lanes: "active"` to see only dispatchable work, or `exclude_lane: ["Backlog"]` to drop a large lane while keeping its count. When a continuation has a `next_cursor`, call again with `lane: [that state]` and the cursor. Read permission is enough; worker credentials cannot call it.
 
-## Waiting for work item changes
+## Waiting for work item and runner changes
 
-`wait_for_changes` performs a bounded read-only wait (default `timeout_seconds: 25`, maximum `30`; `0` returns immediately) on up to 32 canonical `work_item_ids` in one authorized project, reusing the hosted board change feed and permission checks without holding a database connection while idle.
+`wait_for_changes` performs a bounded read-only wait (default `timeout_seconds: 25`, maximum `30`; `0` returns immediately) on either:
+
+- up to 32 canonical `work_item_ids` in one authorized project (`project_id` + `work_item_ids`), or
+- up to 32 authorized runners in the organization (`runner_ids`, without `project_id`), requiring runner fleet administration permissions.
+
+Both modes reuse the Hub's bounded change delivery loop without holding a database connection while idle.
+
+### Work items
 
 To avoid a race between an initial snapshot read and the first wait, call `wait_for_changes` with `timeout_seconds: 0` first to obtain a cursor at the current head, read initial snapshots with `work_list` or `work_item`, and then wait using the returned `cursor`. When bootstrapping from a single `work_item` read, you may also pass its snapshot-consistent `change_sequence` as `after_sequence`. Pass the returned `cursor` on subsequent calls and across reconnects (`cursor` and `after_sequence` are mutually exclusive). If `has_more` is `true` (even when `changes` is empty on a `timeout_seconds: 0` scan), follow the returned `cursor` to finish catching up.
 
@@ -818,6 +825,53 @@ Result example when a selected item changes:
       "kind": "upsert",
       "state": "In Progress",
       "entity_revision": 3
+    }
+  ]
+}
+```
+
+### Runners and following a single rollout
+
+Pass `runner_ids` (1 to 32 unique runner IDs, no `project_id` and no `after_sequence`) to watch meaningful runner transitions without repeatedly fetching the full fleet inventory. A change is emitted only when `connection_status`, `routing_state`, `occupied_slots`, `configured_slots`, or `verified_running_release` changes; routine heartbeats and lease renewals with unchanged visible values leave the waiter idle.
+
+To follow a single runner rollout without races or full-fleet polling:
+
+1. Bootstrap a cursor before reading snapshots or requesting the upgrade:
+
+```json
+{
+  "runner_ids": ["runner_example_1"],
+  "timeout_seconds": 0
+}
+```
+
+2. Read the runner's current routing/update snapshot (`get_runner_routing` or `get_runner_update`) and initiate the drain or release update.
+3. Wait with the returned `cursor` (`timeout_seconds: 25`) in a loop until you observe the drain (`occupied_slots: 0`) and then the verified running release adoption (`verified_running_release: "0.210.0"`). Drain completion and verified running-version adoption are independently observable even if both happen between reconnects:
+
+```json
+{
+  "cursor": "<signed-resumable-cursor>",
+  "sequence": 48,
+  "changes": [
+    {
+      "runner_id": "runner_example_1",
+      "sequence": 47,
+      "connection_status": "online",
+      "routing_state": "draining",
+      "occupied_slots": 0,
+      "configured_slots": 4,
+      "verified_running_release": "0.209.0",
+      "changed_fields": ["occupied_slots"]
+    },
+    {
+      "runner_id": "runner_example_1",
+      "sequence": 48,
+      "connection_status": "online",
+      "routing_state": "draining",
+      "occupied_slots": 0,
+      "configured_slots": 4,
+      "verified_running_release": "0.210.0",
+      "changed_fields": ["verified_running_release"]
     }
   ]
 }

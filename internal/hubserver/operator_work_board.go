@@ -58,10 +58,34 @@ func (s *Service) executeWaitForChanges(ctx context.Context, call operatortool.C
 			scope.Credential = credential
 			return scope, nil
 		}
+		hooks.RevalidateRunner = func(ctx context.Context, scope hubscope.NativeScope) (hubscope.NativeScope, error) {
+			credential, err := s.currentEntryOriginCredential(ctx, origin)
+			if err != nil {
+				return hubscope.NativeScope{}, err
+			}
+			if !hubscope.HostedKeyAllows(credential.HostedKeyScope, apikey.ScopeAdmin) {
+				return hubscope.NativeScope{}, &apikey.Refusal{Code: "key_permission_denied", Message: "The key permission does not allow this call"}
+			}
+			if credential.EntryKey != nil && (credential.EntryKey.Access != "all" || len(credential.EntryKey.BlockedProjects) > 0) {
+				return hubscope.NativeScope{}, &apikey.Refusal{Code: "key_project_denied", Message: "The runner fleet is outside this key's access context"}
+			}
+			if credential.HostedRole != "owner" && credential.HostedRole != "admin" && credential.HostedRole != "member" {
+				return hubscope.NativeScope{}, &apikey.Refusal{Code: "role_denied", Message: "The current organization role does not allow this call"}
+			}
+			scope.Credential = credential
+			return scope, nil
+		}
 	}
 	if d := s.dashboard; d != nil {
 		hooks.Register = func(reg boardops.WaitRegistration) (<-chan struct{}, func(), bool) {
 			sub := &dashboardSubscription{scope: reg.Scope, sequence: reg.Sequence, grantVersion: reg.GrantVersion, access: reg.Access, waiter: reg.Waiter}
+			if !d.add(sub) {
+				return nil, nil, false
+			}
+			return sub.done, func() { d.remove(sub) }, true
+		}
+		hooks.RegisterRunner = func(reg boardops.RunnerWaitRegistration) (<-chan struct{}, func(), bool) {
+			sub := &dashboardSubscription{scope: reg.Scope, sequence: reg.Sequence, grantVersion: reg.GrantVersion, access: reg.Access, runnerWaiter: reg.Waiter, nextTransition: reg.NextTransition}
 			if !d.add(sub) {
 				return nil, nil, false
 			}
@@ -81,5 +105,14 @@ func (s *Service) deliverBoardWaiter(ctx context.Context, d *dashboardDelivery, 
 		return false, err
 	}
 	sub.sequence, sub.grantVersion, sub.terminal = seq, grant, terminal
+	return more, nil
+}
+
+func (s *Service) deliverRunnerWaiter(ctx context.Context, d *dashboardDelivery, sub *dashboardSubscription) (bool, error) {
+	seq, grant, nextTransition, terminal, more, err := s.boardOps().DeliverRunnerWaiter(ctx, sub.scope, sub.runnerWaiter, d.config.PageSize, s.workPageService())
+	if err != nil {
+		return false, err
+	}
+	sub.sequence, sub.grantVersion, sub.nextTransition, sub.terminal = seq, grant, nextTransition, terminal
 	return more, nil
 }

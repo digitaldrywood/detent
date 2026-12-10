@@ -473,7 +473,16 @@ func (s *session) ScopeAccessCredentialToNative(ctx context.Context, id string, 
 }
 
 func (s *session) RevokeAccessCredential(ctx context.Context, id string, at time.Time) error {
-	return accessrecords.RevokeAccessCredential(ctx, s.transactionHandle(), id, at)
+	if err := accessrecords.RevokeAccessCredential(ctx, s.transactionHandle(), id, at); err != nil {
+		return err
+	}
+	if s.flushesBoardDeltas && !s.readOnly {
+		var runnerID string
+		if err := s.db.QueryRow(ctx, `SELECT runner_id FROM runner_identities WHERE organization_id=$1 AND token_id=$2`, s.organization, id).Scan(&runnerID); err == nil && runnerID != "" {
+			s.markRunnerChanged(runnerID, "connection_status")
+		}
+	}
+	return nil
 }
 
 func (s *session) RevokeAccessSession(ctx context.Context, hash string, at time.Time) error {

@@ -450,6 +450,9 @@ func (s *session) Claim(ctx context.Context, request leasestore.Claim) (leasesto
 	if err != nil {
 		return leasestore.Lease{}, mapError(ctx, err)
 	}
+	if request.RunnerID != "" {
+		s.markRunnerChanged(request.RunnerID, "occupied_slots")
+	}
 	return leasestore.Lease{
 		OrganizationID: row.OrganizationID, LeaseID: row.LeaseID, FencingToken: row.FencingToken,
 		IssueID: row.IssueID, MachineID: row.MachineID, SessionID: row.SessionID,
@@ -574,6 +577,9 @@ func (s *session) mutateLease(ctx context.Context, fence leasestore.Fence, opera
 	if !row.Applied {
 		return leasestore.Lease{}, tracker.ErrStaleFencingToken
 	}
+	if operation == "release" || operation == "expire" {
+		s.markLeaseRunnerChanged(ctx, row.LeaseID, row.RunnerID)
+	}
 	return leasestore.Lease{
 		OrganizationID: row.OrganizationID, LeaseID: row.LeaseID, FencingToken: row.FencingToken,
 		IssueID: row.IssueID, MachineID: row.MachineID, SessionID: row.SessionID,
@@ -593,6 +599,9 @@ func (s *session) expire(ctx context.Context, row pgquery.Lease, now time.Time, 
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return leasestore.Lease{}, corestore.ErrSerializationFailure
+	}
+	if err == nil {
+		s.markLeaseRunnerChanged(ctx, row.LeaseID, row.RunnerID)
 	}
 	return leasestore.Lease(row), mapError(ctx, err)
 }

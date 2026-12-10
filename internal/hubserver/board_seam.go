@@ -35,6 +35,7 @@ func (s *Service) boardOps() *boardops.Service {
 		AccessCache:                        &s.boardAccess,
 		AppOrganizationID:                  s.appOrganizationID,
 		AuthorizeAccessScope:               s.AuthorizeAccessScope,
+		RequireRunnerAdministration:        s.requireRunnerAdministrationTenant,
 		AccessAuthority:                    s.accessAuthority,
 		ProjectAccessFilter:                projectAccessFilter,
 		GrantedAccessProjects:              s.grantedAccessProjects,
