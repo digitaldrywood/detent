@@ -759,12 +759,25 @@ func (o *Orchestrator) releaseBackendCapacityProbe(ctx context.Context, state *S
 }
 
 func matchingBackendOutage(outages map[string]BackendOutage, scope backendcapacity.Scope) (string, BackendOutage, bool) {
+	var (
+		bestKey      string
+		bestOutage   BackendOutage
+		bestProvider string
+		matched      bool
+	)
 	for key, outage := range outages {
-		if outage.Scope.Matches(scope) {
-			return key, outage, true
+		if !outage.Scope.Matches(scope) {
+			continue
+		}
+		provider := strings.ToLower(strings.TrimSpace(outage.Scope.Provider))
+		if !matched || provider > bestProvider || (provider == bestProvider && key < bestKey) {
+			bestKey = key
+			bestOutage = outage
+			bestProvider = provider
+			matched = true
 		}
 	}
-	return "", BackendOutage{}, false
+	return bestKey, bestOutage, matched
 }
 
 func (o *Orchestrator) markBackendCapacityProbe(ctx context.Context, state *State, key string, issueID string, startedAt time.Time) bool {

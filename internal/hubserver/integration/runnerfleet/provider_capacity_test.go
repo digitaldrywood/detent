@@ -1173,4 +1173,92 @@ func TestProviderPhaseSwapClaimsDueOutageProbe(t *testing.T) {
 	if len(afterReleaseList.Items) != 1 || !afterReleaseList.Items[0].ProbeEligible || afterReleaseList.Items[0].ProbeLeaseID != "" || afterReleaseList.Items[0].ProbeIssueID != "" {
 		t.Fatalf("outage after phase release = %+v, want unowned and eligible", afterReleaseList.Items)
 	}
+
+	// Backend-wide probe claimed, then a provider-specific outage appears before switching away:
+	// switching away must still retire the backend-wide probe by ownership and scope so later
+	// heartbeats on the new provider cannot extend it.
+	clearResp := hub.Request(t, http.MethodPost, project.Base+"/provider-outages", first.runner.Redemption.Credential, tracker.ProviderOutageMutation{
+		Action: "clear",
+	})
+	hubfixture.RequireStatus(t, clearResp, http.StatusOK)
+
+	wideScope := providercapacity.OutageScope{BackendID: "codex", BackendKind: "codex"}
+	wideObservedAt := now
+	wideNextProbeAt := now
+	wideReportResp := hub.Request(t, http.MethodPost, project.Base+"/provider-outages", first.runner.Redemption.Credential, tracker.ProviderOutageMutation{
+		Action:      "report",
+		Scope:       wideScope,
+		Kind:        "http_503",
+		Reason:      "backend-wide outage",
+		Trigger:     "worker_failure",
+		ObservedAt:  &wideObservedAt,
+		NextProbeAt: &wideNextProbeAt,
+	})
+	hubfixture.RequireStatus(t, wideReportResp, http.StatusOK)
+
+	claimWideSwap := swap(first)
+	hubfixture.RequireStatus(t, claimWideSwap, http.StatusOK)
+	var wideClaimedLease tracker.NativeLease
+	hubfixture.Decode(t, claimWideSwap, &wideClaimedLease)
+	wideExpiry := wideClaimedLease.ExpiresAt
+
+	specificObservedAt := now
+	specificNextProbeAt := now.Add(5 * time.Minute)
+	specificReportResp := hub.Request(t, http.MethodPost, project.Base+"/provider-outages", first.runner.Redemption.Credential, tracker.ProviderOutageMutation{
+		Action:      "report",
+		Scope:       outageScope,
+		Kind:        "http_503",
+		Reason:      "provider-specific outage appeared after wide claim",
+		Trigger:     "worker_failure",
+		ObservedAt:  &specificObservedAt,
+		NextProbeAt: &specificNextProbeAt,
+	})
+	hubfixture.RequireStatus(t, specificReportResp, http.StatusOK)
+
+	switchAwayAfterSpecific := hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(first.lease.ID)+"/renew", first.runner.Redemption.Credential,
+		tracker.NativeLeaseMutation{
+			FencingToken: first.lease.FencingToken,
+			TTLSeconds:   90,
+			ProviderPhase: &tracker.NativeProviderPhaseMutation{
+				Expected:    code,
+				Requirement: plan,
+				Sequence:    first.sequence,
+			},
+		})
+	hubfixture.RequireStatus(t, switchAwayAfterSpecific, http.StatusOK)
+
+	now = wideExpiry.Add(-10 * time.Second)
+	heartbeatAfterSwitch := hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(first.lease.ID)+"/renew", first.runner.Redemption.Credential,
+		tracker.NativeLeaseMutation{
+			FencingToken: first.lease.FencingToken,
+			TTLSeconds:   90,
+		})
+	hubfixture.RequireStatus(t, heartbeatAfterSwitch, http.StatusOK)
+
+	afterWideSwitchResp := hub.Request(t, http.MethodGet, project.Base+"/provider-outages", replacement.Redemption.Credential, nil)
+	hubfixture.RequireStatus(t, afterWideSwitchResp, http.StatusOK)
+	var afterWideSwitchList tracker.ProviderOutageList
+	hubfixture.Decode(t, afterWideSwitchResp, &afterWideSwitchList)
+	if len(afterWideSwitchList.Items) != 2 {
+		t.Fatalf("outage count after wide switch-away = %d, want 2: %+v", len(afterWideSwitchList.Items), afterWideSwitchList.Items)
+	}
+	var gotWide, gotSpecific *providercapacity.Outage
+	for i := range afterWideSwitchList.Items {
+		item := &afterWideSwitchList.Items[i]
+		switch item.Scope.Normalize() {
+		case wideScope.Normalize():
+			gotWide = item
+		case outageScope.Normalize():
+			gotSpecific = item
+		}
+	}
+	if gotWide == nil || gotSpecific == nil {
+		t.Fatalf("missing expected outage scopes after wide switch-away: %+v", afterWideSwitchList.Items)
+	}
+	if !gotWide.ProbeEligible || gotWide.ProbeLeaseID != "" || gotWide.ProbeIssueID != "" || !gotWide.ProbeExpiresAt.IsZero() {
+		t.Fatalf("retired backend-wide probe = %+v, want unowned, eligible, and not extended by later heartbeat", gotWide)
+	}
+	if gotSpecific.ProbeEligible || gotSpecific.ProbeLeaseID != "" {
+		t.Fatalf("provider-specific outage = %+v, want unowned and still waiting", gotSpecific)
+	}
 }

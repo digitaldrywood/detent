@@ -504,24 +504,45 @@ func RetireTenantProviderOutageProbe(
 	fencingToken int64,
 	now time.Time,
 ) error {
-	outage, matched, err := w.MatchingProviderOutageForReport(ctx, oldReport)
-	if err != nil || !matched {
+	if strings.TrimSpace(leaseID) == "" || fencingToken <= 0 {
+		return nil
+	}
+	outages, err := w.ListProviderOutages(ctx)
+	if err != nil {
 		return err
 	}
-	if keepReport != nil && outage.Scope.MatchesReport(*keepReport) {
-		return nil
+	var (
+		keepScope   providercapacity.OutageScope
+		keepMatched bool
+	)
+	if keepReport != nil {
+		keepOutage, matched, err := w.MatchingProviderOutageForReport(ctx, *keepReport)
+		if err != nil {
+			return err
+		}
+		if matched {
+			keepScope = keepOutage.Scope.Normalize()
+			keepMatched = true
+		}
 	}
-	if !outage.ProbeClaimActive(now) || outage.ProbeLeaseID != leaseID || outage.ProbeFencingToken != fencingToken {
-		return nil
+	for _, outage := range outages {
+		if !outage.ProbeClaimActive(now) || outage.ProbeLeaseID != leaseID || outage.ProbeFencingToken != fencingToken {
+			continue
+		}
+		if !outage.Scope.MatchesReport(oldReport) {
+			continue
+		}
+		if keepMatched && outage.Scope.Normalize() == keepScope {
+			continue
+		}
+		if _, err := w.ReleaseProviderOutageProbe(ctx, outage.Scope, claimstore.ProviderOutageProbeOwner{
+			IssueID:      issueID,
+			RunnerID:     runnerID,
+			LeaseID:      leaseID,
+			FencingToken: fencingToken,
+		}, now); err != nil && !errors.Is(err, claimstore.ErrProviderProbeNotOwned) {
+			return err
+		}
 	}
-	_, err = w.ReleaseProviderOutageProbe(ctx, outage.Scope, claimstore.ProviderOutageProbeOwner{
-		IssueID:      issueID,
-		RunnerID:     runnerID,
-		LeaseID:      leaseID,
-		FencingToken: fencingToken,
-	}, now)
-	if errors.Is(err, claimstore.ErrProviderProbeNotOwned) {
-		return nil
-	}
-	return err
+	return nil
 }

@@ -1069,3 +1069,96 @@ func TestReportAndStatusObservationRequireHubConfirmationAndMatchFreshRunner(t *
 		}
 	})
 }
+
+func TestBackendCapacityDispatchFollowsHubOutagePrecedence(t *testing.T) {
+	t.Parallel()
+
+	baseTime := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	wideScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: ""}
+	specificScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}})
+	req := runpkg.RunRequest{Issue: connector.Issue{ID: "issue-1", State: "Todo"}}
+
+	cases := []struct {
+		name            string
+		requestScope    backendcapacity.Scope
+		wideNextProbe   time.Time
+		specificNext    time.Time
+		wantPaused      bool
+		wantSelectedKey string
+	}{
+		{
+			name:            "specific_due_beats_waiting_backend_wide",
+			requestScope:    specificScope,
+			wideNextProbe:   baseTime.Add(5 * time.Minute),
+			specificNext:    baseTime,
+			wantPaused:      false,
+			wantSelectedKey: specificScope.Key(),
+		},
+		{
+			name:            "specific_waiting_beats_due_backend_wide",
+			requestScope:    specificScope,
+			wideNextProbe:   baseTime,
+			specificNext:    baseTime.Add(5 * time.Minute),
+			wantPaused:      true,
+			wantSelectedKey: "",
+		},
+		{
+			name:            "empty_request_provider_matches_hub_provider_desc_order",
+			requestScope:    wideScope,
+			wideNextProbe:   baseTime.Add(5 * time.Minute),
+			specificNext:    baseTime,
+			wantPaused:      false,
+			wantSelectedKey: specificScope.Key(),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			clock := func() time.Time { return baseTime }
+			hub := &memoryHubProviderOutageScheduling{
+				now: clock,
+				outages: map[string]providercapacity.Outage{
+					wideScope.Key(): {
+						Scope:          providerScopeFromBackend(wideScope),
+						Kind:           "http_503",
+						Reason:         "wide outage",
+						DetectedAt:     baseTime.Add(-time.Minute),
+						LastObservedAt: baseTime.Add(-time.Minute),
+						NextProbeAt:    tc.wideNextProbe,
+						UpdatedAt:      baseTime.Add(-time.Minute),
+					},
+					specificScope.Key(): {
+						Scope:          providerScopeFromBackend(specificScope),
+						Kind:           "http_503",
+						Reason:         "specific outage",
+						DetectedAt:     baseTime.Add(-time.Minute),
+						LastObservedAt: baseTime.Add(-time.Minute),
+						NextProbeAt:    tc.specificNext,
+						UpdatedAt:      baseTime.Add(-time.Minute),
+					},
+				},
+			}
+			replacement := &Orchestrator{
+				cfg:                cfg,
+				scheduling:         hub,
+				capacityController: backendCapacityTestController{scope: tc.requestScope},
+				now:                clock,
+			}
+			state := newState(cfg)
+			replacement.refreshBackendCapacity(t.Context(), &state, baseTime)
+			if len(state.BackendOutages) != 2 {
+				t.Fatalf("loaded outages = %d, want 2", len(state.BackendOutages))
+			}
+
+			for i := range 64 {
+				_, key, paused := replacement.backendCapacityDispatch(&state, req, baseTime)
+				if paused != tc.wantPaused || key != tc.wantSelectedKey {
+					t.Fatalf("iteration %d: backendCapacityDispatch = (key=%q, paused=%t), want (key=%q, paused=%t)",
+						i, key, paused, tc.wantSelectedKey, tc.wantPaused)
+				}
+			}
+		})
+	}
+}
