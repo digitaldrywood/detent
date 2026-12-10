@@ -228,7 +228,11 @@ func (s *Store) RefuseRunnerLifecycle(ctx context.Context, id string, report run
 	}
 	var hasAccepted bool
 	if current != nil && current.ProcessID == report.ProcessID {
-		if report.Sequence <= current.refusedThroughSequence {
+		var fencedRefusedThrough int64
+		if err := s.db.QueryRow(ctx, `SELECT COALESCE((SELECT refused_through_sequence FROM runner_lifecycle_process_fences WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3),0)`, s.organization, id, report.ProcessID).Scan(&fencedRefusedThrough); err != nil {
+			return s.mapError(ctx, err)
+		}
+		if report.Sequence <= fencedRefusedThrough {
 			return nil
 		}
 		if report.Sequence < current.Sequence {
@@ -280,12 +284,12 @@ func (s *Store) RefuseRunnerLifecycle(ctx context.Context, id string, report run
 	}
 	preStart := current == nil || (current.ProcessID != report.ProcessID && !hasAccepted)
 	if slot, ok := chooseRefusalSlot(slots, currentProcessID, report.ProcessID, report.Sequence, hasAccepted); ok {
-		if evicted := slots[slot]; evicted != nil && evicted.preStart {
+		if evicted := slots[slot]; evicted != nil {
 			if _, err := s.db.Exec(ctx, `INSERT INTO runner_lifecycle_process_fences(organization_id,runner_id,process_id,refused_through_sequence,start_refused)
  VALUES($1,$2,$3,$4,$5)
  ON CONFLICT(organization_id,runner_id,process_id) DO UPDATE SET
  refused_through_sequence=GREATEST(runner_lifecycle_process_fences.refused_through_sequence,EXCLUDED.refused_through_sequence),
- start_refused=runner_lifecycle_process_fences.start_refused OR EXCLUDED.start_refused`, s.organization, id, evicted.processID, evicted.sequence, evicted.sequence == 1); err != nil {
+ start_refused=runner_lifecycle_process_fences.start_refused OR EXCLUDED.start_refused`, s.organization, id, evicted.processID, evicted.sequence, evicted.preStart && evicted.sequence == 1); err != nil {
 				return s.mapError(ctx, err)
 			}
 		}
@@ -421,9 +425,6 @@ func (s *Store) ReportRunnerLifecycle(ctx context.Context, id string, r runnerau
  COALESCE((SELECT MAX(sequence) FROM runner_lifecycle_transitions WHERE organization_id=$1 AND runner_id=$2 AND refusal_slot IS NOT NULL AND process_id=$3),0),
  COALESCE((SELECT refused_through_sequence FROM runner_lifecycle_process_fences WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3),0)
 )`, s.organization, id, r.ProcessID).Scan(&next.refusedThroughSequence); err != nil {
-			return s.mapError(ctx, err)
-		}
-		if _, err := s.db.Exec(ctx, `DELETE FROM runner_lifecycle_process_fences WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3`, s.organization, id, r.ProcessID); err != nil {
 			return s.mapError(ctx, err)
 		}
 		if _, err := s.db.Exec(ctx, `UPDATE runner_lifecycle_transitions SET pre_start_refusal=false WHERE organization_id=$1 AND runner_id=$2 AND refusal_slot IS NOT NULL AND process_id=$3 AND pre_start_refusal`, s.organization, id, r.ProcessID); err != nil {
