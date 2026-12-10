@@ -166,6 +166,8 @@ export function quickConnectOnlyCommand(hubUrl: string, platform: RunnerInstallP
     : "detent connect";
 }
 
+const CODING_CLI_CHECK = "Check which supported Detent coding CLIs are installed and signed in (`claude`, `codex`, `agy`, or `opencode`) and check GitHub access (`gh auth status` for private repos). Only one signed-in coding CLI is needed: if one is ready, use it; if more than one is available, ask me which one to use; if none are signed in, tell me which login command to run.";
+
 export function aiSetupPrompt(hubUrl: string, platform: RunnerInstallPlatform = "macos", minimumVersion = ""): string {
   const install = platform === "macos"
     ? `\`${BREW_INSTALL_DETENT_COMMAND}\` (or \`${INSTALL_DETENT_COMMAND}\`)`
@@ -183,9 +185,30 @@ export function aiSetupPrompt(hubUrl: string, platform: RunnerInstallPlatform = 
   return [
     "Help me connect this computer and repository to Detent Cloud:",
     `1. Check if \`detent\` is already installed using ${detect}. If not installed, install it with ${install}. If already installed, detect how it was installed and check whether it is out of date${versionHint}; if an update is needed, ask me before updating using the matching method (${updateMethods}).`,
-    "2. Check which supported Detent coding CLIs are installed and signed in (`claude`, `codex`, `agy`, or `opencode`) and check GitHub access (`gh auth status` for private repos). Only one signed-in coding CLI is needed: if one is ready, use it; if more than one is available, ask me which one to use; if none are signed in, tell me which login command to run.",
+    `2. ${CODING_CLI_CHECK}`,
     `3. From the root of this repository, run \`${connect}\`. It will open my browser so I can approve this computer and link the repo (no tokens are needed in chat).`,
     "4. If this repository does not have `detent.yaml` and `WORKFLOW.md` yet, help me create starter files and run `detent doctor` to confirm everything is ready.",
+  ].join("\n");
+}
+
+export function runnerAssistPrompt(input: {
+  readonly projectOnly: boolean;
+  readonly hubUrl: string;
+  readonly minimumVersion?: string;
+}): string {
+  const versionHint = input.minimumVersion ? ` (this Hub requires ${input.minimumVersion} or newer)` : "";
+  const connect = quickConnectOnlyCommand(input.hubUrl);
+  return [
+    `Help me add a runner for ${input.projectOnly ? "this project only" : "all current and future projects in this organization"}. Ask whether I want a Fly Sprite or a machine I run.${input.projectOnly ? "" : " Configure one organization Sprite pool if I choose Sprites."}`,
+    "For a machine I run, walk me through these steps on that machine:",
+    `1. Check if \`detent\` is already installed using \`command -v detent\` and \`detent version\` (\`Get-Command detent\` on Windows). If not installed, install it with \`${INSTALL_DETENT_COMMAND}\` (on macOS also offer \`${BREW_INSTALL_DETENT_COMMAND}\`; on Windows use \`${WINDOWS_INSTALL_DETENT_COMMAND}\`). If already installed, detect how it was installed and check whether it is out of date${versionHint}; if an update is needed, ask me before updating using the matching method (\`brew upgrade digitaldrywood/tap/detent\` if installed via Homebrew, or \`detent update --yes --from-release\` for standalone installs).`,
+    `2. ${CODING_CLI_CHECK}`,
+    input.projectOnly
+      ? "3. Do not use `detent connect` here: it enrolls the computer for every project in the organization. First check whether this computer is already a runner in this organization. If it is, tell me which projects it serves and ask me what to do before registering anything, because the register command reuses an existing runner identity instead of the new project-limited one. Otherwise create an enrollment limited to this project, then walk me through the register command it gives me."
+      : `3. Run \`${connect}\` in a terminal on that machine. It opens my browser so I can approve this computer and enrolls it as a background runner for the organization; no enrollment token or register command is needed. Over SSH it prints a sign-in URL instead, and the approval returns to a local port on that machine, so I have to open the URL in a browser on that machine or forward that port. If it reports that this computer is already registered as a runner, tell me how it is registered and ask me before replacing it with \`--force\`. From the root of a Git repository it also offers to link that repository as a project; \`--no-project\` skips that.`,
+    input.projectOnly
+      ? "4. Confirm the runner shows as connected and serves only this project before we finish."
+      : "4. Confirm the runner shows as connected and serves all current and future projects in this organization before we finish. `detent connect` keeps a registration this computer already has, so if the runner is still limited to some projects, tell me and ask me before re-running with `--force`.",
   ].join("\n");
 }
 

@@ -19,9 +19,9 @@ import { useResource } from "../account/useResource.ts";
 import { SETTINGS_HEADER_LINK_CLASSNAME, SettingsPageContainer, SettingsRow, SettingsSearchTarget, SettingsSection } from "../settings/settingsLayout.tsx";
 import {
   EnrollRunnerDialog,
-  INSTALL_DETENT_COMMAND,
-  BREW_INSTALL_DETENT_COMMAND,
   PendingEnrollments,
+  runnerAssistPrompt,
+  runnerHubUrl,
   type PendingEnrollment,
 } from "./EnrollRunner.tsx";
 import { HostCard } from "./HostCard.tsx";
@@ -264,7 +264,11 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
     const chatProjectId = projectId || writableProjects.find((project) => project.id === (shell?.projectId || readLastChatProject()))?.id || writableProjects[0]?.id || "";
     const scope = { accountKey: accountKey(client), projectId: chatProjectId, conversationId: "new" };
     shell?.setProjectId(chatProjectId);
-    const request = `Help me add a runner for ${projectId ? "this project only" : "all current and future projects in this organization"}. Ask whether I want a Fly Sprite or a machine I run, then walk me through enrollment, the register command, provider login and the first connection.${projectId ? "" : " Configure one organization Sprite pool if I choose Sprites."} For a machine I run, help me install Detent before creating the enrollment token: ${INSTALL_DETENT_COMMAND}. On macOS also offer ${BREW_INSTALL_DETENT_COMMAND}. Check the Hub's minimum runner version and help me update an older installation before registering.`;
+    const request = runnerAssistPrompt({
+      projectOnly: projectId !== "",
+      hubUrl: runnerHubUrl(bootstrap?.organizations.find((entry) => entry.current)?.public_url ?? globalThis.location?.origin ?? "", bootstrap?.base_path ?? ""),
+      minimumVersion: fleet.value?.minimum_runner_version ?? "",
+    });
     const existing = client.drafts.readDraft(scope);
     client.drafts.writeDraft(scope, existing.trim() ? `${existing}\n\n${request}` : request);
     setAssistOpen(false);

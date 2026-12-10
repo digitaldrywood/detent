@@ -9,7 +9,7 @@ import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } fr
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { accountKey, ClientContext } from "../../src/app/client.ts";
-import { EnrollRunnerDialog, type PendingEnrollment } from "../../src/app/fleet/EnrollRunner.tsx";
+import { EnrollRunnerDialog, runnerAssistPrompt, type PendingEnrollment } from "../../src/app/fleet/EnrollRunner.tsx";
 import { RunnersSettings } from "../../src/app/fleet/RunnersSection.tsx";
 import { useAccountApi } from "../../src/app/account/context.ts";
 import { useResource } from "../../src/app/account/useResource.ts";
@@ -546,7 +546,23 @@ describe("the Enroll dialog", () => {
     const draft = drafts.readDraft({ accountKey: accountKey(client!), projectId: "", conversationId: "new" });
     expect(draft).toContain("all current and future projects in this organization");
     expect(draft).toContain("Fly Sprite or a machine I run");
+    expect(draft).toContain("command -v detent");
+    expect(draft).toContain("ask me before updating");
+    expect(draft).toContain("1.2.3 or newer");
+    expect(draft).toContain("`detent connect --url https://hub.example.test`");
+    expect(draft).not.toContain("hub runner register");
+    expect(draft).not.toContain("creating the enrollment token");
     expect(enrollmentRequests).not.toHaveBeenCalled();
+  });
+
+  it("keeps a project-only Luna request off the organization-wide connect command", () => {
+    const draft = runnerAssistPrompt({ projectOnly: true, hubUrl: "https://hub.example.test", minimumVersion: "1.2.3" });
+    expect(draft).toContain("this project only");
+    expect(draft).toContain("command -v detent");
+    expect(draft).toContain("create an enrollment limited to this project");
+    expect(draft).toContain("already a runner in this organization");
+    expect(draft).not.toContain("Run `detent connect");
+    expect(draft).not.toContain("Sprite pool");
   });
 
   it("opens in quick connect mode with detent connect and advances when a runner checks in", async () => {
