@@ -1055,7 +1055,11 @@ An enrolled runner reports process transitions to
 activation reports name the selected `update_request_id` and `target_version`.
 The Hub checks the active offer again when accepting activation. An update
 shutdown refers to that accepted activation. Replaying the same process
-sequence and report returns its recorded outcome.
+sequence and report returns its recorded outcome while its receipt remains in
+the bounded retention window (64 accepted transitions and 64 refusals per
+runner; adjacent identical accepted reports coalesce). Once an accepted receipt
+has been evicted from that window, a late replay returns HTTP 409 without
+changing the current process or history.
 
 Administrators read and change the target using GET and PUT on
 `/api/v2/organizations/{org}/runners/{runner}/update/target` or
