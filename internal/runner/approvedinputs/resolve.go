@@ -110,7 +110,7 @@ type pricingContextKey struct{}
 
 func WithPricing(ctx context.Context, pricing budget.PricingTable) context.Context {
 	if pricing == nil {
-		return ctx
+		pricing = budget.DefaultPricingTable()
 	}
 	return context.WithValue(ctx, pricingContextKey{}, pricing)
 }
@@ -302,39 +302,52 @@ func Resolve(ctx context.Context, workspacePath string, workflow config.Workflow
 	}
 
 	if needPricing {
-		relPath, ok := config.SanitizeNativeRepoPath(pricingPathRaw)
-		if !ok {
-			return Result{}, &Error{
-				Kind:     "pricing",
-				Path:     pricingPathRaw,
-				Revision: revision,
-				Err:      errors.New("path must be repository-relative"),
-			}
+		if err := result.readPricing(ctx, workspacePath, pricingPathRaw); err != nil {
+			return Result{}, err
 		}
-		raw, err := readBlob(relPath)
-		if err != nil {
-			return Result{}, &Error{
-				Kind:     "pricing",
-				Path:     relPath,
-				Revision: revision,
-				Err:      err,
-			}
-		}
-		table, err := budget.DecodePricing(raw)
-		if err != nil {
-			return Result{}, &Error{
-				Kind:     "pricing",
-				Path:     relPath,
-				Revision: revision,
-				Err:      fmt.Errorf("decode pricing: %w", err),
-			}
-		}
-		result.Pricing = table
-		result.PricingPath = relPath
-		result.PricingBytes = raw
 	}
-
 	return result, nil
+}
+
+func ResolvePricing(ctx context.Context, repository string, workflow config.Workflow) (budget.PricingTable, error) {
+	pricingPath := effectiveCustomPricingPath(workflow.Config)
+	if pricingPath == "" {
+		return budget.DefaultPricingTable(), nil
+	}
+	revision := resolvePinnedRevision(workflow)
+	if revision == "" {
+		return nil, &Error{Kind: "revision", Err: errors.New("authorized project revision is required for approved inputs")}
+	}
+	if repository == "" {
+		return nil, &Error{Kind: "workspace", Revision: revision, Err: errors.New("project repository is unavailable")}
+	}
+	if err := ensureGitRevision(ctx, repository, revision); err != nil {
+		return nil, &Error{Kind: "revision", Revision: revision, Err: err}
+	}
+	result := Result{Revision: revision}
+	if err := result.readPricing(ctx, repository, pricingPath); err != nil {
+		return nil, err
+	}
+	return result.Pricing, nil
+}
+
+func (r *Result) readPricing(ctx context.Context, repository, pricingPath string) error {
+	relPath, ok := config.SanitizeNativeRepoPath(pricingPath)
+	if !ok {
+		return &Error{Kind: "pricing", Revision: r.Revision, Err: errors.New("path must be repository-relative")}
+	}
+	raw, err := readGitBlob(ctx, repository, r.Revision, relPath)
+	if err != nil {
+		return &Error{Kind: "pricing", Path: relPath, Revision: r.Revision, Err: err}
+	}
+	table, err := budget.DecodePricing(raw)
+	if err != nil {
+		return &Error{Kind: "pricing", Path: relPath, Revision: r.Revision, Err: fmt.Errorf("decode pricing: %w", err)}
+	}
+	r.Pricing = table
+	r.PricingPath = relPath
+	r.PricingBytes = raw
+	return nil
 }
 
 func readPinnedGitBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {

@@ -1901,9 +1901,7 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 			return RunResult{}, err
 		}
 		resolved.ApplyPromptOptions(&run.promptOptions)
-		if resolved.Pricing != nil {
-			ctx = approvedinputs.WithPricing(ctx, resolved.Pricing)
-		}
+		ctx = approvedinputs.WithPricing(ctx, resolved.Pricing)
 	}
 	if result, refused, err := run.prepareResumeAndAdmission(ctx); refused || err != nil {
 		return result, err
@@ -2019,7 +2017,7 @@ func (s *runnerRun) prepareRecoveryAndPolicy(ctx context.Context) (RunResult, bo
 		return RunResult{}, false, err
 	}
 	if s.mode == RunModeTriage {
-		result, err := s.r.runTriage(ctx, s.req)
+		result, err := s.runTriage(ctx)
 		return result, true, err
 	}
 	if !s.nativeLanding && s.mode == RunModeMerge && mergeFastPathCheckedHead(s.req.Issue) && s.req.MergeRefreshHeadSHA != s.req.Issue.PullRequest.HeadSHA {
@@ -4477,6 +4475,11 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 				return gate.ValidatorResult{}, fmt.Errorf("%w: validation workspace changed before review: %w", ErrValidatorInfrastructure, err)
 			}
 		}
+	}
+
+	ctx, err = withNativePricing(ctx, workflow, runWorkspace, info.Path)
+	if err != nil {
+		return gate.ValidatorResult{}, err
 	}
 
 	var commands *validatorCommands

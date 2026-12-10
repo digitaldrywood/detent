@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
@@ -346,11 +347,11 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 			USDPerOutputToken:      0.02,
 		},
 	}
-	runBudgetAdmission := func(t *testing.T, label, sourceRoot string, startupPricing budget.PricingTable) (*BudgetRefusal, int) {
+	checkPricingReload := func(t *testing.T, mode, sourceRoot string, startupPricing budget.PricingTable) {
 		t.Helper()
 		wf, err := config.ApplyExecutionConfiguration(config.Workflow{Config: config.Default()}, descriptor, execution)
 		if err != nil {
-			t.Fatalf("%s ApplyExecutionConfiguration() error = %v", label, err)
+			t.Fatalf("%s ApplyExecutionConfiguration() error = %v", mode, err)
 		}
 		wf.Config.Policy = descriptor
 		wf.Config.Tracker = config.Tracker{Kind: config.TrackerHubNative}
@@ -375,11 +376,13 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 			Enabled:        true,
 			PerIssueMaxUSD: 10.0,
 		}, &fakeRunnerBudgetSpendStore{}, startupPricing)
+		sessions := &fakeSessionStore{sessionID: 1}
 		r, err := NewRunner(Dependencies{
 			ProjectID:     "example-project",
 			Workflow:      wf,
 			Workspace:     wsBackend,
 			AgentBackend:  backend,
+			Store:         sessions,
 			BudgetChecker: checker,
 			Pricing:       startupPricing,
 			Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -387,32 +390,82 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		budgetIssue := issue
-		budgetIssue.ID = "wi_budget_" + label
-		budgetIssue.Identifier = "example-org/example-project#10"
-		res, err := r.Run(ctx, RunRequest{
-			ProjectID: "example-project",
-			Issue:     budgetIssue,
-			Mode:      RunModeImplement,
-		})
-		if err != nil {
-			t.Fatalf("%s Runner.Run() error = %v", label, err)
+
+		refusedIssue := issue
+		refusedIssue.ID = "wi_budget_refused"
+		refusedIssue.Identifier = "example-org/example-project#10"
+		refused, err := r.Run(ctx, RunRequest{ProjectID: "example-project", Issue: refusedIssue, Mode: mode})
+		if err != nil || refused.BudgetRefusal == nil || refused.BudgetRefusal.Code != string(budget.ReasonPerIssueMaxUSD) ||
+			math.Abs(refused.BudgetRefusal.ProjectedCostUSD-700) > 0.0001 || backend.calls != 0 {
+			t.Errorf("approved pricing refusal = %+v, provider calls = %d, error = %v", refused.BudgetRefusal, backend.calls, err)
 		}
-		return res.BudgetRefusal, backend.calls
+
+		wf.Config.Budget.PricingPath = budget.DefaultPricingPath
+		wf.Config.Agent.Budget.PricingPath = budget.DefaultPricingPath
+		if err := r.UpdateWorkflowChecked(wf); err != nil {
+			t.Fatal(err)
+		}
+		reloadIssue := issue
+		reloadIssue.ID = "wi_budget_reload"
+		reloadIssue.Identifier = "example-org/example-project#11"
+		result, err := r.Run(ctx, RunRequest{ProjectID: "example-project", Issue: reloadIssue, Mode: mode})
+		if err != nil || result.BudgetRefusal != nil || backend.calls != 1 {
+			t.Fatalf("built-in pricing admission = %+v, provider calls = %d, error = %v", result.BudgetRefusal, backend.calls, err)
+		}
+		if cost := sessions.usage.CostUSD; math.Abs(cost-0.001605) > 0.00000001 {
+			t.Fatalf("final usage cost = %f, want built-in rate cost 0.001605", cost)
+		}
 	}
-	cleanRefusal, cleanCalls := runBudgetAdmission(t, "clean-startup-default", cleanSource, budget.DefaultPricingTable())
-	preloadedRefusal, preloadedCalls := runBudgetAdmission(t, "preloaded-startup-approved", conflictingSource, approvedPricingTable)
-	if cleanRefusal == nil || preloadedRefusal == nil {
-		t.Fatalf("budget refusal = clean:%+v preloaded:%+v, want both refused under approved pricing cap", cleanRefusal, preloadedRefusal)
+	for _, mode := range []string{RunModeImplement, RunModeTriage} {
+		t.Run(mode+"/clean", func(t *testing.T) {
+			checkPricingReload(t, mode, cleanSource, budget.DefaultPricingTable())
+		})
+		t.Run(mode+"/conflicting", func(t *testing.T) {
+			checkPricingReload(t, mode, conflictingSource, approvedPricingTable)
+		})
 	}
-	if cleanCalls != 0 || preloadedCalls != 0 {
-		t.Fatalf("provider calls after budget refusal = clean:%d preloaded:%d, want 0", cleanCalls, preloadedCalls)
-	}
-	if cleanRefusal.Code != string(budget.ReasonPerIssueMaxUSD) || preloadedRefusal.Code != cleanRefusal.Code {
-		t.Fatalf("refusal codes = clean:%q preloaded:%q, want %q", cleanRefusal.Code, preloadedRefusal.Code, budget.ReasonPerIssueMaxUSD)
-	}
-	if math.Abs(cleanRefusal.ProjectedCostUSD-700.0) > 0.0001 || math.Abs(preloadedRefusal.ProjectedCostUSD-cleanRefusal.ProjectedCostUSD) > 0.0001 {
-		t.Fatalf("refusal projected cost = clean:%.4f preloaded:%.4f, want 700.0", cleanRefusal.ProjectedCostUSD, preloadedRefusal.ProjectedCostUSD)
+
+	for _, host := range []struct {
+		name, source string
+		startup      budget.PricingTable
+	}{
+		{"clean", cleanSource, budget.DefaultPricingTable()},
+		{"conflicting", conflictingSource, budget.PricingTable{"gpt-5-codex": {USDPerInputToken: 0.9}}},
+	} {
+		t.Run("audit/"+host.name, func(t *testing.T) {
+			wf, err := config.ApplyExecutionConfiguration(config.Workflow{Config: config.Default()}, descriptor, execution)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wf.Config.Agents.Routes = []config.AgentRoute{{Name: "audit", Role: RoleSecurityAudit, Backend: config.DefaultAgentBackendID, Model: "gpt-5-codex", Default: true}}
+			backend := &fakeCodexClient{
+				updates: []AgentUpdate{
+					{Type: AgentUpdateTokenUsage, Tokens: AgentTokenUsage{InputTokens: 321, CachedInputTokens: 300, OutputTokens: 45, TotalTokens: 366}},
+					{Type: AgentUpdateMessageDelta, Delta: `{"verdict":"pass","summary":"No findings","findings":[]}`},
+				},
+				result: AgentTurnResult{ThreadID: "audit-thread", SessionID: "audit-session", TurnID: "audit-turn"},
+			}
+			r, err := NewRunner(Dependencies{
+				ProcessSource: emptyProcessSource, ProjectID: "example-project", Workflow: wf,
+				Workspace: &fakeWorkspaceBackend{}, AgentBackend: backend, Pricing: host.startup,
+				Store: &fakeSessionStore{sessionID: 1}, SecurityAuditRoot: t.TempDir(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hub := &recordingUsageExecution{}
+			_, err = r.Audit(t.Context(), SecurityAuditRequest{
+				Issue: issue, WorkspacePath: host.source, usageExecution: hub,
+				Snapshot: securityaudit.Snapshot{ProjectID: "example-project", IssueID: issue.ID,
+					Repository: "example-org/example-project", BaseSHA: "base", HeadSHA: pinnedRev, Diff: "+example change"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(hub.entries) != 1 || math.Abs(hub.entries[0].CostEstimate-1.002) > 0.00000001 {
+				t.Fatalf("Hub audit usage = %+v, want one approved estimate of 1.002", hub.entries)
+			}
+		})
 	}
 
 	missingWorkflow, err := config.ApplyExecutionConfiguration(config.Workflow{Config: config.Default()}, descriptor, execution)

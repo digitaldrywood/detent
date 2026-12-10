@@ -39,7 +39,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/projectcolor"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	runnerpkg "github.com/digitaldrywood/detent/internal/runner"
-	"github.com/digitaldrywood/detent/internal/runner/approvedinputs"
 	"github.com/digitaldrywood/detent/internal/runner/remotecheck"
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
@@ -529,7 +528,7 @@ func buildRunnerDependenciesWithIdentity(
 		return runnerpkg.Dependencies{}, err
 	}
 
-	pricing, err := resolveStartupPricing(ctx, workflow, projectWorkdir)
+	pricing, err := resolveStartupPricing(cfg)
 	if err != nil {
 		return runnerpkg.Dependencies{}, fmt.Errorf("load pricing: %w", err)
 	}
@@ -557,28 +556,11 @@ func buildRunnerDependenciesWithIdentity(
 	}, nil
 }
 
-func resolveStartupPricing(ctx context.Context, workflow workflowconfig.Workflow, projectWorkdir string) (budget.PricingTable, error) {
-	pricingPath := strings.TrimSpace(workflow.Config.Budget.PricingPath)
-	if pricingPath == "" || pricingPath == budget.DefaultPricingPath {
+func resolveStartupPricing(cfg workflowconfig.Config) (budget.PricingTable, error) {
+	if cfg.Tracker.Kind == workflowconfig.TrackerHubNative {
 		return budget.DefaultPricingTable(), nil
 	}
-	if workflow.Config.Tracker.Kind == workflowconfig.TrackerHubNative {
-		if _, ok := workflowconfig.SanitizeNativeRepoPath(pricingPath); ok {
-			if strings.TrimSpace(projectWorkdir) != "" {
-				resolved, err := approvedinputs.Resolve(ctx, projectWorkdir, workflow)
-				if err == nil && resolved.Pricing != nil {
-					return resolved.Pricing, nil
-				}
-				if workflow.Config.Policy.ID == "" {
-					return nil, err
-				}
-			}
-			if workflow.Config.Policy.ID != "" {
-				return budget.DefaultPricingTable(), nil
-			}
-		}
-	}
-	return budget.PricingForConfig(budget.Config{PricingPath: pricingPath})
+	return budget.PricingForConfig(budget.Config{PricingPath: cfg.Budget.PricingPath})
 }
 
 func buildBudgetDispatchGuards(

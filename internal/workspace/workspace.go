@@ -592,6 +592,10 @@ func (l *sourceOperationLock) acquire(ctx context.Context) (func(), error) {
 	}
 }
 
+func (l *LocalGit) ProjectSourcePath() string {
+	return l.sourceRoot
+}
+
 func (l *LocalGit) acquireSourceOperation(ctx context.Context) (func(), error) {
 	if l.sourceRoot == "" {
 		return sourceOperationLockFor("").acquire(ctx)
