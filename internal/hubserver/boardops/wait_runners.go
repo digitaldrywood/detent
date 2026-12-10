@@ -546,13 +546,27 @@ func (s *Service) checkRunnerWaitForChanges(
 			if err != nil {
 				return err
 			}
+			seenScheduleChange := make(map[string]bool)
 			for _, d := range deltas {
 				idx, ok := indexByID[d.RunnerID]
 				if !ok {
 					continue
 				}
 				rec, hasRec := recordByID[d.RunnerID]
-				if hasRec && availabilityGapCrossed(rec, workingStates[idx].NextWindowAt, d.OccurredAt) {
+				isScheduleDelta := slices.Contains(d.ChangedFields, "availability_schedule")
+				if isScheduleDelta {
+					if seenScheduleChange[d.RunnerID] || (workingStates[idx].NextWindowAt > 0 && !d.OccurredAt.Before(time.Unix(workingStates[idx].NextWindowAt, 0).UTC())) {
+						resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
+						changes = []operatortool.RunnerChange{}
+						break
+					}
+					seenScheduleChange[d.RunnerID] = true
+					if hasRec {
+						workingStates[idx].NextWindowAt = nextWindowUnix(rec.NextAvailabilityTransition(d.OccurredAt))
+					} else {
+						workingStates[idx].NextWindowAt = 0
+					}
+				} else if hasRec && availabilityGapCrossed(rec, workingStates[idx].NextWindowAt, d.OccurredAt) {
 					resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
 					changes = []operatortool.RunnerChange{}
 					break

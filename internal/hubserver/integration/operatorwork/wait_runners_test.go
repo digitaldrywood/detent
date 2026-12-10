@@ -793,6 +793,57 @@ func TestWaitForRunnerChangesResyncAfterGapAndExpiry(t *testing.T) {
 	if !expired.ResyncRequired || expired.ResyncReason != "cursor_expired" || expired.Cursor == "" || len(expired.Changes) != 0 {
 		t.Fatalf("expired result = %+v, want resync_required=true reason=cursor_expired", expired)
 	}
+
+	if _, err := h.Admin.ExecContext(t.Context(),
+		`INSERT INTO runner_change_sequences(organization_id,sequence,replay_floor) VALUES($1,2060,0)
+		 ON CONFLICT(organization_id) DO UPDATE SET sequence=2060,replay_floor=0`,
+		string(h.Primary),
+	); err != nil {
+		t.Fatal(err)
+	}
+	for seq := int64(1); seq <= 5; seq++ {
+		if _, err := h.Admin.ExecContext(t.Context(),
+			`INSERT INTO runner_change_deltas(organization_id,sequence,runner_id,connection_status,routing_state,occupied_slots,configured_slots,verified_running_release,changed_fields,occurred_at)
+			 VALUES($1,$2,$3,'online','active',0,2,'0.210.0','routing_state',$4)
+			 ON CONFLICT(organization_id,sequence) DO NOTHING`,
+			string(h.Primary), seq, r1.runnerID, clk.Now(),
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		id, err := w.RunnerIdentity(t.Context(), r1.runnerID)
+		if err != nil {
+			return err
+		}
+		id.State = "draining"
+		return w.UpdateRunnerRouting(t.Context(), id.Revision, id)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var floorAfterMutation int64
+	if err := h.Admin.QueryRowContext(t.Context(), `SELECT replay_floor FROM runner_change_sequences WHERE organization_id=$1`, string(h.Primary)).Scan(&floorAfterMutation); err != nil {
+		t.Fatal(err)
+	}
+	if floorAfterMutation != 0 {
+		t.Fatalf("replay_floor after inline runner mutation = %d, want 0 (INV-18 background maintenance only)", floorAfterMutation)
+	}
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Background, func(w tenantstore.Writer) error {
+		return w.TrimRunnerChangeDeltas(t.Context())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var floorAfterTrim int64
+	var remainingOld int
+	if err := h.Admin.QueryRowContext(t.Context(), `SELECT replay_floor FROM runner_change_sequences WHERE organization_id=$1`, string(h.Primary)).Scan(&floorAfterTrim); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Admin.QueryRowContext(t.Context(), `SELECT count(*) FROM runner_change_deltas WHERE organization_id=$1 AND sequence<=5`, string(h.Primary)).Scan(&remainingOld); err != nil {
+		t.Fatal(err)
+	}
+	if floorAfterTrim != 5 || remainingOld != 0 {
+		t.Fatalf("after background trim: replay_floor=%d remaining_old=%d, want 5 and 0", floorAfterTrim, remainingOld)
+	}
 }
 
 func TestWaitForRunnerChangesAvailabilityWindowReplay(t *testing.T) {
@@ -803,6 +854,7 @@ func TestWaitForRunnerChangesAvailabilityWindowReplay(t *testing.T) {
 	})
 	token := seedRunnerWaitAdmin(t, h, "admin", "admin@example.test", "runner-avail-admin", "admin", "admin")
 	r1 := seedWaitRunner(t, h, "avail_1", 2, "0.210.0")
+	r2 := seedWaitRunner(t, h, "avail_2", 2, "0.210.0")
 	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
 		id, err := w.RunnerIdentity(t.Context(), r1.runnerID)
 		if err != nil {
@@ -812,7 +864,18 @@ func TestWaitForRunnerChangesAvailabilityWindowReplay(t *testing.T) {
 			Timezone: "UTC",
 			Windows:  []string{"Mon-Fri 09:00-09:15"},
 		}
-		return w.UpdateRunnerRouting(t.Context(), id.Revision, id)
+		if err := w.UpdateRunnerRouting(t.Context(), id.Revision, id); err != nil {
+			return err
+		}
+		id2, err := w.RunnerIdentity(t.Context(), r2.runnerID)
+		if err != nil {
+			return err
+		}
+		id2.Availability = runnerstore.Availability{
+			Timezone: "UTC",
+			Windows:  []string{"Mon-Fri 09:40-10:00"},
+		}
+		return w.UpdateRunnerRouting(t.Context(), id2.Revision, id2)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -830,16 +893,46 @@ func TestWaitForRunnerChangesAvailabilityWindowReplay(t *testing.T) {
 	if c0.Cursor == "" || len(c0.Changes) != 0 || c0.ResyncRequired {
 		t.Fatalf("bootstrap = %+v, want cursor and no changes", c0)
 	}
+	r2BootstrapReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r2.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2c0 := decodeRunnerWaitMCPResult(t, r2BootstrapReply)
+	if r2c0.Cursor == "" || len(r2c0.Changes) != 0 || r2c0.ResyncRequired {
+		t.Fatalf("r2 bootstrap = %+v, want cursor and no changes", r2c0)
+	}
+
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		id2, err := w.RunnerIdentity(t.Context(), r2.runnerID)
+		if err != nil {
+			return err
+		}
+		id2.Availability = runnerstore.Availability{
+			Timezone: "UTC",
+			Windows:  []string{"Mon-Fri 09:00-09:05"},
+		}
+		return w.UpdateRunnerRouting(t.Context(), id2.Revision, id2)
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	sendIdleHeartbeat := func() {
 		t.Helper()
 		if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
-			id, err := w.RunnerIdentity(t.Context(), r1.runnerID)
-			if err != nil {
-				return err
+			for _, runnerID := range []string{r1.runnerID, r2.runnerID} {
+				id, err := w.RunnerIdentity(t.Context(), runnerID)
+				if err != nil {
+					return err
+				}
+				id.LastHeartbeatAt = clk.Now()
+				if err := w.UpdateRunnerIdentity(t.Context(), id); err != nil {
+					return err
+				}
 			}
-			id.LastHeartbeatAt = clk.Now()
-			return w.UpdateRunnerIdentity(t.Context(), id)
+			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -885,6 +978,19 @@ func TestWaitForRunnerChangesAvailabilityWindowReplay(t *testing.T) {
 	}
 
 	advanceOnline(15 * time.Minute) // 09:20 UTC (after 09:15 window close, cursor c0 still within 1h TTL)
+
+	r2EditedSpanReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r2.runnerID},
+		Cursor:         r2c0.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2EditedSpan := decodeRunnerWaitMCPResult(t, r2EditedSpanReply)
+	if !r2EditedSpan.ResyncRequired || r2EditedSpan.ResyncReason != "history_gap" || r2EditedSpan.Cursor == "" || len(r2EditedSpan.Changes) != 0 {
+		t.Fatalf("r2 edited future schedule replay = %+v, want resync_required=true reason=history_gap", r2EditedSpan)
+	}
 
 	fromInsideReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
 		RunnerIDs:      []string{r1.runnerID},
@@ -1041,6 +1147,31 @@ func TestWaitForRunnerChangesExpiredLandingLeaseRenewal(t *testing.T) {
 	fromExpired := decodeRunnerWaitMCPResult(t, fromExpiredReply)
 	if len(fromExpired.Changes) != 1 || fromExpired.Changes[0].OccupiedSlots != 1 || !slices.Contains(fromExpired.Changes[0].ChangedFields, "occupied_slots") {
 		t.Fatalf("from expired cursor = %+v, want single occupied_slots=1 change", fromExpired)
+	}
+
+	advanceOnline(12 * time.Minute)
+	_ = seedRunnerActiveLease(t, h, r1, 302, "lease_expired_claim_2")
+
+	claimAfterExpiryReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID},
+		Cursor:         fromExpired.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimAfterExpiry := decodeRunnerWaitMCPResult(t, claimAfterExpiryReply)
+	if len(claimAfterExpiry.Changes) != 2 {
+		t.Fatalf("claim different item after lease expiry = %+v, want 2 changes (drain to 0 then claim to 1)", claimAfterExpiry)
+	}
+	if claimAfterExpiry.Changes[0].OccupiedSlots != 0 || !slices.Contains(claimAfterExpiry.Changes[0].ChangedFields, "occupied_slots") {
+		t.Fatalf("first change after expiry+claim = %+v, want occupied_slots=0", claimAfterExpiry.Changes[0])
+	}
+	if claimAfterExpiry.Changes[1].OccupiedSlots != 1 || !slices.Contains(claimAfterExpiry.Changes[1].ChangedFields, "occupied_slots") {
+		t.Fatalf("second change after expiry+claim = %+v, want occupied_slots=1", claimAfterExpiry.Changes[1])
+	}
+	if claimAfterExpiry.Changes[0].Sequence >= claimAfterExpiry.Changes[1].Sequence {
+		t.Fatalf("sequences after expiry+claim = %d, %d; want strictly increasing", claimAfterExpiry.Changes[0].Sequence, claimAfterExpiry.Changes[1].Sequence)
 	}
 }
 

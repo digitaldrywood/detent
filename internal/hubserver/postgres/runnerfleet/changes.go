@@ -3,6 +3,7 @@ package runnerfleet
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -88,6 +89,40 @@ func (t *ChangeTracker) MarkRevivedLease(ctx context.Context, tx pgcore.Transact
 	t.revivedLeases[id][leaseID] = struct{}{}
 }
 
+func (t *ChangeTracker) MarkMutatedLease(ctx context.Context, tx pgcore.Transaction, operation, leaseID string, runnerID *string, wasExpired bool, prevLanding, nextLanding int64) {
+	switch {
+	case operation == "release" || operation == "expire":
+		t.MarkLeaseRunner(ctx, tx, leaseID, runnerID)
+	case operation == "renew" && wasExpired:
+		t.MarkRevivedLease(ctx, tx, leaseID, runnerID)
+	case operation == "renew" && prevLanding == 0 && nextLanding > 0:
+		t.MarkLeaseRunner(ctx, tx, leaseID, runnerID)
+	}
+}
+
+func (t *ChangeTracker) MarkClaimedLease(ctx context.Context, tx pgcore.Transaction, leaseID, runnerID string, now time.Time, expiredSameRunner bool) error {
+	if runnerID == "" {
+		return nil
+	}
+	revived := expiredSameRunner
+	if !revived {
+		var hasExpired bool
+		if err := tx.DB.QueryRow(ctx,
+			`SELECT EXISTS(SELECT 1 FROM leases WHERE organization_id=$1 AND runner_id=$2 AND released_at IS NULL AND expires_at<=$3)`,
+			tx.Organization, runnerID, now,
+		).Scan(&hasExpired); err != nil {
+			return pgcore.MapError(ctx, err)
+		}
+		revived = hasExpired
+	}
+	if revived {
+		t.MarkRevivedLease(ctx, tx, leaseID, &runnerID)
+		return nil
+	}
+	t.Mark(runnerID, "occupied_slots")
+	return nil
+}
+
 func (t *ChangeTracker) MarkTokenRunner(ctx context.Context, tx pgcore.Transaction, tokenID string) {
 	var runnerID string
 	if err := tx.DB.QueryRow(ctx, `SELECT runner_id FROM runner_identities WHERE organization_id=$1 AND token_id=$2`, tx.Organization, tokenID).Scan(&runnerID); err == nil && runnerID != "" {
@@ -158,11 +193,6 @@ func (t *ChangeTracker) Flush(ctx context.Context, tx pgcore.Transaction, now ti
 	t.changes = nil
 	t.prior = nil
 	t.revivedLeases = nil
-	if wrote && head > runnerDeltaRetention {
-		if err := trimRunnerDeltas(ctx, tx, head); err != nil {
-			return false, err
-		}
-	}
 	return wrote, nil
 }
 
@@ -183,6 +213,24 @@ func insertRunnerChangeDelta(ctx context.Context, tx pgcore.Transaction, runnerI
 		return pgcore.MapError(ctx, err)
 	}
 	return nil
+}
+
+func TrimRunnerChangeDeltas(ctx context.Context, tx pgcore.Transaction, readOnly bool) error {
+	if readOnly {
+		return viewstore.ErrInvalidView
+	}
+	var head int64
+	err := tx.DB.QueryRow(ctx,
+		`SELECT sequence FROM runner_change_sequences WHERE organization_id=$1 AND sequence>$2 FOR UPDATE SKIP LOCKED`,
+		tx.Organization, runnerDeltaRetention,
+	).Scan(&head)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return pgcore.MapError(ctx, err)
+	}
+	return trimRunnerDeltas(ctx, tx, head)
 }
 
 func trimRunnerDeltas(ctx context.Context, tx pgcore.Transaction, head int64) error {
@@ -357,12 +405,24 @@ func UpdateRunnerRoutingTracked(ctx context.Context, tx pgcore.Transaction, expe
 		return nil, nil
 	}
 	beforeObs, _ := beforeRec.Observe(now)
+	normalized := row.Normalized()
 	afterRec := beforeRec
-	afterRec.State = row.State
-	afterRec.CapacityLimit = row.CapacityLimit
-	afterRec.Availability = row.Availability
+	afterRec.State = normalized.State
+	afterRec.CapacityLimit = normalized.CapacityLimit
+	afterRec.Availability = normalized.Availability
 	afterObs, _ := afterRec.Observe(now)
-	return runnerstore.DiffObservedState(beforeObs, afterObs), nil
+	diff := runnerstore.DiffObservedState(beforeObs, afterObs)
+	if !availabilityEqual(beforeRec.Availability, normalized.Availability) {
+		diff = append(diff, "availability_schedule")
+	}
+	return diff, nil
+}
+
+func availabilityEqual(a, b runnerstore.Availability) bool {
+	return a.Timezone == b.Timezone &&
+		a.HardDeadline == b.HardDeadline &&
+		slices.Equal(a.Windows, b.Windows) &&
+		maps.Equal(a.WindowSlots, b.WindowSlots)
 }
 
 func RunnerChangeDeliveryState(ctx context.Context, tx pgcore.Transaction, subjects []viewstore.BoardDeliverySubject, now time.Time) (runnerstore.RunnerDeliveryState, error) {

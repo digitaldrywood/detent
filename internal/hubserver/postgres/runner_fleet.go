@@ -148,6 +148,10 @@ func (s *session) PruneHostValidationSessions(ctx context.Context, cutoff time.T
 	return runnerfleet.PruneHostValidationSessions(ctx, s.transactionHandle(), cutoff, limit)
 }
 
+func (s *session) TrimRunnerChangeDeltas(ctx context.Context) error {
+	return runnerfleet.TrimRunnerChangeDeltas(ctx, s.transactionHandle(), s.readOnly)
+}
+
 func (s *session) RunnerUpdateRequest(ctx context.Context, requestID string) (runnerstore.UpdateRequestRecord, error) {
 	return runnerfleet.RunnerUpdateRequest(ctx, s.transactionHandle(), requestID)
 }
@@ -562,22 +566,6 @@ func (s *session) activeRunnerChangeTracker() *runnerfleet.ChangeTracker {
 func (s *session) markRunnerChanged(runnerID string, fields ...string) {
 	if s.flushesBoardDeltas && !s.readOnly && len(fields) > 0 {
 		s.runnerChanges.Mark(runnerID, fields...)
-	}
-}
-
-func (s *session) markLeaseRunnerChanged(ctx context.Context, leaseID string, runnerID *string, revived bool) {
-	if s.flushesBoardDeltas && !s.readOnly {
-		if revived {
-			s.runnerChanges.MarkRevivedLease(ctx, s.transactionHandle(), leaseID, runnerID)
-			return
-		}
-		s.runnerChanges.MarkLeaseRunner(ctx, s.transactionHandle(), leaseID, runnerID)
-	}
-}
-
-func (s *session) markTokenRunnerChanged(ctx context.Context, tokenID string) {
-	if s.flushesBoardDeltas && !s.readOnly {
-		s.runnerChanges.MarkTokenRunner(ctx, s.transactionHandle(), tokenID)
 	}
 }
 

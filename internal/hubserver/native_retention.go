@@ -112,6 +112,9 @@ func (s *Service) expireNativeRecords(ctx context.Context, now time.Time) error 
 				if err := w.PruneRunnerHostMetrics(ctx, cutoff, runnerstore.MaxRunnerHostPruneBatch); err != nil {
 					return err
 				}
+				if err := w.TrimRunnerChangeDeltas(ctx); err != nil {
+					return err
+				}
 				if _, err := w.PruneHostValidationSessions(ctx, now.Add(-hostValidationSessionRetention), hostValidationSessionPruneBatch); err != nil {
 					return err
 				}

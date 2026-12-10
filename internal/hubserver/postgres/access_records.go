@@ -476,7 +476,9 @@ func (s *session) RevokeAccessCredential(ctx context.Context, id string, at time
 	if err := accessrecords.RevokeAccessCredential(ctx, s.transactionHandle(), id, at); err != nil {
 		return err
 	}
-	s.markTokenRunnerChanged(ctx, id)
+	if t := s.activeRunnerChangeTracker(); t != nil {
+		t.MarkTokenRunner(ctx, s.transactionHandle(), id)
+	}
 	return nil
 }
 

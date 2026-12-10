@@ -425,7 +425,9 @@ func (s *session) Claim(ctx context.Context, request leasestore.Claim) (leasesto
 	if issue.Archived || issue.Revision != request.ExpectedRevision {
 		return leasestore.Lease{}, corestore.ErrRevisionConflict
 	}
+	expiredSameRunner := false
 	if found {
+		expiredSameRunner = request.RunnerID != "" && current.RunnerID != nil && *current.RunnerID == request.RunnerID
 		if _, err := s.expire(ctx, current, now, request.PreviousAttemptCancellation); err != nil {
 			return leasestore.Lease{}, err
 		}
@@ -450,8 +452,10 @@ func (s *session) Claim(ctx context.Context, request leasestore.Claim) (leasesto
 	if err != nil {
 		return leasestore.Lease{}, mapError(ctx, err)
 	}
-	if request.RunnerID != "" {
-		s.markRunnerChanged(request.RunnerID, "occupied_slots")
+	if t := s.activeRunnerChangeTracker(); t != nil && request.RunnerID != "" {
+		if err := t.MarkClaimedLease(ctx, s.transactionHandle(), row.LeaseID, request.RunnerID, now, expiredSameRunner); err != nil {
+			return leasestore.Lease{}, err
+		}
 	}
 	return leasestore.Lease{
 		OrganizationID: row.OrganizationID, LeaseID: row.LeaseID, FencingToken: row.FencingToken,
@@ -577,12 +581,8 @@ func (s *session) mutateLease(ctx context.Context, fence leasestore.Fence, opera
 	if !row.Applied {
 		return leasestore.Lease{}, tracker.ErrStaleFencingToken
 	}
-	if operation == "release" || operation == "expire" {
-		s.markLeaseRunnerChanged(ctx, row.LeaseID, row.RunnerID, false)
-	} else if operation == "renew" && row.WasExpired {
-		s.markLeaseRunnerChanged(ctx, row.LeaseID, row.RunnerID, true)
-	} else if operation == "renew" && row.PrevLandingCapacity == 0 && row.LandingCapacity > 0 {
-		s.markLeaseRunnerChanged(ctx, row.LeaseID, row.RunnerID, false)
+	if t := s.activeRunnerChangeTracker(); t != nil {
+		t.MarkMutatedLease(ctx, s.transactionHandle(), operation, row.LeaseID, row.RunnerID, row.WasExpired, row.PrevLandingCapacity, row.LandingCapacity)
 	}
 	return leasestore.Lease{
 		OrganizationID: row.OrganizationID, LeaseID: row.LeaseID, FencingToken: row.FencingToken,
@@ -604,8 +604,8 @@ func (s *session) expire(ctx context.Context, row pgquery.Lease, now time.Time, 
 	if errors.Is(err, pgx.ErrNoRows) {
 		return leasestore.Lease{}, corestore.ErrSerializationFailure
 	}
-	if err == nil {
-		s.markLeaseRunnerChanged(ctx, row.LeaseID, row.RunnerID, false)
+	if t := s.activeRunnerChangeTracker(); err == nil && t != nil {
+		t.MarkLeaseRunner(ctx, s.transactionHandle(), row.LeaseID, row.RunnerID)
 	}
 	return leasestore.Lease(row), mapError(ctx, err)
 }
