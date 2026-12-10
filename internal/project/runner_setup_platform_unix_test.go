@@ -697,7 +697,8 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 			}
 		}
 
-		writeFile(subRepo, "helper.sh", "#!/bin/sh\necho committed-submodule-helper\n")
+		committedSentinel := filepath.Join(t.TempDir(), "committed-submodule-ran")
+		writeFile(subRepo, "helper.sh", "#!/bin/sh\nprintf 'committed-submodule-ran\\n' >> "+committedSentinel+"\n")
 		runWorkflowSourceGit(t, subRepo, "add", "helper.sh")
 		runWorkflowSourceGit(t, subRepo, "commit", "-m", "add submodule helper")
 
@@ -711,9 +712,9 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		runWorkflowSourceGit(t, repo, "commit", "-m", "commit hook with local submodule")
 		expectedHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
 
-		sentinelFile := filepath.Join(t.TempDir(), "submodule-ran")
+		editedSentinel := filepath.Join(t.TempDir(), "edited-submodule-ran")
 		subHelper := filepath.Join(repo, "sub", "helper.sh")
-		editedContent := "#!/bin/sh\nprintf 'edited-submodule-ran\\n' >> " + sentinelFile + "\n"
+		editedContent := "#!/bin/sh\nprintf 'edited-submodule-ran\\n' >> " + editedSentinel + "\n"
 		writeFile(repo, "sub/helper.sh", editedContent)
 		if status := strings.TrimSpace(runWorkflowSourceGit(t, repo, "status", "--porcelain=v1")); status != "" {
 			t.Fatalf("expected empty porcelain status with submodule.sub.ignore=all, status = %q", status)
@@ -728,11 +729,13 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		localStore := &memoryRunnerSetupStore{}
 		setup := NewRunnerSetup("runner-one", localStore, nil)
 
-		err := setup.Prepare(t.Context(), cfg)
-		if err == nil {
-			t.Fatal("expected Prepare to avoid executing locally edited submodule helper")
+		if err := setup.Prepare(t.Context(), cfg); err != nil {
+			t.Fatalf("Prepare() error = %v", err)
 		}
-		if _, statErr := os.Stat(sentinelFile); !errors.Is(statErr, os.ErrNotExist) {
+		if got, readErr := os.ReadFile(committedSentinel); readErr != nil || string(got) != "committed-submodule-ran\n" {
+			t.Fatalf("committed submodule helper output = %q, want %q, err = %v", got, "committed-submodule-ran\n", readErr)
+		}
+		if _, statErr := os.Stat(editedSentinel); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("locally edited submodule helper was executed (sentinel stat err = %v)", statErr)
 		}
 		if actualHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD")); actualHead != expectedHead {
@@ -1090,6 +1093,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			"echo '+ curl --cookie=session=ckeq123 https://example.com/pkg' >&2",
 			`echo "+ curl -b 'session=ckshort456' https://example.com/pkg" >&2`,
 			"echo '//registry.example.org/:_auth=dXNlcjpwdw==' >&2",
+			"echo 'machine registry.example.org login build password fixture-pass' >&2",
 			"echo 'Error: MODULE_NOT_FOUND tools/scripts/runner-setup.ts' >&2",
 			"exit 1",
 		}, "\n") + "\n"
@@ -1111,7 +1115,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		if len(msg) > 2500 {
 			t.Fatalf("error output not bounded: len=%d", len(msg))
 		}
-		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7", "mltail1", "mltail2", "cu1pass", "cu2pass", "cu3pass", "cu4pass", "cu5pass", "suffix9", "flagsuffix9", "json-secret-val", "short123", "ckeq123", "ckshort456", "dXNlcjpwdw=="} {
+		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7", "mltail1", "mltail2", "cu1pass", "cu2pass", "cu3pass", "cu4pass", "cu5pass", "suffix9", "flagsuffix9", "json-secret-val", "short123", "ckeq123", "ckshort456", "dXNlcjpwdw==", "fixture-pass"} {
 			if strings.Contains(msg, secret) {
 				t.Fatalf("error leaked secret %q: %q", secret, msg)
 			}

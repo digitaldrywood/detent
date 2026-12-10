@@ -27,17 +27,18 @@ import (
 )
 
 const (
-	runnerSetupOutputLimit      = 1500
-	runnerSetupPEMMarkerOverlap = 96
-	runnerSetupCleanupTimeout   = 15 * time.Second
-	runnerSetupMaxSymlinkHops   = 40
+	runnerSetupOutputLimit       = 1500
+	runnerSetupPEMMarkerOverlap  = 96
+	runnerSetupCleanupTimeout    = 15 * time.Second
+	runnerSetupMaxSymlinkHops    = 40
+	runnerSetupMaxSubmoduleDepth = 8
 )
 
 var (
 	runnerSetupURLCredentials    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/?#"]+@`)
 	runnerSetupPEMBegin          = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupPEMEnd            = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
-	runnerSetupQuotedSecretStart = regexp.MustCompile(`(?i)(?:'(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth)=|"(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth)=|["']?(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth)["']?\s*[:=]\s*['"]|--(?:[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=)))`)
+	runnerSetupQuotedSecretStart = regexp.MustCompile(`(?i)(?:'(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth)=|"(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth)=|["']?(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth)["']?\s*[:=]\s*['"]|--(?:[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=))|\b(?:machine[ \t]+\S+|default)(?:[ \t]+(?:login|account)[ \t]+\S+)*[ \t]+password[ \t]+['"])`)
 	runnerSetupSourceLock        = workspace.AcquireSourceOperation
 )
 
@@ -296,6 +297,37 @@ func runRunnerSetupGit(ctx context.Context, dir string, args ...string) error {
 		return formatRunnerSetupGitError(ctx, args, err, output.String())
 	}
 	return nil
+}
+
+func runRunnerSetupGitCommand(ctx context.Context, env []string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "git")
+	cmd.Args = append([]string{"git"}, args...)
+	cmd.WaitDelay = workflowGitWaitDelay
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	var stdout bytes.Buffer
+	var stderr runnerSetupOutput
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, formatRunnerSetupGitError(ctx, args, err, stderr.String())
+	}
+	return stdout.Bytes(), nil
+}
+
+func runnerSetupGitEnvWithIndex(indexPath string) []string {
+	base := os.Environ()
+	env := make([]string, 0, len(base)+1)
+	for _, entry := range base {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES":
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env, "GIT_INDEX_FILE="+indexPath)
 }
 
 func runRunnerSetupGitOutput(ctx context.Context, dir string, args ...string) ([]byte, error) {
@@ -760,10 +792,15 @@ func runnerSetupSubmodulesAreClean(ctx context.Context, toplevel string) bool {
 		if !bytes.HasPrefix(entry, []byte("160000 ")) {
 			continue
 		}
-		_, rel, ok := bytes.Cut(entry, []byte{'\t'})
+		meta, rel, ok := bytes.Cut(entry, []byte{'\t'})
 		if !ok || len(rel) == 0 {
 			return false
 		}
+		fields := strings.Fields(string(meta))
+		if len(fields) < 2 {
+			return false
+		}
+		expectedOID := fields[1]
 		subDir := filepath.Join(toplevel, filepath.FromSlash(string(rel)))
 		info, lstatErr := os.Lstat(subDir)
 		if lstatErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
@@ -771,6 +808,10 @@ func runnerSetupSubmodulesAreClean(ctx context.Context, toplevel string) bool {
 		}
 		if !runnerSetupEntryExists(filepath.Join(subDir, ".git")) {
 			continue
+		}
+		subHead, headErr := runRunnerSetupGitOutput(ctx, subDir, "rev-parse", "--verify", "HEAD^{commit}")
+		if headErr != nil || strings.TrimSpace(string(subHead)) != expectedOID {
+			return false
 		}
 		if runnerSetupCheckoutIsSparse(ctx, subDir) || !runnerSetupCheckoutIsClean(ctx, subDir) {
 			return false
@@ -802,12 +843,205 @@ func prepareRunnerSetupRevisionCheckout(ctx context.Context, repoDir, gitCommonD
 		cleanupManagedRunnerSetupWorktree(ctx, repoDir, worktreeDir, gitCommonDir, worktreeAdminDir, logger)
 	}
 
+	if err := materializeRunnerSetupSubmodules(ctx, repoDir, gitCommonDir, worktreeDir, revision, 0); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("materialize runner project setup submodules: %w", err)
+	}
+
 	resolvedRoot, err := validateRunnerSetupPath(worktreeDir, script)
 	if err != nil {
 		cleanup()
 		return "", nil, err
 	}
 	return resolvedRoot, cleanup, nil
+}
+
+type runnerSetupSubmoduleEntry struct {
+	oid     string
+	relPath string
+}
+
+func materializeRunnerSetupSubmodules(ctx context.Context, parentSourceDir, parentGitDir, targetRoot, revision string, depth int) error {
+	if depth >= runnerSetupMaxSubmoduleDepth || parentGitDir == "" || targetRoot == "" || revision == "" {
+		return nil
+	}
+	treeOut, err := runRunnerSetupGitCommand(ctx, nil, "--git-dir="+parentGitDir, "ls-tree", "-r", "-z", revision)
+	if err != nil {
+		return err
+	}
+	var entries []runnerSetupSubmoduleEntry
+	for len(treeOut) > 0 {
+		var record []byte
+		if idx := bytes.IndexByte(treeOut, 0); idx >= 0 {
+			record = treeOut[:idx]
+			treeOut = treeOut[idx+1:]
+		} else {
+			record = treeOut
+			treeOut = nil
+		}
+		if !bytes.HasPrefix(record, []byte("160000 commit ")) {
+			continue
+		}
+		meta, rel, ok := bytes.Cut(record, []byte{'\t'})
+		if !ok || len(rel) == 0 {
+			continue
+		}
+		fields := strings.Fields(string(meta))
+		if len(fields) != 3 {
+			continue
+		}
+		entries = append(entries, runnerSetupSubmoduleEntry{
+			oid:     fields[2],
+			relPath: string(rel),
+		})
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+
+	namesByPath := runnerSetupSubmoduleNamesByPath(ctx, parentGitDir, revision)
+	resolvedTargetRoot, err := filepath.EvalSymlinks(targetRoot)
+	if err != nil {
+		return err
+	}
+	resolvedTargetRoot = filepath.Clean(resolvedTargetRoot)
+
+	for _, entry := range entries {
+		relOS := filepath.FromSlash(entry.relPath)
+		if !filepath.IsLocal(relOS) {
+			return fmt.Errorf("submodule path %q escapes checkout", entry.relPath)
+		}
+		subGitDir := resolveRunnerSetupSubmoduleGitDir(ctx, parentSourceDir, parentGitDir, namesByPath[entry.relPath], entry.relPath, entry.oid)
+		if subGitDir == "" {
+			continue
+		}
+		targetDir := filepath.Join(resolvedTargetRoot, relOS)
+		if info, lstatErr := os.Lstat(targetDir); lstatErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return fmt.Errorf("submodule target %q is not a directory", entry.relPath)
+			}
+		} else if !errors.Is(lstatErr, os.ErrNotExist) {
+			return lstatErr
+		} else if err := os.MkdirAll(targetDir, 0o700); err != nil {
+			return err
+		}
+		resolvedTargetDir, err := filepath.EvalSymlinks(targetDir)
+		if err != nil {
+			return err
+		}
+		relCheck, err := filepath.Rel(resolvedTargetRoot, filepath.Clean(resolvedTargetDir))
+		if err != nil || relCheck == "." || !filepath.IsLocal(relCheck) {
+			return fmt.Errorf("submodule target %q escapes checkout", entry.relPath)
+		}
+		if err := checkoutRunnerSetupSubmoduleCommit(ctx, subGitDir, resolvedTargetDir, entry.oid); err != nil {
+			return err
+		}
+		subSourceDir := ""
+		if parentSourceDir != "" {
+			subSourceDir = filepath.Join(parentSourceDir, relOS)
+		}
+		if err := materializeRunnerSetupSubmodules(ctx, subSourceDir, subGitDir, resolvedTargetDir, entry.oid, depth+1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func runnerSetupSubmoduleNamesByPath(ctx context.Context, gitDir, revision string) map[string]string {
+	out, err := runRunnerSetupGitCommand(ctx, nil, "--git-dir="+gitDir, "config", "--blob", revision+":.gitmodules", "--null", "--get-regexp", `^submodule\..*\.path$`)
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	names := make(map[string]string)
+	for len(out) > 0 {
+		var record []byte
+		if idx := bytes.IndexByte(out, 0); idx >= 0 {
+			record = out[:idx]
+			out = out[idx+1:]
+		} else {
+			record = out
+			out = nil
+		}
+		key, val, ok := bytes.Cut(record, []byte{'\n'})
+		if !ok {
+			continue
+		}
+		keyStr := string(key)
+		if !strings.HasPrefix(keyStr, "submodule.") || !strings.HasSuffix(keyStr, ".path") {
+			continue
+		}
+		name := strings.TrimSuffix(strings.TrimPrefix(keyStr, "submodule."), ".path")
+		subPath := path.Clean(strings.TrimSpace(string(val)))
+		if name != "" && subPath != "" && subPath != "." {
+			names[subPath] = name
+		}
+	}
+	return names
+}
+
+func resolveRunnerSetupSubmoduleGitDir(ctx context.Context, parentSourceDir, parentGitDir, subName, relPath, oid string) string {
+	candidates := make([]string, 0, 3)
+	addModuleCandidate := func(name string) {
+		if name == "" {
+			return
+		}
+		nameOS := filepath.FromSlash(name)
+		if !filepath.IsLocal(nameOS) {
+			return
+		}
+		cand := filepath.Join(parentGitDir, "modules", nameOS)
+		for _, existing := range candidates {
+			if existing == cand {
+				return
+			}
+		}
+		candidates = append(candidates, cand)
+	}
+	addModuleCandidate(subName)
+	addModuleCandidate(relPath)
+
+	if parentSourceDir != "" {
+		relOS := filepath.FromSlash(relPath)
+		if filepath.IsLocal(relOS) {
+			subSourceDir := filepath.Join(parentSourceDir, relOS)
+			if runnerSetupEntryExists(filepath.Join(subSourceDir, ".git")) {
+				if out, err := runRunnerSetupGitOutput(ctx, subSourceDir, "rev-parse", "--path-format=absolute", "--git-dir"); err == nil {
+					if gitDir := strings.TrimSpace(string(out)); gitDir != "" {
+						candidates = append(candidates, filepath.Clean(gitDir))
+					}
+				}
+			}
+		}
+	}
+
+	for _, cand := range candidates {
+		info, err := os.Stat(cand)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		if _, err := runRunnerSetupGitCommand(ctx, nil, "--git-dir="+cand, "cat-file", "-e", oid+"^{commit}"); err == nil {
+			return cand
+		}
+	}
+	return ""
+}
+
+func checkoutRunnerSetupSubmoduleCommit(ctx context.Context, subGitDir, targetDir, oid string) error {
+	tmpDir, err := os.MkdirTemp("", "detent-runner-setup-submodule-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = os.RemoveAll(tmpDir)
+	}()
+	env := runnerSetupGitEnvWithIndex(filepath.Join(tmpDir, "index"))
+	if _, err := runRunnerSetupGitCommand(ctx, env, "--git-dir="+subGitDir, "-c", "core.hooksPath="+os.DevNull, "-c", "core.sparseCheckout=false", "read-tree", oid); err != nil {
+		return err
+	}
+	if _, err := runRunnerSetupGitCommand(ctx, env, "--git-dir="+subGitDir, "--work-tree="+targetDir, "-c", "core.hooksPath="+os.DevNull, "-c", "core.sparseCheckout=false", "checkout-index", "-a", "-f"); err != nil {
+		return err
+	}
+	return nil
 }
 
 func cleanupManagedRunnerSetupWorktree(ctx context.Context, repoDir, worktreeDir, gitCommonDir, worktreeAdminDir string, logger *slog.Logger) {
