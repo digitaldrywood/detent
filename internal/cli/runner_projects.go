@@ -530,13 +530,15 @@ func (p *runnerProjects) reclaimDetachedCheckouts(ctx context.Context, scheduler
 			}
 		}
 	}
-	_, _ = p.retention.sweep(ctx, runnerCheckoutRetentionRequest{
+	if _, err := p.retention.sweep(ctx, runnerCheckoutRetentionRequest{
 		Now:              time.Now().UTC(),
 		WorkspaceRoot:    workspaceRoot,
 		ActiveWorkdirs:   activeWorkdirs,
 		ActiveProjectIDs: activeProjectIDs,
 		Logger:           logger,
-	})
+	}); err != nil && logger != nil {
+		logger.Warn("runner checkout retention failed", "workspace_root", workspaceRoot, "error", err)
+	}
 }
 
 func (p *runnerProjects) refreshTokenProjectChecks(ctx context.Context, scheduler *hubclient.Scheduler, cfg globalconfig.Config, previous map[string]runnerauth.LocalChecks) error {

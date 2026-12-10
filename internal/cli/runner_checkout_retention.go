@@ -150,11 +150,7 @@ func (r *runnerCheckoutRetention) sweep(ctx context.Context, req runnerCheckoutR
 		)
 	}
 	if len(failures) > 0 {
-		err = errors.Join(failures...)
-		if req.Logger != nil {
-			req.Logger.Warn("runner checkout retention failed", "workspace_root", canonicalRoot, "error", err)
-		}
-		return report, err
+		return report, errors.Join(failures...)
 	}
 	return report, nil
 }
@@ -471,7 +467,8 @@ func hasInProgressGitState(gitDir string) bool {
 }
 
 func runCheckoutGit(ctx context.Context, ceiling, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := exec.CommandContext(ctx, "git")
+	cmd.Args = append(cmd.Args, args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
@@ -557,7 +554,9 @@ func makeCheckoutTreeWritable(root *os.Root, name string) error {
 	return fs.WalkDir(root.FS(), filepath.ToSlash(name), func(entryPath string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if errors.Is(walkErr, fs.ErrPermission) {
-				_ = root.Chmod(filepath.FromSlash(entryPath), 0o700)
+				if err := root.Chmod(filepath.FromSlash(entryPath), 0o700); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return err
+				}
 			}
 			return nil
 		}
