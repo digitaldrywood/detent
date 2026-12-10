@@ -288,9 +288,10 @@ func buildInSessionReviewPrompt(identifier, title, description, summary, focus, 
 }
 
 const (
-	runRemoteCheckToolName       = "run_remote_check"
-	runRemoteCheckDefaultTime    = 20 * time.Minute
-	remoteCheckHeartbeatInterval = 15 * time.Second
+	runRemoteCheckToolName         = "run_remote_check"
+	runRemoteCheckExecutionTimeout = 30 * time.Minute
+	runRemoteCheckQueueTimeout     = 30 * time.Minute
+	remoteCheckHeartbeatInterval   = 15 * time.Second
 )
 
 var scratchRefUnsafe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
@@ -356,7 +357,7 @@ func (r *Runner) handleRunRemoteCheck(ctx context.Context, req *RunRequest, call
 		return AgentToolResult{Content: "run_remote_check unavailable: active workspace path is not initialized", Success: false}, nil
 	}
 
-	checkCtx, cancel := context.WithTimeout(ctx, runRemoteCheckDefaultTime)
+	checkCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	snap, err := remotecheck.CreateEphemeralCommit(checkCtx, workspacePath)
@@ -391,7 +392,9 @@ func (r *Runner) handleRunRemoteCheck(ctx context.Context, req *RunRequest, call
 		RequiredGoVersion:  args.RequiredGoVersion,
 		AllowReceiptReuse:  !snap.Dirty && args.RequiredOS != "" && args.RequiredArch != "",
 	}, remotecheck.SubmitOptions{
-		OnPoll: r.remoteCheckPollHeartbeat(checkCtx, cancel, req, nativeRuntimePhase(*req)),
+		ExecutionTimeout: runRemoteCheckExecutionTimeout,
+		QueueTimeout:     runRemoteCheckQueueTimeout,
+		OnPoll:           r.remoteCheckPollHeartbeat(checkCtx, cancel, req, nativeRuntimePhase(*req)),
 	})
 	if err != nil {
 		return AgentToolResult{Content: fmt.Sprintf("remote check job failed: %v", err), Success: false}, nil
@@ -456,7 +459,7 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, req *RunRequest
 	if head == "" {
 		return gate.CommandResult{}, errors.New("remote validation gate requires a head SHA")
 	}
-	checkCtx, cancel := context.WithTimeout(ctx, runRemoteCheckDefaultTime)
+	checkCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	refID := scratchRefUnsafe.ReplaceAllString(strings.TrimSpace(issue.Identifier), "-")
@@ -489,7 +492,9 @@ func (r *Runner) runRemoteValidationCommand(ctx context.Context, req *RunRequest
 		RequiredCapability: "gate",
 		AllowReceiptReuse:  true,
 	}, remotecheck.SubmitOptions{
-		OnPoll: r.remoteCheckPollHeartbeat(checkCtx, cancel, req, "validation"),
+		ExecutionTimeout: runRemoteCheckExecutionTimeout,
+		QueueTimeout:     runRemoteCheckQueueTimeout,
+		OnPoll:           r.remoteCheckPollHeartbeat(checkCtx, cancel, req, "validation"),
 	})
 	if err != nil {
 		return gate.CommandResult{}, fmt.Errorf("remote validation gate: %w", err)

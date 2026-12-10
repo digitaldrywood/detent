@@ -11,11 +11,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/coreimport"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/neutralimport"
@@ -574,5 +580,414 @@ func TestWorkflowTransitionIgnoresStaleVersionLinkedSourceWithoutRow(t *testing.
 	decodeHubResponse(t, transitioned, &updated)
 	if updated.State != "Todo" || updated.LinkedSource != nil {
 		t.Fatalf("transitioned issue = %+v", updated)
+	}
+}
+
+type linkedSourceHookRepository struct {
+	tenantstore.Repository
+	onLinkedSource func(ctx context.Context, r tenantstore.Reader, project tracker.ProjectID, item tracker.NativeWorkItemID) (eventstore.LinkedSource, error)
+}
+
+func (r linkedSourceHookRepository) ReadTenant(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
+	return r.Repository.ReadTenant(ctx, organization, workload, func(reader tenantstore.Reader) error {
+		return read(linkedSourceHookReader{Reader: reader, onLinkedSource: r.onLinkedSource})
+	})
+}
+
+type linkedSourceHookReader struct {
+	tenantstore.Reader
+	onLinkedSource func(ctx context.Context, r tenantstore.Reader, project tracker.ProjectID, item tracker.NativeWorkItemID) (eventstore.LinkedSource, error)
+}
+
+func (r linkedSourceHookReader) LinkedSource(ctx context.Context, project tracker.ProjectID, item tracker.NativeWorkItemID) (eventstore.LinkedSource, error) {
+	if r.onLinkedSource != nil {
+		return r.onLinkedSource(ctx, r.Reader, project, item)
+	}
+	return r.Reader.LinkedSource(ctx, project, item)
+}
+
+func TestWorkflowTransitionLinkedSourceMissingAccessAndOwnership(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name              string
+		mode              string
+		wantStatus        int
+		wantState         string
+		wantLinkedPresent bool
+	}{
+		{name: "missing_linked_source_row", mode: "missing", wantStatus: http.StatusOK, wantState: "Todo", wantLinkedPresent: false},
+		{name: "existing_linked_source", mode: "existing", wantStatus: http.StatusOK, wantState: "Todo", wantLinkedPresent: true},
+		{name: "denied_project_access", mode: "denied", wantStatus: http.StatusNotFound, wantState: "Triage", wantLinkedPresent: true},
+		{name: "mismatched_linked_source_ownership", mode: "mismatch", wantStatus: http.StatusInternalServerError, wantState: "Triage", wantLinkedPresent: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			f := linkedFixture(t)
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+				project, err := w.ProjectRecord(t.Context(), f.project.ID)
+				if err != nil {
+					return err
+				}
+				project.Settings.Repository = "example-org/example-project"
+				project.Settings.CheckoutRepository = "example-org/example-project"
+				project.Settings.RepositoryEnabled = true
+				_, err = w.UpdateProjectRecord(t.Context(), project)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			firstSnapshot := linkedSnapshot()
+			firstSnapshot.URL = "https://github.com/example-org/example-project/issues/12"
+			firstSnapshot.Provenance.ExternalID = "I_source_1"
+			f.service.config.ImportBackend = linkedTestImporter{snapshot: firstSnapshot}
+			firstRes := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, tracker.CreateIssue{
+				Mutation:       tracker.Mutation{IdempotencyKey: "import-first-" + test.name},
+				GitHubIssueURL: firstSnapshot.URL,
+				State:          "Todo",
+			})
+			requireNativeStatus(t, firstRes, http.StatusOK)
+			var first tracker.NativeIssue
+			decodeHubResponse(t, firstRes, &first)
+
+			secondSnapshot := linkedSnapshot()
+			secondSnapshot.URL = "https://github.com/example-org/example-project/issues/13"
+			secondSnapshot.Provenance.ExternalID = "I_source_2"
+			f.service.config.ImportBackend = linkedTestImporter{snapshot: secondSnapshot}
+			secondRes := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, tracker.CreateIssue{
+				Mutation:       tracker.Mutation{IdempotencyKey: "import-second-" + test.name},
+				GitHubIssueURL: secondSnapshot.URL,
+				State:          "Todo",
+			})
+			requireNativeStatus(t, secondRes, http.StatusOK)
+			var second tracker.NativeIssue
+			decodeHubResponse(t, secondRes, &second)
+
+			if first.LinkedSource == nil || second.LinkedSource == nil {
+				t.Fatalf("imported issues missing linked source: first=%+v second=%+v", first, second)
+			}
+
+			token := f.token
+			baseRepo := f.service.config.TenantRepository
+			adminDB := nativeAttemptTestDatabase(t, f)
+			var reads atomic.Int32
+			switch test.mode {
+			case "missing":
+				f.service.config.TenantRepository = linkedSourceHookRepository{
+					Repository: baseRepo,
+					onLinkedSource: func(ctx context.Context, r tenantstore.Reader, project tracker.ProjectID, item tracker.NativeWorkItemID) (eventstore.LinkedSource, error) {
+						if item == first.WorkItemID && reads.Add(1) == 2 {
+							if _, err := adminDB.ExecContext(ctx, "DELETE FROM linked_issue_sources WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3", f.project.OrganizationID, f.project.ID, first.WorkItemID); err != nil {
+								return eventstore.LinkedSource{}, err
+							}
+						}
+						return r.LinkedSource(ctx, project, item)
+					},
+				}
+			case "mismatch":
+				f.service.config.TenantRepository = linkedSourceHookRepository{
+					Repository: baseRepo,
+					onLinkedSource: func(ctx context.Context, r tenantstore.Reader, project tracker.ProjectID, item tracker.NativeWorkItemID) (eventstore.LinkedSource, error) {
+						if item == first.WorkItemID && reads.Add(1) >= 2 {
+							return r.LinkedSource(ctx, project, second.WorkItemID)
+						}
+						return r.LinkedSource(ctx, project, item)
+					},
+				}
+			case "denied":
+				deniedID := hubapi.NewID("credential")
+				deniedSecret := hubapi.NewID("token")
+				now := time.Now().UTC().Truncate(time.Microsecond)
+				if err := baseRepo.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+					return w.CreateAccessCredential(t.Context(), accessstore.Credential{
+						OrganizationID: f.project.OrganizationID,
+						ID:             deniedID,
+						Name:           "Denied operator " + deniedID,
+						Hash:           apikey.HashToken(deniedSecret),
+						Scope:          "operator",
+						NativeOnly:     true,
+						Kind:           "service",
+						ProjectAccess:  "selected",
+						CreatedAt:      now,
+						UpdatedAt:      now,
+					})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				token = deniedSecret
+			}
+
+			response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(first.WorkItemID)+"/workflow", token, tracker.Transition{
+				Mutation:         tracker.Mutation{IdempotencyKey: "transition-" + test.name},
+				ExpectedRevision: first.Revision,
+				State:            "Todo",
+				Reason:           "user_requested",
+			})
+			requireNativeStatus(t, response, test.wantStatus)
+
+			f.service.config.TenantRepository = baseRepo
+			if test.wantStatus == http.StatusOK {
+				var updated tracker.NativeIssue
+				decodeHubResponse(t, response, &updated)
+				if updated.State != test.wantState || (updated.LinkedSource != nil) != test.wantLinkedPresent {
+					t.Fatalf("transitioned issue = %+v, want state=%q linked=%t", updated, test.wantState, test.wantLinkedPresent)
+				}
+				if test.wantLinkedPresent && updated.LinkedSource.Status != "complete" {
+					t.Fatalf("transitioned linked source = %+v, want complete", updated.LinkedSource)
+				}
+			} else {
+				firstGet := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/work-items/"+string(first.WorkItemID), f.token, nil)
+				requireNativeStatus(t, firstGet, http.StatusOK)
+				var firstCurrent tracker.NativeIssue
+				decodeHubResponse(t, firstGet, &firstCurrent)
+				if firstCurrent.State != test.wantState || firstCurrent.Revision != first.Revision {
+					t.Fatalf("refused transition mutated first issue = %+v, want state=%q revision=%d", firstCurrent, test.wantState, first.Revision)
+				}
+			}
+
+			secondGet := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/work-items/"+string(second.WorkItemID), f.token, nil)
+			requireNativeStatus(t, secondGet, http.StatusOK)
+			var secondCurrent tracker.NativeIssue
+			decodeHubResponse(t, secondGet, &secondCurrent)
+			if secondCurrent.LinkedSource == nil || secondCurrent.LinkedSource.URL != secondSnapshot.URL {
+				t.Fatalf("second imported issue linked source changed = %+v", secondCurrent.LinkedSource)
+			}
+		})
+	}
+}
+
+type claimPreviewLinkedSourceHookRepository struct {
+	tenantstore.Repository
+	snapshot           tenantstore.SnapshotRepository
+	onClaimPreviewRows func(ctx context.Context, project tracker.ProjectID, candidates []claimstore.Candidate, rows []tenantstore.ClaimPreviewPlanRow) ([]tenantstore.ClaimPreviewPlanRow, error)
+}
+
+func (r claimPreviewLinkedSourceHookRepository) ReadTenantSnapshot(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, read func(tenantstore.Reader) error) error {
+	return r.snapshot.ReadTenantSnapshot(ctx, organization, workload, func(reader tenantstore.Reader) error {
+		return read(claimPreviewLinkedSourceHookReader{Reader: reader, onClaimPreviewRows: r.onClaimPreviewRows})
+	})
+}
+
+type claimPreviewLinkedSourceHookReader struct {
+	tenantstore.Reader
+	onClaimPreviewRows func(ctx context.Context, project tracker.ProjectID, candidates []claimstore.Candidate, rows []tenantstore.ClaimPreviewPlanRow) ([]tenantstore.ClaimPreviewPlanRow, error)
+}
+
+func (r claimPreviewLinkedSourceHookReader) ClaimPreviewPlanRows(ctx context.Context, project tracker.ProjectID, candidates []claimstore.Candidate) ([]tenantstore.ClaimPreviewPlanRow, error) {
+	batch, ok := r.Reader.(tenantstore.ClaimPreviewPlanRowsReader)
+	if !ok {
+		return nil, hubapi.NativeWorkItemStorageUnavailable()
+	}
+	rows, err := batch.ClaimPreviewPlanRows(ctx, project, candidates)
+	if err != nil || r.onClaimPreviewRows == nil {
+		return rows, err
+	}
+	return r.onClaimPreviewRows(ctx, project, candidates, rows)
+}
+
+func TestClaimPreviewLinkedSourceMissingAccessAndOwnership(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name              string
+		mode              string
+		wantStatus        int
+		wantLinkedPresent bool
+	}{
+		{name: "missing_linked_source_row", mode: "missing", wantStatus: http.StatusOK, wantLinkedPresent: false},
+		{name: "existing_linked_source", mode: "existing", wantStatus: http.StatusOK, wantLinkedPresent: true},
+		{name: "denied_project_access", mode: "denied", wantStatus: http.StatusNotFound, wantLinkedPresent: true},
+		{name: "mismatched_linked_source_ownership", mode: "mismatch", wantStatus: http.StatusInternalServerError, wantLinkedPresent: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			f := linkedFixture(t)
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+				project, err := w.ProjectRecord(t.Context(), f.project.ID)
+				if err != nil {
+					return err
+				}
+				project.Settings.Repository = "example-org/example-project"
+				project.Settings.CheckoutRepository = "example-org/example-project"
+				project.Settings.RepositoryEnabled = true
+				_, err = w.UpdateProjectRecord(t.Context(), project)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			importToTodo := func(suffix, url, externalID string) tracker.NativeIssue {
+				t.Helper()
+				snapshot := linkedSnapshot()
+				snapshot.URL = url
+				snapshot.Provenance.ExternalID = externalID
+				f.service.config.ImportBackend = linkedTestImporter{snapshot: snapshot}
+				created := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items", f.token, tracker.CreateIssue{
+					Mutation:       tracker.Mutation{IdempotencyKey: "import-" + suffix + "-" + test.name},
+					GitHubIssueURL: snapshot.URL,
+					State:          "Todo",
+				})
+				requireNativeStatus(t, created, http.StatusOK)
+				var issue tracker.NativeIssue
+				decodeHubResponse(t, created, &issue)
+				if issue.State != "Todo" {
+					moved := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/work-items/"+string(issue.WorkItemID)+"/workflow", f.token, tracker.Transition{
+						Mutation:         tracker.Mutation{IdempotencyKey: "todo-" + suffix + "-" + test.name},
+						ExpectedRevision: issue.Revision,
+						State:            "Todo",
+						Reason:           "user_requested",
+					})
+					requireNativeStatus(t, moved, http.StatusOK)
+					decodeHubResponse(t, moved, &issue)
+				}
+				return issue
+			}
+
+			firstURL := "https://github.com/example-org/example-project/issues/12"
+			secondURL := "https://github.com/example-org/example-project/issues/13"
+			first := importToTodo("first", firstURL, "I_preview_source_1")
+			second := importToTodo("second", secondURL, "I_preview_source_2")
+			if first.LinkedSource == nil || second.LinkedSource == nil {
+				t.Fatalf("imported issues missing linked source: first=%+v second=%+v", first, second)
+			}
+
+			runner := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
+			runner.enroll(t)
+			worker := runner.redemption.Credential
+			descriptor := hubTestPolicy()
+			approveHubTestPolicy(t, f.service, f.base+"/policy", descriptor)
+			heartbeat := map[string]any{
+				"display_name":      runner.redemption.DisplayName,
+				"capacity":          2,
+				"version":           minimumSupportedRunnerVersion,
+				"backend_isolation": runner.redemption.BackendIsolation,
+				"capacity_configuration": runnerauth.CapacityConfig{
+					Revision:     strings.Repeat("c", 64),
+					LocalLimit:   2,
+					ClientLimit:  2,
+					RuntimeLimit: 2,
+					Manageable:   true,
+					ObservedAt:   f.service.config.Clock(),
+				},
+			}
+			requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/machines/"+string(runner.binding.MachineID)+"/heartbeat", worker, heartbeat), http.StatusOK)
+			if err := f.service.config.TenantRepository.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+				return w.ReplaceRunnerCheckoutReport(t.Context(), runnerstore.CheckoutReport{
+					OrganizationID: f.project.OrganizationID,
+					RunnerID:       string(runner.binding.RunnerID),
+					ProjectID:      f.project.ID,
+					Repository:     "example-org/example-project",
+					ReportedAt:     f.service.config.Clock(),
+				})
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			baseRepo := f.service.config.TenantRepository
+			adminDB := nativeAttemptTestDatabase(t, f)
+			token := worker
+			switch test.mode {
+			case "missing":
+				if _, err := adminDB.ExecContext(
+					t.Context(),
+					"UPDATE issues SET native_source_key=$1 WHERE organization_id=$2 AND project_id=$3 AND native_id=$4",
+					"github:"+firstURL, f.project.OrganizationID, f.project.ID, first.WorkItemID,
+				); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := adminDB.ExecContext(
+					t.Context(),
+					"DELETE FROM linked_issue_sources WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3",
+					f.project.OrganizationID, f.project.ID, first.WorkItemID,
+				); err != nil {
+					t.Fatal(err)
+				}
+			case "denied":
+				deniedID := hubapi.NewID("credential")
+				deniedSecret := hubapi.NewID("token")
+				now := time.Now().UTC().Truncate(time.Microsecond)
+				if err := baseRepo.WriteTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+					return w.CreateAccessCredential(t.Context(), accessstore.Credential{
+						OrganizationID: f.project.OrganizationID,
+						ID:             deniedID,
+						Name:           "Denied worker " + deniedID,
+						Hash:           apikey.HashToken(deniedSecret),
+						Scope:          "worker",
+						NativeOnly:     true,
+						Kind:           "service",
+						ProjectAccess:  "selected",
+						CreatedAt:      now,
+						UpdatedAt:      now,
+					})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				token = deniedSecret
+			case "mismatch":
+				snapshotRepo, ok := baseRepo.(tenantstore.SnapshotRepository)
+				if !ok {
+					t.Fatalf("tenant repository does not implement SnapshotRepository")
+				}
+				f.service.config.TenantRepository = claimPreviewLinkedSourceHookRepository{
+					Repository: baseRepo,
+					snapshot:   snapshotRepo,
+					onClaimPreviewRows: func(_ context.Context, _ tracker.ProjectID, candidates []claimstore.Candidate, rows []tenantstore.ClaimPreviewPlanRow) ([]tenantstore.ClaimPreviewPlanRow, error) {
+						var secondSource *eventstore.LinkedSource
+						for i, candidate := range candidates {
+							if candidate.WorkItemID == second.WorkItemID && rows[i].LinkedSource != nil {
+								copied := *rows[i].LinkedSource
+								secondSource = &copied
+							}
+						}
+						if secondSource == nil {
+							t.Fatalf("second candidate linked source missing in preview rows")
+						}
+						for i, candidate := range candidates {
+							if candidate.WorkItemID == first.WorkItemID {
+								rows[i].LinkedSource = secondSource
+							}
+						}
+						return rows, nil
+					},
+				}
+			}
+
+			preview := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims/preview", token, tracker.NativeCapacityPreview{
+				NativeClaim: tracker.NativeClaim{
+					PolicyID:      descriptor.ID,
+					MachineID:     runner.binding.MachineID,
+					TTLSeconds:    90,
+					ProtocolMajor: 2,
+					Capabilities:  []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability},
+				},
+			})
+			f.service.config.TenantRepository = baseRepo
+			requireNativeStatus(t, preview, test.wantStatus)
+
+			if test.wantStatus == http.StatusOK {
+				var page tracker.NativeCapacityPage
+				decodeHubResponse(t, preview, &page)
+				byID := make(map[tracker.NativeWorkItemID]tracker.NativeIssue, len(page.Items))
+				for _, item := range page.Items {
+					byID[item.WorkItemID] = item
+				}
+				gotFirst, ok := byID[first.WorkItemID]
+				if !ok {
+					t.Fatalf("preview omitted affected work item %s; got %+v", first.WorkItemID, page.Items)
+				}
+				if (gotFirst.LinkedSource != nil) != test.wantLinkedPresent {
+					t.Fatalf("first preview item linked source = %+v, want present=%t", gotFirst.LinkedSource, test.wantLinkedPresent)
+				}
+				if test.wantLinkedPresent && gotFirst.LinkedSource.Status != "complete" {
+					t.Fatalf("first preview item linked source = %+v, want complete", gotFirst.LinkedSource)
+				}
+				gotSecond, ok := byID[second.WorkItemID]
+				if !ok {
+					t.Fatalf("preview omitted second work item %s; got %+v", second.WorkItemID, page.Items)
+				}
+				if gotSecond.LinkedSource == nil || gotSecond.LinkedSource.URL != secondURL || gotSecond.LinkedSource.Status != "complete" {
+					t.Fatalf("second preview item linked source = %+v, want complete %q", gotSecond.LinkedSource, secondURL)
+				}
+			}
+		})
 	}
 }

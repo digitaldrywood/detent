@@ -2,13 +2,17 @@ package cloudentry
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -67,9 +71,13 @@ func TestAttemptDiffObjectStorage(t *testing.T) {
 		t.Fatal("refused producer uploaded a diff body")
 	}
 	checkStatus = http.StatusNoContent
+	beforeUpload := len(store.Requests())
 	stored, status, _, err := s.uploadAttemptDiff(c, organization, claims, raw)
 	if err != nil || status != 0 || !checked {
 		t.Fatalf("upload=%d %v", status, err)
+	}
+	if reqs := store.Requests()[beforeUpload:]; len(reqs) != 1 || !strings.HasPrefix(reqs[0], http.MethodPut+" ") {
+		t.Fatalf("clean diff upload object-store requests = %+v, want 1 PUT with no readback", reqs)
 	}
 	var uploaded tracker.AttemptDiffRequest
 	if err := json.Unmarshal(stored, &uploaded); err != nil {
@@ -197,4 +205,77 @@ func TestAttemptDiffObjectStorage(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunDiffBodyBatchConcurrencyAndCancellation(t *testing.T) {
+	t.Run("bounded parallel execution", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const wantMax = 16
+			const total = wantMax * 2
+			var active, peak, done atomic.Int32
+			release := make(chan struct{})
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- runDiffBodyBatch(t.Context(), total, func(ctx context.Context, _ int) error {
+					cur := active.Add(1)
+					for {
+						prev := peak.Load()
+						if cur <= prev || peak.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					select {
+					case <-release:
+					case <-ctx.Done():
+						active.Add(-1)
+						return ctx.Err()
+					}
+					active.Add(-1)
+					done.Add(1)
+					return nil
+				})
+			}()
+			synctest.Wait()
+			if got := active.Load(); got != wantMax {
+				close(release)
+				t.Fatalf("active while blocked = %d, want %d", got, wantMax)
+			}
+			close(release)
+			if err := <-errCh; err != nil {
+				t.Fatalf("runDiffBodyBatch = %v", err)
+			}
+			if done.Load() != total {
+				t.Fatalf("done = %d, want %d", done.Load(), total)
+			}
+			if got := peak.Load(); got != wantMax {
+				t.Fatalf("peak concurrency = %d, want %d", got, wantMax)
+			}
+		})
+	})
+	t.Run("joins canceled workers before returning", func(t *testing.T) {
+		var running atomic.Int32
+		started := make(chan struct{})
+		wantErr := errors.New("boom")
+		err := runDiffBodyBatch(t.Context(), diffBodyConcurrency*2, func(ctx context.Context, idx int) error {
+			running.Add(1)
+			defer running.Add(-1)
+			if idx == 0 {
+				close(started)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			if idx == 1 {
+				<-started
+				return wantErr
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("err = %v, want %v", err, wantErr)
+		}
+		if got := running.Load(); got != 0 {
+			t.Fatalf("returned with %d workers still running", got)
+		}
+	})
 }

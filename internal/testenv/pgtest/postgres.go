@@ -153,6 +153,9 @@ func (p *Template) Database(t *testing.T) *sql.DB {
 
 func (p *Template) DatabaseContext(ctx context.Context, t testing.TB) *sql.DB {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping PostgreSQL fixture test in -short mode")
+	}
 	if ctx == nil {
 		t.Fatal("PostgreSQL fixtures require an explicit context deadline")
 	}

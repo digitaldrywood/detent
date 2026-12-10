@@ -1475,8 +1475,9 @@ func workflowConfigWithProjectIdentity(
 ) workflowconfig.Config {
 	workflow.Agent.RateWindowPacing = effectiveRateWindowPacing(project, workflow)
 	workflow.ActiveHours = EffectiveActiveHours(project, workflow.ActiveHours)
+	approvedNativePolicy := workflow.Tracker.Kind == workflowconfig.TrackerHubNative && workflow.Policy.ID != ""
 	workflow = workflowConfigWithProjectPaths(project, workflow)
-	if workflow.Agent.Knowledge.Enabled {
+	if !approvedNativePolicy && workflow.Agent.Knowledge.Enabled {
 		workflow.Agent.Knowledge = workflowconfig.KnowledgeWithSources(
 			project.GlobalKnowledge,
 			project.Knowledge,
@@ -1528,7 +1529,9 @@ func workflowConfigWithProjectPaths(project globalconfig.Project, workflow workf
 	if workflow.Deliverable.Kind == workflowconfig.DeliverableArtifact {
 		workflow.Deliverable.OutputRoot = projectRelativePath(workdir, workflow.Deliverable.OutputRoot)
 	}
-	workflow.Agent.Knowledge = knowledgeWithProjectRelativePaths(workdir, workflow.Agent.Knowledge)
+	if workflow.Tracker.Kind != workflowconfig.TrackerHubNative || workflow.Policy.ID == "" {
+		workflow.Agent.Knowledge = knowledgeWithProjectRelativePaths(workdir, workflow.Agent.Knowledge)
+	}
 	return workflow
 }
 

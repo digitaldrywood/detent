@@ -46,6 +46,23 @@ func WithEnv(ctx context.Context, dir string, env []string, args ...string) (str
 	return WithEnvCapture(ctx, dir, env, true, args...)
 }
 
+func WithEnvStdout(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	return withInputCommand(ctx, dir, env, true, "", runWithSeparateStderr, args...)
+}
+
+func runWithSeparateStderr(ctx context.Context, cmd *exec.Cmd) error {
+	output := cmd.Stderr
+	stderr := &boundedLimitWriter{limit: 64 << 10}
+	cmd.Stderr = stderr
+	err := RunCommand(ctx, cmd)
+	if err != nil {
+		diagnostics, _ := stderr.snapshot()
+		_, writeErr := io.WriteString(output, diagnostics)
+		return errors.Join(err, writeErr)
+	}
+	return nil
+}
+
 func WithEnvCapture(ctx context.Context, dir string, env []string, fileOutput bool, args ...string) (string, error) {
 	return WithInput(ctx, dir, env, fileOutput, "", args...)
 }
@@ -406,13 +423,19 @@ func gitSubcommandIndex(args []string) int {
 }
 
 func prepareLocalInspection(cmd *exec.Cmd) {
-	args := append([]string{}, cmd.Args[:3]...)
-	args = append(args, "--no-pager", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false")
-	if cmd.Args[3] == "diff" {
-		args = append(args, "diff", "--no-ext-diff", "--no-textconv", "--submodule=short")
-		cmd.Args = append(args, cmd.Args[4:]...)
-	} else {
-		cmd.Args = append(args, cmd.Args[3:]...)
+	pos := 3
+	if len(cmd.Args) < 4 || cmd.Args[1] != "-C" {
+		pos = 1
+	}
+	if len(cmd.Args) > pos {
+		args := append([]string{}, cmd.Args[:pos]...)
+		args = append(args, "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath="+os.DevNull, "-c", "log.showSignature=false")
+		if cmd.Args[pos] == "diff" {
+			args = append(args, "diff", "--no-ext-diff", "--no-textconv", "--submodule=short")
+			cmd.Args = append(args, cmd.Args[pos+1:]...)
+		} else {
+			cmd.Args = append(args, cmd.Args[pos:]...)
+		}
 	}
 	cmd.Env = append(cmd.Environ(), "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1", "GIT_OPTIONAL_LOCKS=0")
 }
@@ -436,9 +459,12 @@ func WithDiffInspection(ctx context.Context, path, index, head string, inspect f
 		return err
 	}
 	objects = strings.TrimSuffix(objects, "\n")
-	shared, err := ReadPublicationSource(ctx, path, "rev-parse", "--path-format=absolute", "--shared-index-path")
-	if err != nil {
-		return err
+	var shared string
+	if index != "" {
+		shared, err = ReadPublicationSource(ctx, path, "rev-parse", "--path-format=absolute", "--shared-index-path")
+		if err != nil {
+			return err
+		}
 	}
 	scratch, err := Scratch()
 	if err != nil {
@@ -452,6 +478,14 @@ func WithDiffInspection(ctx context.Context, path, index, head string, inspect f
 	if _, err := withCommandEnvironment(ctx, scratch, nil, false, "", runLocalInspection, "init", "--bare", "--template=", "--object-format="+format); err != nil {
 		return err
 	}
+	if err := copyShallowBoundary(filepath.Dir(objects), scratch); err != nil {
+		return err
+	}
+	if ValidHead(head) {
+		if err := os.WriteFile(filepath.Join(scratch, "HEAD"), []byte(head+"\n"), 0o600); err != nil {
+			return err
+		}
+	}
 	if shared = strings.TrimSuffix(shared, "\n"); shared != "" {
 		data, err := os.ReadFile(shared)
 		if err != nil {
@@ -461,16 +495,29 @@ func WithDiffInspection(ctx context.Context, path, index, head string, inspect f
 			return err
 		}
 	}
-	env := append(IsolatedEnvironment(), "GIT_DIR="+scratch, "GIT_WORK_TREE="+path, "GIT_INDEX_FILE="+index,
+	env := append(IsolatedEnvironment(), "GIT_DIR="+scratch, "GIT_WORK_TREE="+path,
 		"GIT_ALTERNATE_OBJECT_DIRECTORIES="+strconv.Quote(objects), "GIT_ATTR_NOSYSTEM=1")
+	if index != "" {
+		env = append(env, "GIT_INDEX_FILE="+index)
+	}
 	options := []string{"-c", "core.excludesFile=" + filepath.Join(filepath.Dir(objects), "info", "exclude")}
 	return inspect(commandshell.WithCommandStarter(ctx, func(ctx context.Context, cmd *exec.Cmd) (func() error, error) {
-		cmd.Env = env
-		if cmd.Args[3] == "diff" {
-			cmd.Args = slices.Insert(cmd.Args, 4, "--ignore-submodules=dirty")
+		cmdEnv := env
+		if slices.Contains(cmd.Env, "GIT_LITERAL_PATHSPECS=1") {
+			cmdEnv = append(slices.Clone(env), "GIT_LITERAL_PATHSPECS=1")
+		}
+		cmd.Env = cmdEnv
+		pos := 3
+		if len(cmd.Args) < 4 || cmd.Args[1] != "-C" {
+			pos = 1
+		}
+		if len(cmd.Args) > pos && cmd.Args[pos] == "diff" {
+			cmd.Args = slices.Insert(cmd.Args, pos+1, "--ignore-submodules=dirty")
 		}
 		prepareLocalInspection(cmd)
-		cmd.Args = slices.Insert(cmd.Args, 3, options...)
+		if len(cmd.Args) > pos {
+			cmd.Args = slices.Insert(cmd.Args, pos, options...)
+		}
 		return procgroup.StartLocalInspection(ctx, cmd)
 	}))
 }

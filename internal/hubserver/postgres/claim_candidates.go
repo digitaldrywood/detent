@@ -206,7 +206,6 @@ func (s *session) CandidatePage(ctx context.Context, query claimstore.CandidateQ
 	const order = "(CASE WHEN @runner THEN lane ELSE 0 END),priority,aging,(CASE WHEN @runner THEN 0 ELSE landing END),created,state_rank,label_rank,unblocker_rank,rank,native_id"
 	const statement = `WITH candidates AS (
  SELECT i.id,i.revision,i.number,i.native_id,lower(trim(ws.name)) AS state,f.author_login,f.repository,f.assignees,
- ARRAY(SELECT l.label FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id ORDER BY l.label) AS labels,
  COALESCE(q.rank,'') AS rank,CASE WHEN q.priority_override BETWEEN 0 AND 3 THEN q.priority_override+1 ELSE 5 END::bigint AS priority,
  CASE WHEN @rankStates THEN COALESCE(array_position(@statePriority::text[],lower(trim(ws.name))),2147483647) ELSE 0 END::bigint AS state_rank,
  CASE WHEN @rankLabels THEN COALESCE((SELECT min(array_position(@labelPriority::text[],lower(btrim(l.label)))) FROM issue_labels l
@@ -214,7 +213,8 @@ func (s *session) CandidatePage(ctx context.Context, query claimstore.CandidateQ
  CASE WHEN ps.aging_enabled THEN -LEAST(3,GREATEST(0,FLOOR(EXTRACT(EPOCH FROM (@availableAt::timestamptz-COALESCE(f.dispatch_wait_since,@availableAt)))/86400)::bigint)) ELSE 0 END AS aging,
  CASE WHEN lower(trim(ws.name))='merging' THEN 0 ELSE 1 END::bigint AS landing,
  CASE WHEN p.profile='github_compatible' AND lower(trim(ws.name))='merging' THEN 0 WHEN lower(trim(ws.name))='rework' THEN 1 WHEN lower(trim(ws.name))='in progress' THEN 2 ELSE 3 END::bigint AS lane,
- i.native_created_at AS created,f.dispatch_wait_since,(SELECT count(*) FROM issue_dependencies d JOIN issues dependent ON dependent.organization_id=d.organization_id AND dependent.project_id=d.dependent_project_id AND dependent.id=d.dependent_issue_id JOIN project_workflow_states dependent_state ON dependent_state.organization_id=dependent.organization_id AND dependent_state.project_id=dependent.project_id AND dependent_state.name=dependent.workflow_state_name WHERE d.organization_id=i.organization_id AND d.blocker_project_id=i.project_id AND d.blocker_issue_id=i.id AND dependent.archived=false AND dependent_state.terminal=false) AS unblockers,
+ i.native_created_at AS created,f.dispatch_wait_since,
+ CASE WHEN @prioritizeUnblockers THEN (SELECT count(*) FROM issue_dependencies d JOIN issues dependent ON dependent.organization_id=d.organization_id AND dependent.project_id=d.dependent_project_id AND dependent.id=d.dependent_issue_id JOIN project_workflow_states dependent_state ON dependent_state.organization_id=dependent.organization_id AND dependent_state.project_id=dependent.project_id AND dependent_state.name=dependent.workflow_state_name WHERE d.organization_id=i.organization_id AND d.blocker_project_id=i.project_id AND d.blocker_issue_id=i.id AND dependent.archived=false AND dependent_state.terminal=false) ELSE 0::bigint END AS unblockers,
  ((@unclassified OR (@recordedRecovery AND @item<>'' AND lower(trim(ws.name))='blocked')) AND ` + unclassifiedSource + `) AS source_unclassified
  FROM issues i JOIN projects p ON p.organization_id=i.organization_id AND p.id=i.project_id
  JOIN project_settings ps ON ps.organization_id=p.organization_id AND ps.project_id=p.id
@@ -248,16 +248,24 @@ func (s *session) CandidatePage(ctx context.Context, query claimstore.CandidateQ
  AND (cardinality(@states::text[])=0 OR lower(trim(ws.name))=ANY(@states) OR eligibility.recorded_recovery OR eligibility.landing_recovery)
  AND (cardinality(@authors::text[])=0 OR f.author_login=ANY(@authors))
  AND (cardinality(@repositories::text[])=0 OR f.repository=ANY(@repositories))
- AND (NOT @filterAssignees OR f.assignees && @assignees::text[])
+ AND (CASE WHEN @filterAssignees THEN f.assignees && @assignees::text[] WHEN @runner AND NOT @includeAssigned THEN coalesce(cardinality(f.assignees),0)=0 ELSE true END)
  AND NOT EXISTS (SELECT 1 FROM unnest(@includeLabels::text[]) required(label) WHERE NOT EXISTS
  (SELECT 1 FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id AND lower(btrim(l.label))=required.label))
  AND NOT EXISTS(SELECT 1 FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id AND lower(btrim(l.label))=ANY(@excludeLabels::text[]))
  AND (@item::text='' OR i.native_id=@item) AND (coalesce(cardinality(@items::text[]),0)=0 OR i.native_id=ANY(@items))
- ), ranked AS (SELECT candidates.*,CASE WHEN @prioritizeUnblockers THEN -unblockers ELSE 0 END AS unblocker_rank FROM candidates)
- SELECT id,revision,number,native_id,state,author_login,repository,assignees,labels,rank,priority,state_rank,label_rank,aging,landing,lane,created,dispatch_wait_since,unblockers,unblocker_rank,source_unclassified
+ ), ranked AS (SELECT candidates.*,CASE WHEN @prioritizeUnblockers THEN -unblockers ELSE 0 END AS unblocker_rank FROM candidates),
+ page AS MATERIALIZED (
+ SELECT id,revision,number,native_id,state,author_login,repository,assignees,rank,priority,state_rank,label_rank,aging,landing,lane,created,dispatch_wait_since,unblockers,unblocker_rank,source_unclassified
  FROM ranked WHERE @afterItem::text='' OR (` + order + `) > (CASE WHEN @runner THEN @afterLane::bigint ELSE 0 END,@afterPriority::bigint,@afterAging::bigint,
  CASE WHEN @runner THEN 0 ELSE @afterLanding::bigint END,@afterCreated::timestamptz,@afterState::bigint,@afterLabel::bigint,@afterUnblocker::bigint,@afterRank::text,@afterItem)
- ORDER BY ` + order + ` LIMIT @limit`
+ ORDER BY ` + order + ` LIMIT @limit
+ )
+ SELECT page.id,page.revision,page.number,page.native_id,page.state,page.author_login,page.repository,page.assignees,
+ ARRAY(SELECT l.label FROM issue_labels l WHERE l.organization_id=@org AND l.project_id=@project AND l.work_item_id=page.native_id ORDER BY l.label) AS labels,
+ page.rank,page.priority,page.state_rank,page.label_rank,page.aging,page.landing,page.lane,page.created,page.dispatch_wait_since,
+ CASE WHEN @prioritizeUnblockers THEN page.unblockers ELSE (SELECT count(*) FROM issue_dependencies d JOIN issues dependent ON dependent.organization_id=d.organization_id AND dependent.project_id=d.dependent_project_id AND dependent.id=d.dependent_issue_id JOIN project_workflow_states dependent_state ON dependent_state.organization_id=dependent.organization_id AND dependent_state.project_id=dependent.project_id AND dependent_state.name=dependent.workflow_state_name WHERE d.organization_id=@org AND d.blocker_project_id=@project AND d.blocker_issue_id=page.id AND dependent.archived=false AND dependent_state.terminal=false) END AS unblockers,
+ page.unblocker_rank,page.source_unclassified
+ FROM page ORDER BY ` + order
 	rows, err := s.db.Query(ctx, statement, pgx.NamedArgs{
 		"org": s.organization, "project": query.ProjectID, "scope": query.Scope, "workspace": query.WorkspaceLane,
 		"rankStates": len(query.StatePriority) > 0, "statePriority": normalizedClaimValues(query.StatePriority),
@@ -267,7 +275,7 @@ func (s *session) CandidatePage(ctx context.Context, query claimstore.CandidateQ
 		"excludeSatisfied": !query.IncludeLeasedAnchor && query.WorkItemID == "" || query.ExcludeSatisfiedAnchor,
 		"states":           normalizedClaimValues(query.States), "authors": normalizedClaimValues(query.Authors), "repositories": normalizedClaimValues(query.Repositories),
 		"filterAssignees": len(query.Assignees) > 0, "assignees": normalizedClaimValues(query.Assignees), "includeLabels": normalizedClaimValues(query.IncludeLabels), "excludeLabels": normalizedClaimValues(query.ExcludeLabels),
-		"item": query.WorkItemID, "items": query.WorkItemIDs, "runner": query.RunnerSelection, "runnerID": query.RunnerID, "prioritizeUnblockers": query.PrioritizeUnblockers,
+		"item": query.WorkItemID, "items": query.WorkItemIDs, "runner": query.RunnerSelection, "includeAssigned": query.IncludeAssigned, "runnerID": query.RunnerID, "prioritizeUnblockers": query.PrioritizeUnblockers,
 		"afterItem": query.After.WorkItemID, "afterLane": query.After.LaneRank, "afterPriority": query.After.Priority, "afterAging": query.After.AgingBoost,
 		"afterLanding": query.After.LandingRank, "afterCreated": query.After.Created, "afterState": query.After.StateRank, "afterLabel": query.After.LabelRank,
 		"afterUnblocker": query.After.UnblockerRank, "afterRank": query.After.Rank, "limit": query.Limit,

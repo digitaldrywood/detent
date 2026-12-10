@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -13,12 +14,13 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
+	"github.com/digitaldrywood/detent/internal/runner/approvedinputs"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 type planLimitsExecution struct {
-	stubExecution
+	recordingUsageExecution
 	requirement providercapacity.Requirement
 }
 
@@ -236,5 +238,42 @@ func TestPlanPhaseAgentHonorsConfiguredMaxTurns(t *testing.T) {
 	}
 	if !captured.ReadOnly || captured.TextOnly || captured.MaxTurns != 20 {
 		t.Fatalf("plan turn request = %+v, want ReadOnly=true TextOnly=false MaxTurns=20", captured)
+	}
+}
+
+func TestPlanPhaseAgentReportsApprovedPricing(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		startup budget.PricingTable
+	}{
+		{name: "built-in startup", startup: budget.DefaultPricingTable()},
+		{name: "conflicting startup", startup: budget.PricingTable{"planner-model": {USDPerInputToken: 0.9}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			workflow := config.Workflow{Config: config.Config{Agents: config.Agents{Routes: []config.AgentRoute{
+				{Name: "plan", Role: RolePlan, Backend: "codex", Model: "planner-model", Default: true},
+			}}}}
+			r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: workflow,
+				Workspace: &fakeWorkspaceBackend{info: workspace.Info{Path: dir}}, AgentBackend: &approvedInputTestBackend{}, Pricing: tc.startup})
+			if err != nil {
+				t.Fatal(err)
+			}
+			execution := &planLimitsExecution{}
+			ctx := approvedinputs.WithPricing(t.Context(), budget.PricingTable{"planner-model": {
+				USDPerInputToken: 0.002, USDPerCachedInputToken: 0.0002, USDPerOutputToken: 0.02,
+			}})
+			_, runtime, _, _ := r.runtimeSnapshot()
+			generate, _, err := r.planPhaseAgent(ctx, RunRequest{Execution: execution}, workflow, runtime, workspace.Info{Path: dir}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := generate(ctx, "Draft the plan."); err != nil {
+				t.Fatal(err)
+			}
+			if len(execution.entries) != 1 || math.Abs(execution.entries[0].CostEstimate-1.002) > 0.00000001 {
+				t.Fatalf("Hub usage = %+v, want one approved estimate of 1.002", execution.entries)
+			}
+		})
 	}
 }

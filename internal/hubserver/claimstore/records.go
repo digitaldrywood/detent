@@ -37,6 +37,7 @@ type CandidateQuery struct {
 	ExcludeLabels             []string
 	WorkspaceLane             bool
 	RunnerSelection           bool
+	IncludeAssigned           bool
 	RunnerID                  string
 	PrioritizeUnblockers      bool
 	StatePriority             []string

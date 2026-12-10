@@ -172,6 +172,16 @@ func TestDiagnostic(t *testing.T) {
 				"panic: test timed out after 10m0s\n\trunning tests:\n\t\tTestProviderEligibility (6s)\n\t\tTestProviderEligibility/beyond_project_quota (6s)\n\ngoroutine 1 [running]:\n" +
 				"FAIL\tgithub.com/example-org/example-project/internal/hub\t601.021s\nFAIL\n",
 				want: []string{"Error: dashboard API is unreachable\n", "--- FAIL: TestStoreRefresh (0.02s)\n", "panic: test timed out after 10m0s\n", "\trunning tests:\n", "\t\tTestProviderEligibility/beyond_project_quota (6s)\n", "FAIL\tgithub.com/example-org/example-project/internal/hub\t601.021s\n"}, chained: true},
+			{name: "non-colon diagnostic patterns survive precheck", input: strings.Repeat("ordinary output line\n", 4000) +
+				"ELIFECYCLE Command failed\n" +
+				"ERROR in main.ts\n" +
+				"npm error code 1\n" +
+				"Failed to compile\n" +
+				"check-fast-stage exit_status=2\n" +
+				"MIGRATION ORDERING CONFLICT DETECTED!\n" +
+				"ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL\n" +
+				strings.Repeat("ordinary trailing line\n", 4000),
+				want: []string{"ELIFECYCLE Command failed\n", "ERROR in main.ts\n", "npm error code 1\n", "Failed to compile\n", "check-fast-stage exit_status=2\n", "MIGRATION ORDERING CONFLICT DETECTED!\n", "ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL\n"}},
 		} {
 			t.Run(fmt.Sprintf("%s/%d", test.name, limit), func(t *testing.T) {
 				got, truncated := Diagnostic(test.input, limit)

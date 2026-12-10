@@ -186,7 +186,7 @@ func BuildRateBaseline(now time.Time, p RateProject) RateBaseline {
 		return b
 	}
 	for _, t := range p.Timelines {
-		if t.Issue.Partial {
+		if t.Issue.Partial || t.Issue.HumanAssigned {
 			continue
 		}
 		for _, span := range t.Spans {
@@ -652,7 +652,7 @@ func healthStallFindings(now time.Time, p RateProject, b RateBaseline) []Finding
 	}
 	out := []Finding{}
 	for _, t := range p.Timelines {
-		if t.Issue.Partial || !slices.Contains([]string{"In Progress", "Rework", "Merging"}, t.State) {
+		if t.Issue.Partial || t.Issue.HumanAssigned || !slices.Contains([]string{"In Progress", "Rework", "Merging"}, t.State) {
 			continue
 		}
 		last := t.Entered
@@ -712,7 +712,7 @@ func healthCapacityFindings(now time.Time, p RateProject, b RateBaseline) []Find
 	waits := [2][]float64{}
 	depth := 0
 	for _, t := range p.Timelines {
-		if t.Issue.Partial {
+		if t.Issue.Partial || t.Issue.HumanAssigned {
 			continue
 		}
 		if t.State == "Todo" {
@@ -785,7 +785,7 @@ func healthThroughputFinding(now time.Time, p RateProject, b RateBaseline) (Find
 	if b.ThroughputSamples < BaselineSamples {
 		waiting := 0
 		for _, t := range p.Timelines {
-			if !t.Issue.Partial && slices.Contains([]string{"Todo", "In Progress", "Rework", "Merging"}, t.State) && !t.Entered.IsZero() && !t.Entered.After(now.Add(-LongWindow)) {
+			if !t.Issue.Partial && !t.Issue.HumanAssigned && slices.Contains([]string{"Todo", "In Progress", "Rework", "Merging"}, t.State) && !t.Entered.IsZero() && !t.Entered.After(now.Add(-LongWindow)) {
 				waiting++
 			}
 		}

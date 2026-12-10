@@ -44,7 +44,7 @@ func (e nativeOperatorExecutor) ListTools(ctx context.Context) ([]operatortool.D
 		}
 		definition, _ := operatortool.Lookup(operatortool.ExplainItem)
 		definitions = append(definitions, definition)
-		for _, name := range []string{operatortool.BoardState, operatortool.Dashboard, operatortool.WorkBoard} {
+		for _, name := range []string{operatortool.BoardState, operatortool.Dashboard, operatortool.WorkBoard, operatortool.WaitForChanges} {
 			definition, _ := operatortool.Lookup(name)
 			definitions = append(definitions, definition)
 		}
@@ -81,6 +81,9 @@ func (e nativeOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 	}
 	if call.Name == operatortool.WorkBoard {
 		return e.service.executeWorkBoard(ctx, call)
+	}
+	if call.Name == operatortool.WaitForChanges {
+		return e.service.executeWaitForChanges(ctx, call)
 	}
 	if operatortool.IsAttachmentTool(call.Name) && call.Name != operatortool.UploadAttachment {
 		return e.attachmentOperation(ctx, call)
@@ -242,7 +245,7 @@ func (e nativeOperatorExecutor) Execute(ctx context.Context, call operatortool.C
 			}
 			priority = &level
 		}
-		raw, err = e.service.operatorCreateNativeWork(ctx, scope, tracker.CreateIssue{Mutation: tracker.MutationForContext(ctx, ""), GitHubIssueURL: create.GitHubIssueURL, ChallengeToken: create.ChallengeToken, NotDuplicateOf: create.NotDuplicateOf, Type: create.Type, ReportContext: create.ReportContext, Title: create.Title, Body: create.Description, State: create.State, Labels: create.Labels, Priority: priority})
+		raw, err = e.service.operatorCreateNativeWork(ctx, scope, tracker.CreateIssue{Mutation: tracker.MutationForContext(ctx, ""), GitHubIssueURL: create.GitHubIssueURL, ChallengeToken: create.ChallengeToken, NotDuplicateOf: create.NotDuplicateOf, RelatedTo: create.RelatedTo, Type: create.Type, ReportContext: create.ReportContext, Title: create.Title, Body: create.Description, State: create.State, Labels: create.Labels, Assignees: create.Assignees, Priority: priority})
 	} else if operatortool.IsWorkTool(call.Name) {
 		metadata.ResourceID = request.Identifier
 		if definition.Annotations.ReadOnly {

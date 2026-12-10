@@ -1377,3 +1377,97 @@ func TestRunnerSetupFailuresResolvesWhenOnlyBaselineAttemptsArePartial(t *testin
 		}
 	}
 }
+
+func TestHealthDetectorRecordsTickAndResolvesTerminalWorkItemFindings(t *testing.T) {
+	clock := hubtest.NewClock(time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC))
+	h := hubfixture.Open(t, hubfixture.Config{Clock: clock.Now})
+	fixture := hubfixture.NewNative(t, h, hubfixture.Primary, "Example health tick recovery")
+
+	// Create three work items: one Done, one Archived, one Active (In Progress).
+	if err := h.Repository.WriteTenant(t.Context(), hubfixture.Primary, corestore.Serving, func(writer tenantstore.Writer) error {
+		for _, item := range []corestore.WorkItem{
+			{OrganizationID: hubfixture.Primary, ProjectID: fixture.Project.ID, NativeID: "wi_done_unproductive", Number: 101, Title: "Done item", WorkflowStateName: new("Done")},
+			{OrganizationID: hubfixture.Primary, ProjectID: fixture.Project.ID, NativeID: "wi_archived_unproductive", Number: 102, Title: "Archived item", WorkflowStateName: new("In Progress"), Archived: true},
+			{OrganizationID: hubfixture.Primary, ProjectID: fixture.Project.ID, NativeID: "wi_active_unproductive", Number: 103, Title: "Active item", WorkflowStateName: new("In Progress")},
+		} {
+			if _, err := writer.CreateWorkItem(t.Context(), item); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	maintainer := testHealthMaintainer(h)
+	budget := hubmaintenance.Budget{Items: hubmaintenance.ItemLimit, Bytes: hubmaintenance.ByteLimit}
+	tenant := hubmaintenance.Tenant{Organization: string(hubfixture.Primary), Generation: 1}
+	openedAt := clock.Now().Add(-24 * time.Hour)
+
+	doneUnproductive := healthsignals.NewFinding("unproductive_attempts", "human", "work_item", "wi_done_unproductive", "3 consecutive attempts ended with the same failure.", "Inspect", []string{string(fixture.Project.ID)}, healthsignals.Evidence{})
+	archivedUnproductive := healthsignals.NewFinding("unproductive_attempts", "human", "work_item", "wi_archived_unproductive", "3 consecutive attempts ended with the same failure.", "Inspect", []string{string(fixture.Project.ID)}, healthsignals.Evidence{})
+	activeUnproductive := healthsignals.NewFinding("unproductive_attempts", "human", "work_item", "wi_active_unproductive", "3 consecutive attempts ended with the same failure.", "Inspect", []string{string(fixture.Project.ID)}, healthsignals.Evidence{})
+	doneCost := healthsignals.NewFinding("cost_anomaly", "flow", "work_item", "wi_done_unproductive", "Completed item cost exceeded baseline.", "Inspect", []string{string(fixture.Project.ID)}, healthsignals.Evidence{})
+
+	for _, finding := range []healthsignals.Finding{doneUnproductive, archivedUnproductive, activeUnproductive, doneCost} {
+		if err := maintainer.PublishEvaluationScope(
+			budget.Context(t.Context(), tenant),
+			hubfixture.Primary,
+			openedAt,
+			[]healthsignals.Finding{finding},
+			healthsignals.EvaluationScope{
+				Projects:     map[tracker.ProjectID]bool{fixture.Project.ID: true},
+				Fingerprints: map[string]bool{finding.Fingerprint: true},
+			},
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Verify MaintainRetiredSubjects resolves Done/Archived unproductive_attempts
+	// while preserving Active unproductive_attempts and Done cost_anomaly.
+	var after string
+	var wait healthsignals.ProjectWaitCursor
+	if err := maintainer.MaintainRetiredSubjects(budget.Context(t.Context(), tenant), hubfixture.Primary, &after, &wait, hubmaintenance.ItemLimit); err != nil {
+		t.Fatal(err)
+	}
+	for range 6 {
+		if _, err := maintainer.MaintainPage(budget.Context(t.Context(), tenant), hubfixture.Primary); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	retiredPage := readHealthFindingsHTTP(t, h.Handler(), fixture.Base, "open")
+	retiredOpen := map[string]bool{}
+	for _, item := range retiredPage.Items {
+		retiredOpen[item.Fingerprint] = true
+	}
+	if retiredOpen[doneUnproductive.Fingerprint] {
+		t.Error("expected unproductive_attempts on Done work item to auto-resolve")
+	}
+	if retiredOpen[archivedUnproductive.Fingerprint] {
+		t.Error("expected unproductive_attempts on Archived work item to auto-resolve")
+	}
+	if !retiredOpen[activeUnproductive.Fingerprint] {
+		t.Error("expected unproductive_attempts on Active work item to remain open during retired-subject sweep")
+	}
+	if !retiredOpen[doneCost.Fingerprint] {
+		t.Error("expected cost_anomaly on Done work item to remain open")
+	}
+
+	// Run the full health maintenance scheduler and confirm last_tick_at is persisted.
+	scheduler, err := hubmaintenance.New(maintenanceTenantRegistry{{Organization: string(hubfixture.Primary), Generation: 1}}, []hubmaintenance.Feature{h.Service.HealthPageMaintenanceFeature()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 12 {
+		if err := scheduler.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	page := readHealthFindingsHTTP(t, h.Handler(), fixture.Base, "open")
+	if page.LastTickAt == nil || !page.LastTickAt.Equal(clock.Now()) {
+		t.Fatalf("last_tick_at = %v, want %v", page.LastTickAt, clock.Now())
+	}
+}

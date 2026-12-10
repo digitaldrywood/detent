@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	commandshell "github.com/digitaldrywood/detent/internal/shell"
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/workspace/internal/workpath"
 
 	"github.com/digitaldrywood/detent/internal/procstart"
@@ -528,7 +528,7 @@ func lsofWorkspaceProcessIDs(ctx context.Context, path string) ([]int, error) {
 	// outlives every scan deadline; -d cwd alone is one row per process.
 	// -O disables lsof's per-operation fork timeout machinery: on macOS its
 	// global filesystem lookup overhead can exhaust the deadline before output.
-	output, err := lsofOutput(ctx, "-O", "-w", "-d", "cwd", "-F", "pn")
+	output, err := lsofOutput(ctx, "-n", "-P", "-O", "-w", "-b", "-d", "cwd", "-F", "pn")
 	if err != nil && len(output) == 0 {
 		if lsofNoMatches(err) {
 			return nil, nil
@@ -600,7 +600,7 @@ func workspaceScanOutput(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 		hasDeadline = true
 	}
 	contextAtStart := fmt.Sprint(ctx.Err())
-	wait, startErr := commandshell.StartCommand(ctx, cmd)
+	wait, startErr := procgroup.StartLocalInspection(ctx, cmd)
 	startElapsed := time.Since(started)
 	if startErr != nil {
 		return nil, fmt.Errorf("workspace scan command stage=start start_elapsed=%s deadline_set=%t deadline_remaining=%s context_at_start=%v context_error=%v: %w",

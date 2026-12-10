@@ -80,6 +80,10 @@ func NewFilesystem(opts FilesystemOptions) (*Filesystem, error) {
 	}, nil
 }
 
+func (f *Filesystem) ProjectSourcePath() string {
+	return f.sourceRoot
+}
+
 func (f *Filesystem) Create(ctx context.Context, issue Issue) (Info, error) {
 	if issue.RequireCheckpoint {
 		return Info{}, fmt.Errorf("%w: filesystem workspace cannot restore a Git checkpoint", ErrCheckpointUnsafe)

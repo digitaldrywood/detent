@@ -51,8 +51,9 @@ const SidebarDataContext = React.createContext<SidebarShellData | null>(null);
 export type ProjectCounts = Readonly<Record<string, { running: number; blocked: number }>>;
 const ProjectCountsContext = React.createContext<{ counts: ProjectCounts; setCounts: React.Dispatch<React.SetStateAction<ProjectCounts>> } | null>(null);
 
-export function SidebarDataProvider({ value, children }: { value: SidebarShellData | null; children: React.ReactNode }): React.ReactElement {
-  const [counts, setCounts] = React.useState<ProjectCounts>({});
+export function SidebarDataProvider({ value, counts: providedCounts, children }: { value: SidebarShellData | null; counts?: ProjectCounts; children: React.ReactNode }): React.ReactElement {
+  const [publishedCounts, setCounts] = React.useState<ProjectCounts>({});
+  const counts = providedCounts ?? publishedCounts;
   const context = React.useMemo(() => ({ counts, setCounts }), [counts]);
   return <SidebarDataContext.Provider value={value}><ProjectCountsContext.Provider value={context}>{children}</ProjectCountsContext.Provider></SidebarDataContext.Provider>;
 }

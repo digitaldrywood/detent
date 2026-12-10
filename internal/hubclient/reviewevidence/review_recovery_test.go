@@ -524,7 +524,7 @@ func runReviewRecovery(t *testing.T, factories scenariotest.Constructors) {
 					change := publishedSource()
 					capture := gitrepo.ReplacementSource(t, source, change.BaseSHA)
 					replacement := h.PublishCaptured(t, current.WorkItemID, change.ChangeID, capture.Source.HeadSHA, &capture, change.VersionID, change.BaseSHA)
-					handoff.CheckReplacement(t, deadline, req, h.Admin, replacement, h.Scheduler, scenariotest.SetSchedulerNow)
+					handoff.CheckReplacement(t, deadline, req, h.Admin, replacement)
 					return
 				}
 				handoff.CheckRestored(t, req, freshScheduler(), h.Admin, scenariotest.SetSchedulerNow)

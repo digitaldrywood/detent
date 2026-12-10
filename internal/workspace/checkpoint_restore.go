@@ -117,18 +117,18 @@ func (l *LocalGit) fetchCheckpointRef(ctx context.Context, ref *CheckpointRef) e
 			return err
 		}
 	}
-	kind, err := l.runGit(ctx, "cat-file", "-t", ref.TreeSHA)
+	kind, err := readGitAt(ctx, l.sourceRoot, "cat-file", "-t", ref.TreeSHA)
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(kind) == "blob" {
 		return fmt.Errorf("%w: %w", ErrCheckpointUnsafe, errLegacyPausedRebaseCheckpoint)
 	}
-	tree, err := l.runGit(ctx, "rev-parse", ref.CommitSHA+"^{tree}")
+	tree, err := readGitAt(ctx, l.sourceRoot, "rev-parse", ref.CommitSHA+"^{tree}")
 	if err != nil || strings.TrimSpace(tree) != ref.TreeSHA {
 		return errors.Join(errors.New("checkpoint commit differs from its recorded tree"), err)
 	}
-	parent, err := l.runGit(ctx, "rev-parse", ref.CommitSHA+"^1")
+	parent, err := readGitAt(ctx, l.sourceRoot, "rev-parse", ref.CommitSHA+"^1")
 	if err != nil {
 		return fmt.Errorf("read checkpoint head: %w", err)
 	}

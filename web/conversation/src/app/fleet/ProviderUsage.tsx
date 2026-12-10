@@ -2,6 +2,7 @@ import React from "react";
 import { Link } from "@tanstack/react-router";
 import { RotateCwIcon } from "lucide-react";
 import { Badge } from "../../components/ui/badge.tsx";
+import { Popover, PopoverPopup, PopoverTrigger } from "../../components/ui/popover.tsx";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../components/ui/tooltip.tsx";
 import type { ProviderCapacity } from "../../contracts/account.ts";
 import { cn } from "../../lib/utils.ts";
@@ -261,10 +262,26 @@ function providerFreshnessInfo(capacity: ProviderCapacity, current: number): { s
 }
 
 function Hint({ label, children, className }: { readonly label: string; readonly children: React.ReactNode; readonly className?: string }): React.ReactElement {
-  return <Tooltip>
-    <TooltipTrigger render={<span className={cn("inline-flex items-center gap-1", className)} tabIndex={0} aria-label={label} />}>{children}</TooltipTrigger>
-    <TooltipPopup side="top">{label}</TooltipPopup>
-  </Tooltip>;
+  const [pinned, setPinned] = React.useState(false);
+  const [preview, setPreview] = React.useState(false);
+  return (
+    <Tooltip disabled={pinned} open={preview && !pinned} onOpenChange={setPreview}>
+      <Popover open={pinned} onOpenChange={setPinned}>
+        <TooltipTrigger
+          render={
+            <PopoverTrigger
+              nativeButton={false}
+              render={<span className={cn("inline-flex cursor-pointer touch-manipulation items-center gap-1", className)} tabIndex={0} aria-label={label} />}
+            />
+          }
+        >
+          {children}
+        </TooltipTrigger>
+        <TooltipPopup side="top" className="max-w-[calc(100vw-2rem)]">{label}</TooltipPopup>
+        <PopoverPopup side="top" initialFocus={false} finalFocus={false} tooltipStyle className="max-w-[calc(100vw-2rem)]">{label}</PopoverPopup>
+      </Popover>
+    </Tooltip>
+  );
 }
 
 function UsageMeterBar({
@@ -385,6 +402,8 @@ export function ProviderCapacityCell({
   readonly now?: number;
 }): React.ReactElement {
   useNowMinute();
+  const [pinned, setPinned] = React.useState(false);
+  const [preview, setPreview] = React.useState(false);
   const current = now ?? Date.now();
   const windows = capacity.billing === "api_key" ? [] : capacity.usage_windows ?? [];
   const freshness = providerFreshnessInfo(capacity, current);
@@ -393,137 +412,171 @@ export function ProviderCapacityCell({
   if (capacity.account_label) summaryParts.push(capacity.account_label);
   if (aliases.length > 0) summaryParts.push(`${aliases.length === 1 ? "Alias" : "Aliases"}: ${aliases.join(", ")}`);
   const cellAriaLabel = `${capacity.backend} · ${summaryParts.join(" · ")}`;
-
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <div
-            tabIndex={0}
-            data-testid="provider-capacity-item"
-            aria-label={cellAriaLabel}
-            className="inline-flex min-w-0 flex-col gap-1 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          />
-        }
-      >
-        {showRunnerName ? (
-          <span className="max-w-32 truncate text-[11px] text-muted-foreground">{runnerName}</span>
-        ) : null}
-        {capacity.billing === "api_key" ? (
-          <Link
-            to="/usage"
-            aria-label="View runner-reported API spend in Usage"
-            className="text-muted-foreground hover:underline"
-          >
-            API key
-          </Link>
-        ) : windows.length > 0 ? (
-          <div className="flex flex-col gap-1">
-            {windows.map((window) => {
-              const { stale, unknown, atRisk } = windowStatus(capacity, window, current);
-              const percent = window.percent_used;
-              const displayPercent = percent === undefined ? undefined : Math.round(percent);
-              const elapsed = windowElapsedPercent(window, current);
-              const dimmed = stale || unknown;
-              const tone = usageBarTone(percent, dimmed, elapsed);
-              const usage = `${window.kind.replaceAll("_", " ")} · ${displayPercent === undefined ? "Usage unknown" : `${displayPercent}% used`}${atRisk ? " · At risk" : stale ? " · Stale" : unknown ? " · Unknown" : ""}`;
-              return (
-                <div
-                  key={window.kind}
-                  data-usage-window={window.kind}
-                  className="grid grid-cols-[1.5rem_4.5rem_2.25rem_2rem] items-center gap-x-1.5 text-[11px] leading-tight"
-                >
-                  <span className="text-muted-foreground/80">{usageWindowShortLabel(window.kind)}</span>
-                  <UsageMeterBar
-                    percent={percent}
-                    displayPercent={displayPercent}
-                    elapsed={elapsed}
-                    tone={tone}
-                    dimmed={dimmed}
-                    usage={usage}
-                    widthClass="w-full"
-                  />
-                  <span className={cn("text-right tabular-nums", TEXT_TONE_CLASSES[tone])}>
-                    {displayPercent === undefined ? "?" : `${displayPercent}%`}
-                  </span>
-                  <span data-reset-countdown="" className="text-right text-muted-foreground/80 tabular-nums">
-                    {window.reset_at ? countdown(window.reset_at, current) : "–"}
+  const triggerClass = cn(
+    "inline-flex min-w-0 cursor-pointer touch-manipulation flex-col gap-1 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+    pinned && "bg-muted/50",
+  );
+  const popupClass = "max-w-[calc(100vw-2rem)] text-left";
+  const details = (
+    <div className="space-y-1.5 py-0.5 text-left">
+      <div className="flex items-center justify-between gap-3">
+        <span className="font-medium text-popover-foreground">
+          {showRunnerName ? `${runnerName} · ` : ""}{capacity.backend}
+        </span>
+        <span className="text-muted-foreground">{billingLabel(capacity)}</span>
+      </div>
+      {capacity.account_label ? (
+        <div className="text-muted-foreground">
+          Account: <span className="text-popover-foreground">{capacity.account_label}</span>
+        </div>
+      ) : null}
+      {aliases.length > 0 ? (
+        <div className="text-muted-foreground">
+          {aliases.length === 1 ? "Alias" : "Aliases"}: {aliases.join(", ")}
+        </div>
+      ) : null}
+      {capacity.billing === "api_key" ? (
+        <div className="text-muted-foreground">View runner-reported API spend in Usage</div>
+      ) : windows.length > 0 ? (
+        <div className="space-y-1 border-t border-border/60 pt-1">
+          {windows.map((window) => {
+            const { stale, unknown, atRisk } = windowStatus(capacity, window, current);
+            const displayPercent = window.percent_used === undefined ? undefined : Math.round(window.percent_used);
+            const elapsed = windowElapsedPercent(window, current);
+            const statusText = atRisk ? "At risk" : stale ? "Stale" : unknown ? "Unknown" : null;
+            return (
+              <div key={window.kind} className="space-y-0.5">
+                <div className="flex items-center justify-between gap-3 tabular-nums">
+                  <span className="font-medium text-popover-foreground">{usageWindowLabel(window.kind)}</span>
+                  <span>
+                    {displayPercent === undefined ? "Usage unknown" : `${displayPercent}% used`}
+                    {statusText ? ` · ${statusText}` : ""}
                   </span>
                 </div>
-              );
-            })}
-          </div>
-        ) : capacity.account_label ? (
-          <span className="max-w-28 truncate text-muted-foreground">{capacity.account_label}</span>
-        ) : (
-          <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-            <span
-              aria-hidden="true"
-              className={cn(
-                "size-1.5 shrink-0 rounded-full",
-                capacity.state === "exhausted" || capacity.state === "cooldown" ? "bg-warning" : "bg-success",
-              )}
-            />
-            <span>{capacity.state === "exhausted" ? "Exhausted" : capacity.state === "cooldown" ? "Cooling down" : "Ready"}</span>
-          </span>
-        )}
-      </TooltipTrigger>
-      <TooltipPopup side="top" className="text-left">
-        <div className="space-y-1.5 py-0.5 text-left">
-          <div className="flex items-center justify-between gap-3">
-            <span className="font-medium text-popover-foreground">
-              {showRunnerName ? `${runnerName} · ` : ""}{capacity.backend}
-            </span>
-            <span className="text-muted-foreground">{billingLabel(capacity)}</span>
-          </div>
-          {capacity.account_label ? (
-            <div className="text-muted-foreground">
-              Account: <span className="text-popover-foreground">{capacity.account_label}</span>
+                <div className="text-[11px] text-muted-foreground">
+                  {window.reset_at
+                    ? `Resets in ${countdown(window.reset_at, current)} (${formatLocalTime(window.reset_at)})`
+                    : "Reset unknown"}
+                  {elapsed !== null ? ` · Pace ${elapsed}%` : ""}
+                </div>
+              </div>
+            );
+          })}
+          {freshness ? (
+            <div data-freshness={freshness.state} className="border-t border-border/60 pt-1 text-[11px] text-muted-foreground">
+              {freshness.label}
             </div>
           ) : null}
-          {aliases.length > 0 ? (
-            <div className="text-muted-foreground">
-              {aliases.length === 1 ? "Alias" : "Aliases"}: {aliases.join(", ")}
-            </div>
+        </div>
+      ) : (
+        <div className="text-muted-foreground">No usage windows reported</div>
+      )}
+    </div>
+  );
+
+  return (
+    <Tooltip disabled={pinned} open={preview && !pinned} onOpenChange={setPreview}>
+      <Popover open={pinned} onOpenChange={setPinned}>
+        <TooltipTrigger
+          render={
+            <PopoverTrigger
+              nativeButton={capacity.billing !== "api_key"}
+              render={
+                capacity.billing === "api_key" ? (
+                  <div
+                    tabIndex={0}
+                    data-testid="provider-capacity-item"
+                    aria-label={cellAriaLabel}
+                    className={triggerClass}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="provider-capacity-item"
+                    aria-label={cellAriaLabel}
+                    className={triggerClass}
+                  />
+                )
+              }
+            />
+          }
+        >
+          {showRunnerName ? (
+            <span className="max-w-32 truncate text-[11px] text-muted-foreground">{runnerName}</span>
           ) : null}
           {capacity.billing === "api_key" ? (
-            <div className="text-muted-foreground">View runner-reported API spend in Usage</div>
+            <Link
+              to="/usage"
+              onClick={(event) => event.stopPropagation()}
+              aria-label="View runner-reported API spend in Usage"
+              className="text-muted-foreground hover:underline"
+            >
+              API key
+            </Link>
           ) : windows.length > 0 ? (
-            <div className="space-y-1 border-t border-border/60 pt-1">
+            <div className="flex flex-col gap-1">
               {windows.map((window) => {
                 const { stale, unknown, atRisk } = windowStatus(capacity, window, current);
-                const displayPercent = window.percent_used === undefined ? undefined : Math.round(window.percent_used);
+                const percent = window.percent_used;
+                const displayPercent = percent === undefined ? undefined : Math.round(percent);
                 const elapsed = windowElapsedPercent(window, current);
-                const statusText = atRisk ? "At risk" : stale ? "Stale" : unknown ? "Unknown" : null;
+                const dimmed = stale || unknown;
+                const tone = usageBarTone(percent, dimmed, elapsed);
+                const usage = `${window.kind.replaceAll("_", " ")} · ${displayPercent === undefined ? "Usage unknown" : `${displayPercent}% used`}${atRisk ? " · At risk" : stale ? " · Stale" : unknown ? " · Unknown" : ""}`;
                 return (
-                  <div key={window.kind} className="space-y-0.5">
-                    <div className="flex items-center justify-between gap-3 tabular-nums">
-                      <span className="font-medium text-popover-foreground">{usageWindowLabel(window.kind)}</span>
-                      <span>
-                        {displayPercent === undefined ? "Usage unknown" : `${displayPercent}% used`}
-                        {statusText ? ` · ${statusText}` : ""}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-muted-foreground">
-                      {window.reset_at
-                        ? `Resets in ${countdown(window.reset_at, current)} (${formatLocalTime(window.reset_at)})`
-                        : "Reset unknown"}
-                      {elapsed !== null ? ` · Pace ${elapsed}%` : ""}
-                    </div>
+                  <div
+                    key={window.kind}
+                    data-usage-window={window.kind}
+                    className="grid grid-cols-[1.5rem_4.5rem_2.25rem_2rem] items-center gap-x-1.5 text-[11px] leading-tight"
+                  >
+                    <span className="text-muted-foreground/80">{usageWindowShortLabel(window.kind)}</span>
+                    <UsageMeterBar
+                      percent={percent}
+                      displayPercent={displayPercent}
+                      elapsed={elapsed}
+                      tone={tone}
+                      dimmed={dimmed}
+                      usage={usage}
+                      widthClass="w-full"
+                    />
+                    <span className={cn("text-right tabular-nums", TEXT_TONE_CLASSES[tone])}>
+                      {displayPercent === undefined ? "?" : `${displayPercent}%`}
+                    </span>
+                    <span data-reset-countdown="" className="text-right text-muted-foreground/80 tabular-nums">
+                      {window.reset_at ? countdown(window.reset_at, current) : "–"}
+                    </span>
                   </div>
                 );
               })}
-              {freshness ? (
-                <div data-freshness={freshness.state} className="border-t border-border/60 pt-1 text-[11px] text-muted-foreground">
-                  {freshness.label}
-                </div>
-              ) : null}
             </div>
+          ) : capacity.account_label ? (
+            <span className="max-w-28 truncate text-muted-foreground">{capacity.account_label}</span>
           ) : (
-            <div className="text-muted-foreground">No usage windows reported</div>
+            <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  capacity.state === "exhausted" || capacity.state === "cooldown" ? "bg-warning" : "bg-success",
+                )}
+              />
+              <span>{capacity.state === "exhausted" ? "Exhausted" : capacity.state === "cooldown" ? "Cooling down" : "Ready"}</span>
+            </span>
           )}
-        </div>
-      </TooltipPopup>
+        </TooltipTrigger>
+        <TooltipPopup side="top" className={popupClass}>
+          {details}
+        </TooltipPopup>
+        <PopoverPopup
+          side="top"
+          initialFocus={false}
+          finalFocus={false}
+          tooltipStyle
+          className={popupClass}
+        >
+          {details}
+        </PopoverPopup>
+      </Popover>
     </Tooltip>
   );
 }

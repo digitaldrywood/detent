@@ -1237,7 +1237,7 @@ func TestExecutionScratchSharesBoundaryAcrossProjects(t *testing.T) {
 	if os.Geteuid() < 0 {
 		t.Skip("runner scratch ownership requires Unix")
 	}
-	temporary, home := t.TempDir(), t.TempDir()
+	temporary, home := t.TempDir(), privateTempDir(t)
 	t.Setenv("TMPDIR", temporary)
 	t.Setenv("HOME", home)
 	legacy := workerScratchBase() + "-execution"

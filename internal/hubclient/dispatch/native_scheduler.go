@@ -90,7 +90,7 @@ func (s *Scheduler) Heartbeat(ctx context.Context) error {
 		s.mu.Unlock()
 	}
 	for _, source := range s.nativeProjectSnapshot() {
-		if err := s.heartbeatNativeMachine(ctx, source, projectOwner); err != nil {
+		if err := s.heartbeatNativeMachine(ctx, source, projectOwner, true); err != nil {
 			result = errors.Join(result, err)
 			continue
 		}
@@ -101,10 +101,10 @@ func (s *Scheduler) Heartbeat(ctx context.Context) error {
 }
 
 func (s *Scheduler) ensureNativeMachine(ctx context.Context, source *NativeConnector) error {
-	return s.heartbeatNativeMachine(ctx, source, nil)
+	return s.heartbeatNativeMachine(ctx, source, nil, false)
 }
 
-func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeConnector, projectOwner func(context.Context, string, *runnerauth.ProjectConfigurationRequest) runnerauth.ProjectConfiguration) error {
+func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeConnector, projectOwner func(context.Context, string, *runnerauth.ProjectConfigurationRequest) runnerauth.ProjectConfiguration, runtimeHeartbeat bool) error {
 	if s.controlPaused.Load() {
 		return nil
 	}
@@ -142,8 +142,16 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	s.mu.Lock()
 	last := s.nativeHeartbeats[project]
 	owner := s.updateOwner
+	runtimeHeartbeatOnly := s.updateOnHeartbeat
 	s.mu.Unlock()
 	if ownerView == nil && !last.IsZero() && now.Before(last.Add(s.heartbeatInterval)) {
+		heartbeat.Unlock()
+		locked = false
+		if runtimeHeartbeat && runtimeHeartbeatOnly && owner != nil {
+			if request := s.client.UpdateRequest(); request != nil {
+				owner(ctx, request)
+			}
+		}
 		return nil
 	}
 	var update *runnerauth.UpdateObservation
@@ -202,12 +210,30 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	if s.providerReports != nil {
 		var err error
 		reports, err = s.providerReports()
-		if err == nil {
-			err = providercapacity.Validate(reports)
-		}
-		if err != nil {
-			reports = nil
-			reportErr = errors.Join(orchestrator.ErrSchedulingUnavailable, err)
+		var partial *providercapacity.PartialCatalogError
+		if errors.As(err, &partial) && len(reports) > 0 {
+			if validateErr := providercapacity.Validate(reports); validateErr != nil {
+				reports = nil
+				reportErr = errors.Join(orchestrator.ErrSchedulingUnavailable, validateErr)
+				problems = append(problems, providerCapacityProblem("provider_capacity", validateErr.Error(), s.now().UTC()))
+			} else {
+				for _, failure := range partial.Failures {
+					subject := "provider_capacity"
+					if failure.Backend != "" {
+						subject = "provider_capacity/" + failure.Backend
+					}
+					problems = append(problems, providerCapacityProblem(subject, fmt.Sprintf("%s: %s", providercapacity.ErrCatalogUnavailable.Error(), failure.Error()), s.now().UTC()))
+				}
+			}
+		} else {
+			if err == nil {
+				err = providercapacity.Validate(reports)
+			}
+			if err != nil {
+				reports = nil
+				reportErr = errors.Join(orchestrator.ErrSchedulingUnavailable, err)
+				problems = append(problems, providerCapacityProblem("provider_capacity", err.Error(), s.now().UTC()))
+			}
 		}
 	}
 	var localChecks *runnerauth.LocalChecks
@@ -295,6 +321,11 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	machine.HostMetrics = nil
 	if reportErr == nil {
 		s.mu.Lock()
+		if s.providerReports != nil {
+			if declarations := s.client.ProviderCapacityDeclarations(); len(declarations) > 0 {
+				s.machine.ProviderReports = providercapacity.ApplyDeclarations(s.machine.ProviderReports, declarations)
+			}
+		}
 		s.nativeHeartbeats[project] = s.now()
 		if projectConfig != nil {
 			if s.configHeartbeats == nil {
@@ -328,7 +359,7 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	if reportErr != nil {
 		return reportErr
 	}
-	if updateSupported {
+	if updateSupported && (!runtimeHeartbeatOnly || runtimeHeartbeat) {
 		if request := s.client.UpdateRequest(); request != nil {
 			if applied := owner(ctx, request); applied != nil && (machine.Update == nil || applied.Revision != machine.Update.Revision || !reflect.DeepEqual(applied.Receipt, machine.Update.Receipt)) {
 				s.mu.Lock()
@@ -358,6 +389,15 @@ func (s *Scheduler) heartbeatNativeMachine(ctx context.Context, source *NativeCo
 	}
 	s.nativeHeartbeats[project] = s.now()
 	return reportErr
+}
+
+func providerCapacityProblem(subject, output string, reportedAt time.Time) runnerauth.Problem {
+	problem := runnerauth.NewProblem("backend_probe_failed")
+	problem.Subject = subject
+	problem.Check = "provider capacity observation"
+	problem.ErrorOutput = output
+	problem.ReportedAt = reportedAt
+	return runnerauth.SanitizeProblem(problem)
 }
 
 func (s *Scheduler) probeIsolation(ctx context.Context) (isolation.Report, []runnerauth.Problem) {
@@ -483,16 +523,7 @@ func (s *Scheduler) claimNative(ctx context.Context, source *NativeConnector, re
 }
 
 func (s *Scheduler) fetchNativeCandidate(ctx context.Context, request orchestrator.SchedulingRequest, source *NativeConnector) ([]connector.Issue, error) {
-	s.mu.Lock()
-	s.nativeFetches++
-	s.mu.Unlock()
-	s.syncLeaseHold(ctx)
-	defer func() {
-		s.mu.Lock()
-		s.nativeFetches--
-		s.mu.Unlock()
-		s.syncLeaseHold(ctx)
-	}()
+	defer s.holdNativeFetch(ctx)()
 	if err := s.PrepareProject(ctx, request.ProjectID); err != nil {
 		return nil, errors.Join(orchestrator.ErrSchedulingUnavailable, err)
 	}
@@ -760,16 +791,9 @@ func (s *Scheduler) reconnectNativeClaims(ctx context.Context, request *orchestr
 	if !pending {
 		return nil, nil
 	}
-	s.mu.Lock()
-	s.nativeFetches++
-	s.mu.Unlock()
-	s.syncLeaseHold(ctx)
-	defer func() {
-		s.mu.Lock()
-		s.nativeFetches--
-		s.mu.Unlock()
-		s.syncLeaseHold(ctx)
-	}()
+	if request == nil {
+		defer s.holdNativeFetch(ctx)()
+	}
 	var owner runnerauth.Runner
 	path := "/api/v2/organizations/" + string(file.Identity.OrganizationID) + "/runners/" + file.Identity.RunnerID + "/routing"
 	if err := s.client.Request(ctx, http.MethodGet, path, nil, &owner); err != nil {

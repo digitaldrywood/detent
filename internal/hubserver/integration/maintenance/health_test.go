@@ -25,7 +25,7 @@ func TestHealthDiagnosticsReadsPerInterval(t *testing.T) {
 		for _, org := range organizations {
 			reads := 0
 			ctx := postgres.WithTransactionTiming(t.Context(), nil, func(_ time.Time, query string) {
-				if strings.Contains(query, "WITH RECURSIVE lease_machines") {
+				if strings.Contains(query, "FROM report_attempt_facts") {
 					reads++
 				}
 			})

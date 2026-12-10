@@ -678,6 +678,9 @@ func TestNativeGuardDeadlineAndRenewal(t *testing.T) {
 						return nil, errors.New("renewal disconnected")
 					}
 					body := []byte(`{}`)
+					if request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/artifacts") {
+						body = []byte(`[]`)
+					}
 					if strings.HasSuffix(request.URL.Path, "/renew") {
 						if budgetWait.Load() {
 							budgetRenewals.Add(1)
@@ -1186,9 +1189,13 @@ func TestNativeDelayedResponsesPreserveSuccessor(t *testing.T) {
 			transport := executionRoundTrip(func(request *http.Request) (*http.Response, error) {
 				var payload any = policy.Approval{Policy: descriptor}
 				if request.Method == http.MethodGet && strings.Contains(request.URL.Path, "/work-items/") {
-					payload = tracker.NativeIssue{SchedulingEligible: new(true), DependencyReady: true}
-					if operation == "renew_landed" {
-						payload = tracker.NativeIssue{Terminal: true, SchedulingEligible: new(false), DependencyReady: true}
+					if strings.HasSuffix(request.URL.Path, "/artifacts") {
+						payload = []any{}
+					} else {
+						payload = tracker.NativeIssue{SchedulingEligible: new(true), DependencyReady: true}
+						if operation == "renew_landed" {
+							payload = tracker.NativeIssue{Terminal: true, SchedulingEligible: new(false), DependencyReady: true}
+						}
 					}
 				}
 				if strings.HasSuffix(request.URL.Path, "/events") {

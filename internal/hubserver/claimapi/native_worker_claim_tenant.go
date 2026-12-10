@@ -78,6 +78,7 @@ type Deps struct {
 	ReadCurrentChangePolicy          func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope) (hubrecords.CurrentChangePolicyRows, error)
 	ReadReleaseDeliveryFacts         func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, plans []hubrecords.NativeClaimPlan) error
 	ReadReleaseDeliveryContractFacts func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, item tracker.NativeWorkItemID, states []tracker.NativeState) (hubrecords.ReleaseDeliveryContractFacts, error)
+	PreviewBodyRead                  func(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, revision tracker.Revision, changeID, versionID, body string) (*tracker.NativeRecoveryBodyRead, error)
 	SpriteAllocationAllowed          func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, identity runnerstore.Identity, machine leasestore.Machine, granted bool) (bool, error)
 	RefusedAPIError                  func(c echo.Context, status int, code, reason string, response any, attributes ...any) error
 }
@@ -937,6 +938,9 @@ func (d Deps) ClaimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 		if !allowed {
 			return ErrNoClaimableWork
 		}
+		if err := runnerauth.ValidateHostServicesBudget(identity.HostServices); err != nil {
+			return hubapi.NativePublicInvalid(err.Error())
+		}
 		if err := w.LockRelationshipGraph(ctx); err != nil {
 			return err
 		}
@@ -1436,7 +1440,11 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 	if checks.BackendSignedOut(requirement.Backend) {
 		return providercapacity.Reservation{}, ProviderWait("provider_incompatible", "Runner reported that the selected backend is not signed in")
 	}
-	reports, err := w.RunnerProviderReports(ctx, runnerID)
+	rawReports, err := w.RunnerProviderReports(ctx, runnerID)
+	if err != nil {
+		return providercapacity.Reservation{}, err
+	}
+	reports, err := runnerfleet.ApplyTenantProviderDeclarations(ctx, w, rawReports)
 	if err != nil {
 		return providercapacity.Reservation{}, err
 	}
@@ -1461,7 +1469,8 @@ func SelectTenantProviderRequirement(ctx context.Context, w tenantstore.Writer, 
 	if err != nil {
 		return providercapacity.Reservation{}, err
 	}
-	if capacity.MaxConcurrent > 0 && used >= capacity.MaxConcurrent {
+	maxConcurrent := runnerfleet.ProviderConcurrencyLimit(selected.MaxConcurrent, capacity.MaxConcurrent)
+	if maxConcurrent > 0 && used >= maxConcurrent {
 		return providercapacity.Reservation{}, ProviderWait("provider_capacity", "Shared provider concurrency is fully reserved")
 	}
 	return providercapacity.Reservation{Requirement: requirement, Report: *selected, Reason: "Current provider account capacity is available"}, nil
@@ -1778,6 +1787,9 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 	plan.Issue.LastActivityAt = plan.Item.LastActivityAt
 	if plan.LinkedRecord != nil {
 		record := plan.LinkedRecord
+		if record.OrganizationID != scope.Organization || record.ProjectID != scope.Project || record.WorkItemID != plan.Item.NativeID {
+			return hubrecords.NativeClaimPlan{}, artifact.ErrIntegrity
+		}
 		linked := tracker.LinkedIssueSource{URL: record.URL, Status: "pending"}
 		if record.SnapshotObjectKey != "" {
 			snapshot, err := eventstore.NewContent(d.DetailsFor(ctx)).LinkedIssueSnapshot(ctx, scope.Organization, eventstore.Reference(record.SnapshotObjectKey, record.SnapshotSHA256, record.SnapshotBytes, record.SnapshotContentBytes))
@@ -1791,8 +1803,8 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 		}
 		plan.Linked = &linked
 		plan.Issue.LinkedSource = &linked
-	} else if plan.Issue.LinkedSource != nil {
-		return hubrecords.NativeClaimPlan{}, fmt.Errorf("read linked source: %w", corestore.ErrNotFound)
+	} else {
+		plan.Issue.LinkedSource = nil
 	}
 	if plan.Project.Core.Profile == "github_compatible" && !NativeCompatibleClaimSource(d.CutoverSourceReference, plan.Project, plan.Issue, plan.Candidate) {
 		return hubrecords.NativeClaimPlan{}, errNativeClaimPlanRefused
@@ -1807,7 +1819,7 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 		}
 		state := changerequest.ReviewState(detail, plan.ChangeVersion.ID, plan.ChangeVersion.HeadSHA)
 		currentVersion := hubapi.ValueOrEmpty(plan.ChangeRecord.CurrentVersionID)
-		plan.ChangeReady = plan.ChangeRecord.OrganizationID == scope.Organization && plan.ChangeRecord.ProjectID == scope.Project && plan.ChangeRecord.WorkItemID == plan.Candidate.WorkItemID && detail.Change.ID == plan.ChangeRecord.ID && int64(detail.Change.Revision) == plan.ChangeRecord.Revision && detail.Change.CurrentVersion == currentVersion && currentVersion == plan.ChangeVersion.ID && state.Current && !state.ChangesRequested && !state.RepairPending && d.ChangeLandingClaimable("Merging", &detail)
+		plan.ChangeReady = plan.ChangeRecord.OrganizationID == scope.Organization && plan.ChangeRecord.ProjectID == scope.Project && plan.ChangeRecord.WorkItemID == plan.Candidate.WorkItemID && detail.Change.ID == plan.ChangeRecord.ID && int64(detail.Change.Revision) == plan.ChangeRecord.Revision && detail.Change.CurrentVersion == currentVersion && currentVersion == plan.ChangeVersion.ID && state.Current && !state.ChangesRequested && !state.CriteriaWait() && !state.RepairPending && d.ChangeLandingClaimable("Merging", &detail)
 		if plan.ChangeReady {
 			plan.Issue.ListChange = &tracker.NativeListChange{LandingPending: true, HeadSHA: plan.ChangeVersion.HeadSHA}
 		}

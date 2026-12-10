@@ -71,6 +71,10 @@ type Reader interface {
 	DiagnosticsSnapshot(context.Context, []tracker.ProjectID, time.Time, time.Time, time.Time, string) (Snapshot, error)
 }
 
+type HealthReader interface {
+	HealthDiagnosticsSnapshot(context.Context, tracker.ProjectID, time.Time, time.Time, bool) (Snapshot, error)
+}
+
 type AnalyticsFailureCursor struct {
 	At time.Time
 	ID string

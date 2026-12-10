@@ -7,6 +7,8 @@ import (
 	"slices"
 
 	"github.com/digitaldrywood/detent/internal/connector"
+	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/recovery"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -51,7 +53,7 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 			preview.Limit = min(100, request.CandidateLimit-evaluated)
 		}
 		var page tracker.NativeCapacityPage
-		if err := source.NativeClient().Transport().Request(discoveryCtx, http.MethodPost, source.NativeClient().Scope()+"/claims/preview", preview, &page); err != nil {
+		if err := source.NativeClient().Transport().RequestWithHeaders(discoveryCtx, http.MethodPost, source.NativeClient().Scope()+"/claims/preview", http.Header{"X-Detent-Preview-Body": {"fragments"}}, preview, &page); err != nil {
 			if discoveryCtx.Err() != nil && ctx.Err() == nil {
 				return leases, nil
 			}
@@ -76,6 +78,20 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 			candidate := issueFromNative(issue)
 			if request.CandidateKnownWait != nil && request.CandidateKnownWait(candidate) {
 				continue
+			}
+			if issue.BodyRead != nil || slices.Contains(issue.OmittedFields, "body") {
+				if err := restorePreviewBody(discoveryCtx, source.NativeClient(), &issue); err != nil {
+					if discoveryCtx.Err() != nil && ctx.Err() == nil {
+						return leases, nil
+					}
+					var failure *APIError
+					if errors.As(err, &failure) && failure != nil && (failure.Status == http.StatusConflict || failure.Status == http.StatusNotFound) {
+						waiting = err
+						continue
+					}
+					return leases, err
+				}
+				candidate = issueFromNative(issue)
 			}
 			evaluated++
 			if request.CandidateReady != nil && !request.CandidateReady(discoveryCtx, candidate) {
@@ -205,4 +221,26 @@ func (s *Scheduler) claimPreviewCandidate(ctx context.Context, request orchestra
 		defer release()
 	}
 	return s.claimNative(ctx, source, claim)
+}
+
+type previewBodyReader struct{ client *api.NativeClient }
+
+func (r previewBodyReader) Evidence(ctx context.Context, id tracker.NativeWorkItemID, cursor string) (tracker.NativeRecoveryPage, error) {
+	return r.client.RecoveryEvidence(ctx, id, cursor)
+}
+
+func restorePreviewBody(ctx context.Context, client *api.NativeClient, issue *tracker.NativeIssue) error {
+	if issue.BodyRead == nil {
+		return errors.Join(orchestrator.ErrSchedulingUnavailable, errors.New("preview candidate omitted required issue body without fragment reference"))
+	}
+	if err := recovery.RestoreIssueBody(ctx, previewBodyReader{client: client}, issue, issue.BodyRead); err != nil {
+		var failure *APIError
+		if errors.As(err, &failure) {
+			return err
+		}
+		return errors.Join(orchestrator.ErrSchedulingUnavailable, err)
+	}
+	issue.BodyRead = nil
+	issue.OmittedFields = slices.DeleteFunc(slices.Clone(issue.OmittedFields), func(field string) bool { return field == "body" })
+	return nil
 }

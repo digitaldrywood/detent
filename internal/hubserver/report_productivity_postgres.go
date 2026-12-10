@@ -222,7 +222,7 @@ func (s *Service) readOrganizationProductivityPostgres(ctx context.Context, cred
 		}
 		if historyReader, ok := reader.(reportstore.HistoryReader); ok {
 			doneSpan := timeSpan(ctx, "productivity_history")
-			history, err = historyReader.ReadHistory(ctx, reportstore.OverviewQuery{Projects: projectIDsTyped, Principal: query.Principal, From: prior.From, Split: w.From, To: w.To, Limit: 5000})
+			history, err = historyReader.ReadHistory(ctx, reportstore.OverviewQuery{Projects: projectIDsTyped, Principal: query.Principal, TransitionsOnly: true, From: prior.From, Split: w.From, To: w.To, Limit: 5000})
 			doneSpan()
 			if err != nil {
 				return err

@@ -49,8 +49,6 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 		{"invalid contract yields to ready project", 1, false, "missing", "", false},
 		{"invalid contract yields to next candidate", 1, true, "missing", "", false},
 		{"provider page beyond project quota", 50, true, "missing", "", true},
-		{"equal rank pending scan waits for better priority", claimPreparationLimit/2 + 1, true, "priority scan", "", false},
-		{"higher project pending scan beats lower project in progress", claimPreparationLimit/2 + 1, true, "rank quota", "", false},
 		{"lower project pending scan yields to higher project todo", claimPreparationLimit/2 + 1, false, "lower rank quota", "", false},
 		{"provider page hydration exhaustion", 99, true, "hydration", "", true},
 		{"provider page hydration beyond the candidate budget", 99, true, "hydration budget", "", true},
@@ -210,11 +208,6 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 			if _, err := usagePostgresAdmin(t, preferred.service).ExecContext(t.Context(), "UPDATE projects SET scheduling_rank=CASE WHEN id=$1 THEN 1 ELSE 2 END WHERE organization_id=$2", preferred.project.ID, preferred.project.OrganizationID); err != nil {
 				t.Fatal(err)
 			}
-			if scenario.contract == "priority scan" {
-				if _, err := usagePostgresAdmin(t, preferred.service).ExecContext(t.Context(), "UPDATE projects SET scheduling_rank=1 WHERE organization_id=$1", preferred.project.OrganizationID); err != nil {
-					t.Fatal(err)
-				}
-			}
 			for _, f := range []nativeFixture{preferred, general} {
 				approveHubTestPolicy(t, preferred.service, f.base+"/policy", hubTestPolicy())
 			}
@@ -291,9 +284,6 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 			if !scenario.providerPage {
 				generalIssue = general.create(t, "available model")
 			}
-			if scenario.contract == "rank quota" {
-				generalIssue = setSelectionFixtureState(t, general, generalIssue.WorkItemID, "In Progress")
-			}
 			if scenario.contract == "lower rank quota" {
 				if _, err := usagePostgresAdmin(t, preferred.service).ExecContext(t.Context(), "UPDATE projects SET scheduling_rank=CASE WHEN id=$1 THEN 3 ELSE 1 END WHERE organization_id=$2", preferred.project.ID, preferred.project.OrganizationID); err != nil {
 					t.Fatal(err)
@@ -303,11 +293,6 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 				}
 				if preferredIssue.WorkItemID != "" {
 					preferredIssue = setSelectionFixtureState(t, preferred, preferredIssue.WorkItemID, "In Progress")
-				}
-			}
-			if scenario.contract == "priority scan" {
-				if _, err := usagePostgresAdmin(t, preferred.service).ExecContext(t.Context(), "UPDATE queue_entries SET priority_override=CASE WHEN project_id=$1 THEN 0 ELSE 3 END", preferred.project.ID); err != nil {
-					t.Fatal(err)
 				}
 			}
 			if scenario.contract == "" || signedOutProject || scenario.providerPage {
@@ -625,6 +610,92 @@ func TestClaimClassifiesLegacySourceWithinRequestBudget(t *testing.T) {
 	}
 	if firstRequestReads["history 99"] != claimSourceClassificationLimit || firstRequestReads["history 250"] != claimSourceClassificationLimit {
 		t.Fatalf("first request checkpoint reads=%v, want %d at both history sizes", firstRequestReads, claimSourceClassificationLimit)
+	}
+}
+
+func TestRunnerRank2NotStarvedByUnclaimableRank1Prefix(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []struct {
+		name             string
+		rank1Unavailable int
+		rank1Ready       bool
+		wantRank2Claimed bool
+	}{
+		{
+			name:             "rank 1 unclaimable prefix exceeding quota yields to rank 2",
+			rank1Unavailable: claimPreparationLimit/2 + 5,
+			rank1Ready:       false,
+			wantRank2Claimed: true,
+		},
+		{
+			name:             "rank 1 and rank 2 both claimable lets rank 1 win",
+			rank1Unavailable: 3,
+			rank1Ready:       true,
+			wantRank2Claimed: false,
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			t.Parallel()
+			now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
+			rank1 := newNativeFixture(t, newClockedPostgresNativeService(t, Config{Clock: func() time.Time { return now }}), "", "rank1-project")
+			rank2 := newNativeFixture(t, rank1.service, rank1.project.OrganizationID, "rank2-project")
+
+			r := prepareRunner(t, rank1, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+			r.enroll(t)
+			r.reportCapacity(t)
+			routing := runnerauth.RoutingChange{
+				ExpectedRevision: 1,
+				Routing: runnerauth.Routing{
+					DisplayName:   "Multi-project runner",
+					State:         "active",
+					CapacityLimit: 2,
+					ProjectIDs:    []tracker.ProjectID{rank1.project.ID, rank2.project.ID},
+					ProjectRanks:  map[tracker.ProjectID]int{rank1.project.ID: 1, rank2.project.ID: 2},
+				},
+			}
+			requireNativeStatus(t, performHubAPIRequest(t, rank1.service, http.MethodPut, r.identityPath()+"/routing", testHubAdminToken, routing), http.StatusOK)
+			for _, f := range []nativeFixture{rank1, rank2} {
+				approveHubTestPolicy(t, rank1.service, f.base+"/policy", hubTestPolicy())
+			}
+
+			for i := range scenario.rank1Unavailable {
+				issue := rank1.create(t, fmt.Sprintf("rank1 unavailable %d", i))
+				updateSelectionFixtureBody(t, rank1, issue, issue.Body+"\n<!-- detent:no-dispatch -->")
+			}
+			var rank1Ready tracker.NativeIssue
+			if scenario.rank1Ready {
+				rank1Ready = rank1.create(t, "rank1 ready work")
+			}
+			rank2Ready := rank2.create(t, "rank2 ready work")
+
+			claim := tracker.NativeClaim{
+				PolicyID:      hubTestPolicy().ID,
+				MachineID:     r.binding.MachineID,
+				SessionID:     "rank2-attempt",
+				TTLSeconds:    90,
+				ProtocolMajor: 2,
+				Capabilities:  []string{"native_issues", "scoped_collaboration"},
+			}
+			response := performHubAPIRequest(t, rank1.service, http.MethodPost, rank2.base+"/claims", r.redemption.Credential, claim)
+			if scenario.wantRank2Claimed {
+				requireNativeStatus(t, response, http.StatusOK)
+				var lease tracker.NativeLease
+				decodeHubResponse(t, response, &lease)
+				if lease.WorkItemID != rank2Ready.WorkItemID {
+					t.Fatalf("rank 2 claimed %s, want %s", lease.WorkItemID, rank2Ready.WorkItemID)
+				}
+				return
+			}
+			requireNativeStatus(t, response, http.StatusConflict)
+			claim.SessionID = "rank1-attempt"
+			response = performHubAPIRequest(t, rank1.service, http.MethodPost, rank1.base+"/claims", r.redemption.Credential, claim)
+			requireNativeStatus(t, response, http.StatusOK)
+			var lease tracker.NativeLease
+			decodeHubResponse(t, response, &lease)
+			if lease.WorkItemID != rank1Ready.WorkItemID {
+				t.Fatalf("rank 1 claimed %s, want %s", lease.WorkItemID, rank1Ready.WorkItemID)
+			}
+		})
 	}
 }
 

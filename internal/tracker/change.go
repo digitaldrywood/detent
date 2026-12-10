@@ -66,6 +66,12 @@ type ChangeArtifact struct {
 	Availability string `json:"availability"`
 }
 
+type ChangeEvidenceCapture struct {
+	AttachmentID string `json:"attachment_id"`
+	AttemptID    string `json:"attempt_id"`
+	Caption      string `json:"caption"`
+}
+
 type ChangeExternalReference struct {
 	Provider string `json:"provider"`
 	ID       string `json:"id"`
@@ -102,6 +108,7 @@ type ReviewDisposition struct {
 }
 
 type ChangeVersionInput struct {
+	Outcome            string                   `json:"outcome,omitempty"`
 	ReviewDispositions []ReviewDisposition      `json:"review_dispositions,omitempty"`
 	Validation         *gate.CommandResult      `json:"validation,omitempty"`
 	BaseSHA            string                   `json:"base_sha"`
@@ -123,7 +130,8 @@ type ChangeCheckExpectation struct {
 }
 
 type ChangeVersion struct {
-	LandingQuality *LandingQualitySnapshot `json:"landing_quality,omitempty"`
+	EvidenceCaptures []ChangeEvidenceCapture `json:"evidence_captures,omitempty"`
+	LandingQuality   *LandingQualitySnapshot `json:"landing_quality,omitempty"`
 	ChangeVersionInput
 	Landing      *NativeLandingReceipt    `json:"landing,omitempty"`
 	ID           string                   `json:"version_id"`
@@ -145,8 +153,9 @@ type CreateChange struct {
 
 type PublishChangeVersion struct {
 	Mutation
-	ExpectedVersionID string `json:"expected_version_id"`
-	SourceBundle      []byte `json:"source_bundle,omitempty"`
+	EvidenceAttachmentIDs []string `json:"evidence_attachment_ids,omitempty"`
+	ExpectedVersionID     string   `json:"expected_version_id"`
+	SourceBundle          []byte   `json:"source_bundle,omitempty"`
 	ChangeVersionInput
 }
 

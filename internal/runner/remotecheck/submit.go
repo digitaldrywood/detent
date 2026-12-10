@@ -16,10 +16,13 @@ const (
 )
 
 type SubmitOptions struct {
-	PollInitial time.Duration
-	PollMax     time.Duration
-	Sleep       func(context.Context, time.Duration) error
-	OnPoll      func(context.Context, tracker.RemoteCheckJob)
+	PollInitial      time.Duration
+	PollMax          time.Duration
+	ExecutionTimeout time.Duration
+	QueueTimeout     time.Duration
+	Now              func() time.Time
+	Sleep            func(context.Context, time.Duration) error
+	OnPoll           func(context.Context, tracker.RemoteCheckJob)
 }
 
 func SubmitAndWait(ctx context.Context, client Client, req tracker.RemoteCheckJobSubmitRequest, opts SubmitOptions) (tracker.RemoteCheckJob, error) {
@@ -39,9 +42,31 @@ func SubmitAndWait(ctx context.Context, client Client, req tracker.RemoteCheckJo
 	if pollMax <= 0 {
 		pollMax = defaultPollMax
 	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	sleepFn := opts.Sleep
 	if sleepFn == nil {
 		sleepFn = sleepWithContext
+	}
+
+	submittedAt := nowFn()
+	var runStartedAt time.Time
+	if job.Status == tracker.RemoteCheckJobStatusRunning {
+		runStartedAt = submittedAt
+	}
+	activeDeadline := func() (time.Time, bool) {
+		if !runStartedAt.IsZero() {
+			if opts.ExecutionTimeout > 0 {
+				return runStartedAt.Add(opts.ExecutionTimeout), true
+			}
+			return time.Time{}, false
+		}
+		if opts.QueueTimeout > 0 {
+			return submittedAt.Add(opts.QueueTimeout), true
+		}
+		return time.Time{}, false
 	}
 
 	cancelRemote := func() {
@@ -55,6 +80,14 @@ func SubmitAndWait(ctx context.Context, client Client, req tracker.RemoteCheckJo
 	consecutiveErrors := 0
 	for {
 		jittered := pollDelay + cryptoJitter(pollDelay/4+1)
+		if deadline, ok := activeDeadline(); ok {
+			remaining := deadline.Sub(nowFn())
+			if remaining <= 0 {
+				cancelRemote()
+				return tracker.RemoteCheckJob{}, context.DeadlineExceeded
+			}
+			jittered = min(jittered, remaining)
+		}
 		if err := sleepFn(ctx, jittered); err != nil {
 			cancelRemote()
 			return tracker.RemoteCheckJob{}, err
@@ -64,6 +97,10 @@ func SubmitAndWait(ctx context.Context, client Client, req tracker.RemoteCheckJo
 			if ctx.Err() != nil {
 				cancelRemote()
 				return tracker.RemoteCheckJob{}, ctx.Err()
+			}
+			if deadline, ok := activeDeadline(); ok && !nowFn().Before(deadline) {
+				cancelRemote()
+				return tracker.RemoteCheckJob{}, context.DeadlineExceeded
 			}
 			consecutiveErrors++
 			if consecutiveErrors >= maxConsecutivePollErrors {
@@ -76,6 +113,13 @@ func SubmitAndWait(ctx context.Context, client Client, req tracker.RemoteCheckJo
 		consecutiveErrors = 0
 		if isTerminalStatus(current.Status) {
 			return current, nil
+		}
+		if runStartedAt.IsZero() && current.Status == tracker.RemoteCheckJobStatusRunning {
+			runStartedAt = nowFn()
+		}
+		if deadline, ok := activeDeadline(); ok && !nowFn().Before(deadline) {
+			cancelRemote()
+			return tracker.RemoteCheckJob{}, context.DeadlineExceeded
 		}
 		if opts.OnPoll != nil {
 			opts.OnPoll(ctx, current)

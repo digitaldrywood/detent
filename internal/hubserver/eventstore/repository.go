@@ -511,9 +511,10 @@ type AnalyticsResidenceQuery struct {
 }
 
 type AnalyticsResidenceIssue struct {
-	WorkItemID   tracker.NativeWorkItemID
-	CreatedAt    time.Time
-	InitialState string
+	WorkItemID    tracker.NativeWorkItemID
+	CreatedAt     time.Time
+	InitialState  string
+	HumanAssigned bool
 }
 
 type AnalyticsResidencePage struct {

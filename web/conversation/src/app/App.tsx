@@ -243,7 +243,7 @@ function ShellBody(): React.ReactElement {
   const workingSetKeys = useUiStateStore((state) => state.sidebarProjectWorkingSetKeys);
   const liveBoardProjects = React.useMemo(() => projects.filter((project) => workingSetKeys.includes(sidebarProjectScopeKey(project))).map((project) => project.id),
     [projects, workingSetKeys]);
-  useLiveBoardScope(liveBoardProjects);
+  const projectCounts = useLiveBoardScope(liveBoardProjects);
   const isWorkBoard = activePath === "/work" || activePath.startsWith("/work/p/") || savedView !== undefined;
   const [projectScopePath, setProjectScopePath] = React.useState<string | null>(null);
   const workBoardPath = isWorkBoard ? activePath : null;
@@ -425,7 +425,7 @@ function ShellBody(): React.ReactElement {
     <ShellContext.Provider value={shell}>
 
       <ProjectSetupProvider projectId={projectId}>
-      <SidebarDataProvider key={scopeAccount} value={sidebarProps}>
+      <SidebarDataProvider key={scopeAccount} value={sidebarProps} counts={projectCounts}>
         <SidebarSearchProvider work={activePath === "/work" || activePath.startsWith("/work/")}>
 
         <NewProjectProvider>

@@ -76,33 +76,43 @@ func CaptureWithGit(ctx context.Context, directory, base, head string, git check
 	slices.Sort(paths)
 	paths = slices.Compact(paths)
 	for _, path := range paths {
-		if !checkpoint.PathAllowed(path) || strings.HasPrefix(strings.ToLower(path), ".detent/") {
+		if !checkpoint.PathAllowed(path) {
 			return capture, fmt.Errorf("%w: excluded source path %q", checkpoint.ErrUnsafe, path)
 		}
 	}
 	if err := checkpoint.History(ctx, git, base, head, paths); err != nil {
 		return capture, err
 	}
-	diff, err := rawDiff(ctx, directory, base, head)
-	if err != nil {
-		return capture, err
-	}
-	if err := checkPatchBaseBlobs(ctx, directory, diff, git); err != nil {
-		return capture, err
-	}
-	objects, err := objects(ctx, directory, base, head, git)
-	if err != nil {
-		return capture, err
-	}
+	var diff, patch, objectsList, packHash string
+	var truncated bool
 	scratch, err := gitexec.Scratch()
 	if err != nil {
 		return capture, err
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(scratch)) }()
 	prefix := filepath.Join(scratch, "source")
-	packHash, err := gitexec.WithInput(ctx, directory, nil, false, objects,
-		"pack-objects", "--delta-base-offset", "--max-pack-size=0", prefix)
-	if err != nil {
+	if err := gitexec.WithDiffInspection(ctx, directory, "", head, func(inspectionCtx context.Context) error {
+		var err error
+		diff, err = rawDiff(inspectionCtx, directory, base, head)
+		if err != nil {
+			return err
+		}
+		if err := checkPatchBaseBlobs(inspectionCtx, ctx, directory, diff, git); err != nil {
+			return err
+		}
+		objectsList, err = objects(inspectionCtx, directory, base, head, git)
+		if err != nil {
+			return err
+		}
+		packHash, err = gitexec.WithInput(inspectionCtx, directory, nil, false, objectsList,
+			"pack-objects", "--delta-base-offset", "--max-pack-size=0", prefix)
+		if err != nil {
+			return err
+		}
+		patch, truncated, err = gitexec.WithinLimit(inspectionCtx, directory, nil, tracker.MaxChangeDiffBytes,
+			"diff", "--no-ext-diff", "--no-textconv", "--find-renames", base, head, "--")
+		return err
+	}); err != nil {
 		return capture, err
 	}
 	packPath := prefix + "-" + strings.TrimSpace(packHash) + ".pack"
@@ -123,23 +133,20 @@ func CaptureWithGit(ctx context.Context, directory, base, head string, git check
 	if err := os.WriteFile(path, capture.Bundle, 0o600); err != nil {
 		return capture, err
 	}
-	patch, truncated, err := gitexec.WithinLimit(ctx, directory, nil, tracker.MaxChangeDiffBytes,
-		"diff", "--no-ext-diff", "--no-textconv", "--find-renames", base, head, "--")
-	if err != nil {
-		return capture, err
-	}
 	if !truncated {
 		capture.Patch = patch
 	}
 	digest := tracker.ChangeSourceDigest([]byte(diff))
 	capture.Source = tracker.ChangeSource{Format: "git-bundle", BaseSHA: base, HeadSHA: head, BundleSHA256: tracker.ChangeSourceDigest(capture.Bundle), DiffSHA256: digest, Bytes: int64(len(capture.Bundle))}
-	if err := VerifyBundle(ctx, directory, path); err != nil {
+	if err := gitexec.WithDiffInspection(ctx, directory, "", head, func(inspectionCtx context.Context) error {
+		return VerifyBundle(inspectionCtx, directory, path)
+	}); err != nil {
 		return capture, err
 	}
 	return capture, capture.Source.Validate(base, head, capture.Bundle)
 }
 
-func checkPatchBaseBlobs(ctx context.Context, directory, diff string, git checkpoint.GitRunner) error {
+func checkPatchBaseBlobs(ctx, recoverCtx context.Context, directory, diff string, git checkpoint.GitRunner) error {
 	seen := make(map[string]struct{})
 	var ids []string
 	for diff != "" {
@@ -178,7 +185,7 @@ func checkPatchBaseBlobs(ctx context.Context, directory, diff string, git checkp
 		switch lines[i] {
 		case oid + " blob":
 		case oid + " missing":
-			if _, err := git(ctx, "cat-file", "blob", oid); err != nil {
+			if _, err := git(recoverCtx, "cat-file", "blob", oid); err != nil {
 				return fmt.Errorf("read base-side diff blob %s: %w", oid, err)
 			}
 		default:

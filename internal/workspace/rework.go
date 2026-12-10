@@ -64,16 +64,16 @@ func reworkPreparationError(err error) error {
 }
 
 func reworkWorktreeDirty(ctx context.Context, path string) (bool, error) {
-	status, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=none")
+	status, err := readGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=none")
 	return status != "", err
 }
 
 func reworkHasUnstagedChanges(ctx context.Context, path string) (bool, error) {
-	unstaged, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--ignore-submodules=none", "--name-only", "-z")
+	unstaged, err := readGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--ignore-submodules=none", "--name-only", "-z")
 	if err != nil || unstaged != "" {
 		return unstaged != "", err
 	}
-	untracked, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "ls-files", "--others", "--exclude-standard", "-z")
+	untracked, err := readGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "ls-files", "--others", "--exclude-standard", "-z")
 	return untracked != "", err
 }
 
@@ -145,7 +145,7 @@ func (l *LocalGit) prepareRework(ctx context.Context, info Info, issue Issue, op
 		}
 		return MergePrepareResult{Status: MergePrepareStatusDirty, BaseSHA: base, DiffStat: diff}, nil
 	}
-	headOut, err := runGitAt(ctx, info.Path, "rev-parse", "HEAD")
+	headOut, err := readGitAt(ctx, info.Path, "rev-parse", "HEAD")
 	if err != nil {
 		return MergePrepareResult{}, err
 	}
@@ -375,7 +375,7 @@ func (l *LocalGit) FinalizeNativeWork(ctx context.Context, info Info, issue Issu
 	if err := validate(ctx); err != nil {
 		return "", err
 	}
-	headBefore, err := runGitAt(ctx, info.Path, "rev-parse", "--verify", "HEAD")
+	headBefore, err := readGitAt(ctx, info.Path, "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return "", err
 	}
@@ -391,7 +391,7 @@ func (l *LocalGit) FinalizeNativeWork(ctx context.Context, info Info, issue Issu
 	if unstaged {
 		return "", &SourceFinalizationIncomplete{Status: MergePrepareStatusDirty}
 	}
-	staged, err := runGitAt(ctx, info.Path, "diff", "--cached", "--ignore-submodules=none", "--name-only", "-z")
+	staged, err := readGitAt(ctx, info.Path, "diff", "--cached", "--ignore-submodules=none", "--name-only", "-z")
 	if err != nil {
 		return "", err
 	}
@@ -402,11 +402,11 @@ func (l *LocalGit) FinalizeNativeWork(ctx context.Context, info Info, issue Issu
 		if err := validate(ctx); err != nil {
 			return "", err
 		}
-		branchNow, branchErr := runGitAt(ctx, info.Path, "symbolic-ref", "HEAD")
+		branchNow, branchErr := readGitAt(ctx, info.Path, "symbolic-ref", "HEAD")
 		if branchErr != nil || strings.TrimSpace(branchNow) != "refs/heads/"+info.Branch {
 			return "", fmt.Errorf("%w: finalized branch changed before commit", ErrMergeResolutionInvalid)
 		}
-		headNow, headErr := runGitAt(ctx, info.Path, "rev-parse", "--verify", "HEAD")
+		headNow, headErr := readGitAt(ctx, info.Path, "rev-parse", "--verify", "HEAD")
 		if headErr != nil {
 			return "", headErr
 		}
@@ -442,7 +442,7 @@ func (l *LocalGit) FinalizeNativeWork(ctx context.Context, info Info, issue Issu
 		return "", err
 	}
 	if gitexec.ValidHead(base) {
-		headNow, headErr := runGitAt(ctx, info.Path, "rev-parse", "--verify", "HEAD")
+		headNow, headErr := readGitAt(ctx, info.Path, "rev-parse", "--verify", "HEAD")
 		if headErr != nil {
 			return "", headErr
 		}
@@ -487,7 +487,7 @@ func (l *LocalGit) FinalizeNativeWork(ctx context.Context, info Info, issue Issu
 					}
 					return "", fmt.Errorf("check finalized merge conflict: %w", mtErr)
 				}
-				mergeBase, mbErr := runGitAt(ctx, info.Path, "merge-base", base, headSHA)
+				mergeBase, mbErr := readGitAt(ctx, info.Path, "merge-base", base, headSHA)
 				if mbErr != nil {
 					return "", fmt.Errorf("resolve finalized merge base: %w", mbErr)
 				}
@@ -524,7 +524,7 @@ func (l *LocalGit) verifyReworkBranch(ctx context.Context, info Info, issue Issu
 		return false, err
 	}
 	if !paused {
-		branch, err := runGitAt(ctx, info.Path, "symbolic-ref", "HEAD")
+		branch, err := readGitAt(ctx, info.Path, "symbolic-ref", "HEAD")
 		if err != nil {
 			return false, err
 		}
@@ -555,7 +555,7 @@ func (l *LocalGit) verifyReworkBranch(ctx context.Context, info Info, issue Issu
 }
 
 func reworkConflictPaths(ctx context.Context, path string) ([]string, error) {
-	output, err := runGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--name-only", "--diff-filter=U", "-z")
+	output, err := readGitAtWithEnv(ctx, path, []string{"GIT_OPTIONAL_LOCKS=0"}, "diff", "--name-only", "--diff-filter=U", "-z")
 	if err != nil {
 		return nil, err
 	}

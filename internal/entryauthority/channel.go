@@ -1,6 +1,7 @@
 package entryauthority
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/rpc"
@@ -332,6 +333,7 @@ type ContentRequest struct {
 	Content      []byte
 	Data         []byte
 	Write        bool
+	Delete       bool
 	Reference    attachment.ArchiveReference
 	Deadline     time.Time
 }
@@ -377,6 +379,27 @@ func (c *Client) PublishContent(ctx context.Context, organization string, conten
 	deadline, _ := ctx.Deadline()
 	return callAuthority[attachment.ArchiveReference](ctx, c, "PublishContent", ContentRequest{Organization: organization, Content: content, Deadline: deadline})
 }
+func (c *Client) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
+	if organization != c.organization || ref.Validate(organization) != nil {
+		return attachment.ErrInvalid
+	}
+	prepared, compressed, err := attachment.PrepareArchive(organization, ref.SchemaVersion, bytes.NewReader(content))
+	if err != nil {
+		return err
+	}
+	if prepared.SHA256 != ref.SHA256 || prepared.CompressedSize != ref.CompressedSize || prepared.UncompressedSize != ref.UncompressedSize || prepared.Codec != ref.Codec || prepared.Kind != ref.Kind || prepared.Retention != ref.Retention {
+		return attachment.ErrInvalid
+	}
+	_, err = c.Content(ctx, ContentRequest{Organization: organization, Reference: ref, Data: compressed, Write: true})
+	return err
+}
+func (c *Client) DeleteContent(ctx context.Context, organization string, ref attachment.ArchiveReference) error {
+	if err := attachment.CheckDeleteGuard(ctx); err != nil {
+		return err
+	}
+	_, err := c.Content(ctx, ContentRequest{Organization: organization, Reference: ref, Delete: true})
+	return err
+}
 func (c *Client) ReadContent(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
 	ctx, cancel := c.readContext(ctx)
 	defer cancel()
@@ -392,7 +415,7 @@ func (s *authorityServer) Content(request ContentRequest, result *[]byte) error 
 	ctx, cancel := request.start()
 	defer cancel()
 	started := time.Now()
-	if s.content == nil || request.Organization != s.binding.Organization || request.Deadline.IsZero() || len(request.Data) > attachment.MaxArchiveBytes || request.Reference.Validate(s.binding.Organization) != nil {
+	if s.content == nil || request.Organization != s.binding.Organization || request.Deadline.IsZero() || (request.Write && request.Delete) || len(request.Data) > attachment.MaxArchiveBytes || request.Reference.Validate(s.binding.Organization) != nil {
 		return cloudassert.ErrInvalid
 	}
 	data, err := s.content(ctx, request)
@@ -408,7 +431,7 @@ func (c *Client) Content(ctx context.Context, request ContentRequest) ([]byte, e
 	defer cancel()
 	request.Deadline, _ = ctx.Deadline()
 	request.ReadID = 0
-	if !request.Write {
+	if !request.Write && !request.Delete {
 		request.ReadID = c.readID.Add(1)
 	}
 	data, err := callAuthorityRPC[[]byte](ctx, c.client, "Content", request, request.ReadID)

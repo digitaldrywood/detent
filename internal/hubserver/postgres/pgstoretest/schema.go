@@ -15,17 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/testenv/pgtest"
 )
 
-type ShortSkippingTemplate struct{ *pgtest.Template }
-
-func (p ShortSkippingTemplate) Database(t *testing.T) *sql.DB {
-	t.Helper()
-	if testing.Short() {
-		t.Skip("skipping Postgres store test in -short mode")
-	}
-	return p.Template.Database(t)
-}
-
-var Template = ShortSkippingTemplate{pgtest.NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
+var Template = pgtest.NewPooledTemplate(func(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, postgres.RolesSQL()); err != nil {
 		return fmt.Errorf("provision PostgreSQL test roles: %w", err)
 	}
@@ -41,7 +31,7 @@ var Template = ShortSkippingTemplate{pgtest.NewPooledTemplate(func(ctx context.C
 		return fmt.Errorf("apply PostgreSQL core migrations: %w", err)
 	}
 	return nil
-})}
+})
 
 func MigrationProvider(db *sql.DB) (*goose.Provider, error) {
 	migrations, err := postgres.MigrationFiles()

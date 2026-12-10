@@ -1,6 +1,7 @@
 package hubserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
@@ -197,8 +199,11 @@ func validateWorkItemRecordCreateInput(ctx context.Context, scope hubscope.Nativ
 	if request.ScheduledFailure != nil || request.ScheduledValidation != nil {
 		return hubapi.NativeWorkItemStorageUnavailable()
 	}
-	if len(request.ChallengeToken) > 128 || len(request.NotDuplicateOf) > 5 || (request.ChallengeToken == "") != (len(request.NotDuplicateOf) == 0) {
-		return hubapi.NativePublicInvalid("Supply a duplicate challenge token and one to five issue numbers together")
+	if len(request.ChallengeToken) > 128 || len(request.NotDuplicateOf) > 5 || len(request.RelatedTo) > 5 {
+		return hubapi.NativePublicInvalid("Duplicate challenge confirmation accepts a token and up to five issue numbers per list")
+	}
+	if request.ChallengeToken == "" && (len(request.NotDuplicateOf) > 0 || len(request.RelatedTo) > 0) {
+		return hubapi.NativePublicInvalid("Supply a duplicate challenge token with not_duplicate_of or related_to")
 	}
 	if request.ChallengeToken != "" && (request.GitHubIssueURL != "" || request.Provenance != nil) {
 		return hubapi.NativePublicInvalid("Duplicate confirmation requires an unlinked native issue")
@@ -218,6 +223,9 @@ func validateWorkItemRecordCreateInput(ctx context.Context, scope hubscope.Nativ
 	}
 	if _, machine := issueorigin.Parse(request.Body); machine && scope.Credential.HostedRole != "reporter" && request.ChallengeToken != "" {
 		return hubapi.NativePublicInvalid("Machine reports do not accept duplicate challenges")
+	}
+	if scope.Credential.HostedRole == "reporter" && len(request.Assignees) > 0 {
+		return operatortool.ErrAccessDenied
 	}
 	if err := hubrecords.ValidateNativeIssueType(request.Type, scope.Credential.HostedRole == "reporter"); err != nil {
 		return err
@@ -538,7 +546,38 @@ func (s *Service) planWorkItemRecord(ctx context.Context, scope hubscope.NativeS
 }
 
 func (s *Service) prepareWorkItemField(ctx context.Context, organization tracker.OrganizationID, raw []byte) (string, error) {
-	ref, err := eventstore.NewContent(s.RunDetailStore()).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: organization}, raw)
+	store := s.RunDetailStore()
+	if publisher := resolveDetailReferencePublisher(store); publisher != nil {
+		var value json.RawMessage
+		if json.Unmarshal(raw, &value) != nil {
+			return "", eventstore.ErrInvalidRecord
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return "", fmt.Errorf("encode history payload: %w", eventstore.ErrInvalidRecord)
+		}
+		expected, _, err := attachment.PrepareArchive(string(organization), 1, bytes.NewReader(encoded))
+		if err != nil {
+			return "", err
+		}
+		scoped, err := attachment.ScopedArchiveReference(string(organization), expected, hubapi.NewID("blob"))
+		if err != nil {
+			return "", err
+		}
+		writeErr := publisher.PublishContentReference(ctx, string(organization), scoped, encoded)
+		verified, readErr := store.ReadDetail(ctx, string(organization), scoped)
+		if readErr != nil {
+			if writeErr != nil {
+				return "", fmt.Errorf("store history payload: %w", errors.Join(writeErr, readErr))
+			}
+			return "", fmt.Errorf("verify history payload: %w", readErr)
+		}
+		if !bytes.Equal(verified, encoded) {
+			return "", artifact.ErrIntegrity
+		}
+		return scoped.Key, nil
+	}
+	ref, err := eventstore.NewContent(store).PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: organization}, raw)
 	return ref.PayloadObjectKey, err
 }
 

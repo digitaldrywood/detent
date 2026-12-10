@@ -528,9 +528,7 @@ func buildRunnerDependenciesWithIdentity(
 		return runnerpkg.Dependencies{}, err
 	}
 
-	pricing, err := budget.PricingForConfig(budget.Config{
-		PricingPath: cfg.Budget.PricingPath,
-	})
+	pricing, err := resolveStartupPricing(cfg)
 	if err != nil {
 		return runnerpkg.Dependencies{}, fmt.Errorf("load pricing: %w", err)
 	}
@@ -556,6 +554,13 @@ func buildRunnerDependenciesWithIdentity(
 		Logger:             logger,
 		ServiceConnection:  serviceConnection,
 	}, nil
+}
+
+func resolveStartupPricing(cfg workflowconfig.Config) (budget.PricingTable, error) {
+	if cfg.Tracker.Kind == workflowconfig.TrackerHubNative {
+		return budget.DefaultPricingTable(), nil
+	}
+	return budget.PricingForConfig(budget.Config{PricingPath: cfg.Budget.PricingPath})
 }
 
 func buildBudgetDispatchGuards(

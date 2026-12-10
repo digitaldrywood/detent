@@ -195,7 +195,7 @@ func TestPlatformConstructorRejectsSchemaMismatch(t *testing.T) {
 	unexpectedVersion := latestVersion + 2
 	withPending[fmt.Sprintf("%d_platform_pending.sql", pendingVersion)] = &fstest.MapFile{Data: []byte("-- +goose Up\nSELECT 1;\n")}
 
-	db := template.Template.Database(t)
+	db := template.Database(t)
 	pool := rolePool(t, db, postgres.PlatformRoleName, "")
 	for _, tc := range []struct {
 		name       string

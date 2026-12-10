@@ -3,6 +3,7 @@ package runnerauth
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -69,6 +70,21 @@ func TestRoutingSettingsValidation(t *testing.T) {
 		{"unix service", func(r *Routing) { r.HostServices = []string{"unix:/var/run/service.sock"} }, true},
 		{"non-loopback service", func(r *Routing) { r.HostServices = []string{"tcp:0.0.0.0:8080"} }, false},
 		{"docker socket", func(r *Routing) { r.HostServices = []string{"unix:/var/run/docker.sock"} }, false},
+		{"host services at encoded budget boundary", func(r *Routing) {
+			const prefix = "unix:/"
+			pad := MaxHostServicesEncodedBytes - len(`,"host_services":[]`) - 2 - len(prefix)
+			r.HostServices = []string{prefix + strings.Repeat("a", pad)}
+		}, true},
+		{"host services one byte over budget", func(r *Routing) {
+			const prefix = "unix:/"
+			pad := MaxHostServicesEncodedBytes - len(`,"host_services":[]`) - 2 - len(prefix) + 1
+			r.HostServices = []string{prefix + strings.Repeat("a", pad)}
+		}, false},
+		{"host services exceeding budget after json escaping", func(r *Routing) {
+			const prefix = "unix:/"
+			pad := MaxHostServicesEncodedBytes - len(`,"host_services":[]`) - 2 - len(prefix) - 1
+			r.HostServices = []string{prefix + strings.Repeat("a", pad) + "<"}
+		}, false},
 		{"valid window", func(r *Routing) {
 			r.Availability = Availability{Timezone: "America/Chicago", Windows: []string{"Mon-Fri 09:00-17:00"}}
 		}, true},

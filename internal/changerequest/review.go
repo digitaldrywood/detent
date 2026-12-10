@@ -66,8 +66,10 @@ func ValidReference(value string) bool {
 	return slices.Contains([]string{"https", "s3", "gs"}, u.Scheme) && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == ""
 }
 
+const MaxArtifacts = 64
+
 func ValidateArtifacts(artifacts []tracker.ChangeArtifact) error {
-	if len(artifacts) > 64 {
+	if len(artifacts) > MaxArtifacts {
 		return errors.New("at most 64 artifact references are permitted")
 	}
 	for _, artifact := range artifacts {
@@ -424,6 +426,7 @@ func ReviewState(detail tracker.ChangeDetail, versionID, headSHA string) connect
 		}
 	}
 	sourceRework, validatorRework, auditRework := false, false, false
+	var unsatisfiableCriteria []string
 	for _, review := range detail.Reviews {
 		if review.VersionID != versionID {
 			continue
@@ -432,12 +435,17 @@ func ReviewState(detail tracker.ChangeDetail, versionID, headSHA string) connect
 		case review.ImplementationReview != nil:
 			sourceRework = review.ImplementationReview.Verdict != gate.ValidatorVerdictPass
 		case review.Validator != nil:
-			validatorRework = review.Validator.Verdict != gate.ValidatorVerdictPass
+			unsatisfiableCriteria = nil
+			if review.Validator.Verdict == gate.ValidatorVerdictWait {
+				unsatisfiableCriteria = review.Validator.UnsatisfiableCriteria()
+			}
+			validatorRework = review.Validator.Verdict != gate.ValidatorVerdictPass && len(unsatisfiableCriteria) == 0
 		case review.SecurityAudit != nil:
 			auditRework = auditRework || review.Decision == "changes_requested" && detail.Summary.SecurityAudit != "passed" && detail.Summary.Status != "landed"
 		}
 	}
 	result.ChangesRequested = result.ChangesRequested || sourceRework || validatorRework || auditRework
-	result.Reviewed = (detail.Summary.Status == "reviewed" || detail.Summary.Status == "landed") && !result.ChangesRequested
+	result.UnsatisfiableCriteria = unsatisfiableCriteria
+	result.Reviewed = (detail.Summary.Status == "reviewed" || detail.Summary.Status == "landed") && !result.ChangesRequested && !result.CriteriaWait()
 	return result
 }

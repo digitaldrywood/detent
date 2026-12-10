@@ -27,6 +27,8 @@ type OverviewQuery struct {
 	ActivityWorkItems []tracker.NativeWorkItemID
 	AttemptIDs        []string
 	AttemptIDsKnown   bool
+	TransitionsOnly   bool
+	ToState           string
 	From              time.Time
 	Split             time.Time
 	To                time.Time

@@ -15,10 +15,12 @@ import (
 	"testing"
 	"time"
 
+	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
+	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -64,14 +66,33 @@ func TestRemoteRunnerWorkspaceLane(t *testing.T) {
 			runDoctorWorkflowSourceGit(t, selected.Workdir, "add", "WORKFLOW.md")
 			runDoctorWorkflowSourceGit(t, selected.Workdir, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "Initial commit")
 			head := runDoctorWorkflowSourceGit(t, selected.Workdir, "rev-parse", "HEAD")
-			schedulingFactory := newHubScheduling
+			var clockMu sync.Mutex
+			currentTime := time.Now().UTC()
+			clock := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return currentTime
+			}
+			baseScheduling := func(ctx context.Context, cfg globalconfig.Config, version string, opts ...hubSchedulingOptions) (orchestrator.SchedulingSource, error) {
+				var merged hubSchedulingOptions
+				if len(opts) > 0 {
+					merged = opts[0]
+				}
+				merged.isolationReport = func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem) {
+					return isolation.Report{}, nil
+				}
+				merged.providerRefresh = func(context.Context, workflowconfig.AgentBackend, *runner.ProviderUsage, time.Time) {}
+				merged.now = clock
+				return newHubScheduling(ctx, cfg, version, merged)
+			}
+			schedulingFactory := baseScheduling
 			if test.populateOnStart {
 				sourceDir := selected.Workdir
 				checkoutDir := filepath.Join(root, "checkout")
 				selected = globalconfig.Project{ID: selected.ID, Workdir: checkoutDir, Workflow: filepath.Join(checkoutDir, "WORKFLOW.md"), Weight: 1}
 				schedulingFactory = func(ctx context.Context, cfg globalconfig.Config, version string, opts ...hubSchedulingOptions) (orchestrator.SchedulingSource, error) {
 					runDoctorWorkflowSourceGit(t, root, "clone", sourceDir, checkoutDir)
-					return newHubScheduling(ctx, cfg, version, opts...)
+					return baseScheduling(ctx, cfg, version, opts...)
 				}
 			}
 			if !test.serves {
@@ -79,7 +100,16 @@ func TestRemoteRunnerWorkspaceLane(t *testing.T) {
 			}
 
 			ticks := make(chan time.Time, 2)
-			tick := func() { ticks <- time.Now() }
+			advanceAndTick := func(d time.Duration) {
+				clockMu.Lock()
+				currentTime = currentTime.Add(d)
+				ts := currentTime
+				clockMu.Unlock()
+				select {
+				case ticks <- ts:
+				default:
+				}
+			}
 			heartbeatStarted := make(chan struct{})
 			want := workspacesession.Capabilities{}
 			var supportSource func() workspacerunner.Support
@@ -95,7 +125,7 @@ func TestRemoteRunnerWorkspaceLane(t *testing.T) {
 					Terminal: support.Terminal,
 				}
 			}
-			hub, serveHub := newRemoteWorkspaceHub(t, identity.Identity, head, want, isolationLevel, !test.userFallback, tick)
+			hub, serveHub := newRemoteWorkspaceHub(t, identity.Identity, head, want, isolationLevel, !test.userFallback)
 			handler.Store(&serveHub)
 			cfg, err := globalconfig.DefaultAt(filepath.Join(root, "runner.yaml"), globalconfig.WithHome(root))
 			if err != nil {
@@ -131,7 +161,12 @@ func TestRemoteRunnerWorkspaceLane(t *testing.T) {
 			})
 			waitCtx := testenv.WaitContext(t, t.Context())
 			awaitRemoteRunnerEvent(t, waitCtx, done, heartbeatStarted)
-			tick()
+			var issueSession string
+			if test.serves {
+				awaitRemoteRunnerEvent(t, waitCtx, done, hub.workspaceReady)
+				issueSession = awaitRemoteRunnerEvent(t, waitCtx, done, hub.issueClaim)
+			}
+			advanceAndTick(2 * time.Second)
 			for {
 				got := awaitRemoteRunnerEvent(t, waitCtx, done, hub.reports)
 				if got == nil {
@@ -145,7 +180,6 @@ func TestRemoteRunnerWorkspaceLane(t *testing.T) {
 				}
 			}
 			if test.serves {
-				issueSession := awaitRemoteRunnerEvent(t, waitCtx, done, hub.issueClaim)
 				claimSession := awaitRemoteRunnerEvent(t, waitCtx, done, hub.workspaceClaim)
 				if claimSession == "" || issueSession == "" || claimSession == previousSession || claimSession == issueSession {
 					t.Fatalf("workspace session %q was empty or reused (previous %q, issue %q)", claimSession, previousSession, issueSession)
@@ -198,6 +232,7 @@ func awaitRemoteRunnerEvent[T any](t *testing.T, ctx context.Context, done <-cha
 
 type remoteWorkspaceHub struct {
 	reports        chan *workspacesession.Capabilities
+	workspaceReady chan struct{}
 	issueClaim     chan string
 	workspaceClaim chan string
 	ready          chan struct{}
@@ -206,20 +241,21 @@ type remoteWorkspaceHub struct {
 	allowUnbind    func()
 }
 
-func newRemoteWorkspaceHub(t *testing.T, identity runnerauth.Identity, head string, want workspacesession.Capabilities, isolationLevel string, readOnly bool, requestHeartbeat func()) (*remoteWorkspaceHub, http.HandlerFunc) {
+func newRemoteWorkspaceHub(t *testing.T, identity runnerauth.Identity, head string, want workspacesession.Capabilities, isolationLevel string, readOnly bool) (*remoteWorkspaceHub, http.HandlerFunc) {
 	t.Helper()
 	const workspaceID = "ws_000000000000000000000000000000ff"
 	reported := make(chan struct{})
 	issueDispatched := make(chan struct{})
 	unblock := make(chan struct{})
 	hub := &remoteWorkspaceHub{
-		reports:    make(chan *workspacesession.Capabilities, 8),
-		issueClaim: make(chan string, 1), workspaceClaim: make(chan string, 1),
+		reports:        make(chan *workspacesession.Capabilities, 8),
+		workspaceReady: make(chan struct{}),
+		issueClaim:     make(chan string, 1), workspaceClaim: make(chan string, 1),
 		ready: make(chan struct{}, 1), unbinding: make(chan struct{}, 1), released: make(chan struct{}, 1),
 		allowUnbind: sync.OnceFunc(func() { close(unblock) }),
 	}
 	reportServing := sync.OnceFunc(func() { close(reported) })
-	firstWorkspaceClaim := sync.OnceFunc(requestHeartbeat)
+	firstWorkspaceClaim := sync.OnceFunc(func() { close(hub.workspaceReady) })
 	claimOffered := atomic.Bool{}
 	var firstIssueClaim sync.Once
 	sendIssueClaim := func(session string) {
@@ -330,6 +366,11 @@ func newRemoteWorkspaceHub(t *testing.T, identity runnerauth.Identity, head stri
 		case strings.HasSuffix(r.URL.Path, "/leases/lease_workspace/release"):
 			w.WriteHeader(http.StatusNoContent)
 			hub.released <- struct{}{}
+			return
+		case strings.HasSuffix(r.URL.Path, "/lifecycle"):
+			var report runnerauth.LifecycleReport
+			decodeWorkspaceHubRequest(t, r, &report)
+			w.WriteHeader(http.StatusNoContent)
 			return
 		case strings.HasSuffix(r.URL.Path, "/heartbeat") && r.URL.Query().Has("attempt_worker_after"):
 			response = runnerauth.AttemptWorkerInventory{

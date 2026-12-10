@@ -659,10 +659,11 @@ it("shares project events while reading every page, filtering and resolving find
   const project = finding("hf_project", "project", "p1", 9);
   let resolved = false;
   mocks.listHealthFindings.mockImplementation(async (id, cursor) => {
-    if (resolved) return { items: [], last_tick_at: null };
-    if (id === "p2") return { items: [runner], last_tick_at: null };
-    if (cursor) return { items: [project], last_tick_at: null };
-    return { items: [item, runner, finding("hf_watch", "project", "p1", 8, "watch"), finding("hf_closed", "project", "p1", 7, "attention", "2026-10-06T12:00:00Z")], next_cursor: "page2", last_tick_at: null };
+    const tick = "2026-10-06T12:00:00Z";
+    if (resolved) return { items: [], last_tick_at: tick };
+    if (id === "p2") return { items: [runner], last_tick_at: tick };
+    if (cursor) return { items: [project], last_tick_at: tick };
+    return { items: [item, runner, finding("hf_watch", "project", "p1", 8, "watch"), finding("hf_closed", "project", "p1", 7, "attention", "2026-10-06T12:00:00Z")], next_cursor: "page2", last_tick_at: tick };
   });
   mocks.getWorkItem.mockResolvedValue({ number: 550, title: "Open findings" });
   const onActivity = vi.fn();
@@ -867,4 +868,18 @@ it("shows the first unready setup step for the active project and hides setup on
   expect(onNavigate).toHaveBeenCalledWith("/projects/proj_example/setup");
   mounted.rerender(view(true));
   expect(screen.queryByRole("button", { name: /^Setup/ })).toBeNull();
+});
+
+it("updates sidebar project counts live from SidebarDataProvider counts on non-work routes", async () => {
+  useUiStateStore.setState({ sidebarProjectWorkingSetKeys: PROJECTS.map(sidebarProjectScopeKey) });
+  const harness = await renderSidebar({}, { path: "/diagnostics" });
+  harness.setCounts({ proj_alpha: { running: 2, blocked: 1 }, proj_beta: { running: 0, blocked: 0 } });
+  const working = within(screen.getByRole("list", { name: "Project working set" }));
+  const alpha = working.getByRole("button", { name: "alpha" });
+  expect(within(alpha).getByLabelText("1 blocked issues").textContent).toBe("1");
+  expect(within(alpha).getByLabelText("2 active runners").textContent).toBe("2");
+
+  harness.setCounts({ proj_alpha: { running: 3, blocked: 0 }, proj_beta: { running: 0, blocked: 0 } });
+  expect(within(alpha).queryByLabelText(/blocked issues/)).toBeNull();
+  expect(within(alpha).getByLabelText("3 active runners").textContent).toBe("3");
 });

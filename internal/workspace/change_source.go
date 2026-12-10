@@ -206,7 +206,7 @@ func (l *LocalGit) prepareChangeSourceWorktree(ctx context.Context, info Info, i
 	if err != nil || pausedNow {
 		return false, err
 	}
-	headNow, err := runGitAt(ctx, normalized.Path, "rev-parse", "--verify", "HEAD")
+	headNow, err := readGitAt(ctx, normalized.Path, "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return false, err
 	}

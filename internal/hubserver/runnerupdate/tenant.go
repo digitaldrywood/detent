@@ -60,30 +60,67 @@ func (s *Service) StoreObservation(ctx context.Context, writer tenantstore.Write
 		} else if !accepted {
 			return nil
 		}
+		report.Receipt = canonicalReceipt(report.Receipt)
 	}
 	if err := writer.ReplaceRunnerUpdateObservation(ctx, identity.RunnerID, report); err != nil {
 		return err
 	}
-	if !report.Supported || !releasePublished {
+	lifecycleOwner, ok := writer.(runnerstore.LifecycleReader)
+	var lifecycle *runnerauth.Lifecycle
+	if ok {
+		lifecycle, err = lifecycleOwner.RunnerLifecycle(ctx, identity.RunnerID)
+		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+			return err
+		}
+	}
+	supportsLifecycle := lifecycle != nil && lifecycle.MatchesBuild(report.Running)
+	if !supportsLifecycle && !report.Supported {
 		return nil
 	}
-	return s.followHub(ctx, writer, identity, state, *report, now)
+	return s.reconcileTarget(ctx, writer, identity, state, *report, now, supportsLifecycle, releasePublished)
 }
 
-func (s *Service) followHub(ctx context.Context, writer tenantstore.Writer, identity runnerstore.Identity, state runnerstore.UpdateState, report runnerauth.UpdateObservation, now time.Time) error {
-	version := Target(s.deps.Version)
+func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer, identity runnerstore.Identity, state runnerstore.UpdateState, report runnerauth.UpdateObservation, now time.Time, lifecycle bool, published bool) error {
+	policy, err := readTargetPolicy(ctx, writer, identity.RunnerID)
+	if err != nil {
+		return err
+	}
+	version, held := policy.target(Target(s.deps.Version))
+	if state.AutomaticOfferIsObsolete(version) && !automaticOfferRetained(state, report.Receipt, version) {
+		owner, ok := writer.(runnerstore.AutomaticOfferWriter)
+		if !ok {
+			return hubapi.RunEventStorageUnavailable()
+		}
+		if err := owner.InvalidateAutomaticRunnerOffer(ctx, identity.RunnerID, state.Desired.ID); err != nil {
+			return err
+		}
+		state.Desired = nil
+	}
+	if !published && !held {
+		return nil
+	}
+	probe := &runnerauth.UpdateRequest{Version: version}
+	allowed, err := offerAllowedForTarget(ctx, writer, probe, version, held)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return nil
+	}
 	comparison, err := update.CompareVersions(version, report.Running.Version)
 	repair := comparison == 0 && report.Running.Source == "release" && !report.Running.VerifiedRelease
-	if version == "" || err != nil || comparison < 0 || comparison == 0 && !repair {
+	if version == "" || err != nil || comparison < 0 && !held || comparison == 0 && !repair {
 		return nil
 	}
 	current := state.Desired
 	if current != nil {
+		sameTarget := current.Version == strings.TrimPrefix(version, "v")
+		staleBuild := (lifecycle || state.DesiredAutomatic && strings.TrimPrefix(report.Running.Version, "v") != current.Version) && sameTarget && current.ExpectedBuildRevision != report.Revision
 		staleRefusal := repair && current.ExpectedBuildRevision != report.Revision && report.Receipt != nil && report.Receipt.Request.Matches(*current) && report.Receipt.Status == "refused"
-		if current.FollowHub && current.Version == strings.TrimPrefix(version, "v") && !staleRefusal {
+		if sameTarget && !staleRefusal && !staleBuild {
 			return nil
 		}
-		if !superseded(*current, report.Receipt, version) {
+		if !held && !staleBuild && !superseded(*current, report.Receipt, version) {
 			return nil
 		}
 	}
@@ -91,20 +128,40 @@ func (s *Service) followHub(ctx context.Context, writer tenantstore.Writer, iden
 	if err != nil {
 		return err
 	}
-	if urgent.Request != nil {
+	urgentAllowed, err := offerAllowedForTarget(ctx, writer, urgent.Request, version, held)
+	if err != nil {
+		return err
+	}
+	if urgentAllowed && !held {
 		comparison, err := update.CompareVersions(urgent.Request.Version, report.Running.Version)
-		if err == nil && comparison > 0 {
+		urgentOlderThanTarget, targetErr := update.CompareVersions(urgent.Request.Version, version)
+		if err == nil && comparison > 0 && (targetErr != nil || urgentOlderThanTarget >= 0 || !superseded(*urgent.Request, report.Receipt, version)) {
 			return nil
 		}
 	}
-	request := runnerauth.UpdateRequest{ID: hubapi.NewID("update"), RequestedAt: canonicalTime(now), Service: "detent", Version: strings.TrimPrefix(version, "v"), Release: true, FromRelease: true, FollowHub: true, ExpectedBuildRevision: report.Revision}
+	request := runnerauth.UpdateRequest{ID: hubapi.NewID("update"), RequestedAt: canonicalTime(now), Service: "detent", Version: strings.TrimPrefix(version, "v"), Release: true, FromRelease: true, FollowHub: !lifecycle && !held, ExpectedBuildRevision: report.Revision}
 	if err := request.Validate(); err != nil {
 		return hubapi.PublicInvalid("The current runner update request is invalid")
 	}
-	if err := writer.CreateRunnerUpdateRequest(ctx, runnerstore.UpdateRequestRecord{OrganizationID: identity.OrganizationID, RunnerID: identity.RunnerID, Request: request}); err != nil {
+	record := runnerstore.UpdateRequestRecord{OrganizationID: identity.OrganizationID, RunnerID: identity.RunnerID, Request: request}
+	if held {
+		record.HoldOrganizationRevision = policy.organization.Revision
+		record.OrganizationHold = policy.organization.Version != ""
+		record.HoldRevision = policy.runner.Revision
+		if record.OrganizationHold {
+			record.HoldRevision = policy.organization.Revision
+		}
+	}
+	owner, ok := writer.(runnerstore.AutomaticOfferWriter)
+	if !ok {
+		return hubapi.RunEventStorageUnavailable()
+	}
+	revisions := runnerstore.AutomaticOfferPolicy{OrganizationRevision: policy.organization.Revision, RunnerRevision: policy.runner.Revision}
+	requestID, err := owner.EnsureAutomaticRunnerOffer(ctx, record, revisions)
+	if err != nil || requestID == "" {
 		return err
 	}
-	return writer.SetRunnerUpdateDesired(ctx, identity.RunnerID, identity.Revision, request.ID)
+	return writer.SetRunnerUpdateDesired(ctx, identity.RunnerID, identity.Revision, requestID)
 }
 
 func (s *Service) View(ctx context.Context, scope hubapi.Scope, runnerID string) (runnerauth.UpdateView, error) {
@@ -119,7 +176,15 @@ func (s *Service) View(ctx context.Context, scope hubapi.Scope, runnerID string)
 			return err
 		}
 		view = runner.UpdateView(now)
-		return nil
+		if view.Status == "ready" && view.Observation != nil {
+			receipt := view.Observation.Receipt
+			if receipt != nil && receipt.Status == "running" && receipt.Request.FollowHub && receipt.Applied != nil &&
+				view.Observation.Running.Matches(*receipt.Applied) {
+				view.Status = receipt.Status
+			}
+		}
+		view.TargetVersion, view.TargetHeld, err = EffectiveTarget(ctx, reader, runnerID, Target(s.deps.Version))
+		return err
 	})
 	return view, err
 }
@@ -147,7 +212,7 @@ func (s *Service) runner(ctx context.Context, reader tenantstore.Reader, runnerI
 	if err != nil {
 		return runnerauth.Runner{}, err
 	}
-	runner := runnerauth.Runner{Binding: runnerauth.Binding{RunnerID: identity.RunnerID, MachineID: identity.MachineID}, Routing: runnerauth.Routing{UpdateRequest: state.Desired}, OrganizationID: identity.OrganizationID, Revision: identity.Revision, LastHeartbeatAt: identity.LastHeartbeatAt, Update: state.Observation}
+	runner := runnerauth.Runner{Binding: runnerauth.Binding{RunnerID: identity.RunnerID, MachineID: identity.MachineID}, OrganizationID: identity.OrganizationID, Revision: identity.Revision, LastHeartbeatAt: identity.LastHeartbeatAt, Update: state.Observation}
 	if !identity.ExpiresAt.After(now) {
 		runner.Health = "expired"
 	} else {
@@ -158,7 +223,17 @@ func (s *Service) runner(ctx context.Context, reader tenantstore.Reader, runnerI
 	} else {
 		runner.ConnectionHealth = "offline"
 	}
-	ApplyUrgentRouting(&runner, UrgentUpdate{Revision: urgent.Revision, Request: urgent.Request}, machine.Version)
+	if owner, ok := reader.(runnerstore.LifecycleReader); ok {
+		lifecycle, err := owner.RunnerLifecycle(ctx, runnerID)
+		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+			return runnerauth.Runner{}, err
+		}
+		runner.Lifecycle = lifecycle
+		runner.ApplyLifecycleForVersion(now, machine.Version)
+	}
+	if err := ApplyAvailableRouting(ctx, reader, &runner, state, urgent, machine.Version, s.deps.Version); err != nil {
+		return runnerauth.Runner{}, err
+	}
 	return runner, nil
 }
 
@@ -273,6 +348,13 @@ func (s *Service) Apply(ctx context.Context, scope hubapi.Scope, runnerID string
 		}
 		if !reflect.DeepEqual(runner.Update, preparedView.Observation) {
 			return Conflict(runner.Revision, "The runner update observation changed; read get_runner_update and retry with its current revision")
+		}
+		allowed, err := OfferAllowed(ctx, writer, runnerID, &delivery)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return hubapi.Conflict(0)
 		}
 		if err := writer.CreateRunnerUpdateRequest(ctx, runnerstore.UpdateRequestRecord{OrganizationID: scope.Organization, RunnerID: runnerID, Request: delivery}); err != nil {
 			return err
@@ -407,6 +489,13 @@ func (s *Service) markUrgent(ctx context.Context, scope hubapi.Scope, request Ur
 			if err != nil || comparison < 0 {
 				return hubapi.PublicInvalid("An urgent release cannot lower the existing update target")
 			}
+		}
+		allowed, err := OfferAllowed(ctx, writer, "", value.Request)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return hubapi.Conflict(0)
 		}
 		if latest.Request == nil || latest.Request.Version != request.Version {
 			if err := writer.CreateRunnerUpdateRequest(ctx, runnerstore.UpdateRequestRecord{OrganizationID: scope.Organization, Request: *value.Request}); err != nil {

@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
+	"github.com/digitaldrywood/detent/internal/hubclient/api/operatorclient"
 	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/githubfake"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
@@ -648,7 +649,7 @@ func testNativeExecutionLandsReviewedVersion(t *testing.T, linked, github, ssh b
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := h.Admin.IntakeSource(t.Context(), created.WorkItemID, tracker.GitHubIntake{Mutation: api.NativeMutationKey(), Snapshot: backend.Snapshot(hubserver.GitHubImportRequest{})}); err != nil {
+		if _, err := operatorclient.NewProject(h.Admin).IntakeSource(t.Context(), created.WorkItemID, tracker.GitHubIntake{Mutation: api.NativeMutationKey(), Snapshot: backend.Snapshot(hubserver.GitHubImportRequest{})}); err != nil {
 			t.Fatal(err)
 		}
 		ConfirmIssueContract(t, h.Admin, string(created.WorkItemID))

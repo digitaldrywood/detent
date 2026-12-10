@@ -13,22 +13,16 @@ sprites=(
   "${DETENT_RELEASE_SPRITE_2:-detent-release-ci-2}"
   "${DETENT_RELEASE_SPRITE_3:-detent-release-ci-3}"
   "${DETENT_RELEASE_SPRITE_4:-detent-release-ci-4}"
-  "${DETENT_RELEASE_SPRITE_5:-detent-release-ci-5}"
-  "${DETENT_RELEASE_SPRITE_6:-detent-release-ci-6}"
-  "${DETENT_RELEASE_SPRITE_7:-detent-release-ci-7}"
-  "${DETENT_RELEASE_SPRITE_8:-detent-release-ci-8}"
-  "${DETENT_RELEASE_SPRITE_9:-detent-release-ci-9}"
+  "${DETENT_RELEASE_SPRITE_5:-detent-release-ci-7}"
+  "${DETENT_RELEASE_SPRITE_6:-detent-release-ci-8}"
 )
 modes=(
   "lint-build"
   "app-browser"
   "race-1"
   "race-2"
-  "hubserver-1"
-  "hubserver-2"
-  "hubserver-3"
-  "full-1"
   "full-2"
+  "full-1"
 )
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -43,7 +37,7 @@ if [ "$branch" = develop ]; then context=develop-full-ci; fi
 
 log_dir="$(mktemp -d "${TMPDIR:-/tmp}/detent-sprite-fanout.XXXXXX")"
 passed_lanes="$(gh api "repos/$repository/commits/$sha/status" --jq '[.statuses[] | select(.state == "success") | .context] | .[]' 2>/dev/null || true)"
-echo "Fan-out validating $branch @ $sha across 9 Sprites:"
+echo "Fan-out validating $branch @ $sha across 6 Sprites:"
 for idx in "${!sprites[@]}"; do
   lane_ctx="sprite-ci/${modes[$idx]}"
   if printf '%s\n' "$passed_lanes" | grep -Fxq "$lane_ctx"; then
@@ -65,7 +59,9 @@ sudo mkdir -p /mnt/cgroup2
 if ! mountpoint -q /mnt/cgroup2; then
   sudo mount -t cgroup2 none /mnt/cgroup2
 fi
+sudo rmdir /mnt/cgroup2/sprite-system/detent-release-ci/detent-validation-* 2>/dev/null || true
 sudo mkdir -p /mnt/cgroup2/sprite-system/detent-release-ci/detent-runner
+python3 -c 'b = bytes([1]) * (6 * 1024 * 1024 * 1024); del b' 2>/dev/null || true
 echo "+memory +pids" | sudo tee /mnt/cgroup2/cgroup.subtree_control >/dev/null || true
 echo "+memory +pids" | sudo tee /mnt/cgroup2/sprite-system/cgroup.subtree_control >/dev/null || true
 echo "+memory +pids" | sudo tee /mnt/cgroup2/sprite-system/detent-release-ci/cgroup.subtree_control >/dev/null
@@ -77,6 +73,8 @@ exec sudo --preserve-env=ORIG_PATH,DETENT_BRANCH,DETENT_SHA,DETENT_MODE unshare 
   set -euo pipefail
   umount /proc/sys/kernel/random/boot_id 2>/dev/null || true
   mount --bind /mnt/cgroup2 /sys/fs/cgroup
+  mkdir -p /mnt/ci-tmp
+  mount -t tmpfs -o size=12G,mode=1777 tmpfs /mnt/ci-tmp
   if [ -S /.sprite/api.sock ]; then
     mount --bind /dev/null /.sprite/api.sock
   fi
@@ -98,12 +96,12 @@ fi
 if [ "${lintcache_mb:-0}" -gt 2048 ]; then
   rm -rf "$GOLANGCI_LINT_CACHE"
 fi
-rm -rf /home/sprite/detent/tmp/fanout.* 2>/dev/null || true
+rm -rf /home/sprite/detent/tmp/fanout.* /mnt/ci-tmp/detent-fanout.* 2>/dev/null || true
 mkdir -p -m 700 "$GOCACHE" "$GOLANGCI_LINT_CACHE" "$DETENT_TOOLS_CACHE" "$XDG_CACHE_HOME" /home/sprite/detent/tmp
 cd /home/sprite/detent
 git gc --auto --quiet || true
 git fetch origin "+refs/heads/$DETENT_BRANCH:refs/remotes/origin/$DETENT_BRANCH"
-out=$(mktemp -d /home/sprite/detent/tmp/fanout.XXXXXX)
+out=$(mktemp -d /mnt/ci-tmp/detent-fanout.XXXXXX)
 chmod 700 "$out"
 wt="$out/source"
 export TMPDIR="$out/tmp"
@@ -119,32 +117,37 @@ case "$DETENT_MODE" in
   lint-build)
     make build TEST_PROCS=12
     DETENT_ONLY_STEPS=assets,generated,migrations,build,vet,lint,windows-build-amd64,windows-build-arm64,windows-vet make check-release TEST_PROCS=12 ASSETS_PREPARED=true
+    DETENT_HUBSERVER_SHARD=1/3 TEST_PARALLEL=12 HUBSERVER_TEST_TIMEOUT=5m bash scripts/check-release.sh 12 hubserver-shard
     ;;
   app-browser)
     make assets
     DETENT_ONLY_STEPS=assets,app,browser,subprocess-lifecycle make check-release TEST_PROCS=12 ASSETS_PREPARED=true
+    DETENT_HUBSERVER_SHARD=2/3 TEST_PARALLEL=12 HUBSERVER_TEST_TIMEOUT=5m bash scripts/check-release.sh 12 hubserver-shard
     ;;
   race-1)
-    DETENT_RACE_SHARD=1/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 race
+    DETENT_RACE_SHARD=1/2 TEST_PARALLEL=4 RACE_TEST_TIMEOUT=14m bash scripts/check-release.sh 8 race
+    DETENT_HUBSERVER_SHARD=3/3 TEST_PARALLEL=12 HUBSERVER_TEST_TIMEOUT=5m bash scripts/check-release.sh 12 hubserver-shard
     ;;
   race-2)
-    DETENT_RACE_SHARD=2/2 TEST_PARALLEL=4 bash scripts/check-release.sh 8 race
-    ;;
-  hubserver-1)
-    DETENT_HUBSERVER_SHARD=1/3 TEST_PARALLEL=12 bash scripts/check-release.sh 12 hubserver-shard
-    ;;
-  hubserver-2)
-    DETENT_HUBSERVER_SHARD=2/3 TEST_PARALLEL=12 bash scripts/check-release.sh 12 hubserver-shard
-    ;;
-  hubserver-3)
-    DETENT_HUBSERVER_SHARD=3/3 TEST_PARALLEL=12 bash scripts/check-release.sh 12 hubserver-shard
+    DETENT_RACE_SHARD=2/2 TEST_PARALLEL=4 RACE_TEST_TIMEOUT=14m bash scripts/check-release.sh 8 race
     ;;
   full-1)
-    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 bash scripts/check-release.sh 4 full
-    env -u DETENT_API_TOKEN go test -p 1 -parallel 1 -timeout=15m ./internal/workspace
+    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=1/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m bash scripts/check-release.sh 4 full
+    python3 -c "b = bytes([1]) * (6 * 1024 * 1024 * 1024); del b" 2>/dev/null || true
+    (while sleep 15; do python3 -c "b = bytes([1]) * (4 * 1024 * 1024 * 1024); del b" 2>/dev/null || true; done) &
+    keep_pid=$!
+    trap "kill $keep_pid 2>/dev/null || true; cleanup" EXIT
+    env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary go test -p 1 -parallel 1 -timeout=5m ./internal/workspace/validationcmd ./internal/workspace/landing ./internal/workspace
+    kill "$keep_pid" 2>/dev/null || true
     ;;
   full-2)
-    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 bash scripts/check-release.sh 4 full
+    DETENT_FULL_EXCLUDE_HUBSERVER=true DETENT_FULL_EXCLUDE_WORKSPACE=true DETENT_FULL_SHARD=2/2 TEST_PARALLEL=2 TEST_TIMEOUT=14m bash scripts/check-release.sh 4 full
+    python3 -c "b = bytes([1]) * (6 * 1024 * 1024 * 1024); del b" 2>/dev/null || true
+    (while sleep 15; do python3 -c "b = bytes([1]) * (4 * 1024 * 1024 * 1024); del b" 2>/dev/null || true; done) &
+    keep_pid=$!
+    trap "kill $keep_pid 2>/dev/null || true; cleanup" EXIT
+    env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES=binary go test -p 1 -parallel 1 -timeout=6m ./internal/cli
+    kill "$keep_pid" 2>/dev/null || true
     ;;
 esac
 if [ "$(git rev-parse HEAD)" != "$DETENT_SHA" ] || [ -n "$(git status --porcelain)" ]; then

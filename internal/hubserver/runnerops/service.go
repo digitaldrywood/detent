@@ -53,6 +53,7 @@ type HostedRunnerCheckout struct {
 }
 
 type HostedFleetRunner struct {
+	Lifecycle          *runnerauth.Lifecycle                      `json:"lifecycle,omitempty"`
 	ProjectCheckouts   map[tracker.ProjectID]HostedRunnerCheckout `json:"project_checkouts,omitempty"`
 	Sprite             *HostedFleetSprite                         `json:"sprite,omitempty"`
 	Update             runnerauth.UpdateView                      `json:"update"`

@@ -12,9 +12,13 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+type EvidenceReader interface {
+	Evidence(context.Context, tracker.NativeWorkItemID, string) (tracker.NativeRecoveryPage, error)
+}
+
 type Reader interface {
 	Detail(context.Context, tracker.NativeWorkItemID, http.Header) (tracker.NativeRecovery, error)
-	Evidence(context.Context, tracker.NativeWorkItemID, string) (tracker.NativeRecoveryPage, error)
+	EvidenceReader
 }
 
 func Load(ctx context.Context, reader Reader, organization tracker.OrganizationID, project tracker.ProjectID, id tracker.NativeWorkItemID) (tracker.NativeRecovery, error) {
@@ -26,7 +30,7 @@ func Load(ctx context.Context, reader Reader, organization tracker.OrganizationI
 		return result, errors.New("read recovery: scoped work item is missing")
 	}
 	if err == nil && result.Read != nil && result.Read.IssueBody != nil {
-		err = restoreBody(ctx, reader, &result)
+		err = RestoreIssueBody(ctx, reader, &result.Issue, result.Read.IssueBody)
 	} else if err == nil && result.Read != nil && slices.Contains(result.Read.Omitted, "issue.body") {
 		err = errors.New("read recovery: required issue body reference is missing")
 	}
@@ -36,20 +40,19 @@ func Load(ctx context.Context, reader Reader, organization tracker.OrganizationI
 	return result, err
 }
 
-func restoreBody(ctx context.Context, reader Reader, recovery *tracker.NativeRecovery) error {
-	read := recovery.Read.IssueBody
+func RestoreIssueBody(ctx context.Context, reader EvidenceReader, issue *tracker.NativeIssue, read *tracker.NativeRecoveryBodyRead) error {
 	const maxBody = 256 << 10
-	if recovery.Issue.Body != "" || recovery.Issue.Revision <= 0 || read.Cursor == "" || len(read.SHA256) != 64 || read.TotalBytes < 2 || read.TotalBytes > 6*maxBody+2 {
+	if issue == nil || read == nil || issue.Body != "" || issue.Revision <= 0 || read.Cursor == "" || len(read.SHA256) != 64 || read.TotalBytes < 2 || read.TotalBytes > 6*maxBody+2 {
 		return errors.New("read recovery: invalid required issue body reference")
 	}
 	var body []byte
 	cursor := read.Cursor
 	for int64(len(body)) < read.TotalBytes {
-		page, err := reader.Evidence(ctx, recovery.Issue.WorkItemID, cursor)
+		page, err := reader.Evidence(ctx, issue.WorkItemID, cursor)
 		if err != nil {
 			return err
 		}
-		if page.Section != "issue_body" || page.RecordID != string(recovery.Issue.WorkItemID) || page.Revision != recovery.Issue.Revision || page.SHA256 != read.SHA256 || page.TotalBytes != read.TotalBytes || page.Offset != int64(len(body)) || len(page.Data) == 0 || len(page.Data) > 64<<10 {
+		if page.Section != "issue_body" || page.RecordID != string(issue.WorkItemID) || page.Revision != issue.Revision || page.SHA256 != read.SHA256 || page.TotalBytes != read.TotalBytes || page.Offset != int64(len(body)) || len(page.Data) == 0 || len(page.Data) > 64<<10 {
 			return errors.New("read recovery: required issue body changed or fragment is invalid")
 		}
 		body = append(body, page.Data...)
@@ -63,6 +66,6 @@ func restoreBody(ctx context.Context, reader Reader, recovery *tracker.NativeRec
 	if hex.EncodeToString(digest[:]) != read.SHA256 || json.Unmarshal(body, &restored) != nil || len(restored) > maxBody {
 		return errors.New("read recovery: required issue body digest or content is invalid")
 	}
-	recovery.Issue.Body = restored
+	issue.Body = restored
 	return nil
 }

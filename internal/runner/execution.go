@@ -467,20 +467,14 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	workflow, _, _, _, phaseWorkspace := r.runtimeSnapshotWithWorkspace()
 	_, gitPhases := phaseWorkspace.(itemPhaseWorkspace)
 	mode := runworkspace.NormalizeRunMode(req.Mode)
-	legacyPublishedSource := false
 	if phase, ok := req.Execution.(PhaseReceiptExecution); ok && gitPhases && req.Admission == nil && (mode == RunModeImplement || mode == RunModeMerge) {
 		command := gate.Effective(workflow.Config.Gate).Run
 		req.phaseContinuation, err = phase.PhaseReceipts(guarded, command)
 		if err != nil && !errors.Is(err, ErrPhaseReceiptsUnsupported) {
 			return RunResult{}, failedStep("publication", err)
 		}
-		if mode == RunModeImplement && req.NativeLandingRework == nil && req.phaseContinuation != nil {
-			recovery := req.Execution.Recovery()
-			legacyPublishedSource = requiresPublishedChangeRecovery(recovery, req.phaseContinuation)
-			if plan := req.phaseContinuation.Plan; !legacyPublishedSource && (plan == nil || plan.Accepted) {
-				legacyPublishedSource = nativeReviewResumeAttempt(recovery, command) != nil
-			}
-		}
+		legacyPublishedSource := mode == RunModeImplement && req.NativeLandingRework == nil && req.phaseContinuation != nil &&
+			requiresPublishedChangeRecovery(req.Execution.Recovery(), req.phaseContinuation, command)
 		req.phaseReceipts = req.phaseContinuation != nil && !legacyPublishedSource && (mode == RunModeImplement || req.RetainItemWorkspace)
 		if req.phaseReceipts || legacyPublishedSource {
 			req.publishedPhaseSource = &workspace.PhaseSource{}
@@ -605,10 +599,19 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		outcome = "interrupted"
 		runErr = errors.Join(runErr, context.Cause(guarded))
 	}
+	disposition := NativeDispositionFromMessage(result.FinalMessage)
+	blocked := disposition != nil && disposition.Status == "blocked"
+	_, hasCompletion := req.Execution.(CompletionExecution)
+	willValidate := hasCompletion && outcome == "succeeded" && !blocked && !sourceReviewed && !result.sourceReviewed &&
+		!result.planApprovalWait && result.NativeLanding == nil
 	finishCtx, cancel := r.finalizationContext(context.WithoutCancel(guarded), r.afterRunTimeout, context.DeadlineExceeded)
 	defer cancel()
 	if runtime, ok := req.Execution.(RuntimeExecution); ok {
-		observation := tracker.NativeRuntimeObservation{LocalAttemptID: req.WorkAttemptID, Generation: req.Generation, Phase: "completed", HeartbeatAt: r.now(), Identity: result.RuntimeIdentity}
+		phase := "completed"
+		if willValidate {
+			phase = "validation"
+		}
+		observation := tracker.NativeRuntimeObservation{LocalAttemptID: req.WorkAttemptID, Generation: req.Generation, Phase: phase, HeartbeatAt: r.now(), Identity: result.RuntimeIdentity}
 		if result.GitHubRESTUsage != nil {
 			observation.REST = runobserve.RESTEvidence(*result.GitHubRESTUsage, r.now())
 		}
@@ -622,8 +625,6 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			runErr = errors.Join(runErr, err)
 		}
 	}
-	disposition := NativeDispositionFromMessage(result.FinalMessage)
-	blocked := disposition != nil && disposition.Status == "blocked"
 	sourceUnavailable := errors.Is(runErr, ErrNativeRecoveryRequired) && errors.Is(runErr, connector.ErrTrackerUnavailable)
 	if prepared, ok := req.Execution.(CompletionExecution); ok {
 		prepareCtx, prepareCancel := finishCtx, func() {}
@@ -698,6 +699,21 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		if err != nil {
 			runErr = errors.Join(runErr, err)
 			outcome = "interrupted"
+		}
+	}
+	if willValidate {
+		if runtime, ok := req.Execution.(RuntimeExecution); ok {
+			completedCtx, completedCancel := r.finalizationContext(context.WithoutCancel(guarded), r.afterRunTimeout, context.DeadlineExceeded)
+			if err := runtime.ObserveRuntime(completedCtx, tracker.NativeRuntimeObservation{
+				LocalAttemptID: req.WorkAttemptID,
+				Generation:     req.Generation,
+				Phase:          "completed",
+				HeartbeatAt:    r.now(),
+				Identity:       result.RuntimeIdentity,
+			}); err != nil {
+				r.logger.Warn("native runtime observation unavailable", "issue_id", req.Issue.ID, "error", err)
+			}
+			completedCancel()
 		}
 	}
 	_, prepared := req.Execution.(CompletionExecution)
@@ -1132,7 +1148,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 				if head := superseded.Load(); head != nil {
 					return tracker.AttemptDiffRequest{HeadSHA: *head}, false
 				}
-				output, err := gitexec.Run(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
+				output, err := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
 				if err == nil {
 					head := strings.TrimSpace(output)
 					if head != request.HeadSHA {

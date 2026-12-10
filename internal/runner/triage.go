@@ -31,12 +31,21 @@ Do not claim actions were performed. Detent publishes the comment and routes the
 
 // runTriage uses the existing code/rework role in an empty read-only workspace.
 // It receives a complete evidence snapshot and exposes no mutation tools.
-func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResult, err error) {
-	workflow, runtime, budgetChecker, dispatchEstimator := r.runtimeSnapshot()
+func (s *runnerRun) runTriage(ctx context.Context) (result RunResult, err error) {
+	r, req, workflow := s.r, s.req, s.workflow
+	if req.Execution != nil {
+		if err := req.Execution.Validate(ctx); err != nil {
+			return result, err
+		}
+	}
+	ctx, err = withNativePricing(ctx, workflow, s.runWorkspace, "")
+	if err != nil {
+		return result, err
+	}
 	// Triage always starts fresh, but still uses the native provider reservation.
 	req.RetryMode = ""
 	req.ResumeState = store.AgentResumeState{}
-	role, selection, backend, backendConfig, err := agentselect.SelectReadOnlyBackend(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), runworkspace.RunRole(RunModeImplement, req.Issue))
+	role, selection, backend, backendConfig, err := agentselect.SelectReadOnlyBackend(s.agentRuntime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), runworkspace.RunRole(RunModeImplement, req.Issue))
 	if err != nil {
 		return result, err
 	}
@@ -50,13 +59,8 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 			err = errors.Join(err, os.RemoveAll(path))
 		}
 	}()
-	if req.Execution != nil {
-		if err := req.Execution.Validate(ctx); err != nil {
-			return result, err
-		}
-	}
 	startedAt := r.now().UTC()
-	model := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, role, selection))
+	model := agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(s.agentRuntime.router, role, selection))
 	environment := r.withGoBudget(ctx, path, workerEnvironment(map[string]string{
 		"GH_TOKEN": "", "GITHUB_TOKEN": "",
 		serviceapi.AddressEnvironment: "", serviceapi.TokenEnvironment: "", serviceapi.DispositionTokenEnvironment: "",
@@ -70,7 +74,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 		return result, err
 	}
 	workflow.Config.Agent = workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, resolved.Selection.Level)
-	model = agentselect.EffectiveModel("", resolved.Model, agentselect.DefaultModelForSelection(runtime.router, role, selection))
+	model = agentselect.EffectiveModel("", resolved.Model, agentselect.DefaultModelForSelection(s.agentRuntime.router, role, selection))
 	provider, tier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
 	if resolved.Effort != "" {
 		effort = resolved.Effort
@@ -80,7 +84,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 	identity.ReasoningEffort = agentidentity.NewValue(effort, agentidentity.ProvenanceConfigured)
 	var budgetProjection *dispatchBudgetProjection
 	if workflow.Config.Budget.EffectiveBillingMode() != config.BillingModeSubscription {
-		admission, refused, err := r.checkDispatchBudget(ctx, budgetChecker, dispatchEstimator, req.Issue, model, startedAt)
+		admission, refused, err := r.checkDispatchBudget(ctx, s.budgetChecker, s.dispatchEstimator, req.Issue, model, startedAt)
 		if err != nil || refused {
 			return admission, err
 		}
@@ -149,7 +153,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 			return err
 		}
 		observedModel := agentselect.EffectiveModel(result.RuntimeIdentity.ResolvedModel.Value, result.Model, model)
-		return r.enforceSessionBudgetProjection(budgetProjection, 0, observedModel, backendConfig.Kind, update)
+		return r.enforceSessionBudgetProjection(ctx, budgetProjection, 0, observedModel, backendConfig.Kind, update)
 	}, r.turnLimit)
 	if cause := context.Cause(sessionCtx); durationLimitError(cause) {
 		turnErr = errors.Join(firstCancellationCause(turnErr, cause, "runner.session"), cause)

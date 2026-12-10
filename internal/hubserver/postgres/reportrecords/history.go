@@ -114,13 +114,23 @@ ORDER BY i.project_id,i.native_id LIMIT $11`, append(args, candidateIDs)...)
 		return out, nil
 	}
 	eventLimit := min(query.Limit*100, 100000)
+	typeFilter := `e.type IN ('workflow.transitioned','scheduler.decision')`
+	if query.TransitionsOnly {
+		typeFilter = `e.type='workflow.transitioned'`
+	}
+	eventArgs := []any{tx.Organization, itemProjects, ids, query.To.UTC(), eventLimit + 1}
+	stateFilter := ``
+	if query.ToState != "" {
+		stateFilter = ` AND e.to_state=$6`
+		eventArgs = append(eventArgs, query.ToState)
+	}
 	rows, err = tx.DB.Query(ctx, `SELECT e.work_item_id,e.id,e.version_id,e.recorded_at,e.type,e.from_state,e.to_state,coalesce(f.rework_class,''),coalesce(f.rework_kind,'')
 FROM unnest($2::text[],$3::text[]) AS item(project_id,work_item_id)
 CROSS JOIN LATERAL (SELECT e.organization_id,e.project_id,e.work_item_id,e.sequence,e.id,e.version_id,e.recorded_at,e.type,e.from_state,e.to_state FROM collaboration_events e
- WHERE e.organization_id=$1 AND e.project_id=item.project_id AND e.work_item_id=item.work_item_id AND e.recorded_at<$4 AND e.type IN ('workflow.transitioned','scheduler.decision')
+ WHERE e.organization_id=$1 AND e.project_id=item.project_id AND e.work_item_id=item.work_item_id AND e.recorded_at<$4 AND `+typeFilter+stateFilter+`
  ORDER BY e.sequence LIMIT $5) e
 LEFT JOIN LATERAL (SELECT f.rework_class,f.rework_kind FROM report_event_facts f WHERE f.organization_id=e.organization_id AND f.event_id=e.id AND (f.rework_class<>'' OR f.rework_kind<>'') LIMIT 1) f ON true
-ORDER BY e.project_id,e.work_item_id,e.sequence LIMIT $5`, tx.Organization, itemProjects, ids, query.To.UTC(), eventLimit+1)
+ORDER BY e.project_id,e.work_item_id,e.sequence LIMIT $5`, eventArgs...)
 	if err != nil {
 		return nil, pgcore.MapError(ctx, err)
 	}
@@ -231,8 +241,9 @@ ORDER BY e.sequence`, tx.Organization, project, item, cursor.After, cursor.Throu
 const analyticsResidenceIssuesQuery = `WITH candidates AS MATERIALIZED (
  SELECT i.native_id,i.created_at,i.native_updated_at,i.workflow_state_name,i.archived,i.actor_principal_id
  FROM issues i WHERE i.organization_id=$1 AND i.project_id=$2 AND i.native_id>$3 ORDER BY i.native_id LIMIT $4
- ) SELECT c.native_id,c.created_at,c.native_updated_at,c.archived,coalesce(c.actor_principal_id,''),coalesce(ws.terminal,false),coalesce(first_event.from_state,CASE WHEN creation.present THEN c.workflow_state_name END,'')
+ ) SELECT c.native_id,c.created_at,c.native_updated_at,c.archived,coalesce(c.actor_principal_id,''),coalesce(ws.terminal,false),coalesce(first_event.from_state,CASE WHEN creation.present THEN c.workflow_state_name END,''),coalesce(cardinality(f.assignees),0)>0
  FROM candidates c LEFT JOIN project_workflow_states ws ON ws.organization_id=$1 AND ws.project_id=$2 AND ws.name=c.workflow_state_name
+ LEFT JOIN issue_claim_facts f ON f.organization_id=$1 AND f.project_id=$2 AND f.work_item_id=c.native_id
  LEFT JOIN LATERAL(SELECT e.from_state FROM collaboration_events e WHERE e.organization_id=$1 AND e.project_id=$2 AND e.work_item_id=c.native_id AND e.type='workflow.transitioned' ORDER BY e.sequence LIMIT 1) first_event ON true
  LEFT JOIN LATERAL(SELECT true AS present FROM collaboration_events e WHERE first_event.from_state IS NULL AND e.organization_id=$1 AND e.project_id=$2 AND e.work_item_id=c.native_id AND e.type='issue.created' LIMIT 1) creation ON true
  ORDER BY c.native_id`
@@ -275,7 +286,7 @@ func ReadAnalyticsResidencePage(ctx context.Context, tx pgcore.Transaction, quer
 	candidates := []candidate{}
 	for rows.Next() {
 		var c candidate
-		if err := rows.Scan(&c.issue.WorkItemID, &c.issue.CreatedAt, &c.updated, &c.archived, &c.principal, &c.terminal, &c.issue.InitialState); err != nil {
+		if err := rows.Scan(&c.issue.WorkItemID, &c.issue.CreatedAt, &c.updated, &c.archived, &c.principal, &c.terminal, &c.issue.InitialState, &c.issue.HumanAssigned); err != nil {
 			rows.Close()
 			return out, pgcore.MapError(ctx, err)
 		}

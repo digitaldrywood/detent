@@ -346,3 +346,69 @@ SELECT $1,'orgs/'||$1||'/blobs/sha256/aa/'||lpad(to_hex(n),64,'0'),lpad(to_hex(n
 		t.Fatal("bounded reclaim removed a live object")
 	}
 }
+
+func TestExpireAttachmentAfterExpiringRetentionTTL(t *testing.T) {
+	t.Parallel()
+	admin := pgstoretest.Template.Database(t)
+	pgstoretest.SeedCore(t, admin)
+	repository, _ := pgstoretest.RepositoryFor(t, admin, pgstoretest.SmallPool())
+	createdAt := pgstoretest.HistoryAt()
+	for _, organization := range []tracker.OrganizationID{"org_first", "org_second"} {
+		t.Run(string(organization), func(t *testing.T) {
+			pgstoretest.SeedTenantAccess(t, repository, organization)
+			for _, row := range []struct {
+				id             string
+				retentionClass string
+			}{
+				{"att_expiring_bound", "expiring"},
+				{"att_work_item_bound", "work_item"},
+			} {
+				if _, err := admin.ExecContext(t.Context(), `INSERT INTO attachments (organization_id,project_id,id,uploader,name,content_type,size,sha256,created_at,work_item_id,retention_class) VALUES ($1,'prj_shared',$2,'first','shot.png','image/png',128,$3,$4,'wi_shared',$5)`, organization, row.id, strings.Repeat("a", 64), createdAt, row.retentionClass); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			beforeTTL := createdAt.Add(attachment.ExpiringRetentionTTL - time.Hour)
+			var earlyCandidates []attachmentstore.Record
+			if err := repository.ReadTenant(t.Context(), organization, corestore.Background, func(r tenantstore.Reader) error {
+				var err error
+				earlyCandidates, err = r.(attachmentstore.ExpiryReader).AttachmentDeletionCandidates(t.Context(), beforeTTL.Add(-attachment.OrphanTTL), time.Time{}, 100)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(earlyCandidates) != 0 {
+				t.Fatalf("before TTL candidates=%d, want 0", len(earlyCandidates))
+			}
+
+			afterTTL := createdAt.Add(attachment.ExpiringRetentionTTL + time.Hour)
+			var dueCandidates []attachmentstore.Record
+			if err := repository.ReadTenant(t.Context(), organization, corestore.Background, func(r tenantstore.Reader) error {
+				var err error
+				dueCandidates, err = r.(attachmentstore.ExpiryReader).AttachmentDeletionCandidates(t.Context(), afterTTL.Add(-attachment.OrphanTTL), time.Time{}, 100)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(dueCandidates) != 1 || dueCandidates[0].Metadata.ID != "att_expiring_bound" {
+				t.Fatalf("after TTL candidates=%+v, want [att_expiring_bound]", dueCandidates)
+			}
+
+			var expiredBound, expiredWorkItem bool
+			if err := repository.WriteTenant(t.Context(), organization, corestore.Background, func(w tenantstore.Writer) error {
+				var err error
+				expiredBound, err = w.(attachmentstore.ExpiryWriter).ExpireAttachment(t.Context(), "prj_shared", "att_expiring_bound", afterTTL.Add(-attachment.OrphanTTL), afterTTL)
+				if err != nil {
+					return err
+				}
+				expiredWorkItem, err = w.(attachmentstore.ExpiryWriter).ExpireAttachment(t.Context(), "prj_shared", "att_work_item_bound", afterTTL.Add(-attachment.OrphanTTL), afterTTL)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !expiredBound || expiredWorkItem {
+				t.Fatalf("expiredBound=%v expiredWorkItem=%v, want true false", expiredBound, expiredWorkItem)
+			}
+		})
+	}
+}

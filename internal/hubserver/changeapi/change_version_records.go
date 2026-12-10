@@ -11,7 +11,9 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/changerequest"
+	"github.com/digitaldrywood/detent/internal/hubserver/changefiles"
 	"github.com/digitaldrywood/detent/internal/hubserver/changelanding"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversations/contenthttp"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -78,10 +80,17 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 	if change.CurrentVersion != request.ExpectedVersionID {
 		return nil, hubapi.NativeConflict(change.Revision)
 	}
+	if err := validateImplementationContent(scope, request); err != nil {
+		return nil, err
+	}
 	sourceRun, err := s.PrepareChangeVersionRun(ctx, scope, change, request)
 	if errors.Is(err, errNoChangeVersionRun) {
 		sourceRun, err = nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	evidenceReq, err := implementationEvidenceIDs(scope, request, sourceRun)
 	if err != nil {
 		return nil, err
 	}
@@ -95,10 +104,29 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 	} else if len(request.SourceBundle) > 0 {
 		return nil, hubapi.NativePublicInvalid("Source bundle requires immutable source metadata")
 	}
+	var evidence implementationAttachments
+	var callerArtifacts []tracker.ChangeArtifact
 	if err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-		return s.deps.ValidateVersionAttachments(ctx, r, scope, request.Artifacts)
+		if len(evidenceReq.ids) > 0 {
+			var err error
+			evidence, err = readImplementationEvidence(ctx, scope, change.WorkItemID, evidenceReq, r.Attachment)
+			if err != nil {
+				return err
+			}
+		}
+		if request.Outcome != "" {
+			if _, err := changefiles.ValidateRecordContent(ctx, r, scope, []changefiles.ContentField{{Name: "outcome", Value: request.Outcome}}, nil, "artifacts", false, contenthttp.CloudContentAttachmentReferences); err != nil {
+				return err
+			}
+		}
+		callerArtifacts = nonEvidenceArtifacts(scope, request.Artifacts, evidence.evidence)
+		return s.deps.ValidateVersionAttachments(ctx, r, scope, callerArtifacts)
 	}); err != nil {
 		return nil, hubapi.ProjectRecordError(err)
+	}
+	mergedArtifacts, evidenceCaptures, err := mergeImplementationEvidence(scope, request.Artifacts, evidence.evidence)
+	if err != nil {
+		return nil, err
 	}
 	now, err := s.deps.CurrentTime()
 	if err != nil {
@@ -120,6 +148,8 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 		checks = append(checks, tracker.ChangeCheckExpectation{ChangeCheckSpec: spec, CheckRunID: hubcontent.PayloadNativeID(ctx, "check")})
 	}
 	version := tracker.ChangeVersion{ChangeVersionInput: request.ChangeVersionInput, ID: hubcontent.PayloadNativeID(ctx, "version"), ChangeID: change.ID, Number: int64(change.Revision), Policy: approval.Policy, ReviewPolicy: approval.ReviewPolicy, Checks: checks, Actor: scope.Actor(), CreatedAt: hubcontent.PayloadTimestamp(ctx, now)}
+	version.Artifacts = mergedArtifacts
+	version.EvidenceCaptures = evidenceCaptures
 	versionRaw, err := json.Marshal(version)
 	if err != nil {
 		return nil, err
@@ -195,9 +225,6 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 			if _, err := s.deps.LockChangeRecordOperation(ctx, w, scope, item, changeID, ""); err != nil {
 				return err
 			}
-			if err := s.deps.BindVersionAttachments(ctx, w, scope, item, request.Artifacts); err != nil {
-				return err
-			}
 			if prior, err := w.Receipt(ctx, scope.Credential.ID, operation, request.IdempotencyKey); err == nil {
 				if prior.RequestHash != hash {
 					return hubapi.NativeConflict(change.Revision)
@@ -217,6 +244,17 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 				return err
 			}
 			if err := s.recheckChangeVersionRun(ctx, w, sourceRun); err != nil {
+				return err
+			}
+			if err := bindImplementationEvidence(ctx, w, scope, change.WorkItemID, evidenceReq, evidence); err != nil {
+				return err
+			}
+			if request.Outcome != "" {
+				if err := changefiles.BindRecordContent(ctx, w, scope, string(change.WorkItemID), []changefiles.ContentField{{Name: "outcome", Value: request.Outcome}}, nil, "artifacts", contenthttp.CloudContentAttachmentReferences); err != nil {
+					return err
+				}
+			}
+			if err := s.deps.BindVersionAttachments(ctx, w, scope, item, callerArtifacts); err != nil {
 				return err
 			}
 			for _, item := range change.LinkedIssues {
