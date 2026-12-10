@@ -1293,6 +1293,70 @@ func TestWaitForRunnerChangesExpiredLandingLeaseRenewal(t *testing.T) {
 	if claimAfterExpiry.Changes[0].Sequence >= claimAfterExpiry.Changes[1].Sequence {
 		t.Fatalf("sequences after expiry+claim = %d, %d; want strictly increasing", claimAfterExpiry.Changes[0].Sequence, claimAfterExpiry.Changes[1].Sequence)
 	}
+
+	r2 := seedWaitRunner(t, h, "expired_two_slots", 4, "0.210.0")
+	_ = seedRunnerActiveLease(t, h, r2, 303, "lease_expired_two_1")
+	advanceRunnerOnline := func(runnerID string, total time.Duration) {
+		t.Helper()
+		step := runnerauth.HeartbeatTimeout / 2
+		for remaining := total; remaining > 0; {
+			d := min(remaining, step)
+			clk.Advance(d)
+			if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+				id, err := w.RunnerIdentity(t.Context(), runnerID)
+				if err != nil {
+					return err
+				}
+				id.LastHeartbeatAt = clk.Now()
+				return w.UpdateRunnerIdentity(t.Context(), id)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			remaining -= d
+		}
+	}
+	advanceRunnerOnline(r2.runnerID, 2*time.Minute)
+	_ = seedRunnerActiveLease(t, h, r2, 304, "lease_expired_two_2")
+
+	twoSlotsBootstrapReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r2.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cTwo := decodeRunnerWaitMCPResult(t, twoSlotsBootstrapReply)
+	if cTwo.Cursor == "" || len(cTwo.Changes) != 0 || cTwo.ResyncRequired {
+		t.Fatalf("two-slot bootstrap = %+v, want cursor and no changes", cTwo)
+	}
+
+	advanceRunnerOnline(r2.runnerID, 11*time.Minute)
+
+	twoSlotsReplayReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r2.runnerID},
+		Cursor:         cTwo.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	twoSlotsReplayed := decodeRunnerWaitMCPResult(t, twoSlotsReplayReply)
+	if !twoSlotsReplayed.ResyncRequired || twoSlotsReplayed.ResyncReason != "history_gap" || twoSlotsReplayed.Cursor == "" || len(twoSlotsReplayed.Changes) != 0 {
+		t.Fatalf("two staggered lease expiries replay = %+v, want resync_required=true reason=history_gap", twoSlotsReplayed)
+	}
+
+	afterTwoResyncReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r2.runnerID},
+		Cursor:         twoSlotsReplayed.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterTwoResync := decodeRunnerWaitMCPResult(t, afterTwoResyncReply)
+	if afterTwoResync.ResyncRequired || len(afterTwoResync.Changes) != 0 {
+		t.Fatalf("after two-slot expiry resync = %+v, want idle with no changes or resync", afterTwoResync)
+	}
 }
 
 func TestWaitForRunnerChangesZeroCapacityLandingBatchGrouping(t *testing.T) {

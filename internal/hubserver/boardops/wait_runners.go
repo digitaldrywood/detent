@@ -144,6 +144,21 @@ func hasUnrecordedTimeTransition(diff, changedFields []string) bool {
 	return false
 }
 
+func hasUnrecordedSnapshotGap(before workpage.RunnerWaitState, after runnerstore.ObservedState, diff []string) bool {
+	if before.OccupiedSlots-after.OccupiedSlots > 1 {
+		return true
+	}
+	if len(diff) <= 1 {
+		return false
+	}
+	for _, field := range diff {
+		if field != "routing_state" && field != "configured_slots" {
+			return true
+		}
+	}
+	return false
+}
+
 func deltaNextAvailability(rec runnerstore.WaitRunnerRecord, hasRec bool, d runnerstore.ChangeDelta) time.Time {
 	if !hasRec {
 		return time.Time{}
@@ -581,7 +596,8 @@ func (s *Service) checkRunnerWaitForChanges(
 					seenScheduleChange[d.RunnerID] = true
 				}
 				diff := diffWaitState(workingStates[idx], d.State)
-				if hasUnrecordedTimeTransition(diff, d.ChangedFields) {
+				if hasUnrecordedTimeTransition(diff, d.ChangedFields) ||
+					workingStates[idx].OccupiedSlots-d.State.OccupiedSlots > 1 {
 					resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
 					changes = []operatortool.RunnerChange{}
 					break
@@ -616,7 +632,8 @@ func (s *Service) checkRunnerWaitForChanges(
 			for i, id := range canonicalIDs {
 				rec, hasRec := recordByID[id]
 				diff := diffWaitState(workingStates[i], currentObserved[i])
-				if hasRec && availabilityGapMissed(rec, workingStates[i].NextWindowAt, now, len(diff) > 0) {
+				if (hasRec && availabilityGapMissed(rec, workingStates[i].NextWindowAt, now, len(diff) > 0)) ||
+					hasUnrecordedSnapshotGap(workingStates[i], currentObserved[i], diff) {
 					resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
 					changes = []operatortool.RunnerChange{}
 					break
