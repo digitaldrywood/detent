@@ -256,7 +256,8 @@ func (r *Runner) ReadSource(ctx context.Context, info model.Info, req Request, c
 		args := make([]string, 0, len(gitArgs)+8)
 		args = append(args, "-C", normalized.Path, "-c", "core.fsmonitor=false", "-c", "core.hooksPath="+os.DevNull, "-c", "log.showSignature=false")
 		args = append(args, gitArgs...)
-		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd := exec.CommandContext(ctx, "git")
+		cmd.Args = append([]string{"git"}, args...)
 		cmd.Dir = normalized.Path
 		cmd.WaitDelay = gitexec.WaitDelay
 		cmd.Env = append(gitexec.IsolatedEnvironment(), "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1", "GIT_OPTIONAL_LOCKS=0", "GIT_ATTR_NOSYSTEM=1")

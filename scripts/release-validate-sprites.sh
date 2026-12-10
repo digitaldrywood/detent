@@ -79,7 +79,8 @@ exec sudo --preserve-env=ORIG_PATH,DETENT_BRANCH,DETENT_SHA,DETENT_MODE unshare 
   set -euo pipefail
   umount /proc/sys/kernel/random/boot_id 2>/dev/null || true
   mount --bind /mnt/cgroup2 /sys/fs/cgroup
-  mount -t tmpfs -o size=6G,mode=1777 tmpfs /tmp
+  mkdir -p /mnt/ci-tmp
+  mount -t tmpfs -o size=12G,mode=1777 tmpfs /mnt/ci-tmp
   if [ -S /.sprite/api.sock ]; then
     mount --bind /dev/null /.sprite/api.sock
   fi
@@ -101,12 +102,12 @@ fi
 if [ "${lintcache_mb:-0}" -gt 2048 ]; then
   rm -rf "$GOLANGCI_LINT_CACHE"
 fi
-rm -rf /home/sprite/detent/tmp/fanout.* /tmp/detent-fanout.* 2>/dev/null || true
+rm -rf /home/sprite/detent/tmp/fanout.* /mnt/ci-tmp/detent-fanout.* 2>/dev/null || true
 mkdir -p -m 700 "$GOCACHE" "$GOLANGCI_LINT_CACHE" "$DETENT_TOOLS_CACHE" "$XDG_CACHE_HOME" /home/sprite/detent/tmp
 cd /home/sprite/detent
 git gc --auto --quiet || true
 git fetch origin "+refs/heads/$DETENT_BRANCH:refs/remotes/origin/$DETENT_BRANCH"
-out=$(mktemp -d /tmp/detent-fanout.XXXXXX)
+out=$(mktemp -d /mnt/ci-tmp/detent-fanout.XXXXXX)
 chmod 700 "$out"
 wt="$out/source"
 export TMPDIR="$out/tmp"
