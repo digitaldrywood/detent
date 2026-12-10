@@ -42,6 +42,7 @@ type ProviderOutageProbeDefer struct {
 }
 
 type ProviderOutageObserved struct {
+	ObservedAt       time.Time
 	DetectedAt       time.Time
 	ProbeAttempts    int
 	HasProbeAttempts bool

@@ -974,7 +974,9 @@ func (o *Orchestrator) completeBackendCapacityRecovery(
 			Scope:         providerScopeFromBackend(outage.Scope),
 			CapacityProbe: source == "canary",
 		}
-		if !mutation.CapacityProbe {
+		if mutation.CapacityProbe {
+			mutation.ObservedAt = &recoveredAt
+		} else {
 			bindObservedOutage(&mutation, observedBefore)
 		}
 		if running.CapacityProbe {

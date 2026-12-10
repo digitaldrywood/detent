@@ -25,7 +25,7 @@ type memoryHubProviderOutageScheduling struct {
 	onList      func() error
 	onReport    func(key string, mutation tracker.ProviderOutageMutation) error
 	onObserve   func(key string, mutation tracker.ProviderOutageMutation) error
-	onRecover   func(key string) error
+	onRecover   func(key string, mutation tracker.ProviderOutageMutation) error
 	onClear     func(filter string) error
 }
 
@@ -178,7 +178,7 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		return tracker.ProviderOutageMutationResponse{Outage: &claimed, ServerTime: now}, nil
 	case "recover":
 		if m.onRecover != nil {
-			if err := m.onRecover(key); err != nil {
+			if err := m.onRecover(key, mutation); err != nil {
 				return tracker.ProviderOutageMutationResponse{}, err
 			}
 		}
@@ -575,6 +575,27 @@ func TestOrchestratorLiveStatusRecoveryPreservesHubDecision(t *testing.T) {
 	scope := backendcapacity.Scope{BackendID: "codex-metered", BackendKind: "codex", Provider: "openai"}
 	cfg := normalizeConfig(Config{BillingMode: "metered", ActiveStates: []string{"Todo", "In Progress"}})
 
+	t.Run("canary recovery sends completion time", func(t *testing.T) {
+		t.Parallel()
+		completedAt := time.Date(2026, 12, 10, 5, 0, 0, 0, time.UTC)
+		reportedAt := completedAt.Add(time.Minute)
+		clock := func() time.Time { return reportedAt }
+		hub := &memoryHubProviderOutageScheduling{now: clock}
+		hub.onRecover = func(_ string, mutation tracker.ProviderOutageMutation) error {
+			if !mutation.CapacityProbe || mutation.ObservedAt == nil || !mutation.ObservedAt.Equal(completedAt) {
+				t.Errorf("canary recovery observed_at = %v, want completion time %s", mutation.ObservedAt, completedAt)
+			}
+			return nil
+		}
+		orch := &Orchestrator{cfg: cfg, scheduling: hub, now: clock}
+		state := newState(cfg)
+		state.BackendOutages[scope.Key()] = BackendOutage{Scope: scope, Kind: "http_503"}
+		orch.recoverBackendCapacity(t.Context(), &state, Running{CapacityScope: scope, CapacityProbe: true}, completedAt)
+		if _, recovered := state.BackendRecoveries[scope.Key()]; !recovered {
+			t.Fatal("canary recovery was not applied")
+		}
+	})
+
 	t.Run("rejected_by_concurrent_claim", func(t *testing.T) {
 		t.Parallel()
 		current := time.Date(2026, 12, 10, 5, 0, 0, 0, time.UTC)
@@ -650,7 +671,7 @@ func TestOrchestratorLiveStatusRecoveryPreservesHubDecision(t *testing.T) {
 		current := time.Date(2026, 12, 10, 5, 0, 0, 0, time.UTC)
 		clock := func() time.Time { return current }
 		hub := &memoryHubProviderOutageScheduling{now: clock}
-		hub.onRecover = func(key string) error {
+		hub.onRecover = func(key string, _ tracker.ProviderOutageMutation) error {
 			delete(hub.outages, key)
 			return errors.New("connection reset after commit")
 		}
@@ -713,7 +734,7 @@ func TestOrchestratorLiveStatusRecoveryPreservesHubDecision(t *testing.T) {
 			scope: scope,
 			read: func(_ context.Context, _ backendcapacity.Scope, _ time.Time) (runpkg.CapacityObservation, error) {
 				hub.mu.Lock()
-				hub.onRecover = func(_ string) error { return errors.New("hub timeout") }
+				hub.onRecover = func(string, tracker.ProviderOutageMutation) error { return errors.New("hub timeout") }
 				hub.onList = func() error { return errors.New("hub unavailable") }
 				hub.mu.Unlock()
 				return runpkg.CapacityObservation{

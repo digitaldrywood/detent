@@ -696,7 +696,11 @@ func (s *session) RecoverProviderOutage(ctx context.Context, scope providercapac
 					AND probe_attempts=$13
 					AND updated_at=$14
 				)
-				OR `+probeOwnerPredicate("$6", "$7", "$8", "$9", "$10", "$11")+`
+				OR (
+					$5
+					AND last_observed_at<=COALESCE($15,probe_claimed_at)
+					AND `+probeOwnerPredicate("$6", "$7", "$8", "$9", "$10", "$11")+`
+				)
 			)
 		RETURNING `+providerOutageColumns,
 		s.organization,
@@ -713,6 +717,7 @@ func (s *session) RecoverProviderOutage(ctx context.Context, scope providercapac
 		nullableRecordTime(observed.DetectedAt),
 		observed.ProbeAttempts,
 		nullableRecordTime(observed.UpdatedAt),
+		nullableRecordTime(observed.ObservedAt),
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		if capacityProbe {

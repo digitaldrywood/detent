@@ -416,13 +416,15 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			return nil
 
 		case "recover":
+			var observed claimstore.ProviderOutageObserved
 			if mutation.CapacityProbe {
 				if err := validateActiveProbeLease(ctx, w, probeOwner.LeaseID, probeOwner.FencingToken, now); err != nil {
 					return err
 				}
-			}
-			var observed claimstore.ProviderOutageObserved
-			if !mutation.CapacityProbe {
+				if mutation.ObservedAt != nil && !mutation.ObservedAt.After(now) {
+					observed.ObservedAt = mutation.ObservedAt.UTC()
+				}
+			} else {
 				var err error
 				observed, err = requiredObservedOutage(mutation, "Live-status provider outage recovery")
 				if err != nil {

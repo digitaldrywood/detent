@@ -402,11 +402,22 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		t.Fatalf("runner A2 reservation altered by late A1 result: %+v, want issue=%s runner=%s lease=%s token=%d expires=%s attempt=2", retained, issueA2.WorkItemID, runnerA2.binding.RunnerID, lease2.ID, lease2.FencingToken, lease2.ExpiresAt)
 	}
 
-	// Runner A2 recovers the outage with its claimed probe ownership; both runners see it cleared.
+	setNow(getNow().Add(time.Second))
+	requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:    "report",
+		Scope:     codexScope,
+		Kind:      "http_503",
+		ErrorType: "provider_outage",
+	}), http.StatusOK)
+
+	// Runner A2 observes success after the latest outage report and recovers under its existing probe ownership.
+	successAt := getNow().Add(time.Second)
+	setNow(successAt)
 	recoverRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, tracker.ProviderOutageMutation{
 		Action:        "recover",
 		Scope:         codexScope,
 		CapacityProbe: true,
+		ObservedAt:    &successAt,
 		ProbeIssueID:  string(issueA2.WorkItemID),
 		LeaseID:       lease2.ID,
 		FencingToken:  int64(lease2.FencingToken),
@@ -894,6 +905,38 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 	if beforeExpiryRecover.Code != http.StatusConflict {
 		t.Fatalf("live-status recover before probe expiry status = %d, want 409 (body=%s)", beforeExpiryRecover.Code, beforeExpiryRecover.Body.String())
 	}
+
+	t.Run("delayed canary success preserves newer metered decision", func(t *testing.T) {
+		metered := *meteredReplaceResp.Outage
+		successAt := metered.LastObservedAt.Add(-time.Second)
+		for _, observedAt := range []*time.Time{&successAt, nil} {
+			recovery := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+				Action:        "recover",
+				Scope:         codexScope,
+				CapacityProbe: true,
+				ObservedAt:    observedAt,
+				ProbeIssueID:  string(kindChangeIssue.WorkItemID),
+				LeaseID:       kindChangeLease.ID,
+				FencingToken:  int64(kindChangeLease.FencingToken),
+				ProbeAttempt:  metered.ProbeAttempts,
+			})
+			if recovery.Code != http.StatusConflict {
+				t.Errorf("canary recovery with observed_at=%v returned %d, want 409", observedAt, recovery.Code)
+			}
+		}
+
+		var replacement tracker.ProviderOutageList
+		decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &replacement)
+		if len(replacement.Items) != 1 || replacement.Items[0] != metered ||
+			replacement.Items[0].ProbeDueReason != "waiting_for_provider_status" ||
+			!replacement.Items[0].ProbeDueAt.Equal(meteredResetAt.Add(providercapacity.OutageResetJitter)) {
+			t.Errorf("replacement after delayed success = %+v, want preserved metered decision %+v", replacement.Items, metered)
+		}
+		issue := tenantA.create(t, "tenant-a-replacement-after-delayed-success")
+		if resp := claimFor(tenantA, runnerA2, issue, "codex", "test-model", "replacement-after-delayed-success"); resp.StatusCode != http.StatusConflict {
+			t.Fatalf("replacement claim after delayed success = %d, want 409", resp.StatusCode)
+		}
+	})
 
 	// At expiry (owner exited), replacement runner A2 reads waiting_for_provider_status and can record observe_status and recover.
 	setNow(kindChangeLease.ExpiresAt)
