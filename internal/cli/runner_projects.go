@@ -42,6 +42,7 @@ type runnerProjects struct {
 	observed    map[string]time.Time
 	progress    map[string]onboarding.Progress
 	inspect     func(context.Context, globalconfig.Config, string, ...func(runnerauth.LocalChecks)) runnerauth.LocalChecks
+	retention   runnerCheckoutRetention
 }
 
 const runnerReadinessRecheck = 30 * time.Second
@@ -443,9 +444,99 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 		changed = projectsChanged || !maps.Equal(registered.Client.NativeProjects, current.Client.NativeProjects)
 	}
 	if changed && p.apply != nil {
-		return p.apply(ctx, current)
+		if err := p.apply(ctx, current); err != nil {
+			return err
+		}
 	}
+	p.reclaimDetachedCheckouts(ctx, scheduler, identity)
 	return nil
+}
+
+func (p *runnerProjects) reclaimDetachedCheckouts(ctx context.Context, scheduler *hubclient.Scheduler, identity runnerauth.Identity) {
+	p.mu.Lock()
+	workspaceRoot := p.cfg.WorkspaceRoot
+	logger := p.logger
+	activeWorkdirs := make(map[string]struct{}, len(p.cfg.Projects)+len(p.preparing))
+	activeProjectIDs := make(map[string]struct{}, len(identity.ProjectIDs)+len(p.cfg.Client.NativeProjects))
+	for _, selected := range p.cfg.Projects {
+		if selected.Workdir != "" {
+			activeWorkdirs[canonicalCheckoutPath(selected.Workdir)] = struct{}{}
+		}
+		if selected.ID != "" {
+			activeProjectIDs[selected.ID] = struct{}{}
+		}
+	}
+	for name, id := range p.cfg.Client.NativeProjects {
+		if p.client != nil && p.client.Enrollment() != nil {
+			if desired := p.client.CurrentProjectConfiguration(tracker.ProjectID(id)); desired != nil && !desired.Registered {
+				continue
+			}
+		}
+		if name != "" {
+			activeProjectIDs[name] = struct{}{}
+		}
+		if id != "" {
+			activeProjectIDs[id] = struct{}{}
+		}
+	}
+	for name, run := range p.preparing {
+		if name != "" {
+			activeProjectIDs[name] = struct{}{}
+		}
+		if run != nil && run.selected.Workdir != "" {
+			activeWorkdirs[canonicalCheckoutPath(run.selected.Workdir)] = struct{}{}
+		}
+	}
+	runtimeFn := p.runtime
+	client := p.client
+	p.mu.Unlock()
+
+	if workspaceRoot == "" {
+		return
+	}
+	for _, id := range identity.ProjectIDs {
+		if client != nil && client.Enrollment() != nil {
+			if desired := client.CurrentProjectConfiguration(id); desired != nil && !desired.Registered {
+				continue
+			}
+		}
+		if id != "" {
+			activeProjectIDs[string(id)] = struct{}{}
+		}
+	}
+	if runtimeFn != nil {
+		registered := runtimeFn()
+		for _, selected := range registered.Projects {
+			if selected.Workdir != "" {
+				activeWorkdirs[canonicalCheckoutPath(selected.Workdir)] = struct{}{}
+			}
+			if selected.ID != "" {
+				activeProjectIDs[selected.ID] = struct{}{}
+			}
+		}
+		for name, id := range registered.Client.NativeProjects {
+			if name != "" {
+				activeProjectIDs[name] = struct{}{}
+			}
+			if id != "" {
+				activeProjectIDs[id] = struct{}{}
+			}
+		}
+	}
+	if scheduler != nil {
+		for _, claim := range scheduler.ActiveExecutions() {
+			if claim.Source != nil && claim.Source.NativeClient().ProjectID() != "" {
+				activeProjectIDs[string(claim.Source.NativeClient().ProjectID())] = struct{}{}
+			}
+		}
+	}
+	_, _ = p.retention.sweep(ctx, runnerCheckoutRetentionRequest{
+		Now:              time.Now().UTC(),
+		WorkspaceRoot:    workspaceRoot,
+		ActiveWorkdirs:   activeWorkdirs,
+		ActiveProjectIDs: activeProjectIDs,
+		Logger:           logger,
+	})
 }
 
 func (p *runnerProjects) refreshTokenProjectChecks(ctx context.Context, scheduler *hubclient.Scheduler, cfg globalconfig.Config, previous map[string]runnerauth.LocalChecks) error {
@@ -715,6 +806,9 @@ func runnerProjectCheckout(ctx context.Context, root, name, repository string, r
 	}
 	candidates := make(map[string]string)
 	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), runnerCheckoutStagingPrefix) {
+			continue
+		}
 		candidates[canonicalCheckoutPath(filepath.Join(root, entry.Name()))] = entry.Name()
 	}
 	for _, selected := range retained {

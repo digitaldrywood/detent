@@ -604,6 +604,18 @@ func (l *LocalGit) acquireSourceOperation(ctx context.Context) (func(), error) {
 	return sourceOperationLockFor(key).acquire(ctx)
 }
 
+func AcquireSourceCommonDirLock(ctx context.Context, dir string) (string, func(), error) {
+	commonDir, err := gitCommonDirWithinRoot(ctx, dir)
+	if err != nil {
+		return "", nil, fmt.Errorf("source git common dir: %w", err)
+	}
+	release, err := sourceOperationLockFor(commonDir).acquire(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	return commonDir, release, nil
+}
+
 type worktreeOperationLock struct {
 	permit chan struct{}
 	refs   int
