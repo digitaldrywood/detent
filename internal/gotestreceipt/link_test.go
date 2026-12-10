@@ -57,7 +57,10 @@ func TestInstallRetiresObsoleteWrapperLinks(t *testing.T) {
 	if err := os.MkdirAll(retiredDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	interruptedRetired := retiredLink + ".INTERRUPTED"
+	interruptedRetired := stagedWrapperPath(retiredLink)
+	if !isStagedWrapper(filepath.Base(interruptedRetired), wrapperFileName()) {
+		t.Fatalf("stagedWrapperPath(%q) = %q not recognized as staged wrapper", retiredLink, interruptedRetired)
+	}
 	if err := os.Symlink(retired, interruptedRetired); err != nil {
 		t.Fatal(err)
 	}
@@ -69,46 +72,29 @@ func TestInstallRetiresObsoleteWrapperLinks(t *testing.T) {
 		t.Fatalf("interrupted retired wrapper directory %s still present after restart (err=%v)", retiredDir, err)
 	}
 
-	interruptedLive := gen2Link + ".INFLIGHT"
+	interruptedLive := stagedWrapperPath(gen2Link)
 	if err := os.Symlink(gen2, interruptedLive); err != nil {
-		t.Fatal(err)
-	}
-	emptyDir := filepath.Join(dir, sum([]byte("interrupted-before-symlink"))[:16])
-	if err := os.MkdirAll(emptyDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	stagedInfo, err := os.Lstat(interruptedLive)
 	if err != nil {
 		t.Fatal(err)
 	}
-	emptyInfo, err := os.Lstat(emptyDir)
-	if err != nil {
-		t.Fatal(err)
-	}
 	baseTime := stagedInfo.ModTime()
-	if emptyInfo.ModTime().After(baseTime) {
-		baseTime = emptyInfo.ModTime()
-	}
 
-	if _, err := install(dir, gen2, func() time.Time { return baseTime }, defaultRetireBudget); err != nil {
+	if _, err := install(dir, gen2, func() time.Time { return baseTime }, defaultRetireBudget, maxEntryDirEntries, 0); err != nil {
 		t.Fatalf("install(gen2, fresh) error = %v", err)
 	}
 	if _, err := os.Lstat(interruptedLive); err != nil {
 		t.Fatalf("fresh in-flight staged symlink removed too early: %v", err)
 	}
-	if _, err := os.Lstat(emptyDir); err != nil {
-		t.Fatalf("fresh empty wrapper directory removed too early: %v", err)
-	}
 
 	agedTime := baseTime.Add(stagedGrace + time.Second)
-	if _, err := install(dir, gen2, func() time.Time { return agedTime }, defaultRetireBudget); err != nil {
+	if _, err := install(dir, gen2, func() time.Time { return agedTime }, defaultRetireBudget, maxEntryDirEntries, 1); err != nil {
 		t.Fatalf("install(gen2, aged) error = %v", err)
 	}
 	if _, err := os.Lstat(interruptedLive); !os.IsNotExist(err) {
 		t.Fatalf("aged interrupted staged symlink %s still present (err=%v)", interruptedLive, err)
-	}
-	if _, err := os.Lstat(emptyDir); !os.IsNotExist(err) {
-		t.Fatalf("aged empty wrapper directory %s still present (err=%v)", emptyDir, err)
 	}
 	if target, err := os.Readlink(gen1Link); err != nil || target != gen1 {
 		t.Fatalf("gen1 wrapper link after restart = (%q, %v), want (%q, nil)", target, err, gen1)
@@ -176,8 +162,30 @@ func TestInstallFailsClosedOnOwnershipMismatchAndSymlinks(t *testing.T) {
 	if err := os.Symlink(mixedTarget, mixedDanglingLink); err != nil {
 		t.Fatal(err)
 	}
+	mixedLookalikeDangling := mixedDanglingLink + ".backup"
+	if err := os.Symlink(mixedTarget, mixedLookalikeDangling); err != nil {
+		t.Fatal(err)
+	}
 	mixedUnrelated := filepath.Join(mixedDir, "notes.txt")
 	if err := os.WriteFile(mixedUnrelated, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	liveKeyDir := filepath.Join(dir, sum([]byte(live))[:16])
+	if err := os.MkdirAll(liveKeyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	liveLookalikeBackup := filepath.Join(liveKeyDir, name+".backup")
+	if err := os.Symlink(live, liveLookalikeBackup); err != nil {
+		t.Fatal(err)
+	}
+	liveLookalikeInvalidBase32 := filepath.Join(liveKeyDir, name+".01234567890123456789012345")
+	if err := os.Symlink(live, liveLookalikeInvalidBase32); err != nil {
+		t.Fatal(err)
+	}
+
+	emptyHexDir := filepath.Join(dir, sum([]byte("empty-lookalike-dir"))[:16])
+	if err := os.MkdirAll(emptyHexDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -190,8 +198,9 @@ func TestInstallFailsClosedOnOwnershipMismatchAndSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := Install(dir, live); err != nil {
-		t.Fatalf("Install(live) error = %v", err)
+	agedNow := func() time.Time { return time.Now().Add(stagedGrace + time.Minute) }
+	if _, err := install(dir, live, agedNow, defaultRetireBudget, maxEntryDirEntries, 0); err != nil {
+		t.Fatalf("install(live, aged) error = %v", err)
 	}
 
 	cases := []struct {
@@ -206,7 +215,11 @@ func TestInstallFailsClosedOnOwnershipMismatchAndSymlinks(t *testing.T) {
 		{name: "external dir file untouched", path: externalFile, wantExist: true},
 		{name: "regular file wrapper not removed", path: regularFile, wantExist: true},
 		{name: "owned dangling link in mixed dir removed", path: mixedDanglingLink, wantExist: false},
+		{name: "dangling lookalike suffix symlink preserved", path: mixedLookalikeDangling, wantExist: true},
 		{name: "unrelated file in mixed dir preserved", path: mixedUnrelated, wantExist: true},
+		{name: "aged live lookalike backup symlink preserved", path: liveLookalikeBackup, wantExist: true},
+		{name: "aged live non-base32 26-char suffix symlink preserved", path: liveLookalikeInvalidBase32, wantExist: true},
+		{name: "aged empty 16-hex directory without ownership evidence preserved", path: emptyHexDir, wantExist: true},
 		{name: "non-key dir file preserved", path: nonKeyFile, wantExist: true},
 	}
 
@@ -227,10 +240,30 @@ func TestInstallBoundsPerPassRetirementBudget(t *testing.T) {
 	dir := t.TempDir()
 	binDir := t.TempDir()
 	live := writeTestExecutable(t, binDir, "worker-live")
+	liveGen1 := writeTestExecutable(t, binDir, "worker-gen1")
 	name := wrapperFileName()
 
-	const totalDangling = 10
-	const budget = 3
+	const (
+		retainedRootCount = 5
+		totalDangling     = 6
+		budget            = 3
+		childBudget       = 3
+	)
+
+	retainedRootDirs := make([]string, 0, retainedRootCount)
+	for i := range retainedRootCount {
+		entryDir := filepath.Join(dir, fmt.Sprintf("00-keep-%02d", i))
+		if err := os.MkdirAll(entryDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		retainedRootDirs = append(retainedRootDirs, entryDir)
+	}
+
+	gen1Link, err := install(dir, liveGen1, time.Now, budget, childBudget, 0)
+	if err != nil {
+		t.Fatalf("install(liveGen1) error = %v", err)
+	}
+
 	danglingDirs := make([]string, 0, totalDangling)
 	for i := range totalDangling {
 		target := filepath.Join(binDir, fmt.Sprintf("retired-%d", i))
@@ -244,6 +277,45 @@ func TestInstallBoundsPerPassRetirementBudget(t *testing.T) {
 		danglingDirs = append(danglingDirs, entryDir)
 	}
 
+	liveDir := filepath.Join(dir, sum([]byte(live))[:16])
+	if err := os.MkdirAll(liveDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	retainedLiveChildren := make([]string, 0, childBudget+1)
+	for i := range childBudget + 1 {
+		keepFile := filepath.Join(liveDir, fmt.Sprintf("00-keep-%02d", i))
+		if err := os.WriteFile(keepFile, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		retainedLiveChildren = append(retainedLiveChildren, keepFile)
+	}
+	liveStaged := stagedWrapperPath(filepath.Join(liveDir, name))
+	if err := os.Symlink(live, liveStaged); err != nil {
+		t.Fatal(err)
+	}
+
+	mixedTarget := filepath.Join(binDir, "retired-behind-children")
+	mixedDir := filepath.Join(dir, sum([]byte(mixedTarget))[:16])
+	if err := os.MkdirAll(mixedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	retainedMixedChildren := make([]string, 0, childBudget+1)
+	for i := range childBudget + 1 {
+		keepFile := filepath.Join(mixedDir, fmt.Sprintf("00-keep-%02d", i))
+		if err := os.WriteFile(keepFile, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		retainedMixedChildren = append(retainedMixedChildren, keepFile)
+	}
+	mixedDanglingLink := filepath.Join(mixedDir, name)
+	if err := os.Symlink(mixedTarget, mixedDanglingLink); err != nil {
+		t.Fatal(err)
+	}
+	mixedStagedLink := stagedWrapperPath(mixedDanglingLink)
+	if err := os.Symlink(mixedTarget, mixedStagedLink); err != nil {
+		t.Fatal(err)
+	}
+
 	countRemaining := func() int {
 		remaining := 0
 		for _, entryDir := range danglingDirs {
@@ -254,24 +326,61 @@ func TestInstallBoundsPerPassRetirementBudget(t *testing.T) {
 		return remaining
 	}
 
-	liveLink, err := install(dir, live, time.Now, budget)
+	agedNow := func() time.Time { return time.Now().Add(stagedGrace + time.Minute) }
+
+	liveLink, err := install(dir, live, agedNow, budget, childBudget, 0)
 	if err != nil {
-		t.Fatalf("install(budget=%d) error = %v", budget, err)
+		t.Fatalf("install(pass=0) error = %v", err)
 	}
-	remaining := countRemaining()
-	removed := totalDangling - remaining
-	if removed == 0 || removed > budget {
-		t.Fatalf("first pass removed %d dangling entries, want between 1 and %d", removed, budget)
+	if got := countRemaining(); got != totalDangling {
+		t.Fatalf("pass 0 behind retained first page removed %d dangling dirs, want 0", totalDangling-got)
+	}
+	if _, err := os.Lstat(liveStaged); err != nil {
+		t.Fatalf("pass 0 behind retained child first page removed staged link too early: %v", err)
 	}
 
-	for pass := 0; pass < totalDangling && remaining > 0; pass++ {
-		if _, err := install(dir, live, time.Now, budget); err != nil {
-			t.Fatalf("install pass %d error = %v", pass+2, err)
+	prev := countRemaining()
+	for pass := 1; pass <= 20; pass++ {
+		if _, err := install(dir, live, agedNow, budget, childBudget, pass); err != nil {
+			t.Fatalf("install(pass=%d) error = %v", pass, err)
 		}
-		remaining = countRemaining()
+		curr := countRemaining()
+		if removed := prev - curr; removed > budget {
+			t.Fatalf("pass %d removed %d dangling dirs, exceeds budget %d", pass, removed, budget)
+		}
+		prev = curr
 	}
-	if remaining != 0 {
-		t.Fatalf("remaining dangling entries = %d, want 0", remaining)
+
+	if got := countRemaining(); got != 0 {
+		t.Fatalf("remaining dangling dirs after bounded passes = %d, want 0", got)
+	}
+	if _, err := os.Lstat(liveStaged); !os.IsNotExist(err) {
+		t.Fatalf("aged staged link behind retained children %s still present (err=%v)", liveStaged, err)
+	}
+	if _, err := os.Lstat(mixedDanglingLink); !os.IsNotExist(err) {
+		t.Fatalf("dangling link behind retained children %s still present (err=%v)", mixedDanglingLink, err)
+	}
+	if _, err := os.Lstat(mixedStagedLink); !os.IsNotExist(err) {
+		t.Fatalf("staged link behind retained children %s still present (err=%v)", mixedStagedLink, err)
+	}
+
+	for _, keep := range retainedRootDirs {
+		if _, err := os.Lstat(keep); err != nil {
+			t.Fatalf("retained root dir %s missing: %v", keep, err)
+		}
+	}
+	for _, keep := range retainedLiveChildren {
+		if _, err := os.Lstat(keep); err != nil {
+			t.Fatalf("retained live child %s missing: %v", keep, err)
+		}
+	}
+	for _, keep := range retainedMixedChildren {
+		if _, err := os.Lstat(keep); err != nil {
+			t.Fatalf("retained mixed child %s missing: %v", keep, err)
+		}
+	}
+	if target, err := os.Readlink(gen1Link); err != nil || target != liveGen1 {
+		t.Fatalf("gen1 wrapper link = (%q, %v), want (%q, nil)", target, err, liveGen1)
 	}
 	if target, err := os.Readlink(liveLink); err != nil || target != live {
 		t.Fatalf("live wrapper link = (%q, %v), want (%q, nil)", target, err, live)
