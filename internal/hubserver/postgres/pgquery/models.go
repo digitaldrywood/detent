@@ -5270,6 +5270,15 @@ type RunnerLifecycle struct {
 	CoalescedDigest         string
 }
 
+type RunnerLifecycleEvictedSequence struct {
+	OrganizationID tracker.OrganizationID
+	RunnerID       string
+	ProcessID      string
+	Kind           string
+	StartSequence  int64
+	EndSequence    int64
+}
+
 type RunnerLifecycleProcessFence struct {
 	OrganizationID          tracker.OrganizationID
 	RunnerID                string
@@ -5277,8 +5286,6 @@ type RunnerLifecycleProcessFence struct {
 	AcceptedThroughSequence int64
 	RefusedThroughSequence  int64
 	StartRefused            bool
-	RefusedSequences        pgtype.Multirange[pgtype.Range[pgtype.Int8]]
-	AcceptedSequences       pgtype.Multirange[pgtype.Range[pgtype.Int8]]
 }
 
 type RunnerLifecycleTransition struct {

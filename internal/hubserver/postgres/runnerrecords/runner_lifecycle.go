@@ -221,8 +221,17 @@ func (s *Store) RefuseRunnerLifecycle(ctx context.Context, id string, report run
  EXISTS (SELECT 1 FROM runner_lifecycle_transitions
          WHERE organization_id=$1 AND runner_id=$2 AND process_id=$3 AND accepted_slot IS NOT NULL),
  COALESCE(f.accepted_through_sequence,0),
- COALESCE($4::bigint <@ f.accepted_sequences,false),
- COALESCE($4::bigint <@ f.refused_sequences,false)
+ COALESCE((
+  SELECT $4 <= e.end_sequence
+  FROM runner_lifecycle_evicted_sequences e
+  WHERE e.organization_id=$1 AND e.runner_id=$2 AND e.process_id=$3 AND e.kind='accepted' AND e.start_sequence<=$4
+  ORDER BY e.start_sequence DESC
+  LIMIT 1
+ ),false),
+ EXISTS (
+  SELECT 1 FROM runner_lifecycle_evicted_sequences e
+  WHERE e.organization_id=$1 AND e.runner_id=$2 AND e.process_id=$3 AND e.kind='refused' AND e.start_sequence=$4
+ )
  FROM (SELECT 1) _
  LEFT JOIN runner_lifecycle_process_fences f ON f.organization_id=$1 AND f.runner_id=$2 AND f.process_id=$3`, s.organization, id, report.ProcessID, report.Sequence).Scan(&hasRetainedAccepted, &retiredThrough, &evictedAccepted, &evictedRefusal); err != nil {
 		return s.mapError(ctx, err)
@@ -247,12 +256,16 @@ func (s *Store) RefuseRunnerLifecycle(ctx context.Context, id string, report run
 	preStart := current == nil || (current.ProcessID != report.ProcessID && !hasAccepted)
 	slot := chooseRefusalSlot(slots, currentProcessID, report.ProcessID, report.Sequence, hasAccepted)
 	if evicted := slots[slot]; evicted != nil {
-		if _, err := s.db.Exec(ctx, `INSERT INTO runner_lifecycle_process_fences(organization_id,runner_id,process_id,refused_through_sequence,refused_sequences,start_refused)
- VALUES($1,$2,$3,$4,int8multirange(int8range($4,$4,'[]')),$5)
+		if _, err := s.db.Exec(ctx, `WITH fence AS (
+ INSERT INTO runner_lifecycle_process_fences(organization_id,runner_id,process_id,refused_through_sequence,start_refused)
+ VALUES($1,$2,$3,$4,$5)
  ON CONFLICT(organization_id,runner_id,process_id) DO UPDATE SET
  refused_through_sequence=GREATEST(runner_lifecycle_process_fences.refused_through_sequence,EXCLUDED.refused_through_sequence),
- refused_sequences=runner_lifecycle_process_fences.refused_sequences+EXCLUDED.refused_sequences,
- start_refused=runner_lifecycle_process_fences.start_refused OR EXCLUDED.start_refused`, s.organization, id, evicted.processID, evicted.sequence, evicted.preStart && evicted.sequence == 1); err != nil {
+ start_refused=runner_lifecycle_process_fences.start_refused OR EXCLUDED.start_refused
+)
+INSERT INTO runner_lifecycle_evicted_sequences(organization_id,runner_id,process_id,kind,start_sequence,end_sequence)
+VALUES($1,$2,$3,'refused',$4,$4)
+ON CONFLICT(organization_id,runner_id,process_id,kind,start_sequence) DO NOTHING`, s.organization, id, evicted.processID, evicted.sequence, evicted.preStart && evicted.sequence == 1); err != nil {
 			return s.mapError(ctx, err)
 		}
 	}
@@ -439,13 +452,21 @@ func lifecycleArgs(organization string, id string, next runnerLifecycle) []any {
 
 func (s *Store) storeRunnerLifecycle(ctx context.Context, id string, next *runnerLifecycle, digest string) error {
 	next.acceptedHistorySlot = (next.acceptedHistorySlot + 1) % 64
-	if _, err := s.db.Exec(ctx, `INSERT INTO runner_lifecycle_process_fences(organization_id,runner_id,process_id,accepted_through_sequence,accepted_sequences)
- SELECT organization_id,runner_id,process_id,GREATEST(sequence,coalesced_through_sequence),int8multirange(int8range(sequence,GREATEST(sequence,coalesced_through_sequence),'[]'))
+	if _, err := s.db.Exec(ctx, `WITH evicted AS (
+ SELECT organization_id,runner_id,process_id,sequence,GREATEST(sequence,coalesced_through_sequence) AS end_sequence
  FROM runner_lifecycle_transitions
  WHERE organization_id=$1 AND runner_id=$2 AND accepted_slot=$3
+),
+fence AS (
+ INSERT INTO runner_lifecycle_process_fences(organization_id,runner_id,process_id,accepted_through_sequence)
+ SELECT organization_id,runner_id,process_id,end_sequence FROM evicted
  ON CONFLICT(organization_id,runner_id,process_id) DO UPDATE SET
- accepted_through_sequence=GREATEST(runner_lifecycle_process_fences.accepted_through_sequence,EXCLUDED.accepted_through_sequence),
- accepted_sequences=runner_lifecycle_process_fences.accepted_sequences+EXCLUDED.accepted_sequences`, s.organization, id, next.acceptedHistorySlot); err != nil {
+ accepted_through_sequence=GREATEST(runner_lifecycle_process_fences.accepted_through_sequence,EXCLUDED.accepted_through_sequence)
+)
+INSERT INTO runner_lifecycle_evicted_sequences(organization_id,runner_id,process_id,kind,start_sequence,end_sequence)
+SELECT organization_id,runner_id,process_id,'accepted',sequence,end_sequence FROM evicted
+ON CONFLICT(organization_id,runner_id,process_id,kind,start_sequence) DO UPDATE SET
+ end_sequence=GREATEST(runner_lifecycle_evicted_sequences.end_sequence,EXCLUDED.end_sequence)`, s.organization, id, next.acceptedHistorySlot); err != nil {
 		return s.mapError(ctx, err)
 	}
 	transitionCoalescedDigest := ""

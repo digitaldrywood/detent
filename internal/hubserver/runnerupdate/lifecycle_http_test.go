@@ -598,11 +598,12 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 	})
 	t.Run("out-of-order gap refusal recorded once", func(t *testing.T) {
 		for _, tc := range []struct {
-			name           string
-			handoff        bool
-			acceptedCount  int
-			higherSequence int64
-			higherCount    int
+			name             string
+			handoff          bool
+			acceptedCount    int
+			higherSequence   int64
+			higherCount      int
+			interleavedCount int
 		}{
 			{name: "current owner"},
 			{name: "after handoff", handoff: true},
@@ -612,6 +613,8 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 			{name: "after refusal eviction", higherSequence: 4, higherCount: 65},
 			{name: "after accepted eviction", acceptedCount: 64},
 			{name: "after accepted eviction and handoff", acceptedCount: 64, handoff: true},
+			{name: "interleaved accepted and refused eviction", interleavedCount: 65},
+			{name: "interleaved accepted and refused eviction and handoff", interleavedCount: 65, handoff: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f := newReceiptFixture(t)
@@ -664,6 +667,26 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 						refused.Sequence = tc.higherSequence + int64(offset)
 						post(refused, http.StatusConflict)
 					}
+					var firstInterleavedRefused runnerauth.LifecycleReport
+					for offset := range tc.interleavedCount {
+						next := start
+						next.Sequence = 4 + int64(offset*2)
+						if offset%2 == 0 {
+							next.State = runnerauth.LifecycleDraining
+						} else {
+							next.State = runnerauth.LifecycleReady
+						}
+						post(next, http.StatusNoContent)
+						wantOwner = next
+
+						refused := start
+						refused.Sequence = 5 + int64(offset*2)
+						refused.State = runnerauth.LifecycleStarting
+						if offset == 0 {
+							firstInterleavedRefused = refused
+						}
+						post(refused, http.StatusConflict)
+					}
 					if tc.handoff {
 						wantOwner = start
 						wantOwner.ProcessID = "replacement"
@@ -673,35 +696,41 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 					if before.LifecycleReport != wantOwner {
 						t.Fatalf("current owner = %+v, want %+v", before, wantOwner)
 					}
-					expectedRefusals := min(tc.higherCount, 64)
-					accepted := history
-					if tc.handoff {
-						if len(accepted) == 0 || accepted[0].LifecycleReport != wantOwner || accepted[0].Refusal != "" {
-							t.Fatalf("missing accepted handoff: %+v", history)
+					expectedRefusals := min(tc.higherCount+tc.interleavedCount, 64)
+					if tc.interleavedCount > 0 {
+						if len(history) != 100 {
+							t.Fatalf("expected 100 capped history rows after interleaved eviction, got len=%d", len(history))
 						}
-						accepted = accepted[1:]
-					}
-					if expectedRefusals > 0 {
-						lastHigher := higher
-						lastHigher.Sequence = tc.higherSequence + int64(tc.higherCount-1)
-						if len(accepted) < expectedRefusals || accepted[0].LifecycleReport != lastHigher || accepted[0].Refusal != runnerstore.LifecycleInvalidTransition {
-							t.Fatalf("missing higher refusal: %+v", history)
+					} else {
+						accepted := history
+						if tc.handoff {
+							if len(accepted) == 0 || accepted[0].LifecycleReport != wantOwner || accepted[0].Refusal != "" {
+								t.Fatalf("missing accepted handoff: %+v", history)
+							}
+							accepted = accepted[1:]
 						}
-						accepted = accepted[expectedRefusals:]
-					}
-					if tc.acceptedCount == 0 {
-						if len(accepted) != 2 || accepted[0].LifecycleReport != ready || accepted[0].Refusal != "" || accepted[1].LifecycleReport != start || accepted[1].Refusal != "" {
-							t.Fatalf("expected accepted start and ready: %+v", history)
+						if expectedRefusals > 0 {
+							lastHigher := higher
+							lastHigher.Sequence = tc.higherSequence + int64(tc.higherCount-1)
+							if len(accepted) < expectedRefusals || accepted[0].LifecycleReport != lastHigher || accepted[0].Refusal != runnerstore.LifecycleInvalidTransition {
+								t.Fatalf("missing higher refusal: %+v", history)
+							}
+							accepted = accepted[expectedRefusals:]
 						}
-					} else if len(history) != 64 || history[0].LifecycleReport != wantOwner || history[0].Refusal != "" {
-						t.Fatalf("expected 64 retained accepted rows with head %+v, got len=%d head=%+v", wantOwner, len(history), history[0])
+						if tc.acceptedCount == 0 {
+							if len(accepted) != 2 || accepted[0].LifecycleReport != ready || accepted[0].Refusal != "" || accepted[1].LifecycleReport != start || accepted[1].Refusal != "" {
+								t.Fatalf("expected accepted start and ready: %+v", history)
+							}
+						} else if len(history) != 64 || history[0].LifecycleReport != wantOwner || history[0].Refusal != "" {
+							t.Fatalf("expected 64 retained accepted rows with head %+v, got len=%d head=%+v", wantOwner, len(history), history[0])
+						}
 					}
 					gap := start
 					gap.Sequence, gap.State = 2, runnerauth.LifecycleDraining
 					post(gap, http.StatusConflict)
 					current, refused := read()
 					wantLen := len(history) + 1
-					if expectedRefusals == 64 {
+					if expectedRefusals == 64 || len(history) == 100 {
 						wantLen = len(history)
 					}
 					if current != before || len(refused) != wantLen || refused[0].LifecycleReport != gap || refused[0].Refusal != runnerstore.LifecycleInvalidTransition {
@@ -711,13 +740,19 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 						t.Fatalf("gap refusal altered prior history: got=%+v want=%+v", refused[1:], history)
 					}
 					post(gap, http.StatusConflict)
-					if tc.acceptedCount > 0 {
+					if tc.acceptedCount > 0 || tc.interleavedCount > 0 {
 						post(start, http.StatusConflict)
+						post(ready, http.StatusConflict)
 					}
 					if tc.higherCount > 0 {
 						post(higher, http.StatusConflict)
 						higher.State = runnerauth.LifecycleDraining
 						post(higher, http.StatusConflict)
+					}
+					if tc.interleavedCount > 0 {
+						post(firstInterleavedRefused, http.StatusConflict)
+						firstInterleavedRefused.State = runnerauth.LifecycleDraining
+						post(firstInterleavedRefused, http.StatusConflict)
 					}
 					if current, replayed := read(); current != before || !slices.Equal(replayed, refused) {
 						t.Fatalf("replay changed owner or history: current=%+v history=%+v", current, replayed)
