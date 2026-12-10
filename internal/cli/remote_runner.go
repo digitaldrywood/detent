@@ -72,14 +72,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		}
 		reportCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer done()
-		reason := "signal"
-		if cfg.Shutdown != nil && cfg.Shutdown.updateRestart.Load() {
-			reason = "update"
-		} else if cfg.Shutdown != nil && cfg.Shutdown.forceRequested.Load() {
-			reason = "operator_stop"
-		} else if cfg.Shutdown != nil && cfg.Shutdown.shutdownRequested.Load() {
-			reason = "drain_complete"
-		}
+		reason := cfg.Shutdown.shutdownReason()
 		if err := lifecycle.Shutdown(reportCtx, reason); err != nil {
 			logger.Warn("report runner shutdown", "error", err)
 		}

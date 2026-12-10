@@ -44,6 +44,7 @@ type ShutdownController struct {
 	requestMu               sync.Mutex
 	updateCancel            context.CancelFunc
 	clearUpdateRestart      func()
+	terminalReason          string
 	requests                chan ShutdownRequest
 	active                  atomic.Bool
 	shutdownRequested       atomic.Bool
@@ -59,6 +60,9 @@ func NewShutdownController() *ShutdownController {
 
 func (c *ShutdownController) clearUpdateRestartLocked() {
 	c.updateRestart.Store(false)
+	if c.terminalReason == "update" {
+		c.terminalReason = ""
+	}
 	if c.clearUpdateRestart != nil {
 		c.clearUpdateRestart()
 		c.clearUpdateRestart = nil
@@ -204,6 +208,7 @@ func (c *ShutdownController) activate() func() {
 	}
 	c.requestMu.Lock()
 	c.clearUpdateRestart = nil
+	c.terminalReason = ""
 	c.shutdownRequested.Store(false)
 	c.forceRequested.Store(false)
 	c.updateRestart.Store(false)
@@ -212,12 +217,41 @@ func (c *ShutdownController) activate() func() {
 	c.requestMu.Unlock()
 	return func() {
 		c.requestMu.Lock()
+		c.terminalReason = c.currentShutdownReasonLocked()
 		c.active.Store(false)
 		c.shutdownRequested.Store(false)
 		c.forceRequested.Store(false)
 		c.shutdownStatus.Store(nil)
 		c.requestMu.Unlock()
 	}
+}
+
+func (c *ShutdownController) currentShutdownReasonLocked() string {
+	switch {
+	case c.updateRestart.Load():
+		return "update"
+	case c.forceRequested.Load():
+		return "operator_stop"
+	case c.shutdownRequested.Load():
+		return "drain_complete"
+	default:
+		return "signal"
+	}
+}
+
+func (c *ShutdownController) shutdownReason() string {
+	if c == nil {
+		return "signal"
+	}
+	c.requestMu.Lock()
+	defer c.requestMu.Unlock()
+	if reason := c.currentShutdownReasonLocked(); reason != "signal" {
+		return reason
+	}
+	if c.terminalReason != "" {
+		return c.terminalReason
+	}
+	return "signal"
 }
 
 func (c *ShutdownController) suppressSignalNotices(suppress bool) func() {

@@ -44,8 +44,42 @@ import (
 
 func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 	t.Setenv("GOCACHEPROG", "fixture-native-cache")
-	for _, missingCheckout := range []bool{false, true} {
-		t.Run(fmt.Sprintf("missingCheckout=%t", missingCheckout), func(t *testing.T) {
+	cases := []struct {
+		name            string
+		missingCheckout bool
+		stop            func(*ShutdownController, context.CancelFunc)
+		wantErr         error
+		wantReason      string
+	}{
+		{
+			name:            "missingCheckout=false",
+			missingCheckout: false,
+			stop:            func(_ *ShutdownController, cancel context.CancelFunc) { cancel() },
+			wantErr:         context.Canceled,
+			wantReason:      "signal",
+		},
+		{
+			name:            "missingCheckout=true",
+			missingCheckout: true,
+			stop:            func(_ *ShutdownController, cancel context.CancelFunc) { cancel() },
+			wantErr:         context.Canceled,
+			wantReason:      "signal",
+		},
+		{
+			name:       "controller drain",
+			stop:       func(controller *ShutdownController, _ context.CancelFunc) { controller.RequestDrain() },
+			wantErr:    nil,
+			wantReason: "drain_complete",
+		},
+		{
+			name:       "controller force",
+			stop:       func(controller *ShutdownController, _ context.CancelFunc) { controller.RequestForce() },
+			wantErr:    ErrShutdownForced,
+			wantReason: "operator_stop",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			func(t *testing.T) {
 				observations := make(chan *runnerauth.UpdateObservation, 1)
 				var firstRequest sync.Once
@@ -138,7 +172,7 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 				}
 				cfg.Global.Path = filepath.Join(root, "global.yaml")
 				cfg.Global.Client = globalconfig.HubClient{URL: hubURL, IdentityFile: filepath.Join(root, "private", "runner.json"), OrganizationID: "org_test", NativeProjects: map[string]string{"test": "prj_test"}, ProviderCapacityFile: writeProviderCapacityFixture(t, root)}
-				if missingCheckout {
+				if tc.missingCheckout {
 					cfg.Global.Projects = []globalconfig.Project{{ID: "test", Workdir: filepath.Join(root, "missing"), Workflow: filepath.Join(root, "missing", "WORKFLOW.md"), Weight: 1, Priority: 3}}
 				}
 				if err := globalconfig.Write(cfg.Global.Path, cfg.Global, globalconfig.WithMissingProjectPaths()); err != nil {
@@ -154,7 +188,7 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 					cancel()
 					if !joined {
 						err := <-done
-						if err != nil && !errors.Is(err, context.Canceled) {
+						if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, ErrShutdownForced) {
 							t.Error(err)
 						}
 					}
@@ -171,19 +205,33 @@ func TestStartRunningPublishesEnrolledUpdateSupport(t *testing.T) {
 				case <-waitCtx.Done():
 					t.Fatalf("headless heartbeat wait ended: %v", context.Cause(waitCtx))
 				}
-				cancel()
-				if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
-					t.Error(err)
-				}
+				testenv.WaitUntil(t, ctx, func() error {
+					if !cfg.Shutdown.Active() {
+						return errors.New("shutdown controller not yet active")
+					}
+					return nil
+				})
+				tc.stop(cfg.Shutdown, cancel)
+				err = <-done
 				joined = true
+				if tc.wantErr == nil {
+					if err != nil {
+						t.Fatalf("startRunningWithDependencies() error = %v, want nil", err)
+					}
+				} else if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("startRunningWithDependencies() error = %v, want %v", err, tc.wantErr)
+				}
+				if cfg.Shutdown.Active() {
+					t.Fatal("shutdown controller still active after run returned")
+				}
 				close(reports)
 				var lifecycle []runnerauth.LifecycleReport
 				for report := range reports {
 					lifecycle = append(lifecycle, report)
 				}
 				if len(lifecycle) != 3 || lifecycle[0].State != runnerauth.LifecycleStarting || lifecycle[0].Version != "dev" || lifecycle[0].BuildRevision == "" ||
-					lifecycle[1].State != runnerauth.LifecycleReady || lifecycle[2].State != runnerauth.LifecycleShuttingDown || lifecycle[2].Reason != "signal" {
-					t.Fatalf("process lifecycle reports = %+v", lifecycle)
+					lifecycle[1].State != runnerauth.LifecycleReady || lifecycle[2].State != runnerauth.LifecycleShuttingDown || lifecycle[2].Reason != tc.wantReason {
+					t.Fatalf("process lifecycle reports = %+v, want shutting_down reason %q", lifecycle, tc.wantReason)
 				}
 
 			}(t)
