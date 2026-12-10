@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/instancelock"
 )
@@ -120,7 +121,7 @@ func (a *WorkerArtifacts) AcquireLaunch(ctx context.Context, preflight BinaryPre
 			return nil, err
 		}
 	}
-	return a.retainLocked(a.prepared, a.latest, a.latestArchive), nil
+	return a.retainLocked(ctx, a.prepared, a.latest, a.latestArchive), nil
 }
 
 func (a *WorkerArtifacts) PrepareLaunch(ctx context.Context, preflight BinaryPreflight, capture func(Status) error) (*WorkerArtifact, error) {
@@ -267,10 +268,12 @@ func (a *WorkerArtifacts) PrepareLaunch(ctx context.Context, preflight BinaryPre
 	status.Action = ActionUpdated
 	a.latest, a.latestArchive = directory, cache.path
 	a.prepared, a.refusal = status, nil
-	return a.retainLocked(status, directory, cache.path), nil
+	return a.retainLocked(ctx, status, directory, cache.path), nil
 }
 
-func (a *WorkerArtifacts) retainLocked(status Status, directory, archive string) *WorkerArtifact {
+const releaseStagingReclaimTimeout = 5 * time.Second
+
+func (a *WorkerArtifacts) retainLocked(ctx context.Context, status Status, directory, archive string) *WorkerArtifact {
 	a.live[directory]++
 	a.live[archive]++
 	released := false
@@ -288,7 +291,7 @@ func (a *WorkerArtifacts) retainLocked(status Status, directory, archive string)
 		if hex.EncodeToString(digest[:]) != status.BinarySHA256 {
 			return nil, errors.New("retained execution artifact failed integrity verification")
 		}
-		return a.retainLocked(status, directory, archive), nil
+		return a.retainLocked(ctx, status, directory, archive), nil
 	}, release: func() error {
 		a.mu.Lock()
 		if !released {
@@ -303,7 +306,9 @@ func (a *WorkerArtifacts) retainLocked(status Status, directory, archive string)
 		}
 		pruneErr := a.pruneLocked()
 		a.mu.Unlock()
-		_, reclaimErr := a.ReclaimStaging(context.Background())
+		reclaimCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseStagingReclaimTimeout)
+		defer cancel()
+		_, reclaimErr := a.ReclaimStaging(reclaimCtx)
 		return errors.Join(pruneErr, reclaimErr)
 	}}
 }

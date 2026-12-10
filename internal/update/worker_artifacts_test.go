@@ -1110,14 +1110,14 @@ func TestWorkerArtifactsReclaimStagingBoundedBudgetAndSchedulerWithoutDownload(t
 	restarted.stageReclaimBudget = 2
 
 	scheduler, err := NewScheduler(SchedulerConfig{
-		WorkerArtifacts: restarted,
-		Updater:         &schedulerUpdaterStub{checkStatus: Status{CurrentVersion: "1.0.0", LatestVersion: "1.0.0", UpdateAvailable: false}},
-		Enabled:         true,
+		WorkerArtifacts:  restarted,
+		Updater:          &schedulerUpdaterStub{checkStatus: Status{CurrentVersion: "1.0.0", LatestVersion: "1.0.0", UpdateAvailable: false}},
+		Enabled:          true,
 		AutoApplyEnabled: true,
-		CheckInterval:   time.Hour,
-		StatePath:       filepath.Join(t.TempDir(), "update.json"),
-		ReserveIdle:     func(context.Context) (func(), bool) { return func() {}, true },
-		ReserveDrain:    func(context.Context) (func(), error) { return func() {}, nil },
+		CheckInterval:    time.Hour,
+		StatePath:        filepath.Join(t.TempDir(), "update.json"),
+		ReserveIdle:      func(context.Context) (func(), bool) { return func() {}, true },
+		ReserveDrain:     func(context.Context) (func(), error) { return func() {}, nil },
 	})
 	if err != nil {
 		t.Fatal(err)
