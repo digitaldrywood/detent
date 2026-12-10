@@ -97,6 +97,8 @@ func effectiveWaitScope(scope hubscope.NativeScope, access viewstore.BoardDelive
 	if access.MemberRole != "" {
 		if effective.Credential.HostedRole == "" {
 			effective.Credential.HostedRole = access.MemberRole
+		} else if access.MemberRole == "reporter" || effective.Credential.HostedRole == "reporter" {
+			effective.Credential.HostedRole = "reporter"
 		} else {
 			effective.Credential.HostedRole = hubapi.LesserHostedRole(access.MemberRole, effective.Credential.HostedRole)
 		}
@@ -229,7 +231,7 @@ func (s *Service) ExecuteWaitForChanges(ctx context.Context, call operatortool.C
 		default:
 		}
 		seq, grant := waiter.Position()
-		encoded, err := workpage.EncodeWaitCursor(hooks.WorkPage.NewWaitCursor(caller, scope.Project, canonicalIDs, seq, grant), key)
+		encoded, err := workpage.EncodeWaitCursor(hooks.WorkPage.NewWaitCursor(waitPageCaller(out.scope), scope.Project, canonicalIDs, seq, grant), key)
 		if err != nil {
 			return operatortool.Result{}, safeWaitError(err)
 		}

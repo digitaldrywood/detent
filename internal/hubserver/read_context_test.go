@@ -2,8 +2,10 @@ package hubserver
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,22 +17,35 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 func TestRequestDeadline(t *testing.T) {
 	const budget = 35 * time.Second
+	const waitRPCBody = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + operatortool.WaitForChanges + `","arguments":{"project_id":"prj_example","work_item_ids":["wi_1"]}}}`
+	const listRPCBody = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"` + operatortool.WorkList + `","arguments":{"project_id":"prj_example"}}}`
+	const waitKeyBody = `{"name":"` + operatortool.WaitForChanges + `","arguments":{"project_id":"prj_example","work_item_ids":["wi_1"]},"connection_id":"c1"}`
+	const listKeyBody = `{"name":"` + operatortool.WorkList + `","arguments":{"project_id":"prj_example"},"connection_id":"c1"}`
 	for _, tc := range []struct {
 		name   string
+		method string
 		path   string
+		target string
+		body   string
 		caller time.Duration
 		want   time.Duration
 	}{
-		{name: "server budget", path: "/runtime", want: budget},
-		{name: "longer caller deadline", path: "/runtime", caller: time.Minute, want: time.Minute},
-		{name: "shorter caller deadline", path: "/runtime", caller: time.Second, want: time.Second},
-		{name: "dispatch long poll budget", path: hubapi.NativeBase + "/claims/wait", want: 40 * time.Second},
-		{name: "internal entry key call long poll budget", path: "/internal/v1/keys/call", want: tracker.NativeLongPollRequestBudget},
+		{name: "server budget", method: http.MethodGet, path: "/runtime", want: budget},
+		{name: "longer caller deadline", method: http.MethodGet, path: "/runtime", caller: time.Minute, want: time.Minute},
+		{name: "shorter caller deadline", method: http.MethodGet, path: "/runtime", caller: time.Second, want: time.Second},
+		{name: "dispatch long poll budget", method: http.MethodGet, path: hubapi.NativeBase + "/claims/wait", want: 40 * time.Second},
+		{name: "internal entry key call wait long poll budget", method: http.MethodPost, path: "/internal/v1/keys/call", body: waitKeyBody, want: tracker.NativeLongPollRequestBudget},
+		{name: "internal entry key call ordinary tool budget", method: http.MethodPost, path: "/internal/v1/keys/call", body: listKeyBody, want: budget},
+		{name: "hosted mcp wait long poll budget", method: http.MethodPost, path: "/mcp", body: waitRPCBody, want: tracker.NativeLongPollRequestBudget},
+		{name: "hosted mcp ordinary tool budget", method: http.MethodPost, path: "/mcp", body: listRPCBody, want: budget},
+		{name: "org mcp wait long poll budget", method: http.MethodPost, path: "/api/v2/organizations/:organization/mcp", target: "/api/v2/organizations/org_example/mcp", body: waitRPCBody, want: tracker.NativeLongPollRequestBudget},
+		{name: "org mcp ordinary tool budget", method: http.MethodPost, path: "/api/v2/organizations/:organization/mcp", target: "/api/v2/organizations/org_example/mcp", body: listRPCBody, want: budget},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -44,8 +59,16 @@ func TestRequestDeadline(t *testing.T) {
 				e := echo.New()
 				e.Use(s.requestDeadline)
 				var readCtx context.Context
-				e.GET(tc.path, func(c echo.Context) error {
+				var gotBody string
+				e.Add(tc.method, tc.path, func(c echo.Context) error {
 					readCtx = c.Request().Context()
+					if tc.body != "" {
+						raw, err := io.ReadAll(c.Request().Body)
+						if err != nil {
+							t.Errorf("read restored body: %v", err)
+						}
+						gotBody = string(raw)
+					}
 					deadline, ok := readCtx.Deadline()
 					if !ok || time.Until(deadline) != tc.want {
 						t.Errorf("request deadline = %v, present = %t, want %s from now", deadline, ok, tc.want)
@@ -55,10 +78,21 @@ func TestRequestDeadline(t *testing.T) {
 					}
 					return c.NoContent(http.StatusOK)
 				})
+				target := tc.target
+				if target == "" {
+					target = tc.path
+				}
+				var body io.Reader
+				if tc.body != "" {
+					body = strings.NewReader(tc.body)
+				}
 				response := httptest.NewRecorder()
-				e.ServeHTTP(response, httptest.NewRequest(http.MethodGet, tc.path, nil).WithContext(ctx))
+				e.ServeHTTP(response, httptest.NewRequest(tc.method, target, body).WithContext(ctx))
 				if response.Code != http.StatusOK || readCtx == nil {
 					t.Fatalf("request did not reach handler, status = %d", response.Code)
+				}
+				if tc.body != "" && gotBody != tc.body {
+					t.Errorf("restored body = %q, want %q", gotBody, tc.body)
 				}
 				if tc.caller == 0 && readCtx.Err() != context.Canceled {
 					t.Errorf("server budget context after request = %v, want canceled", readCtx.Err())
