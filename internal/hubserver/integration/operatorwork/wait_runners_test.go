@@ -523,6 +523,68 @@ func TestWaitForRunnerChangesDrainAndReleaseTransition(t *testing.T) {
 	if len(capChange.Changes) != 1 || capChange.Changes[0].ConfiguredSlots != 6 || !slices.Contains(capChange.Changes[0].ChangedFields, "configured_slots") {
 		t.Fatalf("configured slots change = %+v, want configured_slots=6", capChange)
 	}
+
+	r2 := seedWaitRunner(t, h, "rollout_expiry", 4, "0.209.0")
+	_ = seedRunnerActiveLease(t, h, r2, 202, "lease_rollout_expiry")
+	r2BootstrapReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r2.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2Bootstrap := decodeRunnerWaitMCPResult(t, r2BootstrapReply)
+	if r2Bootstrap.Cursor == "" || len(r2Bootstrap.Changes) != 0 || r2Bootstrap.ResyncRequired {
+		t.Fatalf("r2 bootstrap = %+v, want cursor and no changes", r2Bootstrap)
+	}
+
+	step := runnerauth.HeartbeatTimeout / 2
+	for remaining := 11 * time.Minute; remaining > 0; {
+		d := min(remaining, step)
+		clk.Advance(d)
+		if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			id, err := w.RunnerIdentity(t.Context(), r2.runnerID)
+			if err != nil {
+				return err
+			}
+			id.LastHeartbeatAt = clk.Now()
+			return w.UpdateRunnerIdentity(t.Context(), id)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		remaining -= d
+	}
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.ReplaceRunnerUpdateObservation(t.Context(), r2.runnerID, makeVerifiedUpdateObservation("0.210.0", clk.Now()))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	expiryReplayReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r2.runnerID},
+		Cursor:         r2Bootstrap.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiryReplayed := decodeRunnerWaitMCPResult(t, expiryReplayReply)
+	if !expiryReplayed.ResyncRequired || expiryReplayed.ResyncReason != "history_gap" || expiryReplayed.Cursor == "" || len(expiryReplayed.Changes) != 0 {
+		t.Fatalf("expired lease + release replay = %+v, want resync_required=true reason=history_gap", expiryReplayed)
+	}
+
+	afterExpiryResyncReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r2.runnerID},
+		Cursor:         expiryReplayed.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterExpiryResync := decodeRunnerWaitMCPResult(t, afterExpiryResyncReply)
+	if afterExpiryResync.ResyncRequired || len(afterExpiryResync.Changes) != 0 {
+		t.Fatalf("after expiry resync = %+v, want idle with no changes or resync", afterExpiryResync)
+	}
 }
 
 func TestWaitForRunnerChangesOfflineAndReconnect(t *testing.T) {
@@ -855,6 +917,7 @@ func TestWaitForRunnerChangesAvailabilityWindowReplay(t *testing.T) {
 	token := seedRunnerWaitAdmin(t, h, "admin", "admin@example.test", "runner-avail-admin", "admin", "admin")
 	r1 := seedWaitRunner(t, h, "avail_1", 2, "0.210.0")
 	r2 := seedWaitRunner(t, h, "avail_2", 2, "0.210.0")
+	r3 := seedWaitRunner(t, h, "avail_3", 2, "0.210.0")
 	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
 		id, err := w.RunnerIdentity(t.Context(), r1.runnerID)
 		if err != nil {
@@ -875,7 +938,18 @@ func TestWaitForRunnerChangesAvailabilityWindowReplay(t *testing.T) {
 			Timezone: "UTC",
 			Windows:  []string{"Mon-Fri 09:40-10:00"},
 		}
-		return w.UpdateRunnerRouting(t.Context(), id2.Revision, id2)
+		if err := w.UpdateRunnerRouting(t.Context(), id2.Revision, id2); err != nil {
+			return err
+		}
+		id3, err := w.RunnerIdentity(t.Context(), r3.runnerID)
+		if err != nil {
+			return err
+		}
+		id3.Availability = runnerstore.Availability{
+			Timezone: "UTC",
+			Windows:  []string{"Mon-Fri 09:00-09:15"},
+		}
+		return w.UpdateRunnerRouting(t.Context(), id3.Revision, id3)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -922,7 +996,7 @@ func TestWaitForRunnerChangesAvailabilityWindowReplay(t *testing.T) {
 	sendIdleHeartbeat := func() {
 		t.Helper()
 		if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
-			for _, runnerID := range []string{r1.runnerID, r2.runnerID} {
+			for _, runnerID := range []string{r1.runnerID, r2.runnerID, r3.runnerID} {
 				id, err := w.RunnerIdentity(t.Context(), runnerID)
 				if err != nil {
 					return err
@@ -963,7 +1037,53 @@ func TestWaitForRunnerChangesAvailabilityWindowReplay(t *testing.T) {
 		t.Fatalf("before window = %+v, want idle with no changes or resync", beforeWindow)
 	}
 
+	r3c0855Reply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r3.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3c0855 := decodeRunnerWaitMCPResult(t, r3c0855Reply)
+	if r3c0855.Cursor == "" || len(r3c0855.Changes) != 0 || r3c0855.ResyncRequired {
+		t.Fatalf("r3 08:55 bootstrap = %+v, want cursor and no changes", r3c0855)
+	}
+
 	advanceOnline(10 * time.Minute) // 09:05 UTC (inside 09:00-09:15 window)
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		id3, err := w.RunnerIdentity(t.Context(), r3.runnerID)
+		if err != nil {
+			return err
+		}
+		id3.State = "draining"
+		return w.UpdateRunnerRouting(t.Context(), id3.Revision, id3)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r3DrainReplayReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r3.runnerID},
+		Cursor:         r3c0855.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3DrainReplay := decodeRunnerWaitMCPResult(t, r3DrainReplayReply)
+	if !r3DrainReplay.ResyncRequired || r3DrainReplay.ResyncReason != "history_gap" || r3DrainReplay.Cursor == "" || len(r3DrainReplay.Changes) != 0 {
+		t.Fatalf("r3 opening + draining replay = %+v, want resync_required=true reason=history_gap", r3DrainReplay)
+	}
+	r3AfterResyncReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r3.runnerID},
+		Cursor:         r3DrainReplay.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3AfterResync := decodeRunnerWaitMCPResult(t, r3AfterResyncReply)
+	if r3AfterResync.ResyncRequired || len(r3AfterResync.Changes) != 0 {
+		t.Fatalf("r3 after resync = %+v, want idle with no changes or resync", r3AfterResync)
+	}
 	insideWindowReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
 		RunnerIDs:      []string{r1.runnerID},
 		Cursor:         c0.Cursor,

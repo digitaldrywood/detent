@@ -132,16 +132,29 @@ func toWaitState(obs runnerstore.ObservedState, nextWindow time.Time) workpage.R
 	}
 }
 
-func availabilityGapCrossed(rec runnerstore.WaitRunnerRecord, nextWindowUnix int64, at time.Time) bool {
-	if nextWindowUnix <= 0 {
+func hasUnrecordedTimeTransition(diff, changedFields []string) bool {
+	if len(diff) <= 1 {
 		return false
 	}
-	first := time.Unix(nextWindowUnix, 0).UTC()
-	if at.Before(first) {
-		return false
+	for _, field := range diff {
+		if !slices.Contains(changedFields, field) {
+			return true
+		}
 	}
-	second := rec.NextAvailabilityTransition(first)
-	return !second.IsZero() && !at.Before(second)
+	return false
+}
+
+func deltaNextAvailability(rec runnerstore.WaitRunnerRecord, hasRec bool, d runnerstore.ChangeDelta) time.Time {
+	if !hasRec {
+		return time.Time{}
+	}
+	deltaRec := rec
+	if d.State.RoutingState == "outside_hours" {
+		deltaRec.State = "active"
+	} else {
+		deltaRec.State = d.State.RoutingState
+	}
+	return deltaRec.NextAvailabilityTransition(d.OccurredAt)
 }
 
 func availabilityGapMissed(rec runnerstore.WaitRunnerRecord, nextWindowUnix int64, now time.Time, hasDiff bool) bool {
@@ -553,32 +566,33 @@ func (s *Service) checkRunnerWaitForChanges(
 					continue
 				}
 				rec, hasRec := recordByID[d.RunnerID]
+				if workingStates[idx].NextWindowAt > 0 && !d.OccurredAt.Before(time.Unix(workingStates[idx].NextWindowAt, 0).UTC()) {
+					resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
+					changes = []operatortool.RunnerChange{}
+					break
+				}
 				isScheduleDelta := slices.Contains(d.ChangedFields, "availability_schedule")
 				if isScheduleDelta {
-					if seenScheduleChange[d.RunnerID] || (workingStates[idx].NextWindowAt > 0 && !d.OccurredAt.Before(time.Unix(workingStates[idx].NextWindowAt, 0).UTC())) {
+					if seenScheduleChange[d.RunnerID] {
 						resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
 						changes = []operatortool.RunnerChange{}
 						break
 					}
 					seenScheduleChange[d.RunnerID] = true
-					if hasRec {
-						workingStates[idx].NextWindowAt = nextWindowUnix(rec.NextAvailabilityTransition(d.OccurredAt))
-					} else {
-						workingStates[idx].NextWindowAt = 0
-					}
-				} else if hasRec && availabilityGapCrossed(rec, workingStates[idx].NextWindowAt, d.OccurredAt) {
+				}
+				diff := diffWaitState(workingStates[idx], d.State)
+				if hasUnrecordedTimeTransition(diff, d.ChangedFields) {
 					resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
 					changes = []operatortool.RunnerChange{}
 					break
 				}
-				diff := diffWaitState(workingStates[idx], d.State)
+				nextWin := deltaNextAvailability(rec, hasRec, d)
 				if len(diff) == 0 {
+					if isScheduleDelta {
+						workingStates[idx].NextWindowAt = nextWindowUnix(nextWin)
+					}
 					since = d.Sequence
 					continue
-				}
-				var nextWin time.Time
-				if hasRec {
-					nextWin = rec.NextAvailabilityTransition(d.OccurredAt)
 				}
 				workingStates[idx] = toWaitState(d.State, nextWin)
 				changes = append(changes, operatortool.RunnerChange{
