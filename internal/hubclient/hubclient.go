@@ -5,7 +5,6 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/api/conversationclient"
-	"github.com/digitaldrywood/detent/internal/hubclient/api/operatorclient"
 	"github.com/digitaldrywood/detent/internal/hubclient/dispatch"
 	"github.com/digitaldrywood/detent/internal/hubclient/nativechange"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -38,7 +37,7 @@ var ErrStaleWorkspace = api.ErrStaleWorkspace
 var ErrUnavailable = api.ErrUnavailable
 var ErrWorkspacesNotServed = api.ErrWorkspacesNotServed
 
-type FleetClient = operatorclient.FleetClient
+type FleetClient = api.FleetClient
 
 type Machine = api.Machine
 
@@ -50,7 +49,7 @@ type NativePullRequestReference = api.NativePullRequestReference
 func New(config Config) (*Client, error) { return api.New(config) }
 
 func NewFleetClient(client *Client, organization tracker.OrganizationID, projects map[string]tracker.ProjectID) (*FleetClient, error) {
-	return operatorclient.NewFleetClient(client, organization, projects)
+	return api.NewFleetClient(client, organization, projects)
 }
 func NewNativeConnector(client *NativeClient) (*NativeConnector, error) {
 	return api.NewNativeConnector(client)

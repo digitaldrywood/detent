@@ -23,11 +23,6 @@ func (c *Client) Request(ctx context.Context, method, path string, input, output
 func (c *Client) RequestWithHeaders(ctx context.Context, method, path string, headers http.Header, input, output any) error {
 	return c.requestWithHeaders(ctx, method, path, headers, input, output)
 }
-func (c *Client) RequestWithResponseHeaders(ctx context.Context, method, path string, input, output any) (http.Header, error) {
-	response := responseWithHeaders{value: output}
-	err := c.request(ctx, method, path, input, &response)
-	return response.header, err
-}
 
 func (c *Client) Enrolled() bool { return c.runner != nil }
 func (c *Client) IdentityFile() string {

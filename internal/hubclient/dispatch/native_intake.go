@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/digitaldrywood/detent/internal/hubclient/api/operatorclient"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -23,7 +24,7 @@ func (s *Scheduler) intakeNativeSource(ctx context.Context, source *NativeConnec
 	if err != nil {
 		return err
 	}
-	_, err = source.NativeClient().IntakeSource(ctx, lease.WorkItemID, tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: key, LeaseID: lease.ID, FencingToken: lease.FencingToken}, Snapshot: snapshot})
+	_, err = operatorclient.NewProject(source.NativeClient()).IntakeSource(ctx, lease.WorkItemID, tracker.GitHubIntake{Mutation: tracker.Mutation{IdempotencyKey: key, LeaseID: lease.ID, FencingToken: lease.FencingToken}, Snapshot: snapshot})
 	if err != nil {
 		return fmt.Errorf("persist complete source intake before agent dispatch: %w", errors.Join(ErrUnavailable, err))
 	}

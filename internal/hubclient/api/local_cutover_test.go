@@ -1,4 +1,4 @@
-package operatorclient
+package api
 
 import (
 	"encoding/json"
@@ -6,8 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/digitaldrywood/detent/internal/hubclient/api"
-	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -61,7 +59,7 @@ func TestLocalProjectCutoverReceipt(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			client, err := api.New(api.Config{URL: "http://hub.test", TokenSource: func() string { return "fixture" }, HTTPClient: testsupport.HandlerClient(handler)})
+			client, err := New(Config{URL: "http://hub.test", TokenSource: func() string { return "fixture" }, HTTPClient: providerHandlerClient(handler)})
 			if err != nil {
 				t.Fatal(err)
 			}

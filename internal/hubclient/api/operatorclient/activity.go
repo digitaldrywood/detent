@@ -11,6 +11,14 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+type Client struct {
+	client *api.Client
+}
+
+func New(client *api.Client) *Client {
+	return &Client{client: client}
+}
+
 func (c *Client) Activity(ctx context.Context, organization tracker.OrganizationID, r operatortool.ActivityRequest) (operatortool.ActivityReport, error) {
 	path, err := api.RunnerOrganizationPath(organization)
 	if err != nil {

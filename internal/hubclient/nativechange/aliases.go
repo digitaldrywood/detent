@@ -6,7 +6,6 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/api/conversationclient"
-	"github.com/digitaldrywood/detent/internal/hubclient/api/operatorclient"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -53,7 +52,7 @@ func NewConversationSession(ctx context.Context, client *NativeClient, item trac
 	return conversationclient.NewConversationSession(ctx, conversationclient.New(client), item, identity, response, leaseCheck, logger, ready)
 }
 func NewFleetClient(client *Client, organization tracker.OrganizationID, projects map[string]tracker.ProjectID) (*FleetClient, error) {
-	return operatorclient.NewFleetClient(client, organization, projects)
+	return api.NewFleetClient(client, organization, projects)
 }
 func NewNativeConnector(client *NativeClient) (*NativeConnector, error) {
 	return api.NewNativeConnector(client)
@@ -65,4 +64,4 @@ func WithMutationAuthority(ctx context.Context, scope string, lease tracker.Nati
 	return api.WithMutationAuthority(ctx, scope, lease, cancellation)
 }
 
-type FleetClient = operatorclient.FleetClient
+type FleetClient = api.FleetClient
