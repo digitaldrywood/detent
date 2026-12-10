@@ -157,8 +157,9 @@ type Dependencies struct {
 	WorkerReapGrace        time.Duration
 	ReapWorkerProcess      workerProcessReapFunc
 	ReapWorkspaceProcesses workspaceProcessReapFunc
-	ProcessSource          workspace.ProcessSource
-	sessionLimit           durationLimitContextFactory
+	ProcessSource            workspace.ProcessSource
+	ProjectCheckoutRetention func() *workspace.ProjectCheckoutRetention
+	sessionLimit             durationLimitContextFactory
 	turnLimit              durationLimitContextFactory
 	lookupEnv              func(string) string
 }
@@ -207,6 +208,7 @@ type Runner struct {
 	goBudgetMu                sync.RWMutex
 	goBudget                  gobudget.Budget
 	goTestReceipts            gotestreceipt.Config
+	projectCheckoutRetention  func() *workspace.ProjectCheckoutRetention
 }
 
 func NewRunner(deps Dependencies) (*Runner, error) {
@@ -281,8 +283,9 @@ func NewRunner(deps Dependencies) (*Runner, error) {
 	enforcedBudget, enforcedBudgetKnown := enforcedBudgetConfig(deps.Workflow.Config.Budget, budgetChecker)
 
 	return &Runner{
-		buildCache:          deps.BuildCache,
-		providerUsage:       deps.ProviderUsage,
+		buildCache:               deps.BuildCache,
+		providerUsage:            deps.ProviderUsage,
+		projectCheckoutRetention: deps.ProjectCheckoutRetention,
 		projectID:           projectID,
 		workflow:            deps.Workflow,
 		workspace:           deps.Workspace,

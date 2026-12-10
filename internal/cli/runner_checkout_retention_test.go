@@ -17,9 +17,11 @@ import (
 	"testing"
 	"time"
 
+	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/project"
+	runnerpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -60,6 +62,22 @@ func cloneOriginForRetentionTest(t *testing.T, origin, cloneURL string) func(con
 	}
 }
 
+func createInterruptedStagingFixture(t *testing.T, workspaceRoot, name, targetWorkdir, projectID, repo, origin, cloneURL string) string {
+	t.Helper()
+	stagingDir := filepath.Join(workspaceRoot, workspace.CheckoutStagingPrefix+name)
+	checkoutDir := filepath.Join(stagingDir, "checkout")
+	if err := os.MkdirAll(checkoutDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := workspace.WriteCheckoutStagingIdentity(stagingDir, targetWorkdir, projectID, repo); err != nil {
+		t.Fatal(err)
+	}
+	if err := cloneOriginForRetentionTest(t, origin, cloneURL)(t.Context(), cloneURL, checkoutDir); err != nil {
+		t.Fatalf("populate interrupted staging: %v", err)
+	}
+	return stagingDir
+}
+
 func TestRunnerCheckoutRetentionFixture(t *testing.T) {
 	t.Parallel()
 	base, err := filepath.EvalSymlinks(t.TempDir())
@@ -72,44 +90,59 @@ func TestRunnerCheckoutRetentionFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const cloneURL = "https://github.com/example-org/example-project.git"
+	const (
+		repo     = "example-org/example-project"
+		cloneURL = "https://github.com/" + repo + ".git"
+	)
 	installed := globalconfig.Project{ID: "prj_installed", Workdir: filepath.Join(workspaceRoot, "prj_installed")}
-	if err := prepareRunnerCheckoutWithClone(t.Context(), installed, cloneURL, cloneOriginForRetentionTest(t, origin, cloneURL)); err != nil {
+	stagingIdentityObservedBeforeClone := false
+	baseClone := cloneOriginForRetentionTest(t, origin, cloneURL)
+	if err := prepareRunnerCheckoutWithClone(t.Context(), installed, cloneURL, func(ctx context.Context, gotURL, target string) error {
+		stagingDir := filepath.Dir(target)
+		if _, statErr := os.Stat(filepath.Join(stagingDir, workspace.CheckoutIdentityFile)); statErr == nil {
+			stagingIdentityObservedBeforeClone = true
+		}
+		return baseClone(ctx, gotURL, target)
+	}); err != nil {
 		t.Fatalf("prepareRunnerCheckoutWithClone() error = %v", err)
 	}
-
-	if _, err := os.Stat(filepath.Join(installed.Workdir, ".git", runnerCheckoutIdentityFile)); err != nil {
+	if !stagingIdentityObservedBeforeClone {
+		t.Fatal("staging creation identity was not recorded before clone started")
+	}
+	if _, err := os.Stat(filepath.Join(installed.Workdir, ".git", workspace.CheckoutIdentityFile)); err != nil {
 		t.Fatalf("creation identity missing after publication: %v", err)
 	}
 
 	operatorCheckout := filepath.Join(workspaceRoot, "operator-checkout")
-	if err := cloneOriginForRetentionTest(t, origin, cloneURL)(t.Context(), cloneURL, operatorCheckout); err != nil {
+	if err := baseClone(t.Context(), cloneURL, operatorCheckout); err != nil {
 		t.Fatalf("clone operator checkout: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(operatorCheckout, ".git", runnerCheckoutIdentityFile)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(operatorCheckout, ".git", workspace.CheckoutIdentityFile)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("operator checkout unexpectedly has identity marker: %v", err)
 	}
 
-	interruptedStaging := filepath.Join(workspaceRoot, runnerCheckoutStagingPrefix+"crashed")
-	if err := cloneOriginForRetentionTest(t, origin, cloneURL)(t.Context(), cloneURL, interruptedStaging); err != nil {
-		t.Fatalf("create interrupted staging: %v", err)
+	samePrefixBorrowed := filepath.Join(workspaceRoot, workspace.CheckoutStagingPrefix+"backup")
+	if err := baseClone(t.Context(), cloneURL, samePrefixBorrowed); err != nil {
+		t.Fatalf("clone same-prefix borrowed checkout: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(samePrefixBorrowed, "uncommitted.txt"), []byte("keep-operator-work\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	interruptedStaging := createInterruptedStagingFixture(t, workspaceRoot, "crashed", installed.Workdir, installed.ID, repo, origin, cloneURL)
 
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
-	var retention runnerCheckoutRetention
-	t.Cleanup(func() { _ = retention.close() })
+	ctx := workspace.WithProcessSource(t.Context(), func(context.Context, string) ([]int, error) { return nil, nil })
 
-	noProcs := func(context.Context, string) ([]int, error) { return nil, nil }
-
-	activeReport, err := retention.sweep(t.Context(), runnerCheckoutRetentionRequest{
-		Now:              time.Now().UTC(),
-		WorkspaceRoot:    workspaceRoot,
-		ActiveWorkdirs:   map[string]struct{}{canonicalCheckoutPath(installed.Workdir): {}},
-		ActiveProjectIDs: map[string]struct{}{"prj_installed": {}},
-		Logger:           logger,
-		ProcessScanner:   noProcs,
-	})
+	activeReport, err := workspace.SweepProjectCheckouts(ctx, workspace.RetentionRequest{
+		Now: time.Now().UTC(),
+		ProjectCheckouts: &workspace.ProjectCheckoutRetention{
+			WorkspaceRoot:    workspaceRoot,
+			ActiveWorkdirs:   map[string]struct{}{canonicalCheckoutPath(installed.Workdir): {}},
+			ActiveProjectIDs: map[string]struct{}{"prj_installed": {}},
+		},
+	}, logger)
 	if err != nil {
 		t.Fatalf("active sweep error = %v", err)
 	}
@@ -122,6 +155,9 @@ func TestRunnerCheckoutRetentionFixture(t *testing.T) {
 	if _, err := os.Lstat(interruptedStaging); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("interrupted staging still exists: %v", err)
 	}
+	if raw, err := os.ReadFile(filepath.Join(samePrefixBorrowed, "uncommitted.txt")); err != nil || string(raw) != "keep-operator-work\n" {
+		t.Fatalf("same-prefix borrowed checkout did not survive: %q, %v", raw, err)
+	}
 	if _, err := os.Stat(installed.Workdir); err != nil {
 		t.Fatalf("active installed clone was removed: %v", err)
 	}
@@ -129,12 +165,12 @@ func TestRunnerCheckoutRetentionFixture(t *testing.T) {
 		t.Fatalf("operator checkout was removed: %v", err)
 	}
 
-	detachedReport, err := retention.sweep(t.Context(), runnerCheckoutRetentionRequest{
-		Now:            time.Now().UTC(),
-		WorkspaceRoot:  workspaceRoot,
-		Logger:         logger,
-		ProcessScanner: noProcs,
-	})
+	detachedReport, err := workspace.SweepProjectCheckouts(ctx, workspace.RetentionRequest{
+		Now: time.Now().UTC(),
+		ProjectCheckouts: &workspace.ProjectCheckoutRetention{
+			WorkspaceRoot: workspaceRoot,
+		},
+	}, logger)
 	if err != nil {
 		t.Fatalf("detached sweep error = %v", err)
 	}
@@ -147,25 +183,31 @@ func TestRunnerCheckoutRetentionFixture(t *testing.T) {
 	if _, err := os.Stat(operatorCheckout); err != nil {
 		t.Fatalf("operator checkout did not survive detach retirement: %v", err)
 	}
-	if !strings.Contains(logs.String(), "runner checkout retention sweep") || !strings.Contains(logs.String(), "bytes_reclaimed=") {
+	if raw, err := os.ReadFile(filepath.Join(samePrefixBorrowed, "uncommitted.txt")); err != nil || string(raw) != "keep-operator-work\n" {
+		t.Fatalf("same-prefix borrowed checkout did not survive detach retirement: %q, %v", raw, err)
+	}
+	if !strings.Contains(logs.String(), "workspace retention sweep") {
 		t.Fatalf("expected retention diagnostics in logs, got:\n%s", logs.String())
 	}
 }
 
 func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 	t.Parallel()
-	const cloneURL = "https://github.com/example-org/example-project.git"
+	const (
+		repo     = "example-org/example-project"
+		cloneURL = "https://github.com/" + repo + ".git"
+	)
 
 	tests := []struct {
 		name           string
-		setup          func(t *testing.T, base, workspaceRoot, clonePath string) (activeIDs map[string]struct{}, scanner func(context.Context, string) ([]int, error), cleanup func())
+		setup          func(t *testing.T, base, origin, workspaceRoot, clonePath string) (activeIDs map[string]struct{}, scanner workspace.ProcessSource, cleanup func())
 		wantRetired    bool
 		verifySurvived func(t *testing.T, base, clonePath string)
 	}{
 		{
 			name: "borrowed checkout without identity",
-			setup: func(t *testing.T, _, _, clonePath string) (map[string]struct{}, func(context.Context, string) ([]int, error), func()) {
-				if err := os.Remove(filepath.Join(clonePath, ".git", runnerCheckoutIdentityFile)); err != nil {
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				if err := os.Remove(filepath.Join(clonePath, ".git", workspace.CheckoutIdentityFile)); err != nil {
 					t.Fatal(err)
 				}
 				return nil, nil, nil
@@ -173,7 +215,7 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 		},
 		{
 			name: "ownership mismatch moved workdir",
-			setup: func(t *testing.T, _, workspaceRoot, clonePath string) (map[string]struct{}, func(context.Context, string) ([]int, error), func()) {
+			setup: func(t *testing.T, _, _, workspaceRoot, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				moved := filepath.Join(workspaceRoot, "moved-copy")
 				if err := os.Rename(clonePath, moved); err != nil {
 					t.Fatal(err)
@@ -188,8 +230,8 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 		},
 		{
 			name: "ownership mismatch corrupt identity json",
-			setup: func(t *testing.T, _, _, clonePath string) (map[string]struct{}, func(context.Context, string) ([]int, error), func()) {
-				if err := os.WriteFile(filepath.Join(clonePath, ".git", runnerCheckoutIdentityFile), []byte("{corrupt"), 0o600); err != nil {
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				if err := os.WriteFile(filepath.Join(clonePath, ".git", workspace.CheckoutIdentityFile), []byte("{corrupt"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				return nil, nil, nil
@@ -197,20 +239,20 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 		},
 		{
 			name: "ownership mismatch repointed remote",
-			setup: func(t *testing.T, _, _, clonePath string) (map[string]struct{}, func(context.Context, string) ([]int, error), func()) {
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				runDoctorWorkflowSourceGit(t, clonePath, "remote", "set-url", "origin", "https://github.com/other-org/other-repo.git")
 				return nil, nil, nil
 			},
 		},
 		{
 			name: "active project lease",
-			setup: func(t *testing.T, _, _, _ string) (map[string]struct{}, func(context.Context, string) ([]int, error), func()) {
+			setup: func(t *testing.T, _, _, _, _ string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				return map[string]struct{}{"prj_target": {}}, nil, nil
 			},
 		},
 		{
 			name: "live linked worktree",
-			setup: func(t *testing.T, base, _, clonePath string) (map[string]struct{}, func(context.Context, string) ([]int, error), func()) {
+			setup: func(t *testing.T, base, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				linked := filepath.Join(base, "linked-wt")
 				runDoctorWorkflowSourceGit(t, clonePath, "worktree", "add", "--detach", linked, "HEAD")
 				return nil, nil, nil
@@ -226,7 +268,7 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 		},
 		{
 			name: "dirty tracked file",
-			setup: func(t *testing.T, _, _, clonePath string) (map[string]struct{}, func(context.Context, string) ([]int, error), func()) {
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				if err := os.WriteFile(filepath.Join(clonePath, "WORKFLOW.md"), []byte("dirty\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -235,7 +277,7 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 		},
 		{
 			name: "untracked file",
-			setup: func(t *testing.T, _, _, clonePath string) (map[string]struct{}, func(context.Context, string) ([]int, error), func()) {
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				if err := os.WriteFile(filepath.Join(clonePath, "notes.txt"), []byte("untracked\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -243,8 +285,30 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			},
 		},
 		{
+			name: "ignored local file",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				excludePath := filepath.Join(clonePath, ".git", "info", "exclude")
+				if err := os.MkdirAll(filepath.Dir(excludePath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(excludePath, []byte("*.local\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(clonePath, "config.local"), []byte("local-secret-config\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				raw, err := os.ReadFile(filepath.Join(clonePath, "config.local"))
+				if err != nil || string(raw) != "local-secret-config\n" {
+					t.Fatalf("ignored local file did not survive: %q, %v", raw, err)
+				}
+			},
+		},
+		{
 			name: "unpushed local commit",
-			setup: func(t *testing.T, _, _, clonePath string) (map[string]struct{}, func(context.Context, string) ([]int, error), func()) {
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				if err := os.WriteFile(filepath.Join(clonePath, "local.txt"), []byte("commit\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -254,15 +318,36 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			},
 		},
 		{
+			name: "unpushed commit reachable only via local tag",
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				origBranch := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--abbrev-ref", "HEAD"))
+				runDoctorWorkflowSourceGit(t, clonePath, "checkout", "-b", "temp-tag-branch")
+				if err := os.WriteFile(filepath.Join(clonePath, "tagged.txt"), []byte("tagged-only\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runDoctorWorkflowSourceGit(t, clonePath, "add", "tagged.txt")
+				runDoctorWorkflowSourceGit(t, clonePath, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "tagged-only commit")
+				runDoctorWorkflowSourceGit(t, clonePath, "tag", "v-local-only")
+				runDoctorWorkflowSourceGit(t, clonePath, "checkout", origBranch)
+				runDoctorWorkflowSourceGit(t, clonePath, "branch", "-D", "temp-tag-branch")
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				if out := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "rev-parse", "--verify", "refs/tags/v-local-only")); out == "" {
+					t.Fatal("local tag did not survive")
+				}
+			},
+		},
+		{
 			name: "live detent branch reference",
-			setup: func(t *testing.T, _, _, clonePath string) (map[string]struct{}, func(context.Context, string) ([]int, error), func()) {
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				runDoctorWorkflowSourceGit(t, clonePath, "branch", "detent/issue-42", "HEAD")
 				return nil, nil, nil
 			},
 		},
 		{
 			name: "stash reference",
-			setup: func(t *testing.T, _, _, clonePath string) (map[string]struct{}, func(context.Context, string) ([]int, error), func()) {
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				if err := os.WriteFile(filepath.Join(clonePath, "WORKFLOW.md"), []byte("stashed\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -272,7 +357,7 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 		},
 		{
 			name: "exact-source landing record",
-			setup: func(t *testing.T, _, _, clonePath string) (map[string]struct{}, func(context.Context, string) ([]int, error), func()) {
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				if err := os.WriteFile(filepath.Join(clonePath, ".git", "detent-landing-abc123.json"), []byte(`{"head_sha":"deadbeef"}`), 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -281,7 +366,7 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 		},
 		{
 			name: "dependent workspaces directory",
-			setup: func(t *testing.T, _, _, clonePath string) (map[string]struct{}, func(context.Context, string) ([]int, error), func()) {
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				dir := filepath.Join(clonePath, ".detent", "workspaces", "attempt-1")
 				if err := os.MkdirAll(dir, 0o700); err != nil {
 					t.Fatal(err)
@@ -291,13 +376,13 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 		},
 		{
 			name: "live process in checkout",
-			setup: func(t *testing.T, _, _, _ string) (map[string]struct{}, func(context.Context, string) ([]int, error), func()) {
+			setup: func(t *testing.T, _, _, _, _ string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				return nil, func(context.Context, string) ([]int, error) { return []int{424242}, nil }, nil
 			},
 		},
 		{
 			name: "in-progress git merge",
-			setup: func(t *testing.T, _, _, clonePath string) (map[string]struct{}, func(context.Context, string) ([]int, error), func()) {
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
 				if err := os.WriteFile(filepath.Join(clonePath, ".git", "MERGE_HEAD"), []byte("deadbeef\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -306,9 +391,25 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 		},
 		{
 			name: "active in-flight checkout path",
-			setup: func(t *testing.T, _, _, clonePath string) (map[string]struct{}, func(context.Context, string) ([]int, error), func()) {
-				release := trackRunnerCheckoutPath(clonePath)
+			setup: func(t *testing.T, _, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				release := workspace.TrackActiveCheckoutPath(clonePath)
 				return nil, nil, release
+			},
+		},
+		{
+			name: "staging directory with moved path mismatch",
+			setup: func(t *testing.T, _, origin, workspaceRoot, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				staging := createInterruptedStagingFixture(t, workspaceRoot, "orig", clonePath, "prj_target", repo, origin, cloneURL)
+				moved := filepath.Join(workspaceRoot, workspace.CheckoutStagingPrefix+"moved")
+				if err := os.Rename(staging, moved); err != nil {
+					t.Fatal(err)
+				}
+				return map[string]struct{}{"prj_target": {}}, nil, nil
+			},
+			verifySurvived: func(t *testing.T, base, _ string) {
+				if _, err := os.Stat(filepath.Join(base, "workspaces", workspace.CheckoutStagingPrefix+"moved", workspace.CheckoutIdentityFile)); err != nil {
+					t.Fatalf("moved staging directory was not preserved: %v", err)
+				}
 			},
 		},
 		{
@@ -335,11 +436,11 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			}
 
 			var activeIDs map[string]struct{}
-			scanner := func(context.Context, string) ([]int, error) { return nil, nil }
+			scanner := workspace.ProcessSource(func(context.Context, string) ([]int, error) { return nil, nil })
 			if tc.setup != nil {
-				var customScanner func(context.Context, string) ([]int, error)
+				var customScanner workspace.ProcessSource
 				var cleanup func()
-				activeIDs, customScanner, cleanup = tc.setup(t, base, workspaceRoot, target.Workdir)
+				activeIDs, customScanner, cleanup = tc.setup(t, base, origin, workspaceRoot, target.Workdir)
 				if cleanup != nil {
 					defer cleanup()
 				}
@@ -348,16 +449,16 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 				}
 			}
 
-			var retention runnerCheckoutRetention
-			t.Cleanup(func() { _ = retention.close() })
-			report, err := retention.sweep(t.Context(), runnerCheckoutRetentionRequest{
-				Now:              time.Now().UTC(),
-				WorkspaceRoot:    workspaceRoot,
-				ActiveProjectIDs: activeIDs,
-				ProcessScanner:   scanner,
-			})
+			ctx := workspace.WithProcessSource(t.Context(), scanner)
+			report, err := workspace.SweepProjectCheckouts(ctx, workspace.RetentionRequest{
+				Now: time.Now().UTC(),
+				ProjectCheckouts: &workspace.ProjectCheckoutRetention{
+					WorkspaceRoot:    workspaceRoot,
+					ActiveProjectIDs: activeIDs,
+				},
+			}, nil)
 			if err != nil {
-				t.Fatalf("sweep() error = %v", err)
+				t.Fatalf("SweepProjectCheckouts() error = %v", err)
 			}
 			if tc.wantRetired {
 				if report.Clones.Count != 1 {
@@ -368,8 +469,8 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 				}
 				return
 			}
-			if report.Clones.Count != 0 {
-				t.Fatalf("preserved clone was retired: %+v", report)
+			if report.Clones.Count != 0 || report.Staging.Count != 0 {
+				t.Fatalf("preserved directory was retired: %+v", report)
 			}
 			if tc.verifySurvived != nil {
 				tc.verifySurvived(t, base, target.Workdir)
@@ -377,6 +478,95 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 				t.Fatalf("preserved clone disappeared: %v", err)
 			}
 		})
+	}
+}
+
+func TestRunnerCheckoutRetentionViaRunnerSweepRetention(t *testing.T) {
+	t.Parallel()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := initRetentionOriginRepo(t, filepath.Join(base, "origin"))
+	workspaceRoot := filepath.Join(base, "workspaces")
+	if err := os.MkdirAll(workspaceRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		repo     = "example-org/example-project"
+		cloneURL = "https://github.com/" + repo + ".git"
+	)
+	activeProject := globalconfig.Project{ID: "prj_active", Workdir: filepath.Join(workspaceRoot, "prj_active")}
+	detachedProject := globalconfig.Project{ID: "prj_detached", Workdir: filepath.Join(workspaceRoot, "prj_detached")}
+	baseClone := cloneOriginForRetentionTest(t, origin, cloneURL)
+	if err := prepareRunnerCheckoutWithClone(t.Context(), activeProject, cloneURL, baseClone); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareRunnerCheckoutWithClone(t.Context(), detachedProject, cloneURL, baseClone); err != nil {
+		t.Fatal(err)
+	}
+	interruptedStaging := createInterruptedStagingFixture(t, workspaceRoot, "interrupted", detachedProject.Workdir, detachedProject.ID, repo, origin, cloneURL)
+	borrowedSamePrefix := filepath.Join(workspaceRoot, workspace.CheckoutStagingPrefix+"operator")
+	if err := baseClone(t.Context(), cloneURL, borrowedSamePrefix); err != nil {
+		t.Fatal(err)
+	}
+
+	noProcs := workspace.ProcessSource(func(context.Context, string) ([]int, error) { return nil, nil })
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	backend, err := workspace.NewLocalGitContext(t.Context(), workspace.LocalGitOptions{
+		Root:          filepath.Join(activeProject.Workdir, ".detent", "workspaces"),
+		SourceRoot:    activeProject.Workdir,
+		ProcessSource: noProcs,
+		Logger:        logger,
+	})
+	if err != nil {
+		t.Fatalf("NewLocalGitContext() error = %v", err)
+	}
+	run, err := runnerpkg.NewRunner(runnerpkg.Dependencies{
+		ProjectID:     activeProject.ID,
+		Workflow:      workflowconfig.Workflow{},
+		Workspace:     backend,
+		AgentBackend:  stubConversationBackend{},
+		ProcessSource: noProcs,
+		Logger:        logger,
+		ProjectCheckoutRetention: func() *workspace.ProjectCheckoutRetention {
+			return &workspace.ProjectCheckoutRetention{
+				WorkspaceRoot:    workspaceRoot,
+				ActiveWorkdirs:   map[string]struct{}{canonicalCheckoutPath(activeProject.Workdir): {}},
+				ActiveProjectIDs: map[string]struct{}{activeProject.ID: {}},
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner() error = %v", err)
+	}
+
+	totals, err := run.SweepRetention(t.Context(), workspace.RetentionRequest{Now: time.Now().UTC()})
+	if err != nil {
+		t.Fatalf("Runner.SweepRetention() error = %v", err)
+	}
+	if totals.Clones.Count != 1 || totals.Clones.Bytes <= 0 {
+		t.Fatalf("RetentionTotals.Clones = %+v, want 1 clone with bytes > 0", totals.Clones)
+	}
+	if totals.Staging.Count != 1 || totals.Staging.Bytes <= 0 {
+		t.Fatalf("RetentionTotals.Staging = %+v, want 1 staging dir with bytes > 0", totals.Staging)
+	}
+	if _, err := os.Lstat(detachedProject.Workdir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("detached clone still exists after Runner.SweepRetention: %v", err)
+	}
+	if _, err := os.Lstat(interruptedStaging); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("interrupted staging still exists after Runner.SweepRetention: %v", err)
+	}
+	if _, err := os.Stat(activeProject.Workdir); err != nil {
+		t.Fatalf("active project clone disappeared: %v", err)
+	}
+	if _, err := os.Stat(borrowedSamePrefix); err != nil {
+		t.Fatalf("same-prefix borrowed checkout disappeared: %v", err)
+	}
+	if !strings.Contains(logs.String(), "workspace retention sweep") {
+		t.Fatalf("expected workspace retention sweep log, got:\n%s", logs.String())
 	}
 }
 
@@ -408,35 +598,37 @@ func TestRunnerCheckoutRetentionSerializesCommonDir(t *testing.T) {
 		}
 	}()
 
-	var retention runnerCheckoutRetention
-	t.Cleanup(func() { _ = retention.close() })
-
-	sweepDone := make(chan runnerCheckoutRetentionReport, 1)
+	ctx := workspace.WithProcessSource(t.Context(), func(context.Context, string) ([]int, error) { return nil, nil })
+	sweepDone := make(chan workspace.RetentionTotals, 1)
 	go func() {
-		report, _ := retention.sweep(t.Context(), runnerCheckoutRetentionRequest{
-			Now:            time.Now().UTC(),
-			WorkspaceRoot:  workspaceRoot,
-			ProcessScanner: func(context.Context, string) ([]int, error) { return nil, nil },
-		})
+		report, _ := workspace.SweepProjectCheckouts(ctx, workspace.RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &workspace.ProjectCheckoutRetention{
+				WorkspaceRoot: workspaceRoot,
+			},
+		}, nil)
 		sweepDone <- report
 	}()
 
-	// While the common-dir lock is held, the clone must remain intact.
 	select {
 	case report := <-sweepDone:
 		t.Fatalf("sweep completed while common-dir lock was held: %+v", report)
-	default:
+	case <-time.After(50 * time.Millisecond):
 	}
 	if _, err := os.Stat(filepath.Join(target.Workdir, ".git")); err != nil {
-		t.Fatalf("clone disappeared while common-dir lock was held: %v", err)
+		t.Fatalf("clone removed while common-dir lock was held: %v", err)
 	}
 
 	released = true
 	release()
 
-	report := <-sweepDone
-	if report.Clones.Count != 1 {
-		t.Fatalf("after lock release clones retired = %d, want 1", report.Clones.Count)
+	select {
+	case report := <-sweepDone:
+		if report.Clones.Count != 1 {
+			t.Fatalf("retired clones after lock release = %d, want 1", report.Clones.Count)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for sweep after releasing common-dir lock")
 	}
 	if _, err := os.Lstat(target.Workdir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("clone still exists after lock release: %v", err)
@@ -462,25 +654,24 @@ func TestRunnerCheckoutRetentionBoundedPasses(t *testing.T) {
 		}
 	}
 
-	retention := runnerCheckoutRetention{budget: 2}
-	t.Cleanup(func() { _ = retention.close() })
-	noProcs := func(context.Context, string) ([]int, error) { return nil, nil }
-
+	ctx := workspace.WithProcessSource(t.Context(), func(context.Context, string) ([]int, error) { return nil, nil })
 	totalRetired := 0
 	var totalBytes int64
 	passes := 0
 	for passes < 5 && totalRetired < 5 {
 		passes++
-		report, err := retention.sweep(t.Context(), runnerCheckoutRetentionRequest{
-			Now:            time.Now().UTC(),
-			WorkspaceRoot:  workspaceRoot,
-			ProcessScanner: noProcs,
-		})
+		report, err := workspace.SweepProjectCheckouts(ctx, workspace.RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &workspace.ProjectCheckoutRetention{
+				WorkspaceRoot: workspaceRoot,
+				Budget:        2,
+			},
+		}, nil)
 		if err != nil {
 			t.Fatalf("pass %d error = %v", passes, err)
 		}
-		if report.Scanned > 2 {
-			t.Fatalf("pass %d scanned %d entries, want <= 2", passes, report.Scanned)
+		if report.Clones.Count > 2 {
+			t.Fatalf("pass %d retired %d clones, want <= 2", passes, report.Clones.Count)
 		}
 		totalRetired += report.Clones.Count
 		totalBytes += report.Clones.Bytes
@@ -516,15 +707,15 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 		borrowedURL  = "https://github.com/" + borrowedRepo + ".git"
 	)
 
-	// Operator-borrowed checkout and interrupted staging directory present in workspaceRoot.
 	borrowedCheckout := filepath.Join(workspaceRoot, "operator-borrowed")
 	if err := cloneOriginForRetentionTest(t, originBorrowed, borrowedURL)(t.Context(), borrowedURL, borrowedCheckout); err != nil {
 		t.Fatal(err)
 	}
-	interruptedStaging := filepath.Join(workspaceRoot, runnerCheckoutStagingPrefix+"stale")
-	if err := cloneOriginForRetentionTest(t, originAlpha, alphaURL)(t.Context(), alphaURL, interruptedStaging); err != nil {
+	samePrefixBorrowed := filepath.Join(workspaceRoot, workspace.CheckoutStagingPrefix+"backup")
+	if err := cloneOriginForRetentionTest(t, originBorrowed, borrowedURL)(t.Context(), borrowedURL, samePrefixBorrowed); err != nil {
 		t.Fatal(err)
 	}
+	interruptedStaging := createInterruptedStagingFixture(t, workspaceRoot, "stale", filepath.Join(workspaceRoot, "prj_alpha"), "prj_alpha", alphaRepo, originAlpha, alphaURL)
 
 	var mu sync.Mutex
 	assigned := []tracker.ProjectID{"prj_alpha", "prj_beta"}
@@ -599,15 +790,8 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		scheduler, err := hubclient.NewScheduler(client, hubclient.SchedulerConfig{
-			Machine:           hubclient.Machine{ID: file.Identity.MachineID, Hostname: "host", Capacity: 2, Version: "test"},
-			HeartbeatInterval: time.Second,
-			LeaseTTL:          5 * time.Second,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		applied := cfg
+		var scheduler *hubclient.Scheduler
 		p := &runnerProjects{
 			client: client,
 			cfg:    cfg,
@@ -642,6 +826,15 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 				return checks
 			},
 		}
+		scheduler, err = hubclient.NewScheduler(client, hubclient.SchedulerConfig{
+			Machine:                  hubclient.Machine{ID: file.Identity.MachineID, Hostname: "host", Capacity: 2, Version: "test"},
+			HeartbeatInterval:        time.Second,
+			LeaseTTL:                 5 * time.Second,
+			ProjectCheckoutRetention: func() *workspace.ProjectCheckoutRetention { return p.checkoutRetentionScope(scheduler) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		t.Cleanup(func() {
 			p.mu.Lock()
 			runs := make([]*runnerProjectPreparation, 0, len(p.preparing))
@@ -655,7 +848,6 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 			for _, run := range runs {
 				<-run.done
 			}
-			_ = p.retention.close()
 		})
 		return p, scheduler, &applied
 	}
@@ -688,13 +880,15 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 	if _, err := os.Lstat(interruptedStaging); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("interrupted staging was not reconciled: %v", err)
 	}
+	if _, err := os.Stat(samePrefixBorrowed); err != nil {
+		t.Fatalf("same-prefix borrowed checkout did not survive provisioning: %v", err)
+	}
 	for _, dir := range []string{alphaWorkdir, betaWorkdir} {
-		if _, err := os.Stat(filepath.Join(dir, ".git", runnerCheckoutIdentityFile)); err != nil {
+		if _, err := os.Stat(filepath.Join(dir, ".git", workspace.CheckoutIdentityFile)); err != nil {
 			t.Fatalf("provisioned clone %s missing creation identity: %v", dir, err)
 		}
 	}
 
-	// Create a live linked worktree on prj_beta.
 	betaLinkedWorktree := filepath.Join(base, "beta-linked-worktree")
 	runDoctorWorkflowSourceGit(t, betaWorkdir, "worktree", "add", "--detach", betaLinkedWorktree, "HEAD")
 
@@ -709,8 +903,8 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 	if _, err := os.Lstat(alphaWorkdir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("detached prj_alpha clone still exists: %v\nlogs:\n%s", err, logs.String())
 	}
-	if last := p.retention.last(); last.Clones.Count != 1 || last.Clones.Bytes <= 0 {
-		t.Fatalf("expected prj_alpha retirement report, got %+v", last)
+	if last := p.lastRetentionTotals(); last.Clones.Count != 1 || last.Clones.Bytes <= 0 {
+		t.Fatalf("expected prj_alpha retirement totals, got %+v", last)
 	}
 	if _, err := os.Stat(betaWorkdir); err != nil {
 		t.Fatalf("active prj_beta clone disappeared: %v", err)
@@ -746,13 +940,16 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 	if _, err := os.Lstat(betaWorkdir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("detached prj_beta clone still exists after worktree removal: %v", err)
 	}
-	if last := restarted.retention.last(); last.Clones.Count != 1 || last.Clones.Bytes <= 0 {
-		t.Fatalf("expected prj_beta retirement report after restart, got %+v", last)
+	if last := restarted.lastRetentionTotals(); last.Clones.Count != 1 || last.Clones.Bytes <= 0 {
+		t.Fatalf("expected prj_beta retirement totals after restart, got %+v", last)
 	}
-	if !strings.Contains(restartLogs.String(), "runner checkout retention sweep") || !strings.Contains(restartLogs.String(), "clones_removed=1") {
+	if !strings.Contains(restartLogs.String(), "workspace retention sweep") {
 		t.Fatalf("expected reclaimed bytes logged on restart, got:\n%s", restartLogs.String())
 	}
 	if _, err := os.Stat(borrowedCheckout); err != nil {
 		t.Fatalf("borrowed checkout did not survive full lifecycle: %v", err)
+	}
+	if _, err := os.Stat(samePrefixBorrowed); err != nil {
+		t.Fatalf("same-prefix borrowed checkout did not survive full lifecycle: %v", err)
 	}
 }

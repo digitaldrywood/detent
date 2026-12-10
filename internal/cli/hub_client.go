@@ -181,13 +181,15 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 			return releasedExecutionWorkersStopped(ctx, setupOptions.processStore, item, attempt)
 		}
 	}
-	scheduler, err := hubclient.NewScheduler(client, hubclient.SchedulerConfig{
-		HubProcessReceipts:    setupOptions.hubProcessReceipts,
-		ReleasedStopped:       releasedStopped,
-		RetireReleasedScratch: setupOptions.retireReleasedScratch,
-		PrepareProject:        prepareProject,
-		RefreshProjects:       projects.refresh,
-		RunnerSetupDeclared:   projects.runnerSetupDeclared,
+	var scheduler *hubclient.Scheduler
+	scheduler, err = hubclient.NewScheduler(client, hubclient.SchedulerConfig{
+		HubProcessReceipts:       setupOptions.hubProcessReceipts,
+		ReleasedStopped:          releasedStopped,
+		RetireReleasedScratch:    setupOptions.retireReleasedScratch,
+		PrepareProject:           prepareProject,
+		RefreshProjects:          projects.refresh,
+		ProjectCheckoutRetention: func() *workspace.ProjectCheckoutRetention { return projects.checkoutRetentionScope(scheduler) },
+		RunnerSetupDeclared:      projects.runnerSetupDeclared,
 		Skills: func(name string) []skills.ProviderSkill {
 			projects.mu.Lock()
 			projects.syncRuntimeLocked()

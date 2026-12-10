@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -11,65 +10,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
-
-const (
-	runnerCheckoutStagingPrefix  = ".runner-checkout-"
-	runnerCheckoutRetirePrefix   = ".runner-checkout-retire-"
-	runnerCheckoutIdentitySchema = 1
-	runnerCheckoutIdentityFile   = "detent-runner-checkout.json"
-)
-
-type runnerCheckoutIdentity struct {
-	Schema     int       `json:"schema"`
-	ProjectID  string    `json:"project_id,omitempty"`
-	Workdir    string    `json:"workdir"`
-	Repository string    `json:"repository,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
-}
-
-var activeRunnerCheckoutPaths = struct {
-	mu     sync.Mutex
-	counts map[string]int
-}{counts: make(map[string]int)}
-
-func trackRunnerCheckoutPath(paths ...string) func() {
-	tracked := make([]string, 0, len(paths))
-	activeRunnerCheckoutPaths.mu.Lock()
-	for _, path := range paths {
-		if path == "" {
-			continue
-		}
-		key := canonicalCheckoutPath(path)
-		activeRunnerCheckoutPaths.counts[key]++
-		tracked = append(tracked, key)
-	}
-	activeRunnerCheckoutPaths.mu.Unlock()
-	return func() {
-		activeRunnerCheckoutPaths.mu.Lock()
-		for _, key := range tracked {
-			if activeRunnerCheckoutPaths.counts[key] <= 1 {
-				delete(activeRunnerCheckoutPaths.counts, key)
-			} else {
-				activeRunnerCheckoutPaths.counts[key]--
-			}
-		}
-		activeRunnerCheckoutPaths.mu.Unlock()
-	}
-}
-
-func isRunnerCheckoutPathActive(path string) bool {
-	key := canonicalCheckoutPath(path)
-	activeRunnerCheckoutPaths.mu.Lock()
-	defer activeRunnerCheckoutPaths.mu.Unlock()
-	return activeRunnerCheckoutPaths.counts[key] > 0
-}
 
 type runnerCheckoutError struct {
 	message string
@@ -139,17 +86,25 @@ func prepareRunnerCheckoutWithClone(ctx context.Context, selected globalconfig.P
 	if err := os.MkdirAll(parent, 0700); err != nil {
 		return fmt.Errorf("create checkout parent: %w", err)
 	}
-	staging, err := os.MkdirTemp(parent, runnerCheckoutStagingPrefix)
+	staging, err := os.MkdirTemp(parent, workspace.CheckoutStagingPrefix)
 	if err != nil {
 		return err
 	}
-	releaseActive := trackRunnerCheckoutPath(staging, selected.Workdir)
+	checkoutTarget := filepath.Join(staging, "checkout")
+	releaseActive := workspace.TrackActiveCheckoutPath(staging, checkoutTarget, selected.Workdir)
 	defer releaseActive()
 	defer func() { resultErr = errors.Join(resultErr, os.RemoveAll(staging)) }()
-	if err := clone(ctx, cloneURL, staging); err != nil {
+	repository, _ := doctorGitHubRepositoryFromRemoteURL(cloneURL)
+	if err := workspace.WriteCheckoutStagingIdentity(staging, selected.Workdir, selected.ID, repository); err != nil {
 		return err
 	}
-	if err := writeRunnerCheckoutIdentity(staging, selected, cloneURL); err != nil {
+	if err := os.Mkdir(checkoutTarget, 0o700); err != nil {
+		return fmt.Errorf("create checkout staging target: %w", err)
+	}
+	if err := clone(ctx, cloneURL, checkoutTarget); err != nil {
+		return err
+	}
+	if err := workspace.WriteCheckoutIdentity(checkoutTarget, selected.Workdir, selected.ID, repository); err != nil {
 		return err
 	}
 	if empty {
@@ -157,46 +112,8 @@ func prepareRunnerCheckoutWithClone(ctx context.Context, selected globalconfig.P
 			return fmt.Errorf("checkout path is no longer empty: %w", err)
 		}
 	}
-	if err := os.Rename(staging, selected.Workdir); err != nil {
+	if err := os.Rename(checkoutTarget, selected.Workdir); err != nil {
 		return fmt.Errorf("install project checkout without overwriting existing files: %w", err)
-	}
-	return nil
-}
-
-func writeRunnerCheckoutIdentity(staging string, selected globalconfig.Project, cloneURL string) error {
-	gitDir := filepath.Join(staging, ".git")
-	info, err := os.Lstat(gitDir)
-	if errors.Is(err, os.ErrNotExist) {
-		if mkErr := os.Mkdir(gitDir, 0o700); mkErr != nil {
-			return fmt.Errorf("create checkout metadata directory: %w", mkErr)
-		}
-	} else if err != nil {
-		return fmt.Errorf("inspect checkout git directory: %w", err)
-	} else if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("checkout git metadata is not a directory: %s", gitDir)
-	}
-	parent := canonicalCheckoutPath(filepath.Dir(selected.Workdir))
-	repository, _ := doctorGitHubRepositoryFromRemoteURL(cloneURL)
-	record := runnerCheckoutIdentity{
-		Schema:     runnerCheckoutIdentitySchema,
-		ProjectID:  selected.ID,
-		Workdir:    filepath.Join(parent, filepath.Base(selected.Workdir)),
-		Repository: strings.ToLower(strings.TrimSpace(repository)),
-		CreatedAt:  time.Now().UTC(),
-	}
-	payload, err := json.Marshal(record)
-	if err != nil {
-		return fmt.Errorf("encode checkout identity: %w", err)
-	}
-	file, err := os.OpenFile(filepath.Join(gitDir, runnerCheckoutIdentityFile), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("write checkout identity: %w", err)
-	}
-	_, writeErr := file.Write(payload)
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
-		return fmt.Errorf("persist checkout identity: %w", err)
 	}
 	return nil
 }

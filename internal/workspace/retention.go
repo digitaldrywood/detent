@@ -24,8 +24,9 @@ type RetentionRequest struct {
 	Project      string
 	Active       []Issue
 	ActivePaths  []string
-	Completed    func(context.Context, []Issue) (map[string]time.Time, error)
-	ScratchState func(context.Context, string) (registered, terminal bool, err error)
+	Completed        func(context.Context, []Issue) (map[string]time.Time, error)
+	ScratchState     func(context.Context, string) (registered, terminal bool, err error)
+	ProjectCheckouts *ProjectCheckoutRetention
 }
 
 type RemovalTotal struct {
@@ -42,6 +43,8 @@ type RetentionTotals struct {
 	Attempts   RemovalTotal `json:"attempts"`
 	Ownership  RemovalTotal `json:"ownership"`
 	Landing    RemovalTotal `json:"landing"`
+	Clones     RemovalTotal `json:"clones,omitempty"`
+	Staging    RemovalTotal `json:"staging,omitempty"`
 }
 
 type RetentionSweeper interface {
@@ -273,6 +276,9 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 		)
 	}
 	recordError(l.sweepLanding(ctx, root, request, &totals.Landing))
+	if request.ProjectCheckouts != nil {
+		recordError(sweepProjectCheckouts(ctx, *request.ProjectCheckouts, l.scanWorkspacePaths, &totals.Clones, &totals.Staging))
+	}
 	l.logger.Info("workspace retention sweep", "workdir", l.root, "totals", totals, "errors", len(failures))
 	return totals, errors.Join(failures...)
 }

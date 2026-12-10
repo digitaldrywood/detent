@@ -38,7 +38,8 @@ type SchedulerConfig struct {
 
 	StorageConstraint func(context.Context) string
 
-	RefreshProjects       func(context.Context, *Scheduler) error
+	RefreshProjects          func(context.Context, *Scheduler) error
+	ProjectCheckoutRetention func() *workspace.ProjectCheckoutRetention
 	Skills                func(project string) []skills.ProviderSkill
 	PrepareProject        func(context.Context, string) error
 	RunnerSetupDeclared   func(context.Context, string) *bool
@@ -78,7 +79,8 @@ type Scheduler struct {
 
 	hostMetrics           *hostmetrics.Collector
 	hostMetricsMu         sync.Mutex
-	refreshProjects       func(context.Context, *Scheduler) error
+	refreshProjects          func(context.Context, *Scheduler) error
+	projectCheckoutRetention func() *workspace.ProjectCheckoutRetention
 	projectsMu            sync.RWMutex
 	skills                func(project string) []skills.ProviderSkill
 	projectConfiguration  func(context.Context, string, *runnerauth.ProjectConfigurationRequest) runnerauth.ProjectConfiguration
@@ -158,7 +160,8 @@ func NewScheduler(client *Client, config SchedulerConfig) (*Scheduler, error) {
 
 		storageConstraint: config.StorageConstraint,
 
-		refreshProjects:       config.RefreshProjects,
+		refreshProjects:          config.RefreshProjects,
+		projectCheckoutRetention: config.ProjectCheckoutRetention,
 		prepareProject:        config.PrepareProject,
 		runnerSetupDeclared:   config.RunnerSetupDeclared,
 		skills:                config.Skills,
@@ -521,4 +524,11 @@ func (s *Scheduler) SetNativeProjects(organization tracker.OrganizationID, proje
 		}
 	}
 	return nil
+}
+
+func (s *Scheduler) ProjectCheckoutRetention() *workspace.ProjectCheckoutRetention {
+	if s == nil || s.projectCheckoutRetention == nil {
+		return nil
+	}
+	return s.projectCheckoutRetention()
 }

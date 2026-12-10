@@ -24,25 +24,27 @@ import (
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 type runnerProjects struct {
-	mu          sync.Mutex
-	client      *hubclient.Client
-	cfg         globalconfig.Config
-	setup       *project.RunnerSetup
-	logger      *slog.Logger
-	checks      map[string]runnerauth.LocalChecks
-	problems    map[string]runnerauth.Problem
-	lastRefresh time.Time
-	apply       func(context.Context, globalconfig.Config) error
-	runtime     func() globalconfig.Config
-	checkout    func(context.Context, globalconfig.Project, string) error
-	preparing   map[string]*runnerProjectPreparation
-	observed    map[string]time.Time
-	progress    map[string]onboarding.Progress
-	inspect     func(context.Context, globalconfig.Config, string, ...func(runnerauth.LocalChecks)) runnerauth.LocalChecks
-	retention   runnerCheckoutRetention
+	mu            sync.Mutex
+	client        *hubclient.Client
+	cfg           globalconfig.Config
+	setup         *project.RunnerSetup
+	logger        *slog.Logger
+	checks        map[string]runnerauth.LocalChecks
+	problems      map[string]runnerauth.Problem
+	lastRefresh   time.Time
+	lastIdentity  runnerauth.Identity
+	lastRetention workspace.RetentionTotals
+	apply         func(context.Context, globalconfig.Config) error
+	runtime       func() globalconfig.Config
+	checkout      func(context.Context, globalconfig.Project, string) error
+	preparing     map[string]*runnerProjectPreparation
+	observed      map[string]time.Time
+	progress      map[string]onboarding.Progress
+	inspect       func(context.Context, globalconfig.Config, string, ...func(runnerauth.LocalChecks)) runnerauth.LocalChecks
 }
 
 const runnerReadinessRecheck = 30 * time.Second
@@ -301,6 +303,7 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 	if err != nil {
 		return err
 	}
+	p.lastIdentity = identity
 	needsApply := p.syncRuntimeLocked()
 	before := p.cfg
 	resolved, err := runnerProjectsForIdentity(ctx, p.cfg, p.client, identity, false, false)
@@ -448,14 +451,14 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 			return err
 		}
 	}
-	p.reclaimDetachedCheckouts(ctx, scheduler, identity)
+	p.reclaimDetachedCheckouts(ctx, scheduler)
 	return nil
 }
 
-func (p *runnerProjects) reclaimDetachedCheckouts(ctx context.Context, scheduler *hubclient.Scheduler, identity runnerauth.Identity) {
+func (p *runnerProjects) checkoutRetentionScope(scheduler *hubclient.Scheduler) *workspace.ProjectCheckoutRetention {
 	p.mu.Lock()
 	workspaceRoot := p.cfg.WorkspaceRoot
-	logger := p.logger
+	identity := p.lastIdentity
 	activeWorkdirs := make(map[string]struct{}, len(p.cfg.Projects)+len(p.preparing))
 	activeProjectIDs := make(map[string]struct{}, len(identity.ProjectIDs)+len(p.cfg.Client.NativeProjects))
 	for _, selected := range p.cfg.Projects {
@@ -492,7 +495,7 @@ func (p *runnerProjects) reclaimDetachedCheckouts(ctx context.Context, scheduler
 	p.mu.Unlock()
 
 	if workspaceRoot == "" {
-		return
+		return nil
 	}
 	for _, id := range identity.ProjectIDs {
 		if client != nil && client.Enrollment() != nil {
@@ -530,15 +533,40 @@ func (p *runnerProjects) reclaimDetachedCheckouts(ctx context.Context, scheduler
 			}
 		}
 	}
-	if _, err := p.retention.sweep(ctx, runnerCheckoutRetentionRequest{
-		Now:              time.Now().UTC(),
+	return &workspace.ProjectCheckoutRetention{
 		WorkspaceRoot:    workspaceRoot,
 		ActiveWorkdirs:   activeWorkdirs,
 		ActiveProjectIDs: activeProjectIDs,
-		Logger:           logger,
-	}); err != nil && logger != nil {
-		logger.Warn("runner checkout retention failed", "workspace_root", workspaceRoot, "error", err)
 	}
+}
+
+func (p *runnerProjects) reclaimDetachedCheckouts(ctx context.Context, scheduler *hubclient.Scheduler) {
+	scope := p.checkoutRetentionScope(scheduler)
+	if scope == nil {
+		return
+	}
+	p.mu.Lock()
+	logger := p.logger
+	p.mu.Unlock()
+
+	totals, err := workspace.SweepProjectCheckouts(ctx, workspace.RetentionRequest{
+		Now:              time.Now().UTC(),
+		ProjectCheckouts: scope,
+	}, logger)
+	if totals.Workdir != "" {
+		p.mu.Lock()
+		p.lastRetention = totals
+		p.mu.Unlock()
+	}
+	if err != nil && logger != nil {
+		logger.Warn("runner checkout retention failed", "workspace_root", scope.WorkspaceRoot, "error", err)
+	}
+}
+
+func (p *runnerProjects) lastRetentionTotals() workspace.RetentionTotals {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastRetention
 }
 
 func (p *runnerProjects) refreshTokenProjectChecks(ctx context.Context, scheduler *hubclient.Scheduler, cfg globalconfig.Config, previous map[string]runnerauth.LocalChecks) error {
@@ -808,7 +836,7 @@ func runnerProjectCheckout(ctx context.Context, root, name, repository string, r
 	}
 	candidates := make(map[string]string)
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), runnerCheckoutStagingPrefix) {
+		if strings.HasPrefix(entry.Name(), workspace.CheckoutStagingPrefix) {
 			continue
 		}
 		candidates[canonicalCheckoutPath(filepath.Join(root, entry.Name()))] = entry.Name()
