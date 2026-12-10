@@ -1132,7 +1132,7 @@ func (r *Runner) prepareExecutionCompletion(ctx context.Context, req RunRequest,
 				if head := superseded.Load(); head != nil {
 					return tracker.AttemptDiffRequest{HeadSHA: *head}, false
 				}
-				output, err := gitexec.Run(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
+				output, err := gitexec.ReadPublicationSource(ctx, info.Path, "rev-parse", "--verify", "HEAD^{commit}")
 				if err == nil {
 					head := strings.TrimSpace(output)
 					if head != request.HeadSHA {

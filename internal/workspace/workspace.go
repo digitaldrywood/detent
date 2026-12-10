@@ -31,7 +31,6 @@ import (
 	commandshell "github.com/digitaldrywood/detent/internal/shell"
 	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
-	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 	"github.com/digitaldrywood/detent/internal/workspace/phasegit"
 )
 
@@ -1730,7 +1729,7 @@ func (l *LocalGit) newBranchBaseRef(ctx context.Context) (string, error) {
 }
 
 func (l *LocalGit) gitRemotes(ctx context.Context) (string, error) {
-	return gitexec.WithEnvCapture(ctx, l.sourceRoot, nil, true, "remote")
+	return runGitAt(ctx, l.sourceRoot, "remote")
 }
 
 func stringListContains(list string, want string) bool {
@@ -2452,7 +2451,7 @@ func gitCommonDirWithinRoot(ctx context.Context, dir string) (string, error) {
 }
 
 func gitCommonDirWithEnv(ctx context.Context, dir string, env []string) (string, error) {
-	output, err := gitexec.WithEnvCapture(ctx, dir, env, true, "rev-parse", "--git-common-dir")
+	output, err := runGitAtWithEnv(ctx, dir, env, "rev-parse", "--git-common-dir")
 	if err != nil {
 		return "", err
 	}

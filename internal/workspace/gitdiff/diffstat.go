@@ -113,7 +113,7 @@ func PatchFrom(ctx context.Context, workspacePath string, baseRef string, maxByt
 		return Diff{}, fmt.Errorf("git add intent to add: %w", err)
 	}
 	diffBase := gitDiffBase(ctx, workspacePath, baseRef)
-	statOutput, err := gitexec.WithEnv(ctx, workspacePath, env, DiagnosticArgs("diff", "--stat", diffBase)...)
+	statOutput, err := gitexec.WithEnvStdout(ctx, workspacePath, env, DiagnosticArgs("diff", "--stat", diffBase)...)
 	if err != nil {
 		return Diff{}, fmt.Errorf("git diff stat: %w", err)
 	}
@@ -165,7 +165,7 @@ func gitDiffWithIndex(ctx context.Context, workspacePath, tempIndex string, inde
 	var observation Observation
 	var trackedPaths []string
 	if includeIndex {
-		output, err := gitexec.WithEnv(ctx, workspacePath, env, DiagnosticArgs("ls-files", "--others", "--exclude-standard", "-z")...)
+		output, err := gitexec.WithEnvStdout(ctx, workspacePath, env, DiagnosticArgs("ls-files", "--others", "--exclude-standard", "-z")...)
 		if err != nil {
 			return Observation{}, fmt.Errorf("git list untracked workspace changes: %w", err)
 		}
@@ -222,7 +222,7 @@ func gitDiffWithIndex(ctx context.Context, workspacePath, tempIndex string, inde
 }
 
 func UnpushedCommitEvidence(ctx context.Context, workspacePath string, base string, excludedRemoteRefs, extraPublished []string, verifiedRemote bool) (int, []string, error) {
-	remoteRefs, err := gitexec.Run(ctx, workspacePath, "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes")
+	remoteRefs, err := gitexec.WithEnvStdout(ctx, workspacePath, nil, "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes")
 	if err != nil {
 		return 0, nil, fmt.Errorf("git list remote refs: %w", err)
 	}
@@ -235,7 +235,7 @@ func UnpushedCommitEvidence(ctx context.Context, workspacePath string, base stri
 		revArgs = append(revArgs, base)
 	} else if len(excludedRemoteRefs) > 0 {
 		originHeadTarget := ""
-		if target, symErr := gitexec.Run(ctx, workspacePath, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); symErr == nil {
+		if target, symErr := gitexec.WithEnvStdout(ctx, workspacePath, nil, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); symErr == nil {
 			originHeadTarget = strings.TrimSpace(target)
 		}
 		excludedHead := false
@@ -257,7 +257,7 @@ func UnpushedCommitEvidence(ctx context.Context, workspacePath string, base stri
 		revArgs = append(revArgs, "--remotes", base)
 	}
 	revArgs = append(revArgs, extraPublished...)
-	output, err := gitexec.Run(ctx, workspacePath, append([]string{"rev-list", "--count"}, revArgs...)...)
+	output, err := gitexec.WithEnvStdout(ctx, workspacePath, nil, append([]string{"rev-list", "--count"}, revArgs...)...)
 	if err != nil {
 		return 0, nil, fmt.Errorf("git count unpushed commits: %w", err)
 	}
@@ -279,7 +279,7 @@ func gitDiffPaths(ctx context.Context, workspacePath string, env []string, compa
 	var paths []string
 	for _, comparison := range comparisons {
 		args := append([]string{"diff", "--name-only", "--no-renames", "--no-ext-diff", "-z"}, comparison...)
-		output, err := gitexec.WithEnv(ctx, workspacePath, env, DiagnosticArgs(args...)...)
+		output, err := gitexec.WithEnvStdout(ctx, workspacePath, env, DiagnosticArgs(args...)...)
 		if err != nil {
 			return nil, err
 		}
@@ -321,7 +321,7 @@ func CommitsNotInPullRequest(
 func gitCommitEvidence(ctx context.Context, workspacePath string, revisions ...string) ([]string, error) {
 	args := []string{"log", "--format=%H %s%x00", "-n", strconv.Itoa(recoveryEvidenceLimit)}
 	args = append(args, revisions...)
-	output, err := gitexec.Run(ctx, workspacePath, args...)
+	output, err := gitexec.WithEnvStdout(ctx, workspacePath, nil, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -364,7 +364,7 @@ func DeliveryState(ctx context.Context, workspacePath string, branch string, bas
 		}
 		base = head
 	}
-	output, err := gitexec.Run(ctx, workspacePath, "rev-list", "--count", base+"..HEAD")
+	output, err := gitexec.WithEnvStdout(ctx, workspacePath, nil, "rev-list", "--count", base+"..HEAD")
 	if err != nil {
 		return model.DeliverableState{}, fmt.Errorf("count local commits ahead: %w", err)
 	}
@@ -372,7 +372,7 @@ func DeliveryState(ctx context.Context, workspacePath string, branch string, bas
 	if err != nil {
 		return model.DeliverableState{}, fmt.Errorf("parse local commits ahead: %w", err)
 	}
-	localHead, err := gitexec.Run(ctx, workspacePath, "rev-parse", "--verify", "HEAD")
+	localHead, err := gitexec.WithEnvStdout(ctx, workspacePath, nil, "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return model.DeliverableState{}, fmt.Errorf("inspect local branch %s: %w", branch, err)
 	}
@@ -394,7 +394,7 @@ func RecoveryBaseFingerprint(ctx context.Context, workspacePath string, baseRef 
 	if baseRef = strings.TrimSpace(baseRef); baseRef != "" {
 		return baseRef
 	}
-	output, err := gitexec.Run(ctx, workspacePath, "rev-parse", "--verify", "refs/remotes/origin/HEAD")
+	output, err := gitexec.WithEnvStdout(ctx, workspacePath, nil, "rev-parse", "--verify", "refs/remotes/origin/HEAD")
 	if err != nil {
 		return ""
 	}
@@ -418,7 +418,7 @@ func RecoveryFingerprint(parts ...string) string {
 
 func gitDiffStatWithEnv(ctx context.Context, workspacePath string, env []string, comparison ...string) (DiffStat, error) {
 	args := append([]string{"diff", "--stat"}, comparison...)
-	output, err := gitexec.WithEnv(ctx, workspacePath, env, DiagnosticArgs(args...)...)
+	output, err := gitexec.WithEnvStdout(ctx, workspacePath, env, DiagnosticArgs(args...)...)
 	if err != nil {
 		return DiffStat{}, fmt.Errorf("git diff stat: %w", err)
 	}
@@ -476,7 +476,7 @@ func gitDiffBaseAt(ctx context.Context, workspacePath, baseRef, head string) str
 	if baseRef == "" {
 		return head
 	}
-	output, err := gitexec.Run(ctx, workspacePath, "merge-base", baseRef, head)
+	output, err := gitexec.WithEnvStdout(ctx, workspacePath, nil, "merge-base", baseRef, head)
 	if err != nil {
 		return baseRef
 	}
@@ -520,7 +520,7 @@ func gitIndexLookup(ctx context.Context, workspacePath string, observeHead bool)
 	if observeHead {
 		args = append(args, "HEAD")
 	}
-	output, err := gitexec.WithEnv(ctx, workspacePath, []string{"GIT_CEILING_DIRECTORIES=" + filepath.Dir(path)}, args...)
+	output, err := gitexec.WithEnvStdout(ctx, workspacePath, []string{"GIT_CEILING_DIRECTORIES=" + filepath.Dir(path)}, args...)
 	if err != nil {
 		return gitIndexObservation{}, fmt.Errorf("git index path: %w", err)
 	}
@@ -534,7 +534,7 @@ func gitIndexLookup(ctx context.Context, workspacePath string, observeHead bool)
 		index.HeadSHA = indexPath[separator+1:]
 		index.HeadObservedAt = time.Now()
 		indexPath = indexPath[:separator]
-		tree, err := gitexec.WithEnv(ctx, workspacePath, []string{"GIT_CEILING_DIRECTORIES=" + filepath.Dir(path)}, "rev-parse", index.HeadSHA+"^{tree}")
+		tree, err := gitexec.WithEnvStdout(ctx, workspacePath, []string{"GIT_CEILING_DIRECTORIES=" + filepath.Dir(path)}, "rev-parse", index.HeadSHA+"^{tree}")
 		if err != nil {
 			return gitIndexObservation{}, fmt.Errorf("git index tree: %w", err)
 		}

@@ -233,6 +233,7 @@ func TestRunnerRunApprovedInputsCleanVsConflictingAndMissing(t *testing.T) {
 	spoofedRev := strings.TrimSpace(runApprovedInputGit(t, conflictingSource, "rev-parse", "HEAD"))
 	runApprovedInputGit(t, conflictingSource, "checkout", "main")
 	runApprovedInputGit(t, conflictingSource, "replace", pinnedRev, spoofedRev)
+	runApprovedInputGit(t, conflictingSource, "config", "--local", "core.fsyncObjectFiles", "true")
 	writeApprovedInputFile(t, conflictingSource, "docs/knowledge.md", "CONFLICTING LOCAL KNOWLEDGE\n")
 	writeApprovedInputFile(t, conflictingSource, ".detent/skills/review.md", "---\nname: review\ndescription: Conflicting skill\nwhen_to_use: Conflicting\n---\nCONFLICTING LOCAL SKILL.\n")
 	writeApprovedInputFile(t, conflictingSource, ".detent/skills/unapproved.md", "---\nname: unapproved\ndescription: Unapproved local skill\nwhen_to_use: Never\n---\nUNAPPROVED LOCAL SKILL.\n")

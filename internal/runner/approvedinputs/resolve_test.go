@@ -104,6 +104,7 @@ func TestResolvePinnedRevisionCleanVsConflictingWorkspaces(t *testing.T) {
 	spoofedRev := strings.TrimSpace(runTestGit(t, conflictingWorkspace, "rev-parse", "HEAD"))
 	runTestGit(t, conflictingWorkspace, "checkout", "main")
 	runTestGit(t, conflictingWorkspace, "replace", pinnedRev, spoofedRev)
+	runTestGit(t, conflictingWorkspace, "config", "--local", "core.fsyncObjectFiles", "true")
 	writeTestFile(t, conflictingWorkspace, "docs/knowledge.md", "CONFLICTING LOCAL KNOWLEDGE\n")
 	writeTestFile(t, conflictingWorkspace, ".detent/skills/team-review.md", "---\nname: team-review\ndescription: Conflicting skill\nwhen_to_use: Conflicting\n---\nConflicting body.\n")
 	writeTestFile(t, conflictingWorkspace, ".detent/skills/unapproved.md", "---\nname: unapproved\ndescription: Unapproved local skill\nwhen_to_use: Never\n---\nUnapproved.\n")
