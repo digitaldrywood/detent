@@ -86,7 +86,7 @@ func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer
 		return err
 	}
 	version, held := policy.target(Target(s.deps.Version))
-	if state.AutomaticOfferIsObsolete(version) {
+	if state.AutomaticOfferIsObsolete(version) && !automaticOfferRetained(state, report.Receipt, version) {
 		owner, ok := writer.(runnerstore.AutomaticOfferWriter)
 		if !ok {
 			return hubapi.RunEventStorageUnavailable()
@@ -115,7 +115,7 @@ func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer
 	current := state.Desired
 	if current != nil {
 		sameTarget := current.Version == strings.TrimPrefix(version, "v")
-		staleBuild := lifecycle && sameTarget && current.ExpectedBuildRevision != report.Revision
+		staleBuild := (lifecycle || state.DesiredAutomatic && strings.TrimPrefix(report.Running.Version, "v") != current.Version) && sameTarget && current.ExpectedBuildRevision != report.Revision
 		staleRefusal := repair && current.ExpectedBuildRevision != report.Revision && report.Receipt != nil && report.Receipt.Request.Matches(*current) && report.Receipt.Status == "refused"
 		if sameTarget && !staleRefusal && !staleBuild {
 			return nil
@@ -134,7 +134,8 @@ func (s *Service) reconcileTarget(ctx context.Context, writer tenantstore.Writer
 	}
 	if urgentAllowed && !held {
 		comparison, err := update.CompareVersions(urgent.Request.Version, report.Running.Version)
-		if err == nil && comparison > 0 {
+		urgentOlderThanTarget, targetErr := update.CompareVersions(urgent.Request.Version, version)
+		if err == nil && comparison > 0 && (targetErr != nil || urgentOlderThanTarget >= 0 || !superseded(*urgent.Request, report.Receipt, version)) {
 			return nil
 		}
 	}

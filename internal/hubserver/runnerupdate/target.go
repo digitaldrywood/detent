@@ -85,6 +85,14 @@ func offerAllowedForTarget(ctx context.Context, r tenantstore.Reader, request *r
 	return true, nil
 }
 
+func automaticOfferRetained(state runnerstore.UpdateState, receipt *runnerauth.UpdateReceipt, target string) bool {
+	if state.Desired == nil || !state.Desired.FollowHub {
+		return false
+	}
+	comparison, err := update.CompareVersions(state.Desired.Version, target)
+	return err == nil && comparison < 0 && !superseded(*state.Desired, receipt, target)
+}
+
 func ApplyAvailableRouting(ctx context.Context, reader tenantstore.Reader, runner *runnerauth.Runner, state runnerstore.UpdateState, urgent runnerstore.UrgentUpdate, version, hubVersion string) error {
 	runner.UpdateRequest = state.Desired
 	if runner.UpdateRequest == nil && urgent.Request == nil {
@@ -98,7 +106,11 @@ func ApplyAvailableRouting(ctx context.Context, reader tenantstore.Reader, runne
 	if err != nil {
 		return err
 	}
-	if !allowed || state.AutomaticOfferIsObsolete(target) {
+	var receipt *runnerauth.UpdateReceipt
+	if runner.Update != nil {
+		receipt = runner.Update.Receipt
+	}
+	if !allowed || state.AutomaticOfferIsObsolete(target) && !automaticOfferRetained(state, receipt, target) {
 		runner.UpdateRequest = nil
 	}
 	allowed, err = offerAllowedForTarget(ctx, reader, urgent.Request, target, held)

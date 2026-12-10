@@ -714,6 +714,16 @@ func nativeChangePublishedSource(t *testing.T, h *nativeChangeHub) string {
 	nativeChangeGit(t, source, "remote", "add", "origin", remote)
 	nativeChangeGit(t, source, "push", "-u", "origin", "main")
 	h.configureCloneURL(remote)
+	headOut, err := exec.CommandContext(t.Context(), "git", "-C", source, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevID := h.descriptor.ID
+	h.descriptor.SourceRevision = strings.TrimSpace(string(headOut))
+	h.descriptor = h.descriptor.WithID()
+	if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: prevID, Policy: h.descriptor}); err != nil {
+		t.Fatal(err)
+	}
 	return source
 }
 

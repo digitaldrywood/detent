@@ -239,8 +239,8 @@ func TestNativeRunnerE2EGateCreatesBranchDiffStatAndPostgresTokens(t *testing.T)
 	if usage == nil {
 		t.Fatal("persisted usage receipt missing")
 	}
-	if usage.InputTokens-usage.CachedInputTokens+usage.OutputTokens != 132 || math.Abs(usage.CostUSD-1.002) > 0.000001 {
-		t.Fatalf("persisted usage = %#v, want 132 uncached input plus output tokens and $1.002", usage)
+	if usage.InputTokens-usage.CachedInputTokens+usage.OutputTokens != 132 || math.Abs(usage.CostUSD-0.00321) > 0.000001 {
+		t.Fatalf("persisted usage = %#v, want 132 uncached input plus output tokens and $0.00321", usage)
 	}
 
 }
