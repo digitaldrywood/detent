@@ -348,7 +348,9 @@ func (r *Runner) SSHCallbackHandler(request RunRequest) func(context.Context, st
 	_, _, checker, estimator := r.runtimeSnapshot()
 	forward := request.OnUsageUpdate
 	request.OnUsageUpdate = func(update UsageUpdate) error {
-		r.providerUsage.Observe(update.RuntimeIdentity.BackendID, update.RateLimits)
+		if update.RateLimits != nil {
+			r.providerUsage.ObserveUpdateForIdentity(update.RuntimeIdentity.BackendID, update.ProviderIdentity, AgentUpdate{RateLimits: update.RateLimits})
+		}
 		if forward == nil {
 			return nil
 		}

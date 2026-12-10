@@ -44,7 +44,7 @@ type hubSchedulingOptions struct {
 	setupStore                store.ProjectRunnerSetupStore
 	logger                    *slog.Logger
 	runtimeConfig             func() globalconfig.Config
-	projectWorkflow           func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)
+	providerConfigs           func() *providerConfigurationSnapshot
 	intakeToken               githubconnector.TokenSource
 	problems                  func() []runnerauth.Problem
 	isolationReport           func(context.Context, globalconfig.Config) (isolation.Report, []runnerauth.Problem)
@@ -132,11 +132,9 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 	account := firstNonBlankString(cfg.InstanceName, cfg.Global.Identity.Name, machineID)
 	if runnerPublishesProviderReports(cfg) {
 		probes := providerReportProbes{
-			models: runnerProviderModels,
+			models:  runnerProviderModels,
+			configs: setupOptions.providerConfigs,
 			workflow: func(loadCtx context.Context, selected globalconfig.Project) (workflowconfig.Workflow, error) {
-				if setupOptions.projectWorkflow != nil {
-					return setupOptions.projectWorkflow(loadCtx, selected)
-				}
 				return project.LoadWorkflowForScheduling(loadCtx, selected, scheduler)
 			},
 		}

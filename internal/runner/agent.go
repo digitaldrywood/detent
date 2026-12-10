@@ -1093,6 +1093,9 @@ func (r *Runner) runAgentTurn(
 	backendKind string,
 	providerIdentity ...string,
 ) (execution agentTurnExecution) {
+	if len(providerIdentity) > 0 {
+		runRequest.turnProviderIdentity = providerIdentity[0]
+	}
 	if runRequest.Execution != nil {
 		if err := runRequest.Execution.Validate(ctx); err != nil {
 			return agentTurnExecution{err: err}
@@ -1184,11 +1187,7 @@ func (r *Runner) runAgentTurn(
 	}
 	turnResult, cleanupScratch, turnErr := runAgentBackendTurnWithToolsUsingLimitPreservingScratch(turnCtx, backend, turnRequest, runRequest.AgentTools, runRequest.AgentToolHandler, wrapConversationUpdates(conversation, func(updateCtx context.Context, update AgentUpdate) error {
 		eventAt := r.now()
-		turnProviderIdentity := ""
-		if len(providerIdentity) > 0 {
-			turnProviderIdentity = providerIdentity[0]
-		}
-		r.providerUsage.ObserveUpdateForIdentity(initialIdentity.BackendID, turnProviderIdentity, update)
+		r.providerUsage.ObserveUpdateForIdentity(initialIdentity.BackendID, runRequest.turnProviderIdentity, update)
 		head, headObservedAt := progress.diffStats.HeadSHA, progress.diffStatsHeadObservedAt
 		if snapshot := liveDiff.Load(); snapshot != nil {
 			head, headObservedAt = snapshot.stats.HeadSHA, snapshot.headObservedAt
@@ -4580,11 +4579,13 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		runtimeIdentity.ReasoningEffort = agentidentity.NewValue(resolvedSelection.Effort, agentidentity.ProvenanceConfigured)
 	}
 	runReq := RunRequest{
-		workspaceBackend: runWorkspace, Issue: req.Issue,
-		StartedAt:        req.StartedAt,
-		SelectorContext:  req.SelectorContext,
-		OnUsageUpdate:    req.OnUsageUpdate,
-		OnActivityUpdate: req.OnActivityUpdate,
+		turnProviderIdentity: config.ProviderIdentity(backendConfig),
+		workspaceBackend:     runWorkspace,
+		Issue:                req.Issue,
+		StartedAt:            req.StartedAt,
+		SelectorContext:      req.SelectorContext,
+		OnUsageUpdate:        req.OnUsageUpdate,
+		OnActivityUpdate:     req.OnActivityUpdate,
 	}
 	cacheCtx, releaseCache, err := toolcache.UseFromContext(ctx)
 	if err != nil {
@@ -5978,6 +5979,7 @@ func (r *Runner) publishRunUpdate(
 	}
 	tokens.RuntimeSeconds = runtimeSeconds(runStartedAt, eventAt)
 	usage := UsageUpdate{
+		ProviderIdentity:      req.turnProviderIdentity,
 		DetentSessionID:       detentSessionID,
 		ProviderThreadID:      progress.ProviderThreadID,
 		SessionID:             progress.SessionID,

@@ -141,7 +141,7 @@ func (r *Runner) runTriage(ctx context.Context, req RunRequest) (result RunResul
 		}
 		applyAgentUpdate(&result, update)
 		if req.OnUsageUpdate != nil {
-			if err := turnObservationError(updateCtx, req.OnUsageUpdate(UsageUpdate{DetentSessionID: sessionID, SessionID: update.ProviderSessionID, WorkerProcess: update.WorkerProcess, WorkspacePath: path, LastEventAt: r.now().UTC(), LastEvent: string(update.Type), TurnCount: turnCount, Tokens: result.Tokens, RuntimeIdentity: result.RuntimeIdentity, RateLimits: result.RateLimits})); err != nil {
+			if err := turnObservationError(updateCtx, req.OnUsageUpdate(UsageUpdate{ProviderIdentity: config.ProviderIdentity(backendConfig), DetentSessionID: sessionID, SessionID: update.ProviderSessionID, WorkerProcess: update.WorkerProcess, WorkspacePath: path, LastEventAt: r.now().UTC(), LastEvent: string(update.Type), TurnCount: turnCount, Tokens: result.Tokens, RuntimeIdentity: result.RuntimeIdentity, RateLimits: result.RateLimits})); err != nil {
 				return err
 			}
 		}

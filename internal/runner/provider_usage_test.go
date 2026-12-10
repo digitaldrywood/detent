@@ -244,19 +244,30 @@ func TestWorkerUsageCallbackObservesProviderWindows(t *testing.T) {
 	now := time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)
 	percent := 72.0
 	update := UsageUpdate{RuntimeIdentity: agentidentity.Identity{BackendID: "codex"}, RateLimits: &telemetry.RateLimits{Primary: &telemetry.RateLimitBucket{WindowKind: "weekly", PercentUsed: &percent, ObservedAt: &now}}}
-	raw, err := json.Marshal(update)
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, test := range []struct {
 		name    string
 		forward bool
+		scoped  bool
 	}{
 		{name: "forwarded to the run", forward: true},
 		{name: "run does not consume usage"},
+		{name: "active SSH usage updates only the selected profile", scoped: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			r := &Runner{providerUsage: &ProviderUsage{}}
+			observed := update
+			if test.scoped {
+				observed.ProviderIdentity = "profile-a"
+				at := now.Add(-time.Minute)
+				pct := 30.0
+				prior := AgentUpdate{RateLimits: &telemetry.RateLimits{Primary: &telemetry.RateLimitBucket{WindowKind: "weekly", PercentUsed: &pct, ObservedAt: &at}}}
+				r.providerUsage.ObserveUpdateForIdentity("codex", "profile-a", prior)
+				r.providerUsage.ObserveUpdateForIdentity("codex", "profile-b", prior)
+			}
+			raw, err := json.Marshal(observed)
+			if err != nil {
+				t.Fatal(err)
+			}
 			var forwarded int
 			request := RunRequest{}
 			if test.forward {
@@ -265,7 +276,13 @@ func TestWorkerUsageCallbackObservesProviderWindows(t *testing.T) {
 			if _, err := r.SSHCallbackHandler(request)(t.Context(), "usage", []json.RawMessage{raw}); err != nil {
 				t.Fatal(err)
 			}
-			windows := r.providerUsage.Windows("codex")
+			windows := r.providerUsage.SnapshotForIdentity("codex", observed.ProviderIdentity).Windows
+			if test.scoped {
+				peer := r.providerUsage.SnapshotForIdentity("codex", "profile-b")
+				if len(peer.Windows) != 1 || peer.Windows[0].PercentUsed == nil || *peer.Windows[0].PercentUsed != 30 {
+					t.Fatalf("peer snapshot = %+v, want 30%%", peer)
+				}
+			}
 			if len(windows) != 1 || windows[0].Kind != "weekly" || windows[0].PercentUsed == nil || *windows[0].PercentUsed != 72 {
 				t.Fatalf("windows = %+v", windows)
 			}

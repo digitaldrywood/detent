@@ -73,39 +73,9 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 			return workspacesession.Capabilities{}
 		}
 	}
-	var discoveredWorkflowsMu sync.Mutex
-	discoveredWorkflows := make(map[string]workflowconfig.Workflow)
-	loadHeartbeatProviderWorkflow := func(loadCtx context.Context, selected globalconfig.Project) (workflowconfig.Workflow, error) {
-		workflow, err := project.LoadWorkflowContext(loadCtx, selected)
-		if !errors.Is(err, workflowconfig.ErrNoProjectDefinition) {
-			return workflow, err
-		}
-		if manager != nil {
-			if loaded, ok := manager.Registry().Get(project.ID(selected.ID)); ok {
-				return loaded.Workflow(), nil
-			}
-		}
-		discoveredWorkflowsMu.Lock()
-		cached, ok := discoveredWorkflows[selected.ID]
-		discoveredWorkflowsMu.Unlock()
-		if ok {
-			return cached, nil
-		}
-		return workflowconfig.Workflow{}, err
-	}
+	var providerConfigs atomic.Pointer[providerConfigurationSnapshot]
 	loadPollerProviderWorkflow := func(loadCtx context.Context, selected globalconfig.Project) (workflowconfig.Workflow, error) {
-		workflow, err := loadHeartbeatProviderWorkflow(loadCtx, selected)
-		if !errors.Is(err, workflowconfig.ErrNoProjectDefinition) {
-			return workflow, err
-		}
-		workflow, err = project.LoadWorkflowForScheduling(loadCtx, selected, scheduling)
-		if err != nil {
-			return workflowconfig.Workflow{}, err
-		}
-		discoveredWorkflowsMu.Lock()
-		discoveredWorkflows[selected.ID] = workflow
-		discoveredWorkflowsMu.Unlock()
-		return workflow, nil
+		return project.LoadWorkflowForScheduling(loadCtx, selected, scheduling)
 	}
 	scheduling, err = newScheduling(ctx, cfg.Global, cfg.Version, hubSchedulingOptions{
 		hubProcessReceipts:    true,
@@ -118,7 +88,7 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		logger:          logger,
 		applyProjects:   selected.ApplyProjects,
 		runtimeConfig:   selected.Current,
-		projectWorkflow: loadHeartbeatProviderWorkflow,
+		providerConfigs: providerConfigs.Load,
 		releasedStopped: func(ctx context.Context, item tracker.NativeWorkItemID, attempt tracker.NativeAttempt) (bool, error) {
 			return remoteReleasedStopped(ctx, item, attempt)
 		},
@@ -300,11 +270,12 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 		if runnerPublishesProviderReports(cfg.Global) {
 			workers.Go(func() {
 				runProviderUsagePoller(runCtx, providerUsagePoller{
-					configuration: selected.Current,
-					usage:         usage,
-					loadWorkflow:  loadPollerProviderWorkflow,
-					buildBackend:  cfg.providerPollBackend,
-					logger:        logger,
+					configuration:  selected.Current,
+					usage:          usage,
+					loadWorkflow:   loadPollerProviderWorkflow,
+					publishConfigs: providerConfigs.Store,
+					buildBackend:   cfg.providerPollBackend,
+					logger:         logger,
 				})
 			})
 		}

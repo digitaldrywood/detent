@@ -18,6 +18,7 @@ import (
 )
 
 type providerReportProbes struct {
+	configs  func() *providerConfigurationSnapshot
 	models   func(context.Context, workflowconfig.AgentBackend) ([]runner.AgentModel, error)
 	account  func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error)
 	workflow func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)
@@ -50,7 +51,13 @@ func runnerProviderReportsWithProbes(ctx context.Context, configuration func() g
 	}
 	return func() ([]providercapacity.Report, error) {
 		cfg := configuration()
-		backends, routes := runnerProviderConfigs(ctx, cfg, probes.workflow)
+		var backends []workflowconfig.AgentBackend
+		var routes []runnerProviderRoute
+		if probes.configs == nil {
+			backends, routes = runnerProviderConfigs(ctx, cfg, probes.workflow)
+		} else if snapshot := probes.configs(); snapshot != nil {
+			backends, routes = snapshot.backends, snapshot.routes
+		}
 		if cfg.Client.ProviderCapacityFile != "" {
 			reports, err := providercapacity.Load(cfg.Client.ProviderCapacityFile)
 			if err == nil {
@@ -182,6 +189,11 @@ func runnerProviderCommandIdentity(backend workflowconfig.AgentBackend) string {
 	return workflowconfig.ProviderCommandIdentity(backend)
 }
 
+type providerConfigurationSnapshot struct {
+	backends []workflowconfig.AgentBackend
+	routes   []runnerProviderRoute
+}
+
 type runnerProviderRoute struct {
 	BackendID string
 	Identity  string
@@ -193,17 +205,24 @@ func runnerProviderConfigs(ctx context.Context, cfg globalconfig.Config, loadWor
 	if len(loadWorkflow) > 0 && loadWorkflow[0] != nil {
 		loader = loadWorkflow[0]
 	}
+	return collectRunnerProviderConfigs(cfg, func(selected globalconfig.Project) (workflowconfig.Config, bool) {
+		workflow, err := loader(ctx, selected)
+		if err != nil {
+			slog.Warn("Runner provider project definition unavailable", "project", selected.ID, "error", safeProviderPollError(err))
+		}
+		return workflow.Config, err == nil
+	})
+}
+
+func collectRunnerProviderConfigs(cfg globalconfig.Config, load func(globalconfig.Project) (workflowconfig.Config, bool)) ([]workflowconfig.AgentBackend, []runnerProviderRoute) {
 	var workflows []workflowconfig.Config
 	if len(cfg.Projects) == 0 {
 		workflows = append(workflows, workflowconfig.Default().WithAgentDefaults(cfg.Global.Agents, cfg.Global.Budget))
 	}
 	for _, selected := range project.ManagerConfigFromGlobal(cfg).Projects {
-		workflow, err := loader(ctx, selected)
-		if err != nil {
-			slog.Warn("Runner provider project definition unavailable", "project", selected.ID, "error", err)
-			continue
+		if workflow, ok := load(selected); ok {
+			workflows = append(workflows, workflow)
 		}
-		workflows = append(workflows, workflow.Config)
 	}
 	var backends []workflowconfig.AgentBackend
 	var routes []runnerProviderRoute
@@ -280,31 +299,32 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 	return withProviderUsageAt(reports, usage, time.Time{})
 }
 
-func selectProviderUsageSnapshot(store *runner.ProviderUsage, report providercapacity.Report, observedAt time.Time) (runner.ProviderUsageSnapshot, string) {
+func selectProviderUsageSnapshot(store *runner.ProviderUsage, report providercapacity.Report, observedAt time.Time) runner.ProviderUsageSnapshot {
 	if len(report.LocalBackends) == 0 {
-		return store.SnapshotForIdentity(report.Backend, ""), ""
+		return store.SnapshotForIdentity(report.Backend, "")
 	}
 	if len(report.LocalBackends) == 1 {
-		return store.SnapshotForIdentity(report.Backend, report.LocalBackends[0].Identity), ""
+		return store.SnapshotForIdentity(report.Backend, report.LocalBackends[0].Identity)
 	}
 	refTime := observedAt
 	if refTime.IsZero() {
 		refTime = report.ObservedAt
 	}
-	bestSnap := store.SnapshotForIdentity(report.Backend, report.LocalBackends[0].Identity)
-	bestProvider := report.LocalBackends[0].Provider
-	bestRank, bestPct := rankProviderUsageSnapshot(bestSnap, observedAt, refTime)
-	for _, local := range report.LocalBackends[1:] {
+	var bestSnap runner.ProviderUsageSnapshot
+	bestRank, bestPct := -1, -1.0
+	for _, local := range report.LocalBackends {
+		if local.Provider != "" && local.Provider != report.Provider {
+			continue
+		}
 		cand := store.SnapshotForIdentity(report.Backend, local.Identity)
 		candRank, candPct := rankProviderUsageSnapshot(cand, observedAt, refTime)
 		if providerUsageSnapshotBetter(cand, candRank, candPct, bestSnap, bestRank, bestPct) {
 			bestSnap = cand
-			bestProvider = local.Provider
 			bestRank = candRank
 			bestPct = candPct
 		}
 	}
-	return bestSnap, bestProvider
+	return bestSnap
 }
 
 func rankProviderUsageSnapshot(snap runner.ProviderUsageSnapshot, observedAt, refTime time.Time) (int, float64) {
@@ -356,10 +376,7 @@ func providerUsageSnapshotBetter(cand runner.ProviderUsageSnapshot, candRank int
 func withProviderUsageAt(reports []providercapacity.Report, usage []*runner.ProviderUsage, observedAt time.Time) []providercapacity.Report {
 	for i := range reports {
 		if len(usage) > 0 && usage[0] != nil {
-			snap, selectedProvider := selectProviderUsageSnapshot(usage[0], reports[i], observedAt)
-			if selectedProvider != "" {
-				reports[i].Provider = selectedProvider
-			}
+			snap := selectProviderUsageSnapshot(usage[0], reports[i], observedAt)
 			reports[i].Billing = snap.Billing
 			if snap.AccountObserved {
 				if snap.AccountLabel == "" {

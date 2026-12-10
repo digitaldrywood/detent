@@ -93,6 +93,10 @@ func (b *AgentBackend) ReadCapacity(ctx context.Context) (runner.CapacityObserva
 		return obs, nil
 	}
 
+	if b.options.UnknownCredentialSource {
+		return obs, runner.ErrCapacityReadUnsupported
+	}
+
 	token, tokenErr := b.readOAuthAccessToken(ctx, now)
 	if tokenErr != nil {
 		return runner.CapacityObservation{}, tokenErr

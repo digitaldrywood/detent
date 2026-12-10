@@ -351,7 +351,7 @@ func (r *Runner) auditSession(ctx context.Context, req SecurityAuditRequest, ver
 				runResult.Tokens = addAgentTokenTotals(previousUsage, runResult.Tokens)
 			}
 			if req.OnUsageUpdate != nil {
-				if err := turnObservationError(updateCtx, req.OnUsageUpdate(UsageUpdate{DetentSessionID: sessionID, Tokens: runResult.Tokens, RuntimeIdentity: runResult.RuntimeIdentity, RateLimits: runResult.RateLimits})); err != nil {
+				if err := turnObservationError(updateCtx, req.OnUsageUpdate(UsageUpdate{ProviderIdentity: config.ProviderIdentity(backendConfig), DetentSessionID: sessionID, Tokens: runResult.Tokens, RuntimeIdentity: runResult.RuntimeIdentity, RateLimits: runResult.RateLimits})); err != nil {
 					return err
 				}
 			}

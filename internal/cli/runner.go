@@ -781,13 +781,23 @@ func claudeConfigDirFromCommand(command string, lookupEnv func(string) (string, 
 	return filepath.Clean(value)
 }
 
+var claudeDirectCommandPattern = regexp.MustCompile(`^(?:env[ \t]+)?(?:CLAUDE_CONFIG_DIR=(?:"[a-zA-Z0-9_/.$~{} -]+"|'[^']+'|[a-zA-Z0-9_/.~\${}-]+)[ \t]+)?(?:/(?:[a-zA-Z0-9_.-]+/)*)?claude$`)
+
+func claudeUsageConfigDir(command string) (string, bool) {
+	if !claudeDirectCommandPattern.MatchString(command) {
+		return "", false
+	}
+	dir := claudeConfigDirFromCommand(command, os.LookupEnv, os.UserHomeDir)
+	return dir, !strings.Contains(command, "CLAUDE_CONFIG_DIR=") || filepath.IsAbs(dir)
+}
+
 func buildClaudeAgentBackend(backend workflowconfig.AgentBackend, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
 	command := strings.TrimSpace(backend.Command)
 	if command == "" {
 		return nil, errors.New("claude command is required")
 	}
 	cfg := backend.ClaudeCodeOptions()
-	configDir := claudeConfigDirFromCommand(command, os.LookupEnv, os.UserHomeDir)
+	configDir, knownCredentialSource := claudeUsageConfigDir(command)
 	capacityAccount := configDir
 	if capacityAccount == "" {
 		capacityAccount = workflowconfig.ProviderIdentity(backend)
@@ -798,16 +808,17 @@ func buildClaudeAgentBackend(backend workflowconfig.AgentBackend, policies ...fu
 		CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd {
 			return buildClaudeCommandFromConfig(ctx, command, cfg.Shell, args)
 		},
-		ConfigDir:              configDir,
-		CapacityAccount:        capacityAccount,
-		PermissionMode:         cfg.PermissionMode,
-		Effort:                 cfg.Effort,
-		AllowedTools:           cfg.AllowedTools,
-		DisallowedTools:        cfg.DisallowedTools,
-		IncludePartialMessages: cfg.IncludePartialMessages,
-		ExtraArgs:              cfg.ExtraArgs,
-		TurnTimeout:            durationFromMillis(cfg.TurnTimeoutMS),
-		StallTimeout:           durationFromMillis(cfg.StallTimeoutMS),
+		ConfigDir:               configDir,
+		CapacityAccount:         capacityAccount,
+		UnknownCredentialSource: !knownCredentialSource,
+		PermissionMode:          cfg.PermissionMode,
+		Effort:                  cfg.Effort,
+		AllowedTools:            cfg.AllowedTools,
+		DisallowedTools:         cfg.DisallowedTools,
+		IncludePartialMessages:  cfg.IncludePartialMessages,
+		ExtraArgs:               cfg.ExtraArgs,
+		TurnTimeout:             durationFromMillis(cfg.TurnTimeoutMS),
+		StallTimeout:            durationFromMillis(cfg.StallTimeoutMS),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create claude backend: %w", err)

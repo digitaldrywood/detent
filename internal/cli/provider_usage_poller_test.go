@@ -29,9 +29,11 @@ import (
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
+	hubprovider "github.com/digitaldrywood/detent/internal/hubclient/provider"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/piagent"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/telemetry"
@@ -796,8 +798,8 @@ func TestProviderUsagePoller(t *testing.T) {
 			if len(usageReport.LocalBackends) != 2 {
 				t.Fatalf("shared-usage LocalBackends = %+v, want 2 distinct identities", usageReport.LocalBackends)
 			}
-			if usageReport.Provider != "provider-b" || usageReport.AccountLabel != "acct-b@example.com" || usageReport.Availability != "available" || firstPercent(usageReport.UsageWindows) != 80 {
-				t.Fatalf("shared-usage report = %+v, want most-constrained provider-b / acct-b@example.com / 80%%", usageReport)
+			if usageReport.Provider != "provider-a" || usageReport.AccountLabel != "acct-a@example.com" || usageReport.Availability != "available" || firstPercent(usageReport.UsageWindows) != 25 {
+				t.Fatalf("shared-usage report = %+v, want provider-a / acct-a@example.com / 25%%", usageReport)
 			}
 			snapA := usage.SnapshotForIdentity("shared-usage", usageReport.LocalBackends[0].Identity)
 			snapB := usage.SnapshotForIdentity("shared-usage", usageReport.LocalBackends[1].Identity)
@@ -811,7 +813,10 @@ func TestProviderUsagePoller(t *testing.T) {
 				t.Fatalf("unscoped Snapshot(shared-usage) = %+v, want empty for ambiguous multi-identity backend", ambiguous)
 			}
 
-			// Active turn on identity A supersedes identity B in the heartbeat when more constrained.
+			reservation := &providercapacity.Reservation{
+				Requirement: providercapacity.Requirement{Role: "code", Backend: "shared-usage", Model: "provider_default"},
+				Report:      usageReport,
+			}
 			activeAt := time.Now().UTC().Add(5 * time.Minute)
 			activePct := 95.0
 			usage.ObserveUpdateForIdentity("shared-usage", usageReport.LocalBackends[0].Identity, runner.AgentUpdate{
@@ -835,6 +840,11 @@ func TestProviderUsagePoller(t *testing.T) {
 			updatedReport := reports[usageIdx]
 			if updatedReport.Provider != "provider-a" || updatedReport.AccountLabel != "acct-a@example.com" || firstPercent(updatedReport.UsageWindows) != 95 {
 				t.Fatalf("shared-usage report after identity A turn = %+v, want provider-a / acct-a@example.com / 95%%", updatedReport)
+			}
+
+			err = hubprovider.ValidateStart(reservation, tracker.NativeExecutionIdentity{Role: "code", Backend: "shared-usage", Model: "provider_default"}, source, func(err error) error { return err })
+			if err != nil {
+				t.Fatalf("usage update invalidated existing reservation: %v", err)
 			}
 
 			cancel()
@@ -1156,6 +1166,99 @@ func TestProviderUsagePoller(t *testing.T) {
 			cancel3()
 			<-done3
 		})
+	})
+}
+
+type pollerCloudWorkflow struct {
+	orchestrator.SchedulingSource
+	read func(context.Context) (string, error)
+}
+
+func (s pollerCloudWorkflow) ProjectWorkflowMarkdown(ctx context.Context, _ string) (string, error) {
+	return s.read(ctx)
+}
+
+func TestProviderDiscoverySnapshotRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const secret = "sentinel-private-discovery-error"
+		cfg := globalconfig.Config{Projects: []globalconfig.Project{{ID: "example", Workflow: filepath.Join(t.TempDir(), "WORKFLOW.md")}}}
+		var published atomic.Pointer[providerConfigurationSnapshot]
+		var logs bytes.Buffer
+		usage := &runner.ProviderUsage{}
+		discoveryStarted := make(chan struct{})
+		resumeDiscovery := make(chan struct{})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var reads int
+		hub := pollerCloudWorkflow{read: func(ctx context.Context) (string, error) {
+			reads++
+			id := "cloud-new"
+			switch reads {
+			case 1:
+				close(discoveryStarted)
+				select {
+				case <-resumeDiscovery:
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+				id = "cloud-old"
+			case 2:
+				return "", errors.New(secret)
+			}
+			return "---\nagents:\n  backends:\n    - id: " + id + "\n      kind: claude_code\n---\nExample workflow.\n", nil
+		}}
+		var polled []string
+		p := providerUsagePoller{
+			configuration:  func() globalconfig.Config { return cfg },
+			usage:          usage,
+			publishConfigs: published.Store,
+			loadWorkflow: func(ctx context.Context, selected globalconfig.Project) (workflowconfig.Workflow, error) {
+				return project.LoadWorkflowForScheduling(ctx, selected, hub)
+			},
+			buildBackend: func(b workflowconfig.AgentBackend) (runner.AgentBackend, error) {
+				polled = append(polled, b.ID)
+				return fakePollerNoopBackend{}, nil
+			},
+			logger:  slog.New(slog.NewTextHandler(&logs, nil)),
+			timeout: time.Minute,
+			now:     time.Now,
+		}
+		reports := runnerProviderReportsWithProbes(ctx, p.configuration, "example", time.Now, providerReportProbes{
+			configs: published.Load,
+			models:  cachedProviderModels(usage),
+		}, usage)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			p.pollOnce(ctx)
+		}()
+		<-discoveryStarted
+		if got, err := reports(); err != nil || len(got) != 0 {
+			t.Fatalf("reports during cold discovery = (%+v, %v), want an empty heartbeat", got, err)
+		}
+		close(resumeDiscovery)
+		<-done
+
+		assertReport := func(want string) {
+			t.Helper()
+			got, err := reports()
+			if err != nil || len(got) != 1 || got[0].Backend != want {
+				t.Fatalf("reports = (%+v, %v), want only %s", got, err, want)
+			}
+		}
+		assertReport("cloud-old")
+		p.pollOnce(ctx)
+		assertReport("cloud-old")
+		assertReport("cloud-old")
+		if logged := logs.String(); strings.Contains(logged, secret) || strings.Count(logged, "provider workflow discovery failed") != 1 || !strings.Contains(logged, "error=provider_error") {
+			t.Fatalf("discovery warnings = %q, want one classified warning", logged)
+		}
+		p.pollOnce(ctx)
+		assertReport("cloud-new")
+		if !slices.Equal(polled, []string{"cloud-old", "cloud-old", "cloud-new"}) {
+			t.Fatalf("polled backends = %v", polled)
+		}
 	})
 }
 
@@ -1914,7 +2017,8 @@ func TestClaudeProfileConfigDirAndCapacityAccount(t *testing.T) {
 
 		// End-to-end consecutive poll of both profiles hits the usage server once per profile
 		// with each profile's own token rather than parentDir's token or a shared cache entry.
-		resetAt := now.Add(3 * time.Hour).Format(time.RFC3339)
+		resetA := now.Add(3 * time.Hour)
+		resetB := now.Add(4 * time.Hour)
 		var tokenCalls sync.Mutex
 		seenTokens := make(map[string]int)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1924,9 +2028,11 @@ func TestClaudeProfileConfigDirAndCapacityAccount(t *testing.T) {
 			tokenCalls.Unlock()
 			switch auth {
 			case "Bearer tok-profile-a":
-				_, _ = w.Write([]byte(`{"five_hour":{"utilization":25,"resets_at":"` + resetAt + `"}}`))
+				_, _ = w.Write([]byte(`{"five_hour":{"utilization":25,"resets_at":"` + resetA.Format(time.RFC3339) + `"}}`))
 			case "Bearer tok-profile-b":
-				_, _ = w.Write([]byte(`{"five_hour":{"utilization":80,"resets_at":"` + resetAt + `"}}`))
+				_, _ = w.Write([]byte(`{"five_hour":{"utilization":80,"resets_at":"` + resetB.Format(time.RFC3339) + `"}}`))
+			case "Bearer tok-parent":
+				_, _ = w.Write([]byte(`{"five_hour":{"utilization":55,"resets_at":"` + now.Add(time.Hour).Format(time.RFC3339) + `"}}`))
 			default:
 				http.Error(w, "unexpected token", http.StatusUnauthorized)
 			}
@@ -1938,7 +2044,7 @@ func TestClaudeProfileConfigDirAndCapacityAccount(t *testing.T) {
 
 		makeClaude := func(cfg workflowconfig.AgentBackend, email string) runner.AgentBackend {
 			t.Helper()
-			dir := claudeConfigDirFromCommand(cfg.Command, os.LookupEnv, os.UserHomeDir)
+			dir, known := claudeUsageConfigDir(cfg.Command)
 			acc := dir
 			if acc == "" {
 				acc = workflowconfig.ProviderIdentity(cfg)
@@ -1948,12 +2054,13 @@ func TestClaudeProfileConfigDirAndCapacityAccount(t *testing.T) {
 					payload := fmt.Sprintf(`{"loggedIn":true,"authMethod":"claude.ai","email":%q}`, email)
 					return exec.CommandContext(ctx, "sh", "-c", `printf '%s' "$1"`, "sh", payload)
 				},
-				ConfigDir:       dir,
-				CapacityAccount: acc,
-				UsageURL:        server.URL,
-				HTTPClient:      httpClient,
-				ReadKeychain:    func(context.Context, string) ([]byte, error) { return nil, errors.New("keychain disabled") },
-				Now:             func() time.Time { return now },
+				ConfigDir:               dir,
+				CapacityAccount:         acc,
+				UnknownCredentialSource: !known,
+				UsageURL:                server.URL,
+				HTTPClient:              httpClient,
+				ReadKeychain:            func(context.Context, string) ([]byte, error) { return nil, errors.New("keychain disabled") },
+				Now:                     func() time.Time { return now },
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -1962,6 +2069,19 @@ func TestClaudeProfileConfigDirAndCapacityAccount(t *testing.T) {
 		}
 
 		usage := &runner.ProviderUsage{}
+		for _, profile := range []struct{ command, label string }{
+			{"/usr/local/bin/claude-profile-a", "a@example.com"},
+			{"/usr/local/bin/claude-profile-b", "b@example.com"},
+		} {
+			cfg := workflowconfig.AgentBackend{ID: filepath.Base(profile.command), Kind: workflowconfig.AgentBackendClaudeCode, Command: profile.command}
+			if err := usage.PollProvider(t.Context(), cfg, makeClaude(cfg, profile.label), now); err != nil {
+				t.Fatalf("PollProvider(%s): %v", cfg.ID, err)
+			}
+			snap := usage.Snapshot(cfg.ID)
+			if snap.AccountLabel != profile.label || snap.Availability != "unknown" || len(snap.Windows) != 0 || !snap.ResetAt.IsZero() {
+				t.Fatalf("unresolved wrapper %s snapshot = %+v", cfg.ID, snap)
+			}
+		}
 		if err := usage.PollProvider(t.Context(), backendACfg, makeClaude(backendACfg, "a@example.com"), now); err != nil {
 			t.Fatalf("PollProvider(A): %v", err)
 		}
@@ -1980,10 +2100,10 @@ func TestClaudeProfileConfigDirAndCapacityAccount(t *testing.T) {
 
 		snapA := usage.SnapshotForIdentity(backendACfg.ID, workflowconfig.ProviderIdentity(backendACfg))
 		snapB := usage.SnapshotForIdentity(backendBCfg.ID, workflowconfig.ProviderIdentity(backendBCfg))
-		if snapA.AccountLabel != "a@example.com" || firstPercent(snapA.Windows) != 25 {
+		if snapA.AccountLabel != "a@example.com" || firstPercent(snapA.Windows) != 25 || !snapA.Windows[0].ResetAt.Equal(resetA) {
 			t.Fatalf("snapA = %+v, want a@example.com at 25%%", snapA)
 		}
-		if snapB.AccountLabel != "b@example.com" || firstPercent(snapB.Windows) != 80 {
+		if snapB.AccountLabel != "b@example.com" || firstPercent(snapB.Windows) != 80 || !snapB.Windows[0].ResetAt.Equal(resetB) {
 			t.Fatalf("snapB = %+v, want b@example.com at 80%%", snapB)
 		}
 	})

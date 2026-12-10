@@ -38,25 +38,26 @@ type CommandFactory func(context.Context) *exec.Cmd
 type CommandFactoryWithArgs func(context.Context, []string) *exec.Cmd
 
 type Options struct {
-	IsolationPolicy        func() (isolation.Policy, error)
-	CommandFactory         CommandFactory
-	CommandFactoryWithArgs CommandFactoryWithArgs
-	PermissionMode         string
-	Effort                 string
-	AllowedTools           []string
-	DisallowedTools        []string
-	IncludePartialMessages bool
-	ExtraArgs              []string
-	TurnTimeout            time.Duration
-	StallTimeout           time.Duration
-	MaxScanTokenSize       int
-	StderrTailBytes        int
-	ConfigDir              string
-	CapacityAccount        string
-	UsageURL               string
-	HTTPClient             *http.Client
-	ReadKeychain           func(ctx context.Context, service string) ([]byte, error)
-	Now                    func() time.Time
+	IsolationPolicy         func() (isolation.Policy, error)
+	CommandFactory          CommandFactory
+	CommandFactoryWithArgs  CommandFactoryWithArgs
+	PermissionMode          string
+	Effort                  string
+	AllowedTools            []string
+	DisallowedTools         []string
+	IncludePartialMessages  bool
+	ExtraArgs               []string
+	TurnTimeout             time.Duration
+	StallTimeout            time.Duration
+	MaxScanTokenSize        int
+	StderrTailBytes         int
+	ConfigDir               string
+	CapacityAccount         string
+	UnknownCredentialSource bool
+	UsageURL                string
+	HTTPClient              *http.Client
+	ReadKeychain            func(ctx context.Context, service string) ([]byte, error)
+	Now                     func() time.Time
 }
 
 type AgentBackend struct {

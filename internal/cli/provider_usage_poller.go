@@ -6,11 +6,13 @@ import (
 	"errors"
 	"log/slog"
 	"math/big"
+	"reflect"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/codex"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
+	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/runner"
 )
 
@@ -20,16 +22,23 @@ const (
 	providerAvailabilityMaxAge       = runner.ProviderAvailabilityMaxAge
 )
 
+type providerWorkflowObservation struct {
+	project globalconfig.Project
+	config  workflowconfig.Config
+}
+
 type providerUsagePoller struct {
-	configuration func() globalconfig.Config
-	usage         *runner.ProviderUsage
-	loadWorkflow  func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)
-	buildBackend  func(workflowconfig.AgentBackend) (runner.AgentBackend, error)
-	interval      time.Duration
-	timeout       time.Duration
-	now           func() time.Time
-	jitter        func(time.Duration) time.Duration
-	logger        *slog.Logger
+	publishConfigs func(*providerConfigurationSnapshot)
+	workflows      map[string]providerWorkflowObservation
+	configuration  func() globalconfig.Config
+	usage          *runner.ProviderUsage
+	loadWorkflow   func(context.Context, globalconfig.Project) (workflowconfig.Workflow, error)
+	buildBackend   func(workflowconfig.AgentBackend) (runner.AgentBackend, error)
+	interval       time.Duration
+	timeout        time.Duration
+	now            func() time.Time
+	jitter         func(time.Duration) time.Duration
+	logger         *slog.Logger
 }
 
 func runProviderUsagePoller(ctx context.Context, p providerUsagePoller) {
@@ -74,17 +83,40 @@ func runProviderUsagePoller(ctx context.Context, p providerUsagePoller) {
 	}
 }
 
-func (p providerUsagePoller) pollOnce(ctx context.Context) {
+func (p *providerUsagePoller) pollOnce(ctx context.Context) {
 	cfg := p.configuration()
-	loadCtx, cancel := context.WithTimeout(ctx, p.timeout)
-	defer cancel()
-	backends, _ := runnerProviderConfigs(loadCtx, cfg, p.loadWorkflow)
+	loader := p.loadWorkflow
+	if loader == nil {
+		loader = project.LoadWorkflowContext
+	}
+	workflows := make(map[string]providerWorkflowObservation)
+	backends, routes := collectRunnerProviderConfigs(cfg, func(selected globalconfig.Project) (workflowconfig.Config, bool) {
+		loadCtx, cancel := context.WithTimeout(ctx, p.timeout)
+		defer cancel()
+		workflow, err := loader(loadCtx, selected)
+		if err == nil {
+			workflows[selected.ID] = providerWorkflowObservation{selected, workflow.Config}
+			return workflow.Config, true
+		}
+		if !errors.Is(err, context.Canceled) {
+			p.logger.Warn("provider workflow discovery failed", "project", selected.ID, "error", safeProviderPollError(err))
+		}
+		if cached, ok := p.workflows[selected.ID]; ok && !errors.Is(err, workflowconfig.ErrNoProjectDefinition) && reflect.DeepEqual(cached.project, selected) {
+			workflows[selected.ID] = cached
+			return cached.config, true
+		}
+		return workflowconfig.Config{}, false
+	})
+	if ctx.Err() != nil {
+		return
+	}
+	p.workflows = workflows
+	if p.publishConfigs != nil {
+		p.publishConfigs(&providerConfigurationSnapshot{backends, routes})
+	}
 	for _, backendCfg := range backends {
 		if ctx.Err() != nil {
 			return
-		}
-		if backendCfg.Disabled {
-			continue
 		}
 		p.pollBackend(ctx, backendCfg)
 	}
