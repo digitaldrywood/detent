@@ -477,15 +477,14 @@ func retireDetachedClone(
 		return fmt.Errorf("create retire staging directory for %s: %w", name, err)
 	}
 	if err := WriteCheckoutStagingIdentity(retirePath, fullPath, lockedIdentity.ProjectID, lockedIdentity.Repository); err != nil {
-		_ = removeCheckoutTree(root, retireName)
-		return fmt.Errorf("record retire staging identity for %s: %w", name, err)
+		return errors.Join(fmt.Errorf("record retire staging identity for %s: %w", name, err), removeCheckoutTree(root, retireName))
 	}
 	if err := root.Rename(name, retireCheckoutRel); err != nil {
-		_ = removeCheckoutTree(root, retireName)
+		cleanupErr := removeCheckoutTree(root, retireName)
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil
+			return cleanupErr
 		}
-		return fmt.Errorf("stage retired checkout %s: %w", name, err)
+		return errors.Join(fmt.Errorf("stage retired checkout %s: %w", name, err), cleanupErr)
 	}
 	if hook, ok := ctx.Value(retireAfterRenameHookKey{}).(func(string) error); ok && hook != nil {
 		if err := hook(retirePath); err != nil {
