@@ -800,9 +800,9 @@ type MachineHeartbeatReport struct {
 	Architecture         string                              `json:"architecture"`
 	// The workspace claim gate matches these against a workspace's
 	// requires set and checks the heartbeat that carried them is fresh.
-	WorkspaceCapabilities *workspacesession.Capabilities `json:"workspace_capabilities,omitempty"`
-	WorkspaceIsolation    string                         `json:"workspace_isolation,omitempty"`
-	Skills                *[]skills.ProviderSkill        `json:"skills,omitempty"`
+	WorkspaceCapabilities *workspacesession.Capabilities  `json:"workspace_capabilities,omitempty"`
+	WorkspaceIsolation    string                          `json:"workspace_isolation,omitempty"`
+	Skills                *[]skills.ProviderSkill         `json:"skills,omitempty"`
 	CheckoutRepository    *string                         `json:"checkout_repository,omitempty"`
 	ChangeCursor          *string                         `json:"change_cursor,omitempty"`
 	SigningKey            *runnerauth.SigningKeyOwnership `json:"signing_key,omitempty"`

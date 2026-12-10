@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,7 +35,8 @@ func defaultRunnerSigningDeps() runnerSigningDeps {
 			return signing.NewGitHubAuthority(signing.GitHubAuthorityOptions{
 				Host: host,
 				Token: func(ctx context.Context) (string, error) {
-					cmd := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", host)
+					cmd := exec.CommandContext(ctx, "gh")
+					cmd.Args = []string{"gh", "auth", "token", "--hostname", host}
 					out, err := cmd.Output()
 					if err != nil {
 						return "", fmt.Errorf("gh auth token: %w", err)
@@ -44,7 +46,8 @@ func defaultRunnerSigningDeps() runnerSigningDeps {
 			})
 		},
 		refreshAuth: func(ctx context.Context, host string, stdin io.Reader, stdout, stderr io.Writer) error {
-			cmd := exec.CommandContext(ctx, "gh", "auth", "refresh", "--hostname", host, "--scopes", "read:ssh_signing_key,write:ssh_signing_key")
+			cmd := exec.CommandContext(ctx, "gh")
+			cmd.Args = []string{"gh", "auth", "refresh", "--hostname", host, "--scopes", "read:ssh_signing_key,write:ssh_signing_key"}
 			cmd.Stdin = stdin
 			cmd.Stdout = stdout
 			cmd.Stderr = stderr
@@ -75,7 +78,10 @@ func newHubRunnerSetupSigningCommand(version string, resolveIdentity func() (str
 				host = signing.DefaultGitHubHost
 			}
 			authority := deps.authorityFor(host)
-			identityPath, _ := resolveIdentity()
+			identityPath, identityErr := resolveIdentity()
+			if identityErr != nil {
+				identityPath = ""
+			}
 
 			runSetup := func() (signing.SetupManagedResult, error) {
 				return signing.SetupManagedSigning(cmd.Context(), signing.SetupManagedOptions{
@@ -121,7 +127,9 @@ func newHubRunnerSetupSigningCommand(version string, resolveIdentity func() (str
 						State:         "active",
 					}
 				}
-				_ = deps.reportToHub(cmd.Context(), identityPath, configPath, version, owned, res.Report)
+				if reportErr := deps.reportToHub(cmd.Context(), identityPath, configPath, version, owned, res.Report); reportErr != nil {
+					slog.Warn("report signing status to hub", slog.Any("error", reportErr))
+				}
 			}
 
 			output, err := OutputForCommand(cmd)

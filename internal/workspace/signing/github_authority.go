@@ -138,22 +138,28 @@ func (a *GitHubAuthority) resolveToken(ctx context.Context) (string, error) {
 	return tok, nil
 }
 
-func (a *GitHubAuthority) do(ctx context.Context, method, path string, payload any) (*http.Response, []byte, error) {
+type githubResponse struct {
+	statusCode int
+	header     http.Header
+	body       []byte
+}
+
+func (a *GitHubAuthority) do(ctx context.Context, method, path string, payload any) (githubResponse, error) {
 	tok, err := a.resolveToken(ctx)
 	if err != nil {
-		return nil, nil, err
+		return githubResponse{}, err
 	}
 	var body io.Reader
 	if payload != nil {
 		encoded, err := json.Marshal(payload)
 		if err != nil {
-			return nil, nil, fmt.Errorf("encode GitHub request: %w", err)
+			return githubResponse{}, fmt.Errorf("encode GitHub request: %w", err)
 		}
 		body = bytes.NewReader(encoded)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, a.baseURL+path, body)
 	if err != nil {
-		return nil, nil, fmt.Errorf("build GitHub request: %w", err)
+		return githubResponse{}, fmt.Errorf("build GitHub request: %w", err)
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("Authorization", "Bearer "+tok)
@@ -164,14 +170,19 @@ func (a *GitHubAuthority) do(ctx context.Context, method, path string, payload a
 	resp, err := a.client.Do(req)
 	req.Header.Del("Authorization")
 	if err != nil {
-		return nil, nil, fmt.Errorf("execute GitHub request: %w", err)
+		return githubResponse{}, fmt.Errorf("execute GitHub request: %w", err)
 	}
+	defer resp.Body.Close()
 	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	_ = resp.Body.Close()
-	if readErr != nil {
-		return resp, nil, fmt.Errorf("read GitHub response: %w", readErr)
+	result := githubResponse{
+		statusCode: resp.StatusCode,
+		header:     resp.Header.Clone(),
+		body:       data,
 	}
-	return resp, data, nil
+	if readErr != nil {
+		return result, fmt.Errorf("read GitHub response: %w", readErr)
+	}
+	return result, nil
 }
 
 func oauthScopes(header string) []string {
@@ -196,8 +207,8 @@ func hasScope(scopes []string, candidates ...string) bool {
 	return false
 }
 
-func (a *GitHubAuthority) checkOAuthScopes(resp *http.Response, requireWrite bool) error {
-	raw := strings.TrimSpace(resp.Header.Get("X-OAuth-Scopes"))
+func (a *GitHubAuthority) checkOAuthScopes(header http.Header, requireWrite bool) error {
+	raw := strings.TrimSpace(header.Get("X-OAuth-Scopes"))
 	if raw == "" {
 		return nil
 	}
@@ -215,23 +226,23 @@ func (a *GitHubAuthority) checkOAuthScopes(resp *http.Response, requireWrite boo
 }
 
 func (a *GitHubAuthority) AuthenticatedUser(ctx context.Context) (GitHubUser, error) {
-	resp, data, err := a.do(ctx, http.MethodGet, "/user", nil)
+	resp, err := a.do(ctx, http.MethodGet, "/user", nil)
 	if err != nil {
 		if errors.Is(err, ErrInsufficientSigningPermissions) || errors.Is(err, ErrSigningKeyAuthorityUnavailable) {
 			return GitHubUser{}, err
 		}
 		return GitHubUser{}, fmt.Errorf("query GitHub user: %w", errors.Join(ErrSigningKeyAuthorityUnavailable, err))
 	}
-	switch resp.StatusCode {
+	switch resp.statusCode {
 	case http.StatusOK:
 	case http.StatusUnauthorized:
 		return GitHubUser{}, fmt.Errorf("GitHub user authentication rejected: %w", ErrSigningKeyAuthorityUnavailable)
 	case http.StatusForbidden:
 		return GitHubUser{}, &InsufficientPermissionsError{Host: a.host, Command: a.setupCommand()}
 	default:
-		return GitHubUser{}, fmt.Errorf("GitHub user request returned status %d: %w", resp.StatusCode, ErrSigningKeyAuthorityUnavailable)
+		return GitHubUser{}, fmt.Errorf("GitHub user request returned status %d: %w", resp.statusCode, ErrSigningKeyAuthorityUnavailable)
 	}
-	if err := a.checkOAuthScopes(resp, true); err != nil {
+	if err := a.checkOAuthScopes(resp.header, true); err != nil {
 		return GitHubUser{}, err
 	}
 	var payload struct {
@@ -240,7 +251,7 @@ func (a *GitHubAuthority) AuthenticatedUser(ctx context.Context) (GitHubUser, er
 		Name  string `json:"name"`
 		Email string `json:"email"`
 	}
-	if err := json.Unmarshal(data, &payload); err != nil {
+	if err := json.Unmarshal(resp.body, &payload); err != nil {
 		return GitHubUser{}, fmt.Errorf("decode GitHub user: %w", ErrSigningKeyAuthorityUnavailable)
 	}
 	login := strings.TrimSpace(payload.Login)
@@ -259,14 +270,14 @@ func (a *GitHubAuthority) AuthenticatedUser(ctx context.Context) (GitHubUser, er
 }
 
 func (a *GitHubAuthority) resolvePrimaryEmail(ctx context.Context, id int64, login string) string {
-	resp, data, err := a.do(ctx, http.MethodGet, "/user/emails", nil)
-	if err == nil && resp.StatusCode == http.StatusOK {
+	resp, err := a.do(ctx, http.MethodGet, "/user/emails", nil)
+	if err == nil && resp.statusCode == http.StatusOK {
 		var emails []struct {
 			Email    string `json:"email"`
 			Primary  bool   `json:"primary"`
 			Verified bool   `json:"verified"`
 		}
-		if json.Unmarshal(data, &emails) == nil {
+		if json.Unmarshal(resp.body, &emails) == nil {
 			for _, candidate := range emails {
 				if candidate.Primary && candidate.Verified && strings.TrimSpace(candidate.Email) != "" {
 					return strings.TrimSpace(candidate.Email)
@@ -286,27 +297,27 @@ func (a *GitHubAuthority) resolvePrimaryEmail(ctx context.Context, id int64, log
 }
 
 func (a *GitHubAuthority) ListSigningKeys(ctx context.Context) ([]GitHubSigningKey, error) {
-	resp, data, err := a.do(ctx, http.MethodGet, "/user/ssh_signing_keys?per_page=100", nil)
+	resp, err := a.do(ctx, http.MethodGet, "/user/ssh_signing_keys?per_page=100", nil)
 	if err != nil {
 		if errors.Is(err, ErrInsufficientSigningPermissions) || errors.Is(err, ErrSigningKeyAuthorityUnavailable) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("list GitHub signing keys: %w", errors.Join(ErrSigningKeyAuthorityUnavailable, err))
 	}
-	switch resp.StatusCode {
+	switch resp.statusCode {
 	case http.StatusOK:
 	case http.StatusUnauthorized:
 		return nil, fmt.Errorf("GitHub signing key list unauthorized: %w", ErrSigningKeyAuthorityUnavailable)
 	case http.StatusForbidden, http.StatusNotFound:
 		return nil, &InsufficientPermissionsError{Host: a.host, Command: a.setupCommand()}
 	default:
-		return nil, fmt.Errorf("GitHub signing key list returned status %d: %w", resp.StatusCode, ErrSigningKeyAuthorityUnavailable)
+		return nil, fmt.Errorf("GitHub signing key list returned status %d: %w", resp.statusCode, ErrSigningKeyAuthorityUnavailable)
 	}
-	if err := a.checkOAuthScopes(resp, false); err != nil {
+	if err := a.checkOAuthScopes(resp.header, false); err != nil {
 		return nil, err
 	}
 	var keys []GitHubSigningKey
-	if err := json.Unmarshal(data, &keys); err != nil {
+	if err := json.Unmarshal(resp.body, &keys); err != nil {
 		return nil, fmt.Errorf("decode GitHub signing keys: %w", ErrSigningKeyAuthorityUnavailable)
 	}
 	return keys, nil
@@ -320,17 +331,17 @@ func (a *GitHubAuthority) CreateSigningKey(ctx context.Context, title, publicKey
 		Title: strings.TrimSpace(title),
 		Key:   normalizePublicKey(publicKey),
 	}
-	resp, data, err := a.do(ctx, http.MethodPost, "/user/ssh_signing_keys", payload)
+	resp, err := a.do(ctx, http.MethodPost, "/user/ssh_signing_keys", payload)
 	if err != nil {
 		if errors.Is(err, ErrInsufficientSigningPermissions) || errors.Is(err, ErrSigningKeyAuthorityUnavailable) {
 			return GitHubSigningKey{}, err
 		}
 		return GitHubSigningKey{}, fmt.Errorf("create GitHub signing key: %w", errors.Join(ErrSigningKeyWriteUncertain, err))
 	}
-	switch resp.StatusCode {
+	switch resp.statusCode {
 	case http.StatusCreated:
 		var created GitHubSigningKey
-		if err := json.Unmarshal(data, &created); err != nil || created.ID <= 0 {
+		if err := json.Unmarshal(resp.body, &created); err != nil || created.ID <= 0 {
 			return GitHubSigningKey{}, fmt.Errorf("decode created GitHub signing key: %w", ErrSigningKeyWriteUncertain)
 		}
 		return created, nil
@@ -341,9 +352,9 @@ func (a *GitHubAuthority) CreateSigningKey(ctx context.Context, title, publicKey
 	case http.StatusUnprocessableEntity:
 		return GitHubSigningKey{}, ErrSigningKeyAlreadyRegistered
 	case http.StatusBadRequest:
-		return GitHubSigningKey{}, fmt.Errorf("GitHub signing key create rejected with status %d", resp.StatusCode)
+		return GitHubSigningKey{}, fmt.Errorf("GitHub signing key create rejected with status %d", resp.statusCode)
 	default:
-		return GitHubSigningKey{}, fmt.Errorf("GitHub signing key create returned status %d: %w", resp.StatusCode, ErrSigningKeyWriteUncertain)
+		return GitHubSigningKey{}, fmt.Errorf("GitHub signing key create returned status %d: %w", resp.statusCode, ErrSigningKeyWriteUncertain)
 	}
 }
 
@@ -351,14 +362,14 @@ func (a *GitHubAuthority) DeleteSigningKey(ctx context.Context, keyID int64) err
 	if keyID <= 0 {
 		return errors.New("GitHub signing key ID must be positive")
 	}
-	resp, _, err := a.do(ctx, http.MethodDelete, "/user/ssh_signing_keys/"+strconv.FormatInt(keyID, 10), nil)
+	resp, err := a.do(ctx, http.MethodDelete, "/user/ssh_signing_keys/"+strconv.FormatInt(keyID, 10), nil)
 	if err != nil {
 		if errors.Is(err, ErrInsufficientSigningPermissions) || errors.Is(err, ErrSigningKeyAuthorityUnavailable) {
 			return err
 		}
 		return fmt.Errorf("delete GitHub signing key %d: %w", keyID, errors.Join(ErrSigningKeyWriteUncertain, err))
 	}
-	switch resp.StatusCode {
+	switch resp.statusCode {
 	case http.StatusNoContent, http.StatusOK:
 		return nil
 	case http.StatusNotFound:
@@ -368,7 +379,7 @@ func (a *GitHubAuthority) DeleteSigningKey(ctx context.Context, keyID int64) err
 	case http.StatusForbidden:
 		return &InsufficientPermissionsError{Host: a.host, Command: a.setupCommand()}
 	default:
-		return fmt.Errorf("GitHub signing key delete returned status %d: %w", resp.StatusCode, ErrSigningKeyWriteUncertain)
+		return fmt.Errorf("GitHub signing key delete returned status %d: %w", resp.statusCode, ErrSigningKeyWriteUncertain)
 	}
 }
 

@@ -75,22 +75,22 @@ type SpriteRuntime interface {
 }
 
 type SpriteDeps struct {
-	Repository        tenantstore.Repository
-	AccessRepository  tenantstore.Repository
-	Clock             func() time.Time
-	Logger            *slog.Logger
-	Version           string
-	HostedEnabled     bool
-	HostedPublicURL   string
-	SecretKeys        *hubsecrets.Keyring
+	Repository          tenantstore.Repository
+	AccessRepository    tenantstore.Repository
+	Clock               func() time.Time
+	Logger              *slog.Logger
+	Version             string
+	HostedEnabled       bool
+	HostedPublicURL     string
+	SecretKeys          *hubsecrets.Keyring
 	SpritesHTTPClient   *http.Client
 	SigningKeyAuthority func(ctx context.Context, host, account string) signing.SigningKeyAuthority
 	API                 SpriteAPI
-	Auth              SpriteAuthorizer
-	Secrets           SpriteSecrets
-	Budget            SpriteBudget
-	Placement         SpritePlacement
-	Runtime           SpriteRuntime
+	Auth                SpriteAuthorizer
+	Secrets             SpriteSecrets
+	Budget              SpriteBudget
+	Placement           SpritePlacement
+	Runtime             SpriteRuntime
 }
 
 type SpriteService struct {

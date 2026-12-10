@@ -223,11 +223,11 @@ func TestProjectSpriteRetirementTruthfulCleanupFailures(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name              string
-		authority         func() signing.SigningKeyAuthority
-		wantMemberState   string
-		wantSigningState  string
-		wantErr           bool
+		name             string
+		authority        func() signing.SigningKeyAuthority
+		wantMemberState  string
+		wantSigningState string
+		wantErr          bool
 	}{
 		{
 			name: "uncertain delete preserves cleanup_uncertain and keeps member deleting",

@@ -16,19 +16,19 @@ import (
 )
 
 type fakeGitHubAccount struct {
-	user          GitHubUser
-	scopes        string
-	token         string
-	nextKeyID     int64
-	keys          []GitHubSigningKey
-	listStatus    int
-	createStatus  int
-	deleteStatus  int
-	createCommit  bool
-	deleteCommit  bool
-	deleteCalls   []int64
-	createCalls   int
-	listCalls     int
+	user         GitHubUser
+	scopes       string
+	token        string
+	nextKeyID    int64
+	keys         []GitHubSigningKey
+	listStatus   int
+	createStatus int
+	deleteStatus int
+	createCommit bool
+	deleteCommit bool
+	deleteCalls  []int64
+	createCalls  int
+	listCalls    int
 }
 
 type fakeGitHubSigningServer struct {

@@ -242,9 +242,9 @@ type NativeMachineHeartbeatRequest struct {
 	Architecture          string                              `json:"architecture,omitempty"`
 	WorkspaceCapabilities *workspacesession.Capabilities      `json:"workspace_capabilities,omitempty"`
 	WorkspaceIsolation    string                              `json:"workspace_isolation,omitempty"`
-	Skills                *[]skills.ProviderSkill         `json:"skills,omitempty"`
-	CheckoutRepository    *string                         `json:"checkout_repository,omitempty"`
-	SigningKey            *runnerauth.SigningKeyOwnership `json:"signing_key,omitempty"`
+	Skills                *[]skills.ProviderSkill             `json:"skills,omitempty"`
+	CheckoutRepository    *string                             `json:"checkout_repository,omitempty"`
+	SigningKey            *runnerauth.SigningKeyOwnership     `json:"signing_key,omitempty"`
 }
 
 func (d IdentityDeps) HeartbeatNativeMachine(c echo.Context) error {

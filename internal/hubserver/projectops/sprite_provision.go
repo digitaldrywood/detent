@@ -895,7 +895,7 @@ func (s *SpriteService) execPoolSprite(ctx context.Context, scope hubscope.Nativ
 	}
 }
 
-var ErrSpriteMemberDraining = errors.New("Sprite member holds active work or pending durable publication; draining before signing key cleanup")
+var ErrSpriteMemberDraining = errors.New("sprite member holds active work or pending durable publication; draining before signing key cleanup")
 
 func (s *SpriteService) DeletePoolSprite(_ context.Context, _ hubscope.NativeScope, _ SpritePoolMember) error {
 	return sprites.ErrDeleteForbidden

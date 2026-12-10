@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -188,19 +189,25 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 		return SetupManagedResult{}, rollbackCreatedKey(err)
 	}
 	if err := configureGitSigning(ctx, gitConfig, user, pubPath); err != nil {
-		_ = restoreGitSigningConfig(context.WithoutCancel(ctx), gitConfig, prevConfig)
+		if restoreErr := restoreGitSigningConfig(context.WithoutCancel(ctx), gitConfig, prevConfig); restoreErr != nil {
+			slog.Warn("restore git signing config", slog.Any("error", restoreErr))
+		}
 		return SetupManagedResult{}, rollbackCreatedKey(err)
 	}
 
 	report, err := verifyManagedSSHCommitSigning(ctx, homeDir, gitConfig, user, string(rawPub))
 	if err != nil {
-		_ = restoreGitSigningConfig(context.WithoutCancel(ctx), gitConfig, prevConfig)
+		if restoreErr := restoreGitSigningConfig(context.WithoutCancel(ctx), gitConfig, prevConfig); restoreErr != nil {
+			slog.Warn("restore git signing config", slog.Any("error", restoreErr))
+		}
 		return SetupManagedResult{}, rollbackCreatedKey(err)
 	}
 
 	if opts.RecordOwnership != nil {
 		if err := opts.RecordOwnership(ctx, ownership); err != nil {
-			_ = restoreGitSigningConfig(context.WithoutCancel(ctx), gitConfig, prevConfig)
+			if restoreErr := restoreGitSigningConfig(context.WithoutCancel(ctx), gitConfig, prevConfig); restoreErr != nil {
+				slog.Warn("restore git signing config", slog.Any("error", restoreErr))
+			}
 			return SetupManagedResult{}, rollbackCreatedKey(fmt.Errorf("record signing key ownership: %w", err))
 		}
 	}
@@ -326,7 +333,8 @@ func ensureManagedKeyPair(ctx context.Context, keyPath, pubPath, memberName, ema
 		return nil
 	}
 	if privErr == nil && errors.Is(pubErr, os.ErrNotExist) {
-		cmd := exec.CommandContext(ctx, "ssh-keygen", "-y", "-f", keyPath)
+		cmd := exec.CommandContext(ctx, "ssh-keygen")
+		cmd.Args = []string{"ssh-keygen", "-y", "-f", keyPath}
 		out, err := cmd.Output()
 		if err != nil {
 			return fmt.Errorf("derive managed signing public key: %w", err)
@@ -339,12 +347,15 @@ func ensureManagedKeyPair(ctx context.Context, keyPath, pubPath, memberName, ema
 	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
 		return fmt.Errorf("create ssh directory: %w", err)
 	}
-	_ = os.Chmod(filepath.Dir(keyPath), 0o700)
+	if err := os.Chmod(filepath.Dir(keyPath), 0o700); err != nil { // #nosec G302 -- ssh directory needs owner execute bit and stays owner-only.
+		return fmt.Errorf("restrict ssh directory permissions: %w", err)
+	}
 	comment := strings.TrimSpace(email)
 	if comment == "" {
 		comment = "detent-" + strings.TrimSpace(memberName)
 	}
-	cmd := exec.CommandContext(ctx, "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", keyPath)
+	cmd := exec.CommandContext(ctx, "ssh-keygen")
+	cmd.Args = []string{"ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", keyPath}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("generate managed ed25519 signing key: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -355,7 +366,8 @@ func ensureManagedKeyPair(ctx context.Context, keyPath, pubPath, memberName, ema
 }
 
 func publicKeyFingerprint(ctx context.Context, pubPath string) (string, error) {
-	cmd := exec.CommandContext(ctx, "ssh-keygen", "-lf", pubPath)
+	cmd := exec.CommandContext(ctx, "ssh-keygen")
+	cmd.Args = []string{"ssh-keygen", "-lf", pubPath}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("compute signing public key fingerprint: %w", err)
@@ -415,8 +427,8 @@ func restoreGitSigningConfig(ctx context.Context, gitConfig string, snap gitSign
 			if _, err := runGitConfig(ctx, gitConfig, key, prev); err != nil {
 				errs = append(errs, err)
 			}
-		} else {
-			_, _ = runGitConfig(ctx, gitConfig, "--unset-all", key)
+		} else if err := unsetGitConfig(ctx, gitConfig, key); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
@@ -426,14 +438,12 @@ func configureGitSigning(ctx context.Context, gitConfig string, user GitHubUser,
 	if err := os.MkdirAll(filepath.Dir(gitConfig), 0o755); err != nil {
 		return fmt.Errorf("prepare git config directory: %w", err)
 	}
-	existingName, _ := runGitConfig(ctx, gitConfig, "--get", "user.name")
-	if strings.TrimSpace(existingName) == "" {
+	if existingName, err := runGitConfig(ctx, gitConfig, "--get", "user.name"); err != nil || strings.TrimSpace(existingName) == "" {
 		if _, err := runGitConfig(ctx, gitConfig, "user.name", user.Name); err != nil {
 			return fmt.Errorf("configure git user.name: %w", err)
 		}
 	}
-	existingEmail, _ := runGitConfig(ctx, gitConfig, "--get", "user.email")
-	if strings.TrimSpace(existingEmail) == "" {
+	if existingEmail, err := runGitConfig(ctx, gitConfig, "--get", "user.email"); err != nil || strings.TrimSpace(existingEmail) == "" {
 		if _, err := runGitConfig(ctx, gitConfig, "user.email", user.Email); err != nil {
 			return fmt.Errorf("configure git user.email: %w", err)
 		}
@@ -479,7 +489,8 @@ func verifyManagedSSHCommitSigning(ctx context.Context, homeDir, gitConfig strin
 	if err := os.WriteFile(allowedSigners, []byte(line), 0o600); err != nil {
 		return Report{}, fmt.Errorf("write allowed_signers: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", scratch, "-c", "gpg.format=ssh", "-c", "gpg.ssh.allowedSignersFile="+allowedSigners, "verify-commit", "HEAD")
+	cmd := exec.CommandContext(ctx, "git")
+	cmd.Args = []string{"git", "-C", scratch, "-c", "gpg.format=ssh", "-c", "gpg.ssh.allowedSignersFile=" + allowedSigners, "verify-commit", "HEAD"}
 	cmd.Env = append(gitexec.IsolatedEnvironment(), env...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return Report{}, fmt.Errorf("verify signed commit: %w (%s)", err, strings.TrimSpace(string(out)))
@@ -488,7 +499,8 @@ func verifyManagedSSHCommitSigning(ctx context.Context, homeDir, gitConfig strin
 }
 
 func probeWithConfig(ctx context.Context, source, homeDir, gitConfig string, fallback Identity) (Policy, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", source, "config", "--null", "--list")
+	cmd := exec.CommandContext(ctx, "git")
+	cmd.Args = []string{"git", "-C", source, "config", "--null", "--list"}
 	cmd.Env = append(gitexec.IsolatedEnvironment(),
 		"HOME="+homeDir,
 		"GIT_CONFIG_GLOBAL="+gitConfig,
@@ -566,14 +578,23 @@ func probeReportWithConfig(ctx context.Context, homeDir, gitConfig string, fallb
 }
 
 func runGitConfig(ctx context.Context, gitConfig string, args ...string) (string, error) {
-	cmdArgs := append([]string{"config", "--file", gitConfig}, args...)
-	cmd := exec.CommandContext(ctx, "git", cmdArgs...)
+	cmd := exec.CommandContext(ctx, "git")
+	cmd.Args = append([]string{"git", "config", "--file", gitConfig}, args...)
 	cmd.Env = append(gitexec.IsolatedEnvironment(), "GIT_CONFIG_NOSYSTEM=1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("git config %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return string(out), nil
+}
+
+func unsetGitConfig(ctx context.Context, gitConfig, key string) error {
+	_, err := runGitConfig(ctx, gitConfig, "--unset-all", key)
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 5 {
+		return nil
+	}
+	return err
 }
 
 func cleanupLocalManagedKey(ctx context.Context, homeDir, keyPath, gitConfig string) (bool, error) {
@@ -598,9 +619,11 @@ func cleanupLocalManagedKey(ctx context.Context, homeDir, keyPath, gitConfig str
 		if err == nil {
 			expanded := expandHomePath(strings.TrimSpace(signingKey), homeDir)
 			if sameManagedPath(expanded, keyPath) || sameManagedPath(expanded, pubPath) {
-				_, _ = runGitConfig(ctx, cfgPath, "--unset-all", "user.signingkey")
-				_, _ = runGitConfig(ctx, cfgPath, "--unset-all", "commit.gpgsign")
-				_, _ = runGitConfig(ctx, cfgPath, "--unset-all", "gpg.format")
+				for _, key := range []string{"user.signingkey", "commit.gpgsign", "gpg.format"} {
+					if unsetErr := unsetGitConfig(ctx, cfgPath, key); unsetErr != nil {
+						return removed, fmt.Errorf("unset managed git %s: %w", key, unsetErr)
+					}
+				}
 			}
 		}
 	}
