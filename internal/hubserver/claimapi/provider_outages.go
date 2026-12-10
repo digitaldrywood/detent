@@ -559,9 +559,12 @@ func RetireTenantProviderOutageProbe(
 	if strings.TrimSpace(leaseID) == "" || fencingToken <= 0 {
 		return nil
 	}
-	outages, err := w.ListProviderOutages(ctx)
+	outages, err := w.ListProviderOutagesByLease(ctx, leaseID, fencingToken)
 	if err != nil {
 		return err
+	}
+	if len(outages) == 0 {
+		return nil
 	}
 	var (
 		keepScope   providercapacity.OutageScope

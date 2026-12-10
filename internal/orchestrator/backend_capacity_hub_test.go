@@ -1456,3 +1456,337 @@ func TestOrchestratorSpecificReportPreservesWideOutageForSiblingProvider(t *test
 			okA, matchedA.Scope, okB, matchedB.Scope, wideScope)
 	}
 }
+
+func TestDispatchIssueAdoptsAndRecoversProviderOnlyOutageProbe(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		preClaimed   bool
+		leaseID      string
+		fencingToken int64
+	}{
+		{
+			name:         "hub_granted_lease_probe_for_provider_only_outage",
+			preClaimed:   true,
+			leaseID:      "lease-provider-only-1",
+			fencingToken: 11,
+		},
+		{
+			name:         "worker_claims_due_provider_only_outage_probe",
+			preClaimed:   false,
+			leaseID:      "lease-provider-only-2",
+			fencingToken: 12,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			current := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+			clock := func() time.Time { return current }
+			workerScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+			providerOnlyScope := providercapacity.OutageScope{Provider: "openai"}
+			providerOnlyBackendScope := backendcapacity.Scope{Provider: "openai"}
+			providerOnlyKey := providerOnlyScope.BackendID + "\x00" + providerOnlyScope.BackendKind + "\x00" + providerOnlyScope.Provider
+
+			issue := connector.Issue{ID: "issue-provider-only", Identifier: "ISSUE-PO", State: "Todo"}
+			outage := providercapacity.Outage{
+				Scope:          providerOnlyScope,
+				Kind:           "http_503",
+				Reason:         "openai upstream 503",
+				DetectedAt:     current.Add(-5 * time.Minute),
+				LastObservedAt: current.Add(-5 * time.Minute),
+				ResumeAt:       current,
+				NextProbeAt:    current,
+				UpdatedAt:      current.Add(-5 * time.Minute),
+			}
+			if tc.preClaimed {
+				outage.NextProbeAt = time.Time{}
+				outage.ProbeIssueID = issue.ID
+				outage.ProbeRunnerID = "runner-1"
+				outage.ProbeLeaseID = tc.leaseID
+				outage.ProbeFencingToken = tc.fencingToken
+				outage.ProbeClaimedAt = current
+				outage.ProbeExpiresAt = current.Add(providercapacity.DefaultOutageProbeTTL)
+				outage.ProbeAttempts = 1
+				outage.LastProbeAt = current
+				outage.LastProbeResult = "in_progress"
+				outage.UpdatedAt = current
+			}
+
+			var recoveredMutation *tracker.ProviderOutageMutation
+			hub := &memoryHubProviderOutageScheduling{
+				now: clock,
+				outages: map[string]providercapacity.Outage{
+					providerOnlyKey: outage,
+				},
+				claimsByID: map[string]Claimed{
+					issue.ID: {
+						Issue:        issue,
+						ClaimedAt:    current,
+						LeaseID:      tc.leaseID,
+						FencingToken: tc.fencingToken,
+					},
+				},
+				onRecover: func(_ string, mutation tracker.ProviderOutageMutation) error {
+					copied := mutation
+					recoveredMutation = &copied
+					return nil
+				},
+			}
+
+			cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}, MaxConcurrentAgents: 2})
+			workerRunner := &probeLaunchCountingRunner{started: make(chan runpkg.RunRequest, 1), release: make(chan struct{})}
+			defer close(workerRunner.release)
+
+			orch, err := New(cfg, Dependencies{
+				Connector:  &hubSchedulingConnector{},
+				Scheduling: hub,
+				Runner:     workerRunner,
+				Now:        clock,
+			})
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+			orch.capacityController = backendCapacityTestController{scope: workerScope}
+			state := newState(cfg)
+			orch.refreshBackendCapacity(t.Context(), &state, current)
+
+			outcome := orch.dispatchIssueWithGlobalGrant(t.Context(), &state, issue, 1, current, "", false, false, nil, nil)
+			if outcome.reason != "" {
+				t.Fatalf("dispatchIssueWithGlobalGrant() reason = %q, want dispatched", outcome.reason)
+			}
+			<-workerRunner.started
+
+			running, ok := state.Running[issue.ID]
+			if !ok {
+				t.Fatalf("state.Running missing %s", issue.ID)
+			}
+			if !running.CapacityProbe {
+				t.Fatalf("running.CapacityProbe = false, want true")
+			}
+			if running.CapacityProbeScope != providerOnlyBackendScope {
+				t.Fatalf("running.CapacityProbeScope = %+v, want %+v", running.CapacityProbeScope, providerOnlyBackendScope)
+			}
+			if running.CapacityProbeLeaseID != tc.leaseID || running.CapacityProbeFencingToken != tc.fencingToken || running.CapacityProbeAttempt != 1 {
+				t.Fatalf("running probe lease/fence/attempt = (%q, %d, %d), want (%q, %d, 1)",
+					running.CapacityProbeLeaseID, running.CapacityProbeFencingToken, running.CapacityProbeAttempt,
+					tc.leaseID, tc.fencingToken)
+			}
+
+			current = current.Add(15 * time.Second)
+			orch.recoverBackendCapacity(t.Context(), &state, running, current)
+			if recoveredMutation == nil {
+				t.Fatal("recoverBackendCapacity did not send Hub recover mutation")
+			}
+			if recoveredMutation.Scope != providerOnlyScope || !recoveredMutation.CapacityProbe ||
+				string(recoveredMutation.LeaseID) != tc.leaseID || recoveredMutation.FencingToken != tc.fencingToken || recoveredMutation.ProbeAttempt != 1 {
+				t.Fatalf("recover mutation = %+v, want provider-only scope %+v with lease=%q fence=%d attempt=1",
+					*recoveredMutation, providerOnlyScope, tc.leaseID, tc.fencingToken)
+			}
+
+			replacement := &Orchestrator{cfg: cfg, scheduling: hub, capacityController: backendCapacityTestController{scope: workerScope}, now: clock}
+			replacementState := newState(cfg)
+			replacement.refreshBackendCapacity(t.Context(), &replacementState, current)
+			if len(replacementState.BackendOutages) != 0 {
+				t.Fatalf("replacement still sees outage after successful canary: %+v", replacementState.BackendOutages)
+			}
+		})
+	}
+}
+
+func TestReplacementValidatorHonorsHubServerTimeAcrossClockSkew(t *testing.T) {
+	t.Parallel()
+
+	dueAt := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	expiresAt := dueAt.Add(10 * time.Minute)
+	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	hubScope := providerScopeFromBackend(scope)
+	hubKey := hubScope.BackendID + "\x00" + hubScope.BackendKind + "\x00" + hubScope.Provider
+	issue := connector.Issue{ID: "issue-clock-skew", Identifier: "ISSUE-SKEW", State: "In Progress"}
+	cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}})
+
+	t.Run("due_boundary_with_independent_clocks", func(t *testing.T) {
+		t.Parallel()
+
+		hubNow := dueAt.Add(-time.Second)
+		runnerNow := dueAt.Add(time.Minute)
+		hub := &memoryHubProviderOutageScheduling{
+			now: func() time.Time { return hubNow },
+			outages: map[string]providercapacity.Outage{
+				hubKey: {
+					Scope:          hubScope,
+					Kind:           "http_503",
+					Reason:         "upstream 503",
+					DetectedAt:     dueAt.Add(-5 * time.Minute),
+					LastObservedAt: dueAt.Add(-5 * time.Minute),
+					ResumeAt:       dueAt,
+					NextProbeAt:    dueAt,
+					UpdatedAt:      dueAt.Add(-5 * time.Minute),
+				},
+			},
+		}
+
+		validator := &Orchestrator{
+			cfg:               cfg,
+			scheduling:        hub,
+			validatorCapacity: backendCapacityTestController{scope: scope},
+			now:               func() time.Time { return runnerNow },
+		}
+		state := newState(cfg)
+
+		// Runner clock is ahead (12:01), but Hub ServerTime is 11:59:59 -> must stay deferred.
+		validator.refreshBackendCapacity(t.Context(), &state, runnerNow)
+		if _, probeKey, paused := validator.validatorCapacityDispatch(&state, issue, runnerNow); !paused || probeKey != "" {
+			t.Fatalf("validatorCapacityDispatch(hub=11:59:59, runner=12:01) = (probeKey=%q, paused=%t), want paused", probeKey, paused)
+		}
+
+		// Hub ServerTime reaches 12:00:00 while runner clock is behind at 11:59:00 -> must be eligible and claimable.
+		hubNow = dueAt
+		runnerNow = dueAt.Add(-time.Minute)
+		validator.refreshBackendCapacity(t.Context(), &state, runnerNow)
+		_, probeKey, paused := validator.validatorCapacityDispatch(&state, issue, runnerNow)
+		if paused || probeKey == "" {
+			t.Fatalf("validatorCapacityDispatch(hub=12:00:00, runner=11:59:00) = (probeKey=%q, paused=%t), want eligible probe", probeKey, paused)
+		}
+		claimed, ok := validator.markBackendCapacityProbeWithLease(t.Context(), &state, probeKey, "validator:"+issue.ID, "", 0, runnerNow)
+		if !ok || claimed.ProbeAttempts != 1 {
+			t.Fatalf("markBackendCapacityProbeWithLease() = (%+v, %t), want claimed attempt 1", claimed, ok)
+		}
+	})
+
+	t.Run("expiry_boundary_with_independent_clocks", func(t *testing.T) {
+		t.Parallel()
+
+		hubNow := expiresAt.Add(-time.Second)
+		runnerNow := expiresAt.Add(5 * time.Minute)
+		hub := &memoryHubProviderOutageScheduling{
+			now: func() time.Time { return hubNow },
+			outages: map[string]providercapacity.Outage{
+				hubKey: {
+					Scope:           hubScope,
+					Kind:            "http_503",
+					Reason:          "upstream 503",
+					DetectedAt:      dueAt.Add(-5 * time.Minute),
+					LastObservedAt:  dueAt.Add(-5 * time.Minute),
+					ResumeAt:        dueAt,
+					ProbeAttempts:   1,
+					ProbeIssueID:    "validator:other",
+					ProbeRunnerID:   "runner-1",
+					ProbeClaimedAt:  dueAt,
+					ProbeExpiresAt:  expiresAt,
+					LastProbeAt:     dueAt,
+					LastProbeResult: "in_progress",
+					UpdatedAt:       dueAt,
+				},
+			},
+		}
+
+		validator := &Orchestrator{
+			cfg:               cfg,
+			scheduling:        hub,
+			validatorCapacity: backendCapacityTestController{scope: scope},
+			now:               func() time.Time { return runnerNow },
+		}
+		state := newState(cfg)
+
+		// Runner clock is ahead (12:15), but Hub ServerTime is 12:09:59 -> probe still active, must stay deferred.
+		validator.refreshBackendCapacity(t.Context(), &state, runnerNow)
+		if _, probeKey, paused := validator.validatorCapacityDispatch(&state, issue, runnerNow); !paused || probeKey != "" {
+			t.Fatalf("validatorCapacityDispatch(hub=12:09:59, runner=12:15) = (probeKey=%q, paused=%t), want paused", probeKey, paused)
+		}
+
+		// Hub ServerTime reaches 12:10:00 while runner clock is behind at 12:05:00 -> probe expired, must be eligible.
+		hubNow = expiresAt
+		runnerNow = expiresAt.Add(-5 * time.Minute)
+		validator.refreshBackendCapacity(t.Context(), &state, runnerNow)
+		_, probeKey, paused := validator.validatorCapacityDispatch(&state, issue, runnerNow)
+		if paused || probeKey == "" {
+			t.Fatalf("validatorCapacityDispatch(hub=12:10:00, runner=12:05:00) = (probeKey=%q, paused=%t), want eligible expired probe", probeKey, paused)
+		}
+		claimed, ok := validator.markBackendCapacityProbeWithLease(t.Context(), &state, probeKey, "validator:"+issue.ID, "", 0, runnerNow)
+		if !ok || claimed.ProbeAttempts != 2 {
+			t.Fatalf("markBackendCapacityProbeWithLease() = (%+v, %t), want reclaimed attempt 2", claimed, ok)
+		}
+	})
+}
+
+func TestUnavailableHubConnectionPreservesRetryHoldsAndDefersValidator(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	hubScope := providerScopeFromBackend(scope)
+	hubKey := hubScope.BackendID + "\x00" + hubScope.BackendKind + "\x00" + hubScope.Provider
+	issue := connector.Issue{ID: "issue-unavailable-hub", Identifier: "ISSUE-UH", State: "In Progress"}
+	cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}})
+
+	listErr := errors.New("list provider outages: project has no native Hub connection")
+	hub := &memoryHubProviderOutageScheduling{
+		now:     clock,
+		outages: map[string]providercapacity.Outage{},
+		onList: func() error {
+			return listErr
+		},
+	}
+
+	orch := &Orchestrator{
+		cfg:                cfg,
+		scheduling:         hub,
+		capacityController: backendCapacityTestController{scope: scope},
+		validatorCapacity:  backendCapacityTestController{scope: scope},
+		now:                clock,
+	}
+	state := newState(cfg)
+	futureDue := now.Add(5 * time.Minute)
+	state.BackendOutages[scope.Key()] = BackendOutage{
+		Scope:          scope,
+		Kind:           "http_503",
+		Reason:         "upstream 503",
+		DetectedAt:     now.Add(-time.Minute),
+		LastObservedAt: now.Add(-time.Minute),
+		ResumeAt:       futureDue,
+		NextProbeAt:    futureDue,
+	}
+	state.Retry[issue.ID] = Retry{
+		Issue:         issue,
+		Attempt:       1,
+		DueAt:         futureDue,
+		CapacityScope: scope,
+	}
+
+	orch.refreshBackendCapacity(t.Context(), &state, now)
+
+	if state.providerOutagesSynced {
+		t.Fatal("providerOutagesSynced = true after unavailable Hub read, want false")
+	}
+	if _, ok := state.BackendOutages[scope.Key()]; !ok {
+		t.Fatal("cached outage was removed on unavailable Hub read")
+	}
+	if retry := state.Retry[issue.ID]; !retry.DueAt.Equal(futureDue) {
+		t.Fatalf("retry hold DueAt = %s, want preserved %s", retry.DueAt, futureDue)
+	}
+	if _, probeKey, paused := orch.validatorCapacityDispatch(&state, issue, now); !paused || probeKey != "" {
+		t.Fatalf("validatorCapacityDispatch() = (probeKey=%q, paused=%t), want paused while Hub read fails", probeKey, paused)
+	}
+
+	// Once the Hub connection recovers and reports no active outage, cached outage clears and retry hold releases.
+	listErr = nil
+	delete(hub.outages, hubKey)
+	orch.refreshBackendCapacity(t.Context(), &state, now.Add(time.Minute))
+	if !state.providerOutagesSynced {
+		t.Fatal("providerOutagesSynced = false after successful Hub read, want true")
+	}
+	if len(state.BackendOutages) != 0 {
+		t.Fatalf("cached outages = %+v, want cleared after successful Hub read", state.BackendOutages)
+	}
+	if retry := state.Retry[issue.ID]; !retry.DueAt.Equal(now.Add(time.Minute)) {
+		t.Fatalf("retry hold DueAt = %s, want released at %s", retry.DueAt, now.Add(time.Minute))
+	}
+	if _, probeKey, paused := orch.validatorCapacityDispatch(&state, issue, now.Add(time.Minute)); paused || probeKey != "" {
+		t.Fatalf("validatorCapacityDispatch() after recovery = (probeKey=%q, paused=%t), want unpaused", probeKey, paused)
+	}
+}

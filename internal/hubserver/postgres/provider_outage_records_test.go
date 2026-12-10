@@ -779,3 +779,86 @@ func TestMatchingProviderOutageForReportPrecedence(t *testing.T) {
 		t.Fatalf("orgB match = (%+v, %v), want untouched other-tenant-exact", gotB, foundB)
 	}
 }
+
+func TestListProviderOutagesByLeaseFiltersByTenantLeaseAndFence(t *testing.T) {
+	t.Parallel()
+	admin := pgstoretest.Template.Database(t)
+	pgstoretest.SeedCore(t, admin)
+	repository, _ := pgstoretest.RepositoryFor(t, admin, postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1})
+	ctx := t.Context()
+
+	orgA := tracker.OrganizationID("org_outage_lease_a")
+	orgB := tracker.OrganizationID("org_outage_lease_b")
+	pgstoretest.SeedTenantAccess(t, repository, orgA)
+	pgstoretest.SeedTenantAccess(t, repository, orgB)
+
+	baseTime := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	codexScope := providercapacity.OutageScope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	claudeScope := providercapacity.OutageScope{BackendID: "claude", BackendKind: "claude", Provider: "anthropic"}
+	geminiScope := providercapacity.OutageScope{BackendID: "gemini", BackendKind: "gemini", Provider: "google"}
+
+	seedAndClaim := func(org tracker.OrganizationID, scope providercapacity.OutageScope, leaseID string, fence int64) {
+		t.Helper()
+		if err := repository.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+			if _, err := w.UpsertProviderOutage(ctx, providercapacity.Outage{
+				Scope:          scope,
+				Kind:           "http_503",
+				Reason:         "upstream 503",
+				DetectedAt:     baseTime,
+				LastObservedAt: baseTime,
+				ResumeAt:       baseTime,
+				NextProbeAt:    baseTime,
+				UpdatedAt:      baseTime,
+			}); err != nil {
+				return err
+			}
+			if leaseID == "" {
+				return nil
+			}
+			_, err := w.ClaimProviderOutageProbe(ctx, claimstore.ProviderOutageProbeClaim{
+				Scope:        scope,
+				IssueID:      "wi_" + scope.BackendID,
+				RunnerID:     "runner_1",
+				LeaseID:      leaseID,
+				FencingToken: fence,
+				ClaimedAt:    baseTime,
+				ExpiresAt:    baseTime.Add(10 * time.Minute),
+			})
+			return err
+		}); err != nil {
+			t.Fatalf("seedAndClaim(%s, %+v, %q, %d): %v", org, scope, leaseID, fence, err)
+		}
+	}
+
+	seedAndClaim(orgA, codexScope, "lease_target", 7)
+	seedAndClaim(orgA, claudeScope, "lease_other", 7)
+	seedAndClaim(orgA, geminiScope, "", 0)
+	seedAndClaim(orgB, codexScope, "lease_target", 7)
+
+	readByLease := func(org tracker.OrganizationID, leaseID string, fence int64) []providercapacity.Outage {
+		t.Helper()
+		var rows []providercapacity.Outage
+		if err := repository.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			rows, err = r.ListProviderOutagesByLease(ctx, leaseID, fence)
+			return err
+		}); err != nil {
+			t.Fatalf("ListProviderOutagesByLease(%s, %q, %d): %v", org, leaseID, fence, err)
+		}
+		return rows
+	}
+
+	gotA := readByLease(orgA, "lease_target", 7)
+	if len(gotA) != 1 || gotA[0].Scope != codexScope || gotA[0].ProbeLeaseID != "lease_target" || gotA[0].ProbeFencingToken != 7 {
+		t.Fatalf("orgA target lease rows = %+v, want only codexScope for lease_target fence 7", gotA)
+	}
+	if wrongFence := readByLease(orgA, "lease_target", 8); len(wrongFence) != 0 {
+		t.Fatalf("orgA wrong fence rows = %+v, want empty", wrongFence)
+	}
+	if otherLease := readByLease(orgA, "lease_other", 7); len(otherLease) != 1 || otherLease[0].Scope != claudeScope {
+		t.Fatalf("orgA other lease rows = %+v, want only claudeScope", otherLease)
+	}
+	if gotB := readByLease(orgB, "lease_target", 7); len(gotB) != 1 || gotB[0].Scope != codexScope {
+		t.Fatalf("orgB target lease rows = %+v, want isolated orgB codexScope", gotB)
+	}
+}

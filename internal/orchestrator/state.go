@@ -206,6 +206,7 @@ type Running struct {
 	RSSObservedAt               time.Time
 	CapacityScope               backendcapacity.Scope
 	CapacityProbe               bool
+	CapacityProbeScope          backendcapacity.Scope
 	CapacityProbeLeaseID        string
 	CapacityProbeFencingToken   int64
 	CapacityProbeAttempt        int

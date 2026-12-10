@@ -56,6 +56,10 @@ func (f *fakeProviderStore) ListProviderOutages(context.Context) ([]providercapa
 	return nil, nil
 }
 
+func (f *fakeProviderStore) ListProviderOutagesByLease(context.Context, string, int64) ([]providercapacity.Outage, error) {
+	return nil, nil
+}
+
 func (f *fakeProviderStore) MatchingProviderOutageForReport(context.Context, providercapacity.Report) (providercapacity.Outage, bool, error) {
 	return providercapacity.Outage{}, false, nil
 }

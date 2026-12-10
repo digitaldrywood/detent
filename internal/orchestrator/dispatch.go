@@ -710,10 +710,18 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 	capacityRequest := runpkg.RunRequest{Issue: issue, Mode: runMode, SelectorContext: o.selectorContext()}
 	capacityScope, capacityProbeKey, capacityPaused := o.backendCapacityDispatch(state, capacityRequest, now)
 	if capacityPaused && o.scheduling != nil {
-		if key, outage, ok := matchingBackendOutage(state.BackendOutages, capacityScope); ok &&
+		var key string
+		var outage BackendOutage
+		var ok bool
+		if o.providerOutageClient() != nil {
+			key, outage, ok = matchingBackendOutageForReport(state.BackendOutages, capacityScope)
+		} else {
+			key, outage, ok = matchingBackendOutage(state.BackendOutages, capacityScope)
+		}
+		if ok &&
 			!o.subscriptionQuotaOutage(outage) &&
 			backendCapacityCanary(outage) &&
-			providerOutageFromBackend(outage).ProbeClaimActive(now) &&
+			providerOutageFromBackend(outage).ProbeClaimActive(outage.evaluationTime(now)) &&
 			strings.TrimSpace(outage.ProbeLeaseID) != "" &&
 			outage.ProbeFencingToken > 0 &&
 			strings.TrimSpace(outage.ProbeIssueID) == strings.TrimSpace(issue.ID) {
@@ -937,6 +945,7 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 					Issue:                     issue,
 					CapacityScope:             capacityScope,
 					CapacityProbe:             true,
+					CapacityProbeScope:        claimedProbe.Scope,
 					CapacityProbeLeaseID:      claimedProbe.ProbeLeaseID,
 					CapacityProbeFencingToken: claimedProbe.ProbeFencingToken,
 					CapacityProbeAttempt:      claimedProbe.ProbeAttempts,
@@ -1075,6 +1084,7 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 		WorkerHost:                workerHost,
 		CapacityScope:             capacityScope,
 		CapacityProbe:             capacityProbeKey != "",
+		CapacityProbeScope:        claimedProbe.Scope,
 		CapacityProbeLeaseID:      claimedProbe.ProbeLeaseID,
 		CapacityProbeFencingToken: claimedProbe.ProbeFencingToken,
 		CapacityProbeAttempt:      claimedProbe.ProbeAttempts,

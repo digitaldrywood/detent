@@ -103,6 +103,34 @@ func (s *session) ListProviderOutages(ctx context.Context) ([]providercapacity.O
 	return items, mapError(ctx, rows.Err())
 }
 
+func (s *session) ListProviderOutagesByLease(ctx context.Context, leaseID string, fencingToken int64) ([]providercapacity.Outage, error) {
+	leaseID = clampString(leaseID, 128)
+	if leaseID == "" || fencingToken <= 0 {
+		return []providercapacity.Outage{}, nil
+	}
+	rows, err := s.db.Query(ctx, `SELECT `+providerOutageColumns+`
+		FROM provider_outages
+		WHERE organization_id=$1
+			AND probe_lease_id=$2
+			AND probe_fencing_token=$3
+			AND probe_issue_id<>''
+		ORDER BY backend_id,backend_kind,provider`,
+		s.organization, leaseID, fencingToken)
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	defer rows.Close()
+	items := []providercapacity.Outage{}
+	for rows.Next() {
+		item, err := scanProviderOutage(rows)
+		if err != nil {
+			return nil, mapError(ctx, err)
+		}
+		items = append(items, item)
+	}
+	return items, mapError(ctx, rows.Err())
+}
+
 func (s *session) ProviderOutage(ctx context.Context, scope providercapacity.OutageScope) (providercapacity.Outage, bool, error) {
 	scope = scope.Normalize()
 	if err := scope.Validate(); err != nil {

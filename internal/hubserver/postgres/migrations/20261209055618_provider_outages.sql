@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS provider_outages (
     CHECK (probe_issue_id = '' OR probe_expires_at IS NOT NULL)
 );
 
+CREATE INDEX IF NOT EXISTS provider_outages_lease_idx
+    ON provider_outages (organization_id, probe_lease_id, probe_fencing_token)
+    WHERE probe_lease_id <> '';
+
 ALTER TABLE provider_outages ENABLE ROW LEVEL SECURITY;
 ALTER TABLE provider_outages FORCE ROW LEVEL SECURITY;
 REVOKE ALL ON provider_outages FROM PUBLIC;
