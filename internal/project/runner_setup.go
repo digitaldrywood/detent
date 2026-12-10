@@ -37,7 +37,7 @@ var (
 	runnerSetupURLCredentials    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/?#"]+@`)
 	runnerSetupPEMBegin          = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupPEMEnd            = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
-	runnerSetupQuotedSecretStart = regexp.MustCompile(`(?i)(?:'[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*=|"[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*=|["']?[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*["']?\s*[:=]\s*['"]|--[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=)))`)
+	runnerSetupQuotedSecretStart = regexp.MustCompile(`(?i)(?:'(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth)=|"(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth)=|["']?(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth)["']?\s*[:=]\s*['"]|--(?:[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=)))`)
 	runnerSetupSourceLock        = workspace.AcquireSourceOperation
 )
 
@@ -719,7 +719,7 @@ func runnerSetupCheckoutIsSparse(ctx context.Context, toplevel string) bool {
 }
 
 func runnerSetupCheckoutIsClean(ctx context.Context, toplevel string) bool {
-	statusOut, err := runRunnerSetupGitOutput(ctx, toplevel, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching")
+	statusOut, err := runRunnerSetupGitOutput(ctx, toplevel, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=none")
 	if err != nil || len(statusOut) != 0 {
 		return false
 	}
@@ -737,6 +737,42 @@ func runnerSetupCheckoutIsClean(ctx context.Context, toplevel string) bool {
 			indexOut = nil
 		}
 		if len(entry) < 2 || entry[0] != 'H' || entry[1] != ' ' {
+			return false
+		}
+	}
+	return runnerSetupSubmodulesAreClean(ctx, toplevel)
+}
+
+func runnerSetupSubmodulesAreClean(ctx context.Context, toplevel string) bool {
+	stageOut, err := runRunnerSetupGitOutput(ctx, toplevel, "ls-files", "--stage", "-z")
+	if err != nil {
+		return false
+	}
+	for len(stageOut) > 0 {
+		var entry []byte
+		if idx := bytes.IndexByte(stageOut, 0); idx >= 0 {
+			entry = stageOut[:idx]
+			stageOut = stageOut[idx+1:]
+		} else {
+			entry = stageOut
+			stageOut = nil
+		}
+		if !bytes.HasPrefix(entry, []byte("160000 ")) {
+			continue
+		}
+		_, rel, ok := bytes.Cut(entry, []byte{'\t'})
+		if !ok || len(rel) == 0 {
+			return false
+		}
+		subDir := filepath.Join(toplevel, filepath.FromSlash(string(rel)))
+		info, lstatErr := os.Lstat(subDir)
+		if lstatErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return false
+		}
+		if !runnerSetupEntryExists(filepath.Join(subDir, ".git")) {
+			continue
+		}
+		if runnerSetupCheckoutIsSparse(ctx, subDir) || !runnerSetupCheckoutIsClean(ctx, subDir) {
 			return false
 		}
 	}

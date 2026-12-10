@@ -130,6 +130,9 @@ func TestProblemDetails(t *testing.T) {
 		{"curl --cookie double-quoted session", `+ curl --cookie "session=ckdq123" https://example.com` + "\nError: MODULE_NOT_FOUND", "ckdq123", "MODULE_NOT_FOUND"},
 		{"curl -b quoted session", "+ curl -b 'session=ckshort456' https://example.com\nError: MODULE_NOT_FOUND", "ckshort456", "MODULE_NOT_FOUND"},
 		{"non-credential -b flag preserved", "+ git checkout -b feature-branch\nError: MODULE_NOT_FOUND", "", "feature-branch"},
+		{"npmrc scoped _auth", "//registry.example.org/:_auth=dXNlcjpwdw==\nError: MODULE_NOT_FOUND", "dXNlcjpwdw==", "MODULE_NOT_FOUND"},
+		{"npmrc quoted _auth", `//registry.example.org/:_auth="dXNlcjpwdw=="` + "\nError: MODULE_NOT_FOUND", "dXNlcjpwdw==", "MODULE_NOT_FOUND"},
+		{"npmrc unscoped _auth", "_auth=dXNlcjpwdw==\nError: MODULE_NOT_FOUND", "dXNlcjpwdw==", "MODULE_NOT_FOUND"},
 		{"bounded", strings.Repeat("error ", 600), "", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {

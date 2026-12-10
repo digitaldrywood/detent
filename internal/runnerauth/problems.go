@@ -146,6 +146,8 @@ func sameProblem(a, b Problem) bool {
 }
 
 const (
+	problemSecretKeyName         = `(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth)`
+	problemSecretFlagName        = `(?:[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)`
 	problemSecretSingleQuoted    = `(?:'[^']*'|'[^'\r\n]*)`
 	problemSecretDoubleQuoted    = `(?:"(?:\\[\s\S]|[^"\\])*"|"(?:\\[^\r\n]|[^"\\\r\n])*)`
 	problemSecretShellTail       = `(?:\\[^\r\n]|` + problemSecretSingleQuoted + `|` + problemSecretDoubleQuoted + `|[^\s"'\\]+)*`
@@ -162,11 +164,11 @@ const (
 var problemSecrets = []*regexp.Regexp{
 	regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`),
 	regexp.MustCompile(`(?i)(?:authorization|cookie|set-cookie)\s*:[^\r\n]*`),
-	regexp.MustCompile(`(?i)'[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*=(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),
-	regexp.MustCompile(`(?i)"[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*=(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),
-	regexp.MustCompile(`(?i)["']?(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*)["']?\s*=\s*` + problemSecretShellValue),
-	regexp.MustCompile(`(?i)["']?(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*)["']?\s*:\s*` + problemSecretStructuredValue),
-	regexp.MustCompile(`(?i)--[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*\s+` + problemSecretShellValue),
+	regexp.MustCompile(`(?i)'` + problemSecretKeyName + `=(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),
+	regexp.MustCompile(`(?i)"` + problemSecretKeyName + `=(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),
+	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?\s*=\s*` + problemSecretShellValue),
+	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?\s*:\s*` + problemSecretStructuredValue),
+	regexp.MustCompile(`(?i)--` + problemSecretFlagName + `\s+` + problemSecretShellValue),
 	regexp.MustCompile(`(?i)'(?:--(?:proxy-)?user=|-[uU][ \t]*)[^'\r\n:]*:(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),
 	regexp.MustCompile(`(?i)"(?:--(?:proxy-)?user=|-[uU][ \t]*)(?:\\[^\r\n]|[^"\\\r\n:])*:(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),
 	regexp.MustCompile(`(?i)\B--(?:proxy-)?user(?:=|[ \t]+)` + problemBasicAuthPair),
