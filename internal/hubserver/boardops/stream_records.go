@@ -244,6 +244,10 @@ func (s *Service) boardDeltaUnchangedForViewer(ctx context.Context, scope hubsco
 			}
 		}
 	}
+	return s.boardRelationshipsUnchangedForViewer(ctx, scope, stored, hydrated)
+}
+
+func (s *Service) boardRelationshipsUnchangedForViewer(ctx context.Context, scope hubscope.NativeScope, stored [2]tracker.NativeIssue, hydrated map[tracker.NativeWorkItemID]bool) (bool, error) {
 	projects := map[tracker.ProjectID]bool{}
 	for _, issue := range stored {
 		for _, links := range [][]tracker.NativeDependency{issue.Blockers, issue.Dependents, issue.Related} {
