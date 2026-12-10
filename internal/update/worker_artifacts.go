@@ -23,7 +23,6 @@ type WorkerArtifacts struct {
 	service                *Service
 	root                   string
 	installationID         string
-	generationID           string
 	mu                     sync.Mutex
 	prepareMu              sync.Mutex
 	reclaimMu              sync.Mutex
@@ -33,6 +32,10 @@ type WorkerArtifacts struct {
 	prepared               Status
 	refusal                error
 	stageScan              *os.File
+	stageChildScan         *os.File
+	stageChildPath         string
+	stageChildGenID        string
+	stageChildUnexpected   bool
 	stageScanBudget        int
 	stageReclaimBudget     int
 	passStaleLockGens      map[string]string
@@ -40,6 +43,7 @@ type WorkerArtifacts struct {
 	passRemainingOverflow  bool
 	beforeArchiveRename    func(string) error
 	beforeInstallRename    func(string) error
+	beforeStaleLockRemove  func(string)
 }
 
 type WorkerArtifact struct {
@@ -67,15 +71,10 @@ func NewWorkerArtifacts(service *Service, root string) (*WorkerArtifacts, error)
 	if service == nil || !filepath.IsAbs(root) {
 		return nil, errors.New("worker artifacts require a release service and an absolute cache root")
 	}
-	generationID, err := newStagingGenerationID()
-	if err != nil {
-		return nil, err
-	}
 	return &WorkerArtifacts{
 		service:        service,
 		root:           root,
 		installationID: canonicalInstallationID(root),
-		generationID:   generationID,
 		live:           make(map[string]int),
 	}, nil
 }
@@ -165,27 +164,31 @@ func (a *WorkerArtifacts) prepareLaunch(ctx context.Context, preflight BinaryPre
 		return nil, fmt.Errorf("create worker artifact cache: %w", err)
 	}
 	var stageLock *instancelock.Lock
-	stageLockPath := stagingLockPath(a.root, a.installationID, a.generationID)
+	var stageGenID string
+	var stageLockPath string
 	keepStageLockFile := false
-	ensureStageLock := func() error {
+	ensureStageLock := func() (string, error) {
 		if stageLock != nil {
-			return nil
+			return stageGenID, nil
 		}
-		lock, lockErr := instancelock.Acquire(stageLockPath)
+		genID, lock, lockPath, lockErr := acquireStageLock(a.root, a.installationID)
 		if lockErr != nil {
-			return fmt.Errorf("acquire worker staging lock: %w", lockErr)
+			return "", lockErr
 		}
+		stageGenID = genID
 		stageLock = lock
-		return nil
+		stageLockPath = lockPath
+		return stageGenID, nil
 	}
 	defer func() {
 		if stageLock == nil {
 			return
 		}
-		discardUpdateError(stageLock.Close())
-		if !keepStageLockFile {
-			removeFile(stageLockPath)
+		if keepStageLockFile {
+			discardUpdateError(stageLock.Close())
+			return
 		}
+		discardUpdateError(retireStageLock(stageLock, stageLockPath))
 	}()
 	service := *a.service
 	assets, err := SelectReleaseAssets(release, service.cfg.GOOS, service.cfg.GOARCH)
@@ -196,7 +199,6 @@ func (a *WorkerArtifacts) prepareLaunch(ctx context.Context, preflight BinaryPre
 		ReleaseClient:     service.cfg.Client,
 		root:              a.root,
 		installationID:    a.installationID,
-		generationID:      a.generationID,
 		assets:            assets,
 		ensureStageLock:   ensureStageLock,
 		beforeRename:      a.beforeArchiveRename,
@@ -208,10 +210,11 @@ func (a *WorkerArtifacts) prepareLaunch(ctx context.Context, preflight BinaryPre
 		return nil, fmt.Errorf("verify worker release: %w", err)
 	}
 	binary, mode := prepared.binary, prepared.mode
-	if err := ensureStageLock(); err != nil {
+	genID, err := ensureStageLock()
+	if err != nil {
 		return nil, err
 	}
-	staging, err := os.MkdirTemp(a.root, stagingInstallNamePrefix(a.installationID, a.generationID))
+	staging, err := os.MkdirTemp(a.root, stagingInstallNamePrefix(a.installationID, genID))
 	if err != nil {
 		return nil, fmt.Errorf("stage worker artifact: %w", err)
 	}
@@ -356,11 +359,10 @@ type workerArchiveCache struct {
 	ReleaseClient
 	root              string
 	installationID    string
-	generationID      string
 	assets            ReleaseAssets
 	checksums         []byte
 	path              string
-	ensureStageLock   func() error
+	ensureStageLock   func() (string, error)
 	beforeRename      func(string) error
 	markKeepStageLock func()
 }
@@ -397,12 +399,15 @@ func (c *workerArchiveCache) Download(ctx context.Context, url string) ([]byte, 
 	if err := VerifyChecksum(c.checksums, c.assets.Archive.Name, data); err != nil {
 		return nil, err
 	}
+	genID := ""
 	if c.ensureStageLock != nil {
-		if err := c.ensureStageLock(); err != nil {
+		var err error
+		genID, err = c.ensureStageLock()
+		if err != nil {
 			return nil, err
 		}
 	}
-	file, err := os.CreateTemp(c.root, stagingArchiveNamePrefix(c.installationID, c.generationID))
+	file, err := os.CreateTemp(c.root, stagingArchiveNamePrefix(c.installationID, genID))
 	if err != nil {
 		return nil, err
 	}
