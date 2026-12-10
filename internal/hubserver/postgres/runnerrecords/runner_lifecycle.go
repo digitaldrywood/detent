@@ -151,35 +151,18 @@ func oldestRefusalSlot(slots [64]*refusalSlotRow, match func(*refusalSlotRow) bo
 
 func chooseRefusalSlot(slots [64]*refusalSlotRow, currentProcessID, processID string, sequence int64, hasAccepted bool) (int16, bool) {
 	preferred := int16(sequence % 64)
-	existing := slots[preferred]
-	isCurrent := currentProcessID != "" && currentProcessID == processID
-	isStale := currentProcessID != "" && !isCurrent && hasAccepted
-
-	if existing == nil {
+	if slots[preferred] == nil {
 		return preferred, true
-	}
-	if existing.processID == processID && existing.sequence%64 == sequence%64 {
-		if existing.sequence < sequence {
-			return preferred, true
-		}
-		return 0, false
-	}
-	if isCurrent && existing.processID != processID && existing.hasAccepted {
-		return preferred, true
-	}
-	for _, row := range slots {
-		if row != nil && row.processID == processID && row.sequence%64 == sequence%64 {
-			if row.sequence < sequence {
-				return row.slot, true
-			}
-			return 0, false
-		}
 	}
 	if slot, ok := firstEmptyRefusalSlot(slots, preferred); ok {
 		return slot, true
 	}
+	isCurrent := currentProcessID != "" && currentProcessID == processID
+	isStale := currentProcessID != "" && !isCurrent && hasAccepted
 	if isStale {
-		return 0, false
+		return oldestRefusalSlot(slots, func(row *refusalSlotRow) bool {
+			return row.processID == processID && row.sequence < sequence
+		})
 	}
 	if slot, ok := oldestRefusalSlot(slots, func(row *refusalSlotRow) bool {
 		return row.processID != currentProcessID && row.hasAccepted

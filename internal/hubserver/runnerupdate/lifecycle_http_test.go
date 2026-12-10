@@ -670,90 +670,100 @@ func TestPostgresRunnerLifecycleTransitions(t *testing.T) {
 		}
 
 		t.Run("after higher-sequence refusal", func(t *testing.T) {
-			f := newReceiptFixture(t)
-			for index, binding := range f.bindings {
-				path := "/api/v2/organizations/org_startup/runners/" + binding.RunnerID + "/lifecycle"
-				start := runnerauth.LifecycleReport{
-					ProcessID:     fmt.Sprintf("process-gap-after-refusal-%d", index),
-					Sequence:      1,
-					State:         runnerauth.LifecycleStarting,
-					Version:       "1.2.3",
-					BuildRevision: strings.Repeat("a", 40),
-				}
-				startLifecycle(t, f, index, start)
+			for _, tc := range []struct {
+				name           string
+				higherSequence int64
+			}{
+				{name: "distinct slot", higherSequence: 4},
+				{name: "same modulo slot", higherSequence: 66},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					f := newReceiptFixture(t)
+					for index, binding := range f.bindings {
+						path := "/api/v2/organizations/org_startup/runners/" + binding.RunnerID + "/lifecycle"
+						start := runnerauth.LifecycleReport{
+							ProcessID:     fmt.Sprintf("process-gap-after-refusal-%d-%d", tc.higherSequence, index),
+							Sequence:      1,
+							State:         runnerauth.LifecycleStarting,
+							Version:       "1.2.3",
+							BuildRevision: strings.Repeat("a", 40),
+						}
+						startLifecycle(t, f, index, start)
 
-				ready := start
-				ready.Sequence = 3
-				ready.State = runnerauth.LifecycleReady
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], ready), http.StatusNoContent)
+						ready := start
+						ready.Sequence = 3
+						ready.State = runnerauth.LifecycleReady
+						requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], ready), http.StatusNoContent)
 
-				invalidStarting := start
-				invalidStarting.Sequence = 4
-				invalidStarting.State = runnerauth.LifecycleStarting
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], invalidStarting), http.StatusConflict)
+						invalidStarting := start
+						invalidStarting.Sequence = tc.higherSequence
+						invalidStarting.State = runnerauth.LifecycleStarting
+						requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], invalidStarting), http.StatusConflict)
 
-				gapDraining := start
-				gapDraining.Sequence = 2
-				gapDraining.State = runnerauth.LifecycleDraining
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], gapDraining), http.StatusConflict)
+						gapDraining := start
+						gapDraining.Sequence = 2
+						gapDraining.State = runnerauth.LifecycleDraining
+						requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], gapDraining), http.StatusConflict)
 
-				var readyBefore runnerauth.Lifecycle
-				var historyBefore []runnerstore.LifecycleTransition
-				if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
-					owner := r.(runnerstore.LifecycleReader)
-					current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
-					if err != nil {
-						return err
-					}
-					if current == nil || current.ProcessID != ready.ProcessID || current.State != runnerauth.LifecycleReady || current.Sequence != 3 {
-						t.Fatalf("gap refusal after higher refusal changed current state: %+v", current)
-					}
-					readyBefore = *current
-					history, err := owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
-					if err != nil {
-						return err
-					}
-					if len(history) != 4 ||
-						history[0].Refusal != runnerstore.LifecycleInvalidTransition || history[0].LifecycleReport != gapDraining ||
-						history[1].Refusal != runnerstore.LifecycleInvalidTransition || history[1].LifecycleReport != invalidStarting ||
-						history[2].Refusal != "" || history[2].LifecycleReport != ready ||
-						history[3].Refusal != "" || history[3].LifecycleReport != start {
-						t.Fatalf("expected refusal rows for sequences 2 and 4 above ready(3) and starting(1), got %+v", history)
-					}
-					historyBefore = history
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
+						var readyBefore runnerauth.Lifecycle
+						var historyBefore []runnerstore.LifecycleTransition
+						if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+							owner := r.(runnerstore.LifecycleReader)
+							current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
+							if err != nil {
+								return err
+							}
+							if current == nil || current.ProcessID != ready.ProcessID || current.State != runnerauth.LifecycleReady || current.Sequence != 3 {
+								t.Fatalf("gap refusal after higher refusal changed current state: %+v", current)
+							}
+							readyBefore = *current
+							history, err := owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
+							if err != nil {
+								return err
+							}
+							if len(history) != 4 ||
+								history[0].Refusal != runnerstore.LifecycleInvalidTransition || history[0].LifecycleReport != gapDraining ||
+								history[1].Refusal != runnerstore.LifecycleInvalidTransition || history[1].LifecycleReport != invalidStarting ||
+								history[2].Refusal != "" || history[2].LifecycleReport != ready ||
+								history[3].Refusal != "" || history[3].LifecycleReport != start {
+								t.Fatalf("expected refusal rows for sequences 2 and %d above ready(3) and starting(1), got %+v", tc.higherSequence, history)
+							}
+							historyBefore = history
+							return nil
+						}); err != nil {
+							t.Fatal(err)
+						}
 
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], invalidStarting), http.StatusConflict)
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], gapDraining), http.StatusConflict)
-				fencedDraining := start
-				fencedDraining.Sequence = 4
-				fencedDraining.State = runnerauth.LifecycleDraining
-				requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], fencedDraining), http.StatusConflict)
-				if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
-					owner := r.(runnerstore.LifecycleReader)
-					current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
-					if err != nil {
-						return err
+						requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], invalidStarting), http.StatusConflict)
+						requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], gapDraining), http.StatusConflict)
+						fencedDraining := start
+						fencedDraining.Sequence = tc.higherSequence
+						fencedDraining.State = runnerauth.LifecycleDraining
+						requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], fencedDraining), http.StatusConflict)
+						if err := f.service.Repository.ReadTenant(t.Context(), "org_startup", corestore.Serving, func(r tenantstore.Reader) error {
+							owner := r.(runnerstore.LifecycleReader)
+							current, err := owner.RunnerLifecycle(t.Context(), binding.RunnerID)
+							if err != nil {
+								return err
+							}
+							if current == nil || current.LifecycleReport != readyBefore.LifecycleReport || !current.LastTransitionAt.Equal(readyBefore.LastTransitionAt) {
+								t.Fatalf("replayed refusals changed ready state: got=%+v want=%+v", current, readyBefore)
+							}
+							history, err := owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
+							if err != nil {
+								return err
+							}
+							if !slices.EqualFunc(history, historyBefore, func(left, right runnerstore.LifecycleTransition) bool {
+								return left.LifecycleReport == right.LifecycleReport && left.LastTransitionAt.Equal(right.LastTransitionAt) && left.Refusal == right.Refusal && left.RolloutRequestID == right.RolloutRequestID
+							}) {
+								t.Fatalf("replayed refusals changed history: got=%+v want=%+v", history, historyBefore)
+							}
+							return nil
+						}); err != nil {
+							t.Fatal(err)
+						}
 					}
-					if current == nil || current.LifecycleReport != readyBefore.LifecycleReport || !current.LastTransitionAt.Equal(readyBefore.LastTransitionAt) {
-						t.Fatalf("replayed refusals changed ready state: got=%+v want=%+v", current, readyBefore)
-					}
-					history, err := owner.RunnerLifecycleHistory(t.Context(), binding.RunnerID, 100)
-					if err != nil {
-						return err
-					}
-					if !slices.EqualFunc(history, historyBefore, func(left, right runnerstore.LifecycleTransition) bool {
-						return left.LifecycleReport == right.LifecycleReport && left.LastTransitionAt.Equal(right.LastTransitionAt) && left.Refusal == right.Refusal && left.RolloutRequestID == right.RolloutRequestID
-					}) {
-						t.Fatalf("replayed refusals changed history: got=%+v want=%+v", history, historyBefore)
-					}
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
+				})
 			}
 		})
 	})
@@ -947,27 +957,27 @@ func TestPostgresRunnerLifecycleHistoryIsBounded(t *testing.T) {
 		newerRefusal := earlierRefusal
 		newerRefusal.Sequence = 66
 		post(newerRefusal, http.StatusConflict)
-		_, history := read(65)
+		_, history := read(66)
 		if len(history) == 0 || history[0].Refusal != runnerstore.LifecycleInvalidTransition || history[0].LifecycleReport != newerRefusal {
 			t.Fatalf("expected newer refusal at head of history, got %+v", history)
 		}
 		newerRecordedAt := history[0].LastTransitionAt
 		post(earlierRefusal, http.StatusConflict)
-		if current, after := read(65); current.LifecycleReport != report || len(after) == 0 || after[0].LifecycleReport != newerRefusal || after[0].Refusal != runnerstore.LifecycleInvalidTransition || !after[0].LastTransitionAt.Equal(newerRecordedAt) {
-			t.Fatalf("replayed evicted refusal overwrote newer refusal: current=%+v history=%+v", current, after)
+		if current, after := read(66); current.LifecycleReport != report || len(after) == 0 || after[0].LifecycleReport != newerRefusal || after[0].Refusal != runnerstore.LifecycleInvalidTransition || !after[0].LastTransitionAt.Equal(newerRecordedAt) {
+			t.Fatalf("replayed earlier refusal overwrote newer refusal: current=%+v history=%+v", current, after)
 		}
 		thirdStart := runnerauth.LifecycleReport{ProcessID: "third-process", Sequence: 1, State: runnerauth.LifecycleStarting, Version: "1.2.3", BuildRevision: "revision"}
 		startLifecycle(t, f, index, thirdStart)
 		thirdRefusal := runnerauth.LifecycleReport{ProcessID: "third-process", Sequence: 2, State: runnerauth.LifecycleStarting, Version: "1.2.3", BuildRevision: "revision"}
 		post(thirdRefusal, http.StatusConflict)
-		_, history = read(65)
+		_, history = read(67)
 		if len(history) == 0 || history[0].Refusal != runnerstore.LifecycleInvalidTransition || history[0].LifecycleReport != thirdRefusal {
 			t.Fatalf("expected current-process refusal at head of history, got %+v", history)
 		}
 		thirdRecordedAt := history[0].LastTransitionAt
 		post(earlierRefusal, http.StatusConflict)
 		post(newerRefusal, http.StatusConflict)
-		if current, after := read(65); current.LifecycleReport != thirdStart || len(after) == 0 || after[0].LifecycleReport != thirdRefusal || after[0].Refusal != runnerstore.LifecycleInvalidTransition || !after[0].LastTransitionAt.Equal(thirdRecordedAt) {
+		if current, after := read(67); current.LifecycleReport != thirdStart || len(after) == 0 || after[0].LifecycleReport != thirdRefusal || after[0].Refusal != runnerstore.LifecycleInvalidTransition || !after[0].LastTransitionAt.Equal(thirdRecordedAt) {
 			t.Fatalf("replayed stale-process refusal overwrote current-process refusal: current=%+v history=%+v", current, after)
 		}
 		replacement := thirdStart
@@ -980,14 +990,14 @@ func TestPostgresRunnerLifecycleHistoryIsBounded(t *testing.T) {
 			replacement.State = runnerauth.LifecycleDraining
 			post(replacement, http.StatusNoContent)
 		}
-		beforeFullEviction, beforeFullEvictionHistory := read(65)
+		beforeFullEviction, beforeFullEvictionHistory := read(67)
 		for _, entry := range beforeFullEvictionHistory {
 			if entry.Refusal == "" && entry.ProcessID != replacement.ProcessID {
 				t.Fatalf("expected all 64 accepted slots to belong to %q, found %+v", replacement.ProcessID, entry)
 			}
 		}
 		post(delayedReplay, http.StatusConflict)
-		if current, afterHistory := read(65); current.LifecycleReport != beforeFullEviction.LifecycleReport || !current.LastTransitionAt.Equal(beforeFullEviction.LastTransitionAt) || !sameHistory(afterHistory, beforeFullEvictionHistory) {
+		if current, afterHistory := read(67); current.LifecycleReport != beforeFullEviction.LifecycleReport || !current.LastTransitionAt.Equal(beforeFullEviction.LastTransitionAt) || !sameHistory(afterHistory, beforeFullEvictionHistory) {
 			t.Fatalf("replayed evicted prior-process ready changed owner or history: current=%+v want=%+v history=%+v", current, beforeFullEviction, afterHistory)
 		}
 		retiredStartResponse := performHubAPIRequest(t, f.service, http.MethodPost, path, f.tokens[index], first)
@@ -1005,7 +1015,7 @@ func TestPostgresRunnerLifecycleHistoryIsBounded(t *testing.T) {
 			retriedFirst.PreviousGeneration = int64(retiredChallenge.CurrentRevision)
 		}
 		post(retriedFirst, http.StatusConflict)
-		if current, afterHistory := read(65); current.LifecycleReport != beforeFullEviction.LifecycleReport || !current.LastTransitionAt.Equal(beforeFullEviction.LastTransitionAt) || !sameHistory(afterHistory, beforeFullEvictionHistory) {
+		if current, afterHistory := read(67); current.LifecycleReport != beforeFullEviction.LifecycleReport || !current.LastTransitionAt.Equal(beforeFullEviction.LastTransitionAt) || !sameHistory(afterHistory, beforeFullEvictionHistory) {
 			t.Fatalf("replayed evicted prior-process start changed owner or history: current=%+v want=%+v history=%+v", current, beforeFullEviction, afterHistory)
 		}
 	}
