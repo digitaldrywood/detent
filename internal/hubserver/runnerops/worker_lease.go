@@ -535,6 +535,9 @@ func (s *Service) ReleaseNativeLeaseTenant(c echo.Context) error {
 		if _, err := w.Release(ctx, leasestore.Fence{LeaseID: leaseID, FencingToken: int64(request.FencingToken)}, request.Reason); err != nil {
 			return err
 		}
+		if err := w.RetireProviderOutageProbesByLease(ctx, leaseID, int64(request.FencingToken), s.deps.Clock().UTC()); err != nil {
+			return err
+		}
 		if err := s.deps.NativeRunEvents.ApplyNativeLeaseMutation(ctx, w, authority); err != nil {
 			return err
 		}

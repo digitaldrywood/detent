@@ -441,9 +441,11 @@ func (o *Orchestrator) refreshBackendCapacity(ctx context.Context, state *State,
 		if outage.Scope.BackendKind != workflowconfig.AgentBackendCodex && outage.Scope.BackendKind != workflowconfig.AgentBackendClaudeCode && outage.Scope.BackendKind != workflowconfig.AgentBackendPiAgent && outage.Scope.BackendKind != workflowconfig.AgentBackendOpenCode && outage.Scope.BackendKind != workflowconfig.AgentBackendAntigravity {
 			continue
 		}
-		if backendCapacityProviderOutage(outage) || !outage.Scope.Hosted() || outage.ProbeIssueID != "" ||
-			(!outage.QuotaReadUnsupported && now.Before(outage.NextProbeAt)) ||
-			(!outage.LastProbeAt.IsZero() && now.Before(outage.LastProbeAt.Add(backendCapacityProbeDelay))) {
+		probeActive := providerOutageFromBackend(outage).ProbeClaimActive(now)
+		probeExpired := providerOutageFromBackend(outage).ProbeClaimExpired(now)
+		if backendCapacityProviderOutage(outage) || !outage.Scope.Hosted() || probeActive ||
+			(!probeExpired && !outage.QuotaReadUnsupported && now.Before(outage.NextProbeAt)) ||
+			(!probeExpired && !outage.LastProbeAt.IsZero() && now.Before(outage.LastProbeAt.Add(backendCapacityProbeDelay))) {
 			continue
 		}
 		observedBefore := outage

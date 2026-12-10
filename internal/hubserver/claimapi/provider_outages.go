@@ -128,9 +128,15 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			if err != nil {
 				return err
 			}
+			if found && !existing.LastObservedAt.IsZero() && observedAt.Before(existing.LastObservedAt) {
+				observedAt = existing.LastObservedAt
+			}
 			if mutation.CapacityProbe {
 				if !found {
 					return ProviderWait("provider_probe_stale", "Provider outage probe ownership has changed")
+				}
+				if err := validateActiveProbeLease(ctx, w, probeOwner.LeaseID, probeOwner.FencingToken, now); err != nil {
+					return err
 				}
 				existing.Scope = outageScope
 				existing.Kind = strings.TrimSpace(mutation.Kind)
@@ -156,9 +162,6 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 					existing.ResumeAt = observedAt.Add(delay)
 				}
 				existing.NextProbeAt = providercapacity.OutageBoundedProbeAt(existing.ResumeAt, observedAt.Add(delay), observedAt)
-				if mutation.NextProbeAt != nil && !mutation.NextProbeAt.IsZero() {
-					existing.NextProbeAt = mutation.NextProbeAt.UTC()
-				}
 				if existing.QuotaReadUnsupported && existing.NextProbeAt.Before(existing.ResumeAt) {
 					existing.NextProbeAt = existing.ResumeAt
 				}
@@ -202,9 +205,6 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 					existing.ResumeAt = observedAt.Add(delay)
 				}
 				existing.NextProbeAt = providercapacity.OutageBoundedProbeAt(existing.ResumeAt, observedAt.Add(delay), observedAt)
-				if mutation.NextProbeAt != nil && !mutation.NextProbeAt.IsZero() {
-					existing.NextProbeAt = mutation.NextProbeAt.UTC()
-				}
 				if existing.QuotaReadUnsupported && existing.NextProbeAt.Before(existing.ResumeAt) {
 					existing.NextProbeAt = existing.ResumeAt
 				}
@@ -227,7 +227,7 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			if err != nil || !found {
 				return err
 			}
-			if existing.ProbeIssueID != "" || !matchesObservedOutage(existing, observed) {
+			if existing.ProbeClaimActive(now) || !matchesObservedOutage(existing, observed) {
 				evaluated := existing.EvaluateProbe(now)
 				response.Outage = &evaluated
 				return nil
@@ -345,6 +345,9 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			return nil
 
 		case "defer_probe":
+			if err := validateActiveProbeLease(ctx, w, probeOwner.LeaseID, probeOwner.FencingToken, now); err != nil {
+				return err
+			}
 			existing, found, err := w.MatchingProviderOutage(ctx, outageScope)
 			if err != nil {
 				return err
@@ -379,6 +382,9 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			return nil
 
 		case "release_probe":
+			if err := validateActiveProbeLease(ctx, w, probeOwner.LeaseID, probeOwner.FencingToken, now); err != nil {
+				return err
+			}
 			released, err := w.ReleaseProviderOutageProbe(ctx, outageScope, probeOwner, now)
 			if errors.Is(err, claimstore.ErrProviderProbeNotOwned) {
 				return ProviderWait("provider_probe_stale", "Provider outage probe ownership has changed")
@@ -391,6 +397,11 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			return nil
 
 		case "recover":
+			if mutation.CapacityProbe {
+				if err := validateActiveProbeLease(ctx, w, probeOwner.LeaseID, probeOwner.FencingToken, now); err != nil {
+					return err
+				}
+			}
 			var observed claimstore.ProviderOutageObserved
 			if !mutation.CapacityProbe {
 				var err error
@@ -423,6 +434,26 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 		return tracker.ProviderOutageMutationResponse{}, err
 	}
 	return response, nil
+}
+
+func validateActiveProbeLease(ctx context.Context, w tenantstore.Writer, leaseID string, fencingToken int64, now time.Time) error {
+	if leaseID == "" {
+		return nil
+	}
+	if fencingToken <= 0 {
+		return ProviderWait("provider_probe_stale", "Provider outage probe lease is expired or stale")
+	}
+	lease, err := w.Lease(ctx, leaseID)
+	if errors.Is(err, corestore.ErrNotFound) {
+		return ProviderWait("provider_probe_stale", "Provider outage probe lease is no longer active")
+	}
+	if err != nil {
+		return err
+	}
+	if lease.ReleasedAt != nil || !lease.ExpiresAt.After(now) || lease.FencingToken != fencingToken {
+		return ProviderWait("provider_probe_stale", "Provider outage probe lease is expired or stale")
+	}
+	return nil
 }
 
 func clearProbeClaim(outage *providercapacity.Outage) {

@@ -962,6 +962,7 @@ func TestProviderPhaseSwapClaimsDueOutageProbe(t *testing.T) {
 		issue := project.Create(t, session)
 		request := hubfixture.ProviderClaim(r, issue, session)
 		request.PolicyID = pinned.ID
+		request.TTLSeconds = 600
 		request.ProviderCandidates[0].Requirement = plan
 		response := hub.Request(t, http.MethodPost, project.Base+"/claims", r.Redemption.Credential, request)
 		hubfixture.RequireStatus(t, response, http.StatusOK)
@@ -992,19 +993,19 @@ func TestProviderPhaseSwapClaimsDueOutageProbe(t *testing.T) {
 
 	outageScope := providercapacity.OutageScope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
 	observedAt := now
-	nextProbeAt := now.Add(time.Minute)
 	reportResp := hub.Request(t, http.MethodPost, project.Base+"/provider-outages", first.runner.Redemption.Credential, tracker.ProviderOutageMutation{
-		Action:      "report",
-		Scope:       outageScope,
-		Kind:        "http_503",
-		Reason:      "provider unavailable",
-		Trigger:     "worker_failure",
-		ObservedAt:  &observedAt,
-		NextProbeAt: &nextProbeAt,
+		Action:     "report",
+		Scope:      outageScope,
+		Kind:       "http_503",
+		Reason:     "provider unavailable",
+		Trigger:    "worker_failure",
+		ObservedAt: &observedAt,
 	})
 	hubfixture.RequireStatus(t, reportResp, http.StatusOK)
+	var reportedOutage tracker.ProviderOutageMutationResponse
+	hubfixture.Decode(t, reportResp, &reportedOutage)
 
-	now = nextProbeAt
+	now = reportedOutage.Outage.NextProbeAt
 	swap := func(o owner) *httptest.ResponseRecorder {
 		t.Helper()
 		return hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(o.lease.ID)+"/renew", o.runner.Redemption.Credential,
@@ -1184,17 +1185,23 @@ func TestProviderPhaseSwapClaimsDueOutageProbe(t *testing.T) {
 
 	wideScope := providercapacity.OutageScope{BackendID: "codex", BackendKind: "codex"}
 	wideObservedAt := now
-	wideNextProbeAt := now
 	wideReportResp := hub.Request(t, http.MethodPost, project.Base+"/provider-outages", first.runner.Redemption.Credential, tracker.ProviderOutageMutation{
-		Action:      "report",
-		Scope:       wideScope,
-		Kind:        "http_503",
-		Reason:      "backend-wide outage",
-		Trigger:     "worker_failure",
-		ObservedAt:  &wideObservedAt,
-		NextProbeAt: &wideNextProbeAt,
+		Action:     "report",
+		Scope:      wideScope,
+		Kind:       "http_503",
+		Reason:     "backend-wide outage",
+		Trigger:    "worker_failure",
+		ObservedAt: &wideObservedAt,
 	})
 	hubfixture.RequireStatus(t, wideReportResp, http.StatusOK)
+	var wideReported tracker.ProviderOutageMutationResponse
+	hubfixture.Decode(t, wideReportResp, &wideReported)
+	hubfixture.RequireStatus(t, hub.Request(t, http.MethodPost, project.Base+"/leases/"+string(first.lease.ID)+"/renew", first.runner.Redemption.Credential,
+		tracker.NativeLeaseMutation{
+			FencingToken: first.lease.FencingToken,
+			TTLSeconds:   600,
+		}), http.StatusOK)
+	now = wideReported.Outage.NextProbeAt
 
 	claimWideSwap := swap(first)
 	hubfixture.RequireStatus(t, claimWideSwap, http.StatusOK)
@@ -1203,15 +1210,13 @@ func TestProviderPhaseSwapClaimsDueOutageProbe(t *testing.T) {
 	wideExpiry := wideClaimedLease.ExpiresAt
 
 	specificObservedAt := now
-	specificNextProbeAt := now.Add(5 * time.Minute)
 	specificReportResp := hub.Request(t, http.MethodPost, project.Base+"/provider-outages", first.runner.Redemption.Credential, tracker.ProviderOutageMutation{
-		Action:      "report",
-		Scope:       outageScope,
-		Kind:        "http_503",
-		Reason:      "provider-specific outage appeared after wide claim",
-		Trigger:     "worker_failure",
-		ObservedAt:  &specificObservedAt,
-		NextProbeAt: &specificNextProbeAt,
+		Action:     "report",
+		Scope:      outageScope,
+		Kind:       "http_503",
+		Reason:     "provider-specific outage appeared after wide claim",
+		Trigger:    "worker_failure",
+		ObservedAt: &specificObservedAt,
 	})
 	hubfixture.RequireStatus(t, specificReportResp, http.StatusOK)
 

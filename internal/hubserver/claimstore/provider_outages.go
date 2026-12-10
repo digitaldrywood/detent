@@ -60,6 +60,7 @@ type ProviderOutageWriter interface {
 	ObserveProviderOutageStatus(context.Context, providercapacity.Outage, ProviderOutageObserved) (providercapacity.Outage, bool, error)
 	ClaimProviderOutageProbe(context.Context, ProviderOutageProbeClaim) (providercapacity.Outage, error)
 	ExtendProviderOutageProbe(context.Context, string, int64, time.Time, time.Time) error
+	RetireProviderOutageProbesByLease(context.Context, string, int64, time.Time) error
 	ReleaseProviderOutageProbe(context.Context, providercapacity.OutageScope, ProviderOutageProbeOwner, time.Time) (providercapacity.Outage, error)
 	DeferProviderOutageProbe(context.Context, ProviderOutageProbeDefer) (providercapacity.Outage, error)
 	ReportProviderOutageProbeFailure(context.Context, providercapacity.Outage, ProviderOutageProbeOwner) (providercapacity.Outage, error)

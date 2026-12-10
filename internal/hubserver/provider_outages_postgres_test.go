@@ -1,6 +1,7 @@
 package hubserver
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -620,5 +621,321 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listAfterSpecificClear)
 	if len(listAfterSpecificClear.Items) != 1 || listAfterSpecificClear.Items[0].Scope != backendWideScope || listAfterSpecificClear.Items[0].Reason != "backend-wide codex outage" {
 		t.Fatalf("replacement read after provider-specific clear = %+v, want preserved backend-wide outage %+v", listAfterSpecificClear.Items, backendWideScope)
+	}
+
+	// Clear remaining outages before verifying stale report backoff, lease release fencing, and kind change expiry recovery.
+	requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action: "clear",
+	}), http.StatusOK)
+
+	// 1. An ordinary outage report from a stale runner must derive NextProbeAt from PostgreSQL's stored attempt count.
+	requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:    "report",
+		Scope:     codexScope,
+		Kind:      "http_503",
+		ErrorType: "provider_outage",
+		Reason:    "503 backoff test",
+	}), http.StatusOK)
+	var backoffOutage tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, nil), &backoffOutage)
+	setNow(backoffOutage.Items[0].NextProbeAt)
+	publishAll()
+
+	// Complete two probe attempts (deferring both) so PostgreSQL holds probe_attempts=2.
+	for attempt := 1; attempt <= 2; attempt++ {
+		attemptIssue := tenantA.create(t, fmt.Sprintf("tenant-a-backoff-%d", attempt))
+		claimRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/claims", runnerA1.redemption.Credential, tracker.NativeClaim{
+			PolicyID:      hubTestPolicy().ID,
+			WorkItemID:    attemptIssue.WorkItemID,
+			MachineID:     runnerA1.binding.MachineID,
+			SessionID:     fmt.Sprintf("backoff-attempt-%d", attempt),
+			TTLSeconds:    90,
+			ProtocolMajor: 2,
+			Capabilities:  []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability, tracker.NativeProviderCapacityCapability},
+			ProviderCandidates: []tracker.NativeCapacityCandidate{{
+				WorkItemID:  attemptIssue.WorkItemID,
+				Revision:    attemptIssue.Revision,
+				Requirement: providercapacity.Requirement{Role: "implement", Backend: "codex", Model: "test-model"},
+			}},
+		})
+		requireNativeStatus(t, claimRec, http.StatusOK)
+		var attemptLease tracker.NativeLease
+		decodeHubResponse(t, claimRec, &attemptLease)
+
+		setNow(getNow().Add(10 * time.Second))
+		publishAll()
+		deferAttemptRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action:          "defer_probe",
+			Scope:           codexScope,
+			ProbeIssueID:    string(attemptIssue.WorkItemID),
+			LeaseID:         attemptLease.ID,
+			FencingToken:    int64(attemptLease.FencingToken),
+			ProbeAttempt:    attempt,
+			LastProbeResult: "failed",
+			LastProbeDetail: fmt.Sprintf("attempt %d failed", attempt),
+		})
+		requireNativeStatus(t, deferAttemptRec, http.StatusOK)
+		var deferAttemptResp tracker.ProviderOutageMutationResponse
+		decodeHubResponse(t, deferAttemptRec, &deferAttemptResp)
+		if deferAttemptResp.Outage == nil || deferAttemptResp.Outage.ProbeAttempts != attempt {
+			t.Fatalf("attempt %d defer = %+v, want ProbeAttempts=%d", attempt, deferAttemptResp.Outage, attempt)
+		}
+		requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/leases/"+string(attemptLease.ID)+"/release", runnerA1.redemption.Credential, tracker.NativeLeaseMutation{
+			FencingToken: attemptLease.FencingToken,
+			Reason:       "released",
+		}), http.StatusNoContent)
+		if attempt == 1 {
+			setNow(deferAttemptResp.Outage.NextProbeAt)
+			publishAll()
+		}
+	}
+
+	reportNow := getNow().Add(time.Second)
+	setNow(reportNow)
+	publishAll()
+	staleDeadline := reportNow.Add(providercapacity.OutageProbeDelayForAttempt(0))
+	wantBackoffDeadline := reportNow.Add(providercapacity.OutageProbeDelayForAttempt(2))
+	staleReportRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:      "report",
+		Scope:       codexScope,
+		Kind:        "http_503",
+		ErrorType:   "provider_outage",
+		Reason:      "stale cache 503 report",
+		NextProbeAt: &staleDeadline,
+	})
+	requireNativeStatus(t, staleReportRec, http.StatusOK)
+	var staleReportResp tracker.ProviderOutageMutationResponse
+	decodeHubResponse(t, staleReportRec, &staleReportResp)
+	if staleReportResp.Outage == nil || !staleReportResp.Outage.NextProbeAt.Equal(wantBackoffDeadline) || staleReportResp.Outage.ProbeAttempts != 2 {
+		t.Fatalf("stale report outage = %+v, want NextProbeAt=%s (20m backoff) ProbeAttempts=2", staleReportResp.Outage, wantBackoffDeadline)
+	}
+
+	// At the stale runner's 5-minute deadline, replacement runner A2 must still see the outage as ineligible.
+	setNow(staleDeadline)
+	publishAll()
+	var listAtStaleDeadline tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listAtStaleDeadline)
+	if len(listAtStaleDeadline.Items) != 1 ||
+		listAtStaleDeadline.Items[0].ProbeEligible ||
+		listAtStaleDeadline.Items[0].ProbeDueReason != "waiting_for_next_probe" ||
+		!listAtStaleDeadline.Items[0].ProbeDueAt.Equal(wantBackoffDeadline) ||
+		listAtStaleDeadline.Items[0].ProbeAttempts != 2 {
+		t.Fatalf("replacement at stale deadline = %+v, want ineligible waiting_for_next_probe due=%s attempts=2", listAtStaleDeadline.Items, wantBackoffDeadline)
+	}
+	issueAtStale := tenantA.create(t, "tenant-a-stale-deadline")
+	if resp := claimFor(tenantA, runnerA2, issueAtStale, "codex", "test-model", "claim-at-stale-deadline"); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("replacement claim at stale runner deadline status = %d, want 409", resp.StatusCode)
+	}
+
+	// 2. Releasing the native item lease before expiry retires the probe and refuses a delayed recovery.
+	setNow(wantBackoffDeadline)
+	publishAll()
+	leaseReleaseClaimRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/claims", runnerA2.redemption.Credential, tracker.NativeClaim{
+		PolicyID:      hubTestPolicy().ID,
+		WorkItemID:    issueAtStale.WorkItemID,
+		MachineID:     runnerA2.binding.MachineID,
+		SessionID:     "probe-release-before-expiry",
+		TTLSeconds:    90,
+		ProtocolMajor: 2,
+		Capabilities:  []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability, tracker.NativeProviderCapacityCapability},
+		ProviderCandidates: []tracker.NativeCapacityCandidate{{
+			WorkItemID:  issueAtStale.WorkItemID,
+			Revision:    issueAtStale.Revision,
+			Requirement: providercapacity.Requirement{Role: "implement", Backend: "codex", Model: "test-model"},
+		}},
+	})
+	requireNativeStatus(t, leaseReleaseClaimRec, http.StatusOK)
+	var releasedLease tracker.NativeLease
+	decodeHubResponse(t, leaseReleaseClaimRec, &releasedLease)
+
+	// Release the lease well before its expiry deadline.
+	setNow(getNow().Add(10 * time.Second))
+	publishAll()
+	requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/leases/"+string(releasedLease.ID)+"/release", runnerA2.redemption.Credential, tracker.NativeLeaseMutation{
+		FencingToken: releasedLease.FencingToken,
+		Reason:       "released",
+	}), http.StatusNoContent)
+
+	// Delayed recovery from the released runner before the original lease deadline must be refused.
+	delayedAfterLeaseReleaseRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:        "recover",
+		Scope:         codexScope,
+		CapacityProbe: true,
+		ProbeIssueID:  string(issueAtStale.WorkItemID),
+		LeaseID:       releasedLease.ID,
+		FencingToken:  int64(releasedLease.FencingToken),
+		ProbeAttempt:  3,
+	})
+	if delayedAfterLeaseReleaseRec.Code != http.StatusConflict {
+		t.Fatalf("delayed recover after lease release status = %d, want 409 (body=%s)", delayedAfterLeaseReleaseRec.Code, delayedAfterLeaseReleaseRec.Body.String())
+	}
+	var listAfterLeaseRelease tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, nil), &listAfterLeaseRelease)
+	if len(listAfterLeaseRelease.Items) != 1 || listAfterLeaseRelease.Items[0].ProbeIssueID != "" || listAfterLeaseRelease.Items[0].ProbeLeaseID != "" {
+		t.Fatalf("outage after lease release and delayed recover = %+v, want unowned surviving outage", listAfterLeaseRelease.Items)
+	}
+
+	// 3. Ordinary metered capacity report replacing a claimed HTTP 503 outage kind allows live status read and recovery at expiry.
+	kindChangeIssue := tenantA.create(t, "tenant-a-kind-change-1")
+	kindClaimRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/claims", runnerA1.redemption.Credential, tracker.NativeClaim{
+		PolicyID:      hubTestPolicy().ID,
+		WorkItemID:    kindChangeIssue.WorkItemID,
+		MachineID:     runnerA1.binding.MachineID,
+		SessionID:     "probe-kind-change-1",
+		TTLSeconds:    90,
+		ProtocolMajor: 2,
+		Capabilities:  []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability, tracker.NativeProviderCapacityCapability},
+		ProviderCandidates: []tracker.NativeCapacityCandidate{{
+			WorkItemID:  kindChangeIssue.WorkItemID,
+			Revision:    kindChangeIssue.Revision,
+			Requirement: providercapacity.Requirement{Role: "implement", Backend: "codex", Model: "test-model"},
+		}},
+	})
+	requireNativeStatus(t, kindClaimRec, http.StatusOK)
+	var kindChangeLease tracker.NativeLease
+	decodeHubResponse(t, kindClaimRec, &kindChangeLease)
+
+	setNow(getNow().Add(10 * time.Second))
+	publishAll()
+	meteredResetAt := getNow().Add(30 * time.Minute)
+	meteredReplaceRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:    "report",
+		Scope:     codexScope,
+		Kind:      "usage_limit",
+		ErrorType: "usage_limit",
+		Billing:   "metered",
+		Reason:    "metered quota exhausted while 503 probe active",
+		ResetAt:   &meteredResetAt,
+	})
+	requireNativeStatus(t, meteredReplaceRec, http.StatusOK)
+	var meteredReplaceResp tracker.ProviderOutageMutationResponse
+	decodeHubResponse(t, meteredReplaceRec, &meteredReplaceResp)
+	if meteredReplaceResp.Outage == nil ||
+		meteredReplaceResp.Outage.Kind != "usage_limit" ||
+		meteredReplaceResp.Outage.ProbeIssueID != string(kindChangeIssue.WorkItemID) ||
+		meteredReplaceResp.Outage.ProbeDueReason != "waiting_for_provider_status" {
+		t.Fatalf("metered replacement of claimed 503 = %+v, want kind=usage_limit preserving active probe owner", meteredReplaceResp.Outage)
+	}
+
+	// Before expiry, live-status recovery must not bypass the active probe owner.
+	beforeExpiryDet := meteredReplaceResp.Outage.DetectedAt
+	beforeExpiryAtt := meteredReplaceResp.Outage.ProbeAttempts
+	beforeExpiryUpd := meteredReplaceResp.Outage.UpdatedAt
+	beforeExpiryRecover := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:                "recover",
+		Scope:                 codexScope,
+		CapacityProbe:         false,
+		ExpectedDetectedAt:    &beforeExpiryDet,
+		ExpectedProbeAttempts: &beforeExpiryAtt,
+		ExpectedUpdatedAt:     &beforeExpiryUpd,
+	})
+	if beforeExpiryRecover.Code != http.StatusConflict {
+		t.Fatalf("live-status recover before probe expiry status = %d, want 409 (body=%s)", beforeExpiryRecover.Code, beforeExpiryRecover.Body.String())
+	}
+
+	// At expiry (owner exited), replacement runner A2 reads waiting_for_provider_status and can record observe_status and recover.
+	setNow(kindChangeLease.ExpiresAt)
+	publishAll()
+	var listAtKindExpiry tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listAtKindExpiry)
+	if len(listAtKindExpiry.Items) != 1 ||
+		listAtKindExpiry.Items[0].Kind != "usage_limit" ||
+		listAtKindExpiry.Items[0].ProbeIssueID != string(kindChangeIssue.WorkItemID) ||
+		listAtKindExpiry.Items[0].ProbeDueReason != "waiting_for_provider_status" {
+		t.Fatalf("outage at kind-change expiry = %+v, want kind=usage_limit with expired probe owner", listAtKindExpiry.Items)
+	}
+	expiredObs := listAtKindExpiry.Items[0]
+	expiredDet := expiredObs.DetectedAt
+	expiredAtt := expiredObs.ProbeAttempts
+	expiredUpd := expiredObs.UpdatedAt
+	obsAtExpiryRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:                "observe_status",
+		Scope:                 codexScope,
+		QuotaReadUnsupported:  false,
+		LastProbeResult:       "status_exhausted",
+		LastProbeDetail:       "replacement live status read at expiry",
+		ExpectedDetectedAt:    &expiredDet,
+		ExpectedProbeAttempts: &expiredAtt,
+		ExpectedUpdatedAt:     &expiredUpd,
+	})
+	requireNativeStatus(t, obsAtExpiryRec, http.StatusOK)
+	var obsAtExpiryResp tracker.ProviderOutageMutationResponse
+	decodeHubResponse(t, obsAtExpiryRec, &obsAtExpiryResp)
+	if obsAtExpiryResp.Outage == nil ||
+		obsAtExpiryResp.Outage.ProbeIssueID != "" ||
+		obsAtExpiryResp.Outage.ProbeLeaseID != "" ||
+		obsAtExpiryResp.Outage.ProbeAttempts != expiredAtt+1 ||
+		obsAtExpiryResp.Outage.LastProbeResult != "status_exhausted" {
+		t.Fatalf("observe_status at expiry = %+v, want cleared probe owner and incremented attempts", obsAtExpiryResp.Outage)
+	}
+
+	// Also verify direct live-status recover succeeds at expiry when kind changed from claimed 503 to metered usage_limit.
+	requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action: "clear",
+	}), http.StatusOK)
+	requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:    "report",
+		Scope:     codexScope,
+		Kind:      "http_503",
+		ErrorType: "provider_outage",
+		Reason:    "503 before direct recovery kind change",
+	}), http.StatusOK)
+	var secondKindList tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, nil), &secondKindList)
+	setNow(secondKindList.Items[0].NextProbeAt)
+	publishAll()
+	kindRecoverIssue := tenantA.create(t, "tenant-a-kind-change-recover")
+	kindRecoverClaimRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/claims", runnerA1.redemption.Credential, tracker.NativeClaim{
+		PolicyID:      hubTestPolicy().ID,
+		WorkItemID:    kindRecoverIssue.WorkItemID,
+		MachineID:     runnerA1.binding.MachineID,
+		SessionID:     "probe-kind-change-recover",
+		TTLSeconds:    90,
+		ProtocolMajor: 2,
+		Capabilities:  []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability, tracker.NativeProviderCapacityCapability},
+		ProviderCandidates: []tracker.NativeCapacityCandidate{{
+			WorkItemID:  kindRecoverIssue.WorkItemID,
+			Revision:    kindRecoverIssue.Revision,
+			Requirement: providercapacity.Requirement{Role: "implement", Backend: "codex", Model: "test-model"},
+		}},
+	})
+	requireNativeStatus(t, kindRecoverClaimRec, http.StatusOK)
+	var kindRecoverLease tracker.NativeLease
+	decodeHubResponse(t, kindRecoverClaimRec, &kindRecoverLease)
+
+	setNow(getNow().Add(10 * time.Second))
+	publishAll()
+	meteredResetAt2 := getNow().Add(30 * time.Minute)
+	meteredReplace2Rec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:    "report",
+		Scope:     codexScope,
+		Kind:      "usage_limit",
+		ErrorType: "usage_limit",
+		Billing:   "metered",
+		Reason:    "metered quota exhausted before expiry recovery",
+		ResetAt:   &meteredResetAt2,
+	})
+	requireNativeStatus(t, meteredReplace2Rec, http.StatusOK)
+	var meteredReplace2Resp tracker.ProviderOutageMutationResponse
+	decodeHubResponse(t, meteredReplace2Rec, &meteredReplace2Resp)
+
+	setNow(kindRecoverLease.ExpiresAt)
+	publishAll()
+	recDet := meteredReplace2Resp.Outage.DetectedAt
+	recAtt := meteredReplace2Resp.Outage.ProbeAttempts
+	recUpd := meteredReplace2Resp.Outage.UpdatedAt
+	liveRecoverAtExpiryRec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, tracker.ProviderOutageMutation{
+		Action:                "recover",
+		Scope:                 codexScope,
+		CapacityProbe:         false,
+		ExpectedDetectedAt:    &recDet,
+		ExpectedProbeAttempts: &recAtt,
+		ExpectedUpdatedAt:     &recUpd,
+	})
+	requireNativeStatus(t, liveRecoverAtExpiryRec, http.StatusOK)
+	var listAfterKindRecover tracker.ProviderOutageList
+	decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &listAfterKindRecover)
+	if len(listAfterKindRecover.Items) != 0 {
+		t.Fatalf("outages after live-status recovery at kind-change expiry = %+v, want empty", listAfterKindRecover.Items)
 	}
 }

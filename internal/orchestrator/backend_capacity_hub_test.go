@@ -113,7 +113,7 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		if !ok {
 			return tracker.ProviderOutageMutationResponse{ServerTime: now}, nil
 		}
-		if outage.ProbeIssueID != "" {
+		if outage.ProbeClaimActive(now) {
 			eval := outage.EvaluateProbe(now)
 			return tracker.ProviderOutageMutationResponse{Outage: &eval, ServerTime: now}, nil
 		}
@@ -127,6 +127,12 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		if mutation.ObservedAt != nil && !mutation.ObservedAt.IsZero() {
 			observedAt = mutation.ObservedAt.UTC()
 		}
+		outage.ProbeIssueID = ""
+		outage.ProbeRunnerID = ""
+		outage.ProbeLeaseID = ""
+		outage.ProbeFencingToken = 0
+		outage.ProbeClaimedAt = time.Time{}
+		outage.ProbeExpiresAt = time.Time{}
 		outage.LastProbeAt = observedAt
 		outage.QuotaReadUnsupported = mutation.QuotaReadUnsupported
 		if mutation.NextProbeAt != nil && !mutation.NextProbeAt.IsZero() {
@@ -177,7 +183,7 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 			}
 		}
 		if outage, ok := m.outages[key]; ok && !mutation.CapacityProbe {
-			if outage.ProbeIssueID != "" ||
+			if outage.ProbeClaimActive(now) ||
 				(mutation.ExpectedDetectedAt != nil && !outage.DetectedAt.Equal(mutation.ExpectedDetectedAt.UTC())) ||
 				(mutation.ExpectedProbeAttempts != nil && outage.ProbeAttempts != *mutation.ExpectedProbeAttempts) ||
 				(mutation.ExpectedUpdatedAt != nil && !outage.UpdatedAt.Equal(mutation.ExpectedUpdatedAt.UTC())) {
@@ -1157,6 +1163,121 @@ func TestBackendCapacityDispatchFollowsHubOutagePrecedence(t *testing.T) {
 				if paused != tc.wantPaused || key != tc.wantSelectedKey {
 					t.Fatalf("iteration %d: backendCapacityDispatch = (key=%q, paused=%t), want (key=%q, paused=%t)",
 						i, key, paused, tc.wantSelectedKey, tc.wantPaused)
+				}
+			}
+		})
+	}
+}
+
+func TestOrchestratorRefreshBackendCapacityReadsLiveStatusAfterKindChangeExpiry(t *testing.T) {
+	t.Parallel()
+
+	baseTime := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	scope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	cfg := normalizeConfig(Config{
+		BillingMode:  "metered",
+		ActiveStates: []string{"Todo", "In Progress"},
+	})
+
+	tests := []struct {
+		name             string
+		statusAvailable  bool
+		statusExhausted  bool
+		wantOutageActive bool
+		wantLastResult   string
+	}{
+		{
+			name:             "exhausted_live_status_clears_expired_probe_and_records_observation",
+			statusAvailable:  false,
+			statusExhausted:  true,
+			wantOutageActive: true,
+			wantLastResult:   "status_exhausted",
+		},
+		{
+			name:             "available_live_status_recovers_outage_at_expiry",
+			statusAvailable:  true,
+			statusExhausted:  false,
+			wantOutageActive: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			current := baseTime
+			clock := func() time.Time { return current }
+			probeClaimedAt := baseTime
+			probeExpiresAt := baseTime.Add(90 * time.Second)
+			hub := &memoryHubProviderOutageScheduling{
+				now: clock,
+				outages: map[string]providercapacity.Outage{
+					scope.Key(): {
+						Scope:             providerScopeFromBackend(scope),
+						Kind:              "usage_limit",
+						Reason:            "metered quota replaced claimed 503",
+						DetectedAt:        baseTime.Add(-5 * time.Minute),
+						LastObservedAt:    baseTime.Add(10 * time.Second),
+						ResumeAt:          baseTime.Add(30 * time.Minute),
+						LastProbeAt:       probeClaimedAt,
+						LastProbeResult:   "in_progress",
+						ProbeAttempts:     1,
+						ProbeIssueID:      "wi_exited_owner",
+						ProbeRunnerID:     "runner_1",
+						ProbeLeaseID:      "lease_1",
+						ProbeFencingToken: 7,
+						ProbeClaimedAt:    probeClaimedAt,
+						ProbeExpiresAt:    probeExpiresAt,
+						UpdatedAt:         baseTime.Add(10 * time.Second),
+					},
+				},
+			}
+			reads := 0
+			controller := backendCapacityTestController{
+				scope: scope,
+				read: func(context.Context, backendcapacity.Scope, time.Time) (runpkg.CapacityObservation, error) {
+					reads++
+					return runpkg.CapacityObservation{
+						Status: runpkg.CapacityStatus{
+							Available: tc.statusAvailable,
+							Exhausted: tc.statusExhausted,
+							Detail:    "live status read",
+						},
+					}, nil
+				},
+			}
+			replacement := &Orchestrator{
+				cfg:                cfg,
+				scheduling:         hub,
+				capacityController: controller,
+				capacityReader:     controller,
+				now:                clock,
+			}
+			state := newState(cfg)
+
+			// Before expiry, replacement must not perform live status read while active owner holds the probe.
+			current = baseTime.Add(30 * time.Second)
+			replacement.refreshBackendCapacity(t.Context(), &state, current)
+			if reads != 0 {
+				t.Fatalf("live status reads before expiry = %d, want 0", reads)
+			}
+			beforeExpiry := state.BackendOutages[scope.Key()]
+			if beforeExpiry.ProbeIssueID != "wi_exited_owner" || beforeExpiry.ProbeDueReason != "waiting_for_provider_status" {
+				t.Fatalf("outage before expiry = %+v, want preserved owner wi_exited_owner and waiting_for_provider_status", beforeExpiry)
+			}
+
+			// At expiry (90s, still shorter than 5m backendCapacityProbeDelay), replacement must perform the live status read.
+			current = probeExpiresAt
+			replacement.refreshBackendCapacity(t.Context(), &state, current)
+			if reads != 1 {
+				t.Fatalf("live status reads at expiry = %d, want 1", reads)
+			}
+			got, active := state.BackendOutages[scope.Key()]
+			if active != tc.wantOutageActive {
+				t.Fatalf("outage active = %t, want %t (outage=%+v)", active, tc.wantOutageActive, got)
+			}
+			if tc.wantOutageActive {
+				if got.ProbeIssueID != "" || got.ProbeLeaseID != "" || got.ProbeAttempts != 2 || got.LastProbeResult != tc.wantLastResult {
+					t.Fatalf("outage after observe_status at expiry = %+v, want cleared owner, attempts=2, result=%q", got, tc.wantLastResult)
 				}
 			}
 		})

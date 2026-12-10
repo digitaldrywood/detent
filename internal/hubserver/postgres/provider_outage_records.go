@@ -196,7 +196,7 @@ func (s *session) UpsertProviderOutage(ctx context.Context, outage providercapac
 		reason=EXCLUDED.reason,
 		trigger=EXCLUDED.trigger,
 		detected_at=LEAST(provider_outages.detected_at,EXCLUDED.detected_at),
-		last_observed_at=EXCLUDED.last_observed_at,
+		last_observed_at=GREATEST(provider_outages.last_observed_at,EXCLUDED.last_observed_at),
 		reset_at=EXCLUDED.reset_at,
 		resume_at=EXCLUDED.resume_at,
 		next_probe_at=CASE
@@ -316,6 +316,12 @@ func (s *session) ObserveProviderOutageStatus(ctx context.Context, outage provid
 			last_probe_result=$8,
 			last_probe_detail=$11,
 			probe_attempts=$10,
+			probe_issue_id='',
+			probe_runner_id='',
+			probe_lease_id='',
+			probe_fencing_token=0,
+			probe_claimed_at=NULL,
+			probe_expires_at=NULL,
 			quota_read_unsupported=$12,
 			updated_at=GREATEST(updated_at,$9)
 		WHERE organization_id=$1
@@ -325,7 +331,7 @@ func (s *session) ObserveProviderOutageStatus(ctx context.Context, outage provid
 			AND detected_at=$5
 			AND probe_attempts=$13
 			AND updated_at=$14
-			AND probe_issue_id=''
+			AND (probe_issue_id='' OR (probe_expires_at IS NOT NULL AND probe_expires_at<=$9))
 		RETURNING `+providerOutageColumns,
 		s.organization,
 		scope.BackendID,
@@ -438,6 +444,28 @@ func (s *session) ExtendProviderOutageProbe(ctx context.Context, leaseID string,
 		SET probe_expires_at=$4,updated_at=$5
 		WHERE organization_id=$1 AND probe_lease_id=$2 AND probe_fencing_token=$3 AND probe_issue_id<>'' AND (probe_expires_at IS NULL OR probe_expires_at>$5)`,
 		s.organization, leaseID, fencingToken, recordTime(expiresAt), recordTime(now))
+	return mapError(ctx, err)
+}
+
+func (s *session) RetireProviderOutageProbesByLease(ctx context.Context, leaseID string, fencingToken int64, now time.Time) error {
+	leaseID = clampString(leaseID, 128)
+	if leaseID == "" || fencingToken <= 0 || now.IsZero() {
+		return nil
+	}
+	_, err := s.db.Exec(ctx, `UPDATE provider_outages
+		SET probe_issue_id='',
+			probe_runner_id='',
+			probe_lease_id='',
+			probe_fencing_token=0,
+			probe_claimed_at=NULL,
+			probe_expires_at=NULL,
+			next_probe_at=CASE WHEN resume_at IS NOT NULL AND resume_at>$4 THEN $4 ELSE next_probe_at END,
+			updated_at=$4
+		WHERE organization_id=$1
+			AND probe_lease_id=$2
+			AND probe_fencing_token=$3
+			AND probe_issue_id<>''`,
+		s.organization, leaseID, fencingToken, recordTime(now))
 	return mapError(ctx, err)
 }
 
@@ -640,7 +668,7 @@ func (s *session) RecoverProviderOutage(ctx context.Context, scope providercapac
 			AND (
 				(
 					NOT $5
-					AND probe_issue_id=''
+					AND (probe_issue_id='' OR (probe_expires_at IS NOT NULL AND probe_expires_at<=$11))
 					AND detected_at=$12
 					AND probe_attempts=$13
 					AND updated_at=$14
