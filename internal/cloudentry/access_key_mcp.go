@@ -12,6 +12,7 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/cloudentry/tenantcall"
 	"github.com/digitaldrywood/detent/internal/mcp"
 	"github.com/digitaldrywood/detent/internal/mutation"
 	"github.com/digitaldrywood/detent/internal/operatoradmin"
@@ -23,14 +24,7 @@ type accessKeyConnection struct{ hash string }
 type accessKeyContext struct{}
 type accessKeyExecutor struct{ service *Service }
 
-type tenantPendingError struct {
-	status  int
-	refusal apikey.Refusal
-}
-
-func (e *tenantPendingError) Error() string { return e.refusal.Error() }
-
-func (e *tenantPendingError) Unwrap() error { return &e.refusal }
+type tenantPendingError = tenantcall.PendingError
 
 func (s *Service) registerKeyMCP() {
 	s.keyMCP = mcp.NewHTTPHandler(accessKeyExecutor{s}, s.config.Build.Version, mcp.HTTPConfig{Logger: s.config.Logger, Principal: func(request *http.Request) operatortool.Identity {
@@ -134,27 +128,7 @@ func (s *Service) keyTenantCall(ctx context.Context, key accessKey, org Organiza
 	if err != nil {
 		return nil, err
 	}
-	if status >= http.StatusInternalServerError {
-		var refusal apikey.Refusal
-		if json.Unmarshal(raw, &refusal) == nil && (refusal.Code == "pending" || refusal.Code == "not_ready") {
-			return nil, &tenantPendingError{status: status, refusal: apikey.Refusal{Code: refusal.Code, Message: "The requested tenant data is not ready; retry this call"}}
-		}
-		return nil, tenantauth.ErrUnavailable
-	}
-	if status == http.StatusUnprocessableEntity {
-		var request operatortool.RequestError
-		if json.Unmarshal(raw, &request) == nil && request.Code != "" && request.Message != "" {
-			return nil, &request
-		}
-	}
-	if status != http.StatusOK {
-		var refusal apikey.Refusal
-		if json.Unmarshal(raw, &refusal) == nil && refusal.Code != "" {
-			return nil, &refusal
-		}
-		return nil, &apikey.Refusal{Code: "tenant_unavailable", Message: "The target organization could not execute this call"}
-	}
-	return raw, nil
+	return tenantcall.DecodeKeyCallResponse(status, raw)
 }
 
 func (accessKeyExecutor) OrganizationSelectors() bool { return true }
@@ -258,37 +232,11 @@ func (e accessKeyExecutor) Execute(ctx context.Context, call operatortool.Call) 
 		}
 		return operatortool.Result{}, errors.Join(tenantauth.ErrUnavailable, err)
 	}
-	definition, found := operatortool.Lookup(call.Name)
-	if !found {
-		return operatortool.Result{}, operatortool.ErrUnknownTool
-	}
-	var schema struct {
-		Properties map[string]json.RawMessage `json:"properties"`
-	}
-	if err := json.Unmarshal(definition.InputSchema, &schema); err != nil {
-		return operatortool.Result{}, err
-	}
-	if _, needsOrg := schema.Properties["organization_id"]; !needsOrg {
-		delete(args, "organization_id")
-	}
-	arguments, err := json.Marshal(args)
+	payload, arguments, err := tenantcall.BuildKeyCallPayload(call, args, key.ID, key.Name, operatortool.CurrentConnection(ctx))
 	if err != nil {
 		return operatortool.Result{}, err
 	}
-	connection := operatortool.CurrentConnection(ctx)
-	clientName := ""
-	if operatortool.IsThreadTool(call.Name) {
-		clientName = connection.Client
-		if clientName == "" {
-			clientName = key.Name
-		}
-	}
-	raw, err := e.service.keyTenantCall(ctx, key, org, "/internal/v1/keys/call", struct {
-		Name         string          `json:"name"`
-		Arguments    json.RawMessage `json:"arguments"`
-		ConnectionID string          `json:"connection_id"`
-		ClientName   string          `json:"client_name,omitempty"`
-	}{call.Name, arguments, key.ID + ":" + connection.ID, clientName})
+	raw, err := e.service.keyTenantCall(ctx, key, org, "/internal/v1/keys/call", payload)
 	if err != nil {
 		return operatortool.Result{}, err
 	}
@@ -356,19 +304,7 @@ func (e accessKeyExecutor) revalidateWaitAccess(ctx context.Context, org Organiz
 	if err != nil {
 		return err
 	}
-	if claims.Key == nil || !apikey.HasScope([]string{string(claims.Key.Permission)}, apikey.ScopeRead) {
-		return &apikey.Refusal{Code: "key_permission_denied", Message: "The key permission does not allow this call"}
-	}
-	var projectID string
-	if rawProject, ok := args["project_id"]; ok {
-		if err := json.Unmarshal(rawProject, &projectID); err != nil {
-			return operatortool.ErrInvalidArguments
-		}
-	}
-	if projectID != "" && !claims.Key.Allows(projectID) {
-		return &apikey.Refusal{Code: "key_project_denied", Message: "The project is outside this key's access context"}
-	}
-	return nil
+	return tenantcall.ValidateWaitAccessClaims(claims, args)
 }
 
 func (s *Service) keyOrganizationsJSON(c echo.Context) error {
