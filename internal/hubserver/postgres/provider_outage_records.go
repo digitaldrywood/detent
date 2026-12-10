@@ -621,13 +621,13 @@ func (s *session) ReportProviderOutageProbeFailure(ctx context.Context, outage p
 		updatedAt = outage.LastObservedAt
 	}
 	row, err := scanProviderOutage(s.db.QueryRow(ctx, `UPDATE provider_outages
-		SET kind=$5,
-			reason=$6,
-			trigger=$7,
-			last_observed_at=$8,
-			reset_at=$9,
-			resume_at=$10,
-			next_probe_at=$11,
+		SET kind=CASE WHEN last_observed_at<=$8 THEN $5 ELSE kind END,
+			reason=CASE WHEN last_observed_at<=$8 THEN $6 ELSE reason END,
+			trigger=CASE WHEN last_observed_at<=$8 THEN $7 ELSE trigger END,
+			last_observed_at=GREATEST(last_observed_at,$8),
+			reset_at=CASE WHEN last_observed_at<=$8 THEN $9 ELSE reset_at END,
+			resume_at=CASE WHEN last_observed_at<=$8 THEN $10 ELSE resume_at END,
+			next_probe_at=CASE WHEN last_observed_at<=$8 THEN $11 ELSE next_probe_at END,
 			last_probe_at=$12,
 			last_probe_result=$13,
 			last_probe_detail=$14,
@@ -638,7 +638,7 @@ func (s *session) ReportProviderOutageProbeFailure(ctx context.Context, outage p
 			probe_fencing_token=0,
 			probe_claimed_at=NULL,
 			probe_expires_at=NULL,
-			updated_at=$15
+			updated_at=GREATEST(updated_at,$15)
 		WHERE organization_id=$1
 			AND backend_id=$2
 			AND backend_kind=$3

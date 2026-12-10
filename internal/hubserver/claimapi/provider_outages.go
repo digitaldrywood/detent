@@ -135,13 +135,10 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 			priorLastProbeAt := existing.LastProbeAt
 			priorNextProbeAt := existing.NextProbeAt
 			priorResumeAt := existing.ResumeAt
-			if found && observedAt.Before(existing.LastObservedAt) {
-				if !mutation.CapacityProbe {
-					evaluated := existing.EvaluateProbe(now)
-					response.Outage = &evaluated
-					return nil
-				}
-				observedAt = existing.LastObservedAt
+			if !mutation.CapacityProbe && found && observedAt.Before(existing.LastObservedAt) {
+				evaluated := existing.EvaluateProbe(now)
+				response.Outage = &evaluated
+				return nil
 			}
 			if mutation.CapacityProbe {
 				if !found {

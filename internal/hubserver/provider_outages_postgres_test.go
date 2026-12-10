@@ -1,6 +1,7 @@
 package hubserver
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -1220,6 +1221,81 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		issue := tenantA.create(t, "tenant-a-waiting-after-delayed-503")
 		if resp := claimFor(tenantA, runnerA2, issue, "codex", "test-model", "claim-after-delayed-503"); resp.StatusCode != http.StatusConflict {
 			t.Fatalf("replacement canary claim after delayed 503 = %d, want 409", resp.StatusCode)
+		}
+	})
+
+	t.Run("older failure from active probe preserves newer metered decision", func(t *testing.T) {
+		requireNativeStatus(t, performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action: "clear",
+		}), http.StatusOK)
+		initial := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action: "report", Scope: codexScope, Kind: "http_503", ErrorType: "provider_outage",
+		})
+		requireNativeStatus(t, initial, http.StatusOK)
+		var reported tracker.ProviderOutageMutationResponse
+		decodeHubResponse(t, initial, &reported)
+		setNow(reported.Outage.NextProbeAt)
+		publishAll()
+
+		probeIssue := tenantA.create(t, "tenant-a-delayed-active-probe")
+		claim := claimFor(tenantA, runnerA1, probeIssue, "codex", "test-model", "active-probe-before-metered")
+		defer claim.Body.Close()
+		if claim.StatusCode != http.StatusOK {
+			t.Fatalf("initial canary claim = %d, want 200", claim.StatusCode)
+		}
+		var lease tracker.NativeLease
+		if err := json.NewDecoder(claim.Body).Decode(&lease); err != nil {
+			t.Fatal(err)
+		}
+
+		failedAt := getNow().Add(time.Second)
+		meteredAt := failedAt.Add(time.Second)
+		setNow(meteredAt)
+		resetAt := meteredAt.Add(time.Hour)
+		metered := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, tracker.ProviderOutageMutation{
+			Action: "report", Scope: codexScope, Kind: "usage_limit", ErrorType: "usage_limit", Billing: "metered",
+			Reason: "newer metered exhaustion", Trigger: "provider_status", ResetAt: &resetAt,
+		})
+		requireNativeStatus(t, metered, http.StatusOK)
+		var meteredDecision tracker.ProviderOutageMutationResponse
+		decodeHubResponse(t, metered, &meteredDecision)
+		if meteredDecision.Outage == nil || meteredDecision.Outage.ProbeLeaseID != string(lease.ID) {
+			t.Fatalf("metered report did not preserve active probe lease: %+v", meteredDecision.Outage)
+		}
+
+		setNow(meteredAt.Add(time.Second))
+		result := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runnerA1.redemption.Credential, tracker.ProviderOutageMutation{
+			Action: "report", Scope: codexScope, CapacityProbe: true, Kind: "http_503", ErrorType: "provider_outage",
+			Reason: "delayed probe 503", ObservedAt: &failedAt, ProbeIssueID: string(probeIssue.WorkItemID),
+			LeaseID: lease.ID, FencingToken: int64(lease.FencingToken), ProbeAttempt: 1,
+		})
+		requireNativeStatus(t, result, http.StatusOK)
+		var finished tracker.ProviderOutageMutationResponse
+		decodeHubResponse(t, result, &finished)
+		want := *meteredDecision.Outage
+		got := finished.Outage
+		if got == nil || got.Kind != want.Kind || got.Reason != want.Reason || got.Trigger != want.Trigger ||
+			!got.LastObservedAt.Equal(want.LastObservedAt) || !got.ResetAt.Equal(want.ResetAt) ||
+			!got.ResumeAt.Equal(want.ResumeAt) || !got.NextProbeAt.Equal(want.NextProbeAt) ||
+			got.ProbeLeaseID != "" || got.ProbeIssueID != "" || got.ProbeFencingToken != 0 ||
+			got.ProbeAttempts != want.ProbeAttempts || !got.LastProbeAt.Equal(failedAt) ||
+			got.LastProbeResult != "capacity_exhausted" || got.LastProbeDetail != "delayed probe 503" {
+			t.Errorf("finalized probe = %+v, want retained metered decision %+v with failure recorded and ownership cleared", got, want)
+		}
+
+		setNow(meteredAt.Add(10 * time.Minute))
+		publishAll()
+		var replacement tracker.ProviderOutageList
+		decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &replacement)
+		if len(replacement.Items) != 1 || replacement.Items[0].ProbeEligible ||
+			replacement.Items[0].ProbeDueReason != "waiting_for_provider_status" ||
+			!replacement.Items[0].ProbeDueAt.Equal(want.ResumeAt) ||
+			replacement.Items[0].ProbeExplanation == "" {
+			t.Errorf("replacement at the former 503 deadline = %+v, want waiting_for_provider_status at %s", replacement.Items, want.ResumeAt)
+		}
+		issue := tenantA.create(t, "tenant-a-replacement-after-delayed-probe")
+		if resp := claimFor(tenantA, runnerA2, issue, "codex", "test-model", "replacement-after-delayed-probe"); resp.StatusCode != http.StatusConflict {
+			t.Fatalf("replacement claim after delayed probe failure = %d, want 409", resp.StatusCode)
 		}
 	})
 
