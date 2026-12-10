@@ -100,12 +100,12 @@ fi
 if [ "${lintcache_mb:-0}" -gt 2048 ]; then
   rm -rf "$GOLANGCI_LINT_CACHE"
 fi
-rm -rf /home/sprite/detent/tmp/fanout.* 2>/dev/null || true
+rm -rf /home/sprite/detent/tmp/fanout.* /dev/shm/detent-fanout.* 2>/dev/null || true
 mkdir -p -m 700 "$GOCACHE" "$GOLANGCI_LINT_CACHE" "$DETENT_TOOLS_CACHE" "$XDG_CACHE_HOME" /home/sprite/detent/tmp
 cd /home/sprite/detent
 git gc --auto --quiet || true
 git fetch origin "+refs/heads/$DETENT_BRANCH:refs/remotes/origin/$DETENT_BRANCH"
-out=$(mktemp -d /home/sprite/detent/tmp/fanout.XXXXXX)
+out=$(mktemp -d /dev/shm/detent-fanout.XXXXXX)
 chmod 700 "$out"
 wt="$out/source"
 export TMPDIR="$out/tmp"
