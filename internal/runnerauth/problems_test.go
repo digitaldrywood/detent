@@ -125,6 +125,11 @@ func TestProblemDetails(t *testing.T) {
 		{"curl --proxy-user basic auth", "+ curl --proxy-user proxy:pxpass9 https://example.com\nError: MODULE_NOT_FOUND", "pxpass9", "MODULE_NOT_FOUND"},
 		{"curl -U basic auth", "+ curl -U proxy:pxpass8 https://example.com\nError: MODULE_NOT_FOUND", "pxpass8", "MODULE_NOT_FOUND"},
 		{"non-credential -u flag preserved", "+ git push -u origin main\nError: MODULE_NOT_FOUND", "", "origin"},
+		{"curl --cookie quoted session", "+ curl --cookie 'session=short123' https://example.com\nError: MODULE_NOT_FOUND", "short123", "MODULE_NOT_FOUND"},
+		{"curl --cookie= session", "+ curl --cookie=session=ckeq123 https://example.com\nError: MODULE_NOT_FOUND", "ckeq123", "MODULE_NOT_FOUND"},
+		{"curl --cookie double-quoted session", `+ curl --cookie "session=ckdq123" https://example.com` + "\nError: MODULE_NOT_FOUND", "ckdq123", "MODULE_NOT_FOUND"},
+		{"curl -b quoted session", "+ curl -b 'session=ckshort456' https://example.com\nError: MODULE_NOT_FOUND", "ckshort456", "MODULE_NOT_FOUND"},
+		{"non-credential -b flag preserved", "+ git checkout -b feature-branch\nError: MODULE_NOT_FOUND", "", "feature-branch"},
 		{"bounded", strings.Repeat("error ", 600), "", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {

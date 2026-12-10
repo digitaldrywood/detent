@@ -632,6 +632,58 @@ func TestRunnerSetupSelectedCheckoutAndReuse(t *testing.T) {
 		})
 	}
 
+	t.Run("matching head with ignored local helper absent from commit", func(t *testing.T) {
+		repo := initWorkflowSourceRepo(t)
+		writeFile := func(dir, rel, content string) {
+			t.Helper()
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		writeFile(repo, ".gitignore", "dist/\n")
+		writeFile(repo, "WORKFLOW.md", "---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: tools/scripts/runner-setup.sh\n  shell: sh\n---\nRun work.\n")
+		writeFile(repo, "package.json", `{"name":"example","version":"2.0.0"}`)
+		writeFile(repo, "tools/scripts/runner-setup.sh", "#!/bin/sh\nset -eu\nif [ ! -f dist/setup.js ]; then echo 'MODULE_NOT_FOUND: dist/setup.js' >&2; exit 1; fi\nsh dist/setup.js\n")
+		runWorkflowSourceGit(t, repo, "add", ".gitignore", "WORKFLOW.md", "package.json", "tools/scripts/runner-setup.sh")
+		runWorkflowSourceGit(t, repo, "commit", "-m", "commit hook without ignored dist helper")
+		expectedHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD"))
+
+		ignoredHelper := filepath.Join(repo, "dist", "setup.js")
+		ignoredContent := "#!/bin/sh\necho local-ignored-helper\n"
+		writeFile(repo, "dist/setup.js", ignoredContent)
+		if status := strings.TrimSpace(runWorkflowSourceGit(t, repo, "status", "--porcelain=v1")); status != "" {
+			t.Fatalf("expected empty porcelain status with ignored helper, status = %q", status)
+		}
+
+		cfg := globalconfig.Project{
+			ID:          "project-matching-head-ignored-helper",
+			Workdir:     repo,
+			Workflow:    "WORKFLOW.md",
+			WorkflowRef: "HEAD",
+		}
+		localStore := &memoryRunnerSetupStore{}
+		setup := NewRunnerSetup("runner-one", localStore, nil)
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("expected Prepare to fail when dist/setup.js is absent from selected commit")
+		}
+		if !strings.Contains(err.Error(), "MODULE_NOT_FOUND: dist/setup.js") {
+			t.Fatalf("error missing expected helper diagnostic: %v", err)
+		}
+		if actualHead := strings.TrimSpace(runWorkflowSourceGit(t, repo, "rev-parse", "HEAD")); actualHead != expectedHead {
+			t.Fatalf("checkout HEAD mutated: got %s, want %s", actualHead, expectedHead)
+		}
+		if got, readErr := os.ReadFile(ignoredHelper); readErr != nil || string(got) != ignoredContent {
+			t.Fatalf("ignored local helper was modified: %q, want %q, err = %v", got, ignoredContent, readErr)
+		}
+	})
+
 	t.Run("cleanup failure preserves unrelated worktree registration", func(t *testing.T) {
 		repo := initWorkflowSourceRepo(t)
 		if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
@@ -975,6 +1027,9 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			`printf '%s\n' "PASSWORD='example phrase',suffix9" >&2`,
 			`printf '%s\n' 'cli --password "quoted phrase",flagsuffix9' >&2`,
 			`printf '%s\n' '{"access_token":"json-secret-val","error":"json-diag-kept"}' >&2`,
+			`echo "+ curl --cookie 'session=short123' https://example.com/pkg" >&2`,
+			"echo '+ curl --cookie=session=ckeq123 https://example.com/pkg' >&2",
+			`echo "+ curl -b 'session=ckshort456' https://example.com/pkg" >&2`,
 			"echo 'Error: MODULE_NOT_FOUND tools/scripts/runner-setup.ts' >&2",
 			"exit 1",
 		}, "\n") + "\n"
@@ -996,7 +1051,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		if len(msg) > 2500 {
 			t.Fatalf("error output not bounded: len=%d", len(msg))
 		}
-		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7", "mltail1", "mltail2", "cu1pass", "cu2pass", "cu3pass", "cu4pass", "cu5pass", "suffix9", "flagsuffix9", "json-secret-val"} {
+		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7", "mltail1", "mltail2", "cu1pass", "cu2pass", "cu3pass", "cu4pass", "cu5pass", "suffix9", "flagsuffix9", "json-secret-val", "short123", "ckeq123", "ckshort456"} {
 			if strings.Contains(msg, secret) {
 				t.Fatalf("error leaked secret %q: %q", secret, msg)
 			}

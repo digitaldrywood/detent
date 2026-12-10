@@ -154,6 +154,9 @@ const (
 	problemBasicAuthSingleQuoted = `(?:'[^'\r\n:]*:[^']*'|'[^'\r\n:]*:[^'\r\n]*)`
 	problemBasicAuthDoubleQuoted = `(?:"(?:\\[^\r\n]|[^"\\\r\n:])*:(?:\\[\s\S]|[^"\\])*"|"(?:\\[^\r\n]|[^"\\\r\n:])*:(?:\\[^\r\n]|[^"\\\r\n])*)`
 	problemBasicAuthPair         = `(?:(?:` + problemBasicAuthDoubleQuoted + `|` + problemBasicAuthSingleQuoted + `)` + problemSecretShellTail + `|[^\s"'\\:]*:` + problemSecretShellTail + `)`
+	problemCookieSingleQuoted    = `(?:'[^'\r\n=]*=[^']*'|'[^'\r\n=]*=[^'\r\n]*)`
+	problemCookieDoubleQuoted    = `(?:"(?:\\[^\r\n]|[^"\\\r\n=])*=(?:\\[\s\S]|[^"\\])*"|"(?:\\[^\r\n]|[^"\\\r\n=])*=(?:\\[^\r\n]|[^"\\\r\n])*)`
+	problemCookiePair            = `(?:(?:` + problemCookieDoubleQuoted + `|` + problemCookieSingleQuoted + `)` + problemSecretShellTail + `|[^\s"'\\=]+=` + problemSecretShellTail + `)`
 )
 
 var problemSecrets = []*regexp.Regexp{
@@ -168,6 +171,12 @@ var problemSecrets = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)"(?:--(?:proxy-)?user=|-[uU][ \t]*)(?:\\[^\r\n]|[^"\\\r\n:])*:(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),
 	regexp.MustCompile(`(?i)\B--(?:proxy-)?user(?:=|[ \t]+)` + problemBasicAuthPair),
 	regexp.MustCompile(`\B-[uU][ \t]*` + problemBasicAuthPair),
+	regexp.MustCompile(`(?i)'--cookie=(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),
+	regexp.MustCompile(`(?i)"--cookie=(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),
+	regexp.MustCompile(`'-b[ \t]*[^'\r\n=]*=(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),
+	regexp.MustCompile(`"-b[ \t]*(?:\\[^\r\n]|[^"\\\r\n=])*=(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),
+	regexp.MustCompile(`(?i)\B--cookie(?:=|[ \t]+)` + problemSecretShellValue),
+	regexp.MustCompile(`\B-b[ \t]*` + problemCookiePair),
 	regexp.MustCompile(`(?i)bearer\s+[^\s"']+`),
 	regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/?#"]+@`),
 	regexp.MustCompile(`(?:sk-[a-zA-Z0-9_-]+|gh[pousr]_[a-zA-Z0-9_]+|eyJ[a-zA-Z0-9_.=-]+)`),

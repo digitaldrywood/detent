@@ -37,7 +37,7 @@ var (
 	runnerSetupURLCredentials    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/?#"]+@`)
 	runnerSetupPEMBegin          = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupPEMEnd            = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
-	runnerSetupQuotedSecretStart = regexp.MustCompile(`(?i)(?:'[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*=|"[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*=|["']?[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*["']?\s*[:=]\s*['"]|--[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:))`)
+	runnerSetupQuotedSecretStart = regexp.MustCompile(`(?i)(?:'[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*=|"[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*=|["']?[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*["']?\s*[:=]\s*['"]|--[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=)))`)
 	runnerSetupSourceLock        = workspace.AcquireSourceOperation
 )
 
@@ -134,9 +134,7 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 		match := buf[quotedLoc[0]:quotedLoc[1]]
 		quote := match[len(match)-1]
 		switch quote {
-		case '=':
-			quote = match[0]
-		case ':':
+		case '=', ':':
 			if idx := bytes.IndexAny(match, `'"`); idx >= 0 {
 				quote = match[idx]
 			}
@@ -721,7 +719,7 @@ func runnerSetupCheckoutIsSparse(ctx context.Context, toplevel string) bool {
 }
 
 func runnerSetupCheckoutIsClean(ctx context.Context, toplevel string) bool {
-	statusOut, err := runRunnerSetupGitOutput(ctx, toplevel, "status", "--porcelain=v1", "-z", "--untracked-files=normal")
+	statusOut, err := runRunnerSetupGitOutput(ctx, toplevel, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching")
 	if err != nil || len(statusOut) != 0 {
 		return false
 	}
