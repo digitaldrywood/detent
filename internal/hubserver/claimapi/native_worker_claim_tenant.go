@@ -78,6 +78,7 @@ type Deps struct {
 	ReadCurrentChangePolicy          func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope) (hubrecords.CurrentChangePolicyRows, error)
 	ReadReleaseDeliveryFacts         func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, plans []hubrecords.NativeClaimPlan) error
 	ReadReleaseDeliveryContractFacts func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, item tracker.NativeWorkItemID, states []tracker.NativeState) (hubrecords.ReleaseDeliveryContractFacts, error)
+	PreviewBodyRead                  func(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, revision tracker.Revision, changeID, versionID, body string) (*tracker.NativeRecoveryBodyRead, error)
 	SpriteAllocationAllowed          func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, identity runnerstore.Identity, machine leasestore.Machine, granted bool) (bool, error)
 	RefusedAPIError                  func(c echo.Context, status int, code, reason string, response any, attributes ...any) error
 }

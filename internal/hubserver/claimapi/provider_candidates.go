@@ -26,6 +26,17 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
+type previewBodyFragmentsContextKey struct{}
+
+func WithPreviewBodyFragments(ctx context.Context) context.Context {
+	return context.WithValue(ctx, previewBodyFragmentsContextKey{}, true)
+}
+
+func previewBodyFragments(ctx context.Context) bool {
+	enabled, ok := ctx.Value(previewBodyFragmentsContextKey{}).(bool)
+	return ok && enabled
+}
+
 func (d HTTPDeps) PreviewProviderCandidates(c echo.Context) error {
 	var request tracker.NativeCapacityPreview
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
@@ -41,6 +52,9 @@ func (d HTTPDeps) PreviewProviderCandidates(c echo.Context) error {
 		return d.HTTPError(c, err)
 	}
 	ctx := c.Request().Context()
+	if c.Request().Header.Get("X-Detent-Preview-Body") == "fragments" {
+		ctx = WithPreviewBodyFragments(ctx)
+	}
 	page, err := d.PreviewCandidates(ctx, hubscope.NativeRequestScope(c), request, d.Now().UTC())
 	if err != nil {
 		return d.HTTPError(c, err)
@@ -314,8 +328,18 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 			}
 		}
 		cursor := tracker.WorkItemID(plan.Candidate.ID)
+		var bodyRead func(string) (*tracker.NativeRecoveryBodyRead, error)
+		if previewBodyFragments(ctx) && d.PreviewBodyRead != nil {
+			changeID := plan.ChangeRecord.ID
+			versionID := hubapi.ValueOrEmpty(plan.ChangeRecord.CurrentVersionID)
+			itemID := issue.WorkItemID
+			revision := issue.Revision
+			bodyRead = func(body string) (*tracker.NativeRecoveryBodyRead, error) {
+				return d.PreviewBodyRead(ctx, scope, itemID, revision, changeID, versionID, body)
+			}
+		}
 		var added bool
-		page, added, err = page.add(nativeClaimPreviewIssue{NativeIssue: d.IssueResponse(issue), Blockers: summary.Blockers})
+		page, added, err = page.add(nativeClaimPreviewIssue{NativeIssue: d.IssueResponse(issue), Blockers: summary.Blockers}, bodyRead)
 		if err != nil {
 			return nil, err
 		}
