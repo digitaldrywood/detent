@@ -166,6 +166,15 @@ type HeldRunnerSessionAuthority struct {
 }
 
 func (d SessionDeps) RunnerSessionFenceHeld(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, request runnersession.Mutation, issue string, lock bool, held *HeldRunnerSessionAuthority) (leasestore.Attempt, corestore.WorkItem, policystore.Revision, error) {
+	return d.runnerSessionFenceHeld(ctx, r, scope, request, issue, lock, held, true)
+}
+
+func (d SessionDeps) runnerSessionFence(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, request runnersession.Mutation, issue string, lock, loadPolicy bool) (leasestore.Attempt, policystore.Revision, error) {
+	attempt, _, current, err := d.runnerSessionFenceHeld(ctx, r, scope, request, issue, lock, nil, loadPolicy)
+	return attempt, current, err
+}
+
+func (d SessionDeps) runnerSessionFenceHeld(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, request runnersession.Mutation, issue string, lock bool, held *HeldRunnerSessionAuthority, loadPolicy bool) (leasestore.Attempt, corestore.WorkItem, policystore.Revision, error) {
 	var owner runnerstore.Identity
 	if held != nil {
 		owner = held.Owner
@@ -222,11 +231,17 @@ func (d SessionDeps) RunnerSessionFenceHeld(ctx context.Context, r tenantstore.R
 	if err != nil {
 		return attempt, item, policystore.Revision{}, err
 	}
+	if bound.OrganizationID != scope.Organization || bound.ProjectID != scope.Project || bound.LeaseID != request.LeaseID || bound.PolicyID == "" {
+		return attempt, item, policystore.Revision{}, tracker.ErrStaleFencingToken
+	}
+	if !loadPolicy {
+		return attempt, item, policystore.Revision{OrganizationID: bound.OrganizationID, ProjectID: bound.ProjectID, PolicyID: bound.PolicyID}, nil
+	}
 	current, err := r.ProjectPolicyRevision(ctx, scope.Project, bound.PolicyID)
 	if err != nil && !errors.Is(err, corestore.ErrNotFound) {
 		return attempt, item, current, err
 	}
-	if err != nil || bound.OrganizationID != scope.Organization || bound.ProjectID != scope.Project || bound.LeaseID != request.LeaseID || current.PolicyID != bound.PolicyID {
+	if err != nil || current.PolicyID != bound.PolicyID {
 		return attempt, item, current, tracker.ErrStaleFencingToken
 	}
 	return attempt, item, current, nil
@@ -302,7 +317,7 @@ func (d SessionDeps) MutateRunnerSession(c echo.Context) error {
 			}
 		}
 		var err error
-		attempt, approved, err = d.RunnerSessionFence(ctx, r, scope, request, record.IssueID, false)
+		attempt, approved, err = d.runnerSessionFence(ctx, r, scope, request, record.IssueID, false, request.Start != nil)
 		return err
 	})
 	if err != nil {
@@ -331,7 +346,7 @@ func (d SessionDeps) MutateRunnerSession(c echo.Context) error {
 	}
 	if duplicate {
 		err := d.WriteCommand(ctx, scope, command, func(ctx context.Context, w tenantstore.Writer) error {
-			locked, policy, err := d.RunnerSessionFence(ctx, w, scope, request, record.IssueID, true)
+			locked, policy, err := d.runnerSessionFence(ctx, w, scope, request, record.IssueID, true, false)
 			if err != nil {
 				return err
 			}
@@ -461,7 +476,7 @@ func (d SessionDeps) MutateRunnerSession(c echo.Context) error {
 		return d.HTTPError(c, err)
 	}
 	err = d.WriteCommand(ctx, scope, command, func(ctx context.Context, w tenantstore.Writer) error {
-		locked, policy, err := d.RunnerSessionFence(ctx, w, scope, request, record.IssueID, true)
+		locked, policy, err := d.runnerSessionFence(ctx, w, scope, request, record.IssueID, true, false)
 		if err != nil {
 			return err
 		}

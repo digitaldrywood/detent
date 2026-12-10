@@ -103,14 +103,16 @@ func (d RoutingDeps) ValidateRunnerLeaseTenant(ctx context.Context, scope hubsco
 		if pinned.OrganizationID != scope.Organization || pinned.ProjectID != scope.Project || pinned.LeaseID != leaseID || pinned.PolicyID == "" {
 			return hubapi.PolicyMismatch("Lease policy is missing or outside the authorized project")
 		}
-		policyRevision, err = reader.ProjectPolicyRevision(ctx, scope.Project, pinned.PolicyID)
-		if err != nil {
-			return err
-		}
-		if policyRevision.OrganizationID != scope.Organization || policyRevision.ProjectID != scope.Project || policyRevision.PolicyID != pinned.PolicyID {
-			return hubapi.PolicyMismatch("Lease policy is missing or outside the authorized project")
-		}
 		selector = pinned.Selector
+		if selector == nil {
+			policyRevision, err = reader.ProjectPolicyRevision(ctx, scope.Project, pinned.PolicyID)
+			if err != nil {
+				return err
+			}
+			if policyRevision.OrganizationID != scope.Organization || policyRevision.ProjectID != scope.Project || policyRevision.PolicyID != pinned.PolicyID {
+				return hubapi.PolicyMismatch("Lease policy is missing or outside the authorized project")
+			}
+		}
 		projects, err := reader.RunnerProjects(ctx, identity.RunnerID, runnerstore.MaxRunnerProjectList)
 		if err != nil {
 			return err
