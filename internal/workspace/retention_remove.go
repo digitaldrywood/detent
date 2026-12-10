@@ -353,12 +353,11 @@ func (l *LocalGit) retireOwnedWorktreeAfterGitFailure(ctx context.Context, root 
 		total.Bytes += preRemoveSize
 		reclaimedBytes = preRemoveSize
 	} else {
-		gitFileExists, err := verifyCheckoutGitFile(root, relativePath, fullPath, record.WorktreeGitDir)
-		if err != nil {
+		if _, err := verifyCheckoutGitFile(root, relativePath, fullPath, record.WorktreeGitDir); err != nil {
 			return fmt.Errorf("retire owned worktree %s: %w", fullPath, errors.Join(gitErr, err))
 		}
 		if regExists {
-			if _, err := l.verifyOwnedWorktreePublished(ctx, root, relativePath, sourceCommonDir, record, !gitFileExists); err != nil {
+			if _, err := l.verifyOwnedWorktreePublished(ctx, root, relativePath, sourceCommonDir, record, true); err != nil {
 				return fmt.Errorf("retire owned worktree %s: %w", fullPath, errors.Join(gitErr, err))
 			}
 		} else {
