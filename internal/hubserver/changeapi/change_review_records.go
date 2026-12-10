@@ -150,20 +150,24 @@ prepareReview:
 	var approvedPolicyRows hubrecords.CurrentChangePolicyRows
 	var approval hubrecords.ChangeVersionApproval
 	if request.Decision == "approved" || prepared != nil || request.Decision == "changes_requested" && versionID == change.CurrentVersion {
-		if err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
-			var err error
-			approvedPolicyRows, err = changerules.ReadCurrentChangePolicyRows(ctx, r, scope)
-			return err
-		}); err != nil {
-			return nil, hubapi.ProjectRecordError(err)
-		}
-		approval, err = s.deps.HydrateCurrentChangeVersionApproval(ctx, content, scope, approvedPolicyRows, "")
-		if err != nil {
-			return nil, hubapi.ProjectRecordError(err)
-		}
-		policyID, reviewPolicyID := changerequest.CurrentPolicyIdentities(&version, approval.Policy, approval.ReviewPolicy)
-		if policyID != version.Policy.ID || reviewPolicyID != version.ReviewPolicy.ID {
-			return nil, hubapi.PolicyMismatch("Current policy changed; the reviewed version must be republished")
+		if scope.Credential.Scope == hubapi.APIScopeWorker {
+			approval = hubrecords.ChangeVersionApproval{Policy: version.Policy, ReviewPolicy: version.ReviewPolicy}
+		} else {
+			if err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+				var err error
+				approvedPolicyRows, err = changerules.ReadCurrentChangePolicyRows(ctx, r, scope)
+				return err
+			}); err != nil {
+				return nil, hubapi.ProjectRecordError(err)
+			}
+			approval, err = s.deps.HydrateCurrentChangeVersionApproval(ctx, content, scope, approvedPolicyRows, "")
+			if err != nil {
+				return nil, hubapi.ProjectRecordError(err)
+			}
+			policyID, reviewPolicyID := changerequest.CurrentPolicyIdentities(&version, approval.Policy, approval.ReviewPolicy)
+			if policyID != version.Policy.ID || reviewPolicyID != version.ReviewPolicy.ID {
+				return nil, hubapi.PolicyMismatch("Current policy changed; the reviewed version must be republished")
+			}
 		}
 	}
 	if err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
@@ -315,7 +319,7 @@ prepareReview:
 			if !reflect.DeepEqual(currentVersion, versionRow) {
 				return corestore.ErrRevisionConflict
 			}
-			if request.Decision == "approved" || prepared != nil || request.Decision == "changes_requested" && versionID == change.CurrentVersion {
+			if scope.Credential.Scope != hubapi.APIScopeWorker && (request.Decision == "approved" || prepared != nil || request.Decision == "changes_requested" && versionID == change.CurrentVersion) {
 				rows, err := changerules.ReadCurrentChangePolicyRows(ctx, w, scope)
 				if err != nil {
 					return err
