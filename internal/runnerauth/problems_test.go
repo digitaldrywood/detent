@@ -106,6 +106,8 @@ func TestProblemDetails(t *testing.T) {
 		{"long field name", "ARTIFACTORY_DEPLOYMENT_ACCESS_TOKEN='short-value'\nError: MODULE_NOT_FOUND", "short-value", "MODULE_NOT_FOUND"},
 		{"unquoted leading comma", "PASSWORD=,sample\nError: MODULE_NOT_FOUND", "sample", "MODULE_NOT_FOUND"},
 		{"unquoted embedded comma", "PASSWORD=first,second\nError: MODULE_NOT_FOUND", "second", "MODULE_NOT_FOUND"},
+		{"quoted assignment comma suffix", "PASSWORD='example phrase',suffix9\nError: MODULE_NOT_FOUND", "suffix9", "MODULE_NOT_FOUND"},
+		{"quoted flag comma suffix", `cli --password "quoted phrase",flagsuffix9` + "\nError: MODULE_NOT_FOUND", "flagsuffix9", "MODULE_NOT_FOUND"},
 		{"multiline single-quoted password", "+ PASSWORD='line1\nmlpass2'\nError: MODULE_NOT_FOUND", "mlpass2", "MODULE_NOT_FOUND"},
 		{"multiline double-quoted password", `PASSWORD="line1` + "\n" + `mlpass3"` + "\nError: MODULE_NOT_FOUND", "mlpass3", "MODULE_NOT_FOUND"},
 		{"multiline export single-quoted password", "+ export 'DB_PASSWORD=exp1\nexp2'\nError: MODULE_NOT_FOUND", "exp2", "MODULE_NOT_FOUND"},

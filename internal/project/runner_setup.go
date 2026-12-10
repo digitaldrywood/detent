@@ -42,14 +42,15 @@ var (
 )
 
 type runnerSetupOutput struct {
-	mu            sync.Mutex
-	data          []byte
-	pending       []byte
-	inPEM         bool
-	secretQuote   byte
-	secretEscaped bool
-	secretTail    bool
-	truncated     bool
+	mu               sync.Mutex
+	data             []byte
+	pending          []byte
+	inPEM            bool
+	secretQuote      byte
+	secretEscaped    bool
+	secretTail       bool
+	secretStructured bool
+	truncated        bool
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
@@ -103,7 +104,7 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 			continue
 		}
 		if b.secretTail {
-			consumed, nextQuote, done := consumeSecretShellTail(buf, &b.secretEscaped)
+			consumed, nextQuote, done := consumeSecretShellTail(buf, &b.secretEscaped, b.secretStructured)
 			buf = buf[consumed:]
 			if nextQuote != 0 {
 				b.secretTail = false
@@ -115,6 +116,7 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 				return nil
 			}
 			b.secretTail = false
+			b.secretStructured = false
 			continue
 		}
 		pemLoc := runnerSetupPEMBegin.FindIndex(buf)
@@ -143,6 +145,7 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 		b.appendRing([]byte("[redacted]"))
 		b.secretQuote = quote
 		b.secretEscaped = false
+		b.secretStructured = isStructuredSecretStart(match)
 		buf = buf[quotedLoc[1]:]
 	}
 	return nil
@@ -167,7 +170,19 @@ func consumeQuotedSecretBytes(buf []byte, quote byte, escaped *bool) (int, bool)
 	return len(buf), false
 }
 
-func consumeSecretShellTail(buf []byte, escaped *bool) (int, byte, bool) {
+func isStructuredSecretStart(match []byte) bool {
+	if len(match) < 2 {
+		return false
+	}
+	last := match[len(match)-1]
+	if last != '\'' && last != '"' {
+		return false
+	}
+	prefix := bytes.TrimRight(match[:len(match)-1], " \t\r\n")
+	return len(prefix) > 0 && prefix[len(prefix)-1] == ':'
+}
+
+func consumeSecretShellTail(buf []byte, escaped *bool, structured bool) (int, byte, bool) {
 	for i, c := range buf {
 		if *escaped {
 			*escaped = false
@@ -181,8 +196,12 @@ func consumeSecretShellTail(buf []byte, escaped *bool) (int, byte, bool) {
 			return i + 1, c, false
 		case '\\':
 			*escaped = true
-		case ' ', '\t', '\n', '\r', ',', '}', ']':
+		case ' ', '\t', '\n', '\r':
 			return i, 0, true
+		case ',', '}', ']':
+			if structured {
+				return i, 0, true
+			}
 		}
 	}
 	return len(buf), 0, false
@@ -228,13 +247,14 @@ func (b *runnerSetupOutput) appendRing(p []byte) {
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
 	snap := runnerSetupOutput{
-		data:          append([]byte(nil), b.data...),
-		pending:       append([]byte(nil), b.pending...),
-		inPEM:         b.inPEM,
-		secretQuote:   b.secretQuote,
-		secretEscaped: b.secretEscaped,
-		secretTail:    b.secretTail,
-		truncated:     b.truncated,
+		data:             append([]byte(nil), b.data...),
+		pending:          append([]byte(nil), b.pending...),
+		inPEM:            b.inPEM,
+		secretQuote:      b.secretQuote,
+		secretEscaped:    b.secretEscaped,
+		secretTail:       b.secretTail,
+		secretStructured: b.secretStructured,
+		truncated:        b.truncated,
 	}
 	b.mu.Unlock()
 	if len(snap.pending) > 0 {
