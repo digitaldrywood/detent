@@ -1144,12 +1144,13 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		eBCreate.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
 			return nativeChangeSourceFixture(ctx, t, base, head), nil
 		})
-		recoveredV2ID, _, err := eBCreate.publishChangeVersion(ctxB, v1Change.ChangeID, emptyCrashDiff)
-		if err != nil {
-			t.Fatalf("pre-dispatch recovery after superseding admin version failed: %v", err)
+		eBCreate.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) { return emptyCrashDiff, true })
+		if err := eBCreate.PrepareFinish(ctxB, "succeeded", msgCrash, nil); err != nil {
+			t.Fatalf("PrepareFinish pre-dispatch recovery after superseding admin version failed: %v", err)
 		}
-		if recoveredV2ID != committedV2.ID {
-			t.Fatalf("recovered version = %q, want original committed %q", recoveredV2ID, committedV2.ID)
+		recoveredChange := eBCreate.NativeChange()
+		if recoveredChange == nil || recoveredChange.Error != "" || recoveredChange.VersionID != committedV2.ID {
+			t.Fatalf("recovered change = %+v, want original committed %q with no error", recoveredChange, committedV2.ID)
 		}
 		finalChange, err := hCrash.admin.Change(ctxB, itemCrash, v1Change.ChangeID)
 		if err != nil {
@@ -1157,6 +1158,129 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		}
 		if finalChange.Change.CurrentVersion != adminV3.ID {
 			t.Fatalf("current version = %q, want superseding admin version %q", finalChange.Change.CurrentVersion, adminV3.ID)
+		}
+	})
+
+	t.Run("first publication pre-dispatch crash recovery with late attachment", func(t *testing.T) {
+		hFirst := newNativeChangeHub(t)
+		issueFirst := hFirst.createInProgress(t, "First publication pre-dispatch crash")
+		itemFirst := tracker.NativeWorkItemID(issueFirst.ID)
+		claimedFirst := hFirst.claim(t, issueFirst.ID)
+		eFirst := hFirst.scheduler.RunExecution(issueFirst.ID).(*nativeExecution)
+		ctxFirst, stopFirst, err := eFirst.Guard(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stopFirst()
+		headFirst := nativeChangeFixtureHead("c")
+		firstDiffSource := nativeChangeDiff(headFirst, "README.md")
+		eFirst.SetRepository(nativeChangeRepository)
+		eFirst.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+			return nativeChangeSourceFixture(ctx, t, base, head), nil
+		})
+		eFirst.SetDiffSource(firstDiffSource)
+		if err := eFirst.Start(ctxFirst, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := eFirst.Checkpoint(ctxFirst, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: headFirst, ExternalEffect: "none", EffectState: "none"}); err != nil {
+			t.Fatal(err)
+		}
+		msgFirst := "Complete.\n\n```json detent-signal\n{\"status\":\"complete\",\"outcome\":\"Done\"}\n```"
+		baseTransport := fixtureClient(hFirst.native.Transport()).requests.Load()
+		dropAfterCommit := true
+		fixtureClient(hFirst.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/versions") {
+				resp, err := baseTransport.RoundTrip(request)
+				if err != nil {
+					return nil, err
+				}
+				if dropAfterCommit {
+					dropAfterCommit = false
+					_ = resp.Body.Close()
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"code":"unavailable","error":"response lost after first commit"}`)),
+						Request:    request,
+					}, nil
+				}
+				return resp, nil
+			}
+			return baseTransport.RoundTrip(request)
+		}))
+		defer fixtureClient(hFirst.native.Transport()).requests.Store(baseTransport)
+
+		preDispatchFirst := eFirst.CompletionState()
+		if err := eFirst.PrepareFinish(ctxFirst, "succeeded", msgFirst, nil); err != nil {
+			t.Fatalf("PrepareFinish with post-commit response loss failed: %v", err)
+		}
+		currentAfterFirst, err := hFirst.admin.CurrentChange(ctxFirst, itemFirst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if currentAfterFirst.Change.ID == "" || currentAfterFirst.Change.CurrentVersion == "" {
+			t.Fatalf("expected committed first version, got %+v", currentAfterFirst.Change)
+		}
+		committedV1ID := currentAfterFirst.Change.CurrentVersion
+
+		lateFirstAtt := attachment.Metadata{ID: "att_e123456789abcdef0123456789abcdef", ProjectID: string(hFirst.project), WorkItemID: issueFirst.ID, Name: "latefirst.png", ContentType: "image/png", Size: 100, SHA256: strings.Repeat("5", 64), Width: 2, Height: 2, CreatedAt: time.Now().UTC()}
+		testsupport.NativeChangeWrite(t, hFirst.config, func(w tenantstore.Writer) error {
+			identity, err := w.RunnerForLease(ctxFirst, string(eFirst.claim.lease.ID))
+			if err != nil {
+				return err
+			}
+			lateFirstAtt.Uploader = identity.TokenID
+			return w.CreateAttachment(ctxFirst, attachmentstore.Record{OrganizationID: hFirst.organization, Metadata: lateFirstAtt, Kind: "attachment", EvidenceAttemptID: eFirst.data.AttemptID, EvidenceCaption: "Late first screenshot"})
+		})
+
+		restartedFirst, err := newTestScheduler(hFirst.native.Transport(), SchedulerConfig{OrganizationID: hFirst.organization, NativeProjects: map[string]tracker.ProjectID{"local": hFirst.project}, Machine: fixtureSchedulerMachine(hFirst.scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: hFirst.leaseHold})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := restartedFirst.RestoreCompletion(ctxFirst, orchestrator.SchedulingRequest{ProjectID: "local", Policy: hFirst.descriptor, Repository: nativeChangeRepository}, claimedFirst, preDispatchFirst); err != nil {
+			t.Fatalf("RestoreCompletion from first pre-dispatch snapshot failed: %v", err)
+		}
+		eRecovered := restartedFirst.RunExecution(issueFirst.ID).(*nativeExecution)
+		eRecovered.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+			return nativeChangeSourceFixture(ctx, t, base, head), nil
+		})
+		eRecovered.SetDiffSource(firstDiffSource)
+		seqBefore := eRecovered.data.Sequence
+		if err := eRecovered.PrepareFinish(ctxFirst, "succeeded", msgFirst, nil); err != nil {
+			t.Fatalf("recovered PrepareFinish failed: %v", err)
+		}
+		gotRecovered := eRecovered.NativeChange()
+		if gotRecovered == nil || gotRecovered.Error != "" || gotRecovered.VersionID != committedV1ID {
+			t.Fatalf("first publication pre-dispatch recovery = %+v, want original %q", gotRecovered, committedV1ID)
+		}
+		afterRecovery, err := hFirst.admin.Change(ctxFirst, itemFirst, currentAfterFirst.Change.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(afterRecovery.Versions) != 1 {
+			t.Fatalf("first publication recovery created extra version: %d", len(afterRecovery.Versions))
+		}
+
+		eRecovered.mu.Lock()
+		eRecovered.settled = false
+		eRecovered.change = nil
+		eRecovered.mu.Unlock()
+		if err := eRecovered.PrepareFinish(ctxFirst, "succeeded", msgFirst, nil); err != nil {
+			t.Fatalf("next deliberate PrepareFinish failed: %v", err)
+		}
+		if eRecovered.data.Sequence != seqBefore {
+			t.Fatalf("expected unchanged sequence %d, got %d", seqBefore, eRecovered.data.Sequence)
+		}
+		gotNext := eRecovered.NativeChange()
+		if gotNext == nil || gotNext.Error != "" || gotNext.VersionID == committedV1ID {
+			t.Fatalf("next deliberate generation did not publish new version with late attachment: %+v", gotNext)
+		}
+		afterNext, err := hFirst.admin.Change(ctxFirst, itemFirst, currentAfterFirst.Change.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(afterNext.Versions) != 2 || len(afterNext.Versions[1].EvidenceCaptures) != 1 || afterNext.Versions[1].EvidenceCaptures[0].AttachmentID != lateFirstAtt.ID {
+			t.Fatalf("next deliberate version missing late attachment: %+v", afterNext.Versions)
 		}
 	})
 }

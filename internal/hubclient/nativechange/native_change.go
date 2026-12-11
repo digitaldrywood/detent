@@ -111,6 +111,22 @@ func (e *nativeExecution) settle(ctx context.Context, outcome string, finish int
 		e.settled = true
 		return nil
 	}
+	if detail.Change.ID != "" {
+		if version, reviewed, recovered, rerr := e.recoverCommittedReceipt(ctx, e.claim.source.NativeClient(), e.claim.lease.WorkItemID, detail, diff); rerr != nil {
+			change.Error = rerr.Error()
+			return rerr
+		} else if recovered {
+			change.Changed = true
+			change.ChangeID = detail.Change.ID
+			change.VersionID = version.ID
+			change.BaseSHA = version.BaseSHA
+			change.HeadSHA = version.HeadSHA
+			change.Reviewed = reviewed
+			e.settled = true
+			e.syncDeadlineSnapshotLocked()
+			return nil
+		}
+	}
 	if err := e.requireRecoveredSource(detail, diff); err != nil {
 		return err
 	}
@@ -404,6 +420,60 @@ func (e *nativeExecution) buildPublishChangeVersionRequest(ctx context.Context, 
 	return request, nil
 }
 
+func (e *nativeExecution) recoverCommittedReceipt(ctx context.Context, client *api.NativeClient, item tracker.NativeWorkItemID, detail tracker.ChangeDetail, diff tracker.AttemptDiffRequest) (tracker.ChangeVersion, bool, bool, error) {
+	changeID := detail.Change.ID
+	if changeID == "" || detail.Change.CurrentVersion == "" {
+		return tracker.ChangeVersion{}, false, false, nil
+	}
+	var expectedVersionID string
+	var currentForBuild *tracker.ChangeVersion
+	outcome := e.publicationOutcome()
+	var evidence []string
+	artifacts := []tracker.ChangeArtifact{}
+	switch {
+	case e.recoveredSource != nil && e.recoveredSource.ChangeID == changeID && e.recoveredSource.VersionID != "" && e.recoveredSource.VersionID != detail.Change.CurrentVersion:
+		var baseVersion *tracker.ChangeVersion
+		for _, v := range detail.Versions {
+			if v.ID == e.recoveredSource.VersionID {
+				copyV := v
+				baseVersion = &copyV
+				break
+			}
+		}
+		if baseVersion == nil {
+			return tracker.ChangeVersion{}, false, false, nil
+		}
+		expectedVersionID = baseVersion.ID
+		if baseVersion.HeadSHA == diff.HeadSHA {
+			outcome, evidence, artifacts = e.versionEvidenceInputs(*baseVersion, outcome)
+			currentForBuild = baseVersion
+		}
+	case e.recoveredSource == nil:
+		expectedVersionID = ""
+	default:
+		return tracker.ChangeVersion{}, false, false, nil
+	}
+	req, err := e.buildPublishChangeVersionRequest(ctx, client, item, changeID, expectedVersionID, currentForBuild, diff, outcome, evidence, artifacts)
+	if err != nil {
+		return tracker.ChangeVersion{}, false, false, nil
+	}
+	version, err := client.PublishChangeVersion(ctx, item, changeID, req)
+	if err != nil {
+		if nativeTransportUnavailable(err) {
+			return tracker.ChangeVersion{}, false, false, fmt.Errorf("publish version: %w", err)
+		}
+		return tracker.ChangeVersion{}, false, false, nil
+	}
+	e.publicationGeneration++
+	e.restoreReplayedFinalizationSource(changeID, version, diff)
+	e.recoveredSource = &tracker.NativeChangeReference{ChangeID: changeID, VersionID: version.ID, HeadSHA: version.HeadSHA}
+	reviewed := acceptedOnPublish(version)
+	if !reviewed && version.ID == detail.Change.CurrentVersion && detail.Summary.Status == "reviewed" {
+		reviewed = true
+	}
+	return version, reviewed, true, nil
+}
+
 // publishChangeVersion reports the version that carries the head and whether
 // the project's review policy already accepts it, which is what lets the
 // run's completion send the item straight to landing.
@@ -437,39 +507,10 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 	if err != nil {
 		return "", false, fmt.Errorf("read change: %w", err)
 	}
-	if e.recoveredSource != nil && e.recoveredSource.ChangeID == changeID && e.recoveredSource.VersionID != "" && e.recoveredSource.VersionID != detail.Change.CurrentVersion {
-		var baseVersion *tracker.ChangeVersion
-		for _, v := range detail.Versions {
-			if v.ID == e.recoveredSource.VersionID {
-				copyV := v
-				baseVersion = &copyV
-				break
-			}
-		}
-		if baseVersion != nil {
-			outcome := e.publicationOutcome()
-			var evidence []string
-			artifacts := []tracker.ChangeArtifact{}
-			var currentForBuild *tracker.ChangeVersion
-			if baseVersion.HeadSHA == diff.HeadSHA {
-				outcome, evidence, artifacts = e.versionEvidenceInputs(*baseVersion, outcome)
-				currentForBuild = baseVersion
-			}
-			if req, rerr := e.buildPublishChangeVersionRequest(ctx, client, item, changeID, baseVersion.ID, currentForBuild, diff, outcome, evidence, artifacts); rerr == nil {
-				if version, perr := client.PublishChangeVersion(ctx, item, changeID, req); perr == nil {
-					e.publicationGeneration++
-					e.restoreReplayedFinalizationSource(changeID, version, diff)
-					e.recoveredSource = &tracker.NativeChangeReference{ChangeID: changeID, VersionID: version.ID, HeadSHA: version.HeadSHA}
-					reviewed := acceptedOnPublish(version)
-					if !reviewed && version.ID == detail.Change.CurrentVersion && detail.Summary.Status == "reviewed" {
-						reviewed = true
-					}
-					return version.ID, reviewed, nil
-				} else if nativeTransportUnavailable(perr) {
-					return "", false, fmt.Errorf("publish version: %w", perr)
-				}
-			}
-		}
+	if version, reviewed, recovered, rerr := e.recoverCommittedReceipt(ctx, client, item, detail, diff); rerr != nil {
+		return "", false, rerr
+	} else if recovered {
+		return version.ID, reviewed, nil
 	}
 	if err := e.requireRecoveredSource(detail, diff); err != nil {
 		return "", false, err
