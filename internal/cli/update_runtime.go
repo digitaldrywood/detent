@@ -14,13 +14,17 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/buildinfo"
 	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 
 	"github.com/digitaldrywood/detent/internal/project"
 	detentupdate "github.com/digitaldrywood/detent/internal/update"
 )
 
-const runtimeUpdateDrainPollInterval = 500 * time.Millisecond
+const (
+	runtimeUpdateDrainPollInterval = 500 * time.Millisecond
+	runtimeUpdateInterruptGrace    = time.Minute
+)
 
 var ErrRuntimeUpdateDrainTimeout = errors.New("automatic update runtime drain timed out")
 
@@ -254,10 +258,14 @@ func runtimeUpdateDrainReservation(ctx context.Context, registry *project.Regist
 		return nil, errors.New("runtime dispatch pauser is unavailable")
 	}
 	release := gate.PauseDispatch()
-	err := waitForRuntimeUpdateIdle(
+	err := drainRuntimeForUpdate(
 		ctx,
 		func(waitCtx context.Context) bool { return runtimeUpdateIdle(waitCtx, registry) },
+		func(interruptCtx context.Context) error {
+			return interruptProjectsForUpdateDrain(interruptCtx, registry)
+		},
 		runtimeUpdateDrainTimeout(registry),
+		runtimeUpdateInterruptGrace,
 		time.Now,
 		remoterunner.WaitForUpdateDrain,
 	)
@@ -266,6 +274,62 @@ func runtimeUpdateDrainReservation(ctx context.Context, registry *project.Regist
 		return nil, err
 	}
 	return release, nil
+}
+
+func drainRuntimeForUpdate(
+	ctx context.Context,
+	idle func(context.Context) bool,
+	interrupt func(context.Context) error,
+	timeout time.Duration,
+	interruptGrace time.Duration,
+	now func() time.Time,
+	wait func(context.Context, time.Duration) bool,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if now == nil {
+		now = time.Now
+	}
+	err := waitForRuntimeUpdateIdle(ctx, idle, timeout, now, wait)
+	if err == nil || !errors.Is(err, ErrRuntimeUpdateDrainTimeout) || interrupt == nil || interruptGrace <= 0 {
+		return err
+	}
+	interruptDeadline := now().Add(interruptGrace)
+	interruptCtx, cancelInterrupt := context.WithTimeout(ctx, interruptGrace)
+	interruptErr := interrupt(interruptCtx)
+	cancelInterrupt()
+	if interruptErr != nil {
+		return fmt.Errorf("%w: interrupt active runs: %w", err, interruptErr)
+	}
+	remaining := interruptDeadline.Sub(now())
+	if remaining <= 0 {
+		if idle != nil && idle(ctx) {
+			return nil
+		}
+		return fmt.Errorf("%w after %s", ErrRuntimeUpdateDrainTimeout, interruptGrace)
+	}
+	return waitForRuntimeUpdateIdle(ctx, idle, remaining, now, wait)
+}
+
+func interruptProjectsForUpdateDrain(ctx context.Context, registry *project.Registry) error {
+	if registry == nil {
+		return nil
+	}
+	var err error
+	for _, trackedProject := range registry.List() {
+		if !trackedProject.Running() {
+			continue
+		}
+		orch := trackedProject.Orchestrator()
+		if orch == nil {
+			continue
+		}
+		if interruptErr := orch.InterruptRunning(ctx, "runner.update_drain"); interruptErr != nil && !errors.Is(interruptErr, orchestrator.ErrStopped) {
+			err = errors.Join(err, interruptErr)
+		}
+	}
+	return err
 }
 
 func waitForRuntimeUpdateIdle(

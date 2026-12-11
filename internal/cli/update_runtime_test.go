@@ -980,6 +980,104 @@ func testWaitForRuntimeUpdateIdleHonorsCeiling(t *testing.T) {
 	}
 }
 
+func TestDrainRuntimeForUpdateInterruptsAfterGrace(t *testing.T) {
+	t.Parallel()
+
+	interruptFailure := errors.New("interrupt failed")
+
+	tests := []struct {
+		name               string
+		idleBeforeInt      time.Duration
+		idleAfterInt       time.Duration
+		cancelAt           time.Duration
+		interruptErr       error
+		wantInterruptCalls int
+		wantErr            error
+	}{
+		{
+			name:               "finishes naturally before drain ceiling",
+			idleBeforeInt:      time.Second,
+			wantInterruptCalls: 0,
+		},
+		{
+			name:               "interrupts after ceiling and settles within grace",
+			idleBeforeInt:      time.Hour,
+			idleAfterInt:       time.Second,
+			wantInterruptCalls: 1,
+		},
+		{
+			name:               "returns timeout if still busy after interrupt grace",
+			idleBeforeInt:      time.Hour,
+			idleAfterInt:       time.Hour,
+			wantInterruptCalls: 1,
+			wantErr:            ErrRuntimeUpdateDrainTimeout,
+		},
+		{
+			name:               "wraps interrupt failure with drain timeout",
+			idleBeforeInt:      time.Hour,
+			interruptErr:       interruptFailure,
+			wantInterruptCalls: 1,
+			wantErr:            interruptFailure,
+		},
+		{
+			name:               "context cancel stops without interrupting",
+			idleBeforeInt:      time.Hour,
+			cancelAt:           time.Second,
+			wantInterruptCalls: 0,
+			wantErr:            context.Canceled,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			startedAt := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+			now := startedAt
+			var interruptedAt time.Time
+			interruptCalls := 0
+
+			err := drainRuntimeForUpdate(
+				ctx,
+				func(context.Context) bool {
+					if !interruptedAt.IsZero() {
+						return now.Sub(interruptedAt) >= tt.idleAfterInt
+					}
+					return now.Sub(startedAt) >= tt.idleBeforeInt
+				},
+				func(interruptCtx context.Context) error {
+					interruptCalls++
+					if _, hasDeadline := interruptCtx.Deadline(); !hasDeadline {
+						t.Error("interrupt context missing bounded deadline")
+					}
+					interruptedAt = now
+					return tt.interruptErr
+				},
+				3*time.Second,
+				2*time.Second,
+				func() time.Time { return now },
+				func(waitCtx context.Context, delay time.Duration) bool {
+					now = now.Add(delay)
+					if tt.cancelAt > 0 && now.Sub(startedAt) >= tt.cancelAt {
+						cancel()
+						return false
+					}
+					return waitCtx.Err() == nil
+				},
+			)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("drainRuntimeForUpdate() error = %v, want %v", err, tt.wantErr)
+			}
+			if interruptCalls != tt.wantInterruptCalls {
+				t.Fatalf("interruptCalls = %d, want %d", interruptCalls, tt.wantInterruptCalls)
+			}
+		})
+	}
+}
+
 func testRequestUpdateRestartRacesManualDrainWithoutOverwritingOwner(t *testing.T) {
 	t.Parallel()
 

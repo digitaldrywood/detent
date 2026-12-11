@@ -339,6 +339,7 @@ type Orchestrator struct {
 	initialStatePublished   sync.Once
 	drainRequests           chan drainRequest
 	forceRequests           chan forceRequest
+	interruptRequests       chan interruptRequest
 	recoveryRequests        chan workAttemptRecoveryRequest
 	operatorMoves           chan operatorMoveRequest
 	configUpdates           chan configUpdateRequest
@@ -402,6 +403,11 @@ type forceRequest struct {
 	ctx   context.Context //nolint:containedctx // ForceQuit carries caller cancellation through the event loop.
 	at    time.Time
 	reply chan error
+}
+
+type interruptRequest struct {
+	reason string
+	reply  chan struct{}
 }
 
 type configUpdateRequest struct {
@@ -694,6 +700,7 @@ func New(cfg Config, deps Dependencies) (*Orchestrator, error) {
 		initialStateReady:       make(chan struct{}),
 		drainRequests:           make(chan drainRequest),
 		forceRequests:           make(chan forceRequest),
+		interruptRequests:       make(chan interruptRequest),
 		recoveryRequests:        make(chan workAttemptRecoveryRequest),
 		operatorMoves:           make(chan operatorMoveRequest),
 		configUpdates:           make(chan configUpdateRequest),
@@ -908,6 +915,15 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			err := o.forceQuit(request.ctx, &state, request.at)
 			o.publishState(ctx, &state)
 			request.reply <- err
+			continue
+		case request := <-o.interruptRequests:
+			state.syncWorkerProgress()
+			for _, issueID := range sortedKeys(state.Running) {
+				o.cancelRunning(&state, issueID, request.reason)
+			}
+			o.cancelValidatorRuns(request.reason)
+			o.publishState(ctx, &state)
+			request.reply <- struct{}{}
 			continue
 		case request := <-o.recoveryRequests:
 			state.syncWorkerProgress()
@@ -1341,6 +1357,55 @@ func (o *Orchestrator) ForceQuit(ctx context.Context) error {
 		return ErrStopped
 	case err := <-request.reply:
 		return err
+	}
+}
+
+func (o *Orchestrator) InterruptRunning(ctx context.Context, reason string) error {
+	if o == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	request := interruptRequest{
+		reason: firstNonBlank(reason, "orchestrator.interrupt_running"),
+		reply:  make(chan struct{}, 1),
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-o.done:
+		return ErrStopped
+	case o.interruptRequests <- request:
+	}
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-o.done:
+		return ErrStopped
+	case <-request.reply:
+		return nil
+	}
+}
+
+func (o *Orchestrator) cancelValidatorRuns(reason string) {
+	o.validatorMu.Lock()
+	cancels := make([]func(), 0, len(o.validatorRuns))
+	for key, running := range o.validatorRuns {
+		if running.stop != nil {
+			stop := running.stop
+			cancels = append(cancels, func() { stop(runpkg.NewCancellationCause(context.Canceled, reason)) })
+		} else if running.cancel != nil {
+			cancels = append(cancels, running.cancel)
+		}
+		running.cancel = nil
+		running.stop = nil
+		o.validatorRuns[key] = running
+	}
+	o.validatorMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
 	}
 }
 
