@@ -283,7 +283,6 @@ func TestSharedRuntimeMaintenanceRunsOmittedStepsForTwoOrganizations(t *testing.
 		service        *Service
 		projectID      tracker.ProjectID
 		conversationID string
-		sessionID      int64
 	}
 	states := make(map[tracker.OrganizationID]orgState, len(orgs))
 
