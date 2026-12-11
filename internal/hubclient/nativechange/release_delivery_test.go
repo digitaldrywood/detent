@@ -68,6 +68,9 @@ func TestReleaseDeliveryLandingTarget(t *testing.T) {
 						t.Fatalf("delivery review lost source scope %q: %s", want, converted.Description)
 					}
 				}
+				if strings.Contains(converted.Description, "requires its own current-head security audit") {
+					t.Fatalf("delivery review still mandates hard-coded security audit: %s", converted.Description)
+				}
 			}
 			if name == "release delivery" && (converted.PullRequest == nil || converted.PullRequest.BaseRef != "release/v1.2" || converted.PullRequest.HeadSHA != version.HeadSHA || converted.BranchName != "pick/fix" || converted.PRRepository != version.Repository) {
 				t.Fatalf("runner issue lost release identity: %+v", converted)

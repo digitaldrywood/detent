@@ -19,7 +19,9 @@ import (
 
 func TestChangeLandingPreservesCompatiblePolicyEvidence(t *testing.T) {
 	t.Parallel()
-	h := hubfixture.NewHostedSecurity(t)
+	h := hubfixture.NewHostedSecurity(t, func(cfg *hubfixture.Config) {
+		*cfg = hubfixture.WithoutBackgroundMaintenance(*cfg)
+	})
 	owner := h.User(t, "review_admin", "owner", "review-admin@example.test", "", "")
 	for _, test := range []struct {
 		name                string
