@@ -870,8 +870,6 @@ func (log *serviceLog) finishCompactInRoot(
 			startOffset = consumedEnd
 		} else {
 			consumedEnd = 0
-			consumedLen = 0
-			consumedSHA256 = ""
 		}
 	}
 	unconsumed, activeEnd, windowLen, windowSHA256, stillOwned, err := log.readAppendedTailWithDigestInRoot(dir, dirInfo, dirRoot, base, streamInfo, startOffset, maxSizeBytes)
@@ -892,7 +890,7 @@ func (log *serviceLog) finishCompactInRoot(
 		}
 		oldName, oldInfo := snapName, snapInfo
 		snapName, snapInfo = combinedName, combinedInfo
-		consumedEnd, consumedLen, consumedSHA256 = activeEnd, windowLen, windowSHA256
+		consumedEnd = activeEnd
 		if err := removeOwnedSnapshotInRoot(dir, dirInfo, dirRoot, oldName, oldInfo); err != nil {
 			return true, err
 		}
