@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
@@ -122,6 +123,10 @@ func (e *nativeExecution) settle(ctx context.Context, outcome string, finish int
 			change.BaseSHA = version.BaseSHA
 			change.HeadSHA = version.HeadSHA
 			change.Reviewed = reviewed
+			if err := e.preparePRPublication(ctx, change); err != nil {
+				change.VersionError, change.VersionCode, change.Reviewed = err.Error(), publicationErrorCode(err), false
+				return err
+			}
 			e.settled = true
 			e.syncDeadlineSnapshotLocked()
 			return nil
@@ -459,10 +464,16 @@ func (e *nativeExecution) recoverCommittedReceipt(ctx context.Context, client *a
 	}
 	version, err := client.PublishChangeVersion(ctx, item, changeID, req)
 	if err != nil {
-		if nativeTransportUnavailable(err) {
-			return tracker.ChangeVersion{}, false, false, fmt.Errorf("publish version: %w", err)
+		var apiErr *api.APIError
+		if errors.As(err, &apiErr) {
+			if apiErr.Status == http.StatusConflict && apiErr.Code == "revision_conflict" {
+				return tracker.ChangeVersion{}, false, false, nil
+			}
+			if apiErr.Status == http.StatusTooManyRequests {
+				return tracker.ChangeVersion{}, false, false, fmt.Errorf("publish version: %w: %s", ErrUnavailable, err.Error())
+			}
 		}
-		return tracker.ChangeVersion{}, false, false, nil
+		return tracker.ChangeVersion{}, false, false, fmt.Errorf("publish version: %w", err)
 	}
 	e.publicationGeneration++
 	e.restoreReplayedFinalizationSource(changeID, version, diff)

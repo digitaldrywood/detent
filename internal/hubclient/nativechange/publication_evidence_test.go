@@ -19,8 +19,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/orchestrator"
+	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 func TestPublicationRetainsAttemptEvidence(t *testing.T) {
@@ -1281,6 +1283,273 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		}
 		if len(afterNext.Versions) != 2 || len(afterNext.Versions[1].EvidenceCaptures) != 1 || afterNext.Versions[1].EvidenceCaptures[0].AttachmentID != lateFirstAtt.ID {
 			t.Fatalf("next deliberate version missing late attachment: %+v", afterNext.Versions)
+		}
+	})
+
+	t.Run("HTTP 429 during receipt recovery retries under original identity without creating duplicate version", func(t *testing.T) {
+		h429 := newNativeChangeHub(t)
+		issue429 := h429.createInProgress(t, "Receipt probe 429 throttling")
+		item429 := tracker.NativeWorkItemID(issue429.ID)
+		claimed429 := h429.claim(t, issue429.ID)
+		e429 := h429.scheduler.RunExecution(issue429.ID).(*nativeExecution)
+		ctx429, stop429, err := e429.Guard(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stop429()
+		head429 := nativeChangeFixtureHead("d")
+		diff429 := nativeChangeDiff(head429, "README.md")
+		e429.SetRepository(nativeChangeRepository)
+		e429.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+			return nativeChangeSourceFixture(ctx, t, base, head), nil
+		})
+		e429.SetDiffSource(diff429)
+		if err := e429.Start(ctx429, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e429.Checkpoint(ctx429, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: head429, ExternalEffect: "none", EffectState: "none"}); err != nil {
+			t.Fatal(err)
+		}
+		msg429 := "Complete.\n\n```json detent-signal\n{\"status\":\"complete\",\"outcome\":\"Done\"}\n```"
+		baseTransport := fixtureClient(h429.native.Transport()).requests.Load()
+		dropAfterCommit := true
+		throttleCount := 0
+		fixtureClient(h429.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/versions") {
+				if throttleCount > 0 {
+					throttleCount--
+					return &http.Response{
+						StatusCode: http.StatusTooManyRequests,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"code":"rate_limited","error":"too many requests"}`)),
+						Request:    request,
+					}, nil
+				}
+				resp, err := baseTransport.RoundTrip(request)
+				if err != nil {
+					return nil, err
+				}
+				if dropAfterCommit {
+					dropAfterCommit = false
+					_ = resp.Body.Close()
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"code":"unavailable","error":"response lost after commit"}`)),
+						Request:    request,
+					}, nil
+				}
+				return resp, nil
+			}
+			return baseTransport.RoundTrip(request)
+		}))
+		defer fixtureClient(h429.native.Transport()).requests.Store(baseTransport)
+
+		preDispatch429 := e429.CompletionState()
+		if err := e429.PrepareFinish(ctx429, "succeeded", msg429, nil); err != nil {
+			t.Fatalf("PrepareFinish with post-commit response loss failed: %v", err)
+		}
+		cur429, err := h429.admin.CurrentChange(ctx429, item429)
+		if err != nil {
+			t.Fatal(err)
+		}
+		committedV1 := cur429.Change.CurrentVersion
+
+		lateAtt := attachment.Metadata{ID: "att_f123456789abcdef0123456789abcdef", ProjectID: string(h429.project), WorkItemID: issue429.ID, Name: "late429.png", ContentType: "image/png", Size: 100, SHA256: strings.Repeat("6", 64), Width: 2, Height: 2, CreatedAt: time.Now().UTC()}
+		testsupport.NativeChangeWrite(t, h429.config, func(w tenantstore.Writer) error {
+			identity, err := w.RunnerForLease(ctx429, string(e429.claim.lease.ID))
+			if err != nil {
+				return err
+			}
+			lateAtt.Uploader = identity.TokenID
+			return w.CreateAttachment(ctx429, attachmentstore.Record{OrganizationID: h429.organization, Metadata: lateAtt, Kind: "attachment", EvidenceAttemptID: e429.data.AttemptID, EvidenceCaption: "Late 429 screenshot"})
+		})
+
+		restarted429, err := newTestScheduler(h429.native.Transport(), SchedulerConfig{OrganizationID: h429.organization, NativeProjects: map[string]tracker.ProjectID{"local": h429.project}, Machine: fixtureSchedulerMachine(h429.scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h429.leaseHold})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := restarted429.RestoreCompletion(ctx429, orchestrator.SchedulingRequest{ProjectID: "local", Policy: h429.descriptor, Repository: nativeChangeRepository}, claimed429, preDispatch429); err != nil {
+			t.Fatal(err)
+		}
+		eRec429 := restarted429.RunExecution(issue429.ID).(*nativeExecution)
+		eRec429.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+			return nativeChangeSourceFixture(ctx, t, base, head), nil
+		})
+		eRec429.SetDiffSource(diff429)
+
+		throttleCount = 2
+		_ = eRec429.PrepareFinish(ctx429, "succeeded", msg429, nil)
+		duringThrottle, err := h429.admin.Change(ctx429, item429, cur429.Change.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(duringThrottle.Versions) != 1 {
+			t.Fatalf("version count during 429 throttling = %d, want 1", len(duringThrottle.Versions))
+		}
+		throttleCount = 0
+		if err := eRec429.PrepareFinish(ctx429, "succeeded", msg429, nil); err != nil {
+			t.Fatalf("PrepareFinish after 429 cleared failed: %v", err)
+		}
+		got := eRec429.NativeChange()
+		if got == nil || got.Error != "" || got.VersionID != committedV1 {
+			t.Fatalf("recovered change after 429 = %+v, want original %q", got, committedV1)
+		}
+		afterClear, err := h429.admin.Change(ctx429, item429, cur429.Change.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(afterClear.Versions) != 1 {
+			t.Fatalf("version count after 429 recovery = %d, want 1", len(afterClear.Versions))
+		}
+	})
+
+	t.Run("first publication recovery runs PR publisher for current version and refuses obsolete superseded version", func(t *testing.T) {
+		hPR := newNativeChangeHub(t)
+		prevPolicyID := hPR.descriptor.ID
+		desc := hPR.descriptor
+		desc.Gates.GitHubPullRequest = true
+		hPR.descriptor = desc.WithID()
+		if _, err := hPR.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: prevPolicyID, Policy: hPR.descriptor}); err != nil {
+			t.Fatal(err)
+		}
+		issuePR := hPR.createInProgress(t, "PR gate recovery")
+		itemPR := tracker.NativeWorkItemID(issuePR.ID)
+		claimedPR := hPR.claim(t, issuePR.ID)
+		ePR := hPR.scheduler.RunExecution(issuePR.ID).(*nativeExecution)
+		ctxPR, stopPR, err := ePR.Guard(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stopPR()
+		headPR := nativeChangeFixtureHead("c")
+		diffPR := nativeChangeDiff(headPR, "README.md")
+		ePR.SetRepository(nativeChangeRepository)
+		ePR.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+			return nativeChangeSourceFixture(ctx, t, base, head), nil
+		})
+		ePR.SetDiffSource(diffPR)
+		if err := ePR.Start(ctxPR, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ePR.Checkpoint(ctxPR, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: headPR, ExternalEffect: "none", EffectState: "none"}); err != nil {
+			t.Fatal(err)
+		}
+		msgPR := "Complete.\n\n```json detent-signal\n{\"status\":\"complete\",\"outcome\":\"Done\"}\n```"
+		baseTransport := fixtureClient(hPR.native.Transport()).requests.Load()
+		dropAfterCommit := true
+		fixtureClient(hPR.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/versions") {
+				resp, err := baseTransport.RoundTrip(request)
+				if err != nil {
+					return nil, err
+				}
+				if dropAfterCommit {
+					dropAfterCommit = false
+					_ = resp.Body.Close()
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"code":"unavailable","error":"response lost after commit"}`)),
+						Request:    request,
+					}, nil
+				}
+				return resp, nil
+			}
+			return baseTransport.RoundTrip(request)
+		}))
+		defer fixtureClient(hPR.native.Transport()).requests.Store(baseTransport)
+
+		preDispatchPR := ePR.CompletionState()
+		if err := ePR.PrepareFinish(ctxPR, "succeeded", msgPR, nil); err != nil {
+			t.Fatalf("PrepareFinish with post-commit response loss failed: %v", err)
+		}
+		curPR, err := hPR.admin.CurrentChange(ctxPR, itemPR)
+		if err != nil {
+			t.Fatal(err)
+		}
+		committedV1 := curPR.Versions[0]
+
+		restartedCurrent, err := newTestScheduler(hPR.native.Transport(), SchedulerConfig{OrganizationID: hPR.organization, NativeProjects: map[string]tracker.ProjectID{"local": hPR.project}, Machine: fixtureSchedulerMachine(hPR.scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: hPR.leaseHold})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := restartedCurrent.RestoreCompletion(ctxPR, orchestrator.SchedulingRequest{ProjectID: "local", Policy: hPR.descriptor, Repository: nativeChangeRepository}, claimedPR, preDispatchPR); err != nil {
+			t.Fatal(err)
+		}
+		eRecCurrent := restartedCurrent.RunExecution(issuePR.ID).(*nativeExecution)
+		eRecCurrent.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+			return nativeChangeSourceFixture(ctx, t, base, head), nil
+		})
+		eRecCurrent.SetDiffSource(diffPR)
+		prCalls := 0
+		eRecCurrent.SetPublicationSource(func(pubCtx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
+			prCalls++
+			pub := workspace.GitHubPublication{
+				Repository: version.Repository,
+				BaseRef:    "main",
+				Branch:     "detent/test-pr",
+				HeadSHA:    version.HeadSHA,
+				External:   tracker.ChangeExternalReference{Provider: "github", ID: "42", URL: version.Repository + "/pull/42"},
+			}
+			if err := opts.PublicationEffect(pubCtx, "pr_create", "confirmed", pub); err != nil {
+				return workspace.GitHubPublication{}, err
+			}
+			return pub, nil
+		})
+		if err := eRecCurrent.PrepareFinish(ctxPR, "succeeded", msgPR, nil); err != nil {
+			t.Fatalf("PrepareFinish on current recovered version with PR gate failed: %v", err)
+		}
+		if prCalls != 1 {
+			t.Fatalf("PR publisher calls = %d, want 1", prCalls)
+		}
+		if !eRecCurrent.settled || eRecCurrent.settledPublication() == nil || eRecCurrent.settledPublication().External.ID != "42" {
+			t.Fatalf("expected settled PR publication receipt, got settled=%v pub=%+v change=%+v", eRecCurrent.settled, eRecCurrent.settledPublication(), eRecCurrent.NativeChange())
+		}
+
+		supersedingHead := nativeChangeFixtureHead("f")
+		if _, err := hPR.admin.PublishChangeVersion(ctxPR, itemPR, curPR.Change.ID, tracker.PublishChangeVersion{
+			Mutation:          nativeMutationKey(),
+			ExpectedVersionID: committedV1.ID,
+			ChangeVersionInput: tracker.ChangeVersionInput{
+				BaseSHA:      committedV1.BaseSHA,
+				HeadSHA:      supersedingHead,
+				MergeBaseSHA: committedV1.MergeBaseSHA,
+				Repository:   committedV1.Repository,
+				Code:         tracker.ChangeArtifact{Kind: "code", URI: committedV1.Repository + "/commit/" + supersedingHead, SHA256: strings.Repeat("f", 64), Availability: "unverified"},
+				Artifacts:    []tracker.ChangeArtifact{},
+				PolicyID:     hPR.descriptor.ID,
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		restartedObsolete, err := newTestScheduler(hPR.native.Transport(), SchedulerConfig{OrganizationID: hPR.organization, NativeProjects: map[string]tracker.ProjectID{"local": hPR.project}, Machine: fixtureSchedulerMachine(hPR.scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: hPR.leaseHold})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := restartedObsolete.RestoreCompletion(ctxPR, orchestrator.SchedulingRequest{ProjectID: "local", Policy: hPR.descriptor, Repository: nativeChangeRepository}, claimedPR, preDispatchPR); err != nil {
+			t.Fatal(err)
+		}
+		eRecObsolete := restartedObsolete.RunExecution(issuePR.ID).(*nativeExecution)
+		eRecObsolete.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+			return nativeChangeSourceFixture(ctx, t, base, head), nil
+		})
+		eRecObsolete.SetDiffSource(diffPR)
+		obsoleteCalls := 0
+		eRecObsolete.SetPublicationSource(func(_ context.Context, version tracker.ChangeVersion, _ workspace.LandOptions) (workspace.GitHubPublication, error) {
+			obsoleteCalls++
+			return workspace.GitHubPublication{
+				Repository: version.Repository,
+				Branch:     "detent/obsolete-pr",
+				External:   tracker.ChangeExternalReference{Provider: "github", ID: "99", URL: version.Repository + "/pull/99"},
+			}, nil
+		})
+		_ = eRecObsolete.PrepareFinish(ctxPR, "succeeded", msgPR, nil)
+		if obsoleteCalls != 0 {
+			t.Fatalf("PR publisher called %d times for obsolete superseded version, want 0", obsoleteCalls)
+		}
+		if eRecObsolete.settledPublication() != nil || eRecObsolete.NativeChange() == nil || eRecObsolete.NativeChange().VersionError == "" {
+			t.Fatalf("expected refusal to publish obsolete PR version, got pub=%+v change=%+v", eRecObsolete.settledPublication(), eRecObsolete.NativeChange())
 		}
 	})
 }
