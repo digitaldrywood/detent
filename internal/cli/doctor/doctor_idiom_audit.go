@@ -1011,7 +1011,13 @@ func applyShellCD(currentDir string, dirKnown bool, args []string) (string, bool
 		target = arg
 		break
 	}
-	if target == "" || target == "-" || strings.HasPrefix(target, "~") || containsTemplatePlaceholder(target) || !dirKnown {
+	if target == "" || target == "-" || strings.HasPrefix(target, "~") || containsTemplatePlaceholder(target) {
+		return currentDir, false
+	}
+	if filepath.IsAbs(target) {
+		return filepath.Clean(target), true
+	}
+	if !dirKnown {
 		return currentDir, false
 	}
 	return resolveMakeDir(currentDir, target), true
