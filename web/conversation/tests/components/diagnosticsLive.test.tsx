@@ -142,6 +142,14 @@ it("joins reported versions by runner ID and keeps capacity and slot tones intac
   expect(screen.getByText("1 runner behind the Hub")).toBeTruthy();
   expect(screen.queryByText("unused fleet version")).toBeNull();
   const slots = [...view.container.querySelectorAll("[data-slot-state]")].map((slot) => slot.getAttribute("data-slot-state"));
+  const freeSlot = view.container.querySelector('[data-slot-state="free"]')!;
+  const freeLegendSwatch = within(screen.getByLabelText("Slot legend")).getByText("Free").querySelector("span")!;
+  for (const indicator of [freeSlot, freeLegendSwatch]) {
+    expect(indicator.className).toContain("border-muted-foreground");
+    expect(indicator.className).toContain("bg-muted-foreground/20");
+    expect(indicator.className).not.toContain("border-border");
+    expect(indicator.className).not.toContain("bg-background");
+  }
   view.rerender(<CapacityPanel runners={capacityRunners} appUpdates={null} />);
   expect(screen.queryByText("v1.2.3")).toBeNull();
   expect(screen.queryByText(/behind the Hub/)).toBeNull();

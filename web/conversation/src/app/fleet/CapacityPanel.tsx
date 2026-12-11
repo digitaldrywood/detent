@@ -21,7 +21,7 @@ function isCheckOnlyRunner(runner: FleetRunner): boolean {
 
 const SLOT_TONES = {
   running: "border-primary bg-primary",
-  free: "border-border bg-background",
+  free: "border-muted-foreground bg-muted-foreground/20",
   unavailable: "border-dashed border-warning bg-warning/10",
 };
 
