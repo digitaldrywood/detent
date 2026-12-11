@@ -22,11 +22,11 @@ func TestChangeLandingPreservesCompatiblePolicyEvidence(t *testing.T) {
 	h := hubfixture.NewHostedSecurity(t)
 	owner := h.User(t, "review_admin", "owner", "review-admin@example.test", "", "")
 	for _, test := range []struct {
-		name               string
-		changePolicy       func(*policy.Descriptor)
+		name                string
+		changePolicy        func(*policy.Descriptor)
 		seedHistoricalAudit bool
-		postApproval       bool
-		wantStatus         int
+		postApproval        bool
+		wantStatus          int
 	}{
 		{name: "unchanged", wantStatus: http.StatusOK},
 		{name: "non-gate configuration", changePolicy: func(p *policy.Descriptor) { p.ConfigDigest = policy.Digest([]byte("updated configuration")) }, wantStatus: http.StatusOK},
