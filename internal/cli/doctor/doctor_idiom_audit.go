@@ -302,6 +302,13 @@ func prefixSuppressesTarget(prefix string) bool {
 	matchedWord := strings.ToLower(prefix[last[0]:last[1]])
 	tail := prefix[last[1]:]
 	if (matchedWord == "replace" || matchedWord == "replacing") && replaceWithPattern.MatchString(tail) {
+		if len(matches) >= 2 {
+			prev := matches[len(matches)-2]
+			between := prefix[prev[1]:last[0]]
+			if !conjunctionDirectivePattern.MatchString(between) && !replaceWithPattern.MatchString(between) {
+				return true
+			}
+		}
 		return false
 	}
 	if conjunctionDirectivePattern.MatchString(tail) {
@@ -742,19 +749,21 @@ func auditCommandReference(ctx context.Context, source, field, command, sourceRo
 	var findings []IdiomFinding
 	currentDir := sourceRoot
 	dirKnown := true
-	for _, pipeline := range splitShellCommandLists(trimmed) {
-		if len(pipeline) == 1 {
-			fields := WorkflowCommandFields(pipeline[0])
+	for _, item := range splitShellCommandLists(trimmed) {
+		if len(item.stages) == 1 {
+			fields := WorkflowCommandFields(item.stages[0])
 			execIdx := workflowExecutableIndex(fields)
 			if execIdx >= 0 && execIdx < len(fields) && fields[execIdx] == "cd" {
-				currentDir, dirKnown = applyShellCD(currentDir, dirKnown, fields[execIdx+1:])
+				if item.sep != "||" {
+					currentDir, dirKnown = applyShellCD(currentDir, dirKnown, fields[execIdx+1:])
+				}
 				continue
 			}
 		}
 		if !dirKnown {
 			continue
 		}
-		for _, segment := range pipeline {
+		for _, segment := range item.stages {
 			fields := WorkflowCommandFields(segment)
 			execIdx := workflowExecutableIndex(fields)
 			if execIdx < 0 || execIdx >= len(fields) {
@@ -833,19 +842,21 @@ func auditWorkflowPromptCommands(ctx context.Context, prompt, sourceRoot string,
 		}
 		currentDir := sourceRoot
 		dirKnown := true
-		for _, pipeline := range splitShellCommandLists(span) {
-			if len(pipeline) == 1 {
-				fields := WorkflowCommandFields(pipeline[0])
+		for _, item := range splitShellCommandLists(span) {
+			if len(item.stages) == 1 {
+				fields := WorkflowCommandFields(item.stages[0])
 				execIdx := workflowExecutableIndex(fields)
 				if execIdx >= 0 && execIdx < len(fields) && fields[execIdx] == "cd" {
-					currentDir, dirKnown = applyShellCD(currentDir, dirKnown, fields[execIdx+1:])
+					if item.sep != "||" {
+						currentDir, dirKnown = applyShellCD(currentDir, dirKnown, fields[execIdx+1:])
+					}
 					continue
 				}
 			}
 			if !dirKnown {
 				continue
 			}
-			for _, segment := range pipeline {
+			for _, segment := range item.stages {
 				fields := WorkflowCommandFields(segment)
 				execIdx := workflowExecutableIndex(fields)
 				if execIdx < 0 || execIdx >= len(fields) {
@@ -938,8 +949,13 @@ func applyShellCD(currentDir string, dirKnown bool, args []string) (string, bool
 	return resolveMakeDir(currentDir, target), true
 }
 
-func splitShellCommandLists(command string) [][]string {
-	var lists [][]string
+type shellListItem struct {
+	stages []string
+	sep    string
+}
+
+func splitShellCommandLists(command string) []shellListItem {
+	var lists []shellListItem
 	var currentPipeline []string
 	var current strings.Builder
 	var quote rune
@@ -953,10 +969,10 @@ func splitShellCommandLists(command string) [][]string {
 		current.Reset()
 	}
 
-	flushList := func() {
+	flushList := func(sep string) {
 		flushStage()
 		if len(currentPipeline) > 0 {
-			lists = append(lists, currentPipeline)
+			lists = append(lists, shellListItem{stages: currentPipeline, sep: sep})
 			currentPipeline = nil
 		}
 	}
@@ -990,25 +1006,37 @@ func splitShellCommandLists(command string) [][]string {
 			for i < len(runes) && runes[i] != '\n' {
 				i++
 			}
-			flushList()
+			flushList("\n")
 			continue
 		}
-		if r == ';' || r == '\n' {
-			flushList()
+		if r == ';' {
+			flushList(";")
 			continue
 		}
-		if (r == '&' || r == '|') && i+1 < len(runes) && runes[i+1] == r {
-			flushList()
+		if r == '\n' {
+			flushList("\n")
+			continue
+		}
+		if r == '&' && i+1 < len(runes) && runes[i+1] == '&' {
+			flushList("&&")
+			i++
+			continue
+		}
+		if r == '|' && i+1 < len(runes) && runes[i+1] == '|' {
+			flushList("||")
 			i++
 			continue
 		}
 		if r == '|' {
 			flushStage()
+			for i+1 < len(runes) && (runes[i+1] == ' ' || runes[i+1] == '\t' || runes[i+1] == '\r' || runes[i+1] == '\n') {
+				i++
+			}
 			continue
 		}
 		current.WriteRune(r)
 	}
-	flushList()
+	flushList("")
 	return lists
 }
 
@@ -1445,6 +1473,11 @@ func readMakefileInfo(ctx context.Context, sourceRoot, dir string, explicitFiles
 		info := makefileInfo{targets: make(map[string]bool)}
 		visited := make(map[string]bool)
 		for _, explicitFile := range explicitFiles {
+			if strings.TrimSpace(explicitFile) == "-" {
+				info.exists = true
+				info.dynamicInclude = true
+				continue
+			}
 			candidate := explicitFile
 			if !filepath.IsAbs(candidate) {
 				candidate = filepath.Join(dir, candidate)
@@ -1590,6 +1623,16 @@ func readConfinedRegularFile(sourceRoot, filePath string, limit int64) ([]byte, 
 		return nil, false, confinedFileUnverifiable
 	}
 	defer root.Close()
+	preStat, err := root.Stat(rel)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, confinedFileNotExist
+		}
+		return nil, false, confinedFileUnverifiable
+	}
+	if !preStat.Mode().IsRegular() {
+		return nil, false, confinedFileUnverifiable
+	}
 	f, err := root.Open(rel)
 	if err != nil {
 		if os.IsNotExist(err) {

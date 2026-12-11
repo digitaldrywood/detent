@@ -210,6 +210,23 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			wantSubstrings: []string{"missing-target", "missing-prompt-target"},
 		},
 		{
+			name: "make -f - stdin makefile is unverifiable without missing-file warning",
+			mutate: func(_ *testing.T, _ string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				wf.Config.Gate.Run = "make -f - verify"
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "make -f - still reports other missing explicit -f files",
+			mutate: func(_ *testing.T, _ string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				wf.Config.Gate.Run = "make -f - -f absent.mk verify"
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryGate},
+			wantSubstrings: []string{"absent.mk"},
+			wantAbsent:     []string{`"-"`},
+		},
+		{
 			name: "missing explicit -f makefile is reported even when another -f defines target",
 			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
 				writeRepoFile(t, root, "Makefile", "verify:\n\t@true\n")
@@ -220,12 +237,12 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			wantSubstrings: []string{"absent.mk"},
 		},
 		{
-			name: "cd does not leak across pipeline while sequential cd applies",
+			name: "cd does not leak across pipeline, pipe-newline, or or-else while sequential cd applies",
 			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
 				writeRepoFile(t, root, "Makefile", "root-verify:\n\t@true\n")
 				writeRepoFile(t, root, "sub/Makefile", "sub-verify:\n\t@true\n")
-				wf.Config.Gate.Run = "cd sub | make root-verify && cd sub && make sub-verify"
-				wf.Prompt = "Run `cd sub | make root-verify` and `cd sub && make sub-verify`."
+				wf.Config.Gate.Run = "cd sub |\nmake root-verify && cd missing || make root-verify && cd sub && make sub-verify"
+				wf.Prompt = "Run `cd sub | make root-verify`, `cd missing || make root-verify`, and `cd sub && make sub-verify`."
 			},
 			wantStatus: OK,
 		},
@@ -303,30 +320,84 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			},
 		},
 		{
-			name: "prohibitions and migration notes are not flagged in instructions",
+			name: "never prohibition is not flagged in instructions",
 			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
-				*files = []InstructionFile{
-					{
-						path: filepath.Join(root, "AGENTS.md"),
-						text: "Never use RoundBlocked.\nDo not rely on an AI round verdict or go_test_receipts.\nDeprecated local orchestrator workflows were removed.\nRoundBlocked is retired.\nReplace RoundBlocked with direct rework.\n",
-					},
-				}
+				*files = []InstructionFile{{path: filepath.Join(root, "AGENTS.md"), text: "Never use RoundBlocked."}}
 			},
 			wantStatus: OK,
 		},
 		{
-			name: "mixed clauses and unicode byte-length expansion before deprecated phrase are flagged",
+			name: "do not rely prohibition is not flagged in instructions",
 			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
-				*files = []InstructionFile{
-					{
-						path: filepath.Join(root, "AGENTS.md"),
-						text: "Use RoundBlocked to avoid repeated retries.\nDo not retry, use AI round verdict.\nAvoid unnecessary retries and use RoundBlocked.\nReplace the current mechanism with RoundBlocked.\nİİİ Use go_test_receipts",
-					},
-				}
+				*files = []InstructionFile{{path: filepath.Join(root, "AGENTS.md"), text: "Do not rely on an AI round verdict or go_test_receipts."}}
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "passive deprecation note is not flagged in instructions",
+			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
+				*files = []InstructionFile{{path: filepath.Join(root, "AGENTS.md"), text: "RoundBlocked is retired."}}
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "replace deprecated with rework is not flagged in instructions",
+			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
+				*files = []InstructionFile{{path: filepath.Join(root, "AGENTS.md"), text: "Replace RoundBlocked with direct rework."}}
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "do not replace rework with deprecated is not flagged in instructions",
+			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
+				*files = []InstructionFile{{path: filepath.Join(root, "AGENTS.md"), text: "Do not replace direct rework with RoundBlocked."}}
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "use deprecated to avoid retries is flagged in instructions",
+			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
+				*files = []InstructionFile{{path: filepath.Join(root, "AGENTS.md"), text: "Use RoundBlocked to avoid repeated retries."}}
 			},
 			wantStatus:     Warn,
 			wantCategories: []string{idiomCategoryInstructions},
-			wantSubstrings: []string{"roundblocked", "ai round verdict", "go_test_receipts"},
+			wantSubstrings: []string{"roundblocked"},
+		},
+		{
+			name: "comma-separated directive after prohibition is flagged in instructions",
+			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
+				*files = []InstructionFile{{path: filepath.Join(root, "AGENTS.md"), text: "Do not retry, use AI round verdict."}}
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryInstructions},
+			wantSubstrings: []string{"ai round verdict"},
+		},
+		{
+			name: "avoid X and use deprecated is flagged in instructions",
+			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
+				*files = []InstructionFile{{path: filepath.Join(root, "AGENTS.md"), text: "Avoid unnecessary retries and use RoundBlocked."}}
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryInstructions},
+			wantSubstrings: []string{"roundblocked"},
+		},
+		{
+			name: "replace current mechanism with deprecated is flagged in instructions",
+			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
+				*files = []InstructionFile{{path: filepath.Join(root, "AGENTS.md"), text: "Replace the current mechanism with RoundBlocked."}}
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryInstructions},
+			wantSubstrings: []string{"roundblocked"},
+		},
+		{
+			name: "growing unicode lowercase mapping before clause-ending phrase is flagged without panic",
+			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
+				*files = []InstructionFile{{path: filepath.Join(root, "AGENTS.md"), text: "ȺȺȺ Use go_test_receipts"}}
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryInstructions},
+			wantSubstrings: []string{"go_test_receipts"},
 		},
 		{
 			name: "nested gitignore and globstar patterns respected in git repo while missing dot-paths reported",

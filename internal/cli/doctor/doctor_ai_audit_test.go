@@ -35,27 +35,86 @@ func TestCheckHarnessHygiene(t *testing.T) {
 			wantStatus: OK,
 		},
 		{
-			name: "prohibitions and migration notes pass cleanly",
+			name: "never prohibition passes cleanly",
 			cfg:  workflowconfig.Default(),
 			files: []InstructionFile{
-				{path: "AGENTS.md", text: "Never use RoundBlocked.\nDo not rely on an AI round verdict or go_test_receipts.\nRoundBlocked is deprecated.\nReplace RoundBlocked with direct rework.\n", bytes: 148},
+				{path: "AGENTS.md", text: "Never use RoundBlocked.", bytes: 23},
 			},
 			wantStatus: OK,
 		},
 		{
-			name: "mixed clauses directing deprecated usage are still flagged",
+			name: "do not rely prohibition passes cleanly",
 			cfg:  workflowconfig.Default(),
 			files: []InstructionFile{
-				{path: "AGENTS.md", text: "Use RoundBlocked to avoid repeated retries.\nDo not retry, use AI round verdict.\nAvoid unnecessary retries and use RoundBlocked.\nReplace the current mechanism with RoundBlocked.\n", bytes: 175},
+				{path: "AGENTS.md", text: "Do not rely on an AI round verdict or go_test_receipts.", bytes: 55},
 			},
-			wantStatus: Warn,
-			wantDetail: []string{"roundblocked", "ai round verdict"},
+			wantStatus: OK,
 		},
 		{
-			name: "unicode byte-length expansion before matched phrase does not panic",
+			name: "passive deprecation note passes cleanly",
 			cfg:  workflowconfig.Default(),
 			files: []InstructionFile{
-				{path: "AGENTS.md", text: "İİİ Use RoundBlocked", bytes: 23},
+				{path: "AGENTS.md", text: "RoundBlocked is deprecated.", bytes: 27},
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "replace deprecated with rework passes cleanly",
+			cfg:  workflowconfig.Default(),
+			files: []InstructionFile{
+				{path: "AGENTS.md", text: "Replace RoundBlocked with direct rework.", bytes: 40},
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "do not replace rework with deprecated passes cleanly",
+			cfg:  workflowconfig.Default(),
+			files: []InstructionFile{
+				{path: "AGENTS.md", text: "Do not replace direct rework with RoundBlocked.", bytes: 47},
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "use deprecated to avoid retries is flagged",
+			cfg:  workflowconfig.Default(),
+			files: []InstructionFile{
+				{path: "AGENTS.md", text: "Use RoundBlocked to avoid repeated retries.", bytes: 43},
+			},
+			wantStatus: Warn,
+			wantDetail: []string{"roundblocked"},
+		},
+		{
+			name: "comma-separated directive after prohibition is flagged",
+			cfg:  workflowconfig.Default(),
+			files: []InstructionFile{
+				{path: "AGENTS.md", text: "Do not retry, use AI round verdict.", bytes: 35},
+			},
+			wantStatus: Warn,
+			wantDetail: []string{"ai round verdict"},
+		},
+		{
+			name: "avoid X and use deprecated is flagged",
+			cfg:  workflowconfig.Default(),
+			files: []InstructionFile{
+				{path: "AGENTS.md", text: "Avoid unnecessary retries and use RoundBlocked.", bytes: 47},
+			},
+			wantStatus: Warn,
+			wantDetail: []string{"roundblocked"},
+		},
+		{
+			name: "replace current mechanism with deprecated is flagged",
+			cfg:  workflowconfig.Default(),
+			files: []InstructionFile{
+				{path: "AGENTS.md", text: "Replace the current mechanism with RoundBlocked.", bytes: 48},
+			},
+			wantStatus: Warn,
+			wantDetail: []string{"roundblocked"},
+		},
+		{
+			name: "growing unicode lowercase mapping before clause-ending phrase does not panic",
+			cfg:  workflowconfig.Default(),
+			files: []InstructionFile{
+				{path: "AGENTS.md", text: "ȺȺȺ Use RoundBlocked", bytes: 23},
 			},
 			wantStatus: Warn,
 			wantDetail: []string{"roundblocked"},
