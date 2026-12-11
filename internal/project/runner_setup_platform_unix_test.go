@@ -1123,6 +1123,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			`printf '%s\n' '{"headers":{"Cookie":"session=json-cookie-9","Set-Cookie":["sid=json-setcookie-9"],"Authorization":"Basic anNvbjoxMjM="},"error":"json-header-diag-kept"}' >&2`,
 			`printf '{\n  "headers": {\n    "Cookie": [\n      "session=ml-cookie-1",\n      "other=ml-cookie-2"\n    ]\n  }\n}\n' >&2`,
 			`printf '%s\n' '{"headers":[{"name":"Cookie","value":"session=nv-cookie-9"},{"value":"session=rev-cookie-9","name":"Cookie"},["Cookie","session=tup-cookie-9"]],"error":"nv-header-diag-kept"}' >&2`,
+			`printf '{\n  "headers": [\n    {\n      "name": "Cookie",\n      "value":\n        "session=nv-nl-cookie-9"\n    }\n  ]\n}\n' >&2`,
 			`echo "+ curl --cookie 'session=short123' https://example.com/pkg" >&2`,
 			"echo '+ curl --cookie=session=ckeq123 https://example.com/pkg' >&2",
 			`echo "+ curl -b 'session=ckshort456' https://example.com/pkg" >&2`,
@@ -1149,7 +1150,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		if len(msg) > 2500 {
 			t.Fatalf("error output not bounded: len=%d", len(msg))
 		}
-		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7", "mltail1", "mltail2", "cu1pass", "cu2pass", "cu3pass", "cu4pass", "cu5pass", "suffix9", "flagsuffix9", "json-secret-val", "json-cookie-9", "json-setcookie-9", "anNvbjoxMjM=", "ml-cookie-1", "ml-cookie-2", "nv-cookie-9", "rev-cookie-9", "tup-cookie-9", "short123", "ckeq123", "ckshort456", "dXNlcjpwdw==", "fixture-pass"} {
+		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7", "mltail1", "mltail2", "cu1pass", "cu2pass", "cu3pass", "cu4pass", "cu5pass", "suffix9", "flagsuffix9", "json-secret-val", "json-cookie-9", "json-setcookie-9", "anNvbjoxMjM=", "ml-cookie-1", "ml-cookie-2", "nv-cookie-9", "rev-cookie-9", "tup-cookie-9", "nv-nl-cookie-9", "short123", "ckeq123", "ckshort456", "dXNlcjpwdw==", "fixture-pass"} {
 			if strings.Contains(msg, secret) {
 				t.Fatalf("error leaked secret %q: %q", secret, msg)
 			}
@@ -1391,44 +1392,59 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 	})
 
 	t.Run("multiline JSON header name/value cookie record spanning truncation boundary", func(t *testing.T) {
-		root := t.TempDir()
-		cfg := globalconfig.Project{ID: "project-diag-header-nv-trunc", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
-		if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		const cookieTail = "nvtrunc99"
-		recordHead := "{\n  \"headers\": [\n    {\n      \"name\": \"Cookie\",\n"
-		recordTail := "      \"value\": \"session=" + cookieTail + "\"\n    }\n  ]\n}\n"
-		tailPadLen := runnerSetupOutputLimit - len(recordTail) - len(boundaryTailErr) - 10
-		tailPad := strings.Repeat("pad ", (tailPadLen-1)/4)
-		tailPad += strings.Repeat(" ", tailPadLen-1-len(tailPad)) + "\n"
-		payload := strings.Repeat("p", 200) + "\n" + recordHead + recordTail + tailPad + boundaryTailErr
-		if err := os.WriteFile(filepath.Join(root, "header-nv-stderr.txt"), []byte(payload), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat header-nv-stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		var logs bytes.Buffer
-		logger := slog.New(slog.NewJSONHandler(&logs, nil))
-		setup := NewRunnerSetup("runner-diag", nil, logger)
+		for _, tc := range []struct {
+			name       string
+			recordTail string
+		}{
+			{
+				name:       "same line value",
+				recordTail: "      \"value\": \"session=nvtrunc99\"\n    }\n  ]\n}\n",
+			},
+			{
+				name:       "next line value",
+				recordTail: "      \"value\":\n        \"session=nvtrunc99\"\n    }\n  ]\n}\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				cfg := globalconfig.Project{ID: "project-diag-header-nv-trunc", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+				if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				const cookieTail = "nvtrunc99"
+				recordHead := "{\n  \"headers\": [\n    {\n      \"name\": \"Cookie\",\n"
+				tailPadLen := runnerSetupOutputLimit - len(tc.recordTail) - len(boundaryTailErr) - 10
+				tailPad := strings.Repeat("pad ", (tailPadLen-1)/4)
+				tailPad += strings.Repeat(" ", tailPadLen-1-len(tailPad)) + "\n"
+				payload := strings.Repeat("p", 200) + "\n" + recordHead + tc.recordTail + tailPad + boundaryTailErr
+				if err := os.WriteFile(filepath.Join(root, "header-nv-stderr.txt"), []byte(payload), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat header-nv-stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&logs, nil))
+				setup := NewRunnerSetup("runner-diag", nil, logger)
 
-		err := setup.Prepare(t.Context(), cfg)
-		if err == nil {
-			t.Fatal("expected setup failure")
-		}
-		msg := err.Error()
-		if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
-			t.Fatalf("error missing later diagnostic: %q", msg)
-		}
-		if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
-			t.Fatalf("log missing later diagnostic: %s", logs.String())
-		}
-		if strings.Contains(msg, cookieTail) {
-			t.Fatalf("error leaked truncated JSON header name/value cookie %q: %q", cookieTail, msg)
-		}
-		if strings.Contains(logs.String(), cookieTail) {
-			t.Fatalf("log leaked truncated JSON header name/value cookie %q: %s", cookieTail, logs.String())
+				err := setup.Prepare(t.Context(), cfg)
+				if err == nil {
+					t.Fatal("expected setup failure")
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("error missing later diagnostic: %q", msg)
+				}
+				if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("log missing later diagnostic: %s", logs.String())
+				}
+				if strings.Contains(msg, cookieTail) {
+					t.Fatalf("error leaked truncated JSON header name/value cookie %q: %q", cookieTail, msg)
+				}
+				if strings.Contains(logs.String(), cookieTail) {
+					t.Fatalf("log leaked truncated JSON header name/value cookie %q: %s", cookieTail, logs.String())
+				}
+			})
 		}
 	})
 

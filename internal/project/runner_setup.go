@@ -46,19 +46,20 @@ var (
 )
 
 type runnerSetupOutput struct {
-	mu                 sync.Mutex
-	data               []byte
-	pending            []byte
-	inPEM              bool
-	secretQuote        byte
-	secretEscaped      bool
-	secretTail         bool
-	secretStructured   bool
-	secretArrayDepth   int
-	secretArrayQuote   byte
-	secretArrayEscaped bool
-	secretHeaderRecord bool
-	truncated          bool
+	mu                       sync.Mutex
+	data                     []byte
+	pending                  []byte
+	inPEM                    bool
+	secretQuote              byte
+	secretEscaped            bool
+	secretTail               bool
+	secretStructured         bool
+	secretArrayDepth         int
+	secretArrayQuote         byte
+	secretArrayEscaped       bool
+	secretHeaderRecord       bool
+	secretHeaderValuePending bool
+	truncated                bool
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
@@ -138,6 +139,33 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 			b.secretStructured = false
 			continue
 		}
+		if b.secretHeaderValuePending {
+			rest := bytes.TrimLeft(buf, " \t\r\n")
+			if len(rest) == 0 {
+				return nil
+			}
+			b.secretHeaderValuePending = false
+			switch rest[0] {
+			case '[':
+				b.secretArrayDepth = 1
+				b.secretArrayQuote = 0
+				b.secretArrayEscaped = false
+				buf = rest[1:]
+			case '"', '\'':
+				b.secretQuote = rest[0]
+				b.secretEscaped = false
+				b.secretStructured = true
+				buf = rest[1:]
+			case ',', '}', ']':
+				buf = rest
+			default:
+				b.secretTail = true
+				b.secretEscaped = false
+				b.secretStructured = true
+				buf = rest
+			}
+			continue
+		}
 		if b.secretHeaderRecord {
 			closeIdx := bytes.IndexByte(buf, '}')
 			valLoc := runnerSetupHeaderValueStart.FindIndex(buf)
@@ -146,27 +174,8 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 				b.appendRing(buf[:valLoc[0]])
 				b.appendRing([]byte("[redacted]"))
 				b.secretHeaderRecord = false
-				rest := buf[valLoc[1]:]
-				if len(rest) == 0 {
-					return nil
-				}
-				switch rest[0] {
-				case '[':
-					b.secretArrayDepth = 1
-					b.secretArrayQuote = 0
-					b.secretArrayEscaped = false
-					buf = rest[1:]
-				case '"', '\'':
-					b.secretQuote = rest[0]
-					b.secretEscaped = false
-					b.secretStructured = true
-					buf = rest[1:]
-				default:
-					b.secretTail = true
-					b.secretEscaped = false
-					b.secretStructured = true
-					buf = rest
-				}
+				b.secretHeaderValuePending = true
+				buf = buf[valLoc[1]:]
 				continue
 			}
 			if closeIdx >= 0 && (fieldLoc == nil || closeIdx < fieldLoc[0]) {
@@ -320,7 +329,7 @@ func consumeSecretShellTail(buf []byte, escaped *bool, structured bool) (int, by
 
 func (b *runnerSetupOutput) processLine(line []byte) {
 	rem := b.consumeSecrets(line)
-	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretArrayDepth == 0 && len(rem) > 0 {
+	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretArrayDepth == 0 && !b.secretHeaderValuePending && len(rem) > 0 {
 		b.appendRing(rem)
 	}
 }
@@ -332,7 +341,7 @@ func (b *runnerSetupOutput) flushOversizedPending() {
 		return
 	}
 	flush := len(rem) - runnerSetupPEMMarkerOverlap
-	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretArrayDepth == 0 {
+	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretArrayDepth == 0 && !b.secretHeaderValuePending {
 		b.appendRing(rem[:flush])
 	}
 	b.pending = append(b.pending[:0], rem[flush:]...)
@@ -358,18 +367,19 @@ func (b *runnerSetupOutput) appendRing(p []byte) {
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
 	snap := runnerSetupOutput{
-		data:               append([]byte(nil), b.data...),
-		pending:            append([]byte(nil), b.pending...),
-		inPEM:              b.inPEM,
-		secretQuote:        b.secretQuote,
-		secretEscaped:      b.secretEscaped,
-		secretTail:         b.secretTail,
-		secretStructured:   b.secretStructured,
-		secretArrayDepth:   b.secretArrayDepth,
-		secretArrayQuote:   b.secretArrayQuote,
-		secretArrayEscaped: b.secretArrayEscaped,
-		secretHeaderRecord: b.secretHeaderRecord,
-		truncated:          b.truncated,
+		data:                     append([]byte(nil), b.data...),
+		pending:                  append([]byte(nil), b.pending...),
+		inPEM:                    b.inPEM,
+		secretQuote:              b.secretQuote,
+		secretEscaped:            b.secretEscaped,
+		secretTail:               b.secretTail,
+		secretStructured:         b.secretStructured,
+		secretArrayDepth:         b.secretArrayDepth,
+		secretArrayQuote:         b.secretArrayQuote,
+		secretArrayEscaped:       b.secretArrayEscaped,
+		secretHeaderRecord:       b.secretHeaderRecord,
+		secretHeaderValuePending: b.secretHeaderValuePending,
+		truncated:                b.truncated,
 	}
 	b.mu.Unlock()
 	if len(snap.pending) > 0 {
