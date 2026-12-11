@@ -249,7 +249,7 @@ checks observe the revocation and stop work through existing lease-loss handling
 release remains available. Historical revisions and lease pins are retained.
 
 Plan-review stops, gate kinds, human approval, automatic-promotion opt-outs,
-CI/check requirements, validators, security audits and merge methods remain
+CI/check requirements, validators and merge methods remain
 project-specific. Two repositories sharing a runner retain separate approvals
 and gates. Hub approval is not a human plan/PR approval. GitHub's repository
 automatic-merge setting remains owned by that repository; onboarding inspection

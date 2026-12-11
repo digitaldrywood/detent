@@ -324,17 +324,18 @@ lane transitions and outcomes. Report missing or incomplete intervals alongside
 concurrency, throughput and blocked-reason claims. A current state snapshot does
 not establish historical delivery or concurrency.
 
-## Security audit waits
+## Security audit records (historical)
 
-`security_audit_runs` stores completed results, not launch records. Its
-`completed_at` field is required. Absence of a row cannot establish that an
-audit did not start. Correlate the wait timestamp with `codex_sessions` where
+The Detent-enforced per-change `security_audit` runner phase and Hub landing
+gate are retired. Runners no longer launch dedicated `security_audit` sessions,
+and neither auto-promotion nor `Merging` waits on or triggers a per-change
+security audit. Security reviews are driven by project workflow instructions
+(`WORKFLOW.md` / in-session review).
+
+For historical pre-retirement records, persisted `security_audit` Change
+reviews, `security_audit_runs` rows, and audit dispositions remain readable on
+historical Changes for provenance. When diagnosing historical records from
+before retirement, note that `security_audit_runs` stored completed results
+(with `completed_at` required) rather than launch records, so correlating
+historical waits required checking `codex_sessions` where
 `agent_role = 'security_audit'`, including `started_at` and `completed_at`.
-Audit scratch paths alone are insufficient: allowance triage also uses the
-security-audit scratch root.
-
-The in-memory stage registry prevents duplicate launches while a reviewer is
-active. It is initialized empty on restart. Missing exact-base/head results
-request an audit on the existing auto-promote pass, including Merging; a
-trusted completed result remains usable after restart. Re-running a completed
-passing audit is not repeated merely because the process restarted.
