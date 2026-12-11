@@ -205,12 +205,15 @@ elapsed=$((SECONDS - started))
 minutes=$(((elapsed + 59) / 60))
 state=success
 description="Sprite 9-way fan-out on $org in ${minutes}m (${elapsed}s)"
+platform_description="Linux Sprites success, Windows cross-build/vet success on $org in ${minutes}m"
 if [ "$failed" -ne 0 ]; then
   state=failure
   description="Sprite 9-way fan-out failed after ${minutes}m (${summary[*]})"
+  platform_description="Linux Sprites failure after ${minutes}m (${summary[*]})"
 fi
 gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state="$state" -f description="${description:0:140}" >/dev/null
-echo "Posted $context=$state on $sha in ${minutes}m (${elapsed}s). Logs: $log_dir"
+gh api -X POST "repos/$repository/statuses/$sha" -f context=platform-full-ci -f state="$state" -f description="${platform_description:0:140}" >/dev/null
+echo "Posted $context=$state and platform-full-ci=$state on $sha in ${minutes}m (${elapsed}s). Logs: $log_dir"
 
 if [ "$state" = failure ]; then
   for idx in "${!logs[@]}"; do
