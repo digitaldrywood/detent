@@ -280,10 +280,6 @@ func (r *Relay) SweepBudget(ctx context.Context, now time.Time, limit int) int {
 }
 
 func (r *Relay) sweep(ctx context.Context, now time.Time, limit int) int {
-	type expiry struct {
-		room   *Room
-		stream *Stream
-	}
 	r.mu.Lock()
 	total := r.detachedOrder.Len()
 	if total == 0 {
@@ -294,10 +290,10 @@ func (r *Relay) sweep(ctx context.Context, now time.Time, limit int) int {
 	if limit > 0 && limit < maxScan {
 		maxScan = limit
 	}
-	expired := []expiry{}
+	expired := []detachedItem{}
 	orphaned := []*ExecRun{}
 	recorded := []*TerminalStream{}
-	for scanned := 0; scanned < maxScan; scanned++ {
+	for range maxScan {
 		if limit > 0 && len(expired) >= limit {
 			break
 		}
@@ -320,7 +316,7 @@ func (r *Relay) sweep(ctx context.Context, now time.Time, limit int) int {
 		r.memory -= item.stream.bufferBytes
 		orphaned = append(orphaned, item.room.takeExecRuns(func(streamID string) bool { return streamID == item.stream.ID })...)
 		recorded = append(recorded, item.room.takeTerminalRecordings(func(streamID string) bool { return streamID == item.stream.ID })...)
-		expired = append(expired, expiry{room: item.room, stream: item.stream})
+		expired = append(expired, item)
 	}
 	if r.memory < 0 {
 		r.memory = 0
