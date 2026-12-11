@@ -393,7 +393,9 @@ func (p *Project) RunnerProblems() []runnerauth.Problem {
 		ReloadCommitPolicyIfIdle(context.Context) (workspace.CommitReport, bool, error)
 	}); ok && committed.CommitReport().Signing == "unsigned" {
 		reloadCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _, _ = committed.ReloadCommitPolicyIfIdle(reloadCtx)
+		if _, _, err := committed.ReloadCommitPolicyIfIdle(reloadCtx); err != nil && p.logger != nil {
+			p.logger.Warn("reload commit policy while idle", "project_id", p.id, "error", err)
+		}
 		cancel()
 	}
 	if reporter, ok := value.(interface{ Problems() []runnerauth.Problem }); ok {

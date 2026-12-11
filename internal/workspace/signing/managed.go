@@ -167,7 +167,7 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 				found, ok := findSigningKeyByPublicKey(refreshed, normalizedPub)
 				if !ok {
 					if recordedPending && opts.RecordOwnership != nil {
-						_ = opts.RecordOwnership(context.WithoutCancel(ctx), ManagedKeyOwnership{
+						if recordErr := opts.RecordOwnership(context.WithoutCancel(ctx), ManagedKeyOwnership{
 							GitHubHost:    opts.Authority.Host(),
 							GitHubAccount: user.Login,
 							GitHubKeyID:   0,
@@ -175,7 +175,9 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 							KeyPath:       pubPath,
 							Title:         title,
 							State:         "cleaned",
-						})
+						}); recordErr != nil {
+							slog.Warn("record cleaned signing key ownership", slog.Any("error", recordErr))
+						}
 					}
 					if errors.Is(err, ErrSigningKeyAlreadyRegistered) {
 						return SetupManagedResult{}, err
@@ -187,7 +189,7 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 				reused = errors.Is(err, ErrSigningKeyAlreadyRegistered)
 			} else {
 				if recordedPending && opts.RecordOwnership != nil {
-					_ = opts.RecordOwnership(context.WithoutCancel(ctx), ManagedKeyOwnership{
+					if recordErr := opts.RecordOwnership(context.WithoutCancel(ctx), ManagedKeyOwnership{
 						GitHubHost:    opts.Authority.Host(),
 						GitHubAccount: user.Login,
 						GitHubKeyID:   0,
@@ -195,7 +197,9 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 						KeyPath:       pubPath,
 						Title:         title,
 						State:         "cleaned",
-					})
+					}); recordErr != nil {
+						slog.Warn("record cleaned signing key ownership", slog.Any("error", recordErr))
+					}
 				}
 				return SetupManagedResult{}, err
 			}
@@ -234,7 +238,7 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 		}
 		if confirmedDeleted {
 			if recordedPending && opts.RecordOwnership != nil {
-				_ = opts.RecordOwnership(rollbackCtx, ManagedKeyOwnership{
+				if recordErr := opts.RecordOwnership(rollbackCtx, ManagedKeyOwnership{
 					GitHubHost:    ownership.GitHubHost,
 					GitHubAccount: ownership.GitHubAccount,
 					GitHubKeyID:   ownership.GitHubKeyID,
@@ -242,12 +246,14 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 					KeyPath:       ownership.KeyPath,
 					Title:         ownership.Title,
 					State:         "cleaned",
-				})
+				}); recordErr != nil {
+					slog.Warn("record cleaned signing key ownership", slog.Any("error", recordErr))
+				}
 			}
 			return cause
 		}
 		if opts.RecordOwnership != nil {
-			_ = opts.RecordOwnership(rollbackCtx, ManagedKeyOwnership{
+			if recordErr := opts.RecordOwnership(rollbackCtx, ManagedKeyOwnership{
 				GitHubHost:    ownership.GitHubHost,
 				GitHubAccount: ownership.GitHubAccount,
 				GitHubKeyID:   ownership.GitHubKeyID,
@@ -256,7 +262,9 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 				Title:         ownership.Title,
 				State:         "cleanup_uncertain",
 				CleanupError:  "managed signing key rollback outcome is uncertain",
-			})
+			}); recordErr != nil {
+				slog.Warn("record uncertain signing key rollback ownership", slog.Any("error", recordErr))
+			}
 		}
 		return errors.Join(cause, fmt.Errorf("rollback created GitHub signing key %d: %w", matched.ID, errors.Join(ErrManagedSigningRollbackUncertain, delErr)))
 	}

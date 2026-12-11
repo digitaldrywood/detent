@@ -91,7 +91,7 @@ func newHubRunnerSetupSigningCommand(version string, resolveIdentity func() (str
 			if deps.lookupOwnership != nil {
 				if lookedUp, lookupErr := deps.lookupOwnership(cmd.Context(), home, identityPath, configPath); lookupErr == nil {
 					existingOwnership = lookedUp
-				} else {
+				} else if !errors.Is(lookupErr, errRunnerSigningOwnershipNotRecorded) {
 					slog.Warn("lookup existing signing key ownership from hub", slog.Any("error", lookupErr))
 				}
 			}
@@ -282,6 +282,8 @@ func resolveRunnerHubClient(homeDir, identityPath, configPath string) (*hubclien
 	return client, cfg, file, nil
 }
 
+var errRunnerSigningOwnershipNotRecorded = errors.New("runner signing key ownership not recorded")
+
 func lookupRunnerSigningOwnershipFromHub(ctx context.Context, homeDir, identityPath, configPath string) (*signing.ManagedKeyOwnership, error) {
 	client, _, _, err := resolveRunnerHubClient(homeDir, identityPath, configPath)
 	if err != nil {
@@ -292,7 +294,7 @@ func lookupRunnerSigningOwnershipFromHub(ctx context.Context, homeDir, identityP
 		return nil, fmt.Errorf("read runner identity from hub: %w", err)
 	}
 	if identity.SigningKey == nil {
-		return nil, nil
+		return nil, errRunnerSigningOwnershipNotRecorded
 	}
 	return &signing.ManagedKeyOwnership{
 		GitHubHost:    identity.SigningKey.GitHubHost,
