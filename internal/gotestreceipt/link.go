@@ -276,7 +276,7 @@ func (r *wrapperRetirer) retireCurrentDir(rootRoot *os.Root, rootDir, key, name 
 	if !ok || len(names) == 0 {
 		return
 	}
-	retireChildren(entryRoot, entryDir, key, name, names, true, now)
+	retireChildren(rootRoot, entryRoot, entryDir, key, entryInfo, name, names, true, now)
 }
 
 func (r *wrapperRetirer) continueEntryScan(rootRoot *os.Root, rootDir, currentKey, name string, now time.Time, childBudget int, openDir func(*os.Root, string) (dirReader, error)) (bool, bool) {
@@ -299,7 +299,7 @@ func (r *wrapperRetirer) continueEntryScan(rootRoot *os.Root, rootDir, currentKe
 		r.resetEntryScan()
 		return true, false
 	}
-	removedAny, keptAny := retireChildren(r.entryScan.root, entryDir, r.entryScan.key, name, names, false, now)
+	removedAny, keptAny := retireChildren(rootRoot, r.entryScan.root, entryDir, r.entryScan.key, r.entryScan.info, name, names, false, now)
 	r.entryScan.removedAny = r.entryScan.removedAny || removedAny
 	r.entryScan.keptAny = r.entryScan.keptAny || keptAny
 	if !eof {
@@ -339,7 +339,7 @@ func (r *wrapperRetirer) stepSiblingDir(rootRoot *os.Root, rootDir, key, name st
 		closeRoot(entryRoot)
 		return false
 	}
-	removedAny, keptAny := retireChildren(entryRoot, entryDir, key, name, names, false, now)
+	removedAny, keptAny := retireChildren(rootRoot, entryRoot, entryDir, key, entryInfo, name, names, false, now)
 	if eof {
 		closeRoot(entryRoot)
 		if !keptAny && removedAny {
@@ -361,9 +361,13 @@ func (r *wrapperRetirer) stepSiblingDir(rootRoot *os.Root, rootDir, key, name st
 	return true
 }
 
-func removeRetiredWrapperDir(rootRoot *os.Root, key string, expected os.FileInfo) {
+func sameWrapperDir(rootRoot *os.Root, key string, expected os.FileInfo) bool {
 	curInfo, err := rootRoot.Lstat(key)
-	if err != nil || !curInfo.IsDir() || !os.SameFile(expected, curInfo) {
+	return err == nil && curInfo.IsDir() && os.SameFile(expected, curInfo)
+}
+
+func removeRetiredWrapperDir(rootRoot *os.Root, key string, expected os.FileInfo) {
+	if !sameWrapperDir(rootRoot, key, expected) {
 		return
 	}
 	if err := rootRoot.Remove(key); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -371,7 +375,20 @@ func removeRetiredWrapperDir(rootRoot *os.Root, key string, expected os.FileInfo
 	}
 }
 
-func retireChildren(entryRoot *os.Root, entryDir, key, name string, names []string, isCurrent bool, now time.Time) (bool, bool) {
+func joinRawPath(base, target string) string {
+	if base == "" {
+		return target
+	}
+	if os.IsPathSeparator(target[0]) {
+		return filepath.VolumeName(base) + target
+	}
+	if os.IsPathSeparator(base[len(base)-1]) {
+		return base + target
+	}
+	return base + string(os.PathSeparator) + target
+}
+
+func retireChildren(rootRoot, entryRoot *os.Root, entryDir, key string, entryInfo os.FileInfo, name string, names []string, isCurrent bool, now time.Time) (bool, bool) {
 	removedAny := false
 	keptAny := false
 	for _, childName := range names {
@@ -387,13 +404,17 @@ func retireChildren(entryRoot *os.Root, entryDir, key, name string, names []stri
 			continue
 		}
 		target, err := entryRoot.Readlink(childName)
-		if err != nil || sum([]byte(target))[:16] != key {
+		if err != nil || target == "" || sum([]byte(target))[:16] != key {
 			keptAny = true
 			continue
 		}
 		targetPath := target
 		if !filepath.IsAbs(targetPath) {
-			targetPath = filepath.Join(entryDir, targetPath)
+			if !sameWrapperDir(rootRoot, key, entryInfo) {
+				keptAny = true
+				continue
+			}
+			targetPath = joinRawPath(entryDir, targetPath)
 		}
 		_, statErr := os.Stat(targetPath)
 		dangling := errors.Is(statErr, os.ErrNotExist)

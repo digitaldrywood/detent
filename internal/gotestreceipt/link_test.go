@@ -108,6 +108,72 @@ func TestInstallRetiresObsoleteWrapperLinks(t *testing.T) {
 	}
 }
 
+func TestInstallPreservesLiveRelativeSymlinkTargetAcrossDotDot(t *testing.T) {
+	dir := t.TempDir()
+	binDir := t.TempDir()
+	otherDir := t.TempDir()
+	childDir := filepath.Join(otherDir, "child")
+	if err := os.MkdirAll(childDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	worker := writeTestExecutable(t, otherDir, "worker")
+	workerInfo, err := os.Stat(worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen2 := writeTestExecutable(t, binDir, "worker-gen2")
+
+	sep := string(os.PathSeparator)
+	relTarget := "alias" + sep + ".." + sep + "worker"
+	gen1Link, err := Install(dir, relTarget)
+	if err != nil {
+		t.Fatalf("Install(relTarget) error = %v", err)
+	}
+	aliasPath := filepath.Join(filepath.Dir(gen1Link), "alias")
+	if err := os.Symlink(childDir, aliasPath); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeInfo, err := os.Stat(gen1Link)
+	if err != nil {
+		t.Fatalf("os.Stat(gen1Link) before update error = %v", err)
+	}
+	if !os.SameFile(workerInfo, beforeInfo) {
+		t.Fatalf("gen1Link before update does not resolve to %s", worker)
+	}
+
+	gen2Link, err := Install(dir, gen2)
+	if err != nil {
+		t.Fatalf("Install(gen2) error = %v", err)
+	}
+	if target, err := os.Readlink(gen1Link); err != nil || target != relTarget {
+		t.Fatalf("gen1 relative wrapper link after update = (%q, %v), want (%q, nil)", target, err, relTarget)
+	}
+	afterInfo, err := os.Stat(gen1Link)
+	if err != nil {
+		t.Fatalf("os.Stat(gen1Link) after update error = %v", err)
+	}
+	if !os.SameFile(workerInfo, afterInfo) {
+		t.Fatalf("gen1Link after update does not resolve to %s", worker)
+	}
+	if target, err := os.Readlink(gen2Link); err != nil || target != gen2 {
+		t.Fatalf("gen2 wrapper link = (%q, %v), want (%q, nil)", target, err, gen2)
+	}
+
+	if err := os.Remove(worker); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Install(dir, gen2); err != nil {
+		t.Fatalf("Install(gen2) after retiring relative target error = %v", err)
+	}
+	if _, err := os.Lstat(gen1Link); !os.IsNotExist(err) {
+		t.Fatalf("dangling relative wrapper link %s still present after target removal (err=%v)", gen1Link, err)
+	}
+	if _, err := os.Lstat(aliasPath); err != nil {
+		t.Fatalf("unrelated alias symlink %s was removed: %v", aliasPath, err)
+	}
+}
+
 func TestInstallFailsClosedOnOwnershipMismatchAndSymlinks(t *testing.T) {
 	dir := t.TempDir()
 	binDir := t.TempDir()
