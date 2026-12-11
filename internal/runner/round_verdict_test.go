@@ -227,8 +227,12 @@ func testFormatAttemptHistoryAndBlockedDetail(t *testing.T) {
 
 	var result RunResult
 	applyRoundHumanAction(&result, progresscheck.RoundAssessment{Action: progresscheck.RoundBlocked, Reason: "Same failure repeated on unchanged tree."})
-	if !strings.Contains(result.FinalMessage, "Same failure repeated on unchanged tree.") {
-		t.Fatalf("expected blocked reason in FinalMessage, got %q", result.FinalMessage)
+	if result.FinalMessage != "" {
+		t.Fatalf("expected RoundBlocked to not fabricate blocked detail, got %q", result.FinalMessage)
+	}
+	applyRoundHumanAction(&result, progresscheck.RoundAssessment{Action: progresscheck.RoundHumanAction, HumanAction: "Which endpoint should we use?"})
+	if !strings.Contains(result.FinalMessage, "Which endpoint should we use?") {
+		t.Fatalf("expected human action in FinalMessage, got %q", result.FinalMessage)
 	}
 }
 
@@ -286,8 +290,12 @@ func testRepeatedNoChangeRefusalAcrossBaseUpdates(t *testing.T) {
 	if later.HeadSHA != laterBase || later.TreeSHA != laterTree || later.FailureSignature != first.FailureSignature {
 		t.Fatalf("later refusal lost its identity on the newer source: %+v", later)
 	}
-	if !strings.Contains(agent.prompt, "Repeated no-change base freshness refusal.") || assessment.Action != progresscheck.RoundBlocked || later.Action != progresscheck.RoundBlocked {
-		t.Fatalf("judge did not receive repeated refusal evidence or could not stop the round: %+v\n%s", later, agent.prompt)
+	if !strings.Contains(agent.prompt, "Repeated no-change base freshness refusal.") ||
+		!strings.Contains(agent.prompt, "Current head_sha: "+laterBase) ||
+		!strings.Contains(agent.prompt, "Current tree_sha: "+laterTree+" (changed vs prior verdict ("+firstTree+"))") ||
+		assessment.Action != progresscheck.RoundContinue || assessment.NextPhase != "implement" || assessment.HumanAction != "" ||
+		later.Action != progresscheck.RoundContinue || later.NextPhase != "implement" {
+		t.Fatalf("judge blocked verdict was not rejected to implement or prompt missed source refs: assessment=%+v later=%+v\n%s", assessment, later, agent.prompt)
 	}
 }
 
@@ -449,13 +457,15 @@ func testAppendPriorRoundVerdictReason(t *testing.T) {
 		treeB = "cccccccccccccccccccccccccccccccccccccccc"
 	)
 	tests := []struct {
-		name     string
-		previous *progresscheck.RoundVerdict
-		wsHead   string
-		wsTree   string
-		initial  string
-		wantSub  string
-		wantAdd  bool
+		name          string
+		previous      *progresscheck.RoundVerdict
+		wsHead        string
+		wsTree        string
+		preRebaseHead string
+		preRebaseTree string
+		initial       string
+		wantSub       string
+		wantAdd       bool
 	}{
 		{
 			name: "matching project_gate verdict is surfaced to promptOptions",
@@ -609,6 +619,44 @@ func testAppendPriorRoundVerdictReason(t *testing.T) {
 			initial: "check-landing failed gofmt at internal/runnerauth/problems.go:149",
 			wantAdd: false,
 		},
+		{
+			name: "pre-rebase tree match preserves verdict after rework rebase",
+			previous: &progresscheck.RoundVerdict{
+				RoundInput: progresscheck.RoundInput{
+					Phase:     "project_gate",
+					Action:    progresscheck.RoundContinue,
+					NextPhase: RunModeImplement,
+					HeadSHA:   headA,
+					TreeSHA:   treeA,
+					Reason:    "check-landing failed gofmt at internal/runnerauth/problems.go:149",
+				},
+			},
+			wsHead:        headB,
+			wsTree:        treeB,
+			preRebaseHead: headA,
+			preRebaseTree: treeA,
+			initial:       "",
+			wantSub:       "Prior round verdict (project_gate on " + headA + "): Fix this failure before reporting complete.",
+			wantAdd:       true,
+		},
+		{
+			name: "pre-rebase head match preserves head-only verdict after rework rebase",
+			previous: &progresscheck.RoundVerdict{
+				RoundInput: progresscheck.RoundInput{
+					Phase:     "acceptance",
+					Action:    progresscheck.RoundContinue,
+					NextPhase: RunModeImplement,
+					HeadSHA:   headA,
+					Reason:    "validator rejected missing test",
+				},
+			},
+			wsHead:        headB,
+			wsTree:        treeB,
+			preRebaseHead: headA,
+			initial:       "",
+			wantSub:       "Prior round verdict (acceptance on " + headA + "): Fix this failure before reporting complete.",
+			wantAdd:       true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -617,9 +665,11 @@ func testAppendPriorRoundVerdictReason(t *testing.T) {
 			ws := roundVerdictTestWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}, head: tt.wsHead, tree: tt.wsTree}
 			execution := &roundVerdictTestExecution{testExecution: &testExecution{}, previous: tt.previous}
 			run := &runnerRun{
-				r:            &Runner{logger: slog.New(slog.DiscardHandler)},
-				mode:         RunModeImplement,
-				runWorkspace: ws,
+				r:             &Runner{logger: slog.New(slog.DiscardHandler)},
+				mode:          RunModeImplement,
+				runWorkspace:  ws,
+				preRebaseHead: tt.preRebaseHead,
+				preRebaseTree: tt.preRebaseTree,
 				req: RunRequest{
 					Mode:          RunModeImplement,
 					Execution:     execution,

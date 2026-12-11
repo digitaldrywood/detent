@@ -274,10 +274,7 @@ func formatAttemptHistory(attempts []tracker.NativeAttempt) string {
 }
 
 func applyRoundHumanAction(result *RunResult, v progresscheck.RoundAssessment) {
-	switch v.Action {
-	case progresscheck.RoundHumanAction:
+	if v.Action == progresscheck.RoundHumanAction {
 		result.FinalMessage = workpad.BlockedDetail(result.FinalMessage, v.HumanAction)
-	case progresscheck.RoundBlocked:
-		result.FinalMessage = workpad.BlockedDetail(result.FinalMessage, v.Reason)
 	}
 }

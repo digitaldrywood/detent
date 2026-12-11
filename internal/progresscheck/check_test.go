@@ -265,7 +265,7 @@ func TestAssessRoundBlockedAndAttemptHistory(t *testing.T) {
 		wantPhasesLine string
 	}{
 		{
-			name: "repeated non-project-gate failure can return blocked with attempt history",
+			name: "acceptance failure rejects blocked and continues in implement",
 			evidence: RoundEvidence{
 				Phase:          "acceptance",
 				Head:           "abc123",
@@ -276,9 +276,41 @@ func TestAssessRoundBlockedAndAttemptHistory(t *testing.T) {
 			fallback:       RoundAssessment{Action: RoundContinue, NextPhase: "implement"},
 			canAskHuman:    false,
 			llmResponse:    `{"action":"blocked","next_phase":"","reason":"Same excluded source path failure repeated on unchanged tree."}`,
-			wantAction:     RoundBlocked,
-			wantNextPhase:  "",
+			wantAction:     RoundContinue,
+			wantNextPhase:  "implement",
 			wantPhasesLine: "Attempt history (newest first).",
+		},
+		{
+			name: "validator failure rejects blocked and continues in implement",
+			evidence: RoundEvidence{
+				Phase:    "validator",
+				Head:     "def456",
+				Tree:     "tree456",
+				Findings: "Missing edge-case test.",
+				Previous: &RoundVerdict{RoundInput: RoundInput{HeadSHA: "abc123", TreeSHA: "tree123"}},
+			},
+			fallback:       RoundAssessment{Action: RoundContinue, NextPhase: "implement"},
+			canAskHuman:    false,
+			llmResponse:    `{"action":"blocked","next_phase":"","reason":"Validator failed twice."}`,
+			wantAction:     RoundContinue,
+			wantNextPhase:  "implement",
+			wantPhasesLine: "Current head_sha: def456\nCurrent tree_sha: tree456 (changed vs prior verdict (tree123))\n",
+		},
+		{
+			name: "unchanged tree status is explicit in judge prompt",
+			evidence: RoundEvidence{
+				Phase:    "validator",
+				Head:     "abc123",
+				Tree:     "tree123",
+				Findings: "Still missing edge-case test.",
+				Previous: &RoundVerdict{RoundInput: RoundInput{HeadSHA: "abc123", TreeSHA: "tree123"}},
+			},
+			fallback:       RoundAssessment{Action: RoundContinue, NextPhase: "implement"},
+			canAskHuman:    false,
+			llmResponse:    `{"action":"continue","next_phase":"implement","reason":"Add the missing edge-case test."}`,
+			wantAction:     RoundContinue,
+			wantNextPhase:  "implement",
+			wantPhasesLine: "Current head_sha: abc123\nCurrent tree_sha: tree123 (unchanged vs prior verdict (tree123))\n",
 		},
 		{
 			name: "project_gate failure rejects blocked and continues in implement",
@@ -414,15 +446,21 @@ func TestAssessRoundParsesFencedJSON(t *testing.T) {
 	}{
 		{
 			name:       "fenced json block",
-			response:   "```json\n{\"action\":\"blocked\",\"next_phase\":\"\",\"reason\":\"Repeated rebase conflict on unchanged tree.\"}\n```",
-			wantAction: RoundBlocked,
-			wantReason: "Repeated rebase conflict on unchanged tree.",
+			response:   "```json\n{\"action\":\"continue\",\"next_phase\":\"rework\",\"reason\":\"Rebase conflict resolved in rework.\"}\n```",
+			wantAction: RoundContinue,
+			wantReason: "Rebase conflict resolved in rework.",
 		},
 		{
 			name:       "fenced block with surrounding prose",
-			response:   "Verdict:\n```json\n{\"action\":\"blocked\",\"next_phase\":\"\",\"reason\":\"Same failure repeated across 3 attempts.\"}\n```\nDone.",
-			wantAction: RoundBlocked,
-			wantReason: "Same failure repeated across 3 attempts.",
+			response:   "Verdict:\n```json\n{\"action\":\"continue\",\"next_phase\":\"rework\",\"reason\":\"Retry after fixing the failing test.\"}\n```\nDone.",
+			wantAction: RoundContinue,
+			wantReason: "Retry after fixing the failing test.",
+		},
+		{
+			name:       "fenced blocked verdict is rejected to fallback",
+			response:   "```json\n{\"action\":\"blocked\",\"next_phase\":\"\",\"reason\":\"Repeated rebase conflict on unchanged tree.\"}\n```",
+			wantAction: RoundContinue,
+			wantReason: "Round verdict rejected because machine progress-check cannot park issues in Blocked; route to an authorized next_phase or ask a concrete human_action.",
 		},
 		{
 			name:       "unscoped prose with quoted json object rejected",
@@ -456,20 +494,20 @@ func TestAssessRoundParsesFencedJSON(t *testing.T) {
 		},
 		{
 			name:       "512-byte reason accepted unchanged",
-			response:   `{"action":"blocked","next_phase":"","reason":"` + strings.Repeat("a", 512) + `"}`,
-			wantAction: RoundBlocked,
+			response:   `{"action":"continue","next_phase":"rework","reason":"` + strings.Repeat("a", 512) + `"}`,
+			wantAction: RoundContinue,
 			wantReason: strings.Repeat("a", 512),
 		},
 		{
 			name:       "over-512-byte ascii reason truncated to 512 bytes",
-			response:   `{"action":"blocked","next_phase":"","reason":"` + strings.Repeat("a", 520) + `"}`,
-			wantAction: RoundBlocked,
+			response:   `{"action":"continue","next_phase":"rework","reason":"` + strings.Repeat("a", 520) + `"}`,
+			wantAction: RoundContinue,
 			wantReason: strings.Repeat("a", 512),
 		},
 		{
 			name:       "long reason truncated to 512 bytes on valid utf8 boundary",
-			response:   `{"action":"blocked","next_phase":"","reason":"` + strings.Repeat("a", 511) + "é" + `"}`,
-			wantAction: RoundBlocked,
+			response:   `{"action":"continue","next_phase":"rework","reason":"` + strings.Repeat("a", 511) + "é" + `"}`,
+			wantAction: RoundContinue,
 			wantReason: strings.Repeat("a", 511),
 		},
 	}

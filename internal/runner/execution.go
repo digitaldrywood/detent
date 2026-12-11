@@ -27,6 +27,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner/prompt"
 	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
+	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -690,7 +691,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			result.NativeChange = change.NativeChange()
 		}
 		assessment, err := r.decideRound(guarded, req, retained.backend, retained.info, retained.issue, "project_gate", "", result, runErr, false, nil)
-		if err == nil && runErr == nil && (assessment.Action == progresscheck.RoundBlocked || assessment.Action == progresscheck.RoundHumanAction || assessment.HumanAction != "") {
+		if err == nil && runErr == nil && assessment.Action == progresscheck.RoundHumanAction {
 			applyRoundHumanAction(&result, assessment)
 			if prepared, ok := req.Execution.(CompletionExecution); ok {
 				err = prepared.PrepareFinish(finishCtx, outcome, result.FinalMessage, nil)
@@ -1514,11 +1515,37 @@ func nativeRecoveryPrompt(execution Execution) (string, error) {
 	recovery.Issue.Body = ""
 	recovery.History = nil
 	recovery.Attempts = slices.Clone(recovery.Attempts)
+	latestFailingValidationIdx := -1
+	for i := len(recovery.Attempts) - 1; i >= 0; i-- {
+		if runtime := recovery.Attempts[i].Runtime; runtime != nil && runtime.Validation != nil && runtime.Validation.ExitCode != 0 {
+			latestFailingValidationIdx = i
+			break
+		}
+	}
 	for i := range recovery.Attempts {
 		runtime := recovery.Attempts[i].Runtime
 		recovery.Attempts[i].Runtime = nil
-		if runtime != nil && runtime.Landing != nil {
-			recovery.Attempts[i].Runtime = &tracker.NativeRuntimeObservation{Landing: runtime.Landing}
+		if runtime == nil {
+			continue
+		}
+		var retained tracker.NativeRuntimeObservation
+		hasRetained := false
+		if runtime.Landing != nil {
+			retained.Landing = runtime.Landing
+			hasRetained = true
+		}
+		if i == latestFailingValidationIdx {
+			validation := *runtime.Validation
+			bounded, truncated := runtimeoutput.Diagnostic(validation.Output, 4<<10)
+			validation.Output = bounded
+			if truncated {
+				validation.OutputTruncated = true
+			}
+			retained.Validation = &validation
+			hasRetained = true
+		}
+		if hasRetained {
+			recovery.Attempts[i].Runtime = &retained
 		}
 	}
 	detailInstructions := ""

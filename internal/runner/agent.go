@@ -1754,6 +1754,8 @@ type runnerRun struct {
 	restoredSourceCorrection string
 	reworkPrecheck           workspace.MergePrepareResult
 	reworkSourceChanged      bool
+	preRebaseHead            string
+	preRebaseTree            string
 	resolutionStarted        time.Time
 
 	prompt                       string
@@ -2701,6 +2703,14 @@ func (s *runnerRun) prepareRework(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
+	if source, ok := s.runWorkspace.(interface {
+		ItemPhaseHead(context.Context, workspace.Info, workspace.Issue) (string, string, error)
+	}); ok {
+		if head, tree, headErr := source.ItemPhaseHead(ctx, s.info, s.workspaceIssue); headErr == nil {
+			s.preRebaseHead = head
+			s.preRebaseTree = tree
+		}
+	}
 	started := s.r.now()
 	precheck, err := preparer.PrepareRework(ctx, s.info, s.workspaceIssue, workspace.MergePrepareOptions{TargetBranch: s.workspaceIssue.ProgressBaseRef}, s.req.Execution.Validate)
 	s.r.logWorkerEvent(s.req.Issue, "worker_rework_preparation_finished", telemetry.WorkAttemptIDKey, s.req.WorkAttemptID, "reason", reworkPreparationReason(precheck.Status, err))
@@ -2871,10 +2881,11 @@ func (s *runnerRun) appendPriorRoundVerdictReason(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		if previous.TreeSHA != "" && tree != previous.TreeSHA {
-			return
-		}
-		if previous.TreeSHA == "" && head != previous.HeadSHA {
+		matchesCurrent := (previous.TreeSHA != "" && tree == previous.TreeSHA) ||
+			(previous.TreeSHA == "" && head == previous.HeadSHA)
+		matchesPreRebase := (previous.TreeSHA != "" && s.preRebaseTree != "" && s.preRebaseTree == previous.TreeSHA) ||
+			(previous.TreeSHA == "" && s.preRebaseHead != "" && s.preRebaseHead == previous.HeadSHA)
+		if !matchesCurrent && !matchesPreRebase {
 			return
 		}
 	}
@@ -3259,7 +3270,7 @@ func (s *runnerRun) handleRoundDeadline(ctx context.Context, sessionCtx context.
 		}
 		execution.err = errors.Join(execution.err, context.Cause(sessionCtx))
 		return false, false, RunResult{}, nil, false
-	case assessment.Action == progresscheck.RoundHumanAction || assessment.Action == progresscheck.RoundBlocked:
+	case assessment.Action == progresscheck.RoundHumanAction:
 		applyRoundHumanAction(&execution.result, assessment)
 		execution.err = nil
 		execution.result.FinalState = FinalStateCompleted
@@ -3372,7 +3383,7 @@ func (s *runnerRun) finalizeTurnExecution(ctx context.Context, cancelSession con
 			!errors.Is(turnErr, ErrSessionMemoryCeilingExceeded) && !errors.Is(turnErr, ErrSessionTokenCeilingExceeded) && !errors.Is(turnErr, ErrSessionBudgetProjectionExceeded) && executionCancellation(s.req) == nil {
 			assessment, verdictErr := s.r.decideRound(ctx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "implement", s.deadlines.Evidence(), result, turnErr, false, nil)
 			*verdictAttempted = true
-			if verdictErr == nil && (assessment.Action == progresscheck.RoundBlocked || assessment.Action == progresscheck.RoundHumanAction) {
+			if verdictErr == nil && assessment.Action == progresscheck.RoundHumanAction {
 				applyRoundHumanAction(&result, assessment)
 				result.FinalState = FinalStateCompleted
 				turnErr = nil
@@ -3470,10 +3481,6 @@ func (s *runnerRun) prepareAndHandleSourceRepair(ctx context.Context, sessionCtx
 				applyRoundHumanAction(result, assessment)
 				roundBlocked = true
 			} else {
-				if err == nil && assessment.Action == progresscheck.RoundBlocked {
-					assessment.Action = progresscheck.RoundContinue
-					assessment.NextPhase = RunModeImplement
-				}
 				if err == nil && s.req.phaseReceipts {
 					err = s.r.waitForSourceCorrection(sessionCtx, s.req, &s.deadlines, assessment, s.retryDelay)
 				}
