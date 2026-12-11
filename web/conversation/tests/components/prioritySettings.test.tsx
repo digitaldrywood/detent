@@ -1078,6 +1078,20 @@ describe("PrioritySettings", () => {
             { status: 500 },
           );
         }
+        if (callIndex === 3) {
+          const response = defaultResponse();
+          return response.json().then((payload: FleetResponse) => {
+            const bumped = {
+              ...payload,
+              runners: payload.runners.map((runner) =>
+                runner.id === "run_failover"
+                  ? { ...runner, revision: 9 }
+                  : runner,
+              ),
+            };
+            return new Response(JSON.stringify(bumped));
+          });
+        }
         return defaultResponse();
       },
     });
