@@ -2568,8 +2568,41 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			upgradePostTruncateStderr := openServiceLogFixture(t, upgradeErrPath)
+			upgradePostTruncatePayload := strings.Repeat("p", 64) + "PRE-TRUNCATE-016"
+			postTruncateSuffix := "-POST-TRUNC"
+			if _, err := upgradePostTruncateStderr.WriteString(upgradePostTruncatePayload); err != nil {
+				t.Fatal(err)
+			}
+			postTruncateLog := &serviceLog{
+				path:   upgradeErrPath,
+				stream: upgradePostTruncateStderr,
+				onCompactAfterTruncate: func(string) error {
+					_, err := upgradePostTruncateStderr.WriteString(postTruncateSuffix)
+					return err
+				},
+			}
+			if err := postTruncateLog.retain(logRotation{MaxSizeBytes: int64(upgradeMaxSize), MaxBackups: upgradeMaxBackups}); err != nil {
+				t.Fatalf("post-truncate compact retain() error = %v", err)
+			}
+			postTruncateLog.onCompactAfterTruncate = nil
+			if err := postTruncateLog.retain(logRotation{MaxSizeBytes: int64(upgradeMaxSize), MaxBackups: upgradeMaxBackups}); err != nil {
+				t.Fatalf("post-truncate follow-up retain() error = %v", err)
+			}
+			if err := errors.Join(postTruncateLog.close(), upgradePostTruncateStderr.Close()); err != nil {
+				t.Fatal(err)
+			}
+			postTruncateActive, err := os.ReadFile(upgradeErrPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(postTruncateActive) > upgradeMaxSize || !strings.HasSuffix(string(postTruncateActive), postTruncateSuffix) {
+				t.Fatalf("post-truncate active err = %q (len %d), want <=%d ending with %q", string(postTruncateActive), len(postTruncateActive), upgradeMaxSize, postTruncateSuffix)
+			}
+			assertUnmarkedBackupsPreserved("after post-truncate compact write")
+
 			upgradeInterruptStderr := openServiceLogFixture(t, upgradeErrPath)
-			upgradeInterruptedPayload := strings.Repeat("x", 64) + "INTERRUPTED-0016"
+			upgradeInterruptedPayload := strings.Repeat("x", 64) + "INFO:old-INTERRUPTED-0016-tail!!"
 			wantInterruptedTail := upgradeInterruptedPayload[len(upgradeInterruptedPayload)-upgradeMaxSize:]
 			if _, err := upgradeInterruptStderr.WriteString(upgradeInterruptedPayload); err != nil {
 				t.Fatal(err)
@@ -2606,6 +2639,11 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 
 			upgradeStdout3 := openServiceLogFixture(t, upgradeOutPath)
 			upgradeStderr3 := openServiceLogFixture(t, upgradeErrPath)
+			prefixStartupWrite := "INFO"
+			if _, err := upgradeStderr3.WriteString(prefixStartupWrite); err != nil {
+				t.Fatal(err)
+			}
+			wantRecoveredTail := wantInterruptedTail[len(prefixStartupWrite):] + prefixStartupWrite
 			upCtx3, upCancel3 := context.WithCancel(t.Context())
 			_, upDone3 := startUpgradeEnrolled(upCtx3, upgradeStdout3, upgradeStderr3)
 			t.Cleanup(func() {
@@ -2614,7 +2652,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				_ = upgradeStdout3.Close()
 				_ = upgradeStderr3.Close()
 			})
-			assertServiceLogText(t, upgradeErrPath, wantInterruptedTail)
+			assertServiceLogText(t, upgradeErrPath, wantRecoveredTail)
 			if _, err := os.Lstat(compactMarkerPath); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("compact marker lstat after recovery = %v, want os.ErrNotExist", err)
 			}
@@ -2640,6 +2678,36 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if err := <-upDone3; !errors.Is(err, context.Canceled) {
 				t.Fatalf("upgrade run 3 exit = %v, want context.Canceled", err)
 			}
+			if err := errors.Join(upgradeStdout3.Close(), upgradeStderr3.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			smallBudgetStderr := openServiceLogFixture(t, upgradeErrPath)
+			if _, err := smallBudgetStderr.WriteString("prefix-INFO:old"); err != nil {
+				t.Fatal(err)
+			}
+			smallInterruptLog := &serviceLog{
+				path:   upgradeErrPath,
+				stream: smallBudgetStderr,
+				onCompactAfterTruncate: func(string) error {
+					return interruptErr
+				},
+			}
+			if err := smallInterruptLog.retain(logRotation{MaxSizeBytes: 8, MaxBackups: upgradeMaxBackups}); !errors.Is(err, interruptErr) {
+				t.Fatalf("8-byte interrupted compact retain() error = %v, want %v", err, interruptErr)
+			}
+			if _, err := smallBudgetStderr.WriteString("INFO"); err != nil {
+				t.Fatal(err)
+			}
+			smallInterruptLog.onCompactAfterTruncate = nil
+			if err := smallInterruptLog.retain(logRotation{MaxSizeBytes: 8, MaxBackups: upgradeMaxBackups}); err != nil {
+				t.Fatalf("8-byte interrupted compact recovery retain() error = %v", err)
+			}
+			if err := errors.Join(smallInterruptLog.close(), smallBudgetStderr.Close()); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, upgradeErrPath, ":oldINFO")
+			assertUnmarkedBackupsPreserved("after 8-byte prefix-matching interrupted compact recovery")
 
 			preRotRoot := t.TempDir()
 			preRotConfigPath := filepath.Join(preRotRoot, "global.yaml")
