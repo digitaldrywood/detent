@@ -536,6 +536,33 @@ func TestRunnerCheckoutRetentionPreservationGuards(t *testing.T) {
 			},
 		},
 		{
+			name: "operator filesystem copy replacing detached checkout at same path",
+			setup: func(t *testing.T, base, _, _, clonePath string) (map[string]struct{}, workspace.ProcessSource, func()) {
+				copiedDir := filepath.Join(base, "operator-copied-checkout")
+				if err := os.CopyFS(copiedDir, os.DirFS(clonePath)); err != nil {
+					t.Fatalf("CopyFS(%s): %v", clonePath, err)
+				}
+				if _, err := os.Stat(filepath.Join(copiedDir, ".git", workspace.CheckoutIdentityFile)); err != nil {
+					t.Fatalf("expected copied marker in filesystem copy: %v", err)
+				}
+				if err := os.RemoveAll(clonePath); err != nil {
+					t.Fatalf("RemoveAll(%s): %v", clonePath, err)
+				}
+				if err := os.Rename(copiedDir, clonePath); err != nil {
+					t.Fatalf("Rename(%s, %s): %v", copiedDir, clonePath, err)
+				}
+				if status := strings.TrimSpace(runDoctorWorkflowSourceGit(t, clonePath, "status", "--porcelain", "--untracked-files=all", "--ignored")); status != "" {
+					t.Fatalf("expected clean copied checkout before sweep, got %q", status)
+				}
+				return nil, nil, nil
+			},
+			verifySurvived: func(t *testing.T, _, clonePath string) {
+				if _, err := os.Stat(filepath.Join(clonePath, "WORKFLOW.md")); err != nil {
+					t.Fatalf("operator filesystem copy did not survive sweep: %v", err)
+				}
+			},
+		},
+		{
 			name:        "clean detached runner clone retires",
 			wantRetired: true,
 		},

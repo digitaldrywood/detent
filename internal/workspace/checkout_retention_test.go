@@ -497,6 +497,92 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 			})
 		}
 	})
+
+	t.Run("preserves staging payload with unpublished commit leaving only .git", func(t *testing.T) {
+		t.Parallel()
+		subBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		subOrigin := filepath.Join(subBase, "origin")
+		if err := os.MkdirAll(subOrigin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGit(subOrigin, "init", "-q")
+		if err := os.WriteFile(filepath.Join(subOrigin, "README.md"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(subOrigin, "add", "README.md")
+		runGit(subOrigin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial")
+
+		subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+		if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		unpublishedStaging := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"unpublished-empty-worktree")
+		unpublishedCheckout := filepath.Join(unpublishedStaging, "checkout")
+		if err := os.MkdirAll(unpublishedCheckout, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteCheckoutStagingIdentity(unpublishedStaging, filepath.Join(subWorkspaceRoot, "prj_unpublished"), "prj_unpublished", repo); err != nil {
+			t.Fatalf("WriteCheckoutStagingIdentity(unpublished) error = %v", err)
+		}
+		runGit(subBase, "clone", "-q", subOrigin, unpublishedCheckout)
+		runGit(unpublishedCheckout, "remote", "set-url", "origin", cloneURL)
+		runGit(unpublishedCheckout, "rm", "-q", "README.md")
+		runGit(unpublishedCheckout, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "delete last tracked file")
+
+		entries, err := os.ReadDir(unpublishedCheckout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != ".git" {
+			t.Fatalf("expected only .git in staging checkout after deleting last tracked file, got %d entries", len(entries))
+		}
+		revCmd := exec.CommandContext(t.Context(), "git", "rev-parse", "HEAD")
+		revCmd.Dir = unpublishedCheckout
+		revOut, err := revCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git rev-parse HEAD: %v\n%s", err, revOut)
+		}
+		unpublishedSHA := strings.TrimSpace(string(revOut))
+
+		emptyInitStaging := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"interrupted-init")
+		emptyInitCheckout := filepath.Join(emptyInitStaging, "checkout")
+		if err := os.MkdirAll(emptyInitCheckout, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteCheckoutStagingIdentity(emptyInitStaging, filepath.Join(subWorkspaceRoot, "prj_empty_init"), "prj_empty_init", repo); err != nil {
+			t.Fatalf("WriteCheckoutStagingIdentity(emptyInit) error = %v", err)
+		}
+		runGit(emptyInitCheckout, "init", "-q")
+
+		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot: subWorkspaceRoot,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("SweepProjectCheckouts() error = %v", err)
+		}
+		if report.Staging.Count != 1 || report.Clones.Count != 0 {
+			t.Fatalf("unexpected removals: staging=%+v clones=%+v, want staging=1 clones=0", report.Staging, report.Clones)
+		}
+		if _, err := os.Lstat(emptyInitStaging); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("interrupted empty git init staging should be reclaimed: %v", err)
+		}
+		showCmd := exec.CommandContext(t.Context(), "git", "show", "-s", "--format=%s", unpublishedSHA)
+		showCmd.Dir = unpublishedCheckout
+		showOut, err := showCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("unpublished commit %s is not readable after sweep: %v\n%s", unpublishedSHA, err, showOut)
+		}
+		if got := strings.TrimSpace(string(showOut)); got != "delete last tracked file" {
+			t.Fatalf("unpublished commit subject = %q, want %q", got, "delete last tracked file")
+		}
+	})
 }
 
 func TestRunnerCheckoutRetentionSerializesCommonDir(t *testing.T) {

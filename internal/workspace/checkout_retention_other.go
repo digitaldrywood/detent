@@ -1,9 +1,13 @@
-//go:build !unix
+//go:build !unix && !windows
 
 package workspace
 
-import "io/fs"
+import "os"
 
-func checkoutFileIdentity(fs.FileInfo) string {
+func checkoutPathIdentity(string) string {
+	return ""
+}
+
+func checkoutRootIdentity(*os.Root, string) string {
 	return ""
 }

@@ -88,20 +88,16 @@ func isActiveCheckoutPath(path string) bool {
 }
 
 func WriteCheckoutStagingIdentity(stagingDir, workdir, projectID, repository string) error {
-	var payloadInfo fs.FileInfo
-	if info, err := os.Lstat(filepath.Join(stagingDir, "checkout")); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-		payloadInfo = info
-	}
-	return writeCheckoutStagingIdentityWithPayload(stagingDir, workdir, projectID, repository, payloadInfo)
+	return writeCheckoutStagingIdentityWithPayload(stagingDir, workdir, projectID, repository, checkoutPathIdentity(filepath.Join(stagingDir, "checkout")))
 }
 
-func writeCheckoutStagingIdentityWithPayload(stagingDir, workdir, projectID, repository string, payloadInfo fs.FileInfo) error {
+func writeCheckoutStagingIdentityWithPayload(stagingDir, workdir, projectID, repository, payloadIdentity string) error {
 	record := CheckoutIdentity{
 		Schema:          checkoutIdentitySchema,
 		ProjectID:       projectID,
 		Workdir:         canonicalCheckoutRetentionPath(workdir),
 		StagingDir:      canonicalCheckoutRetentionPath(stagingDir),
-		PayloadIdentity: checkoutFileIdentity(payloadInfo),
+		PayloadIdentity: payloadIdentity,
 		Repository:      strings.ToLower(strings.TrimSpace(repository)),
 		CreatedAt:       time.Now().UTC(),
 	}
@@ -109,6 +105,17 @@ func writeCheckoutStagingIdentityWithPayload(stagingDir, workdir, projectID, rep
 }
 
 func WriteCheckoutIdentity(checkoutDir, workdir, projectID, repository string) error {
+	dirInfo, err := os.Lstat(checkoutDir)
+	if err != nil {
+		return fmt.Errorf("inspect checkout directory: %w", err)
+	}
+	if !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("checkout path is not a directory: %s", checkoutDir)
+	}
+	payloadIdentity := checkoutPathIdentity(checkoutDir)
+	if payloadIdentity == "" {
+		return fmt.Errorf("resolve checkout filesystem identity: %s", checkoutDir)
+	}
 	gitDir := filepath.Join(checkoutDir, ".git")
 	info, err := os.Lstat(gitDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -121,11 +128,12 @@ func WriteCheckoutIdentity(checkoutDir, workdir, projectID, repository string) e
 		return fmt.Errorf("checkout git metadata is not a directory: %s", gitDir)
 	}
 	record := CheckoutIdentity{
-		Schema:     checkoutIdentitySchema,
-		ProjectID:  projectID,
-		Workdir:    canonicalCheckoutRetentionPath(workdir),
-		Repository: strings.ToLower(strings.TrimSpace(repository)),
-		CreatedAt:  time.Now().UTC(),
+		Schema:          checkoutIdentitySchema,
+		ProjectID:       projectID,
+		Workdir:         canonicalCheckoutRetentionPath(workdir),
+		PayloadIdentity: payloadIdentity,
+		Repository:      strings.ToLower(strings.TrimSpace(repository)),
+		CreatedAt:       time.Now().UTC(),
 	}
 	return writeCheckoutIdentityFile(filepath.Join(gitDir, CheckoutIdentityFile), record)
 }
@@ -433,7 +441,7 @@ func reconcileInterruptedStaging(
 		if openedStatErr != nil || !os.SameFile(checkoutInfo, openedInfo) {
 			return nil
 		}
-		if stagingIdentity.PayloadIdentity != "" && checkoutFileIdentity(checkoutInfo) != stagingIdentity.PayloadIdentity {
+		if stagingIdentity.PayloadIdentity != "" && checkoutRootIdentity(checkoutRoot, ".") != stagingIdentity.PayloadIdentity {
 			return nil
 		}
 		beforeCheckoutInfo = checkoutInfo
@@ -514,7 +522,7 @@ func reconcileInterruptedStaging(
 			if checkoutStatErr != nil || !afterCheckoutInfo.IsDir() || afterCheckoutInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(beforeCheckoutInfo, afterCheckoutInfo) {
 				return false
 			}
-			if stagingIdentity.PayloadIdentity != "" && checkoutFileIdentity(afterCheckoutInfo) != stagingIdentity.PayloadIdentity {
+			if stagingIdentity.PayloadIdentity != "" && checkoutRootIdentity(checkoutRoot, ".") != stagingIdentity.PayloadIdentity {
 				return false
 			}
 			if checkoutHasGit {
@@ -695,7 +703,7 @@ func retireDetachedClone(
 	if err := root.Mkdir(retireName, 0o700); err != nil {
 		return fmt.Errorf("create retire staging directory for %s: %w", name, err)
 	}
-	if err := writeCheckoutStagingIdentityWithPayload(retirePath, fullPath, lockedIdentity.ProjectID, lockedIdentity.Repository, afterDirInfo); err != nil {
+	if err := writeCheckoutStagingIdentityWithPayload(retirePath, fullPath, lockedIdentity.ProjectID, lockedIdentity.Repository, lockedIdentity.PayloadIdentity); err != nil {
 		cleanupErr := removeCheckoutTree(root, retireName)
 		return errors.Join(fmt.Errorf("record retire staging identity for %s: %w", name, err), cleanupErr)
 	}
@@ -762,6 +770,7 @@ func verifyMovedCheckoutIdentity(
 	}
 	return movedIdentity.ProjectID == expectedIdentity.ProjectID &&
 		movedIdentity.Repository == expectedIdentity.Repository &&
+		movedIdentity.PayloadIdentity == expectedIdentity.PayloadIdentity &&
 		movedIdentity.CreatedAt.Equal(expectedIdentity.CreatedAt)
 }
 
@@ -788,6 +797,10 @@ func readVerifiedStagingIdentityInRoot(dirRoot *os.Root, canonicalPath string) (
 }
 
 func readVerifiedCheckoutIdentityInRoot(checkoutRoot *os.Root, canonicalPath string) (CheckoutIdentity, bool) {
+	actualPayloadID := checkoutRootIdentity(checkoutRoot, ".")
+	if actualPayloadID == "" {
+		return CheckoutIdentity{}, false
+	}
 	gitInfo, err := checkoutRoot.Lstat(".git")
 	if err != nil || !gitInfo.IsDir() || gitInfo.Mode()&os.ModeSymlink != 0 {
 		return CheckoutIdentity{}, false
@@ -805,7 +818,10 @@ func readVerifiedCheckoutIdentityInRoot(checkoutRoot *os.Root, canonicalPath str
 	if err := json.Unmarshal(raw, &identity); err != nil {
 		return CheckoutIdentity{}, false
 	}
-	if identity.Schema != checkoutIdentitySchema || identity.Workdir == "" {
+	if identity.Schema != checkoutIdentitySchema || identity.Workdir == "" || identity.PayloadIdentity == "" {
+		return CheckoutIdentity{}, false
+	}
+	if identity.PayloadIdentity != actualPayloadID {
 		return CheckoutIdentity{}, false
 	}
 	if canonicalCheckoutRetentionPath(identity.Workdir) != canonicalPath {
@@ -815,6 +831,10 @@ func readVerifiedCheckoutIdentityInRoot(checkoutRoot *os.Root, canonicalPath str
 }
 
 func readVerifiedCheckoutIdentity(root *os.Root, name, canonicalPath string) (CheckoutIdentity, bool) {
+	actualPayloadID := checkoutRootIdentity(root, name)
+	if actualPayloadID == "" {
+		return CheckoutIdentity{}, false
+	}
 	gitRel := filepath.Join(name, ".git")
 	gitInfo, err := root.Lstat(gitRel)
 	if err != nil || !gitInfo.IsDir() || gitInfo.Mode()&os.ModeSymlink != 0 {
@@ -833,7 +853,10 @@ func readVerifiedCheckoutIdentity(root *os.Root, name, canonicalPath string) (Ch
 	if err := json.Unmarshal(raw, &identity); err != nil {
 		return CheckoutIdentity{}, false
 	}
-	if identity.Schema != checkoutIdentitySchema || identity.Workdir == "" {
+	if identity.Schema != checkoutIdentitySchema || identity.Workdir == "" || identity.PayloadIdentity == "" {
+		return CheckoutIdentity{}, false
+	}
+	if identity.PayloadIdentity != actualPayloadID {
 		return CheckoutIdentity{}, false
 	}
 	if canonicalCheckoutRetentionPath(identity.Workdir) != canonicalPath {
@@ -1202,11 +1225,37 @@ func stagingPayloadSafeToRemove(
 		return false
 	}
 	gitDir := filepath.Join(checkoutSubdir, ".git")
-	if hasWorktreeEntriesInRoot(checkoutRoot, filepath.Join(".git", "worktrees")) || hasCheckoutLandingRecords(gitDir) {
+	if hasWorktreeEntriesInRoot(checkoutRoot, filepath.Join(".git", "worktrees")) ||
+		hasCheckoutLandingRecords(gitDir) ||
+		hasInProgressGitState(gitDir) {
 		return false
+	}
+	if !checkModulesDirSafeToRetire(ctx, canonicalRoot, filepath.Join(gitDir, "modules"), make(map[string]struct{})) {
+		return false
+	}
+	if isCheckoutGitDir(gitDir) && !gitDirHasNoCommits(ctx, canonicalRoot, gitDir) {
+		if !checkoutRepositoryMatches(ctx, canonicalRoot, checkoutSubdir, expectedRepo) ||
+			!gitDirRefsSafeToRetire(ctx, canonicalRoot, gitDir) {
+			return false
+		}
 	}
 	pids, err := scanOwnedWorkspaceProcessIDs(ctx, checkoutSubdir, scanWorkspacePaths)
 	return err == nil && len(pids) == 0
+}
+
+func gitDirHasNoCommits(ctx context.Context, ceiling, gitDir string) bool {
+	if _, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "--quiet", "refs/stash"); err == nil {
+		return false
+	}
+	if _, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
+		return false
+	}
+	refs, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "for-each-ref", "--count=1", "--format=%(refname)")
+	if err != nil || strings.TrimSpace(refs) != "" {
+		return false
+	}
+	count, err := runCheckoutRetentionGit(ctx, ceiling, gitDir, "--git-dir="+gitDir, "rev-list", "--count", "--all", "--reflog")
+	return err == nil && strings.TrimSpace(count) == "0"
 }
 
 func hasWorktreeEntriesInRoot(dirRoot *os.Root, relPath string) bool {
