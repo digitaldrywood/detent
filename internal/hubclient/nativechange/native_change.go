@@ -113,6 +113,7 @@ func (e *nativeExecution) settle(ctx context.Context, outcome string, finish int
 		return nil
 	}
 	if detail.Change.ID != "" {
+		prevGen, prevRecovered := e.publicationGeneration, e.recoveredSource
 		if version, reviewed, recovered, rerr := e.recoverCommittedReceipt(ctx, e.claim.source.NativeClient(), e.claim.lease.WorkItemID, detail, diff); rerr != nil {
 			change.Error = rerr.Error()
 			return rerr
@@ -124,6 +125,9 @@ func (e *nativeExecution) settle(ctx context.Context, outcome string, finish int
 			change.HeadSHA = version.HeadSHA
 			change.Reviewed = reviewed
 			if err := e.preparePRPublication(ctx, change); err != nil {
+				if nativeTransportUnavailable(err) {
+					e.publicationGeneration, e.recoveredSource = prevGen, prevRecovered
+				}
 				change.VersionError, change.VersionCode, change.Reviewed = err.Error(), publicationErrorCode(err), false
 				return err
 			}
@@ -265,6 +269,7 @@ func (e *nativeExecution) SetIntegrationSource(source func(context.Context, trac
 func (e *nativeExecution) publishVersion(ctx context.Context, diff tracker.AttemptDiffRequest, change *runner.NativeChange) (diagnosticErr error) {
 	done := e.diagnosticOperation("native.publishVersion")
 	defer func() { done(diagnosticErr) }()
+	prevGen, prevRecovered := e.publicationGeneration, e.recoveredSource
 	id, reviewed, err := e.publishChangeVersion(ctx, change.ChangeID, diff)
 	if err != nil {
 		change.VersionID, change.VersionError, change.VersionCode, change.Reviewed = "", err.Error(), hubErrorCode(err), false
@@ -272,6 +277,9 @@ func (e *nativeExecution) publishVersion(ctx context.Context, diff tracker.Attem
 	}
 	change.VersionID, change.VersionError, change.VersionCode, change.Reviewed = id, "", "", reviewed
 	if err := e.preparePRPublication(ctx, change); err != nil {
+		if nativeTransportUnavailable(err) {
+			e.publicationGeneration, e.recoveredSource = prevGen, prevRecovered
+		}
 		change.VersionError, change.VersionCode, change.Reviewed = err.Error(), publicationErrorCode(err), false
 		return err
 	}
@@ -458,9 +466,12 @@ func (e *nativeExecution) recoverCommittedReceipt(ctx context.Context, client *a
 	default:
 		return tracker.ChangeVersion{}, false, false, nil
 	}
+	if currentForBuild == nil && (diff.HeadSHA == diff.BaseSHA || len(diff.Files) == 0 && !e.verifiedEmptyRework(diff)) {
+		return tracker.ChangeVersion{}, false, false, nil
+	}
 	req, err := e.buildPublishChangeVersionRequest(ctx, client, item, changeID, expectedVersionID, currentForBuild, diff, outcome, evidence, artifacts)
 	if err != nil {
-		return tracker.ChangeVersion{}, false, false, nil
+		return tracker.ChangeVersion{}, false, false, err
 	}
 	version, err := client.PublishChangeVersion(ctx, item, changeID, req)
 	if err != nil {

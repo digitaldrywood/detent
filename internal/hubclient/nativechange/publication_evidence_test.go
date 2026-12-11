@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/forgeavailability"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/internal/testsupport"
 	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
@@ -1373,10 +1374,31 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 			t.Fatal(err)
 		}
 		eRec429 := restarted429.RunExecution(issue429.ID).(*nativeExecution)
+		eRec429.mu.Lock()
+		eRec429.sourceRequired = true
+		eRec429.retainedSource = nil
+		eRec429.mu.Unlock()
+		failSource := true
 		eRec429.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+			if failSource {
+				return tracker.ChangeSourceCapture{}, ErrUnavailable
+			}
 			return nativeChangeSourceFixture(ctx, t, base, head), nil
 		})
 		eRec429.SetDiffSource(diff429)
+
+		_ = eRec429.PrepareFinish(ctx429, "succeeded", msg429, nil)
+		if eRec429.settled || eRec429.NativeChange() == nil || eRec429.NativeChange().Error == "" {
+			t.Fatalf("expected builder error to propagate as unsettled outage, got settled=%v change=%+v", eRec429.settled, eRec429.NativeChange())
+		}
+		duringBuilderErr, err := h429.admin.Change(ctx429, item429, cur429.Change.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(duringBuilderErr.Versions) != 1 {
+			t.Fatalf("version count during builder error = %d, want 1", len(duringBuilderErr.Versions))
+		}
+		failSource = false
 
 		throttleCount = 2
 		_ = eRec429.PrepareFinish(ctx429, "succeeded", msg429, nil)
@@ -1483,8 +1505,13 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		})
 		eRecCurrent.SetDiffSource(diffPR)
 		prCalls := 0
+		var prVersionIDs []string
 		eRecCurrent.SetPublicationSource(func(pubCtx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
 			prCalls++
+			prVersionIDs = append(prVersionIDs, version.ID)
+			if prCalls == 1 {
+				return workspace.GitHubPublication{}, forgeavailability.ErrUnavailable
+			}
 			pub := workspace.GitHubPublication{
 				Repository: version.Repository,
 				BaseRef:    "main",
@@ -1498,10 +1525,32 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 			return pub, nil
 		})
 		if err := eRecCurrent.PrepareFinish(ctxPR, "succeeded", msgPR, nil); err != nil {
-			t.Fatalf("PrepareFinish on current recovered version with PR gate failed: %v", err)
+			t.Fatalf("first PrepareFinish with transient PR outage failed: %v", err)
 		}
-		if prCalls != 1 {
-			t.Fatalf("PR publisher calls = %d, want 1", prCalls)
+		if eRecCurrent.settled {
+			t.Fatal("PrepareFinish settled despite transient PR outage")
+		}
+		latePRAtt := attachment.Metadata{ID: "att_0223456789abcdef0123456789abcdef", ProjectID: string(hPR.project), WorkItemID: issuePR.ID, Name: "latepr.png", ContentType: "image/png", Size: 100, SHA256: strings.Repeat("7", 64), Width: 2, Height: 2, CreatedAt: time.Now().UTC()}
+		testsupport.NativeChangeWrite(t, hPR.config, func(w tenantstore.Writer) error {
+			identity, err := w.RunnerForLease(ctxPR, string(ePR.claim.lease.ID))
+			if err != nil {
+				return err
+			}
+			latePRAtt.Uploader = identity.TokenID
+			return w.CreateAttachment(ctxPR, attachmentstore.Record{OrganizationID: hPR.organization, Metadata: latePRAtt, Kind: "attachment", EvidenceAttemptID: ePR.data.AttemptID, EvidenceCaption: "Late PR retry screenshot"})
+		})
+		if err := eRecCurrent.PrepareFinish(ctxPR, "succeeded", msgPR, nil); err != nil {
+			t.Fatalf("retry PrepareFinish on current recovered version with PR gate failed: %v", err)
+		}
+		if prCalls != 2 || prVersionIDs[0] != committedV1.ID || prVersionIDs[1] != committedV1.ID {
+			t.Fatalf("PR publisher calls = %d versions=%v, want 2 calls on %q", prCalls, prVersionIDs, committedV1.ID)
+		}
+		afterPRRetry, err := hPR.admin.Change(ctxPR, itemPR, curPR.Change.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(afterPRRetry.Versions) != 1 {
+			t.Fatalf("version count after PR retry with late attachment = %d, want 1", len(afterPRRetry.Versions))
 		}
 		if !eRecCurrent.settled || eRecCurrent.settledPublication() == nil || eRecCurrent.settledPublication().External.ID != "42" {
 			t.Fatalf("expected settled PR publication receipt, got settled=%v pub=%+v change=%+v", eRecCurrent.settled, eRecCurrent.settledPublication(), eRecCurrent.NativeChange())
