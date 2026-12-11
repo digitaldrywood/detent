@@ -347,7 +347,8 @@ func (log *serviceLog) rotateActiveInRoot(
 				return true, 0, 0, false, err
 			}
 			if mismatched {
-				return false, 0, 0, false, log.close()
+				owned, err := log.compactActiveInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, rotation.MaxSizeBytes, copySnapshot)
+				return owned, 0, 0, false, err
 			}
 			if needsOwnedRecord {
 				recorded, err := recordOwnedBackupInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, index, name, info)
@@ -717,6 +718,81 @@ func (log *serviceLog) finishPendingTruncateInRoot(
 	if slot1Info != nil && sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, slot1Name, slot1Info) {
 		if _, err := recordOwnedBackupInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo, 1, slot1Name, slot1Info); err != nil {
 			return true, err
+		}
+	}
+	return true, nil
+}
+
+func (log *serviceLog) compactActiveInRoot(
+	dir string,
+	dirInfo os.FileInfo,
+	dirRoot *os.Root,
+	base string,
+	installID string,
+	streamID string,
+	streamInfo os.FileInfo,
+	maxSizeBytes int64,
+	copySnapshot func(io.Writer, io.Reader) (int64, error),
+) (owned bool, retErr error) {
+	log.resetRotateState()
+	if maxSizeBytes <= 0 {
+		return true, nil
+	}
+	backupName, backupInfo, copiedEnd, _, owned, err := log.stageRotateSnapshotInRoot(dir, dirInfo, dirRoot, base, streamInfo, maxSizeBytes, copySnapshot)
+	if err != nil || !owned {
+		return owned, err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, removeOwnedSnapshotInRoot(dir, dirInfo, dirRoot, backupName, backupInfo))
+	}()
+	carryover, owned, err := log.readAppendedTailInRoot(dir, dirInfo, dirRoot, base, streamInfo, copiedEnd, maxSizeBytes)
+	if err != nil || !owned {
+		return owned, err
+	}
+	keepSnapshot := max(0, maxSizeBytes-int64(len(carryover)))
+	var snapshotFile *os.File
+	var snapshotSkip int64
+	var snapshotLen int64
+	if keepSnapshot > 0 && backupInfo.Size() > 0 {
+		if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, backupName, backupInfo) {
+			return false, log.close()
+		}
+		opened, err := dirRoot.Open(backupName)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, log.close()
+			}
+			return true, err
+		}
+		defer func() {
+			retErr = errors.Join(retErr, opened.Close())
+		}()
+		openedInfo, err := opened.Stat()
+		if err != nil {
+			return true, err
+		}
+		if !service.SingleLinkFile(opened, openedInfo) || !os.SameFile(openedInfo, backupInfo) || !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, backupName, backupInfo) {
+			return false, log.close()
+		}
+		snapshotFile = opened
+		snapshotLen = min(backupInfo.Size(), keepSnapshot)
+		snapshotSkip = backupInfo.Size() - snapshotLen
+	}
+	owned, err = log.truncateActiveInRoot(dir, dirInfo, dirRoot, base, installID, streamID, streamInfo)
+	if err != nil || !owned {
+		return owned, err
+	}
+	if _, err := log.stream.Seek(0, io.SeekStart); err != nil {
+		return true, err
+	}
+	if snapshotFile != nil && snapshotLen > 0 {
+		if _, err := io.Copy(log.stream, io.NewSectionReader(snapshotFile, snapshotSkip, snapshotLen)); err != nil {
+			return true, fmt.Errorf("restore service log tail: %w", err)
+		}
+	}
+	if len(carryover) > 0 {
+		if _, err := log.stream.Write(carryover); err != nil {
+			return true, fmt.Errorf("write service log carryover: %w", err)
 		}
 	}
 	return true, nil
