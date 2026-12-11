@@ -858,4 +858,211 @@ func TestInstallPreservesReplacementEntriesOnDirectorySwap(t *testing.T) {
 			t.Fatal("directory at retired path does not match replacement identity")
 		}
 	})
+
+	t.Run("replacement symlink after final identity check survives", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix AT_REMOVEDIR directory-only unlink")
+		}
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		movedDir := filepath.Join(t.TempDir(), "moved-original")
+		externalDir := t.TempDir()
+		externalFile := filepath.Join(externalDir, "keep")
+		if err := os.WriteFile(externalFile, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		live := writeTestExecutable(t, binDir, "worker-live")
+
+		retired := filepath.Join(binDir, "worker-retired")
+		retiredKey := sum([]byte(retired))[:16]
+		retiredDir := filepath.Join(dir, retiredKey)
+		if err := os.MkdirAll(retiredDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(retired, filepath.Join(retiredDir, name)); err != nil {
+			t.Fatal(err)
+		}
+
+		var swapped bool
+		retirer := wrapperRetirer{
+			afterIdentityCheck: func(key string) {
+				if key != retiredKey || swapped {
+					return
+				}
+				if err := os.Rename(retiredDir, movedDir); err != nil {
+					t.Fatalf("rename original dir: %v", err)
+				}
+				if err := os.Symlink(externalDir, retiredDir); err != nil {
+					t.Fatalf("create replacement symlink: %v", err)
+				}
+				swapped = true
+			},
+		}
+		defer retirer.Close()
+
+		if _, err := retirer.install(dir, live, time.Now, defaultRetireBudget, maxEntryDirEntries); err != nil {
+			t.Fatalf("install(live) error = %v", err)
+		}
+		if !swapped {
+			t.Fatal("expected afterIdentityCheck hook to run")
+		}
+		info, err := os.Lstat(retiredDir)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("replacement symlink %s was removed or modified (info=%v, err=%v)", retiredDir, info, err)
+		}
+		if _, err := os.Lstat(externalFile); err != nil {
+			t.Fatalf("external target file %s was removed: %v", externalFile, err)
+		}
+	})
+
+	t.Run("replacement regular file after final identity check survives", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix AT_REMOVEDIR directory-only unlink")
+		}
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		movedDir := filepath.Join(t.TempDir(), "moved-original")
+		live := writeTestExecutable(t, binDir, "worker-live")
+
+		retired := filepath.Join(binDir, "worker-retired")
+		retiredKey := sum([]byte(retired))[:16]
+		retiredDir := filepath.Join(dir, retiredKey)
+		if err := os.MkdirAll(retiredDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(retired, filepath.Join(retiredDir, name)); err != nil {
+			t.Fatal(err)
+		}
+
+		var swapped bool
+		retirer := wrapperRetirer{
+			afterIdentityCheck: func(key string) {
+				if key != retiredKey || swapped {
+					return
+				}
+				if err := os.Rename(retiredDir, movedDir); err != nil {
+					t.Fatalf("rename original dir: %v", err)
+				}
+				if err := os.WriteFile(retiredDir, []byte("keep"), 0o600); err != nil {
+					t.Fatalf("create replacement file: %v", err)
+				}
+				swapped = true
+			},
+		}
+		defer retirer.Close()
+
+		if _, err := retirer.install(dir, live, time.Now, defaultRetireBudget, maxEntryDirEntries); err != nil {
+			t.Fatalf("install(live) error = %v", err)
+		}
+		if !swapped {
+			t.Fatal("expected afterIdentityCheck hook to run")
+		}
+		info, err := os.Lstat(retiredDir)
+		if err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("replacement regular file %s was removed or modified (info=%v, err=%v)", retiredDir, info, err)
+		}
+	})
+
+	t.Run("replacement non-empty directory after final identity check survives", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		movedDir := filepath.Join(t.TempDir(), "moved-original")
+		live := writeTestExecutable(t, binDir, "worker-live")
+
+		retired := filepath.Join(binDir, "worker-retired")
+		retiredKey := sum([]byte(retired))[:16]
+		retiredDir := filepath.Join(dir, retiredKey)
+		if err := os.MkdirAll(retiredDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(retired, filepath.Join(retiredDir, name)); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			swapped         bool
+			replacementInfo os.FileInfo
+		)
+		replacementChild := filepath.Join(retiredDir, "keep")
+		retirer := wrapperRetirer{
+			afterIdentityCheck: func(key string) {
+				if key != retiredKey || swapped {
+					return
+				}
+				if err := os.Rename(retiredDir, movedDir); err != nil {
+					t.Fatalf("rename original dir: %v", err)
+				}
+				if err := os.Mkdir(retiredDir, 0o700); err != nil {
+					t.Fatalf("create replacement dir: %v", err)
+				}
+				if err := os.WriteFile(replacementChild, []byte("keep"), 0o600); err != nil {
+					t.Fatalf("create replacement child: %v", err)
+				}
+				info, err := os.Lstat(retiredDir)
+				if err != nil {
+					t.Fatalf("lstat replacement dir: %v", err)
+				}
+				replacementInfo = info
+				swapped = true
+			},
+		}
+		defer retirer.Close()
+
+		if _, err := retirer.install(dir, live, time.Now, defaultRetireBudget, maxEntryDirEntries); err != nil {
+			t.Fatalf("install(live) error = %v", err)
+		}
+		if !swapped {
+			t.Fatal("expected afterIdentityCheck hook to run")
+		}
+		afterInfo, err := os.Lstat(retiredDir)
+		if err != nil {
+			t.Fatalf("replacement non-empty dir was deleted: %v", err)
+		}
+		if !os.SameFile(replacementInfo, afterInfo) {
+			t.Fatal("directory at retired path does not match replacement identity")
+		}
+		if _, err := os.Lstat(replacementChild); err != nil {
+			t.Fatalf("replacement child %s was removed: %v", replacementChild, err)
+		}
+	})
+
+	t.Run("retire defers while shared root lock is held by concurrent install", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix flock directory locking")
+		}
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		live := writeTestExecutable(t, binDir, "worker-live")
+
+		retired := filepath.Join(binDir, "worker-retired")
+		retiredKey := sum([]byte(retired))[:16]
+		retiredDir := filepath.Join(dir, retiredKey)
+		if err := os.MkdirAll(retiredDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(retired, filepath.Join(retiredDir, name)); err != nil {
+			t.Fatal(err)
+		}
+
+		var retirer wrapperRetirer
+		defer retirer.Close()
+
+		unlock := lockWrapperRootShared(dir)
+		if _, err := retirer.install(dir, live, time.Now, defaultRetireBudget, maxEntryDirEntries); err != nil {
+			unlock()
+			t.Fatalf("install(live) while shared lock held error = %v", err)
+		}
+		if _, err := os.Lstat(retiredDir); err != nil {
+			unlock()
+			t.Fatalf("retired dir %s was removed while shared root lock was held: %v", retiredDir, err)
+		}
+		unlock()
+
+		if _, err := retirer.install(dir, live, time.Now, defaultRetireBudget, maxEntryDirEntries); err != nil {
+			t.Fatalf("install(live) after shared lock released error = %v", err)
+		}
+		if _, err := os.Lstat(retiredDir); !os.IsNotExist(err) {
+			t.Fatalf("retired dir %s still present after shared root lock released (err=%v)", retiredDir, err)
+		}
+	})
 }
