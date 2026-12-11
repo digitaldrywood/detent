@@ -528,6 +528,20 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	var result RunResult
 	var runErr error
 	if continuation := req.NativeReviewContinuation; continuation != nil {
+		checkRun := &runnerRun{
+			r:        r,
+			workflow: workflow,
+			mode:     mode,
+			req:      req,
+		}
+		if mustImpl, checkErr := checkRun.mustScheduleImplementationForContinuation(guarded, continuation.Source); checkErr != nil {
+			runErr = checkErr
+		} else if mustImpl {
+			req.NativeReviewContinuation = nil
+		}
+	}
+	if runErr == nil && req.NativeReviewContinuation != nil {
+		continuation := req.NativeReviewContinuation
 		result = RunResult{FinalState: FinalStateCompleted, FinalMessage: continuation.FinalMessage}
 		if execution, ok := req.Execution.(NativeReviewContinuationExecution); ok {
 			runErr = execution.PrepareReview(guarded, continuation.Source)
@@ -552,7 +566,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 				result.WorkspaceBranch = result.retainedReview.info.Branch
 			}
 		}
-	} else {
+	} else if runErr == nil {
 		retryDelay := roundRetryDelay(workflow.Config.Agent.MaxRetryBackoffMS)
 		var retries progresscheck.RoundDeadlines
 		for {

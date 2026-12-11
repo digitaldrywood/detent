@@ -1446,3 +1446,129 @@ func TestRunExecutionPendingHumanPlanAndRetiredPlanPreflight(t *testing.T) {
 		}
 	})
 }
+
+type reviewContinuationTestExecution struct {
+	*testExecution
+	previous      *progresscheck.RoundVerdict
+	started       bool
+	prepareReview bool
+}
+
+func (e *reviewContinuationTestExecution) Start(context.Context, tracker.NativeExecutionIdentity) error {
+	e.started = true
+	return nil
+}
+
+func (e *reviewContinuationTestExecution) PrepareReview(context.Context, tracker.NativeChangeReference) error {
+	e.prepareReview = true
+	return nil
+}
+
+func (e *reviewContinuationTestExecution) LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error) {
+	return e.previous, nil
+}
+
+func (e *reviewContinuationTestExecution) RecordRoundVerdict(context.Context, progresscheck.RoundInput) error {
+	return nil
+}
+
+func TestRunExecutionNativeReviewContinuationInvalidatedByHumanAmendment(t *testing.T) {
+	t.Parallel()
+	const head = "1111111111111111111111111111111111111111"
+	publishedAt := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	cfg := config.Default()
+	contract, err := cfg.PolicyIssueContract()
+	if err != nil {
+		t.Fatal(err)
+	}
+	descA := "## Acceptance Criteria\n- Criterion A\n"
+	descB := "## Acceptance Criteria\n- Criterion A\n- Criterion B\n"
+	revA, err := progresscheck.CriteriaRevision(contract.AcceptanceCriteria(descA))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name              string
+		desc              string
+		discussion        []tracker.NativeComment
+		wantStarted       bool
+		wantPrepareReview bool
+	}{
+		{
+			name: "human comment on same SHA between handoff and review schedules implementation",
+			desc: descA,
+			discussion: []tracker.NativeComment{
+				{
+					Actor:     tracker.Actor{Kind: "human", PrincipalID: "user-1"},
+					Body:      "Please also validate empty input.",
+					CreatedAt: publishedAt.Add(time.Minute),
+				},
+			},
+			wantStarted:       true,
+			wantPrepareReview: false,
+		},
+		{
+			name:              "amended criteria on same SHA between handoff and review schedules implementation",
+			desc:              descB,
+			wantStarted:       true,
+			wantPrepareReview: false,
+		},
+		{
+			name:              "unchanged contract and no newer human feedback continues to review",
+			desc:              descA,
+			wantStarted:       false,
+			wantPrepareReview: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ws := &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Branch: "detent/example"}}
+			agent := &roundVerdictTestAgent{response: "implemented"}
+			r, err := NewRunner(Dependencies{
+				Workflow:     config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+				Workspace:    ws,
+				AgentBackend: agent,
+				Logger:       slog.New(slog.DiscardHandler),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec := &reviewContinuationTestExecution{
+				testExecution: &testExecution{
+					recovery: tracker.NativeRecovery{
+						Change: &tracker.NativeChangeReference{ChangeID: "chg-1", VersionID: "ver-1", HeadSHA: head},
+						ChangeDetail: &tracker.ChangeDetail{
+							Change: tracker.ChangeRequest{ID: "chg-1", CurrentVersion: "ver-1"},
+							Versions: []tracker.ChangeVersion{
+								{ID: "ver-1", ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: head, AttemptID: "att-1"}, CreatedAt: publishedAt},
+							},
+						},
+						Discussion: tt.discussion,
+					},
+				},
+				previous: &progresscheck.RoundVerdict{
+					RoundInput: progresscheck.RoundInput{CriteriaRevision: revA, HeadSHA: head},
+					AttemptID:  "att-1",
+				},
+			}
+			_, err = r.runExecution(t.Context(), RunRequest{
+				Mode:      RunModeImplement,
+				Execution: exec,
+				Issue:     connector.Issue{ID: "wi_1", Identifier: "prj_example#1", State: "In Progress", Description: tt.desc},
+				NativeReviewContinuation: &NativeReviewContinuation{
+					Source:       tracker.NativeChangeReference{ChangeID: "chg-1", VersionID: "ver-1", HeadSHA: head},
+					FinalMessage: "ready for review",
+				},
+			})
+			if err != nil {
+				t.Fatalf("runExecution() error = %v", err)
+			}
+			if exec.started != tt.wantStarted || exec.prepareReview != tt.wantPrepareReview {
+				t.Fatalf("started=%v prepareReview=%v, want started=%v prepareReview=%v", exec.started, exec.prepareReview, tt.wantStarted, tt.wantPrepareReview)
+			}
+		})
+	}
+}

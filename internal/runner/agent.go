@@ -1991,6 +1991,43 @@ func (s *runnerRun) mustScheduleImplementation(ctx context.Context) (bool, error
 	return phaserecovery.MustImplement(recovery, since, s.repairResume, landingNeedsWork, criteriaChanged), nil
 }
 
+func (s *runnerRun) mustScheduleImplementationForContinuation(ctx context.Context, source tracker.NativeChangeReference) (bool, error) {
+	if s.req.Execution == nil {
+		return false, nil
+	}
+	recovery := s.req.Execution.Recovery()
+	landingNeedsWork := s.req.NativeLandingRework != nil || phaserecovery.LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != ""
+	var since time.Time
+	var attemptID string
+	if recovery.ChangeDetail != nil {
+		for _, v := range recovery.ChangeDetail.Versions {
+			if source.VersionID != "" && v.ID == source.VersionID || source.VersionID == "" && v.HeadSHA == source.HeadSHA {
+				since = v.CreatedAt
+				attemptID = v.AttemptID
+				break
+			}
+		}
+	}
+	if since.IsZero() && source.HeadSHA != "" {
+		for i := len(recovery.Attempts) - 1; i >= 0 && since.IsZero(); i-- {
+			attempt := recovery.Attempts[i]
+			for j := len(attempt.Steps) - 1; j >= 0; j-- {
+				step := attempt.Steps[j]
+				if step.Step == "agent_turn" && step.Source.HeadSHA == source.HeadSHA && !step.CompletedAt.IsZero() {
+					since = step.CompletedAt
+					attemptID = attempt.AttemptID
+					break
+				}
+			}
+		}
+	}
+	criteriaChanged, err := s.reusedSourceCriteriaChanged(ctx, source.HeadSHA, attemptID)
+	if err != nil {
+		return false, err
+	}
+	return phaserecovery.MustImplement(recovery, since, false, landingNeedsWork, criteriaChanged), nil
+}
+
 func (s *runnerRun) reusedSourceBinding(recovery tracker.NativeRecovery) (since time.Time, head, attemptID string) {
 	versionCreatedAt := func(matchHead string) time.Time {
 		if recovery.ChangeDetail == nil {
