@@ -242,7 +242,7 @@ func TestNativeClaimRankCompetitorClaimableChecksSourceAvailability(t *testing.T
 			wantClaimable: true,
 		},
 		{
-			name: "unreadable checkpoint without change outranks lower project",
+			name: "unreadable classified sole-copy checkpoint without change fails closed",
 			reader: &fakeRankReader{
 				hasAtt:      true,
 				hasRunEvent: true,
@@ -264,7 +264,7 @@ func TestNativeClaimRankCompetitorClaimableChecksSourceAvailability(t *testing.T
 			},
 			machineID:     "machine_this",
 			runnerID:      "runner_this",
-			wantClaimable: true,
+			wantClaimable: false,
 		},
 		{
 			name: "unreadable checkpoint with unstored change does not outrank lower project",

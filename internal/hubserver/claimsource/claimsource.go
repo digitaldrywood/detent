@@ -246,6 +246,15 @@ func Refusal(ctx context.Context, r tenantstore.Reader, project tracker.ProjectI
 		return "", corestore.ErrRevisionConflict
 	}
 	if facts.VersionID != "" && facts.VersionStored {
+		if invReader, ok := r.(VersionSourceInvalidationReader); ok {
+			invalidated, invErr := invReader.IsVersionSourceInvalidated(ctx, facts.ChangeID, facts.VersionID)
+			if invErr != nil {
+				return "", invErr
+			}
+			if invalidated {
+				return "", corestore.ErrRevisionConflict
+			}
+		}
 		return "", nil
 	}
 	reader, ok := r.(leasestore.CheckpointAttemptReader)
@@ -277,7 +286,7 @@ func Allowed(facts hubrecords.ClaimSourceFacts, machine, runner string) (bool, s
 	if facts.VersionID != "" && facts.VersionStored {
 		return true, "Verified Change source is stored on the Hub; any eligible runner restores it"
 	}
-	if facts.CheckpointUnreadable && facts.VersionID != "" {
+	if facts.CheckpointUnreadable {
 		return false, fmt.Sprintf("Checkpoint %s on source runner %s is unreadable; restore and verify source before recovery", facts.AttemptID, facts.CheckpointMachine)
 	}
 	if checkpoint != nil && (checkpoint.Availability == "missing" || checkpoint.Availability == "inaccessible" || checkpoint.Availability == "unclassified" || checkpoint.Storage == "customer_store") {

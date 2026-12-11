@@ -339,49 +339,147 @@ func TestRankedCandidateShortlistPlanGuard(t *testing.T) {
 		}, 200, 200, 5000)
 	})
 
+	t.Run("tied_ranks_with_sparse_state_priority", func(t *testing.T) {
+		runPlanCheck(t, claimstore.RankedShortlistQuery{
+			RunnerID:             "run_plan",
+			TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
+			ExcludeTargetProject: true,
+			RankCutoffOnly:       true,
+			StatePriority:        []string{"Rework"},
+			AvailableAt:          now,
+			Limit:                32,
+		}, 200, 200, 5000)
+	})
+
+	t.Run("tied_ranks_with_sparse_label_and_unblocker_priority", func(t *testing.T) {
+		runPlanCheck(t, claimstore.RankedShortlistQuery{
+			RunnerID:             "run_plan",
+			TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
+			ExcludeTargetProject: true,
+			RankCutoffOnly:       true,
+			LabelPriority:        []string{"urgent"},
+			PrioritizeUnblockers: true,
+			AvailableAt:          now,
+			Limit:                32,
+		}, 200, 200, 5000)
+	})
+
+	t.Run("state_priority_one_row_pagination", func(t *testing.T) {
+		var seen []tracker.NativeWorkItemID
+		if err := repo.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			var cursor claimstore.RankedShortlistCursor
+			for range 3 {
+				page, err := r.RankedCandidateShortlist(ctx, claimstore.RankedShortlistQuery{
+					RunnerID:             "run_plan",
+					TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
+					ExcludeTargetProject: true,
+					RankCutoffOnly:       true,
+					StatePriority:        []string{"Todo"},
+					AvailableAt:          now,
+					After:                cursor,
+					Limit:                1,
+				})
+				if err != nil {
+					return err
+				}
+				if len(page.Items) != 1 {
+					return fmt.Errorf("expected 1 item, got %d after %+v", len(page.Items), cursor)
+				}
+				seen = append(seen, page.Items[0].WorkItemID)
+				cursor = page.Next
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if seen[0] == seen[1] || seen[1] == seen[2] || seen[0] == seen[2] {
+			t.Fatalf("duplicate items across 1-row state-priority pages: %v", seen)
+		}
+	})
+
 	t.Run("aged_item_wins_one_row_page_and_paginates", func(t *testing.T) {
-		if _, err := admin.ExecContext(ctx, `UPDATE issue_claim_facts SET dispatch_wait_since = $1 WHERE organization_id = $2 AND project_id = 'prj_plan_01' AND work_item_id = 'wi_prj_plan_01_50'`, now.Add(-96*time.Hour), org); err != nil {
+		if _, err := admin.ExecContext(ctx, `UPDATE issue_claim_facts SET dispatch_wait_since = $1 WHERE organization_id = $2 AND project_id = 'prj_plan_01' AND work_item_id = 'wi_prj_plan_01_49'`, now.Add(-96*time.Hour), org); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE issue_claim_facts`); err != nil {
+		if _, err := admin.ExecContext(ctx, `UPDATE issues SET native_created_at = $1 WHERE organization_id = $2 AND project_id = 'prj_plan_01' AND native_id = 'wi_prj_plan_01_49'`, now.Add(-2*time.Minute), org); err != nil {
 			t.Fatal(err)
 		}
-		var page1, page2 claimstore.RankedShortlistPage
+		if _, err := admin.ExecContext(ctx, `UPDATE issue_claim_facts SET dispatch_wait_since = $1 WHERE organization_id = $2 AND project_id = 'prj_plan_01' AND work_item_id = 'wi_prj_plan_01_50'`, now.Add(-120*time.Hour), org); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `UPDATE issues SET native_created_at = $1 WHERE organization_id = $2 AND project_id = 'prj_plan_01' AND native_id = 'wi_prj_plan_01_50'`, now.Add(-1*time.Minute), org); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE issue_claim_facts, issues`); err != nil {
+			t.Fatal(err)
+		}
+		var page1, page2, page3 claimstore.RankedShortlistPage
 		if err := repo.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
 			var err error
-			page1, err = r.RankedCandidateShortlist(ctx, claimstore.RankedShortlistQuery{
+			baseQuery := claimstore.RankedShortlistQuery{
 				RunnerID:             "run_plan",
 				TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
 				ExcludeTargetProject: true,
 				RankCutoffOnly:       true,
 				AvailableAt:          now,
 				Limit:                1,
-			})
-			if err != nil {
+			}
+			if page1, err = r.RankedCandidateShortlist(ctx, baseQuery); err != nil {
 				return err
 			}
-			page2, err = r.RankedCandidateShortlist(ctx, claimstore.RankedShortlistQuery{
-				RunnerID:             "run_plan",
-				TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
-				ExcludeTargetProject: true,
-				RankCutoffOnly:       true,
-				AvailableAt:          now,
-				After:                page1.Next,
-				Limit:                1,
-			})
+			baseQuery.After = page1.Next
+			if page2, err = r.RankedCandidateShortlist(ctx, baseQuery); err != nil {
+				return err
+			}
+			baseQuery.After = page2.Next
+			page3, err = r.RankedCandidateShortlist(ctx, baseQuery)
 			return err
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if len(page1.Items) != 1 || page1.Items[0].WorkItemID != "wi_prj_plan_01_50" {
-			t.Fatalf("page1 = %+v, want aged wi_prj_plan_01_50 first", page1.Items)
+		if len(page1.Items) != 1 || page1.Items[0].WorkItemID != "wi_prj_plan_01_49" {
+			t.Fatalf("page1 = %+v, want capped-tier earlier-created wi_prj_plan_01_49 first", page1.Items)
 		}
-		if len(page2.Items) != 1 || page2.Items[0].WorkItemID != "wi_prj_plan_01_1" {
-			t.Fatalf("page2 = %+v, want fresh wi_prj_plan_01_1 second", page2.Items)
+		if len(page2.Items) != 1 || page2.Items[0].WorkItemID != "wi_prj_plan_01_50" {
+			t.Fatalf("page2 = %+v, want capped-tier later-created wi_prj_plan_01_50 second", page2.Items)
+		}
+		if len(page3.Items) != 1 || page3.Items[0].WorkItemID != "wi_prj_plan_01_1" {
+			t.Fatalf("page3 = %+v, want fresh wi_prj_plan_01_1 third", page3.Items)
 		}
 	})
 
 	t.Run("organization_board_watermark_bounded", func(t *testing.T) {
+		var before, after int64
+		if err := repo.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			before, err = r.OrganizationBoardWatermark(ctx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `UPDATE projects SET content_settings_revision = 50 WHERE organization_id = $1 AND id = 'prj_plan_02'`, org); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			before, err = r.OrganizationBoardWatermark(ctx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `UPDATE projects SET scheduling_rank = 0 WHERE organization_id = $1 AND id = 'prj_plan_03'`, org); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			after, err = r.OrganizationBoardWatermark(ctx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if after <= before {
+			t.Fatalf("OrganizationBoardWatermark did not advance on lower-revision project edit: before=%d after=%d", before, after)
+		}
 		tx, err := pool.Begin(ctx)
 		if err != nil {
 			t.Fatal(err)

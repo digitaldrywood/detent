@@ -50,7 +50,7 @@ func TestAllowedFollowsDevelopSourceRule(t *testing.T) {
 		{"unverified version admits checkpoint runner", withCheckpoint(unsourced, local), "machine_checkpoint", "runner_checkpoint", true, "Change change version version has no verified Hub source; recapture the exact head on source runner machine_checkpoint"},
 		{"unverified version refuses other runner on source machine", withCheckpoint(unsourced, local), "machine_checkpoint", "runner_other", false, "Change change version version has no verified Hub source; recapture the exact head on source runner machine_checkpoint"},
 		{"unverified version without checkpoint uses version attempt", unsourced, "machine_source", "runner_source", true, "Change change version version has no verified Hub source; recapture the exact head on source runner machine_source"},
-		{"unreadable checkpoint without version allows fresh claim", hubrecords.ClaimSourceFacts{AttemptID: "attempt", CheckpointMachine: "machine_checkpoint", CheckpointUnreadable: true}, "machine_other", "runner_other", true, "No source is pinned to a runner"},
+		{"unreadable checkpoint without version refuses every runner", hubrecords.ClaimSourceFacts{AttemptID: "attempt", CheckpointMachine: "machine_checkpoint", CheckpointUnreadable: true}, "machine_other", "runner_other", false, "Checkpoint attempt on source runner machine_checkpoint is unreadable; restore and verify source before recovery"},
 		{"unreadable checkpoint with unverified version refuses every runner", func() hubrecords.ClaimSourceFacts {
 			f := unsourced
 			f.AttemptID, f.CheckpointMachine, f.CheckpointUnreadable = "attempt", "machine_checkpoint", true
@@ -311,6 +311,10 @@ func TestReadCorruptDurableBundleFallsBackToLocalCheckpoint(t *testing.T) {
 	}
 	if allowed, _ := Allowed(facts, "machine_other", "runner_other"); allowed {
 		t.Fatal("Allowed() admitted unrelated runner when referenced bundle was invalidated")
+	}
+	staleFacts := hubrecords.ClaimSourceFacts{Loaded: true, ChangeID: "chg_1", VersionID: versionID, VersionStored: true}
+	if _, err := Refusal(t.Context(), reader, project, corestore.WorkItem{ID: 7, NativeID: "wi_1"}, staleFacts, "machine_other", "runner_other"); !errors.Is(err, corestore.ErrRevisionConflict) {
+		t.Fatalf("Refusal() with stale VersionStored after concurrent invalidation error = %v, want ErrRevisionConflict", err)
 	}
 }
 

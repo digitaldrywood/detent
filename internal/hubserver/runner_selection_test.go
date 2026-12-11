@@ -1014,6 +1014,7 @@ func TestRunnerStatelessKeysetContinuationNoCursorWrites(t *testing.T) {
 		request.SessionID = fmt.Sprintf("stateless-keyset-%d", attempt)
 		response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, request)
 		if response.Code == http.StatusConflict {
+			now = now.Add(6 * time.Second)
 			continue
 		}
 		requireNativeStatus(t, response, http.StatusOK)

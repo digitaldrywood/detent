@@ -347,11 +347,22 @@ const (
     WHERE link.organization_id=i.organization_id AND link.project_id=i.project_id AND link.work_item_id=i.native_id AND change.current_version_id IS NOT NULL)
    ELSE false END AS landing_recovery
   ) eligibility`
+	shortlistFullAfterFilter = `AND (@afterItem::text='' OR rg.project_rank>@afterProjectRank::bigint OR rg.preferred_rank>@afterPreferredRank::bigint OR
+   (CASE WHEN ap.profile='github_compatible' AND lower(trim(ws.name))='merging' THEN 0 WHEN lower(trim(ws.name))='rework' THEN 1 WHEN lower(trim(ws.name))='in progress' THEN 2 ELSE 3 END,
+    CASE WHEN q.priority_override BETWEEN 0 AND 3 THEN q.priority_override+1 ELSE 5 END,
+    CASE WHEN ap.aging_enabled THEN -LEAST(3,GREATEST(0,FLOOR(EXTRACT(EPOCH FROM (@availableAt::timestamptz-COALESCE(f.dispatch_wait_since,@availableAt)))/86400)::bigint)) ELSE 0 END,
+    i.native_created_at,
+    CASE WHEN @rankStates THEN COALESCE(array_position(@statePriority::text[],lower(trim(ws.name))),2147483647) ELSE 0 END,
+    CASE WHEN @rankLabels THEN COALESCE((SELECT min(array_position(@labelPriority::text[],lower(btrim(l.label)))) FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id AND lower(btrim(l.label))=ANY(@labelPriority::text[])),2147483647) ELSE 0 END,
+    CASE WHEN @prioritizeUnblockers THEN -(SELECT count(*) FROM issue_dependencies d JOIN issues dependent ON dependent.organization_id=d.organization_id AND dependent.project_id=d.dependent_project_id AND dependent.id=d.dependent_issue_id JOIN project_workflow_states dependent_state ON dependent_state.organization_id=dependent.organization_id AND dependent_state.project_id=dependent.project_id AND dependent_state.name=dependent.workflow_state_name WHERE d.organization_id=i.organization_id AND d.blocker_project_id=i.project_id AND d.blocker_issue_id=i.id AND dependent.archived=false AND dependent_state.terminal=false) ELSE 0 END,
+    COALESCE(q.rank,''),i.project_id,i.native_id)
+   > (@afterLane::bigint,@afterPriority::bigint,@afterAging::bigint,@afterCreated::timestamptz,@afterState::bigint,@afterLabel::bigint,@afterUnblocker::bigint,@afterRank::text,@afterProject::text,@afterItem::text))`
 	shortlistQueueAfterFilter = `AND (@afterItem::text='' OR rg.project_rank>@afterProjectRank::bigint OR rg.preferred_rank>@afterPreferredRank::bigint OR
    (` + shortlistSeekLaneExpr + `,q.list_priority) > (@afterLane::bigint,GREATEST(0,@afterPriority::bigint-1)::integer) OR
    ((` + shortlistSeekLaneExpr + `,q.list_priority) = (@afterLane::bigint,GREATEST(0,@afterPriority::bigint-1)::integer) AND
     (@afterAging::bigint < 0 OR @rankStates OR @rankLabels OR @prioritizeUnblockers OR
-     (q.created_at,q.list_rank,q.project_id,q.work_item_id) > (@afterCreated::timestamptz,btrim(@afterRank::text),@afterProject::text,@afterItem::text))))`
+     (q.created_at,q.list_rank,q.project_id,q.work_item_id) > (@afterCreated::timestamptz,btrim(@afterRank::text),@afterProject::text,@afterItem::text))))` + "\n  " + shortlistFullAfterFilter
+	shortlistAuthoritativeBranchOrder = `lane,priority,aging,created,state_rank,label_rank,unblockers DESC,rank,project_id,native_id`
 )
 
 const rankedCandidateShortlistOrder = "project_rank,preferred_rank,lane,priority,aging,created,state_rank,label_rank,unblocker_rank,rank,project_id,native_id"
@@ -431,58 +442,59 @@ const RankedCandidateShortlistSQL = `WITH runner AS (
   ` + shortlistEligibilityLateral + `
   WHERE f.organization_id=@org AND f.dispatch_wait_since IS NOT NULL AND f.dispatch_wait_since<=@availableAt::timestamptz - interval '1 day'
   AND f.project_id=ANY(rg.project_ids) AND ap.aging_enabled
-  AND (@afterItem::text='' OR rg.project_rank>@afterProjectRank::bigint OR rg.preferred_rank>@afterPreferredRank::bigint OR
-   (CASE WHEN ap.profile='github_compatible' AND lower(trim(ws.name))='merging' THEN 0 WHEN lower(trim(ws.name))='rework' THEN 1 WHEN lower(trim(ws.name))='in progress' THEN 2 ELSE 3 END,
-    CASE WHEN q.priority_override BETWEEN 0 AND 3 THEN q.priority_override+1 ELSE 5 END,
-    -LEAST(3,GREATEST(0,FLOOR(EXTRACT(EPOCH FROM (@availableAt::timestamptz-f.dispatch_wait_since))/86400)::bigint)),
-    i.native_created_at,COALESCE(q.rank,''),i.project_id,i.native_id)
-   > (@afterLane::bigint,@afterPriority::bigint,@afterAging::bigint,@afterCreated::timestamptz,@afterRank::text,@afterProject::text,@afterItem::text))` + shortlistCommonFilters + `
-  ORDER BY f.dispatch_wait_since,f.project_id,f.work_item_id
+  ` + shortlistFullAfterFilter + shortlistCommonFilters + `
+  ORDER BY ` + shortlistAuthoritativeBranchOrder + `
+  LIMIT @limit
+  )
+  UNION
+  (
+  SELECT s.*
+  FROM unnest(@statePriority::text[]) WITH ORDINALITY AS ps(state_name, state_ord)
+  CROSS JOIN LATERAL (
+   ` + shortlistCandidateCols + `
+   FROM queue_entries q
+   JOIN LATERAL (SELECT ap.profile,ap.require_dependencies,ap.preferred,ap.aging_enabled,ap.repository FROM allowed_projects ap WHERE ap.project_id=q.project_id LIMIT 1) ap ON true
+   JOIN issues i ON i.organization_id=q.organization_id AND i.project_id=q.project_id AND i.native_id=q.work_item_id
+   JOIN project_workflow_states ws ON ws.organization_id=i.organization_id AND ws.project_id=i.project_id AND ws.name=i.workflow_state_name
+   JOIN issue_claim_facts f ON f.organization_id=i.organization_id AND f.project_id=i.project_id AND f.work_item_id=i.native_id
+   ` + shortlistEligibilityLateral + `
+   WHERE @rankStates AND q.organization_id=@org AND q.scope=q.project_id AND q.list_state=ps.state_name AND q.project_id=ANY(rg.project_ids)
+   ` + shortlistFullAfterFilter + shortlistCommonFilters + `
+   ORDER BY q.list_priority,q.created_at,q.list_rank,q.project_id,q.work_item_id
+   LIMIT @limit
+  ) s
+  WHERE @rankStates
+  ORDER BY ps.state_ord
   LIMIT @limit
   )
   UNION
   (
   ` + shortlistCandidateCols + `
-  FROM queue_entries q
+  FROM (SELECT DISTINCT l.organization_id,l.project_id,l.work_item_id FROM issue_labels l WHERE @rankLabels AND l.organization_id=@org AND lower(btrim(l.label))=ANY(@labelPriority::text[])) ml
+  JOIN queue_entries q ON q.organization_id=ml.organization_id AND q.project_id=ml.project_id AND q.scope=ml.project_id AND q.work_item_id=ml.work_item_id
   JOIN LATERAL (SELECT ap.profile,ap.require_dependencies,ap.preferred,ap.aging_enabled,ap.repository FROM allowed_projects ap WHERE ap.project_id=q.project_id LIMIT 1) ap ON true
   JOIN issues i ON i.organization_id=q.organization_id AND i.project_id=q.project_id AND i.native_id=q.work_item_id
   JOIN project_workflow_states ws ON ws.organization_id=i.organization_id AND ws.project_id=i.project_id AND ws.name=i.workflow_state_name
   JOIN issue_claim_facts f ON f.organization_id=i.organization_id AND f.project_id=i.project_id AND f.work_item_id=i.native_id
   ` + shortlistEligibilityLateral + `
-  WHERE @rankStates AND q.organization_id=@org AND q.scope=q.project_id AND q.project_id=ANY(rg.project_ids)
-  AND lower(trim(q.state))=ANY(@statePriority::text[])
-  ` + shortlistQueueAfterFilter + shortlistCommonFilters + `
-  ORDER BY ` + shortlistSeekOrder + `
+  WHERE @rankLabels AND q.project_id=ANY(rg.project_ids)
+  ` + shortlistFullAfterFilter + shortlistCommonFilters + `
+  ORDER BY ` + shortlistAuthoritativeBranchOrder + `
   LIMIT @limit
   )
   UNION
   (
   ` + shortlistCandidateCols + `
-  FROM queue_entries q
+  FROM (SELECT DISTINCT d.organization_id,d.blocker_project_id AS project_id,d.blocker_issue_id AS issue_id FROM issue_dependencies d WHERE @prioritizeUnblockers AND d.organization_id=@org) blk
+  JOIN issues i ON i.organization_id=blk.organization_id AND i.project_id=blk.project_id AND i.id=blk.issue_id
+  JOIN queue_entries q ON q.organization_id=i.organization_id AND q.project_id=i.project_id AND q.scope=i.project_id AND q.work_item_id=i.native_id
   JOIN LATERAL (SELECT ap.profile,ap.require_dependencies,ap.preferred,ap.aging_enabled,ap.repository FROM allowed_projects ap WHERE ap.project_id=q.project_id LIMIT 1) ap ON true
-  JOIN issues i ON i.organization_id=q.organization_id AND i.project_id=q.project_id AND i.native_id=q.work_item_id
   JOIN project_workflow_states ws ON ws.organization_id=i.organization_id AND ws.project_id=i.project_id AND ws.name=i.workflow_state_name
   JOIN issue_claim_facts f ON f.organization_id=i.organization_id AND f.project_id=i.project_id AND f.work_item_id=i.native_id
   ` + shortlistEligibilityLateral + `
-  WHERE @rankLabels AND q.organization_id=@org AND q.scope=q.project_id AND q.project_id=ANY(rg.project_ids)
-  AND EXISTS(SELECT 1 FROM issue_labels l WHERE l.organization_id=q.organization_id AND l.project_id=q.project_id AND l.work_item_id=q.work_item_id AND lower(btrim(l.label))=ANY(@labelPriority::text[]))
-  ` + shortlistQueueAfterFilter + shortlistCommonFilters + `
-  ORDER BY ` + shortlistSeekOrder + `
-  LIMIT @limit
-  )
-  UNION
-  (
-  ` + shortlistCandidateCols + `
-  FROM queue_entries q
-  JOIN LATERAL (SELECT ap.profile,ap.require_dependencies,ap.preferred,ap.aging_enabled,ap.repository FROM allowed_projects ap WHERE ap.project_id=q.project_id LIMIT 1) ap ON true
-  JOIN issues i ON i.organization_id=q.organization_id AND i.project_id=q.project_id AND i.native_id=q.work_item_id
-  JOIN project_workflow_states ws ON ws.organization_id=i.organization_id AND ws.project_id=i.project_id AND ws.name=i.workflow_state_name
-  JOIN issue_claim_facts f ON f.organization_id=i.organization_id AND f.project_id=i.project_id AND f.work_item_id=i.native_id
-  ` + shortlistEligibilityLateral + `
-  WHERE @prioritizeUnblockers AND q.organization_id=@org AND q.scope=q.project_id AND q.project_id=ANY(rg.project_ids)
-  AND EXISTS(SELECT 1 FROM issue_dependencies d WHERE d.organization_id=i.organization_id AND d.blocker_project_id=i.project_id AND d.blocker_issue_id=i.id)
-  ` + shortlistQueueAfterFilter + shortlistCommonFilters + `
-  ORDER BY ` + shortlistSeekOrder + `
+  WHERE @prioritizeUnblockers AND q.project_id=ANY(rg.project_ids)
+  ` + shortlistFullAfterFilter + shortlistCommonFilters + `
+  ORDER BY ` + shortlistAuthoritativeBranchOrder + `
   LIMIT @limit
   )
  ) c
@@ -590,10 +602,7 @@ func (s *session) RankedCandidateShortlist(ctx context.Context, query claimstore
 	return page, nil
 }
 
-const OrganizationBoardWatermarkSQL = `SELECT
- COALESCE((SELECT sequence FROM native_board_sequences WHERE organization_id=$1 ORDER BY sequence DESC, project_id DESC LIMIT 1),0)::bigint
- + COALESCE((SELECT content_settings_revision * 1000003 + extract(epoch FROM created_at)::bigint FROM projects WHERE organization_id=$1 ORDER BY content_settings_revision DESC, created_at DESC, id DESC LIMIT 1),0)::bigint
- + COALESCE((SELECT id + revision * 131 + event_sequence * 17 FROM issues WHERE organization_id=$1 ORDER BY native_updated_at DESC, id DESC LIMIT 1),0)::bigint`
+const OrganizationBoardWatermarkSQL = `SELECT COALESCE((SELECT watermark FROM organization_claim_watermarks WHERE organization_id=$1),0)::bigint`
 
 func (s *session) OrganizationBoardWatermark(ctx context.Context) (int64, error) {
 	var watermark int64
