@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -39,7 +40,9 @@ type dirCursor struct {
 
 func (c *dirCursor) close() {
 	if c.file != nil {
-		_ = c.file.Close()
+		if err := c.file.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			slog.Debug("close go test wrapper directory", "error", err)
+		}
 		c.file = nil
 	}
 	c.path = ""
@@ -286,7 +289,7 @@ func (r *wrapperRetirer) continueEntryScan(currentKey, name string, now time.Tim
 		return false, true
 	}
 	if !r.entryScan.keptAny && r.entryScan.removedAny {
-		_ = os.Remove(entryDir)
+		removeRetiredWrapperDir(entryDir)
 	}
 	r.resetEntryScan()
 	return true, len(names) > 0
@@ -305,7 +308,7 @@ func (r *wrapperRetirer) stepSiblingDir(entryDir, key, name string, now time.Tim
 	removedAny, keptAny := retireChildren(entryDir, key, name, names, false, now)
 	if eof {
 		if !keptAny && removedAny {
-			_ = os.Remove(entryDir)
+			removeRetiredWrapperDir(entryDir)
 		}
 		return false
 	}
@@ -316,6 +319,12 @@ func (r *wrapperRetirer) stepSiblingDir(entryDir, key, name string, now time.Tim
 		keptAny:    keptAny,
 	}
 	return true
+}
+
+func removeRetiredWrapperDir(entryDir string) {
+	if err := os.Remove(entryDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Debug("remove retired go test wrapper directory", "error", err)
+	}
 }
 
 func retireChildren(entryDir, key, name string, names []string, isCurrent bool, now time.Time) (bool, bool) {
