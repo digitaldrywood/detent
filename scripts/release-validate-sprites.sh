@@ -80,7 +80,10 @@ if ! mountpoint -q /mnt/cgroup2; then
   sudo mount -t cgroup2 none /mnt/cgroup2
 fi
 if ! mountpoint -q /mnt/ci-tmp; then
-  sudo mount -t tmpfs -o size=14G,mode=1777 tmpfs /mnt/ci-tmp
+  sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /mnt/ci-tmp
+else
+  sudo rm -rf /mnt/ci-tmp/* 2>/dev/null || true
+  sudo mount -o remount,size=6G /mnt/ci-tmp 2>/dev/null || true
 fi
 sudo rmdir /mnt/cgroup2/sprite-system/detent-release-ci/detent-validation-* 2>/dev/null || true
 sudo mkdir -p /mnt/cgroup2/sprite-system/detent-release-ci/detent-runner
@@ -104,12 +107,12 @@ exec sudo --preserve-env=ORIG_PATH,DETENT_BRANCH,DETENT_SHA,DETENT_MODE unshare 
 set -euo pipefail
 umask 0022
 export PATH="/usr/local/go/bin:/usr/lib/postgresql/17/bin:$ORIG_PATH"
-export PLAYWRIGHT_BROWSERS_PATH=/mnt/ci-tmp/cache/ms-playwright
-export GOMODCACHE=/mnt/ci-tmp/cache/gomod
-export GOCACHE=/mnt/ci-tmp/cache/go-build
-export GOLANGCI_LINT_CACHE=/mnt/ci-tmp/cache/golangci-lint
-export DETENT_TOOLS_CACHE=/mnt/ci-tmp/cache/tools
-export XDG_CACHE_HOME=/mnt/ci-tmp/cache/xdg
+export PLAYWRIGHT_BROWSERS_PATH=/tmp/detent-cache/ms-playwright
+export GOMODCACHE=/tmp/detent-cache/gomod
+export GOCACHE=/tmp/detent-cache/go-build
+export GOLANGCI_LINT_CACHE=/tmp/detent-cache/golangci-lint
+export DETENT_TOOLS_CACHE=/tmp/detent-cache/tools
+export XDG_CACHE_HOME=/tmp/detent-cache/xdg
 rm -rf /home/sprite/detent/tmp/fanout.* /mnt/ci-tmp/detent-fanout.* 2>/dev/null || true
 mkdir -p -m 700 "$GOMODCACHE" "$GOCACHE" "$GOLANGCI_LINT_CACHE" "$DETENT_TOOLS_CACHE" "$XDG_CACHE_HOME" "$PLAYWRIGHT_BROWSERS_PATH" /home/sprite/detent/tmp
 if command -v ci-cache >/dev/null 2>&1; then
@@ -136,6 +139,8 @@ mkdir -p -m 700 "$TMPDIR"
 cleanup() {
   git -C /home/sprite/detent worktree remove --force "$wt" >/dev/null 2>&1 || true
   rm -rf "$out"
+  chmod -R u+w /tmp/detent-cache 2>/dev/null || true
+  rm -rf /tmp/detent-cache 2>/dev/null || true
 }
 trap cleanup EXIT
 git worktree add --detach "$wt" "$DETENT_SHA"
