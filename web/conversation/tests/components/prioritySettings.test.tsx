@@ -902,13 +902,23 @@ describe("PrioritySettings", () => {
       screen.getByRole("button", { name: "Remove Alpha from Alpha Dedicated" }),
     );
     await screen.findByText(
-      "Runner settings changed elsewhere and could not be reloaded. Try again.",
+      "Runner settings changed elsewhere and could not be reloaded. Refresh before trying again.",
     );
     expect(
       screen.queryByText(
         "Runner changes were saved, but the latest runner state could not be refreshed.",
       ),
     ).toBeNull();
+    expect(
+      (
+        screen.getByRole("button", {
+          name: "Remove Alpha from Alpha Dedicated",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect(
+      screen.getByRole("button", { name: "Refresh Alpha Dedicated" }),
+    ).toBeTruthy();
 
     await user.click(
       screen.getByRole("combobox", { name: "Scope for Org Failover" }),
@@ -933,10 +943,208 @@ describe("PrioritySettings", () => {
     expect(routingWrites[2]!.body.expected_revision).toBe(9);
   });
 
-  it("informs user when Hub leaves rank override inherited instead of falsely claiming an explicit pin", async () => {
-    const toastSpy = vi.spyOn(toastManager, "add");
+  it("keeps uncertain scope write visible on card after dialog dismissal and locks runner writes until retried", async () => {
+    const user = userEvent.setup();
+    let failOnce = true;
+    const { routingWrites } = harness({
+      onRoutingPut: (_runnerId, _body, defaultApply) => {
+        if (failOnce) {
+          failOnce = false;
+          return new Response(
+            JSON.stringify({ code: "unavailable", message: "Lost scope ack" }),
+            { status: 503 },
+          );
+        }
+        return defaultApply();
+      },
+    });
+
+    await screen.findByTestId("runner-assignment-run_failover");
+
+    await user.click(
+      screen.getByRole("combobox", { name: "Scope for Org Failover" }),
+    );
+    await user.click(
+      await screen.findByRole("option", { name: "Selected projects" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Select projects for Org Failover",
+    });
+    await user.click(within(dialog).getByRole("button", { name: "Save scope" }));
+
+    await within(dialog).findByRole("button", { name: "Retry save" });
+    const firstKey = routingWrites[0]!.body.idempotency_key;
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    const cardRetry = await screen.findByRole("button", {
+      name: "Retry save for Org Failover",
+    });
+    expect(
+      (
+        screen.getByRole("combobox", {
+          name: "Scope for Org Failover",
+        }) as HTMLElement
+      ).getAttribute("data-disabled"),
+    ).not.toBeNull();
+
+    fireEvent.click(cardRetry);
+    await waitFor(() => {
+      expect(routingWrites).toHaveLength(2);
+    });
+    expect(routingWrites[1]!.body.idempotency_key).toBe(firstKey);
+  });
+
+  it("keeps runner A locked when A's older GET arrives after B's newer failed GET until an applied GET reconciles A", async () => {
+    const deferredFleetA = createDeferredResponse();
+    let responseFleetA!: Response;
+    let fleetCall = 0;
+
     harness({
-      onRoutingPut: () => new Response(JSON.stringify({ ok: true })),
+      onFleetGet: (callIndex, defaultResponse) => {
+        fleetCall = callIndex;
+        if (callIndex === 2) {
+          responseFleetA = defaultResponse();
+          return deferredFleetA.promise;
+        }
+        if (callIndex === 3) {
+          return new Response(
+            JSON.stringify({ code: "unavailable", message: "Fleet B failed" }),
+            { status: 500 },
+          );
+        }
+        return defaultResponse();
+      },
+    });
+
+    await screen.findByTestId("runner-assignment-run_dedicated");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Remove Alpha from Alpha Dedicated" }),
+    );
+    await waitFor(() => {
+      expect(fleetCall).toBe(2);
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Remove Beta from Shared Worker" }),
+    );
+    await waitFor(() => {
+      expect(fleetCall).toBe(3);
+    });
+
+    await act(async () => {
+      deferredFleetA.resolve(responseFleetA);
+    });
+
+    expect(
+      (
+        screen.getByRole("button", {
+          name: "Remove Alpha from Alpha Dedicated",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+
+    const refreshBtn = await screen.findByRole("button", { name: "Refresh" });
+    fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      const card = screen.getByTestId("runner-assignment-run_dedicated");
+      expect(within(card).getByText("Unassigned")).toBeTruthy();
+    });
+  });
+
+  it("offers read-only Refresh in scope dialog after 409 conflict + failed GET", async () => {
+    const user = userEvent.setup();
+    let failConflictOnce = true;
+    let failGetOnce = true;
+
+    harness({
+      onRoutingPut: (_runnerId, _body, defaultApply) => {
+        if (failConflictOnce) {
+          failConflictOnce = false;
+          return new Response(
+            JSON.stringify({ code: "revision_conflict", message: "conflict" }),
+            { status: 409 },
+          );
+        }
+        return defaultApply();
+      },
+      onFleetGet: (callIndex, defaultResponse) => {
+        if (callIndex === 2 && failGetOnce) {
+          failGetOnce = false;
+          return new Response(
+            JSON.stringify({ code: "unavailable", message: "GET failed" }),
+            { status: 500 },
+          );
+        }
+        return defaultResponse();
+      },
+    });
+
+    await screen.findByTestId("runner-assignment-run_failover");
+
+    await user.click(
+      screen.getByRole("combobox", { name: "Scope for Org Failover" }),
+    );
+    await user.click(
+      await screen.findByRole("option", { name: "Selected projects" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Select projects for Org Failover",
+    });
+    await user.click(within(dialog).getByRole("button", { name: "Save scope" }));
+
+    const dialogRefresh = await within(dialog).findByRole("button", {
+      name: "Refresh",
+    });
+    expect(
+      within(dialog).queryByRole("button", { name: "Save scope" }),
+    ).toBeNull();
+
+    await user.click(dialogRefresh);
+    await within(dialog).findByRole("button", { name: "Save scope" });
+  });
+
+  it("retains verifyRankOverride across uncertain replay and failed GET and only announces after applied snapshot confirms", async () => {
+    const toastSpy = vi.spyOn(toastManager, "add");
+    let failPutOnce = true;
+    let failGetOnce = true;
+    harness({
+      onRoutingPut: () => {
+        if (failPutOnce) {
+          failPutOnce = false;
+          return new Response(
+            JSON.stringify({ code: "unavailable", message: "Lost rank ack" }),
+            { status: 503 },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }));
+      },
+      onFleetGet: (callIndex, defaultResponse) => {
+        if (callIndex === 2 && failGetOnce) {
+          failGetOnce = false;
+          return new Response(
+            JSON.stringify({ code: "unavailable", message: "Fleet read failed" }),
+            { status: 500 },
+          );
+        }
+        if (callIndex === 3) {
+          const response = defaultResponse();
+          return response.json().then((payload: FleetResponse) => {
+            const bumped = {
+              ...payload,
+              runners: payload.runners.map((runner) =>
+                runner.id === "run_shared"
+                  ? { ...runner, revision: (runner.revision ?? 0) + 1 }
+                  : runner,
+              ),
+            };
+            return new Response(JSON.stringify(bumped));
+          });
+        }
+        return defaultResponse();
+      },
     });
 
     await screen.findByTestId("runner-assignment-run_shared");
@@ -949,6 +1157,21 @@ describe("PrioritySettings", () => {
     const input = await screen.findByLabelText("Runner priority rank");
     fireEvent.change(input, { target: { value: "0" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    const retryBtn = await screen.findByRole("button", {
+      name: "Retry save for Shared Worker",
+    });
+    expect(
+      screen.getByRole("status", { name: "Scheduling status" }).textContent,
+    ).toBe("");
+
+    fireEvent.click(retryBtn);
+    const refreshBtn = await screen.findByRole("button", { name: "Refresh" });
+    expect(
+      screen.getByRole("status", { name: "Scheduling status" }).textContent,
+    ).toBe("");
+
+    fireEvent.click(refreshBtn);
 
     await waitFor(() => {
       expect(toastSpy).toHaveBeenCalledWith(
