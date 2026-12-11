@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,7 +28,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/logging"
 	"github.com/digitaldrywood/detent/internal/project"
 	"github.com/digitaldrywood/detent/internal/scheduler"
-	"github.com/digitaldrywood/detent/internal/service"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/web"
 )
@@ -188,11 +188,7 @@ func defaultBoot(ctx context.Context, cfg BootConfig) error {
 			}
 		}()
 	}
-	stdout, stderr := os.Stdout, os.Stderr
-	if cfg.serviceStdout != nil {
-		stdout, stderr = cfg.serviceStdout, cfg.serviceStderr
-	}
-	stopLogRetention := startServiceLogRetention(ctx, os.Getenv(service.ManagerEnvironment), cfg.Global.Path, runtimeLogRotation(cfg.Runtime), stdout, stderr)
+	stopLogRetention := startBootServiceLogRetention(ctx, cfg)
 	defer stopLogRetention()
 	if cfg.Isolated == nil {
 		if err := validateHubStartup(ctx, cfg.Global, runtimeDeps{}); err != nil {
@@ -753,13 +749,25 @@ func (w *rotatingLogWriter) Close() error {
 }
 
 func (w *rotatingLogWriter) rotateLocked() error {
+	var backupIndices []int
+	if w.cfg.MaxBackups > 0 {
+		var err error
+		backupIndices, err = collectRegularLogBackups(w.path, w.cfg.MaxBackups)
+		if err != nil {
+			return err
+		}
+	}
 	if w.file != nil {
 		if err := w.file.Close(); err != nil {
 			return err
 		}
 		w.file = nil
 	}
-	if err := rotateLogFiles(w.path, w.cfg.MaxBackups); err != nil {
+	if err := rotateLogFilesWithIndices(w.path, w.cfg.MaxBackups, backupIndices); err != nil {
+		if file, size, reopenErr := openRotatingLogFile(w.path); reopenErr == nil {
+			w.file = file
+			w.size = size
+		}
 		return err
 	}
 	file, size, err := openRotatingLogFile(w.path)
@@ -779,25 +787,70 @@ func rotateLogFiles(path string, maxBackups int) error {
 		return nil
 	}
 
-	if err := rotateLogBackups(path, maxBackups); err != nil {
+	indices, err := collectRegularLogBackups(path, maxBackups)
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(path, rotatedLogPath(path, 1)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
+	return rotateLogFilesWithIndices(path, maxBackups, indices)
 }
 
-func rotateLogBackups(path string, maxBackups int) error {
-	if err := os.Remove(rotatedLogPath(path, maxBackups)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+func collectRegularLogBackups(path string, maxBackups int) ([]int, error) {
+	if maxBackups <= 0 {
+		return nil, nil
 	}
-	for index := maxBackups - 1; index >= 1; index-- {
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var indices []int
+	for _, entry := range entries {
+		index, ok := parseRotatedLogIndex(base, entry.Name())
+		if !ok || index > maxBackups {
+			continue
+		}
+		backupPath := filepath.Join(dir, entry.Name())
+		info, err := os.Lstat(backupPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("log backup %s is not a regular file", entry.Name())
+		}
+		indices = append(indices, index)
+	}
+	slices.SortFunc(indices, func(a, b int) int {
+		return cmp.Compare(b, a)
+	})
+	return indices, nil
+}
+
+func rotateLogFilesWithIndices(path string, maxBackups int, indices []int) error {
+	if maxBackups <= 0 {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	for _, index := range indices {
 		from := rotatedLogPath(path, index)
+		if index == maxBackups {
+			if err := os.Remove(from); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			continue
+		}
 		to := rotatedLogPath(path, index+1)
 		if err := os.Rename(from, to); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+	}
+	if err := os.Rename(path, rotatedLogPath(path, 1)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	return nil
 }

@@ -30,6 +30,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehub"
 	"github.com/digitaldrywood/detent/internal/testutil/fakehubscheduling"
+	"github.com/digitaldrywood/detent/internal/testutil/projectfixture"
 	detentupdate "github.com/digitaldrywood/detent/internal/update"
 )
 
@@ -249,6 +250,7 @@ func TestRemoteRunnerCredentialChangeNotifiesBackendScope(t *testing.T) {
 		remoteHeartbeatTicker: func(time.Duration) (<-chan time.Time, func()) {
 			return make(chan time.Time), func() {}
 		},
+		orchestratorFactory: projectfixture.StubHostPressure(nil),
 		Global: globalconfig.Config{
 			Path:   filepath.Join(root, "runner.yaml"),
 			Global: globalconfig.Settings{MaxConcurrentAgents: 1},

@@ -23,6 +23,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/testenv"
+	"github.com/digitaldrywood/detent/internal/testutil/projectfixture"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspacerunner"
 	"github.com/digitaldrywood/detent/internal/workspacesession"
@@ -152,6 +153,7 @@ func TestRemoteRunnerWorkspaceLane(t *testing.T) {
 						return ticks, func() {}
 					},
 					remoteWorkspaceSupport: supportSource,
+					orchestratorFactory:    projectfixture.StubHostPressure(nil),
 				}, schedulingFactory)
 			}()
 			t.Cleanup(func() {

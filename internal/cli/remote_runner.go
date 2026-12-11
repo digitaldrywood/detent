@@ -41,6 +41,8 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 	usage := &runner.ProviderUsage{}
 	defer usage.Wait()
 	defer cancel()
+	stopLogRetention := startBootServiceLogRetention(ctx, cfg)
+	defer stopLogRetention()
 	logger := slog.Default()
 	var gate *scheduler.PoolRegistry
 	var err error
@@ -189,8 +191,10 @@ func startRemoteRunner(ctx context.Context, cfg BootConfig, newScheduling func(c
 	projectEvents := hub.New[project.Event](hub.WithBuffer(16))
 	provider := project.Dependencies{
 		Scheduling: scheduling, Logger: logger, GlobalDispatchGate: gate, Events: projectEvents,
-		GitHubToken:      runtimeGlobalGitHubToken(cfg.Runtime.GitHubToken),
-		ConnectorFactory: cfg.ConnectorFactory, Runner: cfg.Runner,
+		GitHubToken:         runtimeGlobalGitHubToken(cfg.Runtime.GitHubToken),
+		ConnectorFactory:    cfg.ConnectorFactory,
+		Runner:              cfg.Runner,
+		OrchestratorFactory: cfg.orchestratorFactory,
 	}
 	var inactiveCaches inactiveBuildCaches
 	if runtime.GOOS != "windows" {

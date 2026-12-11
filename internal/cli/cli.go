@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -132,35 +133,38 @@ const (
 )
 
 type BootConfig struct {
-	lifecycle        *remoterunner.Lifecycle
-	serviceStdout    *os.File
-	serviceStderr    *os.File
-	Mode             BootMode
-	Global           globalconfig.Config
-	ConfigPathRule   globalconfig.PathRule
-	Runtime          RuntimeSettings
-	LogLevel         *slog.LevelVar
-	WorkflowPath     string
-	Host             string
-	Port             *int
-	RuntimeDBPath    string
-	RuntimeLogPath   string
-	Isolated         *IsolatedRuntimeInfo
-	Version          string
-	Build            buildinfo.Info
-	Headless         bool
-	StdoutTTY        bool
-	Output           io.Writer
-	Shutdown         *ShutdownController
-	Restart          *RestartRequest
-	HardExit         func(int)
-	Runner           orchestrator.Runner
-	ConnectorFactory project.ConnectorFactory
-	Scheduling       orchestrator.SchedulingSource
-	StartupRecovery  StartupRecovery
+	lifecycle         *remoterunner.Lifecycle
+	serviceManagerSet bool
+	serviceManager    service.ManagerName
+	serviceStdout     *os.File
+	serviceStderr     *os.File
+	Mode              BootMode
+	Global            globalconfig.Config
+	ConfigPathRule    globalconfig.PathRule
+	Runtime           RuntimeSettings
+	LogLevel          *slog.LevelVar
+	WorkflowPath      string
+	Host              string
+	Port              *int
+	RuntimeDBPath     string
+	RuntimeLogPath    string
+	Isolated          *IsolatedRuntimeInfo
+	Version           string
+	Build             buildinfo.Info
+	Headless          bool
+	StdoutTTY         bool
+	Output            io.Writer
+	Shutdown          *ShutdownController
+	Restart           *RestartRequest
+	HardExit          func(int)
+	Runner            orchestrator.Runner
+	ConnectorFactory  project.ConnectorFactory
+	Scheduling        orchestrator.SchedulingSource
+	StartupRecovery   StartupRecovery
 
 	remoteHeartbeatTicker  remoterunner.Ticker
 	remoteWorkspaceSupport func() workspacerunner.Support
+	orchestratorFactory    func(orchestrator.Config, orchestrator.Dependencies) (*orchestrator.Orchestrator, error)
 }
 
 type IsolatedRuntimeInfo struct {
@@ -396,7 +400,12 @@ detent --format json config path`),
 			if err != nil {
 				return err
 			}
-			if opts.lookupEnv(service.ManagerEnvironment) == string(service.ManagerScheduledTask) {
+			boot.serviceManager = service.ManagerFromProcessEnvironment(runtime.GOOS, func(key string) (string, bool) {
+				value := opts.lookupEnv(key)
+				return value, value != ""
+			})
+			boot.serviceManagerSet = true
+			if boot.serviceManager == service.ManagerScheduledTask {
 				stdout, stderr, err := openScheduledTaskLogs(boot.Global.Path)
 				if err != nil {
 					return err
@@ -409,6 +418,13 @@ detent --format json config path`),
 				cmd.SetOut(stdout)
 				cmd.SetErr(stderr)
 				boot.serviceStdout, boot.serviceStderr = stdout, stderr
+			} else {
+				if file, ok := cmd.OutOrStdout().(*os.File); ok {
+					boot.serviceStdout = file
+				}
+				if file, ok := cmd.ErrOrStderr().(*os.File); ok {
+					boot.serviceStderr = file
+				}
 			}
 			stdoutTTY := opts.stdoutTTY()
 			if opts.configureLog != nil {
