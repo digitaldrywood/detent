@@ -58,7 +58,7 @@ type SweepBudgetDeps struct {
 	Committed       func(context.Context, Record)
 	SweepActions    func(context.Context, int) int
 	DispatchActions func(context.Context, int) int
-	SweepRelay      func(context.Context, time.Time)
+	SweepRelay      func(context.Context, time.Time, int) int
 	SweepTickets    func(context.Context, time.Time, int) (int, error)
 	Logger          *slog.Logger
 }
@@ -100,8 +100,10 @@ func SweepBudget(ctx context.Context, deps SweepBudgetDeps, limit int) int {
 		items += dispatched
 		remaining = max(0, remaining-dispatched)
 	}
-	if deps.SweepRelay != nil {
-		deps.SweepRelay(ctx, now)
+	if remaining > 0 && deps.SweepRelay != nil {
+		swept := deps.SweepRelay(ctx, now, remaining)
+		items += swept
+		remaining = max(0, remaining-swept)
 	}
 	if remaining > 0 && deps.SweepTickets != nil {
 		deleted, err := deps.SweepTickets(ctx, now, remaining)

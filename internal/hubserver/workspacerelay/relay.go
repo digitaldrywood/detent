@@ -1,6 +1,7 @@
 package workspacerelay
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,12 +29,18 @@ type Deps struct {
 }
 
 type Relay struct {
-	deps        Deps
-	mu          sync.Mutex
-	rooms       map[string]*Room
-	memory      int64
-	stopped     bool
-	attachments uint64
+	deps          Deps
+	mu            sync.Mutex
+	rooms         map[string]*Room
+	detachedOrder list.List
+	memory        int64
+	stopped       bool
+	attachments   uint64
+}
+
+type detachedItem struct {
+	room   *Room
+	stream *Stream
 }
 
 type Room struct {
@@ -109,6 +116,7 @@ type Stream struct {
 	bufferBytes  int64
 	ackedThrough int64
 	detachedAt   time.Time
+	detachedElem *list.Element
 }
 
 type Outbound struct {
@@ -183,6 +191,7 @@ func (r *Relay) Stop(ctx context.Context) {
 		recorded = append(recorded, room.takeTerminalRecordings(nil)...)
 	}
 	r.rooms = map[string]*Room{}
+	r.detachedOrder.Init()
 	r.memory = 0
 	r.mu.Unlock()
 	r.failExecRuns(ctx, orphaned, workspacesession.RunReasonStreamClosed)
@@ -229,6 +238,7 @@ func (r *Relay) CloseWorkspace(ctx context.Context, workspaceID, reason string) 
 		r.memory -= stream.bufferBytes
 	}
 	for _, stream := range room.detached {
+		r.untrackDetached(stream)
 		r.memory -= stream.bufferBytes
 	}
 	if r.memory < 0 {
@@ -244,26 +254,73 @@ func (r *Relay) CloseWorkspace(ctx context.Context, workspaceID, reason string) 
 	}
 }
 
+func (r *Relay) trackDetached(room *Room, stream *Stream) {
+	if stream.detachedElem != nil {
+		r.detachedOrder.Remove(stream.detachedElem)
+	}
+	stream.detachedElem = r.detachedOrder.PushBack(detachedItem{room: room, stream: stream})
+}
+
+func (r *Relay) untrackDetached(stream *Stream) {
+	if stream.detachedElem != nil {
+		r.detachedOrder.Remove(stream.detachedElem)
+		stream.detachedElem = nil
+	}
+}
+
 func (r *Relay) Sweep(ctx context.Context, now time.Time) {
+	r.sweep(ctx, now, 0)
+}
+
+func (r *Relay) SweepBudget(ctx context.Context, now time.Time, limit int) int {
+	if limit <= 0 {
+		return 0
+	}
+	return r.sweep(ctx, now, limit)
+}
+
+func (r *Relay) sweep(ctx context.Context, now time.Time, limit int) int {
 	type expiry struct {
 		room   *Room
 		stream *Stream
 	}
 	r.mu.Lock()
+	total := r.detachedOrder.Len()
+	if total == 0 {
+		r.mu.Unlock()
+		return 0
+	}
+	maxScan := total
+	if limit > 0 && limit < maxScan {
+		maxScan = limit
+	}
 	expired := []expiry{}
 	orphaned := []*ExecRun{}
 	recorded := []*TerminalStream{}
-	for _, room := range r.rooms {
-		for id, stream := range room.detached {
-			if now.Sub(stream.detachedAt) < workspacesession.ResumeWindow {
-				continue
-			}
-			delete(room.detached, id)
-			r.memory -= stream.bufferBytes
-			orphaned = append(orphaned, room.takeExecRuns(func(streamID string) bool { return streamID == id })...)
-			recorded = append(recorded, room.takeTerminalRecordings(func(streamID string) bool { return streamID == id })...)
-			expired = append(expired, expiry{room: room, stream: stream})
+	for scanned := 0; scanned < maxScan; scanned++ {
+		if limit > 0 && len(expired) >= limit {
+			break
 		}
+		elem := r.detachedOrder.Front()
+		if elem == nil {
+			break
+		}
+		item, ok := elem.Value.(detachedItem)
+		if !ok || item.room == nil || item.stream == nil {
+			r.detachedOrder.Remove(elem)
+			continue
+		}
+		if now.Sub(item.stream.detachedAt) < workspacesession.ResumeWindow {
+			r.detachedOrder.MoveToBack(elem)
+			continue
+		}
+		r.detachedOrder.Remove(elem)
+		item.stream.detachedElem = nil
+		delete(item.room.detached, item.stream.ID)
+		r.memory -= item.stream.bufferBytes
+		orphaned = append(orphaned, item.room.takeExecRuns(func(streamID string) bool { return streamID == item.stream.ID })...)
+		recorded = append(recorded, item.room.takeTerminalRecordings(func(streamID string) bool { return streamID == item.stream.ID })...)
+		expired = append(expired, expiry{room: item.room, stream: item.stream})
 	}
 	if r.memory < 0 {
 		r.memory = 0
@@ -280,6 +337,7 @@ func (r *Relay) Sweep(ctx context.Context, now time.Time) {
 			runner.Send(workspacesession.Frame{Channel: item.stream.Channel, Stream: item.stream.ID, Type: workspacesession.TypeClose})
 		}
 	}
+	return len(expired)
 }
 
 func (r *Relay) AttachPerson(connection *Connection) error {
@@ -321,6 +379,7 @@ func (r *Relay) DetachPerson(ctx context.Context, connection *Connection, now ti
 		}
 		stream.detachedAt = now
 		room.detached[id] = stream
+		r.trackDetached(room, stream)
 	}
 	orphaned := room.takeExecRuns(func(id string) bool {
 		owner, _, err := workspacesession.ParseStreamID(id)
@@ -545,6 +604,7 @@ func (r *Relay) ResumeStream(connection *Connection, id string, lastSeq int64, n
 		return nil, nil, workspacesession.CodeStreamLimit
 	}
 	delete(room.detached, id)
+	r.untrackDetached(stream)
 	stream.ConnectionID = connection.ID
 	stream.detachedAt = time.Time{}
 	r.releaseThrough(stream, lastSeq)

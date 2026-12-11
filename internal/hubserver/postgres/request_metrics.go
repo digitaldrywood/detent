@@ -221,6 +221,7 @@ func (r *Repository) RetainRequestMetrics(ctx context.Context, organization trac
 			_, err := s.queries.ExpireAndRollupRequestMinutes(ctx, pgquery.ExpireAndRollupRequestMinutesParams{
 				OrganizationID: organization,
 				MinuteCutoff:   minuteCutoff,
+				RowLimit:       metricsstore.RetentionLimit,
 				DayCutoff:      dayCutoff,
 			})
 			return err
@@ -229,6 +230,7 @@ func (r *Repository) RetainRequestMetrics(ctx context.Context, organization trac
 			_, err := s.queries.ExpireRequestHours(ctx, pgquery.ExpireRequestHoursParams{
 				OrganizationID: organization,
 				Cutoff:         now.Add(-metricsstore.HourRetention).UTC().Truncate(time.Hour),
+				RowLimit:       metricsstore.RetentionLimit,
 			})
 			return err
 		},
@@ -236,6 +238,7 @@ func (r *Repository) RetainRequestMetrics(ctx context.Context, organization trac
 			_, err := s.queries.ExpireRequestDays(ctx, pgquery.ExpireRequestDaysParams{
 				OrganizationID: organization,
 				Cutoff:         dayCutoff,
+				RowLimit:       metricsstore.RetentionLimit,
 			})
 			return err
 		},
@@ -252,6 +255,7 @@ func (r *Repository) RetainRequestMetrics(ctx context.Context, organization trac
 			expired, err = s.queries.ExpireRequestMetricWindows(ctx, pgquery.ExpireRequestMetricWindowsParams{
 				OrganizationID: organization,
 				Cutoff:         minuteCutoff,
+				RowLimit:       windowBatchLimit,
 			})
 			return err
 		}); err != nil {
@@ -263,6 +267,78 @@ func (r *Repository) RetainRequestMetrics(ctx context.Context, organization trac
 	}
 
 	return nil
+}
+
+func (r *Repository) RetainRequestMetricsBudget(ctx context.Context, organization tracker.OrganizationID, now time.Time, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	minuteCutoff := now.Add(-metricsstore.MinuteRetention).UTC().Truncate(time.Minute)
+	hourCutoff := now.Add(-metricsstore.HourRetention).UTC().Truncate(time.Hour)
+	dayCutoff := now.Add(-metricsstore.DayRetention).UTC().Truncate(24 * time.Hour)
+	remaining := limit
+	processed := 0
+	for _, expire := range []func(*session, int32) (int64, error){
+		func(s *session, rowLimit int32) (int64, error) {
+			return s.queries.ExpireAndRollupRequestMinutes(ctx, pgquery.ExpireAndRollupRequestMinutesParams{
+				OrganizationID: organization,
+				MinuteCutoff:   minuteCutoff,
+				RowLimit:       rowLimit,
+				DayCutoff:      dayCutoff,
+			})
+		},
+		func(s *session, rowLimit int32) (int64, error) {
+			return s.queries.ExpireRequestHours(ctx, pgquery.ExpireRequestHoursParams{
+				OrganizationID: organization,
+				Cutoff:         hourCutoff,
+				RowLimit:       rowLimit,
+			})
+		},
+		func(s *session, rowLimit int32) (int64, error) {
+			return s.queries.ExpireRequestDays(ctx, pgquery.ExpireRequestDaysParams{
+				OrganizationID: organization,
+				Cutoff:         dayCutoff,
+				RowLimit:       rowLimit,
+			})
+		},
+	} {
+		if remaining <= 0 {
+			return processed, nil
+		}
+		batch := min(remaining, metricsstore.RetentionLimit)
+		var expired int64
+		if err := r.transaction(ctx, organization, corestore.Background, false, func(s *session) error {
+			var err error
+			expired, err = expire(s, int32(batch))
+			return err
+		}); err != nil {
+			return processed, err
+		}
+		processed += int(expired)
+		remaining = max(0, remaining-int(expired))
+	}
+	const windowBatchLimit = 10
+	for remaining > 0 {
+		batch := min(remaining, windowBatchLimit)
+		var expired int64
+		if err := r.transaction(ctx, organization, corestore.Background, false, func(s *session) error {
+			var err error
+			expired, err = s.queries.ExpireRequestMetricWindows(ctx, pgquery.ExpireRequestMetricWindowsParams{
+				OrganizationID: organization,
+				Cutoff:         minuteCutoff,
+				RowLimit:       int32(batch),
+			})
+			return err
+		}); err != nil {
+			return processed, err
+		}
+		processed += int(expired)
+		remaining = max(0, remaining-int(expired))
+		if int(expired) < batch {
+			break
+		}
+	}
+	return processed, nil
 }
 
 func (r *Repository) RequestMetricTotals(ctx context.Context, organization tracker.OrganizationID, from, to time.Time) ([]metricsstore.Metric, []metricsstore.Metric, error) {

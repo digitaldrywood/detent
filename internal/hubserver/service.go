@@ -786,8 +786,13 @@ func (s *Service) maintainSharedHousekeeping(ctx context.Context, budget hubmain
 	}
 	totalItems += prunedReceipts
 	remaining = max(0, remaining-prunedReceipts)
-	if err := s.expireRequestMetrics(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
-		errs = append(errs, err)
+	if remaining > 0 {
+		prunedMetrics, err := s.expireRequestMetricsBudget(ctx, now, remaining)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			errs = append(errs, err)
+		}
+		totalItems += prunedMetrics
+		remaining = max(0, remaining-prunedMetrics)
 	}
 	if s.requestMetrics != nil {
 		if err := s.requestMetrics.Flush(ctx, s.config.Clock()); err != nil && !errors.Is(err, context.Canceled) {

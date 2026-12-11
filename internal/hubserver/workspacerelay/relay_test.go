@@ -1,6 +1,7 @@
 package workspacerelay
 
 import (
+	"context"
 	"slices"
 	"testing"
 	"time"
@@ -195,5 +196,81 @@ func TestWorkspaceRelayDetachPersonClosesItsExecStreamsOnTheRunner(t *testing.T)
 	case sent := <-runner.Out:
 		t.Fatalf("runner received an extra frame %+v", sent.Frame)
 	default:
+	}
+}
+
+func TestRelaySweepBudgetBoundsScanAndExpiry(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
+	var finished int
+	relay := New(Deps{
+		MemoryBytes: 1 << 20,
+		FinishTerminalRecordings: func(_ context.Context, states []*TerminalStream) {
+			finished += len(states)
+		},
+	})
+	for i := range 5 {
+		wsID := "ws_budget_" + string(rune('a'+i))
+		conn := &Connection{
+			ID:          "conn_" + wsID,
+			WorkspaceID: wsID,
+			PrincipalID: "principal",
+			SessionID:   "session",
+			Out:         make(chan Outbound, 4),
+			Done:        make(chan struct{}),
+		}
+		if err := relay.AttachPerson(conn); err != nil {
+			t.Fatalf("AttachPerson(%s): %v", wsID, err)
+		}
+		stream, code := relay.OpenStream(conn, workspacesession.ChannelTerminal)
+		if code != "" {
+			t.Fatalf("OpenStream(%s): %s", wsID, code)
+		}
+		relay.rooms[wsID].terminals[stream.ID] = &TerminalStream{ID: "term_" + wsID, WorkspaceID: wsID, StreamID: stream.ID}
+		detachedAt := now.Add(-workspacesession.ResumeWindow - time.Minute)
+		if i == 0 {
+			// Fresh stream at the front tests rotation without exceeding the scan bound.
+			detachedAt = now.Add(-time.Second)
+		}
+		relay.DetachPerson(t.Context(), conn, detachedAt)
+	}
+
+	if got := relay.SweepBudget(t.Context(), now, 0); got != 0 {
+		t.Fatalf("SweepBudget(0) = %d, want 0", got)
+	}
+	if finished != 0 {
+		t.Fatalf("SweepBudget(0) finalized %d recordings, want 0", finished)
+	}
+
+	// Limit 2 scans fresh ws_budget_a (rotates to back) and expires ws_budget_b (1 expired, 2 scanned).
+	if got := relay.SweepBudget(t.Context(), now, 2); got != 1 {
+		t.Fatalf("SweepBudget(2) first tick = %d, want 1", got)
+	}
+	if finished != 1 {
+		t.Fatalf("after first tick finished = %d, want 1", finished)
+	}
+
+	// Limit 2 expires ws_budget_c and ws_budget_d.
+	if got := relay.SweepBudget(t.Context(), now, 2); got != 2 {
+		t.Fatalf("SweepBudget(2) second tick = %d, want 2", got)
+	}
+	if finished != 3 {
+		t.Fatalf("after second tick finished = %d, want 3", finished)
+	}
+
+	// Limit 2 expires ws_budget_e and scans fresh ws_budget_a.
+	if got := relay.SweepBudget(t.Context(), now, 2); got != 1 {
+		t.Fatalf("SweepBudget(2) third tick = %d, want 1", got)
+	}
+	if finished != 4 {
+		t.Fatalf("after third tick finished = %d, want 4", finished)
+	}
+	if got := relay.DetachedCount("ws_budget_a"); got != 1 {
+		t.Fatalf("fresh stream ws_budget_a detached count = %d, want 1", got)
+	}
+	for _, wsID := range []string{"ws_budget_b", "ws_budget_c", "ws_budget_d", "ws_budget_e"} {
+		if got := relay.DetachedCount(wsID); got != 0 {
+			t.Fatalf("expired stream %s detached count = %d, want 0", wsID, got)
+		}
 	}
 }

@@ -139,7 +139,7 @@ func (w *workspaceService) sweepBudget(ctx context.Context, limit int) int {
 		},
 		SweepActions:    w.sweepActionRunsBudget,
 		DispatchActions: w.dispatchQueuedActionRunsBudget,
-		SweepRelay:      w.relay.sweep,
+		SweepRelay:      w.relay.sweepBudget,
 		SweepTickets:    w.sweepRelayTicketsBudget,
 		Logger:          w.logger,
 	}, limit)

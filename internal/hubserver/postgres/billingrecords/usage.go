@@ -177,3 +177,27 @@ func PruneRequestBillingUsage(ctx context.Context, tx pgcore.Transaction, cutoff
 	_, err := tx.DB.Exec(ctx, PruneScheduledClaimsSQL, tx.Organization, cutoff, limit)
 	return pgcore.MapError(ctx, err)
 }
+
+func PruneRequestBillingUsageBudget(ctx context.Context, tx pgcore.Transaction, cutoff time.Time, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	if cutoff.IsZero() {
+		return 0, corestore.ErrInvalidPage
+	}
+	remaining := min(limit, billingstore.RequestBillingPruneBatch)
+	deleted := 0
+	for _, query := range []string{PruneHostedUsageReceiptsSQL, PruneHostedUsageWindowsSQL, PruneScheduledClaimsSQL} {
+		if remaining <= 0 {
+			break
+		}
+		tag, err := tx.DB.Exec(ctx, query, tx.Organization, cutoff, remaining)
+		if err != nil {
+			return deleted, pgcore.MapError(ctx, err)
+		}
+		n := int(tag.RowsAffected())
+		deleted += n
+		remaining = max(0, remaining-n)
+	}
+	return deleted, nil
+}

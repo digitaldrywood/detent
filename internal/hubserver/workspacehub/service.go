@@ -91,12 +91,13 @@ func (w *Service) DueLimit(ctx context.Context, now time.Time, limit int) ([]Rec
 }
 
 func (w *Service) ApplyDeadline(ctx context.Context, record Record, now time.Time) (Record, bool, error) {
-	recovery := !w.deps.RestartBefore.IsZero() && record.UpdatedAt.Before(w.deps.RestartBefore)
+	recovery := !w.deps.RestartBefore.IsZero() && record.UpdatedAt.Before(w.deps.RestartBefore) && (record.State != workspacesession.StateRequested || record.RebindDeadline != nil)
 	return w.ApplyLifecycle(ctx, record, now, recovery)
 }
 func (w *Service) ApplyLifecycle(ctx context.Context, record Record, now time.Time, recovery bool) (Record, bool, error) {
 
 	decision := DecideDeadline(record, now)
+	applyRecovery := recovery
 	var itemID string
 	var current Row
 	var checkedLease leasestore.Lease
@@ -113,13 +114,14 @@ func (w *Service) ApplyLifecycle(ctx context.Context, record Record, now time.Ti
 		if current.Revision != record.Revision || workspacesession.Terminal(current.State) {
 			return errWorkspaceUnchanged
 		}
-		if recovery {
+		if applyRecovery {
 			if !w.deps.RestartBefore.IsZero() && !current.UpdatedAt.Before(w.deps.RestartBefore) {
-				return errWorkspaceUnchanged
+				applyRecovery = false
+			} else if current.State == workspacesession.StateRequested && current.RebindDeadline == nil {
+				applyRecovery = false
 			}
-			if current.State == workspacesession.StateRequested && current.RebindDeadline == nil {
-				return errWorkspaceUnchanged
-			}
+		}
+		if applyRecovery {
 			decision = Deadline{State: workspacesession.StateRequested, Reason: workspacesession.ReasonHubRestarted, EndedAt: now, Apply: true}
 			if current.State == workspacesession.StateClosing {
 				decision.State, decision.Reason = workspacesession.StateClosed, current.Reason
@@ -215,7 +217,7 @@ func (w *Service) ApplyLifecycle(ctx context.Context, record Record, now time.Ti
 				return err
 			}
 		}
-		if recovery && decision.State == workspacesession.StateRequested {
+		if applyRecovery && decision.State == workspacesession.StateRequested {
 			deadline := now.Add(workspacesession.RebindGrace)
 			row.RebindDeadline = &deadline
 			row.Capabilities = nil

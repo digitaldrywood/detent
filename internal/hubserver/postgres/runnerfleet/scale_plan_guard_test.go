@@ -203,6 +203,7 @@ func TestPostgresHotRetentionAndSessionPlans(t *testing.T) {
 		if _, err := pgquery.New(&capture).ExpireAndRollupRequestMinutes(ctx, pgquery.ExpireAndRollupRequestMinutesParams{
 			OrganizationID: org,
 			MinuteCutoff:   now.Add(-10 * time.Hour),
+			RowLimit:       200,
 			DayCutoff:      now.Add(-48 * time.Hour),
 		}); err != nil {
 			t.Fatal(err)

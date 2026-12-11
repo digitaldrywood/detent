@@ -31,3 +31,6 @@ func (m *Service) RecordUsage(owner *BillingOwner, key Key, usage Usage) {
 func (m *Service) Retain(ctx context.Context, now time.Time) error {
 	return m.Repository.RetainRequestMetrics(ctx, m.Organization, now)
 }
+func (m *Service) RetainBudget(ctx context.Context, now time.Time, limit int) (int, error) {
+	return m.Repository.RetainRequestMetricsBudget(ctx, m.Organization, now, limit)
+}

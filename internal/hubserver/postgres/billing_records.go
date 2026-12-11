@@ -460,6 +460,10 @@ func (s *session) PruneRequestBillingUsage(ctx context.Context, cutoff time.Time
 	return billingrecords.PruneRequestBillingUsage(ctx, s.transactionHandle(), cutoff, limit)
 }
 
+func (s *session) PruneRequestBillingUsageBudget(ctx context.Context, cutoff time.Time, limit int) (int, error) {
+	return billingrecords.PruneRequestBillingUsageBudget(ctx, s.transactionHandle(), cutoff, limit)
+}
+
 func (s *session) ActiveBudgetOverride(ctx context.Context, project tracker.ProjectID, at time.Time) (BudgetOverride, error) {
 	return billingrecords.ActiveBudgetOverride(ctx, s.transactionHandle(), project, at)
 }

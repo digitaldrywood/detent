@@ -23,11 +23,14 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/gotestreceiptstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/metricsstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/workspacerelay"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -1053,6 +1056,19 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 		}); err != nil {
 			return err
 		}
+		for i := range 7 {
+			if err := w.CreateGoTestReceiptAttestation(t.Context(), gotestreceiptstore.Attestation{
+				OrganizationID: orgID,
+				ProjectID:      projectID,
+				ID:             fmt.Sprintf("att_budget_%02d", i),
+				CredentialID:   "principal_housekeeping_budget",
+				RunnerID:       "runner_housekeeping_budget",
+				CreatedAt:      oldAt,
+				ExpiresAt:      oldAt.Add(time.Minute + time.Duration(i)*time.Second),
+			}); err != nil {
+				return err
+			}
+		}
 		for i := range 12 {
 			at := expiredAuditAt.Add(time.Duration(i) * time.Second)
 			if _, err := w.RecordAccessAudit(t.Context(), accessstore.Audit{
@@ -1114,6 +1130,21 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 	}); err != nil {
 		t.Fatalf("seed expired audits and compactable events: %v", err)
 	}
+	expiredMetricMinute := now.Add(-metricsstore.MinuteRetention - time.Hour).UTC().Truncate(time.Minute)
+	expiredMetrics := make([]metricsstore.Metric, 0, 6)
+	for i := range 6 {
+		expiredMetrics = append(expiredMetrics, metricsstore.Metric{
+			At:          expiredMetricMinute,
+			Route:       fmt.Sprintf("GET /api/v2/budget/%02d", i),
+			CallerKind:  "browser",
+			CallerID:    "principal_housekeeping_budget",
+			StatusClass: 2,
+			Latency:     metricsstore.Latency{Count: 1, Sum: 1, Max: 1, Histogram: [64]int64{1}},
+		})
+	}
+	if err := svc.database.postgres.MergeRequestMetrics(t.Context(), orgID, expiredMetricMinute, expiredMetrics); err != nil {
+		t.Fatalf("seed expired request metrics: %v", err)
+	}
 	createProjRec := sharedRuntimeSignedKeyRequest(t, svc, orgID, signer, http.MethodPost, fmt.Sprintf("/api/v2/organizations/%s/projects", orgID), map[string]any{
 		"idempotency_key": "create-budget-ws-project",
 		"name":            "Budget workspace project",
@@ -1170,7 +1201,49 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 	}); err != nil {
 		t.Fatalf("seed due workspaces: %v", err)
 	}
+	const relayRoomID = "ws_relay_budget_room"
+	relayConn := &workspacerelay.Connection{
+		ID:          "relayconn_budget_person",
+		WorkspaceID: relayRoomID,
+		PrincipalID: "principal_housekeeping_budget",
+		SessionID:   "session_budget",
+		Out:         make(chan workspacerelay.Outbound, 8),
+		Done:        make(chan struct{}),
+	}
+	if err := svc.workspaces.relay.AttachPerson(relayConn); err != nil {
+		t.Fatalf("attach relay person: %v", err)
+	}
+	for range 6 {
+		if _, code := svc.workspaces.relay.OpenStream(relayConn, workspacesession.ChannelFiles); code != "" {
+			t.Fatalf("open relay stream failed: %s", code)
+		}
+	}
+	svc.workspaces.relay.DetachPerson(t.Context(), relayConn, now.Add(-workspacesession.ResumeWindow-time.Minute))
 
+	countExpiredAttestations := func() int {
+		t.Helper()
+		var n int
+		if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM go_test_receipt_attestations WHERE organization_id=$1`, string(orgID)).Scan(&n); err != nil {
+			t.Fatalf("count go_test_receipt_attestations: %v", err)
+		}
+		return n
+	}
+	countExpiredRequestMinutes := func() int {
+		t.Helper()
+		var n int
+		if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM request_minutes WHERE organization_id=$1 AND minute < $2`, string(orgID), now.Add(-metricsstore.MinuteRetention).UTC().Truncate(time.Minute)).Scan(&n); err != nil {
+			t.Fatalf("count request_minutes: %v", err)
+		}
+		return n
+	}
+	countExpiredRequestWindows := func() int {
+		t.Helper()
+		var n int
+		if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM request_metric_windows WHERE organization_id=$1 AND minute < $2`, string(orgID), now.Add(-metricsstore.MinuteRetention).UTC().Truncate(time.Minute)).Scan(&n); err != nil {
+			t.Fatalf("count request_metric_windows: %v", err)
+		}
+		return n
+	}
 	countExpiredAudits := func() int {
 		t.Helper()
 		var n int
@@ -1208,6 +1281,7 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 	tenant := svc.MaintenanceTenant()
 	housekeeping := sharedRuntimeFeature(t, svc, "native-housekeeping")
 
+	// Tick 1: 5 of 7 expired attestations exhaust the 5-item budget; metrics, audits, workspaces, and relay streams stay untouched.
 	outcome, err := svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
 	if err != nil {
 		t.Fatalf("housekeeping tick 1: %v", err)
@@ -1215,67 +1289,161 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 	if outcome.Items != 5 || !outcome.Progress {
 		t.Fatalf("housekeeping tick 1 outcome = %+v, want items=5 progress=true", outcome)
 	}
-	if got := countExpiredAudits(); got != 7 {
-		t.Fatalf("after housekeeping tick 1 remaining expired audits = %d, want 7 (budget 5 of 12)", got)
+	if got := countExpiredAttestations(); got != 2 {
+		t.Fatalf("after housekeeping tick 1 remaining attestations = %d, want 2", got)
+	}
+	if got := countExpiredRequestMinutes(); got != 6 {
+		t.Fatalf("after housekeeping tick 1 remaining request_minutes = %d, want 6 (budget exhausted by receipts)", got)
+	}
+	if got := countExpiredAudits(); got != 12 {
+		t.Fatalf("after housekeeping tick 1 remaining expired audits = %d, want 12", got)
 	}
 	if got := countOpenWorkspaces(); got != 5 {
-		t.Fatalf("after housekeeping tick 1 open workspaces = %d, want 5 (budget exhausted by retention)", got)
+		t.Fatalf("after housekeeping tick 1 open workspaces = %d, want 5", got)
+	}
+	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 6 {
+		t.Fatalf("after housekeeping tick 1 detached relay streams = %d, want 6", got)
 	}
 	if got := countEvents(); got != 6 {
 		t.Fatalf("native-housekeeping compacted conversation events: remaining = %d, want 6", got)
 	}
 
+	// Tick 2: 2 remaining attestations + 3 of 6 expired request_minutes = 5 (partially available tick for metrics).
 	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
 	if err != nil {
 		t.Fatalf("housekeeping tick 2: %v", err)
 	}
 	if outcome.Items != 5 || !outcome.Progress {
-		t.Fatalf("housekeeping tick 2 outcome = %+v, want items=5 progress=true", outcome)
+		t.Fatalf("housekeeping tick 2 outcome = %+v, want items=5 progress=true (2 attestations + 3 request_minutes)", outcome)
 	}
-	if got := countExpiredAudits(); got != 2 {
-		t.Fatalf("after housekeeping tick 2 remaining expired audits = %d, want 2", got)
+	if got := countExpiredAttestations(); got != 0 {
+		t.Fatalf("after housekeeping tick 2 remaining attestations = %d, want 0", got)
 	}
-	if got := countOpenWorkspaces(); got != 5 {
-		t.Fatalf("after housekeeping tick 2 open workspaces = %d, want 5 (budget exhausted by retention)", got)
+	if got := countExpiredRequestMinutes(); got != 3 {
+		t.Fatalf("after housekeeping tick 2 remaining request_minutes = %d, want 3", got)
+	}
+	if got := countExpiredRequestWindows(); got != 1 {
+		t.Fatalf("after housekeeping tick 2 remaining request_metric_windows = %d, want 1", got)
+	}
+	if got := countExpiredAudits(); got != 12 {
+		t.Fatalf("after housekeeping tick 2 remaining expired audits = %d, want 12", got)
+	}
+	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 6 {
+		t.Fatalf("after housekeeping tick 2 detached relay streams = %d, want 6", got)
 	}
 
+	// Tick 3: 3 remaining request_minutes + 1 request_metric_window + 1 audit = 5.
 	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
 	if err != nil {
 		t.Fatalf("housekeeping tick 3: %v", err)
 	}
 	if outcome.Items != 5 || !outcome.Progress {
-		t.Fatalf("housekeeping tick 3 outcome = %+v, want items=5 progress=true (2 audits + 3 workspaces)", outcome)
+		t.Fatalf("housekeeping tick 3 outcome = %+v, want items=5 progress=true (3 minutes + 1 window + 1 audit)", outcome)
 	}
-	if got := countExpiredAudits(); got != 0 {
-		t.Fatalf("after housekeeping tick 3 remaining expired audits = %d, want 0", got)
+	if got := countExpiredRequestMinutes(); got != 0 {
+		t.Fatalf("after housekeeping tick 3 remaining request_minutes = %d, want 0", got)
 	}
-	if got := countOpenWorkspaces(); got != 2 {
-		t.Fatalf("after housekeeping tick 3 open workspaces = %d, want 2", got)
+	if got := countExpiredRequestWindows(); got != 0 {
+		t.Fatalf("after housekeeping tick 3 remaining request_metric_windows = %d, want 0", got)
 	}
-	if got := countFailedWorkspaces(); got != 3 {
-		t.Fatalf("after housekeeping tick 3 failed workspaces = %d, want 3", got)
+	if got := countExpiredAudits(); got != 11 {
+		t.Fatalf("after housekeeping tick 3 remaining expired audits = %d, want 11", got)
+	}
+	if got := countOpenWorkspaces(); got != 5 {
+		t.Fatalf("after housekeeping tick 3 open workspaces = %d, want 5", got)
+	}
+	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 6 {
+		t.Fatalf("after housekeeping tick 3 detached relay streams = %d, want 6", got)
 	}
 
+	// Tick 4: 5 audits (remaining 6).
 	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
 	if err != nil {
 		t.Fatalf("housekeeping tick 4: %v", err)
 	}
-	if outcome.Items != 2 || !outcome.Progress {
-		t.Fatalf("housekeeping tick 4 outcome = %+v, want items=2 progress=true (remaining 2 workspaces)", outcome)
+	if outcome.Items != 5 || !outcome.Progress {
+		t.Fatalf("housekeeping tick 4 outcome = %+v, want items=5 progress=true", outcome)
 	}
-	if got := countOpenWorkspaces(); got != 0 {
-		t.Fatalf("after housekeeping tick 4 open workspaces = %d, want 0", got)
-	}
-	if got := countFailedWorkspaces(); got != 5 {
-		t.Fatalf("after housekeeping tick 4 failed workspaces = %d, want 5", got)
+	if got := countExpiredAudits(); got != 6 {
+		t.Fatalf("after housekeeping tick 4 remaining expired audits = %d, want 6", got)
 	}
 
+	// Tick 5: 5 audits (remaining 1).
 	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
 	if err != nil {
 		t.Fatalf("housekeeping tick 5: %v", err)
 	}
+	if outcome.Items != 5 || !outcome.Progress {
+		t.Fatalf("housekeeping tick 5 outcome = %+v, want items=5 progress=true", outcome)
+	}
+	if got := countExpiredAudits(); got != 1 {
+		t.Fatalf("after housekeeping tick 5 remaining expired audits = %d, want 1", got)
+	}
+	if got := countOpenWorkspaces(); got != 5 {
+		t.Fatalf("after housekeeping tick 5 open workspaces = %d, want 5", got)
+	}
+	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 6 {
+		t.Fatalf("after housekeeping tick 5 detached relay streams = %d, want 6", got)
+	}
+
+	// Tick 6: 1 remaining audit + 4 due workspaces = 5; all 6 expired relay streams remain pending because budget is exhausted.
+	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
+	if err != nil {
+		t.Fatalf("housekeeping tick 6: %v", err)
+	}
+	if outcome.Items != 5 || !outcome.Progress {
+		t.Fatalf("housekeeping tick 6 outcome = %+v, want items=5 progress=true (1 audit + 4 workspaces)", outcome)
+	}
+	if got := countExpiredAudits(); got != 0 {
+		t.Fatalf("after housekeeping tick 6 remaining expired audits = %d, want 0", got)
+	}
+	if got := countOpenWorkspaces(); got != 1 {
+		t.Fatalf("after housekeeping tick 6 open workspaces = %d, want 1", got)
+	}
+	if got := countFailedWorkspaces(); got != 4 {
+		t.Fatalf("after housekeeping tick 6 failed workspaces = %d, want 4", got)
+	}
+	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 6 {
+		t.Fatalf("after housekeeping tick 6 detached relay streams = %d, want 6 (budget exhausted by workspaces)", got)
+	}
+
+	// Tick 7: 1 remaining workspace + 4 of 6 expired relay streams = 5 (partially available tick for relay).
+	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
+	if err != nil {
+		t.Fatalf("housekeeping tick 7: %v", err)
+	}
+	if outcome.Items != 5 || !outcome.Progress {
+		t.Fatalf("housekeeping tick 7 outcome = %+v, want items=5 progress=true (1 workspace + 4 relay streams)", outcome)
+	}
+	if got := countOpenWorkspaces(); got != 0 {
+		t.Fatalf("after housekeeping tick 7 open workspaces = %d, want 0", got)
+	}
+	if got := countFailedWorkspaces(); got != 5 {
+		t.Fatalf("after housekeeping tick 7 failed workspaces = %d, want 5", got)
+	}
+	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 2 {
+		t.Fatalf("after housekeeping tick 7 detached relay streams = %d, want 2", got)
+	}
+
+	// Tick 8: remaining 2 expired relay streams drain.
+	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
+	if err != nil {
+		t.Fatalf("housekeeping tick 8: %v", err)
+	}
+	if outcome.Items != 2 || !outcome.Progress {
+		t.Fatalf("housekeeping tick 8 outcome = %+v, want items=2 progress=true (remaining 2 relay streams)", outcome)
+	}
+	if got := svc.workspaces.relay.DetachedCount(relayRoomID); got != 0 {
+		t.Fatalf("after housekeeping tick 8 detached relay streams = %d, want 0", got)
+	}
+
+	// Tick 9: idle.
+	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
+	if err != nil {
+		t.Fatalf("housekeeping tick 9: %v", err)
+	}
 	if outcome.Items != 0 || outcome.Progress {
-		t.Fatalf("housekeeping tick 5 outcome = %+v, want items=0 progress=false", outcome)
+		t.Fatalf("housekeeping tick 9 outcome = %+v, want items=0 progress=false", outcome)
 	}
 	if got := countEvents(); got != 6 {
 		t.Fatalf("native-housekeeping compacted conversation events across ticks: remaining = %d, want 6", got)
@@ -1638,6 +1806,9 @@ func TestSharedRuntimeWorkspaceWorkerRecoversWithOriginalLease(t *testing.T) {
 		} else if err := json.Unmarshal(rec.Body.Bytes(), &lease); err != nil {
 			t.Fatalf("decode lease: %v", err)
 		}
+		if lease.RenewedAt.After(now) {
+			now = lease.RenewedAt
+		}
 
 		bindPayload := workspaceBindRequest{
 			workspaceWorkerIdentity: workspaceWorkerIdentity{LeaseID: lease.ID, FencingToken: lease.FencingToken},
@@ -1707,6 +1878,71 @@ func TestSharedRuntimeWorkspaceWorkerRecoversWithOriginalLease(t *testing.T) {
 			t.Fatalf("cycle %d rebind duplicated occupancy: rows=%d open=%d", cycle, rows, open)
 		}
 	}
+
+	// Unclaimed workspace created before a Hub restart must follow its ordinary no-runner deadline and release occupancy.
+	var unclaimed workspacesession.Session
+	if rec := doRequest(http.MethodPost, base+"/workspaces", operatorToken, map[string]any{
+		"idempotency_key": "open-ws-unclaimed-before-restart",
+		"work_item_id":    string(issueResp.WorkItemID),
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("open unclaimed workspace = %d: %s", rec.Code, rec.Body.String())
+	} else if err := json.Unmarshal(rec.Body.Bytes(), &unclaimed); err != nil {
+		t.Fatalf("decode unclaimed workspace: %v", err)
+	}
+	if unclaimed.State != workspacesession.StateRequested {
+		t.Fatalf("unclaimed workspace initial state = %s, want requested", unclaimed.State)
+	}
+
+	var requestedExpiresAt time.Time
+	if err := admin.QueryRowContext(t.Context(), `SELECT requested_expires_at FROM workspace_sessions WHERE organization_id=$1 AND id=$2`, string(orgID), unclaimed.ID).Scan(&requestedExpiresAt); err != nil {
+		t.Fatalf("lookup unclaimed requested_expires_at: %v", err)
+	}
+
+	now = now.Add(2 * time.Second)
+	if err := svc.Close(); err != nil {
+		t.Fatalf("close tenant before unclaimed restart: %v", err)
+	}
+	svc = nil
+	if err := rt.Close(); err != nil {
+		t.Fatalf("close HostedRuntime before unclaimed restart: %v", err)
+	}
+	rt = openRuntime(now)
+	svc, err = rt.OpenTenant(t.Context(), orgID, cfg)
+	if err != nil {
+		t.Fatalf("open tenant after unclaimed restart: %v", err)
+	}
+	// First sweep recovers the two previously bound sessions, leaving the unclaimed requested workspace untouched before its deadline.
+	if outcome := runHousekeeping(); outcome.Items != 2 || !outcome.Progress {
+		t.Fatalf("unclaimed restart recovery tick = %+v, want items=2 progress=true", outcome)
+	}
+	stillWaiting := readSession(unclaimed.ID)
+	if stillWaiting.State != workspacesession.StateRequested || stillWaiting.Reason == workspacesession.ReasonHubRestarted {
+		t.Fatalf("unclaimed workspace disturbed before deadline: %+v", stillWaiting)
+	}
+
+	// Advance past the unclaimed workspace's requested deadline; housekeeping must expire it with no_runner and release occupancy.
+	now = requestedExpiresAt.Add(time.Second)
+	if outcome := runHousekeeping(); outcome.Items < 1 || !outcome.Progress {
+		t.Fatalf("unclaimed deadline expiry tick = %+v, want items>=1 progress=true", outcome)
+	}
+	var expiredState, expiredReason string
+	if err := admin.QueryRowContext(t.Context(), `SELECT state, reason FROM workspace_sessions WHERE organization_id=$1 AND id=$2`, string(orgID), unclaimed.ID).Scan(&expiredState, &expiredReason); err != nil {
+		t.Fatalf("read unclaimed workspace after deadline: %v", err)
+	}
+	if expiredState != workspacesession.StateFailed || expiredReason != workspacesession.ReasonNoRunner {
+		t.Fatalf("unclaimed workspace after deadline = state=%s reason=%s, want failed/no_runner", expiredState, expiredReason)
+	}
+	if _, open := occupancy(unclaimed.ID); open != 0 {
+		t.Fatalf("unclaimed expired workspace retained open occupancy: %d", open)
+	}
+	var closedCount int
+	if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM workspace_items WHERE organization_id=$1 AND workspace_id=$2 AND closed_at IS NOT NULL`, string(orgID), unclaimed.ID).Scan(&closedCount); err != nil {
+		t.Fatalf("check unclaimed workspace_items closure: %v", err)
+	}
+	if closedCount != 1 {
+		t.Fatalf("unclaimed workspace dispatch item closed_at count = %d, want 1", closedCount)
+	}
+
 	if err := svc.Close(); err != nil {
 		t.Fatalf("close final tenant service: %v", err)
 	}

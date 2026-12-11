@@ -91,6 +91,7 @@ type Repository interface {
 	MergeRequestMetrics(context.Context, tracker.OrganizationID, time.Time, []Metric) error
 	RequestMetrics(context.Context, tracker.OrganizationID, Page) ([]Metric, error)
 	RetainRequestMetrics(context.Context, tracker.OrganizationID, time.Time) error
+	RetainRequestMetricsBudget(context.Context, tracker.OrganizationID, time.Time, int) (int, error)
 	RequestMetricTotals(context.Context, tracker.OrganizationID, time.Time, time.Time) ([]Metric, []Metric, error)
 	RequestMetricHistory(context.Context, tracker.OrganizationID, time.Time, time.Time, time.Duration) ([]Metric, error)
 }

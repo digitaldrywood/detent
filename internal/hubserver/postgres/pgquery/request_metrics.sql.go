@@ -16,7 +16,7 @@ const expireAndRollupRequestMinutes = `-- name: ExpireAndRollupRequestMinutes :o
 WITH expired AS (
  SELECT x.organization_id,x.minute,x.route,x.caller_kind,x.caller_id,x.status_class FROM request_minutes x
  WHERE x.organization_id=$1 AND x.minute<$2
- ORDER BY x.minute,x.route,x.caller_kind,x.caller_id,x.status_class LIMIT 200 FOR UPDATE SKIP LOCKED
+ ORDER BY x.minute,x.route,x.caller_kind,x.caller_id,x.status_class LIMIT $3 FOR UPDATE SKIP LOCKED
 ), deleted AS (
  DELETE FROM request_minutes t USING expired e
  WHERE t.organization_id=e.organization_id AND t.minute=e.minute AND t.route=e.route AND t.caller_kind=e.caller_kind AND t.caller_id=e.caller_id AND t.status_class=e.status_class
@@ -25,7 +25,7 @@ WITH expired AS (
  SELECT organization_id,day,route,caller_kind,status_class,
   sum(count)::bigint AS count,sum(sum_ms)::double precision AS sum_ms,max(max_ms)::double precision AS max_ms
  FROM deleted
- WHERE day>=$3::timestamptz
+ WHERE day>=$4::timestamptz
  GROUP BY organization_id,day,route,caller_kind,status_class
  ORDER BY organization_id,day,route,caller_kind,status_class
 ), merged AS (
@@ -42,11 +42,17 @@ SELECT count(*)::bigint FROM deleted
 type ExpireAndRollupRequestMinutesParams struct {
 	OrganizationID tracker.OrganizationID
 	MinuteCutoff   time.Time
+	RowLimit       int32
 	DayCutoff      time.Time
 }
 
 func (q *Queries) ExpireAndRollupRequestMinutes(ctx context.Context, arg ExpireAndRollupRequestMinutesParams) (int64, error) {
-	row := q.db.QueryRow(ctx, expireAndRollupRequestMinutes, arg.OrganizationID, arg.MinuteCutoff, arg.DayCutoff)
+	row := q.db.QueryRow(ctx, expireAndRollupRequestMinutes,
+		arg.OrganizationID,
+		arg.MinuteCutoff,
+		arg.RowLimit,
+		arg.DayCutoff,
+	)
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
@@ -55,17 +61,18 @@ func (q *Queries) ExpireAndRollupRequestMinutes(ctx context.Context, arg ExpireA
 const expireRequestDays = `-- name: ExpireRequestDays :execrows
 WITH expired AS (SELECT x.organization_id,x.day,x.route,x.caller_kind,x.status_class FROM request_days x
 WHERE x.organization_id=$1 AND x.day<$2
-ORDER BY day,route,caller_kind,status_class LIMIT 200 FOR UPDATE SKIP LOCKED)
+ORDER BY day,route,caller_kind,status_class LIMIT $3 FOR UPDATE SKIP LOCKED)
 DELETE FROM request_days t USING expired e WHERE t.organization_id=e.organization_id AND t.day=e.day AND t.route=e.route AND t.caller_kind=e.caller_kind AND t.status_class=e.status_class
 `
 
 type ExpireRequestDaysParams struct {
 	OrganizationID tracker.OrganizationID
 	Cutoff         time.Time
+	RowLimit       int32
 }
 
 func (q *Queries) ExpireRequestDays(ctx context.Context, arg ExpireRequestDaysParams) (int64, error) {
-	result, err := q.db.Exec(ctx, expireRequestDays, arg.OrganizationID, arg.Cutoff)
+	result, err := q.db.Exec(ctx, expireRequestDays, arg.OrganizationID, arg.Cutoff, arg.RowLimit)
 	if err != nil {
 		return 0, err
 	}
@@ -75,17 +82,18 @@ func (q *Queries) ExpireRequestDays(ctx context.Context, arg ExpireRequestDaysPa
 const expireRequestHours = `-- name: ExpireRequestHours :execrows
 WITH expired AS (SELECT x.organization_id,x.hour,x.route,x.status_class FROM request_hours x
 WHERE x.organization_id=$1 AND x.hour<$2
-ORDER BY hour,route,status_class LIMIT 200 FOR UPDATE SKIP LOCKED)
+ORDER BY hour,route,status_class LIMIT $3 FOR UPDATE SKIP LOCKED)
 DELETE FROM request_hours t USING expired e WHERE t.organization_id=e.organization_id AND t.hour=e.hour AND t.route=e.route AND t.status_class=e.status_class
 `
 
 type ExpireRequestHoursParams struct {
 	OrganizationID tracker.OrganizationID
 	Cutoff         time.Time
+	RowLimit       int32
 }
 
 func (q *Queries) ExpireRequestHours(ctx context.Context, arg ExpireRequestHoursParams) (int64, error) {
-	result, err := q.db.Exec(ctx, expireRequestHours, arg.OrganizationID, arg.Cutoff)
+	result, err := q.db.Exec(ctx, expireRequestHours, arg.OrganizationID, arg.Cutoff, arg.RowLimit)
 	if err != nil {
 		return 0, err
 	}
@@ -96,17 +104,18 @@ const expireRequestMetricWindows = `-- name: ExpireRequestMetricWindows :execrow
 WITH expired AS (SELECT w.organization_id,w.minute FROM request_metric_windows w
 WHERE w.organization_id=$1 AND w.minute<$2
 AND NOT EXISTS(SELECT 1 FROM request_minutes m WHERE m.organization_id=w.organization_id AND m.minute=w.minute)
-ORDER BY w.minute LIMIT 10 FOR UPDATE SKIP LOCKED)
+ORDER BY w.minute LIMIT $3 FOR UPDATE SKIP LOCKED)
 DELETE FROM request_metric_windows t USING expired e WHERE t.organization_id=e.organization_id AND t.minute=e.minute
 `
 
 type ExpireRequestMetricWindowsParams struct {
 	OrganizationID tracker.OrganizationID
 	Cutoff         time.Time
+	RowLimit       int32
 }
 
 func (q *Queries) ExpireRequestMetricWindows(ctx context.Context, arg ExpireRequestMetricWindowsParams) (int64, error) {
-	result, err := q.db.Exec(ctx, expireRequestMetricWindows, arg.OrganizationID, arg.Cutoff)
+	result, err := q.db.Exec(ctx, expireRequestMetricWindows, arg.OrganizationID, arg.Cutoff, arg.RowLimit)
 	if err != nil {
 		return 0, err
 	}

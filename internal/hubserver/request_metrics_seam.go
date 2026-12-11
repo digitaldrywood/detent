@@ -89,6 +89,37 @@ func (s *Service) expireRequestMetrics(ctx context.Context, now time.Time) error
 	return errors.Join(metricsErr, owner.PruneUsage(ctx, plan, now))
 }
 
+func (s *Service) expireRequestMetricsBudget(ctx context.Context, now time.Time, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	remaining := limit
+	processed := 0
+	var metricsErr error
+	if s.requestMetrics != nil {
+		var retained int
+		retained, metricsErr = s.requestMetrics.RetainBudget(ctx, now, remaining)
+		processed += retained
+		remaining = max(0, remaining-retained)
+	}
+	if remaining <= 0 {
+		return processed, metricsErr
+	}
+	d := s.database
+	if d == nil || d.billingRepository == nil || d.hostedOrganization == "" {
+		return processed, metricsErr
+	}
+	owner := d.metricsBillingOwner()
+	if owner.Plans() != nil {
+		return processed, metricsErr
+	}
+	defaults := hostedplans.PilotPlans()
+	plan := &requestmetrics.BillingPlan{WindowSeconds: defaults.WindowSeconds, RetentionWindows: defaults.RetentionWindows}
+	pruned, pruneErr := owner.PruneUsageBudget(ctx, plan, now, remaining)
+	processed += pruned
+	return processed, errors.Join(metricsErr, pruneErr)
+}
+
 func (s *Service) requestTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	if s.config.Deps().RequestTimeout == nil {
 		return context.WithTimeout(ctx, timeout)

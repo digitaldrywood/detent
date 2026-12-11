@@ -191,6 +191,9 @@ func (r *workspaceRelay) closeWorkspace(ctx context.Context, workspaceID, reason
 	r.CloseWorkspace(ctx, workspaceID, reason)
 }
 func (r *workspaceRelay) sweep(ctx context.Context, now time.Time) { r.Sweep(ctx, now) }
+func (r *workspaceRelay) sweepBudget(ctx context.Context, now time.Time, limit int) int {
+	return r.SweepBudget(ctx, now, limit)
+}
 func (r *workspaceRelay) attachPerson(connection *relayConnection) error {
 	return r.AttachPerson(connection)
 }
