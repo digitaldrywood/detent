@@ -4147,5 +4147,42 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		if got, err := os.ReadFile(successReplacementFile); err != nil || string(got) != successReplacementContent {
 			t.Fatalf("post-success landing replacement file lost or changed: content=%q err=%v", string(got), err)
 		}
+
+		if err := os.Chtimes(failLanding, expiredAt, expiredAt); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(successLanding, expiredAt, expiredAt); err != nil {
+			t.Fatal(err)
+		}
+		restarted, err := NewLocalGit(LocalGitOptions{
+			Root:       backend.root,
+			SourceRoot: backend.sourceRoot,
+			AutoBranch: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+		restartedTotals, restartedErr := restarted.SweepRetention(t.Context(), RetentionRequest{Now: now.Add(2 * time.Minute)})
+		if restartedErr != nil {
+			t.Fatalf("restarted SweepRetention() error = %v, want nil while preserving replacement landing checkouts (totals=%+v)", restartedErr, restartedTotals)
+		}
+		if restartedTotals.Landing.Count != 0 {
+			t.Fatalf("expected zero landing removals after restart for replacement checkouts, got %+v", restartedTotals.Landing)
+		}
+		if got, err := os.ReadFile(failReplacementFile); err != nil || string(got) != failReplacementContent {
+			t.Fatalf("post-restart failure landing replacement file lost or changed: content=%q err=%v", string(got), err)
+		}
+		if dirInfo, err := os.Stat(failReplacementProtectedDir); err != nil {
+			t.Fatalf("post-restart failure landing replacement protected dir missing: %v", err)
+		} else if dirInfo.Mode().Perm() != 0o500 {
+			t.Fatalf("post-restart failure landing replacement protected dir permissions = %o, want 500", dirInfo.Mode().Perm())
+		}
+		if _, statErr := os.Stat(failAdminDir); statErr != nil {
+			t.Fatalf("post-restart failure landing registration was removed despite replacement: %v", statErr)
+		}
+		if got, err := os.ReadFile(successReplacementFile); err != nil || string(got) != successReplacementContent {
+			t.Fatalf("post-restart success landing replacement file lost or changed: content=%q err=%v", string(got), err)
+		}
 	})
 }
