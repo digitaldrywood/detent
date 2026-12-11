@@ -20,18 +20,18 @@ var ErrWorkerProtocolIncompatible = errors.New("execution worker protocol is inc
 var ErrWorkerCriticalUpdate = errors.New("critical security release requires the existing exceptional update drain")
 
 type WorkerArtifacts struct {
-	service               *Service
-	root                  string
-	installationRoot      string
-	installationID        string
-	mu                    sync.Mutex
-	prepareMu             sync.Mutex
-	reclaimMu             sync.Mutex
-	live                  map[string]int
-	latest                string
-	latestArchive         string
-	prepared              Status
-	refusal               error
+	service                *Service
+	root                   string
+	installationRoot       string
+	installationID         string
+	mu                     sync.Mutex
+	prepareMu              sync.Mutex
+	reclaimMu              sync.Mutex
+	live                   map[string]int
+	latest                 string
+	latestArchive          string
+	prepared               Status
+	refusal                error
 	stageScan              *os.File
 	stageSubdirScan        *os.File
 	stageSubdirPath        string
