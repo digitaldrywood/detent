@@ -1026,29 +1026,42 @@ func applyShellCD(sourceRoot, currentDir string, dirKnown bool, sep string, args
 	if !pathWithinRoot(sourceRoot, dest) {
 		return currentDir, false
 	}
-	if sep == ";" || sep == "\n" {
-		if !confinedDirExists(sourceRoot, dest) {
+	dirStatus := checkConfinedDir(sourceRoot, dest)
+	switch dirStatus {
+	case confinedFileUnverifiable:
+		return currentDir, false
+	case confinedFileNotExist:
+		if sep == ";" || sep == "\n" {
 			return currentDir, dirKnown
 		}
 	}
 	return dest, true
 }
 
-func confinedDirExists(sourceRoot, candidate string) bool {
+func checkConfinedDir(sourceRoot, candidate string) confinedFileStatus {
 	if strings.TrimSpace(sourceRoot) == "" {
-		return false
+		return confinedFileUnverifiable
 	}
 	rel, err := filepath.Rel(filepath.Clean(sourceRoot), filepath.Clean(candidate))
 	if err != nil || !filepath.IsLocal(rel) {
-		return false
+		return confinedFileUnverifiable
 	}
 	root, err := os.OpenRoot(sourceRoot)
 	if err != nil {
-		return false
+		return confinedFileUnverifiable
 	}
 	defer root.Close()
 	st, err := root.Stat(rel)
-	return err == nil && st.IsDir()
+	if err != nil {
+		if os.IsNotExist(err) {
+			return confinedFileNotExist
+		}
+		return confinedFileUnverifiable
+	}
+	if !st.IsDir() {
+		return confinedFileNotExist
+	}
+	return confinedFileOK
 }
 
 type shellListItem struct {

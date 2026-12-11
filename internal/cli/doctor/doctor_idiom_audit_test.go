@@ -269,6 +269,30 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			wantStatus: OK,
 		},
 		{
+			name: "symlink cd to external dir is unverifiable without warning against root Makefile",
+			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				outside := t.TempDir()
+				writeRepoFile(t, outside, "Makefile", "outside-ok:\n\t@true\n")
+				if err := os.Symlink(outside, filepath.Join(root, "linked")); err != nil {
+					t.Fatalf("symlink: %v", err)
+				}
+				wf.Config.Gate.Run = "cd linked\nmake outside-ok"
+				wf.Prompt = "Run `cd linked; make outside-ok`."
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "failed cd from known root before newline or semicolon keeps root and flags missing target",
+			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				absent := filepath.Join(root, "absent-dir")
+				wf.Config.Gate.Run = "cd " + shellSingleQuote(absent) + "\nmake missing-after-failed-cd"
+				wf.Prompt = "Run `cd " + shellSingleQuote(absent) + "; make missing-prompt-after-failed-cd`."
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryGate},
+			wantSubstrings: []string{"missing-after-failed-cd", "missing-prompt-after-failed-cd"},
+		},
+		{
 			name: "failed absolute cd before semicolon preserves previous directory ambiguity or root",
 			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
 				absent := filepath.Join(root, "absent-dir")
