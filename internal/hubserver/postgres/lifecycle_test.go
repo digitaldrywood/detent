@@ -311,6 +311,7 @@ CREATE INDEX CONCURRENTLY "MixedCase_Idx" ON ONLY platform."Items" (id);
 /* CREATE INDEX CONCURRENTLY /* nested */ block_comment_idx ON items (id); */
 SELECT 'CREATE INDEX CONCURRENTLY single_quoted_idx ON items (id)';
 DO $$ BEGIN PERFORM 'CREATE INDEX CONCURRENTLY dollar_quoted_idx ON items (id)'; END $$;
+SELECT $msg$ CREATE INDEX CONCURRENTLY named_dollar_quoted_idx ON items (id) $msg$;
 CREATE INDEX non_concurrent_idx ON items (id);
 CREATE INDEX CONCURRENTLY ON items (id);
 `,

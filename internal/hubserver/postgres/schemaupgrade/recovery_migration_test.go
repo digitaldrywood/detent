@@ -218,11 +218,18 @@ func TestRecoveryInterruptedConcurrentIndexMigration(t *testing.T) {
 		name    string
 		version int64
 		index   string
+		overlap bool
 	}{
 		{
 			name:    "20261106233046 claim audit snapshot lookup",
 			version: 20261106233046,
 			index:   "runner_audit_dispositions_review_lookup",
+		},
+		{
+			name:    "20261106233046 overlapping recovery reruns",
+			version: 20261106233046,
+			index:   "runner_audit_dispositions_review_lookup",
+			overlap: true,
 		},
 		{
 			name:    "20261105191146 audit disposition session lookup",
@@ -272,7 +279,9 @@ func TestRecoveryInterruptedConcurrentIndexMigration(t *testing.T) {
 				t.Fatalf("interrupted migration %d should not be recorded as applied", tc.version)
 			}
 
-			if err := postgres.Migrate(t.Context(), migration, through); err != nil {
+			if tc.overlap {
+				runOverlappingMigrate(t, admin, migration, through)
+			} else if err := postgres.Migrate(t.Context(), migration, through); err != nil {
 				t.Fatalf("rerun after interrupted concurrent index build failed: %v", err)
 			}
 
@@ -389,6 +398,100 @@ func interruptConcurrentIndexBuild(t *testing.T, admin *sql.DB, index string, ru
 	var terminated *pgconn.PgError
 	if !errors.As(err, &terminated) || terminated.Code != "57P01" {
 		t.Fatalf("interrupted concurrent index build %s: expected terminated session (57P01), got %v", index, err)
+	}
+}
+
+func runOverlappingMigrate(t *testing.T, admin *sql.DB, migration pgtransport.Connection, files fstest.MapFS) {
+	t.Helper()
+	blocker, err := admin.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	releaseBlocker := func() {
+		if released {
+			return
+		}
+		released = true
+		_ = blocker.Rollback()
+	}
+	var rowCount int
+	if err := blocker.QueryRowContext(t.Context(), "SELECT count(*) FROM runner_audit_dispositions").Scan(&rowCount); err != nil {
+		releaseBlocker()
+		t.Fatal(err)
+	}
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	done1 := make(chan error, 1)
+	done2 := make(chan error, 1)
+	started2 := false
+	joined1 := false
+	joined2 := false
+	t.Cleanup(func() {
+		releaseBlocker()
+		cancelRun()
+		if !joined1 {
+			<-done1
+		}
+		if started2 && !joined2 {
+			<-done2
+		}
+	})
+
+	go func() {
+		done1 <- postgres.Migrate(runCtx, migration, files)
+	}()
+
+	var holderPID int
+	testenv.WaitUntil(t, t.Context(), func() error {
+		var pid int
+		err := admin.QueryRowContext(t.Context(), `SELECT pid
+			FROM pg_catalog.pg_locks
+			WHERE locktype = 'advisory'
+			  AND granted
+			  AND database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+			LIMIT 1`).Scan(&pid)
+		if err != nil {
+			return err
+		}
+		holderPID = pid
+		return nil
+	})
+
+	started2 = true
+	go func() {
+		done2 <- postgres.Migrate(runCtx, migration, files)
+	}()
+
+	testenv.WaitUntil(t, t.Context(), func() error {
+		var waiting bool
+		err := admin.QueryRowContext(t.Context(), `SELECT EXISTS(
+			SELECT 1 FROM pg_catalog.pg_stat_activity
+			WHERE datname = current_database()
+			  AND usename = $1
+			  AND pid <> $2
+			  AND query LIKE '%pg_try_advisory_lock%'
+		)`, migration.User, holderPID).Scan(&waiting)
+		if err != nil {
+			return err
+		}
+		if !waiting {
+			return errors.New("waiting for second migration to contend on advisory lock")
+		}
+		return nil
+	})
+
+	releaseBlocker()
+	err1 := <-done1
+	joined1 = true
+	err2 := <-done2
+	joined2 = true
+	cancelRun()
+	if err1 != nil {
+		t.Fatalf("first overlapping migrate failed: %v", err1)
+	}
+	if err2 != nil {
+		t.Fatalf("second overlapping migrate failed: %v", err2)
 	}
 }
 

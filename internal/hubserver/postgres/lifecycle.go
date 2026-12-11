@@ -225,6 +225,18 @@ func Migrate(ctx context.Context, connection pgtransport.Connection, migrations 
 	if !allowed {
 		return ErrMigrationRole
 	}
+	if err := acquireMigrationLock(ctx, pool); err != nil {
+		return mapError(ctx, err)
+	}
+	defer func() {
+		if result != nil {
+			return
+		}
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, unlockErr := pool.ExecContext(unlockCtx, `SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1, 0))`, migrateAdvisoryLockKey)
+		result = errors.Join(result, unlockErr)
+	}()
 	provider, err := migrationProvider(pool, migrations)
 	if err != nil {
 		return err
@@ -251,6 +263,37 @@ func Migrate(ctx context.Context, connection pgtransport.Connection, migrations 
 	}
 	_, err = provider.Up(ctx)
 	return mapError(ctx, err)
+}
+
+const migrateAdvisoryLockKey = "detent.hubserver.postgres.migrate"
+
+func acquireMigrationLock(ctx context.Context, pool *sql.DB) error {
+	const retryInterval = 50 * time.Millisecond
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		var acquired bool
+		if err := pool.QueryRowContext(ctx, `SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0))`, migrateAdvisoryLockKey).Scan(&acquired); err != nil {
+			return err
+		}
+		if acquired {
+			return nil
+		}
+		if timer == nil {
+			timer = time.NewTimer(retryInterval)
+		} else {
+			timer.Reset(retryInterval)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 type invalidMigrationIndex struct {
@@ -479,7 +522,7 @@ func scanDollarQuoteTag(input string, start int) (string, int, bool) {
 		return "", start, false
 	}
 	i++
-	for i < len(input) && isSQLIdentPart(input[i]) {
+	for i < len(input) && input[i] != '$' && isSQLIdentPart(input[i]) {
 		i++
 	}
 	if i >= len(input) || input[i] != '$' {
