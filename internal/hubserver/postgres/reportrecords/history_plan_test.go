@@ -154,8 +154,8 @@ func TestAnalyticsResidenceIssuesShortCircuitsCreationLookup(t *testing.T) {
 	for rows.Next() {
 		var id, principal, initial string
 		var created, updated time.Time
-		var archived, terminal bool
-		if err := rows.Scan(&id, &created, &updated, &archived, &principal, &terminal, &initial); err != nil {
+		var archived, terminal, humanAssigned bool
+		if err := rows.Scan(&id, &created, &updated, &archived, &principal, &terminal, &initial, &humanAssigned); err != nil {
 			t.Fatal(err)
 		}
 		got[id] = initial

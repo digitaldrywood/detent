@@ -510,6 +510,7 @@ func TestClaimNextAPIIsAtomicAndFenced(t *testing.T) {
 	request := providerClaim(runner, tracker.NativeIssue{NativeReference: tracker.NativeReference{WorkItemID: ids[2], Revision: 1}}, "")
 	request.WorkItemID = ""
 	request.LabelInclude = []string{"api"}
+	request.Assignees = []string{"worker-a"}
 	const attempts = 10
 	type claimResult struct {
 		status int
@@ -608,6 +609,7 @@ func TestClaimNextAPIIsAtomicAndFenced(t *testing.T) {
 	}
 	requireNativeStatus(t, heartbeat(4, "v2", true), http.StatusOK)
 	specific := providerClaim(runner, tracker.NativeIssue{NativeReference: tracker.NativeReference{WorkItemID: ids[2], Revision: 1}}, "specific-session")
+	specific.Assignees = []string{"worker-a"}
 	requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/claims", runner.redemption.Credential, specific), http.StatusOK)
 	mismatch := providerClaim(runner, tracker.NativeIssue{NativeReference: tracker.NativeReference{WorkItemID: ids[1], Revision: 1}}, "specific-session")
 	requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, f.base+"/claims", runner.redemption.Credential, mismatch), http.StatusConflict)

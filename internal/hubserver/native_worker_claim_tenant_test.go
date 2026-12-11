@@ -1359,6 +1359,7 @@ func TestNativeClaimContractRefusalDoesNotFailCandidateScan(t *testing.T) {
 		var issue tracker.NativeIssue
 		decodeHubResponse(t, response, &issue)
 		request := providerClaim(runner, issue, "compatible-source")
+		request.Assignees = []string{"worker-a"}
 		preview := tracker.NativeCapacityPreview{NativeClaim: request, Limit: 10}
 		preview.SessionID = ""
 		response = performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims/preview", runner.redemption.Credential, preview)

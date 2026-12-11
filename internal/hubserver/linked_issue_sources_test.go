@@ -456,7 +456,11 @@ func TestLinkedIssueIntakeAtomicAndNativeEdits(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				r := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", worker, tracker.NativeClaim{WorkItemID: issue.WorkItemID, MachineID: runner.binding.MachineID, SessionID: "session", PolicyID: descriptor.ID, TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}})
+				claim := tracker.NativeClaim{WorkItemID: issue.WorkItemID, MachineID: runner.binding.MachineID, SessionID: "session", PolicyID: descriptor.ID, TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}}
+				if projection != "typed" {
+					claim.Assignees = []string{"example-assignee"}
+				}
+				r := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", worker, claim)
 				requireNativeStatus(t, r, http.StatusOK)
 				var lease tracker.NativeLease
 				decodeHubResponse(t, r, &lease)

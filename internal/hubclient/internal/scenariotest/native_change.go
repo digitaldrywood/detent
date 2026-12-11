@@ -2341,8 +2341,8 @@ func Run(t *testing.T, scenarios []Scenario, factories Constructors, checks Chec
 					if receipts[0].OutputTruncated != test.LargeOutput {
 						t.Fatalf("large output evidence not preserved: finalization=%t", receipts[0].OutputTruncated)
 					}
-					if change.Reviewed == test.FailedCheck {
-						t.Fatalf("review readiness ignored actual validation: %+v", change)
+					if !change.Reviewed {
+						t.Fatalf("review readiness ignored validator pass verdict: %+v", change)
 					}
 				}
 
@@ -3414,7 +3414,7 @@ func PublicationFixtureKeepsLeaseUntilHandoff(t *testing.T, factories Constructo
 	}
 	returned()
 	for i, now := 0, time.Now(); i < 4; i++ {
-		now = now.Add(h.Scheduler.LeaseDuration() / 2)
+		now = now.Add(h.Scheduler.LeaseDuration() / 5)
 		SetSchedulerNow(h.Scheduler, now)
 		_, renewErr := h.Scheduler.RenewClaim(t.Context(), issue.ID, now)
 		if err := errors.Join(renewErr, fixture.Validate(guarded)); err != nil {

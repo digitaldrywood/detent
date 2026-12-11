@@ -3693,18 +3693,20 @@ type PlatformOauthClientRedirectUri struct {
 }
 
 type PlatformOauthGrant struct {
-	ID              string
-	ClientID        string
-	OwnerSubject    string
-	OwnerEmail      string
-	OrganizationID  string
-	Permission      string
-	Resource        string
-	CreatedAt       time.Time
-	LastUsedAt      *time.Time
-	RevokedAt       *time.Time
-	AccessHash      *string
-	AccessExpiresAt *time.Time
+	ID               string
+	ClientID         string
+	OwnerSubject     string
+	OwnerEmail       string
+	OrganizationID   string
+	Permission       string
+	Resource         string
+	CreatedAt        time.Time
+	LastUsedAt       *time.Time
+	RevokedAt        *time.Time
+	AccessHash       *string
+	AccessExpiresAt  *time.Time
+	RunnerScope      string
+	RunnerProjectIds []string
 }
 
 type PlatformOauthRefreshToken struct {
