@@ -2184,8 +2184,15 @@ func (s *runnerRun) reusedSourceCriteriaChanged(ctx context.Context, recovery tr
 		issueBody = s.req.Issue.Description
 	}
 	criteria := contract.AcceptanceCriteria(issueBody)
+	activePolicyID := strings.TrimSpace(s.workflow.Config.Policy.ID)
+	leasePolicyID := strings.TrimSpace(recovery.Lease.PolicyID)
+	if activePolicyID == "" {
+		activePolicyID = leasePolicyID
+	} else if leasePolicyID != "" && leasePolicyID != activePolicyID {
+		activePolicyID = ""
+	}
 	stepStateUnchanged := (bodyFromRecovery || strings.TrimSpace(issueBody) == "") &&
-		reusedAttemptStepReviewStateMatches(recovery, reusedHead, reusedAttemptID)
+		reusedAttemptStepReviewStateMatches(recovery, reusedHead, reusedAttemptID, activePolicyID)
 	execution, ok := s.req.Execution.(RoundVerdictExecution)
 	if !ok {
 		if stepStateUnchanged {
@@ -2213,8 +2220,8 @@ func (s *runnerRun) reusedSourceCriteriaChanged(ctx context.Context, recovery tr
 	return true, nil
 }
 
-func reusedAttemptStepReviewStateMatches(recovery tracker.NativeRecovery, reusedHead, reusedAttemptID string) bool {
-	if reusedAttemptID == "" || reusedHead == "" {
+func reusedAttemptStepReviewStateMatches(recovery tracker.NativeRecovery, reusedHead, reusedAttemptID, activePolicyID string) bool {
+	if reusedAttemptID == "" || reusedHead == "" || activePolicyID == "" {
 		return false
 	}
 	if recovery.Read != nil {
@@ -2230,17 +2237,21 @@ func reusedAttemptStepReviewStateMatches(recovery tracker.NativeRecovery, reused
 		if attempt.AttemptID != reusedAttemptID {
 			continue
 		}
-		attemptMatchesHead := attempt.Finalization != nil && attempt.Finalization.HeadSHA == reusedHead ||
-			attempt.Handoff != nil && attempt.Handoff.HeadSHA == reusedHead ||
-			attempt.Checkpoint != nil && attempt.Checkpoint.HeadSHA == reusedHead
 		for j := len(attempt.Steps) - 1; j >= 0; j-- {
 			step := attempt.Steps[j]
-			if step.ReviewState == "" || step.ReviewState != currentState {
+			if step.ReviewState == "" || step.ReviewState != currentState || step.PolicyID != activePolicyID {
 				continue
 			}
-			if step.Source.HeadSHA == reusedHead || step.Change.HeadSHA == reusedHead || attemptMatchesHead {
-				return true
+			if step.Source.HeadSHA != reusedHead && step.Change.HeadSHA != reusedHead {
+				continue
 			}
+			if step.Source.HeadSHA != "" && step.Source.HeadSHA != reusedHead {
+				continue
+			}
+			if step.Change.HeadSHA != "" && step.Change.HeadSHA != reusedHead {
+				continue
+			}
+			return true
 		}
 	}
 	return false

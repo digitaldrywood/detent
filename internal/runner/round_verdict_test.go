@@ -1174,15 +1174,17 @@ func TestReusedSourceCriteriaChanged(t *testing.T) {
 	}
 
 	stepRecoveryA := tracker.NativeRecovery{
+		Lease: tracker.NativeLease{PolicyID: "pol_active"},
 		Issue: tracker.NativeIssue{Body: descA},
 	}
 	stepStateA := tracker.NativeStepReviewState(stepRecoveryA)
+	stepStateB := tracker.NativeStepReviewState(tracker.NativeRecovery{Issue: tracker.NativeIssue{Body: descB}})
 	stepRecoveryA.Attempts = []tracker.NativeAttempt{
 		{
 			NativeRunData: tracker.NativeRunData{
 				AttemptID: "att-1",
 				Steps: []tracker.NativeStepReceipt{
-					{Step: "agent_turn", ReviewState: stepStateA, Source: tracker.NativeCheckpoint{HeadSHA: headA}},
+					{Step: "agent_turn", PolicyID: "pol_active", ReviewState: stepStateA, Source: tracker.NativeCheckpoint{HeadSHA: headA}},
 				},
 			},
 		},
@@ -1192,6 +1194,33 @@ func TestReusedSourceCriteriaChanged(t *testing.T) {
 	stepRecoveryBodyOmitted := stepRecoveryA
 	stepRecoveryBodyOmitted.Issue = tracker.NativeIssue{}
 	stepRecoveryBodyOmitted.Read = &tracker.NativeRecoveryRead{Omitted: []string{"issue.body"}}
+	stepRecoveryPolicyChanged := stepRecoveryA
+	stepRecoveryPolicyChanged.Attempts = []tracker.NativeAttempt{
+		{
+			NativeRunData: tracker.NativeRunData{
+				AttemptID: "att-1",
+				Steps: []tracker.NativeStepReceipt{
+					{Step: "agent_turn", PolicyID: "pol_old", ReviewState: stepStateA, Source: tracker.NativeCheckpoint{HeadSHA: headA}},
+				},
+			},
+		},
+	}
+	stepRecoveryMixedHead := tracker.NativeRecovery{
+		Lease: tracker.NativeLease{PolicyID: "pol_active"},
+		Issue: tracker.NativeIssue{Body: descB},
+		Attempts: []tracker.NativeAttempt{
+			{
+				NativeRunData: tracker.NativeRunData{
+					AttemptID:    "att-1",
+					Finalization: &tracker.NativeFinalization{HeadSHA: headA},
+					Steps: []tracker.NativeStepReceipt{
+						{Step: "agent_turn", PolicyID: "pol_active", ReviewState: stepStateA, Source: tracker.NativeCheckpoint{HeadSHA: headA}},
+						{Step: "validation", PolicyID: "pol_active", ReviewState: stepStateB, Source: tracker.NativeCheckpoint{HeadSHA: headB}},
+					},
+				},
+			},
+		},
+	}
 
 	tests := []struct {
 		name        string
@@ -1251,6 +1280,22 @@ func TestReusedSourceCriteriaChanged(t *testing.T) {
 			name:        "missing verdict with omitted issue body invalidates reuse",
 			desc:        descA,
 			recovery:    stepRecoveryBodyOmitted,
+			previous:    nil,
+			reusedHead:  headA,
+			wantChanged: true,
+		},
+		{
+			name:        "missing verdict with policy change on unchanged body invalidates reuse",
+			desc:        descA,
+			recovery:    stepRecoveryPolicyChanged,
+			previous:    nil,
+			reusedHead:  headA,
+			wantChanged: true,
+		},
+		{
+			name:        "missing verdict with mixed-head attempt receipt invalidates reuse",
+			desc:        descB,
+			recovery:    stepRecoveryMixedHead,
 			previous:    nil,
 			reusedHead:  headA,
 			wantChanged: true,
@@ -1539,8 +1584,10 @@ func (e *reviewContinuationTestExecution) RecordRoundVerdict(context.Context, pr
 func TestRunExecutionNativeReviewContinuationInvalidatedByHumanAmendment(t *testing.T) {
 	t.Parallel()
 	const head = "1111111111111111111111111111111111111111"
+	const otherHead = "2222222222222222222222222222222222222222"
 	publishedAt := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	cfg := config.Default()
+	cfg.Policy.ID = "pol_active"
 	contract, err := cfg.PolicyIssueContract()
 	if err != nil {
 		t.Fatal(err)
@@ -1551,11 +1598,15 @@ func TestRunExecutionNativeReviewContinuationInvalidatedByHumanAmendment(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
+	stateA := tracker.NativeStepReviewState(tracker.NativeRecovery{Issue: tracker.NativeIssue{Body: descA}})
+	stateB := tracker.NativeStepReviewState(tracker.NativeRecovery{Issue: tracker.NativeIssue{Body: descB}})
 
 	tests := []struct {
 		name              string
 		desc              string
 		discussion        []tracker.NativeComment
+		attempts          []tracker.NativeAttempt
+		noVerdict         bool
 		wantStarted       bool
 		wantPrepareReview bool
 	}{
@@ -1584,6 +1635,42 @@ func TestRunExecutionNativeReviewContinuationInvalidatedByHumanAmendment(t *test
 			wantStarted:       false,
 			wantPrepareReview: true,
 		},
+		{
+			name:      "mixed-head attempt with amended validation receipt on other head schedules implementation",
+			desc:      descB,
+			noVerdict: true,
+			attempts: []tracker.NativeAttempt{
+				{
+					NativeRunData: tracker.NativeRunData{
+						AttemptID:    "att-1",
+						Finalization: &tracker.NativeFinalization{HeadSHA: head},
+						Steps: []tracker.NativeStepReceipt{
+							{Step: "agent_turn", PolicyID: "pol_active", ReviewState: stateA, Source: tracker.NativeCheckpoint{HeadSHA: head}},
+							{Step: "validation", PolicyID: "pol_active", ReviewState: stateB, Source: tracker.NativeCheckpoint{HeadSHA: otherHead}},
+						},
+					},
+				},
+			},
+			wantStarted:       true,
+			wantPrepareReview: false,
+		},
+		{
+			name:      "policy change on unchanged body and SHA without verdict schedules implementation",
+			desc:      descA,
+			noVerdict: true,
+			attempts: []tracker.NativeAttempt{
+				{
+					NativeRunData: tracker.NativeRunData{
+						AttemptID: "att-1",
+						Steps: []tracker.NativeStepReceipt{
+							{Step: "agent_turn", PolicyID: "pol_old", ReviewState: stateA, Source: tracker.NativeCheckpoint{HeadSHA: head}},
+						},
+					},
+				},
+			},
+			wantStarted:       true,
+			wantPrepareReview: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1600,9 +1687,18 @@ func TestRunExecutionNativeReviewContinuationInvalidatedByHumanAmendment(t *test
 			if err != nil {
 				t.Fatal(err)
 			}
+			var previous *progresscheck.RoundVerdict
+			if !tt.noVerdict {
+				previous = &progresscheck.RoundVerdict{
+					RoundInput: progresscheck.RoundInput{CriteriaRevision: revA, HeadSHA: head},
+					AttemptID:  "att-1",
+				}
+			}
 			exec := &reviewContinuationTestExecution{
 				testExecution: &testExecution{
 					recovery: tracker.NativeRecovery{
+						Lease:  tracker.NativeLease{PolicyID: "pol_active"},
+						Issue:  tracker.NativeIssue{Body: tt.desc},
 						Change: &tracker.NativeChangeReference{ChangeID: "chg-1", VersionID: "ver-1", HeadSHA: head},
 						ChangeDetail: &tracker.ChangeDetail{
 							Change: tracker.ChangeRequest{ID: "chg-1", CurrentVersion: "ver-1"},
@@ -1611,12 +1707,10 @@ func TestRunExecutionNativeReviewContinuationInvalidatedByHumanAmendment(t *test
 							},
 						},
 						Discussion: tt.discussion,
+						Attempts:   tt.attempts,
 					},
 				},
-				previous: &progresscheck.RoundVerdict{
-					RoundInput: progresscheck.RoundInput{CriteriaRevision: revA, HeadSHA: head},
-					AttemptID:  "att-1",
-				},
+				previous: previous,
 			}
 			_, err = r.runExecution(t.Context(), RunRequest{
 				Mode:      RunModeImplement,
