@@ -97,11 +97,12 @@ func (l *LocalGit) cleanupOwnedCheckoutScratch(
 	request RetentionRequest,
 	scratchBudget *int,
 	attempts *RemovalTotal,
+	protectedChildren map[string]struct{},
 ) (bool, bool, error) {
 	legacyRel := filepath.Join(relativePath, filepath.FromSlash(workerScratchRelativePath))
 	if dirErr := retentionDirectory(root, legacyRel); dirErr == nil {
 		legacyFull := filepath.Join(fullPath, filepath.FromSlash(workerScratchRelativePath))
-		legacyPending, legacyBudget, legacyErr := l.removeOwnedWorkspaceScratchRootWithState(ctx, root, legacyRel, legacyFull, request, attempts, scratchBudget)
+		legacyPending, legacyBudget, legacyErr := l.removeOwnedWorkspaceScratchRootWithState(ctx, root, legacyRel, legacyFull, request, attempts, scratchBudget, protectedChildren)
 		if legacyErr != nil {
 			return false, legacyBudget, legacyErr
 		}
@@ -161,11 +162,12 @@ func (l *LocalGit) removeRecordedWorktreeCheckout(
 	if !regExists {
 		return false, false, fmt.Errorf("retire owned worktree %s: worktree registration missing", cleanFullPath)
 	}
-	refCommit, err := l.verifyOwnedWorktreePublishedForFallback(ctx, root, relativePath, sourceCommonDir, record)
+	refCommit, treeEntries, err := l.verifyOwnedWorktreePublishedForFallback(ctx, root, relativePath, sourceCommonDir, record)
 	if err != nil {
 		return false, false, fmt.Errorf("retire owned worktree %s: %w", cleanFullPath, err)
 	}
-	pending, budgetExhausted, err := l.cleanupOwnedCheckoutScratch(ctx, root, relativePath, cleanFullPath, request, scratchBudget, attempts)
+	protectedScratch := trackedScratchChildrenFromTree(treeEntries)
+	pending, budgetExhausted, err := l.cleanupOwnedCheckoutScratch(ctx, root, relativePath, cleanFullPath, request, scratchBudget, attempts, protectedScratch)
 	if err != nil || pending {
 		return pending, budgetExhausted, err
 	}
@@ -290,7 +292,7 @@ func (l *LocalGit) retireOwnedWorktreeAfterGitFailure(ctx context.Context, root 
 			return fmt.Errorf("retire owned worktree %s: %w", fullPath, errors.Join(gitErr, err))
 		}
 		if regExists {
-			if _, err := l.verifyOwnedWorktreePublished(ctx, root, relativePath, sourceCommonDir, record, true); err != nil {
+			if _, _, err := l.verifyOwnedWorktreePublished(ctx, root, relativePath, sourceCommonDir, record, true); err != nil {
 				return fmt.Errorf("retire owned worktree %s: %w", fullPath, errors.Join(gitErr, err))
 			}
 		} else {
@@ -456,22 +458,23 @@ func (l *LocalGit) verifyOwnedWorktreeCommitPublished(ctx context.Context, revis
 	return nil
 }
 
-func (l *LocalGit) verifyOwnedWorktreePublishedForFallback(ctx context.Context, root *os.Root, relativePath, sourceCommonDir string, record cleanupOwnershipRecord) (string, error) {
+func (l *LocalGit) verifyOwnedWorktreePublishedForFallback(ctx context.Context, root *os.Root, relativePath, sourceCommonDir string, record cleanupOwnershipRecord) (string, map[string]fallbackTreeEntry, error) {
 	return l.verifyOwnedWorktreePublished(ctx, root, relativePath, sourceCommonDir, record, false)
 }
 
-func (l *LocalGit) verifyOwnedWorktreePublished(ctx context.Context, root *os.Root, relativePath, sourceCommonDir string, record cleanupOwnershipRecord, allowMissing bool) (string, error) {
+func (l *LocalGit) verifyOwnedWorktreePublished(ctx context.Context, root *os.Root, relativePath, sourceCommonDir string, record cleanupOwnershipRecord, allowMissing bool) (string, map[string]fallbackTreeEntry, error) {
 	if err := l.verifyOwnedWorktreeHeadPublished(ctx, sourceCommonDir, record); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	refCommit, err := l.verifiedPublishedCommitForFallback(ctx, record)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	if err := l.verifyOwnedWorktreeMatchesPublishedCommit(ctx, root, relativePath, sourceCommonDir, record.WorktreeGitDir, refCommit, allowMissing); err != nil {
-		return "", err
+	treeEntries, err := l.verifyOwnedWorktreeMatchesPublishedCommit(ctx, root, relativePath, sourceCommonDir, record.WorktreeGitDir, refCommit, allowMissing)
+	if err != nil {
+		return "", nil, err
 	}
-	return refCommit, nil
+	return refCommit, treeEntries, nil
 }
 
 func (l *LocalGit) verifyOwnedLandingWorktreePublished(ctx context.Context, root *os.Root, relativePath, sourceCommonDir string, record cleanupOwnershipRecord, allowMissing bool) (string, error) {
@@ -479,7 +482,7 @@ func (l *LocalGit) verifyOwnedLandingWorktreePublished(ctx context.Context, root
 	if err != nil {
 		return "", err
 	}
-	if err := l.verifyOwnedWorktreeMatchesPublishedCommit(ctx, root, relativePath, sourceCommonDir, record.WorktreeGitDir, refCommit, allowMissing); err != nil {
+	if _, err := l.verifyOwnedWorktreeMatchesPublishedCommit(ctx, root, relativePath, sourceCommonDir, record.WorktreeGitDir, refCommit, allowMissing); err != nil {
 		return "", err
 	}
 	return refCommit, nil
@@ -595,12 +598,15 @@ func (l *LocalGit) verifyOwnedWorktreeIndexForCommit(ctx context.Context, source
 	return treeEntries, nil
 }
 
-func (l *LocalGit) verifyOwnedWorktreeMatchesPublishedCommit(ctx context.Context, root *os.Root, relativePath, sourceCommonDir, worktreeGitDir, refCommit string, allowMissing bool) error {
+func (l *LocalGit) verifyOwnedWorktreeMatchesPublishedCommit(ctx context.Context, root *os.Root, relativePath, sourceCommonDir, worktreeGitDir, refCommit string, allowMissing bool) (map[string]fallbackTreeEntry, error) {
 	treeEntries, err := l.verifyOwnedWorktreeIndexForCommit(ctx, sourceCommonDir, worktreeGitDir, refCommit)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return l.verifyOwnedWorktreeFilesAgainstTree(ctx, root, relativePath, sourceCommonDir, treeEntries, allowMissing)
+	if err := l.verifyOwnedWorktreeFilesAgainstTree(ctx, root, relativePath, sourceCommonDir, treeEntries, allowMissing); err != nil {
+		return nil, err
+	}
+	return treeEntries, nil
 }
 
 func (l *LocalGit) verifyOwnedWorktreeFilesMatchPublishedCommit(ctx context.Context, root *os.Root, relativePath, sourceCommonDir, refCommit string, allowMissing bool) error {
@@ -1631,7 +1637,7 @@ func (l *LocalGit) removeOwnedWorkspaceJobTmp(ctx context.Context, fullPath stri
 			failures = append(failures, openErr)
 			continue
 		}
-		rootPending, rootBudget, rootErr := l.removeOwnedWorkspaceScratchRootWithState(ctx, parentRoot, filepath.Base(clean), clean, request, attempts, scratchBudget)
+		rootPending, rootBudget, rootErr := l.removeOwnedWorkspaceScratchRootWithState(ctx, parentRoot, filepath.Base(clean), clean, request, attempts, scratchBudget, nil)
 		closeErr := parentRoot.Close()
 		if rootPending {
 			pending = true
@@ -1647,7 +1653,7 @@ func (l *LocalGit) removeOwnedWorkspaceJobTmp(ctx context.Context, fullPath stri
 	return pending, budgetExhausted, errors.Join(failures...)
 }
 
-func (l *LocalGit) removeOwnedWorkspaceScratchRootWithState(ctx context.Context, parentRoot *os.Root, relDir, fullDir string, request RetentionRequest, attempts *RemovalTotal, scratchBudget *int) (pending bool, budgetExhausted bool, returnErr error) {
+func (l *LocalGit) removeOwnedWorkspaceScratchRootWithState(ctx context.Context, parentRoot *os.Root, relDir, fullDir string, request RetentionRequest, attempts *RemovalTotal, scratchBudget *int, protectedChildren map[string]struct{}) (pending bool, budgetExhausted bool, returnErr error) {
 	if scratchBudget != nil && *scratchBudget <= 0 {
 		return true, true, nil
 	}
@@ -1673,6 +1679,7 @@ func (l *LocalGit) removeOwnedWorkspaceScratchRootWithState(ctx context.Context,
 	}
 	var failures []error
 	entryPending := false
+	preservedTracked := false
 	for _, entry := range entries {
 		entryRel := filepath.Join(relDir, entry.Name())
 		entryFull := filepath.Join(fullDir, entry.Name())
@@ -1708,6 +1715,10 @@ func (l *LocalGit) removeOwnedWorkspaceScratchRootWithState(ctx context.Context,
 			entryPending = true
 			continue
 		}
+		if _, protected := protectedChildren[entry.Name()]; protected {
+			preservedTracked = true
+			continue
+		}
 		if removeErr := removeRetentionPath(parentRoot, entryRel, attempts); removeErr != nil {
 			entryPending = true
 			failures = append(failures, removeErr)
@@ -1717,6 +1728,9 @@ func (l *LocalGit) removeOwnedWorkspaceScratchRootWithState(ctx context.Context,
 		return true, false, errors.Join(failures...)
 	}
 	if !eof {
+		if len(protectedChildren) > 0 {
+			return true, true, errors.Join(failures...)
+		}
 		empty, emptyErr := dirEmpty(parentRoot, relDir)
 		if emptyErr != nil {
 			return true, false, errors.Join(append(failures, emptyErr)...)
@@ -1726,6 +1740,9 @@ func (l *LocalGit) removeOwnedWorkspaceScratchRootWithState(ctx context.Context,
 		}
 		l.releaseScratchPager(fullDir)
 	} else if reused {
+		if len(protectedChildren) > 0 {
+			return true, false, errors.Join(failures...)
+		}
 		empty, emptyErr := dirEmpty(parentRoot, relDir)
 		if emptyErr != nil {
 			return true, false, errors.Join(append(failures, emptyErr)...)
@@ -1741,8 +1758,140 @@ func (l *LocalGit) removeOwnedWorkspaceScratchRootWithState(ctx context.Context,
 	if len(pids) > 0 {
 		return true, false, errors.Join(failures...)
 	}
+	if preservedTracked {
+		return false, false, errors.Join(failures...)
+	}
 	if removeErr := parentRoot.Remove(relDir); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
 		return true, false, errors.Join(append(failures, removeErr)...)
 	}
 	return false, false, errors.Join(failures...)
+}
+
+func trackedScratchChildrenFromTree(treeEntries map[string]fallbackTreeEntry) map[string]struct{} {
+	var protected map[string]struct{}
+	prefix := workerScratchRelativePath + "/"
+	for rel := range treeEntries {
+		rest, ok := strings.CutPrefix(rel, prefix)
+		if !ok || rest == "" {
+			continue
+		}
+		child, _, _ := strings.Cut(rest, "/")
+		if child == "" {
+			continue
+		}
+		if protected == nil {
+			protected = make(map[string]struct{})
+		}
+		protected[child] = struct{}{}
+	}
+	return protected
+}
+
+func addTrackedScratchChildrenFromNULList(protected map[string]struct{}, output string) map[string]struct{} {
+	prefix := workerScratchRelativePath + "/"
+	for _, raw := range strings.Split(output, "\x00") {
+		if raw == "" {
+			continue
+		}
+		rest, ok := strings.CutPrefix(raw, prefix)
+		if !ok || rest == "" {
+			continue
+		}
+		child, _, _ := strings.Cut(rest, "/")
+		if child == "" {
+			continue
+		}
+		if protected == nil {
+			protected = make(map[string]struct{})
+		}
+		protected[child] = struct{}{}
+	}
+	return protected
+}
+
+func (l *LocalGit) trackedInCheckoutScratchChildren(ctx context.Context, sourceCommonDir string, record cleanupOwnershipRecord) (protected map[string]struct{}, returnErr error) {
+	adminParent := filepath.Join(filepath.Clean(sourceCommonDir), "worktrees")
+	adminRoot, err := os.OpenRoot(adminParent)
+	if err != nil {
+		return nil, fmt.Errorf("open worktrees admin dir for scratch check: %w", err)
+	}
+	defer func() {
+		returnErr = errors.Join(returnErr, adminRoot.Close())
+	}()
+	adminName := filepath.Base(filepath.Clean(record.WorktreeGitDir))
+	indexInfo, err := adminRoot.Lstat(filepath.Join(adminName, "index"))
+	if err != nil {
+		return nil, fmt.Errorf("inspect worktree index for scratch check: %w", err)
+	}
+	if !indexInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("worktree index for scratch check is not a regular file")
+	}
+	indexPath := filepath.Join(filepath.Clean(record.WorktreeGitDir), "index")
+	indexOut, err := gitexec.WithEnv(ctx, l.sourceRoot, []string{"GIT_INDEX_FILE=" + indexPath}, "ls-files", "-z", "--", workerScratchRelativePath)
+	if err != nil {
+		return nil, fmt.Errorf("inspect worktree index scratch entries: %w", err)
+	}
+	protected = addTrackedScratchChildrenFromNULList(protected, indexOut)
+
+	commits := make([]string, 0, 2)
+	seenCommits := make(map[string]struct{}, 2)
+	addCommit := func(rev string) {
+		shaOut, revErr := l.runGit(ctx, "rev-parse", "--verify", rev+"^{commit}")
+		if revErr != nil {
+			return
+		}
+		sha := strings.TrimSpace(shaOut)
+		if sha == "" {
+			return
+		}
+		if _, dup := seenCommits[sha]; dup {
+			return
+		}
+		seenCommits[sha] = struct{}{}
+		commits = append(commits, sha)
+	}
+	headRel := filepath.Join(adminName, "HEAD")
+	if headInfo, headErr := adminRoot.Lstat(headRel); headErr == nil && headInfo.Mode().IsRegular() {
+		if data, readErr := adminRoot.ReadFile(headRel); readErr == nil {
+			rawHead := strings.TrimSpace(string(data))
+			if refName, ok := strings.CutPrefix(rawHead, "ref:"); ok {
+				refName = strings.TrimSpace(refName)
+				if refName != "" {
+					addCommit(refName)
+				}
+			} else if rawHead != "" {
+				addCommit(rawHead)
+			}
+		}
+	}
+	if len(commits) == 0 {
+		logRel := filepath.Join(adminName, "logs", "HEAD")
+		if logInfo, logErr := adminRoot.Lstat(logRel); logErr == nil && logInfo.Mode().IsRegular() {
+			if data, readErr := adminRoot.ReadFile(logRel); readErr == nil {
+				if lastLine := lastNonEmptyReflogLine(string(data)); lastLine != "" {
+					if fields := strings.Fields(lastLine); len(fields) >= 2 {
+						addCommit(fields[1])
+					}
+				}
+			}
+		}
+	}
+	if record.Branch != "" {
+		branchRef := record.Branch
+		if !strings.HasPrefix(branchRef, "refs/") {
+			branchRef = "refs/heads/" + branchRef
+		}
+		addCommit(branchRef)
+	}
+	if len(commits) == 0 {
+		return nil, fmt.Errorf("resolve worktree commit for scratch check: no valid HEAD, reflog, or branch commit")
+	}
+	for _, sha := range commits {
+		treeOut, treeErr := l.runGit(ctx, "ls-tree", "-r", "--name-only", "-z", sha, "--", workerScratchRelativePath)
+		if treeErr != nil {
+			return nil, fmt.Errorf("inspect worktree tree %s scratch entries: %w", sha, treeErr)
+		}
+		protected = addTrackedScratchChildrenFromNULList(protected, treeOut)
+	}
+	return protected, nil
 }

@@ -1399,15 +1399,18 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		t.Parallel()
 		backend := retentionBackend(t)
 		const (
-			publishedTmpInput       = "published tmp input\n"
-			publishedWorkerTmpInput = "published worker-tmp input\n"
-			editedTmpInput          = "unpublished tmp edit\n"
-			editedWorkerTmpInput    = "unpublished worker-tmp edit\n"
+			publishedTmpInput        = "published tmp input\n"
+			publishedWorkerTmpInput  = "published worker-tmp input\n"
+			publishedAttemptOldInput = "published attempt-old input\n"
+			editedTmpInput           = "unpublished tmp edit\n"
+			editedWorkerTmpInput     = "unpublished worker-tmp edit\n"
+			editedAttemptOldInput    = "unpublished attempt-old edit\n"
 		)
 		trackedDetentFiles := map[string]string{
-			filepath.Join(".detent", "notes.md"):                "published human note\n",
-			filepath.Join(".detent", "tmp", "input.txt"):        publishedTmpInput,
-			filepath.Join(".detent", "worker-tmp", "input.txt"): publishedWorkerTmpInput,
+			filepath.Join(".detent", "notes.md"):                               "published human note\n",
+			filepath.Join(".detent", "tmp", "input.txt"):                       publishedTmpInput,
+			filepath.Join(".detent", "worker-tmp", "input.txt"):                publishedWorkerTmpInput,
+			filepath.Join(".detent", "worker-tmp", "attempt-old", "input.txt"): publishedAttemptOldInput,
 		}
 		for rel, content := range trackedDetentFiles {
 			full := filepath.Join(backend.sourceRoot, rel)
@@ -1418,7 +1421,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		runGit(t, backend.sourceRoot, "add", "-f", ".detent/notes.md", ".detent/tmp/input.txt", ".detent/worker-tmp/input.txt")
+		runGit(t, backend.sourceRoot, "add", "-f", ".detent/notes.md", ".detent/tmp/input.txt", ".detent/worker-tmp/input.txt", ".detent/worker-tmp/attempt-old/input.txt")
 		runGit(t, backend.sourceRoot, "commit", "-m", "add published detent files")
 		attachBareOrigin(t, backend.sourceRoot)
 		t.Cleanup(func() { _ = os.RemoveAll(workerScratchGroup(backend.root)) })
@@ -1433,6 +1436,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		}
 		checkoutTmpInput := filepath.Join(info.Path, ".detent", "tmp", "input.txt")
 		checkoutWorkerTmpInput := filepath.Join(info.Path, ".detent", "worker-tmp", "input.txt")
+		checkoutAttemptOldInput := filepath.Join(info.Path, ".detent", "worker-tmp", "attempt-old", "input.txt")
 		checkoutWorkerTmpScratch := filepath.Join(info.Path, ".detent", "worker-tmp", "scratch.txt")
 		retentionFixture(t, filepath.Join(info.Path, ".detent", "tmp", "scratch.txt"), now.Add(-2*time.Hour))
 		retentionFixture(t, checkoutWorkerTmpScratch, now.Add(-2*time.Hour))
@@ -1571,6 +1575,63 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		if err := os.WriteFile(checkoutWorkerTmpInput, []byte(publishedWorkerTmpInput), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.WriteFile(checkoutAttemptOldInput, []byte(editedAttemptOldInput), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		restarted, _ = newRestarted()
+		totals, err = restarted.SweepRetention(t.Context(), request)
+		if !errors.Is(err, ErrWorkspacePreserved) {
+			t.Fatalf("SweepRetention() with edited .detent/worker-tmp/attempt-old/input.txt error = %v, want ErrWorkspacePreserved", err)
+		}
+		if totals.Workspaces.Count != 0 || totals.Ownership.Count != 0 {
+			t.Fatalf("expected zero workspace/ownership reclamation while .detent/worker-tmp/attempt-old/input.txt is edited, got %+v", totals)
+		}
+		if got, readErr := os.ReadFile(checkoutAttemptOldInput); readErr != nil || string(got) != editedAttemptOldInput {
+			t.Fatalf("edited .detent/worker-tmp/attempt-old/input.txt lost or changed during sweep: content=%q err=%v", string(got), readErr)
+		}
+		if _, err := os.Stat(checkoutWorkerTmpScratch); err != nil {
+			t.Fatalf("expected .detent/worker-tmp scratch to remain untouched while tracked attempt file is edited: %v", err)
+		}
+		if _, err := os.Stat(record.WorktreeGitDir); err != nil {
+			t.Fatalf("matching git registration removed despite edited .detent/worker-tmp/attempt-old/input.txt: %v", err)
+		}
+
+		if err := os.WriteFile(checkoutAttemptOldInput, []byte(publishedAttemptOldInput), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		liveAttemptDir := filepath.Join(info.Path, ".detent", "worker-tmp", "attempt-live")
+		retentionFixture(t, filepath.Join(liveAttemptDir, "live.tmp"), now.Add(-2*time.Hour))
+		liveRequest := request
+		liveRequest.ScratchState = func(_ context.Context, path string) (bool, bool, error) {
+			if filepath.Clean(path) == filepath.Clean(liveAttemptDir) {
+				return true, false, nil
+			}
+			return true, true, nil
+		}
+		restarted, _ = newRestarted()
+		totals, err = restarted.SweepRetention(t.Context(), liveRequest)
+		if !errors.Is(err, ErrWorkspacePreserved) {
+			t.Fatalf("SweepRetention() during partial cleanup with live attempt error = %v, want ErrWorkspacePreserved for replacement directories", err)
+		}
+		if totals.Workspaces.Count != 0 || totals.Ownership.Count != 0 {
+			t.Fatalf("expected checkout and ownership preserved while attempt-live is nonterminal, got %+v", totals)
+		}
+		if got, readErr := os.ReadFile(checkoutWorkerTmpInput); readErr != nil || string(got) != publishedWorkerTmpInput {
+			t.Fatalf("tracked .detent/worker-tmp/input.txt lost or changed during partial scratch cleanup: content=%q err=%v", string(got), readErr)
+		}
+		if got, readErr := os.ReadFile(checkoutAttemptOldInput); readErr != nil || string(got) != publishedAttemptOldInput {
+			t.Fatalf("tracked .detent/worker-tmp/attempt-old/input.txt lost or changed during partial scratch cleanup: content=%q err=%v", string(got), readErr)
+		}
+		if _, err := os.Stat(liveAttemptDir); err != nil {
+			t.Fatalf("nonterminal attempt-live removed during partial scratch cleanup: %v", err)
+		}
+		if _, err := os.Stat(checkoutWorkerTmpScratch); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("expected untracked .detent/worker-tmp/scratch.txt to be removed during partial cleanup: %v", err)
+		}
+		if _, err := os.Stat(record.WorktreeGitDir); err != nil {
+			t.Fatalf("matching git registration removed while attempt-live is nonterminal: %v", err)
+		}
+
 		scratchPath, err = PrepareWorkerScratch(t.Context(), info.Path)
 		if err != nil {
 			t.Fatalf("PrepareWorkerScratch() error = %v", err)
@@ -1600,7 +1661,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		if got, readErr := os.ReadFile(staleTmpKeepPath); readErr != nil || string(got) != staleTmpKeepContent {
 			t.Fatalf("replacement .detent/tmp/keep.txt lost or changed: content=%q err=%v", string(got), readErr)
 		}
-		if totals.Workspaces.Count != 1 || totals.Workspaces.Bytes == 0 || totals.Attempts.Count != 3 || totals.Attempts.Bytes == 0 || totals.Ownership.Count != 1 {
+		if totals.Workspaces.Count != 1 || totals.Workspaces.Bytes == 0 || totals.Attempts.Count != 2 || totals.Attempts.Bytes == 0 || totals.Ownership.Count != 1 {
 			t.Fatalf("unexpected local cleanup reporting totals: %+v", totals)
 		}
 		assertGitFailurePrecedesReclamation(t, logs.String())

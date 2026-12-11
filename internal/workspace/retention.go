@@ -1217,40 +1217,52 @@ func (l *LocalGit) sweepAttempts(ctx context.Context, root *os.Root, rootEntries
 			return err
 		}
 	}
-	var parents []string
+	var parents []scratchParent
 	for _, entry := range rootEntries {
 		if !entry.IsDir() || entry.Name() == ".detent" {
 			continue
 		}
-		if !l.ownedInCheckoutScratchWorkspace(root, entry.Name(), sourceCommonDir) {
+		record, ok := l.ownedInCheckoutScratchWorkspace(root, entry.Name(), sourceCommonDir)
+		if !ok {
 			continue
 		}
-		parents = append(parents, filepath.Join(entry.Name(), workerScratchRelativePath))
+		parents = append(parents, scratchParent{
+			relPath: filepath.Join(entry.Name(), workerScratchRelativePath),
+			record:  record,
+		})
 	}
-	failures := []error{l.sweepScratchParents(ctx, root, l.root, parents, request, scratchBudget, total)}
+	failures := []error{l.sweepScratchParents(ctx, root, l.root, sourceCommonDir, parents, request, scratchBudget, total)}
 	failures = append(failures, l.sweepExternalScratch(ctx, request, scratchBudget, total))
 	return errors.Join(failures...)
 }
 
-func (l *LocalGit) ownedInCheckoutScratchWorkspace(root *os.Root, dirName, sourceCommonDir string) bool {
+type scratchParent struct {
+	relPath string
+	record  cleanupOwnershipRecord
+}
+
+func (l *LocalGit) ownedInCheckoutScratchWorkspace(root *os.Root, dirName, sourceCommonDir string) (cleanupOwnershipRecord, bool) {
 	if sourceCommonDir == "" {
-		return false
+		return cleanupOwnershipRecord{}, false
 	}
 	fullPath := filepath.Join(l.root, dirName)
 	recordRel := cleanupOwnershipRecordRelativePath(fullPath)
 	record, err := l.readOwnershipRecord(recordRel)
 	if err != nil {
-		return false
+		return cleanupOwnershipRecord{}, false
 	}
 	if !l.validOwnershipRecordWithSource(recordRel, record, sourceCommonDir) || record.WorktreeGitDir == "" || record.WorktreeIdentity == "" {
-		return false
+		return cleanupOwnershipRecord{}, false
 	}
 	regExists, err := verifyOwnedWorktreeRegistration(sourceCommonDir, record.WorktreeGitDir, fullPath, record.WorktreeIdentity)
 	if err != nil || !regExists {
-		return false
+		return cleanupOwnershipRecord{}, false
 	}
 	gitFileExists, err := verifyCheckoutGitFile(root, dirName, fullPath, record.WorktreeGitDir)
-	return err == nil && gitFileExists
+	if err != nil || !gitFileExists {
+		return cleanupOwnershipRecord{}, false
+	}
+	return record, true
 }
 
 // sweepExternalScratch sweeps the OS temp scratch of every workspace under
@@ -1290,34 +1302,34 @@ func (l *LocalGit) sweepScratchBase(ctx context.Context, base string, request Re
 	if err != nil {
 		return err
 	}
-	var parents []string
+	var parents []scratchParent
 	for _, entry := range entries {
 		if entry.IsDir() {
-			parents = append(parents, entry.Name())
+			parents = append(parents, scratchParent{relPath: entry.Name()})
 		}
 	}
-	err = l.sweepScratchParents(ctx, root, group, parents, request, scratchBudget, total)
+	err = l.sweepScratchParents(ctx, root, group, "", parents, request, scratchBudget, total)
 	for _, parent := range parents {
-		if _, statErr := os.Lstat(filepath.Join(l.root, parent)); !errors.Is(statErr, fs.ErrNotExist) {
+		if _, statErr := os.Lstat(filepath.Join(l.root, parent.relPath)); !errors.Is(statErr, fs.ErrNotExist) {
 			continue
 		}
-		if empty, readErr := dirEmpty(root, parent); readErr != nil || !empty {
+		if empty, readErr := dirEmpty(root, parent.relPath); readErr != nil || !empty {
 			continue
 		}
-		if removeErr := root.Remove(parent); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+		if removeErr := root.Remove(parent.relPath); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
 			err = errors.Join(err, removeErr)
 		}
 	}
 	return err
 }
 
-func (l *LocalGit) sweepScratchParents(ctx context.Context, root *os.Root, base string, parents []string, request RetentionRequest, scratchBudget *int, total *RemovalTotal) error {
+func (l *LocalGit) sweepScratchParents(ctx context.Context, root *os.Root, base, sourceCommonDir string, parents []scratchParent, request RetentionRequest, scratchBudget *int, total *RemovalTotal) error {
 	var failures []error
 	for _, parent := range parents {
 		if scratchBudget != nil && *scratchBudget <= 0 {
 			break
 		}
-		if err := retentionDirectory(root, parent); err != nil {
+		if err := retentionDirectory(root, parent.relPath); err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
 				failures = append(failures, err)
 			}
@@ -1327,8 +1339,8 @@ func (l *LocalGit) sweepScratchParents(ctx context.Context, root *os.Root, base 
 		if scratchBudget != nil && *scratchBudget < limit {
 			limit = *scratchBudget
 		}
-		fullParent := filepath.Join(base, parent)
-		attempts, _, eof, err := l.scratchBasePager(fullParent).nextPage(root, filepath.ToSlash(parent), limit, false)
+		fullParent := filepath.Join(base, parent.relPath)
+		attempts, _, eof, err := l.scratchBasePager(fullParent).nextPage(root, filepath.ToSlash(parent.relPath), limit, false)
 		if l.onRetentionDirPage != nil {
 			l.onRetentionDirPage(fullParent, len(attempts))
 		}
@@ -1345,11 +1357,16 @@ func (l *LocalGit) sweepScratchParents(ctx context.Context, root *os.Root, base 
 		if scratchBudget != nil {
 			*scratchBudget = max(0, *scratchBudget-len(attempts))
 		}
+		var (
+			protectedLoaded   bool
+			protectedChildren map[string]struct{}
+			protectedErr      error
+		)
 		for _, attempt := range attempts {
 			if !attempt.IsDir() || !strings.HasPrefix(attempt.Name(), "attempt-") {
 				continue
 			}
-			path := filepath.Join(parent, attempt.Name())
+			path := filepath.Join(parent.relPath, attempt.Name())
 			registered, terminal, err := request.ScratchState(ctx, filepath.Join(base, path))
 			if err != nil {
 				failures = append(failures, err)
@@ -1370,6 +1387,19 @@ func (l *LocalGit) sweepScratchParents(ctx context.Context, root *os.Root, base 
 			}
 			if len(pids) > 0 {
 				continue
+			}
+			if parent.record.Path != "" {
+				if !protectedLoaded {
+					protectedLoaded = true
+					protectedChildren, protectedErr = l.trackedInCheckoutScratchChildren(ctx, sourceCommonDir, parent.record)
+				}
+				if protectedErr != nil {
+					failures = append(failures, protectedErr)
+					break
+				}
+				if _, protected := protectedChildren[attempt.Name()]; protected {
+					continue
+				}
 			}
 			if err := removeRetentionPath(root, path, total); err != nil {
 				failures = append(failures, fmt.Errorf("remove scratch %s: %w", path, err))
