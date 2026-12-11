@@ -394,7 +394,7 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
             <label className="grid gap-2 text-sm">Project
               <NativeSelect aria-label="Project" value={assistProject} onValueChange={setAssistProject} options={[{ value: "", label: "All projects" }, ...writableProjects.map((project) => ({ value: project.id, label: project.name }))]} />
             </label>
-            <RunnerSetupSteps {...assistInput(assistProject)} />
+            {assistOpen ? <RunnerSetupSteps {...assistInput(assistProject)} /> : null}
           </DialogPanel>
           <DialogFooter>
             <Button variant="outline" onClick={() => setAssistOpen(false)}>Cancel</Button>
