@@ -36,7 +36,20 @@ context=scheduled-full-ci
 if [ "$branch" = develop ]; then context=develop-full-ci; fi
 
 log_dir="$(mktemp -d "${TMPDIR:-/tmp}/detent-sprite-fanout.XXXXXX")"
-passed_lanes="$(gh api "repos/$repository/commits/$sha/status" --jq '[.statuses[] | select(.state == "success") | .context] | .[]' 2>/dev/null || true)"
+now="$(date -u +%s)"
+status_json="$(gh api "repos/$repository/commits/$sha/status" 2>/dev/null || true)"
+passed_lanes=""
+if [ -n "$status_json" ]; then
+  passed_lanes="$(jq -r --argjson now "$now" '
+    (.statuses // [])[]
+    | select(
+        .state == "success"
+        and ((.created_at | strings | fromdateiso8601?) as $ts
+             | $ts != null and $ts <= $now and $ts >= ($now - 86400))
+      )
+    | .context
+  ' <<< "$status_json" 2>/dev/null || true)"
+fi
 echo "Fan-out validating $branch @ $sha across 6 Sprites:"
 for idx in "${!sprites[@]}"; do
   lane_ctx="sprite-ci/${modes[$idx]}"

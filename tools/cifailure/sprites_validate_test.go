@@ -1,11 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReleaseValidateSpritesPublishesPlatformStatus(t *testing.T) {
@@ -15,11 +18,40 @@ func TestReleaseValidateSpritesPublishesPlatformStatus(t *testing.T) {
 	}
 	scriptPath := filepath.Join(root, "scripts", "release-validate-sprites.sh")
 	sha := strings.Repeat("a", 40)
+	allModes := []string{"app-browser", "full-1", "full-2", "lint-build", "race-1", "race-2"}
+	now := time.Now().UTC()
+	freshAt := now.Add(-1 * time.Hour).Format(time.RFC3339)
+	expiredAt := now.Add(-25 * time.Hour).Format(time.RFC3339)
+
+	statusesFor := func(modeTimes map[string]string) []map[string]any {
+		statuses := make([]map[string]any, 0, len(modeTimes))
+		for mode, createdAt := range modeTimes {
+			statuses = append(statuses, map[string]any{
+				"context":    "sprite-ci/" + mode,
+				"state":      "success",
+				"created_at": createdAt,
+			})
+		}
+		return statuses
+	}
+
+	allExpired := map[string]string{}
+	mixedFreshAndExpired := map[string]string{}
+	for _, mode := range allModes {
+		allExpired[mode] = expiredAt
+		if mode == "lint-build" {
+			mixedFreshAndExpired[mode] = expiredAt
+		} else {
+			mixedFreshAndExpired[mode] = freshAt
+		}
+	}
 
 	for _, tt := range []struct {
 		name             string
 		branch           string
 		failMode         string
+		existingStatuses []map[string]any
+		wantRunModes     []string
 		wantContext      string
 		wantState        string
 		wantDispatch     bool
@@ -28,6 +60,7 @@ func TestReleaseValidateSpritesPublishesPlatformStatus(t *testing.T) {
 		{
 			name:         "release branch success publishes scheduled and platform statuses and dispatches finalizer",
 			branch:       "release/v1.2",
+			wantRunModes: allModes,
 			wantContext:  "scheduled-full-ci",
 			wantState:    "success",
 			wantDispatch: true,
@@ -35,6 +68,7 @@ func TestReleaseValidateSpritesPublishesPlatformStatus(t *testing.T) {
 		{
 			name:         "develop branch success publishes develop and platform statuses without dispatching finalizer",
 			branch:       "develop",
+			wantRunModes: allModes,
 			wantContext:  "develop-full-ci",
 			wantState:    "success",
 			wantDispatch: false,
@@ -43,20 +77,53 @@ func TestReleaseValidateSpritesPublishesPlatformStatus(t *testing.T) {
 			name:             "lane failure publishes failure for both statuses without dispatching finalizer",
 			branch:           "release/v1.2",
 			failMode:         "lint-build",
+			wantRunModes:     allModes,
 			wantContext:      "scheduled-full-ci",
 			wantState:        "failure",
 			wantDispatch:     false,
 			wantScriptFailed: true,
+		},
+		{
+			name:             "expired green lane statuses are rerun instead of renewing platform status",
+			branch:           "release/v1.2",
+			failMode:         "lint-build",
+			existingStatuses: statusesFor(allExpired),
+			wantRunModes:     allModes,
+			wantContext:      "scheduled-full-ci",
+			wantState:        "failure",
+			wantDispatch:     false,
+			wantScriptFailed: true,
+		},
+		{
+			name:             "fresh green lane statuses are skipped while expired lanes rerun",
+			branch:           "release/v1.2",
+			existingStatuses: statusesFor(mixedFreshAndExpired),
+			wantRunModes:     []string{"lint-build"},
+			wantContext:      "scheduled-full-ci",
+			wantState:        "success",
+			wantDispatch:     true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			binDir := t.TempDir()
 			tmpDir := t.TempDir()
 			ghLog := filepath.Join(tmpDir, "gh.log")
+			flyLog := filepath.Join(tmpDir, "fly.log")
+			statusFile := filepath.Join(tmpDir, "status.json")
+
+			statusPayload, err := json.Marshal(map[string]any{
+				"statuses": tt.existingStatuses,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(statusFile, statusPayload, 0o600); err != nil {
+				t.Fatal(err)
+			}
 
 			gitStub := "#!/usr/bin/env bash\nset -euo pipefail\ncase \"${1:-}\" in\n  rev-parse)\n    if [ \"${2:-}\" = \"--show-toplevel\" ]; then printf '%s\\n' \"$FIXTURE_ROOT\"; else printf '%s\\n' \"$FIXTURE_SHA\"; fi\n    ;;\n  fetch)\n    exit 0\n    ;;\n  *)\n    exit 0\n    ;;\nesac\n"
-			ghStub := "#!/usr/bin/env bash\nset -euo pipefail\nif [ \"${1:-}\" = \"repo\" ] && [ \"${2:-}\" = \"view\" ]; then\n  printf 'example-org/example-project\\n'\n  exit 0\nfi\nif [ \"${1:-}\" = \"api\" ] && [ \"${2:-}\" != \"-X\" ]; then\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"$FIXTURE_GH_LOG\"\n"
-			flyStub := "#!/usr/bin/env bash\nset -euo pipefail\nfor arg in \"$@\"; do\n  if [ -n \"$FIXTURE_FAIL_MODE\" ] && [ \"$arg\" = \"DETENT_MODE=$FIXTURE_FAIL_MODE\" ]; then\n    exit 1\n  fi\ndone\n"
+			ghStub := "#!/usr/bin/env bash\nset -euo pipefail\nif [ \"${1:-}\" = \"repo\" ] && [ \"${2:-}\" = \"view\" ]; then\n  printf 'example-org/example-project\\n'\n  exit 0\nfi\nif [ \"${1:-}\" = \"api\" ] && [ \"${2:-}\" != \"-X\" ]; then\n  if [ \"${3:-}\" = \"--jq\" ]; then\n    jq -r \"$4\" \"$FIXTURE_STATUS_FILE\"\n  else\n    cat \"$FIXTURE_STATUS_FILE\"\n  fi\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"$FIXTURE_GH_LOG\"\n"
+			flyStub := "#!/usr/bin/env bash\nset -euo pipefail\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    DETENT_MODE=*)\n      mode=\"${arg#DETENT_MODE=}\"\n      printf '%s\\n' \"$mode\" >> \"$FIXTURE_FLY_LOG\"\n      if [ -n \"$FIXTURE_FAIL_MODE\" ] && [ \"$mode\" = \"$FIXTURE_FAIL_MODE\" ]; then\n        exit 1\n      fi\n      ;;\n  esac\ndone\n"
 
 			for name, body := range map[string]string{
 				"git": gitStub,
@@ -76,11 +143,28 @@ func TestReleaseValidateSpritesPublishesPlatformStatus(t *testing.T) {
 				"FIXTURE_ROOT="+root,
 				"FIXTURE_SHA="+sha,
 				"FIXTURE_GH_LOG="+ghLog,
+				"FIXTURE_FLY_LOG="+flyLog,
+				"FIXTURE_STATUS_FILE="+statusFile,
 				"FIXTURE_FAIL_MODE="+tt.failMode,
 			)
 			output, err := cmd.CombinedOutput()
 			if (err != nil) != tt.wantScriptFailed {
 				t.Fatalf("script err=%v, wantFailed=%v\noutput:\n%s", err, tt.wantScriptFailed, output)
+			}
+
+			var gotRunModes []string
+			if rawFly, err := os.ReadFile(flyLog); err == nil {
+				for line := range strings.SplitSeq(strings.TrimSpace(string(rawFly)), "\n") {
+					if line != "" {
+						gotRunModes = append(gotRunModes, line)
+					}
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("read fly log: %v", err)
+			}
+			slices.Sort(gotRunModes)
+			if !slices.Equal(gotRunModes, tt.wantRunModes) {
+				t.Fatalf("ran modes=%v, want=%v\noutput:\n%s", gotRunModes, tt.wantRunModes, output)
 			}
 
 			rawLog, err := os.ReadFile(ghLog)
