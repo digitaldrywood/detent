@@ -636,19 +636,15 @@ func (l *LocalGit) verifyOwnedWorktreeFilesAgainstTree(ctx context.Context, root
 		if rel == "" || rel == ".git" {
 			return nil
 		}
-		if isDisposableRuntimeDir(rel) && d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
-			return fs.SkipDir
-		}
-		if d.IsDir() {
-			if expected, ok := treeEntries[rel]; ok && expected.mode == "160000" && expected.objType == "commit" {
-				subEntries, err := fs.ReadDir(root.FS(), walkPath)
-				if err != nil {
-					return fmt.Errorf("%w: inspect submodule directory %s: %w", ErrWorkspacePreserved, rel, err)
-				}
-				if len(subEntries) > 0 {
-					return fmt.Errorf("%w: checkout contains initialized or non-empty submodule %s", ErrWorkspacePreserved, rel)
+		if d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
+			if expected, ok := treeEntries[rel]; ok {
+				if err := verifyOwnedWorktreeTrackedEntry(ctx, root, walkPath, rel, sourceCommonDir, checkoutPath, expected, fs.ModeDir, verifier); err != nil {
+					return err
 				}
 				seenFiles[rel] = struct{}{}
+				return fs.SkipDir
+			}
+			if isDisposableRuntimeDir(rel) {
 				return fs.SkipDir
 			}
 			return nil
@@ -657,47 +653,119 @@ func (l *LocalGit) verifyOwnedWorktreeFilesAgainstTree(ctx context.Context, root
 		if !ok {
 			return fmt.Errorf("%w: checkout contains unpublished file %s", ErrWorkspacePreserved, rel)
 		}
-		if expected.objType != "blob" {
-			return fmt.Errorf("%w: checkout entry %s has non-blob git object %s", ErrWorkspacePreserved, rel, expected.objType)
-		}
-		localPath := filepath.FromSlash(walkPath)
-		if d.Type()&fs.ModeSymlink != 0 {
-			if expected.mode != "120000" {
-				return fmt.Errorf("%w: checkout symlink %s does not match published tree", ErrWorkspacePreserved, rel)
-			}
-			target, err := root.Readlink(localPath)
-			if err != nil {
-				return fmt.Errorf("%w: read symlink %s: %w", ErrWorkspacePreserved, rel, err)
-			}
-			if int64(len(target)) != expected.size {
-				return fmt.Errorf("%w: checkout symlink %s has unpublished target", ErrWorkspacePreserved, rel)
-			}
-			if err := verifySymlinkTargetBlob(ctx, sourceCommonDir, target, expected.sha); err != nil {
-				return fmt.Errorf("%w: checkout symlink %s has unpublished target: %w", ErrWorkspacePreserved, rel, err)
-			}
-			seenFiles[rel] = struct{}{}
-			return nil
-		}
-		if !d.Type().IsRegular() || (expected.mode != "100644" && expected.mode != "100755") {
-			return fmt.Errorf("%w: checkout entry %s does not match published file type", ErrWorkspacePreserved, rel)
-		}
-		if err := verifyRegularFileBlob(ctx, root, localPath, rel, expected.mode, expected.sha, sourceCommonDir, checkoutPath, verifier); err != nil {
-			return fmt.Errorf("%w: checkout file %s has unpublished modifications: %w", ErrWorkspacePreserved, rel, err)
+		if err := verifyOwnedWorktreeTrackedEntry(ctx, root, walkPath, rel, sourceCommonDir, checkoutPath, expected, d.Type(), verifier); err != nil {
+			return err
 		}
 		seenFiles[rel] = struct{}{}
 		return nil
 	}); err != nil {
 		return err
 	}
+	for rel, expected := range treeEntries {
+		if !isDisposableRuntimePath(rel) {
+			continue
+		}
+		if err := verifyOwnedWorktreeDisposableTrackedEntry(ctx, root, relativePath, rel, sourceCommonDir, checkoutPath, expected, allowMissing, verifier, seenFiles); err != nil {
+			return err
+		}
+	}
 	if !allowMissing {
 		for rel := range treeEntries {
-			if isDisposableRuntimePath(rel) {
-				continue
-			}
 			if _, ok := seenFiles[rel]; !ok {
 				return fmt.Errorf("%w: checkout is missing published file %s", ErrWorkspacePreserved, rel)
 			}
 		}
+	}
+	return nil
+}
+
+func verifyOwnedWorktreeDisposableTrackedEntry(
+	ctx context.Context,
+	root *os.Root,
+	relativePath, rel, sourceCommonDir, checkoutPath string,
+	expected fallbackTreeEntry,
+	allowMissing bool,
+	verifier *gitBatchHashVerifier,
+	seenFiles map[string]struct{},
+) error {
+	dir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(rel)))
+	if dir != "." && dir != "" {
+		parentRel := filepath.Join(relativePath, filepath.FromSlash(dir))
+		if err := retentionDirectory(root, parentRel); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				if allowMissing {
+					return nil
+				}
+				return fmt.Errorf("%w: checkout is missing published file %s", ErrWorkspacePreserved, rel)
+			}
+			return fmt.Errorf("%w: inspect checkout parent for %s: %w", ErrWorkspacePreserved, rel, err)
+		}
+	}
+	localPath := filepath.Join(relativePath, filepath.FromSlash(rel))
+	info, err := root.Lstat(localPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		if allowMissing {
+			return nil
+		}
+		return fmt.Errorf("%w: checkout is missing published file %s", ErrWorkspacePreserved, rel)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: inspect checkout file %s: %w", ErrWorkspacePreserved, rel, err)
+	}
+	walkPath := filepath.ToSlash(localPath)
+	if err := verifyOwnedWorktreeTrackedEntry(ctx, root, walkPath, rel, sourceCommonDir, checkoutPath, expected, info.Mode(), verifier); err != nil {
+		return err
+	}
+	seenFiles[rel] = struct{}{}
+	return nil
+}
+
+func verifyOwnedWorktreeTrackedEntry(
+	ctx context.Context,
+	root *os.Root,
+	walkPath, rel, sourceCommonDir, checkoutPath string,
+	expected fallbackTreeEntry,
+	mode fs.FileMode,
+	verifier *gitBatchHashVerifier,
+) error {
+	if mode.IsDir() {
+		if expected.mode == "160000" && expected.objType == "commit" {
+			subEntries, err := fs.ReadDir(root.FS(), walkPath)
+			if err != nil {
+				return fmt.Errorf("%w: inspect submodule directory %s: %w", ErrWorkspacePreserved, rel, err)
+			}
+			if len(subEntries) > 0 {
+				return fmt.Errorf("%w: checkout contains initialized or non-empty submodule %s", ErrWorkspacePreserved, rel)
+			}
+			return nil
+		}
+		return fmt.Errorf("%w: checkout entry %s does not match published file type", ErrWorkspacePreserved, rel)
+	}
+	if expected.objType != "blob" {
+		return fmt.Errorf("%w: checkout entry %s has non-blob git object %s", ErrWorkspacePreserved, rel, expected.objType)
+	}
+	localPath := filepath.FromSlash(walkPath)
+	if mode&fs.ModeSymlink != 0 {
+		if expected.mode != "120000" {
+			return fmt.Errorf("%w: checkout symlink %s does not match published tree", ErrWorkspacePreserved, rel)
+		}
+		target, err := root.Readlink(localPath)
+		if err != nil {
+			return fmt.Errorf("%w: read symlink %s: %w", ErrWorkspacePreserved, rel, err)
+		}
+		if int64(len(target)) != expected.size {
+			return fmt.Errorf("%w: checkout symlink %s has unpublished target", ErrWorkspacePreserved, rel)
+		}
+		if err := verifySymlinkTargetBlob(ctx, sourceCommonDir, target, expected.sha); err != nil {
+			return fmt.Errorf("%w: checkout symlink %s has unpublished target: %w", ErrWorkspacePreserved, rel, err)
+		}
+		return nil
+	}
+	if !mode.IsRegular() || (expected.mode != "100644" && expected.mode != "100755") {
+		return fmt.Errorf("%w: checkout entry %s does not match published file type", ErrWorkspacePreserved, rel)
+	}
+	if err := verifyRegularFileBlob(ctx, root, localPath, rel, expected.mode, expected.sha, sourceCommonDir, checkoutPath, verifier); err != nil {
+		return fmt.Errorf("%w: checkout file %s has unpublished modifications: %w", ErrWorkspacePreserved, rel, err)
 	}
 	return nil
 }

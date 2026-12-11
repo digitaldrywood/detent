@@ -1398,15 +1398,28 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 	t.Run("reproduces git worktree remove exit 128 and retires after restart", func(t *testing.T) {
 		t.Parallel()
 		backend := retentionBackend(t)
-		publishedNote := filepath.Join(backend.sourceRoot, ".detent", "notes.md")
-		if err := os.MkdirAll(filepath.Dir(publishedNote), 0o700); err != nil {
-			t.Fatal(err)
+		const (
+			publishedTmpInput       = "published tmp input\n"
+			publishedWorkerTmpInput = "published worker-tmp input\n"
+			editedTmpInput          = "unpublished tmp edit\n"
+			editedWorkerTmpInput    = "unpublished worker-tmp edit\n"
+		)
+		trackedDetentFiles := map[string]string{
+			filepath.Join(".detent", "notes.md"):             "published human note\n",
+			filepath.Join(".detent", "tmp", "input.txt"):     publishedTmpInput,
+			filepath.Join(".detent", "worker-tmp", "input.txt"): publishedWorkerTmpInput,
 		}
-		if err := os.WriteFile(publishedNote, []byte("published human note\n"), 0o600); err != nil {
-			t.Fatal(err)
+		for rel, content := range trackedDetentFiles {
+			full := filepath.Join(backend.sourceRoot, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
-		runGit(t, backend.sourceRoot, "add", ".detent/notes.md")
-		runGit(t, backend.sourceRoot, "commit", "-m", "add published detent note")
+		runGit(t, backend.sourceRoot, "add", "-f", ".detent/notes.md", ".detent/tmp/input.txt", ".detent/worker-tmp/input.txt")
+		runGit(t, backend.sourceRoot, "commit", "-m", "add published detent files")
 		attachBareOrigin(t, backend.sourceRoot)
 		t.Cleanup(func() { _ = os.RemoveAll(workerScratchGroup(backend.root)) })
 
@@ -1418,8 +1431,11 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(info.Path, ".detent", "notes.md")); err != nil {
 			t.Fatalf("published .detent/notes.md missing from checkout: %v", err)
 		}
+		checkoutTmpInput := filepath.Join(info.Path, ".detent", "tmp", "input.txt")
+		checkoutWorkerTmpInput := filepath.Join(info.Path, ".detent", "worker-tmp", "input.txt")
+		checkoutWorkerTmpScratch := filepath.Join(info.Path, ".detent", "worker-tmp", "scratch.txt")
 		retentionFixture(t, filepath.Join(info.Path, ".detent", "tmp", "scratch.txt"), now.Add(-2*time.Hour))
-		retentionFixture(t, filepath.Join(info.Path, ".detent", "worker-tmp", "scratch.txt"), now.Add(-2*time.Hour))
+		retentionFixture(t, checkoutWorkerTmpScratch, now.Add(-2*time.Hour))
 		record, err := backend.readOwnershipRecord(cleanupOwnershipRecordRelativePath(info.Path))
 		if err != nil {
 			t.Fatalf("readOwnershipRecord() error = %v", err)
@@ -1477,18 +1493,20 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		runGit(t, foreignPath, "init")
 		retentionFixture(t, filepath.Join(foreignPath, "keep.txt"), now.Add(-2*time.Hour))
 
-		// Simulate runner restart with a fresh LocalGit instance and captured logger.
-		var logs bytes.Buffer
-		restarted, err := NewLocalGit(LocalGitOptions{
-			Root:       backend.root,
-			SourceRoot: backend.sourceRoot,
-			AutoBranch: true,
-			Logger:     slog.New(slog.NewTextHandler(&logs, nil)),
-		})
-		if err != nil {
-			t.Fatal(err)
+		newRestarted := func() (*LocalGit, *bytes.Buffer) {
+			var buf bytes.Buffer
+			instance, err := NewLocalGit(LocalGitOptions{
+				Root:       backend.root,
+				SourceRoot: backend.sourceRoot,
+				AutoBranch: true,
+				Logger:     slog.New(slog.NewTextHandler(&buf, nil)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			instance.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
+			return instance, &buf
 		}
-		restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
 
 		request := RetentionRequest{
 			Now: now,
@@ -1501,7 +1519,66 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 			},
 			ScratchState: func(context.Context, string) (bool, bool, error) { return true, true, nil },
 		}
+
+		if err := os.WriteFile(checkoutTmpInput, []byte(editedTmpInput), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(checkoutWorkerTmpInput, []byte(editedWorkerTmpInput), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		restarted, _ := newRestarted()
 		totals, err := restarted.SweepRetention(t.Context(), request)
+		if !errors.Is(err, ErrWorkspacePreserved) {
+			t.Fatalf("SweepRetention() with edited tracked scratch files error = %v, want ErrWorkspacePreserved", err)
+		}
+		if totals.Workspaces.Count != 0 || totals.Ownership.Count != 0 {
+			t.Fatalf("expected zero workspace/ownership reclamation while tracked scratch files are edited, got %+v", totals)
+		}
+		if got, readErr := os.ReadFile(checkoutTmpInput); readErr != nil || string(got) != editedTmpInput {
+			t.Fatalf("edited .detent/tmp/input.txt lost or changed: content=%q err=%v", string(got), readErr)
+		}
+		if got, readErr := os.ReadFile(checkoutWorkerTmpInput); readErr != nil || string(got) != editedWorkerTmpInput {
+			t.Fatalf("edited .detent/worker-tmp/input.txt lost or changed: content=%q err=%v", string(got), readErr)
+		}
+		if _, err := os.Stat(checkoutWorkerTmpScratch); err != nil {
+			t.Fatalf("expected .detent/worker-tmp scratch to remain untouched before verification succeeds: %v", err)
+		}
+		if _, err := os.Stat(record.WorktreeGitDir); err != nil {
+			t.Fatalf("matching git registration removed despite edited tracked scratch files: %v", err)
+		}
+
+		if err := os.WriteFile(checkoutTmpInput, []byte(publishedTmpInput), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		restarted, _ = newRestarted()
+		totals, err = restarted.SweepRetention(t.Context(), request)
+		if !errors.Is(err, ErrWorkspacePreserved) {
+			t.Fatalf("SweepRetention() with edited .detent/worker-tmp/input.txt error = %v, want ErrWorkspacePreserved", err)
+		}
+		if totals.Workspaces.Count != 0 || totals.Ownership.Count != 0 {
+			t.Fatalf("expected zero workspace/ownership reclamation while .detent/worker-tmp/input.txt is edited, got %+v", totals)
+		}
+		if got, readErr := os.ReadFile(checkoutWorkerTmpInput); readErr != nil || string(got) != editedWorkerTmpInput {
+			t.Fatalf("edited .detent/worker-tmp/input.txt lost or changed: content=%q err=%v", string(got), readErr)
+		}
+		if _, err := os.Stat(checkoutWorkerTmpScratch); err != nil {
+			t.Fatalf("expected .detent/worker-tmp scratch to remain untouched while tracked worker-tmp file is edited: %v", err)
+		}
+		if _, err := os.Stat(record.WorktreeGitDir); err != nil {
+			t.Fatalf("matching git registration removed despite edited .detent/worker-tmp/input.txt: %v", err)
+		}
+
+		if err := os.WriteFile(checkoutWorkerTmpInput, []byte(publishedWorkerTmpInput), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		scratchPath, err = PrepareWorkerScratch(t.Context(), info.Path)
+		if err != nil {
+			t.Fatalf("PrepareWorkerScratch() error = %v", err)
+		}
+		retentionFixture(t, filepath.Join(scratchPath, "job.tmp"), now.Add(-2*time.Hour))
+
+		restarted, logs := newRestarted()
+		totals, err = restarted.SweepRetention(t.Context(), request)
 		if !errors.Is(err, ErrWorkspacePreserved) {
 			t.Fatalf("restarted SweepRetention() error = %v, want ErrWorkspacePreserved for replacement directories", err)
 		}
@@ -1523,7 +1600,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		if got, readErr := os.ReadFile(staleTmpKeepPath); readErr != nil || string(got) != staleTmpKeepContent {
 			t.Fatalf("replacement .detent/tmp/keep.txt lost or changed: content=%q err=%v", string(got), readErr)
 		}
-		if totals.Workspaces.Count != 1 || totals.Workspaces.Bytes == 0 || totals.Attempts.Count != 2 || totals.Attempts.Bytes == 0 || totals.Ownership.Count != 1 {
+		if totals.Workspaces.Count != 1 || totals.Workspaces.Bytes == 0 || totals.Attempts.Count != 3 || totals.Attempts.Bytes == 0 || totals.Ownership.Count != 1 {
 			t.Fatalf("unexpected local cleanup reporting totals: %+v", totals)
 		}
 		assertGitFailurePrecedesReclamation(t, logs.String())
