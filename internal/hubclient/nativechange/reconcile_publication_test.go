@@ -210,13 +210,24 @@ func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 				otherBranch.Branch = "detent/other-branch"
 				otherCheckpoint := checkpoint
 				otherCheckpoint.EffectID = otherBranch.EffectID("git_push")
-				mismatchCalls := 0
+				seqBeforeMismatch := e.data.Sequence
 				e.SetPublicationSource(func(ctx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
-					mismatchCalls++
-					return workspace.GitHubPublication{}, errors.New("should not invoke publisher on mismatched branch")
+					pub := workspace.GitHubPublication{Repository: nativeChangeRepository, BaseRef: "main", HeadSHA: version.HeadSHA, Branch: "detent/test", External: tracker.ChangeExternalReference{Provider: "github", ID: "42", URL: nativeChangeRepository + "/pull/42"}}
+					if opts.PublicationEffect != nil {
+						if err := opts.PublicationEffect(ctx, "git_push", "confirmed", pub); err != nil {
+							return workspace.GitHubPublication{}, err
+						}
+						if err := opts.PublicationEffect(ctx, "pr_create", "confirmed", pub); err != nil {
+							return workspace.GitHubPublication{}, err
+						}
+					}
+					return pub, nil
 				})
-				if mismatchErr := e.ReconcilePublication(t.Context(), otherCheckpoint); !errors.Is(mismatchErr, runner.ErrNativeRecoveryRequired) || mismatchCalls != 0 {
-					t.Fatalf("different branch at pr_create/pending = %v (calls=%d), want ErrNativeRecoveryRequired with 0 calls", mismatchErr, mismatchCalls)
+				if mismatchErr := e.ReconcilePublication(t.Context(), otherCheckpoint); !errors.Is(mismatchErr, runner.ErrNativeRecoveryRequired) || e.data.Sequence != seqBeforeMismatch {
+					t.Fatalf("different branch at pr_create/pending = %v (seq=%d want %d), want ErrNativeRecoveryRequired with unchanged sequence", mismatchErr, e.data.Sequence, seqBeforeMismatch)
+				}
+				if e.data.Handoff == nil || e.data.Handoff.ExternalEffect != "pr_create" || e.data.Handoff.EffectState != "pending" {
+					t.Fatalf("mismatched replay altered local pending PR handoff to %+v", e.data.Handoff)
 				}
 				prLookupErr := errors.New("simulated PR lookup failure on retry")
 				e.SetPublicationSource(func(ctx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {

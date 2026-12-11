@@ -4,14 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
-
-var pendingPRPushEffectIDs sync.Map
 
 func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint tracker.NativeCheckpoint) error {
 	if err := e.Validate(ctx); err != nil {
@@ -43,11 +40,6 @@ func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint t
 	if isConfirmedPushForSource(e.data.Handoff, checkpoint) && e.data.Handoff.EffectID != checkpoint.EffectID {
 		return fmt.Errorf("%w: incoming push checkpoint differs from confirmed push identity", runner.ErrNativeRecoveryRequired)
 	}
-	if isUncertainPRForSource(e.data.Handoff, checkpoint) {
-		if recorded, ok := pendingPRPushEffectIDs.Load(e.data.Handoff.EffectID); ok && recorded.(string) != checkpoint.EffectID {
-			return fmt.Errorf("%w: incoming push checkpoint differs from pending PR identity", runner.ErrNativeRecoveryRequired)
-		}
-	}
 	change := &runner.NativeChange{
 		Changed:   true,
 		ChangeID:  checkpoint.Change.ChangeID,
@@ -72,27 +64,40 @@ func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint t
 			opts.UnresolvedEffect = true
 			opts.ExpectedPublicationHead = enforceConfirmedHead
 		}
+		matchesPushIdentity := func(pub workspace.GitHubPublication) bool {
+			if checkpoint.ExternalEffect != "git_push" || checkpoint.EffectID == "" {
+				return true
+			}
+			binding := tracker.NativePRPublication{
+				ChangeID:        change.ChangeID,
+				VersionID:       version.ID,
+				Repository:      pub.Repository,
+				HeadSHA:         pub.HeadSHA,
+				BaseRef:         pub.BaseRef,
+				Branch:          pub.Branch,
+				PolicyID:        version.PolicyID,
+				SourceVersion:   tracker.NativeChangeReference{ChangeID: change.ChangeID, VersionID: version.ID, HeadSHA: version.HeadSHA},
+				SourceAttemptID: version.AttemptID,
+			}
+			return binding.EffectID("git_push") == checkpoint.EffectID
+		}
 		origEffect := opts.PublicationEffect
 		if origEffect != nil && checkpoint.ExternalEffect == "git_push" && checkpoint.EffectID != "" {
 			opts.PublicationEffect = func(effectCtx context.Context, kind, state string, pub workspace.GitHubPublication) error {
-				binding := tracker.NativePRPublication{
-					ChangeID:        change.ChangeID,
-					VersionID:       version.ID,
-					Repository:      pub.Repository,
-					HeadSHA:         pub.HeadSHA,
-					BaseRef:         pub.BaseRef,
-					Branch:          pub.Branch,
-					PolicyID:        version.PolicyID,
-					SourceVersion:   tracker.NativeChangeReference{ChangeID: change.ChangeID, VersionID: version.ID, HeadSHA: version.HeadSHA},
-					SourceAttemptID: version.AttemptID,
-				}
-				if binding.EffectID("git_push") != checkpoint.EffectID {
+				if !matchesPushIdentity(pub) {
 					return fmt.Errorf("%w: publication effect differs from incoming push checkpoint identity", runner.ErrNativeRecoveryRequired)
 				}
 				return origEffect(effectCtx, kind, state, pub)
 			}
 		}
-		return previousSource(ctx, version, opts)
+		pub, err := previousSource(ctx, version, opts)
+		if err != nil {
+			return workspace.GitHubPublication{}, err
+		}
+		if !matchesPushIdentity(pub) {
+			return workspace.GitHubPublication{}, fmt.Errorf("%w: publication result differs from incoming push checkpoint identity", runner.ErrNativeRecoveryRequired)
+		}
+		return pub, nil
 	}
 	defer func() {
 		e.publicationSource = previousSource
@@ -100,9 +105,6 @@ func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint t
 	e.recoveredSource = &refCopy
 	e.publication = nil
 	err := e.preparePRPublication(ctx, change)
-	if e.data.Handoff != nil && e.data.Handoff.ExternalEffect == "pr_create" && e.data.Handoff.UncertainForgeEffect() && e.data.Handoff.EffectID != "" && checkpoint.ExternalEffect == "git_push" && checkpoint.EffectID != "" {
-		pendingPRPushEffectIDs.Store(e.data.Handoff.EffectID, checkpoint.EffectID)
-	}
 	if err != nil {
 		if e.data.Sequence == previousSequence {
 			e.data.Handoff = previousHandoff
@@ -118,9 +120,6 @@ func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint t
 			e.publication = previousPublication
 		}
 		return fmt.Errorf("%w: remote publication reconciliation did not confirm ref", runner.ErrNativeRecoveryRequired)
-	}
-	if previousHandoff != nil && previousHandoff.ExternalEffect == "pr_create" && previousHandoff.EffectID != "" {
-		pendingPRPushEffectIDs.Delete(previousHandoff.EffectID)
 	}
 	return nil
 }
