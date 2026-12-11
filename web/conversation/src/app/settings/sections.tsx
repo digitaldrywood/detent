@@ -1,5 +1,6 @@
 import {
   ArchiveIcon,
+  ArrowUpDownIcon,
   BlocksIcon,
   BotIcon,
   createLucideIcon,
@@ -54,6 +55,7 @@ export const SETTINGS_SECTION_IDS = [
   "organization/models",
   "projects",
   "runners",
+  "priority",
   "integrations",
   "mcp",
   "plan",
@@ -79,6 +81,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsSectionId, string>
   "organization/models": "Models",
   projects: "Projects",
   runners: "Runners",
+  priority: "Priority & runners",
   integrations: "Integrations",
   mcp: "API keys & MCP",
   plan: "Plan & usage",
@@ -114,6 +117,7 @@ export function settingsNavItems({
 
     { id: "projects", label: SETTINGS_SECTION_LABELS.projects, icon: PanelsTopLeftIcon },
     { id: "runners", label: SETTINGS_SECTION_LABELS.runners, icon: BotIcon },
+    { id: "priority", label: SETTINGS_SECTION_LABELS.priority, icon: ArrowUpDownIcon },
     { id: "integrations", label: SETTINGS_SECTION_LABELS.integrations, icon: BlocksIcon },
     { id: "mcp", label: SETTINGS_SECTION_LABELS.mcp, icon: PlugIcon },
   ];
