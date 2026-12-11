@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -388,8 +389,8 @@ func TestInstallBoundsPerPassRetirementBudget(t *testing.T) {
 		maxChildReads  int
 	)
 	retirer := wrapperRetirer{
-		openDir: func(path string) (dirReader, error) {
-			f, err := os.Open(path)
+		openDir: func(root *os.Root, path string) (dirReader, error) {
+			f, err := root.Open(".")
 			if err != nil {
 				return nil, err
 			}
@@ -492,4 +493,303 @@ func TestInstallBoundsPerPassRetirementBudget(t *testing.T) {
 	if target, err := os.Readlink(liveLink); err != nil || target != live {
 		t.Fatalf("live wrapper link = (%q, %v), want (%q, nil)", target, err, live)
 	}
+}
+
+type hookDirReader struct {
+	file   *os.File
+	onRead func()
+}
+
+func (h *hookDirReader) Readdirnames(n int) ([]string, error) {
+	names, err := h.file.Readdirnames(n)
+	if h.onRead != nil {
+		h.onRead()
+		h.onRead = nil
+	}
+	return names, err
+}
+
+func (h *hookDirReader) Stat() (os.FileInfo, error) {
+	return h.file.Stat()
+}
+
+func (h *hookDirReader) Close() error {
+	return h.file.Close()
+}
+
+func TestInstallPreservesReplacementEntriesOnDirectorySwap(t *testing.T) {
+	name := wrapperFileName()
+
+	t.Run("replacement empty directory before dir removal survives", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		movedDir := filepath.Join(t.TempDir(), "moved-original")
+		live := writeTestExecutable(t, binDir, "worker-live")
+
+		retired := filepath.Join(binDir, "worker-retired")
+		retiredKey := sum([]byte(retired))[:16]
+		retiredDir := filepath.Join(dir, retiredKey)
+		if err := os.MkdirAll(retiredDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(retired, filepath.Join(retiredDir, name)); err != nil {
+			t.Fatal(err)
+		}
+		origInfo, err := os.Lstat(retiredDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			swapped         bool
+			replacementInfo os.FileInfo
+		)
+		retirer := wrapperRetirer{
+			beforeRemoveDir: func(key string) {
+				if key != retiredKey || swapped {
+					return
+				}
+				if err := os.Rename(retiredDir, movedDir); err != nil {
+					t.Fatalf("rename original dir: %v", err)
+				}
+				if err := os.Mkdir(retiredDir, 0o700); err != nil {
+					t.Fatalf("create replacement dir: %v", err)
+				}
+				info, err := os.Lstat(retiredDir)
+				if err != nil {
+					t.Fatalf("lstat replacement dir: %v", err)
+				}
+				if os.SameFile(origInfo, info) {
+					t.Fatalf("replacement dir unexpectedly reused original identity")
+				}
+				replacementInfo = info
+				swapped = true
+			},
+		}
+		defer retirer.Close()
+
+		if _, err := retirer.install(dir, live, time.Now, defaultRetireBudget, maxEntryDirEntries); err != nil {
+			t.Fatalf("install(live) error = %v", err)
+		}
+		if !swapped {
+			t.Fatal("expected beforeRemoveDir hook to run")
+		}
+		afterInfo, err := os.Lstat(retiredDir)
+		if err != nil {
+			t.Fatalf("replacement empty dir was deleted: %v", err)
+		}
+		if !os.SameFile(replacementInfo, afterInfo) {
+			t.Fatal("directory at retired path does not match replacement identity")
+		}
+	})
+
+	t.Run("replacement directory and child before child deletion survive", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows prevents renaming an open directory handle")
+		}
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		movedDir := filepath.Join(t.TempDir(), "moved-original")
+		live := writeTestExecutable(t, binDir, "worker-live")
+
+		retired := filepath.Join(binDir, "worker-retired")
+		retiredKey := sum([]byte(retired))[:16]
+		retiredDir := filepath.Join(dir, retiredKey)
+		if err := os.MkdirAll(retiredDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(retired, filepath.Join(retiredDir, name)); err != nil {
+			t.Fatal(err)
+		}
+		origInfo, err := os.Lstat(retiredDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			swapped         bool
+			replacementInfo os.FileInfo
+		)
+		retirer := wrapperRetirer{
+			openDir: func(root *os.Root, path string) (dirReader, error) {
+				f, err := root.Open(".")
+				if err != nil {
+					return nil, err
+				}
+				if path != retiredDir || swapped {
+					return f, nil
+				}
+				return &hookDirReader{
+					file: f,
+					onRead: func() {
+						if err := os.Rename(retiredDir, movedDir); err != nil {
+							t.Fatalf("rename original dir: %v", err)
+						}
+						if err := os.Mkdir(retiredDir, 0o700); err != nil {
+							t.Fatalf("create replacement dir: %v", err)
+						}
+						if err := os.Symlink(retired, filepath.Join(retiredDir, name)); err != nil {
+							t.Fatalf("create replacement child link: %v", err)
+						}
+						info, err := os.Lstat(retiredDir)
+						if err != nil {
+							t.Fatalf("lstat replacement dir: %v", err)
+						}
+						if os.SameFile(origInfo, info) {
+							t.Fatalf("replacement dir unexpectedly reused original identity")
+						}
+						replacementInfo = info
+						swapped = true
+					},
+				}, nil
+			},
+		}
+		defer retirer.Close()
+
+		if _, err := retirer.install(dir, live, time.Now, defaultRetireBudget, maxEntryDirEntries); err != nil {
+			t.Fatalf("install(live) error = %v", err)
+		}
+		if !swapped {
+			t.Fatal("expected directory swap during Readdirnames")
+		}
+		afterInfo, err := os.Lstat(retiredDir)
+		if err != nil {
+			t.Fatalf("replacement dir was deleted: %v", err)
+		}
+		if !os.SameFile(replacementInfo, afterInfo) {
+			t.Fatal("directory at retired path does not match replacement identity")
+		}
+		if _, err := os.Lstat(filepath.Join(retiredDir, name)); err != nil {
+			t.Fatalf("replacement child link was deleted: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(movedDir, name)); !os.IsNotExist(err) {
+			t.Fatalf("expected original dir link in %s to be retired via pinned root, err=%v", movedDir, err)
+		}
+	})
+
+	t.Run("replacement symlinked directory before child deletion survives", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows prevents renaming an open directory handle")
+		}
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		movedDir := filepath.Join(t.TempDir(), "moved-original")
+		externalDir := t.TempDir()
+		live := writeTestExecutable(t, binDir, "worker-live")
+
+		retired := filepath.Join(binDir, "worker-retired")
+		retiredKey := sum([]byte(retired))[:16]
+		retiredDir := filepath.Join(dir, retiredKey)
+		if err := os.MkdirAll(retiredDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(retired, filepath.Join(retiredDir, name)); err != nil {
+			t.Fatal(err)
+		}
+		externalLink := filepath.Join(externalDir, name)
+		if err := os.Symlink(retired, externalLink); err != nil {
+			t.Fatal(err)
+		}
+
+		var swapped bool
+		retirer := wrapperRetirer{
+			openDir: func(root *os.Root, path string) (dirReader, error) {
+				f, err := root.Open(".")
+				if err != nil {
+					return nil, err
+				}
+				if path != retiredDir || swapped {
+					return f, nil
+				}
+				return &hookDirReader{
+					file: f,
+					onRead: func() {
+						if err := os.Rename(retiredDir, movedDir); err != nil {
+							t.Fatalf("rename original dir: %v", err)
+						}
+						if err := os.Symlink(externalDir, retiredDir); err != nil {
+							t.Fatalf("create replacement symlink: %v", err)
+						}
+						swapped = true
+					},
+				}, nil
+			},
+		}
+		defer retirer.Close()
+
+		if _, err := retirer.install(dir, live, time.Now, defaultRetireBudget, maxEntryDirEntries); err != nil {
+			t.Fatalf("install(live) error = %v", err)
+		}
+		if !swapped {
+			t.Fatal("expected symlink swap during Readdirnames")
+		}
+		if info, err := os.Lstat(retiredDir); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("replacement symlink %s was modified or removed (info=%v, err=%v)", retiredDir, info, err)
+		}
+		if _, err := os.Lstat(externalLink); err != nil {
+			t.Fatalf("external target link %s was deleted through replacement symlink: %v", externalLink, err)
+		}
+	})
+
+	t.Run("multi-pass replacement empty directory between passes survives", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows prevents renaming an open directory handle")
+		}
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		movedDir := filepath.Join(t.TempDir(), "moved-original")
+		live := writeTestExecutable(t, binDir, "worker-live")
+
+		retired := filepath.Join(binDir, "worker-retired-multipass")
+		retiredKey := sum([]byte(retired))[:16]
+		retiredDir := filepath.Join(dir, retiredKey)
+		if err := os.MkdirAll(retiredDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(retired, filepath.Join(retiredDir, name)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(retired, stagedWrapperPath(filepath.Join(retiredDir, name))); err != nil {
+			t.Fatal(err)
+		}
+		origInfo, err := os.Lstat(retiredDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var retirer wrapperRetirer
+		defer retirer.Close()
+
+		if _, err := retirer.install(dir, live, time.Now, defaultRetireBudget, 1); err != nil {
+			t.Fatalf("pass 1 install(live) error = %v", err)
+		}
+		if retirer.entryScan.key != retiredKey {
+			t.Fatalf("expected active multi-pass entryScan on %s, got %q", retiredKey, retirer.entryScan.key)
+		}
+
+		if err := os.Rename(retiredDir, movedDir); err != nil {
+			t.Fatalf("rename original dir between passes: %v", err)
+		}
+		if err := os.Mkdir(retiredDir, 0o700); err != nil {
+			t.Fatalf("create replacement empty dir: %v", err)
+		}
+		replacementInfo, err := os.Lstat(retiredDir)
+		if err != nil {
+			t.Fatalf("lstat replacement dir: %v", err)
+		}
+		if os.SameFile(origInfo, replacementInfo) {
+			t.Fatal("replacement dir unexpectedly reused original identity")
+		}
+
+		if _, err := retirer.install(dir, live, time.Now, defaultRetireBudget, 1); err != nil {
+			t.Fatalf("pass 2 install(live) error = %v", err)
+		}
+		afterInfo, err := os.Lstat(retiredDir)
+		if err != nil {
+			t.Fatalf("replacement empty dir was deleted on pass 2: %v", err)
+		}
+		if !os.SameFile(replacementInfo, afterInfo) {
+			t.Fatal("directory at retired path does not match replacement identity")
+		}
+	})
 }
