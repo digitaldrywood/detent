@@ -21,6 +21,7 @@ func TestReleaseValidateSpritesPublishesPlatformStatus(t *testing.T) {
 	allModes := []string{"app-browser", "full-1", "full-2", "lint-build", "race-1", "race-2"}
 	now := time.Now().UTC()
 	freshAt := now.Add(-1 * time.Hour).Format(time.RFC3339)
+	nearCutoffAt := now.Add(-23 * time.Hour).Format(time.RFC3339)
 	expiredAt := now.Add(-25 * time.Hour).Format(time.RFC3339)
 
 	statusesFor := func(modeTimes map[string]string) []map[string]any {
@@ -36,15 +37,22 @@ func TestReleaseValidateSpritesPublishesPlatformStatus(t *testing.T) {
 	}
 
 	allExpired := map[string]string{}
+	allNearCutoff := map[string]string{}
 	mixedFreshAndExpired := map[string]string{}
 	for _, mode := range allModes {
 		allExpired[mode] = expiredAt
+		allNearCutoff[mode] = nearCutoffAt
 		if mode == "lint-build" {
 			mixedFreshAndExpired[mode] = expiredAt
 		} else {
 			mixedFreshAndExpired[mode] = freshAt
 		}
 	}
+	allNearCutoffWithPlatform := append(statusesFor(allNearCutoff), map[string]any{
+		"context":    "platform-full-ci",
+		"state":      "success",
+		"created_at": nearCutoffAt,
+	})
 
 	for _, tt := range []struct {
 		name             string
@@ -54,24 +62,27 @@ func TestReleaseValidateSpritesPublishesPlatformStatus(t *testing.T) {
 		wantRunModes     []string
 		wantContext      string
 		wantState        string
+		wantPostPlatform bool
 		wantDispatch     bool
 		wantScriptFailed bool
 	}{
 		{
-			name:         "release branch success publishes scheduled and platform statuses and dispatches finalizer",
-			branch:       "release/v1.2",
-			wantRunModes: allModes,
-			wantContext:  "scheduled-full-ci",
-			wantState:    "success",
-			wantDispatch: true,
+			name:             "release branch success publishes scheduled and platform statuses and dispatches finalizer",
+			branch:           "release/v1.2",
+			wantRunModes:     allModes,
+			wantContext:      "scheduled-full-ci",
+			wantState:        "success",
+			wantPostPlatform: true,
+			wantDispatch:     true,
 		},
 		{
-			name:         "develop branch success publishes develop and platform statuses without dispatching finalizer",
-			branch:       "develop",
-			wantRunModes: allModes,
-			wantContext:  "develop-full-ci",
-			wantState:    "success",
-			wantDispatch: false,
+			name:             "develop branch success publishes develop and platform statuses without dispatching finalizer",
+			branch:           "develop",
+			wantRunModes:     allModes,
+			wantContext:      "develop-full-ci",
+			wantState:        "success",
+			wantPostPlatform: true,
+			wantDispatch:     false,
 		},
 		{
 			name:             "lane failure publishes failure for both statuses without dispatching finalizer",
@@ -80,6 +91,7 @@ func TestReleaseValidateSpritesPublishesPlatformStatus(t *testing.T) {
 			wantRunModes:     allModes,
 			wantContext:      "scheduled-full-ci",
 			wantState:        "failure",
+			wantPostPlatform: true,
 			wantDispatch:     false,
 			wantScriptFailed: true,
 		},
@@ -91,6 +103,7 @@ func TestReleaseValidateSpritesPublishesPlatformStatus(t *testing.T) {
 			wantRunModes:     allModes,
 			wantContext:      "scheduled-full-ci",
 			wantState:        "failure",
+			wantPostPlatform: true,
 			wantDispatch:     false,
 			wantScriptFailed: true,
 		},
@@ -101,6 +114,27 @@ func TestReleaseValidateSpritesPublishesPlatformStatus(t *testing.T) {
 			wantRunModes:     []string{"lint-build"},
 			wantContext:      "scheduled-full-ci",
 			wantState:        "success",
+			wantPostPlatform: true,
+			wantDispatch:     true,
+		},
+		{
+			name:             "all lanes and platform status green 23 hours ago skip lanes without renewing platform status",
+			branch:           "release/v1.2",
+			existingStatuses: allNearCutoffWithPlatform,
+			wantRunModes:     nil,
+			wantContext:      "scheduled-full-ci",
+			wantState:        "success",
+			wantPostPlatform: false,
+			wantDispatch:     true,
+		},
+		{
+			name:             "all lanes green 23 hours ago without fresh platform status rerun all lanes before publishing",
+			branch:           "release/v1.2",
+			existingStatuses: statusesFor(allNearCutoff),
+			wantRunModes:     allModes,
+			wantContext:      "scheduled-full-ci",
+			wantState:        "success",
+			wantPostPlatform: true,
 			wantDispatch:     true,
 		},
 	} {
@@ -179,8 +213,12 @@ func TestReleaseValidateSpritesPublishesPlatformStatus(t *testing.T) {
 			}
 
 			wantPlatformStatus := "api -X POST repos/example-org/example-project/statuses/" + sha + " -f context=platform-full-ci -f state=" + tt.wantState
-			if !strings.Contains(logText, wantPlatformStatus) {
-				t.Fatalf("missing platform status %q in gh calls:\n%s", wantPlatformStatus, logText)
+			hasPlatformStatus := strings.Contains(logText, wantPlatformStatus)
+			if hasPlatformStatus != tt.wantPostPlatform {
+				t.Fatalf("posted platform status=%v, want=%v (%q) in gh calls:\n%s", hasPlatformStatus, tt.wantPostPlatform, wantPlatformStatus, logText)
+			}
+			if !tt.wantPostPlatform && strings.Contains(logText, "context=platform-full-ci") {
+				t.Fatalf("unexpected platform-full-ci status post in gh calls:\n%s", logText)
 			}
 
 			wantDispatchCall := "workflow run release-finalize.yml --repo example-org/example-project --ref " + tt.branch

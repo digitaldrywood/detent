@@ -50,6 +50,20 @@ if [ -n "$status_json" ]; then
     | .context
   ' <<< "$status_json" 2>/dev/null || true)"
 fi
+platform_fresh=0
+if printf '%s\n' "$passed_lanes" | grep -Fxq "platform-full-ci"; then
+  platform_fresh=1
+fi
+fresh_lane_count=0
+for idx in "${!sprites[@]}"; do
+  lane_ctx="sprite-ci/${modes[$idx]}"
+  if printf '%s\n' "$passed_lanes" | grep -Fxq "$lane_ctx"; then
+    fresh_lane_count=$((fresh_lane_count + 1))
+  fi
+done
+if [ "$platform_fresh" -eq 0 ] && [ "$fresh_lane_count" -eq "${#sprites[@]}" ]; then
+  passed_lanes=""
+fi
 echo "Fan-out validating $branch @ $sha across 6 Sprites:"
 for idx in "${!sprites[@]}"; do
   lane_ctx="sprite-ci/${modes[$idx]}"
@@ -178,12 +192,14 @@ started=$SECONDS
 pids=()
 logs=()
 skipped=()
+skipped_count=0
 for idx in "${!sprites[@]}"; do
   lane_ctx="sprite-ci/${modes[$idx]}"
   log_file="$log_dir/${modes[$idx]}.log"
   logs+=("$log_file")
   if printf '%s\n' "$passed_lanes" | grep -Fxq "$lane_ctx"; then
     skipped+=(1)
+    skipped_count=$((skipped_count + 1))
     pids+=("")
     : > "$log_file"
   else
@@ -225,8 +241,12 @@ if [ "$failed" -ne 0 ]; then
   platform_description="Linux Sprites failure after ${minutes}m (${summary[*]})"
 fi
 gh api -X POST "repos/$repository/statuses/$sha" -f context="$context" -f state="$state" -f description="${description:0:140}" >/dev/null
-gh api -X POST "repos/$repository/statuses/$sha" -f context=platform-full-ci -f state="$state" -f description="${platform_description:0:140}" >/dev/null
-echo "Posted $context=$state and platform-full-ci=$state on $sha in ${minutes}m (${elapsed}s). Logs: $log_dir"
+if [ "$state" = failure ] || [ "$platform_fresh" -eq 0 ] || [ "$skipped_count" -eq 0 ]; then
+  gh api -X POST "repos/$repository/statuses/$sha" -f context=platform-full-ci -f state="$state" -f description="${platform_description:0:140}" >/dev/null
+  echo "Posted $context=$state and platform-full-ci=$state on $sha in ${minutes}m (${elapsed}s). Logs: $log_dir"
+else
+  echo "Posted $context=$state (preserved existing platform-full-ci) on $sha in ${minutes}m (${elapsed}s). Logs: $log_dir"
+fi
 
 if [ "$state" = failure ]; then
   for idx in "${!logs[@]}"; do
