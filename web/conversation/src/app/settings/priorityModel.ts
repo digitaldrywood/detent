@@ -11,9 +11,8 @@ export interface RunnerProjectAssignment {
   readonly runner: FleetRunner;
   readonly project: ProjectSummary;
   readonly role: RunnerAssignmentRole;
-  readonly orgRank: number;
+  readonly visibleOrderIndex: number;
   readonly overrideRank: number | null;
-  readonly effectiveRank: number;
   readonly capacityLimit: number | null;
   readonly effectiveCapacity: number | null;
   readonly usedSlots: number | null;
@@ -129,9 +128,20 @@ export function orderedProjectsFromRank(
   return ordered;
 }
 
+function projectEffectiveCapacity(
+  runner: FleetRunner,
+  projectId: string,
+): number | null {
+  const projectCap = runner.capacity_configuration?.projects?.[projectId];
+  if (projectCap !== undefined) {
+    return projectCap.effective;
+  }
+  return runner.capacity_configuration?.effective ?? null;
+}
+
 export function assignmentsForProject(
   project: ProjectSummary,
-  orgRank: number,
+  visibleOrderIndex: number,
   runners: readonly FleetRunner[],
 ): readonly RunnerProjectAssignment[] {
   const roleWeight: Record<RunnerAssignmentRole, number> = {
@@ -158,18 +168,18 @@ export function assignmentsForProject(
       runner,
       project,
       role,
-      orgRank,
+      visibleOrderIndex,
       overrideRank,
-      effectiveRank: overrideRank ?? orgRank,
       capacityLimit,
-      effectiveCapacity: projectCap?.effective ?? null,
+      effectiveCapacity: projectEffectiveCapacity(runner, project.id),
       usedSlots: projectCap?.used ?? null,
     });
   }
   return items.sort(
     (left, right) =>
       roleWeight[left.role] - roleWeight[right.role] ||
-      left.effectiveRank - right.effectiveRank ||
+      (left.overrideRank ?? Number.MAX_SAFE_INTEGER) -
+        (right.overrideRank ?? Number.MAX_SAFE_INTEGER) ||
       left.runner.display_name.localeCompare(right.runner.display_name),
   );
 }
@@ -179,7 +189,7 @@ export function assignmentsForRunner(
   orderedProjects: readonly ProjectSummary[],
 ): readonly RunnerProjectAssignment[] {
   const items: RunnerProjectAssignment[] = [];
-  orderedProjects.forEach((project, orgRank) => {
+  orderedProjects.forEach((project, visibleOrderIndex) => {
     const role = runnerRoleForProject(runner, project.id);
     if (role === null) return;
     const overrideRaw = runner.routing?.project_ranks?.[project.id];
@@ -197,20 +207,14 @@ export function assignmentsForRunner(
       runner,
       project,
       role,
-      orgRank,
+      visibleOrderIndex,
       overrideRank,
-      effectiveRank: overrideRank ?? orgRank,
       capacityLimit,
-      effectiveCapacity: projectCap?.effective ?? null,
+      effectiveCapacity: projectEffectiveCapacity(runner, project.id),
       usedSlots: projectCap?.used ?? null,
     });
   });
-  return items.sort(
-    (left, right) =>
-      left.effectiveRank - right.effectiveRank ||
-      left.orgRank - right.orgRank ||
-      left.project.name.localeCompare(right.project.name),
-  );
+  return items;
 }
 
 export interface RunnerRoutingUpdatePayload {
@@ -219,7 +223,7 @@ export interface RunnerRoutingUpdatePayload {
   readonly scope?: "projects" | "organization";
   readonly projectRanks?: Readonly<Record<string, number>>;
   readonly projectCapacityLimits?: Readonly<Record<string, number>> | null;
-  readonly idempotencyKey?: string;
+  readonly idempotencyKey: string;
   readonly displayName: string;
   readonly tags: readonly string[];
   readonly state: string;
@@ -238,6 +242,7 @@ function baseRoutingPayload(
     readonly projectRanks?: Readonly<Record<string, number>>;
     readonly projectCapacityLimits?: Readonly<Record<string, number>>;
     readonly capacityLimitsChanged?: boolean;
+    readonly idempotencyKey?: string;
   },
 ): RunnerRoutingUpdatePayload {
   const routing = runnerRoutingOrDefault(runner);
@@ -255,15 +260,13 @@ function baseRoutingPayload(
     state: routing.state,
     capacityLimit: routing.capacity_limit,
     projectIds: nextProjectIds,
+    idempotencyKey: overrides.idempotencyKey ?? crypto.randomUUID(),
     ...(overrides.projectRanks !== undefined
       ? { projectRanks: overrides.projectRanks }
       : {}),
     ...(overrides.capacityLimitsChanged &&
     overrides.projectCapacityLimits !== undefined
-      ? {
-          projectCapacityLimits: overrides.projectCapacityLimits,
-          idempotencyKey: crypto.randomUUID(),
-        }
+      ? { projectCapacityLimits: overrides.projectCapacityLimits }
       : {}),
     isolationTier: routing.isolation_tier,
     hostServices: [...routing.host_services],
@@ -293,9 +296,16 @@ export function buildRemoveProjectPayload(
   );
   const nextLimits: Record<string, number> = { ...currentLimits };
   delete nextLimits[projectId];
+
+  const currentRanks = routing.project_ranks ?? {};
+  const hadRank = Object.prototype.hasOwnProperty.call(currentRanks, projectId);
+  const nextRanks: Record<string, number> = { ...currentRanks };
+  delete nextRanks[projectId];
+
   return baseRoutingPayload(runner, {
     scope: "projects",
     projectIds,
+    ...(hadRank ? { projectRanks: nextRanks } : {}),
     ...(hadLimit
       ? { projectCapacityLimits: nextLimits, capacityLimitsChanged: true }
       : {}),
@@ -305,36 +315,45 @@ export function buildRemoveProjectPayload(
 export function buildScopeChangePayload(
   runner: FleetRunner,
   scope: "projects" | "organization",
-  fallbackProjectIds: readonly string[] = [],
+  selectedProjectIds: readonly string[] = [],
 ): RunnerRoutingUpdatePayload {
   const routing = runnerRoutingOrDefault(runner);
-  const projectIds =
-    scope === "organization"
-      ? []
-      : routing.project_ids.length > 0
-        ? routing.project_ids
-        : fallbackProjectIds;
-  const currentLimits = routing.project_capacity_limits ?? {};
-  if (scope === "projects") {
-    const allowed = new Set(projectIds);
-    const filteredLimits: Record<string, number> = {};
-    let changed = false;
-    for (const [id, limit] of Object.entries(currentLimits)) {
-      if (allowed.has(id)) {
-        filteredLimits[id] = limit;
-      } else {
-        changed = true;
-      }
-    }
-    return baseRoutingPayload(runner, {
-      scope,
-      projectIds,
-      ...(changed
-        ? { projectCapacityLimits: filteredLimits, capacityLimitsChanged: true }
-        : {}),
-    });
+  if (scope === "organization") {
+    return baseRoutingPayload(runner, { scope, projectIds: [] });
   }
-  return baseRoutingPayload(runner, { scope, projectIds: [] });
+  const projectIds = [...new Set(selectedProjectIds)];
+  const allowed = new Set(projectIds);
+
+  const currentLimits = routing.project_capacity_limits ?? {};
+  const filteredLimits: Record<string, number> = {};
+  let limitsChanged = false;
+  for (const [id, limit] of Object.entries(currentLimits)) {
+    if (allowed.has(id)) {
+      filteredLimits[id] = limit;
+    } else {
+      limitsChanged = true;
+    }
+  }
+
+  const currentRanks = routing.project_ranks ?? {};
+  const filteredRanks: Record<string, number> = {};
+  let ranksChanged = false;
+  for (const [id, rank] of Object.entries(currentRanks)) {
+    if (allowed.has(id)) {
+      filteredRanks[id] = rank;
+    } else {
+      ranksChanged = true;
+    }
+  }
+
+  return baseRoutingPayload(runner, {
+    scope,
+    projectIds,
+    ...(ranksChanged ? { projectRanks: filteredRanks } : {}),
+    ...(limitsChanged
+      ? { projectCapacityLimits: filteredLimits, capacityLimitsChanged: true }
+      : {}),
+  });
 }
 
 export function buildProjectRankOverridePayload(

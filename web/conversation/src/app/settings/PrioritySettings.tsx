@@ -37,6 +37,16 @@ import {
 } from "../../components/ui/alert.tsx";
 import { Badge } from "../../components/ui/badge.tsx";
 import { Button } from "../../components/ui/button.tsx";
+import { Checkbox } from "../../components/ui/checkbox.tsx";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "../../components/ui/dialog.tsx";
 import {
   Empty,
   EmptyHeader,
@@ -115,7 +125,7 @@ import {
 } from "./priorityModel.ts";
 
 const PRIORITY_HELP =
-  "Work is dispatched in this order when runners serve multiple projects. Issue priority comes first, then project order (unless a runner overrides it), then oldest issue.";
+  "Work is dispatched in project priority order first (unless a runner sets a per-project rank override), then lane, then issue priority and oldest issue.";
 
 const ASSIGNMENT_HELP =
   "Dedicated runners serve one project. Assigned runners serve selected projects. Failover runners serve all organization projects in priority order unless overridden.";
@@ -140,6 +150,21 @@ interface PriorityPageData {
   readonly fleet: FleetResponse;
 }
 
+interface PendingRetry {
+  readonly payload: RunnerRoutingUpdatePayload;
+  readonly successMessage?: string;
+}
+
+interface PendingMoveFocus {
+  readonly projectId: string;
+  readonly direction: -1 | 1;
+}
+
+function isUncertainWriteError(cause: unknown): boolean {
+  if (!(cause instanceof AccountError)) return true;
+  return cause.status === 0 || cause.status === 408 || cause.status >= 500;
+}
+
 export function PrioritySettings({
   onNavigate,
 }: {
@@ -161,6 +186,14 @@ export function PrioritySettings({
   }, [api]);
 
   const resource = useResource(read, [read]);
+  const dataRef = React.useRef<PriorityPageData | undefined>(resource.value);
+  if (resource.value !== undefined) {
+    dataRef.current = resource.value;
+  }
+
+  const rankGenRef = React.useRef(0);
+  const fleetGenRef = React.useRef(0);
+
   const [draftOrder, setDraftOrder] = React.useState<readonly string[] | null>(
     null,
   );
@@ -168,11 +201,24 @@ export function PrioritySettings({
   const [savingRank, setSavingRank] = React.useState(false);
   const [rankError, setRankError] = React.useState("");
   const [routingError, setRoutingError] = React.useState("");
+  const [pendingRetry, setPendingRetry] = React.useState<PendingRetry | null>(
+    null,
+  );
+  const [refreshError, setRefreshError] = React.useState("");
+  const [refreshingFleet, setRefreshingFleet] = React.useState(false);
   const [busyRunners, setBusyRunners] = React.useState<ReadonlySet<string>>(
     () => new Set(),
   );
   const [announcement, setAnnouncement] = React.useState("");
+  const [scopeDialogRunner, setScopeDialogRunner] =
+    React.useState<FleetRunner | null>(null);
+  const [scopeDialogProjects, setScopeDialogProjects] = React.useState<
+    readonly string[]
+  >([]);
+
   const savingRankRef = React.useRef(false);
+  const moveButtonRefs = React.useRef<Map<string, HTMLButtonElement>>(new Map());
+  const pendingFocusRef = React.useRef<PendingMoveFocus | null>(null);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
@@ -190,6 +236,44 @@ export function PrioritySettings({
   );
   const runners = data?.fleet.runners ?? [];
 
+  function setMergedData(
+    updater: (current: PriorityPageData) => PriorityPageData,
+  ): void {
+    const current = dataRef.current;
+    if (!current) return;
+    const next = updater(current);
+    dataRef.current = next;
+    resource.set(next);
+  }
+
+  React.useLayoutEffect(() => {
+    if (savingRank || !pendingFocusRef.current) return;
+    const { projectId, direction } = pendingFocusRef.current;
+    pendingFocusRef.current = null;
+    const primaryKey = `${projectId}:${direction}`;
+    const fallbackKey = `${projectId}:${direction === -1 ? 1 : -1}`;
+    const primary = moveButtonRefs.current.get(primaryKey);
+    const fallback = moveButtonRefs.current.get(fallbackKey);
+    if (primary && !primary.disabled) {
+      primary.focus();
+    } else if (fallback && !fallback.disabled) {
+      fallback.focus();
+    }
+  }, [savingRank, projects]);
+
+  function registerMoveButton(
+    projectId: string,
+    direction: -1 | 1,
+    node: HTMLButtonElement | null,
+  ): void {
+    const key = `${projectId}:${direction}`;
+    if (node) {
+      moveButtonRefs.current.set(key, node);
+    } else {
+      moveButtonRefs.current.delete(key);
+    }
+  }
+
   function announce(
     id: string,
     ids: readonly string[],
@@ -200,36 +284,101 @@ export function PrioritySettings({
     );
   }
 
-  async function saveRank(ids: readonly string[]): Promise<void> {
-    if (!data || savingRankRef.current) return;
+  async function refreshRankAndProjects(): Promise<void> {
+    const gen = ++rankGenRef.current;
+    const [latestProjects, latestRank] = await Promise.all([
+      api.projects(),
+      api.projectRank(),
+    ]);
+    if (gen !== rankGenRef.current) return;
+    setMergedData((current) => ({
+      ...current,
+      projects: latestProjects,
+      rank: latestRank,
+    }));
+  }
+
+  async function refreshFleet(): Promise<boolean> {
+    const gen = ++fleetGenRef.current;
+    setRefreshingFleet(true);
+    try {
+      const latestFleet = await api.fleet();
+      if (gen === fleetGenRef.current) {
+        setMergedData((current) => ({
+          ...current,
+          fleet: latestFleet,
+        }));
+        setRefreshError("");
+      }
+      return true;
+    } catch {
+      if (gen === fleetGenRef.current) {
+        setRefreshError(
+          "Runner changes were saved, but the latest runner state could not be refreshed.",
+        );
+      }
+      return false;
+    } finally {
+      if (gen === fleetGenRef.current) {
+        setRefreshingFleet(false);
+      }
+    }
+  }
+
+  async function saveRank(
+    ids: readonly string[],
+    movedProjectId?: string,
+  ): Promise<void> {
+    const current = dataRef.current;
+    if (!current || savingRankRef.current) return;
     setLiftedId(null);
-    if (ids.every((id, index) => data.rank.project_ids[index] === id)) {
+    if (ids.every((id, index) => current.rank.project_ids[index] === id)) {
       setDraftOrder(null);
       return;
     }
+    const previousIds = current.rank.project_ids;
+    const gen = ++rankGenRef.current;
     savingRankRef.current = true;
     setSavingRank(true);
     setDraftOrder(ids);
     setRankError("");
     try {
       const rank = await api.updateProjectRank({
-        expectedRevision: data.rank.revision,
+        expectedRevision: current.rank.revision,
         projectIds: ids,
       });
-      resource.set({ ...data, rank });
+      if (gen === rankGenRef.current) {
+        setMergedData((latest) => ({ ...latest, rank }));
+        if (movedProjectId) {
+          announce(movedProjectId, rank.project_ids, "Saved. ");
+        }
+      }
     } catch (cause) {
       if (cause instanceof AccountError && cause.isConflict) {
         try {
-          resource.set(await read());
+          await refreshRankAndProjects();
           toastManager.add({
             type: "info",
             title: "Project order changed elsewhere. Showing the latest order.",
           });
+          setAnnouncement(
+            "Project order changed elsewhere. Reloaded latest order.",
+          );
         } catch {
           setRankError("Project order could not be reloaded. Try again.");
+          setAnnouncement("Project order could not be reloaded.");
         }
       } else {
         setRankError("Project order could not be saved. Try again.");
+        if (movedProjectId) {
+          announce(
+            movedProjectId,
+            previousIds,
+            "Could not save project order. Restored ",
+          );
+        } else {
+          setAnnouncement("Project order could not be saved.");
+        }
       }
     } finally {
       setDraftOrder(null);
@@ -244,9 +393,9 @@ export function PrioritySettings({
     const index = ids.indexOf(id);
     const target = index + direction;
     if (index < 0 || target < 0 || target >= ids.length) return;
+    pendingFocusRef.current = { projectId: id, direction };
     const next = arrayMove(ids, index, target);
-    announce(id, next, "Moved. ");
-    void saveRank(next);
+    void saveRank(next, id);
   }
 
   function onHandleKeyDown(event: React.KeyboardEvent, id: string): void {
@@ -256,8 +405,7 @@ export function PrioritySettings({
       event.preventDefault();
       if (event.repeat) return;
       if (liftedId === id) {
-        announce(id, ids, "Dropped. ");
-        void saveRank(ids);
+        void saveRank(ids, id);
       } else if (liftedId === null) {
         setLiftedId(id);
         setDraftOrder(ids);
@@ -289,8 +437,7 @@ export function PrioritySettings({
     const to = ids.indexOf(String(over.id));
     if (from < 0 || to < 0 || from === to) return;
     const next = arrayMove(ids, from, to);
-    announce(String(active.id), next, "Dropped. ");
-    void saveRank(next);
+    void saveRank(next, String(active.id));
   }
 
   async function applyRunnerUpdate(
@@ -299,24 +446,21 @@ export function PrioritySettings({
   ): Promise<boolean> {
     if (busyRunners.has(payload.runner)) return false;
     setRoutingError("");
+    setPendingRetry(null);
     setBusyRunners((current) => new Set(current).add(payload.runner));
+    let writeSucceeded = false;
     try {
       await api.setRunnerRouting(payload);
-      const latest = await read();
-      resource.set(latest);
-      if (successMessage) {
-        setAnnouncement(successMessage);
-      }
-      return true;
+      writeSucceeded = true;
     } catch (cause) {
       if (cause instanceof AccountError && cause.isConflict) {
-        try {
-          resource.set(await read());
+        const refreshed = await refreshFleet();
+        if (refreshed) {
           toastManager.add({
             type: "info",
             title: "Runner settings changed elsewhere. Showing the latest state.",
           });
-        } catch {
+        } else {
           setRoutingError("Runner settings could not be reloaded. Try again.");
         }
       } else {
@@ -325,6 +469,9 @@ export function PrioritySettings({
             ? cause.message
             : "Runner assignment could not be saved. Try again.",
         );
+        if (isUncertainWriteError(cause)) {
+          setPendingRetry({ payload, successMessage });
+        }
       }
       return false;
     } finally {
@@ -334,6 +481,31 @@ export function PrioritySettings({
         return next;
       });
     }
+
+    if (writeSucceeded) {
+      if (successMessage) {
+        setAnnouncement(successMessage);
+      }
+      await refreshFleet();
+      return true;
+    }
+    return false;
+  }
+
+  function openSelectedProjectsDialog(runner: FleetRunner): void {
+    const routing = runner.routing;
+    const existingIds = new Set<string>([
+      ...Object.keys(routing?.project_capacity_limits ?? {}),
+      ...Object.keys(routing?.project_ranks ?? {}),
+    ]);
+    const initial =
+      existingIds.size > 0
+        ? projects
+            .filter((project) => existingIds.has(project.id))
+            .map((project) => project.id)
+        : projects.map((project) => project.id);
+    setScopeDialogRunner(runner);
+    setScopeDialogProjects(initial);
   }
 
   function openLink(
@@ -537,6 +709,7 @@ export function PrioritySettings({
                         onHandleKeyDown={onHandleKeyDown}
                         onMoveUp={() => moveProject(project.id, -1)}
                         onMoveDown={() => moveProject(project.id, 1)}
+                        registerMoveButton={registerMoveButton}
                         onAssignRunner={(runner) => {
                           void applyRunnerUpdate(
                             buildAddProjectPayload(runner, project.id),
@@ -584,6 +757,41 @@ export function PrioritySettings({
           {routingError ? (
             <Alert variant="error" className="mb-3">
               <AlertDescription>{routingError}</AlertDescription>
+              {pendingRetry ? (
+                <AlertAction>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={busyRunners.has(pendingRetry.payload.runner)}
+                    onClick={() =>
+                      void applyRunnerUpdate(
+                        pendingRetry.payload,
+                        pendingRetry.successMessage,
+                      )
+                    }
+                  >
+                    Retry save
+                  </Button>
+                </AlertAction>
+              ) : null}
+            </Alert>
+          ) : null}
+
+          {refreshError ? (
+            <Alert variant="warning" className="mb-3">
+              <AlertDescription>{refreshError}</AlertDescription>
+              <AlertAction>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={refreshingFleet}
+                  onClick={() => void refreshFleet()}
+                >
+                  Refresh
+                </Button>
+              </AlertAction>
             </Alert>
           ) : null}
 
@@ -607,6 +815,9 @@ export function PrioritySettings({
                       `/settings/runners/${encodeURIComponent(runner.id)}`,
                     )
                   }
+                  onRequestSelectedProjects={() =>
+                    openSelectedProjectsDialog(runner)
+                  }
                   onApplyUpdate={applyRunnerUpdate}
                 />
               ))}
@@ -615,9 +826,86 @@ export function PrioritySettings({
         </SettingsSection>
       ) : null}
 
+      <Dialog
+        open={scopeDialogRunner !== null}
+        onOpenChange={(open) => {
+          if (!open) setScopeDialogRunner(null);
+        }}
+      >
+        <DialogPopup>
+          <DialogHeader>
+            <DialogTitle>
+              Select projects for {scopeDialogRunner?.display_name ?? "runner"}
+            </DialogTitle>
+            <DialogDescription>
+              Choose which projects this runner should serve. Existing slot limits and priority overrides are kept for selected projects and cleared for unselected projects.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogPanel>
+            <div className="divide-y divide-border/50 rounded-lg border border-border/60">
+              {projects.map((project) => {
+                const checked = scopeDialogProjects.includes(project.id);
+                return (
+                  <label
+                    key={project.id}
+                    className="flex cursor-pointer items-center gap-2.5 px-3 py-2 text-sm"
+                  >
+                    <Checkbox
+                      checked={checked}
+                      onCheckedChange={(nextChecked) => {
+                        setScopeDialogProjects((current) =>
+                          nextChecked
+                            ? [...new Set([...current, project.id])]
+                            : current.filter((id) => id !== project.id),
+                        );
+                      }}
+                    />
+                    <ProjectGlyph
+                      projectId={project.id}
+                      projectName={project.name}
+                    />
+                    <span className="truncate font-medium">{project.name}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </DialogPanel>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setScopeDialogRunner(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              disabled={
+                scopeDialogRunner === null ||
+                busyRunners.has(scopeDialogRunner.id)
+              }
+              onClick={() => {
+                if (!scopeDialogRunner) return;
+                const runner = scopeDialogRunner;
+                const selected = scopeDialogProjects;
+                void applyRunnerUpdate(
+                  buildScopeChangePayload(runner, "projects", selected),
+                  `Updated ${runner.display_name} to serve ${selected.length} selected project${selected.length === 1 ? "" : "s"}.`,
+                ).then((ok) => {
+                  if (ok) setScopeDialogRunner(null);
+                });
+              }}
+            >
+              Save scope
+            </Button>
+          </DialogFooter>
+        </DialogPopup>
+      </Dialog>
+
       <div
         className="sr-only"
         role="status"
+        aria-label="Scheduling status"
         aria-live="polite"
         aria-atomic="true"
       >
@@ -672,6 +960,7 @@ function PriorityProjectRow({
   onHandleKeyDown,
   onMoveUp,
   onMoveDown,
+  registerMoveButton,
   onAssignRunner,
   onRemoveRunner,
 }: {
@@ -689,6 +978,11 @@ function PriorityProjectRow({
   readonly onHandleKeyDown: (event: React.KeyboardEvent, id: string) => void;
   readonly onMoveUp: () => void;
   readonly onMoveDown: () => void;
+  readonly registerMoveButton: (
+    projectId: string,
+    direction: -1 | 1,
+    node: HTMLButtonElement | null,
+  ) => void;
   readonly onAssignRunner: (runner: FleetRunner) => void;
   readonly onRemoveRunner: (runner: FleetRunner) => void;
 }): React.ReactElement {
@@ -838,6 +1132,7 @@ function PriorityProjectRow({
         <TableCell role="cell" className="w-24 text-right">
           <div className="inline-flex items-center gap-1">
             <Button
+              ref={(node) => registerMoveButton(project.id, -1, node)}
               type="button"
               size="icon-xs"
               variant="outline"
@@ -848,6 +1143,7 @@ function PriorityProjectRow({
               <ArrowUpIcon className="size-3.5" />
             </Button>
             <Button
+              ref={(node) => registerMoveButton(project.id, 1, node)}
               type="button"
               size="icon-xs"
               variant="outline"
@@ -871,6 +1167,7 @@ function RunnerAssignmentCard({
   canManageRunners,
   busy,
   onOpenRunner,
+  onRequestSelectedProjects,
   onApplyUpdate,
 }: {
   readonly runner: FleetRunner;
@@ -879,6 +1176,7 @@ function RunnerAssignmentCard({
   readonly canManageRunners: boolean;
   readonly busy: boolean;
   readonly onOpenRunner: (event: React.MouseEvent<HTMLAnchorElement>) => void;
+  readonly onRequestSelectedProjects: () => void;
   readonly onApplyUpdate: (
     payload: RunnerRoutingUpdatePayload,
     successMessage?: string,
@@ -923,6 +1221,12 @@ function RunnerAssignmentCard({
       </Badge>
     );
 
+  const runnerEffective = runner.capacity_configuration?.effective ?? null;
+  const capacitySummary =
+    runnerEffective !== null
+      ? `${runner.leases.length}/${runner.capacity_limit} configured · eff. ${runnerEffective} slots`
+      : `${runner.leases.length}/${runner.capacity_limit} configured · eff. unknown`;
+
   return (
     <article
       aria-label={`Runner ${runner.display_name}`}
@@ -941,7 +1245,7 @@ function RunnerAssignmentCard({
           </a>
           {scopeBadge}
           <span className="text-xs tabular-nums text-muted-foreground">
-            {runner.leases.length}/{runner.capacity_limit} slots
+            {capacitySummary}
           </span>
         </div>
 
@@ -959,9 +1263,13 @@ function RunnerAssignmentCard({
                   return;
                 }
                 if (nextScope === scope) return;
+                if (nextScope === "projects") {
+                  onRequestSelectedProjects();
+                  return;
+                }
                 void onApplyUpdate(
-                  buildScopeChangePayload(runner, nextScope),
-                  `Updated ${runner.display_name} scope.`,
+                  buildScopeChangePayload(runner, "organization"),
+                  `Updated ${runner.display_name} to serve all projects.`,
                 );
               }}
             >
@@ -1090,8 +1398,15 @@ function RunnerProjectRow({
   readonly onSaveRankOverride: (rank: number | null) => Promise<boolean>;
   readonly onSaveCapacityLimit: (limit: number | null) => Promise<boolean>;
 }): React.ReactElement {
-  const { runner, project, role, orgRank, overrideRank, capacityLimit } =
-    assignment;
+  const {
+    runner,
+    project,
+    role,
+    visibleOrderIndex,
+    overrideRank,
+    capacityLimit,
+    effectiveCapacity,
+  } = assignment;
 
   return (
     <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm">
@@ -1108,7 +1423,7 @@ function RunnerProjectRow({
           runnerName={runner.display_name}
           projectName={project.name}
           fieldId={`rank-override-${runner.id}-${project.id}`}
-          orgRank={orgRank}
+          visibleOrderIndex={visibleOrderIndex}
           overrideRank={overrideRank}
           editable={canEdit}
           busy={busy}
@@ -1121,6 +1436,7 @@ function RunnerProjectRow({
           fieldId={`capacity-limit-${runner.id}-${project.id}`}
           runnerCapacity={runner.capacity_limit}
           capacityLimit={capacityLimit}
+          effectiveCapacity={effectiveCapacity}
           editable={canEdit}
           busy={busy}
           onSave={onSaveCapacityLimit}
@@ -1147,7 +1463,7 @@ function RankOverrideControl({
   runnerName,
   projectName,
   fieldId,
-  orgRank,
+  visibleOrderIndex,
   overrideRank,
   editable,
   busy,
@@ -1156,7 +1472,7 @@ function RankOverrideControl({
   readonly runnerName: string;
   readonly projectName: string;
   readonly fieldId: string;
-  readonly orgRank: number;
+  readonly visibleOrderIndex: number;
   readonly overrideRank: number | null;
   readonly editable: boolean;
   readonly busy: boolean;
@@ -1176,7 +1492,9 @@ function RankOverrideControl({
   }, [open, overrideRank]);
 
   const label =
-    overrideRank !== null ? `Override: ${overrideRank}` : `Org #${orgRank + 1}`;
+    overrideRank !== null
+      ? `Override: ${overrideRank}`
+      : `Org order (#${visibleOrderIndex + 1})`;
 
   if (!editable) {
     return (
@@ -1232,7 +1550,7 @@ function RankOverrideControl({
               min={0}
               max={2147483647}
               step={1}
-              placeholder={`Org default (${orgRank})`}
+              placeholder="Inherit organization order"
               value={value}
               onChange={(event) => {
                 setValue(event.target.value);
@@ -1282,6 +1600,7 @@ function CapacityLimitControl({
   fieldId,
   runnerCapacity,
   capacityLimit,
+  effectiveCapacity,
   editable,
   busy,
   onSave,
@@ -1291,6 +1610,7 @@ function CapacityLimitControl({
   readonly fieldId: string;
   readonly runnerCapacity: number;
   readonly capacityLimit: number | null;
+  readonly effectiveCapacity: number | null;
   readonly editable: boolean;
   readonly busy: boolean;
   readonly onSave: (limit: number | null) => Promise<boolean>;
@@ -1308,12 +1628,15 @@ function CapacityLimitControl({
     }
   }, [open, capacityLimit]);
 
-  const label =
+  const effectivePart =
+    effectiveCapacity !== null ? `eff. ${effectiveCapacity}` : "eff. unknown";
+  const configuredPart =
     capacityLimit === null
       ? `Inherits ${runnerCapacity}`
       : capacityLimit === 0
         ? "Paused (0)"
-        : `Max ${capacityLimit} slots`;
+        : `Max ${capacityLimit}`;
+  const label = `${configuredPart} · ${effectivePart}`;
 
   if (!editable) {
     return (
@@ -1382,7 +1705,7 @@ function CapacityLimitControl({
               </p>
             ) : (
               <p className="text-xs text-muted-foreground">
-                0 stops new work for {projectName} on {runnerName}. Leave empty to inherit {runnerCapacity} total slots.
+                Configured runner total: {runnerCapacity}. Effective limit: {effectiveCapacity ?? "unknown"}. Enter 0 to pause {projectName} on {runnerName}, or leave empty to inherit.
               </p>
             )}
           </div>
