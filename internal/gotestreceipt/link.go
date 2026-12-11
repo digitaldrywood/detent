@@ -42,15 +42,6 @@ func closeRoot(root *os.Root) {
 	}
 }
 
-func closeFile(file *os.File) {
-	if file == nil {
-		return
-	}
-	if err := file.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
-		slog.Debug("close go test wrapper root file", "error", err)
-	}
-}
-
 type dirCursor struct {
 	path string
 	file dirReader
@@ -107,18 +98,15 @@ func (c *dirCursor) readNames(limit int) ([]string, bool, bool) {
 }
 
 type entryScanState struct {
-	root       *os.Root
-	info       os.FileInfo
-	cursor     dirCursor
-	key        string
-	removedAny bool
-	keptAny    bool
+	root   *os.Root
+	info   os.FileInfo
+	cursor dirCursor
+	key    string
 }
 
 type wrapperRetirer struct {
 	mu                 sync.Mutex
 	openDir            func(*os.Root, string) (dirReader, error)
-	beforeRemoveDir    func(string)
 	afterIdentityCheck func(string)
 	rootDir            string
 	rootScan           dirCursor
@@ -162,13 +150,7 @@ func (r *wrapperRetirer) install(dir, executable string, now func() time.Time, b
 		return "", errors.New("wrapper path cannot be passed through GOFLAGS")
 	}
 	if current, err := os.Readlink(path); err != nil || current != executable {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return "", fmt.Errorf("create go test wrapper root: %w", err)
-		}
-		unlock := lockWrapperRootShared(dir)
-		err := installWrapperLink(path, executable)
-		unlock()
-		if err != nil {
+		if err := installWrapperLink(path, executable); err != nil {
 			return "", err
 		}
 	}
@@ -221,15 +203,7 @@ func (r *wrapperRetirer) retire(dir, currentKey, name string, now time.Time, bud
 		return
 	}
 	defer closeRoot(rootRoot)
-	rootDirFile, err := rootRoot.Open(".")
-	if err != nil {
-		return
-	}
-	defer closeFile(rootDirFile)
-	if !tryLockWrapperRootExclusive(rootDirFile) {
-		return
-	}
-	rootInfo, err := rootDirFile.Stat()
+	rootInfo, err := rootRoot.Stat(".")
 	if err != nil {
 		return
 	}
@@ -238,7 +212,7 @@ func (r *wrapperRetirer) retire(dir, currentKey, name string, now time.Time, bud
 		openDir = openOSDir
 	}
 	r.retireCurrentDir(rootRoot, dir, currentKey, name, now, childBudget, openDir)
-	if done, worked := r.continueEntryScan(rootRoot, rootDirFile, dir, currentKey, name, now, childBudget, openDir); !done || worked {
+	if done, worked := r.continueEntryScan(rootRoot, dir, currentKey, name, now, childBudget, openDir); !done || worked {
 		return
 	}
 	remaining := budget
@@ -254,7 +228,7 @@ func (r *wrapperRetirer) retire(dir, currentKey, name string, now time.Time, bud
 			if entryName == currentKey || !isWrapperKey(entryName) {
 				continue
 			}
-			if r.stepSiblingDir(rootRoot, rootDirFile, dir, entryName, name, now, childBudget, openDir) {
+			if r.stepSiblingDir(rootRoot, dir, entryName, name, now, childBudget, openDir) {
 				if i+1 < len(batch) {
 					r.pendingRoot = append([]string(nil), batch[i+1:]...)
 				}
@@ -276,7 +250,7 @@ func (r *wrapperRetirer) retire(dir, currentKey, name string, now time.Time, bud
 		if entryName == currentKey || !isWrapperKey(entryName) {
 			continue
 		}
-		if r.stepSiblingDir(rootRoot, rootDirFile, dir, entryName, name, now, childBudget, openDir) {
+		if r.stepSiblingDir(rootRoot, dir, entryName, name, now, childBudget, openDir) {
 			if i+1 < len(names) {
 				r.pendingRoot = append([]string(nil), names[i+1:]...)
 			}
@@ -313,7 +287,7 @@ func (r *wrapperRetirer) retireCurrentDir(rootRoot *os.Root, rootDir, key, name 
 	retireChildren(rootRoot, entryRoot, entryDir, key, entryInfo, name, names, true, now)
 }
 
-func (r *wrapperRetirer) continueEntryScan(rootRoot *os.Root, rootDirFile *os.File, rootDir, currentKey, name string, now time.Time, childBudget int, openDir func(*os.Root, string) (dirReader, error)) (bool, bool) {
+func (r *wrapperRetirer) continueEntryScan(rootRoot *os.Root, rootDir, currentKey, name string, now time.Time, childBudget int, openDir func(*os.Root, string) (dirReader, error)) (bool, bool) {
 	if r.entryScan.cursor.file == nil || r.entryScan.root == nil {
 		r.resetEntryScan()
 		return true, false
@@ -327,32 +301,24 @@ func (r *wrapperRetirer) continueEntryScan(rootRoot *os.Root, rootDirFile *os.Fi
 		r.resetEntryScan()
 		return true, false
 	}
+	if r.afterIdentityCheck != nil {
+		r.afterIdentityCheck(r.entryScan.key)
+	}
 	entryDir := filepath.Join(rootDir, r.entryScan.key)
 	names, eof, ok := r.entryScan.cursor.readBatchVerified(r.entryScan.root, entryDir, r.entryScan.info, childBudget, openDir)
 	if !ok {
 		r.resetEntryScan()
 		return true, false
 	}
-	removedAny, keptAny := retireChildren(rootRoot, r.entryScan.root, entryDir, r.entryScan.key, r.entryScan.info, name, names, false, now)
-	r.entryScan.removedAny = r.entryScan.removedAny || removedAny
-	r.entryScan.keptAny = r.entryScan.keptAny || keptAny
+	retireChildren(rootRoot, r.entryScan.root, entryDir, r.entryScan.key, r.entryScan.info, name, names, false, now)
 	if !eof {
 		return false, true
 	}
-	key := r.entryScan.key
-	expectedInfo := r.entryScan.info
-	shouldRemove := !r.entryScan.keptAny && r.entryScan.removedAny
 	r.resetEntryScan()
-	if shouldRemove {
-		if r.beforeRemoveDir != nil {
-			r.beforeRemoveDir(key)
-		}
-		r.removeRetiredWrapperDir(rootRoot, rootDirFile, key, expectedInfo)
-	}
 	return true, len(names) > 0
 }
 
-func (r *wrapperRetirer) stepSiblingDir(rootRoot *os.Root, rootDirFile *os.File, rootDir, key, name string, now time.Time, childBudget int, openDir func(*os.Root, string) (dirReader, error)) bool {
+func (r *wrapperRetirer) stepSiblingDir(rootRoot *os.Root, rootDir, key, name string, now time.Time, childBudget int, openDir func(*os.Root, string) (dirReader, error)) bool {
 	dirInfo, err := rootRoot.Lstat(key)
 	if err != nil || !dirInfo.IsDir() {
 		return false
@@ -366,6 +332,9 @@ func (r *wrapperRetirer) stepSiblingDir(rootRoot *os.Root, rootDirFile *os.File,
 		closeRoot(entryRoot)
 		return false
 	}
+	if r.afterIdentityCheck != nil {
+		r.afterIdentityCheck(key)
+	}
 	entryDir := filepath.Join(rootDir, key)
 	var cursor dirCursor
 	names, eof, ok := cursor.readBatchVerified(entryRoot, entryDir, entryInfo, childBudget, openDir)
@@ -373,24 +342,16 @@ func (r *wrapperRetirer) stepSiblingDir(rootRoot *os.Root, rootDirFile *os.File,
 		closeRoot(entryRoot)
 		return false
 	}
-	removedAny, keptAny := retireChildren(rootRoot, entryRoot, entryDir, key, entryInfo, name, names, false, now)
+	retireChildren(rootRoot, entryRoot, entryDir, key, entryInfo, name, names, false, now)
 	if eof {
 		closeRoot(entryRoot)
-		if !keptAny && removedAny {
-			if r.beforeRemoveDir != nil {
-				r.beforeRemoveDir(key)
-			}
-			r.removeRetiredWrapperDir(rootRoot, rootDirFile, key, entryInfo)
-		}
 		return false
 	}
 	r.entryScan = entryScanState{
-		root:       entryRoot,
-		info:       entryInfo,
-		cursor:     cursor,
-		key:        key,
-		removedAny: removedAny,
-		keptAny:    keptAny,
+		root:   entryRoot,
+		info:   entryInfo,
+		cursor: cursor,
+		key:    key,
 	}
 	return true
 }
@@ -398,18 +359,6 @@ func (r *wrapperRetirer) stepSiblingDir(rootRoot *os.Root, rootDirFile *os.File,
 func sameWrapperDir(rootRoot *os.Root, key string, expected os.FileInfo) bool {
 	curInfo, err := rootRoot.Lstat(key)
 	return err == nil && curInfo.IsDir() && os.SameFile(expected, curInfo)
-}
-
-func (r *wrapperRetirer) removeRetiredWrapperDir(rootRoot *os.Root, rootDirFile *os.File, key string, expected os.FileInfo) {
-	if !sameWrapperDir(rootRoot, key, expected) {
-		return
-	}
-	if r.afterIdentityCheck != nil {
-		r.afterIdentityCheck(key)
-	}
-	if err := removeEmptyDirInRoot(rootRoot, rootDirFile, key); err != nil && !errors.Is(err, os.ErrNotExist) {
-		slog.Debug("remove retired go test wrapper directory", "error", err)
-	}
 }
 
 func joinRawPath(base, target string) string {
@@ -425,30 +374,24 @@ func joinRawPath(base, target string) string {
 	return base + string(os.PathSeparator) + target
 }
 
-func retireChildren(rootRoot, entryRoot *os.Root, entryDir, key string, entryInfo os.FileInfo, name string, names []string, isCurrent bool, now time.Time) (bool, bool) {
-	removedAny := false
-	keptAny := false
+func retireChildren(rootRoot, entryRoot *os.Root, entryDir, key string, entryInfo os.FileInfo, name string, names []string, isCurrent bool, now time.Time) {
 	for _, childName := range names {
 		isLink := childName == name
 		isStaged := isStagedWrapper(childName, name)
 		if (!isLink && !isStaged) || (isCurrent && isLink) {
-			keptAny = true
 			continue
 		}
 		childInfo, err := entryRoot.Lstat(childName)
 		if err != nil || childInfo.Mode()&os.ModeSymlink == 0 {
-			keptAny = true
 			continue
 		}
 		target, err := entryRoot.Readlink(childName)
 		if err != nil || target == "" || sum([]byte(target))[:16] != key {
-			keptAny = true
 			continue
 		}
 		targetPath := target
 		if !filepath.IsAbs(targetPath) {
 			if !sameWrapperDir(rootRoot, key, entryInfo) {
-				keptAny = true
 				continue
 			}
 			targetPath = joinRawPath(entryDir, targetPath)
@@ -457,16 +400,11 @@ func retireChildren(rootRoot, entryRoot *os.Root, entryDir, key string, entryInf
 		dangling := errors.Is(statErr, os.ErrNotExist)
 		expiredStaged := statErr == nil && isStaged && !now.Before(childInfo.ModTime().Add(stagedGrace))
 		if dangling || expiredStaged {
-			if entryRoot.Remove(childName) == nil {
-				removedAny = true
-			} else {
-				keptAny = true
+			if err := entryRoot.Remove(childName); err != nil && !errors.Is(err, os.ErrNotExist) {
+				slog.Debug("remove obsolete go test wrapper link", "error", err)
 			}
-			continue
 		}
-		keptAny = true
 	}
-	return removedAny, keptAny
 }
 
 func isWrapperKey(name string) bool {

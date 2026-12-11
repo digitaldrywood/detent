@@ -44,8 +44,8 @@ func TestInstallRetiresObsoleteWrapperLinks(t *testing.T) {
 		t.Fatalf("Install(gen2) error = %v", err)
 	}
 
-	if _, err := os.Lstat(filepath.Dir(retiredLink)); !os.IsNotExist(err) {
-		t.Fatalf("retired wrapper directory %s still present after update (err=%v)", filepath.Dir(retiredLink), err)
+	if _, err := os.Lstat(retiredLink); !os.IsNotExist(err) {
+		t.Fatalf("retired wrapper link %s still present after update (err=%v)", retiredLink, err)
 	}
 	if target, err := os.Readlink(gen1Link); err != nil || target != gen1 {
 		t.Fatalf("gen1 wrapper link = (%q, %v), want (%q, nil)", target, err, gen1)
@@ -69,8 +69,8 @@ func TestInstallRetiresObsoleteWrapperLinks(t *testing.T) {
 	if _, err := Install(dir, gen2); err != nil {
 		t.Fatalf("Install(gen2) restart error = %v", err)
 	}
-	if _, err := os.Lstat(retiredDir); !os.IsNotExist(err) {
-		t.Fatalf("interrupted retired wrapper directory %s still present after restart (err=%v)", retiredDir, err)
+	if _, err := os.Lstat(interruptedRetired); !os.IsNotExist(err) {
+		t.Fatalf("interrupted retired wrapper link %s still present after restart (err=%v)", interruptedRetired, err)
 	}
 
 	interruptedLive := stagedWrapperPath(gen2Link)
@@ -370,17 +370,18 @@ func TestInstallBoundsPerPassRetirementBudget(t *testing.T) {
 		t.Fatalf("install(liveGen1) error = %v", err)
 	}
 
-	danglingDirs := make([]string, 0, totalDangling)
+	danglingLinks := make([]string, 0, totalDangling)
 	for i := range totalDangling {
 		target := filepath.Join(binDir, fmt.Sprintf("retired-%d", i))
 		entryDir := filepath.Join(dir, sum([]byte(target))[:16])
 		if err := os.MkdirAll(entryDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(target, filepath.Join(entryDir, name)); err != nil {
+		linkPath := filepath.Join(entryDir, name)
+		if err := os.Symlink(target, linkPath); err != nil {
 			t.Fatal(err)
 		}
-		danglingDirs = append(danglingDirs, entryDir)
+		danglingLinks = append(danglingLinks, linkPath)
 	}
 
 	liveDir := filepath.Join(dir, sum([]byte(live))[:16])
@@ -431,16 +432,20 @@ func TestInstallBoundsPerPassRetirementBudget(t *testing.T) {
 	if err := os.Symlink(multiTarget, multiLink); err != nil {
 		t.Fatal(err)
 	}
+	multiLinks := make([]string, 0, childBudget+2)
+	multiLinks = append(multiLinks, multiLink)
 	for range childBudget + 1 {
-		if err := os.Symlink(multiTarget, stagedWrapperPath(multiLink)); err != nil {
+		staged := stagedWrapperPath(multiLink)
+		if err := os.Symlink(multiTarget, staged); err != nil {
 			t.Fatal(err)
 		}
+		multiLinks = append(multiLinks, staged)
 	}
 
 	countRemaining := func() int {
 		remaining := 0
-		for _, entryDir := range danglingDirs {
-			if _, err := os.Lstat(entryDir); err == nil {
+		for _, linkPath := range danglingLinks {
+			if _, err := os.Lstat(linkPath); err == nil {
 				remaining++
 			}
 		}
@@ -508,10 +513,10 @@ func TestInstallBoundsPerPassRetirementBudget(t *testing.T) {
 		}
 		curr := countRemaining()
 		if removed := prev - curr; removed > budget {
-			t.Fatalf("pass %d removed %d dangling dirs, exceeds budget %d", pass, removed, budget)
+			t.Fatalf("pass %d removed %d dangling links, exceeds budget %d", pass, removed, budget)
 		}
 		if pass == 0 && curr == 0 {
-			t.Fatalf("pass 0 retired all %d dangling dirs in a single pass with budget %d", totalDangling, budget)
+			t.Fatalf("pass 0 retired all %d dangling links in a single pass with budget %d", totalDangling, budget)
 		}
 		prev = curr
 	}
@@ -523,10 +528,12 @@ func TestInstallBoundsPerPassRetirementBudget(t *testing.T) {
 		t.Fatalf("max child directory reads = %d, want in (0, %d]", maxChildReads, childBudget)
 	}
 	if got := countRemaining(); got != 0 {
-		t.Fatalf("remaining dangling dirs after bounded passes = %d, want 0", got)
+		t.Fatalf("remaining dangling links after bounded passes = %d, want 0", got)
 	}
-	if _, err := os.Lstat(multiDir); !os.IsNotExist(err) {
-		t.Fatalf("multi-child retired dir %s still present (err=%v)", multiDir, err)
+	for _, retiredLink := range multiLinks {
+		if _, err := os.Lstat(retiredLink); !os.IsNotExist(err) {
+			t.Fatalf("multi-child retired link %s still present (err=%v)", retiredLink, err)
+		}
 	}
 	if _, err := os.Lstat(liveStaged); !os.IsNotExist(err) {
 		t.Fatalf("aged staged link behind retained children %s still present (err=%v)", liveStaged, err)
@@ -585,69 +592,6 @@ func (h *hookDirReader) Close() error {
 
 func TestInstallPreservesReplacementEntriesOnDirectorySwap(t *testing.T) {
 	name := wrapperFileName()
-
-	t.Run("replacement empty directory before dir removal survives", func(t *testing.T) {
-		dir := t.TempDir()
-		binDir := t.TempDir()
-		movedDir := filepath.Join(t.TempDir(), "moved-original")
-		live := writeTestExecutable(t, binDir, "worker-live")
-
-		retired := filepath.Join(binDir, "worker-retired")
-		retiredKey := sum([]byte(retired))[:16]
-		retiredDir := filepath.Join(dir, retiredKey)
-		if err := os.MkdirAll(retiredDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(retired, filepath.Join(retiredDir, name)); err != nil {
-			t.Fatal(err)
-		}
-		origInfo, err := os.Lstat(retiredDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		var (
-			swapped         bool
-			replacementInfo os.FileInfo
-		)
-		retirer := wrapperRetirer{
-			beforeRemoveDir: func(key string) {
-				if key != retiredKey || swapped {
-					return
-				}
-				if err := os.Rename(retiredDir, movedDir); err != nil {
-					t.Fatalf("rename original dir: %v", err)
-				}
-				if err := os.Mkdir(retiredDir, 0o700); err != nil {
-					t.Fatalf("create replacement dir: %v", err)
-				}
-				info, err := os.Lstat(retiredDir)
-				if err != nil {
-					t.Fatalf("lstat replacement dir: %v", err)
-				}
-				if os.SameFile(origInfo, info) {
-					t.Fatalf("replacement dir unexpectedly reused original identity")
-				}
-				replacementInfo = info
-				swapped = true
-			},
-		}
-		defer retirer.Close()
-
-		if _, err := retirer.install(dir, live, time.Now, defaultRetireBudget, maxEntryDirEntries); err != nil {
-			t.Fatalf("install(live) error = %v", err)
-		}
-		if !swapped {
-			t.Fatal("expected beforeRemoveDir hook to run")
-		}
-		afterInfo, err := os.Lstat(retiredDir)
-		if err != nil {
-			t.Fatalf("replacement empty dir was deleted: %v", err)
-		}
-		if !os.SameFile(replacementInfo, afterInfo) {
-			t.Fatal("directory at retired path does not match replacement identity")
-		}
-	})
 
 	t.Run("replacement directory and child before child deletion survive", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
@@ -859,9 +803,78 @@ func TestInstallPreservesReplacementEntriesOnDirectorySwap(t *testing.T) {
 		}
 	})
 
+	t.Run("replacement empty directory after final identity check survives", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows prevents renaming an open directory handle")
+		}
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		movedDir := filepath.Join(t.TempDir(), "moved-original")
+		live := writeTestExecutable(t, binDir, "worker-live")
+
+		retired := filepath.Join(binDir, "worker-retired")
+		retiredKey := sum([]byte(retired))[:16]
+		retiredDir := filepath.Join(dir, retiredKey)
+		if err := os.MkdirAll(retiredDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(retired, filepath.Join(retiredDir, name)); err != nil {
+			t.Fatal(err)
+		}
+		origInfo, err := os.Lstat(retiredDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			swapped         bool
+			replacementInfo os.FileInfo
+		)
+		retirer := wrapperRetirer{
+			afterIdentityCheck: func(key string) {
+				if key != retiredKey || swapped {
+					return
+				}
+				if err := os.Rename(retiredDir, movedDir); err != nil {
+					t.Fatalf("rename original dir: %v", err)
+				}
+				if err := os.Mkdir(retiredDir, 0o700); err != nil {
+					t.Fatalf("create replacement empty dir: %v", err)
+				}
+				info, err := os.Lstat(retiredDir)
+				if err != nil {
+					t.Fatalf("lstat replacement dir: %v", err)
+				}
+				if os.SameFile(origInfo, info) {
+					t.Fatalf("replacement dir unexpectedly reused original identity")
+				}
+				replacementInfo = info
+				swapped = true
+			},
+		}
+		defer retirer.Close()
+
+		if _, err := retirer.install(dir, live, time.Now, defaultRetireBudget, maxEntryDirEntries); err != nil {
+			t.Fatalf("install(live) error = %v", err)
+		}
+		if !swapped {
+			t.Fatal("expected afterIdentityCheck hook to run")
+		}
+		afterInfo, err := os.Lstat(retiredDir)
+		if err != nil {
+			t.Fatalf("replacement empty dir was deleted: %v", err)
+		}
+		if !os.SameFile(replacementInfo, afterInfo) {
+			t.Fatal("directory at retired path does not match replacement identity")
+		}
+		if _, err := os.Lstat(filepath.Join(movedDir, name)); !os.IsNotExist(err) {
+			t.Fatalf("expected original dir link in %s to be retired via pinned root, err=%v", movedDir, err)
+		}
+	})
+
 	t.Run("replacement symlink after final identity check survives", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
-			t.Skip("unix AT_REMOVEDIR directory-only unlink")
+			t.Skip("Windows prevents renaming an open directory handle")
 		}
 		dir := t.TempDir()
 		binDir := t.TempDir()
@@ -917,7 +930,7 @@ func TestInstallPreservesReplacementEntriesOnDirectorySwap(t *testing.T) {
 
 	t.Run("replacement regular file after final identity check survives", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
-			t.Skip("unix AT_REMOVEDIR directory-only unlink")
+			t.Skip("Windows prevents renaming an open directory handle")
 		}
 		dir := t.TempDir()
 		binDir := t.TempDir()
@@ -964,6 +977,9 @@ func TestInstallPreservesReplacementEntriesOnDirectorySwap(t *testing.T) {
 	})
 
 	t.Run("replacement non-empty directory after final identity check survives", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows prevents renaming an open directory handle")
+		}
 		dir := t.TempDir()
 		binDir := t.TempDir()
 		movedDir := filepath.Join(t.TempDir(), "moved-original")
@@ -1023,46 +1039,6 @@ func TestInstallPreservesReplacementEntriesOnDirectorySwap(t *testing.T) {
 		}
 		if _, err := os.Lstat(replacementChild); err != nil {
 			t.Fatalf("replacement child %s was removed: %v", replacementChild, err)
-		}
-	})
-
-	t.Run("retire defers while shared root lock is held by concurrent install", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("unix flock directory locking")
-		}
-		dir := t.TempDir()
-		binDir := t.TempDir()
-		live := writeTestExecutable(t, binDir, "worker-live")
-
-		retired := filepath.Join(binDir, "worker-retired")
-		retiredKey := sum([]byte(retired))[:16]
-		retiredDir := filepath.Join(dir, retiredKey)
-		if err := os.MkdirAll(retiredDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(retired, filepath.Join(retiredDir, name)); err != nil {
-			t.Fatal(err)
-		}
-
-		var retirer wrapperRetirer
-		defer retirer.Close()
-
-		unlock := lockWrapperRootShared(dir)
-		if _, err := retirer.install(dir, live, time.Now, defaultRetireBudget, maxEntryDirEntries); err != nil {
-			unlock()
-			t.Fatalf("install(live) while shared lock held error = %v", err)
-		}
-		if _, err := os.Lstat(retiredDir); err != nil {
-			unlock()
-			t.Fatalf("retired dir %s was removed while shared root lock was held: %v", retiredDir, err)
-		}
-		unlock()
-
-		if _, err := retirer.install(dir, live, time.Now, defaultRetireBudget, maxEntryDirEntries); err != nil {
-			t.Fatalf("install(live) after shared lock released error = %v", err)
-		}
-		if _, err := os.Lstat(retiredDir); !os.IsNotExist(err) {
-			t.Fatalf("retired dir %s still present after shared root lock released (err=%v)", retiredDir, err)
 		}
 	})
 }
