@@ -20,6 +20,7 @@ import (
 
 const (
 	stagingIDHexLen              = 16
+	stagingArchiveDigestHexLen   = sha256.Size * 2
 	stagingInstallPrefix         = ".install-"
 	stagingArchivePrefix         = ".archive-"
 	stagingLockPrefix            = ".stage-"
@@ -148,8 +149,8 @@ func stagingInstallNamePrefix(installationID, generationID string) string {
 	return stagingInstallPrefix + installationID + "-" + generationID + "-"
 }
 
-func stagingArchiveNamePrefix(installationID, generationID string) string {
-	return stagingArchivePrefix + installationID + "-" + generationID + "-"
+func stagingArchiveNamePrefix(installationID, generationID, archiveDigest string) string {
+	return stagingArchivePrefix + installationID + "-" + generationID + "-" + archiveDigest + "-"
 }
 
 func stagingLockPath(root, installationID, generationID string) string {
@@ -234,46 +235,65 @@ func verifyInstallStageBinding(stageRoot *os.Root, installationID, generationID,
 	return bytes.Equal(data, expected), nil
 }
 
-func parseStagingEntry(name string, entryType fs.FileMode) (stagingKind, string, string, bool) {
+func parseStagingEntry(name string, entryType fs.FileMode) (stagingKind, string, string, string, bool) {
 	if entryType&fs.ModeSymlink != 0 {
-		return 0, "", "", false
+		return 0, "", "", "", false
 	}
 	switch {
 	case strings.HasPrefix(name, stagingInstallPrefix):
 		if !entryType.IsDir() {
-			return 0, "", "", false
+			return 0, "", "", "", false
 		}
 		installID, genID, ok := parseBoundStagingSuffix(strings.TrimPrefix(name, stagingInstallPrefix))
 		if !ok {
-			return 0, "", "", false
+			return 0, "", "", "", false
 		}
-		return stagingKindInstall, installID, genID, true
+		return stagingKindInstall, installID, genID, "", true
 	case strings.HasPrefix(name, stagingArchivePrefix):
 		if !entryType.IsRegular() {
-			return 0, "", "", false
+			return 0, "", "", "", false
 		}
-		installID, genID, ok := parseBoundStagingSuffix(strings.TrimPrefix(name, stagingArchivePrefix))
+		installID, genID, digest, ok := parseBoundArchiveStagingSuffix(strings.TrimPrefix(name, stagingArchivePrefix))
 		if !ok {
-			return 0, "", "", false
+			return 0, "", "", "", false
 		}
-		return stagingKindArchive, installID, genID, true
+		return stagingKindArchive, installID, genID, digest, true
 	case strings.HasPrefix(name, stagingLockPrefix) && strings.HasSuffix(name, stagingLockSuffix):
 		if !entryType.IsRegular() {
-			return 0, "", "", false
+			return 0, "", "", "", false
 		}
 		rest := strings.TrimSuffix(strings.TrimPrefix(name, stagingLockPrefix), stagingLockSuffix)
 		if len(rest) != 2*stagingIDHexLen+1 || rest[stagingIDHexLen] != '-' {
-			return 0, "", "", false
+			return 0, "", "", "", false
 		}
 		installID := rest[:stagingIDHexLen]
 		genID := rest[stagingIDHexLen+1:]
 		if !isLowerHexID(installID) || !isLowerHexID(genID) {
-			return 0, "", "", false
+			return 0, "", "", "", false
 		}
-		return stagingKindLock, installID, genID, true
+		return stagingKindLock, installID, genID, "", true
 	default:
-		return 0, "", "", false
+		return 0, "", "", "", false
 	}
+}
+
+func parseBoundArchiveStagingSuffix(rest string) (string, string, string, bool) {
+	digestStart := 2*stagingIDHexLen + 2
+	digestEnd := digestStart + stagingArchiveDigestHexLen
+	minLen := digestEnd + 2
+	if len(rest) < minLen ||
+		rest[stagingIDHexLen] != '-' ||
+		rest[2*stagingIDHexLen+1] != '-' ||
+		rest[digestEnd] != '-' {
+		return "", "", "", false
+	}
+	installID := rest[:stagingIDHexLen]
+	genID := rest[stagingIDHexLen+1 : 2*stagingIDHexLen+1]
+	digest := rest[digestStart:digestEnd]
+	if !isLowerHexID(installID) || !isLowerHexID(genID) || !isLowerHexLen(digest, stagingArchiveDigestHexLen) {
+		return "", "", "", false
+	}
+	return installID, genID, digest, true
 }
 
 func parseBoundStagingSuffix(rest string) (string, string, bool) {
@@ -309,7 +329,11 @@ func isControllerCacheDir(name string, entryType fs.FileMode) bool {
 }
 
 func isLowerHexID(s string) bool {
-	if len(s) != stagingIDHexLen {
+	return isLowerHexLen(s, stagingIDHexLen)
+}
+
+func isLowerHexLen(s string, wantLen int) bool {
+	if len(s) != wantLen {
 		return false
 	}
 	for i := range len(s) {
@@ -492,7 +516,7 @@ func (a *WorkerArtifacts) saveSubdirVerifyStateLocked(subdirPath string) {
 }
 
 func (a *WorkerArtifacts) processStagingDirEntry(ctx context.Context, stageDir string, lockState *stageLockPassState, entry os.DirEntry, report *StagingReclaimReport, scanBudget int) error {
-	kind, installID, genID, ok := parseStagingEntry(entry.Name(), entry.Type())
+	kind, installID, genID, archiveDigest, ok := parseStagingEntry(entry.Name(), entry.Type())
 	if !ok {
 		return nil
 	}
@@ -519,7 +543,7 @@ func (a *WorkerArtifacts) processStagingDirEntry(ctx context.Context, stageDir s
 	}
 
 	if kind == stagingKindArchive {
-		reclaimedBytes, active, foreign, lockMissing, reclaimErr := a.reclaimBoundArchive(stageDir, entryPath, genID)
+		reclaimedBytes, active, foreign, lockDisqualified, reclaimErr := a.reclaimBoundArchive(ctx, stageDir, entry.Name(), genID, archiveDigest)
 		if active {
 			report.SkippedActive++
 			lockState.markPassRemainingGen(genID)
@@ -527,7 +551,11 @@ func (a *WorkerArtifacts) processStagingDirEntry(ctx context.Context, stageDir s
 		}
 		if foreign {
 			report.SkippedForeign++
-			if lockMissing {
+			if reclaimErr != nil {
+				lockState.markPassRemainingGen(genID)
+				return reclaimErr
+			}
+			if lockDisqualified {
 				lockState.disqualifyLockCandidate(genID)
 			} else {
 				lockState.markPassRemainingGen(genID)
@@ -576,33 +604,127 @@ func (a *WorkerArtifacts) acquireExistingStageLock(stageDir, genID string) (*ins
 	return lock, false, false, nil
 }
 
-func (a *WorkerArtifacts) reclaimBoundArchive(stageDir, entryPath, genID string) (int64, bool, bool, bool, error) {
+func verifyArchiveStageBinding(ctx context.Context, stageRoot *os.Root, entryName, expectedDigest string) (os.FileInfo, bool, bool, error) {
+	if stageRoot == nil || !isLowerHexLen(expectedDigest, stagingArchiveDigestHexLen) {
+		return nil, false, false, nil
+	}
+	lstatInfo, err := stageRoot.Lstat(entryName)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, true, false, nil
+	}
+	if err != nil {
+		return nil, false, false, err
+	}
+	if lstatInfo.Mode()&fs.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
+		return nil, false, false, nil
+	}
+	file, err := stageRoot.Open(entryName)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, true, false, nil
+	}
+	if err != nil {
+		return nil, false, false, err
+	}
+	fdInfo, err := file.Stat()
+	if err != nil {
+		return nil, false, false, errors.Join(err, file.Close())
+	}
+	if !fdInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fdInfo) {
+		discardUpdateError(file.Close())
+		return nil, false, false, nil
+	}
+	hasher := sha256.New()
+	buf := make([]byte, 32*1024)
+	for {
+		if err := ctx.Err(); err != nil {
+			discardUpdateError(file.Close())
+			return nil, false, false, err
+		}
+		n, readErr := file.Read(buf)
+		if n > 0 {
+			_, _ = hasher.Write(buf[:n])
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			discardUpdateError(file.Close())
+			return nil, false, false, readErr
+		}
+	}
+	if err := file.Close(); err != nil {
+		return nil, false, false, err
+	}
+	if hex.EncodeToString(hasher.Sum(nil)) != expectedDigest {
+		return nil, false, false, nil
+	}
+	return fdInfo, false, true, nil
+}
+
+func (a *WorkerArtifacts) reclaimBoundArchive(ctx context.Context, stageDir, entryName, genID, expectedDigest string) (int64, bool, bool, bool, error) {
 	lock, active, foreign, err := a.acquireExistingStageLock(stageDir, genID)
 	if active || foreign || err != nil {
 		return -1, active, foreign, foreign, err
 	}
+	lockPath := stagingLockPath(stageDir, a.installationID, genID)
 	defer func() {
-		discardUpdateError(lock.Close())
+		if lock != nil {
+			discardUpdateError(lock.Close())
+		}
 	}()
+	retireMismatchLock := func() error {
+		if lock == nil {
+			return nil
+		}
+		retireErr := retireStageLock(lock, lockPath)
+		lock = nil
+		return retireErr
+	}
 
-	info, err := os.Lstat(entryPath)
+	stageRoot, err := os.OpenRoot(stageDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return -1, false, false, false, nil
 	}
 	if err != nil {
 		return -1, false, false, false, err
 	}
-	if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return -1, false, true, false, nil
+	defer func() {
+		discardUpdateError(stageRoot.Close())
+	}()
+
+	fdInfo, missing, bound, err := verifyArchiveStageBinding(ctx, stageRoot, entryName, expectedDigest)
+	if missing {
+		return -1, false, false, false, nil
 	}
-	size := info.Size()
-	if err := os.Remove(entryPath); err != nil {
+	if err != nil {
+		return -1, false, false, false, err
+	}
+	if !bound {
+		retireErr := retireMismatchLock()
+		return -1, false, true, retireErr == nil, retireErr
+	}
+
+	curInfo, err := stageRoot.Lstat(entryName)
+	if errors.Is(err, os.ErrNotExist) {
+		return -1, false, false, false, nil
+	}
+	if err != nil {
+		return -1, false, false, false, err
+	}
+	if curInfo.Mode()&fs.ModeSymlink != 0 || !curInfo.Mode().IsRegular() || !os.SameFile(fdInfo, curInfo) {
+		retireErr := retireMismatchLock()
+		return -1, false, true, retireErr == nil, retireErr
+	}
+	if err := ctx.Err(); err != nil {
+		return -1, false, false, false, err
+	}
+	if err := stageRoot.Remove(entryName); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return -1, false, false, false, nil
 		}
 		return -1, false, false, false, err
 	}
-	return size, false, false, false, nil
+	return fdInfo.Size(), false, false, false, nil
 }
 
 func (a *WorkerArtifacts) startInstallStageReclaim(ctx context.Context, stageDir, entryPath, genID string, lockState *stageLockPassState, report *StagingReclaimReport, scanBudget int) error {

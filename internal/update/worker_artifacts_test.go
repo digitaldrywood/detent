@@ -403,7 +403,7 @@ func stagingLockPathForEntry(t *testing.T, root, stagingPath string) string {
 	if err != nil {
 		t.Fatalf("Lstat(%s) error = %v", stagingPath, err)
 	}
-	_, installID, genID, ok := parseStagingEntry(filepath.Base(stagingPath), info.Mode().Type())
+	_, installID, genID, _, ok := parseStagingEntry(filepath.Base(stagingPath), info.Mode().Type())
 	if !ok {
 		t.Fatalf("staging path %s does not carry installation and generation binding", stagingPath)
 	}
@@ -835,8 +835,16 @@ func TestWorkerDiscoveryRunsOutsideHeartbeat(t *testing.T) {
 
 func TestWorkerArtifactsReclaimInterruptedStaging(t *testing.T) {
 	t.Parallel()
-	for _, stage := range []string{"install", "archive"} {
-		t.Run(stage, func(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		stage          string
+		replaceArchive bool
+	}{
+		{name: "install", stage: "install"},
+		{name: "archive", stage: "archive"},
+		{name: "archive_replaced_before_restart", stage: "archive", replaceArchive: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			base, fixture, publish := runnableWorkerArtifactFixture(t)
 			t.Cleanup(func() { _ = base.Close() })
@@ -956,7 +964,7 @@ func TestWorkerArtifactsReclaimInterruptedStaging(t *testing.T) {
 			var abandonedPath string
 			var expectedBytes int64
 			interruptedErr := errors.New("simulated crash before rename")
-			if stage == "install" {
+			if tc.stage == "install" {
 				gen1.beforeInstallRename = func(staging string) error {
 					abandonedPath = staging
 					info, statErr := os.Stat(filepath.Join(staging, projectName))
@@ -983,7 +991,7 @@ func TestWorkerArtifactsReclaimInterruptedStaging(t *testing.T) {
 			if abandonedPath == "" || expectedBytes <= 0 {
 				t.Fatalf("interrupted staging not captured: path=%q bytes=%d", abandonedPath, expectedBytes)
 			}
-			if stage == "install" {
+			if tc.stage == "install" {
 				wantPayloadBytes := int64(len(workerArtifactFixturePayload("1.0.3")))
 				if expectedBytes != wantPayloadBytes {
 					t.Fatalf("staged binary size = %d, want payload size %d", expectedBytes, wantPayloadBytes)
@@ -995,6 +1003,21 @@ func TestWorkerArtifactsReclaimInterruptedStaging(t *testing.T) {
 			gen1LockPath := stagingLockPathForEntry(t, root, abandonedPath)
 			if _, err := os.Stat(gen1LockPath); err != nil {
 				t.Fatalf("interrupted generation lock missing before retention: %v", err)
+			}
+			var movedArchivePath string
+			var replacementArchiveBody []byte
+			if tc.replaceArchive {
+				movedArchivePath = filepath.Join(t.TempDir(), "moved-archive")
+				if err := os.Rename(abandonedPath, movedArchivePath); err != nil {
+					t.Fatalf("rename interrupted archive: %v", err)
+				}
+				replacementArchiveBody = []byte("unrelated-replacement-archive-payload")
+				if err := os.WriteFile(abandonedPath, replacementArchiveBody, 0o600); err != nil {
+					t.Fatalf("write replacement archive file: %v", err)
+				}
+				if _, err := os.Stat(gen1LockPath); err != nil {
+					t.Fatalf("generation lock missing after replacement: %v", err)
+				}
 			}
 
 			offlineClient := &workerReleaseFixture{listErr: errors.New("offline after restart")}
@@ -1025,7 +1048,11 @@ func TestWorkerArtifactsReclaimInterruptedStaging(t *testing.T) {
 			if !totalReport.Complete {
 				t.Fatal("bounded local retention did not complete scan")
 			}
-			if totalReport.ReclaimedItems != 1 || totalReport.ReclaimedBytes != expectedBytes {
+			if tc.replaceArchive {
+				if totalReport.ReclaimedItems != 0 || totalReport.ReclaimedBytes != 0 {
+					t.Fatalf("replaced archive reclaimed = %+v, want 0 items and 0 bytes", totalReport)
+				}
+			} else if totalReport.ReclaimedItems != 1 || totalReport.ReclaimedBytes != expectedBytes {
 				t.Fatalf("reclaimed = %+v, want 1 item and %d bytes", totalReport, expectedBytes)
 			}
 			if totalReport.SkippedActive == 0 {
@@ -1035,7 +1062,18 @@ func TestWorkerArtifactsReclaimInterruptedStaging(t *testing.T) {
 				t.Fatalf("expected foreign/unowned staging to be skipped: %+v", totalReport)
 			}
 
-			if _, err := os.Stat(abandonedPath); !errors.Is(err, os.ErrNotExist) {
+			if tc.replaceArchive {
+				gotReplacement, readErr := os.ReadFile(abandonedPath)
+				if readErr != nil {
+					t.Fatalf("replacement archive file missing after retention: %v", readErr)
+				}
+				if string(gotReplacement) != string(replacementArchiveBody) {
+					t.Fatalf("replacement archive body = %q, want %q", gotReplacement, replacementArchiveBody)
+				}
+				if _, err := os.Stat(movedArchivePath); err != nil {
+					t.Fatalf("moved original archive missing: %v", err)
+				}
+			} else if _, err := os.Stat(abandonedPath); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("abandoned staging still exists: %v", err)
 			}
 			if _, err := os.Stat(gen1LockPath); !errors.Is(err, os.ErrNotExist) {

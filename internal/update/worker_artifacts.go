@@ -431,7 +431,9 @@ func (c *workerArchiveCache) Download(ctx context.Context, url string) ([]byte, 
 			return nil, err
 		}
 	}
-	file, err := os.CreateTemp(c.root, stagingArchiveNamePrefix(c.installationID, genID))
+	archiveSum := sha256.Sum256(data)
+	archiveDigest := hex.EncodeToString(archiveSum[:])
+	file, err := os.CreateTemp(c.root, stagingArchiveNamePrefix(c.installationID, genID, archiveDigest))
 	if err != nil {
 		return nil, err
 	}
