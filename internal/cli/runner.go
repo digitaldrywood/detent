@@ -773,6 +773,110 @@ func claudeConfigDirFromCommand(command string, lookupEnv func(string) (string, 
 	return filepath.Clean(dir)
 }
 
+func isDefaultClaudeCommand(command string) bool {
+	if strings.ContainsAny(command, ";|&`") || strings.Contains(command, "$(") {
+		return false
+	}
+	words, ok := splitSimpleShellWords(command)
+	if !ok || len(words) == 0 {
+		return false
+	}
+	i := 0
+	for i < len(words) && isShellEnvAssignment(words[i]) {
+		i++
+	}
+	if i < len(words) && (words[i] == "env" || filepath.Base(words[i]) == "env") {
+		i++
+		for i < len(words) {
+			if words[i] == "--" {
+				i++
+				break
+			}
+			if strings.HasPrefix(words[i], "-") || isShellEnvAssignment(words[i]) {
+				i++
+				continue
+			}
+			break
+		}
+	}
+	if i >= len(words) {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(words[i]))
+	return base == "claude" || base == "claude.exe"
+}
+
+func isShellEnvAssignment(word string) bool {
+	eq := strings.IndexByte(word, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := range eq {
+		ch := word[i]
+		if i == 0 {
+			if (ch < 'A' || ch > 'Z') && (ch < 'a' || ch > 'z') && ch != '_' {
+				return false
+			}
+			continue
+		}
+		if (ch < 'A' || ch > 'Z') && (ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') && ch != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func splitSimpleShellWords(command string) ([]string, bool) {
+	var words []string
+	var current strings.Builder
+	inToken := false
+	var quote byte
+	for i := 0; i < len(command); i++ {
+		ch := command[i]
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+				continue
+			}
+			if quote == '"' && ch == '\\' && i+1 < len(command) {
+				i++
+				current.WriteByte(command[i])
+				continue
+			}
+			current.WriteByte(ch)
+			continue
+		}
+		switch ch {
+		case '\'', '"':
+			quote = ch
+			inToken = true
+		case '\\':
+			if i+1 >= len(command) {
+				return nil, false
+			}
+			i++
+			current.WriteByte(command[i])
+			inToken = true
+		case ' ', '\t', '\n', '\r':
+			if inToken {
+				words = append(words, current.String())
+				current.Reset()
+				inToken = false
+			}
+		default:
+			current.WriteByte(ch)
+			inToken = true
+		}
+	}
+	if quote != 0 {
+		return nil, false
+	}
+	if inToken {
+		words = append(words, current.String())
+	}
+	return words, true
+}
+
 func buildClaudeAgentBackend(command string, cfg workflowconfig.ClaudeCodeOptions, policies ...func() (isolation.Policy, error)) (runnerpkg.AgentBackend, error) {
 	return buildClaudeAgentBackendWithOptions(command, cfg, claudecode.Options{}, policies...)
 }
@@ -793,20 +897,21 @@ func buildClaudeAgentBackendWithOptions(command string, cfg workflowconfig.Claud
 		CommandFactoryWithArgs: func(ctx context.Context, args []string) *exec.Cmd {
 			return buildClaudeCommandFromConfig(ctx, command, cfg.Shell, args)
 		},
-		PermissionMode:         cfg.PermissionMode,
-		Effort:                 cfg.Effort,
-		AllowedTools:           cfg.AllowedTools,
-		DisallowedTools:        cfg.DisallowedTools,
-		IncludePartialMessages: cfg.IncludePartialMessages,
-		ExtraArgs:              cfg.ExtraArgs,
-		TurnTimeout:            durationFromMillis(cfg.TurnTimeoutMS),
-		StallTimeout:           durationFromMillis(cfg.StallTimeoutMS),
-		ConfigDir:              configDir,
-		CapacityAccount:        capacityAccount,
-		UsageURL:               overrides.UsageURL,
-		HTTPClient:             overrides.HTTPClient,
-		ReadKeychain:           overrides.ReadKeychain,
-		Now:                    overrides.Now,
+		PermissionMode:          cfg.PermissionMode,
+		Effort:                  cfg.Effort,
+		AllowedTools:            cfg.AllowedTools,
+		DisallowedTools:         cfg.DisallowedTools,
+		IncludePartialMessages:  cfg.IncludePartialMessages,
+		ExtraArgs:               cfg.ExtraArgs,
+		TurnTimeout:             durationFromMillis(cfg.TurnTimeoutMS),
+		StallTimeout:            durationFromMillis(cfg.StallTimeoutMS),
+		ConfigDir:               configDir,
+		DisableDefaultConfigDir: configDir == "" && !isDefaultClaudeCommand(command),
+		CapacityAccount:         capacityAccount,
+		UsageURL:                overrides.UsageURL,
+		HTTPClient:              overrides.HTTPClient,
+		ReadKeychain:            overrides.ReadKeychain,
+		Now:                     overrides.Now,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create claude backend: %w", err)

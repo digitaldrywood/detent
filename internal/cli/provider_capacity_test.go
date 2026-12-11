@@ -721,6 +721,41 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 		}
 	})
 
+	t.Run("unlabeled sign-in clears stale file label and windows", func(t *testing.T) {
+		usage := &runner.ProviderUsage{}
+		usage.ObserveAccountState("codex", "acct-unlabeled", "", "signed_in")
+		usage.ObserveBilling("codex", "subscription")
+
+		reports := withProviderUsage([]providercapacity.Report{{
+			Backend:      "codex",
+			AccountLabel: "old@example.com",
+			AccountState: "signed_in",
+			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
+		}}, []*runner.ProviderUsage{usage})
+		if reports[0].AccountLabel != "" || reports[0].AccountState != "signed_in" || len(reports[0].UsageWindows) != 0 {
+			t.Fatalf("unlabeled signed-in report = %+v, want signed_in with empty label and no stale file windows", reports[0])
+		}
+
+		usageWithFresh := &runner.ProviderUsage{}
+		backends := []workflowconfig.AgentBackend{{ID: "codex", Kind: workflowconfig.AgentBackendCodex}}
+		initial := []providercapacity.Report{{
+			Backend:      "codex",
+			AccountLabel: "old@example.com",
+			AccountState: "signed_in",
+			UsageWindows: []providercapacity.UsageWindow{{Kind: "weekly", PercentUsed: &fileWeekly, ObservedAt: now}},
+		}}
+		reports = withProviderAccount(t.Context(), initial, backends, func(context.Context, workflowconfig.AgentBackend) (runner.AgentAccountInfo, error) {
+			return runner.AgentAccountInfo{Billing: "subscription", AccountState: "signed_in", AccountKnown: true}, nil
+		}, []*runner.ProviderUsage{usageWithFresh})
+		usageWithFresh.Observe("codex", &telemetry.RateLimits{
+			Primary: &telemetry.RateLimitBucket{WindowKind: "five_hour", PercentUsed: &newFiveHour, ObservedAt: &now},
+		})
+		reports = withProviderUsage(reports, []*runner.ProviderUsage{usageWithFresh})
+		if reports[0].AccountLabel != "" || reports[0].AccountState != "signed_in" || len(reports[0].UsageWindows) != 1 || reports[0].UsageWindows[0].Kind != "five_hour" || *reports[0].UsageWindows[0].PercentUsed != 12 {
+			t.Fatalf("unlabeled signed-in report with fresh window = %+v, want signed_in with empty label and only fresh five_hour 12%%", reports[0])
+		}
+	})
+
 	t.Run("identity-agnostic agy quota read preserves file label and unrefreshed windows", func(t *testing.T) {
 		usage := &runner.ProviderUsage{}
 		cfg := workflowconfig.AgentBackend{ID: "antigravity", Kind: workflowconfig.AgentBackendAntigravity}
@@ -926,7 +961,87 @@ func TestWithProviderUsageFileModeSignOutAndAccountSwitch(t *testing.T) {
 				t.Fatalf("report[%d] usage windows = %v, want five_hour=%.0f weekly=%.0f", i, byKind, w.fiveHour, w.weekly)
 			}
 		}
+
+		wrapperScript := filepath.Join(root, "claude-design-wrapper")
+		wrapperBody := "#!/bin/sh\nprintf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"wrapper@example.com\"}'\n"
+		if err := os.WriteFile(wrapperScript, []byte(wrapperBody), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		keychainCalled := false
+		wrapperBackend, err := buildClaudeAgentBackendWithOptions(wrapperScript, workflowconfig.ClaudeCodeOptions{}, claudecode.Options{
+			UsageURL:   server.URL,
+			HTTPClient: client,
+			ReadKeychain: func(context.Context, string) ([]byte, error) {
+				keychainCalled = true
+				return []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-claude","expiresAt":%d}}`, validExpiry)), nil
+			},
+			Now: func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("buildClaudeAgentBackendWithOptions(wrapper) error = %v", err)
+		}
+		wrapperObs, err := wrapperBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+		if err != nil {
+			t.Fatalf("wrapper ReadCapacity() error = %v", err)
+		}
+		if keychainCalled {
+			t.Fatal("wrapper ReadCapacity() queried default keychain despite undeclared CLAUDE_CONFIG_DIR")
+		}
+		if wrapperObs.AccountLabel != "wrapper@example.com" || wrapperObs.AccountState != "signed_in" {
+			t.Fatalf("wrapper observation = (%q, %q), want (wrapper@example.com, signed_in)", wrapperObs.AccountLabel, wrapperObs.AccountState)
+		}
+		if wrapperObs.RateLimits != nil {
+			t.Fatalf("wrapper observation inherited default profile RateLimits = %+v, want nil", wrapperObs.RateLimits)
+		}
 	})
+}
+
+func TestClaudeWrapperDoesNotInheritAmbientDefaultProfile(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	defaultDir := filepath.Join(root, ".claude")
+	if err := os.MkdirAll(defaultDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	validExpiry := now.Add(time.Hour).UnixMilli()
+	if err := os.WriteFile(filepath.Join(defaultDir, ".credentials.json"), []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok-default","expiresAt":%d}}`, validExpiry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", root)
+	t.Setenv("CLAUDE_CONFIG_DIR", defaultDir)
+
+	wrapperScript := filepath.Join(root, "claude-design-wrapper")
+	wrapperBody := "#!/bin/sh\nprintf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"wrapper@example.com\"}'\n"
+	if err := os.WriteFile(wrapperScript, []byte(wrapperBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	reset5h := now.Add(3 * time.Hour).Format(time.RFC3339)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":91,"resets_at":%q}}`, reset5h)
+	}))
+	t.Cleanup(server.Close)
+
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+
+	wrapperBackend, err := buildClaudeAgentBackendWithOptions(wrapperScript, workflowconfig.ClaudeCodeOptions{}, claudecode.Options{
+		UsageURL:   server.URL,
+		HTTPClient: client,
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("buildClaudeAgentBackendWithOptions(wrapper) error = %v", err)
+	}
+	obs, err := wrapperBackend.(runner.AgentCapacityReader).ReadCapacity(t.Context())
+	if err != nil {
+		t.Fatalf("wrapper ReadCapacity() error = %v", err)
+	}
+	if obs.AccountLabel != "wrapper@example.com" || obs.AccountState != "signed_in" {
+		t.Fatalf("wrapper observation = (%q, %q), want (wrapper@example.com, signed_in)", obs.AccountLabel, obs.AccountState)
+	}
+	if obs.RateLimits != nil {
+		t.Fatalf("wrapper observation inherited ambient CLAUDE_CONFIG_DIR/HOME RateLimits = %+v, want nil", obs.RateLimits)
+	}
 }
 
 type fakeAntigravityCapacityBackend struct {

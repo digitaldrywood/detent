@@ -117,6 +117,32 @@ describe("deduplicateProviderCapacities", () => {
       ],
       wantDesignPercent: 82,
     },
+    {
+      name: "unlabeled signed-in",
+      accountState: "signed_in" as const,
+      designWindows: [
+        {
+          kind: "seven_day",
+          percent_used: 77,
+          observed_at: "2026-12-04T20:56:00Z",
+          reset_at: "2026-12-09T15:00:00Z",
+        },
+      ],
+      wantDesignPercent: 77,
+    },
+    {
+      name: "unlabeled legacy",
+      accountState: undefined,
+      designWindows: [
+        {
+          kind: "seven_day",
+          percent_used: 64,
+          observed_at: "2026-12-04T20:56:00Z",
+          reset_at: "2026-12-09T15:00:00Z",
+        },
+      ],
+      wantDesignPercent: 64,
+    },
   ])("keeps a $name separately named backend distinct from a signed-in backend sharing the same alias", ({ accountState, designWindows, wantDesignPercent }) => {
     const signedIn = makeCapacity(35, {
       backend: "claude",

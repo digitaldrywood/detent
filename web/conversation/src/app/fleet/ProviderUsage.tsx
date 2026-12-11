@@ -136,15 +136,12 @@ export function deduplicateProviderCapacities(capacities: readonly ProviderCapac
       identityKey = `${providerKey}::signed_out:${aliasKey}:${entry.backend.trim()}`;
     } else if (labelKey) {
       identityKey = `${providerKey}::label:${labelKey}`;
-    } else if (entry.account_state === "unknown") {
-      identityKey = `${providerKey}::unknown:${aliasKey}:${entry.backend.trim()}`;
+    } else if (entry.account_state === "unknown" || entry.account_state === "signed_in") {
+      identityKey = `${providerKey}::${entry.account_state}:${aliasKey}:${entry.backend.trim()}`;
     } else {
       const labels = labelsByProviderAlias.get(`${providerKey}::${aliasKey}`);
-      if (labels?.size === 1) {
-        const [onlyLabel] = labels;
-        identityKey = `${providerKey}::label:${onlyLabel}`;
-      } else if (labels && labels.size > 1) {
-        identityKey = `${providerKey}::ambiguous:${aliasKey}:${entry.backend.trim()}`;
+      if (labels && labels.size > 0) {
+        identityKey = `${providerKey}::unlabeled:${aliasKey}:${entry.backend.trim()}`;
       } else {
         identityKey = `${providerKey}::unlabeled:${aliasKey}`;
       }

@@ -227,16 +227,19 @@ func withProviderUsage(reports []providercapacity.Report, usage []*runner.Provid
 			reports[i].Billing = snap.Billing
 			if snap.AccountObserved {
 				reports[i].AccountState = snap.AccountState
-				if snap.AccountState == "signed_out" || (snap.AccountLabel == "" && snap.AccountState != "signed_in") {
+				if snap.AccountState == "signed_out" || snap.AccountLabel == "" {
 					reports[i].AccountLabel = ""
 					reports[i].UsageWindows = nil
-				} else if snap.AccountLabel != "" {
+				} else {
 					if reports[i].AccountLabel != snap.AccountLabel {
 						reports[i].UsageWindows = nil
 					}
 					reports[i].AccountLabel = snap.AccountLabel
 				}
 			} else if snap.AccountLabel != "" {
+				if reports[i].AccountLabel != snap.AccountLabel {
+					reports[i].UsageWindows = nil
+				}
 				reports[i].AccountLabel = snap.AccountLabel
 				reports[i].AccountState = "signed_in"
 			}
@@ -327,6 +330,7 @@ func withProviderAccount(ctx context.Context, reports []providercapacity.Report,
 					reports[i].Billing = observed.Billing
 				}
 				if observed.AccountKnown || observed.AccountLabel != "" || (observed.AccountState != "" && observed.AccountState != "unknown") {
+					priorLabel := reports[i].AccountLabel
 					label := strings.TrimSpace(observed.AccountLabel)
 					if label != "" && providercapacity.ValidAccountLabel(label) {
 						reports[i].AccountLabel = label
@@ -343,6 +347,9 @@ func withProviderAccount(ctx context.Context, reports []providercapacity.Report,
 					}
 					if state == "signed_out" {
 						reports[i].AccountLabel = ""
+					}
+					if state == "signed_out" || reports[i].AccountLabel == "" || priorLabel != reports[i].AccountLabel {
+						reports[i].UsageWindows = nil
 					}
 					reports[i].AccountState = state
 					if len(usage) > 0 && usage[0] != nil {

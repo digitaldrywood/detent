@@ -131,6 +131,9 @@ func (b *AgentBackend) resolveClaudeConfigDir() (string, bool) {
 	if dir := strings.TrimSpace(b.options.ConfigDir); dir != "" {
 		return dir, true
 	}
+	if b.options.DisableDefaultConfigDir {
+		return "", false
+	}
 	if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
 		return dir, true
 	}
@@ -151,12 +154,13 @@ func claudeKeychainServiceName(configDir string, customDir bool) string {
 
 func (b *AgentBackend) readOAuthAccessToken(ctx context.Context, now time.Time) (string, error) {
 	configDir, customDir := b.resolveClaudeConfigDir()
-	if configDir != "" {
-		raw, err := os.ReadFile(filepath.Join(configDir, ".credentials.json"))
-		if err == nil {
-			if token, ok := parseClaudeOAuthToken(raw, now); ok {
-				return token, nil
-			}
+	if configDir == "" {
+		return "", errors.New("claude oauth credentials unavailable")
+	}
+	raw, err := os.ReadFile(filepath.Join(configDir, ".credentials.json"))
+	if err == nil {
+		if token, ok := parseClaudeOAuthToken(raw, now); ok {
+			return token, nil
 		}
 	}
 
