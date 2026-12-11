@@ -291,5 +291,10 @@ func Allowed(facts hubrecords.ClaimSourceFacts, machine, runner string) (bool, s
 		reason := fmt.Sprintf("Change %s version %s has no verified Hub source; recapture the exact head on source runner %s", facts.ChangeID, facts.VersionID, owner)
 		return owner != "" && machine == owner && (ownerRunner == "" || ownerRunner == runner), reason
 	}
+	if checkpoint != nil && checkpoint.PreservesSource() {
+		owner, ownerRunner := facts.CheckpointMachine, facts.CheckpointRunner
+		reason := fmt.Sprintf("Checkpoint %s on source runner %s preserves local source; recover on source runner %s", facts.AttemptID, owner, owner)
+		return owner != "" && machine == owner && (ownerRunner == "" || ownerRunner == runner), reason
+	}
 	return true, "No source is pinned to a runner"
 }

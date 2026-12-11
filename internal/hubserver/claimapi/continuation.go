@@ -13,7 +13,7 @@ import (
 
 const (
 	maxContinuationEntries = 16384
-	continuationTTL        = 5 * time.Second
+	continuationTTL        = 2 * time.Minute
 )
 
 type localContinuationKey struct {

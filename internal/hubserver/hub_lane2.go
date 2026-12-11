@@ -636,7 +636,10 @@ type legacySourceClassifyKey struct {
 	itemID       int64
 }
 
-var legacySourceClassifyInflight sync.Map
+var (
+	legacySourceClassifyInflight sync.Map
+	legacySourceClassifySem      = make(chan struct{}, 4)
+)
 
 func (s *Service) scheduleLegacySourceClassify(organization tracker.OrganizationID, project tracker.ProjectID, item corestore.WorkItem) {
 	if s == nil || s.config.TenantRepository == nil || s.RunDetailStore() == nil || item.ID <= 0 {
@@ -646,8 +649,17 @@ func (s *Service) scheduleLegacySourceClassify(organization tracker.Organization
 	if _, loaded := legacySourceClassifyInflight.LoadOrStore(key, struct{}{}); loaded {
 		return
 	}
+	select {
+	case legacySourceClassifySem <- struct{}{}:
+	default:
+		legacySourceClassifyInflight.Delete(key)
+		return
+	}
 	s.tokenUseWork.Go(func() {
-		defer legacySourceClassifyInflight.Delete(key)
+		defer func() {
+			<-legacySourceClassifySem
+			legacySourceClassifyInflight.Delete(key)
+		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_, _, _ = claimsource.ClassifyLegacyCheckpoints(ctx, claimsource.Deps{

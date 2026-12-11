@@ -18,6 +18,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -320,5 +321,28 @@ func TestClaimFullCapacityShortCircuitsBeforeRelationshipLock(t *testing.T) {
 	}
 	if writer.graphLockCall != 0 {
 		t.Fatalf("LockRelationshipGraph called %d times on full-capacity poll, want 0", writer.graphLockCall)
+	}
+}
+
+func TestProviderReportsDispatchEqualEffectiveState(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	base := providercapacity.Report{
+		Provider:     "openai",
+		Backend:      "codex",
+		AccountAlias: "default",
+		Models:       []string{"gpt-5"},
+		Availability: "available",
+		ObservedAt:   now.Add(-10 * time.Second),
+	}
+	stale := base
+	stale.ObservedAt = now.Add(-(providercapacity.MaxAge + 10*time.Second))
+	freshLater := base
+	freshLater.ObservedAt = now
+	if !providerReportsDispatchEqual([]providercapacity.Report{base}, []providercapacity.Report{freshLater}, now) {
+		t.Fatal("providerReportsDispatchEqual() returned false for two fresh reports with identical normalized fields")
+	}
+	if providerReportsDispatchEqual([]providercapacity.Report{stale}, []providercapacity.Report{freshLater}, now) {
+		t.Fatal("providerReportsDispatchEqual() ignored stale-to-fresh effective state transition")
 	}
 }

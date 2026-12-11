@@ -326,4 +326,102 @@ func TestRankedCandidateShortlistPlanGuard(t *testing.T) {
 			Limit:                32,
 		}, 200, 200, 5000)
 	})
+
+	t.Run("tied_ranks_with_state_priority", func(t *testing.T) {
+		runPlanCheck(t, claimstore.RankedShortlistQuery{
+			RunnerID:             "run_plan",
+			TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
+			ExcludeTargetProject: true,
+			RankCutoffOnly:       true,
+			StatePriority:        []string{"Todo"},
+			AvailableAt:          now,
+			Limit:                32,
+		}, 200, 200, 5000)
+	})
+
+	t.Run("aged_item_wins_one_row_page_and_paginates", func(t *testing.T) {
+		if _, err := admin.ExecContext(ctx, `UPDATE issue_claim_facts SET dispatch_wait_since = $1 WHERE organization_id = $2 AND project_id = 'prj_plan_01' AND work_item_id = 'wi_prj_plan_01_50'`, now.Add(-96*time.Hour), org); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE issue_claim_facts`); err != nil {
+			t.Fatal(err)
+		}
+		var page1, page2 claimstore.RankedShortlistPage
+		if err := repo.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			page1, err = r.RankedCandidateShortlist(ctx, claimstore.RankedShortlistQuery{
+				RunnerID:             "run_plan",
+				TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
+				ExcludeTargetProject: true,
+				RankCutoffOnly:       true,
+				AvailableAt:          now,
+				Limit:                1,
+			})
+			if err != nil {
+				return err
+			}
+			page2, err = r.RankedCandidateShortlist(ctx, claimstore.RankedShortlistQuery{
+				RunnerID:             "run_plan",
+				TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
+				ExcludeTargetProject: true,
+				RankCutoffOnly:       true,
+				AvailableAt:          now,
+				After:                page1.Next,
+				Limit:                1,
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(page1.Items) != 1 || page1.Items[0].WorkItemID != "wi_prj_plan_01_50" {
+			t.Fatalf("page1 = %+v, want aged wi_prj_plan_01_50 first", page1.Items)
+		}
+		if len(page2.Items) != 1 || page2.Items[0].WorkItemID != "wi_prj_plan_01_1" {
+			t.Fatalf("page2 = %+v, want fresh wi_prj_plan_01_1 second", page2.Items)
+		}
+	})
+
+	t.Run("organization_board_watermark_bounded", func(t *testing.T) {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `SELECT set_config('detent.organization_id', $1, true)`, string(org)); err != nil {
+			t.Fatal(err)
+		}
+		var raw string
+		if err := tx.QueryRow(ctx, `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) `+postgres.OrganizationBoardWatermarkSQL, string(org)).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var plans []struct {
+			Plan map[string]any `json:"Plan"`
+		}
+		if err := json.Unmarshal([]byte(raw), &plans); err != nil {
+			t.Fatal(err)
+		}
+		var totalExamined float64
+		var walk func(map[string]any)
+		walk = func(node map[string]any) {
+			if _, hasRel := node["Relation Name"]; hasRel {
+				rows, _ := node["Actual Rows"].(float64)
+				removed, _ := node["Rows Removed by Filter"].(float64)
+				loops, _ := node["Actual Loops"].(float64)
+				totalExamined += (rows + removed) * max(1, loops)
+			}
+			if children, ok := node["Plans"].([]any); ok {
+				for _, child := range children {
+					if m, ok := child.(map[string]any); ok {
+						walk(m)
+					}
+				}
+			}
+		}
+		for _, p := range plans {
+			walk(p.Plan)
+		}
+		if totalExamined > 5 {
+			t.Fatalf("OrganizationBoardWatermarkSQL examined %.0f rows across 40 projects (max 5)\n%s", totalExamined, raw)
+		}
+	})
 }

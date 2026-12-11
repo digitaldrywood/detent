@@ -222,6 +222,7 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 						RunnerID:                runnerID,
 						TargetCandidate:         &target,
 						ExcludeTargetProject:    true,
+						RankCutoffOnly:          true,
 						States:                  selected.WorkflowStates,
 						Authors:                 selected.Authors,
 						Assignees:               selected.Assignees,

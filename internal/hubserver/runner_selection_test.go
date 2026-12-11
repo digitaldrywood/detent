@@ -487,10 +487,12 @@ func TestClaimSkipsInlineLegacySourceClassification(t *testing.T) {
 		name           string
 		history        int
 		soleCopy       bool
+		noVersion      bool
 		durableVersion bool
 	}{
 		{name: "clean legacy checkpoint dispatches with zero DB writebacks", history: 5},
 		{name: "sole-copy legacy checkpoint admits original runner and refuses other runner", history: 1, soleCopy: true},
+		{name: "versionless sole-copy legacy checkpoint preserves owner after classification", history: 1, soleCopy: true, noVersion: true},
 		{name: "superseding durable version dispatches on any runner with zero checkpoint reads", history: 3, soleCopy: true, durableVersion: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -512,7 +514,7 @@ func TestClaimSkipsInlineLegacySourceClassification(t *testing.T) {
 				}
 				recordSelectionFixtureAttempt(t, f, r, issue, "failed", cp)
 			}
-			if test.soleCopy {
+			if test.soleCopy && !test.noVersion {
 				path := f.base + "/work-items/" + string(issue.WorkItemID) + "/changes"
 				response := performHubAPIRequest(t, f.service, http.MethodPost, path, f.token, tracker.CreateChange{Mutation: tracker.Mutation{IdempotencyKey: "legacy-chg"}, Title: "Legacy change"})
 				requireNativeStatus(t, response, http.StatusOK)
@@ -1187,7 +1189,9 @@ func TestRankedShortlistResumesPastNinetySixRejectedForeignItems(t *testing.T) {
 	}
 	lowerIssue := lower.create(t, "lower ready work")
 	claim := tracker.NativeClaim{PolicyID: hubTestPolicy().ID, MachineID: r.binding.MachineID, SessionID: "lower-attempt-1", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}}
+	claim.SessionID = "lower-attempt-1"
 	requireNativeStatus(t, performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims", r.redemption.Credential, claim), http.StatusConflict)
+	now = now.Add(6 * time.Second)
 	claim.SessionID = "lower-attempt-2"
 	requireNativeStatus(t, performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims", r.redemption.Credential, claim), http.StatusConflict)
 	previewResp := performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims/preview", r.redemption.Credential, tracker.NativeCapacityPreview{NativeClaim: claim, CheckCapacity: true})
@@ -1285,9 +1289,7 @@ func TestRankedShortlistEqualRankABCWithLateBudgetRefusal(t *testing.T) {
 	}
 	claim := tracker.NativeClaim{PolicyID: hubTestPolicy().ID, MachineID: r.binding.MachineID, SessionID: "equal-rank-abc", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}}
 	resp := performHubAPIRequest(t, local.service, http.MethodPost, local.base+"/claims", r.redemption.Credential, claim)
-	if resp.Code == http.StatusOK {
-		t.Fatalf("local claim granted lease %s instead of refusing when local A failed budget and foreign B outranks local C", resp.Body.String())
-	}
+	requireNativeStatus(t, resp, http.StatusConflict)
 	previewResp := performHubAPIRequest(t, local.service, http.MethodPost, local.base+"/claims/preview", r.redemption.Credential, tracker.NativeCapacityPreview{NativeClaim: claim, CheckCapacity: true})
 	requireNativeStatus(t, previewResp, http.StatusOK)
 	var previewPage tracker.NativeCapacityPage
@@ -1296,6 +1298,29 @@ func TestRankedShortlistEqualRankABCWithLateBudgetRefusal(t *testing.T) {
 		if item.WorkItemID == localC.WorkItemID {
 			t.Fatalf("capacity-checked preview included %s ahead of higher-ranked foreign candidate %s", localC.WorkItemID, foreignB.WorkItemID)
 		}
+	}
+	requireNativeStatus(t, performHubAPIRequest(t, local.service, http.MethodPost, local.base+"/machines/"+string(r.binding.MachineID)+"/heartbeat", r.redemption.Credential, map[string]any{
+		"display_name": "Runner", "capacity": 4, "version": "test", "backend_isolation": r.redemption.BackendIsolation,
+		"admission": map[string]any{
+			"context":         tracker.NativeAdmissionContext{WorkflowStates: []string{"Todo"}, PolicyID: hubTestPolicy().ID, ObservedAt: now},
+			"runner_revision": 1,
+		},
+	}), http.StatusOK)
+	runtimeResp := performHubAPIRequest(t, local.service, http.MethodGet, local.base+"/work-items/"+string(localA.WorkItemID)+"/runtime", local.token, nil)
+	requireNativeStatus(t, runtimeResp, http.StatusOK)
+	var runtimeEvidence tracker.NativeRuntimeEvidence
+	decodeHubResponse(t, runtimeResp, &runtimeEvidence)
+	foundEqualRankCompetition := false
+	for _, adm := range runtimeEvidence.Admission {
+		if adm.RunnerID == r.binding.RunnerID {
+			if adm.Outcome != "unknown" || !slices.Contains(adm.Unavailable, "cross_project_priority_competition") {
+				t.Fatalf("equal-rank runtime admission for %s = %+v, want unknown with cross_project_priority_competition", r.binding.RunnerID, adm)
+			}
+			foundEqualRankCompetition = true
+		}
+	}
+	if !foundEqualRankCompetition {
+		t.Fatalf("runner %s missing from equal-rank runtime admission: %+v", r.binding.RunnerID, runtimeEvidence.Admission)
 	}
 }
 
@@ -1338,15 +1363,9 @@ func TestDurableVersionSourceInvalidationPersistsAcrossHubInstances(t *testing.T
 	details.mu.Lock()
 	delete(details.data, versionRow.SourceObjectKey)
 	details.mu.Unlock()
-	stored, err := claimsource.VerifyAndReconcileVersionSource(t.Context(), claimsource.Deps{
-		Repository: svc1.config.TenantRepository,
-		Details:    details,
-	}, f.project.OrganizationID, versionRow, now)
-	if err != nil {
-		t.Fatalf("VerifyAndReconcileVersionSource() error = %v", err)
-	}
-	if stored {
-		t.Fatal("VerifyAndReconcileVersionSource() reported deleted bundle as stored")
+	downloadResp := performHubAPIRequest(t, svc1, http.MethodGet, cf.path+"/versions/"+version.ID+"/source", f.token, nil)
+	if downloadResp.Code == http.StatusOK {
+		t.Fatalf("source download succeeded after bundle deletion: %s", downloadResp.Body.String())
 	}
 
 	svc2 := cloneServiceWithConfig(t, svc1, nil)

@@ -41,7 +41,8 @@ func TestAllowedFollowsDevelopSourceRule(t *testing.T) {
 		reason          string
 	}{
 		{"no pinned source", hubrecords.ClaimSourceFacts{}, "machine_other", "runner_other", true, "No source is pinned to a runner"},
-		{"local checkpoint without version", withCheckpoint(hubrecords.ClaimSourceFacts{}, local), "machine_other", "runner_other", true, "No source is pinned to a runner"},
+		{"local dirty checkpoint without version refuses other runner", withCheckpoint(hubrecords.ClaimSourceFacts{}, local), "machine_other", "runner_other", false, "Checkpoint attempt on source runner machine_checkpoint preserves local source; recover on source runner machine_checkpoint"},
+		{"local dirty checkpoint without version admits owner", withCheckpoint(hubrecords.ClaimSourceFacts{}, local), "machine_checkpoint", "runner_checkpoint", true, "Checkpoint attempt on source runner machine_checkpoint preserves local source; recover on source runner machine_checkpoint"},
 		{"git ref checkpoint", withCheckpoint(unsourced, gitRef), "machine_other", "runner_other", true, "Checkpoint refs/detent/example is in the project repository; any eligible runner restores it"},
 		{"verified Hub source", withCheckpoint(stored, missing), "machine_other", "runner_other", true, "Verified Change source is stored on the Hub; any eligible runner restores it"},
 		{"missing checkpoint refuses source runner", withCheckpoint(unsourced, missing), "machine_checkpoint", "runner_checkpoint", false, "Checkpoint attempt on source runner machine_checkpoint is missing; restore and verify source before recovery"},

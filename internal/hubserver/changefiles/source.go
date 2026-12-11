@@ -2,10 +2,12 @@ package changefiles
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/labstack/echo/v4"
 
+	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -37,6 +39,9 @@ func (s *Service) Source(c echo.Context) error {
 	}
 	bundle, err := content.SourceBundle(ctx, scope.Organization, row, *version.Source)
 	if err != nil {
+		if s.deps.OnSourceMissing != nil && ctx.Err() == nil && !errors.Is(err, artifact.ErrStorage) && (errors.Is(err, artifact.ErrMissing) || errors.Is(err, artifact.ErrIntegrity)) {
+			s.deps.OnSourceMissing(ctx, scope.Organization, row)
+		}
 		return s.deps.Error(c, err)
 	}
 	return c.Blob(http.StatusOK, "application/x-git-bundle", bundle)
