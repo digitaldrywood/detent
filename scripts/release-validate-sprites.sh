@@ -75,9 +75,12 @@ run_on_sprite() {
   local remote_cmd
   remote_cmd=$(cat <<'EOF'
 set -euo pipefail
-sudo mkdir -p /mnt/cgroup2
+sudo mkdir -p /mnt/cgroup2 /mnt/ci-tmp
 if ! mountpoint -q /mnt/cgroup2; then
   sudo mount -t cgroup2 none /mnt/cgroup2
+fi
+if ! mountpoint -q /mnt/ci-tmp; then
+  sudo mount -t tmpfs -o size=14G,mode=1777 tmpfs /mnt/ci-tmp
 fi
 sudo rmdir /mnt/cgroup2/sprite-system/detent-release-ci/detent-validation-* 2>/dev/null || true
 sudo mkdir -p /mnt/cgroup2/sprite-system/detent-release-ci/detent-runner
@@ -93,8 +96,6 @@ exec sudo --preserve-env=ORIG_PATH,DETENT_BRANCH,DETENT_SHA,DETENT_MODE unshare 
   set -euo pipefail
   umount /proc/sys/kernel/random/boot_id 2>/dev/null || true
   mount --bind /mnt/cgroup2 /sys/fs/cgroup
-  mkdir -p /mnt/ci-tmp
-  mount -t tmpfs -o size=12G,mode=1777 tmpfs /mnt/ci-tmp
   if [ -S /.sprite/api.sock ]; then
     mount --bind /dev/null /.sprite/api.sock
   fi
@@ -103,21 +104,27 @@ exec sudo --preserve-env=ORIG_PATH,DETENT_BRANCH,DETENT_SHA,DETENT_MODE unshare 
 set -euo pipefail
 umask 0022
 export PATH="/usr/local/go/bin:/usr/lib/postgresql/17/bin:$ORIG_PATH"
-export PLAYWRIGHT_BROWSERS_PATH=/home/sprite/.cache/ms-playwright
-export GOCACHE=/home/sprite/.cache/detent-validate/go-build
-export GOLANGCI_LINT_CACHE=/home/sprite/.cache/detent-validate/golangci-lint
-export DETENT_TOOLS_CACHE=/home/sprite/.cache/detent-validate/tools
-export XDG_CACHE_HOME=/home/sprite/.cache/detent-validate/xdg
-gocache_mb=$(du -sm "$GOCACHE" 2>/dev/null | awk "{print \$1}" || echo 0)
-lintcache_mb=$(du -sm "$GOLANGCI_LINT_CACHE" 2>/dev/null | awk "{print \$1}" || echo 0)
-if [ "${gocache_mb:-0}" -gt 4096 ]; then
-  rm -rf "$GOCACHE"
-fi
-if [ "${lintcache_mb:-0}" -gt 2048 ]; then
-  rm -rf "$GOLANGCI_LINT_CACHE"
-fi
+export PLAYWRIGHT_BROWSERS_PATH=/mnt/ci-tmp/cache/ms-playwright
+export GOMODCACHE=/mnt/ci-tmp/cache/gomod
+export GOCACHE=/mnt/ci-tmp/cache/go-build
+export GOLANGCI_LINT_CACHE=/mnt/ci-tmp/cache/golangci-lint
+export DETENT_TOOLS_CACHE=/mnt/ci-tmp/cache/tools
+export XDG_CACHE_HOME=/mnt/ci-tmp/cache/xdg
 rm -rf /home/sprite/detent/tmp/fanout.* /mnt/ci-tmp/detent-fanout.* 2>/dev/null || true
-mkdir -p -m 700 "$GOCACHE" "$GOLANGCI_LINT_CACHE" "$DETENT_TOOLS_CACHE" "$XDG_CACHE_HOME" /home/sprite/detent/tmp
+mkdir -p -m 700 "$GOMODCACHE" "$GOCACHE" "$GOLANGCI_LINT_CACHE" "$DETENT_TOOLS_CACHE" "$XDG_CACHE_HOME" "$PLAYWRIGHT_BROWSERS_PATH" /home/sprite/detent/tmp
+if command -v ci-cache >/dev/null 2>&1; then
+  cache_pids=()
+  ci-cache pull shared/gomod.tar.zst "$GOMODCACHE" & cache_pids+=($!)
+  ci-cache pull detent/tools.tar.zst "$DETENT_TOOLS_CACHE" & cache_pids+=($!)
+  ci-cache pull detent/go-build.tar.zst "$GOCACHE" & cache_pids+=($!)
+  if [ "$DETENT_MODE" = "lint-build" ]; then
+    ci-cache pull detent/golangci-lint.tar.zst "$GOLANGCI_LINT_CACHE" & cache_pids+=($!)
+  fi
+  if [ "$DETENT_MODE" = "app-browser" ]; then
+    ci-cache pull shared/ms-playwright.tar.zst "$PLAYWRIGHT_BROWSERS_PATH" & cache_pids+=($!)
+  fi
+  for cp in "${cache_pids[@]}"; do wait "$cp" || true; done
+fi
 cd /home/sprite/detent
 git gc --auto --quiet || true
 git fetch origin "+refs/heads/$DETENT_BRANCH:refs/remotes/origin/$DETENT_BRANCH"
@@ -138,6 +145,12 @@ case "$DETENT_MODE" in
     make build TEST_PROCS=12
     DETENT_ONLY_STEPS=assets,generated,migrations,build,vet,lint,windows-build-amd64,windows-build-arm64,windows-vet make check-release TEST_PROCS=12 ASSETS_PREPARED=true
     DETENT_HUBSERVER_SHARD=1/3 TEST_PARALLEL=12 HUBSERVER_TEST_TIMEOUT=5m bash scripts/check-release.sh 12 hubserver-shard
+    if command -v ci-cache >/dev/null 2>&1; then
+      ci-cache push shared/gomod.tar.zst "$GOMODCACHE" 4096 || true
+      ci-cache push detent/tools.tar.zst "$DETENT_TOOLS_CACHE" 1024 || true
+      ci-cache push detent/golangci-lint.tar.zst "$GOLANGCI_LINT_CACHE" 2048 || true
+      ci-cache push detent/go-build.tar.zst "$GOCACHE" 3072 || true
+    fi
     ;;
   app-browser)
     make assets
