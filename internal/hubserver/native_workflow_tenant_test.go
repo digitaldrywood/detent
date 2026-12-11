@@ -34,7 +34,6 @@ func TestWorkerBlockedMoveRecordsCurrentContractHumanAction(t *testing.T) {
 	}{
 		{name: "untyped with current attempt question", evidence: "attempt", status: http.StatusOK},
 		{name: "typed current attempt", evidence: "attempt", typed: true, status: http.StatusOK},
-		{name: "expired session holds on round blocked", evidence: progresscheck.RoundBlocked, typed: true, status: http.StatusOK},
 		{name: "expired session holds on round human action", evidence: progresscheck.RoundHumanAction, typed: true, status: http.StatusOK},
 		{name: "untyped records current contract action", evidence: "contract", status: http.StatusOK, source: "issue_contract"},
 		{name: "typed current contract", evidence: "contract", typed: true, status: http.StatusOK},
@@ -70,7 +69,7 @@ func TestWorkerBlockedMoveRecordsCurrentContractHumanAction(t *testing.T) {
 					finish := start
 					finish.Type, finish.IdempotencyKey, finish.Data.Sequence, finish.Data.Outcome = "run.finished", "finish", 2, "succeeded"
 					switch test.evidence {
-					case progresscheck.RoundBlocked, progresscheck.RoundHumanAction:
+					case progresscheck.RoundHumanAction:
 						criteriaRev, revErr := progresscheck.CriteriaRevision([]string{"Complete the requested work."})
 						if revErr != nil {
 							t.Fatal(revErr)
@@ -78,10 +77,7 @@ func TestWorkerBlockedMoveRecordsCurrentContractHumanAction(t *testing.T) {
 						round := progresscheck.Publication{
 							Mutation:  tracker.Mutation{IdempotencyKey: "session-ceiling", LeaseID: lease.ID, FencingToken: lease.FencingToken},
 							AttemptID: start.Data.AttemptID, PolicyID: lease.PolicyID,
-							RoundInput: progresscheck.RoundInput{RoundID: "session-ceiling", Phase: "implement", Action: test.evidence, Reason: action, CriteriaRevision: criteriaRev},
-						}
-						if test.evidence == progresscheck.RoundHumanAction {
-							round.HumanAction = action
+							RoundInput: progresscheck.RoundInput{RoundID: "session-ceiling", Phase: "implement", Action: test.evidence, Reason: action, HumanAction: action, CriteriaRevision: criteriaRev},
 						}
 						requireNativeStatus(t, performHubAPIRequest(t, service, http.MethodPost, path+"/progress", worker, round), http.StatusOK)
 						fallthrough

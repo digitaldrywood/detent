@@ -3,6 +3,7 @@ package phaserecovery
 import (
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/changerequest"
 	"github.com/digitaldrywood/detent/internal/gate"
@@ -11,6 +12,62 @@ import (
 	"github.com/digitaldrywood/detent/internal/workpad"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
+
+func MustImplement(recovery tracker.NativeRecovery, since time.Time, repairResume, landingNeedsWork, criteriaChanged bool) bool {
+	if landingNeedsWork || criteriaChanged {
+		return true
+	}
+	if hasHumanCommentAfter(recovery, since) {
+		return true
+	}
+	detail := recovery.ChangeDetail
+	if detail == nil {
+		return false
+	}
+	if detail.Summary.Status == "stale_policy" {
+		return true
+	}
+	if !repairResume && detail.Summary.NativeReview == "changes_requested" {
+		return true
+	}
+	if !repairResume {
+		for _, review := range detail.Reviews {
+			if review.VersionID != detail.Change.CurrentVersion {
+				continue
+			}
+			if review.Decision == "changes_requested" ||
+				review.ImplementationReview != nil && review.ImplementationReview.Verdict == gate.ValidatorVerdictRework ||
+				review.Validator != nil && review.Validator.Verdict == gate.ValidatorVerdictRework ||
+				review.SecurityAudit != nil && review.SecurityAudit.Verdict != "pass" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasHumanCommentAfter(recovery tracker.NativeRecovery, since time.Time) bool {
+	if since.IsZero() {
+		return false
+	}
+	for _, comment := range recovery.Discussion {
+		if comment.Deleted {
+			continue
+		}
+		human := comment.Actor.Kind == "human" || comment.EditedBy != nil && comment.EditedBy.Kind == "human"
+		if human && (comment.CreatedAt.After(since) || comment.UpdatedAt.After(since)) {
+			return true
+		}
+	}
+	if recovery.ChangeDetail != nil {
+		for _, comment := range recovery.ChangeDetail.Discussion {
+			if comment.Actor.Kind == "human" && comment.CreatedAt.After(since) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func ReviewAttempt(recovery tracker.NativeRecovery, command string, landingNeedsWork func() bool, completed func(string) bool) *tracker.NativeAttempt {
 	detail := recovery.ChangeDetail
@@ -114,18 +171,11 @@ func ReviewMatches(recovery tracker.NativeRecovery, local *workspace.RecoverySta
 }
 
 func TurnAttempt(recovery tracker.NativeRecovery, repairResume, landingNeedsWork bool, completed func(string) bool) *tracker.NativeAttempt {
-	if landingNeedsWork {
+	if MustImplement(recovery, time.Time{}, repairResume, landingNeedsWork, false) {
 		return nil
 	}
-	if detail := recovery.ChangeDetail; detail != nil {
-		if detail.Change.CurrentLanding() != nil || detail.Summary.Status == "stale_policy" || detail.Summary.NativeReview == "changes_requested" {
-			return nil
-		}
-		for _, review := range detail.Reviews {
-			if review.VersionID == detail.Change.CurrentVersion && (review.Decision == "changes_requested" || review.SecurityAudit != nil && review.SecurityAudit.Verdict != "pass") {
-				return nil
-			}
-		}
+	if detail := recovery.ChangeDetail; detail != nil && detail.Change.CurrentLanding() != nil {
+		return nil
 	}
 	state := tracker.NativeStepReviewState(recovery)
 	for i := len(recovery.Attempts) - 1; i >= 0; i-- {
@@ -139,6 +189,13 @@ func TurnAttempt(recovery tracker.NativeRecovery, repairResume, landingNeedsWork
 		for _, receipt := range attempt.Steps {
 			if receipt.Step != "agent_turn" {
 				continue
+			}
+			since := receipt.CompletedAt
+			if since.IsZero() {
+				since = attempt.UpdatedAt
+			}
+			if MustImplement(recovery, since, repairResume, landingNeedsWork, false) {
+				return nil
 			}
 			if receipt.PolicyID != recovery.Lease.PolicyID || receipt.ReviewState != state || receipt.ReviewEpoch != tracker.NativeStepReviewEpoch(recovery) && !repairResume {
 				return nil
@@ -156,6 +213,10 @@ func TurnAttempt(recovery tracker.NativeRecovery, repairResume, landingNeedsWork
 }
 
 func PhaseTurnAttempt(recovery tracker.NativeRecovery, phase tracker.NativePhaseReceipt, completed func(string) bool) *tracker.NativeAttempt {
+	landingNeedsWork := LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != ""
+	if MustImplement(recovery, time.Time{}, false, landingNeedsWork, false) {
+		return nil
+	}
 	for i := len(recovery.Attempts) - 1; i >= 0; i-- {
 		attempt := recovery.Attempts[i]
 		if attempt.AttemptID != phase.AttemptID {
@@ -168,6 +229,13 @@ func PhaseTurnAttempt(recovery tracker.NativeRecovery, phase tracker.NativePhase
 			if receipt.Step != "agent_turn" || receipt.PolicyID != recovery.Lease.PolicyID || receipt.Source.HeadSHA != phase.HeadSHA ||
 				receipt.ReviewState != tracker.NativeStepReviewState(recovery) || receipt.ReviewEpoch != tracker.NativeStepReviewEpoch(recovery) {
 				continue
+			}
+			since := receipt.CompletedAt
+			if since.IsZero() {
+				since = attempt.UpdatedAt
+			}
+			if MustImplement(recovery, since, false, landingNeedsWork, false) {
+				return nil
 			}
 			if !completed(receipt.CompletionBody) {
 				return nil

@@ -604,7 +604,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	blocked := disposition != nil && disposition.Status == "blocked"
 	_, hasCompletion := req.Execution.(CompletionExecution)
 	willValidate := hasCompletion && outcome == "succeeded" && !blocked && !sourceReviewed && !result.sourceReviewed &&
-		!result.planApprovalWait && result.NativeLanding == nil
+		result.NativeLanding == nil
 	finishCtx, cancel := r.finalizationContext(context.WithoutCancel(guarded), r.afterRunTimeout, context.DeadlineExceeded)
 	defer cancel()
 	if runtime, ok := req.Execution.(RuntimeExecution); ok {
@@ -654,7 +654,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			runErr = errors.Join(runErr, failedStep("publication", err))
 			outcome = "failed"
 		} else if outcome == "succeeded" && !blocked && !sourceReviewed && !result.sourceReviewed &&
-			!result.planApprovalWait && result.NativeLanding == nil {
+			result.NativeLanding == nil {
 			if err := r.validateNativeChange(guarded, req); err != nil {
 				runErr = errors.Join(runErr, err)
 				sourceUnavailable = errors.Is(err, ErrNativeRecoveryRequired) && errors.Is(err, connector.ErrTrackerUnavailable)
@@ -690,14 +690,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		if change, ok := req.Execution.(ChangeExecution); ok {
 			result.NativeChange = change.NativeChange()
 		}
-		assessment, err := r.decideRound(guarded, req, retained.backend, retained.info, retained.issue, "project_gate", "", result, runErr, false, nil)
-		if err == nil && runErr == nil && assessment.Action == progresscheck.RoundHumanAction {
-			applyRoundHumanAction(&result, assessment)
-			if prepared, ok := req.Execution.(CompletionExecution); ok {
-				err = prepared.PrepareFinish(finishCtx, outcome, result.FinalMessage, nil)
-			}
-		}
-		if err != nil {
+		if _, err := r.decideRound(guarded, req, retained.backend, retained.info, retained.issue, "project_gate", "", result, runErr, false, nil); err != nil {
 			runErr = errors.Join(runErr, err)
 			outcome = "interrupted"
 		}

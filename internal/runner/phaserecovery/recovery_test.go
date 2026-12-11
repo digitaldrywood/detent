@@ -1,0 +1,126 @@
+package phaserecovery
+
+import (
+	"testing"
+	"time"
+
+	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/tracker"
+)
+
+func TestMustImplementAndTurnResume(t *testing.T) {
+	t.Parallel()
+	baseTime := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	head := "1111111111111111111111111111111111111111"
+	policyID := "pol-1"
+
+	baseRecovery := func() tracker.NativeRecovery {
+		r := tracker.NativeRecovery{
+			Lease: tracker.NativeLease{PolicyID: policyID},
+			Attempts: []tracker.NativeAttempt{
+				{
+					NativeRunData: tracker.NativeRunData{
+						AttemptID: "att-1",
+						Steps: []tracker.NativeStepReceipt{
+							{
+								Step:           "agent_turn",
+								PolicyID:       policyID,
+								CompletedAt:    baseTime,
+								CompletionBody: "done",
+								Source:         tracker.NativeCheckpoint{HeadSHA: head, WorkspaceDigest: "digest-1"},
+							},
+						},
+					},
+					Status:    "interrupted",
+					UpdatedAt: baseTime,
+				},
+			},
+			ChangeDetail: &tracker.ChangeDetail{
+				Change: tracker.ChangeRequest{ID: "chg-1", CurrentVersion: "ver-1"},
+				Versions: []tracker.ChangeVersion{
+					{ID: "ver-1", ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: head}, CreatedAt: baseTime},
+				},
+			},
+		}
+		r.Attempts[0].Steps[0].ReviewState = tracker.NativeStepReviewState(r)
+		r.Attempts[0].Steps[0].ReviewEpoch = tracker.NativeStepReviewEpoch(r)
+		return r
+	}
+
+	phase := tracker.NativePhaseReceipt{AttemptID: "att-1", HeadSHA: head, PolicyID: policyID}
+	completed := func(body string) bool { return body == "done" }
+
+	tests := []struct {
+		name            string
+		mutate          func(*tracker.NativeRecovery)
+		criteriaChanged bool
+		wantMustImpl    bool
+		wantTurnResume  bool
+		wantPhaseResume bool
+	}{
+		{
+			name:            "crash between push and finish resumes without reimplementing",
+			mutate:          func(*tracker.NativeRecovery) {},
+			wantMustImpl:    false,
+			wantTurnResume:  true,
+			wantPhaseResume: true,
+		},
+		{
+			name: "human comment after attempt schedules implementation on same SHA",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.Discussion = []tracker.NativeComment{
+					{
+						Actor:     tracker.Actor{Kind: "human", PrincipalID: "user-1"},
+						Body:      "Please handle empty input too.",
+						CreatedAt: baseTime.Add(time.Minute),
+					},
+				}
+			},
+			wantMustImpl:    true,
+			wantTurnResume:  false,
+			wantPhaseResume: false,
+		},
+		{
+			name: "rejected review on unchanged SHA schedules implementation",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.ChangeDetail.Reviews = []tracker.ChangeReview{
+					{
+						VersionID: "ver-1",
+						Decision:  "changes_requested",
+						Validator: &gate.ValidatorResult{Verdict: gate.ValidatorVerdictRework},
+					},
+				}
+			},
+			wantMustImpl:    true,
+			wantTurnResume:  false,
+			wantPhaseResume: false,
+		},
+		{
+			name:            "changed criteria on unchanged SHA schedules implementation",
+			mutate:          func(*tracker.NativeRecovery) {},
+			criteriaChanged: true,
+			wantMustImpl:    true,
+			wantTurnResume:  true,
+			wantPhaseResume: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			recovery := baseRecovery()
+			tt.mutate(&recovery)
+			if got := MustImplement(recovery, baseTime, false, false, tt.criteriaChanged); got != tt.wantMustImpl {
+				t.Fatalf("MustImplement() = %v, want %v", got, tt.wantMustImpl)
+			}
+			turn := TurnAttempt(recovery, false, false, completed)
+			if (turn != nil) != tt.wantTurnResume {
+				t.Fatalf("TurnAttempt() != nil is %v, want %v", turn != nil, tt.wantTurnResume)
+			}
+			phaseTurn := PhaseTurnAttempt(recovery, phase, completed)
+			if (phaseTurn != nil) != tt.wantPhaseResume {
+				t.Fatalf("PhaseTurnAttempt() != nil is %v, want %v", phaseTurn != nil, tt.wantPhaseResume)
+			}
+		})
+	}
+}

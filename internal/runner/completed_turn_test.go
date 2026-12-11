@@ -1342,15 +1342,8 @@ func runNativeDeadlineRounds(t *testing.T, scenario deadlineRoundScenario) {
 		return
 	}
 	if scenario.expireSession {
-		if scenario.humanAction == "" {
-			if !errors.Is(err, ErrSessionDurationExceeded) || impl != 1 || judgments != 1 || len(execution.verdicts) != 1 || execution.verdicts[0].Action != progresscheck.RoundContinue || NativeDispositionFromMessage(result.FinalMessage) != nil || source.finalizationCalls != 0 {
-				t.Fatalf("continue crossed the expired session: provider calls=%d judge calls=%d verdicts=%+v message=%q finalizations=%d error=%v", impl, judgments, execution.verdicts, result.FinalMessage, source.finalizationCalls, err)
-			}
-			return
-		}
-		disposition := NativeDispositionFromMessage(result.FinalMessage)
-		if err != nil || impl != 1 || judgments != 1 || len(execution.verdicts) != 1 || execution.verdicts[0].Action != progresscheck.RoundHumanAction || disposition == nil || disposition.Status != "blocked" || !disposition.HumanAction || !strings.Contains(result.FinalMessage, scenario.humanAction) || source.finalizationCalls != 0 {
-			t.Fatalf("expired implementation: provider calls=%d judge calls=%d verdicts=%+v disposition=%+v finalizations=%d error=%v", impl, judgments, execution.verdicts, disposition, source.finalizationCalls, err)
+		if !errors.Is(err, ErrSessionDurationExceeded) || impl != 1 || judgments != 1 || len(execution.verdicts) != 1 || execution.verdicts[0].Action != progresscheck.RoundContinue || NativeDispositionFromMessage(result.FinalMessage) != nil || source.finalizationCalls != 0 {
+			t.Fatalf("expired implementation: provider calls=%d judge calls=%d verdicts=%+v message=%q finalizations=%d error=%v", impl, judgments, execution.verdicts, result.FinalMessage, source.finalizationCalls, err)
 		}
 		return
 	}

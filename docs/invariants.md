@@ -11,7 +11,7 @@ a retired entry; numbers are never reused or renumbered.
 
 The Hub is the source of truth for an item’s lane and grants one fenced, renewable lease per item across its phases. The runner holding that lease moves the item through its lanes as phases complete, and the Hub accepts a move only under a valid lease. Agent sessions report outcomes and never write lanes. The holder may voluntarily release the lease at a phase boundary once the phase commit is pushed and its receipt is recorded. Lease loss or voluntary release ends the runner’s authority and makes the item eligible for continuation from its last recorded phase commit.
 
-Blocked is for an explicit operator stop, a genuine unresolved decision or permission request (recorded as a typed `human_action`), or repeated non-convergence judged by an AI round verdict of `blocked` after inspecting attempt history. Surface the reason durably to the human and release executing capacity. Only authorized human action clears the block. Transient machine failures use the retry loop.
+Blocked is for an explicit operator stop or a genuine unresolved decision or permission request recorded as a typed `human_action`. Machine progress checks and verdicts never park an item in Blocked or fabricate a `human_action`. Surface the reason durably to the human and release executing capacity. Only authorized human action clears the block. Transient machine failures and repeated source failures use the retry loop.
 
 ## INV-2 — Instance-owned infrastructure failures
 
@@ -23,7 +23,7 @@ Keep the orchestration harness thin: the Hub owns board state, observability, le
 
 Infrastructure failures belong to the instance. Retry transient failures with capped jittered backoff and keep valid work and receipts. Feed source-fixable finalization failures back into the active AI session as a correction before failing an attempt. Reconcile uncertain publication against the remote ref: a match with the intended SHA confirms publication, an unchanged or absent ref permits a compare-and-swap push, and a moved ref returns the item to Rework.
 
-Lease renewal proves ownership only. The execution owner bounds implementation with an outer session deadline and the provider's transport backstop. Command cancellation, resource controls and execution fencing retain their distinct authority. Provider timeouts and session expiration feed the existing end-of-round AI verdict under the item lease, with attempt history so the AI can choose `continue`, `done`, `human_action`, or `blocked`. That verdict judges progress against the frozen acceptance criteria, verified source and open findings. Silence, activity and commits alone cannot establish progress.
+Lease renewal proves ownership only. The execution owner bounds implementation with an outer session deadline and the provider's transport backstop. Command cancellation, resource controls and execution fencing retain their distinct authority. Provider timeouts, session expiration, failed checks and review findings feed bounded, source-bound evidence directly back into the active session or the next retry under the single retry owner, without requiring an in-band round judge. Silence, activity and commits alone cannot establish progress. Async observational diagnosis may inspect attempt history to explain recurring non-progress or propose a repair, but it holds no dispatch veto and no lane-writing authority.
 
 ## INV-4 — Native merge queue
 
@@ -99,7 +99,7 @@ The Hub carries issue direction, phase receipts, verdicts and findings. Git carr
 
 <a id="inv-17--runners-are-stateless-like-github-actions-runners"></a>
 
-The Hub alone owns assignment and execution authority through one fenced, renewable item lease. The runner retains the same worktree across its tenure on the item’s phases and retries. Each completed phase pushes ordinary commits and records commit-bound receipts in the Hub. After lease loss or voluntary phase-boundary handoff, a new runner resumes from the last pushed phase commit at the first phase without a valid receipt, and uncommitted work may be lost.
+The Hub alone owns assignment and execution authority through one fenced, renewable item lease. A runner may retain the same worktree across phases and in-session retries under its current lease to avoid unnecessary reclones. Each completed phase pushes ordinary commits and records commit-bound receipts in the Hub. After lease loss or voluntary phase-boundary handoff, any eligible runner resumes from the last pushed durable commit and current Hub evidence at the first phase without a valid receipt, and uncommitted work may be lost. Cross-runner machine affinity is forbidden: never pin an item to a historical machine or require local disk state from a prior runner to continue or recover.
 
 Runners use their declared install configuration and declared enrollment capabilities (such as platform or compute role). Keep unrelated jobs independent of machine-local state. Never open a local application database, discover configuration by scanning the machine, route work by where it previously ran, or use local files or queues as execution or recovery authority.
 

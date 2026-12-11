@@ -274,7 +274,7 @@ func TestNativeRoundVerdictComparesEvidenceAndCannotOverrideRefusal(t *testing.T
 	checkLatest(replacement.redemption.Credential, path, replacementRound.RoundID)
 }
 
-func TestValidRoundPublicationAcceptsBlocked(t *testing.T) {
+func TestValidRoundPublicationRejectsBlocked(t *testing.T) {
 	t.Parallel()
 	base := progresscheck.Publication{
 		Mutation:  tracker.Mutation{IdempotencyKey: "idem-1", LeaseID: "lease-1", FencingToken: 1},
@@ -287,8 +287,8 @@ func TestValidRoundPublicationAcceptsBlocked(t *testing.T) {
 			Reason:  "Repeated excluded source path failure on unchanged tree.",
 		},
 	}
-	if !validRoundPublication(base) {
-		t.Fatalf("expected validRoundPublication to accept blocked action")
+	if validRoundPublication(base) {
+		t.Fatalf("expected validRoundPublication to reject blocked action")
 	}
 	withNext := base
 	withNext.NextPhase = "implement"

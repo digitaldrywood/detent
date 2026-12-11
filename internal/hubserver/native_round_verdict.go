@@ -65,8 +65,6 @@ func validRoundPublication(input progresscheck.Publication) bool {
 		return hasSource && input.NextPhase == "" && input.HumanAction == ""
 	case progresscheck.RoundHumanAction:
 		return input.NextPhase == "" && strings.TrimSpace(input.HumanAction) != "" && len(input.HumanAction) <= 1024
-	case progresscheck.RoundBlocked:
-		return input.NextPhase == "" && strings.TrimSpace(input.Reason) != "" && input.HumanAction == ""
 	default:
 		return false
 	}

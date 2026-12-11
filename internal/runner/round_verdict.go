@@ -18,7 +18,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/sessiontimeout"
 	"github.com/digitaldrywood/detent/internal/tracker"
-	"github.com/digitaldrywood/detent/internal/workpad"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
@@ -175,12 +174,6 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		findings = strings.TrimSpace(findings + "\nProvider round outcome: " + providerBoundary)
 		fallback = progresscheck.RoundAssessment{Action: progresscheck.RoundContinue, NextPhase: phase}
 	}
-	sessionExpired := errors.Is(runErr, ErrSessionDurationExceeded)
-	canAskHuman := (runErr == nil || sessionExpired) &&
-		result.terminalFailure == nil && !hasChangeFailure &&
-		result.NativeLanding == nil && implementMode &&
-		phase == "implement" && (feedback == "" || sessionExpired) &&
-		fallback.Action != progresscheck.RoundDone
 	selectorCtx := runworkspace.SelectorContext(req.SelectorContext, workflow)
 	role, selection, agent, backendConfig, err := agentselect.SelectReadOnlyBackend(runtime.backendSet(), req.Issue, selectorCtx, RunModeImplement)
 	if err != nil {
@@ -232,7 +225,7 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 		Phase: phase, Head: head, Tree: tree, Signature: signature,
 		Issue: req.Issue.Description, Findings: findings, Feedback: feedback, Completion: completion,
 		HumanDiscussion: discussion.String(), AttemptHistory: attemptHistory, Criteria: criteria, CriteriaRevision: criteriaRevision, Previous: previous, ProviderBoundary: providerBoundary, ProviderError: runErr,
-	}, fallback, canReimplement, canAskHuman, generate)
+	}, fallback, canReimplement, false, generate)
 }
 
 func formatAttemptHistory(attempts []tracker.NativeAttempt) string {
@@ -271,10 +264,4 @@ func formatAttemptHistory(attempts []tracker.NativeAttempt) string {
 		count++
 	}
 	return history.String()
-}
-
-func applyRoundHumanAction(result *RunResult, v progresscheck.RoundAssessment) {
-	if v.Action == progresscheck.RoundHumanAction {
-		result.FinalMessage = workpad.BlockedDetail(result.FinalMessage, v.HumanAction)
-	}
 }

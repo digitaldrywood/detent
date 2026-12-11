@@ -24,57 +24,75 @@ func noChangeReviewIssue(issue connector.Issue, completion *tracker.NativeNoChan
 }
 
 func (c *NativeChange) NoChangeAccepted(cfg gate.Config) bool {
+	if !c.noChangeBaseValid() {
+		return false
+	}
+	cfg = gate.Effective(cfg)
+	n := c.NoChange
+	if cfg.Run != "" && !c.noChangeCommandPassed(cfg.Run) {
+		return false
+	}
+	if !noChangeReviewAccepted(cfg, n, c.ImplementationReview, gate.AutomatedReviewMode(cfg) == gate.AutomatedReviewRequired) {
+		return false
+	}
+	if !noChangeReviewAccepted(cfg, n, c.Validator, cfg.Validator.Enabled) {
+		return false
+	}
+	if cfg.SecurityAudit.Enabled && !noChangeSecurityAuditAccepted(cfg, n, c.SecurityAudit) {
+		return false
+	}
+	return true
+}
+
+func (c *NativeChange) noChangeBaseValid() bool {
 	if c == nil || c.NoChange == nil || c.Changed || c.ChangeID != "" || c.VersionID != "" || c.Landing != nil || c.Files != 0 || c.Error != "" || c.VersionError != "" {
 		return false
 	}
 	n := c.NoChange
-	if n.VerifiedSHA == "" || n.ReportedSHA == "" || strings.TrimSpace(n.Evidence) == "" || n.PolicyID == "" || n.Repository == "" || c.HeadSHA != n.VerifiedSHA || c.BaseSHA != n.VerifiedSHA {
-		return false
+	return n.VerifiedSHA != "" && n.ReportedSHA != "" && strings.TrimSpace(n.Evidence) != "" &&
+		n.PolicyID != "" && n.Repository != "" && c.HeadSHA == n.VerifiedSHA && c.BaseSHA == n.VerifiedSHA
+}
+
+func (c *NativeChange) noChangeCommandPassed(runCmd string) bool {
+	n := c.NoChange
+	matches := func(cmd *gate.CommandResult) bool {
+		return cmd != nil && cmd.Command == runCmd && cmd.ExitCode == 0 && cmd.HeadSHA == n.VerifiedSHA && cmd.TreeSHA != ""
 	}
-	cfg = gate.Effective(cfg)
-	if cfg.Run != "" {
-		commands := []*gate.CommandResult{n.Validation}
-		for _, result := range []*gate.ValidatorResult{c.ImplementationReview, c.Validator} {
-			if result != nil {
-				for i := range result.Commands {
-					commands = append(commands, &result.Commands[i])
-				}
+	if matches(n.Validation) {
+		return true
+	}
+	for _, result := range []*gate.ValidatorResult{c.ImplementationReview, c.Validator} {
+		if result == nil {
+			continue
+		}
+		for i := range result.Commands {
+			if matches(&result.Commands[i]) {
+				return true
 			}
 		}
-		passed := false
-		for _, command := range commands {
-			if command != nil && command.Command == cfg.Run && command.ExitCode == 0 && command.HeadSHA == n.VerifiedSHA && command.TreeSHA != "" {
-				passed = true
-			}
-		}
-		if !passed {
-			return false
-		}
 	}
-	accept := func(result *gate.ValidatorResult, required bool) bool {
-		if !required {
-			return true
-		}
-		if result == nil || !result.Submitted || result.SessionID <= 0 || result.VersionID != n.VersionID() || result.HeadSHA != n.VerifiedSHA || result.BaseSHA != n.VerifiedSHA || result.Repository != n.Repository || result.Verdict != gate.ValidatorVerdictPass {
-			return false
-		}
-		validator := cfg.Validator
-		validator.Enabled = true
-		_, stopped := gate.EvaluateValidator(validator, *result)
-		return !stopped
+	return false
+}
+
+func noChangeReviewAccepted(cfg gate.Config, n *tracker.NativeNoChangeCompletion, result *gate.ValidatorResult, required bool) bool {
+	if !required {
+		return true
 	}
-	if !accept(c.ImplementationReview, gate.AutomatedReviewMode(cfg) == gate.AutomatedReviewRequired) || !accept(c.Validator, cfg.Validator.Enabled) {
+	if result == nil || !result.Submitted || result.SessionID <= 0 || result.VersionID != n.VersionID() ||
+		result.HeadSHA != n.VerifiedSHA || result.BaseSHA != n.VerifiedSHA || result.Repository != n.Repository ||
+		result.Verdict != gate.ValidatorVerdictPass {
 		return false
 	}
-	if cfg.SecurityAudit.Enabled {
-		audit := c.SecurityAudit
-		if audit == nil || audit.Landing || audit.VersionID != n.VersionID() || audit.Verdict != "pass" || audit.SessionID <= 0 || audit.SessionID != audit.Run.ID {
-			return false
-		}
-		key := securityaudit.Key{ProjectID: audit.Run.ProjectID, Repository: n.Repository, BaseSHA: n.VerifiedSHA, HeadSHA: n.VerifiedSHA}
-		if !securityaudit.Evaluate(audit.Run, nil, key, "", cfg.SecurityAudit.BlockOn).Allowed {
-			return false
-		}
+	validator := cfg.Validator
+	validator.Enabled = true
+	_, stopped := gate.EvaluateValidator(validator, *result)
+	return !stopped
+}
+
+func noChangeSecurityAuditAccepted(cfg gate.Config, n *tracker.NativeNoChangeCompletion, audit *tracker.SecurityAuditReview) bool {
+	if audit == nil || audit.Landing || audit.VersionID != n.VersionID() || audit.Verdict != "pass" || audit.SessionID <= 0 || audit.SessionID != audit.Run.ID {
+		return false
 	}
-	return true
+	key := securityaudit.Key{ProjectID: audit.Run.ProjectID, Repository: n.Repository, BaseSHA: n.VerifiedSHA, HeadSHA: n.VerifiedSHA}
+	return securityaudit.Evaluate(audit.Run, nil, key, "", cfg.SecurityAudit.BlockOn).Allowed
 }
