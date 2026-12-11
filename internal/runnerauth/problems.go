@@ -196,6 +196,7 @@ var problemSecrets = []*regexp.Regexp{
 }
 
 var problemOpaqueSecret = regexp.MustCompile(`[a-zA-Z0-9_./+=-]{32,}`)
+var problemYAMLSecretBlockStart = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?["']?` + problemSecretKeyName + `["']?[ \t]*:[ \t]*[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?$`)
 
 func SanitizeProblem(p Problem) Problem {
 	p.Subject = boundedProblemText(p.Subject, false)
@@ -207,6 +208,37 @@ func SanitizeProblem(p Problem) Problem {
 	return p
 }
 
+func redactYAMLSecretBlocks(value string) string {
+	if !strings.ContainsAny(value, "|>") {
+		return value
+	}
+	lines := strings.Split(value, "\n")
+	out := make([]string, 0, len(lines))
+	inBlock := false
+	blockIndent := 0
+	for _, line := range lines {
+		if inBlock {
+			trimmed := strings.TrimSuffix(line, "\r")
+			indent := 0
+			for indent < len(trimmed) && (trimmed[indent] == ' ' || trimmed[indent] == '\t') {
+				indent++
+			}
+			if indent == len(trimmed) || indent > blockIndent {
+				continue
+			}
+			inBlock = false
+		}
+		if match := problemYAMLSecretBlockStart.FindStringSubmatchIndex(line); match != nil {
+			blockIndent = match[3] - match[2]
+			out = append(out, line[:match[3]]+"[redacted]")
+			inBlock = true
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
 func boundedProblemText(value string, redactOpaque bool) string {
 	value = strings.Map(func(r rune) rune {
 		if r < 32 && r != '\n' && r != '\t' {
@@ -214,6 +246,7 @@ func boundedProblemText(value string, redactOpaque bool) string {
 		}
 		return r
 	}, value)
+	value = redactYAMLSecretBlocks(value)
 	for _, pattern := range problemSecrets {
 		value = pattern.ReplaceAllString(value, "[redacted]")
 	}

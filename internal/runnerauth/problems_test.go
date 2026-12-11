@@ -158,6 +158,12 @@ func TestProblemDetails(t *testing.T) {
 		{"netrc truncated machine line", "[output truncated]\n  login build\n  password netrc-trunc-pass\nError: MODULE_NOT_FOUND", "netrc-trunc-pass", "MODULE_NOT_FOUND"},
 		{"netrc truncated standalone password line", "[output truncated]\n  password netrc-only-pass\nError: MODULE_NOT_FOUND", "netrc-only-pass", "MODULE_NOT_FOUND"},
 		{"netrc default password", "default login build password netrc-def-pass\nError: MODULE_NOT_FOUND", "netrc-def-pass", "MODULE_NOT_FOUND"},
+		{"YAML literal block password", "password: |\n  ymlpass1\nError: MODULE_NOT_FOUND", "ymlpass1", "MODULE_NOT_FOUND"},
+		{"YAML folded block password with sibling", "auth:\n  password: >-\n    ymlfold1\n    ymlfold2\n  user: kept-user\nError: MODULE_NOT_FOUND", "ymlfold2", "kept-user"},
+		{"YAML literal block password with blank line", "password: |+\n  ymlblk1\n\n  ymlblk2\nError: MODULE_NOT_FOUND", "ymlblk2", "MODULE_NOT_FOUND"},
+		{"YAML literal block with indent indicator and comment", "token: |2- # secret\n  ymlind1\nError: MODULE_NOT_FOUND", "ymlind1", "MODULE_NOT_FOUND"},
+		{"YAML list item literal block password", "- password: |\n    ymllist1\n- next: kept-item\nError: MODULE_NOT_FOUND", "ymllist1", "kept-item"},
+		{"YAML non-secret literal block preserved", "notes: |\n  keep-note\nError: MODULE_NOT_FOUND", "", "keep-note"},
 		{"bounded", strings.Repeat("error ", 600), "", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {

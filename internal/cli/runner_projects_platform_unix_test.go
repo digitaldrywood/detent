@@ -326,6 +326,7 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 							"  ]",
 							"}",
 							"{\n  \"password\":\n    \"cli-pw-nl-9\"\n}",
+							"password: |\n  cli-yml-pw-9",
 							"API_KEY=secret-cli-value",
 							`{"headers":{"Cookie":"session=cli-cookie-9"}}`,
 							"{\n  \"headers\": {\n    \"Cookie\": [\n      \"session=cli-ml-cookie-9\"\n    ]\n  }\n}",
@@ -471,7 +472,7 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 			}
 			if test.setupFailure {
 				problems := p.reportedProblems()
-				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "MODULE_NOT_FOUND") || !strings.Contains(problems[0].ErrorOutput, "[output truncated]") || strings.Contains(problems[0].ErrorOutput, "secret-cli-value") || strings.Contains(problems[0].ErrorOutput, "cli-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-ml-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-nv-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-nv-nl-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-pw-nl-9") || strings.Contains(problems[0].ErrorOutput, "cli-tuple-trunc-9") {
+				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "MODULE_NOT_FOUND") || !strings.Contains(problems[0].ErrorOutput, "[output truncated]") || strings.Contains(problems[0].ErrorOutput, "secret-cli-value") || strings.Contains(problems[0].ErrorOutput, "cli-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-ml-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-nv-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-nv-nl-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-pw-nl-9") || strings.Contains(problems[0].ErrorOutput, "cli-yml-pw-9") || strings.Contains(problems[0].ErrorOutput, "cli-tuple-trunc-9") {
 					t.Fatalf("setup failure problem diagnostics = %+v", problems)
 				}
 			}

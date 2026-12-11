@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
@@ -1129,6 +1130,7 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			`echo "+ curl -b 'session=ckshort456' https://example.com/pkg" >&2`,
 			"echo '//registry.example.org/:_auth=dXNlcjpwdw==' >&2",
 			"echo 'machine registry.example.org login build password fixture-pass' >&2",
+			`printf 'password: |\n  yml-pw-1\nauth:\n  token: >-\n    yml-tok-1\n    yml-tok-2\n  user: yml-user-kept\n' >&2`,
 			"echo 'Error: MODULE_NOT_FOUND tools/scripts/runner-setup.ts' >&2",
 			"exit 1",
 		}, "\n") + "\n"
@@ -1144,13 +1146,13 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 			t.Fatal("expected setup failure")
 		}
 		msg := err.Error()
-		if !strings.Contains(msg, "MODULE_NOT_FOUND") || !strings.Contains(msg, "json-diag-kept") || !strings.Contains(msg, "json-header-diag-kept") || !strings.Contains(msg, "nv-header-diag-kept") {
+		if !strings.Contains(msg, "MODULE_NOT_FOUND") || !strings.Contains(msg, "json-diag-kept") || !strings.Contains(msg, "json-header-diag-kept") || !strings.Contains(msg, "nv-header-diag-kept") || !strings.Contains(msg, "yml-user-kept") {
 			t.Fatalf("error missing diagnostic tail: %q", msg)
 		}
 		if len(msg) > 2500 {
 			t.Fatalf("error output not bounded: len=%d", len(msg))
 		}
-		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7", "mltail1", "mltail2", "cu1pass", "cu2pass", "cu3pass", "cu4pass", "cu5pass", "suffix9", "flagsuffix9", "json-secret-val", "json-cookie-9", "json-setcookie-9", "anNvbjoxMjM=", "ml-cookie-1", "ml-cookie-2", "nv-cookie-9", "rev-cookie-9", "tup-cookie-9", "nv-nl-cookie-9", "short123", "ckeq123", "ckshort456", "dXNlcjpwdw==", "fixture-pass"} {
+		for _, secret := range []string{"top-secret-bearer-value", githubToken, "sample", "part1", "part2", "ss9", "trace1", "trace2", "trace3", "exp1", "exp2", "exp3", "arg1", "arg2", "arg3", "tail1", "tail2", "short-secret-val", "first", "second", "quoted", "escaped-secret", "alpha", "beta", "superpass", "pa'ss9", "tokenonlysecret", "dbpass9", "shortpw", "rdpw7", "mltail1", "mltail2", "cu1pass", "cu2pass", "cu3pass", "cu4pass", "cu5pass", "suffix9", "flagsuffix9", "json-secret-val", "json-cookie-9", "json-setcookie-9", "anNvbjoxMjM=", "ml-cookie-1", "ml-cookie-2", "nv-cookie-9", "rev-cookie-9", "tup-cookie-9", "nv-nl-cookie-9", "short123", "ckeq123", "ckshort456", "dXNlcjpwdw==", "fixture-pass", "yml-pw-1", "yml-tok-1", "yml-tok-2"} {
 			if strings.Contains(msg, secret) {
 				t.Fatalf("error leaked secret %q: %q", secret, msg)
 			}
@@ -1568,6 +1570,49 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 					t.Fatalf("log leaked truncated JSON header tuple cookie %q: %s", cookieTail, logs.String())
 				}
 			})
+		}
+	})
+
+	t.Run("YAML block scalar password spanning truncation boundary", func(t *testing.T) {
+		root := t.TempDir()
+		cfg := globalconfig.Project{ID: "project-diag-yaml-block", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+		if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const yamlSecretTail = "yml-trunc-pw9"
+		prefix := strings.Repeat("noise line padding padding padding\n", 50)
+		blockBody := strings.Repeat("  indented secret line padding\n", 60) + "\n  " + yamlSecretTail + "\n"
+		payload := prefix + "password: |\n" + blockBody + "Error: MODULE_NOT_FOUND\n"
+		if err := os.WriteFile(filepath.Join(root, "stderr.txt"), []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		setup := NewRunnerSetup("runner-diag", nil, logger)
+
+		err := setup.Prepare(t.Context(), cfg)
+		if err == nil {
+			t.Fatal("expected setup failure")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+			t.Fatalf("error missing later diagnostic: %q", msg)
+		}
+		if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+			t.Fatalf("log missing later diagnostic: %s", logs.String())
+		}
+		if strings.Contains(msg, yamlSecretTail) {
+			t.Fatalf("error leaked YAML block password %q: %q", yamlSecretTail, msg)
+		}
+		if strings.Contains(logs.String(), yamlSecretTail) {
+			t.Fatalf("log leaked YAML block password %q: %s", yamlSecretTail, logs.String())
+		}
+		problems := runnerauth.WorkflowLoadProblems(cfg.ID, err)
+		if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "Error: MODULE_NOT_FOUND") || strings.Contains(problems[0].ErrorOutput, yamlSecretTail) {
+			t.Fatalf("reported problem diagnostics = %+v", problems)
 		}
 	})
 

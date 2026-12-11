@@ -50,6 +50,8 @@ var (
 	runnerSetupPEMEnd                  = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupQuotedSecretStart       = regexp.MustCompile(`(?i)(?:'` + runnerSetupSecretKeyName + `=|"` + runnerSetupSecretKeyName + `=|["']?` + runnerSetupSecretKeyName + `["']?\s*[:=]\s*['"]|["']?` + runnerSetupSecretKeyName + `["']?\s*:\s*\[|--(?:[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=))|\b(?:machine[ \t]+\S+|default)(?:[ \t]+(?:login|account)[ \t]+\S+)*[ \t]+password[ \t]+['"]|(?m:^[ \t]*(?:(?:login|account)[ \t]+\S+[ \t]+)*password[ \t]+['"]))`)
 	runnerSetupStructuredSecretPending = regexp.MustCompile(`(?i)["']?` + runnerSetupSecretKeyName + `["']?[ \t]*:[ \t]*(?:\r?\n|$)`)
+	runnerSetupYAMLSecretBlockStart    = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?["']?` + runnerSetupSecretKeyName + `["']?[ \t]*:[ \t]*[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n`)
+	runnerSetupYAMLBlockIndicator      = regexp.MustCompile(`^[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n`)
 	runnerSetupHeaderNameStart         = regexp.MustCompile(`(?i)["']?(?:name|key|header)["']?\s*[:=]\s*(?:"` + runnerSetupSecretHeaderName + `"|'` + runnerSetupSecretHeaderName + `'|` + runnerSetupSecretHeaderName + `\b)`)
 	runnerSetupTupleHeaderNameStart    = regexp.MustCompile(`(?i)^(?:"` + runnerSetupSecretHeaderName + `"|'` + runnerSetupSecretHeaderName + `')`)
 	runnerSetupHeaderFieldStart        = regexp.MustCompile(`(?i)["']?(?:name|key|header)["']?\s*[:=]`)
@@ -58,21 +60,25 @@ var (
 )
 
 type runnerSetupOutput struct {
-	mu                 sync.Mutex
-	data               []byte
-	pending            []byte
-	inPEM              bool
-	secretQuote        byte
-	secretEscaped      bool
-	secretTail         bool
-	secretStructured   bool
-	secretArrayDepth   int
-	secretArrayQuote   byte
-	secretArrayEscaped bool
-	secretHeaderRecord bool
-	secretTupleState   runnerSetupTupleState
-	secretValuePending bool
-	truncated          bool
+	mu                  sync.Mutex
+	data                []byte
+	pending             []byte
+	inPEM               bool
+	secretQuote         byte
+	secretEscaped       bool
+	secretTail          bool
+	secretStructured    bool
+	secretArrayDepth    int
+	secretArrayQuote    byte
+	secretArrayEscaped  bool
+	secretHeaderRecord  bool
+	secretTupleState    runnerSetupTupleState
+	secretValuePending  bool
+	secretBlockActive   bool
+	secretBlockSkipLine bool
+	secretBlockIndent   int
+	lineIndent          int
+	truncated           bool
 }
 
 func (b *runnerSetupOutput) Write(p []byte) (int, error) {
@@ -105,6 +111,36 @@ func (b *runnerSetupOutput) append(p []byte) {
 
 func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 	for len(buf) > 0 {
+		if b.secretBlockSkipLine {
+			if idx := bytes.IndexByte(buf, '\n'); idx >= 0 {
+				b.secretBlockSkipLine = false
+				buf = buf[idx+1:]
+				continue
+			}
+			return nil
+		}
+		if b.secretBlockActive {
+			ws := leadingIndent(buf)
+			if ws == len(buf) {
+				if ws > b.secretBlockIndent {
+					b.secretBlockSkipLine = true
+					return nil
+				}
+				return buf
+			}
+			if buf[ws] == '\r' || buf[ws] == '\n' {
+				if idx := bytes.IndexByte(buf[ws:], '\n'); idx >= 0 {
+					buf = buf[ws+idx+1:]
+					continue
+				}
+				return nil
+			}
+			if ws > b.secretBlockIndent {
+				b.secretBlockSkipLine = true
+				continue
+			}
+			b.secretBlockActive = false
+		}
 		if b.inPEM {
 			loc := runnerSetupPEMEnd.FindIndex(buf)
 			if loc == nil {
@@ -171,6 +207,18 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 				buf = rest[1:]
 			case '{', ',', '}', ']':
 				buf = rest
+			case '|', '>':
+				if loc := runnerSetupYAMLBlockIndicator.FindIndex(rest); loc != nil {
+					b.appendRing([]byte("\n"))
+					b.secretBlockActive = true
+					b.secretBlockIndent = b.lineIndent
+					buf = rest[loc[1]:]
+				} else {
+					b.secretTail = true
+					b.secretEscaped = false
+					b.secretStructured = true
+					buf = rest
+				}
 			default:
 				b.secretTail = true
 				b.secretEscaped = false
@@ -249,6 +297,14 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 				continue
 			}
 			b.secretTupleState = runnerSetupTupleNone
+			continue
+		}
+		if yamlBlockLoc := runnerSetupYAMLSecretBlockStart.FindSubmatchIndex(buf); yamlBlockLoc != nil {
+			b.appendRing(buf[:yamlBlockLoc[3]])
+			b.appendRing([]byte("[redacted]\n"))
+			b.secretBlockActive = true
+			b.secretBlockIndent = yamlBlockLoc[3] - yamlBlockLoc[2]
+			buf = buf[yamlBlockLoc[1]:]
 			continue
 		}
 		pemLoc := runnerSetupPEMBegin.FindIndex(buf)
@@ -410,9 +466,18 @@ func consumeSecretShellTail(buf []byte, escaped *bool, structured bool) (int, by
 	return len(buf), 0, false
 }
 
+func leadingIndent(buf []byte) int {
+	i := 0
+	for i < len(buf) && (buf[i] == ' ' || buf[i] == '\t') {
+		i++
+	}
+	return i
+}
+
 func (b *runnerSetupOutput) processLine(line []byte) {
+	b.lineIndent = leadingIndent(line)
 	rem := b.consumeSecrets(line)
-	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretArrayDepth == 0 && !b.secretValuePending && len(rem) > 0 {
+	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretArrayDepth == 0 && !b.secretValuePending && !b.secretBlockActive && !b.secretBlockSkipLine && len(rem) > 0 {
 		b.appendRing(rem)
 	}
 }
@@ -424,7 +489,7 @@ func (b *runnerSetupOutput) flushOversizedPending() {
 		return
 	}
 	flush := len(rem) - runnerSetupPEMMarkerOverlap
-	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretArrayDepth == 0 && !b.secretValuePending {
+	if !b.inPEM && b.secretQuote == 0 && !b.secretTail && b.secretArrayDepth == 0 && !b.secretValuePending && !b.secretBlockActive && !b.secretBlockSkipLine {
 		b.appendRing(rem[:flush])
 	}
 	b.pending = append(b.pending[:0], rem[flush:]...)
@@ -450,20 +515,24 @@ func (b *runnerSetupOutput) appendRing(p []byte) {
 func (b *runnerSetupOutput) String() string {
 	b.mu.Lock()
 	snap := runnerSetupOutput{
-		data:               append([]byte(nil), b.data...),
-		pending:            append([]byte(nil), b.pending...),
-		inPEM:              b.inPEM,
-		secretQuote:        b.secretQuote,
-		secretEscaped:      b.secretEscaped,
-		secretTail:         b.secretTail,
-		secretStructured:   b.secretStructured,
-		secretArrayDepth:   b.secretArrayDepth,
-		secretArrayQuote:   b.secretArrayQuote,
-		secretArrayEscaped: b.secretArrayEscaped,
-		secretHeaderRecord: b.secretHeaderRecord,
-		secretTupleState:   b.secretTupleState,
-		secretValuePending: b.secretValuePending,
-		truncated:          b.truncated,
+		data:                append([]byte(nil), b.data...),
+		pending:             append([]byte(nil), b.pending...),
+		inPEM:               b.inPEM,
+		secretQuote:         b.secretQuote,
+		secretEscaped:       b.secretEscaped,
+		secretTail:          b.secretTail,
+		secretStructured:    b.secretStructured,
+		secretArrayDepth:    b.secretArrayDepth,
+		secretArrayQuote:    b.secretArrayQuote,
+		secretArrayEscaped:  b.secretArrayEscaped,
+		secretHeaderRecord:  b.secretHeaderRecord,
+		secretTupleState:    b.secretTupleState,
+		secretValuePending:  b.secretValuePending,
+		secretBlockActive:   b.secretBlockActive,
+		secretBlockSkipLine: b.secretBlockSkipLine,
+		secretBlockIndent:   b.secretBlockIndent,
+		lineIndent:          b.lineIndent,
+		truncated:           b.truncated,
 	}
 	b.mu.Unlock()
 	if len(snap.pending) > 0 {
