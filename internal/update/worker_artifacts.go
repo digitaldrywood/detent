@@ -247,6 +247,9 @@ func (a *WorkerArtifacts) prepareLaunch(ctx context.Context, preflight BinaryPre
 			discardUpdateError(removeErr)
 		}
 	}()
+	if err := writeInstallStageBinding(staging, a.installationID, genID); err != nil {
+		return nil, fmt.Errorf("bind worker artifact staging: %w", err)
+	}
 	name := projectName
 	if service.cfg.GOOS == "windows" {
 		name = windowsExecutableName
@@ -289,6 +292,8 @@ func (a *WorkerArtifacts) prepareLaunch(ctx context.Context, preflight BinaryPre
 		return nil, fmt.Errorf("read cached worker executable: %w", err)
 	} else if err := os.Rename(staging, directory); err != nil {
 		return nil, fmt.Errorf("install immutable worker artifact: %w", err)
+	} else {
+		discardUpdateError(removeInstallStageBinding(directory))
 	}
 	status.Binary = path
 	status.FailureReason = ""

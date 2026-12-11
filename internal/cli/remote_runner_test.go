@@ -911,6 +911,10 @@ func TestStartRemoteRunnerReclaimsAbandonedStagingOfflineAcrossPasses(t *testing
 				if err := os.MkdirAll(abandonedDir, 0o700); err != nil {
 					t.Fatal(err)
 				}
+				bindingBody := fmt.Sprintf("installation_id=%s\ngeneration_id=%s\nstage_name=%s\n", installID, genID, filepath.Base(abandonedDir))
+				if err := os.WriteFile(filepath.Join(abandonedDir, ".detent-stage-owner"), []byte(bindingBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
 				if err := os.WriteFile(filepath.Join(abandonedDir, "detent"), []byte("abandoned-worker-binary"), 0o700); err != nil {
 					t.Fatal(err)
 				}

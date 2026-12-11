@@ -1,6 +1,7 @@
 package update
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -23,6 +24,8 @@ const (
 	stagingArchivePrefix         = ".archive-"
 	stagingLockPrefix            = ".stage-"
 	stagingLockSuffix            = ".lock"
+	stageBindingFileName         = ".detent-stage-owner"
+	maxStageBindingBytes         = 512
 	controllerCachePrefix        = "controller-"
 	defaultStagingScanBudget     = 32
 	defaultStagingReclaimBudget  = 8
@@ -158,6 +161,77 @@ func isKnownInstallStageFile(name string) bool {
 		name == windowsExecutableName ||
 		strings.HasPrefix(name, "."+projectName+".update-") ||
 		strings.HasPrefix(name, "."+windowsExecutableName+".update-")
+}
+
+func expectedInstallStageBinding(installationID, generationID, stageName string) []byte {
+	return []byte("installation_id=" + installationID + "\ngeneration_id=" + generationID + "\nstage_name=" + stageName + "\n")
+}
+
+func writeInstallStageBinding(stageDir, installationID, generationID string) error {
+	stageName := filepath.Base(stageDir)
+	content := expectedInstallStageBinding(installationID, generationID, stageName)
+	bindingPath := filepath.Join(stageDir, stageBindingFileName)
+	file, err := os.OpenFile(bindingPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := file.Write(content); err != nil {
+		return errors.Join(err, file.Close())
+	}
+	if err := file.Sync(); err != nil {
+		return errors.Join(err, file.Close())
+	}
+	return file.Close()
+}
+
+func removeInstallStageBinding(dir string) error {
+	err := os.Remove(filepath.Join(dir, stageBindingFileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func verifyInstallStageBinding(stageRoot *os.Root, installationID, generationID, stageName string) (bool, error) {
+	if stageRoot == nil {
+		return false, nil
+	}
+	info, err := stageRoot.Lstat(stageBindingFileName)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false, nil
+	}
+	expected := expectedInstallStageBinding(installationID, generationID, stageName)
+	if info.Size() != int64(len(expected)) || info.Size() > maxStageBindingBytes {
+		return false, nil
+	}
+	file, err := stageRoot.Open(stageBindingFileName)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		discardUpdateError(file.Close())
+	}()
+	fdInfo, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !fdInfo.Mode().IsRegular() || !os.SameFile(info, fdInfo) {
+		return false, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxStageBindingBytes+1))
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(data, expected), nil
 }
 
 func parseStagingEntry(name string, entryType fs.FileMode) (stagingKind, string, string, bool) {
@@ -617,6 +691,25 @@ func (a *WorkerArtifacts) startInstallStageReclaim(ctx context.Context, stageDir
 		lockState.disqualifyLockCandidate(genID)
 		return nil
 	}
+	bound, err := verifyInstallStageBinding(stageRoot, a.installationID, genID, filepath.Base(entryPath))
+	if err != nil {
+		discardUpdateError(dir.Close())
+		discardUpdateError(stageRoot.Close())
+		lockState.markPassRemainingGen(genID)
+		return err
+	}
+	if !bound {
+		discardUpdateError(dir.Close())
+		discardUpdateError(stageRoot.Close())
+		retireErr := retireMismatchLock()
+		report.SkippedForeign++
+		if retireErr != nil {
+			lockState.markPassRemainingGen(genID)
+			return retireErr
+		}
+		lockState.disqualifyLockCandidate(genID)
+		return nil
+	}
 	a.stageChildRoot = stageRoot
 	a.stageChildScan = dir
 	a.stageChildInfo = dirInfo
@@ -701,6 +794,23 @@ func (a *WorkerArtifacts) resumeInstallStageStep(ctx context.Context, report *St
 		lockState.markPassRemainingGen(genID)
 		return errors.Join(err, closeErr)
 	}
+	bound, err := verifyInstallStageBinding(a.stageChildRoot, a.installationID, genID, filepath.Base(a.stageChildPath))
+	if err != nil {
+		closeErr := a.closeStageChildScanLocked()
+		lockState.markPassRemainingGen(genID)
+		return errors.Join(err, closeErr)
+	}
+	if !bound {
+		closeErr := a.closeStageChildScanLocked()
+		retireErr := retireMismatchLock()
+		report.SkippedForeign++
+		if retireErr != nil {
+			lockState.markPassRemainingGen(genID)
+			return errors.Join(closeErr, retireErr)
+		}
+		lockState.disqualifyLockCandidate(genID)
+		return closeErr
+	}
 	return a.reclaimInstallStageStepLocked(ctx, lockState, report, scanBudget, retireMismatchLock)
 }
 
@@ -760,10 +870,35 @@ func (a *WorkerArtifacts) reclaimInstallStageStepLocked(ctx context.Context, loc
 				lockState.markPassRemainingGen(genID)
 				return errors.Join(verifyErr, closeErr)
 			}
+			bound, bindErr := verifyInstallStageBinding(a.stageChildRoot, a.installationID, genID, filepath.Base(stagePath))
+			if bindErr != nil {
+				closeErr := a.closeStageChildScanLocked()
+				lockState.markPassRemainingGen(genID)
+				return errors.Join(bindErr, closeErr)
+			}
+			if !bound {
+				closeErr := a.closeStageChildScanLocked()
+				var retireErr error
+				if retireMismatchLock != nil {
+					retireErr = retireMismatchLock()
+				}
+				report.SkippedForeign++
+				if retireErr != nil {
+					lockState.markPassRemainingGen(genID)
+					return errors.Join(closeErr, retireErr)
+				}
+				lockState.disqualifyLockCandidate(genID)
+				return closeErr
+			}
 			if err := ctx.Err(); err != nil {
 				closeErr := a.closeStageChildScanLocked()
 				lockState.markPassRemainingGen(genID)
 				return errors.Join(closeErr, err)
+			}
+			if removeBindErr := a.stageChildRoot.Remove(stageBindingFileName); removeBindErr != nil && !errors.Is(removeBindErr, os.ErrNotExist) {
+				closeErr := a.closeStageChildScanLocked()
+				lockState.markPassRemainingGen(genID)
+				return errors.Join(closeErr, removeBindErr)
 			}
 			var removeErr, closeErr error
 			if runtime.GOOS == "windows" {
@@ -792,6 +927,12 @@ func (a *WorkerArtifacts) reclaimInstallStageStepLocked(ctx context.Context, loc
 		entry := entries[0]
 		report.ScannedEntries++
 		name := entry.Name()
+		if name == stageBindingFileName {
+			if entry.Type()&fs.ModeSymlink != 0 || !entry.Type().IsRegular() {
+				a.stageChildUnexpected = true
+			}
+			continue
+		}
 		if entry.Type()&fs.ModeSymlink != 0 || !entry.Type().IsRegular() || !isKnownInstallStageFile(name) {
 			a.stageChildUnexpected = true
 			continue

@@ -1391,6 +1391,9 @@ func TestWorkerArtifactsReclaimPreservesLockAcrossLaterSuccessAndConcurrentRetir
 		if err := os.MkdirAll(filepath.Join(stageDir, "nested"), 0o700); err != nil {
 			t.Fatal(err)
 		}
+		if err := writeInstallStageBinding(stageDir, gen.installationID, stageGenID); err != nil {
+			t.Fatal(err)
+		}
 		knownPayload := []byte("known-worker-binary-payload")
 		if err := os.WriteFile(filepath.Join(stageDir, projectName), knownPayload, 0o700); err != nil {
 			t.Fatal(err)
@@ -1462,9 +1465,10 @@ func TestWorkerArtifactsReclaimPreservesLockAcrossLaterSuccessAndConcurrentRetir
 	t.Run("directory replacement between passes preserves replacement payload and directory", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
-			name               string
-			initialFiles       map[string]string
-			replacementPayload map[string]string
+			name                string
+			initialFiles        map[string]string
+			replacementPayload  map[string]string
+			restartBeforeResume bool
 		}{
 			{
 				name: "replacement_with_payload",
@@ -1484,6 +1488,26 @@ func TestWorkerArtifactsReclaimPreservesLockAcrossLaterSuccessAndConcurrentRetir
 				},
 				replacementPayload: nil,
 			},
+			{
+				name: "replacement_with_payload_after_restart",
+				initialFiles: map[string]string{
+					projectName:        "original-binary",
+					".detent.update-1": "original-temp",
+				},
+				replacementPayload: map[string]string{
+					projectName:        "replacement-binary",
+					".detent.update-1": "replacement-temp",
+				},
+				restartBeforeResume: true,
+			},
+			{
+				name: "empty_replacement_before_final_rmdir_after_restart",
+				initialFiles: map[string]string{
+					projectName: "original-binary",
+				},
+				replacementPayload:  nil,
+				restartBeforeResume: true,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -1498,6 +1522,9 @@ func TestWorkerArtifactsReclaimPreservesLockAcrossLaterSuccessAndConcurrentRetir
 				}
 				stageDir := filepath.Join(root, stagingInstallNamePrefix(gen.installationID, stageGenID)+"swap")
 				if err := os.MkdirAll(stageDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeInstallStageBinding(stageDir, gen.installationID, stageGenID); err != nil {
 					t.Fatal(err)
 				}
 				for name, body := range tc.initialFiles {
@@ -1543,13 +1570,32 @@ func TestWorkerArtifactsReclaimPreservesLockAcrossLaterSuccessAndConcurrentRetir
 					}
 				}
 
+				activeScanner := gen
+				if tc.restartBeforeResume {
+					if err := gen.Close(); err != nil {
+						t.Fatalf("close first scanner after replacement: %v", err)
+					}
+					fresh, err := NewWorkerArtifacts(gen.service, root)
+					if err != nil {
+						t.Fatalf("NewWorkerArtifacts() after replacement: %v", err)
+					}
+					t.Cleanup(func() { _ = fresh.Close() })
+					fresh.stageScanBudget = 2
+					fresh.stageReclaimBudget = 4
+					activeScanner = fresh
+				}
+
+				var reclaimedItems int
+				var reclaimedBytes int64
 				var skippedForeign int
 				completed := false
 				for range 20 {
-					report, err := gen.ReclaimStaging(t.Context())
+					report, err := activeScanner.ReclaimStaging(t.Context())
 					if err != nil {
 						t.Fatalf("resumed ReclaimStaging() error = %v", err)
 					}
+					reclaimedItems += report.ReclaimedItems
+					reclaimedBytes += report.ReclaimedBytes
 					skippedForeign += report.SkippedForeign
 					if report.Complete {
 						completed = true
@@ -1558,6 +1604,9 @@ func TestWorkerArtifactsReclaimPreservesLockAcrossLaterSuccessAndConcurrentRetir
 				}
 				if !completed {
 					t.Fatalf("resumed scan did not complete")
+				}
+				if tc.restartBeforeResume && (reclaimedItems != 0 || reclaimedBytes != 0) {
+					t.Fatalf("restarted scan reclaimed=(%d items, %d bytes), want (0, 0)", reclaimedItems, reclaimedBytes)
 				}
 				if skippedForeign == 0 {
 					t.Fatalf("expected SkippedForeign > 0 on replaced directory")
@@ -1586,7 +1635,7 @@ func TestWorkerArtifactsReclaimPreservesLockAcrossLaterSuccessAndConcurrentRetir
 				var nextSkippedForeign int
 				nextCompleted := false
 				for range 20 {
-					report, err := gen.ReclaimStaging(t.Context())
+					report, err := activeScanner.ReclaimStaging(t.Context())
 					if err != nil {
 						t.Fatalf("next scan ReclaimStaging() error = %v", err)
 					}
@@ -1662,6 +1711,9 @@ func TestWorkerArtifactsReclaimPreservesLockAcrossLaterSuccessAndConcurrentRetir
 			if err := os.MkdirAll(stageDir, 0o700); err != nil {
 				t.Fatal(err)
 			}
+			if err := writeInstallStageBinding(stageDir, gen.installationID, stageGenID); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.WriteFile(filepath.Join(stageDir, projectName), []byte("preserve-me"), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -1714,6 +1766,9 @@ func TestWorkerArtifactsReclaimPreservesLockAcrossLaterSuccessAndConcurrentRetir
 			}
 			stageDir := filepath.Join(root, stagingInstallNamePrefix(gen.installationID, stageGenID)+"relock")
 			if err := os.MkdirAll(stageDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeInstallStageBinding(stageDir, gen.installationID, stageGenID); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(filepath.Join(stageDir, projectName), []byte("payload-a"), 0o700); err != nil {
@@ -1792,6 +1847,9 @@ func TestWorkerArtifactsReclaimPreservesLockAcrossLaterSuccessAndConcurrentRetir
 			}
 			remainingPayloads := make(map[string]string, len(entries))
 			for _, entry := range entries {
+				if entry.Name() == stageBindingFileName {
+					continue
+				}
 				wantBody, ok := expectedPayloads[entry.Name()]
 				if !ok {
 					t.Fatalf("unexpected remaining stage file %q", entry.Name())
@@ -1804,6 +1862,9 @@ func TestWorkerArtifactsReclaimPreservesLockAcrossLaterSuccessAndConcurrentRetir
 					t.Fatalf("remaining stage file %s = %q, want %q", entry.Name(), string(got), wantBody)
 				}
 				remainingPayloads[entry.Name()] = wantBody
+			}
+			if len(remainingPayloads) == 0 {
+				t.Fatalf("remaining stage payload was removed despite lock identity change")
 			}
 
 			var nextReclaimedItems int
@@ -1908,6 +1969,9 @@ func TestWorkerArtifactsReclaimPreservesLockAcrossLaterSuccessAndConcurrentRetir
 					if err := os.MkdirAll(stageDir, 0o700); err != nil {
 						t.Fatal(err)
 					}
+					if err := writeInstallStageBinding(stageDir, gen.installationID, genID); err != nil {
+						t.Fatal(err)
+					}
 					if err := os.WriteFile(filepath.Join(stageDir, "unexpected.txt"), []byte("keep"), 0o600); err != nil {
 						t.Fatal(err)
 					}
@@ -1931,6 +1995,9 @@ func TestWorkerArtifactsReclaimPreservesLockAcrossLaterSuccessAndConcurrentRetir
 				reclaimableGenID := "ffffffffffffffff"
 				reclaimableDir := filepath.Join(stageRoot, stagingInstallNamePrefix(gen.installationID, reclaimableGenID)+"abandoned")
 				if err := os.MkdirAll(reclaimableDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeInstallStageBinding(reclaimableDir, gen.installationID, reclaimableGenID); err != nil {
 					t.Fatal(err)
 				}
 				reclaimablePayload := []byte("abandoned-worker-binary-payload")
