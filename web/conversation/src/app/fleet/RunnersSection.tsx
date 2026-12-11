@@ -21,6 +21,8 @@ import {
   EnrollRunnerDialog,
   PendingEnrollments,
   runnerAssistPrompt,
+  runnerMachinePrompt,
+  RunnerSetupSteps,
   runnerHubUrl,
   type PendingEnrollment,
 } from "./EnrollRunner.tsx";
@@ -167,7 +169,7 @@ export function RunnersSectionView({
       <header className="flex flex-col items-start justify-between gap-4 sm:flex-row">
         <div className="min-w-0 space-y-2">
           <h2 className="text-xl font-semibold tracking-tight">Runners</h2>
-          <p className="text-[13px] text-muted-foreground">Runners take work for {organizationName}. Add capacity manually, or let Luna walk you through setup.</p>
+          <p className="text-[13px] text-muted-foreground">Runners take work for {organizationName}. Add capacity manually, or get walked through setup in chat.</p>
         </div>
         {onEnroll === undefined ? null : <Menu>
           <MenuTrigger render={<Button size="sm">Add runner <ChevronDownIcon aria-hidden="true" /></Button>} />
@@ -180,7 +182,7 @@ export function RunnersSectionView({
       <SettingsSearchTarget id="settings-runners" className="space-y-6">
         {totalRunnerCount === 0 ? (
           <div className="flex flex-col items-start gap-4 rounded-xl border border-border/60 bg-card/40 p-6">
-            <p className="text-sm">No runners yet. Add a runner manually or let Luna help you set one up.</p>
+            <p className="text-sm">No runners yet. Add a runner manually or get help setting one up in chat.</p>
           </div>
         ) : (
           <>
@@ -202,7 +204,7 @@ export function RunnersSectionView({
                 ) : null}
                 <div className="divide-y divide-border/50">
                   {visibleLocalRunners.map((runner) => <HostCard key={runner.id} runner={runner} now={now} projects={projects} onOpen={() => onOpenRunner?.(runner)} {...(fleet.editable !== false && onRemoveRunner ? { onRemove: () => { setRunnerToRemove(runner); } } : {})} />)}
-                  {visibleLocalRunners.length === 0 ? <p className="px-4 py-6 text-[13px] text-muted-foreground">{attentionOnly ? "No local runners need attention." : "No local runners enrolled. Add a runner manually or with Luna."}</p> : null}
+                  {visibleLocalRunners.length === 0 ? <p className="px-4 py-6 text-[13px] text-muted-foreground">{attentionOnly ? "No local runners need attention." : "No local runners enrolled. Add a runner manually or with help in chat."}</p> : null}
                 </div>
               </div>
             </SettingsSection>
@@ -260,15 +262,25 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
   }, []);
   const writableProjects = bootstrap?.projects.filter((project) => project.can_write) ?? [];
   const [assistProject, setAssistProject] = React.useState("");
+  const [promptCopy, setPromptCopy] = React.useState<"" | "Copied" | "Copy failed">("");
+  React.useEffect(() => {
+    if (promptCopy === "") return;
+    const timer = globalThis.setTimeout(() => setPromptCopy(""), 2_000);
+    return () => globalThis.clearTimeout(timer);
+  }, [promptCopy]);
+  function assistInput(projectId: string): { projectOnly: boolean; projectName: string; hubUrl: string; minimumVersion: string } {
+    return {
+      projectOnly: projectId !== "",
+      projectName: writableProjects.find((project) => project.id === projectId)?.name ?? "",
+      hubUrl: runnerHubUrl(bootstrap?.organizations.find((entry) => entry.current)?.public_url ?? globalThis.location?.origin ?? "", bootstrap?.base_path ?? ""),
+      minimumVersion: fleet.value?.minimum_runner_version ?? "",
+    };
+  }
   function assist(projectId: string): void {
     const chatProjectId = projectId || writableProjects.find((project) => project.id === (shell?.projectId || readLastChatProject()))?.id || writableProjects[0]?.id || "";
     const scope = { accountKey: accountKey(client), projectId: chatProjectId, conversationId: "new" };
     shell?.setProjectId(chatProjectId);
-    const request = runnerAssistPrompt({
-      projectOnly: projectId !== "",
-      hubUrl: runnerHubUrl(bootstrap?.organizations.find((entry) => entry.current)?.public_url ?? globalThis.location?.origin ?? "", bootstrap?.base_path ?? ""),
-      minimumVersion: fleet.value?.minimum_runner_version ?? "",
-    });
+    const request = runnerAssistPrompt(assistInput(projectId));
     const existing = client.drafts.readDraft(scope);
     client.drafts.writeDraft(scope, existing.trim() ? `${existing}\n\n${request}` : request);
     setAssistOpen(false);
@@ -375,17 +387,26 @@ export function RunnersSettings({ runnerId, onNavigate, onRunnerName }: { readon
       <Dialog open={assistOpen} onOpenChange={setAssistOpen}>
         <DialogPopup>
           <DialogHeader>
-            <DialogTitle>Add runner with Luna</DialogTitle>
-            <DialogDescription>Luna will help you choose a Fly Sprite or your own machine and walk you through setup.</DialogDescription>
+            <DialogTitle>Add a runner</DialogTitle>
+            <DialogDescription>Run these steps on the machine yourself, copy a prompt for the AI agent on that machine, or open chat to be walked through it, including Fly Sprites.</DialogDescription>
           </DialogHeader>
-          <DialogPanel>
+          <DialogPanel className="grid gap-5">
             <label className="grid gap-2 text-sm">Project
               <NativeSelect aria-label="Project" value={assistProject} onValueChange={setAssistProject} options={[{ value: "", label: "All projects" }, ...writableProjects.map((project) => ({ value: project.id, label: project.name }))]} />
             </label>
+            <RunnerSetupSteps {...assistInput(assistProject)} />
           </DialogPanel>
           <DialogFooter>
             <Button variant="outline" onClick={() => setAssistOpen(false)}>Cancel</Button>
-            <Button disabled={assistProject !== "" && !writableProjects.some((project) => project.id === assistProject)} onClick={() => assist(assistProject)}>Open Luna</Button>
+            <Button disabled={assistProject !== "" && !writableProjects.some((project) => project.id === assistProject)} variant="outline" onClick={() => assist(assistProject)}>Open chat</Button>
+            <Button onClick={() => {
+              const clipboard = globalThis.navigator?.clipboard;
+              if (clipboard === undefined) {
+                setPromptCopy("Copy failed");
+                return;
+              }
+              void clipboard.writeText(runnerMachinePrompt(assistInput(assistProject))).then(() => setPromptCopy("Copied"), () => setPromptCopy("Copy failed"));
+            }}>{promptCopy === "" ? "Copy AI prompt" : promptCopy}</Button>
           </DialogFooter>
         </DialogPopup>
       </Dialog>

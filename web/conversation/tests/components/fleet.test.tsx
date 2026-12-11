@@ -442,7 +442,7 @@ describe("runner rows", () => {
     expect(within(screen.getByTestId("fly-sprites-section")).getAllByTestId("host-card")).toHaveLength(1);
 
     rerender(<RunnersList fleet={EMPTY} projects={PROJECTS} />);
-    expect(screen.getByText("No runners yet. Add a runner manually or let Luna help you set one up.")).toBeTruthy();
+    expect(screen.getByText("No runners yet. Add a runner manually or get help setting one up in chat.")).toBeTruthy();
     expect(within(screen.getByTestId("fly-sprites-section")).getByText("No Fly Sprites running yet.")).toBeTruthy();
   });
 
@@ -1021,7 +1021,7 @@ describe("providers", () => {
   it("invites enrollment and omits capacity when the fleet is empty", () => {
     renderSection(EMPTY);
 
-    expect(screen.getByText("No runners yet. Add a runner manually or let Luna help you set one up.")).toBeTruthy();
+    expect(screen.getByText("No runners yet. Add a runner manually or get help setting one up in chat.")).toBeTruthy();
     expect(screen.queryAllByTestId("host-card")).toHaveLength(0);
     expect(screen.queryByRole("heading", { name: "Capacity right now" })).toBeNull();
   });
