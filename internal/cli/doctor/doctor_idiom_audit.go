@@ -176,6 +176,7 @@ var (
 	prohibitionPrefixPattern    = regexp.MustCompile(`(?i)\b(never|do not|don't|must not|avoid|forbid|forbids|forbidden|prohibit|prohibits|prohibited|deprecated|retired|removed|no longer|instead of|rather than|without|replace|replacing|migrate away)\b`)
 	conjunctionDirectivePattern = regexp.MustCompile(`(?i)\b(?:and|but|then|so)\s+(?:use|using|rely|keep|keeping|enable|enabling|park|parking|move|moving|route|routing|run|running|set|setting)\b`)
 	replaceWithPattern          = regexp.MustCompile(`(?i)\bwith\b`)
+	directNegationBeforeVerb    = regexp.MustCompile(`(?i)\b(?:never|do not|don't|must not|not|avoid|forbid|prohibit|no longer|without)\s+(?:to\s+)?$`)
 	deprecationSuffixPattern    = regexp.MustCompile(`(?i)^[\s"'` + "`" + `)]*(?:(?:is|are|was|were|has been|have been)\s+)?(?:deprecated|retired|removed|obsolete|no longer\b)`)
 	rootFileExtensions          = map[string]bool{".md": true}
 	domainPrefixTLDs            = map[string]bool{".com": true, ".org": true, ".io": true, ".net": true, ".dev": true, ".in": true, ".edu": true, ".gov": true, ".test": true, ".local": true}
@@ -302,14 +303,7 @@ func prefixSuppressesTarget(prefix string) bool {
 	matchedWord := strings.ToLower(prefix[last[0]:last[1]])
 	tail := prefix[last[1]:]
 	if (matchedWord == "replace" || matchedWord == "replacing") && replaceWithPattern.MatchString(tail) {
-		if len(matches) >= 2 {
-			prev := matches[len(matches)-2]
-			between := prefix[prev[1]:last[0]]
-			if !conjunctionDirectivePattern.MatchString(between) && !replaceWithPattern.MatchString(between) {
-				return true
-			}
-		}
-		return false
+		return directNegationBeforeVerb.MatchString(prefix[:last[0]])
 	}
 	if conjunctionDirectivePattern.MatchString(tail) {
 		return false
@@ -749,18 +743,41 @@ func auditCommandReference(ctx context.Context, source, field, command, sourceRo
 	var findings []IdiomFinding
 	currentDir := sourceRoot
 	dirKnown := true
+	pendingCDDir := ""
+	pendingCDKnown := false
+	hasPendingCD := false
 	for _, item := range splitShellCommandLists(trimmed) {
 		if len(item.stages) == 1 {
 			fields := WorkflowCommandFields(item.stages[0])
 			execIdx := workflowExecutableIndex(fields)
 			if execIdx >= 0 && execIdx < len(fields) && fields[execIdx] == "cd" {
-				if item.sep != "||" {
-					currentDir, dirKnown = applyShellCD(currentDir, dirKnown, fields[execIdx+1:])
+				nextDir, nextKnown := applyShellCD(currentDir, dirKnown, fields[execIdx+1:])
+				if item.sep == "||" {
+					pendingCDDir = nextDir
+					pendingCDKnown = nextKnown
+					hasPendingCD = true
+				} else {
+					currentDir = nextDir
+					dirKnown = nextKnown
+					hasPendingCD = false
 				}
 				continue
 			}
 		}
-		if !dirKnown {
+		itemDir := currentDir
+		itemDirKnown := dirKnown
+		if hasPendingCD {
+			if item.sep != "||" {
+				if shellItemExitsOnFailure(item) {
+					currentDir = pendingCDDir
+					dirKnown = pendingCDKnown
+				} else {
+					dirKnown = false
+				}
+				hasPendingCD = false
+			}
+		}
+		if !itemDirKnown {
 			continue
 		}
 		for _, segment := range item.stages {
@@ -776,7 +793,7 @@ func auditCommandReference(ctx context.Context, source, field, command, sourceRo
 			}
 
 			if makeExecutable(executable) {
-				inv := parseMakeInvocation(currentDir, args)
+				inv := parseMakeInvocation(itemDir, args)
 				if len(inv.targets) == 0 && len(inv.files) == 0 {
 					continue
 				}
@@ -817,7 +834,7 @@ func auditCommandReference(ctx context.Context, source, field, command, sourceRo
 			if scriptPath == "" {
 				continue
 			}
-			if !repoRelativePathExists(currentDir, scriptPath) {
+			if !repoRelativePathExists(itemDir, scriptPath) {
 				findings = append(findings, IdiomFinding{
 					Category: idiomCategoryGate,
 					Source:   source,
@@ -842,18 +859,41 @@ func auditWorkflowPromptCommands(ctx context.Context, prompt, sourceRoot string,
 		}
 		currentDir := sourceRoot
 		dirKnown := true
+		pendingCDDir := ""
+		pendingCDKnown := false
+		hasPendingCD := false
 		for _, item := range splitShellCommandLists(span) {
 			if len(item.stages) == 1 {
 				fields := WorkflowCommandFields(item.stages[0])
 				execIdx := workflowExecutableIndex(fields)
 				if execIdx >= 0 && execIdx < len(fields) && fields[execIdx] == "cd" {
-					if item.sep != "||" {
-						currentDir, dirKnown = applyShellCD(currentDir, dirKnown, fields[execIdx+1:])
+					nextDir, nextKnown := applyShellCD(currentDir, dirKnown, fields[execIdx+1:])
+					if item.sep == "||" {
+						pendingCDDir = nextDir
+						pendingCDKnown = nextKnown
+						hasPendingCD = true
+					} else {
+						currentDir = nextDir
+						dirKnown = nextKnown
+						hasPendingCD = false
 					}
 					continue
 				}
 			}
-			if !dirKnown {
+			itemDir := currentDir
+			itemDirKnown := dirKnown
+			if hasPendingCD {
+				if item.sep != "||" {
+					if shellItemExitsOnFailure(item) {
+						currentDir = pendingCDDir
+						dirKnown = pendingCDKnown
+					} else {
+						dirKnown = false
+					}
+					hasPendingCD = false
+				}
+			}
+			if !itemDirKnown {
 				continue
 			}
 			for _, segment := range item.stages {
@@ -869,7 +909,7 @@ func auditWorkflowPromptCommands(ctx context.Context, prompt, sourceRoot string,
 				}
 
 				if makeExecutable(executable) {
-					inv := parseMakeInvocation(currentDir, args)
+					inv := parseMakeInvocation(itemDir, args)
 					if len(inv.targets) > 0 || len(inv.files) > 0 {
 						info := cachedMakefileInfo(ctx, makefileCache, sourceRoot, inv.dir, inv.files)
 						for _, missingFile := range info.missingFiles {
@@ -903,7 +943,7 @@ func auditWorkflowPromptCommands(ctx context.Context, prompt, sourceRoot string,
 						}
 					}
 				}
-				if scriptPath := promptCommandScriptTarget(executable, args); scriptPath != "" && !repoRelativePathExists(currentDir, scriptPath) {
+				if scriptPath := promptCommandScriptTarget(executable, args); scriptPath != "" && !repoRelativePathExists(itemDir, scriptPath) {
 					findings = append(findings, IdiomFinding{
 						Category: idiomCategoryGate,
 						Source:   "WORKFLOW.md",
@@ -916,7 +956,7 @@ func auditWorkflowPromptCommands(ctx context.Context, prompt, sourceRoot string,
 					if containsTemplatePlaceholder(cleanScript) {
 						continue
 					}
-					if !repoRelativePathExists(currentDir, cleanScript) {
+					if !repoRelativePathExists(itemDir, cleanScript) {
 						findings = append(findings, IdiomFinding{
 							Category: idiomCategoryGate,
 							Source:   "WORKFLOW.md",
@@ -929,6 +969,18 @@ func auditWorkflowPromptCommands(ctx context.Context, prompt, sourceRoot string,
 		}
 	}
 	return findings
+}
+
+func shellItemExitsOnFailure(item shellListItem) bool {
+	if len(item.stages) != 1 {
+		return false
+	}
+	fields := WorkflowCommandFields(item.stages[0])
+	execIdx := workflowExecutableIndex(fields)
+	if execIdx < 0 || execIdx >= len(fields) {
+		return false
+	}
+	return fields[execIdx] == "exit" || fields[execIdx] == "return"
 }
 
 func applyShellCD(currentDir string, dirKnown bool, args []string) (string, bool) {
@@ -960,6 +1012,7 @@ func splitShellCommandLists(command string) []shellListItem {
 	var current strings.Builder
 	var quote rune
 	escaped := false
+	pendingPipe := false
 
 	flushStage := func() {
 		segment := strings.TrimSpace(current.String())
@@ -975,6 +1028,7 @@ func splitShellCommandLists(command string) []shellListItem {
 			lists = append(lists, shellListItem{stages: currentPipeline, sep: sep})
 			currentPipeline = nil
 		}
+		pendingPipe = false
 	}
 
 	runes := []rune(command)
@@ -983,11 +1037,13 @@ func splitShellCommandLists(command string) []shellListItem {
 		if escaped {
 			current.WriteRune(r)
 			escaped = false
+			pendingPipe = false
 			continue
 		}
 		if r == '\\' && quote != '\'' {
 			current.WriteRune(r)
 			escaped = true
+			pendingPipe = false
 			continue
 		}
 		if quote != 0 {
@@ -995,18 +1051,22 @@ func splitShellCommandLists(command string) []shellListItem {
 			if r == quote {
 				quote = 0
 			}
+			pendingPipe = false
 			continue
 		}
 		if r == '\'' || r == '"' {
 			current.WriteRune(r)
 			quote = r
+			pendingPipe = false
 			continue
 		}
 		if r == '#' && (i == 0 || runes[i-1] == ' ' || runes[i-1] == '\t' || runes[i-1] == '\n' || runes[i-1] == ';' || runes[i-1] == '&' || runes[i-1] == '|') {
 			for i < len(runes) && runes[i] != '\n' {
 				i++
 			}
-			flushList("\n")
+			if !pendingPipe {
+				flushList("\n")
+			}
 			continue
 		}
 		if r == ';' {
@@ -1014,7 +1074,9 @@ func splitShellCommandLists(command string) []shellListItem {
 			continue
 		}
 		if r == '\n' {
-			flushList("\n")
+			if !pendingPipe {
+				flushList("\n")
+			}
 			continue
 		}
 		if r == '&' && i+1 < len(runes) && runes[i+1] == '&' {
@@ -1029,11 +1091,13 @@ func splitShellCommandLists(command string) []shellListItem {
 		}
 		if r == '|' {
 			flushStage()
-			for i+1 < len(runes) && (runes[i+1] == ' ' || runes[i+1] == '\t' || runes[i+1] == '\r' || runes[i+1] == '\n') {
-				i++
-			}
+			pendingPipe = true
 			continue
 		}
+		if pendingPipe && (r == ' ' || r == '\t' || r == '\r') {
+			continue
+		}
+		pendingPipe = false
 		current.WriteRune(r)
 	}
 	flushList("")
@@ -1633,7 +1697,7 @@ func readConfinedRegularFile(sourceRoot, filePath string, limit int64) ([]byte, 
 	if !preStat.Mode().IsRegular() {
 		return nil, false, confinedFileUnverifiable
 	}
-	f, err := root.Open(rel)
+	f, err := openConfinedFileNonBlocking(root, rel)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, false, confinedFileNotExist

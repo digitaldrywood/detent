@@ -237,12 +237,12 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			wantSubstrings: []string{"absent.mk"},
 		},
 		{
-			name: "cd does not leak across pipeline, pipe-newline, or or-else while sequential cd applies",
+			name: "cd does not leak across pipeline, pipe-comment-newline, or or-else while cd || exit 1 applies after semicolon",
 			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
 				writeRepoFile(t, root, "Makefile", "root-verify:\n\t@true\n")
 				writeRepoFile(t, root, "sub/Makefile", "sub-verify:\n\t@true\n")
-				wf.Config.Gate.Run = "cd sub |\nmake root-verify && cd missing || make root-verify && cd sub && make sub-verify"
-				wf.Prompt = "Run `cd sub | make root-verify`, `cd missing || make root-verify`, and `cd sub && make sub-verify`."
+				wf.Config.Gate.Run = "cd sub | # comment\nmake root-verify && cd missing || make root-verify && cd sub || exit 1; make sub-verify"
+				wf.Prompt = "Run `cd sub | make root-verify`, `cd missing || make root-verify`, and `cd sub || exit 1; make sub-verify`."
 			},
 			wantStatus: OK,
 		},
@@ -385,6 +385,15 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			name: "replace current mechanism with deprecated is flagged in instructions",
 			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
 				*files = []InstructionFile{{path: filepath.Join(root, "AGENTS.md"), text: "Replace the current mechanism with RoundBlocked."}}
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryInstructions},
+			wantSubstrings: []string{"roundblocked"},
+		},
+		{
+			name: "avoid X and replace rework with deprecated is flagged in instructions",
+			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
+				*files = []InstructionFile{{path: filepath.Join(root, "AGENTS.md"), text: "Avoid retries and replace direct rework with RoundBlocked."}}
 			},
 			wantStatus:     Warn,
 			wantCategories: []string{idiomCategoryInstructions},

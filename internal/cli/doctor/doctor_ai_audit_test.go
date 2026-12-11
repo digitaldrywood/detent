@@ -111,6 +111,15 @@ func TestCheckHarnessHygiene(t *testing.T) {
 			wantDetail: []string{"roundblocked"},
 		},
 		{
+			name: "avoid X and replace rework with deprecated is flagged",
+			cfg:  workflowconfig.Default(),
+			files: []InstructionFile{
+				{path: "AGENTS.md", text: "Avoid retries and replace direct rework with RoundBlocked.", bytes: 58},
+			},
+			wantStatus: Warn,
+			wantDetail: []string{"roundblocked"},
+		},
+		{
 			name: "growing unicode lowercase mapping before clause-ending phrase does not panic",
 			cfg:  workflowconfig.Default(),
 			files: []InstructionFile{

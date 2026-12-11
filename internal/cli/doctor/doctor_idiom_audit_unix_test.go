@@ -3,7 +3,9 @@
 package doctor
 
 import (
+	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -19,6 +21,40 @@ func TestReadConfinedRegularFileDoesNotBlockOnFIFO(t *testing.T) {
 	fifoPath := filepath.Join(root, "Makefile")
 	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
 		t.Fatalf("mkfifo: %v", err)
+	}
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		select {
+		case <-done:
+			return
+		case <-t.Context().Done():
+			if w, err := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+				_ = w.Close()
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(done)
+		wg.Wait()
+	})
+
+	dirRoot, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer dirRoot.Close()
+	f, err := openConfinedFileNonBlocking(dirRoot, "Makefile")
+	if err != nil {
+		t.Fatalf("openConfinedFileNonBlocking on FIFO: %v", err)
+	}
+	st, err := f.Stat()
+	_ = f.Close()
+	if err != nil || st.Mode().IsRegular() {
+		t.Fatalf("FIFO stat = (%v, %v), want non-regular mode", st, err)
 	}
 
 	data, _, status := readConfinedRegularFile(root, fifoPath, maxMakefileBytes)
