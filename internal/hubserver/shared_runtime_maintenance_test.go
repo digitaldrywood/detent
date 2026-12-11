@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
@@ -439,6 +440,9 @@ func TestSharedRuntimeMaintenanceRunsOmittedStepsForTwoOrganizations(t *testing.
 func TestSharedRuntimeConversationRecoveryBoundedAcrossEviction(t *testing.T) {
 	rt, admin := openSharedRuntimeTestHost(t)
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	rt.startedAt = now
+	staleAt := now.Add(-time.Minute)
+	liveAt := now.Add(time.Second)
 	orgID := tracker.OrganizationID("org_conv_recovery")
 	cfg := Config{
 		Hosted:       sharedRuntimeHostedConfig(t, orgID, "conv-recovery"),
@@ -457,6 +461,7 @@ func TestSharedRuntimeConversationRecoveryBoundedAcrossEviction(t *testing.T) {
 		t.Fatalf("initial OpenTenant: %v", err)
 	}
 	var projectID tracker.ProjectID
+	staleIDs := make([]string, 0, 12)
 	if err := initial.config.TenantRepository.WriteTenant(t.Context(), orgID, corestore.Background, func(w tenantstore.Writer) error {
 		project, err := w.CreateProject(t.Context(), corestore.Project{
 			OrganizationID: orgID,
@@ -465,7 +470,7 @@ func TestSharedRuntimeConversationRecoveryBoundedAcrossEviction(t *testing.T) {
 			Slug:           "conv-project",
 			Profile:        "native",
 			WorkflowSource: "example",
-			CreatedAt:      now,
+			CreatedAt:      staleAt,
 		})
 		if err != nil {
 			return err
@@ -480,26 +485,33 @@ func TestSharedRuntimeConversationRecoveryBoundedAcrossEviction(t *testing.T) {
 			NativeOnly:     true,
 			Kind:           "service",
 			ProjectAccess:  "all",
-			CreatedAt:      now,
-			UpdatedAt:      now,
+			CreatedAt:      staleAt,
+			UpdatedAt:      staleAt,
 		}); err != nil {
 			return err
 		}
 		for i := range 12 {
+			id := conversation.NewConversationID()
+			staleIDs = append(staleIDs, id)
 			if _, err := w.CreateConversation(t.Context(), conversationstore.Conversation{
 				OrganizationID:   orgID,
 				ProjectID:        projectID,
-				ID:               conversation.NewConversationID(),
+				ID:               id,
 				OwnerPrincipalID: "principal_conv_recovery",
 				Origin:           "user",
 				Title:            fmt.Sprintf("Backlog %02d", i),
 				Visibility:       conversation.VisibilityPrivate,
 				Status:           conversation.StatusActive,
 				Revision:         1,
-				Execution:        conversation.Execution{Status: conversation.ExecutionRunning, UpdatedAt: now},
-				Preferences:      conversation.DefaultPreferences(),
-				CreatedAt:        now,
-				UpdatedAt:        now,
+				Execution: conversation.Execution{
+					Status:       conversation.ExecutionRunning,
+					Resume:       fmt.Sprintf("resume-stale-%02d", i),
+					Capabilities: conversation.Capabilities{Steer: true, Interrupt: true},
+					UpdatedAt:    staleAt,
+				},
+				Preferences: conversation.DefaultPreferences(),
+				CreatedAt:   staleAt,
+				UpdatedAt:   staleAt,
 			}); err != nil {
 				return err
 			}
@@ -521,7 +533,6 @@ func TestSharedRuntimeConversationRecoveryBoundedAcrossEviction(t *testing.T) {
 		return n
 	}
 
-	// Reopening the tenant must NOT run unbounded restart normalization synchronously.
 	svc, err := rt.OpenTenant(t.Context(), orgID, cfg)
 	if err != nil {
 		t.Fatalf("OpenTenant with backlog: %v", err)
@@ -530,7 +541,51 @@ func TestSharedRuntimeConversationRecoveryBoundedAcrossEviction(t *testing.T) {
 		t.Fatalf("OpenTenant normalized conversations synchronously: running = %d, want 12", got)
 	}
 
-	// Step 1 with budget=5 normalizes at most 5 conversations, leaving 7 running.
+	liveID := conversation.NewConversationID()
+	if err := svc.config.TenantRepository.WriteTenant(t.Context(), orgID, corestore.Serving, func(w tenantstore.Writer) error {
+		_, err := w.CreateConversation(t.Context(), conversationstore.Conversation{
+			OrganizationID:   orgID,
+			ProjectID:        projectID,
+			ID:               liveID,
+			OwnerPrincipalID: "principal_conv_recovery",
+			Origin:           "user",
+			Title:            "Live execution after startup",
+			Visibility:       conversation.VisibilityPrivate,
+			Status:           conversation.StatusActive,
+			Revision:         1,
+			Execution: conversation.Execution{
+				Status:       conversation.ExecutionRunning,
+				Resume:       "resume-live",
+				Capabilities: conversation.Capabilities{Steer: true, Interrupt: true},
+				UpdatedAt:    liveAt,
+			},
+			Preferences: conversation.DefaultPreferences(),
+			CreatedAt:   liveAt,
+			UpdatedAt:   liveAt,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("seed live running conversation: %v", err)
+	}
+
+	assertLiveIntact := func(step string, current *Service) {
+		t.Helper()
+		var stored conversationstore.Conversation
+		if err := current.config.TenantRepository.ReadTenant(t.Context(), orgID, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			stored, err = r.Conversation(t.Context(), projectID, liveID)
+			return err
+		}); err != nil {
+			t.Fatalf("%s read live conversation: %v", step, err)
+		}
+		if stored.Execution.Status != conversation.ExecutionRunning ||
+			stored.Execution.Resume != "resume-live" ||
+			!stored.Execution.Capabilities.Steer ||
+			!stored.Execution.Capabilities.Interrupt {
+			t.Fatalf("%s altered live execution: %+v", step, stored.Execution)
+		}
+	}
+
 	budget := hubmaintenance.Budget{Items: 5, Bytes: 16 << 20}
 	tenant := svc.MaintenanceTenant()
 	feature := sharedRuntimeFeature(t, svc, "conversations")
@@ -541,11 +596,11 @@ func TestSharedRuntimeConversationRecoveryBoundedAcrossEviction(t *testing.T) {
 	if outcome.Items != 5 || !outcome.Progress {
 		t.Fatalf("step 1 outcome = %+v, want items=5 progress=true", outcome)
 	}
-	if got := countRunning(); got != 7 {
-		t.Fatalf("after step 1 running = %d, want 7", got)
+	if got := countRunning(); got != 8 {
+		t.Fatalf("after step 1 running = %d, want 8 (7 stale + 1 live)", got)
 	}
+	assertLiveIntact("after step 1", svc)
 
-	// Simulate cache eviction + reopen: must NOT repeat or finish normalization synchronously.
 	if err := svc.Close(); err != nil {
 		t.Fatalf("close evicted tenant: %v", err)
 	}
@@ -558,23 +613,295 @@ func TestSharedRuntimeConversationRecoveryBoundedAcrossEviction(t *testing.T) {
 			t.Errorf("close reopened tenant: %v", err)
 		}
 	}()
-	if got := countRunning(); got != 7 {
-		t.Fatalf("reopen altered running count = %d, want 7", got)
+	if got := countRunning(); got != 8 {
+		t.Fatalf("reopen altered running count = %d, want 8", got)
 	}
+	assertLiveIntact("after reopen", svc)
 
-	// Step 2 normalizes 5 more (2 remaining); step 3 finishes the remaining 2.
 	feature = sharedRuntimeFeature(t, svc, "conversations")
 	tenant = svc.MaintenanceTenant()
 	if _, err := svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, feature); err != nil {
 		t.Fatalf("step 2: %v", err)
 	}
-	if got := countRunning(); got != 2 {
-		t.Fatalf("after step 2 running = %d, want 2", got)
+	if got := countRunning(); got != 3 {
+		t.Fatalf("after step 2 running = %d, want 3 (2 stale + 1 live)", got)
 	}
+	assertLiveIntact("after step 2", svc)
+
 	if _, err := svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, feature); err != nil {
 		t.Fatalf("step 3: %v", err)
 	}
-	if got := countRunning(); got != 0 {
-		t.Fatalf("after step 3 running = %d, want 0", got)
+	if got := countRunning(); got != 1 {
+		t.Fatalf("after step 3 running = %d, want 1 (live only)", got)
 	}
+	assertLiveIntact("after step 3", svc)
+
+	if _, err := svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, feature); err != nil {
+		t.Fatalf("step 4: %v", err)
+	}
+	if got := countRunning(); got != 1 {
+		t.Fatalf("after step 4 running = %d, want 1 (live only)", got)
+	}
+	assertLiveIntact("after step 4", svc)
+
+	for _, id := range staleIDs {
+		var stored conversationstore.Conversation
+		if err := svc.config.TenantRepository.ReadTenant(t.Context(), orgID, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			stored, err = r.Conversation(t.Context(), projectID, id)
+			return err
+		}); err != nil {
+			t.Fatalf("read stale conversation %s: %v", id, err)
+		}
+		if stored.Execution.Status != conversation.ExecutionUnknown || stored.Execution.Resume != "" || stored.Execution.Capabilities.Steer || stored.Execution.Capabilities.Interrupt {
+			t.Fatalf("stale conversation %s not normalized: %+v", id, stored.Execution)
+		}
+	}
+}
+
+func TestSharedRuntimeConversationMaintenanceRespectsItemBudget(t *testing.T) {
+	rt, admin := openSharedRuntimeTestHost(t)
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	rt.startedAt = now
+
+	t.Run("expired attachments", func(t *testing.T) {
+		orgID := tracker.OrganizationID("org_conv_budget_att")
+		objects := &conversationContentFixture{}
+		hosted := sharedRuntimeHostedConfig(t, orgID, "conv-budget-att")
+		hosted.SharedEntry.ArchiveContents = objects
+		svc, projectID := seedSharedRuntimeOrganization(t, rt, admin, orgID, "conv-budget-att", Config{
+			Hosted:       hosted,
+			SecretKeys:   secretTestKeys(t, "1", "1"),
+			Conversation: &ConversationConfig{Enabled: true, SettleWindow: time.Hour, ArchiveContents: objects},
+			Clock:        func() time.Time { return now },
+		})
+		convID := conversation.NewConversationID()
+		createdAt := now.Add(-2 * time.Minute)
+		expiredAt := now.Add(-time.Minute)
+		if err := svc.config.TenantRepository.WriteTenant(t.Context(), orgID, corestore.Background, func(w tenantstore.Writer) error {
+			if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{
+				OrganizationID: orgID,
+				ID:             "principal_budget_att",
+				Name:           "principal_budget_att",
+				Hash:           apikey.HashToken("token-budget-att"),
+				Scope:          "operator",
+				NativeOnly:     true,
+				Kind:           "service",
+				ProjectAccess:  "all",
+				CreatedAt:      createdAt,
+				UpdatedAt:      createdAt,
+			}); err != nil {
+				return err
+			}
+			if _, err := w.CreateConversation(t.Context(), conversationstore.Conversation{
+				OrganizationID:   orgID,
+				ProjectID:        projectID,
+				ID:               convID,
+				OwnerPrincipalID: "principal_budget_att",
+				Origin:           "user",
+				Title:            "Expired attachments budget",
+				Visibility:       conversation.VisibilityPrivate,
+				Status:           conversation.StatusActive,
+				Revision:         1,
+				Execution:        conversation.Execution{Status: conversation.ExecutionIdle, UpdatedAt: now},
+				Preferences:      conversation.DefaultPreferences(),
+				CreatedAt:        createdAt,
+				UpdatedAt:        now,
+			}); err != nil {
+				return err
+			}
+			attWriter, ok := w.(conversationstore.AttachmentWriter)
+			if !ok {
+				return fmt.Errorf("attachment writer unavailable")
+			}
+			for i := range 9 {
+				payload := []byte(fmt.Sprintf("expired-attachment-body-%02d", i))
+				ref, err := objects.PublishContent(t.Context(), string(orgID), payload)
+				if err != nil {
+					return err
+				}
+				attID := conversation.NewAttachmentID()
+				contentID := conversations.ContentArchiveID(string(orgID), ref)
+				exp := expiredAt.Add(time.Duration(i) * time.Second)
+				if err := attWriter.CreateConversationAttachment(t.Context(), conversationstore.Attachment{
+					OrganizationID: orgID,
+					ConversationID: convID,
+					ProjectID:      projectID,
+					ID:             attID,
+					PrincipalID:    "principal_budget_att",
+					Name:           fmt.Sprintf("file-%02d.txt", i),
+					MIME:           "text/plain",
+					Size:           int64(len(payload)),
+					ArtifactRef:    fmt.Sprintf("ref-%02d", i),
+					ContentID:      contentID,
+					CreatedAt:      createdAt,
+					ExpiresAt:      &exp,
+				}, conversationstore.ContentObject{
+					OrganizationID: orgID,
+					ID:             contentID,
+					Reference:      ref,
+					CreatedAt:      createdAt,
+				}); err != nil {
+					return err
+				}
+				if _, err := w.AdjustCollaborationBytes(t.Context(), int64(len(payload)), 1<<30); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("seed 9 expired attachments: %v", err)
+		}
+
+		countActiveExpired := func() int {
+			t.Helper()
+			var n int
+			if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM conversation_attachments WHERE organization_id=$1 AND deleted_at IS NULL`, string(orgID)).Scan(&n); err != nil {
+				t.Fatalf("count active expired attachments: %v", err)
+			}
+			return n
+		}
+
+		budget := hubmaintenance.Budget{Items: 8, Bytes: 16 << 20}
+		tenant := svc.MaintenanceTenant()
+		feature := sharedRuntimeFeature(t, svc, "conversations")
+		outcome, err := svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, feature)
+		if err != nil {
+			t.Fatalf("tick 1: %v", err)
+		}
+		if outcome.Items != 8 || !outcome.Progress {
+			t.Fatalf("tick 1 outcome = %+v, want items=8 progress=true", outcome)
+		}
+		if got := countActiveExpired(); got != 1 {
+			t.Fatalf("after tick 1 active expired attachments = %d, want 1 surviving for next tick", got)
+		}
+
+		outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, feature)
+		if err != nil {
+			t.Fatalf("tick 2: %v", err)
+		}
+		if outcome.Items > budget.Items || outcome.Items == 0 || !outcome.Progress {
+			t.Fatalf("tick 2 outcome = %+v, want 0 < items <= %d and progress=true", outcome, budget.Items)
+		}
+		if got := countActiveExpired(); got != 0 {
+			t.Fatalf("after tick 2 active expired attachments = %d, want 0", got)
+		}
+	})
+
+	t.Run("event compaction", func(t *testing.T) {
+		orgID := tracker.OrganizationID("org_conv_budget_cmp")
+		objects := &conversationContentFixture{}
+		hosted := sharedRuntimeHostedConfig(t, orgID, "conv-budget-cmp")
+		hosted.SharedEntry.ArchiveContents = objects
+		svc, projectID := seedSharedRuntimeOrganization(t, rt, admin, orgID, "conv-budget-cmp", Config{
+			Hosted:       hosted,
+			SecretKeys:   secretTestKeys(t, "1", "1"),
+			Conversation: &ConversationConfig{Enabled: true, SettleWindow: time.Hour, ArchiveContents: objects},
+			Clock:        func() time.Time { return now },
+		})
+		convID := conversation.NewConversationID()
+		oldAt := now.Add(-conversationstore.EventRetention - 24*time.Hour)
+		if err := svc.config.TenantRepository.WriteTenant(t.Context(), orgID, corestore.Background, func(w tenantstore.Writer) error {
+			if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{
+				OrganizationID: orgID,
+				ID:             "principal_budget_cmp",
+				Name:           "principal_budget_cmp",
+				Hash:           apikey.HashToken("token-budget-cmp"),
+				Scope:          "operator",
+				NativeOnly:     true,
+				Kind:           "service",
+				ProjectAccess:  "all",
+				CreatedAt:      oldAt,
+				UpdatedAt:      oldAt,
+			}); err != nil {
+				return err
+			}
+			settledAt := oldAt
+			if _, err := w.CreateConversation(t.Context(), conversationstore.Conversation{
+				OrganizationID:   orgID,
+				ProjectID:        projectID,
+				ID:               convID,
+				OwnerPrincipalID: "principal_budget_cmp",
+				Origin:           "user",
+				Title:            "Compaction budget",
+				Visibility:       conversation.VisibilityPrivate,
+				Status:           conversation.StatusSettled,
+				Revision:         1,
+				Execution:        conversation.Execution{Status: conversation.ExecutionCompleted, Settled: true, UpdatedAt: oldAt},
+				Preferences:      conversation.DefaultPreferences(),
+				CreatedAt:        oldAt,
+				UpdatedAt:        oldAt,
+				SettledAt:        &settledAt,
+			}); err != nil {
+				return err
+			}
+			if _, err := w.AppendConversationEvent(t.Context(), conversationstore.Event{
+				OrganizationID: orgID,
+				ConversationID: convID,
+				Event: conversation.Event{
+					Type:      conversation.EventConversationUpdated,
+					Data:      []byte(`{"title":"Snapshot"}`),
+					CreatedAt: oldAt,
+				},
+			}); err != nil {
+				return err
+			}
+			for i := 1; i < 10; i++ {
+				if _, err := w.AppendConversationEvent(t.Context(), conversationstore.Event{
+					OrganizationID: orgID,
+					ConversationID: convID,
+					Event: conversation.Event{
+						Type:      conversation.EventHeartbeat,
+						Data:      []byte(`{}`),
+						CreatedAt: oldAt.Add(time.Duration(i) * time.Second),
+					},
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("seed 10 compactable events: %v", err)
+		}
+
+		countEvents := func() int {
+			t.Helper()
+			var n int
+			if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM conversation_events WHERE organization_id=$1 AND conversation_id=$2`, string(orgID), convID).Scan(&n); err != nil {
+				t.Fatalf("count conversation_events: %v", err)
+			}
+			return n
+		}
+
+		budget := hubmaintenance.Budget{Items: 6, Bytes: 16 << 20}
+		tenant := svc.MaintenanceTenant()
+		feature := sharedRuntimeFeature(t, svc, "conversations")
+		outcome, err := svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, feature)
+		if err != nil {
+			t.Fatalf("compaction tick 1: %v", err)
+		}
+		if outcome.Items > budget.Items || outcome.Items == 0 || !outcome.Progress {
+			t.Fatalf("compaction tick 1 outcome = %+v, want 0 < items <= %d and progress=true", outcome, budget.Items)
+		}
+		afterTick1 := countEvents()
+		if afterTick1 < 4 {
+			t.Fatalf("compaction tick 1 exceeded budget of 6: remaining events = %d (started with 10)", afterTick1)
+		}
+
+		for tick := 2; tick <= 6; tick++ {
+			stepOutcome, err := svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, feature)
+			if err != nil {
+				t.Fatalf("compaction tick %d: %v", tick, err)
+			}
+			if stepOutcome.Items > budget.Items {
+				t.Fatalf("compaction tick %d items = %d, exceeded budget %d", tick, stepOutcome.Items, budget.Items)
+			}
+			if countEvents() == 1 {
+				break
+			}
+		}
+		if got := countEvents(); got != 1 {
+			t.Fatalf("after draining compaction remaining events = %d, want 1 retained snapshot", got)
+		}
+	})
 }

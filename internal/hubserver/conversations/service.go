@@ -47,6 +47,7 @@ type ConversationConfig struct {
 	// selects 64.
 	ControlQueueSize  int
 	DisableSettleLoop bool
+	RestartBefore     time.Time
 	// SettleWindow is how long a conversation whose execution has ended or
 	// never started may sit without activity before it settles. Zero selects
 	// defaultConversationSettleWindow.
@@ -125,6 +126,7 @@ type ConversationService struct {
 	StopSettleTicker        func()
 	lifecycleMu             sync.Mutex
 	lifecycleCursors        map[string]string
+	restartNormalized       bool
 	attachmentReclaimCursor conversationstore.AttachmentReclaimCursor
 	once                    sync.Once
 }
@@ -154,6 +156,9 @@ type ConversationControlRouter interface {
 func NewConversationService(server *Server, cfg ConversationConfig) *ConversationService {
 	if cfg.UsageSink == nil {
 		cfg.UsageSink = server.deps.UsageSink
+	}
+	if cfg.DisableSettleLoop && cfg.RestartBefore.IsZero() {
+		cfg.RestartBefore = server.config().Now().UTC()
 	}
 	settleContext, settleCancel := context.WithCancel(context.Background())
 	service := &ConversationService{

@@ -55,6 +55,18 @@ func (c *ConversationService) clampLifecycleLimit(limit int) int {
 	return limit
 }
 
+func (c *ConversationService) isRestartNormalized() bool {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	return c.restartNormalized
+}
+
+func (c *ConversationService) markRestartNormalized() {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	c.restartNormalized = true
+}
+
 func (c *ConversationService) MaintainStep(ctx context.Context, limit int) (int, bool, error) {
 	organization, err := c.LifecycleOrganization()
 	if err != nil {
@@ -105,30 +117,35 @@ func (c *ConversationService) MaintainStep(ctx context.Context, limit int) (int,
 		return totalItems, totalItems > 0, errors.Join(errs...)
 	}
 
-	compacted, err := c.CompactEventsPG(ctx, organization, now)
+	compactedProcessed, compactedRemoved, moreCompaction, err := c.compactEventsPG(ctx, organization, now, remaining)
 	if err != nil {
 		errs = append(errs, err)
-	} else if compacted > 0 {
-		totalItems++
 	}
-	if ctx.Err() != nil {
-		return totalItems, totalItems > 0, errors.Join(errs...)
+	compactedItems := max(compactedProcessed, compactedRemoved)
+	totalItems += compactedItems
+	remaining -= compactedItems
+	if remaining <= 0 || ctx.Err() != nil {
+		return totalItems, totalItems > 0 || moreCompaction, errors.Join(errs...)
 	}
-	swept, err := c.SweepAttachments(ctx)
+
+	swept, moreSweep, err := c.sweepAttachmentsPG(ctx, remaining)
 	if err != nil {
 		errs = append(errs, err)
-	} else if swept > 0 {
-		totalItems += swept
 	}
-	return totalItems, totalItems > 0, errors.Join(errs...)
+	totalItems += swept
+	return totalItems, totalItems > 0 || moreCompaction || moreSweep, errors.Join(errs...)
 }
 
 func (c *ConversationService) NormalizeAfterRestartStepPG(ctx context.Context, organization tracker.OrganizationID, now time.Time, limit int) (int, bool, error) {
+	if c.isRestartNormalized() {
+		return 0, false, nil
+	}
 	batchLimit := c.clampLifecycleLimit(limit)
+	before := c.Config.RestartBefore
 	var page conversationstore.ConversationPage
 	if err := c.Server.config().TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
 		var err error
-		page, err = reader.LifecycleConversations(ctx, conversationstore.LifecycleQuery{Kind: conversationstore.LifecycleRestart, Limit: batchLimit})
+		page, err = reader.LifecycleConversations(ctx, conversationstore.LifecycleQuery{Kind: conversationstore.LifecycleRestart, Before: before, Limit: batchLimit})
 		return err
 	}); err != nil {
 		return 0, false, fmt.Errorf("list conversations for PostgreSQL restart normalization: %w", err)
@@ -143,7 +160,7 @@ func (c *ConversationService) NormalizeAfterRestartStepPG(ctx context.Context, o
 		if err := ctx.Err(); err != nil {
 			return processed, true, err
 		}
-		_, more, err := c.normalizeRestartConversationBatchPG(ctx, organization, candidate, now, batchLimit)
+		_, more, err := c.normalizeRestartConversationBatchPG(ctx, organization, candidate, before, now, batchLimit)
 		if err != nil {
 			return processed, true, fmt.Errorf("normalize PostgreSQL conversation after restart: %w", err)
 		}
@@ -151,6 +168,9 @@ func (c *ConversationService) NormalizeAfterRestartStepPG(ctx context.Context, o
 		if more {
 			moreWork = true
 		}
+	}
+	if !moreWork {
+		c.markRestartNormalized()
 	}
 	return processed, moreWork, nil
 }
@@ -169,7 +189,7 @@ func (c *ConversationService) normalizeAfterRestartPG(ctx context.Context, organ
 		}
 		for _, candidate := range page.Items {
 			for {
-				batch, more, err := c.normalizeRestartConversationBatchPG(ctx, organization, candidate, now, ConversationLifecycleBatchSize)
+				batch, more, err := c.normalizeRestartConversationBatchPG(ctx, organization, candidate, time.Time{}, now, ConversationLifecycleBatchSize)
 				if err != nil {
 					return summary, fmt.Errorf("normalize PostgreSQL conversation after restart: %w", err)
 				}
@@ -183,13 +203,14 @@ func (c *ConversationService) normalizeAfterRestartPG(ctx context.Context, organ
 			}
 		}
 		if page.Next == "" {
+			c.markRestartNormalized()
 			return summary, nil
 		}
 		after = page.Next
 	}
 }
 
-func (c *ConversationService) normalizeRestartConversationBatchPG(ctx context.Context, organization tracker.OrganizationID, candidate conversationstore.Conversation, now time.Time, batchLimit int) (conversationNormalizeSummary, bool, error) {
+func (c *ConversationService) normalizeRestartConversationBatchPG(ctx context.Context, organization tracker.OrganizationID, candidate conversationstore.Conversation, before, now time.Time, batchLimit int) (conversationNormalizeSummary, bool, error) {
 	batchLimit = c.clampLifecycleLimit(batchLimit)
 	var summary conversationNormalizeSummary
 	more := false
@@ -207,6 +228,7 @@ func (c *ConversationService) normalizeRestartConversationBatchPG(ctx context.Co
 		messages, err := writer.FilteredMessages(ctx, conversationstore.MessageFilter{
 			ConversationID: stored.ID,
 			Deliveries:     []conversation.Delivery{conversation.DeliverySending, conversation.DeliverySent, conversation.DeliveryResponding},
+			UpdatedBefore:  before,
 			Limit:          batchLimit,
 		})
 		if err != nil {
@@ -222,7 +244,7 @@ func (c *ConversationService) normalizeRestartConversationBatchPG(ctx context.Co
 		more = more || messages.Next != 0
 
 		afterQuestion := ""
-		questions, err := writer.RestartQuestions(ctx, stored.ID, afterQuestion, batchLimit)
+		questions, err := writer.RestartQuestions(ctx, stored.ID, afterQuestion, before, batchLimit)
 		if err != nil {
 			return err
 		}
@@ -235,7 +257,7 @@ func (c *ConversationService) normalizeRestartConversationBatchPG(ctx context.Co
 		}
 		more = more || questions.Next != ""
 
-		commands, err := writer.PendingCommands(ctx, stored.ID, "", batchLimit)
+		commands, err := writer.PendingCommands(ctx, stored.ID, "", before, batchLimit)
 		if err != nil {
 			return err
 		}
@@ -249,14 +271,16 @@ func (c *ConversationService) normalizeRestartConversationBatchPG(ctx context.Co
 		more = more || commands.Next != ""
 
 		execution := stored.Execution
-		normalized := conversation.NormalizeExecutionValue(execution)
-		if normalized.Status != execution.Status {
-			normalized.UpdatedAt = now
-			stored.Execution, stored.UpdatedAt = normalized, now
-			if _, err := writer.UpdateConversation(ctx, stored, stored.Revision); err != nil {
-				return err
+		if before.IsZero() || execution.UpdatedAt.Before(before) {
+			normalized := conversation.NormalizeExecutionValue(execution)
+			if normalized.Status != execution.Status {
+				normalized.UpdatedAt = now
+				stored.Execution, stored.UpdatedAt = normalized, now
+				if _, err := writer.UpdateConversation(ctx, stored, stored.Revision); err != nil {
+					return err
+				}
+				summary.Conversations++
 			}
-			summary.Conversations++
 		}
 		return nil
 	})

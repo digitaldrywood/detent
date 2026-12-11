@@ -330,6 +330,9 @@ func openRuntimeService(ctx context.Context, cfg Config, startup *startupHealth,
 		convCfg := cfg.Conversation.Normalized()
 		if runtime != nil {
 			convCfg.DisableSettleLoop = true
+			if convCfg.RestartBefore.IsZero() {
+				convCfg.RestartBefore = runtime.startedAt
+			}
 		}
 		service.conversations = newConversationService(service, convCfg)
 	}

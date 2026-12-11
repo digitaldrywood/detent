@@ -217,12 +217,23 @@ func LifecycleConversations(ctx context.Context, tx pgcore.Transaction, filter c
 	args := []any{tx.Organization}
 	switch filter.Kind {
 	case conversationstore.LifecycleRestart:
-		where += ` AND c.work_item_id IS NULL AND (` +
-			`c.execution_status IN ('starting','running','waiting_input','interrupting')` +
-			` OR EXISTS (SELECT 1 FROM conversation_messages m WHERE m.organization_id=c.organization_id AND m.conversation_id=c.id AND m.delivery IN ('sending','sent','responding'))` +
-			` OR EXISTS (SELECT 1 FROM conversation_questions q WHERE q.organization_id=c.organization_id AND q.conversation_id=c.id AND q.status IN ('pending','sending'))` +
-			` OR EXISTS (SELECT 1 FROM conversation_commands cmd WHERE cmd.organization_id=c.organization_id AND cmd.conversation_id=c.id AND cmd.receipt_status IN ('sending','sent','responding'))` +
-			`)`
+		if filter.Before.IsZero() {
+			where += ` AND c.work_item_id IS NULL AND (` +
+				`c.execution_status IN ('starting','running','waiting_input','interrupting')` +
+				` OR EXISTS (SELECT 1 FROM conversation_messages m WHERE m.organization_id=c.organization_id AND m.conversation_id=c.id AND m.delivery IN ('sending','sent','responding'))` +
+				` OR EXISTS (SELECT 1 FROM conversation_questions q WHERE q.organization_id=c.organization_id AND q.conversation_id=c.id AND q.status IN ('pending','sending'))` +
+				` OR EXISTS (SELECT 1 FROM conversation_commands cmd WHERE cmd.organization_id=c.organization_id AND cmd.conversation_id=c.id AND cmd.receipt_status IN ('sending','sent','responding'))` +
+				`)`
+		} else {
+			args = append(args, filter.Before)
+			beforeArg := len(args)
+			where += fmt.Sprintf(` AND c.work_item_id IS NULL AND (`+
+				`(c.execution_status IN ('starting','running','waiting_input','interrupting') AND COALESCE(c.execution_updated_at,c.updated_at)<$%[1]d)`+
+				` OR EXISTS (SELECT 1 FROM conversation_messages m WHERE m.organization_id=c.organization_id AND m.conversation_id=c.id AND m.delivery IN ('sending','sent','responding') AND m.updated_at<$%[1]d)`+
+				` OR EXISTS (SELECT 1 FROM conversation_questions q WHERE q.organization_id=c.organization_id AND q.conversation_id=c.id AND q.status IN ('pending','sending') AND q.updated_at<$%[1]d)`+
+				` OR EXISTS (SELECT 1 FROM conversation_commands cmd WHERE cmd.organization_id=c.organization_id AND cmd.conversation_id=c.id AND cmd.receipt_status IN ('sending','sent','responding') AND COALESCE(cmd.receipt_updated_at,cmd.updated_at)<$%[1]d)`+
+				`)`, beforeArg)
+		}
 	case conversationstore.LifecycleExecution:
 		where += ` AND (c.execution_status IN ('starting','running','waiting_input','interrupting') OR (c.execution_status IN ('completed','interrupted','failed','unknown') AND c.execution_settled=false AND c.execution_lease_id IS NOT NULL))`
 	case conversationstore.LifecycleSettle:
@@ -415,6 +426,9 @@ func FilteredMessages(ctx context.Context, tx pgcore.Transaction, filter convers
 	if filter.AfterSequence > 0 {
 		add("seq>$%d", filter.AfterSequence)
 	}
+	if !filter.UpdatedBefore.IsZero() {
+		add("updated_at<$%d", filter.UpdatedBefore)
+	}
 	if len(filter.Deliveries) > 0 {
 		deliveries := make([]string, len(filter.Deliveries))
 		for i, delivery := range filter.Deliveries {
@@ -581,11 +595,18 @@ func OutstandingQuestions(ctx context.Context, tx pgcore.Transaction, conversati
 	return page, nil
 }
 
-func RestartQuestions(ctx context.Context, tx pgcore.Transaction, conversationID, afterID string, limit int) (conversationstore.QuestionPage, error) {
+func RestartQuestions(ctx context.Context, tx pgcore.Transaction, conversationID, afterID string, before time.Time, limit int) (conversationstore.QuestionPage, error) {
 	if err := checkPage(limit); err != nil {
 		return conversationstore.QuestionPage{}, err
 	}
-	rows, err := tx.DB.Query(ctx, `SELECT organization_id,conversation_id,id,message_id,request_id,attempt_id,thread_id,turn_id,status,prompts_json,answers_json,answered_by,expires_at,created_at,updated_at,content_attachment_id FROM conversation_questions WHERE organization_id=$1 AND conversation_id=$2 AND id>$3 AND status IN ('pending','sending') ORDER BY id LIMIT $4`, tx.Organization, conversationID, afterID, limit+1)
+	args := []any{tx.Organization, conversationID, afterID}
+	where := `WHERE organization_id=$1 AND conversation_id=$2 AND id>$3 AND status IN ('pending','sending')`
+	if !before.IsZero() {
+		args = append(args, before)
+		where += fmt.Sprintf(" AND updated_at<$%d", len(args))
+	}
+	args = append(args, limit+1)
+	rows, err := tx.DB.Query(ctx, `SELECT organization_id,conversation_id,id,message_id,request_id,attempt_id,thread_id,turn_id,status,prompts_json,answers_json,answered_by,expires_at,created_at,updated_at,content_attachment_id FROM conversation_questions `+where+fmt.Sprintf(" ORDER BY id LIMIT $%d", len(args)), args...)
 	if err != nil {
 		return conversationstore.QuestionPage{}, pgcore.MapError(ctx, err)
 	}
@@ -659,23 +680,32 @@ func scanPGConversationCommand(ctx context.Context, row interface{ Scan(...any) 
 	return c, nil
 }
 
-func PendingCommands(ctx context.Context, tx pgcore.Transaction, conversationID, afterKey string, limit int) (conversationstore.CommandPage, error) {
-	return pendingConversationCommands(ctx, tx, conversationID, afterKey, limit, false)
+func PendingCommands(ctx context.Context, tx pgcore.Transaction, conversationID, afterKey string, before time.Time, limit int) (conversationstore.CommandPage, error) {
+	return pendingConversationCommands(ctx, tx, conversationID, afterKey, before, limit, false)
 }
 
 func PendingCoordinatorCommands(ctx context.Context, tx pgcore.Transaction, conversationID, afterKey string, limit int) (conversationstore.CommandPage, error) {
-	return pendingConversationCommands(ctx, tx, conversationID, afterKey, limit, true)
+	return pendingConversationCommands(ctx, tx, conversationID, afterKey, time.Time{}, limit, true)
 }
 
-func pendingConversationCommands(ctx context.Context, tx pgcore.Transaction, conversationID, afterKey string, limit int, coordinator bool) (conversationstore.CommandPage, error) {
+func pendingConversationCommands(ctx context.Context, tx pgcore.Transaction, conversationID, afterKey string, before time.Time, limit int, coordinator bool) (conversationstore.CommandPage, error) {
 	if err := checkPage(limit); err != nil {
 		return conversationstore.CommandPage{}, err
 	}
-	predicate := "receipt_status=ANY($4) ORDER BY key LIMIT $5"
-	args := []any{tx.Organization, conversationID, afterKey, []string{"sending", "sent", "responding"}, limit + 1}
+	var predicate string
+	var args []any
 	if coordinator {
 		predicate = "kind='cancel' AND receipt_status='saved' ORDER BY key LIMIT $4"
 		args = []any{tx.Organization, conversationID, afterKey, limit + 1}
+	} else {
+		args = []any{tx.Organization, conversationID, afterKey, []string{"sending", "sent", "responding"}}
+		predicate = "receipt_status=ANY($4)"
+		if !before.IsZero() {
+			args = append(args, before)
+			predicate += fmt.Sprintf(" AND COALESCE(receipt_updated_at,updated_at)<$%d", len(args))
+		}
+		args = append(args, limit+1)
+		predicate += fmt.Sprintf(" ORDER BY key LIMIT $%d", len(args))
 	}
 	rows, err := tx.DB.Query(ctx, `SELECT organization_id,conversation_id,key,kind,request_hash,receipt_json,created_at,updated_at,content_attachment_id,target_turn_id,receipt_status,receipt_key,receipt_kind,receipt_message_id,receipt_question_id,receipt_error_code,receipt_error_message,receipt_updated_at FROM conversation_commands WHERE organization_id=$1 AND conversation_id=$2 AND key>$3 AND `+predicate, args...)
 	if err != nil {
