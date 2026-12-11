@@ -176,7 +176,7 @@ var (
 	prohibitionPrefixPattern    = regexp.MustCompile(`(?i)\b(never|do not|don't|must not|avoid|forbid|forbids|forbidden|prohibit|prohibits|prohibited|deprecated|retired|removed|no longer|instead of|rather than|without|replace|replacing|migrate away)\b`)
 	conjunctionDirectivePattern = regexp.MustCompile(`(?i)\b(?:and|but|then|so)\s+(?:use|using|rely|keep|keeping|enable|enabling|park|parking|move|moving|route|routing|run|running|set|setting)\b`)
 	replaceWithPattern          = regexp.MustCompile(`(?i)\bwith\b`)
-	directNegationBeforeVerb    = regexp.MustCompile(`(?i)\b(?:never|do not|don't|must not|not|avoid|forbid|prohibit|no longer|without)\s+(?:to\s+)?$`)
+	directNegationBeforeVerb    = regexp.MustCompile(`(?i)\b(?:never|do not|don't|must not|not|avoid|avoids|avoiding|forbid|forbids|forbidden|prohibit|prohibits|prohibited|ban|bans|banned|disallow|disallows|disallowed|no longer|without)\s+(?:to\s+)?$`)
 	deprecationSuffixPattern    = regexp.MustCompile(`(?i)^[\s"'` + "`" + `)]*(?:(?:is|are|was|were|has been|have been)\s+)?(?:deprecated|retired|removed|obsolete|no longer\b)`)
 	rootFileExtensions          = map[string]bool{".md": true}
 	domainPrefixTLDs            = map[string]bool{".com": true, ".org": true, ".io": true, ".net": true, ".dev": true, ".in": true, ".edu": true, ".gov": true, ".test": true, ".local": true}
@@ -752,14 +752,22 @@ func auditCommandReference(ctx context.Context, source, field, command, sourceRo
 			execIdx := workflowExecutableIndex(fields)
 			if execIdx >= 0 && execIdx < len(fields) && fields[execIdx] == "cd" {
 				nextDir, nextKnown := applyShellCD(currentDir, dirKnown, fields[execIdx+1:])
-				if item.sep == "||" {
+				if hasPendingCD {
+					if !pendingCDKnown || !nextKnown || nextDir != pendingCDDir {
+						pendingCDKnown = false
+					}
+					if item.sep != "||" {
+						currentDir = pendingCDDir
+						dirKnown = pendingCDKnown
+						hasPendingCD = false
+					}
+				} else if item.sep == "||" {
 					pendingCDDir = nextDir
 					pendingCDKnown = nextKnown
 					hasPendingCD = true
 				} else {
 					currentDir = nextDir
 					dirKnown = nextKnown
-					hasPendingCD = false
 				}
 				continue
 			}
@@ -868,14 +876,22 @@ func auditWorkflowPromptCommands(ctx context.Context, prompt, sourceRoot string,
 				execIdx := workflowExecutableIndex(fields)
 				if execIdx >= 0 && execIdx < len(fields) && fields[execIdx] == "cd" {
 					nextDir, nextKnown := applyShellCD(currentDir, dirKnown, fields[execIdx+1:])
-					if item.sep == "||" {
+					if hasPendingCD {
+						if !pendingCDKnown || !nextKnown || nextDir != pendingCDDir {
+							pendingCDKnown = false
+						}
+						if item.sep != "||" {
+							currentDir = pendingCDDir
+							dirKnown = pendingCDKnown
+							hasPendingCD = false
+						}
+					} else if item.sep == "||" {
 						pendingCDDir = nextDir
 						pendingCDKnown = nextKnown
 						hasPendingCD = true
 					} else {
 						currentDir = nextDir
 						dirKnown = nextKnown
-						hasPendingCD = false
 					}
 					continue
 				}

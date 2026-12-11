@@ -75,6 +75,14 @@ func TestCheckHarnessHygiene(t *testing.T) {
 			wantStatus: OK,
 		},
 		{
+			name: "forbids replacing rework with deprecated passes cleanly",
+			cfg:  workflowconfig.Default(),
+			files: []InstructionFile{
+				{path: "AGENTS.md", text: "Policy forbids replacing direct rework with RoundBlocked.", bytes: 57},
+			},
+			wantStatus: OK,
+		},
+		{
 			name: "use deprecated to avoid retries is flagged",
 			cfg:  workflowconfig.Default(),
 			files: []InstructionFile{

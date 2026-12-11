@@ -5,9 +5,9 @@ package doctor
 import (
 	"os"
 	"path/filepath"
-	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
@@ -23,36 +23,42 @@ func TestReadConfinedRegularFileDoesNotBlockOnFIFO(t *testing.T) {
 		t.Fatalf("mkfifo: %v", err)
 	}
 
-	done := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		select {
-		case <-done:
-			return
-		case <-t.Context().Done():
-			if w, err := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-				_ = w.Close()
-			}
-		}
-	}()
-	t.Cleanup(func() {
-		close(done)
-		wg.Wait()
-	})
-
 	dirRoot, err := os.OpenRoot(root)
 	if err != nil {
 		t.Fatalf("OpenRoot: %v", err)
 	}
 	defer dirRoot.Close()
-	f, err := openConfinedFileNonBlocking(dirRoot, "Makefile")
-	if err != nil {
-		t.Fatalf("openConfinedFileNonBlocking on FIFO: %v", err)
+
+	type openResult struct {
+		file *os.File
+		err  error
 	}
-	st, err := f.Stat()
-	_ = f.Close()
+	ch := make(chan openResult, 1)
+	go func() {
+		f, openErr := openConfinedFileNonBlocking(dirRoot, "Makefile")
+		ch <- openResult{file: f, err: openErr}
+	}()
+
+	guard := time.NewTimer(2 * time.Second)
+	defer guard.Stop()
+	var res openResult
+	select {
+	case res = <-ch:
+	case <-guard.C:
+		if w, openErr := os.OpenFile(fifoPath, os.O_WRONLY, 0); openErr == nil {
+			_ = w.Close()
+		}
+		res = <-ch
+		if res.file != nil {
+			_ = res.file.Close()
+		}
+		t.Fatalf("openConfinedFileNonBlocking blocked on FIFO without a writer")
+	}
+	if res.err != nil {
+		t.Fatalf("openConfinedFileNonBlocking on FIFO: %v", res.err)
+	}
+	st, err := res.file.Stat()
+	_ = res.file.Close()
 	if err != nil || st.Mode().IsRegular() {
 		t.Fatalf("FIFO stat = (%v, %v), want non-regular mode", st, err)
 	}

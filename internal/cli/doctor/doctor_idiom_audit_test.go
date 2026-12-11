@@ -237,12 +237,13 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			wantSubstrings: []string{"absent.mk"},
 		},
 		{
-			name: "cd does not leak across pipeline, pipe-comment-newline, or or-else while cd || exit 1 applies after semicolon",
+			name: "cd does not leak across pipeline, pipe-comment-newline, or or-else while cd || exit 1 applies and cd || cd fallback is ambiguous",
 			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
 				writeRepoFile(t, root, "Makefile", "root-verify:\n\t@true\n")
 				writeRepoFile(t, root, "sub/Makefile", "sub-verify:\n\t@true\n")
-				wf.Config.Gate.Run = "cd sub | # comment\nmake root-verify && cd missing || make root-verify && cd sub || exit 1; make sub-verify"
-				wf.Prompt = "Run `cd sub | make root-verify`, `cd missing || make root-verify`, and `cd sub || exit 1; make sub-verify`."
+				writeRepoFile(t, root, "fallback/Makefile", "other:\n\t@true\n")
+				wf.Config.Gate.Run = "cd sub | # comment\nmake root-verify && cd missing || make root-verify && cd sub || exit 1; make sub-verify && cd .. && cd sub || cd fallback; make sub-verify"
+				wf.Prompt = "Run `cd sub | make root-verify`, `cd missing || make root-verify`, `cd sub || exit 1; make sub-verify`, and `cd sub || cd fallback; make sub-verify`."
 			},
 			wantStatus: OK,
 		},
@@ -351,6 +352,13 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			name: "do not replace rework with deprecated is not flagged in instructions",
 			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
 				*files = []InstructionFile{{path: filepath.Join(root, "AGENTS.md"), text: "Do not replace direct rework with RoundBlocked."}}
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "forbids replacing rework with deprecated is not flagged in instructions",
+			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
+				*files = []InstructionFile{{path: filepath.Join(root, "AGENTS.md"), text: "Policy forbids replacing direct rework with RoundBlocked."}}
 			},
 			wantStatus: OK,
 		},
