@@ -681,7 +681,8 @@ func (s *Service) checkRunnerWaitForChanges(
 				if d.OccupiedSlots != nil {
 					nextObs.OccupiedSlots = *d.OccupiedSlots
 				} else if isOccupiedDelta {
-					if futureOccupiedChanges[d.RunnerID] > 0 || len(deltas) == limit {
+					if futureOccupiedChanges[d.RunnerID] > 0 || len(deltas) == limit ||
+						(hasRec && !rec.LatestExpiredLeaseAt.IsZero() && rec.LatestExpiredLeaseAt.After(d.OccurredAt)) {
 						resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
 						changes = []operatortool.RunnerChange{}
 						break

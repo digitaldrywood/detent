@@ -1697,6 +1697,48 @@ func TestWaitForRunnerChangesExpiredLandingLeaseRenewal(t *testing.T) {
 	if afterTwoResync.ResyncRequired || len(afterTwoResync.Changes) != 0 {
 		t.Fatalf("after two-slot expiry resync = %+v, want idle with no changes or resync", afterTwoResync)
 	}
+
+	r3 := seedWaitRunner(t, h, "expired_zero_claim", 2, "0.210.0")
+	zeroSlotBootstrapReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r3.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cZero := decodeRunnerWaitMCPResult(t, zeroSlotBootstrapReply)
+	if cZero.Cursor == "" || len(cZero.Changes) != 0 || cZero.ResyncRequired {
+		t.Fatalf("zero-slot bootstrap = %+v, want cursor and no changes", cZero)
+	}
+
+	_ = seedRunnerActiveLease(t, h, r3, 305, "lease_expired_zero_claim_1")
+	advanceRunnerOnline(r3.runnerID, 12*time.Minute)
+
+	zeroClaimExpiryReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r3.runnerID},
+		Cursor:         cZero.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeroClaimExpiry := decodeRunnerWaitMCPResult(t, zeroClaimExpiryReply)
+	if !zeroClaimExpiry.ResyncRequired || zeroClaimExpiry.ResyncReason != "history_gap" || zeroClaimExpiry.Cursor == "" || len(zeroClaimExpiry.Changes) != 0 {
+		t.Fatalf("zero-slot claim+expiry replay = %+v, want resync_required=true reason=history_gap", zeroClaimExpiry)
+	}
+
+	afterZeroClaimResyncReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r3.runnerID},
+		Cursor:         zeroClaimExpiry.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterZeroClaimResync := decodeRunnerWaitMCPResult(t, afterZeroClaimResyncReply)
+	if afterZeroClaimResync.ResyncRequired || len(afterZeroClaimResync.Changes) != 0 {
+		t.Fatalf("after zero-slot claim+expiry resync = %+v, want idle with no changes or resync", afterZeroClaimResync)
+	}
 }
 
 func TestWaitForRunnerChangesZeroCapacityLandingBatchGrouping(t *testing.T) {

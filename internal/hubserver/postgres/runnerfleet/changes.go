@@ -789,6 +789,7 @@ func RunnerWaitRecords(ctx context.Context, tx pgcore.Transaction, runnerIDs []s
 		        r.last_heartbeat_at,r.expires_at,r.removed_at,
 		        coalesce(c.revoked_at IS NOT NULL,true),coalesce(c.created_at,r.created_at),c.expires_at,
 		        coalesce(u.running_version,''),coalesce(u.running_verified_release,false),
+		        (SELECT max(l.expires_at) FROM runner_lease_assignments a JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id WHERE a.organization_id=r.organization_id AND a.runner_id=r.runner_id AND l.released_at IS NULL AND l.expires_at<=$3),
 		        ARRAY(SELECT window_spec FROM runner_availability_windows w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY position),
 		        ARRAY(SELECT slot_key FROM runner_availability_window_slots w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY slot_key),
 		        ARRAY(SELECT capacity FROM runner_availability_window_slots w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY slot_key)
@@ -797,7 +798,7 @@ func RunnerWaitRecords(ctx context.Context, tx pgcore.Transaction, runnerIDs []s
 		 LEFT JOIN runner_update_observations u ON u.organization_id=r.organization_id AND u.runner_id=r.runner_id
 		 WHERE r.organization_id=$1 AND r.runner_id=ANY($2::text[])
 		 ORDER BY r.runner_id`,
-		tx.Organization, runnerIDs,
+		tx.Organization, runnerIDs, now,
 	)
 	if err != nil {
 		return nil, pgcore.MapError(ctx, err)
@@ -807,7 +808,7 @@ func RunnerWaitRecords(ctx context.Context, tx pgcore.Transaction, runnerIDs []s
 	index := make(map[string]int, len(runnerIDs))
 	for rows.Next() {
 		var rec runnerstore.WaitRunnerRecord
-		var removedAt, credExpires pgtype.Timestamptz
+		var removedAt, credExpires, latestExpiredLease pgtype.Timestamptz
 		var windows, slotKeys []string
 		var slotValues []int64
 		if err := rows.Scan(
@@ -816,6 +817,7 @@ func RunnerWaitRecords(ctx context.Context, tx pgcore.Transaction, runnerIDs []s
 			&rec.LastHeartbeatAt, &rec.ExpiresAt, &removedAt,
 			&rec.CredentialRevoked, &rec.CredentialCreatedAt, &credExpires,
 			&rec.RunningVersion, &rec.VerifiedRelease,
+			&latestExpiredLease,
 			&windows, &slotKeys, &slotValues,
 		); err != nil {
 			return nil, pgcore.MapError(ctx, err)
@@ -827,6 +829,9 @@ func RunnerWaitRecords(ctx context.Context, tx pgcore.Transaction, runnerIDs []s
 		if credExpires.Valid {
 			t := credExpires.Time
 			rec.CredentialExpiresAt = &t
+		}
+		if latestExpiredLease.Valid {
+			rec.LatestExpiredLeaseAt = latestExpiredLease.Time
 		}
 		rec.Availability.Windows = windows
 		if len(slotKeys) > 0 {

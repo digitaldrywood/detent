@@ -109,20 +109,21 @@ type WaitRunnerLease struct {
 }
 
 type WaitRunnerRecord struct {
-	RunnerID            string
-	MachineID           string
-	State               string
-	CapacityLimit       int64
-	Availability        Availability
-	LastHeartbeatAt     time.Time
-	ExpiresAt           time.Time
-	RemovedAt           *time.Time
-	CredentialRevoked   bool
-	CredentialCreatedAt time.Time
-	CredentialExpiresAt *time.Time
-	RunningVersion      string
-	VerifiedRelease     bool
-	Leases              []WaitRunnerLease
+	RunnerID             string
+	MachineID            string
+	State                string
+	CapacityLimit        int64
+	Availability         Availability
+	LastHeartbeatAt      time.Time
+	ExpiresAt            time.Time
+	RemovedAt            *time.Time
+	CredentialRevoked    bool
+	CredentialCreatedAt  time.Time
+	CredentialExpiresAt  *time.Time
+	RunningVersion       string
+	VerifiedRelease      bool
+	LatestExpiredLeaseAt time.Time
+	Leases               []WaitRunnerLease
 }
 
 func (r WaitRunnerRecord) Observe(now time.Time) (ObservedState, time.Time) {
