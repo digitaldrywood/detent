@@ -1,7 +1,6 @@
 package hubscope
 
 import (
-	"context"
 	"errors"
 	"net/http"
 
@@ -12,7 +11,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubauth"
 	"github.com/digitaldrywood/detent/internal/hubserver/operatorchat"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerenroll"
-	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tenantauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -67,17 +65,12 @@ type NativeScope struct {
 	ActionComment         string                 `json:"-"`
 	ScheduledRepair       *NativeScheduledRepair `json:"-"`
 	SourceActor           *tracker.Actor         `json:"-"`
-	ProgressOrigin        ProgressDefectOrigin   `json:"-"`
 	Organization          tracker.OrganizationID `json:"-"`
 	Project               tracker.ProjectID      `json:"-"`
 	Credential            hubapi.APICredential   `json:"-"`
 	RequireHostedAdmin    bool                   `json:"-"`
 	ImportedContent       bool                   `json:"-"`
 	ManagedRunner         string                 `json:"-"`
-}
-
-type ProgressDefectOrigin interface {
-	AuthorizeProgressDefect(ctx context.Context, w tenantstore.Writer, owner any, scope NativeScope, leaseID tracker.LeaseID, fencingToken tracker.FencingToken) error
 }
 
 func NativeRequestScope(c echo.Context) NativeScope {

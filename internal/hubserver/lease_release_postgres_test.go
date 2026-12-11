@@ -8,82 +8,13 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
-	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
-	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
-
-func TestPostgresLeaseReleaseOrdersLocksWithProgress(t *testing.T) {
-	t.Parallel()
-	f := newRunnerPGFixture(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	credential, status, err := f.service.authenticateAccessHash(ctx, apikey.HashToken(f.tokens[0]), "", "")
-	if err != nil || status != http.StatusOK {
-		t.Fatalf("authenticate: status=%d err=%v", status, err)
-	}
-	owner := nativeProgressOwner{service: f.service, scope: hubscope.NativeScope{Organization: "org_startup", Project: "prj_runner", Credential: credential}, request: progresscheck.Request{IssueID: string(f.leases[0].WorkItemID), PolicyID: f.policy.PolicyID, Instance: string(f.bindings[0].MachineID)}, leaseID: f.leases[0].ID, fencingToken: f.leases[0].FencingToken}
-	locked, resume := make(chan struct{}), make(chan struct{})
-	progress := make(chan error, 1)
-	progressDone := make(chan struct{})
-	t.Cleanup(func() { cancel(); close(resume); <-progressDone })
-	go func() {
-		defer close(progressDone)
-		progress <- f.service.config.TenantRepository.WriteTenant(ctx, "org_startup", corestore.Background, func(w tenantstore.Writer) error {
-			if _, err := w.RunnerIdentityByCredential(ctx, credential.ID); err != nil {
-				return err
-			}
-			close(locked)
-			select {
-			case <-resume:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-			return owner.validateProgressLeaseWriter(ctx, w)
-		})
-	}()
-	select {
-	case <-locked:
-	case err := <-progress:
-		t.Fatalf("progress lock: %v", err)
-	}
-	result := make(chan *httptest.ResponseRecorder, 1)
-	done := make(chan struct{})
-	t.Cleanup(func() { cancel(); <-done })
-	go func() {
-		defer close(done)
-		request := newHubAPIRequest(t, http.MethodPost, "/api/v2/organizations/org_startup/projects/prj_runner/leases/"+string(f.leases[0].ID)+"/release", f.tokens[0], tracker.NativeLeaseMutation{FencingToken: f.leases[0].FencingToken, Reason: "released"}).WithContext(ctx)
-		response := httptest.NewRecorder()
-		f.service.Handler().ServeHTTP(response, request)
-		result <- response
-	}()
-	testenv.WaitUntil(t, ctx, func() error {
-		select {
-		case response := <-result:
-			t.Fatalf("release finished before lock wait: status=%d body=%s", response.Code, response.Body.String())
-		default:
-		}
-		var waiting bool
-		if err := f.admin.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%runner_identities%')`).Scan(&waiting); err != nil {
-			return err
-		}
-		if !waiting {
-			return errors.New("release has not reached runner identity lock")
-		}
-		return nil
-	})
-	resume <- struct{}{}
-	if err := <-progress; err != nil {
-		t.Errorf("progress deadlocked with release: %v", err)
-	}
-	requireNativeStatus(t, <-result, http.StatusNoContent)
-}
 
 type leaseReleaseErrorRepository struct {
 	*postgres.Repository

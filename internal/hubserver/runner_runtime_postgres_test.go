@@ -27,7 +27,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/policy"
-	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/runnersession"
 	"github.com/digitaldrywood/detent/internal/store"
@@ -187,84 +186,59 @@ func (f runnerPGFixture) client(t *testing.T, index int) (*api.NativeClient, con
 
 func TestPostgresRunnerSessionMutationOrdersLocksWithLeaseRenewal(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"session", "progress", "progress with another runner"} {
-		t.Run(name, func(t *testing.T) {
-			f := newRunnerPGFixture(t)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			var mutate func() error
-			if name == "session" {
-				native, sessionContext := f.client(t, 0)
-				sessions := api.NewRunnerSessions(native)
-				id, err := sessions.StartSession(sessionContext, store.SessionStart{IssueID: string(f.leases[0].WorkItemID), StartedAt: time.Now().UTC(), Model: "example-model"})
-				if err != nil {
-					t.Fatal(err)
-				}
-				mutate = func() error {
-					return sessions.UpdateSessionWorkerProcess(sessionContext, id, store.WorkerProcessRegistration{CleanupRoot: "/example/workspace", CleanupPath: "/example/workspace/scratch"})
-				}
-			} else {
-				index := 0
-				if name == "progress with another runner" {
-					index = 1
-				}
-				credential, status, err := f.service.authenticateAccessHash(ctx, apikey.HashToken(f.tokens[index]), "", "")
-				if err != nil || status != http.StatusOK {
-					t.Fatalf("authenticate: status=%d err=%v", status, err)
-				}
-				owner := nativeProgressOwner{service: f.service, scope: hubscope.NativeScope{Organization: "org_startup", Project: "prj_runner", Credential: credential}, request: progresscheck.Request{IssueID: string(f.leases[0].WorkItemID), PolicyID: f.policy.PolicyID, Instance: string(f.bindings[0].MachineID)}, leaseID: f.leases[0].ID, fencingToken: f.leases[0].FencingToken}
-				mutate = func() error {
-					return f.service.config.TenantRepository.WriteTenant(ctx, "org_startup", corestore.Serving, func(w tenantstore.Writer) error { return owner.validateProgressLeaseWriter(ctx, w) })
-				}
-			}
-			check := func(err error) {
-				t.Helper()
-				if name == "progress with another runner" {
-					var refusal *hubapi.NativeError
-					if !errors.As(err, &refusal) || refusal.Code != "unauthorized" {
-						t.Fatalf("mismatched runner error=%v", err)
-					}
-				} else if err != nil {
-					t.Fatalf("mutation refused after renewal: %v", err)
-				}
-			}
-			renewal, err := f.admin.BeginTx(ctx, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = renewal.Rollback() })
-			var runnerID string
-			if err := renewal.QueryRowContext(ctx, `SELECT runner_id FROM runner_identities WHERE organization_id='org_startup' AND runner_id=$1 FOR UPDATE`, f.bindings[0].RunnerID).Scan(&runnerID); err != nil {
-				t.Fatal(err)
-			}
-			result := make(chan error, 1)
-			done := make(chan struct{})
-			go func() { defer close(done); result <- mutate() }()
-			t.Cleanup(func() { cancel(); _ = renewal.Rollback(); <-done })
-			for {
-				var waiting bool
-				if err := f.admin.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%runner_identities%')`).Scan(&waiting); err != nil {
-					t.Fatal(err)
-				}
-				if waiting {
-					break
-				}
-				select {
-				case err := <-result:
-					t.Fatalf("mutation finished while runner identity locked: %v", err)
-				default:
-				}
-			}
-			if _, err := renewal.ExecContext(ctx, `SELECT lease_id FROM leases WHERE organization_id='org_startup' AND lease_id=$1 FOR UPDATE`, string(f.leases[0].ID)); err != nil {
-				t.Fatalf("renewal lock order deadlocked with mutation: %v", err)
-			}
-			if err := renewal.Commit(); err != nil {
-				t.Fatal(err)
-			}
-			check(<-result)
-			check(mutate())
-		})
+	f := newRunnerPGFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	native, sessionContext := f.client(t, 0)
+	sessions := api.NewRunnerSessions(native)
+	id, err := sessions.StartSession(sessionContext, store.SessionStart{IssueID: string(f.leases[0].WorkItemID), StartedAt: time.Now().UTC(), Model: "example-model"})
+	if err != nil {
+		t.Fatal(err)
 	}
+	mutate := func() error {
+		return sessions.UpdateSessionWorkerProcess(sessionContext, id, store.WorkerProcessRegistration{CleanupRoot: "/example/workspace", CleanupPath: "/example/workspace/scratch"})
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("mutation refused after renewal: %v", err)
+		}
+	}
+	renewal, err := f.admin.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = renewal.Rollback() })
+	var runnerID string
+	if err := renewal.QueryRowContext(ctx, `SELECT runner_id FROM runner_identities WHERE organization_id='org_startup' AND runner_id=$1 FOR UPDATE`, f.bindings[0].RunnerID).Scan(&runnerID); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	done := make(chan struct{})
+	go func() { defer close(done); result <- mutate() }()
+	t.Cleanup(func() { cancel(); _ = renewal.Rollback(); <-done })
+	for {
+		var waiting bool
+		if err := f.admin.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%runner_identities%')`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case err := <-result:
+			t.Fatalf("mutation finished while runner identity locked: %v", err)
+		default:
+		}
+	}
+	if _, err := renewal.ExecContext(ctx, `SELECT lease_id FROM leases WHERE organization_id='org_startup' AND lease_id=$1 FOR UPDATE`, string(f.leases[0].ID)); err != nil {
+		t.Fatalf("renewal lock order deadlocked with mutation: %v", err)
+	}
+	if err := renewal.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	check(<-result)
+	check(mutate())
 }
 
 type runnerSessionClockReader interface{ runnersession.Reader }

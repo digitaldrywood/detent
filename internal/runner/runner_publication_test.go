@@ -156,8 +156,6 @@ func TestRunAgentTurnFailsForUnrecoveredDeliverableCommandError(t *testing.T) {
 				workspace.Info{},
 				workspace.Issue{},
 				config.Agent{},
-				"",
-				nil,
 				time.Now(),
 				0,
 				agentidentity.Identity{},
@@ -213,7 +211,7 @@ func TestAgentRunProgressUsesStreamedCommandErrorInsteadOfCommandPayload(t *test
 		Delta:  command,
 	}, time.Now())
 
-	err := progress.deliverableError()
+	err := progress.DeliverableError()
 	if err == nil || !strings.Contains(err.Error(), "gh auth login") || !strings.Contains(err.Error(), "GH_TOKEN") {
 		t.Fatalf("deliverable error = %v, want streamed GitHub authentication stderr", err)
 	}
@@ -260,7 +258,7 @@ func TestAgentRunProgressClassifiesPullRequestApprovalDecline(t *testing.T) {
 				BackendErrorMessage: "tool call denied",
 			}, eventAt.Add(2*time.Second))
 
-			err := progress.deliverableError()
+			err := progress.DeliverableError()
 			if got := IsDeliverableConfigurationError(err); got != tt.wantInfrastructure {
 				t.Fatalf("IsDeliverableConfigurationError(%v) = %v, want %v", err, got, tt.wantInfrastructure)
 			}
@@ -298,8 +296,8 @@ func TestAgentRunProgressExcludesAuxiliaryTurnsFromRootAccounting(t *testing.T) 
 		Status:        "completed",
 	}, eventAt.Add(time.Second))
 
-	if progress.turnCount() != 1 {
-		t.Fatalf("turnCount() = %d, want 1", progress.turnCount())
+	if progress.TurnCount() != 1 {
+		t.Fatalf("turnCount() = %d, want 1", progress.TurnCount())
 	}
 	if progress.SessionID != "thread-root-turn-root" {
 		t.Fatalf("sessionID = %q, want root provider session", progress.SessionID)
@@ -368,24 +366,25 @@ func TestRunAgentTurnCapturesTargetRefAtFailedCommandCompletion(t *testing.T) {
 			{Type: AgentUpdateTurnCompleted, Status: "completed"},
 		}},
 		AgentTurnRequest{},
-		RunRequest{Issue: connector.Issue{ID: "issue-2029", Identifier: "digitaldrywood/detent#2029"}},
+		RunRequest{
+			Issue: connector.Issue{ID: "issue-2029", Identifier: "digitaldrywood/detent#2029"},
+			targetRefObserver: func(context.Context) *DeliverableTargetRefEvidence {
+				observerCalls++
+				return &DeliverableTargetRefEvidence{
+					Remote:                     "origin",
+					Ref:                        "refs/heads/detent/published",
+					PostCommandLocalHeadSHA:    "new-head",
+					PostCommandRemoteHeadSHA:   "new-head",
+					PostCommandRemoteRefExists: true,
+					InitialObserved:            true,
+					PostCommandObserved:        true,
+					AdvancedToLocalHead:        true,
+				}
+			},
+		},
 		workspace.Info{},
 		workspace.Issue{},
 		config.Agent{},
-		"",
-		func(context.Context) *DeliverableTargetRefEvidence {
-			observerCalls++
-			return &DeliverableTargetRefEvidence{
-				Remote:                     "origin",
-				Ref:                        "refs/heads/detent/published",
-				PostCommandLocalHeadSHA:    "new-head",
-				PostCommandRemoteHeadSHA:   "new-head",
-				PostCommandRemoteRefExists: true,
-				InitialObserved:            true,
-				PostCommandObserved:        true,
-				AdvancedToLocalHead:        true,
-			}
-		},
 		time.Now(),
 		0,
 		agentidentity.Identity{},
@@ -787,6 +786,87 @@ func TestAgentRunProgressRetainsLastCommand(t *testing.T) {
 			}
 			if usage.LastCommand != tt.want {
 				t.Fatalf("last command = %q, want %q", usage.LastCommand, tt.want)
+			}
+		})
+	}
+}
+
+type fakeDeliverableWorkspaceBackend struct {
+	*fakeWorkspaceBackend
+	deliverableState workspace.DeliverableState
+}
+
+func (w *fakeDeliverableWorkspaceBackend) DeliverableState(context.Context, workspace.Info, workspace.Issue) (workspace.DeliverableState, error) {
+	return w.deliverableState, nil
+}
+
+func TestRunnerRunEmitsDeliverableRecoveryAfterPushAndPRCreateFailure(t *testing.T) {
+	t.Parallel()
+
+	const branch = "detent/acme_widgets_18"
+	const arguments = `{"head":"detent/acme_widgets_18","repository_full_name":"acme/widgets"}`
+	tests := []struct {
+		name         string
+		pushed       bool
+		wantRecovery bool
+	}{
+		{name: "pushed branch emits recovery error with workspace evidence", pushed: true, wantRecovery: true},
+		{name: "unpushed branch returns plain deliverable error", pushed: false, wantRecovery: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			updates := make([]AgentUpdate, 0, 5)
+			if tt.pushed {
+				updates = append(updates,
+					AgentUpdate{Type: AgentUpdateToolStarted, ItemID: "push", Tool: "commandExecution", Delta: "git push -u origin HEAD"},
+					AgentUpdate{Type: AgentUpdateToolCompleted, ItemID: "push", Tool: "commandExecution", Status: "completed", Delta: "branch pushed"},
+				)
+			}
+			updates = append(updates,
+				AgentUpdate{Type: AgentUpdateToolStarted, ItemID: "create", Tool: "codex_apps/github.create_pull_request", Delta: arguments},
+				AgentUpdate{Type: AgentUpdateToolCompleted, ItemID: "create", Tool: "codex_apps/github.create_pull_request", Status: "failed", BackendErrorMessage: "a pull request for branch \"detent/acme_widgets_18\" already exists"},
+				AgentUpdate{Type: AgentUpdateTurnCompleted, TurnID: "turn-1", Status: "completed"},
+			)
+
+			workspaceBackend := &fakeDeliverableWorkspaceBackend{
+				fakeWorkspaceBackend: &fakeWorkspaceBackend{
+					info: workspace.Info{Path: t.TempDir(), Branch: branch},
+					recoveryStates: []workspace.RecoveryState{
+						{HeadSHA: "dispatch-head"},
+						{HeadSHA: "current-head"},
+					},
+				},
+				deliverableState: workspace.DeliverableState{CommitsAhead: 1, RemoteBranchExists: true},
+			}
+			runner, err := NewRunner(Dependencies{
+				ProcessSource: emptyProcessSource,
+				Workflow:      config.Workflow{Config: config.Config{}, Prompt: "Work on {{ issue.identifier }}"},
+				Workspace:     workspaceBackend,
+				AgentBackend:  &toolUpdateAgentBackend{updates: updates},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner() error = %v", err)
+			}
+
+			result, runErr := runner.Run(t.Context(), RunRequest{Issue: connector.Issue{
+				ID: "issue-18", Identifier: "acme/widgets#18", Title: "Recover delivery", State: "In Progress",
+				BranchName: branch, PRRepository: "acme/widgets",
+			}})
+			var recoveryErr *DeliverableRecoveryError
+			if got := errors.As(runErr, &recoveryErr); got != tt.wantRecovery {
+				t.Fatalf("errors.As(DeliverableRecoveryError) = %v, want %v (err=%v)", got, tt.wantRecovery, runErr)
+			}
+			if !tt.wantRecovery {
+				return
+			}
+			if recoveryErr.Branch != branch || result.FinalState != FinalStateNeedsHumanAttention || !result.PullRequestHeadPushed {
+				t.Fatalf("recovery result = %#v / %#v, want branch %q, needs-human, pushed", recoveryErr, result, branch)
+			}
+			if result.DiffStats.HeadSHA != "current-head" || !result.DiffStats.DeliveryStateChecked || result.DiffStats.CommitsAhead != 1 || !result.DiffStats.RemoteBranchExists {
+				t.Fatalf("DiffStats = %#v, want current-head and checked pushed delivery state", result.DiffStats)
 			}
 		})
 	}

@@ -1895,25 +1895,53 @@ func TestRunnerValidateUsesValidatorRouteModelOverrideAndParsesJSON(t *testing.T
 
 func TestRunnerValidateRejectsReviewWorkspaceMutation(t *testing.T) {
 	for _, tt := range []struct {
-		name        string
-		heads       []string
-		verifyErrAt int
-		turnErr     error
-		reapFailure bool
-		output      string
+		name              string
+		heads             []string
+		verifyErrAt       int
+		mutateHead        string
+		mutateDirty       bool
+		restoreOnAfterRun bool
+		turnErr           error
+		reapFailure       bool
+		output            string
 	}{
 		{name: "successful review with survivors", heads: []string{"head", "head", "head"}, reapFailure: true},
 		{name: "failed review with survivors", heads: []string{"head", "head", "head"}, reapFailure: true, turnErr: errors.New("review turn failed")},
 		{name: "changed head before cleanup", heads: []string{"head", "other", "head"}},
+		{name: "hook restores mutated head after review", mutateHead: "other", restoreOnAfterRun: true},
+		{name: "hook restores dirty tree after review", mutateDirty: true, restoreOnAfterRun: true},
 		{name: "dirty tree after successful review", heads: []string{"head", "head", "head"}, verifyErrAt: 2},
 		{name: "dirty tree with turn error", heads: []string{"head", "head", "head"}, verifyErrAt: 2, turnErr: errors.New("turn failed")},
-		{name: "changed head after cleanup with turn error", heads: []string{"head", "head", "other"}, turnErr: errors.New("turn failed")},
+		{name: "changed head after cleanup with turn error", heads: []string{"head", "other"}, turnErr: errors.New("turn failed")},
 		{name: "garbage output", heads: []string{"head", "head", "head"}, output: "not a verdict"},
 		{name: "malformed output", heads: []string{"head", "head", "head"}, output: `{broken} {"verdict":"pass","score":1}`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ws := &reviewMutationWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}}, heads: tt.heads, verifyErrAt: tt.verifyErrAt}
-			backend := &fakeCodexClient{updates: []AgentUpdate{{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 1234}}, {Type: AgentUpdateMessageDelta, Delta: `{"verdict":"pass","score":1,"summary":"pass"}`}}, result: AgentTurnResult{ThreadID: "thread", TurnID: "turn"}, err: tt.turnErr}
+			ws := &reviewMutationWorkspace{
+				fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}},
+				heads:                tt.heads,
+				verifyErrAt:          tt.verifyErrAt,
+				restoreOnAfterRun:    tt.restoreOnAfterRun,
+			}
+			if tt.mutateHead != "" || tt.mutateDirty {
+				ws.currentHead = "head"
+			}
+			backend := &fakeCodexClient{
+				updates: []AgentUpdate{
+					{Type: AgentUpdateProcessStarted, WorkerProcess: procgroup.Identity{PID: 1234}},
+					{Type: AgentUpdateMessageDelta, Delta: `{"verdict":"pass","score":1,"summary":"pass"}`},
+				},
+				result: AgentTurnResult{ThreadID: "thread", TurnID: "turn"},
+				err:    tt.turnErr,
+				onRunTurn: func() {
+					if tt.mutateHead != "" {
+						ws.currentHead = tt.mutateHead
+					}
+					if tt.mutateDirty {
+						ws.dirty = true
+					}
+				},
+			}
 			if tt.output != "" {
 				backend.updates[1].Delta = tt.output
 			}
@@ -1938,14 +1966,17 @@ func TestRunnerValidateRejectsReviewWorkspaceMutation(t *testing.T) {
 			} else if !errors.Is(err, ErrValidatorInfrastructure) {
 				t.Fatalf("Validate() error = %v, want infrastructure failure", err)
 			}
-			if tt.verifyErrAt != 0 && (err == nil || !strings.Contains(err.Error(), `review workspace has local changes: ["changed.txt"]`)) {
+			if (tt.verifyErrAt != 0 || tt.mutateDirty) && (err == nil || !strings.Contains(err.Error(), `review workspace has local changes: ["changed.txt"]`)) {
 				t.Fatalf("mutation diagnostics lost changed paths: %v", err)
 			}
-			if tt.output != "" && (result.Submitted || result.Verdict != "") {
-				t.Fatalf("invalid output produced a verdict: %+v", result)
+			if (tt.output != "" || tt.restoreOnAfterRun) && (result.Submitted || result.Verdict != "") {
+				t.Fatalf("rejected review produced a verdict: %+v", result)
 			}
 			if ws.afterRun == tt.reapFailure {
 				t.Fatalf("after_run=%t, reap failure=%t", ws.afterRun, tt.reapFailure)
+			}
+			if tt.restoreOnAfterRun && (ws.currentHead != "head" || ws.dirty) {
+				t.Fatalf("after_run hook did not restore checkout: head=%q dirty=%t", ws.currentHead, ws.dirty)
 			}
 		})
 	}
@@ -2735,15 +2766,21 @@ type fakeWorkspaceBackend struct {
 
 type reviewMutationWorkspace struct {
 	*fakeWorkspaceBackend
-	heads       []string
-	headCalls   int
-	verifyCalls int
-	verifyErrAt int
+	heads             []string
+	headCalls         int
+	verifyCalls       int
+	verifyErrAt       int
+	currentHead       string
+	dirty             bool
+	restoreOnAfterRun bool
 }
 
 func (w *reviewMutationWorkspace) Head(context.Context, workspace.Info, workspace.Issue) (string, error) {
-	index := w.headCalls
 	w.headCalls++
+	if w.currentHead != "" {
+		return w.currentHead, nil
+	}
+	index := w.headCalls - 1
 	if index >= len(w.heads) {
 		index = len(w.heads) - 1
 	}
@@ -2752,10 +2789,18 @@ func (w *reviewMutationWorkspace) Head(context.Context, workspace.Info, workspac
 
 func (w *reviewMutationWorkspace) VerifyReviewTree(context.Context, workspace.Info, workspace.Issue) error {
 	w.verifyCalls++
-	if w.verifyCalls == w.verifyErrAt {
+	if w.dirty || w.verifyCalls == w.verifyErrAt {
 		return errors.New(`review workspace has local changes: ["changed.txt"]`)
 	}
 	return nil
+}
+
+func (w *reviewMutationWorkspace) AfterRun(ctx context.Context, info workspace.Info, issue workspace.Issue) {
+	w.fakeWorkspaceBackend.AfterRun(ctx, info, issue)
+	if w.restoreOnAfterRun {
+		w.currentHead = "head"
+		w.dirty = false
+	}
 }
 
 type fakeResidualWorkspaceBackend struct {
@@ -2898,6 +2943,7 @@ type fakeCodexClient struct {
 	catalogProcess AgentProcessRequest
 	verifyErr      error
 	verifiedResume AgentResume
+	onRunTurn      func()
 }
 
 type toolUpdateAgentBackend struct {
@@ -2989,6 +3035,9 @@ func (c *fakeCodexClient) RunTurn(_ context.Context, req AgentTurnRequest, onUpd
 	}
 	c.calls++
 	c.request = req
+	if c.onRunTurn != nil {
+		c.onRunTurn()
+	}
 	for _, update := range c.updates {
 		if err := onUpdate(update); err != nil {
 			return AgentTurnResult{}, err
@@ -3322,24 +3371,4 @@ func TestReview1973BootstrapValidationOwner(t *testing.T) {
 	if _, err := validation(ctx, workspace.Info{Path: "checkout"}, workspace.Issue{}, "scratch"); !errors.Is(err, ErrExecutionAuthorityUnavailable) {
 		t.Fatalf("validation without a session owner: %v", err)
 	}
-}
-
-func emptyProcessSource(context.Context, string) ([]int, error) {
-	return nil, nil
-}
-
-func testValidatorRequest(issue connector.Issue) ValidatorRequest {
-	repo := strings.SplitN(issue.Identifier, "#", 2)[0]
-	if !strings.Contains(repo, "/") {
-		repo = "digitaldrywood/detent"
-	}
-	if issue.PullRequest == nil {
-		issue.PullRequest = &connector.PullRequest{Number: 1, BaseSHA: "base", HeadSHA: "head"}
-	}
-	issue.PRRepository = repo
-	return ValidatorRequest{Issue: issue, Diff: &connector.ValidationDiff{
-		Repository: repo, PRNumber: issue.PullRequest.Number,
-		BaseSHA: issue.PullRequest.BaseSHA, HeadSHA: issue.PullRequest.HeadSHA,
-		Files: []string{"README.md"}, Patch: "diff --git a/README.md b/README.md\n+test\n", Digest: "test-digest",
-	}}
 }

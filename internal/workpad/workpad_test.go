@@ -545,7 +545,7 @@ func TestParseStatusBlockTypedBlockers(t *testing.T) {
 			wantRecheck: "tick",
 		},
 		{
-			name:        "budget capacity",
+			name:        "legacy budget capacity recovery",
 			blocker:     "owner: orchestrator\n    predicate:\n      type: budget_capacity\n      scope: daily-budget\n      condition: exhausted",
 			wantType:    PredicateBudgetCapacity,
 			wantOwner:   BlockerOwnerOrchestrator,
@@ -553,7 +553,7 @@ func TestParseStatusBlockTypedBlockers(t *testing.T) {
 			wantRecheck: "tick",
 		},
 		{
-			name:            "config fingerprint",
+			name:            "legacy config fingerprint recovery",
 			blocker:         "owner: orchestrator\n    predicate:\n      type: config_fingerprint\n      fingerprint: config-a\n    expires_at: '2026-08-17T12:00:00Z'",
 			wantType:        PredicateConfigFingerprint,
 			wantOwner:       BlockerOwnerOrchestrator,
@@ -634,7 +634,7 @@ func TestSignalUnknownPredicateKeys(t *testing.T) {
 		{"mapping", "      checks: {CI: pending}\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			body := "```detent-status\nschema: 1\nstatus: complete\nblockers:\n  - reason: waiting for CI\n    predicate:\n      type: check_presence\n      check: CI\n      present: false\n" + tt.extra + "```"
+			body := "```detent-status\nschema: 1\nstatus: complete\nblockers:\n  - ref: '#42'\n    reason: waiting for dependency\n    predicate:\n      type: issue_state\n      states: [open]\n" + tt.extra + "```"
 			signal, ok := SignalFromComment(body, "", "digitaldrywood/detent")
 			if !ok || signal.Invalid != nil {
 				t.Fatalf("signal = %#v", signal)
@@ -652,7 +652,7 @@ func TestSignalUnknownPredicateKeys(t *testing.T) {
 				t.Fatal("clone shares unknown keys")
 			}
 			p := signal.Blockers[0].Predicate
-			if p.Type != PredicateCheckPresence || p.Check != "CI" || p.Present == nil || *p.Present {
+			if p.Type != PredicateIssueState || p.Identifier != "digitaldrywood/detent#42" {
 				t.Fatalf("predicate = %#v", p)
 			}
 		})

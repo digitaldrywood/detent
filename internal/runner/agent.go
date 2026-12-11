@@ -1085,8 +1085,6 @@ func (r *Runner) runAgentTurn(
 	info workspace.Info,
 	workspaceIssue workspace.Issue,
 	agentConfig config.Agent,
-	ciTriggerLabel string,
-	targetRefObserver func(context.Context) *DeliverableTargetRefEvidence,
 	runStartedAt time.Time,
 	detentSessionID int64,
 	initialIdentity agentidentity.Identity,
@@ -1243,9 +1241,9 @@ func (r *Runner) runAgentTurn(
 			}
 		}
 		progress.apply(update, eventAt)
-		if targetRefObserver != nil && update.Type == AgentUpdateToolCompleted && failedAgentToolStatus(update.Status) {
-			if deliverableErr := progress.deliverableFailure(update.ItemID, "push"); deliverableErr != nil {
-				deliverableErr.TargetRef = cloneDeliverableTargetRefEvidence(targetRefObserver(updateCtx))
+		if runRequest.targetRefObserver != nil && update.Type == AgentUpdateToolCompleted && failedAgentToolStatus(update.Status) {
+			if deliverableErr := progress.DeliverableFailure(update.ItemID, "push"); deliverableErr != nil {
+				deliverableErr.TargetRef = runprogress.CloneTargetRefEvidence(runRequest.targetRefObserver(updateCtx))
 			}
 		}
 		activity := providerUpdateIsActivity(update)
@@ -1298,17 +1296,14 @@ func (r *Runner) runAgentTurn(
 	if cause := context.Cause(ctx); cooperativeStopError(cause) || durationLimitError(cause) {
 		turnErr = errors.Join(firstCancellationCause(turnErr, cause, "runner.session"), turnErr, cause)
 	}
-	result.Output = progress.outputText()
-	result.FinalMessage = progress.finalMessage()
-	result.PullRequestUpdated = progress.pullRequestUpdated()
-	result.PullRequestHeadPushed = progress.pullRequestHeadPushed()
-	result.ForgeWriteCompleted = progress.forgeWriteCompleted()
+	result.Output = progress.OutputText()
+	result.FinalMessage = progress.FinalMessage()
+	result.PullRequestUpdated = progress.PullRequestUpdated()
+	result.PullRequestHeadPushed = progress.PullRequestHeadPushed()
+	result.ForgeWriteCompleted = progress.ForgeWriteCompleted()
 	if turnErr == nil {
-		if deliverableErr := progress.deliverableError(); deliverableErr != nil {
+		if deliverableErr := progress.DeliverableError(); deliverableErr != nil {
 			turnErr = deliverableErr
-			result.FinalState = FinalStateFailed
-		} else if credentialErr := workerCredentialBlockerError(progress.finalMessage()); credentialErr != nil {
-			turnErr = credentialErr
 			result.FinalState = FinalStateFailed
 		}
 	}
@@ -1338,7 +1333,7 @@ func (r *Runner) runAgentTurn(
 		err:             turnErr,
 		cleanupErr:      cleanupErr,
 		turnStarted:     turnStarted,
-		turnCount:       progress.turnCount(),
+		turnCount:       progress.TurnCount(),
 		lastThreadTotal: usage.LastThreadTotal(),
 	}
 }
@@ -3090,13 +3085,14 @@ func (s *runnerRun) runWithCheckpoint(_ context.Context, sessionCtx context.Cont
 	s.sessionUsageTurn++
 	runReq.sessionUsageTurn = s.sessionUsageTurn
 	runReq.sessionPriorTokens = s.sessionPriorTokens
+	runReq.targetRefObserver = s.targetRefObserver
 	runReq.resumedThreadBaseline = nil
 	if !agentResumeEmpty(request.Resume) {
 		if prior, ok := s.threadTokens[resumeThreadKey(request.Resume)]; ok {
 			runReq.resumedThreadBaseline = &prior
 		}
 	}
-	execution := s.r.runAgentTurn(sessionCtx, s.backend, request, runReq, s.info, s.workspaceIssue, s.workflow.Config.Agent, s.workflow.Config.Gate.CITriggerLabel, s.targetRefObserver, s.runStartedAt, s.sessionID, identity, s.budgetProjection, costOffsetUSD, s.sessionModel, s.backendConfig.Kind)
+	execution := s.r.runAgentTurn(sessionCtx, s.backend, request, runReq, s.info, s.workspaceIssue, s.workflow.Config.Agent, s.runStartedAt, s.sessionID, identity, s.budgetProjection, costOffsetUSD, s.sessionModel, s.backendConfig.Kind)
 	s.sessionPriorTokens = addAgentTokenTotals(s.sessionPriorTokens, execution.result.Tokens)
 	completedResume := AgentResume{ThreadID: execution.turnResult.ThreadID, SessionID: execution.turnResult.SessionID}
 	if !agentResumeEmpty(completedResume) {
@@ -3356,6 +3352,19 @@ func (s *runnerRun) finalizeTurnExecution(ctx context.Context, cancelSession con
 		}, result)
 		if turnErr != nil {
 			result.FinalState = finalStateForTurnError(turnErr)
+		}
+	}
+	if s.mode == RunModeImplement && result.PullRequestHeadPushed {
+		if deliverableErr, ok := PullRequestDeliverableFailure(turnErr); ok && deliverableErr != nil {
+			var existing *DeliverableRecoveryError
+			if !errors.As(turnErr, &existing) {
+				branch := strings.TrimSpace(s.info.PublishBranch())
+				if branch == "" {
+					branch = strings.TrimSpace(s.req.Issue.BranchName)
+				}
+				turnErr = &DeliverableRecoveryError{Branch: branch, Err: turnErr}
+			}
+			result.FinalState = FinalStateNeedsHumanAttention
 		}
 	}
 	turnErr = classifyForgeDeliverableError(turnErr, s.forgeHost, result.PullRequestHeadPushed)
@@ -3697,18 +3706,18 @@ func (r *Runner) reconcileFailedPushPublication(
 		return execution
 	}
 
-	targetRef := cloneDeliverableTargetRefEvidence(pushErrors[0].TargetRef)
+	targetRef := runprogress.CloneTargetRefEvidence(pushErrors[0].TargetRef)
 	if targetRef == nil {
 		targetRef = deliverableTargetRefEvidence(info.PublishBranch(), initial, workspaceDeliverableStateObservation{})
 	}
 	finalState := r.observeWorkspaceDeliverableState(backend, ctx, info, issue, "final_command_reconciliation")
-	targetRef = finalizeDeliverableTargetRefEvidence(targetRef, finalState)
+	targetRef = runprogress.FinalizeTargetRefEvidence(targetRef, targetRefObservation(finalState))
 	if len(execution.result.DeliverableCommands) == 0 {
 		execution.result.DeliverableCommands = deliverableCommandEvidenceFromError(execution.err)
 	}
 	for index := range execution.result.DeliverableCommands {
 		if execution.result.DeliverableCommands[index].OperationClass == "push" {
-			execution.result.DeliverableCommands[index].TargetRef = cloneDeliverableTargetRefEvidence(targetRef)
+			execution.result.DeliverableCommands[index].TargetRef = runprogress.CloneTargetRefEvidence(targetRef)
 		}
 	}
 	if !targetRef.AdvancedToLocalHead || !onlyDeliverableErrors {
@@ -3844,102 +3853,11 @@ func IsDeliverableConfigurationError(err error) bool {
 	return false
 }
 
-func workerCredentialBlockerError(message string) error {
-	message = strings.TrimSpace(message)
-	if message == "" {
-		return nil
-	}
-	firstLine, _, _ := strings.Cut(message, "\n")
-	firstLine = strings.TrimSpace(strings.TrimLeft(firstLine, "#>*_- "))
-	blocked := strings.HasPrefix(strings.ToLower(firstLine), "blocked") || strings.HasPrefix(strings.ToLower(firstLine), "work is blocked")
-	credentialBlocker := blocked && workerGitHubCredentialFailureDetail(message)
-	supportRequest := workerGitHubSupportRequest(message)
-	if !credentialBlocker && !supportRequest {
-		return nil
-	}
-	return &DeliverableCommandError{
-		OperationClass: "pull_request",
-		Operation:      "create_pull_request",
-		Status:         "blocked",
-		Message:        runprogress.TruncateDeliverableDetail(firstLine),
-		Body:           runprogress.TruncateDeliverableDetail(message),
-		ApprovalDenied: supportRequest,
-	}
-}
-
-// workerGitHubSupportRequest catches final messages that ask a person to repair
-// worker access or perform a GitHub write. Those are instance failures even
-// when the worker phrases them as a question instead of a blocked report.
-func workerGitHubSupportRequest(detail string) bool {
-	detail = strings.ToLower(strings.TrimSpace(detail))
-	if !strings.Contains(detail, "?") {
-		return false
-	}
-	githubScoped := false
-	for _, marker := range []string{"github", "gh cli", "gh auth", "pull request", "open the pr", "open pr"} {
-		if strings.Contains(detail, marker) {
-			githubScoped = true
-			break
-		}
-	}
-	if !githubScoped {
-		return false
-	}
+func deliverableCredentialFailureDetail(detail string) bool {
 	if githubCredentialFailureDetail(detail) {
 		return true
 	}
-	if strings.Contains(detail, "write access") {
-		for _, action := range []string{"you enable", "you grant", "you allow"} {
-			if strings.Contains(detail, action) {
-				return true
-			}
-		}
-	}
-	for _, marker := range []string{"enable write", "allow write", "open manually", "open the pull request manually", "open the pr manually", "you manually open"} {
-		if strings.Contains(detail, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-func workerGitHubCredentialFailureDetail(detail string) bool {
-	detail = strings.ToLower(strings.TrimSpace(detail))
-	if !githubCredentialFailureDetail(detail) {
-		return false
-	}
-	for _, marker := range []string{
-		"github",
-		"gh auth",
-		"gh issue",
-		"gh pr",
-		"gh api",
-		"git clone",
-		"git fetch",
-		"git push",
-		"could not read username",
-		"permission denied (publickey)",
-	} {
-		if strings.Contains(detail, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-func deliverableCredentialFailureDetail(detail string) bool {
-	if githubCredentialFailureDetail(detail) || workerGitHubSupportRequest(detail) {
-		return true
-	}
-	detail = strings.ToLower(strings.TrimSpace(detail))
-	for _, phrase := range []string{
-		"executable file not found",
-	} {
-		if strings.Contains(detail, phrase) {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(strings.ToLower(strings.TrimSpace(detail)), "executable file not found")
 }
 
 func githubCredentialFailureDetail(detail string) bool {
@@ -3989,7 +3907,7 @@ func deliverableCommandEvidenceFromError(err error) []DeliverableCommandEvidence
 			ExitCode:       cloneIntPointer(deliverableErr.ExitCode),
 			Outcome:        "failed",
 			ApprovalDenied: deliverableErr.ApprovalDenied,
-			TargetRef:      cloneDeliverableTargetRefEvidence(deliverableErr.TargetRef),
+			TargetRef:      runprogress.CloneTargetRefEvidence(deliverableErr.TargetRef),
 		})
 	}
 	return evidence
@@ -4256,98 +4174,31 @@ func (r *Runner) observeWorkspaceDeliverableState(
 	return workspaceDeliverableStateObservation{supported: true, err: err.Error()}
 }
 
+func targetRefObservation(obs workspaceDeliverableStateObservation) runprogress.TargetRefObservation {
+	return runprogress.TargetRefObservation{
+		Remote: obs.state.Remote, RemoteRef: obs.state.RemoteRef,
+		LocalHeadSHA: obs.state.LocalHeadSHA, RemoteHeadSHA: obs.state.RemoteHeadSHA,
+		RemoteBranchExists: obs.state.RemoteBranchExists,
+		Supported:          obs.supported, Observed: obs.observed, Err: obs.err,
+	}
+}
+
 func deliverableTargetRefEvidence(branch string, initial workspaceDeliverableStateObservation, postCommand workspaceDeliverableStateObservation) *DeliverableTargetRefEvidence {
-	evidence := &DeliverableTargetRefEvidence{
-		Remote:              "origin",
-		Ref:                 "refs/heads/" + strings.TrimSpace(branch),
-		InitialObserved:     initial.observed,
-		PostCommandObserved: postCommand.observed,
-	}
-	if initial.observed {
-		evidence.Remote = firstNonBlankString(initial.state.Remote, evidence.Remote)
-		evidence.Ref = firstNonBlankString(initial.state.RemoteRef, evidence.Ref)
-		evidence.InitialRemoteHeadSHA = strings.TrimSpace(initial.state.RemoteHeadSHA)
-		evidence.InitialRemoteRefExists = initial.state.RemoteBranchExists
-	}
-	if postCommand.observed {
-		evidence.Remote = firstNonBlankString(postCommand.state.Remote, evidence.Remote)
-		evidence.Ref = firstNonBlankString(postCommand.state.RemoteRef, evidence.Ref)
-		evidence.PostCommandLocalHeadSHA = strings.TrimSpace(postCommand.state.LocalHeadSHA)
-		evidence.PostCommandRemoteHeadSHA = strings.TrimSpace(postCommand.state.RemoteHeadSHA)
-		evidence.PostCommandRemoteRefExists = postCommand.state.RemoteBranchExists
-	}
-	errorsFound := make([]string, 0, 2)
-	if initial.err != "" {
-		errorsFound = append(errorsFound, "initial: "+initial.err)
-	} else if !initial.supported {
-		errorsFound = append(errorsFound, "initial: workspace backend does not provide deliverable state")
-	}
-	if postCommand.err != "" {
-		errorsFound = append(errorsFound, "post-command: "+postCommand.err)
-	} else if !postCommand.supported {
-		errorsFound = append(errorsFound, "post-command: workspace backend does not provide deliverable state")
-	}
-	evidence.CheckError = strings.Join(errorsFound, "; ")
-	evidence.AdvancedToLocalHead = evidence.InitialObserved &&
-		evidence.PostCommandObserved &&
-		evidence.PostCommandRemoteRefExists &&
-		evidence.PostCommandLocalHeadSHA != "" &&
-		evidence.PostCommandRemoteHeadSHA == evidence.PostCommandLocalHeadSHA &&
-		(!evidence.InitialRemoteRefExists || evidence.InitialRemoteHeadSHA != evidence.PostCommandRemoteHeadSHA)
-	return evidence
+	return runprogress.BuildTargetRefEvidence(branch, targetRefObservation(initial), targetRefObservation(postCommand))
 }
 
-func finalizeDeliverableTargetRefEvidence(evidence *DeliverableTargetRefEvidence, finalState workspaceDeliverableStateObservation) *DeliverableTargetRefEvidence {
-	evidence = cloneDeliverableTargetRefEvidence(evidence)
-	if evidence == nil {
-		evidence = &DeliverableTargetRefEvidence{}
-	}
-	evidence.FinalObserved = finalState.observed
-	if finalState.observed {
-		evidence.FinalLocalHeadSHA = strings.TrimSpace(finalState.state.LocalHeadSHA)
-		evidence.FinalRemoteHeadSHA = strings.TrimSpace(finalState.state.RemoteHeadSHA)
-		evidence.FinalRemoteRefExists = finalState.state.RemoteBranchExists
-	}
-	finalError := ""
-	if finalState.err != "" {
-		finalError = "final: " + finalState.err
-	} else if !finalState.supported {
-		finalError = "final: workspace backend does not provide deliverable state"
-	}
-	evidence.CheckError = strings.Join(nonBlankStrings(evidence.CheckError, finalError), "; ")
-	evidence.AdvancedToLocalHead = evidence.AdvancedToLocalHead &&
-		evidence.FinalObserved &&
-		evidence.FinalRemoteRefExists &&
-		evidence.FinalLocalHeadSHA == evidence.PostCommandRemoteHeadSHA &&
-		evidence.FinalRemoteHeadSHA == evidence.PostCommandRemoteHeadSHA
-	return evidence
-}
-
-func cloneDeliverableTargetRefEvidence(evidence *DeliverableTargetRefEvidence) *DeliverableTargetRefEvidence {
-	if evidence == nil {
-		return nil
-	}
-	clone := *evidence
-	return &clone
-}
-
-func firstNonBlankString(values ...string) string {
-	for _, value := range values {
-		if value = strings.TrimSpace(value); value != "" {
-			return value
+func commandAfterLastGitPush(command string) string {
+	segments := shellCommandSegments(command)
+	lastPush := -1
+	for index, segment := range segments {
+		if runprogress.GitPushCommand(segment) {
+			lastPush = index
 		}
 	}
-	return ""
-}
-
-func nonBlankStrings(values ...string) []string {
-	result := make([]string, 0, len(values))
-	for _, value := range values {
-		if value = strings.TrimSpace(value); value != "" {
-			result = append(result, value)
-		}
+	if lastPush < 0 || lastPush == len(segments)-1 {
+		return ""
 	}
-	return result
+	return strings.Join(segments[lastPush+1:], " && ")
 }
 
 func applyDeliverableState(diffStats *DiffStats, state *workspace.DeliverableState) {
@@ -4855,22 +4706,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 		r.logWorkerEvent(req.Issue, "worker_check_finished", checkFinishedAttrs...)
 	}
 
-	var treeErr error
-	if expected := strings.TrimSpace(workspaceIssue.PullRequestHeadSHA); expected != "" {
-		if provider, ok := runWorkspace.(workspace.HeadProvider); ok {
-			checkedOut, err := provider.Head(ctx, info, workspaceIssue)
-			if err != nil {
-				treeErr = fmt.Errorf("%w: read validation workspace head before cleanup: %w", ErrValidatorInfrastructure, err)
-			} else if checkedOut = strings.TrimSpace(checkedOut); checkedOut != expected {
-				treeErr = fmt.Errorf("%w: validation head mismatch before cleanup: workspace %s, PR evidence %s", ErrValidatorInfrastructure, checkedOut, expected)
-			}
-		}
-		if verifier, ok := runWorkspace.(workspace.ReviewTreeVerifier); ok {
-			if err := verifier.VerifyReviewTree(ctx, info, workspaceIssue); err != nil {
-				treeErr = errors.Join(treeErr, fmt.Errorf("%w: validation workspace changed during review: %w", ErrValidatorInfrastructure, err))
-			}
-		}
-	}
+	treeErr := verifyValidationWorkspaceTree(ctx, runWorkspace, info, workspaceIssue, "before cleanup")
 	if afterRunPending {
 		r.afterRun(ctx, runWorkspace, info, workspaceIssue)
 		afterRunPending = false
@@ -4882,21 +4718,7 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 
 	finishedAt := r.now().UTC()
 	runResult.Tokens.RuntimeSeconds = runtimeSeconds(runStartedAt, finishedAt)
-	if strings.TrimSpace(workspaceIssue.PullRequestHeadSHA) != "" {
-		if provider, ok := runWorkspace.(workspace.HeadProvider); ok {
-			checkedOut, err := provider.Head(ctx, info, workspaceIssue)
-			if err != nil {
-				treeErr = errors.Join(treeErr, fmt.Errorf("%w: read validation workspace head after cleanup: %w", ErrValidatorInfrastructure, err))
-			} else if checkedOut = strings.TrimSpace(checkedOut); checkedOut != strings.TrimSpace(workspaceIssue.PullRequestHeadSHA) {
-				treeErr = errors.Join(treeErr, fmt.Errorf("%w: validation head mismatch after cleanup: workspace %s, PR evidence %s", ErrValidatorInfrastructure, checkedOut, strings.TrimSpace(workspaceIssue.PullRequestHeadSHA)))
-			}
-		}
-		if verifier, ok := runWorkspace.(workspace.ReviewTreeVerifier); ok {
-			if err := verifier.VerifyReviewTree(ctx, info, workspaceIssue); err != nil {
-				treeErr = errors.Join(treeErr, fmt.Errorf("%w: validation workspace changed after review: %w", ErrValidatorInfrastructure, err))
-			}
-		}
-	}
+	treeErr = errors.Join(treeErr, verifyValidationWorkspaceTree(ctx, runWorkspace, info, workspaceIssue, "after review"))
 	if turnErr != nil {
 		runResult.FinalState = finalStateForTurnError(turnErr)
 		return gate.ValidatorResult{}, errors.Join(
@@ -4921,23 +4743,6 @@ func (r *Runner) validate(ctx context.Context, req ValidatorRequest) (returnValu
 			fmt.Errorf("%w: parse validator result: %w", ErrValidatorInfrastructure, err),
 			r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0),
 		)
-	}
-	if expected := strings.TrimSpace(workspaceIssue.PullRequestHeadSHA); expected != "" {
-		if provider, ok := runWorkspace.(workspace.HeadProvider); ok {
-			checkedOut, headErr := provider.Head(ctx, info, workspaceIssue)
-			if headErr != nil {
-				return gate.ValidatorResult{}, errors.Join(
-					fmt.Errorf("%w: read validation workspace head: %w", ErrValidatorInfrastructure, headErr),
-					r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0),
-				)
-			}
-			if checkedOut = strings.TrimSpace(checkedOut); checkedOut != expected {
-				return gate.ValidatorResult{}, errors.Join(
-					fmt.Errorf("%w: validation head mismatch: workspace %s, PR evidence %s", ErrValidatorInfrastructure, checkedOut, expected),
-					r.finishSession(ctx, sessionID, sessionStarted, runReq.WorkAttemptID, req.Issue, startedAt, finishedAt, runResult, sessionModel, backendConfig.Kind, 1, turnResult, 0),
-				)
-			}
-		}
 	}
 	var finalization *sessionmodel.Finalization
 	defer func() {
@@ -4999,6 +4804,28 @@ func verifyValidatorRequest(req ValidatorRequest) error {
 		return fmt.Errorf("%w: validator diff differs from immutable native version", ErrValidatorInfrastructure)
 	}
 	return nil
+}
+
+func verifyValidationWorkspaceTree(ctx context.Context, runWorkspace workspace.Backend, info workspace.Info, issue workspace.Issue, stage string) error {
+	expected := strings.TrimSpace(issue.PullRequestHeadSHA)
+	if expected == "" {
+		return nil
+	}
+	var treeErr error
+	if provider, ok := runWorkspace.(workspace.HeadProvider); ok {
+		checkedOut, err := provider.Head(ctx, info, issue)
+		if err != nil {
+			treeErr = fmt.Errorf("%w: read validation workspace head %s: %w", ErrValidatorInfrastructure, stage, err)
+		} else if checkedOut = strings.TrimSpace(checkedOut); checkedOut != expected {
+			treeErr = fmt.Errorf("%w: validation head mismatch %s: workspace %s, PR evidence %s", ErrValidatorInfrastructure, stage, checkedOut, expected)
+		}
+	}
+	if verifier, ok := runWorkspace.(workspace.ReviewTreeVerifier); ok {
+		if err := verifier.VerifyReviewTree(ctx, info, issue); err != nil {
+			treeErr = errors.Join(treeErr, fmt.Errorf("%w: validation workspace changed %s: %w", ErrValidatorInfrastructure, stage, err))
+		}
+	}
+	return treeErr
 }
 
 func verifyValidatorDiff(issue connector.Issue, diff *connector.ValidationDiff) error {
@@ -5985,56 +5812,6 @@ func runprogressUpdate(update AgentUpdate) runprogress.Update {
 	}
 }
 
-func (p *agentRunProgress) pullRequestUpdated() bool {
-	return p.PullRequestUpdated()
-}
-
-func (p *agentRunProgress) deliverableFailure(itemID string, class string) *DeliverableCommandError {
-	return p.DeliverableFailure(itemID, class)
-}
-
-func (p *agentRunProgress) pullRequestHeadPushed() bool {
-	return p.PullRequestHeadPushed()
-}
-
-func (p *agentRunProgress) forgeWriteCompleted() bool {
-	return p.ForgeWriteCompleted()
-}
-
-func (p *agentRunProgress) deliverableError() error {
-	return p.DeliverableError()
-}
-
-func (p *agentRunProgress) turnCount() int {
-	return p.TurnCount()
-}
-
-func (p *agentRunProgress) recentActivity() []telemetry.ActivityEvent {
-	return p.RecentActivity()
-}
-
-func (p *agentRunProgress) outputText() string {
-	return p.OutputText()
-}
-
-func (p *agentRunProgress) finalMessage() string {
-	return p.FinalMessage()
-}
-
-func commandAfterLastGitPush(command string) string {
-	segments := shellCommandSegments(command)
-	lastPush := -1
-	for index, segment := range segments {
-		if runprogress.GitPushCommand(segment) {
-			lastPush = index
-		}
-	}
-	if lastPush < 0 || lastPush == len(segments)-1 {
-		return ""
-	}
-	return strings.Join(segments[lastPush+1:], " && ")
-}
-
 func (r *Runner) publishRunUpdate(
 	ctx context.Context,
 	req RunRequest,
@@ -6069,16 +5846,16 @@ func (r *Runner) publishRunUpdate(
 		ProcessIdentity:       progress.ProcessIdentity,
 		WorkerProcess:         progress.WorkerProcess,
 		WorkspacePath:         info.Path,
-		TurnCount:             progress.turnCount(),
+		TurnCount:             progress.TurnCount(),
 		LastEventAt:           progress.LastEventAt,
 		LastEvent:             progress.LastEvent,
 		LastCommand:           progress.LastCommand,
 		LastMessage:           progress.LastMessage,
 		LastMessageTruncation: runtimeoutput.CloneTruncation(progress.LastMessageTruncation),
-		RecentEvents:          progress.recentActivity(),
+		RecentEvents:          progress.RecentActivity(),
 		RuntimeIdentity:       result.RuntimeIdentity,
 		WorkerGitHubActor:     req.workerGitHubActor,
-		WorkProductPushed:     progress.pullRequestHeadPushed() || progress.pullRequestUpdated(),
+		WorkProductPushed:     progress.PullRequestHeadPushed() || progress.PullRequestUpdated(),
 		Tokens:                tokens,
 		RateLimits:            result.RateLimits,
 		RSSBytes:              progress.RSSBytes,

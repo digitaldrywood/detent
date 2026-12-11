@@ -199,10 +199,11 @@ func TestTickRecoversCurrentWorkpadDependencyBlockers(t *testing.T) {
 				})
 			}
 			if tt.recordedNonDependency {
-				waiting.WorkpadSignal.Blockers = append(waiting.WorkpadSignal.Blockers, typedTestBlocker(workpad.Predicate{
-					Type:        workpad.PredicateConfigFingerprint,
-					Fingerprint: "stale-config",
-				}))
+				waiting.WorkpadSignal.Blockers = append(waiting.WorkpadSignal.Blockers, workpad.Blocker{
+					Owner:        workpad.BlockerOwnerOrchestrator,
+					Reason:       "external non-dependency condition",
+					Unverifiable: true,
+				})
 			}
 			if tt.nativeDuplicate {
 				waiting.BlockedBy = []connector.BlockedRef{{

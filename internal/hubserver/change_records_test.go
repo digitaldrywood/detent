@@ -575,6 +575,9 @@ func newChangePolicyPostgresTenantFixture(t *testing.T, repository tenantstore.R
 			Provider:             provider,
 		},
 	})
+	if err := service.stopGitHubWebhookMaintenance(); err != nil {
+		t.Fatal(err)
+	}
 	f := hostedSecurityFixture{service: service, provider: provider, project: projectID, base: "/api/v2/organizations/" + string(organization) + "/projects/" + string(projectID)}
 	owner := f.user(t, "review_admin", "owner", "review-admin@example.test", "", "")
 	if err := repository.WriteTenant(t.Context(), organization, corestore.Serving, func(w tenantstore.Writer) error {
@@ -1509,8 +1512,10 @@ func testChangeVersionRecordPublication(t *testing.T, running bool, repository t
 	detailResponse = f.request(t, owner, http.MethodGet, changePath, nil)
 	requireNativeStatus(t, detailResponse, http.StatusOK)
 	decodeHubResponse(t, detailResponse, &detail)
-	if err := service.populateChangeColumns(t.Context()); err != nil {
-		t.Fatal(err)
+	for range 4 {
+		if err := service.populateChangeColumns(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 	}
 	approveNext := tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: "approve-next-version"}, ExpectedRevision: detail.Change.Revision, ExpectedVersionID: nextVersion.ID, Decision: "approved", Body: "Reviewed current source"}
 	approveNextResponse := f.request(t, owner, http.MethodPost, changePath+"/versions/"+nextVersion.ID+"/reviews", approveNext)

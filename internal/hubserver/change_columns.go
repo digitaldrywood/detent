@@ -10,6 +10,7 @@ import (
 type changeColumnCursor = changeapi.ColumnCursor
 
 func (s *Service) populateChangeColumns(ctx context.Context) error {
+	s.changeColumnMu.Lock()
 	var cursor changeColumnCursor
 	switch prior := s.changeColumnAfter.(type) {
 	case changeColumnCursor:
@@ -17,7 +18,12 @@ func (s *Service) populateChangeColumns(ctx context.Context) error {
 	case string:
 		cursor.Review = prior
 	}
-	defer func() { s.changeColumnAfter = cursor }()
+	s.changeColumnMu.Unlock()
+	defer func() {
+		s.changeColumnMu.Lock()
+		s.changeColumnAfter = cursor
+		s.changeColumnMu.Unlock()
+	}()
 	return changeapi.PopulateChangeColumns(ctx, &cursor, changeapi.ColumnDeps{
 		Repository:               s.config.TenantRepository,
 		Organization:             func() tracker.OrganizationID { return tracker.OrganizationID(s.appOrganizationID()) },

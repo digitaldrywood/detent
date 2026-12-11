@@ -139,52 +139,21 @@ func TestRecordedBlockerPredicateRegistry(t *testing.T) {
 			wantOwner:  workpad.BlockerOwnerOrchestrator,
 		},
 		{
-			name: "budget exhaustion holds",
+			name: "retired budget capacity predicate clears for recovery",
 			blocker: typedTestBlocker(workpad.Predicate{
 				Type:      workpad.PredicateBudgetCapacity,
 				Scope:     "daily_budget",
 				Condition: "exhausted",
 			}),
-			prepare: func(orch *Orchestrator, _ *State, _ *connector.Issue, _ *blockerEvidenceTestConnector) {
-				orch.dailyBudgetStatus = fakeDailyBudgetStatusProvider{status: DailyBudgetStatus{Active: true, CurrentSpendUSD: 10, MaxUSD: 10}}
-			},
-			wantStatus: blockerEvidenceStatusHolds,
-			wantOwner:  workpad.BlockerOwnerOrchestrator,
-		},
-		{
-			name: "budget recovery clears",
-			blocker: typedTestBlocker(workpad.Predicate{
-				Type:      workpad.PredicateBudgetCapacity,
-				Scope:     "daily_budget",
-				Condition: "exhausted",
-			}),
-			prepare: func(orch *Orchestrator, _ *State, _ *connector.Issue, _ *blockerEvidenceTestConnector) {
-				orch.dailyBudgetStatus = fakeDailyBudgetStatusProvider{status: DailyBudgetStatus{Active: true, CurrentSpendUSD: 4, MaxUSD: 10}}
-			},
 			wantStatus: blockerEvidenceStatusCleared,
 			wantOwner:  workpad.BlockerOwnerOrchestrator,
 		},
 		{
-			name: "config fingerprint holds",
+			name: "retired config fingerprint predicate clears for recovery",
 			blocker: typedTestBlocker(workpad.Predicate{
 				Type:        workpad.PredicateConfigFingerprint,
 				Fingerprint: "config-a",
 			}),
-			prepare: func(orch *Orchestrator, _ *State, _ *connector.Issue, _ *blockerEvidenceTestConnector) {
-				orch.recoveryInspector = staticBlockedRecoveryInspector{fingerprint: "config-a"}
-			},
-			wantStatus: blockerEvidenceStatusHolds,
-			wantOwner:  workpad.BlockerOwnerOrchestrator,
-		},
-		{
-			name: "config fingerprint change clears",
-			blocker: typedTestBlocker(workpad.Predicate{
-				Type:        workpad.PredicateConfigFingerprint,
-				Fingerprint: "config-a",
-			}),
-			prepare: func(orch *Orchestrator, _ *State, _ *connector.Issue, _ *blockerEvidenceTestConnector) {
-				orch.recoveryInspector = staticBlockedRecoveryInspector{fingerprint: "config-b"}
-			},
 			wantStatus: blockerEvidenceStatusCleared,
 			wantOwner:  workpad.BlockerOwnerOrchestrator,
 		},
@@ -202,13 +171,13 @@ func TestRecordedBlockerPredicateRegistry(t *testing.T) {
 		{
 			name: "expired orchestrator predicate escalates",
 			blocker: func() workpad.Blocker {
-				blocker := typedTestBlocker(workpad.Predicate{Type: workpad.PredicateConfigFingerprint, Fingerprint: "config-a"})
+				blocker := typedTestBlocker(workpad.Predicate{Type: workpad.PredicateIssueState, Identifier: "digitaldrywood/detent#42", States: []string{"open"}})
 				expiresAt := now.Add(-time.Minute)
 				blocker.ExpiresAt = &expiresAt
 				return blocker
 			}(),
-			prepare: func(orch *Orchestrator, _ *State, _ *connector.Issue, _ *blockerEvidenceTestConnector) {
-				orch.recoveryInspector = staticBlockedRecoveryInspector{fingerprint: "config-a"}
+			prepare: func(_ *Orchestrator, _ *State, _ *connector.Issue, tracker *blockerEvidenceTestConnector) {
+				tracker.blockers = []connector.Issue{{ID: "42", Identifier: "digitaldrywood/detent#42", State: "In Progress"}}
 			},
 			wantStatus:       blockerEvidenceStatusUnverifiable,
 			wantUnverifiable: true,
@@ -247,6 +216,34 @@ func TestRecordedBlockerPredicateRegistry(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("base format check_presence workpad transition", func(t *testing.T) {
+		body := "## Codex Workpad\n```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - owner: orchestrator\n    reason: waiting for required CI check\n    predicate:\n      type: check_presence\n      check: Test\n      present: false\nhuman_action: null\n```"
+		signal, ok := workpad.SignalFromComment(body, "", "digitaldrywood/detent")
+		if !ok || signal == nil || signal.Invalid != nil {
+			t.Fatalf("SignalFromComment() = %#v, %t, want valid structured signal", signal, ok)
+		}
+
+		tracker := &blockerEvidenceTestConnector{dependencyAutoUnblockConnector: &dependencyAutoUnblockConnector{}}
+		orch := blockedCauseTestOrchestrator(tracker.dependencyAutoUnblockConnector)
+		orch.connector = tracker
+		issue := dependencyAutoUnblockIssue("issue-check-presence", blockedStatusState)
+		issue.Comments = []connector.IssueComment{{Body: body, AuthorAuthorized: true}}
+		issue.WorkpadSignal = signal
+		issue.PullRequest = &connector.PullRequest{Number: 42, State: "OPEN"}
+		state := newState(orch.cfg)
+
+		missing := orch.evaluateRecordedBlockers(t.Context(), &state, issue, nil, now)
+		if !missing.Found || !missing.Holds || missing.Unverifiable || len(missing.Evidence) != 1 || missing.Evidence[0].Status != blockerEvidenceStatusHolds {
+			t.Fatalf("missing-check evaluation = %#v, want holds", missing)
+		}
+
+		tracker.hydratedPullRequest = &connector.PullRequest{Number: 42, State: "OPEN", Checks: []connector.PullRequestCheck{{Name: "Test"}}}
+		present := orch.evaluateRecordedBlockers(t.Context(), &state, issue, nil, now.Add(time.Minute))
+		if !present.Found || present.Holds || present.Unverifiable || len(present.Evidence) != 1 || present.Evidence[0].Status != blockerEvidenceStatusCleared {
+			t.Fatalf("present-check evaluation = %#v, want cleared", present)
+		}
+	})
 }
 
 func TestRecordedBlockerRecoveryClearsWithinTick(t *testing.T) {
@@ -278,10 +275,12 @@ func TestRecordedBlockerRecoveryClearsWithinTick(t *testing.T) {
 				Source: workpad.SourceStructured,
 				Status: workpad.StatusBlocked,
 				Blockers: []workpad.Blocker{typedTestBlocker(workpad.Predicate{
-					Type:        workpad.PredicateConfigFingerprint,
-					Fingerprint: "config-a",
+					Type:       workpad.PredicateIssueState,
+					Identifier: "digitaldrywood/detent#42",
+					States:     []string{"open"},
 				})},
 			}
+			tracker.blockers = []connector.Issue{{ID: "42", Identifier: "digitaldrywood/detent#42", State: "Done", Closed: true}}
 			if tt.instanceOnly {
 				issue.Comments = []connector.IssueComment{{Body: "## Codex Workpad\n```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - ref: 'instance:check-barrier'\n    reason: barrier failed on the runner\n```"}}
 				issue.WorkpadSignal, _ = workpad.SignalFromComment(issue.Comments[0].Body, "", "")

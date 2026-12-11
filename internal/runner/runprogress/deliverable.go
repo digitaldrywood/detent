@@ -139,37 +139,6 @@ func DeliverableCommandErrors(err error) ([]*DeliverableCommandError, bool) {
 	return result, visit(err)
 }
 
-func DeliverableRecoveryPrompt(branch string, repository string, deliverableErr *DeliverableCommandError) string {
-	branch = strings.TrimSpace(branch)
-	repository = strings.TrimSpace(repository)
-	operation := "pull request creation"
-	arguments := "{}"
-	if deliverableErr != nil {
-		if value := strings.TrimSpace(deliverableErr.Operation); value != "" {
-			operation = value
-		}
-		if value := strings.TrimSpace(deliverableErr.Arguments); value != "" {
-			arguments = value
-		}
-	}
-	var prompt strings.Builder
-	prompt.WriteString("The implementation is complete and the branch is already pushed. Recover only the pull request deliverable.\n\n")
-	prompt.WriteString("Search first for an existing open pull request whose head branch is exactly `")
-	prompt.WriteString(branch)
-	prompt.WriteString("`")
-	if repository != "" {
-		prompt.WriteString(" in `")
-		prompt.WriteString(repository)
-		prompt.WriteString("`")
-	}
-	prompt.WriteString(". Adopt it only after a tool result explicitly reports that exact head branch; if a search result omits the head, inspect the pull request before adopting it. If no exact-head pull request exists, retry `")
-	prompt.WriteString(operation)
-	prompt.WriteString("` with these attempted arguments:\n\n")
-	prompt.WriteString(arguments)
-	prompt.WriteString("\n\nDo not edit files, change commits, push the branch, rerun implementation, or perform unrelated work.")
-	return prompt.String()
-}
-
 type deliverableToolInvocation struct {
 	class          string
 	command        string
@@ -352,4 +321,109 @@ func cloneIntPointer(value *int) *int {
 	}
 	clone := *value
 	return &clone
+}
+
+type TargetRefObservation struct {
+	Remote             string
+	RemoteRef          string
+	LocalHeadSHA       string
+	RemoteHeadSHA      string
+	RemoteBranchExists bool
+	Supported          bool
+	Observed           bool
+	Err                string
+}
+
+func BuildTargetRefEvidence(branch string, initial TargetRefObservation, postCommand TargetRefObservation) *DeliverableTargetRefEvidence {
+	evidence := &DeliverableTargetRefEvidence{
+		Remote:              "origin",
+		Ref:                 "refs/heads/" + strings.TrimSpace(branch),
+		InitialObserved:     initial.Observed,
+		PostCommandObserved: postCommand.Observed,
+	}
+	if initial.Observed {
+		evidence.Remote = firstNonBlank(initial.Remote, evidence.Remote)
+		evidence.Ref = firstNonBlank(initial.RemoteRef, evidence.Ref)
+		evidence.InitialRemoteHeadSHA = strings.TrimSpace(initial.RemoteHeadSHA)
+		evidence.InitialRemoteRefExists = initial.RemoteBranchExists
+	}
+	if postCommand.Observed {
+		evidence.Remote = firstNonBlank(postCommand.Remote, evidence.Remote)
+		evidence.Ref = firstNonBlank(postCommand.RemoteRef, evidence.Ref)
+		evidence.PostCommandLocalHeadSHA = strings.TrimSpace(postCommand.LocalHeadSHA)
+		evidence.PostCommandRemoteHeadSHA = strings.TrimSpace(postCommand.RemoteHeadSHA)
+		evidence.PostCommandRemoteRefExists = postCommand.RemoteBranchExists
+	}
+	errorsFound := make([]string, 0, 2)
+	if initial.Err != "" {
+		errorsFound = append(errorsFound, "initial: "+initial.Err)
+	} else if !initial.Supported {
+		errorsFound = append(errorsFound, "initial: workspace backend does not provide deliverable state")
+	}
+	if postCommand.Err != "" {
+		errorsFound = append(errorsFound, "post-command: "+postCommand.Err)
+	} else if !postCommand.Supported {
+		errorsFound = append(errorsFound, "post-command: workspace backend does not provide deliverable state")
+	}
+	evidence.CheckError = strings.Join(errorsFound, "; ")
+	evidence.AdvancedToLocalHead = evidence.InitialObserved &&
+		evidence.PostCommandObserved &&
+		evidence.PostCommandRemoteRefExists &&
+		evidence.PostCommandLocalHeadSHA != "" &&
+		evidence.PostCommandRemoteHeadSHA == evidence.PostCommandLocalHeadSHA &&
+		(!evidence.InitialRemoteRefExists || evidence.InitialRemoteHeadSHA != evidence.PostCommandRemoteHeadSHA)
+	return evidence
+}
+
+func FinalizeTargetRefEvidence(evidence *DeliverableTargetRefEvidence, finalState TargetRefObservation) *DeliverableTargetRefEvidence {
+	evidence = CloneTargetRefEvidence(evidence)
+	if evidence == nil {
+		evidence = &DeliverableTargetRefEvidence{}
+	}
+	evidence.FinalObserved = finalState.Observed
+	if finalState.Observed {
+		evidence.FinalLocalHeadSHA = strings.TrimSpace(finalState.LocalHeadSHA)
+		evidence.FinalRemoteHeadSHA = strings.TrimSpace(finalState.RemoteHeadSHA)
+		evidence.FinalRemoteRefExists = finalState.RemoteBranchExists
+	}
+	finalError := ""
+	if finalState.Err != "" {
+		finalError = "final: " + finalState.Err
+	} else if !finalState.Supported {
+		finalError = "final: workspace backend does not provide deliverable state"
+	}
+	evidence.CheckError = strings.Join(nonBlankStrings(evidence.CheckError, finalError), "; ")
+	evidence.AdvancedToLocalHead = evidence.AdvancedToLocalHead &&
+		evidence.FinalObserved &&
+		evidence.FinalRemoteRefExists &&
+		evidence.FinalLocalHeadSHA == evidence.PostCommandRemoteHeadSHA &&
+		evidence.FinalRemoteHeadSHA == evidence.PostCommandRemoteHeadSHA
+	return evidence
+}
+
+func CloneTargetRefEvidence(evidence *DeliverableTargetRefEvidence) *DeliverableTargetRefEvidence {
+	if evidence == nil {
+		return nil
+	}
+	clone := *evidence
+	return &clone
+}
+
+func firstNonBlank(values ...string) string {
+	for _, value := range values {
+		if value = strings.TrimSpace(value); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func nonBlankStrings(values ...string) []string {
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		if value = strings.TrimSpace(value); value != "" {
+			result = append(result, value)
+		}
+	}
+	return result
 }

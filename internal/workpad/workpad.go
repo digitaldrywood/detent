@@ -614,35 +614,9 @@ func normalizePredicate(raw *predicateYAML, blockerRef string, repo string) (*Pr
 		if predicate.Present == nil {
 			problems = append(problems, "predicate.present is required for check_presence")
 		}
-	case PredicateBudgetCapacity:
-		switch predicate.Scope {
-		case "daily", "daily_budget":
-			predicate.Scope = "daily_budget"
-		case "issue", "issue_budget":
-			predicate.Scope = "issue_budget"
-		case "global", "global_capacity":
-			predicate.Scope = "global_capacity"
-		case "backend", "backend_capacity":
-			predicate.Scope = "backend_capacity"
-		default:
-			problems = append(problems, "predicate.scope must be daily_budget, issue_budget, global_capacity, or backend_capacity")
-		}
-		if predicate.Condition == "" {
-			predicate.Condition = "exhausted"
-		}
-		switch predicate.Condition {
-		case "exhausted", "full", "unavailable":
-			predicate.Condition = "exhausted"
-		case "available":
-		default:
-			problems = append(problems, "predicate.condition must be exhausted or available")
-		}
-	case PredicateConfigFingerprint:
-		if predicate.Fingerprint == "" {
-			problems = append(problems, "predicate.fingerprint is required for config_fingerprint")
-		}
+	case PredicateBudgetCapacity, PredicateConfigFingerprint:
 	default:
-		problems = append(problems, fmt.Sprintf("predicate.type %q must be issue_state, pull_request_state, check_presence, budget_capacity, or config_fingerprint", predicate.Type))
+		problems = append(problems, fmt.Sprintf("predicate.type %q must be issue_state, pull_request_state, or check_presence", predicate.Type))
 	}
 	return predicate, problems, refProblems
 }

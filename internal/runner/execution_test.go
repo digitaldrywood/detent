@@ -3352,3 +3352,7 @@ func TestRunnerWorkerGitHubBridgeWiring(t *testing.T) {
 		}
 	}
 }
+
+func emptyProcessSource(context.Context, string) ([]int, error) {
+	return nil, nil
+}
