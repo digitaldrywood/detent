@@ -8,24 +8,65 @@ import (
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 )
 
-func TestCheckHarnessHygieneDetectsLoopDirectivesAndMissingBackend(t *testing.T) {
+func TestCheckHarnessHygiene(t *testing.T) {
 	t.Parallel()
-	cfg := workflowconfig.Default()
-	cfg.Agents.ModelSelection = workflowconfig.ResolveModelSelection(workflowconfig.ModelSelection{
+
+	missingBackendCfg := workflowconfig.Default()
+	missingBackendCfg.Agents.ModelSelection = workflowconfig.ResolveModelSelection(workflowconfig.ModelSelection{
 		Preset: new("sol_first"),
 		Stages: map[string]workflowconfig.ModelSelectionStage{
 			"review": {Backend: new(workflowconfig.AgentBackendAntigravity), Model: new("gemini-4-neon")},
 		},
 	}, workflowconfig.ModelSelection{})
 
-	check := CheckHarnessHygiene("example", cfg, []InstructionFile{
-		{path: "AGENTS.md", text: "Every machine failure retries in a dispatchable lane.", bytes: 52},
-	})
-	if check.Status != Warn {
-		t.Fatalf("status = %q, want %q (%+v)", check.Status, Warn, check)
+	tests := []struct {
+		name       string
+		cfg        workflowconfig.Config
+		files      []InstructionFile
+		wantStatus Status
+		wantDetail []string
+	}{
+		{
+			name: "current idioms pass cleanly",
+			cfg:  workflowconfig.Default(),
+			files: []InstructionFile{
+				{path: "AGENTS.md", text: "Blocked is a closed list. Every machine failure retries in a dispatchable lane.", bytes: 78},
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "deprecated round verdict and missing review backend",
+			cfg:  missingBackendCfg,
+			files: []InstructionFile{
+				{path: "WORKFLOW.md", text: "Work that cannot converge via an AI round verdict moves to Blocked.", bytes: 67},
+			},
+			wantStatus: Warn,
+			wantDetail: []string{"WORKFLOW.md", "ai round verdict", "antigravity"},
+		},
+		{
+			name: "deprecated go test receipts directive",
+			cfg:  workflowconfig.Default(),
+			files: []InstructionFile{
+				{path: "WORKFLOW.md", text: "Reuse Hub go test receipts for unchanged packages.", bytes: 50},
+			},
+			wantStatus: Warn,
+			wantDetail: []string{"WORKFLOW.md", "go test receipts"},
+		},
 	}
-	if !strings.Contains(check.Detail, "AGENTS.md") || !strings.Contains(check.Detail, "antigravity") {
-		t.Fatalf("unexpected detail: %s", check.Detail)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			check := CheckHarnessHygiene("example", tt.cfg, tt.files)
+			if check.Status != tt.wantStatus {
+				t.Fatalf("status = %q, want %q (%+v)", check.Status, tt.wantStatus, check)
+			}
+			for _, want := range tt.wantDetail {
+				if !strings.Contains(check.Detail, want) {
+					t.Fatalf("detail = %q, want containing %q", check.Detail, want)
+				}
+			}
+		})
 	}
 }
 
