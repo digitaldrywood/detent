@@ -57,6 +57,17 @@ CREATE TRIGGER queue_entries_bump_claim_watermark
 
 ALTER TABLE queue_entries ADD COLUMN list_state TEXT GENERATED ALWAYS AS (lower(btrim(state))) STORED;
 ALTER TABLE queue_entries ADD COLUMN list_lane INTEGER GENERATED ALWAYS AS (CASE WHEN lower(btrim(state))='merging' THEN 0 WHEN lower(btrim(state))='rework' THEN 1 WHEN lower(btrim(state))='in progress' THEN 2 ELSE 3 END) STORED;
+ALTER TABLE queue_entries ADD COLUMN dispatch_wait_since TIMESTAMPTZ;
+ALTER TABLE queue_entries ADD COLUMN list_wait_day DATE GENERATED ALWAYS AS ((dispatch_wait_since AT TIME ZONE 'UTC')::date) STORED;
+
+UPDATE queue_entries q
+SET dispatch_wait_since = f.dispatch_wait_since
+FROM issue_claim_facts f
+WHERE f.organization_id = q.organization_id
+ AND f.project_id = q.project_id
+ AND f.work_item_id = q.work_item_id
+ AND f.dispatch_wait_since IS NOT NULL
+ AND q.dispatch_wait_since IS NULL;
 
 CREATE INDEX queue_entries_org_shortlist_seek_idx ON queue_entries (
  organization_id,
@@ -67,6 +78,17 @@ CREATE INDEX queue_entries_org_shortlist_seek_idx ON queue_entries (
  project_id,
  work_item_id
 ) WHERE scope = project_id;
+
+CREATE INDEX queue_entries_org_wait_day_seek_idx ON queue_entries (
+ organization_id,
+ list_wait_day,
+ list_lane,
+ list_priority,
+ created_at,
+ list_rank,
+ project_id,
+ work_item_id
+) WHERE scope = project_id AND list_wait_day IS NOT NULL;
 
 CREATE INDEX queue_entries_org_state_seek_idx ON queue_entries (
  organization_id,
@@ -99,7 +121,10 @@ DROP INDEX IF EXISTS issue_claim_facts_org_dispatch_wait_idx;
 DROP INDEX IF EXISTS issue_labels_org_label_seek_idx;
 ALTER TABLE issue_labels DROP COLUMN IF EXISTS list_label;
 DROP INDEX IF EXISTS queue_entries_org_state_seek_idx;
+DROP INDEX IF EXISTS queue_entries_org_wait_day_seek_idx;
 DROP INDEX IF EXISTS queue_entries_org_shortlist_seek_idx;
+ALTER TABLE queue_entries DROP COLUMN IF EXISTS list_wait_day;
+ALTER TABLE queue_entries DROP COLUMN IF EXISTS dispatch_wait_since;
 ALTER TABLE queue_entries DROP COLUMN IF EXISTS list_lane;
 ALTER TABLE queue_entries DROP COLUMN IF EXISTS list_state;
 DROP TRIGGER IF EXISTS queue_entries_bump_claim_watermark ON queue_entries;

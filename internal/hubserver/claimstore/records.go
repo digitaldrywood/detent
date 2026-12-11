@@ -193,15 +193,16 @@ type QueueListRow struct {
 }
 
 type QueueEntry struct {
-	OrganizationID tracker.OrganizationID
-	ProjectID      tracker.ProjectID
-	WorkItemID     tracker.NativeWorkItemID
-	Scope          string
-	State          string
-	Rank           string
-	Priority       *int64
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	OrganizationID    tracker.OrganizationID
+	ProjectID         tracker.ProjectID
+	WorkItemID        tracker.NativeWorkItemID
+	Scope             string
+	State             string
+	Rank              string
+	Priority          *int64
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+	DispatchWaitSince *time.Time
 }
 
 func (e *QueueEntry) Touch(at time.Time) {
