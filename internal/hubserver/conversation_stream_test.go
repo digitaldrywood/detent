@@ -339,7 +339,7 @@ func TestConversationStreamRejectsInvalidCursorAndHiddenConversation(t *testing.
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := f.service.maintainNativeRetention(t.Context(), time.Now().UTC()); err != nil {
+		if _, err := f.service.conversations.CompactEventsPG(t.Context(), f.project.OrganizationID, time.Now().UTC()); err != nil {
 			t.Fatal(err)
 		}
 		response := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/conversations/"+id, f.token, nil)

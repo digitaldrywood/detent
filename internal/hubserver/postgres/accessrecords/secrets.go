@@ -48,6 +48,29 @@ func AccessSecrets(ctx context.Context, tx pgcore.Transaction, afterProject trac
 	return result, pgcore.MapError(ctx, rows.Err())
 }
 
+func AccessSecretsNeedingRewrap(ctx context.Context, tx pgcore.Transaction, activeVersion int, afterProject tracker.ProjectID, afterKind string, limit int) ([]accessstore.Secret, error) {
+	if err := checkPage(limit); err != nil {
+		return nil, err
+	}
+	rows, err := tx.DB.Query(ctx, `SELECT organization_id,project_id,kind,organization_slug,ciphertext,nonce,wrapped_data_key,master_key_version,updated_at FROM (
+ SELECT organization_id,project_id,kind,organization_slug,ciphertext,nonce,wrapped_data_key,master_key_version,updated_at FROM project_secrets WHERE organization_id=$1 AND master_key_version<>$2
+ UNION ALL SELECT organization_id,'' AS project_id,kind,organization_slug,ciphertext,nonce,wrapped_data_key,master_key_version,updated_at FROM organization_secrets WHERE organization_id=$1 AND master_key_version<>$2
+ ) secrets WHERE (project_id,kind)>($3,$4) ORDER BY project_id,kind LIMIT $5`, tx.Organization, activeVersion, afterProject, afterKind, limit)
+	if err != nil {
+		return nil, pgcore.MapError(ctx, err)
+	}
+	defer rows.Close()
+	result := []accessstore.Secret{}
+	for rows.Next() {
+		var row accessstore.Secret
+		if err := rows.Scan(&row.OrganizationID, &row.ProjectID, &row.Kind, &row.OrganizationSlug, &row.Envelope.Ciphertext, &row.Envelope.Nonce, &row.Envelope.WrappedKey, &row.Envelope.Version, &row.UpdatedAt); err != nil {
+			return nil, pgcore.MapError(ctx, err)
+		}
+		result = append(result, row)
+	}
+	return result, pgcore.MapError(ctx, rows.Err())
+}
+
 func FirstProjectAccessSecret(ctx context.Context, tx pgcore.Transaction, readOnly bool, kind string) (accessstore.Secret, error) {
 	if kind == "" {
 		return accessstore.Secret{}, corestore.ErrInvalidPage

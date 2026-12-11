@@ -35,20 +35,34 @@ func (s *Service) storageArchiveContent() entryauthority.ContentHandler {
 }
 
 func (s *Service) archiveClosedNativeIssues(ctx context.Context, now time.Time) error {
-	if s.config.TenantRepository == nil || s.storageArchiveContent() == nil {
-		return nil
+	_, err := s.archiveClosedNativeIssuesBudget(ctx, now, 4)
+	return err
+}
+
+func (s *Service) archiveClosedNativeIssuesBudget(ctx context.Context, now time.Time, limit int) (int, error) {
+	if s.config.TenantRepository == nil || s.storageArchiveContent() == nil || limit <= 0 {
+		return 0, nil
 	}
 	organization := tracker.OrganizationID(s.appOrganizationID())
 	if organization == "" {
-		return errors.New("issue storage archives require an organization")
+		return 0, errors.New("issue storage archives require an organization")
 	}
-	return s.archiveClosedNativeIssuesTenant(ctx, organization, now)
+	return s.archiveClosedNativeIssuesTenantBudget(ctx, organization, now, limit)
 }
 
 func (s *Service) archiveClosedNativeIssuesTenant(ctx context.Context, organization tracker.OrganizationID, now time.Time) error {
+	_, err := s.archiveClosedNativeIssuesTenantBudget(ctx, organization, now, 4)
+	return err
+}
+
+func (s *Service) archiveClosedNativeIssuesTenantBudget(ctx context.Context, organization tracker.OrganizationID, now time.Time, limit int) (int, error) {
 	if organization == "" {
-		return errors.New("issue storage archives require an organization")
+		return 0, errors.New("issue storage archives require an organization")
 	}
+	if limit <= 0 {
+		return 0, nil
+	}
+	batch := min(limit, 4)
 	before := now.Add(-issueStorageArchiveAge)
 	var after attachmentstore.StorageArchiveCursor
 	var candidates attachmentstore.StorageArchivePage
@@ -62,11 +76,11 @@ func (s *Service) archiveClosedNativeIssuesTenant(ctx context.Context, organizat
 		if err != nil {
 			return err
 		}
-		candidates, err = owner.StorageArchiveCandidates(ctx, before, after, 4)
+		candidates, err = owner.StorageArchiveCandidates(ctx, before, after, batch)
 		return err
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	var failures error
 	advance := func(next attachmentstore.StorageArchiveCursor) error {
@@ -97,19 +111,19 @@ func (s *Service) archiveClosedNativeIssuesTenant(ctx context.Context, organizat
 		err := s.publishStorageArchive(ctx, organization, candidate.Stamp, now)
 		failures = errors.Join(failures, err)
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return failures
+			return attempted, failures
 		}
 		if err := advance(candidate.Cursor); err != nil {
-			return errors.Join(failures, err)
+			return attempted, errors.Join(failures, err)
 		}
 		attempted++
 	}
 	if attempted == len(candidates.Items) && candidates.Next.ID == 0 {
 		if err := advance(attachmentstore.StorageArchiveCursor{}); err != nil {
-			return errors.Join(failures, err)
+			return attempted, errors.Join(failures, err)
 		}
 	}
-	return errors.Join(failures, s.retireStorageArchiveSections(ctx, organization, now))
+	return attempted, errors.Join(failures, s.retireStorageArchiveSections(ctx, organization, now))
 }
 
 func (s *Service) uploadStorageArchiveDocument(ctx context.Context, organization tracker.OrganizationID, project tracker.ProjectID, uploader string, document attachmentstore.StorageArchiveDocument, now time.Time) (attachmentstore.ArchiveRecord, error) {

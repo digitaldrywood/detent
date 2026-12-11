@@ -152,23 +152,37 @@ func (s *Service) requireGoTestReceiptTenantAuthority(ctx context.Context, reade
 }
 
 func (s *Service) ExpireReceipts(ctx context.Context, now time.Time, clock func() time.Time) error {
+	_, err := s.ExpireReceiptsBudget(ctx, now, clock, 64)
+	return err
+}
+
+func (s *Service) ExpireReceiptsBudget(ctx context.Context, now time.Time, clock func() time.Time, limit int) (int, error) {
 	if s.deps.Repository == nil {
-		return hubapi.RunEventStorageUnavailable()
+		return 0, hubapi.RunEventStorageUnavailable()
 	}
 	if s.deps.Organization == nil || s.deps.Organization() == "" {
-		return hubapi.RunEventStorageUnavailable()
+		return 0, hubapi.RunEventStorageUnavailable()
 	}
+	if limit <= 0 {
+		return 0, nil
+	}
+	batch := min(limit, 64)
 	organization := s.deps.Organization()
 	cutoff := now.Add(-ReceiptRetention)
 	deadline := clock().Add(receiptPruneBudget)
-	return s.deps.Repository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
+	var pruned int
+	err := s.deps.Repository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
 		remaining := deadline.Sub(clock())
 		if remaining <= 0 {
 			return nil
 		}
 		statementCtx, cancel := context.WithTimeout(ctx, remaining)
 		defer cancel()
-		_, _, err := w.PruneGoTestReceipts(statementCtx, cutoff, now, 64)
+		receipts, attestations, err := w.PruneGoTestReceipts(statementCtx, cutoff, now, batch)
+		if err == nil {
+			pruned = min(int(receipts+attestations), batch)
+		}
 		return err
 	})
+	return pruned, err
 }

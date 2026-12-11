@@ -188,7 +188,7 @@ func (s *Service) MaintainSecret(ctx context.Context, organization tracker.Organ
 	var page []accessstore.Secret
 	err := s.deps.Repository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
 		var err error
-		page, err = r.AccessSecrets(ctx, after.ProjectID, after.Kind, 1)
+		page, err = r.AccessSecretsNeedingRewrap(ctx, s.deps.SecretKeys.Version(), after.ProjectID, after.Kind, 1)
 		return err
 	})
 	if err != nil {

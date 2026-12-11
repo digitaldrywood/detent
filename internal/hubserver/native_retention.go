@@ -32,39 +32,112 @@ type nativeRetentionStage struct {
 	run  func(context.Context) error
 }
 
+type retentionBudget struct {
+	bounded   bool
+	remaining int
+	used      int
+}
+
+func newRetentionBudget(limit int) *retentionBudget {
+	if limit <= 0 {
+		return &retentionBudget{}
+	}
+	return &retentionBudget{bounded: true, remaining: limit}
+}
+
+func (b *retentionBudget) exhausted() bool {
+	return b.bounded && b.remaining <= 0
+}
+
+func (b *retentionBudget) limit(defaultMax int) int {
+	if !b.bounded {
+		return defaultMax
+	}
+	if b.remaining <= 0 {
+		return 0
+	}
+	if defaultMax <= 0 {
+		return b.remaining
+	}
+	return min(defaultMax, b.remaining)
+}
+
+func (b *retentionBudget) consume(count int) {
+	if count <= 0 {
+		return
+	}
+	b.used += count
+	if b.bounded {
+		b.remaining = max(0, b.remaining-count)
+	}
+}
+
 func (s *Service) maintainNativeBackfills(ctx context.Context) error {
-	return s.runNativeRetentionStages(ctx, []nativeRetentionStage{
-		{"populate Change columns", s.populateChangeColumns},
-		{"populate claim facts", s.populateClaimRecoveryProjections},
-		{"expire request metrics", func(ctx context.Context) error { return s.expireRequestMetrics(ctx, s.config.Clock()) }},
-	})
+	return s.maintainNativeBackfillsBudget(ctx, newRetentionBudget(0))
+}
+
+func (s *Service) maintainNativeBackfillsBudget(ctx context.Context, budget *retentionBudget) error {
+	stages := []nativeRetentionStage{}
+	if !budget.bounded {
+		stages = append(stages, nativeRetentionStage{"populate Change columns", s.populateChangeColumns})
+	}
+	stages = append(stages,
+		nativeRetentionStage{"populate claim facts", func(ctx context.Context) error {
+			if budget.exhausted() {
+				return nil
+			}
+			processed, err := s.populateClaimRecoveryProjectionsBudget(ctx, budget.limit(corestore.MaxPageSize))
+			budget.consume(processed)
+			return err
+		}},
+		nativeRetentionStage{"expire request metrics", func(ctx context.Context) error {
+			if budget.exhausted() {
+				return nil
+			}
+			return s.expireRequestMetrics(ctx, s.config.Clock())
+		}},
+	)
+	return s.runNativeRetentionStages(ctx, stages)
 }
 
 func (s *Service) populateClaimRecoveryProjections(ctx context.Context) error {
+	_, err := s.populateClaimRecoveryProjectionsBudget(ctx, corestore.MaxPageSize)
+	return err
+}
+
+func (s *Service) populateClaimRecoveryProjectionsBudget(ctx context.Context, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
 	owner, ok := s.config.TenantRepository.(interface {
 		BackfillChangeRecoveryProjections(context.Context, tracker.OrganizationID, *eventstore.Content, int) (int, error)
 	})
 	if !ok {
-		return hubapi.NativeWorkItemStorageUnavailable()
+		return 0, hubapi.NativeWorkItemStorageUnavailable()
 	}
-	_, err := owner.BackfillChangeRecoveryProjections(ctx, tracker.OrganizationID(s.appOrganizationID()), eventstore.NewContent(s.RunDetailStore()), corestore.MaxPageSize)
-	return err
+	return owner.BackfillChangeRecoveryProjections(ctx, tracker.OrganizationID(s.appOrganizationID()), eventstore.NewContent(s.RunDetailStore()), min(limit, corestore.MaxPageSize))
 }
 
 func (s *Service) maintainNativeRetention(ctx context.Context, now time.Time) error {
-	backfillErr := s.maintainNativeBackfills(ctx)
-	cleanupErr := s.expireNativeRecords(ctx, now)
-	conversationErr := s.runNativeRetentionStages(ctx, []nativeRetentionStage{
-		{"archive issue payloads", func(ctx context.Context) error { return s.archiveClosedNativeIssues(ctx, now) }},
-		{"compact conversation events", func(ctx context.Context) error {
-			if s.conversations == nil {
+	_, err := s.maintainNativeRetentionBudget(ctx, now, 0)
+	return err
+}
+
+func (s *Service) maintainNativeRetentionBudget(ctx context.Context, now time.Time, limit int) (int, error) {
+	budget := newRetentionBudget(limit)
+	backfillErr := s.maintainNativeBackfillsBudget(ctx, budget)
+	cleanupErr := s.expireNativeRecordsBudget(ctx, now, budget)
+	archiveErr := s.runNativeRetentionStages(ctx, []nativeRetentionStage{
+		{"archive issue payloads", func(ctx context.Context) error {
+			if budget.exhausted() {
 				return nil
 			}
-			_, err := s.conversations.CompactEventsPG(ctx, tracker.OrganizationID(s.appOrganizationID()), now)
+			archived, err := s.archiveClosedNativeIssuesBudget(ctx, now, budget.limit(4))
+			budget.consume(archived)
 			return err
 		}},
 	})
-	return errors.Join(backfillErr, cleanupErr, conversationErr)
+	return budget.used, errors.Join(backfillErr, cleanupErr, archiveErr)
 }
 
 func (s *Service) runNativeRetentionStages(ctx context.Context, stages []nativeRetentionStage) error {
@@ -85,6 +158,10 @@ func (s *Service) runNativeRetentionStages(ctx context.Context, stages []nativeR
 }
 
 func (s *Service) expireNativeRecords(ctx context.Context, now time.Time) error {
+	return s.expireNativeRecordsBudget(ctx, now, newRetentionBudget(0))
+}
+
+func (s *Service) expireNativeRecordsBudget(ctx context.Context, now time.Time, budget *retentionBudget) error {
 	if s.config.TenantRepository == nil {
 		return hubapi.NativeWorkItemStorageUnavailable()
 	}
@@ -94,53 +171,108 @@ func (s *Service) expireNativeRecords(ctx context.Context, now time.Time) error 
 	}
 	cutoff := now.UTC().Truncate(time.Hour).Add(-720 * time.Hour)
 	return s.runNativeRetentionStages(ctx, []nativeRetentionStage{
-		{"archive closed issues", func(ctx context.Context) error { return s.retainClosedWorkItems(ctx, organization, now) }},
+		{"archive closed issues", func(ctx context.Context) error {
+			if budget.exhausted() {
+				return nil
+			}
+			processed, err := s.retainClosedWorkItemsBudget(ctx, organization, now, budget.limit(4))
+			budget.consume(processed)
+			return err
+		}},
 		{"prune legacy read audits", func(ctx context.Context) error {
+			if budget.exhausted() {
+				return nil
+			}
 			return s.config.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
-				_, err := w.PruneAccessAuditReads(ctx, commandReceiptPruneBatch)
+				pruned, err := w.PruneAccessAuditReads(ctx, budget.limit(commandReceiptPruneBatch))
+				budget.consume(int(pruned))
 				return err
 			})
 		}},
 		{"prune expired audits", func(ctx context.Context) error {
+			if budget.exhausted() {
+				return nil
+			}
 			return s.config.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
-				_, err := w.PruneAccessAuditsBefore(ctx, now.Add(-hostedAuditRetention), commandReceiptPruneBatch)
+				pruned, err := w.PruneAccessAuditsBefore(ctx, now.Add(-hostedAuditRetention), budget.limit(commandReceiptPruneBatch))
+				budget.consume(int(pruned))
 				return err
 			})
 		}},
 		{"prune native records", func(ctx context.Context) error {
+			if budget.exhausted() {
+				return nil
+			}
 			return s.config.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
-				if err := w.PruneRunnerHostMetrics(ctx, cutoff, runnerstore.MaxRunnerHostPruneBatch); err != nil {
+				if err := w.PruneRunnerHostMetrics(ctx, cutoff, budget.limit(runnerstore.MaxRunnerHostPruneBatch)); err != nil {
 					return err
 				}
-				if _, err := w.PruneHostValidationSessions(ctx, now.Add(-hostValidationSessionRetention), hostValidationSessionPruneBatch); err != nil {
-					return err
+				if budget.exhausted() {
+					return nil
 				}
-				if _, err := w.PruneExpiredArtifactReadGrants(ctx, now, artifactstore.MaxReadGrantPruneBatch); err != nil {
+				if pruned, err := w.PruneHostValidationSessions(ctx, now.Add(-hostValidationSessionRetention), budget.limit(hostValidationSessionPruneBatch)); err != nil {
 					return err
+				} else {
+					budget.consume(int(pruned))
 				}
-				if _, err := w.PruneExpiredArtifactUploadAuthorizations(ctx, artifactstore.MaxUploadAuthorizationPruneBatch); err != nil {
-					return err
+				if budget.exhausted() {
+					return nil
 				}
-				if _, err := w.PruneTerminalTurnBatches(ctx, now, commandReceiptPruneBatch); err != nil {
+				if pruned, err := w.PruneExpiredArtifactReadGrants(ctx, now, budget.limit(artifactstore.MaxReadGrantPruneBatch)); err != nil {
 					return err
+				} else {
+					budget.consume(int(pruned))
 				}
-				if err := reportstore.PruneSupersededEvents(ctx, w, now); err != nil {
+				if budget.exhausted() {
+					return nil
+				}
+				if pruned, err := w.PruneExpiredArtifactUploadAuthorizations(ctx, budget.limit(artifactstore.MaxUploadAuthorizationPruneBatch)); err != nil {
 					return err
+				} else {
+					budget.consume(int(pruned))
+				}
+				if budget.exhausted() {
+					return nil
+				}
+				if pruned, err := w.PruneTerminalTurnBatches(ctx, now, budget.limit(commandReceiptPruneBatch)); err != nil {
+					return err
+				} else {
+					budget.consume(int(pruned))
+				}
+				if budget.exhausted() {
+					return nil
+				}
+				if pruned, err := reportstore.PruneSupersededEventsBudget(ctx, w, now, budget.limit(reportstore.EventFactCompactionEventBatch)); err != nil {
+					return err
+				} else {
+					budget.consume(int(pruned))
+				}
+				if budget.exhausted() {
+					return nil
 				}
 				writer, ok := w.(corestore.DuplicateChallengeWriter)
 				if !ok {
 					return hubapi.NativeWorkItemStorageUnavailable()
 				}
-				_, err := writer.PruneDuplicateChallenges(ctx, now, commandReceiptPruneBatch)
+				pruned, err := writer.PruneDuplicateChallenges(ctx, now, budget.limit(commandReceiptPruneBatch))
+				budget.consume(int(pruned))
 				return err
 			})
 		}},
-		{"expire command receipts", func(ctx context.Context) error { return s.retainCommandPayloads(ctx, now) }},
-		{"reclaim unreferenced detail objects", func(ctx context.Context) error {
-			if s.database == nil || s.database.detailObjects == nil {
+		{"expire command receipts", func(ctx context.Context) error {
+			if budget.exhausted() {
 				return nil
 			}
-			_, err := s.database.detailObjects.Reclaim(ctx, organization, now.Add(-attachment.OrphanTTL))
+			expired, err := s.retainCommandPayloadsBudget(ctx, now, budget.limit(receiptstore.MaxRetentionBatch))
+			budget.consume(expired)
+			return err
+		}},
+		{"reclaim unreferenced detail objects", func(ctx context.Context) error {
+			if budget.exhausted() || s.database == nil || s.database.detailObjects == nil {
+				return nil
+			}
+			reclaimed, err := s.database.detailObjects.ReclaimBudget(ctx, organization, now.Add(-attachment.OrphanTTL), budget.limit(0))
+			budget.consume(reclaimed)
 			return err
 		}},
 	})

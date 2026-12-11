@@ -63,21 +63,40 @@ func (s *session) reclaimDetailObjects(ctx context.Context, cutoff time.Time, af
 }
 
 func (d *DetailStore) Reclaim(ctx context.Context, organization tracker.OrganizationID, cutoff time.Time) (int, error) {
+	return d.ReclaimBudget(ctx, organization, cutoff, 0)
+}
+
+func (d *DetailStore) ReclaimBudget(ctx context.Context, organization tracker.OrganizationID, cutoff time.Time, limit int) (int, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	reclaimed := 0
-	for range DetailReclaimPages {
+	pages := DetailReclaimPages
+	remaining := limit
+	if limit > 0 && limit <= DetailReclaimPage {
+		pages = 1
+	}
+	for range pages {
+		pageLimit := DetailReclaimPage
+		if limit > 0 {
+			if remaining <= 0 {
+				break
+			}
+			pageLimit = min(pageLimit, remaining)
+		}
 		var next string
 		var count int
 		err := d.repository.transaction(ctx, organization, corestore.Background, false, func(s *session) error {
 			var err error
-			next, count, err = s.reclaimDetailObjects(ctx, cutoff, d.reclaimAfter, DetailReclaimPage)
+			next, count, err = s.reclaimDetailObjects(ctx, cutoff, d.reclaimAfter, pageLimit)
 			return err
 		})
 		if err != nil {
 			return reclaimed, err
 		}
 		reclaimed, d.reclaimAfter = reclaimed+count, next
+		if limit > 0 {
+			remaining -= count
+		}
 		if next == "" {
 			break
 		}

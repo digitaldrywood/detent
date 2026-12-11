@@ -905,3 +905,292 @@ func TestSharedRuntimeConversationMaintenanceRespectsItemBudget(t *testing.T) {
 		}
 	})
 }
+
+func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testing.T) {
+	rt, admin := openSharedRuntimeTestHost(t)
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	rt.startedAt = now
+
+	orgID := tracker.OrganizationID("org_housekeeping_budget")
+	objects := &conversationContentFixture{}
+	hosted := sharedRuntimeHostedConfig(t, orgID, "housekeeping-budget")
+	hosted.SharedEntry.ArchiveContents = objects
+	svc, projectID := seedSharedRuntimeOrganization(t, rt, admin, orgID, "housekeeping-budget", Config{
+		Hosted:       hosted,
+		SecretKeys:   secretTestKeys(t, "1", "1"),
+		Conversation: &ConversationConfig{Enabled: true, SettleWindow: time.Hour, ArchiveContents: objects},
+		Clock:        func() time.Time { return now },
+	})
+
+	convID := conversation.NewConversationID()
+	oldAt := now.Add(-conversationstore.EventRetention - time.Hour)
+	expiredAuditAt := now.Add(-hostedAuditRetention - 24*time.Hour)
+	if err := svc.config.TenantRepository.WriteTenant(t.Context(), orgID, corestore.Background, func(w tenantstore.Writer) error {
+		if err := w.CreateAccessCredential(t.Context(), accessstore.Credential{
+			OrganizationID: orgID,
+			ID:             "principal_housekeeping_budget",
+			Name:           "principal_housekeeping_budget",
+			Hash:           apikey.HashToken("token-housekeeping-budget"),
+			Scope:          "operator",
+			NativeOnly:     true,
+			Kind:           "service",
+			ProjectAccess:  "all",
+			CreatedAt:      oldAt,
+			UpdatedAt:      oldAt,
+		}); err != nil {
+			return err
+		}
+		for i := range 12 {
+			at := expiredAuditAt.Add(time.Duration(i) * time.Second)
+			if _, err := w.RecordAccessAudit(t.Context(), accessstore.Audit{
+				OrganizationID: orgID,
+				ActualActor:    "principal_housekeeping_budget",
+				Event:          "test_budget_expired",
+				Route:          fmt.Sprintf("/api/v2/test/%02d", i),
+				ProjectID:      projectID,
+				Status:         http.StatusOK,
+				RecordedAt:     at,
+				RecordedAtNS:   at.UnixNano(),
+			}); err != nil {
+				return err
+			}
+		}
+		if _, err := w.CreateConversation(t.Context(), conversationstore.Conversation{
+			OrganizationID:   orgID,
+			ProjectID:        projectID,
+			ID:               convID,
+			OwnerPrincipalID: "principal_housekeeping_budget",
+			Origin:           "user",
+			Title:            "Compaction single owner",
+			Visibility:       conversation.VisibilityPrivate,
+			Status:           conversation.StatusSettled,
+			Revision:         1,
+			Execution:        conversation.Execution{Status: conversation.ExecutionIdle, UpdatedAt: oldAt},
+			Preferences:      conversation.DefaultPreferences(),
+			SettledAt:        &oldAt,
+			CreatedAt:        oldAt,
+			UpdatedAt:        oldAt,
+		}); err != nil {
+			return err
+		}
+		if _, err := w.AppendConversationEvent(t.Context(), conversationstore.Event{
+			OrganizationID: orgID,
+			ConversationID: convID,
+			Event: conversation.Event{
+				Type:      conversation.EventConversationUpdated,
+				Data:      []byte(`{"title":"Snapshot"}`),
+				CreatedAt: oldAt,
+			},
+		}); err != nil {
+			return err
+		}
+		for i := 1; i < 6; i++ {
+			if _, err := w.AppendConversationEvent(t.Context(), conversationstore.Event{
+				OrganizationID: orgID,
+				ConversationID: convID,
+				Event: conversation.Event{
+					Type:      conversation.EventHeartbeat,
+					Data:      []byte(`{}`),
+					CreatedAt: oldAt.Add(time.Duration(i) * time.Second),
+				},
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed expired audits and compactable events: %v", err)
+	}
+
+	countExpiredAudits := func() int {
+		t.Helper()
+		var n int
+		if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM hosted_audit WHERE organization_id=$1 AND event='test_budget_expired'`, string(orgID)).Scan(&n); err != nil {
+			t.Fatalf("count hosted_audit: %v", err)
+		}
+		return n
+	}
+	countEvents := func() int {
+		t.Helper()
+		var n int
+		if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM conversation_events WHERE organization_id=$1 AND conversation_id=$2`, string(orgID), convID).Scan(&n); err != nil {
+			t.Fatalf("count conversation_events: %v", err)
+		}
+		return n
+	}
+
+	budget := hubmaintenance.Budget{Items: 5, Bytes: 16 << 20}
+	tenant := svc.MaintenanceTenant()
+	housekeeping := sharedRuntimeFeature(t, svc, "native-housekeeping")
+
+	outcome, err := svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
+	if err != nil {
+		t.Fatalf("housekeeping tick 1: %v", err)
+	}
+	if outcome.Items != 5 || !outcome.Progress {
+		t.Fatalf("housekeeping tick 1 outcome = %+v, want items=5 progress=true", outcome)
+	}
+	if got := countExpiredAudits(); got != 7 {
+		t.Fatalf("after housekeeping tick 1 remaining expired audits = %d, want 7 (budget 5 of 12)", got)
+	}
+	if got := countEvents(); got != 6 {
+		t.Fatalf("native-housekeeping compacted conversation events: remaining = %d, want 6", got)
+	}
+
+	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
+	if err != nil {
+		t.Fatalf("housekeeping tick 2: %v", err)
+	}
+	if outcome.Items != 5 || !outcome.Progress {
+		t.Fatalf("housekeeping tick 2 outcome = %+v, want items=5 progress=true", outcome)
+	}
+	if got := countExpiredAudits(); got != 2 {
+		t.Fatalf("after housekeeping tick 2 remaining expired audits = %d, want 2", got)
+	}
+
+	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
+	if err != nil {
+		t.Fatalf("housekeeping tick 3: %v", err)
+	}
+	if outcome.Items != 2 || !outcome.Progress {
+		t.Fatalf("housekeeping tick 3 outcome = %+v, want items=2 progress=true", outcome)
+	}
+	if got := countExpiredAudits(); got != 0 {
+		t.Fatalf("after housekeeping tick 3 remaining expired audits = %d, want 0", got)
+	}
+	if got := countEvents(); got != 6 {
+		t.Fatalf("native-housekeeping compacted conversation events across ticks: remaining = %d, want 6", got)
+	}
+
+	conversationsFeature := sharedRuntimeFeature(t, svc, "conversations")
+	for tick := 1; tick <= 4; tick++ {
+		if _, err := svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, conversationsFeature); err != nil {
+			t.Fatalf("conversations tick %d: %v", tick, err)
+		}
+		if countEvents() == 1 {
+			break
+		}
+	}
+	if got := countEvents(); got != 1 {
+		t.Fatalf("conversations owner did not compact events: remaining = %d, want 1", got)
+	}
+}
+
+func TestSharedRuntimeSecretRotationAdvancesAcrossTenantEviction(t *testing.T) {
+	rt, admin := openSharedRuntimeTestHost(t)
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	rt.startedAt = now
+
+	orgID := tracker.OrganizationID("org_secret_eviction")
+	priorKeys := secretTestKeys(t, "1", "1")
+	activeKeys := secretTestKeys(t, "2", "1", "2")
+	cfg := Config{
+		Hosted:     sharedRuntimeHostedConfig(t, orgID, "secret-eviction"),
+		SecretKeys: activeKeys,
+		Logger:     discardLogger(),
+		RunDetails: &memoryRunDetails{},
+		Clock:      func() time.Time { return now },
+	}
+	svc, _ := seedSharedRuntimeOrganization(t, rt, admin, orgID, "secret-eviction", cfg)
+
+	kinds := []string{"secret_1", "secret_2", "secret_3", "secret_4", "secret_5"}
+	if err := svc.config.TenantRepository.WriteTenant(t.Context(), orgID, corestore.Background, func(w tenantstore.Writer) error {
+		for _, kind := range kinds {
+			envelope, err := priorKeys.Seal([]byte("value-"+kind), accessstore.SecretAAD(orgID, "", kind))
+			if err != nil {
+				return err
+			}
+			if err := w.StoreAccessSecret(t.Context(), accessstore.Secret{
+				OrganizationID:   orgID,
+				OrganizationSlug: "secret-eviction",
+				Kind:             kind,
+				Envelope:         envelope,
+				UpdatedAt:        now,
+			}, accessstore.SecretAudit{
+				OrganizationID: orgID,
+				Kind:           kind,
+				Actor:          "test",
+				Event:          "set",
+				KeyVersion:     1,
+				RecordedAt:     now,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed 5 v1 secrets: %v", err)
+	}
+
+	countRotated := func() int {
+		t.Helper()
+		var n int
+		if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM organization_secrets WHERE organization_id=$1 AND kind LIKE 'secret_%' AND master_key_version=2`, string(orgID)).Scan(&n); err != nil {
+			t.Fatalf("count rotated secrets: %v", err)
+		}
+		return n
+	}
+
+	budget := hubmaintenance.Budget{Items: 2, Bytes: 16 << 20}
+	wantRotated := []int{2, 4, 5}
+	wantItems := []int{2, 2, 1}
+	for i := range wantRotated {
+		if i > 0 {
+			if err := svc.Close(); err != nil {
+				t.Fatalf("close tenant before tick %d: %v", i+1, err)
+			}
+			var err error
+			svc, err = rt.OpenTenant(t.Context(), orgID, cfg)
+			if err != nil {
+				t.Fatalf("reopen tenant for tick %d: %v", i+1, err)
+			}
+			reopened := svc
+			t.Cleanup(func() {
+				if err := reopened.Close(); err != nil {
+					t.Errorf("close reopened tenant service: %v", err)
+				}
+			})
+		}
+		tenant := svc.MaintenanceTenant()
+		housekeeping := sharedRuntimeFeature(t, svc, "native-housekeeping")
+		outcome, err := svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
+		if err != nil {
+			t.Fatalf("secret rotation tick %d: %v", i+1, err)
+		}
+		if outcome.Items != wantItems[i] || !outcome.Progress {
+			t.Fatalf("tick %d outcome = %+v, want items=%d progress=true", i+1, outcome, wantItems[i])
+		}
+		if got := countRotated(); got != wantRotated[i] {
+			t.Fatalf("after tick %d rotated secrets = %d, want %d", i+1, got, wantRotated[i])
+		}
+	}
+
+	tenant := svc.MaintenanceTenant()
+	housekeeping := sharedRuntimeFeature(t, svc, "native-housekeeping")
+	idle, err := svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
+	if err != nil {
+		t.Fatalf("idle housekeeping tick: %v", err)
+	}
+	if idle.Items != 0 || idle.Progress {
+		t.Fatalf("idle tick outcome = %+v, want items=0 progress=false", idle)
+	}
+
+	if err := svc.config.TenantRepository.ReadTenant(t.Context(), orgID, corestore.Background, func(r tenantstore.Reader) error {
+		for _, kind := range kinds {
+			secret, err := r.AccessSecret(t.Context(), "", kind)
+			if err != nil {
+				return err
+			}
+			if secret.Envelope.Version != 2 {
+				return fmt.Errorf("%s version = %d, want 2", kind, secret.Envelope.Version)
+			}
+			plain, err := activeKeys.Open(secret.Envelope, accessstore.SecretAAD(orgID, "", kind))
+			if err != nil || string(plain) != "value-"+kind {
+				return fmt.Errorf("%s decrypt failed: %q err=%v", kind, string(plain), err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify rotated secrets: %v", err)
+	}
+}

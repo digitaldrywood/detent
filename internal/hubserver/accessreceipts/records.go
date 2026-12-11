@@ -186,6 +186,15 @@ func (s *Service) Abandon(ctx context.Context, command Command) error {
 }
 
 func (s *Service) Retain(ctx context.Context, cutoff time.Time) error {
+	_, err := s.RetainBudget(ctx, cutoff, receiptstore.MaxRetentionBatch)
+	return err
+}
+
+func (s *Service) RetainBudget(ctx context.Context, cutoff time.Time, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	batch := min(limit, receiptstore.MaxRetentionBatch)
 	organization := s.deps.Organization
 	var page []receiptstore.Record
 	if err := s.deps.TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(r tenantstore.Reader) error {
@@ -194,24 +203,28 @@ func (s *Service) Retain(ctx context.Context, cutoff time.Time) error {
 			return eventstore.ErrInvalidRecord
 		}
 		var err error
-		page, err = reader.ReceiptExpiryPage(ctx, cutoff, receiptstore.MaxRetentionBatch)
+		page, err = reader.ReceiptExpiryPage(ctx, cutoff, batch)
 		return err
 	}); err != nil {
-		return err
+		return 0, err
 	}
+	expired := 0
 	for _, record := range page {
 		if err := s.deps.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
 			writer, ok := w.(receiptstore.RetentionWriter)
 			if !ok {
 				return eventstore.ErrInvalidRecord
 			}
-			_, err := writer.ExpireReceipt(ctx, record, cutoff)
+			changed, err := writer.ExpireReceipt(ctx, record, cutoff)
+			if err == nil && changed {
+				expired++
+			}
 			return err
 		}); err != nil {
-			return err
+			return expired, err
 		}
 	}
-	return nil
+	return expired, nil
 }
 
 type Deps struct {

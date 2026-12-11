@@ -543,10 +543,16 @@ type EventFactCompactionWriter interface {
 }
 
 func PruneSupersededEvents(ctx context.Context, writer any, now time.Time) error {
-	compactor, ok := writer.(EventFactCompactionWriter)
-	if !ok {
-		return nil
-	}
-	_, err := compactor.PruneSupersededReportEventFacts(ctx, now.Add(-EventFactCompactionAge), EventFactCompactionAttemptBatch, EventFactCompactionEventBatch)
+	_, err := PruneSupersededEventsBudget(ctx, writer, now, EventFactCompactionEventBatch)
 	return err
+}
+
+func PruneSupersededEventsBudget(ctx context.Context, writer any, now time.Time, limit int) (int64, error) {
+	compactor, ok := writer.(EventFactCompactionWriter)
+	if !ok || limit <= 0 {
+		return 0, nil
+	}
+	eventLimit := min(limit, EventFactCompactionEventBatch)
+	attemptLimit := min(limit, EventFactCompactionAttemptBatch)
+	return compactor.PruneSupersededReportEventFacts(ctx, now.Add(-EventFactCompactionAge), attemptLimit, eventLimit)
 }

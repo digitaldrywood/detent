@@ -237,6 +237,10 @@ func (s *session) AccessSecrets(ctx context.Context, afterProject tracker.Projec
 	return accessrecords.AccessSecrets(ctx, s.transactionHandle(), afterProject, afterKind, limit)
 }
 
+func (s *session) AccessSecretsNeedingRewrap(ctx context.Context, activeVersion int, afterProject tracker.ProjectID, afterKind string, limit int) ([]accessstore.Secret, error) {
+	return accessrecords.AccessSecretsNeedingRewrap(ctx, s.transactionHandle(), activeVersion, afterProject, afterKind, limit)
+}
+
 func (s *session) FirstProjectAccessSecret(ctx context.Context, kind string) (accessstore.Secret, error) {
 	return accessrecords.FirstProjectAccessSecret(ctx, s.transactionHandle(), s.readOnly, kind)
 }

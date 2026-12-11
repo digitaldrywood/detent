@@ -772,35 +772,47 @@ func (s *Service) SharedMaintenanceFeatures() []hubmaintenance.Feature {
 
 func (s *Service) maintainSharedHousekeeping(ctx context.Context, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
 	now := s.config.Clock()
+	limit := budget.Items
+	if limit <= 0 || limit > hubmaintenance.ItemLimit {
+		limit = hubmaintenance.ItemLimit
+	}
+	remaining := limit
+	totalItems := 0
 	var errs []error
-	if err := s.expireGoTestReceipts(ctx, now, s.config.Clock); err != nil && !errors.Is(err, context.Canceled) {
+	prunedReceipts, err := s.expireGoTestReceiptsBudget(ctx, now, s.config.Clock, remaining)
+	if err != nil && !errors.Is(err, context.Canceled) {
 		errs = append(errs, err)
 	}
+	totalItems += prunedReceipts
+	remaining = max(0, remaining-prunedReceipts)
 	if err := s.expireRequestMetrics(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
 		errs = append(errs, err)
-	}
-	if s.database != nil && s.database.postgres != nil {
-		if err := s.expireHostValidationSessions(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
-			errs = append(errs, err)
-		}
 	}
 	if s.requestMetrics != nil {
 		if err := s.requestMetrics.Flush(ctx, s.config.Clock()); err != nil && !errors.Is(err, context.Canceled) {
 			errs = append(errs, err)
 		}
 	}
-	rewrapped, err := s.maintainSharedSecretRewrap(ctx, budget.Items)
-	if err != nil && !errors.Is(err, context.Canceled) {
-		errs = append(errs, err)
+	if remaining > 0 {
+		rewrapped, err := s.maintainSharedSecretRewrap(ctx, remaining)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			errs = append(errs, err)
+		}
+		totalItems += rewrapped
+		remaining = max(0, remaining-rewrapped)
 	}
-	if err := s.maintainNativeRetention(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
-		errs = append(errs, err)
+	if remaining > 0 {
+		retained, err := s.maintainNativeRetentionBudget(ctx, now, remaining)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			errs = append(errs, err)
+		}
+		totalItems += retained
 	}
 	if s.workspaces != nil {
 		s.workspaces.sweep(ctx)
 	}
-	items := max(1, rewrapped)
-	return hubmaintenance.Outcome{Progress: true, Items: items}, errors.Join(errs...)
+	items := min(totalItems, limit)
+	return hubmaintenance.Outcome{Progress: items > 0, Items: items}, errors.Join(errs...)
 }
 
 func (s *Service) maintainSharedSecretRewrap(ctx context.Context, limit int) (int, error) {
