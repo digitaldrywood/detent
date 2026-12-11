@@ -442,7 +442,7 @@ func (d *claimSourceDetails) ReadDetail(ctx context.Context, organization string
 		onRead()
 	}
 	if unreadable {
-		return nil, artifact.ErrMissing
+		return nil, artifact.ErrStorage
 	}
 	return d.memoryRunDetails.ReadDetail(ctx, organization, ref)
 }
