@@ -2,14 +2,20 @@ package executionapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubcontent"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -64,6 +70,115 @@ func TestReadNativeRuntimeCallerContext(t *testing.T) {
 					t.Errorf("runtime read took %s, want %s", elapsed, tc.elapsed)
 				}
 			})
+		})
+	}
+}
+
+type fakeRuntimeDetailStore struct {
+	attachment.DetailStore
+	read func(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error)
+}
+
+func (f fakeRuntimeDetailStore) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+	return f.read(ctx, organization, ref)
+}
+
+func TestHydrateNativeAttemptTenantDegradesCorruptCheckpointForExplanationRead(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	run := tracker.NativeRunData{
+		RunID:        "run_example",
+		AttemptID:    "attempt_example",
+		LeaseID:      "lease_example",
+		FencingToken: 1,
+		PolicyID:     "policy_example",
+	}
+	runRaw, err := json.Marshal(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runRef := attachment.ArchiveReference{Key: "run-key", UncompressedSize: int64(len(runRaw))}
+	checkpointKey := "checkpoint-key"
+	checkpointRef := attachment.ArchiveReference{Key: checkpointKey, UncompressedSize: 32}
+	snapshot := hubrecords.TenantAttemptSnapshot{
+		Attempt: leasestore.Attempt{
+			ID:                  "attempt_example",
+			OrganizationID:      "org_example",
+			IssueID:             1,
+			LeaseID:             "lease_example",
+			FencingToken:        1,
+			RunID:               "run_example",
+			Status:              "failed",
+			CheckpointObjectKey: &checkpointKey,
+			StartedAt:           now.Add(-time.Minute),
+			UpdatedAt:           now,
+		},
+		Lease: leasestore.Lease{
+			LeaseID:      "lease_example",
+			FencingToken: 1,
+			RenewedAt:    now.Add(-time.Minute),
+			ExpiresAt:    now.Add(time.Minute),
+		},
+		Event:             eventstore.Event{OrganizationID: "org_example", ProjectID: "proj_example", WorkItemID: "wi_example", AttemptID: "attempt_example"},
+		Payload:           &runRef,
+		CheckpointPayload: &checkpointRef,
+	}
+
+	for _, tc := range []struct {
+		name          string
+		explanation   bool
+		checkpointErr error
+		wantErr       error
+	}{
+		{
+			name:          "explanation read degrades corrupt checkpoint",
+			explanation:   true,
+			checkpointErr: artifact.ErrIntegrity,
+		},
+		{
+			name:          "explanation read degrades missing checkpoint",
+			explanation:   true,
+			checkpointErr: artifact.ErrMissing,
+		},
+		{
+			name:          "explanation read still fails on storage outage",
+			explanation:   true,
+			checkpointErr: artifact.ErrStorage,
+			wantErr:       artifact.ErrStorage,
+		},
+		{
+			name:          "non-explanation read still fails on corrupt checkpoint",
+			explanation:   false,
+			checkpointErr: artifact.ErrIntegrity,
+			wantErr:       artifact.ErrIntegrity,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := fakeRuntimeDetailStore{
+				read: func(_ context.Context, _ string, ref attachment.ArchiveReference) ([]byte, error) {
+					if ref.Key == checkpointKey {
+						return nil, tc.checkpointErr
+					}
+					return runRaw, nil
+				},
+			}
+			deps := AttemptDeps{
+				Details:    func() attachment.DetailStore { return store },
+				DetailsFor: func(context.Context) attachment.DetailStore { return store },
+				Now:        func() time.Time { return now },
+			}
+			ctx := t.Context()
+			if tc.explanation {
+				ctx = context.WithValue(ctx, hubcontent.ExplanationReadKey{}, true)
+			}
+			attempt, err := deps.HydrateNativeAttemptTenant(ctx, snapshot, now)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("HydrateNativeAttemptTenant error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr == nil && (attempt.AttemptID != "attempt_example" || attempt.Checkpoint != nil) {
+				t.Fatalf("HydrateNativeAttemptTenant = %+v, want attempt_example with nil checkpoint", attempt)
+			}
 		})
 	}
 }

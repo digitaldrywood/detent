@@ -241,6 +241,7 @@ func TestRoundVerdict(t *testing.T) {
 	t.Run("repeated_pre_start_and_review_setup_refusals", testRepeatedPreStartAndReviewSetupRefusals)
 	t.Run("append_prior_round_verdict_reason", testAppendPriorRoundVerdictReason)
 	t.Run("try_restored_source_finalization_project_gate", testTryRestoredSourceFinalizationProjectGate)
+	t.Run("project_gate_unchanged_tree_continues_repair", testProjectGateUnchangedTreeContinuesRepair)
 }
 
 func testRepeatedNoChangeRefusalAcrossBaseUpdates(t *testing.T) {
@@ -804,4 +805,117 @@ func testTryRestoredSourceFinalizationProjectGate(t *testing.T) {
 			t.Fatalf("tryRestoredSourceFinalization() = (handled=%v, err=%v), want handled=true wrapping %v", handled, err, wantErr)
 		}
 	})
+}
+
+type projectGateRepairWorkspace struct {
+	*completedExecutionWorkspace
+	head string
+	tree string
+}
+
+func (w projectGateRepairWorkspace) ItemPhaseHead(context.Context, workspace.Info, workspace.Issue) (string, string, error) {
+	return w.head, w.tree, nil
+}
+
+func testProjectGateUnchangedTreeContinuesRepair(t *testing.T) {
+	t.Parallel()
+	const (
+		headSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		treeSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		gateOut = "internal/runnerauth/problems.go:149: File is not properly formatted (gofmt)"
+	)
+	agent := &roundVerdictTestAgent{response: `{"action":"blocked","next_phase":"","reason":"Same gofmt failure on unchanged tree."}`}
+	info := workspace.Info{Path: t.TempDir(), Branch: "detent/issue"}
+	ws := projectGateRepairWorkspace{
+		completedExecutionWorkspace: &completedExecutionWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{
+				fakeWorkspaceBackend: &fakeWorkspaceBackend{
+					info:           info,
+					recoveryStates: []workspace.RecoveryState{{HeadSHA: headSHA}},
+				},
+			},
+			validationExit:   2,
+			validationOutput: gateOut,
+		},
+		head: headSHA,
+		tree: treeSHA,
+	}
+	wf := config.Workflow{Config: config.Default(), Prompt: "Complete the issue"}
+	wf.Config.Gate.Run = "make check-landing"
+	r, err := NewRunner(Dependencies{
+		ProcessSource: emptyProcessSource,
+		Workflow:      wf,
+		Workspace:     ws,
+		AgentBackend:  agent,
+		Logger:        slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := &restoredGateTestExecution{testExecution: &testExecution{}}
+	req := RunRequest{
+		Mode:          RunModeImplement,
+		Issue:         connector.Issue{ID: "wi_1", Identifier: "prj_example#1", Description: "Fix gate"},
+		Execution:     exec,
+		phaseReceipts: true,
+	}
+	repairErr := &sourceRepair{err: failedStep("validation", errors.New("exit status 2")), output: gateOut}
+	_, first, err := r.assessRound(t.Context(), exec, req, ws, info, workspace.Issue{}, "project_gate", gateOut, RunResult{}, repairErr, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec.previous = &progresscheck.RoundVerdict{RoundInput: first}
+	assessment, second, err := r.assessRound(t.Context(), exec, req, ws, info, workspace.Issue{}, "project_gate", gateOut, RunResult{}, repairErr, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(agent.prompt, "an unchanged tree means the prior turn did not apply the fix yet") {
+		t.Fatalf("unchanged-tree prompt missing actionable repair instruction:\n%s", agent.prompt)
+	}
+	if strings.Contains(agent.prompt, "or blocked if the failure is stuck/non-converging") {
+		t.Fatalf("unchanged-tree prompt still contains false binary:\n%s", agent.prompt)
+	}
+	if assessment.Action != progresscheck.RoundContinue || assessment.NextPhase != RunModeImplement || second.Action != progresscheck.RoundContinue || second.NextPhase != RunModeImplement {
+		t.Fatalf("project_gate blocked verdict was not rejected to implement: assessment=%+v input=%+v", assessment, second)
+	}
+
+	run := &runnerRun{
+		r:              r,
+		workflow:       wf,
+		mode:           RunModeImplement,
+		runWorkspace:   ws,
+		info:           info,
+		workspaceIssue: workspace.Issue{ID: "wi_1", Identifier: "prj_example#1", PhaseSource: &tracker.NativePhaseReceipt{}},
+		backend:        agent,
+		req: RunRequest{
+			Mode:               RunModeImplement,
+			Issue:              connector.Issue{ID: "wi_1", Identifier: "prj_example#1", Description: "Fix gate"},
+			Execution:          exec,
+			artifactSpool:      &sourceArtifactSpool{},
+			phaseReceipts:      true,
+			finalizeNativeWork: true,
+			reviewSource:       func(context.Context, *RunResult, *retainedReviewWorkspace) (string, error) { return "", nil },
+		},
+		retryDelay: func(int) time.Duration { return 0 },
+	}
+	result := RunResult{TurnStarted: true, FinalState: FinalStateCompleted}
+	verdictAttempted := false
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	_, roundBlocked, continueRepair, err := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, &agentTurnExecution{
+		turnCount:  1,
+		turnResult: AgentTurnResult{ThreadID: "thread-1", SessionID: "session-1"},
+	}, &result, nil, &verdictAttempted)
+	if err != nil {
+		t.Fatalf("prepareAndHandleSourceRepair() error = %v", err)
+	}
+	if roundBlocked || !continueRepair {
+		t.Fatalf("prepareAndHandleSourceRepair() = (roundBlocked=%v, continueRepair=%v), want (false, true)", roundBlocked, continueRepair)
+	}
+	if strings.Contains(result.FinalMessage, "status: blocked") {
+		t.Fatalf("project_gate repair fabricated blocked FinalMessage: %q", result.FinalMessage)
+	}
+	if !strings.Contains(run.turnRequest.Prompt, gateOut) {
+		t.Fatalf("repair prompt missing gate output %q:\n%s", gateOut, run.turnRequest.Prompt)
+	}
 }

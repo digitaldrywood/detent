@@ -242,8 +242,46 @@ func TestNativeClaimRankCompetitorClaimableChecksSourceAvailability(t *testing.T
 			wantClaimable: true,
 		},
 		{
-			name: "unreadable checkpoint does not outrank lower project",
+			name: "unreadable checkpoint without change outranks lower project",
 			reader: &fakeRankReader{
+				hasAtt:      true,
+				hasRunEvent: true,
+				archives:    checkpointArchives,
+				attempt: leasestore.Attempt{
+					ID:                  "attempt_unreadable",
+					OrganizationID:      orgID,
+					IssueID:             42,
+					LeaseID:             "lease_old",
+					PayloadObjectKey:    checkpointKey,
+					CheckpointObjectKey: &checkpointKey,
+				},
+				lease:  leasestore.Lease{LeaseID: "lease_old", MachineID: "machine_other"},
+				runner: runnerstore.Identity{RunnerID: "runner_other"},
+			},
+			readCheckpoint: func(context.Context, hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error) {
+				return nil, artifact.ErrIntegrity
+			},
+			machineID:     "machine_this",
+			runnerID:      "runner_this",
+			wantClaimable: true,
+		},
+		{
+			name: "unreadable checkpoint with unstored change does not outrank lower project",
+			reader: &fakeRankReader{
+				hasChange: true,
+				change:    eventstore.Change{ID: "chg_1", CurrentVersionID: &verID},
+				hasVer:    true,
+				version: eventstore.Version{
+					ID:                  "ver_1",
+					OrganizationID:      orgID,
+					ChangeID:            "chg_1",
+					HeadSHA:             "deadbeef",
+					AttemptID:           "attempt_unreadable",
+					PayloadObjectKey:    versionRef.Key,
+					PayloadSHA256:       versionRef.SHA256,
+					PayloadBytes:        versionRef.CompressedSize,
+					PayloadContentBytes: versionRef.UncompressedSize,
+				},
 				hasAtt:      true,
 				hasRunEvent: true,
 				archives:    checkpointArchives,

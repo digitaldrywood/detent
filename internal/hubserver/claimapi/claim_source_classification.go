@@ -77,6 +77,11 @@ func (d Deps) classifyClaimCandidateSource(ctx context.Context, scope hubscope.N
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return claimSourcePending, ctxErr
 			}
+			if hubrecords.IsPermanentArtifactCorruption(err) {
+				d.Logger.WarnContext(ctx, "claim checkpoint permanently unreadable", "organization_id", scope.Organization, "project_id", scope.Project, "work_item_id", candidate.WorkItemID, "attempt_id", snapshot.Attempt.ID, "error", err)
+				facts = append(facts, leasestore.CheckpointSourceFact{AttemptID: snapshot.Attempt.ID, IssueID: snapshot.Attempt.IssueID, Sequence: snapshot.Attempt.Sequence, CheckpointObjectKey: *snapshot.Attempt.CheckpointObjectKey, PreservesSource: false})
+				continue
+			}
 			d.Logger.WarnContext(ctx, "claim checkpoint source classification unavailable", "organization_id", scope.Organization, "project_id", scope.Project, "work_item_id", candidate.WorkItemID, "attempt_id", snapshot.Attempt.ID, "error", err)
 			unverifiable = true
 			break

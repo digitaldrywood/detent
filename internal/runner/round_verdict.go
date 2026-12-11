@@ -219,7 +219,7 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 				attemptHistory = "Repeated no-change base freshness refusal.\n" + attemptHistory
 			}
 		} else if tree != "" && previous.TreeSHA == tree {
-			attemptHistory = fmt.Sprintf("Repeated failure signature detected on unchanged source tree %s. Choose continue for transient provider/transport outages, or blocked if the failure is stuck/non-converging.\n%s", tree, attemptHistory)
+			attemptHistory = fmt.Sprintf("Repeated failure signature detected on unchanged source tree %s. On an actionable project_gate, lint, format, or test failure, an unchanged tree means the prior turn did not apply the fix yet: choose continue with next_phase \"implement\" and concrete instructions naming the exact failing file, line, and command, not blocked. Also choose continue for transient provider/transport outages.\n%s", tree, attemptHistory)
 		}
 	}
 	var criteriaRevision string

@@ -3466,10 +3466,14 @@ func (s *runnerRun) prepareAndHandleSourceRepair(ctx context.Context, sessionCtx
 			*verdictAttempted = true
 			var assessment progresscheck.RoundAssessment
 			assessment, err = s.r.decideRound(afterRunCtx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "project_gate", repair.output, *result, repair, false, nil)
-			if err == nil && (assessment.Action == progresscheck.RoundBlocked || assessment.Action == progresscheck.RoundHumanAction) {
+			if err == nil && assessment.Action == progresscheck.RoundHumanAction {
 				applyRoundHumanAction(result, assessment)
 				roundBlocked = true
 			} else {
+				if err == nil && assessment.Action == progresscheck.RoundBlocked {
+					assessment.Action = progresscheck.RoundContinue
+					assessment.NextPhase = RunModeImplement
+				}
 				if err == nil && s.req.phaseReceipts {
 					err = s.r.waitForSourceCorrection(sessionCtx, s.req, &s.deadlines, assessment, s.retryDelay)
 				}

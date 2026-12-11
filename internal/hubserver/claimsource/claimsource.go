@@ -193,7 +193,7 @@ func Allowed(facts hubrecords.ClaimSourceFacts, machine, runner string) (bool, s
 	if facts.VersionID != "" && facts.VersionStored {
 		return true, "Verified Change source is stored on the Hub; any eligible runner restores it"
 	}
-	if facts.CheckpointUnreadable {
+	if facts.CheckpointUnreadable && facts.VersionID != "" {
 		return false, fmt.Sprintf("Checkpoint %s on source runner %s is unreadable; restore and verify source before recovery", facts.AttemptID, facts.CheckpointMachine)
 	}
 	if checkpoint != nil && (checkpoint.Availability == "missing" || checkpoint.Availability == "inaccessible" || checkpoint.Storage == "customer_store") {

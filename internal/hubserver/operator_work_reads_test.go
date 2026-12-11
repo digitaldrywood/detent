@@ -21,6 +21,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/artifact"
+	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/entryauthority"
 	"github.com/digitaldrywood/detent/internal/explain"
 	"github.com/digitaldrywood/detent/internal/gate"
@@ -30,6 +31,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
@@ -1556,4 +1558,127 @@ func operatorRefreshSearch(t *testing.T, f nativeFixture) {
 	t.Helper()
 	drainTestNativeBoard(t, f.service)
 	projectNativeItemPages(t, f.service, f.project.OrganizationID)
+}
+
+type fakeOperatorDetailStore struct {
+	attachment.DetailStore
+	read func(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error)
+}
+
+func (f fakeOperatorDetailStore) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+	return f.read(ctx, organization, ref)
+}
+
+func TestOperatorFailuresSkipsCorruptHistoricalAttempts(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	validRun := tracker.NativeRunData{
+		RunID:        "run_good",
+		AttemptID:    "attempt_good",
+		LeaseID:      "lease_good",
+		FencingToken: 2,
+		PolicyID:     "policy_example",
+		TerminalFailure: &tracker.NativeTerminalFailure{
+			Error:      "unit tests failed",
+			ErrorClass: "validation_failed",
+			ObservedAt: now,
+		},
+	}
+	validRaw, err := json.Marshal(validRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodRef := attachment.ArchiveReference{Key: "good-run", UncompressedSize: int64(len(validRaw))}
+	badRef := attachment.ArchiveReference{Key: "bad-run", UncompressedSize: 64}
+
+	makeSnapshot := func(id, runID, leaseID string, fence int64, ref *attachment.ArchiveReference) hubrecords.TenantAttemptSnapshot {
+		return hubrecords.TenantAttemptSnapshot{
+			Attempt: leasestore.Attempt{
+				ID:             id,
+				OrganizationID: "org_example",
+				IssueID:        1,
+				LeaseID:        leaseID,
+				FencingToken:   fence,
+				RunID:          runID,
+				Status:         "failed",
+				StartedAt:      now.Add(-time.Minute),
+				UpdatedAt:      now,
+			},
+			Lease: leasestore.Lease{
+				LeaseID:      leaseID,
+				FencingToken: fence,
+				RenewedAt:    now.Add(-time.Minute),
+				ExpiresAt:    now.Add(time.Minute),
+			},
+			Event:   eventstore.Event{OrganizationID: "org_example", ProjectID: "proj_example", WorkItemID: "wi_example", AttemptID: id},
+			Payload: ref,
+		}
+	}
+
+	history := runtimeFailureRows{
+		rows: []leasestore.AttemptFailureRow{
+			{AttemptID: "attempt_bad", StartedAt: now.Add(-2 * time.Minute), UpdatedAt: now.Add(-time.Minute)},
+			{AttemptID: "attempt_good", StartedAt: now.Add(-time.Minute), UpdatedAt: now},
+		},
+		legacy: map[string]hubrecords.TenantAttemptSnapshot{
+			"attempt_bad":  makeSnapshot("attempt_bad", "run_bad", "lease_bad", 1, &badRef),
+			"attempt_good": makeSnapshot("attempt_good", "run_good", "lease_good", 2, &goodRef),
+		},
+	}
+
+	for _, tc := range []struct {
+		name        string
+		badErr      error
+		wantErr     error
+		wantPartial bool
+		wantCount   int
+	}{
+		{
+			name:        "corrupt historical attempt is skipped with partial",
+			badErr:      artifact.ErrIntegrity,
+			wantPartial: true,
+			wantCount:   1,
+		},
+		{
+			name:        "missing historical attempt is skipped with partial",
+			badErr:      artifact.ErrMissing,
+			wantPartial: true,
+			wantCount:   1,
+		},
+		{
+			name:    "transient storage error aborts read",
+			badErr:  artifact.ErrStorage,
+			wantErr: artifact.ErrStorage,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			service := &Service{
+				config: Config{
+					Clock: func() time.Time { return now },
+					RunDetails: fakeOperatorDetailStore{
+						read: func(_ context.Context, _ string, ref attachment.ArchiveReference) ([]byte, error) {
+							if ref.Key == badRef.Key {
+								return nil, tc.badErr
+							}
+							return validRaw, nil
+						},
+					},
+				},
+			}
+			failures, partial, err := service.operatorFailures(t.Context(), "wi_example", history, now)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("operatorFailures error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				return
+			}
+			if partial != tc.wantPartial {
+				t.Fatalf("operatorFailures partial = %t, want %t", partial, tc.wantPartial)
+			}
+			if len(failures) != tc.wantCount || failures[0].AttemptID != "attempt_good" {
+				t.Fatalf("operatorFailures = %#v, want %d failure for attempt_good", failures, tc.wantCount)
+			}
+		})
+	}
 }

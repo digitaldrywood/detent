@@ -117,6 +117,26 @@ func (e *nativeExecution) activeWorkerDead(now time.Time, observation *tracker.N
 	return nil, false, nil
 }
 
+func (e *nativeExecution) workerHasActiveChildren() bool {
+	e.workerLaunchMu.Lock()
+	if e.workerExited || e.worker == nil {
+		e.workerLaunchMu.Unlock()
+		return false
+	}
+	worker := *e.worker
+	e.workerLaunchMu.Unlock()
+	observed, err := observeAttemptWorkers([]procgroup.Identity{{
+		PID:       int(worker.PID),
+		GroupID:   int(worker.PGID),
+		StartedAt: worker.StartedAt,
+	}})
+	if err != nil || len(observed) != 1 {
+		return false
+	}
+	o := observed[0]
+	return o.Alive && !o.Stale && o.GroupObserved && o.ChildCount > 0
+}
+
 func (e *nativeExecution) confirmActiveWorkerStillLive(worker *tracker.NativeAttemptWorker, now time.Time) bool {
 	e.workerLaunchMu.Lock()
 	var sameWorker bool
@@ -208,6 +228,32 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 		if !deadline.IsZero() && now.Before(deadline) {
 			e.mu.Unlock()
 			return executioncontract.ExecutionState{Override: 1}, nil
+		}
+		if controller && !pending && !outage && !workerExited {
+			e.mu.Unlock()
+			if e.workerHasActiveChildren() {
+				return executioncontract.ExecutionState{Override: 1}, nil
+			}
+			if !e.mu.TryLock() {
+				return executioncontract.ExecutionState{Override: 1}, nil
+			}
+			pending = e.pending != nil || e.data.Outcome != ""
+			prepared = e.preparedOutcome != ""
+			if !pending && !prepared {
+				e.mu.Unlock()
+				return executioncontract.ExecutionState{Override: 1}, nil
+			}
+			observation = nil
+			if e.data.Runtime != nil {
+				runtime := *e.data.Runtime
+				observation = &runtime
+			}
+			outage = !e.completionOutageDeadline.IsZero()
+			deadline = e.completionDeadline(observation)
+			if !deadline.IsZero() && now.Before(deadline) {
+				e.mu.Unlock()
+				return executioncontract.ExecutionState{Override: 1}, nil
+			}
 		}
 		var err error
 		var finished bool
