@@ -1517,7 +1517,9 @@ func recordSelectionFixtureAttempt(t *testing.T, f nativeFixture, r runnerFixtur
 
 func updateSelectionFixtureBody(t *testing.T, f nativeFixture, item tracker.NativeIssue, body string) tracker.NativeIssue {
 	t.Helper()
-	return writeSelectionFixtureRecord(t, f, item.WorkItemID, func(_ tenantstore.Writer, _ *corestore.WorkItem, snapshot *tracker.NativeIssue) error {
+	return writeSelectionFixtureRecord(t, f, item.WorkItemID, func(_ tenantstore.Writer, row *corestore.WorkItem, snapshot *tracker.NativeIssue) error {
+		key := "body-" + body
+		row.BodyObjectKey = &key
 		snapshot.Body = body
 		return nil
 	})

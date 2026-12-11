@@ -338,6 +338,7 @@ func TestHubOwnedBlockedRecoveryR2LegacyInstanceCommand(t *testing.T) {
 		t.Run(command, func(t *testing.T) {
 			f := newDispatchGuardFixture(t)
 			configureHubOwnedBlockedRecovery(t, f)
+			f.checkpoint = &tracker.NativeCheckpoint{Resume: "fresh_checkout", Storage: "local_only", Availability: "available", WorktreeState: "clean", ExternalEffect: "none", EffectState: "none"}
 			f.succeed(t, &tracker.NativeDisposition{Status: workpad.StatusBlocked, Blockers: true, BlockerEvidence: []workpad.Blocker{
 				{Owner: workpad.BlockerOwnerInstance, Ref: "instance:check-barrier", Reason: "Barrier failed on this host", Unverifiable: true},
 			}})

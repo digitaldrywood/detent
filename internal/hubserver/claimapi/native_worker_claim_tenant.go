@@ -1737,9 +1737,11 @@ func (d Deps) HydrateNativeClaimPlan(ctx context.Context, scope hubscope.NativeS
 		}
 	}
 	if NativeClaimAnswerRequired(plan) && plan.LatestAttempt.ClaimDisposition == nil {
-		d.Logger.WarnContext(ctx, "native claim candidate isolated missing claim disposition",
-			"organization_id", scope.Organization, "project_id", scope.Project,
-			"work_item_id", plan.Candidate.WorkItemID, "attempt_id", plan.LatestAttempt.ID)
+		if d.Logger != nil {
+			d.Logger.WarnContext(ctx, "native claim candidate isolated missing claim disposition",
+				"organization_id", scope.Organization, "project_id", scope.Project,
+				"work_item_id", plan.Candidate.WorkItemID, "attempt_id", plan.LatestAttempt.ID)
+		}
 		return hubrecords.NativeClaimPlan{}, errMissingClaimDisposition
 	}
 	var err error
