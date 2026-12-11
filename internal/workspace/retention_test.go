@@ -1405,8 +1405,8 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 			editedWorkerTmpInput    = "unpublished worker-tmp edit\n"
 		)
 		trackedDetentFiles := map[string]string{
-			filepath.Join(".detent", "notes.md"):             "published human note\n",
-			filepath.Join(".detent", "tmp", "input.txt"):     publishedTmpInput,
+			filepath.Join(".detent", "notes.md"):                "published human note\n",
+			filepath.Join(".detent", "tmp", "input.txt"):        publishedTmpInput,
 			filepath.Join(".detent", "worker-tmp", "input.txt"): publishedWorkerTmpInput,
 		}
 		for rel, content := range trackedDetentFiles {
