@@ -38,9 +38,18 @@ func TestCheckHarnessHygiene(t *testing.T) {
 			name: "prohibitions and migration notes pass cleanly",
 			cfg:  workflowconfig.Default(),
 			files: []InstructionFile{
-				{path: "AGENTS.md", text: "Never use RoundBlocked.\nDo not rely on an AI round verdict or go_test_receipts.\n", bytes: 80},
+				{path: "AGENTS.md", text: "Never use RoundBlocked.\nDo not rely on an AI round verdict or go_test_receipts.\nRoundBlocked is deprecated.\n", bytes: 108},
 			},
 			wantStatus: OK,
+		},
+		{
+			name: "mixed clauses directing deprecated usage are still flagged",
+			cfg:  workflowconfig.Default(),
+			files: []InstructionFile{
+				{path: "AGENTS.md", text: "Use RoundBlocked to avoid repeated retries.\nDo not retry, use AI round verdict.\n", bytes: 80},
+			},
+			wantStatus: Warn,
+			wantDetail: []string{"roundblocked", "ai round verdict"},
 		},
 		{
 			name: "deprecated round verdict and missing review backend",

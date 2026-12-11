@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -125,12 +126,22 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			wantStatus: OK,
 		},
 		{
-			name: "missing source root warns instead of reporting verified clean",
-			mutate: func(_ *testing.T, root string, project *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
-				missing := filepath.Join(root, "does-not-exist")
-				project.Workdir = missing
-				wf.Config.Workspace.SourceRoot = missing
-				wf.Config.Workspace.Root = missing
+			name: "unreadable pinned revision reports unavailable source without substituting checkout detent.yaml",
+			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				writeRepoFile(t, root, "detent.yaml", "schema: 1\nround_blocked: true\n")
+				wf.Definition.Revision = "deadbeef"
+				wf.Definition.ConfigPath = "deadbeef:detent.yaml"
+				wf.DefinitionSources = nil
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryConfig},
+			wantSubstrings: []string{"selected pinned configuration", "could not be read"},
+			wantAbsent:     []string{"round_blocked"},
+		},
+		{
+			name: "missing explicit source_root warns instead of falling back to unrelated workdir",
+			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				wf.Config.Workspace.SourceRoot = filepath.Join(root, "does-not-exist")
 			},
 			wantStatus:     Warn,
 			wantCategories: []string{idiomCategoryConfig},
@@ -177,12 +188,34 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			wantSubstrings: []string{"GitHub PR CI polling"},
 		},
 		{
-			name: "make -C, -f, includes, and pattern rules resolve without false warnings",
+			name: "make -C, multiple -f, includes, pattern rules, cd, and comments resolve cleanly",
 			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				writeRepoFile(t, root, "Makefile", "base:\n\t@true\n")
+				writeRepoFile(t, root, "extra.mk", "extra:\n\t@true\n")
 				writeRepoFile(t, root, "sub/Makefile", "include extra.mk\ncheck-%:\n\t@true\n")
 				writeRepoFile(t, root, "sub/extra.mk", "verify:\n\t@true\n")
-				wf.Config.Gate.Run = "make -C sub verify && make -C sub check-fast"
-				wf.Prompt = "Run `make -C sub -f Makefile verify`."
+				wf.Config.Gate.Run = "make -f Makefile -f extra.mk base extra # run both"
+				wf.Prompt = "Run `cd sub && make verify` and `make -C sub check-fast`."
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "bare make -j does not swallow target and dynamic prefix does not hide later make missing",
+			mutate: func(_ *testing.T, _ string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				wf.Config.Gate.Run = "make -j missing-target"
+				wf.Prompt = "Run `echo $USER && make missing-prompt-target`."
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryGate},
+			wantSubstrings: []string{"missing-target", "missing-prompt-target"},
+		},
+		{
+			name: "external makefile include is treated as unverifiable instead of reading outside root",
+			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				outside := t.TempDir()
+				writeRepoFile(t, outside, "ext.mk", "ext-target:\n\t@true\n")
+				writeRepoFile(t, root, "Makefile", "include "+filepath.Join(outside, "ext.mk")+"\n")
+				wf.Config.Gate.Run = "make ext-target"
 			},
 			wantStatus: OK,
 		},
@@ -240,11 +273,43 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 				*files = []InstructionFile{
 					{
 						path: filepath.Join(root, "AGENTS.md"),
-						text: "Never use RoundBlocked.\nDo not rely on an AI round verdict or go_test_receipts.\nDeprecated local orchestrator workflows were removed.\n",
+						text: "Never use RoundBlocked.\nDo not rely on an AI round verdict or go_test_receipts.\nDeprecated local orchestrator workflows were removed.\nRoundBlocked is retired.\n",
 					},
 				}
 			},
 			wantStatus: OK,
+		},
+		{
+			name: "mixed clauses directing deprecated usage are flagged",
+			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
+				*files = []InstructionFile{
+					{
+						path: filepath.Join(root, "AGENTS.md"),
+						text: "Use RoundBlocked to avoid repeated retries.\nDo not retry, use AI round verdict.\n",
+					},
+				}
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryInstructions},
+			wantSubstrings: []string{"roundblocked", "ai round verdict"},
+		},
+		{
+			name: "nested gitignore and globstar patterns respected in git repo while missing dot-paths reported",
+			mutate: func(t *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
+				initGitRepo(t, root)
+				writeRepoFile(t, root, ".gitignore", "**/bundle/**\n")
+				writeRepoFile(t, root, "sub/.gitignore", "generated/\n")
+				*files = []InstructionFile{
+					{
+						path: filepath.Join(root, "AGENTS.md"),
+						text: "Ignored: `sub/generated/a.rs`, `pkg/a/bundle/out/a.rs`. Missing: `./tools.v2/main.rs`, `README.en.md`, `internal/admission/manager.go`.",
+					},
+				}
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryInstructions},
+			wantSubstrings: []string{"tools.v2/main.rs", "README.en.md", "internal/admission/manager.go"},
+			wantAbsent:     []string{"sub/generated/a.rs", "pkg/a/bundle/out/a.rs"},
 		},
 		{
 			name: "instruction contradictions and cross-language or root stale paths flagged",
@@ -348,6 +413,9 @@ func TestCheckProjectIdiomAlignmentOnCurrentWorktree(t *testing.T) {
 		Workflow: filepath.Join(repoRoot, "WORKFLOW.md"),
 	}
 	files, _ := InstructionFiles(t.Context(), repoRoot, wf.Prompt, project.Workflow)
+	if len(files) == 0 {
+		t.Fatalf("expected instruction files to be loaded from %s", repoRoot)
+	}
 	check := CheckProjectIdiomAlignment(t.Context(), "detent", project, wf, files)
 	if check.Status == Fail {
 		t.Fatalf("idiom alignment check must be non-blocking, got FAIL: %+v", check)
@@ -361,8 +429,13 @@ func TestCheckProjectIdiomAlignmentOnCurrentWorktree(t *testing.T) {
 		}
 		t.Logf("worktree finding: [%s] %s: %s", finding.Category, finding.Source, finding.Issue)
 	}
-	if !strings.Contains(check.Detail, "internal/admission/manager.go") {
-		t.Fatalf("expected worktree audit to flag stale AGENTS.md path internal/admission/manager.go, got detail=%q", check.Detail)
+}
+
+func initGitRepo(t *testing.T, root string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "git", "-C", root, "init", "-q")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init %s: %v (%s)", root, err, string(out))
 	}
 }
 
