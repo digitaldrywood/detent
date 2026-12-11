@@ -52,6 +52,7 @@ func versionHasDurableSource(organization tracker.OrganizationID, row eventstore
 func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, project tracker.ProjectID, item corestore.WorkItem) (hubrecords.ClaimSourceFacts, error) {
 	facts := hubrecords.ClaimSourceFacts{Loaded: true}
 	var snapshot hubrecords.TenantAttemptSnapshot
+	var version *eventstore.Version
 	err := deps.Repository.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
 		if workspace, err := r.IsWorkspaceWorkItem(ctx, project, item.NativeID); err != nil || workspace {
 			return err
@@ -80,8 +81,9 @@ func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, p
 			if err != nil {
 				return err
 			}
+			version = &row
 			facts.ChangeID, facts.VersionID = change.ID, row.ID
-			if versionHasDurableSource(organization, row) {
+			if versionHasDurableSource(organization, row) && deps.Details == nil {
 				facts.VersionStored = true
 				return nil
 			}
@@ -129,6 +131,17 @@ func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, p
 	})
 	if err != nil {
 		return facts, err
+	}
+	if version != nil && versionHasDurableSource(organization, *version) && deps.Details != nil {
+		facts.VersionStored, err = VersionStored(ctx, deps.Details, organization, *version)
+		if err != nil {
+			return facts, err
+		}
+		if facts.VersionStored {
+			facts.VersionMachine, facts.VersionRunner = "", ""
+			facts.CheckpointMachine, facts.CheckpointRunner = "", ""
+			return facts, nil
+		}
 	}
 	if facts.VersionStored {
 		return facts, nil

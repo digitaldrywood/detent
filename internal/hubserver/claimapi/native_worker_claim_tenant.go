@@ -127,21 +127,38 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 	}
 	now := d.Now().UTC()
 	if request.WorkItemID == "" {
-		var after claimstore.CandidateCursor
+		contKey := localContinuationKey{
+			organization: scope.Organization,
+			project:      scope.Project,
+			runnerID:     scope.Credential.Runner.RunnerID,
+			policyID:     request.PolicyID,
+		}
+		after, resumed := claimContinuations.getLocal(contKey)
 		var descriptor *policy.Descriptor
 		var budgetRefusal, providerRefusal error
 		placement := &hubrecords.ClaimPlacementSnapshot{}
-		for range nativeClaimScanMaxPages {
+		foreignEmpty := false
+		for pageIdx := range nativeClaimScanMaxPages {
 			scan, err := d.readNativeClaimCandidatesAfter(ctx, scope, request, now, after)
 			if err != nil {
 				return leasestore.Lease{}, err
 			}
 			if scan.Replay != nil {
+				claimContinuations.clearLocal(contKey)
 				plan, err := d.HydrateNativeClaimPlan(ctx, scope, request, now, *scan.Replay, nil)
 				if err != nil {
 					return leasestore.Lease{}, err
 				}
 				return d.ClaimNativeIssueTenantWithPlan(ctx, scope, request, ttl, now, plan, nil)
+			}
+			if scan.PageCount == 0 && resumed && pageIdx == 0 {
+				claimContinuations.clearLocal(contKey)
+				after = claimstore.CandidateCursor{}
+				resumed = false
+				scan, err = d.readNativeClaimCandidatesAfter(ctx, scope, request, now, after)
+				if err != nil {
+					return leasestore.Lease{}, err
+				}
 			}
 			for _, rows := range scan.Plans {
 				candidate := rows.Candidate
@@ -187,22 +204,32 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 						"runner_id", scope.Credential.Runner.RunnerID, "reason", skipReason)
 					continue
 				}
-				outranked, err := d.nativeClaimOutranked(ctx, scope, candidateRequest, plan, now)
-				if err != nil {
-					return leasestore.Lease{}, err
-				}
-				if outranked {
-					return leasestore.Lease{}, ErrNoClaimableWork
+				if !foreignEmpty {
+					foreignResult, err := d.nativeClaimOutrankedResult(ctx, scope, candidateRequest, plan, now)
+					if err != nil {
+						return leasestore.Lease{}, err
+					}
+					if foreignResult.outranked || foreignResult.incomplete {
+						return leasestore.Lease{}, ErrNoClaimableWork
+					}
+					if foreignResult.empty {
+						foreignEmpty = true
+					}
 				}
 				lease, err := d.claimNativeIssueTenantWithPlan(ctx, scope, candidateRequest, ttl, now, plan, nil, false)
 				if errors.Is(err, errClaimHostSlotTaken) {
 					return leasestore.Lease{}, ErrNoClaimableWork
 				}
 				var refusal *hubapi.NativeError
-				if errors.As(err, &refusal) && refusal.Code == "provider_capacity" {
-					if _, ok := refusal.Details["monthly_budget"].(budget.MonthlyDecision); ok {
-						budgetRefusal = err
-						continue
+				if errors.As(err, &refusal) {
+					if refusal.Code == "host_capacity" || refusal.Code == "runner_capacity" {
+						return leasestore.Lease{}, err
+					}
+					if refusal.Code == "provider_capacity" {
+						if _, ok := refusal.Details["monthly_budget"].(budget.MonthlyDecision); ok {
+							budgetRefusal = err
+							continue
+						}
 					}
 				}
 				if IsProviderWait(err) {
@@ -212,12 +239,19 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 				if errors.Is(err, ErrNoClaimableWork) || errors.Is(err, tracker.ErrLeaseConflict) {
 					continue
 				}
+				if err == nil {
+					claimContinuations.clearLocal(contKey)
+				}
 				return lease, err
 			}
 			if scan.PageCount < NativeClaimCandidatePageSize || scan.PageNext.WorkItemID == "" {
+				claimContinuations.clearLocal(contKey)
 				break
 			}
 			after = scan.PageNext
+			if pageIdx == nativeClaimScanMaxPages-1 {
+				claimContinuations.setLocal(contKey, after)
+			}
 		}
 		if budgetRefusal != nil {
 			return leasestore.Lease{}, budgetRefusal
@@ -850,6 +884,9 @@ func (d Deps) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 			if err != nil {
 				return err
 			}
+			if err := d.ValidateRunnerVersion(machine.Version); err != nil {
+				return err
+			}
 			if machine.Capacity <= 0 {
 				return ProviderWait("host_capacity", "Runner host has no available execution slots")
 			}
@@ -875,6 +912,35 @@ func (d Deps) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 		}
 		if err := runnerauth.ValidateHostServicesBudget(identity.HostServices); err != nil {
 			return hubapi.NativePublicInvalid(err.Error())
+		}
+		if plan.Replay == nil {
+			runnerCapacity, projectCapacity, projectConfigured, err := RunnerClaimCapacity(identity, scope.Project, authoritativeNow)
+			if err != nil {
+				return err
+			}
+			machine, err := w.Machine(ctx, string(identity.MachineID))
+			if err != nil {
+				return err
+			}
+			if err := d.ValidateRunnerVersion(machine.Version); err != nil {
+				return err
+			}
+			if machine.Capacity <= 0 {
+				return ProviderWait("host_capacity", "Runner host has no available execution slots")
+			}
+			if runnerCapacity <= 0 || projectConfigured && projectCapacity <= 0 {
+				return ProviderWait("runner_capacity", "Runner has no available execution slots")
+			}
+			usage, err := w.ClaimCapacityUsage(ctx, machine.ID, identity.RunnerID, scope.Project, authoritativeNow)
+			if err != nil {
+				return err
+			}
+			if usage.Host >= machine.Capacity {
+				return errClaimHostSlotTaken
+			}
+			if usage.Runner >= int64(runnerCapacity) || projectConfigured && usage.Project >= int64(projectCapacity) {
+				return ProviderWait("runner_capacity", "Runner has no available execution slots")
+			}
 		}
 		if err := w.LockRelationshipGraph(ctx); err != nil {
 			return err

@@ -346,7 +346,7 @@ func TestRunnerAllowedProviderEligibility(t *testing.T) {
 				if scenario.contract == "checkpoints" {
 					claim.SessionID = "unclassified-checkpoints-no-inline-writes"
 					response := performHubAPIRequest(t, preferred.service, http.MethodPost, target.base+"/claims", r.redemption.Credential, claim)
-					requireNativeStatus(t, response, http.StatusConflict)
+					requireNativeStatus(t, response, http.StatusOK)
 					var remaining int
 					if err := usagePostgresAdmin(t, preferred.service).QueryRowContext(t.Context(), "SELECT count(*) FROM native_attempts WHERE organization_id=$1 AND project_id=$2 AND checkpoint_object_key IS NOT NULL AND checkpoint_preserves_source IS NULL", preferred.project.OrganizationID, preferred.project.ID).Scan(&remaining); err != nil {
 						t.Fatal(err)
@@ -475,13 +475,16 @@ func TestClaimSkipsInlineLegacySourceClassification(t *testing.T) {
 	cleanCheckpoint := func(index int) *tracker.NativeCheckpoint {
 		return &tracker.NativeCheckpoint{Resume: "fresh_checkout", WorktreeState: "clean", Storage: "local_only", Availability: "available", ExternalEffect: "none", EffectState: "none", HeadSHA: fmt.Sprintf("%040x", index)}
 	}
+	dirtyCheckpoint := &tracker.NativeCheckpoint{Resume: "resume_session", WorktreeState: "dirty", Storage: "local_only", Availability: "available", ExternalEffect: "none", EffectState: "none", HeadSHA: strings.Repeat("a", 40)}
 	for _, test := range []struct {
-		name      string
-		history   int
-		withReady bool
+		name           string
+		history        int
+		soleCopy       bool
+		durableVersion bool
 	}{
-		{name: "unclassified history does zero inline reads or writes", history: 10},
-		{name: "ready issue dispatches past unclassified history with zero checkpoint reads", history: 5, withReady: true},
+		{name: "clean legacy checkpoint dispatches with zero DB writebacks", history: 5},
+		{name: "sole-copy legacy checkpoint admits original runner and refuses other runner", history: 1, soleCopy: true},
+		{name: "superseding durable version dispatches on any runner with zero checkpoint reads", history: 3, soleCopy: true, durableVersion: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
@@ -490,19 +493,28 @@ func TestClaimSkipsInlineLegacySourceClassification(t *testing.T) {
 			r := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
 			r.enroll(t)
 			r.reportCapacity(t)
+			other := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+			other.enroll(t)
+			other.reportCapacity(t)
 			approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
 			issue := f.create(t, "legacy source history")
 			for index := range test.history {
-				recordSelectionFixtureAttempt(t, f, r, issue, "failed", cleanCheckpoint(index))
+				cp := cleanCheckpoint(index)
+				if test.soleCopy {
+					cp = dirtyCheckpoint
+				}
+				recordSelectionFixtureAttempt(t, f, r, issue, "failed", cp)
+			}
+			if test.soleCopy {
+				path := f.base + "/work-items/" + string(issue.WorkItemID) + "/changes"
+				response := performHubAPIRequest(t, f.service, http.MethodPost, path, f.token, tracker.CreateChange{Mutation: tracker.Mutation{IdempotencyKey: "legacy-chg"}, Title: "Legacy change"})
+				requireNativeStatus(t, response, http.StatusOK)
+				var change tracker.ChangeRequest
+				decodeHubResponse(t, response, &change)
+				cf := changeFixture{nativeFixture: f, issue: issue, change: change, path: path + "/" + change.ID}
+				cf.publish(t, "legacy-ver", "", test.durableVersion)
 			}
 			admin := usagePostgresAdmin(t, f.service)
-			var ready tracker.NativeIssue
-			if test.withReady {
-				ready = f.create(t, "ready without history")
-				if _, err := admin.ExecContext(t.Context(), "UPDATE issues SET native_created_at=$1 WHERE organization_id=$2 AND native_id=$3", now.Add(time.Second), f.project.OrganizationID, ready.WorkItemID); err != nil {
-					t.Fatal(err)
-				}
-			}
 			rows, err := admin.QueryContext(t.Context(), "UPDATE native_attempts SET checkpoint_preserves_source=NULL WHERE organization_id=$1 AND checkpoint_object_key IS NOT NULL RETURNING checkpoint_object_key", f.project.OrganizationID)
 			if err != nil {
 				t.Fatal(err)
@@ -525,23 +537,32 @@ func TestClaimSkipsInlineLegacySourceClassification(t *testing.T) {
 				}
 				return count
 			}
-			claim := func(session string) *httptest.ResponseRecorder {
-				return performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, tracker.NativeClaim{PolicyID: hubTestPolicy().ID, MachineID: r.binding.MachineID, SessionID: session, TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}})
+			claim := func(target runnerFixture, session string) *httptest.ResponseRecorder {
+				return performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", target.redemption.Credential, tracker.NativeClaim{PolicyID: hubTestPolicy().ID, MachineID: target.binding.MachineID, SessionID: session, TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}})
 			}
 			beforeReads := details.checkpointReads()
-			response := claim("hot-path-no-inline-classification")
-			if test.withReady {
+			if test.soleCopy && !test.durableVersion {
+				requireNativeStatus(t, claim(other, "other-runner-refused"), http.StatusConflict)
+				response := claim(r, "owner-runner-recovers")
 				requireNativeStatus(t, response, http.StatusOK)
 				var lease tracker.NativeLease
 				decodeHubResponse(t, response, &lease)
-				if lease.WorkItemID != ready.WorkItemID {
-					t.Fatalf("claimed %s, want %s", lease.WorkItemID, ready.WorkItemID)
+				if lease.WorkItemID != issue.WorkItemID {
+					t.Fatalf("claimed %s, want %s", lease.WorkItemID, issue.WorkItemID)
 				}
 			} else {
-				requireNativeStatus(t, response, http.StatusConflict)
-			}
-			if gotReads := details.checkpointReads() - beforeReads; gotReads != 0 {
-				t.Fatalf("claim hot path read %d checkpoint objects, want 0", gotReads)
+				response := claim(other, "any-runner-claims")
+				requireNativeStatus(t, response, http.StatusOK)
+				var lease tracker.NativeLease
+				decodeHubResponse(t, response, &lease)
+				if lease.WorkItemID != issue.WorkItemID {
+					t.Fatalf("claimed %s, want %s", lease.WorkItemID, issue.WorkItemID)
+				}
+				if test.durableVersion {
+					if gotReads := details.checkpointReads() - beforeReads; gotReads != 0 {
+						t.Fatalf("superseding durable version read %d checkpoint objects, want 0", gotReads)
+					}
+				}
 			}
 			if remaining := unknown(); remaining != test.history {
 				t.Fatalf("claim hot path mutated unknown checkpoints: got %d want %d", remaining, test.history)
@@ -948,21 +969,33 @@ func TestRunnerStatelessKeysetContinuationNoCursorWrites(t *testing.T) {
 	r.enroll(t)
 	r.reportCapacity(t)
 	approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
-	for index := range claimapi.NativeClaimCandidatePageSize + 5 {
+	for index := range 505 {
 		issue := f.create(t, fmt.Sprintf("ineligible prefix %d", index))
 		updateSelectionFixtureBody(t, f, issue, issue.Body+"\n<!-- detent:no-dispatch -->")
 	}
-	ready := f.create(t, "eligible after 105 ineligible prefix items")
+	ready := f.create(t, "eligible after 505 ineligible prefix items")
 	if _, err := usagePostgresAdmin(t, f.service).ExecContext(t.Context(), "UPDATE issues SET native_created_at = $1 WHERE native_id = $2", now.Add(time.Minute), ready.WorkItemID); err != nil {
 		t.Fatal(err)
 	}
 	request := tracker.NativeClaim{PolicyID: hubTestPolicy().ID, MachineID: r.binding.MachineID, SessionID: "stateless-keyset-1", TTLSeconds: 60, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability}}
-	response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, request)
-	requireNativeStatus(t, response, http.StatusOK)
-	var lease tracker.NativeLease
-	decodeHubResponse(t, response, &lease)
-	if lease.WorkItemID != ready.WorkItemID {
-		t.Fatalf("claimed %s, want %s", lease.WorkItemID, ready.WorkItemID)
+	claimed := false
+	for attempt := range 3 {
+		request.SessionID = fmt.Sprintf("stateless-keyset-%d", attempt)
+		response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, request)
+		if response.Code == http.StatusConflict {
+			continue
+		}
+		requireNativeStatus(t, response, http.StatusOK)
+		var lease tracker.NativeLease
+		decodeHubResponse(t, response, &lease)
+		if lease.WorkItemID != ready.WorkItemID {
+			t.Fatalf("claimed %s, want %s", lease.WorkItemID, ready.WorkItemID)
+		}
+		claimed = true
+		break
+	}
+	if !claimed {
+		t.Fatal("eligible item behind 505 rejected items was starved")
 	}
 	request.SessionID = "stateless-keyset-empty"
 	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, request), http.StatusConflict)
@@ -995,6 +1028,27 @@ func TestNativeClaimIsolatesMissingDispositionPoisonPill(t *testing.T) {
 		t.Fatal(err)
 	}
 	request := tracker.NativeClaim{PolicyID: hubTestPolicy().ID, MachineID: r.binding.MachineID, SessionID: "poison-pill-1", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}}
+	previewResp := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims/preview", r.redemption.Credential, tracker.NativeCapacityPreview{NativeClaim: request})
+	requireNativeStatus(t, previewResp, http.StatusOK)
+	var previewPage tracker.NativeCapacityPage
+	decodeHubResponse(t, previewResp, &previewPage)
+	for _, item := range previewPage.Items {
+		if item.WorkItemID == poison.WorkItemID {
+			t.Fatalf("preview included missing-disposition poison pill %s", poison.WorkItemID)
+		}
+	}
+	runtimeResp := performHubAPIRequest(t, f.service, http.MethodGet, f.base+"/work-items/"+string(poison.WorkItemID)+"/runtime", f.token, nil)
+	requireNativeStatus(t, runtimeResp, http.StatusOK)
+	var runtimeEvidence tracker.NativeRuntimeEvidence
+	decodeHubResponse(t, runtimeResp, &runtimeEvidence)
+	if runtimeEvidence.Scheduling.Outcome == "ready" {
+		t.Fatalf("explain/runtime reported ready for missing-disposition poison pill: %+v", runtimeEvidence.Scheduling)
+	}
+	for _, adm := range runtimeEvidence.Admission {
+		if adm.Outcome == "ready" {
+			t.Fatalf("runner admission reported ready for missing-disposition poison pill: %+v", adm)
+		}
+	}
 	response := performHubAPIRequest(t, f.service, http.MethodPost, f.base+"/claims", r.redemption.Credential, request)
 	requireNativeStatus(t, response, http.StatusOK)
 	var lease tracker.NativeLease
@@ -1013,47 +1067,93 @@ func TestRegisterNativeMachineScopedWakeupDoesNotWakeOtherProjects(t *testing.T)
 	second := newNativeFixture(t, first.service, first.project.OrganizationID, "unrelated-project")
 	runnerA := prepareRunner(t, first, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
 	runnerA.enroll(t)
+	runnerSameProject := prepareRunner(t, first, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+	runnerSameProject.enroll(t)
 	runnerB := prepareRunner(t, second, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
 	runnerB.enroll(t)
 	orgKey := claimapi.DispatchNotificationKey(first.project.OrganizationID)
 	projectAKey := claimapi.ProjectDispatchNotificationKey(first.project.OrganizationID, first.project.ID)
 	projectBKey := claimapi.ProjectDispatchNotificationKey(first.project.OrganizationID, second.project.ID)
 	runnerAKey := claimapi.RunnerDispatchNotificationKey(first.project.OrganizationID, runnerA.binding.RunnerID)
+	runnerSameKey := claimapi.RunnerDispatchNotificationKey(first.project.OrganizationID, runnerSameProject.binding.RunnerID)
 	runnerBKey := claimapi.RunnerDispatchNotificationKey(first.project.OrganizationID, runnerB.binding.RunnerID)
 
-	register := func(capacity int) {
+	register := func(capacity int, observedAt time.Time) {
 		t.Helper()
+		report := capacityReport(observedAt)
 		payload := map[string]any{
-			"id":                runnerA.binding.MachineID,
-			"hostname":          "host-a",
-			"display_name":      "Runner A",
-			"capacity":          capacity,
-			"version":           "test",
-			"backend_isolation": runnerA.redemption.BackendIsolation,
+			"id":                  runnerA.binding.MachineID,
+			"hostname":            "host-a",
+			"display_name":        "Runner A",
+			"capacity":            capacity,
+			"version":             "test",
+			"backend_isolation":   runnerA.redemption.BackendIsolation,
+			"provider_reports":    []providercapacity.Report{report},
+			"checkout_repository": "example-org/example-repo",
 		}
 		requireNativeStatus(t, performHubAPIRequest(t, first.service, http.MethodPost, first.base+"/machines/register", runnerA.redemption.Credential, payload), http.StatusOK)
 	}
-	register(2)
+	register(2, now)
 	orgBefore := first.service.notifications.Cursor(orgKey)
 	projectABefore := first.service.notifications.Cursor(projectAKey)
 	projectBBefore := first.service.notifications.Cursor(projectBKey)
 	runnerABefore := first.service.notifications.Cursor(runnerAKey)
+	runnerSameBefore := first.service.notifications.Cursor(runnerSameKey)
 	runnerBBefore := first.service.notifications.Cursor(runnerBKey)
 
-	register(2)
-	if first.service.notifications.Cursor(orgKey) != orgBefore || first.service.notifications.Cursor(projectAKey) != projectABefore || first.service.notifications.Cursor(runnerAKey) != runnerABefore {
-		t.Fatal("unchanged registration heartbeat sent dispatch wakeups")
+	register(2, now.Add(time.Second))
+	if first.service.notifications.Cursor(orgKey) != orgBefore || first.service.notifications.Cursor(projectAKey) != projectABefore || first.service.notifications.Cursor(runnerAKey) != runnerABefore || first.service.notifications.Cursor(runnerSameKey) != runnerSameBefore {
+		t.Fatal("identical registration with updated observation timestamp sent dispatch wakeups")
 	}
 
-	register(4)
+	register(4, now.Add(2*time.Second))
 	if first.service.notifications.Cursor(orgKey) != orgBefore {
-		t.Fatal("registration woke entire organization instead of affected project/runner")
+		t.Fatal("registration woke entire organization instead of affected runner")
+	}
+	if first.service.notifications.Cursor(projectAKey) != projectABefore || first.service.notifications.Cursor(runnerSameKey) != runnerSameBefore {
+		t.Fatal("runner-local registration woke another runner waiting in the same project")
 	}
 	if first.service.notifications.Cursor(projectBKey) != projectBBefore || first.service.notifications.Cursor(runnerBKey) != runnerBBefore {
 		t.Fatal("registration woke unrelated project or runner")
 	}
-	if first.service.notifications.Cursor(projectAKey) == projectABefore || first.service.notifications.Cursor(runnerAKey) == runnerABefore {
-		t.Fatal("changed registration did not wake affected project and runner")
+	if first.service.notifications.Cursor(runnerAKey) == runnerABefore {
+		t.Fatal("changed registration did not wake affected runner")
+	}
+}
+
+func TestRankedShortlistResumesPastNinetySixRejectedForeignItems(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
+	higher := newDefaultNativeFixture(t, Config{Clock: func() time.Time { return now }})
+	lower := newNativeFixture(t, higher.service, higher.project.OrganizationID, "lower-rank-project")
+	r := prepareRunnerForScope(t, higher, "organization", runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat)
+	r.enroll(t)
+	r.reportCapacity(t)
+	admin := usagePostgresAdmin(t, higher.service)
+	approveHubTestPolicy(t, higher.service, higher.base+"/policy", hubTestPolicy())
+	approveHubTestPolicy(t, higher.service, lower.base+"/policy", hubTestPolicy())
+	if _, err := admin.ExecContext(t.Context(), "UPDATE projects SET scheduling_rank = CASE WHEN id = $1 THEN 1 ELSE 2 END WHERE organization_id = $2", higher.project.ID, higher.project.OrganizationID); err != nil {
+		t.Fatal(err)
+	}
+	for index := range 96 {
+		issue := higher.create(t, fmt.Sprintf("higher rejected %d", index))
+		updateSelectionFixtureBody(t, higher, issue, issue.Body+"\n<!-- detent:no-dispatch -->")
+	}
+	ready97 := higher.create(t, "97th eligible higher-ranked item")
+	if _, err := admin.ExecContext(t.Context(), "UPDATE issues SET native_created_at = $1 WHERE native_id = $2", now.Add(time.Minute), ready97.WorkItemID); err != nil {
+		t.Fatal(err)
+	}
+	lower.create(t, "lower ready work")
+	claim := tracker.NativeClaim{PolicyID: hubTestPolicy().ID, MachineID: r.binding.MachineID, SessionID: "lower-attempt-1", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}}
+	requireNativeStatus(t, performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims", r.redemption.Credential, claim), http.StatusConflict)
+	claim.SessionID = "lower-attempt-2"
+	requireNativeStatus(t, performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims", r.redemption.Credential, claim), http.StatusConflict)
+	previewResp := performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims/preview", r.redemption.Credential, tracker.NativeCapacityPreview{NativeClaim: claim, CheckCapacity: true})
+	requireNativeStatus(t, previewResp, http.StatusOK)
+	var previewPage tracker.NativeCapacityPage
+	decodeHubResponse(t, previewResp, &previewPage)
+	if len(previewPage.Items) != 0 {
+		t.Fatalf("contested project preview returned %d items while higher project had ready work", len(previewPage.Items))
 	}
 }
 

@@ -2,6 +2,7 @@ package claimapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"reflect"
 	"slices"
@@ -236,19 +237,48 @@ func (d HTTPDeps) RegisterNativeMachine(c echo.Context) error {
 			return err
 		}
 		if request.WorkspaceCapabilities != nil {
-			dispatchChanged = true
+			if !dispatchChanged {
+				prevCaps, prevIso, err := w.RunnerWorkspaceReport(ctx, identity.RunnerID)
+				if errors.Is(err, corestore.ErrNotFound) {
+					dispatchChanged = true
+				} else if err != nil {
+					return err
+				} else if !reflect.DeepEqual(prevCaps, *request.WorkspaceCapabilities) || prevIso != request.WorkspaceIsolation {
+					dispatchChanged = true
+				}
+			}
 			if err := w.ReplaceRunnerWorkspaceReport(ctx, identity.RunnerID, *request.WorkspaceCapabilities, request.WorkspaceIsolation); err != nil {
 				return err
 			}
 		}
 		if request.Skills != nil {
-			dispatchChanged = true
+			if !dispatchChanged {
+				prevSkills, _, err := w.RunnerProjectSkills(ctx, scope.Project, identity.RunnerID, now, runnerstore.MaxProjectSkills)
+				if errors.Is(err, corestore.ErrNotFound) {
+					if len(*request.Skills) > 0 {
+						dispatchChanged = true
+					}
+				} else if err != nil {
+					return err
+				} else if !projectSkillsEqual(prevSkills, *request.Skills) {
+					dispatchChanged = true
+				}
+			}
 			if err := w.ReplaceRunnerProjectSkills(ctx, identity.RunnerID, scope.Project, *request.Skills, now); err != nil {
 				return err
 			}
 		}
 		if request.CheckoutRepository != nil {
-			dispatchChanged = true
+			if !dispatchChanged {
+				prevCheckout, err := w.RunnerCheckoutReport(ctx, identity.RunnerID, scope.Project)
+				if errors.Is(err, corestore.ErrNotFound) {
+					dispatchChanged = true
+				} else if err != nil {
+					return err
+				} else if prevCheckout.Repository != *request.CheckoutRepository {
+					dispatchChanged = true
+				}
+			}
 			if err := w.ReplaceRunnerCheckoutReport(ctx, runnerstore.CheckoutReport{OrganizationID: scope.Organization, RunnerID: identity.RunnerID, ProjectID: scope.Project, Repository: *request.CheckoutRepository, ReportedAt: now}); err != nil {
 				return err
 			}
@@ -258,7 +288,7 @@ func (d HTTPDeps) RegisterNativeMachine(c echo.Context) error {
 			return err
 		}
 		merged := runnerfleet.MergeRunnerProviderReports(previous, request.ProviderReports, now)
-		if !dispatchChanged && !reflect.DeepEqual(previous, merged) {
+		if !dispatchChanged && !providerReportsDispatchEqual(previous, merged) {
 			dispatchChanged = true
 		}
 		if err := w.ReplaceRunnerProviderReports(ctx, identity.RunnerID, merged); err != nil {
@@ -282,7 +312,6 @@ func (d HTTPDeps) RegisterNativeMachine(c echo.Context) error {
 	}
 	if dispatchChanged {
 		if d.NotifyDispatchKey != nil {
-			d.NotifyDispatchKey(ProjectDispatchNotificationKey(scope.Organization, scope.Project))
 			d.NotifyDispatchKey(RunnerDispatchNotificationKey(scope.Organization, snapshot.RunnerID))
 		} else if d.NotifyDispatch != nil {
 			d.NotifyDispatch(scope.Organization)
@@ -290,4 +319,30 @@ func (d HTTPDeps) RegisterNativeMachine(c echo.Context) error {
 	}
 	c.Response().Header().Set("Cache-Control", "no-store")
 	return c.JSON(http.StatusOK, snapshot)
+}
+
+func projectSkillsEqual(previous []runnerstore.ProjectSkill, incoming []skills.ProviderSkill) bool {
+	if len(previous) != len(incoming) {
+		return false
+	}
+	for i := range previous {
+		if previous[i].Skill != incoming[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func providerReportsDispatchEqual(left, right []providercapacity.Report) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		a, b := left[i], right[i]
+		a.ObservedAt, b.ObservedAt = time.Time{}, time.Time{}
+		if !reflect.DeepEqual(a, b) {
+			return false
+		}
+	}
+	return true
 }

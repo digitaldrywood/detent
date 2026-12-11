@@ -1,16 +1,20 @@
 package claimsource
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
-
+	"github.com/digitaldrywood/detent/internal/hubserver/artifactstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -148,5 +152,131 @@ func TestReadDurableHubSourceSkipsObjectStoreAndMachineAffinity(t *testing.T) {
 	}
 	if allowed, _ := Allowed(facts, "machine_any", "runner_any"); !allowed {
 		t.Fatal("Allowed() rejected unrelated runner despite durable Hub source")
+	}
+}
+
+type corruptBundleReader struct {
+	durableSourceFakeReader
+	leasestore.CheckpointAttemptReader
+	hubrecords.AttemptArchiveReader
+	attempt  leasestore.Attempt
+	lease    leasestore.Lease
+	runner   string
+	archives map[string]artifactstore.ArchiveObject
+}
+
+func (r corruptBundleReader) ArchiveObjectByKey(_ context.Context, key string) (artifactstore.ArchiveObject, error) {
+	if obj, ok := r.archives[key]; ok {
+		return obj, nil
+	}
+	return artifactstore.ArchiveObject{}, corestore.ErrNotFound
+}
+
+func (r corruptBundleReader) Attempt(context.Context, string) (leasestore.Attempt, error) {
+	return r.attempt, nil
+}
+
+func (r corruptBundleReader) SourceCheckpointAttempt(context.Context, int64) (leasestore.Attempt, error) {
+	return r.attempt, nil
+}
+
+func (r corruptBundleReader) Lease(context.Context, string) (leasestore.Lease, error) {
+	return r.lease, nil
+}
+
+func (r corruptBundleReader) RunnerForLease(context.Context, string) (runnerstore.Identity, error) {
+	return runnerstore.Identity{RunnerID: r.runner}, nil
+}
+
+func (r corruptBundleReader) LatestRunEvent(context.Context, tracker.ProjectID, string) (eventstore.Event, error) {
+	return eventstore.Event{}, nil
+}
+
+type missingBundleDetailStore struct {
+	attachment.DetailStore
+	payloadKey string
+	payload    []byte
+}
+
+func (s missingBundleDetailStore) ReadDetail(_ context.Context, _ string, ref attachment.ArchiveReference) ([]byte, error) {
+	if ref.Key == s.payloadKey {
+		return s.payload, nil
+	}
+	return nil, artifact.ErrMissing
+}
+
+func TestReadCorruptDurableBundleFallsBackToLocalCheckpoint(t *testing.T) {
+	t.Parallel()
+	versionID := "ver_corrupt"
+	org := tracker.OrganizationID("org_example")
+	project := tracker.ProjectID("prj_example")
+	var encoder attachment.ArchiveEncoder
+	bundleRef, _, err := encoder.Prepare(string(org), 1, bytes.NewReader([]byte("real-bundle-bytes")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verJSON, err := json.Marshal(tracker.ChangeVersion{
+		ID:       versionID,
+		ChangeID: "chg_1",
+		ChangeVersionInput: tracker.ChangeVersionInput{
+			Source: &tracker.ChangeSource{Format: "git_bundle", BundleSHA256: bundleRef.SHA256, Bytes: bundleRef.UncompressedSize},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadRef, _, err := encoder.Prepare(string(org), 1, bytes.NewReader(verJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpointRef, _, err := encoder.Prepare(string(org), 1, bytes.NewReader([]byte(`{"schema":1}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpointKey := checkpointRef.Key
+	reader := corruptBundleReader{
+		durableSourceFakeReader: durableSourceFakeReader{
+			change: eventstore.Change{ID: "chg_1", CurrentVersionID: &versionID},
+			version: eventstore.Version{
+				OrganizationID:      org,
+				ID:                  versionID,
+				ChangeID:            "chg_1",
+				AttemptID:           "att_1",
+				PayloadObjectKey:    payloadRef.Key,
+				PayloadSHA256:       payloadRef.SHA256,
+				PayloadBytes:        payloadRef.CompressedSize,
+				PayloadContentBytes: payloadRef.UncompressedSize,
+				SourceObjectKey:     bundleRef.Key,
+				SourceSHA256:        bundleRef.SHA256,
+				SourceBytes:         bundleRef.CompressedSize,
+				SourceContentBytes:  bundleRef.UncompressedSize,
+			},
+		},
+		attempt: leasestore.Attempt{ID: "att_1", OrganizationID: org, IssueID: 7, LeaseID: "lease_1", PayloadObjectKey: checkpointRef.Key, CheckpointObjectKey: &checkpointKey},
+		lease:   leasestore.Lease{LeaseID: "lease_1", MachineID: "machine_owner"},
+		runner:  "runner_owner",
+		archives: map[string]artifactstore.ArchiveObject{
+			checkpointRef.Key: {OrganizationID: org, Reference: checkpointRef},
+		},
+	}
+	deps := Deps{
+		Repository: durableSourceFakeRepo{reader: reader},
+		Details:    missingBundleDetailStore{payloadKey: payloadRef.Key, payload: verJSON},
+		Checkpoint: func(context.Context, hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error) {
+			return &tracker.NativeCheckpoint{Storage: "local_only", Availability: "available", WorktreeState: "dirty"}, nil
+		},
+	}
+	facts, err := Read(t.Context(), deps, org, project, corestore.WorkItem{ID: 7, NativeID: "wi_1"})
+	if err != nil {
+		t.Fatalf("Read() error = %v", err)
+	}
+	if facts.VersionStored {
+		t.Fatal("Read() marked missing bundle as VersionStored=true")
+	}
+	if allowed, _ := Allowed(facts, "machine_owner", "runner_owner"); !allowed {
+		t.Fatal("Allowed() refused original owner with usable local checkpoint")
+	}
+	if allowed, _ := Allowed(facts, "machine_other", "runner_other"); allowed {
+		t.Fatal("Allowed() admitted unrelated runner when referenced bundle was missing")
 	}
 }

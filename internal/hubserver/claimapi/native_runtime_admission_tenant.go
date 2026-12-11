@@ -344,8 +344,16 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 			}
 		}
 		landingClaimable := d.LandingClaimable("Merging", evidence.Change)
+		evalPlan := plan
+		if answeredPlan.SnapshotLoaded {
+			evalPlan.Candidate = answeredPlan.Candidate
+			evalPlan.Item = answeredPlan.Item
+			evalPlan.LatestAttempt = answeredPlan.LatestAttempt
+			evalPlan.LatestAttemptFound = answeredPlan.LatestAttemptFound
+			evalPlan.LandingPending = answeredPlan.LandingPending
+		}
 		sharedDecision := EvaluateCandidateEligibility(CandidateEligibilityInput{
-			Plan:                     plan,
+			Plan:                     evalPlan,
 			Contract:                 contract,
 			RunnerID:                 runner.RunnerID,
 			MachineID:                string(runner.MachineID),
@@ -356,7 +364,7 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 			LandingReady:             landingClaimable,
 			LandingCapacityChecked:   landingRequired && !landingReady && landingLimit != d.LandingCapacityUnknown,
 			LandingCapacityAvailable: landingReady,
-			SkipDispositionCheck:     true,
+			SkipDispositionCheck:     !answeredPlan.SnapshotLoaded,
 		})
 		switch {
 		case nonExecutable != "":
@@ -386,6 +394,8 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 			if dependencyPartial {
 				entry.Unavailable = append(entry.Unavailable, "unresolved_dependencies")
 			}
+		case !sharedDecision.Eligible && sharedDecision.ReasonCode == "missing_claim_disposition":
+			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", sharedDecision.ReasonCode, sharedDecision.Reason
 		case answered != nil:
 			entry.Outcome, entry.ReasonCode, entry.Reason, entry.AnsweredExclusion = "skipped", "no_claimable_work", nativeAnsweredExclusionReason(*answered), answered
 			entry.Unavailable = append(entry.Unavailable, "other_native_candidate_exclusions")

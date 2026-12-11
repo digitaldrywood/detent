@@ -58,18 +58,39 @@ type shortlistCandidate struct {
 	plan    hubrecords.NativeClaimPlan
 }
 
+type shortlistResult struct {
+	outranked  bool
+	incomplete bool
+	empty      bool
+}
+
 func (d Deps) nativeClaimOutranked(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, plan hubrecords.NativeClaimPlan, now time.Time) (bool, error) {
+	result, err := d.nativeClaimOutrankedResult(ctx, scope, request, plan, now)
+	if err != nil {
+		return false, err
+	}
+	return result.outranked || result.incomplete, nil
+}
+
+func (d Deps) nativeClaimOutrankedResult(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, plan hubrecords.NativeClaimPlan, now time.Time) (shortlistResult, error) {
 	if plan.Replay != nil || slices.Contains(request.Capabilities, tracker.NativeWorkspaceCapability) || scope.Credential.Runner.RunnerID == "" {
-		return false, nil
+		return shortlistResult{empty: true}, nil
 	}
 	repository, ok := d.Repository.(tenantstore.SnapshotRepository)
 	if !ok {
-		return false, hubapi.NativeRunEventStorageUnavailable()
+		return shortlistResult{}, hubapi.NativeRunEventStorageUnavailable()
 	}
-	var after claimstore.RankedShortlistCursor
+	contKey := shortlistContinuationKey{
+		organization: scope.Organization,
+		project:      scope.Project,
+		runnerID:     scope.Credential.Runner.RunnerID,
+		targetItem:   plan.Candidate.WorkItemID,
+	}
+	after, resumed := claimContinuations.getShortlist(contKey)
 	providerAvailable := make(map[string]bool)
 	projectContexts := make(map[tracker.ProjectID]*shortlistProjectContext)
-	for range nativeShortlistMaxPages {
+	anySeen := false
+	for pageIdx := range nativeShortlistMaxPages {
 		var identity runnerstore.Identity
 		var reports []providercapacity.Report
 		var machine leasestore.Machine
@@ -125,6 +146,7 @@ func (d Deps) nativeClaimOutranked(ctx context.Context, scope hubscope.NativeSco
 			if pageCount == 0 {
 				return nil
 			}
+			anySeen = true
 			byProject := make(map[tracker.ProjectID][]claimstore.Candidate)
 			projectOrder := make([]tracker.ProjectID, 0)
 			for _, item := range page.Items {
@@ -235,23 +257,34 @@ func (d Deps) nativeClaimOutranked(ctx context.Context, scope hubscope.NativeSco
 			return nil
 		})
 		if err != nil {
-			return false, err
+			return shortlistResult{}, err
 		}
 		if pageCount == 0 {
-			return false, nil
+			claimContinuations.clearShortlist(contKey)
+			return shortlistResult{empty: !anySeen && !resumed}, nil
 		}
 		for _, entry := range shortlist {
 			claimable, err := d.shortlistCandidateEligible(ctx, entry.project, entry.plan, request, identity, machine, reports, providerAvailable, now)
-			if err != nil || claimable {
-				return claimable, err
+			if err != nil {
+				return shortlistResult{}, err
+			}
+			if claimable {
+				claimContinuations.clearShortlist(contKey)
+				return shortlistResult{outranked: true}, nil
 			}
 		}
 		if pageCount < nativeShortlistPageSize {
-			return false, nil
+			claimContinuations.clearShortlist(contKey)
+			return shortlistResult{}, nil
 		}
 		after = pageNext
+		if pageIdx == nativeShortlistMaxPages-1 {
+			claimContinuations.setShortlist(contKey, after)
+			return shortlistResult{incomplete: true}, nil
+		}
 	}
-	return false, nil
+	claimContinuations.clearShortlist(contKey)
+	return shortlistResult{}, nil
 }
 
 func (d Deps) shortlistCandidateEligible(ctx context.Context, pctx *shortlistProjectContext, rows hubrecords.NativeClaimPlan, request tracker.NativeClaim, identity runnerstore.Identity, machine leasestore.Machine, reports []providercapacity.Report, providerAvailable map[string]bool, now time.Time) (bool, error) {
