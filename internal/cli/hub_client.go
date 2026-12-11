@@ -296,6 +296,7 @@ func newHubScheduling(ctx context.Context, cfg globalconfig.Config, version stri
 			return view
 		}
 		view = setupOptions.applyProjectConfiguration(ctx, local, *desired)
+		projects.invalidateRetentionMembership()
 		if !view.Applied && view.Constraint != "" {
 			if previous := client.CurrentProjectConfiguration(tracker.ProjectID(id)); previous != nil && view.EffectivePolicy != nil && previous.EffectivePolicy != nil && view.EffectivePolicy.ID == previous.EffectivePolicy.ID && view.Registered == previous.Registered && view.RuntimeRegistered == previous.Registered && view.Paused == previous.Paused && view.Draining == previous.Draining && view.AllowLocalBinding == previous.AllowLocalBinding {
 				view.ConfigRevision = previous.ConfigRevision

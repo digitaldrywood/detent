@@ -1050,4 +1050,435 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 	if _, err := os.Stat(samePrefixBorrowed); err != nil {
 		t.Fatalf("same-prefix borrowed checkout did not survive full lifecycle: %v", err)
 	}
+
+	t.Run("preserves clone adopted by second project while sweep waits on common-dir lock", func(t *testing.T) {
+		subBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		subOrigin := initRetentionOriginRepo(t, filepath.Join(subBase, "origin"))
+		subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+		if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		const (
+			sharedRepo = "example-org/shared-adopt"
+			sharedURL  = "https://github.com/" + sharedRepo + ".git"
+		)
+
+		var subMu sync.Mutex
+		subAssigned := []tracker.ProjectID{"prj_adopt_a"}
+		subIdentityDir := filepath.Join(subBase, "identity")
+		if err := os.MkdirAll(subIdentityDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		subIdentityPath := filepath.Join(subIdentityDir, "runner-identity.json")
+		var subFile runnerauth.File
+		subServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			subMu.Lock()
+			currentAssigned := slices.Clone(subAssigned)
+			subMu.Unlock()
+			switch {
+			case r.URL.Path == "/api/v1/runners/me" || strings.HasSuffix(r.URL.Path, "/runners/"+subFile.Identity.RunnerID) || strings.HasSuffix(r.URL.Path, "/identity"):
+				resp := subFile.Identity
+				resp.ProjectIDs = currentAssigned
+				_ = json.NewEncoder(w).Encode(resp)
+			case strings.HasSuffix(r.URL.Path, "/projects/prj_adopt_a"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"project_id":      "prj_adopt_a",
+					"organization_id": "org_example",
+					"repository":      sharedRepo,
+					"clone_url":       sharedURL,
+				})
+			case strings.HasSuffix(r.URL.Path, "/projects/prj_adopt_b"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"project_id":      "prj_adopt_b",
+					"organization_id": "org_example",
+					"repository":      sharedRepo,
+					"clone_url":       sharedURL,
+				})
+			case strings.HasSuffix(r.URL.Path, "/features") || strings.Contains(r.URL.Path, "capabilit") || r.URL.Path == "/api/v1/hub":
+				_ = json.NewEncoder(w).Encode(map[string]any{"features": []string{tracker.NativeProjectCheckoutCapability}})
+			case strings.HasSuffix(r.URL.Path, "/policy/observed") || strings.HasSuffix(r.URL.Path, "/policy-observations") || strings.HasSuffix(r.URL.Path, "/policy"):
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer subServer.Close()
+
+		subFile, err = runnerauth.Initialize(subIdentityPath, subServer.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		subFile.Identity.OrganizationID = "org_example"
+		subFile.Identity.ProjectIDs = slices.Clone(subAssigned)
+		subFile.Identity.Operations = []string{runnerauth.Read}
+		subFile.Identity.ExpiresAt = time.Now().Add(runnerauth.CredentialTTL)
+		if err := runnerauth.Save(subIdentityPath, subFile); err != nil {
+			t.Fatal(err)
+		}
+
+		subClient, err := hubclient.New(hubclient.Config{URL: subServer.URL, IdentityFile: subIdentityPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subCfg := globalconfig.Config{WorkspaceRoot: subWorkspaceRoot}
+		subCfg.Client.URL = subServer.URL
+		subCfg.Client.OrganizationID = "org_example"
+		subCfg.Client.IdentityFile = subIdentityPath
+		subApplied := subCfg
+		var subAppliedMu sync.Mutex
+		var subLogs bytes.Buffer
+		subLogger := slog.New(slog.NewTextHandler(&subLogs, nil))
+		var subScheduler *hubclient.Scheduler
+		subProjects := &runnerProjects{
+			client: subClient,
+			cfg:    subCfg,
+			setup:  project.NewRunnerSetup(subFile.Identity.RunnerID, nil, subLogger),
+			logger: subLogger,
+			checks: map[string]runnerauth.LocalChecks{},
+			runtime: func() globalconfig.Config {
+				subAppliedMu.Lock()
+				defer subAppliedMu.Unlock()
+				return subApplied
+			},
+			apply: func(_ context.Context, next globalconfig.Config) error {
+				subAppliedMu.Lock()
+				subApplied = next
+				subAppliedMu.Unlock()
+				return nil
+			},
+			checkout: func(ctx context.Context, selected globalconfig.Project, cloneURL string) error {
+				return prepareRunnerCheckoutWithClone(ctx, selected, cloneURL, cloneOriginForRetentionTest(t, subOrigin, cloneURL))
+			},
+			inspect: func(ctx context.Context, cfg globalconfig.Config, name string, emit ...func(runnerauth.LocalChecks)) runnerauth.LocalChecks {
+				checks := runnerauth.LocalChecks{
+					Checkout:      "passed",
+					Configuration: "passed",
+					Doctor:        "passed",
+					Provider:      "passed",
+					Setup:         "passed",
+				}
+				for _, fn := range emit {
+					fn(checks)
+				}
+				return checks
+			},
+		}
+		subScheduler, err = hubclient.NewScheduler(subClient, hubclient.SchedulerConfig{
+			Machine:                  hubclient.Machine{ID: subFile.Identity.MachineID, Hostname: "host", Capacity: 2, Version: "test"},
+			HeartbeatInterval:        time.Second,
+			LeaseTTL:                 5 * time.Second,
+			ProjectCheckoutRetention: func() *workspace.ProjectCheckoutRetention { return subProjects.checkoutRetentionScope(subScheduler) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			subProjects.mu.Lock()
+			runs := make([]*runnerProjectPreparation, 0, len(subProjects.preparing))
+			for _, run := range subProjects.preparing {
+				if run != nil {
+					run.cancel()
+					runs = append(runs, run)
+				}
+			}
+			subProjects.mu.Unlock()
+			for _, run := range runs {
+				<-run.done
+			}
+		})
+
+		testenv.WaitUntil(t, ctx, func() error {
+			subProjects.lastRefresh = time.Time{}
+			if err := subProjects.refresh(ctx, subScheduler); err != nil {
+				return err
+			}
+			subAppliedMu.Lock()
+			count := len(subApplied.Projects)
+			subAppliedMu.Unlock()
+			subProjects.mu.Lock()
+			preparing := len(subProjects.preparing)
+			subProjects.mu.Unlock()
+			if count != 1 || preparing > 0 {
+				return errors.New("waiting for prj_adopt_a to finish preparation")
+			}
+			return nil
+		})
+
+		sharedWorkdir := filepath.Join(subWorkspaceRoot, "prj_adopt_a")
+		holdWorktree := filepath.Join(subBase, "hold-worktree")
+		runDoctorWorkflowSourceGit(t, sharedWorkdir, "worktree", "add", "--detach", holdWorktree, "HEAD")
+
+		// Detach prj_adopt_a while the linked worktree keeps sharedWorkdir alive so membership drops prj_adopt_a.
+		subMu.Lock()
+		subAssigned = nil
+		subMu.Unlock()
+		subProjects.lastRefresh = time.Time{}
+		if err := subProjects.refresh(ctx, subScheduler); err != nil {
+			t.Fatalf("refresh after detaching prj_adopt_a: %v", err)
+		}
+		runDoctorWorkflowSourceGit(t, sharedWorkdir, "worktree", "remove", holdWorktree)
+
+		// Hold the common-dir lock so the sweep blocks after capturing its scope and passing pre-lock checks.
+		_, releaseLock, err := workspace.AcquireSourceCommonDirLock(ctx, sharedWorkdir)
+		if err != nil {
+			t.Fatalf("AcquireSourceCommonDirLock() error = %v", err)
+		}
+		lockReleased := false
+		defer func() {
+			if !lockReleased {
+				releaseLock()
+			}
+		}()
+
+		scope := subProjects.checkoutRetentionScope(subScheduler)
+		if scope == nil {
+			t.Fatal("expected non-nil checkout retention scope")
+		}
+		reachedPreLock := make(chan struct{})
+		var signalOnce sync.Once
+		origProjectActive := scope.IsProjectActive
+		scope.IsProjectActive = func(projectID string) bool {
+			signalOnce.Do(func() { close(reachedPreLock) })
+			return origProjectActive(projectID)
+		}
+
+		sweepDone := make(chan workspace.RetentionTotals, 1)
+		go func() {
+			report, _ := workspace.SweepProjectCheckouts(ctx, workspace.RetentionRequest{
+				Now:              time.Now().UTC(),
+				ProjectCheckouts: scope,
+			}, nil)
+			sweepDone <- report
+		}()
+
+		<-reachedPreLock
+
+		// Assign the same checkout to a second project before releasing the common-dir lock.
+		subMu.Lock()
+		subAssigned = []tracker.ProjectID{"prj_adopt_b"}
+		subMu.Unlock()
+		testenv.WaitUntil(t, ctx, func() error {
+			subProjects.lastRefresh = time.Time{}
+			if err := subProjects.refresh(ctx, subScheduler); err != nil {
+				return err
+			}
+			subAppliedMu.Lock()
+			defer subAppliedMu.Unlock()
+			if len(subApplied.Projects) != 1 || canonicalCheckoutPath(subApplied.Projects[0].Workdir) != canonicalCheckoutPath(sharedWorkdir) {
+				return errors.New("waiting for prj_adopt_b to adopt sharedWorkdir")
+			}
+			return nil
+		})
+
+		lockReleased = true
+		releaseLock()
+
+		report := <-sweepDone
+		if report.Clones.Count != 0 {
+			t.Fatalf("sweep retired checkout adopted by second project: %+v", report.Clones)
+		}
+		if _, err := os.Stat(filepath.Join(sharedWorkdir, ".git")); err != nil {
+			t.Fatalf("adopted checkout did not survive lock-wait sweep: %v", err)
+		}
+	})
+
+	t.Run("reclaims clone after local unregister while project remains in runner identity", func(t *testing.T) {
+		subBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		subOrigin := initRetentionOriginRepo(t, filepath.Join(subBase, "origin"))
+		subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+		if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		const (
+			unregRepo = "example-org/unreg-project"
+			unregURL  = "https://github.com/" + unregRepo + ".git"
+		)
+
+		subIdentityDir := filepath.Join(subBase, "identity")
+		if err := os.MkdirAll(subIdentityDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		subIdentityPath := filepath.Join(subIdentityDir, "runner-identity.json")
+		var subFile runnerauth.File
+		var desiredMu sync.Mutex
+		desiredCfg := runnerauth.ProjectConfiguration{
+			ProjectID:  "prj_unreg",
+			Registered: true,
+			Paused:     false,
+		}
+		subServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/api/v1/runners/me" || strings.HasSuffix(r.URL.Path, "/runners/"+subFile.Identity.RunnerID) || strings.HasSuffix(r.URL.Path, "/identity"):
+				_ = json.NewEncoder(w).Encode(subFile.Identity)
+			case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				desiredMu.Lock()
+				cfgCopy := desiredCfg
+				desiredMu.Unlock()
+				_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
+					RunnerID:             subFile.Identity.RunnerID,
+					Revision:             2,
+					Routing:              runnerauth.Routing{DisplayName: "Example runner", State: "active", CapacityLimit: 2, ProjectIDs: subFile.Identity.ProjectIDs},
+					ProjectConfiguration: &cfgCopy,
+				})
+			case strings.HasSuffix(r.URL.Path, "/projects/prj_unreg"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"project_id":      "prj_unreg",
+					"organization_id": "org_example",
+					"repository":      unregRepo,
+					"clone_url":       unregURL,
+				})
+			case strings.HasSuffix(r.URL.Path, "/features") || strings.Contains(r.URL.Path, "capabilit") || r.URL.Path == "/api/v1/hub":
+				_ = json.NewEncoder(w).Encode(map[string]any{"features": []string{tracker.NativeProjectCheckoutCapability}})
+			case strings.HasSuffix(r.URL.Path, "/policy/observed") || strings.HasSuffix(r.URL.Path, "/policy-observations") || strings.HasSuffix(r.URL.Path, "/policy"):
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer subServer.Close()
+
+		subFile, err = runnerauth.Initialize(subIdentityPath, subServer.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		subFile.Identity.OrganizationID = "org_example"
+		subFile.Identity.ProjectIDs = []tracker.ProjectID{"prj_unreg"}
+		subFile.Identity.Operations = []string{runnerauth.Read}
+		subFile.Identity.ExpiresAt = time.Now().Add(runnerauth.CredentialTTL)
+		if err := runnerauth.Save(subIdentityPath, subFile); err != nil {
+			t.Fatal(err)
+		}
+
+		subClient, err := hubclient.New(hubclient.Config{URL: subServer.URL, IdentityFile: subIdentityPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subCfg := globalconfig.Config{WorkspaceRoot: subWorkspaceRoot}
+		subCfg.Client.URL = subServer.URL
+		subCfg.Client.OrganizationID = "org_example"
+		subCfg.Client.IdentityFile = subIdentityPath
+		subApplied := subCfg
+		var subLogs bytes.Buffer
+		subLogger := slog.New(slog.NewTextHandler(&subLogs, nil))
+		var subScheduler *hubclient.Scheduler
+		subProjects := &runnerProjects{
+			client: subClient,
+			cfg:    subCfg,
+			setup:  project.NewRunnerSetup(subFile.Identity.RunnerID, nil, subLogger),
+			logger: subLogger,
+			checks: map[string]runnerauth.LocalChecks{},
+			runtime: func() globalconfig.Config {
+				return subApplied
+			},
+			apply: func(_ context.Context, next globalconfig.Config) error {
+				subApplied = next
+				return nil
+			},
+			checkout: func(ctx context.Context, selected globalconfig.Project, cloneURL string) error {
+				return prepareRunnerCheckoutWithClone(ctx, selected, cloneURL, cloneOriginForRetentionTest(t, subOrigin, cloneURL))
+			},
+			inspect: func(ctx context.Context, cfg globalconfig.Config, name string, emit ...func(runnerauth.LocalChecks)) runnerauth.LocalChecks {
+				checks := runnerauth.LocalChecks{
+					Checkout:      "passed",
+					Configuration: "passed",
+					Doctor:        "passed",
+					Provider:      "passed",
+					Setup:         "passed",
+				}
+				for _, fn := range emit {
+					fn(checks)
+				}
+				return checks
+			},
+		}
+		subScheduler, err = hubclient.NewScheduler(subClient, hubclient.SchedulerConfig{
+			Machine:                  hubclient.Machine{ID: subFile.Identity.MachineID, Hostname: "host", Capacity: 2, Version: "test"},
+			HeartbeatInterval:        time.Second,
+			LeaseTTL:                 5 * time.Second,
+			ProjectCheckoutRetention: func() *workspace.ProjectCheckoutRetention { return subProjects.checkoutRetentionScope(subScheduler) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			subProjects.mu.Lock()
+			runs := make([]*runnerProjectPreparation, 0, len(subProjects.preparing))
+			for _, run := range subProjects.preparing {
+				if run != nil {
+					run.cancel()
+					runs = append(runs, run)
+				}
+			}
+			subProjects.mu.Unlock()
+			for _, run := range runs {
+				<-run.done
+			}
+		})
+
+		testenv.WaitUntil(t, ctx, func() error {
+			subProjects.lastRefresh = time.Time{}
+			if err := subProjects.refresh(ctx, subScheduler); err != nil {
+				return err
+			}
+			subProjects.mu.Lock()
+			preparing := len(subProjects.preparing)
+			subProjects.mu.Unlock()
+			if len(subApplied.Projects) != 1 || preparing > 0 {
+				return errors.New("waiting for prj_unreg to finish preparation")
+			}
+			return nil
+		})
+
+		unregWorkdir := filepath.Join(subWorkspaceRoot, "prj_unreg")
+		linkedWorktree := filepath.Join(subBase, "unreg-linked-worktree")
+		runDoctorWorkflowSourceGit(t, unregWorkdir, "worktree", "add", "--detach", linkedWorktree, "HEAD")
+
+		// Mark prj_unreg as locally unregistered while keeping prj_unreg in runner identity.
+		desiredMu.Lock()
+		desiredCfg.Registered = false
+		desiredMu.Unlock()
+		native, err := subClient.Native("org_example", "prj_unreg")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := native.HeartbeatMachine(ctx, hubclient.Machine{ID: subFile.Identity.MachineID, Hostname: "host", Capacity: 2, Version: "test"}); err != nil {
+			t.Fatalf("HeartbeatMachine() error = %v", err)
+		}
+
+		// Refresh while the linked worktree is still live: project is unregistered, NativeProjects still holds prj_unreg, clone survives.
+		subProjects.lastRefresh = time.Time{}
+		if err := subProjects.refresh(ctx, subScheduler); err != nil {
+			t.Fatalf("refresh after unregister with live worktree: %v", err)
+		}
+		if len(subApplied.Projects) != 0 {
+			t.Fatalf("expected 0 active projects after unregister, got %d", len(subApplied.Projects))
+		}
+		if subApplied.Client.NativeProjects["prj_unreg"] != "prj_unreg" {
+			t.Fatalf("expected prj_unreg to remain in registered NativeProjects, got %+v", subApplied.Client.NativeProjects)
+		}
+		if _, err := os.Stat(unregWorkdir); err != nil {
+			t.Fatalf("clone with live worktree did not survive unregister: %v", err)
+		}
+
+		// Remove the last dependent worktree: next retention pass reclaims the unregistered clone.
+		runDoctorWorkflowSourceGit(t, unregWorkdir, "worktree", "remove", linkedWorktree)
+		subProjects.lastRefresh = time.Time{}
+		if err := subProjects.refresh(ctx, subScheduler); err != nil {
+			t.Fatalf("refresh after removing last dependent worktree: %v", err)
+		}
+		if _, err := os.Lstat(unregWorkdir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unregistered clone still exists after last dependent work ended: %v\nlogs:\n%s", err, subLogs.String())
+		}
+		if last := subProjects.lastRetentionTotals(); last.Clones.Count != 1 || last.Clones.Bytes <= 0 {
+			t.Fatalf("expected unregistered clone retirement totals, got %+v", last)
+		}
+	})
 }

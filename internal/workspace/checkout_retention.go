@@ -333,7 +333,7 @@ func sweepProjectCheckouts(
 			if strings.HasPrefix(name, checkoutRetirePrefix) {
 				targetTotal = clones
 			}
-			if err := reconcileInterruptedStaging(ctx, root, name, fullPath, workdirActive, scanWorkspacePaths, targetTotal); err != nil {
+			if err := reconcileInterruptedStaging(ctx, root, canonicalRoot, name, fullPath, workdirActive, scanWorkspacePaths, targetTotal); err != nil {
 				failures = append(failures, err)
 			}
 			continue
@@ -352,6 +352,7 @@ func sweepProjectCheckouts(
 func reconcileInterruptedStaging(
 	ctx context.Context,
 	root *os.Root,
+	canonicalRoot string,
 	name string,
 	fullPath string,
 	workdirActive func(string) bool,
@@ -395,6 +396,8 @@ func reconcileInterruptedStaging(
 
 	var checkoutRoot *os.Root
 	var beforeCheckoutInfo os.FileInfo
+	var beforeCheckoutGitInfo os.FileInfo
+	var movedIdentity CheckoutIdentity
 	defer func() {
 		if checkoutRoot != nil {
 			resultErr = errors.Join(resultErr, checkoutRoot.Close())
@@ -415,12 +418,30 @@ func reconcileInterruptedStaging(
 			if openedStatErr != nil || !os.SameFile(checkoutInfo, openedInfo) {
 				return nil
 			}
-			movedIdentity, valid := readVerifiedCheckoutIdentityInRoot(checkoutRoot, canonicalCheckoutRetentionPath(stagingIdentity.Workdir))
+			gitInfo, gitStatErr := checkoutRoot.Lstat(".git")
+			if gitStatErr != nil || !gitInfo.IsDir() || gitInfo.Mode()&os.ModeSymlink != 0 {
+				return nil
+			}
+			var valid bool
+			movedIdentity, valid = readVerifiedCheckoutIdentityInRoot(checkoutRoot, canonicalCheckoutRetentionPath(stagingIdentity.Workdir))
 			if !valid || movedIdentity.ProjectID != stagingIdentity.ProjectID || movedIdentity.Repository != stagingIdentity.Repository {
 				return nil
 			}
 			beforeCheckoutInfo = checkoutInfo
+			beforeCheckoutGitInfo = gitInfo
 		} else if !errors.Is(statErr, fs.ErrNotExist) {
+			return nil
+		}
+	}
+
+	if checkoutRoot != nil {
+		commonDir, release, lockErr := AcquireSourceCommonDirLock(ctx, checkoutSubdir)
+		if lockErr != nil {
+			return nil
+		}
+		defer release()
+		expectedGitDir := canonicalCheckoutRetentionPath(filepath.Join(checkoutSubdir, ".git"))
+		if commonDir != expectedGitDir {
 			return nil
 		}
 	}
@@ -433,19 +454,45 @@ func reconcileInterruptedStaging(
 		return nil
 	}
 
-	afterDirInfo, err := root.Lstat(name)
-	if err != nil || !afterDirInfo.IsDir() || afterDirInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(beforeDirInfo, afterDirInfo) {
-		return nil
+	verifyStagingHandles := func() bool {
+		afterDirInfo, statErr := root.Lstat(name)
+		if statErr != nil || !afterDirInfo.IsDir() || afterDirInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(beforeDirInfo, afterDirInfo) {
+			return false
+		}
+		if isActiveCheckoutPath(fullPath) || workdirActive(fullPath) || isActiveCheckoutPath(checkoutSubdir) || workdirActive(checkoutSubdir) {
+			return false
+		}
+		if _, ok := readVerifiedStagingIdentityInRoot(stagingRoot, fullPath); !ok {
+			return false
+		}
+		if checkoutRoot != nil {
+			afterCheckoutInfo, checkoutStatErr := stagingRoot.Lstat("checkout")
+			if checkoutStatErr != nil || !afterCheckoutInfo.IsDir() || afterCheckoutInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(beforeCheckoutInfo, afterCheckoutInfo) {
+				return false
+			}
+			afterCheckoutGitInfo, gitStatErr := checkoutRoot.Lstat(".git")
+			if gitStatErr != nil || !afterCheckoutGitInfo.IsDir() || afterCheckoutGitInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(beforeCheckoutGitInfo, afterCheckoutGitInfo) {
+				return false
+			}
+			lockedMovedIdentity, valid := readVerifiedCheckoutIdentityInRoot(checkoutRoot, canonicalCheckoutRetentionPath(stagingIdentity.Workdir))
+			if !valid || lockedMovedIdentity.ProjectID != movedIdentity.ProjectID || lockedMovedIdentity.Repository != movedIdentity.Repository || !lockedMovedIdentity.CreatedAt.Equal(movedIdentity.CreatedAt) {
+				return false
+			}
+		}
+		return true
 	}
-	if isActiveCheckoutPath(fullPath) || workdirActive(fullPath) || isActiveCheckoutPath(checkoutSubdir) || workdirActive(checkoutSubdir) {
-		return nil
-	}
-	if _, ok := readVerifiedStagingIdentityInRoot(stagingRoot, fullPath); !ok {
+
+	if !verifyStagingHandles() {
 		return nil
 	}
 	if checkoutRoot != nil {
-		afterCheckoutInfo, statErr := stagingRoot.Lstat("checkout")
-		if statErr != nil || !afterCheckoutInfo.IsDir() || afterCheckoutInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(beforeCheckoutInfo, afterCheckoutInfo) {
+		if !checkoutRepositoryMatches(ctx, canonicalRoot, checkoutSubdir, movedIdentity.Repository) {
+			return nil
+		}
+		if !checkoutSafeToRetire(ctx, canonicalRoot, checkoutSubdir, scanWorkspacePaths) {
+			return nil
+		}
+		if !verifyStagingHandles() {
 			return nil
 		}
 		if hasWorktreeEntriesInRoot(checkoutRoot, filepath.Join(".git", "worktrees")) {
@@ -586,6 +633,9 @@ func retireDetachedClone(
 	if err := WriteCheckoutStagingIdentity(retirePath, fullPath, lockedIdentity.ProjectID, lockedIdentity.Repository); err != nil {
 		cleanupErr := removeCheckoutTree(root, retireName)
 		return errors.Join(fmt.Errorf("record retire staging identity for %s: %w", name, err), cleanupErr)
+	}
+	if isActiveCheckoutPath(fullPath) || workdirActive(fullPath) || projectActive(lockedIdentity.ProjectID) {
+		return removeCheckoutTree(root, retireName)
 	}
 	if err := root.Rename(name, retireCheckoutRel); err != nil {
 		cleanupErr := removeCheckoutTree(root, retireName)

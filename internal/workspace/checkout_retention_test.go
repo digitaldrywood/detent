@@ -127,6 +127,96 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		t.Fatalf("retire directory containing borrowed payload did not survive restart: %q, %v", raw, err)
 	}
 
+	t.Run("preserves dirty post-rename checkout after restart", func(t *testing.T) {
+		t.Parallel()
+		subBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		subOrigin := filepath.Join(subBase, "origin")
+		if err := os.MkdirAll(subOrigin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGit(subOrigin, "init", "-q")
+		if err := os.WriteFile(filepath.Join(subOrigin, "README.md"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(subOrigin, "add", "README.md")
+		runGit(subOrigin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial")
+
+		subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+		if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dirtyCloneDir := filepath.Join(subWorkspaceRoot, "prj_retire_dirty")
+		runGit(subBase, "clone", "-q", subOrigin, dirtyCloneDir)
+		runGit(dirtyCloneDir, "remote", "set-url", "origin", cloneURL)
+		if err := WriteCheckoutIdentity(dirtyCloneDir, dirtyCloneDir, "prj_retire_dirty", repo); err != nil {
+			t.Fatalf("WriteCheckoutIdentity() error = %v", err)
+		}
+
+		var stagedPath string
+		sentinelPath := ""
+		crashCtx := WithProcessSource(t.Context(), noProcs)
+		crashCtx = context.WithValue(crashCtx, retireAfterRenameHookKey{}, func(path string) error {
+			stagedPath = path
+			sentinelPath = filepath.Join(path, "checkout", "post-rename-sentinel.txt")
+			if err := os.WriteFile(sentinelPath, []byte("keep-after-crash\n"), 0o600); err != nil {
+				return err
+			}
+			return context.Canceled
+		})
+
+		_, err = SweepProjectCheckouts(crashCtx, RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot: subWorkspaceRoot,
+			},
+		}, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("interrupted dirty sweep error = %v, want context.Canceled", err)
+		}
+		if stagedPath == "" || sentinelPath == "" {
+			t.Fatal("expected retireAfterRenameHook to record staged path and write sentinel")
+		}
+
+		report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot: subWorkspaceRoot,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("restart sweep error = %v", err)
+		}
+		if report.Clones.Count != 0 {
+			t.Fatalf("restart sweep unexpectedly reclaimed dirty post-rename checkout: %+v", report.Clones)
+		}
+		raw, err := os.ReadFile(sentinelPath)
+		if err != nil || string(raw) != "keep-after-crash\n" {
+			t.Fatalf("post-rename sentinel did not survive restart: %q, %v", raw, err)
+		}
+
+		if err := os.Remove(sentinelPath); err != nil {
+			t.Fatalf("remove sentinel: %v", err)
+		}
+		report, err = SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot: subWorkspaceRoot,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("second restart sweep error = %v", err)
+		}
+		if report.Clones.Count != 1 || report.Clones.Bytes <= 0 {
+			t.Fatalf("second restart sweep clones = %+v, want 1 reclaimed with bytes > 0", report.Clones)
+		}
+		if _, err := os.Lstat(stagedPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("cleaned post-rename staging still exists: %v", err)
+		}
+	})
+
 	t.Run("preserves borrowed replacement swapped during staging process scan", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
