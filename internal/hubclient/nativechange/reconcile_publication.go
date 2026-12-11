@@ -25,7 +25,13 @@ func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint t
 	if e.lastDiff == nil || e.lastDiff.HeadSHA != checkpoint.HeadSHA {
 		return fmt.Errorf("%w: publication reconciliation requires a verified diff matching checkpoint head", runner.ErrNativeRecoveryRequired)
 	}
-	if confirmedPRMatchesCheckpoint(e.data.Handoff, checkpoint) {
+	if isConfirmedPRForSource(e.data.Handoff, checkpoint) {
+		if e.data.Handoff.Publication == nil {
+			return fmt.Errorf("%w: confirmed PR handoff lacks publication receipt; reconcile confirmed PR before replaying earlier effect", runner.ErrNativeRecoveryRequired)
+		}
+		if e.data.Handoff.EffectID != e.data.Handoff.Publication.EffectID("pr_create") || !incomingEffectMatchesPublication(checkpoint, *e.data.Handoff.Publication) {
+			return fmt.Errorf("%w: incoming publication checkpoint differs from confirmed PR identity", runner.ErrNativeRecoveryRequired)
+		}
 		if e.publication == nil {
 			e.publication = e.data.Handoff.Publication
 		}
@@ -48,9 +54,7 @@ func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint t
 		expectedHead := e.data.Handoff.HeadSHA
 		e.publicationSource = func(ctx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
 			opts.UnresolvedEffect = true
-			if opts.ExpectedPublicationHead == "" {
-				opts.ExpectedPublicationHead = expectedHead
-			}
+			opts.ExpectedPublicationHead = expectedHead
 			return previousSource(ctx, version, opts)
 		}
 		defer func() {
@@ -81,14 +85,26 @@ func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint t
 	return nil
 }
 
-func confirmedPRMatchesCheckpoint(current *tracker.NativeCheckpoint, incoming tracker.NativeCheckpoint) bool {
-	if current == nil || current.Change == nil || incoming.Change == nil || current.Publication == nil {
+func isConfirmedPRForSource(current *tracker.NativeCheckpoint, incoming tracker.NativeCheckpoint) bool {
+	if current == nil || current.Change == nil || incoming.Change == nil {
 		return false
 	}
 	if *current.Change != *incoming.Change || current.HeadSHA != incoming.HeadSHA {
 		return false
 	}
-	return current.ExternalEffect == "pr_create" && current.EffectState == "confirmed" && current.EffectID == current.Publication.EffectID("pr_create")
+	return current.ExternalEffect == "pr_create" && current.EffectState == "confirmed"
+}
+
+func incomingEffectMatchesPublication(incoming tracker.NativeCheckpoint, pub tracker.NativePRPublication) bool {
+	if incoming.EffectID == "" {
+		return false
+	}
+	unresolved := pub
+	unresolved.External = tracker.ChangeExternalReference{}
+	if incoming.EffectID == unresolved.EffectID(incoming.ExternalEffect) {
+		return true
+	}
+	return incoming.ExternalEffect == "pr_create" && incoming.EffectID == pub.EffectID("pr_create")
 }
 
 func confirmedPushMatchesCheckpoint(current *tracker.NativeCheckpoint, incoming tracker.NativeCheckpoint) bool {
