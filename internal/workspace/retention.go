@@ -506,7 +506,7 @@ func (l *LocalGit) SweepRetention(ctx context.Context, request RetentionRequest)
 	}
 	recordError(l.sweepQuarantine(ctx, root, request.Now, &totals.Quarantine))
 	recordError(sweepHookLogs(root, request.Now, &totals.HookLogs))
-	recordError(l.sweepAttempts(ctx, root, rootEntries, attemptScoped, request, &scratchChildBudget, &totals.Attempts))
+	recordError(l.sweepAttempts(ctx, root, rootEntries, attemptScoped, sourceCommonDir, request, &scratchChildBudget, &totals.Attempts))
 	if attemptScoped {
 		var readyExecCandidates []attemptExecCandidate
 		if rootPageErr == nil {
@@ -1203,7 +1203,7 @@ func dirEmpty(root *os.Root, name string) (bool, error) {
 	return len(entries) == 0, closeErr
 }
 
-func (l *LocalGit) sweepAttempts(ctx context.Context, root *os.Root, rootEntries []fs.DirEntry, rootPaged bool, request RetentionRequest, scratchBudget *int, total *RemovalTotal) error {
+func (l *LocalGit) sweepAttempts(ctx context.Context, root *os.Root, rootEntries []fs.DirEntry, rootPaged bool, sourceCommonDir string, request RetentionRequest, scratchBudget *int, total *RemovalTotal) error {
 	if request.ScratchState == nil {
 		return nil
 	}
@@ -1219,13 +1219,38 @@ func (l *LocalGit) sweepAttempts(ctx context.Context, root *os.Root, rootEntries
 	}
 	var parents []string
 	for _, entry := range rootEntries {
-		if entry.IsDir() && entry.Name() != ".detent" {
-			parents = append(parents, filepath.Join(entry.Name(), workerScratchRelativePath))
+		if !entry.IsDir() || entry.Name() == ".detent" {
+			continue
 		}
+		if !l.ownedInCheckoutScratchWorkspace(root, entry.Name(), sourceCommonDir) {
+			continue
+		}
+		parents = append(parents, filepath.Join(entry.Name(), workerScratchRelativePath))
 	}
 	failures := []error{l.sweepScratchParents(ctx, root, l.root, parents, request, scratchBudget, total)}
 	failures = append(failures, l.sweepExternalScratch(ctx, request, scratchBudget, total))
 	return errors.Join(failures...)
+}
+
+func (l *LocalGit) ownedInCheckoutScratchWorkspace(root *os.Root, dirName, sourceCommonDir string) bool {
+	if sourceCommonDir == "" {
+		return false
+	}
+	fullPath := filepath.Join(l.root, dirName)
+	recordRel := cleanupOwnershipRecordRelativePath(fullPath)
+	record, err := l.readOwnershipRecord(recordRel)
+	if err != nil {
+		return false
+	}
+	if !l.validOwnershipRecordWithSource(recordRel, record, sourceCommonDir) || record.WorktreeGitDir == "" || record.WorktreeIdentity == "" {
+		return false
+	}
+	regExists, err := verifyOwnedWorktreeRegistration(sourceCommonDir, record.WorktreeGitDir, fullPath, record.WorktreeIdentity)
+	if err != nil || !regExists {
+		return false
+	}
+	gitFileExists, err := verifyCheckoutGitFile(root, dirName, fullPath, record.WorktreeGitDir)
+	return err == nil && gitFileExists
 }
 
 // sweepExternalScratch sweeps the OS temp scratch of every workspace under

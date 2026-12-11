@@ -856,7 +856,21 @@ func TestLocalGitLandingCleanup(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := f.backend.CleanupLanding(context.WithoutCancel(ctx), info, issue); err != nil {
+			unownedStaging := outcome == "refused" || outcome == "error" || outcome == "cancelled"
+			err = f.backend.CleanupLanding(context.WithoutCancel(ctx), info, issue)
+			if unownedStaging {
+				if !errors.Is(err, workspace.ErrWorkspacePreserved) {
+					t.Fatalf("CleanupLanding() with unowned staging error = %v, want ErrWorkspacePreserved", err)
+				}
+				if _, statErr := os.Stat(info.Path); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("owned landing directory remains: %s: %v", info.Path, statErr)
+				}
+				if _, statErr := os.Stat(filepath.Join(f.root, "landing-"+info.Key)); statErr != nil {
+					t.Fatalf("unowned staging directory was removed: %v", statErr)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			for _, path := range []string{info.Path, filepath.Join(f.root, "landing-"+info.Key)} {

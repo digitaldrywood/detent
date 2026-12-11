@@ -315,6 +315,13 @@ func TestRetentionAttempts(t *testing.T) {
 			t.Run(test.name+"/"+location.name, func(t *testing.T) {
 				backend := retentionBackend(t)
 				workspacePath := filepath.Join(backend.root, "workspace")
+				if !location.external {
+					info, err := backend.Create(t.Context(), Issue{ID: "wi_attempt_legacy", Identifier: "repo#9001"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					workspacePath = info.Path
+				}
 				path := filepath.Join(workspacePath, workerScratchRelativePath, "attempt-test")
 				if location.external {
 					t.Cleanup(func() { _ = os.RemoveAll(workerScratchGroup(backend.root)) })
@@ -539,6 +546,13 @@ func TestRetentionRejectsRedirectedArtifacts(t *testing.T) {
 			target := filepath.Join(backend.root, "user-files")
 			retentionFixture(t, filepath.Join(target, "important.log"), now.Add(-30*24*time.Hour))
 			link := filepath.Join(backend.root, artifact)
+			if artifact == "workspace/.detent/worker-tmp" {
+				info, err := backend.Create(t.Context(), Issue{ID: "wi_redirect_artifact", Identifier: "repo#9002"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				link = filepath.Join(info.Path, filepath.FromSlash(workerScratchRelativePath))
+			}
 			if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -1573,13 +1587,26 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		runGit(t, backend.sourceRoot, "worktree", "lock", info1.Path)
 		breakWorktreeAdminHead(t, rec1.WorktreeGitDir)
 
-		// Foreign checkout in the same root must never be touched.
+		// Foreign checkout in the same root must never be touched, including an old
+		// unregistered attempt directory under .detent/worker-tmp when ScratchState is supplied.
 		foreignPath := filepath.Join(backend.root, "foreign-checkout")
 		if err := os.MkdirAll(foreignPath, 0o700); err != nil {
 			t.Fatal(err)
 		}
 		runGit(t, foreignPath, "init")
 		retentionFixture(t, filepath.Join(foreignPath, "foreign.txt"), now.Add(-2*time.Hour))
+		foreignAttemptDir := filepath.Join(foreignPath, filepath.FromSlash(workerScratchRelativePath), "attempt-foreign-old")
+		foreignAttemptFile := filepath.Join(foreignAttemptDir, "keep.tmp")
+		const foreignAttemptContent = "foreign checkout attempt scratch must survive\n"
+		if err := os.MkdirAll(foreignAttemptDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(foreignAttemptFile, []byte(foreignAttemptContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(foreignAttemptDir, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
 
 		var scannedPaths []string
 		backend.scanWorkspacePaths = func(_ context.Context, path string) ([]int, error) {
@@ -1587,6 +1614,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 			return nil, nil
 		}
 
+		var scratch1Terminal, scratch2Terminal bool
 		makeReq := func(at time.Time) RetentionRequest {
 			return RetentionRequest{
 				Now: at,
@@ -1595,6 +1623,16 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 						issue1.ID: now.Add(-2 * time.Hour),
 						issue2.ID: now.Add(-2 * time.Hour),
 					}, nil
+				},
+				ScratchState: func(_ context.Context, path string) (bool, bool, error) {
+					switch filepath.Clean(path) {
+					case filepath.Clean(scratch1):
+						return true, scratch1Terminal, nil
+					case filepath.Clean(scratch2):
+						return true, scratch2Terminal, nil
+					default:
+						return false, false, nil
+					}
 				},
 			}
 		}
@@ -1621,6 +1659,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		}
 
 		// Pass 2 (10m later, before cooldown expires): job 1 is skipped; job 2 is retired.
+		scratch2Terminal = true
 		scannedPaths = nil
 		totals2, err2 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), makeReq(now.Add(10*time.Minute)))
 		if err2 != nil {
@@ -1653,6 +1692,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		}
 
 		// Pass 3 (after cooldown expires): job 1 is retired with its job tmp and Git registration.
+		scratch1Terminal = true
 		totals3, err3 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), makeReq(now.Add(initialRetentionFailureBackoff+time.Minute)))
 		if err3 != nil {
 			t.Fatalf("pass 3 expected job 1 retirement to succeed after unlock, got %v", err3)
@@ -1671,6 +1711,9 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(foreignPath, "foreign.txt")); err != nil {
 			t.Fatalf("foreign checkout was not preserved: %v", err)
+		}
+		if got, err := os.ReadFile(foreignAttemptFile); err != nil || string(got) != foreignAttemptContent {
+			t.Fatalf("foreign checkout old attempt scratch was not preserved: content=%q err=%v", string(got), err)
 		}
 		assertGitFailurePrecedesReclamation(t, logs.String())
 	})
@@ -4303,6 +4346,75 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		}
 		if _, statErr := os.Stat(unrelatedOpAdminDir); statErr != nil {
 			t.Fatalf("unrelated operator worktree registration was pruned during broken staging cleanup: %v", statErr)
+		}
+
+		// Native landing retry preserves a correctly identified previous staging checkout
+		// that holds unpublished staged edits or untracked files, both with an intact HEAD
+		// and with a broken admin HEAD.
+		for _, tc := range []struct {
+			name       string
+			issueID    string
+			identifier string
+			breakHead  bool
+		}{
+			{name: "intact HEAD dirty staging", issueID: "wi_landing_retry_dirty_intact", identifier: "repo#1052"},
+			{name: "broken HEAD dirty staging", issueID: "wi_landing_retry_dirty_broken", identifier: "repo#1053", breakHead: true},
+		} {
+			dirtyIssue := Issue{ID: tc.issueID, Identifier: tc.identifier}
+			dirtyInfo, err := restarted.Create(t.Context(), dirtyIssue)
+			if err != nil {
+				t.Fatalf("%s: Create() error = %v", tc.name, err)
+			}
+			if err := os.WriteFile(filepath.Join(dirtyInfo.Path, tc.issueID+".txt"), []byte(tc.name+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, dirtyInfo.Path, "add", tc.issueID+".txt")
+			runGit(t, dirtyInfo.Path, "commit", "-m", "Add "+tc.name)
+			dirtyHead := strings.TrimSpace(runGit(t, dirtyInfo.Path, "rev-parse", "HEAD"))
+
+			dirtyStaging := filepath.Join(restarted.root, "landing-"+dirtyInfo.Key)
+			runGit(t, restarted.sourceRoot, "worktree", "add", "--detach", dirtyStaging, head)
+			if err := restarted.recordLandingOwnership(t.Context(), dirtyStaging); err != nil {
+				t.Fatalf("%s: recordLandingOwnership() error = %v", tc.name, err)
+			}
+			dirtyStagingAdminDir := strings.TrimSpace(runGit(t, dirtyStaging, "rev-parse", "--absolute-git-dir"))
+			const stagedContent = "staged unpublished landing edit\n"
+			stagedFile := filepath.Join(dirtyStaging, "staged-unpublished.txt")
+			if err := os.WriteFile(stagedFile, []byte(stagedContent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, dirtyStaging, "add", "staged-unpublished.txt")
+			const untrackedContent = "untracked unpublished landing note\n"
+			untrackedFile := filepath.Join(dirtyStaging, "untracked-unpublished.txt")
+			if err := os.WriteFile(untrackedFile, []byte(untrackedContent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.breakHead {
+				breakWorktreeAdminHead(t, dirtyStagingAdminDir)
+			}
+
+			if _, landErr := restarted.LandChange(t.Context(), dirtyInfo, dirtyIssue, LandOptions{
+				HeadSHA:      dirtyHead,
+				Method:       "squash",
+				Message:      "Retry landing with " + tc.name,
+				TargetBranch: targetBranch,
+			}); !errors.Is(landErr, ErrWorkspacePreserved) {
+				t.Fatalf("%s: LandChange() error = %v, want ErrWorkspacePreserved", tc.name, landErr)
+			}
+			if got, err := os.ReadFile(stagedFile); err != nil || string(got) != stagedContent {
+				t.Fatalf("%s: staged file lost or modified: content=%q err=%v", tc.name, string(got), err)
+			}
+			if got, err := os.ReadFile(untrackedFile); err != nil || string(got) != untrackedContent {
+				t.Fatalf("%s: untracked file lost or modified: content=%q err=%v", tc.name, string(got), err)
+			}
+			if _, statErr := os.Stat(filepath.Join(dirtyStagingAdminDir, "index")); statErr != nil {
+				t.Fatalf("%s: staging index was lost: %v", tc.name, statErr)
+			}
+			if !tc.breakHead {
+				if stagedNames := strings.TrimSpace(runGit(t, dirtyStaging, "diff", "--cached", "--name-only")); stagedNames != "staged-unpublished.txt" {
+					t.Fatalf("%s: staged index entry lost: got %q, want staged-unpublished.txt", tc.name, stagedNames)
+				}
+			}
 		}
 	})
 }
