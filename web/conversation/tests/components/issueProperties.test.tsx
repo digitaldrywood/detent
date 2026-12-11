@@ -52,4 +52,47 @@ describe("IssueProperties for a reader who cannot write", () => {
     expect(screen.getByTestId("state-menu")).toBeTruthy();
     expect(screen.getByTestId("priority-menu")).toBeTruthy();
   });
+
+  it("resolves a raw user ID assignee to the member name and initials", () => {
+    const item = {
+      state: "In Progress",
+      priority: "High",
+      labels: [],
+      assignees: ["user_01EXAMPLE"],
+      blockedBy: [],
+      attempt: null,
+      change: null,
+      effort: null,
+      epic: null,
+    } as unknown as WorkItemView;
+    render(
+      <IssueProperties
+        item={item}
+        states={[{ name: "In Progress", category: "started" }]}
+        moves={[]}
+        laneCategory="started"
+        onMove={noop}
+        onPriority={noop}
+        onLabels={noop}
+        labelCatalogue={[]}
+        onAssignees={noop}
+        members={[]}
+        viewer={{ id: "owner@example.test", label: "Example Owner", email: "owner@example.test", userId: "user_01EXAMPLE" }}
+        onInvite={null}
+        inviteReason="Only owners can invite."
+        canWrite={false}
+        saving={false}
+        runner={null}
+        attempts=""
+        related={[]}
+        relatedCandidates={[]}
+        onAddRelated={noop}
+        onOpenPullRequest={null}
+      />,
+    );
+    const row = screen.getByTestId("issue-assignee");
+    expect(row.textContent).toContain("Example Owner");
+    expect(row.textContent).not.toContain("user_01EXAMPLE");
+    expect(screen.getByTestId("assignee-avatar").textContent).toBe("EO");
+  });
 });

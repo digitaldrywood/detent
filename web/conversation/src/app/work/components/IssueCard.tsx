@@ -12,6 +12,8 @@ import { LaneMenu } from "./LaneMenu.tsx";
 import { Pill, type PillTone } from "./Pill.tsx";
 import { waitingLabel } from "../lib/dependencies.ts";
 import { DependencyPopover } from "./DependencyDetails.tsx";
+import { resolveAssignee, type MemberOption } from "../lib/issuePickers.ts";
+import { AssigneeAvatar } from "./issueGlyphs.tsx";
 export { Pill, PILL_TONE, type PillTone } from "./Pill.tsx";
 
 const EXECUTION_STAGE_LABELS = new Map([
@@ -57,6 +59,7 @@ export interface IssueCardProps {
   readonly terminal?: boolean;
   /** The project dot renders in the all-projects scope only. */
   readonly showProject: boolean;
+  readonly members?: readonly MemberOption[];
   readonly now?: number;
   readonly onOpen: (item: WorkItemView) => void;
   /** The reader is about to open the card: hover or focus on its title. */
@@ -138,6 +141,7 @@ export function IssueCard({
   item,
   terminal = item.terminal,
   showProject,
+  members = [],
   now,
   onOpen,
   onIntent,
@@ -274,6 +278,22 @@ export function IssueCard({
         )}
       </div>
       <div className="mt-0.5 flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-border pt-2 text-[11px] text-muted-foreground" data-testid="issue-card-metadata-row">
+        {!live && item.assignees.length > 0 ? (() => {
+          const resolved = item.assignees.map((assignee) => resolveAssignee(assignee, members));
+          const primary = resolved[0]!;
+          const extra = resolved.length > 1 ? ` +${resolved.length - 1}` : "";
+          const label = resolved.map((entry) => entry.label).join(", ");
+          return (
+            <span
+              className="inline-flex min-w-0 max-w-44 items-center gap-1.5"
+              data-testid="issue-card-assignee"
+              title={`Assigned to ${label} · held from automated dispatch`}
+            >
+              <AssigneeAvatar name={primary.label} src={primary.avatarUrl} className="size-4 text-[8px]" />
+              <span className="truncate text-foreground/80">{primary.label}{extra}</span>
+            </span>
+          );
+        })() : null}
         {attempt === null || attempt.attemptNumber === null || attempt.attemptNumber < 2 ? null : (
           <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap tabular-nums" data-testid="issue-card-attempt">
             <RotateCcwIcon aria-hidden className="size-3.5 shrink-0" />

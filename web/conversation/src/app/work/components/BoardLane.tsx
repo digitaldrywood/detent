@@ -4,6 +4,7 @@ import React from "react";
 import { Button } from "../../../components/ui/button.tsx";
 import { cn } from "../../../lib/utils.ts";
 import { isBlocked, isLive, type Lane, type WorkItemView } from "../lib/model.ts";
+import type { MemberOption } from "../lib/issuePickers.ts";
 import { IssueCard } from "./IssueCard.tsx";
 
 export interface BoardLaneProps {
@@ -15,6 +16,7 @@ export interface BoardLaneProps {
   readonly onShowMore?: (() => void) | null;
   readonly loadingMore?: boolean;
   readonly showProject: boolean;
+  readonly members?: readonly MemberOption[];
   readonly now?: number;
   readonly onOpen: (item: WorkItemView) => void;
   readonly onIntent?: (item: WorkItemView) => void;
@@ -41,6 +43,7 @@ export function BoardLane({
   onShowMore = null,
   loadingMore = false,
   showProject,
+  members,
   now,
   onOpen,
   onIntent,
@@ -149,6 +152,7 @@ export function BoardLane({
               item={item}
               terminal={lane.terminal}
               showProject={showProject}
+              members={members}
               now={now}
               onOpen={onOpen}
               onIntent={onIntent}

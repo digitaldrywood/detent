@@ -8,6 +8,7 @@ import {
   matchesQuery,
   prioritySections,
   relatedSections,
+  resolveAssignee,
   statusSections,
   userLabels,
   type PickerSection,
@@ -238,6 +239,33 @@ describe("the assignee picker", () => {
   it("offers only No assignee when the hub served no members", () => {
     const sections = assigneeSections({ ...base, assignees: [], members: [], viewer: null });
     expect(keys(sections)).toEqual(["none", "invite"]);
+  });
+
+  it("matches and resolves raw user IDs to member display names and avatars", () => {
+    const namedViewer = {
+      id: "owner@example.test",
+      label: "Example Owner",
+      email: "owner@example.test",
+      userId: "user_01EXAMPLE",
+      avatarUrl: "https://example.test/owner.png",
+    };
+    expect(resolveAssignee("user_01EXAMPLE", [], namedViewer)).toEqual({
+      raw: "user_01EXAMPLE",
+      label: "Example Owner",
+      email: "owner@example.test",
+      avatarUrl: "https://example.test/owner.png",
+    });
+
+    const sections = assigneeSections({
+      ...base,
+      viewer: namedViewer,
+      members: [namedViewer, ...members],
+      assignees: ["user_01EXAMPLE"],
+    });
+    const viewerOption = rows(sections).find((option) => option.key === "owner@example.test");
+    expect(viewerOption?.selected).toBe(true);
+    expect(viewerOption?.detail).toBe("owner@example.test");
+    expect(viewerOption?.action).toEqual({ kind: "assign", assignees: [] });
   });
 });
 

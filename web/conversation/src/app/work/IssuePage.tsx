@@ -57,6 +57,7 @@ import {
   type RelatedCandidate,
   type RelatedEntry,
 } from "./components/IssueProperties.tsx";
+import { actorToMemberOption, memberToMemberOption } from "./lib/issuePickers.ts";
 import { IssueResources, type ResourceRow } from "./components/IssueResources.tsx";
 import { IssueDiagnostics, IssueDetailTabs } from "./components/IssueDiagnostics.tsx";
 import { SourceRecoveryControls } from "./components/SourceRecoveryControls.tsx";
@@ -505,14 +506,14 @@ function IssueSurface({
     async (): Promise<readonly MemberOption[]> =>
       (await accountApi.members()).members
         .filter((member) => member.status === "active" && member.email.trim().length > 0)
-        .map((member) => ({ id: member.email, label: member.email })),
+        .map(memberToMemberOption),
     [accountApi],
   );
   const options = useIssueOptions(http, readMembers, projectId, optionsNonce);
-  const viewer = React.useMemo<MemberOption | null>(() => {
-    const email = account?.actor.email ?? "";
-    return email.trim().length === 0 ? null : { id: email, label: email };
-  }, [account?.actor.email]);
+  const viewer = React.useMemo<MemberOption | null>(
+    () => actorToMemberOption(account?.actor),
+    [account?.actor],
+  );
 
   const project =
     projectId === null

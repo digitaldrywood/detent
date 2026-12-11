@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/issueorigin"
 	"github.com/digitaldrywood/detent/internal/operatortool"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -31,6 +33,9 @@ func (s *Service) CreateNativeIssueCommand(ctx context.Context, scope hubscope.N
 	operation := nativeIssueCreationOperation(scope)
 	if request.ChallengeToken != "" {
 		operation += "/duplicate-confirmation"
+	}
+	if len(request.Assignees) > 0 {
+		request.Assignees = s.normalizeMemberAssignees(ctx, scope.Organization, request.Assignees)
 	}
 	result, err := s.executeWorkItemRecordMutation(ctx, scope, hubapi.NativeCommandOptions{OperationID: operation, Feature: "collaboration"}, request.Mutation, request, "")
 	if err == nil && s.wakeSpriteRunnersAfter != nil {
@@ -75,11 +80,47 @@ func (s *Service) updateNativeIssueCommand(ctx context.Context, scope hubscope.N
 	if s.config.TenantRepository == nil {
 		return nil, hubapi.NativeWorkItemStorageUnavailable()
 	}
+	if request.Assignees != nil && len(*request.Assignees) > 0 {
+		normalized := s.normalizeMemberAssignees(ctx, scope.Organization, *request.Assignees)
+		request.Assignees = &normalized
+	}
 	result, err := s.executeWorkItemRecordMutation(ctx, scope, options, request.Mutation, request, "")
 	if err == nil && request.Assignees != nil && len(*request.Assignees) == 0 && s.wakeSpriteRunnersAfter != nil {
 		s.wakeSpriteRunnersAfter(ctx, scope, result)
 	}
 	return result, err
+}
+
+func (s *Service) normalizeMemberAssignees(ctx context.Context, organization tracker.OrganizationID, assignees []string) []string {
+	if len(assignees) == 0 || s.config.AccessRepository == nil || organization == "" {
+		return assignees
+	}
+	needsLookup := false
+	for _, raw := range assignees {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" && !strings.Contains(trimmed, "@") {
+			needsLookup = true
+			break
+		}
+	}
+	if !needsLookup {
+		return assignees
+	}
+	normalized := make([]string, len(assignees))
+	copy(normalized, assignees)
+	_ = s.AccessRead(ctx, organization, func(r tenantstore.Reader) error {
+		for i, raw := range normalized {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" || strings.Contains(trimmed, "@") {
+				continue
+			}
+			member, err := r.AccessMember(ctx, trimmed)
+			if err == nil && member.Active && strings.TrimSpace(member.Email) != "" {
+				normalized[i] = strings.TrimSpace(member.Email)
+			}
+		}
+		return nil
+	})
+	return normalized
 }
 
 func (s *Service) changeNativeDependencyCommand(ctx context.Context, scope hubscope.NativeScope, item string, request tracker.DependencyMutation) (json.RawMessage, error) {

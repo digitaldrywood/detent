@@ -13,6 +13,8 @@ import type { WorkTab } from "../lib/viewState.ts";
 import { cn } from "../../../lib/utils.ts";
 import { issueNumber, projectHue } from "../lib/format.ts";
 import { isLive, type WorkItemView } from "../lib/model.ts";
+import { resolveAssignee, type MemberOption } from "../lib/issuePickers.ts";
+import { AssigneeAvatar } from "./issueGlyphs.tsx";
 import { LaneMenu } from "./LaneMenu.tsx";
 import { AgeText, ElapsedText, Pill, PullRequestBadge, priorityTone, statusPill } from "./IssueCard.tsx";
 
@@ -23,6 +25,7 @@ export function WorkList({
   loading = false,
   onLoadMore,
   showProject,
+  members = [],
   now,
   onOpen,
   onIntent,
@@ -36,6 +39,7 @@ export function WorkList({
   loading?: boolean;
   onLoadMore?: () => void;
   showProject: boolean;
+  members?: readonly MemberOption[];
   now?: number;
   onOpen: (item: WorkItemView) => void;
   onIntent?: (item: WorkItemView) => void;
@@ -161,7 +165,22 @@ export function WorkList({
                         <ElapsedText at={item.attempt.startedAt} now={now} />
                       </span>
                     </span>
-                  ) : (
+                  ) : item.assignees.length > 0 ? (() => {
+                    const resolved = item.assignees.map((assignee) => resolveAssignee(assignee, members));
+                    const primary = resolved[0]!;
+                    const extra = resolved.length > 1 ? ` +${resolved.length - 1}` : "";
+                    const label = resolved.map((entry) => entry.label).join(", ");
+                    return (
+                      <span
+                        className="inline-flex max-w-40 items-center gap-1.5"
+                        data-testid="work-list-assignee"
+                        title={`Assigned to ${label} · held from automated dispatch`}
+                      >
+                        <AssigneeAvatar name={primary.label} src={primary.avatarUrl} className="size-4 text-[8px]" />
+                        <span className="truncate text-foreground/80">{primary.label}{extra}</span>
+                      </span>
+                    );
+                  })() : (
                     "—"
                   )}
                 </TableCell>
