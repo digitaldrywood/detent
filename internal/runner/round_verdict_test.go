@@ -1049,3 +1049,400 @@ func testProjectGateUnchangedTreeContinuesRepair(t *testing.T) {
 		t.Fatalf("repair prompt missing gate output %q:\n%s", gateOut, run.turnRequest.Prompt)
 	}
 }
+
+type failingJudgeAgent struct {
+	*roundVerdictTestAgent
+	judgeErr error
+}
+
+func (a *failingJudgeAgent) RunTurn(ctx context.Context, req AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
+	if req.TextOnly {
+		return AgentTurnResult{}, a.judgeErr
+	}
+	return a.roundVerdictTestAgent.RunTurn(ctx, req, onUpdate)
+}
+
+func TestSourceRepairProceedsWhenRoundJudgeUnavailable(t *testing.T) {
+	t.Parallel()
+	const (
+		head    = "1111111111111111111111111111111111111111"
+		tree    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		gateOut = "internal/foo/bar.go:10: undefined: baz"
+	)
+	agent := &failingJudgeAgent{
+		roundVerdictTestAgent: &roundVerdictTestAgent{},
+		judgeErr:              errors.New("judge provider temporarily unavailable"),
+	}
+	ws := restoredGateTestWorkspace{
+		fakeWorkspaceBackend: &fakeWorkspaceBackend{},
+		head:                 head,
+		tree:                 tree,
+		receipt: gate.CommandResult{
+			Stage:    gate.StageSourceFinalization,
+			Command:  "go test ./...",
+			ExitCode: 2,
+			HeadSHA:  head,
+			TreeSHA:  tree,
+			Output:   gateOut,
+		},
+	}
+	cfg := config.Default()
+	cfg.Gate.Run = "go test ./..."
+	r, err := NewRunner(Dependencies{
+		Workflow:     config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+		Workspace:    ws,
+		AgentBackend: agent,
+		Logger:       slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := &restoredGateTestExecution{testExecution: &testExecution{}}
+	run := &runnerRun{
+		r:              r,
+		mode:           RunModeImplement,
+		runWorkspace:   ws,
+		info:           workspace.Info{Path: t.TempDir(), Branch: "detent/example"},
+		workspaceIssue: workspace.Issue{ID: "wi_1", Identifier: "prj_example#1", PhaseSource: &tracker.NativePhaseReceipt{}},
+		backend:        agent,
+		req: RunRequest{
+			Mode:               RunModeImplement,
+			Issue:              connector.Issue{ID: "wi_1", Identifier: "prj_example#1", Description: "Fix gate"},
+			Execution:          exec,
+			artifactSpool:      &sourceArtifactSpool{},
+			phaseReceipts:      true,
+			finalizeNativeWork: true,
+			reviewSource:       func(context.Context, *RunResult, *retainedReviewWorkspace) (string, error) { return "", nil },
+		},
+		retryDelay: func(int) time.Duration { return 0 },
+	}
+	result := RunResult{TurnStarted: true, FinalState: FinalStateCompleted}
+	verdictAttempted := false
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	_, roundBlocked, continueRepair, err := run.prepareAndHandleSourceRepair(ctx, ctx, ctx, &agentTurnExecution{
+		turnCount:  1,
+		turnResult: AgentTurnResult{ThreadID: "thread-1", SessionID: "session-1"},
+	}, &result, nil, &verdictAttempted)
+	if err != nil {
+		t.Fatalf("prepareAndHandleSourceRepair() error = %v, want nil on judge outage", err)
+	}
+	if roundBlocked || !continueRepair {
+		t.Fatalf("prepareAndHandleSourceRepair() = (roundBlocked=%v, continueRepair=%v), want (false, true)", roundBlocked, continueRepair)
+	}
+	if !strings.Contains(run.turnRequest.Prompt, gateOut) {
+		t.Fatalf("repair prompt missing gate output %q:\n%s", gateOut, run.turnRequest.Prompt)
+	}
+	if strings.Contains(run.turnRequest.Prompt, "already landed or cannot converge") {
+		t.Fatalf("repair prompt still instructs non-convergent blocked:\n%s", run.turnRequest.Prompt)
+	}
+}
+
+type criteriaVerdictExecution struct {
+	*testExecution
+	previous *progresscheck.RoundVerdict
+	readErr  error
+}
+
+func (e *criteriaVerdictExecution) LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error) {
+	return e.previous, e.readErr
+}
+
+func (e *criteriaVerdictExecution) RecordRoundVerdict(context.Context, progresscheck.RoundInput) error {
+	return nil
+}
+
+func TestReusedSourceCriteriaChanged(t *testing.T) {
+	t.Parallel()
+	const (
+		headA = "1111111111111111111111111111111111111111"
+		headB = "2222222222222222222222222222222222222222"
+	)
+	cfg := config.Default()
+	contract, err := cfg.PolicyIssueContract()
+	if err != nil {
+		t.Fatal(err)
+	}
+	descA := "## Acceptance Criteria\n- Criterion A\n"
+	descB := "## Acceptance Criteria\n- Criterion A\n- Criterion B\n"
+	revA, err := progresscheck.CriteriaRevision(contract.AcceptanceCriteria(descA))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name        string
+		desc        string
+		previous    *progresscheck.RoundVerdict
+		readErr     error
+		reusedHead  string
+		wantChanged bool
+		wantErr     error
+	}{
+		{
+			name:        "matching revision and head allows reuse",
+			desc:        descA,
+			previous:    &progresscheck.RoundVerdict{RoundInput: progresscheck.RoundInput{CriteriaRevision: revA, HeadSHA: headA}, AttemptID: "att-1"},
+			reusedHead:  headA,
+			wantChanged: false,
+		},
+		{
+			name:        "changed criteria on same head invalidates reuse",
+			desc:        descB,
+			previous:    &progresscheck.RoundVerdict{RoundInput: progresscheck.RoundInput{CriteriaRevision: revA, HeadSHA: headA}, AttemptID: "att-1"},
+			reusedHead:  headA,
+			wantChanged: true,
+		},
+		{
+			name:        "verdict from different head invalidates reuse",
+			desc:        descA,
+			previous:    &progresscheck.RoundVerdict{RoundInput: progresscheck.RoundInput{CriteriaRevision: revA, HeadSHA: headB}, AttemptID: "att-2"},
+			reusedHead:  headA,
+			wantChanged: true,
+		},
+		{
+			name:        "missing criteria binding on verdict conservatively invalidates reuse",
+			desc:        descA,
+			previous:    &progresscheck.RoundVerdict{RoundInput: progresscheck.RoundInput{HeadSHA: headA}, AttemptID: "att-1"},
+			reusedHead:  headA,
+			wantChanged: true,
+		},
+		{
+			name:        "non-authority read error conservatively invalidates reuse",
+			desc:        descA,
+			readErr:     errors.New("temporary read failure"),
+			reusedHead:  headA,
+			wantChanged: true,
+		},
+		{
+			name:       "authority error is propagated",
+			desc:       descA,
+			readErr:    ErrExecutionAuthorityUnavailable,
+			reusedHead: headA,
+			wantErr:    ErrExecutionAuthorityUnavailable,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			exec := &criteriaVerdictExecution{testExecution: &testExecution{}, previous: tt.previous, readErr: tt.readErr}
+			run := &runnerRun{
+				workflow: config.Workflow{Config: cfg},
+				req: RunRequest{
+					Issue:     connector.Issue{Description: tt.desc},
+					Execution: exec,
+				},
+			}
+			got, err := run.reusedSourceCriteriaChanged(t.Context(), tt.reusedHead, "att-1")
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("reusedSourceCriteriaChanged() err = %v, want %v", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil || got != tt.wantChanged {
+				t.Fatalf("reusedSourceCriteriaChanged() = (%v, %v), want (%v, nil)", got, err, tt.wantChanged)
+			}
+		})
+	}
+}
+
+func TestReviewRecoveryUsesImmutableVersionTimestampAndPreservesPublicationRecovery(t *testing.T) {
+	t.Parallel()
+	const head = "1111111111111111111111111111111111111111"
+	publishedAt := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	commentAt := publishedAt.Add(time.Minute)
+	lateUpdateAt := publishedAt.Add(5 * time.Minute)
+
+	recovery := tracker.NativeRecovery{
+		Change: &tracker.NativeChangeReference{ChangeID: "chg-1", VersionID: "ver-1", HeadSHA: head},
+		ChangeDetail: &tracker.ChangeDetail{
+			Change: tracker.ChangeRequest{ID: "chg-1", CurrentVersion: "ver-1"},
+			Versions: []tracker.ChangeVersion{
+				{ID: "ver-1", ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: head}, CreatedAt: publishedAt},
+			},
+		},
+		Attempts: []tracker.NativeAttempt{
+			{
+				NativeRunData: tracker.NativeRunData{AttemptID: "att-1"},
+				Status:        "interrupted",
+				UpdatedAt:     lateUpdateAt,
+				Checkpoint: &tracker.NativeCheckpoint{
+					HeadSHA:        head,
+					ExternalEffect: "git_push",
+					EffectID:       "eff-1",
+					EffectState:    "ambiguous",
+				},
+			},
+		},
+		Discussion: []tracker.NativeComment{
+			{
+				Actor:     tracker.Actor{Kind: "human", PrincipalID: "user-1"},
+				Body:      "Please update the error message.",
+				CreatedAt: commentAt,
+			},
+		},
+	}
+
+	exec := &testExecution{recovery: recovery}
+	run := &runnerRun{
+		r:              &Runner{logger: slog.New(slog.DiscardHandler)},
+		workflow:       config.Workflow{Config: config.Default()},
+		mode:           RunModeImplement,
+		reviewRecovery: &recovery.Attempts[0],
+		req: RunRequest{
+			Mode:      RunModeImplement,
+			Execution: exec,
+			Issue:     connector.Issue{ID: "wi_1"},
+		},
+	}
+	mustImpl, err := run.mustScheduleImplementation(t.Context())
+	if err != nil {
+		t.Fatalf("mustScheduleImplementation() error = %v", err)
+	}
+	if !mustImpl {
+		t.Fatal("mustScheduleImplementation() = false, want true when human comment arrived after immutable publish before late attempt UpdatedAt")
+	}
+
+	run.publicationRecovery = true
+	run.reviewRecovery = &recovery.Attempts[0]
+	if _, handled, err := run.prepareRecoveryAndPolicy(t.Context()); err != nil || handled {
+		t.Fatalf("prepareRecoveryAndPolicy() = (handled=%v, err=%v), want (false, nil)", handled, err)
+	}
+	if !run.publicationRecovery {
+		t.Fatal("prepareRecoveryAndPolicy() cleared publicationRecovery for uncertain forge effect")
+	}
+	if run.reviewRecovery != nil || run.turnRecovery != nil {
+		t.Fatalf("prepareRecoveryAndPolicy() kept review/turn recovery despite newer human comment: review=%v turn=%v", run.reviewRecovery, run.turnRecovery)
+	}
+}
+
+func TestAppendPriorRecoverySkipsSupersededRejection(t *testing.T) {
+	t.Parallel()
+	const head = "1111111111111111111111111111111111111111"
+	ws := roundVerdictTestWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{}, head: head}
+	execution := &roundVerdictTestExecution{
+		testExecution: &testExecution{
+			recovery: tracker.NativeRecovery{
+				ChangeDetail: &tracker.ChangeDetail{
+					Change: tracker.ChangeRequest{ID: "chg-1", CurrentVersion: "ver-1"},
+					Versions: []tracker.ChangeVersion{
+						{ID: "ver-1", ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: head}},
+					},
+					Reviews: []tracker.ChangeReview{
+						{
+							VersionID: "ver-1",
+							Decision:  "changes_requested",
+							Validator: &gate.ValidatorResult{Verdict: gate.ValidatorVerdictRework, Summary: "Obsolete rejection"},
+						},
+						{
+							VersionID: "ver-1",
+							Decision:  "approved",
+							Validator: &gate.ValidatorResult{Verdict: gate.ValidatorVerdictPass, Summary: "All checks pass"},
+						},
+					},
+				},
+			},
+		},
+	}
+	run := &runnerRun{
+		r:            &Runner{logger: slog.New(slog.DiscardHandler)},
+		mode:         RunModeImplement,
+		runWorkspace: ws,
+		req:          RunRequest{Mode: RunModeImplement, Execution: execution},
+	}
+	run.appendPriorRoundVerdictReason(t.Context())
+	if strings.Contains(run.promptOptions.PriorAttempt.Reason, "Obsolete rejection") {
+		t.Fatalf("PriorAttempt.Reason surfaced superseded rejection:\n%s", run.promptOptions.PriorAttempt.Reason)
+	}
+}
+
+type pendingPlanExecution struct {
+	*testExecution
+	continuation *tracker.NativePhaseContinuation
+	started      bool
+}
+
+func (e *pendingPlanExecution) Start(context.Context, tracker.NativeExecutionIdentity) error {
+	e.started = true
+	return nil
+}
+
+func (e *pendingPlanExecution) PhaseReceipts(context.Context, string) (*tracker.NativePhaseContinuation, error) {
+	return e.continuation, nil
+}
+
+func (e *pendingPlanExecution) VerifyPhaseAuthority(context.Context) error { return nil }
+func (e *pendingPlanExecution) RecordPhaseReceipt(context.Context, string, string, string, string, string) error {
+	return nil
+}
+
+func TestRunExecutionPendingHumanPlanAndRetiredPlanPreflight(t *testing.T) {
+	t.Parallel()
+	cfg := config.Default()
+	cfg.Plan.Enabled = true
+	cfg.Plan.Review = gate.PlanReviewHuman
+
+	t.Run("existing unapproved human plan waits without starting implementation", func(t *testing.T) {
+		t.Parallel()
+		ws := &deadlineRoundWorkspace{completedExecutionWorkspace: completedExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Branch: "detent/example"}, recoveryStates: []workspace.RecoveryState{{HeadSHA: strings.Repeat("a", 40)}}}}}}
+		agent := &roundVerdictTestAgent{}
+		r, err := NewRunner(Dependencies{
+			Workflow:     config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+			Workspace:    ws,
+			AgentBackend: agent,
+			Logger:       slog.New(slog.DiscardHandler),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := &pendingPlanExecution{
+			testExecution: &testExecution{},
+			continuation: &tracker.NativePhaseContinuation{
+				Plan: &tracker.NativePlanState{Draft: "1. Refactor handler", Accepted: false},
+			},
+		}
+		result, err := r.runExecution(t.Context(), RunRequest{
+			Mode:      RunModeImplement,
+			Execution: exec,
+			Issue:     connector.Issue{ID: "wi_1", Identifier: "prj_example#1", State: "Todo"},
+		})
+		if err != nil {
+			t.Fatalf("runExecution() error = %v", err)
+		}
+		if result.Output != RunOutputPlanApprovalWait || !strings.Contains(result.FinalMessage, tracker.PlanApprovalQuestion) || exec.started {
+			t.Fatalf("result=%+v started=%v, want plan approval wait without starting implementation", result, exec.started)
+		}
+	})
+
+	t.Run("configured human-review workflow without pending plan does not fail obsolete preflight", func(t *testing.T) {
+		t.Parallel()
+		ws := &deadlineRoundWorkspace{completedExecutionWorkspace: completedExecutionWorkspace{retainedExecutionWorkspace: retainedExecutionWorkspace{fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Branch: "detent/example"}, recoveryStates: []workspace.RecoveryState{{HeadSHA: strings.Repeat("a", 40)}}}}}}
+		agent := &roundVerdictTestAgent{response: "implemented"}
+		r, err := NewRunner(Dependencies{
+			Workflow:     config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+			Workspace:    ws,
+			AgentBackend: agent,
+			Logger:       slog.New(slog.DiscardHandler),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := &pendingPlanExecution{
+			testExecution: &testExecution{},
+			continuation:  &tracker.NativePhaseContinuation{},
+		}
+		result, err := r.runExecution(t.Context(), RunRequest{
+			Mode:      RunModeImplement,
+			Execution: exec,
+			Issue:     connector.Issue{ID: "wi_2", Identifier: "prj_example#2", State: "Todo"},
+		})
+		if err != nil {
+			t.Fatalf("runExecution() error = %v, want implementation to succeed without obsolete plan preflight failure", err)
+		}
+		if result.Output == RunOutputPlanApprovalWait || !exec.started {
+			t.Fatalf("result=%+v started=%v, want implementation started", result, exec.started)
+		}
+	})
+}

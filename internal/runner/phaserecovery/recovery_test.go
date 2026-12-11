@@ -103,6 +103,28 @@ func TestMustImplementAndTurnResume(t *testing.T) {
 			wantTurnResume:  true,
 			wantPhaseResume: true,
 		},
+		{
+			name: "rejection superseded by later pass of same kind does not force implementation",
+			mutate: func(r *tracker.NativeRecovery) {
+				r.ChangeDetail.Reviews = []tracker.ChangeReview{
+					{
+						VersionID: "ver-1",
+						Decision:  "changes_requested",
+						Validator: &gate.ValidatorResult{Verdict: gate.ValidatorVerdictRework},
+					},
+					{
+						VersionID: "ver-1",
+						Decision:  "approved",
+						Validator: &gate.ValidatorResult{Verdict: gate.ValidatorVerdictPass},
+					},
+				}
+				r.Attempts[0].Steps[0].ReviewState = tracker.NativeStepReviewState(*r)
+				r.Attempts[0].Steps[0].ReviewEpoch = tracker.NativeStepReviewEpoch(*r)
+			},
+			wantMustImpl:    false,
+			wantTurnResume:  true,
+			wantPhaseResume: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -122,5 +144,37 @@ func TestMustImplementAndTurnResume(t *testing.T) {
 				t.Fatalf("PhaseTurnAttempt() != nil is %v, want %v", phaseTurn != nil, tt.wantPhaseResume)
 			}
 		})
+	}
+}
+
+func TestMustImplementRepairResumeDoesNotSuppressUnrelatedRejection(t *testing.T) {
+	t.Parallel()
+	baseTime := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	recovery := tracker.NativeRecovery{
+		Issue: tracker.NativeIssue{DependencyReady: true},
+		ChangeDetail: &tracker.ChangeDetail{
+			Change: tracker.ChangeRequest{ID: "chg-1", CurrentVersion: "ver-1"},
+			Versions: []tracker.ChangeVersion{
+				{ID: "ver-1", CreatedAt: baseTime},
+			},
+			Reviews: []tracker.ChangeReview{
+				{
+					VersionID:          "ver-1",
+					Decision:           "changes_requested",
+					RepairDependencies: []tracker.NativeWorkItemID{"wi_dep"},
+					Validator: &gate.ValidatorResult{
+						Verdict: gate.ValidatorVerdictRework,
+					},
+				},
+				{
+					VersionID:     "ver-1",
+					Decision:      "changes_requested",
+					SecurityAudit: &tracker.SecurityAuditReview{Verdict: "rework"},
+				},
+			},
+		},
+	}
+	if !MustImplement(recovery, baseTime, true, false, false) {
+		t.Fatal("MustImplement() = false, want true when unrelated security audit rejection remains open")
 	}
 }

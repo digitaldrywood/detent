@@ -30,6 +30,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/runtimeoutput"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workpad"
 	"github.com/digitaldrywood/detent/internal/workspace"
 	"github.com/digitaldrywood/detent/internal/workspace/checkpoint"
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
@@ -490,13 +491,13 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			return RunResult{}, err
 		}
 	}
-	if workflow.Config.Plan.Enabled && mode == RunModeImplement && req.Execution != nil && req.Admission == nil {
-		if req.phaseContinuation == nil {
-			return RunResult{}, failedStep("publication", errors.New("native planning requires Git phase receipts"))
-		}
-		if gate.EffectivePlan(workflow.Config.Plan).Review != gate.PlanReviewAutomated && req.phaseContinuation.Plan == nil {
-			return RunResult{}, failedStep("publication", errors.New("native human plan approval is unavailable"))
-		}
+	if mode == RunModeImplement && req.Execution != nil && req.Admission == nil &&
+		req.phaseContinuation != nil && req.phaseContinuation.Plan != nil && !req.phaseContinuation.Plan.Accepted {
+		return RunResult{
+			FinalState:   FinalStateCompleted,
+			Output:       RunOutputPlanApprovalWait,
+			FinalMessage: workpad.BlockedDetail(req.phaseContinuation.Plan.Draft, tracker.PlanApprovalQuestion),
+		}, nil
 	}
 	sourceReviewed := false
 	if runworkspace.NormalizeRunMode(req.Mode) == RunModeImplement {
@@ -604,7 +605,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 	blocked := disposition != nil && disposition.Status == "blocked"
 	_, hasCompletion := req.Execution.(CompletionExecution)
 	willValidate := hasCompletion && outcome == "succeeded" && !blocked && !sourceReviewed && !result.sourceReviewed &&
-		result.NativeLanding == nil
+		result.Output != RunOutputPlanApprovalWait && result.NativeLanding == nil
 	finishCtx, cancel := r.finalizationContext(context.WithoutCancel(guarded), r.afterRunTimeout, context.DeadlineExceeded)
 	defer cancel()
 	if runtime, ok := req.Execution.(RuntimeExecution); ok {
@@ -654,7 +655,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			runErr = errors.Join(runErr, failedStep("publication", err))
 			outcome = "failed"
 		} else if outcome == "succeeded" && !blocked && !sourceReviewed && !result.sourceReviewed &&
-			result.NativeLanding == nil {
+			result.Output != RunOutputPlanApprovalWait && result.NativeLanding == nil {
 			if err := r.validateNativeChange(guarded, req); err != nil {
 				runErr = errors.Join(runErr, err)
 				sourceUnavailable = errors.Is(err, ErrNativeRecoveryRequired) && errors.Is(err, connector.ErrTrackerUnavailable)

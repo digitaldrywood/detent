@@ -45,7 +45,7 @@ type nativeRoundFacts struct {
 	landing          eventstore.LandingReceipt
 }
 
-func validRoundPublication(input progresscheck.Publication) bool {
+func validRoundEnvelope(input progresscheck.Publication) bool {
 	hasSource := input.HeadSHA != "" || input.TreeSHA != ""
 	if input.RoundID == "latest" || strings.TrimSpace(input.RoundID) == "" || len(input.RoundID) > 128 ||
 		strings.TrimSpace(input.IdempotencyKey) == "" || len(input.IdempotencyKey) > 256 ||
@@ -55,9 +55,14 @@ func validRoundPublication(input progresscheck.Publication) bool {
 		return false
 	}
 	raw, err := json.Marshal(input.RoundInput)
-	if err != nil || len(raw) > progresscheck.MaxOutputBytes {
+	return err == nil && len(raw) <= progresscheck.MaxOutputBytes
+}
+
+func validRoundPublication(input progresscheck.Publication) bool {
+	if !validRoundEnvelope(input) {
 		return false
 	}
+	hasSource := input.HeadSHA != "" || input.TreeSHA != ""
 	switch input.Action {
 	case progresscheck.RoundContinue:
 		return nativePhaseName.MatchString(input.NextPhase) && input.HumanAction == ""
@@ -70,13 +75,22 @@ func validRoundPublication(input progresscheck.Publication) bool {
 	}
 }
 
+func validLegacyBlockedReplay(input progresscheck.Publication) bool {
+	return validRoundEnvelope(input) && input.Action == progresscheck.RoundBlocked &&
+		input.NextPhase == "" && strings.TrimSpace(input.Reason) != "" && input.HumanAction == ""
+}
+
 func (s *Service) publishNativeRoundVerdict(c echo.Context, scope hubscope.NativeScope, input progresscheck.Publication) error {
+	replayOnly := false
 	if !validRoundPublication(input) {
-		return s.NativeAPIError(c, hubapi.NativePublicInvalid("Round verdict requires the current attempt, a phase and a valid action with any required source"))
+		if !validLegacyBlockedReplay(input) {
+			return s.NativeAPIError(c, hubapi.NativePublicInvalid("Round verdict requires the current attempt, a phase and a valid action with any required source"))
+		}
+		replayOnly = true
 	}
 	owner := nativeRoundOwner{s, scope, tracker.NativeWorkItemID(c.Param("item"))}
 	ctx := s.runDetailContext(s.ContentContext(c.Request().Context()))
-	record, err := owner.publish(ctx, input)
+	record, err := owner.publish(ctx, input, replayOnly)
 	if err != nil {
 		return s.NativeAPIError(c, hubapi.ProjectRecordError(err))
 	}
@@ -209,7 +223,7 @@ func (o nativeRoundOwner) readFacts(ctx context.Context, input progresscheck.Pub
 	return facts, err
 }
 
-func (o nativeRoundOwner) publish(ctx context.Context, input progresscheck.Publication) (progresscheck.RoundVerdict, error) {
+func (o nativeRoundOwner) publish(ctx context.Context, input progresscheck.Publication, replayOnly bool) (progresscheck.RoundVerdict, error) {
 	facts, err := o.readFacts(ctx, input)
 	if err != nil {
 		return progresscheck.RoundVerdict{}, err
@@ -220,6 +234,9 @@ func (o nativeRoundOwner) publish(ctx context.Context, input progresscheck.Publi
 	}
 	if facts.replay.CommandKey != "" {
 		return o.replay(ctx, facts.replay, hash)
+	}
+	if replayOnly {
+		return progresscheck.RoundVerdict{}, hubapi.NativePublicInvalid("Round verdict requires the current attempt, a phase and a valid action with any required source")
 	}
 	record, err := o.assess(ctx, input, facts)
 	if err != nil {

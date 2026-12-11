@@ -97,11 +97,7 @@ func NewBoardIdentityResolver(cfg config.Config, ctx selector.Context) (*BoardId
 
 // Identity resolves each issue independently; attempt identity remains authoritative.
 func (r *BoardIdentityResolver) Identity(issue connector.Issue) (agentidentity.Identity, error) {
-	mode := RunModeImplement
-	if r.cfg.Plan.Enabled && strings.EqualFold(strings.TrimSpace(issue.State), "todo") {
-		mode = RunModePlan
-	}
-	return r.IdentityForMode(issue, mode)
+	return r.IdentityForMode(issue, RunModeImplement)
 }
 
 func (r *BoardIdentityResolver) IdentityForMode(issue connector.Issue, mode string) (agentidentity.Identity, error) {

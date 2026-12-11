@@ -1,6 +1,7 @@
 package hubserver
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -10,6 +11,11 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -300,6 +306,87 @@ func TestValidRoundPublicationRejectsBlocked(t *testing.T) {
 	if validRoundPublication(withoutReason) {
 		t.Fatalf("expected validRoundPublication to reject blocked action without reason")
 	}
+}
+
+func TestNativeRoundVerdictLegacyBlockedReplayUpgradeBoundary(t *testing.T) {
+	t.Parallel()
+	clock := &leaseTestClock{value: time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)}
+	f := newNativeFixture(t, newClockedPostgresNativeService(t, Config{Clock: clock.Now}), "", "Blocked replay upgrade boundary")
+	approveHubTestPolicy(t, f.service, f.base+"/policy", hubTestPolicy())
+	issue := f.create(t, "Preserve authorized replay of historical blocked verdict")
+	worker := prepareRunner(t, f, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events, runnerauth.Collaborate)
+	worker.enroll(t)
+	path := f.base + "/work-items/" + string(issue.WorkItemID)
+
+	lease := nativeAttemptFixtureLease(t, worker, issue, "legacy-blocked-replay")
+	start := nativeStartedEvent(lease)
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/events", worker.redemption.Credential, start), http.StatusOK)
+
+	legacyInput := progresscheck.Publication{
+		Mutation:  tracker.Mutation{IdempotencyKey: "legacy-idem-1", LeaseID: lease.ID, FencingToken: lease.FencingToken},
+		AttemptID: start.Data.AttemptID,
+		PolicyID:  lease.PolicyID,
+		RoundInput: progresscheck.RoundInput{
+			RoundID: "legacy-blocked-round",
+			Phase:   "project_gate",
+			Action:  progresscheck.RoundBlocked,
+			Reason:  "Historical blocked verdict committed before upgrade.",
+		},
+	}
+	legacyRecord := progresscheck.RoundVerdict{
+		RoundInput:   legacyInput.RoundInput,
+		LeaseID:      legacyInput.LeaseID,
+		FencingToken: legacyInput.FencingToken,
+		AttemptID:    legacyInput.AttemptID,
+		PolicyID:     legacyInput.PolicyID,
+		ObservedAt:   clock.Now(),
+	}
+	raw, err := json.Marshal(legacyRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := hubapi.CommandHash(legacyInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := nativeRoundOwner{f.service, hubscope.NativeScope{Organization: f.project.OrganizationID, Project: f.project.ID}, issue.WorkItemID}
+	ctx := f.service.runDetailContext(t.Context())
+	receipt, err := eventstore.NewContent(f.service.runDetailStoreFor(ctx)).PrepareReceipt(ctx, eventstore.Receipt{
+		OrganizationID: f.project.OrganizationID,
+		ActorID:        nativeProgressReceiptActor,
+		Operation:      owner.operation(),
+		CommandKey:     legacyInput.RoundID,
+		RequestHash:    hash,
+		CreatedAt:      clock.Now(),
+	}, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.config.TenantRepository.WriteTenant(ctx, f.project.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+		_, err := w.PutReceipt(ctx, receipt)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	replayed := performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", worker.redemption.Credential, legacyInput)
+	requireNativeStatus(t, replayed, http.StatusOK)
+	var got progresscheck.RoundVerdict
+	if err := json.Unmarshal(replayed.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.RoundID != legacyInput.RoundID || got.Action != progresscheck.RoundBlocked || got.Reason != legacyInput.Reason {
+		t.Fatalf("replayed verdict = %+v, want %+v", got, legacyRecord)
+	}
+
+	changedPayload := legacyInput
+	changedPayload.Reason = "Mutated replay payload"
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", worker.redemption.Credential, changedPayload), http.StatusConflict)
+
+	newBlocked := legacyInput
+	newBlocked.RoundID = "new-blocked-round"
+	newBlocked.IdempotencyKey = "new-blocked-idem"
+	requireNativeStatus(t, performHubAPIRequest(t, f.service, http.MethodPost, path+"/progress", worker.redemption.Credential, newBlocked), http.StatusUnprocessableEntity)
 }
 
 func TestNativeRoundVerdictDetectsRepeatedPreStartFailureAcrossClaims(t *testing.T) {

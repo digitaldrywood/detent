@@ -27,23 +27,62 @@ func MustImplement(recovery tracker.NativeRecovery, since time.Time, repairResum
 	if detail.Summary.Status == "stale_policy" {
 		return true
 	}
-	if !repairResume && detail.Summary.NativeReview == "changes_requested" {
+	if len(OutstandingRejections(recovery, repairResume)) > 0 {
 		return true
 	}
-	if !repairResume {
-		for _, review := range detail.Reviews {
-			if review.VersionID != detail.Change.CurrentVersion {
-				continue
-			}
-			if review.Decision == "changes_requested" ||
-				review.ImplementationReview != nil && review.ImplementationReview.Verdict == gate.ValidatorVerdictRework ||
-				review.Validator != nil && review.Validator.Verdict == gate.ValidatorVerdictRework ||
-				review.SecurityAudit != nil && review.SecurityAudit.Verdict != "pass" {
-				return true
-			}
+	return !repairResume && len(detail.Reviews) == 0 && detail.Summary.NativeReview == "changes_requested"
+}
+
+func OutstandingRejections(recovery tracker.NativeRecovery, repairResume bool) []*tracker.ChangeReview {
+	detail := recovery.ChangeDetail
+	if detail == nil || detail.Change.CurrentVersion == "" {
+		return nil
+	}
+	var implReview, validatorReview, securityReview, genericReview *tracker.ChangeReview
+	for i := range detail.Reviews {
+		review := &detail.Reviews[i]
+		if review.VersionID != detail.Change.CurrentVersion {
+			continue
+		}
+		switch {
+		case review.ImplementationReview != nil:
+			implReview = review
+		case review.Validator != nil:
+			validatorReview = review
+		case review.SecurityAudit != nil:
+			securityReview = review
+		default:
+			genericReview = review
 		}
 	}
-	return false
+	var rejected []*tracker.ChangeReview
+	for _, review := range []*tracker.ChangeReview{validatorReview, implReview, securityReview, genericReview} {
+		if !reviewRejected(review) {
+			continue
+		}
+		if repairResume && len(review.RepairDependencies) > 0 && len(review.IndependentFailures()) > 0 &&
+			tracker.RepairDependenciesReady(recovery.Issue, review.RepairDependencies) {
+			continue
+		}
+		rejected = append(rejected, review)
+	}
+	return rejected
+}
+
+func reviewRejected(review *tracker.ChangeReview) bool {
+	if review == nil {
+		return false
+	}
+	switch {
+	case review.ImplementationReview != nil:
+		return review.ImplementationReview.Verdict == gate.ValidatorVerdictRework || review.Decision == "changes_requested"
+	case review.Validator != nil:
+		return review.Validator.Verdict == gate.ValidatorVerdictRework || review.Decision == "changes_requested"
+	case review.SecurityAudit != nil:
+		return review.SecurityAudit.Verdict != "pass" || review.Decision == "changes_requested"
+	default:
+		return review.Decision == "changes_requested"
+	}
 }
 
 func hasHumanCommentAfter(recovery tracker.NativeRecovery, since time.Time) bool {
@@ -67,6 +106,19 @@ func hasHumanCommentAfter(recovery tracker.NativeRecovery, since time.Time) bool
 		}
 	}
 	return false
+}
+
+func currentVersionCreatedAt(recovery tracker.NativeRecovery) time.Time {
+	detail := recovery.ChangeDetail
+	if detail == nil || detail.Change.CurrentVersion == "" {
+		return time.Time{}
+	}
+	for _, v := range detail.Versions {
+		if v.ID == detail.Change.CurrentVersion {
+			return v.CreatedAt
+		}
+	}
+	return time.Time{}
 }
 
 func ReviewAttempt(recovery tracker.NativeRecovery, command string, landingNeedsWork func() bool, completed func(string) bool) *tracker.NativeAttempt {
@@ -192,7 +244,7 @@ func TurnAttempt(recovery tracker.NativeRecovery, repairResume, landingNeedsWork
 			}
 			since := receipt.CompletedAt
 			if since.IsZero() {
-				since = attempt.UpdatedAt
+				since = currentVersionCreatedAt(recovery)
 			}
 			if MustImplement(recovery, since, repairResume, landingNeedsWork, false) {
 				return nil
@@ -232,7 +284,7 @@ func PhaseTurnAttempt(recovery tracker.NativeRecovery, phase tracker.NativePhase
 			}
 			since := receipt.CompletedAt
 			if since.IsZero() {
-				since = attempt.UpdatedAt
+				since = currentVersionCreatedAt(recovery)
 			}
 			if MustImplement(recovery, since, false, landingNeedsWork, false) {
 				return nil
