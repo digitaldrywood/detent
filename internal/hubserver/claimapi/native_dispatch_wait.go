@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -23,6 +24,30 @@ import (
 
 func DispatchNotificationKey(organization tracker.OrganizationID) string {
 	return "dispatch:" + string(organization)
+}
+
+func ProjectDispatchNotificationKey(organization tracker.OrganizationID, project tracker.ProjectID) string {
+	return "dispatch:" + string(organization) + ":project:" + string(project)
+}
+
+func RunnerDispatchNotificationKey(organization tracker.OrganizationID, runnerID string) string {
+	return "dispatch:" + string(organization) + ":runner:" + runnerID
+}
+
+func compositeDispatchCursor(orgCursor, projectCursor, runnerCursor string) string {
+	projectRev := cursorRevision(projectCursor)
+	runnerRev := cursorRevision(runnerCursor)
+	if projectRev == "0" && runnerRev == "0" {
+		return orgCursor
+	}
+	return orgCursor + "|p:" + projectRev + "|r:" + runnerRev
+}
+
+func cursorRevision(cursor string) string {
+	if idx := strings.LastIndexByte(cursor, ':'); idx >= 0 && idx+1 < len(cursor) {
+		return cursor[idx+1:]
+	}
+	return "0"
 }
 
 type WaitDeps struct {
@@ -45,8 +70,13 @@ func (d WaitDeps) WaitNativeCandidates(c echo.Context) error {
 		wait = parsed
 	}
 	scope := hubscope.NativeRequestScope(c)
-	key := DispatchNotificationKey(scope.Organization)
-	d.Cursor(key)
+	orgKey := DispatchNotificationKey(scope.Organization)
+	projectKey := ProjectDispatchNotificationKey(scope.Organization, scope.Project)
+	runnerKey := RunnerDispatchNotificationKey(scope.Organization, scope.Credential.Runner.RunnerID)
+	readCursor := func() string {
+		return compositeDispatchCursor(d.Cursor(orgKey), d.Cursor(projectKey), d.Cursor(runnerKey))
+	}
+	readCursor()
 	authorize := func() error {
 		ctx := c.Request().Context()
 		now := d.Now().UTC()
@@ -78,14 +108,22 @@ func (d WaitDeps) WaitNativeCandidates(c echo.Context) error {
 	if err := authorize(); err != nil {
 		return d.HTTPError(c, err)
 	}
-	subscription, cancel := d.Subscribe(key)
-	defer cancel()
+	orgSub, cancelOrg := d.Subscribe(orgKey)
+	defer cancelOrg()
+	projectSub, cancelProject := d.Subscribe(projectKey)
+	defer cancelProject()
+	runnerSub, cancelRunner := d.Subscribe(runnerKey)
+	defer cancelRunner()
 	select {
-	case <-subscription.Closed():
+	case <-orgSub.Closed():
+		return c.NoContent(http.StatusServiceUnavailable)
+	case <-projectSub.Closed():
+		return c.NoContent(http.StatusServiceUnavailable)
+	case <-runnerSub.Closed():
 		return c.NoContent(http.StatusServiceUnavailable)
 	default:
 	}
-	cursor := d.Cursor(key)
+	cursor := readCursor()
 	if c.QueryParam("after") == cursor {
 		newTimer := d.NewTimer
 		if newTimer == nil {
@@ -96,10 +134,16 @@ func (d WaitDeps) WaitNativeCandidates(c echo.Context) error {
 		select {
 		case <-c.Request().Context().Done():
 			return c.Request().Context().Err()
-		case <-subscription.Closed():
+		case <-orgSub.Closed():
+			return c.NoContent(http.StatusServiceUnavailable)
+		case <-projectSub.Closed():
+			return c.NoContent(http.StatusServiceUnavailable)
+		case <-runnerSub.Closed():
 			return c.NoContent(http.StatusServiceUnavailable)
 		case <-timer.C:
-		case <-subscription.Wake():
+		case <-orgSub.Wake():
+		case <-projectSub.Wake():
+		case <-runnerSub.Wake():
 		}
 		if err := authorize(); err != nil {
 			return d.HTTPError(c, err)
@@ -107,5 +151,5 @@ func (d WaitDeps) WaitNativeCandidates(c echo.Context) error {
 	}
 	return c.JSON(http.StatusOK, struct {
 		Cursor string `json:"cursor"`
-	}{d.Cursor(key)})
+	}{readCursor()})
 }

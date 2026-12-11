@@ -106,6 +106,52 @@ type CandidatePage struct {
 	Next  CandidateCursor
 }
 
+type RankedShortlistCursor struct {
+	PreferredRank int64
+	ProjectRank   int64
+	LaneRank      int64
+	Priority      int64
+	AgingBoost    int64
+	Created       time.Time
+	StateRank     int64
+	LabelRank     int64
+	UnblockerRank int64
+	Rank          string
+	ProjectID     tracker.ProjectID
+	WorkItemID    tracker.NativeWorkItemID
+}
+
+type RankedShortlistQuery struct {
+	RunnerID                string
+	TargetCandidate         *Candidate
+	ExcludeTargetProject    bool
+	States                  []string
+	Authors                 []string
+	Repositories            []string
+	Assignees               []string
+	IncludeLabels           []string
+	ExcludeLabels           []string
+	IncludeAssigned         bool
+	PrioritizeUnblockers    bool
+	StatePriority           []string
+	LabelPriority           []string
+	AvailableAt             time.Time
+	IncludeRecordedRecovery bool
+	After                   RankedShortlistCursor
+	Limit                   int
+}
+
+type RankedCandidate struct {
+	Candidate
+	ProjectRank int
+	Preferred   bool
+}
+
+type RankedShortlistPage struct {
+	Items []RankedCandidate
+	Next  RankedShortlistCursor
+}
+
 type WorkItemFacts struct {
 	OrganizationID    tracker.OrganizationID
 	ProjectID         tracker.ProjectID
@@ -187,6 +233,7 @@ type CapacityUsage struct {
 type Reader interface {
 	QueueListPage(context.Context, QueueListQuery) ([]QueueListRow, error)
 	CandidatePage(context.Context, CandidateQuery) (CandidatePage, error)
+	RankedCandidateShortlist(context.Context, RankedShortlistQuery) (RankedShortlistPage, error)
 	SelectionCursor(context.Context, string, tracker.ProjectID) (SelectionCursor, error)
 	WorkItemFacts(context.Context, tracker.ProjectID, tracker.NativeWorkItemID) (WorkItemFacts, error)
 	QueueEntry(context.Context, tracker.ProjectID, tracker.NativeWorkItemID, string) (QueueEntry, error)

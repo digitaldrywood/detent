@@ -150,6 +150,13 @@ func (s *Service) runnerNotifyDispatch() func(tracker.OrganizationID) {
 	return func(org tracker.OrganizationID) { s.notifications.notify(claimapi.DispatchNotificationKey(org)) }
 }
 
+func (s *Service) runnerNotifyDispatchKey() func(string) {
+	if s.notifications == nil {
+		return nil
+	}
+	return s.notifications.notify
+}
+
 func (s *Service) signalNativeDispatch(scope hubscope.NativeScope) {
 	s.notifications.notify(claimapi.DispatchNotificationKey(scope.Organization))
 	select {
@@ -633,7 +640,7 @@ func (s *Service) claimNativeIssueTenant(ctx context.Context, scope hubscope.Nat
 
 func (s *Service) readNativeClaimCandidates(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, now time.Time) (nativeClaimCandidateScan, error) {
 	scan, err := s.runnerClaimDeps().ReadNativeClaimCandidates(ctx, scope, request, now)
-	return nativeClaimCandidateScan{plans: scan.Plans, replay: scan.Replay, pageNext: scan.PageNext, cursor: scan.Cursor}, err
+	return nativeClaimCandidateScan{plans: scan.Plans, replay: scan.Replay, pageNext: scan.PageNext}, err
 }
 
 func (s *Service) previewBodyRead(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, revision tracker.Revision, changeID, versionID, body string) (*tracker.NativeRecoveryBodyRead, error) {
@@ -723,8 +730,6 @@ func readNativeClaimChangeFacts(ctx context.Context, r tenantstore.Reader, scope
 func (s *Service) prepareNativeClaimLegacyAuditFacts(ctx context.Context, scope hubscope.NativeScope, plans []hubrecords.NativeClaimPlan) error {
 	return s.runnerClaimDeps().PrepareNativeClaimLegacyAuditFacts(ctx, scope, plans)
 }
-
-const claimSourceClassificationLimit = claimapi.ClaimSourceClassificationLimit
 
 var ErrNoClaimableWork = claimapi.ErrNoClaimableWork
 
@@ -1057,6 +1062,7 @@ func (s *Service) runnerClaimHTTPDeps() claimapi.HTTPDeps {
 		InvalidRequest:    s.InvalidAPIRequest,
 		AuthorizeAccess:   s.AuthorizeAccessScope,
 		NotifyDispatch:    s.runnerNotifyDispatch(),
+		NotifyDispatchKey: s.runnerNotifyDispatchKey(),
 		TTL:               apiTTL,
 		Claim:             s.claimNativeIssueTenant,
 		PreviewCandidates: s.previewProviderCandidatesTenant,

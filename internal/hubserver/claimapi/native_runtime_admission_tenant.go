@@ -343,6 +343,21 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 				RetryEligibleAt: &eligibleAt,
 			}
 		}
+		landingClaimable := d.LandingClaimable("Merging", evidence.Change)
+		sharedDecision := EvaluateCandidateEligibility(CandidateEligibilityInput{
+			Plan:                     plan,
+			Contract:                 contract,
+			RunnerID:                 runner.RunnerID,
+			MachineID:                string(runner.MachineID),
+			Source:                   source,
+			CheckSource:              source.Loaded && len(candidates.Items) > 0 && answered == nil,
+			LandingRequired:          landingRequired,
+			LandingReadyKnown:        true,
+			LandingReady:             landingClaimable,
+			LandingCapacityChecked:   landingRequired && !landingReady && landingLimit != d.LandingCapacityUnknown,
+			LandingCapacityAvailable: landingReady,
+			SkipDispositionCheck:     true,
+		})
 		switch {
 		case nonExecutable != "":
 			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "inactive_state", nonExecutable
@@ -354,12 +369,12 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 			entry.Unavailable = append(entry.Unavailable, "capacity_projection_truncated")
 		case !contract.Allowed:
 			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", contract.ReasonCode, contract.Reason
-		case landingRequired && !d.LandingClaimable("Merging", evidence.Change) && slices.Contains(evidence.Unavailable, "change_gate_history_truncated"):
+		case landingRequired && !landingClaimable && slices.Contains(evidence.Unavailable, "change_gate_history_truncated"):
 			entry.Unavailable = append(entry.Unavailable, "current_change_landing_readiness")
-		case landingRequired && !d.LandingClaimable("Merging", evidence.Change):
-			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "no_claimable_work", "Current Change version is not ready for native landing"
+		case landingRequired && !landingClaimable:
+			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", sharedDecision.ReasonCode, sharedDecision.Reason
 		case landingRequired && !landingReady && landingLimit != d.LandingCapacityUnknown:
-			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "landing_capacity", "Project landing capacity is full"
+			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", sharedDecision.ReasonCode, sharedDecision.Reason
 		case len(candidates.Items) == 0:
 			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "no_claimable_work", "Current native candidate facts exclude this item"
 			entry.UnresolvedDependencies = unresolved
@@ -374,8 +389,8 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 		case answered != nil:
 			entry.Outcome, entry.ReasonCode, entry.Reason, entry.AnsweredExclusion = "skipped", "no_claimable_work", nativeAnsweredExclusionReason(*answered), answered
 			entry.Unavailable = append(entry.Unavailable, "other_native_candidate_exclusions")
-		case source.Loaded && claimSourceRefusal(source, runner) != "":
-			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "no_claimable_work", claimSourceRefusal(source, runner)
+		case !sharedDecision.Eligible && sharedDecision.ReasonCode == "source_unavailable":
+			entry.Outcome, entry.ReasonCode, entry.Reason = "skipped", "no_claimable_work", sharedDecision.Reason
 		case runnerRetry != nil:
 			entry.Outcome, entry.ReasonCode, entry.Reason, entry.AnsweredExclusion = "skipped", "retry_backoff", "Waiting for pre-provider retry deadline", runnerRetry
 		case !found:
@@ -564,13 +579,6 @@ func nativeRuntimeStateExclusion(project projectstore.Record, state string) stri
 		if !candidate.Dispatchable {
 			return fmt.Sprintf("Native workflow state %s is not dispatchable", state)
 		}
-	}
-	return ""
-}
-
-func claimSourceRefusal(source hubrecords.ClaimSourceFacts, runner runnerauth.Runner) string {
-	if allowed, reason := claimsource.Allowed(source, string(runner.MachineID), runner.RunnerID); !allowed {
-		return reason
 	}
 	return ""
 }

@@ -45,10 +45,13 @@ func VersionStored(ctx context.Context, details attachment.DetailStore, organiza
 	return err == nil, err
 }
 
+func versionHasDurableSource(organization tracker.OrganizationID, row eventstore.Version) bool {
+	return row.OrganizationID == organization && row.SourceObjectKey != "" && row.SourceSHA256 != "" && row.SourceBytes > 0 && row.SourceContentBytes > 0
+}
+
 func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, project tracker.ProjectID, item corestore.WorkItem) (hubrecords.ClaimSourceFacts, error) {
 	facts := hubrecords.ClaimSourceFacts{Loaded: true}
 	var snapshot hubrecords.TenantAttemptSnapshot
-	var version *eventstore.Version
 	err := deps.Repository.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
 		if workspace, err := r.IsWorkspaceWorkItem(ctx, project, item.NativeID); err != nil || workspace {
 			return err
@@ -77,8 +80,11 @@ func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, p
 			if err != nil {
 				return err
 			}
-			version = &row
 			facts.ChangeID, facts.VersionID = change.ID, row.ID
+			if versionHasDurableSource(organization, row) {
+				facts.VersionStored = true
+				return nil
+			}
 			if row.AttemptID != "" {
 				attempt, err := r.Attempt(ctx, row.AttemptID)
 				if err == nil && attempt.IssueID == item.ID {
@@ -124,6 +130,9 @@ func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, p
 	if err != nil {
 		return facts, err
 	}
+	if facts.VersionStored {
+		return facts, nil
+	}
 	if facts.AttemptID != "" && !facts.CheckpointUnreadable {
 		checkpoint, err := deps.Checkpoint(ctx, snapshot)
 		if candidateLocal(err) {
@@ -136,10 +145,7 @@ func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, p
 			facts.Checkpoint = checkpoint
 		}
 	}
-	if version != nil {
-		facts.VersionStored, err = VersionStored(ctx, deps.Details, organization, *version)
-	}
-	return facts, err
+	return facts, nil
 }
 
 func candidateLocal(err error) bool {
@@ -152,6 +158,20 @@ func candidateLocal(err error) bool {
 func Refusal(ctx context.Context, r tenantstore.Reader, project tracker.ProjectID, item corestore.WorkItem, facts hubrecords.ClaimSourceFacts, machine, runner string) (string, error) {
 	if !facts.Loaded {
 		return "", corestore.ErrRevisionConflict
+	}
+	change, err := r.LatestChange(ctx, project, item.NativeID)
+	if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+		return "", err
+	}
+	current := ""
+	if err == nil && change.CurrentVersionID != nil {
+		current = *change.CurrentVersionID
+	}
+	if current != facts.VersionID {
+		return "", corestore.ErrRevisionConflict
+	}
+	if facts.VersionID != "" && facts.VersionStored {
+		return "", nil
 	}
 	reader, ok := r.(leasestore.CheckpointAttemptReader)
 	if !ok {
@@ -166,17 +186,6 @@ func Refusal(ctx context.Context, r tenantstore.Reader, project tracker.ProjectI
 	case err != nil:
 		return "", err
 	case attempt.ID != facts.AttemptID || attempt.CheckpointObjectKey == nil || *attempt.CheckpointObjectKey != facts.CheckpointObjectKey:
-		return "", corestore.ErrRevisionConflict
-	}
-	change, err := r.LatestChange(ctx, project, item.NativeID)
-	if err != nil && !errors.Is(err, corestore.ErrNotFound) {
-		return "", err
-	}
-	current := ""
-	if err == nil && change.CurrentVersionID != nil {
-		current = *change.CurrentVersionID
-	}
-	if current != facts.VersionID {
 		return "", corestore.ErrRevisionConflict
 	}
 	if allowed, reason := Allowed(facts, machine, runner); !allowed {

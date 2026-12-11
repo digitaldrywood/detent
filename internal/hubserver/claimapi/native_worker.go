@@ -3,6 +3,7 @@ package claimapi
 import (
 	"context"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -33,6 +34,7 @@ type HTTPDeps struct {
 	InvalidRequest    func(echo.Context, error) error
 	AuthorizeAccess   func(context.Context, accessstore.Reader, hubscope.NativeScope, bool) error
 	NotifyDispatch    func(tracker.OrganizationID)
+	NotifyDispatchKey func(string)
 	TTL               func(seconds int64) (time.Duration, error)
 	Claim             func(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, ttl time.Duration) (leasestore.Lease, error)
 	PreviewCandidates func(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeCapacityPreview, now time.Time) ([]byte, error)
@@ -163,7 +165,9 @@ func (d HTTPDeps) RegisterNativeMachine(c echo.Context) error {
 	}
 	ctx := c.Request().Context()
 	var snapshot runnerauth.RoutingSnapshot
+	dispatchChanged := false
 	err := d.Repository.WriteTenant(ctx, scope.Organization, corestore.Serving, func(w tenantstore.Writer) error {
+		dispatchChanged = false
 		credential := scope.Credential
 		if credential.Runner.RunnerID == "" {
 			if err := d.AuthorizeAccess(ctx, w, scope, true); err != nil {
@@ -197,6 +201,10 @@ func (d HTTPDeps) RegisterNativeMachine(c echo.Context) error {
 		if !allowed {
 			return hubapi.NativeNotFound()
 		}
+		wasStale := identity.LastHeartbeatAt.IsZero() || !now.Before(identity.LastHeartbeatAt.Add(runnerauth.HeartbeatTimeout))
+		if wasStale || identity.ReportedCapacity != int64(request.Capacity) || identity.OS != request.OS || identity.Architecture != request.Architecture {
+			dispatchChanged = true
+		}
 		identity.ReportedCapacity, identity.OS, identity.Architecture = int64(request.Capacity), request.OS, request.Architecture
 		if now.After(identity.LastHeartbeatAt) {
 			identity.LastHeartbeatAt = now
@@ -208,24 +216,39 @@ func (d HTTPDeps) RegisterNativeMachine(c echo.Context) error {
 		if err != nil {
 			return err
 		}
+		if machine.Version != request.Version {
+			dispatchChanged = true
+		}
 		machine.Version = request.Version
 		if err := w.HeartbeatMachine(ctx, machine, now); err != nil {
 			return err
+		}
+		if !dispatchChanged {
+			previousIsolation, err := w.RunnerBackendIsolation(ctx, identity.RunnerID)
+			if err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(previousIsolation, request.BackendIsolation) {
+				dispatchChanged = true
+			}
 		}
 		if err := w.ReplaceRunnerBackendIsolation(ctx, identity.RunnerID, request.BackendIsolation); err != nil {
 			return err
 		}
 		if request.WorkspaceCapabilities != nil {
+			dispatchChanged = true
 			if err := w.ReplaceRunnerWorkspaceReport(ctx, identity.RunnerID, *request.WorkspaceCapabilities, request.WorkspaceIsolation); err != nil {
 				return err
 			}
 		}
 		if request.Skills != nil {
+			dispatchChanged = true
 			if err := w.ReplaceRunnerProjectSkills(ctx, identity.RunnerID, scope.Project, *request.Skills, now); err != nil {
 				return err
 			}
 		}
 		if request.CheckoutRepository != nil {
+			dispatchChanged = true
 			if err := w.ReplaceRunnerCheckoutReport(ctx, runnerstore.CheckoutReport{OrganizationID: scope.Organization, RunnerID: identity.RunnerID, ProjectID: scope.Project, Repository: *request.CheckoutRepository, ReportedAt: now}); err != nil {
 				return err
 			}
@@ -234,7 +257,11 @@ func (d HTTPDeps) RegisterNativeMachine(c echo.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := w.ReplaceRunnerProviderReports(ctx, identity.RunnerID, runnerfleet.MergeRunnerProviderReports(previous, request.ProviderReports, now)); err != nil {
+		merged := runnerfleet.MergeRunnerProviderReports(previous, request.ProviderReports, now)
+		if !dispatchChanged && !reflect.DeepEqual(previous, merged) {
+			dispatchChanged = true
+		}
+		if err := w.ReplaceRunnerProviderReports(ctx, identity.RunnerID, merged); err != nil {
 			return err
 		}
 		snapshot.RunnerID = identity.RunnerID
@@ -253,8 +280,13 @@ func (d HTTPDeps) RegisterNativeMachine(c echo.Context) error {
 	if err := d.ReadClaimState(ctx, scope, &snapshot); err != nil {
 		return d.HTTPError(c, hubapi.ProjectRecordError(err))
 	}
-	if d.NotifyDispatch != nil {
-		d.NotifyDispatch(scope.Organization)
+	if dispatchChanged {
+		if d.NotifyDispatchKey != nil {
+			d.NotifyDispatchKey(ProjectDispatchNotificationKey(scope.Organization, scope.Project))
+			d.NotifyDispatchKey(RunnerDispatchNotificationKey(scope.Organization, snapshot.RunnerID))
+		} else if d.NotifyDispatch != nil {
+			d.NotifyDispatch(scope.Organization)
+		}
 	}
 	c.Response().Header().Set("Cache-Control", "no-store")
 	return c.JSON(http.StatusOK, snapshot)

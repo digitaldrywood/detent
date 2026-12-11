@@ -8,7 +8,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -79,5 +82,71 @@ func TestCandidateLocalSeparatesEvidenceFromOutages(t *testing.T) {
 				t.Fatalf("candidateLocal(%v) = %t, want %t", test.err, got, test.want)
 			}
 		})
+	}
+}
+
+type durableSourceFakeRepo struct {
+	tenantstore.Repository
+	reader tenantstore.Reader
+}
+
+func (f durableSourceFakeRepo) ReadTenant(_ context.Context, _ tracker.OrganizationID, _ corestore.Workload, fn func(tenantstore.Reader) error) error {
+	return fn(f.reader)
+}
+
+type durableSourceFakeReader struct {
+	tenantstore.Reader
+	change  eventstore.Change
+	version eventstore.Version
+}
+
+func (f durableSourceFakeReader) IsWorkspaceWorkItem(context.Context, tracker.ProjectID, tracker.NativeWorkItemID) (bool, error) {
+	return false, nil
+}
+
+func (f durableSourceFakeReader) LatestChange(context.Context, tracker.ProjectID, tracker.NativeWorkItemID) (eventstore.Change, error) {
+	return f.change, nil
+}
+
+func (f durableSourceFakeReader) Version(context.Context, string, string) (eventstore.Version, error) {
+	return f.version, nil
+}
+
+func TestReadDurableHubSourceSkipsObjectStoreAndMachineAffinity(t *testing.T) {
+	t.Parallel()
+	versionID := "ver_durable"
+	org := tracker.OrganizationID("org_example")
+	project := tracker.ProjectID("prj_example")
+	checkpointCalled := false
+	deps := Deps{
+		Repository: durableSourceFakeRepo{reader: durableSourceFakeReader{
+			change: eventstore.Change{ID: "chg_1", CurrentVersionID: &versionID},
+			version: eventstore.Version{
+				OrganizationID:     org,
+				ID:                 versionID,
+				ChangeID:           "chg_1",
+				SourceObjectKey:    "org_example/source-bundle",
+				SourceSHA256:       "deadbeef",
+				SourceBytes:        128,
+				SourceContentBytes: 256,
+			},
+		}},
+		Checkpoint: func(context.Context, hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error) {
+			checkpointCalled = true
+			return nil, errors.New("unexpected checkpoint object read")
+		},
+	}
+	facts, err := Read(t.Context(), deps, org, project, corestore.WorkItem{ID: 7, NativeID: "wi_1"})
+	if err != nil {
+		t.Fatalf("Read() error = %v", err)
+	}
+	if checkpointCalled {
+		t.Fatal("Read() invoked checkpoint object reader despite durable Hub source")
+	}
+	if !facts.VersionStored || facts.VersionMachine != "" || facts.VersionRunner != "" {
+		t.Fatalf("Read() facts = %+v, want VersionStored=true with no machine affinity", facts)
+	}
+	if allowed, _ := Allowed(facts, "machine_any", "runner_any"); !allowed {
+		t.Fatal("Allowed() rejected unrelated runner despite durable Hub source")
 	}
 }

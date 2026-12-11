@@ -418,24 +418,23 @@ func TestNativeClaimRankCompetitorClaimableChecksSourceAvailability(t *testing.T
 				},
 				ReadCheckpoint: tc.readCheckpoint,
 			}
-			competitor := nativeClaimRankCompetitor{
+			pctx := &shortlistProjectContext{
 				scope:   hubscope.NativeScope{Organization: orgID, Project: projectID},
 				request: tracker.NativeClaim{PolicyID: descriptor.ID},
-				plans:   []hubrecords.NativeClaimPlan{basePlan},
 			}
 			identity := runnerstore.Identity{RunnerID: tc.runnerID, MachineID: tc.machineID}
-			got, err := deps.nativeClaimRankCompetitorClaimable(t.Context(), competitor, tracker.NativeClaim{PolicyID: descriptor.ID}, identity, leasestore.Machine{ID: string(tc.machineID)}, nil, map[string]bool{}, now)
+			got, err := deps.shortlistCandidateEligible(t.Context(), pctx, basePlan, tracker.NativeClaim{PolicyID: descriptor.ID}, identity, leasestore.Machine{ID: string(tc.machineID)}, nil, map[string]bool{}, now)
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) {
-					t.Fatalf("nativeClaimRankCompetitorClaimable() error = %v, want %v", err, tc.wantErr)
+					t.Fatalf("shortlistCandidateEligible() error = %v, want %v", err, tc.wantErr)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("nativeClaimRankCompetitorClaimable() error = %v", err)
+				t.Fatalf("shortlistCandidateEligible() error = %v", err)
 			}
 			if got != tc.wantClaimable {
-				t.Fatalf("nativeClaimRankCompetitorClaimable() = %t, want %t", got, tc.wantClaimable)
+				t.Fatalf("shortlistCandidateEligible() = %t, want %t", got, tc.wantClaimable)
 			}
 		})
 	}
