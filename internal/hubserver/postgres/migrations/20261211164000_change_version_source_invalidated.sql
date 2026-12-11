@@ -57,38 +57,6 @@ CREATE TRIGGER queue_entries_bump_claim_watermark
 
 ALTER TABLE queue_entries ADD COLUMN list_state TEXT GENERATED ALWAYS AS (lower(btrim(state))) STORED;
 ALTER TABLE queue_entries ADD COLUMN list_lane INTEGER GENERATED ALWAYS AS (CASE WHEN lower(btrim(state))='merging' THEN 0 WHEN lower(btrim(state))='rework' THEN 1 WHEN lower(btrim(state))='in progress' THEN 2 ELSE 3 END) STORED;
-ALTER TABLE queue_entries ADD COLUMN dispatch_wait_since TIMESTAMPTZ;
-
--- +goose StatementBegin
-CREATE FUNCTION sync_queue_entry_dispatch_wait_from_facts() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
-BEGIN
- UPDATE public.queue_entries
- SET dispatch_wait_since = NEW.dispatch_wait_since
- WHERE organization_id = NEW.organization_id AND project_id = NEW.project_id AND scope = NEW.project_id AND work_item_id = NEW.work_item_id
-  AND dispatch_wait_since IS DISTINCT FROM NEW.dispatch_wait_since;
- RETURN NEW;
-END;
-$$;
-
-CREATE FUNCTION sync_queue_entry_dispatch_wait_on_insert() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
-BEGIN
- IF NEW.scope = NEW.project_id AND NEW.dispatch_wait_since IS NULL THEN
-  SELECT f.dispatch_wait_since INTO NEW.dispatch_wait_since
-  FROM public.issue_claim_facts f
-  WHERE f.organization_id = NEW.organization_id AND f.project_id = NEW.project_id AND f.work_item_id = NEW.work_item_id;
- END IF;
- RETURN NEW;
-END;
-$$;
--- +goose StatementEnd
-
-CREATE TRIGGER issue_claim_facts_sync_dispatch_wait
- AFTER INSERT OR UPDATE OF dispatch_wait_since ON issue_claim_facts
- FOR EACH ROW EXECUTE FUNCTION sync_queue_entry_dispatch_wait_from_facts();
-
-CREATE TRIGGER queue_entries_sync_dispatch_wait
- BEFORE INSERT ON queue_entries
- FOR EACH ROW EXECUTE FUNCTION sync_queue_entry_dispatch_wait_on_insert();
 
 CREATE INDEX queue_entries_org_shortlist_seek_idx ON queue_entries (
  organization_id,
@@ -110,16 +78,6 @@ CREATE INDEX queue_entries_org_state_seek_idx ON queue_entries (
  work_item_id
 ) WHERE scope = project_id;
 
-CREATE INDEX queue_entries_org_aged_seek_idx ON queue_entries (
- organization_id,
- list_lane,
- list_priority,
- created_at,
- list_rank,
- project_id,
- work_item_id
-) WHERE scope = project_id AND dispatch_wait_since IS NOT NULL;
-
 ALTER TABLE issue_labels ADD COLUMN list_label TEXT GENERATED ALWAYS AS (lower(btrim(label))) STORED;
 
 CREATE INDEX issue_labels_org_label_seek_idx ON issue_labels (
@@ -140,14 +98,8 @@ CREATE INDEX issue_claim_facts_org_dispatch_wait_idx ON issue_claim_facts (
 DROP INDEX IF EXISTS issue_claim_facts_org_dispatch_wait_idx;
 DROP INDEX IF EXISTS issue_labels_org_label_seek_idx;
 ALTER TABLE issue_labels DROP COLUMN IF EXISTS list_label;
-DROP INDEX IF EXISTS queue_entries_org_aged_seek_idx;
 DROP INDEX IF EXISTS queue_entries_org_state_seek_idx;
 DROP INDEX IF EXISTS queue_entries_org_shortlist_seek_idx;
-DROP TRIGGER IF EXISTS queue_entries_sync_dispatch_wait ON queue_entries;
-DROP TRIGGER IF EXISTS issue_claim_facts_sync_dispatch_wait ON issue_claim_facts;
-DROP FUNCTION IF EXISTS sync_queue_entry_dispatch_wait_on_insert();
-DROP FUNCTION IF EXISTS sync_queue_entry_dispatch_wait_from_facts();
-ALTER TABLE queue_entries DROP COLUMN IF EXISTS dispatch_wait_since;
 ALTER TABLE queue_entries DROP COLUMN IF EXISTS list_lane;
 ALTER TABLE queue_entries DROP COLUMN IF EXISTS list_state;
 DROP TRIGGER IF EXISTS queue_entries_bump_claim_watermark ON queue_entries;

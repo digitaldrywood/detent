@@ -846,6 +846,7 @@ func TestRunnerAllowedOrdering(t *testing.T) {
 					{"UPDATE projects SET scheduling_rank = $1 WHERE id = $2", []any{project.rank, project.fixture.project.ID}},
 					{"UPDATE queue_entries SET priority_override = $1 WHERE work_item_id = $2", []any{project.priority - 1, issue.WorkItemID}},
 					{"UPDATE issues SET native_created_at = $1 WHERE native_id = $2", []any{now.Add(project.age), issue.WorkItemID}},
+					{"UPDATE queue_entries SET created_at = $1, updated_at = GREATEST(updated_at, $1) WHERE work_item_id = $2", []any{now.Add(project.age), issue.WorkItemID}},
 				} {
 					if _, err := usagePostgresAdmin(t, first.service).ExecContext(t.Context(), statement.sql, statement.args...); err != nil {
 						t.Fatal(err)
@@ -1280,7 +1281,7 @@ func TestRankedShortlistEqualRankABCWithLateBudgetRefusal(t *testing.T) {
 	if _, err := admin.ExecContext(t.Context(), "UPDATE queue_entries SET created_at = $1, updated_at = $1 WHERE work_item_id = $2", now.Add(time.Minute), foreignB.WorkItemID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := admin.ExecContext(t.Context(), "UPDATE issues SET native_created_at = $1 WHERE native_id = $2", now.Add(2*time.Minute), localC.WorkItemID); err != nil {
+	if _, err := admin.ExecContext(t.Context(), "UPDATE issues SET native_created_at = $1 WHERE native_id = $2", now.Add(-5*time.Minute), localC.WorkItemID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := admin.ExecContext(t.Context(), "UPDATE queue_entries SET created_at = $1, updated_at = $1 WHERE work_item_id = $2", now.Add(2*time.Minute), localC.WorkItemID); err != nil {
