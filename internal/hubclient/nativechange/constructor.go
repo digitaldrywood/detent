@@ -48,6 +48,7 @@ func NewRecoveredExecution(host executioncontract.ExecutionHost, ctx context.Con
 		sourceRequired: state.SourceRequired, retainedSource: state.RetainedSource,
 		recoveredSource: state.RecoveredSource, mergeResolution: state.MergeResolution,
 		repository: state.Repository, conversationContinuation: state.ConversationContinuation,
+		preparedAt: state.PreparedAt, completionOutageDeadline: state.CompletionOutageDeadline,
 		preparedOutcome: state.PreparedOutcome,
 		preparedMessage: state.PreparedMessage, preparedDisposition: state.PreparedDisposition,
 		preparedFailure: state.Data.TerminalFailure, preparedRoundVerdict: state.PreparedRoundVerdict,

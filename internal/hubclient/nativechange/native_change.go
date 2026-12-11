@@ -91,6 +91,18 @@ func (e *nativeExecution) settle(ctx context.Context, outcome string, finish int
 	}
 	e.change = change
 	e.finalizationSource, e.finalizationAttempt = nil, ""
+	if e.pendingVersionPublish != nil && e.pendingVersionPublish.ChangeID != "" {
+		change.Changed = true
+		change.ChangeID = e.pendingVersionPublish.ChangeID
+		change.BaseSHA = e.pendingVersionPublish.Request.BaseSHA
+		change.HeadSHA = e.pendingVersionPublish.Request.HeadSHA
+		if err := e.publishVersion(ctx, diff, change); err != nil {
+			return err
+		}
+		e.settled = true
+		e.syncDeadlineSnapshotLocked()
+		return nil
+	}
 	detail, err := e.claim.source.NativeClient().CurrentChange(ctx, e.claim.lease.WorkItemID)
 	if err != nil {
 		change.Error = err.Error()
@@ -306,7 +318,7 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 		e.recoveredSource = &tracker.NativeChangeReference{ChangeID: changeID, VersionID: version.ID, HeadSHA: version.HeadSHA}
 		reviewed := acceptedOnPublish(version)
 		if !reviewed && version.ID == request.ExpectedVersionID {
-			if detail, derr := client.RuntimeChange(ctx, item, changeID); derr == nil && detail.Summary.Status == "reviewed" {
+			if detail, derr := client.RuntimeChange(ctx, item, changeID); derr == nil && detail.Change.CurrentVersion == version.ID && detail.Summary.Status == "reviewed" {
 				reviewed = true
 			}
 		}
@@ -364,6 +376,10 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 			v := version
 			currentVersion = &v
 			break
+		}
+		if version.AttemptID != "" && version.AttemptID == e.data.AttemptID && version.RunID == e.data.RunID && (e.recoveredSource == nil || e.recoveredSource.VersionID != version.ID) {
+			e.recoveredSource = &tracker.NativeChangeReference{ChangeID: changeID, VersionID: version.ID, HeadSHA: version.HeadSHA}
+			return version.ID, detail.Summary.Status == "reviewed", nil
 		}
 		if version.AttemptID != "" && e.ownsIssueCompletion() && e.preparedOutcome == "succeeded" && (detail.Summary.NativeReview != "changes_requested" || version.ReviewPolicy.RequireReview) {
 			v := version

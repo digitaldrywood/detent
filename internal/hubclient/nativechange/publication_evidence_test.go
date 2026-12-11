@@ -731,6 +731,7 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		defer fixtureClient(h.native.Transport()).requests.Store(baseTransport)
 
 		seqBefore := e2.data.Sequence
+		preDispatchSaved := e2.CompletionState()
 		if _, _, err := e2.publishChangeVersion(ctx2, firstChange.ChangeID, nonEmptyDiff); err == nil {
 			t.Fatal("publish with post-commit response loss unexpectedly succeeded")
 		}
@@ -750,6 +751,29 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 			postCommitAtt.Uploader = identity.TokenID
 			return w.CreateAttachment(ctx2, attachmentstore.Record{OrganizationID: h.organization, Metadata: postCommitAtt, Kind: "attachment", EvidenceAttemptID: e2.data.AttemptID, EvidenceCaption: "Post-commit screenshot"})
 		})
+
+		restartedPreDispatch, err := newTestScheduler(h.native.Transport(), SchedulerConfig{OrganizationID: h.organization, NativeProjects: map[string]tracker.ProjectID{"local": h.project}, Machine: fixtureSchedulerMachine(h.scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.leaseHold})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := restartedPreDispatch.RestoreCompletion(ctx2, orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, claimed2, preDispatchSaved); err != nil {
+			t.Fatalf("RestoreCompletion from pre-dispatch snapshot failed: %v", err)
+		}
+		e3Pre := restartedPreDispatch.RunExecution(issue.ID).(*nativeExecution)
+		reconciledID, _, err := e3Pre.publishChangeVersion(ctx2, firstChange.ChangeID, nonEmptyDiff)
+		if err != nil {
+			t.Fatalf("reconcile from pre-dispatch snapshot failed: %v", err)
+		}
+		if reconciledID != committedVersionID {
+			t.Fatalf("reconciled version from pre-dispatch snapshot = %q, want original committed %q", reconciledID, committedVersionID)
+		}
+		afterPreDispatch, err := h.admin.Change(ctx2, item, firstChange.ChangeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(afterPreDispatch.Versions) != committedCount {
+			t.Fatalf("pre-dispatch reconcile created extra version: got %d want %d", len(afterPreDispatch.Versions), committedCount)
+		}
 
 		saved := e2.CompletionState()
 		restarted, err := newTestScheduler(h.native.Transport(), SchedulerConfig{OrganizationID: h.organization, NativeProjects: map[string]tracker.ProjectID{"local": h.project}, Machine: fixtureSchedulerMachine(h.scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.leaseHold})
@@ -845,6 +869,90 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		}
 		if publishedID == unreviewedID {
 			t.Fatal("strengthened review policy reused old version")
+		}
+	})
+
+	t.Run("PrepareFinish replays pending reuse receipt across superseding reviewed version without inheriting reviewed status", func(t *testing.T) {
+		nonEmptyDiff := tracker.AttemptDiffRequest{
+			BaseSHA:     detail.Versions[0].BaseSHA,
+			HeadSHA:     head,
+			Files:       []tracker.AttemptDiffFile{{Path: "README.md", Status: "modified", Additions: 1}},
+			CommitBound: true,
+		}
+		e2.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) { return nonEmptyDiff, true })
+		beforeReuse, err := h.admin.Change(ctx2, item, firstChange.ChangeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reusedTarget := beforeReuse.Versions[len(beforeReuse.Versions)-1]
+
+		baseTransport := fixtureClient(h.native.Transport()).requests.Load()
+		dropAfterCommit := true
+		fixtureClient(h.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/versions") {
+				resp, err := baseTransport.RoundTrip(request)
+				if err != nil {
+					return nil, err
+				}
+				if dropAfterCommit {
+					dropAfterCommit = false
+					_ = resp.Body.Close()
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"code":"unavailable","error":"response lost after reuse commit"}`)),
+						Request:    request,
+					}, nil
+				}
+				return resp, nil
+			}
+			return baseTransport.RoundTrip(request)
+		}))
+		defer fixtureClient(h.native.Transport()).requests.Store(baseTransport)
+
+		e2.mu.Lock()
+		e2.settled = false
+		e2.change = nil
+		e2.mu.Unlock()
+		if err := e2.PrepareFinish(ctx2, "succeeded", msg, nil); err != nil {
+			t.Fatalf("PrepareFinish with post-commit response loss failed: %v", err)
+		}
+		if e2.NativeChange() == nil || e2.NativeChange().Error == "" || e2.pendingVersionPublish == nil {
+			t.Fatalf("expected unsettled change with pending version publish after response loss, got change=%+v pending=%+v", e2.NativeChange(), e2.pendingVersionPublish)
+		}
+		supersedingHead := nativeChangeFixtureHead("f")
+		superseding, err := h.admin.PublishChangeVersion(ctx2, item, firstChange.ChangeID, tracker.PublishChangeVersion{
+			Mutation:          nativeMutationKey(),
+			ExpectedVersionID: reusedTarget.ID,
+			ChangeVersionInput: tracker.ChangeVersionInput{
+				BaseSHA:      reusedTarget.BaseSHA,
+				HeadSHA:      supersedingHead,
+				MergeBaseSHA: reusedTarget.MergeBaseSHA,
+				Repository:   reusedTarget.Repository,
+				Code:         tracker.ChangeArtifact{Kind: "code", URI: reusedTarget.Repository + "/commit/" + supersedingHead, SHA256: strings.Repeat("f", 64), Availability: "unverified"},
+				Artifacts:    []tracker.ChangeArtifact{},
+				PolicyID:     h.descriptor.ID,
+			},
+		})
+		if err != nil {
+			t.Fatalf("publish superseding version failed: %v", err)
+		}
+		if _, err := h.admin.ReviewChange(ctx2, item, firstChange.ChangeID, superseding.ID, tracker.ReviewChange{
+			Mutation: nativeMutationKey(),
+			Decision: "approved",
+			Body:     "Approved superseding version.",
+		}); err != nil {
+			t.Fatalf("approve superseding version failed: %v", err)
+		}
+		if err := e2.PrepareFinish(ctx2, "succeeded", msg, nil); err != nil {
+			t.Fatalf("PrepareFinish replay after superseding current version failed: %v", err)
+		}
+		replayedChange := e2.NativeChange()
+		if replayedChange == nil || replayedChange.VersionID != reusedTarget.ID {
+			t.Fatalf("PrepareFinish replay version = %+v, want reused %q", replayedChange, reusedTarget.ID)
+		}
+		if replayedChange.Reviewed {
+			t.Fatalf("PrepareFinish replay falsely marked older reused version %q reviewed from superseding version %q", reusedTarget.ID, superseding.ID)
 		}
 	})
 }

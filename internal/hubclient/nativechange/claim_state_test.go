@@ -773,4 +773,50 @@ func TestClaimStateLiveReviewHonorsExitAndDeadline(t *testing.T) {
 			t.Fatal("expected execution to be canceled when ordinary finalization deadline expired despite pending operation")
 		}
 	})
+
+	t.Run("recovered execution without runtime heartbeat preserves expired outage deadline despite valid lease", func(t *testing.T) {
+		h := newNativeChangeHub(t)
+		issue := h.createInProgress(t, "Recovered outage deadline without heartbeat")
+		h.claim(t, issue.ID)
+		e1 := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+		now := time.Now().UTC()
+		fixtureSetNow(h.scheduler, now)
+		e1.mu.Lock()
+		e1.preparedOutcome = "succeeded"
+		e1.preparedAt = now.Add(-5 * time.Minute)
+		e1.completionOutageDeadline = now.Add(-time.Minute)
+		e1.data.Runtime = nil
+		view := executioncontract.ExecutionClaim{
+			Source:   e1.claim.source,
+			Lease:    e1.claim.lease,
+			Recovery: e1.claim.recovery,
+			Deadline: now.Add(90 * time.Second),
+		}
+		view.Lease.ExpiresAt = now.Add(90 * time.Second)
+		e1.mu.Unlock()
+		state := e1.CompletionSnapshot()
+		recovered, err := NewRecoveredExecution(h.scheduler, t.Context(), view, state)
+		if err != nil {
+			t.Fatalf("NewRecoveredExecution failed: %v", err)
+		}
+		e2 := recovered.(*nativeExecution)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		e2.cancelMu.Lock()
+		e2.cancel = cancel
+		e2.supervisorCause = func() error { return context.Cause(ctx) }
+		e2.cancelMu.Unlock()
+		e2.mu.Lock()
+		defer e2.mu.Unlock()
+		got, err := e2.ClaimState(t.Context())
+		if err != nil {
+			t.Fatalf("ClaimState() error = %v", err)
+		}
+		if got.Override != -1 {
+			t.Fatalf("ClaimState().Override = %d, want -1", got.Override)
+		}
+		if ctx.Err() == nil {
+			t.Fatal("expected recovered execution to cancel against persisted outage deadline despite valid lease")
+		}
+	})
 }

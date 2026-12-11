@@ -40,6 +40,7 @@ func (e *nativeExecution) completionSnapshot() checkpoint.State {
 		Repository: e.repository, ConversationContinuation: e.conversationContinuation,
 		SourceRequired: e.sourceRequired, RetainedSource: e.retainedSource,
 		RecoveredSource: e.recoveredSource, MergeResolution: e.mergeResolution,
+		PreparedAt: e.preparedAt, CompletionOutageDeadline: e.completionOutageDeadline,
 		PreparedOutcome: e.preparedOutcome, PreparedMessage: e.preparedMessage,
 		PreparedDisposition:  e.preparedDisposition,
 		PreparedFinalization: e.preparedFinalization(), PreparedFailure: e.preparedFailure,

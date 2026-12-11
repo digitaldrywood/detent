@@ -1,6 +1,8 @@
 package checkpoint
 
 import (
+	"time"
+
 	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -38,6 +40,8 @@ type State struct {
 	RetainedSource           *tracker.ChangeSourceCapture   `json:"retained_source,omitempty"`
 	RecoveredSource          *tracker.NativeChangeReference `json:"recovered_source,omitempty"`
 	ConversationContinuation bool                           `json:"conversation_continuation"`
+	PreparedAt               time.Time                      `json:"prepared_at,omitempty"`
+	CompletionOutageDeadline time.Time                      `json:"completion_outage_deadline,omitempty"`
 	PreparedOutcome          string                         `json:"prepared_outcome"`
 	PreparedMessage          string                         `json:"prepared_message"`
 	PreparedDisposition      *tracker.NativeDisposition     `json:"prepared_disposition,omitempty"`
