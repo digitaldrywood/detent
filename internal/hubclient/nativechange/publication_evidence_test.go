@@ -1315,8 +1315,10 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		baseTransport := fixtureClient(h429.native.Transport()).requests.Load()
 		dropAfterCommit := true
 		throttleCount := 0
+		versionPOSTs := 0
 		fixtureClient(h429.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
 			if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/versions") {
+				versionPOSTs++
 				if throttleCount > 0 {
 					throttleCount--
 					return &http.Response{
@@ -1378,16 +1380,27 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		eRec429.sourceRequired = true
 		eRec429.retainedSource = nil
 		eRec429.mu.Unlock()
-		failSource := true
+		sourceCalls := 0
 		eRec429.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
-			if failSource {
+			sourceCalls++
+			if sourceCalls == 1 {
 				return tracker.ChangeSourceCapture{}, ErrUnavailable
 			}
 			return nativeChangeSourceFixture(ctx, t, base, head), nil
 		})
 		eRec429.SetDiffSource(diff429)
 
+		postsBeforeBuilderErr := versionPOSTs
 		_ = eRec429.PrepareFinish(ctx429, "succeeded", msg429, nil)
+		if sourceCalls != 1 {
+			t.Fatalf("builder error was swallowed and fell through to a second capture: sourceCalls=%d", sourceCalls)
+		}
+		if versionPOSTs != postsBeforeBuilderErr {
+			t.Fatalf("builder error sent %d version POSTs, want 0", versionPOSTs-postsBeforeBuilderErr)
+		}
+		if eRec429.publicationGeneration != 0 {
+			t.Fatalf("builder error advanced publicationGeneration to %d, want 0", eRec429.publicationGeneration)
+		}
 		if eRec429.settled || eRec429.NativeChange() == nil || eRec429.NativeChange().Error == "" {
 			t.Fatalf("expected builder error to propagate as unsettled outage, got settled=%v change=%+v", eRec429.settled, eRec429.NativeChange())
 		}
@@ -1398,7 +1411,6 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		if len(duringBuilderErr.Versions) != 1 {
 			t.Fatalf("version count during builder error = %d, want 1", len(duringBuilderErr.Versions))
 		}
-		failSource = false
 
 		throttleCount = 2
 		_ = eRec429.PrepareFinish(ctx429, "succeeded", msg429, nil)
@@ -1599,6 +1611,130 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		}
 		if eRecObsolete.settledPublication() != nil || eRecObsolete.NativeChange() == nil || eRecObsolete.NativeChange().VersionError == "" {
 			t.Fatalf("expected refusal to publish obsolete PR version, got pub=%+v change=%+v", eRecObsolete.settledPublication(), eRecObsolete.NativeChange())
+		}
+	})
+
+	t.Run("PR outage after publishing over existing admin version with nil recoveredSource retries without duplicate version", func(t *testing.T) {
+		hEx := newNativeChangeHub(t)
+		prevPolicyID := hEx.descriptor.ID
+		desc := hEx.descriptor
+		desc.Gates.GitHubPullRequest = true
+		hEx.descriptor = desc.WithID()
+		if _, err := hEx.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: prevPolicyID, Policy: hEx.descriptor}); err != nil {
+			t.Fatal(err)
+		}
+		issueEx := hEx.createInProgress(t, "PR outage over existing admin version")
+		itemEx := tracker.NativeWorkItemID(issueEx.ID)
+		claimedEx := hEx.claim(t, issueEx.ID)
+		adminHead := nativeChangeFixtureHead("a")
+		adminBase := strings.Repeat("0", 40)
+		createdChange, err := hEx.admin.CreateChange(t.Context(), itemEx, tracker.CreateChange{
+			Mutation: nativeMutationKey(),
+			Title:    "Admin change",
+			Body:     "Initial admin version",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hEx.admin.PublishChangeVersion(t.Context(), itemEx, createdChange.ID, tracker.PublishChangeVersion{
+			Mutation: nativeMutationKey(),
+			ChangeVersionInput: tracker.ChangeVersionInput{
+				BaseSHA:      adminBase,
+				HeadSHA:      adminHead,
+				MergeBaseSHA: adminBase,
+				Repository:   nativeChangeRepository,
+				Code:         tracker.ChangeArtifact{Kind: "code", URI: nativeChangeRepository + "/commit/" + adminHead, SHA256: strings.Repeat("a", 64), Availability: "unverified"},
+				Artifacts:    []tracker.ChangeArtifact{},
+				PolicyID:     hEx.descriptor.ID,
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		eEx := hEx.scheduler.RunExecution(issueEx.ID).(*nativeExecution)
+		ctxEx, stopEx, err := eEx.Guard(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stopEx()
+		codeHead := nativeChangeFixtureHead("b")
+		diffEx := nativeChangeDiff(codeHead, "README.md")
+		eEx.SetRepository(nativeChangeRepository)
+		eEx.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+			return nativeChangeSourceFixture(ctx, t, base, head), nil
+		})
+		eEx.SetDiffSource(diffEx)
+		if err := eEx.Start(ctxEx, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := eEx.Checkpoint(ctxEx, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: codeHead, ExternalEffect: "none", EffectState: "none"}); err != nil {
+			t.Fatal(err)
+		}
+		var prVersionIDs []string
+		eEx.SetPublicationSource(func(_ context.Context, version tracker.ChangeVersion, _ workspace.LandOptions) (workspace.GitHubPublication, error) {
+			prVersionIDs = append(prVersionIDs, version.ID)
+			return workspace.GitHubPublication{}, forgeavailability.ErrUnavailable
+		})
+		msgEx := "Complete.\n\n```json detent-signal\n{\"status\":\"complete\",\"outcome\":\"Done\"}\n```"
+		if err := eEx.PrepareFinish(ctxEx, "succeeded", msgEx, nil); err != nil {
+			t.Fatalf("PrepareFinish with PR outage failed: %v", err)
+		}
+		if eEx.settled || len(prVersionIDs) != 1 {
+			t.Fatalf("expected unsettled PR outage after 1 publisher call, got settled=%v calls=%v", eEx.settled, prVersionIDs)
+		}
+		committedV2ID := prVersionIDs[0]
+
+		lateExAtt := attachment.Metadata{ID: "att_0323456789abcdef0123456789abcdef", ProjectID: string(hEx.project), WorkItemID: issueEx.ID, Name: "lateex.png", ContentType: "image/png", Size: 100, SHA256: strings.Repeat("8", 64), Width: 2, Height: 2, CreatedAt: time.Now().UTC()}
+		testsupport.NativeChangeWrite(t, hEx.config, func(w tenantstore.Writer) error {
+			identity, err := w.RunnerForLease(ctxEx, string(eEx.claim.lease.ID))
+			if err != nil {
+				return err
+			}
+			lateExAtt.Uploader = identity.TokenID
+			return w.CreateAttachment(ctxEx, attachmentstore.Record{OrganizationID: hEx.organization, Metadata: lateExAtt, Kind: "attachment", EvidenceAttemptID: eEx.data.AttemptID, EvidenceCaption: "Late existing-version screenshot"})
+		})
+
+		savedEx := eEx.CompletionState()
+		restartedEx, err := newTestScheduler(hEx.native.Transport(), SchedulerConfig{OrganizationID: hEx.organization, NativeProjects: map[string]tracker.ProjectID{"local": hEx.project}, Machine: fixtureSchedulerMachine(hEx.scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: hEx.leaseHold})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := restartedEx.RestoreCompletion(ctxEx, orchestrator.SchedulingRequest{ProjectID: "local", Policy: hEx.descriptor, Repository: nativeChangeRepository}, claimedEx, savedEx); err != nil {
+			t.Fatal(err)
+		}
+		eExRetry := restartedEx.RunExecution(issueEx.ID).(*nativeExecution)
+		eExRetry.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+			return nativeChangeSourceFixture(ctx, t, base, head), nil
+		})
+		eExRetry.SetDiffSource(diffEx)
+		eExRetry.SetPublicationSource(func(pubCtx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
+			prVersionIDs = append(prVersionIDs, version.ID)
+			pub := workspace.GitHubPublication{
+				Repository: version.Repository,
+				BaseRef:    "main",
+				Branch:     "detent/existing-pr",
+				HeadSHA:    version.HeadSHA,
+				External:   tracker.ChangeExternalReference{Provider: "github", ID: "77", URL: version.Repository + "/pull/77"},
+			}
+			if err := opts.PublicationEffect(pubCtx, "pr_create", "confirmed", pub); err != nil {
+				return workspace.GitHubPublication{}, err
+			}
+			return pub, nil
+		})
+		if err := eExRetry.PrepareFinish(ctxEx, "succeeded", msgEx, nil); err != nil {
+			t.Fatalf("retry PrepareFinish after restart failed: %v", err)
+		}
+		if len(prVersionIDs) != 2 || prVersionIDs[0] != committedV2ID || prVersionIDs[1] != committedV2ID {
+			t.Fatalf("PR publisher version IDs = %v, want 2 calls on %q", prVersionIDs, committedV2ID)
+		}
+		if !eExRetry.settled || eExRetry.settledPublication() == nil || eExRetry.settledPublication().External.ID != "77" {
+			t.Fatalf("expected settled PR #77 receipt, got settled=%v pub=%+v", eExRetry.settled, eExRetry.settledPublication())
+		}
+		afterEx, err := hEx.admin.Change(ctxEx, itemEx, createdChange.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(afterEx.Versions) != 2 {
+			t.Fatalf("version count after PR retry over admin version = %d, want 2", len(afterEx.Versions))
 		}
 	})
 }

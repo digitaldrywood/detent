@@ -126,11 +126,13 @@ func (e *nativeExecution) settle(ctx context.Context, outcome string, finish int
 			change.Reviewed = reviewed
 			if err := e.preparePRPublication(ctx, change); err != nil {
 				if nativeTransportUnavailable(err) {
+					e.pendingVersionPublish = e.lastVersionPublish
 					e.publicationGeneration, e.recoveredSource = prevGen, prevRecovered
 				}
 				change.VersionError, change.VersionCode, change.Reviewed = err.Error(), publicationErrorCode(err), false
 				return err
 			}
+			e.lastVersionPublish = nil
 			e.settled = true
 			e.syncDeadlineSnapshotLocked()
 			return nil
@@ -278,11 +280,13 @@ func (e *nativeExecution) publishVersion(ctx context.Context, diff tracker.Attem
 	change.VersionID, change.VersionError, change.VersionCode, change.Reviewed = id, "", "", reviewed
 	if err := e.preparePRPublication(ctx, change); err != nil {
 		if nativeTransportUnavailable(err) {
+			e.pendingVersionPublish = e.lastVersionPublish
 			e.publicationGeneration, e.recoveredSource = prevGen, prevRecovered
 		}
 		change.VersionError, change.VersionCode, change.Reviewed = err.Error(), publicationErrorCode(err), false
 		return err
 	}
+	e.lastVersionPublish = nil
 	return nil
 }
 
@@ -486,6 +490,7 @@ func (e *nativeExecution) recoverCommittedReceipt(ctx context.Context, client *a
 		}
 		return tracker.ChangeVersion{}, false, false, fmt.Errorf("publish version: %w", err)
 	}
+	e.lastVersionPublish = &checkpoint.PendingVersionPublish{ChangeID: changeID, Request: req}
 	e.publicationGeneration++
 	e.restoreReplayedFinalizationSource(changeID, version, diff)
 	e.recoveredSource = &tracker.NativeChangeReference{ChangeID: changeID, VersionID: version.ID, HeadSHA: version.HeadSHA}
@@ -513,6 +518,7 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 			}
 			return "", false, fmt.Errorf("publish version: %w", err)
 		}
+		e.lastVersionPublish = &checkpoint.PendingVersionPublish{ChangeID: changeID, Request: request}
 		e.pendingVersionPublish = nil
 		e.publicationGeneration++
 		e.restoreReplayedFinalizationSource(changeID, version, diff)
@@ -586,6 +592,7 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 		}
 		return "", false, fmt.Errorf("publish version: %w", err)
 	}
+	e.lastVersionPublish = &checkpoint.PendingVersionPublish{ChangeID: changeID, Request: request}
 	e.pendingVersionPublish = nil
 	e.publicationGeneration++
 	e.restoreReplayedFinalizationSource(changeID, version, diff)
