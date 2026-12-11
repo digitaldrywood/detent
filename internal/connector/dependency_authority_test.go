@@ -23,7 +23,7 @@ func TestNativeWorkpadAuthority(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			issue := Issue{Identifier: "owner/repo#101", DependencySource: tt.source, BlockedBy: tt.refs, WorkpadSignal: &workpad.Signal{Source: workpad.SourceStructured, Status: workpad.StatusBlocked, HumanAction: "approve access", Blockers: []workpad.Blocker{
 				{Ref: "#100", Predicate: &workpad.Predicate{Type: workpad.PredicateIssueState, States: []string{"open"}}},
-				{Ref: "#200", Predicate: &workpad.Predicate{Type: workpad.PredicateCheckPresence}},
+				{Ref: "#200", Predicate: &workpad.Predicate{Type: "custom_check"}},
 			}}}
 			if tt.recorded {
 				issue.Metadata = map[string]string{"hub_disposition_attempt_id": "attempt-current"}

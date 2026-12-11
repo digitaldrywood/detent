@@ -228,10 +228,6 @@ func newRunnerEventFixtures(t *testing.T) (runnerPGFixture, runnerPGFixture, *po
 			t.Error(err)
 		}
 	})
-	original := f.service.database.postgres
-	t.Cleanup(func() { f.service.config.TenantRepository = original; f.service.database.postgres = original })
-	f.service.config.TenantRepository = repository
-	f.service.database.postgres = repository
 
 	apiLog := new(bytes.Buffer)
 	localService := openLocalPostgresHubTestService(t, repository, Config{RunDetails: f.service.RunDetailStore(), SecretKeys: secretTestKeys(t, "1", "1"), Logger: slog.New(slog.NewTextHandler(apiLog, nil))})
@@ -239,6 +235,12 @@ func newRunnerEventFixtures(t *testing.T) (runnerPGFixture, runnerPGFixture, *po
 	first.service = localService
 	second := seedRunnerEventTenant(t, localService, f, "org_second")
 	return first, second, repository, apiLog
+}
+
+type runnerEventRoundTripper func(*http.Request) (*http.Response, error)
+
+func (fn runnerEventRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
 }
 
 func TestRunnerSessionMetadataReplaysSafely(t *testing.T) {
@@ -250,7 +252,7 @@ func TestRunnerSessionMetadataReplaysSafely(t *testing.T) {
 			requests := 0
 			rejectNext := false
 			loseNext := false
-			client, err := api.New(api.Config{URL: "http://hub.test", TokenSource: func() string { return fixture.tokens[0] }, HTTPClient: &http.Client{Transport: progressPublicationTransport(func(request *http.Request) (*http.Response, error) {
+			client, err := api.New(api.Config{URL: "http://hub.test", TokenSource: func() string { return fixture.tokens[0] }, HTTPClient: &http.Client{Transport: runnerEventRoundTripper(func(request *http.Request) (*http.Response, error) {
 				requests++
 				response := httptest.NewRecorder()
 				if rejectNext && request.Method == http.MethodPost {

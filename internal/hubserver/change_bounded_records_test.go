@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -37,7 +38,9 @@ import (
 
 type changeReadInterceptionStore struct {
 	attachment.DetailStore
+	mu        sync.Mutex
 	key       string
+	matchCtx  func(context.Context) bool
 	afterRead func(context.Context) error
 }
 
@@ -46,9 +49,13 @@ func (s *changeReadInterceptionStore) ReadDetail(ctx context.Context, organizati
 	if err != nil {
 		return nil, err
 	}
-	if ref.Key == s.key && s.afterRead != nil {
-		callback := s.afterRead
-		s.afterRead = nil
+	s.mu.Lock()
+	var callback func(context.Context) error
+	if ref.Key == s.key && s.afterRead != nil && (s.matchCtx == nil || s.matchCtx(ctx)) {
+		callback, s.afterRead = s.afterRead, nil
+	}
+	s.mu.Unlock()
+	if callback != nil {
 		if err := callback(ctx); err != nil {
 			return nil, err
 		}

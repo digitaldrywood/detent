@@ -76,7 +76,7 @@ func TestProviderIdentityFailureDoesNotCancelTurn(t *testing.T) {
 						t.Fatalf("result = %+v", result)
 					}
 				default:
-					execution := r.runAgentTurn(t.Context(), backend, AgentTurnRequest{Workspace: info.Path}, RunRequest{Issue: issue}, info, workspace.Issue{ID: issue.ID, Identifier: issue.Identifier}, config.Agent{}, "", nil, time.Now(), 2626, agentidentity.Identity{}, nil, 0, "", "")
+					execution := r.runAgentTurn(t.Context(), backend, AgentTurnRequest{Workspace: info.Path}, RunRequest{Issue: issue}, info, workspace.Issue{ID: issue.ID, Identifier: issue.Identifier}, config.Agent{}, time.Now(), 2626, agentidentity.Identity{}, nil, 0, "", "")
 					if execution.err != nil {
 						t.Fatalf("runAgentTurn: %v", execution.err)
 					}
@@ -218,7 +218,7 @@ func TestResourceUsageDoesNotInspectLiveDiff(t *testing.T) {
 		}
 		return nil
 	}}
-	result := r.runAgentTurn(ctx, backend, AgentTurnRequest{}, request, info, issue, config.Agent{}, "", nil, at, 42, agentidentity.Identity{}, nil, 0, "example-model", "codex")
+	result := r.runAgentTurn(ctx, backend, AgentTurnRequest{}, request, info, issue, config.Agent{}, at, 42, agentidentity.Identity{}, nil, 0, "example-model", "codex")
 	if result.err != nil {
 		t.Fatal(result.err)
 	}
@@ -300,7 +300,7 @@ func testCodexTurnWhileObservationBlocked(t *testing.T, blocked string) {
 				request = wire.Bind(ctx, peer)
 			}
 			issue := workspace.Issue{}
-			result := r.runAgentTurn(ctx, backend, AgentTurnRequest{}, request, info, issue, config.Agent{}, "", nil, time.Now(), 42, agentidentity.Identity{}, nil, 0, "example-model", "codex")
+			result := r.runAgentTurn(ctx, backend, AgentTurnRequest{}, request, info, issue, config.Agent{}, time.Now(), 42, agentidentity.Identity{}, nil, 0, "example-model", "codex")
 			if result.err == nil {
 				finalizeCtx, finish := context.WithTimeout(ctx, time.Minute)
 				defer finish()

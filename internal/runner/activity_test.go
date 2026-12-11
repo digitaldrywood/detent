@@ -71,8 +71,8 @@ func TestValidationToolOutputReachesUsageTelemetry(t *testing.T) {
 			if activity.ValidationMessage(tt.message) != "" && usage.RecentEvents[len(usage.RecentEvents)-1].Message != tt.message {
 				t.Fatalf("validation event not published: %+v", usage.RecentEvents)
 			}
-			if progress.finalMessage() != "implementing" {
-				t.Fatalf("tool output replaced final prose: %q", progress.finalMessage())
+			if progress.FinalMessage() != "implementing" {
+				t.Fatalf("tool output replaced final prose: %q", progress.FinalMessage())
 			}
 		})
 	}
@@ -249,7 +249,7 @@ func TestProviderTurnSurvivesHubObservationOutage(t *testing.T) {
 					}
 					return AgentTurnResult{TurnID: "turn"}, ctx.Err()
 				})
-				got := r.runAgentTurn(t.Context(), backend, turn, req, workspace.Info{}, workspace.Issue{}, config.Agent{}, "", nil, at, 1, agentidentity.Identity{}, nil, 0, "test-model", config.AgentBackendCodex)
+				got := r.runAgentTurn(t.Context(), backend, turn, req, workspace.Info{}, workspace.Issue{}, config.Agent{}, at, 1, agentidentity.Identity{}, nil, 0, "test-model", config.AgentBackendCodex)
 				if tc.want != nil {
 					if !errors.Is(got.err, tc.want) || recovered != 0 {
 						t.Fatalf("provider did not stop on %v: error=%v recovered=%d", tc.want, got.err, recovered)

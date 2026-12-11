@@ -47,6 +47,7 @@ const (
 
 type Service struct {
 	archiveEncoder             attachment.ArchiveEncoder
+	changeColumnMu             sync.Mutex
 	changeColumnAfter          any
 	dashboard                  *dashboardDelivery
 	releaseNotes               []releasenotes.Build

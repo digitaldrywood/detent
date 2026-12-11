@@ -595,6 +595,7 @@ type RunRequest struct {
 	activityProfile           *activityRecorder
 	workerGitHubActor         connector.IssueActor
 	deliverableRecoveryBranch string
+	targetRefObserver         func(context.Context) *DeliverableTargetRefEvidence
 	sessionTurnOffset         int
 	sessionTokenOffset        int64
 	sessionUsageTurn          int

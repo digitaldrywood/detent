@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -51,9 +52,38 @@ WHERE e.organization_id=$1 AND e.project_id=$2 AND e.work_item_id=$3 AND e.attem
 	}
 }
 
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) Reset() {
+	b.mu.Lock()
+	b.buf.Reset()
+	b.mu.Unlock()
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *lockedLogBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return bytes.Clone(b.buf.Bytes())
+}
+
 func TestNativeRunEventRejectionsLogged(t *testing.T) {
 	t.Parallel()
-	var logs bytes.Buffer
+	var logs lockedLogBuffer
 	f := hubfixture.NewChange(t, hubfixture.Open(t, hubfixture.Config{Logger: slog.New(slog.NewJSONHandler(&logs, nil))}))
 	runner := hubfixture.PrepareRunner(t, f.Native, runnerauth.Read, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events)
 	runner.Enroll(t)

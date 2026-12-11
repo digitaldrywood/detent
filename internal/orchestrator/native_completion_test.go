@@ -63,7 +63,7 @@ func (c *nativeWorkflowConnector) WorkflowStates(context.Context) ([]connector.W
 func TestNativeInstanceBlockerCompletion(t *testing.T) {
 	t.Parallel()
 	const report = "```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - owner: instance\n    reason: Supply the CI job logs through the native evidence path\n    unverifiable: true\nhuman_action: null\n```"
-	const predicateReport = "```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - owner: instance\n    reason: Wait for the instance configuration to change\n    predicate:\n      type: config_fingerprint\n      fingerprint: previous-config\nhuman_action: null\n```"
+	const predicateReport = "```detent-status\nschema: 1\nstatus: blocked\nblockers:\n  - ref: '#999'\n    owner: instance\n    reason: Wait for the instance prerequisite issue\n    predicate:\n      type: issue_state\n      states: [open]\nhuman_action: null\n```"
 	benchBlocker := "  - owner: instance\n    reason: Pair the staging bench\n"
 	multiple := strings.Replace(report, "human_action: null", benchBlocker+"human_action: null", 1)
 	reordered := strings.Replace(report, "  - owner: instance", benchBlocker+"  - owner: instance", 1)
