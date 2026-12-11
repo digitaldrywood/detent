@@ -164,6 +164,10 @@ func TestProblemDetails(t *testing.T) {
 		{"YAML literal block with indent indicator and comment", "token: |2- # secret\n  ymlind1\nError: MODULE_NOT_FOUND", "ymlind1", "MODULE_NOT_FOUND"},
 		{"YAML list item literal block password", "- password: |\n    ymllist1\n- next: kept-item\nError: MODULE_NOT_FOUND", "ymllist1", "kept-item"},
 		{"YAML non-secret literal block preserved", "notes: |\n  keep-note\nError: MODULE_NOT_FOUND", "", "keep-note"},
+		{"YAML inline comment before indented password", "password: # configured by CI\n  samplepass\nError: MODULE_NOT_FOUND", "samplepass", "MODULE_NOT_FOUND"},
+		{"YAML inline comment and comment line before indented password", "password: # configured by CI\n  # rotated weekly\n  samplepass\nError: MODULE_NOT_FOUND", "samplepass", "MODULE_NOT_FOUND"},
+		{"YAML comment line after bare key before indented password", "password:\n  # configured by CI\n  samplepass\nError: MODULE_NOT_FOUND", "samplepass", "MODULE_NOT_FOUND"},
+		{"YAML inline comment before indented cookie", "cookie: # configured by CI\n  session=short123\nError: MODULE_NOT_FOUND", "short123", "MODULE_NOT_FOUND"},
 		{"bounded", strings.Repeat("error ", 600), "", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {

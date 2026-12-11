@@ -1616,6 +1616,65 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		}
 	})
 
+	t.Run("YAML inline comment before indented password", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			payload string
+		}{
+			{
+				name:    "inline comment",
+				payload: "password: # configured by CI\n  samplepass\nError: MODULE_NOT_FOUND\n",
+			},
+			{
+				name:    "comment spanning truncation boundary",
+				payload: strings.Repeat("noise line padding padding padding\n", 50) + "password: # " + strings.Repeat("c", 1800) + "\n  # rotated weekly\n  samplepass\nError: MODULE_NOT_FOUND\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				cfg := globalconfig.Project{
+					ID:       "prj_yaml_comment_diag",
+					Workdir:  root,
+					Workflow: filepath.Join(root, "WORKFLOW.md"),
+				}
+				if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "stderr.txt"), []byte(tc.payload), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&logs, nil))
+				setup := NewRunnerSetup("runner-diag", nil, logger)
+
+				err := setup.Prepare(t.Context(), cfg)
+				if err == nil {
+					t.Fatal("expected setup failure")
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, "MODULE_NOT_FOUND") {
+					t.Fatalf("error missing diagnostic: %q", msg)
+				}
+				if !strings.Contains(logs.String(), "MODULE_NOT_FOUND") {
+					t.Fatalf("log missing diagnostic: %s", logs.String())
+				}
+				if strings.Contains(msg, "samplepass") {
+					t.Fatalf("error leaked YAML password: %q", msg)
+				}
+				if strings.Contains(logs.String(), "samplepass") {
+					t.Fatalf("log leaked YAML password: %s", logs.String())
+				}
+				problems := runnerauth.WorkflowLoadProblems(cfg.ID, err)
+				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "MODULE_NOT_FOUND") || strings.Contains(problems[0].ErrorOutput, "samplepass") {
+					t.Fatalf("reported problem diagnostics = %+v", problems)
+				}
+			})
+		}
+	})
+
 	t.Run("failing git worktree checkout filter", func(t *testing.T) {
 		for _, entry := range os.Environ() {
 			key, _, _ := strings.Cut(entry, "=")

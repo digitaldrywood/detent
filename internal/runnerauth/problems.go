@@ -158,6 +158,8 @@ const (
 	problemSecretShellValue        = `(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n]|[^\s"'\\]+)` + problemSecretShellTail
 	problemSecretStructuredArray   = `(?:\[(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|[^\]])*\]|\[(?:[\s,]*(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `))*[ \t,]*[^\]\r\n]*)`
 	problemSecretStructuredValue   = `(?:` + problemSecretStructuredArray + `|(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n])(?:` + problemSecretDoubleQuoted + `|` + problemSecretSingleQuoted + `|\\[^\r\n]|[^\s"'\\,}\]]+)*|[^\s"'\\]+` + problemSecretShellTail + `)`
+	problemSecretYAMLCommentLines  = `(?:[ \t]*(?:#[^\r\n]*)?\r?\n)*[ \t]*`
+	problemSecretColonSep          = `[ \t]*:(?:[ \t]+#[^\r\n]*\r?\n` + problemSecretYAMLCommentLines + `|[ \t]*\r?\n` + problemSecretYAMLCommentLines + `|[ \t]*)`
 	problemBasicAuthSingleQuoted   = `(?:'[^'\r\n:]*:[^']*'|'[^'\r\n:]*:[^'\r\n]*)`
 	problemBasicAuthDoubleQuoted   = `(?:"(?:\\[^\r\n]|[^"\\\r\n:])*:(?:\\[\s\S]|[^"\\])*"|"(?:\\[^\r\n]|[^"\\\r\n:])*:(?:\\[^\r\n]|[^"\\\r\n])*)`
 	problemBasicAuthPair           = `(?:(?:` + problemBasicAuthDoubleQuoted + `|` + problemBasicAuthSingleQuoted + `)` + problemSecretShellTail + `|[^\s"'\\:]*:` + problemSecretShellTail + `)`
@@ -171,12 +173,13 @@ var problemSecrets = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)["']?` + problemSecretHeaderField + `["']?\s*[:=]\s*` + problemSecretHeaderValue + `(?:[\s,;][^{}]*?)?["']?values?["']?\s*[:=]\s*` + problemSecretHeaderRecordValue),
 	regexp.MustCompile(`(?i)["']?values?["']?\s*[:=]\s*` + problemSecretHeaderRecordValue + `[^{}]*?["']?` + problemSecretHeaderField + `["']?\s*[:=]\s*` + problemSecretHeaderValue),
 	regexp.MustCompile(`(?i)\[\s*["']` + problemSecretHeaderName + `["']\s*,\s*` + problemSecretHeaderRecordValue + `(?:\s*\])?`),
-	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?\s*:\s*` + problemSecretStructuredArray),
+	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?` + problemSecretColonSep + problemSecretStructuredArray),
+	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?[ \t]*:(?:[ \t]+#[^\r\n]*\r?\n|[ \t]*\r?\n)` + problemSecretYAMLCommentLines + problemSecretStructuredValue),
 	regexp.MustCompile(`(?i)(?:(?:proxy-)?authorization|(?:set-)?cookie)\s*:[^\r\n]*`),
 	regexp.MustCompile(`(?i)'` + problemSecretKeyName + `=(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),
 	regexp.MustCompile(`(?i)"` + problemSecretKeyName + `=(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),
 	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?\s*=\s*` + problemSecretShellValue),
-	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?\s*:\s*` + problemSecretStructuredValue),
+	regexp.MustCompile(`(?i)["']?` + problemSecretKeyName + `["']?` + problemSecretColonSep + problemSecretStructuredValue),
 	regexp.MustCompile(`(?i)--` + problemSecretFlagName + `\s+` + problemSecretShellValue),
 	regexp.MustCompile(`(?i)'(?:--(?:proxy-)?user=|-[uU][ \t]*)[^'\r\n:]*:(?:[^']*'|[^'\r\n]*)` + problemSecretShellTail),
 	regexp.MustCompile(`(?i)"(?:--(?:proxy-)?user=|-[uU][ \t]*)(?:\\[^\r\n]|[^"\\\r\n:])*:(?:(?:\\[\s\S]|[^"\\])*"|(?:\\[^\r\n]|[^"\\\r\n])*)` + problemSecretShellTail),

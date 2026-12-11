@@ -49,7 +49,7 @@ var (
 	runnerSetupPEMBegin                = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupPEMEnd                  = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupQuotedSecretStart       = regexp.MustCompile(`(?i)(?:'` + runnerSetupSecretKeyName + `=|"` + runnerSetupSecretKeyName + `=|["']?` + runnerSetupSecretKeyName + `["']?\s*[:=]\s*['"]|["']?` + runnerSetupSecretKeyName + `["']?\s*:\s*\[|--(?:[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=))|\b(?:machine[ \t]+\S+|default)(?:[ \t]+(?:login|account)[ \t]+\S+)*[ \t]+password[ \t]+['"]|(?m:^[ \t]*(?:(?:login|account)[ \t]+\S+[ \t]+)*password[ \t]+['"]))`)
-	runnerSetupStructuredSecretPending = regexp.MustCompile(`(?i)["']?` + runnerSetupSecretKeyName + `["']?[ \t]*:[ \t]*(?:\r?\n|$)`)
+	runnerSetupStructuredSecretPending = regexp.MustCompile(`(?i)["']?` + runnerSetupSecretKeyName + `["']?[ \t]*:(?:[ \t]+#[^\r\n]*|[ \t]*)(?:\r?\n|$)`)
 	runnerSetupYAMLSecretBlockStart    = regexp.MustCompile(`(?i)^([ \t]*)(?:-[ \t]+)?["']?` + runnerSetupSecretKeyName + `["']?[ \t]*:[ \t]*[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n`)
 	runnerSetupYAMLBlockIndicator      = regexp.MustCompile(`^[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#[^\r\n]*)?\r?\n`)
 	runnerSetupHeaderNameStart         = regexp.MustCompile(`(?i)["']?(?:name|key|header)["']?\s*[:=]\s*(?:"` + runnerSetupSecretHeaderName + `"|'` + runnerSetupSecretHeaderName + `'|` + runnerSetupSecretHeaderName + `\b)`)
@@ -191,6 +191,14 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 		if b.secretValuePending {
 			rest := bytes.TrimLeft(buf, " \t\r\n")
 			if len(rest) == 0 {
+				return nil
+			}
+			if rest[0] == '#' {
+				if idx := bytes.IndexByte(rest, '\n'); idx >= 0 {
+					buf = rest[idx+1:]
+					continue
+				}
+				b.secretBlockSkipLine = true
 				return nil
 			}
 			b.secretValuePending = false
@@ -337,9 +345,13 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 		if pendingLoc != nil &&
 			(pemLoc == nil || pendingLoc[0] < pemLoc[0]) &&
 			(quotedLoc == nil || pendingLoc[0] < quotedLoc[0]) {
+			matched := buf[pendingLoc[0]:pendingLoc[1]]
 			b.appendRing(buf[:pendingLoc[0]])
 			b.appendRing([]byte("[redacted]"))
 			b.secretValuePending = true
+			if bytes.IndexByte(matched, '#') >= 0 && matched[len(matched)-1] != '\n' {
+				b.secretBlockSkipLine = true
+			}
 			buf = buf[pendingLoc[1]:]
 			continue
 		}
