@@ -137,8 +137,11 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 		if !generatedFresh {
 			return
 		}
-		_ = os.Remove(keyPath)
-		_ = os.Remove(pubPath)
+		for _, path := range []string{keyPath, pubPath} {
+			if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				slog.Warn("remove freshly generated signing key file", slog.Any("error", rmErr))
+			}
+		}
 	}
 	rawPub, err := os.ReadFile(pubPath)
 	if err != nil {
@@ -224,6 +227,7 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 							slog.Warn("record cleaned signing key ownership", slog.Any("error", recordErr))
 						}
 					}
+					cleanupFreshKeyPair()
 					return SetupManagedResult{}, err
 				}
 				matched = found
@@ -243,6 +247,7 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 						slog.Warn("record cleaned signing key ownership", slog.Any("error", recordErr))
 					}
 				}
+				cleanupFreshKeyPair()
 				return SetupManagedResult{}, err
 			}
 		} else {
@@ -292,6 +297,7 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 					slog.Warn("record cleaned signing key ownership", slog.Any("error", recordErr))
 				}
 			}
+			cleanupFreshKeyPair()
 			return cause
 		}
 		if opts.RecordOwnership != nil {
