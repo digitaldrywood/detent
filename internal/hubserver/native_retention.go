@@ -72,10 +72,6 @@ func (b *retentionBudget) consume(count int) {
 	}
 }
 
-func (s *Service) maintainNativeBackfills(ctx context.Context) error {
-	return s.maintainNativeBackfillsBudget(ctx, newRetentionBudget(0))
-}
-
 func (s *Service) maintainNativeBackfillsBudget(ctx context.Context, budget *retentionBudget) error {
 	stages := []nativeRetentionStage{}
 	if !budget.bounded {
@@ -185,7 +181,7 @@ func (s *Service) expireNativeRecordsBudget(ctx context.Context, now time.Time, 
 			}
 			return s.config.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
 				pruned, err := w.PruneAccessAuditReads(ctx, budget.limit(commandReceiptPruneBatch))
-				budget.consume(int(pruned))
+				budget.consume(pruned)
 				return err
 			})
 		}},
@@ -195,7 +191,7 @@ func (s *Service) expireNativeRecordsBudget(ctx context.Context, now time.Time, 
 			}
 			return s.config.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
 				pruned, err := w.PruneAccessAuditsBefore(ctx, now.Add(-hostedAuditRetention), budget.limit(commandReceiptPruneBatch))
-				budget.consume(int(pruned))
+				budget.consume(pruned)
 				return err
 			})
 		}},
@@ -215,7 +211,7 @@ func (s *Service) expireNativeRecordsBudget(ctx context.Context, now time.Time, 
 				if pruned, err := w.PruneHostValidationSessions(ctx, now.Add(-hostValidationSessionRetention), budget.limit(hostValidationSessionPruneBatch)); err != nil {
 					return err
 				} else {
-					budget.consume(int(pruned))
+					budget.consume(pruned)
 				}
 				if budget.exhausted() {
 					return nil
