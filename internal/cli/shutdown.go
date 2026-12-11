@@ -41,16 +41,16 @@ const (
 )
 
 type ShutdownController struct {
-	requestMu               sync.Mutex
-	updateCancel            context.CancelFunc
-	clearUpdateRestart      func()
-	reason                  string
-	requests                chan ShutdownRequest
-	active                  atomic.Bool
-	shutdownRequested       atomic.Bool
-	forceRequested          atomic.Bool
-	updateRestart           atomic.Bool
-	shutdownStatus          atomic.Pointer[telemetry.Shutdown]
+	requestMu          sync.Mutex
+	updateCancel       context.CancelFunc
+	clearUpdateRestart func()
+	reason             string
+	requests           chan ShutdownRequest
+	active             atomic.Bool
+	shutdownRequested  atomic.Bool
+	forceRequested     atomic.Bool
+	updateRestart      atomic.Bool
+	shutdownStatus     atomic.Pointer[telemetry.Shutdown]
 }
 
 func NewShutdownController() *ShutdownController {
