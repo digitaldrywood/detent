@@ -32,21 +32,27 @@ type WorkerArtifacts struct {
 	latestArchive         string
 	prepared              Status
 	refusal               error
-	stageScan             *os.File
-	stageSubdirScan       *os.File
-	stageSubdirPath       string
-	stageChildScan        *os.File
-	stageChildDir         string
-	stageChildPath        string
-	stageChildGenID       string
-	stageChildUnexpected  bool
-	stageScanBudget       int
-	stageReclaimBudget    int
-	rootLockState         stageLockPassState
-	subdirLockState       stageLockPassState
-	beforeArchiveRename   func(string) error
-	beforeInstallRename   func(string) error
-	beforeStaleLockRemove func(string)
+	stageScan              *os.File
+	stageSubdirScan        *os.File
+	stageSubdirPath        string
+	stageChildRoot         *os.Root
+	stageChildScan         *os.File
+	stageChildInfo         os.FileInfo
+	stageChildLockInfo     os.FileInfo
+	stageChildDir          string
+	stageChildPath         string
+	stageChildGenID        string
+	stageChildUnexpected   bool
+	stageScanBudget        int
+	stageReclaimBudget     int
+	rootLockState          stageLockPassState
+	subdirLockState        stageLockPassState
+	subdirVerifyState      map[string]stageLockVerifyState
+	subdirSeenInScan       map[string]struct{}
+	beforeArchiveRename    func(string) error
+	beforeInstallRename    func(string) error
+	beforeStaleLockRemove  func(string)
+	beforeStageLockAcquire func(string)
 }
 
 type WorkerArtifact struct {

@@ -28,7 +28,13 @@ const (
 	defaultStagingReclaimBudget  = 8
 	maxTrackedPassLockCandidates = 32
 	maxTrackedPassRemainingGens  = 128
+	maxTrackedSubdirVerifyStates = 16
 )
+
+type stageLockVerifyState struct {
+	verifyStaleLockGens map[string]string
+	staleLockCursor     string
+}
 
 type stageLockPassState struct {
 	passStaleLockGens      map[string]string
@@ -270,6 +276,7 @@ func (a *WorkerArtifacts) ReclaimStaging(ctx context.Context) (StagingReclaimRep
 		}
 		a.stageScan = dir
 		a.rootLockState.resetPass()
+		a.subdirSeenInScan = make(map[string]struct{})
 	}
 
 	scanBudget := a.stageScanBudget
@@ -303,14 +310,19 @@ func (a *WorkerArtifacts) ReclaimStaging(ctx context.Context) (StagingReclaimRep
 		}
 		if a.stageSubdirScan != nil {
 			entries, err := a.stageSubdirScan.ReadDir(1)
-			if errors.Is(err, io.EOF) || errors.Is(err, os.ErrNotExist) {
-				if !a.subdirLockState.passRemainingOverflow {
-					errs = append(errs, a.cleanupPassStaleLocks(&a.subdirLockState))
-				}
+			if errors.Is(err, io.EOF) {
+				errs = append(errs, a.cleanupPassStaleLocks(&a.subdirLockState))
+				a.saveSubdirVerifyStateLocked(a.stageSubdirPath)
+				errs = append(errs, a.closeStageSubdirScanLocked())
+				continue
+			}
+			if errors.Is(err, os.ErrNotExist) {
+				delete(a.subdirVerifyState, a.stageSubdirPath)
 				errs = append(errs, a.closeStageSubdirScanLocked())
 				continue
 			}
 			if err != nil {
+				delete(a.subdirVerifyState, a.stageSubdirPath)
 				errs = append(errs, err, a.closeStageSubdirScanLocked())
 				continue
 			}
@@ -374,8 +386,35 @@ func (a *WorkerArtifacts) openControllerSubdirLocked(subdirPath string) error {
 	a.stageSubdirScan = dir
 	a.stageSubdirPath = subdirPath
 	a.subdirLockState.resetAll()
+	if saved, ok := a.subdirVerifyState[subdirPath]; ok {
+		a.subdirLockState.verifyStaleLockGens = saved.verifyStaleLockGens
+		a.subdirLockState.staleLockCursor = saved.staleLockCursor
+		if a.subdirSeenInScan != nil {
+			a.subdirSeenInScan[subdirPath] = struct{}{}
+		}
+	}
 	a.subdirLockState.resetPass()
 	return nil
+}
+
+func (a *WorkerArtifacts) saveSubdirVerifyStateLocked(subdirPath string) {
+	if len(a.subdirLockState.verifyStaleLockGens) == 0 && a.subdirLockState.staleLockCursor == "" {
+		delete(a.subdirVerifyState, subdirPath)
+		return
+	}
+	if a.subdirVerifyState == nil {
+		a.subdirVerifyState = make(map[string]stageLockVerifyState)
+	}
+	if _, exists := a.subdirVerifyState[subdirPath]; !exists && len(a.subdirVerifyState) >= maxTrackedSubdirVerifyStates {
+		return
+	}
+	a.subdirVerifyState[subdirPath] = stageLockVerifyState{
+		verifyStaleLockGens: a.subdirLockState.verifyStaleLockGens,
+		staleLockCursor:     a.subdirLockState.staleLockCursor,
+	}
+	if a.subdirSeenInScan != nil {
+		a.subdirSeenInScan[subdirPath] = struct{}{}
+	}
 }
 
 func (a *WorkerArtifacts) processStagingDirEntry(ctx context.Context, stageDir string, lockState *stageLockPassState, entry os.DirEntry, report *StagingReclaimReport, scanBudget int) error {
@@ -447,23 +486,15 @@ func (a *WorkerArtifacts) activeLockState() *stageLockPassState {
 
 func (a *WorkerArtifacts) acquireExistingStageLock(stageDir, genID string) (*instancelock.Lock, bool, bool, error) {
 	lockPath := stagingLockPath(stageDir, a.installationID, genID)
-	lockInfo, err := os.Lstat(lockPath)
-	if err != nil || !lockInfo.Mode().IsRegular() {
-		return nil, false, true, nil
+	if a.beforeStageLockAcquire != nil {
+		a.beforeStageLockAcquire(lockPath)
 	}
-	inspection, err := instancelock.Inspect(lockPath)
-	if err != nil {
-		return nil, false, false, err
-	}
-	switch inspection.Status {
-	case instancelock.StatusHeld:
-		return nil, true, false, nil
-	case instancelock.StatusMissing:
-		return nil, false, true, nil
-	}
-	lock, err := instancelock.Acquire(lockPath)
+	lock, err := instancelock.AcquireExisting(lockPath)
 	if errors.Is(err, instancelock.ErrHeld) {
 		return nil, true, false, nil
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, instancelock.ErrIdentityChanged) {
+		return nil, false, true, nil
 	}
 	if err != nil {
 		return nil, false, false, err
@@ -520,6 +551,12 @@ func (a *WorkerArtifacts) startInstallStageReclaim(ctx context.Context, stageDir
 		discardUpdateError(lock.Close())
 	}()
 
+	lockInfo, err := lock.Stat()
+	if err != nil {
+		lockState.markPassRemainingGen(genID)
+		return err
+	}
+
 	info, err := os.Lstat(entryPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -533,7 +570,7 @@ func (a *WorkerArtifacts) startInstallStageReclaim(ctx context.Context, stageDir
 		lockState.markPassRemainingGen(genID)
 		return nil
 	}
-	dir, err := os.Open(entryPath)
+	stageRoot, err := os.OpenRoot(entryPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -541,7 +578,33 @@ func (a *WorkerArtifacts) startInstallStageReclaim(ctx context.Context, stageDir
 		lockState.markPassRemainingGen(genID)
 		return err
 	}
+	dir, err := stageRoot.Open(".")
+	if err != nil {
+		discardUpdateError(stageRoot.Close())
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		lockState.markPassRemainingGen(genID)
+		return err
+	}
+	dirInfo, err := dir.Stat()
+	if err != nil {
+		discardUpdateError(dir.Close())
+		discardUpdateError(stageRoot.Close())
+		lockState.markPassRemainingGen(genID)
+		return err
+	}
+	if !dirInfo.IsDir() || !os.SameFile(info, dirInfo) {
+		discardUpdateError(dir.Close())
+		discardUpdateError(stageRoot.Close())
+		report.SkippedForeign++
+		lockState.markPassRemainingGen(genID)
+		return nil
+	}
+	a.stageChildRoot = stageRoot
 	a.stageChildScan = dir
+	a.stageChildInfo = dirInfo
+	a.stageChildLockInfo = lockInfo
 	a.stageChildDir = stageDir
 	a.stageChildPath = entryPath
 	a.stageChildGenID = genID
@@ -574,7 +637,51 @@ func (a *WorkerArtifacts) resumeInstallStageStep(ctx context.Context, report *St
 	defer func() {
 		discardUpdateError(lock.Close())
 	}()
+	lockInfo, err := lock.Stat()
+	if err != nil {
+		closeErr := a.closeStageChildScanLocked()
+		lockState.markPassRemainingGen(genID)
+		return errors.Join(err, closeErr)
+	}
+	if a.stageChildLockInfo == nil || !os.SameFile(a.stageChildLockInfo, lockInfo) {
+		closeErr := a.closeStageChildScanLocked()
+		report.SkippedForeign++
+		lockState.markPassRemainingGen(genID)
+		return closeErr
+	}
+	missing, mismatch, err := a.verifyStageChildIdentityLocked()
+	if missing {
+		return a.closeStageChildScanLocked()
+	}
+	if mismatch {
+		closeErr := a.closeStageChildScanLocked()
+		report.SkippedForeign++
+		lockState.markPassRemainingGen(genID)
+		return closeErr
+	}
+	if err != nil {
+		closeErr := a.closeStageChildScanLocked()
+		lockState.markPassRemainingGen(genID)
+		return errors.Join(err, closeErr)
+	}
 	return a.reclaimInstallStageStepLocked(ctx, lockState, report, scanBudget)
+}
+
+func (a *WorkerArtifacts) verifyStageChildIdentityLocked() (bool, bool, error) {
+	if a.stageChildInfo == nil || a.stageChildPath == "" {
+		return false, true, nil
+	}
+	curInfo, err := os.Lstat(a.stageChildPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	if curInfo.Mode()&fs.ModeSymlink != 0 || !curInfo.IsDir() || !os.SameFile(a.stageChildInfo, curInfo) {
+		return false, true, nil
+	}
+	return false, false, nil
 }
 
 func (a *WorkerArtifacts) reclaimInstallStageStepLocked(ctx context.Context, lockState *stageLockPassState, report *StagingReclaimReport, scanBudget int) error {
@@ -587,22 +694,46 @@ func (a *WorkerArtifacts) reclaimInstallStageStepLocked(ctx context.Context, loc
 			stagePath := a.stageChildPath
 			genID := a.stageChildGenID
 			unexpected := a.stageChildUnexpected
-			closeErr := a.closeStageChildScanLocked()
 			if unexpected {
+				closeErr := a.closeStageChildScanLocked()
 				report.SkippedForeign++
 				lockState.markPassRemainingGen(genID)
 				return closeErr
 			}
+			missing, mismatch, verifyErr := a.verifyStageChildIdentityLocked()
+			if missing {
+				return a.closeStageChildScanLocked()
+			}
+			if mismatch {
+				closeErr := a.closeStageChildScanLocked()
+				report.SkippedForeign++
+				lockState.markPassRemainingGen(genID)
+				return closeErr
+			}
+			if verifyErr != nil {
+				closeErr := a.closeStageChildScanLocked()
+				lockState.markPassRemainingGen(genID)
+				return errors.Join(verifyErr, closeErr)
+			}
 			if err := ctx.Err(); err != nil {
+				closeErr := a.closeStageChildScanLocked()
 				lockState.markPassRemainingGen(genID)
 				return errors.Join(closeErr, err)
 			}
-			if err := os.Remove(stagePath); err != nil {
-				if errors.Is(err, os.ErrNotExist) {
+			var removeErr, closeErr error
+			if runtime.GOOS == "windows" {
+				closeErr = a.closeStageChildScanLocked()
+				removeErr = os.Remove(stagePath)
+			} else {
+				removeErr = os.Remove(stagePath)
+				closeErr = a.closeStageChildScanLocked()
+			}
+			if removeErr != nil {
+				if errors.Is(removeErr, os.ErrNotExist) {
 					return closeErr
 				}
 				lockState.markPassRemainingGen(genID)
-				return errors.Join(closeErr, err)
+				return errors.Join(closeErr, removeErr)
 			}
 			report.ReclaimedItems++
 			return closeErr
@@ -620,8 +751,24 @@ func (a *WorkerArtifacts) reclaimInstallStageStepLocked(ctx context.Context, loc
 			a.stageChildUnexpected = true
 			continue
 		}
-		childPath := filepath.Join(a.stageChildPath, name)
-		info, err := os.Lstat(childPath)
+		missing, mismatch, verifyErr := a.verifyStageChildIdentityLocked()
+		if missing {
+			return a.closeStageChildScanLocked()
+		}
+		if mismatch {
+			genID := a.stageChildGenID
+			closeErr := a.closeStageChildScanLocked()
+			report.SkippedForeign++
+			lockState.markPassRemainingGen(genID)
+			return closeErr
+		}
+		if verifyErr != nil {
+			genID := a.stageChildGenID
+			closeErr := a.closeStageChildScanLocked()
+			lockState.markPassRemainingGen(genID)
+			return errors.Join(verifyErr, closeErr)
+		}
+		info, err := a.stageChildRoot.Lstat(name)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -636,7 +783,7 @@ func (a *WorkerArtifacts) reclaimInstallStageStepLocked(ctx context.Context, loc
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := os.Remove(childPath); err != nil {
+		if err := a.stageChildRoot.Remove(name); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
@@ -703,18 +850,11 @@ func (a *WorkerArtifacts) cleanupPassStaleLocks(state *stageLockPassState) error
 func (a *WorkerArtifacts) retireStaleLockBatch(candidates map[string]string) error {
 	var errs []error
 	for _, lockPath := range candidates {
-		info, err := os.Lstat(lockPath)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
 		if a.beforeStaleLockRemove != nil {
 			a.beforeStaleLockRemove(lockPath)
 		}
-		lock, err := instancelock.Acquire(lockPath)
-		if errors.Is(err, instancelock.ErrHeld) {
+		lock, err := instancelock.AcquireExisting(lockPath)
+		if errors.Is(err, instancelock.ErrHeld) || errors.Is(err, os.ErrNotExist) || errors.Is(err, instancelock.ErrIdentityChanged) {
 			continue
 		}
 		if err != nil {
@@ -807,13 +947,19 @@ func (a *WorkerArtifacts) closeStageChildScanLocked() error {
 	a.stageChildDir = ""
 	a.stageChildPath = ""
 	a.stageChildGenID = ""
+	a.stageChildInfo = nil
+	a.stageChildLockInfo = nil
 	a.stageChildUnexpected = false
-	if a.stageChildScan == nil {
-		return nil
+	var scanErr, rootErr error
+	if a.stageChildScan != nil {
+		scanErr = a.stageChildScan.Close()
+		a.stageChildScan = nil
 	}
-	err := a.stageChildScan.Close()
-	a.stageChildScan = nil
-	return err
+	if a.stageChildRoot != nil {
+		rootErr = a.stageChildRoot.Close()
+		a.stageChildRoot = nil
+	}
+	return errors.Join(scanErr, rootErr)
 }
 
 func (a *WorkerArtifacts) closeStageSubdirScanLocked() error {
@@ -831,7 +977,15 @@ func (a *WorkerArtifacts) closeStageScanLocked(preserveVerify bool) error {
 	a.rootLockState.clearPass()
 	if !preserveVerify {
 		a.rootLockState.resetAll()
+		a.subdirVerifyState = nil
+	} else {
+		for subdirPath := range a.subdirVerifyState {
+			if _, seen := a.subdirSeenInScan[subdirPath]; !seen {
+				delete(a.subdirVerifyState, subdirPath)
+			}
+		}
 	}
+	a.subdirSeenInScan = nil
 	childErr := a.closeStageChildScanLocked()
 	subdirErr := a.closeStageSubdirScanLocked()
 	if a.stageScan == nil {

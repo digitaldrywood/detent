@@ -244,3 +244,67 @@ func TestDashboardAddressMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestAcquireExistingWithoutCreating(t *testing.T) {
+	t.Parallel()
+
+	t.Run("missing lock is not created", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "missing.lock")
+		_, err := AcquireExisting(path)
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("AcquireExisting(missing) error = %v, want os.ErrNotExist", err)
+		}
+		if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("AcquireExisting(missing) created file: %v", statErr)
+		}
+	})
+
+	t.Run("symlink lock is rejected", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target.lock")
+		if err := os.WriteFile(target, []byte("pid=999\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link.lock")
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+		_, err := AcquireExisting(link)
+		if !errors.Is(err, ErrIdentityChanged) {
+			t.Fatalf("AcquireExisting(symlink) error = %v, want ErrIdentityChanged", err)
+		}
+	})
+
+	t.Run("existing stale lock succeeds and exposes file identity", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "stale.lock")
+		if err := os.WriteFile(path, []byte("pid=987654\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wantInfo, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock, err := AcquireExisting(path)
+		if err != nil {
+			t.Fatalf("AcquireExisting(stale) error = %v", err)
+		}
+		t.Cleanup(func() {
+			if err := lock.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		gotInfo, err := lock.Stat()
+		if err != nil {
+			t.Fatalf("lock.Stat() error = %v", err)
+		}
+		if !os.SameFile(wantInfo, gotInfo) {
+			t.Fatalf("lock.Stat() does not match original file identity")
+		}
+		if _, err := AcquireExisting(path); !errors.Is(err, ErrHeld) {
+			t.Fatalf("AcquireExisting(held) error = %v, want ErrHeld", err)
+		}
+	})
+}

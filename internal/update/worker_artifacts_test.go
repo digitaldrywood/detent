@@ -1459,87 +1459,374 @@ func TestWorkerArtifactsReclaimPreservesLockAcrossLaterSuccessAndConcurrentRetir
 		}
 	})
 
-	t.Run("stale lock cleanup makes progress despite over 128 remaining generations", func(t *testing.T) {
+	t.Run("directory replacement between passes preserves replacement payload and directory", func(t *testing.T) {
 		t.Parallel()
-		gen, _, _ := workerArtifactFixture(t)
-		t.Cleanup(func() { _ = gen.Close() })
-		root := gen.root
-		staleLockBody := []byte("pid=999999\nhostname=test\nstarted_at=2026-01-01T00:00:00Z\n")
+		for _, tc := range []struct {
+			name               string
+			initialFiles       map[string]string
+			replacementPayload map[string]string
+		}{
+			{
+				name: "replacement_with_payload",
+				initialFiles: map[string]string{
+					projectName:        "original-binary",
+					".detent.update-1": "original-temp",
+				},
+				replacementPayload: map[string]string{
+					projectName:        "replacement-binary",
+					".detent.update-1": "replacement-temp",
+				},
+			},
+			{
+				name: "empty_replacement_before_final_rmdir",
+				initialFiles: map[string]string{
+					projectName: "original-binary",
+				},
+				replacementPayload: nil,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				gen, _, _ := workerArtifactFixture(t)
+				t.Cleanup(func() { _ = gen.Close() })
+				root := gen.root
+				staleLockBody := []byte("pid=999999\nhostname=test\nstarted_at=2026-01-01T00:00:00Z\n")
 
-		const remainingWithLock = maxTrackedPassRemainingGens + 12
-		var preservedLocks []string
-		for i := range remainingWithLock {
-			genID := fmt.Sprintf("000000000000%04x", i+1)
-			stageDir := filepath.Join(root, stagingInstallNamePrefix(gen.installationID, genID)+"keep")
+				stageGenID, err := newStagingGenerationID()
+				if err != nil {
+					t.Fatal(err)
+				}
+				stageDir := filepath.Join(root, stagingInstallNamePrefix(gen.installationID, stageGenID)+"swap")
+				if err := os.MkdirAll(stageDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				for name, body := range tc.initialFiles {
+					if err := os.WriteFile(filepath.Join(stageDir, name), []byte(body), 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				stageLock := stagingLockPath(root, gen.installationID, stageGenID)
+				if err := os.WriteFile(stageLock, staleLockBody, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				gen.stageScanBudget = 2
+				gen.stageReclaimBudget = 4
+				paused := false
+				for range 10 {
+					report, err := gen.ReclaimStaging(t.Context())
+					if err != nil {
+						t.Fatalf("pass 1 ReclaimStaging() error = %v", err)
+					}
+					if gen.stageChildScan != nil {
+						paused = true
+						break
+					}
+					if report.Complete {
+						break
+					}
+				}
+				if !paused {
+					t.Fatalf("expected scan to pause mid-stage with open child scan")
+				}
+
+				movedDir := filepath.Join(t.TempDir(), "moved-stage")
+				if err := os.Rename(stageDir, movedDir); err != nil {
+					t.Fatalf("rename stage dir: %v", err)
+				}
+				if err := os.MkdirAll(stageDir, 0o700); err != nil {
+					t.Fatalf("create replacement dir: %v", err)
+				}
+				for name, body := range tc.replacementPayload {
+					if err := os.WriteFile(filepath.Join(stageDir, name), []byte(body), 0o700); err != nil {
+						t.Fatalf("write replacement %s: %v", name, err)
+					}
+				}
+
+				var skippedForeign int
+				completed := false
+				for range 20 {
+					report, err := gen.ReclaimStaging(t.Context())
+					if err != nil {
+						t.Fatalf("resumed ReclaimStaging() error = %v", err)
+					}
+					skippedForeign += report.SkippedForeign
+					if report.Complete {
+						completed = true
+						break
+					}
+				}
+				if !completed {
+					t.Fatalf("resumed scan did not complete")
+				}
+				if skippedForeign == 0 {
+					t.Fatalf("expected SkippedForeign > 0 on replaced directory")
+				}
+				if info, err := os.Lstat(stageDir); err != nil || !info.IsDir() {
+					t.Fatalf("replacement directory was removed or altered: info=%v err=%v", info, err)
+				}
+				for name, wantBody := range tc.replacementPayload {
+					got, err := os.ReadFile(filepath.Join(stageDir, name))
+					if err != nil {
+						t.Fatalf("replacement payload %s missing: %v", name, err)
+					}
+					if string(got) != wantBody {
+						t.Fatalf("replacement payload %s = %q, want %q", name, string(got), wantBody)
+					}
+				}
+				if _, err := os.Stat(movedDir); err != nil {
+					t.Fatalf("moved original directory missing: %v", err)
+				}
+				if _, err := os.Stat(stageLock); err != nil {
+					t.Fatalf("sibling lock was removed after ownership mismatch: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("missing or replaced lock during acquisition preserves stage without creating lock", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("lock_disappears_before_acquire", func(t *testing.T) {
+			t.Parallel()
+			gen, _, _ := workerArtifactFixture(t)
+			t.Cleanup(func() { _ = gen.Close() })
+			root := gen.root
+
+			stageGenID, err := newStagingGenerationID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stageDir := filepath.Join(root, stagingInstallNamePrefix(gen.installationID, stageGenID)+"vanish")
 			if err := os.MkdirAll(stageDir, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(stageDir, "unexpected.txt"), []byte("keep"), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(stageDir, projectName), []byte("preserve-me"), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			lockPath := stagingLockPath(root, gen.installationID, genID)
-			if err := os.WriteFile(lockPath, staleLockBody, 0o600); err != nil {
+			stageLock := stagingLockPath(root, gen.installationID, stageGenID)
+			if err := os.WriteFile(stageLock, []byte("pid=999999\nhostname=test\nstarted_at=2026-01-01T00:00:00Z\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			preservedLocks = append(preservedLocks, lockPath)
-		}
-		for i := range maxTrackedPassRemainingGens + 5 {
-			genID := fmt.Sprintf("100000000000%04x", i+1)
-			stageDir := filepath.Join(root, stagingInstallNamePrefix(gen.installationID, genID)+"nolock")
-			if err := os.MkdirAll(stageDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(stageDir, projectName), []byte("no-lock"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
 
-		reclaimableGenID := "ffffffffffffffff"
-		reclaimableDir := filepath.Join(root, stagingInstallNamePrefix(gen.installationID, reclaimableGenID)+"abandoned")
-		if err := os.MkdirAll(reclaimableDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		reclaimablePayload := []byte("abandoned-worker-binary-payload")
-		if err := os.WriteFile(filepath.Join(reclaimableDir, projectName), reclaimablePayload, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		reclaimableLock := stagingLockPath(root, gen.installationID, reclaimableGenID)
-		if err := os.WriteFile(reclaimableLock, staleLockBody, 0o600); err != nil {
-			t.Fatal(err)
-		}
+			var removedOnce sync.Once
+			gen.beforeStageLockAcquire = func(path string) {
+				if path != stageLock {
+					return
+				}
+				removedOnce.Do(func() {
+					if err := os.Remove(path); err != nil {
+						t.Errorf("remove lock before acquire: %v", err)
+					}
+				})
+			}
 
-		gen.stageScanBudget = 64
-		gen.stageReclaimBudget = 16
-		var reclaimedItems int
-		var reclaimedBytes int64
-		var completedScans int
-		for range 200 {
 			report, err := gen.ReclaimStaging(t.Context())
 			if err != nil {
 				t.Fatalf("ReclaimStaging() error = %v", err)
 			}
-			reclaimedItems += report.ReclaimedItems
-			reclaimedBytes += report.ReclaimedBytes
-			if report.Complete {
-				completedScans++
-				if _, err := os.Stat(reclaimableLock); errors.Is(err, os.ErrNotExist) {
+			if !report.Complete {
+				t.Fatalf("expected scan to complete: %+v", report)
+			}
+			if report.ReclaimedItems != 0 || report.SkippedForeign == 0 {
+				t.Fatalf("report = %+v, want ReclaimedItems=0 SkippedForeign>0", report)
+			}
+			if _, err := os.Lstat(stageLock); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("lock file was recreated during acquire: %v", err)
+			}
+			got, err := os.ReadFile(filepath.Join(stageDir, projectName))
+			if err != nil || string(got) != "preserve-me" {
+				t.Fatalf("stage payload = (%q, %v), want preserved", string(got), err)
+			}
+		})
+
+		t.Run("lock_replaced_between_passes", func(t *testing.T) {
+			t.Parallel()
+			gen, _, _ := workerArtifactFixture(t)
+			t.Cleanup(func() { _ = gen.Close() })
+			root := gen.root
+			staleLockBody := []byte("pid=999999\nhostname=test\nstarted_at=2026-01-01T00:00:00Z\n")
+
+			stageGenID, err := newStagingGenerationID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stageDir := filepath.Join(root, stagingInstallNamePrefix(gen.installationID, stageGenID)+"relock")
+			if err := os.MkdirAll(stageDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(stageDir, projectName), []byte("payload-a"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(stageDir, ".detent.update-1"), []byte("payload-b"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			stageLock := stagingLockPath(root, gen.installationID, stageGenID)
+			if err := os.WriteFile(stageLock, staleLockBody, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			gen.stageScanBudget = 2
+			gen.stageReclaimBudget = 4
+			paused := false
+			for range 10 {
+				report, err := gen.ReclaimStaging(t.Context())
+				if err != nil {
+					t.Fatalf("pass 1 ReclaimStaging() error = %v", err)
+				}
+				if gen.stageChildScan != nil {
+					paused = true
+					break
+				}
+				if report.Complete {
 					break
 				}
 			}
-		}
-		if reclaimedItems != 1 || reclaimedBytes != int64(len(reclaimablePayload)) {
-			t.Fatalf("reclaimed = (%d items, %d bytes), want (1, %d)", reclaimedItems, reclaimedBytes, len(reclaimablePayload))
-		}
-		if _, err := os.Stat(reclaimableDir); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("reclaimable stage still exists: %v", err)
-		}
-		if _, err := os.Stat(reclaimableLock); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("reclaimable stale lock still exists after %d full scans: %v", completedScans, err)
-		}
-		for _, lockPath := range preservedLocks {
-			if _, err := os.Stat(lockPath); err != nil {
-				t.Fatalf("lock for preserved remaining stage %s was removed: %v", lockPath, err)
+			if !paused {
+				t.Fatalf("expected scan to pause mid-stage")
 			}
+
+			if err := os.Remove(stageLock); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(stageLock, staleLockBody, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var skippedForeign int
+			for range 20 {
+				report, err := gen.ReclaimStaging(t.Context())
+				if err != nil {
+					t.Fatalf("resumed ReclaimStaging() error = %v", err)
+				}
+				skippedForeign += report.SkippedForeign
+				if report.Complete {
+					break
+				}
+			}
+			if skippedForeign == 0 {
+				t.Fatalf("expected SkippedForeign > 0 when lock identity changed between passes")
+			}
+			if _, err := os.Stat(stageDir); err != nil {
+				t.Fatalf("stage directory was removed despite lock identity change: %v", err)
+			}
+			entries, err := os.ReadDir(stageDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) == 0 {
+				t.Fatalf("remaining stage file was removed despite lock identity change")
+			}
+		})
+	})
+
+	t.Run("stale lock cleanup makes progress despite over 128 remaining generations", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name             string
+			controllerSubdir bool
+		}{
+			{name: "installation_root", controllerSubdir: false},
+			{name: "controller_subdir", controllerSubdir: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				base, _, _ := workerArtifactFixture(t)
+				t.Cleanup(func() { _ = base.Close() })
+				installRoot := base.root
+				gen := base
+				stageRoot := installRoot
+				if tc.controllerSubdir {
+					svc := *base.service
+					var err error
+					gen, err = NewControllerWorkerArtifacts(&svc, installRoot, filepath.Join(installRoot, "controller-2001"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = gen.Close() })
+					stageRoot = filepath.Join(installRoot, "controller-1001")
+					if err := os.MkdirAll(stageRoot, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				staleLockBody := []byte("pid=999999\nhostname=test\nstarted_at=2026-01-01T00:00:00Z\n")
+
+				const remainingWithLock = maxTrackedPassRemainingGens + 12
+				var preservedLocks []string
+				for i := range remainingWithLock {
+					genID := fmt.Sprintf("000000000000%04x", i+1)
+					stageDir := filepath.Join(stageRoot, stagingInstallNamePrefix(gen.installationID, genID)+"keep")
+					if err := os.MkdirAll(stageDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(stageDir, "unexpected.txt"), []byte("keep"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					lockPath := stagingLockPath(stageRoot, gen.installationID, genID)
+					if err := os.WriteFile(lockPath, staleLockBody, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					preservedLocks = append(preservedLocks, lockPath)
+				}
+				for i := range maxTrackedPassRemainingGens + 5 {
+					genID := fmt.Sprintf("100000000000%04x", i+1)
+					stageDir := filepath.Join(stageRoot, stagingInstallNamePrefix(gen.installationID, genID)+"nolock")
+					if err := os.MkdirAll(stageDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(stageDir, projectName), []byte("no-lock"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				reclaimableGenID := "ffffffffffffffff"
+				reclaimableDir := filepath.Join(stageRoot, stagingInstallNamePrefix(gen.installationID, reclaimableGenID)+"abandoned")
+				if err := os.MkdirAll(reclaimableDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				reclaimablePayload := []byte("abandoned-worker-binary-payload")
+				if err := os.WriteFile(filepath.Join(reclaimableDir, projectName), reclaimablePayload, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				reclaimableLock := stagingLockPath(stageRoot, gen.installationID, reclaimableGenID)
+				if err := os.WriteFile(reclaimableLock, staleLockBody, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				gen.stageScanBudget = 64
+				gen.stageReclaimBudget = 16
+				var reclaimedItems int
+				var reclaimedBytes int64
+				var completedScans int
+				for range 200 {
+					report, err := gen.ReclaimStaging(t.Context())
+					if err != nil {
+						t.Fatalf("ReclaimStaging() error = %v", err)
+					}
+					reclaimedItems += report.ReclaimedItems
+					reclaimedBytes += report.ReclaimedBytes
+					if report.Complete {
+						completedScans++
+						if _, err := os.Stat(reclaimableLock); errors.Is(err, os.ErrNotExist) {
+							break
+						}
+					}
+				}
+				if reclaimedItems != 1 || reclaimedBytes != int64(len(reclaimablePayload)) {
+					t.Fatalf("reclaimed = (%d items, %d bytes), want (1, %d)", reclaimedItems, reclaimedBytes, len(reclaimablePayload))
+				}
+				if _, err := os.Stat(reclaimableDir); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("reclaimable stage still exists: %v", err)
+				}
+				if _, err := os.Stat(reclaimableLock); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("reclaimable stale lock still exists after %d full scans: %v", completedScans, err)
+				}
+				for _, lockPath := range preservedLocks {
+					if _, err := os.Stat(lockPath); err != nil {
+						t.Fatalf("lock for preserved remaining stage %s was removed: %v", lockPath, err)
+					}
+				}
+			})
 		}
 	})
 }

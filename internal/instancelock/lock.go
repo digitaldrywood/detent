@@ -15,6 +15,7 @@ import (
 )
 
 var ErrHeld = errors.New("instance lock is held")
+var ErrIdentityChanged = errors.New("instance lock changed identity")
 
 var localLocks = struct {
 	sync.Mutex
@@ -108,6 +109,72 @@ func Acquire(path string) (*Lock, error) {
 		}
 		return nil, fmt.Errorf("acquire instance lock: %w", errors.Join(err, closeErr))
 	}
+	lock, err := finishAcquire(absolutePath, file)
+	if err != nil {
+		return nil, err
+	}
+	releaseClaim = false
+	return lock, nil
+}
+
+func AcquireExisting(path string) (*Lock, error) {
+	absolutePath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve instance lock path: %w", err)
+	}
+	if !claimLocal(absolutePath) {
+		owner, metadataErr := readLockedOwnerPath(absolutePath)
+		return nil, &HeldError{Path: absolutePath, Owner: owner, MetadataError: metadataErr}
+	}
+	releaseClaim := true
+	defer func() {
+		if releaseClaim {
+			releaseLocal(absolutePath)
+		}
+	}()
+
+	lstatInfo, err := os.Lstat(absolutePath)
+	if err != nil {
+		return nil, fmt.Errorf("stat instance lock: %w", err)
+	}
+	if !lstatInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("open instance lock: %w", ErrIdentityChanged)
+	}
+	file, err := os.OpenFile(absolutePath, os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open instance lock: %w", err)
+	}
+	fdInfo, err := file.Stat()
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("stat open instance lock: %w", err), file.Close())
+	}
+	if !fdInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fdInfo) {
+		return nil, errors.Join(ErrIdentityChanged, file.Close())
+	}
+	if err := tryLock(file); err != nil {
+		owner, metadataErr := readLockedOwner(file)
+		closeErr := file.Close()
+		if errors.Is(err, ErrHeld) {
+			return nil, errors.Join(&HeldError{Path: absolutePath, Owner: owner, MetadataError: metadataErr}, closeErr)
+		}
+		return nil, fmt.Errorf("acquire instance lock: %w", errors.Join(err, closeErr))
+	}
+	pathInfo, err := os.Lstat(absolutePath)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("verify instance lock: %w", err), unlock(file), file.Close())
+	}
+	if !pathInfo.Mode().IsRegular() || !os.SameFile(fdInfo, pathInfo) {
+		return nil, errors.Join(ErrIdentityChanged, unlock(file), file.Close())
+	}
+	lock, err := finishAcquire(absolutePath, file)
+	if err != nil {
+		return nil, err
+	}
+	releaseClaim = false
+	return lock, nil
+}
+
+func finishAcquire(absolutePath string, file *os.File) (*Lock, error) {
 	previousOwner, metadataErr := readOwner(file)
 	owner, err := currentOwner()
 	if err != nil {
@@ -116,13 +183,18 @@ func Acquire(path string) (*Lock, error) {
 	if err := writeOwner(file, owner); err != nil {
 		return nil, errors.Join(err, unlock(file), file.Close())
 	}
-
-	releaseClaim = false
 	lock := &Lock{path: absolutePath, file: file}
 	if !errors.Is(metadataErr, errEmptyOwner) {
 		lock.recovered = &Recovery{Owner: previousOwner, MetadataError: metadataErr}
 	}
 	return lock, nil
+}
+
+func (l *Lock) Stat() (os.FileInfo, error) {
+	if l == nil || l.file == nil {
+		return nil, os.ErrClosed
+	}
+	return l.file.Stat()
 }
 
 func (l *Lock) Close() error {
