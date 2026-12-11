@@ -4033,4 +4033,119 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 			t.Fatalf("dirty broken-HEAD registration was lost: %v", statErr)
 		}
 	})
+
+	t.Run("preserves replacement directory installed after landing git removal failure or success", func(t *testing.T) {
+		t.Parallel()
+		backend := retentionBackend(t)
+		attachBareOrigin(t, backend.sourceRoot)
+		head := strings.TrimSpace(runGit(t, backend.sourceRoot, "rev-parse", "HEAD"))
+		expiredAt := now.Add(-2 * time.Hour)
+
+		failLanding := filepath.Join(backend.root, "landing-replace-after-failure")
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", failLanding, head)
+		if err := backend.recordLandingOwnership(t.Context(), failLanding); err != nil {
+			t.Fatalf("recordLandingOwnership(failLanding) error = %v", err)
+		}
+		failAdminDir := strings.TrimSpace(runGit(t, failLanding, "rev-parse", "--absolute-git-dir"))
+		breakWorktreeAdminHead(t, failAdminDir)
+		if err := os.Chtimes(failLanding, expiredAt, expiredAt); err != nil {
+			t.Fatal(err)
+		}
+
+		movedAside := filepath.Join(t.TempDir(), "landing-moved-aside")
+		t.Cleanup(func() {
+			restoreWritableTree(t, failLanding)
+			restoreWritableTree(t, movedAside)
+		})
+
+		const failReplacementContent = "unpublished landing replacement after failure\n"
+		failReplacementFile := filepath.Join(failLanding, "unpublished.txt")
+		failReplacementProtectedDir := filepath.Join(failLanding, "protected")
+		failHookFired := false
+		backend.afterRetentionGitRemoveFailure = func(path string) {
+			if filepath.Clean(path) != filepath.Clean(failLanding) {
+				return
+			}
+			if err := os.Rename(failLanding, movedAside); err != nil {
+				t.Errorf("move landing checkout aside: %v", err)
+				return
+			}
+			if err := os.MkdirAll(failReplacementProtectedDir, 0o700); err != nil {
+				t.Errorf("create landing replacement directory: %v", err)
+				return
+			}
+			if err := os.WriteFile(failReplacementFile, []byte(failReplacementContent), 0o600); err != nil {
+				t.Errorf("write landing replacement file: %v", err)
+				return
+			}
+			if err := os.Chmod(failReplacementProtectedDir, 0o500); err != nil {
+				t.Errorf("chmod landing replacement dir: %v", err)
+				return
+			}
+			failHookFired = true
+		}
+
+		failTotals, failErr := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), RetentionRequest{Now: now})
+		if !failHookFired {
+			t.Fatalf("expected afterRetentionGitRemoveFailure hook to fire for landing checkout")
+		}
+		if !errors.Is(failErr, ErrWorkspacePreserved) {
+			t.Fatalf("expected ErrWorkspacePreserved for post-failure landing replacement, got %v (totals=%+v)", failErr, failTotals)
+		}
+		if failTotals.Landing.Count != 0 {
+			t.Fatalf("expected zero landing removals for post-failure replacement, got %+v", failTotals.Landing)
+		}
+		if got, err := os.ReadFile(failReplacementFile); err != nil || string(got) != failReplacementContent {
+			t.Fatalf("post-failure landing replacement file lost or changed: content=%q err=%v", string(got), err)
+		}
+		if dirInfo, err := os.Stat(failReplacementProtectedDir); err != nil {
+			t.Fatalf("post-failure landing replacement protected dir missing: %v", err)
+		} else if dirInfo.Mode().Perm() != 0o500 {
+			t.Fatalf("post-failure landing replacement protected dir permissions = %o, want 500", dirInfo.Mode().Perm())
+		}
+		if _, statErr := os.Stat(failAdminDir); statErr != nil {
+			t.Fatalf("post-failure landing registration was removed despite replacement: %v", statErr)
+		}
+
+		successLanding := filepath.Join(backend.root, "landing-replace-after-success")
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", successLanding, head)
+		if err := backend.recordLandingOwnership(t.Context(), successLanding); err != nil {
+			t.Fatalf("recordLandingOwnership(successLanding) error = %v", err)
+		}
+		if err := os.Chtimes(successLanding, expiredAt, expiredAt); err != nil {
+			t.Fatal(err)
+		}
+
+		const successReplacementContent = "unpublished landing replacement after success\n"
+		successReplacementFile := filepath.Join(successLanding, "unpublished.txt")
+		successHookFired := false
+		backend.afterRetentionGitRemoveSuccess = func(path string) {
+			if filepath.Clean(path) != filepath.Clean(successLanding) {
+				return
+			}
+			if err := os.MkdirAll(successLanding, 0o700); err != nil {
+				t.Errorf("create post-success landing replacement directory: %v", err)
+				return
+			}
+			if err := os.WriteFile(successReplacementFile, []byte(successReplacementContent), 0o600); err != nil {
+				t.Errorf("write post-success landing replacement file: %v", err)
+				return
+			}
+			successHookFired = true
+		}
+
+		successTotals, successErr := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), RetentionRequest{Now: now.Add(time.Minute)})
+		if !successHookFired {
+			t.Fatalf("expected afterRetentionGitRemoveSuccess hook to fire for landing checkout")
+		}
+		if !errors.Is(successErr, ErrWorkspacePreserved) {
+			t.Fatalf("expected ErrWorkspacePreserved for post-success landing replacement, got %v (totals=%+v)", successErr, successTotals)
+		}
+		if successTotals.Landing.Count != 0 {
+			t.Fatalf("expected zero landing removals for post-success replacement, got %+v", successTotals.Landing)
+		}
+		if got, err := os.ReadFile(successReplacementFile); err != nil || string(got) != successReplacementContent {
+			t.Fatalf("post-success landing replacement file lost or changed: content=%q err=%v", string(got), err)
+		}
+	})
 }

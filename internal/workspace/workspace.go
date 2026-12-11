@@ -312,6 +312,7 @@ type LocalGit struct {
 	onRetentionDirPage             func(string, int)
 	onRetentionGit                 func(...string)
 	afterRetentionGitRemoveFailure func(string)
+	afterRetentionGitRemoveSuccess func(string)
 	ownershipRegistryPager         *retentionDirPager
 	attemptRootPager               *retentionDirPager
 	landingWorktreePager           *retentionDirPager
