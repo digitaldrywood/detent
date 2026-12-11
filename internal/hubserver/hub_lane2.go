@@ -477,6 +477,9 @@ func (s *Service) prepareRunnerDependencies(ctx context.Context, scope hubscope.
 	deps := s.runnerDependencyDeps()
 	if details != nil {
 		deps.Details = func() attachment.DetailStore { return details }
+		deps.PrepareFields = func(ctx context.Context, organization tracker.OrganizationID, plan hubrecords.WorkItemRecordPlan) (hubrecords.WorkItemRecordFields, error) {
+			return s.PrepareWorkItemFieldsWithDetails(ctx, details, organization, plan)
+		}
 	}
 	state, changed, err := deps.PrepareRunnerDependencies(ctx, scope, source, event)
 	if state == nil {

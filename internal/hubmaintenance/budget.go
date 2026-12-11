@@ -180,6 +180,14 @@ func (s *Details) ContentDeleter() attachment.ArchiveContentDeleter {
 	return owner
 }
 
+func (s *Details) SharesRepository(repo any) bool {
+	if s == nil || s.store == nil {
+		return false
+	}
+	owner, ok := s.store.(interface{ SharesRepository(any) bool })
+	return ok && owner.SharesRepository(repo)
+}
+
 type limitedReferencePublisher struct {
 	owner attachment.ArchiveContentReferencePublisher
 }

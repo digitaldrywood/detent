@@ -178,6 +178,11 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 			var hookErr error
 			var winningUsageKey string
 			var onFirstPut func(path string, body []byte) error
+			setOnFirstPut := func(fn func(path string, body []byte) error) {
+				hookMu.Lock()
+				onFirstPut = fn
+				hookMu.Unlock()
+			}
 			transport := runtimeTransport(func(req *http.Request) (*http.Response, error) {
 				var bodyCopy []byte
 				if req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/blobs/sha256/") {
@@ -408,25 +413,25 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 
 			switch tc.name {
 			case "lease release after hydration":
-				onFirstPut = func(string, []byte) error {
+				setOnFirstPut(func(string, []byte) error {
 					return repo.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
 						_, err := w.Release(t.Context(), leasestore.Fence{LeaseID: string(lease.ID), FencingToken: int64(lease.FencingToken)}, "post-prepare release")
 						return err
 					})
-				}
+				})
 			case "authority revoked after hydration":
 				tokenHash := apikey.HashToken(workerToken)
 				var tokenID string
 				if err := tenant.Database.QueryRowContext(t.Context(), `SELECT id FROM api_tokens WHERE organization_id=$1 AND token_hash=$2`, org, tokenHash).Scan(&tokenID); err != nil {
 					t.Fatal(err)
 				}
-				onFirstPut = func(string, []byte) error {
+				setOnFirstPut(func(string, []byte) error {
 					return repo.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
 						return w.RevokeAccessCredential(t.Context(), tokenID, time.Now().UTC())
 					})
-				}
+				})
 			case "stored usage conflict after hydration":
-				onFirstPut = func(_ string, compressed []byte) error {
+				setOnFirstPut(func(_ string, compressed []byte) error {
 					reader, err := gzip.NewReader(bytes.NewReader(compressed))
 					if err != nil {
 						return err
@@ -459,7 +464,7 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 						}})
 						return err
 					})
-				}
+				})
 			case "allowance exhaustion after hydration":
 				generous := billingstore.PlanReference{ID: "hosted-allowance-race", Version: 1}
 				tight := billingstore.PlanReference{ID: "hosted-allowance-race", Version: 2}
@@ -486,7 +491,7 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				onFirstPut = func(string, []byte) error {
+				setOnFirstPut(func(string, []byte) error {
 					return repo.WriteTenant(t.Context(), org, corestore.Serving, func(w tenantstore.Writer) error {
 						assignment, err := w.BillingAssignment(t.Context())
 						if err != nil {
@@ -494,7 +499,7 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 						}
 						return w.SetBillingAssignment(t.Context(), billingstore.Assignment{OrganizationID: org, Base: tight}, assignment.Revision)
 					})
-				}
+				})
 			case "commit failure after hydration", "independent repair commit failure after hydration":
 				for _, stmt := range []string{
 					`CREATE FUNCTION hosted_run_event_commit_failure() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF NEW.organization_id=TG_ARGV[0] THEN RAISE EXCEPTION 'hosted run event commit failure'; END IF; RETURN NEW; END$$`,

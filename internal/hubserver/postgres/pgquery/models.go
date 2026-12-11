@@ -1883,6 +1883,21 @@ type HubServerIdentity struct {
 	CursorKey      []byte
 }
 
+type HubUncertainContentObject struct {
+	OrganizationID    tracker.OrganizationID
+	ObjectKey         string
+	Sha256            string
+	CompressedBytes   int64
+	UncompressedBytes int64
+	Codec             string
+	SchemaVersion     int32
+	Kind              string
+	Retention         string
+	BindingID         string
+	CustomerOwned     bool
+	RecordedAt        time.Time
+}
+
 type Issue struct {
 	OrganizationID         tracker.OrganizationID
 	ID                     int64

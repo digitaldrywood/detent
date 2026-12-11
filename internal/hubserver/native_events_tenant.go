@@ -667,7 +667,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 				}
 			}
 		}
-		ref, err := protector.StoreAttemptDetail(ctx, string(scope.Organization), data)
+		ref, err := protector.StoreAttemptDetail(ctx, string(scope.Organization), fmt.Sprintf("attempt:%s:%d:payload", event.Data.AttemptID, event.Data.Sequence), data)
 		if err != nil {
 			return nil, err
 		}
@@ -711,7 +711,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if err != nil {
 				return nil, err
 			}
-			checkpointRef, err := protector.StoreAttemptDetail(ctx, string(scope.Organization), checkpoint)
+			checkpointRef, err := protector.StoreAttemptDetail(ctx, string(scope.Organization), fmt.Sprintf("attempt:%s:%d:checkpoint", event.Data.AttemptID, event.Data.Sequence), checkpoint)
 			if err != nil {
 				return nil, err
 			}
@@ -728,7 +728,7 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if err != nil {
 				return nil, err
 			}
-			artifactRef, err := protector.StoreAttemptDetail(ctx, string(scope.Organization), artifacts)
+			artifactRef, err := protector.StoreAttemptDetail(ctx, string(scope.Organization), fmt.Sprintf("attempt:%s:%d:artifacts", event.Data.AttemptID, event.Data.Sequence), artifacts)
 			if err != nil {
 				return nil, err
 			}
@@ -1167,6 +1167,9 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if !usage.Allowed {
 				return &hostedplans.LimitError{Resource: "collaboration_bytes", Allowance: limit, Consumption: usage.Used}
 			}
+			if err := protector.FlushStagedDetails(ctx, w, unpublished); err != nil {
+				return err
+			}
 			return protector.ReleaseCommitted(ctx, w)
 		}
 		for _, key := range keys {
@@ -1184,6 +1187,9 @@ func (s *Service) appendNativeRunEventTenant(ctx context.Context, scope hubscope
 			if !usage.Allowed {
 				return &hostedplans.LimitError{Resource: "collaboration_bytes", Allowance: limit, Consumption: usage.Used}
 			}
+		}
+		if err := protector.FlushStagedDetails(ctx, w, unpublished); err != nil {
+			return err
 		}
 		return protector.ReleaseCommitted(ctx, w)
 	})
@@ -1401,6 +1407,21 @@ func (s *Service) reconcileNativeRunEventReplay(ctx context.Context, scope hubsc
 			}
 		}
 		if ref == (attachment.ArchiveReference{}) {
+			prepared, _, prepErr := attachment.PrepareArchive(string(scope.Organization), 1, bytes.NewReader(raw))
+			if prepErr == nil {
+				if scoped, scopeErr := attachment.ScopedArchiveReference(string(scope.Organization), prepared, fmt.Sprintf("attempt:%s:%d:payload", run.AttemptID, run.Sequence)); scopeErr == nil {
+					if published, readErr := store.ReadDetail(ctx, string(scope.Organization), scoped); readErr == nil && bytes.Equal(published, raw) {
+						ref = scoped
+					}
+				}
+				if ref == (attachment.ArchiveReference{}) {
+					if published, readErr := store.ReadDetail(ctx, string(scope.Organization), prepared); readErr == nil && bytes.Equal(published, raw) {
+						ref = prepared
+					}
+				}
+			}
+		}
+		if ref == (attachment.ArchiveReference{}) {
 			ref, err = store.Restore(ctx, string(scope.Organization), raw)
 			if err != nil {
 				return err
@@ -1595,22 +1616,74 @@ func (f *runEventContentFlight) endDelete(org tracker.OrganizationID, key string
 	}
 }
 
+func (f *runEventContentFlight) recordUncertain(org tracker.OrganizationID, ref attachment.ArchiveReference) {
+	if f == nil || ref.Key == "" {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.uncertain == nil {
+		f.uncertain = make(map[tracker.OrganizationID]map[string]attachment.ArchiveReference)
+	}
+	if f.uncertain[org] == nil {
+		f.uncertain[org] = make(map[string]attachment.ArchiveReference)
+	}
+	f.uncertain[org][ref.Key] = ref
+}
+
 func (f *runEventContentFlight) claimUncertain(org tracker.OrganizationID, limit int) []attachment.ArchiveReference {
+	claimed, _ := f.claimUncertainBounded(org, limit)
+	return claimed
+}
+
+func (f *runEventContentFlight) claimUncertainBounded(org tracker.OrganizationID, limit int) ([]attachment.ArchiveReference, int) {
 	if f == nil || limit <= 0 {
-		return nil
+		return nil, 0
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	orgMap := f.uncertain[org]
 	if len(orgMap) == 0 {
-		return nil
+		return nil, 0
 	}
 	if f.entries == nil {
 		f.entries = make(map[runEventContentFlightKey]*runEventContentFlightEntry)
 	}
 	claimed := make([]attachment.ArchiveReference, 0, min(len(orgMap), limit))
+	inspected := 0
 	for key, ref := range orgMap {
+		if inspected >= limit {
+			break
+		}
+		inspected++
 		k := runEventContentFlightKey{org: org, key: key}
+		if entry := f.entries[k]; entry != nil && (entry.active > 0 || entry.deleting) {
+			continue
+		}
+		f.entries[k] = &runEventContentFlightEntry{deleting: true, done: make(chan struct{})}
+		claimed = append(claimed, ref)
+		if len(claimed) >= limit {
+			break
+		}
+	}
+	return claimed, inspected
+}
+
+func (f *runEventContentFlight) claimDurable(org tracker.OrganizationID, refs []attachment.ArchiveReference, limit int) []attachment.ArchiveReference {
+	if f == nil || limit <= 0 || len(refs) == 0 {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.entries == nil {
+		f.entries = make(map[runEventContentFlightKey]*runEventContentFlightEntry)
+	}
+	claimed := make([]attachment.ArchiveReference, 0, min(len(refs), limit))
+	for _, ref := range refs {
+		if ref.Key == "" {
+			continue
+		}
+		k := runEventContentFlightKey{org: org, key: ref.Key}
 		if entry := f.entries[k]; entry != nil && (entry.active > 0 || entry.deleting) {
 			continue
 		}
@@ -1623,22 +1696,51 @@ func (f *runEventContentFlight) claimUncertain(org tracker.OrganizationID, limit
 	return claimed
 }
 
+type stagedRunDetailObject struct {
+	ref        attachment.ArchiveReference
+	compressed []byte
+}
+
+type detailObjectBatchWriter interface {
+	PutDetailObjects(ctx context.Context, refs []attachment.ArchiveReference, compressed [][]byte, now time.Time) error
+}
+
+type uncertainContentReader interface {
+	ListUncertainContentObjects(ctx context.Context, limit int) ([]attachment.ArchiveReference, error)
+}
+
+type uncertainContentWriter interface {
+	RecordUncertainContentObjects(ctx context.Context, refs []attachment.ArchiveReference, now time.Time) error
+	DeleteUncertainContentObjects(ctx context.Context, keys []string) error
+}
+
 type runEventArchiveProtector struct {
 	attachment.DetailStore
-	publisher attachment.ArchiveContentReferencePublisher
-	deleter   attachment.ArchiveContentDeleter
-	inFlight  *runEventContentFlight
-	repo      tenantstore.Repository
-	org       tracker.OrganizationID
-	now       func() time.Time
-	logger    *slog.Logger
-	stageID   string
-	checked   map[string]struct{}
-	held      map[string]struct{}
-	staged    []artifactstore.ArchiveOwner
-	uploaded  []attachment.ArchiveReference
-	active    bool
-	committed bool
+	publisher     attachment.ArchiveContentReferencePublisher
+	deleter       attachment.ArchiveContentDeleter
+	inFlight      *runEventContentFlight
+	repo          tenantstore.Repository
+	org           tracker.OrganizationID
+	now           func() time.Time
+	logger        *slog.Logger
+	stageID       string
+	checked       map[string]struct{}
+	held          map[string]struct{}
+	ambiguous     map[string]struct{}
+	stagedDetails map[string]stagedRunDetailObject
+	staged        []artifactstore.ArchiveOwner
+	uploaded      []attachment.ArchiveReference
+	stageLocal    bool
+	active        bool
+	committed     bool
+}
+
+func resolveDetailSharesRepository(store attachment.DetailStore, repo tenantstore.Repository) bool {
+	if store == nil || repo == nil {
+		return false
+	}
+	owner, ok := store.(interface{ SharesRepository(any) bool })
+	return ok && owner.SharesRepository(repo)
 }
 
 func resolveDetailReferencePublisher(store attachment.DetailStore) attachment.ArchiveContentReferencePublisher {
@@ -1671,17 +1773,21 @@ func newRunEventArchiveProtector(base attachment.DetailStore, raw attachment.Det
 	}
 	publisher := resolveDetailReferencePublisher(raw)
 	deleter := resolveDetailContentDeleter(raw)
+	stageLocal := resolveDetailSharesRepository(raw, repo)
 	return &runEventArchiveProtector{
-		DetailStore: base,
-		publisher:   publisher,
-		deleter:     deleter,
-		repo:        repo,
-		org:         org,
-		now:         now,
-		logger:      logger,
-		checked:     map[string]struct{}{},
-		held:        map[string]struct{}{},
-		active:      true,
+		DetailStore:   base,
+		publisher:     publisher,
+		deleter:       deleter,
+		repo:          repo,
+		org:           org,
+		now:           now,
+		logger:        logger,
+		checked:       map[string]struct{}{},
+		held:          map[string]struct{}{},
+		ambiguous:     map[string]struct{}{},
+		stagedDetails: map[string]stagedRunDetailObject{},
+		stageLocal:    stageLocal,
+		active:        true,
 	}
 }
 
@@ -1690,10 +1796,17 @@ type runEventArchivePublisher struct {
 }
 
 func (p runEventArchivePublisher) PublishContentReference(ctx context.Context, organization string, ref attachment.ArchiveReference, content []byte) error {
+	if p.protector.stageLocal {
+		return p.protector.stageDetail(organization, ref, content)
+	}
 	if err := p.protector.trackUpload(ctx, ref); err != nil {
 		return err
 	}
-	return p.protector.publisher.PublishContentReference(ctx, organization, ref, content)
+	err := p.protector.publisher.PublishContentReference(ctx, organization, ref, content)
+	if err != nil {
+		p.protector.markAmbiguous(ref.Key)
+	}
+	return err
 }
 
 func (p *runEventArchiveProtector) ReferencePublisher() attachment.ArchiveContentReferencePublisher {
@@ -1705,6 +1818,72 @@ func (p *runEventArchiveProtector) ReferencePublisher() attachment.ArchiveConten
 
 func (p *runEventArchiveProtector) ContentDeleter() attachment.ArchiveContentDeleter {
 	return p.deleter
+}
+
+func (p *runEventArchiveProtector) markAmbiguous(key string) {
+	if key == "" {
+		return
+	}
+	if p.ambiguous == nil {
+		p.ambiguous = map[string]struct{}{}
+	}
+	p.ambiguous[key] = struct{}{}
+}
+
+func (p *runEventArchiveProtector) stageDetail(organization string, ref attachment.ArchiveReference, data []byte) error {
+	if ref.Validate(organization) != nil {
+		return attachment.ErrInvalid
+	}
+	prepared, compressed, err := attachment.PrepareArchive(organization, ref.SchemaVersion, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	if prepared.SHA256 != ref.SHA256 || prepared.CompressedSize != ref.CompressedSize || prepared.UncompressedSize != ref.UncompressedSize || prepared.Codec != ref.Codec || prepared.Kind != ref.Kind || prepared.Retention != ref.Retention {
+		return attachment.ErrInvalid
+	}
+	if prev, exists := p.stagedDetails[ref.Key]; exists {
+		if prev.ref.SHA256 != ref.SHA256 || !bytes.Equal(prev.compressed, compressed) {
+			return artifact.ErrIntegrity
+		}
+		return nil
+	}
+	p.stagedDetails[ref.Key] = stagedRunDetailObject{ref: ref, compressed: compressed}
+	return nil
+}
+
+func (p *runEventArchiveProtector) ReadDetail(ctx context.Context, organization string, ref attachment.ArchiveReference) ([]byte, error) {
+	if p.stageLocal {
+		if staged, ok := p.stagedDetails[ref.Key]; ok {
+			if ref.Validate(organization) != nil {
+				return nil, attachment.ErrInvalid
+			}
+			return attachment.DecodeArchive(organization, ref, staged.compressed)
+		}
+	}
+	return p.DetailStore.ReadDetail(ctx, organization, ref)
+}
+
+func (p *runEventArchiveProtector) FlushStagedDetails(ctx context.Context, w tenantstore.Writer, unpublished map[string]struct{}) error {
+	if len(p.stagedDetails) == 0 {
+		return nil
+	}
+	writer, ok := w.(detailObjectBatchWriter)
+	if !ok {
+		return hubapi.NativeRunEventStorageUnavailable()
+	}
+	refs := make([]attachment.ArchiveReference, 0, len(p.stagedDetails))
+	blobs := make([][]byte, 0, len(p.stagedDetails))
+	for key, item := range p.stagedDetails {
+		if _, skip := unpublished[key]; skip {
+			continue
+		}
+		refs = append(refs, item.ref)
+		blobs = append(blobs, item.compressed)
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	return writer.PutDetailObjects(ctx, refs, blobs, p.now().UTC())
 }
 
 func (p *runEventArchiveProtector) trackUpload(ctx context.Context, ref attachment.ArchiveReference) error {
@@ -1721,14 +1900,21 @@ func (p *runEventArchiveProtector) trackUpload(ctx context.Context, ref attachme
 	return nil
 }
 
-func (p *runEventArchiveProtector) publishScoped(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
-	expected, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(data))
+func (p *runEventArchiveProtector) publishScoped(ctx context.Context, organization, nonce string, data []byte) (attachment.ArchiveReference, error) {
+	expected, compressed, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(data))
 	if err != nil {
 		return attachment.ArchiveReference{}, err
 	}
-	scoped, err := attachment.ScopedArchiveReference(organization, expected, hubapi.NewID("blob"))
+	if nonce == "" {
+		nonce = hubapi.NewID("blob")
+	}
+	scoped, err := attachment.ScopedArchiveReference(organization, expected, nonce)
 	if err != nil {
 		return attachment.ArchiveReference{}, err
+	}
+	if p.stageLocal {
+		p.stagedDetails[scoped.Key] = stagedRunDetailObject{ref: scoped, compressed: compressed}
+		return scoped, nil
 	}
 	if err := p.trackUpload(ctx, scoped); err != nil {
 		return attachment.ArchiveReference{}, err
@@ -1739,17 +1925,19 @@ func (p *runEventArchiveProtector) publishScoped(ctx context.Context, organizati
 	}
 	published, readErr := p.ReadDetail(ctx, organization, scoped)
 	if readErr != nil {
+		p.markAmbiguous(scoped.Key)
 		return attachment.ArchiveReference{}, hubcontent.ImmutableContentStorageError(fmt.Errorf("reconcile run content upload: %w", errors.Join(writeErr, readErr)))
 	}
 	if !bytes.Equal(published, data) {
+		p.markAmbiguous(scoped.Key)
 		return attachment.ArchiveReference{}, artifact.ErrIntegrity
 	}
 	return scoped, nil
 }
 
-func (p *runEventArchiveProtector) StoreAttemptDetail(ctx context.Context, organization string, data []byte) (attachment.ArchiveReference, error) {
+func (p *runEventArchiveProtector) StoreAttemptDetail(ctx context.Context, organization, nonce string, data []byte) (attachment.ArchiveReference, error) {
 	if p.publisher != nil {
-		return p.publishScoped(ctx, organization, data)
+		return p.publishScoped(ctx, organization, nonce, data)
 	}
 	return p.StoreDetail(ctx, organization, data)
 }
@@ -1760,13 +1948,30 @@ func (p *runEventArchiveProtector) StoreDetail(ctx context.Context, organization
 			return attachment.ArchiveReference{}, err
 		}
 	}
-	expected, _, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(data))
+	expected, compressed, err := attachment.PrepareArchive(organization, 1, bytes.NewReader(data))
+	if p.stageLocal {
+		if err != nil {
+			return attachment.ArchiveReference{}, err
+		}
+		if prev, exists := p.stagedDetails[expected.Key]; exists {
+			if prev.ref.SHA256 != expected.SHA256 || !bytes.Equal(prev.compressed, compressed) {
+				return attachment.ArchiveReference{}, artifact.ErrIntegrity
+			}
+			return expected, nil
+		}
+		p.stagedDetails[expected.Key] = stagedRunDetailObject{ref: expected, compressed: compressed}
+		return expected, nil
+	}
 	if err == nil {
 		if trackErr := p.trackUpload(ctx, expected); trackErr != nil {
 			return attachment.ArchiveReference{}, trackErr
 		}
 	}
-	return p.DetailStore.StoreDetail(ctx, organization, data)
+	ref, storeErr := p.DetailStore.StoreDetail(ctx, organization, data)
+	if storeErr != nil && expected.Key != "" {
+		p.markAmbiguous(expected.Key)
+	}
+	return ref, storeErr
 }
 
 func (p *runEventArchiveProtector) protect(ctx context.Context, organization string, data []byte) error {
@@ -1877,6 +2082,7 @@ func (p *runEventArchiveProtector) ReleaseCommitted(ctx context.Context, w tenan
 func (p *runEventArchiveProtector) MarkCommitted(unpublished ...map[string]struct{}) {
 	p.committed = true
 	p.staged = nil
+	p.stagedDetails = nil
 	var skipped map[string]struct{}
 	if len(unpublished) > 0 {
 		skipped = unpublished[0]
@@ -1884,6 +2090,7 @@ func (p *runEventArchiveProtector) MarkCommitted(unpublished ...map[string]struc
 	if len(skipped) == 0 {
 		for _, ref := range p.uploaded {
 			delete(p.held, ref.Key)
+			delete(p.ambiguous, ref.Key)
 			p.inFlight.releaseCommitted(p.org, ref.Key)
 		}
 		p.uploaded = nil
@@ -1896,6 +2103,7 @@ func (p *runEventArchiveProtector) MarkCommitted(unpublished ...map[string]struc
 			continue
 		}
 		delete(p.held, ref.Key)
+		delete(p.ambiguous, ref.Key)
 		p.inFlight.releaseCommitted(p.org, ref.Key)
 	}
 	p.uploaded = remaining
@@ -1914,6 +2122,7 @@ func (p *runEventArchiveProtector) Release(ctx context.Context) {
 	if p == nil {
 		return
 	}
+	p.stagedDetails = nil
 	var stages []artifactstore.ArchiveOwner
 	if !p.committed {
 		stages = p.staged
@@ -1954,18 +2163,70 @@ func (p *runEventArchiveProtector) releaseUnreferenced(ctx context.Context, cand
 		return
 	}
 	owned := make([]attachment.ArchiveReference, 0, len(candidates))
+	var ambiguousOwned []attachment.ArchiveReference
+	var ambiguousShared []attachment.ArchiveReference
 	for _, ref := range candidates {
 		delete(p.held, ref.Key)
+		if _, isAmbiguous := p.ambiguous[ref.Key]; isAmbiguous {
+			delete(p.ambiguous, ref.Key)
+			if p.inFlight.beginDelete(p.org, ref.Key) {
+				ambiguousOwned = append(ambiguousOwned, ref)
+			} else {
+				ambiguousShared = append(ambiguousShared, ref)
+			}
+			continue
+		}
 		if p.inFlight.beginDelete(p.org, ref.Key) {
 			owned = append(owned, ref)
+		}
+	}
+	if len(ambiguousOwned) > 0 || len(ambiguousShared) > 0 {
+		allAmbiguous := make([]attachment.ArchiveReference, 0, len(ambiguousOwned)+len(ambiguousShared))
+		allAmbiguous = append(allAmbiguous, ambiguousOwned...)
+		allAmbiguous = append(allAmbiguous, ambiguousShared...)
+		if err := recordUncertainRunEventContent(ctx, p.repo, corestore.Serving, p.org, allAmbiguous, p.now().UTC()); err != nil && p.logger != nil {
+			p.logger.WarnContext(ctx, "record ambiguous run event content", "organization_id", p.org, "count", len(allAmbiguous), "error", err)
+		}
+		for _, ref := range ambiguousOwned {
+			refCopy := ref
+			p.inFlight.endDelete(p.org, ref.Key, &refCopy)
+		}
+		for _, ref := range ambiguousShared {
+			p.inFlight.recordUncertain(p.org, ref)
 		}
 	}
 	if len(owned) == 0 {
 		return
 	}
-	if err := reconcileOwnedRunEventContent(ctx, p.repo, corestore.Serving, p.deleter, p.inFlight, p.org, owned); err != nil && p.logger != nil {
+	if err := reconcileOwnedRunEventContent(ctx, p.repo, corestore.Serving, p.deleter, p.inFlight, p.org, owned, p.now().UTC(), false); err != nil && p.logger != nil {
 		p.logger.WarnContext(ctx, "reconcile rejected run event content", "organization_id", p.org, "count", len(owned), "error", err)
 	}
+}
+
+func recordUncertainRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, org tracker.OrganizationID, refs []attachment.ArchiveReference, now time.Time) error {
+	if repo == nil || len(refs) == 0 {
+		return nil
+	}
+	return repo.WriteTenant(ctx, org, workload, func(w tenantstore.Writer) error {
+		writer, ok := w.(uncertainContentWriter)
+		if !ok {
+			return nil
+		}
+		return writer.RecordUncertainContentObjects(ctx, refs, now)
+	})
+}
+
+func deleteUncertainRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, org tracker.OrganizationID, keys []string) error {
+	if repo == nil || len(keys) == 0 {
+		return nil
+	}
+	return repo.WriteTenant(ctx, org, workload, func(w tenantstore.Writer) error {
+		writer, ok := w.(uncertainContentWriter)
+		if !ok {
+			return nil
+		}
+		return writer.DeleteUncertainContentObjects(ctx, keys)
+	})
 }
 
 func (s *Service) reconcileUncertainRunEventContent(ctx context.Context, org tracker.OrganizationID) error {
@@ -1977,17 +2238,40 @@ func (s *Service) reconcileUncertainRunEventContent(ctx context.Context, org tra
 		return nil
 	}
 	claimed := s.runEventInFlight.claimUncertain(org, attachment.ReferenceBatchSize)
+	if remaining := attachment.ReferenceBatchSize - len(claimed); remaining > 0 {
+		var durable []attachment.ArchiveReference
+		if err := s.config.TenantRepository.ReadTenant(ctx, org, corestore.Background, func(r tenantstore.Reader) error {
+			reader, ok := r.(uncertainContentReader)
+			if !ok {
+				return nil
+			}
+			var err error
+			durable, err = reader.ListUncertainContentObjects(ctx, attachment.ReferenceBatchSize)
+			return err
+		}); err != nil {
+			if len(claimed) == 0 {
+				return fmt.Errorf("list uncertain run event content: %w", err)
+			}
+			reconcileErr := reconcileOwnedRunEventContent(ctx, s.config.TenantRepository, corestore.Background, deleter, &s.runEventInFlight, org, claimed, s.config.Clock().UTC(), true)
+			return errors.Join(fmt.Errorf("list uncertain run event content: %w", err), reconcileErr)
+		}
+		if len(durable) > 0 {
+			claimed = append(claimed, s.runEventInFlight.claimDurable(org, durable, remaining)...)
+		}
+	}
 	if len(claimed) == 0 {
 		return nil
 	}
-	return reconcileOwnedRunEventContent(ctx, s.config.TenantRepository, corestore.Background, deleter, &s.runEventInFlight, org, claimed)
+	return reconcileOwnedRunEventContent(ctx, s.config.TenantRepository, corestore.Background, deleter, &s.runEventInFlight, org, claimed, s.config.Clock().UTC(), true)
 }
 
-func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, deleter attachment.ArchiveContentDeleter, flight *runEventContentFlight, org tracker.OrganizationID, owned []attachment.ArchiveReference) error {
+func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, deleter attachment.ArchiveContentDeleter, flight *runEventContentFlight, org tracker.OrganizationID, owned []attachment.ArchiveReference, now time.Time, clearDurable bool) error {
 	if len(owned) == 0 {
 		return nil
 	}
 	var reconcileErr error
+	var failedRefs []attachment.ArchiveReference
+	var resolvedKeys []string
 	for start := 0; start < len(owned); start += attachment.ReferenceBatchSize {
 		batch := owned[start:min(start+attachment.ReferenceBatchSize, len(owned))]
 		keys := make([]string, len(batch))
@@ -2000,33 +2284,64 @@ func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Reposit
 			referenced, err = r.ReferencedAttachmentObjects(ctx, keys)
 			return err
 		}); err != nil {
+			failedRefs = append(failedRefs, owned[start:]...)
+			if recordErr := recordUncertainRunEventContent(ctx, repo, workload, org, failedRefs, now); recordErr != nil {
+				reconcileErr = errors.Join(reconcileErr, fmt.Errorf("record uncertain run event content: %w", recordErr))
+			}
 			for _, ref := range owned[start:] {
 				refCopy := ref
 				flight.endDelete(org, ref.Key, &refCopy)
+			}
+			if clearDurable && len(resolvedKeys) > 0 {
+				if delErr := deleteUncertainRunEventContent(ctx, repo, workload, org, resolvedKeys); delErr != nil {
+					reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete reconciled uncertain run event content: %w", delErr))
+				}
 			}
 			return errors.Join(reconcileErr, fmt.Errorf("lookup run event content references: %w", err))
 		}
 		if len(referenced) != len(batch) {
 			err := errors.New("incomplete archive reference lookup")
+			failedRefs = append(failedRefs, owned[start:]...)
+			if recordErr := recordUncertainRunEventContent(ctx, repo, workload, org, failedRefs, now); recordErr != nil {
+				reconcileErr = errors.Join(reconcileErr, fmt.Errorf("record uncertain run event content: %w", recordErr))
+			}
 			for _, ref := range owned[start:] {
 				refCopy := ref
 				flight.endDelete(org, ref.Key, &refCopy)
+			}
+			if clearDurable && len(resolvedKeys) > 0 {
+				if delErr := deleteUncertainRunEventContent(ctx, repo, workload, org, resolvedKeys); delErr != nil {
+					reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete reconciled uncertain run event content: %w", delErr))
+				}
 			}
 			return errors.Join(reconcileErr, err)
 		}
 		for i, ref := range batch {
 			if referenced[i] {
+				resolvedKeys = append(resolvedKeys, ref.Key)
 				flight.endDelete(org, ref.Key, nil)
 				continue
 			}
 			err := deleter.DeleteContent(ctx, string(org), ref)
 			if err != nil {
 				refCopy := ref
+				failedRefs = append(failedRefs, refCopy)
 				flight.endDelete(org, ref.Key, &refCopy)
 				reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete unreferenced run event content %s: %w", ref.Key, err))
 				continue
 			}
+			resolvedKeys = append(resolvedKeys, ref.Key)
 			flight.endDelete(org, ref.Key, nil)
+		}
+	}
+	if len(failedRefs) > 0 {
+		if recordErr := recordUncertainRunEventContent(ctx, repo, workload, org, failedRefs, now); recordErr != nil {
+			reconcileErr = errors.Join(reconcileErr, fmt.Errorf("record uncertain run event content: %w", recordErr))
+		}
+	}
+	if clearDurable && len(resolvedKeys) > 0 {
+		if delErr := deleteUncertainRunEventContent(ctx, repo, workload, org, resolvedKeys); delErr != nil {
+			reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete reconciled uncertain run event content: %w", delErr))
 		}
 	}
 	return reconcileErr

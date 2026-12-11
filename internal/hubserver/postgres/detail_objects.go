@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,6 +31,145 @@ type DetailStore struct {
 
 func (r *Repository) DetailStore(now func() time.Time) *DetailStore {
 	return &DetailStore{repository: r, now: now}
+}
+
+func (d *DetailStore) SharesRepository(repo any) bool {
+	return d != nil && repo != nil && any(d.repository) == repo
+}
+
+func (s *session) PutDetailObjects(ctx context.Context, refs []attachment.ArchiveReference, compressed [][]byte, now time.Time) error {
+	if len(refs) != len(compressed) {
+		return attachment.ErrInvalid
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	type staged struct {
+		ref  attachment.ArchiveReference
+		data []byte
+	}
+	unique := make(map[string]staged, len(refs))
+	for i, ref := range refs {
+		if ref.Validate(string(s.organization)) != nil || int64(len(compressed[i])) != ref.CompressedSize {
+			return attachment.ErrInvalid
+		}
+		if prev, exists := unique[ref.Key]; exists {
+			if prev.ref.SHA256 != ref.SHA256 || !bytes.Equal(prev.data, compressed[i]) {
+				return artifact.ErrIntegrity
+			}
+			continue
+		}
+		unique[ref.Key] = staged{ref: ref, data: compressed[i]}
+	}
+	items := make([]staged, 0, len(unique))
+	for _, item := range unique {
+		items = append(items, item)
+	}
+	slices.SortFunc(items, func(a, b staged) int { return strings.Compare(a.ref.Key, b.ref.Key) })
+	keys := make([]string, len(items))
+	shas := make([]string, len(items))
+	compSizes := make([]int64, len(items))
+	rawSizes := make([]int64, len(items))
+	blobs := make([][]byte, len(items))
+	for i, item := range items {
+		keys[i] = item.ref.Key
+		shas[i] = item.ref.SHA256
+		compSizes[i] = item.ref.CompressedSize
+		rawSizes[i] = item.ref.UncompressedSize
+		blobs[i] = item.data
+	}
+	tag, err := s.db.Exec(ctx, `INSERT INTO hub_detail_objects AS stored(organization_id,object_key,sha256,compressed_bytes,content_bytes,content,created_at)
+SELECT $1,u.object_key,u.sha256,u.compressed_bytes,u.content_bytes,u.content,$7
+FROM unnest($2::text[],$3::text[],$4::bigint[],$5::bigint[],$6::bytea[]) AS u(object_key,sha256,compressed_bytes,content_bytes,content)
+ON CONFLICT(organization_id,object_key) DO UPDATE SET created_at=GREATEST(stored.created_at,excluded.created_at)
+WHERE stored.sha256=excluded.sha256 AND stored.content=excluded.content`, s.organization, keys, shas, compSizes, rawSizes, blobs, now.UTC())
+	if err != nil {
+		return mapError(ctx, err)
+	}
+	if tag.RowsAffected() != int64(len(items)) {
+		return artifact.ErrIntegrity
+	}
+	return nil
+}
+
+func (s *session) RecordUncertainContentObjects(ctx context.Context, refs []attachment.ArchiveReference, now time.Time) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	unique := make(map[string]attachment.ArchiveReference, len(refs))
+	for _, ref := range refs {
+		if ref.Validate(string(s.organization)) != nil {
+			return attachment.ErrInvalid
+		}
+		unique[ref.Key] = ref
+	}
+	items := make([]attachment.ArchiveReference, 0, len(unique))
+	for _, ref := range unique {
+		items = append(items, ref)
+	}
+	slices.SortFunc(items, func(a, b attachment.ArchiveReference) int { return strings.Compare(a.Key, b.Key) })
+	keys := make([]string, len(items))
+	shas := make([]string, len(items))
+	compSizes := make([]int64, len(items))
+	rawSizes := make([]int64, len(items))
+	codecs := make([]string, len(items))
+	versions := make([]int32, len(items))
+	kinds := make([]string, len(items))
+	retentions := make([]string, len(items))
+	bindings := make([]string, len(items))
+	customerOwned := make([]bool, len(items))
+	for i, ref := range items {
+		keys[i] = ref.Key
+		shas[i] = ref.SHA256
+		compSizes[i] = ref.CompressedSize
+		rawSizes[i] = ref.UncompressedSize
+		codecs[i] = ref.Codec
+		versions[i] = int32(ref.SchemaVersion)
+		kinds[i] = ref.Kind
+		retentions[i] = ref.Retention
+		bindings[i] = ref.BindingID
+		customerOwned[i] = ref.CustomerOwned
+	}
+	_, err := s.db.Exec(ctx, `INSERT INTO hub_uncertain_content_objects(organization_id,object_key,sha256,compressed_bytes,uncompressed_bytes,codec,schema_version,kind,retention,binding_id,customer_owned,recorded_at)
+SELECT $1,u.object_key,u.sha256,u.compressed_bytes,u.uncompressed_bytes,u.codec,u.schema_version,u.kind,u.retention,u.binding_id,u.customer_owned,$12
+FROM unnest($2::text[],$3::text[],$4::bigint[],$5::bigint[],$6::text[],$7::integer[],$8::text[],$9::text[],$10::text[],$11::boolean[]) AS u(object_key,sha256,compressed_bytes,uncompressed_bytes,codec,schema_version,kind,retention,binding_id,customer_owned)
+ON CONFLICT(organization_id,object_key) DO NOTHING`, s.organization, keys, shas, compSizes, rawSizes, codecs, versions, kinds, retentions, bindings, customerOwned, now.UTC())
+	return mapError(ctx, err)
+}
+
+func (s *session) ListUncertainContentObjects(ctx context.Context, limit int) ([]attachment.ArchiveReference, error) {
+	if limit <= 0 || limit > attachment.ReferenceBatchSize {
+		return nil, attachment.ErrInvalid
+	}
+	rows, err := s.db.Query(ctx, `SELECT object_key,sha256,compressed_bytes,uncompressed_bytes,codec,schema_version,kind,retention,binding_id,customer_owned
+FROM hub_uncertain_content_objects WHERE organization_id=$1 ORDER BY object_key LIMIT $2`, s.organization, limit)
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	defer rows.Close()
+	refs := make([]attachment.ArchiveReference, 0, limit)
+	for rows.Next() {
+		var ref attachment.ArchiveReference
+		if err := rows.Scan(&ref.Key, &ref.SHA256, &ref.CompressedSize, &ref.UncompressedSize, &ref.Codec, &ref.SchemaVersion, &ref.Kind, &ref.Retention, &ref.BindingID, &ref.CustomerOwned); err != nil {
+			return nil, mapError(ctx, err)
+		}
+		if ref.Validate(string(s.organization)) != nil {
+			return nil, artifact.ErrIntegrity
+		}
+		refs = append(refs, ref)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, mapError(ctx, err)
+	}
+	return refs, nil
+}
+
+func (s *session) DeleteUncertainContentObjects(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	_, err := s.db.Exec(ctx, `DELETE FROM hub_uncertain_content_objects WHERE organization_id=$1 AND object_key = ANY($2::text[])`, s.organization, keys)
+	return mapError(ctx, err)
 }
 
 func (s *session) putDetailObject(ctx context.Context, ref attachment.ArchiveReference, compressed []byte, now time.Time) error {
