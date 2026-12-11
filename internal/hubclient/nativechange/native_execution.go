@@ -115,6 +115,7 @@ type nativeExecution struct {
 	sourceRequired        bool
 	recoveredSource       *tracker.NativeChangeReference
 	pendingVersionPublish *checkpoint.PendingVersionPublish
+	publicationGeneration int64
 	mergeResolution       bool
 	releaseDelivery       *tracker.ReleaseDeliveryStatus
 	deadlineSnapshot      atomic.Pointer[finalizationDeadlineSnapshot]

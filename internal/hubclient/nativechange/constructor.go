@@ -40,7 +40,7 @@ func NewRecoveredExecution(host executioncontract.ExecutionHost, ctx context.Con
 	s := authority(host)
 	claim := nativeClaim{source: view.Source, lease: view.Lease, recovery: view.Recovery, deadline: view.Deadline}
 	execution := &nativeExecution{
-		publication: state.Publication, pendingVersionPublish: state.PendingVersionPublish, observations: state.Observations,
+		publication: state.Publication, pendingVersionPublish: state.PendingVersionPublish, publicationGeneration: state.PublicationGeneration, observations: state.Observations,
 		scheduler: s, claim: claim, data: state.Data, pending: state.Pending, rejected: state.Rejected,
 		lastDiff: state.RestoredDiff(view.Lease), storedSeq: state.StoredSeq, pendingCheckpointDiff: state.PendingCheckpointDiff,
 		deferredCheckpoint: state.DeferredCheckpoint,

@@ -31,7 +31,7 @@ func (e *nativeExecution) completionSnapshot() checkpoint.State {
 	}
 	return nativeCompletionState{
 		Settled:     e.settled,
-		Publication: e.publication, PendingVersionPublish: pendingVersion, Observations: e.observations,
+		Publication: e.publication, PendingVersionPublish: pendingVersion, PublicationGeneration: e.publicationGeneration, Observations: e.observations,
 		Lease: e.claim.lease, Data: e.data, Pending: e.pending, Rejected: e.rejected,
 		Diff: e.lastDiff, StoredSeq: e.storedSeq, PendingCheckpointDiff: e.pendingCheckpointDiff,
 		DiffCommitBound:    e.lastDiff != nil && e.lastDiff.CommitBound,

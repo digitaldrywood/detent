@@ -24,6 +24,7 @@ type State struct {
 	Observations             []tracker.NativeRunEvent       `json:"observations,omitempty"`
 	Publication              *tracker.NativePRPublication   `json:"publication,omitempty"`
 	PendingVersionPublish    *PendingVersionPublish         `json:"pending_version_publish,omitempty"`
+	PublicationGeneration    int64                          `json:"publication_generation,omitempty"`
 	Lease                    tracker.NativeLease            `json:"lease"`
 	Data                     tracker.NativeRunData          `json:"data"`
 	Rejected                 *tracker.NativeRunEvent        `json:"rejected,omitempty"`

@@ -2,7 +2,6 @@ package nativechange
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -297,6 +296,114 @@ func (a publicationAuthority) CheckSource(detail tracker.ChangeDetail, diff trac
 	return a.execution.requireRecoveredSource(detail, diff)
 }
 
+func (e *nativeExecution) restoreReplayedFinalizationSource(changeID string, version tracker.ChangeVersion, diff tracker.AttemptDiffRequest) {
+	if version.AttemptID != "" && version.AttemptID != e.data.AttemptID && diff.HeadSHA == diff.BaseSHA && len(diff.Files) == 0 {
+		e.finalizationSource = &tracker.NativeChangeReference{ChangeID: changeID, VersionID: version.ID, HeadSHA: version.HeadSHA}
+		e.finalizationAttempt = version.AttemptID
+	}
+}
+
+func (e *nativeExecution) versionEvidenceInputs(version tracker.ChangeVersion, outcome string) (string, []string, []tracker.ChangeArtifact) {
+	var evidence []string
+	artifacts := []tracker.ChangeArtifact{}
+	if !e.ownsIssueCompletion() {
+		return outcome, evidence, artifacts
+	}
+	if outcome == "" {
+		outcome = version.Outcome
+	}
+	var previousEvidence []string
+	captured := make(map[string]bool, len(version.EvidenceCaptures))
+	for _, capture := range version.EvidenceCaptures {
+		previousEvidence = append(previousEvidence, capture.AttachmentID)
+		captured["attachment:"+capture.AttachmentID] = true
+	}
+	for _, artifact := range version.Artifacts {
+		if !captured[artifact.URI] {
+			artifacts = append(artifacts, artifact)
+		}
+	}
+	previousEvidence = mergeEvidenceIDs(nil, previousEvidence)
+	evidence = mergeEvidenceIDs(previousEvidence, evidence)
+	return outcome, evidence, artifacts
+}
+
+func (e *nativeExecution) buildPublishChangeVersionRequest(ctx context.Context, client *api.NativeClient, item tracker.NativeWorkItemID, changeID, expectedVersionID string, currentVersion *tracker.ChangeVersion, diff tracker.AttemptDiffRequest, outcome string, evidence []string, artifacts []tracker.ChangeArtifact) (tracker.PublishChangeVersion, error) {
+	publishDiff := diff
+	mergeBase := diff.BaseSHA
+	sameHeadContinuation := currentVersion != nil && currentVersion.BaseSHA != "" && currentVersion.BaseSHA != currentVersion.HeadSHA && diff.HeadSHA == diff.BaseSHA && len(diff.Files) == 0
+	if sameHeadContinuation {
+		publishDiff.BaseSHA = currentVersion.BaseSHA
+		mergeBase = currentVersion.MergeBaseSHA
+		if mergeBase == "" {
+			mergeBase = currentVersion.BaseSHA
+		}
+	} else if diff.HeadSHA == diff.BaseSHA || len(diff.Files) == 0 && !e.verifiedEmptyRework(diff) {
+		return tracker.PublishChangeVersion{}, errors.New("the final attempt diff does not identify a changed source head to publish")
+	}
+	if e.repository == "" {
+		return tracker.PublishChangeVersion{}, errors.New("the checkout's origin remote is not an https repository the version can name")
+	}
+	digest := sha256.Sum256([]byte(publishDiff.HeadSHA))
+	var source *tracker.ChangeSource
+	var bundle []byte
+	if err := e.retainChangeSource(ctx, publishDiff); err != nil {
+		return tracker.PublishChangeVersion{}, fmt.Errorf("retain finalized Change source: %w", err)
+	}
+	if e.sourceRequired {
+		source, bundle = &e.retainedSource.Source, e.retainedSource.Bundle
+	}
+	if err := api.MutationEffectError(ctx); err != nil {
+		return tracker.PublishChangeVersion{}, err
+	}
+	if err := e.flushObservations(ctx); err != nil {
+		return tracker.PublishChangeVersion{}, err
+	}
+	if e.storedSeq != e.data.Sequence+1 {
+		if err := e.postDiff(ctx, e.data.Sequence+1); err != nil {
+			return tracker.PublishChangeVersion{}, err
+		}
+	}
+	e.publication = nil
+	request := tracker.PublishChangeVersion{
+		Mutation:              tracker.Mutation{LeaseID: e.claim.lease.ID, FencingToken: e.claim.lease.FencingToken},
+		ExpectedVersionID:     expectedVersionID,
+		EvidenceAttachmentIDs: evidence,
+		SourceBundle:          bundle,
+		ChangeVersionInput: tracker.ChangeVersionInput{
+			Outcome:    outcome,
+			Validation: e.validation,
+			BaseSHA:    publishDiff.BaseSHA, HeadSHA: publishDiff.HeadSHA, MergeBaseSHA: mergeBase,
+			Repository: e.repository,
+			Code:       tracker.ChangeArtifact{Kind: "code", URI: e.repository + "/commit/" + publishDiff.HeadSHA, SHA256: hex.EncodeToString(digest[:]), Availability: "unverified"},
+			Artifacts:  artifacts,
+			RunID:      e.data.RunID, AttemptID: e.data.AttemptID, PolicyID: e.data.PolicyID,
+			Source: source,
+		},
+	}
+	if signal, ok := workpad.SignalFromComment(e.preparedMessage, "", ""); ok && signal.Invalid == nil && signal.Status == workpad.StatusComplete && signal.HumanAction == "" && len(signal.Blockers) == 0 {
+		for _, d := range signal.ReviewDispositions {
+			request.ReviewDispositions = append(request.ReviewDispositions, tracker.ReviewDisposition{HeadSHA: diff.HeadSHA, ThreadID: d.ThreadID, Disposition: d.Disposition, Evidence: d.Evidence})
+		}
+	}
+	if err := e.retainChangeValidation(ctx, &request.ChangeVersionInput); err != nil {
+		return tracker.PublishChangeVersion{}, err
+	}
+	identity, err := json.Marshal(struct {
+		Project    tracker.ProjectID
+		Item       tracker.NativeWorkItemID
+		Change     string
+		Generation int64
+		Request    tracker.PublishChangeVersion
+	}{client.ProjectID(), item, changeID, e.publicationGeneration, request})
+	if err != nil {
+		return tracker.PublishChangeVersion{}, fmt.Errorf("identify version publication: %w", err)
+	}
+	retryDigest := sha256.Sum256(identity)
+	request.IdempotencyKey = "version:" + hex.EncodeToString(retryDigest[:])
+	return request, nil
+}
+
 // publishChangeVersion reports the version that carries the head and whether
 // the project's review policy already accepts it, which is what lets the
 // run's completion send the item straight to landing.
@@ -315,6 +422,8 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 			return "", false, fmt.Errorf("publish version: %w", err)
 		}
 		e.pendingVersionPublish = nil
+		e.publicationGeneration++
+		e.restoreReplayedFinalizationSource(changeID, version, diff)
 		e.recoveredSource = &tracker.NativeChangeReference{ChangeID: changeID, VersionID: version.ID, HeadSHA: version.HeadSHA}
 		reviewed := acceptedOnPublish(version)
 		if !reviewed && version.ID == request.ExpectedVersionID {
@@ -328,6 +437,40 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 	if err != nil {
 		return "", false, fmt.Errorf("read change: %w", err)
 	}
+	if e.recoveredSource != nil && e.recoveredSource.ChangeID == changeID && e.recoveredSource.VersionID != "" && e.recoveredSource.VersionID != detail.Change.CurrentVersion {
+		var baseVersion *tracker.ChangeVersion
+		for _, v := range detail.Versions {
+			if v.ID == e.recoveredSource.VersionID {
+				copyV := v
+				baseVersion = &copyV
+				break
+			}
+		}
+		if baseVersion != nil {
+			outcome := e.publicationOutcome()
+			var evidence []string
+			artifacts := []tracker.ChangeArtifact{}
+			var currentForBuild *tracker.ChangeVersion
+			if baseVersion.HeadSHA == diff.HeadSHA {
+				outcome, evidence, artifacts = e.versionEvidenceInputs(*baseVersion, outcome)
+				currentForBuild = baseVersion
+			}
+			if req, rerr := e.buildPublishChangeVersionRequest(ctx, client, item, changeID, baseVersion.ID, currentForBuild, diff, outcome, evidence, artifacts); rerr == nil {
+				if version, perr := client.PublishChangeVersion(ctx, item, changeID, req); perr == nil {
+					e.publicationGeneration++
+					e.restoreReplayedFinalizationSource(changeID, version, diff)
+					e.recoveredSource = &tracker.NativeChangeReference{ChangeID: changeID, VersionID: version.ID, HeadSHA: version.HeadSHA}
+					reviewed := acceptedOnPublish(version)
+					if !reviewed && version.ID == detail.Change.CurrentVersion && detail.Summary.Status == "reviewed" {
+						reviewed = true
+					}
+					return version.ID, reviewed, nil
+				} else if nativeTransportUnavailable(perr) {
+					return "", false, fmt.Errorf("publish version: %w", perr)
+				}
+			}
+		}
+	}
 	if err := e.requireRecoveredSource(detail, diff); err != nil {
 		return "", false, err
 	}
@@ -339,24 +482,7 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 		if version.ID != detail.Change.CurrentVersion || version.HeadSHA != diff.HeadSHA {
 			continue
 		}
-		var previousEvidence []string
-		if e.ownsIssueCompletion() {
-			if outcome == "" {
-				outcome = version.Outcome
-			}
-			captured := make(map[string]bool, len(version.EvidenceCaptures))
-			for _, capture := range version.EvidenceCaptures {
-				previousEvidence = append(previousEvidence, capture.AttachmentID)
-				captured["attachment:"+capture.AttachmentID] = true
-			}
-			for _, artifact := range version.Artifacts {
-				if !captured[artifact.URI] {
-					artifacts = append(artifacts, artifact)
-				}
-			}
-			previousEvidence = mergeEvidenceIDs(nil, previousEvidence)
-			evidence = mergeEvidenceIDs(previousEvidence, evidence)
-		}
+		outcome, evidence, artifacts = e.versionEvidenceInputs(version, outcome)
 
 		if detail.Summary.Status == "stale_policy" {
 			if e.data.Handoff.UncertainForgeEffect() {
@@ -377,10 +503,6 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 			currentVersion = &v
 			break
 		}
-		if version.AttemptID != "" && version.AttemptID == e.data.AttemptID && version.RunID == e.data.RunID && (e.recoveredSource == nil || e.recoveredSource.VersionID != version.ID) {
-			e.recoveredSource = &tracker.NativeChangeReference{ChangeID: changeID, VersionID: version.ID, HeadSHA: version.HeadSHA}
-			return version.ID, detail.Summary.Status == "reviewed", nil
-		}
 		if version.AttemptID != "" && e.ownsIssueCompletion() && e.preparedOutcome == "succeeded" && (detail.Summary.NativeReview != "changes_requested" || version.ReviewPolicy.RequireReview) {
 			v := version
 			currentVersion = &v
@@ -389,83 +511,10 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 		e.recoveredSource = &tracker.NativeChangeReference{ChangeID: changeID, VersionID: version.ID, HeadSHA: version.HeadSHA}
 		return version.ID, detail.Summary.Status == "reviewed", nil
 	}
-	publishDiff := diff
-	mergeBase := diff.BaseSHA
-	sameHeadContinuation := currentVersion != nil && currentVersion.BaseSHA != "" && currentVersion.BaseSHA != currentVersion.HeadSHA && diff.HeadSHA == diff.BaseSHA && len(diff.Files) == 0
-	if sameHeadContinuation {
-		publishDiff.BaseSHA = currentVersion.BaseSHA
-		mergeBase = currentVersion.MergeBaseSHA
-		if mergeBase == "" {
-			mergeBase = currentVersion.BaseSHA
-		}
-	} else if diff.HeadSHA == diff.BaseSHA || len(diff.Files) == 0 && !e.verifiedEmptyRework(diff) {
-		return "", false, errors.New("the final attempt diff does not identify a changed source head to publish")
-	}
-	if e.repository == "" {
-		return "", false, errors.New("the checkout's origin remote is not an https repository the version can name")
-	}
-	digest := sha256.Sum256([]byte(publishDiff.HeadSHA))
-	var source *tracker.ChangeSource
-	var bundle []byte
-	if err := e.retainChangeSource(ctx, publishDiff); err != nil {
-		return "", false, fmt.Errorf("retain finalized Change source: %w", err)
-	}
-	if e.sourceRequired {
-		source, bundle = &e.retainedSource.Source, e.retainedSource.Bundle
-	}
-	if err := api.MutationEffectError(ctx); err != nil {
-		return "", false, err
-	}
-	if err := e.flushObservations(ctx); err != nil {
-		return "", false, err
-	}
-	if e.storedSeq != e.data.Sequence+1 {
-		if err := e.postDiff(ctx, e.data.Sequence+1); err != nil {
-			return "", false, err
-		}
-	}
-	e.publication = nil
-	request := tracker.PublishChangeVersion{
-		Mutation:              tracker.Mutation{LeaseID: e.claim.lease.ID, FencingToken: e.claim.lease.FencingToken},
-		ExpectedVersionID:     detail.Change.CurrentVersion,
-		EvidenceAttachmentIDs: evidence,
-		SourceBundle:          bundle,
-		ChangeVersionInput: tracker.ChangeVersionInput{
-			Outcome:    outcome,
-			Validation: e.validation,
-			BaseSHA:    publishDiff.BaseSHA, HeadSHA: publishDiff.HeadSHA, MergeBaseSHA: mergeBase,
-			Repository: e.repository,
-			Code:       tracker.ChangeArtifact{Kind: "code", URI: e.repository + "/commit/" + publishDiff.HeadSHA, SHA256: hex.EncodeToString(digest[:]), Availability: "unverified"},
-			Artifacts:  artifacts,
-			RunID:      e.data.RunID, AttemptID: e.data.AttemptID, PolicyID: e.data.PolicyID,
-			Source: source,
-		},
-	}
-	if signal, ok := workpad.SignalFromComment(e.preparedMessage, "", ""); ok && signal.Invalid == nil && signal.Status == workpad.StatusComplete && signal.HumanAction == "" && len(signal.Blockers) == 0 {
-		for _, d := range signal.ReviewDispositions {
-			request.ReviewDispositions = append(request.ReviewDispositions, tracker.ReviewDisposition{HeadSHA: diff.HeadSHA, ThreadID: d.ThreadID, Disposition: d.Disposition, Evidence: d.Evidence})
-		}
-	}
-	if err := e.retainChangeValidation(ctx, &request.ChangeVersionInput); err != nil {
-		return "", false, err
-	}
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", false, fmt.Errorf("generate publication operation id: %w", err)
-	}
-	operationID := hex.EncodeToString(raw[:])
-	identity, err := json.Marshal(struct {
-		Project   tracker.ProjectID
-		Item      tracker.NativeWorkItemID
-		Change    string
-		Operation string
-		Request   tracker.PublishChangeVersion
-	}{client.ProjectID(), item, changeID, operationID, request})
+	request, err := e.buildPublishChangeVersionRequest(ctx, client, item, changeID, detail.Change.CurrentVersion, currentVersion, diff, outcome, evidence, artifacts)
 	if err != nil {
-		return "", false, fmt.Errorf("identify version publication: %w", err)
+		return "", false, err
 	}
-	retryDigest := sha256.Sum256(identity)
-	request.IdempotencyKey = "version:" + hex.EncodeToString(retryDigest[:])
 	e.pendingVersionPublish = &checkpoint.PendingVersionPublish{ChangeID: changeID, Request: request}
 	version, err := client.PublishChangeVersion(ctx, item, changeID, request)
 	if err != nil {
@@ -475,6 +524,8 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 		return "", false, fmt.Errorf("publish version: %w", err)
 	}
 	e.pendingVersionPublish = nil
+	e.publicationGeneration++
+	e.restoreReplayedFinalizationSource(changeID, version, diff)
 	e.recoveredSource = &tracker.NativeChangeReference{ChangeID: changeID, VersionID: version.ID, HeadSHA: version.HeadSHA}
 	reviewed := acceptedOnPublish(version)
 	if version.ID == detail.Change.CurrentVersion && detail.Summary.Status == "reviewed" {

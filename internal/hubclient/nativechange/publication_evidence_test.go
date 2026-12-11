@@ -791,7 +791,7 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		if replayedID != committedVersionID {
 			t.Fatalf("replayed version = %q, want original committed %q", replayedID, committedVersionID)
 		}
-		if len(seenKeys) != 2 || seenKeys[0] == "" || seenKeys[0] != seenKeys[1] {
+		if len(seenKeys) != 3 || seenKeys[0] == "" || seenKeys[0] != seenKeys[1] || seenKeys[1] != seenKeys[2] {
 			t.Fatalf("post-commit replay across restart did not reuse idempotency key: %v", seenKeys)
 		}
 		afterReplay, err := h.admin.Change(ctx2, item, firstChange.ChangeID)
@@ -812,7 +812,7 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		if freshID == committedVersionID {
 			t.Fatalf("fresh publish at same sequence reused stale version %q instead of capturing post-commit upload", freshID)
 		}
-		if len(seenKeys) != 3 || seenKeys[2] == seenKeys[1] {
+		if len(seenKeys) != 4 || seenKeys[3] == seenKeys[2] {
 			t.Fatalf("fresh publish did not generate a fresh idempotency key: %v", seenKeys)
 		}
 		afterFresh, err := h.admin.Change(ctx2, item, firstChange.ChangeID)
@@ -873,13 +873,13 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 	})
 
 	t.Run("PrepareFinish replays pending reuse receipt across superseding reviewed version without inheriting reviewed status", func(t *testing.T) {
-		nonEmptyDiff := tracker.AttemptDiffRequest{
-			BaseSHA:     detail.Versions[0].BaseSHA,
-			HeadSHA:     head,
-			Files:       []tracker.AttemptDiffFile{{Path: "README.md", Status: "modified", Additions: 1}},
-			CommitBound: true,
+		e2.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) { return emptyDiff, true })
+		if err := e2.Checkpoint(ctx2, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: head, WorkspaceDigest: strings.Repeat("9", 64), ExternalEffect: "none", EffectState: "none"}); err != nil {
+			t.Fatalf("checkpoint before reuse replay failed: %v", err)
 		}
-		e2.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) { return nonEmptyDiff, true })
+		if err := e2.postDiff(ctx2, e2.data.Sequence+1); err != nil {
+			t.Fatalf("postDiff failed: %v", err)
+		}
 		beforeReuse, err := h.admin.Change(ctx2, item, firstChange.ChangeID)
 		if err != nil {
 			t.Fatal(err)
@@ -953,6 +953,210 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		}
 		if replayedChange.Reviewed {
 			t.Fatalf("PrepareFinish replay falsely marked older reused version %q reviewed from superseding version %q", reusedTarget.ID, superseding.ID)
+		}
+		if reusedTarget.AttemptID != e2.data.AttemptID {
+			fin := e2.preparedFinalization()
+			if fin == nil || fin.SourceVersion == nil || fin.SourceVersion.VersionID != reusedTarget.ID || fin.SourceAttemptID != reusedTarget.AttemptID {
+				t.Fatalf("replayed empty-diff reuse lost finalization provenance: fin=%+v want version=%q attempt=%q", fin, reusedTarget.ID, reusedTarget.AttemptID)
+			}
+		}
+	})
+
+	t.Run("pre-dispatch crash recovery replays committed reuse and superseding admin version", func(t *testing.T) {
+		hCrash := newNativeChangeHub(t)
+		if _, err := hCrash.admin.ApproveChangeReviewPolicy(t.Context(), tracker.ApproveChangeReviewPolicy{
+			Mutation: nativeMutationKey(),
+			Policy: tracker.ChangeReviewPolicy{
+				PolicyID:       hCrash.descriptor.ID,
+				RequireReview:  true,
+				RequiredChecks: []tracker.ChangeCheckSpec{},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		issueCrash := hCrash.createInProgress(t, "Pre-dispatch crash recovery")
+		itemCrash := tracker.NativeWorkItemID(issueCrash.ID)
+		hCrash.claim(t, issueCrash.ID)
+		eA := hCrash.scheduler.RunExecution(issueCrash.ID).(*nativeExecution)
+		ctxA, stopA, err := eA.Guard(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		headCrash := nativeChangeFixtureHead("b")
+		eA.SetRepository(nativeChangeRepository)
+		eA.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+			return nativeChangeSourceFixture(ctx, t, base, head), nil
+		})
+		eA.SetDiffSource(nativeChangeDiff(headCrash, "README.md"))
+		if err := eA.Start(ctxA, tracker.NativeExecutionIdentity{Role: runner.RoleCode, Backend: "codex", Model: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := eA.Checkpoint(ctxA, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: headCrash, ExternalEffect: "none", EffectState: "none"}); err != nil {
+			t.Fatal(err)
+		}
+		msgCrash := "Complete.\n\n```json detent-signal\n{\"status\":\"complete\",\"outcome\":\"Done\"}\n```"
+		if err := eA.PrepareFinish(ctxA, "succeeded", msgCrash, nil); err != nil {
+			t.Fatal(err)
+		}
+		v1Change := eA.NativeChange()
+		if err := eA.Finish(ctxA, "succeeded"); err != nil {
+			t.Fatal(err)
+		}
+		if err := hCrash.scheduler.ReleaseClaim(ctxA, issueCrash.ID, "done"); err != nil {
+			t.Fatal(err)
+		}
+		stopA()
+		hCrash.move(t, issueCrash.ID, "In Review")
+		if _, err := hCrash.admin.ReviewChange(t.Context(), itemCrash, v1Change.ChangeID, v1Change.VersionID, tracker.ReviewChange{
+			Mutation: nativeMutationKey(),
+			Decision: "changes_requested",
+			Body:     "Check again.",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		claimedB := hCrash.claim(t, issueCrash.ID)
+		eB := hCrash.scheduler.RunExecution(issueCrash.ID).(*nativeExecution)
+		ctxB, stopB, err := eB.Guard(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stopB()
+		eB.SetRepository(nativeChangeRepository)
+		eB.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+			return nativeChangeSourceFixture(ctx, t, base, head), nil
+		})
+		if err := eB.Start(ctxB, tracker.NativeExecutionIdentity{Role: "rework", Backend: "codex", Model: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eB.RecoverChangeSource(ctxB); err != nil {
+			t.Fatal(err)
+		}
+		emptyCrashDiff := tracker.AttemptDiffRequest{BaseSHA: headCrash, HeadSHA: headCrash, Files: []tracker.AttemptDiffFile{}, CommitBound: true}
+		eB.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) { return emptyCrashDiff, true })
+		if err := eB.Checkpoint(ctxB, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: headCrash, ExternalEffect: "none", EffectState: "none"}); err != nil {
+			t.Fatal(err)
+		}
+		eB.mu.Lock()
+		eB.preparedOutcome = "succeeded"
+		eB.preparedMessage = msgCrash
+		eB.mu.Unlock()
+		if err := eB.postDiff(ctxB, eB.data.Sequence+1); err != nil {
+			t.Fatal(err)
+		}
+
+		baseTransport := fixtureClient(hCrash.native.Transport()).requests.Load()
+		dropAfterCommit := true
+		fixtureClient(hCrash.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/versions") {
+				resp, err := baseTransport.RoundTrip(request)
+				if err != nil {
+					return nil, err
+				}
+				if dropAfterCommit {
+					dropAfterCommit = false
+					_ = resp.Body.Close()
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"code":"unavailable","error":"response lost after commit"}`)),
+						Request:    request,
+					}, nil
+				}
+				return resp, nil
+			}
+			return baseTransport.RoundTrip(request)
+		}))
+		defer fixtureClient(hCrash.native.Transport()).requests.Store(baseTransport)
+
+		preDispatchReuse := eB.CompletionState()
+		if _, _, err := eB.publishChangeVersion(ctxB, v1Change.ChangeID, emptyCrashDiff); err == nil {
+			t.Fatal("reuse publish with post-commit response loss unexpectedly succeeded")
+		}
+		lateReuseAtt := attachment.Metadata{ID: "att_d123456789abcdef0123456789abcdef", ProjectID: string(hCrash.project), WorkItemID: issueCrash.ID, Name: "latereuse.png", ContentType: "image/png", Size: 100, SHA256: strings.Repeat("3", 64), Width: 2, Height: 2, CreatedAt: time.Now().UTC()}
+		testsupport.NativeChangeWrite(t, hCrash.config, func(w tenantstore.Writer) error {
+			identity, err := w.RunnerForLease(ctxB, string(eB.claim.lease.ID))
+			if err != nil {
+				return err
+			}
+			lateReuseAtt.Uploader = identity.TokenID
+			return w.CreateAttachment(ctxB, attachmentstore.Record{OrganizationID: hCrash.organization, Metadata: lateReuseAtt, Kind: "attachment", EvidenceAttemptID: eB.data.AttemptID, EvidenceCaption: "Late reuse screenshot"})
+		})
+		restartedReuse, err := newTestScheduler(hCrash.native.Transport(), SchedulerConfig{OrganizationID: hCrash.organization, NativeProjects: map[string]tracker.ProjectID{"local": hCrash.project}, Machine: fixtureSchedulerMachine(hCrash.scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: hCrash.leaseHold})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := restartedReuse.RestoreCompletion(ctxB, orchestrator.SchedulingRequest{ProjectID: "local", Policy: hCrash.descriptor, Repository: nativeChangeRepository}, claimedB, preDispatchReuse); err != nil {
+			t.Fatal(err)
+		}
+		eBReuse := restartedReuse.RunExecution(issueCrash.ID).(*nativeExecution)
+		eBReuse.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+			return nativeChangeSourceFixture(ctx, t, base, head), nil
+		})
+		replayedReuseID, _, err := eBReuse.publishChangeVersion(ctxB, v1Change.ChangeID, emptyCrashDiff)
+		if err != nil {
+			t.Fatalf("pre-dispatch reuse recovery failed: %v", err)
+		}
+		if replayedReuseID != v1Change.VersionID {
+			t.Fatalf("pre-dispatch reuse recovery = %q, want original reused %q", replayedReuseID, v1Change.VersionID)
+		}
+		if eBReuse.finalizationSource == nil || eBReuse.finalizationSource.VersionID != v1Change.VersionID || eBReuse.finalizationAttempt != eA.data.AttemptID {
+			t.Fatalf("pre-dispatch reuse recovery lost provenance: source=%+v attempt=%q want %q/%q", eBReuse.finalizationSource, eBReuse.finalizationAttempt, v1Change.VersionID, eA.data.AttemptID)
+		}
+
+		dropAfterCommit = true
+		preDispatchCreate := eBReuse.CompletionState()
+		if _, _, err := eBReuse.publishChangeVersion(ctxB, v1Change.ChangeID, emptyCrashDiff); err == nil {
+			t.Fatal("fresh create publish with post-commit response loss unexpectedly succeeded")
+		}
+		afterCreate, err := hCrash.admin.Change(ctxB, itemCrash, v1Change.ChangeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		committedV2 := afterCreate.Versions[len(afterCreate.Versions)-1]
+		if committedV2.ID == v1Change.VersionID {
+			t.Fatal("fresh publish after reuse recovery did not create new version with late attachment")
+		}
+		adminHead := nativeChangeFixtureHead("e")
+		adminV3, err := hCrash.admin.PublishChangeVersion(ctxB, itemCrash, v1Change.ChangeID, tracker.PublishChangeVersion{
+			Mutation:          nativeMutationKey(),
+			ExpectedVersionID: committedV2.ID,
+			ChangeVersionInput: tracker.ChangeVersionInput{
+				BaseSHA:      committedV2.BaseSHA,
+				HeadSHA:      adminHead,
+				MergeBaseSHA: committedV2.MergeBaseSHA,
+				Repository:   committedV2.Repository,
+				Code:         tracker.ChangeArtifact{Kind: "code", URI: committedV2.Repository + "/commit/" + adminHead, SHA256: strings.Repeat("e", 64), Availability: "unverified"},
+				Artifacts:    []tracker.ChangeArtifact{},
+				PolicyID:     hCrash.descriptor.ID,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restartedCreate, err := newTestScheduler(hCrash.native.Transport(), SchedulerConfig{OrganizationID: hCrash.organization, NativeProjects: map[string]tracker.ProjectID{"local": hCrash.project}, Machine: fixtureSchedulerMachine(hCrash.scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: hCrash.leaseHold})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := restartedCreate.RestoreCompletion(ctxB, orchestrator.SchedulingRequest{ProjectID: "local", Policy: hCrash.descriptor, Repository: nativeChangeRepository}, claimedB, preDispatchCreate); err != nil {
+			t.Fatal(err)
+		}
+		eBCreate := restartedCreate.RunExecution(issueCrash.ID).(*nativeExecution)
+		eBCreate.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+			return nativeChangeSourceFixture(ctx, t, base, head), nil
+		})
+		recoveredV2ID, _, err := eBCreate.publishChangeVersion(ctxB, v1Change.ChangeID, emptyCrashDiff)
+		if err != nil {
+			t.Fatalf("pre-dispatch recovery after superseding admin version failed: %v", err)
+		}
+		if recoveredV2ID != committedV2.ID {
+			t.Fatalf("recovered version = %q, want original committed %q", recoveredV2ID, committedV2.ID)
+		}
+		finalChange, err := hCrash.admin.Change(ctxB, itemCrash, v1Change.ChangeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if finalChange.Change.CurrentVersion != adminV3.ID {
+			t.Fatalf("current version = %q, want superseding admin version %q", finalChange.Change.CurrentVersion, adminV3.ID)
 		}
 	})
 }
