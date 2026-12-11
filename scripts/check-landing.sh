@@ -135,7 +135,7 @@ if [ "${#test_packages[@]}" -gt 0 ]; then
     go vet "${test_packages[@]}"
     printf 'Landing test packages: %s\n' "${test_packages[*]}"
     landing_stage="run Go unit tests"
-    env -u DETENT_API_TOKEN go test -p "$procs" -short -timeout=5m "${test_packages[@]}"
+    env -u DETENT_API_TOKEN DETENT_TEST_POSTGRES="${DETENT_TEST_POSTGRES:-binary}" go test -p "$procs" -short -timeout=5m "${test_packages[@]}"
 elif [ "$has_go_changes" = "yes" ]; then
     landing_stage="vet Go packages"
     go vet ./...

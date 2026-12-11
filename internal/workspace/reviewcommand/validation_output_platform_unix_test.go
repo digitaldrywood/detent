@@ -92,6 +92,114 @@ func TestLandingComparisonInPrivateValidationCheckout(t *testing.T) {
 	}
 }
 
+func TestCheckLandingSetsDefaultPostgresFixtureEnv(t *testing.T) {
+	scriptPath := filepath.Join("..", "..", "..", "scripts", "check-landing.sh")
+	scriptBody, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		name           string
+		envSet         bool
+		envValue       string
+		wantPostgres   string
+		wantTokenUnset bool
+	}{
+		{
+			name:           "defaults to binary when unset",
+			envSet:         false,
+			wantPostgres:   "binary",
+			wantTokenUnset: true,
+		},
+		{
+			name:           "defaults to binary when empty",
+			envSet:         true,
+			envValue:       "",
+			wantPostgres:   "binary",
+			wantTokenUnset: true,
+		},
+		{
+			name:           "preserves caller configured value",
+			envSet:         true,
+			envValue:       "postgres://127.0.0.1:5432/detent_test",
+			wantPostgres:   "postgres://127.0.0.1:5432/detent_test",
+			wantTokenUnset: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repo := gitfixture.SourceRepo(t)
+			writeLandingComparisonFixture(t, filepath.Join(repo, "scripts", "check-landing.sh"), scriptBody, 0o600)
+			writeLandingComparisonFixture(t, filepath.Join(repo, "go.mod"), []byte("module example.test\n"), 0o600)
+			writeLandingComparisonFixture(t, filepath.Join(repo, "pkg", "pkg.go"), []byte("package pkg\n"), 0o600)
+			runGit(t, repo, "add", ".")
+			runGit(t, repo, "commit", "-m", "base")
+			base := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+
+			writeLandingComparisonFixture(t, filepath.Join(repo, "pkg", "pkg.go"), []byte("package pkg\n\nconst Version = 1\n"), 0o600)
+			runGit(t, repo, "add", "pkg/pkg.go")
+			runGit(t, repo, "commit", "-m", "change pkg")
+
+			bin := t.TempDir()
+			capture := filepath.Join(t.TempDir(), "go-test.env")
+			goStub := fmt.Sprintf(`#!/bin/sh
+case "$1" in
+list)
+  printf '{"ImportPath":"example.test/pkg","Dir":"%%s/pkg"}\n' "$PWD"
+  ;;
+test)
+  printf 'DETENT_TEST_POSTGRES=%%s\nDETENT_API_TOKEN=%%s\nARGS=%%s\n' "${DETENT_TEST_POSTGRES-__UNSET__}" "${DETENT_API_TOKEN-__UNSET__}" "$*" > %q
+  ;;
+build|vet)
+  ;;
+*)
+  printf 'unexpected go subcommand: %%s\n' "$1" >&2
+  exit 1
+  ;;
+esac
+`, capture)
+			writeLandingComparisonFixture(t, filepath.Join(bin, "go"), []byte(goStub), 0o700)
+			linter := filepath.Join(bin, "golangci-lint")
+			writeLandingComparisonFixture(t, linter, []byte("#!/bin/sh\nexit 0\n"), 0o700)
+
+			cmd := exec.CommandContext(t.Context(), "bash", "scripts/check-landing.sh", base, "1", linter)
+			cmd.Dir = repo
+			env := make([]string, 0, len(os.Environ())+3)
+			for _, entry := range os.Environ() {
+				if strings.HasPrefix(entry, "DETENT_TEST_POSTGRES=") || strings.HasPrefix(entry, "DETENT_API_TOKEN=") || strings.HasPrefix(entry, "PATH=") {
+					continue
+				}
+				env = append(env, entry)
+			}
+			env = append(env, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "DETENT_API_TOKEN=secret")
+			if test.envSet {
+				env = append(env, "DETENT_TEST_POSTGRES="+test.envValue)
+			}
+			cmd.Env = env
+
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("check-landing.sh failed: %v\n%s", err, out)
+			}
+			gotBytes, err := os.ReadFile(capture)
+			if err != nil {
+				t.Fatalf("read captured go test env: %v", err)
+			}
+			got := string(gotBytes)
+			wantPG := "DETENT_TEST_POSTGRES=" + test.wantPostgres + "\n"
+			if !strings.Contains(got, wantPG) {
+				t.Errorf("go test env = %q, want %q", got, wantPG)
+			}
+			if test.wantTokenUnset && !strings.Contains(got, "DETENT_API_TOKEN=__UNSET__\n") {
+				t.Errorf("go test env = %q, want DETENT_API_TOKEN unset", got)
+			}
+			if !strings.Contains(got, "ARGS=test -p 1 -short -timeout=5m ./pkg\n") {
+				t.Errorf("go test env = %q, want short test args for ./pkg", got)
+			}
+		})
+	}
+}
+
 func writeLandingComparisonFixture(t *testing.T, path string, body []byte, mode os.FileMode) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
