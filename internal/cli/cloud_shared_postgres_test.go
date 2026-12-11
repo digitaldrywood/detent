@@ -488,11 +488,11 @@ func TestSharedHubGitHubAppBackendsAdvanceQueuedIntake(t *testing.T) {
 		t.Fatalf("tenantConfiguration: %v", err)
 	}
 	envValues := map[string]string{
-		"WORKOS_API_KEY":                   "workos-fixture",
-		"TENANT_DATABASE_PASSWORD":         conn.Password,
-		"DETENT_HUB_SECRET_KEYS":           fmt.Sprintf(`{"1":%q}`, base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x5a}, 32))),
-		"DETENT_HUB_SECRET_KEY_VERSION":    "1",
-		"DETENT_HUB_GITHUB_APP_ID":         "12345",
+		"WORKOS_API_KEY":                    "workos-fixture",
+		"TENANT_DATABASE_PASSWORD":          conn.Password,
+		"DETENT_HUB_SECRET_KEYS":            fmt.Sprintf(`{"1":%q}`, base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x5a}, 32))),
+		"DETENT_HUB_SECRET_KEY_VERSION":     "1",
+		"DETENT_HUB_GITHUB_APP_ID":          "12345",
 		"DETENT_HUB_GITHUB_APP_PRIVATE_KEY": rsaPEM,
 	}
 	lookupEnv := func(name string) string { return envValues[name] }

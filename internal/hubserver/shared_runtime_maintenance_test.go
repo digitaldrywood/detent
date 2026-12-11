@@ -1977,10 +1977,10 @@ func (p *sharedRuntimeBillingProvider) Checkout(_ context.Context, req billing.C
 	if p.checkouts == nil {
 		p.checkouts = make(map[string][]billing.CheckoutRequest)
 	}
-	p.checkouts[req.Binding.OrganizationID] = append(p.checkouts[req.Binding.OrganizationID], req)
+	p.checkouts[req.OrganizationID] = append(p.checkouts[req.OrganizationID], req)
 	return billing.Session{
-		ID:        "cs_" + req.Binding.OrganizationID,
-		URL:       "https://checkout.stripe.com/c/pay/" + req.Binding.OrganizationID,
+		ID:        "cs_" + req.OrganizationID,
+		URL:       "https://checkout.stripe.com/c/pay/" + req.OrganizationID,
 		ExpiresAt: req.ExpiresAt,
 	}, nil
 }
