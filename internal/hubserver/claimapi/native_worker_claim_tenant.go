@@ -139,6 +139,7 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 		placement := &hubrecords.ClaimPlacementSnapshot{}
 		sourceBudget := claimSourceBudget{remaining: ClaimSourceClassificationLimit}
 		sourcePending := false
+		var pendingPosition claimstore.CandidateCursor
 		for _, rows := range scan.Plans {
 			candidate := rows.Candidate
 			candidateRequest := request
@@ -160,8 +161,12 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 					return leasestore.Lease{}, err
 				}
 				if state == claimSourcePending {
-					sourcePending = true
-					break
+					if !sourcePending {
+						sourcePending = true
+						pendingPosition = position
+					}
+					position = ClaimCandidateCursor(candidate)
+					continue
 				}
 				if state == claimSourceUnverifiable {
 					position = ClaimCandidateCursor(candidate)
@@ -230,7 +235,7 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 		}
 		scan.Cursor.Position = scan.PageNext
 		if sourcePending {
-			scan.Cursor.Position = position
+			scan.Cursor.Position = pendingPosition
 		}
 		if err := d.PersistNativeClaimCursor(ctx, scope, scan.Cursor); err != nil {
 			return leasestore.Lease{}, err
