@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -518,6 +519,87 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		}
 		if _, err := os.Stat(signing.DefaultManagedKeyPath(home)); err != nil {
 			t.Fatalf("unowned cleanup-signing must not delete local key: %v", err)
+		}
+	})
+
+	t.Run("cleanup-signing preserves uncertainty for key ID 0 until delayed GitHub key appears", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		auth := &cliFakeSigningAuthority{
+			host: "github.com",
+			user: signing.GitHubUser{
+				ID:    15,
+				Login: "example-user",
+				Name:  "Example User",
+				Email: "example@example.invalid",
+			},
+			hasScopes: true,
+			nextID:    900,
+		}
+		deps := runnerSigningDeps{
+			homeDir:      func() (string, error) { return home, nil },
+			hostname:     func() (string, error) { return "sprite-delayed-cli", nil },
+			authorityFor: func(string) signing.SigningKeyAuthority { return auth },
+		}
+
+		// Generate a real local managed keypair and capture its public key and fingerprint,
+		// then clear the fake GitHub listing to simulate an uncertain create not yet visible.
+		setupCmd := newHubRunnerSetupSigningCommand("test", func() (string, error) { return "", nil }, deps)
+		setupCmd.SetOut(io.Discard)
+		if err := setupCmd.ExecuteContext(t.Context()); err != nil {
+			t.Fatalf("setup-signing error = %v", err)
+		}
+		auth.mu.Lock()
+		delayedKey := auth.keys[0]
+		auth.keys = nil
+		auth.mu.Unlock()
+
+		pubPath := signing.DefaultManagedKeyPath(home) + ".pub"
+		fpOut, err := exec.CommandContext(t.Context(), "ssh-keygen", "-lf", pubPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ssh-keygen -lf: %v (%s)", err, string(fpOut))
+		}
+		fp := strings.Fields(string(fpOut))[1]
+
+		// First cleanup-signing with key ID 0 and empty listing (both with --state cleanup_uncertain
+		// and without --state) must fail with ErrSigningKeyWriteUncertain and leave local key intact.
+		for _, extraArgs := range [][]string{
+			{"--account", "example-user", "--key-id", "0", "--fingerprint", fp, "--state", "cleanup_uncertain"},
+			{"--account", "example-user", "--key-id", "0", "--fingerprint", fp},
+		} {
+			earlyCmd := newHubRunnerCleanupSigningCommand(deps)
+			earlyCmd.SetOut(io.Discard)
+			earlyCmd.SetErr(io.Discard)
+			earlyCmd.SetArgs(extraArgs)
+			err := earlyCmd.ExecuteContext(t.Context())
+			if !errors.Is(err, signing.ErrSigningKeyWriteUncertain) {
+				t.Fatalf("cleanup-signing(%v) error = %v, want ErrSigningKeyWriteUncertain", extraArgs, err)
+			}
+			if _, statErr := os.Stat(signing.DefaultManagedKeyPath(home)); statErr != nil {
+				t.Fatalf("local key must remain intact while create is uncertain: %v", statErr)
+			}
+		}
+
+		// Delayed GitHub key now becomes visible; subsequent cleanup-signing deletes it and removes local files.
+		auth.mu.Lock()
+		auth.keys = []signing.GitHubSigningKey{delayedKey}
+		auth.mu.Unlock()
+
+		finalCmd := newHubRunnerCleanupSigningCommand(deps)
+		finalCmd.SetOut(io.Discard)
+		finalCmd.SetArgs([]string{"--account", "example-user", "--key-id", "0", "--fingerprint", fp, "--state", "cleanup_uncertain"})
+		if err := finalCmd.ExecuteContext(t.Context()); err != nil {
+			t.Fatalf("cleanup-signing after delayed key appeared error = %v", err)
+		}
+		auth.mu.Lock()
+		deletedIDs := append([]int64(nil), auth.deletedIDs...)
+		remainingKeys := len(auth.keys)
+		auth.mu.Unlock()
+		if len(deletedIDs) != 1 || deletedIDs[0] != delayedKey.ID || remainingKeys != 0 {
+			t.Fatalf("expected exact delayed key %d deleted, deletedIDs=%v remaining=%d", delayedKey.ID, deletedIDs, remainingKeys)
+		}
+		if _, statErr := os.Stat(signing.DefaultManagedKeyPath(home)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected local managed private key removed after confirmed deletion, stat err = %v", statErr)
 		}
 	})
 }

@@ -801,4 +801,79 @@ func TestProjectSpriteRetirementTruthfulCleanupFailures(t *testing.T) {
 			t.Fatalf("expected deleting+cleanup_pending with cleanup error on unreachable Sprite, got %+v", after.Members[0])
 		}
 	})
+
+	t.Run("exec retirement preserves cleanup_uncertain across failed attempts and passes state to cleanup-signing", func(t *testing.T) {
+		t.Parallel()
+		f, scope, provider, baseOps := newSpritePoolFixture(t, "")
+		setSpriteAllocationFixture(t, f, 1, 0)
+		if err := baseOps.ScaleSpritePool(t.Context(), scope, false); err != nil {
+			t.Fatal(err)
+		}
+		runner := provider.runners[0]
+		heartbeatPath := f.Base + "/machines/" + string(runner.MachineID) + "/heartbeat"
+		hb := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, heartbeatPath, runner.Credential, map[string]any{
+			"display_name": runner.DisplayName,
+			"capacity":     runner.Capacity,
+			"version":      runner.Version,
+			"sprite_name":  runner.SpriteName,
+			"signing_key": runnerauth.SigningKeyOwnership{
+				GitHubHost:    "github.com",
+				GitHubAccount: "alice-example",
+				GitHubKeyID:   0,
+				Fingerprint:   "SHA256:exampleuncertainexec",
+				State:         "cleanup_uncertain",
+			},
+		})
+		if hb.Code != http.StatusOK {
+			t.Fatalf("heartbeat status = %d: %s", hb.Code, hb.Body.String())
+		}
+		view, err := baseOps.SpritePoolResponse(t.Context(), scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		memberName := view.Members[0].Name
+
+		provider.mu.Lock()
+		provider.fail = "cleanup-exec-fail"
+		provider.mu.Unlock()
+
+		for attempt := range 2 {
+			if err := baseOps.RetirePoolSpriteMember(t.Context(), scope, memberName); err == nil {
+				t.Fatalf("attempt %d: expected error when exec cleanup fails for uncertain key", attempt)
+			}
+			after, err := baseOps.SpritePoolResponse(t.Context(), scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Members[0].State != "deleting" || after.Members[0].SigningKeyState != "cleanup_uncertain" {
+				t.Fatalf("attempt %d: expected deleting+cleanup_uncertain preserved, got %+v", attempt, after.Members[0])
+			}
+		}
+		provider.mu.Lock()
+		scripts := append([]string(nil), provider.scripts...)
+		provider.mu.Unlock()
+		if len(scripts) < 2 {
+			t.Fatalf("expected cleanup-signing scripts recorded, got %d", len(scripts))
+		}
+		for _, script := range scripts[len(scripts)-2:] {
+			if !strings.Contains(script, "--state 'cleanup_uncertain'") {
+				t.Fatalf("expected cleanup-signing script to forward --state 'cleanup_uncertain', got %q", script)
+			}
+		}
+
+		// Once the delayed key appears and cleanup-signing succeeds, retirement marks cleaned and deleted.
+		provider.mu.Lock()
+		provider.fail = ""
+		provider.mu.Unlock()
+		if err := baseOps.RetirePoolSpriteMember(t.Context(), scope, memberName); err != nil {
+			t.Fatalf("RetirePoolSpriteMember after delayed key cleaned: %v", err)
+		}
+		finalView, err := baseOps.SpritePoolResponse(t.Context(), scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(finalView.Members) != 1 || finalView.Members[0].State != "deleted" || finalView.Members[0].SigningKeyState != "cleaned" || finalView.Members[0].SigningKeyCleanupError != "" {
+			t.Fatalf("expected member state=deleted and signing_key_state=cleaned, got %+v", finalView.Members)
+		}
+	})
 }

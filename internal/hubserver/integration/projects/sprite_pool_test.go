@@ -303,7 +303,16 @@ func newSpritePoolFixture(t *testing.T, failure string) (hubfixture.Native, hubs
 		}
 		provider.mu.Lock()
 		provider.scripts = append(provider.scripts, string(script))
+		failMode := provider.fail
 		provider.mu.Unlock()
+		if strings.Contains(string(script), "cleanup-signing") {
+			if failMode == "cleanup-exec-fail" {
+				_ = conn.Write(r.Context(), websocket.MessageBinary, []byte{3, 1})
+				return
+			}
+			_ = conn.Write(r.Context(), websocket.MessageBinary, []byte{3, 0})
+			return
+		}
 		token := provider.scriptToken(string(script))
 		if token == "" || strings.Contains(r.URL.RawQuery, token) {
 			t.Error("fresh enrollment must travel only through stdin")

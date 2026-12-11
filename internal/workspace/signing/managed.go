@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/digitaldrywood/detent/internal/workspace/gitexec"
 )
 
@@ -123,9 +125,15 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 	if err != nil {
 		return SetupManagedResult{}, err
 	}
+	if hasOutstandingUncertainCreate(opts.ExistingOwnership) {
+		outstandingFP := strings.TrimSpace(opts.ExistingOwnership.Fingerprint)
+		if _, found := findSigningKeyByFingerprint(existingKeys, outstandingFP); !found {
+			return SetupManagedResult{}, fmt.Errorf("outstanding GitHub signing key %s from earlier create is not yet visible: %w", outstandingFP, ErrSigningKeyWriteUncertain)
+		}
+	}
 
 	if fileExistsAt(keyPath) || fileExistsAt(pubPath) {
-		if !localKeyOwnedByMember(ctx, keyPath, pubPath, opts.ExistingOwnership) {
+		if !localKeyOwnedByMember(keyPath, pubPath, opts.ExistingOwnership) {
 			return SetupManagedResult{}, fmt.Errorf("%w: existing local key at %s", ErrSigningKeyNotOwned, keyPath)
 		}
 	}
@@ -172,6 +180,10 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 		matched = found
 		reused = true
 	} else {
+		if hasOutstandingUncertainCreate(opts.ExistingOwnership) {
+			cleanupFreshKeyPair()
+			return SetupManagedResult{}, fmt.Errorf("outstanding GitHub signing key %s must be reconciled before creating another key: %w", strings.TrimSpace(opts.ExistingOwnership.Fingerprint), ErrSigningKeyWriteUncertain)
+		}
 		if opts.RecordOwnership != nil {
 			pending := ManagedKeyOwnership{
 				GitHubHost:    opts.Authority.Host(),
@@ -362,24 +374,28 @@ func CleanupManagedSigning(ctx context.Context, opts CleanupManagedOptions) (Cle
 		return result, nil
 	}
 
+	pendingOutcome := CleanupOutcomePending
+	if opts.Ownership.State == "creating" || opts.Ownership.State == "cleanup_uncertain" {
+		pendingOutcome = CleanupOutcomeUncertain
+	}
 	if opts.Authority == nil {
-		result.Outcome = CleanupOutcomePending
+		result.Outcome = pendingOutcome
 		return result, ErrSigningKeyAuthorityUnavailable
 	}
 	user, err := opts.Authority.AuthenticatedUser(ctx)
 	if err != nil {
-		result.Outcome = CleanupOutcomePending
+		result.Outcome = pendingOutcome
 		return result, err
 	}
 	if opts.Ownership.GitHubAccount != "" && !strings.EqualFold(strings.TrimSpace(user.Login), strings.TrimSpace(opts.Ownership.GitHubAccount)) {
-		result.Outcome = CleanupOutcomePending
+		result.Outcome = pendingOutcome
 		return result, fmt.Errorf("%w: expected %s", ErrSigningKeyAccountMismatch, opts.Ownership.GitHubAccount)
 	}
 
 	if hasPendingFingerprint {
 		keys, listErr := opts.Authority.ListSigningKeys(ctx)
 		if listErr != nil {
-			result.Outcome = CleanupOutcomePending
+			result.Outcome = pendingOutcome
 			return result, fmt.Errorf("reconcile pending signing key by fingerprint: %w", listErr)
 		}
 		if found, ok := findSigningKeyByFingerprint(keys, fingerprint); ok {
@@ -456,7 +472,7 @@ func detectExistingManualSigning(ctx context.Context, homeDir, gitConfig, keyPat
 		return false, Report{}, false
 	}
 	signingKey = expandHomePath(strings.TrimSpace(signingKey), homeDir)
-	if (sameManagedPath(signingKey, keyPath) || sameManagedPath(signingKey, pubPath)) && managedPathOwnedByMember(ctx, pubPath, existingOwnership) {
+	if (sameManagedPath(signingKey, keyPath) || sameManagedPath(signingKey, pubPath)) && managedPathOwnedByMember(keyPath, pubPath, existingOwnership) {
 		return false, Report{}, false
 	}
 	report, err := probeReportWithConfig(ctx, homeDir, gitConfig, Identity{})
@@ -466,7 +482,14 @@ func detectExistingManualSigning(ctx context.Context, homeDir, gitConfig, keyPat
 	return true, report, true
 }
 
-func managedPathOwnedByMember(ctx context.Context, pubPath string, existing *ManagedKeyOwnership) bool {
+func hasOutstandingUncertainCreate(existing *ManagedKeyOwnership) bool {
+	if existing == nil || existing.GitHubKeyID > 0 {
+		return false
+	}
+	return (existing.State == "creating" || existing.State == "cleanup_uncertain") && strings.TrimSpace(existing.Fingerprint) != ""
+}
+
+func managedPathOwnedByMember(keyPath, pubPath string, existing *ManagedKeyOwnership) bool {
 	if existing == nil || existing.State == "cleaned" {
 		return false
 	}
@@ -476,14 +499,10 @@ func managedPathOwnedByMember(ctx context.Context, pubPath string, existing *Man
 	if strings.TrimSpace(existing.Fingerprint) == "" {
 		return existing.GitHubKeyID > 0
 	}
-	fp, err := publicKeyFingerprint(ctx, pubPath)
-	if err != nil {
-		return false
-	}
-	return fp == strings.TrimSpace(existing.Fingerprint)
+	return localKeyOwnedByMember(keyPath, pubPath, existing)
 }
 
-func localKeyOwnedByMember(ctx context.Context, keyPath, pubPath string, existing *ManagedKeyOwnership) bool {
+func localKeyOwnedByMember(keyPath, pubPath string, existing *ManagedKeyOwnership) bool {
 	if existing == nil || existing.State == "" || existing.State == "cleaned" {
 		return false
 	}
@@ -491,16 +510,39 @@ func localKeyOwnedByMember(ctx context.Context, keyPath, pubPath string, existin
 	if wantFP == "" {
 		return false
 	}
-	switch {
-	case fileExistsAt(pubPath):
-		fp, err := publicKeyFingerprint(ctx, pubPath)
-		return err == nil && fp == wantFP
-	case fileExistsAt(keyPath):
-		fp, err := publicKeyFingerprint(ctx, keyPath)
-		return err == nil && fp == wantFP
-	default:
+	privExists := fileExistsAt(keyPath)
+	pubExists := fileExistsAt(pubPath)
+	if !privExists && !pubExists {
 		return false
 	}
+	if privExists && !privateKeyMatchesFingerprint(keyPath, wantFP) {
+		return false
+	}
+	if pubExists && !publicKeyFileMatchesFingerprint(pubPath, wantFP) {
+		return false
+	}
+	return true
+}
+
+func privateKeyMatchesFingerprint(keyPath, wantFP string) bool {
+	raw, err := os.ReadFile(keyPath)
+	if err != nil {
+		return false
+	}
+	signer, err := ssh.ParsePrivateKey(raw)
+	if err != nil {
+		return false
+	}
+	return ssh.FingerprintSHA256(signer.PublicKey()) == wantFP
+}
+
+func publicKeyFileMatchesFingerprint(pubPath, wantFP string) bool {
+	raw, err := os.ReadFile(pubPath)
+	if err != nil {
+		return false
+	}
+	fp, ok := publicKeySHA256Fingerprint(string(raw))
+	return ok && fp == wantFP
 }
 
 func priorOwnershipMatchesKey(existing *ManagedKeyOwnership, host, account, fingerprint string, found GitHubSigningKey) bool {
@@ -854,29 +896,21 @@ func cleanupLocalManagedKey(ctx context.Context, homeDir, keyPath, gitConfig, ex
 		return false, nil
 	}
 	pubPath := keyPath + ".pub"
-	var localFP string
-	switch {
-	case fileExistsAt(pubPath):
-		fp, err := publicKeyFingerprint(ctx, pubPath)
-		if err != nil {
-			return false, nil
-		}
-		localFP = fp
-	case fileExistsAt(keyPath):
-		fp, err := publicKeyFingerprint(ctx, keyPath)
-		if err != nil {
-			return false, nil
-		}
-		localFP = fp
-	default:
-		return false, nil
-	}
-	if strings.TrimSpace(localFP) != wantFP {
+	privOwned := fileExistsAt(keyPath) && privateKeyMatchesFingerprint(keyPath, wantFP)
+	pubOwned := fileExistsAt(pubPath) && publicKeyFileMatchesFingerprint(pubPath, wantFP)
+	if !privOwned && !pubOwned {
 		return false, nil
 	}
 	removed := false
-	for _, path := range []string{keyPath, pubPath} {
-		if err := os.Remove(path); err == nil {
+	if privOwned {
+		if err := os.Remove(keyPath); err == nil {
+			removed = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return removed, fmt.Errorf("remove managed signing key file: %w", err)
+		}
+	}
+	if pubOwned {
+		if err := os.Remove(pubPath); err == nil {
 			removed = true
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return removed, fmt.Errorf("remove managed signing key file: %w", err)
@@ -887,7 +921,9 @@ func cleanupLocalManagedKey(ctx context.Context, homeDir, keyPath, gitConfig, ex
 		signingKey, err := runGitConfig(ctx, cfgPath, "--get", "user.signingkey")
 		if err == nil {
 			expanded := expandHomePath(strings.TrimSpace(signingKey), homeDir)
-			if sameManagedPath(expanded, keyPath) || sameManagedPath(expanded, pubPath) {
+			shouldUnset := (privOwned && sameManagedPath(expanded, keyPath)) ||
+				(pubOwned && sameManagedPath(expanded, pubPath))
+			if shouldUnset {
 				for _, key := range []string{"user.signingkey", "commit.gpgsign", "gpg.format"} {
 					if unsetErr := unsetGitConfig(ctx, cfgPath, key); unsetErr != nil {
 						return removed, fmt.Errorf("unset managed git %s: %w", key, unsetErr)

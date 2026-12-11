@@ -185,7 +185,7 @@ func newHubRunnerSetupSigningCommand(version string, resolveIdentity func() (str
 }
 
 func newHubRunnerCleanupSigningCommand(deps runnerSigningDeps) *cobra.Command {
-	var host, account, fingerprint, keyPath, gitConfigPath string
+	var host, account, fingerprint, state, keyPath, gitConfigPath string
 	var keyID int64
 	cmd := &cobra.Command{
 		Use:   "cleanup-signing",
@@ -202,9 +202,9 @@ func newHubRunnerCleanupSigningCommand(deps runnerSigningDeps) *cobra.Command {
 			if keyID <= 0 && strings.TrimSpace(fingerprint) == "" {
 				return errors.New("cleanup-signing requires --key-id or --fingerprint to identify a Detent-owned signing key")
 			}
-			cleanupState := ""
-			if keyID <= 0 && strings.TrimSpace(fingerprint) != "" {
-				cleanupState = "cleanup_pending"
+			cleanupState := strings.TrimSpace(state)
+			if cleanupState == "" && keyID <= 0 && strings.TrimSpace(fingerprint) != "" {
+				cleanupState = "cleanup_uncertain"
 			}
 			res, err := signing.CleanupManagedSigning(cmd.Context(), signing.CleanupManagedOptions{
 				HomeDir:       home,
@@ -236,6 +236,7 @@ func newHubRunnerCleanupSigningCommand(deps runnerSigningDeps) *cobra.Command {
 	cmd.Flags().StringVar(&account, "account", "", "expected GitHub account login owning the signing key")
 	cmd.Flags().Int64Var(&keyID, "key-id", 0, "exact numeric GitHub SSH signing key ID to delete")
 	cmd.Flags().StringVar(&fingerprint, "fingerprint", "", "expected public key SHA256 fingerprint")
+	cmd.Flags().StringVar(&state, "state", "", "recorded signing key ownership state")
 	cmd.Flags().StringVar(&keyPath, "key-path", "", "managed Ed25519 private key path (default: ~/.ssh/detent_signing_ed25519)")
 	cmd.Flags().StringVar(&gitConfigPath, "git-config", "", "target global git config file (default: ~/.gitconfig)")
 	return cmd

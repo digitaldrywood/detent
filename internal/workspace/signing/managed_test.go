@@ -592,6 +592,31 @@ func TestSetupManagedSigningPermissionsAndUncertainOutcomes(t *testing.T) {
 			t.Fatalf("expected recoverable fingerprint with key ID 0, got %+v", retained)
 		}
 
+		// Rerunning setup before the delayed create becomes visible must reconcile the outstanding
+		// fingerprint first instead of issuing another POST or recording cleaned on a definite rejection.
+		acc.createStatus = http.StatusUnprocessableEntity
+		priorCreateCalls := acc.createCalls
+		var retryTransitions []ManagedKeyOwnership
+		_, retryErr := SetupManagedSigning(t.Context(), SetupManagedOptions{
+			MemberName:        "sprite-delayed",
+			HomeDir:           home,
+			Authority:         fake.authority(acc.token),
+			ExistingOwnership: &retained,
+			RecordOwnership: func(_ context.Context, owned ManagedKeyOwnership) error {
+				retryTransitions = append(retryTransitions, owned)
+				return nil
+			},
+		})
+		if !errors.Is(retryErr, ErrSigningKeyWriteUncertain) {
+			t.Fatalf("repeat SetupManagedSigning error = %v, want ErrSigningKeyWriteUncertain", retryErr)
+		}
+		if acc.createCalls != priorCreateCalls {
+			t.Fatalf("repeat SetupManagedSigning must not issue another CreateSigningKey while uncertain create is unresolved: got %d, want %d", acc.createCalls, priorCreateCalls)
+		}
+		if len(retryTransitions) != 0 {
+			t.Fatalf("repeat SetupManagedSigning must preserve existing uncertain ownership without recording cleaned: got %+v", retryTransitions)
+		}
+
 		// Cleanup before the delayed create becomes visible must stay uncertain, not cleaned.
 		earlyClean, earlyErr := CleanupManagedSigning(t.Context(), CleanupManagedOptions{
 			HomeDir:   home,
@@ -970,6 +995,71 @@ func TestCleanupManagedSigningTruthfulOutcomes(t *testing.T) {
 		gotKey, err := runGitConfig(t.Context(), gitCfg, "--get", "user.signingkey")
 		if err != nil || strings.TrimSpace(gotKey) != pubPath {
 			t.Fatalf("git user.signingkey for replaced key must be preserved, got %q err=%v", gotKey, err)
+		}
+	})
+
+	t.Run("replacement private key beside original managed pub file survives cleanup", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		keyPath := DefaultManagedKeyPath(home)
+		pubPath := keyPath + ".pub"
+		if _, err := ensureManagedKeyPair(t.Context(), keyPath, pubPath, "original-member", "original@example.invalid"); err != nil {
+			t.Fatal(err)
+		}
+		origPub, err := os.ReadFile(pubPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origFP, ok := publicKeySHA256Fingerprint(string(origPub))
+		if !ok {
+			t.Fatalf("failed to fingerprint original managed pub key")
+		}
+
+		replacementDir := t.TempDir()
+		replacementKey := filepath.Join(replacementDir, "replacement_ed25519")
+		if _, err := ensureManagedKeyPair(t.Context(), replacementKey, replacementKey+".pub", "user-replacement", "user@example.invalid"); err != nil {
+			t.Fatal(err)
+		}
+		replacementPrivBytes, err := os.ReadFile(replacementKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(keyPath, replacementPrivBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		acc := &fakeGitHubAccount{
+			user:   GitHubUser{ID: 504, Login: "owner-user", Name: "Owner", Email: "owner@example.invalid"},
+			scopes: "read:ssh_signing_key, write:ssh_signing_key",
+			token:  "gho_replace_priv_only",
+			keys:   []GitHubSigningKey{{ID: 889, Title: "Detent sprite-old signing", Key: normalizePublicKey(string(origPub))}},
+		}
+		fake := newFakeGitHubSigningServer(t, acc)
+		res, err := CleanupManagedSigning(t.Context(), CleanupManagedOptions{
+			HomeDir: home,
+			Ownership: ManagedKeyOwnership{
+				GitHubHost:    "github.com",
+				GitHubAccount: "owner-user",
+				GitHubKeyID:   889,
+				Fingerprint:   origFP,
+			},
+			Authority: fake.authority(acc.token),
+		})
+		if err != nil {
+			t.Fatalf("CleanupManagedSigning() error = %v", err)
+		}
+		if res.Outcome != CleanupOutcomeCleaned {
+			t.Fatalf("expected remote key cleaned, got %+v", res)
+		}
+		gotPrivBytes, err := os.ReadFile(keyPath)
+		if err != nil {
+			t.Fatalf("replacement private key must survive cleanup when old .pub remains: %v", err)
+		}
+		if string(gotPrivBytes) != string(replacementPrivBytes) {
+			t.Fatal("replacement private key bytes were modified during cleanup")
+		}
+		if _, err := os.Stat(pubPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("original managed .pub file should be removed, stat err = %v", err)
 		}
 	})
 }

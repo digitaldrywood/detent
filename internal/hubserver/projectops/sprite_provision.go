@@ -1057,17 +1057,22 @@ func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubsco
 			cleanupErr = err
 		} else {
 			cleanupScript := fmt.Sprintf(
-				"set -euo pipefail\ndetent hub runner cleanup-signing --hostname %s --account %s --key-id %d --fingerprint %s\n",
+				"set -euo pipefail\ndetent hub runner cleanup-signing --hostname %s --account %s --key-id %d --fingerprint %s --state %s\n",
 				sprites.ShellQuote(ownership.GitHubHost),
 				sprites.ShellQuote(ownership.GitHubAccount),
 				ownership.GitHubKeyID,
 				sprites.ShellQuote(ownership.Fingerprint),
+				sprites.ShellQuote(ownership.State),
 			)
 			_, execErr := s.execPoolSprite(ctx, scope, member.Name, []byte(cleanupScript))
 			if execErr == nil {
 				cleanupOutcome = signing.CleanupOutcomeCleaned
 			} else {
-				cleanupOutcome = signing.CleanupOutcomePending
+				if ownership.State == "cleanup_uncertain" || ownership.State == "creating" {
+					cleanupOutcome = signing.CleanupOutcomeUncertain
+				} else {
+					cleanupOutcome = signing.CleanupOutcomePending
+				}
 				cleanupErr = fmt.Errorf("sprite signing key cleanup unavailable via member exec: %w", execErr)
 			}
 		}
@@ -1108,7 +1113,11 @@ func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubsco
 				updated.State = "deleting"
 				return w.UpdateRunnerSpriteMembership(finishCtx, updated)
 			default:
-				updated.SigningKeyState = "cleanup_pending"
+				if row.SigningKeyState == "cleanup_uncertain" || row.SigningKeyState == "creating" {
+					updated.SigningKeyState = "cleanup_uncertain"
+				} else {
+					updated.SigningKeyState = "cleanup_pending"
+				}
 				updated.SigningKeyCleanupError = cleanupErrMessage
 				updated.SigningKeyUpdatedAt = &finishedAt
 				updated.State = "deleting"
