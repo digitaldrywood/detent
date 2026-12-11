@@ -1188,6 +1188,9 @@ func TestRankedShortlistResumesPastNinetySixRejectedForeignItems(t *testing.T) {
 	if _, err := admin.ExecContext(t.Context(), "UPDATE issues SET native_created_at = $1 WHERE native_id = $2", now.Add(time.Minute), ready97.WorkItemID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := admin.ExecContext(t.Context(), "UPDATE queue_entries SET created_at = $1, updated_at = $1 WHERE work_item_id = $2", now.Add(time.Minute), ready97.WorkItemID); err != nil {
+		t.Fatal(err)
+	}
 	lowerIssue := lower.create(t, "lower ready work")
 	claim := tracker.NativeClaim{PolicyID: hubTestPolicy().ID, MachineID: r.binding.MachineID, SessionID: "lower-attempt-1", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}}
 	claim.SessionID = "lower-attempt-1"
@@ -1235,7 +1238,7 @@ func TestRankedShortlistResumesPastNinetySixRejectedForeignItems(t *testing.T) {
 	if _, err := admin.ExecContext(t.Context(), "UPDATE issues SET native_created_at = $1 WHERE native_id = $2", now.Add(-time.Minute), thirdIssue.WorkItemID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := admin.ExecContext(t.Context(), "UPDATE queue_entries SET created_at = $1 WHERE work_item_id = $2", now.Add(-time.Minute), thirdIssue.WorkItemID); err != nil {
+	if _, err := admin.ExecContext(t.Context(), "UPDATE queue_entries SET created_at = $1, updated_at = $1 WHERE work_item_id = $2", now.Add(-time.Minute), thirdIssue.WorkItemID); err != nil {
 		t.Fatal(err)
 	}
 	claim.SessionID = "lower-attempt-3b-third-project-invalidates"
@@ -1268,10 +1271,19 @@ func TestRankedShortlistEqualRankABCWithLateBudgetRefusal(t *testing.T) {
 	if _, err := admin.ExecContext(t.Context(), "UPDATE issues SET native_created_at = $1 WHERE native_id = $2", now, localA.WorkItemID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := admin.ExecContext(t.Context(), "UPDATE queue_entries SET created_at = $1, updated_at = $1 WHERE work_item_id = $2", now, localA.WorkItemID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := admin.ExecContext(t.Context(), "UPDATE issues SET native_created_at = $1 WHERE native_id = $2", now.Add(time.Minute), foreignB.WorkItemID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := admin.ExecContext(t.Context(), "UPDATE queue_entries SET created_at = $1, updated_at = $1 WHERE work_item_id = $2", now.Add(time.Minute), foreignB.WorkItemID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := admin.ExecContext(t.Context(), "UPDATE issues SET native_created_at = $1 WHERE native_id = $2", now.Add(2*time.Minute), localC.WorkItemID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.ExecContext(t.Context(), "UPDATE queue_entries SET created_at = $1, updated_at = $1 WHERE work_item_id = $2", now.Add(2*time.Minute), localC.WorkItemID); err != nil {
 		t.Fatal(err)
 	}
 	setMonthlyBudgetFixture(t, local, false, budget.MonthlyPolicy{Enabled: true, Mode: budget.HardStop, TotalMicros: new(int64(0))})

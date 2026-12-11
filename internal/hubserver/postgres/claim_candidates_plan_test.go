@@ -404,10 +404,16 @@ func TestRankedCandidateShortlistPlanGuard(t *testing.T) {
 		if _, err := admin.ExecContext(ctx, `UPDATE issues SET native_created_at = $1 WHERE organization_id = $2 AND project_id = 'prj_plan_01' AND native_id = 'wi_prj_plan_01_49'`, now.Add(-2*time.Minute), org); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := admin.ExecContext(ctx, `UPDATE queue_entries SET created_at = $1 WHERE organization_id = $2 AND project_id = 'prj_plan_01' AND work_item_id = 'wi_prj_plan_01_49'`, now.Add(-2*time.Minute), org); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := admin.ExecContext(ctx, `UPDATE issue_claim_facts SET dispatch_wait_since = $1 WHERE organization_id = $2 AND project_id = 'prj_plan_01' AND work_item_id = 'wi_prj_plan_01_50'`, now.Add(-120*time.Hour), org); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := admin.ExecContext(ctx, `UPDATE issues SET native_created_at = $1 WHERE organization_id = $2 AND project_id = 'prj_plan_01' AND native_id = 'wi_prj_plan_01_50'`, now.Add(-1*time.Minute), org); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `UPDATE queue_entries SET created_at = $1 WHERE organization_id = $2 AND project_id = 'prj_plan_01' AND work_item_id = 'wi_prj_plan_01_50'`, now.Add(-1*time.Minute), org); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE issue_claim_facts, issues`); err != nil {
@@ -484,14 +490,16 @@ func TestRankedCandidateShortlistPlanGuard(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = tx.Rollback(ctx) }()
 		if _, err := tx.Exec(ctx, `SELECT set_config('detent.organization_id', $1, true)`, string(org)); err != nil {
+			_ = tx.Rollback(ctx)
 			t.Fatal(err)
 		}
 		var raw string
 		if err := tx.QueryRow(ctx, `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) `+postgres.OrganizationBoardWatermarkSQL, string(org)).Scan(&raw); err != nil {
+			_ = tx.Rollback(ctx)
 			t.Fatal(err)
 		}
+		_ = tx.Rollback(ctx)
 		var plans []struct {
 			Plan map[string]any `json:"Plan"`
 		}
@@ -520,6 +528,182 @@ func TestRankedCandidateShortlistPlanGuard(t *testing.T) {
 		}
 		if totalExamined > 5 {
 			t.Fatalf("OrganizationBoardWatermarkSQL examined %.0f rows across 40 projects (max 5)\n%s", totalExamined, raw)
+		}
+		var beforeQueue, afterQueue int64
+		if err := repo.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			beforeQueue, err = r.OrganizationBoardWatermark(ctx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `UPDATE queue_entries SET priority_override = 0 WHERE organization_id = $1 AND project_id = 'prj_plan_03' AND work_item_id = 'wi_prj_plan_03_1'`, org); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			afterQueue, err = r.OrganizationBoardWatermark(ctx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if afterQueue <= beforeQueue {
+			t.Fatalf("OrganizationBoardWatermark did not advance on queue priority promotion: before=%d after=%d", beforeQueue, afterQueue)
+		}
+		tx1, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx1.Rollback(ctx) }()
+		if _, err := tx1.Exec(ctx, `SELECT set_config('detent.organization_id', $1, true)`, string(org)); err != nil {
+			t.Fatal(err)
+		}
+		tx2, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx2.Rollback(ctx) }()
+		if _, err := tx2.Exec(ctx, `SELECT set_config('detent.organization_id', $1, true)`, string(org)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx1.Exec(ctx, `UPDATE projects SET scheduling_rank = 1 WHERE organization_id = $1 AND id = 'prj_plan_03'`, org); err != nil {
+			t.Fatal(err)
+		}
+		tx2Done := make(chan error, 1)
+		go func() {
+			_, err := tx2.Exec(ctx, `UPDATE projects SET scheduling_rank = 1 WHERE organization_id = $1 AND id = 'prj_plan_04'`, org)
+			tx2Done <- err
+		}()
+		if err := tx1.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var afterTx1 int64
+		if err := repo.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			afterTx1, err = r.OrganizationBoardWatermark(ctx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-tx2Done; err != nil {
+			t.Fatal(err)
+		}
+		if err := tx2.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var afterTx2 int64
+		if err := repo.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			afterTx2, err = r.OrganizationBoardWatermark(ctx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if afterTx2 <= afterTx1 {
+			t.Fatalf("concurrent commit did not advance watermark: afterTx1=%d afterTx2=%d", afterTx1, afterTx2)
+		}
+	})
+
+	t.Run("deep_cursor_state_priority_bounded", func(t *testing.T) {
+		runPlanCheck(t, claimstore.RankedShortlistQuery{
+			RunnerID:             "run_plan",
+			TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
+			ExcludeTargetProject: true,
+			RankCutoffOnly:       true,
+			StatePriority:        []string{"Todo"},
+			AvailableAt:          now,
+			After: claimstore.RankedShortlistCursor{
+				ProjectRank:   1,
+				PreferredRank: 1,
+				LaneRank:      3,
+				Priority:      3,
+				Created:       now,
+				StateRank:     1,
+				Rank:          "000040",
+				ProjectID:     "prj_plan_38",
+				WorkItemID:    "wi_prj_plan_38_40",
+			},
+			Limit: 1,
+		}, 200, 200, 5000)
+	})
+
+	t.Run("positive_sparse_labels_bounded", func(t *testing.T) {
+		if _, err := admin.ExecContext(ctx, `INSERT INTO issue_labels(organization_id,project_id,work_item_id,label)
+			SELECT $1,'prj_plan_'||lpad(p::text,2,'0'),'wi_prj_plan_'||lpad(p::text,2,'0')||'_'||n,'urgent'
+			FROM generate_series(1,39) p, generate_series(1,2) n`, org); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE issue_labels`); err != nil {
+			t.Fatal(err)
+		}
+		runPlanCheck(t, claimstore.RankedShortlistQuery{
+			RunnerID:             "run_plan",
+			TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
+			ExcludeTargetProject: true,
+			RankCutoffOnly:       true,
+			LabelPriority:        []string{"urgent"},
+			AvailableAt:          now,
+			Limit:                32,
+		}, 200, 200, 5000)
+	})
+
+	t.Run("populated_aged_queue_bounded", func(t *testing.T) {
+		if _, err := admin.ExecContext(ctx, `UPDATE issue_claim_facts SET dispatch_wait_since = $1 WHERE organization_id = $2`, now.Add(-96*time.Hour), org); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE issue_claim_facts, queue_entries`); err != nil {
+			t.Fatal(err)
+		}
+		runPlanCheck(t, claimstore.RankedShortlistQuery{
+			RunnerID:             "run_plan",
+			TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
+			ExcludeTargetProject: true,
+			RankCutoffOnly:       true,
+			AvailableAt:          now,
+			Limit:                32,
+		}, 200, 200, 5000)
+	})
+
+	t.Run("state_and_creation_page_size_invariance", func(t *testing.T) {
+		if _, err := admin.ExecContext(ctx, `INSERT INTO project_workflow_states(organization_id,project_id,name,board_rank,dispatchable,terminal)
+			VALUES($1,'prj_plan_01','Ready',1,true,false),($1,'prj_plan_01','Selected',2,true,false)`, org); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `UPDATE issues SET workflow_state_name='Ready',native_created_at=$2 WHERE organization_id=$1 AND project_id='prj_plan_01' AND native_id='wi_prj_plan_01_10'`, org, now.Add(-10*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `UPDATE queue_entries SET state='Ready',priority_override=2 WHERE organization_id=$1 AND project_id='prj_plan_01' AND work_item_id='wi_prj_plan_01_10'`, org); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `UPDATE issues SET workflow_state_name='Selected' WHERE organization_id=$1 AND project_id='prj_plan_01' AND native_id='wi_prj_plan_01_20'`, org); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `UPDATE queue_entries SET state='Selected',priority_override=0 WHERE organization_id=$1 AND project_id='prj_plan_01' AND work_item_id='wi_prj_plan_01_20'`, org); err != nil {
+			t.Fatal(err)
+		}
+		var page1, page50 claimstore.RankedShortlistPage
+		if err := repo.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			q := claimstore.RankedShortlistQuery{
+				RunnerID:             "run_plan",
+				TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
+				ExcludeTargetProject: true,
+				RankCutoffOnly:       true,
+				StatePriority:        []string{"Ready", "Selected", "Todo"},
+				AvailableAt:          now,
+				Limit:                1,
+			}
+			if page1, err = r.RankedCandidateShortlist(ctx, q); err != nil {
+				return err
+			}
+			q.Limit = 50
+			page50, err = r.RankedCandidateShortlist(ctx, q)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(page1.Items) != 1 || len(page50.Items) == 0 || page1.Items[0].WorkItemID != page50.Items[0].WorkItemID {
+			t.Fatalf("page-size invariance broken: limit=1 got %+v, limit=50[0] got %+v", page1.Items, page50.Items[:min(1, len(page50.Items))])
 		}
 	})
 }
