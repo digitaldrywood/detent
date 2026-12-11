@@ -1048,12 +1048,12 @@ func hasWorktreeEntriesInRoot(dirRoot *os.Root, relPath string) bool {
 	if err != nil {
 		return true
 	}
-	defer func() { _ = f.Close() }()
-	entries, err := f.Readdirnames(1)
-	if errors.Is(err, io.EOF) {
-		return false
+	entries, readErr := f.Readdirnames(1)
+	closeErr := f.Close()
+	if errors.Is(readErr, io.EOF) {
+		return closeErr != nil
 	}
-	if err != nil {
+	if readErr != nil || closeErr != nil {
 		return true
 	}
 	return len(entries) > 0
@@ -1062,7 +1062,12 @@ func hasWorktreeEntriesInRoot(dirRoot *os.Root, relPath string) bool {
 func removeRootContents(dirRoot *os.Root) error {
 	if info, err := dirRoot.Stat("."); err == nil {
 		if perm := info.Mode().Perm(); perm&0o700 != 0o700 {
-			_ = dirRoot.Chmod(".", perm|0o700)
+			if err := dirRoot.Chmod(".", perm|0o700); err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
 		}
 	}
 	f, err := dirRoot.Open(".")
