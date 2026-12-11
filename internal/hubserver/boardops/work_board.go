@@ -148,18 +148,31 @@ func (s *Service) WorkBoard(c echo.Context) error {
 	if err != nil {
 		return s.deps.NativeAPIError(c, err)
 	}
-	view, err := s.ReadWorkBoardFor(ctx, credential, c.Param("organization"), request)
+	organization := c.Param("organization")
+	if !s.canReadWorkBoard(credential, organization) {
+		return s.deps.NativeAPIError(c, hubapi.NativeNotFound())
+	}
+	encoding := boardview.NegotiateEncoding(c.Request())
+	if encoding == boardview.EncodingUnacceptable {
+		boardview.WriteNotAcceptable(c.Response())
+		return nil
+	}
+	view, err := s.ReadWorkBoardFor(ctx, credential, organization, request)
 	if err != nil {
 		return s.deps.NativeAPIError(c, err)
 	}
 	if view.Compact != nil {
-		return boardview.Respond(c.Response(), c.Request(), http.StatusOK, view.Compact)
+		return boardview.RespondWithEncoding(c.Response(), c.Request(), http.StatusOK, view.Compact, encoding)
 	}
-	return boardview.Respond(c.Response(), c.Request(), http.StatusOK, view)
+	return boardview.RespondWithEncoding(c.Response(), c.Request(), http.StatusOK, view, encoding)
+}
+
+func (s *Service) canReadWorkBoard(credential hubapi.APICredential, organization string) bool {
+	return organization == s.deps.AppOrganizationID() && credential.Scope != hubapi.APIScopeWorker && credential.Runner.RunnerID == ""
 }
 
 func (s *Service) ReadWorkBoardFor(ctx context.Context, credential hubapi.APICredential, organization string, request WorkBoardRequest) (WorkBoardView, error) {
-	if organization != s.deps.AppOrganizationID() || credential.Scope == hubapi.APIScopeWorker || credential.Runner.RunnerID != "" {
+	if !s.canReadWorkBoard(credential, organization) {
 		return WorkBoardView{}, hubapi.NativeNotFound()
 	}
 	if s.deps.TenantRepository == nil {

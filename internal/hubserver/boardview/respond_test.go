@@ -58,8 +58,8 @@ func TestRespondCompressesWhenTheClientAcceptsGzip(t *testing.T) {
 				t.Fatal(err)
 			}
 			if test.status != 0 {
-				if recorder.Code != test.status || recorder.Body.Len() != 0 {
-					t.Fatalf("status %d with %d body bytes, want %d and no body", recorder.Code, recorder.Body.Len(), test.status)
+				if recorder.Code != test.status || recorder.Body.Len() != 0 || recorder.Header().Get("Vary") != "Accept-Encoding" {
+					t.Fatalf("status %d with %d body bytes headers %v, want %d and no body with Vary: Accept-Encoding", recorder.Code, recorder.Body.Len(), recorder.Header(), test.status)
 				}
 				return
 			}
@@ -125,5 +125,36 @@ func TestAcceptedCodingsAllocsConstant(t *testing.T) {
 	}
 	if largeAllocs != smallAllocs {
 		t.Fatalf("allocs grew with token count: 10 tokens = %.1f allocs, 10000 tokens = %.1f allocs", smallAllocs, largeAllocs)
+	}
+}
+
+type countingMarshaler struct {
+	calls int
+}
+
+func (m *countingMarshaler) MarshalJSON() ([]byte, error) {
+	m.calls++
+	return []byte(`{"ok":true}`), nil
+}
+
+func TestRespondSkipsEncodingWhenUnacceptable(t *testing.T) {
+	t.Parallel()
+	for _, accept := range []string{"identity;q=0", "*;q=0", "gzip;q=0, identity;q=0"} {
+		t.Run(accept, func(t *testing.T) {
+			t.Parallel()
+			request := httptest.NewRequest(http.MethodGet, "/work-board", nil)
+			request.Header.Set("Accept-Encoding", accept)
+			recorder := httptest.NewRecorder()
+			value := &countingMarshaler{}
+			if err := Respond(recorder, request, http.StatusOK, value); err != nil {
+				t.Fatal(err)
+			}
+			if recorder.Code != http.StatusNotAcceptable || recorder.Body.Len() != 0 || recorder.Header().Get("Vary") != "Accept-Encoding" {
+				t.Fatalf("status=%d body=%d headers=%v", recorder.Code, recorder.Body.Len(), recorder.Header())
+			}
+			if value.calls != 0 {
+				t.Fatalf("MarshalJSON calls = %d, want 0", value.calls)
+			}
+		})
 	}
 }
