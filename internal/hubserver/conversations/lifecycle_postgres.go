@@ -271,7 +271,11 @@ func (c *ConversationService) normalizeRestartConversationBatchPG(ctx context.Co
 		more = more || commands.Next != ""
 
 		execution := stored.Execution
-		if before.IsZero() || execution.UpdatedAt.Before(before) {
+		executionUpdatedAt := execution.UpdatedAt
+		if executionUpdatedAt.IsZero() {
+			executionUpdatedAt = stored.UpdatedAt
+		}
+		if before.IsZero() || executionUpdatedAt.Before(before) {
 			normalized := conversation.NormalizeExecutionValue(execution)
 			if normalized.Status != execution.Status {
 				normalized.UpdatedAt = now
