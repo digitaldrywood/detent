@@ -39,6 +39,7 @@ func TestReleaseValidateSpritesPublishesPlatformStatus(t *testing.T) {
 	allExpired := map[string]string{}
 	allNearCutoff := map[string]string{}
 	mixedFreshAndExpired := map[string]string{}
+	cachedLintBuildExpiredNonWindows := map[string]string{}
 	for _, mode := range allModes {
 		allExpired[mode] = expiredAt
 		allNearCutoff[mode] = nearCutoffAt
@@ -47,7 +48,17 @@ func TestReleaseValidateSpritesPublishesPlatformStatus(t *testing.T) {
 		} else {
 			mixedFreshAndExpired[mode] = freshAt
 		}
+		if mode == "full-1" {
+			cachedLintBuildExpiredNonWindows[mode] = expiredAt
+		} else {
+			cachedLintBuildExpiredNonWindows[mode] = nearCutoffAt
+		}
 	}
+	mixedFreshAndExpiredWithPlatform := append(statusesFor(mixedFreshAndExpired), map[string]any{
+		"context":    "platform-full-ci",
+		"state":      "success",
+		"created_at": freshAt,
+	})
 	allNearCutoffWithPlatform := append(statusesFor(allNearCutoff), map[string]any{
 		"context":    "platform-full-ci",
 		"state":      "success",
@@ -108,10 +119,20 @@ func TestReleaseValidateSpritesPublishesPlatformStatus(t *testing.T) {
 			wantScriptFailed: true,
 		},
 		{
-			name:             "fresh green lane statuses are skipped while expired lanes rerun",
+			name:             "fresh green lane statuses with fresh platform status are skipped while expired lanes rerun without renewing platform status",
 			branch:           "release/v1.2",
-			existingStatuses: statusesFor(mixedFreshAndExpired),
+			existingStatuses: mixedFreshAndExpiredWithPlatform,
 			wantRunModes:     []string{"lint-build"},
+			wantContext:      "scheduled-full-ci",
+			wantState:        "success",
+			wantPostPlatform: false,
+			wantDispatch:     true,
+		},
+		{
+			name:             "cached lint-build with expired non-Windows lane and no fresh platform status reruns all lanes before publishing",
+			branch:           "release/v1.2",
+			existingStatuses: statusesFor(cachedLintBuildExpiredNonWindows),
+			wantRunModes:     allModes,
 			wantContext:      "scheduled-full-ci",
 			wantState:        "success",
 			wantPostPlatform: true,

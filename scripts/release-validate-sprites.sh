@@ -54,14 +54,7 @@ platform_fresh=0
 if printf '%s\n' "$passed_lanes" | grep -Fxq "platform-full-ci"; then
   platform_fresh=1
 fi
-fresh_lane_count=0
-for idx in "${!sprites[@]}"; do
-  lane_ctx="sprite-ci/${modes[$idx]}"
-  if printf '%s\n' "$passed_lanes" | grep -Fxq "$lane_ctx"; then
-    fresh_lane_count=$((fresh_lane_count + 1))
-  fi
-done
-if [ "$platform_fresh" -eq 0 ] && [ "$fresh_lane_count" -eq "${#sprites[@]}" ]; then
+if [ "$platform_fresh" -eq 0 ]; then
   passed_lanes=""
 fi
 echo "Fan-out validating $branch @ $sha across 6 Sprites:"
