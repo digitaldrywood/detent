@@ -537,7 +537,7 @@ describe("PrioritySettings", () => {
     );
   });
 
-  it("reloads, toasts, and announces when project rank returns 409 conflict", async () => {
+  it("reloads, toasts, and announces reloaded position and preserves focus when project rank returns 409 conflict", async () => {
     const toastSpy = vi.spyOn(toastManager, "add");
     harness({ rankOutcome: "conflict" });
 
@@ -545,7 +545,11 @@ describe("PrioritySettings", () => {
       name: "Project scheduling priority order",
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Move Alpha down" }));
+    const moveAlphaDown = screen.getByRole("button", {
+      name: "Move Alpha down",
+    });
+    moveAlphaDown.focus();
+    fireEvent.click(moveAlphaDown);
 
     await waitFor(() => {
       expect(toastSpy).toHaveBeenCalledWith(
@@ -557,7 +561,12 @@ describe("PrioritySettings", () => {
     });
     expect(
       screen.getByRole("status", { name: "Scheduling status" }).textContent,
-    ).toContain("Project order changed elsewhere. Reloaded latest order.");
+    ).toContain(
+      "Project order changed elsewhere. Alpha is now at position 3 of 3.",
+    );
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Move Alpha up" }),
+    );
   });
 
   it("reorders projects via keyboard Space + ArrowDown + Space on the drag handle", async () => {
@@ -681,7 +690,7 @@ describe("PrioritySettings", () => {
     const deferredRank = createDeferredResponse();
     let applyRank!: () => Response;
     const deferredFleet1 = createDeferredResponse();
-    let applyFleet1!: () => Response;
+    let staleFleet1Response!: Response;
     let fleetCall = 0;
 
     const { routingWrites } = harness({
@@ -692,7 +701,7 @@ describe("PrioritySettings", () => {
       onFleetGet: (callIndex, defaultResponse) => {
         fleetCall = callIndex;
         if (callIndex === 2) {
-          applyFleet1 = defaultResponse;
+          staleFleet1Response = defaultResponse();
           return deferredFleet1.promise;
         }
         return defaultResponse();
@@ -715,6 +724,14 @@ describe("PrioritySettings", () => {
       expect(fleetCall).toBe(2);
     });
 
+    expect(
+      (
+        screen.getByRole("button", {
+          name: "Add project to Alpha Dedicated",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+
     fireEvent.click(
       screen.getByRole("button", { name: "Remove Beta from Shared Worker" }),
     );
@@ -730,7 +747,7 @@ describe("PrioritySettings", () => {
     });
 
     await act(async () => {
-      deferredFleet1.resolve(applyFleet1());
+      deferredFleet1.resolve(staleFleet1Response);
       deferredRank.resolve(applyRank());
     });
 
@@ -743,16 +760,18 @@ describe("PrioritySettings", () => {
     });
     const sharedCard = screen.getByTestId("runner-assignment-run_shared");
     expect(within(sharedCard).getAllByText("Dedicated").length).toBeGreaterThan(0);
+    expect(within(sharedCard).queryByText("Assigned (2)")).toBeNull();
   });
 
-  it("retries uncertain routing PUT with the exact same idempotency_key and payload", async () => {
-    let failOnce = true;
+  it("keeps per-runner uncertain retries independent and retries inside scope dialog with the same idempotency_key", async () => {
+    const user = userEvent.setup();
+    const failRunners = new Set(["run_dedicated", "run_shared", "run_failover"]);
     const { routingWrites } = harness({
-      onRoutingPut: (_runnerId, _body, defaultApply) => {
-        if (failOnce) {
-          failOnce = false;
+      onRoutingPut: (runnerId, _body, defaultApply) => {
+        if (failRunners.has(runnerId)) {
+          failRunners.delete(runnerId);
           return new Response(
-            JSON.stringify({ code: "unavailable", message: "Lost ack" }),
+            JSON.stringify({ code: "unavailable", message: `Lost ack ${runnerId}` }),
             { status: 503 },
           );
         }
@@ -763,28 +782,188 @@ describe("PrioritySettings", () => {
     await screen.findByTestId("runner-assignment-run_shared");
 
     fireEvent.click(
-      screen.getByRole("button", {
-        name: "Slot limit for Alpha on Shared Worker: Inherits 6 · eff. 2",
-      }),
+      screen.getByRole("button", { name: "Remove Alpha from Alpha Dedicated" }),
     );
-    const input = await screen.findByLabelText("Project slot limit");
-    fireEvent.change(input, { target: { value: "2" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Remove Beta from Shared Worker" }),
+    );
 
-    const retryButton = await screen.findByRole("button", {
+    const retryDedicated = await screen.findByRole("button", {
+      name: "Retry save for Alpha Dedicated",
+    });
+    const retryShared = await screen.findByRole("button", {
+      name: "Retry save for Shared Worker",
+    });
+    expect(routingWrites).toHaveLength(2);
+    const dedicatedKey = routingWrites.find((w) => w.runnerId === "run_dedicated")!
+      .body.idempotency_key;
+    const sharedKey = routingWrites.find((w) => w.runnerId === "run_shared")!
+      .body.idempotency_key;
+
+    fireEvent.click(retryDedicated);
+    await waitFor(() => {
+      expect(routingWrites).toHaveLength(3);
+    });
+    expect(routingWrites[2]!.runnerId).toBe("run_dedicated");
+    expect(routingWrites[2]!.body.idempotency_key).toBe(dedicatedKey);
+    expect(
+      screen.getByRole("button", { name: "Retry save for Shared Worker" }),
+    ).toBe(retryShared);
+
+    fireEvent.click(retryShared);
+    await waitFor(() => {
+      expect(routingWrites).toHaveLength(4);
+    });
+    expect(routingWrites[3]!.runnerId).toBe("run_shared");
+    expect(routingWrites[3]!.body.idempotency_key).toBe(sharedKey);
+
+    await user.click(
+      screen.getByRole("combobox", { name: "Scope for Org Failover" }),
+    );
+    await user.click(
+      await screen.findByRole("option", { name: "Selected projects" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Select projects for Org Failover",
+    });
+    await user.click(within(dialog).getByRole("button", { name: "Save scope" }));
+
+    const dialogRetry = await within(dialog).findByRole("button", {
       name: "Retry save",
     });
-    expect(routingWrites).toHaveLength(1);
-    const firstKey = routingWrites[0]!.body.idempotency_key;
-    expect(typeof firstKey).toBe("string");
+    const dialogKey = routingWrites[4]!.body.idempotency_key;
+    await user.click(dialogRetry);
 
-    fireEvent.click(retryButton);
+    await waitFor(() => {
+      expect(routingWrites).toHaveLength(6);
+    });
+    expect(routingWrites[5]!.runnerId).toBe("run_failover");
+    expect(routingWrites[5]!.body.idempotency_key).toBe(dialogKey);
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Select projects for Org Failover" }),
+      ).toBeNull();
+    });
+  });
+
+  it("handles routing 409 conflict without falsely claiming saved and rebinds scope dialog to refreshed revision", async () => {
+    const user = userEvent.setup();
+    let conflictDedicated = true;
+    let failFleetAfterDedicatedConflict = true;
+    let conflictFailoverOnce = true;
+
+    const { routingWrites } = harness({
+      onRoutingPut: (runnerId, _body, defaultApply) => {
+        if (runnerId === "run_dedicated" && conflictDedicated) {
+          conflictDedicated = false;
+          return new Response(
+            JSON.stringify({ code: "revision_conflict", message: "conflict" }),
+            { status: 409 },
+          );
+        }
+        if (runnerId === "run_failover" && conflictFailoverOnce) {
+          conflictFailoverOnce = false;
+          return new Response(
+            JSON.stringify({ code: "revision_conflict", message: "conflict" }),
+            { status: 409 },
+          );
+        }
+        return defaultApply();
+      },
+      onFleetGet: (callIndex, defaultResponse) => {
+        if (callIndex === 2 && failFleetAfterDedicatedConflict) {
+          failFleetAfterDedicatedConflict = false;
+          return new Response(
+            JSON.stringify({ code: "unavailable", message: "Fleet read failed" }),
+            { status: 500 },
+          );
+        }
+        if (callIndex === 3) {
+          const response = defaultResponse();
+          return response.json().then((payload: FleetResponse) => {
+            const bumped = {
+              ...payload,
+              runners: payload.runners.map((runner) =>
+                runner.id === "run_failover"
+                  ? { ...runner, revision: 9 }
+                  : runner,
+              ),
+            };
+            return new Response(JSON.stringify(bumped));
+          });
+        }
+        return defaultResponse();
+      },
+    });
+
+    await screen.findByTestId("runner-assignment-run_dedicated");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Remove Alpha from Alpha Dedicated" }),
+    );
+    await screen.findByText(
+      "Runner settings changed elsewhere and could not be reloaded. Try again.",
+    );
+    expect(
+      screen.queryByText(
+        "Runner changes were saved, but the latest runner state could not be refreshed.",
+      ),
+    ).toBeNull();
+
+    await user.click(
+      screen.getByRole("combobox", { name: "Scope for Org Failover" }),
+    );
+    await user.click(
+      await screen.findByRole("option", { name: "Selected projects" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Select projects for Org Failover",
+    });
+    await user.click(within(dialog).getByRole("button", { name: "Save scope" }));
 
     await waitFor(() => {
       expect(routingWrites).toHaveLength(2);
     });
-    expect(routingWrites[1]!.body.idempotency_key).toBe(firstKey);
-    expect(routingWrites[1]!.body).toEqual(routingWrites[0]!.body);
+    expect(routingWrites[1]!.body.expected_revision).toBe(3);
+
+    await user.click(within(dialog).getByRole("button", { name: "Save scope" }));
+    await waitFor(() => {
+      expect(routingWrites).toHaveLength(3);
+    });
+    expect(routingWrites[2]!.body.expected_revision).toBe(9);
+  });
+
+  it("informs user when Hub leaves rank override inherited instead of falsely claiming an explicit pin", async () => {
+    const toastSpy = vi.spyOn(toastManager, "add");
+    harness({
+      onRoutingPut: () => new Response(JSON.stringify({ ok: true })),
+    });
+
+    await screen.findByTestId("runner-assignment-run_shared");
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Priority override for Alpha on Shared Worker: Org order (#1)",
+      }),
+    );
+    const input = await screen.findByLabelText("Runner priority rank");
+    fireEvent.change(input, { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "info",
+          title:
+            "Rank 0 matches the current organization priority, so Alpha remains inherited.",
+        }),
+      );
+    });
+    expect(
+      screen.getByRole("status", { name: "Scheduling status" }).textContent,
+    ).toContain(
+      "Rank 0 matches the current organization priority, so Alpha remains inherited.",
+    );
   });
 
   it("separates successful routing PUT from failed GET refresh and retries GET only", async () => {
@@ -817,6 +996,13 @@ describe("PrioritySettings", () => {
         "Runner changes were saved, but the latest runner state could not be refreshed.",
       ),
     ).toBeTruthy();
+    expect(
+      (
+        screen.getByRole("button", {
+          name: "Remove Alpha from Alpha Dedicated",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
 
     fireEvent.click(refreshButton);
 
