@@ -3,6 +3,7 @@ package hubserver
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -107,7 +108,7 @@ func (s *Service) normalizeMemberAssignees(ctx context.Context, organization tra
 	}
 	normalized := make([]string, len(assignees))
 	copy(normalized, assignees)
-	_ = s.AccessRead(ctx, organization, func(r tenantstore.Reader) error {
+	if err := s.AccessRead(ctx, organization, func(r tenantstore.Reader) error {
 		for i, raw := range normalized {
 			trimmed := strings.TrimSpace(raw)
 			if trimmed == "" || strings.Contains(trimmed, "@") {
@@ -119,7 +120,9 @@ func (s *Service) normalizeMemberAssignees(ctx context.Context, organization tra
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		slog.WarnContext(ctx, "normalize member assignees lookup failed", "organization_id", organization, "error", err)
+	}
 	return normalized
 }
 
