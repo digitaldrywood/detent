@@ -3,12 +3,14 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"io/fs"
 	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -31,6 +33,7 @@ type Config struct {
 var ErrConnectionConfig = errors.New("PostgreSQL requires an explicit host, port, database, user and TLS mode without session overrides or credential discovery")
 var ErrMigrationRole = errors.New("PostgreSQL migration role must have separate unprivileged authority")
 var ErrSchema = errors.New("PostgreSQL schema does not match this Detent version")
+var errMigrationSessionLost = errors.New("PostgreSQL migration session lost")
 
 func Open(ctx context.Context, cfg Config, migrations fs.FS) (*Repository, error) {
 	if err := ctx.Err(); err != nil {
@@ -77,12 +80,33 @@ func nativeConfig(connection pgtransport.Connection, role string) (*pgxpool.Conf
 	return config, nil
 }
 
-func openPool(connection pgtransport.Connection, role string) (*sql.DB, error) {
+type singleSessionConnector struct {
+	base      driver.Connector
+	connected atomic.Bool
+}
+
+func (c *singleSessionConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	if !c.connected.CompareAndSwap(false, true) {
+		return nil, errMigrationSessionLost
+	}
+	return c.base.Connect(ctx)
+}
+
+func (c *singleSessionConnector) Driver() driver.Driver {
+	return c.base.Driver()
+}
+
+func openMigrationPool(connection pgtransport.Connection, role string) (*sql.DB, error) {
 	config, err := nativeConfig(connection, role)
 	if err != nil {
 		return nil, err
 	}
-	return stdlib.OpenDB(*config.ConnConfig), nil
+	pool := sql.OpenDB(&singleSessionConnector{base: stdlib.GetConnector(*config.ConnConfig)})
+	pool.SetMaxOpenConns(1)
+	pool.SetMaxIdleConns(1)
+	pool.SetConnMaxLifetime(0)
+	pool.SetConnMaxIdleTime(0)
+	return pool, nil
 }
 
 func ValidateSchema(ctx context.Context, pool *pgxpool.Pool, migrations fs.FS) error {
@@ -201,17 +225,19 @@ func validateSchema(ctx context.Context, pool *sql.DB, migrations fs.FS) error {
 	return nil
 }
 
-func Migrate(ctx context.Context, connection pgtransport.Connection, migrations fs.FS, sources ...ConversationHistoryImportSource) (result error) {
+func Migrate(ctx context.Context, connection pgtransport.Connection, migrations fs.FS, sources ...ConversationHistoryImportSource) error {
+	return migrate(ctx, connection, migrations, nil, sources...)
+}
+
+func migrate(ctx context.Context, connection pgtransport.Connection, migrations fs.FS, beforeDrop func(context.Context) error, sources ...ConversationHistoryImportSource) (result error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	pool, err := openPool(connection, MigrationRoleName)
+	pool, err := openMigrationPool(connection, MigrationRoleName)
 	if err != nil {
 		return err
 	}
 	defer func() { result = errors.Join(result, pool.Close()) }()
-	pool.SetMaxOpenConns(1)
-	pool.SetMaxIdleConns(1)
 	var allowed bool
 	err = pool.QueryRowContext(ctx, `SELECT pg_has_role(session_user, $1, 'MEMBER')
 		AND NOT pg_has_role(session_user, $2, 'MEMBER')
@@ -241,7 +267,7 @@ func Migrate(ctx context.Context, connection pgtransport.Connection, migrations 
 	if err != nil {
 		return err
 	}
-	if err := dropInvalidMigrationIndexes(ctx, pool, provider, migrations); err != nil {
+	if err := dropInvalidMigrationIndexes(ctx, pool, provider, migrations, beforeDrop); err != nil {
 		return mapError(ctx, err)
 	}
 	if len(sources) > 0 {
@@ -298,10 +324,11 @@ func acquireMigrationLock(ctx context.Context, pool *sql.DB) error {
 
 type invalidMigrationIndex struct {
 	schema string
+	table  string
 	name   string
 }
 
-func dropInvalidMigrationIndexes(ctx context.Context, pool *sql.DB, provider *goose.Provider, migrations fs.FS) error {
+func dropInvalidMigrationIndexes(ctx context.Context, pool *sql.DB, provider *goose.Provider, migrations fs.FS, beforeDrop func(context.Context) error) error {
 	indexes, err := invalidMigrationIndexes(ctx, pool)
 	if err != nil || len(indexes) == 0 {
 		return err
@@ -310,10 +337,21 @@ func dropInvalidMigrationIndexes(ctx context.Context, pool *sql.DB, provider *go
 	if err != nil || len(pending) == 0 {
 		return err
 	}
+	var targets []invalidMigrationIndex
 	for _, index := range indexes {
-		if _, ok := pending[index]; !ok {
-			continue
+		if _, ok := pending[index]; ok {
+			targets = append(targets, index)
 		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	if beforeDrop != nil {
+		if err := beforeDrop(ctx); err != nil {
+			return err
+		}
+	}
+	for _, index := range targets {
 		var statement strings.Builder
 		statement.WriteString("DROP INDEX CONCURRENTLY IF EXISTS ")
 		statement.WriteString(pgx.Identifier{index.schema, index.name}.Sanitize())
@@ -369,7 +407,7 @@ func concurrentIndexesInMigrationUp(migrationSQL string) []invalidMigrationIndex
 		if j+2 < len(tokens) && isSQLKeyword(tokens[j], "if") && isSQLKeyword(tokens[j+1], "not") && isSQLKeyword(tokens[j+2], "exists") {
 			j += 3
 		}
-		if j >= len(tokens) || isSQLKeyword(tokens[j], "on") {
+		if j >= len(tokens) || isSQLKeyword(tokens[j], "on") || !isSQLIdentifier(tokens[j]) {
 			continue
 		}
 		name := tokens[j].value
@@ -381,14 +419,19 @@ func concurrentIndexesInMigrationUp(migrationSQL string) []invalidMigrationIndex
 		if j < len(tokens) && isSQLKeyword(tokens[j], "only") {
 			j++
 		}
-		if j >= len(tokens) {
+		if j >= len(tokens) || !isSQLIdentifier(tokens[j]) {
 			continue
 		}
 		schema := "public"
+		table := tokens[j].value
 		if j+2 < len(tokens) && !tokens[j+1].quoted && tokens[j+1].value == "." {
+			if !isSQLIdentifier(tokens[j+2]) {
+				continue
+			}
 			schema = tokens[j].value
+			table = tokens[j+2].value
 		}
-		indexes = append(indexes, invalidMigrationIndex{schema: schema, name: name})
+		indexes = append(indexes, invalidMigrationIndex{schema: schema, table: table, name: name})
 	}
 	return indexes
 }
@@ -415,6 +458,10 @@ func migrationUpSection(migrationSQL string) string {
 
 func isSQLKeyword(token sqlToken, keyword string) bool {
 	return !token.quoted && token.value == keyword
+}
+
+func isSQLIdentifier(token sqlToken) bool {
+	return token.quoted || (len(token.value) > 0 && isSQLIdentStart(token.value[0]))
 }
 
 func scanSQLTokens(input string) []sqlToken {
@@ -445,6 +492,29 @@ func scanSQLTokens(input string) []sqlToken {
 					depth--
 					i += 2
 					continue
+				}
+				i++
+			}
+			continue
+		}
+		if (ch == 'e' || ch == 'E') && i+1 < len(input) && input[i+1] == '\'' {
+			i += 2
+			for i < len(input) {
+				if input[i] == '\\' {
+					if i+1 < len(input) {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				if input[i] == '\'' {
+					if i+1 < len(input) && input[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
 				}
 				i++
 			}
@@ -540,9 +610,10 @@ func isSQLIdentPart(ch byte) bool {
 }
 
 func invalidMigrationIndexes(ctx context.Context, pool *sql.DB) (indexes []invalidMigrationIndex, err error) {
-	rows, err := pool.QueryContext(ctx, `SELECT n.nspname, c.relname
+	rows, err := pool.QueryContext(ctx, `SELECT n.nspname, t.relname, c.relname
 		FROM pg_catalog.pg_index i
 		JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+		JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
 		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 		WHERE NOT i.indisvalid
 		  AND c.relkind = 'i'
@@ -557,7 +628,7 @@ func invalidMigrationIndexes(ctx context.Context, pool *sql.DB) (indexes []inval
 			  WHERE p.datname = current_database()
 			    AND p.index_relid = i.indexrelid
 		  )
-		ORDER BY n.nspname, c.relname`, MigrationRoleName)
+		ORDER BY n.nspname, t.relname, c.relname`, MigrationRoleName)
 	if err != nil {
 		return nil, err
 	}
@@ -566,7 +637,7 @@ func invalidMigrationIndexes(ctx context.Context, pool *sql.DB) (indexes []inval
 	}()
 	for rows.Next() {
 		var index invalidMigrationIndex
-		if err := rows.Scan(&index.schema, &index.name); err != nil {
+		if err := rows.Scan(&index.schema, &index.table, &index.name); err != nil {
 			return nil, err
 		}
 		indexes = append(indexes, index)

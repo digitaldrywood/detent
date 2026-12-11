@@ -336,6 +336,61 @@ func TestRecoveryInterruptedConcurrentIndexMigration(t *testing.T) {
 			}
 		})
 	}
+	t.Run("20261106233046 same name invalid index on another table", func(t *testing.T) {
+		t.Parallel()
+		const targetVersion int64 = 20261106233046
+		const targetIndex = "runner_audit_dispositions_review_lookup"
+		admin := template.Database(t)
+		migration := roleConnection(t, template, admin, postgres.MigrationRoleName)
+		before := migrationsBeforeVersion(t, allFiles, targetVersion)
+		through := migrationsThroughVersion(t, allFiles, targetVersion)
+		if err := postgres.Migrate(t.Context(), migration, before); err != nil {
+			t.Fatal(err)
+		}
+
+		admin.SetMaxOpenConns(3)
+		interruptConcurrentIndexBuild(t, admin, targetIndex, func(ctx context.Context) error {
+			conn, err := admin.Conn(ctx)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = conn.Close() }()
+			if _, err := conn.ExecContext(ctx, "SET ROLE "+postgres.MigrationRoleName); err != nil {
+				return err
+			}
+			_, err = conn.ExecContext(ctx, "CREATE INDEX CONCURRENTLY "+targetIndex+" ON public.organizations (organization_id)")
+			return err
+		})
+		assertInvalidMigrationIndex(t, admin, targetIndex)
+
+		err := postgres.Migrate(t.Context(), migration, through)
+		var pgerr *pgconn.PgError
+		if !errors.As(err, &pgerr) || pgerr.Code != "42P07" {
+			t.Fatalf("migrate with same-name invalid index on another table = %v, want duplicate_table (42P07)", err)
+		}
+
+		var tableName string
+		var valid bool
+		if err := admin.QueryRowContext(t.Context(), `SELECT t.relname, i.indisvalid
+			FROM pg_index i
+			JOIN pg_class c ON c.oid = i.indexrelid
+			JOIN pg_class t ON t.oid = i.indrelid
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = 'public' AND c.relname = $1`, targetIndex).Scan(&tableName, &valid); err != nil {
+			t.Fatalf("inspect surviving same-name index %s: %v", targetIndex, err)
+		}
+		if tableName != "organizations" || valid {
+			t.Fatalf("same-name index %s: table=%q valid=%t, want table=organizations valid=false", targetIndex, tableName, valid)
+		}
+
+		var applied bool
+		if err := admin.QueryRowContext(t.Context(), "SELECT EXISTS(SELECT 1 FROM goose_db_version WHERE version_id = $1 AND is_applied)", targetVersion).Scan(&applied); err != nil {
+			t.Fatal(err)
+		}
+		if applied {
+			t.Fatalf("migration %d should not be recorded as applied when another table owns the colliding index", targetVersion)
+		}
+	})
 }
 
 func interruptConcurrentIndexBuild(t *testing.T, admin *sql.DB, index string, run func(context.Context) error) {
