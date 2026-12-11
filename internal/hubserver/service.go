@@ -376,6 +376,7 @@ func openRuntimeService(ctx context.Context, cfg Config, startup *startupHealth,
 		workerCancel()
 		close(service.workerDone)
 		service.dashboard = newDashboardDelivery(service)
+		service.dashboard.lazy = true
 		service.ready.Store(true)
 		if startup != nil {
 			startup.auth.Store(service)

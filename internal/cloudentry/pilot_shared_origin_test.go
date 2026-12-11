@@ -925,19 +925,19 @@ func TestSharedOriginPilotAcceptance(t *testing.T) {
 		}
 	})
 
-	pilotStage(t, "capacity refusal keeps ready organizations", func() {
+	pilotStage(t, "additional organizations provision without a process cap", func() {
 		gus := p.browser(t)
 		gus.login("/auth/oidc/start", "user_gus:")
 		created := gus.createOrganization("Gamma")
 		pilotStatus(t, "gus create", created, http.StatusSeeOther)
-		gamma := p.waitState(t, organizationFromLocation(t, created.location), "failed")
-		if gamma.ErrorCode != "capacity" || gamma.ProviderID != "" || p.provider.Creates != 2 {
-			t.Fatalf("capacity refusal = %+v creates=%d", gamma, p.provider.Creates)
+		gamma := p.waitState(t, organizationFromLocation(t, created.location), "ready")
+		if gamma.ProviderID == "" || p.provider.Creates != 3 {
+			t.Fatalf("gamma organization = %+v creates=%d", gamma, p.provider.Creates)
 		}
 		for _, o := range []pilotOrganization{alpha, beta} {
-			pilotStatus(t, "ready organization after refusal", o.owner.get(o.page()), http.StatusOK)
+			pilotStatus(t, "ready organization after third creation", o.owner.get(o.page()), http.StatusOK)
 		}
-		pilotRecord(t, "capacity", map[string]any{"max_tenants": 2, "refused_state": gamma.State, "error_code": gamma.ErrorCode, "provider_calls_for_refused": 0})
+		pilotRecord(t, "capacity", map[string]any{"gamma_state": gamma.State, "provider_organizations_created": p.provider.Creates})
 	})
 
 	pilotStage(t, "owners create projects and entitlements stay separate", func() {

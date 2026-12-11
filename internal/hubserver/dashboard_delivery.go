@@ -119,6 +119,7 @@ type dashboardDelivery struct {
 	tenants   map[tracker.OrganizationID]int
 	projects  map[dashboardProjectKey]map[*dashboardSubscription]struct{}
 	closed    bool
+	lazy      bool
 	wake      chan struct{}
 	cancel    context.CancelFunc
 	done      chan struct{}
@@ -137,6 +138,11 @@ func newDashboardDelivery(s *Service) *dashboardDelivery {
 }
 
 func (d *dashboardDelivery) start() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed || d.cancel != nil {
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	d.cancel = cancel
 	go d.run(ctx)
@@ -148,9 +154,10 @@ func (d *dashboardDelivery) stop() {
 	}
 	d.mu.Lock()
 	d.closed = true
+	cancel := d.cancel
 	d.mu.Unlock()
-	if d.cancel != nil {
-		d.cancel()
+	if cancel != nil {
+		cancel()
 		<-d.done
 	}
 }
@@ -161,8 +168,8 @@ func (d *dashboardDelivery) add(sub *dashboardSubscription) bool {
 	if d.closed || d.tenants[sub.scope.Organization] >= d.config.TenantLimit {
 		return false
 	}
-	if d.cancel == nil && sub.request != nil {
-		ctx, cancel := context.WithCancel(context.WithoutCancel(sub.request.Context()))
+	if d.lazy && d.cancel == nil {
+		ctx, cancel := context.WithCancel(context.Background())
 		d.cancel = cancel
 		go d.run(ctx)
 	}

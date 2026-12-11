@@ -449,13 +449,13 @@ func TestProvisioningCapacityAndRecovery(t *testing.T) {
 	f.waitState(t, id, "ready")
 	eve := newBrowser(t, f.service.Handler())
 	eve.Login("/auth/oidc/start", "user_eve:")
-	blocked := organizationFromLocation(t, f.create(t, eve, "Echo").Header.Get("Location"))
-	capacity := f.waitState(t, blocked, "failed")
-	if capacity.ErrorCode != "capacity" || capacity.ProviderID != "" {
-		t.Fatalf("capacity failure = %+v", capacity)
+	second := organizationFromLocation(t, f.create(t, eve, "Echo").Header.Get("Location"))
+	readySecond := f.waitState(t, second, "ready")
+	if readySecond.ProviderID == "" {
+		t.Fatalf("second organization missing provider ID: %+v", readySecond)
 	}
 	if response, _ := member.Get("/organizations/" + id + "/app/bootstrap"); response.StatusCode == http.StatusNotFound {
-		t.Fatal("capacity refusal disturbed a ready organization")
+		t.Fatal("creating second organization disturbed first ready organization")
 	}
 	if err := f.service.Close(); err != nil {
 		t.Fatal(err)
@@ -464,11 +464,9 @@ func TestProvisioningCapacityAndRecovery(t *testing.T) {
 	if f.launcher.starts < 2 {
 		t.Fatalf("restart did not relaunch ready tenants: %d starts", f.launcher.starts)
 	}
-	eveAgain := newBrowser(t, f.service.Handler())
-	eveAgain.Login("/auth/oidc/start", "user_eve:")
-	_, status = eveAgain.Get("/organizations/" + blocked + "/provisioning")
-	eveAgain.Do(http.MethodPost, "/organizations/"+blocked+"/provisioning/resume", url.Values{"csrf": {csrfFrom(t, status)}}, nil)
-	f.waitState(t, blocked, "ready")
+	if response, _ := eve.Get("/organizations/" + second + "/app/bootstrap"); response.StatusCode == http.StatusNotFound {
+		t.Fatal("second organization not ready after restart")
+	}
 }
 
 func TestProvisioningTenantStartKeepsSlowChild(t *testing.T) {

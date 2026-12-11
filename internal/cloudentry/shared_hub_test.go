@@ -120,7 +120,6 @@ func seedSharedOrganization(t *testing.T, service *Service, provider *fakeProvid
 }
 
 func TestSharedHubServesMultipleOrganizationsOnOnePool(t *testing.T) {
-	t.Parallel()
 	admin := requiredSharedPostgresDatabase(t)
 	platformConn := createPostgresRoleConnection(t, admin, postgres.PlatformRoleName)
 	runtimeConn := createPostgresRoleConnection(t, admin, postgres.RuntimeRoleName)
