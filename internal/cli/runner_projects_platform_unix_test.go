@@ -320,7 +320,27 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 					}
 					script := "printf 'setup\\n' >> trace\n"
 					if test.setupFailure {
-						script = "echo 'API_KEY=secret-cli-value' >&2\nprintf '%s\\n' '{\"headers\":{\"Cookie\":\"session=cli-cookie-9\"}}' >&2\nprintf '{\\n  \"headers\": {\\n    \"Cookie\": [\\n      \"session=cli-ml-cookie-9\"\\n    ]\\n  }\\n}\\n' >&2\nprintf '%s\\n' '{\"headers\":[{\"name\":\"Cookie\",\"value\":\"session=cli-nv-cookie-9\"}]}' >&2\nprintf '{\\n  \"headers\": [\\n    {\\n      \"name\": \"Cookie\",\\n      \"value\":\\n        \"session=cli-nv-nl-cookie-9\"\\n    }\\n  ]\\n}\\n' >&2\necho 'MODULE_NOT_FOUND: missing helper' >&2\nexit 7\n"
+						rest := strings.Join([]string{
+							"    \"cli-pw-nl-9\"",
+							"}",
+							"API_KEY=secret-cli-value",
+							`{"headers":{"Cookie":"session=cli-cookie-9"}}`,
+							"{\n  \"headers\": {\n    \"Cookie\": [\n      \"session=cli-ml-cookie-9\"\n    ]\n  }\n}",
+							`{"headers":[{"name":"Cookie","value":"session=cli-nv-cookie-9"}]}`,
+							"{\n  \"headers\": [\n    {\n      \"name\": \"Cookie\",\n      \"value\":\n        \"session=cli-nv-nl-cookie-9\"\n    }\n  ]\n}",
+						}, "\n") + "\n"
+						tailErr := "MODULE_NOT_FOUND: missing helper\n"
+						tailPadLen := 1500 - 260 - len(tailErr)
+						tailPad := strings.Repeat("pad ", (tailPadLen-1)/4)
+						tailPad += strings.Repeat(" ", tailPadLen-1-len(tailPad)) + "\n"
+						payload := strings.Repeat("p", 200) + "\n{\n  \"password\":\n" + rest + tailPad + tailErr
+						if err := os.WriteFile(filepath.Join(target, "setup-stderr.txt"), []byte(payload), 0600); err != nil {
+							return err
+						}
+						if err := runGit("add", "setup-stderr.txt"); err != nil {
+							return err
+						}
+						script = "cat setup-stderr.txt >&2\nexit 7\n"
 					}
 					if err := os.WriteFile(filepath.Join(target, "setup.sh"), []byte(script), 0600); err != nil {
 						return err
@@ -448,7 +468,7 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 			}
 			if test.setupFailure {
 				problems := p.reportedProblems()
-				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "MODULE_NOT_FOUND") || strings.Contains(problems[0].ErrorOutput, "secret-cli-value") || strings.Contains(problems[0].ErrorOutput, "cli-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-ml-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-nv-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-nv-nl-cookie-9") {
+				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "MODULE_NOT_FOUND") || strings.Contains(problems[0].ErrorOutput, "secret-cli-value") || strings.Contains(problems[0].ErrorOutput, "cli-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-ml-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-nv-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-nv-nl-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-pw-nl-9") {
 					t.Fatalf("setup failure problem diagnostics = %+v", problems)
 				}
 			}

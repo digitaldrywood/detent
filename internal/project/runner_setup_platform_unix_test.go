@@ -1448,6 +1448,65 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		}
 	})
 
+	t.Run("multiline JSON password field spanning truncation boundary", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			fieldHead string
+			fieldTail string
+		}{
+			{
+				name:      "quoted next line value",
+				fieldHead: "{\n  \"password\":\n",
+				fieldTail: "    \"pwtrunc99\"\n}\n",
+			},
+			{
+				name:      "array next line value",
+				fieldHead: "{\n  \"password\":\n",
+				fieldTail: "    [\n      \"pwtrunc99\"\n    ]\n}\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				cfg := globalconfig.Project{ID: "project-diag-password-nl-trunc", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+				if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				const passwordTail = "pwtrunc99"
+				tailPadLen := runnerSetupOutputLimit - len(tc.fieldTail) - len(boundaryTailErr) - 10
+				tailPad := strings.Repeat("pad ", (tailPadLen-1)/4)
+				tailPad += strings.Repeat(" ", tailPadLen-1-len(tailPad)) + "\n"
+				payload := strings.Repeat("p", 200) + "\n" + tc.fieldHead + tc.fieldTail + tailPad + boundaryTailErr
+				if err := os.WriteFile(filepath.Join(root, "password-nl-stderr.txt"), []byte(payload), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat password-nl-stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&logs, nil))
+				setup := NewRunnerSetup("runner-diag", nil, logger)
+
+				err := setup.Prepare(t.Context(), cfg)
+				if err == nil {
+					t.Fatal("expected setup failure")
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("error missing later diagnostic: %q", msg)
+				}
+				if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("log missing later diagnostic: %s", logs.String())
+				}
+				if strings.Contains(msg, passwordTail) {
+					t.Fatalf("error leaked truncated JSON password %q: %q", passwordTail, msg)
+				}
+				if strings.Contains(logs.String(), passwordTail) {
+					t.Fatalf("log leaked truncated JSON password %q: %s", passwordTail, logs.String())
+				}
+			})
+		}
+	})
+
 	t.Run("failing git worktree checkout filter", func(t *testing.T) {
 		for _, entry := range os.Environ() {
 			key, _, _ := strings.Cut(entry, "=")
