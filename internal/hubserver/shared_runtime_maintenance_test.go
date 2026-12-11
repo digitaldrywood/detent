@@ -2,6 +2,7 @@ package hubserver
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"database/sql"
@@ -11,15 +12,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/auth"
+	"github.com/digitaldrywood/detent/internal/billing"
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversations"
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -1947,4 +1952,198 @@ func TestSharedRuntimeWorkspaceWorkerRecoversWithOriginalLease(t *testing.T) {
 		t.Fatalf("close final tenant service: %v", err)
 	}
 	svc = nil
+}
+
+type sharedRuntimeBillingProvider struct {
+	mu        sync.Mutex
+	snapshots map[string]billing.Snapshot
+	reconcile map[string]int
+	checkouts map[string][]billing.CheckoutRequest
+}
+
+func (p *sharedRuntimeBillingProvider) Reconcile(_ context.Context, binding billing.Binding) (billing.Snapshot, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.reconcile == nil {
+		p.reconcile = make(map[string]int)
+	}
+	p.reconcile[binding.OrganizationID]++
+	return p.snapshots[binding.OrganizationID], nil
+}
+
+func (p *sharedRuntimeBillingProvider) Checkout(_ context.Context, req billing.CheckoutRequest) (billing.Session, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.checkouts == nil {
+		p.checkouts = make(map[string][]billing.CheckoutRequest)
+	}
+	p.checkouts[req.Binding.OrganizationID] = append(p.checkouts[req.Binding.OrganizationID], req)
+	return billing.Session{
+		ID:        "cs_" + req.Binding.OrganizationID,
+		URL:       "https://checkout.stripe.com/c/pay/" + req.Binding.OrganizationID,
+		ExpiresAt: req.ExpiresAt,
+	}, nil
+}
+
+func (p *sharedRuntimeBillingProvider) Portal(_ context.Context, binding billing.Binding, _, _ string) (billing.Session, error) {
+	return billing.Session{
+		ID:  "bps_" + binding.OrganizationID,
+		URL: "https://billing.stripe.com/p/session/" + binding.OrganizationID,
+	}, nil
+}
+
+func TestSharedRuntimeHostedBillingCheckoutAndScheduledReconcile(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Postgres shared runtime billing test in -short mode")
+	}
+
+	rt, admin := openSharedRuntimeTestHost(t)
+	now := time.Date(2026, 12, 11, 16, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	provider := &sharedRuntimeBillingProvider{
+		snapshots: map[string]billing.Snapshot{
+			"org_bill_a": {Status: "free"},
+			"org_bill_b": {Status: "free"},
+		},
+	}
+
+	makePlans := func() *hostedplans.HostedPlansConfig {
+		plans := hostedplans.PilotPlans()
+		plans.Plans = append(plans.Plans, hostedplans.HostedPlan{
+			PlanReference: hostedplans.PlanReference{ID: "extended", Version: 1},
+			Features:      []string{"collaboration", "native_execution"},
+			Allowances:    map[string]int64{"projects": 5, "api_mutations": 100},
+		})
+		return &plans
+	}
+
+	type orgFixture struct {
+		id         tracker.OrganizationID
+		customerID string
+		service    *Service
+	}
+	orgs := []orgFixture{
+		{id: "org_bill_a", customerID: "cus_bill_a"},
+		{id: "org_bill_b", customerID: "cus_bill_b"},
+	}
+
+	for i := range orgs {
+		o := &orgs[i]
+		plans := makePlans()
+		hosted := sharedRuntimeHostedConfig(t, o.id, string(o.id))
+		hosted.Plans = plans
+		hosted.Billing = &hostedplans.HostedBillingConfig{
+			AccountID:             "acct_fixture",
+			CustomerID:            o.customerID,
+			Mode:                  billing.ModeTest,
+			PortalConfigurationID: "bpc_fixture",
+			WebhookSecret:         []byte("whsec_fixture_shared_billing"),
+			GraceSeconds:          3600,
+			ReconcileSeconds:      60,
+			Provider:              provider,
+			Prices:                []hostedplans.HostedBillingPrice{{PriceID: "price_fixture", Label: "Extended", Plan: plans.Plans[len(plans.Plans)-1].PlanReference}},
+		}
+		if err := hostedplans.ValidateHostedConfig(hosted); err != nil {
+			t.Fatalf("validate hosted config (%s): %v", o.id, err)
+		}
+		cfg := Config{Clock: clock, Hosted: hosted, SecretKeys: secretTestKeys(t, "1", "1"), RunDetails: &memoryRunDetails{}}
+		seedSharedRuntimeOrganization(t, rt, admin, o.id, string(o.id), cfg)
+		svc, err := rt.OpenTenant(t.Context(), o.id, cfg)
+		if err != nil {
+			t.Fatalf("OpenTenant(%s): %v", o.id, err)
+		}
+		t.Cleanup(func() { _ = svc.Close() })
+		if svc.billing == nil {
+			t.Fatalf("OpenTenant(%s) left s.billing nil", o.id)
+		}
+		o.service = svc
+	}
+
+	for _, o := range orgs {
+		authorize := func(context.Context) (hubapi.APICredential, error) {
+			return hubapi.APICredential{
+				ID:     "hosted_owner_" + string(o.id),
+				Scope:  hubapi.APIScopeAdmin,
+				Hosted: &auth.HostedIdentity{Subject: "user_" + string(o.id)},
+			}, nil
+		}
+		dest, err := o.service.checkoutBilling(t.Context(), authorize, "price_fixture", "")
+		if err != nil {
+			t.Fatalf("checkoutBilling(%s): %v", o.id, err)
+		}
+		wantURL := "https://checkout.stripe.com/c/pay/" + string(o.id)
+		if dest.URL != wantURL {
+			t.Fatalf("checkoutBilling(%s) URL = %q, want %q", o.id, dest.URL, wantURL)
+		}
+		eventID := "evt_" + string(o.id) + "_1"
+		if err := hubapi.FromFeatureError(o.service.database.plansService().WriteBillingTenant(t.Context(), func(writer tenantstore.Writer) error {
+			_, err := writer.CreateBillingEvent(t.Context(), billingstore.Event{
+				OrganizationID: o.id,
+				ID:             eventID,
+				Type:           "customer.subscription.updated",
+				ReceivedAt:     now,
+			})
+			return err
+		})); err != nil {
+			t.Fatalf("seed billing event (%s): %v", o.id, err)
+		}
+	}
+
+	provider.mu.Lock()
+	provider.snapshots["org_bill_a"] = activeBillingSnapshot(now)
+	provider.snapshots["org_bill_b"] = activeBillingSnapshot(now)
+	provider.mu.Unlock()
+
+	budget := hubmaintenance.Budget{Items: 10, Bytes: 4 << 20}
+	for _, o := range orgs {
+		tenant := o.service.MaintenanceTenant()
+		feature := sharedRuntimeFeature(t, o.service, "hosted-billing")
+		outcome, err := o.service.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, feature)
+		if err != nil {
+			t.Fatalf("run hosted-billing (%s): %v", o.id, err)
+		}
+		if !outcome.Progress || outcome.Items < 1 {
+			t.Fatalf("hosted-billing (%s) first tick = %+v, want progress with items>=1", o.id, outcome)
+		}
+		state, err := hubapi.FeatureResult(o.service.database.plansService().ReadBilling(t.Context()))
+		if err != nil {
+			t.Fatalf("ReadBilling(%s): %v", o.id, err)
+		}
+		if state.Status != "active" || state.Plan.ID != "extended" {
+			t.Fatalf("ReadBilling(%s) = status=%q plan=%q, want active/extended", o.id, state.Status, state.Plan.ID)
+		}
+		var remaining int
+		if err := hubapi.FromFeatureError(o.service.database.plansService().ReadBillingTenant(t.Context(), func(reader tenantstore.Reader) error {
+			events, err := reader.UnprocessedBillingEvents(t.Context(), 10)
+			if err != nil {
+				return err
+			}
+			remaining = len(events)
+			return nil
+		})); err != nil {
+			t.Fatalf("UnprocessedBillingEvents(%s): %v", o.id, err)
+		}
+		if remaining != 0 {
+			t.Fatalf("UnprocessedBillingEvents(%s) = %d, want 0", o.id, remaining)
+		}
+		second, err := o.service.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, feature)
+		if err != nil {
+			t.Fatalf("run hosted-billing second tick (%s): %v", o.id, err)
+		}
+		if second.Progress || second.Items != 0 {
+			t.Fatalf("hosted-billing (%s) second tick within cadence = %+v, want idle", o.id, second)
+		}
+	}
+
+	provider.mu.Lock()
+	defer provider.mu.Unlock()
+	for _, o := range orgs {
+		if got := provider.reconcile[string(o.id)]; got != 2 {
+			t.Fatalf("provider reconcile calls (%s) = %d, want 2 (1 during checkout + 1 scheduled)", o.id, got)
+		}
+		if got := len(provider.checkouts[string(o.id)]); got != 1 {
+			t.Fatalf("provider checkout calls (%s) = %d, want 1", o.id, got)
+		}
+	}
 }

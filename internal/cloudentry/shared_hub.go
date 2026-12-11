@@ -274,7 +274,9 @@ func (h *sharedHub) tenantConfig(ctx context.Context, current Organization) (hub
 }
 
 func (h *sharedHub) Page(ctx context.Context, after string, limit int) ([]hubmaintenance.Tenant, error) {
-	return h.entry.registry.ReadyPage(ctx, after, limit)
+	pageCtx, cancel := context.WithTimeout(entryBackground(ctx), 30*time.Second)
+	defer cancel()
+	return h.entry.registry.ReadyPage(pageCtx, after, limit)
 }
 
 func (h *sharedHub) startScheduler(ctx context.Context) error {

@@ -382,6 +382,7 @@ func openRuntimeService(ctx context.Context, cfg Config, startup *startupHealth,
 		service.signalSecretRewrap()
 		close(service.secretRewrapDone)
 		close(service.workerDone)
+		service.initHostedBilling()
 		service.dashboard = newDashboardDelivery(service)
 		service.dashboard.lazy = true
 		service.ready.Store(true)
@@ -767,6 +768,50 @@ func (s *Service) SharedMaintenanceFeatures() []hubmaintenance.Feature {
 				return hubmaintenance.Outcome{Progress: progress, Items: items}, err
 			},
 		},
+		hubmaintenance.Feature{
+			Name:  "hosted-billing",
+			Bytes: 4 << 20,
+			Step: func(ctx context.Context, selected hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+				if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
+					return hubmaintenance.Outcome{}, err
+				}
+				if s.billing == nil || s.hostedBillingConfig() == nil {
+					return hubmaintenance.Outcome{}, nil
+				}
+				return s.billing.reconcileScheduled(ctx, budget.Items)
+			},
+		},
+		hubmaintenance.Feature{
+			Name:  "github-outbox",
+			Bytes: 4 << 20,
+			Step: func(ctx context.Context, selected hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+				if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
+					return hubmaintenance.Outcome{}, err
+				}
+				if s.config.OutboxBackend == nil {
+					return hubmaintenance.Outcome{}, nil
+				}
+				limit := budget.Items
+				if limit <= 0 || limit > hubmaintenance.ItemLimit {
+					limit = hubmaintenance.ItemLimit
+				}
+				processed := 0
+				for processed < limit {
+					if err := ctx.Err(); err != nil {
+						return hubmaintenance.Outcome{Progress: processed > 0, Items: processed}, err
+					}
+					worked, err := s.ProcessOutbox(ctx)
+					if err != nil {
+						return hubmaintenance.Outcome{Progress: processed > 0, Items: processed}, err
+					}
+					if !worked {
+						break
+					}
+					processed++
+				}
+				return hubmaintenance.Outcome{Progress: processed > 0, Items: processed}, nil
+			},
+		},
 	)
 	return features
 }
@@ -890,6 +935,8 @@ func HostedMaintenanceSchedule(step func(context.Context, hubmaintenance.Tenant,
 		{name: "search-refresh", bytes: 4 << 20},
 		{name: "native-housekeeping", bytes: 16 << 20},
 		{name: "conversations", bytes: 16 << 20},
+		{name: "hosted-billing", bytes: 4 << 20},
+		{name: "github-outbox", bytes: 4 << 20},
 	}
 	features := make([]hubmaintenance.Feature, 0, len(specs))
 	for _, item := range specs {

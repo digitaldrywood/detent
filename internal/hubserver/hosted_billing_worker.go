@@ -11,6 +11,7 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/billing"
+	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
@@ -23,6 +24,15 @@ type hostedBillingWorker struct {
 	mu      sync.Mutex
 	cancel  context.CancelFunc
 	done    chan struct{}
+}
+
+func (s *Service) initHostedBilling() {
+	if s.config.Hosted == nil || s.hostedBillingConfig() == nil {
+		return
+	}
+	done := make(chan struct{})
+	close(done)
+	s.billing = &hostedBillingWorker{service: s, cancel: func() {}, done: done}
 }
 
 func (s *Service) startHostedBilling() {
@@ -116,31 +126,126 @@ func (w *hostedBillingWorker) reconcile(ctx context.Context) error {
 	return errors.Join(creditErr, w.reconcileSubscription(ctx, through, unprocessedEventIDs))
 }
 
+func (w *hostedBillingWorker) reconcileScheduled(ctx context.Context, limit int) (hubmaintenance.Outcome, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	s := w.service
+	cfg := s.hostedBillingConfig()
+	if cfg == nil {
+		return hubmaintenance.Outcome{}, nil
+	}
+	if limit <= 0 || limit > corestore.MaxPageSize {
+		limit = corestore.MaxPageSize
+	}
+	if err := hubapi.FromFeatureError(s.database.plansService().RefreshRuntime(ctx)); err != nil {
+		return hubmaintenance.Outcome{}, err
+	}
+	cfg = s.hostedBillingConfig()
+	if cfg == nil {
+		return hubmaintenance.Outcome{}, nil
+	}
+	var through int64
+	var unprocessedEventIDs []string
+	type pendingEvent struct{ id, kind string }
+	var events []pendingEvent
+	var reconciledAt *time.Time
+
+	if err := hubapi.FromFeatureError(s.database.plansService().ReadBillingTenant(ctx, func(reader tenantstore.Reader) error {
+		unprocessed, err := reader.UnprocessedBillingEvents(ctx, limit)
+		if err != nil {
+			return err
+		}
+		for _, row := range unprocessed {
+			through = row.Sequence
+			unprocessedEventIDs = append(unprocessedEventIDs, row.ID)
+		}
+		pending, err := reader.PendingBillingEvents(ctx, limit)
+		if err != nil {
+			return err
+		}
+		for _, row := range pending {
+			if row.Sequence > through {
+				through = row.Sequence
+			}
+			events = append(events, pendingEvent{id: row.ID, kind: row.Type})
+		}
+		account, err := reader.BillingAccount(ctx)
+		if err != nil && !errors.Is(err, corestore.ErrNotFound) {
+			return err
+		}
+		if err == nil {
+			reconciledAt = account.ReconciledAt
+		}
+		return nil
+	})); err != nil {
+		return hubmaintenance.Outcome{}, err
+	}
+
+	items := 0
+	var creditErr error
+	for _, event := range events {
+		if items >= limit {
+			break
+		}
+		if err := w.creditEvent(ctx, event.id, event.kind); err != nil {
+			creditErr = errors.Join(creditErr, err)
+			continue
+		}
+		if err := hubapi.FromFeatureError(s.database.plansService().WriteBillingTenant(ctx, func(writer tenantstore.Writer) error { return writer.SetBillingEventCreditProcessed(ctx, event.id) })); err != nil {
+			return hubmaintenance.Outcome{Progress: items > 0, Items: min(items, limit)}, errors.Join(creditErr, err)
+		}
+		items++
+	}
+	now := s.config.Clock().UTC()
+	reconcileDue := len(unprocessedEventIDs) > 0 || reconciledAt == nil || now.Sub(*reconciledAt) >= time.Duration(cfg.ReconcileSeconds)*time.Second
+	if reconcileDue || items > 0 {
+		creditErr = errors.Join(creditErr, w.autoFund(ctx))
+	}
+	var subErr error
+	if reconcileDue {
+		reconciled, err := w.reconcileSubscriptionState(ctx, through, unprocessedEventIDs)
+		subErr = err
+		if reconciled {
+			items += max(1, len(unprocessedEventIDs))
+		}
+	}
+	counted := min(items, limit)
+	return hubmaintenance.Outcome{Progress: counted > 0, Items: counted}, errors.Join(creditErr, subErr)
+}
+
 func (w *hostedBillingWorker) reconcileSubscription(ctx context.Context, through int64, unprocessedEventIDs []string) error {
+	_, err := w.reconcileSubscriptionState(ctx, through, unprocessedEventIDs)
+	return err
+}
+
+func (w *hostedBillingWorker) reconcileSubscriptionState(ctx context.Context, through int64, unprocessedEventIDs []string) (bool, error) {
 	s := w.service
 	previous, err := hubapi.FeatureResult(s.database.plansService().ReadBilling(ctx))
 	if err != nil {
-		return err
+		return false, err
 	}
 	cfg := s.hostedBillingConfig()
 	if cfg == nil {
-		return nil
+		return false, nil
 	}
 	binding, err := hubapi.FeatureResult(s.database.plansService().BillingBinding(ctx, cfg))
 	if errors.Is(err, hostedplans.ErrBillingUnbound) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	providerCtx, cancel := context.WithTimeout(ctx, billing.ProviderCallTimeout)
 	snapshot, err := cfg.Provider.Reconcile(providerCtx, binding)
 	cancel()
 	if err != nil {
-		return err
+		return false, err
 	}
 	now := s.config.Clock().UTC()
-	return hubapi.FromFeatureError(s.database.plansService().CommitBilling(ctx, hostedplans.ResolveBilling(cfg, previous, snapshot, now), through, unprocessedEventIDs, now))
+	if err := hubapi.FromFeatureError(s.database.plansService().CommitBilling(ctx, hostedplans.ResolveBilling(cfg, previous, snapshot, now), through, unprocessedEventIDs, now)); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Service) hostedStripeWebhook(c echo.Context) error {

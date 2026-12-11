@@ -65,7 +65,7 @@ func New(registry Registry, features []Feature) (*Scheduler, error) {
 }
 
 func NewScoped(registry Registry, features []Feature, tickContext func(context.Context) context.Context, tickBudget time.Duration) (*Scheduler, error) {
-	if registry == nil || len(features) == 0 || len(features) > 16 {
+	if registry == nil || len(features) == 0 || len(features) > 32 {
 		return nil, errors.New("maintenance requires a registry and bounded feature families")
 	}
 	names := make(map[string]bool, len(features))

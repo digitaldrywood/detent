@@ -20,6 +20,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/digitaldrywood/detent/internal/buildinfo"
+	"github.com/digitaldrywood/detent/internal/hubgithub"
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
@@ -101,6 +102,10 @@ type cloudAllocationFileConfig struct {
 }
 
 func sharedHubTenantConfig(lookupEnv func(string) string) func([]byte, cloudentry.TenantSpec) (hubserver.Config, error) {
+	return sharedHubTenantConfigWithGitHubApp(lookupEnv, nil)
+}
+
+func sharedHubTenantConfigWithGitHubApp(lookupEnv func(string) string, githubApp *connectorgithub.InstallationTokenConfig) func([]byte, cloudentry.TenantSpec) (hubserver.Config, error) {
 	return func(raw []byte, spec cloudentry.TenantSpec) (hubserver.Config, error) {
 		hosted, err := parseHostedConfig(bytes.NewReader(raw), lookupEnv)
 		if err != nil {
@@ -140,6 +145,21 @@ func sharedHubTenantConfig(lookupEnv func(string) string) func([]byte, cloudentr
 			Icons:               spec.Icons,
 			ArchiveReader:       spec.ReadArchive,
 			GitHubWebhookSecret: []byte(strings.TrimSpace(lookupEnv("DETENT_HUB_GITHUB_WEBHOOK_SECRET"))),
+		}
+		var appConfig *connectorgithub.InstallationTokenConfig
+		if githubApp != nil {
+			copyCfg := *githubApp
+			appConfig = &copyCfg
+		} else if appID, privateKey := lookupEnv("DETENT_HUB_GITHUB_APP_ID"), lookupEnv("DETENT_HUB_GITHUB_APP_PRIVATE_KEY"); appID != "" && privateKey != "" {
+			appConfig = &connectorgithub.InstallationTokenConfig{AppID: appID, PrivateKey: privateKey, LookupEnv: lookupEnv}
+		}
+		if appConfig != nil {
+			transport := hubgithub.NewAppTransport(*appConfig)
+			cfg.GitHubAppInstallation = transport.AppInstallation
+			cfg.OutboxBackend = hubgithub.NewWriter(transport)
+			cfg.ReconcileBackend = hubgithub.NewReconciler(transport)
+			cfg.ImportBackend = hubgithub.NewImporter(transport)
+			cfg.GitHubRequestCounts = transport.Counts
 		}
 		return cfg, nil
 	}
@@ -358,7 +378,7 @@ func readCloudConfig(path string, lookupEnv func(string) string) (cloudentry.Con
 			result.SharedHub = &cloudentry.SharedHubConfig{
 				Postgres:     *tenantPG,
 				Configure:    tenantConfiguration(config),
-				TenantConfig: sharedHubTenantConfig(lookupEnv),
+				TenantConfig: sharedHubTenantConfigWithGitHubApp(lookupEnv, result.GitHubApp),
 			}
 		}
 		if name := allocation.EntitlementAdminTokenEnv; name != "" {

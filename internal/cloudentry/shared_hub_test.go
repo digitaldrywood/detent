@@ -431,3 +431,95 @@ func TestSharedHubPooledConnectionReuseAndGenerationFence(t *testing.T) {
 		t.Fatalf("Commit after generation change = %v, want ErrStaleGeneration", err)
 	}
 }
+
+func TestSharedHubSchedulerPagesWhileServingSlotsOccupied(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Postgres shared Hub scheduler paging test in -short mode")
+	}
+
+	admin := requiredSharedPostgresDatabase(t)
+	platformConn := createPostgresRoleConnection(t, admin, postgres.PlatformRoleName)
+	runtimeConn := createPostgresRoleConnection(t, admin, postgres.RuntimeRoleName)
+	platformPoolCfg, err := platformConn.PoolConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects := newSpacesFixture(t, false)
+	keys := sharedHubTestKeyring(t)
+	provider := newFakeProvider()
+	var logs lockedBuffer
+	cfg := secretEntryConfig(t, &logs)
+	cfg.Provider = provider
+	cfg.Now = time.Now
+	cfg.Storage = StorageConfig{
+		Backend:     "postgres",
+		PostgresDSN: platformPoolCfg.ConnString(),
+		Pool:        platformstore.PoolConfig{MaxConnections: 3, ServingConnections: 1, BackgroundConnections: 1},
+	}
+	attachments := objects.Config()
+	attachments.Endpoint = "https://storage.example.test"
+	cfg.Attachments, cfg.AttachmentTransport = &attachments, objects.Transport
+	pubKey := cfg.SigningKey.Public().(ed25519.PublicKey)
+	cfg.SharedHub = &SharedHubConfig{
+		runMaintenance: func(_ *hubmaintenance.Scheduler, ctx context.Context, _ func(error)) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		Postgres: postgres.Config{
+			Connection: runtimeConn,
+			Pool:       postgres.PoolConfig{MaxConnections: 3, ServingConnections: 1, BackgroundConnections: 1},
+		},
+		Configure: func(spec TenantSpec) ([]byte, error) { return []byte(spec.Organization.ID), nil },
+		TenantConfig: func(_ []byte, spec TenantSpec) (hubserver.Config, error) {
+			return hubserver.Config{
+				Hosted: &hostedplans.HostedConfig{
+					OrganizationID:       spec.Organization.ID,
+					WorkOSOrganizationID: spec.Organization.ProviderID,
+					PublicURL:            spec.PublicURL,
+					Provider:             provider,
+					Plans:                sharedHubTestPlans(),
+					SharedEntry: &hostedplans.HostedSharedEntry{
+						Issuer:     spec.Issuer,
+						PublicKeys: []ed25519.PublicKey{pubKey},
+						Generation: spec.Organization.Generation,
+						ResolveKey: spec.ResolveKey,
+					},
+				},
+				SecretKeys:    keys,
+				Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Content:       spec.Content,
+				RunDetails:    spec.RunDetails,
+				Icons:         spec.Icons,
+				ArchiveReader: spec.ReadArchive,
+			}, nil
+		},
+	}
+	service, err := Open(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := service.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+
+	seedSharedOrganization(t, service, provider, service.sharedHub.runtime, keys, "org_page_a", "page-a", "Page A", "user_pa", "pa@example.test", "proj-a")
+	seedSharedOrganization(t, service, provider, service.sharedHub.runtime, keys, "org_page_b", "page-b", "Page B", "user_pb", "pb@example.test", "proj-b")
+
+	// Occupy the sole serving slot on the platform registry pool with an open serving transaction.
+	tx, err := service.registry.store.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("BeginTx serving slot: %v", err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(t.Context()) })
+
+	// Page must use background admission so it succeeds even while all serving slots are occupied.
+	tenants, err := service.sharedHub.Page(t.Context(), "", 10)
+	if err != nil {
+		t.Fatalf("sharedHub.Page while serving slot occupied: %v", err)
+	}
+	if len(tenants) != 2 || tenants[0].Organization != "org_page_a" || tenants[1].Organization != "org_page_b" {
+		t.Fatalf("sharedHub.Page = %+v, want [org_page_a, org_page_b]", tenants)
+	}
+}
