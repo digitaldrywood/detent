@@ -19,8 +19,6 @@ import (
 	"sync"
 	"time"
 
-	tea "charm.land/bubbletea/v2"
-
 	"github.com/digitaldrywood/detent/internal/activehours"
 	"github.com/digitaldrywood/detent/internal/buildinfo"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
@@ -31,7 +29,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/service"
 	"github.com/digitaldrywood/detent/internal/store"
-	"github.com/digitaldrywood/detent/internal/tui"
 	"github.com/digitaldrywood/detent/internal/web"
 )
 
@@ -623,96 +620,6 @@ func unexpectedBootServeError(err error) error {
 		return nil
 	}
 	return err
-}
-
-func terminalDashboardError(first error, second error) error {
-	if err := unexpectedTerminalDashboardError(first); err != nil {
-		return err
-	}
-	if err := unexpectedTerminalDashboardError(second); err != nil {
-		return err
-	}
-	if first == nil || second == nil {
-		return nil
-	}
-	if errors.Is(first, context.Canceled) || errors.Is(second, context.Canceled) {
-		return context.Canceled
-	}
-	return nil
-}
-
-func unexpectedTerminalDashboardError(err error) error {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, http.ErrServerClosed) || errors.Is(err, tea.ErrProgramKilled) {
-		return nil
-	}
-	return err
-}
-
-type terminalDashboardProgram interface {
-	Run() (tea.Model, error)
-	Kill()
-}
-
-var errNilTerminalDashboardProgram = errors.New("nil terminal dashboard program")
-
-func terminalDashboardProgramOptions() []tea.ProgramOption {
-	return []tea.ProgramOption{
-		tea.WithFilter(terminalDashboardMessageFilter),
-		tea.WithoutSignalHandler(),
-	}
-}
-
-func terminalDashboardMessageFilter(_ tea.Model, msg tea.Msg) tea.Msg {
-	if _, ok := msg.(tea.InterruptMsg); ok {
-		return tea.KeyPressMsg(tea.Key{Code: 'c', Mod: tea.ModCtrl})
-	}
-	return msg
-}
-
-func runTerminalDashboardProgram(ctx context.Context, program terminalDashboardProgram) (tea.Model, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if program == nil {
-		return nil, errNilTerminalDashboardProgram
-	}
-
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			program.Kill()
-		case <-done:
-		}
-	}()
-
-	finalModel, err := program.Run()
-	close(done)
-	return finalModel, err
-}
-
-func writeTerminalDashboardSummary(output io.Writer, finalModel tea.Model, fallback tui.Model) error {
-	if output == nil {
-		output = os.Stdout
-	}
-	model := fallback
-	if final, ok := finalModel.(tui.Model); ok {
-		model = final
-	}
-	if _, err := fmt.Fprintln(output, model.ExitSummary()); err != nil {
-		return fmt.Errorf("write terminal dashboard exit summary: %w", err)
-	}
-	return nil
-}
-
-func shouldLaunchTerminalDashboard(cfg BootConfig) bool {
-	return cfg.Mode == BootModeRunning && cfg.StdoutTTY && !cfg.Headless
-}
-
-func requestTerminalShutdownInterrupt(controller *ShutdownController) bool {
-	request, handled := controller.RequestInterruptKind()
-	slog.Default().Debug("shutdown interrupt request", "operation", "shutdown_interrupt_request", "source", "terminal_dashboard", "request", request.String(), "handled", handled)
-	return handled
 }
 
 func redirectDefaultLogger(path string, level string) (func(), error) {

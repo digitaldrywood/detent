@@ -21,15 +21,12 @@ import (
 	"testing"
 	"time"
 
-	tea "charm.land/bubbletea/v2"
-
 	"github.com/digitaldrywood/detent/internal/activehours"
 	"github.com/digitaldrywood/detent/internal/buildinfo"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gotestreceipt"
-	"github.com/digitaldrywood/detent/internal/hub"
 	"github.com/digitaldrywood/detent/internal/instancelock"
 	"github.com/digitaldrywood/detent/internal/isolation"
 	projectpkg "github.com/digitaldrywood/detent/internal/project"
@@ -39,12 +36,10 @@ import (
 	"github.com/digitaldrywood/detent/internal/scheduler"
 	"github.com/digitaldrywood/detent/internal/serviceapi"
 	"github.com/digitaldrywood/detent/internal/store"
-	"github.com/digitaldrywood/detent/internal/telemetry"
 	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/testutil/projectfixture"
 	"github.com/digitaldrywood/detent/internal/toolcache"
 	"github.com/digitaldrywood/detent/internal/tracker"
-	"github.com/digitaldrywood/detent/internal/tui"
 )
 
 type drainHoldRunner struct {
@@ -603,47 +598,6 @@ func TestAwaitStartupServerRequiresExpectedBuild(t *testing.T) {
 	}
 }
 
-func TestShouldLaunchTerminalDashboard(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name string
-		cfg  BootConfig
-		want bool
-	}{
-		{
-			name: "running terminal",
-			cfg:  BootConfig{Mode: BootModeRunning, StdoutTTY: true},
-			want: true,
-		},
-		{
-			name: "headless terminal",
-			cfg:  BootConfig{Mode: BootModeRunning, Headless: true, StdoutTTY: true},
-			want: false,
-		},
-		{
-			name: "non terminal",
-			cfg:  BootConfig{Mode: BootModeRunning},
-			want: false,
-		},
-		{
-			name: "onboarding terminal",
-			cfg:  BootConfig{Mode: BootModeOnboarding, StdoutTTY: true},
-			want: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			if got := shouldLaunchTerminalDashboard(tt.cfg); got != tt.want {
-				t.Fatalf("shouldLaunchTerminalDashboard(%#v) = %v, want %v", tt.cfg, got, tt.want)
-			}
-		})
-	}
-}
-
 func TestDashboardServiceAddressUsesBoundListener(t *testing.T) {
 	t.Parallel()
 
@@ -956,184 +910,6 @@ func assertLogFileContains(t *testing.T, path string, want string) {
 	}
 	if !strings.Contains(string(raw), want) {
 		t.Fatalf("log file %s missing %q:\n%s", path, want, string(raw))
-	}
-}
-
-func TestTerminalDashboardError(t *testing.T) {
-	t.Parallel()
-
-	serverErr := errors.New("server failed")
-	tests := []struct {
-		name   string
-		first  error
-		second error
-		want   error
-	}{
-		{
-			name:   "dashboard quit stops server cleanly",
-			second: context.Canceled,
-		},
-		{
-			name:  "server failure wins",
-			first: serverErr,
-			want:  serverErr,
-		},
-		{
-			name:   "external cancel is preserved",
-			first:  context.Canceled,
-			second: context.Canceled,
-			want:   context.Canceled,
-		},
-		{
-			name:  "terminal program killed during shutdown is clean",
-			first: tea.ErrProgramKilled,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			if got := terminalDashboardError(tt.first, tt.second); !errors.Is(got, tt.want) {
-				t.Fatalf("terminalDashboardError() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestRunTerminalDashboardProgramKillsOnContextCancel(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	program := newTerminalDashboardProgramProbe()
-	errs := make(chan error, 1)
-	go func() {
-		_, err := runTerminalDashboardProgram(ctx, program)
-		errs <- err
-	}()
-
-	select {
-	case <-program.started:
-	case <-time.After(time.Second):
-		t.Fatal("program did not start")
-	}
-	cancel()
-
-	select {
-	case err := <-errs:
-		if err != nil {
-			t.Fatalf("runTerminalDashboardProgram() error = %v, want nil", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for terminal dashboard program to exit")
-	}
-	if !program.killCalled() {
-		t.Fatal("terminal dashboard program was not killed")
-	}
-}
-
-func TestRunTerminalDashboardProgramRejectsNilProgram(t *testing.T) {
-	t.Parallel()
-
-	if _, err := runTerminalDashboardProgram(context.Background(), nil); !errors.Is(err, errNilTerminalDashboardProgram) {
-		t.Fatalf("runTerminalDashboardProgram(nil) error = %v, want %v", err, errNilTerminalDashboardProgram)
-	}
-}
-
-func TestRunTerminalDashboardProgramSurfacesFinalModelAndPrintsSummary(t *testing.T) {
-	t.Parallel()
-
-	model, err := tui.NewModel(
-		context.Background(),
-		hub.New[telemetry.Snapshot](),
-		tui.WithNow(func() time.Time { return time.Date(2026, 7, 12, 20, 30, 45, 0, time.UTC) }),
-		tui.WithLogPath("/var/log/detent.log"),
-	)
-	if err != nil {
-		t.Fatalf("NewModel() error = %v", err)
-	}
-	t.Cleanup(model.Close)
-
-	finalModel, err := runTerminalDashboardProgram(context.Background(), terminalDashboardCompletedProgram{model: model})
-	if err != nil {
-		t.Fatalf("runTerminalDashboardProgram() error = %v", err)
-	}
-	if _, ok := finalModel.(tui.Model); !ok {
-		t.Fatalf("final model type = %T, want tui.Model", finalModel)
-	}
-	var output bytes.Buffer
-	if err := writeTerminalDashboardSummary(&output, finalModel, tui.Model{}); err != nil {
-		t.Fatalf("writeTerminalDashboardSummary() error = %v", err)
-	}
-	for _, want := range []string{"Detent exit summary", "Timestamp: 2026-07-12T20:30:45Z", "Logs: /var/log/detent.log"} {
-		if !strings.Contains(output.String(), want) {
-			t.Fatalf("summary output missing %q: %s", want, output.String())
-		}
-	}
-}
-
-func TestTerminalDashboardSummaryFollowsTerminalRestore(t *testing.T) {
-	t.Parallel()
-
-	model, err := tui.NewModel(context.Background(), hub.New[telemetry.Snapshot](), tui.WithLogPath("/var/log/detent.log"))
-	if err != nil {
-		t.Fatalf("NewModel() error = %v", err)
-	}
-	t.Cleanup(model.Close)
-
-	var output bytes.Buffer
-	program := tea.NewProgram(
-		terminalDashboardQuitModel{Model: model},
-		append(terminalDashboardProgramOptions(), tea.WithInput(nil), tea.WithOutput(&output))...,
-	)
-	finalModel, err := runTerminalDashboardProgram(context.Background(), program)
-	if err != nil {
-		t.Fatalf("runTerminalDashboardProgram() error = %v", err)
-	}
-	if err := writeTerminalDashboardSummary(&output, finalModel, model); err != nil {
-		t.Fatalf("writeTerminalDashboardSummary() error = %v", err)
-	}
-	restoreAt := strings.LastIndex(output.String(), "\x1b[?1049l")
-	summaryAt := strings.Index(output.String(), "Detent exit summary")
-	if restoreAt < 0 || summaryAt < 0 || restoreAt > summaryAt {
-		t.Fatalf("terminal restore index = %d, summary index = %d: %q", restoreAt, summaryAt, output.String())
-	}
-}
-
-func TestTerminalDashboardProgramOptionsUseAltScreen(t *testing.T) {
-	t.Parallel()
-
-	var output bytes.Buffer
-	opts := append(terminalDashboardProgramOptions(),
-		tea.WithInput(nil),
-		tea.WithOutput(&output),
-	)
-	if _, err := tea.NewProgram(terminalDashboardOptionModel{}, opts...).Run(); err != nil {
-		t.Fatalf("Run() error = %v", err)
-	}
-	got := output.String()
-	for _, sequence := range []string{"\x1b[?1049h", "\x1b[?1049l"} {
-		if !strings.Contains(got, sequence) {
-			t.Fatalf("terminal dashboard output missing %q:\n%q", sequence, got)
-		}
-	}
-}
-
-func TestTerminalDashboardMessageFilterRoutesInterruptToCtrlC(t *testing.T) {
-	t.Parallel()
-
-	interrupt := terminalDashboardMessageFilter(nil, tea.InterruptMsg{})
-	key, ok := interrupt.(tea.KeyPressMsg)
-	if !ok {
-		t.Fatalf("filtered interrupt type = %T, want tea.KeyPressMsg", interrupt)
-	}
-	if got := key.String(); got != "ctrl+c" {
-		t.Fatalf("filtered interrupt = %q, want ctrl+c", got)
-	}
-
-	windowSize := tea.WindowSizeMsg{Width: 80, Height: 24}
-	if got := terminalDashboardMessageFilter(nil, windowSize); got != windowSize {
-		t.Fatalf("filtered window size = %#v, want unchanged", got)
 	}
 }
 
@@ -1696,80 +1472,6 @@ Test workflow prompt.
 		workflowPath: workflow,
 		workdirPath:  workdir,
 	}
-}
-
-type terminalDashboardProgramProbe struct {
-	started chan struct{}
-	killed  chan struct{}
-	once    sync.Once
-	mu      sync.Mutex
-	killSet bool
-}
-
-type terminalDashboardCompletedProgram struct {
-	model tea.Model
-}
-
-func (p terminalDashboardCompletedProgram) Run() (tea.Model, error) {
-	return p.model, nil
-}
-
-func (terminalDashboardCompletedProgram) Kill() {}
-
-func newTerminalDashboardProgramProbe() *terminalDashboardProgramProbe {
-	return &terminalDashboardProgramProbe{
-		started: make(chan struct{}),
-		killed:  make(chan struct{}),
-	}
-}
-
-func (p *terminalDashboardProgramProbe) Run() (tea.Model, error) {
-	close(p.started)
-	<-p.killed
-	return nil, nil //nolint:nilnil // Test probe exits without yielding another Bubble Tea model.
-}
-
-func (p *terminalDashboardProgramProbe) Kill() {
-	p.mu.Lock()
-	p.killSet = true
-	p.mu.Unlock()
-	p.once.Do(func() {
-		close(p.killed)
-	})
-}
-
-func (p *terminalDashboardProgramProbe) killCalled() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.killSet
-}
-
-type terminalDashboardOptionModel struct{}
-
-func (terminalDashboardOptionModel) Init() tea.Cmd {
-	return tea.Quit
-}
-
-func (terminalDashboardOptionModel) Update(tea.Msg) (tea.Model, tea.Cmd) {
-	return terminalDashboardOptionModel{}, nil
-}
-
-func (terminalDashboardOptionModel) View() tea.View {
-	view := tea.NewView("detent")
-	view.AltScreen = true
-	return view
-}
-
-type terminalDashboardQuitModel struct {
-	tui.Model
-}
-
-func (m terminalDashboardQuitModel) Init() tea.Cmd {
-	return tea.Quit
-}
-
-func (m terminalDashboardQuitModel) Update(tea.Msg) (tea.Model, tea.Cmd) {
-	return m, nil
 }
 
 func newRefreshProject(t *testing.T, id string) *projectpkg.Project {

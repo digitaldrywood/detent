@@ -41,17 +41,16 @@ const (
 )
 
 type ShutdownController struct {
-	requestMu               sync.Mutex
-	updateCancel            context.CancelFunc
-	clearUpdateRestart      func()
-	reason                  string
-	requests                chan ShutdownRequest
-	active                  atomic.Bool
-	shutdownRequested       atomic.Bool
-	forceRequested          atomic.Bool
-	updateRestart           atomic.Bool
-	shutdownStatus          atomic.Pointer[telemetry.Shutdown]
-	signalNoticesSuppressed atomic.Bool
+	requestMu          sync.Mutex
+	updateCancel       context.CancelFunc
+	clearUpdateRestart func()
+	reason             string
+	requests           chan ShutdownRequest
+	active             atomic.Bool
+	shutdownRequested  atomic.Bool
+	forceRequested     atomic.Bool
+	updateRestart      atomic.Bool
+	shutdownStatus     atomic.Pointer[telemetry.Shutdown]
 }
 
 func NewShutdownController() *ShutdownController {
@@ -152,7 +151,7 @@ func (c *ShutdownController) Active() bool {
 }
 
 func (c *ShutdownController) SignalNoticesSuppressed() bool {
-	return c != nil && c.signalNoticesSuppressed.Load()
+	return false
 }
 
 func (c *ShutdownController) ForceRequested() bool {
@@ -253,17 +252,6 @@ func (c *ShutdownController) shutdownReason() string {
 	return c.currentShutdownReasonLocked()
 }
 
-func (c *ShutdownController) suppressSignalNotices(suppress bool) func() {
-	if c == nil {
-		return func() {}
-	}
-	previous := c.signalNoticesSuppressed.Load()
-	c.signalNoticesSuppressed.Store(suppress)
-	return func() {
-		c.signalNoticesSuppressed.Store(previous)
-	}
-}
-
 func (c *ShutdownController) request(request ShutdownRequest) {
 	if c == nil {
 		return
@@ -283,7 +271,6 @@ type runningShutdownConfig struct {
 	SnapshotSeq        *atomic.Uint64
 	Output             io.Writer
 	Logger             *slog.Logger
-	TerminalDashboard  bool
 	DrainTimeout       time.Duration
 	DrainTimeoutSource func() time.Duration
 	ProgressInterval   time.Duration
@@ -307,8 +294,6 @@ func runWithShutdown(ctx context.Context, cfg runningShutdownConfig, serve shutd
 	}
 	deactivate := cfg.Controller.activate()
 	defer deactivate()
-	restoreSignalNotices := cfg.Controller.suppressSignalNotices(cfg.TerminalDashboard)
-	defer restoreSignalNotices()
 
 	serveCtx, cancelServe := context.WithCancel(ctx)
 	defer cancelServe()
@@ -1066,9 +1051,6 @@ func defaultShutdownString(value string, fallback string) string {
 }
 
 func shutdownOutput(cfg runningShutdownConfig) io.Writer {
-	if cfg.TerminalDashboard {
-		return io.Discard
-	}
 	if cfg.Output == nil {
 		return io.Discard
 	}

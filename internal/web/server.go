@@ -2,7 +2,6 @@ package web
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/labstack/echo/v4"
 
-	"github.com/digitaldrywood/detent/internal/auth"
 	"github.com/digitaldrywood/detent/internal/buildinfo"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/telemetry"
@@ -98,10 +96,6 @@ type Server struct {
 }
 
 func NewServer(cfg Config, _ Dependencies) (*Server, error) {
-	if err := rejectSessionAuth(cfg.GlobalConfig.Auth); err != nil {
-		return nil, err
-	}
-
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
@@ -119,41 +113,12 @@ func NewServer(cfg Config, _ Dependencies) (*Server, error) {
 		assets:             newStaticAssets(cfg.StaticDir),
 	}
 	e.HTTPErrorHandler = server.handleHTTPError
-	e.Use(server.privateDashboardAccess, server.uiAPICookie)
 	e.GET("/static/*", server.assets.serve)
 	e.GET("/health", server.health)
 	e.GET(openAPIPath, server.openAPI)
 	server.warnIfAPITokenMissingOnNonLoopback()
 
 	return server, nil
-}
-
-func rejectSessionAuth(authConfig globalconfig.Auth) error {
-	if authConfig.MagicLinkEnabled() {
-		if _, err := authConfig.LinkTTLDuration(); err != nil {
-			return err
-		}
-		if _, err := authConfig.SessionTTLDuration(); err != nil {
-			return err
-		}
-		if _, err := auth.NewSMTPSender(auth.SMTPConfig{
-			Host:     authConfig.SMTP.Host,
-			Port:     authConfig.SMTP.NormalizedPort(),
-			Username: authConfig.SMTP.Username,
-			Password: authConfig.SMTP.Password,
-			From:     authConfig.SMTP.From,
-		}); err != nil {
-			return fmt.Errorf("configure magic link sender: %w", err)
-		}
-		return fmt.Errorf("configure magic link auth: %w", auth.ErrMissingStore)
-	}
-	if authConfig.OIDCEnabled() {
-		if _, err := authConfig.SessionTTLDuration(); err != nil {
-			return err
-		}
-		return fmt.Errorf("configure oidc sessions: %w", auth.ErrMissingStore)
-	}
-	return nil
 }
 
 func (s *Server) Handler() http.Handler {
