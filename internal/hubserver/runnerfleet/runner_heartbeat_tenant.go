@@ -359,11 +359,29 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 		if request.SigningKey != nil && identity.EnrollmentID != "" {
 			member, err := w.RunnerSpriteMembershipByEnrollment(ctx, identity.EnrollmentID)
 			if err == nil {
+				if member.State == "deleting" || member.State == "deleted" {
+					if request.SigningKey.State == "creating" {
+						return hubapi.NativePublicInvalid("sprite member is retiring; cannot start managed signing key creation")
+					}
+					if member.SigningKeyState == "cleaned" {
+						return hubapi.NativePublicInvalid("sprite member signing key cleanup has already finished")
+					}
+				}
 				member.SigningKeyGitHubHost = strings.TrimSpace(request.SigningKey.GitHubHost)
 				member.SigningKeyGitHubAccount = strings.TrimSpace(request.SigningKey.GitHubAccount)
 				member.SigningKeyGitHubID = request.SigningKey.GitHubKeyID
 				member.SigningKeyFingerprint = strings.TrimSpace(request.SigningKey.Fingerprint)
-				member.SigningKeyState = request.SigningKey.State
+				nextState := request.SigningKey.State
+				if member.State == "deleting" || member.State == "deleted" {
+					switch nextState {
+					case "cleaned":
+					case "cleanup_uncertain":
+						nextState = "cleanup_uncertain"
+					default:
+						nextState = "cleanup_pending"
+					}
+				}
+				member.SigningKeyState = nextState
 				member.SigningKeyCleanupError = strings.TrimSpace(request.SigningKey.CleanupError)
 				member.SigningKeyUpdatedAt = &receivedAt
 				if err := w.UpdateRunnerSpriteMembership(ctx, member); err != nil {

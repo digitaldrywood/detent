@@ -183,7 +183,7 @@ func newSpritePoolFixture(t *testing.T, failure string) (hubfixture.Native, hubs
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `[{"id":"v1","create_time":"2026-12-01T10:00:00Z"},{"id":"v2","create_time":"2026-12-02T10:00:00Z"}]`)
+			_, _ = io.WriteString(w, `[{"id":"v1","comment":"base template","create_time":"2026-12-01T10:00:00Z"},{"id":"cp-ready-v1","comment":"golden template","create_time":"2026-12-01T12:00:00Z"},{"id":"v2","comment":"base template","create_time":"2026-12-02T10:00:00Z"},{"id":"cp-unlabelled","comment":"","create_time":"2026-12-03T10:00:00Z"},{"id":"cp-recovery","comment":"detent runner bootstrap v0.173.2 (recovery only)","create_time":"2026-12-04T10:00:00Z"}]`)
 			return
 		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/fork") {
@@ -259,6 +259,13 @@ func newSpritePoolFixture(t *testing.T, failure string) (hubfixture.Native, hubs
 		}
 		if strings.Contains(r.URL.Path, "/services/") {
 			w.WriteHeader(http.StatusOK)
+			return
+		}
+		provider.mu.Lock()
+		execFail := provider.fail == "exec-unreachable"
+		provider.mu.Unlock()
+		if execFail {
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		conn, err := websocket.Accept(w, r, nil)

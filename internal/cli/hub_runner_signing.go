@@ -82,9 +82,15 @@ func newHubRunnerSetupSigningCommand(version string, resolveIdentity func() (str
 				host = signing.DefaultGitHubHost
 			}
 			authority := deps.authorityFor(host)
-			identityPath, identityErr := resolveIdentity()
-			if identityErr != nil {
-				identityPath = ""
+			var identityPath string
+			if identityFlag := cmd.Flags().Lookup("identity-file"); identityFlag != nil {
+				if identityFlag.Changed {
+					identityPath = strings.TrimSpace(identityFlag.Value.String())
+				}
+			} else if resolveIdentity != nil {
+				if resolved, identityErr := resolveIdentity(); identityErr == nil {
+					identityPath = strings.TrimSpace(resolved)
+				}
 			}
 
 			var existingOwnership *signing.ManagedKeyOwnership
@@ -193,6 +199,9 @@ func newHubRunnerCleanupSigningCommand(deps runnerSigningDeps) *cobra.Command {
 			if strings.TrimSpace(host) == "" {
 				host = signing.DefaultGitHubHost
 			}
+			if keyID <= 0 && strings.TrimSpace(fingerprint) == "" {
+				return errors.New("cleanup-signing requires --key-id or --fingerprint to identify a Detent-owned signing key")
+			}
 			cleanupState := ""
 			if keyID <= 0 && strings.TrimSpace(fingerprint) != "" {
 				cleanupState = "cleanup_pending"
@@ -255,9 +264,24 @@ func resolveRunnerHubClient(homeDir, identityPath, configPath string) (*hubclien
 		if cfg.Client.IdentityFile != "" && fileExists(cfg.Client.IdentityFile) {
 			identityPath = cfg.Client.IdentityFile
 		} else if strings.TrimSpace(homeDir) != "" {
-			candidate := filepath.Join(homeDir, ".config", "detent-runner", "identity.json")
-			if fileExists(candidate) {
-				identityPath = candidate
+			for _, candidate := range []string{
+				filepath.Join(homeDir, ".config", "detent-runner", "identity.json"),
+				filepath.Join(homeDir, ".config", "detent", "runner", "identity.json"),
+			} {
+				if fileExists(candidate) {
+					identityPath = candidate
+					break
+				}
+			}
+		}
+		if strings.TrimSpace(identityPath) == "" {
+			if hostHome, homeErr := os.UserHomeDir(); homeErr == nil && filepath.Clean(homeDir) == filepath.Clean(hostHome) {
+				if root, dirErr := os.UserConfigDir(); dirErr == nil {
+					candidate := filepath.Join(root, "detent", "runner", "identity.json")
+					if fileExists(candidate) {
+						identityPath = candidate
+					}
+				}
 			}
 		}
 	}

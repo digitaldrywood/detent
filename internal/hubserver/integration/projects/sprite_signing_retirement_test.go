@@ -5,25 +5,33 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
+	"github.com/digitaldrywood/detent/internal/hubserver/projectops"
+	"github.com/digitaldrywood/detent/internal/hubserver/sprites"
+	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/providercapacity"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
+	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/signing"
 )
 
 type fakeRetirementSigningAuthority struct {
-	mu           sync.Mutex
-	host         string
-	account      string
-	keys         map[int64]signing.GitHubSigningKey
-	deleteCalls  []int64
-	deleteErr    error
-	listErr      error
-	userErr      error
-	deleteCommit bool
+	mu            sync.Mutex
+	host          string
+	account       string
+	keys          map[int64]signing.GitHubSigningKey
+	nextID        int64
+	deleteCalls   []int64
+	deleteErr     error
+	listErr       error
+	userErr       error
+	deleteCommit  bool
+	createEntered chan struct{}
+	releaseCreate chan struct{}
 }
 
 func (f *fakeRetirementSigningAuthority) Host() string { return f.host }
@@ -50,8 +58,29 @@ func (f *fakeRetirementSigningAuthority) ListSigningKeys(context.Context) ([]sig
 	return out, nil
 }
 
-func (f *fakeRetirementSigningAuthority) CreateSigningKey(context.Context, string, string) (signing.GitHubSigningKey, error) {
-	return signing.GitHubSigningKey{}, errors.New("unexpected create in retirement fixture")
+func (f *fakeRetirementSigningAuthority) CreateSigningKey(ctx context.Context, title, publicKey string) (signing.GitHubSigningKey, error) {
+	if f.createEntered != nil {
+		close(f.createEntered)
+	}
+	if f.releaseCreate != nil {
+		select {
+		case <-f.releaseCreate:
+		case <-ctx.Done():
+			return signing.GitHubSigningKey{}, ctx.Err()
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.nextID <= 0 {
+		return signing.GitHubSigningKey{}, errors.New("unexpected create in retirement fixture")
+	}
+	f.nextID++
+	created := signing.GitHubSigningKey{ID: f.nextID, Title: title, Key: publicKey}
+	if f.keys == nil {
+		f.keys = make(map[int64]signing.GitHubSigningKey)
+	}
+	f.keys[created.ID] = created
+	return created, nil
 }
 
 func (f *fakeRetirementSigningAuthority) DeleteSigningKey(_ context.Context, keyID int64) error {
@@ -137,6 +166,19 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 		"capacity":     runner.Capacity,
 		"version":      runner.Version,
 		"sprite_name":  runner.SpriteName,
+		"backend_isolation": isolation.Report{
+			"codex": {isolation.NativeTrusted},
+			"test":  {isolation.Sandbox, isolation.NativeTrusted},
+		},
+		"provider_reports": []providercapacity.Report{hubfixture.CapacityReport(f.Hub.Now())},
+		"capacity_configuration": runnerauth.CapacityConfig{
+			Revision:     strings.Repeat("c", 64),
+			LocalLimit:   1,
+			ClientLimit:  1,
+			RuntimeLimit: 1,
+			Manageable:   true,
+			ObservedAt:   f.Hub.Now(),
+		},
 		"local_checks": runnerauth.LocalChecks{
 			Checkout:      "passed",
 			Doctor:        "passed",
@@ -180,18 +222,33 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 		return fakeAuth
 	})
 
-	now := f.Hub.Config.Clock()
-	leaseID := "lease_active_work"
-	insertSpriteLeaseFixture(t, f, leaseID, "session_active", "", now, now.Add(10*time.Minute))
+	issue := f.Create(t, "Publish final signed change before Sprite retirement")
+	claimResp := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/claims", runner.Credential, tracker.NativeClaim{
+		PolicyID:      hubfixture.Policy().ID,
+		WorkItemID:    issue.WorkItemID,
+		MachineID:     runner.MachineID,
+		SessionID:     "session_final_signed_pub",
+		TTLSeconds:    90,
+		ProtocolMajor: 2,
+		Capabilities:  []string{"native_issues", "scoped_collaboration", tracker.NativeExecutionCapability},
+		ProviderCandidates: []tracker.NativeCapacityCandidate{{
+			WorkItemID:  issue.WorkItemID,
+			Revision:    issue.Revision,
+			Requirement: providercapacity.Requirement{Role: "implement", Backend: "codex", Model: "test-model"},
+		}},
+	})
+	hubfixture.RequireStatus(t, claimResp, http.StatusOK)
+	var lease tracker.NativeLease
+	hubfixture.Decode(t, claimResp, &lease)
 
-	// Mark member deleting while active work / pending final publication still holds the lease,
+	// Mark member deleting while active work still needs to sign and publish its final Change,
 	// then drive the existing ScaleSpritePool lifecycle owner.
 	spriteFixtureExec(t, f, `UPDATE runner_sprite_memberships SET state='deleting', signing_key_state='cleanup_pending' WHERE organization_id=$1 AND name=$2`, scope.Organization, member.Name)
 	if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
 		t.Fatalf("ScaleSpritePool while active work held: %v", err)
 	}
 	if len(fakeAuth.deleteCalls) != 0 {
-		t.Fatalf("signing key must NOT be revoked while active work still needs it; deleteCalls=%v", fakeAuth.deleteCalls)
+		t.Fatalf("signing key must NOT be revoked while final signed publication is pending; deleteCalls=%v", fakeAuth.deleteCalls)
 	}
 	view, err = ops.SpritePoolResponse(t.Context(), scope)
 	if err != nil {
@@ -201,11 +258,45 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 		t.Fatalf("unexpected draining member state: %+v", view.Members[0])
 	}
 
-	// Once final publication completes and the lease is released, ScaleSpritePool executes exact-key cleanup.
-	spriteFixtureExec(t, f, `UPDATE leases SET released_at=$1 WHERE organization_id=$2 AND lease_id=$3`, now.Add(time.Minute), scope.Organization, leaseID)
+	// Publish the final signed Change version through the existing Hub Change owner while holding the lease.
+	changesPath := f.Base + "/work-items/" + string(issue.WorkItemID) + "/changes"
+	createChangeResp := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, changesPath, f.Token, tracker.CreateChange{
+		Mutation: tracker.Mutation{IdempotencyKey: "final-signed-change"},
+		Title:    "Final signed change from retiring Sprite",
+		Body:     "Signed before Sprite retirement",
+	})
+	hubfixture.RequireStatus(t, createChangeResp, http.StatusOK)
+	var createdChange tracker.ChangeRequest
+	hubfixture.Decode(t, createChangeResp, &createdChange)
+
+	publishResp := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, changesPath+"/"+createdChange.ID+"/versions", f.Token, tracker.PublishChangeVersion{
+		Mutation:           tracker.Mutation{IdempotencyKey: "final-signed-version"},
+		ChangeVersionInput: hubfixture.ChangeInput(),
+	})
+	hubfixture.RequireStatus(t, publishResp, http.StatusOK)
+	var publishedVersion tracker.ChangeVersion
+	hubfixture.Decode(t, publishResp, &publishedVersion)
+	if publishedVersion.ID == "" {
+		t.Fatal("expected durable Change version ID from publication")
+	}
+
+	// While the lease is still held after publishing, retirement still waits for durable completion/release.
+	if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
+		t.Fatalf("ScaleSpritePool while lease still active: %v", err)
+	}
+	if len(fakeAuth.deleteCalls) != 0 {
+		t.Fatalf("signing key must NOT be revoked before lease release completes; deleteCalls=%v", fakeAuth.deleteCalls)
+	}
+
+	// Complete and release the lease through the real Hub lease release endpoint.
+	releaseResp := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/leases/"+string(lease.ID)+"/release", runner.Credential, tracker.NativeLeaseMutation{
+		FencingToken: lease.FencingToken,
+		Reason:       "completed",
+	})
+	hubfixture.RequireStatus(t, releaseResp, http.StatusNoContent)
 
 	if err := ops.ScaleSpritePool(t.Context(), scope, false); err != nil {
-		t.Fatalf("ScaleSpritePool after final publication finished: %v", err)
+		t.Fatalf("ScaleSpritePool after durable final publication finished: %v", err)
 	}
 	if len(fakeAuth.deleteCalls) != 1 || fakeAuth.deleteCalls[0] != 1290086 {
 		t.Fatalf("expected exact owned key ID 1290086 deleted, got %v", fakeAuth.deleteCalls)
@@ -217,8 +308,17 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Members[0].State != "deleted" || view.Members[0].SigningKeyState != "cleaned" {
-		t.Fatalf("expected member deleted and key cleaned, got %+v", view.Members[0])
+	var retiredMember projectops.SpritePoolMember
+	foundRetired := false
+	for _, candidate := range view.Members {
+		if candidate.Name == member.Name {
+			retiredMember = candidate
+			foundRetired = true
+			break
+		}
+	}
+	if !foundRetired || retiredMember.State != "deleted" || retiredMember.SigningKeyState != "cleaned" {
+		t.Fatalf("expected member %q deleted and key cleaned, got found=%t member=%+v", member.Name, foundRetired, retiredMember)
 	}
 
 	t.Run("RetirePoolSpriteReservation executes exact-key cleanup on failed provisioning", func(t *testing.T) {
@@ -257,6 +357,160 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 		}
 		if after2.Members[0].State != "deleted" || after2.Members[0].SigningKeyState != "cleaned" {
 			t.Fatalf("expected failed-provisioning member cleaned, got %+v", after2.Members[0])
+		}
+	})
+
+	t.Run("serializes concurrent setup creating with retirement at fixture barrier", func(t *testing.T) {
+		f3, scope3, provider3, baseOps3 := newSpritePoolFixture(t, "")
+		setSpriteAllocationFixture(t, f3, 1, 0)
+		if err := baseOps3.ScaleSpritePool(t.Context(), scope3, false); err != nil {
+			t.Fatal(err)
+		}
+		runner3 := provider3.runners[0]
+		view3, err := baseOps3.SpritePoolResponse(t.Context(), scope3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		memberName := view3.Members[0].Name
+		heartbeatPath := f3.Base + "/machines/" + string(runner3.MachineID) + "/heartbeat"
+
+		createEntered := make(chan struct{})
+		releaseCreate := make(chan struct{})
+		t.Cleanup(func() {
+			select {
+			case <-releaseCreate:
+			default:
+				close(releaseCreate)
+			}
+		})
+		fakeAuth3 := &fakeRetirementSigningAuthority{
+			host:          "github.com",
+			account:       "alice-example",
+			nextID:        6000,
+			keys:          map[int64]signing.GitHubSigningKey{},
+			createEntered: createEntered,
+			releaseCreate: releaseCreate,
+		}
+		ops3 := baseOps3.WithSigningKeyAuthority(func(context.Context, string, string) signing.SigningKeyAuthority {
+			return fakeAuth3
+		})
+
+		setupDone := make(chan error, 1)
+		setupHome := t.TempDir()
+		go func() {
+			_, setupErr := signing.SetupManagedSigning(t.Context(), signing.SetupManagedOptions{
+				MemberName: memberName,
+				HomeDir:    setupHome,
+				Authority:  fakeAuth3,
+				RecordOwnership: func(_ context.Context, owned signing.ManagedKeyOwnership) error {
+					resp := hubfixture.Request(t, f3.Hub.Handler(), http.MethodPost, heartbeatPath, runner3.Credential, map[string]any{
+						"display_name": runner3.DisplayName,
+						"capacity":     runner3.Capacity,
+						"version":      runner3.Version,
+						"sprite_name":  runner3.SpriteName,
+						"signing_key": runnerauth.SigningKeyOwnership{
+							GitHubHost:    owned.GitHubHost,
+							GitHubAccount: owned.GitHubAccount,
+							GitHubKeyID:   owned.GitHubKeyID,
+							Fingerprint:   owned.Fingerprint,
+							State:         owned.State,
+							CleanupError:  owned.CleanupError,
+						},
+					})
+					if resp.Code != http.StatusOK {
+						return errors.New(resp.Body.String())
+					}
+					return nil
+				},
+			})
+			setupDone <- setupErr
+		}()
+
+		// Wait until pre-write creating is persisted and GitHub CreateSigningKey is blocked at the barrier.
+		select {
+		case <-createEntered:
+		case <-t.Context().Done():
+			t.Fatal("timed out waiting for CreateSigningKey barrier")
+		}
+
+		// Retirement observing an in-flight creating row must defer cleanup and preserve the runner credential.
+		retireErr := ops3.RetirePoolSpriteMember(t.Context(), scope3, memberName)
+		if !errors.Is(retireErr, projectops.ErrSpriteMemberDraining) {
+			t.Fatalf("RetirePoolSpriteMember during in-flight create err = %v, want ErrSpriteMemberDraining", retireErr)
+		}
+		midView, err := ops3.SpritePoolResponse(t.Context(), scope3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if midView.Members[0].State != "deleting" || midView.Members[0].SigningKeyState != "creating" {
+			t.Fatalf("expected deleting+creating while create is in flight, got %+v", midView.Members[0])
+		}
+		fakeAuth3.mu.Lock()
+		earlyDeletes := len(fakeAuth3.deleteCalls)
+		fakeAuth3.mu.Unlock()
+		if earlyDeletes != 0 {
+			t.Fatalf("retirement must not delete or finalize before in-flight create completes; deleteCalls=%d", earlyDeletes)
+		}
+
+		// Release the barrier so setup finishes creating key 6001 and reports it to the Hub.
+		close(releaseCreate)
+		if err := <-setupDone; err != nil {
+			t.Fatalf("SetupManagedSigning() error = %v", err)
+		}
+
+		// Hub must have transitioned the retiring member's signing key to cleanup_pending with key ID 6001.
+		afterCreateView, err := ops3.SpritePoolResponse(t.Context(), scope3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterCreateView.Members[0].State != "deleting" || afterCreateView.Members[0].SigningKeyState != "cleanup_pending" {
+			t.Fatalf("expected deleting+cleanup_pending after in-flight create reported key, got %+v", afterCreateView.Members[0])
+		}
+
+		// Subsequent retirement now deletes exact key 6001 and finishes deletion.
+		if err := ops3.RetirePoolSpriteMember(t.Context(), scope3, memberName); err != nil {
+			t.Fatalf("RetirePoolSpriteMember after create completed: %v", err)
+		}
+		fakeAuth3.mu.Lock()
+		gotDeletes := append([]int64(nil), fakeAuth3.deleteCalls...)
+		remainingKeys := len(fakeAuth3.keys)
+		fakeAuth3.mu.Unlock()
+		if len(gotDeletes) != 1 || gotDeletes[0] != 6001 || remainingKeys != 0 {
+			t.Fatalf("expected exact key 6001 deleted with 0 remaining, deletes=%v remaining=%d", gotDeletes, remainingKeys)
+		}
+		finalView, err := ops3.SpritePoolResponse(t.Context(), scope3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if finalView.Members[0].State != "deleted" || finalView.Members[0].SigningKeyState != "cleaned" {
+			t.Fatalf("expected deleted+cleaned after serialized retirement, got %+v", finalView.Members[0])
+		}
+	})
+
+	t.Run("rejects ineligible explicit source checkpoint before issuing fork", func(t *testing.T) {
+		for _, badCheckpoint := range []string{"cp-unlabelled", "cp-recovery"} {
+			t.Run(badCheckpoint, func(t *testing.T) {
+				_, scope4, provider4, ops4 := newSpritePoolFixture(t, "")
+				initial, err := ops4.ReadSpritePool(t.Context(), scope4)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := ops4.SetSpritePoolCommand(t.Context(), scope4, projectops.SpritePoolCommand{
+					Mutation:           tracker.Mutation{IdempotencyKey: "bad-fork-" + badCheckpoint},
+					PoolSettings:       sprites.PoolSettings{MinRunners: 1, MaxRunners: 1, IdleSeconds: 300, Revision: initial.Revision},
+					TemplateSprite:     new("golden-template"),
+					SourceCheckpointID: new(badCheckpoint),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				_ = ops4.ScaleSpritePool(t.Context(), scope4, true)
+				provider4.mu.Lock()
+				forks := len(provider4.forkCalls)
+				provider4.mu.Unlock()
+				if forks != 0 {
+					t.Fatalf("expected 0 fork calls for ineligible explicit checkpoint %q, got %d", badCheckpoint, forks)
+				}
+			})
 		}
 	})
 }
@@ -355,4 +609,53 @@ func TestProjectSpriteRetirementTruthfulCleanupFailures(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("unreachable Sprite via production exec path preserves cleanup_pending and keeps member deleting", func(t *testing.T) {
+		t.Parallel()
+		f, scope, provider, baseOps := newSpritePoolFixture(t, "")
+		setSpriteAllocationFixture(t, f, 1, 0)
+		if err := baseOps.ScaleSpritePool(t.Context(), scope, false); err != nil {
+			t.Fatal(err)
+		}
+		runner := provider.runners[0]
+		heartbeatPath := f.Base + "/machines/" + string(runner.MachineID) + "/heartbeat"
+		hb := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, heartbeatPath, runner.Credential, map[string]any{
+			"display_name": runner.DisplayName,
+			"capacity":     runner.Capacity,
+			"version":      runner.Version,
+			"sprite_name":  runner.SpriteName,
+			"signing_key": runnerauth.SigningKeyOwnership{
+				GitHubHost:    "github.com",
+				GitHubAccount: "alice-example",
+				GitHubKeyID:   4243,
+				Fingerprint:   "SHA256:exampleunreachable",
+				State:         "active",
+			},
+		})
+		if hb.Code != http.StatusOK {
+			t.Fatalf("heartbeat status = %d: %s", hb.Code, hb.Body.String())
+		}
+		view, err := baseOps.SpritePoolResponse(t.Context(), scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		memberName := view.Members[0].Name
+
+		// Exercise the production Sprite exec cleanup branch (no WithSigningKeyAuthority override)
+		// when the Sprite is unreachable.
+		provider.mu.Lock()
+		provider.fail = "exec-unreachable"
+		provider.mu.Unlock()
+
+		if err := baseOps.RetirePoolSpriteMember(t.Context(), scope, memberName); err == nil {
+			t.Fatal("expected error when production Sprite exec cleanup cannot reach the Sprite")
+		}
+		after, err := baseOps.SpritePoolResponse(t.Context(), scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Members[0].State != "deleting" || after.Members[0].SigningKeyState != "cleanup_pending" || after.Members[0].SigningKeyCleanupError == "" {
+			t.Fatalf("expected deleting+cleanup_pending with cleanup error on unreachable Sprite, got %+v", after.Members[0])
+		}
+	})
 }

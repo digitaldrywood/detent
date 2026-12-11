@@ -164,7 +164,7 @@ func TestLatestSpriteCheckpointID(t *testing.T) {
 	}{
 		{
 			name:    "picks newest create_time regardless of order",
-			payload: `[{"id":"v1","create_time":"2026-12-01T10:00:00Z"},{"id":"v3","create_time":"2026-12-03T10:00:00Z"},{"id":"v2","create_time":"2026-12-02T10:00:00Z"}]`,
+			payload: `[{"id":"v1","comment":"base template","create_time":"2026-12-01T10:00:00Z"},{"id":"v3","comment":"base template","create_time":"2026-12-03T10:00:00Z"},{"id":"v2","comment":"base template","create_time":"2026-12-02T10:00:00Z"}]`,
 			want:    "v3",
 		},
 		{

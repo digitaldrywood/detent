@@ -371,4 +371,153 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 			t.Fatal("reportRunnerSigningToHub with missing Hub URL must return an error")
 		}
 	})
+
+	t.Run("cobra runner setup-signing resolves Sprite bootstrap layout without identity flag and preserves explicit flag precedence", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu       sync.Mutex
+			binding  runnerauth.Binding
+			recorded []runnerauth.SigningKeyOwnership
+		)
+		hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v2/capabilities":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"version":                "test",
+					"minimum_runner_version": "0.0.1",
+					"protocol_majors":        []int{2},
+					"event_schema_versions":  []int{1},
+					"features":               []string{},
+				})
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/runners/"+binding.RunnerID):
+				mu.Lock()
+				var current *runnerauth.SigningKeyOwnership
+				if len(recorded) > 0 {
+					last := recorded[len(recorded)-1]
+					current = &last
+				}
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(runnerauth.Identity{
+					Binding:        binding,
+					Scope:          "projects",
+					OrganizationID: "org_11111111111111111111",
+					ProjectIDs:     []tracker.ProjectID{"prj_11111111111111111111111111111111"},
+					Operations:     []string{runnerauth.Heartbeat, runnerauth.Read},
+					ExpiresAt:      time.Now().Add(24 * time.Hour),
+					SigningKey:     current,
+				})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				var req struct {
+					DisplayName string                          `json:"display_name"`
+					SigningKey  *runnerauth.SigningKeyOwnership `json:"signing_key"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				if req.SigningKey != nil {
+					recorded = append(recorded, *req.SigningKey)
+				}
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
+					RunnerID: binding.RunnerID,
+					Revision: 1,
+					Routing: runnerauth.Routing{
+						Scope:         "projects",
+						DisplayName:   req.DisplayName,
+						State:         "active",
+						CapacityLimit: 1,
+						ProjectIDs:    []tracker.ProjectID{"prj_11111111111111111111111111111111"},
+					},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(hub.Close)
+
+		home := t.TempDir()
+		managedDir := filepath.Join(home, ".config", "detent-runner")
+		if err := os.MkdirAll(managedDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		identityPath := filepath.Join(managedDir, "identity.json")
+		file, err := runnerauth.Initialize(identityPath, hub.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binding = file.Identity.Binding
+		file.Identity.Scope = "projects"
+		file.Identity.OrganizationID = "org_11111111111111111111"
+		file.Identity.ProjectIDs = []tracker.ProjectID{"prj_11111111111111111111111111111111"}
+		file.Identity.Operations = []string{runnerauth.Heartbeat, runnerauth.Read}
+		file.Identity.ExpiresAt = time.Now().Add(24 * time.Hour)
+		if err := runnerauth.Save(identityPath, file); err != nil {
+			t.Fatal(err)
+		}
+
+		auth := &cliFakeSigningAuthority{
+			host:      "github.com",
+			user:      signing.GitHubUser{ID: 12, Login: "sprite-user", Name: "Sprite User", Email: "sprite@example.invalid"},
+			hasScopes: false,
+			nextID:    1200,
+		}
+		deps := runnerSigningDeps{
+			homeDir:      func() (string, error) { return home, nil },
+			hostname:     func() (string, error) { return "sprite-managed-1", nil },
+			authorityFor: func(string) signing.SigningKeyAuthority { return auth },
+			refreshAuth: func(context.Context, string, io.Reader, io.Writer, io.Writer) error {
+				auth.mu.Lock()
+				auth.hasScopes = true
+				auth.mu.Unlock()
+				return nil
+			},
+			lookupOwnership: lookupRunnerSigningOwnershipFromHub,
+			reportToHub:     reportRunnerSigningToHub,
+		}
+
+		// 1. Explicit --identity-file pointing at a missing file must NOT fall back to ~/.config/detent-runner/identity.json.
+		auth.hasScopes = true
+		explicitMissingCmd := newHubRunnerCommandWithSigningDeps("0.174.0", func(string) string { return "" }, deps)
+		explicitMissingCmd.SetOut(io.Discard)
+		explicitMissingCmd.SetErr(io.Discard)
+		explicitMissingCmd.SetArgs([]string{"--identity-file", filepath.Join(home, "nonexistent.json"), "setup-signing", "--non-interactive"})
+		if err := explicitMissingCmd.ExecuteContext(t.Context()); err == nil {
+			t.Fatal("explicit --identity-file pointing to missing file must fail closed instead of falling back to managed identity")
+		}
+		if auth.createCalled != 0 {
+			t.Fatalf("explicit missing --identity-file must fail before creating GitHub key; createCalled=%d", auth.createCalled)
+		}
+
+		// 2. Displayed post-login command (`detent hub runner setup-signing`) with NO --identity-file flag
+		// refreshes scopes and records ownership via ~/.config/detent-runner/identity.json.
+		auth.hasScopes = false
+		postLoginCmd := newHubRunnerCommandWithSigningDeps("0.174.0", func(string) string { return "" }, deps)
+		postLoginCmd.SetOut(io.Discard)
+		postLoginCmd.SetErr(io.Discard)
+		postLoginCmd.SetArgs([]string{"setup-signing"})
+		if err := postLoginCmd.ExecuteContext(t.Context()); err != nil {
+			t.Fatalf("post-login setup-signing with bootstrap layout failed: %v", err)
+		}
+		mu.Lock()
+		gotRecorded := append([]runnerauth.SigningKeyOwnership(nil), recorded...)
+		mu.Unlock()
+		if len(gotRecorded) < 2 || gotRecorded[0].State != "creating" || gotRecorded[len(gotRecorded)-1].State != "active" || gotRecorded[len(gotRecorded)-1].GitHubKeyID != 1201 {
+			t.Fatalf("unexpected Hub ownership records from post-login Cobra command: %+v", gotRecorded)
+		}
+
+		// 3. cleanup-signing without --key-id or --fingerprint must refuse and leave local key untouched.
+		unownedCleanup := newHubRunnerCommandWithSigningDeps("0.174.0", func(string) string { return "" }, deps)
+		unownedCleanup.SetOut(io.Discard)
+		unownedCleanup.SetErr(io.Discard)
+		unownedCleanup.SetArgs([]string{"cleanup-signing"})
+		if err := unownedCleanup.ExecuteContext(t.Context()); err == nil {
+			t.Fatal("cleanup-signing without --key-id or --fingerprint must return an error")
+		}
+		if _, err := os.Stat(signing.DefaultManagedKeyPath(home)); err != nil {
+			t.Fatalf("unowned cleanup-signing must not delete local key: %v", err)
+		}
+	})
 }

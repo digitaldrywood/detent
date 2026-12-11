@@ -311,9 +311,7 @@ func CleanupManagedSigning(ctx context.Context, opts CleanupManagedOptions) (Cle
 	fingerprint := strings.TrimSpace(opts.Ownership.Fingerprint)
 	hasPendingFingerprint := targetKeyID <= 0 && fingerprint != "" && opts.Ownership.State != "" && opts.Ownership.State != "cleaned"
 	if targetKeyID <= 0 && !hasPendingFingerprint {
-		localRemoved, err := cleanupLocalManagedKey(ctx, opts.HomeDir, opts.KeyPath, opts.GitConfigPath)
-		result.LocalRemoved = localRemoved
-		return result, err
+		return result, nil
 	}
 
 	if opts.Authority == nil {
@@ -342,7 +340,7 @@ func CleanupManagedSigning(ctx context.Context, opts CleanupManagedOptions) (Cle
 			result.Outcome = CleanupOutcomeCleaned
 			result.AlreadyDeleted = true
 			if strings.TrimSpace(opts.HomeDir) != "" || strings.TrimSpace(opts.KeyPath) != "" {
-				localRemoved, localErr := cleanupLocalManagedKey(ctx, opts.HomeDir, opts.KeyPath, opts.GitConfigPath)
+				localRemoved, localErr := cleanupLocalManagedKey(ctx, opts.HomeDir, opts.KeyPath, opts.GitConfigPath, fingerprint)
 				result.LocalRemoved = localRemoved
 				if localErr != nil {
 					return result, localErr
@@ -387,7 +385,7 @@ func CleanupManagedSigning(ctx context.Context, opts CleanupManagedOptions) (Cle
 	}
 
 	if strings.TrimSpace(opts.HomeDir) != "" || strings.TrimSpace(opts.KeyPath) != "" {
-		localRemoved, localErr := cleanupLocalManagedKey(ctx, opts.HomeDir, opts.KeyPath, opts.GitConfigPath)
+		localRemoved, localErr := cleanupLocalManagedKey(ctx, opts.HomeDir, opts.KeyPath, opts.GitConfigPath, fingerprint)
 		result.LocalRemoved = localRemoved
 		if localErr != nil {
 			return result, localErr
@@ -772,7 +770,11 @@ func unsetGitConfig(ctx context.Context, gitConfig, key string) error {
 	return err
 }
 
-func cleanupLocalManagedKey(ctx context.Context, homeDir, keyPath, gitConfig string) (bool, error) {
+func cleanupLocalManagedKey(ctx context.Context, homeDir, keyPath, gitConfig, expectedFingerprint string) (bool, error) {
+	wantFP := strings.TrimSpace(expectedFingerprint)
+	if wantFP == "" {
+		return false, nil
+	}
 	if strings.TrimSpace(keyPath) == "" && strings.TrimSpace(homeDir) != "" {
 		keyPath = DefaultManagedKeyPath(homeDir)
 	}
@@ -780,6 +782,26 @@ func cleanupLocalManagedKey(ctx context.Context, homeDir, keyPath, gitConfig str
 		return false, nil
 	}
 	pubPath := keyPath + ".pub"
+	var localFP string
+	switch {
+	case fileExistsAt(pubPath):
+		fp, err := publicKeyFingerprint(ctx, pubPath)
+		if err != nil {
+			return false, nil
+		}
+		localFP = fp
+	case fileExistsAt(keyPath):
+		fp, err := publicKeyFingerprint(ctx, keyPath)
+		if err != nil {
+			return false, nil
+		}
+		localFP = fp
+	default:
+		return false, nil
+	}
+	if strings.TrimSpace(localFP) != wantFP {
+		return false, nil
+	}
 	removed := false
 	for _, path := range []string{keyPath, pubPath} {
 		if err := os.Remove(path); err == nil {
@@ -803,4 +825,12 @@ func cleanupLocalManagedKey(ctx context.Context, homeDir, keyPath, gitConfig str
 		}
 	}
 	return removed, nil
+}
+
+func fileExistsAt(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	_, err := os.Stat(path)
+	return err == nil
 }

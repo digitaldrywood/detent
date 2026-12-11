@@ -746,4 +746,86 @@ func TestCleanupManagedSigningTruthfulOutcomes(t *testing.T) {
 			t.Fatalf("expected paginated list to fetch at least 2 pages, listCalls=%d", acc.listCalls)
 		}
 	})
+
+	t.Run("unowned invocation without key ID or pending fingerprint leaves local key untouched", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		keyPath := DefaultManagedKeyPath(home)
+		pubPath := keyPath + ".pub"
+		if err := ensureManagedKeyPair(t.Context(), keyPath, pubPath, "manual-member", "manual@example.invalid"); err != nil {
+			t.Fatal(err)
+		}
+		gitCfg := filepath.Join(home, ".gitconfig")
+		if err := configureGitSigning(t.Context(), gitCfg, GitHubUser{Name: "Manual", Email: "manual@example.invalid"}, pubPath); err != nil {
+			t.Fatal(err)
+		}
+		res, err := CleanupManagedSigning(t.Context(), CleanupManagedOptions{
+			HomeDir:       home,
+			GitConfigPath: gitCfg,
+		})
+		if err != nil {
+			t.Fatalf("CleanupManagedSigning() error = %v", err)
+		}
+		if res.Outcome != CleanupOutcomeNotRequired || res.LocalRemoved {
+			t.Fatalf("expected not_required with LocalRemoved=false, got %+v", res)
+		}
+		if _, err := os.Stat(keyPath); err != nil {
+			t.Fatalf("private key must not be removed without ownership: %v", err)
+		}
+		if _, err := os.Stat(pubPath); err != nil {
+			t.Fatalf("public key must not be removed without ownership: %v", err)
+		}
+		gotKey, err := runGitConfig(t.Context(), gitCfg, "--get", "user.signingkey")
+		if err != nil || strings.TrimSpace(gotKey) != pubPath {
+			t.Fatalf("git user.signingkey must remain intact, got %q err=%v", gotKey, err)
+		}
+	})
+
+	t.Run("replaced or manual key at default path is preserved when fingerprint does not match ownership", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		keyPath := DefaultManagedKeyPath(home)
+		pubPath := keyPath + ".pub"
+		if err := ensureManagedKeyPair(t.Context(), keyPath, pubPath, "replacement-member", "manual@example.invalid"); err != nil {
+			t.Fatal(err)
+		}
+		gitCfg := filepath.Join(home, ".gitconfig")
+		if err := configureGitSigning(t.Context(), gitCfg, GitHubUser{Name: "Manual", Email: "manual@example.invalid"}, pubPath); err != nil {
+			t.Fatal(err)
+		}
+		acc := &fakeGitHubAccount{
+			user:   GitHubUser{ID: 503, Login: "owner-user", Name: "Owner", Email: "owner@example.invalid"},
+			scopes: "read:ssh_signing_key, write:ssh_signing_key",
+			token:  "gho_replace",
+			keys:   []GitHubSigningKey{{ID: 888, Title: "Detent sprite-old signing", Key: "ssh-ed25519 AAAAold"}},
+		}
+		fake := newFakeGitHubSigningServer(t, acc)
+		res, err := CleanupManagedSigning(t.Context(), CleanupManagedOptions{
+			HomeDir:       home,
+			GitConfigPath: gitCfg,
+			Ownership: ManagedKeyOwnership{
+				GitHubHost:    "github.com",
+				GitHubAccount: "owner-user",
+				GitHubKeyID:   888,
+				Fingerprint:   "SHA256:differentOwnedFingerprint",
+			},
+			Authority: fake.authority(acc.token),
+		})
+		if err != nil {
+			t.Fatalf("CleanupManagedSigning() error = %v", err)
+		}
+		if res.Outcome != CleanupOutcomeCleaned || res.LocalRemoved {
+			t.Fatalf("expected remote key cleaned and local replaced key preserved, got %+v", res)
+		}
+		if _, err := os.Stat(keyPath); err != nil {
+			t.Fatalf("replaced private key must be preserved: %v", err)
+		}
+		if _, err := os.Stat(pubPath); err != nil {
+			t.Fatalf("replaced public key must be preserved: %v", err)
+		}
+		gotKey, err := runGitConfig(t.Context(), gitCfg, "--get", "user.signingkey")
+		if err != nil || strings.TrimSpace(gotKey) != pubPath {
+			t.Fatalf("git user.signingkey for replaced key must be preserved, got %q err=%v", gotKey, err)
+		}
+	})
 }
