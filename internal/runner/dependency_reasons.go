@@ -89,7 +89,7 @@ func (r *Runner) generateTextTurn(ctx context.Context, backend AgentBackend, req
 		usage.Model = "provider_default"
 	}
 	normalizeUsage := NewTokenUsageNormalizer(false)
-	result, err, cleanupErr := runAgentBackendTurnWithTools(ctx, backend, request, nil, nil, func(_ context.Context, update AgentUpdate) error {
+	result, err, cleanupErr := runAgentBackendTurnWithTools(ctx, textGenerationBackend{AgentBackend: backend}, request, nil, nil, func(_ context.Context, update AgentUpdate) error {
 		if update.Type == AgentUpdateTokenUsage {
 			update.Tokens = normalizeUsage(update.Tokens)
 			usage.Tokens = TokenTotals{InputTokens: update.Tokens.InputTokens, CachedInputTokens: update.Tokens.CachedInputTokens, OutputTokens: update.Tokens.OutputTokens}
@@ -120,15 +120,30 @@ func (r *Runner) generateTextTurn(ctx context.Context, backend AgentBackend, req
 	usageCtx, cancelUsage := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	usageErr := reportTurnUsage(usageCtx, execution, usage, request.Model, backendKind, r.usagePricerForContext(ctx), r.logger)
 	cancelUsage()
-	if err != nil && cleanupErr == nil && usageErr == nil {
-		if finished := finish(err); finished != nil {
-			return "", &textGenerationError{err: finished}
-		}
-	}
-	if err := errors.Join(finish(errors.Join(err, cleanupErr)), usageErr); err != nil {
+	finishErr := finish(nil)
+	if err != nil && cleanupErr == nil && usageErr == nil && finishErr == nil {
 		return "", err
 	}
+	var textErr *textGenerationError
+	if errors.As(err, &textErr) {
+		err = textErr.err
+	}
+	if combined := errors.Join(err, cleanupErr, finishErr, usageErr); combined != nil {
+		return "", combined
+	}
 	return strings.TrimSpace(text.String()), nil
+}
+
+type textGenerationBackend struct {
+	AgentBackend
+}
+
+func (b textGenerationBackend) RunTurn(ctx context.Context, request AgentTurnRequest, onUpdate AgentUpdateHandler) (AgentTurnResult, error) {
+	result, err := b.AgentBackend.RunTurn(ctx, request, onUpdate)
+	if err != nil {
+		return result, &textGenerationError{err: err}
+	}
+	return result, nil
 }
 
 type textGenerationError struct {

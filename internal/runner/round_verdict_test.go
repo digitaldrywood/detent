@@ -1816,6 +1816,20 @@ func TestReusedSourceBindingMatchesExactVersionAndHead(t *testing.T) {
 	if !since2.Equal(t1) {
 		t.Fatalf("reusedSourceBinding(phaseSource) since = %v, want exact att-1 version timestamp %v (ignoring headless step at %v)", since2, t1, t2)
 	}
+	run3 := &runnerRun{
+		phaseSource: &tracker.NativePhaseReceipt{AttemptID: "", HeadSHA: head},
+	}
+	since3, _, _ := run3.reusedSourceBinding(recovery)
+	if !since3.IsZero() {
+		t.Fatalf("reusedSourceBinding(empty attemptID) since = %v, want zero (no wildcard match)", since3)
+	}
+	runNoVerdictReader := &runnerRun{
+		workflow: config.Workflow{Config: config.Default()},
+		req:      RunRequest{Execution: &testExecution{}, Issue: connector.Issue{Description: "## Acceptance Criteria\n- A\n"}},
+	}
+	if changed, err := runNoVerdictReader.reusedSourceCriteriaChanged(t.Context(), "", head, "att-1"); err != nil || !changed {
+		t.Fatalf("reusedSourceCriteriaChanged(no verdict reader) = (%v, %v), want (true, nil)", changed, err)
+	}
 }
 
 type failingHeadWorkspace struct {

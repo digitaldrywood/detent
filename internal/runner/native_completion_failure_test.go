@@ -16,6 +16,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -24,12 +25,21 @@ import (
 
 type nativeStageFailureExecution struct {
 	readToolTestExecution
-	stage        string
-	err          error
-	prepared     string
-	onFailure    func()
-	onValidator  func()
-	observations []tracker.NativeRuntimeObservation
+	stage         string
+	err           error
+	prepared      string
+	onFailure     func()
+	onValidator   func()
+	observations  []tracker.NativeRuntimeObservation
+	latestVerdict *progresscheck.RoundVerdict
+}
+
+func (e *nativeStageFailureExecution) LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error) {
+	return e.latestVerdict, nil
+}
+
+func (e *nativeStageFailureExecution) RecordRoundVerdict(context.Context, progresscheck.RoundInput) error {
+	return nil
 }
 
 func (e *nativeStageFailureExecution) ObserveRuntime(_ context.Context, observation tracker.NativeRuntimeObservation) error {
@@ -706,8 +716,16 @@ func TestNativeCompletionDefersCompletedRuntimeHeartbeatUntilValidationEnds(t *t
 			execution.recovery.ChangeDetail = &tracker.ChangeDetail{
 				Change: tracker.ChangeRequest{ID: "chg_example", CurrentVersion: "ver_example"},
 				Versions: []tracker.ChangeVersion{
-					{ID: "ver_example", ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: "deadbeef"}, CreatedAt: t0},
+					{ID: "ver_example", ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: "deadbeef", AttemptID: "att_example"}, CreatedAt: t0},
 				},
+			}
+			criteriaRev, revErr := progresscheck.CriteriaRevision(nil)
+			if revErr != nil {
+				t.Fatal(revErr)
+			}
+			execution.latestVerdict = &progresscheck.RoundVerdict{
+				RoundInput: progresscheck.RoundInput{CriteriaRevision: criteriaRev, HeadSHA: "deadbeef"},
+				AttemptID:  "att_example",
 			}
 			execution.onValidator = func() {
 				if len(execution.observations) > 0 {

@@ -2074,12 +2074,12 @@ func (s *runnerRun) reusedSourceBinding(recovery tracker.NativeRecovery) (since 
 		return time.Time{}
 	}
 	turnStepCompletedAt := func(targetAttemptID, targetHead string) time.Time {
-		if targetHead == "" {
+		if targetAttemptID == "" || targetHead == "" {
 			return time.Time{}
 		}
 		for i := len(recovery.Attempts) - 1; i >= 0; i-- {
 			attempt := recovery.Attempts[i]
-			if targetAttemptID != "" && attempt.AttemptID != targetAttemptID {
+			if attempt.AttemptID != targetAttemptID {
 				continue
 			}
 			for j := len(attempt.Steps) - 1; j >= 0; j-- {
@@ -2138,10 +2138,6 @@ func (s *runnerRun) reusedSourceBinding(recovery tracker.NativeRecovery) (since 
 }
 
 func (s *runnerRun) reusedSourceCriteriaChanged(ctx context.Context, recoveryBody, reusedHead, reusedAttemptID string) (bool, error) {
-	execution, ok := s.req.Execution.(RoundVerdictExecution)
-	if !ok {
-		return false, nil
-	}
 	contract, contractErr := s.workflow.Config.PolicyIssueContract()
 	if contractErr != nil {
 		return true, nil
@@ -2151,6 +2147,10 @@ func (s *runnerRun) reusedSourceCriteriaChanged(ctx context.Context, recoveryBod
 		issueBody = s.req.Issue.Description
 	}
 	criteria := contract.AcceptanceCriteria(issueBody)
+	execution, ok := s.req.Execution.(RoundVerdictExecution)
+	if !ok {
+		return len(criteria) > 0, nil
+	}
 	currentRev, revErr := progresscheck.CriteriaRevision(criteria)
 	if revErr != nil {
 		return true, nil
@@ -2955,6 +2955,9 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 	var repair *sourceRepair
 	if !errors.As(err, &repair) || sessionErr != nil {
 		if err == nil && sessionErr == nil && s.implementAfterPublication {
+			if _, canReconcile := s.runWorkspace.(workspace.NativeWorkFinalizer); !canReconcile {
+				return result, true, fmt.Errorf("%w: publication recovery requires fenced remote reconciliation", ErrNativeRecoveryRequired)
+			}
 			if validateErr := s.req.Execution.Validate(ctx); validateErr != nil {
 				return result, true, validateErr
 			}

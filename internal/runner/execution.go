@@ -885,37 +885,49 @@ func (r *Runner) reviewContinuationInvalidated(ctx context.Context, workflow con
 			return mustImpl, err
 		}
 	}
-	var validation NativeValidation
-	var err error
-	switch exec := req.Execution.(type) {
-	case NativeReviewExecution:
-		validation, err = exec.ReviewVersion(ctx)
-	case NativeValidatorExecution:
-		validation, err = exec.ValidatorVersion(ctx)
-	default:
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	var since time.Time
-	if validation.Version != nil {
-		since = validation.Version.CreatedAt
-	}
-	if since.IsZero() {
-		if recovery := req.Execution.Recovery(); recovery.ChangeDetail != nil {
-			for _, v := range recovery.ChangeDetail.Versions {
-				if source.VersionID != "" && v.ID == source.VersionID {
-					since = v.CreatedAt
-					break
+	checkValidation := func(validation NativeValidation) bool {
+		if validation.Version == nil && len(validation.Discussion.Issue) == 0 && len(validation.Discussion.Change) == 0 {
+			return false
+		}
+		var since time.Time
+		if validation.Version != nil {
+			since = validation.Version.CreatedAt
+		}
+		if since.IsZero() {
+			if recovery := req.Execution.Recovery(); recovery.ChangeDetail != nil {
+				for _, v := range recovery.ChangeDetail.Versions {
+					if source.VersionID != "" && v.ID == source.VersionID {
+						since = v.CreatedAt
+						break
+					}
 				}
 			}
 		}
+		if since.IsZero() {
+			return len(validation.Discussion.Issue) > 0 || len(validation.Discussion.Change) > 0
+		}
+		return validation.Discussion.HumanFeedbackSince(since)
 	}
-	if since.IsZero() {
-		return len(validation.Discussion.Issue) > 0 || len(validation.Discussion.Change) > 0, nil
+	if reviewExec, ok := req.Execution.(NativeReviewExecution); ok {
+		validation, err := reviewExec.ReviewVersion(ctx)
+		if err != nil {
+			return false, err
+		}
+		if checkValidation(validation) {
+			return true, nil
+		}
+		return false, nil
 	}
-	return validation.Discussion.HumanFeedbackSince(since), nil
+	if validatorExec, ok := req.Execution.(NativeValidatorExecution); ok {
+		validation, err := validatorExec.ValidatorVersion(ctx)
+		if err != nil {
+			return false, err
+		}
+		if checkValidation(validation) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (req RunRequest) publicationRecovery(mode string) bool {
