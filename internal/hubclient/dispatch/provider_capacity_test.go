@@ -1364,6 +1364,7 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 			var (
 				mu             sync.Mutex
 				claimCount     int
+				usedSessions   = make(map[string]tracker.NativeWorkItemID)
 				held           = make(map[tracker.LeaseID]tracker.NativeLease)
 				releaseReasons []string
 			)
@@ -1395,6 +1396,12 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 						return
 					}
 					mu.Lock()
+					if _, reused := usedSessions[req.SessionID]; reused {
+						mu.Unlock()
+						writeFailure(w, failureSpec{status: http.StatusConflict, code: "lease_conflict"})
+						return
+					}
+					usedSessions[req.SessionID] = req.WorkItemID
 					claimCount++
 					lease := tracker.NativeLease{
 						ID:           tracker.LeaseID(fmt.Sprintf("lease-%d", claimCount)),
@@ -1466,11 +1473,15 @@ func TestPreviewRefusalSkipsToNextCandidate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			nextSession := 0
 			scheduler := &Scheduler{
-				client:            client,
-				machine:           Machine{ID: "machine-test", Capacity: 6},
-				now:               func() time.Time { return now },
-				sessionID:         func() (string, error) { return "session-test", nil },
+				client:  client,
+				machine: Machine{ID: "machine-test", Capacity: 6},
+				now:     func() time.Time { return now },
+				sessionID: func() (string, error) {
+					nextSession++
+					return fmt.Sprintf("session-test-%d", nextSession), nil
+				},
 				leaseTTL:          time.Minute,
 				heartbeatInterval: time.Minute,
 				nativeHeartbeats:  map[tracker.ProjectID]time.Time{"prj_test": now},

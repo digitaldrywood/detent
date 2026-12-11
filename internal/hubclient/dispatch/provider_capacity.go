@@ -47,6 +47,7 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 	}
 	evaluated := 0
 	admissionDeferred := false
+	claimAttempted := false
 	var waiting error
 	var degraded error
 	for {
@@ -150,6 +151,14 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 				}
 				claimRequest.ProviderCandidates = []tracker.NativeCapacityCandidate{{WorkItemID: issue.WorkItemID, Revision: issue.Revision, Requirement: requirement}}
 			}
+			if claimAttempted {
+				var err error
+				claimRequest.SessionID, err = s.sessionID()
+				if err != nil {
+					return claim.Result{Degraded: degraded}, err
+				}
+			}
+			claimAttempted = true
 			lease, err, admitted := s.claimPreviewCandidate(ctx, request, source, claimRequest, candidate)
 			if !admitted {
 				admissionDeferred = true
@@ -200,6 +209,14 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 			return claim.Result{Degraded: degraded}, ctx.Err()
 		}
 		if !combinedPreview && providerEnabled && len(page.Items) == 0 && page.Next == 0 {
+			if claimAttempted {
+				var err error
+				claimRequest.SessionID, err = s.sessionID()
+				if err != nil {
+					return claim.Result{Degraded: degraded}, err
+				}
+			}
+			claimAttempted = true
 			claimRequest.ProviderCandidates = nil
 			claimRequest.WorkItemID = ""
 			lease, err, admitted := s.claimPreviewCandidate(ctx, request, source, claimRequest, connector.Issue{})
