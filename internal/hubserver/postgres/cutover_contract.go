@@ -148,9 +148,10 @@ func (s *session) PutNeutralImportRecord(ctx context.Context, arg PutNeutralImpo
 }
 
 type CutoverQueueItem struct {
-	WorkItemID       tracker.NativeWorkItemID
-	ExpectedRevision int64
-	State            string
+	WorkItemID        tracker.NativeWorkItemID
+	ExpectedRevision  int64
+	State             string
+	DispatchWaitSince *time.Time
 }
 
 type CutoverCommit struct {
@@ -228,14 +229,14 @@ func (s *session) cutoverQueue(ctx context.Context, project tracker.ProjectID, i
 	if item.Revision != input.ExpectedRevision {
 		return corestore.ErrRevisionConflict
 	}
-	rows, err := s.db.Query(ctx, `SELECT scope,state,rank,priority_override,created_at,updated_at FROM queue_entries WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 ORDER BY scope LIMIT 2 FOR UPDATE`, s.organization, project, input.WorkItemID)
+	rows, err := s.db.Query(ctx, `SELECT scope,state,rank,priority_override,created_at,updated_at,dispatch_wait_since FROM queue_entries WHERE organization_id=$1 AND project_id=$2 AND work_item_id=$3 ORDER BY scope LIMIT 2 FOR UPDATE`, s.organization, project, input.WorkItemID)
 	if err != nil {
 		return mapError(ctx, err)
 	}
 	entries := []claimstore.QueueEntry{}
 	for rows.Next() {
 		entry := claimstore.QueueEntry{OrganizationID: s.organization, ProjectID: project, WorkItemID: input.WorkItemID}
-		if err := rows.Scan(&entry.Scope, &entry.State, &entry.Rank, &entry.Priority, &entry.CreatedAt, &entry.UpdatedAt); err != nil {
+		if err := rows.Scan(&entry.Scope, &entry.State, &entry.Rank, &entry.Priority, &entry.CreatedAt, &entry.UpdatedAt, &entry.DispatchWaitSince); err != nil {
 			rows.Close()
 			return mapError(ctx, err)
 		}
@@ -256,6 +257,6 @@ func (s *session) cutoverQueue(ctx context.Context, project tracker.ProjectID, i
 			return err
 		}
 	}
-	entry.Scope, entry.State, entry.UpdatedAt = string(project), input.State, at
+	entry.Scope, entry.State, entry.UpdatedAt, entry.DispatchWaitSince = string(project), input.State, at, input.DispatchWaitSince
 	return s.PutQueueEntry(ctx, entry)
 }

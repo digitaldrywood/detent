@@ -491,9 +491,9 @@ const RankedCandidateShortlistSQL = `WITH runner AS (
  FROM rank_groups rg
  CROSS JOIN LATERAL (
   SELECT
-   (SELECT count(*) FROM queue_candidates qc WHERE qc.project_rank=rg.project_rank AND qc.preferred_rank=rg.preferred_rank AND qc.aging<=-3) >= @limit AS tier3_covered,
-   ((SELECT count(*) FROM queue_candidates qc WHERE qc.project_rank=rg.project_rank AND qc.preferred_rank=rg.preferred_rank AND qc.aging<=-2) >= @limit OR NOT EXISTS(SELECT 1 FROM issue_claim_facts af WHERE af.organization_id=@org AND af.dispatch_wait_since IS NOT NULL AND af.dispatch_wait_since > @availableAt::timestamptz - interval '3 days' AND af.dispatch_wait_since <= @availableAt::timestamptz - interval '2 days' AND af.project_id=ANY(rg.project_ids))) AS tier2_covered,
-   ((SELECT count(*) FROM queue_candidates qc WHERE qc.project_rank=rg.project_rank AND qc.preferred_rank=rg.preferred_rank AND qc.aging<=-1) >= @limit OR NOT EXISTS(SELECT 1 FROM issue_claim_facts af WHERE af.organization_id=@org AND af.dispatch_wait_since IS NOT NULL AND af.dispatch_wait_since > @availableAt::timestamptz - interval '2 days' AND af.dispatch_wait_since <= @availableAt::timestamptz - interval '1 day' AND af.project_id=ANY(rg.project_ids))) AS tier1_covered
+   (SELECT count(*) FROM queue_candidates qc WHERE qc.project_rank=rg.project_rank AND qc.preferred_rank=rg.preferred_rank AND qc.aging<=-3 AND (NOT @rankStates OR qc.state_rank=1)) >= @limit AS tier3_covered,
+   ((SELECT count(*) FROM queue_candidates qc WHERE qc.project_rank=rg.project_rank AND qc.preferred_rank=rg.preferred_rank AND qc.aging<=-2 AND (NOT @rankStates OR qc.state_rank=1)) >= @limit OR NOT EXISTS(SELECT 1 FROM issue_claim_facts af WHERE af.organization_id=@org AND af.dispatch_wait_since IS NOT NULL AND af.dispatch_wait_since > @availableAt::timestamptz - interval '3 days' AND af.dispatch_wait_since <= @availableAt::timestamptz - interval '2 days' AND af.project_id=ANY(rg.project_ids))) AS tier2_covered,
+   ((SELECT count(*) FROM queue_candidates qc WHERE qc.project_rank=rg.project_rank AND qc.preferred_rank=rg.preferred_rank AND qc.aging<=-1 AND (NOT @rankStates OR qc.state_rank=1)) >= @limit OR NOT EXISTS(SELECT 1 FROM issue_claim_facts af WHERE af.organization_id=@org AND af.dispatch_wait_since IS NOT NULL AND af.dispatch_wait_since > @availableAt::timestamptz - interval '2 days' AND af.dispatch_wait_since <= @availableAt::timestamptz - interval '1 day' AND af.project_id=ANY(rg.project_ids))) AS tier1_covered
   OFFSET 0
  ) cov
  CROSS JOIN LATERAL (
@@ -521,21 +521,21 @@ const RankedCandidateShortlistSQL = `WITH runner AS (
   UNION
   (
   SELECT s.*
-  FROM unnest(ARRAY[((@availableAt::timestamptz - interval '3 days') AT TIME ZONE 'UTC')::date, ((@availableAt::timestamptz - interval '2 days') AT TIME ZONE 'UTC')::date]) AS wd(wait_day)
+  FROM generate_series(floor(extract(epoch from ((@availableAt::timestamptz - interval '3 days') AT TIME ZONE 'UTC')) / 3600)::bigint, floor(extract(epoch from ((@availableAt::timestamptz - interval '2 days') AT TIME ZONE 'UTC')) / 3600)::bigint) AS wh(wait_hour)
   CROSS JOIN LATERAL (
    ` + shortlistCandidateCols + `
    FROM queue_entries q
    ` + shortlistQueueJoins + `
    ` + shortlistEligibilityLateral + `
-   WHERE NOT cov.tier2_covered AND q.organization_id=@org AND q.scope=q.project_id AND q.list_wait_day=wd.wait_day AND q.project_id=ANY(rg.project_ids)
+   WHERE NOT cov.tier2_covered AND q.organization_id=@org AND q.scope=q.project_id AND q.list_wait_hour=wh.wait_hour AND q.project_id=ANY(rg.project_ids)
    AND ap.aging_enabled AND q.dispatch_wait_since > @availableAt::timestamptz - interval '3 days' AND q.dispatch_wait_since <= @availableAt::timestamptz - interval '2 days'
    AND (` + shortlistSeekLaneExpr + `,q.list_priority,q.created_at,q.list_rank,q.project_id,q.work_item_id) >= (
     CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint THEN @afterLane::integer ELSE 0 END,
     CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint THEN GREATEST(0,@afterPriority::bigint-1)::integer ELSE 0 END,
     CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-2 THEN @afterCreated::timestamptz ELSE '-infinity'::timestamptz END,
-    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-2 THEN btrim(@afterRank::text) ELSE '' END,
-    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-2 THEN @afterProject::text ELSE '' END,
-    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-2 THEN @afterItem::text ELSE '' END
+    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-2 AND NOT (@rankStates AND @afterState::bigint<2147483647) THEN btrim(@afterRank::text) ELSE '' END,
+    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-2 AND NOT (@rankStates AND @afterState::bigint<2147483647) THEN @afterProject::text ELSE '' END,
+    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-2 AND NOT (@rankStates AND @afterState::bigint<2147483647) THEN @afterItem::text ELSE '' END
    )
    ` + shortlistFullAfterFilter + shortlistCommonFilters + `
    ORDER BY ` + shortlistSeekOrder + `
@@ -548,27 +548,81 @@ const RankedCandidateShortlistSQL = `WITH runner AS (
   UNION
   (
   SELECT s.*
-  FROM unnest(ARRAY[((@availableAt::timestamptz - interval '2 days') AT TIME ZONE 'UTC')::date, ((@availableAt::timestamptz - interval '1 day') AT TIME ZONE 'UTC')::date]) AS wd(wait_day)
+  FROM generate_series(floor(extract(epoch from ((@availableAt::timestamptz - interval '3 days') AT TIME ZONE 'UTC')) / 3600)::bigint, floor(extract(epoch from ((@availableAt::timestamptz - interval '2 days') AT TIME ZONE 'UTC')) / 3600)::bigint) AS wh(wait_hour)
+  CROSS JOIN unnest(@statePriority::text[]) WITH ORDINALITY AS ps(state_name, state_ord)
   CROSS JOIN LATERAL (
    ` + shortlistCandidateCols + `
    FROM queue_entries q
    ` + shortlistQueueJoins + `
    ` + shortlistEligibilityLateral + `
-   WHERE NOT cov.tier1_covered AND q.organization_id=@org AND q.scope=q.project_id AND q.list_wait_day=wd.wait_day AND q.project_id=ANY(rg.project_ids)
+   WHERE @rankStates AND NOT cov.tier2_covered AND q.organization_id=@org AND q.scope=q.project_id AND q.list_wait_hour=wh.wait_hour AND q.list_state=ps.state_name AND q.project_id=ANY(rg.project_ids)
+   AND ap.aging_enabled AND q.dispatch_wait_since > @availableAt::timestamptz - interval '3 days' AND q.dispatch_wait_since <= @availableAt::timestamptz - interval '2 days'
+   AND (q.list_priority,q.created_at,q.list_rank,q.project_id,q.work_item_id) >= (
+    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-2 THEN GREATEST(0,@afterPriority::bigint-1)::integer ELSE 0 END,
+    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-2 THEN @afterCreated::timestamptz ELSE '-infinity'::timestamptz END,
+    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-2 AND ps.state_ord<=@afterState::bigint THEN btrim(@afterRank::text) ELSE '' END,
+    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-2 AND ps.state_ord<=@afterState::bigint THEN @afterProject::text ELSE '' END,
+    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-2 AND ps.state_ord<=@afterState::bigint THEN @afterItem::text ELSE '' END
+   )
+   ` + shortlistFullAfterFilter + shortlistCommonFilters + `
+   ORDER BY q.list_priority,q.created_at,q.list_rank,q.project_id,q.work_item_id
+   LIMIT @limit
+  ) s
+  WHERE @rankStates AND NOT cov.tier2_covered
+  ORDER BY ` + shortlistSubOrder + `
+  LIMIT @limit
+  )
+  UNION
+  (
+  SELECT s.*
+  FROM generate_series(floor(extract(epoch from ((@availableAt::timestamptz - interval '2 days') AT TIME ZONE 'UTC')) / 3600)::bigint, floor(extract(epoch from ((@availableAt::timestamptz - interval '1 day') AT TIME ZONE 'UTC')) / 3600)::bigint) AS wh(wait_hour)
+  CROSS JOIN LATERAL (
+   ` + shortlistCandidateCols + `
+   FROM queue_entries q
+   ` + shortlistQueueJoins + `
+   ` + shortlistEligibilityLateral + `
+   WHERE NOT cov.tier1_covered AND q.organization_id=@org AND q.scope=q.project_id AND q.list_wait_hour=wh.wait_hour AND q.project_id=ANY(rg.project_ids)
    AND ap.aging_enabled AND q.dispatch_wait_since > @availableAt::timestamptz - interval '2 days' AND q.dispatch_wait_since <= @availableAt::timestamptz - interval '1 day'
    AND (` + shortlistSeekLaneExpr + `,q.list_priority,q.created_at,q.list_rank,q.project_id,q.work_item_id) >= (
     CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint THEN @afterLane::integer ELSE 0 END,
     CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint THEN GREATEST(0,@afterPriority::bigint-1)::integer ELSE 0 END,
     CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-1 THEN @afterCreated::timestamptz ELSE '-infinity'::timestamptz END,
-    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-1 THEN btrim(@afterRank::text) ELSE '' END,
-    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-1 THEN @afterProject::text ELSE '' END,
-    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-1 THEN @afterItem::text ELSE '' END
+    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-1 AND NOT (@rankStates AND @afterState::bigint<2147483647) THEN btrim(@afterRank::text) ELSE '' END,
+    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-1 AND NOT (@rankStates AND @afterState::bigint<2147483647) THEN @afterProject::text ELSE '' END,
+    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-1 AND NOT (@rankStates AND @afterState::bigint<2147483647) THEN @afterItem::text ELSE '' END
    )
    ` + shortlistFullAfterFilter + shortlistCommonFilters + `
    ORDER BY ` + shortlistSeekOrder + `
    LIMIT @limit
   ) s
   WHERE NOT cov.tier1_covered
+  ORDER BY ` + shortlistSubOrder + `
+  LIMIT @limit
+  )
+  UNION
+  (
+  SELECT s.*
+  FROM generate_series(floor(extract(epoch from ((@availableAt::timestamptz - interval '2 days') AT TIME ZONE 'UTC')) / 3600)::bigint, floor(extract(epoch from ((@availableAt::timestamptz - interval '1 day') AT TIME ZONE 'UTC')) / 3600)::bigint) AS wh(wait_hour)
+  CROSS JOIN unnest(@statePriority::text[]) WITH ORDINALITY AS ps(state_name, state_ord)
+  CROSS JOIN LATERAL (
+   ` + shortlistCandidateCols + `
+   FROM queue_entries q
+   ` + shortlistQueueJoins + `
+   ` + shortlistEligibilityLateral + `
+   WHERE @rankStates AND NOT cov.tier1_covered AND q.organization_id=@org AND q.scope=q.project_id AND q.list_wait_hour=wh.wait_hour AND q.list_state=ps.state_name AND q.project_id=ANY(rg.project_ids)
+   AND ap.aging_enabled AND q.dispatch_wait_since > @availableAt::timestamptz - interval '2 days' AND q.dispatch_wait_since <= @availableAt::timestamptz - interval '1 day'
+   AND (q.list_priority,q.created_at,q.list_rank,q.project_id,q.work_item_id) >= (
+    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-1 THEN GREATEST(0,@afterPriority::bigint-1)::integer ELSE 0 END,
+    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-1 THEN @afterCreated::timestamptz ELSE '-infinity'::timestamptz END,
+    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-1 AND ps.state_ord<=@afterState::bigint THEN btrim(@afterRank::text) ELSE '' END,
+    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-1 AND ps.state_ord<=@afterState::bigint THEN @afterProject::text ELSE '' END,
+    CASE WHEN @afterItem::text<>'' AND rg.project_rank=@afterProjectRank::bigint AND rg.preferred_rank=@afterPreferredRank::bigint AND @afterAging::bigint=-1 AND ps.state_ord<=@afterState::bigint THEN @afterItem::text ELSE '' END
+   )
+   ` + shortlistFullAfterFilter + shortlistCommonFilters + `
+   ORDER BY q.list_priority,q.created_at,q.list_rank,q.project_id,q.work_item_id
+   LIMIT @limit
+  ) s
+  WHERE @rankStates AND NOT cov.tier1_covered
   ORDER BY ` + shortlistSubOrder + `
   LIMIT @limit
   )
