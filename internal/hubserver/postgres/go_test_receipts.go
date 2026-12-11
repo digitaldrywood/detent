@@ -91,7 +91,11 @@ func (s *session) PruneGoTestReceipts(ctx context.Context, receiptCutoff, attest
 	if err != nil {
 		return 0, 0, mapError(ctx, err)
 	}
-	attestations, err := s.queries.PruneGoTestReceiptAttestations(ctx, pgquery.PruneGoTestReceiptAttestationsParams{OrganizationID: s.organization, AttestationCutoff: recordTime(attestationCutoff), BatchLimit: int32(limit)})
+	remaining := limit - int(receipts)
+	if remaining <= 0 {
+		return receipts, 0, nil
+	}
+	attestations, err := s.queries.PruneGoTestReceiptAttestations(ctx, pgquery.PruneGoTestReceiptAttestationsParams{OrganizationID: s.organization, AttestationCutoff: recordTime(attestationCutoff), BatchLimit: int32(remaining)})
 	if err != nil {
 		return receipts, 0, mapError(ctx, err)
 	}

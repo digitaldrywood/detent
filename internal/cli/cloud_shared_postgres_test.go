@@ -59,6 +59,9 @@ func TestSharedHubTenantConfigRevalidatesWaitForChangesAndPreservesWorkspaces(t 
 	if _, err := admin.ExecContext(t.Context(), "CREATE ROLE "+role+" LOGIN PASSWORD "+pgtransport.QuoteLiteral(conn.Password)+" IN ROLE detent_runtime_v2"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := admin.ExecContext(t.Context(), "ALTER DATABASE "+pgx.Identifier{conn.Database}.Sanitize()+" CONNECTION LIMIT 6"); err != nil {
+		t.Fatal(err)
+	}
 
 	now := time.Now().UTC().Truncate(time.Second)
 	const (

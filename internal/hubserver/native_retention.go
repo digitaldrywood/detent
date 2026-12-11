@@ -91,7 +91,7 @@ func (s *Service) maintainNativeBackfillsBudget(ctx context.Context, budget *ret
 			return err
 		}},
 		nativeRetentionStage{"expire request metrics", func(ctx context.Context) error {
-			if budget.exhausted() {
+			if budget.bounded {
 				return nil
 			}
 			return s.expireRequestMetrics(ctx, s.config.Clock())
@@ -132,7 +132,7 @@ func (s *Service) maintainNativeRetentionBudget(ctx context.Context, now time.Ti
 			if budget.exhausted() {
 				return nil
 			}
-			archived, err := s.archiveClosedNativeIssuesBudget(ctx, now, budget.limit(4))
+			archived, err := s.archiveClosedNativeIssuesBudget(ctx, now, budget.limit(0))
 			budget.consume(archived)
 			return err
 		}},
