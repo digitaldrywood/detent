@@ -1320,7 +1320,9 @@ func (a *nativeArtifacts) releaseActiveLogQuotaSlotLocked(ctx context.Context, n
 		return
 	}
 	if a.log.ArtifactID == "" && native != nil {
-		_ = a.reconcileLogOnlyLocked(ctx, native, a.directory)
+		if err := a.reconcileLogOnlyLocked(ctx, native, a.directory); err != nil {
+			slog.Warn("best-effort log reconcile failed", "error", err)
+		}
 	}
 	if a.log.ArtifactID == "" && a.reservation.Key != "" {
 		if u, err := a.client.Reserve(ctx, a.reservation); err == nil && artifact.ValidID(u.ArtifactID, "artifact") && uploadMatchesReservation(u, a.reservation) {
@@ -1348,7 +1350,9 @@ func (a *nativeArtifacts) releaseActiveLogQuotaSlotLocked(ctx context.Context, n
 		}
 		return
 	}
-	_ = a.finalizeLogLocked(ctx, native, expected, bestEffort)
+	if err := a.finalizeLogLocked(ctx, native, expected, bestEffort); err != nil {
+		slog.Warn("best-effort log finalize failed", "artifact_id", a.log.ArtifactID, "error", err)
+	}
 }
 
 func (a *nativeArtifacts) reconcileLogOnlyLocked(ctx context.Context, native *api.NativeClient, spoolDir string) error {

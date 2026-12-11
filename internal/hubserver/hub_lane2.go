@@ -662,11 +662,13 @@ func (s *Service) scheduleLegacySourceClassify(organization tracker.Organization
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, _, _ = claimsource.ClassifyLegacyCheckpoints(ctx, claimsource.Deps{
+		if _, _, err := claimsource.ClassifyLegacyCheckpoints(ctx, claimsource.Deps{
 			Repository: s.config.TenantRepository,
 			Details:    s.RunDetailStore(),
 			Checkpoint: s.readNativeAttemptCheckpointTenant,
-		}, organization, project, item, 50)
+		}, organization, project, item, 50); err != nil && s.config.Logger != nil {
+			s.config.Logger.WarnContext(ctx, "classify legacy checkpoints", "organization_id", string(organization), "project_id", string(project), "work_item_id", string(item.NativeID), "error", err)
+		}
 	})
 }
 
@@ -674,7 +676,6 @@ type nativeClaimCandidateScan struct {
 	plans    []hubrecords.NativeClaimPlan
 	replay   *hubrecords.NativeClaimPlan
 	pageNext claimstore.CandidateCursor
-	cursor   claimstore.SelectionCursor
 }
 
 func (s *Service) claimNativeIssueTenant(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, ttl time.Duration) (leasestore.Lease, error) {
@@ -704,14 +705,6 @@ func (s *Service) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubs
 
 func (s *Service) writeNativeClaimCommand(ctx context.Context, scope hubscope.NativeScope, write func(context.Context, tenantstore.Writer) error) error {
 	return s.runnerClaimDeps().WriteNativeClaimCommand(ctx, scope, write)
-}
-
-func (s *Service) persistNativeClaimCursor(ctx context.Context, scope hubscope.NativeScope, cursor claimstore.SelectionCursor) error {
-	return s.runnerClaimDeps().PersistNativeClaimCursor(ctx, scope, cursor)
-}
-
-func claimCandidateCursor(candidate claimstore.Candidate) claimstore.CandidateCursor {
-	return claimapi.ClaimCandidateCursor(candidate)
 }
 
 func (s *Service) readNativeClaimPlan(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, now time.Time) (hubrecords.NativeClaimPlan, error) {

@@ -192,7 +192,8 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 	generate := func(ctx context.Context, prompt string) (string, error) {
 		out, genErr := rawGenerate(ctx, prompt)
 		if genErr != nil {
-			if _, ok := genErr.(*textGenerationError); ok {
+			var textGenErr *textGenerationError
+			if errors.As(genErr, &textGenErr) {
 				return "", &roundJudgeUnavailableError{err: genErr}
 			}
 			return "", genErr

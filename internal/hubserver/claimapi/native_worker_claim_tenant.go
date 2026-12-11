@@ -1423,29 +1423,6 @@ func ClaimCandidateCursor(candidate claimstore.Candidate) claimstore.CandidateCu
 	return claimstore.CandidateCursor{Priority: candidate.Priority, StateRank: candidate.StateRank, LabelRank: candidate.LabelRank, AgingBoost: candidate.AgingBoost, LandingRank: candidate.LandingRank, LaneRank: candidate.LaneRank, UnblockerRank: candidate.UnblockerRank, Rank: candidate.Rank, Created: candidate.CreatedAt, WorkItemID: candidate.WorkItemID, SourceRevision: candidate.Revision}
 }
 
-func nativeClaimSelectionSourceRevision(project projectstore.Record, policy policystore.Revision, query claimstore.CandidateQuery) (string, error) {
-	query.AvailableAt = time.Time{}
-	query.After = claimstore.CandidateCursor{}
-	query.AfterWorkItemID = ""
-	query.Limit = 0
-	query.IncludeLeasedAnchor = false
-	query.IncludeUnclassifiedSource = false
-	var settingsRevision, contentRevision int64
-	if project.Core.Profile == "github_compatible" {
-		settingsRevision = project.Settings.Revision
-		contentRevision = project.Core.ContentSettingsRevision
-	}
-	return hubapi.CommandHash(struct {
-		WorkflowSourceRevision        string
-		PolicyID                      string
-		PolicySHA256                  string
-		Query                         claimstore.CandidateQuery
-		CompatibilitySettingsRevision int64 `json:"compatibility_settings_revision,omitempty"`
-		CompatibilityContentRevision  int64 `json:"compatibility_content_revision,omitempty"`
-		CandidateOrder                string
-	}{project.Core.WorkflowSourceRevision, policy.PolicyID, policy.PayloadSHA256, query, settingsRevision, contentRevision, "claim_without_native_landing_priority"})
-}
-
 func SelectTenantProviderReservation(ctx context.Context, w tenantstore.Writer, identity runnerstore.Identity, project tracker.ProjectID, request tracker.NativeClaim, item tracker.NativeWorkItemID, now time.Time) (providercapacity.Reservation, error) {
 	candidate := nativeClaimProviderCandidate(request, item)
 	if candidate == nil || candidate.Revision <= 0 || candidate.Requirement.Validate() != nil {

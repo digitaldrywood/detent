@@ -256,9 +256,9 @@ func (s *session) CandidatePage(ctx context.Context, query claimstore.CandidateQ
  AND (cardinality(@authors::text[])=0 OR f.author_login=ANY(@authors))
  AND (cardinality(@repositories::text[])=0 OR f.repository=ANY(@repositories))
  AND (CASE WHEN @filterAssignees THEN f.assignees && @assignees::text[] WHEN @runner AND NOT @includeAssigned THEN coalesce(cardinality(f.assignees),0)=0 ELSE true END)
- AND NOT EXISTS (SELECT 1 FROM unnest(@includeLabels::text[]) required(label) WHERE NOT EXISTS
- (SELECT 1 FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id AND lower(btrim(l.label))=required.label))
- AND NOT EXISTS(SELECT 1 FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id AND lower(btrim(l.label))=ANY(@excludeLabels::text[]))
+ AND (cardinality(@includeLabels::text[])=0 OR NOT EXISTS (SELECT 1 FROM unnest(@includeLabels::text[]) required(label) WHERE NOT EXISTS
+ (SELECT 1 FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id AND lower(btrim(l.label))=required.label)))
+ AND (cardinality(@excludeLabels::text[])=0 OR NOT EXISTS(SELECT 1 FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id AND lower(btrim(l.label))=ANY(@excludeLabels::text[])))
  AND (@item::text='' OR i.native_id=@item) AND (coalesce(cardinality(@items::text[]),0)=0 OR i.native_id=ANY(@items))
  ), ranked AS (SELECT candidates.*,CASE WHEN @prioritizeUnblockers THEN -unblockers ELSE 0 END AS unblocker_rank FROM candidates),
  page AS MATERIALIZED (
@@ -344,9 +344,9 @@ const (
   AND (cardinality(@authors::text[])=0 OR f.author_login=ANY(@authors))
   AND (cardinality(@repositories::text[])=0 OR f.repository=ANY(@repositories))
   AND (CASE WHEN @filterAssignees THEN f.assignees && @assignees::text[] WHEN NOT @includeAssigned THEN coalesce(cardinality(f.assignees),0)=0 ELSE true END)
-  AND NOT EXISTS (SELECT 1 FROM unnest(@includeLabels::text[]) required(label) WHERE NOT EXISTS
-   (SELECT 1 FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id AND lower(btrim(l.label))=required.label))
-  AND NOT EXISTS(SELECT 1 FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id AND lower(btrim(l.label))=ANY(@excludeLabels::text[]))`
+  AND (cardinality(@includeLabels::text[])=0 OR NOT EXISTS (SELECT 1 FROM unnest(@includeLabels::text[]) required(label) WHERE NOT EXISTS
+   (SELECT 1 FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id AND lower(btrim(l.label))=required.label)))
+  AND (cardinality(@excludeLabels::text[])=0 OR NOT EXISTS(SELECT 1 FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id AND lower(btrim(l.label))=ANY(@excludeLabels::text[])))`
 	shortlistEligibilityLateral = `CROSS JOIN LATERAL (
    SELECT @recordedRecovery AND ap.profile='native' AND lower(trim(ws.name))='blocked' AS recorded_recovery,
    CASE WHEN NOT ws.operator_only AND lower(trim(ws.name))='merging' THEN

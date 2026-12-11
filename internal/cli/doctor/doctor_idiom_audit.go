@@ -3,6 +3,7 @@ package doctor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -1050,12 +1051,15 @@ func checkConfinedDir(sourceRoot, candidate string) confinedFileStatus {
 	if err != nil {
 		return confinedFileUnverifiable
 	}
-	defer root.Close()
 	st, err := root.Stat(rel)
+	closeErr := root.Close()
 	if err != nil {
 		if os.IsNotExist(err) || isNotDirError(err) {
 			return confinedFileNotExist
 		}
+		return confinedFileUnverifiable
+	}
+	if closeErr != nil {
 		return confinedFileUnverifiable
 	}
 	if !st.IsDir() {
@@ -1258,7 +1262,8 @@ func gitCheckIgnorePaths(ctx context.Context, sourceRoot string, candidates []st
 		stdin.WriteString(candidate)
 		stdin.WriteByte(0)
 	}
-	cmd := exec.CommandContext(cmdCtx, "git", "-C", sourceRoot, "check-ignore", "--stdin", "-z")
+	cmd := exec.CommandContext(cmdCtx, "git", "check-ignore", "--stdin", "-z")
+	cmd.Dir = sourceRoot
 	cmd.Stdin = &stdin
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
@@ -1284,7 +1289,8 @@ func isExitCode(err error, target **exec.ExitError, code int) bool {
 	if err == nil {
 		return false
 	}
-	if ee, ok := err.(*exec.ExitError); ok {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
 		*target = ee
 		return ee.ExitCode() == code
 	}
@@ -1414,23 +1420,23 @@ func matchGitignoreRule(rule gitignoreRule, relPath string) bool {
 			return strings.HasPrefix(relPath, rule.pattern+"/")
 		}
 		parts := strings.Split(relPath, "/")
-		for i := 0; i < len(parts)-1; i++ {
-			if ok, _ := path.Match(rule.pattern, parts[i]); ok {
+		for i := range len(parts) - 1 {
+			if ok, err := path.Match(rule.pattern, parts[i]); err == nil && ok {
 				return true
 			}
 		}
 		return false
 	}
 	if rule.anchored {
-		if ok, _ := path.Match(rule.pattern, relPath); ok {
+		if ok, err := path.Match(rule.pattern, relPath); err == nil && ok {
 			return true
 		}
 		return strings.HasPrefix(relPath, rule.pattern+"/")
 	}
-	if ok, _ := path.Match(rule.pattern, path.Base(relPath)); ok {
+	if ok, err := path.Match(rule.pattern, path.Base(relPath)); err == nil && ok {
 		return true
 	}
-	if ok, _ := path.Match(rule.pattern, relPath); ok {
+	if ok, err := path.Match(rule.pattern, relPath); err == nil && ok {
 		return true
 	}
 	return false
@@ -1460,7 +1466,7 @@ func matchGlobstarParts(patParts, pathParts []string) bool {
 	if len(pathParts) == 0 {
 		return false
 	}
-	if ok, _ := path.Match(patParts[0], pathParts[0]); !ok {
+	if ok, err := path.Match(patParts[0], pathParts[0]); err != nil || !ok {
 		return false
 	}
 	return matchGlobstarParts(patParts[1:], pathParts[1:])
@@ -1737,7 +1743,7 @@ func pathWithinRoot(root, candidate string) bool {
 	return filepath.IsLocal(rel)
 }
 
-func readConfinedRegularFile(sourceRoot, filePath string, limit int64) ([]byte, bool, confinedFileStatus) {
+func readConfinedRegularFile(sourceRoot, filePath string, limit int64) (content []byte, truncated bool, status confinedFileStatus) {
 	if strings.TrimSpace(sourceRoot) == "" {
 		return nil, false, confinedFileUnverifiable
 	}
@@ -1749,7 +1755,11 @@ func readConfinedRegularFile(sourceRoot, filePath string, limit int64) ([]byte, 
 	if err != nil {
 		return nil, false, confinedFileUnverifiable
 	}
-	defer root.Close()
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil && status == confinedFileOK {
+			content, truncated, status = nil, false, confinedFileUnverifiable
+		}
+	}()
 	preStat, err := root.Stat(rel)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1767,7 +1777,11 @@ func readConfinedRegularFile(sourceRoot, filePath string, limit int64) ([]byte, 
 		}
 		return nil, false, confinedFileUnverifiable
 	}
-	defer f.Close()
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && status == confinedFileOK {
+			content, truncated, status = nil, false, confinedFileUnverifiable
+		}
+	}()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() {
 		return nil, false, confinedFileUnverifiable
@@ -1898,7 +1912,7 @@ func nodeScriptArg(args []string) string {
 }
 
 func pwshScriptArg(args []string) string {
-	for i := 0; i < len(args); i++ {
+	for i := range args {
 		arg := args[i]
 		lower := strings.ToLower(arg)
 		if lower == "-c" || lower == "-command" || lower == "-encodedcommand" {

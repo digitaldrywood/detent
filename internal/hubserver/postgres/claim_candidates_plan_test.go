@@ -1106,7 +1106,7 @@ func TestRankedCandidateShortlistPlanGuard(t *testing.T) {
 			ON CONFLICT DO NOTHING`, org); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE issue_dependencies, issues`); err != nil {
+		if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE issue_dependencies, issues, queue_entries, issue_claim_facts`); err != nil {
 			t.Fatal(err)
 		}
 		q := claimstore.RankedShortlistQuery{
@@ -1158,7 +1158,7 @@ func TestRankedCandidateShortlistPlanGuard(t *testing.T) {
 			ON CONFLICT DO NOTHING`, org); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE issue_dependencies, issues`); err != nil {
+		if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE issue_dependencies, issues, queue_entries, issue_claim_facts`); err != nil {
 			t.Fatal(err)
 		}
 		runPlanCheck(t, claimstore.RankedShortlistQuery{

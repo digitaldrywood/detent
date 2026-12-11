@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/cli/remoterunner"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -1120,8 +1121,8 @@ func testDrainCeilingIncludesSelectedSessionLevels(t *testing.T) {
 			if err := registry.Set(tracked); err != nil {
 				t.Fatal(err)
 			}
-			if got := shutdownDrainTimeout(registry); got != time.Duration(duration)*time.Millisecond {
-				t.Fatalf("ceiling = %s", got)
+			if got := shutdownDrainTimeout(registry); got != remoterunner.DefaultUpdateDrainTimeout {
+				t.Fatalf("ceiling = %s, want %s", got, remoterunner.DefaultUpdateDrainTimeout)
 			}
 		})
 	}

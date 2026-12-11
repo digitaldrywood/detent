@@ -3230,7 +3230,11 @@ func (s *runnerRun) appendPriorRoundVerdictReason(ctx context.Context) {
 	if source, ok := s.runWorkspace.(interface {
 		ItemPhaseHead(context.Context, workspace.Info, workspace.Issue) (string, string, error)
 	}); ok {
-		head, tree, _ = source.ItemPhaseHead(ctx, s.info, s.workspaceIssue)
+		var err error
+		head, tree, err = source.ItemPhaseHead(ctx, s.info, s.workspaceIssue)
+		if err != nil {
+			s.r.logger.Warn("read item phase head for prior round verdict failed", "issue_id", s.req.Issue.ID, "error", err)
+		}
 	}
 	appendNote := func(note string) {
 		note = strings.TrimSpace(note)
@@ -3370,7 +3374,7 @@ func (s *runnerRun) appendPriorRecoveryFailureContext(currentHead string, append
 		if bounded == "" || strings.Contains(s.promptOptions.PriorAttempt.Reason, bounded) {
 			continue
 		}
-		header := fmt.Sprintf("Prior review finding (version %s", review.VersionID)
+		header := "Prior review finding (version " + review.VersionID
 		if versionHead != "" {
 			header += " on " + versionHead
 		}

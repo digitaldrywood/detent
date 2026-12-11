@@ -122,7 +122,8 @@ func (r *Runner) generateTextTurn(ctx context.Context, backend AgentBackend, req
 	usageCtx, cancelUsage := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	usageErr := reportTurnUsage(usageCtx, execution, usage, request.Model, backendKind, r.usagePricerForContext(ctx), r.logger)
 	cancelUsage()
-	_, isolatedTextGen := err.(*textGenerationError)
+	var textGenErr *textGenerationError
+	isolatedTextGen := errors.As(err, &textGenErr)
 	turnOutcome := err
 	if cleanupErr != nil {
 		turnOutcome = errors.Join(err, cleanupErr)

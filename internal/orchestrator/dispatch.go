@@ -35,8 +35,8 @@ func (o *Orchestrator) dispatchPlanner() dispatchPlanner {
 	_, targetBound := o.connector.(connector.PullRequestMerger)
 	planner.headOnlyMerge = headOnly && !targetBound
 	if o.capacityController != nil {
-		planner.capacityScope = func(state *State, issue connector.Issue) backendcapacity.Scope {
-			mode := o.dispatchMode(context.Background(), state, issue)
+		planner.capacityScope = func(_ *State, issue connector.Issue) backendcapacity.Scope {
+			mode := o.issueDispatchMode(issue)
 			scope, ok := o.backendCapacityScope(runpkg.RunRequest{Issue: issue, Mode: mode, SelectorContext: o.selectorContext()})
 			if !ok {
 				return backendcapacity.Scope{}
@@ -1159,6 +1159,10 @@ func dispatchStartTransitionState(issue connector.Issue, mode string, activeStat
 }
 
 func (o *Orchestrator) dispatchMode(ctx context.Context, state *State, issue connector.Issue) string {
+	return o.issueDispatchMode(issue)
+}
+
+func (o *Orchestrator) issueDispatchMode(issue connector.Issue) string {
 	if o.nativeWorkflow() {
 		if issue.NativeLandingHeadSHA != "" {
 			return runpkg.RunModeMerge
@@ -1168,8 +1172,6 @@ func (o *Orchestrator) dispatchMode(ctx context.Context, state *State, issue con
 	if normalizeState(issue.State) == normalizeState(autoPromoteMergingState) && o.cfg.MergeFastPathEnabled {
 		return runpkg.RunModeMerge
 	}
-	// Conflict repair uses the merge precheck and verified fallback even before
-	// the card is ready for Merging, independently of programmatic merge policy.
 	switch normalizeState(issue.State) {
 	case "in progress":
 		if issue.PullRequest != nil && !issue.PullRequest.Draft && connector.PullRequestConflicts(issue.PullRequest.MergeableState) {

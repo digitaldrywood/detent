@@ -68,7 +68,9 @@ func (c *lruCache[K, V]) get(key K) (V, bool) {
 	defer c.mu.Unlock()
 	if elem, ok := c.entries[key]; ok {
 		c.order.MoveToFront(elem)
-		return elem.Value.(lruEntry[K, V]).value, true
+		if entry, ok := elem.Value.(lruEntry[K, V]); ok {
+			return entry.value, true
+		}
 	}
 	var zero V
 	return zero, false
@@ -90,7 +92,9 @@ func (c *lruCache[K, V]) set(key K, value V) {
 			break
 		}
 		c.order.Remove(oldest)
-		delete(c.entries, oldest.Value.(lruEntry[K, V]).key)
+		if entry, ok := oldest.Value.(lruEntry[K, V]); ok {
+			delete(c.entries, entry.key)
+		}
 	}
 }
 
