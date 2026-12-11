@@ -468,13 +468,7 @@ func (s *session) UpdateRunnerCapacityConfig(ctx context.Context, runnerID strin
 }
 
 func (s *session) AssignRunnerLease(ctx context.Context, row runnerstore.LeaseAssignment) error {
-	if err := runnerfleet.AssignRunnerLease(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), row); err != nil {
-		return err
-	}
-	if t := s.activeRunnerChangeTracker(); t != nil {
-		t.MarkOccupiedSlots(row.RunnerID, false)
-	}
-	return nil
+	return runnerfleet.AssignRunnerLeaseTracked(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), row, s.activeRunnerChangeTracker())
 }
 
 func (s *session) UpdateRunnerIdentity(ctx context.Context, row runnerstore.Identity) error {
@@ -486,13 +480,7 @@ func (s *session) UpdateRunnerRouting(ctx context.Context, expectedRevision int6
 }
 
 func (s *session) RemoveRunnerIdentity(ctx context.Context, id string, at time.Time) error {
-	if err := runnerfleet.RemoveRunnerIdentity(ctx, s.transactionHandle(), id, at); err != nil {
-		return err
-	}
-	if t := s.activeRunnerChangeTracker(); t != nil {
-		t.MarkConnectionStatus(id, "", "revoked")
-	}
-	return nil
+	return runnerfleet.RemoveRunnerIdentityTracked(ctx, s.transactionHandle(), id, at, s.activeRunnerChangeTracker())
 }
 
 func (s *session) RecordRunnerIdentityEvent(ctx context.Context, row runnerstore.Event) error {

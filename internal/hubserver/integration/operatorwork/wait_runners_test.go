@@ -1701,7 +1701,38 @@ func TestWaitForRunnerChangesExpiredLandingLeaseRenewal(t *testing.T) {
 
 func TestWaitForRunnerChangesZeroCapacityLandingBatchGrouping(t *testing.T) {
 	t.Parallel()
-	h, _ := newHostedRunnerWait(t)
+	var mu sync.Mutex
+	var waitTimers []chan time.Time
+	h, _ := newHostedRunnerWait(t, func(cfg *hubfixture.Config) {
+		*cfg = hubserver.WithDeps(*cfg, hubdeps.Deps{
+			DashboardDelivery: &hubdeps.DashboardDelivery{
+				NewTimer: func(dur time.Duration) hubdeps.Timer {
+					if dur == 25*time.Second {
+						ch := make(chan time.Time, 1)
+						mu.Lock()
+						waitTimers = append(waitTimers, ch)
+						mu.Unlock()
+						return hubdeps.Timer{C: ch, Reset: func(time.Duration) {}, Stop: func() {}}
+					}
+					timer := time.NewTimer(dur)
+					return hubdeps.Timer{C: timer.C, Reset: func(d time.Duration) { timer.Reset(d) }, Stop: func() { timer.Stop() }}
+				},
+			},
+		})
+	})
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, ch := range waitTimers {
+			select {
+			case ch <- h.Now().UTC():
+			default:
+			}
+		}
+	})
 	token := seedRunnerWaitAdmin(t, h, "admin", "admin@example.test", "runner-landing-group-admin", "admin", "admin")
 	r1 := seedWaitRunner(t, h, "landing_group_1", 4, "0.210.0")
 	now := h.Now().UTC()
@@ -2054,6 +2085,25 @@ func TestWaitForRunnerChangesZeroCapacityLandingBatchGrouping(t *testing.T) {
 	}
 	cLink0 := decodeRunnerWaitMCPResult(t, linkBootReply)
 
+	waitSec := 25
+	linkWaitCh := make(chan waitMCPOutcome, 1)
+	go func() {
+		reply, callErr := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+			RunnerIDs:      []string{r2.runnerID},
+			Cursor:         cLink0.Cursor,
+			TimeoutSeconds: &waitSec,
+		})
+		linkWaitCh <- waitMCPOutcome{reply: reply, err: callErr}
+	}()
+	testenv.WaitUntil(t, t.Context(), func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(waitTimers) == 0 {
+			return fmt.Errorf("waiting for active runner watch registration before LinkIssue")
+		}
+		return nil
+	})
+
 	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
 		return w.LinkIssue(t.Context(), eventstore.Link{
 			OrganizationID: h.Primary,
@@ -2064,17 +2114,13 @@ func TestWaitForRunnerChangesZeroCapacityLandingBatchGrouping(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	afterLinkReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
-		RunnerIDs:      []string{r2.runnerID},
-		Cursor:         cLink0.Cursor,
-		TimeoutSeconds: &zero,
-	})
-	if err != nil {
-		t.Fatal(err)
+	afterLinkOutcome := <-linkWaitCh
+	if afterLinkOutcome.err != nil {
+		t.Fatalf("active watch wait error after LinkIssue = %v", afterLinkOutcome.err)
 	}
-	afterLink := decodeRunnerWaitMCPResult(t, afterLinkReply)
+	afterLink := decodeRunnerWaitMCPResult(t, afterLinkOutcome.reply)
 	if afterLink.ResyncRequired || len(afterLink.Changes) != 1 || afterLink.Changes[0].OccupiedSlots != 1 || !slices.Contains(afterLink.Changes[0].ChangedFields, "occupied_slots") {
-		t.Fatalf("after linking second grouped Change = %+v, want occupied_slots=1", afterLink)
+		t.Fatalf("after linking second grouped Change during active watch = %+v, want occupied_slots=1", afterLink)
 	}
 
 	seedRunnerActiveLease(t, h, r2, 408, "lease_link_ordinary_3")

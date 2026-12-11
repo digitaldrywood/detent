@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"reflect"
-	"strings"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
@@ -173,18 +172,10 @@ func (s *session) updateWorkItem(ctx context.Context, record corestore.WorkItem,
 			return corestore.WorkItem{}, err
 		}
 	}
-	if isMergingWorkflowState(previous.WorkflowStateName) != isMergingWorkflowState(current.WorkflowStateName) {
-		if t := s.activeRunnerChangeTracker(); t != nil {
-			if err := t.MarkIssueLandingLeaseRunner(ctx, s.transactionHandle(), current.ID, s.changeClock()); err != nil {
-				return corestore.WorkItem{}, err
-			}
-		}
+	if err := s.activeRunnerChangeTracker().MarkIssueWorkflowStateChange(ctx, s.transactionHandle(), previous.WorkflowStateName, current.WorkflowStateName, current.ID, s.changeClock()); err != nil {
+		return corestore.WorkItem{}, err
 	}
 	return current, nil
-}
-
-func isMergingWorkflowState(state *string) bool {
-	return state != nil && strings.EqualFold(strings.TrimSpace(*state), "merging")
 }
 
 func (s *session) DeleteWorkItem(ctx context.Context, project tracker.ProjectID, id tracker.NativeWorkItemID) error {

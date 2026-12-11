@@ -17,6 +17,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgcore"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
+	"github.com/digitaldrywood/detent/internal/pgtransport"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -141,18 +142,38 @@ func (t *ChangeTracker) resolveLeaseRunner(ctx context.Context, tx pgcore.Transa
 }
 
 func (t *ChangeTracker) MarkLeaseRunner(ctx context.Context, tx pgcore.Transaction, leaseID string, runnerID *string) {
+	if t == nil {
+		return
+	}
 	if id := t.resolveLeaseRunner(ctx, tx, leaseID, runnerID); id != "" {
 		t.MarkOccupiedSlots(id, false)
 	}
 }
 
+func (t *ChangeTracker) MarkLeaseLandingCapacity(ctx context.Context, tx pgcore.Transaction, prevLanding, nextLanding int64, leaseID string, currentRunnerID *string, fallbackRunnerID string) {
+	if t == nil || prevLanding != 0 || nextLanding <= 0 {
+		return
+	}
+	runnerID := currentRunnerID
+	if runnerID == nil && fallbackRunnerID != "" {
+		runnerID = &fallbackRunnerID
+	}
+	t.MarkLeaseRunner(ctx, tx, leaseID, runnerID)
+}
+
 func (t *ChangeTracker) MarkRevivedLease(ctx context.Context, tx pgcore.Transaction, leaseID string, runnerID *string) {
+	if t == nil {
+		return
+	}
 	if id := t.resolveLeaseRunner(ctx, tx, leaseID, runnerID); id != "" {
 		t.MarkOccupiedSlots(id, true)
 	}
 }
 
 func (t *ChangeTracker) MarkMutatedLease(ctx context.Context, tx pgcore.Transaction, operation, leaseID string, runnerID *string, wasExpired bool, prevLanding, nextLanding int64) {
+	if t == nil {
+		return
+	}
 	switch {
 	case operation == "release" || operation == "expire":
 		t.MarkLeaseRunner(ctx, tx, leaseID, runnerID)
@@ -164,7 +185,7 @@ func (t *ChangeTracker) MarkMutatedLease(ctx context.Context, tx pgcore.Transact
 }
 
 func (t *ChangeTracker) MarkClaimedLease(ctx context.Context, tx pgcore.Transaction, leaseID, runnerID string, now time.Time, expiredSameRunner bool) error {
-	if runnerID == "" {
+	if t == nil || runnerID == "" {
 		return nil
 	}
 	revived := expiredSameRunner
@@ -182,7 +203,21 @@ func (t *ChangeTracker) MarkClaimedLease(ctx context.Context, tx pgcore.Transact
 	return nil
 }
 
+func (t *ChangeTracker) MarkIssueWorkflowStateChange(ctx context.Context, tx pgcore.Transaction, prevState, nextState *string, issueID int64, now time.Time) error {
+	if t == nil || isMergingWorkflowState(prevState) == isMergingWorkflowState(nextState) {
+		return nil
+	}
+	return t.MarkIssueLandingLeaseRunner(ctx, tx, issueID, now)
+}
+
+func isMergingWorkflowState(state *string) bool {
+	return state != nil && strings.EqualFold(strings.TrimSpace(*state), "merging")
+}
+
 func (t *ChangeTracker) MarkIssueLandingLeaseRunner(ctx context.Context, tx pgcore.Transaction, issueID int64, now time.Time) error {
+	if t == nil {
+		return nil
+	}
 	var runnerID string
 	err := tx.DB.QueryRow(ctx,
 		`SELECT COALESCE(l.runner_id, a.runner_id, '')
@@ -205,6 +240,9 @@ func (t *ChangeTracker) MarkIssueLandingLeaseRunner(ctx context.Context, tx pgco
 }
 
 func (t *ChangeTracker) MarkWorkItemLandingLeaseRunner(ctx context.Context, tx pgcore.Transaction, projectID tracker.ProjectID, workItemID tracker.NativeWorkItemID, now time.Time) error {
+	if t == nil {
+		return nil
+	}
 	var runnerID string
 	err := tx.DB.QueryRow(ctx,
 		`SELECT COALESCE(l.runner_id, a.runner_id, '')
@@ -229,6 +267,9 @@ func (t *ChangeTracker) MarkWorkItemLandingLeaseRunner(ctx context.Context, tx p
 }
 
 func (t *ChangeTracker) MarkChangeLandingLeaseRunners(ctx context.Context, tx pgcore.Transaction, projectID tracker.ProjectID, changeID string, now time.Time) error {
+	if t == nil {
+		return nil
+	}
 	rows, err := tx.DB.Query(ctx,
 		`SELECT DISTINCT COALESCE(l.runner_id, a.runner_id, '')
 		 FROM change_issue_links link
@@ -256,6 +297,9 @@ func (t *ChangeTracker) MarkChangeLandingLeaseRunners(ctx context.Context, tx pg
 }
 
 func (t *ChangeTracker) MarkTokenRunner(ctx context.Context, tx pgcore.Transaction, tokenID string) {
+	if t == nil {
+		return
+	}
 	var runnerID string
 	if err := tx.DB.QueryRow(ctx, `SELECT runner_id FROM runner_identities WHERE organization_id=$1 AND token_id=$2`, tx.Organization, tokenID).Scan(&runnerID); err == nil && runnerID != "" {
 		t.MarkConnectionStatus(runnerID, "", "revoked")
@@ -544,11 +588,54 @@ func UpdateRunnerIdentityTracked(ctx context.Context, tx pgcore.Transaction, row
 	return recordIdentityChanges(ctx, tx, prevHeartbeat, prevExpiresAt, removedAt, prevState, prevCapacity, row, now, tracker)
 }
 
-func UpdateHeartbeatIdentityTracked(ctx context.Context, tx pgcore.Transaction, prev, row runnerstore.Identity, now time.Time, tracker *ChangeTracker) error {
+func AssignRunnerLeaseTracked(ctx context.Context, tx pgcore.Transaction, readOnly bool, heartbeat *runnerstore.Identity, row runnerstore.LeaseAssignment, tracker *ChangeTracker) error {
+	if err := AssignRunnerLease(ctx, tx, readOnly, heartbeat, row); err != nil {
+		return err
+	}
+	if tracker != nil {
+		tracker.MarkOccupiedSlots(row.RunnerID, false)
+	}
+	return nil
+}
+
+func RemoveRunnerIdentityTracked(ctx context.Context, tx pgcore.Transaction, id string, at time.Time, tracker *ChangeTracker) error {
+	if err := RemoveRunnerIdentity(ctx, tx, id, at); err != nil {
+		return err
+	}
+	if tracker != nil {
+		tracker.MarkConnectionStatus(id, "", "revoked")
+	}
+	return nil
+}
+
+func ReloadRunnerIdentity(ctx context.Context, tx pgcore.Transaction, runnerID string) (runnerstore.Identity, error) {
+	current, err := ScanIdentity(ctx, tx.DB.QueryRow(ctx, IdentitySelect+`runner_id=$2`, tx.Organization, runnerID))
+	if err != nil {
+		return runnerstore.Identity{}, err
+	}
+	current.ProjectIDs, err = RoutingProjects(ctx, tx, &current, runnerstore.MaxRunnerProjectList)
+	if err != nil {
+		return runnerstore.Identity{}, err
+	}
+	return current, nil
+}
+
+func UpdateHeartbeatIdentityTracked(ctx context.Context, tx pgcore.Transaction, target *runnerstore.Identity, row runnerstore.Identity, now time.Time, tracker *ChangeTracker) error {
+	prev := *target
 	if err := UpdateRunnerIdentity(ctx, tx, row); err != nil {
 		return err
 	}
-	return recordIdentityChanges(ctx, tx, prev.LastHeartbeatAt, prev.ExpiresAt, prev.RemovedAt, prev.State, prev.CapacityLimit, row, now, tracker)
+	if err := recordIdentityChanges(ctx, tx, prev.LastHeartbeatAt, prev.ExpiresAt, prev.RemovedAt, prev.State, prev.CapacityLimit, row, now, tracker); err != nil {
+		return err
+	}
+	target.DisplayName = row.DisplayName
+	target.CapacityLimit = row.CapacityLimit
+	target.ReportedCapacity = row.ReportedCapacity
+	target.OS = row.OS
+	target.Architecture = row.Architecture
+	target.LastHeartbeatAt = pgtransport.Timestamp(row.LastHeartbeatAt)
+	target.ExpiresAt = pgtransport.Timestamp(row.ExpiresAt)
+	return nil
 }
 
 func UpdateRunnerRoutingTracked(ctx context.Context, tx pgcore.Transaction, expectedRevision int64, row runnerstore.Identity, now time.Time, tracker *ChangeTracker) error {

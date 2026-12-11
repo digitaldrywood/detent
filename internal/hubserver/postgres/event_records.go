@@ -831,10 +831,8 @@ func (s *session) UpdateChange(ctx context.Context, record eventstore.Change) (e
 		return eventstore.Change{}, err
 	}
 	if row.CurrentVersionID != nil {
-		if t := s.activeRunnerChangeTracker(); t != nil {
-			if err := t.MarkChangeLandingLeaseRunners(ctx, s.transactionHandle(), row.ProjectID, row.ID, s.changeClock()); err != nil {
-				return eventstore.Change{}, err
-			}
+		if err := s.activeRunnerChangeTracker().MarkChangeLandingLeaseRunners(ctx, s.transactionHandle(), row.ProjectID, row.ID, s.changeClock()); err != nil {
+			return eventstore.Change{}, err
 		}
 	}
 	return eventstore.Change(row), nil
@@ -996,12 +994,7 @@ func (s *session) LinkIssue(ctx context.Context, record eventstore.Link) error {
 	if err != nil {
 		return mapError(ctx, err)
 	}
-	if t := s.activeRunnerChangeTracker(); t != nil {
-		if err := t.MarkWorkItemLandingLeaseRunner(ctx, s.transactionHandle(), record.ProjectID, record.WorkItemID, s.changeClock()); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.activeRunnerChangeTracker().MarkWorkItemLandingLeaseRunner(ctx, s.transactionHandle(), record.ProjectID, record.WorkItemID, s.changeClock())
 }
 
 func (s *session) Receipt(ctx context.Context, actor, operation, key string) (eventstore.Receipt, error) {

@@ -185,17 +185,7 @@ func (h *runnerHeartbeatSession) LockRunnerUpdate(_ context.Context, id string) 
 
 func (h *runnerHeartbeatSession) UpdateRunnerIdentity(ctx context.Context, row runnerstore.Identity) error {
 	if row.RunnerID == h.identity.RunnerID {
-		if err := runnerfleet.UpdateHeartbeatIdentityTracked(ctx, h.transactionHandle(), h.identity, row, h.changeClock(), h.activeRunnerChangeTracker()); err != nil {
-			return err
-		}
-		h.identity.DisplayName = row.DisplayName
-		h.identity.CapacityLimit = row.CapacityLimit
-		h.identity.ReportedCapacity = row.ReportedCapacity
-		h.identity.OS = row.OS
-		h.identity.Architecture = row.Architecture
-		h.identity.LastHeartbeatAt = pgtransport.Timestamp(row.LastHeartbeatAt)
-		h.identity.ExpiresAt = pgtransport.Timestamp(row.ExpiresAt)
-		return nil
+		return runnerfleet.UpdateHeartbeatIdentityTracked(ctx, h.transactionHandle(), &h.identity, row, h.changeClock(), h.activeRunnerChangeTracker())
 	}
 	return h.session.UpdateRunnerIdentity(ctx, row)
 }
@@ -239,11 +229,7 @@ func (h *runnerHeartbeatSession) UpdateRunnerRouting(ctx context.Context, revisi
 	if row.RunnerID != h.identity.RunnerID {
 		return nil
 	}
-	current, err := runnerfleet.ScanIdentity(ctx, h.db.QueryRow(ctx, runnerfleet.IdentitySelect+`runner_id=$2`, h.organization, row.RunnerID))
-	if err != nil {
-		return err
-	}
-	current.ProjectIDs, err = runnerfleet.RoutingProjects(ctx, h.transactionHandle(), &current, runnerstore.MaxRunnerProjectList)
+	current, err := runnerfleet.ReloadRunnerIdentity(ctx, h.transactionHandle(), row.RunnerID)
 	if err != nil {
 		return err
 	}
