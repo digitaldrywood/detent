@@ -167,9 +167,11 @@ func (e *nativeExecution) CloseWorkers(ctx context.Context) error {
 	defer e.scheduler.cleanupNativeClaim(context.WithoutCancel(ctx), string(e.claim.lease.WorkItemID), e.claim.lease.FencingToken)
 	err := e.closeWorkersOnly(ctx)
 	e.mu.Lock()
-	e.reasonGenerator = nil
+	waitReason := e.reasonGenerator != nil
 	e.mu.Unlock()
-	e.reasonRefreshWG.Wait()
+	if waitReason {
+		e.reasonRefreshWG.Wait()
+	}
 	return err
 }
 
