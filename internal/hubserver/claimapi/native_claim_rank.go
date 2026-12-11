@@ -12,6 +12,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimsource"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
@@ -346,6 +347,19 @@ func (d Deps) nativeClaimRankCompetitorClaimable(ctx context.Context, competitor
 			return false, err
 		}
 		if !allowed {
+			continue
+		}
+		source := plan.Source
+		if !source.Loaded {
+			source, err = claimsource.Read(ctx, claimsource.Deps{Repository: d.Repository, Details: d.DetailsFor(ctx), Checkpoint: d.ReadCheckpoint}, competitor.scope.Organization, competitor.scope.Project, plan.Item)
+			if errors.Is(err, corestore.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return false, err
+			}
+		}
+		if ok, _ := claimsource.Allowed(source, string(identity.MachineID), identity.RunnerID); !ok {
 			continue
 		}
 		return true, nil
