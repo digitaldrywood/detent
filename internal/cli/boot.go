@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -798,34 +797,22 @@ func collectRegularLogBackups(path string, maxBackups int) ([]int, error) {
 	if maxBackups <= 0 {
 		return nil, nil
 	}
-	dir := filepath.Dir(path)
-	base := filepath.Base(path)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
 	var indices []int
-	for _, entry := range entries {
-		index, ok := parseRotatedLogIndex(base, entry.Name())
-		if !ok || index > maxBackups {
-			continue
-		}
-		backupPath := filepath.Join(dir, entry.Name())
+	for index := 1; index <= maxBackups; index++ {
+		backupPath := rotatedLogPath(path, index)
 		info, err := os.Lstat(backupPath)
 		if errors.Is(err, os.ErrNotExist) {
-			continue
+			break
 		}
 		if err != nil {
 			return nil, err
 		}
 		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("log backup %s is not a regular file", entry.Name())
+			return nil, fmt.Errorf("log backup %s is not a regular file", filepath.Base(backupPath))
 		}
 		indices = append(indices, index)
 	}
-	slices.SortFunc(indices, func(a, b int) int {
-		return cmp.Compare(b, a)
-	})
+	slices.Reverse(indices)
 	return indices, nil
 }
 
