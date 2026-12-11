@@ -857,7 +857,7 @@ func TestRunEventArchiveProtectorInFlightAndUncertainClassification(t *testing.T
 				if len(claimed) != 1 || claimed[0].Key != expected.Key {
 					t.Fatalf("claimed uncertain=%v want [%s]", claimed, expected.Key)
 				}
-				if err := reconcileOwnedRunEventContent(t.Context(), repo, corestore.Background, store, flight, org, claimed, nil); err != nil {
+				if err := reconcileOwnedRunEventContent(t.Context(), repo, corestore.Background, store, flight, org, claimed); err != nil {
 					t.Fatalf("reconcileOwnedRunEventContent: %v", err)
 				}
 				if tc.wantRecoverDelete && len(store.deleted) != 1 {

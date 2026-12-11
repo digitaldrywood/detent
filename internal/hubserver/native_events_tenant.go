@@ -1963,7 +1963,9 @@ func (p *runEventArchiveProtector) releaseUnreferenced(ctx context.Context, cand
 	if len(owned) == 0 {
 		return
 	}
-	_ = reconcileOwnedRunEventContent(ctx, p.repo, corestore.Serving, p.deleter, p.inFlight, p.org, owned, p.logger)
+	if err := reconcileOwnedRunEventContent(ctx, p.repo, corestore.Serving, p.deleter, p.inFlight, p.org, owned); err != nil && p.logger != nil {
+		p.logger.WarnContext(ctx, "reconcile rejected run event content", "organization_id", p.org, "count", len(owned), "error", err)
+	}
 }
 
 func (s *Service) reconcileUncertainRunEventContent(ctx context.Context, org tracker.OrganizationID) error {
@@ -1978,10 +1980,10 @@ func (s *Service) reconcileUncertainRunEventContent(ctx context.Context, org tra
 	if len(claimed) == 0 {
 		return nil
 	}
-	return reconcileOwnedRunEventContent(ctx, s.config.TenantRepository, corestore.Background, deleter, &s.runEventInFlight, org, claimed, s.config.Logger)
+	return reconcileOwnedRunEventContent(ctx, s.config.TenantRepository, corestore.Background, deleter, &s.runEventInFlight, org, claimed)
 }
 
-func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, deleter attachment.ArchiveContentDeleter, flight *runEventContentFlight, org tracker.OrganizationID, owned []attachment.ArchiveReference, logger *slog.Logger) error {
+func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Repository, workload corestore.Workload, deleter attachment.ArchiveContentDeleter, flight *runEventContentFlight, org tracker.OrganizationID, owned []attachment.ArchiveReference) error {
 	if len(owned) == 0 {
 		return nil
 	}
@@ -1998,14 +2000,11 @@ func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Reposit
 			referenced, err = r.ReferencedAttachmentObjects(ctx, keys)
 			return err
 		}); err != nil {
-			if logger != nil {
-				logger.WarnContext(ctx, "reconcile rejected run event content", "organization_id", org, "count", len(keys), "error", err)
-			}
 			for _, ref := range owned[start:] {
 				refCopy := ref
 				flight.endDelete(org, ref.Key, &refCopy)
 			}
-			return errors.Join(reconcileErr, err)
+			return errors.Join(reconcileErr, fmt.Errorf("lookup run event content references: %w", err))
 		}
 		if len(referenced) != len(batch) {
 			err := errors.New("incomplete archive reference lookup")
@@ -2024,10 +2023,7 @@ func reconcileOwnedRunEventContent(ctx context.Context, repo tenantstore.Reposit
 			if err != nil {
 				refCopy := ref
 				flight.endDelete(org, ref.Key, &refCopy)
-				if logger != nil {
-					logger.WarnContext(ctx, "delete unreferenced run event content", "organization_id", org, "key", ref.Key, "error", err)
-				}
-				reconcileErr = errors.Join(reconcileErr, err)
+				reconcileErr = errors.Join(reconcileErr, fmt.Errorf("delete unreferenced run event content %s: %w", ref.Key, err))
 				continue
 			}
 			flight.endDelete(org, ref.Key, nil)

@@ -604,10 +604,9 @@ func TestHostedRunEventPostPrepareRejectionsReclaimStorage(t *testing.T) {
 func TestHostedDeleteContentPreservesWinnerCommittedBeforeDelete(t *testing.T) {
 	t.Parallel()
 	proxy := &hostedRunEventDetailProxy{fallback: tenantDetailFixture{ConversationArchive: &conversationArchiveFixture{}}}
-	var alphaDB *sql.DB
 	f := newEntryFixtureOn(t, nil, slog.New(slog.DiscardHandler), nil, func(cfg *hubserver.Config) {
 		if cfg.Hosted != nil && cfg.Hosted.OrganizationID == "org_alpha" {
-			alphaDB = configurePostgresTenant(t, cfg)
+			configurePostgresTenant(t, cfg)
 			cfg.RunDetails = proxy
 		}
 	})
@@ -615,7 +614,6 @@ func TestHostedDeleteContentPreservesWinnerCommittedBeforeDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	tenant := f.fixtures["org_alpha"]
-	tenant.Database = alphaDB
 	org := tracker.OrganizationID(tenant.ID)
 	organization, err := f.service.readyOrganization(t.Context(), tenant.ID)
 	if err != nil {
