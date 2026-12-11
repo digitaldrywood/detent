@@ -27,16 +27,16 @@ const (
 )
 
 type serviceLog struct {
-	path               string
-	stream             *os.File
-	pruneRoot          *os.Root
-	pruneDir           *os.File
-	rotateProbeIndex   int
-	rotateGapIndex     int
-	rotateEvictGap     bool
-	rotateProbedSlots  []os.FileInfo
-	onBackupProbe      func(name string)
-	onPublishAfterMove func(name string) error
+	path                   string
+	stream                 *os.File
+	pruneRoot              *os.Root
+	pruneDir               *os.File
+	rotateProbeIndex       int
+	rotateGapIndex         int
+	rotateEvictGap         bool
+	rotateProbedSlots      []os.FileInfo
+	onBackupProbe          func(name string)
+	onPublishAfterMove     func(name string) error
 	onTrimBeforeRename     func(name string) error
 	onTrimAfterRename      func(name string) error
 	onCompactAfterTruncate func(snapshotName string) error
@@ -872,16 +872,15 @@ func stageCombinedCompactSnapshotInRoot(
 	var copyErr error
 	if keepSnapshot > 0 && backupInfo.Size() > 0 {
 		if !sameOwnedRegularFileInRoot(dir, dirInfo, dirRoot, backupName, backupInfo) {
-			_ = combined.Close()
-			return "", nil, false, nil
+			return "", nil, false, combined.Close()
 		}
 		opened, err := dirRoot.Open(backupName)
 		if err != nil {
-			_ = combined.Close()
+			closeErr := combined.Close()
 			if errors.Is(err, os.ErrNotExist) {
-				return "", nil, false, nil
+				return "", nil, false, closeErr
 			}
-			return "", nil, true, err
+			return "", nil, true, errors.Join(err, closeErr)
 		}
 		openedInfo, statErr := opened.Stat()
 		if statErr != nil {
