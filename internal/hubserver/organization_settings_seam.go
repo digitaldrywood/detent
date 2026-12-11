@@ -131,9 +131,14 @@ func (s *Service) readOrganizationModels(ctx context.Context, organization track
 	return value, hubapi.FromFeatureError(err)
 }
 
-func (s *Service) organizationModelsFromRecord(ctx context.Context, organization tracker.OrganizationID, row policystore.OrganizationModels) (cloudModelSelection, error) {
-	value, err := s.organizationSettingsService(hubscope.NativeScope{Organization: organization}).ModelsFromRecord(ctx, organization, row)
-	return value, hubapi.FromFeatureError(err)
+func (s *Service) readOrganizationModelsRaw(ctx context.Context, organization tracker.OrganizationID) (cloudModelSelection, []byte, error) {
+	value, raw, err := s.organizationSettingsService(hubscope.NativeScope{Organization: organization}).ReadModelsRaw(ctx, organization)
+	return value, raw, hubapi.FromFeatureError(err)
+}
+
+func (s *Service) organizationModelsFromRecordRaw(ctx context.Context, organization tracker.OrganizationID, row policystore.OrganizationModels) (cloudModelSelection, []byte, error) {
+	value, raw, err := s.organizationSettingsService(hubscope.NativeScope{Organization: organization}).ModelsFromRecordRaw(ctx, organization, row)
+	return value, raw, hubapi.FromFeatureError(err)
 }
 
 func (s *Service) updateOrganizationModelRecord(ctx context.Context, scope hubscope.NativeScope, operation string, request cloudModelSelectionRequest) (json.RawMessage, error) {

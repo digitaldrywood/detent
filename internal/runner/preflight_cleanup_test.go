@@ -54,7 +54,14 @@ func TestPreflightCleanupFailurePrecedence(t *testing.T) {
 				}
 				backend := &cleanupFailureBackend{t: t, failCleanup: failCleanup, journal: journal}
 				cfg := config.Default()
-				cfg.Agents.ModelSelection.Preset = new("sol_first")
+				cfg.Agents.ModelSelection = config.ModelSelection{
+					Enabled: new(true),
+					Stages: map[string]config.ModelSelectionStage{
+						RoleCode:          {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+						RoleValidator:     {Model: new("gpt-5.6-sol"), Effort: new("medium")},
+						RoleSecurityAudit: {Effort: new("medium")},
+					},
+				}
 				cfg.Agents.Routes = []config.AgentRoute{{Name: "default", Role: RoleCode, Backend: "codex", Model: "absent", Default: true}}
 				cfg.Gate.Validator.Model = "absent"
 				cfg.Gate.SecurityAudit.Model = "absent"

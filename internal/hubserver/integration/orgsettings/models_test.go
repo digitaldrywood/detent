@@ -71,10 +71,15 @@ func TestOrganizationModelRecordsWithoutSQLite(t *testing.T) {
 			if err != nil || initial.Revision != 0 || initial.Selection == nil {
 				t.Fatalf("initial selection = %+v, error = %v", initial, err)
 			}
-			if initial.Effective.Model("normal") != "gpt-6.1-sol" || initial.Effective.Stages["plan"].Effort == nil || *initial.Effective.Stages["plan"].Effort != "low" || initial.Effective.Stages["validator"].Effort == nil || *initial.Effective.Stages["validator"].Effort != "medium" {
+			if initial.Effective.Stages["code"].Model == nil || *initial.Effective.Stages["code"].Model != "gpt-6.1-sol" || initial.Effective.Stages["plan"].Effort == nil || *initial.Effective.Stages["plan"].Effort != "low" || initial.Effective.Stages["validator"].Effort == nil || *initial.Effective.Stages["validator"].Effort != "medium" {
 				t.Fatalf("organization defaults missing: %+v", initial.Effective)
 			}
-			request := orgsettings.ModelRequest{Mutation: tracker.Mutation{IdempotencyKey: "models"}, Selection: &config.ModelSelection{Enabled: new(org == "org_first"), Preset: new("sol_first"), NormalModel: new(string(org) + "-model")}}
+			request := orgsettings.ModelRequest{Mutation: tracker.Mutation{IdempotencyKey: "models"}, Selection: &config.ModelSelection{
+				Enabled: new(org == "org_first"),
+				Stages: map[string]config.ModelSelectionStage{
+					"code": {Model: new(string(org) + "-model"), Effort: new("high")},
+				},
+			}}
 			raw, err := settings.UpdateModels(t.Context(), scope, "models", request)
 			if err != nil {
 				t.Fatal(err)
@@ -84,7 +89,10 @@ func TestOrganizationModelRecordsWithoutSQLite(t *testing.T) {
 				t.Fatalf("receipt replay changed: %s error=%v", replay, err)
 			}
 			changed := request
-			changed.Selection = &config.ModelSelection{Enabled: new(org != "org_first"), Preset: new("sol_first")}
+			changed.Selection = &config.ModelSelection{
+				Enabled: new(org != "org_first"),
+				Stages:  map[string]config.ModelSelectionStage{"code": {Model: new("other-model")}},
+			}
 			if _, err := settings.UpdateModels(t.Context(), scope, "models", changed); err == nil {
 				t.Fatal("changed request replay succeeded")
 			}
@@ -106,7 +114,7 @@ func TestOrganizationModelRecordsWithoutSQLite(t *testing.T) {
 			if err != nil || inherited.Effective.Enabled == nil || *inherited.Effective.Enabled != (org == "org_first") {
 				t.Fatalf("inherited model = %+v error=%v", inherited, err)
 			}
-			if inherited.Effective.Model("normal") != string(org)+"-model" || inherited.Effective.Stages["plan"].Effort == nil || *inherited.Effective.Stages["plan"].Effort != "low" || inherited.Effective.Stages["validator"].Effort == nil || *inherited.Effective.Stages["validator"].Effort != "medium" {
+			if inherited.Effective.Stages["code"].Model == nil || *inherited.Effective.Stages["code"].Model != string(org)+"-model" || inherited.Effective.Stages["plan"].Effort == nil || *inherited.Effective.Stages["plan"].Effort != "low" || inherited.Effective.Stages["validator"].Effort == nil || *inherited.Effective.Stages["validator"].Effort != "medium" {
 				t.Fatalf("project inheritance missing: %+v", inherited.Effective)
 			}
 			override := orgsettings.ModelRequest{Mutation: tracker.Mutation{IdempotencyKey: "override"}, ExpectedRevision: inherited.Revision, Selection: &config.ModelSelection{Enabled: new(false)}}
@@ -123,8 +131,8 @@ func TestOrganizationModelRecordsWithoutSQLite(t *testing.T) {
 			}{
 				{"incomplete enabled policy", config.ModelSelection{Enabled: new(true)}},
 				{"omitted enabled stage max", config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"plan": {Effort: new("max")}}}},
-				{"omitted enabled unknown stage level", config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"plan": {Level: new("missing")}}}},
-				{"omitted enabled level max", config.ModelSelection{Levels: map[string]config.ModelSelectionDefaults{"normal": {Effort: new("max")}}}},
+				{"omitted enabled unknown stage", config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"missing": {Model: new("gpt-6.1-sol")}}}},
+				{"omitted enabled unknown backend", config.ModelSelection{Stages: map[string]config.ModelSelectionStage{"code": {Backend: new("invalid_backend")}}}},
 			} {
 				t.Run(test.name, func(t *testing.T) {
 					before, err := settings.ReadModels(t.Context(), org)

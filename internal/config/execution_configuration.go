@@ -68,7 +68,7 @@ func ApplyExecutionConfiguration(workflow Workflow, descriptor policy.Descriptor
 		return Workflow{}, errors.New("execution configuration has no resolved model selection")
 	}
 	values.ModelSelection.Sources["authority"] = "cloud"
-	if problems := values.ModelSelection.Validate(); len(problems) > 0 {
+	if problems := values.ModelSelection.ValidateWithBackends(workflow.Config.Agents.Backends); len(problems) > 0 {
 		return Workflow{}, errors.New("execution configuration has invalid model selection")
 	}
 	for name, value := range values.Behavior.PriorityMap.Map {

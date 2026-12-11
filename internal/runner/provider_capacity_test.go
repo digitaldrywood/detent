@@ -81,17 +81,15 @@ func TestDispatchCapacityMissingRoute(t *testing.T) {
 
 func TestDispatchCapacityDoesNotLaunchWorkspaceDependentBackend(t *testing.T) {
 	t.Parallel()
-	for _, test := range []struct{ name, body, unavailable string }{
-		{"explicit model", "```detent-agent\nschema: 1\nmodel: gpt-5.6-sol\n```", "fallback"},
-		{"automatic fail policy", "", "fail"},
-		{"automatic fallback policy", "", "fallback"},
+	for _, test := range []struct{ name, body string }{
+		{"explicit model", "```detent-agent\nschema: 1\nmodel: gpt-5.6-sol\n```"},
+		{"stage policy", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			backend := &workspaceDependentCatalogBackend{turnErr: errors.New("test turn reached")}
 			cfg := config.Default()
-			cfg.Agents.ModelSelection.Preset = new("sol_first")
-			cfg.Agents.ModelSelection.Unavailable = &test.unavailable
+			cfg.Agents.ModelSelection = defaultRunnerStageSelection()
 			r, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, Workflow: config.Workflow{Config: cfg}, Workspace: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}}, AgentBackend: backend})
 			if err != nil {
 				t.Fatal(err)
@@ -133,11 +131,10 @@ func (b *workspaceDependentCatalogBackend) ListModels(_ context.Context, process
 func TestDispatchCapacityMatchesAttemptModelScope(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name              string
-		automatic         bool
-		body, base, label string
+		name       string
+		automatic  bool
+		body, base string
 	}{
-		{name: "automatic fallback", automatic: true, label: "complexity:complex"},
 		{name: "automatic unknown model", automatic: true, body: "```detent-agent\nschema: 1\nmodel: absent\n```"},
 		{name: "automatic unknown role and global models", automatic: true, body: "```detent-agent\nschema: 1\nmodel: absent\ncode:\n  model: missing\n```"},
 		{name: "automatic model outside report", automatic: true, body: "```detent-agent\nschema: 1\nmodel: gpt-6-astra\n```"},
@@ -146,10 +143,8 @@ func TestDispatchCapacityMatchesAttemptModelScope(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			cfg := config.Default()
+			cfg.Agents.ModelSelection = defaultRunnerStageSelection()
 			cfg.Agents.ModelSelection.Enabled = new(test.automatic)
-			if test.automatic {
-				cfg.Agents.ModelSelection.Preset = new("sol_first")
-			}
 			backend := &catalogAgentBackend{models: selectionCatalog()}
 			router, err := NewRouter([]Route{{BackendID: "codex", Default: true, Model: test.base}})
 			if err != nil {
@@ -158,7 +153,7 @@ func TestDispatchCapacityMatchesAttemptModelScope(t *testing.T) {
 			backendConfig := config.AgentBackend{ID: "codex", Kind: config.AgentBackendCodex}
 			r := &Runner{workflow: config.Workflow{Config: cfg}, agentRuntime: agentRuntime{router: router, backends: map[string]AgentBackend{"codex": backend}, backendConfigs: map[string]config.AgentBackend{"codex": backendConfig}}}
 			report := providercapacity.Report{Backend: "codex", Models: []string{"gpt-5.6-sol"}}
-			req := RunRequest{Issue: connector.Issue{Description: test.body, Labels: []string{test.label}}, ProviderReports: []providercapacity.Report{report}}
+			req := RunRequest{Issue: connector.Issue{Description: test.body}, ProviderReports: []providercapacity.Report{report}}
 			capacity, err := r.DispatchCapacity(t.Context(), req)
 			if err != nil || capacity.Model != "gpt-5.6-sol" {
 				t.Fatalf("dispatch = %+v, %v", capacity, err)
@@ -188,12 +183,17 @@ func TestNativeCheckpointProviderReservation(t *testing.T) {
 		{name: "fresh", want: normal},
 		{name: "rework lease retried in progress", claimedLane: "Rework", workerLane: "In Progress", want: normal},
 		{name: "pre-upgrade checkpoint", checkpointModel: previous, want: normal},
-		{name: "complex issue with pre-upgrade checkpoint", checkpointModel: previous, label: "complexity:complex", want: complex},
 		{name: "authorized checkpoint", checkpointModel: normal, want: normal, resume: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := config.Config{Policy: runnerTestPolicy()}
-			cfg.Agents.ModelSelection = config.ModelSelection{Preset: new("sol_first"), NormalModel: new(normal), ComplexModel: new(complex)}
+			cfg.Agents.ModelSelection = config.ModelSelection{
+				Enabled: new(true),
+				Stages: map[string]config.ModelSelectionStage{
+					RoleCode:   {Model: new(normal), Effort: new("medium")},
+					RoleRework: {Model: new(normal), Effort: new("medium")},
+				},
+			}
 			owner := newNativeSessionOwner(cfg.Policy)
 			local := workspace.RecoveryState{HeadSHA: "head", WorkspaceFingerprint: "digest"}
 			work := &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir()}, recoveryStates: []workspace.RecoveryState{local}}
@@ -265,18 +265,18 @@ func TestDispatchCapacityCrossModelNonCatalogBackends(t *testing.T) {
 		if codeRouteModel != "" {
 			cfg.Agents.Routes = []config.AgentRoute{{Name: "default", Backend: "antigravity", Model: codeRouteModel, Default: true}}
 		}
-		selection := config.SolFirstModelSelection()
-		selection.Enabled = new(enabled)
-		selection.BackendKinds = &[]string{config.AgentBackendAntigravity, config.AgentBackendClaudeCode}
-		selection.Stages = map[string]config.ModelSelectionStage{
-			RoleCode:          {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium"), IssueComplexity: new(false)},
-			RoleRework:        {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium"), IssueComplexity: new(false)},
-			RoleMerge:         {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium"), IssueComplexity: new(false)},
-			RolePlan:          {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high"), IssueComplexity: new(false)},
-			RoleReview:        {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high"), IssueComplexity: new(false)},
-			RoleValidator:     {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high"), IssueComplexity: new(false)},
-			RoleSecurityAudit: {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high"), IssueComplexity: new(false)},
-			RoleRoutine:       {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("medium"), IssueComplexity: new(false)},
+		selection := config.ModelSelection{
+			Enabled: new(enabled),
+			Stages: map[string]config.ModelSelectionStage{
+				RoleCode:          {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
+				RoleRework:        {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
+				RoleMerge:         {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
+				RolePlan:          {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high")},
+				RoleReview:        {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high")},
+				RoleValidator:     {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high")},
+				RoleSecurityAudit: {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("high")},
+				RoleRoutine:       {Backend: new("claude_code"), Model: new("claude-fable-5-2"), Effort: new("medium")},
+			},
 		}
 		cfg.Agents.ModelSelection = selection
 		staticBackends := map[string]AgentBackend{
@@ -374,10 +374,11 @@ func TestDispatchCapacityCrossModelNonCatalogBackends(t *testing.T) {
 			{ID: "claude", Kind: config.AgentBackendClaudeCode, Protocol: "headless", Command: "claude"},
 			{ID: "antigravity", Kind: config.AgentBackendAntigravity, Protocol: "stream-json", Command: "agy"},
 		}
-		selection := config.SolFirstModelSelection()
-		selection.Enabled = new(true)
-		selection.Stages = map[string]config.ModelSelectionStage{
-			RoleCode: {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium"), IssueComplexity: new(false)},
+		selection := config.ModelSelection{
+			Enabled: new(true),
+			Stages: map[string]config.ModelSelectionStage{
+				RoleCode: {Backend: new("antigravity"), Model: new("gemini-4-neon-medium"), Effort: new("medium")},
+			},
 		}
 		cfg.Agents.ModelSelection = selection
 		r, err := NewRunner(Dependencies{
@@ -602,13 +603,10 @@ func TestDispatchCapacityNonCatalogStripsModelOverridesAndAvoidsCodexLeak(t *tes
 			if test.stageModel != "" {
 				stage.Model = new(test.stageModel)
 			}
-			selection := config.SolFirstModelSelection()
-			selection.Enabled = new(true)
-			selection.NormalModel = new(normalCodex)
-			selection.ComplexModel = new(complexCodex)
-			selection.BackendKinds = &[]string{config.AgentBackendAntigravity}
-			selection.Stages = map[string]config.ModelSelectionStage{RoleCode: stage}
-			cfg.Agents.ModelSelection = selection
+			cfg.Agents.ModelSelection = config.ModelSelection{
+				Enabled: new(true),
+				Stages:  map[string]config.ModelSelectionStage{RoleCode: stage},
+			}
 			r, err := NewRunner(Dependencies{
 				ProcessSource: emptyProcessSource,
 				Workflow:      config.Workflow{Config: cfg},

@@ -13,7 +13,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/providercapacity"
-	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -161,7 +160,6 @@ func resolveResumeSelection[P any](ctx context.Context, req ResolveRequest[P]) S
 		return result.rejectIssue("block", "", err.Error())
 	}
 	effort, field := override.EffortForRole(req.Role)
-	roleEffort := effort != ""
 	if effort == "" {
 		effort, field = override.Effort, "effort"
 	}
@@ -169,13 +167,7 @@ func resolveResumeSelection[P any](ctx context.Context, req ResolveRequest[P]) S
 		result.Effort = effort
 		result.Selection.EffortSource = "issue." + field
 	}
-	explicitModel, _ := override.ModelForRole(req.Role)
-	complexityEffort := effort
-	if complexityEffort == "" {
-		complexityEffort = result.Effort
-	}
-	level, _ := selectionComplexity(policy, req.Issue, req.Role, complexityEffort, roleEffort, explicitModel == "")
-	result = boundSelectionEffort(result, policy, level, req.Role)
+	result = boundSelectionEffort(result, policy, req.Role)
 	if result.Effort == identity.ReasoningEffort.Value {
 		return result
 	}
@@ -252,10 +244,21 @@ func ModelSelectionAppliesToBackend(policy config.ModelSelection, role string, b
 	if !policy.Active() {
 		return false
 	}
-	if stage, ok := policy.Stages[normalizeRole(role)]; ok && stage.Backend != nil && strings.TrimSpace(*stage.Backend) != "" {
+	stageName := normalizeRole(role)
+	stage, ok := policy.Stages[stageName]
+	if !ok {
+		return false
+	}
+	if stageBackend := selectionValue(stage.Backend); stageBackend != "" {
+		if config.ValidModelSelectionBackend(stageBackend) {
+			return strings.EqualFold(stageBackend, strings.TrimSpace(backendKind))
+		}
 		return true
 	}
-	return policy.BackendKinds != nil && slices.Contains(*policy.BackendKinds, backendKind)
+	if selectionValue(stage.Model) == "" && selectionValue(stage.Effort) == "" {
+		return false
+	}
+	return policy.AppliesToStageBackendKind(stageName, backendKind)
 }
 
 func resolveFreshSelection[P any](ctx context.Context, req ResolveRequest[P]) Selection {
@@ -272,8 +275,6 @@ func resolveFreshSelection[P any](ctx context.Context, req ResolveRequest[P]) Se
 	cfgReq := ConfiguredRequest{Issue: req.Issue, BaseModel: req.BaseModel, Role: req.Role, Config: req.Config, BackendConfig: req.BackendConfig, Override: &override}
 	result := ConfiguredSelection(cfgReq)
 	result.Rejections = rejections
-	explicitModel, _ := override.ModelForRole(req.Role)
-	automaticModel := strings.TrimSpace(req.BaseModel) == "" && explicitModel == ""
 	provider, ok := req.Backend.(ModelCatalogProvider[P])
 	if !ok {
 		for {
@@ -294,15 +295,8 @@ func resolveFreshSelection[P any](ctx context.Context, req ResolveRequest[P]) Se
 	}
 	models, err := provider.ListModels(ctx, req.Process)
 	if err != nil {
-		catalogErr := fmt.Errorf("automatic model selection: model catalog unavailable: %w", err)
 		result.CatalogError = CatalogErrorDiagnostic(err)
-		if !automaticModel || policy.Unavailable == nil || *policy.Unavailable != "fallback" || !normalModelFallbackConfigured(policy) {
-			result.Err = catalogErr
-			return result
-		}
-		result.Model = policy.Model("normal")
-		result.Selection.ModelSource = SelectionSource(policy, "normal_model", "")
-		result.Selection.FallbackReason = "automatic model selection: model catalog unavailable: " + result.CatalogError
+		result.Err = fmt.Errorf("automatic model selection: model catalog unavailable: %w", err)
 		return result
 	}
 	for {
@@ -312,6 +306,9 @@ func resolveFreshSelection[P any](ctx context.Context, req ResolveRequest[P]) Se
 		explicitEffort, effortField := override.EffortForRole(req.Role)
 		if explicitEffort == "" {
 			explicitEffort, effortField = override.Effort, "effort"
+		}
+		if strings.TrimSpace(result.Model) == "" {
+			return result
 		}
 		model, available := AvailableSelectionModel(models, result.Model)
 		if !available && explicitModel != "" {
@@ -329,17 +326,8 @@ func resolveFreshSelection[P any](ctx context.Context, req ResolveRequest[P]) Se
 			result.Err = fmt.Errorf("configured model %q is unavailable or retired in the selected backend catalog", result.Model)
 			return result
 		}
-		if !available && policy.Unavailable != nil && *policy.Unavailable == "fallback" && policy.FallbackOrder != nil {
-			for _, candidate := range *policy.FallbackOrder {
-				if fallback, ok := AvailableSelectionModel(models, policy.Model(candidate)); ok {
-					model, available = fallback, true
-					result.Selection.FallbackReason = "automatic model unavailable or retired"
-					break
-				}
-			}
-		}
 		if !available {
-			result.Err = errors.New("automatic model selection: no configured model is available; update agents.model_selection models or fallback_order after checking the backend catalog")
+			result.Err = fmt.Errorf("automatic model selection: model %q is unavailable or retired in the selected backend catalog", result.Model)
 			return result
 		}
 		result.Model = CanonicalAgentModel(model, result.Model)
@@ -388,35 +376,25 @@ func ConfiguredSelection(req ConfiguredRequest) Selection {
 	}
 	policy := req.Config.EffectiveModelSelection()
 	projectEffort, field := req.Config.Agent.Effort.Resolve(req.Role)
-	result := Selection{ResolvedOverride: ResolvedOverride{Rejections: rejections}, Selection: agentidentity.Selection{Policy: "automatic", PolicySource: policy.Sources["enabled"]}}
-	if policy.Preset != nil && *policy.Preset != "" {
-		result.Selection.Policy = *policy.Preset
-	}
+	normalizedRole := normalizeRole(req.Role)
+	stage := policy.Stages[normalizedRole]
+	result := Selection{ResolvedOverride: ResolvedOverride{Rejections: rejections}, Selection: agentidentity.Selection{Policy: "stage", PolicySource: policy.Sources["enabled"]}}
 	explicitModel, modelField := override.ModelForRole(req.Role)
 	explicitEffort, effortField := override.EffortForRole(req.Role)
-	roleEffort := explicitEffort != ""
 	if explicitEffort == "" {
 		explicitEffort, effortField = override.Effort, "effort"
 	}
-	level, reason := selectionComplexity(policy, req.Issue, req.Role, explicitEffort, roleEffort, explicitModel == "")
-	defaults := policy.Levels[level]
-	stage := policy.Stages[req.Role]
 	result.Model = strings.TrimSpace(req.BaseModel)
-	result.Selection.Reason = reason
-	result.Selection.Level = level
+	result.Selection.Reason = "stage"
 	result.Selection.ModelSource = "route"
 	if explicitModel != "" {
 		result.Model = explicitModel
 		result.Selection.ModelSource = "issue." + modelField
 	}
-	automaticModel := result.Model == ""
-	if automaticModel {
-		if stage.Model != nil && strings.TrimSpace(*stage.Model) != "" {
-			result.Model = policy.Model(selectionValue(stage.Model))
-			result.Selection.ModelSource = SelectionSource(policy, "stages."+req.Role+".model", selectionValue(stage.Model))
-		} else if req.BackendConfig.Kind == "" || req.BackendConfig.Kind == config.AgentBackendCodex {
-			result.Model = policy.Model(selectionValue(defaults.Model))
-			result.Selection.ModelSource = SelectionSource(policy, "levels."+level+".model", selectionValue(defaults.Model))
+	if result.Model == "" {
+		if selectionValue(stage.Model) != "" {
+			result.Model = selectionValue(stage.Model)
+			result.Selection.ModelSource = SelectionSource(policy, "stages."+normalizedRole+".model")
 		} else {
 			result.Selection.ModelSource = "backend"
 		}
@@ -431,27 +409,13 @@ func ConfiguredSelection(req ConfiguredRequest) Selection {
 		_, _, result.Effort = AgentTurnIdentityOptions(req.BackendConfig)
 		result.Selection.EffortSource = "backend"
 	}
-	if result.Effort == "" {
-		result.Effort = selectionValue(defaults.Effort)
-		result.Selection.EffortSource = SelectionSource(policy, "levels."+level+".effort", "")
-		if stage.Effort != nil && *stage.Effort != "" {
-			result.Effort = *stage.Effort
-			result.Selection.EffortSource = SelectionSource(policy, "stages."+req.Role+".effort", "")
-		}
+	if result.Effort == "" && selectionValue(stage.Effort) != "" {
+		result.Effort = selectionValue(stage.Effort)
+		result.Selection.EffortSource = SelectionSource(policy, "stages."+normalizedRole+".effort")
 	}
-	result = boundSelectionEffort(result, policy, level, req.Role)
+	result = boundSelectionEffort(result, policy, normalizedRole)
 	result.Selection.RequestedModel = result.Model
 	return result
-}
-
-func normalModelFallbackConfigured(policy config.ModelSelection) bool {
-	if policy.FallbackOrder == nil {
-		return false
-	}
-	normal := policy.Model("normal")
-	return slices.ContainsFunc(*policy.FallbackOrder, func(candidate string) bool {
-		return policy.Model(candidate) == normal
-	})
 }
 
 func CatalogErrorDiagnostic(err error) string {
@@ -534,12 +498,9 @@ func (s Selection) rejectIssue(field, value, reason string) Selection {
 	return s
 }
 
-func boundSelectionEffort(result Selection, policy config.ModelSelection, level, role string) Selection {
+func boundSelectionEffort(result Selection, policy config.ModelSelection, role string) Selection {
 	result.Selection.EffortClampedFrom = ""
-	limit := selectionValue(policy.Levels[level].Effort)
-	if stage := policy.Stages[role]; selectionValue(stage.Effort) != "" {
-		limit = selectionValue(stage.Effort)
-	}
+	limit := selectionValue(policy.Stages[normalizeRole(role)].Effort)
 	if selectionEffortRank(limit) < 0 || selectionEffortRank(result.Effort) <= selectionEffortRank(limit) {
 		return result
 	}
@@ -571,43 +532,8 @@ func AvailableSelectionModel(models []AgentModel, name string) (AgentModel, bool
 	return model, found && strings.TrimSpace(model.Upgrade) == ""
 }
 
-func SelectionSource(policy config.ModelSelection, field, model string) string {
-	if model == "normal" || model == "complex" {
-		field = model + "_model"
-	}
+func SelectionSource(policy config.ModelSelection, field string) string {
 	return policy.Sources[field] + ":" + field
-}
-
-func selectionComplexity(policy config.ModelSelection, issue connector.Issue, role, effort string, roleEffort, modelOmitted bool) (string, string) {
-	level := selectionValue(policy.DefaultLevel)
-	stage := policy.Stages[role]
-	if stage.Level != nil && *stage.Level != "" {
-		return *stage.Level, "stage_complexity"
-	}
-	if policy.Rules != nil {
-		for _, rule := range *policy.Rules {
-			if rule.Disabled {
-				continue
-			}
-			if len(rule.Roles) > 0 {
-				if !slices.Contains(rule.Roles, role) {
-					continue
-				}
-			} else if stage.IssueComplexity == nil || !*stage.IssueComplexity {
-				if !roleEffort || len(rule.Efforts) == 0 {
-					continue
-				}
-			}
-			if len(rule.Efforts) > 0 && (!modelOmitted || !slices.Contains(rule.Efforts, strings.ToLower(effort))) {
-				continue
-			}
-			if !selector.Match(issue, rule.Selector, selector.Context{}) {
-				continue
-			}
-			return rule.Level, "rule:" + rule.Name
-		}
-	}
-	return level, "default_complexity"
 }
 
 func SelectionIssueOverride(issue connector.Issue, role string) (agentoverride.Override, []AgentOverrideRejection, error) {

@@ -191,7 +191,7 @@ func SelectBackendForRole[B any](set BackendSet[B], issue connector.Issue, ctx s
 		backendConfig config.AgentBackend
 		err           error
 	)
-	if s, b, cfg, ok := stageBackendSelection(set, effectiveRole); ok {
+	if s, b, cfg, ok := stageBackendSelection(set, role, effectiveRole); ok {
 		selection, backend, backendConfig = s, b, cfg
 	} else {
 		if set.Router == nil {
@@ -212,16 +212,32 @@ func SelectBackendForRole[B any](set BackendSet[B], issue connector.Issue, ctx s
 	if !explicitStage && !explicitRole && isReadOnlyRole(role) {
 		selection, backend, backendConfig = selectReadOnlyFallback(set, issue, ctx, role, selection, backend, backendConfig)
 	}
+	if !explicitStage && !explicitRole && normalizeRole(role) != effectiveRole {
+		if model := stageModelFor(set.ModelSelection, role, backendConfig); model != "" {
+			selection.Model = model
+		}
+	}
 	return selection, backend, backendConfig, nil
 }
 
-func stageBackendSelection[B any](set BackendSet[B], role string) (RouteSelection, B, config.AgentBackend, bool) {
+func stageModelFor(modelSelection config.ModelSelection, requestedRole string, cfg config.AgentBackend) string {
+	normalizedRequestedRole := normalizeRole(requestedRole)
+	if !ModelSelectionAppliesToBackend(modelSelection, normalizedRequestedRole, cfg.Kind) {
+		return ""
+	}
+	if requestedStage, ok := modelSelection.Stages[normalizedRequestedRole]; ok && requestedStage.Model != nil {
+		return strings.TrimSpace(*requestedStage.Model)
+	}
+	return ""
+}
+
+func stageBackendSelection[B any](set BackendSet[B], requestedRole, backendRole string) (RouteSelection, B, config.AgentBackend, bool) {
 	var zero B
 	if !set.ModelSelection.Active() {
 		return RouteSelection{}, zero, config.AgentBackend{}, false
 	}
-	normalized := normalizeRole(role)
-	stage, ok := set.ModelSelection.Stages[normalized]
+	normalizedBackendRole := normalizeRole(backendRole)
+	stage, ok := set.ModelSelection.Stages[normalizedBackendRole]
 	if !ok || stage.Backend == nil {
 		return RouteSelection{}, zero, config.AgentBackend{}, false
 	}
@@ -229,13 +245,9 @@ func stageBackendSelection[B any](set BackendSet[B], role string) (RouteSelectio
 	if target == "" {
 		return RouteSelection{}, zero, config.AgentBackend{}, false
 	}
-	stageModel := ""
-	if stage.Model != nil {
-		stageModel = set.ModelSelection.Model(strings.TrimSpace(*stage.Model))
-	}
 	if backend, ok := set.Backends[target]; ok {
 		if cfg, ok := set.BackendConfigs[target]; ok {
-			return RouteSelection{BackendID: target, Model: stageModel, RouteName: "model_selection." + normalized}, backend, cfg, true
+			return RouteSelection{BackendID: target, Model: stageModelFor(set.ModelSelection, requestedRole, cfg), RouteName: "model_selection." + normalizedBackendRole}, backend, cfg, true
 		}
 	}
 	ids := make([]string, 0, len(set.BackendConfigs))
@@ -247,7 +259,7 @@ func stageBackendSelection[B any](set BackendSet[B], role string) (RouteSelectio
 		cfg := set.BackendConfigs[id]
 		if strings.EqualFold(strings.TrimSpace(cfg.Kind), target) {
 			if backend, ok := set.Backends[id]; ok {
-				return RouteSelection{BackendID: id, Model: stageModel, RouteName: "model_selection." + normalized}, backend, cfg, true
+				return RouteSelection{BackendID: id, Model: stageModelFor(set.ModelSelection, requestedRole, cfg), RouteName: "model_selection." + normalizedBackendRole}, backend, cfg, true
 			}
 		}
 	}
