@@ -164,6 +164,15 @@ func TestWorkBoardEncodingNegotiation(t *testing.T) {
 			wantStatus:   http.StatusUnprocessableEntity,
 			wantRead:     false,
 		},
+		{
+			name:         "invalid cursor returns 422 before 406",
+			organization: string(org),
+			credential:   &credential,
+			query:        "lane=Done&cursor=invalid",
+			accept:       "*;q=0",
+			wantStatus:   http.StatusUnprocessableEntity,
+			wantRead:     false,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			counter.readCalls.Store(0)
