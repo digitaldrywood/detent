@@ -525,6 +525,8 @@ func TestClaimStateLiveReviewHonorsExitAndDeadline(t *testing.T) {
 		name         string
 		now          time.Time
 		workerExited bool
+		opPending    bool
+		opStartedAt  time.Time
 		observed     procgroup.Observation
 		wantOverride int
 		wantCanceled bool
@@ -546,6 +548,15 @@ func TestClaimStateLiveReviewHonorsExitAndDeadline(t *testing.T) {
 		{
 			name:         "live review past finalization deadline stops renewal and cancels",
 			now:          base.Add(10 * time.Minute),
+			observed:     procgroup.Observation{GroupObserved: true, Alive: true, ProcessCount: 1},
+			wantOverride: -1,
+			wantCanceled: true,
+		},
+		{
+			name:         "live review past finalization deadline with pending operation stops renewal and cancels",
+			now:          base.Add(10 * time.Minute),
+			opPending:    true,
+			opStartedAt:  base.Add(9 * time.Minute),
 			observed:     procgroup.Observation{GroupObserved: true, Alive: true, ProcessCount: 1},
 			wantOverride: -1,
 			wantCanceled: true,
@@ -574,6 +585,10 @@ func TestClaimStateLiveReviewHonorsExitAndDeadline(t *testing.T) {
 				reviewDone:      reviewDone,
 				settled:         true,
 				change:          &runner.NativeChange{ChangeID: "chg_1", VersionID: "ver_1"},
+				diagnostic: runnerauth.DiagnosticAttempt{
+					OperationPending:   tc.opPending,
+					OperationStartedAt: tc.opStartedAt,
+				},
 				data: tracker.NativeRunData{
 					Runtime: &tracker.NativeRuntimeObservation{
 						Phase:       "review",

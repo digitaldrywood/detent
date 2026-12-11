@@ -15,6 +15,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/policy"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workpad"
 )
@@ -96,11 +97,11 @@ func attemptEvidenceIDs(records []attachmentstore.Record) []string {
 	return slices.Compact(ids)
 }
 
-func sameHeadVersionReusable(current *tracker.ChangeVersion, request tracker.PublishChangeVersion, captures []tracker.ChangeEvidenceCapture) bool {
+func sameHeadVersionReusable(current *tracker.ChangeVersion, request tracker.PublishChangeVersion, desc policy.Descriptor, reviewPolicy tracker.ChangeReviewPolicy, captures []tracker.ChangeEvidenceCapture) bool {
 	if current == nil || current.AttemptID == "" || len(request.ReviewDispositions) != 0 {
 		return false
 	}
-	if current.HeadSHA != request.HeadSHA || current.BaseSHA != request.BaseSHA || current.Outcome != request.Outcome || current.Policy.ID != request.PolicyID {
+	if current.HeadSHA != request.HeadSHA || current.BaseSHA != request.BaseSHA || current.Outcome != request.Outcome || current.Policy.ID != request.PolicyID || current.Policy.ID != desc.ID || current.ReviewPolicy.ID != reviewPolicy.ID {
 		return false
 	}
 	return slices.Equal(current.EvidenceCaptures, captures)

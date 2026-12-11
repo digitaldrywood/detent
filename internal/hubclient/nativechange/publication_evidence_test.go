@@ -221,8 +221,12 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 			fixtureClient(h.native.Transport()).requests.Store(transport)
-			if publishPosts != 1 {
-				t.Fatalf("version publish POST count = %d, want 1", publishPosts)
+			wantPosts := 1
+			if tc.cleanContinuation {
+				wantPosts = 2
+			}
+			if publishPosts != wantPosts {
+				t.Fatalf("version publish POST count = %d, want %d", publishPosts, wantPosts)
 			}
 			change := e.NativeChange()
 			if change == nil || change.VersionID == "" || change.VersionError != "" {
@@ -523,4 +527,109 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 	if len(detail.Versions) != 1 {
 		t.Fatalf("version count = %d, want 1", len(detail.Versions))
 	}
+
+	t.Run("reused receipt replays identically after later upload and rejects mutated payload", func(t *testing.T) {
+		replayKey := nativeMutationKey()
+		req := tracker.PublishChangeVersion{
+			Mutation:          tracker.Mutation{IdempotencyKey: replayKey.IdempotencyKey, LeaseID: e2.claim.lease.ID, FencingToken: e2.claim.lease.FencingToken},
+			ExpectedVersionID: firstChange.VersionID,
+			ChangeVersionInput: tracker.ChangeVersionInput{
+				Outcome:      detail.Versions[0].Outcome,
+				BaseSHA:      detail.Versions[0].BaseSHA,
+				HeadSHA:      detail.Versions[0].HeadSHA,
+				MergeBaseSHA: detail.Versions[0].MergeBaseSHA,
+				Repository:   detail.Versions[0].Repository,
+				Code:         detail.Versions[0].Code,
+				Artifacts:    []tracker.ChangeArtifact{},
+				RunID:        e2.data.RunID,
+				AttemptID:    e2.data.AttemptID,
+				PolicyID:     e2.data.PolicyID,
+			},
+		}
+		firstReuse, err := h.native.PublishChangeVersion(ctx2, item, firstChange.ChangeID, req)
+		if err != nil {
+			t.Fatalf("initial reuse publish failed: %v", err)
+		}
+		if firstReuse.ID != firstChange.VersionID {
+			t.Fatalf("reused version = %q, want %q", firstReuse.ID, firstChange.VersionID)
+		}
+		extra := attachment.Metadata{ID: "att_9123456789abcdef0123456789abcdef", ProjectID: string(h.project), WorkItemID: issue.ID, Name: "late.png", ContentType: "image/png", Size: 100, SHA256: strings.Repeat("d", 64), Width: 2, Height: 2, CreatedAt: time.Now().UTC()}
+		testsupport.NativeChangeWrite(t, h.config, func(w tenantstore.Writer) error {
+			identity, err := w.RunnerForLease(ctx2, string(e2.claim.lease.ID))
+			if err != nil {
+				return err
+			}
+			extra.Uploader = identity.TokenID
+			return w.CreateAttachment(ctx2, attachmentstore.Record{OrganizationID: h.organization, Metadata: extra, Kind: "attachment", EvidenceAttemptID: e2.data.AttemptID, EvidenceCaption: "Late screenshot"})
+		})
+		replay, err := h.native.PublishChangeVersion(ctx2, item, firstChange.ChangeID, req)
+		if err != nil {
+			t.Fatalf("idempotent replay after later upload failed: %v", err)
+		}
+		if replay.ID != firstChange.VersionID {
+			t.Fatalf("replayed version = %q, want %q", replay.ID, firstChange.VersionID)
+		}
+		mutated := req
+		mutated.Outcome = "Different outcome with same idempotency key"
+		if _, err := h.native.PublishChangeVersion(ctx2, item, firstChange.ChangeID, mutated); err == nil {
+			t.Fatal("mutated payload with same idempotency key succeeded, want conflict")
+		}
+		if err := e2.Checkpoint(ctx2, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: head, WorkspaceDigest: strings.Repeat("e", 64), ExternalEffect: "none", EffectState: "none"}); err != nil {
+			t.Fatal(err)
+		}
+		publishedID, _, err := e2.publishChangeVersion(ctx2, firstChange.ChangeID, emptyDiff)
+		if err != nil {
+			t.Fatalf("publish after second upload under same attempt failed: %v", err)
+		}
+		if publishedID == firstChange.VersionID {
+			t.Fatal("second upload under same attempt with unchanged head/outcome reused stale version")
+		}
+		updated, err := h.admin.Change(ctx2, item, firstChange.ChangeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(updated.Versions) != 2 || len(updated.Versions[1].EvidenceCaptures) != 1 || updated.Versions[1].EvidenceCaptures[0].AttachmentID != extra.ID {
+			t.Fatalf("updated versions missing new evidence: %+v", updated.Versions)
+		}
+	})
+
+	t.Run("strengthened review policy under same main policy ID publishes new version", func(t *testing.T) {
+		if _, err := h.admin.ApproveChangeReviewPolicy(t.Context(), tracker.ApproveChangeReviewPolicy{
+			Mutation: nativeMutationKey(),
+			Policy: tracker.ChangeReviewPolicy{
+				PolicyID:       h.descriptor.ID,
+				RequireReview:  false,
+				RequiredChecks: []tracker.ChangeCheckSpec{},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e2.Checkpoint(ctx2, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: head, WorkspaceDigest: strings.Repeat("1", 64), ExternalEffect: "none", EffectState: "none"}); err != nil {
+			t.Fatal(err)
+		}
+		unreviewedID, _, err := e2.publishChangeVersion(ctx2, firstChange.ChangeID, emptyDiff)
+		if err != nil {
+			t.Fatalf("publish under relaxed review policy failed: %v", err)
+		}
+		if _, err := h.admin.ApproveChangeReviewPolicy(t.Context(), tracker.ApproveChangeReviewPolicy{
+			Mutation: nativeMutationKey(),
+			Policy: tracker.ChangeReviewPolicy{
+				PolicyID:       h.descriptor.ID,
+				RequireReview:  true,
+				RequiredChecks: []tracker.ChangeCheckSpec{},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e2.Checkpoint(ctx2, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: head, WorkspaceDigest: strings.Repeat("2", 64), ExternalEffect: "none", EffectState: "none"}); err != nil {
+			t.Fatal(err)
+		}
+		publishedID, _, err := e2.publishChangeVersion(ctx2, firstChange.ChangeID, emptyDiff)
+		if err != nil {
+			t.Fatalf("publish after strengthened review policy failed: %v", err)
+		}
+		if publishedID == unreviewedID {
+			t.Fatal("strengthened review policy reused old version")
+		}
+	})
 }

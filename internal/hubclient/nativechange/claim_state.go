@@ -187,9 +187,6 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 	e.workerLaunchMu.Lock()
 	workerExited := e.workerExited
 	e.workerLaunchMu.Unlock()
-	if opPending && !workerExited && !opStartedAt.IsZero() && now.Before(opStartedAt.Add(e.silentWindow())) {
-		return executioncontract.ExecutionState{Override: 1}, nil
-	}
 	if !e.mu.TryLock() {
 		return executioncontract.ExecutionState{Override: 1}, nil
 	}
@@ -204,13 +201,20 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 	liveReview := reviewing && e.settled && e.change != nil && e.change.VersionID != "" && e.data.Outcome == ""
 	completedOwner := (controller || localWorker) && observation != nil && observation.Phase == "completed"
 	lifecycle := e.classifyLifecycle(lost, pending, prepared, liveReview, completedOwner)
-	if controller && lifecycle == executionLifecycleRunning {
-		e.mu.Unlock()
-		if worker, dead, reason := e.activeWorkerDead(now, observation, localWorker); dead && e.confirmActiveWorkerStillLive(worker, now) {
-			e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, reason))
-			return executioncontract.ExecutionState{Override: -1}, nil
+	opActive := opPending && !workerExited && !opStartedAt.IsZero() && now.Before(opStartedAt.Add(e.silentWindow()))
+	if lifecycle == executionLifecycleRunning {
+		if opActive {
+			e.mu.Unlock()
+			return executioncontract.ExecutionState{Override: 1}, nil
 		}
-		return executioncontract.ExecutionState{Override: 1}, nil
+		if controller {
+			e.mu.Unlock()
+			if worker, dead, reason := e.activeWorkerDead(now, observation, localWorker); dead && e.confirmActiveWorkerStillLive(worker, now) {
+				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, reason))
+				return executioncontract.ExecutionState{Override: -1}, nil
+			}
+			return executioncontract.ExecutionState{Override: 1}, nil
+		}
 	}
 	if liveReview && !outage {
 		deadline := e.completionDeadline(observation)
@@ -231,6 +235,10 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 		return executioncontract.ExecutionState{Override: 1}, nil
 	}
 	if pending || prepared {
+		if opActive && !outage {
+			e.mu.Unlock()
+			return executioncontract.ExecutionState{Override: 1}, nil
+		}
 		deadline := e.completionDeadline(observation)
 		if !deadline.IsZero() && now.Before(deadline) {
 			e.mu.Unlock()

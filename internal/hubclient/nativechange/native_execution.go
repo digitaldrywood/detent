@@ -160,8 +160,13 @@ func (e *nativeExecution) hasWorkers() bool {
 }
 
 func (e *nativeExecution) CloseWorkers(ctx context.Context) error {
-	e.reasonRefreshWG.Wait()
 	defer e.scheduler.cleanupNativeClaim(context.WithoutCancel(ctx), string(e.claim.lease.WorkItemID), e.claim.lease.FencingToken)
+	err := e.closeWorkersOnly(ctx)
+	e.reasonRefreshWG.Wait()
+	return err
+}
+
+func (e *nativeExecution) closeWorkersOnly(ctx context.Context) error {
 	e.workerCloseMu.Lock()
 	defer e.workerCloseMu.Unlock()
 	e.workerMu.Lock()
@@ -1135,6 +1140,8 @@ func (e *nativeExecution) finishPrepared(ctx context.Context, reason string) (er
 		if err := closeWorkers(); err != nil {
 			return err
 		}
+	} else {
+		e.reasonRefreshWG.Wait()
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()

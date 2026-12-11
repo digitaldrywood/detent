@@ -215,3 +215,67 @@ func TestNativeOutcomeRefreshesDependencyReasonsAndUsage(t *testing.T) {
 		t.Fatalf("reason usage not persisted: %+v", attempts.Items)
 	}
 }
+
+func TestCloseWorkersTerminatesWorkersBeforeWaitingOnReasonRefresh(t *testing.T) {
+	t.Parallel()
+	hub := newNativeChangeHub(t, true)
+	source := hub.createInProgress(t, "Close workers before reason refresh")
+	blocker, err := hub.admin.CreateIssue(t.Context(), tracker.CreateIssue{Mutation: nativeMutationKey(), Title: "Foundation", Body: "Foundation context", State: "Done"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dependent, err := hub.native.Issue(t.Context(), tracker.NativeWorkItemID(source.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed := hub.claim(t, source.ID)
+	execution := hub.scheduler.RunExecution(claimed.ID).(*nativeExecution)
+	if err := execution.Start(t.Context(), tracker.NativeExecutionIdentity{Role: "implement", Backend: "codex", Model: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	dependent, err = hub.native.Issue(t.Context(), dependent.WorkItemID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.admin.Dependency(t.Context(), dependent.WorkItemID, tracker.DependencyMutation{Mutation: nativeMutationKey(), ExpectedRevision: dependent.Revision, RelatedWorkItemID: blocker.WorkItemID, Operation: "add"}); err != nil {
+		t.Fatal(err)
+	}
+	releaseReason := make(chan struct{})
+	workerClosed := make(chan struct{})
+	if err := execution.KeepWorker(func(context.Context) error {
+		close(workerClosed)
+		close(releaseReason)
+		return nil
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	execution.SetDependencyReasonGenerator(func(ctx context.Context, _ string) (string, error) {
+		select {
+		case <-releaseReason:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		if err := execution.RecordUsage(ctx, tracker.NativeUsage{Provider: "codex", Model: "test", Input: 5, Output: 1, Currency: "USD"}); err != nil {
+			return "", err
+		}
+		return "Unblocked after worker close.", nil
+	})
+	if err := execution.Finish(t.Context(), "failed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := execution.CloseWorkers(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-workerClosed:
+	default:
+		t.Fatal("worker closer did not run")
+	}
+	attempts, err := hub.admin.AttemptsDetailPage(t.Context(), dependent.WorkItemID, "", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attempts.Items) != 1 || len(attempts.Items[0].Usage) != 1 || attempts.Items[0].Usage[0].Input != 10 {
+		t.Fatalf("reason usage not persisted after CloseWorkers: %+v", attempts.Items)
+	}
+}

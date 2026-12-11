@@ -160,10 +160,16 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 		if err := changerequest.ValidatePolicy(approval.ReviewPolicy, approval.Policy); err != nil {
 			return nil, hubapi.NativeConflict(change.Revision)
 		}
-		reusable := sourceRun != nil && sameHeadVersionReusable(sourceRun.currentVersion, request, evidenceCaptures)
+		reusable := sourceRun != nil && sameHeadVersionReusable(sourceRun.currentVersion, request, approval.Policy, approval.ReviewPolicy, evidenceCaptures)
 		var reusableResponse []byte
+		var reusableReceipt eventstore.Receipt
 		if reusable {
 			reusableResponse, err = json.Marshal(*sourceRun.currentVersion)
+			if err != nil {
+				return nil, err
+			}
+			content := eventstore.NewContent(s.deps.RunDetailStore())
+			reusableReceipt, err = content.PrepareReceipt(ctx, eventstore.Receipt{OrganizationID: scope.Organization, ActorID: scope.Credential.ID, Operation: operation, CommandKey: request.IdempotencyKey, RequestHash: hash, CreatedAt: now}, reusableResponse)
 			if err != nil {
 				return nil, err
 			}
@@ -282,6 +288,9 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 					}
 				}
 				if reusable {
+					if _, err := w.PutReceipt(ctx, reusableReceipt); err != nil {
+						return err
+					}
 					reused = true
 					return nil
 				}

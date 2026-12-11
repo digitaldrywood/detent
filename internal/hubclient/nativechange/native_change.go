@@ -344,7 +344,7 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 			currentVersion = &v
 			break
 		}
-		if e.ownsIssueCompletion() && e.preparedOutcome == "succeeded" && (detail.Summary.NativeReview != "changes_requested" || version.ReviewPolicy.RequireReview) && (outcome != "" && outcome != version.Outcome || version.AttemptID != e.data.AttemptID && diff.HeadSHA == diff.BaseSHA && len(diff.Files) == 0) {
+		if e.ownsIssueCompletion() && e.preparedOutcome == "succeeded" && (detail.Summary.NativeReview != "changes_requested" || version.ReviewPolicy.RequireReview) && (outcome != "" && outcome != version.Outcome || diff.HeadSHA == diff.BaseSHA && len(diff.Files) == 0) {
 			v := version
 			currentVersion = &v
 			break
@@ -413,11 +413,12 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 		return "", false, err
 	}
 	identity, err := json.Marshal(struct {
-		Project tracker.ProjectID
-		Item    tracker.NativeWorkItemID
-		Change  string
-		Request tracker.PublishChangeVersion
-	}{client.ProjectID(), item, changeID, request})
+		Project  tracker.ProjectID
+		Item     tracker.NativeWorkItemID
+		Change   string
+		Sequence int64
+		Request  tracker.PublishChangeVersion
+	}{client.ProjectID(), item, changeID, e.data.Sequence, request})
 	if err != nil {
 		return "", false, fmt.Errorf("identify version publication: %w", err)
 	}

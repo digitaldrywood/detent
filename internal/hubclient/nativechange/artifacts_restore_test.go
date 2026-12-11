@@ -314,6 +314,7 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 		wantLogObjects            int
 		wantResumeParts           int
 		verifyFinalLogContents    bool
+		bestEffortLogSkipped      bool
 	}
 
 	scenarios := []scenario{
@@ -355,13 +356,13 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			verifyFinalLogContents: true,
 		},
 		{
-			name:               "partial log spool loss with corrupted local log prefix is rejected before appending",
-			publishAfterPart0:  true,
-			keepWorkspace:      true,
-			deleteLogPart0:     true,
-			corruptLocalLog:    true,
-			prepareAfterResume: true,
-			expectPrepareErr:   artifact.ErrIntegrity,
+			name:                 "partial log spool loss with corrupted local log prefix does not block diff delivery",
+			publishAfterPart0:    true,
+			keepWorkspace:        true,
+			deleteLogPart0:       true,
+			corruptLocalLog:      true,
+			prepareAfterResume:   true,
+			bestEffortLogSkipped: true,
 		},
 		{
 			name:               "replacement clone advanced past recorded head publishes recorded commit pair",
@@ -479,10 +480,10 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			verifyFinalLogContents: true,
 		},
 		{
-			name:              "configured service returning fresh log reservation ID rejects mismatch before appending or finalizing",
-			publishAfterPart0: true,
-			freshReserveLog:   true,
-			expectRestoreErr:  artifact.ErrConflict,
+			name:                 "configured service returning fresh log reservation ID does not block diff delivery",
+			publishAfterPart0:    true,
+			freshReserveLog:      true,
+			bestEffortLogSkipped: true,
 		},
 		{
 			name:               "configured service returning fresh diff reservation ID rejects mismatch before appending or finalizing",
@@ -493,18 +494,18 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			expectRestoreErr:   artifact.ErrConflict,
 		},
 		{
-			name:              "stale Hub receipt behind artifact service revision is rejected explicitly",
-			publishAfterPart0: true,
-			appendSecondPart:  true,
-			expectRestoreErr:  artifact.ErrConflict,
+			name:                 "stale Hub receipt behind artifact service revision does not block diff delivery",
+			publishAfterPart0:    true,
+			appendSecondPart:     true,
+			bestEffortLogSkipped: true,
 		},
 		{
-			name:                    "verified log part 1 before seal keeps manifest revision equal to Hub receipt and is rejected on clean runner",
+			name:                    "verified log part 1 before seal on clean runner does not block diff delivery",
 			publishAfterPart0:       true,
 			appendSecondPart:        true,
 			interruptSecondPartSeal: true,
 			prepareAfterResume:      true,
-			expectPrepareErr:        artifact.ErrConflict,
+			bestEffortLogSkipped:    true,
 		},
 		{
 			name:                    "verified log part 1 before seal with intact local staging replays part 1 to heal seal and completes",
@@ -551,10 +552,10 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			wantResumeParts:        0,
 		},
 		{
-			name:                    "replacement runner with empty artifact service rejects restore when acknowledged receipt exists",
+			name:                    "replacement runner with empty artifact service skips log restore without failing",
 			publishAfterPart0:       true,
 			clearReplacementService: true,
-			expectRestoreErr:        artifact.ErrMissing,
+			bestEffortLogSkipped:    true,
 		},
 		{
 			name:               "one-upload reservation limit completes both artifacts without resending acknowledged log part",
@@ -917,22 +918,24 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 
 			e2 := replacement.RunExecution(issue.ID).(*nativeExecution)
 			if tc.publishAfterPart0 {
-				if e2.artifacts.log.ArtifactID != origLogID {
+				if !tc.bestEffortLogSkipped && e2.artifacts.log.ArtifactID != origLogID {
 					t.Fatalf("restored log upload identity = %q, want %q", e2.artifacts.log.ArtifactID, origLogID)
 				}
-				if tc.omitDiffBase || tc.savedDiffMismatchHead {
-					if e2.artifacts.base != "" {
-						t.Fatalf("restored diff base = %q, want empty", e2.artifacts.base)
+				if !tc.clearReplacementService {
+					if tc.omitDiffBase || tc.savedDiffMismatchHead {
+						if e2.artifacts.base != "" {
+							t.Fatalf("restored diff base = %q, want empty", e2.artifacts.base)
+						}
+					} else if e2.artifacts.base != base {
+						t.Fatalf("restored diff base = %q, want %q", e2.artifacts.base, base)
 					}
-				} else if e2.artifacts.base != base {
-					t.Fatalf("restored diff base = %q, want %q", e2.artifacts.base, base)
-				}
-				if e2.artifacts.head != wantRestoredHead {
-					t.Fatalf("restored diff head = %q, want %q", e2.artifacts.head, wantRestoredHead)
-				}
-				if tc.savedDiffMismatchHead {
-					if e2.lastDiff == nil || e2.lastDiff.CommitBound || e2.lastDiff.HeadSHA != head {
-						t.Fatalf("expected RestoredDiff to clear CommitBound while retaining commit A, got %+v", e2.lastDiff)
+					if e2.artifacts.head != wantRestoredHead {
+						t.Fatalf("restored diff head = %q, want %q", e2.artifacts.head, wantRestoredHead)
+					}
+					if tc.savedDiffMismatchHead {
+						if e2.lastDiff == nil || e2.lastDiff.CommitBound || e2.lastDiff.HeadSHA != head {
+							t.Fatalf("expected RestoredDiff to clear CommitBound while retaining commit A, got %+v", e2.lastDiff)
+						}
 					}
 				}
 			}
@@ -1083,6 +1086,12 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			}
 			if finalizeErr != nil {
 				t.Fatalf("FinalizeArtifacts failed: %v", finalizeErr)
+			}
+			if tc.bestEffortLogSkipped {
+				if !tc.clearReplacementService && (!e2.artifacts.finished || e2.artifacts.diff.State != "complete") {
+					t.Fatalf("FinalizeArtifacts did not complete delivery-critical diff: finished=%v diff=%+v", e2.artifacts.finished, e2.artifacts.diff)
+				}
+				return
 			}
 
 			resumeParts, resumeFinalizes := tracked.snapshot()
@@ -1420,17 +1429,17 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			bestEffortLogSkipped:        true,
 		},
 		{
-			name:                    "unpublished log part before restore with unset artifact service fails RestoreCompletion",
+			name:                    "unpublished log part before restore with unset artifact service does not block RestoreCompletion or PrepareFinish",
 			publishLogPart0:         false,
 			clearReplacementService: true,
-			wantRestoreErr:          artifact.ErrMissing,
-			wantSettled:             false,
+			wantSettled:             true,
+			bestEffortLogSkipped:    true,
 		},
 		{
-			name:                             "unpublished log part on service A with replacement configured for bound service B fails RestoreCompletion",
+			name:                             "unpublished log part on service A with replacement configured for bound service B still enforces missing diff on PrepareFinish",
 			publishLogPart0:                  false,
 			configureOtherReplacementService: true,
-			wantRestoreErr:                   artifact.ErrConflict,
+			wantErr:                          artifact.ErrMissing,
 			wantSettled:                      false,
 		},
 		{
@@ -1461,12 +1470,12 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			bestEffortLogSkipped:        true,
 		},
 		{
-			name:                    "acknowledged log displaced past work-item artifact limit with unset artifact service fails RestoreCompletion",
+			name:                    "acknowledged log displaced past work-item artifact limit with unset artifact service does not block RestoreCompletion or PrepareFinish",
 			publishLogPart0:         true,
 			seedPriorArtifacts:      64,
 			clearReplacementService: true,
-			wantRestoreErr:          artifact.ErrMissing,
-			wantSettled:             false,
+			wantSettled:             true,
+			bestEffortLogSkipped:    true,
 		},
 		{
 			name:                        "late receipt displaced past work-item artifact limit after restore with unset artifact service does not block PrepareFinish",
@@ -1509,12 +1518,12 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			bestEffortLogSkipped:             true,
 		},
 		{
-			name:                            "acknowledged log with 64 same-attempt version-scoped artifacts and unset artifact service fails RestoreCompletion",
+			name:                            "acknowledged log with 64 same-attempt version-scoped artifacts and unset artifact service does not block RestoreCompletion or PrepareFinish",
 			publishLogPart0:                 true,
 			seedSameAttemptVersionArtifacts: 64,
 			clearReplacementService:         true,
-			wantRestoreErr:                  artifact.ErrMissing,
-			wantSettled:                     false,
+			wantSettled:                     true,
+			bestEffortLogSkipped:            true,
 		},
 		{
 			name:                            "acknowledged uploading log and finalized diff with 64 same-attempt version-scoped artifacts finalize interrupted and settle on PrepareFinish",
@@ -2085,12 +2094,12 @@ func TestReconnectActiveAttemptUsesRecordedDiffHead(t *testing.T) {
 			wantLogState:        "interrupted",
 		},
 		{
-			name:                 "replacement checkout after sealed log with spooled delta rejects finalization",
+			name:                 "replacement checkout after sealed log with spooled delta delivers diff with incomplete log",
 			includeRecordedA:     true,
 			sealLogBeforeReplace: true,
 			replacementLogDelta:  "replacement spooled delta after sealed log\n",
 			spoolReplacementLog:  true,
-			wantErr:              artifact.ErrConflict,
+			wantLogState:         "complete",
 		},
 		{
 			name:                 "replacement checkout after sealed log with no new bytes finalizes diff idempotently",
@@ -2484,6 +2493,59 @@ func TestFinalizeArtifactsPrioritizesDiffOverStalledOrMismatchedLogs(t *testing.
 		}
 		if !e.artifacts.finished || e.artifacts.diff.State != "complete" {
 			t.Fatalf("diff did not finalize before stalled log: finished=%v diff=%+v", e.artifacts.finished, e.artifacts.diff)
+		}
+	})
+
+	t.Run("one upload slot with missing log spool seals active log to deliver diff", func(t *testing.T) {
+		h := newNativeChangeHub(t)
+		newTrackedArtifactServiceWithReservedLimit(t, h, 4<<20)
+		issue := h.createInProgress(t, "One slot missing log spool")
+		h.claim(t, issue.ID)
+		e := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+		ctx, stop, err := e.Guard(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stop()
+
+		dir := nativeChangeSourceRepo(t)
+		revParse := func(ref string) string {
+			out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", ref).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return strings.TrimSpace(string(out))
+		}
+		base := revParse("HEAD")
+		if err := os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("change\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"add", "feature.txt"}, {"commit", "-m", "feature"}} {
+			if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v: %s", args, err, out)
+			}
+		}
+		head := revParse("HEAD")
+		if err := e.Start(ctx, tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.PrepareArtifacts(ctx, dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.ArtifactLog(ctx, strings.Repeat("x", 64<<10)); err != nil {
+			t.Fatal(err)
+		}
+		e.artifacts.mu.Lock()
+		e.artifacts.logPendingSpool = true
+		e.artifacts.mu.Unlock()
+		e.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) {
+			return tracker.AttemptDiffRequest{BaseSHA: base, HeadSHA: head, Files: []tracker.AttemptDiffFile{{Path: "feature.txt", Status: "added", Additions: 1}}, CommitBound: true}, true
+		})
+		if err := e.FinalizeArtifactsWithSpoolCount(ctx, dir, 0); err != nil {
+			t.Fatalf("FinalizeArtifactsWithSpoolCount with 1 slot + missing spool = %v, want nil", err)
+		}
+		if !e.artifacts.finished || e.artifacts.diff.State != "complete" {
+			t.Fatalf("diff did not reach complete: finished=%v diff=%+v", e.artifacts.finished, e.artifacts.diff)
 		}
 	})
 }
