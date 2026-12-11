@@ -1499,6 +1499,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 					staleTmpIssue.ID: now.Add(-2 * time.Hour),
 				}, nil
 			},
+			ScratchState: func(context.Context, string) (bool, bool, error) { return true, true, nil },
 		}
 		totals, err := restarted.SweepRetention(t.Context(), request)
 		if !errors.Is(err, ErrWorkspacePreserved) {
@@ -1522,7 +1523,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		if got, readErr := os.ReadFile(staleTmpKeepPath); readErr != nil || string(got) != staleTmpKeepContent {
 			t.Fatalf("replacement .detent/tmp/keep.txt lost or changed: content=%q err=%v", string(got), readErr)
 		}
-		if totals.Workspaces.Count != 1 || totals.Workspaces.Bytes == 0 || totals.Attempts.Count != 1 || totals.Attempts.Bytes == 0 || totals.Ownership.Count != 1 {
+		if totals.Workspaces.Count != 1 || totals.Workspaces.Bytes == 0 || totals.Attempts.Count != 2 || totals.Attempts.Bytes == 0 || totals.Ownership.Count != 1 {
 			t.Fatalf("unexpected local cleanup reporting totals: %+v", totals)
 		}
 		assertGitFailurePrecedesReclamation(t, logs.String())
@@ -1917,12 +1918,14 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		liveTmp := true
 		job1ScratchRoot := filepath.Clean(WorkerScratchRoot(info1.Path))
 		backend.scanWorkspacePaths = func(_ context.Context, path string) ([]int, error) {
-			if liveTmp && filepath.Clean(path) == job1ScratchRoot {
+			cleanPath := filepath.Clean(path)
+			if liveTmp && (cleanPath == job1ScratchRoot || cleanPath == filepath.Clean(scratch1)) {
 				return []int{4242}, nil
 			}
 			return nil, nil
 		}
 
+		job2ScratchTerminal := false
 		makeReq := func(at time.Time) RetentionRequest {
 			return RetentionRequest{
 				Now: at,
@@ -1931,6 +1934,12 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 						issue1.ID: now.Add(-2 * time.Hour),
 						issue2.ID: now.Add(-2 * time.Hour),
 					}, nil
+				},
+				ScratchState: func(_ context.Context, path string) (bool, bool, error) {
+					if filepath.Clean(path) == filepath.Clean(scratch2) {
+						return true, job2ScratchTerminal, nil
+					}
+					return true, true, nil
 				},
 			}
 		}
@@ -1954,6 +1963,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		}
 
 		// Pass 2 (10m later, live PID still active): job 1 is in cooldown; job 2 retires while job 1 live tmp survives.
+		job2ScratchTerminal = true
 		totals2, err2 := backend.SweepRetention(WithCleanupBatch(t.Context(), 1), makeReq(now.Add(10*time.Minute)))
 		if err2 != nil {
 			t.Fatalf("pass 2 error = %v", err2)
@@ -2263,6 +2273,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 			}
 			restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
 
+			request.ScratchState = func(context.Context, string) (bool, bool, error) { return true, true, nil }
 			totals2, err2 := restarted.SweepRetention(t.Context(), request)
 			if err2 != nil {
 				t.Fatalf("restarted SweepRetention() error = %v", err2)
@@ -2366,7 +2377,8 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 
 			scratchRoot := filepath.Clean(WorkerScratchRoot(info.Path))
 			backend.scanWorkspacePaths = func(_ context.Context, path string) ([]int, error) {
-				if filepath.Clean(path) == scratchRoot {
+				cleanPath := filepath.Clean(path)
+				if cleanPath == scratchRoot || cleanPath == filepath.Clean(scratchPath) {
 					return nil, errors.New("injected job tmp scan failure")
 				}
 				return nil, nil
@@ -2377,6 +2389,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				Completed: func(context.Context, []Issue) (map[string]time.Time, error) {
 					return map[string]time.Time{issue.ID: now.Add(-2 * time.Hour)}, nil
 				},
+				ScratchState: func(context.Context, string) (bool, bool, error) { return true, true, nil },
 			}
 			totals1, err1 := backend.SweepRetention(t.Context(), request)
 			if err1 == nil {
@@ -2417,6 +2430,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 			}
 			restarted.scanWorkspacePaths = func(context.Context, string) ([]int, error) { return nil, nil }
 
+			request.ScratchState = func(context.Context, string) (bool, bool, error) { return true, true, nil }
 			totals2, err2 := restarted.SweepRetention(t.Context(), request)
 			if err2 != nil {
 				t.Fatalf("restarted SweepRetention() error = %v", err2)
@@ -2943,6 +2957,7 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 					issue2.ID: now.Add(-2 * time.Hour),
 				}, nil
 			},
+			ScratchState: func(context.Context, string) (bool, bool, error) { return true, true, nil },
 		})
 		if !errors.Is(err, ErrWorkspacePreserved) {
 			t.Fatalf("expected ErrWorkspacePreserved for large-blob mismatch, got %v (totals=%+v)", err, totals)
@@ -3071,9 +3086,31 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 					t.Fatalf("pass 2 dropped ownership record when ScratchState failed: %v", err)
 				}
 
-				// Pass 3: ScratchState authorizes terminal cleanup; attempt scratch, parent, checkout (if remaining), and ownership record retire.
+				// Pass 3: ScratchState lookup is absent; attempt scratch, ownership record, and (for in-checkout) containing checkout still survive.
+				missingLookupReq := makeReq(now.Add(4 * initialRetentionFailureBackoff))
+				missingLookupReq.ScratchState = nil
+				totals3Missing, err3Missing := backend.SweepRetention(t.Context(), missingLookupReq)
+				if err3Missing != nil {
+					t.Fatalf("pass 3 (missing ScratchState) error = %v", err3Missing)
+				}
+				if totals3Missing.Workspaces.Count != 0 || totals3Missing.Attempts.Count != 0 || totals3Missing.Ownership.Count != 0 {
+					t.Fatalf("pass 3 (missing ScratchState) unexpected removals: %+v", totals3Missing)
+				}
+				if tc.inCheckout {
+					if _, err := os.Stat(info.Path); err != nil {
+						t.Fatalf("pass 3 removed containing checkout when ScratchState was absent: %v", err)
+					}
+				}
+				if _, err := os.Stat(scratchFile); err != nil {
+					t.Fatalf("pass 3 removed attempt scratch when ScratchState was absent: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(backend.root, cleanupOwnershipRecordRelativePath(info.Path))); err != nil {
+					t.Fatalf("pass 3 dropped ownership record when ScratchState was absent: %v", err)
+				}
+
+				// Pass 4: ScratchState authorizes terminal cleanup; attempt scratch, parent, checkout (if remaining), and ownership record retire.
 				stateRegistered, stateTerminal, stateErr = true, true, nil
-				totals3, err3 := backend.SweepRetention(t.Context(), makeReq(now.Add(4*initialRetentionFailureBackoff)))
+				totals3, err3 := backend.SweepRetention(t.Context(), makeReq(now.Add(12*initialRetentionFailureBackoff)))
 				if err3 != nil {
 					t.Fatalf("pass 3 error = %v", err3)
 				}
@@ -4415,6 +4452,51 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 					t.Fatalf("%s: staged index entry lost: got %q, want staged-unpublished.txt", tc.name, stagedNames)
 				}
 			}
+		}
+
+		// Deferred landing cleanup must not detach HEAD to base or delete the staging
+		// worktree when a validation command leaves an unexpected detached commit with
+		// a clean index and working tree.
+		unexpectedIssue := Issue{ID: "wi_landing_unexpected_commit", Identifier: "repo#1054"}
+		unexpectedInfo, err := restarted.Create(t.Context(), unexpectedIssue)
+		if err != nil {
+			t.Fatalf("Create(unexpectedIssue) error = %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(unexpectedInfo.Path, "unexpected-feature.txt"), []byte("unexpected feature\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, unexpectedInfo.Path, "add", "unexpected-feature.txt")
+		runGit(t, unexpectedInfo.Path, "commit", "-m", "Add unexpected feature")
+		unexpectedHead := strings.TrimSpace(runGit(t, unexpectedInfo.Path, "rev-parse", "HEAD"))
+		unexpectedStaging := filepath.Join(restarted.root, "landing-"+unexpectedInfo.Key)
+
+		unexpectedCmd := `printf 'unexpected validation commit\n' > unexpected-validation.txt && git add unexpected-validation.txt && git -c user.name=Test -c user.email=test@example.com commit --no-verify -m 'Unexpected validation commit'`
+		landedUnexpected, landErr := restarted.LandChange(t.Context(), unexpectedInfo, unexpectedIssue, LandOptions{
+			HeadSHA:           unexpectedHead,
+			Method:            "squash",
+			Message:           "Land with unexpected validation commit",
+			TargetBranch:      targetBranch,
+			ValidationCommand: unexpectedCmd,
+		})
+		var headMovedRefusal *LandRefusal
+		if !errors.As(landErr, &headMovedRefusal) || headMovedRefusal.Kind != LandRefusalHeadMoved {
+			t.Fatalf("LandChange() with unexpected validation commit error = %v, want %s refusal", landErr, LandRefusalHeadMoved)
+		}
+		if _, statErr := os.Stat(unexpectedStaging); statErr != nil {
+			t.Fatalf("deferred landing cleanup removed staging worktree with unexpected detached commit: %v", statErr)
+		}
+		if got, err := os.ReadFile(filepath.Join(unexpectedStaging, "unexpected-validation.txt")); err != nil || string(got) != "unexpected validation commit\n" {
+			t.Fatalf("unexpected validation commit file lost or changed: content=%q err=%v", string(got), err)
+		}
+		preservedHead := strings.TrimSpace(runGit(t, unexpectedStaging, "rev-parse", "HEAD"))
+		if preservedHead == landedUnexpected.BaseBefore || preservedHead == head {
+			t.Fatalf("deferred landing cleanup moved HEAD away from unexpected commit: got %s (base=%s)", preservedHead, landedUnexpected.BaseBefore)
+		}
+		if gotMsg := strings.TrimSpace(runGit(t, unexpectedStaging, "log", "-1", "--format=%s", "HEAD")); gotMsg != "Unexpected validation commit" {
+			t.Fatalf("preserved staging HEAD subject = %q, want %q", gotMsg, "Unexpected validation commit")
+		}
+		if _, statErr := os.Stat(filepath.Join(restarted.root, cleanupOwnershipRecordRelativePath(unexpectedStaging))); statErr != nil {
+			t.Fatalf("deferred landing cleanup removed ownership record for preserved staging worktree: %v", statErr)
 		}
 	})
 }

@@ -98,20 +98,18 @@ func (l *LocalGit) cleanupOwnedCheckoutScratch(
 	scratchBudget *int,
 	attempts *RemovalTotal,
 ) (bool, bool, error) {
-	if request.ScratchState != nil {
-		legacyRel := filepath.Join(relativePath, filepath.FromSlash(workerScratchRelativePath))
-		if dirErr := retentionDirectory(root, legacyRel); dirErr == nil {
-			legacyFull := filepath.Join(fullPath, filepath.FromSlash(workerScratchRelativePath))
-			legacyPending, legacyBudget, legacyErr := l.removeOwnedWorkspaceScratchRootWithState(ctx, root, legacyRel, legacyFull, request, attempts, scratchBudget)
-			if legacyErr != nil {
-				return false, legacyBudget, legacyErr
-			}
-			if legacyPending {
-				return true, legacyBudget, nil
-			}
-		} else if !errors.Is(dirErr, fs.ErrNotExist) {
-			return false, false, dirErr
+	legacyRel := filepath.Join(relativePath, filepath.FromSlash(workerScratchRelativePath))
+	if dirErr := retentionDirectory(root, legacyRel); dirErr == nil {
+		legacyFull := filepath.Join(fullPath, filepath.FromSlash(workerScratchRelativePath))
+		legacyPending, legacyBudget, legacyErr := l.removeOwnedWorkspaceScratchRootWithState(ctx, root, legacyRel, legacyFull, request, attempts, scratchBudget)
+		if legacyErr != nil {
+			return false, legacyBudget, legacyErr
 		}
+		if legacyPending {
+			return true, legacyBudget, nil
+		}
+	} else if !errors.Is(dirErr, fs.ErrNotExist) {
+		return false, false, dirErr
 	}
 	if err := cleanupRetentionScratchVolumes(ctx, root, relativePath, fullPath); err != nil {
 		return false, false, err
@@ -1338,6 +1336,58 @@ func (l *LocalGit) retireOwnedLandingWorktreeAfterGitFailureWith(
 	return nil
 }
 
+func (l *LocalGit) verifyOwnedLandingWorktreeForHost(ctx context.Context, staging string) (returnErr error) {
+	fullPath, err := validateWorkspacePath(l.root, staging)
+	if err != nil {
+		return err
+	}
+	relativePath, err := filepath.Rel(l.root, fullPath)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(l.root)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		returnErr = errors.Join(returnErr, root.Close())
+	}()
+	checkoutInfo, err := root.Lstat(relativePath)
+	if err != nil {
+		return fmt.Errorf("inspect landing workspace %s: %w", fullPath, err)
+	}
+	if !checkoutInfo.IsDir() {
+		return fmt.Errorf("landing workspace is not a directory: %w: %s", ErrWorkspacePreserved, fullPath)
+	}
+	sourceCommonDir, err := gitCommonDir(ctx, l.sourceRoot)
+	if err != nil {
+		return err
+	}
+	recordRel := cleanupOwnershipRecordRelativePath(fullPath)
+	record, err := l.readOwnershipRecord(recordRel)
+	if err != nil {
+		return err
+	}
+	if !l.validOwnershipRecordWithSource(recordRel, record, sourceCommonDir) || record.WorktreeGitDir == "" || record.WorktreeIdentity == "" {
+		return fmt.Errorf("landing workspace missing verified ownership identity: %w: %s", ErrWorkspacePreserved, fullPath)
+	}
+	regExists, err := verifyOwnedWorktreeRegistration(sourceCommonDir, record.WorktreeGitDir, fullPath, record.WorktreeIdentity)
+	if err != nil {
+		return err
+	}
+	if !regExists {
+		return fmt.Errorf("landing workspace missing registration: %w: %s", ErrWorkspacePreserved, fullPath)
+	}
+	gitFileExists, err := verifyCheckoutGitFile(root, relativePath, fullPath, record.WorktreeGitDir)
+	if err != nil {
+		return fmt.Errorf("verify landing worktree %s: %w: %w", fullPath, ErrWorkspacePreserved, err)
+	}
+	if !gitFileExists {
+		return fmt.Errorf("landing workspace missing verified .git identity: %w: %s", ErrWorkspacePreserved, fullPath)
+	}
+	return nil
+}
+
 func (l *LocalGit) removeOwnedLandingWorktreeForHost(ctx context.Context, workspacePath, staging string) (returnErr error) {
 	fullPath, err := validateWorkspacePath(l.root, staging)
 	if err != nil {
@@ -1504,52 +1554,24 @@ func (l *LocalGit) removeOwnedWorkspaceJobTmp(ctx context.Context, fullPath stri
 			failures = append(failures, fmt.Errorf("job tmp is not a directory: %s", clean))
 			continue
 		}
-		if request.ScratchState != nil {
-			parentRoot, openErr := os.OpenRoot(filepath.Dir(clean))
-			if errors.Is(openErr, fs.ErrNotExist) {
-				continue
-			}
-			if openErr != nil {
-				pending = true
-				failures = append(failures, openErr)
-				continue
-			}
-			rootPending, rootBudget, rootErr := l.removeOwnedWorkspaceScratchRootWithState(ctx, parentRoot, filepath.Base(clean), clean, request, attempts, scratchBudget)
-			closeErr := parentRoot.Close()
-			if rootPending {
-				pending = true
-			}
-			if rootBudget {
-				budgetExhausted = true
-			}
-			if err := errors.Join(rootErr, closeErr); err != nil {
-				pending = true
-				failures = append(failures, err)
-			}
+		parentRoot, openErr := os.OpenRoot(filepath.Dir(clean))
+		if errors.Is(openErr, fs.ErrNotExist) {
 			continue
 		}
-		pids, err := scanOwnedWorkspaceProcessIDs(ctx, clean, l.scanWorkspacePaths)
-		if err != nil {
+		if openErr != nil {
 			pending = true
-			failures = append(failures, err)
+			failures = append(failures, openErr)
 			continue
 		}
-		if len(pids) > 0 {
-			pending = true
-			continue
-		}
-		parentRoot, err := os.OpenRoot(filepath.Dir(clean))
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			pending = true
-			failures = append(failures, err)
-			continue
-		}
-		removeErr := removeRetentionPath(parentRoot, filepath.Base(clean), attempts)
+		rootPending, rootBudget, rootErr := l.removeOwnedWorkspaceScratchRootWithState(ctx, parentRoot, filepath.Base(clean), clean, request, attempts, scratchBudget)
 		closeErr := parentRoot.Close()
-		if err := errors.Join(removeErr, closeErr); err != nil {
+		if rootPending {
+			pending = true
+		}
+		if rootBudget {
+			budgetExhausted = true
+		}
+		if err := errors.Join(rootErr, closeErr); err != nil {
 			pending = true
 			failures = append(failures, err)
 		}
@@ -1582,54 +1604,60 @@ func (l *LocalGit) removeOwnedWorkspaceScratchRootWithState(ctx context.Context,
 		*scratchBudget = max(0, *scratchBudget-len(entries))
 	}
 	var failures []error
-	rootPending := !eof
-	budgetExhausted = !eof
+	entryPending := false
 	for _, entry := range entries {
 		entryRel := filepath.Join(relDir, entry.Name())
 		entryFull := filepath.Join(fullDir, entry.Name())
 		if entry.IsDir() && strings.HasPrefix(entry.Name(), "attempt-") {
+			if request.ScratchState == nil {
+				entryPending = true
+				continue
+			}
 			registered, terminal, stateErr := request.ScratchState(ctx, entryFull)
 			if stateErr != nil {
-				rootPending = true
-				budgetExhausted = false
+				entryPending = true
 				failures = append(failures, stateErr)
 				continue
 			}
 			entryInfo, infoErr := entry.Info()
 			if infoErr != nil {
-				rootPending = true
-				budgetExhausted = false
+				entryPending = true
 				failures = append(failures, infoErr)
 				continue
 			}
 			if !terminal && (registered || (!request.Now.IsZero() && request.Now.Before(entryInfo.ModTime().Add(time.Hour)))) {
-				rootPending = true
-				budgetExhausted = false
+				entryPending = true
 				continue
 			}
 		}
 		pids, scanErr := scanOwnedWorkspaceProcessIDs(ctx, entryFull, l.scanWorkspacePaths)
 		if scanErr != nil {
-			rootPending = true
-			budgetExhausted = false
+			entryPending = true
 			failures = append(failures, scanErr)
 			continue
 		}
 		if len(pids) > 0 {
-			rootPending = true
-			budgetExhausted = false
+			entryPending = true
 			continue
 		}
 		if removeErr := removeRetentionPath(parentRoot, entryRel, attempts); removeErr != nil {
-			rootPending = true
-			budgetExhausted = false
+			entryPending = true
 			failures = append(failures, removeErr)
 		}
 	}
-	if rootPending {
-		return true, budgetExhausted, errors.Join(failures...)
+	if entryPending {
+		return true, false, errors.Join(failures...)
 	}
-	if reused {
+	if !eof {
+		empty, emptyErr := dirEmpty(parentRoot, relDir)
+		if emptyErr != nil {
+			return true, false, errors.Join(append(failures, emptyErr)...)
+		}
+		if !empty {
+			return true, true, errors.Join(failures...)
+		}
+		l.releaseScratchPager(fullDir)
+	} else if reused {
 		empty, emptyErr := dirEmpty(parentRoot, relDir)
 		if emptyErr != nil {
 			return true, false, errors.Join(append(failures, emptyErr)...)

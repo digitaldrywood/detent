@@ -122,6 +122,7 @@ func (l *LocalGit) landingHost(issue Issue) *landing.Host {
 		},
 		RecordOwnership:            l.recordLandingOwnership,
 		RemoveOwnershipRecord:      l.removeOwnershipRecord,
+		VerifyOwnedLandingWorktree: l.verifyOwnedLandingWorktreeForHost,
 		RemoveOwnedLandingWorktree: l.removeOwnedLandingWorktreeForHost,
 		RemoveWorkspacePath:        removeWorkspacePath,
 		EnsurePrivateDirs:          ensurePrivateDirectories,

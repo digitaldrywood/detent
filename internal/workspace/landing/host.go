@@ -61,6 +61,7 @@ type Host struct {
 	CleanupWorkspace           func(ctx context.Context, info model.Info) error
 	RecordOwnership            func(ctx context.Context, path string) error
 	RemoveOwnershipRecord      func(path string) error
+	VerifyOwnedLandingWorktree func(ctx context.Context, staging string) error
 	RemoveOwnedLandingWorktree func(ctx context.Context, workspacePath, staging string) error
 	RemoveWorkspacePath        func(root, path string) error
 	EnsurePrivateDirs          func(base, path string) error

@@ -391,10 +391,11 @@ func (h *Host) LandChange(ctx context.Context, info model.Info, issue Issue, opt
 	staging := filepath.Join(h.Root, "landing-"+normalized.Key)
 	stagingCreated := false
 	stagingBase := ""
+	stagingExpectedHead := ""
 	defer func() {
 		cleanupCtx := context.WithoutCancel(ctx)
 		if stagingCreated && stagingBase != "" {
-			h.detachCleanStagingWorktree(cleanupCtx, staging, stagingBase)
+			h.detachCleanStagingWorktree(cleanupCtx, staging, stagingBase, stagingExpectedHead)
 		}
 		if err := h.RemoveLandingWorktree(cleanupCtx, h.SourceRoot, staging); err != nil {
 			h.Logger.Warn("landing worktree left behind", "path", staging, "error", err)
@@ -408,6 +409,7 @@ func (h *Host) LandChange(ctx context.Context, info model.Info, issue Issue, opt
 	}
 	stagingCreated = true
 	stagingBase = targetHead
+	stagingExpectedHead = targetHead
 	if h.RecordOwnership != nil {
 		if err := h.RecordOwnership(ctx, staging); err != nil {
 			return LandResult{}, err
@@ -415,6 +417,9 @@ func (h *Host) LandChange(ctx context.Context, info model.Info, issue Issue, opt
 	}
 
 	mergeSHA, err := h.combine(ctx, staging, method, head, targetHead, opts.Message)
+	if err == nil {
+		stagingExpectedHead = mergeSHA
+	}
 	rebased := false
 	var refusal *LandRefusal
 	if errors.As(err, &refusal) && refusal.Kind == LandRefusalConflict {
@@ -430,8 +435,12 @@ func (h *Host) LandChange(ctx context.Context, info model.Info, issue Issue, opt
 			return LandResult{}, err
 		}
 		stagingBase = targetHead
+		stagingExpectedHead = targetHead
 		rebased = true
 		mergeSHA, err = h.combine(ctx, staging, method, head, targetHead, opts.Message)
+		if err == nil {
+			stagingExpectedHead = mergeSHA
+		}
 	}
 	if err != nil {
 		return LandResult{Rebased: rebased}, err
@@ -624,12 +633,44 @@ func incorporatedSourceDelta(ctx context.Context, path, sourceBase, base, head s
 	return &tracker.LandingIncorporation{Objects: objects, SourceBaseSHA: sourceBase, SourceHeadSHA: head, TargetHeadSHA: base, TargetTreeSHA: strings.TrimSpace(tree), MergeTreeSHA: strings.TrimSpace(merged)}, nil
 }
 
-func (h *Host) detachCleanStagingWorktree(ctx context.Context, staging, base string) {
+func (h *Host) detachCleanStagingWorktree(ctx context.Context, staging, base, expectedHead string) {
+	base = strings.TrimSpace(base)
+	expectedHead = strings.TrimSpace(expectedHead)
+	if base == "" || !validLandingHead(expectedHead) {
+		return
+	}
+	if h.VerifyOwnedLandingWorktree != nil {
+		if err := h.VerifyOwnedLandingWorktree(ctx, staging); err != nil {
+			return
+		}
+	} else {
+		registered, err := h.landingWorktreeRegistered(ctx, staging)
+		if err != nil || !registered {
+			return
+		}
+		if h.IsSourceWorktree != nil && !h.IsSourceWorktree(ctx, staging) {
+			return
+		}
+		sourceCommonDir, err := gitCommonDir(ctx, h.SourceRoot)
+		if err != nil {
+			return
+		}
+		if _, err := matchingLandingAdminName(sourceCommonDir, staging); err != nil {
+			return
+		}
+	}
+	if _, err := runGitAt(ctx, staging, "symbolic-ref", "-q", "HEAD"); err == nil {
+		return
+	}
+	currentHead, err := runGitAt(ctx, staging, "rev-parse", "--verify", "HEAD")
+	if err != nil || !strings.EqualFold(strings.TrimSpace(currentHead), expectedHead) {
+		return
+	}
 	status, err := runGitAt(ctx, staging, "status", "--porcelain")
 	if err != nil || strings.TrimSpace(status) != "" {
 		return
 	}
-	if _, err := runGitAt(ctx, staging, "checkout", "--detach", base); err != nil {
+	if _, err := runGitAt(ctx, staging, "checkout", "--detach", base); err != nil && h.Logger != nil {
 		h.Logger.Warn("landing worktree detach reset failed", "path", staging, "error", err)
 	}
 }

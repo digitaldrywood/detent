@@ -861,6 +861,7 @@ func (h *Host) prepareGitHubLanding(ctx context.Context, info model.Info, issue 
 	}
 	staging := filepath.Join(h.Root, "landing-"+info.Key)
 	stagingCreated := false
+	stagingExpectedHead := ""
 	defer func() {
 		cleanupCtx := context.WithoutCancel(ctx)
 		if release == nil {
@@ -873,7 +874,7 @@ func (h *Host) prepareGitHubLanding(ctx context.Context, info model.Info, issue 
 		}
 		defer release()
 		if stagingCreated && base != "" {
-			h.detachCleanStagingWorktree(cleanupCtx, staging, base)
+			h.detachCleanStagingWorktree(cleanupCtx, staging, base, stagingExpectedHead)
 		}
 		if err := h.RemoveLandingWorktree(cleanupCtx, h.SourceRoot, staging); err != nil {
 			h.Logger.Warn("landing worktree left behind", "path", staging, "error", err)
@@ -886,6 +887,7 @@ func (h *Host) prepareGitHubLanding(ctx context.Context, info model.Info, issue 
 		return "", gate.CommandResult{}, fmt.Errorf("add landing validation worktree: %w", err)
 	}
 	stagingCreated = true
+	stagingExpectedHead = base
 	if h.RecordOwnership != nil {
 		if err := h.RecordOwnership(ctx, staging); err != nil {
 			return "", gate.CommandResult{}, err
@@ -895,6 +897,7 @@ func (h *Host) prepareGitHubLanding(ctx context.Context, info model.Info, issue 
 	if err != nil {
 		return "", gate.CommandResult{}, err
 	}
+	stagingExpectedHead = head
 	validationInfo := info
 	validationInfo.Path = staging
 	validationInfo.Created = true

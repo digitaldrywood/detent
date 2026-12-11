@@ -59,10 +59,11 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 	staging := filepath.Join(h.Root, "landing-"+info.Key)
 	stagingCreated := false
 	stagingBase := ""
+	stagingExpectedHead := ""
 	defer func() {
 		cleanupCtx := context.WithoutCancel(ctx)
 		if stagingCreated && stagingBase != "" {
-			h.detachCleanStagingWorktree(cleanupCtx, staging, stagingBase)
+			h.detachCleanStagingWorktree(cleanupCtx, staging, stagingBase, stagingExpectedHead)
 		}
 		if err := h.RemoveLandingWorktree(cleanupCtx, h.SourceRoot, staging); err != nil {
 			h.Logger.Warn("landing worktree left behind", "path", staging, "error", err)
@@ -129,6 +130,7 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 			if err == nil {
 				stagingCreated = true
 				stagingBase = base
+				stagingExpectedHead = base
 				if h.RecordOwnership != nil {
 					err = h.RecordOwnership(ctx, staging)
 				}
@@ -137,12 +139,13 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 			_, err = runGitAt(ctx, staging, "reset", "--hard", base)
 			if err == nil {
 				stagingBase = base
+				stagingExpectedHead = base
 			}
 		}
 		if err != nil {
 			return LandResult{}, err
 		}
-		result, err := h.integrateNativeChange(ctx, info, issue, opts, staging, base, target, method)
+		result, err := h.integrateNativeChange(ctx, info, issue, opts, staging, base, target, method, &stagingExpectedHead)
 		if err != nil {
 			return result, err
 		}
@@ -174,9 +177,12 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 	}
 }
 
-func (h *Host) integrateNativeChange(ctx context.Context, info model.Info, issue Issue, opts LandOptions, staging, base, target, method string) (LandResult, error) {
+func (h *Host) integrateNativeChange(ctx context.Context, info model.Info, issue Issue, opts LandOptions, staging, base, target, method string, expectedHead *string) (LandResult, error) {
 	integrationStarted := time.Now()
 	merged, err := h.combine(ctx, staging, method, opts.HeadSHA, base, opts.Message)
+	if err == nil && expectedHead != nil {
+		*expectedHead = merged
+	}
 	result := LandResult{BaseBefore: base, BaseRef: target, Method: method, Path: "clean_push"}
 	if receipt := opts.Validation; receipt != nil && opts.ValidationCommand != "" {
 		result.Pipeline = append(result.Pipeline, receipt.Reused("landing_validation", time.Now().UTC()).PipelineTiming("landing_validation"))
@@ -191,7 +197,7 @@ func (h *Host) integrateNativeChange(ctx context.Context, info model.Info, issue
 	var conflict *LandRefusal
 	if errors.As(err, &conflict) && conflict.Kind == LandRefusalConflict {
 		rebaseStarted := time.Now()
-		merged, err = h.rebaseLanding(ctx, staging, opts.HeadSHA, base, opts.Message)
+		merged, err = h.rebaseLanding(ctx, staging, opts.HeadSHA, base, opts.Message, expectedHead)
 		outcome := "clean"
 		if err != nil {
 			outcome = "conflict"
@@ -249,13 +255,16 @@ func ValidationCoversHead(receipt *gate.CommandResult, command, head string) boo
 	return receipt != nil && receipt.Command == command && receipt.HeadSHA == head && receipt.ExitCode == 0 && receipt.DurationNS > 0
 }
 
-func (h *Host) rebaseLanding(ctx context.Context, path, head, base, message string) (string, error) {
+func (h *Host) rebaseLanding(ctx context.Context, path, head, base, message string, expectedHead *string) (string, error) {
 	fork, err := runGitAt(ctx, path, "merge-base", head, base)
 	if err != nil {
 		return "", err
 	}
 	if _, err := runGitAt(ctx, path, "checkout", "--detach", head); err != nil {
 		return "", err
+	}
+	if expectedHead != nil {
+		*expectedHead = head
 	}
 	if _, err := h.RunCommit(ctx, path, nil, "rebase", "--onto", base, strings.TrimSpace(fork)); err != nil {
 		files, filesErr := runGitAt(ctx, path, "diff", "--name-only", "--diff-filter=U", "-z")
@@ -266,10 +275,20 @@ func (h *Host) rebaseLanding(ctx context.Context, path, head, base, message stri
 	if err != nil {
 		return "", err
 	}
+	if expectedHead != nil {
+		*expectedHead = strings.TrimSpace(rebased)
+	}
 	if _, err := runGitAt(ctx, path, "reset", "--hard", base); err != nil {
 		return "", err
 	}
-	return h.combine(ctx, path, "squash", strings.TrimSpace(rebased), base, message)
+	if expectedHead != nil {
+		*expectedHead = base
+	}
+	merged, err := h.combine(ctx, path, "squash", strings.TrimSpace(rebased), base, message)
+	if err == nil && expectedHead != nil {
+		*expectedHead = merged
+	}
+	return merged, err
 }
 
 func isTrivialLandingRebase(ctx context.Context, path, head, merged string) (bool, error) {
