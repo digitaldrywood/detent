@@ -29,29 +29,30 @@ type logSegmentOffset struct {
 }
 
 type nativeArtifacts struct {
-	mu              sync.Mutex
-	client          *artifact.Client
-	directory       string
-	base            string
-	head            string
-	finished        bool
-	incomplete      bool
-	restored        bool
-	reconnected     bool
-	logPendingSpool bool
-	spooledChunks   int
-	logBaseBytes    int64
-	uploaded        int64
-	sequence        int
-	diffSequence    int
-	diffBytes       int64
-	diffObjects     []artifact.Object
-	diffCapture     *artifact.Capture
-	reservation     artifact.Reservation
-	log             artifact.Upload
-	diff            artifact.Upload
-	journalRoot     string
-	capture         func(context.Context, string, string) (artifact.GitCapture, error)
+	mu                sync.Mutex
+	client            *artifact.Client
+	directory         string
+	base              string
+	head              string
+	finished          bool
+	incomplete        bool
+	restored          bool
+	reconnected       bool
+	logPendingSpool   bool
+	logReplayDisabled bool
+	spooledChunks     int
+	logBaseBytes      int64
+	uploaded          int64
+	sequence          int
+	diffSequence      int
+	diffBytes         int64
+	diffObjects       []artifact.Object
+	diffCapture       *artifact.Capture
+	reservation       artifact.Reservation
+	log               artifact.Upload
+	diff              artifact.Upload
+	journalRoot       string
+	capture           func(context.Context, string, string) (artifact.GitCapture, error)
 }
 
 func (e *nativeExecution) attemptDiffCommits() (base, head string, err error) {
@@ -1125,7 +1126,9 @@ func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string
 	}
 	if recovered && a.log.ArtifactID == "" {
 		if err := markPendingLogSegmentOffset(spoolDir); err != nil {
-			return err
+			slog.Warn("best-effort log offset state invalid", "error", err)
+			a.incomplete = true
+			a.logReplayDisabled = true
 		}
 	}
 	a.directory = spoolDir
@@ -1153,7 +1156,7 @@ func (e *nativeExecution) appendArtifactLog(ctx context.Context, delta string, u
 	a := &e.artifacts
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.directory == "" || a.finished || delta == "" {
+	if a.directory == "" || a.finished || delta == "" || a.logReplayDisabled {
 		return nil
 	}
 	if !utf8.ValidString(delta) {
@@ -1194,6 +1197,9 @@ func (e *nativeExecution) appendArtifactLog(ctx context.Context, delta string, u
 }
 
 func (a *nativeArtifacts) flush(ctx context.Context, native *api.NativeClient, final bool) (resultErr error) {
+	if a.logReplayDisabled {
+		return nil
+	}
 	if a.log.ArtifactID == "" {
 		if native != nil {
 			if err := a.checkPendingUploadsLocked(ctx, native, "log"); err != nil {
@@ -1316,10 +1322,24 @@ func (a *nativeArtifacts) releaseActiveLogQuotaSlotLocked(ctx context.Context, n
 	if a.log.ArtifactID == "" && native != nil {
 		_ = a.reconcileLogOnlyLocked(ctx, native, a.directory)
 	}
+	if a.log.ArtifactID == "" && a.reservation.Key != "" {
+		if u, err := a.client.Reserve(ctx, a.reservation); err == nil && artifact.ValidID(u.ArtifactID, "artifact") && uploadMatchesReservation(u, a.reservation) {
+			a.log = u
+			if a.log.State != "complete" && a.log.State != "interrupted" {
+				if ref, err := a.client.Finalize(ctx, a.log.ArtifactID, "interrupted", nil); err == nil {
+					a.log.State = ref.State
+					a.incomplete = true
+				} else {
+					slog.Warn("best-effort log quota release failed", "artifact_id", a.log.ArtifactID, "error", err)
+				}
+				return
+			}
+		}
+	}
 	if a.log.ArtifactID == "" || a.log.State == "complete" || a.log.State == "interrupted" {
 		return
 	}
-	if a.logPendingSpool {
+	if a.logPendingSpool || a.logReplayDisabled {
 		if ref, err := a.client.Finalize(ctx, a.log.ArtifactID, "interrupted", nil); err == nil {
 			a.log.State = ref.State
 			a.incomplete = true
@@ -1349,6 +1369,17 @@ func (a *nativeArtifacts) reconcileLogOnlyLocked(ctx context.Context, native *ap
 }
 
 func (a *nativeArtifacts) finalizeLogLocked(ctx context.Context, native *api.NativeClient, expected int, bestEffort bool) error {
+	if a.logReplayDisabled {
+		a.incomplete = true
+		if a.log.ArtifactID != "" && a.log.State != "complete" && a.log.State != "interrupted" {
+			if ref, err := a.client.Finalize(ctx, a.log.ArtifactID, "interrupted", nil); err == nil {
+				a.log.State = ref.State
+			} else {
+				slog.Warn("best-effort log artifact interrupt failed", "artifact_id", a.log.ArtifactID, "error", err)
+			}
+		}
+		return nil
+	}
 	if a.logPendingSpool {
 		if !bestEffort {
 			return fmt.Errorf("reconcile log artifact %s: unacknowledged verified objects without local spool: %w", a.log.ArtifactID, artifact.ErrConflict)

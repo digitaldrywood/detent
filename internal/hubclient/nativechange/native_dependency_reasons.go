@@ -17,30 +17,29 @@ func (e *nativeExecution) SetDependencyReasonGenerator(generate runner.Dependenc
 	e.reasonGenerator = generate
 }
 
-func (e *nativeExecution) scheduleReasonRefresh(ctx context.Context, finished bool) {
-	e.mu.Lock()
-	generate := e.reasonGenerator
-	e.mu.Unlock()
-	if generate == nil {
-		return
-	}
-	e.reasonRefreshWG.Add(1)
+func (e *nativeExecution) startReasonRefresh(ctx context.Context, generate runner.DependencyReasonGenerator, finished bool) {
 	go func() {
 		defer e.reasonRefreshWG.Done()
 		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dependencyReasonRefreshTimeout)
 		defer cancel()
-		e.refreshReasons(refreshCtx, finished)
+		e.refreshReasonsWithGenerator(refreshCtx, generate, finished)
 	}()
 }
 
 func (e *nativeExecution) refreshReasons(ctx context.Context, finished bool) {
 	e.mu.Lock()
 	generate := e.reasonGenerator
-	before := slices.Clone(e.data.Usage)
 	e.mu.Unlock()
 	if generate == nil {
 		return
 	}
+	e.refreshReasonsWithGenerator(ctx, generate, finished)
+}
+
+func (e *nativeExecution) refreshReasonsWithGenerator(ctx context.Context, generate runner.DependencyReasonGenerator, finished bool) {
+	e.mu.Lock()
+	before := slices.Clone(e.data.Usage)
+	e.mu.Unlock()
 	if err := e.claim.source.NativeClient().RefreshDependencyReasons(ctx, e.claim.lease.WorkItemID, generate); err != nil {
 		slog.Warn("Dependency reason refresh unavailable", "error", err)
 	}

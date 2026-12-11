@@ -2477,8 +2477,16 @@ func TestFinalizeArtifactsPrioritizesDiffOverStalledOrMismatchedLogs(t *testing.
 		logID := e.artifacts.log.ArtifactID
 		unblock := make(chan struct{})
 		t.Cleanup(func() { close(unblock) })
+		var diffCompletedBeforeLog atomic.Bool
 		tracked.setBeforeFinalize(func(reqCtx context.Context, id string) {
 			if id == logID {
+				_, finalizes := tracked.snapshot()
+				for _, f := range finalizes {
+					if f != logID {
+						diffCompletedBeforeLog.Store(true)
+						break
+					}
+				}
 				select {
 				case <-unblock:
 				case <-reqCtx.Done():
@@ -2490,6 +2498,9 @@ func TestFinalizeArtifactsPrioritizesDiffOverStalledOrMismatchedLogs(t *testing.
 		})
 		if err := e.FinalizeArtifactsWithSpoolCount(ctx, dir, 0); err != nil {
 			t.Fatalf("FinalizeArtifactsWithSpoolCount with stalled log = %v, want nil", err)
+		}
+		if !diffCompletedBeforeLog.Load() {
+			t.Fatal("diff was not already finalized when log finalize barrier was entered")
 		}
 		if !e.artifacts.finished || e.artifacts.diff.State != "complete" {
 			t.Fatalf("diff did not finalize before stalled log: finished=%v diff=%+v", e.artifacts.finished, e.artifacts.diff)
@@ -2543,6 +2554,129 @@ func TestFinalizeArtifactsPrioritizesDiffOverStalledOrMismatchedLogs(t *testing.
 		})
 		if err := e.FinalizeArtifactsWithSpoolCount(ctx, dir, 0); err != nil {
 			t.Fatalf("FinalizeArtifactsWithSpoolCount with 1 slot + missing spool = %v, want nil", err)
+		}
+		if !e.artifacts.finished || e.artifacts.diff.State != "complete" {
+			t.Fatalf("diff did not reach complete: finished=%v diff=%+v", e.artifacts.finished, e.artifacts.diff)
+		}
+	})
+
+	t.Run("one upload slot after reconnect without published log receipt interrupts reserved log to deliver diff", func(t *testing.T) {
+		h := newNativeChangeHub(t)
+		newTrackedArtifactServiceWithReservedLimit(t, h, 4<<20)
+		issue := h.createInProgress(t, "One slot reconnect reserved log")
+		h.claim(t, issue.ID)
+		e := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+		ctx, stop, err := e.Guard(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stop()
+
+		dir := nativeChangeSourceRepo(t)
+		revParse := func(ref string) string {
+			out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", ref).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return strings.TrimSpace(string(out))
+		}
+		base := revParse("HEAD")
+		if err := os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("change\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"add", "feature.txt"}, {"commit", "-m", "feature"}} {
+			if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v: %s", args, err, out)
+			}
+		}
+		head := revParse("HEAD")
+		if err := e.Start(ctx, tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.PrepareArtifacts(ctx, dir); err != nil {
+			t.Fatal(err)
+		}
+		e.artifacts.mu.Lock()
+		reserved, err := e.artifacts.client.Reserve(ctx, e.artifacts.reservation)
+		if err != nil {
+			e.artifacts.mu.Unlock()
+			t.Fatal(err)
+		}
+		if reserved.ArtifactID == "" {
+			e.artifacts.mu.Unlock()
+			t.Fatal("expected reserved log artifact ID")
+		}
+		e.artifacts.log = artifact.Upload{}
+		e.artifacts.reconnected = true
+		e.artifacts.mu.Unlock()
+		e.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) {
+			return tracker.AttemptDiffRequest{BaseSHA: base, HeadSHA: head, Files: []tracker.AttemptDiffFile{{Path: "feature.txt", Status: "added", Additions: 1}}, CommitBound: true}, true
+		})
+		if err := e.FinalizeArtifactsWithSpoolCount(ctx, dir, 0); err != nil {
+			t.Fatalf("FinalizeArtifactsWithSpoolCount with 1 slot + reconnected reserved log = %v, want nil", err)
+		}
+		if !e.artifacts.finished || e.artifacts.diff.State != "complete" {
+			t.Fatalf("diff did not reach complete: finished=%v diff=%+v", e.artifacts.finished, e.artifacts.diff)
+		}
+	})
+
+	t.Run("malformed local log offset on reconnect does not block diff delivery", func(t *testing.T) {
+		h := newNativeChangeHub(t)
+		newTrackedArtifactService(t, h)
+		issue := h.createInProgress(t, "Malformed log offset")
+		h.claim(t, issue.ID)
+		e := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+		ctx, stop, err := e.Guard(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stop()
+
+		dir := nativeChangeSourceRepo(t)
+		revParse := func(ref string) string {
+			out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", ref).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return strings.TrimSpace(string(out))
+		}
+		base := revParse("HEAD")
+		if err := os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("change\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"add", "feature.txt"}, {"commit", "-m", "feature"}} {
+			if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v: %s", args, err, out)
+			}
+		}
+		head := revParse("HEAD")
+		if err := e.Start(ctx, tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		spoolDir := filepath.Join(dir, ".detent", "artifacts", e.data.AttemptID)
+		if err := os.MkdirAll(spoolDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(spoolDir, "base"), []byte(base), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(spoolDir, "log-offset"), []byte("{not-json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		e.artifacts.mu.Lock()
+		e.artifacts.reconnected = true
+		e.artifacts.mu.Unlock()
+		if err := e.PrepareArtifacts(ctx, dir); err != nil {
+			t.Fatalf("PrepareArtifacts with malformed log-offset = %v, want nil", err)
+		}
+		if !e.artifacts.logReplayDisabled || !e.artifacts.incomplete {
+			t.Fatalf("expected malformed log-offset to disable log replay and mark incomplete: replayDisabled=%v incomplete=%v", e.artifacts.logReplayDisabled, e.artifacts.incomplete)
+		}
+		e.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) {
+			return tracker.AttemptDiffRequest{BaseSHA: base, HeadSHA: head, Files: []tracker.AttemptDiffFile{{Path: "feature.txt", Status: "added", Additions: 1}}, CommitBound: true}, true
+		})
+		if err := e.FinalizeArtifactsWithSpoolCount(ctx, dir, 0); err != nil {
+			t.Fatalf("FinalizeArtifactsWithSpoolCount with malformed log-offset = %v, want nil", err)
 		}
 		if !e.artifacts.finished || e.artifacts.diff.State != "complete" {
 			t.Fatalf("diff did not reach complete: finished=%v diff=%+v", e.artifacts.finished, e.artifacts.diff)

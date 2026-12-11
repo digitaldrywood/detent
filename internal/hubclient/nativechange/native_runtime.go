@@ -111,10 +111,12 @@ func (e *nativeExecution) ObserveRuntime(ctx context.Context, observation tracke
 	if !changed {
 		if previous != nil && observation.HeartbeatAt.After(previous.HeartbeatAt) {
 			e.data.Runtime = &observation
+			e.syncDeadlineSnapshotLocked()
 		}
 		return nil
 	}
 	e.data.Runtime = &observation
+	e.syncDeadlineSnapshotLocked()
 	e.runtimeDirty = true
 	if e.data.Identity == nil || e.workerBootstrapping || !publish {
 		return nil

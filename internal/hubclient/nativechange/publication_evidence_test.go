@@ -1,9 +1,11 @@
 package nativechange
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -574,12 +576,13 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		if _, err := h.native.PublishChangeVersion(ctx2, item, firstChange.ChangeID, mutated); err == nil {
 			t.Fatal("mutated payload with same idempotency key succeeded, want conflict")
 		}
-		if err := e2.Checkpoint(ctx2, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: head, WorkspaceDigest: strings.Repeat("e", 64), ExternalEffect: "none", EffectState: "none"}); err != nil {
-			t.Fatal(err)
-		}
+		seqBefore := e2.data.Sequence
 		publishedID, _, err := e2.publishChangeVersion(ctx2, firstChange.ChangeID, emptyDiff)
 		if err != nil {
 			t.Fatalf("publish after second upload under same attempt failed: %v", err)
+		}
+		if e2.data.Sequence != seqBefore {
+			t.Fatalf("expected same sequence %d, got %d", seqBefore, e2.data.Sequence)
 		}
 		if publishedID == firstChange.VersionID {
 			t.Fatal("second upload under same attempt with unchanged head/outcome reused stale version")
@@ -591,6 +594,86 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		if len(updated.Versions) != 2 || len(updated.Versions[1].EvidenceCaptures) != 1 || updated.Versions[1].EvidenceCaptures[0].AttachmentID != extra.ID {
 			t.Fatalf("updated versions missing new evidence: %+v", updated.Versions)
 		}
+	})
+
+	t.Run("same-head non-empty original diff after durable upload routes through Hub and replays uncertain publish with same key", func(t *testing.T) {
+		nonEmptyDiff := tracker.AttemptDiffRequest{
+			BaseSHA:     detail.Versions[0].BaseSHA,
+			HeadSHA:     head,
+			Files:       []tracker.AttemptDiffFile{{Path: "README.md", Status: "modified", Additions: 1}},
+			CommitBound: true,
+		}
+		e2.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) { return nonEmptyDiff, true })
+		extra2 := attachment.Metadata{ID: "att_a123456789abcdef0123456789abcdef", ProjectID: string(h.project), WorkItemID: issue.ID, Name: "nonempty.png", ContentType: "image/png", Size: 100, SHA256: strings.Repeat("e", 64), Width: 2, Height: 2, CreatedAt: time.Now().UTC()}
+		testsupport.NativeChangeWrite(t, h.config, func(w tenantstore.Writer) error {
+			identity, err := w.RunnerForLease(ctx2, string(e2.claim.lease.ID))
+			if err != nil {
+				return err
+			}
+			extra2.Uploader = identity.TokenID
+			return w.CreateAttachment(ctx2, attachmentstore.Record{OrganizationID: h.organization, Metadata: extra2, Kind: "attachment", EvidenceAttemptID: e2.data.AttemptID, EvidenceCaption: "Non-empty diff screenshot"})
+		})
+		baseTransport := fixtureClient(h.native.Transport()).requests.Load()
+		var seenKeys []string
+		failedOnce := false
+		fixtureClient(h.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/versions") {
+				body, err := io.ReadAll(request.Body)
+				if err != nil {
+					return nil, err
+				}
+				request.Body = io.NopCloser(bytes.NewReader(body))
+				var payload struct {
+					IdempotencyKey string `json:"idempotency_key"`
+				}
+				_ = json.Unmarshal(body, &payload)
+				seenKeys = append(seenKeys, payload.IdempotencyKey)
+				if !failedOnce {
+					failedOnce = true
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"code":"unavailable","error":"transient"}`)),
+						Request:    request,
+					}, nil
+				}
+			}
+			return baseTransport.RoundTrip(request)
+		}))
+		defer fixtureClient(h.native.Transport()).requests.Store(baseTransport)
+
+		seqBefore := e2.data.Sequence
+		if _, _, err := e2.publishChangeVersion(ctx2, firstChange.ChangeID, nonEmptyDiff); err == nil {
+			t.Fatal("first uncertain publish unexpectedly succeeded")
+		}
+		publishedID, _, err := e2.publishChangeVersion(ctx2, firstChange.ChangeID, nonEmptyDiff)
+		if err != nil {
+			t.Fatalf("retry of uncertain publish failed: %v", err)
+		}
+		if e2.data.Sequence != seqBefore {
+			t.Fatalf("expected same sequence %d, got %d", seqBefore, e2.data.Sequence)
+		}
+		if len(seenKeys) != 2 || seenKeys[0] == "" || seenKeys[0] != seenKeys[1] {
+			t.Fatalf("uncertain publish retry did not reuse idempotency key: %v", seenKeys)
+		}
+		updated, err := h.admin.Change(ctx2, item, firstChange.ChangeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		latest := updated.Versions[len(updated.Versions)-1]
+		if latest.ID != publishedID {
+			t.Fatalf("latest version = %q, want %q", latest.ID, publishedID)
+		}
+		foundExtra2 := false
+		for _, cap := range latest.EvidenceCaptures {
+			if cap.AttachmentID == extra2.ID {
+				foundExtra2 = true
+			}
+		}
+		if !foundExtra2 {
+			t.Fatalf("non-empty diff republication missing attachment %q: %+v", extra2.ID, latest.EvidenceCaptures)
+		}
+		e2.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) { return emptyDiff, true })
 	})
 
 	t.Run("strengthened review policy under same main policy ID publishes new version", func(t *testing.T) {

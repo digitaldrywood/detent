@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -277,5 +278,180 @@ func TestCloseWorkersTerminatesWorkersBeforeWaitingOnReasonRefresh(t *testing.T)
 	}
 	if len(attempts.Items) != 1 || len(attempts.Items[0].Usage) != 1 || attempts.Items[0].Usage[0].Input != 10 {
 		t.Fatalf("reason usage not persisted after CloseWorkers: %+v", attempts.Items)
+	}
+}
+
+func TestConcurrentFinishAndCloseWorkersJoinsReasonRefresh(t *testing.T) {
+	t.Parallel()
+	hub := newNativeChangeHub(t, true)
+	source := hub.createInProgress(t, "Concurrent finish and close workers")
+	blocker, err := hub.admin.CreateIssue(t.Context(), tracker.CreateIssue{Mutation: nativeMutationKey(), Title: "Foundation", Body: "Foundation context", State: "Done"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dependent, err := hub.native.Issue(t.Context(), tracker.NativeWorkItemID(source.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed := hub.claim(t, source.ID)
+	execution := hub.scheduler.RunExecution(claimed.ID).(*nativeExecution)
+	if err := execution.Start(t.Context(), tracker.NativeExecutionIdentity{Role: "implement", Backend: "codex", Model: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	dependent, err = hub.native.Issue(t.Context(), dependent.WorkItemID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.admin.Dependency(t.Context(), dependent.WorkItemID, tracker.DependencyMutation{Mutation: nativeMutationKey(), ExpectedRevision: dependent.Revision, RelatedWorkItemID: blocker.WorkItemID, Operation: "add"}); err != nil {
+		t.Fatal(err)
+	}
+	reasonStarted := make(chan struct{})
+	var startOnce sync.Once
+	releaseReason := make(chan struct{})
+	var reasonDone atomic.Bool
+	execution.SetDependencyReasonGenerator(func(ctx context.Context, _ string) (string, error) {
+		startOnce.Do(func() { close(reasonStarted) })
+		select {
+		case <-releaseReason:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		if err := execution.RecordUsage(ctx, tracker.NativeUsage{Provider: "codex", Model: "test", Input: 7, Output: 2, Currency: "USD"}); err != nil {
+			return "", err
+		}
+		reasonDone.Store(true)
+		return "Concurrent reason refreshed.", nil
+	})
+	finishInFlight := make(chan struct{})
+	releaseFinishHTTP := make(chan struct{})
+	var signalledFinish atomic.Bool
+	baseTransport := fixtureClient(hub.native.Transport()).requests.Load()
+	fixtureClient(hub.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+		if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/events") {
+			body, err := io.ReadAll(request.Body)
+			if err != nil {
+				return nil, err
+			}
+			request.Body = io.NopCloser(bytes.NewReader(body))
+			if strings.Contains(string(body), `"run.finished"`) && signalledFinish.CompareAndSwap(false, true) {
+				close(finishInFlight)
+				select {
+				case <-releaseFinishHTTP:
+				case <-request.Context().Done():
+					return nil, request.Context().Err()
+				}
+			}
+		}
+		return baseTransport.RoundTrip(request)
+	}))
+	defer fixtureClient(hub.native.Transport()).requests.Store(baseTransport)
+
+	finishDone := make(chan error, 1)
+	go func() {
+		finishDone <- execution.Finish(t.Context(), "failed")
+	}()
+	select {
+	case <-finishInFlight:
+	case <-t.Context().Done():
+		t.Fatal("Finish did not reach run.finished")
+	}
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- execution.CloseWorkers(t.Context())
+	}()
+	close(releaseFinishHTTP)
+	select {
+	case err := <-finishDone:
+		if err != nil {
+			t.Fatalf("Finish failed: %v", err)
+		}
+	case <-t.Context().Done():
+		t.Fatal("Finish timed out")
+	}
+	select {
+	case <-reasonStarted:
+	case <-t.Context().Done():
+		t.Fatal("reason refresh did not start")
+	}
+	select {
+	case err := <-closeDone:
+		t.Fatalf("CloseWorkers returned before reason refresh finished: err=%v done=%v", err, reasonDone.Load())
+	default:
+	}
+	close(releaseReason)
+	if err := <-closeDone; err != nil {
+		t.Fatalf("CloseWorkers failed: %v", err)
+	}
+	if !reasonDone.Load() {
+		t.Fatal("CloseWorkers returned without waiting for reason refresh")
+	}
+}
+
+func TestLandedReleaseJoinsReasonRefresh(t *testing.T) {
+	t.Parallel()
+	hub := newNativeChangeHub(t, true)
+	source := hub.createInProgress(t, "Landed release joins reason refresh")
+	blocker, err := hub.admin.CreateIssue(t.Context(), tracker.CreateIssue{Mutation: nativeMutationKey(), Title: "Foundation", Body: "Foundation context", State: "Done"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dependent, err := hub.native.Issue(t.Context(), tracker.NativeWorkItemID(source.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed := hub.claim(t, source.ID)
+	execution := hub.scheduler.RunExecution(claimed.ID).(*nativeExecution)
+	if err := execution.Start(t.Context(), tracker.NativeExecutionIdentity{Role: "merge", Backend: "codex", Model: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	dependent, err = hub.native.Issue(t.Context(), dependent.WorkItemID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.admin.Dependency(t.Context(), dependent.WorkItemID, tracker.DependencyMutation{Mutation: nativeMutationKey(), ExpectedRevision: dependent.Revision, RelatedWorkItemID: blocker.WorkItemID, Operation: "add"}); err != nil {
+		t.Fatal(err)
+	}
+	reasonStarted := make(chan struct{})
+	var startOnce sync.Once
+	releaseReason := make(chan struct{})
+	var reasonDone atomic.Bool
+	execution.SetDependencyReasonGenerator(func(ctx context.Context, _ string) (string, error) {
+		startOnce.Do(func() { close(reasonStarted) })
+		select {
+		case <-releaseReason:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		if err := execution.RecordUsage(ctx, tracker.NativeUsage{Provider: "codex", Model: "test", Input: 6, Output: 2, Currency: "USD"}); err != nil {
+			return "", err
+		}
+		reasonDone.Store(true)
+		return "Landed release reason refreshed.", nil
+	})
+	execution.mu.Lock()
+	execution.landed = true
+	execution.preparedOutcome = "succeeded"
+	execution.mu.Unlock()
+
+	releaseDone := make(chan error, 1)
+	go func() {
+		releaseDone <- hub.scheduler.ReleaseClaim(t.Context(), source.ID, "completed")
+	}()
+	select {
+	case <-reasonStarted:
+	case <-t.Context().Done():
+		t.Fatal("reason refresh did not start during landed release")
+	}
+	select {
+	case err := <-releaseDone:
+		t.Fatalf("ReleaseClaim returned before reason refresh finished: err=%v done=%v", err, reasonDone.Load())
+	default:
+	}
+	close(releaseReason)
+	if err := <-releaseDone; err != nil {
+		t.Fatalf("ReleaseClaim failed: %v", err)
+	}
+	if !reasonDone.Load() {
+		t.Fatal("ReleaseClaim returned without waiting for reason refresh")
 	}
 }

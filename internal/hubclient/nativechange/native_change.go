@@ -2,6 +2,7 @@ package nativechange
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -344,7 +345,7 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 			currentVersion = &v
 			break
 		}
-		if e.ownsIssueCompletion() && e.preparedOutcome == "succeeded" && (detail.Summary.NativeReview != "changes_requested" || version.ReviewPolicy.RequireReview) && (outcome != "" && outcome != version.Outcome || diff.HeadSHA == diff.BaseSHA && len(diff.Files) == 0) {
+		if version.AttemptID != "" && e.ownsIssueCompletion() && e.preparedOutcome == "succeeded" && (detail.Summary.NativeReview != "changes_requested" || version.ReviewPolicy.RequireReview) {
 			v := version
 			currentVersion = &v
 			break
@@ -412,13 +413,20 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 	if err := e.retainChangeValidation(ctx, &request.ChangeVersionInput); err != nil {
 		return "", false, err
 	}
+	if e.publicationOpID == "" {
+		var raw [16]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			return "", false, fmt.Errorf("generate publication operation id: %w", err)
+		}
+		e.publicationOpID = hex.EncodeToString(raw[:])
+	}
 	identity, err := json.Marshal(struct {
-		Project  tracker.ProjectID
-		Item     tracker.NativeWorkItemID
-		Change   string
-		Sequence int64
-		Request  tracker.PublishChangeVersion
-	}{client.ProjectID(), item, changeID, e.data.Sequence, request})
+		Project   tracker.ProjectID
+		Item      tracker.NativeWorkItemID
+		Change    string
+		Operation string
+		Request   tracker.PublishChangeVersion
+	}{client.ProjectID(), item, changeID, e.publicationOpID, request})
 	if err != nil {
 		return "", false, fmt.Errorf("identify version publication: %w", err)
 	}
@@ -426,8 +434,12 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 	request.IdempotencyKey = "version:" + hex.EncodeToString(retryDigest[:])
 	version, err := client.PublishChangeVersion(ctx, item, changeID, request)
 	if err != nil {
+		if !nativeTransportUnavailable(err) {
+			e.publicationOpID = ""
+		}
 		return "", false, fmt.Errorf("publish version: %w", err)
 	}
+	e.publicationOpID = ""
 	e.recoveredSource = &tracker.NativeChangeReference{ChangeID: changeID, VersionID: version.ID, HeadSHA: version.HeadSHA}
 	reviewed := acceptedOnPublish(version)
 	if version.ID == detail.Change.CurrentVersion && detail.Summary.Status == "reviewed" {

@@ -608,4 +608,82 @@ func TestClaimStateLiveReviewHonorsExitAndDeadline(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("live review past finalization deadline with busy execution mutex stops renewal and cancels", func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		reviewDone := make(chan struct{})
+		workerCopy := worker
+		e := &nativeExecution{
+			scheduler: &executionAuthority{
+				leaseTTL: 10 * time.Minute,
+				now:      func() time.Time { return base.Add(10 * time.Minute) },
+			},
+			worker:          &workerCopy,
+			cancel:          cancel,
+			supervisorCause: func() error { return context.Cause(ctx) },
+			reviewDone:      reviewDone,
+			settled:         true,
+			change:          &runner.NativeChange{ChangeID: "chg_1", VersionID: "ver_1"},
+			diagnostic: runnerauth.DiagnosticAttempt{
+				OperationPending:   true,
+				OperationStartedAt: base.Add(9 * time.Minute),
+			},
+			data: tracker.NativeRunData{
+				Runtime: &tracker.NativeRuntimeObservation{
+					Phase:       "review",
+					HeartbeatAt: base,
+				},
+			},
+		}
+		e.mu.Lock()
+		e.syncDeadlineSnapshotLocked()
+		defer e.mu.Unlock()
+		state, err := e.ClaimState(t.Context())
+		if err != nil {
+			t.Fatalf("ClaimState() error = %v", err)
+		}
+		if state.Override != -1 {
+			t.Fatalf("ClaimState().Override = %d, want -1", state.Override)
+		}
+		if ctx.Err() == nil {
+			t.Fatal("expected execution to be canceled when finalization deadline expired under busy mutex")
+		}
+	})
+
+	t.Run("live review with expired outage deadline and review-phase runtime stops renewal and cancels", func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		reviewDone := make(chan struct{})
+		workerCopy := worker
+		e := &nativeExecution{
+			scheduler: &executionAuthority{
+				leaseTTL: 10 * time.Minute,
+				now:      func() time.Time { return base.Add(12 * time.Minute) },
+			},
+			worker:                   &workerCopy,
+			cancel:                   cancel,
+			supervisorCause:          func() error { return context.Cause(ctx) },
+			reviewDone:               reviewDone,
+			settled:                  true,
+			change:                   &runner.NativeChange{ChangeID: "chg_1", VersionID: "ver_1"},
+			completionOutageDeadline: base.Add(10 * time.Minute),
+			data: tracker.NativeRunData{
+				Runtime: &tracker.NativeRuntimeObservation{
+					Phase:       "review",
+					HeartbeatAt: base.Add(11 * time.Minute),
+				},
+			},
+		}
+		state, err := e.ClaimState(t.Context())
+		if err != nil {
+			t.Fatalf("ClaimState() error = %v", err)
+		}
+		if state.Override != -1 {
+			t.Fatalf("ClaimState().Override = %d, want -1", state.Override)
+		}
+		if ctx.Err() == nil {
+			t.Fatal("expected execution to be canceled when outage deadline expired during live review")
+		}
+	})
 }

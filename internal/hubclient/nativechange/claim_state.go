@@ -34,6 +34,34 @@ func (e *nativeExecution) exitGrace() time.Duration {
 	return grace
 }
 
+type finalizationDeadlineSnapshot struct {
+	deadline   time.Time
+	outage     bool
+	liveReview bool
+	finalizing bool
+}
+
+func (e *nativeExecution) syncDeadlineSnapshotLocked() {
+	var observation *tracker.NativeRuntimeObservation
+	if e.data.Runtime != nil {
+		runtime := *e.data.Runtime
+		observation = &runtime
+	}
+	outage := !e.completionOutageDeadline.IsZero()
+	pending := e.pending != nil || e.data.Outcome != ""
+	prepared := e.preparedOutcome != ""
+	liveReview := e.settled && e.change != nil && e.change.VersionID != "" && e.data.Outcome == ""
+	completed := observation != nil && observation.Phase == "completed"
+	finalizing := pending || prepared || liveReview || completed || outage
+	deadline := e.completionDeadline(observation)
+	e.deadlineSnapshot.Store(&finalizationDeadlineSnapshot{
+		deadline:   deadline,
+		outage:     outage,
+		liveReview: liveReview,
+		finalizing: finalizing,
+	})
+}
+
 func (e *nativeExecution) completionDeadline(observation *tracker.NativeRuntimeObservation) time.Time {
 	if !e.completionOutageDeadline.IsZero() {
 		return e.completionOutageDeadline
@@ -187,9 +215,19 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 	e.workerLaunchMu.Lock()
 	workerExited := e.workerExited
 	e.workerLaunchMu.Unlock()
+	opActive := opPending && !workerExited && !opStartedAt.IsZero() && now.Before(opStartedAt.Add(e.silentWindow()))
 	if !e.mu.TryLock() {
+		if snap := e.deadlineSnapshot.Load(); snap != nil && snap.finalizing && !snap.deadline.IsZero() && !now.Before(snap.deadline) {
+			if snap.outage || (reviewing && snap.liveReview) || !opActive {
+				if controller {
+					e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, errors.New("finalization deadline expired")))
+				}
+				return executioncontract.ExecutionState{Override: -1}, nil
+			}
+		}
 		return executioncontract.ExecutionState{Override: 1}, nil
 	}
+	e.syncDeadlineSnapshotLocked()
 	pending := e.pending != nil || e.data.Outcome != ""
 	prepared := e.preparedOutcome != ""
 	landed := e.landed
@@ -201,7 +239,6 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 	liveReview := reviewing && e.settled && e.change != nil && e.change.VersionID != "" && e.data.Outcome == ""
 	completedOwner := (controller || localWorker) && observation != nil && observation.Phase == "completed"
 	lifecycle := e.classifyLifecycle(lost, pending, prepared, liveReview, completedOwner)
-	opActive := opPending && !workerExited && !opStartedAt.IsZero() && now.Before(opStartedAt.Add(e.silentWindow()))
 	if lifecycle == executionLifecycleRunning {
 		if opActive {
 			e.mu.Unlock()
@@ -216,17 +253,21 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 			return executioncontract.ExecutionState{Override: 1}, nil
 		}
 	}
-	if liveReview && !outage {
+	if liveReview {
 		deadline := e.completionDeadline(observation)
 		if !deadline.IsZero() && !now.Before(deadline) {
+			var err error
+			if !pending && prepared && observation != nil && observation.Phase == "completed" {
+				err, _ = e.expireCompletedRuntimeLocked(ctx, outage)
+			}
 			e.mu.Unlock()
 			if controller {
 				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, errors.New("review finalization deadline expired")))
 			}
-			return executioncontract.ExecutionState{Override: -1}, nil
+			return executioncontract.ExecutionState{Override: -1}, err
 		}
 		e.mu.Unlock()
-		if controller {
+		if !outage && controller {
 			if _, dead, reason := e.activeWorkerDead(now, observation, localWorker); dead {
 				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, reason))
 				return executioncontract.ExecutionState{Override: -1}, nil

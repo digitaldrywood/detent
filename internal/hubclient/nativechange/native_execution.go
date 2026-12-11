@@ -109,13 +109,15 @@ type nativeExecution struct {
 	runtimePublishedAt       time.Time
 	// repository is the https URL of the checkout's origin, which a published
 	// version names; empty when the remote cannot be named that way.
-	repository      string
-	changeSource    func(context.Context, string, string) (tracker.ChangeSourceCapture, error)
-	retainedSource  *tracker.ChangeSourceCapture
-	sourceRequired  bool
-	recoveredSource *tracker.NativeChangeReference
-	mergeResolution bool
-	releaseDelivery *tracker.ReleaseDeliveryStatus
+	repository       string
+	changeSource     func(context.Context, string, string) (tracker.ChangeSourceCapture, error)
+	retainedSource   *tracker.ChangeSourceCapture
+	sourceRequired   bool
+	recoveredSource  *tracker.NativeChangeReference
+	publicationOpID  string
+	mergeResolution  bool
+	releaseDelivery  *tracker.ReleaseDeliveryStatus
+	deadlineSnapshot atomic.Pointer[finalizationDeadlineSnapshot]
 
 	workerLaunchMu      sync.Mutex
 	worker              *tracker.NativeAttemptWorker
@@ -162,6 +164,8 @@ func (e *nativeExecution) hasWorkers() bool {
 func (e *nativeExecution) CloseWorkers(ctx context.Context) error {
 	defer e.scheduler.cleanupNativeClaim(context.WithoutCancel(ctx), string(e.claim.lease.WorkItemID), e.claim.lease.FencingToken)
 	err := e.closeWorkersOnly(ctx)
+	e.mu.Lock()
+	e.mu.Unlock()
 	e.reasonRefreshWG.Wait()
 	return err
 }
@@ -714,6 +718,7 @@ func (e *nativeExecution) PrepareFinish(ctx context.Context, outcome, finalMessa
 		e.preparedAt = e.scheduler.now()
 	}
 	e.preparedOutcome = outcome
+	e.syncDeadlineSnapshotLocked()
 	e.preparedMessage = finalMessage
 	if len(e.preparedMessage) > 64<<10 {
 		e.preparedMessage = e.preparedMessage[:64<<10]
@@ -898,10 +903,15 @@ func (e *nativeExecution) Finish(ctx context.Context, outcome string) error {
 	previous := e.data.Outcome
 	err := e.finish(ctx, outcome)
 	e.observeCompletionOutage(err)
-	refresh := previous == "" && e.data.Outcome != ""
+	e.syncDeadlineSnapshotLocked()
+	var generate runner.DependencyReasonGenerator
+	if previous == "" && e.data.Outcome != "" && e.reasonGenerator != nil {
+		generate = e.reasonGenerator
+		e.reasonRefreshWG.Add(1)
+	}
 	e.mu.Unlock()
-	if refresh {
-		e.scheduleReasonRefresh(ctx, true)
+	if generate != nil {
+		e.startReasonRefresh(ctx, generate, true)
 	}
 	return err
 }
@@ -982,6 +992,7 @@ func (e *nativeExecution) observeCompletionOutage(err error) {
 	if nativeTransportUnavailable(err) && e.completionOutageDeadline.IsZero() {
 		e.completionOutageDeadline = e.scheduler.now().Add(e.scheduler.leaseTTL)
 	}
+	e.syncDeadlineSnapshotLocked()
 }
 
 func (e *nativeExecution) finalizationFailure(err error) *tracker.NativeTerminalFailure {
