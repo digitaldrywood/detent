@@ -22,6 +22,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/pgtransport"
+	"github.com/digitaldrywood/detent/internal/testenv"
 	"github.com/digitaldrywood/detent/internal/testenv/pgtest"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -188,6 +189,222 @@ func TestRecoveryInterruptedMigration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRecoveryInterruptedConcurrentIndexMigration(t *testing.T) {
+	t.Parallel()
+	const earliestTarget int64 = 20261105191146
+	allFiles := hubMigrationFiles(t)
+	base := migrationsBeforeVersion(t, allFiles, earliestTarget)
+	template := pgtest.NewTemplate(func(ctx context.Context, db *sql.DB) error {
+		if _, err := db.ExecContext(ctx, postgres.RolesSQL()); err != nil {
+			return err
+		}
+		return nil
+	})
+	t.Cleanup(func() {
+		deadline, ok := t.Deadline()
+		if !ok {
+			t.Error("PostgreSQL recovery tests require a process deadline")
+			return
+		}
+		ctx, cancel := context.WithDeadline(context.WithoutCancel(t.Context()), deadline)
+		defer cancel()
+		if err := template.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, tc := range []struct {
+		name    string
+		version int64
+		index   string
+	}{
+		{
+			name:    "20261106233046 claim audit snapshot lookup",
+			version: 20261106233046,
+			index:   "runner_audit_dispositions_review_lookup",
+		},
+		{
+			name:    "20261105191146 audit disposition session lookup",
+			version: 20261105191146,
+			index:   "runner_audit_dispositions_session_idx",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			admin := template.Database(t)
+			migration := roleConnection(t, template, admin, postgres.MigrationRoleName)
+			before := base
+			if tc.version > earliestTarget {
+				before = migrationsBeforeVersion(t, allFiles, tc.version)
+			}
+			through := migrationsThroughVersion(t, allFiles, tc.version)
+			if err := postgres.Migrate(t.Context(), migration, before); err != nil {
+				t.Fatal(err)
+			}
+
+			admin.SetMaxOpenConns(2)
+			blocker, err := admin.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+			if err != nil {
+				t.Fatal(err)
+			}
+			released := false
+			releaseBlocker := func() {
+				if released {
+					return
+				}
+				released = true
+				_ = blocker.Rollback()
+			}
+			var rowCount int
+			if err := blocker.QueryRowContext(t.Context(), "SELECT count(*) FROM runner_audit_dispositions").Scan(&rowCount); err != nil {
+				releaseBlocker()
+				t.Fatal(err)
+			}
+
+			migrateCtx, cancelMigrate := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() {
+				done <- postgres.Migrate(migrateCtx, migration, through)
+			}()
+			joined := false
+			t.Cleanup(func() {
+				releaseBlocker()
+				cancelMigrate()
+				if !joined {
+					<-done
+				}
+			})
+
+			var buildPID int
+			testenv.WaitUntil(t, t.Context(), func() error {
+				var pid int
+				var phase string
+				err := admin.QueryRowContext(t.Context(), `SELECT pid, phase
+					FROM pg_stat_progress_create_index
+					WHERE datname = current_database()
+					  AND index_relid = to_regclass('public.' || $1)
+					  AND phase LIKE 'waiting for%'`, tc.index).Scan(&pid, &phase)
+				if err != nil {
+					return err
+				}
+				buildPID = pid
+				return nil
+			})
+
+			if _, err := admin.ExecContext(t.Context(), "SELECT pg_terminate_backend($1)", buildPID); err != nil {
+				t.Fatal(err)
+			}
+			releaseBlocker()
+			err = <-done
+			joined = true
+			cancelMigrate()
+			var terminated *pgconn.PgError
+			if !errors.As(err, &terminated) || terminated.Code != "57P01" {
+				t.Fatalf("interrupted concurrent index build: expected terminated session (57P01), got %v", err)
+			}
+
+			var exists, valid, ready bool
+			if err := admin.QueryRowContext(t.Context(), `SELECT true, i.indisvalid, i.indisready
+				FROM pg_index i
+				JOIN pg_class c ON c.oid = i.indexrelid
+				JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = 'public' AND c.relname = $1`, tc.index).Scan(&exists, &valid, &ready); err != nil {
+				t.Fatalf("expected invalid index %s after interruption: %v", tc.index, err)
+			}
+			if !exists || valid {
+				t.Fatalf("index %s after interruption: exists=%t valid=%t ready=%t, want exists=true valid=false", tc.index, exists, valid, ready)
+			}
+			var applied bool
+			if err := admin.QueryRowContext(t.Context(), "SELECT EXISTS(SELECT 1 FROM goose_db_version WHERE version_id = $1 AND is_applied)", tc.version).Scan(&applied); err != nil {
+				t.Fatal(err)
+			}
+			if applied {
+				t.Fatalf("interrupted migration %d should not be recorded as applied", tc.version)
+			}
+
+			if err := postgres.Migrate(t.Context(), migration, through); err != nil {
+				t.Fatalf("rerun after interrupted concurrent index build failed: %v", err)
+			}
+
+			if err := admin.QueryRowContext(t.Context(), `SELECT i.indisvalid, i.indisready
+				FROM pg_index i
+				JOIN pg_class c ON c.oid = i.indexrelid
+				JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = 'public' AND c.relname = $1`, tc.index).Scan(&valid, &ready); err != nil {
+				t.Fatalf("inspect recovered index %s: %v", tc.index, err)
+			}
+			if !valid || !ready {
+				t.Fatalf("recovered index %s: valid=%t ready=%t, want valid=true ready=true", tc.index, valid, ready)
+			}
+			if err := admin.QueryRowContext(t.Context(), "SELECT EXISTS(SELECT 1 FROM goose_db_version WHERE version_id = $1 AND is_applied)", tc.version).Scan(&applied); err != nil {
+				t.Fatal(err)
+			}
+			if !applied {
+				t.Fatalf("recovered migration %d not recorded as applied", tc.version)
+			}
+
+			ledger := hubPostgresMigrationLedger(t, admin)
+			if err := postgres.Migrate(t.Context(), migration, through); err != nil {
+				t.Fatalf("subsequent idempotent rerun failed: %v", err)
+			}
+			if got := hubPostgresMigrationLedger(t, admin); !reflect.DeepEqual(got, ledger) {
+				t.Fatalf("subsequent rerun changed migration ledger: got=%+v want=%+v", got, ledger)
+			}
+			if err := admin.QueryRowContext(t.Context(), `SELECT i.indisvalid, i.indisready
+				FROM pg_index i
+				JOIN pg_class c ON c.oid = i.indexrelid
+				JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = 'public' AND c.relname = $1`, tc.index).Scan(&valid, &ready); err != nil {
+				t.Fatalf("inspect index %s after second rerun: %v", tc.index, err)
+			}
+			if !valid || !ready {
+				t.Fatalf("index %s after second rerun: valid=%t ready=%t, want valid=true ready=true", tc.index, valid, ready)
+			}
+
+			runtime := roleConnection(t, template, admin, postgres.RuntimeRoleName)
+			repository, err := postgres.Open(t.Context(), postgres.Config{
+				Connection: runtime,
+				Pool:       postgres.PoolConfig{MaxConnections: 3, ServingConnections: 1, BackgroundConnections: 1},
+			}, through)
+			if err != nil {
+				t.Fatalf("open schema after recovery: %v", err)
+			}
+			if err := repository.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func migrationsBeforeVersion(t *testing.T, all fstest.MapFS, limit int64) fstest.MapFS {
+	t.Helper()
+	subset := fstest.MapFS{}
+	for name, file := range all {
+		version, err := strconv.ParseInt(strings.SplitN(name, "_", 2)[0], 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if version < limit {
+			subset[name] = file
+		}
+	}
+	return subset
+}
+
+func migrationsThroughVersion(t *testing.T, all fstest.MapFS, limit int64) fstest.MapFS {
+	t.Helper()
+	subset := fstest.MapFS{}
+	for name, file := range all {
+		version, err := strconv.ParseInt(strings.SplitN(name, "_", 2)[0], 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if version <= limit {
+			subset[name] = file
+		}
+	}
+	return subset
 }
 
 func recoveryPostgresVersion(t *testing.T, admin *sql.DB) int64 {
