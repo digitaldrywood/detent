@@ -1319,6 +1319,204 @@ describe("PrioritySettings", () => {
     ).toBeNull();
   });
 
+  it("does not announce unobserved rank when runner disappears on refresh", async () => {
+    const toastSpy = vi.spyOn(toastManager, "add");
+    harness({
+      onRoutingPut: () => new Response(JSON.stringify({ ok: true })),
+      onFleetGet: (callIndex, defaultResponse) => {
+        if (callIndex === 2) {
+          const response = defaultResponse();
+          return response.json().then((payload: FleetResponse) =>
+            new Response(
+              JSON.stringify({
+                ...payload,
+                runners: payload.runners.filter((r) => r.id !== "run_shared"),
+              }),
+            ),
+          );
+        }
+        return defaultResponse();
+      },
+    });
+
+    await screen.findByTestId("runner-assignment-run_shared");
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Priority override for Alpha on Shared Worker: Org order (#1)",
+      }),
+    );
+    const input = await screen.findByLabelText("Runner priority rank");
+    fireEvent.change(input, { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("runner-assignment-run_shared")).toBeNull();
+    });
+    expect(toastSpy).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("status", { name: "Scheduling status" }).textContent,
+    ).toBe("");
+  });
+
+  it("does not toast latest state on 409 when GET returns stale revision and announces observed override on reset", async () => {
+    const toastSpy = vi.spyOn(toastManager, "add");
+    let conflictOnce = true;
+    harness({
+      onRoutingPut: (runnerId, _body, defaultApply) => {
+        if (runnerId === "run_dedicated" && conflictOnce) {
+          conflictOnce = false;
+          return new Response(
+            JSON.stringify({ code: "revision_conflict", message: "conflict" }),
+            { status: 409 },
+          );
+        }
+        return defaultApply();
+      },
+      onFleetGet: (callIndex, defaultResponse) => {
+        if (callIndex === 3) {
+          const response = defaultResponse();
+          return response.json().then((payload: FleetResponse) =>
+            new Response(
+              JSON.stringify({
+                ...payload,
+                runners: payload.runners.map((runner) =>
+                  runner.id === "run_shared"
+                    ? {
+                        ...runner,
+                        revision: (runner.revision ?? 0) + 1,
+                        routing: {
+                          ...runner.routing!,
+                          project_ranks: { prj_beta: 7 },
+                        },
+                      }
+                    : runner,
+                ),
+              }),
+            ),
+          );
+        }
+        return defaultResponse();
+      },
+    });
+
+    await screen.findByTestId("runner-assignment-run_dedicated");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Remove Alpha from Alpha Dedicated" }),
+    );
+    await screen.findByText(
+      "Runner settings changed elsewhere and could not be reloaded. Refresh before trying again.",
+    );
+    expect(toastSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Priority override for Beta on Shared Worker: Override: 0",
+      }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Reset" }));
+
+    await waitFor(() => {
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "info",
+          title: "Beta priority override is now 7.",
+        }),
+      );
+    });
+    expect(
+      screen.getByRole("status", { name: "Scheduling status" }).textContent,
+    ).toContain("Beta priority override is now 7.");
+  });
+
+  it("keeps runner B's scope dialog open when runner A's delayed GET resolves after A's dialog was dismissed", async () => {
+    const user = userEvent.setup();
+    const deferredFleetA = createDeferredResponse();
+    let responseFleetA!: Response;
+    const runners = [
+      makeRunner({
+        id: "run_failover_a",
+        display_name: "Failover A",
+        routing: {
+          scope: "organization",
+          display_name: "Failover A",
+          tags: [],
+          state: "active",
+          capacity_limit: 4,
+          project_ids: [],
+          project_ranks: {},
+          project_capacity_limits: {},
+          isolation_tier: "sandbox",
+          host_services: [],
+          availability: { timezone: "", windows: [], hard_deadline: "" },
+        },
+      }),
+      makeRunner({
+        id: "run_failover_b",
+        display_name: "Failover B",
+        routing: {
+          scope: "organization",
+          display_name: "Failover B",
+          tags: [],
+          state: "active",
+          capacity_limit: 4,
+          project_ids: [],
+          project_ranks: {},
+          project_capacity_limits: {},
+          isolation_tier: "sandbox",
+          host_services: [],
+          availability: { timezone: "", windows: [], hard_deadline: "" },
+        },
+      }),
+    ];
+
+    harness({
+      runners,
+      onFleetGet: (callIndex, defaultResponse) => {
+        if (callIndex === 2) {
+          responseFleetA = defaultResponse();
+          return deferredFleetA.promise;
+        }
+        return defaultResponse();
+      },
+    });
+
+    await screen.findByTestId("runner-assignment-run_failover_a");
+
+    await user.click(
+      screen.getByRole("combobox", { name: "Scope for Failover A" }),
+    );
+    await user.click(
+      await screen.findByRole("option", { name: "Selected projects" }),
+    );
+    const dialogA = await screen.findByRole("dialog", {
+      name: "Select projects for Failover A",
+    });
+    await user.click(
+      within(dialogA).getByRole("button", { name: "Save scope" }),
+    );
+    await user.click(within(dialogA).getByRole("button", { name: "Cancel" }));
+
+    await user.click(
+      screen.getByRole("combobox", { name: "Scope for Failover B" }),
+    );
+    await user.click(
+      await screen.findByRole("option", { name: "Selected projects" }),
+    );
+    await screen.findByRole("dialog", {
+      name: "Select projects for Failover B",
+    });
+
+    await act(async () => {
+      deferredFleetA.resolve(responseFleetA);
+    });
+
+    expect(
+      screen.getByRole("dialog", { name: "Select projects for Failover B" }),
+    ).toBeTruthy();
+  });
+
   it("shows an error alert and retries on load failure", async () => {
     harness({ loadError: true });
 

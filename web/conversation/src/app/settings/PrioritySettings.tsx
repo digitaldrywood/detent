@@ -153,7 +153,7 @@ interface PriorityPageData {
 interface VerifyRankOverride {
   readonly projectId: string;
   readonly projectName: string;
-  readonly expectedRank: number;
+  readonly expectedRank: number | null;
 }
 
 interface PendingRetry {
@@ -349,29 +349,45 @@ export function PrioritySettings({
     });
   }
 
-  function reconcileStaleFromFleet(latestFleet: FleetResponse): void {
+  function reconcileStaleFromFleet(
+    latestFleet: FleetResponse,
+  ): ReadonlySet<string> {
     const currentStale = staleRunnersRef.current;
     const entries = Object.entries(currentStale);
-    if (entries.length === 0) return;
+    const reconciled = new Set<string>();
+    if (entries.length === 0) return reconciled;
 
     const remaining: Record<string, StaleRunnerState> = {};
-    const reconciledIds: string[] = [];
+    const clearedIds: string[] = [];
 
     for (const [runnerId, stale] of entries) {
       const updated = latestFleet.runners.find((runner) => runner.id === runnerId);
-      const reconciled =
-        !updated || (updated.revision ?? 0) >= stale.minRevision;
-      if (!reconciled) {
+      if (!updated) {
+        clearedIds.push(runnerId);
+        continue;
+      }
+      if ((updated.revision ?? 0) < stale.minRevision) {
         remaining[runnerId] = stale;
         continue;
       }
-      reconciledIds.push(runnerId);
+      reconciled.add(runnerId);
+      clearedIds.push(runnerId);
       if (stale.reason === "after-save") {
         if (stale.verifyRankOverride) {
           const { projectId, projectName, expectedRank } =
             stale.verifyRankOverride;
-          const persisted = updated?.routing?.project_ranks?.[projectId];
-          if (persisted === expectedRank) {
+          const persisted = updated.routing?.project_ranks?.[projectId];
+          if (expectedRank === null) {
+            if (persisted === undefined) {
+              if (stale.successMessage) {
+                setAnnouncement(stale.successMessage);
+              }
+            } else {
+              const actualNotice = `${projectName} priority override is now ${persisted}.`;
+              setAnnouncement(actualNotice);
+              toastManager.add({ type: "info", title: actualNotice });
+            }
+          } else if (persisted === expectedRank) {
             if (stale.successMessage) {
               setAnnouncement(stale.successMessage);
             }
@@ -392,11 +408,11 @@ export function PrioritySettings({
 
     staleRunnersRef.current = remaining;
     setStaleRunners(remaining);
-    if (reconciledIds.length > 0) {
+    if (clearedIds.length > 0) {
       setRunnerErrors((current) => {
         let changed = false;
         const next = { ...current };
-        for (const id of reconciledIds) {
+        for (const id of clearedIds) {
           if (id in next) {
             delete next[id];
             changed = true;
@@ -405,6 +421,7 @@ export function PrioritySettings({
         return changed ? next : current;
       });
     }
+    return reconciled;
   }
 
   async function refreshRankAndProjects(): Promise<{
@@ -427,21 +444,25 @@ export function PrioritySettings({
 
   async function refreshFleet(
     context: "after-save" | "after-conflict" | "manual",
-  ): Promise<{ readonly applied: boolean; readonly fleet: FleetResponse | null }> {
+  ): Promise<{
+    readonly applied: boolean;
+    readonly fleet: FleetResponse | null;
+    readonly reconciledRunners: ReadonlySet<string>;
+  }> {
     const gen = ++fleetGenRef.current;
     setRefreshingFleet(true);
     try {
       const latestFleet = await api.fleet();
       if (gen !== fleetGenRef.current) {
-        return { applied: false, fleet: null };
+        return { applied: false, fleet: null, reconciledRunners: new Set() };
       }
       setMergedData((current) => ({
         ...current,
         fleet: latestFleet,
       }));
-      reconcileStaleFromFleet(latestFleet);
+      const reconciledRunners = reconcileStaleFromFleet(latestFleet);
       setRefreshError("");
-      return { applied: true, fleet: latestFleet };
+      return { applied: true, fleet: latestFleet, reconciledRunners };
     } catch {
       if (gen === fleetGenRef.current) {
         if (context === "after-save") {
@@ -459,7 +480,7 @@ export function PrioritySettings({
           );
         }
       }
-      return { applied: false, fleet: null };
+      return { applied: false, fleet: null, reconciledRunners: new Set() };
     } finally {
       if (gen === fleetGenRef.current) {
         setRefreshingFleet(false);
@@ -628,12 +649,12 @@ export function PrioritySettings({
             },
           }));
           const refreshed = await refreshFleet("after-conflict");
-          if (refreshed.applied) {
+          if (refreshed.reconciledRunners.has(runnerId)) {
             toastManager.add({
               type: "info",
               title: "Runner settings changed elsewhere. Showing the latest state.",
             });
-          } else {
+          } else if (staleRunnersRef.current[runnerId]) {
             setRunnerErrors((current) => ({
               ...current,
               [runnerId]:
@@ -1109,11 +1130,17 @@ export function PrioritySettings({
                   busyRunners.has(scopeDialogRunner.id)
                 }
                 onClick={() => {
+                  if (!scopeDialogRunner) return;
+                  const targetRunnerId = scopeDialogRunner.id;
                   void applyRunnerUpdate(scopeDialogRetry.payload, {
                     successMessage: scopeDialogRetry.successMessage,
                     verifyRankOverride: scopeDialogRetry.verifyRankOverride,
                   }).then((ok) => {
-                    if (ok) setScopeDialogRunnerId(null);
+                    if (ok) {
+                      setScopeDialogRunnerId((current) =>
+                        current === targetRunnerId ? null : current,
+                      );
+                    }
                   });
                 }}
               >
@@ -1145,7 +1172,11 @@ export function PrioritySettings({
                       successMessage: `Updated ${runner.display_name} to serve ${selected.length} selected project${selected.length === 1 ? "" : "s"}.`,
                     },
                   ).then((ok) => {
-                    if (ok) setScopeDialogRunnerId(null);
+                    if (ok) {
+                      setScopeDialogRunnerId((current) =>
+                        current === runner.id ? null : current,
+                      );
+                    }
                   });
                 }}
               >
@@ -1668,15 +1699,11 @@ function RunnerAssignmentCard({
                       rank === null
                         ? `Cleared priority override for ${assignment.project.name} on ${runner.display_name}.`
                         : `Set priority override ${rank} for ${assignment.project.name} on ${runner.display_name}.`,
-                    ...(rank !== null
-                      ? {
-                          verifyRankOverride: {
-                            projectId: assignment.project.id,
-                            projectName: assignment.project.name,
-                            expectedRank: rank,
-                          },
-                        }
-                      : {}),
+                    verifyRankOverride: {
+                      projectId: assignment.project.id,
+                      projectName: assignment.project.name,
+                      expectedRank: rank,
+                    },
                   },
                 )
               }
