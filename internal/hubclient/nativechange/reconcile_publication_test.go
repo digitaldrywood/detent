@@ -21,15 +21,19 @@ import (
 func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name           string
-		moved          bool
-		missingDiff    bool
-		partialFailure bool
+		name                 string
+		moved                bool
+		missingDiff          bool
+		partialFailure       bool
+		staleAfterConfirmed  bool
+		confirmedPushDiverge bool
 	}{
 		{name: "committed_ref"},
 		{name: "moved_ref", moved: true},
 		{name: "missing_diff", missingDiff: true},
 		{name: "partial_failure_preserves_committed_checkpoint", partialFailure: true},
+		{name: "stale_replay_after_confirmed_pr_preserves_receipt", staleAfterConfirmed: true},
+		{name: "confirmed_push_replay_enforces_expected_head_on_diverged_ref", confirmedPushDiverge: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -78,6 +82,10 @@ func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 			if published == nil || published.ChangeID == "" || published.VersionID == "" {
 				t.Fatalf("expected published change, got %+v", published)
 			}
+			e.mu.Lock()
+			e.data.Handoff = nil
+			e.publication = nil
+			e.mu.Unlock()
 			if tc.missingDiff {
 				e.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) {
 					return tracker.AttemptDiffRequest{}, false
@@ -102,11 +110,21 @@ func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 						if err := opts.PublicationEffect(ctx, "git_push", "confirmed", pub); err != nil {
 							return workspace.GitHubPublication{}, err
 						}
-						if err := opts.PublicationEffect(ctx, "pr_create", "pending", pub); err != nil {
+						pendingPub := pub
+						pendingPub.External = tracker.ChangeExternalReference{}
+						if err := opts.PublicationEffect(ctx, "pr_create", "pending", pendingPub); err != nil {
 							return workspace.GitHubPublication{}, err
 						}
 					}
 					return workspace.GitHubPublication{}, errors.New("simulated PR create timeout")
+				}
+				if tc.confirmedPushDiverge {
+					if opts.PublicationEffect != nil {
+						if err := opts.PublicationEffect(ctx, "git_push", "confirmed", pub); err != nil {
+							return workspace.GitHubPublication{}, err
+						}
+					}
+					return workspace.GitHubPublication{}, errors.New("simulated interruption before PR lookup")
 				}
 				if opts.PublicationEffect != nil {
 					if err := opts.PublicationEffect(ctx, "git_push", "confirmed", pub); err != nil {
@@ -167,9 +185,19 @@ func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 				if recovery.Attempts[0].Handoff.ExternalEffect != "pr_create" || recovery.Attempts[0].Handoff.EffectState != "pending" {
 					t.Fatalf("Hub handoff %+v disagrees with local handoff %+v", recovery.Attempts[0].Handoff, e.data.Handoff)
 				}
+				prLookupErr := errors.New("simulated PR lookup failure on retry")
+				e.SetPublicationSource(func(ctx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
+					pub := workspace.GitHubPublication{Repository: nativeChangeRepository, BaseRef: "main", HeadSHA: version.HeadSHA, Branch: "detent/test", External: tracker.ChangeExternalReference{Provider: "github", ID: "42", URL: nativeChangeRepository + "/pull/42"}}
+					if opts.PublicationEffect != nil {
+						if err := opts.PublicationEffect(ctx, "git_push", "confirmed", pub); err != nil {
+							return workspace.GitHubPublication{}, err
+						}
+					}
+					return workspace.GitHubPublication{}, prLookupErr
+				})
 				retryErr := e.ReconcilePublication(t.Context(), checkpoint)
-				if !errors.Is(retryErr, runner.ErrNativeRecoveryRequired) {
-					t.Fatalf("second ReconcilePublication(partial_failure) = %v, want ErrNativeRecoveryRequired", retryErr)
+				if !errors.Is(retryErr, runner.ErrNativeRecoveryRequired) || !errors.Is(retryErr, prLookupErr) {
+					t.Fatalf("second ReconcilePublication(partial_failure) = %v, want ErrNativeRecoveryRequired wrapping prLookupErr", retryErr)
 				}
 				if e.data.Handoff == nil || e.data.Handoff.ExternalEffect != "pr_create" || e.data.Handoff.EffectState != "pending" {
 					t.Fatalf("second retry regressed local handoff to %+v", e.data.Handoff)
@@ -183,11 +211,59 @@ func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 				}
 				return
 			}
+			if tc.confirmedPushDiverge {
+				if !errors.Is(err, runner.ErrNativeRecoveryRequired) {
+					t.Fatalf("first ReconcilePublication(confirmed_push) = %v, want ErrNativeRecoveryRequired", err)
+				}
+				if e.data.Handoff == nil || e.data.Handoff.ExternalEffect != "git_push" || e.data.Handoff.EffectState != "confirmed" {
+					t.Fatalf("expected git_push/confirmed handoff after first call, got %+v", e.data.Handoff)
+				}
+				var retryOpts workspace.LandOptions
+				e.SetPublicationSource(func(_ context.Context, _ tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
+					retryOpts = opts
+					return workspace.GitHubPublication{}, &workspace.LandRefusal{Kind: workspace.LandRefusalHeadMoved, Reason: "remote ref diverged after push confirmation"}
+				})
+				retryErr := e.ReconcilePublication(t.Context(), checkpoint)
+				var refusal *workspace.LandRefusal
+				if !errors.Is(retryErr, runner.ErrNativeRecoveryRequired) || !errors.As(retryErr, &refusal) || refusal.Kind != workspace.LandRefusalHeadMoved {
+					t.Fatalf("second ReconcilePublication(diverged) = %v, want ErrNativeRecoveryRequired + LandRefusalHeadMoved", retryErr)
+				}
+				if !retryOpts.UnresolvedEffect || retryOpts.ExpectedPublicationHead != published.HeadSHA {
+					t.Fatalf("second ReconcilePublication passed UnresolvedEffect=%v ExpectedPublicationHead=%q, want true and %q", retryOpts.UnresolvedEffect, retryOpts.ExpectedPublicationHead, published.HeadSHA)
+				}
+				return
+			}
 			if err != nil || observedHead != published.HeadSHA {
 				t.Fatalf("ReconcilePublication(committed) = %v (observed=%q), want nil on %q", err, observedHead, published.HeadSHA)
 			}
 			if e.data.Handoff.UncertainForgeEffect() {
 				t.Fatalf("expected confirmed handoff after reconciliation, got %+v", e.data.Handoff)
+			}
+			if tc.staleAfterConfirmed {
+				prLookupErr := errors.New("simulated PR lookup failure on stale replay")
+				e.SetPublicationSource(func(ctx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
+					pub := workspace.GitHubPublication{Repository: nativeChangeRepository, BaseRef: "main", HeadSHA: version.HeadSHA, Branch: "detent/test", External: tracker.ChangeExternalReference{Provider: "github", ID: "42", URL: nativeChangeRepository + "/pull/42"}}
+					if opts.PublicationEffect != nil {
+						if err := opts.PublicationEffect(ctx, "git_push", "confirmed", pub); err != nil {
+							return workspace.GitHubPublication{}, err
+						}
+					}
+					return workspace.GitHubPublication{}, prLookupErr
+				})
+				if replayErr := e.ReconcilePublication(t.Context(), checkpoint); replayErr != nil {
+					t.Fatalf("stale replay after confirmed PR returned error = %v, want nil", replayErr)
+				}
+				if e.data.Handoff == nil || e.data.Handoff.ExternalEffect != "pr_create" || e.data.Handoff.EffectState != "confirmed" || e.data.Handoff.Publication == nil || e.publication == nil {
+					t.Fatalf("stale replay regressed local confirmed PR state: handoff=%+v pub=%+v", e.data.Handoff, e.publication)
+				}
+				recoveryAfterReplay, recErr := h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
+				if recErr != nil || len(recoveryAfterReplay.Attempts) == 0 || recoveryAfterReplay.Attempts[0].Handoff == nil {
+					t.Fatalf("Hub recovery after stale replay missing handoff: %+v, err=%v", recoveryAfterReplay.Attempts, recErr)
+				}
+				hHandoff := recoveryAfterReplay.Attempts[0].Handoff
+				if hHandoff.ExternalEffect != "pr_create" || hHandoff.EffectState != "confirmed" || hHandoff.Publication == nil {
+					t.Fatalf("stale replay regressed Hub confirmed PR handoff: %+v", hHandoff)
+				}
 			}
 		})
 	}

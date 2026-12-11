@@ -7,6 +7,7 @@ import (
 
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspace"
 )
 
 func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint tracker.NativeCheckpoint) error {
@@ -24,6 +25,12 @@ func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint t
 	if e.lastDiff == nil || e.lastDiff.HeadSHA != checkpoint.HeadSHA {
 		return fmt.Errorf("%w: publication reconciliation requires a verified diff matching checkpoint head", runner.ErrNativeRecoveryRequired)
 	}
+	if confirmedPRMatchesCheckpoint(e.data.Handoff, checkpoint) {
+		if e.publication == nil {
+			e.publication = e.data.Handoff.Publication
+		}
+		return nil
+	}
 	change := &runner.NativeChange{
 		Changed:   true,
 		ChangeID:  checkpoint.Change.ChangeID,
@@ -34,9 +41,22 @@ func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint t
 	previousHandoff := e.data.Handoff
 	previousRecovered := e.recoveredSource
 	previousPublication := e.publication
+	previousSource := e.publicationSource
 	cpCopy := checkpoint
 	refCopy := *checkpoint.Change
-	if !handoffAdvancesCheckpoint(e.data.Handoff, checkpoint) {
+	if confirmedPushMatchesCheckpoint(e.data.Handoff, checkpoint) {
+		expectedHead := e.data.Handoff.HeadSHA
+		e.publicationSource = func(ctx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
+			opts.UnresolvedEffect = true
+			if opts.ExpectedPublicationHead == "" {
+				opts.ExpectedPublicationHead = expectedHead
+			}
+			return previousSource(ctx, version, opts)
+		}
+		defer func() {
+			e.publicationSource = previousSource
+		}()
+	} else if !handoffAdvancesCheckpoint(e.data.Handoff, checkpoint) {
 		e.data.Handoff = &cpCopy
 	}
 	e.recoveredSource = &refCopy
@@ -61,6 +81,26 @@ func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint t
 	return nil
 }
 
+func confirmedPRMatchesCheckpoint(current *tracker.NativeCheckpoint, incoming tracker.NativeCheckpoint) bool {
+	if current == nil || current.Change == nil || incoming.Change == nil || current.Publication == nil {
+		return false
+	}
+	if *current.Change != *incoming.Change || current.HeadSHA != incoming.HeadSHA {
+		return false
+	}
+	return current.ExternalEffect == "pr_create" && current.EffectState == "confirmed" && current.EffectID == current.Publication.EffectID("pr_create")
+}
+
+func confirmedPushMatchesCheckpoint(current *tracker.NativeCheckpoint, incoming tracker.NativeCheckpoint) bool {
+	if current == nil || current.Change == nil || incoming.Change == nil {
+		return false
+	}
+	if *current.Change != *incoming.Change || current.HeadSHA != incoming.HeadSHA {
+		return false
+	}
+	return current.ExternalEffect == "git_push" && current.EffectState == "confirmed" && incoming.ExternalEffect == "git_push" && incoming.UncertainForgeEffect()
+}
+
 func handoffAdvancesCheckpoint(current *tracker.NativeCheckpoint, incoming tracker.NativeCheckpoint) bool {
 	if current == nil || current.Change == nil || incoming.Change == nil {
 		return false
@@ -68,8 +108,5 @@ func handoffAdvancesCheckpoint(current *tracker.NativeCheckpoint, incoming track
 	if *current.Change != *incoming.Change || current.HeadSHA != incoming.HeadSHA {
 		return false
 	}
-	if current.ExternalEffect == "pr_create" && current.UncertainForgeEffect() && incoming.ExternalEffect == "git_push" {
-		return true
-	}
-	return current.ExternalEffect == incoming.ExternalEffect && current.EffectState == "confirmed" && incoming.UncertainForgeEffect()
+	return current.ExternalEffect == "pr_create" && current.UncertainForgeEffect() && incoming.ExternalEffect == "git_push"
 }
