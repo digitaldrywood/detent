@@ -104,26 +104,13 @@ describe("Composer", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  // The issue page mounts two composers — the conversation panel's Message box
-  // and the comment box under the issue — and the second attaches after the
-  // first, once the issue body's data lands. A composer whose initial editor
-  // state carried a selection took the caret at that moment: Lexical
-  // reconciles the state's selection into the document when it attaches the
-  // root element, and a DOM selection inside a `contenteditable` moves the
-  // browser's focus into it, with no `focus()` call anywhere. Keystrokes
-  // dispatched before the focus came back landed in the wrong box, which is
-  // how a draft lost a run of characters out of its middle.
   it("claims no caret when it mounts, so a late composer cannot steal one", () => {
     const { textarea } = setup();
     expect(composerCaret(textarea)).toBeNull();
   });
 
-  // The caret is asked for, not assumed: `autoFocus` is the ask, and it lands
-  // where a click at the end of the prompt would.
   it("takes the caret when it is asked to, at the end of the prompt", async () => {
     const { textarea } = setup({ autoFocus: true, value: "Hello" });
-    // `AutoFocusPlugin` focuses in a passive effect and Lexical commits the
-    // selection on the next tick, so the caret is read after both have run.
     await act(async () => {});
     expect(composerCaret(textarea)).toEqual({ offset: 5, collapsed: true });
   });
@@ -149,8 +136,13 @@ describe("Composer", () => {
     fireEvent.keyDown(textarea, { key: "Enter" });
     expect(onSend).not.toHaveBeenCalled();
     fireEvent.compositionEnd(textarea);
-    fireEvent.keyDown(textarea, { key: "Enter" });
-    expect(onSend).toHaveBeenCalledTimes(1);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1000);
+    try {
+      fireEvent.keyDown(textarea, { key: "Enter" });
+      expect(onSend).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("does not send when the key event reports isComposing", async () => {
