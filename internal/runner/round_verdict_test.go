@@ -2210,3 +2210,139 @@ func TestReviewContinuationInvalidatesViaLivePhaseReceiptsWhenReviewDisabled(t *
 		t.Fatal("runExecution() did not schedule implementation when live PhaseReceipts returned implement with review disabled")
 	}
 }
+
+type boundedClaimRefreshExec struct {
+	*reviewContinuationTestExecution
+	refreshedRecovery tracker.NativeRecovery
+	refreshCalls      int
+}
+
+func (e *boundedClaimRefreshExec) RefreshRecovery(context.Context) (tracker.NativeRecovery, error) {
+	e.refreshCalls++
+	return e.refreshedRecovery, nil
+}
+
+func TestPrepareRecoveryAndPolicyHydratesCleanBoundedClaimAndRetainsResumablePhase(t *testing.T) {
+	t.Parallel()
+	const head = "1111111111111111111111111111111111111111"
+	publishedAt := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	cfg := config.Default()
+	cfg.Gate.AutomatedReview = gate.AutomatedReviewRequired
+	cfg.Gate.Validator.Enabled = true
+	contract, err := cfg.PolicyIssueContract()
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc := "## Acceptance Criteria\n- Criterion A\n"
+	rev, err := progresscheck.CriteriaRevision(contract.AcceptanceCriteria(desc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseRecovery := tracker.NativeRecovery{
+		Issue:  tracker.NativeIssue{Body: desc},
+		Change: &tracker.NativeChangeReference{ChangeID: "chg-1", VersionID: "ver-1", HeadSHA: head},
+		ChangeDetail: &tracker.ChangeDetail{
+			Change: tracker.ChangeRequest{ID: "chg-1", CurrentVersion: "ver-1"},
+			Versions: []tracker.ChangeVersion{
+				{ID: "ver-1", ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: head, AttemptID: "att-1"}, CreatedAt: publishedAt},
+			},
+		},
+		Read: &tracker.NativeRecoveryRead{
+			Omitted: []string{"command_output", "change_detail.reviews", "change_detail.checks", "change_detail.discussion"},
+		},
+	}
+	baseRecovery.Attempts = []tracker.NativeAttempt{
+		{
+			NativeRunData: tracker.NativeRunData{
+				AttemptID: "att-1",
+				Handoff: &tracker.NativeCheckpoint{
+					HeadSHA: head,
+					Change:  &tracker.NativeChangeReference{ChangeID: "chg-1", VersionID: "ver-1", HeadSHA: head},
+				},
+				Steps: []tracker.NativeStepReceipt{
+					{
+						Step:           "agent_turn",
+						Source:         tracker.NativeCheckpoint{HeadSHA: head, Change: &tracker.NativeChangeReference{ChangeID: "chg-1", VersionID: "ver-1", HeadSHA: head}},
+						ReviewState:    tracker.NativeStepReviewState(baseRecovery),
+						ReviewEpoch:    tracker.NativeStepReviewEpoch(baseRecovery),
+						CompletionBody: "```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```",
+						CompletedAt:    publishedAt,
+					},
+				},
+			},
+			Status: "failed",
+		},
+	}
+
+	cases := []struct {
+		name             string
+		refreshedOmitted []string
+		wantTurnRecovery bool
+	}{
+		{
+			name:             "clean_bounded_claim_retains_resumable_phase",
+			refreshedOmitted: []string{"command_output", "change_detail.checks"},
+			wantTurnRecovery: true,
+		},
+		{
+			name:             "omitted_issue_discussion_invalidates_resumable_phase",
+			refreshedOmitted: []string{"command_output", "change_detail.checks", "discussion"},
+			wantTurnRecovery: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			refreshed := baseRecovery
+			refreshed.Read = &tracker.NativeRecoveryRead{Omitted: append([]string(nil), tc.refreshedOmitted...)}
+			exec := &boundedClaimRefreshExec{
+				reviewContinuationTestExecution: &reviewContinuationTestExecution{
+					testExecution: &testExecution{recovery: baseRecovery},
+					previous: &progresscheck.RoundVerdict{
+						RoundInput: progresscheck.RoundInput{CriteriaRevision: rev, HeadSHA: head},
+						AttemptID:  "att-1",
+					},
+				},
+				refreshedRecovery: refreshed,
+			}
+			r, err := NewRunner(Dependencies{
+				Workflow:     config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+				Workspace:    &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Branch: "detent/example"}},
+				AgentBackend: &roundVerdictTestAgent{response: "implemented"},
+				Logger:       slog.New(slog.DiscardHandler),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := &runnerRun{
+				r:        r,
+				workflow: config.Workflow{Config: cfg, Prompt: "Complete the issue"},
+				mode:     RunModeImplement,
+				req: RunRequest{
+					Mode:          RunModeImplement,
+					Execution:     exec,
+					Issue:         connector.Issue{ID: "wi_1", Identifier: "prj_example#1", State: "In Progress", Description: desc},
+					phaseReceipts: true,
+					phaseContinuation: &tracker.NativePhaseContinuation{
+						NextPhase: "validate",
+						LastPushed: &tracker.NativePhaseReceipt{
+							Phase:     RunModeImplement,
+							AttemptID: "att-1",
+							HeadSHA:   head,
+						},
+					},
+				},
+			}
+			_, done, err := run.prepareRecoveryAndPolicy(t.Context())
+			if err != nil || done {
+				t.Fatalf("prepareRecoveryAndPolicy() = (done=%v, err=%v), want (false, nil)", done, err)
+			}
+			if exec.refreshCalls != 1 {
+				t.Fatalf("RefreshRecovery calls = %d, want 1", exec.refreshCalls)
+			}
+			if (run.turnRecovery != nil) != tc.wantTurnRecovery {
+				t.Fatalf("turnRecovery != nil is %v, want %v", run.turnRecovery != nil, tc.wantTurnRecovery)
+			}
+		})
+	}
+}

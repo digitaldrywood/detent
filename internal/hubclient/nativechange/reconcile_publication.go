@@ -36,7 +36,9 @@ func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint t
 	previousPublication := e.publication
 	cpCopy := checkpoint
 	refCopy := *checkpoint.Change
-	e.data.Handoff = &cpCopy
+	if !handoffAdvancesCheckpoint(e.data.Handoff, checkpoint) {
+		e.data.Handoff = &cpCopy
+	}
 	e.recoveredSource = &refCopy
 	e.publication = nil
 	err := e.preparePRPublication(ctx, change)
@@ -57,4 +59,17 @@ func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint t
 		return fmt.Errorf("%w: remote publication reconciliation did not confirm ref", runner.ErrNativeRecoveryRequired)
 	}
 	return nil
+}
+
+func handoffAdvancesCheckpoint(current *tracker.NativeCheckpoint, incoming tracker.NativeCheckpoint) bool {
+	if current == nil || current.Change == nil || incoming.Change == nil {
+		return false
+	}
+	if *current.Change != *incoming.Change || current.HeadSHA != incoming.HeadSHA {
+		return false
+	}
+	if current.ExternalEffect == "pr_create" && current.UncertainForgeEffect() && incoming.ExternalEffect == "git_push" {
+		return true
+	}
+	return current.ExternalEffect == incoming.ExternalEffect && current.EffectState == "confirmed" && incoming.UncertainForgeEffect()
 }

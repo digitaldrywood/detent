@@ -167,6 +167,20 @@ func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 				if recovery.Attempts[0].Handoff.ExternalEffect != "pr_create" || recovery.Attempts[0].Handoff.EffectState != "pending" {
 					t.Fatalf("Hub handoff %+v disagrees with local handoff %+v", recovery.Attempts[0].Handoff, e.data.Handoff)
 				}
+				retryErr := e.ReconcilePublication(t.Context(), checkpoint)
+				if !errors.Is(retryErr, runner.ErrNativeRecoveryRequired) {
+					t.Fatalf("second ReconcilePublication(partial_failure) = %v, want ErrNativeRecoveryRequired", retryErr)
+				}
+				if e.data.Handoff == nil || e.data.Handoff.ExternalEffect != "pr_create" || e.data.Handoff.EffectState != "pending" {
+					t.Fatalf("second retry regressed local handoff to %+v", e.data.Handoff)
+				}
+				recoveryAfterRetry, recErr := h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
+				if recErr != nil || len(recoveryAfterRetry.Attempts) == 0 || recoveryAfterRetry.Attempts[0].Handoff == nil {
+					t.Fatalf("Hub recovery after second retry missing handoff: %+v, err=%v", recoveryAfterRetry.Attempts, recErr)
+				}
+				if recoveryAfterRetry.Attempts[0].Handoff.ExternalEffect != "pr_create" || recoveryAfterRetry.Attempts[0].Handoff.EffectState != "pending" {
+					t.Fatalf("second retry regressed Hub handoff to %+v", recoveryAfterRetry.Attempts[0].Handoff)
+				}
 				return
 			}
 			if err != nil || observedHead != published.HeadSHA {

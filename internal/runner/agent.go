@@ -1616,16 +1616,22 @@ func restoreRunWorkspaceCheckpoint(req RunRequest, runWorkspace workspace.Backen
 }
 
 func nativeRunRecovery(req RunRequest, mode string, gateCommand string) (*tracker.NativeAttempt, *tracker.NativeAttempt, bool) {
+	if req.Execution == nil || mode != RunModeImplement {
+		return nil, nil, false
+	}
+	return nativeRunRecoveryWith(req.Execution.Recovery(), mode, gateCommand)
+}
+
+func nativeRunRecoveryWith(recovery tracker.NativeRecovery, mode string, gateCommand string) (*tracker.NativeAttempt, *tracker.NativeAttempt, bool) {
 	var reviewRecovery *tracker.NativeAttempt
 	repairResume := false
 	var turnRecovery *tracker.NativeAttempt
-	if req.Execution != nil && mode == RunModeImplement {
-		recovery := req.Execution.Recovery()
+	if mode == RunModeImplement {
 		reviewRecovery = nativeReviewResumeAttempt(recovery, gateCommand)
 		repairResume = reviewRecovery != nil && recovery.ChangeDetail != nil && len(changerequest.IndependentRepairDependencies(*recovery.ChangeDetail)) != 0
 		if reviewRecovery == nil {
-			turnRecovery = nativeTurnResumeAttempt(req.Execution.Recovery())
-			repairResume = turnRecovery != nil && nativeIndependentGateResume(req.Execution.Recovery())
+			turnRecovery = nativeTurnResumeAttempt(recovery)
+			repairResume = turnRecovery != nil && nativeIndependentGateResume(recovery)
 		}
 	}
 	return reviewRecovery, turnRecovery, repairResume
@@ -1707,6 +1713,7 @@ type runnerRun struct {
 	nativeLanding             bool
 	retainedLanding           bool
 	landingTarget             NativeLandingTarget
+	refreshedRecovery         *tracker.NativeRecovery
 	workerGitHub              workergithub.Policy
 	legacyPublishedSource     bool
 	nativeImplement           bool
@@ -1981,8 +1988,31 @@ func (s *runnerRun) reconcileReleaseDelivery(ctx context.Context) (RunResult, bo
 	return RunResult{}, false, nil
 }
 
-func (s *runnerRun) mustScheduleImplementation(ctx context.Context) (bool, error) {
+func (s *runnerRun) hydratedRecovery(ctx context.Context) (tracker.NativeRecovery, error) {
+	if s.refreshedRecovery != nil {
+		return *s.refreshedRecovery, nil
+	}
 	recovery := s.req.Execution.Recovery()
+	if recoveryOmitsChangeFeedback(recovery.Read) {
+		if refresher, ok := s.req.Execution.(interface {
+			RefreshRecovery(context.Context) (tracker.NativeRecovery, error)
+		}); ok {
+			refreshed, err := refresher.RefreshRecovery(ctx)
+			if err != nil {
+				return tracker.NativeRecovery{}, err
+			}
+			s.refreshedRecovery = &refreshed
+			return refreshed, nil
+		}
+	}
+	return recovery, nil
+}
+
+func (s *runnerRun) mustScheduleImplementation(ctx context.Context) (bool, error) {
+	recovery, err := s.hydratedRecovery(ctx)
+	if err != nil {
+		return false, err
+	}
 	landingNeedsWork := s.req.NativeLandingRework != nil || phaserecovery.LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != ""
 	since, reusedHead, reusedAttemptID := s.reusedSourceBinding(recovery)
 	criteriaChanged, err := s.reusedSourceCriteriaChanged(ctx, recovery.Issue.Body, reusedHead, reusedAttemptID)
@@ -1990,6 +2020,13 @@ func (s *runnerRun) mustScheduleImplementation(ctx context.Context) (bool, error
 		return false, err
 	}
 	return phaserecovery.MustImplement(recovery, since, s.repairResume, landingNeedsWork, criteriaChanged), nil
+}
+
+func recoveryOmitsChangeFeedback(read *tracker.NativeRecoveryRead) bool {
+	if read == nil {
+		return false
+	}
+	return slices.Contains(read.Omitted, "change_detail.discussion") || slices.Contains(read.Omitted, "change_detail.reviews")
 }
 
 func (s *runnerRun) mustScheduleImplementationForContinuation(ctx context.Context, source tracker.NativeChangeReference) (bool, error) {
@@ -2181,7 +2218,10 @@ func (s *runnerRun) prepareRecoveryAndPolicy(ctx context.Context) (RunResult, bo
 	s.legacyPublishedSource = s.mode == RunModeImplement && !s.req.phaseReceipts && s.req.phaseContinuation != nil
 	s.publicationRecovery = s.req.publicationRecovery(s.mode)
 	if s.req.phaseReceipts && s.mode == RunModeImplement {
-		recovery := s.req.Execution.Recovery()
+		recovery, err := s.hydratedRecovery(ctx)
+		if err != nil {
+			return RunResult{}, false, err
+		}
 		continuation := s.req.phaseContinuation
 		if s.req.NativeLandingRework == nil {
 			s.phaseSource = continuation.LastPushed
@@ -2191,6 +2231,12 @@ func (s *runnerRun) prepareRecoveryAndPolicy(ctx context.Context) (RunResult, bo
 			s.turnRecovery = nativePhaseTurnResumeAttempt(recovery, *s.phaseSource)
 		}
 		s.req.ResumeState = store.AgentResumeState{}
+	} else if s.mode == RunModeImplement && s.req.Execution != nil {
+		recovery, err := s.hydratedRecovery(ctx)
+		if err != nil {
+			return RunResult{}, false, err
+		}
+		s.reviewRecovery, s.turnRecovery, s.repairResume = nativeRunRecoveryWith(recovery, s.mode, gate.Effective(s.workflow.Config.Gate).Run)
 	} else {
 		s.reviewRecovery, s.turnRecovery, s.repairResume = nativeRunRecovery(s.req, s.mode, gate.Effective(s.workflow.Config.Gate).Run)
 	}
