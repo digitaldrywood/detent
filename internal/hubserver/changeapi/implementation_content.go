@@ -74,6 +74,36 @@ func implementationEvidenceIDs(scope hubscope.NativeScope, request tracker.Publi
 	return implementationEvidenceRequest{ids: ids, explicit: explicit}, nil
 }
 
+func mergeAttemptEvidenceIDs(req implementationEvidenceRequest, records []attachmentstore.Record) (implementationEvidenceRequest, error) {
+	if len(records) == 0 {
+		return req, nil
+	}
+	explicit := make(map[string]bool, len(req.explicit)+len(records))
+	for id := range req.explicit {
+		explicit[id] = true
+	}
+	ids := slices.Clone(req.ids)
+	for _, record := range records {
+		id := record.Metadata.ID
+		if id == "" {
+			continue
+		}
+		explicit[id] = true
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	if len(explicit)+1 > changerequest.MaxArtifacts {
+		return implementationEvidenceRequest{}, hubapi.NativePublicInvalid("At most 64 artifact references are permitted")
+	}
+	for _, id := range ids {
+		if _, valid := attachment.URIReference("attachment:"+id, "", ""); !valid {
+			return implementationEvidenceRequest{}, hubapi.NativePublicInvalid("Invalid implementation evidence attachment identity")
+		}
+	}
+	return implementationEvidenceRequest{ids: ids, explicit: explicit}, nil
+}
+
 type implementationEvidence struct {
 	artifact tracker.ChangeArtifact
 	capture  tracker.ChangeEvidenceCapture

@@ -107,6 +107,19 @@ func (s *VersionPublication) PublishChangeVersionRecordCommand(ctx context.Conte
 	var evidence implementationAttachments
 	var callerArtifacts []tracker.ChangeArtifact
 	if err := s.deps.Repository.ReadTenant(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+		if sourceRun != nil && sourceRun.diff != nil && sourceRun.authority.Event.Data.Identity != nil {
+			role := sourceRun.authority.Event.Data.Identity.Role
+			if role == "code" || role == "rework" {
+				records, err := r.AttachmentEvidence(ctx, scope.Project, change.WorkItemID, request.AttemptID, changerequest.MaxArtifacts)
+				if err != nil {
+					return err
+				}
+				evidenceReq, err = mergeAttemptEvidenceIDs(evidenceReq, records)
+				if err != nil {
+					return err
+				}
+			}
+		}
 		if len(evidenceReq.ids) > 0 {
 			var err error
 			evidence, err = readImplementationEvidence(ctx, scope, change.WorkItemID, evidenceReq, r.Attachment)

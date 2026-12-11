@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -746,7 +747,7 @@ func (a *nativeArtifacts) checkPendingUploadsLocked(ctx context.Context, native 
 	return nil
 }
 
-func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *api.NativeClient, attemptID, spoolDir string) error {
+func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *api.NativeClient, attemptID, spoolDir string, bestEffortLogs bool) error {
 	refs, err := native.AttemptArtifacts(ctx, tracker.NativeWorkItemID(a.reservation.WorkItemID), a.reservation.AttemptID)
 	if err != nil {
 		return fmt.Errorf("read artifact receipts: %w", err)
@@ -758,6 +759,11 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 			continue
 		}
 		if ref.ServiceID != a.reservation.ServiceID {
+			if bestEffortLogs && ref.Kind == "log" {
+				slog.Warn("best-effort log artifact receipt service mismatch skipped", "artifact_id", ref.ArtifactID, "service_id", ref.ServiceID)
+				a.incomplete = true
+				continue
+			}
 			return fmt.Errorf("reconcile artifact %s: receipt service %s does not match configured service %s: %w", ref.ArtifactID, ref.ServiceID, a.reservation.ServiceID, artifact.ErrConflict)
 		}
 		switch ref.Kind {
@@ -771,28 +777,44 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 			}
 		}
 	}
-	if err := a.checkPendingUploadsLocked(ctx, native, "log", "diff"); err != nil {
+	if err := a.checkPendingUploadsLocked(ctx, native, "diff"); err != nil {
 		return err
 	}
-	if len(logRefs) > 0 || a.log.ArtifactID != "" {
-		u, err := a.client.Reserve(ctx, a.reservation)
-		if err != nil {
-			return fmt.Errorf("reserve log artifact: %w", err)
-		}
-		if !artifact.ValidID(u.ArtifactID, "artifact") || !uploadMatchesReservation(u, a.reservation) {
-			return fmt.Errorf("verify log artifact reservation: %w", artifact.ErrIntegrity)
-		}
-		if a.log.ArtifactID != "" && u.ArtifactID != a.log.ArtifactID {
-			return fmt.Errorf("reconcile log artifact %s: reservation does not match existing upload %s: %w", u.ArtifactID, a.log.ArtifactID, artifact.ErrConflict)
-		}
-		ref, ok := logRefs[u.ArtifactID]
-		if len(logRefs) > 0 && (!ok || len(logRefs) > 1) {
-			return fmt.Errorf("reconcile log artifact %s: reservation does not match acknowledged receipt: %w", u.ArtifactID, artifact.ErrConflict)
-		}
-		if err := a.reconcileLogUploadLocked(ctx, native, u, ref, ok, spoolDir); err != nil {
+	if err := a.reconcileLogWithHubLocked(ctx, native, logRefs, spoolDir); err != nil {
+		if !bestEffortLogs {
 			return err
 		}
+		slog.Warn("best-effort log artifact reconciliation skipped", "artifact_id", a.log.ArtifactID, "error", err)
+		a.incomplete = true
 	}
+	return a.reconcileDiffWithHubLocked(ctx, native, attemptID, diffRefs)
+}
+
+func (a *nativeArtifacts) reconcileLogWithHubLocked(ctx context.Context, native *api.NativeClient, logRefs map[string]artifact.Reference, spoolDir string) error {
+	if err := a.checkPendingUploadsLocked(ctx, native, "log"); err != nil {
+		return err
+	}
+	if len(logRefs) == 0 && a.log.ArtifactID == "" {
+		return nil
+	}
+	u, err := a.client.Reserve(ctx, a.reservation)
+	if err != nil {
+		return fmt.Errorf("reserve log artifact: %w", err)
+	}
+	if !artifact.ValidID(u.ArtifactID, "artifact") || !uploadMatchesReservation(u, a.reservation) {
+		return fmt.Errorf("verify log artifact reservation: %w", artifact.ErrIntegrity)
+	}
+	if a.log.ArtifactID != "" && u.ArtifactID != a.log.ArtifactID {
+		return fmt.Errorf("reconcile log artifact %s: reservation does not match existing upload %s: %w", u.ArtifactID, a.log.ArtifactID, artifact.ErrConflict)
+	}
+	ref, ok := logRefs[u.ArtifactID]
+	if len(logRefs) > 0 && (!ok || len(logRefs) > 1) {
+		return fmt.Errorf("reconcile log artifact %s: reservation does not match acknowledged receipt: %w", u.ArtifactID, artifact.ErrConflict)
+	}
+	return a.reconcileLogUploadLocked(ctx, native, u, ref, ok, spoolDir)
+}
+
+func (a *nativeArtifacts) reconcileDiffWithHubLocked(ctx context.Context, native *api.NativeClient, attemptID string, diffRefs map[string]artifact.Reference) error {
 	if len(diffRefs) > 0 || a.diff.ArtifactID != "" {
 		r := a.reservation
 		r.Kind, r.Key = "diff", attemptID+":diff"
@@ -862,7 +884,7 @@ func (a *nativeArtifacts) reconcileWithHubLocked(ctx context.Context, native *ap
 	return nil
 }
 
-func reconcileUnconfiguredArtifacts(ctx context.Context, native *api.NativeClient, scope artifact.Scope) error {
+func reconcileUnconfiguredArtifacts(ctx context.Context, native *api.NativeClient, scope artifact.Scope, bestEffortLogs bool) error {
 	if scope.WorkItemID == "" || scope.AttemptID == "" {
 		return nil
 	}
@@ -871,7 +893,7 @@ func reconcileUnconfiguredArtifacts(ctx context.Context, native *api.NativeClien
 		return fmt.Errorf("read artifact receipts: %w", err)
 	}
 	for _, ref := range refs {
-		if ref.Scope != scope || ref.Kind != "log" && ref.Kind != "diff" {
+		if ref.Scope != scope || ref.Kind != "diff" && (bestEffortLogs || ref.Kind != "log") {
 			continue
 		}
 		return fmt.Errorf("reconcile artifact %s on service %s: artifact service unavailable: %w", ref.ArtifactID, ref.ServiceID, artifact.ErrMissing)
@@ -881,7 +903,7 @@ func reconcileUnconfiguredArtifacts(ctx context.Context, native *api.NativeClien
 		return fmt.Errorf("read pending artifact uploads: %w", err)
 	}
 	for _, upload := range pending {
-		if upload.Scope != scope || upload.Kind != "log" && upload.Kind != "diff" {
+		if upload.Scope != scope || upload.Kind != "diff" && (bestEffortLogs || upload.Kind != "log") {
 			continue
 		}
 		return fmt.Errorf("reconcile pending %s artifact on service %s: artifact service unavailable: %w", upload.Kind, upload.ServiceID, artifact.ErrMissing)
@@ -962,7 +984,7 @@ func (e *nativeExecution) reconcileArtifacts(ctx context.Context) error {
 			WorkItemID:     string(e.claim.lease.WorkItemID),
 			RunID:          e.data.RunID,
 			AttemptID:      e.data.AttemptID,
-		})
+		}, false)
 	}
 	if diffErr == nil && a.base == "" && diffBase != "" {
 		a.base = diffBase
@@ -970,7 +992,7 @@ func (e *nativeExecution) reconcileArtifacts(ctx context.Context) error {
 	if a.head == "" && diffHead != "" {
 		a.head = diffHead
 	}
-	if err := a.reconcileWithHubLocked(ctx, native, e.data.AttemptID, a.directory); err != nil {
+	if err := a.reconcileWithHubLocked(ctx, native, e.data.AttemptID, a.directory, false); err != nil {
 		return err
 	}
 	if a.log.State != "complete" {
@@ -1022,7 +1044,7 @@ func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string
 				WorkItemID:     string(e.claim.lease.WorkItemID),
 				RunID:          e.data.RunID,
 				AttemptID:      e.data.AttemptID,
-			})
+			}, false)
 		}
 		return nil
 	}
@@ -1081,7 +1103,7 @@ func (e *nativeExecution) PrepareArtifacts(ctx context.Context, directory string
 	} else {
 		return err
 	}
-	if err := a.reconcileWithHubLocked(ctx, native, e.data.AttemptID, spoolDir); err != nil {
+	if err := a.reconcileWithHubLocked(ctx, native, e.data.AttemptID, spoolDir, false); err != nil {
 		return err
 	}
 	if recovered && a.log.State != "complete" {
@@ -1191,7 +1213,8 @@ func (a *nativeArtifacts) flush(ctx context.Context, native *api.NativeClient, f
 		}
 	}
 	if a.logPendingSpool {
-		return fmt.Errorf("reconcile log artifact %s: unacknowledged verified objects without local spool: %w", a.log.ArtifactID, artifact.ErrConflict)
+		slog.Warn("best-effort log artifact spool missing on finalize", "artifact_id", a.log.ArtifactID)
+		a.incomplete = true
 	}
 	if a.log.State == "complete" || a.log.State == "interrupted" {
 		if a.directory == "" {
@@ -1272,6 +1295,65 @@ func (a *nativeArtifacts) flush(ctx context.Context, native *api.NativeClient, f
 	return nil
 }
 
+func (a *nativeArtifacts) finalizeLogLocked(ctx context.Context, native *api.NativeClient, expected int, bestEffort bool) error {
+	if a.logPendingSpool {
+		if !bestEffort {
+			return fmt.Errorf("reconcile log artifact %s: unacknowledged verified objects without local spool: %w", a.log.ArtifactID, artifact.ErrConflict)
+		}
+		slog.Warn("best-effort log artifact spool missing on finalize", "artifact_id", a.log.ArtifactID)
+		a.incomplete = true
+		return nil
+	}
+	if a.client == nil {
+		return nil
+	}
+	if err := a.flush(ctx, native, true); err != nil {
+		if !errors.Is(err, artifact.ErrQuota) {
+			if !bestEffort {
+				return err
+			}
+			slog.Warn("best-effort log artifact flush failed", "artifact_id", a.log.ArtifactID, "error", err)
+			a.incomplete = true
+			return nil
+		}
+		a.incomplete = true
+	}
+	if (a.log.State == "complete" || a.log.State == "interrupted") && a.spooledChunks < expected {
+		if !bestEffort {
+			return fmt.Errorf("reconcile log artifact %s: %d unacknowledged spooled log chunks after sealed state %q: %w", a.log.ArtifactID, expected-a.spooledChunks, a.log.State, artifact.ErrConflict)
+		}
+		slog.Warn("best-effort log artifact sealed before spooled chunks flushed", "artifact_id", a.log.ArtifactID, "missing_chunks", expected-a.spooledChunks)
+		a.incomplete = true
+		return nil
+	}
+	state := "complete"
+	if a.incomplete || a.spooledChunks < expected {
+		state = "interrupted"
+	}
+	if a.log.State != "complete" && a.log.State != "interrupted" {
+		prefix := artifact.FinalizePrefix{Objects: a.sequence, Bytes: a.logBaseBytes + a.uploaded}
+		ref, err := a.client.FinalizeWithPrefix(ctx, a.log.ArtifactID, state, nil, prefix)
+		if err != nil {
+			if !bestEffort {
+				return err
+			}
+			slog.Warn("best-effort log artifact finalize failed", "artifact_id", a.log.ArtifactID, "error", err)
+			a.incomplete = true
+			return nil
+		}
+		if ref.ArtifactID != a.log.ArtifactID || ref.State != state || ref.Objects != prefix.Objects || ref.Bytes != prefix.Bytes {
+			if !bestEffort {
+				return fmt.Errorf("finalize log artifact %s: sealed (%s, %d, %d) != expected (%s, %d, %d): %w", a.log.ArtifactID, ref.State, ref.Objects, ref.Bytes, state, prefix.Objects, prefix.Bytes, artifact.ErrConflict)
+			}
+			slog.Warn("best-effort log artifact finalize mismatch", "artifact_id", a.log.ArtifactID, "sealed_state", ref.State, "expected_state", state)
+			a.incomplete = true
+			return nil
+		}
+		a.log.State = state
+	}
+	return nil
+}
+
 func (e *nativeExecution) FinalizeArtifacts(ctx context.Context, directory string) error {
 	return e.FinalizeArtifactsWithSpoolCount(ctx, directory, 0)
 }
@@ -1281,7 +1363,7 @@ func (e *nativeExecution) FinalizeArtifactsWithSpoolCount(ctx context.Context, d
 	diffBase, diffHead, diffErr := e.attemptDiffCommitsLocked()
 	reconnecting := e.reconnecting
 	e.mu.Unlock()
-	return e.finalizeArtifactsWithCommits(ctx, diffBase, diffHead, diffErr, reconnecting, directory, expected)
+	return e.finalizeArtifactsWithCommits(ctx, diffBase, diffHead, diffErr, reconnecting, directory, expected, false)
 }
 
 func (e *nativeExecution) finalizeRestoredArtifactsLocked(ctx context.Context) error {
@@ -1294,10 +1376,10 @@ func (e *nativeExecution) finalizeRestoredArtifactsLocked(ctx context.Context) e
 		return nil
 	}
 	diffBase, diffHead, diffErr := e.attemptDiffCommitsLocked()
-	return e.finalizeArtifactsWithCommits(ctx, diffBase, diffHead, diffErr, e.reconnecting, "", 0)
+	return e.finalizeArtifactsWithCommits(ctx, diffBase, diffHead, diffErr, e.reconnecting, "", 0, true)
 }
 
-func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diffBase, diffHead string, diffErr error, reconnecting bool, directory string, expected int) error {
+func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diffBase, diffHead string, diffErr error, reconnecting bool, directory string, expected int, bestEffortLogs bool) error {
 	a := &e.artifacts
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1322,7 +1404,7 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 				WorkItemID:     string(e.claim.lease.WorkItemID),
 				RunID:          e.data.RunID,
 				AttemptID:      e.data.AttemptID,
-			})
+			}, bestEffortLogs)
 		}
 		if diffErr == nil && a.base == "" && diffBase != "" {
 			a.base = diffBase
@@ -1330,7 +1412,7 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 		if a.head == "" && diffHead != "" {
 			a.head = diffHead
 		}
-		if err := a.reconcileWithHubLocked(ctx, native, e.data.AttemptID, a.directory); err != nil {
+		if err := a.reconcileWithHubLocked(ctx, native, e.data.AttemptID, a.directory, bestEffortLogs); err != nil {
 			return err
 		}
 		reconciled = true
@@ -1355,13 +1437,13 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 			return err
 		}
 		if e.claim.source != nil && e.claim.source.NativeClient() != nil {
-			if err := a.reconcileWithHubLocked(ctx, e.claim.source.NativeClient(), e.data.AttemptID, spoolDir); err != nil {
+			if err := a.reconcileWithHubLocked(ctx, e.claim.source.NativeClient(), e.data.AttemptID, spoolDir, bestEffortLogs); err != nil {
 				return err
 			}
 		}
 		a.directory = spoolDir
 	} else if !reconciled && a.client != nil && recovered && e.claim.source != nil && e.claim.source.NativeClient() != nil {
-		if err := a.reconcileWithHubLocked(ctx, e.claim.source.NativeClient(), e.data.AttemptID, a.directory); err != nil {
+		if err := a.reconcileWithHubLocked(ctx, e.claim.source.NativeClient(), e.data.AttemptID, a.directory, bestEffortLogs); err != nil {
 			return err
 		}
 		if a.directory == "" && a.log.State != "complete" {
@@ -1378,7 +1460,7 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 			return err
 		}
 	}
-	if a.logPendingSpool {
+	if a.logPendingSpool && !bestEffortLogs {
 		return fmt.Errorf("reconcile log artifact %s: unacknowledged verified objects without local spool: %w", a.log.ArtifactID, artifact.ErrConflict)
 	}
 	var bundle artifact.GitCapture
@@ -1470,29 +1552,8 @@ func (e *nativeExecution) finalizeArtifactsWithCommits(ctx context.Context, diff
 	if e.claim.source != nil {
 		native = e.claim.source.NativeClient()
 	}
-	if err := a.flush(ctx, native, true); err != nil {
-		if !errors.Is(err, artifact.ErrQuota) {
-			return err
-		}
-		a.incomplete = true
-	}
-	if (a.log.State == "complete" || a.log.State == "interrupted") && a.spooledChunks < expected {
-		return fmt.Errorf("reconcile log artifact %s: %d unacknowledged spooled log chunks after sealed state %q: %w", a.log.ArtifactID, expected-a.spooledChunks, a.log.State, artifact.ErrConflict)
-	}
-	state := "complete"
-	if a.incomplete || a.spooledChunks < expected {
-		state = "interrupted"
-	}
-	if a.log.State != "complete" && a.log.State != "interrupted" {
-		prefix := artifact.FinalizePrefix{Objects: a.sequence, Bytes: a.logBaseBytes + a.uploaded}
-		ref, err := a.client.FinalizeWithPrefix(ctx, a.log.ArtifactID, state, nil, prefix)
-		if err != nil {
-			return err
-		}
-		if ref.ArtifactID != a.log.ArtifactID || ref.State != state || ref.Objects != prefix.Objects || ref.Bytes != prefix.Bytes {
-			return fmt.Errorf("finalize log artifact %s: sealed (%s, %d, %d) != expected (%s, %d, %d): %w", a.log.ArtifactID, ref.State, ref.Objects, ref.Bytes, state, prefix.Objects, prefix.Bytes, artifact.ErrConflict)
-		}
-		a.log.State = state
+	if err := a.finalizeLogLocked(ctx, native, expected, bestEffortLogs); err != nil {
+		return err
 	}
 	if a.diff.State != "complete" {
 		if a.diff.ArtifactID == "" {

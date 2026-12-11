@@ -253,20 +253,23 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 		}()
 	}
 	timing.Next("reconciliation")
-	timing.Step("retain_pull_request_snapshots")
-	fetched = retainUnavailablePullRequestsFromPrevious(fetched, previous)
-	fetched = applyStatusPullRequestHydrationBlocksToCandidates(fetched)
-	timing.Step("revalidate_pull_request_associations")
-	fetched = o.revalidateTickPullRequestAssociations(ctx, fetched)
-	if fetched.statusOK {
-		timing.Step("recover_stale_todo_reviews")
-		fetched = filterReconciledTickIssues(state, fetched, o.recoverStaleTodoReviews(ctx, state, fetched.status, now))
-		ciIssues := mergeIssueSlices(fetched.candidates, fetched.status)
-		for _, running := range state.Running {
-			ciIssues = mergeIssueSlices(ciIssues, []connector.Issue{running.Issue})
+	nativeHubScheduled := o.nativeWorkflow() && o.scheduling != nil
+	if !nativeHubScheduled {
+		timing.Step("retain_pull_request_snapshots")
+		fetched = retainUnavailablePullRequestsFromPrevious(fetched, previous)
+		fetched = applyStatusPullRequestHydrationBlocksToCandidates(fetched)
+		timing.Step("revalidate_pull_request_associations")
+		fetched = o.revalidateTickPullRequestAssociations(ctx, fetched)
+		if fetched.statusOK {
+			timing.Step("recover_stale_todo_reviews")
+			fetched = filterReconciledTickIssues(state, fetched, o.recoverStaleTodoReviews(ctx, state, fetched.status, now))
+			ciIssues := mergeIssueSlices(fetched.candidates, fetched.status)
+			for _, running := range state.Running {
+				ciIssues = mergeIssueSlices(ciIssues, []connector.Issue{running.Issue})
+			}
+			timing.Step("sync_ci_availability")
+			o.syncCIAvailability(state, ciIssues, now)
 		}
-		timing.Step("sync_ci_availability")
-		o.syncCIAvailability(state, ciIssues, now)
 	}
 	timing.Step("restore_retry_intents")
 	recoveryTransitions := o.restoreWorkAttemptRetryIntents(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now)
@@ -276,92 +279,96 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 	terminalRetryTransitions := o.reconcileTerminalAttemptRetryStates(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now)
 	fetched.candidates = overlayIssueStateSnapshots(fetched.candidates, terminalRetryTransitions)
 	fetched.status = overlayIssueStateSnapshots(fetched.status, terminalRetryTransitions)
-	timing.Step("observe_hydration_skips")
-	o.observePullRequestHydrationSkips(mergeIssueSlices(fetched.candidates, fetched.status))
-	timing.Step("restore_merge_reservations")
-	o.restoreDurableMergeReservations(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now)
-	timing.Step("reconcile_merge_reservations")
-	o.reconcileMergeReservations(state, mergeIssueSlices(fetched.candidates, fetched.status), now)
-	timing.Step("restore_gate_wait_completion")
-	gateWaitRestore := o.restoreDurableGateWaitCompletionState(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status))
-	fetched.candidates = replaceMatchingIssueSnapshots(fetched.candidates, gateWaitRestore.issues)
-	fetched.status = replaceMatchingIssueSnapshots(fetched.status, gateWaitRestore.issues)
+	var gateWaitRestore durableGateWaitCompletionRestore
+	if !nativeHubScheduled {
+		timing.Step("restore_merge_reservations")
+		o.restoreDurableMergeReservations(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now)
+		timing.Step("reconcile_merge_reservations")
+		o.reconcileMergeReservations(state, mergeIssueSlices(fetched.candidates, fetched.status), now)
+		timing.Step("restore_gate_wait_completion")
+		gateWaitRestore = o.restoreDurableGateWaitCompletionState(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status))
+		fetched.candidates = replaceMatchingIssueSnapshots(fetched.candidates, gateWaitRestore.issues)
+		fetched.status = replaceMatchingIssueSnapshots(fetched.status, gateWaitRestore.issues)
+	}
 	timing.Step("reconcile_operator_stop_holds")
 	fetched = filterReconciledTickIssues(state, fetched, o.reconcileOperatorStopHolds(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now))
-	timing.Step("reconcile_merge_duration_holds")
-	fetched = filterReconciledTickIssues(state, fetched, o.reconcileMergeDurationHolds(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now))
 
 	timing.Step("refresh_transition_sets")
 	transitions := o.refreshTransitionSets(ctx, state, fetched, previous)
-	timing.Step("resolve_completed_epics")
-	completedEpics := o.resolveCompletedEpics(ctx, state, transitions, previous)
+	var completedEpics map[string]struct{}
+	if !nativeHubScheduled {
+		timing.Step("resolve_completed_epics")
+		completedEpics = o.resolveCompletedEpics(ctx, state, transitions, previous)
+	}
 	timing.Step("reconcile_closed_completed_issue_statuses")
 	fetched = filterReconciledTickIssues(
 		state,
 		fetched,
 		o.reconcileClosedCompletedIssueStatuses(ctx, state, transitions.issues, now),
 	)
-	if fetched.statusOK {
-		timing.Step("auto_promote_blocker_issues")
+	if !nativeHubScheduled {
+		if fetched.statusOK {
+			timing.Step("auto_promote_blocker_issues")
+			fetched = filterReconciledTickIssues(
+				state,
+				fetched,
+				o.autoPromoteBlockerIssues(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now),
+			)
+			timing.Step("promote_human_review")
+			autoPromoted := o.autoPromoteHumanReviewIssues(ctx, state, mergeIssueSlices(fetched.status, fetched.candidates), now)
+			fetched = filterReconciledTickIssues(
+				state,
+				fetched,
+				autoPromoted.transitioned,
+			)
+			timing.Step("operator_merge_wedged_pull_requests")
+			fetched = filterReconciledTickIssues(
+				state,
+				fetched,
+				o.operatorMergeWedgedPullRequests(ctx, state, fetched.status, now),
+			)
+			fetched.candidates = mergeIssueSlices(
+				fetched.candidates,
+				autoPromoted.dispatchCandidates,
+			)
+			if !o.nativeWorkflow() {
+				fetched.candidates = mergeIssueSlices(
+					fetched.candidates,
+					o.mergeWorkerDispatchCandidates(state, mergeIssueSlices(fetched.status, fetched.candidates), now),
+				)
+			}
+		}
+		timing.Step("reconcile_stale_linked_pull_request_issues")
 		fetched = filterReconciledTickIssues(
 			state,
 			fetched,
-			o.autoPromoteBlockerIssues(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now),
+			o.reconcileStaleLinkedPullRequestIssues(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now),
 		)
-		timing.Step("promote_human_review")
-		autoPromoted := o.autoPromoteHumanReviewIssues(ctx, state, mergeIssueSlices(fetched.status, fetched.candidates), now)
-		fetched = filterReconciledTickIssues(
+		timing.Step("transition_completed_active_issues")
+		completedTransitions := o.transitionCompletedActiveIssuesToReviewWithHydratedValidatorHeads(
+			ctx,
 			state,
-			fetched,
-			autoPromoted.transitioned,
+			fetched.candidates,
+			now,
+			gateWaitRestore.validatorHeadHydration,
 		)
-		timing.Step("operator_merge_wedged_pull_requests")
 		fetched = filterReconciledTickIssues(
 			state,
 			fetched,
-			o.operatorMergeWedgedPullRequests(ctx, state, fetched.status, now),
+			completedTransitions.transitioned,
 		)
 		fetched.candidates = mergeIssueSlices(
 			fetched.candidates,
-			autoPromoted.dispatchCandidates,
+			completedTransitions.dispatchCandidates,
 		)
-		if !o.nativeWorkflow() {
-			fetched.candidates = mergeIssueSlices(
-				fetched.candidates,
-				o.mergeWorkerDispatchCandidates(state, mergeIssueSlices(fetched.status, fetched.candidates), now),
-			)
-		}
+		timing.Step("transition_artifact_gate_waits")
+		artifactWaitTransitions := o.transitionActiveArtifactGateWaitIssuesToReview(ctx, state, fetched.candidates, now)
+		fetched = filterReconciledTickIssues(
+			state,
+			fetched,
+			artifactWaitTransitions.transitioned,
+		)
 	}
-	timing.Step("reconcile_stale_linked_pull_request_issues")
-	fetched = filterReconciledTickIssues(
-		state,
-		fetched,
-		o.reconcileStaleLinkedPullRequestIssues(ctx, state, mergeIssueSlices(fetched.candidates, fetched.status), now),
-	)
-	timing.Step("transition_completed_active_issues")
-	completedTransitions := o.transitionCompletedActiveIssuesToReviewWithHydratedValidatorHeads(
-		ctx,
-		state,
-		fetched.candidates,
-		now,
-		gateWaitRestore.validatorHeadHydration,
-	)
-	fetched = filterReconciledTickIssues(
-		state,
-		fetched,
-		completedTransitions.transitioned,
-	)
-	fetched.candidates = mergeIssueSlices(
-		fetched.candidates,
-		completedTransitions.dispatchCandidates,
-	)
-	timing.Step("transition_artifact_gate_waits")
-	artifactWaitTransitions := o.transitionActiveArtifactGateWaitIssuesToReview(ctx, state, fetched.candidates, now)
-	fetched = filterReconciledTickIssues(
-		state,
-		fetched,
-		artifactWaitTransitions.transitioned,
-	)
 	timing.Next("rate_limits")
 	restCycle := o.captureConnectorRESTRateLimits(state, now)
 	o.logRESTRateLimitCycle(restCycle)
@@ -373,7 +380,7 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 	// dispatch pass. Keep its existing owners and alternating recovery priority,
 	// but let unrelated approved work start before provider/history fanout.
 	timing.Next("blocked_maintenance")
-	if fetched.statusOK {
+	if fetched.statusOK && !nativeHubScheduled {
 		timing.Step("recover_blocked_issues")
 		fetched = filterReconciledTickIssues(
 			state,

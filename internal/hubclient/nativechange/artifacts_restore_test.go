@@ -1411,58 +1411,59 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 		wantSettled                         bool
 		wantLogState                        string
 		wantFinalizes                       int
+		bestEffortLogSkipped                bool
 	}
 
 	scenarios := []scenario{
 		{
-			name:                    "unsealed verified log part prevents settlement on PrepareFinish without FinalizeArtifacts",
+			name:                    "unsealed verified log part still enforces missing diff on PrepareFinish without FinalizeArtifacts",
 			publishLogPart0:         true,
 			interruptSecondPartSeal: true,
-			wantErr:                 artifact.ErrConflict,
+			wantErr:                 artifact.ErrMissing,
 			wantSettled:             false,
 		},
 		{
-			name:                         "sealed unacknowledged log part arriving after restore prevents settlement on PrepareFinish",
+			name:                         "sealed unacknowledged log part arriving after restore does not block PrepareFinish when diff is finalized",
 			publishLogPart0:              true,
 			finalizeDiffOnly:             true,
 			appendSecondPartAfterRestore: true,
-			wantErr:                      artifact.ErrConflict,
-			wantSettled:                  false,
+			wantSettled:                  true,
+			bestEffortLogSkipped:         true,
 		},
 		{
-			name:                                "unsealed verified log part arriving after restore prevents settlement on PrepareFinish",
+			name:                                "unsealed verified log part arriving after restore does not block PrepareFinish when diff is finalized",
 			publishLogPart0:                     true,
 			finalizeDiffOnly:                    true,
 			interruptSecondPartSealAfterRestore: true,
-			wantErr:                             artifact.ErrConflict,
-			wantSettled:                         false,
+			wantSettled:                         true,
+			bestEffortLogSkipped:                true,
 		},
 		{
-			name:                         "sealed unacknowledged log part arriving after PrepareArtifacts on clean workspace prevents settlement on PrepareFinish",
+			name:                         "sealed unacknowledged log part arriving after PrepareArtifacts on clean workspace does not block PrepareFinish",
 			publishLogPart0:              true,
 			finalizeDiffOnly:             true,
 			prepareCleanWorkspace:        true,
 			appendSecondPartAfterRestore: true,
-			wantErr:                      artifact.ErrConflict,
-			wantSettled:                  false,
+			wantSettled:                  true,
+			bestEffortLogSkipped:         true,
 		},
 		{
-			name:                                "unsealed verified log part arriving after PrepareArtifacts on clean workspace prevents settlement on PrepareFinish",
+			name:                                "unsealed verified log part arriving after PrepareArtifacts on clean workspace does not block PrepareFinish",
 			publishLogPart0:                     true,
 			finalizeDiffOnly:                    true,
 			prepareCleanWorkspace:               true,
 			interruptSecondPartSealAfterRestore: true,
-			wantErr:                             artifact.ErrConflict,
-			wantSettled:                         false,
+			wantSettled:                         true,
+			bestEffortLogSkipped:                true,
 		},
 		{
-			name:                        "unsealed verified log part with receipt published after restore prevents settlement on PrepareFinish",
+			name:                        "unsealed verified log part with receipt published after restore does not block PrepareFinish",
 			publishLogPart0:             false,
 			publishLogPart0AfterRestore: true,
 			interruptSecondPartSeal:     true,
 			finalizeDiffOnly:            true,
-			wantErr:                     artifact.ErrConflict,
-			wantSettled:                 false,
+			wantSettled:                 true,
+			bestEffortLogSkipped:        true,
 		},
 		{
 			name:                    "unpublished log part before restore with unset artifact service fails RestoreCompletion",
@@ -1479,31 +1480,31 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			wantSettled:                      false,
 		},
 		{
-			name:                             "unpublished log part arriving on service A after restore with replacement configured for bound service B prevents settlement on PrepareFinish",
+			name:                             "unpublished log part arriving on service A after restore still enforces missing diff on PrepareFinish",
 			uploadLogAfterRestore:            true,
 			publishLogPart0:                  false,
 			configureOtherReplacementService: true,
-			wantErr:                          artifact.ErrConflict,
+			wantErr:                          artifact.ErrMissing,
 			wantSettled:                      false,
 		},
 		{
-			name:                        "unpublished log part arriving after restore with unset artifact service prevents settlement on PrepareFinish",
+			name:                        "unpublished log part arriving after restore with unset artifact service does not block PrepareFinish",
 			uploadLogAfterRestore:       true,
 			publishLogPart0:             false,
 			publishLogPart0AfterRestore: false,
 			clearReplacementService:     true,
-			wantErr:                     artifact.ErrMissing,
-			wantSettled:                 false,
+			wantSettled:                 true,
+			bestEffortLogSkipped:        true,
 		},
 		{
-			name:                        "late receipt published after restore with unset artifact service prevents settlement on PrepareFinish",
+			name:                        "late receipt published after restore with unset artifact service does not block PrepareFinish",
 			uploadLogAfterRestore:       true,
 			publishLogPart0:             false,
 			publishLogPart0AfterRestore: true,
 			interruptSecondPartSeal:     true,
 			clearReplacementService:     true,
-			wantErr:                     artifact.ErrMissing,
-			wantSettled:                 false,
+			wantSettled:                 true,
+			bestEffortLogSkipped:        true,
 		},
 		{
 			name:                    "acknowledged log displaced past work-item artifact limit with unset artifact service fails RestoreCompletion",
@@ -1514,15 +1515,15 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			wantSettled:             false,
 		},
 		{
-			name:                        "late receipt displaced past work-item artifact limit after restore with unset artifact service prevents settlement on PrepareFinish",
+			name:                        "late receipt displaced past work-item artifact limit after restore with unset artifact service does not block PrepareFinish",
 			uploadLogAfterRestore:       true,
 			publishLogPart0:             false,
 			publishLogPart0AfterRestore: true,
 			interruptSecondPartSeal:     true,
 			seedPriorArtifacts:          64,
 			clearReplacementService:     true,
-			wantErr:                     artifact.ErrMissing,
-			wantSettled:                 false,
+			wantSettled:                 true,
+			bestEffortLogSkipped:        true,
 		},
 		{
 			name:            "unfinalized diff without workspace prevents settlement on PrepareFinish",
@@ -1531,11 +1532,11 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			wantSettled:     false,
 		},
 		{
-			name:             "unacknowledged log upload with finalized diff prevents settlement on PrepareFinish",
-			publishLogPart0:  false,
-			finalizeDiffOnly: true,
-			wantErr:          artifact.ErrConflict,
-			wantSettled:      false,
+			name:                 "unacknowledged log upload with finalized diff does not block PrepareFinish",
+			publishLogPart0:      false,
+			finalizeDiffOnly:     true,
+			wantSettled:          true,
+			bestEffortLogSkipped: true,
 		},
 		{
 			name:            "already finalized log and diff allow settlement on PrepareFinish without workspace",
@@ -1546,14 +1547,12 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			wantFinalizes:   0,
 		},
 		{
-			name:                             "unacknowledged log part arriving while finalize is in flight returns conflict without sealing and resumes after acknowledgment",
+			name:                             "unacknowledged log part arriving while finalize is in flight does not block PrepareFinish settlement",
 			publishLogPart0:                  true,
 			finalizeDiffOnly:                 true,
 			pauseFinalizeAndAppendSecondPart: true,
-			wantErr:                          artifact.ErrConflict,
 			wantSettled:                      true,
-			wantLogState:                     "interrupted",
-			wantFinalizes:                    1,
+			bestEffortLogSkipped:             true,
 		},
 		{
 			name:                            "acknowledged log with 64 same-attempt version-scoped artifacts and unset artifact service fails RestoreCompletion",
@@ -2028,57 +2027,14 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 				}
 				releaseOnce.Do(func() { close(release) })
 				prepareErr := <-prepareErrCh
-				if !errors.Is(prepareErr, tc.wantErr) {
-					t.Fatalf("PrepareFinish error after in-flight append = %v, want %v", prepareErr, tc.wantErr)
+				if prepareErr != nil {
+					t.Fatalf("PrepareFinish error after in-flight log append = %v, want nil", prepareErr)
 				}
-				if e2.settled {
-					t.Fatal("PrepareFinish settled execution despite in-flight unacknowledged part")
-				}
-				if e2.artifacts.finished {
-					t.Fatal("failed PrepareFinish marked artifacts finished")
-				}
-				changes, err := h.admin.Changes(ctx, tracker.NativeWorkItemID(issue.ID))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if len(changes) != 0 {
-					t.Fatalf("rejected PrepareFinish opened change on Hub: %+v", changes)
-				}
-				u, err := tracked.service.Upload(ctx, targetLogID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if u.State != "uploading" || u.ManifestRevision != 2 {
-					t.Fatalf("upload after rejected in-flight finalize = (state=%q, rev=%d), want (uploading, 2)", u.State, u.ManifestRevision)
-				}
-
-				tracked.setBeforeFinalize(nil)
-				tracked.resetCounters()
-				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
-					t.Fatal(err)
-				}
-				if err := e2.PrepareFinish(ctx, "succeeded", "completed change", nil); err != nil {
-					t.Fatalf("resumed PrepareFinish after acknowledgment failed: %v", err)
-				}
-				if e2.settled != tc.wantSettled {
-					t.Fatalf("settled after resume = %v, want %v", e2.settled, tc.wantSettled)
+				if !e2.settled {
+					t.Fatal("PrepareFinish did not settle execution when best-effort log finalize conflicted")
 				}
 				if !e2.artifacts.finished {
-					t.Fatal("resumed PrepareFinish did not mark artifacts finished")
-				}
-				parts, finalizes := tracked.snapshot()
-				if len(parts) != 0 || len(finalizes) != tc.wantFinalizes {
-					t.Fatalf("resumed PrepareFinish artifact writes: parts=%+v finalizes=%+v, want 0 parts and %d finalizes", parts, finalizes, tc.wantFinalizes)
-				}
-				if e2.artifacts.log.State != tc.wantLogState {
-					t.Fatalf("resumed log artifact state = %q, want %q", e2.artifacts.log.State, tc.wantLogState)
-				}
-				_, finalRef, err := tracked.service.Manifest(ctx, targetLogID, 0)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if finalRef.State != tc.wantLogState || finalRef.Objects != 2 || finalRef.Bytes != 128<<10 {
-					t.Fatalf("finalized log manifest = (state=%q, objects=%d, bytes=%d), want (%q, 2, %d)", finalRef.State, finalRef.Objects, finalRef.Bytes, tc.wantLogState, 128<<10)
+					t.Fatal("PrepareFinish did not mark artifacts finished")
 				}
 				return
 			}
@@ -2129,18 +2085,20 @@ func TestRestoreCompletionPrepareFinishEnforcesArtifactEvidence(t *testing.T) {
 			if e2.settled != tc.wantSettled {
 				t.Fatalf("settled = %v, want %v", e2.settled, tc.wantSettled)
 			}
-			if !e2.artifacts.finished {
+			if !tc.clearReplacementService && !e2.artifacts.finished {
 				t.Fatal("successful PrepareFinish did not mark artifacts finished")
 			}
-			parts, finalizes := tracked.snapshot()
-			if len(parts) != 0 || len(finalizes) != tc.wantFinalizes {
-				t.Fatalf("PrepareFinish artifact writes: parts=%+v finalizes=%+v, want 0 parts and %d finalizes", parts, finalizes, tc.wantFinalizes)
-			}
-			if targetLogID != "" && e2.artifacts.log.ArtifactID != targetLogID {
-				t.Fatalf("restored log artifact ID = %q, want %q", e2.artifacts.log.ArtifactID, targetLogID)
-			}
-			if tc.wantLogState != "" && e2.artifacts.log.State != tc.wantLogState {
-				t.Fatalf("log artifact state = %q, want %q", e2.artifacts.log.State, tc.wantLogState)
+			if !tc.bestEffortLogSkipped {
+				parts, finalizes := tracked.snapshot()
+				if len(parts) != 0 || len(finalizes) != tc.wantFinalizes {
+					t.Fatalf("PrepareFinish artifact writes: parts=%+v finalizes=%+v, want 0 parts and %d finalizes", parts, finalizes, tc.wantFinalizes)
+				}
+				if targetLogID != "" && e2.artifacts.log.ArtifactID != targetLogID {
+					t.Fatalf("restored log artifact ID = %q, want %q", e2.artifacts.log.ArtifactID, targetLogID)
+				}
+				if tc.wantLogState != "" && e2.artifacts.log.State != tc.wantLogState {
+					t.Fatalf("log artifact state = %q, want %q", e2.artifacts.log.State, tc.wantLogState)
+				}
 			}
 		})
 	}

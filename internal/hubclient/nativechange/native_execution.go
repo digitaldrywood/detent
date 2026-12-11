@@ -108,13 +108,14 @@ type nativeExecution struct {
 	runtimePublishedAt       time.Time
 	// repository is the https URL of the checkout's origin, which a published
 	// version names; empty when the remote cannot be named that way.
-	repository      string
-	changeSource    func(context.Context, string, string) (tracker.ChangeSourceCapture, error)
-	retainedSource  *tracker.ChangeSourceCapture
-	sourceRequired  bool
-	recoveredSource *tracker.NativeChangeReference
-	mergeResolution bool
-	releaseDelivery *tracker.ReleaseDeliveryStatus
+	repository       string
+	changeSource     func(context.Context, string, string) (tracker.ChangeSourceCapture, error)
+	retainedSource   *tracker.ChangeSourceCapture
+	sourceRequired   bool
+	recoveredSource  *tracker.NativeChangeReference
+	uploadedEvidence []string
+	mergeResolution  bool
+	releaseDelivery  *tracker.ReleaseDeliveryStatus
 
 	workerLaunchMu      sync.Mutex
 	worker              *tracker.NativeAttemptWorker
@@ -696,9 +697,6 @@ func (e *nativeExecution) PrepareFinish(ctx context.Context, outcome, finalMessa
 			e.preparedPublisher.Store(true)
 		}
 		e.mu.Unlock()
-		if err == nil {
-			e.refreshReasons(ctx, false)
-		}
 	}()
 	done := e.diagnosticOperation("native.prepare_finish")
 	defer func() { done(err) }()
@@ -891,14 +889,9 @@ func (e *nativeExecution) preparedFinalization() *tracker.NativeFinalization {
 
 func (e *nativeExecution) Finish(ctx context.Context, outcome string) error {
 	e.mu.Lock()
-	previous := e.data.Outcome
 	err := e.finish(ctx, outcome)
 	e.observeCompletionOutage(err)
-	refresh := previous == "" && e.data.Outcome != ""
 	e.mu.Unlock()
-	if refresh {
-		e.refreshReasons(ctx, true)
-	}
 	return err
 }
 

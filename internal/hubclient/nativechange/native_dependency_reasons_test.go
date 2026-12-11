@@ -180,6 +180,10 @@ func TestNativeOutcomeRefreshesDependencyReasonsAndUsage(t *testing.T) {
 	if err := execution.Finish(t.Context(), "failed"); err != nil {
 		t.Fatal(err)
 	}
+	if calls != 0 {
+		t.Fatalf("Finish invoked dependency reason generator on hot path: calls=%d", calls)
+	}
+	execution.refreshReasons(t.Context(), true)
 	current, err := hub.native.Recovery(t.Context(), dependent.WorkItemID)
 	if err != nil {
 		t.Fatal(err)

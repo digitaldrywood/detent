@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/activity"
+	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/budget"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -33,6 +34,19 @@ func (o *Orchestrator) dispatchPlanner() dispatchPlanner {
 	})
 	_, targetBound := o.connector.(connector.PullRequestMerger)
 	planner.headOnlyMerge = headOnly && !targetBound
+	if o.capacityController != nil {
+		planner.capacityScope = func(issue connector.Issue) backendcapacity.Scope {
+			mode := runpkg.RunModeImplement
+			if mergeWorkerIssue(issue) {
+				mode = runpkg.RunModeMerge
+			}
+			scope, ok := o.backendCapacityScope(runpkg.RunRequest{Issue: issue, Mode: mode, SelectorContext: o.selectorContext()})
+			if !ok {
+				return backendcapacity.Scope{}
+			}
+			return scope
+		}
+	}
 	return planner
 }
 
@@ -702,12 +716,12 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 		}
 	}
 	pressureConstraint, pressureConstrained := activeHostPressureConstraint(state)
-	if reason := dispatchRecoveryBlockReason(state, now); reason != "" {
-		return dispatchIssueOutcome{reason: reason}
-	}
 	runMode := o.dispatchMode(ctx, state, issue)
 	capacityRequest := runpkg.RunRequest{Issue: issue, Mode: runMode, SelectorContext: o.selectorContext()}
 	capacityScope, capacityProbeKey, capacityPaused := o.backendCapacityDispatch(state, capacityRequest, now)
+	if reason := dispatchRecoveryBlockReasonForScope(state, capacityScope, now); reason != "" {
+		return dispatchIssueOutcome{reason: reason}
+	}
 	if o.scheduling == nil && !githubLookupBackoffAllowsDispatch(state, capacityProbeKey) {
 		return dispatchIssueOutcome{reason: dispatchIssueFailureGitHubLookupPaused}
 	}
@@ -812,7 +826,7 @@ func (o *Orchestrator) dispatchIssueWithGlobalGrant(
 		"attempt", attempt,
 		"worker_host", strings.TrimSpace(workerHost),
 	)
-	recovery, allowed, recoveryReason := tryReserveDispatchRecovery(state, issue.ID, now)
+	recovery, allowed, recoveryReason := tryReserveDispatchRecoveryForScope(state, issue.ID, capacityScope, now)
 	if !allowed {
 		o.releaseGlobalDispatchSlot(globalSlot)
 		if recoveryReason == "" {

@@ -324,8 +324,6 @@ type Orchestrator struct {
 	mergeWorkerLimit        runDurationLimitFactory
 	mergeWorkerStartupTimer mergeWorkerStartupTimerFactory
 	heartbeats              *heartbeatManager
-	hydrationSkipStreaks    map[string]int
-	hydrationWarned         bool
 	ownershipStartupLogged  bool
 	dispatchStartMu         sync.Mutex
 	dispatchLifecycleMu     sync.Mutex

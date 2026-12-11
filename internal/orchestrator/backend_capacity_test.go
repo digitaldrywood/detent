@@ -1585,6 +1585,31 @@ func TestOperatorCapacityRecoveryModes(t *testing.T) {
 	}
 }
 
+func TestBackendCanaryDoesNotBlockUnrelatedProvider(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	cfg := normalizeConfig(Config{MaxConcurrentAgents: 4})
+	orch := &Orchestrator{cfg: cfg}
+	state := newState(cfg)
+	codex := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	claude := backendcapacity.Scope{BackendID: "claude", BackendKind: "claude", Provider: "anthropic"}
+	orch.activateBackendDispatchRecovery(&state, BackendOutage{Scope: codex}, now)
+
+	_, codexFirst, _ := tryReserveDispatchRecoveryForScope(&state, "codex-1", codex, now)
+	_, codexSecond, codexReason := tryReserveDispatchRecoveryForScope(&state, "codex-2", codex, now)
+	if !codexFirst || codexSecond || codexReason != dispatchRecoveryBackendCapacity+"_recovery" {
+		t.Fatalf("same provider canary did not throttle: first=%v second=%v reason=%q", codexFirst, codexSecond, codexReason)
+	}
+	if reason := dispatchRecoveryBlockReasonForScope(&state, claude, now); reason != "" {
+		t.Fatalf("codex canary blocked unrelated claude provider: %q", reason)
+	}
+	for i := range 3 {
+		if _, allowed, reason := tryReserveDispatchRecoveryForScope(&state, "claude-"+strconv.Itoa(i), claude, now); !allowed {
+			t.Fatalf("claude admission %d blocked by codex canary: %q", i, reason)
+		}
+	}
+}
+
 func TestImmediateCapacityClearPreservesOtherHolds(t *testing.T) {
 	t.Parallel()
 	for _, kind := range []string{dispatchRecoveryGitHubREST, dispatchRecoveryTrackerUnavailable, dispatchRecoveryBackendCapacity} {

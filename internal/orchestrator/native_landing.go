@@ -55,7 +55,7 @@ func (o *Orchestrator) completeNativeLandingRun(
 			o.warnNativeCompletion(issue, err)
 		}
 	}
-	if !landing.Landed && (landing.Waiting || landing.Path == "batch_member" && landing.RefusalKind == workspace.LandRefusalConflict || landing.RefusalKind == "" && landing.CI != nil && landing.CI.State == "pending" || landing.RefusalKind == workspace.LandRefusalBaseMoved) {
+	if !landing.Landed && (landing.Waiting || landing.RefusalKind == "" && landing.CI != nil && landing.CI.State == "pending" || landing.RefusalKind == workspace.LandRefusalBaseMoved) {
 		if landing.HeadSHA != "" {
 			issue.NativeLandingHeadSHA = landing.HeadSHA
 		}
@@ -222,7 +222,7 @@ func nativeLandingMetadata(landing *runpkg.NativeLanding) map[string]any {
 
 func nativeLandingRefusalDetail(landing *runpkg.NativeLanding) string {
 	reason := strings.TrimSpace(landing.Refusal)
-	parts := make([]string, 0, 3)
+	parts := make([]string, 0, 5)
 	if reason != "" {
 		parts = append(parts, reason)
 	}
@@ -236,6 +236,16 @@ func nativeLandingRefusalDetail(landing *runpkg.NativeLanding) string {
 		if len(missing) > 0 {
 			parts = append(parts, "conflict files: "+strings.Join(missing, ", "))
 		}
+	}
+	if landing.ChangeID != "" && !strings.Contains(reason, landing.ChangeID) {
+		id := "change " + landing.ChangeID
+		if landing.VersionID != "" {
+			id += " version " + landing.VersionID
+		}
+		if landing.HeadSHA != "" {
+			id += " head " + shortCommit(landing.HeadSHA)
+		}
+		parts = append(parts, id)
 	}
 	if landing.BaseSHA != "" && !strings.Contains(reason, landing.BaseSHA) && !strings.Contains(reason, shortCommit(landing.BaseSHA)) {
 		parts = append(parts, "base "+shortCommit(landing.BaseSHA))

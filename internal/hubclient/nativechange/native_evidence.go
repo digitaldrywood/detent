@@ -83,5 +83,10 @@ func (e *nativeExecution) uploadEvidence(ctx context.Context, raw json.RawMessag
 	}
 	headers := http.Header{"Idempotency-Key": {request.IdempotencyKey}, "X-Detent-Evidence": {base64.RawURLEncoding.EncodeToString(encoded)}}
 	result, err := e.claim.source.NativeClient().UploadAttachmentAt(ctx, bytes.NewReader(file.Content), file.Name, file.ContentType, headers, "/attempts/"+url.PathEscape(attempt)+"/evidence")
+	if err == nil && result.ID != "" {
+		e.mu.Lock()
+		e.uploadedEvidence = mergeEvidenceIDs(e.uploadedEvidence, []string{result.ID})
+		e.mu.Unlock()
+	}
 	return result, nativeMutationError(err)
 }

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/backendcapacity"
 	"github.com/digitaldrywood/detent/internal/budget"
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
@@ -30,6 +31,7 @@ type dispatchPlanner struct {
 	workerHostAvailable  func(string) bool
 	operatorRejectedHead func(connector.Issue) (bool, error)
 	recordedBlockers     func(connector.Issue, *State, time.Time) (recordedBlockerEvaluation, error)
+	capacityScope        func(connector.Issue) backendcapacity.Scope
 	cfg                  Config
 	now                  time.Time
 }
@@ -56,6 +58,13 @@ type dispatchAction struct {
 	modelPermitRequired bool
 	allowMergeControl   bool
 	retryState          *Retry
+}
+
+func (p dispatchPlanner) issueCapacityScope(issue connector.Issue) backendcapacity.Scope {
+	if p.capacityScope == nil {
+		return backendcapacity.Scope{}
+	}
+	return p.capacityScope(issue)
 }
 
 type dispatchPlanDecision struct {
@@ -352,7 +361,7 @@ func (p dispatchPlanner) retryAction(
 		}
 		return dispatchAction{}, false, dispatchSkipGitHubRESTCapacity
 	}
-	if reason := dispatchRecoveryBlockReason(state, now); reason != "" {
+	if reason := dispatchRecoveryBlockReasonForScope(state, p.issueCapacityScope(issue), now); reason != "" {
 		return dispatchAction{}, false, reason
 	}
 	forgeProbeReserved := false
@@ -779,7 +788,7 @@ func (p dispatchPlanner) dispatchableIssueDecisionForModelRequirement(
 	if _, paused := activeGitHubRESTCapacityOutage(state, now); paused && p.githubRESTDependent(issue) {
 		return dispatchableDecision{reason: dispatchSkipGitHubRESTCapacity}
 	}
-	if reason := dispatchRecoveryBlockReason(state, now); reason != "" {
+	if reason := dispatchRecoveryBlockReasonForScope(state, p.issueCapacityScope(issue), now); reason != "" {
 		return dispatchableDecision{reason: reason}
 	}
 	if pullRequestHydrationBlocksDispatch(issue) {

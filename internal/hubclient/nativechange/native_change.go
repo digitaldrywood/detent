@@ -299,10 +299,8 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 	if err := e.requireRecoveredSource(detail, diff); err != nil {
 		return "", false, err
 	}
-	outcome, evidence, err := e.publicationEvidence(ctx)
-	if err != nil {
-		return "", false, err
-	}
+	outcome := e.publicationOutcome()
+	evidence := e.uploadedEvidenceIDs()
 	var currentVersion *tracker.ChangeVersion
 	artifacts := []tracker.ChangeArtifact{}
 	for _, version := range detail.Versions {

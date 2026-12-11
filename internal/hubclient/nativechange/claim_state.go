@@ -66,6 +66,24 @@ func (e *nativeExecution) expireCompletedRuntimeLocked(ctx context.Context, outa
 	return err, e.data.Outcome != ""
 }
 
+type executionLifecycle int
+
+const (
+	executionLifecycleRunning executionLifecycle = iota
+	executionLifecycleExited
+	executionLifecycleFinalizing
+)
+
+func (e *nativeExecution) classifyLifecycle(lost, pending, prepared, liveReview, completedOwner bool) executionLifecycle {
+	if lost {
+		return executionLifecycleExited
+	}
+	if pending || prepared || liveReview || completedOwner {
+		return executionLifecycleFinalizing
+	}
+	return executionLifecycleRunning
+}
+
 func (e *nativeExecution) activeWorkerDead(now time.Time, observation *tracker.NativeRuntimeObservation, localWorker bool) (*tracker.NativeAttemptWorker, bool, error) {
 	e.workerLaunchMu.Lock()
 	var worker *tracker.NativeAttemptWorker
@@ -108,11 +126,6 @@ func (e *nativeExecution) activeWorkerDead(now time.Time, observation *tracker.N
 			return worker, true, errors.New("attempt worker process exited")
 		}
 		return nil, false, nil
-	}
-	if o.GroupObserved && o.ChildCount == 0 {
-		if !lastHeartbeat.IsZero() && !now.Before(lastHeartbeat.Add(e.silentWindow())) {
-			return worker, true, errors.New("attempt worker silent with no active child processes")
-		}
 	}
 	return nil, false, nil
 }
@@ -210,8 +223,8 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 	outage := !e.completionOutageDeadline.IsZero()
 	liveReview := reviewing && e.settled && e.change != nil && e.change.VersionID != "" && e.data.Outcome == ""
 	completedOwner := (controller || localWorker) && observation != nil && observation.Phase == "completed"
-	finalizing := pending || prepared || liveReview || completedOwner
-	if controller && !finalizing {
+	lifecycle := e.classifyLifecycle(false, pending, prepared, liveReview, completedOwner)
+	if controller && lifecycle == executionLifecycleRunning {
 		e.mu.Unlock()
 		if worker, dead, reason := e.activeWorkerDead(now, observation, localWorker); dead && e.confirmActiveWorkerStillLive(worker, now) {
 			e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, reason))
@@ -256,34 +269,32 @@ func (e *nativeExecution) ClaimState(ctx context.Context) (executioncontract.Exe
 			}
 		}
 		var err error
-		var finished bool
 		if !pending && observation != nil && observation.Phase == "completed" {
-			err, finished = e.expireCompletedRuntimeLocked(ctx, outage)
+			err, _ = e.expireCompletedRuntimeLocked(ctx, outage)
 		}
 		e.mu.Unlock()
-		if finished {
-			e.refreshReasons(ctx, true)
-		}
 		if controller {
 			e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, errors.New("completion finalization deadline expired")))
 		}
 		return executioncontract.ExecutionState{Override: -1}, err
 	}
-	if completedOwner && !outage && !observation.HeartbeatAt.IsZero() && now.Before(observation.HeartbeatAt.Add(e.scheduler.leaseTTL)) {
-		e.mu.Unlock()
-		return executioncontract.ExecutionState{Override: 1}, nil
+	if completedOwner {
+		deadline := e.completionDeadline(observation)
+		if !outage && !deadline.IsZero() && now.Before(deadline) {
+			e.mu.Unlock()
+			return executioncontract.ExecutionState{Override: 1}, nil
+		}
 	}
-	if observation != nil && observation.Phase == "completed" &&
-		(observation.HeartbeatAt.IsZero() || !now.Before(observation.HeartbeatAt.Add(e.scheduler.leaseTTL))) {
-		err, finished := e.expireCompletedRuntimeLocked(ctx, outage)
-		e.mu.Unlock()
-		if finished {
-			e.refreshReasons(ctx, true)
+	if observation != nil && observation.Phase == "completed" {
+		deadline := e.completionDeadline(observation)
+		if deadline.IsZero() || !now.Before(deadline) {
+			err, _ := e.expireCompletedRuntimeLocked(ctx, outage)
+			e.mu.Unlock()
+			if controller {
+				e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, errors.New("completed worker runtime expired before finalization")))
+			}
+			return executioncontract.ExecutionState{Override: -1}, err
 		}
-		if controller {
-			e.cancelExecution(errors.Join(runner.ErrWorkerProcessReap, errors.New("completed worker runtime expired before finalization")))
-		}
-		return executioncontract.ExecutionState{Override: -1}, err
 	}
 	e.mu.Unlock()
 

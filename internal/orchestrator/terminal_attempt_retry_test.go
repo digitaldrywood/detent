@@ -1153,7 +1153,7 @@ func TestMachineFailuresUseRetryOwner(t *testing.T) {
 			o.handleRunResult(t.Context(), s, event)
 		}},
 		{"merge exhaustion", func(o *Orchestrator, s *State, r Running) {
-			o.blockExhaustedMergeWorker(t.Context(), s, r, runpkg.Completion{IssueID: r.Issue.ID, CompletedAt: now}, mergeWorkerRetryExhaustedReason, 50, errors.New("merge failed"))
+			o.retryMachineCompletion(t.Context(), s, runpkg.Completion{IssueID: r.Issue.ID, CompletedAt: now}, r, 50, "merge failed")
 		}},
 		{"merge duration", func(o *Orchestrator, s *State, r Running) {
 			o.parkMergeWorkerDurationExceeded(t.Context(), s, r, runpkg.Completion{IssueID: r.Issue.ID, CompletedAt: now}, time.Hour, "progress")
