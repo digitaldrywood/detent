@@ -370,7 +370,6 @@ func TestLandingAuditKeepsClaimProvider(t *testing.T) {
 				cfg := config.Default()
 				cfg.Gate.SecurityAudit.TurnTimeoutMS = 250
 				cfg.Agents.ModelSelection.Enabled = new(false)
-				cfg.Agents.ModelSelection.ComplexModel = new("configured-complex-model")
 				cfg.Agents.Backends = []config.AgentBackend{
 					{ID: test.held, Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "test-held"},
 					{ID: test.alternate, Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "test-alternate"},
@@ -488,9 +487,7 @@ func TestNativeSecurityAuditVerification(t *testing.T) {
 		{name: "higher model cannot decide", initial: undetermined, final: undetermined, verdict: "wait"},
 		{name: "verifier failure stays instance owned", initial: undetermined, final: undetermined, failed: true},
 		{name: "verifier omission stays instance owned", initial: undetermined, final: `{"verdict":"pass","summary":"Safe","findings":[]}`, failed: true},
-		{name: "complex model unavailable", initial: undetermined, failed: true, unavailable: true},
-		{name: "complex catalog unavailable", initial: undetermined, failed: true, catalogFailure: true},
-		{name: "already complex still gets fresh verification", initial: undetermined, final: undetermined, verdict: "wait", alreadyComplex: true},
+		{name: "fresh verification runs in new session", initial: undetermined, final: undetermined, verdict: "wait", alreadyComplex: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -498,23 +495,12 @@ func TestNativeSecurityAuditVerification(t *testing.T) {
 			if tt.final != "" {
 				backend.outputs = append(backend.outputs, tt.final)
 			}
-			backend.models = []AgentModel{{ID: "complex-model", Model: "complex-model", SupportedReasoningEfforts: []string{"low", "medium", "high"}}}
-			if tt.unavailable {
-				backend.models = nil
-			}
-			if tt.catalogFailure {
-				backend.catalogErr = errors.New("catalog unavailable")
-			}
+			backend.models = []AgentModel{{ID: "audit-model", Model: "audit-model", SupportedReasoningEfforts: []string{"low", "medium", "high"}}}
 			cfg := config.Default()
 			cfg.Agents.ModelSelection.Enabled = new(false)
-			cfg.Agents.ModelSelection.ComplexModel = new("complex-model")
 			cfg.Agents.Backends = []config.AgentBackend{{ID: "audit", Kind: config.AgentBackendCodex, Protocol: "app-server", Command: "test-audit"}}
 			cfg.Agents.Routes = []config.AgentRoute{{Name: "audit", Role: RoleSecurityAudit, Backend: "audit", Model: "audit-model", Default: true}}
 			initialModel := "audit-model"
-			if tt.alreadyComplex {
-				initialModel = "complex-model"
-				cfg.Agents.Routes[0].Model = initialModel
-			}
 			sessions := &verificationAuditSessionStore{fakeSessionStore: &fakeSessionStore{sessionID: 73}}
 			runner, err := NewRunner(Dependencies{ProcessSource: emptyProcessSource, ProjectID: "prj_example", Workflow: config.Workflow{Config: cfg}, Workspace: &fakeWorkspaceBackend{}, AgentBackends: map[string]AgentBackend{"audit": backend}, SecurityAuditRoot: t.TempDir(), Store: sessions})
 			if err != nil {
@@ -547,8 +533,8 @@ func TestNativeSecurityAuditVerification(t *testing.T) {
 				t.Fatal("verification reused the original Detent session")
 			}
 			if calls == 2 {
-				if backend.requests[0].Model != initialModel || backend.requests[1].Model != "complex-model" || backend.requests[0].Workspace == backend.requests[1].Workspace {
-					t.Fatal("verification did not select the configured higher model in a new session")
+				if backend.requests[0].Model != initialModel || backend.requests[1].Model != initialModel || backend.requests[0].Workspace == backend.requests[1].Workspace {
+					t.Fatal("verification did not run in a fresh workspace with the configured audit model")
 				}
 				if execution.audit.Run.Verification == nil || execution.audit.Run.Verification.Initial.Findings[0].Certainty != securityaudit.CertaintyUndetermined {
 					t.Fatal("initial verdict was not retained on the Change")

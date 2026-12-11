@@ -97,7 +97,7 @@ func (r *Runner) planPhaseAgent(ctx context.Context, req RunRequest, workflow co
 	if err := req.setPhaseProvider(ctx, requirement); err != nil {
 		return nil, RunResult{}, err
 	}
-	agentConfig := workflow.Config.EffectiveModelSelection().SessionAgent(workflow.Config.Agent, selected.Selection.Level)
+	agentConfig := workflow.Config.Agent
 	timeout := durationFromMillis(workflow.Config.Agent.MaxTurnDurationMS)
 	if timeout <= 0 {
 		timeout = sessiontimeout.DefaultTurn

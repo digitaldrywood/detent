@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"reflect"
 	"testing"
@@ -17,7 +16,6 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
-	"github.com/digitaldrywood/detent/internal/selector"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -45,15 +43,20 @@ func TestProjectPageSchedulerAndLiveRoute(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, size := range []int{2} {
-				inherited := config.ModelSelection{Enabled: new(true), NormalModel: new(string(org)), Levels: map[string]config.ModelSelectionDefaults{}, Stages: map[string]config.ModelSelectionStage{}, Rules: &[]config.ModelSelectionRule{}}
-				for i := 0; i < size; i++ {
-					name := fmt.Sprintf("level_%03d", i)
-					inherited.Levels[name] = config.ModelSelectionDefaults{Model: new("normal"), Effort: new("high"), MaxSessionTokens: new(int64(i + 1)), MaxSessionDurationMS: new((1 << 33) + i + 100)}
-					inherited.Stages[name] = config.ModelSelectionStage{Level: new(name), IssueComplexity: new(i%2 == 0)}
-					*inherited.Rules = append(*inherited.Rules, config.ModelSelectionRule{Name: name, Level: name, Roles: []string{"code"}, Efforts: []string{"high"}, Selector: selector.Selector{And: []selector.Selector{{Labels: selector.Labels{Include: []string{name}}, Or: []selector.Selector{{PriorityIn: []int{1, 2}}, {Fields: []selector.FieldEquals{{Name: "state", Value: "Todo"}}}}}}}})
+			for range []int{2} {
+				inherited := config.ModelSelection{
+					Enabled: new(true),
+					Stages: map[string]config.ModelSelectionStage{
+						"code":   {Backend: new(config.AgentBackendCodex), Model: new(string(org)), Effort: new("high")},
+						"review": {Backend: new(config.AgentBackendAntigravity), Model: new("gemini-4-neon"), Effort: new("medium")},
+					},
 				}
-				override := config.ModelSelection{ComplexModel: new("example-complex"), BackendKinds: &[]string{}, Sources: map[string]string{}}
+				override := config.ModelSelection{
+					Stages: map[string]config.ModelSelectionStage{
+						"merge": {Model: new("example-merge"), Effort: new("low")},
+					},
+					Sources: map[string]string{},
+				}
 				prepare := func(value any) eventstore.Receipt {
 					t.Helper()
 					raw, err := json.Marshal(value)
@@ -102,36 +105,16 @@ func TestProjectPageSchedulerAndLiveRoute(t *testing.T) {
 					if err := json.Unmarshal(got.ModelSelection, &model); err != nil {
 						t.Fatal(err)
 					}
-					if model.NormalModel == nil || *model.NormalModel != string(org) || model.ComplexModel == nil || *model.ComplexModel != "example-complex" || model.BackendKinds == nil || len(*model.BackendKinds) != 0 {
-						t.Fatal("model lost tenant selection or explicit empty override")
-					}
-					for name, want := range inherited.Levels {
-						if !reflect.DeepEqual(model.Levels[name], want) {
-							t.Fatalf("model lost level %s", name)
-						}
+					if model.Stages["code"].Model == nil || *model.Stages["code"].Model != string(org) || model.Stages["merge"].Model == nil || *model.Stages["merge"].Model != "example-merge" {
+						t.Fatal("model lost tenant selection or project stage override")
 					}
 					for name, want := range inherited.Stages {
 						if !reflect.DeepEqual(model.Stages[name], want) {
 							t.Fatalf("model lost stage %s", name)
 						}
 					}
-					if model.Rules == nil {
-						t.Fatal("model lost rules")
-					}
-					for _, want := range *inherited.Rules {
-						found := false
-						for _, rule := range *model.Rules {
-							if rule.Name == want.Name && reflect.DeepEqual(rule, want) {
-								found = true
-								break
-							}
-						}
-						if !found {
-							t.Fatalf("model lost nested rule %s", want.Name)
-						}
-					}
-					normal, plan := model.Levels["normal"], model.Stages["plan"]
-					if normal.Model == nil || *normal.Model != "normal" || normal.Effort == nil || *normal.Effort != "high" || plan.Model == nil || *plan.Model != "complex" || plan.Effort == nil || *plan.Effort != "low" {
+					plan := model.Stages["plan"]
+					if plan.Model == nil || *plan.Model != "gpt-6-astra" || plan.Effort == nil || *plan.Effort != "low" {
 						t.Fatal("model lost inherited organization defaults")
 					}
 					if sourceModel == nil {
@@ -233,7 +216,7 @@ func testProjectPagePublication(t *testing.T, service *Service, f nativeFixture)
 	templates := config.ReporterContracts{"bug": {"Example section"}}
 	for range 2 {
 		if err := repository.WriteTenant(t.Context(), org, corestore.Background, func(w tenantstore.Writer) error {
-			published, err := w.(projectstore.PageMaintainer).PublishProjectPage(t.Context(), candidate, projectstore.Page{Body: string(org), Model: config.ModelSelection{Levels: map[string]config.ModelSelectionDefaults{}, Stages: map[string]config.ModelSelectionStage{}, Rules: &[]config.ModelSelectionRule{}}, ReporterTemplates: templates})
+			published, err := w.(projectstore.PageMaintainer).PublishProjectPage(t.Context(), candidate, projectstore.Page{Body: string(org), Model: config.ModelSelection{Stages: map[string]config.ModelSelectionStage{}}, ReporterTemplates: templates})
 			if !published {
 				t.Error("current or replayed project source rejected")
 			}
@@ -251,7 +234,7 @@ func testProjectPagePublication(t *testing.T, service *Service, f nativeFixture)
 		if err != nil {
 			return err
 		}
-		if !ready || page.Body != string(org) || page.Model.Levels == nil || page.Model.Stages == nil || page.Model.Rules == nil {
+		if !ready || page.Body != string(org) || page.Model.Stages == nil {
 			t.Errorf("project page lost tenant or explicit empty overrides: %+v", page)
 		}
 		if !reflect.DeepEqual(page.ReporterTemplates, templates) {
