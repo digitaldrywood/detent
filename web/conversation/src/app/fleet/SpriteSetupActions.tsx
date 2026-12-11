@@ -41,6 +41,34 @@ export function spriteConsoleCommand(name: string, organization?: string): strin
   return `sprite console -o ${shellArgument(trimmedOrganization)} -s ${shellArgument(name)}`;
 }
 
+const RECONCILED_SPRITE_MEMBER_STATUSES = new Set([
+  "awaiting_login",
+  "awaiting_setup",
+  "ready",
+  "sleeping",
+]);
+
+function hasReconciledMemberReadiness(spriteMember?: SpritePoolMember): boolean {
+  return Boolean(spriteMember?.status && RECONCILED_SPRITE_MEMBER_STATUSES.has(spriteMember.status));
+}
+
+export function filterReconciledSpriteProblems(
+  problems: FleetRunner["problems"],
+  spriteMember?: SpritePoolMember,
+): NonNullable<FleetRunner["problems"]> {
+  if (!problems?.length) return [];
+  if (!hasReconciledMemberReadiness(spriteMember)) return [...problems];
+  const activeProviderCommands = new Set(
+    (spriteMember?.waiting_for ?? [])
+      .filter((step) => step.check === "provider" && step.command)
+      .map((step) => step.command),
+  );
+  return problems.filter((problem) => {
+    if (!isProviderSignInProblem(problem)) return true;
+    return Boolean(problem.fix_command && activeProviderCommands.has(problem.fix_command));
+  });
+}
+
 export function spriteSetupPlanFromRunner(
   runner: FleetRunner,
   spriteMember?: SpritePoolMember,
@@ -59,7 +87,7 @@ export function spriteSetupPlanFromRunner(
   let needsCommitSigning = false;
   let commitSigningHint: string | undefined;
 
-  for (const problem of runner.problems ?? []) {
+  for (const problem of filterReconciledSpriteProblems(runner.problems, spriteMember)) {
     if (isProviderSignInProblem(problem) && problem.fix_command) {
       addCommand({
         id: `provider:${problem.subject ?? ""}:${problem.fix_command}`,

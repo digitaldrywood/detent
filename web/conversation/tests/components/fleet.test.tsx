@@ -1689,4 +1689,90 @@ describe("Sprite setup and attention commands", () => {
     expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
     expect(screen.queryByText(/sprite console/)).toBeNull();
   });
+
+  it("drops a stale retained Codex sign-in problem when reconciled member readiness shows only Claude still needs login on both HostCard and RunnerDetailPage", async () => {
+    const mixedReadinessRunner = {
+      ...RUNNER,
+      id: "runner_sprite_mixed_readiness",
+      display_name: "sprite-mixed",
+      hostname: "sprite-mixed",
+      health: "needs_attention",
+      connection_health: "online",
+      sprite: { name: "sprite-mixed", organization: "example-org-one", status: "running", can_wake: true, wake_failed: false },
+      project_checkouts: { prj_known: { status: "ready" as const } },
+      problems: [
+        { code: "backend_missing", project_id: "prj_known", subject: "codex", check: "provider sign-in", message: "not signed in", fix_command: "codex login --device-auth", fix_hint: "Sign in on this runner.", first_seen: "2026-10-31T20:00:00Z" },
+      ],
+    };
+    const claudeOnlyPendingMember: SpritePoolMember = {
+      name: "sprite-mixed",
+      organization: "example-org-one",
+      state: "enrolled",
+      bootstrap_log: "",
+      runner_id: mixedReadinessRunner.id,
+      idle_since: "2026-10-31T20:00:00Z",
+      status: "awaiting_login",
+      waiting_for: [{ check: "provider", command: "claude auth login" }],
+    };
+    const readyMember: SpritePoolMember = {
+      ...claudeOnlyPendingMember,
+      status: "ready",
+      waiting_for: [],
+    };
+
+    const listView = render(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [mixedReadinessRunner] }}
+        projects={PROJECTS}
+        spritePoolMembers={[claudeOnlyPendingMember]}
+        onOpenRunner={vi.fn()}
+      />,
+    );
+    const card = screen.getByTestId("host-card");
+    fireEvent.click(within(card).getByRole("button", { name: "Needs attention commands for sprite-mixed" }));
+    const listActions = await screen.findByTestId("sprite-setup-actions");
+    expect(within(listActions).getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
+    expect(within(listActions).getByText("claude auth login")).toBeTruthy();
+    expect(screen.queryByText("codex login --device-auth")).toBeNull();
+
+    listView.rerender(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [mixedReadinessRunner] }}
+        projects={PROJECTS}
+        spritePoolMembers={[readyMember]}
+        onOpenRunner={vi.fn()}
+      />,
+    );
+    expect(within(screen.getByTestId("host-card")).queryByRole("button", { name: "Needs attention commands for sprite-mixed" })).toBeNull();
+    expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
+    expect(screen.queryByText("codex login --device-auth")).toBeNull();
+    listView.unmount();
+
+    const detailView = render(
+      <RunnerDetailPage
+        runner={mixedReadinessRunner}
+        spriteMember={claudeOnlyPendingMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const detailActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(detailActions.getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
+    expect(detailActions.getByText("claude auth login")).toBeTruthy();
+    expect(screen.queryByText("codex login --device-auth")).toBeNull();
+
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={mixedReadinessRunner}
+        spriteMember={readyMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
+    expect(screen.queryByText("claude auth login")).toBeNull();
+    expect(screen.queryByText("codex login --device-auth")).toBeNull();
+  });
 });

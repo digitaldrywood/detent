@@ -18,7 +18,7 @@ import { PathValue } from "../account/controls.tsx";
 import { RUNNER_UPGRADE_COMMAND } from "../lib/detentUpdates.ts";
 import { AccountError } from "../account/api.ts";
 import { RunnerProblems } from "./RunnerProblems.tsx";
-import { SpriteSetupActions, spriteSetupPlanFromRunner } from "./SpriteSetupActions.tsx";
+import { filterReconciledSpriteProblems, SpriteSetupActions, spriteSetupPlanFromRunner } from "./SpriteSetupActions.tsx";
 import { formatRelativeTime } from "./format.ts";
 import { parseRunnerWindow, serializeRunnerWindow, type RunnerHours } from "./runnerSchedule.ts";
 import { reportsSandbox, runnerAccessOptions, spriteSandboxUnavailableReason } from "./runnerAccess.ts";
@@ -79,6 +79,7 @@ export function RunnerDetailPage({ runner, spriteMember, projects, editable, now
   const [error, setError] = React.useState("");
   const spriteSandboxBlocked = Boolean(runner.sprite) && !reportsSandbox(runner.backend_isolation);
   const spriteSetupPlan = spriteSetupPlanFromRunner(runner, spriteMember);
+  const visibleProblems = filterReconciledSpriteProblems(runner.problems, spriteMember);
   const knownIds = new Set(projects.map((project) => project.id));
   const unknownIds = [...new Set([...savedRouting.project_ids, ...draft.project_ids])].filter((id) => !knownIds.has(id));
   const choices = [...projects, ...unknownIds.map((id) => ({ id, name: "Unavailable project" }))];
@@ -186,13 +187,13 @@ export function RunnerDetailPage({ runner, spriteMember, projects, editable, now
           {runner.revision !== editingRunner.revision ? <Button type="button" variant="outline" disabled={saving} onClick={() => { resetDraft(); setError("Latest settings loaded. Review them before saving."); }}>Review latest settings</Button> : null}
         </header>
         <div className="min-w-0 space-y-7 text-sm">
-            {runner.claim_refusal_reason || runnerUpdateFailed(runner) || runner.sprite?.wake_failed || (runner.sprite && !runner.sprite.can_wake) || runner.problems?.length || spriteSetupPlan ? <Section title="Needs attention">
+            {runner.claim_refusal_reason || runnerUpdateFailed(runner) || runner.sprite?.wake_failed || (runner.sprite && !runner.sprite.can_wake) || visibleProblems.length || spriteSetupPlan ? <Section title="Needs attention">
             {runner.claim_refusal_reason || runnerUpdateFailed(runner) ? <div role="alert" data-testid="host-update" className="space-y-2 rounded-lg border border-warning/30 bg-warning/8 p-3">
               <p>Runner update needed</p><PathValue value={RUNNER_UPGRADE_COMMAND} />
             </div> : null}
             {runner.sprite?.wake_failed || (runner.sprite && !runner.sprite.can_wake) ? <p role="alert" className="text-warning-foreground">{runner.sprite.wake_failed ? "The Hub could not wake this Sprite. Check the Sprite and its project’s Sprites token." : "No Sprites token is set for an accessible project; the Hub cannot wake this Sprite."}</p> : null}
             {spriteSetupPlan ? <SpriteSetupActions plan={spriteSetupPlan} /> : null}
-            <RunnerProblems runner={runner} projects={projects} alert />
+            <RunnerProblems runner={{ ...runner, problems: visibleProblems }} projects={projects} alert />
             {runner.problems?.some((problem) => problem.code === "tier_unavailable") && canEdit ? runnerAccessOptions.filter(({ tier }) => tier !== savedRouting.isolation_tier && Object.keys(runner.backend_isolation ?? {}).length > 0 && Object.values(runner.backend_isolation ?? {}).every((tiers) => tiers.includes(tier))).map(({ tier, label }) => (
               <Button key={tier} type="button" variant="outline" size="sm" disabled={saving} onClick={() => void submit(tier)}>Switch to {label}</Button>
             )) : null}
