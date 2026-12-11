@@ -20,6 +20,10 @@ func MustImplement(recovery tracker.NativeRecovery, since time.Time, repairResum
 	if hasHumanCommentAfter(recovery, since) {
 		return true
 	}
+	return reviewRequiresImplementation(recovery, repairResume)
+}
+
+func reviewRequiresImplementation(recovery tracker.NativeRecovery, repairResume bool) bool {
 	detail := recovery.ChangeDetail
 	if detail == nil {
 		return false
@@ -30,7 +34,7 @@ func MustImplement(recovery tracker.NativeRecovery, since time.Time, repairResum
 	if len(OutstandingRejections(recovery, repairResume)) > 0 {
 		return true
 	}
-	return !repairResume && len(detail.Reviews) == 0 && detail.Summary.NativeReview == "changes_requested"
+	return !repairResume && detail.Summary.NativeReview == "changes_requested"
 }
 
 func OutstandingRejections(recovery tracker.NativeRecovery, repairResume bool) []*tracker.ChangeReview {
@@ -38,7 +42,9 @@ func OutstandingRejections(recovery tracker.NativeRecovery, repairResume bool) [
 	if detail == nil || detail.Change.CurrentVersion == "" {
 		return nil
 	}
-	var implReview, validatorReview, securityReview, genericReview *tracker.ChangeReview
+	var implReview, validatorReview, securityReview *tracker.ChangeReview
+	genericByPrincipal := make(map[string]*tracker.ChangeReview)
+	var principalOrder []string
 	for i := range detail.Reviews {
 		review := &detail.Reviews[i]
 		if review.VersionID != detail.Change.CurrentVersion {
@@ -52,11 +58,23 @@ func OutstandingRejections(recovery tracker.NativeRecovery, repairResume bool) [
 		case review.SecurityAudit != nil:
 			securityReview = review
 		default:
-			genericReview = review
+			if review.Decision == "commented" {
+				continue
+			}
+			key := review.Actor.PrincipalID
+			if _, seen := genericByPrincipal[key]; !seen {
+				principalOrder = append(principalOrder, key)
+			}
+			genericByPrincipal[key] = review
 		}
 	}
+	candidates := make([]*tracker.ChangeReview, 0, 3+len(principalOrder))
+	candidates = append(candidates, validatorReview, implReview, securityReview)
+	for _, key := range principalOrder {
+		candidates = append(candidates, genericByPrincipal[key])
+	}
 	var rejected []*tracker.ChangeReview
-	for _, review := range []*tracker.ChangeReview{validatorReview, implReview, securityReview, genericReview} {
+	for _, review := range candidates {
 		if !reviewRejected(review) {
 			continue
 		}
@@ -86,21 +104,24 @@ func reviewRejected(review *tracker.ChangeReview) bool {
 }
 
 func hasHumanCommentAfter(recovery tracker.NativeRecovery, since time.Time) bool {
-	if since.IsZero() {
-		return false
-	}
 	for _, comment := range recovery.Discussion {
 		if comment.Deleted {
 			continue
 		}
 		human := comment.Actor.Kind == "human" || comment.EditedBy != nil && comment.EditedBy.Kind == "human"
-		if human && (comment.CreatedAt.After(since) || comment.UpdatedAt.After(since)) {
+		if !human {
+			continue
+		}
+		if since.IsZero() || comment.CreatedAt.After(since) || comment.UpdatedAt.After(since) {
 			return true
 		}
 	}
 	if recovery.ChangeDetail != nil {
 		for _, comment := range recovery.ChangeDetail.Discussion {
-			if comment.Actor.Kind == "human" && comment.CreatedAt.After(since) {
+			if comment.Actor.Kind != "human" {
+				continue
+			}
+			if since.IsZero() || comment.CreatedAt.After(since) {
 				return true
 			}
 		}
@@ -223,7 +244,7 @@ func ReviewMatches(recovery tracker.NativeRecovery, local *workspace.RecoverySta
 }
 
 func TurnAttempt(recovery tracker.NativeRecovery, repairResume, landingNeedsWork bool, completed func(string) bool) *tracker.NativeAttempt {
-	if MustImplement(recovery, time.Time{}, repairResume, landingNeedsWork, false) {
+	if landingNeedsWork || reviewRequiresImplementation(recovery, repairResume) {
 		return nil
 	}
 	if detail := recovery.ChangeDetail; detail != nil && detail.Change.CurrentLanding() != nil {
@@ -266,7 +287,7 @@ func TurnAttempt(recovery tracker.NativeRecovery, repairResume, landingNeedsWork
 
 func PhaseTurnAttempt(recovery tracker.NativeRecovery, phase tracker.NativePhaseReceipt, completed func(string) bool) *tracker.NativeAttempt {
 	landingNeedsWork := LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != ""
-	if MustImplement(recovery, time.Time{}, false, landingNeedsWork, false) {
+	if landingNeedsWork || reviewRequiresImplementation(recovery, false) {
 		return nil
 	}
 	for i := len(recovery.Attempts) - 1; i >= 0; i-- {

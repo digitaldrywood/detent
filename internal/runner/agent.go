@@ -1703,19 +1703,20 @@ type runnerRun struct {
 	role              string
 	forgeHost         string
 
-	landing               LandingExecution
-	nativeLanding         bool
-	retainedLanding       bool
-	landingTarget         NativeLandingTarget
-	workerGitHub          workergithub.Policy
-	legacyPublishedSource bool
-	nativeImplement       bool
-	reviewRecovery        *tracker.NativeAttempt
-	turnRecovery          *tracker.NativeAttempt
-	repairResume          bool
-	publicationRecovery   bool
-	phaseSource           *tracker.NativePhaseReceipt
-	landingRework         bool
+	landing                   LandingExecution
+	nativeLanding             bool
+	retainedLanding           bool
+	landingTarget             NativeLandingTarget
+	workerGitHub              workergithub.Policy
+	legacyPublishedSource     bool
+	nativeImplement           bool
+	reviewRecovery            *tracker.NativeAttempt
+	turnRecovery              *tracker.NativeAttempt
+	repairResume              bool
+	publicationRecovery       bool
+	implementAfterPublication bool
+	phaseSource               *tracker.NativePhaseReceipt
+	landingRework             bool
 
 	workspaceIssue  workspace.Issue
 	sourceErr       error
@@ -1926,12 +1927,12 @@ func (r *Runner) run(ctx context.Context, req RunRequest) (returnValue RunResult
 		}
 		r.recordPipeline(run.req, gate.Interval("conflict_resolution", run.resolutionStarted, r.now(), outcome))
 	})
-	if run.req.phaseReceipts && run.workspaceIssue.NativeRework && (run.publicationRecovery || run.turnRecovery != nil) {
+	if run.req.phaseReceipts && run.workspaceIssue.NativeRework && !run.publicationRecovery && run.turnRecovery != nil {
 		if err := run.prepareRework(ctx); err != nil {
 			return RunResult{}, err
 		}
 		if run.reworkPrecheck.Status == workspace.MergePrepareStatusConflict || run.reworkSourceChanged {
-			run.publicationRecovery, run.turnRecovery = false, nil
+			run.turnRecovery = nil
 		}
 	}
 	if run.publicationRecovery || run.reviewRecovery != nil || run.turnRecovery != nil {
@@ -1984,7 +1985,7 @@ func (s *runnerRun) mustScheduleImplementation(ctx context.Context) (bool, error
 	recovery := s.req.Execution.Recovery()
 	landingNeedsWork := s.req.NativeLandingRework != nil || phaserecovery.LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != ""
 	since, reusedHead, reusedAttemptID := s.reusedSourceBinding(recovery)
-	criteriaChanged, err := s.reusedSourceCriteriaChanged(ctx, reusedHead, reusedAttemptID)
+	criteriaChanged, err := s.reusedSourceCriteriaChanged(ctx, recovery.Issue.Body, reusedHead, reusedAttemptID)
 	if err != nil {
 		return false, err
 	}
@@ -1996,12 +1997,21 @@ func (s *runnerRun) mustScheduleImplementationForContinuation(ctx context.Contex
 		return false, nil
 	}
 	recovery := s.req.Execution.Recovery()
+	if refresher, ok := s.req.Execution.(interface {
+		RefreshRecovery(context.Context) (tracker.NativeRecovery, error)
+	}); ok {
+		refreshed, err := refresher.RefreshRecovery(ctx)
+		if err != nil {
+			return false, err
+		}
+		recovery = refreshed
+	}
 	landingNeedsWork := s.req.NativeLandingRework != nil || phaserecovery.LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != ""
 	var since time.Time
 	var attemptID string
 	if recovery.ChangeDetail != nil {
 		for _, v := range recovery.ChangeDetail.Versions {
-			if source.VersionID != "" && v.ID == source.VersionID || source.VersionID == "" && v.HeadSHA == source.HeadSHA {
+			if source.VersionID != "" && v.ID == source.VersionID {
 				since = v.CreatedAt
 				attemptID = v.AttemptID
 				break
@@ -2011,6 +2021,9 @@ func (s *runnerRun) mustScheduleImplementationForContinuation(ctx context.Contex
 	if since.IsZero() && source.HeadSHA != "" {
 		for i := len(recovery.Attempts) - 1; i >= 0 && since.IsZero(); i-- {
 			attempt := recovery.Attempts[i]
+			if attemptID != "" && attempt.AttemptID != attemptID {
+				continue
+			}
 			for j := len(attempt.Steps) - 1; j >= 0; j-- {
 				step := attempt.Steps[j]
 				if step.Step == "agent_turn" && step.Source.HeadSHA == source.HeadSHA && !step.CompletedAt.IsZero() {
@@ -2021,7 +2034,7 @@ func (s *runnerRun) mustScheduleImplementationForContinuation(ctx context.Contex
 			}
 		}
 	}
-	criteriaChanged, err := s.reusedSourceCriteriaChanged(ctx, source.HeadSHA, attemptID)
+	criteriaChanged, err := s.reusedSourceCriteriaChanged(ctx, recovery.Issue.Body, source.HeadSHA, attemptID)
 	if err != nil {
 		return false, err
 	}
@@ -2029,12 +2042,18 @@ func (s *runnerRun) mustScheduleImplementationForContinuation(ctx context.Contex
 }
 
 func (s *runnerRun) reusedSourceBinding(recovery tracker.NativeRecovery) (since time.Time, head, attemptID string) {
-	versionCreatedAt := func(matchHead string) time.Time {
+	versionCreatedAt := func(versionID, matchHead, matchAttemptID string) time.Time {
 		if recovery.ChangeDetail == nil {
 			return time.Time{}
 		}
 		for _, v := range recovery.ChangeDetail.Versions {
-			if matchHead != "" && v.HeadSHA == matchHead || matchHead == "" && v.ID == recovery.ChangeDetail.Change.CurrentVersion {
+			if versionID != "" {
+				if v.ID == versionID {
+					return v.CreatedAt
+				}
+				continue
+			}
+			if matchHead != "" && matchAttemptID != "" && v.HeadSHA == matchHead && v.AttemptID == matchAttemptID {
 				return v.CreatedAt
 			}
 		}
@@ -2051,7 +2070,7 @@ func (s *runnerRun) reusedSourceBinding(recovery tracker.NativeRecovery) (since 
 				if step.Step != "agent_turn" || step.CompletedAt.IsZero() {
 					continue
 				}
-				if targetHead != "" && step.Source.HeadSHA != "" && step.Source.HeadSHA != targetHead {
+				if targetHead != "" && step.Source.HeadSHA != targetHead {
 					continue
 				}
 				return step.CompletedAt
@@ -2062,10 +2081,12 @@ func (s *runnerRun) reusedSourceBinding(recovery tracker.NativeRecovery) (since 
 	switch {
 	case s.reviewRecovery != nil:
 		attemptID = s.reviewRecovery.AttemptID
+		var versionID string
 		if recovery.Change != nil {
 			head = recovery.Change.HeadSHA
+			versionID = recovery.Change.VersionID
 		}
-		since = versionCreatedAt("")
+		since = versionCreatedAt(versionID, head, attemptID)
 		if since.IsZero() {
 			since = turnStepCompletedAt(attemptID, head)
 		}
@@ -2079,25 +2100,27 @@ func (s *runnerRun) reusedSourceBinding(recovery tracker.NativeRecovery) (since 
 		}
 		since = turnStepCompletedAt(attemptID, head)
 		if since.IsZero() {
-			since = versionCreatedAt(head)
+			since = versionCreatedAt("", head, attemptID)
 		}
 	case s.phaseSource != nil:
 		attemptID = s.phaseSource.AttemptID
 		head = s.phaseSource.HeadSHA
 		since = turnStepCompletedAt(attemptID, head)
 		if since.IsZero() {
-			since = versionCreatedAt(head)
+			since = versionCreatedAt("", head, attemptID)
 		}
 	default:
-		since = versionCreatedAt("")
+		var versionID string
 		if recovery.Change != nil {
 			head = recovery.Change.HeadSHA
+			versionID = recovery.Change.VersionID
 		}
+		since = versionCreatedAt(versionID, head, "")
 	}
 	return since, head, attemptID
 }
 
-func (s *runnerRun) reusedSourceCriteriaChanged(ctx context.Context, reusedHead, reusedAttemptID string) (bool, error) {
+func (s *runnerRun) reusedSourceCriteriaChanged(ctx context.Context, recoveryBody, reusedHead, reusedAttemptID string) (bool, error) {
 	execution, ok := s.req.Execution.(RoundVerdictExecution)
 	if !ok {
 		return false, nil
@@ -2106,7 +2129,11 @@ func (s *runnerRun) reusedSourceCriteriaChanged(ctx context.Context, reusedHead,
 	if contractErr != nil {
 		return true, nil
 	}
-	criteria := contract.AcceptanceCriteria(s.req.Issue.Description)
+	issueBody := strings.TrimSpace(recoveryBody)
+	if issueBody == "" {
+		issueBody = s.req.Issue.Description
+	}
+	criteria := contract.AcceptanceCriteria(issueBody)
 	currentRev, revErr := progresscheck.CriteriaRevision(criteria)
 	if revErr != nil {
 		return true, nil
@@ -2118,19 +2145,16 @@ func (s *runnerRun) reusedSourceCriteriaChanged(ctx context.Context, reusedHead,
 		}
 		return true, nil
 	}
-	if previous == nil {
-		return false, nil
-	}
-	if previous.CriteriaRevision == "" {
-		return len(criteria) > 0, nil
+	if previous == nil || previous.CriteriaRevision == "" {
+		return true, nil
 	}
 	if previous.CriteriaRevision != currentRev {
 		return true, nil
 	}
-	if reusedHead != "" && previous.HeadSHA != "" && previous.HeadSHA != reusedHead {
+	if reusedHead == "" || previous.HeadSHA == "" || previous.HeadSHA != reusedHead {
 		return true, nil
 	}
-	if reusedAttemptID != "" && previous.AttemptID != "" && previous.AttemptID != reusedAttemptID && (reusedHead == "" || previous.HeadSHA != reusedHead) {
+	if reusedAttemptID == "" || previous.AttemptID == "" || previous.AttemptID != reusedAttemptID {
 		return true, nil
 	}
 	return false, nil
@@ -2146,7 +2170,6 @@ func (s *runnerRun) prepareRecoveryAndPolicy(ctx context.Context) (RunResult, bo
 			s.phaseSource = continuation.LastPushed
 		}
 		resumePhase := s.phaseSource != nil && continuation.NextPhase != RunModeImplement && continuation.NextPhase != RunModePlan
-		s.publicationRecovery = s.publicationRecovery && resumePhase
 		if resumePhase && !s.req.operatorFreshRetry() && !tracker.IsPlanPhase(s.phaseSource.Phase) {
 			s.turnRecovery = nativePhaseTurnResumeAttempt(recovery, *s.phaseSource)
 		}
@@ -2154,13 +2177,14 @@ func (s *runnerRun) prepareRecoveryAndPolicy(ctx context.Context) (RunResult, bo
 	} else {
 		s.reviewRecovery, s.turnRecovery, s.repairResume = nativeRunRecovery(s.req, s.mode, gate.Effective(s.workflow.Config.Gate).Run)
 	}
-	if s.mode == RunModeImplement && s.req.Execution != nil && (s.reviewRecovery != nil || s.turnRecovery != nil) {
+	if s.mode == RunModeImplement && s.req.Execution != nil && (s.publicationRecovery || s.reviewRecovery != nil || s.turnRecovery != nil) {
 		mustImpl, err := s.mustScheduleImplementation(ctx)
 		if err != nil {
 			return RunResult{}, false, err
 		}
 		if mustImpl {
 			s.reviewRecovery, s.turnRecovery, s.repairResume = nil, nil, false
+			s.implementAfterPublication = s.publicationRecovery
 		}
 	}
 	if s.req.Execution != nil && !s.req.phaseReceipts && !s.legacyPublishedSource && !s.nativeLanding && !s.publicationRecovery && s.reviewRecovery == nil && s.turnRecovery == nil {
@@ -2913,6 +2937,15 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 	}
 	var repair *sourceRepair
 	if !errors.As(err, &repair) || sessionErr != nil {
+		if err == nil && sessionErr == nil && s.implementAfterPublication {
+			s.publicationRecovery = false
+			s.implementAfterPublication = false
+			s.req.reviewSource = reviewSource
+			s.req.finalizeNativeWork = false
+			s.req.retainedReview = nil
+			s.afterRunPending = true
+			return RunResult{}, false, nil
+		}
 		return result, true, errors.Join(err, sessionErr)
 	}
 	if err := errors.Join(executionCancellation(s.req), context.Cause(ctx), s.req.Execution.Validate(ctx)); err != nil {
@@ -3467,7 +3500,8 @@ func (s *runnerRun) handleRoundDeadline(ctx context.Context, sessionCtx context.
 		return progresscheck.AwaitRoundAuthority(ctx, s.req.verifyPhaseAuthority, retry)
 	}
 	assessment, verdictErr := s.r.decideRound(sessionCtx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "implement", s.deadlines.Evidence(), execution.result, execution.err, false, retry)
-	if verdictErr != nil && !errors.Is(verdictErr, ErrExecutionAuthorityUnavailable) && !errors.Is(verdictErr, ErrWorkerProcessReap) &&
+	var judgeUnavailable *roundJudgeUnavailableError
+	if errors.As(verdictErr, &judgeUnavailable) && !errors.Is(verdictErr, ErrExecutionAuthorityUnavailable) && !errors.Is(verdictErr, ErrWorkerProcessReap) &&
 		!cooperativeStopError(verdictErr) && !StopProviderSupervision(s.req.Execution, verdictErr) && sessionCtx.Err() == nil {
 		s.r.logWorkerEventLevel(slog.LevelWarn, s.req.Issue, "worker_round_judge_unavailable", "phase", "implement", "error", verdictErr)
 		assessment = progresscheck.RoundAssessment{Action: progresscheck.RoundContinue, NextPhase: RunModeImplement}
@@ -3682,13 +3716,14 @@ func (s *runnerRun) prepareAndHandleSourceRepair(ctx context.Context, sessionCtx
 			if err == nil {
 				var verdictErr error
 				assessment, verdictErr = s.r.decideRound(afterRunCtx, s.req, s.runWorkspace, s.info, s.workspaceIssue, "project_gate", repair.output, *result, repair, false, nil)
+				var judgeUnavailable *roundJudgeUnavailableError
 				if verdictErr != nil {
-					if errors.Is(verdictErr, ErrExecutionAuthorityUnavailable) || errors.Is(verdictErr, ErrWorkerProcessReap) ||
-						cooperativeStopError(verdictErr) || StopProviderSupervision(s.req.Execution, verdictErr) || afterRunCtx.Err() != nil {
-						err = verdictErr
-					} else {
+					if errors.As(verdictErr, &judgeUnavailable) && !errors.Is(verdictErr, ErrExecutionAuthorityUnavailable) && !errors.Is(verdictErr, ErrWorkerProcessReap) &&
+						!cooperativeStopError(verdictErr) && !StopProviderSupervision(s.req.Execution, verdictErr) && afterRunCtx.Err() == nil {
 						s.r.logWorkerEventLevel(slog.LevelWarn, s.req.Issue, "worker_round_judge_unavailable", "phase", "project_gate", "error", verdictErr)
 						assessment = progresscheck.RoundAssessment{Action: progresscheck.RoundContinue, NextPhase: RunModeImplement}
+					} else {
+						err = verdictErr
 					}
 				}
 			}

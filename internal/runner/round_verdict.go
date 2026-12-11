@@ -23,6 +23,13 @@ import (
 
 var errNativeLandingSetup = errors.New("native landing setup is unavailable")
 
+type roundJudgeUnavailableError struct {
+	err error
+}
+
+func (e *roundJudgeUnavailableError) Error() string { return e.err.Error() }
+func (e *roundJudgeUnavailableError) Unwrap() error { return e.err }
+
 type RoundVerdictExecution interface {
 	LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error)
 	RecordRoundVerdict(context.Context, progresscheck.RoundInput) error
@@ -177,11 +184,18 @@ func (r *Runner) assessRound(ctx context.Context, execution RoundVerdictExecutio
 	selectorCtx := runworkspace.SelectorContext(req.SelectorContext, workflow)
 	role, selection, agent, backendConfig, err := agentselect.SelectReadOnlyBackend(runtime.backendSet(), req.Issue, selectorCtx, RunModeImplement)
 	if err != nil {
-		return progresscheck.RoundAssessment{}, progresscheck.RoundInput{}, err
+		return progresscheck.RoundAssessment{}, progresscheck.RoundInput{}, &roundJudgeUnavailableError{err: err}
 	}
 	modelProvider, serviceTier, effort := agentselect.AgentTurnIdentityOptions(backendConfig)
 	request := AgentTurnRequest{Model: agentselect.EffectiveModel("", selection.Model, agentselect.DefaultModelForSelection(runtime.router, role, selection)), ModelProvider: modelProvider, ServiceTier: serviceTier, ReasoningEffort: effort, MaxDuration: progresscheck.MaxDuration}
-	generate := r.textGenerator(agent, request, req.Execution, backendConfig.Kind, progresscheck.MaxOutputBytes, "Assess the recorded round evidence. Do not call tools or read files.")
+	rawGenerate := r.textGenerator(agent, request, req.Execution, backendConfig.Kind, progresscheck.MaxOutputBytes, "Assess the recorded round evidence. Do not call tools or read files.")
+	generate := func(ctx context.Context, prompt string) (string, error) {
+		out, genErr := rawGenerate(ctx, prompt)
+		if genErr != nil {
+			return "", &roundJudgeUnavailableError{err: genErr}
+		}
+		return out, nil
+	}
 	var discussion strings.Builder
 	for _, comment := range slices.Backward(req.Execution.Recovery().Discussion) {
 		humanAuthor := comment.Actor.Kind == "human" && comment.Actor.PrincipalID != ""

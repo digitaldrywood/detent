@@ -492,7 +492,11 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		}
 	}
 	if mode == RunModeImplement && req.Execution != nil && req.Admission == nil &&
-		req.phaseContinuation != nil && req.phaseContinuation.Plan != nil && !req.phaseContinuation.Plan.Accepted {
+		req.phaseContinuation != nil && req.phaseContinuation.Plan != nil &&
+		!req.phaseContinuation.Plan.Accepted &&
+		strings.TrimSpace(req.phaseContinuation.Plan.Draft) != "" &&
+		strings.TrimSpace(req.phaseContinuation.Plan.Answer) == "" &&
+		gate.EffectivePlan(workflow.Config.Plan).Review != gate.PlanReviewAutomated {
 		return RunResult{
 			FinalState:   FinalStateCompleted,
 			Output:       RunOutputPlanApprovalWait,
@@ -546,6 +550,14 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		if execution, ok := req.Execution.(NativeReviewContinuationExecution); ok {
 			runErr = execution.PrepareReview(guarded, continuation.Source)
 			if runErr == nil {
+				if invalidated, checkErr := r.reviewContinuationHasNewHumanFeedback(guarded, req, continuation.Source); checkErr != nil {
+					runErr = checkErr
+				} else if invalidated {
+					req.NativeReviewContinuation = nil
+					result = RunResult{}
+				}
+			}
+			if runErr == nil && req.NativeReviewContinuation != nil {
 				var release func()
 				req.retainedReview, release = r.existingReviewWorkspace(guarded, req, phaseWorkspace)
 				defer release()
@@ -553,7 +565,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		} else {
 			runErr = fmt.Errorf("%w: native review continuation is unavailable", ErrNativeRecoveryRequired)
 		}
-		if runErr == nil && (req.AttemptWorkspace.Key() != "" || supportsResumeReviewWorkspace(phaseWorkspace)) {
+		if runErr == nil && req.NativeReviewContinuation != nil && (req.AttemptWorkspace.Key() != "" || supportsResumeReviewWorkspace(phaseWorkspace)) {
 			result.retainedReview = req.retainedReview
 			if result.retainedReview == nil {
 				var release func()
@@ -566,7 +578,8 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 				result.WorkspaceBranch = result.retainedReview.info.Branch
 			}
 		}
-	} else if runErr == nil {
+	}
+	if runErr == nil && req.NativeReviewContinuation == nil {
 		retryDelay := roundRetryDelay(workflow.Config.Agent.MaxRetryBackoffMS)
 		var retries progresscheck.RoundDeadlines
 		for {
@@ -847,6 +860,40 @@ func executionCheckpointPreservingPublication(execution Execution, state *worksp
 		}
 	}
 	return executionCheckpoint(state)
+}
+
+func (r *Runner) reviewContinuationHasNewHumanFeedback(ctx context.Context, req RunRequest, source tracker.NativeChangeReference) (bool, error) {
+	var validation NativeValidation
+	var err error
+	switch exec := req.Execution.(type) {
+	case NativeReviewExecution:
+		validation, err = exec.ReviewVersion(ctx)
+	case NativeValidatorExecution:
+		validation, err = exec.ValidatorVersion(ctx)
+	default:
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var since time.Time
+	if validation.Version != nil {
+		since = validation.Version.CreatedAt
+	}
+	if since.IsZero() {
+		if recovery := req.Execution.Recovery(); recovery.ChangeDetail != nil {
+			for _, v := range recovery.ChangeDetail.Versions {
+				if source.VersionID != "" && v.ID == source.VersionID {
+					since = v.CreatedAt
+					break
+				}
+			}
+		}
+	}
+	if since.IsZero() {
+		return len(validation.Discussion.Issue) > 0 || len(validation.Discussion.Change) > 0, nil
+	}
+	return validation.Discussion.HumanFeedbackSince(since), nil
 }
 
 func (req RunRequest) publicationRecovery(mode string) bool {

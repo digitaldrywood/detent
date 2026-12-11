@@ -178,3 +178,85 @@ func TestMustImplementRepairResumeDoesNotSuppressUnrelatedRejection(t *testing.T
 		t.Fatal("MustImplement() = false, want true when unrelated security audit rejection remains open")
 	}
 }
+
+func TestMustImplementPerPrincipalReviewsAndUndatedReceipt(t *testing.T) {
+	t.Parallel()
+	baseTime := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name     string
+		recovery tracker.NativeRecovery
+		since    time.Time
+		want     bool
+	}{
+		{
+			name: "second reviewer approval does not clear first reviewer changes_requested",
+			recovery: tracker.NativeRecovery{
+				ChangeDetail: &tracker.ChangeDetail{
+					Change: tracker.ChangeRequest{ID: "chg-1", CurrentVersion: "ver-1"},
+					Summary: tracker.ChangeSummary{
+						NativeReview: "changes_requested",
+					},
+					Reviews: []tracker.ChangeReview{
+						{VersionID: "ver-1", Actor: tracker.Actor{PrincipalID: "reviewer-1"}, Decision: "changes_requested"},
+						{VersionID: "ver-1", Actor: tracker.Actor{PrincipalID: "reviewer-2"}, Decision: "approved"},
+					},
+				},
+			},
+			since: baseTime,
+			want:  true,
+		},
+		{
+			name: "second reviewer comment does not clear first reviewer changes_requested",
+			recovery: tracker.NativeRecovery{
+				ChangeDetail: &tracker.ChangeDetail{
+					Change: tracker.ChangeRequest{ID: "chg-1", CurrentVersion: "ver-1"},
+					Reviews: []tracker.ChangeReview{
+						{VersionID: "ver-1", Actor: tracker.Actor{PrincipalID: "reviewer-1"}, Decision: "changes_requested"},
+						{VersionID: "ver-1", Actor: tracker.Actor{PrincipalID: "reviewer-2"}, Decision: "commented"},
+					},
+				},
+			},
+			since: baseTime,
+			want:  true,
+		},
+		{
+			name: "same reviewer later approval clears their earlier rejection",
+			recovery: tracker.NativeRecovery{
+				ChangeDetail: &tracker.ChangeDetail{
+					Change: tracker.ChangeRequest{ID: "chg-1", CurrentVersion: "ver-1"},
+					Reviews: []tracker.ChangeReview{
+						{VersionID: "ver-1", Actor: tracker.Actor{PrincipalID: "reviewer-1"}, Decision: "changes_requested"},
+						{VersionID: "ver-1", Actor: tracker.Actor{PrincipalID: "reviewer-1"}, Decision: "approved"},
+					},
+				},
+			},
+			since: baseTime,
+			want:  false,
+		},
+		{
+			name: "undated receipt conservatively invalidates skip when human comment exists",
+			recovery: tracker.NativeRecovery{
+				Discussion: []tracker.NativeComment{
+					{Actor: tracker.Actor{Kind: "human", PrincipalID: "user-1"}, Body: "Clarification", CreatedAt: baseTime},
+				},
+			},
+			since: time.Time{},
+			want:  true,
+		},
+		{
+			name:  "undated receipt with no human comments does not force implementation",
+			since: time.Time{},
+			want:  false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := MustImplement(tt.recovery, tt.since, false, false, false); got != tt.want {
+				t.Fatalf("MustImplement() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
