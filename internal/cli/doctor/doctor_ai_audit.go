@@ -51,9 +51,8 @@ var deprecatedHarnessInstructionPhrases = []struct {
 func CheckHarnessHygiene(id string, cfg workflowconfig.Config, files []InstructionFile) Check {
 	var findings []string
 	for _, file := range files {
-		lower := strings.ToLower(file.text)
 		for _, rule := range deprecatedHarnessInstructionPhrases {
-			if strings.Contains(lower, rule.phrase) {
+			if containsActiveDeprecatedPhrase(file.text, rule.phrase) {
 				findings = append(findings, fmt.Sprintf("%s contains deprecated harness directive %q — %s", file.path, rule.phrase, rule.recommendation))
 			}
 		}

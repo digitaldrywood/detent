@@ -35,6 +35,14 @@ func TestCheckHarnessHygiene(t *testing.T) {
 			wantStatus: OK,
 		},
 		{
+			name: "prohibitions and migration notes pass cleanly",
+			cfg:  workflowconfig.Default(),
+			files: []InstructionFile{
+				{path: "AGENTS.md", text: "Never use RoundBlocked.\nDo not rely on an AI round verdict or go_test_receipts.\n", bytes: 80},
+			},
+			wantStatus: OK,
+		},
+		{
 			name: "deprecated round verdict and missing review backend",
 			cfg:  missingBackendCfg,
 			files: []InstructionFile{

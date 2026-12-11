@@ -176,8 +176,8 @@ func checkDoctorHarnessHygiene(id string, cfg workflowconfig.Config, files []doc
 	return doctorCheckResultFrom(doctor.CheckHarnessHygiene(id, cfg, files))
 }
 
-func checkDoctorProjectIdiomAlignment(id string, project globalconfig.Project, workflow workflowconfig.Workflow, files []doctorInstructionFile) doctorCheck {
-	return doctorCheckResultFrom(doctor.CheckProjectIdiomAlignment(id, project, workflow, files))
+func checkDoctorProjectIdiomAlignment(ctx context.Context, id string, project globalconfig.Project, workflow workflowconfig.Workflow, files []doctorInstructionFile) doctorCheck {
+	return doctorCheckResultFrom(doctor.CheckProjectIdiomAlignment(ctx, id, project, workflow, files))
 }
 
 func checkDoctorAIHarnessAudit(ctx context.Context, id string, cfg workflowconfig.Config, files []doctorInstructionFile, runAI func(context.Context, string) (string, error)) doctorCheck {

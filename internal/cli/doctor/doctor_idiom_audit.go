@@ -1,8 +1,11 @@
 package doctor
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -21,10 +24,12 @@ const (
 	idiomCategoryInstructions = "instruction_alignment"
 )
 
-var deprecatedConfigKeys = map[string]struct {
+type deprecatedConfigRule struct {
 	issue string
 	hint  string
-}{
+}
+
+var deprecatedConfigPaths = map[string]deprecatedConfigRule{
 	"planphase": {
 		issue: "uses deprecated planphase knob",
 		hint:  "Remove planphase from detent.yaml; handle planning inside the native implementation and review workflow.",
@@ -33,17 +38,77 @@ var deprecatedConfigKeys = map[string]struct {
 		issue: "uses deprecated plan_phase knob",
 		hint:  "Remove plan_phase from detent.yaml; handle planning inside the native implementation and review workflow.",
 	},
+	"plan.planphase": {
+		issue: "uses deprecated plan.planphase knob",
+		hint:  "Remove plan.planphase from detent.yaml; handle planning inside the native implementation and review workflow.",
+	},
+	"plan.plan_phase": {
+		issue: "uses deprecated plan.plan_phase knob",
+		hint:  "Remove plan.plan_phase from detent.yaml; handle planning inside the native implementation and review workflow.",
+	},
+	"gate.planphase": {
+		issue: "uses deprecated gate.planphase knob",
+		hint:  "Remove gate.planphase from detent.yaml; handle planning inside the native implementation and review workflow.",
+	},
+	"gate.plan_phase": {
+		issue: "uses deprecated gate.plan_phase knob",
+		hint:  "Remove gate.plan_phase from detent.yaml; handle planning inside the native implementation and review workflow.",
+	},
 	"go_test_receipts": {
 		issue: "uses deprecated go_test_receipts knob",
 		hint:  "Remove go_test_receipts from detent.yaml; rely on Go's build/test cache and Hub ChangeVersion validation records.",
+	},
+	"gate.go_test_receipts": {
+		issue: "uses deprecated gate.go_test_receipts knob",
+		hint:  "Remove gate.go_test_receipts from detent.yaml; rely on Go's build/test cache and Hub ChangeVersion validation records.",
+	},
+	"agent.go_test_receipts": {
+		issue: "uses deprecated agent.go_test_receipts knob",
+		hint:  "Remove agent.go_test_receipts from detent.yaml; rely on Go's build/test cache and Hub ChangeVersion validation records.",
+	},
+	"runner.go_test_receipts": {
+		issue: "uses deprecated runner.go_test_receipts knob",
+		hint:  "Remove runner.go_test_receipts from detent.yaml; rely on Go's build/test cache and Hub ChangeVersion validation records.",
+	},
+	"cache.go_test_receipts": {
+		issue: "uses deprecated cache.go_test_receipts knob",
+		hint:  "Remove cache.go_test_receipts from detent.yaml; rely on Go's build/test cache and Hub ChangeVersion validation records.",
 	},
 	"round_verdict": {
 		issue: "uses deprecated round_verdict in-band judge knob",
 		hint:  "Remove round_verdict from detent.yaml; route failures directly to rework with bounded raw evidence.",
 	},
+	"agent.round_verdict": {
+		issue: "uses deprecated agent.round_verdict in-band judge knob",
+		hint:  "Remove agent.round_verdict from detent.yaml; route failures directly to rework with bounded raw evidence.",
+	},
+	"gate.round_verdict": {
+		issue: "uses deprecated gate.round_verdict in-band judge knob",
+		hint:  "Remove gate.round_verdict from detent.yaml; route failures directly to rework with bounded raw evidence.",
+	},
+	"recovery.round_verdict": {
+		issue: "uses deprecated recovery.round_verdict in-band judge knob",
+		hint:  "Remove recovery.round_verdict from detent.yaml; route failures directly to rework with bounded raw evidence.",
+	},
 	"round_blocked": {
 		issue: "uses deprecated round_blocked parking knob",
 		hint:  "Remove round_blocked from detent.yaml; Blocked is reserved for explicit human_action or operator stops.",
+	},
+	"agent.round_blocked": {
+		issue: "uses deprecated agent.round_blocked parking knob",
+		hint:  "Remove agent.round_blocked from detent.yaml; Blocked is reserved for explicit human_action or operator stops.",
+	},
+	"gate.round_blocked": {
+		issue: "uses deprecated gate.round_blocked parking knob",
+		hint:  "Remove gate.round_blocked from detent.yaml; Blocked is reserved for explicit human_action or operator stops.",
+	},
+	"recovery.round_blocked": {
+		issue: "uses deprecated recovery.round_blocked parking knob",
+		hint:  "Remove recovery.round_blocked from detent.yaml; Blocked is reserved for explicit human_action or operator stops.",
+	},
+	"tracker.round_blocked": {
+		issue: "uses deprecated tracker.round_blocked parking knob",
+		hint:  "Remove tracker.round_blocked from detent.yaml; Blocked is reserved for explicit human_action or operator stops.",
 	},
 }
 
@@ -98,40 +163,72 @@ var idiomInstructionRules = []struct {
 }
 
 var (
-	backtickSpanPattern  = regexp.MustCompile("`([^`\n]+)`")
-	scriptTokenPattern   = regexp.MustCompile(`(?:\./)?scripts/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+`)
-	makeTargetLineRegexp = regexp.MustCompile(`^([A-Za-z0-9_.-]+(?:\s+[A-Za-z0-9_.-]+)*)\s*:(?:[^=]|$)`)
-	shellRunners         = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "pwsh": true, "python": true, "python3": true, "node": true}
-	checkedPathExts      = map[string]bool{
-		".go": true, ".md": true, ".yaml": true, ".yml": true, ".sh": true,
-		".json": true, ".sql": true, ".ts": true, ".tsx": true, ".js": true,
-		".py": true, ".toml": true,
+	backtickSpanPattern    = regexp.MustCompile("`([^`\n]+)`")
+	scriptTokenPattern     = regexp.MustCompile(`(?:\./)?scripts/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+`)
+	makeTargetLineRegexp   = regexp.MustCompile(`^([A-Za-z0-9_.%-]+(?:\s+[A-Za-z0-9_.%-]+)*)\s*:(?:[^=]|$)`)
+	makeIncludeLineRegexp  = regexp.MustCompile(`^(?:-?include|sinclude)\s+(.+)$`)
+	fileExtensionPattern   = regexp.MustCompile(`^\.[A-Za-z][A-Za-z0-9_-]{0,9}$`)
+	sentenceSplitPattern   = regexp.MustCompile(`[.!?]+(?:\s+|$)|;\s+`)
+	prohibitionLinePattern = regexp.MustCompile(`(?i)\b(never|do not|don't|must not|avoid|forbid|forbids|forbidden|prohibit|prohibits|prohibited|deprecated|retired|removed|no longer|instead of|rather than|without|replace|replacing|migrate away)\b`)
+	rootFileExtensions     = map[string]bool{
+		".md": true,
 	}
-	ignoredGeneratedPaths = map[string]bool{
-		"docs/config.md":        true,
-		"config.reference.yaml": true,
-		"static/css/output.css": true,
-	}
-	ignoredPathPrefixes = []string{
-		"tmp/",
-		".detent/",
-		"static/app/conversation/",
+	examplePathPrefixes = []string{
 		"example-org/",
 		"owner/",
 		"path/to/",
-		"var/",
-		"coverage/",
 	}
+	posixShellRunners  = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true}
+	pythonShellRunners = map[string]bool{"python": true, "python3": true}
+	nodeShellRunners   = map[string]bool{"node": true}
+	pwshShellRunners   = map[string]bool{"pwsh": true, "powershell": true}
 )
 
-func CheckProjectIdiomAlignment(id string, project globalconfig.Project, workflow workflowconfig.Workflow, files []InstructionFile) Check {
+type makefileInfo struct {
+	exists         bool
+	targets        map[string]bool
+	patternTargets []string
+	dynamicInclude bool
+}
+
+func (m makefileInfo) hasTarget(target string) bool {
+	if m.targets[target] {
+		return true
+	}
+	for _, pattern := range m.patternTargets {
+		if matchMakePattern(pattern, target) {
+			return true
+		}
+	}
+	return m.dynamicInclude
+}
+
+func matchMakePattern(pattern, target string) bool {
+	before, after, ok := strings.Cut(pattern, "%")
+	if !ok {
+		return pattern == target
+	}
+	return len(target) >= len(before)+len(after) &&
+		strings.HasPrefix(target, before) &&
+		strings.HasSuffix(target, after)
+}
+
+func CheckProjectIdiomAlignment(ctx context.Context, id string, project globalconfig.Project, workflow workflowconfig.Workflow, files []InstructionFile) Check {
 	name := "Project " + id + " idiom_alignment"
 	sourceRoot := resolveExistingSourceRoot(project, workflow.Config)
 	findings := make([]IdiomFinding, 0)
 
-	findings = append(findings, auditConfigIdioms(project, workflow, sourceRoot)...)
+	findings = append(findings, auditConfigIdioms(ctx, project, workflow, sourceRoot)...)
 	findings = append(findings, auditGateAlignment(workflow, sourceRoot)...)
 	findings = append(findings, auditInstructionAlignment(workflow, files, sourceRoot)...)
+	if sourceRoot == "" {
+		findings = append(findings, IdiomFinding{
+			Category: idiomCategoryConfig,
+			Source:   "workspace",
+			Issue:    "repository checkout is unavailable locally; filesystem, Makefile, script, and stale-path checks were skipped",
+			Hint:     "Set workspace.source_root or project workdir to an existing local checkout so detent doctor can verify repository files and scripts.",
+		})
+	}
 	findings = dedupeIdiomFindings(findings)
 
 	if len(findings) == 0 {
@@ -157,6 +254,28 @@ func CheckProjectIdiomAlignment(id string, project globalconfig.Project, workflo
 		Hint:          strings.Join(hints, " "),
 		IdiomFindings: findings,
 	}
+}
+
+func containsActiveDeprecatedPhrase(text, phrase string) bool {
+	target := strings.ToLower(strings.TrimSpace(phrase))
+	if target == "" {
+		return false
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if !strings.Contains(strings.ToLower(line), target) {
+			continue
+		}
+		for _, sentence := range sentenceSplitPattern.Split(line, -1) {
+			if !strings.Contains(strings.ToLower(sentence), target) {
+				continue
+			}
+			if prohibitionLinePattern.MatchString(sentence) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func resolveExistingSourceRoot(project globalconfig.Project, cfg workflowconfig.Config) string {
@@ -199,40 +318,47 @@ func resolveExistingSourceRoot(project globalconfig.Project, cfg workflowconfig.
 	return filepath.Clean(expanded)
 }
 
-func auditConfigIdioms(project globalconfig.Project, workflow workflowconfig.Workflow, sourceRoot string) []IdiomFinding {
+func auditConfigIdioms(ctx context.Context, project globalconfig.Project, workflow workflowconfig.Workflow, sourceRoot string) []IdiomFinding {
 	var findings []IdiomFinding
 	cfg := workflow.Config
 	isNative := cfg.Tracker.Kind == workflowconfig.TrackerHubNative
 
 	if workflow.Definition.Layout == workflowconfig.ProjectDefinitionLegacy {
+		migrationPath := legacyMigrationWorkflowPath(project, workflow.Definition)
 		findings = append(findings, IdiomFinding{
 			Category: idiomCategoryConfig,
 			Source:   "WORKFLOW.md",
 			Issue:    "uses legacy single-file WORKFLOW.md frontmatter instead of split detent.yaml + WORKFLOW.md",
-			Hint:     "Split configuration into detent.yaml and instructions into WORKFLOW.md with `detent project migrate`.",
+			Hint:     "Migrate without changing runtime behavior: detent fix workflow-layout --workflow " + shellSingleQuote(migrationPath),
 		})
 	} else if sourceRoot != "" {
-		detentYAMLPath := filepath.Join(sourceRoot, "detent.yaml")
-		if _, err := os.Stat(detentYAMLPath); os.IsNotExist(err) {
-			findings = append(findings, IdiomFinding{
-				Category: idiomCategoryConfig,
-				Source:   "detent.yaml",
-				Issue:    "detent.yaml is missing from the repository root",
-				Hint:     "Add detent.yaml at the repository root to declare project workflow, gate, and backend configuration.",
-			})
+		hasPinnedConfig := workflow.DefinitionSources != nil && workflow.DefinitionSources.HasConfig
+		if !hasPinnedConfig {
+			detentYAMLPath := filepath.Join(sourceRoot, "detent.yaml")
+			if _, err := os.Stat(detentYAMLPath); os.IsNotExist(err) {
+				findings = append(findings, IdiomFinding{
+					Category: idiomCategoryConfig,
+					Source:   "detent.yaml",
+					Issue:    "detent.yaml is missing from the repository root",
+					Hint:     "Add detent.yaml at the repository root to declare project workflow, gate, and backend configuration.",
+				})
+			}
 		}
-		workflowMDPath := filepath.Join(sourceRoot, "WORKFLOW.md")
-		if _, err := os.Stat(workflowMDPath); os.IsNotExist(err) {
-			findings = append(findings, IdiomFinding{
-				Category: idiomCategoryConfig,
-				Source:   "WORKFLOW.md",
-				Issue:    "WORKFLOW.md is missing from the repository root",
-				Hint:     "Add WORKFLOW.md at the repository root with agent process and completion instructions.",
-			})
+		hasPinnedWorkflow := workflow.DefinitionSources != nil && len(workflow.DefinitionSources.Workflow) > 0
+		if !hasPinnedWorkflow {
+			workflowMDPath := filepath.Join(sourceRoot, "WORKFLOW.md")
+			if _, err := os.Stat(workflowMDPath); os.IsNotExist(err) {
+				findings = append(findings, IdiomFinding{
+					Category: idiomCategoryConfig,
+					Source:   "WORKFLOW.md",
+					Issue:    "WORKFLOW.md is missing from the repository root",
+					Hint:     "Add WORKFLOW.md at the repository root with agent process and completion instructions.",
+				})
+			}
 		}
 	}
 
-	findings = append(findings, auditRawConfigDeprecatedKeys(project, workflow, sourceRoot)...)
+	findings = append(findings, auditRawConfigDeprecatedKeys(ctx, project, workflow, sourceRoot)...)
 
 	if cfg.Plan.Enabled {
 		findings = append(findings, IdiomFinding{
@@ -302,38 +428,45 @@ func auditConfigIdioms(project globalconfig.Project, workflow workflowconfig.Wor
 	return findings
 }
 
-func auditRawConfigDeprecatedKeys(project globalconfig.Project, workflow workflowconfig.Workflow, sourceRoot string) []IdiomFinding {
-	candidates := make([]string, 0, 2)
-	if path := strings.TrimSpace(workflow.Definition.ConfigPath); path != "" {
-		candidates = append(candidates, path)
-	} else if sourceRoot != "" {
-		candidates = append(candidates, filepath.Join(sourceRoot, "detent.yaml"))
-	} else if path, err := ResolveProjectPath(project, project.Workflow); err == nil {
-		candidates = append(candidates, workflowconfig.DefinitionPath(path))
+func legacyMigrationWorkflowPath(project globalconfig.Project, definition workflowconfig.ProjectDefinition) string {
+	if strings.TrimSpace(project.WorkflowRef) == "" && strings.TrimSpace(definition.WorkflowPath) != "" {
+		return definition.WorkflowPath
 	}
+	workflowPath := strings.TrimSpace(project.Workflow)
+	if workflowPath == "" {
+		return "WORKFLOW.md"
+	}
+	if filepath.IsAbs(workflowPath) || strings.TrimSpace(project.Workdir) == "" {
+		return workflowPath
+	}
+	return filepath.Join(project.Workdir, filepath.FromSlash(workflowPath))
+}
 
+func shellSingleQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+}
+
+type rawYAMLSource struct {
+	name string
+	data []byte
+}
+
+func auditRawConfigDeprecatedKeys(ctx context.Context, project globalconfig.Project, workflow workflowconfig.Workflow, sourceRoot string) []IdiomFinding {
+	sources := collectSelectedRawYAMLSources(ctx, project, workflow, sourceRoot)
 	var findings []IdiomFinding
-	seenPaths := make(map[string]bool)
-	for _, path := range candidates {
-		cleaned := filepath.Clean(path)
-		if seenPaths[cleaned] {
-			continue
-		}
-		seenPaths[cleaned] = true
-		raw, err := os.ReadFile(cleaned)
-		if err != nil {
+	for _, src := range sources {
+		if len(bytes.TrimSpace(src.data)) == 0 {
 			continue
 		}
 		var doc yaml.Node
-		if err := yaml.Unmarshal(raw, &doc); err != nil {
+		if err := yaml.Unmarshal(src.data, &doc); err != nil {
 			continue
 		}
-		sourceName := filepath.Base(cleaned)
-		walkYAMLKeys(&doc, "", func(fullPath, key string) {
-			if rule, ok := deprecatedConfigKeys[strings.ToLower(strings.TrimSpace(key))]; ok {
+		walkYAMLKeys(&doc, "", func(fullPath string) {
+			if rule, ok := deprecatedConfigPaths[strings.ToLower(strings.TrimSpace(fullPath))]; ok {
 				findings = append(findings, IdiomFinding{
 					Category: idiomCategoryConfig,
-					Source:   sourceName,
+					Source:   src.name,
 					Issue:    fmt.Sprintf("%s: %s", fullPath, rule.issue),
 					Hint:     rule.hint,
 				})
@@ -343,7 +476,113 @@ func auditRawConfigDeprecatedKeys(project globalconfig.Project, workflow workflo
 	return findings
 }
 
-func walkYAMLKeys(node *yaml.Node, prefix string, visit func(fullPath, key string)) {
+func collectSelectedRawYAMLSources(ctx context.Context, project globalconfig.Project, workflow workflowconfig.Workflow, sourceRoot string) []rawYAMLSource {
+	if workflow.DefinitionSources != nil {
+		var sources []rawYAMLSource
+		if workflow.DefinitionSources.HasConfig && len(workflow.DefinitionSources.Config) > 0 {
+			sources = append(sources, rawYAMLSource{
+				name: rawConfigSourceLabel(workflow.DefinitionSources.ConfigPath, "detent.yaml"),
+				data: workflow.DefinitionSources.Config,
+			})
+		}
+		if workflow.DefinitionSources.HasLocalConfig && len(workflow.DefinitionSources.LocalConfig) > 0 {
+			sources = append(sources, rawYAMLSource{
+				name: rawConfigSourceLabel(workflow.DefinitionSources.LocalConfigPath, "detent.local.yaml"),
+				data: workflow.DefinitionSources.LocalConfig,
+			})
+		}
+		if fm := extractYAMLFrontmatter(workflow.DefinitionSources.Workflow); len(fm) > 0 {
+			sources = append(sources, rawYAMLSource{
+				name: rawConfigSourceLabel(workflow.DefinitionSources.WorkflowPath, "WORKFLOW.md"),
+				data: fm,
+			})
+		}
+		if workflow.DefinitionSources.HasLocalWorkflow {
+			if fm := extractYAMLFrontmatter(workflow.DefinitionSources.LocalWorkflow); len(fm) > 0 {
+				sources = append(sources, rawYAMLSource{
+					name: rawConfigSourceLabel(workflow.DefinitionSources.LocalWorkflowPath, "WORKFLOW.local.md"),
+					data: fm,
+				})
+			}
+		}
+		return sources
+	}
+
+	var sources []rawYAMLSource
+	configPath := strings.TrimSpace(workflow.Definition.ConfigPath)
+	if configPath != "" {
+		if raw, ok := readConfigOrRefBytes(ctx, configPath, workflow.Definition.Revision, sourceRoot); ok {
+			sources = append(sources, rawYAMLSource{
+				name: rawConfigSourceLabel(configPath, "detent.yaml"),
+				data: raw,
+			})
+			return sources
+		}
+	}
+	fallbackPath := ""
+	if sourceRoot != "" {
+		fallbackPath = filepath.Join(sourceRoot, "detent.yaml")
+	} else if resolved, err := ResolveProjectPath(project, project.Workflow); err == nil {
+		fallbackPath = workflowconfig.DefinitionPath(resolved)
+	}
+	if fallbackPath != "" {
+		if raw, err := os.ReadFile(filepath.Clean(fallbackPath)); err == nil {
+			sources = append(sources, rawYAMLSource{
+				name: filepath.Base(fallbackPath),
+				data: raw,
+			})
+		}
+	}
+	return sources
+}
+
+func readConfigOrRefBytes(ctx context.Context, configPath, revision, sourceRoot string) ([]byte, bool) {
+	if revision != "" && strings.HasPrefix(configPath, revision+":") {
+		if sourceRoot == "" || ctx == nil {
+			return nil, false
+		}
+		out, err := WorkflowSourceGit(ctx, sourceRoot, "show", configPath)
+		if err != nil {
+			return nil, false
+		}
+		return []byte(out), true
+	}
+	raw, err := os.ReadFile(filepath.Clean(configPath))
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+func rawConfigSourceLabel(spec, fallback string) string {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return fallback
+	}
+	if _, after, ok := strings.Cut(spec, ":"); ok && !filepath.IsAbs(spec) {
+		if base := path.Base(after); base != "" && base != "." {
+			return base
+		}
+	}
+	return filepath.Base(spec)
+}
+
+func extractYAMLFrontmatter(raw []byte) []byte {
+	normalized := bytes.TrimPrefix(NormalizedWorkflowPolicy(raw), []byte{0xef, 0xbb, 0xbf})
+	if !bytes.HasPrefix(normalized, []byte("---\n")) {
+		return nil
+	}
+	body := normalized[len("---\n"):]
+	if before, _, ok := bytes.Cut(body, []byte("\n---\n")); ok {
+		return before
+	}
+	if before, ok := bytes.CutSuffix(body, []byte("\n---")); ok {
+		return before
+	}
+	return nil
+}
+
+func walkYAMLKeys(node *yaml.Node, prefix string, visit func(fullPath string)) {
 	if node == nil {
 		return
 	}
@@ -359,7 +598,7 @@ func walkYAMLKeys(node *yaml.Node, prefix string, visit func(fullPath, key strin
 			if prefix != "" {
 				fullPath = prefix + "." + key
 			}
-			visit(fullPath, key)
+			visit(fullPath)
 			walkYAMLKeys(node.Content[i+1], fullPath, visit)
 		}
 	case yaml.SequenceNode:
@@ -383,14 +622,6 @@ func auditGateAlignment(workflow workflowconfig.Workflow, sourceRoot string) []I
 				Hint:     "Set gate.validator.enabled: true in detent.yaml so changes are validated against issue acceptance criteria before landing.",
 			})
 		}
-		if !cfg.Deliverable.GitHubPullRequest && strings.EqualFold(strings.TrimSpace(cfg.Gate.AutomatedReview), gate.AutomatedReviewRequired) {
-			findings = append(findings, IdiomFinding{
-				Category: idiomCategoryGate,
-				Source:   "detent.yaml",
-				Issue:    "gate.automated_review=required expects an external PR review bot on a native non-PR project",
-				Hint:     "Set gate.automated_review: off in detent.yaml and rely on Detent's native independent review and validator.",
-			})
-		}
 		if !cfg.Review.Human && gate.NormalizeKind(cfg.Gate.Kind) == gate.KindHumanReview {
 			findings = append(findings, IdiomFinding{
 				Category: idiomCategoryGate,
@@ -405,10 +636,10 @@ func auditGateAlignment(workflow workflowconfig.Workflow, sourceRoot string) []I
 		return findings
 	}
 
-	makeTargets, hasMakefile := readMakefileTargets(sourceRoot)
+	makefileCache := make(map[string]makefileInfo)
 
 	if gate.NormalizeKind(cfg.Gate.Kind) == gate.KindCommand {
-		findings = append(findings, auditCommandReference("detent.yaml", "gate.run", cfg.Gate.Run, sourceRoot, makeTargets, hasMakefile)...)
+		findings = append(findings, auditCommandReference("detent.yaml", "gate.run", cfg.Gate.Run, sourceRoot, makefileCache)...)
 	}
 
 	hookCommands := []struct {
@@ -425,69 +656,73 @@ func auditGateAlignment(workflow workflowconfig.Workflow, sourceRoot string) []I
 		if strings.TrimSpace(hook.cmd) == "" {
 			continue
 		}
-		findings = append(findings, auditCommandReference("detent.yaml", hook.field, hook.cmd, sourceRoot, makeTargets, hasMakefile)...)
+		findings = append(findings, auditCommandReference("detent.yaml", hook.field, hook.cmd, sourceRoot, makefileCache)...)
 	}
 
-	findings = append(findings, auditWorkflowPromptCommands(workflow.Prompt, sourceRoot, makeTargets, hasMakefile)...)
+	findings = append(findings, auditWorkflowPromptCommands(workflow.Prompt, sourceRoot, makefileCache)...)
 	return findings
 }
 
-func auditCommandReference(source, field, command, sourceRoot string, makeTargets map[string]bool, hasMakefile bool) []IdiomFinding {
+func auditCommandReference(source, field, command, sourceRoot string, makefileCache map[string]makefileInfo) []IdiomFinding {
 	trimmed := strings.TrimSpace(command)
 	if trimmed == "" {
 		return nil
 	}
-	fields := WorkflowCommandFields(workflowCommandPrefix(trimmed))
-	execIdx := workflowExecutableIndex(fields)
-	if execIdx < 0 || execIdx >= len(fields) {
-		return nil
-	}
-	executable := fields[execIdx]
-	args := fields[execIdx+1:]
+	var findings []IdiomFinding
+	for _, segment := range splitShellCommandSegments(trimmed) {
+		fields := WorkflowCommandFields(segment)
+		execIdx := workflowExecutableIndex(fields)
+		if execIdx < 0 || execIdx >= len(fields) {
+			continue
+		}
+		executable := fields[execIdx]
+		args := fields[execIdx+1:]
 
-	if makeExecutable(executable) {
-		targets := extractMakeTargetsFromArgs(args)
-		if len(targets) == 0 {
-			return nil
-		}
-		if !hasMakefile {
-			return []IdiomFinding{{
-				Category: idiomCategoryGate,
-				Source:   source,
-				Issue:    fmt.Sprintf("%s invokes %q but no Makefile exists in %s", field, trimmed, sourceRoot),
-				Hint:     fmt.Sprintf("Add a Makefile defining %s or update %s in %s to reference an existing script.", strings.Join(targets, ", "), field, source),
-			}}
-		}
-		var findings []IdiomFinding
-		for _, target := range targets {
-			if !makeTargets[target] {
+		if makeExecutable(executable) {
+			inv := parseMakeInvocation(sourceRoot, args)
+			if len(inv.targets) == 0 {
+				continue
+			}
+			info := cachedMakefileInfo(makefileCache, inv.dir, inv.file)
+			if !info.exists {
 				findings = append(findings, IdiomFinding{
 					Category: idiomCategoryGate,
 					Source:   source,
-					Issue:    fmt.Sprintf("%s references missing Makefile target %q", field, target),
-					Hint:     fmt.Sprintf("Define target %q in Makefile or update %s in %s.", target, field, source),
+					Issue:    fmt.Sprintf("%s invokes %q but no Makefile exists in %s", field, segment, inv.dir),
+					Hint:     fmt.Sprintf("Add a Makefile defining %s or update %s in %s to reference an existing script.", strings.Join(inv.targets, ", "), field, source),
 				})
+				continue
 			}
+			for _, target := range inv.targets {
+				if !info.hasTarget(target) {
+					findings = append(findings, IdiomFinding{
+						Category: idiomCategoryGate,
+						Source:   source,
+						Issue:    fmt.Sprintf("%s references missing Makefile target %q", field, target),
+						Hint:     fmt.Sprintf("Define target %q in Makefile or update %s in %s.", target, field, source),
+					})
+				}
+			}
+			continue
 		}
-		return findings
-	}
 
-	scriptPath := commandScriptTarget(executable, args)
-	if scriptPath == "" {
-		return nil
+		scriptPath := commandScriptTarget(executable, args)
+		if scriptPath == "" {
+			continue
+		}
+		if !repoRelativePathExists(sourceRoot, scriptPath) {
+			findings = append(findings, IdiomFinding{
+				Category: idiomCategoryGate,
+				Source:   source,
+				Issue:    fmt.Sprintf("%s references missing script %q", field, scriptPath),
+				Hint:     fmt.Sprintf("Create %s or update %s in %s to point to an existing script.", scriptPath, field, source),
+			})
+		}
 	}
-	if !repoRelativePathExists(sourceRoot, scriptPath) {
-		return []IdiomFinding{{
-			Category: idiomCategoryGate,
-			Source:   source,
-			Issue:    fmt.Sprintf("%s references missing script %q", field, scriptPath),
-			Hint:     fmt.Sprintf("Create %s or update %s in %s to point to an existing script.", scriptPath, field, source),
-		}}
-	}
-	return nil
+	return findings
 }
 
-func auditWorkflowPromptCommands(prompt, sourceRoot string, makeTargets map[string]bool, hasMakefile bool) []IdiomFinding {
+func auditWorkflowPromptCommands(prompt, sourceRoot string, makefileCache map[string]makefileInfo) []IdiomFinding {
 	if strings.TrimSpace(prompt) == "" {
 		return nil
 	}
@@ -497,19 +732,42 @@ func auditWorkflowPromptCommands(prompt, sourceRoot string, makeTargets map[stri
 		if span == "" || containsTemplatePlaceholder(span) {
 			continue
 		}
-		fields := WorkflowCommandFields(workflowCommandPrefix(span))
-		execIdx := workflowExecutableIndex(fields)
-		if execIdx >= 0 && execIdx < len(fields) && makeExecutable(fields[execIdx]) {
-			if hasMakefile {
-				for _, target := range extractMakeTargetsFromArgs(fields[execIdx+1:]) {
-					if !makeTargets[target] {
+		for _, segment := range splitShellCommandSegments(span) {
+			fields := WorkflowCommandFields(segment)
+			execIdx := workflowExecutableIndex(fields)
+			if execIdx >= 0 && execIdx < len(fields) && makeExecutable(fields[execIdx]) {
+				inv := parseMakeInvocation(sourceRoot, fields[execIdx+1:])
+				if len(inv.targets) > 0 {
+					info := cachedMakefileInfo(makefileCache, inv.dir, inv.file)
+					if !info.exists {
 						findings = append(findings, IdiomFinding{
 							Category: idiomCategoryGate,
 							Source:   "WORKFLOW.md",
-							Issue:    fmt.Sprintf("references missing Makefile target %q in %q", target, span),
-							Hint:     fmt.Sprintf("Define target %q in Makefile or update the command in WORKFLOW.md.", target),
+							Issue:    fmt.Sprintf("references %q but no Makefile exists in %s", segment, inv.dir),
+							Hint:     fmt.Sprintf("Add a Makefile defining %s or update the command in WORKFLOW.md.", strings.Join(inv.targets, ", ")),
 						})
+					} else {
+						for _, target := range inv.targets {
+							if !info.hasTarget(target) {
+								findings = append(findings, IdiomFinding{
+									Category: idiomCategoryGate,
+									Source:   "WORKFLOW.md",
+									Issue:    fmt.Sprintf("references missing Makefile target %q in %q", target, span),
+									Hint:     fmt.Sprintf("Define target %q in Makefile or update the command in WORKFLOW.md.", target),
+								})
+							}
+						}
 					}
+				}
+			}
+			if execIdx >= 0 && execIdx < len(fields) {
+				if scriptPath := promptCommandScriptTarget(fields[execIdx], fields[execIdx+1:]); scriptPath != "" && !repoRelativePathExists(sourceRoot, scriptPath) {
+					findings = append(findings, IdiomFinding{
+						Category: idiomCategoryGate,
+						Source:   "WORKFLOW.md",
+						Issue:    fmt.Sprintf("references missing script %q", scriptPath),
+						Hint:     fmt.Sprintf("Add %s or update the script reference in WORKFLOW.md.", scriptPath),
+					})
 				}
 			}
 		}
@@ -531,18 +789,79 @@ func auditWorkflowPromptCommands(prompt, sourceRoot string, makeTargets map[stri
 	return findings
 }
 
+func splitShellCommandSegments(command string) []string {
+	var segments []string
+	var current strings.Builder
+	var quote rune
+	escaped := false
+
+	flush := func() {
+		segment := strings.TrimSpace(current.String())
+		if segment != "" {
+			segments = append(segments, segment)
+		}
+		current.Reset()
+	}
+
+	runes := []rune(command)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		if escaped {
+			current.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if r == '\\' && quote != '\'' {
+			current.WriteRune(r)
+			escaped = true
+			continue
+		}
+		if quote != 0 {
+			current.WriteRune(r)
+			if r == quote {
+				quote = 0
+			}
+			continue
+		}
+		if r == '\'' || r == '"' {
+			current.WriteRune(r)
+			quote = r
+			continue
+		}
+		if r == ';' || r == '\n' {
+			flush()
+			continue
+		}
+		if (r == '&' || r == '|') && i+1 < len(runes) && runes[i+1] == r {
+			flush()
+			i++
+			continue
+		}
+		if r == '|' {
+			flush()
+			continue
+		}
+		current.WriteRune(r)
+	}
+	flush()
+	return segments
+}
+
 func auditInstructionAlignment(workflow workflowconfig.Workflow, files []InstructionFile, sourceRoot string) []IdiomFinding {
 	var findings []IdiomFinding
 	isNative := workflow.Config.Tracker.Kind == workflowconfig.TrackerHubNative
+	var ignoreRules []gitignoreRule
+	if sourceRoot != "" {
+		ignoreRules = loadGitignoreRules(sourceRoot)
+	}
 
 	for _, file := range files {
 		display := instructionDisplayName(file.path, sourceRoot)
-		lower := strings.ToLower(file.text)
 		for _, rule := range idiomInstructionRules {
 			if rule.nativeOnly && !isNative {
 				continue
 			}
-			if strings.Contains(lower, rule.phrase) {
+			if containsActiveDeprecatedPhrase(file.text, rule.phrase) {
 				findings = append(findings, IdiomFinding{
 					Category: idiomCategoryInstructions,
 					Source:   display,
@@ -552,13 +871,13 @@ func auditInstructionAlignment(workflow workflowconfig.Workflow, files []Instruc
 			}
 		}
 		if sourceRoot != "" && isPrimaryInstructionFile(display) {
-			findings = append(findings, auditStaleInstructionPaths(display, file.text, sourceRoot)...)
+			findings = append(findings, auditStaleInstructionPaths(display, file.text, sourceRoot, ignoreRules)...)
 		}
 	}
 	return findings
 }
 
-func auditStaleInstructionPaths(display, text, sourceRoot string) []IdiomFinding {
+func auditStaleInstructionPaths(display, text, sourceRoot string, ignoreRules []gitignoreRule) []IdiomFinding {
 	var findings []IdiomFinding
 	seen := make(map[string]bool)
 	for _, match := range backtickSpanPattern.FindAllStringSubmatch(text, -1) {
@@ -568,6 +887,9 @@ func auditStaleInstructionPaths(display, text, sourceRoot string) []IdiomFinding
 			continue
 		}
 		seen[candidate] = true
+		if matchesGitignoreRules(ignoreRules, candidate) {
+			continue
+		}
 		if !repoRelativePathExists(sourceRoot, candidate) {
 			findings = append(findings, IdiomFinding{
 				Category: idiomCategoryInstructions,
@@ -596,24 +918,120 @@ func extractRepoRelativeFilePath(token string) (string, bool) {
 	if idx := strings.IndexByte(token, ':'); idx >= 0 {
 		token = token[:idx]
 	}
+	explicitDotSlash := strings.HasPrefix(token, "./")
 	token = strings.TrimPrefix(token, "./")
-	if !strings.Contains(token, "/") || strings.HasPrefix(token, "../") || strings.Contains(token, "/../") {
-		return "", false
-	}
-	ext := strings.ToLower(filepath.Ext(token))
-	if !checkedPathExts[ext] {
+	if token == "" || strings.HasPrefix(token, "../") || strings.Contains(token, "/../") || strings.HasSuffix(token, "/") {
 		return "", false
 	}
 	cleaned := filepath.ToSlash(filepath.Clean(token))
-	if ignoredGeneratedPaths[cleaned] {
-		return "", false
-	}
-	for _, prefix := range ignoredPathPrefixes {
+	for _, prefix := range examplePathPrefixes {
 		if strings.HasPrefix(cleaned, prefix) {
 			return "", false
 		}
 	}
+	ext := strings.ToLower(filepath.Ext(cleaned))
+	if !fileExtensionPattern.MatchString(ext) {
+		return "", false
+	}
+	if strings.Contains(cleaned, "/") || explicitDotSlash {
+		firstSegment, _, _ := strings.Cut(cleaned, "/")
+		if strings.Contains(cleaned, "/") && strings.Contains(firstSegment, ".") && !strings.HasPrefix(firstSegment, ".") {
+			return "", false
+		}
+		return cleaned, true
+	}
+	if !rootFileExtensions[ext] {
+		return "", false
+	}
+	stem := strings.TrimSuffix(cleaned, ext)
+	if stem == "" || strings.Contains(stem, ".") {
+		return "", false
+	}
 	return cleaned, true
+}
+
+type gitignoreRule struct {
+	negated  bool
+	dirOnly  bool
+	anchored bool
+	pattern  string
+}
+
+func loadGitignoreRules(sourceRoot string) []gitignoreRule {
+	raw, err := os.ReadFile(filepath.Join(sourceRoot, ".gitignore"))
+	if err != nil {
+		return nil
+	}
+	var rules []gitignoreRule
+	for _, rawLine := range strings.Split(string(raw), "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(rawLine, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		rule := gitignoreRule{}
+		if strings.HasPrefix(line, "!") {
+			rule.negated = true
+			line = strings.TrimPrefix(line, "!")
+		}
+		if strings.HasSuffix(line, "/") {
+			rule.dirOnly = true
+			line = strings.TrimSuffix(line, "/")
+		}
+		if strings.HasPrefix(line, "/") {
+			rule.anchored = true
+			line = strings.TrimPrefix(line, "/")
+		} else if strings.Contains(line, "/") {
+			rule.anchored = true
+		}
+		if line == "" {
+			continue
+		}
+		rule.pattern = filepath.ToSlash(line)
+		rules = append(rules, rule)
+	}
+	return rules
+}
+
+func matchesGitignoreRules(rules []gitignoreRule, relPath string) bool {
+	if len(rules) == 0 {
+		return false
+	}
+	relPath = filepath.ToSlash(strings.TrimPrefix(relPath, "./"))
+	ignored := false
+	for _, rule := range rules {
+		if matchGitignoreRule(rule, relPath) {
+			ignored = !rule.negated
+		}
+	}
+	return ignored
+}
+
+func matchGitignoreRule(rule gitignoreRule, relPath string) bool {
+	if rule.dirOnly {
+		if rule.anchored {
+			return strings.HasPrefix(relPath, rule.pattern+"/")
+		}
+		parts := strings.Split(relPath, "/")
+		for i := 0; i < len(parts)-1; i++ {
+			if ok, _ := path.Match(rule.pattern, parts[i]); ok {
+				return true
+			}
+		}
+		return false
+	}
+	if rule.anchored {
+		if ok, _ := path.Match(rule.pattern, relPath); ok {
+			return true
+		}
+		return strings.HasPrefix(relPath, rule.pattern+"/")
+	}
+	if ok, _ := path.Match(rule.pattern, path.Base(relPath)); ok {
+		return true
+	}
+	if ok, _ := path.Match(rule.pattern, relPath); ok {
+		return true
+	}
+	return false
 }
 
 func containsTemplatePlaceholder(value string) bool {
@@ -628,84 +1046,309 @@ func isPrimaryInstructionFile(display string) bool {
 	return base == "AGENTS.md" || base == "AGENTS.override.md" || strings.HasPrefix(display, "WORKFLOW.md")
 }
 
-func instructionDisplayName(path, sourceRoot string) string {
-	if sourceRoot != "" && filepath.IsAbs(path) {
-		if rel, err := filepath.Rel(sourceRoot, path); err == nil && filepath.IsLocal(rel) {
+func instructionDisplayName(pathStr, sourceRoot string) string {
+	if sourceRoot != "" && filepath.IsAbs(pathStr) {
+		if rel, err := filepath.Rel(sourceRoot, pathStr); err == nil && filepath.IsLocal(rel) {
 			return filepath.ToSlash(rel)
 		}
 	}
-	return path
+	return pathStr
 }
 
-func readMakefileTargets(sourceRoot string) (map[string]bool, bool) {
-	for _, name := range []string{"Makefile", "GNUmakefile", "makefile"} {
-		raw, err := os.ReadFile(filepath.Join(sourceRoot, name))
-		if err != nil {
-			continue
-		}
-		targets := make(map[string]bool)
-		for _, line := range strings.Split(string(raw), "\n") {
-			if line == "" || line[0] == '\t' || line[0] == ' ' || line[0] == '#' {
-				continue
-			}
-			matches := makeTargetLineRegexp.FindStringSubmatch(line)
-			if len(matches) < 2 {
-				continue
-			}
-			for _, target := range strings.Fields(matches[1]) {
-				if strings.HasPrefix(target, ".") || strings.Contains(target, "%") {
-					continue
-				}
-				targets[target] = true
-			}
-		}
-		return targets, true
-	}
-	return nil, false
+type makeInvocation struct {
+	dir     string
+	file    string
+	targets []string
 }
 
-func extractMakeTargetsFromArgs(args []string) []string {
-	var targets []string
-	skipNext := false
-	for _, arg := range args {
-		if skipNext {
-			skipNext = false
-			continue
-		}
+func parseMakeInvocation(sourceRoot string, args []string) makeInvocation {
+	inv := makeInvocation{dir: sourceRoot}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		if arg == "&&" || arg == "||" || arg == ";" || arg == "|" {
 			break
 		}
-		if arg == "-f" || arg == "-C" || arg == "-j" || arg == "-I" || arg == "-o" || arg == "-W" {
-			skipNext = true
+		if arg == "-C" || arg == "--directory" {
+			if i+1 < len(args) {
+				i++
+				inv.dir = resolveMakeDir(inv.dir, args[i])
+			}
+			continue
+		}
+		if after, ok := strings.CutPrefix(arg, "--directory="); ok {
+			inv.dir = resolveMakeDir(inv.dir, after)
+			continue
+		}
+		if after, ok := strings.CutPrefix(arg, "-C"); ok && after != "" {
+			inv.dir = resolveMakeDir(inv.dir, after)
+			continue
+		}
+		if arg == "-f" || arg == "--file" || arg == "--makefile" {
+			if i+1 < len(args) {
+				i++
+				inv.file = args[i]
+			}
+			continue
+		}
+		if after, ok := strings.CutPrefix(arg, "--file="); ok {
+			inv.file = after
+			continue
+		}
+		if after, ok := strings.CutPrefix(arg, "--makefile="); ok {
+			inv.file = after
+			continue
+		}
+		if after, ok := strings.CutPrefix(arg, "-f"); ok && after != "" {
+			inv.file = after
+			continue
+		}
+		if arg == "-j" || arg == "-I" || arg == "-o" || arg == "-W" {
+			if i+1 < len(args) {
+				i++
+			}
 			continue
 		}
 		if strings.HasPrefix(arg, "-") || strings.Contains(arg, "=") || containsTemplatePlaceholder(arg) {
 			continue
 		}
-		targets = append(targets, arg)
+		inv.targets = append(inv.targets, arg)
 	}
-	return targets
+	return inv
+}
+
+func resolveMakeDir(current, next string) string {
+	next = strings.TrimSpace(next)
+	if next == "" {
+		return current
+	}
+	if filepath.IsAbs(next) {
+		return filepath.Clean(next)
+	}
+	return filepath.Clean(filepath.Join(current, next))
+}
+
+func cachedMakefileInfo(cache map[string]makefileInfo, dir, explicitFile string) makefileInfo {
+	key := dir + "\x00" + explicitFile
+	if info, ok := cache[key]; ok {
+		return info
+	}
+	info := readMakefileInfo(dir, explicitFile)
+	cache[key] = info
+	return info
+}
+
+func readMakefileInfo(dir, explicitFile string) makefileInfo {
+	var candidates []string
+	if strings.TrimSpace(explicitFile) != "" {
+		if filepath.IsAbs(explicitFile) {
+			candidates = []string{explicitFile}
+		} else {
+			candidates = []string{filepath.Join(dir, explicitFile)}
+		}
+	} else {
+		candidates = []string{
+			filepath.Join(dir, "GNUmakefile"),
+			filepath.Join(dir, "makefile"),
+			filepath.Join(dir, "Makefile"),
+		}
+	}
+
+	for _, candidate := range candidates {
+		if _, err := os.Stat(candidate); err != nil {
+			continue
+		}
+		info := makefileInfo{
+			exists:  true,
+			targets: make(map[string]bool),
+		}
+		visited := make(map[string]bool)
+		parseMakefileRecursive(candidate, dir, visited, &info)
+		return info
+	}
+	return makefileInfo{}
+}
+
+func parseMakefileRecursive(filePath, baseDir string, visited map[string]bool, info *makefileInfo) {
+	cleaned := filepath.Clean(filePath)
+	if visited[cleaned] {
+		return
+	}
+	visited[cleaned] = true
+	raw, err := os.ReadFile(cleaned)
+	if err != nil {
+		return
+	}
+	for _, rawLine := range strings.Split(string(raw), "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if line == "" || line[0] == '\t' || line[0] == ' ' || line[0] == '#' {
+			continue
+		}
+		if incMatch := makeIncludeLineRegexp.FindStringSubmatch(line); len(incMatch) == 2 {
+			for _, field := range strings.Fields(incMatch[1]) {
+				if strings.ContainsAny(field, "$*?[") {
+					info.dynamicInclude = true
+					continue
+				}
+				incPath := field
+				if !filepath.IsAbs(incPath) {
+					incPath = filepath.Join(baseDir, incPath)
+				}
+				parseMakefileRecursive(incPath, baseDir, visited, info)
+			}
+			continue
+		}
+		matches := makeTargetLineRegexp.FindStringSubmatch(line)
+		if len(matches) < 2 {
+			continue
+		}
+		for _, target := range strings.Fields(matches[1]) {
+			if strings.HasPrefix(target, ".") {
+				continue
+			}
+			if strings.Contains(target, "%") {
+				info.patternTargets = append(info.patternTargets, target)
+				continue
+			}
+			info.targets[target] = true
+		}
+	}
+}
+
+func promptCommandScriptTarget(executable string, args []string) string {
+	base := strings.ToLower(filepath.Base(strings.ReplaceAll(executable, "\\", "/")))
+	if posixShellRunners[base] || pythonShellRunners[base] || nodeShellRunners[base] || pwshShellRunners[base] {
+		return commandScriptTarget(executable, args)
+	}
+	if strings.HasPrefix(executable, "./") || strings.HasPrefix(executable, "scripts/") {
+		if looksLikeRepoRelativeScript(executable) {
+			return strings.TrimPrefix(executable, "./")
+		}
+	}
+	return ""
 }
 
 func commandScriptTarget(executable string, args []string) string {
 	base := strings.ToLower(filepath.Base(strings.ReplaceAll(executable, "\\", "/")))
-	if shellRunners[base] {
-		for _, arg := range args {
-			if arg == "-c" || arg == "-e" {
-				return ""
-			}
-			if strings.HasPrefix(arg, "-") {
-				continue
-			}
-			if looksLikeRepoRelativeScript(arg) {
-				return strings.TrimPrefix(arg, "./")
-			}
-			return ""
-		}
-		return ""
+	if posixShellRunners[base] {
+		return posixShellScriptArg(args)
+	}
+	if pythonShellRunners[base] {
+		return pythonScriptArg(args)
+	}
+	if nodeShellRunners[base] {
+		return nodeScriptArg(args)
+	}
+	if pwshShellRunners[base] {
+		return pwshScriptArg(args)
 	}
 	if looksLikeRepoRelativeScript(executable) {
 		return strings.TrimPrefix(executable, "./")
+	}
+	return ""
+}
+
+func posixShellScriptArg(args []string) string {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			if i+1 < len(args) && looksLikeRepoRelativeScript(args[i+1]) {
+				return strings.TrimPrefix(args[i+1], "./")
+			}
+			return ""
+		}
+		if arg == "-o" || arg == "+o" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if strings.HasPrefix(arg, "--") {
+				if arg == "--command" {
+					return ""
+				}
+				continue
+			}
+			flags := arg[1:]
+			if strings.ContainsRune(flags, 'c') || strings.ContainsRune(flags, 's') {
+				return ""
+			}
+			if strings.HasSuffix(flags, "o") {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "+") && len(arg) > 1 {
+			continue
+		}
+		if looksLikeRepoRelativeScript(arg) {
+			return strings.TrimPrefix(arg, "./")
+		}
+		return ""
+	}
+	return ""
+}
+
+func pythonScriptArg(args []string) string {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "-c" || arg == "-m" {
+			return ""
+		}
+		if arg == "-W" || arg == "-X" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if looksLikeRepoRelativeScript(arg) {
+			return strings.TrimPrefix(arg, "./")
+		}
+		return ""
+	}
+	return ""
+}
+
+func nodeScriptArg(args []string) string {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "-e" || arg == "--eval" || arg == "-p" || arg == "--print" {
+			return ""
+		}
+		if arg == "-r" || arg == "--require" || arg == "--import" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if looksLikeRepoRelativeScript(arg) {
+			return strings.TrimPrefix(arg, "./")
+		}
+		return ""
+	}
+	return ""
+}
+
+func pwshScriptArg(args []string) string {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		lower := strings.ToLower(arg)
+		if lower == "-c" || lower == "-command" || lower == "-encodedcommand" {
+			return ""
+		}
+		if lower == "-f" || lower == "-file" {
+			if i+1 < len(args) && looksLikeRepoRelativeScript(args[i+1]) {
+				return strings.TrimPrefix(args[i+1], "./")
+			}
+			return ""
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if looksLikeRepoRelativeScript(arg) {
+			return strings.TrimPrefix(arg, "./")
+		}
+		return ""
 	}
 	return ""
 }

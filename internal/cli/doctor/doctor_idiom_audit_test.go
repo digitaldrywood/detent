@@ -17,8 +17,9 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 	newAlignedRepo := func(t *testing.T) (string, globalconfig.Project, workflowconfig.Workflow, []InstructionFile) {
 		t.Helper()
 		root := t.TempDir()
+		writeRepoFile(t, root, ".gitignore", "/generated/output.md\n")
 		writeRepoFile(t, root, "detent.yaml", "schema: 1\ntracker:\n  kind: hub_native\ngate:\n  kind: command\n  run: make check-landing\n  validator:\n    enabled: true\nhooks:\n  runner_setup: scripts/runner-setup.sh\n")
-		writeRepoFile(t, root, "WORKFLOW.md", "Run `make check-landing` via finalization. Setup uses `scripts/runner-setup.sh`. Ignore `tests/visual/<journey>.spec.js` and `docs/config.md`.\n")
+		writeRepoFile(t, root, "WORKFLOW.md", "Run `make check-landing` via finalization. Setup uses `scripts/runner-setup.sh`. Ignore `tests/visual/<journey>.spec.js` and `generated/output.md`.\n")
 		writeRepoFile(t, root, "AGENTS.md", "Blocked is a closed list. Every machine failure retries in a dispatchable lane. See `docs/guide.md` and `example-org/example-project/foo.go`.\n")
 		writeRepoFile(t, root, "docs/guide.md", "# Guide\n")
 		writeRepoFile(t, root, "scripts/runner-setup.sh", "#!/usr/bin/env bash\nexit 0\n")
@@ -34,7 +35,7 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 
 		wf := workflowconfig.Workflow{
 			Config: cfg,
-			Prompt: "Run `make check-landing` via finalization. Setup uses `scripts/runner-setup.sh`. Ignore `tests/visual/<journey>.spec.js` and `docs/config.md`.",
+			Prompt: "Run `make check-landing` via finalization. Setup uses `scripts/runner-setup.sh`. Ignore `tests/visual/<journey>.spec.js` and `generated/output.md`.",
 			Definition: workflowconfig.ProjectDefinition{
 				Layout:       workflowconfig.ProjectDefinitionSplit,
 				ConfigPath:   filepath.Join(root, "detent.yaml"),
@@ -59,19 +60,90 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 		wantStatus     Status
 		wantCategories []string
 		wantSubstrings []string
+		wantAbsent     []string
 	}{
 		{
 			name:       "aligned thin-harness native project passes",
 			wantStatus: OK,
 		},
 		{
-			name: "deprecated raw yaml knobs flagged",
+			name: "required native automated review without pull requests is valid",
+			mutate: func(_ *testing.T, _ string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				wf.Config.Deliverable.GitHubPullRequest = false
+				wf.Config.Gate.AutomatedReview = gate.AutomatedReviewRequired
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "deprecated raw yaml knobs flagged at historical config paths",
 			mutate: func(t *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, _ *[]InstructionFile) {
-				writeRepoFile(t, root, "detent.yaml", "schema: 1\nplanphase:\n  enabled: true\ngo_test_receipts: true\nround_blocked: true\n")
+				writeRepoFile(t, root, "detent.yaml", "schema: 1\nplanphase:\n  enabled: true\ngate:\n  go_test_receipts: true\nagent:\n  round_blocked: true\n")
 			},
 			wantStatus:     Warn,
 			wantCategories: []string{idiomCategoryConfig},
-			wantSubstrings: []string{"planphase", "go_test_receipts", "round_blocked"},
+			wantSubstrings: []string{"planphase", "gate.go_test_receipts", "agent.round_blocked"},
+		},
+		{
+			name: "user-defined map keys with deprecated leaf names are not flagged",
+			mutate: func(t *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, _ *[]InstructionFile) {
+				writeRepoFile(t, root, "detent.yaml", "schema: 1\ntracker:\n  kind: hub_native\nagent:\n  instructions_by_state:\n    round_blocked: Keep state notes.\n")
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "pinned definition sources audited instead of stale working tree config",
+			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				writeRepoFile(t, root, "detent.yaml", "schema: 1\ntracker:\n  kind: hub_native\n")
+				wf.Definition.Revision = "deadbeef"
+				wf.Definition.ConfigPath = "deadbeef:detent.yaml"
+				wf.DefinitionSources = &workflowconfig.ProjectDefinitionSources{
+					ConfigPath:   "deadbeef:detent.yaml",
+					Config:       []byte("schema: 1\nplanphase:\n  enabled: true\n"),
+					HasConfig:    true,
+					WorkflowPath: "deadbeef:WORKFLOW.md",
+					Workflow:     []byte(wf.Prompt),
+				}
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryConfig},
+			wantSubstrings: []string{"planphase"},
+		},
+		{
+			name: "clean pinned definition sources ignore dirty working tree config",
+			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				writeRepoFile(t, root, "detent.yaml", "schema: 1\nplanphase:\n  enabled: true\n")
+				wf.Definition.Revision = "deadbeef"
+				wf.Definition.ConfigPath = "deadbeef:detent.yaml"
+				wf.DefinitionSources = &workflowconfig.ProjectDefinitionSources{
+					ConfigPath:   "deadbeef:detent.yaml",
+					Config:       []byte("schema: 1\ntracker:\n  kind: hub_native\n"),
+					HasConfig:    true,
+					WorkflowPath: "deadbeef:WORKFLOW.md",
+					Workflow:     []byte(wf.Prompt),
+				}
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "missing source root warns instead of reporting verified clean",
+			mutate: func(_ *testing.T, root string, project *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				missing := filepath.Join(root, "does-not-exist")
+				project.Workdir = missing
+				wf.Config.Workspace.SourceRoot = missing
+				wf.Config.Workspace.Root = missing
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryConfig},
+			wantSubstrings: []string{"repository checkout is unavailable locally"},
+		},
+		{
+			name: "legacy layout recommends registered workflow-layout fix command",
+			mutate: func(_ *testing.T, _ string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				wf.Definition.Layout = workflowconfig.ProjectDefinitionLegacy
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryConfig},
+			wantSubstrings: []string{"legacy single-file WORKFLOW.md frontmatter"},
 		},
 		{
 			name: "legacy plan gate and local orchestrator loops flagged",
@@ -105,10 +177,49 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			wantSubstrings: []string{"GitHub PR CI polling"},
 		},
 		{
+			name: "make -C, -f, includes, and pattern rules resolve without false warnings",
+			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				writeRepoFile(t, root, "sub/Makefile", "include extra.mk\ncheck-%:\n\t@true\n")
+				writeRepoFile(t, root, "sub/extra.mk", "verify:\n\t@true\n")
+				wf.Config.Gate.Run = "make -C sub verify && make -C sub check-fast"
+				wf.Prompt = "Run `make -C sub -f Makefile verify`."
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "workflow make invocation without Makefile is flagged",
+			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				if err := os.Remove(filepath.Join(root, "Makefile")); err != nil {
+					t.Fatalf("remove Makefile: %v", err)
+				}
+				wf.Config.Gate.Run = "scripts/runner-setup.sh"
+				wf.Prompt = "Run `make verify` before landing."
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryGate},
+			wantSubstrings: []string{"make verify", "no Makefile exists"},
+		},
+		{
+			name: "chained shell commands and bash -e script invocations are checked for gate and hooks",
+			mutate: func(_ *testing.T, _ string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				wf.Config.Gate.Run = "make check-landing && ./scripts/missing-after-and.sh"
+				wf.Config.Hooks.RunnerSetup = "bash -e scripts/missing-setup.sh && bash -euo pipefail scripts/missing-second.sh"
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryGate},
+			wantSubstrings: []string{"scripts/missing-after-and.sh", "scripts/missing-setup.sh", "scripts/missing-second.sh"},
+		},
+		{
+			name: "bash -c inline script is not treated as missing script path",
+			mutate: func(_ *testing.T, _ string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				wf.Config.Hooks.RunnerSetup = "bash -c 'echo ok'"
+			},
+			wantStatus: OK,
+		},
+		{
 			name: "gate alignment and missing scripts and make targets flagged",
 			mutate: func(_ *testing.T, _ string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
 				wf.Config.Gate.Validator.Enabled = false
-				wf.Config.Gate.AutomatedReview = gate.AutomatedReviewRequired
 				wf.Config.Gate.Run = "make nonexistent-target"
 				wf.Config.Hooks.RunnerSetup = "scripts/missing-setup.sh"
 				wf.Prompt = "Run `make missing-prompt-target` and `scripts/missing-script.sh`."
@@ -117,7 +228,6 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			wantCategories: []string{idiomCategoryGate},
 			wantSubstrings: []string{
 				"gate.validator.enabled=false",
-				"gate.automated_review=required",
 				"nonexistent-target",
 				"scripts/missing-setup.sh",
 				"missing-prompt-target",
@@ -125,12 +235,24 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			},
 		},
 		{
-			name: "instruction contradictions and stale paths flagged",
+			name: "prohibitions and migration notes are not flagged in instructions",
 			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
 				*files = []InstructionFile{
 					{
 						path: filepath.Join(root, "AGENTS.md"),
-						text: "Work parks on RoundBlocked via AI round verdict. See `internal/legacy/deleted.go` and `docs/guide.md`. Uses local orchestrator and go test receipts.",
+						text: "Never use RoundBlocked.\nDo not rely on an AI round verdict or go_test_receipts.\nDeprecated local orchestrator workflows were removed.\n",
+					},
+				}
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "instruction contradictions and cross-language or root stale paths flagged",
+			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
+				*files = []InstructionFile{
+					{
+						path: filepath.Join(root, "AGENTS.md"),
+						text: "Work parks on RoundBlocked via AI round verdict. See `docs/config.md`, `MISSING.md`, `src/missing.rs`, and `docs/guide.md`. Uses local orchestrator and go test receipts.",
 					},
 				}
 			},
@@ -141,8 +263,11 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 				"roundblocked",
 				"go test receipts",
 				"local orchestrator",
-				"internal/legacy/deleted.go",
+				"docs/config.md",
+				"MISSING.md",
+				"src/missing.rs",
 			},
+			wantAbsent: []string{"docs/guide.md"},
 		},
 	}
 
@@ -154,7 +279,7 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 				tt.mutate(t, root, &project, &wf, &files)
 			}
 
-			check := CheckProjectIdiomAlignment("example", project, wf, files)
+			check := CheckProjectIdiomAlignment(t.Context(), "example", project, wf, files)
 			if check.Name != "Project example idiom_alignment" {
 				t.Fatalf("Name = %q, want %q", check.Name, "Project example idiom_alignment")
 			}
@@ -172,6 +297,11 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			}
 			if strings.TrimSpace(check.Hint) == "" {
 				t.Fatalf("expected non-empty Hint for WARN check")
+			}
+			if tt.name == "legacy layout recommends registered workflow-layout fix command" {
+				if !strings.Contains(check.Hint, "detent fix workflow-layout --workflow ") {
+					t.Fatalf("Hint = %q, want detent fix workflow-layout --workflow command", check.Hint)
+				}
 			}
 			for _, finding := range check.IdiomFindings {
 				if finding.Category == "" || finding.Source == "" || finding.Issue == "" || finding.Hint == "" {
@@ -195,6 +325,11 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 					t.Fatalf("Detail = %q, want containing %q", check.Detail, want)
 				}
 			}
+			for _, absent := range tt.wantAbsent {
+				if strings.Contains(check.Detail, absent) {
+					t.Fatalf("Detail = %q, must not contain %q", check.Detail, absent)
+				}
+			}
 		})
 	}
 }
@@ -213,7 +348,7 @@ func TestCheckProjectIdiomAlignmentOnCurrentWorktree(t *testing.T) {
 		Workflow: filepath.Join(repoRoot, "WORKFLOW.md"),
 	}
 	files, _ := InstructionFiles(t.Context(), repoRoot, wf.Prompt, project.Workflow)
-	check := CheckProjectIdiomAlignment("detent", project, wf, files)
+	check := CheckProjectIdiomAlignment(t.Context(), "detent", project, wf, files)
 	if check.Status == Fail {
 		t.Fatalf("idiom alignment check must be non-blocking, got FAIL: %+v", check)
 	}
@@ -221,7 +356,13 @@ func TestCheckProjectIdiomAlignmentOnCurrentWorktree(t *testing.T) {
 		if finding.Category == "" || finding.Source == "" || finding.Issue == "" || finding.Hint == "" {
 			t.Fatalf("incomplete finding on worktree: %+v", finding)
 		}
-		t.Logf("worktree finding: [%s] %s: %s (hint: %s)", finding.Category, finding.Source, finding.Issue, finding.Hint)
+		if finding.Category == idiomCategoryConfig || finding.Category == idiomCategoryGate {
+			t.Fatalf("unexpected config/gate finding on Detent worktree: %+v", finding)
+		}
+		t.Logf("worktree finding: [%s] %s: %s", finding.Category, finding.Source, finding.Issue)
+	}
+	if !strings.Contains(check.Detail, "internal/admission/manager.go") {
+		t.Fatalf("expected worktree audit to flag stale AGENTS.md path internal/admission/manager.go, got detail=%q", check.Detail)
 	}
 }
 

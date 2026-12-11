@@ -413,7 +413,7 @@ func checkDoctorProjectWithProgress(
 	setDoctorCurrentCheck("Project " + id + " harness_hygiene")
 	checks = append(checks, checkDoctorHarnessHygiene(id, workflow.Config, files))
 	setDoctorCurrentCheck("Project " + id + " idiom_alignment")
-	checks = append(checks, checkDoctorProjectIdiomAlignment(id, project, workflow, files))
+	checks = append(checks, checkDoctorProjectIdiomAlignment(ctx, id, project, workflow, files))
 	if deps.aiHarnessAudit != nil {
 		setDoctorCurrentCheck("Project " + id + " ai_harness_audit")
 		dir := projectSourceRoot(project, workflow.Config)
