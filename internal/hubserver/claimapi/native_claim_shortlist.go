@@ -78,27 +78,20 @@ func (b foreignCompetitorBound) outranks(local claimstore.Candidate) bool {
 }
 
 func rankedCandidateOutranks(foreign claimstore.RankedCandidate, local claimstore.Candidate, localRank int, localPreferred bool) bool {
-	foreignPrefRank := 1
-	if foreign.Preferred {
-		foreignPrefRank = 0
-	}
-	localPrefRank := 1
-	if localPreferred {
-		localPrefRank = 0
+	if foreign.Preferred != localPreferred {
+		if foreign.Preferred {
+			return foreign.LaneRank <= local.LaneRank
+		}
+		return foreign.LaneRank < local.LaneRank
 	}
 	return cmp.Or(
 		cmp.Compare(foreign.ProjectRank, localRank),
-		cmp.Compare(foreignPrefRank, localPrefRank),
 		cmp.Compare(foreign.LaneRank, local.LaneRank),
 		cmp.Compare(foreign.Priority, local.Priority),
 		cmp.Compare(foreign.AgingBoost, local.AgingBoost),
 		foreign.CreatedAt.Compare(local.CreatedAt),
 		cmp.Compare(foreign.StateRank, local.StateRank),
 		cmp.Compare(foreign.LabelRank, local.LabelRank),
-		cmp.Compare(foreign.UnblockerRank, local.UnblockerRank),
-		cmp.Compare(foreign.Rank, local.Rank),
-		cmp.Compare(foreign.ProjectID, local.ProjectID),
-		cmp.Compare(foreign.WorkItemID, local.WorkItemID),
 	) < 0
 }
 

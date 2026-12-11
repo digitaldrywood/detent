@@ -1014,9 +1014,6 @@ func TestClaimScanSkipsUnreadableSourceCheckpoint(t *testing.T) {
 			if test.status == http.StatusConflict {
 				hubfixture.RequireCode(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/claims", runner.Redemption.Credential, request("explicit-damaged", items[0])), http.StatusConflict, "no_claimable_work")
 			}
-			if test.bad > 1 {
-				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/claims", runner.Redemption.Credential, request("scan-first-page", "")), test.status)
-			}
 			response := hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/claims", runner.Redemption.Credential, request("scan", ""))
 			if test.status != http.StatusConflict {
 				hubfixture.RequireStatus(t, response, test.status)

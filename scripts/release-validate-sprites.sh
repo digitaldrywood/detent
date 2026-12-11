@@ -80,10 +80,10 @@ if ! mountpoint -q /mnt/cgroup2; then
   sudo mount -t cgroup2 none /mnt/cgroup2
 fi
 if ! mountpoint -q /mnt/ci-tmp; then
-  sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /mnt/ci-tmp
+  sudo mount -t tmpfs -o size=12G,mode=1777 tmpfs /mnt/ci-tmp
 else
   sudo rm -rf /mnt/ci-tmp/* 2>/dev/null || true
-  sudo mount -o remount,size=6G /mnt/ci-tmp 2>/dev/null || true
+  sudo mount -o remount,size=12G /mnt/ci-tmp 2>/dev/null || true
 fi
 sudo rmdir /mnt/cgroup2/sprite-system/detent-release-ci/detent-validation-* 2>/dev/null || true
 sudo mkdir -p /mnt/cgroup2/sprite-system/detent-release-ci/detent-runner

@@ -380,23 +380,25 @@ func (o *Orchestrator) tickWithManual(ctx context.Context, state *State, now tim
 	// dispatch pass. Keep its existing owners and alternating recovery priority,
 	// but let unrelated approved work start before provider/history fanout.
 	timing.Next("blocked_maintenance")
-	if fetched.statusOK && !nativeHubScheduled {
+	if fetched.statusOK {
 		timing.Step("recover_blocked_issues")
 		fetched = filterReconciledTickIssues(
 			state,
 			fetched,
 			o.recoverBlockedIssues(ctx, state, fetched.status, now),
 		)
-		timing.Step("operator_clear_closed_dependencies")
-		dependencyIssues := fetched.status
-		if priorityDependencyIssue != "" {
-			dependencyIssues = filterReconciledIssues(dependencyIssues, map[string]struct{}{priorityDependencyIssue: {}})
+		if !nativeHubScheduled {
+			timing.Step("operator_clear_closed_dependencies")
+			dependencyIssues := fetched.status
+			if priorityDependencyIssue != "" {
+				dependencyIssues = filterReconciledIssues(dependencyIssues, map[string]struct{}{priorityDependencyIssue: {}})
+			}
+			fetched = filterReconciledTickIssues(
+				state,
+				fetched,
+				o.operatorClearClosedDependencies(ctx, state, dependencyIssues, now),
+			)
 		}
-		fetched = filterReconciledTickIssues(
-			state,
-			fetched,
-			o.operatorClearClosedDependencies(ctx, state, dependencyIssues, now),
-		)
 	}
 	o.trackTickBlockedStatuses(ctx, state, fetched, transitions, previous, now, timing)
 	timing.Step("release_missing_retries")

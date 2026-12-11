@@ -925,7 +925,7 @@ func TestChangePublicationPushRetainsScopedCheckpoint(t *testing.T) {
 		}
 		for _, sequence := range []int64{5, 6} {
 			if sequence == 6 {
-				request.IdempotencyKey, request.ExpectedVersionID = "second-pr-version", version.ID
+				request.IdempotencyKey, request.ExpectedVersionID, request.Outcome = "second-pr-version", version.ID, "second-pr-version"
 				response := performHubAPIRequest(t, f.service, http.MethodPost, f.path+"/versions", worker, request)
 				requireNativeStatus(t, response, http.StatusOK)
 				decodeHubResponse(t, response, &version)

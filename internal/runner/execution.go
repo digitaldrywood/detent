@@ -24,6 +24,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runner/internal/runobserve"
 	"github.com/digitaldrywood/detent/internal/runner/phaserecovery"
+	"github.com/digitaldrywood/detent/internal/runner/planphase"
 	"github.com/digitaldrywood/detent/internal/runner/prompt"
 	"github.com/digitaldrywood/detent/internal/runner/workergithub"
 	sessionmodel "github.com/digitaldrywood/detent/internal/runnersession/model"
@@ -499,7 +500,16 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 			return RunResult{}, err
 		}
 	}
-	if mode == RunModeImplement && req.Execution != nil && req.Admission == nil &&
+	_, hasPlanPhase := req.Execution.(planphase.Execution)
+	if hasPlanPhase && workflow.Config.Plan.Enabled && mode == RunModeImplement && req.Execution != nil && req.Admission == nil {
+		if req.phaseContinuation == nil {
+			return RunResult{}, failedStep("publication", errors.New("native planning requires Git phase receipts"))
+		}
+		if gate.EffectivePlan(workflow.Config.Plan).Review != gate.PlanReviewAutomated && req.phaseContinuation.Plan == nil {
+			return RunResult{}, failedStep("publication", errors.New("native human plan approval is unavailable"))
+		}
+	}
+	if !hasPlanPhase && mode == RunModeImplement && req.Execution != nil && req.Admission == nil &&
 		req.phaseContinuation != nil && req.phaseContinuation.Plan != nil &&
 		!req.phaseContinuation.Plan.Accepted &&
 		strings.TrimSpace(req.phaseContinuation.Plan.Draft) != "" &&

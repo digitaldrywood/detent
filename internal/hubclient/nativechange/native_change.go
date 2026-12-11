@@ -364,7 +364,7 @@ func (e *nativeExecution) versionEvidenceInputs(version tracker.ChangeVersion, o
 func (e *nativeExecution) buildPublishChangeVersionRequest(ctx context.Context, client *api.NativeClient, item tracker.NativeWorkItemID, changeID, expectedVersionID string, currentVersion *tracker.ChangeVersion, diff tracker.AttemptDiffRequest, outcome string, evidence []string, artifacts []tracker.ChangeArtifact) (tracker.PublishChangeVersion, error) {
 	publishDiff := diff
 	mergeBase := diff.BaseSHA
-	sameHeadContinuation := currentVersion != nil && currentVersion.BaseSHA != "" && currentVersion.BaseSHA != currentVersion.HeadSHA && diff.HeadSHA == diff.BaseSHA && len(diff.Files) == 0
+	sameHeadContinuation := currentVersion != nil && currentVersion.BaseSHA != "" && currentVersion.BaseSHA != currentVersion.HeadSHA && currentVersion.HeadSHA == diff.HeadSHA && (diff.HeadSHA == diff.BaseSHA || diff.BaseSHA == currentVersion.BaseSHA) && len(diff.Files) == 0
 	if sameHeadContinuation {
 		publishDiff.BaseSHA = currentVersion.BaseSHA
 		mergeBase = currentVersion.MergeBaseSHA
@@ -448,6 +448,20 @@ func publishVersionError(err error) error {
 func (e *nativeExecution) recoverCommittedReceipt(ctx context.Context, client *api.NativeClient, item tracker.NativeWorkItemID, detail tracker.ChangeDetail, diff tracker.AttemptDiffRequest) (tracker.ChangeVersion, bool, bool, error) {
 	changeID := detail.Change.ID
 	if changeID == "" || detail.Change.CurrentVersion == "" {
+		return tracker.ChangeVersion{}, false, false, nil
+	}
+	hasCandidate := false
+	for _, v := range detail.Versions {
+		if v.AttemptID != "" && v.AttemptID == e.data.AttemptID {
+			hasCandidate = true
+			break
+		}
+		if e.recoveredSource != nil && v.ID == e.recoveredSource.VersionID && v.HeadSHA == diff.HeadSHA {
+			hasCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
 		return tracker.ChangeVersion{}, false, false, nil
 	}
 	var expectedVersionID string

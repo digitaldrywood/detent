@@ -109,6 +109,7 @@ func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, p
 	facts := hubrecords.ClaimSourceFacts{Loaded: true}
 	var snapshot hubrecords.TenantAttemptSnapshot
 	var needsOffPathClassify bool
+	var invalidatedVersion *eventstore.Version
 	err := deps.Repository.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
 		if workspace, err := r.IsWorkspaceWorkItem(ctx, project, item.NativeID); err != nil || workspace {
 			return err
@@ -151,6 +152,8 @@ func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, p
 					facts.VersionStored = true
 					return nil
 				}
+				v := row
+				invalidatedVersion = &v
 			}
 			if row.AttemptID != "" {
 				attempt, err := r.Attempt(ctx, row.AttemptID)
@@ -207,6 +210,16 @@ func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, p
 	}
 	if facts.VersionStored {
 		return facts, nil
+	}
+	if invalidatedVersion != nil && deps.Details != nil {
+		stored, err := VerifyAndReconcileVersionSource(ctx, deps, organization, *invalidatedVersion, time.Now().UTC())
+		if err != nil {
+			return facts, err
+		}
+		if stored {
+			facts.VersionStored = true
+			return facts, nil
+		}
 	}
 	if facts.AttemptID != "" && !facts.CheckpointUnreadable && !needsOffPathClassify {
 		checkpoint, err := deps.Checkpoint(ctx, snapshot)

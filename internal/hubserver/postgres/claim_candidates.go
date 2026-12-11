@@ -414,7 +414,7 @@ const RankedCandidateShortlistSQL = `WITH RECURSIVE runner AS (
  LEFT JOIN runner_project_ranks rpr ON rpr.organization_id=@org AND rpr.runner_id=runner.runner_id AND rpr.project_id=p.id
  LEFT JOIN runner_project_capacity_limits cap ON cap.organization_id=@org AND cap.runner_id=runner.runner_id AND cap.project_id=p.id
  WHERE (NOT @excludeTarget OR p.id<>@targetProject)
- AND (NOT @hasTarget OR COALESCE(rpr.rank,p.scheduling_rank)::bigint <= COALESCE((SELECT rank FROM target_own),2147483647))
+ AND (NOT @hasTarget OR COALESCE((SELECT preferred FROM target_own),false) OR p.id = COALESCE((SELECT id FROM preferred), '') OR COALESCE(rpr.rank,p.scheduling_rank)::bigint <= COALESCE((SELECT rank FROM target_own),2147483647))
  AND (@afterItem::text='' OR (COALESCE(rpr.rank,p.scheduling_rank)::bigint,CASE WHEN p.id = COALESCE((SELECT id FROM preferred), '') THEN 0::bigint ELSE 1::bigint END) >= (@afterProjectRank::bigint,@afterPreferredRank::bigint))
  AND (runner.scope='organization' OR EXISTS(SELECT 1 FROM token_grants g WHERE g.organization_id=@org AND g.token_id=runner.token_id AND g.project_id=p.id))
  AND (p.profile='native' OR (p.profile='github_compatible' AND ps.repository_enabled AND btrim(ps.repository)<>''))

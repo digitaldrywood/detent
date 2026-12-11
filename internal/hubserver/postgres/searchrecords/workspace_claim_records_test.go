@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -566,27 +565,27 @@ func TestClaimCandidatePageSkipsUnclassifiedSourceCheckpoint(t *testing.T) {
 			}
 		}
 	}
-	page := func() []tracker.NativeWorkItemID {
+	page := func() map[tracker.NativeWorkItemID]bool {
 		t.Helper()
-		var ids []tracker.NativeWorkItemID
+		flags := make(map[tracker.NativeWorkItemID]bool)
 		if err := tenantRepository.ReadTenant(t.Context(), "org_first", corestore.Serving, func(r tenantstore.Reader) error {
-			page, err := r.CandidatePage(t.Context(), claimstore.CandidateQuery{ProjectID: "prj_claim", Scope: "prj_claim", AvailableAt: now, Limit: 10})
+			page, err := r.CandidatePage(t.Context(), claimstore.CandidateQuery{ProjectID: "prj_claim", Scope: "prj_claim", AvailableAt: now, IncludeUnclassifiedSource: true, Limit: 10})
 			for _, item := range page.Items {
-				ids = append(ids, item.WorkItemID)
+				flags[item.WorkItemID] = item.SourceUnclassified
 			}
 			return err
 		}); err != nil {
 			t.Fatal(err)
 		}
-		return ids
+		return flags
 	}
-	if got := page(); len(got) != 2 || slices.Contains(got, "wi_unknown") {
-		t.Fatalf("unclassified source candidates=%v, want clean and dirty only", got)
+	if got := page(); len(got) != 3 || !got["wi_unknown"] || got["wi_clean"] || got["wi_dirty"] {
+		t.Fatalf("unclassified source candidates=%v, want all three with only wi_unknown unclassified", got)
 	}
 	if _, err := admin.ExecContext(t.Context(), `UPDATE native_attempts SET checkpoint_preserves_source=true WHERE organization_id='org_first' AND id='wi_unknown_2'`); err != nil {
 		t.Fatal(err)
 	}
-	if got := page(); len(got) != 3 {
-		t.Fatalf("classified source candidates=%v, want all three", got)
+	if got := page(); len(got) != 3 || got["wi_unknown"] || got["wi_clean"] || got["wi_dirty"] {
+		t.Fatalf("classified source candidates=%v, want all three classified", got)
 	}
 }
