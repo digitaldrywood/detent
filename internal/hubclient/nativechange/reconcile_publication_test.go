@@ -3,7 +3,10 @@ package nativechange
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,12 +20,19 @@ import (
 
 func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 	t.Parallel()
-	for _, moved := range []bool{false, true} {
-		name := "committed_ref"
-		if moved {
-			name = "moved_ref"
-		}
-		t.Run(name, func(t *testing.T) {
+	cases := []struct {
+		name           string
+		moved          bool
+		missingDiff    bool
+		partialFailure bool
+	}{
+		{name: "committed_ref"},
+		{name: "moved_ref", moved: true},
+		{name: "missing_diff", missingDiff: true},
+		{name: "partial_failure_preserves_committed_checkpoint", partialFailure: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			h := newNativeChangeHub(t, true)
 			previousPolicy := h.descriptor.ID
@@ -31,7 +41,7 @@ func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 			if _, err := h.admin.ApproveProjectPolicy(t.Context(), policy.Change{ExpectedID: previousPolicy, Policy: h.descriptor}); err != nil {
 				t.Fatal(err)
 			}
-			issue := h.createInProgress(t, "Reconcile uncertain publication "+name)
+			issue := h.createInProgress(t, "Reconcile uncertain publication "+tc.name)
 			_ = h.claim(t, issue.ID)
 			e := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
 			e.SetRepository(nativeChangeRepository)
@@ -68,14 +78,36 @@ func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 			if published == nil || published.ChangeID == "" || published.VersionID == "" {
 				t.Fatalf("expected published change, got %+v", published)
 			}
+			if tc.missingDiff {
+				e.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) {
+					return tracker.AttemptDiffRequest{}, false
+				})
+				e.mu.Lock()
+				e.lastDiff = nil
+				e.mu.Unlock()
+				if err := e.Checkpoint(t.Context(), tracker.NativeCheckpoint{Resume: "fresh_checkout", Storage: "local_only", Availability: "available", WorktreeState: "clean", HeadSHA: published.HeadSHA, ExternalEffect: "none", EffectState: "none"}); err != nil {
+					t.Fatal(err)
+				}
+			}
 
 			observedHead := ""
 			e.SetPublicationSource(func(ctx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
 				observedHead = version.HeadSHA
-				if moved {
+				if tc.moved {
 					return workspace.GitHubPublication{}, &workspace.LandRefusal{Kind: workspace.LandRefusalHeadMoved, Reason: "remote ref moved"}
 				}
 				pub := workspace.GitHubPublication{Repository: nativeChangeRepository, BaseRef: "main", HeadSHA: version.HeadSHA, Branch: "detent/test", External: tracker.ChangeExternalReference{Provider: "github", ID: "42", URL: nativeChangeRepository + "/pull/42"}}
+				if tc.partialFailure {
+					if opts.PublicationEffect != nil {
+						if err := opts.PublicationEffect(ctx, "git_push", "confirmed", pub); err != nil {
+							return workspace.GitHubPublication{}, err
+						}
+						if err := opts.PublicationEffect(ctx, "pr_create", "pending", pub); err != nil {
+							return workspace.GitHubPublication{}, err
+						}
+					}
+					return workspace.GitHubPublication{}, errors.New("simulated PR create timeout")
+				}
 				if opts.PublicationEffect != nil {
 					if err := opts.PublicationEffect(ctx, "git_push", "confirmed", pub); err != nil {
 						return workspace.GitHubPublication{}, err
@@ -109,9 +141,31 @@ func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 				Change:         &tracker.NativeChangeReference{ChangeID: published.ChangeID, VersionID: published.VersionID, HeadSHA: published.HeadSHA},
 			}
 			err := e.ReconcilePublication(t.Context(), checkpoint)
-			if moved {
+			if tc.missingDiff {
+				if !errors.Is(err, runner.ErrNativeRecoveryRequired) || observedHead != "" {
+					t.Fatalf("ReconcilePublication(missing_diff) = %v (observed=%q), want ErrNativeRecoveryRequired without publication call", err, observedHead)
+				}
+				return
+			}
+			if tc.moved {
 				if !errors.Is(err, runner.ErrNativeRecoveryRequired) || observedHead != published.HeadSHA {
 					t.Fatalf("ReconcilePublication(moved) = %v (observed=%q), want ErrNativeRecoveryRequired on %q", err, observedHead, published.HeadSHA)
+				}
+				return
+			}
+			if tc.partialFailure {
+				if !errors.Is(err, runner.ErrNativeRecoveryRequired) {
+					t.Fatalf("ReconcilePublication(partial_failure) = %v, want ErrNativeRecoveryRequired", err)
+				}
+				if e.data.Handoff == nil || e.data.Handoff.ExternalEffect != "pr_create" || e.data.Handoff.EffectState != "pending" {
+					t.Fatalf("partial failure reverted committed checkpoint; got handoff %+v", e.data.Handoff)
+				}
+				recovery, recErr := h.admin.Recovery(t.Context(), tracker.NativeWorkItemID(issue.ID))
+				if recErr != nil || len(recovery.Attempts) == 0 || recovery.Attempts[0].Handoff == nil {
+					t.Fatalf("Hub recovery missing committed handoff: %+v, err=%v", recovery.Attempts, recErr)
+				}
+				if recovery.Attempts[0].Handoff.ExternalEffect != "pr_create" || recovery.Attempts[0].Handoff.EffectState != "pending" {
+					t.Fatalf("Hub handoff %+v disagrees with local handoff %+v", recovery.Attempts[0].Handoff, e.data.Handoff)
 				}
 				return
 			}
@@ -167,6 +221,13 @@ func TestNativeExecutionRefreshRecoveryDetectsPostPrepareHumanCommentWithReviewD
 	if len(e.Recovery().Discussion) != 0 {
 		t.Fatalf("expected empty cached discussion before human comment, got %+v", e.Recovery().Discussion)
 	}
+	beforeComment, err := e.RefreshRecovery(t.Context())
+	if err != nil {
+		t.Fatalf("RefreshRecovery() before comment error = %v", err)
+	}
+	if phaserecovery.MustImplement(beforeComment, time.Time{}, false, false, false) {
+		t.Fatalf("refreshed recovery without comments unexpectedly required implementation: read=%+v", beforeComment.Read)
+	}
 	commentPath := "/api/v2/organizations/" + string(h.organization) + "/projects/" + string(h.project) + "/work-items/" + issue.ID + "/comments"
 	var created tracker.NativeComment
 	if err := h.admin.Transport().Request(t.Context(), http.MethodPost, commentPath, map[string]any{
@@ -194,5 +255,25 @@ func TestNativeExecutionRefreshRecoveryDetectsPostPrepareHumanCommentWithReviewD
 	}
 	if !phaserecovery.MustImplement(refreshed, time.Time{}, false, false, false) {
 		t.Fatalf("refreshed recovery with post-prepare human comment did not require implementation")
+	}
+
+	largeBody := strings.Repeat("a", 60000)
+	for i := 2; i <= 20; i++ {
+		if err := h.admin.Transport().Request(t.Context(), http.MethodPost, commentPath, map[string]any{
+			"body":            largeBody,
+			"idempotency_key": fmt.Sprintf("human-post-prepare-%d", i),
+		}, &created); err != nil {
+			t.Fatalf("post large comment %d error = %v", i, err)
+		}
+	}
+	omittedRefresh, err := e.RefreshRecovery(t.Context())
+	if err != nil {
+		t.Fatalf("RefreshRecovery() with large discussion error = %v", err)
+	}
+	if omittedRefresh.Read == nil || !slices.Contains(omittedRefresh.Read.Omitted, "discussion") {
+		t.Fatalf("expected Hub to omit discussion on >1MiB thread, got read=%+v len(discussion)=%d", omittedRefresh.Read, len(omittedRefresh.Discussion))
+	}
+	if !phaserecovery.MustImplement(omittedRefresh, time.Time{}, false, false, false) {
+		t.Fatalf("refreshed recovery with omitted discussion did not conservatively require implementation")
 	}
 }

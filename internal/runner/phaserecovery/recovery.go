@@ -2,6 +2,7 @@ package phaserecovery
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,10 +18,25 @@ func MustImplement(recovery tracker.NativeRecovery, since time.Time, repairResum
 	if landingNeedsWork || criteriaChanged {
 		return true
 	}
+	if recoveryOmitsFeedback(recovery.Read) {
+		return true
+	}
 	if hasHumanCommentAfter(recovery, since) {
 		return true
 	}
 	return reviewRequiresImplementation(recovery, repairResume)
+}
+
+func recoveryOmitsFeedback(read *tracker.NativeRecoveryRead) bool {
+	if read == nil {
+		return false
+	}
+	for _, key := range []string{"discussion", "change_detail.discussion", "change_detail.reviews"} {
+		if slices.Contains(read.Omitted, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func reviewRequiresImplementation(recovery tracker.NativeRecovery, repairResume bool) bool {
