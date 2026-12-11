@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -471,5 +472,728 @@ func TestServiceNamesSelectDistinctDefinitions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestWriteDefinitionRejectsNonRegularServiceLogs(t *testing.T) {
+	t.Parallel()
+	managers := []ManagerName{ManagerLaunchd, ManagerSystemd}
+	for _, managerName := range managers {
+		t.Run(string(managerName), func(t *testing.T) {
+			t.Parallel()
+			newManager := func(home, configPath string, runCommand CommandRunner) Manager {
+				cfg := normalizeConfig(Config{
+					Name:            "detent.runner",
+					HomeDir:         home,
+					BinaryPath:      "/usr/local/bin/detent",
+					ConfigPath:      configPath,
+					UserSystemdPath: filepath.Join(home, ".config", "systemd", "user", SystemdUnit("detent.runner")),
+					RunCommand:      runCommand,
+				})
+				if managerName == ManagerLaunchd {
+					return newLaunchdManager(cfg)
+				}
+				return newSystemdManager(cfg)
+			}
+
+			t.Run("valid installation", func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				home := filepath.Join(root, "home")
+				installDir := filepath.Join(root, "install-a")
+				configPath := filepath.Join(installDir, "global.yaml")
+				if err := os.MkdirAll(installDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				mgr := newManager(home, configPath, func(context.Context, string, ...string) (string, error) {
+					return "", nil
+				})
+				def, err := mgr.Install(t.Context())
+				if err != nil {
+					t.Fatalf("Install() error = %v", err)
+				}
+				if _, err := os.Stat(def.Path); err != nil {
+					t.Fatalf("definition file missing after Install(): %v", err)
+				}
+				outPath, errPath := LogPaths(Config{ConfigPath: configPath})
+				for _, path := range []string{outPath, errPath} {
+					info, err := os.Lstat(path)
+					if err != nil || !info.Mode().IsRegular() {
+						t.Fatalf("created log %s = %v, %v; want regular file", filepath.Base(path), info, err)
+					}
+					logRoot, err := os.OpenRoot(filepath.Dir(path))
+					if err != nil {
+						t.Fatal(err)
+					}
+					wantID, ok := FileIdentityInRoot(logRoot, filepath.Base(path), info)
+					if !ok || wantID == "" {
+						_ = logRoot.Close()
+						t.Fatalf("FileIdentityInRoot(%s) failed", filepath.Base(path))
+					}
+					wantInstallID, idErr := ActiveLogInstallIdentity(filepath.Dir(path), filepath.Base(path))
+					if idErr != nil {
+						_ = logRoot.Close()
+						t.Fatalf("ActiveLogInstallIdentity(%s) error = %v", filepath.Base(path), idErr)
+					}
+					gotMarker, exists, valid, readErr := ReadActiveLogMarkerInRoot(logRoot, filepath.Base(path))
+					_ = logRoot.Close()
+					wantMarker := ActiveLogMarker{InstallID: wantInstallID, FileID: wantID}
+					if readErr != nil || !exists || !valid || gotMarker != wantMarker {
+						t.Fatalf("ReadActiveLogMarkerInRoot(%s) = (%+v, %v, %v, %v); want (%+v, true, true, nil)", filepath.Base(path), gotMarker, exists, valid, readErr, wantMarker)
+					}
+				}
+			})
+
+			for _, scenario := range []string{"symlink", "hard link", "directory", "symlinked log directory"} {
+				t.Run(scenario, func(t *testing.T) {
+					t.Parallel()
+					root := t.TempDir()
+					home := filepath.Join(root, "home")
+					var configPath string
+					var verifyUntouched func()
+					switch scenario {
+					case "symlinked log directory":
+						installA := filepath.Join(root, "install-a")
+						installB := filepath.Join(root, "install-b")
+						logsB := filepath.Join(installB, "logs")
+						if err := os.MkdirAll(installA, 0o700); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.MkdirAll(logsB, 0o700); err != nil {
+							t.Fatal(err)
+						}
+						outB, errB := LogPaths(Config{ConfigPath: filepath.Join(installB, "global.yaml")})
+						seeded := map[string]string{
+							outB:        "install-b-stdout",
+							errB:        "install-b-stderr",
+							errB + ".1": "install-b-backup-1",
+							errB + ".3": "install-b-backup-3",
+						}
+						for path, body := range seeded {
+							if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if err := os.Symlink(logsB, filepath.Join(installA, "logs")); err != nil {
+							t.Fatal(err)
+						}
+						configPath = filepath.Join(installA, "global.yaml")
+						verifyUntouched = func() {
+							for path, want := range seeded {
+								data, readErr := os.ReadFile(path)
+								if readErr != nil || string(data) != want {
+									t.Fatalf("install-b %s = %q, %v; want %q", filepath.Base(path), data, readErr, want)
+								}
+							}
+						}
+					case "hard link":
+						installA := filepath.Join(root, "install-a")
+						installB := filepath.Join(root, "install-b")
+						if err := os.MkdirAll(filepath.Join(installA, "logs"), 0o700); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.MkdirAll(filepath.Join(installB, "logs"), 0o700); err != nil {
+							t.Fatal(err)
+						}
+						configPath = filepath.Join(installA, "global.yaml")
+						_, errA := LogPaths(Config{ConfigPath: configPath})
+						_, errB := LogPaths(Config{ConfigPath: filepath.Join(installB, "global.yaml")})
+						wantErrB := strings.Repeat("b", 64) + "install-b-stderr"
+						if err := os.WriteFile(errB, []byte(wantErrB), 0o600); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Link(errB, errA); err != nil {
+							t.Fatal(err)
+						}
+						verifyUntouched = func() {
+							data, readErr := os.ReadFile(errB)
+							if readErr != nil || string(data) != wantErrB {
+								t.Fatalf("install-b stderr = %q, %v; want %q", data, readErr, wantErrB)
+							}
+						}
+					default:
+						installDir := filepath.Join(root, "install-a")
+						logsDir := filepath.Join(installDir, "logs")
+						if err := os.MkdirAll(logsDir, 0o700); err != nil {
+							t.Fatal(err)
+						}
+						configPath = filepath.Join(installDir, "global.yaml")
+						_, errPath := LogPaths(Config{ConfigPath: configPath})
+						foreign := filepath.Join(root, "foreign.txt")
+						if err := os.WriteFile(foreign, []byte("untouched"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+						if scenario == "symlink" {
+							if err := os.Symlink(foreign, errPath); err != nil {
+								t.Fatal(err)
+							}
+						} else {
+							if err := os.Mkdir(errPath, 0o700); err != nil {
+								t.Fatal(err)
+							}
+						}
+						verifyUntouched = func() {
+							data, readErr := os.ReadFile(foreign)
+							if readErr != nil || string(data) != "untouched" {
+								t.Fatalf("foreign file = %q, %v; want untouched", data, readErr)
+							}
+						}
+					}
+
+					commandCalled := false
+					mgr := newManager(home, configPath, func(context.Context, string, ...string) (string, error) {
+						commandCalled = true
+						return "", nil
+					})
+					defPath := mgr.Definition().Path
+					if _, err := mgr.Install(t.Context()); err == nil {
+						t.Fatalf("Install() succeeded for %s, want error", scenario)
+					}
+					if commandCalled {
+						t.Fatalf("Install() invoked service manager command despite %s", scenario)
+					}
+					if _, statErr := os.Stat(defPath); !os.IsNotExist(statErr) {
+						t.Fatalf("definition file created despite %s: %v", scenario, statErr)
+					}
+					verifyUntouched()
+				})
+			}
+		})
+	}
+}
+
+func TestSingleLinkInRoot(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	regularPath := filepath.Join(dir, "regular.log")
+	if err := os.WriteFile(regularPath, []byte("single"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkedTarget := filepath.Join(dir, "target.log")
+	if err := os.WriteFile(linkedTarget, []byte("linked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hardLinkPath := filepath.Join(dir, "hardlink.log")
+	if err := os.Link(linkedTarget, hardLinkPath); err != nil {
+		t.Fatal(err)
+	}
+	symlinkPath := filepath.Join(dir, "symlink.log")
+	if err := os.Symlink(regularPath, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			t.Fatalf("close root: %v", err)
+		}
+	}()
+
+	cases := []struct {
+		name string
+		want bool
+	}{
+		{name: "regular.log", want: true},
+		{name: "hardlink.log", want: false},
+		{name: "target.log", want: false},
+		{name: "symlink.log", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info, err := root.Lstat(tc.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := SingleLinkInRoot(root, tc.name, info); got != tc.want {
+				t.Fatalf("SingleLinkInRoot(%q) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOpenRegularServiceLogDirectoryReplacementLeavesSecondInstallUntouched(t *testing.T) {
+	t.Parallel()
+	scenarios := []string{
+		"replaced before open root with directory",
+		"replaced before open root with symlink",
+		"replaced before open file with directory",
+		"existing log removed before open",
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			installA := filepath.Join(root, "install-a")
+			installB := filepath.Join(root, "install-b")
+			logsA := filepath.Join(installA, "logs")
+			logsB := filepath.Join(installB, "logs")
+			movedLogsA := filepath.Join(installA, "logs-moved")
+			if err := os.MkdirAll(logsA, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(logsB, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			sentinelB := filepath.Join(logsB, "unrelated.log")
+			if err := os.WriteFile(sentinelB, []byte("install-b-untouched"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			logPathA := filepath.Join(logsA, "service.err.log")
+			logPathB := filepath.Join(logsB, "service.err.log")
+
+			if scenario == "existing log removed before open" {
+				if err := os.WriteFile(logPathA, []byte("existing"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			swapToSecondInstall := func(useSymlink bool) {
+				if err := os.Rename(logsA, movedLogsA); err != nil {
+					t.Fatal(err)
+				}
+				if useSymlink {
+					if err := os.Symlink(logsB, logsA); err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+				if err := os.Rename(logsB, logsA); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var beforeOpenRoot, beforeOpenFile func()
+			switch scenario {
+			case "replaced before open root with directory":
+				beforeOpenRoot = func() { swapToSecondInstall(false) }
+			case "replaced before open root with symlink":
+				beforeOpenRoot = func() { swapToSecondInstall(true) }
+			case "replaced before open file with directory":
+				beforeOpenFile = func() { swapToSecondInstall(false) }
+			case "existing log removed before open":
+				beforeOpenFile = func() {
+					if err := os.Remove(logPathA); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			file, err := openRegularServiceLogWithHooks(logPathA, beforeOpenRoot, beforeOpenFile, nil)
+			if err == nil {
+				_ = file.Close()
+				t.Fatalf("openRegularServiceLogWithHooks(%s) succeeded, want error", scenario)
+			}
+
+			switch scenario {
+			case "replaced before open root with symlink":
+				if _, statErr := os.Lstat(logPathB); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("second installation log created through symlink replacement: %v", statErr)
+				}
+				data, readErr := os.ReadFile(sentinelB)
+				if readErr != nil || string(data) != "install-b-untouched" {
+					t.Fatalf("second installation sentinel = %q, %v; want install-b-untouched", data, readErr)
+				}
+			case "replaced before open root with directory", "replaced before open file with directory":
+				if _, statErr := os.Lstat(logPathA); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("second installation moved to %s received created log: %v", logsA, statErr)
+				}
+				data, readErr := os.ReadFile(filepath.Join(logsA, "unrelated.log"))
+				if readErr != nil || string(data) != "install-b-untouched" {
+					t.Fatalf("second installation sentinel = %q, %v; want install-b-untouched", data, readErr)
+				}
+			case "existing log removed before open":
+				if _, statErr := os.Lstat(logPathA); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("existing-log open unexpectedly recreated removed log: %v", statErr)
+				}
+			}
+		})
+	}
+}
+
+func TestOpenRegularServiceLogActiveMarkerOwnership(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "logs")
+	logPath := filepath.Join(dir, "service.err.log")
+
+	created, err := OpenRegularServiceLog(logPath)
+	if err != nil {
+		t.Fatalf("initial OpenRegularServiceLog() error = %v", err)
+	}
+	createdInfo, err := created.Stat()
+	if err != nil {
+		_ = created.Close()
+		t.Fatal(err)
+	}
+	createdID, ok := FileIdentity(created, createdInfo)
+	if !ok || createdID == "" {
+		_ = created.Close()
+		t.Fatal("FileIdentity(created) returned empty")
+	}
+	if err := created.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopenedSame, err := OpenRegularServiceLog(logPath)
+	if err != nil {
+		t.Fatalf("OpenRegularServiceLog(same) error = %v", err)
+	}
+	if err := reopenedSame.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Rename(logPath, filepath.Join(t.TempDir(), "orig.log")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("foreign replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	foreignInfo, err := os.Lstat(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := OpenRegularServiceLog(logPath); err == nil {
+		_ = reopened.Close()
+		t.Fatal("OpenRegularServiceLog(replaced) succeeded on mismatched active log identity, want error")
+	}
+	afterInfo, err := os.Lstat(logPath)
+	if err != nil || !os.SameFile(foreignInfo, afterInfo) {
+		t.Fatalf("foreign replacement identity changed after refused open: err=%v", err)
+	}
+	foreignData, err := os.ReadFile(logPath)
+	if err != nil || string(foreignData) != "foreign replacement" {
+		t.Fatalf("foreign replacement content = %q, %v; want %q", foreignData, err, "foreign replacement")
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	wantInstallID, err := ActiveLogInstallIdentity(dir, "service.err.log")
+	if err != nil {
+		t.Fatalf("ActiveLogInstallIdentity() error = %v", err)
+	}
+	gotMarker, exists, valid, err := ReadActiveLogMarkerInRoot(root, "service.err.log")
+	wantCreated := ActiveLogMarker{InstallID: wantInstallID, FileID: createdID}
+	if err != nil || !exists || !valid || gotMarker != wantCreated {
+		t.Fatalf("active marker after refused foreign replacement = (%+v, %v, %v, %v); want original %+v", gotMarker, exists, valid, err, wantCreated)
+	}
+
+	if err := os.Remove(logPath); err != nil {
+		t.Fatal(err)
+	}
+	recreated, err := OpenRegularServiceLog(logPath)
+	if err != nil {
+		t.Fatalf("OpenRegularServiceLog(recreate) error = %v", err)
+	}
+	recreatedInfo, err := recreated.Stat()
+	if err != nil {
+		_ = recreated.Close()
+		t.Fatal(err)
+	}
+	recreatedID, ok := FileIdentity(recreated, recreatedInfo)
+	if !ok || recreatedID == "" || recreatedID == createdID {
+		_ = recreated.Close()
+		t.Fatalf("recreatedID = %q, createdID = %q; want distinct non-empty identity", recreatedID, createdID)
+	}
+	if err := recreated.Close(); err != nil {
+		t.Fatal(err)
+	}
+	gotMarker, exists, valid, err = ReadActiveLogMarkerInRoot(root, "service.err.log")
+	wantRecreated := ActiveLogMarker{InstallID: wantInstallID, FileID: recreatedID}
+	if err != nil || !exists || !valid || gotMarker != wantRecreated {
+		t.Fatalf("active marker after recreation = (%+v, %v, %v, %v); want %+v", gotMarker, exists, valid, err, wantRecreated)
+	}
+
+	markerPath := filepath.Join(dir, ActiveLogMarkerName("service.err.log"))
+	if err := os.WriteFile(markerPath, []byte("invalid marker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := OpenRegularServiceLog(logPath); err == nil {
+		_ = f.Close()
+		t.Fatal("OpenRegularServiceLog(existing) succeeded with invalid active marker, want error")
+	}
+
+	if err := os.Remove(logPath); err != nil {
+		t.Fatal(err)
+	}
+	foreignTarget := filepath.Join(t.TempDir(), "foreign-target")
+	if err := os.WriteFile(foreignTarget, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(markerPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(foreignTarget, markerPath); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := OpenRegularServiceLog(logPath); err == nil {
+		_ = f.Close()
+		t.Fatal("OpenRegularServiceLog() succeeded with symlinked active marker, want error")
+	}
+	if _, err := os.Lstat(logPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("logPath after refused symlink-marker create = %v, want os.ErrNotExist", err)
+	}
+	data, err := os.ReadFile(foreignTarget)
+	if err != nil || string(data) != "untouched" {
+		t.Fatalf("foreign target = %q, %v; want untouched", data, err)
+	}
+
+	pairRoot := t.TempDir()
+	dirA := filepath.Join(pairRoot, "install-a", "logs")
+	dirB := filepath.Join(pairRoot, "install-b", "logs")
+	logA := filepath.Join(dirA, "service.err.log")
+	logB := filepath.Join(dirB, "service.err.log")
+	fileA, err := OpenRegularServiceLog(logA)
+	if err != nil {
+		t.Fatalf("OpenRegularServiceLog(install-a) error = %v", err)
+	}
+	if err := fileA.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fileB, err := OpenRegularServiceLog(logB)
+	if err != nil {
+		t.Fatalf("OpenRegularServiceLog(install-b) error = %v", err)
+	}
+	if _, err := fileB.WriteString("install-b-payload"); err != nil {
+		_ = fileB.Close()
+		t.Fatal(err)
+	}
+	infoB, err := fileB.Stat()
+	if err != nil {
+		_ = fileB.Close()
+		t.Fatal(err)
+	}
+	fileIDB, ok := FileIdentity(fileB, infoB)
+	if !ok || fileIDB == "" {
+		_ = fileB.Close()
+		t.Fatal("FileIdentity(install-b) returned empty")
+	}
+	installIDB, err := ActiveLogInstallIdentity(dirB, "service.err.log")
+	if err != nil {
+		_ = fileB.Close()
+		t.Fatalf("ActiveLogInstallIdentity(install-b) error = %v", err)
+	}
+	if err := fileB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.RemoveAll(dirA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dirB, dirA); err != nil {
+		t.Fatal(err)
+	}
+
+	if f, err := OpenRegularServiceLog(logA); err == nil {
+		_ = f.Close()
+		t.Fatal("OpenRegularServiceLog(replaced-dir) succeeded on another installation's log directory, want error")
+	}
+	movedInfo, err := os.Lstat(logA)
+	if err != nil || !os.SameFile(infoB, movedInfo) {
+		t.Fatalf("replaced-dir log identity changed after refused open: err=%v", err)
+	}
+	movedData, err := os.ReadFile(logA)
+	if err != nil || string(movedData) != "install-b-payload" {
+		t.Fatalf("replaced-dir log content = %q, %v; want %q", movedData, err, "install-b-payload")
+	}
+	replacedRoot, err := os.OpenRoot(dirA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacedRoot.Close()
+	wantBMarker := ActiveLogMarker{InstallID: installIDB, FileID: fileIDB}
+	gotBMarker, exists, valid, err := ReadActiveLogMarkerInRoot(replacedRoot, "service.err.log")
+	if err != nil || !exists || !valid || gotBMarker != wantBMarker {
+		t.Fatalf("replaced-dir marker after refused reopen = (%+v, %v, %v, %v); want %+v", gotBMarker, exists, valid, err, wantBMarker)
+	}
+
+	if err := os.Remove(logA); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := OpenRegularServiceLog(logA); err == nil {
+		_ = f.Close()
+		t.Fatal("OpenRegularServiceLog(recreate in replaced-dir) succeeded with another installation's marker, want error")
+	}
+	if _, err := os.Lstat(logA); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("logA after refused foreign-marker recreate = %v, want os.ErrNotExist", err)
+	}
+	gotBMarker, exists, valid, err = ReadActiveLogMarkerInRoot(replacedRoot, "service.err.log")
+	if err != nil || !exists || !valid || gotBMarker != wantBMarker {
+		t.Fatalf("replaced-dir marker after refused recreate = (%+v, %v, %v, %v); want %+v", gotBMarker, exists, valid, err, wantBMarker)
+	}
+
+	raceDir := filepath.Join(t.TempDir(), "race-logs")
+	raceLog := filepath.Join(raceDir, "service.err.log")
+	raceMarker := filepath.Join(raceDir, ActiveLogMarkerName("service.err.log"))
+	foreignMarkerContent := "active " + installIDB + " foreign-file-id\n"
+	if f, err := openRegularServiceLogWithHooks(raceLog, nil, func() {
+		if writeErr := os.WriteFile(raceMarker, []byte(foreignMarkerContent), 0o600); writeErr != nil {
+			t.Errorf("write concurrent foreign marker: %v", writeErr)
+		}
+	}, nil); err == nil {
+		_ = f.Close()
+		t.Fatal("openRegularServiceLogWithHooks(concurrent foreign marker) succeeded, want error")
+	}
+	if _, err := os.Lstat(raceLog); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("raceLog after concurrent foreign-marker refusal = %v, want os.ErrNotExist", err)
+	}
+	raceMarkerData, err := os.ReadFile(raceMarker)
+	if err != nil || string(raceMarkerData) != foreignMarkerContent {
+		t.Fatalf("raceMarker after concurrent refusal = %q, %v; want %q", raceMarkerData, err, foreignMarkerContent)
+	}
+
+	existingDir := filepath.Join(t.TempDir(), "existing-logs")
+	if err := os.MkdirAll(existingDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	existingLog := filepath.Join(existingDir, "service.err.log")
+	if err := os.WriteFile(existingLog, []byte("existing-content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 257 {
+		if err := os.WriteFile(filepath.Join(existingDir, fmt.Sprintf("unrelated-%03d.log", i)), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	existingFile, err := OpenRegularServiceLog(existingLog)
+	if err != nil {
+		t.Fatalf("OpenRegularServiceLog(existing) error = %v", err)
+	}
+	existingInfo, err := existingFile.Stat()
+	if err != nil {
+		_ = existingFile.Close()
+		t.Fatal(err)
+	}
+	existingFileID, ok := FileIdentity(existingFile, existingInfo)
+	if !ok || existingFileID == "" {
+		_ = existingFile.Close()
+		t.Fatal("FileIdentity(existing) returned empty")
+	}
+	if err := existingFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	existingInstallID, err := ActiveLogInstallIdentity(existingDir, "service.err.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	existingRoot, err := os.OpenRoot(existingDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer existingRoot.Close()
+	gotExistingMarker, exists, valid, err := ReadActiveLogMarkerInRoot(existingRoot, "service.err.log")
+	wantExistingMarker := ActiveLogMarker{InstallID: existingInstallID, FileID: existingFileID}
+	if err != nil || !exists || !valid || gotExistingMarker != wantExistingMarker {
+		t.Fatalf("existing marker = (%+v, %v, %v, %v); want %+v", gotExistingMarker, exists, valid, err, wantExistingMarker)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		existing bool
+		id       string
+		ok       bool
+	}{
+		{name: "new-log-identity-false", existing: false, id: "", ok: false},
+		{name: "new-log-identity-empty", existing: false, id: "", ok: true},
+		{name: "existing-log-identity-false", existing: true, id: "", ok: false},
+		{name: "existing-log-identity-empty", existing: true, id: "", ok: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := filepath.Join(t.TempDir(), "logs")
+			logPath := filepath.Join(dir, "service.err.log")
+			markerPath := filepath.Join(dir, ActiveLogMarkerName("service.err.log"))
+			if tc.existing {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(logPath, []byte("prior-content"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f, err := openRegularServiceLogWithHooks(logPath, nil, nil, func(*os.File, os.FileInfo) (string, bool) {
+				return tc.id, tc.ok
+			})
+			if err == nil {
+				_ = f.Close()
+				t.Fatalf("openRegularServiceLogWithHooks(%s) succeeded, want error", tc.name)
+			}
+			if _, markerErr := os.Lstat(markerPath); !errors.Is(markerErr, os.ErrNotExist) {
+				t.Fatalf("active marker after failed identity lookup = %v, want os.ErrNotExist", markerErr)
+			}
+			if tc.existing {
+				data, readErr := os.ReadFile(logPath)
+				if readErr != nil || string(data) != "prior-content" {
+					t.Fatalf("existing log after failed identity lookup = %q, %v; want prior-content", data, readErr)
+				}
+			} else if _, statErr := os.Lstat(logPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("newly created log after failed identity lookup = %v, want os.ErrNotExist", statErr)
+			}
+		})
+	}
+}
+
+func TestMoveFileNoReplaceInRootDirectoryReplacement(t *testing.T) {
+	t.Parallel()
+	rootDir := t.TempDir()
+	logsA := filepath.Join(rootDir, "logs-a")
+	logsB := filepath.Join(rootDir, "logs-b")
+	movedLogsA := filepath.Join(rootDir, "logs-a-moved")
+	if err := os.MkdirAll(logsA, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(logsB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logsA, "from.log"), []byte("from-a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logsA, "existing.log"), []byte("existing-a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logsB, "from.log"), []byte("from-b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logsB, "to.log"), []byte("to-b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dirRoot, err := os.OpenRoot(logsA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dirRoot.Close()
+
+	if err := MoveFileNoReplaceInRoot(dirRoot, "from.log", "existing.log"); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("MoveFileNoReplaceInRoot(existing) error = %v, want os.ErrExist", err)
+	}
+	if err := MoveFileNoReplaceInRoot(dirRoot, "missing.log", "to.log"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("MoveFileNoReplaceInRoot(missing) error = %v, want os.ErrNotExist", err)
+	}
+
+	if err := os.Rename(logsA, movedLogsA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(logsB, logsA); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := MoveFileNoReplaceInRoot(dirRoot, "from.log", "to.log"); err != nil {
+		t.Fatalf("MoveFileNoReplaceInRoot(after dir swap) error = %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(movedLogsA, "from.log")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("original from.log still exists after handle-bound move: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(movedLogsA, "to.log")); err != nil || string(data) != "from-a" {
+		t.Fatalf("original dir to.log = %q, %v; want from-a", data, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(logsA, "from.log")); err != nil || string(data) != "from-b" {
+		t.Fatalf("replacement dir from.log = %q, %v; want from-b", data, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(logsA, "to.log")); err != nil || string(data) != "to-b" {
+		t.Fatalf("replacement dir to.log = %q, %v; want to-b", data, err)
 	}
 }
