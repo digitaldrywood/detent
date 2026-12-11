@@ -25,7 +25,6 @@ import (
 type AllocationConfig struct {
 	TenantRoot              string
 	SocketRoot              string
-	MaxTenants              int
 	MaxConcurrent           int
 	Prices                  []hostedplans.HostedBillingPrice
 	RetryLimit              int
@@ -37,14 +36,14 @@ type AllocationConfig struct {
 	EntitlementAdminToken   []byte
 }
 
-func (a *AllocationConfig) validate() error {
+func (a *AllocationConfig) validate(sharedHub bool) error {
 	if a == nil {
 		return nil
 	}
-	if !filepath.IsAbs(a.TenantRoot) || !filepath.IsAbs(a.SocketRoot) || a.Launcher == nil {
+	if !sharedHub && (!filepath.IsAbs(a.TenantRoot) || !filepath.IsAbs(a.SocketRoot) || a.Launcher == nil) {
 		return errors.New("allocation requires absolute tenant and socket roots and a launcher")
 	}
-	if a.MaxTenants < 1 || a.MaxConcurrent < 1 || a.RetryLimit < 1 {
+	if a.MaxConcurrent < 1 || a.RetryLimit < 1 {
 		return errors.New("allocation limits must be positive")
 	}
 	return nil
@@ -102,12 +101,14 @@ func (s *Service) startAllocator(parent context.Context) {
 	s.stopAllocator = cancel
 	s.allocatorDone = make(chan struct{})
 	s.wake = make(chan struct{}, 1)
-	organizations, err := s.registry.List(ctx)
-	if err == nil {
-		for _, organization := range organizations {
-			if allocation != nil && organization.Managed && organization.State == "ready" {
-				if err := allocation.Launcher.Start(ctx, s.tenantSpec(organization)); err != nil {
-					s.config.Logger.Warn("tenant Hub could not start", "organization", organization.ID)
+	if s.sharedHub == nil && allocation != nil {
+		organizations, err := s.registry.List(ctx)
+		if err == nil {
+			for _, organization := range organizations {
+				if organization.Managed && organization.State == "ready" {
+					if err := allocation.Launcher.Start(ctx, s.tenantSpec(organization)); err != nil {
+						s.config.Logger.Warn("tenant Hub could not start", "organization", organization.ID)
+					}
 				}
 			}
 		}
@@ -155,10 +156,14 @@ func (s *Service) wakeAllocator() {
 }
 
 func (s *Service) tenantSpec(organization Organization) TenantSpec {
+	var directory string
+	if s.config.Allocation != nil && s.config.Allocation.TenantRoot != "" {
+		directory = filepath.Join(s.config.Allocation.TenantRoot, organization.ID)
+	}
 	return TenantSpec{
 		Icons:           tenantIconStore{service: s, allocation: organization},
 		ArchiveContents: attachment.ArchiveContents{Storage: archiveStorage(s.attachments)},
-		Organization:    organization, Directory: filepath.Join(s.config.Allocation.TenantRoot, organization.ID),
+		Organization:    organization, Directory: directory,
 		Socket: strings.TrimPrefix(organization.Endpoint, "unix:"), PublicURL: s.config.PublicURL, Issuer: s.config.Issuer,
 		PublicKey:     cloudassert.PublicKeyOf(s.config.SigningKey),
 		RequestBudget: s.tenantRequestBudget(),
@@ -296,6 +301,9 @@ func (s *Service) runStep(ctx context.Context, organization *Organization, step 
 		_, err = s.config.Provider.CreateMembership(ctx, organization.CreatorSubject, organization.ProviderID, "owner")
 		return err
 	case "tenant_files":
+		if s.sharedHub != nil {
+			return s.sharedHub.ProvisionTenant(ctx, *organization)
+		}
 		for _, directory := range []string{allocation.TenantRoot, allocation.SocketRoot, filepath.Join(allocation.TenantRoot, organization.ID)} {
 			if err := os.MkdirAll(directory, 0o700); err != nil {
 				return err
@@ -361,18 +369,22 @@ func (s *Service) admissionLoad(ctx context.Context, id string) (holding, alloca
 
 func (s *Service) admit(ctx context.Context, id string) error {
 	allocation := s.config.Allocation
-	holding, allocating, err := s.admissionLoad(ctx, id)
+	_, allocating, err := s.admissionLoad(ctx, id)
 	if err != nil {
 		return err
 	}
-	if holding >= allocation.MaxTenants || allocating >= allocation.MaxConcurrent {
+	if allocating >= allocation.MaxConcurrent {
 		return errCapacity
 	}
 	if allocation.MinFreeDiskBytes > 0 {
-		if err := os.MkdirAll(allocation.TenantRoot, 0o700); err != nil {
+		root := allocation.TenantRoot
+		if root == "" {
+			root = s.config.StateDir
+		}
+		if err := os.MkdirAll(root, 0o700); err != nil {
 			return err
 		}
-		if free, ok := freeDiskBytes(allocation.TenantRoot); !ok || free < allocation.MinFreeDiskBytes {
+		if free, ok := freeDiskBytes(root); !ok || free < allocation.MinFreeDiskBytes {
 			return errCapacity
 		}
 	}

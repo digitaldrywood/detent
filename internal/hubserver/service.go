@@ -36,6 +36,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/mcp"
 	"github.com/digitaldrywood/detent/internal/operatoradmin"
+	"github.com/digitaldrywood/detent/internal/pgtransport"
 	"github.com/digitaldrywood/detent/internal/releasenotes"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -185,6 +186,10 @@ func Open(ctx context.Context, cfg Config) (*Service, error) {
 }
 
 func openService(ctx context.Context, cfg Config, startup *startupHealth) (*Service, error) {
+	return openRuntimeService(ctx, cfg, startup, nil, "")
+}
+
+func openRuntimeService(ctx context.Context, cfg Config, startup *startupHealth, runtime *HostedRuntime, runtimeOrg tracker.OrganizationID) (*Service, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -203,7 +208,15 @@ func openService(ctx context.Context, cfg Config, startup *startupHealth) (*Serv
 	if cfg.Hosted != nil {
 		cfg.Logger = slog.New(hostedLogHandler{output: cfg.Logger.Handler()})
 	}
-	database, err := openDatabase(ctx, cfg)
+	var database *database
+	if runtime != nil {
+		database, err = runtime.tenantDatabase(runtimeOrg, cfg.Hosted.SharedEntry.Generation)
+		if err == nil {
+			database.billingAuditStore = cfg.RunDetails
+		}
+	} else {
+		database, err = openDatabase(ctx, cfg)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -284,7 +297,7 @@ func openService(ctx context.Context, cfg Config, startup *startupHealth) (*Serv
 		clientBuild:        conversationClientIdentity(staticFiles(cfg.StaticFS), cfg.Version, cfg.Clock()),
 		pullRequests:       newPullRequestCache(),
 	}
-	if database.postgres != nil && !cfg.CredentialMaintenance {
+	if database.postgres != nil && !cfg.CredentialMaintenance && runtime == nil {
 		service.maintenance, err = service.newReadModelMaintenance()
 		if err != nil {
 			workerCancel()
@@ -312,7 +325,11 @@ func openService(ctx context.Context, cfg Config, startup *startupHealth) (*Serv
 		}
 	}
 	if cfg.Conversation != nil && cfg.Conversation.Enabled && !cfg.CredentialMaintenance {
-		service.conversations = newConversationService(service, cfg.Conversation.Normalized())
+		convCfg := cfg.Conversation.Normalized()
+		if runtime != nil {
+			convCfg.DisableSettleLoop = true
+		}
+		service.conversations = newConversationService(service, convCfg)
 	}
 	closeStartupDatabase := func(err error) error {
 		if service.conversations != nil {
@@ -352,6 +369,18 @@ func openService(ctx context.Context, cfg Config, startup *startupHealth) (*Serv
 			}
 			return nil, closeStartupDatabase(errors.Join(err, mcpErr))
 		}
+	}
+	if runtime != nil {
+		service.signalSecretRewrap()
+		close(service.secretRewrapDone)
+		workerCancel()
+		close(service.workerDone)
+		service.dashboard = newDashboardDelivery(service)
+		service.ready.Store(true)
+		if startup != nil {
+			startup.auth.Store(service)
+		}
+		return service, nil
 	}
 	if cfg.SecretKeys != nil && !cfg.CredentialMaintenance {
 		go service.runSecretRewrap(workerContext)
@@ -630,6 +659,9 @@ func (s *Service) CloseContext(ctx context.Context) error {
 		var metricsErr error
 		if s.requestMetrics != nil {
 			metricsErr = errors.Join(s.requestMetrics.Drain(ctx, s.config.Clock()), s.requestMetrics.Close())
+			if errors.Is(metricsErr, pgtransport.ErrStaleGeneration) {
+				metricsErr = nil
+			}
 		}
 		s.closeErr = errors.Join(mcpErr, httpErr, webhookErr, metricsErr, s.database.Close())
 	})
@@ -686,6 +718,67 @@ func (s *Service) ReadModelMaintenanceFeatures() []hubmaintenance.Feature {
 		}},
 		s.boardFeature("board", BoardMaintenanceBytes, false),
 	}
+}
+
+func (s *Service) SharedMaintenanceFeatures() []hubmaintenance.Feature {
+	features := s.ReadModelMaintenanceFeatures()
+	features = append(features, hubmaintenance.Feature{
+		Name:  "search-refresh",
+		Bytes: 4 << 20,
+		Step: func(ctx context.Context, selected hubmaintenance.Tenant, _ hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+			if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
+				return hubmaintenance.Outcome{}, err
+			}
+			s.refreshPostgresProjections(ctx)
+			return hubmaintenance.Outcome{Progress: true, Items: 1}, ctx.Err()
+		},
+	})
+	return features
+}
+
+func (s *Service) RunSharedMaintenanceStep(ctx context.Context, selected hubmaintenance.Tenant, budget hubmaintenance.Budget, feature hubmaintenance.Feature) (hubmaintenance.Outcome, error) {
+	ctx = s.runDetailContext(ctx)
+	if s.database != nil && s.database.postgres != nil {
+		ctx = s.database.postgres.WithProjectWorkflows(ctx)
+	}
+	return feature.Step(ctx, selected, budget)
+}
+
+func HostedMaintenanceSchedule(step func(context.Context, hubmaintenance.Tenant, hubmaintenance.Budget, string) (hubmaintenance.Outcome, error)) []hubmaintenance.Feature {
+	type spec struct {
+		name  string
+		bytes int64
+		lead  bool
+	}
+	specs := []spec{
+		{name: "board-dirty", bytes: hubmaintenance.ByteLimit / hubmaintenance.TenantLimit, lead: true},
+		{name: "work-item-pages", bytes: hubmaintenance.ByteLimit},
+		{name: "integration-pages", bytes: 16 << 20},
+		{name: "onboarding-pages", bytes: 16 << 20},
+		{name: "health-pages", bytes: 16 << 20},
+		{name: "runner-updates", bytes: 16 << 20},
+		{name: "project-pages", bytes: 16 << 20},
+		{name: "usage", bytes: 16 << 20},
+		{name: "report-rollups", bytes: 32 << 20},
+		{name: "github-intake", bytes: 64 << 20},
+		{name: "github-reconciliation", bytes: 16 << 20},
+		{name: "github-webhooks", bytes: 4 << 20},
+		{name: "board", bytes: BoardMaintenanceBytes},
+		{name: "search-refresh", bytes: 4 << 20},
+	}
+	features := make([]hubmaintenance.Feature, 0, len(specs))
+	for _, item := range specs {
+		name := item.name
+		features = append(features, hubmaintenance.Feature{
+			Name:  name,
+			Bytes: item.bytes,
+			Lead:  item.lead,
+			Step: func(ctx context.Context, tenant hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+				return step(ctx, tenant, budget, name)
+			},
+		})
+	}
+	return features
 }
 
 func (s *Service) runPostgresMaintenance(ctx context.Context) {

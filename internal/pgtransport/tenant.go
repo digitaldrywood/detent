@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 )
 
 var ErrTenantRequired = errors.New("authenticated organization is required")
+var ErrStaleGeneration = errors.New("hosted organization generation is no longer authorized")
 var ErrUnbound = errors.New("protected PostgreSQL query requires a bound tenant")
 var ErrOpenResults = errors.New("PostgreSQL transaction has open results")
 
@@ -35,13 +37,16 @@ type Executor interface {
 }
 
 type Transaction struct {
-	conn        *pgxpool.Conn
-	initialRead bool
-	beginSQL    string
-	scope       Scope
-	bound, done bool
-	rows        *transactionRows
-	batch       *transactionBatch
+	conn             *pgxpool.Conn
+	generation       int64
+	readOnly         bool
+	transactionLimit time.Duration
+	initialRead      bool
+	beginSQL         string
+	scope            Scope
+	bound, done      bool
+	rows             *transactionRows
+	batch            *transactionBatch
 }
 
 func (p *Pools) Begin(ctx context.Context, scope Scope, options Options) (*Transaction, error) {
@@ -59,7 +64,13 @@ func (p *Pools) BeginBatch(ctx context.Context, scope Scope, options Options, wo
 	if strings.TrimSpace(string(scope.Organization)) == "" {
 		return nil, nil, ErrTenantRequired
 	}
+	if p.closed.Load() || (p.organization != "" && p.organization != scope.Organization) {
+		return nil, nil, ErrUnbound
+	}
 	isolation := options.Isolation
+	if options.ReadOnly && p.generation != 0 && (isolation == "" || isolation == pgx.ReadCommitted) {
+		isolation = pgx.RepeatableRead
+	}
 	if isolation == "" {
 		isolation = pgx.ReadCommitted
 	}
@@ -74,12 +85,26 @@ func (p *Pools) BeginBatch(ctx context.Context, scope Scope, options Options, wo
 		pool = p.reader
 		mode = " READ ONLY"
 	}
-	conn, err := pool.Acquire(ctx)
+	acquireCtx := ctx
+	if p.transactionLimit > 0 {
+		var cancel context.CancelFunc
+		acquireCtx, cancel = context.WithTimeout(ctx, p.transactionLimit)
+		defer cancel()
+	}
+	conn, err := pool.Acquire(acquireCtx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("acquire PostgreSQL tenant connection: %w", err)
 	}
-	tx := &Transaction{conn: conn, scope: scope, beginSQL: "BEGIN ISOLATION LEVEL " + string(isolation) + mode, initialRead: options.ReadOnly && work == nil}
-	results, err := tx.bind(ctx, work)
+	tx := &Transaction{
+		conn:             conn,
+		generation:       p.generation,
+		readOnly:         options.ReadOnly,
+		transactionLimit: p.transactionLimit,
+		scope:            scope,
+		beginSQL:         "BEGIN ISOLATION LEVEL " + string(isolation) + mode,
+		initialRead:      options.ReadOnly && work == nil,
+	}
+	results, err := tx.bind(acquireCtx, work)
 	if err != nil {
 		return nil, nil, errors.Join(err, tx.Rollback(ctx))
 	}
@@ -89,16 +114,44 @@ func (p *Pools) BeginBatch(ctx context.Context, scope Scope, options Options, wo
 func (tx *Transaction) bind(ctx context.Context, work *pgx.Batch) (pgx.BatchResults, error) {
 	batch := new(pgx.Batch)
 	batch.Queue(tx.beginSQL)
-	batch.Queue(`SELECT set_config('search_path', 'public, pg_catalog', true), set_config('detent.organization_id', $1, true), set_config('jit', 'off', true)`, string(tx.scope.Organization))
-	if work != nil {
+	const baseBind = `SELECT set_config('search_path', 'public, pg_catalog', true), set_config('detent.organization_id', $1, true), set_config('jit', 'off', true)`
+	if tx.transactionLimit > 0 {
+		limit := tx.transactionLimit
+		if deadline, ok := ctx.Deadline(); ok {
+			if remaining := time.Until(deadline); remaining < limit {
+				limit = remaining
+			}
+		}
+		millis := max(int64(1), limit.Milliseconds())
+		batch.Queue(baseBind+`, set_config('statement_timeout', $2, true), set_config('lock_timeout', $2, true), set_config('transaction_timeout', $2, true)`, string(tx.scope.Organization), strconv.FormatInt(millis, 10))
+	} else {
+		batch.Queue(baseBind, string(tx.scope.Organization))
+	}
+	checkRead := tx.readOnly && tx.generation != 0
+	if checkRead {
+		batch.Queue("SELECT public.hosted_write_authorized($1)", tx.generation)
+	} else if work != nil {
 		batch.QueuedQueries = append(batch.QueuedQueries, guardedBatch(work).QueuedQueries...)
 	}
 	results := tx.conn.SendBatch(ctx, batch)
 	_, beginErr := results.Exec()
 	_, bindErr := results.Exec()
+	if checkRead && beginErr == nil && bindErr == nil {
+		var allowed bool
+		bindErr = results.QueryRow().Scan(&allowed)
+		if bindErr == nil && !allowed {
+			bindErr = ErrStaleGeneration
+		}
+	}
 	if err := errors.Join(beginErr, bindErr); err != nil {
 		closeErr := results.Close()
 		return nil, errors.Join(fmt.Errorf("bind PostgreSQL tenant transaction: %w", err), closeErr)
+	}
+	if checkRead && work != nil {
+		if err := results.Close(); err != nil {
+			return nil, err
+		}
+		results = tx.conn.SendBatch(ctx, guardedBatch(work))
 	}
 	tx.bound = true
 	tracked := &transactionBatch{BatchResults: results, tx: tx}
@@ -179,6 +232,18 @@ func (t *Transaction) Commit(ctx context.Context) error {
 			return errors.Join(err, t.Rollback(ctx))
 		}
 		return err
+	}
+	if !t.readOnly && t.generation != 0 {
+		var allowed bool
+		if err := t.conn.QueryRow(ctx, "SELECT public.hosted_write_authorized($1)", t.generation).Scan(&allowed); err != nil {
+			return errors.Join(err, t.Rollback(ctx))
+		}
+		if !allowed {
+			if err := t.Rollback(ctx); err != nil {
+				return fmt.Errorf("roll back revoked organization write: %w", err)
+			}
+			return ErrStaleGeneration
+		}
 	}
 	t.bound = false
 	t.done = true

@@ -135,3 +135,27 @@ restart_unit() { return 0; }
 		})
 	}
 }
+
+func TestDeployConfigurationStartsSingleHubProcess(t *testing.T) {
+	t.Parallel()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forbidden := []string{"tenant.yaml", "detent-tenant", "max_tenants", "hub serve --hosted-config"}
+	for _, entry := range entries {
+		if entry.IsDir() || strings.HasSuffix(entry.Name(), "_test.go") || strings.HasSuffix(entry.Name(), "_test.py") {
+			continue
+		}
+		raw, err := os.ReadFile(entry.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(raw)
+		for _, pattern := range forbidden {
+			if strings.Contains(text, pattern) {
+				t.Fatalf("deployment file %s defines per-organization Hub process artifact %q", entry.Name(), pattern)
+			}
+		}
+	}
+}

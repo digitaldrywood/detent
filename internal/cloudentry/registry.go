@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/cloudentry/tenant"
+	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 )
 
 var (
@@ -97,6 +98,26 @@ func (r *Registry) List(ctx context.Context) (_ []Organization, resultErr error)
 			return nil, err
 		}
 		result = append(result, organization)
+	}
+	return result, rows.Err()
+}
+
+func (r *Registry) ReadyPage(ctx context.Context, after string, limit int) (_ []hubmaintenance.Tenant, resultErr error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := r.store.db.QueryContext(ctx, "SELECT id, generation FROM platform.organizations WHERE state = 'ready' AND id > $1 ORDER BY id LIMIT $2", after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer closeEntryRows(rows, &resultErr)
+	result := make([]hubmaintenance.Tenant, 0, min(limit, hubmaintenance.TenantLimit))
+	for rows.Next() {
+		var tenant hubmaintenance.Tenant
+		if err := rows.Scan(&tenant.Organization, &tenant.Generation); err != nil {
+			return nil, err
+		}
+		result = append(result, tenant)
 	}
 	return result, rows.Err()
 }

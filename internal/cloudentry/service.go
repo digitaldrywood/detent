@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent"
@@ -33,6 +34,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/cloudentry/tenantcall"
 	"github.com/digitaldrywood/detent/internal/cloudentry/webhooks"
 	"github.com/digitaldrywood/detent/internal/connector/github"
+	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubsecrets"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 	"github.com/digitaldrywood/detent/internal/mcp"
@@ -63,6 +65,7 @@ type Config struct {
 	Logger                    *slog.Logger
 	LookupEnv                 func(string) string
 	Allocation                *AllocationConfig
+	SharedHub                 *SharedHubConfig
 	Billing                   *BillingConfig
 	ConfigPath                string
 	Reload                    func() (Config, error)
@@ -115,7 +118,7 @@ func (c Config) validate() error {
 	if err := c.Billing.validate(); err != nil {
 		return err
 	}
-	if err := c.Allocation.validate(); err != nil {
+	if err := c.Allocation.validate(c.SharedHub != nil); err != nil {
 		return err
 	}
 	if !safeID(c.Issuer) || len(c.SigningKey) != ed25519.PrivateKeySize || c.Provider == nil || strings.TrimSpace(c.StateDir) == "" {
@@ -132,6 +135,7 @@ type Service struct {
 	keyMCP            *mcp.HTTPHandler
 	administration    *operatoradmin.Executor
 	config            Config
+	sharedHub         *sharedHub
 	registry          *Registry
 	auth              *authStore
 	echo              *echo.Echo
@@ -219,8 +223,25 @@ func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
 	if _, err := service.loadRuntime(ctx); err != nil {
 		return nil, errors.Join(err, authStorage.Close(), registry.Close())
 	}
-	service.configureRuntimeLauncher(ctx)
-	if cfg.Transport == nil {
+	if cfg.SharedHub != nil {
+		host, err := openSharedHub(ctx, service, cfg.SharedHub)
+		if err != nil {
+			return nil, errors.Join(err, authStorage.Close(), registry.Close())
+		}
+		service.sharedHub = host
+		if service.config.Allocation != nil && service.config.Allocation.Launcher == nil {
+			service.config.Allocation.Launcher = host
+		}
+		if cfg.Transport == nil {
+			service.config.Transport = func(organization Organization) (http.RoundTripper, error) {
+				return hubRoute{host: host, organization: organization}, nil
+			}
+		}
+		if err := host.startScheduler(ctx); err != nil {
+			return nil, errors.Join(err, host.CloseContext(ctx), authStorage.Close(), registry.Close())
+		}
+	}
+	if cfg.Transport == nil && service.config.Transport == nil {
 		service.config.Transport = service.tenantTransport
 	}
 	service.githubWebhooks = webhooks.New(webhooks.Deps{
@@ -259,6 +280,20 @@ func (s *Service) Registry() *Registry {
 	return s.registry
 }
 
+func (s *Service) SharedHubPoolStats() *pgxpool.Stat {
+	if s.sharedHub == nil {
+		return nil
+	}
+	return s.sharedHub.PoolStats()
+}
+
+func (s *Service) SharedHubScheduler() *hubmaintenance.Scheduler {
+	if s.sharedHub == nil {
+		return nil
+	}
+	return s.sharedHub.Scheduler()
+}
+
 func (s *Service) Close() error {
 	return s.CloseContext(context.Background())
 }
@@ -284,7 +319,11 @@ func (s *Service) CloseContext(ctx context.Context) error {
 	if s.closePlatformMCP != nil {
 		mcpErr = s.closePlatformMCP()
 	}
-	err := errors.Join(keyErr, mcpErr, s.closeAllocator(), s.registry.Close(), s.auth.store.Close())
+	var sharedErr error
+	if s.sharedHub != nil {
+		sharedErr = s.sharedHub.CloseContext(ctx)
+	}
+	err := errors.Join(keyErr, mcpErr, s.closeAllocator(), sharedErr, s.registry.Close(), s.auth.store.Close())
 	return err
 }
 

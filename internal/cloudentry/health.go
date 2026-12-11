@@ -42,6 +42,12 @@ func (s *Service) checkTenant(ctx context.Context, organization Organization) er
 }
 
 func (s *Service) waitForTenantReadiness(ctx context.Context) error {
+	if s.sharedHub != nil {
+		if _, err := s.sharedHub.runtime.Health(ctx); err != nil {
+			return fmt.Errorf("wait for shared Hub readiness: %w", err)
+		}
+		return nil
+	}
 	if s.config.Allocation == nil {
 		return nil
 	}

@@ -2,12 +2,21 @@ package hubserver
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	"time"
 
-	"github.com/digitaldrywood/detent/internal/pgtransport"
+	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubconfig"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/pgtransport"
+	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
 type DatabaseBackend = hubconfig.DatabaseBackend
@@ -39,6 +48,104 @@ func openPostgresDatabase(ctx context.Context, cfg postgres.Config) (*database, 
 		return nil, errors.Join(err, repository.Close())
 	}
 	return &database{postgres: repository, schemaVersion: version, schemaFingerprint: fingerprint, dashboardCommitted: boardCommitChannel(repository)}, nil
+}
+
+type HostedRuntime struct {
+	database  *database
+	startedAt time.Time
+}
+
+func OpenHostedRuntime(ctx context.Context, cfg postgres.Config) (*HostedRuntime, error) {
+	db, err := openPostgresDatabase(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &HostedRuntime{database: db, startedAt: time.Now().UTC()}, nil
+}
+
+func hostedBindsSharedOrganization(cfg *hostedplans.HostedConfig, organization string) bool {
+	return cfg != nil && cfg.SharedEntry != nil && organization != "" && cfg.OrganizationID == organization && cfg.SharedEntry.Generation > 0
+}
+
+func (h *HostedRuntime) ProvisionTenant(ctx context.Context, organization tracker.OrganizationID, name, slug string, cfg Config) error {
+	if !hostedBindsSharedOrganization(cfg.Hosted, string(organization)) || cfg.SecretKeys == nil {
+		return ErrHostedDatabaseBinding
+	}
+	if err := hostedplans.ValidateHostedConfig(cfg.Hosted); err != nil {
+		return err
+	}
+	cfg = cfg.Normalized()
+	view, err := h.database.postgres.ForOrganization(organization, cfg.Hosted.SharedEntry.Generation, 0)
+	if err != nil {
+		return err
+	}
+	writeErr := view.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
+		_, err := w.AccessOrganization(ctx)
+		if err == nil || !errors.Is(err, corestore.ErrNotFound) {
+			return err
+		}
+		cursor := make([]byte, 32)
+		if _, err := rand.Read(cursor); err != nil {
+			return err
+		}
+		defer clear(cursor)
+		secret, audit, err := newNativeCursorSecret(cfg, organization)
+		if err != nil {
+			return err
+		}
+		if err := w.CreateAccessOrganization(ctx, accessstore.Organization{OrganizationID: organization, Name: name, Slug: slug, CreatedAt: cfg.Clock().UTC()}); err != nil {
+			return err
+		}
+		deployment, generation := cfg.Hosted.Deployment()
+		if err := w.CreateAccessTenant(ctx, accessstore.Tenant{OrganizationID: organization, ProviderID: cfg.Hosted.WorkOSOrganizationID, BootstrapSubject: cfg.Hosted.BootstrapSubject, PublicURL: cfg.Hosted.PublicURL, Deployment: deployment, AllocationGeneration: generation}); err != nil {
+			return err
+		}
+		if err := w.CreateHubIdentity(ctx, accessstore.HubIdentity{OrganizationID: organization, ID: hubapi.NewID("hub"), CursorKey: cursor}); err != nil {
+			return err
+		}
+		return w.StoreAccessSecret(ctx, secret, audit)
+	})
+	return errors.Join(writeErr, view.Close())
+}
+
+func (h *HostedRuntime) OpenTenant(ctx context.Context, organization tracker.OrganizationID, cfg Config) (*Service, error) {
+	if !hostedBindsSharedOrganization(cfg.Hosted, string(organization)) {
+		return nil, ErrHostedDatabaseBinding
+	}
+	hosted := *cfg.Hosted
+	cfg.Hosted = &hosted
+	cfg.DatabaseBackend = DatabasePostgres
+	cfg.Postgres = nil
+	return openRuntimeService(ctx, cfg, nil, h, organization)
+}
+
+func (h *HostedRuntime) tenantDatabase(organization tracker.OrganizationID, generation int64) (*database, error) {
+	repo, err := h.database.postgres.ForOrganization(organization, generation, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &database{postgres: repo, schemaVersion: h.database.schemaVersion, schemaFingerprint: h.database.schemaFingerprint, dashboardCommitted: boardCommitChannel(repo)}, nil
+}
+
+func (h *HostedRuntime) Stats() *pgxpool.Stat {
+	if h == nil || h.database == nil || h.database.postgres == nil {
+		return nil
+	}
+	return h.database.postgres.Stats()
+}
+
+func (h *HostedRuntime) Health(ctx context.Context) (MigrationHealth, error) {
+	if err := h.database.health(ctx); err != nil {
+		return MigrationHealth{}, err
+	}
+	return MigrationHealth{SchemaVersion: h.database.schemaVersion, SchemaFingerprint: h.database.schemaFingerprint, SchemaFactsComplete: true}, nil
+}
+
+func (h *HostedRuntime) Close() error {
+	if h == nil || h.database == nil {
+		return nil
+	}
+	return h.database.Close()
 }
 
 func boardCommitChannel(repository *postgres.Repository) chan struct{} {

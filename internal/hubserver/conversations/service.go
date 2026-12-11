@@ -45,7 +45,8 @@ type ConversationConfig struct {
 	QuestionTimeout time.Duration
 	// ControlQueueSize bounds pending controls per conversation. Zero
 	// selects 64.
-	ControlQueueSize int
+	ControlQueueSize  int
+	DisableSettleLoop bool
 	// SettleWindow is how long a conversation whose execution has ended or
 	// never started may sit without activity before it settles. Zero selects
 	// defaultConversationSettleWindow.
@@ -155,16 +156,13 @@ func NewConversationService(server *Server, cfg ConversationConfig) *Conversatio
 		cfg.UsageSink = server.deps.UsageSink
 	}
 	settleContext, settleCancel := context.WithCancel(context.Background())
-	ticker := time.NewTicker(conversationSettleInterval)
 	service := &ConversationService{
-		Server:           server,
-		Store:            NewConversationStore(nil),
-		Broker:           server.deps.Broker,
-		Config:           cfg,
-		Logger:           server.deps.Logger.With("component", "conversation"),
-		SettleCancel:     settleCancel,
-		SettleTicks:      ticker.C,
-		StopSettleTicker: ticker.Stop,
+		Server:       server,
+		Store:        NewConversationStore(nil),
+		Broker:       server.deps.Broker,
+		Config:       cfg,
+		Logger:       server.deps.Logger.With("component", "conversation"),
+		SettleCancel: settleCancel,
 	}
 	service.Store.ResolveWorkItems = server.deps.ResolveWorkItems
 	service.Store.Register = server.registerConversationContent
@@ -173,7 +171,15 @@ func NewConversationService(server *Server, cfg ConversationConfig) *Conversatio
 	service.Controls = server.deps.NewControls(service)
 	service.Settle = make(chan struct{})
 	service.Settled = make(chan struct{})
-	go service.SettleLoop(settleContext)
+	if cfg.DisableSettleLoop {
+		settleCancel()
+		close(service.Settled)
+	} else {
+		ticker := time.NewTicker(conversationSettleInterval)
+		service.SettleTicks = ticker.C
+		service.StopSettleTicker = ticker.Stop
+		go service.SettleLoop(settleContext)
+	}
 	return service
 }
 

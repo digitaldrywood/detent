@@ -43,6 +43,8 @@ func boardSearchOrgSlots(serving int) int {
 }
 
 type Repository struct {
+	bound          bool
+	organization   tracker.OrganizationID
 	leaseClock     func() time.Time
 	searchBudget   time.Duration
 	pool           *pgxpool.Pool
@@ -81,6 +83,26 @@ func NewRepository(ctx context.Context, pool *pgxpool.Pool, config PoolConfig, l
 	return &Repository{leaseClock: clock, searchBudget: searchBudget, pool: pool, runtime: runtime, serving: make(chan struct{}, serving), background: make(chan struct{}, config.BackgroundConnections)}, nil
 }
 
+func (r *Repository) ForOrganization(organization tracker.OrganizationID, generation int64, transactionLimit time.Duration) (*Repository, error) {
+	if transactionLimit <= 0 {
+		transactionLimit = 30 * time.Second
+	}
+	pools, err := r.runtime.pools.ForOrganization(organization, generation, transactionLimit)
+	if err != nil {
+		return nil, err
+	}
+	return &Repository{
+		bound:        true,
+		organization: organization,
+		leaseClock:   r.leaseClock,
+		searchBudget: r.searchBudget,
+		pool:         r.pool,
+		runtime:      &Runtime{reader: r.pool, writer: r.pool, pools: pools},
+		serving:      r.serving,
+		background:   r.background,
+	}, nil
+}
+
 func (r *Repository) SetBoardCommitNotifier(notify func()) {
 	r.boardCommitMu.Lock()
 	r.boardCommitted = notify
@@ -97,7 +119,7 @@ func (r *Repository) notifyBoardCommit() {
 }
 
 func (r *Repository) Close() error {
-	r.pool.Close()
+	r.runtime.pools.Close()
 	return nil
 }
 
@@ -155,6 +177,9 @@ func transactionSpan(ctx context.Context, name string) func() {
 }
 
 func (r *Repository) transactionIsolation(ctx context.Context, organization tracker.OrganizationID, workload corestore.Workload, readOnly bool, isolation pgx.TxIsoLevel, run func(*session) error) error {
+	if r.bound && r.organization != organization {
+		return corestore.ErrTenantMismatch
+	}
 	if request, ok := ctx.Value(readRequestKey{}).(*readRequest); ok {
 		if request.repository != r || request.session.organization != organization || workload != corestore.Serving || !readOnly {
 			return corestore.ErrTenantMismatch
@@ -172,6 +197,9 @@ func (r *Repository) transactionIsolation(ctx context.Context, organization trac
 }
 
 func (r *Repository) leafTransaction(ctx context.Context, organization tracker.OrganizationID, readOnly bool, run func(*session) error) error {
+	if r.bound && r.organization != organization {
+		return corestore.ErrTenantMismatch
+	}
 	if request, ok := ctx.Value(readRequestKey{}).(*readRequest); ok && readOnly {
 		if request.repository != r || request.session.organization != organization {
 			return corestore.ErrTenantMismatch
@@ -229,6 +257,9 @@ func (r *Repository) begin(ctx context.Context, organization tracker.Organizatio
 		r.notifyBoardCommit()
 	}
 	if !readOnly {
+		if errors.Is(err, pgtransport.ErrStaleGeneration) {
+			return errors.Join(corestore.ErrRevisionConflict, err)
+		}
 		return pgcore.MapCommitError(ctx, err)
 	}
 	return mapError(ctx, err)
@@ -313,5 +344,8 @@ func updated(ctx context.Context, err error) error {
 }
 
 func mapError(ctx context.Context, err error) error {
+	if errors.Is(err, pgtransport.ErrStaleGeneration) {
+		return errors.Join(corestore.ErrRevisionConflict, err)
+	}
 	return pgcore.MapError(ctx, err)
 }

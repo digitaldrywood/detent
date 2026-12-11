@@ -161,6 +161,11 @@ func (d *dashboardDelivery) add(sub *dashboardSubscription) bool {
 	if d.closed || d.tenants[sub.scope.Organization] >= d.config.TenantLimit {
 		return false
 	}
+	if d.cancel == nil && sub.request != nil {
+		ctx, cancel := context.WithCancel(context.WithoutCancel(sub.request.Context()))
+		d.cancel = cancel
+		go d.run(ctx)
+	}
 	sub.frames = make(chan dashboardFrame, d.config.QueueSize)
 	sub.done = make(chan struct{})
 	if sub.waiter == nil {
