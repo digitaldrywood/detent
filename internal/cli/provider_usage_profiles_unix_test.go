@@ -254,7 +254,9 @@ func TestCodexPollHandlesFIFOConfigAndCancelsProductionBuilder(t *testing.T) {
 		go func() {
 			defer close(done)
 			runProviderUsagePoller(ctx, providerUsagePoller{
-				configuration:  func() globalconfig.Config { return globalconfig.Config{Projects: []globalconfig.Project{{ID: "example", Workflow: workflowPath}}} },
+				configuration: func() globalconfig.Config {
+					return globalconfig.Config{Projects: []globalconfig.Project{{ID: "example", Workflow: workflowPath}}}
+				},
 				usage:          usage,
 				publishConfigs: snapshot.Store,
 				now:            func() time.Time { return at },
@@ -329,9 +331,11 @@ func TestCodexPollHandlesFIFOConfigAndCancelsProductionBuilder(t *testing.T) {
 		go func() {
 			defer close(done)
 			runProviderUsagePoller(ctx, providerUsagePoller{
-				configuration: func() globalconfig.Config { return globalconfig.Config{Projects: []globalconfig.Project{{ID: "example", Workflow: workflowPath}}} },
-				usage:         usage,
-				logger:        slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+				configuration: func() globalconfig.Config {
+					return globalconfig.Config{Projects: []globalconfig.Project{{ID: "example", Workflow: workflowPath}}}
+				},
+				usage:  usage,
+				logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
 			})
 		}()
 		defer func() {
