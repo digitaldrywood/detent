@@ -1507,6 +1507,70 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 		}
 	})
 
+	t.Run("multiline JSON header tuple cookie spanning truncation boundary", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			tupleHead string
+			tupleTail string
+		}{
+			{
+				name:      "same line header name",
+				tupleHead: "{\n  \"headers\": [\n    [\"Cookie\",\n",
+				tupleTail: "      \"session=tupletrunc99\"\n    ]\n  ]\n}\n",
+			},
+			{
+				name:      "next line header name",
+				tupleHead: "{\n  \"headers\": [\n    [\n      \"Cookie\",\n",
+				tupleTail: "      \"session=tupletrunc99\"\n    ]\n  ]\n}\n",
+			},
+			{
+				name:      "next line comma and array value",
+				tupleHead: "{\n  \"headers\": [\n    [\n      \"Cookie\"\n      ,\n",
+				tupleTail: "      [\n        \"session=tupletrunc99\"\n      ]\n    ]\n  ]\n}\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				cfg := globalconfig.Project{ID: "project-diag-header-tuple-trunc", Workdir: root, Workflow: filepath.Join(root, "WORKFLOW.md")}
+				if err := os.WriteFile(cfg.Workflow, []byte("---\ntracker:\n  kind: hub_native\nhooks:\n  runner_setup: setup.sh\n  shell: sh\n---\nRun work.\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				const cookieTail = "tupletrunc99"
+				tailPadLen := runnerSetupOutputLimit - len(tc.tupleTail) - len(boundaryTailErr) - 10
+				tailPad := strings.Repeat("pad ", (tailPadLen-1)/4)
+				tailPad += strings.Repeat(" ", tailPadLen-1-len(tailPad)) + "\n"
+				payload := strings.Repeat("p", 200) + "\n" + tc.tupleHead + tc.tupleTail + tailPad + boundaryTailErr
+				if err := os.WriteFile(filepath.Join(root, "header-tuple-stderr.txt"), []byte(payload), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "setup.sh"), []byte("cat header-tuple-stderr.txt >&2\nexit 1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&logs, nil))
+				setup := NewRunnerSetup("runner-diag", nil, logger)
+
+				err := setup.Prepare(t.Context(), cfg)
+				if err == nil {
+					t.Fatal("expected setup failure")
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("error missing later diagnostic: %q", msg)
+				}
+				if !strings.Contains(logs.String(), "Error: MODULE_NOT_FOUND") {
+					t.Fatalf("log missing later diagnostic: %s", logs.String())
+				}
+				if strings.Contains(msg, cookieTail) {
+					t.Fatalf("error leaked truncated JSON header tuple cookie %q: %q", cookieTail, msg)
+				}
+				if strings.Contains(logs.String(), cookieTail) {
+					t.Fatalf("log leaked truncated JSON header tuple cookie %q: %s", cookieTail, logs.String())
+				}
+			})
+		}
+	})
+
 	t.Run("failing git worktree checkout filter", func(t *testing.T) {
 		for _, entry := range os.Environ() {
 			key, _, _ := strings.Cut(entry, "=")

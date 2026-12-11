@@ -321,8 +321,11 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 					script := "printf 'setup\\n' >> trace\n"
 					if test.setupFailure {
 						rest := strings.Join([]string{
-							"    \"cli-pw-nl-9\"",
+							"      \"session=cli-tuple-trunc-9\"",
+							"    ]",
+							"  ]",
 							"}",
+							"{\n  \"password\":\n    \"cli-pw-nl-9\"\n}",
 							"API_KEY=secret-cli-value",
 							`{"headers":{"Cookie":"session=cli-cookie-9"}}`,
 							"{\n  \"headers\": {\n    \"Cookie\": [\n      \"session=cli-ml-cookie-9\"\n    ]\n  }\n}",
@@ -330,10 +333,10 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 							"{\n  \"headers\": [\n    {\n      \"name\": \"Cookie\",\n      \"value\":\n        \"session=cli-nv-nl-cookie-9\"\n    }\n  ]\n}",
 						}, "\n") + "\n"
 						tailErr := "MODULE_NOT_FOUND: missing helper\n"
-						tailPadLen := 1500 - 260 - len(tailErr)
+						tailPadLen := 1500 - 305 - len(tailErr)
 						tailPad := strings.Repeat("pad ", (tailPadLen-1)/4)
 						tailPad += strings.Repeat(" ", tailPadLen-1-len(tailPad)) + "\n"
-						payload := strings.Repeat("p", 200) + "\n{\n  \"password\":\n" + rest + tailPad + tailErr
+						payload := strings.Repeat("p", 200) + "\n{\n  \"headers\": [\n    [\n      \"Cookie\",\n" + rest + tailPad + tailErr
 						if err := os.WriteFile(filepath.Join(target, "setup-stderr.txt"), []byte(payload), 0600); err != nil {
 							return err
 						}
@@ -468,7 +471,7 @@ func TestRunnerProjectsAssignmentRefresh(t *testing.T) {
 			}
 			if test.setupFailure {
 				problems := p.reportedProblems()
-				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "MODULE_NOT_FOUND") || strings.Contains(problems[0].ErrorOutput, "secret-cli-value") || strings.Contains(problems[0].ErrorOutput, "cli-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-ml-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-nv-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-nv-nl-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-pw-nl-9") {
+				if len(problems) != 1 || !strings.Contains(problems[0].ErrorOutput, "MODULE_NOT_FOUND") || !strings.Contains(problems[0].ErrorOutput, "[output truncated]") || strings.Contains(problems[0].ErrorOutput, "secret-cli-value") || strings.Contains(problems[0].ErrorOutput, "cli-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-ml-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-nv-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-nv-nl-cookie-9") || strings.Contains(problems[0].ErrorOutput, "cli-pw-nl-9") || strings.Contains(problems[0].ErrorOutput, "cli-tuple-trunc-9") {
 					t.Fatalf("setup failure problem diagnostics = %+v", problems)
 				}
 			}

@@ -33,6 +33,15 @@ const (
 	runnerSetupMaxSymlinkHops    = 40
 	runnerSetupMaxSubmoduleDepth = 8
 	runnerSetupSecretKeyName     = `(?:[a-z0-9_]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_]*|[a-z0-9_]*_auth|(?:proxy[_-])?authorization|(?:set[_-])?cookie)`
+	runnerSetupSecretHeaderName  = `(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_-]*)`
+)
+
+type runnerSetupTupleState uint8
+
+const (
+	runnerSetupTupleNone runnerSetupTupleState = iota
+	runnerSetupTupleOpen
+	runnerSetupTupleName
 )
 
 var (
@@ -41,7 +50,8 @@ var (
 	runnerSetupPEMEnd                  = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	runnerSetupQuotedSecretStart       = regexp.MustCompile(`(?i)(?:'` + runnerSetupSecretKeyName + `=|"` + runnerSetupSecretKeyName + `=|["']?` + runnerSetupSecretKeyName + `["']?\s*[:=]\s*['"]|["']?` + runnerSetupSecretKeyName + `["']?\s*:\s*\[|--(?:[a-z_-]*(?:token|secret|password|api[_-]?key|credential)[a-z_-]*|[a-z_-]*_auth)\s+['"]|\B--(?:proxy-)?user(?:=|[ \t]+)['"]|\B-[uU][ \t]*(?:'[^'\r\n:]*:|"[^"\r\n:]*:)|\B--cookie(?:=|[ \t]+)['"]|(?-i:\B-b[ \t]*(?:'[^'\r\n=]*=|"[^"\r\n=]*=))|\b(?:machine[ \t]+\S+|default)(?:[ \t]+(?:login|account)[ \t]+\S+)*[ \t]+password[ \t]+['"]|(?m:^[ \t]*(?:(?:login|account)[ \t]+\S+[ \t]+)*password[ \t]+['"]))`)
 	runnerSetupStructuredSecretPending = regexp.MustCompile(`(?i)["']?` + runnerSetupSecretKeyName + `["']?[ \t]*:[ \t]*(?:\r?\n|$)`)
-	runnerSetupHeaderNameStart         = regexp.MustCompile(`(?i)["']?(?:name|key|header)["']?\s*[:=]\s*(?:"(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_-]*)"|'(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_-]*)'|(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|[a-z0-9_-]*(?:token|secret|password|api[_-]?key|credential)[a-z0-9_-]*)\b)`)
+	runnerSetupHeaderNameStart         = regexp.MustCompile(`(?i)["']?(?:name|key|header)["']?\s*[:=]\s*(?:"` + runnerSetupSecretHeaderName + `"|'` + runnerSetupSecretHeaderName + `'|` + runnerSetupSecretHeaderName + `\b)`)
+	runnerSetupTupleHeaderNameStart    = regexp.MustCompile(`(?i)^(?:"` + runnerSetupSecretHeaderName + `"|'` + runnerSetupSecretHeaderName + `')`)
 	runnerSetupHeaderFieldStart        = regexp.MustCompile(`(?i)["']?(?:name|key|header)["']?\s*[:=]`)
 	runnerSetupHeaderValueStart        = regexp.MustCompile(`(?i)["']?values?["']?\s*[:=]\s*`)
 	runnerSetupSourceLock              = workspace.AcquireSourceOperation
@@ -60,6 +70,7 @@ type runnerSetupOutput struct {
 	secretArrayQuote   byte
 	secretArrayEscaped bool
 	secretHeaderRecord bool
+	secretTupleState   runnerSetupTupleState
 	secretValuePending bool
 	truncated          bool
 }
@@ -194,12 +205,69 @@ func (b *runnerSetupOutput) consumeSecrets(buf []byte) []byte {
 			}
 			return buf
 		}
+		if b.secretTupleState == runnerSetupTupleOpen {
+			wsLen := len(buf) - len(bytes.TrimLeft(buf, " \t\r\n"))
+			if wsLen > 0 {
+				b.appendRing(buf[:wsLen])
+				buf = buf[wsLen:]
+			}
+			if len(buf) == 0 {
+				return nil
+			}
+			if buf[0] == '[' {
+				b.appendRing(buf[:1])
+				buf = buf[1:]
+				continue
+			}
+			if loc := runnerSetupTupleHeaderNameStart.FindIndex(buf); loc != nil {
+				b.appendRing(buf[:loc[1]])
+				b.secretTupleState = runnerSetupTupleName
+				buf = buf[loc[1]:]
+				continue
+			}
+			if (buf[0] == '"' || buf[0] == '\'') && len(buf) < runnerSetupPEMMarkerOverlap && bytes.IndexByte(buf, '\n') < 0 && bytes.IndexByte(buf[1:], buf[0]) < 0 {
+				return buf
+			}
+			b.secretTupleState = runnerSetupTupleNone
+			continue
+		}
+		if b.secretTupleState == runnerSetupTupleName {
+			wsLen := len(buf) - len(bytes.TrimLeft(buf, " \t\r\n"))
+			if wsLen > 0 {
+				b.appendRing(buf[:wsLen])
+				buf = buf[wsLen:]
+			}
+			if len(buf) == 0 {
+				return nil
+			}
+			if buf[0] == ',' {
+				b.appendRing(buf[:1])
+				b.appendRing([]byte("[redacted]"))
+				b.secretTupleState = runnerSetupTupleNone
+				b.secretValuePending = true
+				buf = buf[1:]
+				continue
+			}
+			b.secretTupleState = runnerSetupTupleNone
+			continue
+		}
 		pemLoc := runnerSetupPEMBegin.FindIndex(buf)
 		quotedLoc := runnerSetupQuotedSecretStart.FindIndex(buf)
 		headerNameLoc := runnerSetupHeaderNameStart.FindIndex(buf)
 		pendingLoc := runnerSetupStructuredSecretPending.FindIndex(buf)
-		if pemLoc == nil && quotedLoc == nil && headerNameLoc == nil && pendingLoc == nil {
+		tupleOpenIdx := bytes.IndexByte(buf, '[')
+		if pemLoc == nil && quotedLoc == nil && headerNameLoc == nil && pendingLoc == nil && tupleOpenIdx < 0 {
 			return buf
+		}
+		if tupleOpenIdx >= 0 &&
+			(pemLoc == nil || tupleOpenIdx < pemLoc[0]) &&
+			(quotedLoc == nil || tupleOpenIdx < quotedLoc[0]) &&
+			(headerNameLoc == nil || tupleOpenIdx < headerNameLoc[0]) &&
+			(pendingLoc == nil || tupleOpenIdx < pendingLoc[0]) {
+			b.appendRing(buf[:tupleOpenIdx+1])
+			b.secretTupleState = runnerSetupTupleOpen
+			buf = buf[tupleOpenIdx+1:]
+			continue
 		}
 		if headerNameLoc != nil &&
 			(pemLoc == nil || headerNameLoc[0] < pemLoc[0]) &&
@@ -393,6 +461,7 @@ func (b *runnerSetupOutput) String() string {
 		secretArrayQuote:   b.secretArrayQuote,
 		secretArrayEscaped: b.secretArrayEscaped,
 		secretHeaderRecord: b.secretHeaderRecord,
+		secretTupleState:   b.secretTupleState,
 		secretValuePending: b.secretValuePending,
 		truncated:          b.truncated,
 	}
