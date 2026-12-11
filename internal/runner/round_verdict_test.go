@@ -1831,6 +1831,46 @@ func TestPublicationRecoveryWithHumanFeedbackCarriesImplementationAfterReconcile
 			t.Fatalf("tryRestoredSourceFinalization() = (handled=%v, err=%v, ref=%q), want (true, ErrNativeRecoveryRequired, %q)", handled, err, exec.reconciledRef, head)
 		}
 	})
+
+	t.Run("missing source attempt refuses instead of clearing publication recovery", func(t *testing.T) {
+		t.Parallel()
+		ws := &remoteRefReconcileWorkspace{
+			retainedExecutionWorkspace: retainedExecutionWorkspace{
+				fakeWorkspaceBackend: &fakeWorkspaceBackend{
+					info:           workspace.Info{Path: t.TempDir(), Branch: "detent/example"},
+					recoveryStates: []workspace.RecoveryState{{HeadSHA: head, WorkspaceFingerprint: "fp-1"}},
+				},
+			},
+		}
+		ws.reconcileFn = func(context.Context) (string, error) { return head, nil }
+		r, err := NewRunner(Dependencies{
+			Workflow:     config.Workflow{Config: config.Default(), Prompt: "Complete the issue"},
+			Workspace:    ws,
+			AgentBackend: &roundVerdictTestAgent{},
+			Logger:       slog.New(slog.DiscardHandler),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		run := &runnerRun{
+			r:                         r,
+			workflow:                  config.Workflow{Config: config.Default()},
+			mode:                      RunModeImplement,
+			runWorkspace:              ws,
+			info:                      ws.info,
+			publicationRecovery:       true,
+			implementAfterPublication: true,
+			req: RunRequest{
+				Mode:      RunModeImplement,
+				Execution: &testExecution{},
+				Issue:     connector.Issue{ID: "wi_1"},
+			},
+		}
+		_, handled, err := run.tryRestoredSourceFinalization(t.Context())
+		if !handled || !errors.Is(err, ErrNativeRecoveryRequired) || !run.publicationRecovery {
+			t.Fatalf("tryRestoredSourceFinalization(missing source attempt) = (handled=%v, err=%v, publicationRecovery=%v), want (true, ErrNativeRecoveryRequired, true)", handled, err, run.publicationRecovery)
+		}
+	})
 }
 
 func TestReusedSourceBindingMatchesExactVersionAndHead(t *testing.T) {
@@ -1965,6 +2005,12 @@ func TestSourceRepairFailsOnGitSourceErrorEvenWithJudgeFallback(t *testing.T) {
 	}
 }
 
+type sliceBackedError struct {
+	parts []string
+}
+
+func (e sliceBackedError) Error() string { return strings.Join(e.parts, ": ") }
+
 func TestGenerateTextTurnPreservesOwnershipErrorAndRecordsFailureExit(t *testing.T) {
 	t.Parallel()
 	storageErr := errors.New("ownership ledger write failed")
@@ -1988,34 +2034,41 @@ func TestGenerateTextTurnPreservesOwnershipErrorAndRecordsFailureExit(t *testing
 	if !errors.As(genErr, &gotOwnership) || errors.As(genErr, &textErr) {
 		t.Fatalf("generateTextTurn(ownership error) = %v, want unwrapped providerLaunchOwnershipError without textGenerationError", genErr)
 	}
+
+	sliceAgent := &failingJudgeAgent{
+		roundVerdictTestAgent: &roundVerdictTestAgent{},
+		judgeErr:              sliceBackedError{parts: []string{"provider", "exit 17"}},
+	}
+	_, sliceErr := r.generateTextTurn(t.Context(), sliceAgent, AgentTurnRequest{TextOnly: true, ReadOnly: true}, &testExecution{}, config.AgentBackendCodex, 1024, nil)
+	if _, ok := sliceErr.(*textGenerationError); !ok {
+		t.Fatalf("generateTextTurn(slice-backed error) = %T (%v), want *textGenerationError without panic", sliceErr, sliceErr)
+	}
 }
 
-type disabledReviewValidatorFallbackExecution struct {
+type disabledReviewLivePhaseExecution struct {
 	*reviewContinuationTestExecution
-	liveDiscussion NativeReviewDiscussion
-	liveVersion    *tracker.ChangeVersion
+	nextPhase string
 }
 
-func (*disabledReviewValidatorFallbackExecution) ReviewVersion(context.Context) (NativeValidation, error) {
+func (*disabledReviewLivePhaseExecution) ReviewVersion(context.Context) (NativeValidation, error) {
 	return NativeValidation{}, nil
 }
 
-func (*disabledReviewValidatorFallbackExecution) RecordReview(context.Context, gate.ValidatorResult) error {
+func (*disabledReviewLivePhaseExecution) RecordReview(context.Context, gate.ValidatorResult) error {
 	return nil
 }
 
-func (e *disabledReviewValidatorFallbackExecution) ValidatorVersion(context.Context) (NativeValidation, error) {
-	return NativeValidation{
-		Discussion: e.liveDiscussion,
-		Version:    e.liveVersion,
-	}, nil
+func (e *disabledReviewLivePhaseExecution) PhaseReceipts(context.Context, string) (*tracker.NativePhaseContinuation, error) {
+	return &tracker.NativePhaseContinuation{NextPhase: e.nextPhase}, nil
 }
 
-func (*disabledReviewValidatorFallbackExecution) RecordValidator(context.Context, gate.ValidatorResult) error {
+func (*disabledReviewLivePhaseExecution) VerifyPhaseAuthority(context.Context) error { return nil }
+
+func (*disabledReviewLivePhaseExecution) RecordPhaseReceipt(context.Context, string, string, string, string, string) error {
 	return nil
 }
 
-func TestReviewContinuationFallsThroughToValidatorWhenReviewDisabled(t *testing.T) {
+func TestReviewContinuationInvalidatesViaLivePhaseReceiptsWhenReviewDisabled(t *testing.T) {
 	t.Parallel()
 	const head = "1111111111111111111111111111111111111111"
 	publishedAt := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
@@ -2042,7 +2095,7 @@ func TestReviewContinuationFallsThroughToValidatorWhenReviewDisabled(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	exec := &disabledReviewValidatorFallbackExecution{
+	exec := &disabledReviewLivePhaseExecution{
 		reviewContinuationTestExecution: &reviewContinuationTestExecution{
 			testExecution: &testExecution{
 				recovery: tracker.NativeRecovery{
@@ -2060,14 +2113,7 @@ func TestReviewContinuationFallsThroughToValidatorWhenReviewDisabled(t *testing.
 				AttemptID:  "att-1",
 			},
 		},
-		liveVersion: &tracker.ChangeVersion{ID: "ver-1", ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: head, AttemptID: "att-1"}, CreatedAt: publishedAt},
-		liveDiscussion: NativeReviewDiscussionForVersion([]tracker.NativeComment{
-			{
-				Actor:     tracker.Actor{Kind: "human", PrincipalID: "user-1"},
-				Body:      "Post-prepare human comment when automated review is disabled.",
-				CreatedAt: publishedAt.Add(time.Minute),
-			},
-		}, nil, "ver-1"),
+		nextPhase: RunModeImplement,
 	}
 	_, err = r.runExecution(t.Context(), RunRequest{
 		Mode:      RunModeImplement,
@@ -2082,6 +2128,6 @@ func TestReviewContinuationFallsThroughToValidatorWhenReviewDisabled(t *testing.
 		t.Fatalf("runExecution() error = %v", err)
 	}
 	if !exec.started {
-		t.Fatal("runExecution() did not fall through to ValidatorVersion and schedule implementation when review was disabled")
+		t.Fatal("runExecution() did not schedule implementation when live PhaseReceipts returned implement with review disabled")
 	}
 }

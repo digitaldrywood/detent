@@ -57,7 +57,9 @@ func (r *Runner) textGenerator(backend AgentBackend, template AgentTurnRequest, 
 		}
 		defer func() {
 			if !UnretiredProviderSession(returnErr) && !errors.Is(returnErr, ErrWorkerProcessReap) {
-				returnErr = errors.Join(returnErr, os.RemoveAll(scratch))
+				if removeErr := os.RemoveAll(scratch); removeErr != nil {
+					returnErr = errors.Join(returnErr, removeErr)
+				}
 			}
 		}()
 		request := template
@@ -120,20 +122,15 @@ func (r *Runner) generateTextTurn(ctx context.Context, backend AgentBackend, req
 	usageCtx, cancelUsage := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	usageErr := reportTurnUsage(usageCtx, execution, usage, request.Model, backendKind, r.usagePricerForContext(ctx), r.logger)
 	cancelUsage()
-	var textErr *textGenerationError
-	rawErr := err
-	isTextGen := errors.As(err, &textErr)
-	if isTextGen {
-		rawErr = textErr.err
-	}
-	turnOutcome := rawErr
+	_, isolatedTextGen := err.(*textGenerationError)
+	turnOutcome := err
 	if cleanupErr != nil {
-		turnOutcome = errors.Join(rawErr, cleanupErr)
+		turnOutcome = errors.Join(err, cleanupErr)
 	}
 	finishErr := finish(turnOutcome)
 	var ownership *providerLaunchOwnershipError
-	if isTextGen && cleanupErr == nil && usageErr == nil && !errors.As(finishErr, &ownership) && finishErr == rawErr {
-		return "", &textGenerationError{err: rawErr}
+	if isolatedTextGen && cleanupErr == nil && usageErr == nil && !errors.As(finishErr, &ownership) {
+		return "", &textGenerationError{err: finishErr}
 	}
 	if combined := errors.Join(finishErr, usageErr); combined != nil {
 		return "", combined

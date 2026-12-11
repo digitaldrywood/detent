@@ -2958,16 +2958,16 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 			if validateErr := s.req.Execution.Validate(ctx); validateErr != nil {
 				return result, true, validateErr
 			}
-			if reconciler, ok := s.req.Execution.(PublicationReconciliationExecution); ok {
-				var checkpoint tracker.NativeCheckpoint
-				if prev := s.req.Execution.Recovery().SourceAttempt(); prev != nil && prev.Checkpoint != nil {
-					checkpoint = *prev.Checkpoint
-				}
-				if reconcileErr := reconciler.ReconcilePublication(ctx, checkpoint); reconcileErr != nil {
-					return result, true, reconcileErr
-				}
-			} else if prev := s.req.Execution.Recovery().SourceAttempt(); prev != nil && prev.Checkpoint.UncertainForgeEffect() {
+			prev := s.req.Execution.Recovery().SourceAttempt()
+			if prev == nil || prev.Checkpoint == nil || !prev.Checkpoint.UncertainForgeEffect() {
+				return result, true, fmt.Errorf("%w: uncertain publication missing source attempt", ErrNativeRecoveryRequired)
+			}
+			reconciler, ok := s.req.Execution.(PublicationReconciliationExecution)
+			if !ok {
 				return result, true, fmt.Errorf("%w: uncertain publication requires fenced remote ref reconciliation", ErrNativeRecoveryRequired)
+			}
+			if reconcileErr := reconciler.ReconcilePublication(ctx, *prev.Checkpoint); reconcileErr != nil {
+				return result, true, reconcileErr
 			}
 			s.publicationRecovery = false
 			s.implementAfterPublication = false

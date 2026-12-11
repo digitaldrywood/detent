@@ -609,7 +609,6 @@ type RunRequest struct {
 	validationEvidenceSource  AttemptDiffSource
 	reviewSource              func(context.Context, *RunResult, *retainedReviewWorkspace) (string, error)
 	retainedReview            *retainedReviewWorkspace
-	prefetchedValidator       *NativeValidation
 	phaseReceipts             bool
 	phaseContinuation         *tracker.NativePhaseContinuation
 	publishedPhaseSource      *workspace.PhaseSource

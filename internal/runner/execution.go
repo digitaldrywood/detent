@@ -921,26 +921,6 @@ func (r *Runner) reviewContinuationInvalidated(ctx context.Context, workflow con
 			return checkValidation(validation), nil
 		}
 	}
-	if validatorExec, ok := req.Execution.(NativeValidatorExecution); ok {
-		if runtime, ok := req.Execution.(RuntimeExecution); ok {
-			obsCtx, obsCancel := r.finalizationContext(context.WithoutCancel(ctx), r.afterRunTimeout, context.DeadlineExceeded)
-			_ = runtime.ObserveRuntime(obsCtx, tracker.NativeRuntimeObservation{
-				LocalAttemptID: req.WorkAttemptID,
-				Generation:     req.Generation,
-				Phase:          "validation",
-				HeartbeatAt:    r.now(),
-			})
-			obsCancel()
-		}
-		validation, err := validatorExec.ValidatorVersion(ctx)
-		if err != nil {
-			return false, err
-		}
-		if checkValidation(validation) {
-			return true, nil
-		}
-		req.prefetchedValidator = &validation
-	}
 	return false, nil
 }
 
@@ -1753,13 +1733,7 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	_, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleValidator)
 	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, durationFromMillis(cfg.TurnTimeoutMS)), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 	defer cancel()
-	var input NativeValidation
-	if req.prefetchedValidator != nil {
-		input = *req.prefetchedValidator
-		req.prefetchedValidator = nil
-	} else {
-		input, err = execution.ValidatorVersion(ctx)
-	}
+	input, err := execution.ValidatorVersion(ctx)
 	if err != nil || input.Version == nil {
 		if err != nil {
 			return fmt.Errorf("%w: acceptance input: %w", ErrValidatorInfrastructure, err)

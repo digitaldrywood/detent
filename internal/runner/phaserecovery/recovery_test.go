@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/failureattribution"
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -187,24 +188,49 @@ func TestMustImplementRepairResumeDoesNotSuppressUnrelatedRejection(t *testing.T
 	if !MustImplement(summaryOnly, baseTime, true, false, false) {
 		t.Fatal("MustImplement() = false, want true when summary is changes_requested without proven resolved repair rejection")
 	}
-	combined := tracker.NativeRecovery{
+	baseSHA := "1111111111111111111111111111111111111111"
+	headSHA := "2222222222222222222222222222222222222222"
+	diag := "source.go:4:2: independent failure"
+	cmd := gate.CommandResult{
+		Command:          "check-source",
+		HeadSHA:          headSHA,
+		ExitCode:         1,
+		Output:           diag,
+		FinishedAt:       baseTime,
+		BaseReproduction: &failureattribution.Observation{Command: "check-source", HeadSHA: baseSHA, ExitCode: 1, Output: diag, Complete: true},
+	}
+	validatorResult := &gate.ValidatorResult{
+		Verdict:  gate.ValidatorVerdictRework,
+		BaseSHA:  baseSHA,
+		HeadSHA:  headSHA,
+		Findings: []gate.Finding{{Severity: "p1", Body: diag, CheckCommand: cmd.Command, CheckDiagnostic: diag}},
+		Commands: []gate.CommandResult{cmd},
+	}
+	gate.NormalizeAttribution(validatorResult)
+	resolvedOnly := tracker.NativeRecovery{
 		Issue: tracker.NativeIssue{
 			DependencyReady: true,
 			Blockers:        []tracker.NativeDependency{{ID: "wi_dep", State: "Done", Terminal: true}},
 		},
 		ChangeDetail: &tracker.ChangeDetail{
-			Change:  tracker.ChangeRequest{ID: "chg-1", CurrentVersion: "ver-1"},
-			Summary: tracker.ChangeSummary{NativeReview: "changes_requested"},
+			Change: tracker.ChangeRequest{ID: "chg-1", CurrentVersion: "ver-1"},
 			Reviews: []tracker.ChangeReview{
 				{
 					VersionID:          "ver-1",
 					Decision:           "changes_requested",
 					RepairDependencies: []tracker.NativeWorkItemID{"wi_dep"},
-					Validator:          &gate.ValidatorResult{Verdict: gate.ValidatorVerdictRework},
+					Validator:          validatorResult,
 				},
 			},
 		},
 	}
+	if MustImplement(resolvedOnly, baseTime, true, false, false) {
+		t.Fatal("MustImplement() = true, want false when only resolved independent validator repair is present")
+	}
+	combined := resolvedOnly
+	detailCopy := *resolvedOnly.ChangeDetail
+	detailCopy.Summary.NativeReview = "changes_requested"
+	combined.ChangeDetail = &detailCopy
 	if !MustImplement(combined, baseTime, true, false, false) {
 		t.Fatal("MustImplement() = false, want true when Summary.NativeReview is changes_requested alongside terminal independent validator repair")
 	}
