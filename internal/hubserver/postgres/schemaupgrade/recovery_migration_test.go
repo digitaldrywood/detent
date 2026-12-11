@@ -243,78 +243,27 @@ func TestRecoveryInterruptedConcurrentIndexMigration(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			admin.SetMaxOpenConns(2)
-			blocker, err := admin.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
-			if err != nil {
-				t.Fatal(err)
-			}
-			released := false
-			releaseBlocker := func() {
-				if released {
-					return
-				}
-				released = true
-				_ = blocker.Rollback()
-			}
-			var rowCount int
-			if err := blocker.QueryRowContext(t.Context(), "SELECT count(*) FROM runner_audit_dispositions").Scan(&rowCount); err != nil {
-				releaseBlocker()
-				t.Fatal(err)
-			}
-
-			migrateCtx, cancelMigrate := context.WithCancel(t.Context())
-			done := make(chan error, 1)
-			go func() {
-				done <- postgres.Migrate(migrateCtx, migration, through)
-			}()
-			joined := false
-			t.Cleanup(func() {
-				releaseBlocker()
-				cancelMigrate()
-				if !joined {
-					<-done
-				}
-			})
-
-			var buildPID int
-			testenv.WaitUntil(t, t.Context(), func() error {
-				var pid int
-				var phase string
-				err := admin.QueryRowContext(t.Context(), `SELECT pid, phase
-					FROM pg_stat_progress_create_index
-					WHERE datname = current_database()
-					  AND index_relid = to_regclass('public.' || $1)
-					  AND phase LIKE 'waiting for%'`, tc.index).Scan(&pid, &phase)
+			admin.SetMaxOpenConns(3)
+			const unrelatedIndex = "unrelated_invalid_migration_idx"
+			interruptConcurrentIndexBuild(t, admin, unrelatedIndex, func(ctx context.Context) error {
+				conn, err := admin.Conn(ctx)
 				if err != nil {
 					return err
 				}
-				buildPID = pid
-				return nil
+				defer func() { _ = conn.Close() }()
+				if _, err := conn.ExecContext(ctx, "SET ROLE "+postgres.MigrationRoleName); err != nil {
+					return err
+				}
+				_, err = conn.ExecContext(ctx, "CREATE INDEX CONCURRENTLY "+unrelatedIndex+" ON public.runner_audit_dispositions (id)")
+				return err
 			})
+			assertInvalidMigrationIndex(t, admin, unrelatedIndex)
 
-			if _, err := admin.ExecContext(t.Context(), "SELECT pg_terminate_backend($1)", buildPID); err != nil {
-				t.Fatal(err)
-			}
-			releaseBlocker()
-			err = <-done
-			joined = true
-			cancelMigrate()
-			var terminated *pgconn.PgError
-			if !errors.As(err, &terminated) || terminated.Code != "57P01" {
-				t.Fatalf("interrupted concurrent index build: expected terminated session (57P01), got %v", err)
-			}
+			interruptConcurrentIndexBuild(t, admin, tc.index, func(ctx context.Context) error {
+				return postgres.Migrate(ctx, migration, through)
+			})
+			assertInvalidMigrationIndex(t, admin, tc.index)
 
-			var exists, valid, ready bool
-			if err := admin.QueryRowContext(t.Context(), `SELECT true, i.indisvalid, i.indisready
-				FROM pg_index i
-				JOIN pg_class c ON c.oid = i.indexrelid
-				JOIN pg_namespace n ON n.oid = c.relnamespace
-				WHERE n.nspname = 'public' AND c.relname = $1`, tc.index).Scan(&exists, &valid, &ready); err != nil {
-				t.Fatalf("expected invalid index %s after interruption: %v", tc.index, err)
-			}
-			if !exists || valid {
-				t.Fatalf("index %s after interruption: exists=%t valid=%t ready=%t, want exists=true valid=false", tc.index, exists, valid, ready)
-			}
 			var applied bool
 			if err := admin.QueryRowContext(t.Context(), "SELECT EXISTS(SELECT 1 FROM goose_db_version WHERE version_id = $1 AND is_applied)", tc.version).Scan(&applied); err != nil {
 				t.Fatal(err)
@@ -327,6 +276,7 @@ func TestRecoveryInterruptedConcurrentIndexMigration(t *testing.T) {
 				t.Fatalf("rerun after interrupted concurrent index build failed: %v", err)
 			}
 
+			var valid, ready bool
 			if err := admin.QueryRowContext(t.Context(), `SELECT i.indisvalid, i.indisready
 				FROM pg_index i
 				JOIN pg_class c ON c.oid = i.indexrelid
@@ -337,6 +287,7 @@ func TestRecoveryInterruptedConcurrentIndexMigration(t *testing.T) {
 			if !valid || !ready {
 				t.Fatalf("recovered index %s: valid=%t ready=%t, want valid=true ready=true", tc.index, valid, ready)
 			}
+			assertInvalidMigrationIndex(t, admin, unrelatedIndex)
 			if err := admin.QueryRowContext(t.Context(), "SELECT EXISTS(SELECT 1 FROM goose_db_version WHERE version_id = $1 AND is_applied)", tc.version).Scan(&applied); err != nil {
 				t.Fatal(err)
 			}
@@ -361,6 +312,7 @@ func TestRecoveryInterruptedConcurrentIndexMigration(t *testing.T) {
 			if !valid || !ready {
 				t.Fatalf("index %s after second rerun: valid=%t ready=%t, want valid=true ready=true", tc.index, valid, ready)
 			}
+			assertInvalidMigrationIndex(t, admin, unrelatedIndex)
 
 			runtime := roleConnection(t, template, admin, postgres.RuntimeRoleName)
 			repository, err := postgres.Open(t.Context(), postgres.Config{
@@ -374,6 +326,85 @@ func TestRecoveryInterruptedConcurrentIndexMigration(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func interruptConcurrentIndexBuild(t *testing.T, admin *sql.DB, index string, run func(context.Context) error) {
+	t.Helper()
+	blocker, err := admin.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	releaseBlocker := func() {
+		if released {
+			return
+		}
+		released = true
+		_ = blocker.Rollback()
+	}
+	var rowCount int
+	if err := blocker.QueryRowContext(t.Context(), "SELECT count(*) FROM runner_audit_dispositions").Scan(&rowCount); err != nil {
+		releaseBlocker()
+		t.Fatal(err)
+	}
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- run(runCtx)
+	}()
+	joined := false
+	t.Cleanup(func() {
+		releaseBlocker()
+		cancelRun()
+		if !joined {
+			<-done
+		}
+	})
+
+	var buildPID int
+	testenv.WaitUntil(t, t.Context(), func() error {
+		var pid int
+		var phase string
+		err := admin.QueryRowContext(t.Context(), `SELECT pid, phase
+			FROM pg_stat_progress_create_index
+			WHERE datname = current_database()
+			  AND index_relid = to_regclass('public.' || $1)
+			  AND phase LIKE 'waiting for%'`, index).Scan(&pid, &phase)
+		if err != nil {
+			return err
+		}
+		buildPID = pid
+		return nil
+	})
+
+	if _, err := admin.ExecContext(t.Context(), "SELECT pg_terminate_backend($1)", buildPID); err != nil {
+		t.Fatal(err)
+	}
+	releaseBlocker()
+	err = <-done
+	joined = true
+	cancelRun()
+	var terminated *pgconn.PgError
+	if !errors.As(err, &terminated) || terminated.Code != "57P01" {
+		t.Fatalf("interrupted concurrent index build %s: expected terminated session (57P01), got %v", index, err)
+	}
+}
+
+func assertInvalidMigrationIndex(t *testing.T, admin *sql.DB, index string) {
+	t.Helper()
+	var valid, ready bool
+	var owner string
+	if err := admin.QueryRowContext(t.Context(), `SELECT i.indisvalid, i.indisready, pg_get_userbyid(c.relowner)
+		FROM pg_index i
+		JOIN pg_class c ON c.oid = i.indexrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relname = $1`, index).Scan(&valid, &ready, &owner); err != nil {
+		t.Fatalf("expected invalid index %s: %v", index, err)
+	}
+	if valid || owner != postgres.MigrationRoleName {
+		t.Fatalf("index %s: valid=%t ready=%t owner=%q, want valid=false owner=%q", index, valid, ready, owner, postgres.MigrationRoleName)
 	}
 }
 

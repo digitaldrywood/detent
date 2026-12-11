@@ -229,7 +229,7 @@ func Migrate(ctx context.Context, connection pgtransport.Connection, migrations 
 	if err != nil {
 		return err
 	}
-	if err := dropInvalidMigrationIndexes(ctx, pool); err != nil {
+	if err := dropInvalidMigrationIndexes(ctx, pool, provider, migrations); err != nil {
 		return mapError(ctx, err)
 	}
 	if len(sources) > 0 {
@@ -258,12 +258,19 @@ type invalidMigrationIndex struct {
 	name   string
 }
 
-func dropInvalidMigrationIndexes(ctx context.Context, pool *sql.DB) error {
+func dropInvalidMigrationIndexes(ctx context.Context, pool *sql.DB, provider *goose.Provider, migrations fs.FS) error {
 	indexes, err := invalidMigrationIndexes(ctx, pool)
-	if err != nil {
+	if err != nil || len(indexes) == 0 {
+		return err
+	}
+	pending, err := pendingConcurrentMigrationIndexes(ctx, provider, migrations)
+	if err != nil || len(pending) == 0 {
 		return err
 	}
 	for _, index := range indexes {
+		if _, ok := pending[index]; !ok {
+			continue
+		}
 		var statement strings.Builder
 		statement.WriteString("DROP INDEX CONCURRENTLY IF EXISTS ")
 		statement.WriteString(pgx.Identifier{index.schema, index.name}.Sanitize())
@@ -272,6 +279,221 @@ func dropInvalidMigrationIndexes(ctx context.Context, pool *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+func pendingConcurrentMigrationIndexes(ctx context.Context, provider *goose.Provider, migrations fs.FS) (map[invalidMigrationIndex]struct{}, error) {
+	statuses, err := provider.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pending := make(map[invalidMigrationIndex]struct{})
+	for _, status := range statuses {
+		if status.State != goose.StatePending || status.Source == nil || status.Source.Type != goose.TypeSQL || status.Source.Path == "" {
+			continue
+		}
+		contents, err := fs.ReadFile(migrations, status.Source.Path)
+		if err != nil {
+			return nil, err
+		}
+		for _, index := range concurrentIndexesInMigrationUp(string(contents)) {
+			pending[index] = struct{}{}
+		}
+	}
+	return pending, nil
+}
+
+type sqlToken struct {
+	value  string
+	quoted bool
+}
+
+func concurrentIndexesInMigrationUp(migrationSQL string) []invalidMigrationIndex {
+	upSQL := migrationUpSection(migrationSQL)
+	tokens := scanSQLTokens(upSQL)
+	var indexes []invalidMigrationIndex
+	for i := 0; i < len(tokens); i++ {
+		if !isSQLKeyword(tokens[i], "create") {
+			continue
+		}
+		j := i + 1
+		if j < len(tokens) && isSQLKeyword(tokens[j], "unique") {
+			j++
+		}
+		if j+1 >= len(tokens) || !isSQLKeyword(tokens[j], "index") || !isSQLKeyword(tokens[j+1], "concurrently") {
+			continue
+		}
+		j += 2
+		if j+2 < len(tokens) && isSQLKeyword(tokens[j], "if") && isSQLKeyword(tokens[j+1], "not") && isSQLKeyword(tokens[j+2], "exists") {
+			j += 3
+		}
+		if j >= len(tokens) || isSQLKeyword(tokens[j], "on") {
+			continue
+		}
+		name := tokens[j].value
+		j++
+		if j >= len(tokens) || !isSQLKeyword(tokens[j], "on") {
+			continue
+		}
+		j++
+		if j < len(tokens) && isSQLKeyword(tokens[j], "only") {
+			j++
+		}
+		if j >= len(tokens) {
+			continue
+		}
+		schema := "public"
+		if j+2 < len(tokens) && !tokens[j+1].quoted && tokens[j+1].value == "." {
+			schema = tokens[j].value
+		}
+		indexes = append(indexes, invalidMigrationIndex{schema: schema, name: name})
+	}
+	return indexes
+}
+
+func migrationUpSection(migrationSQL string) string {
+	var up strings.Builder
+	inUp := false
+	for line := range strings.SplitSeq(migrationSQL, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "-- +goose Up") {
+			inUp = true
+			continue
+		}
+		if strings.HasPrefix(trimmed, "-- +goose Down") {
+			break
+		}
+		if inUp {
+			up.WriteString(line)
+			up.WriteByte('\n')
+		}
+	}
+	return up.String()
+}
+
+func isSQLKeyword(token sqlToken, keyword string) bool {
+	return !token.quoted && token.value == keyword
+}
+
+func scanSQLTokens(input string) []sqlToken {
+	var tokens []sqlToken
+	for i := 0; i < len(input); {
+		ch := input[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f' {
+			i++
+			continue
+		}
+		if ch == '-' && i+1 < len(input) && input[i+1] == '-' {
+			i += 2
+			for i < len(input) && input[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '/' && i+1 < len(input) && input[i+1] == '*' {
+			i += 2
+			depth := 1
+			for i < len(input) && depth > 0 {
+				if input[i] == '/' && i+1 < len(input) && input[i+1] == '*' {
+					depth++
+					i += 2
+					continue
+				}
+				if input[i] == '*' && i+1 < len(input) && input[i+1] == '/' {
+					depth--
+					i += 2
+					continue
+				}
+				i++
+			}
+			continue
+		}
+		if ch == '\'' {
+			i++
+			for i < len(input) {
+				if input[i] == '\'' {
+					if i+1 < len(input) && input[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if ch == '$' {
+			if tag, end, ok := scanDollarQuoteTag(input, i); ok {
+				i = end
+				if closeIdx := strings.Index(input[i:], tag); closeIdx >= 0 {
+					i += closeIdx + len(tag)
+				} else {
+					i = len(input)
+				}
+				continue
+			}
+		}
+		if ch == '"' {
+			i++
+			var ident strings.Builder
+			for i < len(input) {
+				if input[i] == '"' {
+					if i+1 < len(input) && input[i+1] == '"' {
+						ident.WriteByte('"')
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				ident.WriteByte(input[i])
+				i++
+			}
+			tokens = append(tokens, sqlToken{value: ident.String(), quoted: true})
+			continue
+		}
+		if isSQLIdentStart(ch) {
+			start := i
+			i++
+			for i < len(input) && isSQLIdentPart(input[i]) {
+				i++
+			}
+			tokens = append(tokens, sqlToken{value: strings.ToLower(input[start:i])})
+			continue
+		}
+		tokens = append(tokens, sqlToken{value: input[i : i+1]})
+		i++
+	}
+	return tokens
+}
+
+func scanDollarQuoteTag(input string, start int) (string, int, bool) {
+	if start >= len(input) || input[start] != '$' {
+		return "", start, false
+	}
+	i := start + 1
+	if i < len(input) && input[i] == '$' {
+		return "$$", i + 1, true
+	}
+	if i >= len(input) || !isSQLIdentStart(input[i]) {
+		return "", start, false
+	}
+	i++
+	for i < len(input) && isSQLIdentPart(input[i]) {
+		i++
+	}
+	if i >= len(input) || input[i] != '$' {
+		return "", start, false
+	}
+	return input[start : i+1], i + 1, true
+}
+
+func isSQLIdentStart(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+}
+
+func isSQLIdentPart(ch byte) bool {
+	return isSQLIdentStart(ch) || (ch >= '0' && ch <= '9') || ch == '$'
 }
 
 func invalidMigrationIndexes(ctx context.Context, pool *sql.DB) (indexes []invalidMigrationIndex, err error) {

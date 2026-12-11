@@ -271,3 +271,59 @@ func TestSchemaRequiresMigrationSourcesBeforeDatabase(t *testing.T) {
 		}
 	}
 }
+
+func TestConcurrentIndexesInMigrationUp(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		sql  string
+		want []invalidMigrationIndex
+	}{
+		{
+			name: "plain and unique concurrent indexes",
+			sql: `-- +goose NO TRANSACTION
+-- +goose Up
+CREATE INDEX CONCURRENTLY runner_audit_dispositions_review_lookup
+ON runner_audit_dispositions(organization_id, id);
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS Some_Unique_Idx ON public.items (id);
+-- +goose Down
+DROP INDEX CONCURRENTLY runner_audit_dispositions_review_lookup;
+CREATE INDEX CONCURRENTLY down_only_idx ON items (id);
+`,
+			want: []invalidMigrationIndex{
+				{schema: "public", name: "runner_audit_dispositions_review_lookup"},
+				{schema: "public", name: "some_unique_idx"},
+			},
+		},
+		{
+			name: "schema qualified and quoted identifiers",
+			sql: `-- +goose Up
+CREATE INDEX CONCURRENTLY "MixedCase_Idx" ON ONLY platform."Items" (id);
+`,
+			want: []invalidMigrationIndex{
+				{schema: "platform", name: "MixedCase_Idx"},
+			},
+		},
+		{
+			name: "ignores comments strings dollar quotes non-concurrent and unnamed",
+			sql: `-- +goose Up
+-- CREATE INDEX CONCURRENTLY line_comment_idx ON items (id);
+/* CREATE INDEX CONCURRENTLY /* nested */ block_comment_idx ON items (id); */
+SELECT 'CREATE INDEX CONCURRENTLY single_quoted_idx ON items (id)';
+DO $$ BEGIN PERFORM 'CREATE INDEX CONCURRENTLY dollar_quoted_idx ON items (id)'; END $$;
+CREATE INDEX non_concurrent_idx ON items (id);
+CREATE INDEX CONCURRENTLY ON items (id);
+`,
+			want: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := concurrentIndexesInMigrationUp(tc.sql)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("concurrentIndexesInMigrationUp() = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
