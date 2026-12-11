@@ -238,7 +238,10 @@ func (s *Service) readNativeSourceRecoveryTenant(ctx context.Context, scope hubs
 		if view.AttemptID == "" {
 			view.AttemptID = row.AttemptID
 		}
-		view.Available, err = claimsource.VersionStored(ctx, s.RunDetailStore(), scope.Organization, row)
+		view.Available, err = claimsource.VerifyAndReconcileVersionSource(ctx, claimsource.Deps{
+			Repository: s.config.TenantRepository,
+			Details:    s.RunDetailStore(),
+		}, scope.Organization, row, s.config.Clock().UTC())
 		if err != nil {
 			return view, err
 		}

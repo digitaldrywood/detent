@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
@@ -25,51 +25,56 @@ type Deps struct {
 	ScheduleClassify func(organization tracker.OrganizationID, project tracker.ProjectID, item corestore.WorkItem)
 }
 
-type versionSourceKey struct {
-	organization tracker.OrganizationID
-	changeID     string
-	versionID    string
+type VersionSourceInvalidationReader interface {
+	IsVersionSourceInvalidated(ctx context.Context, changeID, versionID string) (bool, error)
 }
 
-var (
-	invalidatedSourceMu sync.Mutex
-	invalidatedSources  = make(map[versionSourceKey]struct{})
-)
-
-func MarkVersionSourceInvalidated(organization tracker.OrganizationID, changeID, versionID string) {
-	if organization == "" || changeID == "" || versionID == "" {
-		return
-	}
-	invalidatedSourceMu.Lock()
-	defer invalidatedSourceMu.Unlock()
-	if len(invalidatedSources) >= 16384 {
-		clear(invalidatedSources)
-	}
-	invalidatedSources[versionSourceKey{organization: organization, changeID: changeID, versionID: versionID}] = struct{}{}
+type VersionSourceInvalidationWriter interface {
+	SetVersionSourceInvalidated(ctx context.Context, changeID, versionID string, invalidated bool, now time.Time) error
 }
 
-func ClearVersionSourceInvalidated(organization tracker.OrganizationID, changeID, versionID string) {
-	invalidatedSourceMu.Lock()
-	defer invalidatedSourceMu.Unlock()
-	delete(invalidatedSources, versionSourceKey{organization: organization, changeID: changeID, versionID: versionID})
-}
-
-func isVersionSourceInvalidated(organization tracker.OrganizationID, changeID, versionID string) bool {
-	invalidatedSourceMu.Lock()
-	defer invalidatedSourceMu.Unlock()
-	_, ok := invalidatedSources[versionSourceKey{organization: organization, changeID: changeID, versionID: versionID}]
-	return ok
-}
-
-func VerifyAndReconcileVersionSource(ctx context.Context, details attachment.DetailStore, organization tracker.OrganizationID, row eventstore.Version) (bool, error) {
-	stored, err := VersionStored(ctx, details, organization, row)
+func VerifyAndReconcileVersionSource(ctx context.Context, deps Deps, organization tracker.OrganizationID, row eventstore.Version, now time.Time) (bool, error) {
+	stored, err := VersionStored(ctx, deps.Details, organization, row)
 	if err != nil {
 		return false, err
 	}
+	if deps.Repository == nil || row.ChangeID == "" || row.ID == "" {
+		return stored, nil
+	}
 	if !stored && versionHasDurableSource(organization, row) {
-		MarkVersionSourceInvalidated(organization, row.ChangeID, row.ID)
-	} else if stored {
-		ClearVersionSourceInvalidated(organization, row.ChangeID, row.ID)
+		if err := deps.Repository.WriteTenant(ctx, organization, corestore.Serving, func(w tenantstore.Writer) error {
+			writer, ok := w.(VersionSourceInvalidationWriter)
+			if !ok {
+				return nil
+			}
+			return writer.SetVersionSourceInvalidated(ctx, row.ChangeID, row.ID, true, now)
+		}); err != nil {
+			return false, err
+		}
+	} else if stored && versionHasDurableSource(organization, row) {
+		var invalidated bool
+		if err := deps.Repository.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
+			reader, ok := r.(VersionSourceInvalidationReader)
+			if !ok {
+				return nil
+			}
+			var err error
+			invalidated, err = reader.IsVersionSourceInvalidated(ctx, row.ChangeID, row.ID)
+			return err
+		}); err != nil {
+			return false, err
+		}
+		if invalidated {
+			if err := deps.Repository.WriteTenant(ctx, organization, corestore.Serving, func(w tenantstore.Writer) error {
+				writer, ok := w.(VersionSourceInvalidationWriter)
+				if !ok {
+					return nil
+				}
+				return writer.SetVersionSourceInvalidated(ctx, row.ChangeID, row.ID, false, now)
+			}); err != nil {
+				return false, err
+			}
+		}
 	}
 	return stored, nil
 }
@@ -133,9 +138,19 @@ func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, p
 				return err
 			}
 			facts.ChangeID, facts.VersionID = change.ID, row.ID
-			if versionHasDurableSource(organization, row) && !isVersionSourceInvalidated(organization, change.ID, row.ID) {
-				facts.VersionStored = true
-				return nil
+			if versionHasDurableSource(organization, row) {
+				invalidated := false
+				if invReader, ok := r.(VersionSourceInvalidationReader); ok {
+					var invErr error
+					invalidated, invErr = invReader.IsVersionSourceInvalidated(ctx, change.ID, row.ID)
+					if invErr != nil {
+						return invErr
+					}
+				}
+				if !invalidated {
+					facts.VersionStored = true
+					return nil
+				}
 			}
 			if row.AttemptID != "" {
 				attempt, err := r.Attempt(ctx, row.AttemptID)
@@ -172,7 +187,7 @@ func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, p
 		}
 		if attempt.CheckpointPreservesSource == nil {
 			needsOffPathClassify = true
-			facts.CheckpointUnreadable = true
+			facts.Checkpoint = &tracker.NativeCheckpoint{Storage: "local_only", Availability: "unclassified"}
 			return nil
 		}
 		if err == nil {
@@ -193,7 +208,7 @@ func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, p
 	if facts.VersionStored {
 		return facts, nil
 	}
-	if facts.AttemptID != "" && !facts.CheckpointUnreadable {
+	if facts.AttemptID != "" && !facts.CheckpointUnreadable && !needsOffPathClassify {
 		checkpoint, err := deps.Checkpoint(ctx, snapshot)
 		if candidateLocal(err) {
 			facts.CheckpointUnreadable, checkpoint, err = true, nil, nil
@@ -265,7 +280,7 @@ func Allowed(facts hubrecords.ClaimSourceFacts, machine, runner string) (bool, s
 	if facts.CheckpointUnreadable && facts.VersionID != "" {
 		return false, fmt.Sprintf("Checkpoint %s on source runner %s is unreadable; restore and verify source before recovery", facts.AttemptID, facts.CheckpointMachine)
 	}
-	if checkpoint != nil && (checkpoint.Availability == "missing" || checkpoint.Availability == "inaccessible" || checkpoint.Storage == "customer_store") {
+	if checkpoint != nil && (checkpoint.Availability == "missing" || checkpoint.Availability == "inaccessible" || checkpoint.Availability == "unclassified" || checkpoint.Storage == "customer_store") {
 		return false, fmt.Sprintf("Checkpoint %s on source runner %s is %s; restore and verify source before recovery", facts.AttemptID, facts.CheckpointMachine, checkpoint.Availability)
 	}
 	if facts.VersionID != "" {

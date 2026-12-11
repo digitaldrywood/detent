@@ -221,67 +221,109 @@ func TestRankedCandidateShortlistPlanGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SELECT set_config('detent.organization_id', $1, true)`, string(org)); err != nil {
-		t.Fatal(err)
-	}
-	query := claimstore.RankedShortlistQuery{
-		RunnerID:             "run_plan",
-		TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_03", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_03_1"},
-		ExcludeTargetProject: true,
-		RankCutoffOnly:       true,
-		AvailableAt:          now,
-		After: claimstore.RankedShortlistCursor{
-			ProjectRank:   1,
-			PreferredRank: 1,
-			LaneRank:      3,
-			Priority:      3,
-			Created:       now,
-			Rank:          "000010",
-			ProjectID:     "prj_plan_01",
-			WorkItemID:    "wi_prj_plan_01_10",
-		},
-		Limit: 32,
-	}
-	var raw string
-	if err := tx.QueryRow(ctx, `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) `+postgres.RankedCandidateShortlistSQL, postgres.RankedCandidateShortlistNamedArgs(org, query)).Scan(&raw); err != nil {
-		t.Fatal(err)
-	}
-	var plans []struct {
-		Plan map[string]any `json:"Plan"`
-	}
-	if err := json.Unmarshal([]byte(raw), &plans); err != nil {
-		t.Fatal(err)
-	}
-	var issueRows, sharedHit, sharedRead float64
-	var walk func(map[string]any)
-	walk = func(node map[string]any) {
-		if node["Relation Name"] == "issues" {
-			rows, _ := node["Actual Rows"].(float64)
-			loops, _ := node["Actual Loops"].(float64)
-			issueRows += rows * max(1, loops)
+	runPlanCheck := func(t *testing.T, query claimstore.RankedShortlistQuery, maxIssueRows, maxQueueRows, maxBuffers float64) {
+		t.Helper()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if children, ok := node["Plans"].([]any); ok {
-			for _, child := range children {
-				if m, ok := child.(map[string]any); ok {
-					walk(m)
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `SELECT set_config('detent.organization_id', $1, true)`, string(org)); err != nil {
+			t.Fatal(err)
+		}
+		var raw string
+		if err := tx.QueryRow(ctx, `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) `+postgres.RankedCandidateShortlistSQL, postgres.RankedCandidateShortlistNamedArgs(org, query)).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var plans []struct {
+			Plan map[string]any `json:"Plan"`
+		}
+		if err := json.Unmarshal([]byte(raw), &plans); err != nil {
+			t.Fatal(err)
+		}
+		var issueRows, queueRows, sharedHit, sharedRead float64
+		var walk func(map[string]any)
+		walk = func(node map[string]any) {
+			rows, _ := node["Actual Rows"].(float64)
+			removed, _ := node["Rows Removed by Filter"].(float64)
+			loops, _ := node["Actual Loops"].(float64)
+			examined := (rows + removed) * max(1, loops)
+			switch node["Relation Name"] {
+			case "issues":
+				issueRows += examined
+			case "queue_entries":
+				queueRows += examined
+			}
+			if children, ok := node["Plans"].([]any); ok {
+				for _, child := range children {
+					if m, ok := child.(map[string]any); ok {
+						walk(m)
+					}
 				}
 			}
 		}
+		for _, p := range plans {
+			walk(p.Plan)
+			sharedHit, _ = p.Plan["Shared Hit Blocks"].(float64)
+			sharedRead, _ = p.Plan["Shared Read Blocks"].(float64)
+		}
+		if issueRows > maxIssueRows {
+			t.Fatalf("RankedCandidateShortlistSQL examined %.0f issue rows (max %.0f)\n%s", issueRows, maxIssueRows, raw)
+		}
+		if queueRows > maxQueueRows {
+			t.Fatalf("RankedCandidateShortlistSQL examined %.0f queue_entries rows (max %.0f)\n%s", queueRows, maxQueueRows, raw)
+		}
+		if sharedHit+sharedRead > maxBuffers {
+			t.Fatalf("RankedCandidateShortlistSQL buffer work too high: hit=%.0f read=%.0f (max %.0f)\n%s", sharedHit, sharedRead, maxBuffers, raw)
+		}
 	}
-	for _, p := range plans {
-		walk(p.Plan)
-		sharedHit, _ = p.Plan["Shared Hit Blocks"].(float64)
-		sharedRead, _ = p.Plan["Shared Read Blocks"].(float64)
-	}
-	if issueRows > 200 {
-		t.Fatalf("actual RankedCandidateShortlistSQL did not prune lower-ranked projects: examined %.0f issue rows (of 2000)\n%s", issueRows, raw)
-	}
-	if sharedHit+sharedRead > 5000 {
-		t.Fatalf("actual RankedCandidateShortlistSQL buffer work too high: hit=%.0f read=%.0f\n%s", sharedHit, sharedRead, raw)
-	}
+
+	t.Run("distinct_ranks_high_target", func(t *testing.T) {
+		runPlanCheck(t, claimstore.RankedShortlistQuery{
+			RunnerID:             "run_plan",
+			TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_03", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_03_1"},
+			ExcludeTargetProject: true,
+			RankCutoffOnly:       true,
+			AvailableAt:          now,
+			After: claimstore.RankedShortlistCursor{
+				ProjectRank:   1,
+				PreferredRank: 1,
+				LaneRank:      3,
+				Priority:      3,
+				Created:       now,
+				Rank:          "000010",
+				ProjectID:     "prj_plan_01",
+				WorkItemID:    "wi_prj_plan_01_10",
+			},
+			Limit: 32,
+		}, 200, 200, 5000)
+	})
+
+	t.Run("distinct_ranks_low_target", func(t *testing.T) {
+		runPlanCheck(t, claimstore.RankedShortlistQuery{
+			RunnerID:             "run_plan",
+			TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
+			ExcludeTargetProject: true,
+			RankCutoffOnly:       true,
+			AvailableAt:          now,
+			Limit:                32,
+		}, 200, 200, 5000)
+	})
+
+	t.Run("tied_ranks_40_projects_low_target", func(t *testing.T) {
+		if _, err := admin.ExecContext(ctx, `UPDATE projects SET scheduling_rank = 1 WHERE organization_id = $1`, org); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE projects, issues, queue_entries`); err != nil {
+			t.Fatal(err)
+		}
+		runPlanCheck(t, claimstore.RankedShortlistQuery{
+			RunnerID:             "run_plan",
+			TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
+			ExcludeTargetProject: true,
+			RankCutoffOnly:       true,
+			AvailableAt:          now,
+			Limit:                32,
+		}, 200, 200, 5000)
+	})
 }

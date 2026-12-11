@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"time"
 
@@ -126,8 +125,12 @@ func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubsc
 		selectorHash: claimSelectorFingerprint(request),
 	}
 	saved, hasSaved := claimContinuations.getShortlist(contKey)
+	if hasSaved && !now.Before(saved.expiresAt) {
+		claimContinuations.clearShortlist(contKey)
+		hasSaved = false
+	}
 	var after claimstore.RankedShortlistCursor
-	skippedProjectSeqs := make(map[tracker.ProjectID]int64)
+	var orgWatermark int64
 	providerAvailable := make(map[string]bool)
 	projectContexts := make(map[tracker.ProjectID]*shortlistProjectContext)
 	var ownRank int
@@ -156,18 +159,14 @@ func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubsc
 				} else if !errors.Is(rankErr, corestore.ErrNotFound) {
 					return rankErr
 				}
+				var wmErr error
+				orgWatermark, wmErr = r.OrganizationBoardWatermark(ctx)
+				if wmErr != nil {
+					return wmErr
+				}
 				if hasSaved {
-					valid := len(saved.projectSeqs) > 0
-					for pid, seq := range saved.projectSeqs {
-						cur, seqErr := r.BoardSequence(ctx, pid)
-						if seqErr != nil || cur.Sequence != seq {
-							valid = false
-							break
-						}
-					}
-					if valid {
+					if orgWatermark == saved.orgWatermark {
 						after = saved.cursor
-						maps.Copy(skippedProjectSeqs, saved.projectSeqs)
 					} else {
 						claimContinuations.clearShortlist(contKey)
 						hasSaved = false
@@ -221,11 +220,6 @@ func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubsc
 					projectOrder = append(projectOrder, item.ProjectID)
 				}
 				byProject[item.ProjectID] = append(byProject[item.ProjectID], item.Candidate)
-				if _, recorded := skippedProjectSeqs[item.ProjectID]; !recorded {
-					if seq, seqErr := r.BoardSequence(ctx, item.ProjectID); seqErr == nil {
-						skippedProjectSeqs[item.ProjectID] = seq.Sequence
-					}
-				}
 			}
 			loadedPlans := make(map[tracker.ProjectID]map[tracker.NativeWorkItemID]hubrecords.NativeClaimPlan, len(projectOrder))
 			for _, projectID := range projectOrder {
@@ -353,8 +347,9 @@ func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubsc
 		after = pageNext
 		if pageIdx == nativeShortlistMaxPages-1 {
 			claimContinuations.setShortlist(contKey, shortlistContinuationValue{
-				cursor:      after,
-				projectSeqs: maps.Clone(skippedProjectSeqs),
+				cursor:       after,
+				orgWatermark: orgWatermark,
+				expiresAt:    now.Add(continuationTTL),
 			})
 			return foreignCompetitorBound{checked: true, incomplete: true, ownRank: ownRank, ownPreferred: ownPreferred}, nil
 		}
@@ -462,7 +457,7 @@ func (d Deps) shortlistCandidateEligible(ctx context.Context, pctx *shortlistPro
 	}
 	source := plan.Source
 	if !source.Loaded {
-		source, err = claimsource.Read(ctx, claimsource.Deps{Repository: d.Repository, Details: d.DetailsFor(ctx), Checkpoint: d.ReadCheckpoint}, pctx.scope.Organization, pctx.scope.Project, plan.Item)
+		source, err = claimsource.Read(ctx, claimsource.Deps{Repository: d.Repository, Details: d.DetailsFor(ctx), Checkpoint: d.ReadCheckpoint, ScheduleClassify: d.ScheduleLegacySourceClassify}, pctx.scope.Organization, pctx.scope.Project, plan.Item)
 		if errors.Is(err, corestore.ErrNotFound) {
 			return false, nil
 		}

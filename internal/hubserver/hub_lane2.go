@@ -3,6 +3,7 @@ package hubserver
 import (
 	"context"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -10,6 +11,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/hubserver/billingstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimsource"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventbroker"
@@ -624,7 +626,36 @@ func (s *Service) runnerClaimDeps() claimapi.Deps {
 		PreviewBodyRead:                  s.previewBodyRead,
 		SpriteAllocationAllowed:          spriteAllocationRunnerAllowedFacts,
 		RefusedAPIError:                  s.RefusedAPIError,
+		ScheduleLegacySourceClassify:     s.scheduleLegacySourceClassify,
 	}
+}
+
+type legacySourceClassifyKey struct {
+	organization tracker.OrganizationID
+	project      tracker.ProjectID
+	itemID       int64
+}
+
+var legacySourceClassifyInflight sync.Map
+
+func (s *Service) scheduleLegacySourceClassify(organization tracker.OrganizationID, project tracker.ProjectID, item corestore.WorkItem) {
+	if s == nil || s.config.TenantRepository == nil || s.RunDetailStore() == nil || item.ID <= 0 {
+		return
+	}
+	key := legacySourceClassifyKey{organization: organization, project: project, itemID: item.ID}
+	if _, loaded := legacySourceClassifyInflight.LoadOrStore(key, struct{}{}); loaded {
+		return
+	}
+	s.tokenUseWork.Go(func() {
+		defer legacySourceClassifyInflight.Delete(key)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _, _ = claimsource.ClassifyLegacyCheckpoints(ctx, claimsource.Deps{
+			Repository: s.config.TenantRepository,
+			Details:    s.RunDetailStore(),
+			Checkpoint: s.readNativeAttemptCheckpointTenant,
+		}, organization, project, item, 50)
+	})
 }
 
 type nativeClaimCandidateScan struct {

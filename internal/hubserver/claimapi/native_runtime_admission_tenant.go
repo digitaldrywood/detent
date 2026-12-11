@@ -202,22 +202,40 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 					}
 				}
 			}
-			if evidence.CurrentLease == nil && len(ids) > 0 {
-				crossProjectCompeting = make(map[string]bool, len(ids))
+			if evidence.CurrentLease == nil && len(records) > 0 {
+				crossProjectCompeting = make(map[string]bool, len(records))
 				target := candidates.Items[0]
-				for _, id := range ids {
+				for _, record := range records {
+					runnerID := record.Runner.RunnerID
+					observation, found := observations[runnerID]
+					selected := observation.Context
+					if len(supplied) == 1 && scope.Credential.Runner.RunnerID == runnerID {
+						selected, found = supplied[0], true
+					} else {
+						found = found && observation.RunnerRevision == record.Runner.Revision && !now.Before(observation.ReceivedAt) && now.Before(observation.ReceivedAt.Add(runnerauth.HeartbeatTimeout))
+					}
+					found = found && selected.Validate() == nil && !now.Before(selected.ObservedAt) && now.Before(selected.ObservedAt.Add(runnerauth.HeartbeatTimeout))
+					if !found {
+						continue
+					}
 					shortlist, err := r.RankedCandidateShortlist(ctx, claimstore.RankedShortlistQuery{
-						RunnerID:             id,
-						TargetCandidate:      &target,
-						ExcludeTargetProject: true,
-						AvailableAt:          now,
-						Limit:                1,
+						RunnerID:                runnerID,
+						TargetCandidate:         &target,
+						ExcludeTargetProject:    true,
+						States:                  selected.WorkflowStates,
+						Authors:                 selected.Authors,
+						Assignees:               selected.Assignees,
+						IncludeLabels:           selected.LabelInclude,
+						ExcludeLabels:           selected.LabelExclude,
+						AvailableAt:             now,
+						IncludeRecordedRecovery: true,
+						Limit:                   1,
 					})
 					if err != nil {
 						return err
 					}
 					if len(shortlist.Items) > 0 {
-						crossProjectCompeting[id] = true
+						crossProjectCompeting[runnerID] = true
 					}
 				}
 			}

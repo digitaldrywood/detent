@@ -81,6 +81,7 @@ type Deps struct {
 	PreviewBodyRead                  func(ctx context.Context, scope hubscope.NativeScope, item tracker.NativeWorkItemID, revision tracker.Revision, changeID, versionID, body string) (*tracker.NativeRecoveryBodyRead, error)
 	SpriteAllocationAllowed          func(ctx context.Context, r tenantstore.Reader, scope hubscope.NativeScope, identity runnerstore.Identity, machine leasestore.Machine, granted bool) (bool, error)
 	RefusedAPIError                  func(c echo.Context, status int, code, reason string, response any, attributes ...any) error
+	ScheduleLegacySourceClassify     func(organization tracker.OrganizationID, project tracker.ProjectID, item corestore.WorkItem)
 }
 
 const (
@@ -101,11 +102,11 @@ type ContractEvaluation struct {
 }
 
 type NativeClaimCandidateScan struct {
-	Plans     []hubrecords.NativeClaimPlan
-	Replay    *hubrecords.NativeClaimPlan
-	PageNext  claimstore.CandidateCursor
-	PageCount int
-	BoardSeq  int64
+	Plans        []hubrecords.NativeClaimPlan
+	Replay       *hubrecords.NativeClaimPlan
+	PageNext     claimstore.CandidateCursor
+	PageCount    int
+	OrgWatermark int64
 }
 
 var errClaimHostSlotTaken = fmt.Errorf("runner host slot taken: %w", ErrNoClaimableWork)
@@ -136,6 +137,10 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 			selectorHash: claimSelectorFingerprint(request),
 		}
 		saved, hasSaved := claimContinuations.getLocal(contKey)
+		if hasSaved && !now.Before(saved.expiresAt) {
+			claimContinuations.clearLocal(contKey)
+			hasSaved = false
+		}
 		var after claimstore.CandidateCursor
 		resumed := false
 		if hasSaved {
@@ -159,7 +164,7 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 				}
 				return d.ClaimNativeIssueTenantWithPlan(ctx, scope, request, ttl, now, plan, nil)
 			}
-			if resumed && pageIdx == 0 && (scan.BoardSeq != saved.boardSeq || scan.PageCount == 0) {
+			if resumed && pageIdx == 0 && (scan.OrgWatermark != saved.orgWatermark || scan.PageCount == 0) {
 				claimContinuations.clearLocal(contKey)
 				after = claimstore.CandidateCursor{}
 				resumed = false
@@ -256,8 +261,9 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 			after = scan.PageNext
 			if pageIdx == nativeClaimScanMaxPages-1 {
 				claimContinuations.setLocal(contKey, localContinuationValue{
-					cursor:   after,
-					boardSeq: scan.BoardSeq,
+					cursor:       after,
+					orgWatermark: scan.OrgWatermark,
+					expiresAt:    now.Add(continuationTTL),
 				})
 			}
 		}
@@ -713,11 +719,11 @@ func (d Deps) readNativeClaimCandidatesAfter(ctx context.Context, scope hubscope
 		if err != nil {
 			return err
 		}
-		var boardSeq int64
-		if seq, seqErr := r.BoardSequence(ctx, scope.Project); seqErr == nil {
-			boardSeq = seq.Sequence
+		orgWatermark, wmErr := r.OrganizationBoardWatermark(ctx)
+		if wmErr != nil {
+			return wmErr
 		}
-		scan = NativeClaimCandidateScan{PageNext: page.Next, PageCount: len(page.Items), BoardSeq: boardSeq}
+		scan = NativeClaimCandidateScan{PageNext: page.Next, PageCount: len(page.Items), OrgWatermark: orgWatermark}
 		if len(page.Items) == 0 {
 			return nil
 		}
@@ -856,7 +862,7 @@ func (d Deps) claimNativeIssueTenantWithPlan(ctx context.Context, scope hubscope
 		return leasestore.Lease{}, err
 	}
 	if plan.Replay == nil && !plan.Source.Loaded {
-		plan.Source, err = claimsource.Read(ctx, claimsource.Deps{Repository: d.Repository, Details: d.Details(), Checkpoint: d.ReadCheckpoint}, scope.Organization, scope.Project, plan.Item)
+		plan.Source, err = claimsource.Read(ctx, claimsource.Deps{Repository: d.Repository, Details: d.Details(), Checkpoint: d.ReadCheckpoint, ScheduleClassify: d.ScheduleLegacySourceClassify}, scope.Organization, scope.Project, plan.Item)
 		if err != nil {
 			return leasestore.Lease{}, err
 		}

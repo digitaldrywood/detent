@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
@@ -92,10 +93,15 @@ func TestCandidateLocalSeparatesEvidenceFromOutages(t *testing.T) {
 type durableSourceFakeRepo struct {
 	tenantstore.Repository
 	reader tenantstore.Reader
+	writer tenantstore.Writer
 }
 
 func (f durableSourceFakeRepo) ReadTenant(_ context.Context, _ tracker.OrganizationID, _ corestore.Workload, fn func(tenantstore.Reader) error) error {
 	return fn(f.reader)
+}
+
+func (f durableSourceFakeRepo) WriteTenant(_ context.Context, _ tracker.OrganizationID, _ corestore.Workload, fn func(tenantstore.Writer) error) error {
+	return fn(f.writer)
 }
 
 type durableSourceFakeReader struct {
@@ -159,10 +165,25 @@ type corruptBundleReader struct {
 	durableSourceFakeReader
 	leasestore.CheckpointAttemptReader
 	hubrecords.AttemptArchiveReader
-	attempt  leasestore.Attempt
-	lease    leasestore.Lease
-	runner   string
-	archives map[string]artifactstore.ArchiveObject
+	attempt     leasestore.Attempt
+	lease       leasestore.Lease
+	runner      string
+	archives    map[string]artifactstore.ArchiveObject
+	invalidated map[string]bool
+}
+
+type corruptBundleWriter struct {
+	tenantstore.Writer
+	invalidated map[string]bool
+}
+
+func (r corruptBundleReader) IsVersionSourceInvalidated(_ context.Context, changeID, versionID string) (bool, error) {
+	return r.invalidated[changeID+":"+versionID], nil
+}
+
+func (w corruptBundleWriter) SetVersionSourceInvalidated(_ context.Context, changeID, versionID string, invalidated bool, _ time.Time) error {
+	w.invalidated[changeID+":"+versionID] = invalidated
+	return nil
 }
 
 func (r corruptBundleReader) ArchiveObjectByKey(_ context.Context, key string) (artifactstore.ArchiveObject, error) {
@@ -260,22 +281,22 @@ func TestReadCorruptDurableBundleFallsBackToLocalCheckpoint(t *testing.T) {
 		archives: map[string]artifactstore.ArchiveObject{
 			checkpointRef.Key: {OrganizationID: org, Reference: checkpointRef},
 		},
+		invalidated: make(map[string]bool),
 	}
 	details := missingBundleDetailStore{payloadKey: payloadRef.Key, payload: verJSON}
-	t.Cleanup(func() { ClearVersionSourceInvalidated(org, "chg_1", versionID) })
-	stored, err := VerifyAndReconcileVersionSource(t.Context(), details, org, versionRow)
+	deps := Deps{
+		Repository: durableSourceFakeRepo{reader: reader, writer: corruptBundleWriter{invalidated: reader.invalidated}},
+		Details:    details,
+		Checkpoint: func(context.Context, hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error) {
+			return &tracker.NativeCheckpoint{Storage: "local_only", Availability: "available", WorktreeState: "dirty"}, nil
+		},
+	}
+	stored, err := VerifyAndReconcileVersionSource(t.Context(), deps, org, versionRow, time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
 	if err != nil {
 		t.Fatalf("VerifyAndReconcileVersionSource() error = %v", err)
 	}
 	if stored {
 		t.Fatal("VerifyAndReconcileVersionSource() reported missing bundle stored")
-	}
-	deps := Deps{
-		Repository: durableSourceFakeRepo{reader: reader},
-		Details:    details,
-		Checkpoint: func(context.Context, hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error) {
-			return &tracker.NativeCheckpoint{Storage: "local_only", Availability: "available", WorktreeState: "dirty"}, nil
-		},
 	}
 	facts, err := Read(t.Context(), deps, org, project, corestore.WorkItem{ID: 7, NativeID: "wi_1"})
 	if err != nil {

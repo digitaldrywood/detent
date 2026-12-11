@@ -4,13 +4,17 @@ import (
 	"container/list"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-const maxContinuationEntries = 16384
+const (
+	maxContinuationEntries = 16384
+	continuationTTL        = 5 * time.Second
+)
 
 type localContinuationKey struct {
 	organization tracker.OrganizationID
@@ -21,8 +25,9 @@ type localContinuationKey struct {
 }
 
 type localContinuationValue struct {
-	cursor   claimstore.CandidateCursor
-	boardSeq int64
+	cursor       claimstore.CandidateCursor
+	orgWatermark int64
+	expiresAt    time.Time
 }
 
 type shortlistContinuationKey struct {
@@ -33,8 +38,9 @@ type shortlistContinuationKey struct {
 }
 
 type shortlistContinuationValue struct {
-	cursor      claimstore.RankedShortlistCursor
-	projectSeqs map[tracker.ProjectID]int64
+	cursor       claimstore.RankedShortlistCursor
+	orgWatermark int64
+	expiresAt    time.Time
 }
 
 type lruEntry[K comparable, V any] struct {
@@ -118,6 +124,7 @@ func claimSelectorFingerprint(request tracker.NativeClaim) string {
 		StatePriority        []string
 		LabelPriority        []string
 		LegacyPlanStop       string
+		LandingCapacity      int
 		Capabilities         []string
 	}{
 		States:               request.WorkflowStates,
@@ -129,6 +136,7 @@ func claimSelectorFingerprint(request tracker.NativeClaim) string {
 		StatePriority:        request.DispatchPriorityByState,
 		LabelPriority:        request.DispatchPriorityByLabel,
 		LegacyPlanStop:       request.LegacyPlanStop,
+		LandingCapacity:      request.LandingCapacity,
 		Capabilities:         slices.Clone(request.Capabilities),
 	})
 	if err != nil {

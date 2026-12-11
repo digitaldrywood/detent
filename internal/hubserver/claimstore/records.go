@@ -235,6 +235,7 @@ type Reader interface {
 	QueueListPage(context.Context, QueueListQuery) ([]QueueListRow, error)
 	CandidatePage(context.Context, CandidateQuery) (CandidatePage, error)
 	RankedCandidateShortlist(context.Context, RankedShortlistQuery) (RankedShortlistPage, error)
+	OrganizationBoardWatermark(context.Context) (int64, error)
 	SelectionCursor(context.Context, string, tracker.ProjectID) (SelectionCursor, error)
 	WorkItemFacts(context.Context, tracker.ProjectID, tracker.NativeWorkItemID) (WorkItemFacts, error)
 	QueueEntry(context.Context, tracker.ProjectID, tracker.NativeWorkItemID, string) (QueueEntry, error)
