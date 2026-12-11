@@ -3,9 +3,9 @@
   "packages": {
     "github.com/digitaldrywood/detent/internal/cli": {
       "files": 111,
-      "loc": 30618,
+      "loc": 30560,
       "test-files": 146,
-      "test-funcs": 608
+      "test-funcs": 597
     },
     "github.com/digitaldrywood/detent/internal/cloudentry": {
       "files": 59,
