@@ -527,9 +527,9 @@ export function ProviderCapacityCell({
                   <div
                     key={window.kind}
                     data-usage-window={window.kind}
-                    className="grid grid-cols-[1.5rem_4.5rem_2.25rem_2rem] items-center gap-x-1.5 text-[11px] leading-tight"
+                    className="grid grid-cols-[max-content_minmax(1.5rem,4.5rem)_2.25rem_2rem] items-center gap-x-1.5 text-[11px] leading-tight"
                   >
-                    <span className="text-muted-foreground/80">{usageWindowShortLabel(window.kind)}</span>
+                    <span className="min-w-6 text-muted-foreground/80">{usageWindowShortLabel(window.kind)}</span>
                     <UsageMeterBar
                       percent={percent}
                       displayPercent={displayPercent}
