@@ -270,6 +270,13 @@ func TestCreateOrForkPoolSpriteContract(t *testing.T) {
 			if req.Header.Get("Sprites-Api-Beta") != spritesAPIBetaVersion {
 				t.Errorf("Sprites-Api-Beta = %q, want %q", req.Header.Get("Sprites-Api-Beta"), spritesAPIBetaVersion)
 			}
+			if req.Method == http.MethodGet {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`[{"id":"v7","comment":"golden template","create_time":"2026-12-04T00:00:00Z"}]`)),
+				}, nil
+			}
 			var payload struct {
 				ID            string `json:"id"`
 				NewSpriteName string `json:"new_sprite_name"`
@@ -295,8 +302,12 @@ func TestCreateOrForkPoolSpriteContract(t *testing.T) {
 		if err != nil {
 			t.Fatalf("createOrForkPoolSprite() error = %v", err)
 		}
-		if len(calls) != 1 || calls[0] != "POST https://api.sprites.dev/v1/sprites/golden-template/fork" {
-			t.Fatalf("calls = %v", calls)
+		wantCalls := []string{
+			"GET https://api.sprites.dev/v1/sprites/golden-template/checkpoints",
+			"POST https://api.sprites.dev/v1/sprites/golden-template/fork",
+		}
+		if strings.Join(calls, ",") != strings.Join(wantCalls, ",") {
+			t.Fatalf("calls = %v, want %v", calls, wantCalls)
 		}
 	})
 
@@ -312,7 +323,7 @@ func TestCreateOrForkPoolSpriteContract(t *testing.T) {
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`[{"id":"v1","create_time":"2026-12-01T00:00:00Z"},{"id":"v2","create_time":"2026-12-04T00:00:00Z"}]`)),
+					Body:       io.NopCloser(strings.NewReader(`[{"id":"v1","comment":"base template","create_time":"2026-12-01T00:00:00Z"},{"id":"v2","comment":"base template","create_time":"2026-12-04T00:00:00Z"}]`)),
 				}, nil
 			}
 			var payload struct {
@@ -361,6 +372,13 @@ func TestCreateOrForkPoolSpriteContract(t *testing.T) {
 				t.Parallel()
 				called := false
 				svc, scope := newTestSpriteProvisionService(t, "pool-fork-3", func(req *http.Request) (*http.Response, error) {
+					if req.Method == http.MethodGet {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`[{"id":"v1","comment":"base template","create_time":"2026-12-01T00:00:00Z"}]`)),
+						}, nil
+					}
 					called = true
 					return &http.Response{
 						StatusCode: http.StatusConflict,
@@ -385,6 +403,13 @@ func TestCreateOrForkPoolSpriteContract(t *testing.T) {
 	t.Run("already_exists 409 returns ErrNameTaken", func(t *testing.T) {
 		t.Parallel()
 		svc, scope := newTestSpriteProvisionService(t, "pool-fork-dup", func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`[{"id":"v1","comment":"base template","create_time":"2026-12-01T00:00:00Z"}]`)),
+				}, nil
+			}
 			return &http.Response{
 				StatusCode: http.StatusConflict,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
@@ -690,6 +715,9 @@ func TestCreatePoolSpriteNamedForkDistinctEnrollments(t *testing.T) {
 	)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sprites/golden-template/checkpoints":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"id":"v7","comment":"golden template","create_time":"2026-12-04T00:00:00Z"}]`)
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/sprites/golden-template/fork":
 			var req struct {
 				ID            string `json:"id"`
