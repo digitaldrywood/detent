@@ -15,7 +15,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Schema from "effect/Schema";
 
 import { PrioritySettings } from "../../src/app/settings/PrioritySettings.tsx";
@@ -216,6 +216,10 @@ function createDeferredResponse(): Deferred<Response> {
   openDeferreds.push(deferred);
   return deferred;
 }
+
+beforeEach(() => {
+  vi.stubGlobal("PointerEvent", MouseEvent);
+});
 
 afterEach(() => {
   while (openDeferreds.length > 0) {
