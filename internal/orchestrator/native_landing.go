@@ -9,6 +9,7 @@ import (
 	runpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/store"
 	"github.com/digitaldrywood/detent/internal/telemetry"
+	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workpad"
 	"github.com/digitaldrywood/detent/internal/workspace"
 )
@@ -55,7 +56,11 @@ func (o *Orchestrator) completeNativeLandingRun(
 			o.warnNativeCompletion(issue, err)
 		}
 	}
-	if !landing.Landed && (landing.Waiting || landing.RefusalKind == "" && landing.CI != nil && landing.CI.State == "pending" || landing.RefusalKind == workspace.LandRefusalBaseMoved) {
+	ciState := ""
+	if landing.CI != nil {
+		ciState = landing.CI.State
+	}
+	if tracker.NativeLandingPendingWait(landing.Landed, landing.Waiting, landing.RefusalKind, ciState) {
 		if landing.HeadSHA != "" {
 			issue.NativeLandingHeadSHA = landing.HeadSHA
 		}

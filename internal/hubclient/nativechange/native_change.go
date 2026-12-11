@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/gate"
@@ -300,7 +299,7 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 		return "", false, err
 	}
 	outcome := e.publicationOutcome()
-	evidence := e.uploadedEvidenceIDs()
+	var evidence []string
 	var currentVersion *tracker.ChangeVersion
 	artifacts := []tracker.ChangeArtifact{}
 	for _, version := range detail.Versions {
@@ -345,7 +344,7 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 			currentVersion = &v
 			break
 		}
-		if e.ownsIssueCompletion() && (detail.Summary.NativeReview != "changes_requested" || version.ReviewPolicy.RequireReview) && (outcome != "" && outcome != version.Outcome || !slices.Equal(evidence, previousEvidence)) {
+		if e.ownsIssueCompletion() && e.preparedOutcome == "succeeded" && (detail.Summary.NativeReview != "changes_requested" || version.ReviewPolicy.RequireReview) && (outcome != "" && outcome != version.Outcome || version.AttemptID != e.data.AttemptID && diff.HeadSHA == diff.BaseSHA && len(diff.Files) == 0) {
 			v := version
 			currentVersion = &v
 			break
@@ -429,7 +428,11 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 		return "", false, fmt.Errorf("publish version: %w", err)
 	}
 	e.recoveredSource = &tracker.NativeChangeReference{ChangeID: changeID, VersionID: version.ID, HeadSHA: version.HeadSHA}
-	return version.ID, acceptedOnPublish(version), nil
+	reviewed := acceptedOnPublish(version)
+	if version.ID == detail.Change.CurrentVersion && detail.Summary.Status == "reviewed" {
+		reviewed = true
+	}
+	return version.ID, reviewed, nil
 }
 
 // acceptedOnPublish reports a freshly published version that its review

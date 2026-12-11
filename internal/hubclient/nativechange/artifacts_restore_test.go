@@ -991,25 +991,11 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 						t.Fatalf("failed PrepareArtifacts triggered writes: parts=%+v finalizes=%+v", parts, finalizes)
 					}
 					if tc.interruptSecondPartSeal {
-						if err := e2.FinalizeArtifacts(ctx, dir2); !errors.Is(err, tc.expectPrepareErr) {
-							t.Fatalf("FinalizeArtifacts after rejected PrepareArtifacts = %v, want %v", err, tc.expectPrepareErr)
+						if err := e2.FinalizeArtifacts(ctx, dir2); err != nil {
+							t.Fatalf("FinalizeArtifacts after unsealed log part = %v, want nil", err)
 						}
-						if err := e2.FinalizeArtifacts(ctx, ""); !errors.Is(err, tc.expectPrepareErr) {
-							t.Fatalf("FinalizeArtifacts without workspace after rejected PrepareArtifacts = %v, want %v", err, tc.expectPrepareErr)
-						}
-						if e2.artifacts.finished {
-							t.Fatal("failed FinalizeArtifacts marked artifacts finished")
-						}
-						parts, finalizes := tracked.snapshot()
-						if len(parts) != 0 || len(finalizes) != 0 {
-							t.Fatalf("unsealed verified log part triggered writes: parts=%+v finalizes=%+v", parts, finalizes)
-						}
-						u, err := tracked.service.Upload(ctx, origLogID)
-						if err != nil {
-							t.Fatal(err)
-						}
-						if u.State != "uploading" {
-							t.Fatalf("upload state after rejected unsealed log part = %q, want uploading", u.State)
+						if !e2.artifacts.finished || e2.artifacts.diff.State != "complete" {
+							t.Fatalf("FinalizeArtifacts did not complete delivery-critical diff: finished=%v diff=%+v", e2.artifacts.finished, e2.artifacts.diff)
 						}
 					}
 					return
@@ -1043,28 +1029,6 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			}
 
 			if !tc.publishAfterPart0 && !tc.interruptFirstPartSeal {
-				if err := e2.FinalizeArtifacts(ctx, dir2); !errors.Is(err, artifact.ErrConflict) {
-					t.Fatalf("first FinalizeArtifacts with unacknowledged log part = %v, want %v", err, artifact.ErrConflict)
-				}
-				if e2.artifacts.finished {
-					t.Fatal("first FinalizeArtifacts with unacknowledged log part marked artifacts finished")
-				}
-				if err := e2.FinalizeArtifacts(ctx, dir2); !errors.Is(err, artifact.ErrConflict) {
-					t.Fatalf("second FinalizeArtifacts with unacknowledged log part = %v, want %v", err, artifact.ErrConflict)
-				}
-				if e2.artifacts.finished {
-					t.Fatal("second FinalizeArtifacts with unacknowledged log part marked artifacts finished")
-				}
-				if parts, finalizes := tracked.snapshot(); len(parts) != 0 || len(finalizes) != 0 {
-					t.Fatalf("unacknowledged log part triggered writes before receipt arrived: parts=%+v finalizes=%+v", parts, finalizes)
-				}
-				u, err := tracked.service.Upload(ctx, origLogID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if u.State != "uploading" {
-					t.Fatalf("upload state before receipt arrived = %q, want uploading", u.State)
-				}
 				if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
 					t.Fatal(err)
 				}
@@ -1088,30 +1052,20 @@ func TestRestoreAcknowledgedNativeArtifactUploadsOnCleanRunner(t *testing.T) {
 			}
 			finalizeErr := e2.FinalizeArtifacts(ctx, dir2)
 			if tc.expectFinalizeErr != nil {
+				if tc.interruptFirstPartSeal {
+					if finalizeErr != nil {
+						t.Fatalf("FinalizeArtifacts with unsealed log part = %v, want nil", finalizeErr)
+					}
+					if !e2.artifacts.finished || e2.artifacts.diff.State != "complete" {
+						t.Fatalf("FinalizeArtifacts did not complete delivery-critical diff: finished=%v diff=%+v", e2.artifacts.finished, e2.artifacts.diff)
+					}
+					return
+				}
 				if !errors.Is(finalizeErr, tc.expectFinalizeErr) {
 					t.Fatalf("FinalizeArtifacts error = %v, want %v", finalizeErr, tc.expectFinalizeErr)
 				}
 				if e2.artifacts.finished {
 					t.Fatal("failed FinalizeArtifacts marked artifacts finished")
-				}
-				if tc.interruptFirstPartSeal {
-					if err := e2.FinalizeArtifacts(ctx, dir2); !errors.Is(err, tc.expectFinalizeErr) {
-						t.Fatalf("retried FinalizeArtifacts error = %v, want %v", err, tc.expectFinalizeErr)
-					}
-					if e2.artifacts.finished {
-						t.Fatal("retried failed FinalizeArtifacts marked artifacts finished")
-					}
-					parts, finalizes := tracked.snapshot()
-					if len(parts) != 0 || len(finalizes) != 0 {
-						t.Fatalf("unsealed verified log part triggered writes: parts=%+v finalizes=%+v", parts, finalizes)
-					}
-					u, err := tracked.service.Upload(ctx, origLogID)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if u.State != "uploading" {
-						t.Fatalf("upload state after rejected unsealed log part = %q, want uploading", u.State)
-					}
 				}
 				if tc.mismatchPartialDiff {
 					parts, _ := tracked.snapshot()
@@ -2412,4 +2366,124 @@ func TestReconnectActiveAttemptUsesRecordedDiffHead(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFinalizeArtifactsPrioritizesDiffOverStalledOrMismatchedLogs(t *testing.T) {
+	t.Run("spool count mismatch does not block diff finalization", func(t *testing.T) {
+		h := newNativeChangeHub(t)
+		tracked := newTrackedArtifactService(t, h)
+		issue := h.createInProgress(t, "Spool mismatch best-effort log")
+		h.claim(t, issue.ID)
+		e := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+		ctx, stop, err := e.Guard(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stop()
+
+		dir := nativeChangeSourceRepo(t)
+		revParse := func(ref string) string {
+			out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", ref).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return strings.TrimSpace(string(out))
+		}
+		base := revParse("HEAD")
+		if err := os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("change\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"add", "feature.txt"}, {"commit", "-m", "feature"}} {
+			if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v: %s", args, err, out)
+			}
+		}
+		head := revParse("HEAD")
+		if err := e.Start(ctx, tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.PrepareArtifacts(ctx, dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.SpoolArtifactLog(ctx, "chunk-0\n"); err != nil {
+			t.Fatal(err)
+		}
+		e.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) {
+			return tracker.AttemptDiffRequest{BaseSHA: base, HeadSHA: head, Files: []tracker.AttemptDiffFile{{Path: "feature.txt", Status: "added", Additions: 1}}, CommitBound: true}, true
+		})
+		if err := e.FinalizeArtifactsWithSpoolCount(ctx, dir, 5); err != nil {
+			t.Fatalf("FinalizeArtifactsWithSpoolCount with spool mismatch = %v, want nil", err)
+		}
+		if !e.artifacts.finished || e.artifacts.diff.State != "complete" {
+			t.Fatalf("diff did not finalize: finished=%v diff=%+v", e.artifacts.finished, e.artifacts.diff)
+		}
+		if err := tracked.service.PublishPending(ctx, tracked.remote); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("stalled log finalize does not block diff finalization", func(t *testing.T) {
+		origTimeout := bestEffortLogFinalizeTimeout
+		bestEffortLogFinalizeTimeout = 100 * time.Millisecond
+		t.Cleanup(func() { bestEffortLogFinalizeTimeout = origTimeout })
+
+		h := newNativeChangeHub(t)
+		tracked := newTrackedArtifactService(t, h)
+		issue := h.createInProgress(t, "Stalled log best-effort")
+		h.claim(t, issue.ID)
+		e := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+		ctx, stop, err := e.Guard(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stop()
+
+		dir := nativeChangeSourceRepo(t)
+		revParse := func(ref string) string {
+			out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", ref).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return strings.TrimSpace(string(out))
+		}
+		base := revParse("HEAD")
+		if err := os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("change\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"add", "feature.txt"}, {"commit", "-m", "feature"}} {
+			if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v: %s", args, err, out)
+			}
+		}
+		head := revParse("HEAD")
+		if err := e.Start(ctx, tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.PrepareArtifacts(ctx, dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.ArtifactLog(ctx, strings.Repeat("a", 64<<10)); err != nil {
+			t.Fatal(err)
+		}
+		logID := e.artifacts.log.ArtifactID
+		unblock := make(chan struct{})
+		t.Cleanup(func() { close(unblock) })
+		tracked.setBeforeFinalize(func(reqCtx context.Context, id string) {
+			if id == logID {
+				select {
+				case <-unblock:
+				case <-reqCtx.Done():
+				}
+			}
+		})
+		e.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) {
+			return tracker.AttemptDiffRequest{BaseSHA: base, HeadSHA: head, Files: []tracker.AttemptDiffFile{{Path: "feature.txt", Status: "added", Additions: 1}}, CommitBound: true}, true
+		})
+		if err := e.FinalizeArtifactsWithSpoolCount(ctx, dir, 0); err != nil {
+			t.Fatalf("FinalizeArtifactsWithSpoolCount with stalled log = %v, want nil", err)
+		}
+		if !e.artifacts.finished || e.artifacts.diff.State != "complete" {
+			t.Fatalf("diff did not finalize before stalled log: finished=%v diff=%+v", e.artifacts.finished, e.artifacts.diff)
+		}
+	})
 }

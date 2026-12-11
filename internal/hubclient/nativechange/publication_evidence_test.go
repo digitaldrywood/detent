@@ -436,3 +436,91 @@ func TestPublicationRetainsAttemptEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
+	t.Parallel()
+	h := newNativeChangeHub(t)
+	issue := h.createInProgress(t, "Same head idempotent reuse")
+	item := tracker.NativeWorkItemID(issue.ID)
+	h.claim(t, issue.ID)
+	e1 := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+	ctx, stop1, err := e1.Guard(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop1()
+	if _, err := h.admin.ApproveChangeReviewPolicy(ctx, tracker.ApproveChangeReviewPolicy{Mutation: nativeMutationKey(), Policy: tracker.ChangeReviewPolicy{PolicyID: h.descriptor.ID, RequireReview: true, RequiredChecks: []tracker.ChangeCheckSpec{}}}); err != nil {
+		t.Fatal(err)
+	}
+	head := nativeChangeFixtureHead("c")
+	e1.SetRepository(nativeChangeRepository)
+	e1.SetDiffSource(nativeChangeDiff(head, "README.md"))
+	e1.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+		return nativeChangeSourceFixture(ctx, t, base, head), nil
+	})
+	if err := e1.Start(ctx, tracker.NativeExecutionIdentity{Role: "code", Backend: "codex", Model: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e1.Checkpoint(ctx, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: head, ExternalEffect: "none", EffectState: "none"}); err != nil {
+		t.Fatal(err)
+	}
+	msg := "Implemented feature.\n\n```detent-status\nschema: 1\nstatus: complete\nblockers: []\nhuman_action: null\n```"
+	if err := e1.PrepareFinish(ctx, "succeeded", msg, nil); err != nil {
+		t.Fatal(err)
+	}
+	firstChange := e1.NativeChange()
+	if firstChange == nil || firstChange.VersionID == "" {
+		t.Fatalf("first publish failed: %+v", firstChange)
+	}
+	if err := e1.Finish(ctx, "succeeded"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.scheduler.ReleaseClaim(ctx, issue.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	stop1()
+	h.move(t, issue.ID, "In Review")
+	if _, err := h.admin.ReviewChange(t.Context(), item, firstChange.ChangeID, firstChange.VersionID, tracker.ReviewChange{
+		Mutation: nativeMutationKey(),
+		Decision: "changes_requested",
+		Body:     "Check again.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.claim(t, issue.ID)
+	e2 := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+	ctx2, stop2, err := e2.Guard(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop2()
+	e2.SetRepository(nativeChangeRepository)
+	e2.SetChangeSource(func(ctx context.Context, base, head string) (tracker.ChangeSourceCapture, error) {
+		return nativeChangeSourceFixture(ctx, t, base, head), nil
+	})
+	if err := e2.Start(ctx2, tracker.NativeExecutionIdentity{Role: "rework", Backend: "codex", Model: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e2.RecoverChangeSource(ctx2); err != nil {
+		t.Fatal(err)
+	}
+	emptyDiff := tracker.AttemptDiffRequest{BaseSHA: head, HeadSHA: head, Files: []tracker.AttemptDiffFile{}, CommitBound: true}
+	e2.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) { return emptyDiff, true })
+	if err := e2.Checkpoint(ctx2, tracker.NativeCheckpoint{Resume: "resume_session", Storage: "local_only", Availability: "available", WorktreeState: "unpushed", HeadSHA: head, ExternalEffect: "none", EffectState: "none"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e2.PrepareFinish(ctx2, "succeeded", msg, nil); err != nil {
+		t.Fatal(err)
+	}
+	secondChange := e2.NativeChange()
+	if secondChange == nil || secondChange.VersionID != firstChange.VersionID {
+		t.Fatalf("same-head without new evidence created duplicate version: got=%+v want version=%q", secondChange, firstChange.VersionID)
+	}
+	detail, err := h.admin.Change(ctx2, item, firstChange.ChangeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.Versions) != 1 {
+		t.Fatalf("version count = %d, want 1", len(detail.Versions))
+	}
+}

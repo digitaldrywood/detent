@@ -35,11 +35,8 @@ func (o *Orchestrator) dispatchPlanner() dispatchPlanner {
 	_, targetBound := o.connector.(connector.PullRequestMerger)
 	planner.headOnlyMerge = headOnly && !targetBound
 	if o.capacityController != nil {
-		planner.capacityScope = func(issue connector.Issue) backendcapacity.Scope {
-			mode := runpkg.RunModeImplement
-			if mergeWorkerIssue(issue) {
-				mode = runpkg.RunModeMerge
-			}
+		planner.capacityScope = func(state *State, issue connector.Issue) backendcapacity.Scope {
+			mode := o.dispatchMode(context.Background(), state, issue)
 			scope, ok := o.backendCapacityScope(runpkg.RunRequest{Issue: issue, Mode: mode, SelectorContext: o.selectorContext()})
 			if !ok {
 				return backendcapacity.Scope{}

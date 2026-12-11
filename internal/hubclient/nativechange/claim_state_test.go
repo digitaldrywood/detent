@@ -307,7 +307,7 @@ func TestClaimStateGhostLeaseRenewalBounds(t *testing.T) {
 			wantCanceled:    true,
 		},
 		{
-			name:            "prepared outcome with controller and live worker children past leaseTTL stays renewable",
+			name:            "prepared outcome with controller and hung worker children past leaseTTL stops renewal and cancels",
 			leaseTTL:        10 * time.Minute,
 			now:             base.Add(10 * time.Minute),
 			controller:      true,
@@ -321,8 +321,8 @@ func TestClaimStateGhostLeaseRenewalBounds(t *testing.T) {
 				ProcessCount:  1,
 				ChildCount:    1,
 			},
-			wantOverride: 1,
-			wantCanceled: false,
+			wantOverride: -1,
+			wantCanceled: true,
 		},
 		{
 			name:            "prepared outcome with controller and zero worker children past leaseTTL stops renewal and cancels",
@@ -508,6 +508,88 @@ func TestClaimStateGhostLeaseRenewalBounds(t *testing.T) {
 			}
 			if tc.wantCanceled && !errors.Is(context.Cause(ctx), runner.ErrWorkerProcessReap) {
 				t.Fatalf("cancel cause = %v, want ErrWorkerProcessReap", context.Cause(ctx))
+			}
+		})
+	}
+}
+
+func TestClaimStateLiveReviewHonorsExitAndDeadline(t *testing.T) {
+	base := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	worker := tracker.NativeAttemptWorker{
+		PID:       6161,
+		PGID:      6161,
+		StartedAt: base,
+		StartKey:  "start-6161",
+	}
+	cases := []struct {
+		name         string
+		now          time.Time
+		workerExited bool
+		observed     procgroup.Observation
+		wantOverride int
+		wantCanceled bool
+	}{
+		{
+			name:         "live review owner within deadline stays renewable",
+			now:          base.Add(5 * time.Minute),
+			observed:     procgroup.Observation{GroupObserved: true, Alive: true, ProcessCount: 1},
+			wantOverride: 1,
+		},
+		{
+			name:         "exited review owner before reviewDone closes stops renewal and cancels",
+			now:          base.Add(30 * time.Second),
+			workerExited: true,
+			observed:     procgroup.Observation{GroupObserved: true, Alive: true, ProcessCount: 1},
+			wantOverride: -1,
+			wantCanceled: true,
+		},
+		{
+			name:         "live review past finalization deadline stops renewal and cancels",
+			now:          base.Add(10 * time.Minute),
+			observed:     procgroup.Observation{GroupObserved: true, Alive: true, ProcessCount: 1},
+			wantOverride: -1,
+			wantCanceled: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origObserve := observeAttemptWorkers
+			t.Cleanup(func() { observeAttemptWorkers = origObserve })
+			observeAttemptWorkers = func(_ []procgroup.Identity) ([]procgroup.Observation, error) {
+				return []procgroup.Observation{tc.observed}, nil
+			}
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			reviewDone := make(chan struct{})
+			workerCopy := worker
+			e := &nativeExecution{
+				scheduler: &executionAuthority{
+					leaseTTL: 10 * time.Minute,
+					now:      func() time.Time { return tc.now },
+				},
+				worker:          &workerCopy,
+				workerExited:    tc.workerExited,
+				cancel:          cancel,
+				supervisorCause: func() error { return context.Cause(ctx) },
+				reviewDone:      reviewDone,
+				settled:         true,
+				change:          &runner.NativeChange{ChangeID: "chg_1", VersionID: "ver_1"},
+				data: tracker.NativeRunData{
+					Runtime: &tracker.NativeRuntimeObservation{
+						Phase:       "review",
+						HeartbeatAt: base,
+					},
+				},
+			}
+			state, err := e.ClaimState(t.Context())
+			if err != nil {
+				t.Fatalf("ClaimState() error = %v", err)
+			}
+			if state.Override != tc.wantOverride {
+				t.Fatalf("ClaimState().Override = %d, want %d", state.Override, tc.wantOverride)
+			}
+			if canceled := ctx.Err() != nil; canceled != tc.wantCanceled {
+				t.Fatalf("canceled = %v (cause=%v), want %v", canceled, context.Cause(ctx), tc.wantCanceled)
 			}
 		})
 	}

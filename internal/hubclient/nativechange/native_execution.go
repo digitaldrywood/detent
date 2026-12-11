@@ -53,6 +53,7 @@ type nativeExecution struct {
 	workers           []func(context.Context) error
 	workerLauncher    func(context.Context, runner.RunRequest) (runner.RunResult, error)
 	reasonGenerator   runner.DependencyReasonGenerator
+	reasonRefreshWG   sync.WaitGroup
 	diagnostic        runnerauth.DiagnosticAttempt
 	diagnosticMu      sync.Mutex
 	reconnecting      bool
@@ -108,14 +109,13 @@ type nativeExecution struct {
 	runtimePublishedAt       time.Time
 	// repository is the https URL of the checkout's origin, which a published
 	// version names; empty when the remote cannot be named that way.
-	repository       string
-	changeSource     func(context.Context, string, string) (tracker.ChangeSourceCapture, error)
-	retainedSource   *tracker.ChangeSourceCapture
-	sourceRequired   bool
-	recoveredSource  *tracker.NativeChangeReference
-	uploadedEvidence []string
-	mergeResolution  bool
-	releaseDelivery  *tracker.ReleaseDeliveryStatus
+	repository      string
+	changeSource    func(context.Context, string, string) (tracker.ChangeSourceCapture, error)
+	retainedSource  *tracker.ChangeSourceCapture
+	sourceRequired  bool
+	recoveredSource *tracker.NativeChangeReference
+	mergeResolution bool
+	releaseDelivery *tracker.ReleaseDeliveryStatus
 
 	workerLaunchMu      sync.Mutex
 	worker              *tracker.NativeAttemptWorker
@@ -160,6 +160,7 @@ func (e *nativeExecution) hasWorkers() bool {
 }
 
 func (e *nativeExecution) CloseWorkers(ctx context.Context) error {
+	e.reasonRefreshWG.Wait()
 	defer e.scheduler.cleanupNativeClaim(context.WithoutCancel(ctx), string(e.claim.lease.WorkItemID), e.claim.lease.FencingToken)
 	e.workerCloseMu.Lock()
 	defer e.workerCloseMu.Unlock()
@@ -889,9 +890,14 @@ func (e *nativeExecution) preparedFinalization() *tracker.NativeFinalization {
 
 func (e *nativeExecution) Finish(ctx context.Context, outcome string) error {
 	e.mu.Lock()
+	previous := e.data.Outcome
 	err := e.finish(ctx, outcome)
 	e.observeCompletionOutage(err)
+	refresh := previous == "" && e.data.Outcome != ""
 	e.mu.Unlock()
+	if refresh {
+		e.scheduleReasonRefresh(ctx, true)
+	}
 	return err
 }
 

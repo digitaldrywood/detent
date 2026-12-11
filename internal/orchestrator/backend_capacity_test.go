@@ -1610,6 +1610,65 @@ func TestBackendCanaryDoesNotBlockUnrelatedProvider(t *testing.T) {
 	}
 }
 
+type modeScopedCapacityController struct {
+	code  backendcapacity.Scope
+	merge backendcapacity.Scope
+}
+
+func (c modeScopedCapacityController) CapacityScope(req runpkg.RunRequest) (backendcapacity.Scope, bool) {
+	if req.Mode == runpkg.RunModeMerge {
+		return c.merge, true
+	}
+	return c.code, true
+}
+
+func (c modeScopedCapacityController) ClassifyCapacityError(runpkg.RunRequest, error, *telemetry.RateLimits, time.Time) (*backendcapacity.Error, bool) {
+	return nil, false
+}
+
+type nativeModeStubConnector struct {
+	connector.Connector
+}
+
+func (nativeModeStubConnector) WorkflowStates(context.Context) ([]connector.WorkflowState, error) {
+	return nil, nil
+}
+
+func TestDispatchPlannerAndReservationShareDispatchModeForBackendCanary(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	cfg := normalizeConfig(Config{MaxConcurrentAgents: 4, ActiveStates: []string{"Todo", "In Progress", "Merging"}})
+	codeScope := backendcapacity.Scope{BackendID: "claude", BackendKind: "claude", Provider: "anthropic"}
+	mergeScope := backendcapacity.Scope{BackendID: "codex", BackendKind: "codex", Provider: "openai"}
+	orch := &Orchestrator{
+		cfg:                cfg,
+		connector:          nativeModeStubConnector{},
+		capacityController: modeScopedCapacityController{code: codeScope, merge: mergeScope},
+	}
+	state := newState(cfg)
+	orch.activateBackendDispatchRecovery(&state, BackendOutage{Scope: mergeScope}, now)
+	if _, allowed, _ := tryReserveDispatchRecoveryForScope(&state, "merge-canary", mergeScope, now); !allowed {
+		t.Fatal("failed to saturate merge backend canary")
+	}
+
+	planner := orch.dispatchPlanner()
+	implementingInMerging := connector.Issue{ID: "iss-impl", State: "Merging"}
+	if got := planner.issueCapacityScope(&state, implementingInMerging); got != codeScope {
+		t.Fatalf("planner scope without landing head = %+v, want %+v", got, codeScope)
+	}
+	if reason := dispatchRecoveryBlockReasonForScope(&state, planner.issueCapacityScope(&state, implementingInMerging), now); reason != "" {
+		t.Fatalf("saturated merge canary blocked native Merging issue without landing head: %q", reason)
+	}
+
+	landingInMerging := connector.Issue{ID: "iss-land", State: "Merging", NativeLandingHeadSHA: strings.Repeat("a", 40)}
+	if got := planner.issueCapacityScope(&state, landingInMerging); got != mergeScope {
+		t.Fatalf("planner scope with landing head = %+v, want %+v", got, mergeScope)
+	}
+	if reason := dispatchRecoveryBlockReasonForScope(&state, planner.issueCapacityScope(&state, landingInMerging), now); reason != dispatchRecoveryBackendCapacity+"_recovery" {
+		t.Fatalf("saturated merge canary did not block native landing issue: %q", reason)
+	}
+}
+
 func TestImmediateCapacityClearPreservesOtherHolds(t *testing.T) {
 	t.Parallel()
 	for _, kind := range []string{dispatchRecoveryGitHubREST, dispatchRecoveryTrackerUnavailable, dispatchRecoveryBackendCapacity} {

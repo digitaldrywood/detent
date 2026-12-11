@@ -74,6 +74,38 @@ func implementationEvidenceIDs(scope hubscope.NativeScope, request tracker.Publi
 	return implementationEvidenceRequest{ids: ids, explicit: explicit}, nil
 }
 
+func publishingImplementationRun(run *PreparedVersionRun) bool {
+	if run == nil || run.diff == nil || run.authority.Event.Data.Identity == nil {
+		return false
+	}
+	role := run.authority.Event.Data.Identity.Role
+	return role == "code" || role == "rework"
+}
+
+func attemptEvidenceIDs(records []attachmentstore.Record) []string {
+	if len(records) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(records))
+	for _, record := range records {
+		if record.Metadata.ID != "" {
+			ids = append(ids, record.Metadata.ID)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
+func sameHeadVersionReusable(current *tracker.ChangeVersion, request tracker.PublishChangeVersion, captures []tracker.ChangeEvidenceCapture) bool {
+	if current == nil || current.AttemptID == "" || len(request.ReviewDispositions) != 0 {
+		return false
+	}
+	if current.HeadSHA != request.HeadSHA || current.BaseSHA != request.BaseSHA || current.Outcome != request.Outcome || current.Policy.ID != request.PolicyID {
+		return false
+	}
+	return slices.Equal(current.EvidenceCaptures, captures)
+}
+
 func mergeAttemptEvidenceIDs(req implementationEvidenceRequest, records []attachmentstore.Record) (implementationEvidenceRequest, error) {
 	if len(records) == 0 {
 		return req, nil

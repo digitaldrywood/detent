@@ -135,11 +135,15 @@ func projectNativeGate(r *IssueExplanation, e tracker.NativeRuntimeEvidence) {
 			if event := e.LatestTransition; event != nil && landing.FromState != "" && landing.TargetState != "" && event.Data.FromState == landing.FromState && event.Data.ToState == landing.TargetState && !event.RecordedAt.Before(landing.ObservedAt) && !event.RecordedAt.After(e.ObservedAt) && strings.TrimSpace(event.Data.ReasonDetail) != "" {
 				merge.Detail = event.Data.ReasonDetail
 			}
+			ciState := ""
+			if landing.CI != nil {
+				ciState = landing.CI.State
+			}
 			switch {
 			case landing.Landed:
 				merge.State, g.State = GatePassed, GatePassed
 				g.Reason, g.Source, g.ObservedAt = "landed", "native_landing_receipt", merge.ObservedAt
-			case landing.Waiting || landing.RefusalKind == "base_moved" || landing.Path == "batch_member" && landing.RefusalKind == "conflict" || landing.RefusalKind == "" && landing.CI != nil && landing.CI.State == "pending":
+			case tracker.NativeLandingPendingWait(landing.Landed, landing.Waiting, landing.RefusalKind, ciState):
 				merge.State, g.State = GatePending, GatePending
 				g.SourceState, g.Reason, g.Source, g.ObservedAt = SourceLastKnown, landing.Refusal, "native_landing_receipt", merge.ObservedAt
 			case landing.RefusalKind != "":

@@ -31,7 +31,7 @@ type dispatchPlanner struct {
 	workerHostAvailable  func(string) bool
 	operatorRejectedHead func(connector.Issue) (bool, error)
 	recordedBlockers     func(connector.Issue, *State, time.Time) (recordedBlockerEvaluation, error)
-	capacityScope        func(connector.Issue) backendcapacity.Scope
+	capacityScope        func(*State, connector.Issue) backendcapacity.Scope
 	cfg                  Config
 	now                  time.Time
 }
@@ -60,11 +60,11 @@ type dispatchAction struct {
 	retryState          *Retry
 }
 
-func (p dispatchPlanner) issueCapacityScope(issue connector.Issue) backendcapacity.Scope {
+func (p dispatchPlanner) issueCapacityScope(state *State, issue connector.Issue) backendcapacity.Scope {
 	if p.capacityScope == nil {
 		return backendcapacity.Scope{}
 	}
-	return p.capacityScope(issue)
+	return p.capacityScope(state, issue)
 }
 
 type dispatchPlanDecision struct {
@@ -361,7 +361,7 @@ func (p dispatchPlanner) retryAction(
 		}
 		return dispatchAction{}, false, dispatchSkipGitHubRESTCapacity
 	}
-	if reason := dispatchRecoveryBlockReasonForScope(state, p.issueCapacityScope(issue), now); reason != "" {
+	if reason := dispatchRecoveryBlockReasonForScope(state, p.issueCapacityScope(state, issue), now); reason != "" {
 		return dispatchAction{}, false, reason
 	}
 	forgeProbeReserved := false
@@ -788,7 +788,7 @@ func (p dispatchPlanner) dispatchableIssueDecisionForModelRequirement(
 	if _, paused := activeGitHubRESTCapacityOutage(state, now); paused && p.githubRESTDependent(issue) {
 		return dispatchableDecision{reason: dispatchSkipGitHubRESTCapacity}
 	}
-	if reason := dispatchRecoveryBlockReasonForScope(state, p.issueCapacityScope(issue), now); reason != "" {
+	if reason := dispatchRecoveryBlockReasonForScope(state, p.issueCapacityScope(state, issue), now); reason != "" {
 		return dispatchableDecision{reason: reason}
 	}
 	if pullRequestHydrationBlocksDispatch(issue) {

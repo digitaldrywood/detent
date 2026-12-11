@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/digitaldrywood/detent/internal/runner"
@@ -169,21 +170,32 @@ func TestNativeOutcomeRefreshesDependencyReasonsAndUsage(t *testing.T) {
 	if _, err := hub.admin.Dependency(t.Context(), dependent.WorkItemID, tracker.DependencyMutation{Mutation: nativeMutationKey(), ExpectedRevision: dependent.Revision, RelatedWorkItemID: blocker.WorkItemID, Operation: "add"}); err != nil {
 		t.Fatal(err)
 	}
-	calls := 0
+	var calls atomic.Int32
+	release := make(chan struct{})
 	execution.SetDependencyReasonGenerator(func(ctx context.Context, _ string) (string, error) {
-		calls++
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		calls.Add(1)
 		if err := execution.RecordUsage(ctx, tracker.NativeUsage{Provider: "codex", Model: "test", Input: 10, Output: 2, Currency: "USD"}); err != nil {
 			return "", err
 		}
 		return "Enables the dependent feature.", nil
 	})
 	if err := execution.Finish(t.Context(), "failed"); err != nil {
+		close(release)
 		t.Fatal(err)
 	}
-	if calls != 0 {
-		t.Fatalf("Finish invoked dependency reason generator on hot path: calls=%d", calls)
+	if calls.Load() != 0 {
+		close(release)
+		t.Fatalf("Finish blocked on dependency reason generator: calls=%d", calls.Load())
 	}
-	execution.refreshReasons(t.Context(), true)
+	close(release)
+	if err := execution.CloseWorkers(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	current, err := hub.native.Recovery(t.Context(), dependent.WorkItemID)
 	if err != nil {
 		t.Fatal(err)
@@ -192,8 +204,8 @@ func TestNativeOutcomeRefreshesDependencyReasonsAndUsage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 2 || current.Issue.BlockedReason.Text == "" || neighbor.Issue.UnblocksReason.Text == "" {
-		t.Fatalf("outcome did not refresh endpoints: calls=%d reasons=%+v %+v", calls, current.Issue.BlockedReason, neighbor.Issue.UnblocksReason)
+	if calls.Load() != 2 || current.Issue.BlockedReason.Text == "" || neighbor.Issue.UnblocksReason.Text == "" {
+		t.Fatalf("outcome did not refresh endpoints: calls=%d reasons=%+v %+v", calls.Load(), current.Issue.BlockedReason, neighbor.Issue.UnblocksReason)
 	}
 	attempts, err := hub.admin.AttemptsDetailPage(t.Context(), dependent.WorkItemID, "", 100)
 	if err != nil {

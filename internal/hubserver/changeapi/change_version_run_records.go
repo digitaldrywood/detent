@@ -18,14 +18,15 @@ import (
 var errNoChangeVersionRun = errors.New("change version has no source run")
 
 type PreparedVersionRun struct {
-	authority VersionRunAuthority
-	attempt   leasestore.Attempt
-	event     eventstore.Event
-	lease     leasestore.Lease
-	workItem  corestore.WorkItem
-	diff      *leasestore.AttemptDiff
-	sessionID int64
-	machineID string
+	authority      VersionRunAuthority
+	attempt        leasestore.Attempt
+	event          eventstore.Event
+	lease          leasestore.Lease
+	workItem       corestore.WorkItem
+	diff           *leasestore.AttemptDiff
+	currentVersion *tracker.ChangeVersion
+	sessionID      int64
+	machineID      string
 }
 
 func (s *VersionPublication) PrepareChangeVersionRun(ctx context.Context, scope hubscope.NativeScope, change tracker.ChangeRequest, request tracker.PublishChangeVersion) (*PreparedVersionRun, error) {
@@ -107,6 +108,7 @@ func (s *VersionPublication) PrepareChangeVersionRun(ctx context.Context, scope 
 		if currentVersion.ID != change.CurrentVersion || currentVersion.HeadSHA != request.HeadSHA || currentVersion.BaseSHA != request.BaseSHA || currentVersion.BaseSHA == currentVersion.HeadSHA {
 			return nil, s.deps.ExecutionConflict("Version source must match the publishing attempt's persisted final diff")
 		}
+		prepared.currentVersion = &currentVersion
 	}
 	payload, err := content.Event(ctx, event)
 	if err != nil {

@@ -16,13 +16,6 @@ func (e *nativeExecution) publicationOutcome() string {
 	return ""
 }
 
-func (e *nativeExecution) uploadedEvidenceIDs() []string {
-	if !e.ownsIssueCompletion() || e.preparedOutcome != "succeeded" {
-		return nil
-	}
-	return mergeEvidenceIDs(nil, e.uploadedEvidence)
-}
-
 func mergeEvidenceIDs(previous, supplied []string) []string {
 	ids := append(slices.Clone(previous), supplied...)
 	slices.Sort(ids)
