@@ -2571,6 +2571,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			upgradePostTruncateStderr := openServiceLogFixture(t, upgradeErrPath)
 			upgradePostTruncatePayload := strings.Repeat("p", 64) + "PRE-TRUNCATE-016"
 			postTruncateSuffix := "-POST-TRUNC"
+			duringPublishSuffix := "-DURING-PUB"
 			if _, err := upgradePostTruncateStderr.WriteString(upgradePostTruncatePayload); err != nil {
 				t.Fatal(err)
 			}
@@ -2581,11 +2582,16 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 					_, err := upgradePostTruncateStderr.WriteString(postTruncateSuffix)
 					return err
 				},
+				onCompactAfterPublish: func(string) error {
+					_, err := upgradePostTruncateStderr.WriteString(duringPublishSuffix)
+					return err
+				},
 			}
 			if err := postTruncateLog.retain(logRotation{MaxSizeBytes: int64(upgradeMaxSize), MaxBackups: upgradeMaxBackups}); err != nil {
 				t.Fatalf("post-truncate compact retain() error = %v", err)
 			}
 			postTruncateLog.onCompactAfterTruncate = nil
+			postTruncateLog.onCompactAfterPublish = nil
 			if err := postTruncateLog.retain(logRotation{MaxSizeBytes: int64(upgradeMaxSize), MaxBackups: upgradeMaxBackups}); err != nil {
 				t.Fatalf("post-truncate follow-up retain() error = %v", err)
 			}
@@ -2596,8 +2602,9 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(postTruncateActive) > upgradeMaxSize || !strings.HasSuffix(string(postTruncateActive), postTruncateSuffix) {
-				t.Fatalf("post-truncate active err = %q (len %d), want <=%d ending with %q", string(postTruncateActive), len(postTruncateActive), upgradeMaxSize, postTruncateSuffix)
+			wantPostPublishSuffix := postTruncateSuffix + duringPublishSuffix
+			if len(postTruncateActive) > upgradeMaxSize || !strings.HasSuffix(string(postTruncateActive), wantPostPublishSuffix) {
+				t.Fatalf("post-truncate active err = %q (len %d), want <=%d ending with %q", string(postTruncateActive), len(postTruncateActive), upgradeMaxSize, wantPostPublishSuffix)
 			}
 			assertUnmarkedBackupsPreserved("after post-truncate compact write")
 
@@ -2708,6 +2715,69 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			}
 			assertServiceLogText(t, upgradeErrPath, ":oldINFO")
 			assertUnmarkedBackupsPreserved("after 8-byte prefix-matching interrupted compact recovery")
+
+			publishInterruptStderr := openServiceLogFixture(t, upgradeErrPath)
+			if _, err := publishInterruptStderr.WriteString("prefix-INFO:old"); err != nil {
+				t.Fatal(err)
+			}
+			var publishedSnapshotName string
+			publishInterruptErr := errors.New("simulated stop after combined compact marker publish")
+			publishInterruptLog := &serviceLog{
+				path:   upgradeErrPath,
+				stream: publishInterruptStderr,
+				onCompactAfterTruncate: func(string) error {
+					_, err := publishInterruptStderr.WriteString("INFO")
+					return err
+				},
+				onCompactAfterPublish: func(snapshotName string) error {
+					publishedSnapshotName = snapshotName
+					return publishInterruptErr
+				},
+			}
+			if err := publishInterruptLog.retain(logRotation{MaxSizeBytes: 8, MaxBackups: upgradeMaxBackups}); !errors.Is(err, publishInterruptErr) {
+				t.Fatalf("post-publish interrupted compact retain() error = %v, want %v", err, publishInterruptErr)
+			}
+			if err := errors.Join(publishInterruptLog.close(), publishInterruptStderr.Close()); err != nil {
+				t.Fatal(err)
+			}
+			if publishedSnapshotName == "" {
+				t.Fatal("expected published combined compact snapshot before interruption")
+			}
+			assertServiceLogText(t, upgradeErrPath, "INFO")
+			if _, err := os.Lstat(compactMarkerPath); err != nil {
+				t.Fatalf("compact marker missing after post-publish interruption: %v", err)
+			}
+			publishedSnapshotPath := filepath.Join(upgradeLogDir, publishedSnapshotName)
+			if _, err := os.Lstat(publishedSnapshotPath); err != nil {
+				t.Fatalf("published combined snapshot missing after interruption: %v", err)
+			}
+			publishRecoverStderr := openServiceLogFixture(t, upgradeErrPath)
+			publishRecoverLog := &serviceLog{
+				path:   upgradeErrPath,
+				stream: publishRecoverStderr,
+			}
+			if err := publishRecoverLog.retain(logRotation{MaxSizeBytes: 8, MaxBackups: upgradeMaxBackups}); err != nil {
+				t.Fatalf("post-publish interrupted compact recovery retain() error = %v", err)
+			}
+			assertServiceLogText(t, upgradeErrPath, ":oldINFO")
+			if _, err := os.Lstat(compactMarkerPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("compact marker lstat after post-publish recovery = %v, want os.ErrNotExist", err)
+			}
+			if _, err := os.Lstat(publishedSnapshotPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("published combined snapshot lstat after recovery = %v, want os.ErrNotExist", err)
+			}
+			if _, err := publishRecoverStderr.WriteString("-next"); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, upgradeErrPath, ":oldINFO-next")
+			if err := publishRecoverLog.retain(logRotation{MaxSizeBytes: 8, MaxBackups: upgradeMaxBackups}); err != nil {
+				t.Fatalf("post-publish recovery follow-up retain() error = %v", err)
+			}
+			if err := errors.Join(publishRecoverLog.close(), publishRecoverStderr.Close()); err != nil {
+				t.Fatal(err)
+			}
+			assertServiceLogText(t, upgradeErrPath, "NFO-next")
+			assertUnmarkedBackupsPreserved("after 8-byte post-publish interrupted compact recovery")
 
 			preRotRoot := t.TempDir()
 			preRotConfigPath := filepath.Join(preRotRoot, "global.yaml")
