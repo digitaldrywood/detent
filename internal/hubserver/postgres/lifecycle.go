@@ -311,7 +311,7 @@ func concurrentIndexesInMigrationUp(migrationSQL string) []invalidMigrationIndex
 	upSQL := migrationUpSection(migrationSQL)
 	tokens := scanSQLTokens(upSQL)
 	var indexes []invalidMigrationIndex
-	for i := 0; i < len(tokens); i++ {
+	for i := range tokens {
 		if !isSQLKeyword(tokens[i], "create") {
 			continue
 		}
