@@ -656,6 +656,14 @@ func (a *WorkerArtifacts) resumeInstallStageStep(ctx context.Context, report *St
 			discardUpdateError(lock.Close())
 		}
 	}()
+	retireMismatchLock := func() error {
+		if lock == nil {
+			return nil
+		}
+		retireErr := retireStageLock(lock, lockPath)
+		lock = nil
+		return retireErr
+	}
 	lockInfo, err := lock.Stat()
 	if err != nil {
 		closeErr := a.closeStageChildScanLocked()
@@ -664,17 +672,14 @@ func (a *WorkerArtifacts) resumeInstallStageStep(ctx context.Context, report *St
 	}
 	if a.stageChildLockInfo == nil || !os.SameFile(a.stageChildLockInfo, lockInfo) {
 		closeErr := a.closeStageChildScanLocked()
+		retireErr := retireMismatchLock()
 		report.SkippedForeign++
-		lockState.markPassRemainingGen(genID)
-		return closeErr
-	}
-	retireMismatchLock := func() error {
-		if lock == nil {
-			return nil
+		if retireErr != nil {
+			lockState.markPassRemainingGen(genID)
+			return errors.Join(closeErr, retireErr)
 		}
-		retireErr := retireStageLock(lock, lockPath)
-		lock = nil
-		return retireErr
+		lockState.disqualifyLockCandidate(genID)
+		return closeErr
 	}
 	missing, mismatch, err := a.verifyStageChildIdentityLocked()
 	if missing {
