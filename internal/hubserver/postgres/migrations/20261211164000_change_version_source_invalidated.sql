@@ -58,7 +58,7 @@ CREATE TRIGGER queue_entries_bump_claim_watermark
 ALTER TABLE queue_entries ADD COLUMN list_state TEXT GENERATED ALWAYS AS (lower(btrim(state))) STORED;
 ALTER TABLE queue_entries ADD COLUMN list_lane INTEGER GENERATED ALWAYS AS (CASE WHEN lower(btrim(state))='merging' THEN 0 WHEN lower(btrim(state))='rework' THEN 1 WHEN lower(btrim(state))='in progress' THEN 2 ELSE 3 END) STORED;
 ALTER TABLE queue_entries ADD COLUMN dispatch_wait_since TIMESTAMPTZ;
-ALTER TABLE queue_entries ADD COLUMN list_wait_hour BIGINT GENERATED ALWAYS AS (floor(extract(epoch from (dispatch_wait_since AT TIME ZONE 'UTC')) / 3600)::bigint) STORED;
+ALTER TABLE queue_entries ADD COLUMN list_wait_minute BIGINT GENERATED ALWAYS AS (floor(extract(epoch from (dispatch_wait_since AT TIME ZONE 'UTC')) / 60)::bigint) STORED;
 
 UPDATE queue_entries q
 SET dispatch_wait_since = f.dispatch_wait_since
@@ -79,27 +79,27 @@ CREATE INDEX queue_entries_org_shortlist_seek_idx ON queue_entries (
  work_item_id
 ) WHERE scope = project_id;
 
-CREATE INDEX queue_entries_org_wait_hour_seek_idx ON queue_entries (
+CREATE INDEX queue_entries_org_wait_minute_seek_idx ON queue_entries (
  organization_id,
- list_wait_hour,
+ list_wait_minute,
  list_lane,
  list_priority,
  created_at,
  list_rank,
  project_id,
  work_item_id
-) WHERE scope = project_id AND list_wait_hour IS NOT NULL;
+) WHERE scope = project_id AND list_wait_minute IS NOT NULL;
 
-CREATE INDEX queue_entries_org_wait_hour_state_seek_idx ON queue_entries (
+CREATE INDEX queue_entries_org_wait_minute_state_seek_idx ON queue_entries (
  organization_id,
  list_state,
- list_wait_hour,
+ list_wait_minute,
  list_priority,
  created_at,
  list_rank,
  project_id,
  work_item_id
-) WHERE scope = project_id AND list_wait_hour IS NOT NULL;
+) WHERE scope = project_id AND list_wait_minute IS NOT NULL;
 
 CREATE INDEX queue_entries_org_state_seek_idx ON queue_entries (
  organization_id,
@@ -132,10 +132,10 @@ DROP INDEX IF EXISTS issue_claim_facts_org_dispatch_wait_idx;
 DROP INDEX IF EXISTS issue_labels_org_label_seek_idx;
 ALTER TABLE issue_labels DROP COLUMN IF EXISTS list_label;
 DROP INDEX IF EXISTS queue_entries_org_state_seek_idx;
-DROP INDEX IF EXISTS queue_entries_org_wait_hour_state_seek_idx;
-DROP INDEX IF EXISTS queue_entries_org_wait_hour_seek_idx;
+DROP INDEX IF EXISTS queue_entries_org_wait_minute_state_seek_idx;
+DROP INDEX IF EXISTS queue_entries_org_wait_minute_seek_idx;
 DROP INDEX IF EXISTS queue_entries_org_shortlist_seek_idx;
-ALTER TABLE queue_entries DROP COLUMN IF EXISTS list_wait_hour;
+ALTER TABLE queue_entries DROP COLUMN IF EXISTS list_wait_minute;
 ALTER TABLE queue_entries DROP COLUMN IF EXISTS dispatch_wait_since;
 ALTER TABLE queue_entries DROP COLUMN IF EXISTS list_lane;
 ALTER TABLE queue_entries DROP COLUMN IF EXISTS list_state;

@@ -405,7 +405,7 @@ func TestRankedCandidateShortlistPlanGuard(t *testing.T) {
 		if _, err := admin.ExecContext(ctx, `UPDATE issues SET native_created_at = $1 WHERE organization_id = $2 AND project_id = 'prj_plan_01' AND native_id = 'wi_prj_plan_01_49'`, now.Add(-2*time.Minute), org); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := admin.ExecContext(ctx, `UPDATE queue_entries SET created_at = $1 WHERE organization_id = $2 AND project_id = 'prj_plan_01' AND work_item_id = 'wi_prj_plan_01_49'`, now.Add(-2*time.Minute), org); err != nil {
+		if _, err := admin.ExecContext(ctx, `UPDATE queue_entries SET created_at = $1, dispatch_wait_since = $2 WHERE organization_id = $3 AND project_id = 'prj_plan_01' AND work_item_id = 'wi_prj_plan_01_49'`, now.Add(-2*time.Minute), now.Add(-96*time.Hour), org); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := admin.ExecContext(ctx, `UPDATE issue_claim_facts SET dispatch_wait_since = $1 WHERE organization_id = $2 AND project_id = 'prj_plan_01' AND work_item_id = 'wi_prj_plan_01_50'`, now.Add(-120*time.Hour), org); err != nil {
@@ -414,7 +414,7 @@ func TestRankedCandidateShortlistPlanGuard(t *testing.T) {
 		if _, err := admin.ExecContext(ctx, `UPDATE issues SET native_created_at = $1 WHERE organization_id = $2 AND project_id = 'prj_plan_01' AND native_id = 'wi_prj_plan_01_50'`, now.Add(-1*time.Minute), org); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := admin.ExecContext(ctx, `UPDATE queue_entries SET created_at = $1 WHERE organization_id = $2 AND project_id = 'prj_plan_01' AND work_item_id = 'wi_prj_plan_01_50'`, now.Add(-1*time.Minute), org); err != nil {
+		if _, err := admin.ExecContext(ctx, `UPDATE queue_entries SET created_at = $1, dispatch_wait_since = $2 WHERE organization_id = $3 AND project_id = 'prj_plan_01' AND work_item_id = 'wi_prj_plan_01_50'`, now.Add(-1*time.Minute), now.Add(-120*time.Hour), org); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE issue_claim_facts, issues`); err != nil {
@@ -691,6 +691,9 @@ func TestRankedCandidateShortlistPlanGuard(t *testing.T) {
 		if _, err := admin.ExecContext(ctx, `UPDATE issue_claim_facts SET dispatch_wait_since = $1 WHERE organization_id = $2`, now.Add(-96*time.Hour), org); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := admin.ExecContext(ctx, `UPDATE queue_entries SET dispatch_wait_since = $1 WHERE organization_id = $2`, now.Add(-96*time.Hour), org); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE issue_claim_facts, queue_entries`); err != nil {
 			t.Fatal(err)
 		}
@@ -864,6 +867,76 @@ func TestRankedCandidateShortlistPlanGuard(t *testing.T) {
 		if len(ageStatePage.Items) != 1 || ageStatePage.Items[0].WorkItemID != "wi_prj_plan_01_200" {
 			t.Fatalf("aged+state winner = %+v, want wi_prj_plan_01_200", ageStatePage.Items)
 		}
+		if _, err := admin.ExecContext(ctx, `UPDATE issues SET workflow_state_name = 'Todo' WHERE organization_id = $1 AND project_id = 'prj_plan_01' AND native_id IN ('wi_prj_plan_01_1','wi_prj_plan_01_200')`, org); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `UPDATE queue_entries SET state = 'Todo' WHERE organization_id = $1 AND project_id = 'prj_plan_01' AND work_item_id IN ('wi_prj_plan_01_1','wi_prj_plan_01_200')`, org); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `INSERT INTO issue_labels(organization_id,project_id,work_item_id,label) VALUES($1,'prj_plan_01','wi_prj_plan_01_1','aged_urgent'),($1,'prj_plan_01','wi_prj_plan_01_200','aged_urgent') ON CONFLICT DO NOTHING`, org); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_, _ = admin.ExecContext(ctx, `DELETE FROM issue_labels WHERE organization_id = $1 AND label = 'aged_urgent'`, org)
+		}()
+		var agedLabelPage claimstore.RankedShortlistPage
+		if err := repo.ReadTenant(ctx, org, corestore.Serving, func(r tenantstore.Reader) error {
+			var err error
+			agedLabelPage, err = r.RankedCandidateShortlist(ctx, claimstore.RankedShortlistQuery{
+				RunnerID:             "run_plan",
+				TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
+				ExcludeTargetProject: true,
+				RankCutoffOnly:       true,
+				LabelPriority:        []string{"aged_urgent"},
+				AvailableAt:          now,
+				Limit:                1,
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(agedLabelPage.Items) != 1 || agedLabelPage.Items[0].WorkItemID != "wi_prj_plan_01_200" {
+			t.Fatalf("aged+label winner = %+v, want wi_prj_plan_01_200", agedLabelPage.Items)
+		}
+		cutoff := now.Add(30 * time.Minute)
+		if _, err := admin.ExecContext(ctx, `UPDATE issue_claim_facts f SET dispatch_wait_since = CASE WHEN i.number BETWEEN 101 AND 200 THEN $1::timestamptz ELSE $2::timestamptz END FROM issues i
+			WHERE f.organization_id = $3 AND i.organization_id = f.organization_id AND i.project_id = f.project_id AND i.native_id = f.work_item_id`, cutoff.Add(-24*time.Hour-15*time.Minute), cutoff.Add(-23*time.Hour-45*time.Minute), org); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `UPDATE queue_entries q SET dispatch_wait_since = CASE WHEN i.number BETWEEN 101 AND 200 THEN $1::timestamptz ELSE $2::timestamptz END FROM issues i
+			WHERE q.organization_id = $3 AND i.organization_id = q.organization_id AND i.project_id = q.project_id AND i.native_id = q.work_item_id`, cutoff.Add(-24*time.Hour-15*time.Minute), cutoff.Add(-23*time.Hour-45*time.Minute), org); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE issue_claim_facts, queue_entries`); err != nil {
+			t.Fatal(err)
+		}
+		runPlanCheck(t, claimstore.RankedShortlistQuery{
+			RunnerID:             "run_plan",
+			TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
+			ExcludeTargetProject: true,
+			RankCutoffOnly:       true,
+			AvailableAt:          cutoff,
+			Limit:                32,
+		}, 200, 200, 5000)
+		if _, err := admin.ExecContext(ctx, `UPDATE issue_claim_facts f SET dispatch_wait_since = CASE WHEN i.number BETWEEN 101 AND 200 THEN $1::timestamptz ELSE $2::timestamptz END FROM issues i
+			WHERE f.organization_id = $3 AND i.organization_id = f.organization_id AND i.project_id = f.project_id AND i.native_id = f.work_item_id`, now.Add(-78*time.Hour), now.Add(-18*time.Hour), org); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `UPDATE queue_entries q SET dispatch_wait_since = CASE WHEN i.number BETWEEN 101 AND 200 THEN $1::timestamptz ELSE $2::timestamptz END FROM issues i
+			WHERE q.organization_id = $3 AND i.organization_id = q.organization_id AND i.project_id = q.project_id AND i.native_id = q.work_item_id`, now.Add(-78*time.Hour), now.Add(-18*time.Hour), org); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE issue_claim_facts, queue_entries`); err != nil {
+			t.Fatal(err)
+		}
+		runPlanCheck(t, claimstore.RankedShortlistQuery{
+			RunnerID:             "run_plan",
+			TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_40", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_40_1"},
+			ExcludeTargetProject: true,
+			RankCutoffOnly:       true,
+			AvailableAt:          now,
+			Limit:                32,
+		}, 200, 200, 5000)
 	})
 
 	t.Run("cutover_aged_item_selected_ahead_of_unaged", func(t *testing.T) {
