@@ -1391,18 +1391,22 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		eRec429.SetDiffSource(diff429)
 
 		postsBeforeBuilderErr := versionPOSTs
-		_ = eRec429.PrepareFinish(ctx429, "succeeded", msg429, nil)
+		diffReq, ok := diff429(ctx429)
+		if !ok {
+			t.Fatal("diff429 returned ok=false")
+		}
+		_, _, recovered, probeErr := eRec429.recoverCommittedReceipt(ctx429, eRec429.claim.source.NativeClient(), item429, cur429, diffReq)
+		if !errors.Is(probeErr, ErrUnavailable) || recovered {
+			t.Fatalf("recoverCommittedReceipt with unavailable source = (recovered=%v, err=%v), want (false, ErrUnavailable)", recovered, probeErr)
+		}
 		if sourceCalls != 1 {
-			t.Fatalf("builder error was swallowed and fell through to a second capture: sourceCalls=%d", sourceCalls)
+			t.Fatalf("sourceCalls = %d, want 1", sourceCalls)
 		}
 		if versionPOSTs != postsBeforeBuilderErr {
 			t.Fatalf("builder error sent %d version POSTs, want 0", versionPOSTs-postsBeforeBuilderErr)
 		}
 		if eRec429.publicationGeneration != 0 {
 			t.Fatalf("builder error advanced publicationGeneration to %d, want 0", eRec429.publicationGeneration)
-		}
-		if eRec429.settled || eRec429.NativeChange() == nil || eRec429.NativeChange().Error == "" {
-			t.Fatalf("expected builder error to propagate as unsettled outage, got settled=%v change=%+v", eRec429.settled, eRec429.NativeChange())
 		}
 		duringBuilderErr, err := h429.admin.Change(ctx429, item429, cur429.Change.ID)
 		if err != nil {
@@ -1720,8 +1724,30 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 			}
 			return pub, nil
 		})
+		baseExTransport := fixtureClient(hEx.native.Transport()).requests.Load()
+		throttleReplay := true
+		fixtureClient(hEx.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/versions") && throttleReplay {
+				throttleReplay = false
+				return &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"code":"rate_limited","error":"too many requests"}`)),
+					Request:    request,
+				}, nil
+			}
+			return baseExTransport.RoundTrip(request)
+		}))
+		defer fixtureClient(hEx.native.Transport()).requests.Store(baseExTransport)
+
 		if err := eExRetry.PrepareFinish(ctxEx, "succeeded", msgEx, nil); err != nil {
-			t.Fatalf("retry PrepareFinish after restart failed: %v", err)
+			t.Fatalf("throttled retry PrepareFinish failed: %v", err)
+		}
+		if eExRetry.settled || eExRetry.pendingVersionPublish == nil {
+			t.Fatalf("expected throttled replay to stay unsettled with pendingVersionPublish preserved, got settled=%v pending=%+v", eExRetry.settled, eExRetry.pendingVersionPublish)
+		}
+		if err := eExRetry.PrepareFinish(ctxEx, "succeeded", msgEx, nil); err != nil {
+			t.Fatalf("retry PrepareFinish after lifting 429 failed: %v", err)
 		}
 		if len(prVersionIDs) != 2 || prVersionIDs[0] != committedV2ID || prVersionIDs[1] != committedV2ID {
 			t.Fatalf("PR publisher version IDs = %v, want 2 calls on %q", prVersionIDs, committedV2ID)

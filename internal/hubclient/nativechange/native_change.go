@@ -437,6 +437,14 @@ func (e *nativeExecution) buildPublishChangeVersionRequest(ctx context.Context, 
 	return request, nil
 }
 
+func publishVersionError(err error) error {
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) && apiErr.Status == http.StatusTooManyRequests {
+		return fmt.Errorf("publish version: %w: %s", ErrUnavailable, err.Error())
+	}
+	return fmt.Errorf("publish version: %w", err)
+}
+
 func (e *nativeExecution) recoverCommittedReceipt(ctx context.Context, client *api.NativeClient, item tracker.NativeWorkItemID, detail tracker.ChangeDetail, diff tracker.AttemptDiffRequest) (tracker.ChangeVersion, bool, bool, error) {
 	changeID := detail.Change.ID
 	if changeID == "" || detail.Change.CurrentVersion == "" {
@@ -480,15 +488,10 @@ func (e *nativeExecution) recoverCommittedReceipt(ctx context.Context, client *a
 	version, err := client.PublishChangeVersion(ctx, item, changeID, req)
 	if err != nil {
 		var apiErr *api.APIError
-		if errors.As(err, &apiErr) {
-			if apiErr.Status == http.StatusConflict && apiErr.Code == "revision_conflict" {
-				return tracker.ChangeVersion{}, false, false, nil
-			}
-			if apiErr.Status == http.StatusTooManyRequests {
-				return tracker.ChangeVersion{}, false, false, fmt.Errorf("publish version: %w: %s", ErrUnavailable, err.Error())
-			}
+		if errors.As(err, &apiErr) && apiErr.Status == http.StatusConflict && apiErr.Code == "revision_conflict" {
+			return tracker.ChangeVersion{}, false, false, nil
 		}
-		return tracker.ChangeVersion{}, false, false, fmt.Errorf("publish version: %w", err)
+		return tracker.ChangeVersion{}, false, false, publishVersionError(err)
 	}
 	e.lastVersionPublish = &checkpoint.PendingVersionPublish{ChangeID: changeID, Request: req}
 	e.publicationGeneration++
@@ -513,10 +516,11 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 		request := e.pendingVersionPublish.Request
 		version, err := client.PublishChangeVersion(ctx, item, changeID, request)
 		if err != nil {
+			err = publishVersionError(err)
 			if !nativeTransportUnavailable(err) {
 				e.pendingVersionPublish = nil
 			}
-			return "", false, fmt.Errorf("publish version: %w", err)
+			return "", false, err
 		}
 		e.lastVersionPublish = &checkpoint.PendingVersionPublish{ChangeID: changeID, Request: request}
 		e.pendingVersionPublish = nil
@@ -587,10 +591,11 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 	e.pendingVersionPublish = &checkpoint.PendingVersionPublish{ChangeID: changeID, Request: request}
 	version, err := client.PublishChangeVersion(ctx, item, changeID, request)
 	if err != nil {
+		err = publishVersionError(err)
 		if !nativeTransportUnavailable(err) {
 			e.pendingVersionPublish = nil
 		}
-		return "", false, fmt.Errorf("publish version: %w", err)
+		return "", false, err
 	}
 	e.lastVersionPublish = &checkpoint.PendingVersionPublish{ChangeID: changeID, Request: request}
 	e.pendingVersionPublish = nil
