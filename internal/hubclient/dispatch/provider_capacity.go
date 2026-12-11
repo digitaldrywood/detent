@@ -216,7 +216,6 @@ func (s *Scheduler) claimPreviewCandidates(ctx context.Context, request orchestr
 					return claim.Result{Degraded: degraded}, err
 				}
 			}
-			claimAttempted = true
 			claimRequest.ProviderCandidates = nil
 			claimRequest.WorkItemID = ""
 			lease, err, admitted := s.claimPreviewCandidate(ctx, request, source, claimRequest, connector.Issue{})
