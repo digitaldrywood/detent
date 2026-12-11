@@ -14,6 +14,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/internal/hubdeps"
@@ -570,6 +571,16 @@ func TestWaitForRunnerChangesDrainAndReleaseTransition(t *testing.T) {
 	if replayed.Changes[1].OccupiedSlots != 0 || replayed.Changes[1].VerifiedRunningRelease != "0.210.0" || !slices.Contains(replayed.Changes[1].ChangedFields, "verified_running_release") {
 		t.Fatalf("second change = %+v, want occupied_slots=0 release=0.210.0 changed_fields containing verified_running_release", replayed.Changes[1])
 	}
+	var releaseDeltaOccupied *int
+	if err := h.Admin.QueryRowContext(t.Context(),
+		`SELECT occupied_slots FROM runner_change_deltas WHERE organization_id=$1 AND sequence=$2`,
+		string(h.Primary), replayed.Changes[1].Sequence,
+	).Scan(&releaseDeltaOccupied); err != nil {
+		t.Fatal(err)
+	}
+	if releaseDeltaOccupied != nil {
+		t.Fatalf("verified_running_release delta occupied_slots = %d, want NULL (INV-18 no write-tx lease recount)", *releaseDeltaOccupied)
+	}
 
 	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
 		id, err := w.RunnerIdentity(t.Context(), r1.runnerID)
@@ -1074,8 +1085,11 @@ func TestWaitForRunnerChangesResyncAfterGapAndExpiry(t *testing.T) {
 	if floorAfterMutation != 0 {
 		t.Fatalf("replay_floor after inline runner mutation = %d, want 0 (INV-18 background maintenance only)", floorAfterMutation)
 	}
+	var trimmedFirst int
 	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Background, func(w tenantstore.Writer) error {
-		return w.TrimRunnerChangeDeltas(t.Context())
+		var trimErr error
+		trimmedFirst, trimErr = w.TrimRunnerChangeDeltas(t.Context(), 512)
+		return trimErr
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1087,8 +1101,78 @@ func TestWaitForRunnerChangesResyncAfterGapAndExpiry(t *testing.T) {
 	if err := h.Admin.QueryRowContext(t.Context(), `SELECT count(*) FROM runner_change_deltas WHERE organization_id=$1 AND sequence<=5`, string(h.Primary)).Scan(&remainingOld); err != nil {
 		t.Fatal(err)
 	}
-	if floorAfterTrim != 5 || remainingOld != 0 {
-		t.Fatalf("after background trim: replay_floor=%d remaining_old=%d, want 5 and 0", floorAfterTrim, remainingOld)
+	if trimmedFirst != 5 || floorAfterTrim != 5 || remainingOld != 0 {
+		t.Fatalf("after background trim: trimmed=%d replay_floor=%d remaining_old=%d, want 5, 5, 0", trimmedFirst, floorAfterTrim, remainingOld)
+	}
+
+	if _, err := h.Admin.ExecContext(t.Context(),
+		`INSERT INTO runner_change_sequences(organization_id,sequence,replay_floor) VALUES($1,2200,5)
+		 ON CONFLICT(organization_id) DO UPDATE SET sequence=2200,replay_floor=5`,
+		string(h.Primary),
+	); err != nil {
+		t.Fatal(err)
+	}
+	for seq := int64(6); seq <= 85; seq++ {
+		if _, err := h.Admin.ExecContext(t.Context(),
+			`INSERT INTO runner_change_deltas(organization_id,sequence,runner_id,routing_state,changed_fields,occurred_at)
+			 VALUES($1,$2,$3,'active','routing_state',$4)
+			 ON CONFLICT(organization_id,sequence) DO NOTHING`,
+			string(h.Primary), seq, r1.runnerID, clk.Now(),
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const batchLimit = 32
+	prevFloor := int64(5)
+	batches := 0
+	for {
+		var deleted int
+		if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Background, func(w tenantstore.Writer) error {
+			var trimErr error
+			deleted, trimErr = w.TrimRunnerChangeDeltas(t.Context(), batchLimit)
+			return trimErr
+		}); err != nil {
+			t.Fatal(err)
+		}
+		batches++
+		var floor int64
+		if err := h.Admin.QueryRowContext(t.Context(), `SELECT replay_floor FROM runner_change_sequences WHERE organization_id=$1`, string(h.Primary)).Scan(&floor); err != nil {
+			t.Fatal(err)
+		}
+		if deleted > 0 && floor <= prevFloor {
+			t.Fatalf("batch %d deleted=%d did not advance replay_floor (prev=%d got=%d)", batches, deleted, prevFloor, floor)
+		}
+		prevFloor = floor
+		if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+			id, err := w.RunnerIdentity(t.Context(), r1.runnerID)
+			if err != nil {
+				return err
+			}
+			if id.State == "draining" {
+				id.State = "active"
+			} else {
+				id.State = "draining"
+			}
+			return w.UpdateRunnerRouting(t.Context(), id.Revision, id)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if deleted < batchLimit {
+			break
+		}
+		if batches > 10 {
+			t.Fatalf("retention catch-up did not converge after %d batches", batches)
+		}
+	}
+	if batches != 3 || prevFloor != 85 {
+		t.Fatalf("retention catch-up batches=%d final replay_floor=%d, want 3 and 85", batches, prevFloor)
+	}
+	var remainingBacklog int
+	if err := h.Admin.QueryRowContext(t.Context(), `SELECT count(*) FROM runner_change_deltas WHERE organization_id=$1 AND sequence<=85`, string(h.Primary)).Scan(&remainingBacklog); err != nil {
+		t.Fatal(err)
+	}
+	if remainingBacklog != 0 {
+		t.Fatalf("remaining backlog after catch-up = %d, want 0", remainingBacklog)
 	}
 }
 
@@ -1493,17 +1577,20 @@ func TestWaitForRunnerChangesExpiredLandingLeaseRenewal(t *testing.T) {
 		t.Fatal(err)
 	}
 	spanning := decodeRunnerWaitMCPResult(t, spanningReply)
-	if len(spanning.Changes) != 2 {
-		t.Fatalf("spanning expired+renew = %+v, want 2 changes (drain to 0 then renew to 1)", spanning)
+	if !spanning.ResyncRequired || spanning.ResyncReason != "history_gap" || spanning.Cursor == "" || len(spanning.Changes) != 0 {
+		t.Fatalf("spanning expired+renew = %+v, want resync_required=true reason=history_gap", spanning)
 	}
-	if spanning.Changes[0].OccupiedSlots != 0 || !slices.Contains(spanning.Changes[0].ChangedFields, "occupied_slots") {
-		t.Fatalf("first change = %+v, want occupied_slots=0", spanning.Changes[0])
+	afterSpanningReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID},
+		Cursor:         spanning.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if spanning.Changes[1].OccupiedSlots != 1 || !slices.Contains(spanning.Changes[1].ChangedFields, "occupied_slots") {
-		t.Fatalf("second change = %+v, want occupied_slots=1", spanning.Changes[1])
-	}
-	if spanning.Changes[0].Sequence >= spanning.Changes[1].Sequence {
-		t.Fatalf("sequences = %d, %d; want strictly increasing", spanning.Changes[0].Sequence, spanning.Changes[1].Sequence)
+	afterSpanning := decodeRunnerWaitMCPResult(t, afterSpanningReply)
+	if afterSpanning.ResyncRequired || len(afterSpanning.Changes) != 0 {
+		t.Fatalf("after spanning resync = %+v, want idle", afterSpanning)
 	}
 
 	fromExpiredReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
@@ -1531,17 +1618,20 @@ func TestWaitForRunnerChangesExpiredLandingLeaseRenewal(t *testing.T) {
 		t.Fatal(err)
 	}
 	claimAfterExpiry := decodeRunnerWaitMCPResult(t, claimAfterExpiryReply)
-	if len(claimAfterExpiry.Changes) != 2 {
-		t.Fatalf("claim different item after lease expiry = %+v, want 2 changes (drain to 0 then claim to 1)", claimAfterExpiry)
+	if !claimAfterExpiry.ResyncRequired || claimAfterExpiry.ResyncReason != "history_gap" || claimAfterExpiry.Cursor == "" || len(claimAfterExpiry.Changes) != 0 {
+		t.Fatalf("claim different item after lease expiry = %+v, want resync_required=true reason=history_gap", claimAfterExpiry)
 	}
-	if claimAfterExpiry.Changes[0].OccupiedSlots != 0 || !slices.Contains(claimAfterExpiry.Changes[0].ChangedFields, "occupied_slots") {
-		t.Fatalf("first change after expiry+claim = %+v, want occupied_slots=0", claimAfterExpiry.Changes[0])
+	afterClaimResyncReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r1.runnerID},
+		Cursor:         claimAfterExpiry.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if claimAfterExpiry.Changes[1].OccupiedSlots != 1 || !slices.Contains(claimAfterExpiry.Changes[1].ChangedFields, "occupied_slots") {
-		t.Fatalf("second change after expiry+claim = %+v, want occupied_slots=1", claimAfterExpiry.Changes[1])
-	}
-	if claimAfterExpiry.Changes[0].Sequence >= claimAfterExpiry.Changes[1].Sequence {
-		t.Fatalf("sequences after expiry+claim = %d, %d; want strictly increasing", claimAfterExpiry.Changes[0].Sequence, claimAfterExpiry.Changes[1].Sequence)
+	afterClaimResync := decodeRunnerWaitMCPResult(t, afterClaimResyncReply)
+	if afterClaimResync.ResyncRequired || len(afterClaimResync.Changes) != 0 {
+		t.Fatalf("after expiry+claim resync = %+v, want idle", afterClaimResync)
 	}
 
 	r2 := seedWaitRunner(t, h, "expired_two_slots", 4, "0.210.0")
@@ -1864,9 +1954,178 @@ func TestWaitForRunnerChangesZeroCapacityLandingBatchGrouping(t *testing.T) {
 		t.Fatal(err)
 	}
 	reclaimReplay := decodeRunnerWaitMCPResult(t, reclaimReplayReply)
-	if reclaimReplay.ResyncRequired || len(reclaimReplay.Changes) != 2 ||
-		reclaimReplay.Changes[0].OccupiedSlots != 1 || !slices.Contains(reclaimReplay.Changes[0].ChangedFields, "occupied_slots") ||
-		reclaimReplay.Changes[1].OccupiedSlots != 2 || !slices.Contains(reclaimReplay.Changes[1].ChangedFields, "occupied_slots") {
-		t.Fatalf("replay after reclaim grouping + ordinary claim = %+v, want occupied_slots 1 then 2 without resync", reclaimReplay)
+	if !reclaimReplay.ResyncRequired || reclaimReplay.ResyncReason != "history_gap" || reclaimReplay.Cursor == "" || len(reclaimReplay.Changes) != 0 {
+		t.Fatalf("replay after reclaim grouping + ordinary claim = %+v, want resync_required=true reason=history_gap", reclaimReplay)
+	}
+
+	r2 := seedWaitRunner(t, h, "landing_group_link_2", 4, "0.210.0")
+	var linkItem1, linkItem2 corestore.WorkItem
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		merging := "Merging"
+		var err error
+		linkItem1, err = w.CreateWorkItem(t.Context(), corestore.WorkItem{
+			OrganizationID:    h.Primary,
+			ProjectID:         h.Project,
+			NativeID:          "wi_link_group_406",
+			Number:            406,
+			Revision:          1,
+			Title:             "Example link group item 406",
+			WorkflowStateName: &merging,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+			LastActivityAt:    now,
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := w.Claim(t.Context(), leasestore.Claim{
+			IssueID:          linkItem1.ID,
+			ExpectedRevision: linkItem1.Revision,
+			MachineID:        string(r2.machineID),
+			RunnerID:         r2.runnerID,
+			SessionID:        "landing/batch-link/a",
+			LeaseID:          "lease_link_group_1",
+			TTL:              10 * time.Minute,
+		}); err != nil {
+			return err
+		}
+		linkItem2, err = w.CreateWorkItem(t.Context(), corestore.WorkItem{
+			OrganizationID:    h.Primary,
+			ProjectID:         h.Project,
+			NativeID:          "wi_link_group_407",
+			Number:            407,
+			Revision:          1,
+			Title:             "Example link group item 407",
+			WorkflowStateName: &merging,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+			LastActivityAt:    now,
+		})
+		if err != nil {
+			return err
+		}
+		_, err = w.Claim(t.Context(), leasestore.Claim{
+			IssueID:          linkItem2.ID,
+			ExpectedRevision: linkItem2.Revision,
+			MachineID:        string(r2.machineID),
+			RunnerID:         r2.runnerID,
+			SessionID:        "landing/batch-link/b",
+			LeaseID:          "lease_link_group_2",
+			TTL:              10 * time.Minute,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedChange := func(changeID, versionID string, workItemID tracker.NativeWorkItemID) {
+		t.Helper()
+		if _, err := h.Admin.ExecContext(t.Context(),
+			`WITH chg AS (
+			  INSERT INTO change_requests(organization_id,project_id,work_item_id,id,title,current_version_id,created_at,updated_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes)
+			  VALUES($1,$2,$3,$4,'Example link change',$5,$6,$6,$7,$8,1,1)
+			  RETURNING organization_id,project_id,id
+			)
+			INSERT INTO change_versions(organization_id,id,change_id,project_id,number,head_sha,base_sha,merge_base_sha,repository,policy_revision_id,actor_kind,actor_principal_id,external_provider,external_id,external_url,created_at,payload_object_key,payload_sha256,payload_bytes,payload_content_bytes)
+			SELECT chg.organization_id,$5,chg.id,chg.project_id,1,$9,$9,$9,'owner/repository',$10,'runner',$11,'','','',$6,$7,$8,1,1 FROM chg`,
+			string(h.Primary), string(h.Project), string(workItemID), changeID, versionID, now, blobKey, digest, strings.Repeat("e", 40), policyID, r2.runnerID,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedChange("chg_link_group_406", "ver_link_group_406", linkItem1.NativeID)
+	seedChange("chg_link_group_407", "ver_link_group_407", linkItem2.NativeID)
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.LinkIssue(t.Context(), eventstore.Link{
+			OrganizationID: h.Primary,
+			ProjectID:      h.Project,
+			WorkItemID:     linkItem1.NativeID,
+			ChangeID:       "chg_link_group_406",
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	linkBootReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r2.runnerID},
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cLink0 := decodeRunnerWaitMCPResult(t, linkBootReply)
+
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		return w.LinkIssue(t.Context(), eventstore.Link{
+			OrganizationID: h.Primary,
+			ProjectID:      h.Project,
+			WorkItemID:     linkItem2.NativeID,
+			ChangeID:       "chg_link_group_407",
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	afterLinkReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r2.runnerID},
+		Cursor:         cLink0.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterLink := decodeRunnerWaitMCPResult(t, afterLinkReply)
+	if afterLink.ResyncRequired || len(afterLink.Changes) != 1 || afterLink.Changes[0].OccupiedSlots != 1 || !slices.Contains(afterLink.Changes[0].ChangedFields, "occupied_slots") {
+		t.Fatalf("after linking second grouped Change = %+v, want occupied_slots=1", afterLink)
+	}
+
+	seedRunnerActiveLease(t, h, r2, 408, "lease_link_ordinary_3")
+
+	linkThenClaimReplayReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r2.runnerID},
+		Cursor:         cLink0.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkThenClaim := decodeRunnerWaitMCPResult(t, linkThenClaimReplayReply)
+	if !linkThenClaim.ResyncRequired || linkThenClaim.ResyncReason != "history_gap" || linkThenClaim.Cursor == "" || len(linkThenClaim.Changes) != 0 {
+		t.Fatalf("replay across Change link (2->1) + ordinary claim (1->2) = %+v, want resync_required=true reason=history_gap", linkThenClaim)
+	}
+	afterLinkResyncReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r2.runnerID},
+		Cursor:         linkThenClaim.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterLinkResync := decodeRunnerWaitMCPResult(t, afterLinkResyncReply)
+	if afterLinkResync.ResyncRequired || len(afterLinkResync.Changes) != 0 {
+		t.Fatalf("after Change-link resync = %+v, want idle", afterLinkResync)
+	}
+
+	if err := h.Repository.WriteTenant(t.Context(), h.Primary, corestore.Serving, func(w tenantstore.Writer) error {
+		cur, err := w.WorkItem(t.Context(), h.Project, linkItem2.NativeID)
+		if err != nil {
+			return err
+		}
+		todo := "Todo"
+		cur.WorkflowStateName = &todo
+		_, err = w.UpdateWorkItem(t.Context(), cur)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	afterLaneReply, err := waitMCPCallWithContext(t.Context(), h.Handler(), mcpPath, token, operatortool.WaitForChangesArguments{
+		RunnerIDs:      []string{r2.runnerID},
+		Cursor:         afterLinkResync.Cursor,
+		TimeoutSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterLane := decodeRunnerWaitMCPResult(t, afterLaneReply)
+	if afterLane.ResyncRequired || len(afterLane.Changes) != 1 || afterLane.Changes[0].OccupiedSlots != 3 || !slices.Contains(afterLane.Changes[0].ChangedFields, "occupied_slots") {
+		t.Fatalf("after moving grouped Merging item to Todo = %+v, want occupied_slots=3", afterLane)
 	}
 }

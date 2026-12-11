@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -195,17 +196,17 @@ func hasUnrecordedSnapshotGap(rec runnerstore.WaitRunnerRecord, hasRec bool, now
 	return false
 }
 
-func deltaNextAvailability(rec runnerstore.WaitRunnerRecord, hasRec bool, d runnerstore.ChangeDelta) time.Time {
+func deltaNextAvailability(rec runnerstore.WaitRunnerRecord, hasRec bool, routingState string, occurredAt time.Time) time.Time {
 	if !hasRec {
 		return time.Time{}
 	}
 	deltaRec := rec
-	if d.State.RoutingState == "outside_hours" {
+	if routingState == "outside_hours" {
 		deltaRec.State = "active"
 	} else {
-		deltaRec.State = d.State.RoutingState
+		deltaRec.State = routingState
 	}
-	return deltaRec.NextAvailabilityTransition(d.OccurredAt)
+	return deltaRec.NextAvailabilityTransition(occurredAt)
 }
 
 func availabilityGapMissed(rec runnerstore.WaitRunnerRecord, nextWindowUnix int64, now time.Time, hasDiff bool) bool {
@@ -604,6 +605,22 @@ func (s *Service) checkRunnerWaitForChanges(
 		}
 
 		workingStates = slices.Clone(cursorStates)
+		workingReleases := make([]string, len(canonicalIDs))
+		releaseUnknown := make([]bool, len(canonicalIDs))
+		for i := range canonicalIDs {
+			key := workingStates[i].VerifiedReleaseKey
+			switch {
+			case key == "":
+				workingReleases[i] = ""
+			case key == workpage.RunnerReleaseDigest(currentObserved[i].VerifiedRunningRelease):
+				workingReleases[i] = currentObserved[i].VerifiedRunningRelease
+			case !strings.HasPrefix(key, "h:"):
+				workingReleases[i] = key
+			default:
+				releaseUnknown[i] = true
+			}
+		}
+		hadDelta := make([]bool, len(canonicalIDs))
 		if since < head.Sequence {
 			limit := min(pageSize, corestore.MaxPageSize)
 			deltas, err := reader.RunnerChangeDeltas(ctx, since, head.Sequence, canonicalIDs, limit)
@@ -611,9 +628,13 @@ func (s *Service) checkRunnerWaitForChanges(
 				return err
 			}
 			futureScheduleChanges := make(map[string]int)
+			futureOccupiedChanges := make(map[string]int)
 			for _, d := range deltas {
 				if slices.Contains(d.ChangedFields, "availability_schedule") {
 					futureScheduleChanges[d.RunnerID]++
+				}
+				if slices.Contains(d.ChangedFields, "occupied_slots") {
+					futureOccupiedChanges[d.RunnerID]++
 				}
 			}
 			for _, d := range deltas {
@@ -631,10 +652,52 @@ func (s *Service) checkRunnerWaitForChanges(
 				if isScheduleDelta {
 					futureScheduleChanges[d.RunnerID]--
 				}
-				diff := diffWaitState(workingStates[idx], d.State)
+				isOccupiedDelta := slices.Contains(d.ChangedFields, "occupied_slots")
+				if isOccupiedDelta {
+					futureOccupiedChanges[d.RunnerID]--
+				}
+				isOccupiedRevived := slices.Contains(d.ChangedFields, "occupied_slots_revived")
+
+				nextObs := runnerstore.ObservedState{
+					ConnectionStatus:       workingStates[idx].ConnectionStatus,
+					RoutingState:           workingStates[idx].RoutingState,
+					OccupiedSlots:          workingStates[idx].OccupiedSlots,
+					ConfiguredSlots:        workingStates[idx].ConfiguredSlots,
+					VerifiedRunningRelease: workingReleases[idx],
+				}
+				if d.ConnectionStatus != nil {
+					nextObs.ConnectionStatus = *d.ConnectionStatus
+				}
+				if d.RoutingState != nil {
+					nextObs.RoutingState = *d.RoutingState
+				}
+				if d.ConfiguredSlots != nil {
+					nextObs.ConfiguredSlots = *d.ConfiguredSlots
+				}
+				if d.VerifiedRunningRelease != nil {
+					nextObs.VerifiedRunningRelease = *d.VerifiedRunningRelease
+					releaseUnknown[idx] = false
+				}
+				if d.OccupiedSlots != nil {
+					nextObs.OccupiedSlots = *d.OccupiedSlots
+				} else if isOccupiedDelta {
+					if futureOccupiedChanges[d.RunnerID] > 0 || len(deltas) == limit {
+						resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
+						changes = []operatortool.RunnerChange{}
+						break
+					}
+					if isOccupiedRevived && workingStates[idx].OccupiedSlots >= currentObserved[idx].OccupiedSlots {
+						resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
+						changes = []operatortool.RunnerChange{}
+						break
+					}
+					nextObs.OccupiedSlots = currentObserved[idx].OccupiedSlots
+				}
+
+				diff := diffWaitState(workingStates[idx], nextObs)
 				if hasUnrecordedTimeTransition(diff, d.ChangedFields) ||
-					workingStates[idx].OccupiedSlots-d.State.OccupiedSlots > 1 ||
-					(hasRec && connectionStatusGap(rec, workingStates[idx].ConnectionStatus, d.State.ConnectionStatus, d.OccurredAt)) {
+					workingStates[idx].OccupiedSlots-nextObs.OccupiedSlots > 1 ||
+					(hasRec && connectionStatusGap(rec, workingStates[idx].ConnectionStatus, nextObs.ConnectionStatus, d.OccurredAt)) {
 					resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
 					changes = []operatortool.RunnerChange{}
 					break
@@ -646,31 +709,38 @@ func (s *Service) checkRunnerWaitForChanges(
 						changes = []operatortool.RunnerChange{}
 						break
 					}
-					nextWindowAt = nextWindowUnix(deltaNextAvailability(rec, hasRec, d))
-				} else if workingStates[idx].RoutingState != d.State.RoutingState {
+					nextWindowAt = nextWindowUnix(deltaNextAvailability(rec, hasRec, nextObs.RoutingState, d.OccurredAt))
+				} else if workingStates[idx].RoutingState != nextObs.RoutingState {
 					if futureScheduleChanges[d.RunnerID] > 0 || (len(deltas) == limit && hasRec && len(rec.Availability.Windows) > 0) {
 						resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
 						changes = []operatortool.RunnerChange{}
 						break
 					}
-					nextWindowAt = nextWindowUnix(deltaNextAvailability(rec, hasRec, d))
+					nextWindowAt = nextWindowUnix(deltaNextAvailability(rec, hasRec, nextObs.RoutingState, d.OccurredAt))
 				}
 				if len(diff) == 0 {
 					workingStates[idx].NextWindowAt = nextWindowAt
 					since = d.Sequence
 					continue
 				}
-				nextState := toWaitState(d.State, time.Time{})
+				if releaseUnknown[idx] {
+					resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
+					changes = []operatortool.RunnerChange{}
+					break
+				}
+				nextState := toWaitState(nextObs, time.Time{})
 				nextState.NextWindowAt = nextWindowAt
 				workingStates[idx] = nextState
+				workingReleases[idx] = nextObs.VerifiedRunningRelease
+				hadDelta[idx] = true
 				changes = append(changes, operatortool.RunnerChange{
 					RunnerID:               d.RunnerID,
 					Sequence:               d.Sequence,
-					ConnectionStatus:       d.State.ConnectionStatus,
-					RoutingState:           d.State.RoutingState,
-					OccupiedSlots:          d.State.OccupiedSlots,
-					ConfiguredSlots:        d.State.ConfiguredSlots,
-					VerifiedRunningRelease: d.State.VerifiedRunningRelease,
+					ConnectionStatus:       nextObs.ConnectionStatus,
+					RoutingState:           nextObs.RoutingState,
+					OccupiedSlots:          nextObs.OccupiedSlots,
+					ConfiguredSlots:        nextObs.ConfiguredSlots,
+					VerifiedRunningRelease: nextObs.VerifiedRunningRelease,
 					ChangedFields:          diff,
 				})
 				since = d.Sequence
@@ -684,7 +754,8 @@ func (s *Service) checkRunnerWaitForChanges(
 			for i, id := range canonicalIDs {
 				rec, hasRec := recordByID[id]
 				diff := diffWaitState(workingStates[i], currentObserved[i])
-				if (hasRec && availabilityGapMissed(rec, workingStates[i].NextWindowAt, now, len(diff) > 0)) ||
+				if (len(diff) > 0 && hadDelta[i]) ||
+					(hasRec && availabilityGapMissed(rec, workingStates[i].NextWindowAt, now, len(diff) > 0)) ||
 					hasUnrecordedSnapshotGap(rec, hasRec, now, workingStates[i], currentObserved[i], diff) {
 					resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
 					changes = []operatortool.RunnerChange{}

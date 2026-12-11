@@ -148,8 +148,8 @@ func (s *session) PruneHostValidationSessions(ctx context.Context, cutoff time.T
 	return runnerfleet.PruneHostValidationSessions(ctx, s.transactionHandle(), cutoff, limit)
 }
 
-func (s *session) TrimRunnerChangeDeltas(ctx context.Context) error {
-	return runnerfleet.TrimRunnerChangeDeltas(ctx, s.transactionHandle(), s.readOnly)
+func (s *session) TrimRunnerChangeDeltas(ctx context.Context, limit int) (int, error) {
+	return runnerfleet.TrimRunnerChangeDeltas(ctx, s.transactionHandle(), s.readOnly, limit)
 }
 
 func (s *session) RunnerUpdateRequest(ctx context.Context, requestID string) (runnerstore.UpdateRequestRecord, error) {
@@ -185,12 +185,7 @@ func (s *session) ReplaceRunnerUpdateObservation(ctx context.Context, runnerID s
 	if err != nil {
 		return err
 	}
-	fields, err := runnerfleet.ReplaceRunnerUpdateObservationTracked(ctx, s.transactionHandle(), identity, runnerID, observation, s.flushesBoardDeltas && !s.readOnly)
-	if err != nil {
-		return err
-	}
-	s.markRunnerChanged(runnerID, fields...)
-	return nil
+	return runnerfleet.ReplaceRunnerUpdateObservationTracked(ctx, s.transactionHandle(), identity, runnerID, observation, s.activeRunnerChangeTracker())
 }
 
 func (s *session) SetRunnerUrgentUpdate(ctx context.Context, expectedRevision int64, requestID string, now time.Time) error {
@@ -476,7 +471,9 @@ func (s *session) AssignRunnerLease(ctx context.Context, row runnerstore.LeaseAs
 	if err := runnerfleet.AssignRunnerLease(ctx, s.transactionHandle(), s.readOnly, s.heartbeatIdentity(ctx), row); err != nil {
 		return err
 	}
-	s.markRunnerChanged(row.RunnerID, "occupied_slots")
+	if t := s.activeRunnerChangeTracker(); t != nil {
+		t.MarkOccupiedSlots(row.RunnerID, false)
+	}
 	return nil
 }
 
@@ -485,19 +482,16 @@ func (s *session) UpdateRunnerIdentity(ctx context.Context, row runnerstore.Iden
 }
 
 func (s *session) UpdateRunnerRouting(ctx context.Context, expectedRevision int64, row runnerstore.Identity) error {
-	fields, err := runnerfleet.UpdateRunnerRoutingTracked(ctx, s.transactionHandle(), expectedRevision, row, s.changeClock(), s.flushesBoardDeltas && !s.readOnly)
-	if err != nil {
-		return err
-	}
-	s.markRunnerChanged(row.RunnerID, fields...)
-	return nil
+	return runnerfleet.UpdateRunnerRoutingTracked(ctx, s.transactionHandle(), expectedRevision, row, s.changeClock(), s.activeRunnerChangeTracker())
 }
 
 func (s *session) RemoveRunnerIdentity(ctx context.Context, id string, at time.Time) error {
 	if err := runnerfleet.RemoveRunnerIdentity(ctx, s.transactionHandle(), id, at); err != nil {
 		return err
 	}
-	s.markRunnerChanged(id, "connection_status")
+	if t := s.activeRunnerChangeTracker(); t != nil {
+		t.MarkConnectionStatus(id, "", "revoked")
+	}
 	return nil
 }
 
@@ -561,12 +555,6 @@ func (s *session) activeRunnerChangeTracker() *runnerfleet.ChangeTracker {
 		return &s.runnerChanges
 	}
 	return nil
-}
-
-func (s *session) markRunnerChanged(runnerID string, fields ...string) {
-	if s.flushesBoardDeltas && !s.readOnly && len(fields) > 0 {
-		s.runnerChanges.Mark(runnerID, fields...)
-	}
 }
 
 func (s *session) flushRunnerDeltas(ctx context.Context) (bool, error) {

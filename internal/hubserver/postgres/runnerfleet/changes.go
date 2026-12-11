@@ -21,40 +21,112 @@ import (
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
-const runnerDeltaRetention = 2048
+const (
+	runnerDeltaRetention         = 2048
+	runnerDeltaDefaultPruneBatch = 512
+)
+
+type runnerDeltaEntry struct {
+	connectionStatus       *string
+	priorConnectionStatus  *string
+	routingState           *string
+	configuredSlots        *int
+	verifiedRunningRelease *string
+	occupiedInvalidated    bool
+	occupiedRevived        bool
+	scheduleChanged        bool
+	fields                 []string
+}
+
+func (e *runnerDeltaEntry) addField(field string) {
+	if field != "" && !slices.Contains(e.fields, field) {
+		e.fields = append(e.fields, field)
+	}
+}
 
 type ChangeTracker struct {
-	changes       map[string][]string
-	prior         map[string]runnerstore.ObservedState
-	revivedLeases map[string]map[string]struct{}
+	entries map[string]*runnerDeltaEntry
 }
 
-func (t *ChangeTracker) MarkPrior(runnerID string, state runnerstore.ObservedState) {
+func (t *ChangeTracker) entry(runnerID string) *runnerDeltaEntry {
 	if runnerID == "" {
-		return
+		return nil
 	}
-	if t.prior == nil {
-		t.prior = make(map[string]runnerstore.ObservedState)
+	if t.entries == nil {
+		t.entries = make(map[string]*runnerDeltaEntry)
 	}
-	if _, exists := t.prior[runnerID]; !exists {
-		t.prior[runnerID] = state
+	e := t.entries[runnerID]
+	if e == nil {
+		e = &runnerDeltaEntry{}
+		t.entries[runnerID] = e
 	}
+	return e
 }
 
-func (t *ChangeTracker) Mark(runnerID string, fields ...string) {
-	if runnerID == "" {
+func (t *ChangeTracker) MarkConnectionStatus(runnerID, priorStatus, nextStatus string) {
+	e := t.entry(runnerID)
+	if e == nil || nextStatus == "" {
 		return
 	}
-	if t.changes == nil {
-		t.changes = make(map[string][]string)
+	if priorStatus != "" && e.priorConnectionStatus == nil {
+		v := priorStatus
+		e.priorConnectionStatus = &v
 	}
-	existing := t.changes[runnerID]
-	for _, field := range fields {
-		if field != "" && !slices.Contains(existing, field) {
-			existing = append(existing, field)
-		}
+	v := nextStatus
+	e.connectionStatus = &v
+	e.addField("connection_status")
+}
+
+func (t *ChangeTracker) MarkRoutingState(runnerID, routingState string) {
+	e := t.entry(runnerID)
+	if e == nil || routingState == "" {
+		return
 	}
-	t.changes[runnerID] = existing
+	v := routingState
+	e.routingState = &v
+	e.addField("routing_state")
+}
+
+func (t *ChangeTracker) MarkConfiguredSlots(runnerID string, configuredSlots int) {
+	e := t.entry(runnerID)
+	if e == nil {
+		return
+	}
+	v := configuredSlots
+	e.configuredSlots = &v
+	e.addField("configured_slots")
+}
+
+func (t *ChangeTracker) MarkAvailabilitySchedule(runnerID string) {
+	e := t.entry(runnerID)
+	if e == nil {
+		return
+	}
+	e.scheduleChanged = true
+	e.addField("availability_schedule")
+}
+
+func (t *ChangeTracker) MarkVerifiedRelease(runnerID, release string) {
+	e := t.entry(runnerID)
+	if e == nil {
+		return
+	}
+	v := release
+	e.verifiedRunningRelease = &v
+	e.addField("verified_running_release")
+}
+
+func (t *ChangeTracker) MarkOccupiedSlots(runnerID string, revived bool) {
+	e := t.entry(runnerID)
+	if e == nil {
+		return
+	}
+	e.occupiedInvalidated = true
+	e.addField("occupied_slots")
+	if revived {
+		e.occupiedRevived = true
+		e.addField("occupied_slots_revived")
+	}
 }
 
 func (t *ChangeTracker) resolveLeaseRunner(ctx context.Context, tx pgcore.Transaction, leaseID string, runnerID *string) string {
@@ -70,23 +142,14 @@ func (t *ChangeTracker) resolveLeaseRunner(ctx context.Context, tx pgcore.Transa
 
 func (t *ChangeTracker) MarkLeaseRunner(ctx context.Context, tx pgcore.Transaction, leaseID string, runnerID *string) {
 	if id := t.resolveLeaseRunner(ctx, tx, leaseID, runnerID); id != "" {
-		t.Mark(id, "occupied_slots")
+		t.MarkOccupiedSlots(id, false)
 	}
 }
 
 func (t *ChangeTracker) MarkRevivedLease(ctx context.Context, tx pgcore.Transaction, leaseID string, runnerID *string) {
-	id := t.resolveLeaseRunner(ctx, tx, leaseID, runnerID)
-	if id == "" {
-		return
+	if id := t.resolveLeaseRunner(ctx, tx, leaseID, runnerID); id != "" {
+		t.MarkOccupiedSlots(id, true)
 	}
-	t.Mark(id, "occupied_slots")
-	if t.revivedLeases == nil {
-		t.revivedLeases = make(map[string]map[string]struct{})
-	}
-	if t.revivedLeases[id] == nil {
-		t.revivedLeases[id] = make(map[string]struct{})
-	}
-	t.revivedLeases[id][leaseID] = struct{}{}
 }
 
 func (t *ChangeTracker) MarkMutatedLease(ctx context.Context, tx pgcore.Transaction, operation, leaseID string, runnerID *string, wasExpired bool, prevLanding, nextLanding int64) {
@@ -115,88 +178,138 @@ func (t *ChangeTracker) MarkClaimedLease(ctx context.Context, tx pgcore.Transact
 		}
 		revived = hasExpired
 	}
-	if revived {
-		t.MarkRevivedLease(ctx, tx, leaseID, &runnerID)
+	t.MarkOccupiedSlots(runnerID, revived)
+	return nil
+}
+
+func (t *ChangeTracker) MarkIssueLandingLeaseRunner(ctx context.Context, tx pgcore.Transaction, issueID int64, now time.Time) error {
+	var runnerID string
+	err := tx.DB.QueryRow(ctx,
+		`SELECT COALESCE(l.runner_id, a.runner_id, '')
+		 FROM leases l
+		 LEFT JOIN runner_lease_assignments a ON a.organization_id=l.organization_id AND a.lease_id=l.lease_id
+		 WHERE l.organization_id=$1 AND l.issue_id=$2 AND l.released_at IS NULL AND l.expires_at>$3 AND l.landing_capacity=0 AND l.session_id LIKE 'landing/%'
+		 LIMIT 1`,
+		tx.Organization, issueID, now,
+	).Scan(&runnerID)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
-	t.Mark(runnerID, "occupied_slots")
+	if err != nil {
+		return pgcore.MapError(ctx, err)
+	}
+	if runnerID != "" {
+		t.MarkOccupiedSlots(runnerID, false)
+	}
 	return nil
+}
+
+func (t *ChangeTracker) MarkWorkItemLandingLeaseRunner(ctx context.Context, tx pgcore.Transaction, projectID tracker.ProjectID, workItemID tracker.NativeWorkItemID, now time.Time) error {
+	var runnerID string
+	err := tx.DB.QueryRow(ctx,
+		`SELECT COALESCE(l.runner_id, a.runner_id, '')
+		 FROM issues i
+		 JOIN leases l ON l.organization_id=i.organization_id AND l.issue_id=i.id
+		 LEFT JOIN runner_lease_assignments a ON a.organization_id=l.organization_id AND a.lease_id=l.lease_id
+		 WHERE i.organization_id=$1 AND i.project_id=$2 AND i.native_id=$3
+		   AND l.released_at IS NULL AND l.expires_at>$4 AND l.landing_capacity=0 AND l.session_id LIKE 'landing/%'
+		 LIMIT 1`,
+		tx.Organization, projectID, workItemID, now,
+	).Scan(&runnerID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return pgcore.MapError(ctx, err)
+	}
+	if runnerID != "" {
+		t.MarkOccupiedSlots(runnerID, false)
+	}
+	return nil
+}
+
+func (t *ChangeTracker) MarkChangeLandingLeaseRunners(ctx context.Context, tx pgcore.Transaction, projectID tracker.ProjectID, changeID string, now time.Time) error {
+	rows, err := tx.DB.Query(ctx,
+		`SELECT DISTINCT COALESCE(l.runner_id, a.runner_id, '')
+		 FROM change_issue_links link
+		 JOIN issues i ON i.organization_id=link.organization_id AND i.project_id=link.project_id AND i.native_id=link.work_item_id
+		 JOIN leases l ON l.organization_id=i.organization_id AND l.issue_id=i.id
+		 LEFT JOIN runner_lease_assignments a ON a.organization_id=l.organization_id AND a.lease_id=l.lease_id
+		 WHERE link.organization_id=$1 AND link.project_id=$2 AND link.change_id=$3
+		   AND l.released_at IS NULL AND l.expires_at>$4 AND l.landing_capacity=0 AND l.session_id LIKE 'landing/%'`,
+		tx.Organization, projectID, changeID, now,
+	)
+	if err != nil {
+		return pgcore.MapError(ctx, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var runnerID string
+		if err := rows.Scan(&runnerID); err != nil {
+			return pgcore.MapError(ctx, err)
+		}
+		if runnerID != "" {
+			t.MarkOccupiedSlots(runnerID, false)
+		}
+	}
+	return pgcore.MapError(ctx, rows.Err())
 }
 
 func (t *ChangeTracker) MarkTokenRunner(ctx context.Context, tx pgcore.Transaction, tokenID string) {
 	var runnerID string
 	if err := tx.DB.QueryRow(ctx, `SELECT runner_id FROM runner_identities WHERE organization_id=$1 AND token_id=$2`, tx.Organization, tokenID).Scan(&runnerID); err == nil && runnerID != "" {
-		t.Mark(runnerID, "connection_status")
+		t.MarkConnectionStatus(runnerID, "", "revoked")
 	}
 }
 
 func (t *ChangeTracker) Flush(ctx context.Context, tx pgcore.Transaction, now time.Time) (bool, error) {
-	if len(t.changes) == 0 {
+	if len(t.entries) == 0 {
 		return false, nil
 	}
-	ids := make([]string, 0, len(t.changes))
-	for id := range t.changes {
+	ids := make([]string, 0, len(t.entries))
+	for id := range t.entries {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
-	records, err := RunnerWaitRecords(ctx, tx, ids, now)
-	if err != nil {
-		return false, err
-	}
-	byID := make(map[string]runnerstore.WaitRunnerRecord, len(records))
-	for _, rec := range records {
-		byID[rec.RunnerID] = rec
-	}
 	var head int64
 	wrote := false
 	for _, id := range ids {
-		rec, ok := byID[id]
-		if !ok {
+		e := t.entries[id]
+		if e == nil || len(e.fields) == 0 {
 			continue
 		}
-		obs, _ := rec.Observe(now)
-		fields := slices.Clone(t.changes[id])
+		if e.priorConnectionStatus != nil && e.connectionStatus != nil && *e.priorConnectionStatus != *e.connectionStatus && *e.connectionStatus == "online" {
+			priorDelta := runnerstore.ChangeDelta{
+				RunnerID:         id,
+				ConnectionStatus: e.priorConnectionStatus,
+				ChangedFields:    []string{"connection_status"},
+				OccurredAt:       now,
+			}
+			if err := insertRunnerChangeDelta(ctx, tx, priorDelta, &head); err != nil {
+				return false, err
+			}
+		}
+		fields := slices.Clone(e.fields)
 		slices.Sort(fields)
-		if revived := t.revivedLeases[id]; len(revived) > 0 {
-			priorRec := rec
-			priorRec.Leases = make([]runnerstore.WaitRunnerLease, 0, len(rec.Leases))
-			for _, lease := range rec.Leases {
-				if _, skip := revived[lease.LeaseID]; !skip {
-					priorRec.Leases = append(priorRec.Leases, lease)
-				}
-			}
-			priorObs, _ := priorRec.Observe(now)
-			if len(runnerstore.DiffObservedState(priorObs, obs)) == 0 {
-				continue
-			}
-			if priorObs.OccupiedSlots < obs.OccupiedSlots {
-				if err := insertRunnerChangeDelta(ctx, tx, id, priorObs, []string{"occupied_slots"}, now, &head); err != nil {
-					return false, err
-				}
-			}
+		delta := runnerstore.ChangeDelta{
+			RunnerID:               id,
+			ConnectionStatus:       e.connectionStatus,
+			RoutingState:           e.routingState,
+			ConfiguredSlots:        e.configuredSlots,
+			VerifiedRunningRelease: e.verifiedRunningRelease,
+			ChangedFields:          fields,
+			OccurredAt:             now,
 		}
-		if prior, hasPrior := t.prior[id]; hasPrior {
-			if len(runnerstore.DiffObservedState(prior, obs)) == 0 {
-				continue
-			}
-			if prior.ConnectionStatus != obs.ConnectionStatus && obs.ConnectionStatus == "online" {
-				if err := insertRunnerChangeDelta(ctx, tx, id, prior, []string{"connection_status"}, now, &head); err != nil {
-					return false, err
-				}
-			}
-		}
-		if err := insertRunnerChangeDelta(ctx, tx, id, obs, fields, now, &head); err != nil {
+		if err := insertRunnerChangeDelta(ctx, tx, delta, &head); err != nil {
 			return false, err
 		}
 		wrote = true
 	}
-	t.changes = nil
-	t.prior = nil
-	t.revivedLeases = nil
+	t.entries = nil
 	return wrote, nil
 }
 
-func insertRunnerChangeDelta(ctx context.Context, tx pgcore.Transaction, runnerID string, obs runnerstore.ObservedState, fields []string, now time.Time, head *int64) error {
+func insertRunnerChangeDelta(ctx context.Context, tx pgcore.Transaction, delta runnerstore.ChangeDelta, head *int64) error {
 	if err := tx.DB.QueryRow(ctx,
 		`INSERT INTO runner_change_sequences(organization_id,sequence,replay_floor) VALUES($1,1,0)
 		 ON CONFLICT(organization_id) DO UPDATE SET sequence=runner_change_sequences.sequence+1
@@ -208,16 +321,19 @@ func insertRunnerChangeDelta(ctx context.Context, tx pgcore.Transaction, runnerI
 	if _, err := tx.DB.Exec(ctx,
 		`INSERT INTO runner_change_deltas(organization_id,sequence,runner_id,connection_status,routing_state,occupied_slots,configured_slots,verified_running_release,changed_fields,occurred_at)
 		 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-		tx.Organization, *head, runnerID, obs.ConnectionStatus, obs.RoutingState, obs.OccupiedSlots, obs.ConfiguredSlots, obs.VerifiedRunningRelease, strings.Join(fields, ","), now,
+		tx.Organization, *head, delta.RunnerID, delta.ConnectionStatus, delta.RoutingState, delta.OccupiedSlots, delta.ConfiguredSlots, delta.VerifiedRunningRelease, strings.Join(delta.ChangedFields, ","), delta.OccurredAt,
 	); err != nil {
 		return pgcore.MapError(ctx, err)
 	}
 	return nil
 }
 
-func TrimRunnerChangeDeltas(ctx context.Context, tx pgcore.Transaction, readOnly bool) error {
+func TrimRunnerChangeDeltas(ctx context.Context, tx pgcore.Transaction, readOnly bool, limit int) (int, error) {
 	if readOnly {
-		return viewstore.ErrInvalidView
+		return 0, viewstore.ErrInvalidView
+	}
+	if limit <= 0 {
+		limit = runnerDeltaDefaultPruneBatch
 	}
 	var head int64
 	err := tx.DB.QueryRow(ctx,
@@ -225,24 +341,24 @@ func TrimRunnerChangeDeltas(ctx context.Context, tx pgcore.Transaction, readOnly
 		tx.Organization, runnerDeltaRetention,
 	).Scan(&head)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		return 0, nil
 	}
 	if err != nil {
-		return pgcore.MapError(ctx, err)
+		return 0, pgcore.MapError(ctx, err)
 	}
-	return trimRunnerDeltas(ctx, tx, head)
+	return trimRunnerDeltas(ctx, tx, head, limit)
 }
 
-func trimRunnerDeltas(ctx context.Context, tx pgcore.Transaction, head int64) error {
+func trimRunnerDeltas(ctx context.Context, tx pgcore.Transaction, head int64, limit int) (int, error) {
 	if head <= runnerDeltaRetention {
-		return nil
+		return 0, nil
 	}
 	rows, err := tx.DB.Query(ctx,
-		`SELECT ctid,sequence FROM runner_change_deltas WHERE organization_id=$1 AND sequence>0 AND sequence<=$2 ORDER BY sequence LIMIT 32`,
-		tx.Organization, head-runnerDeltaRetention,
+		`SELECT ctid,sequence FROM runner_change_deltas WHERE organization_id=$1 AND sequence>0 AND sequence<=$2 ORDER BY sequence LIMIT $3`,
+		tx.Organization, head-runnerDeltaRetention, limit,
 	)
 	if err != nil {
-		return pgcore.MapError(ctx, err)
+		return 0, pgcore.MapError(ctx, err)
 	}
 	defer rows.Close()
 	var ctids []pgtype.TID
@@ -251,40 +367,40 @@ func trimRunnerDeltas(ctx context.Context, tx pgcore.Transaction, head int64) er
 		var id pgtype.TID
 		var seq int64
 		if err := rows.Scan(&id, &seq); err != nil {
-			return pgcore.MapError(ctx, err)
+			return 0, pgcore.MapError(ctx, err)
 		}
 		ctids = append(ctids, id)
 		floor = seq
 	}
 	if err := rows.Err(); err != nil {
-		return pgcore.MapError(ctx, err)
+		return 0, pgcore.MapError(ctx, err)
 	}
 	rows.Close()
 	if len(ctids) == 0 {
-		return nil
+		return 0, nil
 	}
 	if _, err := tx.DB.Exec(ctx, `DELETE FROM runner_change_deltas WHERE organization_id=$1 AND ctid=ANY($2::tid[])`, tx.Organization, ctids); err != nil {
-		return pgcore.MapError(ctx, err)
+		return 0, pgcore.MapError(ctx, err)
 	}
 	if _, err := tx.DB.Exec(ctx, `UPDATE runner_change_sequences SET replay_floor=GREATEST(replay_floor,$2) WHERE organization_id=$1`, tx.Organization, floor); err != nil {
-		return pgcore.MapError(ctx, err)
+		return 0, pgcore.MapError(ctx, err)
 	}
-	return nil
+	return len(ctids), nil
 }
 
-func ReplaceRunnerUpdateObservationTracked(ctx context.Context, tx pgcore.Transaction, identity runnerstore.Identity, runnerID string, observation *runnerauth.UpdateObservation, track bool) ([]string, error) {
+func ReplaceRunnerUpdateObservationTracked(ctx context.Context, tx pgcore.Transaction, identity runnerstore.Identity, runnerID string, observation *runnerauth.UpdateObservation, tracker *ChangeTracker) error {
 	var prevVersion string
 	var prevVerified bool
-	if track {
+	if tracker != nil {
 		if err := tx.DB.QueryRow(ctx, `SELECT running_version,running_verified_release FROM runner_update_observations WHERE organization_id=$1 AND runner_id=$2`, tx.Organization, runnerID).Scan(&prevVersion, &prevVerified); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return nil, pgcore.MapError(ctx, err)
+			return pgcore.MapError(ctx, err)
 		}
 	}
 	if err := ReplaceRunnerUpdateObservation(ctx, tx, identity, runnerID, observation); err != nil {
-		return nil, err
+		return err
 	}
-	if !track {
-		return nil, nil
+	if tracker == nil {
+		return nil
 	}
 	nextVersion := ""
 	nextVerified := false
@@ -293,9 +409,9 @@ func ReplaceRunnerUpdateObservationTracked(ctx context.Context, tx pgcore.Transa
 		nextVerified = true
 	}
 	if prevVerified != nextVerified || (nextVerified && prevVersion != nextVersion) {
-		return []string{"verified_running_release"}, nil
+		tracker.MarkVerifiedRelease(runnerID, nextVersion)
 	}
-	return nil, nil
+	return nil
 }
 
 func IdentityChangedFields(prevHeartbeat time.Time, prevState string, prevCapacity int64, next runnerstore.Identity) []string {
@@ -313,109 +429,159 @@ func IdentityChangedFields(prevHeartbeat time.Time, prevState string, prevCapaci
 	return fields
 }
 
+func runnerTokenStatus(ctx context.Context, tx pgcore.Transaction, tokenID string, fallbackCreatedAt time.Time) (bool, time.Time, *time.Time, error) {
+	var revoked bool
+	var createdAt time.Time
+	var expiresAt pgtype.Timestamptz
+	err := tx.DB.QueryRow(ctx, `SELECT revoked_at IS NOT NULL, created_at, expires_at FROM api_tokens WHERE organization_id=$1 AND id=$2`, tx.Organization, tokenID).Scan(&revoked, &createdAt, &expiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return true, fallbackCreatedAt, nil, nil
+	}
+	if err != nil {
+		return false, time.Time{}, nil, pgcore.MapError(ctx, err)
+	}
+	var expires *time.Time
+	if expiresAt.Valid {
+		t := expiresAt.Time
+		expires = &t
+	}
+	return revoked, createdAt, expires, nil
+}
+
+func runnerRoutingSnapshot(ctx context.Context, tx pgcore.Transaction, runnerID string) (string, int64, runnerstore.Availability, bool, error) {
+	var state string
+	var capacityLimit int64
+	var avail runnerstore.Availability
+	var windows, slotKeys []string
+	var slotValues []int64
+	err := tx.DB.QueryRow(ctx,
+		`SELECT r.state,r.capacity_limit,r.availability_timezone,r.availability_hard_deadline,
+		        ARRAY(SELECT window_spec FROM runner_availability_windows w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY position),
+		        ARRAY(SELECT slot_key FROM runner_availability_window_slots w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY slot_key),
+		        ARRAY(SELECT capacity FROM runner_availability_window_slots w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY slot_key)
+		 FROM runner_identities r
+		 WHERE r.organization_id=$1 AND r.runner_id=$2`,
+		tx.Organization, runnerID,
+	).Scan(&state, &capacityLimit, &avail.Timezone, &avail.HardDeadline, &windows, &slotKeys, &slotValues)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", 0, runnerstore.Availability{}, false, nil
+	}
+	if err != nil {
+		return "", 0, runnerstore.Availability{}, false, pgcore.MapError(ctx, err)
+	}
+	avail.Windows = windows
+	if len(slotKeys) > 0 {
+		avail.WindowSlots = make(map[string]int, len(slotKeys))
+		for i, key := range slotKeys {
+			avail.WindowSlots[key] = int(slotValues[i])
+		}
+	}
+	return state, capacityLimit, avail, true, nil
+}
+
+func recordIdentityChanges(ctx context.Context, tx pgcore.Transaction, prevHeartbeat, prevExpiresAt time.Time, prevRemovedAt *time.Time, prevState string, prevCapacity int64, row runnerstore.Identity, now time.Time, tracker *ChangeTracker) error {
+	if tracker == nil {
+		return nil
+	}
+	fields := IdentityChangedFields(prevHeartbeat, prevState, prevCapacity, row)
+	if len(fields) == 0 {
+		return nil
+	}
+	if slices.Contains(fields, "connection_status") {
+		credRevoked, credCreatedAt, credExpiresAt, err := runnerTokenStatus(ctx, tx, row.TokenID, row.CreatedAt)
+		if err != nil {
+			return err
+		}
+		priorStatus := runnerstore.ObserveConnectionStatus(prevHeartbeat, prevExpiresAt, prevRemovedAt, credRevoked, credCreatedAt, credExpiresAt, now)
+		nextStatus := runnerstore.ObserveConnectionStatus(row.LastHeartbeatAt, row.ExpiresAt, row.RemovedAt, credRevoked, credCreatedAt, credExpiresAt, now)
+		if priorStatus != nextStatus {
+			tracker.MarkConnectionStatus(row.RunnerID, priorStatus, nextStatus)
+		}
+	}
+	if slices.Contains(fields, "routing_state") || slices.Contains(fields, "configured_slots") {
+		_, _, avail, ok, err := runnerRoutingSnapshot(ctx, tx, row.RunnerID)
+		if err != nil {
+			return err
+		}
+		if ok {
+			routingState, configuredSlots := runnerstore.ObserveRouting(row.State, row.CapacityLimit, avail, now)
+			if slices.Contains(fields, "routing_state") {
+				tracker.MarkRoutingState(row.RunnerID, routingState)
+			}
+			if slices.Contains(fields, "configured_slots") {
+				tracker.MarkConfiguredSlots(row.RunnerID, configuredSlots)
+			}
+		}
+	}
+	return nil
+}
+
 func UpdateRunnerIdentityTracked(ctx context.Context, tx pgcore.Transaction, row runnerstore.Identity, now time.Time, tracker *ChangeTracker) error {
-	var prevHeartbeat time.Time
+	var prevHeartbeat, prevExpiresAt time.Time
+	var prevRemovedAt pgtype.Timestamptz
 	var prevState string
 	var prevCapacity int64
 	hasPrev := false
 	if tracker != nil {
-		err := tx.DB.QueryRow(ctx, `SELECT last_heartbeat_at,state,capacity_limit FROM runner_identities WHERE organization_id=$1 AND runner_id=$2`, tx.Organization, row.RunnerID).Scan(&prevHeartbeat, &prevState, &prevCapacity)
+		err := tx.DB.QueryRow(ctx, `SELECT last_heartbeat_at,expires_at,removed_at,state,capacity_limit FROM runner_identities WHERE organization_id=$1 AND runner_id=$2`, tx.Organization, row.RunnerID).Scan(&prevHeartbeat, &prevExpiresAt, &prevRemovedAt, &prevState, &prevCapacity)
 		if err == nil {
 			hasPrev = true
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return pgcore.MapError(ctx, err)
 		}
 	}
-	var fields []string
-	var prior *runnerstore.ObservedState
-	if hasPrev {
-		fields = IdentityChangedFields(prevHeartbeat, prevState, prevCapacity, row)
-		if slices.Contains(fields, "connection_status") {
-			records, err := RunnerWaitRecords(ctx, tx, []string{row.RunnerID}, now)
-			if err != nil {
-				return err
-			}
-			if len(records) == 1 {
-				obs, _ := records[0].Observe(now)
-				prior = &obs
-			}
-		}
-	}
 	if err := UpdateRunnerIdentity(ctx, tx, row); err != nil {
 		return err
 	}
-	if tracker != nil && hasPrev {
-		if prior != nil {
-			tracker.MarkPrior(row.RunnerID, *prior)
-		}
-		if len(fields) > 0 {
-			tracker.Mark(row.RunnerID, fields...)
-		}
+	if !hasPrev {
+		return nil
 	}
-	return nil
+	var removedAt *time.Time
+	if prevRemovedAt.Valid {
+		t := prevRemovedAt.Time
+		removedAt = &t
+	}
+	return recordIdentityChanges(ctx, tx, prevHeartbeat, prevExpiresAt, removedAt, prevState, prevCapacity, row, now, tracker)
 }
 
 func UpdateHeartbeatIdentityTracked(ctx context.Context, tx pgcore.Transaction, prev, row runnerstore.Identity, now time.Time, tracker *ChangeTracker) error {
-	var fields []string
-	var prior *runnerstore.ObservedState
-	if tracker != nil {
-		fields = IdentityChangedFields(prev.LastHeartbeatAt, prev.State, prev.CapacityLimit, row)
-		if slices.Contains(fields, "connection_status") {
-			records, err := RunnerWaitRecords(ctx, tx, []string{row.RunnerID}, now)
-			if err != nil {
-				return err
-			}
-			if len(records) == 1 {
-				obs, _ := records[0].Observe(now)
-				prior = &obs
-			}
-		}
-	}
 	if err := UpdateRunnerIdentity(ctx, tx, row); err != nil {
 		return err
 	}
-	if tracker != nil {
-		if prior != nil {
-			tracker.MarkPrior(row.RunnerID, *prior)
-		}
-		if len(fields) > 0 {
-			tracker.Mark(row.RunnerID, fields...)
-		}
-	}
-	return nil
+	return recordIdentityChanges(ctx, tx, prev.LastHeartbeatAt, prev.ExpiresAt, prev.RemovedAt, prev.State, prev.CapacityLimit, row, now, tracker)
 }
 
-func UpdateRunnerRoutingTracked(ctx context.Context, tx pgcore.Transaction, expectedRevision int64, row runnerstore.Identity, now time.Time, track bool) ([]string, error) {
-	var beforeRec runnerstore.WaitRunnerRecord
+func UpdateRunnerRoutingTracked(ctx context.Context, tx pgcore.Transaction, expectedRevision int64, row runnerstore.Identity, now time.Time, tracker *ChangeTracker) error {
+	var prevState string
+	var prevCapacity int64
+	var prevAvail runnerstore.Availability
 	hasPrev := false
-	if track {
-		records, err := RunnerWaitRecords(ctx, tx, []string{row.RunnerID}, now)
+	if tracker != nil {
+		var err error
+		prevState, prevCapacity, prevAvail, hasPrev, err = runnerRoutingSnapshot(ctx, tx, row.RunnerID)
 		if err != nil {
-			return nil, err
-		}
-		if len(records) == 1 {
-			beforeRec = records[0]
-			hasPrev = true
+			return err
 		}
 	}
 	if err := UpdateRunnerRouting(ctx, tx, expectedRevision, row); err != nil {
-		return nil, err
+		return err
 	}
-	if !track || !hasPrev {
-		return nil, nil
+	if tracker == nil || !hasPrev {
+		return nil
 	}
-	beforeObs, _ := beforeRec.Observe(now)
+	beforeRouting, beforeSlots := runnerstore.ObserveRouting(prevState, prevCapacity, prevAvail, now)
 	normalized := row.Normalized()
-	afterRec := beforeRec
-	afterRec.State = normalized.State
-	afterRec.CapacityLimit = normalized.CapacityLimit
-	afterRec.Availability = normalized.Availability
-	afterObs, _ := afterRec.Observe(now)
-	diff := runnerstore.DiffObservedState(beforeObs, afterObs)
-	if !availabilityEqual(beforeRec.Availability, normalized.Availability) {
-		diff = append(diff, "availability_schedule")
+	afterRouting, afterSlots := runnerstore.ObserveRouting(normalized.State, normalized.CapacityLimit, normalized.Availability, now)
+	if beforeRouting != afterRouting {
+		tracker.MarkRoutingState(row.RunnerID, afterRouting)
 	}
-	return diff, nil
+	if beforeSlots != afterSlots {
+		tracker.MarkConfiguredSlots(row.RunnerID, afterSlots)
+	}
+	if !availabilityEqual(prevAvail, normalized.Availability) {
+		tracker.MarkAvailabilitySchedule(row.RunnerID)
+	}
+	return nil
 }
 
 func availabilityEqual(a, b runnerstore.Availability) bool {
@@ -513,7 +679,7 @@ func RunnerChangeDeltas(ctx context.Context, tx pgcore.Transaction, after, head 
 	for rows.Next() {
 		var d runnerstore.ChangeDelta
 		var rawFields string
-		if err := rows.Scan(&d.Sequence, &d.RunnerID, &d.State.ConnectionStatus, &d.State.RoutingState, &d.State.OccupiedSlots, &d.State.ConfiguredSlots, &d.State.VerifiedRunningRelease, &rawFields, &d.OccurredAt); err != nil {
+		if err := rows.Scan(&d.Sequence, &d.RunnerID, &d.ConnectionStatus, &d.RoutingState, &d.OccupiedSlots, &d.ConfiguredSlots, &d.VerifiedRunningRelease, &rawFields, &d.OccurredAt); err != nil {
 			return nil, pgcore.MapError(ctx, err)
 		}
 		if rawFields != "" {

@@ -44,11 +44,54 @@ type ChangeSequence struct {
 }
 
 type ChangeDelta struct {
-	Sequence      int64
-	RunnerID      string
-	State         ObservedState
-	ChangedFields []string
-	OccurredAt    time.Time
+	Sequence               int64
+	RunnerID               string
+	ConnectionStatus       *string
+	RoutingState           *string
+	OccupiedSlots          *int
+	ConfiguredSlots        *int
+	VerifiedRunningRelease *string
+	ChangedFields          []string
+	OccurredAt             time.Time
+}
+
+func ObserveConnectionStatus(lastHeartbeat, expiresAt time.Time, removedAt *time.Time, credRevoked bool, credCreatedAt time.Time, credExpiresAt *time.Time, now time.Time) string {
+	if credRevoked || removedAt != nil {
+		return "revoked"
+	}
+	if !expiresAt.After(now) || now.Before(credCreatedAt) || (credExpiresAt != nil && !credExpiresAt.After(now)) {
+		return "expired"
+	}
+	if now.Before(lastHeartbeat) || !now.Before(lastHeartbeat.Add(runnerauth.HeartbeatTimeout)) {
+		return "offline"
+	}
+	return "online"
+}
+
+func ObserveRouting(state string, capacityLimit int64, availability Availability, now time.Time) (string, int) {
+	routingState := state
+	if routingState == "" {
+		routingState = "active"
+	}
+	configuredSlots := int(capacityLimit)
+	if len(availability.Windows) > 0 {
+		avail := runnerauth.Availability{
+			Timezone:     availability.Timezone,
+			Windows:      availability.Windows,
+			WindowSlots:  availability.WindowSlots,
+			HardDeadline: availability.HardDeadline,
+		}
+		if status, err := avail.Evaluate(now); err == nil {
+			if !status.Open {
+				if routingState == "active" {
+					routingState = "outside_hours"
+				}
+			} else if capVal, capErr := avail.Capacity(now, configuredSlots); capErr == nil {
+				configuredSlots = capVal
+			}
+		}
+	}
+	return routingState, configuredSlots
 }
 
 type RunnerDeliveryState struct {
@@ -93,14 +136,7 @@ func (r WaitRunnerRecord) Observe(now time.Time) (ObservedState, time.Time) {
 		}
 	}
 
-	connectionStatus := "online"
-	if r.CredentialRevoked || r.RemovedAt != nil {
-		connectionStatus = "revoked"
-	} else if !r.ExpiresAt.After(now) || now.Before(r.CredentialCreatedAt) || (r.CredentialExpiresAt != nil && !r.CredentialExpiresAt.After(now)) {
-		connectionStatus = "expired"
-	} else if now.Before(r.LastHeartbeatAt) || !now.Before(r.LastHeartbeatAt.Add(runnerauth.HeartbeatTimeout)) {
-		connectionStatus = "offline"
-	}
+	connectionStatus := ObserveConnectionStatus(r.LastHeartbeatAt, r.ExpiresAt, r.RemovedAt, r.CredentialRevoked, r.CredentialCreatedAt, r.CredentialExpiresAt, now)
 
 	if connectionStatus == "online" {
 		trackNext(r.LastHeartbeatAt.Add(runnerauth.HeartbeatTimeout))
@@ -112,29 +148,8 @@ func (r WaitRunnerRecord) Observe(now time.Time) (ObservedState, time.Time) {
 		}
 	}
 
-	routingState := r.State
-	if routingState == "" {
-		routingState = "active"
-	}
-	configuredSlots := int(r.CapacityLimit)
+	routingState, configuredSlots := ObserveRouting(r.State, r.CapacityLimit, r.Availability, now)
 	if len(r.Availability.Windows) > 0 {
-		avail := runnerauth.Availability{
-			Timezone:     r.Availability.Timezone,
-			Windows:      r.Availability.Windows,
-			WindowSlots:  r.Availability.WindowSlots,
-			HardDeadline: r.Availability.HardDeadline,
-		}
-		if status, err := avail.Evaluate(now); err == nil {
-			if !status.Open {
-				if routingState == "active" {
-					routingState = "outside_hours"
-				}
-			} else {
-				if capVal, capErr := avail.Capacity(now, configuredSlots); capErr == nil {
-					configuredSlots = capVal
-				}
-			}
-		}
 		trackNext(r.NextAvailabilityTransition(now))
 	}
 

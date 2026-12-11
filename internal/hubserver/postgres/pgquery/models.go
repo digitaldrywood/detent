@@ -5099,11 +5099,11 @@ type RunnerChangeDelta struct {
 	OrganizationID         tracker.OrganizationID
 	Sequence               int64
 	RunnerID               string
-	ConnectionStatus       string
-	RoutingState           string
-	OccupiedSlots          int32
-	ConfiguredSlots        int32
-	VerifiedRunningRelease string
+	ConnectionStatus       *string
+	RoutingState           *string
+	OccupiedSlots          pgtype.Int4
+	ConfiguredSlots        pgtype.Int4
+	VerifiedRunningRelease *string
 	ChangedFields          string
 	OccurredAt             time.Time
 }

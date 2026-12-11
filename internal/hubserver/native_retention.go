@@ -24,6 +24,8 @@ const (
 	hostedAuditRetention            = 30 * 24 * time.Hour
 	hostValidationSessionRetention  = 7 * 24 * time.Hour
 	hostValidationSessionPruneBatch = 100
+	runnerDeltaPruneBatch           = 512
+	runnerDeltaPruneMaxBatches      = 16
 	nativeCleanupInterval           = time.Hour
 )
 
@@ -112,9 +114,6 @@ func (s *Service) expireNativeRecords(ctx context.Context, now time.Time) error 
 				if err := w.PruneRunnerHostMetrics(ctx, cutoff, runnerstore.MaxRunnerHostPruneBatch); err != nil {
 					return err
 				}
-				if err := w.TrimRunnerChangeDeltas(ctx); err != nil {
-					return err
-				}
 				if _, err := w.PruneHostValidationSessions(ctx, now.Add(-hostValidationSessionRetention), hostValidationSessionPruneBatch); err != nil {
 					return err
 				}
@@ -137,6 +136,23 @@ func (s *Service) expireNativeRecords(ctx context.Context, now time.Time) error 
 				_, err := writer.PruneDuplicateChallenges(ctx, now, commandReceiptPruneBatch)
 				return err
 			})
+		}},
+		{"trim runner change deltas", func(ctx context.Context) error {
+			for range runnerDeltaPruneMaxBatches {
+				var deleted int
+				err := s.config.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
+					var trimErr error
+					deleted, trimErr = w.TrimRunnerChangeDeltas(ctx, runnerDeltaPruneBatch)
+					return trimErr
+				})
+				if err != nil {
+					return err
+				}
+				if deleted < runnerDeltaPruneBatch {
+					return nil
+				}
+			}
+			return nil
 		}},
 		{"expire command receipts", func(ctx context.Context) error { return s.retainCommandPayloads(ctx, now) }},
 		{"reclaim unreferenced detail objects", func(ctx context.Context) error {
