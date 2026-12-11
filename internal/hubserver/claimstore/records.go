@@ -125,6 +125,7 @@ type RankedShortlistQuery struct {
 	RunnerID                string
 	TargetCandidate         *Candidate
 	ExcludeTargetProject    bool
+	RankCutoffOnly          bool
 	States                  []string
 	Authors                 []string
 	Repositories            []string

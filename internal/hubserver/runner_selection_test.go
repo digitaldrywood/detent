@@ -18,6 +18,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/attachment"
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimsource"
 	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
@@ -542,6 +543,31 @@ func TestClaimSkipsInlineLegacySourceClassification(t *testing.T) {
 			}
 			beforeReads := details.checkpointReads()
 			if test.soleCopy && !test.durableVersion {
+				recordSelectionFixtureAttempt(t, f, r, issue, "failed", cleanCheckpoint(99))
+				if _, err := admin.ExecContext(t.Context(), "UPDATE native_attempts SET checkpoint_preserves_source=NULL WHERE organization_id=$1 AND checkpoint_object_key IS NOT NULL", f.project.OrganizationID); err != nil {
+					t.Fatal(err)
+				}
+				requireNativeStatus(t, claim(other, "other-runner-before-classify"), http.StatusConflict)
+				requireNativeStatus(t, claim(r, "owner-runner-before-classify"), http.StatusConflict)
+				var itemRow corestore.WorkItem
+				if err := f.service.config.TenantRepository.ReadTenant(t.Context(), f.project.OrganizationID, corestore.Serving, func(reader tenantstore.Reader) error {
+					var err error
+					itemRow, err = reader.WorkItem(t.Context(), f.project.ID, issue.WorkItemID)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				classified, _, err := claimsource.ClassifyLegacyCheckpoints(t.Context(), claimsource.Deps{
+					Repository: f.service.config.TenantRepository,
+					Details:    f.service.RunDetailStore(),
+					Checkpoint: f.service.readNativeAttemptCheckpointTenant,
+				}, f.project.OrganizationID, f.project.ID, itemRow, 10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if classified != 2 {
+					t.Fatalf("off-path ClassifyLegacyCheckpoints classified %d rows, want 2", classified)
+				}
 				requireNativeStatus(t, claim(other, "other-runner-refused"), http.StatusConflict)
 				response := claim(r, "owner-runner-recovers")
 				requireNativeStatus(t, response, http.StatusOK)
@@ -550,6 +576,7 @@ func TestClaimSkipsInlineLegacySourceClassification(t *testing.T) {
 				if lease.WorkItemID != issue.WorkItemID {
 					t.Fatalf("claimed %s, want %s", lease.WorkItemID, issue.WorkItemID)
 				}
+				return
 			} else {
 				response := claim(other, "any-runner-claims")
 				requireNativeStatus(t, response, http.StatusOK)
@@ -1119,6 +1146,12 @@ func TestRegisterNativeMachineScopedWakeupDoesNotWakeOtherProjects(t *testing.T)
 	if first.service.notifications.Cursor(runnerAKey) == runnerABefore {
 		t.Fatal("changed registration did not wake affected runner")
 	}
+	now = now.Add(providercapacity.MaxAge + time.Minute)
+	runnerAStaleBefore := first.service.notifications.Cursor(runnerAKey)
+	register(4, now)
+	if first.service.notifications.Cursor(runnerAKey) == runnerAStaleBefore {
+		t.Fatal("stale-to-fresh provider report transition did not wake affected runner")
+	}
 }
 
 func TestRankedShortlistResumesPastNinetySixRejectedForeignItems(t *testing.T) {
@@ -1135,15 +1168,19 @@ func TestRankedShortlistResumesPastNinetySixRejectedForeignItems(t *testing.T) {
 	if _, err := admin.ExecContext(t.Context(), "UPDATE projects SET scheduling_rank = CASE WHEN id = $1 THEN 1 ELSE 2 END WHERE organization_id = $2", higher.project.ID, higher.project.OrganizationID); err != nil {
 		t.Fatal(err)
 	}
+	var firstRejected tracker.NativeIssue
 	for index := range 96 {
 		issue := higher.create(t, fmt.Sprintf("higher rejected %d", index))
-		updateSelectionFixtureBody(t, higher, issue, issue.Body+"\n<!-- detent:no-dispatch -->")
+		issue = updateSelectionFixtureBody(t, higher, issue, issue.Body+"\n<!-- detent:no-dispatch -->")
+		if index == 0 {
+			firstRejected = issue
+		}
 	}
 	ready97 := higher.create(t, "97th eligible higher-ranked item")
 	if _, err := admin.ExecContext(t.Context(), "UPDATE issues SET native_created_at = $1 WHERE native_id = $2", now.Add(time.Minute), ready97.WorkItemID); err != nil {
 		t.Fatal(err)
 	}
-	lower.create(t, "lower ready work")
+	lowerIssue := lower.create(t, "lower ready work")
 	claim := tracker.NativeClaim{PolicyID: hubTestPolicy().ID, MachineID: r.binding.MachineID, SessionID: "lower-attempt-1", TTLSeconds: 90, ProtocolMajor: 2, Capabilities: []string{"native_issues", "scoped_collaboration"}}
 	requireNativeStatus(t, performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims", r.redemption.Credential, claim), http.StatusConflict)
 	claim.SessionID = "lower-attempt-2"
@@ -1155,6 +1192,19 @@ func TestRankedShortlistResumesPastNinetySixRejectedForeignItems(t *testing.T) {
 	if len(previewPage.Items) != 0 {
 		t.Fatalf("contested project preview returned %d items while higher project had ready work", len(previewPage.Items))
 	}
+	runtimeResp := performHubAPIRequest(t, higher.service, http.MethodGet, lower.base+"/work-items/"+string(lowerIssue.WorkItemID)+"/runtime", lower.token, nil)
+	requireNativeStatus(t, runtimeResp, http.StatusOK)
+	var runtimeEvidence tracker.NativeRuntimeEvidence
+	decodeHubResponse(t, runtimeResp, &runtimeEvidence)
+	if runtimeEvidence.Scheduling.Outcome == "ready" {
+		t.Fatalf("explain/runtime reported ready on contested lower-ranked project: %+v", runtimeEvidence.Scheduling)
+	}
+	setSelectionFixtureState(t, higher, ready97.WorkItemID, "Done")
+	claim.SessionID = "lower-attempt-3-build-continuation"
+	requireNativeStatus(t, performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims", r.redemption.Credential, claim), http.StatusConflict)
+	updateSelectionFixtureBody(t, higher, firstRejected, "now eligible after edit")
+	claim.SessionID = "lower-attempt-4-invalidated"
+	requireNativeStatus(t, performHubAPIRequest(t, higher.service, http.MethodPost, lower.base+"/claims", r.redemption.Credential, claim), http.StatusConflict)
 }
 
 func TestRankedShortlistBeyondSixteenCompetingProjects(t *testing.T) {

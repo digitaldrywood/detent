@@ -308,30 +308,9 @@ func (s *session) CandidatePage(ctx context.Context, query claimstore.CandidateQ
 	return page, nil
 }
 
-func (s *session) RankedCandidateShortlist(ctx context.Context, query claimstore.RankedShortlistQuery) (claimstore.RankedShortlistPage, error) {
-	if query.RunnerID == "" || query.Limit < 1 || query.Limit > corestore.MaxPageSize || query.AvailableAt.IsZero() {
-		return claimstore.RankedShortlistPage{}, claimstore.ErrInvalidCandidateQuery
-	}
-	var targetProject tracker.ProjectID
-	var targetLane, targetPriority, targetAging, targetState, targetLabel, targetUnblocker int64
-	var targetRank string
-	var targetItem tracker.NativeWorkItemID
-	var targetCreated time.Time
-	hasTarget := query.TargetCandidate != nil && query.TargetCandidate.ProjectID != ""
-	if hasTarget {
-		targetProject = query.TargetCandidate.ProjectID
-		targetLane = query.TargetCandidate.LaneRank
-		targetPriority = query.TargetCandidate.Priority
-		targetAging = query.TargetCandidate.AgingBoost
-		targetCreated = query.TargetCandidate.CreatedAt
-		targetState = query.TargetCandidate.StateRank
-		targetLabel = query.TargetCandidate.LabelRank
-		targetUnblocker = query.TargetCandidate.UnblockerRank
-		targetRank = query.TargetCandidate.Rank
-		targetItem = query.TargetCandidate.WorkItemID
-	}
-	const order = "effective_rank,preferred_rank,lane,priority,aging,created,state_rank,label_rank,unblocker_rank,rank,project_id,native_id"
-	const statement = `WITH runner AS (
+const rankedCandidateShortlistOrder = "project_rank,preferred_rank,lane,priority,aging,created,state_rank,label_rank,unblocker_rank,rank,project_id,native_id"
+
+const RankedCandidateShortlistSQL = `WITH runner AS (
  SELECT r.runner_id,r.token_id,r.scope,r.enrollment_id
  FROM runner_identities r
  WHERE r.organization_id=@org AND r.runner_id=@runnerID AND r.removed_at IS NULL
@@ -349,7 +328,7 @@ func (s *session) RankedCandidateShortlist(ctx context.Context, query claimstore
  FROM runner
  JOIN projects p ON p.organization_id=@org AND p.id=@targetProject AND p.deleted_at IS NULL
  LEFT JOIN runner_project_ranks o ON o.organization_id=@org AND o.runner_id=runner.runner_id AND o.project_id=p.id
-), allowed_projects AS (
+), allowed_projects AS MATERIALIZED (
  SELECT p.id AS project_id,p.profile,p.require_dependencies,
  COALESCE(rpr.rank,p.scheduling_rank)::bigint AS project_rank,
  (p.id = COALESCE((SELECT id FROM preferred), '')) AS preferred,
@@ -362,7 +341,7 @@ func (s *session) RankedCandidateShortlist(ctx context.Context, query claimstore
  LEFT JOIN runner_project_ranks rpr ON rpr.organization_id=@org AND rpr.runner_id=runner.runner_id AND rpr.project_id=p.id
  LEFT JOIN runner_project_capacity_limits cap ON cap.organization_id=@org AND cap.runner_id=runner.runner_id AND cap.project_id=p.id
  WHERE (NOT @excludeTarget OR p.id<>@targetProject)
- AND (NOT @hasTarget OR COALESCE((SELECT preferred FROM target_own),false) OR (p.id = COALESCE((SELECT id FROM preferred), '')) OR COALESCE(rpr.rank,p.scheduling_rank)::bigint <= COALESCE((SELECT rank FROM target_own),2147483647))
+ AND (NOT @hasTarget OR COALESCE(rpr.rank,p.scheduling_rank)::bigint <= COALESCE((SELECT rank FROM target_own),2147483647))
  AND (runner.scope='organization' OR EXISTS(SELECT 1 FROM token_grants g WHERE g.organization_id=@org AND g.token_id=runner.token_id AND g.project_id=p.id))
  AND (p.profile='native' OR (p.profile='github_compatible' AND ps.repository_enabled AND btrim(ps.repository)<>''))
  AND (cap.capacity_limit IS NULL OR (cap.capacity_limit > 0 AND (
@@ -413,43 +392,50 @@ func (s *session) RankedCandidateShortlist(ctx context.Context, query claimstore
  AND NOT EXISTS (SELECT 1 FROM unnest(@includeLabels::text[]) required(label) WHERE NOT EXISTS
   (SELECT 1 FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id AND lower(btrim(l.label))=required.label))
  AND NOT EXISTS(SELECT 1 FROM issue_labels l WHERE l.organization_id=i.organization_id AND l.project_id=i.project_id AND l.work_item_id=i.native_id AND lower(btrim(l.label))=ANY(@excludeLabels::text[]))
-), scored AS (
- SELECT candidates.*,
- CASE WHEN @prioritizeUnblockers THEN -unblockers ELSE 0 END AS unblocker_rank,
- CASE
-  WHEN @hasTarget AND COALESCE(target_own.preferred,false) AND NOT candidates.preferred AND candidates.lane < @targetLane THEN -2::bigint
-  WHEN @hasTarget AND NOT COALESCE(target_own.preferred,false) AND candidates.preferred AND candidates.lane <= @targetLane THEN -1::bigint
-  ELSE candidates.project_rank
- END AS effective_rank,
- CASE
-  WHEN @hasTarget AND COALESCE(target_own.preferred,false) THEN -1::bigint
-  ELSE COALESCE(target_own.rank,2147483647)::bigint
- END AS target_effective_rank,
- CASE WHEN @hasTarget AND COALESCE(target_own.preferred,false) THEN 0::bigint ELSE 1::bigint END AS target_preferred_rank
+), ranked AS (
+ SELECT candidates.*,CASE WHEN @prioritizeUnblockers THEN -unblockers ELSE 0 END AS unblocker_rank
  FROM candidates
  LEFT JOIN target_own ON true
-), ranked AS (
- SELECT scored.*
- FROM scored
- WHERE NOT @hasTarget
- OR (effective_rank,preferred_rank,lane,priority,aging,created,state_rank,label_rank,unblocker_rank,rank,project_id,native_id)
-  < (target_effective_rank,target_preferred_rank,@targetLane::bigint,@targetPriority::bigint,@targetAging::bigint,@targetCreated::timestamptz,@targetState::bigint,@targetLabel::bigint,@targetUnblocker::bigint,@targetRank::text,@targetProject::text,@targetItem::text)
+ WHERE NOT @hasTarget OR @rankCutoffOnly
+ OR (candidates.project_rank,candidates.preferred_rank,candidates.lane,candidates.priority,candidates.aging,candidates.created,candidates.state_rank,candidates.label_rank,CASE WHEN @prioritizeUnblockers THEN -candidates.unblockers ELSE 0 END,candidates.rank,candidates.project_id,candidates.native_id)
+  < (COALESCE(target_own.rank,2147483647),CASE WHEN COALESCE(target_own.preferred,false) THEN 0::bigint ELSE 1::bigint END,@targetLane::bigint,@targetPriority::bigint,@targetAging::bigint,@targetCreated::timestamptz,@targetState::bigint,@targetLabel::bigint,@targetUnblocker::bigint,@targetRank::text,@targetProject::text,@targetItem::text)
 ), page AS MATERIALIZED (
- SELECT id,project_id,revision,number,native_id,state,author_login,repository,assignees,rank,priority,state_rank,label_rank,aging,landing,lane,created,dispatch_wait_since,unblockers,unblocker_rank,project_rank,effective_rank,preferred,preferred_rank
+ SELECT id,project_id,revision,number,native_id,state,author_login,repository,assignees,rank,priority,state_rank,label_rank,aging,landing,lane,created,dispatch_wait_since,unblockers,unblocker_rank,project_rank,preferred,preferred_rank
  FROM ranked
- WHERE @afterItem::text='' OR (` + order + `) > (@afterProjectRank::bigint,@afterPreferredRank::bigint,@afterLane::bigint,@afterPriority::bigint,@afterAging::bigint,@afterCreated::timestamptz,@afterState::bigint,@afterLabel::bigint,@afterUnblocker::bigint,@afterRank::text,@afterProject::text,@afterItem::text)
- ORDER BY ` + order + ` LIMIT @limit
+ WHERE @afterItem::text='' OR (` + rankedCandidateShortlistOrder + `) > (@afterProjectRank::bigint,@afterPreferredRank::bigint,@afterLane::bigint,@afterPriority::bigint,@afterAging::bigint,@afterCreated::timestamptz,@afterState::bigint,@afterLabel::bigint,@afterUnblocker::bigint,@afterRank::text,@afterProject::text,@afterItem::text)
+ ORDER BY ` + rankedCandidateShortlistOrder + ` LIMIT @limit
 )
 SELECT page.id,page.project_id,page.revision,page.number,page.native_id,page.state,page.author_login,page.repository,page.assignees,
  ARRAY(SELECT l.label FROM issue_labels l WHERE l.organization_id=@org AND l.project_id=page.project_id AND l.work_item_id=page.native_id ORDER BY l.label) AS labels,
  page.rank,page.priority,page.state_rank,page.label_rank,page.aging,page.landing,page.lane,page.created,page.dispatch_wait_since,
  CASE WHEN @prioritizeUnblockers THEN page.unblockers ELSE (SELECT count(*) FROM issue_dependencies d JOIN issues dependent ON dependent.organization_id=d.organization_id AND dependent.project_id=d.dependent_project_id AND dependent.id=d.dependent_issue_id JOIN project_workflow_states dependent_state ON dependent_state.organization_id=dependent.organization_id AND dependent_state.project_id=dependent.project_id AND dependent_state.name=dependent.workflow_state_name WHERE d.organization_id=@org AND d.blocker_project_id=page.project_id AND d.blocker_issue_id=page.id AND dependent.archived=false AND dependent_state.terminal=false) END AS unblockers,
- page.unblocker_rank,page.project_rank,page.effective_rank,page.preferred
-FROM page ORDER BY ` + order
-	rows, err := s.db.Query(ctx, statement, pgx.NamedArgs{
-		"org": s.organization, "runnerID": query.RunnerID,
-		"hasTarget": hasTarget, "excludeTarget": query.ExcludeTargetProject, "targetProject": targetProject,
-		"targetLane": targetLane, "targetPriority": targetPriority, "targetAging": targetAging,
+ page.unblocker_rank,page.project_rank,page.preferred
+FROM page ORDER BY ` + rankedCandidateShortlistOrder
+
+func RankedCandidateShortlistNamedArgs(org tracker.OrganizationID, query claimstore.RankedShortlistQuery) pgx.NamedArgs {
+	var targetProject tracker.ProjectID
+	var targetLane, targetPriority, targetAging, targetState, targetLabel, targetUnblocker int64
+	var targetRank string
+	var targetItem tracker.NativeWorkItemID
+	var targetCreated time.Time
+	hasTarget := query.TargetCandidate != nil && query.TargetCandidate.ProjectID != ""
+	if hasTarget {
+		targetProject = query.TargetCandidate.ProjectID
+		targetLane = query.TargetCandidate.LaneRank
+		targetPriority = query.TargetCandidate.Priority
+		targetAging = query.TargetCandidate.AgingBoost
+		targetCreated = query.TargetCandidate.CreatedAt
+		targetState = query.TargetCandidate.StateRank
+		targetLabel = query.TargetCandidate.LabelRank
+		targetUnblocker = query.TargetCandidate.UnblockerRank
+		targetRank = query.TargetCandidate.Rank
+		targetItem = query.TargetCandidate.WorkItemID
+	}
+	return pgx.NamedArgs{
+		"org": org, "runnerID": query.RunnerID,
+		"hasTarget": hasTarget, "excludeTarget": query.ExcludeTargetProject, "rankCutoffOnly": query.RankCutoffOnly,
+		"targetProject": targetProject,
+		"targetLane":    targetLane, "targetPriority": targetPriority, "targetAging": targetAging,
 		"targetCreated": targetCreated, "targetState": targetState, "targetLabel": targetLabel,
 		"targetUnblocker": targetUnblocker, "targetRank": targetRank, "targetItem": targetItem,
 		"rankStates": len(query.StatePriority) > 0, "statePriority": normalizedClaimValues(query.StatePriority),
@@ -464,7 +450,14 @@ FROM page ORDER BY ` + order
 		"afterCreated": query.After.Created, "afterState": query.After.StateRank, "afterLabel": query.After.LabelRank,
 		"afterUnblocker": query.After.UnblockerRank, "afterRank": query.After.Rank,
 		"afterProject": query.After.ProjectID, "afterItem": query.After.WorkItemID, "limit": query.Limit,
-	})
+	}
+}
+
+func (s *session) RankedCandidateShortlist(ctx context.Context, query claimstore.RankedShortlistQuery) (claimstore.RankedShortlistPage, error) {
+	if query.RunnerID == "" || query.Limit < 1 || query.Limit > corestore.MaxPageSize || query.AvailableAt.IsZero() {
+		return claimstore.RankedShortlistPage{}, claimstore.ErrInvalidCandidateQuery
+	}
+	rows, err := s.db.Query(ctx, RankedCandidateShortlistSQL, RankedCandidateShortlistNamedArgs(s.organization, query))
 	if err != nil {
 		return claimstore.RankedShortlistPage{}, mapError(ctx, err)
 	}
@@ -474,8 +467,8 @@ FROM page ORDER BY ` + order
 		var item claimstore.RankedCandidate
 		var assignees, labels []string
 		var wait pgtype.Timestamptz
-		var projectRank, effectiveRank int64
-		if err := rows.Scan(&item.ID, &item.ProjectID, &item.Revision, &item.Number, &item.WorkItemID, &item.State, &item.Author, &item.Repository, &assignees, &labels, &item.Rank, &item.Priority, &item.StateRank, &item.LabelRank, &item.AgingBoost, &item.LandingRank, &item.LaneRank, &item.CreatedAt, &wait, &item.Unblockers, &item.UnblockerRank, &projectRank, &effectiveRank, &item.Preferred); err != nil {
+		var projectRank int64
+		if err := rows.Scan(&item.ID, &item.ProjectID, &item.Revision, &item.Number, &item.WorkItemID, &item.State, &item.Author, &item.Repository, &assignees, &labels, &item.Rank, &item.Priority, &item.StateRank, &item.LabelRank, &item.AgingBoost, &item.LandingRank, &item.LaneRank, &item.CreatedAt, &wait, &item.Unblockers, &item.UnblockerRank, &projectRank, &item.Preferred); err != nil {
 			return claimstore.RankedShortlistPage{}, mapError(ctx, err)
 		}
 		item.OrganizationID = s.organization
@@ -492,7 +485,7 @@ FROM page ORDER BY ` + order
 			preferredRank = 0
 		}
 		page.Next = claimstore.RankedShortlistCursor{
-			PreferredRank: preferredRank, ProjectRank: effectiveRank, LaneRank: item.LaneRank,
+			PreferredRank: preferredRank, ProjectRank: projectRank, LaneRank: item.LaneRank,
 			Priority: item.Priority, AgingBoost: item.AgingBoost, Created: item.CreatedAt,
 			StateRank: item.StateRank, LabelRank: item.LabelRank, UnblockerRank: item.UnblockerRank,
 			Rank: item.Rank, ProjectID: item.ProjectID, WorkItemID: item.WorkItemID,

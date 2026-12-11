@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -55,41 +56,82 @@ type shortlistProjectContext struct {
 
 type shortlistCandidate struct {
 	project *shortlistProjectContext
+	ranked  claimstore.RankedCandidate
 	plan    hubrecords.NativeClaimPlan
 }
 
-type shortlistResult struct {
-	outranked  bool
-	incomplete bool
-	empty      bool
+type foreignCompetitorBound struct {
+	checked      bool
+	incomplete   bool
+	best         *claimstore.RankedCandidate
+	ownRank      int
+	ownPreferred bool
+}
+
+func (b foreignCompetitorBound) outranks(local claimstore.Candidate) bool {
+	if b.incomplete {
+		return true
+	}
+	if b.best == nil {
+		return false
+	}
+	return rankedCandidateOutranks(*b.best, local, b.ownRank, b.ownPreferred)
+}
+
+func rankedCandidateOutranks(foreign claimstore.RankedCandidate, local claimstore.Candidate, localRank int, localPreferred bool) bool {
+	foreignPrefRank := 1
+	if foreign.Preferred {
+		foreignPrefRank = 0
+	}
+	localPrefRank := 1
+	if localPreferred {
+		localPrefRank = 0
+	}
+	return cmp.Or(
+		cmp.Compare(foreign.ProjectRank, localRank),
+		cmp.Compare(foreignPrefRank, localPrefRank),
+		cmp.Compare(foreign.LaneRank, local.LaneRank),
+		cmp.Compare(foreign.Priority, local.Priority),
+		cmp.Compare(foreign.AgingBoost, local.AgingBoost),
+		foreign.CreatedAt.Compare(local.CreatedAt),
+		cmp.Compare(foreign.StateRank, local.StateRank),
+		cmp.Compare(foreign.LabelRank, local.LabelRank),
+		cmp.Compare(foreign.UnblockerRank, local.UnblockerRank),
+		cmp.Compare(foreign.Rank, local.Rank),
+		cmp.Compare(foreign.ProjectID, local.ProjectID),
+		cmp.Compare(foreign.WorkItemID, local.WorkItemID),
+	) < 0
 }
 
 func (d Deps) nativeClaimOutranked(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, plan hubrecords.NativeClaimPlan, now time.Time) (bool, error) {
-	result, err := d.nativeClaimOutrankedResult(ctx, scope, request, plan, now)
+	bound, err := d.nativeClaimForeignCompetitorBound(ctx, scope, request, now)
 	if err != nil {
 		return false, err
 	}
-	return result.outranked || result.incomplete, nil
+	return bound.outranks(plan.Candidate), nil
 }
 
-func (d Deps) nativeClaimOutrankedResult(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, plan hubrecords.NativeClaimPlan, now time.Time) (shortlistResult, error) {
-	if plan.Replay != nil || slices.Contains(request.Capabilities, tracker.NativeWorkspaceCapability) || scope.Credential.Runner.RunnerID == "" {
-		return shortlistResult{empty: true}, nil
+func (d Deps) nativeClaimForeignCompetitorBound(ctx context.Context, scope hubscope.NativeScope, request tracker.NativeClaim, now time.Time) (foreignCompetitorBound, error) {
+	if slices.Contains(request.Capabilities, tracker.NativeWorkspaceCapability) || scope.Credential.Runner.RunnerID == "" {
+		return foreignCompetitorBound{checked: true}, nil
 	}
 	repository, ok := d.Repository.(tenantstore.SnapshotRepository)
 	if !ok {
-		return shortlistResult{}, hubapi.NativeRunEventStorageUnavailable()
+		return foreignCompetitorBound{}, hubapi.NativeRunEventStorageUnavailable()
 	}
 	contKey := shortlistContinuationKey{
 		organization: scope.Organization,
 		project:      scope.Project,
 		runnerID:     scope.Credential.Runner.RunnerID,
-		targetItem:   plan.Candidate.WorkItemID,
+		selectorHash: claimSelectorFingerprint(request),
 	}
-	after, resumed := claimContinuations.getShortlist(contKey)
+	saved, hasSaved := claimContinuations.getShortlist(contKey)
+	var after claimstore.RankedShortlistCursor
+	skippedProjectSeqs := make(map[tracker.ProjectID]int64)
 	providerAvailable := make(map[string]bool)
 	projectContexts := make(map[tracker.ProjectID]*shortlistProjectContext)
-	anySeen := false
+	var ownRank int
+	var ownPreferred bool
 	for pageIdx := range nativeShortlistMaxPages {
 		var identity runnerstore.Identity
 		var reports []providercapacity.Report
@@ -107,6 +149,31 @@ func (d Deps) nativeClaimOutrankedResult(ctx context.Context, scope hubscope.Nat
 			if err != nil {
 				return err
 			}
+			if pageIdx == 0 {
+				if ranking, rankErr := r.RunnerOutrankingProjects(ctx, identity.RunnerID, scope.Project, 1); rankErr == nil {
+					ownRank = ranking.Own
+					ownPreferred = ranking.Preferred == scope.Project
+				} else if !errors.Is(rankErr, corestore.ErrNotFound) {
+					return rankErr
+				}
+				if hasSaved {
+					valid := len(saved.projectSeqs) > 0
+					for pid, seq := range saved.projectSeqs {
+						cur, seqErr := r.BoardSequence(ctx, pid)
+						if seqErr != nil || cur.Sequence != seq {
+							valid = false
+							break
+						}
+					}
+					if valid {
+						after = saved.cursor
+						maps.Copy(skippedProjectSeqs, saved.projectSeqs)
+					} else {
+						claimContinuations.clearShortlist(contKey)
+						hasSaved = false
+					}
+				}
+			}
 			reports, err = r.RunnerProviderReports(ctx, identity.RunnerID)
 			if err != nil {
 				return err
@@ -119,11 +186,12 @@ func (d Deps) nativeClaimOutrankedResult(ctx context.Context, scope hubscope.Nat
 			if err != nil {
 				return err
 			}
-			target := plan.Candidate
+			target := claimstore.Candidate{ProjectID: scope.Project}
 			query := claimstore.RankedShortlistQuery{
 				RunnerID:                identity.RunnerID,
 				TargetCandidate:         &target,
 				ExcludeTargetProject:    true,
+				RankCutoffOnly:          true,
 				States:                  request.WorkflowStates,
 				Authors:                 request.Authors,
 				Assignees:               request.Assignees,
@@ -146,7 +214,6 @@ func (d Deps) nativeClaimOutrankedResult(ctx context.Context, scope hubscope.Nat
 			if pageCount == 0 {
 				return nil
 			}
-			anySeen = true
 			byProject := make(map[tracker.ProjectID][]claimstore.Candidate)
 			projectOrder := make([]tracker.ProjectID, 0)
 			for _, item := range page.Items {
@@ -154,6 +221,11 @@ func (d Deps) nativeClaimOutrankedResult(ctx context.Context, scope hubscope.Nat
 					projectOrder = append(projectOrder, item.ProjectID)
 				}
 				byProject[item.ProjectID] = append(byProject[item.ProjectID], item.Candidate)
+				if _, recorded := skippedProjectSeqs[item.ProjectID]; !recorded {
+					if seq, seqErr := r.BoardSequence(ctx, item.ProjectID); seqErr == nil {
+						skippedProjectSeqs[item.ProjectID] = seq.Sequence
+					}
+				}
 			}
 			loadedPlans := make(map[tracker.ProjectID]map[tracker.NativeWorkItemID]hubrecords.NativeClaimPlan, len(projectOrder))
 			for _, projectID := range projectOrder {
@@ -251,40 +323,44 @@ func (d Deps) nativeClaimOutrankedResult(ctx context.Context, scope hubscope.Nat
 					continue
 				}
 				if loaded, ok := loadedPlans[item.ProjectID][item.WorkItemID]; ok {
-					shortlist = append(shortlist, shortlistCandidate{project: pctx, plan: loaded})
+					shortlist = append(shortlist, shortlistCandidate{project: pctx, ranked: item, plan: loaded})
 				}
 			}
 			return nil
 		})
 		if err != nil {
-			return shortlistResult{}, err
+			return foreignCompetitorBound{}, err
 		}
 		if pageCount == 0 {
 			claimContinuations.clearShortlist(contKey)
-			return shortlistResult{empty: !anySeen && !resumed}, nil
+			return foreignCompetitorBound{checked: true, ownRank: ownRank, ownPreferred: ownPreferred}, nil
 		}
 		for _, entry := range shortlist {
 			claimable, err := d.shortlistCandidateEligible(ctx, entry.project, entry.plan, request, identity, machine, reports, providerAvailable, now)
 			if err != nil {
-				return shortlistResult{}, err
+				return foreignCompetitorBound{}, err
 			}
 			if claimable {
 				claimContinuations.clearShortlist(contKey)
-				return shortlistResult{outranked: true}, nil
+				winner := entry.ranked
+				return foreignCompetitorBound{checked: true, best: &winner, ownRank: ownRank, ownPreferred: ownPreferred}, nil
 			}
 		}
 		if pageCount < nativeShortlistPageSize {
 			claimContinuations.clearShortlist(contKey)
-			return shortlistResult{}, nil
+			return foreignCompetitorBound{checked: true, ownRank: ownRank, ownPreferred: ownPreferred}, nil
 		}
 		after = pageNext
 		if pageIdx == nativeShortlistMaxPages-1 {
-			claimContinuations.setShortlist(contKey, after)
-			return shortlistResult{incomplete: true}, nil
+			claimContinuations.setShortlist(contKey, shortlistContinuationValue{
+				cursor:      after,
+				projectSeqs: maps.Clone(skippedProjectSeqs),
+			})
+			return foreignCompetitorBound{checked: true, incomplete: true, ownRank: ownRank, ownPreferred: ownPreferred}, nil
 		}
 	}
 	claimContinuations.clearShortlist(contKey)
-	return shortlistResult{}, nil
+	return foreignCompetitorBound{checked: true, ownRank: ownRank, ownPreferred: ownPreferred}, nil
 }
 
 func (d Deps) shortlistCandidateEligible(ctx context.Context, pctx *shortlistProjectContext, rows hubrecords.NativeClaimPlan, request tracker.NativeClaim, identity runnerstore.Identity, machine leasestore.Machine, reports []providercapacity.Report, providerAvailable map[string]bool, now time.Time) (bool, error) {

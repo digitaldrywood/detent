@@ -281,7 +281,7 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 	}
 	landingCapacityChecked := false
 	landingCapacityAvailable := false
-	foreignRankChecked := false
+	var foreignBound foreignCompetitorBound
 	page := nativeClaimPreviewPage(nativePreviewPagePrefix)
 	var last tracker.WorkItemID
 	for _, plan := range plans {
@@ -321,14 +321,15 @@ func (d Deps) PreviewProviderCandidatesTenant(ctx context.Context, scope hubscop
 		if !eligibility.Eligible {
 			continue
 		}
-		if request.CheckCapacity && !foreignRankChecked {
-			foreignRankChecked = true
-			outranked, err := d.nativeClaimOutranked(ctx, scope, request.NativeClaim, plan, now)
-			if err != nil {
-				return nil, err
+		if request.CheckCapacity {
+			if !foreignBound.checked {
+				foreignBound, err = d.nativeClaimForeignCompetitorBound(ctx, scope, request.NativeClaim, now)
+				if err != nil {
+					return nil, err
+				}
 			}
-			if outranked {
-				return nativeClaimPreviewPage(`{"items":[]}`), nil
+			if foreignBound.outranks(plan.Candidate) {
+				continue
 			}
 		}
 		issue := plan.Issue

@@ -68,6 +68,7 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 	var observations map[string]tracker.NativeAdmissionObservation
 	var revision policystore.Revision
 	var runnerRetries map[string]leasestore.PreProviderRetryRecord
+	var crossProjectCompeting map[string]bool
 	var candidates claimstore.CandidatePage
 	var sourceCandidate claimstore.Candidate
 	var unresolved []tracker.NativeDependency
@@ -198,6 +199,25 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 					}
 					if found && record.RetryEligibleAt.After(now) {
 						runnerRetries[id] = record
+					}
+				}
+			}
+			if evidence.CurrentLease == nil && len(ids) > 0 {
+				crossProjectCompeting = make(map[string]bool, len(ids))
+				target := candidates.Items[0]
+				for _, id := range ids {
+					shortlist, err := r.RankedCandidateShortlist(ctx, claimstore.RankedShortlistQuery{
+						RunnerID:             id,
+						TargetCandidate:      &target,
+						ExcludeTargetProject: true,
+						AvailableAt:          now,
+						Limit:                1,
+					})
+					if err != nil {
+						return err
+					}
+					if len(shortlist.Items) > 0 {
+						crossProjectCompeting[id] = true
 					}
 				}
 			}
@@ -420,6 +440,9 @@ func (d AdmissionDeps) ReadRuntimeAdmissionTenant(ctx context.Context, scope hub
 		case len(runner.ProviderCapacity) > 0:
 			entry.SelectorObservedAt = &selected.ObservedAt
 			entry.Unavailable = append(entry.Unavailable, "provider_candidate_requirement")
+		case crossProjectCompeting[runner.RunnerID]:
+			entry.SelectorObservedAt = &selected.ObservedAt
+			entry.Unavailable = append(entry.Unavailable, "cross_project_priority_competition")
 		default:
 			entry.SelectorObservedAt = &selected.ObservedAt
 			entry.Outcome, entry.Reason = "ready", "Current runner admission facts select this item"

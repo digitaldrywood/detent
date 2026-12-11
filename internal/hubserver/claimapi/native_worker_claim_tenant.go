@@ -105,6 +105,7 @@ type NativeClaimCandidateScan struct {
 	Replay    *hubrecords.NativeClaimPlan
 	PageNext  claimstore.CandidateCursor
 	PageCount int
+	BoardSeq  int64
 }
 
 var errClaimHostSlotTaken = fmt.Errorf("runner host slot taken: %w", ErrNoClaimableWork)
@@ -132,12 +133,19 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 			project:      scope.Project,
 			runnerID:     scope.Credential.Runner.RunnerID,
 			policyID:     request.PolicyID,
+			selectorHash: claimSelectorFingerprint(request),
 		}
-		after, resumed := claimContinuations.getLocal(contKey)
+		saved, hasSaved := claimContinuations.getLocal(contKey)
+		var after claimstore.CandidateCursor
+		resumed := false
+		if hasSaved {
+			after = saved.cursor
+			resumed = true
+		}
 		var descriptor *policy.Descriptor
 		var budgetRefusal, providerRefusal error
 		placement := &hubrecords.ClaimPlacementSnapshot{}
-		foreignEmpty := false
+		var foreignBound foreignCompetitorBound
 		for pageIdx := range nativeClaimScanMaxPages {
 			scan, err := d.readNativeClaimCandidatesAfter(ctx, scope, request, now, after)
 			if err != nil {
@@ -151,7 +159,7 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 				}
 				return d.ClaimNativeIssueTenantWithPlan(ctx, scope, request, ttl, now, plan, nil)
 			}
-			if scan.PageCount == 0 && resumed && pageIdx == 0 {
+			if resumed && pageIdx == 0 && (scan.BoardSeq != saved.boardSeq || scan.PageCount == 0) {
 				claimContinuations.clearLocal(contKey)
 				after = claimstore.CandidateCursor{}
 				resumed = false
@@ -204,17 +212,14 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 						"runner_id", scope.Credential.Runner.RunnerID, "reason", skipReason)
 					continue
 				}
-				if !foreignEmpty {
-					foreignResult, err := d.nativeClaimOutrankedResult(ctx, scope, candidateRequest, plan, now)
+				if !foreignBound.checked {
+					foreignBound, err = d.nativeClaimForeignCompetitorBound(ctx, scope, candidateRequest, now)
 					if err != nil {
 						return leasestore.Lease{}, err
 					}
-					if foreignResult.outranked || foreignResult.incomplete {
-						return leasestore.Lease{}, ErrNoClaimableWork
-					}
-					if foreignResult.empty {
-						foreignEmpty = true
-					}
+				}
+				if foreignBound.outranks(plan.Candidate) {
+					return leasestore.Lease{}, ErrNoClaimableWork
 				}
 				lease, err := d.claimNativeIssueTenantWithPlan(ctx, scope, candidateRequest, ttl, now, plan, nil, false)
 				if errors.Is(err, errClaimHostSlotTaken) {
@@ -250,7 +255,10 @@ func (d Deps) ClaimNativeIssueTenant(ctx context.Context, scope hubscope.NativeS
 			}
 			after = scan.PageNext
 			if pageIdx == nativeClaimScanMaxPages-1 {
-				claimContinuations.setLocal(contKey, after)
+				claimContinuations.setLocal(contKey, localContinuationValue{
+					cursor:   after,
+					boardSeq: scan.BoardSeq,
+				})
 			}
 		}
 		if budgetRefusal != nil {
@@ -705,7 +713,11 @@ func (d Deps) readNativeClaimCandidatesAfter(ctx context.Context, scope hubscope
 		if err != nil {
 			return err
 		}
-		scan = NativeClaimCandidateScan{PageNext: page.Next, PageCount: len(page.Items)}
+		var boardSeq int64
+		if seq, seqErr := r.BoardSequence(ctx, scope.Project); seqErr == nil {
+			boardSeq = seq.Sequence
+		}
+		scan = NativeClaimCandidateScan{PageNext: page.Next, PageCount: len(page.Items), BoardSeq: boardSeq}
 		if len(page.Items) == 0 {
 			return nil
 		}

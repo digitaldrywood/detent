@@ -1,13 +1,24 @@
 package postgres_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/attachment"
+	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/claimstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
+	"github.com/digitaldrywood/detent/internal/hubserver/policystore"
+	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres/pgstoretest"
+	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -131,61 +142,113 @@ func TestRankedCandidateShortlistPlanGuard(t *testing.T) {
 	if _, err := admin.ExecContext(ctx, `INSERT INTO organizations(organization_id,name,local,created_at) VALUES($1,'Example Shortlist Plan',false,$2)`, org, now); err != nil {
 		t.Fatal(err)
 	}
+	repo, pool := pgstoretest.CoreWorkEventRepository(t, admin, pgstoretest.Template)
+	if err := repo.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.CreateAccessCredential(ctx, accessstore.Credential{
+			OrganizationID: org, ID: "tok_plan", Name: "Plan Runner", Hash: apikey.HashToken("tok_plan_secret"),
+			Scope: "worker", NativeOnly: true, CreatedAt: now, UpdatedAt: now,
+			ExpiresAt: pgstoretest.TimePointer(now.Add(24 * time.Hour)), ProjectAccess: "all", Kind: "service",
+		}); err != nil {
+			return err
+		}
+		return w.RegisterMachine(ctx, leasestore.Machine{
+			OrganizationID: org, ID: "mac_plan", Hostname: "host-plan", DisplayName: "Host Plan",
+			Capacity: 4, Version: "1.0.0",
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+		if err := w.CreateRunnerEnrollment(ctx, runnerstore.Enrollment{
+			OrganizationID: org, ID: "enr_plan", RunnerID: "run_plan", MachineID: "mac_plan",
+			TokenHash: apikey.HashToken("enr_plan_secret"), Scope: "organization",
+			Operations: []string{"read", "claim", "heartbeat"}, CreatedAt: now, ExpiresAt: now.Add(time.Hour), CreatedBy: "admin",
+		}); err != nil {
+			return err
+		}
+		if err := w.RedeemRunnerEnrollment(ctx, "enr_plan", "run_plan", "mac_plan", now); err != nil {
+			return err
+		}
+		return w.CreateRunnerIdentity(ctx, runnerstore.Identity{
+			OrganizationID: org, RunnerID: "run_plan", MachineID: "mac_plan", TokenID: "tok_plan",
+			EnrollmentID: "enr_plan", Scope: "organization", Operations: []string{"read", "claim", "heartbeat"},
+			DisplayName: "Plan Runner", CapacityLimit: 4, ReportedCapacity: 4, OS: "linux", Architecture: "amd64",
+			CreatedAt: now, ExpiresAt: now.Add(24 * time.Hour), LastHeartbeatAt: now,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var encoder attachment.ArchiveEncoder
+	polRef, _, err := encoder.Prepare(string(org), 1, bytes.NewReader([]byte(`{"schema":1}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for p := 1; p <= 40; p++ {
-		pid := fmt.Sprintf("prj_plan_%02d", p)
-		if _, err := admin.ExecContext(ctx, `INSERT INTO projects(organization_id,id,name,profile,scheduling_rank) VALUES($1,$2,$3,'native',$4)`, org, pid, pid, p); err != nil {
+		pid := tracker.ProjectID(fmt.Sprintf("prj_plan_%02d", p))
+		polID := fmt.Sprintf("pol_plan_%02d", p)
+		if _, err := admin.ExecContext(ctx, `INSERT INTO projects(organization_id,id,name,profile,scheduling_rank) VALUES($1,$2,$3,'native',$4)`, org, pid, string(pid), p); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := admin.ExecContext(ctx, `INSERT INTO project_settings(organization_id,project_id) VALUES($1,$2)`, org, pid); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.WriteTenant(ctx, org, corestore.Serving, func(w tenantstore.Writer) error {
+			ghPR := false
+			return w.ApproveProjectPolicy(ctx, policystore.Revision{
+				OrganizationID: org, ProjectID: pid, PolicyID: polID, ApprovedBy: "admin", ApprovedAt: now,
+				PayloadObjectKey: polRef.Key, PayloadSHA256: polRef.SHA256, PayloadBytes: polRef.CompressedSize, PayloadContentBytes: polRef.UncompressedSize, GitHubPullRequest: &ghPR,
+			}, "")
+		}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := admin.ExecContext(ctx, `INSERT INTO project_workflow_states(organization_id,project_id,name,board_rank,dispatchable,terminal) VALUES($1,$2,'Todo',0,true,false)`, org, pid); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := admin.ExecContext(ctx, `INSERT INTO issues(organization_id,native_id,project_id,number,title,workflow_state_name,archived,native_created_at)
-			SELECT $1,'wi_'||$2||'_'||n,$2,n,'Example','Todo',false,$3 FROM generate_series(1,100) n`, org, pid, now); err != nil {
+			SELECT $1,'wi_'||$2||'_'||n,$2,n,'Example','Todo',false,$3 FROM generate_series(1,50) n`, org, pid, now); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := admin.ExecContext(ctx, `INSERT INTO issue_claim_facts(organization_id,project_id,work_item_id,author_login,repository,assignees)
-			SELECT $1,$2,'wi_'||$2||'_'||n,'','',ARRAY[]::text[] FROM generate_series(1,100) n`, org, pid); err != nil {
+			SELECT $1,$2,'wi_'||$2||'_'||n,'','',ARRAY[]::text[] FROM generate_series(1,50) n`, org, pid); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := admin.ExecContext(ctx, `INSERT INTO queue_entries(organization_id,project_id,work_item_id,scope,state,rank,priority_override,created_at,updated_at)
-			SELECT $1,$2,'wi_'||$2||'_'||n,$2,'Todo',lpad(n::text,6,'0'),2,$3,$3 FROM generate_series(1,100) n`, org, pid, now); err != nil {
+			SELECT $1,$2,'wi_'||$2||'_'||n,$2,'Todo',lpad(n::text,6,'0'),2,$3,$3 FROM generate_series(1,50) n`, org, pid, now); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE projects, issues, queue_entries, issue_claim_facts`); err != nil {
+	if _, err := admin.ExecContext(ctx, `VACUUM ANALYZE projects, project_settings, project_policies, issues, queue_entries, issue_claim_facts, runner_identities`); err != nil {
 		t.Fatal(err)
 	}
 
-	const prunedProjectsSQL = `WITH target_own AS (
-		SELECT p.scheduling_rank::bigint AS rank FROM projects p WHERE p.organization_id=$1 AND p.id=$2 AND p.deleted_at IS NULL
-	), allowed_projects AS (
-		SELECT p.id AS project_id, p.scheduling_rank::bigint AS project_rank
-		FROM projects p
-		WHERE p.organization_id=$1 AND p.deleted_at IS NULL AND p.id<>$2
-		AND p.scheduling_rank::bigint <= COALESCE((SELECT rank FROM target_own), 2147483647)
-	)
-	SELECT i.project_id, i.native_id
-	FROM allowed_projects ap
-	JOIN issues i ON i.organization_id=$1 AND i.project_id=ap.project_id
-	ORDER BY ap.project_rank, i.native_id
-	LIMIT 32`
-
-	tx, err := admin.BeginTx(ctx, nil)
+	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `SET LOCAL ROLE detent_runtime_v2`); err != nil {
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT set_config('detent.organization_id', $1, true)`, string(org)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.ExecContext(ctx, `SELECT set_config('detent.organization_id', $1, true)`, string(org)); err != nil {
-		t.Fatal(err)
+	query := claimstore.RankedShortlistQuery{
+		RunnerID:             "run_plan",
+		TargetCandidate:      &claimstore.Candidate{ProjectID: "prj_plan_03", LaneRank: 3, Priority: 3, CreatedAt: now, WorkItemID: "wi_prj_plan_03_1"},
+		ExcludeTargetProject: true,
+		RankCutoffOnly:       true,
+		AvailableAt:          now,
+		After: claimstore.RankedShortlistCursor{
+			ProjectRank:   1,
+			PreferredRank: 1,
+			LaneRank:      3,
+			Priority:      3,
+			Created:       now,
+			Rank:          "000010",
+			ProjectID:     "prj_plan_01",
+			WorkItemID:    "wi_prj_plan_01_10",
+		},
+		Limit: 32,
 	}
 	var raw string
-	if err := tx.QueryRowContext(ctx, `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) `+prunedProjectsSQL, string(org), "prj_plan_03").Scan(&raw); err != nil {
+	if err := tx.QueryRow(ctx, `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) `+postgres.RankedCandidateShortlistSQL, postgres.RankedCandidateShortlistNamedArgs(org, query)).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	var plans []struct {
@@ -194,7 +257,7 @@ func TestRankedCandidateShortlistPlanGuard(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &plans); err != nil {
 		t.Fatal(err)
 	}
-	var issueRows float64
+	var issueRows, sharedHit, sharedRead float64
 	var walk func(map[string]any)
 	walk = func(node map[string]any) {
 		if node["Relation Name"] == "issues" {
@@ -212,8 +275,13 @@ func TestRankedCandidateShortlistPlanGuard(t *testing.T) {
 	}
 	for _, p := range plans {
 		walk(p.Plan)
+		sharedHit, _ = p.Plan["Shared Hit Blocks"].(float64)
+		sharedRead, _ = p.Plan["Shared Read Blocks"].(float64)
 	}
-	if issueRows > 300 {
-		t.Fatalf("lower-ranked projects were not pruned before joining issues: examined %.0f issue rows (of 4000)\n%s", issueRows, raw)
+	if issueRows > 200 {
+		t.Fatalf("actual RankedCandidateShortlistSQL did not prune lower-ranked projects: examined %.0f issue rows (of 2000)\n%s", issueRows, raw)
+	}
+	if sharedHit+sharedRead > 5000 {
+		t.Fatalf("actual RankedCandidateShortlistSQL buffer work too high: hit=%.0f read=%.0f\n%s", sharedHit, sharedRead, raw)
 	}
 }

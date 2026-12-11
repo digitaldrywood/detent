@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/digitaldrywood/detent/internal/artifact"
 	"github.com/digitaldrywood/detent/internal/attachment"
@@ -18,9 +19,59 @@ import (
 )
 
 type Deps struct {
-	Repository tenantstore.Repository
-	Details    attachment.DetailStore
-	Checkpoint func(context.Context, hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error)
+	Repository       tenantstore.Repository
+	Details          attachment.DetailStore
+	Checkpoint       func(context.Context, hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error)
+	ScheduleClassify func(organization tracker.OrganizationID, project tracker.ProjectID, item corestore.WorkItem)
+}
+
+type versionSourceKey struct {
+	organization tracker.OrganizationID
+	changeID     string
+	versionID    string
+}
+
+var (
+	invalidatedSourceMu sync.Mutex
+	invalidatedSources  = make(map[versionSourceKey]struct{})
+)
+
+func MarkVersionSourceInvalidated(organization tracker.OrganizationID, changeID, versionID string) {
+	if organization == "" || changeID == "" || versionID == "" {
+		return
+	}
+	invalidatedSourceMu.Lock()
+	defer invalidatedSourceMu.Unlock()
+	if len(invalidatedSources) >= 16384 {
+		clear(invalidatedSources)
+	}
+	invalidatedSources[versionSourceKey{organization: organization, changeID: changeID, versionID: versionID}] = struct{}{}
+}
+
+func ClearVersionSourceInvalidated(organization tracker.OrganizationID, changeID, versionID string) {
+	invalidatedSourceMu.Lock()
+	defer invalidatedSourceMu.Unlock()
+	delete(invalidatedSources, versionSourceKey{organization: organization, changeID: changeID, versionID: versionID})
+}
+
+func isVersionSourceInvalidated(organization tracker.OrganizationID, changeID, versionID string) bool {
+	invalidatedSourceMu.Lock()
+	defer invalidatedSourceMu.Unlock()
+	_, ok := invalidatedSources[versionSourceKey{organization: organization, changeID: changeID, versionID: versionID}]
+	return ok
+}
+
+func VerifyAndReconcileVersionSource(ctx context.Context, details attachment.DetailStore, organization tracker.OrganizationID, row eventstore.Version) (bool, error) {
+	stored, err := VersionStored(ctx, details, organization, row)
+	if err != nil {
+		return false, err
+	}
+	if !stored && versionHasDurableSource(organization, row) {
+		MarkVersionSourceInvalidated(organization, row.ChangeID, row.ID)
+	} else if stored {
+		ClearVersionSourceInvalidated(organization, row.ChangeID, row.ID)
+	}
+	return stored, nil
 }
 
 func VersionStored(ctx context.Context, details attachment.DetailStore, organization tracker.OrganizationID, row eventstore.Version) (bool, error) {
@@ -52,7 +103,7 @@ func versionHasDurableSource(organization tracker.OrganizationID, row eventstore
 func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, project tracker.ProjectID, item corestore.WorkItem) (hubrecords.ClaimSourceFacts, error) {
 	facts := hubrecords.ClaimSourceFacts{Loaded: true}
 	var snapshot hubrecords.TenantAttemptSnapshot
-	var version *eventstore.Version
+	var needsOffPathClassify bool
 	err := deps.Repository.ReadTenant(ctx, organization, corestore.Serving, func(r tenantstore.Reader) error {
 		if workspace, err := r.IsWorkspaceWorkItem(ctx, project, item.NativeID); err != nil || workspace {
 			return err
@@ -81,9 +132,8 @@ func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, p
 			if err != nil {
 				return err
 			}
-			version = &row
 			facts.ChangeID, facts.VersionID = change.ID, row.ID
-			if versionHasDurableSource(organization, row) && deps.Details == nil {
+			if versionHasDurableSource(organization, row) && !isVersionSourceInvalidated(organization, change.ID, row.ID) {
 				facts.VersionStored = true
 				return nil
 			}
@@ -120,6 +170,11 @@ func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, p
 			}
 			snapshot.Event, err = r.LatestRunEvent(ctx, project, attempt.ID)
 		}
+		if attempt.CheckpointPreservesSource == nil {
+			needsOffPathClassify = true
+			facts.CheckpointUnreadable = true
+			return nil
+		}
 		if err == nil {
 			err = hubrecords.ReadTenantAttemptPayload(ctx, r, &snapshot)
 		}
@@ -132,16 +187,8 @@ func Read(ctx context.Context, deps Deps, organization tracker.OrganizationID, p
 	if err != nil {
 		return facts, err
 	}
-	if version != nil && versionHasDurableSource(organization, *version) && deps.Details != nil {
-		facts.VersionStored, err = VersionStored(ctx, deps.Details, organization, *version)
-		if err != nil {
-			return facts, err
-		}
-		if facts.VersionStored {
-			facts.VersionMachine, facts.VersionRunner = "", ""
-			facts.CheckpointMachine, facts.CheckpointRunner = "", ""
-			return facts, nil
-		}
+	if needsOffPathClassify && deps.ScheduleClassify != nil {
+		deps.ScheduleClassify(organization, project, item)
 	}
 	if facts.VersionStored {
 		return facts, nil

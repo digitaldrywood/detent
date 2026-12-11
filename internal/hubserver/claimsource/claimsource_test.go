@@ -234,34 +234,45 @@ func TestReadCorruptDurableBundleFallsBackToLocalCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkpointKey := checkpointRef.Key
+	preservesTrue := true
+	versionRow := eventstore.Version{
+		OrganizationID:      org,
+		ID:                  versionID,
+		ChangeID:            "chg_1",
+		AttemptID:           "att_1",
+		PayloadObjectKey:    payloadRef.Key,
+		PayloadSHA256:       payloadRef.SHA256,
+		PayloadBytes:        payloadRef.CompressedSize,
+		PayloadContentBytes: payloadRef.UncompressedSize,
+		SourceObjectKey:     bundleRef.Key,
+		SourceSHA256:        bundleRef.SHA256,
+		SourceBytes:         bundleRef.CompressedSize,
+		SourceContentBytes:  bundleRef.UncompressedSize,
+	}
 	reader := corruptBundleReader{
 		durableSourceFakeReader: durableSourceFakeReader{
-			change: eventstore.Change{ID: "chg_1", CurrentVersionID: &versionID},
-			version: eventstore.Version{
-				OrganizationID:      org,
-				ID:                  versionID,
-				ChangeID:            "chg_1",
-				AttemptID:           "att_1",
-				PayloadObjectKey:    payloadRef.Key,
-				PayloadSHA256:       payloadRef.SHA256,
-				PayloadBytes:        payloadRef.CompressedSize,
-				PayloadContentBytes: payloadRef.UncompressedSize,
-				SourceObjectKey:     bundleRef.Key,
-				SourceSHA256:        bundleRef.SHA256,
-				SourceBytes:         bundleRef.CompressedSize,
-				SourceContentBytes:  bundleRef.UncompressedSize,
-			},
+			change:  eventstore.Change{ID: "chg_1", CurrentVersionID: &versionID},
+			version: versionRow,
 		},
-		attempt: leasestore.Attempt{ID: "att_1", OrganizationID: org, IssueID: 7, LeaseID: "lease_1", PayloadObjectKey: checkpointRef.Key, CheckpointObjectKey: &checkpointKey},
+		attempt: leasestore.Attempt{ID: "att_1", OrganizationID: org, IssueID: 7, LeaseID: "lease_1", PayloadObjectKey: checkpointRef.Key, CheckpointObjectKey: &checkpointKey, CheckpointPreservesSource: &preservesTrue},
 		lease:   leasestore.Lease{LeaseID: "lease_1", MachineID: "machine_owner"},
 		runner:  "runner_owner",
 		archives: map[string]artifactstore.ArchiveObject{
 			checkpointRef.Key: {OrganizationID: org, Reference: checkpointRef},
 		},
 	}
+	details := missingBundleDetailStore{payloadKey: payloadRef.Key, payload: verJSON}
+	t.Cleanup(func() { ClearVersionSourceInvalidated(org, "chg_1", versionID) })
+	stored, err := VerifyAndReconcileVersionSource(t.Context(), details, org, versionRow)
+	if err != nil {
+		t.Fatalf("VerifyAndReconcileVersionSource() error = %v", err)
+	}
+	if stored {
+		t.Fatal("VerifyAndReconcileVersionSource() reported missing bundle stored")
+	}
 	deps := Deps{
 		Repository: durableSourceFakeRepo{reader: reader},
-		Details:    missingBundleDetailStore{payloadKey: payloadRef.Key, payload: verJSON},
+		Details:    details,
 		Checkpoint: func(context.Context, hubrecords.TenantAttemptSnapshot) (*tracker.NativeCheckpoint, error) {
 			return &tracker.NativeCheckpoint{Storage: "local_only", Availability: "available", WorktreeState: "dirty"}, nil
 		},
@@ -271,12 +282,57 @@ func TestReadCorruptDurableBundleFallsBackToLocalCheckpoint(t *testing.T) {
 		t.Fatalf("Read() error = %v", err)
 	}
 	if facts.VersionStored {
-		t.Fatal("Read() marked missing bundle as VersionStored=true")
+		t.Fatal("Read() marked invalidated bundle as VersionStored=true")
 	}
 	if allowed, _ := Allowed(facts, "machine_owner", "runner_owner"); !allowed {
 		t.Fatal("Allowed() refused original owner with usable local checkpoint")
 	}
 	if allowed, _ := Allowed(facts, "machine_other", "runner_other"); allowed {
-		t.Fatal("Allowed() admitted unrelated runner when referenced bundle was missing")
+		t.Fatal("Allowed() admitted unrelated runner when referenced bundle was invalidated")
+	}
+}
+
+type countingDetailStore struct {
+	attachment.DetailStore
+	reads int
+}
+
+func (c *countingDetailStore) ReadDetail(context.Context, string, attachment.ArchiveReference) ([]byte, error) {
+	c.reads++
+	return nil, errors.New("unexpected object-store read on claim poll")
+}
+
+func TestReadDurableHubSourceZeroBundleReadsOnRepeatedClaims(t *testing.T) {
+	t.Parallel()
+	versionID := "ver_zero_reads"
+	org := tracker.OrganizationID("org_zero_reads")
+	project := tracker.ProjectID("prj_zero_reads")
+	counter := &countingDetailStore{}
+	deps := Deps{
+		Repository: durableSourceFakeRepo{reader: durableSourceFakeReader{
+			change: eventstore.Change{ID: "chg_zr", CurrentVersionID: &versionID},
+			version: eventstore.Version{
+				OrganizationID:     org,
+				ID:                 versionID,
+				ChangeID:           "chg_zr",
+				SourceObjectKey:    "org_zero_reads/bundle",
+				SourceSHA256:       "3333333333333333333333333333333333333333333333333333333333333333",
+				SourceBytes:        128,
+				SourceContentBytes: 256,
+			},
+		}},
+		Details: counter,
+	}
+	for range 5 {
+		facts, err := Read(t.Context(), deps, org, project, corestore.WorkItem{ID: 9, NativeID: "wi_9"})
+		if err != nil {
+			t.Fatalf("Read() error = %v", err)
+		}
+		if !facts.VersionStored {
+			t.Fatal("Read() did not mark durable published version stored")
+		}
+	}
+	if counter.reads != 0 {
+		t.Fatalf("repeated claim reads performed %d bundle object reads, want 0", counter.reads)
 	}
 }

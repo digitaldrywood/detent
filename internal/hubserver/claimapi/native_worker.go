@@ -288,7 +288,7 @@ func (d HTTPDeps) RegisterNativeMachine(c echo.Context) error {
 			return err
 		}
 		merged := runnerfleet.MergeRunnerProviderReports(previous, request.ProviderReports, now)
-		if !dispatchChanged && !providerReportsDispatchEqual(previous, merged) {
+		if !dispatchChanged && !providerReportsDispatchEqual(previous, merged, now) {
 			dispatchChanged = true
 		}
 		if err := w.ReplaceRunnerProviderReports(ctx, identity.RunnerID, merged); err != nil {
@@ -333,12 +333,15 @@ func projectSkillsEqual(previous []runnerstore.ProjectSkill, incoming []skills.P
 	return true
 }
 
-func providerReportsDispatchEqual(left, right []providercapacity.Report) bool {
+func providerReportsDispatchEqual(left, right []providercapacity.Report, now time.Time) bool {
 	if len(left) != len(right) {
 		return false
 	}
 	for i := range left {
 		a, b := left[i], right[i]
+		if a.State(now) != b.State(now) {
+			return false
+		}
 		a.ObservedAt, b.ObservedAt = time.Time{}, time.Time{}
 		if !reflect.DeepEqual(a, b) {
 			return false
