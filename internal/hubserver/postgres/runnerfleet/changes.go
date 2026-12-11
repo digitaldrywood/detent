@@ -170,13 +170,28 @@ func (t *ChangeTracker) MarkRevivedLease(ctx context.Context, tx pgcore.Transact
 	}
 }
 
+func (t *ChangeTracker) MarkExpiredLease(ctx context.Context, tx pgcore.Transaction, leaseID string, runnerID *string) {
+	if t == nil {
+		return
+	}
+	if id := t.resolveLeaseRunner(ctx, tx, leaseID, runnerID); id != "" {
+		if e := t.entry(id); e != nil {
+			e.occupiedInvalidated = true
+			e.addField("occupied_slots")
+			e.addField("occupied_slots_expired")
+		}
+	}
+}
+
 func (t *ChangeTracker) MarkMutatedLease(ctx context.Context, tx pgcore.Transaction, operation, leaseID string, runnerID *string, wasExpired bool, prevLanding, nextLanding int64) {
 	if t == nil {
 		return
 	}
 	switch {
-	case operation == "release" || operation == "expire":
+	case operation == "release":
 		t.MarkLeaseRunner(ctx, tx, leaseID, runnerID)
+	case operation == "expire":
+		t.MarkExpiredLease(ctx, tx, leaseID, runnerID)
 	case operation == "renew" && wasExpired:
 		t.MarkRevivedLease(ctx, tx, leaseID, runnerID)
 	case operation == "renew" && prevLanding == 0 && nextLanding > 0:
@@ -789,7 +804,7 @@ func RunnerWaitRecords(ctx context.Context, tx pgcore.Transaction, runnerIDs []s
 		        r.last_heartbeat_at,r.expires_at,r.removed_at,
 		        coalesce(c.revoked_at IS NOT NULL,true),coalesce(c.created_at,r.created_at),c.expires_at,
 		        coalesce(u.running_version,''),coalesce(u.running_verified_release,false),
-		        (SELECT max(l.expires_at) FROM runner_lease_assignments a JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id WHERE a.organization_id=r.organization_id AND a.runner_id=r.runner_id AND l.released_at IS NULL AND l.expires_at<=$3),
+		        (SELECT max(l.expires_at) FROM runner_lease_assignments a JOIN leases l ON l.organization_id=a.organization_id AND l.lease_id=a.lease_id WHERE a.organization_id=r.organization_id AND a.runner_id=r.runner_id AND l.expires_at<=$3 AND (l.released_at IS NULL OR l.release_reason='expired')),
 		        ARRAY(SELECT window_spec FROM runner_availability_windows w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY position),
 		        ARRAY(SELECT slot_key FROM runner_availability_window_slots w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY slot_key),
 		        ARRAY(SELECT capacity FROM runner_availability_window_slots w WHERE w.organization_id=r.organization_id AND w.runner_id=r.runner_id ORDER BY slot_key)

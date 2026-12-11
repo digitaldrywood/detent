@@ -603,7 +603,7 @@ func (s *session) expire(ctx context.Context, row pgquery.Lease, now time.Time, 
 		return leasestore.Lease{}, corestore.ErrSerializationFailure
 	}
 	if err == nil {
-		s.activeRunnerChangeTracker().MarkLeaseRunner(ctx, s.transactionHandle(), row.LeaseID, row.RunnerID)
+		s.activeRunnerChangeTracker().MarkExpiredLease(ctx, s.transactionHandle(), row.LeaseID, row.RunnerID)
 	}
 	return leasestore.Lease(row), mapError(ctx, err)
 }

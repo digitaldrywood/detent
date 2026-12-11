@@ -657,6 +657,7 @@ func (s *Service) checkRunnerWaitForChanges(
 					futureOccupiedChanges[d.RunnerID]--
 				}
 				isOccupiedRevived := slices.Contains(d.ChangedFields, "occupied_slots_revived")
+				isOccupiedExpired := slices.Contains(d.ChangedFields, "occupied_slots_expired")
 
 				nextObs := runnerstore.ObservedState{
 					ConnectionStatus:       workingStates[idx].ConnectionStatus,
@@ -688,6 +689,11 @@ func (s *Service) checkRunnerWaitForChanges(
 						break
 					}
 					if isOccupiedRevived && workingStates[idx].OccupiedSlots >= currentObserved[idx].OccupiedSlots {
+						resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
+						changes = []operatortool.RunnerChange{}
+						break
+					}
+					if isOccupiedExpired && hadDelta[idx] && workingStates[idx].OccupiedSlots != currentObserved[idx].OccupiedSlots {
 						resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
 						changes = []operatortool.RunnerChange{}
 						break
@@ -724,7 +730,7 @@ func (s *Service) checkRunnerWaitForChanges(
 					since = d.Sequence
 					continue
 				}
-				if releaseUnknown[idx] {
+				if releaseUnknown[idx] || (len(deltas) == limit && !isOccupiedDelta && workingStates[idx].OccupiedSlots != currentObserved[idx].OccupiedSlots) {
 					resyncRequired, resyncReason, since, workingStates = true, "history_gap", head.Sequence, currentStates
 					changes = []operatortool.RunnerChange{}
 					break
