@@ -550,7 +550,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		if execution, ok := req.Execution.(NativeReviewContinuationExecution); ok {
 			runErr = execution.PrepareReview(guarded, continuation.Source)
 			if runErr == nil {
-				if invalidated, checkErr := r.reviewContinuationHasNewHumanFeedback(guarded, req, continuation.Source); checkErr != nil {
+				if invalidated, checkErr := r.reviewContinuationInvalidated(guarded, workflow, mode, req, continuation.Source); checkErr != nil {
 					runErr = checkErr
 				} else if invalidated {
 					req.NativeReviewContinuation = nil
@@ -862,7 +862,29 @@ func executionCheckpointPreservingPublication(execution Execution, state *worksp
 	return executionCheckpoint(state)
 }
 
-func (r *Runner) reviewContinuationHasNewHumanFeedback(ctx context.Context, req RunRequest, source tracker.NativeChangeReference) (bool, error) {
+func (r *Runner) reviewContinuationInvalidated(ctx context.Context, workflow config.Workflow, mode string, req RunRequest, source tracker.NativeChangeReference) (bool, error) {
+	if phase, ok := req.Execution.(PhaseReceiptExecution); ok {
+		liveContinuation, err := phase.PhaseReceipts(ctx, gate.Effective(workflow.Config.Gate).Run)
+		if err != nil && !errors.Is(err, ErrPhaseReceiptsUnsupported) {
+			return false, err
+		}
+		if liveContinuation != nil && liveContinuation.NextPhase == RunModeImplement {
+			return true, nil
+		}
+	}
+	if _, ok := req.Execution.(interface {
+		RefreshRecovery(context.Context) (tracker.NativeRecovery, error)
+	}); ok {
+		checkRun := &runnerRun{
+			r:        r,
+			workflow: workflow,
+			mode:     mode,
+			req:      req,
+		}
+		if mustImpl, err := checkRun.mustScheduleImplementationForContinuation(ctx, source); err != nil || mustImpl {
+			return mustImpl, err
+		}
+	}
 	var validation NativeValidation
 	var err error
 	switch exec := req.Execution.(type) {

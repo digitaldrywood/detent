@@ -703,6 +703,12 @@ func TestNativeCompletionDefersCompletedRuntimeHeartbeatUntilValidationEnds(t *t
 				stage: "validator",
 				err:   tc.validatorErr,
 			}
+			execution.recovery.ChangeDetail = &tracker.ChangeDetail{
+				Change: tracker.ChangeRequest{ID: "chg_example", CurrentVersion: "ver_example"},
+				Versions: []tracker.ChangeVersion{
+					{ID: "ver_example", ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: "deadbeef"}, CreatedAt: t0},
+				},
+			}
 			execution.onValidator = func() {
 				if len(execution.observations) > 0 {
 					phaseDuringValidation = execution.observations[len(execution.observations)-1].Phase

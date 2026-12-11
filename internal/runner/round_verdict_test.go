@@ -1676,22 +1676,41 @@ func TestRunExecutionNativeReviewContinuationDetectsPostSnapshotLiveAmendment(t 
 	}
 }
 
+type remoteRefReconcileWorkspace struct {
+	*fakeWorkspaceBackend
+	observedRef string
+	reconcileFn func(context.Context) (string, error)
+}
+
+func (w *remoteRefReconcileWorkspace) FinalizeNativeWork(ctx context.Context, _ workspace.Info, _ workspace.Issue, validate func(context.Context) error) (string, error) {
+	if err := validate(ctx); err != nil {
+		return "", err
+	}
+	return w.reconcileFn(ctx)
+}
+
 func TestPublicationRecoveryWithHumanFeedbackCarriesImplementationAfterReconcile(t *testing.T) {
 	t.Parallel()
 	const head = "1111111111111111111111111111111111111111"
-	ws := &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Branch: "detent/example"}}
-	r, err := NewRunner(Dependencies{
-		Workflow:     config.Workflow{Config: config.Default(), Prompt: "Complete the issue"},
-		Workspace:    ws,
-		AgentBackend: &roundVerdictTestAgent{},
-		Logger:       slog.New(slog.DiscardHandler),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	t.Run("committed remote ref reconciles then falls through to implementation", func(t *testing.T) {
 		t.Parallel()
+		ws := &remoteRefReconcileWorkspace{
+			fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Branch: "detent/example"}},
+		}
+		ws.reconcileFn = func(context.Context) (string, error) {
+			ws.observedRef = head
+			return head, nil
+		}
+		r, err := NewRunner(Dependencies{
+			Workflow:     config.Workflow{Config: config.Default(), Prompt: "Complete the issue"},
+			Workspace:    ws,
+			AgentBackend: &roundVerdictTestAgent{},
+			Logger:       slog.New(slog.DiscardHandler),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		run := &runnerRun{
 			r:                         r,
 			workflow:                  config.Workflow{Config: config.Default()},
@@ -1710,6 +1729,9 @@ func TestPublicationRecoveryWithHumanFeedbackCarriesImplementationAfterReconcile
 		if err != nil || handled {
 			t.Fatalf("tryRestoredSourceFinalization() = (handled=%v, err=%v), want (false, nil) to continue to implementation", handled, err)
 		}
+		if ws.observedRef != head {
+			t.Fatalf("observed remote ref = %q, want %q before continuing to implementation", ws.observedRef, head)
+		}
 		if run.publicationRecovery || run.implementAfterPublication || !run.afterRunPending {
 			t.Fatalf("post-reconcile state: publicationRecovery=%v implementAfterPublication=%v afterRunPending=%v", run.publicationRecovery, run.implementAfterPublication, run.afterRunPending)
 		}
@@ -1717,7 +1739,23 @@ func TestPublicationRecoveryWithHumanFeedbackCarriesImplementationAfterReconcile
 
 	t.Run("moved remote ref surfaces recovery error instead of silently continuing", func(t *testing.T) {
 		t.Parallel()
-		movedErr := fmt.Errorf("%w: remote ref moved from %s", ErrNativeRecoveryRequired, head)
+		movedHead := "2222222222222222222222222222222222222222"
+		ws := &remoteRefReconcileWorkspace{
+			fakeWorkspaceBackend: &fakeWorkspaceBackend{info: workspace.Info{Path: t.TempDir(), Branch: "detent/example"}},
+		}
+		ws.reconcileFn = func(context.Context) (string, error) {
+			ws.observedRef = movedHead
+			return "", fmt.Errorf("%w: remote ref moved from %s to %s", ErrNativeRecoveryRequired, head, movedHead)
+		}
+		r, err := NewRunner(Dependencies{
+			Workflow:     config.Workflow{Config: config.Default(), Prompt: "Complete the issue"},
+			Workspace:    ws,
+			AgentBackend: &roundVerdictTestAgent{},
+			Logger:       slog.New(slog.DiscardHandler),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		run := &runnerRun{
 			r:                         r,
 			workflow:                  config.Workflow{Config: config.Default()},
@@ -1728,13 +1766,13 @@ func TestPublicationRecoveryWithHumanFeedbackCarriesImplementationAfterReconcile
 			implementAfterPublication: true,
 			req: RunRequest{
 				Mode:      RunModeImplement,
-				Execution: &testExecution{validateErr: movedErr},
+				Execution: &testExecution{},
 				Issue:     connector.Issue{ID: "wi_1"},
 			},
 		}
 		_, handled, err := run.tryRestoredSourceFinalization(t.Context())
-		if !handled || !errors.Is(err, ErrNativeRecoveryRequired) {
-			t.Fatalf("tryRestoredSourceFinalization() = (handled=%v, err=%v), want (true, ErrNativeRecoveryRequired)", handled, err)
+		if !handled || !errors.Is(err, ErrNativeRecoveryRequired) || ws.observedRef != movedHead {
+			t.Fatalf("tryRestoredSourceFinalization() = (handled=%v, err=%v, ref=%q), want (true, ErrNativeRecoveryRequired, %q)", handled, err, ws.observedRef, movedHead)
 		}
 	})
 }

@@ -34,7 +34,31 @@ func reviewRequiresImplementation(recovery tracker.NativeRecovery, repairResume 
 	if len(OutstandingRejections(recovery, repairResume)) > 0 {
 		return true
 	}
-	return !repairResume && detail.Summary.NativeReview == "changes_requested"
+	if detail.Summary.NativeReview == "changes_requested" {
+		if !repairResume {
+			return true
+		}
+		return !hasResolvedRepairRejection(recovery)
+	}
+	return false
+}
+
+func hasResolvedRepairRejection(recovery tracker.NativeRecovery) bool {
+	detail := recovery.ChangeDetail
+	if detail == nil || detail.Change.CurrentVersion == "" {
+		return false
+	}
+	for i := range detail.Reviews {
+		review := &detail.Reviews[i]
+		if review.VersionID != detail.Change.CurrentVersion {
+			continue
+		}
+		if reviewRejected(review) && len(review.RepairDependencies) > 0 && len(review.IndependentFailures()) > 0 &&
+			tracker.RepairDependenciesReady(recovery.Issue, review.RepairDependencies) {
+			return true
+		}
+	}
+	return false
 }
 
 func OutstandingRejections(recovery tracker.NativeRecovery, repairResume bool) []*tracker.ChangeReview {

@@ -9,10 +9,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/runner/runworkspace"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -54,7 +56,12 @@ func (e *retainedReviewExecution) RecoverChangeSource(ctx context.Context) (work
 
 type continuedReviewExecution struct {
 	deadlineRoundExecution
-	phase tracker.NativePhaseReceipt
+	phase         tracker.NativePhaseReceipt
+	latestVerdict *progresscheck.RoundVerdict
+}
+
+func (e *continuedReviewExecution) LatestRoundVerdict(context.Context) (*progresscheck.RoundVerdict, error) {
+	return e.latestVerdict, nil
 }
 
 func (*continuedReviewExecution) PrepareReview(context.Context, tracker.NativeChangeReference) error {
@@ -127,6 +134,21 @@ func TestResumeReviewWorkspaceRetainsExactSource(t *testing.T) {
 			Branch: info.PublishBranch(), HeadSHA: head, TreeSHA: tree,
 		}}
 		execution.recovery.Lease = lease
+		execution.recovery.Change = &tracker.NativeChangeReference{ChangeID: "change_example", VersionID: "version_example", HeadSHA: head}
+		execution.recovery.ChangeDetail = &tracker.ChangeDetail{
+			Change: tracker.ChangeRequest{ID: "change_example", CurrentVersion: "version_example"},
+			Versions: []tracker.ChangeVersion{
+				{ID: "version_example", ChangeVersionInput: tracker.ChangeVersionInput{HeadSHA: head, AttemptID: req.AttemptWorkspace.Attempt}, CreatedAt: time.Now().UTC()},
+			},
+		}
+		criteriaRev, revErr := progresscheck.CriteriaRevision(nil)
+		if revErr != nil {
+			t.Fatal(revErr)
+		}
+		execution.latestVerdict = &progresscheck.RoundVerdict{
+			RoundInput: progresscheck.RoundInput{CriteriaRevision: criteriaRev, HeadSHA: head},
+			AttemptID:  req.AttemptWorkspace.Attempt,
+		}
 		execution.checkpoint = &tracker.NativeCheckpoint{HeadSHA: head}
 		execution.finalized = true
 		source := &retainedLocalReviewWorkspace{LocalGit: local}

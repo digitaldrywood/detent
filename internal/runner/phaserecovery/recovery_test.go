@@ -177,6 +177,16 @@ func TestMustImplementRepairResumeDoesNotSuppressUnrelatedRejection(t *testing.T
 	if !MustImplement(recovery, baseTime, true, false, false) {
 		t.Fatal("MustImplement() = false, want true when unrelated security audit rejection remains open")
 	}
+	summaryOnly := tracker.NativeRecovery{
+		Issue: tracker.NativeIssue{DependencyReady: true},
+		ChangeDetail: &tracker.ChangeDetail{
+			Change:  tracker.ChangeRequest{ID: "chg-1", CurrentVersion: "ver-1"},
+			Summary: tracker.ChangeSummary{NativeReview: "changes_requested"},
+		},
+	}
+	if !MustImplement(summaryOnly, baseTime, true, false, false) {
+		t.Fatal("MustImplement() = false, want true when summary is changes_requested without proven resolved repair rejection")
+	}
 }
 
 func TestMustImplementPerPrincipalReviewsAndUndatedReceipt(t *testing.T) {

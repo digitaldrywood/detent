@@ -2009,19 +2009,33 @@ func (s *runnerRun) mustScheduleImplementationForContinuation(ctx context.Contex
 	landingNeedsWork := s.req.NativeLandingRework != nil || phaserecovery.LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != ""
 	var since time.Time
 	var attemptID string
-	if recovery.ChangeDetail != nil {
-		for _, v := range recovery.ChangeDetail.Versions {
-			if source.VersionID != "" && v.ID == source.VersionID {
-				since = v.CreatedAt
-				attemptID = v.AttemptID
-				break
+	versionFound := false
+	if source.VersionID != "" {
+		if recovery.ChangeDetail != nil {
+			for _, v := range recovery.ChangeDetail.Versions {
+				if v.ID == source.VersionID {
+					since = v.CreatedAt
+					attemptID = v.AttemptID
+					versionFound = true
+					break
+				}
 			}
 		}
+		if !versionFound {
+			return true, nil
+		}
 	}
-	if since.IsZero() && source.HeadSHA != "" {
+	if since.IsZero() && source.VersionID == "" && source.HeadSHA != "" {
+		var matchedAttempt string
+		if s.req.phaseContinuation != nil && s.req.phaseContinuation.LastPushed != nil && s.req.phaseContinuation.LastPushed.HeadSHA == source.HeadSHA {
+			matchedAttempt = s.req.phaseContinuation.LastPushed.AttemptID
+		}
+		if matchedAttempt == "" {
+			return true, nil
+		}
 		for i := len(recovery.Attempts) - 1; i >= 0 && since.IsZero(); i-- {
 			attempt := recovery.Attempts[i]
-			if attemptID != "" && attempt.AttemptID != attemptID {
+			if attempt.AttemptID != matchedAttempt {
 				continue
 			}
 			for j := len(attempt.Steps) - 1; j >= 0; j-- {
@@ -2060,6 +2074,9 @@ func (s *runnerRun) reusedSourceBinding(recovery tracker.NativeRecovery) (since 
 		return time.Time{}
 	}
 	turnStepCompletedAt := func(targetAttemptID, targetHead string) time.Time {
+		if targetHead == "" {
+			return time.Time{}
+		}
 		for i := len(recovery.Attempts) - 1; i >= 0; i-- {
 			attempt := recovery.Attempts[i]
 			if targetAttemptID != "" && attempt.AttemptID != targetAttemptID {
@@ -2070,7 +2087,7 @@ func (s *runnerRun) reusedSourceBinding(recovery tracker.NativeRecovery) (since 
 				if step.Step != "agent_turn" || step.CompletedAt.IsZero() {
 					continue
 				}
-				if targetHead != "" && step.Source.HeadSHA != targetHead {
+				if step.Source.HeadSHA != targetHead {
 					continue
 				}
 				return step.CompletedAt
@@ -2087,7 +2104,7 @@ func (s *runnerRun) reusedSourceBinding(recovery tracker.NativeRecovery) (since 
 			versionID = recovery.Change.VersionID
 		}
 		since = versionCreatedAt(versionID, head, attemptID)
-		if since.IsZero() {
+		if since.IsZero() && versionID == "" {
 			since = turnStepCompletedAt(attemptID, head)
 		}
 	case s.turnRecovery != nil:
@@ -2938,6 +2955,9 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 	var repair *sourceRepair
 	if !errors.As(err, &repair) || sessionErr != nil {
 		if err == nil && sessionErr == nil && s.implementAfterPublication {
+			if validateErr := s.req.Execution.Validate(ctx); validateErr != nil {
+				return result, true, validateErr
+			}
 			s.publicationRecovery = false
 			s.implementAfterPublication = false
 			s.req.reviewSource = reviewSource

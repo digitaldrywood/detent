@@ -120,11 +120,23 @@ func (r *Runner) generateTextTurn(ctx context.Context, backend AgentBackend, req
 	usageCtx, cancelUsage := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	usageErr := reportTurnUsage(usageCtx, execution, usage, request.Model, backendKind, r.usagePricerForContext(ctx), r.logger)
 	cancelUsage()
+	if err != nil && cleanupErr == nil && usageErr == nil {
+		if finished := finish(err); finished != nil {
+			return "", &textGenerationError{err: finished}
+		}
+	}
 	if err := errors.Join(finish(errors.Join(err, cleanupErr)), usageErr); err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(text.String()), nil
 }
+
+type textGenerationError struct {
+	err error
+}
+
+func (e *textGenerationError) Error() string { return e.err.Error() }
+func (e *textGenerationError) Unwrap() error { return e.err }
 
 func (r *Runner) installDependencyReasonGenerator(ctx context.Context, req RunRequest) context.Context {
 	source, ok := req.Execution.(DependencyReasonExecution)
