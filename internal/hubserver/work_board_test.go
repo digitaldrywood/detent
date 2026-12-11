@@ -3,28 +3,73 @@ package hubserver
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
 
 	"github.com/labstack/echo/v4"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
 	"github.com/digitaldrywood/detent/internal/hubserver/boardview"
+	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/hubserver/viewstore"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
+
+type boardViewReader interface {
+	BoardView(context.Context, viewstore.BoardViewSelection) (viewstore.BoardViewRows, error)
+}
+
+type countingBoardViewReader struct {
+	tenantstore.Reader
+	boardView      boardViewReader
+	boardViewCalls *atomic.Int64
+}
+
+func (r countingBoardViewReader) BoardView(ctx context.Context, selection viewstore.BoardViewSelection) (viewstore.BoardViewRows, error) {
+	r.boardViewCalls.Add(1)
+	return r.boardView.BoardView(ctx, selection)
+}
+
+type countingBoardViewRepository struct {
+	tenantstore.Repository
+	snapshot       tenantstore.SnapshotRepository
+	readCalls      atomic.Int64
+	snapshotCalls  atomic.Int64
+	boardViewCalls atomic.Int64
+}
+
+func (r *countingBoardViewRepository) ReadTenant(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, fn func(tenantstore.Reader) error) error {
+	r.readCalls.Add(1)
+	return r.Repository.ReadTenant(ctx, org, workload, fn)
+}
+
+func (r *countingBoardViewRepository) ReadTenantSnapshot(ctx context.Context, org tracker.OrganizationID, workload corestore.Workload, fn func(tenantstore.Reader) error) error {
+	r.snapshotCalls.Add(1)
+	return r.snapshot.ReadTenantSnapshot(ctx, org, workload, func(reader tenantstore.Reader) error {
+		model, ok := reader.(boardViewReader)
+		if !ok {
+			return fn(reader)
+		}
+		return fn(countingBoardViewReader{Reader: reader, boardView: model, boardViewCalls: &r.boardViewCalls})
+	})
+}
 
 func TestWorkBoardEncodingNegotiation(t *testing.T) {
 	t.Parallel()
 	service := newPostgresNativeService(t, Config{RunDetails: &memoryRunDetails{}})
 	org := tracker.OrganizationID(service.appOrganizationID())
 	fixture := newNativeFixture(t, service, org, "Example board")
+	other := newNativeFixture(t, service, org, "Example restricted")
 	seedBoardCards(t, service, org, fixture.project.ID, boardSeedCard{id: "wi_board_encoding", number: 1, state: "Todo"})
+	seedBoardCards(t, service, org, other.project.ID, boardSeedCard{id: "wi_board_other", number: 1, state: "Todo"})
 
 	credential, status, err := service.authenticateTenantAPIHash(t.Context(), org, apikey.HashToken(fixture.token), "", "")
 	if err != nil {
@@ -35,7 +80,7 @@ func TestWorkBoardEncodingNegotiation(t *testing.T) {
 	runnerCred := credential
 	runnerCred.Runner.RunnerID = "runner_example"
 
-	counter := &countingSnapshotRepository{
+	counter := &countingBoardViewRepository{
 		Repository: service.config.TenantRepository,
 		snapshot:   service.config.TenantRepository.(tenantstore.SnapshotRepository),
 	}
@@ -43,140 +88,180 @@ func TestWorkBoardEncodingNegotiation(t *testing.T) {
 
 	validQuery := url.Values{"project": {string(fixture.project.ID)}}.Encode()
 	compactQuery := url.Values{"project": {string(fixture.project.ID)}, "format": {"compact"}}.Encode()
+	restrictedQuery := url.Values{"project": {string(other.project.ID)}}.Encode()
+	unknownExcludeLaneQuery := url.Values{"project": {string(fixture.project.ID)}, "exclude_lane": {"Nonexistent"}}.Encode()
+	knownExcludeLaneQuery := url.Values{"project": {string(fixture.project.ID)}, "exclude_lane": {"Todo"}}.Encode()
 
 	for _, test := range []struct {
-		name         string
-		organization string
-		credential   *hubapi.APICredential
-		query        string
-		accept       string
-		wantStatus   int
-		wantGzip     bool
-		wantCompact  bool
-		wantRead     bool
-		wantVary     bool
+		name           string
+		organization   string
+		credential     *hubapi.APICredential
+		query          string
+		accept         string
+		wantStatus     int
+		wantGzip       bool
+		wantCompact    bool
+		wantBoardRead  bool
+		wantNoRepoRead bool
+		wantVary       bool
 	}{
 		{
-			name:         "identity refused skips board read",
-			organization: string(org),
-			credential:   &credential,
-			query:        validQuery,
-			accept:       "identity;q=0",
-			wantStatus:   http.StatusNotAcceptable,
-			wantRead:     false,
-			wantVary:     true,
+			name:          "identity refused skips board read",
+			organization:  string(org),
+			credential:    &credential,
+			query:         validQuery,
+			accept:        "identity;q=0",
+			wantStatus:    http.StatusNotAcceptable,
+			wantBoardRead: false,
+			wantVary:      true,
 		},
 		{
-			name:         "wildcard refused skips board read",
-			organization: string(org),
-			credential:   &credential,
-			query:        validQuery,
-			accept:       "*;q=0",
-			wantStatus:   http.StatusNotAcceptable,
-			wantRead:     false,
-			wantVary:     true,
+			name:          "wildcard refused skips board read",
+			organization:  string(org),
+			credential:    &credential,
+			query:         validQuery,
+			accept:        "*;q=0",
+			wantStatus:    http.StatusNotAcceptable,
+			wantBoardRead: false,
+			wantVary:      true,
 		},
 		{
-			name:         "gzip returns compressed board",
-			organization: string(org),
-			credential:   &credential,
-			query:        validQuery,
-			accept:       "gzip",
-			wantStatus:   http.StatusOK,
-			wantGzip:     true,
-			wantRead:     true,
-			wantVary:     true,
+			name:          "known excluded lane refused skips board read",
+			organization:  string(org),
+			credential:    &credential,
+			query:         knownExcludeLaneQuery,
+			accept:        "*;q=0",
+			wantStatus:    http.StatusNotAcceptable,
+			wantBoardRead: false,
+			wantVary:      true,
 		},
 		{
-			name:         "missing accept-encoding returns identity board",
-			organization: string(org),
-			credential:   &credential,
-			query:        validQuery,
-			accept:       "",
-			wantStatus:   http.StatusOK,
-			wantGzip:     false,
-			wantRead:     true,
-			wantVary:     true,
+			name:          "restricted key requesting unreadable project returns 404 before 406",
+			organization:  string(org),
+			credential:    &credential,
+			query:         restrictedQuery,
+			accept:        "*;q=0",
+			wantStatus:    http.StatusNotFound,
+			wantBoardRead: false,
 		},
 		{
-			name:         "compact format with gzip",
-			organization: string(org),
-			credential:   &credential,
-			query:        compactQuery,
-			accept:       "gzip",
-			wantStatus:   http.StatusOK,
-			wantGzip:     true,
-			wantCompact:  true,
-			wantRead:     true,
-			wantVary:     true,
+			name:          "unknown excluded lane returns 422 before 406",
+			organization:  string(org),
+			credential:    &credential,
+			query:         unknownExcludeLaneQuery,
+			accept:        "*;q=0",
+			wantStatus:    http.StatusUnprocessableEntity,
+			wantBoardRead: false,
 		},
 		{
-			name:         "unauthenticated returns 404 before 406",
-			organization: string(org),
-			credential:   nil,
-			query:        validQuery,
-			accept:       "*;q=0",
-			wantStatus:   http.StatusNotFound,
-			wantRead:     false,
+			name:          "gzip returns compressed board",
+			organization:  string(org),
+			credential:    &credential,
+			query:         validQuery,
+			accept:        "gzip",
+			wantStatus:    http.StatusOK,
+			wantGzip:      true,
+			wantBoardRead: true,
+			wantVary:      true,
 		},
 		{
-			name:         "wrong organization returns 404 before 406",
-			organization: "org_other",
-			credential:   &credential,
-			query:        validQuery,
-			accept:       "*;q=0",
-			wantStatus:   http.StatusNotFound,
-			wantRead:     false,
+			name:          "missing accept-encoding returns identity board",
+			organization:  string(org),
+			credential:    &credential,
+			query:         validQuery,
+			accept:        "",
+			wantStatus:    http.StatusOK,
+			wantGzip:      false,
+			wantBoardRead: true,
+			wantVary:      true,
 		},
 		{
-			name:         "worker scope returns 404 before 406",
-			organization: string(org),
-			credential:   &workerCred,
-			query:        validQuery,
-			accept:       "*;q=0",
-			wantStatus:   http.StatusNotFound,
-			wantRead:     false,
+			name:          "compact format with gzip",
+			organization:  string(org),
+			credential:    &credential,
+			query:         compactQuery,
+			accept:        "gzip",
+			wantStatus:    http.StatusOK,
+			wantGzip:      true,
+			wantCompact:   true,
+			wantBoardRead: true,
+			wantVary:      true,
 		},
 		{
-			name:         "runner credential returns 404 before 406",
-			organization: string(org),
-			credential:   &runnerCred,
-			query:        validQuery,
-			accept:       "*;q=0",
-			wantStatus:   http.StatusNotFound,
-			wantRead:     false,
+			name:           "unauthenticated returns 404 before 406",
+			organization:   string(org),
+			credential:     nil,
+			query:          validQuery,
+			accept:         "*;q=0",
+			wantStatus:     http.StatusNotFound,
+			wantBoardRead:  false,
+			wantNoRepoRead: true,
 		},
 		{
-			name:         "invalid format returns 422 before 406",
-			organization: string(org),
-			credential:   &credential,
-			query:        "format=invalid",
-			accept:       "*;q=0",
-			wantStatus:   http.StatusUnprocessableEntity,
-			wantRead:     false,
+			name:           "wrong organization returns 404 before 406",
+			organization:   "org_other",
+			credential:     &credential,
+			query:          validQuery,
+			accept:         "*;q=0",
+			wantStatus:     http.StatusNotFound,
+			wantBoardRead:  false,
+			wantNoRepoRead: true,
 		},
 		{
-			name:         "malformed query returns 422 before 406",
-			organization: string(org),
-			credential:   &credential,
-			query:        "project=%zz",
-			accept:       "*;q=0",
-			wantStatus:   http.StatusUnprocessableEntity,
-			wantRead:     false,
+			name:           "worker scope returns 404 before 406",
+			organization:   string(org),
+			credential:     &workerCred,
+			query:          validQuery,
+			accept:         "*;q=0",
+			wantStatus:     http.StatusNotFound,
+			wantBoardRead:  false,
+			wantNoRepoRead: true,
 		},
 		{
-			name:         "invalid cursor returns 422 before 406",
-			organization: string(org),
-			credential:   &credential,
-			query:        "lane=Done&cursor=invalid",
-			accept:       "*;q=0",
-			wantStatus:   http.StatusUnprocessableEntity,
-			wantRead:     false,
+			name:           "runner credential returns 404 before 406",
+			organization:   string(org),
+			credential:     &runnerCred,
+			query:          validQuery,
+			accept:         "*;q=0",
+			wantStatus:     http.StatusNotFound,
+			wantBoardRead:  false,
+			wantNoRepoRead: true,
+		},
+		{
+			name:           "invalid format returns 422 before 406",
+			organization:   string(org),
+			credential:     &credential,
+			query:          "format=invalid",
+			accept:         "*;q=0",
+			wantStatus:     http.StatusUnprocessableEntity,
+			wantBoardRead:  false,
+			wantNoRepoRead: true,
+		},
+		{
+			name:           "malformed query returns 422 before 406",
+			organization:   string(org),
+			credential:     &credential,
+			query:          "project=%zz",
+			accept:         "*;q=0",
+			wantStatus:     http.StatusUnprocessableEntity,
+			wantBoardRead:  false,
+			wantNoRepoRead: true,
+		},
+		{
+			name:           "invalid cursor returns 422 before 406",
+			organization:   string(org),
+			credential:     &credential,
+			query:          "lane=Done&cursor=invalid",
+			accept:         "*;q=0",
+			wantStatus:     http.StatusUnprocessableEntity,
+			wantBoardRead:  false,
+			wantNoRepoRead: true,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			counter.readCalls.Store(0)
 			counter.snapshotCalls.Store(0)
+			counter.boardViewCalls.Store(0)
 
 			req := httptest.NewRequest(http.MethodGet, "/api/v2/organizations/"+test.organization+"/work-board?"+test.query, nil).WithContext(t.Context())
 			if test.accept != "" {
@@ -195,12 +280,17 @@ func TestWorkBoardEncodingNegotiation(t *testing.T) {
 			if rec.Code != test.wantStatus {
 				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, test.wantStatus, rec.Body.String())
 			}
-			reads := counter.readCalls.Load() + counter.snapshotCalls.Load()
-			if test.wantRead && counter.snapshotCalls.Load() == 0 {
-				t.Fatalf("snapshotCalls = 0, want > 0")
+			boardReads := counter.boardViewCalls.Load()
+			if test.wantBoardRead && boardReads == 0 {
+				t.Fatalf("boardViewCalls = 0, want > 0")
 			}
-			if !test.wantRead && reads != 0 {
-				t.Fatalf("repository reads = %d (read=%d, snapshot=%d), want 0", reads, counter.readCalls.Load(), counter.snapshotCalls.Load())
+			if !test.wantBoardRead && boardReads != 0 {
+				t.Fatalf("boardViewCalls = %d, want 0", boardReads)
+			}
+			if test.wantNoRepoRead {
+				if reads := counter.readCalls.Load() + counter.snapshotCalls.Load(); reads != 0 {
+					t.Fatalf("repository reads = %d (read=%d, snapshot=%d), want 0", reads, counter.readCalls.Load(), counter.snapshotCalls.Load())
+				}
 			}
 			if test.wantVary && rec.Header().Get("Vary") != "Accept-Encoding" {
 				t.Fatalf("Vary = %q, want Accept-Encoding", rec.Header().Get("Vary"))
