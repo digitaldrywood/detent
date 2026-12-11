@@ -1,14 +1,11 @@
 package web
 
 import (
-	"context"
 	"errors"
 	"log/slog"
 	"net/http"
 
 	"github.com/labstack/echo/v4"
-
-	"github.com/digitaldrywood/detent/internal/orchestrator"
 )
 
 type healthStateEndpoints struct {
@@ -28,27 +25,6 @@ type healthStateEndpoint struct {
 	CanceledRequestCount uint64 `json:"canceled_request_count"`
 	LastOutcome          string `json:"last_outcome"`
 }
-
-type Refresher interface {
-	RequestRefresh(context.Context) (RefreshResponse, error)
-}
-
-type TargetedRefresher interface {
-	RequestTargetedRefresh(context.Context, RefreshTarget) (RefreshResponse, error)
-}
-
-type RefreshTarget struct {
-	Repository        string   `json:"repository,omitempty"`
-	IssueNumber       int      `json:"issue_number,omitempty"`
-	PullRequestNumber int      `json:"pull_request_number,omitempty"`
-	SHA               string   `json:"sha,omitempty"`
-	Branch            string   `json:"branch,omitempty"`
-	Event             string   `json:"event,omitempty"`
-	DeliveryID        string   `json:"delivery_id,omitempty"`
-	ProjectIDs        []string `json:"-"`
-}
-
-type RefreshResponse = orchestrator.RefreshResponse
 
 func (s *Server) handleHTTPError(err error, c echo.Context) {
 	if c.Response().Committed {

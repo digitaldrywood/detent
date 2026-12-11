@@ -15,22 +15,16 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	tea "charm.land/bubbletea/v2"
-
 	"github.com/digitaldrywood/detent/internal/buildinfo"
-	"github.com/digitaldrywood/detent/internal/hub"
 	"github.com/digitaldrywood/detent/internal/instancelock"
-	"github.com/digitaldrywood/detent/internal/logging"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/telemetry"
-	"github.com/digitaldrywood/detent/internal/tui"
 	detentupdate "github.com/digitaldrywood/detent/internal/update"
 )
 
@@ -42,44 +36,15 @@ const controllerRemoteAddressHeader = "X-Detent-Control-Remote-Address"
 const controllerStartupTimeout = time.Minute
 
 type controllerSettings struct {
-	Address  string
-	Key      string
-	Terminal bool
+	Address string
+	Key     string
 }
 
 type controllerSettingsKey struct{}
 
-type controllerViewKey struct{}
-
-type controllerView struct {
-	snapshots *hub.Hub[telemetry.Snapshot]
-	program   *tea.Program
-}
-
 type controllerReady struct {
 	Address string
 	Build   buildinfo.Info
-}
-
-func (v *controllerView) publish(base telemetry.Snapshot, owners map[*controllerProcess]*telemetry.Snapshot, stopping bool) error {
-	base.Running = nil
-	for _, snapshot := range owners {
-		if snapshot != nil {
-			base.Running = append(base.Running, snapshot.Running...)
-		}
-	}
-	slices.SortFunc(base.Running, func(a, b telemetry.Running) int {
-		if order := a.StartedAt.Compare(b.StartedAt); order != 0 {
-			return order
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
-	base.Counts.Running = len(base.Running)
-	if stopping {
-		base.Shutdown.Status, base.Shutdown.Draining = "draining", true
-		base.Shutdown.SessionsRemaining = len(base.Running)
-	}
-	return v.snapshots.Publish(base)
 }
 
 type controllerConnection struct {
@@ -309,7 +274,7 @@ func superviseControllers(ctx context.Context, cfg BootConfig) (runErr error) {
 	if _, err := rand.Read(secret); err != nil {
 		return err
 	}
-	settings := controllerSettings{Address: listener.Addr().String(), Key: hex.EncodeToString(secret), Terminal: shouldLaunchTerminalDashboard(cfg)}
+	settings := controllerSettings{Address: listener.Addr().String(), Key: hex.EncodeToString(secret)}
 	runCtx = context.WithValue(runCtx, controllerSettingsKey{}, settings)
 	var target atomic.Pointer[url.URL]
 	transport := &http.Transport{}
@@ -341,35 +306,6 @@ func superviseControllers(ctx context.Context, cfg BootConfig) (runErr error) {
 	var stderr io.Writer = os.Stderr
 	if cfg.serviceStdout != nil {
 		stdout, stderr = cfg.serviceStdout, cfg.serviceStderr
-	}
-	if settings.Terminal {
-		defer cfg.Shutdown.suppressSignalNotices(true)()
-		writer, err := newRotatingLogWriter(runtimeLogPath(cfg), runtimeLogRotation(cfg.Runtime))
-		if err != nil {
-			return err
-		}
-		defer func() { runErr = errors.Join(runErr, writer.Close()) }()
-		previous := slog.Default()
-		level := resolveRuntimeLogLevel(parseSlogLevel(cfg.Runtime.LogLevel.Value), []*slog.LevelVar{cfg.LogLevel})
-		slog.SetDefault(slog.New(logging.NewHandler(writer, level, false, logging.SourceFromEnv(os.Getenv))))
-		defer slog.SetDefault(previous)
-		stdout, stderr = writer, writer
-		snapshots := hub.New[telemetry.Snapshot]()
-		model, err := tui.NewModel(runCtx, snapshots, tui.WithBuild(cfg.Build), tui.WithLogPath(runtimeLogPath(cfg)), tui.WithInterruptFunc(func() { requestTerminalShutdownInterrupt(cfg.Shutdown) }))
-		if err != nil {
-			return err
-		}
-		defer model.Close()
-		program := tea.NewProgram(model, terminalDashboardProgramOptions()...)
-		runCtx = context.WithValue(runCtx, controllerViewKey{}, &controllerView{snapshots: snapshots, program: program})
-		uiDone := make(chan error, 1)
-		go func() {
-			final, err := runTerminalDashboardProgram(runCtx, program)
-			err = errors.Join(err, writeTerminalDashboardSummary(cfg.Output, final, model))
-			cancel()
-			uiDone <- err
-		}()
-		defer func() { cancel(); runErr = terminalDashboardError(runErr, <-uiDone) }()
 	}
 	return runControllerSupervisor(runCtx, cfg.Shutdown, binary, os.Args[1:], stdout, stderr, &target, controllerSupervisorConfig{restart: cfg.Restart})
 }
@@ -474,13 +410,6 @@ func runControllerSupervisor(ctx context.Context, shutdown *ShutdownController, 
 	}
 	var result error
 	stopping := false
-	var activeSnapshot telemetry.Snapshot
-	publishView := func() error {
-		if view, ok := runCtx.Value(controllerViewKey{}).(*controllerView); ok {
-			return view.publish(activeSnapshot, processes, stopping)
-		}
-		return nil
-	}
 	for len(processes) > 0 {
 		select {
 		case <-ctx.Done():
@@ -506,11 +435,8 @@ func runControllerSupervisor(ctx context.Context, shutdown *ShutdownController, 
 			case "snapshot":
 				if _, known := processes[event.process]; known {
 					processes[event.process] = event.snapshot
-					if event.process == active {
-						activeSnapshot = *event.snapshot
-					}
 				}
-				event.reply <- publishView()
+				event.reply <- nil
 			case "restart":
 				if stopping || event.process != active || starting != nil || strings.TrimSpace(event.value) == "" {
 					event.reply <- errors.New("controller replacement is unavailable")
@@ -548,9 +474,6 @@ func runControllerSupervisor(ctx context.Context, shutdown *ShutdownController, 
 				target.Store(address)
 				finishStartup()
 				active, starting = starting, nil
-				if view, ok := runCtx.Value(controllerViewKey{}).(*controllerView); ok {
-					view.program.Send(event.build)
-				}
 				event.reply <- nil
 				if pending != nil {
 					pending.reply <- nil
@@ -583,9 +506,6 @@ func runControllerSupervisor(ctx context.Context, shutdown *ShutdownController, 
 					for process := range processes {
 						workers.Go(func() { process.shutdown(runCtx, ShutdownRequestDrain) })
 					}
-				}
-				if err := publishView(); err != nil {
-					slog.Warn("publish terminal controller exit", "error", err)
 				}
 			}
 		}

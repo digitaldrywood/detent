@@ -1,9 +1,13 @@
 package templates
 
 import (
+	"bytes"
+	"context"
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/a-h/templ"
 )
 
 func TestHostedBillingOverLimitRemedy(t *testing.T) {
@@ -292,4 +296,13 @@ func hostedTestData(mode string) HostedPageData {
 		Projects:      []HostedProjectChoice{{ID: "project-example", Name: "Private project"}},
 		Members:       []HostedMember{{ID: "member-example", UserID: "user-example", Role: "member"}},
 	}
+}
+
+func renderSSEFingerprintComponent(t *testing.T, component templ.Component) string {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := component.Render(context.Background(), &buf); err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	return buf.String()
 }
