@@ -2564,6 +2564,82 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if err := <-upDone2; !errors.Is(err, context.Canceled) {
 				t.Fatalf("upgrade run 2 exit = %v, want context.Canceled", err)
 			}
+			if err := errors.Join(upgradeStdout2.Close(), upgradeStderr2.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			upgradeInterruptStderr := openServiceLogFixture(t, upgradeErrPath)
+			upgradeInterruptedPayload := strings.Repeat("x", 64) + "INTERRUPTED-0016"
+			wantInterruptedTail := upgradeInterruptedPayload[len(upgradeInterruptedPayload)-upgradeMaxSize:]
+			if _, err := upgradeInterruptStderr.WriteString(upgradeInterruptedPayload); err != nil {
+				t.Fatal(err)
+			}
+			var stagedSnapshotName string
+			interruptErr := errors.New("simulated stop after compact truncate")
+			interruptLog := &serviceLog{
+				path:   upgradeErrPath,
+				stream: upgradeInterruptStderr,
+				onCompactAfterTruncate: func(snapshotName string) error {
+					stagedSnapshotName = snapshotName
+					return interruptErr
+				},
+			}
+			if err := interruptLog.retain(logRotation{MaxSizeBytes: int64(upgradeMaxSize), MaxBackups: upgradeMaxBackups}); !errors.Is(err, interruptErr) {
+				t.Fatalf("interrupted compact retain() error = %v, want %v", err, interruptErr)
+			}
+			if err := errors.Join(interruptLog.close(), upgradeInterruptStderr.Close()); err != nil {
+				t.Fatal(err)
+			}
+			if stagedSnapshotName == "" {
+				t.Fatal("expected staged compact snapshot before interruption")
+			}
+			assertServiceLogText(t, upgradeErrPath, "")
+			upgradeLogDir := filepath.Dir(upgradeErrPath)
+			compactMarkerPath := filepath.Join(upgradeLogDir, serviceLogCompactMarkerName(filepath.Base(upgradeErrPath)))
+			if _, err := os.Lstat(compactMarkerPath); err != nil {
+				t.Fatalf("compact marker missing after interruption: %v", err)
+			}
+			stagedSnapshotPath := filepath.Join(upgradeLogDir, stagedSnapshotName)
+			if _, err := os.Lstat(stagedSnapshotPath); err != nil {
+				t.Fatalf("staged compact snapshot missing after interruption: %v", err)
+			}
+
+			upgradeStdout3 := openServiceLogFixture(t, upgradeOutPath)
+			upgradeStderr3 := openServiceLogFixture(t, upgradeErrPath)
+			upCtx3, upCancel3 := context.WithCancel(t.Context())
+			_, upDone3 := startUpgradeEnrolled(upCtx3, upgradeStdout3, upgradeStderr3)
+			t.Cleanup(func() {
+				upCancel3()
+				<-upDone3
+				_ = upgradeStdout3.Close()
+				_ = upgradeStderr3.Close()
+			})
+			assertServiceLogText(t, upgradeErrPath, wantInterruptedTail)
+			if _, err := os.Lstat(compactMarkerPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("compact marker lstat after recovery = %v, want os.ErrNotExist", err)
+			}
+			if _, err := os.Lstat(stagedSnapshotPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("staged compact snapshot lstat after recovery = %v, want os.ErrNotExist", err)
+			}
+			assertUnmarkedBackupsPreserved("after interrupted compaction restart recovery")
+			if _, err := upgradeStderr3.WriteString("-after-recovery"); err != nil {
+				t.Fatal(err)
+			}
+			testenv.WaitUntil(t, upCtx3, func() error {
+				active, err := os.ReadFile(upgradeErrPath)
+				if err != nil {
+					return err
+				}
+				if len(active) > upgradeMaxSize || !strings.HasSuffix(string(active), "-after-recovery") {
+					return fmt.Errorf("upgrade post-recovery append = %q (len %d), waiting for <=%d ending with -after-recovery", string(active), len(active), upgradeMaxSize)
+				}
+				return nil
+			})
+			assertUnmarkedBackupsPreserved("after interrupted compaction post-recovery append")
+			upCancel3()
+			if err := <-upDone3; !errors.Is(err, context.Canceled) {
+				t.Fatalf("upgrade run 3 exit = %v, want context.Canceled", err)
+			}
 
 			preRotRoot := t.TempDir()
 			preRotConfigPath := filepath.Join(preRotRoot, "global.yaml")
@@ -5386,20 +5462,28 @@ func TestRotatingLogWriterRemainsUsableAfterSymlinkBackupRefusal(t *testing.T) {
 		if err := os.WriteFile(rotatedLogPath(sparsePath, 100), []byte("sparse100"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := sparseWriter.Write([]byte("third123")); err != nil {
-			t.Fatalf("Write() rotation in sparse backup dir error = %v", err)
-		}
-		assertServiceLogText(t, rotatedLogPath(sparsePath, 101), "sparse100")
-		assertServiceLogText(t, rotatedLogPath(sparsePath, 2), "first123")
-		assertServiceLogText(t, rotatedLogPath(sparsePath, 1), "second12")
-		assertServiceLogText(t, sparsePath, "third123")
-
 		sparseSymlink := rotatedLogPath(sparsePath, 500)
 		if err := os.Symlink(sparseForeign, sparseSymlink); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := sparseWriter.Write([]byte("third123")); err != nil {
+			t.Fatalf("Write() rotation in sparse backup dir error = %v", err)
+		}
+		assertServiceLogText(t, rotatedLogPath(sparsePath, 100), "sparse100")
+		if _, err := os.Lstat(rotatedLogPath(sparsePath, 101)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("sparse .101 lstat = %v, want os.ErrNotExist", err)
+		}
+		assertServiceLogText(t, sparseForeign, "untouched")
+		assertServiceLogText(t, rotatedLogPath(sparsePath, 2), "first123")
+		assertServiceLogText(t, rotatedLogPath(sparsePath, 1), "second12")
+		assertServiceLogText(t, sparsePath, "third123")
+
+		contiguousSymlink := rotatedLogPath(sparsePath, 3)
+		if err := os.Symlink(sparseForeign, contiguousSymlink); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := sparseWriter.Write([]byte("fourth12")); err == nil {
-			t.Fatal("Write() with sparse symlink backup succeeded, want error")
+			t.Fatal("Write() with contiguous symlink backup succeeded, want error")
 		}
 		assertServiceLogText(t, sparseForeign, "untouched")
 		assertServiceLogText(t, sparsePath, "third123")
