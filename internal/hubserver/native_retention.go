@@ -204,8 +204,10 @@ func (s *Service) expireNativeRecordsBudget(ctx context.Context, now time.Time, 
 				return nil
 			}
 			return s.config.TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(w tenantstore.Writer) error {
-				if err := w.PruneRunnerHostMetrics(ctx, cutoff, budget.limit(runnerstore.MaxRunnerHostPruneBatch)); err != nil {
+				if pruned, err := w.PruneRunnerHostMetrics(ctx, cutoff, budget.limit(runnerstore.MaxRunnerHostPruneBatch)); err != nil {
 					return err
+				} else {
+					budget.consume(int(pruned))
 				}
 				if budget.exhausted() {
 					return nil

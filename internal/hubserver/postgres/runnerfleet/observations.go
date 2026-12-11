@@ -247,10 +247,13 @@ func ReplaceRunnerAdmissionObservation(ctx context.Context, tx pgcore.Transactio
 	return InsertCurrentRows(ctx, tx, table)
 }
 
-func PruneRunnerHostMetrics(ctx context.Context, tx pgcore.Transaction, cutoff time.Time, limit int) error {
+func PruneRunnerHostMetrics(ctx context.Context, tx pgcore.Transaction, cutoff time.Time, limit int) (int64, error) {
 	if cutoff.IsZero() || limit < 1 || limit > runnerstore.MaxRunnerHostPruneBatch {
-		return corestore.ErrInvalidPage
+		return 0, corestore.ErrInvalidPage
 	}
-	_, err := tx.DB.Exec(ctx, `DELETE FROM runner_host_metric_segments WHERE ctid IN (SELECT ctid FROM runner_host_metric_segments WHERE organization_id=$1 AND hour <= $2 ORDER BY hour,runner_id,segment_id LIMIT $3)`, tx.Organization, cutoff.UTC(), limit)
-	return pgcore.MapError(ctx, err)
+	tag, err := tx.DB.Exec(ctx, `DELETE FROM runner_host_metric_segments WHERE ctid IN (SELECT ctid FROM runner_host_metric_segments WHERE organization_id=$1 AND hour <= $2 ORDER BY hour,runner_id,segment_id LIMIT $3)`, tx.Organization, cutoff.UTC(), limit)
+	if err != nil {
+		return 0, pgcore.MapError(ctx, err)
+	}
+	return tag.RowsAffected(), nil
 }

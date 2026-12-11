@@ -435,7 +435,7 @@ type Writer interface {
 	ReplaceRunnerProjectObservation(context.Context, ProjectObservation, []ProjectDiagnosticAttempt) error
 	AppendRunnerHostMetricSegments(context.Context, string, []hostmetrics.Summary, time.Time) ([]hostmetrics.Acknowledgment, error)
 	ReplaceRunnerAdmissionObservation(context.Context, string, tracker.ProjectID, tracker.NativeAdmissionObservation) error
-	PruneRunnerHostMetrics(context.Context, time.Time, int) error
+	PruneRunnerHostMetrics(context.Context, time.Time, int) (int64, error)
 	PruneHostValidationSessions(context.Context, time.Time, int) (int, error)
 	RunnerProviderReportsMatch(context.Context, string, []providercapacity.Report) (bool, error)
 	ReplaceRunnerProviderReports(context.Context, string, []providercapacity.Report) error
