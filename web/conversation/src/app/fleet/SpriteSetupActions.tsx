@@ -7,7 +7,9 @@ import type { FleetRunner, SpritePool } from "../../contracts/account.ts";
 import { CopyableCommand, shellArgument } from "./EnrollRunner.tsx";
 import {
   isBackendPrerequisiteProblem,
+  isCommitSigningProblem,
   isProviderSignInProblem,
+  runnerUpdateFailed,
   type SpritePoolMember,
   type SpriteStatusBadgeVariant,
 } from "./runnerPresentation.ts";
@@ -52,21 +54,86 @@ function hasReconciledMemberReadiness(spriteMember?: SpritePoolMember): boolean 
   return Boolean(spriteMember?.status && RECONCILED_SPRITE_MEMBER_STATUSES.has(spriteMember.status));
 }
 
+function matchesSpriteMemberScope(
+  projectId: string | undefined,
+  spriteMember?: SpritePoolMember,
+): boolean {
+  const memberProjectId = spriteMember?.allocation_project_id;
+  if (!memberProjectId || !projectId) return true;
+  return projectId === memberProjectId;
+}
+
 export function filterReconciledSpriteProblems(
   problems: FleetRunner["problems"],
   spriteMember?: SpritePoolMember,
 ): NonNullable<FleetRunner["problems"]> {
   if (!problems?.length) return [];
   if (!hasReconciledMemberReadiness(spriteMember)) return [...problems];
+  const waitingFor = spriteMember?.waiting_for ?? [];
   const activeProviderCommands = new Set(
-    (spriteMember?.waiting_for ?? [])
+    waitingFor
       .filter((step) => step.check === "provider" && step.command)
       .map((step) => step.command),
   );
+  const needsCommitSigning = waitingFor.some((step) => step.check === "commit_signing");
   return problems.filter((problem) => {
-    if (!isProviderSignInProblem(problem)) return true;
-    return Boolean(problem.fix_command && activeProviderCommands.has(problem.fix_command));
+    if (!matchesSpriteMemberScope(problem.project_id, spriteMember)) return true;
+    if (isProviderSignInProblem(problem)) {
+      return Boolean(problem.fix_command && activeProviderCommands.has(problem.fix_command));
+    }
+    if (isCommitSigningProblem(problem)) {
+      return needsCommitSigning;
+    }
+    return true;
   });
+}
+
+function hasClearedScopedCheckout(
+  runner: FleetRunner,
+  spriteMember?: SpritePoolMember,
+): boolean {
+  if (!hasReconciledMemberReadiness(spriteMember)) return false;
+  return Object.entries(runner.project_checkouts ?? {}).some(
+    ([projectId, checkout]) =>
+      (checkout.status === "missing" || checkout.status === "setup_failed") &&
+      Boolean(checkout.fix_command?.includes("gh auth")) &&
+      matchesSpriteMemberScope(projectId, spriteMember),
+  );
+}
+
+export function reconcileSpriteRunner(
+  runner: FleetRunner,
+  spriteMember?: SpritePoolMember,
+): FleetRunner {
+  if (!hasReconciledMemberReadiness(spriteMember)) return runner;
+  const reconciledProblems = filterReconciledSpriteProblems(runner.problems, spriteMember);
+  const droppedProblems = (runner.problems?.length ?? 0) > reconciledProblems.length;
+  const droppedSetupState = droppedProblems || hasClearedScopedCheckout(runner, spriteMember);
+  const hasWaitingSteps = (spriteMember?.waiting_for?.length ?? 0) > 0;
+  const remainingSetupPlan = spriteSetupPlanFromRunner(runner, spriteMember);
+  const shouldClearNeedsAttentionHealth =
+    droppedSetupState &&
+    runner.health === "needs_attention" &&
+    spriteMember?.status === "ready" &&
+    !hasWaitingSteps &&
+    reconciledProblems.length === 0 &&
+    !remainingSetupPlan &&
+    !runner.claim_refusal_reason &&
+    !runnerUpdateFailed(runner) &&
+    !runner.sprite?.wake_failed &&
+    runner.sprite?.can_wake !== false;
+
+  if (!droppedProblems && !shouldClearNeedsAttentionHealth) return runner;
+
+  return {
+    ...runner,
+    problems: reconciledProblems,
+    ...(shouldClearNeedsAttentionHealth
+      ? {
+          health: runner.connection_health === "online" ? "online" : "healthy",
+        }
+      : {}),
+  };
 }
 
 export function spriteSetupPlanFromRunner(
@@ -117,14 +184,18 @@ export function spriteSetupPlanFromRunner(
       });
       continue;
     }
-    if (problem.code === "settings_invalid" && problem.check === "commit_signing") {
+    if (isCommitSigningProblem(problem)) {
       needsCommitSigning = true;
       commitSigningHint = problem.fix_hint || commitSigningHint;
     }
   }
 
-  for (const checkout of Object.values(runner.project_checkouts ?? {})) {
+  const reconciled = hasReconciledMemberReadiness(spriteMember);
+  for (const [projectId, checkout] of Object.entries(runner.project_checkouts ?? {})) {
     if ((checkout.status === "missing" || checkout.status === "setup_failed") && checkout.fix_command?.includes("gh auth")) {
+      if (reconciled && matchesSpriteMemberScope(projectId, spriteMember)) {
+        continue;
+      }
       needsGitHub = true;
     }
   }

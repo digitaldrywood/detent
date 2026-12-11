@@ -18,7 +18,7 @@ import { PathValue } from "../account/controls.tsx";
 import { RUNNER_UPGRADE_COMMAND } from "../lib/detentUpdates.ts";
 import { AccountError } from "../account/api.ts";
 import { RunnerProblems } from "./RunnerProblems.tsx";
-import { filterReconciledSpriteProblems, SpriteSetupActions, spriteSetupPlanFromRunner } from "./SpriteSetupActions.tsx";
+import { reconcileSpriteRunner, SpriteSetupActions, spriteSetupPlanFromRunner } from "./SpriteSetupActions.tsx";
 import { formatRelativeTime } from "./format.ts";
 import { parseRunnerWindow, serializeRunnerWindow, type RunnerHours } from "./runnerSchedule.ts";
 import { reportsSandbox, runnerAccessOptions, spriteSandboxUnavailableReason } from "./runnerAccess.ts";
@@ -78,8 +78,9 @@ export function RunnerDetailPage({ runner, spriteMember, projects, editable, now
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState("");
   const spriteSandboxBlocked = Boolean(runner.sprite) && !reportsSandbox(runner.backend_isolation);
+  const reconciledRunner = runner.sprite || spriteMember ? reconcileSpriteRunner(runner, spriteMember) : runner;
   const spriteSetupPlan = spriteSetupPlanFromRunner(runner, spriteMember);
-  const visibleProblems = filterReconciledSpriteProblems(runner.problems, spriteMember);
+  const visibleProblems = reconciledRunner.problems ?? [];
   const knownIds = new Set(projects.map((project) => project.id));
   const unknownIds = [...new Set([...savedRouting.project_ids, ...draft.project_ids])].filter((id) => !knownIds.has(id));
   const choices = [...projects, ...unknownIds.map((id) => ({ id, name: "Unavailable project" }))];
@@ -170,7 +171,7 @@ export function RunnerDetailPage({ runner, spriteMember, projects, editable, now
       <form className="min-w-0 space-y-7" onInvalid={() => setError("Check the highlighted fields. Slot counts must be whole numbers from 0 to 10000; total runner slots is required.")} onSubmit={(event) => { event.preventDefault(); void submit(); }}>
         <header className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2 className="flex min-w-0 items-center gap-2.5 text-xl font-semibold tracking-tight"><RunnerStatusDot runner={runner} /><span className="break-words">{runner.display_name}</span></h2>
+            <h2 className="flex min-w-0 items-center gap-2.5 text-xl font-semibold tracking-tight"><RunnerStatusDot runner={reconciledRunner} /><span className="break-words">{runner.display_name}</span></h2>
             <div className="flex items-center gap-2">
               {onRemove ? <Button type="button" variant="outline" size="sm" disabled={saving} onClick={() => setRemoveOpen(true)}>Remove runner</Button> : null}
               {canEdit ? <Button type="submit" size="sm" disabled={saving || (scheduled && hours.length === 0)}>{saving ? "Saving…" : "Save runner"}</Button> : null}
@@ -193,7 +194,7 @@ export function RunnerDetailPage({ runner, spriteMember, projects, editable, now
             </div> : null}
             {runner.sprite?.wake_failed || (runner.sprite && !runner.sprite.can_wake) ? <p role="alert" className="text-warning-foreground">{runner.sprite.wake_failed ? "The Hub could not wake this Sprite. Check the Sprite and its project’s Sprites token." : "No Sprites token is set for an accessible project; the Hub cannot wake this Sprite."}</p> : null}
             {spriteSetupPlan ? <SpriteSetupActions plan={spriteSetupPlan} /> : null}
-            <RunnerProblems runner={{ ...runner, problems: visibleProblems }} projects={projects} alert />
+            <RunnerProblems runner={reconciledRunner} projects={projects} alert />
             {runner.problems?.some((problem) => problem.code === "tier_unavailable") && canEdit ? runnerAccessOptions.filter(({ tier }) => tier !== savedRouting.isolation_tier && Object.keys(runner.backend_isolation ?? {}).length > 0 && Object.values(runner.backend_isolation ?? {}).every((tiers) => tiers.includes(tier))).map(({ tier, label }) => (
               <Button key={tier} type="button" variant="outline" size="sm" disabled={saving} onClick={() => void submit(tier)}>Switch to {label}</Button>
             )) : null}

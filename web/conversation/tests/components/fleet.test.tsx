@@ -1690,7 +1690,7 @@ describe("Sprite setup and attention commands", () => {
     expect(screen.queryByText(/sprite console/)).toBeNull();
   });
 
-  it("drops a stale retained Codex sign-in problem when reconciled member readiness shows only Claude still needs login on both HostCard and RunnerDetailPage", async () => {
+  it("reconciles stale runner provider, checkout and signing state against refreshed member readiness on both HostCard and RunnerDetailPage", async () => {
     const mixedReadinessRunner = {
       ...RUNNER,
       id: "runner_sprite_mixed_readiness",
@@ -1699,20 +1699,29 @@ describe("Sprite setup and attention commands", () => {
       health: "needs_attention",
       connection_health: "online",
       sprite: { name: "sprite-mixed", organization: "example-org-one", status: "running", can_wake: true, wake_failed: false },
-      project_checkouts: { prj_known: { status: "ready" as const } },
+      project_checkouts: {
+        prj_known: { status: "missing" as const, message: "Cannot clone https://github.com/example-org/example-project.git", fix_command: "gh auth login" },
+      },
       problems: [
         { code: "backend_missing", project_id: "prj_known", subject: "codex", check: "provider sign-in", message: "not signed in", fix_command: "codex login --device-auth", fix_hint: "Sign in on this runner.", first_seen: "2026-10-31T20:00:00Z" },
+        { code: "settings_invalid", project_id: "prj_known", check: "commit_signing", message: "Commit signing unavailable; runner commits are unsigned.", fix_hint: "Restore a signing key usable without pinentry; startup-unavailable signing requires a runner restart.", first_seen: "2026-10-31T20:00:00Z" },
       ],
     };
     const claudeOnlyPendingMember: SpritePoolMember = {
       name: "sprite-mixed",
       organization: "example-org-one",
+      allocation_project_id: "prj_known",
       state: "enrolled",
       bootstrap_log: "",
       runner_id: mixedReadinessRunner.id,
       idle_since: "2026-10-31T20:00:00Z",
       status: "awaiting_login",
       waiting_for: [{ check: "provider", command: "claude auth login" }],
+    };
+    const signingOnlyMember: SpritePoolMember = {
+      ...claudeOnlyPendingMember,
+      status: "awaiting_setup",
+      waiting_for: [{ check: "commit_signing", command: "" }],
     };
     const readyMember: SpritePoolMember = {
       ...claudeOnlyPendingMember,
@@ -1734,7 +1743,33 @@ describe("Sprite setup and attention commands", () => {
     expect(within(listActions).getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
     expect(within(listActions).getByText("claude auth login")).toBeTruthy();
     expect(screen.queryByText("codex login --device-auth")).toBeNull();
+    expect(screen.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(screen.queryByText("gh auth setup-git")).toBeNull();
+    expect(screen.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
 
+    // Signing-only member clears earlier failed checkout and Codex login on HostCard.
+    listView.rerender(
+      <RunnersList
+        fleet={{ ...FLEET, runners: [mixedReadinessRunner] }}
+        projects={PROJECTS}
+        spritePoolMembers={[signingOnlyMember]}
+        onOpenRunner={vi.fn()}
+      />,
+    );
+    const signingCard = screen.getByTestId("host-card");
+    expect(within(signingCard).getByText("Awaiting setup")).toBeTruthy();
+    expect(within(signingCard).getByText("Commit signing unavailable")).toBeTruthy();
+    expect(within(signingCard).queryByText("Awaiting login")).toBeNull();
+    expect(within(signingCard).queryByText("Provider sign-in needed")).toBeNull();
+    const signingListActions = screen.getByTestId("sprite-setup-actions");
+    expect(within(signingListActions).getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
+    expect(within(signingListActions).getByTestId("sprite-commit-signing-guidance")).toBeTruthy();
+    expect(within(signingListActions).queryByText("codex login --device-auth")).toBeNull();
+    expect(within(signingListActions).queryByText("claude auth login")).toBeNull();
+    expect(within(signingListActions).queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(within(signingListActions).queryByText("gh auth setup-git")).toBeNull();
+
+    // Ready member clears all setup actions, signing problem, and stale warning badge/reason on HostCard.
     listView.rerender(
       <RunnersList
         fleet={{ ...FLEET, runners: [mixedReadinessRunner] }}
@@ -1743,7 +1778,14 @@ describe("Sprite setup and attention commands", () => {
         onOpenRunner={vi.fn()}
       />,
     );
-    expect(within(screen.getByTestId("host-card")).queryByRole("button", { name: "Needs attention commands for sprite-mixed" })).toBeNull();
+    const readyCard = screen.getByTestId("host-card");
+    expect(within(readyCard).queryByRole("button", { name: "Needs attention commands for sprite-mixed" })).toBeNull();
+    expect(within(readyCard).getByText("Online")).toBeTruthy();
+    expect(within(readyCard).queryByText("Awaiting login")).toBeNull();
+    expect(within(readyCard).queryByText("Awaiting setup")).toBeNull();
+    expect(within(readyCard).queryByText("Needs attention")).toBeNull();
+    expect(within(readyCard).queryByText("Provider sign-in needed")).toBeNull();
+    expect(within(readyCard).queryByText("Commit signing unavailable")).toBeNull();
     expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
     expect(screen.queryByText("codex login --device-auth")).toBeNull();
     listView.unmount();
@@ -1761,7 +1803,29 @@ describe("Sprite setup and attention commands", () => {
     expect(detailActions.getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
     expect(detailActions.getByText("claude auth login")).toBeTruthy();
     expect(screen.queryByText("codex login --device-auth")).toBeNull();
+    expect(screen.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(screen.queryByText("gh auth setup-git")).toBeNull();
+    expect(screen.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
 
+    // Signing-only member clears earlier failed checkout and Codex login on RunnerDetailPage.
+    detailView.rerender(
+      <RunnerDetailPage
+        runner={mixedReadinessRunner}
+        spriteMember={signingOnlyMember}
+        projects={PROJECTS}
+        editable={false}
+        onClose={vi.fn()}
+      />,
+    );
+    const signingDetailActions = within(screen.getByTestId("sprite-setup-actions"));
+    expect(signingDetailActions.getByText("sprite console -o example-org-one -s sprite-mixed")).toBeTruthy();
+    expect(signingDetailActions.getByTestId("sprite-commit-signing-guidance")).toBeTruthy();
+    expect(signingDetailActions.queryByText("codex login --device-auth")).toBeNull();
+    expect(signingDetailActions.queryByText("claude auth login")).toBeNull();
+    expect(signingDetailActions.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(signingDetailActions.queryByText("gh auth setup-git")).toBeNull();
+
+    // Ready member clears all setup actions and retained signing/provider problems on RunnerDetailPage.
     detailView.rerender(
       <RunnerDetailPage
         runner={mixedReadinessRunner}
@@ -1772,7 +1836,12 @@ describe("Sprite setup and attention commands", () => {
       />,
     );
     expect(screen.queryByTestId("sprite-setup-actions")).toBeNull();
+    expect(screen.queryByTestId("sprite-commit-signing-guidance")).toBeNull();
     expect(screen.queryByText("claude auth login")).toBeNull();
     expect(screen.queryByText("codex login --device-auth")).toBeNull();
+    expect(screen.queryByText("gh auth login --hostname github.com --git-protocol https")).toBeNull();
+    expect(screen.queryByText("gh auth setup-git")).toBeNull();
+    expect(screen.queryByText("Commit signing unavailable")).toBeNull();
+    expect(screen.queryByText("Provider sign-in needed")).toBeNull();
   });
 });

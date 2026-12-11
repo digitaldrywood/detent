@@ -39,6 +39,10 @@ export function isBackendPrerequisiteProblem(problem: NonNullable<FleetRunner["p
   return problem.code === "backend_missing" && problem.message.startsWith("The backend prerequisite ");
 }
 
+export function isCommitSigningProblem(problem: NonNullable<FleetRunner["problems"]>[number]): boolean {
+  return problem.code === "settings_invalid" && problem.check === "commit_signing";
+}
+
 export function spriteStatusBadge(runner?: FleetRunner, member?: SpritePoolMember): SpriteStatusBadge {
   const status = member?.status;
   if (status === "awaiting_login") return { label: "Awaiting login", variant: "warning" };
@@ -84,7 +88,7 @@ export function spriteStatusBadge(runner?: FleetRunner, member?: SpritePoolMembe
 }
 
 export function runnerProblemLabel(problem: NonNullable<FleetRunner["problems"]>[number]): string {
-  if (problem.code === "settings_invalid" && problem.check === "commit_signing") {
+  if (isCommitSigningProblem(problem)) {
     return "Commit signing unavailable";
   }
   if (problem.code === "backend_missing") {
