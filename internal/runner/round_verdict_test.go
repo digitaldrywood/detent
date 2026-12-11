@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/config"
 	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/gate"
+	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/progresscheck"
 	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace"
@@ -2011,6 +2013,31 @@ type sliceBackedError struct {
 
 func (e sliceBackedError) Error() string { return strings.Join(e.parts, ": ") }
 
+type recordingValidationProcess struct {
+	started  bool
+	finished bool
+	gotErr   error
+}
+
+func (p *recordingValidationProcess) Started(context.Context, procgroup.Identity) error {
+	p.started = true
+	return nil
+}
+
+func (p *recordingValidationProcess) Finished(_ context.Context, _ gate.CommandResult, err error) error {
+	p.finished = true
+	p.gotErr = err
+	return nil
+}
+
+type supervisedTurnAgent struct {
+	run func(context.Context, AgentTurnRequest) (AgentTurnResult, error)
+}
+
+func (a supervisedTurnAgent) RunTurn(ctx context.Context, req AgentTurnRequest, _ AgentUpdateHandler) (AgentTurnResult, error) {
+	return a.run(ctx, req)
+}
+
 func TestGenerateTextTurnPreservesOwnershipErrorAndRecordsFailureExit(t *testing.T) {
 	t.Parallel()
 	storageErr := errors.New("ownership ledger write failed")
@@ -2043,6 +2070,58 @@ func TestGenerateTextTurnPreservesOwnershipErrorAndRecordsFailureExit(t *testing
 	if _, ok := sliceErr.(*textGenerationError); !ok {
 		t.Fatalf("generateTextTurn(slice-backed error) = %T (%v), want *textGenerationError without panic", sliceErr, sliceErr)
 	}
+
+	t.Run("supervised subprocess exit 17 records failed session and classifies as textGenerationError", func(t *testing.T) {
+		t.Parallel()
+		proc := &recordingValidationProcess{}
+		supAgent := supervisedTurnAgent{
+			run: func(ctx context.Context, _ AgentTurnRequest) (AgentTurnResult, error) {
+				cmd := exec.CommandContext(ctx, "sh", "-c", "exit 17")
+				procgroup.Configure(ctx, cmd)
+				if err := procgroup.StartAuthorized(ctx, cmd); err != nil {
+					return AgentTurnResult{}, err
+				}
+				return AgentTurnResult{}, procgroup.Wait(cmd)
+			},
+		}
+		supCtx := workspace.WithValidationProcessOwner(
+			workspace.WithAttemptWorkspace(t.Context(), workspace.AttemptWorkspace{Organization: "org_example", Project: "prj_example", Attempt: "attempt_11111111111111111111111111111111"}),
+			func(context.Context, workspace.Info, workspace.Issue, string) (workspace.ValidationProcess, error) {
+				return proc, nil
+			},
+		)
+		wsDir := t.TempDir()
+		_, supErr := r.generateTextTurn(supCtx, supAgent, AgentTurnRequest{Workspace: wsDir, TempDir: wsDir, TextOnly: true, ReadOnly: true}, &testExecution{}, config.AgentBackendCodex, 1024, nil)
+		var exitErr *exec.ExitError
+		if !proc.started || !proc.finished || !errors.As(proc.gotErr, &exitErr) || exitErr.ExitCode() != 17 {
+			t.Fatalf("supervised session state: started=%v finished=%v gotErr=%v, want exit 17 recorded", proc.started, proc.finished, proc.gotErr)
+		}
+		var gotExit *exec.ExitError
+		if _, ok := supErr.(*textGenerationError); !ok || !errors.As(supErr, &gotExit) || gotExit.ExitCode() != 17 {
+			t.Fatalf("generateTextTurn(supervised exit 17) = %T (%v), want direct *textGenerationError wrapping exit 17", supErr, supErr)
+		}
+	})
+
+	t.Run("canceled turn retains controller cause and provider error without qualifying for judge fallback", func(t *testing.T) {
+		t.Parallel()
+		controllerCause := errors.New("lease revoked by controller")
+		providerErr := errors.New("provider stream closed")
+		cancelCtx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		cancelAgent := supervisedTurnAgent{
+			run: func(context.Context, AgentTurnRequest) (AgentTurnResult, error) {
+				cancel(controllerCause)
+				return AgentTurnResult{}, providerErr
+			},
+		}
+		_, gotErr := r.generateTextTurn(cancelCtx, cancelAgent, AgentTurnRequest{TextOnly: true, ReadOnly: true}, &testExecution{}, config.AgentBackendCodex, 1024, nil)
+		if !errors.Is(gotErr, controllerCause) || !errors.Is(gotErr, providerErr) {
+			t.Fatalf("generateTextTurn(canceled) = %v, want both controllerCause and providerErr", gotErr)
+		}
+		if _, ok := gotErr.(*textGenerationError); ok {
+			t.Fatalf("generateTextTurn(canceled) = %T, must not qualify as direct *textGenerationError", gotErr)
+		}
+	})
 }
 
 type disabledReviewLivePhaseExecution struct {

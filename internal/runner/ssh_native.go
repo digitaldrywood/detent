@@ -529,3 +529,13 @@ func (e *sshNativeExecution) LatestRoundVerdict(ctx context.Context) (*progressc
 func (e *sshNativeExecution) RecordRoundVerdict(ctx context.Context, payload progresscheck.RoundInput) error {
 	return e.peer.Call(ctx, "execution.RecordRoundVerdict", nil, payload)
 }
+
+func (e *sshNativeExecution) ReconcilePublication(ctx context.Context, checkpoint tracker.NativeCheckpoint) error {
+	return e.peer.Call(ctx, "execution.ReconcilePublication", nil, checkpoint)
+}
+
+func (e *sshNativeExecution) RefreshRecovery(ctx context.Context) (tracker.NativeRecovery, error) {
+	var recovery tracker.NativeRecovery
+	err := e.peer.Call(ctx, "execution.RefreshRecovery", &recovery)
+	return recovery, err
+}
