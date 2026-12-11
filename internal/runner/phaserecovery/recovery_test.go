@@ -187,6 +187,27 @@ func TestMustImplementRepairResumeDoesNotSuppressUnrelatedRejection(t *testing.T
 	if !MustImplement(summaryOnly, baseTime, true, false, false) {
 		t.Fatal("MustImplement() = false, want true when summary is changes_requested without proven resolved repair rejection")
 	}
+	combined := tracker.NativeRecovery{
+		Issue: tracker.NativeIssue{
+			DependencyReady: true,
+			Blockers:        []tracker.NativeDependency{{ID: "wi_dep", State: "Done", Terminal: true}},
+		},
+		ChangeDetail: &tracker.ChangeDetail{
+			Change:  tracker.ChangeRequest{ID: "chg-1", CurrentVersion: "ver-1"},
+			Summary: tracker.ChangeSummary{NativeReview: "changes_requested"},
+			Reviews: []tracker.ChangeReview{
+				{
+					VersionID:          "ver-1",
+					Decision:           "changes_requested",
+					RepairDependencies: []tracker.NativeWorkItemID{"wi_dep"},
+					Validator:          &gate.ValidatorResult{Verdict: gate.ValidatorVerdictRework},
+				},
+			},
+		},
+	}
+	if !MustImplement(combined, baseTime, true, false, false) {
+		t.Fatal("MustImplement() = false, want true when Summary.NativeReview is changes_requested alongside terminal independent validator repair")
+	}
 }
 
 func TestMustImplementPerPrincipalReviewsAndUndatedReceipt(t *testing.T) {

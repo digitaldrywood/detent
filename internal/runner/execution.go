@@ -277,6 +277,10 @@ type PublicationSourceExecution interface {
 	SetPublicationSource(func(context.Context, tracker.ChangeVersion, workspace.LandOptions) (workspace.GitHubPublication, error))
 }
 
+type PublicationReconciliationExecution interface {
+	ReconcilePublication(context.Context, tracker.NativeCheckpoint) error
+}
+
 type ChangeSourceExecution interface {
 	SetChangeSource(func(context.Context, string, string) (tracker.ChangeSourceCapture, error))
 	RecoverChangeSource(context.Context) (workspace.ChangeSource, error)
@@ -550,7 +554,7 @@ func (r *Runner) runExecution(ctx context.Context, req RunRequest) (RunResult, e
 		if execution, ok := req.Execution.(NativeReviewContinuationExecution); ok {
 			runErr = execution.PrepareReview(guarded, continuation.Source)
 			if runErr == nil {
-				if invalidated, checkErr := r.reviewContinuationInvalidated(guarded, workflow, mode, req, continuation.Source); checkErr != nil {
+				if invalidated, checkErr := r.reviewContinuationInvalidated(guarded, workflow, mode, &req, continuation.Source); checkErr != nil {
 					runErr = checkErr
 				} else if invalidated {
 					req.NativeReviewContinuation = nil
@@ -862,7 +866,7 @@ func executionCheckpointPreservingPublication(execution Execution, state *worksp
 	return executionCheckpoint(state)
 }
 
-func (r *Runner) reviewContinuationInvalidated(ctx context.Context, workflow config.Workflow, mode string, req RunRequest, source tracker.NativeChangeReference) (bool, error) {
+func (r *Runner) reviewContinuationInvalidated(ctx context.Context, workflow config.Workflow, mode string, req *RunRequest, source tracker.NativeChangeReference) (bool, error) {
 	if phase, ok := req.Execution.(PhaseReceiptExecution); ok {
 		liveContinuation, err := phase.PhaseReceipts(ctx, gate.Effective(workflow.Config.Gate).Run)
 		if err != nil && !errors.Is(err, ErrPhaseReceiptsUnsupported) {
@@ -879,7 +883,7 @@ func (r *Runner) reviewContinuationInvalidated(ctx context.Context, workflow con
 			r:        r,
 			workflow: workflow,
 			mode:     mode,
-			req:      req,
+			req:      *req,
 		}
 		if mustImpl, err := checkRun.mustScheduleImplementationForContinuation(ctx, source); err != nil || mustImpl {
 			return mustImpl, err
@@ -913,12 +917,21 @@ func (r *Runner) reviewContinuationInvalidated(ctx context.Context, workflow con
 		if err != nil {
 			return false, err
 		}
-		if checkValidation(validation) {
-			return true, nil
+		if validation.Version != nil || len(validation.Discussion.Issue) > 0 || len(validation.Discussion.Change) > 0 {
+			return checkValidation(validation), nil
 		}
-		return false, nil
 	}
 	if validatorExec, ok := req.Execution.(NativeValidatorExecution); ok {
+		if runtime, ok := req.Execution.(RuntimeExecution); ok {
+			obsCtx, obsCancel := r.finalizationContext(context.WithoutCancel(ctx), r.afterRunTimeout, context.DeadlineExceeded)
+			_ = runtime.ObserveRuntime(obsCtx, tracker.NativeRuntimeObservation{
+				LocalAttemptID: req.WorkAttemptID,
+				Generation:     req.Generation,
+				Phase:          "validation",
+				HeartbeatAt:    r.now(),
+			})
+			obsCancel()
+		}
 		validation, err := validatorExec.ValidatorVersion(ctx)
 		if err != nil {
 			return false, err
@@ -926,6 +939,7 @@ func (r *Runner) reviewContinuationInvalidated(ctx context.Context, workflow con
 		if checkValidation(validation) {
 			return true, nil
 		}
+		req.prefetchedValidator = &validation
 	}
 	return false, nil
 }
@@ -1739,7 +1753,13 @@ func (r *Runner) validateNativeChange(ctx context.Context, req RunRequest) (err 
 	_, _, backend, routeErr := agentselect.SelectBackendForRole(runtime.backendSet(), req.Issue, runworkspace.SelectorContext(req.SelectorContext, workflow), RoleValidator)
 	ctx, cancel := r.finalizationContext(ctx, r.nativeWorkTimeout(workflow.Config, backend, durationFromMillis(cfg.TurnTimeoutMS)), NewCancellationCause(context.DeadlineExceeded, "runner.finalization"))
 	defer cancel()
-	input, err := execution.ValidatorVersion(ctx)
+	var input NativeValidation
+	if req.prefetchedValidator != nil {
+		input = *req.prefetchedValidator
+		req.prefetchedValidator = nil
+	} else {
+		input, err = execution.ValidatorVersion(ctx)
+	}
 	if err != nil || input.Version == nil {
 		if err != nil {
 			return fmt.Errorf("%w: acceptance input: %w", ErrValidatorInfrastructure, err)

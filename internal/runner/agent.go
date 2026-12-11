@@ -2955,11 +2955,19 @@ func (s *runnerRun) tryRestoredSourceFinalization(ctx context.Context) (RunResul
 	var repair *sourceRepair
 	if !errors.As(err, &repair) || sessionErr != nil {
 		if err == nil && sessionErr == nil && s.implementAfterPublication {
-			if _, canReconcile := s.runWorkspace.(workspace.NativeWorkFinalizer); !canReconcile {
-				return result, true, fmt.Errorf("%w: publication recovery requires fenced remote reconciliation", ErrNativeRecoveryRequired)
-			}
 			if validateErr := s.req.Execution.Validate(ctx); validateErr != nil {
 				return result, true, validateErr
+			}
+			if reconciler, ok := s.req.Execution.(PublicationReconciliationExecution); ok {
+				var checkpoint tracker.NativeCheckpoint
+				if prev := s.req.Execution.Recovery().SourceAttempt(); prev != nil && prev.Checkpoint != nil {
+					checkpoint = *prev.Checkpoint
+				}
+				if reconcileErr := reconciler.ReconcilePublication(ctx, checkpoint); reconcileErr != nil {
+					return result, true, reconcileErr
+				}
+			} else if prev := s.req.Execution.Recovery().SourceAttempt(); prev != nil && prev.Checkpoint.UncertainForgeEffect() {
+				return result, true, fmt.Errorf("%w: uncertain publication requires fenced remote ref reconciliation", ErrNativeRecoveryRequired)
 			}
 			s.publicationRecovery = false
 			s.implementAfterPublication = false
