@@ -24,9 +24,14 @@ func (e *nativeExecution) completionSnapshot() checkpoint.State {
 	if e.change != nil {
 		landing = e.change.Landing
 	}
+	var pendingVersion *checkpoint.PendingVersionPublish
+	if e.pendingVersionPublish != nil {
+		copyPending := *e.pendingVersionPublish
+		pendingVersion = &copyPending
+	}
 	return nativeCompletionState{
 		Settled:     e.settled,
-		Publication: e.publication, Observations: e.observations,
+		Publication: e.publication, PendingVersionPublish: pendingVersion, Observations: e.observations,
 		Lease: e.claim.lease, Data: e.data, Pending: e.pending, Rejected: e.rejected,
 		Diff: e.lastDiff, StoredSeq: e.storedSeq, PendingCheckpointDiff: e.pendingCheckpointDiff,
 		DiffCommitBound:    e.lastDiff != nil && e.lastDiff.CommitBound,

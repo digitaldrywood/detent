@@ -13,6 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/gate"
 	"github.com/digitaldrywood/detent/internal/hubclient/api"
 	"github.com/digitaldrywood/detent/internal/hubclient/changecreation"
+	"github.com/digitaldrywood/detent/internal/hubclient/checkpoint"
 	"github.com/digitaldrywood/detent/internal/hubclient/publication"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
@@ -292,6 +293,25 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 		return "", false, err
 	}
 	client, item := e.claim.source.NativeClient(), e.claim.lease.WorkItemID
+	if e.pendingVersionPublish != nil && e.pendingVersionPublish.ChangeID == changeID {
+		request := e.pendingVersionPublish.Request
+		version, err := client.PublishChangeVersion(ctx, item, changeID, request)
+		if err != nil {
+			if !nativeTransportUnavailable(err) {
+				e.pendingVersionPublish = nil
+			}
+			return "", false, fmt.Errorf("publish version: %w", err)
+		}
+		e.pendingVersionPublish = nil
+		e.recoveredSource = &tracker.NativeChangeReference{ChangeID: changeID, VersionID: version.ID, HeadSHA: version.HeadSHA}
+		reviewed := acceptedOnPublish(version)
+		if !reviewed && version.ID == request.ExpectedVersionID {
+			if detail, derr := client.RuntimeChange(ctx, item, changeID); derr == nil && detail.Summary.Status == "reviewed" {
+				reviewed = true
+			}
+		}
+		return version.ID, reviewed, nil
+	}
 	detail, err := client.RuntimeChange(ctx, item, changeID)
 	if err != nil {
 		return "", false, fmt.Errorf("read change: %w", err)
@@ -413,33 +433,32 @@ func (e *nativeExecution) publishChangeVersion(ctx context.Context, changeID str
 	if err := e.retainChangeValidation(ctx, &request.ChangeVersionInput); err != nil {
 		return "", false, err
 	}
-	if e.publicationOpID == "" {
-		var raw [16]byte
-		if _, err := rand.Read(raw[:]); err != nil {
-			return "", false, fmt.Errorf("generate publication operation id: %w", err)
-		}
-		e.publicationOpID = hex.EncodeToString(raw[:])
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", false, fmt.Errorf("generate publication operation id: %w", err)
 	}
+	operationID := hex.EncodeToString(raw[:])
 	identity, err := json.Marshal(struct {
 		Project   tracker.ProjectID
 		Item      tracker.NativeWorkItemID
 		Change    string
 		Operation string
 		Request   tracker.PublishChangeVersion
-	}{client.ProjectID(), item, changeID, e.publicationOpID, request})
+	}{client.ProjectID(), item, changeID, operationID, request})
 	if err != nil {
 		return "", false, fmt.Errorf("identify version publication: %w", err)
 	}
 	retryDigest := sha256.Sum256(identity)
 	request.IdempotencyKey = "version:" + hex.EncodeToString(retryDigest[:])
+	e.pendingVersionPublish = &checkpoint.PendingVersionPublish{ChangeID: changeID, Request: request}
 	version, err := client.PublishChangeVersion(ctx, item, changeID, request)
 	if err != nil {
 		if !nativeTransportUnavailable(err) {
-			e.publicationOpID = ""
+			e.pendingVersionPublish = nil
 		}
 		return "", false, fmt.Errorf("publish version: %w", err)
 	}
-	e.publicationOpID = ""
+	e.pendingVersionPublish = nil
 	e.recoveredSource = &tracker.NativeChangeReference{ChangeID: changeID, VersionID: version.ID, HeadSHA: version.HeadSHA}
 	reviewed := acceptedOnPublish(version)
 	if version.ID == detail.Change.CurrentVersion && detail.Summary.Status == "reviewed" {

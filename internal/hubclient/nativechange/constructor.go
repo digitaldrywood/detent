@@ -32,6 +32,7 @@ func NewExecution(host executioncontract.ExecutionHost, view executioncontract.E
 			execution.worktreeHead = attempt.Checkpoint.HeadSHA
 		}
 	}
+	execution.syncDeadlineSnapshotLocked()
 	return execution
 }
 
@@ -39,7 +40,7 @@ func NewRecoveredExecution(host executioncontract.ExecutionHost, ctx context.Con
 	s := authority(host)
 	claim := nativeClaim{source: view.Source, lease: view.Lease, recovery: view.Recovery, deadline: view.Deadline}
 	execution := &nativeExecution{
-		publication: state.Publication, observations: state.Observations,
+		publication: state.Publication, pendingVersionPublish: state.PendingVersionPublish, observations: state.Observations,
 		scheduler: s, claim: claim, data: state.Data, pending: state.Pending, rejected: state.Rejected,
 		lastDiff: state.RestoredDiff(view.Lease), storedSeq: state.StoredSeq, pendingCheckpointDiff: state.PendingCheckpointDiff,
 		deferredCheckpoint: state.DeferredCheckpoint,
@@ -86,5 +87,6 @@ func NewRecoveredExecution(host executioncontract.ExecutionHost, ctx context.Con
 	if err := execution.reconcileArtifacts(ctx); err != nil {
 		return nil, err
 	}
+	execution.syncDeadlineSnapshotLocked()
 	return execution, nil
 }

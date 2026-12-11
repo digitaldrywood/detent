@@ -18,6 +18,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/attachmentstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
@@ -493,7 +494,7 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	h.claim(t, issue.ID)
+	claimed2 := h.claim(t, issue.ID)
 	e2 := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
 	ctx2, stop2, err := e2.Guard(t.Context())
 	if err != nil {
@@ -672,6 +673,137 @@ func TestPublicationSameHeadIdempotentReuseWithoutNewEvidence(t *testing.T) {
 		}
 		if !foundExtra2 {
 			t.Fatalf("non-empty diff republication missing attachment %q: %+v", extra2.ID, latest.EvidenceCaptures)
+		}
+		e2.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) { return emptyDiff, true })
+	})
+
+	t.Run("response loss after commit replays across restart then fresh publish at same sequence sees late upload", func(t *testing.T) {
+		nonEmptyDiff := tracker.AttemptDiffRequest{
+			BaseSHA:     detail.Versions[0].BaseSHA,
+			HeadSHA:     head,
+			Files:       []tracker.AttemptDiffFile{{Path: "README.md", Status: "modified", Additions: 1}},
+			CommitBound: true,
+		}
+		e2.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) { return nonEmptyDiff, true })
+		committedAtt := attachment.Metadata{ID: "att_b123456789abcdef0123456789abcdef", ProjectID: string(h.project), WorkItemID: issue.ID, Name: "preloss.png", ContentType: "image/png", Size: 100, SHA256: strings.Repeat("1", 64), Width: 2, Height: 2, CreatedAt: time.Now().UTC()}
+		testsupport.NativeChangeWrite(t, h.config, func(w tenantstore.Writer) error {
+			identity, err := w.RunnerForLease(ctx2, string(e2.claim.lease.ID))
+			if err != nil {
+				return err
+			}
+			committedAtt.Uploader = identity.TokenID
+			return w.CreateAttachment(ctx2, attachmentstore.Record{OrganizationID: h.organization, Metadata: committedAtt, Kind: "attachment", EvidenceAttemptID: e2.data.AttemptID, EvidenceCaption: "Pre-loss screenshot"})
+		})
+
+		baseTransport := fixtureClient(h.native.Transport()).requests.Load()
+		var seenKeys []string
+		dropAfterCommit := true
+		fixtureClient(h.native.Transport()).requests.Store(executionRoundTrip(func(request *http.Request) (*http.Response, error) {
+			if request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/versions") {
+				body, err := io.ReadAll(request.Body)
+				if err != nil {
+					return nil, err
+				}
+				request.Body = io.NopCloser(bytes.NewReader(body))
+				var payload struct {
+					IdempotencyKey string `json:"idempotency_key"`
+				}
+				_ = json.Unmarshal(body, &payload)
+				seenKeys = append(seenKeys, payload.IdempotencyKey)
+				resp, err := baseTransport.RoundTrip(request)
+				if err != nil {
+					return nil, err
+				}
+				if dropAfterCommit {
+					dropAfterCommit = false
+					_ = resp.Body.Close()
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"code":"unavailable","error":"response lost after commit"}`)),
+						Request:    request,
+					}, nil
+				}
+				return resp, nil
+			}
+			return baseTransport.RoundTrip(request)
+		}))
+		defer fixtureClient(h.native.Transport()).requests.Store(baseTransport)
+
+		seqBefore := e2.data.Sequence
+		if _, _, err := e2.publishChangeVersion(ctx2, firstChange.ChangeID, nonEmptyDiff); err == nil {
+			t.Fatal("publish with post-commit response loss unexpectedly succeeded")
+		}
+		committedDetail, err := h.admin.Change(ctx2, item, firstChange.ChangeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		committedVersionID := committedDetail.Change.CurrentVersion
+		committedCount := len(committedDetail.Versions)
+
+		postCommitAtt := attachment.Metadata{ID: "att_c123456789abcdef0123456789abcdef", ProjectID: string(h.project), WorkItemID: issue.ID, Name: "postcommit.png", ContentType: "image/png", Size: 100, SHA256: strings.Repeat("2", 64), Width: 2, Height: 2, CreatedAt: time.Now().UTC()}
+		testsupport.NativeChangeWrite(t, h.config, func(w tenantstore.Writer) error {
+			identity, err := w.RunnerForLease(ctx2, string(e2.claim.lease.ID))
+			if err != nil {
+				return err
+			}
+			postCommitAtt.Uploader = identity.TokenID
+			return w.CreateAttachment(ctx2, attachmentstore.Record{OrganizationID: h.organization, Metadata: postCommitAtt, Kind: "attachment", EvidenceAttemptID: e2.data.AttemptID, EvidenceCaption: "Post-commit screenshot"})
+		})
+
+		saved := e2.CompletionState()
+		restarted, err := newTestScheduler(h.native.Transport(), SchedulerConfig{OrganizationID: h.organization, NativeProjects: map[string]tracker.ProjectID{"local": h.project}, Machine: fixtureSchedulerMachine(h.scheduler), HeartbeatInterval: time.Second, LeaseTTL: 90 * time.Second, LeaseHold: h.leaseHold})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := restarted.RestoreCompletion(ctx2, orchestrator.SchedulingRequest{ProjectID: "local", Policy: h.descriptor, Repository: nativeChangeRepository}, claimed2, saved); err != nil {
+			t.Fatalf("RestoreCompletion failed: %v", err)
+		}
+		e3 := restarted.RunExecution(issue.ID).(*nativeExecution)
+		replayedID, _, err := e3.publishChangeVersion(ctx2, firstChange.ChangeID, nonEmptyDiff)
+		if err != nil {
+			t.Fatalf("replayed publish after restart failed: %v", err)
+		}
+		if replayedID != committedVersionID {
+			t.Fatalf("replayed version = %q, want original committed %q", replayedID, committedVersionID)
+		}
+		if len(seenKeys) != 2 || seenKeys[0] == "" || seenKeys[0] != seenKeys[1] {
+			t.Fatalf("post-commit replay across restart did not reuse idempotency key: %v", seenKeys)
+		}
+		afterReplay, err := h.admin.Change(ctx2, item, firstChange.ChangeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(afterReplay.Versions) != committedCount {
+			t.Fatalf("replay created extra version: got %d want %d", len(afterReplay.Versions), committedCount)
+		}
+		if e3.data.Sequence != seqBefore {
+			t.Fatalf("expected unchanged sequence %d, got %d", seqBefore, e3.data.Sequence)
+		}
+
+		freshID, _, err := e3.publishChangeVersion(ctx2, firstChange.ChangeID, nonEmptyDiff)
+		if err != nil {
+			t.Fatalf("fresh publish after replay at same sequence failed: %v", err)
+		}
+		if freshID == committedVersionID {
+			t.Fatalf("fresh publish at same sequence reused stale version %q instead of capturing post-commit upload", freshID)
+		}
+		if len(seenKeys) != 3 || seenKeys[2] == seenKeys[1] {
+			t.Fatalf("fresh publish did not generate a fresh idempotency key: %v", seenKeys)
+		}
+		afterFresh, err := h.admin.Change(ctx2, item, firstChange.ChangeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		latest := afterFresh.Versions[len(afterFresh.Versions)-1]
+		foundPostCommit := false
+		for _, cap := range latest.EvidenceCaptures {
+			if cap.AttachmentID == postCommitAtt.ID {
+				foundPostCommit = true
+			}
+		}
+		if !foundPostCommit {
+			t.Fatalf("fresh version missing post-commit attachment %q: %+v", postCommitAtt.ID, latest.EvidenceCaptures)
 		}
 		e2.SetDiffSource(func(context.Context) (tracker.AttemptDiffRequest, bool) { return emptyDiff, true })
 	})

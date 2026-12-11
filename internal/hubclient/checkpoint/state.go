@@ -11,11 +11,17 @@ type DeferredRunCheckpoint struct {
 	Diff    *tracker.AttemptDiffRequest `json:"diff,omitempty"`
 }
 
+type PendingVersionPublish struct {
+	ChangeID string                       `json:"change_id"`
+	Request  tracker.PublishChangeVersion `json:"request"`
+}
+
 type State struct {
 	Settled                  bool                           `json:"-"`
 	MergeResolution          bool                           `json:"merge_resolution,omitempty"`
 	Observations             []tracker.NativeRunEvent       `json:"observations,omitempty"`
 	Publication              *tracker.NativePRPublication   `json:"publication,omitempty"`
+	PendingVersionPublish    *PendingVersionPublish         `json:"pending_version_publish,omitempty"`
 	Lease                    tracker.NativeLease            `json:"lease"`
 	Data                     tracker.NativeRunData          `json:"data"`
 	Rejected                 *tracker.NativeRunEvent        `json:"rejected,omitempty"`

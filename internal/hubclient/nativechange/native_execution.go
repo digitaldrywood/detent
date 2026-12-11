@@ -109,15 +109,15 @@ type nativeExecution struct {
 	runtimePublishedAt       time.Time
 	// repository is the https URL of the checkout's origin, which a published
 	// version names; empty when the remote cannot be named that way.
-	repository       string
-	changeSource     func(context.Context, string, string) (tracker.ChangeSourceCapture, error)
-	retainedSource   *tracker.ChangeSourceCapture
-	sourceRequired   bool
-	recoveredSource  *tracker.NativeChangeReference
-	publicationOpID  string
-	mergeResolution  bool
-	releaseDelivery  *tracker.ReleaseDeliveryStatus
-	deadlineSnapshot atomic.Pointer[finalizationDeadlineSnapshot]
+	repository            string
+	changeSource          func(context.Context, string, string) (tracker.ChangeSourceCapture, error)
+	retainedSource        *tracker.ChangeSourceCapture
+	sourceRequired        bool
+	recoveredSource       *tracker.NativeChangeReference
+	pendingVersionPublish *checkpoint.PendingVersionPublish
+	mergeResolution       bool
+	releaseDelivery       *tracker.ReleaseDeliveryStatus
+	deadlineSnapshot      atomic.Pointer[finalizationDeadlineSnapshot]
 
 	workerLaunchMu      sync.Mutex
 	worker              *tracker.NativeAttemptWorker

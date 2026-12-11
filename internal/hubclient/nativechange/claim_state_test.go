@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
 	"github.com/digitaldrywood/detent/internal/procgroup"
 	"github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -684,6 +685,92 @@ func TestClaimStateLiveReviewHonorsExitAndDeadline(t *testing.T) {
 		}
 		if ctx.Err() == nil {
 			t.Fatal("expected execution to be canceled when outage deadline expired during live review")
+		}
+	})
+
+	t.Run("recovered execution busy first poll stops renewal and cancels when expired", func(t *testing.T) {
+		h := newNativeChangeHub(t)
+		issue := h.createInProgress(t, "Recovered busy first poll")
+		h.claim(t, issue.ID)
+		e1 := h.scheduler.RunExecution(issue.ID).(*nativeExecution)
+		now := time.Now().UTC()
+		fixtureSetNow(h.scheduler, now)
+		e1.mu.Lock()
+		e1.settled = true
+		e1.change = &runner.NativeChange{ChangeID: "chg_1", VersionID: "ver_1"}
+		e1.preparedOutcome = "succeeded"
+		e1.data.Runtime = &tracker.NativeRuntimeObservation{
+			Phase:       "completed",
+			HeartbeatAt: now.Add(-10 * time.Minute),
+		}
+		view := executioncontract.ExecutionClaim{
+			Source:   e1.claim.source,
+			Lease:    e1.claim.lease,
+			Recovery: e1.claim.recovery,
+			Deadline: e1.claim.deadline,
+		}
+		e1.mu.Unlock()
+		state := e1.CompletionSnapshot()
+		recovered, err := NewRecoveredExecution(h.scheduler, t.Context(), view, state)
+		if err != nil {
+			t.Fatalf("NewRecoveredExecution failed: %v", err)
+		}
+		e2 := recovered.(*nativeExecution)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		e2.cancelMu.Lock()
+		e2.cancel = cancel
+		e2.supervisorCause = func() error { return context.Cause(ctx) }
+		e2.cancelMu.Unlock()
+		e2.HostOperation("workspace.finalize_native_work", now.Add(-10*time.Second), nil, true)
+		e2.mu.Lock()
+		defer e2.mu.Unlock()
+		got, err := e2.ClaimState(t.Context())
+		if err != nil {
+			t.Fatalf("ClaimState() error = %v", err)
+		}
+		if got.Override != -1 {
+			t.Fatalf("ClaimState().Override = %d, want -1", got.Override)
+		}
+		if ctx.Err() == nil {
+			t.Fatal("expected recovered execution to be canceled on busy first poll past finalization deadline")
+		}
+	})
+
+	t.Run("prepared outcome with completed heartbeat and pending operation past deadline stops renewal and cancels", func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		workerCopy := worker
+		e := &nativeExecution{
+			scheduler: &executionAuthority{
+				leaseTTL: 10 * time.Minute,
+				now:      func() time.Time { return base.Add(10 * time.Minute) },
+			},
+			worker:          &workerCopy,
+			cancel:          cancel,
+			supervisorCause: func() error { return context.Cause(ctx) },
+			preparedOutcome: "succeeded",
+			pending:         &tracker.NativeRunEvent{Type: "run.finished"},
+			diagnostic: runnerauth.DiagnosticAttempt{
+				OperationPending:   true,
+				OperationStartedAt: base.Add(9 * time.Minute),
+			},
+			data: tracker.NativeRunData{
+				Runtime: &tracker.NativeRuntimeObservation{
+					Phase:       "completed",
+					HeartbeatAt: base,
+				},
+			},
+		}
+		state, err := e.ClaimState(t.Context())
+		if err != nil {
+			t.Fatalf("ClaimState() error = %v", err)
+		}
+		if state.Override != -1 {
+			t.Fatalf("ClaimState().Override = %d, want -1", state.Override)
+		}
+		if ctx.Err() == nil {
+			t.Fatal("expected execution to be canceled when ordinary finalization deadline expired despite pending operation")
 		}
 	})
 }

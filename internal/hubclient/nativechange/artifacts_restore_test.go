@@ -2476,7 +2476,9 @@ func TestFinalizeArtifactsPrioritizesDiffOverStalledOrMismatchedLogs(t *testing.
 		}
 		logID := e.artifacts.log.ArtifactID
 		unblock := make(chan struct{})
-		t.Cleanup(func() { close(unblock) })
+		var closeUnblock sync.Once
+		releaseUnblock := func() { closeUnblock.Do(func() { close(unblock) }) }
+		t.Cleanup(releaseUnblock)
 		var diffCompletedBeforeLog atomic.Bool
 		tracked.setBeforeFinalize(func(reqCtx context.Context, id string) {
 			if id == logID {
@@ -2486,6 +2488,9 @@ func TestFinalizeArtifactsPrioritizesDiffOverStalledOrMismatchedLogs(t *testing.
 						diffCompletedBeforeLog.Store(true)
 						break
 					}
+				}
+				if diffCompletedBeforeLog.Load() {
+					releaseUnblock()
 				}
 				select {
 				case <-unblock:
