@@ -120,13 +120,14 @@ func (l *LocalGit) landingHost(issue Issue) *landing.Host {
 			_, err := l.cleanupWorkspace(ctx, info, issue)
 			return err
 		},
-		RecordOwnership:         l.recordLandingOwnership,
-		RemoveOwnershipRecord:   l.removeOwnershipRecord,
-		RemoveWorkspacePath:     removeWorkspacePath,
-		EnsurePrivateDirs:       ensurePrivateDirectories,
-		SplitCheckoutIssueKey:   splitCheckoutIssueKey,
-		RepositoryURL:           RepositoryURL,
-		AttributeCommandFailure: AttributeCommandFailure,
+		RecordOwnership:            l.recordLandingOwnership,
+		RemoveOwnershipRecord:      l.removeOwnershipRecord,
+		RemoveOwnedLandingWorktree: l.removeOwnedLandingWorktreeForHost,
+		RemoveWorkspacePath:        removeWorkspacePath,
+		EnsurePrivateDirs:          ensurePrivateDirectories,
+		SplitCheckoutIssueKey:      splitCheckoutIssueKey,
+		RepositoryURL:              RepositoryURL,
+		AttributeCommandFailure:    AttributeCommandFailure,
 		NewValidationError: func(stage string, result gate.CommandResult, err error) error {
 			return newValidationError(stage, result, err)
 		},

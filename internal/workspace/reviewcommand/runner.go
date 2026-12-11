@@ -83,6 +83,7 @@ type Runner struct {
 	NormalizeInfo          func(model.Info) (model.Info, error)
 	Head                   func(context.Context, model.Info) (string, error)
 	AcquireSourceOperation func(context.Context) (func(), error)
+	RecordOwnership        func(context.Context, string) error
 	RemoveLandingWorktree  func(context.Context, string, string) error
 	HookEnv                func(model.Info) []string
 	CommandEnv             func(inherited []string, info model.Info) []string
@@ -133,6 +134,9 @@ func (r *Runner) PrepareNoChangeReview(ctx context.Context, info model.Info, exp
 		return model.Info{}, "", noop, errors.Join(err, os.Remove(scratch))
 	}
 	_, addErr := gitexec.Run(ctx, normalized.Path, "-c", "core.hooksPath="+os.DevNull, "worktree", "add", "--detach", basePath, expected)
+	if addErr == nil && r.RecordOwnership != nil {
+		addErr = r.RecordOwnership(ctx, basePath)
+	}
 	if addErr != nil {
 		err := rollbackNoChangeReviewWorktree(ctx, basePath, scratch, addErr, func(cleanupCtx context.Context, path string) error {
 			return r.RemoveLandingWorktree(cleanupCtx, r.SourceRoot, path)

@@ -3249,11 +3249,15 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 			name             string
 			workspaceSession bool
 			removeAdminHead  bool
+			reflogMode       string
 		}{
 			{name: "workspace session", workspaceSession: true},
 			{name: "issue checkout", workspaceSession: false},
 			{name: "workspace session with missing admin HEAD", workspaceSession: true, removeAdminHead: true},
 			{name: "issue checkout with missing admin HEAD", workspaceSession: false, removeAdminHead: true},
+			{name: "workspace session with missing admin HEAD and missing logs dir", workspaceSession: true, removeAdminHead: true, reflogMode: "missing-logs-dir"},
+			{name: "issue checkout with missing admin HEAD and missing reflog", workspaceSession: false, removeAdminHead: true, reflogMode: "missing-reflog"},
+			{name: "issue checkout with missing admin HEAD and empty reflog", workspaceSession: false, removeAdminHead: true, reflogMode: "empty-reflog"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -3289,6 +3293,20 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				if tc.removeAdminHead {
 					breakWorktreeAdminHead(t, record.WorktreeGitDir)
 				}
+				switch tc.reflogMode {
+				case "missing-logs-dir":
+					if err := os.RemoveAll(filepath.Join(record.WorktreeGitDir, "logs")); err != nil {
+						t.Fatal(err)
+					}
+				case "missing-reflog":
+					if err := os.Remove(filepath.Join(record.WorktreeGitDir, "logs", "HEAD")); err != nil {
+						t.Fatal(err)
+					}
+				case "empty-reflog":
+					if err := os.WriteFile(filepath.Join(record.WorktreeGitDir, "logs", "HEAD"), nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
 
 				restarted, err := NewLocalGit(LocalGitOptions{
 					Root:       backend.root,
@@ -3318,12 +3336,14 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 				if _, err := os.Stat(record.WorktreeGitDir); err != nil {
 					t.Fatalf("detached worktree registration was removed: %v", err)
 				}
-				reflogData, err := os.ReadFile(filepath.Join(record.WorktreeGitDir, "logs", "HEAD"))
-				if err != nil {
-					t.Fatalf("detached worktree reflog was not preserved: %v", err)
-				}
-				if !strings.Contains(string(reflogData), firstCommit) || !strings.Contains(string(reflogData), detachedTip) {
-					t.Fatalf("detached worktree reflog missing commits %s / %s:\n%s", firstCommit, detachedTip, string(reflogData))
+				if tc.reflogMode == "" {
+					reflogData, err := os.ReadFile(filepath.Join(record.WorktreeGitDir, "logs", "HEAD"))
+					if err != nil {
+						t.Fatalf("detached worktree reflog was not preserved: %v", err)
+					}
+					if !strings.Contains(string(reflogData), firstCommit) || !strings.Contains(string(reflogData), detachedTip) {
+						t.Fatalf("detached worktree reflog missing commits %s / %s:\n%s", firstCommit, detachedTip, string(reflogData))
+					}
 				}
 				if !tc.removeAdminHead {
 					if got := strings.TrimSpace(runGit(t, info.Path, "rev-parse", "HEAD")); got != detachedTip {
@@ -4183,6 +4203,106 @@ func TestRetentionRetiresOwnedWorktreeAfterGitRemovalFailure(t *testing.T) {
 		}
 		if got, err := os.ReadFile(successReplacementFile); err != nil || string(got) != successReplacementContent {
 			t.Fatalf("post-restart success landing replacement file lost or changed: content=%q err=%v", string(got), err)
+		}
+
+		// Extend through native landing retry: create issue worktrees first, then add an
+		// unrelated prunable operator worktree registration so any repository-wide
+		// git worktree prune during native landing retry would remove it.
+		targetBranch := strings.TrimSpace(runGit(t, backend.sourceRoot, "rev-parse", "--abbrev-ref", "HEAD"))
+		retryIssue := Issue{ID: "wi_landing_retry_replace", Identifier: "repo#1050"}
+		retryInfo, err := restarted.Create(t.Context(), retryIssue)
+		if err != nil {
+			t.Fatalf("Create(retryIssue) error = %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(retryInfo.Path, "retry-feature.txt"), []byte("retry feature\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, retryInfo.Path, "add", "retry-feature.txt")
+		runGit(t, retryInfo.Path, "commit", "-m", "Add retry feature")
+		retryHead := strings.TrimSpace(runGit(t, retryInfo.Path, "rev-parse", "HEAD"))
+
+		brokenIssue := Issue{ID: "wi_landing_retry_broken", Identifier: "repo#1051"}
+		brokenInfo, err := restarted.Create(t.Context(), brokenIssue)
+		if err != nil {
+			t.Fatalf("Create(brokenIssue) error = %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(brokenInfo.Path, "broken-retry.txt"), []byte("broken retry feature\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, brokenInfo.Path, "add", "broken-retry.txt")
+		runGit(t, brokenInfo.Path, "commit", "-m", "Add broken retry feature")
+		brokenHead := strings.TrimSpace(runGit(t, brokenInfo.Path, "rev-parse", "HEAD"))
+
+		retryStaging := filepath.Join(restarted.root, "landing-"+retryInfo.Key)
+		runGit(t, restarted.sourceRoot, "worktree", "add", "--detach", retryStaging, head)
+		if err := restarted.recordLandingOwnership(t.Context(), retryStaging); err != nil {
+			t.Fatalf("recordLandingOwnership(retryStaging) error = %v", err)
+		}
+		runGit(t, restarted.sourceRoot, "worktree", "remove", "--force", retryStaging)
+		if err := os.MkdirAll(retryStaging, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		const retryReplacementContent = "operator replacement preserved across native landing retry\n"
+		retryReplacementFile := filepath.Join(retryStaging, "operator-keep.txt")
+		if err := os.WriteFile(retryReplacementFile, []byte(retryReplacementContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(retryStaging, expiredAt, expiredAt); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := restarted.SweepRetention(t.Context(), RetentionRequest{Now: now.Add(3 * time.Minute)}); err != nil {
+			t.Fatalf("SweepRetention before native landing retry error = %v", err)
+		}
+
+		brokenStaging := filepath.Join(restarted.root, "landing-"+brokenInfo.Key)
+		runGit(t, restarted.sourceRoot, "worktree", "add", "--detach", brokenStaging, head)
+		if err := restarted.recordLandingOwnership(t.Context(), brokenStaging); err != nil {
+			t.Fatalf("recordLandingOwnership(brokenStaging) error = %v", err)
+		}
+		brokenStagingAdminDir := strings.TrimSpace(runGit(t, brokenStaging, "rev-parse", "--absolute-git-dir"))
+		breakWorktreeAdminHead(t, brokenStagingAdminDir)
+
+		unrelatedOpPath := filepath.Join(t.TempDir(), "operator-prunable")
+		runGit(t, backend.sourceRoot, "worktree", "add", "--detach", unrelatedOpPath, head)
+		unrelatedOpAdminDir := strings.TrimSpace(runGit(t, unrelatedOpPath, "rev-parse", "--absolute-git-dir"))
+		if err := os.RemoveAll(unrelatedOpPath); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, landErr := restarted.LandChange(t.Context(), retryInfo, retryIssue, LandOptions{
+			HeadSHA:      retryHead,
+			Method:       "squash",
+			Message:      "Retry landing with replacement staging",
+			TargetBranch: targetBranch,
+		}); !errors.Is(landErr, ErrWorkspacePreserved) {
+			t.Fatalf("LandChange() with replacement staging error = %v, want ErrWorkspacePreserved", landErr)
+		}
+		if got, err := os.ReadFile(retryReplacementFile); err != nil || string(got) != retryReplacementContent {
+			t.Fatalf("native landing retry lost or modified replacement file: content=%q err=%v", string(got), err)
+		}
+		if _, statErr := os.Stat(unrelatedOpAdminDir); statErr != nil {
+			t.Fatalf("unrelated operator worktree registration was removed during native landing retry: %v", statErr)
+		}
+
+		// Native landing retry on an owned broken-HEAD staging worktree retires only
+		// the matching staging checkout and registration without pruning unrelated ones.
+		landed, landErr := restarted.LandChange(t.Context(), brokenInfo, brokenIssue, LandOptions{
+			HeadSHA:      brokenHead,
+			Method:       "squash",
+			Message:      "Retry landing after broken staging HEAD",
+			TargetBranch: targetBranch,
+		})
+		if landErr != nil {
+			t.Fatalf("LandChange() after broken owned staging worktree error = %v", landErr)
+		}
+		if landed.MergeSHA == "" {
+			t.Fatalf("LandChange() returned empty MergeSHA: %+v", landed)
+		}
+		if _, statErr := os.Stat(brokenStagingAdminDir); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("broken owned staging registration still exists: %v", statErr)
+		}
+		if _, statErr := os.Stat(unrelatedOpAdminDir); statErr != nil {
+			t.Fatalf("unrelated operator worktree registration was pruned during broken staging cleanup: %v", statErr)
 		}
 	})
 }

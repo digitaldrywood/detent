@@ -450,6 +450,7 @@ func (l *LocalGit) reviewRunner(ctx context.Context, issue Issue) *reviewcommand
 		NormalizeInfo:          func(info Info) (Info, error) { return l.normalizeInfo(info, issue) },
 		Head:                   func(ctx context.Context, info Info) (string, error) { return l.Head(ctx, info, issue) },
 		AcquireSourceOperation: l.acquireSourceOperation,
+		RecordOwnership:        l.recordLandingOwnership,
 		RemoveLandingWorktree:  l.removeLandingWorktree,
 		HookEnv:                func(info Info) []string { return hookEnv(info, issue, l.hooks.StripGitHubTokens) },
 		CommandEnv: func(inherited []string, info Info) []string {

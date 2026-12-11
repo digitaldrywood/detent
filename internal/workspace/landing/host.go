@@ -39,35 +39,36 @@ type Host struct {
 	Uses                   *hookproc.Registry
 	ValidationStageLanding string
 
-	NormalizeInfo             func(info model.Info) (model.Info, error)
-	AcquireSourceOperation    func(ctx context.Context) (func(), error)
-	LockCreate                func() func()
-	Head                      func(ctx context.Context, info model.Info) (string, error)
-	VerifyReviewTree          func(ctx context.Context, info model.Info) error
-	FetchReviewHead           func(ctx context.Context, path, fallbackBranch string, issue Issue) (string, error)
-	RunGit                    func(ctx context.Context, args ...string) (string, error)
-	RunCommit                 func(ctx context.Context, path string, env []string, args ...string) (string, error)
-	RunBaseCommand            func(ctx context.Context, info model.Info, head, base, command string) (gate.CommandResult, error)
-	RunReviewCommand          func(ctx context.Context, info model.Info, head, command string) (gate.CommandResult, error)
-	ExecuteHook               func(ctx context.Context, name, command string, info model.Info) error
-	IsGitWorkspace            func(ctx context.Context, path string) bool
-	IsSourceWorktree          func(ctx context.Context, path string) bool
-	WorkspaceOnExpectedBranch func(ctx context.Context, path, branch string) (bool, string, error)
-	BranchExists              func(ctx context.Context, branch string) (bool, error)
-	ReleaseBranchHolders      func(ctx context.Context, branch, targetPath string) error
-	AddWorktreeWithPrune      func(ctx context.Context, add func() error) error
-	ValidateCreatedWorktree   func(ctx context.Context, path string) error
-	WorkspacePathForIssue     func(key string) (string, error)
-	CleanupWorkspace          func(ctx context.Context, info model.Info) error
-	RecordOwnership           func(ctx context.Context, path string) error
-	RemoveOwnershipRecord     func(path string) error
-	RemoveWorkspacePath       func(root, path string) error
-	EnsurePrivateDirs         func(base, path string) error
-	SplitCheckoutIssueKey     func(key string) (string, string)
-	RepositoryURL             func(ctx context.Context, path string) string
-	AttributeCommandFailure   func(result *gate.CommandResult, base string, reproduction gate.CommandResult, err error)
-	NewValidationError        func(stage string, result gate.CommandResult, err error) error
-	WorktreeCreationError     func(err error) error
+	NormalizeInfo              func(info model.Info) (model.Info, error)
+	AcquireSourceOperation     func(ctx context.Context) (func(), error)
+	LockCreate                 func() func()
+	Head                       func(ctx context.Context, info model.Info) (string, error)
+	VerifyReviewTree           func(ctx context.Context, info model.Info) error
+	FetchReviewHead            func(ctx context.Context, path, fallbackBranch string, issue Issue) (string, error)
+	RunGit                     func(ctx context.Context, args ...string) (string, error)
+	RunCommit                  func(ctx context.Context, path string, env []string, args ...string) (string, error)
+	RunBaseCommand             func(ctx context.Context, info model.Info, head, base, command string) (gate.CommandResult, error)
+	RunReviewCommand           func(ctx context.Context, info model.Info, head, command string) (gate.CommandResult, error)
+	ExecuteHook                func(ctx context.Context, name, command string, info model.Info) error
+	IsGitWorkspace             func(ctx context.Context, path string) bool
+	IsSourceWorktree           func(ctx context.Context, path string) bool
+	WorkspaceOnExpectedBranch  func(ctx context.Context, path, branch string) (bool, string, error)
+	BranchExists               func(ctx context.Context, branch string) (bool, error)
+	ReleaseBranchHolders       func(ctx context.Context, branch, targetPath string) error
+	AddWorktreeWithPrune       func(ctx context.Context, add func() error) error
+	ValidateCreatedWorktree    func(ctx context.Context, path string) error
+	WorkspacePathForIssue      func(key string) (string, error)
+	CleanupWorkspace           func(ctx context.Context, info model.Info) error
+	RecordOwnership            func(ctx context.Context, path string) error
+	RemoveOwnershipRecord      func(path string) error
+	RemoveOwnedLandingWorktree func(ctx context.Context, workspacePath, staging string) error
+	RemoveWorkspacePath        func(root, path string) error
+	EnsurePrivateDirs          func(base, path string) error
+	SplitCheckoutIssueKey      func(key string) (string, string)
+	RepositoryURL              func(ctx context.Context, path string) string
+	AttributeCommandFailure    func(result *gate.CommandResult, base string, reproduction gate.CommandResult, err error)
+	NewValidationError         func(stage string, result gate.CommandResult, err error) error
+	WorktreeCreationError      func(err error) error
 }
 
 func runGitAt(ctx context.Context, dir string, args ...string) (string, error) {

@@ -616,19 +616,27 @@ func incorporatedSourceDelta(ctx context.Context, path, sourceBase, base, head s
 }
 
 func (h *Host) RemoveLandingWorktree(ctx context.Context, workspacePath, staging string) error {
+	if h.RemoveOwnedLandingWorktree != nil {
+		return h.RemoveOwnedLandingWorktree(ctx, workspacePath, staging)
+	}
 	if err := h.Uses.CheckWorkspaceSetupRemoval(h.Root, staging); err != nil {
 		return err
 	}
 	if err := h.Uses.Stop(ctx, staging); err != nil {
 		return err
 	}
+	checkoutInfo, statErr := os.Lstat(staging)
+	checkoutExists := statErr == nil
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
 	registered, err := h.landingWorktreeRegistered(ctx, staging)
 	if err != nil {
 		return err
 	}
 	if !registered {
-		if err := h.RemoveWorkspacePath(h.Root, staging); err != nil {
-			return err
+		if checkoutExists {
+			return fmt.Errorf("refusing to remove unregistered landing workspace: %s", staging)
 		}
 		if h.RemoveOwnershipRecord != nil {
 			return h.RemoveOwnershipRecord(staging)
@@ -638,13 +646,35 @@ func (h *Host) RemoveLandingWorktree(ctx context.Context, workspacePath, staging
 	if h.IsGitWorkspace(ctx, staging) && !h.IsSourceWorktree(ctx, staging) {
 		return fmt.Errorf("refusing to remove landing workspace not managed by source: %s", staging)
 	}
+	sourceCommonDir, err := gitCommonDir(ctx, h.SourceRoot)
+	if err != nil {
+		return err
+	}
+	adminName, err := matchingLandingAdminName(sourceCommonDir, staging)
+	if err != nil {
+		return err
+	}
 	if _, err := runGitAt(ctx, workspacePath, "worktree", "remove", "--force", staging); err != nil {
 		h.Logger.Warn("landing worktree not removed by git", "path", staging, "error", err)
-		if cleanupErr := h.RemoveWorkspacePath(h.Root, staging); cleanupErr != nil {
-			return errors.Join(err, cleanupErr)
+		if checkoutExists {
+			currentInfo, curStatErr := os.Lstat(staging)
+			if curStatErr == nil {
+				if !os.SameFile(checkoutInfo, currentInfo) {
+					return errors.Join(err, fmt.Errorf("refusing to remove replaced landing workspace: %s", staging))
+				}
+				currentAdmin, adminErr := matchingLandingAdminName(sourceCommonDir, staging)
+				if adminErr != nil || currentAdmin != adminName {
+					return errors.Join(err, fmt.Errorf("refusing to remove landing workspace with changed git identity: %s", staging))
+				}
+				if cleanupErr := h.RemoveWorkspacePath(h.Root, staging); cleanupErr != nil {
+					return errors.Join(err, cleanupErr)
+				}
+			} else if !errors.Is(curStatErr, os.ErrNotExist) {
+				return errors.Join(err, curStatErr)
+			}
 		}
-		if _, pruneErr := h.RunGit(ctx, "worktree", "prune", "--expire", "now"); pruneErr != nil {
-			return errors.Join(err, pruneErr)
+		if regErr := removeMatchingLandingAdminDir(sourceCommonDir, adminName, staging); regErr != nil {
+			return errors.Join(err, regErr)
 		}
 	}
 	registered, err = h.landingWorktreeRegistered(ctx, staging)
@@ -654,13 +684,99 @@ func (h *Host) RemoveLandingWorktree(ctx context.Context, workspacePath, staging
 	if registered {
 		return fmt.Errorf("landing worktree registration remains: %s", staging)
 	}
-	if err := h.RemoveWorkspacePath(h.Root, staging); err != nil {
-		return err
+	if currentInfo, curStatErr := os.Lstat(staging); curStatErr == nil {
+		if !checkoutExists || !os.SameFile(checkoutInfo, currentInfo) {
+			return fmt.Errorf("refusing to remove replaced landing workspace: %s", staging)
+		}
+		if err := h.RemoveWorkspacePath(h.Root, staging); err != nil {
+			return err
+		}
+	} else if !errors.Is(curStatErr, os.ErrNotExist) {
+		return curStatErr
 	}
 	if h.RemoveOwnershipRecord != nil {
 		return h.RemoveOwnershipRecord(staging)
 	}
 	return nil
+}
+
+func matchingLandingAdminName(sourceCommonDir, staging string) (string, error) {
+	gitFile := filepath.Join(filepath.Clean(staging), ".git")
+	info, err := os.Lstat(gitFile)
+	if err != nil {
+		return "", fmt.Errorf("inspect landing .git: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("landing .git is not a linked worktree file: %s", staging)
+	}
+	data, err := os.ReadFile(gitFile)
+	if err != nil {
+		return "", fmt.Errorf("read landing .git: %w", err)
+	}
+	raw, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir: ")
+	if !ok || strings.TrimSpace(raw) == "" {
+		return "", fmt.Errorf("landing .git has invalid gitdir pointer: %s", staging)
+	}
+	target := strings.TrimSpace(raw)
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Clean(staging), target)
+	}
+	worktreesDir := filepath.Join(filepath.Clean(sourceCommonDir), "worktrees")
+	if resolved, err := filepath.EvalSymlinks(worktreesDir); err == nil {
+		worktreesDir = resolved
+	}
+	targetDir := filepath.Dir(filepath.Clean(target))
+	if resolved, err := filepath.EvalSymlinks(targetDir); err == nil {
+		targetDir = resolved
+	}
+	if filepath.Clean(targetDir) != filepath.Clean(worktreesDir) {
+		return "", fmt.Errorf("landing .git does not belong to source worktrees: %s", staging)
+	}
+	adminName := filepath.Base(filepath.Clean(target))
+	if adminName == "" || adminName == "." || adminName == ".." {
+		return "", fmt.Errorf("landing .git has invalid admin name: %s", staging)
+	}
+	return adminName, nil
+}
+
+func removeMatchingLandingAdminDir(sourceCommonDir, adminName, staging string) (returnErr error) {
+	worktreesDir := filepath.Join(filepath.Clean(sourceCommonDir), "worktrees")
+	adminRoot, err := os.OpenRoot(worktreesDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open worktrees admin dir: %w", err)
+	}
+	defer func() {
+		returnErr = errors.Join(returnErr, adminRoot.Close())
+	}()
+	if _, err := adminRoot.Lstat(adminName); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("inspect landing worktree registration %s: %w", adminName, err)
+	}
+	if _, lockErr := adminRoot.Lstat(filepath.Join(adminName, "locked")); lockErr == nil {
+		return fmt.Errorf("landing worktree registration %s is locked", adminName)
+	} else if !errors.Is(lockErr, os.ErrNotExist) {
+		return fmt.Errorf("inspect landing worktree lock %s: %w", adminName, lockErr)
+	}
+	gitdirBytes, err := adminRoot.ReadFile(filepath.Join(adminName, "gitdir"))
+	if err != nil {
+		return fmt.Errorf("read landing worktree registration %s gitdir: %w", adminName, err)
+	}
+	recorded := filepath.Clean(strings.TrimSpace(string(gitdirBytes)))
+	want := filepath.Join(filepath.Clean(staging), ".git")
+	if resolved, err := filepath.EvalSymlinks(filepath.Dir(recorded)); err == nil {
+		recorded = filepath.Join(resolved, filepath.Base(recorded))
+	}
+	if resolved, err := filepath.EvalSymlinks(filepath.Dir(want)); err == nil {
+		want = filepath.Join(resolved, filepath.Base(want))
+	}
+	if filepath.Clean(recorded) != filepath.Clean(want) {
+		return fmt.Errorf("landing worktree registration %s does not match %s", adminName, staging)
+	}
+	return adminRoot.RemoveAll(adminName)
 }
 
 func (h *Host) landingWorktreeRegistered(ctx context.Context, path string) (bool, error) {
