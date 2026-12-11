@@ -113,11 +113,28 @@ func sharedHubTenantConfig(lookupEnv func(string) string) func([]byte, cloudentr
 		if err != nil {
 			return hubserver.Config{}, err
 		}
+		if hosted.SharedEntry != nil {
+			hosted.SharedEntry.ResolveKey = spec.ResolveKey
+			hosted.SharedEntry.ReadArchive = spec.ReadArchive
+			hosted.SharedEntry.ArchiveContents = spec.ArchiveContents
+			hosted.SharedEntry.Content = spec.Content
+			hosted.SharedEntry.RunDetails = spec.RunDetails
+			hosted.SharedEntry.Icons = spec.Icons
+		}
+		var workspaces *hubserver.WorkspaceConfig
+		workspaceConfig, workspacesEnabled, err := parseHostedWorkspaceConfig(bytes.NewReader(raw))
+		if err != nil {
+			return hubserver.Config{}, err
+		}
+		if workspacesEnabled {
+			workspaces = &workspaceConfig
+		}
 		cfg := hubserver.Config{
 			Hosted:              hosted,
 			SecretKeys:          keys,
 			Logger:              slog.Default(),
 			Conversation:        &hubserver.ConversationConfig{Enabled: true, ArchiveContents: spec.ArchiveContents},
+			Workspace:           workspaces,
 			Content:             spec.Content,
 			RunDetails:          spec.RunDetails,
 			Icons:               spec.Icons,

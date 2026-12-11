@@ -2,17 +2,20 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/cloudentry"
+	"github.com/digitaldrywood/detent/internal/entryauthority"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
 )
 
@@ -585,5 +588,57 @@ func TestCloudReloadValidatesFileAndPreservesLaunchIdentity(t *testing.T) {
 	}
 	if tenant.PublicURL != "https://hub.example.test" || tenant.Plans.Plans[0].Allowances["projects"] != 50 {
 		t.Fatalf("reloaded tenant=%+v", tenant)
+	}
+}
+
+func TestSharedHubTenantConfigWiresResolveKeyAndPreservedWorkspaces(t *testing.T) {
+	t.Parallel()
+	tenantDir := t.TempDir()
+	existingTenantYAML := "organization_id: org_example\nworkos_organization_id: provider_example\nworkspaces:\n  enabled: true\n  person_max_open: 3\n  idle_timeout: 15m\n"
+	if err := os.WriteFile(filepath.Join(tenantDir, "tenant.yaml"), []byte(existingTenantYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config := cloudFileConfig{Allocation: &cloudAllocationFileConfig{}, TenantPostgres: &hubPostgresFileConfig{
+		Host: "db.example.test", Port: 5432, Database: "detent", User: "detent_runtime", PasswordEnv: "TENANT_DATABASE_PASSWORD", SSLMode: "verify-full",
+		MaxConnections: 8, ServingConnections: 4, BackgroundConnections: 2,
+	}}
+	config.PublicURL = "https://hub.example.test"
+	config.WorkOS.APIKeyEnv = "WORKOS_API_KEY"
+	config.WorkOS.ClientID = "client_example"
+	config.Assertion.Issuer = "detent-cloud"
+	config.Storage.Backend = "postgres"
+
+	resolved := false
+	spec := cloudentry.TenantSpec{
+		Organization: cloudentry.Organization{ID: "org_example", ProviderID: "provider_example", Generation: 2},
+		Directory:    tenantDir,
+		PublicURL:    config.PublicURL,
+		Issuer:       config.Assertion.Issuer,
+		PublicKey:    "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
+		ResolveKey: func(_ context.Context, origin entryauthority.Origin) (cloudassert.Claims, error) {
+			resolved = origin.KeyID == "key_revalidated"
+			return cloudassert.Claims{Subject: origin.Subject}, nil
+		},
+	}
+	raw, err := tenantConfiguration(config)(spec)
+	if err != nil {
+		t.Fatalf("tenantConfiguration: %v", err)
+	}
+	values := map[string]string{"WORKOS_API_KEY": "workos-fixture", "TENANT_DATABASE_PASSWORD": "private-database-password"}
+	built, err := sharedHubTenantConfig(func(name string) string { return values[name] })(raw, spec)
+	if err != nil {
+		t.Fatalf("sharedHubTenantConfig: %v", err)
+	}
+	if built.Hosted == nil || built.Hosted.SharedEntry == nil || built.Hosted.SharedEntry.ResolveKey == nil {
+		t.Fatal("sharedHubTenantConfig did not install spec.ResolveKey on Hosted.SharedEntry")
+	}
+	if _, err := built.Hosted.SharedEntry.ResolveKey(t.Context(), entryauthority.Origin{KeyID: "key_revalidated", Subject: "user_1"}); err != nil {
+		t.Fatalf("ResolveKey: %v", err)
+	}
+	if !resolved {
+		t.Fatal("ResolveKey did not invoke spec.ResolveKey")
+	}
+	if built.Workspace == nil || !built.Workspace.Enabled || built.Workspace.PersonMaxOpen != 3 || built.Workspace.IdleTimeout != 15*time.Minute {
+		t.Fatalf("built.Workspace = %+v, want enabled workspaces with person_max_open=3 idle_timeout=15m", built.Workspace)
 	}
 }

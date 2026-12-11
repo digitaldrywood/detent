@@ -168,6 +168,7 @@ func TestSharedHubServesMultipleOrganizationsOnOnePool(t *testing.T) {
 						Issuer:     spec.Issuer,
 						PublicKeys: []ed25519.PublicKey{pubKey},
 						Generation: spec.Organization.Generation,
+						ResolveKey: spec.ResolveKey,
 					},
 				},
 				SecretKeys:    keys,
@@ -242,7 +243,8 @@ func TestSharedHubServesMultipleOrganizationsOnOnePool(t *testing.T) {
 		t.Fatalf("org_beta after stopping org_alpha = %v, want [beta-project]", names)
 	}
 
-	// 4. Grow from 2 to 50 organizations and assert open connection count does not grow.
+	// 4. Grow from 2 to 50 organizations and assert open connection count and goroutines do not grow.
+	goroutinesBefore := runtime.NumGoroutine()
 	extraOrgs := make([]string, 0, 48)
 	extraClients := make([]*browser, 0, 48)
 	for i := 3; i <= 50; i++ {
@@ -255,7 +257,6 @@ func TestSharedHubServesMultipleOrganizationsOnOnePool(t *testing.T) {
 		extraOrgs = append(extraOrgs, orgID)
 		extraClients = append(extraClients, c)
 	}
-	goroutinesBefore := runtime.NumGoroutine()
 	for i := range 100 {
 		idx := i % len(extraOrgs)
 		want := fmt.Sprintf("scale-project-%02d", idx+3)
@@ -335,6 +336,7 @@ func TestSharedHubPooledConnectionReuseAndGenerationFence(t *testing.T) {
 						Issuer:     spec.Issuer,
 						PublicKeys: []ed25519.PublicKey{pubKey},
 						Generation: spec.Organization.Generation,
+						ResolveKey: spec.ResolveKey,
 					},
 				},
 				SecretKeys:    keys,

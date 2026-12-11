@@ -72,7 +72,11 @@ func readHostedWorkspaceConfig(path string) (config hubserver.WorkspaceConfig, e
 			resultErr = errors.Join(resultErr, errors.New("hosted configuration could not be closed"))
 		}
 	}()
-	decoder := yaml.NewDecoder(io.LimitReader(file, 128*1024))
+	return parseHostedWorkspaceConfig(file)
+}
+
+func parseHostedWorkspaceConfig(reader io.Reader) (hubserver.WorkspaceConfig, bool, error) {
+	decoder := yaml.NewDecoder(io.LimitReader(reader, 128*1024))
 	decoder.KnownFields(true)
 	var section hostedFileConfig
 	if err := decoder.Decode(&section); err != nil {

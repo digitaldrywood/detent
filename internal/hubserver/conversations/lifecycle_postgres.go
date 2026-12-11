@@ -48,6 +48,113 @@ func (c *ConversationService) LifecycleOrganization() (tracker.OrganizationID, e
 	return tracker.OrganizationID(organization), nil
 }
 
+func (c *ConversationService) clampLifecycleLimit(limit int) int {
+	if limit <= 0 || limit > ConversationLifecycleBatchSize {
+		return ConversationLifecycleBatchSize
+	}
+	return limit
+}
+
+func (c *ConversationService) MaintainStep(ctx context.Context, limit int) (int, bool, error) {
+	organization, err := c.LifecycleOrganization()
+	if err != nil {
+		return 0, false, err
+	}
+	remaining := c.clampLifecycleLimit(limit)
+	now := c.Server.config().Now()
+	totalItems := 0
+	var errs []error
+
+	normalized, moreRestart, err := c.NormalizeAfterRestartStepPG(ctx, organization, now, remaining)
+	totalItems += normalized
+	remaining -= normalized
+	if err != nil {
+		errs = append(errs, err)
+	}
+	if remaining <= 0 || ctx.Err() != nil {
+		return totalItems, totalItems > 0 || moreRestart, errors.Join(errs...)
+	}
+
+	reconciled, err := c.reconcileExecutionsPG(ctx, organization, remaining)
+	totalItems += reconciled
+	remaining -= reconciled
+	if err != nil {
+		errs = append(errs, err)
+	}
+	if remaining <= 0 || ctx.Err() != nil {
+		return totalItems, totalItems > 0, errors.Join(errs...)
+	}
+
+	woken, err := c.wakePendingPG(ctx, organization, remaining)
+	totalItems += woken
+	remaining -= woken
+	if err != nil {
+		errs = append(errs, err)
+	}
+	if remaining <= 0 || ctx.Err() != nil {
+		return totalItems, totalItems > 0, errors.Join(errs...)
+	}
+
+	settled, err := c.settleIdleConversationsPG(ctx, organization, now, remaining)
+	totalItems += settled
+	remaining -= settled
+	if err != nil {
+		errs = append(errs, err)
+	}
+	if remaining <= 0 || ctx.Err() != nil {
+		return totalItems, totalItems > 0, errors.Join(errs...)
+	}
+
+	compacted, err := c.CompactEventsPG(ctx, organization, now)
+	if err != nil {
+		errs = append(errs, err)
+	} else if compacted > 0 {
+		totalItems++
+	}
+	if ctx.Err() != nil {
+		return totalItems, totalItems > 0, errors.Join(errs...)
+	}
+	swept, err := c.SweepAttachments(ctx)
+	if err != nil {
+		errs = append(errs, err)
+	} else if swept > 0 {
+		totalItems += swept
+	}
+	return totalItems, totalItems > 0, errors.Join(errs...)
+}
+
+func (c *ConversationService) NormalizeAfterRestartStepPG(ctx context.Context, organization tracker.OrganizationID, now time.Time, limit int) (int, bool, error) {
+	batchLimit := c.clampLifecycleLimit(limit)
+	var page conversationstore.ConversationPage
+	if err := c.Server.config().TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
+		var err error
+		page, err = reader.LifecycleConversations(ctx, conversationstore.LifecycleQuery{Kind: conversationstore.LifecycleRestart, Limit: batchLimit})
+		return err
+	}); err != nil {
+		return 0, false, fmt.Errorf("list conversations for PostgreSQL restart normalization: %w", err)
+	}
+	processed := 0
+	moreWork := page.Next != ""
+	for _, candidate := range page.Items {
+		if processed >= batchLimit {
+			moreWork = true
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return processed, true, err
+		}
+		_, more, err := c.normalizeRestartConversationBatchPG(ctx, organization, candidate, now, batchLimit)
+		if err != nil {
+			return processed, true, fmt.Errorf("normalize PostgreSQL conversation after restart: %w", err)
+		}
+		processed++
+		if more {
+			moreWork = true
+		}
+	}
+	return processed, moreWork, nil
+}
+
 func (c *ConversationService) normalizeAfterRestartPG(ctx context.Context, organization tracker.OrganizationID, now time.Time) (conversationNormalizeSummary, error) {
 	var summary conversationNormalizeSummary
 	after := ""
@@ -62,7 +169,7 @@ func (c *ConversationService) normalizeAfterRestartPG(ctx context.Context, organ
 		}
 		for _, candidate := range page.Items {
 			for {
-				batch, more, err := c.normalizeRestartConversationBatchPG(ctx, organization, candidate, now)
+				batch, more, err := c.normalizeRestartConversationBatchPG(ctx, organization, candidate, now, ConversationLifecycleBatchSize)
 				if err != nil {
 					return summary, fmt.Errorf("normalize PostgreSQL conversation after restart: %w", err)
 				}
@@ -82,7 +189,8 @@ func (c *ConversationService) normalizeAfterRestartPG(ctx context.Context, organ
 	}
 }
 
-func (c *ConversationService) normalizeRestartConversationBatchPG(ctx context.Context, organization tracker.OrganizationID, candidate conversationstore.Conversation, now time.Time) (conversationNormalizeSummary, bool, error) {
+func (c *ConversationService) normalizeRestartConversationBatchPG(ctx context.Context, organization tracker.OrganizationID, candidate conversationstore.Conversation, now time.Time, batchLimit int) (conversationNormalizeSummary, bool, error) {
+	batchLimit = c.clampLifecycleLimit(batchLimit)
 	var summary conversationNormalizeSummary
 	more := false
 	err := c.Server.config().TenantRepository.WriteTenant(ctx, organization, corestore.Background, func(writer tenantstore.Writer) error {
@@ -99,7 +207,7 @@ func (c *ConversationService) normalizeRestartConversationBatchPG(ctx context.Co
 		messages, err := writer.FilteredMessages(ctx, conversationstore.MessageFilter{
 			ConversationID: stored.ID,
 			Deliveries:     []conversation.Delivery{conversation.DeliverySending, conversation.DeliverySent, conversation.DeliveryResponding},
-			Limit:          ConversationLifecycleBatchSize,
+			Limit:          batchLimit,
 		})
 		if err != nil {
 			return err
@@ -114,7 +222,7 @@ func (c *ConversationService) normalizeRestartConversationBatchPG(ctx context.Co
 		more = more || messages.Next != 0
 
 		afterQuestion := ""
-		questions, err := writer.RestartQuestions(ctx, stored.ID, afterQuestion, ConversationLifecycleBatchSize)
+		questions, err := writer.RestartQuestions(ctx, stored.ID, afterQuestion, batchLimit)
 		if err != nil {
 			return err
 		}
@@ -127,7 +235,7 @@ func (c *ConversationService) normalizeRestartConversationBatchPG(ctx context.Co
 		}
 		more = more || questions.Next != ""
 
-		commands, err := writer.PendingCommands(ctx, stored.ID, "", ConversationLifecycleBatchSize)
+		commands, err := writer.PendingCommands(ctx, stored.ID, "", batchLimit)
 		if err != nil {
 			return err
 		}
@@ -156,22 +264,28 @@ func (c *ConversationService) normalizeRestartConversationBatchPG(ctx context.Co
 }
 
 func (c *ConversationService) WakePendingPG(ctx context.Context, organization tracker.OrganizationID) error {
+	_, err := c.wakePendingPG(ctx, organization, ConversationLifecycleBatchSize)
+	return err
+}
+
+func (c *ConversationService) wakePendingPG(ctx context.Context, organization tracker.OrganizationID, limit int) (int, error) {
 	const cursor = "pending"
+	batchLimit := c.clampLifecycleLimit(limit)
 	after := c.LifecycleCursor(cursor)
 	coordinator, controls := 0, 0
 	var page conversationstore.PendingConversationPage
 	var errs []error
 	if err := c.Server.config().TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
 		var err error
-		page, err = reader.PendingConversations(ctx, after, ConversationLifecycleBatchSize)
+		page, err = reader.PendingConversations(ctx, after, batchLimit)
 		return err
 	}); err != nil {
-		return fmt.Errorf("list PostgreSQL conversations with pending messages: %w", err)
+		return 0, fmt.Errorf("list PostgreSQL conversations with pending messages: %w", err)
 	}
 	c.advanceLifecycleCursor(cursor, page.Next)
 	for _, pending := range page.Items {
 		if err := ctx.Err(); err != nil {
-			return errors.Join(append(errs, err)...)
+			return coordinator + controls, errors.Join(append(errs, err)...)
 		}
 		if pending.Linked {
 			c.Controls.Wake(pending.ID)
@@ -181,7 +295,7 @@ func (c *ConversationService) WakePendingPG(ctx context.Context, organization tr
 		if c.Coordinator.Available() {
 			if err := c.wakeCoordinator(ctx, pending.ID); err != nil {
 				if ctx.Err() != nil {
-					return errors.Join(append(errs, ctx.Err())...)
+					return coordinator + controls, errors.Join(append(errs, ctx.Err())...)
 				}
 				errs = append(errs, fmt.Errorf("wake PostgreSQL coordinator %s: %w", pending.ID, err))
 				continue
@@ -190,25 +304,32 @@ func (c *ConversationService) WakePendingPG(ctx context.Context, organization tr
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return errors.Join(append(errs, err)...)
+		return coordinator + controls, errors.Join(append(errs, err)...)
 	}
 	c.Logger.Info("conversation.wake_pending", "coordinator", coordinator, "controls", controls)
-	return errors.Join(errs...)
+	return coordinator + controls, errors.Join(errs...)
 }
 
 func (c *ConversationService) ReconcileExecutionsPG(ctx context.Context, organization tracker.OrganizationID) error {
+	_, err := c.reconcileExecutionsPG(ctx, organization, ConversationLifecycleBatchSize)
+	return err
+}
+
+func (c *ConversationService) reconcileExecutionsPG(ctx context.Context, organization tracker.OrganizationID, limit int) (int, error) {
 	const cursor = "execution"
+	batchLimit := c.clampLifecycleLimit(limit)
 	after := c.LifecycleCursor(cursor)
 	var errs []error
 	var page conversationstore.ConversationPage
 	if err := c.Server.config().TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
 		var err error
-		page, err = reader.LifecycleConversations(ctx, conversationstore.LifecycleQuery{Kind: conversationstore.LifecycleExecution, AfterID: after, Limit: ConversationLifecycleBatchSize})
+		page, err = reader.LifecycleConversations(ctx, conversationstore.LifecycleQuery{Kind: conversationstore.LifecycleExecution, AfterID: after, Limit: batchLimit})
 		return err
 	}); err != nil {
-		return fmt.Errorf("list PostgreSQL conversation executions: %w", err)
+		return 0, fmt.Errorf("list PostgreSQL conversation executions: %w", err)
 	}
 	c.advanceLifecycleCursor(cursor, page.Next)
+	processed := 0
 	for _, candidate := range page.Items {
 		changed, err := c.ReconcileExecutionPG(ctx, organization, candidate)
 		if err != nil {
@@ -216,6 +337,7 @@ func (c *ConversationService) ReconcileExecutionsPG(ctx context.Context, organiz
 			continue
 		}
 		if changed {
+			processed++
 			var record ConversationRecord
 			if err := c.Server.config().TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
 				var err error
@@ -228,7 +350,7 @@ func (c *ConversationService) ReconcileExecutionsPG(ctx context.Context, organiz
 			c.Committed(record)
 		}
 	}
-	return errors.Join(errs...)
+	return processed, errors.Join(errs...)
 }
 
 func (c *ConversationService) ReconcileExecutionPG(ctx context.Context, organization tracker.OrganizationID, candidate conversationstore.Conversation) (bool, error) {
@@ -406,14 +528,22 @@ func (s *Server) ConversationLeaseCurrentPG(ctx context.Context, reader tenantst
 }
 
 func (c *ConversationService) SettleIdleConversationsPG(ctx context.Context, organization tracker.OrganizationID, now time.Time) (int, error) {
+	return c.settleIdleConversationsPG(ctx, organization, now, conversationSettleBatch)
+}
+
+func (c *ConversationService) settleIdleConversationsPG(ctx context.Context, organization tracker.OrganizationID, now time.Time, limit int) (int, error) {
 	before := now.Add(-c.Config.SettleWindow)
 	const cursor = "settle"
+	batchLimit := limit
+	if batchLimit <= 0 || batchLimit > conversationSettleBatch {
+		batchLimit = conversationSettleBatch
+	}
 	after := c.LifecycleCursor(cursor)
 	settled := 0
 	var page conversationstore.ConversationPage
 	if err := c.Server.config().TenantRepository.ReadTenant(ctx, organization, corestore.Background, func(reader tenantstore.Reader) error {
 		var err error
-		page, err = reader.LifecycleConversations(ctx, conversationstore.LifecycleQuery{Kind: conversationstore.LifecycleSettle, AfterID: after, Before: before, Limit: conversationSettleBatch})
+		page, err = reader.LifecycleConversations(ctx, conversationstore.LifecycleQuery{Kind: conversationstore.LifecycleSettle, AfterID: after, Before: before, Limit: batchLimit})
 		return err
 	}); err != nil {
 		return settled, fmt.Errorf("list PostgreSQL conversations to settle: %w", err)

@@ -84,6 +84,8 @@ type Service struct {
 	secretRewrapOnce           sync.Once
 	secretRewrapReady          chan struct{}
 	secretRewrapDone           chan struct{}
+	secretRewrapMu             sync.Mutex
+	secretRewrapCursor         SecretCursor
 	workerCancel               context.CancelFunc
 	workerDone                 chan struct{}
 	boardRefresh               chan struct{}
@@ -343,14 +345,16 @@ func openRuntimeService(ctx context.Context, cfg Config, startup *startupHealth,
 			return nil, closeStartupDatabase(err)
 		}
 		service.workspaces = newWorkspaceService(service, *cfg.Workspace)
-		if err := service.workspaces.start(ctx); err != nil {
+		if runtime != nil {
+			close(service.workspaces.stopped)
+		} else if err := service.workspaces.start(ctx); err != nil {
 			workerCancel()
 			return nil, closeStartupDatabase(err)
 		}
 	}
 	e.Use(service.measureRequests, service.policyCacheMiddleware, service.changeContentMiddleware, service.runDetailMiddleware, service.requestDeadline)
 	service.registerRoutes(e)
-	if service.conversations != nil {
+	if service.conversations != nil && runtime == nil {
 		if err := service.conversations.Start(ctx); err != nil {
 			workerCancel()
 			return nil, closeStartupDatabase(err)
@@ -373,7 +377,6 @@ func openRuntimeService(ctx context.Context, cfg Config, startup *startupHealth,
 	if runtime != nil {
 		service.signalSecretRewrap()
 		close(service.secretRewrapDone)
-		workerCancel()
 		close(service.workerDone)
 		service.dashboard = newDashboardDelivery(service)
 		service.dashboard.lazy = true
@@ -723,18 +726,114 @@ func (s *Service) ReadModelMaintenanceFeatures() []hubmaintenance.Feature {
 
 func (s *Service) SharedMaintenanceFeatures() []hubmaintenance.Feature {
 	features := s.ReadModelMaintenanceFeatures()
-	features = append(features, hubmaintenance.Feature{
-		Name:  "search-refresh",
-		Bytes: 4 << 20,
-		Step: func(ctx context.Context, selected hubmaintenance.Tenant, _ hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
-			if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
-				return hubmaintenance.Outcome{}, err
-			}
-			s.refreshPostgresProjections(ctx)
-			return hubmaintenance.Outcome{Progress: true, Items: 1}, ctx.Err()
+	features = append(features,
+		hubmaintenance.Feature{
+			Name:  "search-refresh",
+			Bytes: 4 << 20,
+			Step: func(ctx context.Context, selected hubmaintenance.Tenant, _ hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+				if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
+					return hubmaintenance.Outcome{}, err
+				}
+				s.refreshPostgresProjections(ctx)
+				s.maintainNativeSearch(ctx)
+				return hubmaintenance.Outcome{Progress: true, Items: 1}, ctx.Err()
+			},
 		},
-	})
+		hubmaintenance.Feature{
+			Name:  "native-housekeeping",
+			Bytes: 16 << 20,
+			Step: func(ctx context.Context, selected hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+				if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
+					return hubmaintenance.Outcome{}, err
+				}
+				return s.maintainSharedHousekeeping(ctx, budget)
+			},
+		},
+		hubmaintenance.Feature{
+			Name:  "conversations",
+			Bytes: 16 << 20,
+			Step: func(ctx context.Context, selected hubmaintenance.Tenant, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+				if err := hubmaintenance.RequireTenant(ctx, selected); err != nil {
+					return hubmaintenance.Outcome{}, err
+				}
+				if s.conversations == nil {
+					return hubmaintenance.Outcome{}, nil
+				}
+				items, progress, err := s.conversations.MaintainStep(ctx, budget.Items)
+				return hubmaintenance.Outcome{Progress: progress, Items: items}, err
+			},
+		},
+	)
 	return features
+}
+
+func (s *Service) maintainSharedHousekeeping(ctx context.Context, budget hubmaintenance.Budget) (hubmaintenance.Outcome, error) {
+	now := s.config.Clock()
+	var errs []error
+	if err := s.expireGoTestReceipts(ctx, now, s.config.Clock); err != nil && !errors.Is(err, context.Canceled) {
+		errs = append(errs, err)
+	}
+	if err := s.expireRequestMetrics(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
+		errs = append(errs, err)
+	}
+	if s.database != nil && s.database.postgres != nil {
+		if err := s.expireHostValidationSessions(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
+			errs = append(errs, err)
+		}
+	}
+	if s.requestMetrics != nil {
+		if err := s.requestMetrics.Flush(ctx, s.config.Clock()); err != nil && !errors.Is(err, context.Canceled) {
+			errs = append(errs, err)
+		}
+	}
+	rewrapped, err := s.maintainSharedSecretRewrap(ctx, budget.Items)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		errs = append(errs, err)
+	}
+	if err := s.maintainNativeRetention(ctx, now); err != nil && !errors.Is(err, context.Canceled) {
+		errs = append(errs, err)
+	}
+	if s.workspaces != nil {
+		s.workspaces.sweep(ctx)
+	}
+	items := max(1, rewrapped)
+	return hubmaintenance.Outcome{Progress: true, Items: items}, errors.Join(errs...)
+}
+
+func (s *Service) maintainSharedSecretRewrap(ctx context.Context, limit int) (int, error) {
+	if s.config.SecretKeys == nil {
+		return 0, nil
+	}
+	if limit <= 0 {
+		limit = 1
+	}
+	organization := tracker.OrganizationID(s.appOrganizationID())
+	if organization == "" {
+		return 0, nil
+	}
+	s.secretRewrapMu.Lock()
+	cursor := s.secretRewrapCursor
+	s.secretRewrapMu.Unlock()
+	processed := 0
+	var errs []error
+	for processed < limit {
+		if err := ctx.Err(); err != nil {
+			break
+		}
+		next, more, err := s.MaintainSecret(ctx, organization, cursor)
+		cursor = next
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if !more {
+			break
+		}
+		processed++
+	}
+	s.secretRewrapMu.Lock()
+	s.secretRewrapCursor = cursor
+	s.secretRewrapMu.Unlock()
+	return processed, errors.Join(errs...)
 }
 
 func (s *Service) RunSharedMaintenanceStep(ctx context.Context, selected hubmaintenance.Tenant, budget hubmaintenance.Budget, feature hubmaintenance.Feature) (hubmaintenance.Outcome, error) {
@@ -766,6 +865,8 @@ func HostedMaintenanceSchedule(step func(context.Context, hubmaintenance.Tenant,
 		{name: "github-webhooks", bytes: 4 << 20},
 		{name: "board", bytes: BoardMaintenanceBytes},
 		{name: "search-refresh", bytes: 4 << 20},
+		{name: "native-housekeeping", bytes: 16 << 20},
+		{name: "conversations", bytes: 16 << 20},
 	}
 	features := make([]hubmaintenance.Feature, 0, len(specs))
 	for _, item := range specs {

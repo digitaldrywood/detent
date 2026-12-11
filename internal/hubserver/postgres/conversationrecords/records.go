@@ -217,7 +217,12 @@ func LifecycleConversations(ctx context.Context, tx pgcore.Transaction, filter c
 	args := []any{tx.Organization}
 	switch filter.Kind {
 	case conversationstore.LifecycleRestart:
-		where += ` AND c.work_item_id IS NULL`
+		where += ` AND c.work_item_id IS NULL AND (` +
+			`c.execution_status IN ('starting','running','waiting_input','interrupting')` +
+			` OR EXISTS (SELECT 1 FROM conversation_messages m WHERE m.organization_id=c.organization_id AND m.conversation_id=c.id AND m.delivery IN ('sending','sent','responding'))` +
+			` OR EXISTS (SELECT 1 FROM conversation_questions q WHERE q.organization_id=c.organization_id AND q.conversation_id=c.id AND q.status IN ('pending','sending'))` +
+			` OR EXISTS (SELECT 1 FROM conversation_commands cmd WHERE cmd.organization_id=c.organization_id AND cmd.conversation_id=c.id AND cmd.receipt_status IN ('sending','sent','responding'))` +
+			`)`
 	case conversationstore.LifecycleExecution:
 		where += ` AND (c.execution_status IN ('starting','running','waiting_input','interrupting') OR (c.execution_status IN ('completed','interrupted','failed','unknown') AND c.execution_settled=false AND c.execution_lease_id IS NOT NULL))`
 	case conversationstore.LifecycleSettle:
