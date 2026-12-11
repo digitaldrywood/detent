@@ -108,6 +108,7 @@ type wrapperRetirer struct {
 	mu                 sync.Mutex
 	openDir            func(*os.Root, string) (dirReader, error)
 	afterIdentityCheck func(string)
+	beforeRemoveChild  func(key, childName string)
 	rootDir            string
 	rootScan           dirCursor
 	pendingRoot        []string
@@ -284,7 +285,7 @@ func (r *wrapperRetirer) retireCurrentDir(rootRoot *os.Root, rootDir, key, name 
 	if !ok || len(names) == 0 {
 		return
 	}
-	retireChildren(rootRoot, entryRoot, entryDir, key, entryInfo, name, names, true, now)
+	r.retireChildren(rootRoot, entryRoot, entryDir, key, entryInfo, name, names, true, now)
 }
 
 func (r *wrapperRetirer) continueEntryScan(rootRoot *os.Root, rootDir, currentKey, name string, now time.Time, childBudget int, openDir func(*os.Root, string) (dirReader, error)) (bool, bool) {
@@ -310,7 +311,7 @@ func (r *wrapperRetirer) continueEntryScan(rootRoot *os.Root, rootDir, currentKe
 		r.resetEntryScan()
 		return true, false
 	}
-	retireChildren(rootRoot, r.entryScan.root, entryDir, r.entryScan.key, r.entryScan.info, name, names, false, now)
+	r.retireChildren(rootRoot, r.entryScan.root, entryDir, r.entryScan.key, r.entryScan.info, name, names, false, now)
 	if !eof {
 		return false, true
 	}
@@ -342,7 +343,7 @@ func (r *wrapperRetirer) stepSiblingDir(rootRoot *os.Root, rootDir, key, name st
 		closeRoot(entryRoot)
 		return false
 	}
-	retireChildren(rootRoot, entryRoot, entryDir, key, entryInfo, name, names, false, now)
+	r.retireChildren(rootRoot, entryRoot, entryDir, key, entryInfo, name, names, false, now)
 	if eof {
 		closeRoot(entryRoot)
 		return false
@@ -361,6 +362,15 @@ func sameWrapperDir(rootRoot *os.Root, key string, expected os.FileInfo) bool {
 	return err == nil && curInfo.IsDir() && os.SameFile(expected, curInfo)
 }
 
+func sameWrapperSymlink(entryRoot *os.Root, childName string, expected os.FileInfo, expectedTarget string) bool {
+	curInfo, err := entryRoot.Lstat(childName)
+	if err != nil || curInfo.Mode()&os.ModeSymlink == 0 || !os.SameFile(expected, curInfo) || !curInfo.ModTime().Equal(expected.ModTime()) {
+		return false
+	}
+	curTarget, err := entryRoot.Readlink(childName)
+	return err == nil && curTarget == expectedTarget
+}
+
 func joinRawPath(base, target string) string {
 	if base == "" {
 		return target
@@ -374,7 +384,7 @@ func joinRawPath(base, target string) string {
 	return base + string(os.PathSeparator) + target
 }
 
-func retireChildren(rootRoot, entryRoot *os.Root, entryDir, key string, entryInfo os.FileInfo, name string, names []string, isCurrent bool, now time.Time) {
+func (r *wrapperRetirer) retireChildren(rootRoot, entryRoot *os.Root, entryDir, key string, entryInfo os.FileInfo, name string, names []string, isCurrent bool, now time.Time) {
 	for _, childName := range names {
 		isLink := childName == name
 		isStaged := isStagedWrapper(childName, name)
@@ -400,6 +410,12 @@ func retireChildren(rootRoot, entryRoot *os.Root, entryDir, key string, entryInf
 		dangling := errors.Is(statErr, os.ErrNotExist)
 		expiredStaged := statErr == nil && isStaged && !now.Before(childInfo.ModTime().Add(stagedGrace))
 		if dangling || expiredStaged {
+			if r.beforeRemoveChild != nil {
+				r.beforeRemoveChild(key, childName)
+			}
+			if !sameWrapperSymlink(entryRoot, childName, childInfo, target) {
+				continue
+			}
 			if err := entryRoot.Remove(childName); err != nil && !errors.Is(err, os.ErrNotExist) {
 				slog.Debug("remove obsolete go test wrapper link", "error", err)
 			}

@@ -1041,4 +1041,134 @@ func TestInstallPreservesReplacementEntriesOnDirectorySwap(t *testing.T) {
 			t.Fatalf("replacement child %s was removed: %v", replacementChild, err)
 		}
 	})
+
+	t.Run("replacement regular file child after target stat survives", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		live := writeTestExecutable(t, binDir, "worker-live")
+
+		retired := filepath.Join(binDir, "worker-retired")
+		retiredKey := sum([]byte(retired))[:16]
+		retiredDir := filepath.Join(dir, retiredKey)
+		if err := os.MkdirAll(retiredDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		childPath := filepath.Join(retiredDir, name)
+		if err := os.Symlink(retired, childPath); err != nil {
+			t.Fatal(err)
+		}
+
+		const wantContent = "keep-replacement-child"
+		var (
+			swapped         bool
+			replacementInfo os.FileInfo
+		)
+		retirer := wrapperRetirer{
+			beforeRemoveChild: func(key, childName string) {
+				if key != retiredKey || childName != name || swapped {
+					return
+				}
+				if err := os.Remove(childPath); err != nil {
+					t.Fatalf("remove original child link: %v", err)
+				}
+				if err := os.WriteFile(childPath, []byte(wantContent), 0o600); err != nil {
+					t.Fatalf("write replacement child file: %v", err)
+				}
+				info, err := os.Lstat(childPath)
+				if err != nil {
+					t.Fatalf("lstat replacement child file: %v", err)
+				}
+				replacementInfo = info
+				swapped = true
+			},
+		}
+		defer retirer.Close()
+
+		if _, err := retirer.install(dir, live, time.Now, defaultRetireBudget, maxEntryDirEntries); err != nil {
+			t.Fatalf("install(live) error = %v", err)
+		}
+		if !swapped {
+			t.Fatal("expected beforeRemoveChild hook to run")
+		}
+		afterInfo, err := os.Lstat(childPath)
+		if err != nil {
+			t.Fatalf("replacement regular file child %s was removed: %v", childPath, err)
+		}
+		if !afterInfo.Mode().IsRegular() {
+			t.Fatalf("replacement child mode = %v, want regular file", afterInfo.Mode())
+		}
+		if !os.SameFile(replacementInfo, afterInfo) {
+			t.Fatal("replacement regular file child identity changed")
+		}
+		gotContent, err := os.ReadFile(childPath)
+		if err != nil {
+			t.Fatalf("read replacement regular file child: %v", err)
+		}
+		if string(gotContent) != wantContent {
+			t.Fatalf("replacement child content = %q, want %q", gotContent, wantContent)
+		}
+	})
+
+	t.Run("replacement live symlink child after target stat survives", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := t.TempDir()
+		live := writeTestExecutable(t, binDir, "worker-live")
+
+		retired := filepath.Join(binDir, "worker-retired")
+		retiredKey := sum([]byte(retired))[:16]
+		retiredDir := filepath.Join(dir, retiredKey)
+		if err := os.MkdirAll(retiredDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		childPath := filepath.Join(retiredDir, name)
+		if err := os.Symlink(retired, childPath); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			swapped         bool
+			replacementInfo os.FileInfo
+		)
+		retirer := wrapperRetirer{
+			beforeRemoveChild: func(key, childName string) {
+				if key != retiredKey || childName != name || swapped {
+					return
+				}
+				if err := os.Remove(childPath); err != nil {
+					t.Fatalf("remove original child link: %v", err)
+				}
+				if err := os.Symlink(live, childPath); err != nil {
+					t.Fatalf("create replacement symlink: %v", err)
+				}
+				info, err := os.Lstat(childPath)
+				if err != nil {
+					t.Fatalf("lstat replacement symlink: %v", err)
+				}
+				replacementInfo = info
+				swapped = true
+			},
+		}
+		defer retirer.Close()
+
+		if _, err := retirer.install(dir, live, time.Now, defaultRetireBudget, maxEntryDirEntries); err != nil {
+			t.Fatalf("install(live) error = %v", err)
+		}
+		if !swapped {
+			t.Fatal("expected beforeRemoveChild hook to run")
+		}
+		afterInfo, err := os.Lstat(childPath)
+		if err != nil {
+			t.Fatalf("replacement symlink child %s was removed: %v", childPath, err)
+		}
+		if afterInfo.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("replacement child mode = %v, want symlink", afterInfo.Mode())
+		}
+		if !os.SameFile(replacementInfo, afterInfo) {
+			t.Fatal("replacement symlink child identity changed")
+		}
+		gotTarget, err := os.Readlink(childPath)
+		if err != nil || gotTarget != live {
+			t.Fatalf("replacement symlink target = (%q, %v), want (%q, nil)", gotTarget, err, live)
+		}
+	})
 }
