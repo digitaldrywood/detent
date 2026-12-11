@@ -547,9 +547,20 @@ func (a *WorkerArtifacts) startInstallStageReclaim(ctx context.Context, stageDir
 		lockState.markPassRemainingGen(genID)
 		return err
 	}
+	lockPath := stagingLockPath(stageDir, a.installationID, genID)
 	defer func() {
-		discardUpdateError(lock.Close())
+		if lock != nil {
+			discardUpdateError(lock.Close())
+		}
 	}()
+	retireMismatchLock := func() error {
+		if lock == nil {
+			return nil
+		}
+		retireErr := retireStageLock(lock, lockPath)
+		lock = nil
+		return retireErr
+	}
 
 	lockInfo, err := lock.Stat()
 	if err != nil {
@@ -597,8 +608,13 @@ func (a *WorkerArtifacts) startInstallStageReclaim(ctx context.Context, stageDir
 	if !dirInfo.IsDir() || !os.SameFile(info, dirInfo) {
 		discardUpdateError(dir.Close())
 		discardUpdateError(stageRoot.Close())
+		retireErr := retireMismatchLock()
 		report.SkippedForeign++
-		lockState.markPassRemainingGen(genID)
+		if retireErr != nil {
+			lockState.markPassRemainingGen(genID)
+			return retireErr
+		}
+		lockState.disqualifyLockCandidate(genID)
 		return nil
 	}
 	a.stageChildRoot = stageRoot
@@ -609,7 +625,7 @@ func (a *WorkerArtifacts) startInstallStageReclaim(ctx context.Context, stageDir
 	a.stageChildPath = entryPath
 	a.stageChildGenID = genID
 	a.stageChildUnexpected = false
-	return a.reclaimInstallStageStepLocked(ctx, lockState, report, scanBudget)
+	return a.reclaimInstallStageStepLocked(ctx, lockState, report, scanBudget, retireMismatchLock)
 }
 
 func (a *WorkerArtifacts) resumeInstallStageStep(ctx context.Context, report *StagingReclaimReport, scanBudget int) error {
@@ -634,8 +650,11 @@ func (a *WorkerArtifacts) resumeInstallStageStep(ctx context.Context, report *St
 		lockState.markPassRemainingGen(genID)
 		return errors.Join(err, closeErr)
 	}
+	lockPath := stagingLockPath(stageDir, a.installationID, genID)
 	defer func() {
-		discardUpdateError(lock.Close())
+		if lock != nil {
+			discardUpdateError(lock.Close())
+		}
 	}()
 	lockInfo, err := lock.Stat()
 	if err != nil {
@@ -649,14 +668,27 @@ func (a *WorkerArtifacts) resumeInstallStageStep(ctx context.Context, report *St
 		lockState.markPassRemainingGen(genID)
 		return closeErr
 	}
+	retireMismatchLock := func() error {
+		if lock == nil {
+			return nil
+		}
+		retireErr := retireStageLock(lock, lockPath)
+		lock = nil
+		return retireErr
+	}
 	missing, mismatch, err := a.verifyStageChildIdentityLocked()
 	if missing {
 		return a.closeStageChildScanLocked()
 	}
 	if mismatch {
 		closeErr := a.closeStageChildScanLocked()
+		retireErr := retireMismatchLock()
 		report.SkippedForeign++
-		lockState.markPassRemainingGen(genID)
+		if retireErr != nil {
+			lockState.markPassRemainingGen(genID)
+			return errors.Join(closeErr, retireErr)
+		}
+		lockState.disqualifyLockCandidate(genID)
 		return closeErr
 	}
 	if err != nil {
@@ -664,7 +696,7 @@ func (a *WorkerArtifacts) resumeInstallStageStep(ctx context.Context, report *St
 		lockState.markPassRemainingGen(genID)
 		return errors.Join(err, closeErr)
 	}
-	return a.reclaimInstallStageStepLocked(ctx, lockState, report, scanBudget)
+	return a.reclaimInstallStageStepLocked(ctx, lockState, report, scanBudget, retireMismatchLock)
 }
 
 func (a *WorkerArtifacts) verifyStageChildIdentityLocked() (bool, bool, error) {
@@ -684,7 +716,7 @@ func (a *WorkerArtifacts) verifyStageChildIdentityLocked() (bool, bool, error) {
 	return false, false, nil
 }
 
-func (a *WorkerArtifacts) reclaimInstallStageStepLocked(ctx context.Context, lockState *stageLockPassState, report *StagingReclaimReport, scanBudget int) error {
+func (a *WorkerArtifacts) reclaimInstallStageStepLocked(ctx context.Context, lockState *stageLockPassState, report *StagingReclaimReport, scanBudget int, retireMismatchLock func() error) error {
 	for report.ScannedEntries < scanBudget {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -706,8 +738,16 @@ func (a *WorkerArtifacts) reclaimInstallStageStepLocked(ctx context.Context, loc
 			}
 			if mismatch {
 				closeErr := a.closeStageChildScanLocked()
+				var retireErr error
+				if retireMismatchLock != nil {
+					retireErr = retireMismatchLock()
+				}
 				report.SkippedForeign++
-				lockState.markPassRemainingGen(genID)
+				if retireErr != nil {
+					lockState.markPassRemainingGen(genID)
+					return errors.Join(closeErr, retireErr)
+				}
+				lockState.disqualifyLockCandidate(genID)
 				return closeErr
 			}
 			if verifyErr != nil {
@@ -758,8 +798,16 @@ func (a *WorkerArtifacts) reclaimInstallStageStepLocked(ctx context.Context, loc
 		if mismatch {
 			genID := a.stageChildGenID
 			closeErr := a.closeStageChildScanLocked()
+			var retireErr error
+			if retireMismatchLock != nil {
+				retireErr = retireMismatchLock()
+			}
 			report.SkippedForeign++
-			lockState.markPassRemainingGen(genID)
+			if retireErr != nil {
+				lockState.markPassRemainingGen(genID)
+				return errors.Join(closeErr, retireErr)
+			}
+			lockState.disqualifyLockCandidate(genID)
 			return closeErr
 		}
 		if verifyErr != nil {

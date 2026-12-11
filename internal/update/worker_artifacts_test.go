@@ -1577,8 +1577,69 @@ func TestWorkerArtifactsReclaimPreservesLockAcrossLaterSuccessAndConcurrentRetir
 				if _, err := os.Stat(movedDir); err != nil {
 					t.Fatalf("moved original directory missing: %v", err)
 				}
-				if _, err := os.Stat(stageLock); err != nil {
-					t.Fatalf("sibling lock was removed after ownership mismatch: %v", err)
+				if _, err := os.Stat(stageLock); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("stale sibling lock was not retired after ownership mismatch: %v", err)
+				}
+
+				var nextReclaimedItems int
+				var nextReclaimedBytes int64
+				var nextSkippedForeign int
+				nextCompleted := false
+				for range 20 {
+					report, err := gen.ReclaimStaging(t.Context())
+					if err != nil {
+						t.Fatalf("next scan ReclaimStaging() error = %v", err)
+					}
+					nextReclaimedItems += report.ReclaimedItems
+					nextReclaimedBytes += report.ReclaimedBytes
+					nextSkippedForeign += report.SkippedForeign
+					if report.Complete {
+						nextCompleted = true
+						break
+					}
+				}
+				if !nextCompleted {
+					t.Fatalf("next scan did not complete")
+				}
+				if nextReclaimedItems != 0 || nextReclaimedBytes != 0 || nextSkippedForeign == 0 {
+					t.Fatalf("next scan reclaimed=(%d items, %d bytes) skippedForeign=%d, want (0, 0) and SkippedForeign>0", nextReclaimedItems, nextReclaimedBytes, nextSkippedForeign)
+				}
+				if info, err := os.Lstat(stageDir); err != nil || !info.IsDir() {
+					t.Fatalf("replacement directory was removed or altered on next scan: info=%v err=%v", info, err)
+				}
+				for name, wantBody := range tc.replacementPayload {
+					got, err := os.ReadFile(filepath.Join(stageDir, name))
+					if err != nil {
+						t.Fatalf("replacement payload %s missing after next scan: %v", name, err)
+					}
+					if string(got) != wantBody {
+						t.Fatalf("replacement payload %s after next scan = %q, want %q", name, string(got), wantBody)
+					}
+				}
+
+				restarted, err := NewWorkerArtifacts(gen.service, root)
+				if err != nil {
+					t.Fatalf("NewWorkerArtifacts() error = %v", err)
+				}
+				t.Cleanup(func() { _ = restarted.Close() })
+				restartedReport, err := restarted.ReclaimStaging(t.Context())
+				if err != nil {
+					t.Fatalf("restarted ReclaimStaging() error = %v", err)
+				}
+				if !restartedReport.Complete || restartedReport.ReclaimedItems != 0 || restartedReport.ReclaimedBytes != 0 || restartedReport.SkippedForeign == 0 {
+					t.Fatalf("restarted report = %+v, want Complete=true ReclaimedItems=0 ReclaimedBytes=0 SkippedForeign>0", restartedReport)
+				}
+				if info, err := os.Lstat(stageDir); err != nil || !info.IsDir() {
+					t.Fatalf("replacement directory was removed or altered after restart: info=%v err=%v", info, err)
+				}
+				for name, wantBody := range tc.replacementPayload {
+					got, err := os.ReadFile(filepath.Join(stageDir, name))
+					if err != nil {
+						t.Fatalf("replacement payload %s missing after restart: %v", name, err)
+					}
+					if string(got) != wantBody {
+						t.Fatalf("replacement payload %s after restart = %q, want %q", name, string(got), wantBody)
+					}
 				}
 			})
 		}
