@@ -1832,7 +1832,7 @@ $6::timestamptz,$7,$8,1,1,$5,($5='security_audit' AND n>20000),true FROM generat
 			want    []int64
 		}{
 			{through: 0}, {through: 1}, {through: 4, want: []int64{4}}, {through: 30001, want: []int64{30001}},
-			{through: 60001, want: []int64{30001, 60001}}, {through: 90001, want: []int64{30001, 60001, 80001}}, {through: 90001, missing: true},
+			{through: 60001, want: []int64{30001, 60001}}, {through: 90001, want: []int64{30001, 60001}}, {through: 90001, missing: true},
 		} {
 			t.Run(fmt.Sprintf("%s/through=%d/missing=%t", org, test.through, test.missing), func(t *testing.T) {
 				tx, err := pool.BeginTx(t.Context(), pgx.TxOptions{AccessMode: pgx.ReadOnly})
@@ -1924,11 +1924,25 @@ func TestCurrentMachineWaitSupersedesAnAlreadyCertifiedPass(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
+					if kind == "security_audit" {
+						if len(sequences) != 0 {
+							t.Fatalf("retired security_audit review selected: selected=%v want=[]", sequences)
+						}
+						var evidence []eventstore.Evidence
+						if err := repository.ReadRecords(t.Context(), org, corestore.Serving, func(r eventstore.Reader) error {
+							var err error
+							evidence, _, err = r.(eventstore.ChangeReviewEvidenceReader).ChangeReviewEvidence(t.Context(), f.Change.ID, f.Version.ID, reviewNumber+1, nil, "example-owner")
+							return err
+						}); err != nil {
+							t.Fatalf("ChangeReviewEvidence with historical security_audit: %v", err)
+						}
+						if len(evidence) != 0 {
+							t.Fatalf("ChangeReviewEvidence returned retired security_audit rows: %+v", evidence)
+						}
+						return
+					}
 					if len(sequences) != 1 || sequences[0] != sequence {
 						t.Fatalf("%s latest %s review lost: selected=%v want=%d", kind, decision, sequences, sequence)
-					}
-					if kind == "security_audit" {
-						return
 					}
 					var evidence []eventstore.Evidence
 					if err := repository.ReadRecords(t.Context(), org, corestore.Serving, func(r eventstore.Reader) error {

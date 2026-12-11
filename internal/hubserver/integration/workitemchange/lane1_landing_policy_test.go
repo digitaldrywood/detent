@@ -1,6 +1,7 @@
 package workitemchange_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
 	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/securityaudit"
 	"github.com/digitaldrywood/detent/internal/tracker"
 )
 
@@ -20,14 +22,17 @@ func TestChangeLandingPreservesCompatiblePolicyEvidence(t *testing.T) {
 	h := hubfixture.NewHostedSecurity(t)
 	owner := h.User(t, "review_admin", "owner", "review-admin@example.test", "", "")
 	for _, test := range []struct {
-		name         string
-		changePolicy func(*policy.Descriptor)
-		wantStatus   int
+		name               string
+		changePolicy       func(*policy.Descriptor)
+		seedHistoricalAudit bool
+		postApproval       bool
+		wantStatus         int
 	}{
 		{name: "unchanged", wantStatus: http.StatusOK},
 		{name: "non-gate configuration", changePolicy: func(p *policy.Descriptor) { p.ConfigDigest = policy.Digest([]byte("updated configuration")) }, wantStatus: http.StatusOK},
 		{name: "merge method", changePolicy: func(p *policy.Descriptor) { p.Gates.MergeMethod = "merge" }, wantStatus: http.StatusOK},
-		{name: "legacy security audit gate does not block landing", changePolicy: func(p *policy.Descriptor) { p.Gates.SecurityAudit = true }, wantStatus: http.StatusOK},
+		{name: "legacy security audit gate does not block landing", changePolicy: func(p *policy.Descriptor) { p.Gates.SecurityAudit = true }, postApproval: true, wantStatus: http.StatusOK},
+		{name: "historical security audit on current version does not block approval or landing", changePolicy: func(p *policy.Descriptor) { p.Gates.SecurityAudit = true }, seedHistoricalAudit: true, postApproval: true, wantStatus: http.StatusOK},
 		{name: "validator requirement", changePolicy: func(p *policy.Descriptor) { p.Gates.Validator = true }, wantStatus: http.StatusConflict},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -65,7 +70,65 @@ func TestChangeLandingPreservesCompatiblePolicyEvidence(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if test.name == "legacy security audit gate does not block landing" {
+			const historicalAuditID = "review_historical_audit"
+			if test.seedHistoricalAudit {
+				now := h.Now()
+				run := securityaudit.Run{
+					ID:              1,
+					IssueID:         string(item.WorkItemID),
+					ProjectID:       string(item.ProjectID),
+					Repository:      version.Repository,
+					BaseSHA:         version.BaseSHA,
+					HeadSHA:         version.HeadSHA,
+					InvocationID:    "audit-historical",
+					Verdict:         securityaudit.VerdictFail,
+					WorkerPID:       1,
+					WorkerPGID:      1,
+					WorkerStartedAt: now,
+					StartedAt:       now,
+					CompletedAt:     now,
+					OutputBytes:     2,
+					OutputDigest:    securityaudit.OutputDigest("{}"),
+					Summary:         "Historical security audit",
+					ExitStatus:      securityaudit.ExitStatusSuccess,
+					ReviewerVersion: securityaudit.ReviewerVersion,
+					ReviewerDigest:  securityaudit.ReviewerDigest(),
+					Findings:        []securityaudit.Finding{{ID: "finding_historical", Severity: "p1", Body: "Historical finding", Certainty: securityaudit.CertaintyConfirmed}},
+				}
+				auditReview := tracker.ChangeReview{
+					ID:        historicalAuditID,
+					VersionID: version.ID,
+					Decision:  "changes_requested",
+					Body:      "Historical security audit failure",
+					Actor:     tracker.Actor{Kind: "runner", PrincipalID: "runner_historical"},
+					CreatedAt: now,
+					SecurityAudit: &tracker.SecurityAuditReview{
+						VersionID: version.ID,
+						SessionID: 1,
+						Verdict:   "rework",
+						Run:       run,
+					},
+				}
+				auditRaw, err := json.Marshal(auditReview)
+				if err != nil {
+					t.Fatal(err)
+				}
+				content := eventstore.NewContent(h.Config.RunDetails)
+				auditRow, err := content.PrepareEvidence(t.Context(), eventstore.Evidence{OrganizationID: item.OrganizationID, ChangeID: change.ID, VersionID: &version.ID, Kind: "review", CreatedAt: now}, auditRaw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := h.Repository.WriteTenant(t.Context(), item.OrganizationID, corestore.Serving, func(w tenantstore.Writer) error {
+					_, err := w.AppendEvidence(t.Context(), auditRow)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := h.Repository.BackfillCurrentChangeReviews(t.Context(), item.OrganizationID, content, 100); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.postApproval {
 				approved := h.Request(t, owner, http.MethodPost, path+"/versions/"+version.ID+"/reviews", tracker.ReviewChange{Mutation: tracker.Mutation{IdempotencyKey: "approve"}, Decision: "approved", Body: "Approve under legacy security_audit policy"})
 				hubfixture.RequireStatus(t, approved, http.StatusOK)
 			}
@@ -76,6 +139,22 @@ func TestChangeLandingPreservesCompatiblePolicyEvidence(t *testing.T) {
 				hubfixture.Decode(t, landed, &result)
 				if result.CurrentVersion != version.ID || result.Landed == nil || result.Landed.VersionID != version.ID {
 					t.Fatalf("landing changed reviewed source: %+v", result)
+				}
+				if test.seedHistoricalAudit {
+					fetched := h.Request(t, owner, http.MethodGet, path, nil)
+					hubfixture.RequireStatus(t, fetched, http.StatusOK)
+					var detail tracker.ChangeDetail
+					hubfixture.Decode(t, fetched, &detail)
+					var foundAudit bool
+					for _, r := range detail.Reviews {
+						if r.ID == historicalAuditID && r.SecurityAudit != nil && r.SecurityAudit.Run.Summary == "Historical security audit" {
+							foundAudit = true
+							break
+						}
+					}
+					if !foundAudit {
+						t.Fatalf("historical security_audit review not readable after landing: %+v", detail.Reviews)
+					}
 				}
 			}
 		})

@@ -436,7 +436,7 @@ func (e *nativeExecution) SourceReview(ctx context.Context) (runner.NativeChange
 		}
 		expected := tracker.NativeStepReviewState(current)
 		for _, receipt := range e.data.Steps {
-			if (receipt.Step == "review" || receipt.Step == "validator" || receipt.Step == "security_audit") && receipt.ReviewState != expected {
+			if (receipt.Step == "review" || receipt.Step == "validator") && receipt.ReviewState != expected {
 				e.change.ImplementationReview, e.change.Validator, e.change.SecurityAudit = nil, nil, nil
 				e.change.VersionError = "issue criteria or human feedback changed during no-change review; verify the current evidence again"
 				break

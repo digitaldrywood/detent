@@ -670,3 +670,112 @@ func TestSourceReviewNoChangeRefusalReturnsRework(t *testing.T) {
 		})
 	}
 }
+
+func TestSourceReviewNoChangeReviewStateFreshnessIgnoresRetiredAudit(t *testing.T) {
+	t.Parallel()
+	base := strings.Repeat("a", 40)
+	recovery := tracker.NativeRecovery{
+		Issue: tracker.NativeIssue{
+			NativeReference: tracker.NativeReference{
+				OrganizationID: "org_example",
+				ProjectID:      "prj_example",
+				WorkItemID:     "wi_example",
+			},
+		},
+	}
+	recoveryBody, err := json.Marshal(recovery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentState := tracker.NativeStepReviewState(recovery)
+	staleState := "stale-review-state"
+
+	cases := []struct {
+		name            string
+		steps           []tracker.NativeStepReceipt
+		wantCleared     bool
+		wantErrorSubstr string
+	}{
+		{
+			name: "stale historical security_audit receipt does not clear current active approvals",
+			steps: []tracker.NativeStepReceipt{
+				{Step: "review", ReviewState: currentState},
+				{Step: "validator", ReviewState: currentState},
+				{Step: "security_audit", ReviewState: staleState},
+			},
+			wantCleared: false,
+		},
+		{
+			name: "stale validator receipt clears active approvals",
+			steps: []tracker.NativeStepReceipt{
+				{Step: "review", ReviewState: currentState},
+				{Step: "validator", ReviewState: staleState},
+			},
+			wantCleared:     true,
+			wantErrorSubstr: "issue criteria or human feedback changed during no-change review",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			descriptor := clientTestPolicy()
+			lease := tracker.NativeLease{ID: "lease", WorkItemID: "wi_example", FencingToken: 1, PolicyID: descriptor.ID}
+			client, err := newTestClient(t, Config{URL: "https://hub.example.test", TokenSource: func() string { return "fixture" }, HTTPClient: &http.Client{Transport: executionRoundTrip(func(req *http.Request) (*http.Response, error) {
+				response := httptest.NewRecorder()
+				if strings.Contains(req.URL.RawQuery, "view=recovery") {
+					_, _ = response.Write(recoveryBody)
+					return response.Result(), nil
+				}
+				io.WriteString(response, "{}")
+				return response.Result(), nil
+			})}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, err := client.Native("org_example", "prj_example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			scheduler, err := newTestScheduler(client, SchedulerConfig{Now: time.Now, LeaseTTL: time.Minute, HeartbeatInterval: time.Second, Machine: Machine{ID: "machine", Hostname: "host", Version: "test", Capacity: 1}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			source := fixtureConnector(native)
+			execution := NewExecution(scheduler, executioncontract.ExecutionClaim{Source: source, Lease: lease}).(*nativeExecution)
+			fixtureInstallClaim(t, scheduler, nativeClaim{source: source, lease: lease, deadline: time.Now().Add(time.Minute), execution: execution}, descriptor, "project")
+			execution.data.Steps = tc.steps
+			execution.change = &runner.NativeChange{
+				NoChange: &tracker.NativeNoChangeCompletion{
+					VerifiedSHA: base,
+					ReportedSHA: base,
+					PolicyID:    descriptor.ID,
+				},
+				ImplementationReview: &gate.ValidatorResult{Verdict: gate.ValidatorVerdictPass},
+				Validator:            &gate.ValidatorResult{Verdict: gate.ValidatorVerdictPass},
+			}
+			execution.integrationSource = func(context.Context, tracker.ChangeVersion, string) (workspace.LandResult, error) {
+				return workspace.LandResult{BaseBefore: base, BaseRef: "main"}, nil
+			}
+
+			got, err := execution.SourceReview(t.Context())
+			if err != nil {
+				t.Fatalf("SourceReview() error = %v", err)
+			}
+			if tc.wantCleared {
+				if !strings.Contains(got.VersionError, tc.wantErrorSubstr) {
+					t.Fatalf("SourceReview() VersionError = %q, want substring %q", got.VersionError, tc.wantErrorSubstr)
+				}
+				if got.ImplementationReview != nil || got.Validator != nil {
+					t.Fatalf("SourceReview() did not clear stale approvals: %+v", got)
+				}
+				return
+			}
+			if got.VersionError != "" {
+				t.Fatalf("SourceReview() VersionError = %q, want empty", got.VersionError)
+			}
+			if got.ImplementationReview == nil || got.Validator == nil {
+				t.Fatalf("SourceReview() cleared current approvals: %+v", got)
+			}
+		})
+	}
+}
