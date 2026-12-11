@@ -35,6 +35,7 @@ type workspaceService struct {
 	// sweepInterval is how often the maintenance loop runs. It is a field so
 	// a test can drive the timeouts without waiting on wall clock.
 	sweepInterval time.Duration
+	restartBefore time.Time
 	lifecycle     *workspacehub.Service
 }
 
@@ -115,6 +116,33 @@ func (w *workspaceService) closeIfEndedSinceUpgrade(ctx context.Context, connect
 
 func (w *workspaceService) maintain(ctx context.Context) {
 	workspacehub.Maintain(ctx, w.stop, w.stopped, func() time.Duration { return w.sweepInterval }, time.NewTimer, w.sweep)
+}
+
+func (w *workspaceService) setRestartBefore(at time.Time) {
+	w.restartBefore = at.UTC()
+	w.lifecycle = w.newLifecycle()
+}
+
+func (w *workspaceService) sweepBudget(ctx context.Context, limit int) int {
+	return workspacehub.SweepBudget(ctx, workspacehub.SweepBudgetDeps{
+		Now: w.now,
+		Due: func(ctx context.Context, now time.Time, pageLimit int) ([]workspacehub.Record, error) {
+			rows, err := w.lifecycleService().DueLimit(ctx, now, pageLimit)
+			return rows, hubapi.FromFeatureError(err)
+		},
+		ApplyDeadline: func(ctx context.Context, record workspacehub.Record, now time.Time) (workspacehub.Record, bool, error) {
+			next, changed, err := w.lifecycleService().ApplyDeadline(ctx, record, now)
+			return next, changed, hubapi.FromFeatureError(err)
+		},
+		Committed: func(ctx context.Context, record workspacehub.Record) {
+			w.committed(ctx, workspaceRecord(record))
+		},
+		SweepActions:    w.sweepActionRunsBudget,
+		DispatchActions: w.dispatchQueuedActionRunsBudget,
+		SweepRelay:      w.relay.sweep,
+		SweepTickets:    w.sweepRelayTicketsBudget,
+		Logger:          w.logger,
+	}, limit)
 }
 
 func (w *workspaceService) sweep(ctx context.Context) {

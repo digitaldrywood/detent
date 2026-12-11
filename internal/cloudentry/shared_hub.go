@@ -65,18 +65,11 @@ type servedTenant struct {
 	features   map[string]hubmaintenance.Feature
 }
 
-func openSharedHub(ctx context.Context, entry *Service, config *SharedHubConfig) (*sharedHub, error) {
-	if config == nil || config.Configure == nil || config.TenantConfig == nil {
-		return nil, errors.New("shared Hub requires tenant configuration builders")
-	}
-	rt, err := hubserver.OpenHostedRuntime(ctx, config.Postgres)
-	if err != nil {
-		return nil, err
-	}
+func newSharedHub(entry *Service, runtime *hubserver.HostedRuntime) *sharedHub {
 	h := &sharedHub{
 		idleLimit: hubmaintenance.TenantLimit,
 		entry:     entry,
-		runtime:   rt,
+		runtime:   runtime,
 		tenants:   make(map[string]*servedTenant),
 		closing:   make(map[string]chan struct{}),
 		listener:  &hubListener{incoming: make(chan net.Conn), done: make(chan struct{})},
@@ -87,9 +80,21 @@ func openSharedHub(ctx context.Context, entry *Service, config *SharedHubConfig)
 		DialContext:           h.listener.dial,
 		DisableCompression:    true,
 		IdleConnTimeout:       time.Minute,
-		ResponseHeaderTimeout: 30 * time.Second,
+		ResponseHeaderTimeout: entry.proxyResponseHeaderTimeout(),
 		MaxIdleConns:          16,
 	}
+	return h
+}
+
+func openSharedHub(ctx context.Context, entry *Service, config *SharedHubConfig) (*sharedHub, error) {
+	if config == nil || config.Configure == nil || config.TenantConfig == nil {
+		return nil, errors.New("shared Hub requires tenant configuration builders")
+	}
+	rt, err := hubserver.OpenHostedRuntime(ctx, config.Postgres)
+	if err != nil {
+		return nil, err
+	}
+	h := newSharedHub(entry, rt)
 	go func() {
 		defer close(h.done)
 		if err := h.server.Serve(h.listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -547,6 +552,10 @@ func (h *sharedHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 type hubRoute struct {
 	host         *sharedHub
 	organization Organization
+}
+
+func (s *Service) sharedTransport(organization Organization) (http.RoundTripper, error) {
+	return hubRoute{host: s.sharedHub, organization: organization}, nil
 }
 
 func (route hubRoute) RoundTrip(r *http.Request) (*http.Response, error) {

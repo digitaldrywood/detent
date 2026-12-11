@@ -346,6 +346,15 @@ func TestTenantRequestBudget(t *testing.T) {
 			if !ok || proxy.ResponseHeaderTimeout != tc.wantProxy {
 				t.Fatalf("unexpected proxy transport %+v, want %s response header budget", transport, tc.wantProxy)
 			}
+			service.sharedHub = newSharedHub(service, nil)
+			shared, err := service.sharedTransport(organization)
+			if err != nil {
+				t.Fatal(err)
+			}
+			route, ok := shared.(hubRoute)
+			if !ok || route.host == nil || route.host.transport == nil || route.host.transport.ResponseHeaderTimeout != tc.wantProxy {
+				t.Fatalf("unexpected shared transport %+v, want %s response header budget", shared, tc.wantProxy)
+			}
 		})
 	}
 }

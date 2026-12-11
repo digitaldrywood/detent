@@ -75,9 +75,10 @@ func (r workspaceLifecycleRepository) WriteTenant(ctx context.Context, organizat
 
 func (w *workspaceService) newLifecycle() *workspacehub.Service {
 	return workspacehub.New(workspacehub.Deps{
-		Repository:   workspaceLifecycleRepository{w.server},
-		Organization: w.server.accessOrganization,
-		Now:          w.now,
+		Repository:    workspaceLifecycleRepository{w.server},
+		Organization:  w.server.accessOrganization,
+		Now:           w.now,
+		RestartBefore: w.restartBefore,
 		Reader: func(r tenantstore.Reader) (workspacehub.Reader, error) {
 			reader, ok := r.(postgres.WorkspaceReader)
 			if !ok {

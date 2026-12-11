@@ -58,6 +58,14 @@ const actionRunDispatchGrace = time.Second
 // and a timer per run would be one goroutine per row for a deadline the tick
 // already visits.
 func (w *workspaceService) dispatchQueuedActionRuns(ctx context.Context) {
+	w.dispatchQueuedActionRunsBudget(ctx, actionRunDispatchBatch)
+}
+
+func (w *workspaceService) dispatchQueuedActionRunsBudget(ctx context.Context, limit int) int {
+	if limit <= 0 {
+		return 0
+	}
+	pageLimit := min(limit, actionRunDispatchBatch)
 	organization := tracker.OrganizationID(w.server.appOrganizationID())
 	w.relay.mu.Lock()
 	after := w.relay.actionDispatchAfter
@@ -69,19 +77,20 @@ func (w *workspaceService) dispatchQueuedActionRuns(ctx context.Context) {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
 		var err error
-		page, err = owner.DispatchableActionRunPage(ctx, w.now().Add(-actionRunDispatchGrace), after, actionRunDispatchBatch)
+		page, err = owner.DispatchableActionRunPage(ctx, w.now().Add(-actionRunDispatchGrace), after, pageLimit)
 		return err
 	})
 	if err != nil {
 		w.logger.Warn("action_run.dispatch_failed", "error", err)
-		return
+		return 0
 	}
 	if len(page) == 0 {
 		w.relay.mu.Lock()
 		w.relay.actionDispatchAfter = nil
 		w.relay.mu.Unlock()
-		return
+		return 0
 	}
+	dispatched := 0
 	for _, entry := range page {
 		row := entry.ProjectActionRun
 		w.relay.mu.Lock()
@@ -93,9 +102,12 @@ func (w *workspaceService) dispatchQueuedActionRuns(ctx context.Context) {
 				w.logger.Warn("action_run.dispatch_failed", "error", err)
 				continue
 			}
-			w.dispatchActionRun(ctx, run)
+			if w.dispatchActionRun(ctx, run) {
+				dispatched++
+			}
 		}
 	}
+	return dispatched
 }
 
 // dispatchActionRun claims one queued run for the hub and sends its run frame
@@ -106,14 +118,14 @@ func (w *workspaceService) dispatchQueuedActionRuns(ctx context.Context) {
 // running with nothing carrying it if the stream could not be opened; sending
 // the frame before the claim committed would let the loser of a race start a
 // process the hub then refused to record.
-func (w *workspaceService) dispatchActionRun(ctx context.Context, run actionRunRecord) {
+func (w *workspaceService) dispatchActionRun(ctx context.Context, run actionRunRecord) bool {
 	runner := w.relay.runnerFor(run.WorkspaceID)
 	if runner == nil {
 		// Nothing is serving this workspace. The run stays queued and the next
 		// tick looks again -- a workspace whose runner never comes back has its
 		// runs failed by the sweep when the workspace itself ends, which is the
 		// only moment they can be known never to run.
-		return
+		return false
 	}
 	stream, code := w.relay.openHubStream(run.WorkspaceID, workspacesession.ChannelExec)
 	// The pointer is what decides, not the code: guarding on the thing about to
@@ -125,7 +137,7 @@ func (w *workspaceService) dispatchActionRun(ctx context.Context, run actionRunR
 		}
 		w.logger.Info("action_run.not_dispatched", "run_id", run.ID,
 			"workspace_id", run.WorkspaceID, "code", code)
-		return
+		return false
 	}
 	state, command, refusal := w.claimRelayExecRun(ctx, workspaceRecord{OrganizationID: run.OrganizationID, ProjectID: run.ProjectID, ID: run.WorkspaceID}, runner, workspacesession.ExecRun{RunID: run.ID, ActionID: run.ActionID, Command: run.Command}, stream.ID)
 	if refusal != "" {
@@ -133,7 +145,7 @@ func (w *workspaceService) dispatchActionRun(ctx context.Context, run actionRunR
 		if refusal != workspacesession.CodeAlreadyRunning {
 			w.logger.Info("action_run.not_claimed", "run_id", run.ID, "workspace_id", run.WorkspaceID, "code", refusal)
 		}
-		return
+		return false
 	}
 	payload, err := workspacesession.Encode(workspacesession.ExecRun{
 		RunID: state.RunID, ActionID: state.ActionID, Command: command})
@@ -144,7 +156,7 @@ func (w *workspaceService) dispatchActionRun(ctx context.Context, run actionRunR
 		// says running for ever.
 		w.logger.Warn("action_run.frame_not_encoded", "run_id", state.RunID, "error", err)
 		w.failUndeliveredRun(ctx, state, stream)
-		return
+		return false
 	}
 	// The run is registered before the frame is sent, so the first output span
 	// the runner answers with already has a row to accumulate into. The runner
@@ -154,7 +166,7 @@ func (w *workspaceService) dispatchActionRun(ctx context.Context, run actionRunR
 	if !w.relay.beginExecRun(run.WorkspaceID, stream.ID, state, runner) {
 		w.logger.Info("action_run.runner_changed", "run_id", state.RunID, "workspace_id", state.WorkspaceID)
 		w.failUndeliveredRun(ctx, state, stream)
-		return
+		return false
 	}
 	// No actor is stamped. The relay protocol's stamp says which person asked, and
 	// nobody did: this run is the hub acting on a row somebody wrote through
@@ -166,6 +178,7 @@ func (w *workspaceService) dispatchActionRun(ctx context.Context, run actionRunR
 	})
 	w.logger.Info("action_run.dispatched", "run_id", state.RunID, "action_id", state.ActionID,
 		"workspace_id", state.WorkspaceID, "stream", stream.ID)
+	return true
 }
 
 func (w *workspaceService) failUndeliveredRun(ctx context.Context, state *execRunState, stream *relayStream) {
@@ -174,6 +187,14 @@ func (w *workspaceService) failUndeliveredRun(ctx context.Context, state *execRu
 }
 
 func (w *workspaceService) sweepActionRuns(ctx context.Context) {
+	w.sweepActionRunsBudget(ctx, actionRunSweepBatch)
+}
+
+func (w *workspaceService) sweepActionRunsBudget(ctx context.Context, limit int) int {
+	if limit <= 0 {
+		return 0
+	}
+	pageLimit := min(limit, actionRunSweepBatch)
 	organization := tracker.OrganizationID(w.server.appOrganizationID())
 	w.relay.mu.Lock()
 	afterProject, afterID := w.relay.actionSweepProject, w.relay.actionSweepID
@@ -185,19 +206,20 @@ func (w *workspaceService) sweepActionRuns(ctx context.Context) {
 			return hubapi.NativeWorkItemStorageUnavailable()
 		}
 		var err error
-		page, err = owner.ActiveActionRunPage(ctx, afterProject, afterID, actionRunSweepBatch)
+		page, err = owner.ActiveActionRunPage(ctx, afterProject, afterID, pageLimit)
 		return err
 	})
 	if err != nil {
 		w.logger.Warn("action_run.sweep_failed", "error", err)
-		return
+		return 0
 	}
 	if len(page) == 0 {
 		w.relay.mu.Lock()
 		w.relay.actionSweepProject, w.relay.actionSweepID = "", ""
 		w.relay.mu.Unlock()
-		return
+		return 0
 	}
+	swept := 0
 	for _, entry := range page {
 		run := entry.ProjectActionRun
 		if workspacesession.Terminal(entry.WorkspaceState) {
@@ -211,11 +233,15 @@ func (w *workspaceService) sweepActionRuns(ctx context.Context) {
 			})
 			if err != nil && !errors.Is(err, corestore.ErrRevisionConflict) {
 				w.logger.Warn("action_run.sweep_failed", "error", err)
-				return
+				return swept
+			}
+			if err == nil {
+				swept++
 			}
 		}
 		w.relay.mu.Lock()
 		w.relay.actionSweepProject, w.relay.actionSweepID = run.ProjectID, run.ID
 		w.relay.mu.Unlock()
 	}
+	return swept
 }

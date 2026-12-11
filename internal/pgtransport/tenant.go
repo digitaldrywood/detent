@@ -86,12 +86,14 @@ func (p *Pools) BeginBatch(ctx context.Context, scope Scope, options Options, wo
 		mode = " READ ONLY"
 	}
 	acquireCtx := ctx
+	var cancelAcquire context.CancelFunc
 	if p.transactionLimit > 0 {
-		var cancel context.CancelFunc
-		acquireCtx, cancel = context.WithTimeout(ctx, p.transactionLimit)
-		defer cancel()
+		acquireCtx, cancelAcquire = context.WithTimeout(ctx, p.transactionLimit)
 	}
 	conn, err := pool.Acquire(acquireCtx)
+	if cancelAcquire != nil {
+		cancelAcquire()
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("acquire PostgreSQL tenant connection: %w", err)
 	}
@@ -104,7 +106,7 @@ func (p *Pools) BeginBatch(ctx context.Context, scope Scope, options Options, wo
 		beginSQL:         "BEGIN ISOLATION LEVEL " + string(isolation) + mode,
 		initialRead:      options.ReadOnly && work == nil,
 	}
-	results, err := tx.bind(acquireCtx, work)
+	results, err := tx.bind(ctx, work)
 	if err != nil {
 		return nil, nil, errors.Join(err, tx.Rollback(ctx))
 	}

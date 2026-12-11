@@ -18,6 +18,7 @@ type Deps struct {
 	Repository        tenantstore.Repository
 	Organization      func() tracker.OrganizationID
 	Now               func() time.Time
+	RestartBefore     time.Time
 	Reader            func(tenantstore.Reader) (Reader, error)
 	Writer            func(tenantstore.Writer) (Writer, error)
 	PrepareIssueClose func(context.Context, tracker.OrganizationID, tracker.ProjectID, string, time.Time) (func(context.Context, tenantstore.Writer) error, error)
@@ -37,13 +38,20 @@ const SweepBatch = 100
 var errWorkspaceUnchanged = errors.New("workspace changed under the sweep")
 
 func (w *Service) Page(ctx context.Context, after time.Time, id string) ([]Record, error) {
+	return w.PageLimit(ctx, after, id, SweepBatch)
+}
+
+func (w *Service) PageLimit(ctx context.Context, after time.Time, id string, limit int) ([]Record, error) {
+	if limit <= 0 || limit > SweepBatch {
+		limit = SweepBatch
+	}
 	var records []Record
 	err := w.deps.Repository.ReadTenant(ctx, w.deps.Organization(), corestore.Background, func(r tenantstore.Reader) error {
 		owner, err := w.deps.Reader(r)
 		if err != nil {
 			return err
 		}
-		rows, err := owner.WorkspaceOpenSessions(ctx, after, id, SweepBatch)
+		rows, err := owner.WorkspaceOpenSessions(ctx, after, id, limit)
 		if err != nil {
 			return err
 		}
@@ -54,16 +62,25 @@ func (w *Service) Page(ctx context.Context, after time.Time, id string) ([]Recor
 	})
 	return records, err
 }
+
 func (w *Service) Due(ctx context.Context, now time.Time) ([]Record, error) {
+	return w.DueLimit(ctx, now, SweepBatch)
+}
+
+func (w *Service) DueLimit(ctx context.Context, now time.Time, limit int) ([]Record, error) {
+	pageLimit := SweepBatch
+	if limit > 0 && limit < pageLimit {
+		pageLimit = limit
+	}
 	w.scanMu.Lock()
 	after, id := w.scanAfter, w.scanID
 	w.scanMu.Unlock()
-	records, err := w.Page(ctx, after, id)
+	records, err := w.PageLimit(ctx, after, id, pageLimit)
 	if err != nil {
 		return nil, err
 	}
 	w.scanMu.Lock()
-	if len(records) < SweepBatch {
+	if len(records) < pageLimit {
 		w.scanAfter, w.scanID = time.Time{}, ""
 	} else {
 		last := records[len(records)-1]
@@ -72,8 +89,10 @@ func (w *Service) Due(ctx context.Context, now time.Time) ([]Record, error) {
 	w.scanMu.Unlock()
 	return records, nil
 }
+
 func (w *Service) ApplyDeadline(ctx context.Context, record Record, now time.Time) (Record, bool, error) {
-	return w.ApplyLifecycle(ctx, record, now, false)
+	recovery := !w.deps.RestartBefore.IsZero() && record.UpdatedAt.Before(w.deps.RestartBefore)
+	return w.ApplyLifecycle(ctx, record, now, recovery)
 }
 func (w *Service) ApplyLifecycle(ctx context.Context, record Record, now time.Time, recovery bool) (Record, bool, error) {
 
@@ -95,6 +114,9 @@ func (w *Service) ApplyLifecycle(ctx context.Context, record Record, now time.Ti
 			return errWorkspaceUnchanged
 		}
 		if recovery {
+			if !w.deps.RestartBefore.IsZero() && !current.UpdatedAt.Before(w.deps.RestartBefore) {
+				return errWorkspaceUnchanged
+			}
 			if current.State == workspacesession.StateRequested && current.RebindDeadline == nil {
 				return errWorkspaceUnchanged
 			}

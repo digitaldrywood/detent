@@ -349,6 +349,7 @@ func openRuntimeService(ctx context.Context, cfg Config, startup *startupHealth,
 		}
 		service.workspaces = newWorkspaceService(service, *cfg.Workspace)
 		if runtime != nil {
+			service.workspaces.setRestartBefore(runtime.startedAt)
 			close(service.workspaces.stopped)
 		} else if err := service.workspaces.start(ctx); err != nil {
 			workerCancel()
@@ -807,9 +808,11 @@ func (s *Service) maintainSharedHousekeeping(ctx context.Context, budget hubmain
 			errs = append(errs, err)
 		}
 		totalItems += retained
+		remaining = max(0, remaining-retained)
 	}
-	if s.workspaces != nil {
-		s.workspaces.sweep(ctx)
+	if remaining > 0 && s.workspaces != nil {
+		swept := s.workspaces.sweepBudget(ctx, remaining)
+		totalItems += swept
 	}
 	items := min(totalItems, limit)
 	return hubmaintenance.Outcome{Progress: items > 0, Items: items}, errors.Join(errs...)

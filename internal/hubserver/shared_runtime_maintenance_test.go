@@ -1,18 +1,22 @@
 package hubserver
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/digitaldrywood/detent/internal/apikey"
+	"github.com/digitaldrywood/detent/internal/cloudassert"
 	"github.com/digitaldrywood/detent/internal/conversation"
 	"github.com/digitaldrywood/detent/internal/hubmaintenance"
 	"github.com/digitaldrywood/detent/internal/hubserver/accessstore"
@@ -20,10 +24,15 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/conversationstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hostedplans"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
 	"github.com/digitaldrywood/detent/internal/hubserver/postgres"
 	"github.com/digitaldrywood/detent/internal/hubserver/runnerstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/tenantstore"
+	"github.com/digitaldrywood/detent/internal/isolation"
+	"github.com/digitaldrywood/detent/internal/policy"
+	"github.com/digitaldrywood/detent/internal/runnerauth"
 	"github.com/digitaldrywood/detent/internal/tracker"
+	"github.com/digitaldrywood/detent/internal/workspacesession"
 )
 
 type sharedRuntimeRoundTripFunc func(*http.Request) (*http.Response, error)
@@ -63,8 +72,13 @@ func sharedRuntimeFeature(t *testing.T, s *Service, name string) hubmaintenance.
 }
 
 func sharedRuntimeHostedConfig(t *testing.T, orgID tracker.OrganizationID, slug string) *hostedplans.HostedConfig {
+	hosted, _ := sharedRuntimeHostedConfigWithSigner(t, orgID, slug)
+	return hosted
+}
+
+func sharedRuntimeHostedConfigWithSigner(t *testing.T, orgID tracker.OrganizationID, slug string) (*hostedplans.HostedConfig, ed25519.PrivateKey) {
 	t.Helper()
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +94,105 @@ func sharedRuntimeHostedConfig(t *testing.T, orgID tracker.OrganizationID, slug 
 			PublicKeys: []ed25519.PublicKey{pub},
 			Generation: 1,
 		},
+	}, priv
+}
+
+func sharedRuntimeSignedKeyRequest(t *testing.T, svc *Service, orgID tracker.OrganizationID, signer ed25519.PrivateKey, method, path string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var raw []byte
+	if body != nil {
+		var err error
+		raw, err = json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal %s %s: %v", method, path, err)
+		}
 	}
+	id, err := cloudassert.NewID()
+	if err != nil {
+		t.Fatalf("cloudassert.NewID: %v", err)
+	}
+	issuedAt := time.Now().UTC()
+	assertion, err := cloudassert.Sign(signer, cloudassert.Claims{
+		Issuer:               "detent-cloud-test",
+		Audience:             string(orgID),
+		Generation:           1,
+		Kind:                 cloudassert.KindKey,
+		Method:               method,
+		Path:                 path,
+		BodyDigest:           cloudassert.BodyDigest(raw),
+		IssuedAt:             issuedAt,
+		ExpiresAt:            issuedAt.Add(20 * time.Second),
+		ID:                   id,
+		Subject:              "user_shared_runtime_test",
+		ProviderOrganization: "workos_" + string(orgID),
+		Role:                 "owner",
+		Key: &apikey.KeyAuthority{
+			ID:             "entry-key-" + string(orgID),
+			Kind:           "service",
+			Permission:     apikey.ScopeAdmin,
+			ProjectContext: apikey.ProjectContext{Access: "all"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("cloudassert.Sign: %v", err)
+	}
+	var reader io.Reader
+	if raw != nil {
+		reader = bytes.NewReader(raw)
+	}
+	req := httptest.NewRequest(method, path, reader)
+	req.Header.Set(cloudassert.Header, assertion)
+	if raw != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func sharedRuntimeSignedRequest(t *testing.T, svc *Service, orgID tracker.OrganizationID, signer ed25519.PrivateKey, method, path, token string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var raw []byte
+	if body != nil {
+		var err error
+		raw, err = json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal %s %s: %v", method, path, err)
+		}
+	}
+	id, err := cloudassert.NewID()
+	if err != nil {
+		t.Fatalf("cloudassert.NewID: %v", err)
+	}
+	issuedAt := time.Now().UTC()
+	assertion, err := cloudassert.Sign(signer, cloudassert.Claims{
+		Issuer:     "detent-cloud-test",
+		Audience:   string(orgID),
+		Generation: 1,
+		Kind:       cloudassert.KindMachine,
+		Method:     method,
+		Path:       path,
+		BodyDigest: cloudassert.BodyDigest(raw),
+		IssuedAt:   issuedAt,
+		ExpiresAt:  issuedAt.Add(20 * time.Second),
+		ID:         id,
+	})
+	if err != nil {
+		t.Fatalf("cloudassert.Sign: %v", err)
+	}
+	var reader io.Reader
+	if raw != nil {
+		reader = bytes.NewReader(raw)
+	}
+	req := httptest.NewRequest(method, path, reader)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set(cloudassert.Header, assertion)
+	if raw != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec, req)
+	return rec
 }
 
 func registerSharedRuntimeOrg(t *testing.T, admin *sql.DB, orgID tracker.OrganizationID, slug string, now time.Time) {
@@ -909,16 +1021,17 @@ func TestSharedRuntimeConversationMaintenanceRespectsItemBudget(t *testing.T) {
 func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testing.T) {
 	rt, admin := openSharedRuntimeTestHost(t)
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
-	rt.startedAt = now
+	rt.startedAt = now.Add(-10 * time.Minute)
 
 	orgID := tracker.OrganizationID("org_housekeeping_budget")
 	objects := &conversationContentFixture{}
-	hosted := sharedRuntimeHostedConfig(t, orgID, "housekeeping-budget")
+	hosted, signer := sharedRuntimeHostedConfigWithSigner(t, orgID, "housekeeping-budget")
 	hosted.SharedEntry.ArchiveContents = objects
 	svc, projectID := seedSharedRuntimeOrganization(t, rt, admin, orgID, "housekeeping-budget", Config{
 		Hosted:       hosted,
 		SecretKeys:   secretTestKeys(t, "1", "1"),
 		Conversation: &ConversationConfig{Enabled: true, SettleWindow: time.Hour, ArchiveContents: objects},
+		Workspace:    &WorkspaceConfig{Enabled: true, PersonMaxOpen: 50, PlanMaxOpen: 50},
 		Clock:        func() time.Time { return now },
 	})
 
@@ -1001,12 +1114,84 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 	}); err != nil {
 		t.Fatalf("seed expired audits and compactable events: %v", err)
 	}
+	createProjRec := sharedRuntimeSignedKeyRequest(t, svc, orgID, signer, http.MethodPost, fmt.Sprintf("/api/v2/organizations/%s/projects", orgID), map[string]any{
+		"idempotency_key": "create-budget-ws-project",
+		"name":            "Budget workspace project",
+		"grant_access":    true,
+	})
+	if createProjRec.Code != http.StatusCreated {
+		t.Fatalf("create project = %d: %s", createProjRec.Code, createProjRec.Body.String())
+	}
+	var budgetProj struct {
+		ProjectID tracker.ProjectID `json:"project_id"`
+	}
+	if err := json.Unmarshal(createProjRec.Body.Bytes(), &budgetProj); err != nil {
+		t.Fatalf("decode project: %v", err)
+	}
+	wsProjectID := budgetProj.ProjectID
+	if wsProjectID == "" {
+		t.Fatalf("empty project id from %s", createProjRec.Body.String())
+	}
+	createItemRec := sharedRuntimeSignedKeyRequest(t, svc, orgID, signer, http.MethodPost, fmt.Sprintf("/api/v2/organizations/%s/projects/%s/work-items", orgID, wsProjectID), map[string]any{
+		"idempotency_key": "create-budget-ws-item",
+		"title":           "Budget workspace subject",
+		"body":            "Subject for due workspace sweep.",
+		"state":           "Backlog",
+	})
+	if createItemRec.Code != http.StatusOK {
+		t.Fatalf("create subject work item = %d: %s", createItemRec.Code, createItemRec.Body.String())
+	}
+	var subjectItem struct {
+		WorkItemID tracker.NativeWorkItemID `json:"work_item_id"`
+	}
+	if err := json.Unmarshal(createItemRec.Body.Bytes(), &subjectItem); err != nil {
+		t.Fatalf("decode subject work item: %v", err)
+	}
+	if err := svc.config.TenantRepository.WriteTenant(t.Context(), orgID, corestore.Background, func(w tenantstore.Writer) error {
+		wsWriter := w.(postgres.WorkspaceWriter)
+		for i := range 5 {
+			if _, err := wsWriter.CreateWorkspaceSession(t.Context(), postgres.WorkspaceCreate{
+				OrganizationID:     orgID,
+				ProjectID:          wsProjectID,
+				ID:                 fmt.Sprintf("ws_%032x", i+1),
+				SubjectWorkItemID:  string(subjectItem.WorkItemID),
+				Ref:                "refs/heads/main",
+				Requires:           []string{workspacesession.CapabilityFiles},
+				IdleTimeoutSeconds: 300,
+				ExpiresAt:          now.Add(time.Hour + time.Duration(i)*time.Minute),
+				RequestedExpiresAt: now.Add(-time.Minute),
+				CreatedBy:          "principal_housekeeping_budget",
+				CreatedAt:          now.Add(-2 * time.Minute),
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed due workspaces: %v", err)
+	}
 
 	countExpiredAudits := func() int {
 		t.Helper()
 		var n int
 		if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM hosted_audit WHERE organization_id=$1 AND event='test_budget_expired'`, string(orgID)).Scan(&n); err != nil {
 			t.Fatalf("count hosted_audit: %v", err)
+		}
+		return n
+	}
+	countOpenWorkspaces := func() int {
+		t.Helper()
+		var n int
+		if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM workspace_sessions WHERE organization_id=$1 AND state NOT IN ('closed','failed')`, string(orgID)).Scan(&n); err != nil {
+			t.Fatalf("count open workspace_sessions: %v", err)
+		}
+		return n
+	}
+	countFailedWorkspaces := func() int {
+		t.Helper()
+		var n int
+		if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM workspace_sessions WHERE organization_id=$1 AND state='failed' AND reason=$2`, string(orgID), workspacesession.ReasonNoRunner).Scan(&n); err != nil {
+			t.Fatalf("count failed workspace_sessions: %v", err)
 		}
 		return n
 	}
@@ -1033,6 +1218,9 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 	if got := countExpiredAudits(); got != 7 {
 		t.Fatalf("after housekeeping tick 1 remaining expired audits = %d, want 7 (budget 5 of 12)", got)
 	}
+	if got := countOpenWorkspaces(); got != 5 {
+		t.Fatalf("after housekeeping tick 1 open workspaces = %d, want 5 (budget exhausted by retention)", got)
+	}
 	if got := countEvents(); got != 6 {
 		t.Fatalf("native-housekeeping compacted conversation events: remaining = %d, want 6", got)
 	}
@@ -1047,16 +1235,47 @@ func TestSharedRuntimeHousekeepingRespectsItemBudgetAndCompactionOwner(t *testin
 	if got := countExpiredAudits(); got != 2 {
 		t.Fatalf("after housekeeping tick 2 remaining expired audits = %d, want 2", got)
 	}
+	if got := countOpenWorkspaces(); got != 5 {
+		t.Fatalf("after housekeeping tick 2 open workspaces = %d, want 5 (budget exhausted by retention)", got)
+	}
 
 	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
 	if err != nil {
 		t.Fatalf("housekeeping tick 3: %v", err)
 	}
-	if outcome.Items != 2 || !outcome.Progress {
-		t.Fatalf("housekeeping tick 3 outcome = %+v, want items=2 progress=true", outcome)
+	if outcome.Items != 5 || !outcome.Progress {
+		t.Fatalf("housekeeping tick 3 outcome = %+v, want items=5 progress=true (2 audits + 3 workspaces)", outcome)
 	}
 	if got := countExpiredAudits(); got != 0 {
 		t.Fatalf("after housekeeping tick 3 remaining expired audits = %d, want 0", got)
+	}
+	if got := countOpenWorkspaces(); got != 2 {
+		t.Fatalf("after housekeeping tick 3 open workspaces = %d, want 2", got)
+	}
+	if got := countFailedWorkspaces(); got != 3 {
+		t.Fatalf("after housekeeping tick 3 failed workspaces = %d, want 3", got)
+	}
+
+	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
+	if err != nil {
+		t.Fatalf("housekeeping tick 4: %v", err)
+	}
+	if outcome.Items != 2 || !outcome.Progress {
+		t.Fatalf("housekeeping tick 4 outcome = %+v, want items=2 progress=true (remaining 2 workspaces)", outcome)
+	}
+	if got := countOpenWorkspaces(); got != 0 {
+		t.Fatalf("after housekeeping tick 4 open workspaces = %d, want 0", got)
+	}
+	if got := countFailedWorkspaces(); got != 5 {
+		t.Fatalf("after housekeeping tick 4 failed workspaces = %d, want 5", got)
+	}
+
+	outcome, err = svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, housekeeping)
+	if err != nil {
+		t.Fatalf("housekeeping tick 5: %v", err)
+	}
+	if outcome.Items != 0 || outcome.Progress {
+		t.Fatalf("housekeeping tick 5 outcome = %+v, want items=0 progress=false", outcome)
 	}
 	if got := countEvents(); got != 6 {
 		t.Fatalf("native-housekeeping compacted conversation events across ticks: remaining = %d, want 6", got)
@@ -1193,4 +1412,303 @@ func TestSharedRuntimeSecretRotationAdvancesAcrossTenantEviction(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("verify rotated secrets: %v", err)
 	}
+}
+
+func TestSharedRuntimeWorkspaceWorkerRecoversWithOriginalLease(t *testing.T) {
+	admin := postgresStartupTemplate.Database(t)
+	conn := startupConnection(t, admin, postgres.RuntimeRoleName, "NOSUPERUSER NOBYPASSRLS")
+	now := time.Now().UTC().Add(time.Second).Truncate(time.Microsecond)
+	openRuntime := func(startedAt time.Time) *HostedRuntime {
+		t.Helper()
+		rt, err := OpenHostedRuntime(t.Context(), postgres.Config{
+			Connection: conn,
+			Pool:       postgres.PoolConfig{MaxConnections: 4, ServingConnections: 2, BackgroundConnections: 1},
+		})
+		if err != nil {
+			t.Fatalf("OpenHostedRuntime: %v", err)
+		}
+		rt.startedAt = startedAt
+		return rt
+	}
+	rt := openRuntime(now)
+	defer func() {
+		if rt != nil {
+			if err := rt.Close(); err != nil {
+				t.Errorf("close HostedRuntime: %v", err)
+			}
+		}
+	}()
+
+	orgID := tracker.OrganizationID("org_ws_recovery")
+	hosted, signer := sharedRuntimeHostedConfigWithSigner(t, orgID, "ws-recovery")
+	secretKeys := secretTestKeys(t, "1", "1")
+	cfg := Config{
+		Hosted:     hosted,
+		SecretKeys: secretKeys,
+		Workspace:  &WorkspaceConfig{Enabled: true, PersonMaxOpen: 50, PlanMaxOpen: 50},
+		Logger:     discardLogger(),
+		RunDetails: &memoryRunDetails{},
+		Clock:      func() time.Time { return now },
+	}
+	registerSharedRuntimeOrg(t, admin, orgID, "ws-recovery", now)
+	if err := rt.ProvisionTenant(t.Context(), orgID, "ws-recovery", "ws-recovery", cfg); err != nil {
+		t.Fatalf("ProvisionTenant: %v", err)
+	}
+	svc, err := rt.OpenTenant(t.Context(), orgID, cfg)
+	if err != nil {
+		t.Fatalf("OpenTenant: %v", err)
+	}
+	defer func() {
+		if svc != nil {
+			if err := svc.Close(); err != nil {
+				t.Errorf("close tenant service: %v", err)
+			}
+		}
+	}()
+	const operatorToken = ""
+	runnerToken, err := apikey.GenerateToken()
+	if err != nil {
+		t.Fatalf("generate runner token: %v", err)
+	}
+
+	doRequest := func(method, path, token string, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		if token == "" {
+			return sharedRuntimeSignedKeyRequest(t, svc, orgID, signer, method, path, body)
+		}
+		return sharedRuntimeSignedRequest(t, svc, orgID, signer, method, path, token, body)
+	}
+
+	var createdProject struct {
+		ProjectID tracker.ProjectID `json:"project_id"`
+	}
+	if rec := doRequest(http.MethodPost, fmt.Sprintf("/api/v2/organizations/%s/projects", orgID), operatorToken, map[string]any{
+		"idempotency_key": "create-ws-recovery-project",
+		"name":            "Workspace recovery project",
+		"grant_access":    true,
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("create project = %d: %s", rec.Code, rec.Body.String())
+	} else if err := json.Unmarshal(rec.Body.Bytes(), &createdProject); err != nil {
+		t.Fatalf("decode project: %v", err)
+	}
+	projectID := createdProject.ProjectID
+	if projectID == "" {
+		t.Fatalf("empty project id from create project")
+	}
+
+	binding := runnerauth.NewBinding()
+	machineID := binding.MachineID
+	backendIsolation := isolation.Report{"test": {isolation.Sandbox, isolation.NativeTrusted}}
+	var enrollment runnerauth.Enrollment
+	if rec := doRequest(http.MethodPost, fmt.Sprintf("/api/v2/organizations/%s/runner-enrollments", orgID), operatorToken, runnerauth.EnrollmentRequest{
+		Scope:      "projects",
+		Binding:    binding,
+		ProjectIDs: []tracker.ProjectID{projectID},
+		Operations: []string{runnerauth.Read, runnerauth.Collaborate, runnerauth.Claim, runnerauth.Heartbeat, runnerauth.Events},
+		TTLSeconds: 600,
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("create runner enrollment = %d: %s", rec.Code, rec.Body.String())
+	} else if err := json.Unmarshal(rec.Body.Bytes(), &enrollment); err != nil {
+		t.Fatalf("decode enrollment: %v", err)
+	}
+	if rec := doRequest(http.MethodPost, fmt.Sprintf("/api/v2/organizations/%s/runner-enrollments/redeem", orgID), enrollment.Token, runnerauth.Redemption{
+		Binding:          binding,
+		Credential:       runnerToken,
+		Hostname:         "customer-host",
+		DisplayName:      "Workspace runner",
+		Capacity:         8,
+		Version:          "test",
+		BackendIsolation: backendIsolation,
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("redeem runner enrollment = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	base := fmt.Sprintf("/api/v2/organizations/%s/projects/%s", orgID, projectID)
+	caps := workspacesession.Capabilities{Files: true, Diff: true, Exec: true, Git: true}
+	regBody := map[string]any{
+		"id":                     machineID,
+		"hostname":               "customer-host",
+		"display_name":           "Workspace runner",
+		"backend_isolation":      backendIsolation,
+		"capacity":               8,
+		"version":                "test",
+		"workspace_capabilities": caps,
+		"workspace_isolation":    workspacesession.IsolationContainer,
+	}
+	if rec := doRequest(http.MethodPost, base+"/machines/register", runnerToken, regBody); rec.Code != http.StatusOK {
+		t.Fatalf("register machine = %d: %s", rec.Code, rec.Body.String())
+	}
+	regBody["capacity_configuration"] = runnerauth.CapacityConfig{
+		Revision:   strings.Repeat("c", 64),
+		LocalLimit: 8, ClientLimit: 8, RuntimeLimit: 8,
+		Manageable: true, ObservedAt: now,
+	}
+	if rec := doRequest(http.MethodPost, base+"/machines/"+string(machineID)+"/heartbeat", runnerToken, regBody); rec.Code != http.StatusOK {
+		t.Fatalf("machine heartbeat = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	descriptor := hubTestPolicy()
+	if rec := doRequest(http.MethodPut, base+"/policy", operatorToken, policy.Change{Policy: descriptor}); rec.Code != http.StatusOK {
+		t.Fatalf("approve policy = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var issueResp struct {
+		WorkItemID tracker.NativeWorkItemID `json:"work_item_id"`
+	}
+	if rec := doRequest(http.MethodPost, base+"/work-items", operatorToken, map[string]any{
+		"idempotency_key": "create-ws-recovery-subject",
+		"title":           "Workspace recovery subject",
+		"body":            "Subject item for shared Hub workspace recovery.",
+		"state":           "Backlog",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("create work item = %d: %s", rec.Code, rec.Body.String())
+	} else if err := json.Unmarshal(rec.Body.Bytes(), &issueResp); err != nil {
+		t.Fatalf("decode work item: %v", err)
+	}
+
+	readSession := func(id string) workspacesession.Session {
+		t.Helper()
+		rec := doRequest(http.MethodGet, base+"/workspaces/"+id, operatorToken, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("get workspace %s = %d: %s", id, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Workspace workspacesession.Session `json:"workspace"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode workspace: %v", err)
+		}
+		if out.Workspace.ID != "" {
+			return out.Workspace
+		}
+		var direct workspacesession.Session
+		if err := json.Unmarshal(rec.Body.Bytes(), &direct); err != nil {
+			t.Fatalf("decode direct workspace: %v", err)
+		}
+		return direct
+	}
+
+	occupancy := func(id string) (total, open int) {
+		t.Helper()
+		if err := admin.QueryRowContext(t.Context(), `SELECT count(*), count(*) FILTER (WHERE ended_at IS NULL) FROM workspace_occupancy WHERE organization_id=$1 AND workspace_id=$2`, string(orgID), id).Scan(&total, &open); err != nil {
+			t.Fatalf("count workspace_occupancy: %v", err)
+		}
+		return total, open
+	}
+
+	budget := hubmaintenance.Budget{Items: 5, Bytes: 16 << 20}
+	runHousekeeping := func() hubmaintenance.Outcome {
+		t.Helper()
+		tenant := svc.MaintenanceTenant()
+		feature := sharedRuntimeFeature(t, svc, "native-housekeeping")
+		outcome, err := svc.RunSharedMaintenanceStep(budget.Context(t.Context(), tenant), tenant, budget, feature)
+		if err != nil {
+			t.Fatalf("run native-housekeeping: %v", err)
+		}
+		return outcome
+	}
+
+	for cycle := range 2 {
+		var opened workspacesession.Session
+		if rec := doRequest(http.MethodPost, base+"/workspaces", operatorToken, map[string]any{
+			"idempotency_key": fmt.Sprintf("open-ws-recovery-%d", cycle),
+			"work_item_id":    string(issueResp.WorkItemID),
+		}); rec.Code != http.StatusCreated {
+			t.Fatalf("cycle %d open workspace = %d: %s", cycle, rec.Code, rec.Body.String())
+		} else if err := json.Unmarshal(rec.Body.Bytes(), &opened); err != nil {
+			t.Fatalf("decode opened workspace: %v", err)
+		}
+
+		var dispatchItemID string
+		if err := admin.QueryRowContext(t.Context(), `SELECT work_item_id FROM workspace_items WHERE organization_id=$1 AND workspace_id=$2`, string(orgID), opened.ID).Scan(&dispatchItemID); err != nil {
+			t.Fatalf("cycle %d lookup dispatch item: %v", cycle, err)
+		}
+
+		var lease tracker.NativeLease
+		if rec := doRequest(http.MethodPost, base+"/claims", runnerToken, tracker.NativeClaim{
+			PolicyID:      descriptor.ID,
+			WorkItemID:    tracker.NativeWorkItemID(dispatchItemID),
+			MachineID:     machineID,
+			SessionID:     hubapi.NewID("session"),
+			TTLSeconds:    600,
+			ProtocolMajor: 2,
+			Capabilities:  []string{"native_issues", "scoped_collaboration", tracker.NativeWorkspaceCapability},
+		}); rec.Code != http.StatusOK {
+			t.Fatalf("cycle %d claim workspace = %d: %s", cycle, rec.Code, rec.Body.String())
+		} else if err := json.Unmarshal(rec.Body.Bytes(), &lease); err != nil {
+			t.Fatalf("decode lease: %v", err)
+		}
+
+		bindPayload := workspaceBindRequest{
+			workspaceWorkerIdentity: workspaceWorkerIdentity{LeaseID: lease.ID, FencingToken: lease.FencingToken},
+			Capabilities:            caps,
+			Isolation:               workspacesession.IsolationContainer,
+		}
+		var bound workspaceBindResponse
+		if rec := doRequest(http.MethodPost, base+"/workspaces/"+opened.ID+"/worker/bind", runnerToken, bindPayload); rec.Code != http.StatusOK {
+			t.Fatalf("cycle %d bind workspace = %d: %s", cycle, rec.Code, rec.Body.String())
+		} else if err := json.Unmarshal(rec.Body.Bytes(), &bound); err != nil {
+			t.Fatalf("decode bind response: %v", err)
+		}
+
+		// Ordinary tenant-cache reopen within the same HostedRuntime must leave live sessions untouched.
+		now = now.Add(2 * time.Second)
+		if err := svc.Close(); err != nil {
+			t.Fatalf("cycle %d close tenant for cache reopen: %v", cycle, err)
+		}
+		var err error
+		svc, err = rt.OpenTenant(t.Context(), orgID, cfg)
+		if err != nil {
+			t.Fatalf("cycle %d reopen tenant on same runtime: %v", cycle, err)
+		}
+		if outcome := runHousekeeping(); outcome.Items != 0 || outcome.Progress {
+			t.Fatalf("cycle %d cache-reopen housekeeping = %+v, want items=0 progress=false", cycle, outcome)
+		}
+		afterCacheReopen := readSession(bound.Session.ID)
+		if afterCacheReopen.State != bound.Session.State || afterCacheReopen.Capabilities == nil {
+			t.Fatalf("cycle %d ordinary tenant-cache reopen disturbed live workspace: before=%+v after=%+v", cycle, bound.Session, afterCacheReopen)
+		}
+
+		// Real Hub restart: new HostedRuntime with a newer startedAt recovers pre-restart sessions via bounded housekeeping.
+		now = now.Add(2 * time.Second)
+		if err := svc.Close(); err != nil {
+			t.Fatalf("cycle %d close tenant before Hub restart: %v", cycle, err)
+		}
+		svc = nil
+		if err := rt.Close(); err != nil {
+			t.Fatalf("cycle %d close HostedRuntime: %v", cycle, err)
+		}
+		rt = openRuntime(now)
+		svc, err = rt.OpenTenant(t.Context(), orgID, cfg)
+		if err != nil {
+			t.Fatalf("cycle %d open tenant on restarted runtime: %v", cycle, err)
+		}
+		if outcome := runHousekeeping(); outcome.Items != cycle+1 || !outcome.Progress {
+			t.Fatalf("cycle %d restart recovery housekeeping = %+v, want items=%d progress=true", cycle, outcome, cycle+1)
+		}
+		recovered := readSession(bound.Session.ID)
+		if recovered.State != workspacesession.StateRequested || recovered.Reason != workspacesession.ReasonHubRestarted || recovered.RunnerID != bound.Session.RunnerID || recovered.MachineID != bound.Session.MachineID || recovered.Capabilities != nil {
+			t.Fatalf("cycle %d recovery lost original owner: before=%+v after=%+v", cycle, bound.Session, recovered)
+		}
+		if outcome := runHousekeeping(); outcome.Items != 0 || outcome.Progress {
+			t.Fatalf("cycle %d second tick after recovery = %+v, want items=0 progress=false", cycle, outcome)
+		}
+
+		var rebound workspaceBindResponse
+		if rec := doRequest(http.MethodPost, base+"/workspaces/"+bound.Session.ID+"/worker/bind", runnerToken, bindPayload); rec.Code != http.StatusOK {
+			t.Fatalf("cycle %d rebind after restart = %d: %s", cycle, rec.Code, rec.Body.String())
+		} else if err := json.Unmarshal(rec.Body.Bytes(), &rebound); err != nil {
+			t.Fatalf("decode rebind response: %v", err)
+		}
+		if rebound.Session.State != workspacesession.StateReady || rebound.Owner != bound.Owner {
+			t.Fatalf("cycle %d restart bind replaced owner or failed to become ready: %+v", cycle, rebound)
+		}
+		if rows, open := occupancy(bound.Session.ID); rows != 1 || open != 1 {
+			t.Fatalf("cycle %d rebind duplicated occupancy: rows=%d open=%d", cycle, rows, open)
+		}
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("close final tenant service: %v", err)
+	}
+	svc = nil
 }

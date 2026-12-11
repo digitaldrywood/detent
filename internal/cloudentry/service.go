@@ -233,9 +233,7 @@ func Open(ctx context.Context, cfg Config) (result *Service, resultErr error) {
 			service.config.Allocation.Launcher = host
 		}
 		if cfg.Transport == nil {
-			service.config.Transport = func(organization Organization) (http.RoundTripper, error) {
-				return hubRoute{host: host, organization: organization}, nil
-			}
+			service.config.Transport = service.sharedTransport
 		}
 		if err := host.startScheduler(ctx); err != nil {
 			return nil, errors.Join(err, host.CloseContext(ctx), authStorage.Close(), registry.Close())
