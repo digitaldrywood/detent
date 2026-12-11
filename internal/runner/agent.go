@@ -1994,9 +1994,7 @@ func (s *runnerRun) hydratedRecovery(ctx context.Context) (tracker.NativeRecover
 	}
 	recovery := s.req.Execution.Recovery()
 	if recoveryOmitsChangeFeedback(recovery.Read) {
-		if refresher, ok := s.req.Execution.(interface {
-			RefreshRecovery(context.Context) (tracker.NativeRecovery, error)
-		}); ok {
+		if refresher, ok := s.req.Execution.(RecoveryRefreshExecution); ok {
 			refreshed, err := refresher.RefreshRecovery(ctx)
 			if err != nil {
 				return tracker.NativeRecovery{}, err
@@ -2015,7 +2013,7 @@ func (s *runnerRun) mustScheduleImplementation(ctx context.Context) (bool, error
 	}
 	landingNeedsWork := s.req.NativeLandingRework != nil || phaserecovery.LandingNeedsRework(recovery) || NativeReviewConversationRefusal(recovery) != ""
 	since, reusedHead, reusedAttemptID := s.reusedSourceBinding(recovery)
-	criteriaChanged, err := s.reusedSourceCriteriaChanged(ctx, recovery.Issue.Body, reusedHead, reusedAttemptID)
+	criteriaChanged, err := s.reusedSourceCriteriaChanged(ctx, recovery, reusedHead, reusedAttemptID)
 	if err != nil {
 		return false, err
 	}
@@ -2034,9 +2032,7 @@ func (s *runnerRun) mustScheduleImplementationForContinuation(ctx context.Contex
 		return false, nil
 	}
 	recovery := s.req.Execution.Recovery()
-	if refresher, ok := s.req.Execution.(interface {
-		RefreshRecovery(context.Context) (tracker.NativeRecovery, error)
-	}); ok {
+	if refresher, ok := s.req.Execution.(RecoveryRefreshExecution); ok {
 		refreshed, err := refresher.RefreshRecovery(ctx)
 		if err != nil {
 			return false, err
@@ -2085,7 +2081,7 @@ func (s *runnerRun) mustScheduleImplementationForContinuation(ctx context.Contex
 			}
 		}
 	}
-	criteriaChanged, err := s.reusedSourceCriteriaChanged(ctx, recovery.Issue.Body, source.HeadSHA, attemptID)
+	criteriaChanged, err := s.reusedSourceCriteriaChanged(ctx, recovery, source.HeadSHA, attemptID)
 	if err != nil {
 		return false, err
 	}
@@ -2174,18 +2170,27 @@ func (s *runnerRun) reusedSourceBinding(recovery tracker.NativeRecovery) (since 
 	return since, head, attemptID
 }
 
-func (s *runnerRun) reusedSourceCriteriaChanged(ctx context.Context, recoveryBody, reusedHead, reusedAttemptID string) (bool, error) {
+func (s *runnerRun) reusedSourceCriteriaChanged(ctx context.Context, recovery tracker.NativeRecovery, reusedHead, reusedAttemptID string) (bool, error) {
+	if recovery.Read != nil && slices.Contains(recovery.Read.Omitted, "issue.body") {
+		return true, nil
+	}
 	contract, contractErr := s.workflow.Config.PolicyIssueContract()
 	if contractErr != nil {
 		return true, nil
 	}
-	issueBody := strings.TrimSpace(recoveryBody)
+	issueBody := strings.TrimSpace(recovery.Issue.Body)
+	bodyFromRecovery := issueBody != ""
 	if issueBody == "" {
 		issueBody = s.req.Issue.Description
 	}
 	criteria := contract.AcceptanceCriteria(issueBody)
+	stepStateUnchanged := (bodyFromRecovery || strings.TrimSpace(issueBody) == "") &&
+		reusedAttemptStepReviewStateMatches(recovery, reusedHead, reusedAttemptID)
 	execution, ok := s.req.Execution.(RoundVerdictExecution)
 	if !ok {
+		if stepStateUnchanged {
+			return false, nil
+		}
 		return len(criteria) > 0, nil
 	}
 	currentRev, revErr := progresscheck.CriteriaRevision(criteria)
@@ -2199,19 +2204,46 @@ func (s *runnerRun) reusedSourceCriteriaChanged(ctx context.Context, recoveryBod
 		}
 		return true, nil
 	}
-	if previous == nil || previous.CriteriaRevision == "" {
-		return true, nil
+	if previous != nil && previous.CriteriaRevision != "" && reusedHead != "" && previous.HeadSHA == reusedHead && reusedAttemptID != "" && previous.AttemptID == reusedAttemptID {
+		return previous.CriteriaRevision != currentRev, nil
 	}
-	if previous.CriteriaRevision != currentRev {
-		return true, nil
+	if stepStateUnchanged {
+		return false, nil
 	}
-	if reusedHead == "" || previous.HeadSHA == "" || previous.HeadSHA != reusedHead {
-		return true, nil
+	return true, nil
+}
+
+func reusedAttemptStepReviewStateMatches(recovery tracker.NativeRecovery, reusedHead, reusedAttemptID string) bool {
+	if reusedAttemptID == "" || reusedHead == "" {
+		return false
 	}
-	if reusedAttemptID == "" || previous.AttemptID == "" || previous.AttemptID != reusedAttemptID {
-		return true, nil
+	if recovery.Read != nil {
+		for _, key := range []string{"issue.body", "discussion", "change_detail.discussion", "change_detail.reviews"} {
+			if slices.Contains(recovery.Read.Omitted, key) {
+				return false
+			}
+		}
 	}
-	return false, nil
+	currentState := tracker.NativeStepReviewState(recovery)
+	for i := len(recovery.Attempts) - 1; i >= 0; i-- {
+		attempt := recovery.Attempts[i]
+		if attempt.AttemptID != reusedAttemptID {
+			continue
+		}
+		attemptMatchesHead := attempt.Finalization != nil && attempt.Finalization.HeadSHA == reusedHead ||
+			attempt.Handoff != nil && attempt.Handoff.HeadSHA == reusedHead ||
+			attempt.Checkpoint != nil && attempt.Checkpoint.HeadSHA == reusedHead
+		for j := len(attempt.Steps) - 1; j >= 0; j-- {
+			step := attempt.Steps[j]
+			if step.ReviewState == "" || step.ReviewState != currentState {
+				continue
+			}
+			if step.Source.HeadSHA == reusedHead || step.Change.HeadSHA == reusedHead || attemptMatchesHead {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *runnerRun) prepareRecoveryAndPolicy(ctx context.Context) (RunResult, bool, error) {

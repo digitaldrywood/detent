@@ -443,6 +443,9 @@ func TestNativeExecutionRefreshRecoveryDetectsPostPrepareHumanCommentWithReviewD
 	if err != nil {
 		t.Fatalf("RefreshRecovery() before comment error = %v", err)
 	}
+	if beforeComment.Lease.ID != e.claim.lease.ID || beforeComment.Lease.PolicyID != e.claim.lease.PolicyID {
+		t.Fatalf("RefreshRecovery() lost active claim lease: got=%+v want=%+v", beforeComment.Lease, e.claim.lease)
+	}
 	if phaserecovery.MustImplement(beforeComment, time.Time{}, false, false, false) {
 		t.Fatalf("refreshed recovery without comments unexpectedly required implementation: read=%+v", beforeComment.Read)
 	}

@@ -15,6 +15,7 @@ func (e *nativeExecution) RefreshRecovery(ctx context.Context) (tracker.NativeRe
 	if err != nil {
 		return tracker.NativeRecovery{}, err
 	}
+	recovery.Lease = e.claim.lease
 	needDetail := recovery.ChangeDetail == nil || recoveryReadOmits(recovery.Read, "change_detail.discussion", "change_detail.reviews")
 	if needDetail && recovery.Change != nil && recovery.Change.ChangeID != "" {
 		detail, err := e.claim.source.NativeClient().RuntimeChange(ctx, e.claim.lease.WorkItemID, recovery.Change.ChangeID)

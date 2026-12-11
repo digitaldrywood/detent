@@ -1173,9 +1173,30 @@ func TestReusedSourceCriteriaChanged(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	stepRecoveryA := tracker.NativeRecovery{
+		Issue: tracker.NativeIssue{Body: descA},
+	}
+	stepStateA := tracker.NativeStepReviewState(stepRecoveryA)
+	stepRecoveryA.Attempts = []tracker.NativeAttempt{
+		{
+			NativeRunData: tracker.NativeRunData{
+				AttemptID: "att-1",
+				Steps: []tracker.NativeStepReceipt{
+					{Step: "agent_turn", ReviewState: stepStateA, Source: tracker.NativeCheckpoint{HeadSHA: headA}},
+				},
+			},
+		},
+	}
+	stepRecoveryBodyEdited := stepRecoveryA
+	stepRecoveryBodyEdited.Issue = tracker.NativeIssue{Body: descB}
+	stepRecoveryBodyOmitted := stepRecoveryA
+	stepRecoveryBodyOmitted.Issue = tracker.NativeIssue{}
+	stepRecoveryBodyOmitted.Read = &tracker.NativeRecoveryRead{Omitted: []string{"issue.body"}}
+
 	tests := []struct {
 		name        string
 		desc        string
+		recovery    tracker.NativeRecovery
 		previous    *progresscheck.RoundVerdict
 		readErr     error
 		reusedHead  string
@@ -1206,6 +1227,30 @@ func TestReusedSourceCriteriaChanged(t *testing.T) {
 		{
 			name:        "missing verdict conservatively invalidates reuse",
 			desc:        descA,
+			previous:    nil,
+			reusedHead:  headA,
+			wantChanged: true,
+		},
+		{
+			name:        "missing verdict with matching attempt step review state allows reuse",
+			desc:        descA,
+			recovery:    stepRecoveryA,
+			previous:    nil,
+			reusedHead:  headA,
+			wantChanged: false,
+		},
+		{
+			name:        "missing verdict with edited body after step review state invalidates reuse",
+			desc:        descB,
+			recovery:    stepRecoveryBodyEdited,
+			previous:    nil,
+			reusedHead:  headA,
+			wantChanged: true,
+		},
+		{
+			name:        "missing verdict with omitted issue body invalidates reuse",
+			desc:        descA,
+			recovery:    stepRecoveryBodyOmitted,
 			previous:    nil,
 			reusedHead:  headA,
 			wantChanged: true,
@@ -1251,7 +1296,7 @@ func TestReusedSourceCriteriaChanged(t *testing.T) {
 					Execution: exec,
 				},
 			}
-			got, err := run.reusedSourceCriteriaChanged(t.Context(), "", tt.reusedHead, "att-1")
+			got, err := run.reusedSourceCriteriaChanged(t.Context(), tt.recovery, tt.reusedHead, "att-1")
 			if tt.wantErr != nil {
 				if !errors.Is(err, tt.wantErr) {
 					t.Fatalf("reusedSourceCriteriaChanged() err = %v, want %v", err, tt.wantErr)
@@ -1925,7 +1970,7 @@ func TestReusedSourceBindingMatchesExactVersionAndHead(t *testing.T) {
 		workflow: config.Workflow{Config: config.Default()},
 		req:      RunRequest{Execution: &testExecution{}, Issue: connector.Issue{Description: "## Acceptance Criteria\n- A\n"}},
 	}
-	if changed, err := runNoVerdictReader.reusedSourceCriteriaChanged(t.Context(), "", head, "att-1"); err != nil || !changed {
+	if changed, err := runNoVerdictReader.reusedSourceCriteriaChanged(t.Context(), tracker.NativeRecovery{}, head, "att-1"); err != nil || !changed {
 		t.Fatalf("reusedSourceCriteriaChanged(no verdict reader) = (%v, %v), want (true, nil)", changed, err)
 	}
 }

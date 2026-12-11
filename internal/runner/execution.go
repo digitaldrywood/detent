@@ -281,6 +281,10 @@ type PublicationReconciliationExecution interface {
 	ReconcilePublication(context.Context, tracker.NativeCheckpoint) error
 }
 
+type RecoveryRefreshExecution interface {
+	RefreshRecovery(context.Context) (tracker.NativeRecovery, error)
+}
+
 type ChangeSourceExecution interface {
 	SetChangeSource(func(context.Context, string, string) (tracker.ChangeSourceCapture, error))
 	RecoverChangeSource(context.Context) (workspace.ChangeSource, error)
@@ -876,9 +880,7 @@ func (r *Runner) reviewContinuationInvalidated(ctx context.Context, workflow con
 			return true, nil
 		}
 	}
-	if _, ok := req.Execution.(interface {
-		RefreshRecovery(context.Context) (tracker.NativeRecovery, error)
-	}); ok {
+	if _, ok := req.Execution.(RecoveryRefreshExecution); ok {
 		checkRun := &runnerRun{
 			r:        r,
 			workflow: workflow,
