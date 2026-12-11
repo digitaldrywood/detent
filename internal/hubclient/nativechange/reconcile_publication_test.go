@@ -206,6 +206,18 @@ func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 				if recovery.Attempts[0].Handoff.ExternalEffect != "pr_create" || recovery.Attempts[0].Handoff.EffectState != "pending" {
 					t.Fatalf("Hub handoff %+v disagrees with local handoff %+v", recovery.Attempts[0].Handoff, e.data.Handoff)
 				}
+				otherBranch := unresolved
+				otherBranch.Branch = "detent/other-branch"
+				otherCheckpoint := checkpoint
+				otherCheckpoint.EffectID = otherBranch.EffectID("git_push")
+				mismatchCalls := 0
+				e.SetPublicationSource(func(ctx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
+					mismatchCalls++
+					return workspace.GitHubPublication{}, errors.New("should not invoke publisher on mismatched branch")
+				})
+				if mismatchErr := e.ReconcilePublication(t.Context(), otherCheckpoint); !errors.Is(mismatchErr, runner.ErrNativeRecoveryRequired) || mismatchCalls != 0 {
+					t.Fatalf("different branch at pr_create/pending = %v (calls=%d), want ErrNativeRecoveryRequired with 0 calls", mismatchErr, mismatchCalls)
+				}
 				prLookupErr := errors.New("simulated PR lookup failure on retry")
 				e.SetPublicationSource(func(ctx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
 					pub := workspace.GitHubPublication{Repository: nativeChangeRepository, BaseRef: "main", HeadSHA: version.HeadSHA, Branch: "detent/test", External: tracker.ChangeExternalReference{Provider: "github", ID: "42", URL: nativeChangeRepository + "/pull/42"}}
@@ -239,9 +251,21 @@ func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 				if e.data.Handoff == nil || e.data.Handoff.ExternalEffect != "pr_create" || e.data.Handoff.EffectState != "confirmed" || e.data.Handoff.Publication != nil {
 					t.Fatalf("expected pr_create/confirmed without receipt after interruption, got %+v", e.data.Handoff)
 				}
+				seqBeforeRetry := e.data.Sequence
+				retryCalls := 0
+				e.SetPublicationSource(func(ctx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
+					retryCalls++
+					pub := workspace.GitHubPublication{Repository: nativeChangeRepository, BaseRef: "main", HeadSHA: version.HeadSHA, Branch: "detent/test", External: tracker.ChangeExternalReference{Provider: "github", ID: "42", URL: nativeChangeRepository + "/pull/42"}}
+					if opts.PublicationEffect != nil {
+						if err := opts.PublicationEffect(ctx, "git_push", "confirmed", pub); err != nil {
+							return workspace.GitHubPublication{}, err
+						}
+					}
+					return workspace.GitHubPublication{}, errors.New("should not invoke publisher on receiptless confirmed PR")
+				})
 				retryErr := e.ReconcilePublication(t.Context(), checkpoint)
-				if !errors.Is(retryErr, runner.ErrNativeRecoveryRequired) {
-					t.Fatalf("second ReconcilePublication(confirmed_pr_without_receipt) = %v, want ErrNativeRecoveryRequired", retryErr)
+				if !errors.Is(retryErr, runner.ErrNativeRecoveryRequired) || retryCalls != 0 || e.data.Sequence != seqBeforeRetry {
+					t.Fatalf("second ReconcilePublication(confirmed_pr_without_receipt) = %v (calls=%d seq=%d want %d), want ErrNativeRecoveryRequired with 0 calls and unchanged sequence", retryErr, retryCalls, e.data.Sequence, seqBeforeRetry)
 				}
 				if e.data.Handoff == nil || e.data.Handoff.ExternalEffect != "pr_create" || e.data.Handoff.EffectState != "confirmed" {
 					t.Fatalf("stale replay regressed local confirmed PR handoff: %+v", e.data.Handoff)
@@ -261,6 +285,18 @@ func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 				}
 				if e.data.Handoff == nil || e.data.Handoff.ExternalEffect != "git_push" || e.data.Handoff.EffectState != "confirmed" || e.data.Handoff.ExpectedHeadSHA != base {
 					t.Fatalf("expected git_push/confirmed handoff retaining pre-push ExpectedHeadSHA=%q, got %+v", base, e.data.Handoff)
+				}
+				otherBranch := unresolved
+				otherBranch.Branch = "detent/other-branch"
+				otherCheckpoint := checkpoint
+				otherCheckpoint.EffectID = otherBranch.EffectID("git_push")
+				mismatchCalls := 0
+				e.SetPublicationSource(func(_ context.Context, _ tracker.ChangeVersion, _ workspace.LandOptions) (workspace.GitHubPublication, error) {
+					mismatchCalls++
+					return workspace.GitHubPublication{}, errors.New("should not invoke publisher on mismatched branch")
+				})
+				if mismatchErr := e.ReconcilePublication(t.Context(), otherCheckpoint); !errors.Is(mismatchErr, runner.ErrNativeRecoveryRequired) || mismatchCalls != 0 {
+					t.Fatalf("different branch at git_push/confirmed = %v (calls=%d), want ErrNativeRecoveryRequired with 0 calls", mismatchErr, mismatchCalls)
 				}
 				var retryOpts workspace.LandOptions
 				e.SetPublicationSource(func(_ context.Context, _ tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
