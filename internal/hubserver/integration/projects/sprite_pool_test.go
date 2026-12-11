@@ -106,6 +106,7 @@ type spritePoolProvider struct {
 	created, deleted []string
 	createCalls      []spriteCreateCall
 	forkCalls        []spriteForkCall
+	checkpointsBy    map[string]string
 	scripts          []string
 	runners          []runnerauth.Redemption
 	manual           []hubfixture.Runner
@@ -195,8 +196,16 @@ func newSpritePoolFixture(t *testing.T, failure string) (hubfixture.Native, hubs
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
+			spriteName := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/sprites/"), "/checkpoints")
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `[{"id":"v1","comment":"base template","create_time":"2026-12-01T10:00:00Z"},{"id":"cp-ready-v1","comment":"golden template","create_time":"2026-12-01T12:00:00Z"},{"id":"v2","comment":"base template","create_time":"2026-12-02T10:00:00Z"},{"id":"cp-unlabelled","comment":"","create_time":"2026-12-03T10:00:00Z"},{"id":"cp-recovery","comment":"detent runner bootstrap v0.173.2 (recovery only)","create_time":"2026-12-04T10:00:00Z"},{"id":"cp-toolchain","comment":"toolchain update","create_time":"2026-12-05T10:00:00Z"}]`)
+			provider.mu.Lock()
+			custom := provider.checkpointsBy[spriteName]
+			provider.mu.Unlock()
+			if custom != "" {
+				_, _ = io.WriteString(w, custom)
+				return
+			}
+			_, _ = io.WriteString(w, `[{"id":"v1","comment":"base template","create_time":"2026-12-01T10:00:00Z"},{"id":"cp-ready-v1","comment":"golden template","create_time":"2026-12-01T12:00:00Z"},{"id":"v2","comment":"base template","create_time":"2026-12-02T10:00:00Z"},{"id":"cp-unlabelled","comment":"","create_time":"2026-12-03T10:00:00Z"},{"id":"cp-recovery","comment":"detent runner bootstrap v0.173.2 (recovery only)","create_time":"2026-12-04T10:00:00Z"},{"id":"cp-toolchain","comment":"toolchain update","create_time":"2026-12-05T10:00:00Z"},{"id":"cp-post-signing-template","comment":"base template","create_time":"2026-12-06T10:00:00Z"}]`)
 			return
 		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/fork") {

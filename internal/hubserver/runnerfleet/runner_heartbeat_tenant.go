@@ -356,43 +356,8 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 				return err
 			}
 		}
-		if request.SigningKey != nil && identity.EnrollmentID != "" {
-			member, err := w.RunnerSpriteMembershipByEnrollment(ctx, identity.EnrollmentID)
-			if err == nil {
-				if member.State == "deleting" || member.State == "deleted" {
-					if request.SigningKey.State == "creating" {
-						return hubapi.NativePublicInvalid("sprite member is retiring; cannot start managed signing key creation")
-					}
-					if member.SigningKeyState == "cleaned" {
-						return hubapi.NativePublicInvalid("sprite member signing key cleanup has already finished")
-					}
-				}
-				if !signingKeyUpdateMatchesOutstanding(member, *request.SigningKey) {
-					return hubapi.NativePublicInvalid("sprite member already has an uncleaned managed signing key; clean up existing ownership before replacing it")
-				}
-				member.SigningKeyGitHubHost = strings.TrimSpace(request.SigningKey.GitHubHost)
-				member.SigningKeyGitHubAccount = strings.TrimSpace(request.SigningKey.GitHubAccount)
-				member.SigningKeyGitHubID = request.SigningKey.GitHubKeyID
-				if fp := strings.TrimSpace(request.SigningKey.Fingerprint); fp != "" {
-					member.SigningKeyFingerprint = fp
-				}
-				nextState := request.SigningKey.State
-				if member.State == "deleting" || member.State == "deleted" {
-					switch nextState {
-					case "cleaned":
-					case "cleanup_uncertain":
-						nextState = "cleanup_uncertain"
-					default:
-						nextState = "cleanup_pending"
-					}
-				}
-				member.SigningKeyState = nextState
-				member.SigningKeyCleanupError = strings.TrimSpace(request.SigningKey.CleanupError)
-				member.SigningKeyUpdatedAt = &receivedAt
-				if err := w.UpdateRunnerSpriteMembership(ctx, member); err != nil {
-					return err
-				}
-			} else if !errors.Is(err, corestore.ErrNotFound) {
+		if request.SigningKey != nil {
+			if err := applyRunnerSigningKeyOwnership(ctx, w, identity.EnrollmentID, *request.SigningKey, receivedAt); err != nil {
 				return err
 			}
 		}
@@ -632,6 +597,54 @@ func ReadRunnerResponseRouting(ctx context.Context, r tenantstore.Reader, identi
 
 func validateUpdateObservation(report *runnerauth.UpdateObservation, protocol int, version, platform, architecture string) error {
 	return hubapi.FromFeatureError(runnerupdate.ValidateObservation(report, protocol, version, platform, architecture))
+}
+
+func applyRunnerSigningKeyOwnership(ctx context.Context, w tenantstore.Writer, enrollmentID string, incoming runnerauth.SigningKeyOwnership, receivedAt time.Time) error {
+	if enrollmentID == "" {
+		return nil
+	}
+	member, err := w.RunnerSpriteMembershipByEnrollment(ctx, enrollmentID)
+	if err != nil {
+		if errors.Is(err, corestore.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if member.State == "deleting" || member.State == "deleted" {
+		if incoming.State == "creating" {
+			return hubapi.NativePublicInvalid("sprite member is retiring; cannot start managed signing key creation")
+		}
+		if member.SigningKeyState == "cleaned" {
+			return hubapi.NativePublicInvalid("sprite member signing key cleanup has already finished")
+		}
+	}
+	if !signingKeyUpdateMatchesOutstanding(member, incoming) {
+		return hubapi.NativePublicInvalid("sprite member already has an uncleaned managed signing key; clean up existing ownership before replacing it")
+	}
+	member.SigningKeyGitHubHost = strings.TrimSpace(incoming.GitHubHost)
+	member.SigningKeyGitHubAccount = strings.TrimSpace(incoming.GitHubAccount)
+	member.SigningKeyGitHubID = incoming.GitHubKeyID
+	if fp := strings.TrimSpace(incoming.Fingerprint); fp != "" {
+		member.SigningKeyFingerprint = fp
+	}
+	nextState := incoming.State
+	if member.State == "deleting" || member.State == "deleted" {
+		switch nextState {
+		case "cleaned":
+		case "cleanup_uncertain":
+			nextState = "cleanup_uncertain"
+		default:
+			if incoming.GitHubKeyID <= 0 {
+				nextState = "cleanup_uncertain"
+			} else {
+				nextState = "cleanup_pending"
+			}
+		}
+	}
+	member.SigningKeyState = nextState
+	member.SigningKeyCleanupError = strings.TrimSpace(incoming.CleanupError)
+	member.SigningKeyUpdatedAt = &receivedAt
+	return w.UpdateRunnerSpriteMembership(ctx, member)
 }
 
 func signingKeyUpdateMatchesOutstanding(member runnerstore.SpriteMembership, incoming runnerauth.SigningKeyOwnership) bool {

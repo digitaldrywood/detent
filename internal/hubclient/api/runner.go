@@ -375,6 +375,28 @@ func (c *Client) RunnerIdentity(ctx context.Context) (runnerauth.Identity, error
 	return file.Identity, err
 }
 
+func (c *Client) UpdateRunnerSigningKey(ctx context.Context, ownership runnerauth.SigningKeyOwnership) (runnerauth.Identity, error) {
+	if c.runner == nil {
+		return runnerauth.Identity{}, errors.New("runner signing key update requires enrolled credentials")
+	}
+	file, err := c.runnerCredential(ctx, false)
+	if err != nil {
+		return runnerauth.Identity{}, err
+	}
+	base, err := RunnerOrganizationPath(file.Identity.OrganizationID)
+	if err != nil {
+		return runnerauth.Identity{}, err
+	}
+	var identity runnerauth.Identity
+	if err := c.runnerRequest(ctx, file.Credential, http.MethodPut, base+"/runners/"+file.Identity.RunnerID+"/signing-key", ownership, &identity); err != nil {
+		return runnerauth.Identity{}, err
+	}
+	if err := validateRunnerResponse(file, identity); err != nil {
+		return runnerauth.Identity{}, err
+	}
+	return identity, nil
+}
+
 func RefreshRunner(ctx context.Context, path string, rotate bool) (identity runnerauth.Identity, resultErr error) {
 	release, err := lockIdentityFile(path)
 	if err != nil {

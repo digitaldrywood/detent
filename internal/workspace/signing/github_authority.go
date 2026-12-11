@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
 	DefaultGitHubHost        = "github.com"
+	DefaultGitHubHTTPTimeout = 30 * time.Second
 	SetupSigningCommand      = "detent hub runner setup-signing"
 	GitHubSigningAuthCommand = "gh auth refresh --hostname github.com --scopes read:ssh_signing_key,write:ssh_signing_key"
 )
@@ -100,7 +102,7 @@ func NewGitHubAuthority(opts GitHubAuthorityOptions) *GitHubAuthority {
 	}
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		client = &http.Client{Timeout: DefaultGitHubHTTPTimeout}
 	}
 	return &GitHubAuthority{
 		host:    host,

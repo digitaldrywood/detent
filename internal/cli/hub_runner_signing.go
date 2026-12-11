@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -17,7 +16,6 @@ import (
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
 	"github.com/digitaldrywood/detent/internal/hubclient"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
-	"github.com/digitaldrywood/detent/internal/tracker"
 	"github.com/digitaldrywood/detent/internal/workspace/signing"
 )
 
@@ -27,7 +25,7 @@ type runnerSigningDeps struct {
 	authorityFor    func(host string) signing.SigningKeyAuthority
 	refreshAuth     func(ctx context.Context, host string, stdin io.Reader, stdout, stderr io.Writer) error
 	lookupOwnership func(ctx context.Context, homeDir, identityPath, configPath string) (*signing.ManagedKeyOwnership, error)
-	reportToHub     func(ctx context.Context, homeDir, identityPath, configPath, version string, ownership *runnerauth.SigningKeyOwnership, report signing.Report) error
+	reportToHub     func(ctx context.Context, homeDir, identityPath, configPath string, ownership runnerauth.SigningKeyOwnership) error
 }
 
 func defaultRunnerSigningDeps() runnerSigningDeps {
@@ -118,14 +116,14 @@ func newHubRunnerSetupSigningCommand(version string, resolveIdentity func() (str
 						if state == "" {
 							state = "active"
 						}
-						return deps.reportToHub(ctx, home, identityPath, configPath, version, &runnerauth.SigningKeyOwnership{
+						return deps.reportToHub(ctx, home, identityPath, configPath, runnerauth.SigningKeyOwnership{
 							GitHubHost:    owned.GitHubHost,
 							GitHubAccount: owned.GitHubAccount,
 							GitHubKeyID:   owned.GitHubKeyID,
 							Fingerprint:   owned.Fingerprint,
 							State:         state,
 							CleanupError:  owned.CleanupError,
-						}, signing.Report{Signing: "ssh"})
+						})
 					},
 				})
 			}
@@ -139,22 +137,6 @@ func newHubRunnerSetupSigningCommand(version string, resolveIdentity func() (str
 			}
 			if err != nil {
 				return err
-			}
-
-			if deps.reportToHub != nil && res.Report.Signing != "" {
-				var owned *runnerauth.SigningKeyOwnership
-				if !res.ReusedManual && res.Ownership.GitHubKeyID > 0 {
-					owned = &runnerauth.SigningKeyOwnership{
-						GitHubHost:    res.Ownership.GitHubHost,
-						GitHubAccount: res.Ownership.GitHubAccount,
-						GitHubKeyID:   res.Ownership.GitHubKeyID,
-						Fingerprint:   res.Ownership.Fingerprint,
-						State:         "active",
-					}
-				}
-				if reportErr := deps.reportToHub(cmd.Context(), home, identityPath, configPath, version, owned, res.Report); reportErr != nil {
-					slog.Warn("report signing status to hub", slog.Any("error", reportErr))
-				}
 			}
 
 			output, err := OutputForCommand(cmd)
@@ -331,69 +313,13 @@ func lookupRunnerSigningOwnershipFromHub(ctx context.Context, homeDir, identityP
 	}, nil
 }
 
-func resolveRunnerHeartbeatProjectID(ctx context.Context, client *hubclient.Client, cfg globalconfig.Config, file runnerauth.File) (tracker.ProjectID, error) {
-	for _, id := range file.Identity.ProjectIDs {
-		if strings.HasPrefix(string(id), "prj_") {
-			return id, nil
-		}
-	}
-	if len(cfg.Client.NativeProjects) > 0 {
-		names := make([]string, 0, len(cfg.Client.NativeProjects))
-		for name := range cfg.Client.NativeProjects {
-			names = append(names, name)
-		}
-		slices.Sort(names)
-		for _, name := range names {
-			if id := tracker.ProjectID(strings.TrimSpace(cfg.Client.NativeProjects[name])); strings.HasPrefix(string(id), "prj_") {
-				return id, nil
-			}
-		}
-	}
-	scope := strings.TrimSpace(file.Identity.Scope)
-	if client != nil {
-		if refreshed, err := client.RunnerIdentity(ctx); err == nil {
-			for _, id := range refreshed.ProjectIDs {
-				if strings.HasPrefix(string(id), "prj_") {
-					return id, nil
-				}
-			}
-			if strings.TrimSpace(refreshed.Scope) != "" {
-				scope = strings.TrimSpace(refreshed.Scope)
-			}
-		}
-	}
-	if scope == "organization" {
-		return tracker.ProjectID("prj_runner"), nil
-	}
-	return "", errors.New("runner has no authorized project or organization scope for Hub heartbeat")
-}
-
-func reportRunnerSigningToHub(ctx context.Context, homeDir, identityPath, configPath, version string, ownership *runnerauth.SigningKeyOwnership, report signing.Report) error {
-	client, cfg, file, err := resolveRunnerHubClient(homeDir, identityPath, configPath)
+func reportRunnerSigningToHub(ctx context.Context, homeDir, identityPath, configPath string, ownership runnerauth.SigningKeyOwnership) error {
+	client, _, _, err := resolveRunnerHubClient(homeDir, identityPath, configPath)
 	if err != nil {
 		return err
 	}
-	projectID, err := resolveRunnerHeartbeatProjectID(ctx, client, cfg, file)
-	if err != nil {
-		return err
-	}
-	capacity := cfg.Client.Capacity
-	if capacity <= 0 {
-		capacity = 1
-	}
-	machine := hubclient.Machine{
-		ID:          file.Identity.MachineID,
-		DisplayName: firstNonBlankString(cfg.Client.DisplayName, string(file.Identity.MachineID)),
-		Capacity:    capacity,
-		Version:     firstNonBlankString(version, "dev"),
-		SigningKey:  ownership,
-		Problems:    report.Problems(),
-	}
-	native, err := client.Native(file.Identity.OrganizationID, projectID)
-	if err != nil {
-		return fmt.Errorf("create native hub client: %w", err)
-	}
-	return native.HeartbeatMachine(ctx, machine)
+	_, err = client.UpdateRunnerSigningKey(ctx, ownership)
+	return err
 }
 
 func fileExists(path string) bool {

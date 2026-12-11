@@ -64,6 +64,66 @@ func (d IdentityDeps) GetRunnerIdentity(c echo.Context) error {
 	return c.JSON(http.StatusOK, identity)
 }
 
+func (d IdentityDeps) UpdateRunnerSigningKey(c echo.Context) error {
+	credential, err := authenticatedRunner(c)
+	if err != nil {
+		return d.HTTPError(c, err)
+	}
+	var request runnerauth.SigningKeyOwnership
+	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
+		return d.InvalidRequest(c, err)
+	}
+	if err := request.Validate(); err != nil {
+		return d.HTTPError(c, hubapi.NativeInvalid(err.Error()))
+	}
+	identity, err := d.UpdateRunnerSigningKeyTenant(c.Request().Context(), credential, request)
+	if err != nil {
+		return d.HTTPError(c, err)
+	}
+	c.Response().Header().Set("Cache-Control", "no-store")
+	return c.JSON(http.StatusOK, identity)
+}
+
+func (d IdentityDeps) UpdateRunnerSigningKeyTenant(ctx context.Context, credential hubapi.APICredential, incoming runnerauth.SigningKeyOwnership) (runnerauth.Identity, error) {
+	organization := credential.Runner.OrganizationID
+	if d.Repository == nil || organization == "" || credential.ID == "" {
+		return runnerauth.Identity{}, hubscope.RunnerUnauthorized()
+	}
+	updated := runnerauth.Identity{}
+	err := d.Repository.WriteTenant(ctx, organization, corestore.Serving, func(w tenantstore.Writer) error {
+		record, err := w.RunnerIdentity(ctx, credential.Runner.RunnerID)
+		if err != nil {
+			if errors.Is(err, corestore.ErrNotFound) {
+				return hubscope.RunnerUnauthorized()
+			}
+			return err
+		}
+		now := d.Now().UTC()
+		if record.RemovedAt != nil || record.TokenID != credential.ID || record.OrganizationID != organization || record.RunnerID != credential.Runner.RunnerID || !record.ExpiresAt.After(now) {
+			return hubscope.RunnerUnauthorized()
+		}
+		current, err := w.CredentialByHash(ctx, credential.Hash)
+		if err != nil {
+			if errors.Is(err, corestore.ErrNotFound) {
+				return hubscope.RunnerUnauthorized()
+			}
+			return err
+		}
+		if current.ID != credential.ID || current.OrganizationID != organization || current.Scope != string(hubapi.APIScopeWorker) || current.Kind != "service" || !current.Valid(credential.Hash, now) {
+			return hubscope.RunnerUnauthorized()
+		}
+		if err := applyRunnerSigningKeyOwnership(ctx, w, record.EnrollmentID, incoming, now); err != nil {
+			return err
+		}
+		updated, err = hubauth.RunnerIdentityRecord(ctx, w, record)
+		return err
+	})
+	if err != nil {
+		return runnerauth.Identity{}, err
+	}
+	return updated, nil
+}
+
 func (d IdentityDeps) RenewRunnerIdentity(c echo.Context) error {
 	var request struct{}
 	if err := hubapi.DecodeAPIJSON(c, &request); err != nil {
@@ -223,7 +283,9 @@ func (d IdentityDeps) RevokeRunnerIdentityTenant(ctx context.Context, w tenantst
 		if memberErr == nil {
 			if member.SigningKeyState != "cleaned" && (member.SigningKeyGitHubID > 0 || (member.SigningKeyFingerprint != "" && member.SigningKeyState != "")) {
 				member.State = "deleting"
-				if member.SigningKeyState != "cleanup_uncertain" {
+				if member.SigningKeyState == "creating" || member.SigningKeyState == "cleanup_uncertain" || member.SigningKeyGitHubID <= 0 {
+					member.SigningKeyState = "cleanup_uncertain"
+				} else {
 					member.SigningKeyState = "cleanup_pending"
 				}
 				member.SigningKeyUpdatedAt = &now

@@ -214,6 +214,10 @@ func (s *Service) getRunnerIdentity(c echo.Context) error {
 	return s.runnerIdentityDeps().GetRunnerIdentity(c)
 }
 
+func (s *Service) updateRunnerSigningKey(c echo.Context) error {
+	return s.runnerIdentityDeps().UpdateRunnerSigningKey(c)
+}
+
 func (s *Service) renewRunnerIdentity(c echo.Context) error {
 	return s.runnerIdentityDeps().RenewRunnerIdentity(c)
 }

@@ -472,7 +472,11 @@ func (s *SpriteService) RetirePoolSpriteReservation(ctx context.Context, scope h
 		if spriteMemberRowNeedsSigningKeyCleanup(row) {
 			needsSigningCleanup = true
 			if updated.SigningKeyState != "cleanup_uncertain" && updated.SigningKeyState != "creating" {
-				updated.SigningKeyState = "cleanup_pending"
+				if updated.SigningKeyGitHubID <= 0 {
+					updated.SigningKeyState = "cleanup_uncertain"
+				} else {
+					updated.SigningKeyState = "cleanup_pending"
+				}
 				now := s.deps.Clock()
 				updated.SigningKeyUpdatedAt = &now
 			}
@@ -549,12 +553,24 @@ type spriteCheckpoint struct {
 	CreateTime *time.Time `json:"create_time"`
 }
 
+func checkpointIndicatesPerMemberState(checkpoint spriteCheckpoint) bool {
+	comment := strings.ToLower(strings.TrimSpace(checkpoint.Comment))
+	return strings.Contains(comment, "recovery") || strings.Contains(comment, "customer bootstrap") || strings.Contains(comment, "signing")
+}
+
+func memberHasSigningKeyHistory(row postgres.SpriteMember) bool {
+	return row.SigningKeyState != "" ||
+		row.SigningKeyGithubID > 0 ||
+		strings.TrimSpace(row.SigningKeyFingerprint) != "" ||
+		row.SigningKeyUpdatedAt != nil
+}
+
 func checkpointEligibleForFork(checkpoint spriteCheckpoint) bool {
 	comment := strings.ToLower(strings.TrimSpace(checkpoint.Comment))
 	if comment == "" {
 		return false
 	}
-	if strings.Contains(comment, "recovery") || strings.Contains(comment, "customer bootstrap") || strings.Contains(comment, "signing") {
+	if checkpointIndicatesPerMemberState(checkpoint) {
 		return false
 	}
 	for field := range strings.FieldsSeq(comment) {
@@ -566,19 +582,45 @@ func checkpointEligibleForFork(checkpoint spriteCheckpoint) bool {
 }
 
 func latestSpriteCheckpointID(data []byte) (string, error) {
-	return selectEligibleSpriteCheckpointID(data, "")
+	return selectEligibleSpriteCheckpointIDBefore(data, "", nil)
 }
 
 func selectEligibleSpriteCheckpointID(data []byte, explicitID string) (string, error) {
+	return selectEligibleSpriteCheckpointIDBefore(data, explicitID, nil)
+}
+
+func selectEligibleSpriteCheckpointIDBefore(data []byte, explicitID string, before *time.Time) (string, error) {
 	var checkpoints []spriteCheckpoint
 	if err := json.Unmarshal(data, &checkpoints); err != nil {
 		return "", sprites.ErrValidation
+	}
+	cutoff := before
+	for _, checkpoint := range checkpoints {
+		if !checkpointIndicatesPerMemberState(checkpoint) {
+			continue
+		}
+		if checkpoint.CreateTime == nil {
+			return "", sprites.ErrValidation
+		}
+		if cutoff == nil || checkpoint.CreateTime.Before(*cutoff) {
+			t := *checkpoint.CreateTime
+			cutoff = &t
+		}
+	}
+	eligible := func(checkpoint spriteCheckpoint) bool {
+		if !checkpointEligibleForFork(checkpoint) {
+			return false
+		}
+		if cutoff != nil {
+			return checkpoint.CreateTime != nil && checkpoint.CreateTime.Before(*cutoff)
+		}
+		return true
 	}
 	explicit := strings.TrimSpace(explicitID)
 	if explicit != "" {
 		for _, checkpoint := range checkpoints {
 			if strings.TrimSpace(checkpoint.ID) == explicit {
-				if !checkpointEligibleForFork(checkpoint) {
+				if !eligible(checkpoint) {
 					return "", sprites.ErrValidation
 				}
 				return explicit, nil
@@ -591,7 +633,7 @@ func selectEligibleSpriteCheckpointID(data []byte, explicitID string) (string, e
 	hasBestTime := false
 	for _, checkpoint := range checkpoints {
 		id := strings.TrimSpace(checkpoint.ID)
-		if id == "" || !checkpointEligibleForFork(checkpoint) {
+		if id == "" || !eligible(checkpoint) {
 			continue
 		}
 		if bestID == "" {
@@ -615,6 +657,35 @@ func selectEligibleSpriteCheckpointID(data []byte, explicitID string) (string, e
 }
 
 func (s *SpriteService) resolveTemplateCheckpointID(ctx context.Context, scope hubscope.NativeScope, memberName string, settings sprites.PoolSettings) (string, error) {
+	var before *time.Time
+	if repository, ok := s.deps.Repository.(tenantstore.SnapshotRepository); ok {
+		if err := repository.ReadTenantSnapshot(ctx, scope.Organization, corestore.Serving, func(r tenantstore.Reader) error {
+			owner, ok := r.(postgres.SpriteReader)
+			if !ok {
+				return nil
+			}
+			row, err := owner.SpriteMember(ctx, settings.TemplateSprite)
+			if errors.Is(err, corestore.ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if memberHasSigningKeyHistory(row) {
+				if row.CreatedAt.IsZero() && row.SigningKeyUpdatedAt == nil {
+					return sprites.ErrValidation
+				}
+				cutoff := row.CreatedAt
+				if cutoff.IsZero() || (row.SigningKeyUpdatedAt != nil && row.SigningKeyUpdatedAt.Before(cutoff)) {
+					cutoff = *row.SigningKeyUpdatedAt
+				}
+				before = &cutoff
+			}
+			return nil
+		}); err != nil {
+			return "", err
+		}
+	}
 	response, err := s.poolSpriteBetaRequest(ctx, scope, memberName, http.MethodGet, "/"+url.PathEscape(settings.TemplateSprite)+"/checkpoints", nil)
 	if err != nil {
 		return "", err
@@ -627,7 +698,7 @@ func (s *SpriteService) resolveTemplateCheckpointID(ctx context.Context, scope h
 	if readErr != nil {
 		return "", sprites.ErrValidation
 	}
-	return selectEligibleSpriteCheckpointID(data, settings.SourceCheckpointID)
+	return selectEligibleSpriteCheckpointIDBefore(data, settings.SourceCheckpointID, before)
 }
 
 func isSpriteNameTakenPayload(data []byte) bool {
@@ -995,7 +1066,7 @@ func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubsco
 			}
 			if err == nil {
 				identityRemoved = identity.RemovedAt != nil
-				if identity.State == "active" {
+				if !identityRemoved && identity.State == "active" {
 					identity.State = "draining"
 					if err := w.UpdateRunnerRouting(ctx, identity.Revision, identity); err != nil {
 						return err
@@ -1015,9 +1086,14 @@ func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubsco
 		creatingInFlight = spriteSigningCreateInFlight(row, identityRemoved)
 		updated := spriteMembershipRecord(row)
 		updated.State = "deleting"
-		if spriteMemberRowNeedsSigningKeyCleanup(row) && updated.SigningKeyState != "cleanup_uncertain" && !creatingInFlight {
-			updated.SigningKeyState = "cleanup_pending"
+		if spriteMemberRowNeedsSigningKeyCleanup(row) && !creatingInFlight {
+			if updated.SigningKeyState == "creating" || updated.SigningKeyState == "cleanup_uncertain" || updated.SigningKeyGitHubID <= 0 {
+				updated.SigningKeyState = "cleanup_uncertain"
+			} else {
+				updated.SigningKeyState = "cleanup_pending"
+			}
 			updated.SigningKeyUpdatedAt = &now
+			member.SigningKeyState = updated.SigningKeyState
 		}
 		return w.UpdateRunnerSpriteMembership(ctx, updated)
 	})
@@ -1113,7 +1189,7 @@ func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubsco
 				updated.State = "deleting"
 				return w.UpdateRunnerSpriteMembership(finishCtx, updated)
 			default:
-				if row.SigningKeyState == "cleanup_uncertain" || row.SigningKeyState == "creating" {
+				if row.SigningKeyState == "cleanup_uncertain" || row.SigningKeyState == "creating" || row.SigningKeyGithubID <= 0 {
 					updated.SigningKeyState = "cleanup_uncertain"
 				} else {
 					updated.SigningKeyState = "cleanup_pending"

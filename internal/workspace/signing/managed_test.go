@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeGitHubAccount struct {
@@ -1062,4 +1063,96 @@ func TestCleanupManagedSigningTruthfulOutcomes(t *testing.T) {
 			t.Fatalf("original managed .pub file should be removed, stat err = %v", err)
 		}
 	})
+}
+
+type blockingRollbackAuthority struct {
+	user         GitHubUser
+	createdKey   GitHubSigningKey
+	deleteCalled chan struct{}
+	deleteDone   chan error
+}
+
+func (b *blockingRollbackAuthority) Host() string { return DefaultGitHubHost }
+func (b *blockingRollbackAuthority) AuthenticatedUser(context.Context) (GitHubUser, error) {
+	return b.user, nil
+}
+func (b *blockingRollbackAuthority) ListSigningKeys(ctx context.Context) ([]GitHubSigningKey, error) {
+	select {
+	case <-b.deleteCalled:
+		<-ctx.Done()
+		return nil, ctx.Err()
+	default:
+		return nil, nil
+	}
+}
+func (b *blockingRollbackAuthority) CreateSigningKey(_ context.Context, title, publicKey string) (GitHubSigningKey, error) {
+	b.createdKey = GitHubSigningKey{ID: 777, Title: title, Key: publicKey}
+	return b.createdKey, nil
+}
+func (b *blockingRollbackAuthority) DeleteSigningKey(ctx context.Context, _ int64) error {
+	close(b.deleteCalled)
+	<-ctx.Done()
+	err := ctx.Err()
+	b.deleteDone <- err
+	return err
+}
+
+func TestSetupManagedSigningRollbackBoundedTimeoutPreservesOwnership(t *testing.T) {
+	t.Parallel()
+
+	defaultAuth := NewGitHubAuthority(GitHubAuthorityOptions{
+		Token: func(context.Context) (string, error) { return "gho_test", nil },
+	})
+	if defaultAuth.client == nil || defaultAuth.client.Timeout != DefaultGitHubHTTPTimeout {
+		t.Fatalf("default GitHubAuthority HTTP client timeout = %v, want %v", defaultAuth.client.Timeout, DefaultGitHubHTTPTimeout)
+	}
+
+	home := t.TempDir()
+	// Use a directory path as git config to force configureGitSigning to fail after CreateSigningKey succeeds.
+	badGitConfig := filepath.Join(home, "git-config-is-dir")
+	if err := os.MkdirAll(badGitConfig, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	auth := &blockingRollbackAuthority{
+		user:         GitHubUser{ID: 99, Login: "timeout-user", Name: "Timeout User", Email: "timeout@example.invalid"},
+		deleteCalled: make(chan struct{}),
+		deleteDone:   make(chan error, 1),
+	}
+	var (
+		mu          sync.Mutex
+		transitions []ManagedKeyOwnership
+	)
+	_, err := SetupManagedSigning(t.Context(), SetupManagedOptions{
+		MemberName:      "sprite-rollback-timeout",
+		HomeDir:         home,
+		GitConfigPath:   badGitConfig,
+		Authority:       auth,
+		RollbackTimeout: 50 * time.Millisecond,
+		RecordOwnership: func(ctx context.Context, owned ManagedKeyOwnership) error {
+			if _, hasDeadline := ctx.Deadline(); owned.State == "cleanup_uncertain" && !hasDeadline {
+				return errors.New("rollback RecordOwnership context must have a deadline")
+			}
+			mu.Lock()
+			transitions = append(transitions, owned)
+			mu.Unlock()
+			return nil
+		},
+	})
+	if !errors.Is(err, ErrManagedSigningRollbackUncertain) {
+		t.Fatalf("SetupManagedSigning() error = %v, want ErrManagedSigningRollbackUncertain", err)
+	}
+	select {
+	case delErr := <-auth.deleteDone:
+		if !errors.Is(delErr, context.DeadlineExceeded) {
+			t.Fatalf("DeleteSigningKey rollback err = %v, want context.DeadlineExceeded", delErr)
+		}
+	default:
+		t.Fatal("DeleteSigningKey was not cancelled by bounded rollback timeout")
+	}
+	mu.Lock()
+	gotTransitions := append([]ManagedKeyOwnership(nil), transitions...)
+	mu.Unlock()
+	if len(gotTransitions) != 2 || gotTransitions[0].State != "creating" || gotTransitions[1].State != "cleanup_uncertain" || gotTransitions[1].GitHubKeyID != 777 {
+		t.Fatalf("expected creating -> cleanup_uncertain (key 777) transitions after rollback timeout, got %+v", gotTransitions)
+	}
 }

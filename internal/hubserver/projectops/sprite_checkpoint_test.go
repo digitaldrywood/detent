@@ -82,6 +82,25 @@ func TestLatestSpriteCheckpointIDExcludesPerMemberCheckpoints(t *testing.T) {
 			explicitID: "v999",
 			wantErr:    sprites.ErrValidation,
 		},
+		{
+			name: "skips template-labelled checkpoint taken after per-member recovery checkpoint",
+			payload: `[
+				{"id":"v1","comment":"base template","create_time":"2026-12-01T10:00:00Z"},
+				{"id":"v2","comment":"detent runner bootstrap v0.173.2 (recovery only)","create_time":"2026-12-02T10:00:00Z"},
+				{"id":"v6","comment":"base template","create_time":"2026-12-06T10:00:00Z"}
+			]`,
+			wantID: "v1",
+		},
+		{
+			name: "explicit checkpoint ID rejects template-labelled checkpoint taken after per-member recovery checkpoint",
+			payload: `[
+				{"id":"v1","comment":"base template","create_time":"2026-12-01T10:00:00Z"},
+				{"id":"v2","comment":"detent runner bootstrap v0.173.2 (recovery only)","create_time":"2026-12-02T10:00:00Z"},
+				{"id":"v6","comment":"base template","create_time":"2026-12-06T10:00:00Z"}
+			]`,
+			explicitID: "v6",
+			wantErr:    sprites.ErrValidation,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

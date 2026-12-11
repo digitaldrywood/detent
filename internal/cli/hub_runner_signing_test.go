@@ -134,14 +134,12 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 				auth.mu.Unlock()
 				return nil
 			},
-			reportToHub: func(_ context.Context, _, _, _, _ string, ownership *runnerauth.SigningKeyOwnership, _ signing.Report) error {
-				if ownership != nil {
-					if err := ownership.Validate(); err != nil {
-						return err
-					}
-					copied := *ownership
-					reported = &copied
+			reportToHub: func(_ context.Context, _, _, _ string, ownership runnerauth.SigningKeyOwnership) error {
+				if err := ownership.Validate(); err != nil {
+					return err
 				}
+				copied := ownership
+				reported = &copied
 				return nil
 			},
 		}
@@ -171,25 +169,22 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		}
 	})
 
-	t.Run("production Hub reporter sends enrolled heartbeat and fails closed when identity or URL is missing", func(t *testing.T) {
+	t.Run("production Hub reporter updates runner signing ownership without sending heartbeats and fails closed when identity or URL is missing", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
-			name         string
-			scope        string
-			projectIDs   []tracker.ProjectID
-			wantHBPrefix string
+			name       string
+			scope      string
+			projectIDs []tracker.ProjectID
 		}{
 			{
-				name:         "project-scoped enrolled runner",
-				scope:        "projects",
-				projectIDs:   []tracker.ProjectID{"prj_11111111111111111111111111111111"},
-				wantHBPrefix: "/api/v2/organizations/org_11111111111111111111/projects/prj_11111111111111111111111111111111/machines/",
+				name:       "project-scoped enrolled runner",
+				scope:      "projects",
+				projectIDs: []tracker.ProjectID{"prj_11111111111111111111111111111111"},
 			},
 			{
-				name:         "organization-scoped enrolled runner",
-				scope:        "organization",
-				projectIDs:   nil,
-				wantHBPrefix: "/api/v2/organizations/org_11111111111111111111/projects/prj_runner/machines/",
+				name:       "organization-scoped enrolled runner",
+				scope:      "organization",
+				projectIDs: nil,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -197,7 +192,8 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 				binding := runnerauth.NewBinding()
 				var (
 					mu             sync.Mutex
-					heartbeatPaths []string
+					signingPaths   []string
+					heartbeatCount int
 					recorded       []runnerauth.SigningKeyOwnership
 				)
 				hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -228,36 +224,31 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 							ExpiresAt:      time.Now().Add(24 * time.Hour),
 							SigningKey:     current,
 						})
-					case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/heartbeat"):
-						var req struct {
-							DisplayName string                          `json:"display_name"`
-							SigningKey  *runnerauth.SigningKeyOwnership `json:"signing_key"`
-						}
+					case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/runners/"+binding.RunnerID+"/signing-key"):
+						var req runnerauth.SigningKeyOwnership
 						if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 							w.WriteHeader(http.StatusBadRequest)
 							return
 						}
-						if strings.TrimSpace(req.DisplayName) == "" {
-							w.WriteHeader(http.StatusUnprocessableEntity)
-							return
-						}
 						mu.Lock()
-						heartbeatPaths = append(heartbeatPaths, r.URL.Path)
-						if req.SigningKey != nil {
-							recorded = append(recorded, *req.SigningKey)
-						}
+						signingPaths = append(signingPaths, r.URL.Path)
+						recorded = append(recorded, req)
+						current := req
 						mu.Unlock()
-						_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
-							RunnerID: binding.RunnerID,
-							Revision: 1,
-							Routing: runnerauth.Routing{
-								Scope:         tc.scope,
-								DisplayName:   req.DisplayName,
-								State:         "active",
-								CapacityLimit: 1,
-								ProjectIDs:    tc.projectIDs,
-							},
+						_ = json.NewEncoder(w).Encode(runnerauth.Identity{
+							Binding:        binding,
+							Scope:          tc.scope,
+							OrganizationID: "org_11111111111111111111",
+							ProjectIDs:     tc.projectIDs,
+							Operations:     []string{runnerauth.Heartbeat, runnerauth.Read},
+							ExpiresAt:      time.Now().Add(24 * time.Hour),
+							SigningKey:     &current,
 						})
+					case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/heartbeat"):
+						mu.Lock()
+						heartbeatCount++
+						mu.Unlock()
+						w.WriteHeader(http.StatusInternalServerError)
 					default:
 						w.WriteHeader(http.StatusNotFound)
 					}
@@ -304,18 +295,23 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 				}
 
 				mu.Lock()
-				gotPaths := append([]string(nil), heartbeatPaths...)
+				gotPaths := append([]string(nil), signingPaths...)
 				gotRecorded := append([]runnerauth.SigningKeyOwnership(nil), recorded...)
+				gotHeartbeats := heartbeatCount
 				mu.Unlock()
-				if len(gotPaths) < 2 {
-					t.Fatalf("expected pre-write creating and final active heartbeats, got paths=%v", gotPaths)
+				if gotHeartbeats != 0 {
+					t.Fatalf("setup-signing must not send machine heartbeats, got %d", gotHeartbeats)
+				}
+				wantPath := "/api/v2/organizations/org_11111111111111111111/runners/" + binding.RunnerID + "/signing-key"
+				if len(gotPaths) != 2 {
+					t.Fatalf("expected pre-write creating and final active signing-key updates, got paths=%v", gotPaths)
 				}
 				for _, p := range gotPaths {
-					if !strings.HasPrefix(p, tc.wantHBPrefix) {
-						t.Fatalf("heartbeat path = %q, want prefix %q", p, tc.wantHBPrefix)
+					if p != wantPath {
+						t.Fatalf("signing-key path = %q, want %q", p, wantPath)
 					}
 				}
-				if len(gotRecorded) < 2 || gotRecorded[0].State != "creating" || gotRecorded[len(gotRecorded)-1].State != "active" || gotRecorded[len(gotRecorded)-1].GitHubKeyID != 901 {
+				if len(gotRecorded) != 2 || gotRecorded[0].State != "creating" || gotRecorded[1].State != "active" || gotRecorded[1].GitHubKeyID != 901 {
 					t.Fatalf("unexpected recorded ownership sequence: %+v", gotRecorded)
 				}
 
@@ -329,13 +325,13 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 
 		// Missing identity file must fail closed instead of returning nil.
 		missingHome := t.TempDir()
-		if err := reportRunnerSigningToHub(t.Context(), missingHome, filepath.Join(missingHome, "missing.json"), "", "0.174.0", &runnerauth.SigningKeyOwnership{
+		if err := reportRunnerSigningToHub(t.Context(), missingHome, filepath.Join(missingHome, "missing.json"), "", runnerauth.SigningKeyOwnership{
 			GitHubHost:    "github.com",
 			GitHubAccount: "enrolled-user",
 			GitHubKeyID:   1,
 			Fingerprint:   "SHA256:test",
 			State:         "active",
-		}, signing.Report{Signing: "ssh"}); err == nil {
+		}); err == nil {
 			t.Fatal("reportRunnerSigningToHub with missing identity must return an error")
 		}
 
@@ -362,13 +358,13 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 		if err := os.WriteFile(noURLPath, rawNoURL, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := reportRunnerSigningToHub(t.Context(), noURLHome, noURLPath, "", "0.174.0", &runnerauth.SigningKeyOwnership{
+		if err := reportRunnerSigningToHub(t.Context(), noURLHome, noURLPath, "", runnerauth.SigningKeyOwnership{
 			GitHubHost:    "github.com",
 			GitHubAccount: "enrolled-user",
 			GitHubKeyID:   1,
 			Fingerprint:   "SHA256:test",
 			State:         "active",
-		}, signing.Report{Signing: "ssh"}); err == nil {
+		}); err == nil {
 			t.Fatal("reportRunnerSigningToHub with missing Hub URL must return an error")
 		}
 	})
@@ -408,30 +404,24 @@ func TestHubRunnerSigningCommands(t *testing.T) {
 					ExpiresAt:      time.Now().Add(24 * time.Hour),
 					SigningKey:     current,
 				})
-			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/heartbeat"):
-				var req struct {
-					DisplayName string                          `json:"display_name"`
-					SigningKey  *runnerauth.SigningKeyOwnership `json:"signing_key"`
-				}
+			case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/runners/"+binding.RunnerID+"/signing-key"):
+				var req runnerauth.SigningKeyOwnership
 				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
 				mu.Lock()
-				if req.SigningKey != nil {
-					recorded = append(recorded, *req.SigningKey)
-				}
+				recorded = append(recorded, req)
+				current := req
 				mu.Unlock()
-				_ = json.NewEncoder(w).Encode(runnerauth.RoutingSnapshot{
-					RunnerID: binding.RunnerID,
-					Revision: 1,
-					Routing: runnerauth.Routing{
-						Scope:         "projects",
-						DisplayName:   req.DisplayName,
-						State:         "active",
-						CapacityLimit: 1,
-						ProjectIDs:    []tracker.ProjectID{"prj_11111111111111111111111111111111"},
-					},
+				_ = json.NewEncoder(w).Encode(runnerauth.Identity{
+					Binding:        binding,
+					Scope:          "projects",
+					OrganizationID: "org_11111111111111111111",
+					ProjectIDs:     []tracker.ProjectID{"prj_11111111111111111111111111111111"},
+					Operations:     []string{runnerauth.Heartbeat, runnerauth.Read},
+					ExpiresAt:      time.Now().Add(24 * time.Hour),
+					SigningKey:     &current,
 				})
 			default:
 				w.WriteHeader(http.StatusNotFound)

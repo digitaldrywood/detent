@@ -607,7 +607,7 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 	})
 
 	t.Run("rejects ineligible explicit source checkpoint before issuing fork", func(t *testing.T) {
-		for _, badCheckpoint := range []string{"cp-unlabelled", "cp-recovery", "cp-toolchain"} {
+		for _, badCheckpoint := range []string{"cp-unlabelled", "cp-recovery", "cp-toolchain", "cp-post-signing-template"} {
 			t.Run(badCheckpoint, func(t *testing.T) {
 				_, scope4, provider4, ops4 := newSpritePoolFixture(t, "")
 				initial, err := ops4.ReadSpritePool(t.Context(), scope4)
@@ -652,9 +652,279 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 			gotForks := append([]spriteForkCall(nil), providerAuto.forkCalls...)
 			providerAuto.mu.Unlock()
 			if len(gotForks) != 1 || gotForks[0].CheckpointID != "v2" {
-				t.Fatalf("expected automatic fork to select template checkpoint v2 (skipping cp-toolchain), got %+v", gotForks)
+				t.Fatalf("expected automatic fork to select template checkpoint v2 (skipping cp-toolchain and cp-post-signing-template), got %+v", gotForks)
 			}
 		})
+
+		t.Run("rejects template-labelled snapshot from an already-signed member before issuing fork", func(t *testing.T) {
+			fSigned, scopeSigned, providerSigned, opsSigned := newSpritePoolFixture(t, "")
+			setSpriteAllocationFixture(t, fSigned, 1, 0)
+			if err := opsSigned.ScaleSpritePool(t.Context(), scopeSigned, false); err != nil {
+				t.Fatal(err)
+			}
+			runnerSigned := providerSigned.runners[0]
+			viewSigned, err := opsSigned.SpritePoolResponse(t.Context(), scopeSigned)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signedMemberName := viewSigned.Members[0].Name
+			signingKeyPath := "/api/v2/organizations/" + string(scopeSigned.Organization) + "/runners/" + runnerSigned.RunnerID + "/signing-key"
+			resp := hubfixture.Request(t, fSigned.Hub.Handler(), http.MethodPut, signingKeyPath, runnerSigned.Credential, runnerauth.SigningKeyOwnership{
+				GitHubHost:    "github.com",
+				GitHubAccount: "alice-example",
+				GitHubKeyID:   1290086,
+				Fingerprint:   "SHA256:signedmemberfp",
+				State:         "active",
+			})
+			if resp.Code != http.StatusOK {
+				t.Fatalf("PUT signing-key status = %d: %s", resp.Code, resp.Body.String())
+			}
+
+			providerSigned.mu.Lock()
+			if providerSigned.checkpointsBy == nil {
+				providerSigned.checkpointsBy = map[string]string{}
+			}
+			// A checkpoint taken on the already-signed member after its creation, even if labelled "base template".
+			providerSigned.checkpointsBy[signedMemberName] = `[{"id":"cp-member-template","comment":"base template","create_time":"2030-01-01T00:00:00Z"}]`
+			providerSigned.mu.Unlock()
+
+			poolCfg, err := opsSigned.ReadSpritePool(t.Context(), scopeSigned)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := opsSigned.SetSpritePoolCommand(t.Context(), scopeSigned, projectops.SpritePoolCommand{
+				Mutation:           tracker.Mutation{IdempotencyKey: "fork-from-signed-member"},
+				PoolSettings:       sprites.PoolSettings{MinRunners: 2, MaxRunners: 2, IdleSeconds: 300, Revision: poolCfg.Revision},
+				TemplateSprite:     new(signedMemberName),
+				SourceCheckpointID: new("cp-member-template"),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_ = opsSigned.ScaleSpritePool(t.Context(), scopeSigned, true)
+			providerSigned.mu.Lock()
+			forks := len(providerSigned.forkCalls)
+			providerSigned.mu.Unlock()
+			if forks != 0 {
+				t.Fatalf("expected 0 fork calls for template-labelled post-signing snapshot on signed member %q, got %d", signedMemberName, forks)
+			}
+		})
+	})
+
+	t.Run("removing runner during outstanding create preserves uncertainty until delayed key appears", func(t *testing.T) {
+		fRevoke, scopeRevoke, providerRevoke, baseOpsRevoke := newSpritePoolFixture(t, "")
+		setSpriteAllocationFixture(t, fRevoke, 1, 0)
+		if err := baseOpsRevoke.ScaleSpritePool(t.Context(), scopeRevoke, false); err != nil {
+			t.Fatal(err)
+		}
+		runnerRevoke := providerRevoke.runners[0]
+		viewRevoke, err := baseOpsRevoke.SpritePoolResponse(t.Context(), scopeRevoke)
+		if err != nil {
+			t.Fatal(err)
+		}
+		memberName := viewRevoke.Members[0].Name
+
+		// Generate a real public key so we have a valid fingerprint matching the delayed key.
+		tmpHome := t.TempDir()
+		tempAuth := &fakeRetirementSigningAuthority{
+			host:    "github.com",
+			account: "delayed-owner",
+			nextID:  7000,
+			keys:    map[int64]signing.GitHubSigningKey{},
+		}
+		tempRes, err := signing.SetupManagedSigning(t.Context(), signing.SetupManagedOptions{
+			MemberName: memberName,
+			HomeDir:    tmpHome,
+			Authority:  tempAuth,
+		})
+		if err != nil {
+			t.Fatalf("SetupManagedSigning helper: %v", err)
+		}
+		delayedKey := tempAuth.keys[tempRes.Ownership.GitHubKeyID]
+
+		// Record pre-create "creating" state with key ID 0 via dedicated signing-key endpoint.
+		signingKeyPath := "/api/v2/organizations/" + string(scopeRevoke.Organization) + "/runners/" + runnerRevoke.RunnerID + "/signing-key"
+		putResp := hubfixture.Request(t, fRevoke.Hub.Handler(), http.MethodPut, signingKeyPath, runnerRevoke.Credential, runnerauth.SigningKeyOwnership{
+			GitHubHost:    "github.com",
+			GitHubAccount: "delayed-owner",
+			GitHubKeyID:   0,
+			Fingerprint:   tempRes.Ownership.Fingerprint,
+			State:         "creating",
+		})
+		if putResp.Code != http.StatusOK {
+			t.Fatalf("PUT signing-key creating status = %d: %s", putResp.Code, putResp.Body.String())
+		}
+
+		// Operator removes the runner while the GitHub create is still outstanding.
+		revokePath := "/api/v2/organizations/" + string(scopeRevoke.Organization) + "/runners/" + runnerRevoke.RunnerID
+		revokeResp := hubfixture.Request(t, fRevoke.Hub.Handler(), http.MethodDelete, revokePath, fRevoke.Hub.AdminToken(), nil)
+		if revokeResp.Code != http.StatusNoContent {
+			t.Fatalf("DELETE runner status = %d: %s", revokeResp.Code, revokeResp.Body.String())
+		}
+		afterRevoke, err := baseOpsRevoke.SpritePoolResponse(t.Context(), scopeRevoke)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterRevoke.Members[0].State != "deleting" || afterRevoke.Members[0].SigningKeyState != "cleanup_uncertain" {
+			t.Fatalf("expected deleting+cleanup_uncertain after removing runner with outstanding create, got %+v", afterRevoke.Members[0])
+		}
+
+		// First retirement attempt sees an empty GitHub listing: must stay uncertain and retain ownership.
+		delayedAuth := &fakeRetirementSigningAuthority{
+			host:    "github.com",
+			account: "delayed-owner",
+			keys:    map[int64]signing.GitHubSigningKey{},
+		}
+		opsRevoke := baseOpsRevoke.WithSigningKeyAuthority(func(context.Context, string, string) signing.SigningKeyAuthority {
+			return delayedAuth
+		})
+		if err := opsRevoke.RetirePoolSpriteMember(t.Context(), scopeRevoke, memberName); !errors.Is(err, signing.ErrSigningKeyWriteUncertain) {
+			t.Fatalf("first RetirePoolSpriteMember with empty listing err = %v, want ErrSigningKeyWriteUncertain", err)
+		}
+		afterEmpty, err := opsRevoke.SpritePoolResponse(t.Context(), scopeRevoke)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterEmpty.Members[0].State != "deleting" || afterEmpty.Members[0].SigningKeyState != "cleanup_uncertain" || afterEmpty.Members[0].SigningKeyAccount != "delayed-owner" {
+			t.Fatalf("expected member to retain deleting+cleanup_uncertain ownership after empty listing, got %+v", afterEmpty.Members[0])
+		}
+
+		// Later listing now contains the delayed key: retirement reconciles by fingerprint, deletes it, and finalizes.
+		delayedAuth.mu.Lock()
+		delayedAuth.keys[delayedKey.ID] = delayedKey
+		delayedAuth.mu.Unlock()
+		if err := opsRevoke.RetirePoolSpriteMember(t.Context(), scopeRevoke, memberName); err != nil {
+			t.Fatalf("RetirePoolSpriteMember after delayed key appeared: %v", err)
+		}
+		delayedAuth.mu.Lock()
+		gotDeletes := append([]int64(nil), delayedAuth.deleteCalls...)
+		remaining := len(delayedAuth.keys)
+		delayedAuth.mu.Unlock()
+		if len(gotDeletes) != 1 || gotDeletes[0] != delayedKey.ID || remaining != 0 {
+			t.Fatalf("expected exact delayed key %d deleted, deletes=%v remaining=%d", delayedKey.ID, gotDeletes, remaining)
+		}
+		finalView, err := opsRevoke.SpritePoolResponse(t.Context(), scopeRevoke)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if finalView.Members[0].State != "deleted" || finalView.Members[0].SigningKeyState != "cleaned" {
+			t.Fatalf("expected deleted+cleaned after delayed key deletion, got %+v", finalView.Members[0])
+		}
+	})
+
+	t.Run("signing ownership updates preserve active unsigned diagnostic and backend isolation until regular heartbeat reloads", func(t *testing.T) {
+		fObs, scopeObs, providerObs, opsObs := newSpritePoolFixture(t, "")
+		setSpriteAllocationFixture(t, fObs, 1, 0)
+		if err := opsObs.ScaleSpritePool(t.Context(), scopeObs, false); err != nil {
+			t.Fatal(err)
+		}
+		runnerObs := providerObs.runners[0]
+		heartbeatPath := fObs.Base + "/machines/" + string(runnerObs.MachineID) + "/heartbeat"
+		signingKeyPath := "/api/v2/organizations/" + string(scopeObs.Organization) + "/runners/" + runnerObs.RunnerID + "/signing-key"
+		runnersPath := "/api/v2/organizations/" + string(scopeObs.Organization) + "/runners"
+
+		// 1. Running runner reports its real BackendIsolation and an unsigned commit_signing diagnostic.
+		wantIsolation := isolation.Report{
+			"codex": {isolation.NativeTrusted},
+		}
+		unsignedProblem := runnerauth.Problem{
+			Code:    "settings_invalid",
+			Check:   "commit_signing",
+			Message: "Commit signing unavailable; runner commits are unsigned.",
+			FixHint: "Run detent hub runner setup-signing.",
+		}
+		hb1 := hubfixture.Request(t, fObs.Hub.Handler(), http.MethodPost, heartbeatPath, runnerObs.Credential, map[string]any{
+			"display_name":      runnerObs.DisplayName,
+			"capacity":          runnerObs.Capacity,
+			"version":           runnerObs.Version,
+			"sprite_name":       runnerObs.SpriteName,
+			"backend_isolation": wantIsolation,
+			"problems":          []runnerauth.Problem{unsignedProblem},
+		})
+		if hb1.Code != http.StatusOK {
+			t.Fatalf("initial heartbeat status = %d: %s", hb1.Code, hb1.Body.String())
+		}
+
+		readRunner := func() runnerauth.Runner {
+			t.Helper()
+			resp := hubfixture.Request(t, fObs.Hub.Handler(), http.MethodGet, runnersPath, fObs.Hub.AdminToken(), nil)
+			if resp.Code != http.StatusOK {
+				t.Fatalf("GET runners status = %d: %s", resp.Code, resp.Body.String())
+			}
+			var runners []runnerauth.Runner
+			hubfixture.Decode(t, resp, &runners)
+			for _, r := range runners {
+				if r.RunnerID == runnerObs.RunnerID {
+					return r
+				}
+			}
+			t.Fatalf("runner %s not found in %+v", runnerObs.RunnerID, runners)
+			return runnerauth.Runner{}
+		}
+
+		// 2. setup-signing persists pre-create "creating" and post-create "active" ownership via PUT /signing-key.
+		for _, payload := range []runnerauth.SigningKeyOwnership{
+			{
+				GitHubHost:    "github.com",
+				GitHubAccount: "alice-example",
+				GitHubKeyID:   0,
+				Fingerprint:   "SHA256:preserveobs",
+				State:         "creating",
+			},
+			{
+				GitHubHost:    "github.com",
+				GitHubAccount: "alice-example",
+				GitHubKeyID:   445566,
+				Fingerprint:   "SHA256:preserveobs",
+				State:         "active",
+			},
+		} {
+			putResp := hubfixture.Request(t, fObs.Hub.Handler(), http.MethodPut, signingKeyPath, runnerObs.Credential, payload)
+			if putResp.Code != http.StatusOK {
+				t.Fatalf("PUT signing-key (%s) status = %d: %s", payload.State, putResp.Code, putResp.Body.String())
+			}
+			got := readRunner()
+			if !slices.Equal(got.BackendIsolation["codex"], []string{isolation.NativeTrusted}) {
+				t.Fatalf("after PUT signing-key (%s): backend isolation was clobbered: %+v", payload.State, got.BackendIsolation)
+			}
+			hasUnsigned := false
+			for _, p := range got.Problems {
+				if p.Check == "commit_signing" {
+					hasUnsigned = true
+				}
+			}
+			if !hasUnsigned {
+				t.Fatalf("after PUT signing-key (%s): unsigned commit_signing diagnostic was cleared prematurely: %+v", payload.State, got.Problems)
+			}
+		}
+
+		// 3. Regular runner heartbeat after idle reload clears commit_signing while keeping BackendIsolation and signing ownership.
+		hb2 := hubfixture.Request(t, fObs.Hub.Handler(), http.MethodPost, heartbeatPath, runnerObs.Credential, map[string]any{
+			"display_name":      runnerObs.DisplayName,
+			"capacity":          runnerObs.Capacity,
+			"version":           runnerObs.Version,
+			"sprite_name":       runnerObs.SpriteName,
+			"backend_isolation": wantIsolation,
+			"problems":          []runnerauth.Problem{},
+		})
+		if hb2.Code != http.StatusOK {
+			t.Fatalf("post-reload heartbeat status = %d: %s", hb2.Code, hb2.Body.String())
+		}
+		afterReload := readRunner()
+		if !slices.Equal(afterReload.BackendIsolation["codex"], []string{isolation.NativeTrusted}) {
+			t.Fatalf("after idle reload heartbeat: backend isolation = %+v", afterReload.BackendIsolation)
+		}
+		for _, p := range afterReload.Problems {
+			if p.Check == "commit_signing" {
+				t.Fatalf("expected commit_signing diagnostic cleared after idle reload heartbeat, got %+v", afterReload.Problems)
+			}
+		}
+		viewAfter, err := opsObs.SpritePoolResponse(t.Context(), scopeObs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if viewAfter.Members[0].SigningKeyAccount != "alice-example" || viewAfter.Members[0].SigningKeyState != "active" {
+			t.Fatalf("expected signing key ownership preserved after regular heartbeat, got %+v", viewAfter.Members[0])
+		}
 	})
 }
 
