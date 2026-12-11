@@ -106,10 +106,10 @@ func AssessRound(ctx context.Context, e RoundEvidence, fallback RoundAssessment,
 		criteriaEvidence, _ := runtimeoutput.Diagnostic(string(evidence), 12<<10)
 		treeStatus := "no prior tree_sha"
 		if e.Previous != nil && e.Previous.TreeSHA != "" {
-			switch {
-			case e.Tree == "":
+			switch e.Tree {
+			case "":
 				treeStatus = "unknown (prior verdict " + e.Previous.TreeSHA + ")"
-			case e.Tree == e.Previous.TreeSHA:
+			case e.Previous.TreeSHA:
 				treeStatus = "unchanged vs prior verdict (" + e.Previous.TreeSHA + ")"
 			default:
 				treeStatus = "changed vs prior verdict (" + e.Previous.TreeSHA + ")"
