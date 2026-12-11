@@ -258,6 +258,7 @@ func TestClaimStateGhostLeaseRenewalBounds(t *testing.T) {
 		heartbeatAt      time.Time
 		opPending        bool
 		opStartedAt      time.Time
+		observed         *procgroup.Observation
 		wantOverride     int
 		wantCanceled     bool
 	}{
@@ -289,6 +290,42 @@ func TestClaimStateGhostLeaseRenewalBounds(t *testing.T) {
 			heartbeatAt:     base,
 			wantOverride:    -1,
 			wantCanceled:    true,
+		},
+		{
+			name:            "prepared outcome with controller and live worker children past leaseTTL stays renewable",
+			leaseTTL:        10 * time.Minute,
+			now:             base.Add(10 * time.Minute),
+			controller:      true,
+			withWorker:      true,
+			preparedOutcome: "succeeded",
+			phase:           "validation",
+			heartbeatAt:     base,
+			observed: &procgroup.Observation{
+				GroupObserved: true,
+				Alive:         true,
+				ProcessCount:  1,
+				ChildCount:    1,
+			},
+			wantOverride: 1,
+			wantCanceled: false,
+		},
+		{
+			name:            "prepared outcome with controller and zero worker children past leaseTTL stops renewal and cancels",
+			leaseTTL:        10 * time.Minute,
+			now:             base.Add(10 * time.Minute),
+			controller:      true,
+			withWorker:      true,
+			preparedOutcome: "succeeded",
+			phase:           "validation",
+			heartbeatAt:     base,
+			observed: &procgroup.Observation{
+				GroupObserved: true,
+				Alive:         true,
+				ProcessCount:  1,
+				ChildCount:    0,
+			},
+			wantOverride: -1,
+			wantCanceled: true,
 		},
 		{
 			name:            "prepared outcome with controller within outage deadline stays renewable",
@@ -392,6 +429,17 @@ func TestClaimStateGhostLeaseRenewalBounds(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.observed != nil {
+				origObserve := observeAttemptWorkers
+				t.Cleanup(func() { observeAttemptWorkers = origObserve })
+				obs := *tc.observed
+				observeAttemptWorkers = func(ids []procgroup.Identity) ([]procgroup.Observation, error) {
+					if len(ids) != 1 || ids[0].PID != int(worker.PID) || ids[0].GroupID != int(worker.PGID) {
+						t.Fatalf("unexpected worker identity %+v", ids)
+					}
+					return []procgroup.Observation{obs}, nil
+				}
+			}
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
 

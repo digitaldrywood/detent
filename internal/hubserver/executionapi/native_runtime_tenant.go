@@ -11,6 +11,7 @@ import (
 	"github.com/digitaldrywood/detent/internal/hubserver/corestore"
 	"github.com/digitaldrywood/detent/internal/hubserver/eventstore"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubapi"
+	"github.com/digitaldrywood/detent/internal/hubserver/hubcontent"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubrecords"
 	"github.com/digitaldrywood/detent/internal/hubserver/hubscope"
 	"github.com/digitaldrywood/detent/internal/hubserver/leasestore"
@@ -406,6 +407,9 @@ func (d RuntimeDeps) ReadSelectedNativeRuntimeTenant(ctx context.Context, scope 
 	issue = issue.RuntimeReference()
 	attempt, err := d.HydrateAttempt(ctx, snapshot.attempt, now)
 	if err != nil {
+		if selector.Latest && hubcontent.ExplanationRead(ctx) && hubrecords.IsPermanentArtifactCorruption(err) {
+			return tracker.NativeRuntimeEvidence{}, snapshot.boardSequence, false, err
+		}
 		return tracker.NativeRuntimeEvidence{}, 0, false, err
 	}
 	if attempt.PolicyID == "" || attempt.PolicyID != snapshot.leasePolicy.PolicyID {

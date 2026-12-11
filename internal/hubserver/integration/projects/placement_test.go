@@ -976,6 +976,10 @@ func TestClaimScanSkipsUnreadableSourceCheckpoint(t *testing.T) {
 				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, path, runner.Redemption.Credential, event), http.StatusOK)
 				event.Type, event.IdempotencyKey, event.Data.Sequence, event.Data.Handoff = "run.checkpointed", "bad-checkpoint", 2, hubfixture.Checkpoint()
 				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, path, runner.Redemption.Credential, event), http.StatusOK)
+				itemPath := f.Base + "/work-items/" + string(issue.WorkItemID)
+				var change tracker.ChangeRequest
+				hubfixture.Decode(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, itemPath+"/changes", f.Token, tracker.CreateChange{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("bad-change-%03d", index)}, Title: "Unverified change"}), &change)
+				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, itemPath+"/changes/"+change.ID+"/versions", f.Token, tracker.PublishChangeVersion{Mutation: tracker.Mutation{IdempotencyKey: fmt.Sprintf("bad-version-%03d", index)}, ChangeVersionInput: hubfixture.ChangeInput()}), http.StatusOK)
 				hubfixture.RequireStatus(t, hubfixture.Request(t, f.Hub.Handler(), http.MethodPost, f.Base+"/leases/"+string(lease.ID)+"/release", runner.Redemption.Credential, tracker.NativeLeaseMutation{FencingToken: lease.FencingToken, Reason: "released"}), http.StatusNoContent)
 				items = append(items, issue.WorkItemID)
 			}

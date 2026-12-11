@@ -265,9 +265,9 @@ func TestAssessRoundBlockedAndAttemptHistory(t *testing.T) {
 		wantPhasesLine string
 	}{
 		{
-			name: "repeated machine failure can return blocked with attempt history",
+			name: "repeated non-project-gate failure can return blocked with attempt history",
 			evidence: RoundEvidence{
-				Phase:          "project_gate",
+				Phase:          "acceptance",
 				Head:           "abc123",
 				Tree:           "tree123",
 				AttemptHistory: "- attempt=att-1 status=failed error=\"excluded source path\"\n",
@@ -279,6 +279,22 @@ func TestAssessRoundBlockedAndAttemptHistory(t *testing.T) {
 			wantAction:     RoundBlocked,
 			wantNextPhase:  "",
 			wantPhasesLine: "Attempt history (newest first).",
+		},
+		{
+			name: "project_gate failure rejects blocked and continues in implement",
+			evidence: RoundEvidence{
+				Phase:          "project_gate",
+				Head:           "abc123",
+				Tree:           "tree123",
+				AttemptHistory: "- attempt=att-1 status=failed error=\"gofmt failed\"\n",
+				ProviderError:  errors.New("internal/foo/bar.go:42: File is not properly formatted (gofmt)"),
+			},
+			fallback:       RoundAssessment{Action: RoundContinue, NextPhase: "implement"},
+			canAskHuman:    false,
+			llmResponse:    `{"action":"blocked","next_phase":"","reason":"Same gofmt failure repeated on unchanged tree."}`,
+			wantAction:     RoundContinue,
+			wantNextPhase:  "implement",
+			wantPhasesLine: "An unchanged source tree on an actionable project_gate, lint, format, or test failure means the prior turn did not apply the fix yet",
 		},
 		{
 			name: "host infrastructure failure instructs judge to continue instead of blocking",
