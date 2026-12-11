@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/digitaldrywood/detent/internal/hubserver/integration/hubfixture"
 	"github.com/digitaldrywood/detent/internal/hubserver/projectops"
@@ -452,6 +453,26 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 			t.Fatalf("retirement must not delete or finalize before in-flight create completes; deleteCalls=%d", earlyDeletes)
 		}
 
+		// Advancing the fixture clock past the former 2-minute window while CreateSigningKey is still blocked
+		// must STILL defer cleanup and preserve ownership + credential until the external write reconciles.
+		provider3.advanceClock(10 * time.Minute)
+		if err := ops3.RetirePoolSpriteMember(t.Context(), scope3, memberName); !errors.Is(err, projectops.ErrSpriteMemberDraining) {
+			t.Fatalf("RetirePoolSpriteMember after advancing clock err = %v, want ErrSpriteMemberDraining", err)
+		}
+		lateMidView, err := ops3.SpritePoolResponse(t.Context(), scope3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lateMidView.Members[0].State != "deleting" || lateMidView.Members[0].SigningKeyState != "creating" {
+			t.Fatalf("expected deleting+creating after clock advance while create is in flight, got %+v", lateMidView.Members[0])
+		}
+		fakeAuth3.mu.Lock()
+		earlyDeletes = len(fakeAuth3.deleteCalls)
+		fakeAuth3.mu.Unlock()
+		if earlyDeletes != 0 {
+			t.Fatalf("retirement after clock advance must not delete before in-flight create completes; deleteCalls=%d", earlyDeletes)
+		}
+
 		// Release the barrier so setup finishes creating key 6001 and reports it to the Hub.
 		close(releaseCreate)
 		if err := <-setupDone; err != nil {
@@ -487,8 +508,106 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 		}
 	})
 
+	t.Run("preserves existing ownership when enrolled member switches GitHub accounts", func(t *testing.T) {
+		fSwitch, scopeSwitch, providerSwitch, baseOpsSwitch := newSpritePoolFixture(t, "")
+		setSpriteAllocationFixture(t, fSwitch, 1, 0)
+		if err := baseOpsSwitch.ScaleSpritePool(t.Context(), scopeSwitch, false); err != nil {
+			t.Fatal(err)
+		}
+		runnerSwitch := providerSwitch.runners[0]
+		viewSwitch, err := baseOpsSwitch.SpritePoolResponse(t.Context(), scopeSwitch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		memberName := viewSwitch.Members[0].Name
+		heartbeatPath := fSwitch.Base + "/machines/" + string(runnerSwitch.MachineID) + "/heartbeat"
+
+		aliceAuth := &fakeRetirementSigningAuthority{
+			host:    "github.com",
+			account: "alice-example",
+			nextID:  8000,
+			keys:    map[int64]signing.GitHubSigningKey{},
+		}
+		bobAuth := &fakeRetirementSigningAuthority{
+			host:    "github.com",
+			account: "bob-example",
+			nextID:  9000,
+			keys:    map[int64]signing.GitHubSigningKey{},
+		}
+		recordToHub := func(_ context.Context, owned signing.ManagedKeyOwnership) error {
+			resp := hubfixture.Request(t, fSwitch.Hub.Handler(), http.MethodPost, heartbeatPath, runnerSwitch.Credential, map[string]any{
+				"display_name": runnerSwitch.DisplayName,
+				"capacity":     runnerSwitch.Capacity,
+				"version":      runnerSwitch.Version,
+				"sprite_name":  runnerSwitch.SpriteName,
+				"signing_key": runnerauth.SigningKeyOwnership{
+					GitHubHost:    owned.GitHubHost,
+					GitHubAccount: owned.GitHubAccount,
+					GitHubKeyID:   owned.GitHubKeyID,
+					Fingerprint:   owned.Fingerprint,
+					State:         owned.State,
+					CleanupError:  owned.CleanupError,
+				},
+			})
+			if resp.Code != http.StatusOK {
+				return errors.New(resp.Body.String())
+			}
+			return nil
+		}
+
+		aliceHome := t.TempDir()
+		aliceRes, err := signing.SetupManagedSigning(t.Context(), signing.SetupManagedOptions{
+			MemberName:      memberName,
+			HomeDir:         aliceHome,
+			Authority:       aliceAuth,
+			RecordOwnership: recordToHub,
+		})
+		if err != nil {
+			t.Fatalf("SetupManagedSigning(alice) error = %v", err)
+		}
+		if aliceRes.Ownership.GitHubKeyID != 8001 {
+			t.Fatalf("alice key ID = %d, want 8001", aliceRes.Ownership.GitHubKeyID)
+		}
+
+		// User switches gh account to bob-example and reruns setup on the same enrolled member
+		// (even with a fresh home and no prior ownership passed to SetupManagedSigning).
+		bobHome := t.TempDir()
+		if _, err := signing.SetupManagedSigning(t.Context(), signing.SetupManagedOptions{
+			MemberName:      memberName,
+			HomeDir:         bobHome,
+			Authority:       bobAuth,
+			RecordOwnership: recordToHub,
+		}); err == nil {
+			t.Fatal("expected Hub to reject creating signing key under different GitHub account while alice ownership is active")
+		}
+		bobAuth.mu.Lock()
+		bobKeys := len(bobAuth.keys)
+		bobAuth.mu.Unlock()
+		if bobKeys != 0 {
+			t.Fatalf("expected 0 keys created on bob-example after Hub rejected account switch, got %d", bobKeys)
+		}
+
+		// Alice's ownership must remain intact in the Hub and be deleted cleanly on retirement.
+		opsSwitch := baseOpsSwitch.WithSigningKeyAuthority(func(_ context.Context, _ string, account string) signing.SigningKeyAuthority {
+			if account == "alice-example" {
+				return aliceAuth
+			}
+			return bobAuth
+		})
+		if err := opsSwitch.RetirePoolSpriteMember(t.Context(), scopeSwitch, memberName); err != nil {
+			t.Fatalf("RetirePoolSpriteMember after rejected account switch: %v", err)
+		}
+		aliceAuth.mu.Lock()
+		aliceDeletes := append([]int64(nil), aliceAuth.deleteCalls...)
+		aliceRemaining := len(aliceAuth.keys)
+		aliceAuth.mu.Unlock()
+		if len(aliceDeletes) != 1 || aliceDeletes[0] != 8001 || aliceRemaining != 0 {
+			t.Fatalf("expected alice key 8001 deleted on retirement, deletes=%v remaining=%d", aliceDeletes, aliceRemaining)
+		}
+	})
+
 	t.Run("rejects ineligible explicit source checkpoint before issuing fork", func(t *testing.T) {
-		for _, badCheckpoint := range []string{"cp-unlabelled", "cp-recovery"} {
+		for _, badCheckpoint := range []string{"cp-unlabelled", "cp-recovery", "cp-toolchain"} {
 			t.Run(badCheckpoint, func(t *testing.T) {
 				_, scope4, provider4, ops4 := newSpritePoolFixture(t, "")
 				initial, err := ops4.ReadSpritePool(t.Context(), scope4)
@@ -512,6 +631,30 @@ func TestProjectSpriteSigningSetupStepAndRetirementCleanup(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("automatic selection skips post-signing toolchain update checkpoint", func(t *testing.T) {
+			_, scopeAuto, providerAuto, opsAuto := newSpritePoolFixture(t, "")
+			initial, err := opsAuto.ReadSpritePool(t.Context(), scopeAuto)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := opsAuto.SetSpritePoolCommand(t.Context(), scopeAuto, projectops.SpritePoolCommand{
+				Mutation:       tracker.Mutation{IdempotencyKey: "auto-fork-skip-toolchain"},
+				PoolSettings:   sprites.PoolSettings{MinRunners: 1, MaxRunners: 1, IdleSeconds: 300, Revision: initial.Revision},
+				TemplateSprite: new("golden-template"),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := opsAuto.ScaleSpritePool(t.Context(), scopeAuto, true); err != nil {
+				t.Fatalf("ScaleSpritePool automatic checkpoint selection: %v", err)
+			}
+			providerAuto.mu.Lock()
+			gotForks := append([]spriteForkCall(nil), providerAuto.forkCalls...)
+			providerAuto.mu.Unlock()
+			if len(gotForks) != 1 || gotForks[0].CheckpointID != "v2" {
+				t.Fatalf("expected automatic fork to select template checkpoint v2 (skipping cp-toolchain), got %+v", gotForks)
+			}
+		})
 	})
 }
 

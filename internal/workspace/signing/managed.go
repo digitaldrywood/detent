@@ -107,21 +107,48 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 	if err != nil {
 		return SetupManagedResult{}, err
 	}
+	if opts.ExistingOwnership != nil && opts.ExistingOwnership.State != "" && opts.ExistingOwnership.State != "cleaned" {
+		existingHost := strings.TrimSpace(opts.ExistingOwnership.GitHubHost)
+		if existingHost == "" {
+			existingHost = DefaultGitHubHost
+		}
+		if !strings.EqualFold(existingHost, strings.TrimSpace(opts.Authority.Host())) {
+			return SetupManagedResult{}, fmt.Errorf("%w: existing signing key owned on %s", ErrSigningKeyAccountMismatch, existingHost)
+		}
+		if existingAccount := strings.TrimSpace(opts.ExistingOwnership.GitHubAccount); existingAccount != "" && !strings.EqualFold(existingAccount, strings.TrimSpace(user.Login)) {
+			return SetupManagedResult{}, fmt.Errorf("%w: existing signing key owned by %s", ErrSigningKeyAccountMismatch, existingAccount)
+		}
+	}
 	existingKeys, err := opts.Authority.ListSigningKeys(ctx)
 	if err != nil {
 		return SetupManagedResult{}, err
 	}
 
-	if err := ensureManagedKeyPair(ctx, keyPath, pubPath, opts.MemberName, user.Email); err != nil {
+	if fileExistsAt(keyPath) || fileExistsAt(pubPath) {
+		if !localKeyOwnedByMember(ctx, keyPath, pubPath, opts.ExistingOwnership) {
+			return SetupManagedResult{}, fmt.Errorf("%w: existing local key at %s", ErrSigningKeyNotOwned, keyPath)
+		}
+	}
+	generatedFresh, err := ensureManagedKeyPair(ctx, keyPath, pubPath, opts.MemberName, user.Email)
+	if err != nil {
 		return SetupManagedResult{}, err
+	}
+	cleanupFreshKeyPair := func() {
+		if !generatedFresh {
+			return
+		}
+		_ = os.Remove(keyPath)
+		_ = os.Remove(pubPath)
 	}
 	rawPub, err := os.ReadFile(pubPath)
 	if err != nil {
+		cleanupFreshKeyPair()
 		return SetupManagedResult{}, fmt.Errorf("read managed signing public key: %w", err)
 	}
 	normalizedPub := normalizePublicKey(string(rawPub))
 	fingerprint, err := publicKeyFingerprint(ctx, pubPath)
 	if err != nil {
+		cleanupFreshKeyPair()
 		return SetupManagedResult{}, err
 	}
 
@@ -153,6 +180,7 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 				State:         "creating",
 			}
 			if err := opts.RecordOwnership(ctx, pending); err != nil {
+				cleanupFreshKeyPair()
 				return SetupManagedResult{}, fmt.Errorf("record pending signing key ownership: %w", err)
 			}
 			recordedPending = true
@@ -166,6 +194,23 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 				}
 				found, ok := findSigningKeyByPublicKey(refreshed, normalizedPub)
 				if !ok {
+					if errors.Is(err, ErrSigningKeyWriteUncertain) {
+						if recordedPending && opts.RecordOwnership != nil {
+							if recordErr := opts.RecordOwnership(context.WithoutCancel(ctx), ManagedKeyOwnership{
+								GitHubHost:    opts.Authority.Host(),
+								GitHubAccount: user.Login,
+								GitHubKeyID:   0,
+								Fingerprint:   fingerprint,
+								KeyPath:       pubPath,
+								Title:         title,
+								State:         "cleanup_uncertain",
+								CleanupError:  "GitHub signing-key creation outcome uncertain",
+							}); recordErr != nil {
+								slog.Warn("record uncertain signing key creation ownership", slog.Any("error", recordErr))
+							}
+						}
+						return SetupManagedResult{}, fmt.Errorf("GitHub signing key creation outcome uncertain: %w", err)
+					}
 					if recordedPending && opts.RecordOwnership != nil {
 						if recordErr := opts.RecordOwnership(context.WithoutCancel(ctx), ManagedKeyOwnership{
 							GitHubHost:    opts.Authority.Host(),
@@ -179,10 +224,7 @@ func SetupManagedSigning(ctx context.Context, opts SetupManagedOptions) (SetupMa
 							slog.Warn("record cleaned signing key ownership", slog.Any("error", recordErr))
 						}
 					}
-					if errors.Is(err, ErrSigningKeyAlreadyRegistered) {
-						return SetupManagedResult{}, err
-					}
-					return SetupManagedResult{}, fmt.Errorf("GitHub signing key creation did not commit: %w", err)
+					return SetupManagedResult{}, err
 				}
 				matched = found
 				created = !errors.Is(err, ErrSigningKeyAlreadyRegistered)
@@ -337,6 +379,10 @@ func CleanupManagedSigning(ctx context.Context, opts CleanupManagedOptions) (Cle
 		if found, ok := findSigningKeyByFingerprint(keys, fingerprint); ok {
 			targetKeyID = found.ID
 		} else {
+			if opts.Ownership.State == "creating" || opts.Ownership.State == "cleanup_uncertain" {
+				result.Outcome = CleanupOutcomeUncertain
+				return result, fmt.Errorf("pending signing key %s not yet visible: %w", fingerprint, ErrSigningKeyWriteUncertain)
+			}
 			result.Outcome = CleanupOutcomeCleaned
 			result.AlreadyDeleted = true
 			if strings.TrimSpace(opts.HomeDir) != "" || strings.TrimSpace(opts.KeyPath) != "" {
@@ -418,7 +464,7 @@ func managedPathOwnedByMember(ctx context.Context, pubPath string, existing *Man
 	if existing == nil || existing.State == "cleaned" {
 		return false
 	}
-	if existing.GitHubKeyID <= 0 && existing.State != "creating" {
+	if existing.GitHubKeyID <= 0 && existing.State != "creating" && existing.State != "cleanup_uncertain" {
 		return false
 	}
 	if strings.TrimSpace(existing.Fingerprint) == "" {
@@ -429,6 +475,26 @@ func managedPathOwnedByMember(ctx context.Context, pubPath string, existing *Man
 		return false
 	}
 	return fp == strings.TrimSpace(existing.Fingerprint)
+}
+
+func localKeyOwnedByMember(ctx context.Context, keyPath, pubPath string, existing *ManagedKeyOwnership) bool {
+	if existing == nil || existing.State == "" || existing.State == "cleaned" {
+		return false
+	}
+	wantFP := strings.TrimSpace(existing.Fingerprint)
+	if wantFP == "" {
+		return false
+	}
+	switch {
+	case fileExistsAt(pubPath):
+		fp, err := publicKeyFingerprint(ctx, pubPath)
+		return err == nil && fp == wantFP
+	case fileExistsAt(keyPath):
+		fp, err := publicKeyFingerprint(ctx, keyPath)
+		return err == nil && fp == wantFP
+	default:
+		return false
+	}
 }
 
 func priorOwnershipMatchesKey(existing *ManagedKeyOwnership, host, account, fingerprint string, found GitHubSigningKey) bool {
@@ -447,7 +513,7 @@ func priorOwnershipMatchesKey(existing *ManagedKeyOwnership, host, account, fing
 		}
 		return true
 	}
-	return existing.State == "creating" && strings.TrimSpace(existing.Fingerprint) != "" && strings.TrimSpace(existing.Fingerprint) == fingerprint
+	return (existing.State == "creating" || existing.State == "cleanup_uncertain") && strings.TrimSpace(existing.Fingerprint) != "" && strings.TrimSpace(existing.Fingerprint) == fingerprint
 }
 
 func publicKeySHA256Fingerprint(rawPub string) (string, bool) {
@@ -499,29 +565,29 @@ func expandHomePath(value, homeDir string) string {
 	return value
 }
 
-func ensureManagedKeyPair(ctx context.Context, keyPath, pubPath, memberName, email string) error {
+func ensureManagedKeyPair(ctx context.Context, keyPath, pubPath, memberName, email string) (bool, error) {
 	_, privErr := os.Stat(keyPath)
 	_, pubErr := os.Stat(pubPath)
 	if privErr == nil && pubErr == nil {
-		return nil
+		return false, nil
 	}
 	if privErr == nil && errors.Is(pubErr, os.ErrNotExist) {
 		cmd := exec.CommandContext(ctx, "ssh-keygen")
 		cmd.Args = []string{"ssh-keygen", "-y", "-f", keyPath}
 		out, err := cmd.Output()
 		if err != nil {
-			return fmt.Errorf("derive managed signing public key: %w", err)
+			return false, fmt.Errorf("derive managed signing public key: %w", err)
 		}
 		if err := os.WriteFile(pubPath, out, 0o644); err != nil {
-			return fmt.Errorf("write managed signing public key: %w", err)
+			return false, fmt.Errorf("write managed signing public key: %w", err)
 		}
-		return nil
+		return false, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
-		return fmt.Errorf("create ssh directory: %w", err)
+		return false, fmt.Errorf("create ssh directory: %w", err)
 	}
 	if err := os.Chmod(filepath.Dir(keyPath), 0o700); err != nil { // #nosec G302 -- ssh directory needs owner execute bit and stays owner-only.
-		return fmt.Errorf("restrict ssh directory permissions: %w", err)
+		return false, fmt.Errorf("restrict ssh directory permissions: %w", err)
 	}
 	comment := strings.TrimSpace(email)
 	if comment == "" {
@@ -530,12 +596,12 @@ func ensureManagedKeyPair(ctx context.Context, keyPath, pubPath, memberName, ema
 	cmd := exec.CommandContext(ctx, "ssh-keygen")
 	cmd.Args = []string{"ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", keyPath}
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("generate managed ed25519 signing key: %w (%s)", err, strings.TrimSpace(string(out)))
+		return false, fmt.Errorf("generate managed ed25519 signing key: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	if err := os.Chmod(keyPath, 0o600); err != nil {
-		return fmt.Errorf("restrict managed signing private key permissions: %w", err)
+		return true, fmt.Errorf("restrict managed signing private key permissions: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
 func publicKeyFingerprint(ctx context.Context, pubPath string) (string, error) {

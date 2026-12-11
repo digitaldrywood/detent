@@ -18,21 +18,23 @@ func TestLatestSpriteCheckpointIDExcludesPerMemberCheckpoints(t *testing.T) {
 		wantErr    error
 	}{
 		{
-			name: "skips newer recovery-only, customer bootstrap, and unlabelled checkpoints",
+			name: "skips newer recovery-only, customer bootstrap, toolchain update, and unlabelled checkpoints",
 			payload: `[
 				{"id":"v1","comment":"base template","create_time":"2026-12-01T10:00:00Z"},
 				{"id":"v2","comment":"detent runner bootstrap v0.173.2 (recovery only)","create_time":"2026-12-02T10:00:00Z"},
 				{"id":"v3","comment":"Detent runner customer bootstrap","create_time":"2026-12-03T10:00:00Z"},
-				{"id":"v4","comment":"","create_time":"2026-12-04T10:00:00Z"}
+				{"id":"v4","comment":"","create_time":"2026-12-04T10:00:00Z"},
+				{"id":"v5","comment":"toolchain update","create_time":"2026-12-05T10:00:00Z"}
 			]`,
 			wantID: "v1",
 		},
 		{
-			name: "rejects when only per-member recovery or unlabelled checkpoints exist",
+			name: "rejects when only per-member recovery, arbitrary post-signing, or unlabelled checkpoints exist",
 			payload: `[
 				{"id":"v2","comment":"detent runner bootstrap v0.173.2 (recovery only)","create_time":"2026-12-02T10:00:00Z"},
 				{"id":"v3","comment":"Detent runner customer bootstrap","create_time":"2026-12-03T10:00:00Z"},
-				{"id":"v4","create_time":"2026-12-04T10:00:00Z"}
+				{"id":"v4","create_time":"2026-12-04T10:00:00Z"},
+				{"id":"v5","comment":"toolchain update","create_time":"2026-12-05T10:00:00Z"}
 			]`,
 			wantErr: sprites.ErrValidation,
 		},
@@ -52,6 +54,15 @@ func TestLatestSpriteCheckpointIDExcludesPerMemberCheckpoints(t *testing.T) {
 				{"id":"v2","comment":"detent runner bootstrap v0.173.2 (recovery only)","create_time":"2026-12-02T10:00:00Z"}
 			]`,
 			explicitID: "v2",
+			wantErr:    sprites.ErrValidation,
+		},
+		{
+			name: "explicit checkpoint ID rejects post-signing toolchain update checkpoint",
+			payload: `[
+				{"id":"v1","comment":"base template","create_time":"2026-12-01T10:00:00Z"},
+				{"id":"v5","comment":"toolchain update","create_time":"2026-12-05T10:00:00Z"}
+			]`,
+			explicitID: "v5",
 			wantErr:    sprites.ErrValidation,
 		},
 		{

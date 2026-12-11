@@ -557,7 +557,12 @@ func checkpointEligibleForFork(checkpoint spriteCheckpoint) bool {
 	if strings.Contains(comment, "recovery") || strings.Contains(comment, "customer bootstrap") || strings.Contains(comment, "signing") {
 		return false
 	}
-	return true
+	for field := range strings.FieldsSeq(comment) {
+		if strings.Trim(field, ".,:;()[]{}\"'`") == "template" {
+			return true
+		}
+	}
+	return false
 }
 
 func latestSpriteCheckpointID(data []byte) (string, error) {
@@ -948,16 +953,8 @@ func (s *SpriteService) DeletePoolSprite(_ context.Context, _ hubscope.NativeSco
 	return sprites.ErrDeleteForbidden
 }
 
-const spriteSigningCreateDrainWindow = 2 * time.Minute
-
-func spriteSigningCreateInFlight(row postgres.SpriteMember, identityRemoved bool, now time.Time) bool {
-	if row.SigningKeyState != "creating" || identityRemoved {
-		return false
-	}
-	if row.SigningKeyUpdatedAt == nil {
-		return false
-	}
-	return now.Sub(*row.SigningKeyUpdatedAt) < spriteSigningCreateDrainWindow
+func spriteSigningCreateInFlight(row postgres.SpriteMember, identityRemoved bool) bool {
+	return row.SigningKeyState == "creating" && !identityRemoved
 }
 
 func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubscope.NativeScope, name string) error {
@@ -1015,7 +1012,7 @@ func (s *SpriteService) RetirePoolSpriteMember(ctx context.Context, scope hubsco
 		if err != nil {
 			return err
 		}
-		creatingInFlight = spriteSigningCreateInFlight(row, identityRemoved, now)
+		creatingInFlight = spriteSigningCreateInFlight(row, identityRemoved)
 		updated := spriteMembershipRecord(row)
 		updated.State = "deleting"
 		if spriteMemberRowNeedsSigningKeyCleanup(row) && updated.SigningKeyState != "cleanup_uncertain" && !creatingInFlight {

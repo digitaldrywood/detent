@@ -95,6 +95,7 @@ type spriteForkCall struct {
 
 type spritePoolProvider struct {
 	mu               sync.Mutex
+	now              time.Time
 	f                hubfixture.Native
 	token            string
 	tokens           []string
@@ -113,6 +114,18 @@ type spritePoolProvider struct {
 	deleteStarted    chan struct{}
 	releaseDelete    chan struct{}
 	stage            func(string)
+}
+
+func (p *spritePoolProvider) clock() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.now
+}
+
+func (p *spritePoolProvider) advanceClock(d time.Duration) {
+	p.mu.Lock()
+	p.now = p.now.Add(d)
+	p.mu.Unlock()
 }
 
 func (p *spritePoolProvider) scriptToken(script string) string {
@@ -183,7 +196,7 @@ func newSpritePoolFixture(t *testing.T, failure string) (hubfixture.Native, hubs
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `[{"id":"v1","comment":"base template","create_time":"2026-12-01T10:00:00Z"},{"id":"cp-ready-v1","comment":"golden template","create_time":"2026-12-01T12:00:00Z"},{"id":"v2","comment":"base template","create_time":"2026-12-02T10:00:00Z"},{"id":"cp-unlabelled","comment":"","create_time":"2026-12-03T10:00:00Z"},{"id":"cp-recovery","comment":"detent runner bootstrap v0.173.2 (recovery only)","create_time":"2026-12-04T10:00:00Z"}]`)
+			_, _ = io.WriteString(w, `[{"id":"v1","comment":"base template","create_time":"2026-12-01T10:00:00Z"},{"id":"cp-ready-v1","comment":"golden template","create_time":"2026-12-01T12:00:00Z"},{"id":"v2","comment":"base template","create_time":"2026-12-02T10:00:00Z"},{"id":"cp-unlabelled","comment":"","create_time":"2026-12-03T10:00:00Z"},{"id":"cp-recovery","comment":"detent runner bootstrap v0.173.2 (recovery only)","create_time":"2026-12-04T10:00:00Z"},{"id":"cp-toolchain","comment":"toolchain update","create_time":"2026-12-05T10:00:00Z"}]`)
 			return
 		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/fork") {
@@ -377,9 +390,10 @@ func newSpritePoolFixture(t *testing.T, failure string) (hubfixture.Native, hubs
 		return token, err
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
+	provider.now = now
 	keys := hubfixture.SecretKeys(t)
 	h := hubfixture.OpenDeps(t, hubfixture.Config{
-		Clock: func() time.Time { return now },
+		Clock: provider.clock,
 	}, hubdeps.Deps{GenerateToken: generateToken})
 	f := hubfixture.NewNative(t, h, h.Primary, "Example sprite pool")
 	scope := placementFixtureScope(t, f)

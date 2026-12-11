@@ -367,10 +367,15 @@ func (d HeartbeatDeps) HeartbeatNativeMachineTenant(c echo.Context, request Nati
 						return hubapi.NativePublicInvalid("sprite member signing key cleanup has already finished")
 					}
 				}
+				if !signingKeyUpdateMatchesOutstanding(member, *request.SigningKey) {
+					return hubapi.NativePublicInvalid("sprite member already has an uncleaned managed signing key; clean up existing ownership before replacing it")
+				}
 				member.SigningKeyGitHubHost = strings.TrimSpace(request.SigningKey.GitHubHost)
 				member.SigningKeyGitHubAccount = strings.TrimSpace(request.SigningKey.GitHubAccount)
 				member.SigningKeyGitHubID = request.SigningKey.GitHubKeyID
-				member.SigningKeyFingerprint = strings.TrimSpace(request.SigningKey.Fingerprint)
+				if fp := strings.TrimSpace(request.SigningKey.Fingerprint); fp != "" {
+					member.SigningKeyFingerprint = fp
+				}
 				nextState := request.SigningKey.State
 				if member.State == "deleting" || member.State == "deleted" {
 					switch nextState {
@@ -627,4 +632,38 @@ func ReadRunnerResponseRouting(ctx context.Context, r tenantstore.Reader, identi
 
 func validateUpdateObservation(report *runnerauth.UpdateObservation, protocol int, version, platform, architecture string) error {
 	return hubapi.FromFeatureError(runnerupdate.ValidateObservation(report, protocol, version, platform, architecture))
+}
+
+func signingKeyUpdateMatchesOutstanding(member runnerstore.SpriteMembership, incoming runnerauth.SigningKeyOwnership) bool {
+	if member.SigningKeyState == "" || member.SigningKeyState == "cleaned" {
+		return true
+	}
+	if member.SigningKeyGitHubID <= 0 && strings.TrimSpace(member.SigningKeyFingerprint) == "" {
+		return true
+	}
+	existingHost := strings.TrimSpace(member.SigningKeyGitHubHost)
+	if existingHost == "" {
+		existingHost = "github.com"
+	}
+	incomingHost := strings.TrimSpace(incoming.GitHubHost)
+	if incomingHost == "" {
+		incomingHost = "github.com"
+	}
+	if !strings.EqualFold(existingHost, incomingHost) {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(member.SigningKeyGitHubAccount), strings.TrimSpace(incoming.GitHubAccount)) {
+		return false
+	}
+	existingFP := strings.TrimSpace(member.SigningKeyFingerprint)
+	incomingFP := strings.TrimSpace(incoming.Fingerprint)
+	if existingFP != "" && incomingFP != "" && existingFP != incomingFP {
+		return false
+	}
+	if member.SigningKeyGitHubID > 0 {
+		if incoming.GitHubKeyID <= 0 || incoming.GitHubKeyID != member.SigningKeyGitHubID {
+			return false
+		}
+	}
+	return true
 }

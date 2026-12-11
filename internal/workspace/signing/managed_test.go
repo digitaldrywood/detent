@@ -397,6 +397,79 @@ func TestSetupManagedSigningPreservesManualKey(t *testing.T) {
 			t.Fatalf("expected no Hub ownership write or GitHub mutation, recorded=%t createCalls=%d deleteCalls=%v", recorded, acc.createCalls, acc.deleteCalls)
 		}
 	})
+
+	t.Run("refuses to adopt unconfigured keypair at default path and preserves bytes across setup and retirement", func(t *testing.T) {
+		t.Parallel()
+		userHome := t.TempDir()
+		defaultKey := DefaultManagedKeyPath(userHome)
+		if err := os.MkdirAll(filepath.Dir(defaultKey), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.CommandContext(t.Context(), "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", defaultKey).CombinedOutput(); err != nil {
+			t.Fatalf("ssh-keygen unconfigured key: %v (%s)", err, string(out))
+		}
+		origPriv, err := os.ReadFile(defaultKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origPub, err := os.ReadFile(defaultKey + ".pub")
+		if err != nil {
+			t.Fatal(err)
+		}
+		acc := &fakeGitHubAccount{
+			user:   GitHubUser{ID: 703, Login: "unconfigured-user", Name: "Unconfigured User", Email: "unconfigured@example.invalid"},
+			scopes: "read:ssh_signing_key, write:ssh_signing_key",
+			token:  "gho_unconfigured",
+		}
+		fake := newFakeGitHubSigningServer(t, acc)
+		recorded := false
+		_, err = SetupManagedSigning(t.Context(), SetupManagedOptions{
+			MemberName: "sprite-unconfigured",
+			HomeDir:    userHome,
+			Authority:  fake.authority(acc.token),
+			RecordOwnership: func(context.Context, ManagedKeyOwnership) error {
+				recorded = true
+				return nil
+			},
+		})
+		if !errors.Is(err, ErrSigningKeyNotOwned) {
+			t.Fatalf("SetupManagedSigning error = %v, want ErrSigningKeyNotOwned", err)
+		}
+		if recorded || acc.createCalls != 0 || len(acc.deleteCalls) != 0 {
+			t.Fatalf("expected no Hub ownership write or GitHub mutation, recorded=%t createCalls=%d deleteCalls=%v", recorded, acc.createCalls, acc.deleteCalls)
+		}
+		afterSetupPriv, err := os.ReadFile(defaultKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterSetupPub, err := os.ReadFile(defaultKey + ".pub")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(afterSetupPriv) != string(origPriv) || string(afterSetupPub) != string(origPub) {
+			t.Fatal("unconfigured local keypair bytes changed during setup")
+		}
+
+		// Retirement cleanup with no owned key must leave the unconfigured local keypair untouched.
+		cleanRes, cleanErr := CleanupManagedSigning(t.Context(), CleanupManagedOptions{
+			HomeDir:   userHome,
+			Authority: fake.authority(acc.token),
+		})
+		if cleanErr != nil || cleanRes.Outcome != CleanupOutcomeNotRequired || cleanRes.LocalRemoved {
+			t.Fatalf("unexpected cleanup result for unowned key: res=%+v err=%v", cleanRes, cleanErr)
+		}
+		afterRetirePriv, err := os.ReadFile(defaultKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterRetirePub, err := os.ReadFile(defaultKey + ".pub")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(afterRetirePriv) != string(origPriv) || string(afterRetirePub) != string(origPub) {
+			t.Fatal("unconfigured local keypair bytes changed during retirement")
+		}
+	})
 }
 
 func TestSetupManagedSigningPermissionsAndUncertainOutcomes(t *testing.T) {
@@ -486,6 +559,77 @@ func TestSetupManagedSigningPermissionsAndUncertainOutcomes(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("uncertain create keeps fingerprint recoverable when delayed commit appears after empty list", func(t *testing.T) {
+		t.Parallel()
+		acc := &fakeGitHubAccount{
+			user:         GitHubUser{ID: 304, Login: "delayed-user", Name: "Delayed User", Email: "delayed@example.invalid"},
+			scopes:       "read:ssh_signing_key, write:ssh_signing_key",
+			token:        "gho_delayed_commit",
+			createStatus: http.StatusBadGateway,
+			createCommit: false,
+		}
+		fake := newFakeGitHubSigningServer(t, acc)
+		home := t.TempDir()
+		var transitions []ManagedKeyOwnership
+		_, err := SetupManagedSigning(t.Context(), SetupManagedOptions{
+			MemberName: "sprite-delayed",
+			HomeDir:    home,
+			Authority:  fake.authority(acc.token),
+			RecordOwnership: func(_ context.Context, owned ManagedKeyOwnership) error {
+				transitions = append(transitions, owned)
+				return nil
+			},
+		})
+		if !errors.Is(err, ErrSigningKeyWriteUncertain) {
+			t.Fatalf("SetupManagedSigning error = %v, want ErrSigningKeyWriteUncertain", err)
+		}
+		if len(transitions) != 2 || transitions[0].State != "creating" || transitions[1].State != "cleanup_uncertain" {
+			t.Fatalf("expected creating -> cleanup_uncertain transitions (never cleaned), got %+v", transitions)
+		}
+		retained := transitions[1]
+		if retained.GitHubKeyID != 0 || !strings.HasPrefix(retained.Fingerprint, "SHA256:") {
+			t.Fatalf("expected recoverable fingerprint with key ID 0, got %+v", retained)
+		}
+
+		// Cleanup before the delayed create becomes visible must stay uncertain, not cleaned.
+		earlyClean, earlyErr := CleanupManagedSigning(t.Context(), CleanupManagedOptions{
+			HomeDir:   home,
+			Ownership: retained,
+			Authority: fake.authority(acc.token),
+		})
+		if !errors.Is(earlyErr, ErrSigningKeyWriteUncertain) || earlyClean.Outcome != CleanupOutcomeUncertain {
+			t.Fatalf("expected CleanupOutcomeUncertain before delayed commit appears, got res=%+v err=%v", earlyClean, earlyErr)
+		}
+
+		// Now the original POST completes on GitHub and the key becomes visible.
+		pubBytes, readErr := os.ReadFile(DefaultManagedKeyPath(home) + ".pub")
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		fake.mu.Lock()
+		acc.nextKeyID++
+		delayedID := acc.nextKeyID
+		acc.keys = append(acc.keys, GitHubSigningKey{
+			ID:    delayedID,
+			Title: "Detent sprite-delayed signing",
+			Key:   normalizePublicKey(string(pubBytes)),
+		})
+		fake.mu.Unlock()
+
+		// Cleanup now reconciles the delayed key by fingerprint and deletes it.
+		finalClean, finalErr := CleanupManagedSigning(t.Context(), CleanupManagedOptions{
+			HomeDir:   home,
+			Ownership: retained,
+			Authority: fake.authority(acc.token),
+		})
+		if finalErr != nil || finalClean.Outcome != CleanupOutcomeCleaned {
+			t.Fatalf("expected CleanupOutcomeCleaned once delayed commit appeared, got res=%+v err=%v", finalClean, finalErr)
+		}
+		if len(acc.keys) != 0 || len(acc.deleteCalls) != 1 || acc.deleteCalls[0] != delayedID {
+			t.Fatalf("expected exact delayed key %d deleted, keys=%+v deleteCalls=%v", delayedID, acc.keys, acc.deleteCalls)
+		}
+	})
 }
 
 func TestSetupManagedSigningPartialRollback(t *testing.T) {
@@ -752,7 +896,7 @@ func TestCleanupManagedSigningTruthfulOutcomes(t *testing.T) {
 		home := t.TempDir()
 		keyPath := DefaultManagedKeyPath(home)
 		pubPath := keyPath + ".pub"
-		if err := ensureManagedKeyPair(t.Context(), keyPath, pubPath, "manual-member", "manual@example.invalid"); err != nil {
+		if _, err := ensureManagedKeyPair(t.Context(), keyPath, pubPath, "manual-member", "manual@example.invalid"); err != nil {
 			t.Fatal(err)
 		}
 		gitCfg := filepath.Join(home, ".gitconfig")
@@ -786,7 +930,7 @@ func TestCleanupManagedSigningTruthfulOutcomes(t *testing.T) {
 		home := t.TempDir()
 		keyPath := DefaultManagedKeyPath(home)
 		pubPath := keyPath + ".pub"
-		if err := ensureManagedKeyPair(t.Context(), keyPath, pubPath, "replacement-member", "manual@example.invalid"); err != nil {
+		if _, err := ensureManagedKeyPair(t.Context(), keyPath, pubPath, "replacement-member", "manual@example.invalid"); err != nil {
 			t.Fatal(err)
 		}
 		gitCfg := filepath.Join(home, ".gitconfig")
