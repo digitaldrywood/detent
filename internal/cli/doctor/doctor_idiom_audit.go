@@ -1053,7 +1053,7 @@ func checkConfinedDir(sourceRoot, candidate string) confinedFileStatus {
 	defer root.Close()
 	st, err := root.Stat(rel)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if os.IsNotExist(err) || isNotDirError(err) {
 			return confinedFileNotExist
 		}
 		return confinedFileUnverifiable

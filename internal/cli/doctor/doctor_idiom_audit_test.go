@@ -282,6 +282,16 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			wantStatus: OK,
 		},
 		{
+			name: "failed cd through regular file path component keeps root and flags missing target",
+			mutate: func(_ *testing.T, _ string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				wf.Config.Gate.Run = "cd Makefile/child\nmake missing-after-enotdir"
+				wf.Prompt = "Run `cd Makefile/child; make missing-prompt-after-enotdir`."
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryGate},
+			wantSubstrings: []string{"missing-after-enotdir", "missing-prompt-after-enotdir"},
+		},
+		{
 			name: "failed cd from known root before newline or semicolon keeps root and flags missing target",
 			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
 				absent := filepath.Join(root, "absent-dir")
