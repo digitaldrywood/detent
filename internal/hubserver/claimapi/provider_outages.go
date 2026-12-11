@@ -252,25 +252,15 @@ func (d Deps) MutateProviderOutageTenant(ctx context.Context, scope hubscope.Nat
 				response.Outage = &evaluated
 				return nil
 			}
-			observedAt := now
-			if mutation.ObservedAt != nil && !mutation.ObservedAt.IsZero() && !mutation.ObservedAt.After(now) {
-				observedAt = mutation.ObservedAt.UTC()
-			}
 			clearProbeClaim(&existing)
-			existing.LastProbeAt = observedAt
+			existing.LastProbeAt = now
 			existing.QuotaReadUnsupported = mutation.QuotaReadUnsupported
 			if existing.QuotaReadUnsupported {
 				if existing.NextProbeAt.Before(existing.ResumeAt) {
 					existing.NextProbeAt = existing.ResumeAt
 				}
 			} else {
-				existing.NextProbeAt = observedAt.Add(providercapacity.OutageProbeDelay)
-			}
-			if mutation.NextProbeAt != nil && !mutation.NextProbeAt.IsZero() {
-				existing.NextProbeAt = mutation.NextProbeAt.UTC()
-				if existing.QuotaReadUnsupported && existing.NextProbeAt.Before(existing.ResumeAt) {
-					existing.NextProbeAt = existing.ResumeAt
-				}
+				existing.NextProbeAt = now.Add(providercapacity.OutageProbeDelay)
 			}
 			existing.ProbeAttempts++
 			existing.LastProbeResult = cmp.Or(strings.TrimSpace(mutation.LastProbeResult), "status_unknown")

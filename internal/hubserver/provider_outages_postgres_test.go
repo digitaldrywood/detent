@@ -1551,4 +1551,87 @@ func TestProviderOutagesAndProbeRecoveryAcrossRunnersAndTenantsPostgres(t *testi
 		mutate(runnerA1, tracker.ProviderOutageMutation{Action: "clear", ScopeFilter: scope.BackendID}, http.StatusOK)
 	})
 
+	t.Run("observe status uses hub clock even when runner clock is ahead", func(t *testing.T) {
+		scope := providercapacity.OutageScope{BackendID: "metered-clock-skew", BackendKind: "codex", Provider: "openai"}
+		mutate := func(runner runnerFixture, request tracker.ProviderOutageMutation, status int) tracker.ProviderOutageMutationResponse {
+			t.Helper()
+			request.Scope = scope
+			rec := performHubAPIRequest(t, tenantA.service, http.MethodPost, tenantA.base+"/provider-outages", runner.redemption.Credential, request)
+			requireNativeStatus(t, rec, status)
+			var response tracker.ProviderOutageMutationResponse
+			if status == http.StatusOK {
+				decodeHubResponse(t, rec, &response)
+			}
+			return response
+		}
+		resetAt := getNow().Add(30 * time.Minute)
+		report := mutate(runnerA1, tracker.ProviderOutageMutation{
+			Action:    "report",
+			Kind:      "usage_limit",
+			ErrorType: "usage_limit",
+			Billing:   "metered",
+			Reason:    "metered quota exhausted",
+			ResetAt:   &resetAt,
+		}, http.StatusOK)
+		if report.Outage == nil {
+			t.Fatal("initial metered outage was nil")
+		}
+
+		// Advance Hub clock to the first live-status read deadline.
+		obsHubNow := report.Outage.NextProbeAt
+		setNow(obsHubNow)
+
+		// Runner A1's local clock is 15 minutes ahead of Hub time and sends skewed ObservedAt and NextProbeAt.
+		skewedRunnerNow := obsHubNow.Add(15 * time.Minute)
+		skewedNextProbeAt := skewedRunnerNow.Add(providercapacity.OutageProbeDelay)
+		detectedAt := report.Outage.DetectedAt
+		attempts := report.Outage.ProbeAttempts
+		updatedAt := report.Outage.UpdatedAt
+		obsResp := mutate(runnerA1, tracker.ProviderOutageMutation{
+			Action:                "observe_status",
+			ObservedAt:            &skewedRunnerNow,
+			NextProbeAt:           &skewedNextProbeAt,
+			QuotaReadUnsupported:  false,
+			LastProbeResult:       "status_exhausted",
+			LastProbeDetail:       "still exhausted",
+			ExpectedDetectedAt:    &detectedAt,
+			ExpectedProbeAttempts: &attempts,
+			ExpectedUpdatedAt:     &updatedAt,
+		}, http.StatusOK)
+		wantNext := obsHubNow.Add(providercapacity.OutageProbeDelay)
+		if obsResp.Outage == nil || !obsResp.Outage.LastProbeAt.Equal(obsHubNow) || !obsResp.Outage.NextProbeAt.Equal(wantNext) {
+			t.Fatalf("observe_status response = %+v, want LastProbeAt=%s NextProbeAt=%s (Hub + 5m, not skewed %s)", obsResp.Outage, obsHubNow, wantNext, skewedNextProbeAt)
+		}
+
+		// Replacement runner A2 reads from PostgreSQL and sees the next read due 5 minutes after the observation on Hub time.
+		var replacement tracker.ProviderOutageList
+		decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &replacement)
+		var found *providercapacity.Outage
+		for i := range replacement.Items {
+			if replacement.Items[i].Scope == scope {
+				found = &replacement.Items[i]
+				break
+			}
+		}
+		if found == nil || !found.LastProbeAt.Equal(obsHubNow) || !found.NextProbeAt.Equal(wantNext) || found.ProbeAttempts != 1 || found.LastProbeResult != "status_exhausted" {
+			t.Fatalf("replacement read after skewed observe_status = %+v, want LastProbeAt=%s NextProbeAt=%s attempt 1 status_exhausted", found, obsHubNow, wantNext)
+		}
+
+		// Five minutes later on the Hub clock, the next status read is due on the replacement runner.
+		setNow(wantNext)
+		var dueList tracker.ProviderOutageList
+		decodeHubResponse(t, performHubAPIRequest(t, tenantA.service, http.MethodGet, tenantA.base+"/provider-outages", runnerA2.redemption.Credential, nil), &dueList)
+		var due *providercapacity.Outage
+		for i := range dueList.Items {
+			if dueList.Items[i].Scope == scope {
+				due = &dueList.Items[i]
+				break
+			}
+		}
+		if due == nil || !due.NextProbeAt.Equal(wantNext) || due.NextProbeAt.After(dueList.ServerTime) {
+			t.Fatalf("replacement read at Hub + 5m = %+v (server_time=%s), want NextProbeAt=%s due", due, dueList.ServerTime, wantNext)
+		}
+		mutate(runnerA1, tracker.ProviderOutageMutation{Action: "clear", ScopeFilter: scope.BackendID}, http.StatusOK)
+	})
+
 }

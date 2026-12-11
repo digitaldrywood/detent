@@ -127,20 +127,21 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 			eval := outage.EvaluateProbe(now)
 			return tracker.ProviderOutageMutationResponse{Outage: &eval, ServerTime: now}, nil
 		}
-		observedAt := now
-		if mutation.ObservedAt != nil && !mutation.ObservedAt.IsZero() {
-			observedAt = mutation.ObservedAt.UTC()
-		}
+		outage.ProbeClaimID = ""
 		outage.ProbeIssueID = ""
 		outage.ProbeRunnerID = ""
 		outage.ProbeLeaseID = ""
 		outage.ProbeFencingToken = 0
 		outage.ProbeClaimedAt = time.Time{}
 		outage.ProbeExpiresAt = time.Time{}
-		outage.LastProbeAt = observedAt
+		outage.LastProbeAt = now
 		outage.QuotaReadUnsupported = mutation.QuotaReadUnsupported
-		if mutation.NextProbeAt != nil && !mutation.NextProbeAt.IsZero() {
-			outage.NextProbeAt = mutation.NextProbeAt.UTC()
+		if outage.QuotaReadUnsupported {
+			if outage.NextProbeAt.Before(outage.ResumeAt) {
+				outage.NextProbeAt = outage.ResumeAt
+			}
+		} else {
+			outage.NextProbeAt = now.Add(providercapacity.OutageProbeDelay)
 		}
 		outage.ProbeAttempts++
 		outage.LastProbeResult = mutation.LastProbeResult
@@ -205,6 +206,40 @@ func (m *memoryHubProviderOutageScheduling) MutateProviderOutage(_ context.Conte
 		m.outages[key] = outage
 		claimed := outage.EvaluateProbe(now)
 		return tracker.ProviderOutageMutationResponse{Outage: &claimed, ServerTime: now}, nil
+	case "release_probe":
+		outage, ok := m.outages[key]
+		if !ok || !outage.ProbeClaimActive(now) {
+			return tracker.ProviderOutageMutationResponse{}, errors.New("provider_probe_stale")
+		}
+		if outage.ProbeLeaseID != "" {
+			if string(mutation.LeaseID) != outage.ProbeLeaseID || mutation.FencingToken != outage.ProbeFencingToken {
+				return tracker.ProviderOutageMutationResponse{}, errors.New("provider_probe_stale")
+			}
+			if mutation.ProbeClaimID != "" && mutation.ProbeClaimID != outage.ProbeClaimID {
+				return tracker.ProviderOutageMutationResponse{}, errors.New("provider_probe_stale")
+			}
+		} else {
+			if mutation.LeaseID != "" || mutation.FencingToken != 0 ||
+				mutation.ProbeIssueID == "" || mutation.ProbeIssueID != outage.ProbeIssueID ||
+				mutation.ProbeAttempt <= 0 || mutation.ProbeAttempt != outage.ProbeAttempts ||
+				mutation.ProbeClaimID == "" || mutation.ProbeClaimID != outage.ProbeClaimID {
+				return tracker.ProviderOutageMutationResponse{}, errors.New("provider_probe_stale")
+			}
+		}
+		outage.ProbeClaimID = ""
+		outage.ProbeIssueID = ""
+		outage.ProbeRunnerID = ""
+		outage.ProbeLeaseID = ""
+		outage.ProbeFencingToken = 0
+		outage.ProbeClaimedAt = time.Time{}
+		outage.ProbeExpiresAt = time.Time{}
+		if !outage.ResumeAt.IsZero() && outage.ResumeAt.After(now) {
+			outage.NextProbeAt = now
+		}
+		outage.UpdatedAt = now
+		m.outages[key] = outage
+		eval := outage.EvaluateProbe(now)
+		return tracker.ProviderOutageMutationResponse{Outage: &eval, ServerTime: now}, nil
 	case "recover":
 		if m.onRecover != nil {
 			if err := m.onRecover(key, mutation); err != nil {
@@ -520,13 +555,15 @@ func TestReplacementValidatorUsesHubOutageDecision(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name          string
-		firstReadFail bool
-		claimed       bool
-		providerOnly  bool
+		name             string
+		firstReadFail    bool
+		claimed          bool
+		providerOnly     bool
+		subscriptionDone bool
 	}{
 		{name: "provider-only outage waits then claims when due", providerOnly: true},
 		{name: "unavailable snapshot then active probe blocks both launches", firstReadFail: true, claimed: true},
+		{name: "subscription usage limit finalizes claimed http 503 probe", subscriptionDone: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			current := time.Date(2026, 12, 9, 6, 0, 0, 0, time.UTC)
@@ -549,6 +586,19 @@ func TestReplacementValidatorUsesHubOutageDecision(t *testing.T) {
 				hub.onList = func() error { return errors.New("outage list unavailable") }
 			}
 			validator := &backendCapacityTestValidator{requests: make(chan ValidatorRequest, 2)}
+			if tc.subscriptionDone {
+				resetAt := deadline.Add(30 * time.Minute)
+				validator.err = backendcapacity.NewError(
+					scope,
+					backendcapacity.Details{
+						Type:    backendcapacity.ErrorTypeUsageLimit,
+						Kind:    "usage_limit",
+						Reason:  "subscription usage limit reached",
+						ResetAt: &resetAt,
+					},
+					errors.New("subscription usage limit"),
+				)
+			}
 			cfg := normalizeConfig(Config{ActiveStates: []string{"Todo", "In Progress"}})
 			replacement := &Orchestrator{
 				cfg: cfg, scheduling: hub, validator: validator,
@@ -588,6 +638,26 @@ func TestReplacementValidatorUsesHubOutageDecision(t *testing.T) {
 			case event := <-replacement.validatorCapacityEvents:
 				if event.Scope != backendcapacity.Scope(outageScope) || event.ProbeAttempt != wantAttempts {
 					t.Fatalf("validator completion = %+v, want claimed scope and attempt %d", event, wantAttempts)
+				}
+				if tc.subscriptionDone {
+					replacement.handleValidatorCapacityEvent(&state, event)
+					current = deadline.Add(time.Minute)
+					second := &Orchestrator{
+						cfg:               cfg,
+						scheduling:        hub,
+						validatorCapacity: backendCapacityTestController{scope: scope},
+						now:               clock,
+					}
+					secondState := newState(cfg)
+					second.refreshBackendCapacity(t.Context(), &secondState, current)
+					recovered := secondState.BackendOutages[key]
+					if recovered.Kind != "http_503" {
+						t.Fatalf("second runner outage kind = %q, want http_503", recovered.Kind)
+					}
+					eligible, _, reason, _ := recovered.ProbeDecision(current)
+					if recovered.ProbeClaimID != "" || recovered.ProbeIssueID != "" || reason == "probe_claimed" || !eligible {
+						t.Fatalf("second runner before expiry = %+v (eligible=%t reason=%q), want finalized unclaimed eligible probe", recovered, eligible, reason)
+					}
 				}
 			default:
 				t.Fatal("validator did not report its claimed probe completion")
@@ -1132,8 +1202,12 @@ func TestReportAndStatusObservationRequireHubConfirmationAndMatchFreshRunner(t *
 						outage := hub.outages[key]
 						outage.LastProbeAt = now
 						outage.QuotaReadUnsupported = mutation.QuotaReadUnsupported
-						if mutation.NextProbeAt != nil {
-							outage.NextProbeAt = mutation.NextProbeAt.UTC()
+						if outage.QuotaReadUnsupported {
+							if outage.NextProbeAt.Before(outage.ResumeAt) {
+								outage.NextProbeAt = outage.ResumeAt
+							}
+						} else {
+							outage.NextProbeAt = now.Add(providercapacity.OutageProbeDelay)
 						}
 						outage.ProbeAttempts++
 						outage.LastProbeResult = mutation.LastProbeResult
@@ -1203,6 +1277,65 @@ func TestReportAndStatusObservationRequireHubConfirmationAndMatchFreshRunner(t *
 				}
 			})
 		}
+
+		t.Run("skewed_runner_clock_exhausted_observation_uses_hub_time", func(t *testing.T) {
+			t.Parallel()
+			hubNow := baseTime
+			hubClock := func() time.Time { return hubNow }
+			skew := 15 * time.Minute
+			skewedRunnerClock := func() time.Time { return hubNow.Add(skew) }
+			var observedMutation tracker.ProviderOutageMutation
+			hub := &memoryHubProviderOutageScheduling{
+				now:     hubClock,
+				outages: map[string]providercapacity.Outage{},
+				onObserve: func(_ string, mutation tracker.ProviderOutageMutation) error {
+					observedMutation = mutation
+					return nil
+				},
+			}
+			controller := backendCapacityTestController{
+				scope: scope,
+				read: func(context.Context, backendcapacity.Scope, time.Time) (runpkg.CapacityObservation, error) {
+					return runpkg.CapacityObservation{
+						Status: runpkg.CapacityStatus{
+							Available: false,
+							Exhausted: true,
+							Detail:    "still exhausted",
+						},
+					}, nil
+				},
+			}
+			orig := &Orchestrator{
+				cfg:                meteredCfg,
+				scheduling:         hub,
+				capacityController: controller,
+				capacityReader:     controller,
+				now:                skewedRunnerClock,
+			}
+			origState := newState(meteredCfg)
+			capacityErr, _ := backendcapacity.As(backendcapacity.NewError(
+				scope,
+				backendcapacity.Details{Type: backendcapacity.ErrorTypeUsageLimit, Kind: "usage_limit", Reason: "metered quota", ResetAt: &resetAt},
+				errors.New("metered quota exhausted"),
+			))
+			recorded := orig.registerBackendOutage(t.Context(), &origState, capacityErr, skewedRunnerClock(), false)
+
+			// Advance Hub clock to the first live-status read deadline; runner clock stays 15m ahead.
+			hubNow = recorded.NextProbeAt
+			orig.refreshBackendCapacity(t.Context(), &origState, skewedRunnerClock())
+
+			if observedMutation.Action != "observe_status" || observedMutation.ObservedAt != nil || observedMutation.NextProbeAt != nil {
+				t.Fatalf("observe_status mutation = %+v, want nil runner-clock ObservedAt/NextProbeAt", observedMutation)
+			}
+			wantNext := hubNow.Add(backendCapacityProbeDelay)
+			fresh := &Orchestrator{cfg: meteredCfg, scheduling: hub, capacityController: controller, now: hubClock}
+			freshState := newState(meteredCfg)
+			fresh.refreshBackendCapacity(t.Context(), &freshState, hubClock())
+			got := freshState.BackendOutages[scope.Key()]
+			if !got.LastProbeAt.Equal(hubNow) || !got.NextProbeAt.Equal(wantNext) {
+				t.Fatalf("replacement outage after skewed observe_status = %+v, want LastProbeAt=%s NextProbeAt=%s", got, hubNow, wantNext)
+			}
+		})
 	})
 }
 

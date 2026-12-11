@@ -512,13 +512,9 @@ func (o *Orchestrator) refreshBackendCapacity(ctx context.Context, state *State,
 			outage.LastProbeDetail = "provider capacity read unavailable"
 		}
 		if client := o.providerOutageClient(); client != nil && !isGitHubCapacityOutage(outage) {
-			observedAt := now
-			nextProbeAt := outage.NextProbeAt
 			mutation := tracker.ProviderOutageMutation{
 				Action:               "observe_status",
 				Scope:                providerScopeFromBackend(outage.Scope),
-				ObservedAt:           &observedAt,
-				NextProbeAt:          &nextProbeAt,
 				QuotaReadUnsupported: outage.QuotaReadUnsupported,
 				LastProbeResult:      outage.LastProbeResult,
 				LastProbeDetail:      outage.LastProbeDetail,
@@ -760,6 +756,9 @@ func (o *Orchestrator) handleValidatorCapacityEvent(state *State, event validato
 	}
 	if event.CapacityErr != nil {
 		if o.cfg.subscriptionBilling() && event.CapacityErr.Details.Type == backendcapacity.ErrorTypeUsageLimit {
+			if event.CapacityProbe {
+				o.releaseBackendCapacityProbe(context.Background(), state, probeRunning)
+			}
 			return
 		}
 		if event.CapacityErr.Details.Type == backendcapacity.ErrorTypeTransientOverload {
