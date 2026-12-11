@@ -206,15 +206,30 @@ func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 				if recovery.Attempts[0].Handoff.ExternalEffect != "pr_create" || recovery.Attempts[0].Handoff.EffectState != "pending" {
 					t.Fatalf("Hub handoff %+v disagrees with local handoff %+v", recovery.Attempts[0].Handoff, e.data.Handoff)
 				}
+				emptyEffectCheckpoint := checkpoint
+				emptyEffectCheckpoint.EffectID = ""
+				seqBeforeEmpty := e.data.Sequence
+				emptyCalls := 0
+				e.SetPublicationSource(func(_ context.Context, _ tracker.ChangeVersion, _ workspace.LandOptions) (workspace.GitHubPublication, error) {
+					emptyCalls++
+					return workspace.GitHubPublication{}, errors.New("should not invoke publisher on empty EffectID")
+				})
+				if emptyErr := e.ReconcilePublication(t.Context(), emptyEffectCheckpoint); !errors.Is(emptyErr, runner.ErrNativeRecoveryRequired) || emptyCalls != 0 || e.data.Sequence != seqBeforeEmpty {
+					t.Fatalf("empty EffectID at pr_create/pending = %v (calls=%d seq=%d want %d), want ErrNativeRecoveryRequired with 0 calls and unchanged sequence", emptyErr, emptyCalls, e.data.Sequence, seqBeforeEmpty)
+				}
 				otherBranch := unresolved
 				otherBranch.Branch = "detent/other-branch"
 				otherCheckpoint := checkpoint
 				otherCheckpoint.EffectID = otherBranch.EffectID("git_push")
 				seqBeforeMismatch := e.data.Sequence
+				mismatchCalls := 0
+				var mismatchEffectErr error
 				e.SetPublicationSource(func(ctx context.Context, version tracker.ChangeVersion, opts workspace.LandOptions) (workspace.GitHubPublication, error) {
+					mismatchCalls++
 					pub := workspace.GitHubPublication{Repository: nativeChangeRepository, BaseRef: "main", HeadSHA: version.HeadSHA, Branch: "detent/test", External: tracker.ChangeExternalReference{Provider: "github", ID: "42", URL: nativeChangeRepository + "/pull/42"}}
 					if opts.PublicationEffect != nil {
 						if err := opts.PublicationEffect(ctx, "git_push", "confirmed", pub); err != nil {
+							mismatchEffectErr = err
 							return workspace.GitHubPublication{}, err
 						}
 						if err := opts.PublicationEffect(ctx, "pr_create", "confirmed", pub); err != nil {
@@ -223,8 +238,8 @@ func TestNativeExecutionReconcilePublicationCommittedAndMoved(t *testing.T) {
 					}
 					return pub, nil
 				})
-				if mismatchErr := e.ReconcilePublication(t.Context(), otherCheckpoint); !errors.Is(mismatchErr, runner.ErrNativeRecoveryRequired) || e.data.Sequence != seqBeforeMismatch {
-					t.Fatalf("different branch at pr_create/pending = %v (seq=%d want %d), want ErrNativeRecoveryRequired with unchanged sequence", mismatchErr, e.data.Sequence, seqBeforeMismatch)
+				if mismatchErr := e.ReconcilePublication(t.Context(), otherCheckpoint); !errors.Is(mismatchErr, runner.ErrNativeRecoveryRequired) || mismatchCalls != 1 || !errors.Is(mismatchEffectErr, runner.ErrNativeRecoveryRequired) || e.data.Sequence != seqBeforeMismatch {
+					t.Fatalf("different branch at pr_create/pending = %v (calls=%d effectErr=%v seq=%d want %d), want stateless callback fence refusal with unchanged sequence", mismatchErr, mismatchCalls, mismatchEffectErr, e.data.Sequence, seqBeforeMismatch)
 				}
 				if e.data.Handoff == nil || e.data.Handoff.ExternalEffect != "pr_create" || e.data.Handoff.EffectState != "pending" {
 					t.Fatalf("mismatched replay altered local pending PR handoff to %+v", e.data.Handoff)

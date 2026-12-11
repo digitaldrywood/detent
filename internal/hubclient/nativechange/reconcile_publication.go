@@ -14,8 +14,8 @@ func (e *nativeExecution) ReconcilePublication(ctx context.Context, checkpoint t
 	if err := e.Validate(ctx); err != nil {
 		return err
 	}
-	if !checkpoint.UncertainForgeEffect() || checkpoint.Change == nil || checkpoint.Change.ChangeID == "" || checkpoint.Change.VersionID == "" || checkpoint.HeadSHA == "" {
-		return fmt.Errorf("%w: uncertain publication requires change version and head identity", runner.ErrNativeRecoveryRequired)
+	if !checkpoint.UncertainForgeEffect() || checkpoint.EffectID == "" || checkpoint.Change == nil || checkpoint.Change.ChangeID == "" || checkpoint.Change.VersionID == "" || checkpoint.HeadSHA == "" {
+		return fmt.Errorf("%w: uncertain publication requires effect, change version and head identity", runner.ErrNativeRecoveryRequired)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
