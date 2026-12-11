@@ -57,8 +57,14 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 	}
 	baseRef := "refs/remotes/" + remote + "/" + target
 	staging := filepath.Join(h.Root, "landing-"+info.Key)
+	stagingCreated := false
+	stagingBase := ""
 	defer func() {
-		if err := h.RemoveLandingWorktree(context.WithoutCancel(ctx), h.SourceRoot, staging); err != nil {
+		cleanupCtx := context.WithoutCancel(ctx)
+		if stagingCreated && stagingBase != "" {
+			h.detachCleanStagingWorktree(cleanupCtx, staging, stagingBase)
+		}
+		if err := h.RemoveLandingWorktree(cleanupCtx, h.SourceRoot, staging); err != nil {
 			h.Logger.Warn("landing worktree left behind", "path", staging, "error", err)
 		}
 	}()
@@ -120,11 +126,18 @@ func (h *Host) landNativeChange(ctx context.Context, info model.Info, issue Issu
 		}
 		if rejectedPush == nil {
 			_, err = runGitAt(ctx, info.Path, "worktree", "add", "--detach", staging, base)
-			if err == nil && h.RecordOwnership != nil {
-				err = h.RecordOwnership(ctx, staging)
+			if err == nil {
+				stagingCreated = true
+				stagingBase = base
+				if h.RecordOwnership != nil {
+					err = h.RecordOwnership(ctx, staging)
+				}
 			}
 		} else {
 			_, err = runGitAt(ctx, staging, "reset", "--hard", base)
+			if err == nil {
+				stagingBase = base
+			}
 		}
 		if err != nil {
 			return LandResult{}, err

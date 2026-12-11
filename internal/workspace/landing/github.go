@@ -860,17 +860,22 @@ func (h *Host) prepareGitHubLanding(ctx context.Context, info model.Info, issue 
 		return "", gate.CommandResult{}, fmt.Errorf("wait for source repository operation: %w", err)
 	}
 	staging := filepath.Join(h.Root, "landing-"+info.Key)
+	stagingCreated := false
 	defer func() {
+		cleanupCtx := context.WithoutCancel(ctx)
 		if release == nil {
 			var err error
-			release, err = h.AcquireSourceOperation(context.WithoutCancel(ctx))
+			release, err = h.AcquireSourceOperation(cleanupCtx)
 			if err != nil {
 				h.Logger.Warn("landing worktree left behind", "path", staging, "error", err)
 				return
 			}
 		}
 		defer release()
-		if err := h.RemoveLandingWorktree(context.WithoutCancel(ctx), h.SourceRoot, staging); err != nil {
+		if stagingCreated && base != "" {
+			h.detachCleanStagingWorktree(cleanupCtx, staging, base)
+		}
+		if err := h.RemoveLandingWorktree(cleanupCtx, h.SourceRoot, staging); err != nil {
 			h.Logger.Warn("landing worktree left behind", "path", staging, "error", err)
 		}
 	}()
@@ -880,6 +885,7 @@ func (h *Host) prepareGitHubLanding(ctx context.Context, info model.Info, issue 
 	if _, err := runGitAt(ctx, info.Path, "worktree", "add", "--detach", staging, base); err != nil {
 		return "", gate.CommandResult{}, fmt.Errorf("add landing validation worktree: %w", err)
 	}
+	stagingCreated = true
 	if h.RecordOwnership != nil {
 		if err := h.RecordOwnership(ctx, staging); err != nil {
 			return "", gate.CommandResult{}, err

@@ -389,8 +389,14 @@ func (h *Host) LandChange(ctx context.Context, info model.Info, issue Issue, opt
 	}
 
 	staging := filepath.Join(h.Root, "landing-"+normalized.Key)
+	stagingCreated := false
+	stagingBase := ""
 	defer func() {
-		if err := h.RemoveLandingWorktree(context.WithoutCancel(ctx), h.SourceRoot, staging); err != nil {
+		cleanupCtx := context.WithoutCancel(ctx)
+		if stagingCreated && stagingBase != "" {
+			h.detachCleanStagingWorktree(cleanupCtx, staging, stagingBase)
+		}
+		if err := h.RemoveLandingWorktree(cleanupCtx, h.SourceRoot, staging); err != nil {
 			h.Logger.Warn("landing worktree left behind", "path", staging, "error", err)
 		}
 	}()
@@ -400,6 +406,8 @@ func (h *Host) LandChange(ctx context.Context, info model.Info, issue Issue, opt
 	if _, err := runGitAt(ctx, normalized.Path, "worktree", "add", "--detach", staging, targetHead); err != nil {
 		return LandResult{}, fmt.Errorf("add landing worktree: %w", err)
 	}
+	stagingCreated = true
+	stagingBase = targetHead
 	if h.RecordOwnership != nil {
 		if err := h.RecordOwnership(ctx, staging); err != nil {
 			return LandResult{}, err
@@ -421,6 +429,7 @@ func (h *Host) LandChange(ctx context.Context, info model.Info, issue Issue, opt
 		if _, err := runGitAt(ctx, staging, "reset", "--hard", targetHead); err != nil {
 			return LandResult{}, err
 		}
+		stagingBase = targetHead
 		rebased = true
 		mergeSHA, err = h.combine(ctx, staging, method, head, targetHead, opts.Message)
 	}
@@ -613,6 +622,16 @@ func incorporatedSourceDelta(ctx context.Context, path, sourceBase, base, head s
 		return nil, err
 	}
 	return &tracker.LandingIncorporation{Objects: objects, SourceBaseSHA: sourceBase, SourceHeadSHA: head, TargetHeadSHA: base, TargetTreeSHA: strings.TrimSpace(tree), MergeTreeSHA: strings.TrimSpace(merged)}, nil
+}
+
+func (h *Host) detachCleanStagingWorktree(ctx context.Context, staging, base string) {
+	status, err := runGitAt(ctx, staging, "status", "--porcelain")
+	if err != nil || strings.TrimSpace(status) != "" {
+		return
+	}
+	if _, err := runGitAt(ctx, staging, "checkout", "--detach", base); err != nil {
+		h.Logger.Warn("landing worktree detach reset failed", "path", staging, "error", err)
+	}
 }
 
 func (h *Host) RemoveLandingWorktree(ctx context.Context, workspacePath, staging string) error {
