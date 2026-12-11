@@ -253,7 +253,28 @@ func Migrate(ctx context.Context, connection pgtransport.Connection, migrations 
 	return mapError(ctx, err)
 }
 
+type invalidMigrationIndex struct {
+	schema string
+	name   string
+}
+
 func dropInvalidMigrationIndexes(ctx context.Context, pool *sql.DB) error {
+	indexes, err := invalidMigrationIndexes(ctx, pool)
+	if err != nil {
+		return err
+	}
+	for _, index := range indexes {
+		var statement strings.Builder
+		statement.WriteString("DROP INDEX CONCURRENTLY IF EXISTS ")
+		statement.WriteString(pgx.Identifier{index.schema, index.name}.Sanitize())
+		if _, err := pool.ExecContext(ctx, statement.String()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func invalidMigrationIndexes(ctx context.Context, pool *sql.DB) (indexes []invalidMigrationIndex, err error) {
 	rows, err := pool.QueryContext(ctx, `SELECT n.nspname, c.relname
 		FROM pg_catalog.pg_index i
 		JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
@@ -273,28 +294,17 @@ func dropInvalidMigrationIndexes(ctx context.Context, pool *sql.DB) error {
 		  )
 		ORDER BY n.nspname, c.relname`, MigrationRoleName)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	type invalidIndex struct {
-		schema string
-		name   string
-	}
-	var indexes []invalidIndex
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
 	for rows.Next() {
-		var index invalidIndex
+		var index invalidMigrationIndex
 		if err := rows.Scan(&index.schema, &index.name); err != nil {
-			return errors.Join(err, rows.Close())
+			return nil, err
 		}
 		indexes = append(indexes, index)
 	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
-	}
-	for _, index := range indexes {
-		statement := "DROP INDEX CONCURRENTLY IF EXISTS " + pgx.Identifier{index.schema, index.name}.Sanitize()
-		if _, err := pool.ExecContext(ctx, statement); err != nil {
-			return err
-		}
-	}
-	return nil
+	return indexes, rows.Err()
 }
