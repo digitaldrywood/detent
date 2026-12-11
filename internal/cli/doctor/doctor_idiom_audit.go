@@ -167,27 +167,30 @@ var idiomInstructionRules = []struct {
 }
 
 var (
-	backtickSpanPattern      = regexp.MustCompile("`([^`\n]+)`")
-	scriptTokenPattern       = regexp.MustCompile(`(?:\./)?scripts/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+`)
-	makeTargetLineRegexp     = regexp.MustCompile(`^([A-Za-z0-9_.%-]+(?:\s+[A-Za-z0-9_.%-]+)*)\s*:(?:[^=]|$)`)
-	makeIncludeLineRegexp    = regexp.MustCompile(`^(?:-?include|sinclude)\s+(.+)$`)
-	fileExtensionPattern     = regexp.MustCompile(`^\.[A-Za-z][A-Za-z0-9_-]{0,9}$`)
-	clauseSplitPattern       = regexp.MustCompile(`[.!?]+(?:\s+|$)|[;,]\s+`)
-	prohibitionPrefixPattern = regexp.MustCompile(`(?i)\b(never|do not|don't|must not|avoid|forbid|forbids|forbidden|prohibit|prohibits|prohibited|deprecated|retired|removed|no longer|instead of|rather than|without|replace|replacing|migrate away)\b`)
-	deprecationSuffixPattern = regexp.MustCompile(`(?i)^[\s"'` + "`" + `)]*(?:(?:is|are|was|were|has been|have been)\s+)?(?:deprecated|retired|removed|obsolete|no longer\b)`)
-	rootFileExtensions       = map[string]bool{".md": true}
-	domainPrefixTLDs         = map[string]bool{".com": true, ".org": true, ".io": true, ".net": true, ".dev": true, ".in": true, ".edu": true, ".gov": true, ".test": true, ".local": true}
-	examplePathPrefixes      = []string{"example-org/", "owner/", "path/to/"}
-	posixShellRunners        = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true}
-	pythonShellRunners       = map[string]bool{"python": true, "python3": true}
-	nodeShellRunners         = map[string]bool{"node": true}
-	pwshShellRunners         = map[string]bool{"pwsh": true, "powershell": true}
+	backtickSpanPattern         = regexp.MustCompile("`([^`\n]+)`")
+	scriptTokenPattern          = regexp.MustCompile(`(?:\./)?scripts/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+`)
+	makeTargetLineRegexp        = regexp.MustCompile(`^([A-Za-z0-9_.%-]+(?:\s+[A-Za-z0-9_.%-]+)*)\s*:(?:[^=]|$)`)
+	makeIncludeLineRegexp       = regexp.MustCompile(`^(?:-?include|sinclude)\s+(.+)$`)
+	fileExtensionPattern        = regexp.MustCompile(`^\.[A-Za-z][A-Za-z0-9_-]{0,9}$`)
+	clauseSplitPattern          = regexp.MustCompile(`[.!?]+(?:\s+|$)|[;,]\s+`)
+	prohibitionPrefixPattern    = regexp.MustCompile(`(?i)\b(never|do not|don't|must not|avoid|forbid|forbids|forbidden|prohibit|prohibits|prohibited|deprecated|retired|removed|no longer|instead of|rather than|without|replace|replacing|migrate away)\b`)
+	conjunctionDirectivePattern = regexp.MustCompile(`(?i)\b(?:and|but|then|so)\s+(?:use|using|rely|keep|keeping|enable|enabling|park|parking|move|moving|route|routing|run|running|set|setting)\b`)
+	replaceWithPattern          = regexp.MustCompile(`(?i)\bwith\b`)
+	deprecationSuffixPattern    = regexp.MustCompile(`(?i)^[\s"'` + "`" + `)]*(?:(?:is|are|was|were|has been|have been)\s+)?(?:deprecated|retired|removed|obsolete|no longer\b)`)
+	rootFileExtensions          = map[string]bool{".md": true}
+	domainPrefixTLDs            = map[string]bool{".com": true, ".org": true, ".io": true, ".net": true, ".dev": true, ".in": true, ".edu": true, ".gov": true, ".test": true, ".local": true}
+	examplePathPrefixes         = []string{"example-org/", "owner/", "path/to/"}
+	posixShellRunners           = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true}
+	pythonShellRunners          = map[string]bool{"python": true, "python3": true}
+	nodeShellRunners            = map[string]bool{"node": true}
+	pwshShellRunners            = map[string]bool{"pwsh": true, "powershell": true}
 )
 
 type makefileInfo struct {
 	exists         bool
 	targets        map[string]bool
 	patternTargets []string
+	missingFiles   []string
 	dynamicInclude bool
 }
 
@@ -265,11 +268,11 @@ func containsActiveDeprecatedPhrase(text, phrase string) bool {
 		return false
 	}
 	for _, line := range strings.Split(text, "\n") {
-		if !strings.Contains(strings.ToLower(line), target) {
+		lowerLine := strings.ToLower(line)
+		if !strings.Contains(lowerLine, target) {
 			continue
 		}
-		for _, clause := range clauseSplitPattern.Split(line, -1) {
-			lowerClause := strings.ToLower(clause)
+		for _, lowerClause := range clauseSplitPattern.Split(lowerLine, -1) {
 			offset := 0
 			for {
 				idx := strings.Index(lowerClause[offset:], target)
@@ -278,9 +281,9 @@ func containsActiveDeprecatedPhrase(text, phrase string) bool {
 				}
 				start := offset + idx
 				end := start + len(target)
-				prefix := clause[:start]
-				suffix := clause[end:]
-				if !prohibitionPrefixPattern.MatchString(prefix) && !deprecationSuffixPattern.MatchString(suffix) {
+				prefix := lowerClause[:start]
+				suffix := lowerClause[end:]
+				if !prefixSuppressesTarget(prefix) && !deprecationSuffixPattern.MatchString(suffix) {
 					return true
 				}
 				offset = end
@@ -288,6 +291,23 @@ func containsActiveDeprecatedPhrase(text, phrase string) bool {
 		}
 	}
 	return false
+}
+
+func prefixSuppressesTarget(prefix string) bool {
+	matches := prohibitionPrefixPattern.FindAllStringIndex(prefix, -1)
+	if len(matches) == 0 {
+		return false
+	}
+	last := matches[len(matches)-1]
+	matchedWord := strings.ToLower(prefix[last[0]:last[1]])
+	tail := prefix[last[1]:]
+	if (matchedWord == "replace" || matchedWord == "replacing") && replaceWithPattern.MatchString(tail) {
+		return false
+	}
+	if conjunctionDirectivePattern.MatchString(tail) {
+		return false
+	}
+	return true
 }
 
 func resolveExistingSourceRoot(project globalconfig.Project, cfg workflowconfig.Config) string {
@@ -722,62 +742,80 @@ func auditCommandReference(ctx context.Context, source, field, command, sourceRo
 	var findings []IdiomFinding
 	currentDir := sourceRoot
 	dirKnown := true
-	for _, segment := range splitShellCommandSegments(trimmed) {
-		fields := WorkflowCommandFields(segment)
-		execIdx := workflowExecutableIndex(fields)
-		if execIdx < 0 || execIdx >= len(fields) {
-			continue
-		}
-		executable := fields[execIdx]
-		args := fields[execIdx+1:]
-
-		if executable == "cd" {
-			currentDir, dirKnown = applyShellCD(currentDir, dirKnown, args)
-			continue
+	for _, pipeline := range splitShellCommandLists(trimmed) {
+		if len(pipeline) == 1 {
+			fields := WorkflowCommandFields(pipeline[0])
+			execIdx := workflowExecutableIndex(fields)
+			if execIdx >= 0 && execIdx < len(fields) && fields[execIdx] == "cd" {
+				currentDir, dirKnown = applyShellCD(currentDir, dirKnown, fields[execIdx+1:])
+				continue
+			}
 		}
 		if !dirKnown {
 			continue
 		}
+		for _, segment := range pipeline {
+			fields := WorkflowCommandFields(segment)
+			execIdx := workflowExecutableIndex(fields)
+			if execIdx < 0 || execIdx >= len(fields) {
+				continue
+			}
+			executable := fields[execIdx]
+			args := fields[execIdx+1:]
+			if executable == "cd" {
+				continue
+			}
 
-		if makeExecutable(executable) {
-			inv := parseMakeInvocation(currentDir, args)
-			if len(inv.targets) == 0 {
-				continue
-			}
-			info := cachedMakefileInfo(ctx, makefileCache, sourceRoot, inv.dir, inv.files)
-			if !info.exists {
-				findings = append(findings, IdiomFinding{
-					Category: idiomCategoryGate,
-					Source:   source,
-					Issue:    fmt.Sprintf("%s invokes %q but no Makefile exists in %s", field, segment, inv.dir),
-					Hint:     fmt.Sprintf("Add a Makefile defining %s or update %s in %s to reference an existing script.", strings.Join(inv.targets, ", "), field, source),
-				})
-				continue
-			}
-			for _, target := range inv.targets {
-				if !info.hasTarget(target) {
+			if makeExecutable(executable) {
+				inv := parseMakeInvocation(currentDir, args)
+				if len(inv.targets) == 0 && len(inv.files) == 0 {
+					continue
+				}
+				info := cachedMakefileInfo(ctx, makefileCache, sourceRoot, inv.dir, inv.files)
+				for _, missingFile := range info.missingFiles {
 					findings = append(findings, IdiomFinding{
 						Category: idiomCategoryGate,
 						Source:   source,
-						Issue:    fmt.Sprintf("%s references missing Makefile target %q", field, target),
-						Hint:     fmt.Sprintf("Define target %q in Makefile or update %s in %s.", target, field, source),
+						Issue:    fmt.Sprintf("%s references missing Makefile %q", field, missingFile),
+						Hint:     fmt.Sprintf("Create %s or update %s in %s.", missingFile, field, source),
 					})
 				}
+				if !info.exists {
+					if len(info.missingFiles) == 0 && len(inv.targets) > 0 {
+						findings = append(findings, IdiomFinding{
+							Category: idiomCategoryGate,
+							Source:   source,
+							Issue:    fmt.Sprintf("%s invokes %q but no Makefile exists in %s", field, segment, inv.dir),
+							Hint:     fmt.Sprintf("Add a Makefile defining %s or update %s in %s to reference an existing script.", strings.Join(inv.targets, ", "), field, source),
+						})
+					}
+					continue
+				}
+				for _, target := range inv.targets {
+					if !info.hasTarget(target) {
+						findings = append(findings, IdiomFinding{
+							Category: idiomCategoryGate,
+							Source:   source,
+							Issue:    fmt.Sprintf("%s references missing Makefile target %q", field, target),
+							Hint:     fmt.Sprintf("Define target %q in Makefile or update %s in %s.", target, field, source),
+						})
+					}
+				}
+				continue
 			}
-			continue
-		}
 
-		scriptPath := commandScriptTarget(executable, args)
-		if scriptPath == "" {
-			continue
-		}
-		if !repoRelativePathExists(currentDir, scriptPath) {
-			findings = append(findings, IdiomFinding{
-				Category: idiomCategoryGate,
-				Source:   source,
-				Issue:    fmt.Sprintf("%s references missing script %q", field, scriptPath),
-				Hint:     fmt.Sprintf("Create %s or update %s in %s to point to an existing script.", scriptPath, field, source),
-			})
+			scriptPath := commandScriptTarget(executable, args)
+			if scriptPath == "" {
+				continue
+			}
+			if !repoRelativePathExists(currentDir, scriptPath) {
+				findings = append(findings, IdiomFinding{
+					Category: idiomCategoryGate,
+					Source:   source,
+					Issue:    fmt.Sprintf("%s references missing script %q", field, scriptPath),
+					Hint:     fmt.Sprintf("Create %s or update %s in %s to point to an existing script.", scriptPath, field, source),
+				})
+			}
 		}
 	}
 	return findings
@@ -795,68 +833,86 @@ func auditWorkflowPromptCommands(ctx context.Context, prompt, sourceRoot string,
 		}
 		currentDir := sourceRoot
 		dirKnown := true
-		for _, segment := range splitShellCommandSegments(span) {
-			fields := WorkflowCommandFields(segment)
-			execIdx := workflowExecutableIndex(fields)
-			if execIdx < 0 || execIdx >= len(fields) {
-				continue
-			}
-			executable := fields[execIdx]
-			args := fields[execIdx+1:]
-
-			if executable == "cd" {
-				currentDir, dirKnown = applyShellCD(currentDir, dirKnown, args)
-				continue
+		for _, pipeline := range splitShellCommandLists(span) {
+			if len(pipeline) == 1 {
+				fields := WorkflowCommandFields(pipeline[0])
+				execIdx := workflowExecutableIndex(fields)
+				if execIdx >= 0 && execIdx < len(fields) && fields[execIdx] == "cd" {
+					currentDir, dirKnown = applyShellCD(currentDir, dirKnown, fields[execIdx+1:])
+					continue
+				}
 			}
 			if !dirKnown {
 				continue
 			}
+			for _, segment := range pipeline {
+				fields := WorkflowCommandFields(segment)
+				execIdx := workflowExecutableIndex(fields)
+				if execIdx < 0 || execIdx >= len(fields) {
+					continue
+				}
+				executable := fields[execIdx]
+				args := fields[execIdx+1:]
+				if executable == "cd" {
+					continue
+				}
 
-			if makeExecutable(executable) {
-				inv := parseMakeInvocation(currentDir, args)
-				if len(inv.targets) > 0 {
-					info := cachedMakefileInfo(ctx, makefileCache, sourceRoot, inv.dir, inv.files)
-					if !info.exists {
-						findings = append(findings, IdiomFinding{
-							Category: idiomCategoryGate,
-							Source:   "WORKFLOW.md",
-							Issue:    fmt.Sprintf("references %q but no Makefile exists in %s", segment, inv.dir),
-							Hint:     fmt.Sprintf("Add a Makefile defining %s or update the command in WORKFLOW.md.", strings.Join(inv.targets, ", ")),
-						})
-					} else {
-						for _, target := range inv.targets {
-							if !info.hasTarget(target) {
+				if makeExecutable(executable) {
+					inv := parseMakeInvocation(currentDir, args)
+					if len(inv.targets) > 0 || len(inv.files) > 0 {
+						info := cachedMakefileInfo(ctx, makefileCache, sourceRoot, inv.dir, inv.files)
+						for _, missingFile := range info.missingFiles {
+							findings = append(findings, IdiomFinding{
+								Category: idiomCategoryGate,
+								Source:   "WORKFLOW.md",
+								Issue:    fmt.Sprintf("references missing Makefile %q in %q", missingFile, span),
+								Hint:     fmt.Sprintf("Create %s or update the command in WORKFLOW.md.", missingFile),
+							})
+						}
+						if !info.exists {
+							if len(info.missingFiles) == 0 && len(inv.targets) > 0 {
 								findings = append(findings, IdiomFinding{
 									Category: idiomCategoryGate,
 									Source:   "WORKFLOW.md",
-									Issue:    fmt.Sprintf("references missing Makefile target %q in %q", target, span),
-									Hint:     fmt.Sprintf("Define target %q in Makefile or update the command in WORKFLOW.md.", target),
+									Issue:    fmt.Sprintf("references %q but no Makefile exists in %s", segment, inv.dir),
+									Hint:     fmt.Sprintf("Add a Makefile defining %s or update the command in WORKFLOW.md.", strings.Join(inv.targets, ", ")),
 								})
+							}
+						} else {
+							for _, target := range inv.targets {
+								if !info.hasTarget(target) {
+									findings = append(findings, IdiomFinding{
+										Category: idiomCategoryGate,
+										Source:   "WORKFLOW.md",
+										Issue:    fmt.Sprintf("references missing Makefile target %q in %q", target, span),
+										Hint:     fmt.Sprintf("Define target %q in Makefile or update the command in WORKFLOW.md.", target),
+									})
+								}
 							}
 						}
 					}
 				}
-			}
-			if scriptPath := promptCommandScriptTarget(executable, args); scriptPath != "" && !repoRelativePathExists(currentDir, scriptPath) {
-				findings = append(findings, IdiomFinding{
-					Category: idiomCategoryGate,
-					Source:   "WORKFLOW.md",
-					Issue:    fmt.Sprintf("references missing script %q", scriptPath),
-					Hint:     fmt.Sprintf("Add %s or update the script reference in WORKFLOW.md.", scriptPath),
-				})
-			}
-			for _, script := range scriptTokenPattern.FindAllString(segment, -1) {
-				cleanScript := strings.TrimPrefix(script, "./")
-				if containsTemplatePlaceholder(cleanScript) {
-					continue
-				}
-				if !repoRelativePathExists(currentDir, cleanScript) {
+				if scriptPath := promptCommandScriptTarget(executable, args); scriptPath != "" && !repoRelativePathExists(currentDir, scriptPath) {
 					findings = append(findings, IdiomFinding{
 						Category: idiomCategoryGate,
 						Source:   "WORKFLOW.md",
-						Issue:    fmt.Sprintf("references missing script %q", cleanScript),
-						Hint:     fmt.Sprintf("Add %s or update the script reference in WORKFLOW.md.", cleanScript),
+						Issue:    fmt.Sprintf("references missing script %q", scriptPath),
+						Hint:     fmt.Sprintf("Add %s or update the script reference in WORKFLOW.md.", scriptPath),
 					})
+				}
+				for _, script := range scriptTokenPattern.FindAllString(segment, -1) {
+					cleanScript := strings.TrimPrefix(script, "./")
+					if containsTemplatePlaceholder(cleanScript) {
+						continue
+					}
+					if !repoRelativePathExists(currentDir, cleanScript) {
+						findings = append(findings, IdiomFinding{
+							Category: idiomCategoryGate,
+							Source:   "WORKFLOW.md",
+							Issue:    fmt.Sprintf("references missing script %q", cleanScript),
+							Hint:     fmt.Sprintf("Add %s or update the script reference in WORKFLOW.md.", cleanScript),
+						})
+					}
 				}
 			}
 		}
@@ -882,18 +938,27 @@ func applyShellCD(currentDir string, dirKnown bool, args []string) (string, bool
 	return resolveMakeDir(currentDir, target), true
 }
 
-func splitShellCommandSegments(command string) []string {
-	var segments []string
+func splitShellCommandLists(command string) [][]string {
+	var lists [][]string
+	var currentPipeline []string
 	var current strings.Builder
 	var quote rune
 	escaped := false
 
-	flush := func() {
+	flushStage := func() {
 		segment := strings.TrimSpace(current.String())
 		if segment != "" {
-			segments = append(segments, segment)
+			currentPipeline = append(currentPipeline, segment)
 		}
 		current.Reset()
+	}
+
+	flushList := func() {
+		flushStage()
+		if len(currentPipeline) > 0 {
+			lists = append(lists, currentPipeline)
+			currentPipeline = nil
+		}
 	}
 
 	runes := []rune(command)
@@ -925,26 +990,26 @@ func splitShellCommandSegments(command string) []string {
 			for i < len(runes) && runes[i] != '\n' {
 				i++
 			}
-			flush()
+			flushList()
 			continue
 		}
 		if r == ';' || r == '\n' {
-			flush()
+			flushList()
 			continue
 		}
 		if (r == '&' || r == '|') && i+1 < len(runes) && runes[i+1] == r {
-			flush()
+			flushList()
 			i++
 			continue
 		}
 		if r == '|' {
-			flush()
+			flushStage()
 			continue
 		}
 		current.WriteRune(r)
 	}
-	flush()
-	return segments
+	flushList()
+	return lists
 }
 
 func auditInstructionAlignment(ctx context.Context, workflow workflowconfig.Workflow, files []InstructionFile, sourceRoot string) []IdiomFinding {
@@ -1137,8 +1202,8 @@ type gitignoreRule struct {
 }
 
 func loadGitignoreRules(sourceRoot string) []gitignoreRule {
-	raw, err := os.ReadFile(filepath.Join(sourceRoot, ".gitignore"))
-	if err != nil {
+	raw, _, status := readConfinedRegularFile(sourceRoot, filepath.Join(sourceRoot, ".gitignore"), maxMakefileBytes)
+	if status != confinedFileOK {
 		return nil
 	}
 	var rules []gitignoreRule
@@ -1367,6 +1432,14 @@ func cachedMakefileInfo(ctx context.Context, cache map[string]makefileInfo, sour
 	return info
 }
 
+type confinedFileStatus int
+
+const (
+	confinedFileOK confinedFileStatus = iota
+	confinedFileNotExist
+	confinedFileUnverifiable
+)
+
 func readMakefileInfo(ctx context.Context, sourceRoot, dir string, explicitFiles []string) makefileInfo {
 	if len(explicitFiles) > 0 {
 		info := makefileInfo{targets: make(map[string]bool)}
@@ -1381,15 +1454,17 @@ func readMakefileInfo(ctx context.Context, sourceRoot, dir string, explicitFiles
 				info.dynamicInclude = true
 				continue
 			}
-			st, err := os.Stat(candidate)
-			if err != nil {
+			_, _, status := readConfinedRegularFile(sourceRoot, candidate, maxMakefileBytes)
+			switch status {
+			case confinedFileNotExist:
+				info.missingFiles = append(info.missingFiles, explicitFile)
 				continue
-			}
-			info.exists = true
-			if !st.Mode().IsRegular() {
+			case confinedFileUnverifiable:
+				info.exists = true
 				info.dynamicInclude = true
 				continue
 			}
+			info.exists = true
 			parseMakefileRecursive(ctx, candidate, sourceRoot, dir, 0, visited, &info)
 		}
 		return info
@@ -1404,15 +1479,15 @@ func readMakefileInfo(ctx context.Context, sourceRoot, dir string, explicitFiles
 		if !pathWithinRoot(sourceRoot, candidate) {
 			continue
 		}
-		st, err := os.Stat(candidate)
-		if err != nil {
+		_, _, status := readConfinedRegularFile(sourceRoot, candidate, maxMakefileBytes)
+		if status == confinedFileNotExist {
 			continue
 		}
 		info := makefileInfo{
 			exists:  true,
 			targets: make(map[string]bool),
 		}
-		if !st.Mode().IsRegular() {
+		if status == confinedFileUnverifiable {
 			info.dynamicInclude = true
 			return info
 		}
@@ -1437,13 +1512,11 @@ func parseMakefileRecursive(ctx context.Context, filePath, sourceRoot, baseDir s
 		return
 	}
 	visited[cleaned] = true
-	if !pathWithinRoot(sourceRoot, cleaned) {
-		info.dynamicInclude = true
-		return
-	}
-	raw, truncated, ok := readBoundedRegularFile(cleaned, maxMakefileBytes)
-	if !ok {
-		info.dynamicInclude = true
+	raw, truncated, status := readConfinedRegularFile(sourceRoot, cleaned, maxMakefileBytes)
+	if status != confinedFileOK {
+		if status == confinedFileUnverifiable {
+			info.dynamicInclude = true
+		}
 		return
 	}
 	if truncated {
@@ -1504,24 +1577,39 @@ func pathWithinRoot(root, candidate string) bool {
 	return filepath.IsLocal(rel)
 }
 
-func readBoundedRegularFile(filePath string, limit int64) ([]byte, bool, bool) {
-	st, err := os.Stat(filePath)
-	if err != nil || !st.Mode().IsRegular() {
-		return nil, false, false
+func readConfinedRegularFile(sourceRoot, filePath string, limit int64) ([]byte, bool, confinedFileStatus) {
+	if strings.TrimSpace(sourceRoot) == "" {
+		return nil, false, confinedFileUnverifiable
 	}
-	f, err := os.Open(filePath)
+	rel, err := filepath.Rel(filepath.Clean(sourceRoot), filepath.Clean(filePath))
+	if err != nil || !filepath.IsLocal(rel) {
+		return nil, false, confinedFileUnverifiable
+	}
+	root, err := os.OpenRoot(sourceRoot)
 	if err != nil {
-		return nil, false, false
+		return nil, false, confinedFileUnverifiable
+	}
+	defer root.Close()
+	f, err := root.Open(rel)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, confinedFileNotExist
+		}
+		return nil, false, confinedFileUnverifiable
 	}
 	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return nil, false, confinedFileUnverifiable
+	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return nil, false, false
+		return nil, false, confinedFileUnverifiable
 	}
 	if int64(len(data)) > limit {
-		return data[:limit], true, true
+		return data[:limit], true, confinedFileOK
 	}
-	return data, false, true
+	return data, false, confinedFileOK
 }
 
 func promptCommandScriptTarget(executable string, args []string) string {

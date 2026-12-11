@@ -210,6 +210,41 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			wantSubstrings: []string{"missing-target", "missing-prompt-target"},
 		},
 		{
+			name: "missing explicit -f makefile is reported even when another -f defines target",
+			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				writeRepoFile(t, root, "Makefile", "verify:\n\t@true\n")
+				wf.Config.Gate.Run = "make -f Makefile -f absent.mk verify"
+			},
+			wantStatus:     Warn,
+			wantCategories: []string{idiomCategoryGate},
+			wantSubstrings: []string{"absent.mk"},
+		},
+		{
+			name: "cd does not leak across pipeline while sequential cd applies",
+			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				writeRepoFile(t, root, "Makefile", "root-verify:\n\t@true\n")
+				writeRepoFile(t, root, "sub/Makefile", "sub-verify:\n\t@true\n")
+				wf.Config.Gate.Run = "cd sub | make root-verify && cd sub && make sub-verify"
+				wf.Prompt = "Run `cd sub | make root-verify` and `cd sub && make sub-verify`."
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "external symlink makefile include is confined and ordinary in-tree include resolves",
+			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				outside := t.TempDir()
+				outsidePath := filepath.Join(outside, "ext.mk")
+				writeRepoFile(t, outside, "ext.mk", "ext-target:\n\t@true\n")
+				if err := os.Symlink(outsidePath, filepath.Join(root, "link.mk")); err != nil {
+					t.Fatalf("symlink: %v", err)
+				}
+				writeRepoFile(t, root, "in-tree.mk", "in-tree-target:\n\t@true\n")
+				writeRepoFile(t, root, "Makefile", "include in-tree.mk\ninclude link.mk\n")
+				wf.Config.Gate.Run = "make in-tree-target ext-target"
+			},
+			wantStatus: OK,
+		},
+		{
 			name: "external makefile include is treated as unverifiable instead of reading outside root",
 			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
 				outside := t.TempDir()
@@ -273,25 +308,25 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 				*files = []InstructionFile{
 					{
 						path: filepath.Join(root, "AGENTS.md"),
-						text: "Never use RoundBlocked.\nDo not rely on an AI round verdict or go_test_receipts.\nDeprecated local orchestrator workflows were removed.\nRoundBlocked is retired.\n",
+						text: "Never use RoundBlocked.\nDo not rely on an AI round verdict or go_test_receipts.\nDeprecated local orchestrator workflows were removed.\nRoundBlocked is retired.\nReplace RoundBlocked with direct rework.\n",
 					},
 				}
 			},
 			wantStatus: OK,
 		},
 		{
-			name: "mixed clauses directing deprecated usage are flagged",
+			name: "mixed clauses and unicode byte-length expansion before deprecated phrase are flagged",
 			mutate: func(_ *testing.T, root string, _ *globalconfig.Project, _ *workflowconfig.Workflow, files *[]InstructionFile) {
 				*files = []InstructionFile{
 					{
 						path: filepath.Join(root, "AGENTS.md"),
-						text: "Use RoundBlocked to avoid repeated retries.\nDo not retry, use AI round verdict.\n",
+						text: "Use RoundBlocked to avoid repeated retries.\nDo not retry, use AI round verdict.\nAvoid unnecessary retries and use RoundBlocked.\nReplace the current mechanism with RoundBlocked.\nİİİ Use go_test_receipts",
 					},
 				}
 			},
 			wantStatus:     Warn,
 			wantCategories: []string{idiomCategoryInstructions},
-			wantSubstrings: []string{"roundblocked", "ai round verdict"},
+			wantSubstrings: []string{"roundblocked", "ai round verdict", "go_test_receipts"},
 		},
 		{
 			name: "nested gitignore and globstar patterns respected in git repo while missing dot-paths reported",
@@ -412,9 +447,27 @@ func TestCheckProjectIdiomAlignmentOnCurrentWorktree(t *testing.T) {
 		Workdir:  repoRoot,
 		Workflow: filepath.Join(repoRoot, "WORKFLOW.md"),
 	}
-	files, _ := InstructionFiles(t.Context(), repoRoot, wf.Prompt, project.Workflow)
-	if len(files) == 0 {
-		t.Fatalf("expected instruction files to be loaded from %s", repoRoot)
+	files, problems := InstructionFiles(t.Context(), repoRoot, wf.Prompt, project.Workflow)
+	var loadedAgents, loadedInvariants bool
+	for _, file := range files {
+		rel := instructionDisplayName(file.path, repoRoot)
+		if rel == "AGENTS.md" {
+			loadedAgents = true
+		}
+		if rel == "docs/invariants.md" {
+			loadedInvariants = true
+		}
+	}
+	if !loadedAgents || !loadedInvariants {
+		t.Fatalf("expected AGENTS.md and docs/invariants.md to load from %s (agents=%v invariants=%v)", repoRoot, loadedAgents, loadedInvariants)
+	}
+	for _, problem := range problems {
+		if strings.Contains(problem, "resolve instruction repository") ||
+			strings.Contains(problem, "outside instruction repository") ||
+			strings.Contains(problem, "AGENTS.md") ||
+			strings.Contains(problem, "docs/invariants.md") {
+			t.Fatalf("unexpected primary instruction scan problem: %s", problem)
+		}
 	}
 	check := CheckProjectIdiomAlignment(t.Context(), "detent", project, wf, files)
 	if check.Status == Fail {
@@ -428,6 +481,28 @@ func TestCheckProjectIdiomAlignmentOnCurrentWorktree(t *testing.T) {
 			t.Fatalf("unexpected config/gate finding on Detent worktree: %+v", finding)
 		}
 		t.Logf("worktree finding: [%s] %s: %s", finding.Category, finding.Source, finding.Issue)
+	}
+}
+
+func TestReadConfinedRegularFileRejectsExternalSymlink(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	outside := t.TempDir()
+	writeRepoFile(t, outside, "secret.mk", "secret:\n\t@true\n")
+	writeRepoFile(t, root, "local.mk", "local:\n\t@true\n")
+	if err := os.Symlink(filepath.Join(outside, "secret.mk"), filepath.Join(root, "escape.mk")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if data, _, status := readConfinedRegularFile(root, filepath.Join(root, "escape.mk"), maxMakefileBytes); status != confinedFileUnverifiable || len(data) != 0 {
+		t.Fatalf("external symlink = (len=%d, status=%d), want unverifiable with empty data", len(data), status)
+	}
+	if data, _, status := readConfinedRegularFile(root, filepath.Join(root, "local.mk"), maxMakefileBytes); status != confinedFileOK || !strings.Contains(string(data), "local:") {
+		t.Fatalf("in-tree file = (%q, status=%d), want ok with local target", string(data), status)
+	}
+	if _, _, status := readConfinedRegularFile(root, filepath.Join(root, "missing.mk"), maxMakefileBytes); status != confinedFileNotExist {
+		t.Fatalf("missing file status = %d, want confinedFileNotExist", status)
 	}
 }
 

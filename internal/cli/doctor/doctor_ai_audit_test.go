@@ -38,7 +38,7 @@ func TestCheckHarnessHygiene(t *testing.T) {
 			name: "prohibitions and migration notes pass cleanly",
 			cfg:  workflowconfig.Default(),
 			files: []InstructionFile{
-				{path: "AGENTS.md", text: "Never use RoundBlocked.\nDo not rely on an AI round verdict or go_test_receipts.\nRoundBlocked is deprecated.\n", bytes: 108},
+				{path: "AGENTS.md", text: "Never use RoundBlocked.\nDo not rely on an AI round verdict or go_test_receipts.\nRoundBlocked is deprecated.\nReplace RoundBlocked with direct rework.\n", bytes: 148},
 			},
 			wantStatus: OK,
 		},
@@ -46,10 +46,19 @@ func TestCheckHarnessHygiene(t *testing.T) {
 			name: "mixed clauses directing deprecated usage are still flagged",
 			cfg:  workflowconfig.Default(),
 			files: []InstructionFile{
-				{path: "AGENTS.md", text: "Use RoundBlocked to avoid repeated retries.\nDo not retry, use AI round verdict.\n", bytes: 80},
+				{path: "AGENTS.md", text: "Use RoundBlocked to avoid repeated retries.\nDo not retry, use AI round verdict.\nAvoid unnecessary retries and use RoundBlocked.\nReplace the current mechanism with RoundBlocked.\n", bytes: 175},
 			},
 			wantStatus: Warn,
 			wantDetail: []string{"roundblocked", "ai round verdict"},
+		},
+		{
+			name: "unicode byte-length expansion before matched phrase does not panic",
+			cfg:  workflowconfig.Default(),
+			files: []InstructionFile{
+				{path: "AGENTS.md", text: "İİİ Use RoundBlocked", bytes: 23},
+			},
+			wantStatus: Warn,
+			wantDetail: []string{"roundblocked"},
 		},
 		{
 			name: "deprecated round verdict and missing review backend",
