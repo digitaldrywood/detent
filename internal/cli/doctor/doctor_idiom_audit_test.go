@@ -257,6 +257,30 @@ func TestCheckProjectIdiomAlignment(t *testing.T) {
 			wantStatus: OK,
 		},
 		{
+			name: "external absolute cd remains unverifiable in both gate and workflow",
+			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				outside := t.TempDir()
+				writeRepoFile(t, outside, "Makefile", "ok:\n\t@true\n")
+				writeRepoFile(t, root, "sub/Makefile", "sub-verify:\n\t@true\n")
+				writeRepoFile(t, root, "fallback/Makefile", "other:\n\t@true\n")
+				wf.Config.Gate.Run = "cd sub || cd fallback; cd " + shellSingleQuote(outside) + " && make ok"
+				wf.Prompt = "Run `cd sub || cd fallback; cd " + shellSingleQuote(outside) + " && make ok`."
+			},
+			wantStatus: OK,
+		},
+		{
+			name: "failed absolute cd before semicolon preserves previous directory ambiguity or root",
+			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
+				absent := filepath.Join(root, "absent-dir")
+				writeRepoFile(t, root, "Makefile", "ok:\n\t@true\n")
+				writeRepoFile(t, root, "sub/Makefile", "ok:\n\t@true\n")
+				writeRepoFile(t, root, "fallback/Makefile", "other:\n\t@true\n")
+				wf.Config.Gate.Run = "cd sub || cd fallback; cd " + shellSingleQuote(absent) + "; make ok"
+				wf.Prompt = "Run `cd sub || cd fallback; cd " + shellSingleQuote(absent) + "; make ok` and `cd " + shellSingleQuote(absent) + "; make ok`."
+			},
+			wantStatus: OK,
+		},
+		{
 			name: "absolute cd after ambiguous cd re-establishes known directory",
 			mutate: func(t *testing.T, root string, _ *globalconfig.Project, wf *workflowconfig.Workflow, _ *[]InstructionFile) {
 				writeRepoFile(t, root, "sub/Makefile", "sub-verify:\n\t@true\n")

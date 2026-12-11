@@ -751,7 +751,7 @@ func auditCommandReference(ctx context.Context, source, field, command, sourceRo
 			fields := WorkflowCommandFields(item.stages[0])
 			execIdx := workflowExecutableIndex(fields)
 			if execIdx >= 0 && execIdx < len(fields) && fields[execIdx] == "cd" {
-				nextDir, nextKnown := applyShellCD(currentDir, dirKnown, fields[execIdx+1:])
+				nextDir, nextKnown := applyShellCD(sourceRoot, currentDir, dirKnown, item.sep, fields[execIdx+1:])
 				if hasPendingCD {
 					if !pendingCDKnown || !nextKnown || nextDir != pendingCDDir {
 						pendingCDKnown = false
@@ -875,7 +875,7 @@ func auditWorkflowPromptCommands(ctx context.Context, prompt, sourceRoot string,
 				fields := WorkflowCommandFields(item.stages[0])
 				execIdx := workflowExecutableIndex(fields)
 				if execIdx >= 0 && execIdx < len(fields) && fields[execIdx] == "cd" {
-					nextDir, nextKnown := applyShellCD(currentDir, dirKnown, fields[execIdx+1:])
+					nextDir, nextKnown := applyShellCD(sourceRoot, currentDir, dirKnown, item.sep, fields[execIdx+1:])
 					if hasPendingCD {
 						if !pendingCDKnown || !nextKnown || nextDir != pendingCDDir {
 							pendingCDKnown = false
@@ -999,7 +999,7 @@ func shellItemExitsOnFailure(item shellListItem) bool {
 	return fields[execIdx] == "exit" || fields[execIdx] == "return"
 }
 
-func applyShellCD(currentDir string, dirKnown bool, args []string) (string, bool) {
+func applyShellCD(sourceRoot, currentDir string, dirKnown bool, sep string, args []string) (string, bool) {
 	target := ""
 	for _, arg := range args {
 		if arg == "--" {
@@ -1014,13 +1014,41 @@ func applyShellCD(currentDir string, dirKnown bool, args []string) (string, bool
 	if target == "" || target == "-" || strings.HasPrefix(target, "~") || containsTemplatePlaceholder(target) {
 		return currentDir, false
 	}
+	var dest string
 	if filepath.IsAbs(target) {
-		return filepath.Clean(target), true
+		dest = filepath.Clean(target)
+	} else {
+		if !dirKnown {
+			return currentDir, false
+		}
+		dest = resolveMakeDir(currentDir, target)
 	}
-	if !dirKnown {
+	if !pathWithinRoot(sourceRoot, dest) {
 		return currentDir, false
 	}
-	return resolveMakeDir(currentDir, target), true
+	if sep == ";" || sep == "\n" {
+		if !confinedDirExists(sourceRoot, dest) {
+			return currentDir, dirKnown
+		}
+	}
+	return dest, true
+}
+
+func confinedDirExists(sourceRoot, candidate string) bool {
+	if strings.TrimSpace(sourceRoot) == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(sourceRoot), filepath.Clean(candidate))
+	if err != nil || !filepath.IsLocal(rel) {
+		return false
+	}
+	root, err := os.OpenRoot(sourceRoot)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	st, err := root.Stat(rel)
+	return err == nil && st.IsDir()
 }
 
 type shellListItem struct {
