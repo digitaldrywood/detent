@@ -931,12 +931,12 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 				if err := log.retain(logRotation{MaxSizeBytes: 4, MaxBackups: maxBackups}); err != nil {
 					t.Fatalf("maintenance pass retain() error = %v", err)
 				}
-				assertServiceLogText(t, path, "diagnostic stderr")
+				assertServiceLogText(t, path, "derr")
 				if scenario == "backup 1 replaced" {
 					assertServiceLogText(t, rotatedLogPath(path, 1), "replacement backup")
-					assertServiceLogText(t, rotatedLogPath(path, 2), "older")
+					assertServiceLogText(t, rotatedLogPath(path, 2), "lder")
 				} else {
-					assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
+					assertServiceLogText(t, rotatedLogPath(path, 1), "ewer")
 					assertServiceLogText(t, rotatedLogPath(path, 2), "replacement backup")
 				}
 
@@ -961,18 +961,18 @@ func TestServiceLogRetentionSkipsPathReplacedDuringSnapshot(t *testing.T) {
 				if err := restartedLog.retain(logRotation{MaxSizeBytes: 4, MaxBackups: maxBackups}); err != nil {
 					t.Fatalf("post-restart retain() error = %v", err)
 				}
-				assertServiceLogText(t, path, "diagnostic stderr-after")
+				assertServiceLogText(t, path, "fter")
 				if scenario == "backup 1 replaced" {
 					assertServiceLogText(t, rotatedLogPath(path, 1), "replacement backup")
-					assertServiceLogText(t, rotatedLogPath(path, 2), "older")
+					assertServiceLogText(t, rotatedLogPath(path, 2), "lder")
 				} else {
-					assertServiceLogText(t, rotatedLogPath(path, 1), "newer")
+					assertServiceLogText(t, rotatedLogPath(path, 1), "ewer")
 					assertServiceLogText(t, rotatedLogPath(path, 2), "replacement backup")
 				}
 				if _, err := restartedStream.WriteString("-live"); err != nil {
 					t.Fatal(err)
 				}
-				assertServiceLogText(t, path, "diagnostic stderr-after-live")
+				assertServiceLogText(t, path, "fter-live")
 
 				if scenario == "backup 2 replaced" {
 					if err := os.Remove(rotatedLogPath(path, 2)); err != nil {
@@ -1943,10 +1943,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				t.Fatalf("genuinely foreign .1 identity changed: err=%v", err)
 			}
 			assertServiceLogText(t, rotatedLogPath(errPath, 1), "foreign-slot-one")
-			activeWithForeign, err := os.ReadFile(errPath)
-			if err != nil || !strings.HasSuffix(string(activeWithForeign), "FOREIGN-BLOCK-16") {
-				t.Fatalf("active log with foreign .1 = %q, %v; want untruncated suffix FOREIGN-BLOCK-16", string(activeWithForeign), err)
-			}
+			assertServiceLogText(t, errPath, "FOREIGN-BLOCK-16")
 			if _, err := stderr6.WriteString("-kept"); err != nil {
 				t.Fatal(err)
 			}
@@ -2110,10 +2107,12 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 				<-rDone2
 			})
 			assertReplacementPreserved("after restart")
+			overBudgetErrTail := overBudgetErr[len(overBudgetErr)-replaceMaxSize:]
+			assertServiceLogText(t, replaceErrPath, overBudgetErrTail)
 			if _, err := replaceStderr2.WriteString("-still-writable"); err != nil {
 				t.Fatal(err)
 			}
-			assertServiceLogText(t, replaceErrPath, overBudgetErr+"-still-writable")
+			assertServiceLogText(t, replaceErrPath, overBudgetErrTail+"-still-writable")
 			rCancel2()
 			if err := <-rDone2; !errors.Is(err, context.Canceled) {
 				t.Fatalf("replace run 2 exit = %v, want context.Canceled", err)
@@ -2189,10 +2188,12 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			}
 			driveReplaceOutTicks("TICK-5-OUT-00016", "TICK-6-OUT-00016")
 			assertReplacementPreserved("after over-budget write on recreated active inode")
+			recreatedTail := recreatedOverBudgetErr[len(recreatedOverBudgetErr)-replaceMaxSize:]
+			assertServiceLogText(t, replaceErrPath, recreatedTail)
 			if _, err := replaceStderr3.WriteString("-new-inode-writable"); err != nil {
 				t.Fatal(err)
 			}
-			assertServiceLogText(t, replaceErrPath, freshAppend+recreatedOverBudgetErr+"-new-inode-writable")
+			assertServiceLogText(t, replaceErrPath, recreatedTail+"-new-inode-writable")
 			if err := os.Remove(replaceBackup1); err != nil {
 				t.Fatal(err)
 			}
@@ -2377,13 +2378,191 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 			if _, err := os.Lstat(filepath.Join(filepath.Dir(preRotOneErrPath), serviceLogSlotMarkerName(filepath.Base(preRotOneErrPath), 1))); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("expected no slot-1 marker for foreign .1, got err=%v", err)
 			}
+			preRotOneTail := preRotOneOverBudget[len(preRotOneOverBudget)-preRotOneMaxSize:]
+			assertServiceLogText(t, preRotOneErrPath, preRotOneTail)
 			if _, err := preRotOneStderr2.WriteString("-writable"); err != nil {
 				t.Fatal(err)
 			}
-			assertServiceLogText(t, preRotOneErrPath, "pre-rot-one-active"+preRotOneOverBudget+"-writable")
+			assertServiceLogText(t, preRotOneErrPath, preRotOneTail+"-writable")
 			poCancel2()
 			if err := <-poDone2; !errors.Is(err, context.Canceled) {
 				t.Fatalf("pre-rot-one run 2 exit = %v, want context.Canceled", err)
+			}
+
+			// Upgrade case: an oversized active stream beside five unmarked, base-format rotations.
+			// Preserve all five unmarked backups untouched while maintenance and restart keep the
+			// verified active stream within budget, retain bounded diagnostics, and accept appends.
+			upgradeRoot := t.TempDir()
+			upgradeConfigPath := filepath.Join(upgradeRoot, "global.yaml")
+			upgradeMaxSize := 32
+			upgradeMaxBackups := 5
+			if err := globalconfig.Write(upgradeConfigPath, globalconfig.Config{
+				APIVersion:      globalconfig.APIVersion,
+				Kind:            globalconfig.Kind,
+				Global:          globalconfig.Settings{MaxConcurrentAgents: 1, Scheduling: globalconfig.SchedulingWeighted},
+				Client:          globalconfig.HubClient{URL: "https://hub.example.test", TokenEnvironment: "DETENT_TEST_HUB_WORKER_TOKEN"},
+				LogMaxSizeBytes: &upgradeMaxSize,
+				LogMaxBackups:   &upgradeMaxBackups,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			upgradeOutPath, upgradeErrPath := service.LogPaths(service.Config{ConfigPath: upgradeConfigPath})
+			upgradeStdout := openServiceLogFixture(t, upgradeOutPath)
+			defer upgradeStdout.Close()
+			upgradeStderr := openServiceLogFixture(t, upgradeErrPath)
+			defer upgradeStderr.Close()
+			upgradeInitPayload := strings.Repeat("u", 96) + "UPGRADE-INIT-016"
+			if _, err := upgradeStderr.WriteString(upgradeInitPayload); err != nil {
+				t.Fatal(err)
+			}
+			type unmarkedBackupExpectation struct {
+				index int
+				path  string
+				body  string
+				info  os.FileInfo
+			}
+			unmarkedBackups := make([]unmarkedBackupExpectation, 0, upgradeMaxBackups)
+			for idx := 1; idx <= upgradeMaxBackups; idx++ {
+				backupPath := rotatedLogPath(upgradeErrPath, idx)
+				body := fmt.Sprintf("%sBASE-ROTATION-%02d", strings.Repeat("b", 48), idx)
+				if err := os.WriteFile(backupPath, []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				info, err := os.Lstat(backupPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				unmarkedBackups = append(unmarkedBackups, unmarkedBackupExpectation{
+					index: idx,
+					path:  backupPath,
+					body:  body,
+					info:  info,
+				})
+			}
+			assertUnmarkedBackupsPreserved := func(stage string) {
+				t.Helper()
+				for _, b := range unmarkedBackups {
+					assertServiceLogText(t, b.path, b.body)
+					gotInfo, err := os.Lstat(b.path)
+					if err != nil {
+						t.Fatalf("%s: lstat %s: %v", stage, filepath.Base(b.path), err)
+					}
+					if !os.SameFile(gotInfo, b.info) {
+						t.Fatalf("%s: unmarked base-format backup %s identity changed", stage, filepath.Base(b.path))
+					}
+					markerPath := filepath.Join(filepath.Dir(upgradeErrPath), serviceLogSlotMarkerName(filepath.Base(upgradeErrPath), b.index))
+					if _, err := os.Lstat(markerPath); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("%s: unexpected slot marker %s for unmarked backup: %v", stage, filepath.Base(markerPath), err)
+					}
+				}
+			}
+			startUpgradeEnrolled := func(runCtx context.Context, outStream, errStream *os.File) (*ShutdownController, <-chan error) {
+				controller := NewShutdownController()
+				cmd := NewRootCommand(runCtx, func(opts *options) {
+					opts.shutdown = controller
+					opts.lookupEnv = func(key string) string {
+						switch key {
+						case service.ManagerEnvironment:
+							return string(manager)
+						case "DETENT_TEST_HUB_WORKER_TOKEN":
+							return "test-token"
+						default:
+							return ""
+						}
+					}
+				}, WithLoggerFunc(func(_ RuntimeSettings, _, _ io.Writer, _ bool) *slog.LevelVar {
+					return nil
+				}))
+				cmd.SilenceErrors = true
+				cmd.SetOut(outStream)
+				cmd.SetErr(errStream)
+				cmd.SetArgs([]string{"--config", upgradeConfigPath, "--headless"})
+				done := make(chan error, 1)
+				go func() {
+					defer close(done)
+					done <- cmd.Execute()
+				}()
+				testenv.WaitUntil(t, runCtx, func() error {
+					if controller.Active() {
+						return nil
+					}
+					select {
+					case err := <-done:
+						return fmt.Errorf("upgrade enrolled runner stopped before activation: %w", err)
+					default:
+						return errors.New("upgrade enrolled runner has not activated")
+					}
+				})
+				return controller, done
+			}
+
+			upCtx1, upCancel1 := context.WithCancel(t.Context())
+			_, upDone1 := startUpgradeEnrolled(upCtx1, upgradeStdout, upgradeStderr)
+			t.Cleanup(func() {
+				upCancel1()
+				<-upDone1
+			})
+			assertServiceLogText(t, upgradeErrPath, upgradeInitPayload[len(upgradeInitPayload)-upgradeMaxSize:])
+			assertUnmarkedBackupsPreserved("after upgrade startup")
+
+			upgradeMaintPayload := strings.Repeat("m", 64) + "UPGRADE-MAINT-16"
+			if _, err := upgradeStderr.WriteString(upgradeMaintPayload); err != nil {
+				t.Fatal(err)
+			}
+			testenv.WaitUntil(t, upCtx1, func() error {
+				active, err := os.ReadFile(upgradeErrPath)
+				if err != nil {
+					return err
+				}
+				want := upgradeMaintPayload[len(upgradeMaintPayload)-upgradeMaxSize:]
+				if string(active) != want {
+					return fmt.Errorf("upgrade active err = %q (len %d), waiting for %q", string(active), len(active), want)
+				}
+				return nil
+			})
+			assertUnmarkedBackupsPreserved("after upgrade periodic maintenance")
+
+			upCancel1()
+			if err := <-upDone1; !errors.Is(err, context.Canceled) {
+				t.Fatalf("upgrade run 1 exit = %v, want context.Canceled", err)
+			}
+			if err := errors.Join(upgradeStdout.Close(), upgradeStderr.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			upgradeStdout2 := openServiceLogFixture(t, upgradeOutPath)
+			defer upgradeStdout2.Close()
+			upgradeStderr2 := openServiceLogFixture(t, upgradeErrPath)
+			defer upgradeStderr2.Close()
+			upgradeRestartPayload := strings.Repeat("r", 64) + "UPGRADE-RSTRT-16"
+			if _, err := upgradeStderr2.WriteString(upgradeRestartPayload); err != nil {
+				t.Fatal(err)
+			}
+			upCtx2, upCancel2 := context.WithCancel(t.Context())
+			_, upDone2 := startUpgradeEnrolled(upCtx2, upgradeStdout2, upgradeStderr2)
+			t.Cleanup(func() {
+				upCancel2()
+				<-upDone2
+			})
+			assertServiceLogText(t, upgradeErrPath, upgradeRestartPayload[len(upgradeRestartPayload)-upgradeMaxSize:])
+			assertUnmarkedBackupsPreserved("after upgrade restart")
+			if _, err := upgradeStderr2.WriteString("-post-restart"); err != nil {
+				t.Fatal(err)
+			}
+			testenv.WaitUntil(t, upCtx2, func() error {
+				active, err := os.ReadFile(upgradeErrPath)
+				if err != nil {
+					return err
+				}
+				if len(active) > upgradeMaxSize || !strings.HasSuffix(string(active), "-post-restart") {
+					return fmt.Errorf("upgrade post-restart append = %q (len %d), waiting for <=%d ending with -post-restart", string(active), len(active), upgradeMaxSize)
+				}
+				return nil
+			})
+			assertUnmarkedBackupsPreserved("after upgrade post-restart append maintenance")
+			upCancel2()
+			if err := <-upDone2; !errors.Is(err, context.Canceled) {
+				t.Fatalf("upgrade run 2 exit = %v, want context.Canceled", err)
 			}
 
 			preRotRoot := t.TempDir()
@@ -3151,7 +3330,7 @@ func TestEnrolledRunnerServiceLogRetention(t *testing.T) {
 						t.Fatalf("install-a retain(%s) error = %v", scenario, err)
 					}
 
-					assertServiceLogText(t, errA, activeBody)
+					assertServiceLogText(t, errA, "INSTALL-A-ACTIVE")
 					assertServiceLogText(t, rotatedLogPath(errA, 1), wantMovedBody)
 					gotMovedInfo, err := os.Lstat(rotatedLogPath(errA, 1))
 					if err != nil || !os.SameFile(movedBackupInfo, gotMovedInfo) {
@@ -4429,7 +4608,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			t.Fatalf("expected directory scan to observe replaced slot %s", targetBase)
 		}
 
-		assertPreserved := func(stage, wantBody string, wantInfo os.FileInfo) {
+		assertPreserved := func(stage, wantBody string, wantInfo os.FileInfo, wantActive string) {
 			t.Helper()
 			assertServiceLogText(t, targetSlot, wantBody)
 			gotInfo, err := os.Lstat(targetSlot)
@@ -4440,17 +4619,23 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 				t.Fatalf("%s: replaced slot %s identity changed", stage, targetBase)
 			}
 			assertServiceLogText(t, renamed, originalBody)
-			assertServiceLogText(t, errPath, activeBody)
+			assertServiceLogText(t, errPath, wantActive)
 		}
-		assertPreserved("initial detection", replacementBody, replacementInfo)
+		assertPreserved("initial detection", replacementBody, replacementInfo, activeBody)
 
 		log.onBackupProbe = nil
 		for pass := 1; pass <= 4; pass++ {
 			if err := log.retain(rotation); err != nil {
 				t.Fatalf("follow-up pass %d retain() error = %v", pass, err)
 			}
-			assertPreserved(fmt.Sprintf("follow-up pass %d", pass), replacementBody, replacementInfo)
+			assertServiceLogText(t, targetSlot, replacementBody)
+			gotInfo, err := os.Lstat(targetSlot)
+			if err != nil || !os.SameFile(gotInfo, replacementInfo) {
+				t.Fatalf("follow-up pass %d: replaced slot %s identity changed: %v", pass, targetBase, err)
+			}
+			assertServiceLogText(t, renamed, originalBody)
 		}
+		assertPreserved("after follow-up passes", replacementBody, replacementInfo, "ACTIVE-DENSE-016")
 
 		renamedSecond := filepath.Join(filepath.Dir(errPath), "renamed-oversized-slot-2.log")
 		secondReplacementBody := strings.Repeat("S", 32) + "-KEEP-SECOND-FULL"
@@ -4468,7 +4653,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			if err := log.retain(rotation); err != nil {
 				t.Fatalf("second replacement pass %d retain() error = %v", pass, err)
 			}
-			assertPreserved(fmt.Sprintf("second replacement pass %d", pass), secondReplacementBody, secondReplacementInfo)
+			assertPreserved(fmt.Sprintf("second replacement pass %d", pass), secondReplacementBody, secondReplacementInfo, "ACTIVE-DENSE-016")
 			assertServiceLogText(t, renamedSecond, replacementBody)
 		}
 
@@ -4491,7 +4676,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			if err := restartedLog.retain(rotation); err != nil {
 				t.Fatalf("post-restart pass %d retain() error = %v", pass, err)
 			}
-			assertPreserved(fmt.Sprintf("post-restart pass %d", pass), secondReplacementBody, secondReplacementInfo)
+			assertPreserved(fmt.Sprintf("post-restart pass %d", pass), secondReplacementBody, secondReplacementInfo, "ACTIVE-DENSE-016")
 			assertServiceLogText(t, renamedSecond, replacementBody)
 		}
 
@@ -4533,11 +4718,14 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 			if err := recreatedLog.retain(rotation); err != nil {
 				t.Fatalf("post-recreate pass %d retain() error = %v", pass, err)
 			}
-			assertPreserved(fmt.Sprintf("post-recreate pass %d", pass), secondReplacementBody, secondReplacementInfo)
+			assertPreserved(fmt.Sprintf("post-recreate pass %d", pass), secondReplacementBody, secondReplacementInfo, "ACTIVE-DENSE-016")
 			assertServiceLogText(t, renamedSecond, replacementBody)
 		}
 
 		if err := os.Remove(targetSlot); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := recreatedStream.WriteString(activeBody); err != nil {
 			t.Fatal(err)
 		}
 		rotated := false
@@ -4878,7 +5066,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 				t.Fatalf("%s: replacement %s identity changed", stage, filepath.Base(backup1))
 			}
 			assertServiceLogText(t, aside, "FIRST-BACKUP-016")
-			assertServiceLogText(t, errPath, secondBody)
+			assertServiceLogText(t, errPath, "SECOND-OVER-0016")
 		}
 
 		for pass := 1; pass <= 3; pass++ {
@@ -4911,6 +5099,9 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 		}
 
 		if err := os.Remove(backup1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := restartedStream.WriteString(secondBody); err != nil {
 			t.Fatal(err)
 		}
 		if err := restartedLog.retain(rotation); err != nil {
@@ -5074,7 +5265,7 @@ func TestServiceLogRetentionPrunesExcessBackupsAcrossGapsAndPasses(t *testing.T)
 					if err != nil || !os.SameFile(gotInfo, foreignInfo) {
 						t.Fatalf("foreign replacement identity changed: %v", err)
 					}
-					assertServiceLogText(t, errPath, strings.Repeat("b", 32)+"NEXT-ACTIVE-0016")
+					assertServiceLogText(t, errPath, "NEXT-ACTIVE-0016")
 					return
 				}
 
