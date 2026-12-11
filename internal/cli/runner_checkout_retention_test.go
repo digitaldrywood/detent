@@ -20,7 +20,10 @@ import (
 
 	workflowconfig "github.com/digitaldrywood/detent/internal/config"
 	globalconfig "github.com/digitaldrywood/detent/internal/config/global"
+	"github.com/digitaldrywood/detent/internal/connector"
 	"github.com/digitaldrywood/detent/internal/hubclient"
+	executioncontract "github.com/digitaldrywood/detent/internal/hubclient/execution"
+	"github.com/digitaldrywood/detent/internal/orchestrator"
 	"github.com/digitaldrywood/detent/internal/project"
 	runnerpkg "github.com/digitaldrywood/detent/internal/runner"
 	"github.com/digitaldrywood/detent/internal/runnerauth"
@@ -1100,7 +1103,7 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 				})
 			case strings.HasSuffix(r.URL.Path, "/features") || strings.Contains(r.URL.Path, "capabilit") || r.URL.Path == "/api/v1/hub":
 				_ = json.NewEncoder(w).Encode(map[string]any{"features": []string{tracker.NativeProjectCheckoutCapability}})
-			case strings.HasSuffix(r.URL.Path, "/policy/observed") || strings.HasSuffix(r.URL.Path, "/policy-observations") || strings.HasSuffix(r.URL.Path, "/policy"):
+			case strings.HasSuffix(r.URL.Path, "/policy/observed") || strings.HasSuffix(r.URL.Path, "/policy-observations") || strings.HasSuffix(r.URL.Path, "/policy") || strings.HasSuffix(r.URL.Path, "/release"):
 				w.WriteHeader(http.StatusNoContent)
 			default:
 				http.NotFound(w, r)
@@ -1284,6 +1287,78 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(sharedWorkdir, ".git")); err != nil {
 			t.Fatalf("adopted checkout did not survive lock-wait sweep: %v", err)
 		}
+
+		// Register an active claim for prj_adopt_b (before any worktree or subprocess exists), then detach prj_adopt_b.
+		nativeB, err := subClient.Native("org_example", "prj_adopt_b")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sourceB, err := hubclient.NewNativeConnector(nativeB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const (
+			adoptWorkItemID = "wi_adopt_live_claim"
+			adoptFencing    = tracker.FencingToken(42)
+		)
+		if err := subScheduler.RegisterExecution(
+			ctx,
+			orchestrator.SchedulingRequest{ProjectID: "prj_adopt_b"},
+			connector.Issue{ID: adoptWorkItemID},
+			executioncontract.ExecutionClaim{
+				Source:   sourceB,
+				Lease:    tracker.NativeLease{WorkItemID: adoptWorkItemID, ID: "lease_adopt_b", FencingToken: adoptFencing, ExpiresAt: time.Now().UTC().Add(time.Minute)},
+				Deadline: time.Now().UTC().Add(time.Minute),
+			},
+			nil,
+		); err != nil {
+			t.Fatalf("RegisterExecution() error = %v", err)
+		}
+		claimCleaned := false
+		defer func() {
+			if !claimCleaned {
+				_ = subScheduler.ReleaseClaim(context.Background(), adoptWorkItemID, "cleanup")
+			}
+		}()
+
+		subMu.Lock()
+		subAssigned = nil
+		subMu.Unlock()
+		subProjects.lastRefresh = time.Time{}
+		if err := subProjects.refresh(ctx, subScheduler); err != nil {
+			t.Fatalf("refresh after detaching prj_adopt_b with live claim: %v", err)
+		}
+		subAppliedMu.Lock()
+		activeAfterDetach := len(subApplied.Projects)
+		subAppliedMu.Unlock()
+		if activeAfterDetach != 0 {
+			t.Fatalf("expected 0 active projects after detaching prj_adopt_b, got %d", activeAfterDetach)
+		}
+		if _, err := os.Stat(filepath.Join(sharedWorkdir, ".git")); err != nil {
+			t.Fatalf("adopted checkout did not survive prj_adopt_b detach while claim was live: %v", err)
+		}
+		if last := subProjects.lastRetentionTotals(); last.Clones.Count != 0 {
+			t.Fatalf("unexpected clone retirement while prj_adopt_b claim was live: %+v", last)
+		}
+
+		// End prj_adopt_b's claim: next retention pass reclaims the adopted checkout.
+		claimCleaned = true
+		if err := subScheduler.ReleaseClaim(ctx, adoptWorkItemID, "done"); err != nil {
+			t.Fatalf("ReleaseClaim() error = %v", err)
+		}
+		if active := subScheduler.ActiveExecutions(); len(active) != 0 {
+			t.Fatalf("expected 0 active executions after ReleaseClaim, got %d", len(active))
+		}
+		subProjects.lastRefresh = time.Time{}
+		if err := subProjects.refresh(ctx, subScheduler); err != nil {
+			t.Fatalf("refresh after ending prj_adopt_b claim: %v", err)
+		}
+		if _, err := os.Lstat(sharedWorkdir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("adopted checkout still exists after prj_adopt_b detach and claim completion: %v", err)
+		}
+		if last := subProjects.lastRetentionTotals(); last.Clones.Count != 1 || last.Clones.Bytes <= 0 {
+			t.Fatalf("expected adopted clone retirement totals after claim completion, got %+v", last)
+		}
 	})
 
 	t.Run("reclaims clone after local unregister while project remains in runner identity", func(t *testing.T) {
@@ -1337,7 +1412,7 @@ func TestRunnerProjectsProvisionDetachAndRestart(t *testing.T) {
 				})
 			case strings.HasSuffix(r.URL.Path, "/features") || strings.Contains(r.URL.Path, "capabilit") || r.URL.Path == "/api/v1/hub":
 				_ = json.NewEncoder(w).Encode(map[string]any{"features": []string{tracker.NativeProjectCheckoutCapability}})
-			case strings.HasSuffix(r.URL.Path, "/policy/observed") || strings.HasSuffix(r.URL.Path, "/policy-observations") || strings.HasSuffix(r.URL.Path, "/policy"):
+			case strings.HasSuffix(r.URL.Path, "/policy/observed") || strings.HasSuffix(r.URL.Path, "/policy-observations") || strings.HasSuffix(r.URL.Path, "/policy") || strings.HasSuffix(r.URL.Path, "/release"):
 				w.WriteHeader(http.StatusNoContent)
 			default:
 				http.NotFound(w, r)

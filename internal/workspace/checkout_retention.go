@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,12 +32,13 @@ const (
 )
 
 type CheckoutIdentity struct {
-	Schema     int       `json:"schema"`
-	ProjectID  string    `json:"project_id,omitempty"`
-	Workdir    string    `json:"workdir"`
-	StagingDir string    `json:"staging_dir,omitempty"`
-	Repository string    `json:"repository,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
+	Schema          int       `json:"schema"`
+	ProjectID       string    `json:"project_id,omitempty"`
+	Workdir         string    `json:"workdir"`
+	StagingDir      string    `json:"staging_dir,omitempty"`
+	PayloadIdentity string    `json:"payload_identity,omitempty"`
+	Repository      string    `json:"repository,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 type ProjectCheckoutRetention struct {
@@ -86,13 +88,22 @@ func isActiveCheckoutPath(path string) bool {
 }
 
 func WriteCheckoutStagingIdentity(stagingDir, workdir, projectID, repository string) error {
+	var payloadInfo fs.FileInfo
+	if info, err := os.Lstat(filepath.Join(stagingDir, "checkout")); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+		payloadInfo = info
+	}
+	return writeCheckoutStagingIdentityWithPayload(stagingDir, workdir, projectID, repository, payloadInfo)
+}
+
+func writeCheckoutStagingIdentityWithPayload(stagingDir, workdir, projectID, repository string, payloadInfo fs.FileInfo) error {
 	record := CheckoutIdentity{
-		Schema:     checkoutIdentitySchema,
-		ProjectID:  projectID,
-		Workdir:    canonicalCheckoutRetentionPath(workdir),
-		StagingDir: canonicalCheckoutRetentionPath(stagingDir),
-		Repository: strings.ToLower(strings.TrimSpace(repository)),
-		CreatedAt:  time.Now().UTC(),
+		Schema:          checkoutIdentitySchema,
+		ProjectID:       projectID,
+		Workdir:         canonicalCheckoutRetentionPath(workdir),
+		StagingDir:      canonicalCheckoutRetentionPath(stagingDir),
+		PayloadIdentity: checkoutFileIdentity(payloadInfo),
+		Repository:      strings.ToLower(strings.TrimSpace(repository)),
+		CreatedAt:       time.Now().UTC(),
 	}
 	return writeCheckoutIdentityFile(filepath.Join(stagingDir, CheckoutIdentityFile), record)
 }
@@ -393,31 +404,40 @@ func reconcileInterruptedStaging(
 	if !ok {
 		return nil
 	}
+	if !dirRootHasOnlyExpectedEntries(stagingRoot, CheckoutIdentityFile, "checkout") {
+		return nil
+	}
 
+	isRetire := strings.HasPrefix(name, checkoutRetirePrefix)
 	var checkoutRoot *os.Root
 	var beforeCheckoutInfo os.FileInfo
 	var beforeCheckoutGitInfo os.FileInfo
 	var movedIdentity CheckoutIdentity
+	var checkoutHasGit bool
 	defer func() {
 		if checkoutRoot != nil {
 			resultErr = errors.Join(resultErr, checkoutRoot.Close())
 		}
 	}()
-	if strings.HasPrefix(name, checkoutRetirePrefix) {
-		checkoutInfo, statErr := stagingRoot.Lstat("checkout")
-		if statErr == nil {
-			if !checkoutInfo.IsDir() || checkoutInfo.Mode()&os.ModeSymlink != 0 {
-				return nil
-			}
-			openedCheckoutRoot, openErr := stagingRoot.OpenRoot("checkout")
-			if openErr != nil {
-				return nil
-			}
-			checkoutRoot = openedCheckoutRoot
-			openedInfo, openedStatErr := checkoutRoot.Stat(".")
-			if openedStatErr != nil || !os.SameFile(checkoutInfo, openedInfo) {
-				return nil
-			}
+	checkoutInfo, statErr := stagingRoot.Lstat("checkout")
+	if statErr == nil {
+		if !checkoutInfo.IsDir() || checkoutInfo.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+		openedCheckoutRoot, openErr := stagingRoot.OpenRoot("checkout")
+		if openErr != nil {
+			return nil
+		}
+		checkoutRoot = openedCheckoutRoot
+		openedInfo, openedStatErr := checkoutRoot.Stat(".")
+		if openedStatErr != nil || !os.SameFile(checkoutInfo, openedInfo) {
+			return nil
+		}
+		if stagingIdentity.PayloadIdentity != "" && checkoutFileIdentity(checkoutInfo) != stagingIdentity.PayloadIdentity {
+			return nil
+		}
+		beforeCheckoutInfo = checkoutInfo
+		if isRetire {
 			gitInfo, gitStatErr := checkoutRoot.Lstat(".git")
 			if gitStatErr != nil || !gitInfo.IsDir() || gitInfo.Mode()&os.ModeSymlink != 0 {
 				return nil
@@ -427,14 +447,35 @@ func reconcileInterruptedStaging(
 			if !valid || movedIdentity.ProjectID != stagingIdentity.ProjectID || movedIdentity.Repository != stagingIdentity.Repository {
 				return nil
 			}
-			beforeCheckoutInfo = checkoutInfo
 			beforeCheckoutGitInfo = gitInfo
-		} else if !errors.Is(statErr, fs.ErrNotExist) {
-			return nil
+			checkoutHasGit = true
+		} else {
+			gitInfo, gitStatErr := checkoutRoot.Lstat(".git")
+			if gitStatErr == nil {
+				if !gitInfo.IsDir() || gitInfo.Mode()&os.ModeSymlink != 0 {
+					return nil
+				}
+				if stagingIdentity.PayloadIdentity == "" {
+					id, valid := readVerifiedCheckoutIdentityInRoot(checkoutRoot, canonicalCheckoutRetentionPath(stagingIdentity.Workdir))
+					if !valid || id.ProjectID != stagingIdentity.ProjectID || id.Repository != stagingIdentity.Repository {
+						return nil
+					}
+				}
+				beforeCheckoutGitInfo = gitInfo
+				checkoutHasGit = true
+			} else if errors.Is(gitStatErr, fs.ErrNotExist) {
+				if !dirRootHasOnlyExpectedEntries(checkoutRoot) {
+					return nil
+				}
+			} else {
+				return nil
+			}
 		}
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
+		return nil
 	}
 
-	if checkoutRoot != nil {
+	if checkoutRoot != nil && checkoutHasGit {
 		commonDir, release, lockErr := AcquireSourceCommonDirLock(ctx, checkoutSubdir)
 		if lockErr != nil {
 			return nil
@@ -465,17 +506,33 @@ func reconcileInterruptedStaging(
 		if _, ok := readVerifiedStagingIdentityInRoot(stagingRoot, fullPath); !ok {
 			return false
 		}
+		if !dirRootHasOnlyExpectedEntries(stagingRoot, CheckoutIdentityFile, "checkout") {
+			return false
+		}
 		if checkoutRoot != nil {
 			afterCheckoutInfo, checkoutStatErr := stagingRoot.Lstat("checkout")
 			if checkoutStatErr != nil || !afterCheckoutInfo.IsDir() || afterCheckoutInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(beforeCheckoutInfo, afterCheckoutInfo) {
 				return false
 			}
-			afterCheckoutGitInfo, gitStatErr := checkoutRoot.Lstat(".git")
-			if gitStatErr != nil || !afterCheckoutGitInfo.IsDir() || afterCheckoutGitInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(beforeCheckoutGitInfo, afterCheckoutGitInfo) {
+			if stagingIdentity.PayloadIdentity != "" && checkoutFileIdentity(afterCheckoutInfo) != stagingIdentity.PayloadIdentity {
 				return false
 			}
-			lockedMovedIdentity, valid := readVerifiedCheckoutIdentityInRoot(checkoutRoot, canonicalCheckoutRetentionPath(stagingIdentity.Workdir))
-			if !valid || lockedMovedIdentity.ProjectID != movedIdentity.ProjectID || lockedMovedIdentity.Repository != movedIdentity.Repository || !lockedMovedIdentity.CreatedAt.Equal(movedIdentity.CreatedAt) {
+			if checkoutHasGit {
+				afterCheckoutGitInfo, gitStatErr := checkoutRoot.Lstat(".git")
+				if gitStatErr != nil || !afterCheckoutGitInfo.IsDir() || afterCheckoutGitInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(beforeCheckoutGitInfo, afterCheckoutGitInfo) {
+					return false
+				}
+				if isRetire {
+					lockedMovedIdentity, valid := readVerifiedCheckoutIdentityInRoot(checkoutRoot, canonicalCheckoutRetentionPath(stagingIdentity.Workdir))
+					if !valid || lockedMovedIdentity.ProjectID != movedIdentity.ProjectID || lockedMovedIdentity.Repository != movedIdentity.Repository || !lockedMovedIdentity.CreatedAt.Equal(movedIdentity.CreatedAt) {
+						return false
+					}
+				}
+			} else if !dirRootHasOnlyExpectedEntries(checkoutRoot) {
+				return false
+			}
+		} else {
+			if _, checkoutStatErr := stagingRoot.Lstat("checkout"); !errors.Is(checkoutStatErr, fs.ErrNotExist) {
 				return false
 			}
 		}
@@ -485,11 +542,12 @@ func reconcileInterruptedStaging(
 	if !verifyStagingHandles() {
 		return nil
 	}
-	if checkoutRoot != nil {
-		if !checkoutRepositoryMatches(ctx, canonicalRoot, checkoutSubdir, movedIdentity.Repository) {
-			return nil
+	if checkoutRoot != nil && checkoutHasGit {
+		expectedRepo := stagingIdentity.Repository
+		if isRetire {
+			expectedRepo = movedIdentity.Repository
 		}
-		if !checkoutSafeToRetire(ctx, canonicalRoot, checkoutSubdir, scanWorkspacePaths) {
+		if !stagingPayloadSafeToRemove(ctx, canonicalRoot, checkoutSubdir, checkoutRoot, expectedRepo, isRetire, scanWorkspacePaths) {
 			return nil
 		}
 		if !verifyStagingHandles() {
@@ -498,8 +556,6 @@ func reconcileInterruptedStaging(
 		if hasWorktreeEntriesInRoot(checkoutRoot, filepath.Join(".git", "worktrees")) {
 			return nil
 		}
-	} else if hasWorktreeEntriesInRoot(stagingRoot, filepath.Join("checkout", ".git", "worktrees")) {
-		return nil
 	}
 	if hasWorktreeEntriesInRoot(stagingRoot, filepath.Join(".git", "worktrees")) {
 		return nil
@@ -521,12 +577,21 @@ func reconcileInterruptedStaging(
 		if closeErr != nil {
 			return fmt.Errorf("close interrupted staging payload %s: %w", name, closeErr)
 		}
-		if err := stagingRoot.Remove("checkout"); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("remove interrupted staging payload %s: %w", name, err)
+		afterCheckoutInfo, statErr := stagingRoot.Lstat("checkout")
+		if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+			return fmt.Errorf("inspect interrupted staging payload %s: %w", name, statErr)
+		}
+		if statErr == nil && !os.SameFile(beforeCheckoutInfo, afterCheckoutInfo) {
+			return nil
+		}
+		if statErr == nil {
+			if err := stagingRoot.Remove("checkout"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("remove interrupted staging payload %s: %w", name, err)
+			}
 		}
 	}
-	if err := removeRootContents(stagingRoot); err != nil {
-		return fmt.Errorf("remove interrupted staging %s: %w", name, err)
+	if err := stagingRoot.Remove(CheckoutIdentityFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove interrupted staging identity %s: %w", name, err)
 	}
 	closeErr := stagingRoot.Close()
 	stagingRoot = nil
@@ -630,7 +695,7 @@ func retireDetachedClone(
 	if err := root.Mkdir(retireName, 0o700); err != nil {
 		return fmt.Errorf("create retire staging directory for %s: %w", name, err)
 	}
-	if err := WriteCheckoutStagingIdentity(retirePath, fullPath, lockedIdentity.ProjectID, lockedIdentity.Repository); err != nil {
+	if err := writeCheckoutStagingIdentityWithPayload(retirePath, fullPath, lockedIdentity.ProjectID, lockedIdentity.Repository, afterDirInfo); err != nil {
 		cleanupErr := removeCheckoutTree(root, retireName)
 		return errors.Join(fmt.Errorf("record retire staging identity for %s: %w", name, err), cleanupErr)
 	}
@@ -650,12 +715,12 @@ func retireDetachedClone(
 		}
 	}
 	if !verifyMovedCheckoutIdentity(root, retireCheckoutRel, fullPath, afterDirInfo, afterGitInfo, lockedIdentity) {
-		if _, statErr := root.Lstat(name); errors.Is(statErr, fs.ErrNotExist) {
-			if restoreErr := root.Rename(retireCheckoutRel, name); restoreErr == nil {
-				return removeCheckoutTree(root, retireName)
-			}
-		}
-		return nil
+		return restoreMovedCheckout(root, name, retireName, retireCheckoutRel)
+	}
+	if !checkoutRepositoryMatches(ctx, canonicalRoot, retireCheckoutPath, lockedIdentity.Repository) ||
+		!checkoutSafeToRetire(ctx, canonicalRoot, retireCheckoutPath, scanWorkspacePaths) ||
+		!verifyMovedCheckoutIdentity(root, retireCheckoutRel, fullPath, afterDirInfo, afterGitInfo, lockedIdentity) {
+		return restoreMovedCheckout(root, name, retireName, retireCheckoutRel)
 	}
 	size, err := retentionBytesWritable(root, retireName)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -1088,6 +1153,60 @@ func newCheckoutRetireName() (string, error) {
 		return "", err
 	}
 	return checkoutRetirePrefix + hex.EncodeToString(raw[:]), nil
+}
+
+func restoreMovedCheckout(root *os.Root, name, retireName, retireCheckoutRel string) error {
+	if _, statErr := root.Lstat(name); errors.Is(statErr, fs.ErrNotExist) {
+		if restoreErr := root.Rename(retireCheckoutRel, name); restoreErr == nil {
+			return removeCheckoutTree(root, retireName)
+		}
+	}
+	return nil
+}
+
+func dirRootHasOnlyExpectedEntries(dirRoot *os.Root, allowed ...string) bool {
+	f, err := dirRoot.Open(".")
+	if err != nil {
+		return false
+	}
+	entries, readErr := f.Readdirnames(-1)
+	closeErr := f.Close()
+	if readErr != nil || closeErr != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if !slices.Contains(allowed, entry) {
+			return false
+		}
+	}
+	return true
+}
+
+func stagingPayloadSafeToRemove(
+	ctx context.Context,
+	canonicalRoot string,
+	checkoutSubdir string,
+	checkoutRoot *os.Root,
+	expectedRepo string,
+	isRetire bool,
+	scanWorkspacePaths workspaceProcessScanner,
+) bool {
+	if checkoutRepositoryMatches(ctx, canonicalRoot, checkoutSubdir, expectedRepo) &&
+		checkoutSafeToRetire(ctx, canonicalRoot, checkoutSubdir, scanWorkspacePaths) {
+		return true
+	}
+	if isRetire {
+		return false
+	}
+	if !dirRootHasOnlyExpectedEntries(checkoutRoot, ".git") {
+		return false
+	}
+	gitDir := filepath.Join(checkoutSubdir, ".git")
+	if hasWorktreeEntriesInRoot(checkoutRoot, filepath.Join(".git", "worktrees")) || hasCheckoutLandingRecords(gitDir) {
+		return false
+	}
+	pids, err := scanOwnedWorkspaceProcessIDs(ctx, checkoutSubdir, scanWorkspacePaths)
+	return err == nil && len(pids) == 0
 }
 
 func hasWorktreeEntriesInRoot(dirRoot *os.Root, relPath string) bool {

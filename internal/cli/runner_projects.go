@@ -28,30 +28,32 @@ import (
 )
 
 type runnerProjects struct {
-	mu                  sync.Mutex
-	client              *hubclient.Client
-	cfg                 globalconfig.Config
-	setup               *project.RunnerSetup
-	logger              *slog.Logger
-	checks              map[string]runnerauth.LocalChecks
-	problems            map[string]runnerauth.Problem
-	lastRefresh         time.Time
-	lastIdentity        runnerauth.Identity
-	lastRetention       workspace.RetentionTotals
-	membershipGen       uint64
-	retentionMembership *runnerRetentionMembership
-	apply               func(context.Context, globalconfig.Config) error
-	runtime             func() globalconfig.Config
-	checkout            func(context.Context, globalconfig.Project, string) error
-	preparing           map[string]*runnerProjectPreparation
-	observed            map[string]time.Time
-	progress            map[string]onboarding.Progress
-	inspect             func(context.Context, globalconfig.Config, string, ...func(runnerauth.LocalChecks)) runnerauth.LocalChecks
+	mu                   sync.Mutex
+	client               *hubclient.Client
+	cfg                  globalconfig.Config
+	setup                *project.RunnerSetup
+	logger               *slog.Logger
+	checks               map[string]runnerauth.LocalChecks
+	problems             map[string]runnerauth.Problem
+	lastRefresh          time.Time
+	lastIdentity         runnerauth.Identity
+	lastRetention        workspace.RetentionTotals
+	membershipGen        uint64
+	retentionMembership  *runnerRetentionMembership
+	knownProjectWorkdirs map[string]string
+	apply                func(context.Context, globalconfig.Config) error
+	runtime              func() globalconfig.Config
+	checkout             func(context.Context, globalconfig.Project, string) error
+	preparing            map[string]*runnerProjectPreparation
+	observed             map[string]time.Time
+	progress             map[string]onboarding.Progress
+	inspect              func(context.Context, globalconfig.Config, string, ...func(runnerauth.LocalChecks)) runnerauth.LocalChecks
 }
 
 type runnerRetentionMembership struct {
-	workdirs   map[string]struct{}
-	projectIDs map[string]struct{}
+	workdirs        map[string]struct{}
+	projectIDs      map[string]struct{}
+	projectWorkdirs map[string]string
 }
 
 const runnerReadinessRecheck = 30 * time.Second
@@ -314,6 +316,7 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 	p.lastIdentity = identity
 	needsApply := p.syncRuntimeLocked()
 	before := p.cfg
+	p.recordProjectWorkdirsLocked(before)
 	resolved, err := runnerProjectsForIdentity(ctx, p.cfg, p.client, identity, false, false)
 	if err != nil {
 		return err
@@ -470,10 +473,27 @@ func (p *runnerProjects) refresh(ctx context.Context, scheduler *hubclient.Sched
 		p.invalidateRetentionMembership()
 	}
 	if needsMembershipRefresh {
-		p.refreshRetentionMembership()
+		p.refreshRetentionMembership(scheduler)
 	}
 	p.reclaimDetachedCheckouts(ctx, scheduler)
 	return nil
+}
+
+func (p *runnerProjects) recordProjectWorkdirsLocked(cfg globalconfig.Config) {
+	if p.knownProjectWorkdirs == nil {
+		p.knownProjectWorkdirs = make(map[string]string)
+	}
+	for _, selected := range cfg.Projects {
+		if selected.Workdir == "" {
+			continue
+		}
+		if selected.ID != "" {
+			p.knownProjectWorkdirs[selected.ID] = selected.Workdir
+		}
+		if nativeID := cfg.Client.NativeProjects[selected.ID]; nativeID != "" {
+			p.knownProjectWorkdirs[nativeID] = selected.Workdir
+		}
+	}
 }
 
 func (p *runnerProjects) invalidateRetentionMembershipLocked() {
@@ -487,25 +507,35 @@ func (p *runnerProjects) invalidateRetentionMembership() {
 	p.mu.Unlock()
 }
 
-func (p *runnerProjects) currentRetentionMembership() *runnerRetentionMembership {
+func (p *runnerProjects) currentRetentionMembership(scheduler *hubclient.Scheduler) *runnerRetentionMembership {
 	p.mu.Lock()
 	membership := p.retentionMembership
 	p.mu.Unlock()
 	if membership != nil {
 		return membership
 	}
-	return p.refreshRetentionMembership()
+	return p.refreshRetentionMembership(scheduler)
 }
 
-func (p *runnerProjects) refreshRetentionMembership() *runnerRetentionMembership {
+func (p *runnerProjects) refreshRetentionMembership(scheduler *hubclient.Scheduler) *runnerRetentionMembership {
 	for {
 		p.mu.Lock()
 		gen := p.membershipGen
 		rawWorkdirs := make([]string, 0, len(p.cfg.Projects)+len(p.preparing))
+		rawProjectWorkdirs := maps.Clone(p.knownProjectWorkdirs)
+		if rawProjectWorkdirs == nil {
+			rawProjectWorkdirs = make(map[string]string, len(p.cfg.Projects)+len(p.preparing))
+		}
 		projectIDs := make(map[string]struct{}, len(p.lastIdentity.ProjectIDs)+len(p.cfg.Client.NativeProjects)+len(p.cfg.Projects)+len(p.preparing))
 		for _, selected := range p.cfg.Projects {
 			if selected.Workdir != "" {
 				rawWorkdirs = append(rawWorkdirs, selected.Workdir)
+				if selected.ID != "" {
+					rawProjectWorkdirs[selected.ID] = selected.Workdir
+				}
+				if nativeID := p.cfg.Client.NativeProjects[selected.ID]; nativeID != "" {
+					rawProjectWorkdirs[nativeID] = selected.Workdir
+				}
 			}
 			if selected.ID != "" {
 				projectIDs[selected.ID] = struct{}{}
@@ -530,6 +560,12 @@ func (p *runnerProjects) refreshRetentionMembership() *runnerRetentionMembership
 			}
 			if run != nil && run.selected.Workdir != "" {
 				rawWorkdirs = append(rawWorkdirs, run.selected.Workdir)
+				if name != "" {
+					rawProjectWorkdirs[name] = run.selected.Workdir
+				}
+				if nativeID := p.cfg.Client.NativeProjects[name]; nativeID != "" {
+					rawProjectWorkdirs[nativeID] = run.selected.Workdir
+				}
 			}
 		}
 		identityProjectIDs := slices.Clone(p.lastIdentity.ProjectIDs)
@@ -552,6 +588,12 @@ func (p *runnerProjects) refreshRetentionMembership() *runnerRetentionMembership
 			for _, selected := range registered.Projects {
 				if selected.Workdir != "" {
 					rawWorkdirs = append(rawWorkdirs, selected.Workdir)
+					if selected.ID != "" {
+						rawProjectWorkdirs[selected.ID] = selected.Workdir
+					}
+					if nativeID := registered.Client.NativeProjects[selected.ID]; nativeID != "" {
+						rawProjectWorkdirs[nativeID] = selected.Workdir
+					}
 				}
 				if selected.ID != "" {
 					projectIDs[selected.ID] = struct{}{}
@@ -571,18 +613,44 @@ func (p *runnerProjects) refreshRetentionMembership() *runnerRetentionMembership
 				}
 			}
 		}
+		activeClaimProjects := make(map[string]struct{})
+		if scheduler != nil {
+			for _, claim := range scheduler.ActiveExecutions() {
+				if claim.Source != nil {
+					if pid := string(claim.Source.NativeClient().ProjectID()); pid != "" {
+						activeClaimProjects[pid] = struct{}{}
+					}
+				}
+			}
+		}
 		workdirs := make(map[string]struct{}, len(rawWorkdirs))
 		for _, workdir := range rawWorkdirs {
 			if workdir != "" {
 				workdirs[canonicalCheckoutPath(workdir)] = struct{}{}
 			}
 		}
+		retainedRawWorkdirs := make(map[string]string, len(rawProjectWorkdirs))
+		projectWorkdirs := make(map[string]string, len(rawProjectWorkdirs))
+		for pid, workdir := range rawProjectWorkdirs {
+			if pid == "" || workdir == "" {
+				continue
+			}
+			_, assigned := projectIDs[pid]
+			_, claimed := activeClaimProjects[pid]
+			if !assigned && !claimed {
+				continue
+			}
+			retainedRawWorkdirs[pid] = workdir
+			projectWorkdirs[pid] = canonicalCheckoutPath(workdir)
+		}
 		membership := &runnerRetentionMembership{
-			workdirs:   workdirs,
-			projectIDs: projectIDs,
+			workdirs:        workdirs,
+			projectIDs:      projectIDs,
+			projectWorkdirs: projectWorkdirs,
 		}
 		p.mu.Lock()
 		if p.membershipGen == gen {
+			p.knownProjectWorkdirs = retainedRawWorkdirs
 			p.retentionMembership = membership
 			p.mu.Unlock()
 			return membership
@@ -600,19 +668,31 @@ func (p *runnerProjects) checkoutRetentionScope(scheduler *hubclient.Scheduler) 
 	if workspaceRoot == "" {
 		return nil
 	}
-	p.currentRetentionMembership()
+	p.currentRetentionMembership(scheduler)
 	return &workspace.ProjectCheckoutRetention{
 		WorkspaceRoot: workspaceRoot,
 		IsWorkdirActive: func(canonicalWorkdir string) bool {
-			membership := p.currentRetentionMembership()
-			_, active := membership.workdirs[canonicalWorkdir]
-			return active
+			membership := p.currentRetentionMembership(scheduler)
+			if _, active := membership.workdirs[canonicalWorkdir]; active {
+				return true
+			}
+			if scheduler != nil {
+				for _, claim := range scheduler.ActiveExecutions() {
+					if claim.Source == nil {
+						continue
+					}
+					if membership.projectWorkdirs[string(claim.Source.NativeClient().ProjectID())] == canonicalWorkdir {
+						return true
+					}
+				}
+			}
+			return false
 		},
 		IsProjectActive: func(projectID string) bool {
 			if projectID == "" {
 				return false
 			}
-			membership := p.currentRetentionMembership()
+			membership := p.currentRetentionMembership(scheduler)
 			if _, active := membership.projectIDs[projectID]; active {
 				return true
 			}

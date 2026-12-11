@@ -95,11 +95,11 @@ func prepareRunnerCheckoutWithClone(ctx context.Context, selected globalconfig.P
 	defer releaseActive()
 	defer func() { resultErr = errors.Join(resultErr, os.RemoveAll(staging)) }()
 	repository, _ := doctorGitHubRepositoryFromRemoteURL(cloneURL)
-	if err := workspace.WriteCheckoutStagingIdentity(staging, selected.Workdir, selected.ID, repository); err != nil {
-		return err
-	}
 	if err := os.Mkdir(checkoutTarget, 0o700); err != nil {
 		return fmt.Errorf("create checkout staging target: %w", err)
+	}
+	if err := workspace.WriteCheckoutStagingIdentity(staging, selected.Workdir, selected.ID, repository); err != nil {
+		return err
 	}
 	if err := clone(ctx, cloneURL, checkoutTarget); err != nil {
 		return err

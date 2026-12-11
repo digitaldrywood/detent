@@ -217,6 +217,82 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 		}
 	})
 
+	t.Run("preserves dirty post-rename checkout during normal retirement", func(t *testing.T) {
+		t.Parallel()
+		subBase, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		subOrigin := filepath.Join(subBase, "origin")
+		if err := os.MkdirAll(subOrigin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGit(subOrigin, "init", "-q")
+		if err := os.WriteFile(filepath.Join(subOrigin, "README.md"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(subOrigin, "add", "README.md")
+		runGit(subOrigin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial")
+
+		subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+		if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dirtyCloneDir := filepath.Join(subWorkspaceRoot, "prj_retire_dirty_normal")
+		runGit(subBase, "clone", "-q", subOrigin, dirtyCloneDir)
+		runGit(dirtyCloneDir, "remote", "set-url", "origin", cloneURL)
+		if err := WriteCheckoutIdentity(dirtyCloneDir, dirtyCloneDir, "prj_retire_dirty_normal", repo); err != nil {
+			t.Fatalf("WriteCheckoutIdentity() error = %v", err)
+		}
+
+		hookFired := false
+		normalCtx := WithProcessSource(t.Context(), noProcs)
+		normalCtx = context.WithValue(normalCtx, retireAfterRenameHookKey{}, func(path string) error {
+			hookFired = true
+			return os.WriteFile(filepath.Join(path, "checkout", "post-rename-normal-sentinel.txt"), []byte("keep-normal-retire\n"), 0o600)
+		})
+
+		report, err := SweepProjectCheckouts(normalCtx, RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot: subWorkspaceRoot,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("normal retirement sweep error = %v", err)
+		}
+		if !hookFired {
+			t.Fatal("expected retireAfterRenameHook to run")
+		}
+		if report.Clones.Count != 0 {
+			t.Fatalf("normal retirement sweep unexpectedly deleted dirty post-rename checkout: %+v", report.Clones)
+		}
+		sentinelPath := filepath.Join(dirtyCloneDir, "post-rename-normal-sentinel.txt")
+		raw, err := os.ReadFile(sentinelPath)
+		if err != nil || string(raw) != "keep-normal-retire\n" {
+			t.Fatalf("post-rename sentinel did not survive normal retirement: %q, %v", raw, err)
+		}
+
+		if err := os.Remove(sentinelPath); err != nil {
+			t.Fatalf("remove sentinel: %v", err)
+		}
+		report, err = SweepProjectCheckouts(WithProcessSource(t.Context(), noProcs), RetentionRequest{
+			Now: time.Now().UTC(),
+			ProjectCheckouts: &ProjectCheckoutRetention{
+				WorkspaceRoot: subWorkspaceRoot,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("clean retirement sweep error = %v", err)
+		}
+		if report.Clones.Count != 1 || report.Clones.Bytes <= 0 {
+			t.Fatalf("clean retirement sweep clones = %+v, want 1 reclaimed with bytes > 0", report.Clones)
+		}
+		if _, err := os.Lstat(dirtyCloneDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("clean clone still exists after retirement: %v", err)
+		}
+	})
+
 	t.Run("preserves borrowed replacement swapped during staging process scan", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
@@ -249,14 +325,14 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 					t.Fatal(err)
 				}
 				stagingDir := filepath.Join(subWorkspaceRoot, tc.dirName)
-				if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+				stagedCheckout := filepath.Join(stagingDir, "checkout")
+				if err := os.MkdirAll(stagedCheckout, 0o700); err != nil {
 					t.Fatal(err)
 				}
 				targetWorkdir := filepath.Join(subWorkspaceRoot, "prj_staging_swap")
 				if err := WriteCheckoutStagingIdentity(stagingDir, targetWorkdir, "prj_staging_swap", repo); err != nil {
 					t.Fatalf("WriteCheckoutStagingIdentity() error = %v", err)
 				}
-				stagedCheckout := filepath.Join(stagingDir, "checkout")
 				runGit(subBase, "clone", "-q", subOrigin, stagedCheckout)
 				runGit(stagedCheckout, "remote", "set-url", "origin", cloneURL)
 				if tc.isRetire {
@@ -304,6 +380,119 @@ func TestRunnerCheckoutRetentionReclaimsInterruptedRetirementAfterRestart(t *tes
 				raw, err := os.ReadFile(filepath.Join(stagingDir, "sentinel.txt"))
 				if err != nil || string(raw) != "borrowed-uncommitted\n" {
 					t.Fatalf("borrowed replacement sentinel did not survive staging swap: %q, %v", raw, err)
+				}
+			})
+		}
+	})
+
+	t.Run("preserves borrowed checkout child swapped inside clone staging", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name       string
+			swapOnScan bool
+			extraFile  bool
+		}{
+			{name: "child swapped before sweep", swapOnScan: false},
+			{name: "child swapped during process scan", swapOnScan: true},
+			{name: "unaccounted sibling file in staging root", extraFile: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				subBase, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				subOrigin := filepath.Join(subBase, "origin")
+				if err := os.MkdirAll(subOrigin, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				runGit(subOrigin, "init", "-q")
+				if err := os.WriteFile(filepath.Join(subOrigin, "README.md"), []byte("hello\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runGit(subOrigin, "add", "README.md")
+				runGit(subOrigin, "-c", "user.name=Detent Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial")
+
+				subWorkspaceRoot := filepath.Join(subBase, "workspaces")
+				if err := os.MkdirAll(subWorkspaceRoot, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				stagingDir := filepath.Join(subWorkspaceRoot, CheckoutStagingPrefix+"child-swap")
+				stagedCheckout := filepath.Join(stagingDir, "checkout")
+				if err := os.MkdirAll(stagedCheckout, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				targetWorkdir := filepath.Join(subWorkspaceRoot, "prj_child_swap")
+				if err := WriteCheckoutStagingIdentity(stagingDir, targetWorkdir, "prj_child_swap", repo); err != nil {
+					t.Fatalf("WriteCheckoutStagingIdentity() error = %v", err)
+				}
+				runGit(subBase, "clone", "-q", subOrigin, stagedCheckout)
+				runGit(stagedCheckout, "remote", "set-url", "origin", cloneURL)
+
+				borrowedChild := filepath.Join(subBase, "borrowed-child-checkout")
+				runGit(subBase, "clone", "-q", subOrigin, borrowedChild)
+				runGit(borrowedChild, "remote", "set-url", "origin", cloneURL)
+				if err := os.WriteFile(filepath.Join(borrowedChild, "sentinel.txt"), []byte("borrowed-child-untracked\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				if tc.extraFile {
+					if err := os.WriteFile(filepath.Join(stagingDir, "unaccounted-sibling.txt"), []byte("keep-sibling\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else if !tc.swapOnScan {
+					movedAside := filepath.Join(subBase, "moved-child")
+					if err := os.Rename(stagedCheckout, movedAside); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Rename(borrowedChild, stagedCheckout); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				swapped := false
+				scanner := noProcs
+				if tc.swapOnScan {
+					scanner = ProcessSource(func(_ context.Context, path string) ([]int, error) {
+						if !swapped && canonicalCheckoutRetentionPath(path) == canonicalCheckoutRetentionPath(stagingDir) {
+							swapped = true
+							movedAside := filepath.Join(subBase, "moved-child-scan")
+							if err := os.Rename(stagedCheckout, movedAside); err != nil {
+								return nil, err
+							}
+							if err := os.Rename(borrowedChild, stagedCheckout); err != nil {
+								return nil, err
+							}
+						}
+						return nil, nil
+					})
+				}
+
+				report, err := SweepProjectCheckouts(WithProcessSource(t.Context(), scanner), RetentionRequest{
+					Now: time.Now().UTC(),
+					ProjectCheckouts: &ProjectCheckoutRetention{
+						WorkspaceRoot: subWorkspaceRoot,
+					},
+				}, nil)
+				if err != nil {
+					t.Fatalf("SweepProjectCheckouts() error = %v", err)
+				}
+				if tc.swapOnScan && !swapped {
+					t.Fatal("process scanner did not fire for clone staging directory")
+				}
+				if report.Staging.Count != 0 || report.Clones.Count != 0 {
+					t.Fatalf("unexpected removals: staging=%+v clones=%+v", report.Staging, report.Clones)
+				}
+				if tc.extraFile {
+					raw, err := os.ReadFile(filepath.Join(stagingDir, "unaccounted-sibling.txt"))
+					if err != nil || string(raw) != "keep-sibling\n" {
+						t.Fatalf("unaccounted sibling did not survive: %q, %v", raw, err)
+					}
+				} else {
+					raw, err := os.ReadFile(filepath.Join(stagedCheckout, "sentinel.txt"))
+					if err != nil || string(raw) != "borrowed-child-untracked\n" {
+						t.Fatalf("borrowed child sentinel did not survive: %q, %v", raw, err)
+					}
 				}
 			})
 		}
