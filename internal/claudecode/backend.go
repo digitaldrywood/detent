@@ -51,8 +51,9 @@ type Options struct {
 	StallTimeout           time.Duration
 	MaxScanTokenSize       int
 	StderrTailBytes        int
-	ConfigDir              string
-	CapacityAccount        string
+	ConfigDir               string
+	DisableDefaultConfigDir bool
+	CapacityAccount         string
 	UsageURL               string
 	HTTPClient             *http.Client
 	ReadKeychain           func(ctx context.Context, service string) ([]byte, error)
