@@ -1828,6 +1828,11 @@ func TestRunnerSetupRetainsBoundedRedactedDiagnostics(t *testing.T) {
 				forbidden: []string{"alpha beta", "alpha", "beta"},
 			},
 			{
+				name:      "ODBC connection string comma password",
+				payload:   "DSN=example;UID=runner;PWD=alpha,bravo\nError: MODULE_NOT_FOUND\n",
+				forbidden: []string{"alpha,bravo", "alpha", "bravo"},
+			},
+			{
 				name:      "ODBC connection string braced password",
 				payload:   "Driver={ODBC Driver 18};Server=db.example.com;UID=runner;PWD={short;pass};Encrypt=yes\nError: MODULE_NOT_FOUND\n",
 				forbidden: []string{"short;pass", "short", "pass"},

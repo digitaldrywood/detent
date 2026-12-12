@@ -298,6 +298,24 @@ func TestProblemDetails(t *testing.T) {
 			required:  "MODULE_NOT_FOUND",
 		},
 		{
+			name:      "ODBC connection string comma password",
+			input:     "DSN=example;UID=runner;PWD=alpha,bravo\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"alpha,bravo", "alpha", "bravo"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "ODBC connection string leading comma password",
+			input:     "PWD=alpha,bravo;UID=runner;DSN=example\nError: MODULE_NOT_FOUND",
+			forbidden: []string{"alpha,bravo", "alpha", "bravo"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
+			name:      "JSON ODBC connection string comma password",
+			input:     `{"conn":"DSN=example;UID=runner;PWD=alpha,bravo","error":"MODULE_NOT_FOUND"}`,
+			forbidden: []string{"alpha,bravo", "alpha", "bravo"},
+			required:  "MODULE_NOT_FOUND",
+		},
+		{
 			name:      "ODBC connection string braced and leading password",
 			input:     "PWD=lead-pass;UID=runner;DSN=example\nDriver={ODBC Driver 18};Server=db.example.com;PWD={brace;pass};Encrypt=yes\nError: MODULE_NOT_FOUND",
 			forbidden: []string{"lead-pass", "brace;pass", "brace", "pass"},

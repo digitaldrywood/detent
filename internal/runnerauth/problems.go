@@ -170,7 +170,7 @@ const (
 	problemConnStringKey           = `(?:dsn|filedsn|driver|server|host|data[ \t]+source|database|initial[ \t]+catalog|catalog|provider|uid|user(?:[ \t]+id)?|port|service|encrypt|trustservercertificate|sslmode|trusted_connection|integrated[ \t]+security|persist[ \t]+security[ \t]+info|attachdbfilename|address|addr|network[ \t]+address)`
 	problemConnStringBracedValue   = `\{(?:[^}]|\}\})*(?:\}|$)`
 	problemConnStringEscQuoted     = `\\"(?:\\[^"]|[^"\\])*(?:\\"|$)`
-	problemConnStringUnquoted      = `(?:\\[^"\r\n]|[^;\r\n"'\\}\],])+`
+	problemConnStringUnquoted      = `(?:\\[^"\r\n]|[^;\r\n"'\\])+`
 )
 
 var problemSecrets = []*regexp.Regexp{
